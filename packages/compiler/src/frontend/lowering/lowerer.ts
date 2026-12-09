@@ -630,6 +630,7 @@ import {
   type ClassIteratorInfo,
   type ClassIteratorOptions,
   type GenericClassInfo,
+  type LocalSubclassIndex,
   registerBuiltinErrorClasses,
   defineClassValueConstruct,
   runtimeClassConstructs,
@@ -666,6 +667,7 @@ import {
   lowerClassExpression,
   lowerClassExpressionInfo,
   lowerClassMethodMember,
+  lowerOnOverrideMember,
   lowerClassValueProperty,
   lowerStaticMethod,
   throwingSetterFn,
@@ -766,10 +768,12 @@ import { lowerRegexMethodCall, lowerStringMethodCall } from "./containers/string
 import {
   captureRejectionSymbolValue,
   lowerEmitOverrideSpec,
+  ON_OVERRIDE_METHOD,
   type ComputedEventPattern,
   type EmitSpecCtx,
   type EmitSpecRequest,
   type EventSig,
+  type OnOverrideCtx,
 } from "./lower-event-emitter.js";
 import {
   awaitedBuiltinDynamicImportOf,
@@ -5632,6 +5636,10 @@ export class Lowerer {
   readonly emitSpecDone = new Set<string>();
   readonly emitSpecQueue: EmitSpecRequest[] = [];
   emitSpecCtx: EmitSpecCtx | null = null;
+  /** The currently-lowering `on` override's context (lower-event-emitter.ts's
+   * on-overrides block): the `super.on(event, listener)` forward
+   * interception reads it. */
+  onOverrideCtx: OnOverrideCtx | null = null;
   readonly coercions = new CoercionState();
   /** The key lists that exist only as numbers while their statements
    * lower, and the syntax that keeps its lowering (own-key-lists.ts). */
@@ -6695,9 +6703,9 @@ export class Lowerer {
    * the class and constructed-class counts, it tells caches over the class
    * graph when the graph changed. */
   subclassLinks = 0;
-  /** Function-local classes by the class node they extend, built on first
-   * use (localSubclassesOf in lower-classes.ts). */
-  localSubclassIndex: Map<ts.Node, ts.ClassLikeDeclaration[]> | null = null;
+  /** The per-evaluation classes read from source, built on first use
+   * (localSubclassIndex in lower-classes.ts). */
+  localSubclassIndex: LocalSubclassIndex | null = null;
   /** Set while a subclass constructor's super() call notes its base
    * constructor edge: that edge does not instantiate the base exactly. */
   private superConstructorEdge = false;
@@ -7827,6 +7835,7 @@ export class Lowerer {
       fixed("suppressStats", () => this.suppressStats),
       fixed("discardedCapture", () => this.discardedCapture),
       fixed("emitSpecCtx", () => this.emitSpecCtx),
+      fixed("onOverrideCtx", () => this.onOverrideCtx),
       fixed("assertCallOptions", () => this.assertCallOptions),
       fixed("currentClass", () => this.currentClass),
       fixed("closureRoot", () => this.closureRoot),
@@ -17837,6 +17846,19 @@ export class Lowerer {
             owners: info.decl ? [info.decl] : [],
           });
         }
+        // The `on` override's slot method (never a `methods` entry under
+        // 'on'): a registration site's edge pulls it in.
+        if (info.onOverride !== undefined) {
+          const decl = info.onOverride.decl;
+          units.set(`%${cName}.${ON_OVERRIDE_METHOD}`, {
+            order: unitOrder++,
+            roots: functionRoots(decl),
+            lower: () =>
+              info.localClass && !info.localClass.ready ? null : this.lowerOnOverrideMember(info),
+            source: decl,
+            owners: info.decl ? [info.decl] : [],
+          });
+        }
         for (const prop of info.throwingSetters) {
           units.set(`%${cName}.set:${prop}`, {
             order: unitOrder++,
@@ -18015,6 +18037,12 @@ export class Lowerer {
           info.localClass && !info.localClass.ready
             ? null
             : this.lowerClassMethodMember(info, member),
+        );
+      }
+      if (info.onOverride !== undefined) {
+        const decl = info.onOverride.decl;
+        register(`%${cName}.${ON_OVERRIDE_METHOD}`, functionRoots(decl), () =>
+          info.localClass && !info.localClass.ready ? null : this.lowerOnOverrideMember(info),
         );
       }
       if (info.staticMethods)
@@ -25595,6 +25623,12 @@ export class Lowerer {
     fnLike: ts.MethodDeclaration | ts.AccessorDeclaration,
   ): IrFunction | null {
     return this.lowerUnitRetrying(() => lowerClassMethodMember(this, info, fnLike));
+  }
+
+  /** The `on` override's slot method `%C.on:override` (lower-event-emitter.ts's
+   * on-overrides block). */
+  lowerOnOverrideMember(info: ClassInfo): IrFunction | null {
+    return this.lowerUnitRetrying(() => lowerOnOverrideMember(this, info));
   }
 
   throwingSetterFn(info: ClassInfo, prop: string): IrFunction {

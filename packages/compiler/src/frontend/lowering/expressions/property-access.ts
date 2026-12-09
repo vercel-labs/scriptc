@@ -3,6 +3,7 @@ import { reboundRequireBindingOf } from "../rebindable-requires.js";
 import { reprototypedGuard } from "../reprototyped-reads.js";
 import { lowerIteratorMemberValue } from "../iterator-prototype.js";
 import { lowerCollectionIteratorFirstValue } from "../collection-ingestion.js";
+import { builtinClassKindOf } from "../builtins/builtin-class-dyn.js";
 import { widensReducedRecords } from "../function-returns.js";
 import { nullishReadTypeError, throwAfterEach } from "../primitive-throws.js";
 import { lowerStaticPrivateRead } from "../private-statics.js";
@@ -188,6 +189,7 @@ import {
   staticAccessorRead,
   type ClassInfo,
 } from "../lower-classes.js";
+import { onOverrideComparable } from "../lower-event-emitter.js";
 import { checkRefusedMemberUse } from "../class-member-refusals.js";
 import {
   isErrorPrototypeValue,
@@ -606,6 +608,68 @@ function lowerBuiltinNamespaceMemberRead(
   return builtinNamespaceMemberValue(lowerer, owner, expr.name.text, loc);
 }
 
+/** Whether `node` evaluates to a built-in class's own `prototype` object
+ * (`EventEmitter.prototype`, `Stream.prototype`, in any import spelling).
+ * Resolved by symbol and type rather than by the spelling, so an ordinary
+ * field that happens to be named `prototype` is not a class prototype: the
+ * built-in prototype carries the method function the runtime holds, which a
+ * `.call` site selects, while an object's own `prototype` field does not. */
+export function isBuiltinClassPrototype(lowerer: Lowerer, node: ts.Expression): boolean {
+  let expr: ts.Expression = node;
+  while (ts.isParenthesizedExpression(expr)) expr = expr.expression;
+  if (!ts.isPropertyAccessExpression(expr) || expr.questionDotToken) return false;
+  if (expr.name.text !== "prototype") return false;
+  try {
+    return builtinClassKindOf(lowerer, expr.expression) !== null;
+  } catch {
+    return false;
+  }
+}
+
+/** The class whose `on` override makes a read of `member` (`on` / `once`) as
+ * a VALUE unsupported, or null when the read is supported. The override
+ * replaces the member's function, and a compiled class keeps it as a
+ * registration slot rather than as a method value (`on:override` is never a
+ * `methods` entry), so the dynamic read a class instance takes would answer
+ * undefined — a wrong value rather than a refusal. A class that declares the
+ * member itself keeps its own method value, and a built-in prototype keeps
+ * the runtime function its `.call` sites select. */
+export function onOverrideMethodValueClass(
+  lowerer: Lowerer,
+  receiver: ts.Expression,
+  member: string,
+): ClassInfo | null {
+  if (isBuiltinClassPrototype(lowerer, receiver)) return null;
+  const receiverType = lowerer.mapTypeOf(lowerer.typeOf(receiver));
+  const receiverClass =
+    receiverType?.kind === "object" ? lowerer.classes.get(receiverType.className) : undefined;
+  if (receiverClass === undefined) return null;
+  if (onOverrideComparable(receiverClass) === null) return null;
+  if (lowerer.findMethodOn(receiverClass, member) !== null) return null;
+  return receiverClass;
+}
+
+/** Refuse reading `member` (`on` / `once`) as a value on a receiver whose
+ * hierarchy overrides `on`; both spellings (`recv.on`, `recv["on"]`) ask
+ * this, so they answer alike. A CALL never reaches it: the call paths
+ * dispatch through the override instead. */
+export function refuseOnOverrideMethodValue(
+  lowerer: Lowerer,
+  at: ts.Node,
+  receiver: ts.Expression,
+  member: string,
+): void {
+  const receiverClass = onOverrideMethodValueClass(lowerer, receiver, member);
+  if (receiverClass === null) return;
+  const receiverName = receiverClass.def.jsName || receiverClass.def.name.replace(/^%/, "");
+  lowerer.unsupported(
+    "SC1090",
+    at,
+    `reading '${member}' as a value on a '${receiverName}' receiver whose hierarchy overrides 'on' (the override replaces the member's function, which the compiled class keeps as a registration slot rather than a method value)`,
+    `call the method on the receiver (recv.${member}(event, listener)), or read it from a class that does not override 'on'`,
+  );
+}
+
 /** `.length` on a union receiver that includes an array or string arm: the
  * read is the runtime value's own length (undefined when the value has
  * none), which is what Node reads off a member a stale guard narrowed. The
@@ -666,6 +730,11 @@ export function lowerPropertyAccessExpr(
   expr: ts.PropertyAccessExpression,
   loc: SrcLoc,
 ): IrExpr {
+  // Reading an `on` / `once` member as a VALUE on a class whose hierarchy
+  // overrides `on` (a CALL takes the dispatch paths instead).
+  if (ts.isIdentifier(expr.name) && (expr.name.text === "on" || expr.name.text === "once")) {
+    refuseOnOverrideMethodValue(lowerer, expr, expr.expression, expr.name.text);
+  }
   // `map.keys().next().value` on a fresh iterator: the first key (or value),
   // read through the native iteration primitives (no boxed iterator).
   {

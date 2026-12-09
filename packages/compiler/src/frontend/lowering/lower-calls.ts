@@ -16751,16 +16751,6 @@ function lowerEmitterMethodValueCall(
   const holder = isPrototype ? null : plainEmitterInfoOf(lowerer, holderNode);
   if (!isPrototype && (!holder || (member === "emit" && emitOverrideAtOrAbove(holder))))
     return null;
-  // The function this path calls is read from the holder: when its class
-  // overrides on, Node reads the override, which this builtin/super
-  // dispatch would skip (an override may do authorization).
-  if (!isPrototype && holder && member === "on" && onOverrideComparable(holder)) {
-    lowerer.noLowering(
-      "EventEmitter.prototype.on.call through a holder whose class overrides on",
-      call,
-      "call on directly through the class that declares the override, or read the method value with a class that does not override on",
-    );
-  }
   const args = call.arguments.nodes;
   if (args.length === 0 || args.some(ts.isSpreadElement)) return null;
   const thisArg = args[0]!;
@@ -16787,6 +16777,19 @@ function lowerEmitterMethodValueCall(
       "call the override, or emit from a class that does not override emit",
     );
   }
+  // An INSTANCE method read selects the function through the HOLDER's
+  // class: `holder.on` is the holder class's override, which Node invokes
+  // with thisArg as `this`. The compiled slot's receiver ABI is the override
+  // class, so a thisArg of another class cannot be passed; reject it based
+  // on the holder. `EventEmitter.prototype.on.call(...)` is an explicit
+  // base selection and registers through the base function below.
+  if (!isPrototype && member === "on" && holder && onOverrideComparable(holder)) {
+    lowerer.noLowering(
+      "an EventEmitter instance's 'on' method value where its class overrides on",
+      call,
+      "call the method on the instance (recv.on(...)), or read it from a class that does not override on",
+    );
+  }
   // Node's once() registers through this.on: even the base method read from
   // EventEmitter.prototype dispatches to an overriding on on this instance.
   if (thisInfo && member === "once" && onOverrideComparable(thisInfo)) {
@@ -16804,7 +16807,7 @@ function lowerEmitterMethodValueCall(
       call,
       target,
       thisInfo,
-      { thisRef, cls: thisInfo },
+      { thisRef, cls: thisInfo, baseOn: true },
       args.slice(1),
     );
   }

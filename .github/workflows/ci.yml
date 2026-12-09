@@ -233,11 +233,11 @@ jobs:
           PR: ${{ github.event.pull_request.number || inputs.pr }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          every() { printf 'linux=true\nmacos=true\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nmacos_smoke=false\nqueue=false\npost=false\n' | tee -a "$GITHUB_OUTPUT"; }
+          every() { printf 'linux=true\nmacos=true\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=false\nqueue=false\npost=false\n' | tee -a "$GITHUB_OUTPUT"; }
           # A push to main and a merge queue group run the same lanes on the page; the queue and post outputs below
           # pick the tier, and each job's condition reads them.
           queued() {
-            printf 'linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nmacos_smoke=true\n' |
+            printf 'linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=true\n' |
               tee -a "$GITHUB_OUTPUT"
           }
           # A dispatched full tier reads the pull request's base from the API.
@@ -281,7 +281,7 @@ jobs:
             # Canary's merge queue and post-merge runs: the fast PR jobs and the canary tests, nothing else.
             printf 'linux=false\nmacos=false\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nself_build=false\nmacos_smoke=false\nfast=true\nqueue=false\npost=false\n' | tee -a "$GITHUB_OUTPUT"
           elif [ "$EVENT" = schedule ]; then
-            printf 'linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nmacos_smoke=false\nqueue=false\npost=false\n' | tee -a "$GITHUB_OUTPUT"
+            printf 'linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=false\nqueue=false\npost=false\n' | tee -a "$GITHUB_OUTPUT"
           elif [ "$EVENT" = merge_group ]; then
             queued
             printf 'queue=true\npost=false\n' | tee -a "$GITHUB_OUTPUT"
@@ -587,7 +587,7 @@ jobs:
     if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.ir_contract == 'true' }}
     name: external IR contract
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -600,10 +600,13 @@ jobs:
           node-version-file: .node-version
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - run: pnpm build
       - name: Golden and negative envelopes
         run: |
           if [ ! -d conformance/ir ]; then
             echo "conformance/ir is not present yet; the lane activates with the ir-schema-check packet."
+          elif ! pnpm -s scriptc build-ir --help 2>&1 | grep -q -- '--check'; then
+            echo "build-ir --check is not present yet; the lane activates with the ir-schema-check packet."
           else
             fail=0
             for fixture in conformance/ir/golden/*.json; do

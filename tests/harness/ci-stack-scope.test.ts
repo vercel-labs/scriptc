@@ -191,6 +191,9 @@ const laneNames = [
   "islands",
   "macos_smoke",
   "fast",
+  "ir_contract",
+  "frontend_python",
+  "frontend_go",
 ];
 const laneOf = (name: string) => {
   const condition = workflow.jobs[name]!.if ?? "";
@@ -323,6 +326,9 @@ test("a lane the base revision's selector does not name leaves its job off", () 
     "bootstrap",
     "effects",
     "fast",
+    "frontend_go",
+    "frontend_python",
+    "ir_contract",
     "islands",
     "linux",
     "macos",
@@ -386,6 +392,9 @@ function runGate(
     macos_smoke: "true",
     fast: "true",
     self_build: "true",
+    ir_contract: "true",
+    frontend_python: "true",
+    frontend_go: "true",
   },
   tier = "full",
   mode: "full" | "queue" | "post" = "full",
@@ -460,6 +469,9 @@ test("the required test check passes only after full validation", () => {
     effects: "false",
     bootstrap: "false",
     macos_smoke: "false",
+    ir_contract: "false",
+    frontend_python: "false",
+    frontend_go: "false",
   };
   expect(runGate("true", {}, linuxOnly).status).toBe(0);
   expect(runGate("true", { tests_macos: "skipped" }).status).toBe(1);
@@ -470,6 +482,9 @@ test("the required test check passes only after full validation", () => {
     effects: "true",
     bootstrap: "true",
     macos_smoke: "true",
+    ir_contract: "true",
+    frontend_python: "true",
+    frontend_go: "true",
   };
   expect(runGate("true", {}, mainPush).status).toBe(0);
   expect(runGate("true", { tests_macos_smoke: "skipped" }, mainPush).status).toBe(1);
@@ -495,6 +510,9 @@ test("the fast tier passes the required check on its own jobs, with every lane o
     islands: "false",
     fast: "true",
     self_build: "false",
+    ir_contract: "false",
+    frontend_python: "false",
+    frontend_go: "false",
   };
   expect(runGate("true", {}, fastTier, "fast").status).toBe(0);
   for (const result of ["failure", "cancelled", "skipped"])
@@ -518,6 +536,9 @@ test("the merge queue's required check passes on the fast gate alone", () => {
     islands: "false",
     macos_smoke: "false",
     fast: "false",
+    ir_contract: "true",
+    frontend_python: "true",
+    frontend_go: "true",
   };
   expect(runGate("true", {}, queue, "full", "queue").status).toBe(0);
   for (const job of ["queue_plan", "native_linux", "tests"])
@@ -536,6 +557,9 @@ test("a push to main requires the global lanes, including the sanitized shards",
     islands: "true",
     macos_smoke: "true",
     fast: "false",
+    ir_contract: "true",
+    frontend_python: "true",
+    frontend_go: "true",
   };
   expect(runGate("true", {}, post, "full", "post").status).toBe(0);
   for (const job of [

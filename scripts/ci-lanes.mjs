@@ -165,15 +165,15 @@ export function select(files, changedLines) {
       on.frontend_go = true;
       continue;
     }
-    // The IR contract turns all three contract lanes on. The compiler IR and the experimental entry are TypeScript
-    // sources, so they also run the Linux lane; the format document and the fixtures are not.
+    // The IR contract turns all three contract lanes on. The format document and the fixtures stop there; the IR
+    // types and the experimental entry are compiler sources, so they fall through to the compiler-source rules below
+    // (Linux, and the Effects, profile and self-build lanes a compiler source change runs).
     if (irContractPath.test(file)) {
       if (!on.ir_contract) reasons.push(`${file}: IR contract`);
       on.ir_contract = true;
       on.frontend_python = true;
       on.frontend_go = true;
-      if (!file.startsWith("docs/") && !file.startsWith("conformance/")) on.linux = true;
-      continue;
+      if (file.startsWith("docs/") || file.startsWith("conformance/")) continue;
     }
     if (documentation.some((re) => re.test(file))) continue;
     on.linux = true;

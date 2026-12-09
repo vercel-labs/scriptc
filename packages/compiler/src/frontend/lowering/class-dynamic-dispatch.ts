@@ -5922,6 +5922,9 @@ export class ClassDynamicDispatch {
           const info = lowerer.classes.get(name);
           // A table the chain defines the name in answers the read itself.
           if (info && runtimeStaticDefines(lowerer, info, dispatch.name)) continue;
+          // A reflective class's table is live: a value reflection adds or
+          // replaces must win over the field's native storage.
+          if (info && info.reflectiveStatics) continue;
           const found = info && findStaticOn(lowerer, info, dispatch.name);
           const field = found?.field;
           const key = `constructor:${name}`;
@@ -5980,6 +5983,7 @@ export class ClassDynamicDispatch {
             const key = `constructor:${name}:${actual}`;
             if (dispatch.classes.has(key)) continue;
             const actualInfo = lowerer.classes.get(actual);
+            if (actualInfo && actualInfo.reflectiveStatics) continue;
             const field = actualInfo && findStaticOn(lowerer, actualInfo, dispatch.name)?.field;
             if (!field || field.globalId === general?.globalId) continue;
             dispatch.classes.add(key);

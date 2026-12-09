@@ -12323,6 +12323,11 @@ static ScrDyn *scr_dyn_fn_table(const ScrDyn *function) {
   ScrClosure *owner = scr_closure_identity(function->v.fn.clo);
   if (!owner->props && function->v.fn.class_obj && function->v.fn.class_obj->static_data)
     owner->props = scr_box_retain(function->v.fn.class_obj->static_data);
+  /* A class object's static table is the one reflection reads and writes
+   * (scr_class_obj static_data): every capsule of the class answers from
+   * it, whatever box its own closure first materialized. */
+  if (function->v.fn.class_obj && function->v.fn.class_obj->static_data)
+    return (ScrDyn *)scr_box_get_ref(function->v.fn.class_obj->static_data);
   if (!owner->props) {
     ScrDyn *table = scr_dyn_new_obj();
     /* V8's own-key order: length, then name. */
@@ -22418,6 +22423,10 @@ ScrDyn *scr_dyn_fn_get(const ScrDyn *d, const char *key, size_t key_len) {
   ScrClosure *owner = scr_closure_identity(d->v.fn.clo);
   if (d->v.fn.class_obj && d->v.fn.class_obj->static_data && !owner->props)
     owner->props = scr_box_retain(d->v.fn.class_obj->static_data);
+  /* A class object answers from its static table, the box reflection
+   * mutates (scr_class_obj static_data), not a capsule-local first box. */
+  const ScrBox *class_table =
+      d->v.fn.class_obj && d->v.fn.class_obj->static_data ? d->v.fn.class_obj->static_data : NULL;
   if (d->v.fn.thunk == scr_function_constructor_call && key_len == 9 && !memcmp(key, "prototype", 9)) {
     /* A function's `constructor.prototype`: Function.prototype has no value
      * here, and undefined would be a wrong answer. */
@@ -22434,8 +22443,8 @@ ScrDyn *scr_dyn_fn_get(const ScrDyn *d, const char *key, size_t key_len) {
     ScrDyn *table = scr_dyn_fn_properties(d);
     scr_dyn_release(table);
   }
-  if (owner->props) {
-    ScrDyn *table = (ScrDyn *)scr_box_get_ref(owner->props); /* +1 */
+  if (class_table || owner->props) {
+    ScrDyn *table = (ScrDyn *)scr_box_get_ref(class_table ? class_table : owner->props); /* +1 */
     ScrDyn *m = table ? scr_dyn_obj_get(table, key, key_len) : NULL;
     ScrDyn *r = m ? scr_dyn_obj_read_receiver(table, key, key_len, d) : NULL;
     bool custom_prototype = table && (table->prototype || table->null_proto);

@@ -10,6 +10,15 @@ class Sub extends Base {
 Object.assign(Sub, { x: 3 });
 console.log(Sub.x, Base.x, Sub.y);
 
+class Plain {
+  static p = 1;
+}
+class PlainSub extends Plain {
+  static q = 2;
+}
+Object.assign(PlainSub, { p: 3 });
+console.log(PlainSub.p, Plain.p, PlainSub.q);
+
 class Tools {
   static run(...args) {
     return args.join("-");

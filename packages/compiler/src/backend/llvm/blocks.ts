@@ -33,6 +33,10 @@ export class BlockBuilder {
   excCellInvariant = false;
   /** The entry-block load of the active exception cell, once requested. */
   excCell: string | null = null;
+  /** The address of each thread-local global this function addresses, by
+   * global symbol: threads reach their own copy through a call on Darwin, so
+   * one per global stays here rather than at each use. */
+  readonly threadLocalAddresses = new Map<string, string>();
   /** Function epilogue shared by normal and exceptional returns. */
   returnEpilogue: string | null = null;
   /** Temps known to hold immortal values (temp names are only unique

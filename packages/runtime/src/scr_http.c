@@ -11914,8 +11914,16 @@ static bool scr_http_agent_put_entry(ScrJsonBuf *b, const ScrDyn *v) {
  * prototype chain, so a hole whose inherited getter throws stops the key
  * with that error. */
 static bool scr_http_agent_put_pfx(ScrJsonBuf *b, const ScrDyn *pfx, const ScrDyn *pass) {
+  /* The option is borrowed from the caller's record, and an entry's toString
+   * (or a passphrase conversion) is program code that can delete the
+   * initializer's only owning property for it. Hold the value for the whole
+   * walk, as Node's local iterator reference does. */
+  ScrDyn *pfx_held = pfx->rc == SIZE_MAX ? NULL : scr_dyn_retain((ScrDyn *)pfx);
   ScrDyn *view = pfx->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(pfx) : NULL;
-  if (pfx->kind == SCR_DYN_TYPED_REF && view == NULL) return false; /* the exception is pending */
+  if (pfx->kind == SCR_DYN_TYPED_REF && view == NULL) { /* the exception is pending */
+    scr_dyn_release(pfx_held);
+    return false;
+  }
   const ScrDyn *value = view != NULL ? view : pfx;
   bool ok = true;
   if (value->kind != SCR_DYN_ARR) {
@@ -11964,6 +11972,7 @@ static bool scr_http_agent_put_pfx(ScrJsonBuf *b, const ScrDyn *pfx, const ScrDy
     }
   }
   if (view) scr_dyn_release(view);
+  scr_dyn_release(pfx_held);
   return ok;
 }
 

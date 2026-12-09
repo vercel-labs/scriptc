@@ -6,7 +6,7 @@ run-name: "${{ inputs.pr != '' && format('Expensive tier of #{0} at {1}', inputs
 
 on:
   push:
-    branches: [main, canary]
+    branches: [main, canary, "release/**"]
   # An ordinary pull request runs the fast tier; the ci:full label asks for the full suite. Labeling a pull
   # request starts a run for the new tier, and the next push keeps it while the label stays. Pull requests target
   # canary during development and main for a release; stacked layers target their lower pull request's branch.

@@ -8426,7 +8426,7 @@ static bool scr_http_client_sends_header(ScrHttpClientReq *c, const char *name) 
       if (tolower((unsigned char)c->hnames[i]->data[j]) != tolower((unsigned char)name[j])) eq = false;
     }
     if (!eq) continue;
-    if (c->hraw[i] != NULL && c->hraw[i]->kind == SCR_DYN_ARR) return c->hraw[i]->v.arr.len > 0;
+    if (c->hraw[i] != NULL) return scr_dyn_arr_len(c->hraw[i]) > 0;
     return true;
   }
   return false;
@@ -8475,22 +8475,10 @@ ScrStr *scr_http_header_array_element(ScrArr *values /*borrowed*/, double index)
 /* getHeader(name): the value as set (case-insensitive), +1 — an array value
  * answers the array the record holds, a scalar its string, and the undefined
  * value when the header is absent (Node's getHeader). */
-/* A request header's array value as the readers answer it: a fresh array,
- * not the request's own storage. A program conversion of the value it reads
- * (an assertion or a typed slot) can adopt a dynamic array in place; handing
- * out the internal array would then turn the stored value into a capsule the
- * head writer does not see as the array it is. */
-static ScrDyn *scr_http_hraw_copy(const ScrDyn *raw) {
-  ScrDyn *copy = scr_dyn_new_arr();
-  size_t n = (size_t)scr_dyn_arr_len(raw);
-  for (size_t i = 0; i < n; i++) scr_dyn_arr_push(copy, scr_dyn_arr_at(raw, (double)i));
-  return copy;
-}
-
 ScrDyn *scr_http_client_get_header_dyn(ScrHttpClientReq *c, ScrStr *name) {
   for (size_t i = 0; i < c->nheaders; i++) {
     if (!scr_http_name_eq(c->hnames[i], name)) continue;
-    if (c->hraw[i] != NULL) return scr_http_hraw_copy(c->hraw[i]);
+    if (c->hraw[i] != NULL) return scr_dyn_retain(c->hraw[i]);
     return scr_dyn_new_str(c->hvalues[i]);
   }
   return scr_dyn_retain(scr_dyn_undefined());
@@ -8519,7 +8507,7 @@ ScrDyn *scr_http_client_get_headers(ScrHttpClientReq *c) {
     for (size_t j = 0; j < len; j++)
       lower[j] = (char)tolower((unsigned char)c->hnames[i]->data[j]);
     lower[len] = '\0';
-    ScrDyn *v = c->hraw[i] != NULL ? scr_http_hraw_copy(c->hraw[i])
+    ScrDyn *v = c->hraw[i] != NULL ? scr_dyn_retain(c->hraw[i])
                                    : scr_dyn_new_str(c->hvalues[i]);
     scr_dyn_obj_set(out, lower, len, v);
     free(lower);
@@ -8742,7 +8730,14 @@ static void scr_http_client_send_head(ScrHttpClientReq *c, long long body_len) {
     scr_http_buf_append(&b, c->path->data, c->path->len);
   scr_http_buf_str(&b, " HTTP/1.1\r\n");
   for (size_t i = 0; i < c->nheaders; i++) {
-    if (c->hraw[i] != NULL && c->hraw[i]->kind == SCR_DYN_ARR) {
+    if (c->hraw[i] != NULL && (c->hraw[i]->kind == SCR_DYN_ARR ||
+                               (c->hraw[i]->kind == SCR_DYN_TYPED_REF &&
+                                scr_dyn_arr_len(c->hraw[i]) > 0))) {
+      /* The stored value is an array the program may have converted into a
+       * live capsule in place; read it through the accessors that answer for
+       * both representations. The request owns the array, so these reads
+       * cannot free it. */
+      size_t count = (size_t)scr_dyn_arr_len(c->hraw[i]);
       bool cookie = c->hnames[i]->len == 6;
       for (size_t j = 0; j < 6 && cookie; j++)
         if (tolower((unsigned char)c->hnames[i]->data[j]) != "cookie"[j]) cookie = false;
@@ -8750,8 +8745,10 @@ static void scr_http_client_send_head(ScrHttpClientReq *c, long long body_len) {
         /* Node joins a Cookie array into one line with "; " */
         scr_http_buf_append(&b, c->hnames[i]->data, c->hnames[i]->len);
         scr_http_buf_str(&b, ": ");
-        for (size_t k = 0; k < c->hraw[i]->v.arr.len; k++) {
-          ScrStr *text = scr_http_header_value_text(c->hnames[i], c->hraw[i]->v.arr.items[k]);
+        for (size_t k = 0; k < count; k++) {
+          ScrDyn *item = scr_dyn_arr_at(c->hraw[i], (double)k);
+          ScrStr *text = item != NULL ? scr_http_header_value_text(c->hnames[i], item) : NULL;
+          scr_dyn_release(item);
           if (text == NULL) continue;
           if (k > 0) scr_http_buf_str(&b, "; ");
           scr_http_buf_append(&b, text->data, text->len);
@@ -8764,8 +8761,10 @@ static void scr_http_client_send_head(ScrHttpClientReq *c, long long body_len) {
       for (size_t j = 0; j < 17 && te; j++)
         if (tolower((unsigned char)c->hnames[i]->data[j]) != "transfer-encoding"[j]) te = false;
       bool chunked_item = false;
-      for (size_t k = 0; k < c->hraw[i]->v.arr.len; k++) {
-        ScrStr *text = scr_http_header_value_text(c->hnames[i], c->hraw[i]->v.arr.items[k]);
+      for (size_t k = 0; k < count; k++) {
+        ScrDyn *item = scr_dyn_arr_at(c->hraw[i], (double)k);
+        ScrStr *text = item != NULL ? scr_http_header_value_text(c->hnames[i], item) : NULL;
+        scr_dyn_release(item);
         if (text == NULL) continue;
         if (te && scr_http_header_has_token(text, "chunked")) chunked_item = true;
         scr_http_buf_append(&b, c->hnames[i]->data, c->hnames[i]->len);
@@ -8787,12 +8786,15 @@ static void scr_http_client_send_head(ScrHttpClientReq *c, long long body_len) {
     }
     if (transfer) {
       /* "chunked" may sit in any element of an array-valued header */
-      bool chunked = c->hraw[i] != NULL && c->hraw[i]->kind == SCR_DYN_ARR
+      bool chunked = c->hraw[i] != NULL
                          ? false
                          : scr_http_header_has_token(c->hvalues[i], "chunked");
-      if (c->hraw[i] != NULL && c->hraw[i]->kind == SCR_DYN_ARR) {
-        for (size_t k = 0; k < c->hraw[i]->v.arr.len && !chunked; k++) {
-          ScrStr *text = scr_http_header_value_text(c->hnames[i], c->hraw[i]->v.arr.items[k]);
+      if (c->hraw[i] != NULL) {
+        size_t count = (size_t)scr_dyn_arr_len(c->hraw[i]);
+        for (size_t k = 0; k < count && !chunked; k++) {
+          ScrDyn *item = scr_dyn_arr_at(c->hraw[i], (double)k);
+          ScrStr *text = item != NULL ? scr_http_header_value_text(c->hnames[i], item) : NULL;
+          scr_dyn_release(item);
           if (text == NULL) continue;
           chunked = scr_http_header_has_token(text, "chunked");
           scr_str_release(text);

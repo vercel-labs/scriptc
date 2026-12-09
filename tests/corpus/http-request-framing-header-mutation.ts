@@ -45,5 +45,21 @@ await run("empty-then-push", (r) => {
   const a = r.getHeader("content-length") as string[];
   a.push("3");
 }, true);
+await run("hole-array", (r) => {
+  r.setHeader("x-h", ["3"]);
+  const a = r.getHeader("x-h") as string[];
+  a.length = 2;
+}, true);
+await run("reentrant-value", (r) => {
+  r.setHeader("x-h", [
+    "1",
+    {
+      toString(): string {
+        r.removeHeader("x-h");
+        return "2";
+      },
+    },
+  ] as any);
+}, true);
 await run("array-te", (r) => r.setHeader("transfer-encoding", ["chunked"]), true);
 await run("scalar-cl-enddata", (r) => r.setHeader("content-length", "3"), false);

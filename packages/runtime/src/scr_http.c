@@ -8745,16 +8745,36 @@ static void scr_http_client_send_head(ScrHttpClientReq *c, long long body_len) {
       if (count) {
         values = malloc(count * sizeof *values);
         if (values == NULL) scr_http_oom();
-        for (size_t k = 0; k < count; k++) {
-          ScrDyn *item = scr_dyn_index_get(raw, (double)k);
-          ScrStr *text = item != NULL ? scr_http_header_value_text(name, item) : NULL;
-          scr_dyn_release(item);
-          if (text == NULL) {
-            if (scr_exc_pending()) { text = scr_str_new("", 0); }
-            else text = scr_str_new("undefined", 9); /* a hole reads as undefined */
+        /* Accessor-aware, as Node's array iteration is: a hole reads through
+         * the prototype chain and runs its inherited getter here, before
+         * anything is written. Hold the array so a getter that removes this
+         * header cannot free it, and re-read its length after each element
+         * (Node's iterator sees the live length). The header name is our
+         * retained copy, so a getter cannot invalidate it. */
+        ScrDyn *raw_held = raw->rc == SIZE_MAX ? NULL : scr_dyn_retain((ScrDyn *)raw);
+        size_t k = 0;
+        for (;;) {
+          size_t live = (size_t)scr_dyn_arr_len(raw);
+          if (k >= live) break;
+          if (k == count) {
+            size_t grown = count ? count * 2 : 1;
+            ScrStr **bigger = realloc(values, grown * sizeof *bigger);
+            if (bigger == NULL) scr_http_oom();
+            values = bigger;
+            count = grown;
           }
-          values[k] = text;
+          ScrDyn *item = scr_dyn_arr_at(raw, (double)k);
+          ScrStr *text;
+          if (item == NULL || item->kind == SCR_DYN_UNDEF)
+            text = scr_str_new("undefined", 9); /* a hole reads as undefined */
+          else
+            text = scr_http_header_value_text(name, item);
+          scr_dyn_release(item);
+          if (text == NULL) text = scr_str_new("", 0);
+          values[k++] = text;
         }
+        count = k;
+        scr_dyn_release(raw_held);
       }
     }
     snap[nsnap].name = name;

@@ -1169,6 +1169,446 @@ static void function_target_tests(void) {
   scr_dyn_release(answer);
 }
 
+/* ── why a strict assignment through a Proxy failed ──────────────────── */
+
+/* Strict assignment of `symbol` on `proxy`, which must fail; the message
+ * prints for reflect-symbol-proxy.test.ts to compare with Node's. */
+static void strict_refusal(ScrDyn *proxy, ScrDyn *symbol, const char *name) {
+  scr_dyn_key_set_computed(proxy, symbol, scr_dyn_new_num(5));
+  check(scr_exc_pending(), name);
+  scr_exc_print_uncaught();
+  scr_exc_clear();
+}
+
+static ScrDyn *with_prototype(ScrDyn *object, ScrDyn *prototype) {
+  ScrDyn *set = scr_dyn_set_prototype(object, prototype);
+  check(set != NULL && !scr_exc_pending(), "the prototype is set");
+  scr_dyn_release(set);
+  return object;
+}
+
+static void strict_refusal_tests(void) {
+  reset_traps();
+  ScrDyn *symbol = sym_new("s");
+  ScrDyn *getter = make_func(trap_noop, 0, "get");
+  ScrDyn *null = scr_dyn_new_null();
+
+  /* A trapless Proxy names the target that holds the refusing property:
+   * a null-prototype object by its tag, a function by its text. */
+  ScrDyn *bare = with_prototype(scr_dyn_new_obj(), null);
+  define_accessor_target(bare, symbol, getter, true);
+  ScrDyn *bare_handler = scr_dyn_new_obj();
+  ScrDyn *bare_proxy = scr_dyn_proxy_new(bare, bare_handler);
+  strict_refusal(bare_proxy, symbol, "a getter-only property of a null-prototype target refuses the write");
+  scr_dyn_release(bare_proxy);
+  scr_dyn_release(bare_handler);
+  scr_dyn_release(bare);
+
+  ScrDyn *function = make_func(trap_noop, 0, "named");
+  define_accessor_target(function, symbol, getter, true);
+  ScrDyn *function_handler = scr_dyn_new_obj();
+  ScrDyn *function_proxy = scr_dyn_proxy_new(function, function_handler);
+  strict_refusal(function_proxy, symbol, "a getter-only property of a function target refuses the write");
+  scr_dyn_release(function_proxy);
+  scr_dyn_release(function_handler);
+
+  ScrDyn *readonly_function = make_func(trap_noop, 0, "named");
+  define_data_target(readonly_function, symbol, false, true, true);
+  ScrDyn *readonly_function_handler = scr_dyn_new_obj();
+  ScrDyn *readonly_function_proxy = scr_dyn_proxy_new(readonly_function, readonly_function_handler);
+  strict_refusal(readonly_function_proxy, symbol, "a read-only property of a function target refuses the write");
+  scr_dyn_release(readonly_function_proxy);
+  scr_dyn_release(readonly_function_handler);
+  scr_dyn_release(readonly_function);
+  scr_dyn_release(function);
+
+  /* A defineProperty trap that answers false refuses the write with the
+   * Proxy wording, after it ran once. */
+  reset_traps();
+  define_answer = false;
+  ScrDyn *plain = scr_dyn_new_obj();
+  ScrDyn *define_handler = scr_dyn_new_obj();
+  scr_dyn_obj_set(define_handler, "defineProperty", 14, make_func(trap_define, 3, "define"));
+  ScrDyn *define_proxy = scr_dyn_proxy_new(plain, define_handler);
+  strict_refusal(define_proxy, symbol, "a falsish defineProperty trap refuses the write");
+  check(define_calls == 1 && define_saw_symbol, "the refusing defineProperty trap ran once with the symbol");
+  check(!has_symbol(plain, symbol), "the refused write leaves the target alone");
+  scr_dyn_release(define_proxy);
+  scr_dyn_release(define_handler);
+  scr_dyn_release(plain);
+
+  /* The refusing property can be inherited: the target's prototype chain is
+   * walked for it, and the holder is named. */
+  reset_traps();
+  ScrDyn *readonly_proto = scr_dyn_new_obj();
+  define_data_target(readonly_proto, symbol, false, true, true);
+  ScrDyn *readonly_child = with_prototype(scr_dyn_new_obj(), readonly_proto);
+  ScrDyn *readonly_handler = scr_dyn_new_obj();
+  ScrDyn *readonly_proxy = scr_dyn_proxy_new(readonly_child, readonly_handler);
+  strict_refusal(readonly_proxy, symbol, "an inherited read-only property refuses the write");
+  scr_dyn_release(readonly_proxy);
+  scr_dyn_release(readonly_handler);
+  scr_dyn_release(readonly_child);
+  scr_dyn_release(readonly_proto);
+
+  ScrDyn *getter_proto = with_prototype(scr_dyn_new_obj(), null);
+  define_accessor_target(getter_proto, symbol, getter, true);
+  ScrDyn *getter_child = with_prototype(scr_dyn_new_obj(), getter_proto);
+  ScrDyn *getter_handler = scr_dyn_new_obj();
+  ScrDyn *getter_proxy = scr_dyn_proxy_new(getter_child, getter_handler);
+  strict_refusal(getter_proxy, symbol, "an inherited getter-only property refuses the write");
+  scr_dyn_release(getter_proxy);
+  scr_dyn_release(getter_handler);
+  scr_dyn_release(getter_child);
+  scr_dyn_release(getter_proto);
+
+  /* A getOwnPropertyDescriptor trap reporting a non-writable receiver
+   * property keeps Node's redefine wording even with a defineProperty trap. */
+  reset_traps();
+  gopd_mode = GOPD_NON_WRITABLE;
+  ScrDyn *gopd_target = scr_dyn_new_obj();
+  ScrDyn *gopd_handler = receiver_handler(true);
+  ScrDyn *gopd_proxy = scr_dyn_proxy_new(gopd_target, gopd_handler);
+  strict_refusal(gopd_proxy, symbol, "a non-writable receiver descriptor refuses the write");
+  check(define_calls == 0, "a refused receiver descriptor defines nothing");
+  scr_dyn_release(gopd_proxy);
+  scr_dyn_release(gopd_handler);
+  scr_dyn_release(gopd_target);
+
+  scr_dyn_release(null);
+  scr_dyn_release(getter);
+  scr_dyn_release(symbol);
+}
+
+/* ── refusals decided once, where the write fails ────────────────────── */
+
+static int define_getter_reads = 0;
+static ScrDyn *self_deleting_handler; /* borrowed while its trap runs */
+
+/* An accessor `defineProperty` on the handler: each read counts and answers
+ * the recording trap. */
+static ScrDyn *define_trap_getter(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)closure;
+  (void)args;
+  (void)argc;
+  define_getter_reads++;
+  return make_func(trap_define, 3, "define");
+}
+
+/* A defineProperty trap that removes itself from its handler and refuses. */
+static ScrDyn *trap_define_self_deleting(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)closure;
+  (void)args;
+  (void)argc;
+  define_calls++;
+  ScrStr *name = S("defineProperty");
+  scr_dyn_obj_delete_field(self_deleting_handler, name);
+  scr_str_release(name);
+  return scr_dyn_new_bool(false);
+}
+
+static void decided_refusal_tests(void) {
+  ScrDyn *symbol = sym_new("s");
+  ScrDyn *getter = make_func(trap_noop, 0, "get");
+
+  /* The handler's defineProperty is an accessor: the write reads it once,
+   * for the trap call, and the refusal is worded from that call's answer
+   * without reading it again. */
+  reset_traps();
+  define_answer = false;
+  define_getter_reads = 0;
+  ScrDyn *accessor_target = scr_dyn_new_obj();
+  ScrDyn *accessor_handler = scr_dyn_new_obj();
+  scr_dyn_obj_set_accessor(accessor_handler, "defineProperty", 14,
+                           make_func(define_trap_getter, 0, "defineProperty"), NULL);
+  ScrDyn *accessor_proxy = scr_dyn_proxy_new(accessor_target, accessor_handler);
+  strict_refusal(accessor_proxy, symbol, "an accessor defineProperty trap that answers false refuses the write");
+  check(define_getter_reads == 1, "the accessor defineProperty trap is read once");
+  check(define_calls == 1, "the accessor defineProperty trap runs once");
+  check(!has_symbol(accessor_target, symbol), "the refused write leaves the accessor trap's target alone");
+  scr_dyn_release(accessor_proxy);
+  scr_dyn_release(accessor_handler);
+  scr_dyn_release(accessor_target);
+
+  /* A trap that deletes itself before it answers false still refuses with
+   * the Proxy wording: the handler is not asked again afterwards. */
+  reset_traps();
+  ScrDyn *deleting_target = scr_dyn_new_obj();
+  ScrDyn *deleting_handler = scr_dyn_new_obj();
+  scr_dyn_obj_set(deleting_handler, "defineProperty", 14, make_func(trap_define_self_deleting, 3, "define"));
+  self_deleting_handler = deleting_handler;
+  ScrDyn *deleting_proxy = scr_dyn_proxy_new(deleting_target, deleting_handler);
+  strict_refusal(deleting_proxy, symbol, "a self-deleting defineProperty trap that answers false refuses the write");
+  check(define_calls == 1, "the self-deleting defineProperty trap runs once");
+  check(!has_symbol(deleting_target, symbol), "the refused write leaves the self-deleting trap's target alone");
+  self_deleting_handler = NULL;
+  scr_dyn_release(deleting_proxy);
+  scr_dyn_release(deleting_handler);
+  scr_dyn_release(deleting_target);
+
+  /* A getter-only static inherited from a parent function names the parent,
+   * the function that holds it, not the child the walk started from. */
+  ScrDyn *parent = make_func(trap_noop, 0, "parent");
+  define_accessor_target(parent, symbol, getter, true);
+  ScrDyn *child = with_prototype(make_func(trap_noop, 0, "child"), parent);
+  ScrDyn *child_handler = scr_dyn_new_obj();
+  ScrDyn *child_proxy = scr_dyn_proxy_new(child, child_handler);
+  strict_refusal(child_proxy, symbol, "a parent function's getter-only static refuses the write");
+  scr_dyn_release(child_proxy);
+  scr_dyn_release(child_handler);
+  scr_dyn_release(child);
+  scr_dyn_release(parent);
+
+  /* A plain object inheriting a read-only symbol from an Array: V8 names
+   * the object the write started from, and that object's toString is
+   * Array.prototype's, so it prints as `[object Object]`. An inherited
+   * getter-only names the Array that holds it. */
+  ScrDyn *readonly_array = scr_dyn_new_arr();
+  define_data_target(readonly_array, symbol, false, true, true);
+  ScrDyn *readonly_heir = with_prototype(scr_dyn_new_obj(), readonly_array);
+  ScrDyn *readonly_heir_handler = scr_dyn_new_obj();
+  ScrDyn *readonly_heir_proxy = scr_dyn_proxy_new(readonly_heir, readonly_heir_handler);
+  strict_refusal(readonly_heir_proxy, symbol, "a read-only symbol inherited from an Array refuses the write");
+  scr_dyn_release(readonly_heir_proxy);
+  scr_dyn_release(readonly_heir_handler);
+  scr_dyn_release(readonly_heir);
+  scr_dyn_release(readonly_array);
+
+  ScrDyn *getter_array = scr_dyn_new_arr();
+  define_accessor_target(getter_array, symbol, getter, true);
+  ScrDyn *getter_heir = with_prototype(scr_dyn_new_obj(), getter_array);
+  ScrDyn *getter_heir_handler = scr_dyn_new_obj();
+  ScrDyn *getter_heir_proxy = scr_dyn_proxy_new(getter_heir, getter_heir_handler);
+  strict_refusal(getter_heir_proxy, symbol, "a getter-only symbol inherited from an Array refuses the write");
+  scr_dyn_release(getter_heir_proxy);
+  scr_dyn_release(getter_heir_handler);
+  scr_dyn_release(getter_heir);
+  scr_dyn_release(getter_array);
+
+  scr_dyn_release(getter);
+  scr_dyn_release(symbol);
+}
+
+/* ── the tag form reads a data Symbol.toStringTag ────────────────────── */
+
+static int tag_getter_calls = 0;
+
+static ScrDyn *tag_getter(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)closure;
+  (void)args;
+  (void)argc;
+  tag_getter_calls++;
+  ScrStr *text = S("Accessor");
+  ScrDyn *out = scr_dyn_new_str(text);
+  scr_str_release(text);
+  return out;
+}
+
+/* A plain object with its own toString and a read-only symbol `s`: V8
+ * names it by the tag form, `[object <tag>]`. */
+static ScrDyn *tagged_holder(ScrDyn *symbol) {
+  ScrDyn *object = scr_dyn_new_obj();
+  scr_dyn_obj_set(object, "toString", 8, make_func(trap_noop, 0, "toString"));
+  define_data_target(object, symbol, false, true, true);
+  return object;
+}
+
+
+/* Sets a data @@toStringTag string on `object`. */
+static void set_tag(ScrDyn *object, ScrDyn *tag_key, const char *text) {
+  ScrStr *string = S(text);
+  ScrDyn *tag = scr_dyn_new_str(string);
+  scr_str_release(string);
+  scr_dyn_key_set_computed(object, tag_key, tag); /* borrows the value */
+  scr_dyn_release(tag);
+  check(!scr_exc_pending(), "the data tag is set");
+}
+
+/* strict_refusal through a trapless Proxy of `target`. */
+static void strict_refusal_on(ScrDyn *target, ScrDyn *symbol, const char *name) {
+  ScrDyn *handler = scr_dyn_new_obj();
+  ScrDyn *proxy = scr_dyn_proxy_new(target, handler);
+  strict_refusal(proxy, symbol, name);
+  scr_dyn_release(proxy);
+  scr_dyn_release(handler);
+}
+
+/* A Proxy target cannot be an Array, so an Array is named as the holder of
+ * a getter-only symbol `s` a plain target inherits from it: the strict write
+ * through a trapless Proxy of the heir names `array`. */
+static void array_getter_refusal(ScrDyn *array, ScrDyn *symbol, const char *name) {
+  ScrDyn *noop = make_func(trap_noop, 0, "get");
+  define_accessor_target(array, symbol, noop, true);
+  scr_dyn_release(noop);
+  ScrDyn *heir = scr_dyn_new_obj();
+  ScrDyn *set = scr_dyn_set_prototype(heir, array);
+  check(set != NULL && !scr_exc_pending(), "the Array prototype is set");
+  scr_dyn_release(set);
+  strict_refusal_on(heir, symbol, name);
+  scr_dyn_release(heir);
+}
+
+static void to_string_tag_tests(void) {
+  if (!scr_dyn_to_string_tag_symbol() && scr_sym_well_known_make_hook)
+    scr_sym_well_known_make_hook("toStringTag", 11);
+  ScrDyn *tag_key = (ScrDyn *)scr_dyn_to_string_tag_symbol();
+  check(tag_key != NULL, "Symbol.toStringTag is installed");
+  if (!tag_key) return;
+  ScrDyn *symbol = sym_new("s");
+
+  /* A data @@toStringTag string names the holder: `[object Whoa]`. */
+  ScrDyn *data_target = tagged_holder(symbol);
+  ScrStr *whoa = S("Whoa");
+  ScrDyn *whoa_tag = scr_dyn_new_str(whoa);
+  scr_str_release(whoa);
+  scr_dyn_key_set_computed(data_target, tag_key, whoa_tag); /* borrows the value */
+  scr_dyn_release(whoa_tag);
+  check(!scr_exc_pending(), "the data tag is set");
+  ScrDyn *data_handler = scr_dyn_new_obj();
+  ScrDyn *data_proxy = scr_dyn_proxy_new(data_target, data_handler);
+  strict_refusal(data_proxy, symbol, "a read-only symbol of a data-tagged target refuses the write");
+  scr_dyn_release(data_proxy);
+  scr_dyn_release(data_handler);
+  scr_dyn_release(data_target);
+
+  /* An accessor @@toStringTag is never run: the name stays `[object Object]`. */
+  tag_getter_calls = 0;
+  ScrDyn *accessor_target = tagged_holder(symbol);
+  ScrDyn *getter = make_func(tag_getter, 0, "get");
+  define_accessor_target(accessor_target, tag_key, getter, true);
+  ScrDyn *accessor_handler = scr_dyn_new_obj();
+  ScrDyn *accessor_proxy = scr_dyn_proxy_new(accessor_target, accessor_handler);
+  strict_refusal(accessor_proxy, symbol, "a read-only symbol of an accessor-tagged target refuses the write");
+  check(tag_getter_calls == 0, "naming the holder never runs the @@toStringTag getter");
+  scr_dyn_release(accessor_proxy);
+  scr_dyn_release(accessor_handler);
+  scr_dyn_release(accessor_target);
+
+  /* An Array is named by the tag form too: an own data @@toStringTag string
+   * names it, and an accessor or a non-string value leaves `[object Array]`
+   * without running anything. */
+  tag_getter_calls = 0;
+  ScrDyn *tagged_array = scr_dyn_new_arr();
+  set_tag(tagged_array, tag_key, "ArrTag");
+  array_getter_refusal(tagged_array, symbol, "a getter-only symbol of a data-tagged Array refuses the write");
+  scr_dyn_release(tagged_array);
+
+  ScrDyn *accessor_array = scr_dyn_new_arr();
+  define_accessor_target(accessor_array, tag_key, getter, true);
+  array_getter_refusal(accessor_array, symbol, "a getter-only symbol of an accessor-tagged Array refuses the write");
+  check(tag_getter_calls == 0, "naming an Array never runs its @@toStringTag getter");
+  scr_dyn_release(accessor_array);
+
+  ScrDyn *number_array = scr_dyn_new_arr();
+  ScrDyn *number_tag = scr_dyn_new_num(5);
+  scr_dyn_key_set_computed(number_array, tag_key, number_tag); /* borrows the value */
+  scr_dyn_release(number_tag);
+  array_getter_refusal(number_array, symbol, "a getter-only symbol of a number-tagged Array refuses the write");
+  scr_dyn_release(number_array);
+
+  /* A data @@toStringTag on Object.prototype is inherited through the
+   * implicit prototype: an Array and a tag-form object name it, while a
+   * plain object whose toString is Object.prototype's keeps `#<Object>`. */
+  ScrDyn *object_prototype = scr_dyn_object_prototype();
+  set_tag(object_prototype, tag_key, "ProtoTag");
+  ScrDyn *proto_array = scr_dyn_new_arr();
+  array_getter_refusal(proto_array, symbol, "a getter-only symbol of an Array under a tagged Object.prototype refuses the write");
+  scr_dyn_release(proto_array);
+  ScrDyn *proto_object = tagged_holder(symbol);
+  strict_refusal_on(proto_object, symbol, "a read-only symbol of a tag-form object under a tagged Object.prototype refuses the write");
+  scr_dyn_release(proto_object);
+  ScrDyn *class_object = scr_dyn_new_obj();
+  define_data_target(class_object, symbol, false, true, true);
+  strict_refusal_on(class_object, symbol, "a read-only symbol of a plain object under a tagged Object.prototype refuses the write");
+  scr_dyn_release(class_object);
+
+  /* An accessor tag on Object.prototype is never run either. */
+  scr_dyn_obj_delete_symbol_field(object_prototype, tag_key);
+  define_accessor_target(object_prototype, tag_key, getter, true);
+  ScrDyn *accessor_proto_array = scr_dyn_new_arr();
+  array_getter_refusal(accessor_proto_array, symbol, "a getter-only symbol of an Array under an accessor-tagged Object.prototype refuses the write");
+  check(tag_getter_calls == 0, "naming the holder never runs Object.prototype's @@toStringTag getter");
+  scr_dyn_release(accessor_proto_array);
+  scr_dyn_obj_delete_symbol_field(object_prototype, tag_key);
+
+  /* Object.setPrototypeOf(Array.prototype, null): an array's chain ends at
+   * Array.prototype, so Object.prototype's tag is out of reach and the
+   * array keeps `[object Array]`. */
+  set_tag(object_prototype, tag_key, "ProtoTag");
+  ScrDyn *array_prototype = scr_dyn_array_prototype_base();
+  ScrDyn *null_value = scr_dyn_new_null();
+  ScrDyn *cut = scr_dyn_set_prototype(array_prototype, null_value);
+  check(cut != NULL && !scr_exc_pending(), "Array.prototype's prototype is set to null");
+  scr_dyn_release(cut);
+  scr_dyn_release(null_value);
+  ScrDyn *cut_array = scr_dyn_new_arr();
+  array_getter_refusal(cut_array, symbol, "a getter-only symbol of an Array under a null-prototype Array.prototype refuses the write");
+  scr_dyn_release(cut_array);
+  ScrDyn *restored = scr_dyn_set_prototype(array_prototype, object_prototype);
+  check(restored != NULL && !scr_exc_pending(), "Array.prototype's prototype is restored");
+  scr_dyn_release(restored);
+  scr_dyn_obj_delete_symbol_field(object_prototype, tag_key);
+
+  /* Object.setPrototypeOf(Array.prototype, arr): `arr` reaches
+   * Array.prototype through its implicit prototype, so the link would close
+   * a loop. It is refused as cyclic, Array.prototype keeps its prototype,
+   * and naming an array's holder still terminates. */
+  ScrDyn *cyclic_array = scr_dyn_new_arr();
+  ScrDyn *cycled = scr_dyn_set_prototype(array_prototype, cyclic_array);
+  check(cycled == NULL && scr_exc_pending(), "Object.setPrototypeOf(Array.prototype, arr) is refused as cyclic");
+  scr_exc_print_uncaught();
+  scr_exc_clear();
+  scr_dyn_release(cycled);
+  check(array_prototype->prototype == object_prototype, "Array.prototype keeps its prototype after the cyclic refusal");
+  array_getter_refusal(cyclic_array, symbol, "a getter-only symbol of an Array after the cyclic refusal refuses the write");
+  scr_dyn_release(cyclic_array);
+  scr_dyn_release(array_prototype);
+
+  /* A loop linked around scr_dyn_set_prototype's check (the fields set
+   * directly) still names its holder: the walk stops at the loop and gives
+   * the tag form. */
+  ScrDyn *loop_a = scr_dyn_new_obj();
+  ScrDyn *loop_b = scr_dyn_new_obj();
+  define_data_target(loop_a, symbol, false, true, true);
+  loop_a->prototype = scr_dyn_retain(loop_b);
+  loop_b->prototype = scr_dyn_retain(loop_a);
+  strict_refusal_on(loop_a, symbol, "a read-only symbol of an object on a prototype loop refuses the write");
+  scr_dyn_release(loop_a->prototype);
+  loop_a->prototype = NULL;
+  scr_dyn_release(loop_b->prototype);
+  loop_b->prototype = NULL;
+  scr_dyn_release(loop_b);
+  scr_dyn_release(loop_a);
+
+  /* Object.prototype's own toString replaced: a plain object's toString is
+   * no longer the builtin, so it leaves `#<Object>` for the tag form and
+   * names Object.prototype's data tag. */
+  set_tag(object_prototype, tag_key, "ObjectProto");
+  scr_dyn_obj_set(object_prototype, "toString", 8, make_func(trap_noop, 0, "toString"));
+  ScrDyn *override_object = scr_dyn_new_obj();
+  define_data_target(override_object, symbol, false, true, true);
+  strict_refusal_on(override_object, symbol, "a read-only symbol of a plain object under a replaced Object.prototype.toString refuses the write");
+  scr_dyn_release(override_object);
+  ScrStr *to_string_key = S("toString");
+  scr_dyn_obj_delete_field(object_prototype, to_string_key);
+  scr_str_release(to_string_key);
+  /* Deleting the C table entry is fixture cleanup: it restores the runtime's
+   * implicit builtin Object.prototype.toString, which is never an own entry
+   * of that table, so the same object is `#<Object>` again. (In JS,
+   * `delete Object.prototype.toString` removes the builtin itself; this does
+   * not model that.) */
+  ScrDyn *restored_object = scr_dyn_new_obj();
+  define_data_target(restored_object, symbol, false, true, true);
+  strict_refusal_on(restored_object, symbol, "a read-only symbol of a plain object under the restored Object.prototype.toString refuses the write");
+  scr_dyn_release(restored_object);
+  scr_dyn_obj_delete_symbol_field(object_prototype, tag_key);
+  check(!has_symbol(object_prototype, tag_key), "Object.prototype's @@toStringTag is removed after the test");
+  scr_dyn_release(object_prototype);
+  scr_dyn_release(getter);
+
+  scr_dyn_release(symbol);
+}
+
 int main(void) {
   scr_init();
   receiver_tests();
@@ -1186,6 +1626,9 @@ int main(void) {
   field_order_tests();
   callable_accessor_tests();
   function_target_tests();
+  strict_refusal_tests();
+  decided_refusal_tests();
+  to_string_tag_tests();
   printf("%d/%d checks passed\n", checks - failures, checks);
   return failures == 0 ? 0 : 1;
 }

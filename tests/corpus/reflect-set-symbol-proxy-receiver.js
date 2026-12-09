@@ -360,3 +360,65 @@ try {
   console.log("sealed strict", error instanceof TypeError, error.message);
 }
 console.log("sealed untouched", Object.getOwnPropertyDescriptor(sealedTarget, key));
+
+// Strict assignment through a Proxy reports why the write failed as Node
+// does: the target, or the prototype that holds the refusing property, is
+// named the way V8 names it, and a defineProperty trap that answers false
+// gets the Proxy wording.
+function strictWrite(label, target) {
+  try {
+    strictSealedWrite(target, key, 4);
+    console.log(label, "written");
+  } catch (error) {
+    console.log(label, error instanceof TypeError, error.message);
+  }
+}
+const getterOnly = (object) => Object.defineProperty(object, key, { get() { return 1; }, configurable: true });
+const readOnly = (object) => Object.defineProperty(object, key, { value: 1, writable: false, configurable: true });
+class Holder {}
+strictWrite("getter plain", new Proxy(getterOnly({}), {}));
+strictWrite("getter null-prototype", new Proxy(getterOnly(Object.create(null)), {}));
+strictWrite("getter function", new Proxy(getterOnly(function named() {}), {}));
+strictWrite("getter class instance", new Proxy(getterOnly(new Holder()), {}));
+strictWrite("read-only null-prototype", new Proxy(readOnly(Object.create(null)), {}));
+strictWrite("read-only function", new Proxy(readOnly(function named() {}), {}));
+strictWrite("define refused", new Proxy({}, { defineProperty() { return false; } }));
+const refusedTarget = { [key]: 0 };
+strictWrite("define refused existing", new Proxy(refusedTarget, { defineProperty() { return false; } }));
+console.log("define refused untouched", refusedTarget[key]);
+strictWrite("inherited read-only", new Proxy(Object.create(readOnly({})), {}));
+strictWrite("inherited getter", new Proxy(Object.create(getterOnly({})), {}));
+strictWrite("inherited read-only null-prototype", new Proxy(Object.create(readOnly(Object.create(null))), {}));
+strictWrite("inherited getter class", new Proxy(Object.create(getterOnly(new Holder())), {}));
+
+// The refusal is decided once, where the write fails: an accessor
+// defineProperty trap is read once, a trap that deletes itself before
+// answering false keeps the Proxy wording, a getter-only static inherited
+// from a parent function names the parent, and a plain object inheriting a
+// read-only symbol from an Array is named itself (its toString is the
+// Array's), while an inherited getter-only names the Array.
+let defineTrapReads = 0;
+const accessorDefineHandler = {};
+Object.defineProperty(accessorDefineHandler, "defineProperty", {
+  get() {
+    defineTrapReads++;
+    return () => false;
+  },
+});
+strictWrite("define accessor trap", new Proxy({}, accessorDefineHandler));
+console.log("define accessor trap reads", defineTrapReads);
+const selfDeletingHandler = {
+  defineProperty() {
+    delete selfDeletingHandler.defineProperty;
+    return false;
+  },
+};
+strictWrite("define self-deleting trap", new Proxy({}, selfDeletingHandler));
+console.log("define self-deleting trap gone", !("defineProperty" in selfDeletingHandler));
+function parentStatics() {}
+getterOnly(parentStatics);
+function childStatics() {}
+Object.setPrototypeOf(childStatics, parentStatics);
+strictWrite("inherited getter parent function", new Proxy(childStatics, {}));
+strictWrite("inherited read-only array", new Proxy(Object.create(readOnly([])), {}));
+strictWrite("inherited getter array", new Proxy(Object.create(getterOnly([])), {}));

@@ -102,6 +102,16 @@ test("dispatch entries are not also listed as own-field materializers", () => {
   for (const fn of DISPATCH_LIB_FN_NAMES) expect(VERIFIED_OWN_FIELD_LIB_FNS, fn).not.toContain(fn);
 });
 
+test("JSON.stringify is classified by its call, not its name", () => {
+  // Its replacer decides: with none it copies own enumerable fields, but a
+  // property list (or a replacer function) Gets keys on the value, and a
+  // class's prototype getter named there runs. Only a scan that proves a
+  // call has no replacer may take the own-fields path.
+  expect(classifyDynamicConsumer("json.stringifyValue")).toBe("open");
+  expect(classifyDynamicConsumer("json.stringifyReplacer")).toBe("open");
+  expect(VERIFIED_OWN_FIELD_LIB_FNS).not.toContain("json.stringifyValue");
+});
+
 test("a consumer not in the table defaults to open", () => {
   for (const fn of VERIFIED_OWN_FIELD_LIB_FNS) {
     expect(classifyDynamicConsumer(fn)).toBe("own-fields");

@@ -41,7 +41,6 @@ const DISPATCH_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
  * `packages/compiler/test/dynamic-member-builtins-audit.test.ts` checks each
  * name against its runtime definition. */
 const OWN_FIELD_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
-  "json.stringifyValue",
   "dyn.objKeys",
   "dyn.objValues",
   "dyn.objEntries",
@@ -52,6 +51,11 @@ const OWN_FIELD_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   "dyn.getOwnPropertyDescriptor",
   "dyn.hasOwn",
 ]);
+
+/* `JSON.stringify` is not classified by name: with no replacer it copies own
+ * enumerable fields, but an array replacer names keys it Gets on the value —
+ * including a class's prototype getters — so a JSON.stringify consumer stays
+ * open unless a scan proves the call has no replacer. */
 
 /** The library calls whose runtime bodies must not read a class view, for the
  * audit test. */

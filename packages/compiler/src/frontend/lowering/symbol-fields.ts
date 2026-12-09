@@ -282,6 +282,44 @@ function computeTableImmutability(
     lowerer.checker.getSymbolAtLocation(node);
   const classValue = (node: ts.Expression): ts.Symbol | null =>
     ts.isIdentifier(node) ? lowerer.resolveValueSymbol(node) : null;
+  // A constructor passed to other code can mutate its static symbol table
+  // there (`register(Table)` then `Table.Symbol.Tag = …`), which no
+  // in-program write shows. The declaring class and every program subclass
+  // are watched: only contexts that cannot hand the constructor value to
+  // unknown code keep folding sound (heritage, `new`, `instanceof`, a
+  // static member read, a type).
+  const classSymbols = new Set<ts.Symbol>();
+  if (classSym !== null) classSymbols.add(classSym);
+  const classInfo = classSym !== null ? lowerer.classBySymbol.get(classSym) : undefined;
+  if (classInfo !== undefined)
+    for (const other of lowerer.classes.values()) {
+      if (other.def.name === classInfo.def.name || other.decl?.name === undefined) continue;
+      if (!lowerer.isSubclassOf(other.def.name, classInfo.def.name)) continue;
+      const subclass = lowerer.checker.getSymbolAtLocation(other.decl.name);
+      if (subclass !== undefined) classSymbols.add(subclass);
+    }
+  const classEscapes = (node: ts.Identifier): boolean => {
+    const parent = node.parent;
+    if (parent === undefined) return true;
+    if (ts.isImportSpecifier(parent) || ts.isImportClause(parent) || ts.isExportSpecifier(parent))
+      return false;
+    // The declaration's own name is a binding, not a value use.
+    if (ts.isClassLikeDeclaration(parent) && parent.name === node) return false;
+    // The receiver of a member read (and a member name or key, which is not
+    // a class reference) never hands the constructor to other code.
+    if (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) return false;
+    if (ts.isNewExpression(parent)) return parent.expression !== node;
+    if (
+      ts.isBinaryExpression(parent) &&
+      parent.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword
+    )
+      return parent.right !== node;
+    // `class X extends C` evaluates the constructor without handing it to
+    // other code; type positions read no value at run time.
+    if (ts.isExpressionWithTypeArguments(parent) || ts.isTypeReferenceNode(parent)) return false;
+    if (ts.isTypeQueryNode(parent) || ts.isQualifiedName(parent)) return false;
+    return true;
+  };
   for (const sf of lowerer.program.getImplementationSourceFiles()) {
     if (sf.isDeclarationFile) continue;
     let written = false;
@@ -346,6 +384,17 @@ function computeTableImmutability(
           ts.isStringLiteralLike(node.argumentExpression) &&
           node.argumentExpression.text === tableName &&
           symbolOf(node.expression) === tablePropSym
+        ) {
+          written = true;
+          return "stop";
+        }
+      } else if (ts.isIdentifier(node) && classSymbols.size > 0) {
+        const symbol = lowerer.resolveValueSymbol(node);
+        if (
+          symbol !== null &&
+          classSymbols.has(symbol) &&
+          symbol.valueDeclaration !== node &&
+          classEscapes(node)
         ) {
           written = true;
           return "stop";

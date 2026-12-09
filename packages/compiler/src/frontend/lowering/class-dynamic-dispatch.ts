@@ -5416,6 +5416,11 @@ export class ClassDynamicDispatch {
         const key = JSON.stringify([
           invoke.method,
           invoke.args.length,
+          // A spread call packs its arguments differently from a plain call
+          // of the same arity; the helper's parameter list and its static
+          // dispatch arm must not be shared between them (or between two
+          // spread sites with different positions/spellings).
+          ...(invoke.spreads ?? []).map((spread) => `${spread.arg}:${spread.what}`),
           iterator?.fn,
           ...(iterator?.args.slice(1).map((argument) => typeKey(argument.type)) ?? []),
         ]);

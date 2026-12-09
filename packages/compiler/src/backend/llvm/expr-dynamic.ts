@@ -288,15 +288,15 @@ export function emitDynamicExpr(
       if (e.spreads !== undefined && e.spreads.length > 0) {
         // `recv.m(...xs)`: pack the arguments left-to-right (spread
         // positions flatten their dyn arrays, throwing V8's spread-call
-        // TypeError for non-iterable kinds) and apply the PREPARED method
-        // through them with `this` bound to the receiver — the argument
-        // list evaluation follows the method read, as JS orders it.
+        // TypeError for non-iterable kinds) and run the call through the
+        // prepared method — or, when it is NULL, full method dispatch
+        // (arrays and native handles), with `this` bound to the receiver.
+        // The argument list evaluation follows the method read, as JS
+        // orders it.
         host.declare(`declare ptr @scr_dyn_new_arr()`);
         host.declare(`declare void @scr_dyn_arr_push(ptr, ptr)`);
         host.declare(`declare void @scr_dyn_arr_push_spread(ptr, ptr, ptr)`);
-        host.declare(`declare ptr @scr_dyn_apply(ptr, ptr, ptr)`);
-        host.declare(`declare void @scr_dyn_this_push_dyn(ptr)`);
-        host.declare(`declare void @scr_dyn_this_pop()`);
+        host.declare(`declare ptr @scr_dyn_invoke_prepared_spread(ptr, ptr, ptr, ptr, ptr)`);
         const spreadAt = new Map(e.spreads.map((s) => [s.arg, s.what]));
         const pack = B.tmp();
         B.line(`${pack} = call ptr @scr_dyn_new_arr()`);
@@ -315,10 +315,10 @@ export function emitDynamicExpr(
           }
         });
         const name = dynInvokeCalleeName(host, e);
-        B.line(`call void @scr_dyn_this_push_dyn(ptr ${recv.name})`);
         const t = B.tmp();
-        B.line(`${t} = call ptr @scr_dyn_apply(ptr ${prepared}, ptr ${pack}, ptr ${name})`);
-        B.line("call void @scr_dyn_this_pop()");
+        B.line(
+          `${t} = call ptr @scr_dyn_invoke_prepared_spread(ptr ${recv.name}, ptr ${prepared}, ptr ${host.cstr(e.method)}, ptr ${pack}, ptr ${name})`,
+        );
         const out = host.own({ name: t, type: e.type });
         host.emitPendingCheck();
         return out;

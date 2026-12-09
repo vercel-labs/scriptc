@@ -14551,7 +14551,9 @@ function lowerDynamicGenericMemberCall(
     receiver = lowerer.coerceToExpected(recvValue, DYN);
   else return null;
   const loc = locOf(call);
-  const invoked = lowerDynGenericInvoke(lowerer, call, access, name, receiver, loc);
+  const invoked = lowerDynGenericInvoke(lowerer, call, access, name, receiver, loc, (arg) =>
+    lowerer.lowerExprExpecting(arg, DYN),
+  );
   const resultType = lowerer.irTypeOf(call);
   // A void method's result stays the runtime's untyped value (a class may
   // implement it with a method that returns one, which JavaScript passes on).
@@ -14571,7 +14573,7 @@ function lowerDynGenericInvoke(
   name: string,
   receiver: IrExpr,
   loc: SrcLoc,
-  lowerArg: (node: ts.Expression) => IrExpr = (node) => lowerer.lowerExprExpecting(node, DYN),
+  lowerArg: (node: ts.Expression) => IrExpr,
 ): IrExpr {
   const calleeName = v8CalleeText(access);
   if (!call.arguments.nodes.some(ts.isSpreadElement))

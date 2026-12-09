@@ -5147,6 +5147,52 @@ export function lowerFileInit(
         loc: action.loc,
       });
     };
+    // Module-scope `var` hoisting runs BEFORE any dependency: ECMAScript
+    // instantiates every module of the graph (module `var` bindings read
+    // undefined) before any body evaluates, so a dependency that reads the
+    // binding during its own evaluation must already see undefined rather
+    // than the storage's NULL. The run-once guard above returns on a
+    // cache-hit revisit before these assigns, so they never reset a live
+    // binding. Undefined-armed slots hold the interned undefined;
+    // checked-dynamic slots hold the dyn undefined the same way.
+    // A union slot the body retypes checked-dynamic (lowerVarDecl: a
+    // JavaScript var initialized with an existing checked-dynamic object)
+    // gets the dyn undefined once the body has lowered.
+    const unionEntryInits: { at: number; g: IrGlobal }[] = [];
+    // A retyping pass (the JavaScript hoisted read's operator widening) can
+    // give a module binding checked-dynamic storage after collection noted
+    // it. A NULL dyn slot is a trap, not undefined, so every mutable dyn
+    // global this module declares holds the dyn undefined from module entry
+    // like the noted ones.
+    const entryInits = [...(lowerer.varGlobalEntryInits.get(sf) ?? [])];
+    const entryInitIds = new Set(entryInits.map((g) => g.id));
+    for (const g of lowerer.globalsList) {
+      if (entryInitIds.has(g.id) || !g.mutable || g.type.kind !== "dyn") continue;
+      // A lexical binding keeps its NULL TDZ sentinel: its early reads are
+      // checked, not answered with undefined.
+      if (g.tdz !== undefined || g.initFlag !== undefined) continue;
+      if (g.source?.scope.file !== sf.fileName) continue;
+      entryInits.push(g);
+      entryInitIds.add(g.id);
+    }
+    for (const g of entryInits) {
+      if (g.type.kind !== "union" && g.type.kind !== "dyn") continue;
+      const wrapped =
+        g.type.kind === "dyn" ? dynUndefinedExpr(loc0) : lowerer.unassignedSlotInit(g.type, loc0);
+      if (wrapped) {
+        if (g.type.kind === "union") unionEntryInits.push({ at: header.length, g });
+        // A let global whose early reads are checked (initFlag) only
+        // gets its storage filled here: this is not the source write, so
+        // it must neither run the TDZ check nor set the flag.
+        header.push({
+          kind: "assign",
+          localId: g.id,
+          value: wrapped,
+          ...(g.initFlag !== undefined ? { initializes: true as const } : {}),
+          loc: loc0,
+        });
+      }
+    }
     for (const { stmt, dep } of orderedImportsOf(lowerer.program, sf)) {
       const island = islandActions?.get(stmt);
       if (island !== undefined) {
@@ -5305,49 +5351,6 @@ export function lowerFileInit(
         },
         loc: load.loc,
       });
-    }
-    // Module-scope `var` hoisting: undefined-armed var globals hold the
-    // interned undefined from module entry (before any body statement —
-    // a function called above the declaration reads `undefined`, exactly
-    // Node); checked-dynamic var globals hold the dyn undefined the same
-    // way. After the guard: a cache-hit revisit must not reset them.
-    // A union slot the body retypes checked-dynamic (lowerVarDecl: a
-    // JavaScript var initialized with an existing checked-dynamic object)
-    // gets the dyn undefined once the body has lowered.
-    const unionEntryInits: { at: number; g: IrGlobal }[] = [];
-    // A retyping pass (the JavaScript hoisted read's operator widening) can
-    // give a module binding checked-dynamic storage after collection noted
-    // it. A NULL dyn slot is a trap, not undefined, so every mutable dyn
-    // global this module declares holds the dyn undefined from module entry
-    // like the noted ones.
-    const entryInits = [...(lowerer.varGlobalEntryInits.get(sf) ?? [])];
-    const entryInitIds = new Set(entryInits.map((g) => g.id));
-    for (const g of lowerer.globalsList) {
-      if (entryInitIds.has(g.id) || !g.mutable || g.type.kind !== "dyn") continue;
-      // A lexical binding keeps its NULL TDZ sentinel: its early reads are
-      // checked, not answered with undefined.
-      if (g.tdz !== undefined || g.initFlag !== undefined) continue;
-      if (g.source?.scope.file !== sf.fileName) continue;
-      entryInits.push(g);
-      entryInitIds.add(g.id);
-    }
-    for (const g of entryInits) {
-      if (g.type.kind !== "union" && g.type.kind !== "dyn") continue;
-      const wrapped =
-        g.type.kind === "dyn" ? dynUndefinedExpr(loc0) : lowerer.unassignedSlotInit(g.type, loc0);
-      if (wrapped) {
-        if (g.type.kind === "union") unionEntryInits.push({ at: header.length, g });
-        // A let global whose early reads are checked (initFlag) only
-        // gets its storage filled here: this is not the source write, so
-        // it must neither run the TDZ check nor set the flag.
-        header.push({
-          kind: "assign",
-          localId: g.id,
-          value: wrapped,
-          ...(g.initFlag !== undefined ? { initializes: true as const } : {}),
-          loc: loc0,
-        });
-      }
     }
     const prelude = lowerer.jsonInitActions.get(sf) ?? [];
     // Class STATIC readonly fields, static BLOCKS, and class DECORATORS

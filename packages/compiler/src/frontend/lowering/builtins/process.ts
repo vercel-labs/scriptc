@@ -304,6 +304,96 @@ export function programPatchesStdio(lowerer: Lowerer): boolean {
   return found;
 }
 
+/** Whether the program writes `process.hrtime` or `process.hrtime.bigint`
+ * (any assignment operator, delete, or increment/decrement targeting the
+ * property). A direct `process.hrtime.bigint()` call site compiles to the
+ * runtime's clock; that is only Node's answer while no replacement can be
+ * installed, so a program that writes either property sends every such
+ * site down the dynamic call instead, which reads the live member. Cached
+ * per program. */
+export function programPatchesHrtime(lowerer: Lowerer): boolean {
+  if (lowerer.patchesHrtime !== null) return lowerer.patchesHrtime;
+  let found = false;
+  /** A value that can be the hrtime object: the global member itself
+   * (through parentheses and erased casts), or any other value of an
+   * untyped type — a first-class process.hrtime is a dynamic value, so an
+   * alias of it is dynamic too. */
+  const isHrtimeValue = (recv: ts.Expression): boolean => {
+    const bare = withoutParenthesesTypeWrappers(recv);
+    if (ts.isPropertyAccessExpression(bare)) {
+      if (lowerer.stdlibGlobalMember(bare, "process") === "hrtime") return true;
+    }
+    // An arbitrary receiver's mapping is a query, never a commit: a checker
+    // panic (the type has no readable form) is not a patch site.
+    try {
+      const type = lowerer.typeOf(recv);
+      if ((type.flags & ts.TypeFlags.Any) !== 0) return true;
+      return lowerer.mapTypeOf(type)?.kind === "dyn";
+    } catch (e) {
+      if (!isCheckerPanic(e)) throw e;
+      return false;
+    }
+  };
+  const isTarget = (node: ts.Expression): boolean => {
+    if (!ts.isPropertyAccessExpression(node)) return false;
+    if (node.name.text === "hrtime")
+      return lowerer.stdlibGlobalMember(node, "process") === "hrtime";
+    if (node.name.text === "bigint") return isHrtimeValue(node.expression);
+    return false;
+  };
+  /** Object.assign/defineProperty/Reflect.set on the hrtime value (or on an
+   * untyped value, which may hold it) can install the member too. */
+  const isMemberInstall = (node: ts.CallExpression): boolean => {
+    const callee = node.expression;
+    if (!ts.isPropertyAccessExpression(callee) || !ts.isIdentifier(callee.expression)) return false;
+    const base = callee.expression.text;
+    const method = callee.name.text;
+    const installs =
+      (base === "Object" &&
+        (method === "assign" || method === "defineProperty" || method === "defineProperties")) ||
+      (base === "Reflect" && method === "set");
+    const target = node.arguments.nodes[0];
+    return installs && target !== undefined && isHrtimeValue(target);
+  };
+  const walk = (node: ts.Node): void => {
+    if (found) return;
+    if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+      node.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
+      isTarget(node.left)
+    ) {
+      found = true;
+      return;
+    }
+    if (ts.isDeleteExpression(node) && isTarget(node.expression)) {
+      found = true;
+      return;
+    }
+    if (
+      ts.isPrefixUnaryExpression(node) &&
+      (node.operator === ts.SyntaxKind.PlusPlusToken ||
+        node.operator === ts.SyntaxKind.MinusMinusToken) &&
+      isTarget(node.operand)
+    ) {
+      found = true;
+      return;
+    }
+    if (ts.isCallExpression(node) && isMemberInstall(node)) {
+      found = true;
+      return;
+    }
+    ts.forEachChild(node, walk);
+  };
+  for (const sf of lowerer.program.getImplementationSourceFiles()) {
+    if (sf.isDeclarationFile) continue;
+    walk(sf);
+    if (found) break;
+  }
+  lowerer.patchesHrtime = found;
+  return found;
+}
+
 /** The pinned Node release the runtime reports as process.versions.node
  * (packages/runtime/src/scr_lib.c SCR_NODE_COMPAT_VERSION, kept equal to
  * internal/compatibility/node-v24.json by test/node-pin.test.ts). */
@@ -2559,11 +2649,14 @@ export function lowerProcessMethodCall(
   // object's key lookup and closure call. The member answers the same
   // function (scr_process_hrtime_value's bigint calls this one), so a
   // stored value still takes the dynamic path; Node ignores the call's
-  // arguments, which are evaluated here for their side effects alone.
+  // arguments, which are evaluated here for their side effects alone. A
+  // program that writes the property keeps the dynamic call, which reads
+  // whatever was installed there, as Node does.
   if (
     access.name.text === "bigint" &&
     ts.isPropertyAccessExpression(access.expression) &&
     lowerer.stdlibGlobalMember(access.expression, "process") === "hrtime" &&
+    !programPatchesHrtime(lowerer) &&
     !call.arguments.nodes.some(ts.isSpreadElement)
   ) {
     const loc = locOf(call);
@@ -2577,9 +2670,11 @@ export function lowerProcessMethodCall(
     if (call.arguments.nodes.length === 0) return callExpr;
     return {
       kind: "seqExpr",
-      stmts: call.arguments.nodes.map(
-        (arg): IrStmt => ({ kind: "exprStmt", expr: lowerer.lowerExpr(arg), loc: locOf(arg) }),
-      ),
+      stmts: call.arguments.nodes.map((arg): IrStmt => ({
+        kind: "exprStmt",
+        expr: lowerer.lowerExpr(arg),
+        loc: locOf(arg),
+      })),
       result: callExpr,
       type: BIGINT_T,
       loc,

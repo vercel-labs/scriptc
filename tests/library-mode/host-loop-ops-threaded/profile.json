@@ -24,7 +24,15 @@
   },
   "host_operations": [{ "name": "echo" }],
   "exports": [
-    { "export": "one", "symbol": "hlt_one", "params": [], "returns": "void" },
-    { "export": "summary", "symbol": "hlt_summary", "params": [], "returns": "f64" }
+    { "export": "one", "symbol": "hlt_one", "params": ["f64"], "returns": "void" },
+    { "export": "holdOne", "symbol": "hlt_hold_one", "params": [], "returns": "void" },
+    { "export": "overflow", "symbol": "hlt_overflow", "params": [], "returns": "void" },
+    { "export": "summary", "symbol": "hlt_summary", "params": [], "returns": "f64" },
+    {
+      "export": "overflowResult",
+      "symbol": "hlt_overflow_result",
+      "params": [],
+      "returns": "f64"
+    }
   ]
 }

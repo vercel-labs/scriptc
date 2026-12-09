@@ -250,6 +250,7 @@ void scr_host_loop_export_checkpoint(void) {
   scr_host_loop_store_state(SCR_HL_IDLE);
 }
 
+
 /* ── host operations (P3) ─────────────────────────────────────────────
  * A compiled hostOperation(slot, payload) starts a job with the embedder:
  * the runtime allocates a generation-tagged handle, calls the registered
@@ -261,6 +262,9 @@ void scr_host_loop_export_checkpoint(void) {
  * promise there. Settling builds ScrBytes/ScrError/DOMException on the
  * owner thread only — workers and foreign threads never touch RC state. */
 #define SCR_HL_MAX_OPS 64
+/* One tenant cannot occupy the whole process-wide settlement registry; the
+ * remaining slots stay available to other thread instances. */
+#define SCR_HL_MAX_OPS_PER_OWNER 16
 enum { SCR_HL_OP_FREE = 0, SCR_HL_OP_PENDING = 1, SCR_HL_OP_SETTLING = 2 };
 
 typedef struct {
@@ -294,11 +298,14 @@ static ScrHlOp scr_hl_ops[SCR_HL_MAX_OPS];
 static ScrHlCompletion *scr_hl_completions;
 static ScrHlCompletion **scr_hl_completions_tail = &scr_hl_completions;
 static ScrHlOwner *scr_hl_owners;
-static void (*scr_hl_op_fn[SCR_HL_MAX_OPS])(void);
-static void *scr_hl_op_ctx[SCR_HL_MAX_OPS];
+/* Dispatch registrations belong to the calling instance: thread-instanced
+ * libraries get one table per thread, single-instance libraries one global
+ * table. Only the settlement registry below is process-wide. */
+static SCR_TL void (*scr_hl_op_fn[SCR_HL_MAX_OPS])(void);
+static SCR_TL void *scr_hl_op_ctx[SCR_HL_MAX_OPS];
 
 #if defined(__wasi__)
-/* Single-threaded WASI: no pthread, no concurrent settler. */
+/* Single-threaded WASI: no pthread and no concurrent settler. */
 static void scr_hl_lock_enter(void) {}
 static void scr_hl_lock_leave(void) {}
 #elif defined(_WIN32)
@@ -371,6 +378,10 @@ int32_t scr_host_loop_register_op(int32_t slot, void (*fn)(void), void *ctx) {
   return 0;
 }
 
+/* Called from compiled code inside an export, a timer callback, or a
+ * microtask: the pump may be STEPPING and entry_depth is intentionally
+ * nonzero, so the pump-entry reentrancy check does not apply. Only a
+ * dead/uninitialized/foreign instance refuses here. */
 static void scr_host_operation_state_check(void) {
   if (scr_library_poisoned_check()) scr_trap("scriptc: hostOperation on a poisoned library\n");
   uint32_t state = scr_host_loop_load_state();
@@ -381,45 +392,80 @@ static void scr_host_operation_state_check(void) {
     scr_trap("scriptc: hostOperation from a non-owner thread\n");
 }
 
-/* On Wasm the host starts the operation through its own import, so the
- * runtime only allocates the handle/promise and returns them. */
+/* Allocates the handle and pending promise without dispatching. The Wasm
+ * host starts the operation from its own import, so it calls this directly;
+ * the native path follows it with the registered dispatch. Answers a
+ * rejected promise (+1) when this instance's budget is full. */
 ScrPromise *scr_host_operation_begin(int32_t slot, uint64_t *out_handle) {
   scr_host_operation_state_check();
   if (slot < 0 || slot >= SCR_HL_MAX_OPS) scr_trap("scriptc: host operation slot out of range\n");
+  if (out_handle != NULL) *out_handle = 0;
+  uintptr_t me = scr_host_loop_thread_token();
+  uint64_t handle = 0;
+  ScrPromise *promise = NULL;
   scr_hl_lock_enter();
-  ScrHlOp *op = NULL;
-  for (int i = 0; i < SCR_HL_MAX_OPS; i++) {
-    uint32_t state = atomic_load_explicit(&scr_hl_ops[i].state, memory_order_acquire);
-    if (state != SCR_HL_OP_FREE) continue;
-    op = &scr_hl_ops[i];
-    uint32_t gen = atomic_fetch_add_explicit(&scr_hl_next_generation, 1, memory_order_acq_rel);
-    if (gen == 0) gen = atomic_fetch_add_explicit(&scr_hl_next_generation, 1, memory_order_acq_rel);
-    op->generation = gen;
-    op->handle = ((uint64_t)gen << 32) | (uint64_t)i;
-    op->owner = scr_host_loop_thread_token();
-    op->promise = scr_promise_new();
-    atomic_store_explicit(&op->state, SCR_HL_OP_PENDING, memory_order_release);
-    (void)scr_hl_owner_locked(op->owner, true);
-    break;
+  int mine = 0;
+  for (int i = 0; i < SCR_HL_MAX_OPS; i++)
+    if (scr_hl_ops[i].owner == me &&
+        atomic_load_explicit(&scr_hl_ops[i].state, memory_order_acquire) != SCR_HL_OP_FREE)
+      mine++;
+  if (mine < SCR_HL_MAX_OPS_PER_OWNER) {
+    for (int i = 0; i < SCR_HL_MAX_OPS; i++) {
+      if (atomic_load_explicit(&scr_hl_ops[i].state, memory_order_acquire) != SCR_HL_OP_FREE)
+        continue;
+      ScrHlOp *op = &scr_hl_ops[i];
+      uint32_t gen = atomic_fetch_add_explicit(&scr_hl_next_generation, 1, memory_order_acq_rel);
+      if (gen == 0)
+        gen = atomic_fetch_add_explicit(&scr_hl_next_generation, 1, memory_order_acq_rel);
+      op->generation = gen;
+      op->handle = ((uint64_t)gen << 32) | (uint64_t)i;
+      op->owner = me;
+      op->promise = scr_promise_new();
+      atomic_store_explicit(&op->state, SCR_HL_OP_PENDING, memory_order_release);
+      (void)scr_hl_owner_locked(me, true);
+      handle = op->handle;
+      promise = op->promise;
+      break;
+    }
   }
   scr_hl_lock_leave();
-  if (op == NULL) scr_trap("scriptc: host operation table exhausted\n");
-  if (out_handle != NULL) *out_handle = op->handle;
-  return scr_promise_retain(op->promise);
+  if (promise == NULL) {
+    /* Capacity is a per-operation failure, never a trap: another tenant
+     * holding slots must not poison this instance. Answer a rejected
+     * promise the script can catch. */
+    static const char text[] = "host operation table exhausted";
+    ScrPromise *failed = scr_promise_new();
+    scr_throw_error_msg(SCR_ERR_ERROR, text, sizeof text - 1);
+    scr_promise_reject_pending(failed);
+    return failed;
+  }
+  if (out_handle != NULL) *out_handle = handle;
+  return scr_promise_retain(promise);
 }
 
+/* Starts one host operation from compiled code: slot is the profile's
+ * declaration index, name the profile-declared operation name used for the
+ * missing-dispatch diagnostic, and payload a borrowed Uint8Array (NULL for
+ * none). The runtime allocates a generation-tagged handle and a pending
+ * promise, calls the registered dispatch on the owner thread, and returns
+ * the promise with its +1 reference. The host may settle synchronously from
+ * inside the dispatch or later from any thread; settlement is copied into
+ * the owner's completion queue and applied at the next checkpoint, so a
+ * foreign thread never touches reference-counted runtime state. */
 ScrPromise *scr_host_operation(int32_t slot, const char *name, ScrBytes *payload) {
   scr_host_operation_state_check();
-  uint64_t handle = 0;
-  ScrPromise *promise = scr_host_operation_begin(slot, &handle);
-  scr_hl_lock_enter();
+  if (slot < 0 || slot >= SCR_HL_MAX_OPS) scr_trap("scriptc: host operation slot out of range\n");
   void (*fn)(void) = scr_hl_op_fn[slot];
   void *ctx = scr_hl_op_ctx[slot];
-  scr_hl_lock_leave();
   if (fn == NULL) {
+    /* Unregistered dispatch is a host-contract fault (SC4025's shape); the
+     * profile's registration function records the name. */
     scr_trap_fmt("scriptc: host operation '%s' has no registered dispatch\n",
                  name != NULL ? name : "<unnamed>");
   }
+  uint64_t handle = 0;
+  ScrPromise *promise = scr_host_operation_begin(slot, &handle);
+  if (handle == 0) return promise; /* budget exhausted: catchable rejection */
   /* The dispatch is a host callback: bracket it with the library's
    * callback depth so a handler cannot re-enter an ordinary export and
    * mutate or shut down the instance before this promise is returned. */
@@ -442,12 +488,25 @@ size_t scr_host_loop_payload_len(ScrBytes *payload) {
 /* Finds and claims a pending handle. The caller holds the lock and passes
  * the completion kind; returns the record or NULL for an unknown/stale/
  * settled handle. */
-static ScrHlOp *scr_hl_claim_locked(uint64_t handle) {
+/* Full generation-tagged handle lookup under the lock: stale handles from a
+ * previous owner or session never match. */
+static ScrHlOp *scr_hl_op_locked(uint64_t handle) {
   uint32_t slot = (uint32_t)(handle & 0xffffffffu);
   uint32_t gen = (uint32_t)(handle >> 32);
   if (slot >= SCR_HL_MAX_OPS || handle == 0) return NULL;
   ScrHlOp *op = &scr_hl_ops[slot];
-  if (op->generation != gen) return NULL;
+  if (op->generation != gen || op->handle != handle) return NULL;
+  uint32_t state = atomic_load_explicit(&op->state, memory_order_acquire);
+  if (state == SCR_HL_OP_FREE) return NULL;
+  return op;
+}
+
+/* Finds and claims a pending handle. The caller holds the lock and passes
+ * the completion kind; returns the record or NULL for an unknown/stale/
+ * settled handle. */
+static ScrHlOp *scr_hl_claim_locked(uint64_t handle) {
+  ScrHlOp *op = scr_hl_op_locked(handle);
+  if (op == NULL) return NULL;
   uint32_t expected = SCR_HL_OP_PENDING;
   if (!atomic_compare_exchange_strong_explicit(&op->state, &expected, SCR_HL_OP_SETTLING,
                                                memory_order_acq_rel, memory_order_acquire))
@@ -520,12 +579,14 @@ static void scr_hl_settle(ScrHlOp *op, ScrHlCompletion *c) {
 void scr_host_loop_ops_drain(void) {
   if (scr_library_poisoned_check()) return;
   uintptr_t me = scr_host_loop_thread_token();
-  /* Completions whose handle belongs to this owner are claimed under the
-   * lock and detached into `ready`; settling their promises runs outside
-   * it. The op table and owner list are never read or written without the
-   * lock, which is what keeps two thread-instanced owners from racing. */
+  /* Only this owner's completions are detached, under the lock; other
+   * owners' entries stay visible to their concurrent shutdown/drain.
+   * Settling their promises runs outside the lock, but the slot remains
+   * SETTLING (never FREE) until the promise has been released and the
+   * record reset, so no other instance can reuse it mid-cleanup. */
   typedef struct ScrHlDrain {
     struct ScrHlDrain *next;
+    uint64_t handle;
     ScrPromise *promise;
     uint8_t kind;
     uint8_t *data;
@@ -533,48 +594,46 @@ void scr_host_loop_ops_drain(void) {
   } ScrHlDrain;
   ScrHlDrain *ready = NULL;
   ScrHlDrain **ready_tail = &ready;
-  ScrHlCompletion *keep = NULL;
-  ScrHlCompletion **keep_tail = &keep;
+  bool left_ours = false;
   scr_hl_lock_enter();
-  ScrHlCompletion *c = scr_hl_completions;
-  scr_hl_completions = NULL;
-  scr_hl_completions_tail = &scr_hl_completions;
-  while (c != NULL) {
-    ScrHlCompletion *next = c->next;
-    uint32_t slot = (uint32_t)(c->handle & 0xffffffffu);
-    ScrHlDrain *d = NULL;
-    if (slot < SCR_HL_MAX_OPS && scr_hl_ops[slot].owner == me &&
-        scr_hl_ops[slot].handle == c->handle)
-      d = malloc(sizeof *d);
-    if (d != NULL) {
-      ScrHlOp *op = &scr_hl_ops[slot];
-      d->next = NULL;
-      d->promise = op->promise;
-      d->kind = c->kind;
-      d->data = c->data; /* ownership moves */
-      d->len = c->len;
-      /* Preserve completion order: Promise.race and await continuations
-       * observe settlements in the order they finished. */
-      *ready_tail = d;
-      ready_tail = &d->next;
-      atomic_store_explicit(&op->state, SCR_HL_OP_FREE, memory_order_release);
-      op->generation++;
-      op->handle = 0;
-      op->owner = 0;
-      op->promise = NULL;
+  ScrHlCompletion **link = &scr_hl_completions;
+  while (*link != NULL) {
+    ScrHlCompletion *c = *link;
+    ScrHlOp *op = scr_hl_op_locked(c->handle);
+    if (op == NULL) {
+      /* A stale handle no owner can ever settle: free it instead of
+       * requeueing forever. */
+      *link = c->next;
+      free(c->data);
       free(c);
-    } else {
-      /* Not this owner, or no drain record: leave it for the next turn. */
-      c->next = NULL;
-      *keep_tail = c;
-      keep_tail = &c->next;
+      continue;
     }
-    c = next;
+    if (op->owner != me) {
+      link = &c->next; /* another live owner's completion */
+      continue;
+    }
+    ScrHlDrain *d = malloc(sizeof *d);
+    if (d == NULL) {
+      left_ours = true;
+      link = &c->next;
+      continue;
+    }
+    *link = c->next;
+    d->next = NULL;
+    d->handle = c->handle;
+    d->promise = op->promise;
+    op->promise = NULL; /* ownership moves to the drain record */
+    d->kind = c->kind;
+    d->data = c->data;
+    d->len = c->len;
+    /* Preserve completion order: Promise.race and await continuations
+     * observe settlements in the order they finished. */
+    *ready_tail = d;
+    ready_tail = &d->next;
+    free(c);
   }
-  if (keep != NULL) {
-    *scr_hl_completions_tail = keep;
-    scr_hl_completions_tail = keep_tail;
-  }
+  scr_hl_completions_tail = link;
+  if (!left_ours) scr_hl_wake_drain(scr_hl_owner_locked(me, false));
   scr_hl_lock_leave();
   while (ready != NULL) {
     ScrHlDrain *d = ready;
@@ -590,6 +649,17 @@ void scr_host_loop_ops_drain(void) {
     scr_hl_settle(&op, &done);
     scr_promise_release(d->promise);
     free(d->data);
+    /* Retire only after the promise is released; the record stayed
+     * SETTLING, so no allocation could see a half-cleared slot. */
+    scr_hl_lock_enter();
+    ScrHlOp *slot = scr_hl_op_locked(d->handle);
+    if (slot != NULL && slot->owner == me) {
+      slot->generation++;
+      slot->handle = 0;
+      slot->owner = 0;
+      atomic_store_explicit(&slot->state, SCR_HL_OP_FREE, memory_order_release);
+    }
+    scr_hl_lock_leave();
     free(d);
   }
 }
@@ -598,13 +668,21 @@ bool scr_host_loop_ops_ready(void) {
   uintptr_t me = scr_host_loop_thread_token();
   bool ready = false;
   scr_hl_lock_enter();
-  for (ScrHlCompletion *c = scr_hl_completions; c != NULL; c = c->next) {
-    uint32_t slot = (uint32_t)(c->handle & 0xffffffffu);
-    if (slot < SCR_HL_MAX_OPS && scr_hl_ops[slot].owner == me) {
-      ready = true;
-      break;
+  ScrHlCompletion **link = &scr_hl_completions;
+  while (*link != NULL) {
+    ScrHlCompletion *c = *link;
+    ScrHlOp *op = scr_hl_op_locked(c->handle);
+    if (op == NULL) {
+      /* Never let a stale handle keep a pump awake forever. */
+      *link = c->next;
+      free(c->data);
+      free(c);
+      continue;
     }
+    if (op->owner == me) ready = true;
+    link = &c->next;
   }
+  scr_hl_completions_tail = link;
   scr_hl_lock_leave();
   return ready;
 }
@@ -650,49 +728,47 @@ void *scr_host_loop_ops_wait_handle(void) {
 
 void scr_host_loop_ops_shutdown_owner(void) {
   uintptr_t me = scr_host_loop_thread_token();
+  ScrPromise *release[SCR_HL_MAX_OPS];
+  size_t release_n = 0;
   scr_hl_lock_enter();
-  /* Drop this owner's queued completions before invalidating its records
-   * (the record's owner is the filter). */
-  ScrHlCompletion *c = scr_hl_completions;
-  ScrHlCompletion *keep = NULL;
-  ScrHlCompletion **keep_tail = &keep;
-  scr_hl_completions = NULL;
-  scr_hl_completions_tail = &scr_hl_completions;
-  while (c != NULL) {
-    ScrHlCompletion *next = c->next;
-    uint32_t slot = (uint32_t)(c->handle & 0xffffffffu);
-    if (slot < SCR_HL_MAX_OPS && scr_hl_ops[slot].owner == me) {
+  /* Detach only this owner's completions; another instance's shutdown must
+   * still see its own entries. Invalid (stale-generation) completions can
+   * never be consumed, so free them here rather than leaving a pump to
+   * spin on them. */
+  ScrHlCompletion **link = &scr_hl_completions;
+  while (*link != NULL) {
+    ScrHlCompletion *c = *link;
+    ScrHlOp *op = scr_hl_op_locked(c->handle);
+    if (op == NULL || op->owner == me) {
+      *link = c->next;
       free(c->data);
       free(c);
-    } else {
-      c->next = NULL;
-      *keep_tail = c;
-      keep_tail = &c->next;
+      continue;
     }
-    c = next;
+    link = &c->next;
   }
-  if (keep != NULL) {
-    *scr_hl_completions_tail = keep;
-    scr_hl_completions_tail = keep_tail;
-  }
+  scr_hl_completions_tail = link;
+  /* Retire this owner's records with the lock held; the promises are
+   * released after the unlock, on the owner thread that called shutdown. */
   for (int i = 0; i < SCR_HL_MAX_OPS; i++) {
     ScrHlOp *op = &scr_hl_ops[i];
     if (op->owner != me) continue;
+    if (op->promise != NULL && release_n < SCR_HL_MAX_OPS)
+      release[release_n++] = op->promise;
+    op->promise = NULL;
     atomic_store_explicit(&op->state, SCR_HL_OP_FREE, memory_order_release);
     op->generation++;
     op->handle = 0;
     op->owner = 0;
-    if (op->promise != NULL) scr_promise_release(op->promise);
-    op->promise = NULL;
   }
-  ScrHlOwner **link = &scr_hl_owners;
-  while (*link != NULL) {
-    ScrHlOwner *o = *link;
+  ScrHlOwner **owner_link = &scr_hl_owners;
+  while (*owner_link != NULL) {
+    ScrHlOwner *o = *owner_link;
     if (o->token != me) {
-      link = &o->next;
+      owner_link = &o->next;
       continue;
     }
-    *link = o->next;
+    *owner_link = o->next;
 #ifdef _WIN32
     if (o->event != NULL) CloseHandle(o->event);
 #elif !defined(__wasi__)
@@ -701,6 +777,7 @@ void scr_host_loop_ops_shutdown_owner(void) {
     free(o);
   }
   scr_hl_lock_leave();
+  for (size_t i = 0; i < release_n; i++) scr_promise_release(release[i]);
 }
 
 #endif /* SCR_LIB && SCR_HOST_LOOP */

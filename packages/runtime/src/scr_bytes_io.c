@@ -515,10 +515,6 @@ void scr_fs_append_file_bytes(ScrStr *path, const ScrBytes *data) {
   scr_fs_write_bytes_common(path, data, "ab");
 }
 
-ScrPromise *scr_fsp_read_file_bytes(ScrStr *path) {
-  ScrBytes *b = scr_fs_read_file_bytes(path);
-  return scr_promise_settled_ref(b, &scr_bytes_retain_v, &scr_bytes_release_v, NULL);
-}
 
 /* Native error-first callbacks remain callable values when a platform layer
  * captures them. Argument failures throw at the call; filesystem failures

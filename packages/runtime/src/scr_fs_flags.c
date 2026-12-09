@@ -388,12 +388,4 @@ void scr_fs_append_file_bytes_options_dyn_mode(ScrStr *path, const ScrBytes *dat
 /* fs.promises.writeFile(path, data, { mode, flag }) and
  * fs.promises.copyFile(src, dest, mode): the settled-promise twins of
  * fs.writeFileFlagsSync and fs.copyFileFlagsSync. */
-ScrPromise *scr_fsp_write_file_flags(ScrStr *path, ScrStr *data, double mode, double exclusive) {
-  scr_fs_write_file_flags(path, data, mode, exclusive);
-  return scr_promise_settled_void();
-}
 
-ScrPromise *scr_fsp_copyfile_flags(ScrStr *src, ScrStr *dest, double mode) {
-  scr_fs_copyfile_flags(src, dest, mode);
-  return scr_promise_settled_void();
-}

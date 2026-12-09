@@ -82,6 +82,9 @@ export interface NativeLinkFeatures {
   /** The BYTE-data spellings of the options write and
    * fs.promises.writeFile: scr_fs_bytes_write.c. */
   fsBytesWrites?: boolean;
+  /** Off-thread fs/promises: scr_fsp_async.c and the SCR_FSP_ASYNC builds
+   * of scr_async.c/scr_bytes_io.c. */
+  fspAsync?: boolean;
   /** string_decoder's checked-dynamic chunk forms: scr_bytes_strdec_dyn.c. */
   strdecDyn?: boolean;
   /** process.prependListener, stdin.isRaw or server.off: the

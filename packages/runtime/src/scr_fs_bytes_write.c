@@ -94,18 +94,9 @@ void scr_fs_write_file_flags_bytes(ScrStr *path, const ScrBytes *data, double mo
 
 /* fs.promises.writeFile(path, bytes, { mode, flag }): the settled-promise
  * twin of fs.writeFileSyncBytesFlags. */
-ScrPromise *scr_fsp_write_file_flags_bytes(ScrStr *path, ScrBytes *data, double mode,
-                                           double exclusive) {
-  scr_fs_write_file_flags_bytes(path, data, mode, exclusive);
-  return scr_promise_settled_void();
-}
 
 /* fs.promises.writeFile(path, bytes): the TRUNCATING write, unlike its
  * appendFile twin (the two-argument string forms differ the same way). */
-ScrPromise *scr_fsp_write_file_bytes(ScrStr *path, ScrBytes *data) {
-  scr_fs_write_file_bytes(path, data);
-  return scr_promise_settled_void();
-}
 
 /* ── the checked data argument ───────────────────────────────────────────
  * Node's write data is a string, a Buffer, a TypedArray or a DataView; the

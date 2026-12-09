@@ -70,6 +70,8 @@ export interface EarlyLibraryNativeFeatures {
    * Promise.all): scr_async_dyn.c. A host-loop library admits it; the
    * async_free formats never reach it (SC4005). */
   dynAsync?: boolean;
+  /** Off-thread fs/promises (scr_fsp_async.c). */
+  fspAsync?: boolean;
   /** Buffer.prototype methods on checked-dynamic values (scr_bytes_dyn.c). */
   dynBuffer?: boolean;
   dynTier?: boolean;
@@ -175,6 +177,7 @@ const BOOLEAN_NATIVE_KEYS = [
   "mutableBuffers",
   "fnMemberProps",
   "dynAsync",
+  "fspAsync",
 ] as const satisfies readonly (keyof EarlyLibraryNativeFeatures)[];
 
 function validNativeFeatures(value: unknown): value is EarlyLibraryNativeFeatures {

@@ -1,0 +1,212 @@
+/* Host-loop P2 (host-loop-io): the raw-syscall off-thread fs/promises job
+ * layer. Covers the ten v1 operations, async callback rejection, non-
+ * blocking concurrency, executable parity, and zero cost when unused. */
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdirSync, readFileSync, writeFileSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, test } from "vitest";
+import { compile, compileLibrary } from "@scriptc/compiler";
+
+const repoRoot = join(import.meta.dirname, "../..");
+const fixtureRoot = join(repoRoot, "tests/library-mode");
+const cacheDir = join(repoRoot, "node_modules/.cache/scriptc-tests/host-loop-io");
+
+async function buildLibrary(fixture: string): Promise<{ archive: string; outDir: string }> {
+  const dir = join(fixtureRoot, fixture);
+  const outDir = join(cacheDir, fixture);
+  mkdirSync(outDir, { recursive: true });
+  const profile = JSON.parse(readFileSync(join(dir, "profile.json"), "utf8")) as {
+    entry: string;
+    emission: string;
+  };
+  profile.entry = join(dir, profile.entry);
+  const profilePath = join(outDir, "profile.json");
+  writeFileSync(profilePath, JSON.stringify(profile, null, 2));
+  const result = await compileLibrary({ profilePath, outDir, sanitize: false });
+  if (!result.ok) {
+    throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+  }
+  return { archive: result.archivePath, outDir };
+}
+
+function buildProbe(fixture: string, archive: string, outDir: string, source = "probe.c"): string {
+  const bin = join(outDir, source.replace(/\.c$/, ""));
+  execFileSync("clang", [
+    "-std=c11",
+    "-pthread",
+    join(fixtureRoot, fixture, source),
+    archive,
+    "-lm",
+    "-o",
+    bin,
+  ]);
+  return bin;
+}
+
+describe("host-loop fs/promises (P2)", () => {
+  test("the ten off-thread operations and a blocked FIFO read run on the pump", async () => {
+    const { archive, outDir } = await buildLibrary("host-loop-io");
+    const bin = buildProbe("host-loop-io", archive, outDir);
+    const run = spawnSync(bin, [], { encoding: "utf8", timeout: 120_000 });
+    expect(run.stderr).toBe("");
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe(
+      [
+        "wrote",
+        "read:hello",
+        "size:5",
+        "bytes:5",
+        "names:a.txt,c.txt,sub",
+        "real:true",
+        "removed",
+        "prepared",
+        "timer",
+        "big:67108864",
+        "missing:true",
+        "exclusive:true",
+        "eisdir:true",
+        "before",
+        "timer",
+        "fifo:1",
+        "wrote",
+        "read:hello",
+        "size:5",
+        "bytes:5",
+        "names:a.txt,c.txt,sub",
+        "real:true",
+        "removed",
+        "renamed",
+        "copy:true",
+        "done",
+        "",
+      ].join("\n"),
+    );
+  });
+
+  test("Node and the scriptc executable print the same fs/promises results", async () => {
+    const dir = join(fixtureRoot, "host-loop-io");
+    const nodeRun = spawnSync("node", [join(dir, "main.ts")], {
+      encoding: "utf8",
+      timeout: 120_000,
+    });
+    expect(nodeRun.status).toBe(0);
+    const nodeLines = (nodeRun.stdout as string)
+      .split("\n")
+      .filter((line) => line !== "" && line !== "timer");
+
+    const exeDir = mkdtempSync(join(tmpdir(), "scriptc-hio-exe-"));
+    const compiled = await compile(join(dir, "main.ts"), {
+      outPath: join(exeDir, "program"),
+      outDir: exeDir,
+      backend: "llvm",
+    });
+    if (!compiled.ok)
+      throw new Error(compiled.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    const exeRun = spawnSync(compiled.binaryPath, [], { encoding: "utf8", timeout: 120_000 });
+    expect(exeRun.status).toBe(0);
+    const exeLines = (exeRun.stdout as string)
+      .split("\n")
+      .filter((line) => line !== "" && line !== "timer");
+    expect(exeLines).toEqual(nodeLines);
+  });
+
+  test("deferred fs/promises and callback forms stay SC4005", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scriptc-hio-refuse-"));
+    writeFileSync(
+      join(dir, "lib.ts"),
+      'import { open } from "node:fs/promises";\n' +
+        'import { readFile } from "node:fs";\n' +
+        "export async function run(): Promise<void> { await open('x'); }\n" +
+        "export function cb(): void { readFile('x', () => {}); }\n",
+    );
+    const profilePath = join(dir, "profile.json");
+    writeFileSync(
+      profilePath,
+      JSON.stringify({
+        profile_format: 3,
+        name: "refuse",
+        entry: "lib.ts",
+        emission: "llvm",
+        abi: {
+          prefix: "rf_",
+          init_symbol: "rf_init",
+          sink_register_symbol: "rf_sink",
+          collect_symbol: null,
+          result_reset_symbol: null,
+        },
+        host_loop: {
+          init_symbol: "rf_loop_init",
+          step_symbol: "rf_step",
+          next_deadline_symbol: "rf_next",
+          poll_fds_symbol: "rf_poll",
+          shutdown_symbol: "rf_shutdown",
+        },
+        exports: [
+          { export: "run", symbol: "rf_run", params: [], returns: "void" },
+          { export: "cb", symbol: "rf_cb", params: [], returns: "void" },
+        ],
+      }),
+    );
+    const result = await compileLibrary({ profilePath, outDir: join(dir, "out"), sanitize: true });
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      const codes = result.diagnostics.map((d) => d.code);
+      expect(codes).toContain("SC4005");
+    }
+  });
+
+  test("an executable without fs/promises links no fsp job layer", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scriptc-hio-cost-"));
+    writeFileSync(join(dir, "main.ts"), "console.log('plain');\n");
+    const compiled = await compile(join(dir, "main.ts"), {
+      outPath: join(dir, "program"),
+      outDir: dir,
+      backend: "llvm",
+    });
+    if (!compiled.ok)
+      throw new Error(compiled.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    const symbols = execFileSync("nm", [compiled.binaryPath], { encoding: "utf8" });
+    expect(symbols).not.toMatch(/scr_fsp_async|scr_fsp_read_file/);
+  });
+
+  test("a host-loop library without fs/promises carries no fsp job layer", async () => {
+    const { archive } = await buildLibrary("host-loop-basic");
+    const members = execFileSync("ar", ["t", archive], { encoding: "utf8" });
+    expect(members).not.toMatch(/scr_fsp_async/);
+  });
+});
+
+describe("host-loop fs/promises thread instances (P2)", () => {
+  test("a sibling's loop_shutdown does not join the shared pool under another instance", async () => {
+    const dir = join(fixtureRoot, "host-loop-io-threaded");
+    const outDir = join(cacheDir, "threaded");
+    mkdirSync(outDir, { recursive: true });
+    const profile = JSON.parse(readFileSync(join(dir, "profile.json"), "utf8")) as {
+      entry: string;
+    };
+    profile.entry = join(dir, profile.entry);
+    const profilePath = join(outDir, "profile.json");
+    writeFileSync(profilePath, JSON.stringify(profile, null, 2));
+    const result = await compileLibrary({ profilePath, outDir, sanitize: true });
+    if (!result.ok) {
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const bin = join(outDir, "probe");
+    execFileSync("clang", [
+      "-std=c11",
+      "-fsanitize=address",
+      "-g",
+      "-pthread",
+      join(dir, "probe.c"),
+      result.archivePath,
+      "-lm",
+      "-o",
+      bin,
+    ]);
+    const run = spawnSync(bin, [], { encoding: "utf8", timeout: 180_000 });
+    expect(run.stderr).toBe("");
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe("a:0\nb:0\ndone\n");
+  });
+});

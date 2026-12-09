@@ -87,7 +87,7 @@ export function withLibraryRuntimeFlavors(matrix) {
   // SCR_DYN_PROMISE_KEYS variants the async_free flavors strip.
   // The checked-dynamic promise machinery is host-loop-only here: the
   // async_free library flavors continue to carry no promise unit.
-  const hostLoopOptional = new Set([...optional, "scr_async_dyn.c"]);
+  const hostLoopOptional = new Set([...optional, "scr_async_dyn.c", "scr_fsp_async.c"]);
   const hostLoopUnits = [
     ...matrix.runtime_units.filter(
       (unit) =>

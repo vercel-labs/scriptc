@@ -291,8 +291,8 @@ describe("host-loop work readiness (P1 fix)", () => {
   });
 });
 
-describe("host-loop dynamic promises (P1 review fix)", () => {
-  test("then/catch/finally on a checked-dynamic promise run on the pump", async () => {
+describe("host-loop dynamic promises (security hold)", () => {
+  test("checked-dynamic promise reactions stay refused until reaction contexts are traced", async () => {
     const dir = join(fixtureRoot, "host-loop-dyn-promise");
     const outDir = mkdtempSync(join(tmpdir(), "scriptc-hdp-"));
     const profile = JSON.parse(readFileSync(join(dir, "profile.json"), "utf8")) as {
@@ -302,24 +302,13 @@ describe("host-loop dynamic promises (P1 review fix)", () => {
     const profilePath = join(outDir, "profile.json");
     writeFileSync(profilePath, JSON.stringify(profile, null, 2));
     const result = await compileLibrary({ profilePath, outDir, sanitize: true });
+    expect(result.ok).toBe(false);
     if (!result.ok) {
-      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+      expect(result.diagnostics.map((d) => d.code)).toContain("SC4005");
+      expect(result.diagnostics.map((d) => d.message).join("\n")).toContain(
+        "checked-dynamic async surface",
+      );
     }
-    const bin = join(outDir, "probe");
-    execFileSync("clang", [
-      "-std=c11",
-      "-fsanitize=address",
-      "-g",
-      join(dir, "probe.c"),
-      result.archivePath,
-      "-lm",
-      "-o",
-      bin,
-    ]);
-    const run = spawnSync(bin, [], { encoding: "utf8", timeout: 60_000 });
-    expect(run.stderr).toBe("");
-    expect(run.status).toBe(0);
-    expect(run.stdout).toBe("then:7\ncaught:Error: boom\nrecovered:bad\ndone\n");
   });
 });
 

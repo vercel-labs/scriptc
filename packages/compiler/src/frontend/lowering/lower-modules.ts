@@ -2808,27 +2808,6 @@ function registerCjsNamespaceSnapshotGlobals(lowerer: Lowerer, parts: FileParts[
  * directly asserted dictionary read (`const value = record[key]!`), or null
  * for any other declaration. The assertion erases the type, not the value, so
  * the binding's storage must admit the missing key as Node does. */
-/** An unannotated binding initialized by an `as`/type assertion on a
- * checked-dynamic value keeps dynamic storage: TypeScript erases the cast,
- * so a field outside the claimed record reads as Node reads it instead of
- * failing the whole-record check at the declaration. */
-function erasedDynCastBindingType(lowerer: Lowerer, decl: ts.VariableDeclaration): IrType | null {
-  if (lowerer.tierMode === "static-only") return null;
-  if (decl.type !== undefined || decl.initializer === undefined) return null;
-  let init: ts.Expression = decl.initializer;
-  while (ts.isParenthesizedExpression(init)) init = init.expression;
-  if (!ts.isAsExpression(init) && !ts.isTypeAssertion(init)) return null;
-  let operand: IrType | null = null;
-  try {
-    operand = lowerer.mapTypeOf(lowerer.typeOf(init.expression));
-  } catch {
-    return null;
-  }
-  if (operand?.kind !== "dyn") return null;
-  const target = lowerer.mapAssertionTargetType(lowerer.checker.getTypeFromTypeNode(init.type));
-  return target?.kind === "record" || target?.kind === "union" ? DYN : null;
-}
-
 function assertedDictionaryBindingType(
   lowerer: Lowerer,
   decl: ts.VariableDeclaration,
@@ -4215,8 +4194,6 @@ export function collectGlobals(
           // assertion left.
           const assertedDictionaryType = assertedDictionaryBindingType(lowerer, decl);
           if (assertedDictionaryType !== null) type = assertedDictionaryType;
-          const erasedDynCastType = erasedDynCastBindingType(lowerer, decl);
-          if (erasedDynCastType !== null) type = erasedDynCastType;
           // `const made = new V()` where V is a mixin RESULT binding: the
           // checker types the value by the class expression the mixin body
           // returns, but the binding holds the call site's INSTANTIATION

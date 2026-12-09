@@ -2549,16 +2549,6 @@ export function lowerAsExpression(
   const use = runtimeOptionalUseOf(expr);
   if (inner.type.kind === "union" && runtimeOptionalAssertionErases(lowerer, expr, inner, use))
     return inner;
-  // `x as T` is erased in TypeScript: a checked-dynamic value cast to a
-  // record or record union keeps the dynamic value, so a field outside the
-  // claim (null in an object-typed member) reads as Node reads it rather
-  // than failing a whole-record check at the cast.
-  if (inner.type.kind === "dyn" && lowerer.tierMode !== "static-only") {
-    const castTarget = lowerer.mapAssertionTargetType(
-      lowerer.checker.getTypeFromTypeNode(expr.type),
-    );
-    if (castTarget?.kind === "record" || castTarget?.kind === "union") return inner;
-  }
   if (inner.type.kind !== "dyn") {
     const targetTs0 = lowerer.checker.getTypeFromTypeNode(expr.type);
     // A generic body's `return built as Result<T>` names its declared result

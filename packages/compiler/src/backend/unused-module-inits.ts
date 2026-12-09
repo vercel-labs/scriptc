@@ -1,0 +1,628 @@
+/* Drop the initializer of a module nothing uses.
+ *
+ * A module's top-level code runs when something imports it, whether or not
+ * the program then reads what it built. When every name the module exports
+ * is unused, and its own top-level statements only compute on its own
+ * module-local state (no output, no input, no call into other code, and no
+ * way to throw), running that code is unobservable. The module then costs
+ * what a pure module costs: its initializer, its run-once guard, its globals
+ * and its exception frame go away.
+ *
+ * The module's *loads* are not its own code. Its import header calls the
+ * initializers of the modules it imports, and those calls must still happen
+ * in the same order even when the importing module's body is gone. Dropping
+ * an initializer therefore splices its load calls into every place that
+ * called it, recursively for loads of modules that are dropped too.
+ *
+ * Conservative by construction: an initializer that may print, reach a
+ * global, call out, allocate through a constructor, loop, throw, await or
+ * run in a module cycle stays exactly where it is. The pass returns the
+ * module unchanged when nothing qualifies, so a program whose modules are
+ * all used compiles to the same code. SCRIPTC_UNUSED_INITS_TRACE=1 prints
+ * every dropped initializer at build time. */
+import { type IrExpr, type IrFunction, type IrModule, type IrStmt } from "../ir/ir.js";
+import { everyExprChild, everyStmtChild, everyStmtList } from "../ir/traverse.js";
+import { computeMayThrow } from "./may-throw.js";
+import {
+  CLOSED_EXPRS,
+  CLOSED_LIB_FNS,
+  OPEN_STR_METHODS,
+  initializerShape,
+  initCall,
+  loadsFirst,
+} from "./lazy-initializers.js";
+
+/** A walk with no skipped keys. */
+const EMPTY_KEYS: ReadonlySet<string> = new Set();
+
+/** Top-level statements an unused initializer may run: straight-line
+ * movement of values between locals, its own module globals and objects it
+ * itself builds. Loops are left out (a loop can fail to terminate), as are
+ * throw/try forms (an error is observable) and every effect kind. Element
+ * and field writes are left out too: their target may be an object another
+ * module exported, and mutating that is observable. */
+const INERT_STMTS: ReadonlySet<IrStmt["kind"]> = new Set<IrStmt["kind"]>([
+  "varDecl",
+  "assign",
+  "exprStmt",
+  "if",
+  "block",
+  "return",
+]);
+
+/** Expressions that mutate storage a foreign value may reach. Direct
+ * assignment through a module-local binding is checked in inertExpr; these
+ * act on a receiver expression, which the pass does not trace. */
+const MUTATING_EXPRS: ReadonlySet<IrExpr["kind"]> = new Set<IrExpr["kind"]>([
+  "fieldIncDec",
+  "arrIntrinsic",
+  "mapIntrinsic",
+  "setIntrinsic",
+  // A match resets the receiver regex's lastIndex, which another module
+  // may read.
+  "regexIntrinsic",
+]);
+
+/** `%init.N`'s module file, or null for a function that is not a module
+ * initializer. */
+function isModuleInit(name: string): boolean {
+  return name.startsWith("%init.");
+}
+
+interface ModuleView {
+  file: string;
+  init: IrFunction;
+  /** The initializer's body behind the guard, with its loads included. */
+  inner: IrStmt[];
+  guard: string;
+  /** Function names and globals of the module (its initializer excluded). */
+  functions: Set<string>;
+  globals: Set<string>;
+  classes: Set<string>;
+  /** The `%g.<tag>.` prefix of the module's module globals. */
+  globalPrefix: string | null;
+}
+
+function globalPrefixOf(id: string): string | null {
+  // "%g.m123.%loaded" -> "%g.m123."; "%g.e.inst" -> "%g.e."
+  if (!id.startsWith("%g.")) return null;
+  const dot = id.indexOf(".", 3);
+  return dot < 0 ? null : id.slice(0, dot + 1);
+}
+
+/** Function names an initializer body loads, in order. */
+function loadOf(stmt: IrStmt): string | null {
+  return initCall(stmt);
+}
+
+export function dropUnusedModuleInitializers(mod: IrModule): IrModule {
+  if (mod.lib !== undefined || mod.workers === true) return mod;
+  const functions = mod.functions;
+  if (functions.length === 0) return mod;
+  const byName = new Map(functions.map((fn) => [fn.name, fn]));
+  const globals = mod.globals ?? [];
+  const globalsById = new Map(globals.map((g) => [g.id, g]));
+  const entry = byName.get(mod.entry);
+  const entryFile = entry?.loc.file;
+
+  // Every module initializer with the plain run-once guard. The entry's has
+  // no guard and the error-recording form (a re-loadable module) is left
+  // alone.
+  interface Candidate {
+    fn: IrFunction;
+    view: ModuleView;
+  }
+  const candidates = new Map<string, Candidate>();
+  const views = new Map<string, ModuleView>();
+  for (const fn of functions) {
+    if (!isModuleInit(fn.name) || fn.loc.file === entryFile) continue;
+    const shape = initializerShape(fn, globalsById);
+    if (shape === null || shape.record !== null || !loadsFirst(shape.inner)) continue;
+    // A module whose body is only its loads costs nothing worth the
+    // splice: its initializer stays, as it did before this pass.
+    if (!shape.inner.some((stmt) => loadOf(stmt) === null)) continue;
+    const file = fn.loc.file;
+    // A class definition outlives its module's functions in the IR: the
+    // emitter builds its vtable and helpers from the member functions it
+    // names. Keep a module that declares a class rather than leave a class
+    // whose members are gone.
+    if ((mod.classes ?? []).some((cls) => cls.loc.file === file && cls.runtime !== true)) continue;
+    const prefix = globalPrefixOf(shape.guard);
+    if (views.has(file)) continue;
+    const view: ModuleView = {
+      file,
+      init: fn,
+      inner: [...shape.inner],
+      guard: shape.guard,
+      functions: new Set(
+        functions.filter((f) => f.loc.file === file && f !== fn).map((f) => f.name),
+      ),
+      globals: new Set(
+        globals
+          .filter(
+            (g) =>
+              g.source?.loc.file === file ||
+              (prefix !== null && g.id.startsWith(prefix) && g.id !== shape.guard),
+          )
+          .map((g) => g.id),
+      ),
+      classes: new Set(
+        (mod.classes ?? []).filter((cls) => cls.loc?.file === file).map((cls) => cls.name),
+      ),
+      globalPrefix: prefix,
+    };
+    // A CommonJS module's initializer registers its exports object: its
+    // body is not a closed computation, whatever the statements look like.
+    if (globals.some((g) => view.globals.has(g.id) && cjsBookkeeping(g.name))) continue;
+    views.set(file, view);
+    candidates.set(fn.name, { fn, view });
+  }
+  if (candidates.size === 0) return mod;
+
+  const initCallers = new Map<string, Set<string>>();
+  const nestedCalls = new Set<string>();
+  for (const fn of functions) {
+    const bare = new Map<string, number>();
+    for (const stmt of fn.body) {
+      const callee = loadOf(stmt);
+      if (callee === null) continue;
+      bare.set(callee, (bare.get(callee) ?? 0) + 1);
+      let callers = initCallers.get(callee);
+      if (!callers) initCallers.set(callee, (callers = new Set()));
+      callers.add(fn.name);
+    }
+    // Any call of an initializer beyond the bare statement calls above
+    // (inside an expression, a branch or a loop) is a load the splice
+    // cannot stand in for.
+    const seen = new Map<string, number>();
+    everyStmtList(fn.body, {
+      expr: (node) => {
+        if (node.kind === "call" && isModuleInit(node.callee))
+          seen.set(node.callee, (seen.get(node.callee) ?? 0) + 1);
+        return true;
+      },
+      stmt: () => true,
+    });
+    for (const [callee, count] of seen)
+      if (count > (bare.get(callee) ?? 0)) nestedCalls.add(callee);
+  }
+
+  // An initializer is worth considering only when every caller is a module
+  // initializer of its own (an import header), not `%main` (a fork target)
+  // or a function that loads it dynamically.
+  for (const [name] of [...candidates]) {
+    if (nestedCalls.has(name)) {
+      candidates.delete(name);
+      continue;
+    }
+    const callers = initCallers.get(name);
+    if (callers === undefined || callers.size === 0) {
+      candidates.delete(name);
+      continue;
+    }
+    for (const caller of callers)
+      if (!isModuleInit(caller) || caller === "%init.0") {
+        candidates.delete(name);
+        break;
+      }
+  }
+  if (candidates.size === 0) return mod;
+
+  // Closedness of each candidate's own statements, on its own module's
+  // state. Function calls are followed into the module's own functions.
+  const pureMemo = new Map<string, boolean>();
+  const mkCheckers = (view: ModuleView) => {
+    const reached = new Set<string>();
+    const reads = (id: string): boolean => {
+      const g = globalsById.get(id);
+      if (g === undefined) return true; // a local
+      if (view.globals.has(id)) return true;
+      return g.tdz !== true && g.initFlag === undefined;
+    };
+    const writes = (id: string): boolean => {
+      const g = globalsById.get(id);
+      if (g === undefined) return true; // a local
+      return view.globals.has(id);
+    };
+    const isGlobal = (id: string): boolean => globalsById.has(id);
+    const pure = (name: string, stack: Set<string>): boolean => {
+      if (stack.has(name)) return false;
+      const fn = byName.get(name);
+      if (fn === undefined || fn.loc.file !== view.file) return false;
+      if (fn.async || fn.generator !== undefined) return false;
+      if ((fn.captures?.length ?? 0) > 0 || (fn.classCaptures?.length ?? 0) > 0) return false;
+      const memo = pureMemo.get(name);
+      if (memo !== undefined) return memo;
+      stack.add(name);
+      let ok = true;
+      for (const stmt of fn.body)
+        if (!inertStmt(stmt, { view, reads, writes, isGlobal, pure, stack })) {
+          ok = false;
+          break;
+        }
+      stack.delete(name);
+      pureMemo.set(name, ok);
+      if (ok) reached.add(name);
+      return ok;
+    };
+    const ctx = { view, reads, writes, isGlobal, pure, stack: new Set<string>() };
+    return { ctx, reached };
+  };
+
+  const reachedFunctions = new Set<string>();
+  for (const [name, candidate] of candidates) {
+    const { ctx, reached } = mkCheckers(candidate.view);
+    let ok = true;
+    for (const stmt of candidate.view.inner) {
+      if (loadOf(stmt) !== null) continue;
+      if (!inertStmt(stmt, ctx)) {
+        ok = false;
+        break;
+      }
+    }
+    if (!ok) {
+      candidates.delete(name);
+      continue;
+    }
+    for (const fnName of reached) reachedFunctions.add(fnName);
+  }
+  if (candidates.size === 0) return mod;
+
+  // Cannot throw: computeMayThrow over exactly the code the candidates run.
+  {
+    const reducedFunctions: IrFunction[] = [];
+    for (const candidate of candidates.values())
+      reducedFunctions.push({
+        ...candidate.fn,
+        body: candidate.view.inner.filter((stmt) => loadOf(stmt) === null),
+      });
+    for (const name of reachedFunctions) {
+      const fn = byName.get(name);
+      if (fn !== undefined) reducedFunctions.push(fn);
+    }
+    const may = computeMayThrow(
+      { ...mod, functions: reducedFunctions },
+      { stackChecks: "everyCycleMember" },
+    );
+    for (const name of [...candidates.keys()]) if (may.fns.has(name)) candidates.delete(name);
+  }
+  if (candidates.size === 0) return mod;
+
+  // Import cycles keep their evaluation order and partial exports: an
+  // initializer on a cycle is never dropped.
+  {
+    const loads = new Map<string, string[]>();
+    for (const [name, candidate] of candidates)
+      loads.set(
+        name,
+        candidate.view.inner
+          .map((stmt) => loadOf(stmt))
+          .filter((callee): callee is string => callee !== null),
+      );
+    const cycle = new Set<string>();
+    for (const name of candidates.keys()) {
+      const stack = [name];
+      const seen = new Set<string>();
+      while (stack.length > 0) {
+        for (const callee of loads.get(stack.pop()!) ?? []) {
+          if (callee === name) {
+            cycle.add(name);
+            break;
+          }
+          if (!seen.has(callee)) {
+            seen.add(callee);
+            stack.push(callee);
+          }
+        }
+        if (cycle.has(name)) break;
+      }
+    }
+    for (const name of cycle) candidates.delete(name);
+  }
+
+  // Which modules nothing reads. Start with every candidate and drop those
+  // some surviving module still reaches, until nothing changes. References
+  // from a module whose initializer is being dropped do not keep anything:
+  // that module's code goes away with its initializer.
+  //
+  // One index names, for every function, global and class name, the files
+  // that name it. Class definitions and module-level facts (contracts,
+  // weak keys) count as references from their own file; facts with no file
+  // are program-wide and count from everywhere.
+  const referrers = new Map<string, Set<string>>();
+  const refer = (name: string, file: string): void => {
+    let files = referrers.get(name);
+    if (!files) referrers.set(name, (files = new Set()));
+    files.add(file);
+  };
+  for (const fn of functions) {
+    const file = fn.loc.file;
+    for (const capture of [...(fn.captures ?? []), ...(fn.classCaptures ?? [])])
+      refer(capture.localId, file);
+    if (fn.jsEntry !== undefined) refer(fn.jsEntry, file);
+    everyStmtList(fn.body, {
+      expr: (node) => {
+        switch (node.kind) {
+          case "call":
+            refer(node.callee, file);
+            break;
+          case "closure":
+            refer(node.fnName, file);
+            break;
+          case "new":
+          case "classRef":
+          case "instanceOf":
+          case "fieldGet":
+          case "fieldIncDec":
+          case "caughtCheck":
+          case "virtualCall":
+            refer(node.className, file);
+            if (node.kind === "virtualCall")
+              for (const target of node.targets ?? []) refer(target, file);
+            break;
+          case "caughtTest":
+            if (node.className !== undefined) refer(node.className, file);
+            break;
+          default:
+            break;
+        }
+        if ("localId" in node && typeof node.localId === "string") refer(node.localId, file);
+        return true;
+      },
+      stmt: (node) => {
+        if (node.kind === "fieldSet") refer(node.className, file);
+        if ("localId" in node && typeof node.localId === "string") refer(node.localId, file);
+        return true;
+      },
+    });
+  }
+  // Module-level facts, and each class definition (its helpers and field
+  // keys; a class's own name is not a reference to itself).
+  const programFact = "";
+  const walk = (value: unknown, file: string, skip: ReadonlySet<string>, depth: number): void => {
+    if (typeof value === "string") {
+      refer(value, file);
+      return;
+    }
+    if (depth > 24) return;
+    if (Array.isArray(value)) {
+      for (const item of value) walk(item, file, skip, depth + 1);
+      return;
+    }
+    if (value !== null && typeof value === "object")
+      for (const [key, item] of Object.entries(value))
+        if (!skip.has(key)) walk(item, file, skip, depth + 1);
+  };
+  for (const [key, value] of Object.entries(mod))
+    if (key !== "functions" && key !== "globals" && key !== "classes")
+      walk(value, programFact, EMPTY_KEYS, 0);
+  const CLASS_NAME_KEYS: ReadonlySet<string> = new Set([
+    "name",
+    "jsName",
+    "methods",
+    "abstractMethods",
+    "prototypeNames",
+    "loc",
+  ]);
+  for (const cls of mod.classes ?? []) {
+    walk(cls, cls.loc.file, CLASS_NAME_KEYS, 0);
+    // The class's methods are its own definitions but also the functions
+    // its vtable names: record the referrer so a module is never dropped
+    // out from under a class that reaches them.
+    for (const method of cls.methods ?? []) refer(method, cls.loc.file);
+    for (const method of cls.abstractMethods ?? []) refer(method, cls.loc.file);
+  }
+  const dropped = new Set(candidates.keys());
+  const moduleUsed = (view: ModuleView, droppedFiles: ReadonlySet<string>): boolean => {
+    for (const names of [view.functions, view.globals, view.classes])
+      for (const name of names)
+        for (const file of referrers.get(name) ?? [])
+          if (file !== view.file && !droppedFiles.has(file)) return true;
+    return false;
+  };
+  for (let changed = true; changed;) {
+    changed = false;
+    const droppedFiles = new Set<string>();
+    for (const name of dropped) {
+      const fn = byName.get(name);
+      if (fn !== undefined) droppedFiles.add(fn.loc.file);
+    }
+    for (const name of [...dropped]) {
+      if (!moduleUsed(candidates.get(name)!.view, droppedFiles)) continue;
+      dropped.delete(name);
+      changed = true;
+    }
+  }
+  if (dropped.size === 0) return mod;
+  if (process.env["SCRIPTC_UNUSED_INITS_TRACE"] !== undefined)
+    for (const name of dropped)
+      process.stderr.write(`[unused-inits] drop ${byName.get(name)?.loc.file}: ${name}\n`);
+
+  // Splice each dropped initializer's loads into its callers, recursively.
+  const expandedLoads = new Map<string, IrStmt[]>();
+  const expanding = new Set<string>();
+  const loadsFor = (name: string): IrStmt[] => {
+    const memo = expandedLoads.get(name);
+    if (memo !== undefined) return memo;
+    const out: IrStmt[] = [];
+    if (!expanding.has(name)) {
+      expanding.add(name);
+      for (const stmt of candidates.get(name)!.view.inner) {
+        const callee = loadOf(stmt);
+        if (callee !== null && dropped.has(callee)) out.push(...loadsFor(callee));
+        else if (callee === null) continue;
+        else out.push(stmt);
+      }
+      expanding.delete(name);
+    }
+    expandedLoads.set(name, out);
+    return out;
+  };
+  const rewrite = (body: IrStmt[]): IrStmt[] => {
+    let changed = false;
+    const out: IrStmt[] = [];
+    for (const stmt of body) {
+      const callee = loadOf(stmt);
+      if (callee !== null && dropped.has(callee)) {
+        for (const load of loadsFor(callee)) out.push(load);
+        changed = true;
+      } else out.push(stmt);
+    }
+    return changed ? out : body;
+  };
+  const droppedFiles = new Set<string>();
+  for (const name of dropped) {
+    const fn = byName.get(name);
+    if (fn !== undefined) droppedFiles.add(fn.loc.file);
+  }
+  const keptFunctions: IrFunction[] = [];
+  let rewritten = false;
+  for (const fn of functions) {
+    if (dropped.has(fn.name)) continue;
+    if (droppedFiles.has(fn.loc.file)) continue; // the module's other code dies with its init
+    const body = rewrite(fn.body);
+    if (body !== fn.body) rewritten = true;
+    keptFunctions.push(body === fn.body ? fn : { ...fn, body });
+  }
+
+  // Globals: a module global of a dropped module, or a dropped
+  // initializer's guard, goes when nothing kept names it.
+  const referenced = referencedStrings(mod, keptFunctions);
+  const droppedPrefixes: string[] = [];
+  for (const name of dropped) {
+    const prefix = candidates.get(name)!.view.globalPrefix;
+    if (prefix !== null) droppedPrefixes.push(prefix);
+  }
+  const keptGlobals = globals.filter((g) => {
+    const ownDropped =
+      droppedFiles.has(g.source?.loc.file ?? "") ||
+      droppedPrefixes.some((prefix) => g.id.startsWith(prefix));
+    const isGuard = [...dropped].some((name) => candidates.get(name)!.view.guard === g.id);
+    if (!ownDropped && !isGuard) return true;
+    if (referenced.has(g.id)) return true;
+    // A global another removed global's type would need cannot happen; a
+    // metadata string that equals the id kept it above.
+    return false;
+  });
+  if (
+    !rewritten &&
+    keptFunctions.length === functions.length &&
+    keptGlobals.length === globals.length
+  )
+    return mod;
+  return { ...mod, functions: keptFunctions, globals: keptGlobals };
+}
+
+function cjsBookkeeping(name: string): boolean {
+  return (
+    name === "%exportsThis" ||
+    name === "%exportsObj" ||
+    name === "%evaluating" ||
+    name === "%failed"
+  );
+}
+
+interface InertContext {
+  view: ModuleView;
+  reads: (id: string) => boolean;
+  writes: (id: string) => boolean;
+  isGlobal: (id: string) => boolean;
+  pure: (name: string, stack: Set<string>) => boolean;
+  stack: Set<string>;
+}
+
+function inertExpr(node: IrExpr, ctx: InertContext): boolean {
+  if (!CLOSED_EXPRS.has(node.kind) || MUTATING_EXPRS.has(node.kind)) return false;
+  switch (node.kind) {
+    case "varRef":
+      if (!ctx.reads(node.localId)) return false;
+      break;
+    case "assignExpr":
+    case "incDec":
+      if (!ctx.writes(node.localId)) return false;
+      break;
+    case "libCall":
+      if (!CLOSED_LIB_FNS.has(node.fn)) return false;
+      break;
+    case "strIntrinsic":
+      if (OPEN_STR_METHODS.has(node.method)) return false;
+      break;
+    case "closure": {
+      // A function value's creation is inert only when its body is too: a
+      // closure can carry the module's last reachable reference to classes,
+      // helpers or state, and looking into it keeps the drop conservative.
+      if (!ctx.view.functions.has(node.fnName)) return false;
+      for (const capture of node.captures) if (ctx.isGlobal(capture)) return false;
+      if (!ctx.pure(node.fnName, ctx.stack)) return false;
+      return true;
+    }
+    case "call":
+      if (isModuleInit(node.callee)) return false;
+      if (!ctx.pure(node.callee, ctx.stack)) return false;
+      break;
+    case "callValue":
+    case "newValue":
+    case "new":
+    case "intrinsic":
+    case "ffiCall":
+      return false;
+    default:
+      break;
+  }
+  return everyExprChild(
+    node,
+    (child) => inertExpr(child, ctx),
+    (child) => inertStmt(child, ctx),
+  );
+}
+
+function inertStmt(node: IrStmt, ctx: InertContext): boolean {
+  if (!INERT_STMTS.has(node.kind)) return false;
+  switch (node.kind) {
+    case "varDecl":
+      if (!ctx.writes(node.localId)) return false;
+      break;
+    case "assign":
+      if (!ctx.writes(node.localId)) return false;
+      break;
+    case "return":
+      if (node.value !== null) return false;
+      break;
+    default:
+      break;
+  }
+  return everyStmtChild(
+    node,
+    (child) => inertExpr(child, ctx),
+    (child) => inertStmt(child, ctx),
+  );
+}
+
+/** Every string the module holds outside its functions and globals: a
+ * conservative answer to "could anything else name this global?". */
+function referencedStrings(mod: IrModule, functions: readonly IrFunction[]): Set<string> {
+  const out = new Set<string>();
+  const walk = (value: unknown, depth: number): void => {
+    if (typeof value === "string") {
+      out.add(value);
+      return;
+    }
+    if (depth > 24) return;
+    if (Array.isArray(value)) {
+      for (const item of value) walk(item, depth + 1);
+      return;
+    }
+    if (value !== null && typeof value === "object") {
+      for (const item of Object.values(value)) walk(item, depth + 1);
+    }
+  };
+  for (const [key, value] of Object.entries(mod))
+    if (key !== "functions" && key !== "globals") walk(value, 0);
+  for (const fn of functions) {
+    walk(fn.body, 0);
+    walk(fn.captures ?? [], 0);
+    walk(fn.classCaptures ?? [], 0);
+    walk(fn.jsEntry ?? null, 0);
+  }
+  return out;
+}

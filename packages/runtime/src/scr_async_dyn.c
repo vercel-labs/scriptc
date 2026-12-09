@@ -4791,7 +4791,14 @@ double scr_process_listener_count(ScrStr *name) {
 #endif
   if (ipc) return count;
   if (scr_process_dyn_family(name)) return scr_process_dyn_listener_count(name);
+#ifdef SCR_LIB
+  /* Library mode admits no process event surface: the events unit is not
+   * linked, and a host-loop program cannot reach this path (process.on is
+   * refused at the allowlist). */
+  return 0;
+#else
   return scr_process_events_listener_count(name);
+#endif
 }
 
 ScrDyn *scr_process_listeners(ScrStr *name) {
@@ -4811,6 +4818,9 @@ ScrDyn *scr_process_listeners(ScrStr *name) {
 #endif
   if (ipc) return list;
   if (scr_process_dyn_family(name)) return scr_process_dyn_listeners(name);
+#ifdef SCR_LIB
+  return scr_dyn_new_arr();
+#endif
   ScrDyn *events = scr_process_events_listeners(name);
 #ifdef SCR_NODE_ISLANDS
   if (scr_pe_node) scr_process_fill_island_listeners(name, events);
@@ -4840,7 +4850,9 @@ void scr_process_remove_all_listeners(ScrStr *name) {
     scr_process_dyn_remove_all(name);
     return;
   }
+#ifndef SCR_LIB
   scr_process_events_remove_all(name);
+#endif
 }
 
 void scr_process_remove_all_listener_events(void) {
@@ -4850,6 +4862,8 @@ void scr_process_remove_all_listener_events(void) {
   // The IPC registries are native even when Node islands are loaded.
   if (scr_process_ipc_listener_hooks != NULL)
     scr_process_ipc_listener_hooks->remove_everything();
+#ifndef SCR_LIB
   scr_process_events_remove_everything();
+#endif
   scr_process_dyn_remove_everything();
 }

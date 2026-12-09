@@ -1,0 +1,24 @@
+{
+  "profile_format": 3,
+  "name": "host-loop-dyn-promise",
+  "entry": "lib.ts",
+  "emission": "llvm",
+  "abi": {
+    "prefix": "hdp_",
+    "init_symbol": "hdp_init",
+    "sink_register_symbol": "hdp_set_panic_sink",
+    "collect_symbol": null,
+    "result_reset_symbol": null
+  },
+  "host_loop": {
+    "init_symbol": "hdp_loop_init",
+    "step_symbol": "hdp_loop_step",
+    "next_deadline_symbol": "hdp_loop_next_deadline",
+    "poll_fds_symbol": "hdp_loop_poll_fds",
+    "shutdown_symbol": "hdp_loop_shutdown"
+  },
+  "exports": [
+    { "export": "run", "symbol": "hdp_run", "params": [], "returns": "void" },
+    { "export": "drain", "symbol": "hdp_drain", "params": [], "returns": "void" }
+  ]
+}

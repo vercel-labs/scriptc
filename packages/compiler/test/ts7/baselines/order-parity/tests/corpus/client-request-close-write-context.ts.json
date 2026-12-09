@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/client-request-close-write-context.ts"
+ ],
+ "diags": []
+}

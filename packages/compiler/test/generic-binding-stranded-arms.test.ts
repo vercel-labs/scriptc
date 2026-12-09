@@ -120,3 +120,23 @@ test("member reads from the loop variable keep every layout and are not named", 
   expect(result.errors).toEqual([]);
   expect(result.sites).toEqual([]);
 });
+
+const CLASS_CALLBACK = `class TableCaster<T extends ReadonlyArray<Column>> {
+  constructor(readonly columns: T) {}
+  cast(): Record<string, unknown> {
+    const out: Record<string, any> = {};
+    this.columns.forEach((column) => {
+      out[column.title] = column.cast;
+    });
+    return out;
+  }
+}
+`;
+
+const CLASS_MIXED = "show(new TableCaster([...ledger.columns, ...archive.columns]).cast());\n";
+
+test("a callback parameter bound to the constraint's record is named in a generic class instance", async () => {
+  const result = await strandedSites(TABLES + CLASS_CALLBACK + CLASS_MIXED);
+  expect(result.errors).toEqual([]);
+  expect(result.sites).toEqual([`column: ${warning(1)}`]);
+});

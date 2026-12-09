@@ -11,7 +11,8 @@
  * 'listen' error), and queues no 'error'; a destination name that is already
  * taken, a symlink included, is left exactly as it was and the listen defers
  * its 'listen' error. The mode cases check the mode the file ends up with, at
- * an ordinary path, at one that fills sun_path exactly, at a destination whose
+ * an ordinary path, under a umask that strips the staging directory's owner
+ * write bit, at one that fills sun_path exactly, at a destination whose
  * directory leaves no room for a staged name beside it, at a name with no
  * directory part, and against a symlink standing where the socket would go,
  * which must never reach the symlink's target.
@@ -31,11 +32,15 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -64,6 +69,42 @@ static int scr_net_test_fchmodat(int dirfd, const char *path, mode_t mode, int f
 }
 #define fchmodat scr_net_test_fchmodat
 
+/* The listen path's atomic mode change (fchmodat2) reaches fchmodat through
+ * syscall(2); the wrapper routes that number to the stub above and every other
+ * syscall the path may issue to the real one, so the armed failure runs the
+ * same way whichever spelling applies the mode. */
+#ifndef __NR_fchmodat2
+#define __NR_fchmodat2 452
+#endif
+static long (*scr_net_test_syscall_real)(long, ...) = syscall;
+static long scr_net_test_syscall(long number, ...) {
+  va_list ap;
+  va_start(ap, number);
+  if (number == __NR_fchmodat2) {
+    int dirfd = va_arg(ap, int);
+    const char *name = va_arg(ap, const char *);
+    mode_t mode = (mode_t)va_arg(ap, unsigned int);
+    int flags = va_arg(ap, int);
+    va_end(ap);
+    return scr_net_test_fchmodat(dirfd, name, mode, flags);
+  }
+#ifdef SYS_renameat2
+  if (number == SYS_renameat2) {
+    int from_fd = va_arg(ap, int);
+    const char *from = va_arg(ap, const char *);
+    int to_fd = va_arg(ap, int);
+    const char *to = va_arg(ap, const char *);
+    unsigned int flags = va_arg(ap, unsigned int);
+    va_end(ap);
+    return scr_net_test_syscall_real(number, from_fd, from, to_fd, to, flags);
+  }
+#endif
+  va_end(ap);
+  errno = ENOSYS;
+  return -1;
+}
+#define syscall scr_net_test_syscall
+
 /* The staging directory's creation as the cases below decide it: records the
  * bare name it was given, fails with the errno they arm, or creates the
  * directory with the mode they force; every other case reaches the real
@@ -77,7 +118,7 @@ static int scr_net_test_mkdirat_errno;
 static int scr_net_test_mkdirat_eexist; /* EEXIST answers before the real call */
 static mode_t scr_net_test_mkdirat_force_mode;
 static bool scr_net_test_mkdirat_plant_sock;
-static char scr_net_test_mkdirat_name[16];
+static char scr_net_test_mkdirat_name[32];
 #define SCR_NET_TEST_MARKER "planted"
 static int scr_net_test_mkdirat(int dirfd, const char *name, mode_t mode) {
   scr_net_test_mkdirat_calls++;
@@ -245,6 +286,32 @@ int main(void) {
       scr_net_server_release(s);
     }
     printf("a successful post-bind chmod listens with Node's mode, and close removes the file\n");
+  }
+
+  /* mkdirat(2) filters the staging directory's 0700 through the process
+   * umask, so umask 0200 creates it 0500: readable and searchable, but not
+   * writable, which makes a bind() inside it fail with EACCES. The descriptor
+   * that pins the verified stage is chmod'ed back to 0700 before the bind, so
+   * the listen comes up at Node's mode and the stage is removable after the
+   * ordinary close. */
+  {
+    mode_t saved = umask(0200);
+    ScrNetServer *s = scr_net_create_server(NULL, NULL);
+    scr_net_test_mode_calls = 0;
+    scr_net_test_mode_value = 0;
+    scr_net_test_listen(s, path, true, true);
+    assert(!scr_exc_pending());
+    assert(scr_net_test_mode_calls == 1);
+    assert(scr_net_test_mode_value == 0666);
+    assert(s->listening);
+    assert(s->fd >= 0);
+    assert(scr_net_test_file_mode(path) == 0666);
+    scr_net_server_close(s, NULL);
+    assert(access(path, F_OK) != 0);
+    assert(scr_net_test_dir_entries(dir) == 0); /* the stage was writable and so removable */
+    scr_net_server_release(s);
+    assert(umask(saved) == 0200);
+    printf("umask 0200 cannot keep the stage directory from binding\n");
   }
 
   /* A destination that fills sun_path exactly, with both options: the socket

@@ -14,7 +14,7 @@ import { jsImmediates } from "./jsval.js";
 import { textOfPart } from "../../text-parts.js";
 import { BlockBuilder } from "./blocks.js";
 import { emitCoroFrameAlloc, emitCoroFrameFree } from "./alloc.js";
-import { findPrivateSplitLocals } from "./split-loops.js";
+import { findSplitStreams } from "./split-loops.js";
 import {
   conditionalLoopWrites,
   initializerLocalCandidates,
@@ -106,6 +106,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   const B = new BlockBuilder();
   emitter.B = B;
   emitter.currentFunctionName = fn.name;
+  emitter.currentFunctionFile = fn.loc.file;
   emitter.currentUnwindAbi = emitter.unwindAbi.has(fn.name);
   emitter.usesLandingPads = false;
   emitter.aliasScopedVersions = 0;
@@ -181,9 +182,17 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     plainBindings,
     emitter.valueCaptures,
   );
-  emitter.privateSplitLocals = emitter.streamingSplitsEnabled
-    ? findPrivateSplitLocals(fn)
-    : new Map();
+  // A piece local must be the raw string the cursor yields; a union the
+  // module boxes (a library's string-or-undefined Map/Set key) would need a
+  // ScrUnion there, so those loops stay on the eager array.
+  const splitStreams = emitter.streamingSplitsEnabled
+    ? findSplitStreams(fn, (unionId) => emitter.nullableUnions.get(unionId) === null)
+    : null;
+  emitter.privateSplitLocals = splitStreams?.splits ?? new Map();
+  emitter.indexedSplitLoops = splitStreams?.indexed ?? new Map();
+  emitter.indexedSplitPieces = splitStreams?.pieceLocals ?? new Set();
+  emitter.currentSplitPiece = null;
+  emitter.splitLengthSlots.clear();
   emitter.storedSplits.clear();
   emitter.splitSpans.clear();
   emitter.stringSlices.clear();
@@ -394,6 +403,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   emitter.currentAsyncGenerator = fn.async === true && fn.generator !== undefined;
   emitter.currentBorrowedReturn = emitter.borrowedReturns.has(fn.name);
   emitter.lastUseMoves.clear();
+  emitter.movedSlotBlock.clear();
   emitter.varRefCounts = null;
   emitter.currentFunctionBody = fn.body;
   emitter.inConstructor = emitter.constructorFunctions.has(fn.name);
@@ -893,6 +903,19 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   // the function had before the version existed.
   else if (versionedFunctions(emitter).has(fn.name)) attrs = `noinline ${attrs}`;
   if (fn.name.startsWith(RESULT_ENTRY_PREFIX)) attrs = `inlinehint ${attrs}`;
+  // A small closure body is inlined at every direct sibling call: the
+  // address the factory stores keeps the partitioner from following it
+  // otherwise, and the call is the only dispatch a known callee pays.
+  if (
+    !unoptimized &&
+    emitter.debug === null &&
+    !attrs.includes("noinline") &&
+    fn.captures !== undefined &&
+    !fn.async &&
+    !fn.generator &&
+    emitter.alwaysInlineClosures.has(fn.name)
+  )
+    attrs = `alwaysinline ${attrs}`;
   if (unoptimized && attrs === FN_ATTRS) attrs = `noinline optnone ${attrs}`;
   const debug = emitter.debugScope === null ? "" : ` !dbg ${emitter.debugScope}`;
   const symbol = borrowed ? mangleBorrowedFunction(fn.name) : mangleFunction(fn.name);

@@ -50,6 +50,7 @@ test.skipIf(process.platform === "win32")(
       expect(result.stdout).toBe(
         "a failed post-bind chmod removes the socket file and throws its errno\n" +
           "a successful post-bind chmod listens with Node's mode, and close removes the file\n" +
+          "umask 0200 cannot keep the stage directory from binding\n" +
           "a full-width destination listens and takes a client at Node's mode\n" +
           "a destination directory with no staging room still listens at Node's mode\n" +
           "a staging directory that cannot be created defers its error and leaves nothing\n" +

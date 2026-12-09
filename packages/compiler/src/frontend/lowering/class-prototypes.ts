@@ -76,18 +76,40 @@ export function classPrototypeData(
             loc,
           }
       : info.base && !info.base.builtinError
-        ? classPrototypeData(lowerer, info.base, loc, {
-            kind: "dynCheck",
-            value: {
+        ? info.base.localClass
+          ? {
+              // The base class's statement already materialized its
+              // prototype (lowerClassExpression calls dyn.classPrototype);
+              // read that object instead of rebuilding the ancestor chain
+              // as a nested expression, which made a deep chain's emitted
+              // IR quadratic. The class value's [[Prototype]] is the base
+              // constructor.
               kind: "libCall",
-              fn: "dyn.getPrototype",
-              args: [{ kind: "dynFrom", value, type: DYN, loc }],
+              fn: "dyn.classPrototypeData",
+              args: [
+                {
+                  kind: "libCall",
+                  fn: "dyn.getPrototype",
+                  args: [{ kind: "dynFrom", value, type: DYN, loc }],
+                  type: DYN,
+                  loc,
+                },
+              ],
               type: DYN,
               loc,
-            },
-            type: { kind: "classval", className: info.base.def.name },
-            loc,
-          })
+            }
+          : classPrototypeData(lowerer, info.base, loc, {
+              kind: "dynCheck",
+              value: {
+                kind: "libCall",
+                fn: "dyn.getPrototype",
+                args: [{ kind: "dynFrom", value, type: DYN, loc }],
+                type: DYN,
+                loc,
+              },
+              type: { kind: "classval", className: info.base.def.name },
+              loc,
+            })
         : null;
     return {
       kind: "libCall",

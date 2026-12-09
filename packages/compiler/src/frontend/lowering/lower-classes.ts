@@ -4015,10 +4015,18 @@ export function collectClassShapeInner(
       // classes keep the fence for both: the runtime stream machinery emits
       // 'data'/'end'/... and adds listeners internally, which could never
       // route through an override.
+      // The member's statically known name: `on`, `"on"`, `'on'`, `["on"]`
+      // and `[K]` over a constant `K = "on"` all declare the same JS
+      // property, so each one is the override (or the fenced redeclaration)
+      // the identifier spelling is.
+      const emitterMemberName =
+        memberName && !ts.isPrivateIdentifier(memberName)
+          ? classMemberNameOf(lowerer, memberName)
+          : null;
       if (
         memberName &&
-        ts.isIdentifier(memberName) &&
-        EMITTER_API_MEMBERS.has(memberName.text) &&
+        emitterMemberName !== null &&
+        EMITTER_API_MEMBERS.has(emitterMemberName) &&
         (() => {
           for (let c = base; c; c = c.base) if (c.builtinEmitter) return true;
           return false;
@@ -4036,7 +4044,7 @@ export function collectClassShapeInner(
         // removes once wrappers and dispatches streams internally, past an
         // override.
         const instanceMethodOn =
-          memberName.text === "on" &&
+          emitterMemberName === "on" &&
           !streamRooted &&
           !inst &&
           !mixin &&
@@ -4052,7 +4060,7 @@ export function collectClassShapeInner(
         const overridableOn = instanceMethodOn;
         if (!overridableOn) {
           if (
-            memberName.text === "emit" &&
+            emitterMemberName === "emit" &&
             !streamRooted &&
             !inst &&
             !mixin &&
@@ -4079,7 +4087,7 @@ export function collectClassShapeInner(
           lowerer.unsupported(
             "SC1090",
             memberName,
-            `overriding the EventEmitter member '${memberName.text}' (the runtime owns the emitter surface)`,
+            `overriding the EventEmitter member '${emitterMemberName}' (the runtime owns the emitter surface)`,
           );
         }
         // `on` in the forwarding shape is the other member a subclass may
@@ -4089,7 +4097,7 @@ export function collectClassShapeInner(
         // — their runtime events carry fixed ABIs the override could not
         // see.
         if (
-          memberName.text === "on" &&
+          emitterMemberName === "on" &&
           !streamRooted &&
           !inst &&
           !mixin &&
@@ -4129,7 +4137,7 @@ export function collectClassShapeInner(
         lowerer.unsupported(
           "SC1090",
           memberName,
-          `overriding the EventEmitter member '${memberName.text}' (the runtime owns the emitter surface)`,
+          `overriding the EventEmitter member '${emitterMemberName}' (the runtime owns the emitter surface)`,
         );
       }
       // The inherited EventTarget/Event members read the engine's own
@@ -11177,14 +11185,14 @@ function localSubclassesOf(lowerer: Lowerer, base: ts.Node): readonly ts.ClassLi
  * body (the instance member the forwarding shape replaces). The shape itself
  * is judged where the class collects; a registration site above the class
  * only needs to know the member exists. */
-function declaresOnOverride(decl: ts.ClassLikeDeclaration): boolean {
+function declaresOnOverride(lowerer: Lowerer, decl: ts.ClassLikeDeclaration): boolean {
   return decl.members.nodes.some(
     (member) =>
       ts.isMethodDeclaration(member) &&
       member.body !== undefined &&
       member.name !== undefined &&
-      (ts.isIdentifier(member.name) || ts.isStringLiteral(member.name)) &&
-      member.name.text === "on" &&
+      !ts.isPrivateIdentifier(member.name) &&
+      classMemberNameOf(lowerer, member.name) === "on" &&
       !ts.getModifiers(member)?.some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword),
   );
 }
@@ -11202,7 +11210,7 @@ export function pendingLocalOnOverrideBelow(
   const collected = new Set<ts.Node>();
   for (const info of lowerer.classes.values()) if (info.decl !== null) collected.add(info.decl);
   for (const decl of localSubclassIndex(lowerer).withHeritage) {
-    if (!declaresOnOverride(decl)) continue;
+    if (!declaresOnOverride(lowerer, decl)) continue;
     if (collected.has(decl)) continue;
     // The heritage TYPE is what names the base, so every spelling of the
     // clause resolves here (`extends EventEmitter`, `extends
@@ -11257,8 +11265,8 @@ function localOverrideBelow(
               : ts.isSetAccessorDeclaration(m)) &&
           m.body !== undefined &&
           m.name !== undefined &&
-          (ts.isIdentifier(m.name) || ts.isStringLiteral(m.name)) &&
-          m.name.text === member &&
+          !ts.isPrivateIdentifier(m.name) &&
+          classMemberNameOf(lowerer, m.name as ts.PropertyName) === member &&
           !ts.getModifiers(m)?.some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword),
       ) || localOverrideBelow(lowerer, sub, name, visited),
   );

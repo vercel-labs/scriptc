@@ -3909,9 +3909,19 @@ static void scr_child_exit_snapshot_release(ScrChildExitEntry *snapshot, size_t 
 
 /* 'close' runs in the spawn() call's context. */
 static void scr_child_fire_close(ScrChild *c) {
-  ScrAlsCtx *prev = scr_als_dispatch_enter(c->als);
+  /* Close is the child's last terminal event: drop the spawn() call's
+   * AsyncLocalStorage snapshot. The inner path drops the registry's
+   * reference and may free the child, so hold one across the listener run
+   * and take the snapshot out of its field before releasing it: the field
+   * has exactly one owner, and a freed child is never read. */
+  scr_child_retain(c);
+  ScrAlsCtx *als = c->als;
+  c->als = NULL;
+  ScrAlsCtx *prev = scr_als_dispatch_enter(als);
   scr_child_fire_close_in(c);
   scr_als_dispatch_leave(prev);
+  scr_als_ctx_release(als);
+  scr_child_release(c);
 }
 
 static void scr_child_fire_close_in(ScrChild *c) {
@@ -4089,6 +4099,9 @@ static void scr_child_settle_in(ScrChild *c) {
   scr_child_drop_terminal_listeners(c);
   if (c->n_close == 0) {
     c->close_done = true;
+    ScrAlsCtx *als = c->als;
+    c->als = NULL;
+    scr_als_ctx_release(als);
     scr_child_release(c); /* the settle registry's reference */
   } else if (scr_child_close_ready(c)) {
     scr_child_fire_close(c);
@@ -8224,9 +8237,19 @@ static void scr_child_exit_snapshot_release(ScrChildExitEntry *snapshot, size_t 
 
 /* 'close' runs in the spawn() call's context. */
 static void scr_child_fire_close(ScrChild *c) {
-  ScrAlsCtx *prev = scr_als_dispatch_enter(c->als);
+  /* Close is the child's last terminal event: drop the spawn() call's
+   * AsyncLocalStorage snapshot. The inner path drops the registry's
+   * reference and may free the child, so hold one across the listener run
+   * and take the snapshot out of its field before releasing it: the field
+   * has exactly one owner, and a freed child is never read. */
+  scr_child_retain(c);
+  ScrAlsCtx *als = c->als;
+  c->als = NULL;
+  ScrAlsCtx *prev = scr_als_dispatch_enter(als);
   scr_child_fire_close_in(c);
   scr_als_dispatch_leave(prev);
+  scr_als_ctx_release(als);
+  scr_child_release(c);
 }
 
 static void scr_child_fire_close_in(ScrChild *c) {
@@ -8399,6 +8422,9 @@ static void scr_child_settle_in(ScrChild *c) {
   scr_child_drop_terminal_listeners(c);
   if (c->n_close == 0) {
     c->close_done = true;
+    ScrAlsCtx *als = c->als;
+    c->als = NULL;
+    scr_als_ctx_release(als);
     scr_child_release(c); /* the settle registry's reference */
   } else if (scr_child_close_ready(c) && !scr_child_stream_ended_now(c->out_stream) &&
              !scr_child_stream_ended_now(c->err_stream)) {
@@ -10427,6 +10453,7 @@ static void scr_ipc_fire_send_callbacks(ScrIpc *ipc) {
   }
 }
 
+static void scr_ipc_drop_stream_ctx(ScrIpc *ipc);
 static void scr_ipc_fire_disconnect_in(ScrIpc *ipc);
 
 /* 'disconnect' runs in the channel's creation context. */
@@ -10434,6 +10461,13 @@ static void scr_ipc_fire_disconnect(ScrIpc *ipc) {
   ScrAlsCtx *prev = scr_als_dispatch_enter(ipc->als);
   scr_ipc_fire_disconnect_in(ipc);
   scr_als_dispatch_leave(prev);
+  /* The channel's last event has been delivered: its creation-time context
+   * (which a request-scoped Set of children can reach) goes with it. */
+  if (ipc->disconnect_emitted) {
+    scr_als_ctx_release(ipc->als);
+    ipc->als = NULL;
+    scr_ipc_drop_stream_ctx(ipc);
+  }
 }
 
 static void scr_ipc_fire_disconnect_in(ScrIpc *ipc) {
@@ -10548,14 +10582,37 @@ static void scr_ipc_deliver(void) {
 /* The reaped child's channel: everything it wrote before exiting is
  * readable now, so read it and deliver its messages, and the
  * 'disconnect' an EOF read schedules, before 'exit'. */
+/* The channel's own handles captured the creation-time context too: its
+ * reader (message bytes) and writer (send bytes) each hold a snapshot. Once
+ * the channel is done no stream event runs in them, so drop them with the
+ * channel's own snapshot. */
+static void scr_ipc_drop_stream_ctx(ScrIpc *ipc) {
+  if (!ipc) return;
+  if (ipc->reader) {
+    scr_als_ctx_release(ipc->reader->als);
+    ipc->reader->als = NULL;
+  }
+  if (ipc->writer) {
+    scr_als_ctx_release(ipc->writer->als);
+    ipc->writer->als = NULL;
+    scr_als_ctx_release(ipc->writer->end_als);
+    ipc->writer->end_als = NULL;
+  }
+}
+
 static void scr_ipc_settle(ScrIpc *ipc) {
   if (ipc == NULL) return;
   if (!ipc->armed) {
     /* No 'message' or 'disconnect' listener ever armed the reader, so
      * nothing observes the pipe's EOF; the child's exit closed its end
-     * all the same, and Node's channel reads null from 'exit' on. */
+     * all the same, and Node's channel reads null from 'exit' on. No
+     * listener can run in the channel's creation context after this, so
+     * release the snapshot with it. */
     ipc->connected = false;
     ipc->eof = true;
+    scr_als_ctx_release(ipc->als);
+    ipc->als = NULL;
+    scr_ipc_drop_stream_ctx(ipc);
     return;
   }
   scr_child_stream_drain_now(ipc->reader);
@@ -10564,6 +10621,9 @@ static void scr_ipc_settle(ScrIpc *ipc) {
    * even when the pipe's EOF has not been read yet; on macOS the read ordering otherwise leaves it connected and
    * a send issued from the 'exit' listener reports success. */
   ipc->connected = false;
+  /* The reader/writer snapshots die with the channel's events: the exit
+   * settles the channel, and no further stream callback uses them. */
+  scr_ipc_drop_stream_ctx(ipc);
 }
 
 /* Node's 'close' waits for the channel's EOF read, not for 'disconnect':

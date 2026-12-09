@@ -93,12 +93,18 @@ int main(void) {
   if (drive() != 0) return 24;
   hio_copy_large(dir, strlen(dir));
   if (drive() != 0) return 25;
+  /* FICLONE_FORCE needs a filesystem that refuses reflinks to observe the
+   * rejection. tmpfs serves that on Linux; hosts without /dev/shm (macOS)
+   * skip the case instead of failing the probe. */
   char shm_template[] = "/dev/shm/scriptc-hio-clone-XXXXXX";
   char *shm = mkdtemp(shm_template);
-  if (shm == NULL) return 26;
-  hio_clone_force(shm, strlen(shm));
-  if (drive() != 0) return 27;
-  if (rmdir(shm) != 0) return 28;
+  if (shm == NULL) {
+    printf("clone-force:skip\n");
+  } else {
+    hio_clone_force(shm, strlen(shm));
+    if (drive() != 0) return 27;
+    if (rmdir(shm) != 0) return 28;
+  }
   char fifo[512];
   snprintf(fifo, sizeof fifo, "%s/fifo", dir);
   if (mkfifo(fifo, 0666) != 0) return 6;

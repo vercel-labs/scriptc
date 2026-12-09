@@ -2,7 +2,7 @@
  * layer. Covers the ten v1 operations, async callback rejection, non-
  * blocking concurrency, executable parity, and zero cost when unused. */
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
@@ -81,7 +81,7 @@ describe("host-loop fs/promises (P2)", () => {
         "bad-copy-mode:true",
         "bad-copy-mode-kept:true",
         "copy-large:true",
-        "clone-force:true",
+        existsSync("/dev/shm") ? "clone-force:true" : "clone-force:skip",
         "before",
         "timer",
         "fifo:1",

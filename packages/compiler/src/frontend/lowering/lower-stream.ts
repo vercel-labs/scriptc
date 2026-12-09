@@ -803,9 +803,63 @@ function programReadsStreamHooksDynamically(lowerer: Lowerer): boolean {
     }
     return true;
   };
+  /** The reflective global a callee names, following local aliases and
+   * destructuring (`const get = Reflect.get`, `const { get } = Reflect`,
+   * `const R = Reflect; R.get(...)`), or null for any other callee. */
+  const canonicalCallee = (expr: ts.Expression, depth = 0): string | null => {
+    if (depth > 6) return null;
+    if (ts.isIdentifier(expr)) {
+      if (expr.text === "Reflect" || expr.text === "Object") return expr.text;
+      try {
+        const declaration = lowerer.checker.getSymbolAtLocation(expr)?.valueDeclaration;
+        if (
+          declaration !== undefined &&
+          ts.isVariableDeclaration(declaration) &&
+          declaration.initializer !== undefined
+        )
+          return canonicalCallee(declaration.initializer, depth + 1);
+        const pattern = declaration?.parent;
+        if (
+          declaration !== undefined &&
+          ts.isBindingElement(declaration) &&
+          pattern !== undefined &&
+          ts.isObjectBindingPattern(pattern)
+        ) {
+          // `const { get } = Reflect`
+          const variable = pattern.parent;
+          if (
+            variable !== undefined &&
+            ts.isVariableDeclaration(variable) &&
+            variable.initializer !== undefined &&
+            ts.isIdentifier(declaration.name)
+          ) {
+            const base = canonicalCallee(variable.initializer, depth + 1);
+            return base === null ? null : `${base}.${declaration.name.text}`;
+          }
+        }
+      } catch {
+        return null;
+      }
+      return null;
+    }
+    if (ts.isPropertyAccessExpression(expr)) {
+      const base = canonicalCallee(expr.expression, depth + 1);
+      return base === null ? null : `${base}.${expr.name.text}`;
+    }
+    return null;
+  };
   const callReadsHooks = (call: ts.CallExpression): boolean => {
-    const callee = ts.getTextOfNode(call.expression);
     const args = call.arguments.nodes;
+    // `w.hasOwnProperty("_write")` (and propertyIsEnumerable): the receiver
+    // owns the method, so no global spelling is involved.
+    if (
+      ts.isPropertyAccessExpression(call.expression) &&
+      (call.expression.name.text === "hasOwnProperty" ||
+        call.expression.name.text === "propertyIsEnumerable")
+    ) {
+      return streamish(call.expression.expression) && keyReadsHook(args[0]);
+    }
+    const callee = canonicalCallee(call.expression) ?? ts.getTextOfNode(call.expression);
     // `Object.assign({}, w)` copies every own enumerable property of each
     // source; the target is not the receiver that matters.
     if (callee === "Object.assign") return args.slice(1).some((arg) => streamish(arg));

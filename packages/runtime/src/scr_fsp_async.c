@@ -33,6 +33,10 @@
 #include <io.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <windows.h>
+#include <winioctl.h>
+#include <wchar.h>
+#include "scr_win_stats.h"
 #else
 #include <dirent.h>
 #include <fcntl.h>
@@ -119,6 +123,161 @@ static int scr_fsp_raw_open(const char *path, int flags, int mode) {
   return _open(path, flags | _O_BINARY, mode);
 }
 #define scr_fsp_close _close
+
+/* UTF-8 → NUL-terminated wide path for the W APIs. NULL leaves errno set. */
+static WCHAR *scr_fsp_win_wide(const char *path, size_t len) {
+  if (len > INT_MAX) {
+    errno = ENAMETOOLONG;
+    return NULL;
+  }
+  int n = len > 0 ? MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, (int)len, NULL, 0) : 0;
+  if (len > 0 && n == 0) {
+    errno = EINVAL;
+    return NULL;
+  }
+  WCHAR *wide = malloc(((size_t)n + 1) * sizeof *wide);
+  if (wide == NULL) {
+    errno = ENOMEM;
+    return NULL;
+  }
+  if (n > 0)
+    (void)MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, (int)len, wide, n);
+  wide[n] = L'\0';
+  return wide;
+}
+
+/* Wide text → a fresh UTF-8 byte string (readdir entry names). */
+static char *scr_fsp_win_utf8(const WCHAR *text, int len, size_t *out_len) {
+  int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text, len, NULL, 0, NULL, NULL);
+  if (n <= 0) {
+    errno = EINVAL;
+    return NULL;
+  }
+  char *bytes = malloc((size_t)n + 1);
+  if (bytes == NULL) {
+    errno = ENOMEM;
+    return NULL;
+  }
+  if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text, len, bytes, n, NULL, NULL) != n) {
+    free(bytes);
+    errno = EINVAL;
+    return NULL;
+  }
+  bytes[n] = '\0';
+  if (out_len != NULL) *out_len = (size_t)n;
+  return bytes;
+}
+
+/* The reachable fs subset of libuv's uv_translate_sys_error table. */
+static int scr_fsp_win_errno(DWORD error) {
+  switch (error) {
+    case ERROR_ALREADY_EXISTS:
+    case ERROR_FILE_EXISTS:
+      return EEXIST;
+    case ERROR_LOCK_VIOLATION:
+    case ERROR_PIPE_BUSY:
+    case ERROR_SHARING_VIOLATION:
+      return EBUSY;
+    case ERROR_INVALID_FUNCTION:
+      return EISDIR;
+    case ERROR_INSUFFICIENT_BUFFER:
+    case ERROR_INVALID_DATA:
+    case ERROR_INVALID_PARAMETER:
+      return EINVAL;
+    case ERROR_BUFFER_OVERFLOW:
+    case ERROR_FILENAME_EXCED_RANGE:
+      return ENAMETOOLONG;
+    case ERROR_NOT_ENOUGH_MEMORY:
+    case ERROR_OUTOFMEMORY:
+      return ENOMEM;
+    case ERROR_CANNOT_MAKE:
+    case ERROR_DISK_FULL:
+    case ERROR_HANDLE_DISK_FULL:
+      return ENOSPC;
+    case ERROR_DIR_NOT_EMPTY:
+      return ENOTEMPTY;
+    case ERROR_ACCESS_DENIED:
+    case ERROR_PRIVILEGE_NOT_HELD:
+      return EPERM;
+    case ERROR_WRITE_PROTECT:
+      return EROFS;
+    case ERROR_NOT_SAME_DEVICE:
+      return EXDEV;
+    case ERROR_BAD_PATHNAME:
+    case ERROR_DIRECTORY:
+    case ERROR_FILE_NOT_FOUND:
+    case ERROR_INVALID_DRIVE:
+    case ERROR_INVALID_NAME:
+    case ERROR_PATH_NOT_FOUND:
+      return ENOENT;
+    default:
+      return EIO;
+  }
+}
+
+/* Removes a symlink/junction itself, never its target. Returns 1 when the
+ * path was a link and is gone, 0 when it is an ordinary entry, -1 with
+ * errno set on failure. The sync rm walk uses the same guard
+ * (scr_fs_win_remove_link); duplicating it here keeps default runtime
+ * objects untouched. A mount point is treated as a link too: traversal
+ * would cross into a different volume, which is never what a tree delete
+ * may do. */
+static int scr_fsp_win_remove_link(const char *path, size_t len) {
+  WCHAR *wide = scr_fsp_win_wide(path, len);
+  if (wide == NULL) return -1;
+  DWORD attributes = GetFileAttributesW(wide);
+  if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+    free(wide);
+    return 0;
+  }
+  HANDLE h = CreateFileW(wide, FILE_READ_ATTRIBUTES,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                         OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                         NULL);
+  if (h == INVALID_HANDLE_VALUE) {
+    errno = scr_fsp_win_errno(GetLastError());
+    free(wide);
+    return -1;
+  }
+  FILE_ATTRIBUTE_TAG_INFO tagged;
+  if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &tagged, sizeof tagged)) {
+    DWORD error = GetLastError();
+    CloseHandle(h);
+    free(wide);
+    errno = scr_fsp_win_errno(error);
+    return -1;
+  }
+  CloseHandle(h);
+  BOOL ok = (attributes & FILE_ATTRIBUTE_DIRECTORY) ? RemoveDirectoryW(wide) : DeleteFileW(wide);
+  DWORD error = ok ? 0 : GetLastError();
+  free(wide);
+  if (!ok) {
+    errno = scr_fsp_win_errno(error);
+    return -1;
+  }
+  return 1;
+}
+
+/* Whether two paths name the same file (volume serial + file index), so a
+ * CopyFileW sharing violation on a self-copy is a success as in libuv. */
+static bool scr_fsp_win_same_file(const WCHAR *a, const WCHAR *b) {
+  BY_HANDLE_FILE_INFORMATION first, second;
+  HANDLE h = CreateFileW(a, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                         OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  BOOL ok = GetFileInformationByHandle(h, &first);
+  CloseHandle(h);
+  if (!ok) return false;
+  h = CreateFileW(b, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                  FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  ok = GetFileInformationByHandle(h, &second);
+  CloseHandle(h);
+  if (!ok) return false;
+  return first.dwVolumeSerialNumber == second.dwVolumeSerialNumber &&
+         first.nFileIndexHigh == second.nFileIndexHigh &&
+         first.nFileIndexLow == second.nFileIndexLow;
+}
 #else
 static int scr_fsp_raw_open(const char *path, int flags, int mode) {
   return open(path, flags | O_CLOEXEC, (mode_t)mode);
@@ -263,6 +422,10 @@ static int scr_fsp_mkdir_one(const char *path, int mode) {
 }
 
 static int scr_fsp_mkdir_recursive_raw(const char *path, int mode) {
+  /* Node's recursive arm reports ENOENT for the empty path; stopping here
+   * also keeps the scan below (which starts past the first byte) in
+   * bounds. */
+  if (path[0] == '\0') return ENOENT;
   char *copy = malloc(strlen(path) + 1);
   if (copy == NULL) return ENOMEM;
   strcpy(copy, path);
@@ -292,6 +455,12 @@ static int scr_fsp_mkdir_recursive_raw(const char *path, int mode) {
 }
 
 static int scr_fsp_rm_recursive(const char *path, bool force) {
+#if defined(_WIN32)
+  /* Remove a junction/symlink itself before stat: the CRT follows reparse
+   * points, and walking through one would delete files outside the tree. */
+  int link = scr_fsp_win_remove_link(path, strlen(path));
+  if (link != 0) return link < 0 ? (errno == 0 ? EIO : errno) : 0;
+#endif
   ScrRawStats st;
   int e = scr_fsp_do_stat(path, true, &st);
   if (e != 0) return (force && e == ENOENT) ? 0 : e;
@@ -359,19 +528,91 @@ static int scr_fsp_rm_recursive(const char *path, bool force) {
   return 0;
 }
 
+#if defined(_WIN32)
 static int scr_fsp_copy_raw(const char *src, const char *dest, int flags, int mode) {
-  uint8_t *buf = NULL;
-  size_t len = 0;
-  int e = scr_fsp_read_all(src, &buf, &len);
-  if (e != 0) return e;
-  int oflags = O_WRONLY | O_CREAT | O_TRUNC;
+  (void)mode;
+  WCHAR *from = scr_fsp_win_wide(src, strlen(src));
+  if (from == NULL) return errno == 0 ? EIO : errno;
+  WCHAR *to = scr_fsp_win_wide(dest, strlen(dest));
+  if (to == NULL) {
+    int e = errno == 0 ? EIO : errno;
+    free(from);
+    return e;
+  }
+  /* CopyFileW streams the bytes in the kernel and copies the source's
+   * attributes; bFailIfExists is libuv's COPYFILE_EXCL. */
+  BOOL ok = CopyFileW(from, to, (flags & 1) ? TRUE : FALSE);
+  int e = ok ? 0 : scr_fsp_win_errno(GetLastError());
+  if (!ok && e == EBUSY && scr_fsp_win_same_file(from, to)) e = 0;
+  free(from);
+  free(to);
+  return e;
+}
+#else
+/* Copies `in` to `out` through a fixed 64 KiB buffer: memory stays flat for
+ * any file size. Both descriptors' offsets advance. */
+static int scr_fsp_copy_bytes(int in, int out) {
+  char buf[65536];
+  for (;;) {
+    ssize_t got = read(in, buf, sizeof buf);
+    if (got < 0) {
+      if (errno == EINTR) continue;
+      return errno;
+    }
+    if (got == 0) return 0;
+    ssize_t at = 0;
+    while (at < got) {
+      ssize_t wrote = write(out, buf + at, (size_t)(got - at));
+      if (wrote < 0) {
+        if (errno == EINTR) continue;
+        return errno;
+      }
+      at += wrote;
+    }
+  }
+}
+
+/* copyFile(src, dest): stream the source into a created-or-truncated
+ * destination carrying the source's permission bits, libuv's
+ * uv_fs_copyfile contract behind Node. The destination opens with the
+ * source's mode and is fchmod'ed to it so an existing destination takes
+ * those bits too. A self-copy succeeds without touching the file. */
+static int scr_fsp_copy_raw(const char *src, const char *dest, int flags, int mode) {
+  (void)mode;
+  int in = open(src, O_RDONLY | O_CLOEXEC);
+  if (in < 0) return errno == 0 ? EIO : errno;
+  struct stat st;
+  if (fstat(in, &st) != 0) {
+    int e = errno == 0 ? EIO : errno;
+    close(in);
+    return e;
+  }
+  int oflags = O_WRONLY | O_CREAT | O_CLOEXEC;
 #ifdef O_EXCL
   if ((flags & 1) != 0) oflags |= O_EXCL;
 #endif
-  e = scr_fsp_write_all(dest, buf, len, oflags, mode);
-  free(buf);
+  int out = open(dest, oflags, st.st_mode & 07777);
+  if (out < 0) {
+    int e = errno == 0 ? EIO : errno;
+    close(in);
+    return e;
+  }
+  struct stat dst;
+  int e = 0;
+  if (fstat(out, &dst) != 0) e = errno == 0 ? EIO : errno;
+  else if (st.st_dev == dst.st_dev && st.st_ino == dst.st_ino) {
+    close(in);
+    close(out);
+    return 0;
+  }
+  if (!e && ftruncate(out, 0) != 0) e = errno == 0 ? EIO : errno;
+  if (!e && fchmod(out, st.st_mode & 07777) != 0) e = errno == 0 ? EIO : errno;
+  if (!e) e = scr_fsp_copy_bytes(in, out);
+  close(in);
+  if (close(out) != 0 && !e) e = errno == 0 ? EIO : errno;
   return e;
 }
+#endif
 
 /* libuv sorts POSIX scandir names by raw bytes before decoding; match it so
  * readdir lists the same order as canary and Node. */
@@ -401,9 +642,30 @@ static void scr_fsp_job_work(void *payload) {
     }
     case SCR_FSP_READDIR: {
 #if defined(_WIN32)
-      /* ANSI directory walk; UTF-8 names round-trip for the byte subset. */
-      struct _finddata_t data;
-      intptr_t handle = _findfirst("*", &data);
+      /* Wide directory walk rooted at the requested path: the ANSI
+       * _findfirst("*") form lists the process's working directory, and
+       * UTF-8 names must survive conversion on the way in and out. */
+      WCHAR *base = scr_fsp_win_wide(job->path1, job->path1_len);
+      if (base == NULL) {
+        job->err = errno == 0 ? EIO : errno;
+        break;
+      }
+      size_t base_len = wcslen(base);
+      WCHAR *pattern = malloc((base_len + 3) * sizeof *pattern);
+      if (pattern == NULL) {
+        free(base);
+        job->err = ENOMEM;
+        break;
+      }
+      memcpy(pattern, base, base_len * sizeof *pattern);
+      if (base_len > 0 && pattern[base_len - 1] != L'\\' && pattern[base_len - 1] != L'/')
+        pattern[base_len++] = L'\\';
+      pattern[base_len++] = L'*';
+      pattern[base_len] = L'\0';
+      free(base);
+      struct _wfinddata_t data;
+      intptr_t handle = _wfindfirst(pattern, &data);
+      free(pattern);
       if (handle == -1) {
         job->err = errno == 0 ? EIO : errno;
         break;
@@ -416,7 +678,7 @@ static void scr_fsp_job_work(void *payload) {
         break;
       }
       do {
-        if (strcmp(data.name, ".") == 0 || strcmp(data.name, "..") == 0) continue;
+        if (wcscmp(data.name, L".") == 0 || wcscmp(data.name, L"..") == 0) continue;
         if (job->out_count == cap) {
           cap *= 2;
           ScrRawDirEntry *grown = realloc(job->out_entries, cap * sizeof *grown);
@@ -426,19 +688,18 @@ static void scr_fsp_job_work(void *payload) {
           }
           job->out_entries = grown;
         }
-        size_t n = strlen(data.name);
-        char *copy = malloc(n + 1);
+        size_t n = 0;
+        char *copy = scr_fsp_win_utf8(data.name, (int)wcslen(data.name), &n);
         if (copy == NULL) {
-          job->err = ENOMEM;
+          job->err = errno == 0 ? EIO : errno;
           break;
         }
-        memcpy(copy, data.name, n + 1);
         job->out_entries[job->out_count].raw = copy;
         job->out_entries[job->out_count].len = n;
         job->out_entries[job->out_count].kind =
             (data.attrib & _A_SUBDIR) != 0 ? (uint8_t)4 : (uint8_t)8;
         job->out_count++;
-      } while (_findnext(handle, &data) == 0);
+      } while (_wfindnext(handle, &data) == 0);
       _findclose(handle);
 #else
       DIR *dir = opendir(job->path1);
@@ -508,6 +769,13 @@ static void scr_fsp_job_work(void *payload) {
     }
     case SCR_FSP_RM: {
       if ((job->sub_mode & 1) == 0) {
+#if defined(_WIN32)
+        int link = scr_fsp_win_remove_link(job->path1, job->path1_len);
+        if (link != 0) {
+          job->err = link < 0 ? (errno == 0 ? EIO : errno) : 0;
+          break;
+        }
+#endif
         ScrRawStats st;
         int e = scr_fsp_do_stat(job->path1, true, &st);
         if (e == 0 && st.is_dir) {
@@ -552,19 +820,76 @@ static void scr_fsp_job_work(void *payload) {
     }
     case SCR_FSP_REALPATH: {
 #if defined(_WIN32)
-      char buf[4096];
-      if (_fullpath(buf, job->path1, sizeof buf) == NULL) {
+      /* Resolve through the filesystem: GetFinalPathNameByHandleW follows
+       * every symlink/junction component (libuv's realpath), unlike
+       * _fullpath's lexical answer. */
+      WCHAR *wide = scr_fsp_win_wide(job->path1, job->path1_len);
+      if (wide == NULL) {
         job->err = errno == 0 ? EIO : errno;
         break;
       }
-      size_t n = strlen(buf);
-      job->out_bytes = malloc(n);
-      if (job->out_bytes == NULL) {
+      HANDLE h = CreateFileW(wide, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                             OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+      free(wide);
+      if (h == INVALID_HANDLE_VALUE) {
+        job->err = scr_fsp_win_errno(GetLastError());
+        break;
+      }
+      DWORD cap = 512;
+      WCHAR *resolved = malloc((size_t)cap * sizeof *resolved);
+      if (resolved == NULL) {
+        CloseHandle(h);
         job->err = ENOMEM;
         break;
       }
-      memcpy(job->out_bytes, buf, n);
-      job->out_len = n;
+      for (;;) {
+        DWORD n = GetFinalPathNameByHandleW(h, resolved, cap, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+        if (n == 0) {
+          job->err = scr_fsp_win_errno(GetLastError());
+          break;
+        }
+        if (n < cap) break;
+        WCHAR *grown = realloc(resolved, (size_t)(n + 1) * sizeof *grown);
+        if (grown == NULL) {
+          job->err = ENOMEM;
+          break;
+        }
+        resolved = grown;
+        cap = n + 1;
+      }
+      CloseHandle(h);
+      if (job->err != 0) {
+        free(resolved);
+        break;
+      }
+      const WCHAR *path = resolved;
+      if (path[0] == L'\\' && path[1] == L'\\' && path[2] == L'?' && path[3] == L'\\') {
+        path += 4;
+        /* \\?\UNC\server\share → \\server\share */
+        if (path[0] == L'U' && path[1] == L'N' && path[2] == L'C' && path[3] == L'\\') {
+          size_t rest = wcslen(path + 4);
+          WCHAR *unc = malloc((rest + 3) * sizeof *unc);
+          if (unc == NULL) {
+            free(resolved);
+            job->err = ENOMEM;
+            break;
+          }
+          unc[0] = L'\\';
+          unc[1] = L'\\';
+          memcpy(unc + 2, path + 4, (rest + 1) * sizeof *unc);
+          free(resolved);
+          resolved = unc;
+          path = resolved;
+        }
+      }
+      size_t n = wcslen(path);
+      char *bytes = scr_fsp_win_utf8(path, (int)n, &job->out_len);
+      free(resolved);
+      if (bytes == NULL) {
+        job->err = errno == 0 ? EIO : errno;
+        break;
+      }
+      job->out_bytes = (uint8_t *)bytes;
 #else
       char *resolved = realpath(job->path1, NULL);
       if (resolved == NULL) {
@@ -735,7 +1060,10 @@ static ScrPromise *scr_fsp_write_common(ScrStr *path, const uint8_t *data, size_
   if (job->in_bytes == NULL) scr_trap("scriptc: out of memory\n");
   if (len > 0) memcpy(job->in_bytes, data, len);
   job->in_len = len;
-  job->mode = mode > 0 && mode == mode ? (uint32_t)mode : 0666u;
+  /* Omitted calls pass 0666; an explicit mode of 0 is a real mode and must
+   * not fall back to the default. Only NaN (an already-thrown option
+   * getter) takes the default. */
+  job->mode = mode == mode ? (uint32_t)mode : 0666u;
   job->oflags = O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC);
   if (exclusive != 0) job->oflags |= O_EXCL;
   ScrPromise *p = scr_promise_retain(job->promise);
@@ -814,7 +1142,8 @@ ScrPromise *scr_fsp_async_readdir_encoded(ScrStr *path, ScrStr *encoding) {
 static ScrPromise *scr_fsp_mkdir_common(ScrStr *path, double mode, bool recursive) {
   if (!scr_fs_path_ok(path, "path")) return scr_fsp_validation_failure();
   ScrFspJob *job = scr_fsp_job_new(SCR_FSP_MKDIR, path, "mkdir");
-  job->mode = mode > 0 && mode == mode ? (uint32_t)mode : 0777u;
+  /* Omitted calls pass 0777; an explicit mode of 0 is a real mode. */
+  job->mode = mode == mode ? (uint32_t)mode : 0777u;
   job->sub_mode = recursive ? 1 : 0;
   ScrPromise *p = scr_promise_retain(job->promise);
   scr_fsp_submit(job);

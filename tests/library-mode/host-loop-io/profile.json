@@ -88,6 +88,36 @@
         "string"
       ],
       "returns": "void"
+    },
+    {
+      "export": "modeZero",
+      "symbol": "hio_mode_zero",
+      "params": [
+        "string"
+      ],
+      "returns": "void"
+    },
+    {
+      "export": "emptyMkdir",
+      "symbol": "hio_empty_mkdir",
+      "params": [],
+      "returns": "void"
+    },
+    {
+      "export": "copyModes",
+      "symbol": "hio_copy_modes",
+      "params": [
+        "string"
+      ],
+      "returns": "void"
+    },
+    {
+      "export": "copyLarge",
+      "symbol": "hio_copy_large",
+      "params": [
+        "string"
+      ],
+      "returns": "void"
     }
   ]
 }

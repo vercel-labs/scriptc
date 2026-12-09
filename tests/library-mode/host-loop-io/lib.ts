@@ -1,7 +1,7 @@
 // P2 fixture: the ten off-thread fs/promises operations plus a big read that
 // must leave a due timer free to fire while the worker reads.
 import { rename as renameCb } from "node:fs";
-import { access, copyFile, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { access, copyFile, mkdir, readdir, readFile, realpath, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 
 const log: string[] = [];
 
@@ -124,6 +124,60 @@ export async function errors(dir: string): Promise<void> {
   }
   log.push(`untouched:${(await readFile(untouched, "utf8")) === "keep"}`);
   await rm(untouched);
+}
+
+export async function modeZero(dir: string): Promise<void> {
+  const file = `${dir}/mode0.txt`;
+  await writeFile(file, "x", { mode: 0 });
+  log.push(`write-mode:${(await stat(file)).mode & 0o777}`);
+  const folder = `${dir}/mode0dir`;
+  await mkdir(folder, { mode: 0 });
+  log.push(`mkdir-mode:${(await stat(folder)).mode & 0o777}`);
+  await rm(file);
+  // Mode 0 also removes directory search permission; rmdir an empty entry
+  // does not need to open it.
+  await rmdir(folder);
+}
+
+export async function emptyMkdir(): Promise<void> {
+  try {
+    await mkdir("", { recursive: true });
+    log.push("empty:no");
+  } catch (error) {
+    log.push(`empty:${String(error).startsWith("Error: ENOENT")}`);
+  }
+}
+
+export async function copyModes(dir: string): Promise<void> {
+  const src = `${dir}/copy-src.txt`;
+  await writeFile(src, "abc", { mode: 0o640 });
+  const existing = `${dir}/copy-existing.txt`;
+  await writeFile(existing, "zzz", { mode: 0o600 });
+  await copyFile(src, existing);
+  const source = (await stat(src)).mode & 0o777;
+  log.push(`copy-mode:${((await stat(existing)).mode & 0o777) === source}`);
+  const fresh = `${dir}/copy-fresh.txt`;
+  await copyFile(src, fresh);
+  log.push(`copy-fresh-mode:${((await stat(fresh)).mode & 0o777) === source}`);
+  await rm(src);
+  await rm(existing);
+  await rm(fresh);
+}
+
+export async function copyLarge(dir: string): Promise<void> {
+  const src = `${dir}/large.bin`;
+  const data = new Uint8Array(4 * 1024 * 1024);
+  data[0] = 1;
+  data[data.length - 1] = 2;
+  await writeFile(src, data);
+  const dest = `${dir}/large.copy`;
+  await copyFile(src, dest);
+  const back = await readFile(dest);
+  log.push(
+    `copy-large:${back.length === data.length && back[0] === 1 && back[back.length - 1] === 2}`,
+  );
+  await rm(src);
+  await rm(dest);
 }
 
 export function fire(dir: string): void {

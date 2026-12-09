@@ -26,6 +26,10 @@ extern void hio_errors(const char *path, size_t len);
 extern void hio_fire(const char *path, size_t len);
 extern void hio_rename_call(const char *path, size_t len);
 extern void hio_mutate_write(const char *path, size_t len);
+extern void hio_mode_zero(const char *path, size_t len);
+extern void hio_empty_mkdir(void);
+extern void hio_copy_modes(const char *path, size_t len);
+extern void hio_copy_large(const char *path, size_t len);
 extern void hio_drain(void);
 
 static void sink(void *ctx, const uint8_t *msg, size_t len, uint64_t addr) {
@@ -80,6 +84,14 @@ int main(void) {
   if (drive() != 0) return 4;
   hio_errors(dir, strlen(dir));
   if (drive() != 0) return 10;
+  hio_mode_zero(dir, strlen(dir));
+  if (drive() != 0) return 22;
+  hio_empty_mkdir();
+  if (drive() != 0) return 23;
+  hio_copy_modes(dir, strlen(dir));
+  if (drive() != 0) return 24;
+  hio_copy_large(dir, strlen(dir));
+  if (drive() != 0) return 25;
   char fifo[512];
   snprintf(fifo, sizeof fifo, "%s/fifo", dir);
   if (mkfifo(fifo, 0666) != 0) return 6;

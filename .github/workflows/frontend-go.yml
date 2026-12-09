@@ -1,9 +1,12 @@
 name: Frontend Go
 
-# The Go frontend lane. It is a separate workflow with a path filter, so a
-# TypeScript-only pull request neither starts it nor waits on it. Until
-# frontends/go lands the job checks out and exits green, so the workflow is
-# valid and quiet; the frontend packet then fills in the same lane.
+# The Go frontend lane. It is a separate workflow, so only these paths start
+# it: frontends/go/**, the IR surface (packages/compiler/src/ir/**,
+# packages/experimental/**, docs/content/docs/ir-format.mdx) and this file.
+# An IR-surface change starts all three lanes, because the IR contract is what
+# every frontend consumes; any other TypeScript-only change starts none of
+# them. Until frontends/go lands the job checks out and exits green, so the
+# workflow is valid and quiet; the frontend packet then fills in the lane.
 #
 # This is deliberately outside ci.yml: the main CI runs on every pull request,
 # and a frontend toolchain must never be part of that fast path.

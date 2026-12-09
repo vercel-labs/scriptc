@@ -1,9 +1,12 @@
 name: Frontend Python
 
-# The typed Python frontend lane. Separate and path-filtered for the same
-# reason as the Go lane: a TypeScript-only pull request never starts it and
-# never waits on it. Until frontends/python lands the job checks out and exits
-# green; the frontend packet then fills in the same lane.
+# The typed Python frontend lane. Separate like the Go lane, and started only
+# by frontends/python/**, the IR surface (packages/compiler/src/ir/**,
+# packages/experimental/**, docs/content/docs/ir-format.mdx) and this file.
+# An IR-surface change starts all three lanes, because the IR contract is what
+# every frontend consumes; any other TypeScript-only change starts none of
+# them. Until frontends/python lands the job checks out and exits green; the
+# frontend packet then fills in the lane.
 
 on:
   pull_request:

@@ -146,6 +146,13 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "process.onUncaughtException",
   "process.prependUncaughtException",
   "process.onUnhandledRejection",
+  // The process listener introspection entry points live in this unit (they
+  // dispatch to scr_events.c's signal/exit registries and these families);
+  // naming one links both units so the calls need no weak references.
+  "process.listeners",
+  "process.listenerCount",
+  "process.removeAllListeners",
+  "process.removeAllListenersAll",
   "process.onWarning",
   "process.setDeprecationFlag",
   "process.setEmitWarning",
@@ -1013,6 +1020,10 @@ const PROCESS_EVENT_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "process.offBeforeExit",
   "process.offExit",
   "process.offSignal",
+  "process.listeners",
+  "process.listenerCount",
+  "process.removeAllListeners",
+  "process.removeAllListenersAll",
   "process.finalization",
   "process.onBeforeExit",
   "process.onExit",
@@ -1465,7 +1476,14 @@ function literalIndex(expr: IrExpr): number | undefined {
 function writeArgs(node: IrExpr): [IrExpr | undefined, IrExpr | undefined, IrExpr | undefined] {
   const none: [undefined, undefined, undefined] = [undefined, undefined, undefined];
   if (node.kind === "libCall") {
-    if (node.fn !== "dyn.keySet" && node.fn !== "dyn.keySetComputed") return none;
+    // An array-length store is keyed like any other dynamic write: a large
+    // spelled length is the sparse growth this scan looks for.
+    if (
+      node.fn !== "dyn.keySet" &&
+      node.fn !== "dyn.keySetComputed" &&
+      node.fn !== "dyn.arrayLengthSet"
+    )
+      return none;
     return [node.args[0], node.args[1], node.args[2]];
   }
   if (
@@ -1825,6 +1843,14 @@ function functionShadowsMember(fn: IrFunction): boolean {
   everyStmtList(fn.body, {
     expr: (node) => {
       if (found) return false;
+      // `Object.assign(fn, sources)` copies keys the IR cannot spell (a
+      // package's exports object). A reserved name among them is an own
+      // property Node stores on the function, so a target that can be a
+      // function selects the build that admits it.
+      if (node.kind === "libCall" && node.fn === "dyn.assignAll" && mayHoldCallable(node.args[0])) {
+        found = true;
+        return false;
+      }
       const op = ownMemberOp(node);
       if (op === undefined) return true;
       const name = op.key === undefined ? undefined : spelledMemberName(op.key, definitions);
@@ -2346,7 +2372,7 @@ const RUNTIME_FEATURE_RULES = {
   /** An untyped path of a synchronous fs function in a JavaScript source
    * (scr_fs_path_value.c): a unit of its own, so no other executable
    * changes. */
-  fsPathValue: rule({ fns: ["dyn.validateFsPath"] }),
+  fsPathValue: rule({ fns: ["dyn.validateFsPath", "dyn.validateFsPathValue"] }),
   /** Builtin functions read as values (scr_builtin_values.c). */
   builtinValues: rule({
     fns: [
@@ -2581,6 +2607,8 @@ const RUNTIME_FEATURE_RULES = {
    * program does not resolve to a typed tuple (scr_events_once_signal.c). */
   eventsOnceSignal: rule({ fns: ["events.onceSignal", "events.onceAny"] }),
   fetch: rule({ prefixes: ["fetch."] }),
+  /** The URLPattern global: scr_urlpattern.c. */
+  urlPattern: rule({ fns: ["urlpattern.new", "urlpattern.is"] }),
   /** The WebSocket client (the global WebSocket class): scr_websocket.c. */
   webSocket: rule({ fns: ["websocket.new", "websocket.is"] }),
   fileHandle: rule({ types: ["fileHandle"] }),
@@ -3189,6 +3217,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
   return {
     assert: false,
     asyncContext: false,
+    urlPattern: false,
     webSocket: false,
     asyncHooks: false,
     bigint: false,

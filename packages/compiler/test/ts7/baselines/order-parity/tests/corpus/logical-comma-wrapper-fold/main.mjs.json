@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/logical-comma-wrapper-fold/main.mjs"
+ ],
+ "diags": []
+}

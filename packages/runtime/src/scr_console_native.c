@@ -67,9 +67,9 @@ static const ScrConsoleMember scr_console_members[] = {
   {"dirxml", "console.dirxml", -1, 0},
   {"groupCollapsed", "console.groupCollapsed", -1, 0},
   {"Console", "console.Console", -1, 1},
-  {"profile", "console.profile", -1, 0},
-  {"profileEnd", "console.profileEnd", -1, 0},
-  {"timeStamp", "console.timeStamp", -1, 0},
+  {"profile", "console.profile", 3, 0},
+  {"profileEnd", "console.profileEnd", 3, 0},
+  {"timeStamp", "console.timeStamp", 3, 0},
   {"context", "console.context", -1, 1},
   {"createTask", "console.createTask", 2, 0},
 };
@@ -124,9 +124,23 @@ static ScrDyn *scr_console_create_task(ScrDyn *const *args, size_t argc) {
 
 static int scr_console_member_index(const char *key, size_t len);
 
+/* console.profile/profileEnd/timeStamp without an attached inspector: Node
+ * still applies ToString to the first argument (a Symbol, or an object whose
+ * toString throws, raises its TypeError), prints nothing, and ignores the
+ * remaining arguments, which the call already evaluated. */
+static ScrDyn *scr_console_inspector_noop(ScrDyn *const *args, size_t argc) {
+  if (argc > 0) {
+    ScrStr *text = scr_dyn_string_coerce(args[0]);
+    if (!text) return NULL;
+    scr_str_release(text);
+  }
+  return scr_dyn_retain(scr_dyn_undefined());
+}
+
 static ScrDyn *scr_console_method_call(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
   const ScrConsoleMember *member = &scr_console_members[(size_t)scr_box_get_f64(closure->caps[0])];
   if (member->target == 2) return scr_console_create_task(args, argc);
+  if (member->target == 3) return scr_console_inspector_noop(args, argc);
   if (member->target < 0) {
     char message[96];
     int len = snprintf(message, sizeof message,

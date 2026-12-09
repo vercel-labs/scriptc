@@ -189,6 +189,67 @@ describe(`npm-static pilots${sanitize ? " (sanitized)" : ""}`, () => {
     }
   });
 
+  // An untyped `on` override in a static package has no annotations that
+  // could become implicit type parameters: it must stay an ordinary method
+  // so direct subclass calls reach it, as Node's do.
+  test("an untyped on override in a static package answers direct calls", async () => {
+    const dir = mkdtempSync("/tmp/scriptc-emitter-on-override-");
+    try {
+      const pkg = join(dir, "node_modules", "emitter-auth");
+      mkdirSync(pkg, { recursive: true });
+      writeFileSync(
+        join(pkg, "package.json"),
+        JSON.stringify({
+          name: "emitter-auth",
+          version: "1.0.0",
+          main: "index.js",
+          types: "index.d.ts",
+        }),
+      );
+      writeFileSync(
+        join(pkg, "index.js"),
+        `const { EventEmitter } = require("node:events");
+class AuthEmitter extends EventEmitter {
+  on(event, listener) {
+    console.log("registered " + event);
+    return super.on(event, listener);
+  }
+}
+module.exports = { AuthEmitter };
+`,
+      );
+      writeFileSync(
+        join(pkg, "index.d.ts"),
+        'import { EventEmitter } from "node:events";\nexport declare class AuthEmitter extends EventEmitter {}\n',
+      );
+      const entry = join(dir, "main.mjs");
+      writeFileSync(
+        entry,
+        'import { AuthEmitter } from "emitter-auth";\nconst e = new AuthEmitter();\ne.on("x", () => console.log("received"));\ne.emit("x");\n',
+      );
+      const result = await compile(entry, {
+        backend: "llvm",
+        npmStatic: ["emitter-auth"],
+        nodeIslands: { mode: "off" },
+        sanitize,
+        outDir: join(dir, "out"),
+        outPath: join(dir, "program"),
+      });
+      if (!result.ok)
+        throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+      const [reference, native] = await Promise.all([
+        runBinary(process.execPath, [entry]),
+        runBinary(result.binaryPath, []),
+      ]);
+      expect(reference.stdout.toString("utf8")).toBe("registered x\nreceived\n");
+      expect(native.stdout).toEqual(reference.stdout);
+      expect(comparableStderr(native.stderr)).toEqual(reference.stderr);
+      expect(native.exitCode).toEqual(reference.exitCode);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   // The scriptc export condition points the compiled program at the code
   // the package ships for it. Node.js has no such condition, so the same
   // program loads the node branch there: the divergence is the point, and

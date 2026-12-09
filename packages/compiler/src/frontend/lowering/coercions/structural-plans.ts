@@ -35,6 +35,20 @@ export function widthFromOverflow(lowerer: Lowerer, from: IrType, to: IrType): b
   );
 }
 
+/** The conversion a retag plans for one source arm into one destination arm:
+ * the record width plan, except a pair that relates ONLY through the
+ * destination reading the source's index-signature overflow. A retag keeps
+ * the conversion it took before overflow reads joined width plans (reading
+ * the overflow across a retag would also link the dynamic tier into a
+ * program that never reads one), so such a pair has no route. Every retag
+ * plan asks this one function — the probe that validates a checked
+ * conversion and the builder that interns it — so both answer a pair the
+ * same way instead of the probe admitting an arm the builder then refuses. */
+export function armWidthLift(lowerer: Lowerer, src: IrType, dst: IrType): WidthLift | null {
+  if (widthFromOverflow(lowerer, src, dst)) return null;
+  return lowerer.widthLiftPlan(src, dst);
+}
+
 export type FieldLift =
   | { src: IrType; lift: WidthLift }
   /** A target field the source does not declare: TypeScript lets the
@@ -118,7 +132,11 @@ export function widthLiftPlan(lowerer: Lowerer, src: IrType, dst: IrType): Width
         return { how: "unitRetag" };
       // Inside a checked method adapter (contravariant positions) and inside
       // the operand of a type assertion: source arms with no destination
-      // home trap instead of refusing the pair.
+      // home trap instead of refusing the pair. Both questions below — which
+      // arms have a home, and whether the plan builds — route through
+      // armWidthLift, the policy the builder plans with, so an arm the
+      // builder will not route is planned as a trap here rather than
+      // accepted here and refused there.
       if (lowerer.coercions.checkedRetags > 0 || lowerer.coercions.assertedOperand > 0) {
         const from = lowerer.unions.get(src.unionId);
         const to = lowerer.unions.get(dst.unionId);
@@ -126,7 +144,7 @@ export function widthLiftPlan(lowerer: Lowerer, src: IrType, dst: IrType): Width
           const trappable: number[] = [];
           from.arms.forEach((arm, tag) => {
             if (isUnitType(arm) || lowerer.armTag(dst.unionId, arm) >= 0) return;
-            if (to.arms.some((d) => !isUnitType(d) && lowerer.widthLiftPlan(arm, d) !== null))
+            if (to.arms.some((d) => !isUnitType(d) && armWidthLift(lowerer, arm, d) !== null))
               return;
             trappable.push(tag);
           });
@@ -137,7 +155,7 @@ export function widthLiftPlan(lowerer: Lowerer, src: IrType, dst: IrType): Width
               from,
               to,
               (id) => lowerer.shapes.get(id),
-              (s, d) => lowerer.widthLiftPlan(s, d),
+              (s, d) => armWidthLift(lowerer, s, d),
               new Set(trappable),
             ) !== null
           )

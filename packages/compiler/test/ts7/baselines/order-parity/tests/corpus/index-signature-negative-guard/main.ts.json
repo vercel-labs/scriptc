@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/index-signature-negative-guard/main.ts"
+ ],
+ "diags": []
+}

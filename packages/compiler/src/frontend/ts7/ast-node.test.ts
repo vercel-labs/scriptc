@@ -16,7 +16,7 @@ import {
   NODE_OFFSET_PARENT,
   NODE_OFFSET_DATA,
 } from "./ast-schema.generated.js";
-import { walkPreorder } from "./ast.js";
+import { nodeAtSpan, walkPreorder } from "./ast.js";
 import { ts7Executable } from "./rpc-api.js";
 import { Ts7RpcClient } from "./rpc-client.js";
 import { spawnTs7Wire } from "./rpc-process.js";
@@ -97,6 +97,8 @@ const cases: Record<string, string> = {
     'export interface Thing { name: string; }\ndeclare module "ambient.name" { export const a: number; }\n',
   "docs.js":
     "/** @typedef {{ name: string, count?: number }} Item */\n/** @param {Item} item Description\n * @returns {string} result\n * @deprecated use another\n */\nexport function show(item) { return item.name; }",
+  "jsdoc-closures.js":
+    "/** @type {() => number} */\nvar outer = function () {\n  return function () { return 1; };\n};\nexports.outer = outer;\n/** @param {number} n */\nexports.withParam = function (n = 3) {\n  return function () { return n; };\n};\n/** @type {(x: number) => number} */\nvar map = (x) => x * 2;\nexports.mapped = function () { return map(3); };\n",
   "properties.js":
     '/** @typedef {Object} Options\n * @property {string} name\n * @property {number} count\n */\n/** @type {Options} */ const options = { name: "x", count: 2 };',
   "missing.ts": "const incomplete = ;\nfunction f( {\n",
@@ -194,6 +196,44 @@ test("generated child getters select the child their name selects", () => {
     });
   }
   expect(compared).toBeGreaterThan(100_000);
+});
+
+test("a span lookup survives JSDoc children that break source order", () => {
+  const { file } = decoded.get("jsdoc-closures.js")!;
+  // A JSDoc-derived type subtree (an @param or @type type) sits in the
+  // comment before its declaring node, outside that node's own span.
+  const jsdocDerived = (node: AstNode): boolean => {
+    for (let parent = node.parent; parent !== undefined; parent = parent.parent) {
+      if (parent.kind === SyntaxKind.SourceFile) return false;
+      if (node.pos < parent.pos || node.end > parent.end) return true;
+    }
+    return false;
+  };
+  const misses: string[] = [];
+  const visit = (node: AstNode): void => {
+    if (
+      node.kind !== SyntaxKind.SourceFile &&
+      node.getStart() < node.getEnd() &&
+      !jsdocDerived(node) &&
+      nodeAtSpan(file.sourceFile, node.getStart(), node.getEnd()) === undefined
+    )
+      misses.push(`${node.kind} ${node.getStart()}-${node.getEnd()}`);
+    node.forEachChild((child) => visit(child as AstNode));
+  };
+  visit(file.root as AstNode);
+  expect(misses).toEqual([]);
+  let closures = 0;
+  walkPreorder(file.root, (node) => {
+    if (node.kind === SyntaxKind.FunctionExpression || node.kind === SyntaxKind.ArrowFunction) {
+      closures++;
+      expect(
+        nodeAtSpan(file.sourceFile, node.getStart(), node.getEnd())?.index,
+        node.getText(),
+      ).toBe(node.index);
+    }
+    return undefined;
+  });
+  expect(closures).toBeGreaterThanOrEqual(4);
 });
 
 test("the writeTargets option answers write targets without their wrappers", () => {

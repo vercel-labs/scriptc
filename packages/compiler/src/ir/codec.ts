@@ -45,6 +45,18 @@ function loneSurrogate(value: string): boolean {
   return false;
 }
 
+/** A source-path prefix and the spelling it is written as. */
+export interface IrFileRoot {
+  from: string;
+  to: string;
+}
+
+function relocateFile(value: string, roots: readonly IrFileRoot[]): string {
+  for (const { from, to } of roots)
+    if (value.startsWith(from)) return to + value.slice(from.length);
+  return value;
+}
+
 export class IrWriter {
   private bytes = Buffer.allocUnsafe(1 << 16);
   private size = 0;
@@ -52,6 +64,13 @@ export class IrWriter {
   /** The values of the string fields named `file` written so far. */
   readonly files = new Set<string>();
   private readonly scratch = Buffer.allocUnsafe(8);
+  /** How source-path fields are respelled as they are written, so a file
+   * does not embed the directory the writer's compiler was installed in. */
+  private readonly fileRoots: readonly IrFileRoot[];
+
+  constructor(fileRoots: readonly IrFileRoot[] = []) {
+    this.fileRoots = fileRoots;
+  }
   /** Whether every object written so far reads back with its own key order
    * (`keys`). False once one held a key its type does not declare, or its
    * keys in another order than the declaration's. */
@@ -152,8 +171,9 @@ export class IrWriter {
 
   /** A string field named `file`: a source file the encoding names. */
   file(value: string): void {
-    this.files.add(value);
-    this.str(value);
+    const mapped = relocateFile(value, this.fileRoots);
+    this.files.add(mapped);
+    this.str(mapped);
   }
 
   /** Raw bytes, after their count. */

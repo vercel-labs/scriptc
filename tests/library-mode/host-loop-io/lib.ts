@@ -159,9 +159,42 @@ export async function copyModes(dir: string): Promise<void> {
   const fresh = `${dir}/copy-fresh.txt`;
   await copyFile(src, fresh);
   log.push(`copy-fresh-mode:${((await stat(fresh)).mode & 0o777) === source}`);
+  const invalid = `${dir}/copy-invalid.txt`;
+  await writeFile(invalid, "keep");
+  try {
+    await copyFile(src, invalid, -1);
+    log.push("bad-copy-mode:no");
+  } catch (error) {
+    const code = (error as { code?: string }).code;
+    log.push(
+      `bad-copy-mode:${String(error).startsWith("RangeError") && code === "ERR_OUT_OF_RANGE"}`,
+    );
+  }
+  log.push(`bad-copy-mode-kept:${(await readFile(invalid, "utf8")) === "keep"}`);
   await rm(src);
   await rm(existing);
   await rm(fresh);
+  await rm(invalid);
+}
+
+export async function cloneForce(dir: string): Promise<void> {
+  const src = `${dir}/clone-src.txt`;
+  const dest = `${dir}/clone-dst.txt`;
+  await writeFile(src, "reflink");
+  await writeFile(dest, "keep");
+  try {
+    await copyFile(src, dest, 4);
+    log.push("clone-force:no");
+  } catch (error) {
+    const text = String(error);
+    log.push(
+      `clone-force:${
+        text.includes("ENOTSUP") || text.includes("EOPNOTSUPP") || text.includes("ENOSYS")
+      }`,
+    );
+  }
+  await rm(src);
+  await rm(dest);
 }
 
 export async function copyLarge(dir: string): Promise<void> {

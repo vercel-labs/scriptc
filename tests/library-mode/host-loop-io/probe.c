@@ -30,6 +30,7 @@ extern void hio_mode_zero(const char *path, size_t len);
 extern void hio_empty_mkdir(void);
 extern void hio_copy_modes(const char *path, size_t len);
 extern void hio_copy_large(const char *path, size_t len);
+extern void hio_clone_force(const char *path, size_t len);
 extern void hio_drain(void);
 
 static void sink(void *ctx, const uint8_t *msg, size_t len, uint64_t addr) {
@@ -92,6 +93,12 @@ int main(void) {
   if (drive() != 0) return 24;
   hio_copy_large(dir, strlen(dir));
   if (drive() != 0) return 25;
+  char shm_template[] = "/dev/shm/scriptc-hio-clone-XXXXXX";
+  char *shm = mkdtemp(shm_template);
+  if (shm == NULL) return 26;
+  hio_clone_force(shm, strlen(shm));
+  if (drive() != 0) return 27;
+  if (rmdir(shm) != 0) return 28;
   char fifo[512];
   snprintf(fifo, sizeof fifo, "%s/fifo", dir);
   if (mkfifo(fifo, 0666) != 0) return 6;

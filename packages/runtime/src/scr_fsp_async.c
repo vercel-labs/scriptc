@@ -42,6 +42,10 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#if defined(__linux__)
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#endif
 #include <unistd.h>
 #endif
 
@@ -531,6 +535,9 @@ static int scr_fsp_rm_recursive(const char *path, bool force) {
 #if defined(_WIN32)
 static int scr_fsp_copy_raw(const char *src, const char *dest, int flags, int mode) {
   (void)mode;
+  /* libuv's Windows arm has no reflink: COPYFILE_FICLONE (2) falls back to
+   * CopyFileW, COPYFILE_FICLONE_FORCE (4) is ENOSYS. */
+  if ((flags & 4) != 0) return ENOSYS;
   WCHAR *from = scr_fsp_win_wide(src, strlen(src));
   if (from == NULL) return errno == 0 ? EIO : errno;
   WCHAR *to = scr_fsp_win_wide(dest, strlen(dest));
@@ -607,7 +614,16 @@ static int scr_fsp_copy_raw(const char *src, const char *dest, int flags, int mo
   }
   if (!e && ftruncate(out, 0) != 0) e = errno == 0 ? EIO : errno;
   if (!e && fchmod(out, st.st_mode & 07777) != 0) e = errno == 0 ? EIO : errno;
-  if (!e) e = scr_fsp_copy_bytes(in, out);
+  bool cloned = false;
+  if (!e && (flags & 6) != 0) {
+#if defined(__linux__) && defined(FICLONE)
+    if (ioctl(out, FICLONE, in) == 0) cloned = true;
+    else if ((flags & 4) != 0) e = errno == 0 ? EIO : errno;
+#else
+    if ((flags & 4) != 0) e = ENOSYS;
+#endif
+  }
+  if (!e && !cloned) e = scr_fsp_copy_bytes(in, out);
   close(in);
   if (close(out) != 0 && !e) e = errno == 0 ? EIO : errno;
   return e;
@@ -1211,12 +1227,25 @@ ScrPromise *scr_fsp_async_rename(ScrStr *oldpath, ScrStr *newpath) {
 }
 
 static ScrPromise *scr_fsp_copy_common(ScrStr *src, ScrStr *dest, double mode) {
+  /* Node's copyFile flag check runs before the paths and before any
+   * filesystem work: an integer in [0, 7] (a fractional value truncates),
+   * ERR_OUT_OF_RANGE otherwise. */
+  if (!(mode >= 0 && mode <= 7)) {
+    if (isfinite(mode)) {
+      static const char text[] = "mode is out of range: >= 0 && <= 7";
+      scr_throw_error_msg_code(SCR_ERR_RANGE, text, sizeof text - 1, "ERR_OUT_OF_RANGE");
+    } else {
+      static const char text[] = "mode is out of range";
+      scr_throw_error_msg_code(SCR_ERR_RANGE, text, sizeof text - 1, "ERR_OUT_OF_RANGE");
+    }
+    return scr_fsp_validation_failure();
+  }
   if (!scr_fs_path_ok(src, "src") || !scr_fs_path_ok(dest, "dest"))
     return scr_fsp_validation_failure();
   ScrFspJob *job = scr_fsp_job_new(SCR_FSP_COPYFILE, src, "copyFile");
   job->path2_str = scr_str_retain(dest);
   job->path2 = scr_fsp_copy_path(dest, &job->path2_len);
-  job->mode = mode > 0 && mode == mode ? (uint32_t)mode : 0u;
+  job->mode = (uint32_t)mode;
   ScrPromise *p = scr_promise_retain(job->promise);
   scr_fsp_submit(job);
   return p;

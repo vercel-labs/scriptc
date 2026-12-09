@@ -118,6 +118,14 @@
         "string"
       ],
       "returns": "void"
+    },
+    {
+      "export": "cloneForce",
+      "symbol": "hio_clone_force",
+      "params": [
+        "string"
+      ],
+      "returns": "void"
     }
   ]
 }

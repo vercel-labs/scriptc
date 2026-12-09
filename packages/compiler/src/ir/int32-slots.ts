@@ -616,6 +616,7 @@ const DYN_READ_ONLY = new Set<IrLibFn>([
   "dyn.hasOwn",
   "dyn.hasOwnComputed",
   "dyn.in",
+  "dyn.inheritsErrorPrototype",
   // Object.isFrozen reads the integrity flags of a value, of an instance's
   // view or of a handle's property table.
   "dyn.isFrozen",

@@ -543,3 +543,59 @@ test("a quotient conversion evaluates a side-effecting dividend once", () => {
   expect(body.match(/@scr_arr_push_f64/g)).toHaveLength(1);
   expect(body).toMatch(/ = fdiv double /);
 });
+
+test("an integral store with a bounded product converts through one i64", () => {
+  // out[x] = src[x] + src[x] * src[x], both Int32Array: the product may pass
+  // the exact-integer range but stays below 2^63, so the store needs no
+  // ToUint32 range branch — the i64 conversion's low 32 bits are the value.
+  const i32s = { kind: "bytes", elem: "i32" } as const;
+  const ref = (localId: string, type: typeof i32s | typeof F64): IrExpr => ({
+    kind: "varRef",
+    localId,
+    type,
+    loc,
+  });
+  const read = (): IrExpr => ({
+    kind: "bytesIntrinsic",
+    method: "get",
+    receiver: ref("src", i32s),
+    args: [ref("x", F64)],
+    type: F64,
+    loc,
+    invalidNaN: true,
+  });
+  const value: IrExpr = {
+    kind: "bin",
+    op: "+",
+    left: read(),
+    right: { kind: "bin", op: "*", left: read(), right: read(), type: F64, loc },
+    type: F64,
+    loc,
+  };
+  const mod = fixture();
+  mod.functions = [
+    { name: "__main", params: [], returnType: VOID, locals: [], body: [], loc },
+    {
+      name: "store",
+      params: [
+        { name: "out", localId: "out", type: i32s },
+        { name: "src", localId: "src", type: i32s },
+        { name: "x", localId: "x", type: F64 },
+      ],
+      returnType: VOID,
+      locals: [
+        { id: "out", name: "out", type: i32s, mutable: false },
+        { id: "src", name: "src", type: i32s, mutable: false },
+        { id: "x", name: "x", type: F64, mutable: false },
+      ],
+      loc,
+      body: [{ kind: "bytesSet", arr: ref("out", i32s), index: ref("x", F64), value, loc }],
+    },
+  ];
+  const llvm = emitLlvmModule(mod);
+  const body = /^define internal [^\n]*@sc_bf_store(?:\.i32)?\([^]*?^}/m.exec(llvm)![0];
+  expect(body).not.toContain("uint32.coerce.slow");
+  expect(body).toContain("fptosi double");
+  expect(body).toContain("to i64");
+  expect(body).toMatch(/ = select i1 .*, i32 .*, i32 0$/m);
+});

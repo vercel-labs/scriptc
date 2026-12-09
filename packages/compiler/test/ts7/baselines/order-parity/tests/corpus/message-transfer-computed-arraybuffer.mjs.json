@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/message-transfer-computed-arraybuffer.mjs"
+ ],
+ "diags": []
+}

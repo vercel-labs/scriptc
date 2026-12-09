@@ -176,6 +176,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "math.max": "scr_math_max",
   "math.random": "scr_math_random",
   "num.parseInt": "scr_parse_int",
+  "num.parseIntSlice": "scr_parse_int_slice",
   "num.parseFloat": "scr_parse_float",
   "str.localeCompare": "scr_str_locale_compare",
   "str.substr": "scr_str_substr",
@@ -236,7 +237,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "error.newSuppressed": "scr_suppressed_new",
   "error.aggregateSetErrors": "scr_aggregate_set_errors",
   "error.aggregateErrors": "scr_aggregate_errors",
-  "dyn.errInstanceof": "scr_dyn_err_instanceof",
+  "dyn.errInstanceof": "scr_dyn_err_instanceof_ordinary",
   "num.toExponential": "scr_num_to_exponential",
   "num.toFixed0": "scr_num_to_fixed0",
   "num.toFixed": "scr_num_to_fixed",
@@ -531,6 +532,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "perf.slidingRecordBig": "scr_sliding_record_big",
   "perf.slidingReset": "scr_sliding_reset",
   "perf.slidingSnapshot": "scr_sliding_snapshot",
+  "urlpattern.new": "scr_urlpattern_new",
+  "urlpattern.is": "scr_urlpattern_is",
   "perf.histoKsTest": "scr_histo_ks_test",
   "perf.histoCohensD": "scr_histo_cohens_d",
   "perf.histoCliffsD": "scr_histo_cliffs_d",
@@ -667,6 +670,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "dyn.validateString": "scr_value_string",
   "dyn.validateStrings": "scr_value_strings",
   "dyn.validateFsPath": "scr_value_fs_path",
+  "dyn.validateFsPathValue": "scr_value_fs_path_value",
   "path.resolveValue": "scr_path_resolve_value",
   "path.parseValue": "scr_path_parse_value",
   "path.formatValue": "scr_path_format_value",
@@ -1579,6 +1583,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "nodeIsland.hasExitCode": "scr_node_island_has_exit_code",
   "nodeIsland.chdir": "scr_node_island_chdir",
   "dyn.keySet": "scr_dyn_key_set",
+  "dyn.arrayLengthSet": "scr_dyn_key_set",
   "dyn.fnOwnSet": "scr_dyn_fn_own_set",
   "dyn.keySetComputed": "scr_dyn_key_set_computed",
   "dyn.keyDelete": "scr_dyn_key_delete",
@@ -2380,8 +2385,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "ar.asyncId": "scr_ar_async_id",
   "ar.triggerAsyncId": "scr_ar_trigger_id",
   "dc.chanBindStore": "scr_dc_chan_bind_store",
-  // node:async_hooks (scr_async_dyn.c / scr_async.c): the hook registry and
-  // the execution-id pair.
+  // node:async_hooks (scr_async_dyn.c / scr_async.c): the hook registry
+  // (checked-dynamic hook handles) and the execution-id pair.
   "ah.createHook": "scr_ah_create",
   "ah.createHookParts": "scr_ah_parts",
   "ah.enable": "scr_ah_enable",
@@ -2417,6 +2422,13 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "process.offRejectionHandled": "scr_process_off_rejection_handled",
   "process.onMultipleResolves": "scr_process_on_multiple_resolves",
   "process.offMultipleResolves": "scr_process_off_multiple_resolves",
+  // process listeners introspection: the entry points live in
+  // scr_async_dyn.c and compose its families with scr_events.c's signal and
+  // exit registries.
+  "process.listeners": "scr_process_listeners",
+  "process.listenerCount": "scr_process_listener_count",
+  "process.removeAllListeners": "scr_process_remove_all_listeners",
+  "process.removeAllListenersAll": "scr_process_remove_all_listener_events",
   // The await lowering's loop hop and the dyn await (both park the
   // current fiber — USES_TIMERS_LIB_FNS marks the loop live).
   "async.hop": "scr_await_hop",
@@ -2484,6 +2496,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "dyn.stdlibPrototype": "scr_dyn_stdlib_prototype",
   "dyn.dataViewPrototype": "scr_data_view_prototype",
   "dyn.classPrototype": "scr_dyn_class_prototype",
+  "dyn.classPrototypeData": "scr_dyn_class_prototype_data",
   "dyn.classBasePrototype": "scr_dyn_class_base_prototype",
   "dyn.classInherit": "scr_dyn_class_inherit",
   "dyn.builtinClass": "scr_dyn_builtin_class",

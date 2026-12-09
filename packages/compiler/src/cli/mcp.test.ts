@@ -106,6 +106,7 @@ const SAMPLES: Record<string, Json> = {
   node: process.execPath,
   wasm: [join(scratch, "module.wasm")],
   range: "^1.0.0",
+  debug: "line-tables",
   profile: join(scratch, "profile.json"),
   fail_on: "blockers",
   coverage: "reached",

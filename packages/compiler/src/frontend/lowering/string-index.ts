@@ -1,7 +1,5 @@
-import type * as ts from "../ts7/adapter.js";
 import {
   BOOL,
-  DYN,
   F64,
   STRING,
   isUnitType,
@@ -10,7 +8,8 @@ import {
   type IrType,
   type SrcLoc,
 } from "../../ir/ir.js";
-import { numLit, varRef } from "../../ir/build.js";
+import { numLit, strLit, varRef } from "../../ir/build.js";
+import { throwTypeError } from "./primitive-throws.js";
 import type { Lowerer } from "./lowerer.js";
 
 /** A number-keyed string property read whose declared result includes
@@ -92,7 +91,6 @@ export function lowerUnionStringIndex(
   lowerer: Lowerer,
   receiver: IrExpr,
   index: IrExpr,
-  keyNode: ts.Node,
   type: IrType,
   loc: SrcLoc,
 ): IrExpr | null {
@@ -123,27 +121,31 @@ export function lowerUnionStringIndex(
     const arm = def.arms[tag]!;
     if (!isUnitType(arm)) continue;
     const unit = arm.kind === "nullT" ? "null" : "undefined";
-    const thrown: IrExpr = {
-      kind: "dynCheck",
-      value: {
-        kind: "dynKeyGet",
-        value: {
-          kind: "dynFrom",
-          value: { kind: "unitLit", unit, type: arm, loc },
-          type: DYN,
+    // Node's RequireObjectCoercible TypeError names the key, which is the
+    // index the read captured. The message is ordinary string code: the
+    // unit arm needs no dynamic runtime, only the key's number text.
+    const keyText: IrExpr = { kind: "toString", operand: key(), type: STRING, loc };
+    const thrown: IrExpr = throwTypeError(
+      {
+        kind: "strConcat",
+        left: strLit(`Cannot read properties of ${unit} (reading '`, loc),
+        right: {
+          kind: "strConcat",
+          left: keyText,
+          right: strLit("')", loc),
+          type: STRING,
           loc,
         },
-        key: lowerer.ensureString(key(), keyNode),
-        type: DYN,
+        type: STRING,
         loc,
       },
-      type: STRING,
+      type,
       loc,
-    };
+    );
     result = {
       kind: "ternary",
       cond: { kind: "unionIsTag", unionId, tag, negated: false, value: stored(), type: BOOL, loc },
-      then: lowerer.coerceToExpected(thrown, type),
+      then: thrown,
       else_: result,
       type,
       loc,

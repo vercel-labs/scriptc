@@ -8,7 +8,8 @@ import { EXECUTABLE_RUNTIME_SOURCES } from "../../compiler/src/backend/native-to
 
 // The hosted (Node island) build of the async unit, exercised against a stub
 // bridge: a promise release must record its destroy id and leave the schedule
-// to a loop checkpoint, never reach Node's process.nextTick from the release.
+// to the runtime's dispatch pass, never reach Node's process.nextTick from the
+// release, and drain with only an idle referenced handle and no timer.
 const execFileAsync = promisify(execFile);
 const sanitize = process.env["SCRIPTC_SAN"] === "1";
 
@@ -30,6 +31,9 @@ beforeAll(async () => {
     ...(process.platform === "linux" ? ["-D_GNU_SOURCE"] : []),
     join(import.meta.dirname, "scr_async_hosted.test.c"),
     join(import.meta.dirname, "scr_async_dyn.c"),
+    // The process-listener introspection the async unit answers through
+    // (process.listeners and friends): the events unit's registries.
+    join(import.meta.dirname, "scr_events.c"),
     ...(process.platform === "win32"
       ? []
       : [
@@ -61,10 +65,12 @@ function withoutContextWarning(stderr: string): string {
   );
 }
 
-test("a hosted promise destroy waits for a loop checkpoint", async () => {
+test("a hosted promise destroy waits for a dispatch and drains without timers", async () => {
   const result = await execFileAsync(bin);
   expect(result.stdout).toBe(
-    "a hosted promise destroy waits for a loop checkpoint\nhosted promise destroys share one drain\n",
+    "a hosted promise destroy waits for a dispatch\n" +
+      "hosted promise destroys share one drain\n" +
+      "an idle handle's destroy drains without timers\n",
   );
   expect(withoutContextWarning(result.stderr)).toBe("");
 });

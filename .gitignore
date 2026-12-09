@@ -89,3 +89,7 @@ tmp-*/
 # Vercel CI bootstrapping toolchain and turbo cache
 .ci/
 .turbo/
+
+# Corpus fixtures under a scoped package ship their dist/ (the Level-1 exception above
+# only reaches unscoped packages).
+!tests/corpus/*/node_modules/@*/*/dist/

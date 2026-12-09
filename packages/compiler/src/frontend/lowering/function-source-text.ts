@@ -22,7 +22,7 @@
 import * as ts from "../ts7/adapter.js";
 import { sourceTextRange, tokenStartOfNode } from "../ts7/node-functions.js";
 import { isThisParameter } from "./call-signatures.js";
-import type { IrFunction, IrLibFn, SrcLoc } from "../../ir/ir.js";
+import type { IrExpr, IrFunction, IrLibFn, SrcLoc } from "../../ir/ir.js";
 import { everyStmtList } from "../../ir/traverse.js";
 import type { FunctionCensus } from "./function-census.js";
 import type { Lowerer } from "./lowerer.js";
@@ -35,6 +35,10 @@ const TEXT_CONVERSIONS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   "dyn.stringConstructor",
   "dyn.toString",
   "dyn.toStringCoerce",
+  // A builtin prototype method value may be Function.prototype.toString,
+  // which prints a program function's own source text; a module that reads
+  // one keeps the text of the functions it can box.
+  "dyn.builtinMethodValue",
 ]);
 
 /** The modifiers the printed text drops: the keyword is blanked and the
@@ -128,6 +132,23 @@ export function finalizeFunctionSourceText(
   }
 }
 
+/** Whether a builtin method value is Function.prototype.toString, the one
+ * that prints a program function's own source text. The other owners'
+ * values never print a function. */
+function isFunctionToStringValue(e: {
+  readonly fn: IrLibFn;
+  readonly args: readonly IrExpr[];
+}): boolean {
+  if (e.fn !== "dyn.builtinMethodValue" || e.args.length < 2) return false;
+  const [owner, member] = e.args;
+  return (
+    owner?.kind === "strLit" &&
+    owner.value === "Function" &&
+    member?.kind === "strLit" &&
+    member.value === "toString"
+  );
+}
+
 /** The key a span is looked up by. */
 function spanKey(loc: SrcLoc): string {
   return `${loc.file}:${loc.start}:${loc.end}`;
@@ -146,7 +167,12 @@ function boxedFunctionNames(functions: readonly IrFunction[]): Set<string> | nul
       expr: (e) => {
         if (e.kind === "closure") names.add(e.fnName);
         else if (e.kind === "toString" && e.operand.type.kind === "dyn") toText = true;
-        else if (e.kind === "libCall" && TEXT_CONVERSIONS.has(e.fn)) toText = true;
+        else if (
+          e.kind === "libCall" &&
+          TEXT_CONVERSIONS.has(e.fn) &&
+          (e.fn !== "dyn.builtinMethodValue" || isFunctionToStringValue(e))
+        )
+          toText = true;
         // `values.join(sep)` over checked-dynamic elements converts each
         // element to text through the same runtime display a coercion uses.
         else if (e.kind === "dynInvoke" && e.method === "join") toText = true;
@@ -191,6 +217,17 @@ function blanked(source: string, start: number, blanks: readonly Blank[]): strin
   return chars.slice(first).join("").trimEnd();
 }
 
+/** The ':' that opens the annotation on `type`, or -1. The parsed node's
+ * `pos` is the end of the token before it, which for an annotation is the
+ * colon: the source's own tokenization settles where the colon is, so a
+ * comment, string, template literal or regular expression between the
+ * colon and the type cannot hide it, and a `type` field that no colon
+ * introduces (a type parameter's `extends` constraint) answers -1. */
+function annotationColon(at: (offset: number) => number, type: ts.Node): number {
+  const colon = type.pos - 1;
+  return at(colon) === 58 /* : */ ? colon : -1;
+}
+
 /** The node's children with their TypeScript syntax blanked, in preorder. */
 function eraseNode(node: ts.Node, at: (offset: number) => number, blanks: Blank[]): void {
   if (isTypeOnlyWhole(node)) {
@@ -210,10 +247,8 @@ function eraseNode(node: ts.Node, at: (offset: number) => number, blanks: Blank[
     blankAngleList(typed.typeArguments, at, blank);
   if (typed.type !== undefined) {
     // The annotation from its colon: `a?: string` and `): number` both.
-    const from = tokenStartOfNode(typed.type);
-    let colon = from - 1;
-    while (colon > 0 && isSpace(at(colon))) colon--;
-    if (at(colon) === 58 /* : */) blank(colon, typed.type.end);
+    const colon = annotationColon(at, typed.type);
+    if (colon >= 0) blank(colon, typed.type.end);
   }
   // A conditional expression's `?` is its operator, not an optional marker,
   // so a ternary keeps its text.

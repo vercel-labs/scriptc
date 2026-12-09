@@ -437,6 +437,21 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     lowererFields: [],
   },
   {
+    name: "builtin-prototype-computed-writes",
+    file: `${SRC}/frontend/lowering/builtin-member-writes.ts`,
+    symbol: "builtinUnknownKeyPrototypeWrites",
+    source: "syntax",
+    scope: "program",
+    setBy:
+      "a write of a member of a built-in prototype under a key the source does not spell out (`Object.defineProperty(Map.prototype, key, …)`, `Map.prototype[key] = f`), anywhere in a program",
+    gates:
+      "whether a map's `values().next().value` / `keys().next().value` chain keeps its direct-storage fold or is refused (SC1090): the write can name the member the chain reads",
+    narrower:
+      "the key, once a computed key that resolves to a literal (a constant join) is folded; and the site, by reading the member from the map itself",
+    tracked: null,
+    lowererFields: ["builtinUnknownKeyPrototypeWrites"],
+  },
+  {
     name: "node-stream-modes",
     file: `${SRC}/frontend/lowering/lowerer.ts`,
     symbol: "requiresGeneralNodeStreams",
@@ -991,6 +1006,12 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     "prefilter",
     "a require of a JSON file spells `.json`",
   ),
+  scan(
+    "frontend/lowering/lower-classes.ts#collectVirtualJsMethods",
+    1,
+    "prefilter",
+    "only JavaScript declares a method a class overrides, so a program without a JavaScript file skips the override census",
+  ),
   decides("frontend/lowering/lower-classes.ts#memberAssigned", 2, "member-assigned"),
   scan(
     "frontend/lowering/lower-classes.ts#localSubclassesOf",
@@ -1042,9 +1063,9 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
   ),
   scan(
     "frontend/lowering/lowerer.ts#Lowerer",
-    3,
+    4,
     "prefilter",
-    "analyzeDateJsonResults spells `toJSON` and analyzeJsonStringifyBindings spells `stringify`; each decides the result types of individual bindings, and unitObservation (SCRIPTC_UNITS=observe, report-only) lists the implementation files to attribute them to compilation units",
+    "analyzeDateJsonResults spells `toJSON` and analyzeJsonStringifyBindings spells `stringify`; each decides the result types of individual bindings, and unitObservation (SCRIPTC_UNITS=observe, report-only) lists the implementation files to attribute them to compilation units; isNativeProxyTargetSymbol walks the sources once for the bindings a `new Proxy(binding, ...)` uses as its target, which decides that binding's checked-dynamic storage (the Proxy's own property table)",
   ),
   scan(
     "frontend/lowering/native-ffi.ts#validateFfiImports",

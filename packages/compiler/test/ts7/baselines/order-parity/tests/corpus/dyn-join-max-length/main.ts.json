@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/dyn-join-max-length/main.ts"
+ ],
+ "diags": []
+}

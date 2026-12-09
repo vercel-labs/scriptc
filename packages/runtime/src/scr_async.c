@@ -570,7 +570,9 @@ void scr_promise_identity_drop(const void *key) {
 #endif
 
 bool scr_promise_identity_equal(ScrPromise *a, ScrPromise *b) {
-  return a == b || (a->identity != NULL && a->identity == b->identity);
+  if (a == b) return true;
+  if (a == NULL || b == NULL) return false;
+  return a->identity != NULL && a->identity == b->identity;
 }
 
 /* The 'rejectionHandled' hook (scr_async_dyn.c installs it at listener
@@ -718,6 +720,10 @@ static bool scr_drain_rejection_handled(void) {
  * called with process.exitCode when the loop runs out of ref'd work;
  * false = no listener is registered. */
 SCR_TL bool (*scr_process_before_exit_hook)(double code) = NULL;
+
+/* The IPC process-listener introspection hooks (scr_child.c installs them
+ * when the child_process unit is linked; scr_async_dyn.c reads them). */
+ScrProcessIpcListenerHooks *scr_process_ipc_listener_hooks = NULL;
 
 /* The 'multipleResolves' hook (scr_async_dyn.c installs it while a listener
  * is registered — the same listener-free-binaries pattern): called by the
@@ -2617,8 +2623,8 @@ void scr_next_tick_raw(void (*fn)(void)) { scr_next_tick_raw_owned(fn, NULL); }
  * raw marker is an ordinary enqueue there, so the drain runs at the next
  * checkpoint. Hosted, process.nextTick is Node's own and Node runs a
  * TickObject's init hook inside the call, which would put user code on the
- * releasing stack; there the ids wait for the loop's next runtime checkpoint
- * (scr_async_prom_destroy_checkpoint) instead. */
+ * releasing stack; there the ids wait for the runtime's next dispatch pass
+ * on Node's loop (scr_async_prom_destroy_dispatch) instead. */
 static void scr_async_prom_destroy_arm(void) {
 #ifdef SCR_NODE_ISLANDS
   if (scr_loop_hosted != NULL) {
@@ -2630,13 +2636,19 @@ static void scr_async_prom_destroy_arm(void) {
 }
 
 #ifdef SCR_NODE_ISLANDS
-/* A runtime checkpoint between Node's callbacks (a loop phase boundary, never
- * inside the runtime's own release or collector): the point where a drain
- * waiting on the hosted loop may be scheduled. */
-static void scr_async_prom_destroy_checkpoint(void) {
-  if (!scr_async_prom_destroy_pending) return;
+/* The runtime's dispatch pass on Node's loop (scr_loop_hosted_io, which the
+ * bridge runs from a libuv callback, never inside the runtime's own release
+ * or collector): the point where a drain waiting on the hosted loop joins
+ * Node's tick queue. The caller's checkpoint (a Node callback scope's close)
+ * then runs it at once. A plain process.nextTick from a loop phase handle
+ * would only queue it: with nothing but an idle referenced handle (a
+ * listening server) and no timer, Node's poll would sleep with the drain
+ * queued until some unrelated callback woke the loop. */
+static bool scr_async_prom_destroy_dispatch(void) {
+  if (!scr_async_prom_destroy_pending) return false;
   scr_async_prom_destroy_pending = false;
   scr_next_tick_raw_owned(scr_async_prom_flush_destroy, scr_async_prom_destroy_cancel);
+  return true;
 }
 #endif
 
@@ -4330,16 +4342,20 @@ void scr_coro_async_finish(ScrFiber *self) {
 }
 
 /* Extraction after the await's suspension: the promise has settled. */
-static bool scr_coro_await_settled(ScrPromise *p) {
+static bool scr_coro_await_settled_impl(ScrPromise *p, bool observe) {
   if (scr_coro_await_abort(p)) return false;
   if (p->state == SCR_PROM_PENDING)
     scr_trap("scriptc: internal error: resumed before awaited promise settled\n");
-  scr_prom_observe(p);
+  if (observe) scr_prom_observe(p);
   if (p->state == SCR_PROM_REJECTED) {
     scr_promise_rethrow(p);
     return false;
   }
   return true;
+}
+
+static bool scr_coro_await_settled(ScrPromise *p) {
+  return scr_coro_await_settled_impl(p, true);
 }
 
 void scr_coro_await_void(ScrPromise *p) { scr_coro_await_settled(p); }
@@ -4350,6 +4366,27 @@ ScrStr *scr_coro_await_str(ScrPromise *p) {
 }
 void *scr_coro_await_ref(ScrPromise *p) {
   return scr_coro_await_settled(p) && p->payload ? p->retain_fn(p->payload) : NULL;
+}
+
+/* The mapper's internal await: extract without marking the promise handled.
+ * A rejection still re-throws into the mapper, whose own promise carries it
+ * to the program. */
+void scr_coro_await_void_unobserved(ScrPromise *p) {
+  scr_coro_await_settled_impl(p, false);
+}
+double scr_coro_await_f64_unobserved(ScrPromise *p) {
+  return scr_coro_await_settled_impl(p, false) ? p->f64 : 0;
+}
+bool scr_coro_await_bool_unobserved(ScrPromise *p) {
+  return scr_coro_await_settled_impl(p, false) ? p->b : false;
+}
+ScrStr *scr_coro_await_str_unobserved(ScrPromise *p) {
+  return scr_coro_await_settled_impl(p, false) && p->payload
+             ? scr_str_retain((ScrStr *)p->payload)
+             : NULL;
+}
+void *scr_coro_await_ref_unobserved(ScrPromise *p) {
+  return scr_coro_await_settled_impl(p, false) && p->payload ? p->retain_fn(p->payload) : NULL;
 }
 
 /* A direct await of a stackless body (scr_async_spawn_direct): a body
@@ -4490,7 +4527,7 @@ static void scr_promise_rethrow(ScrPromise *p) {
 }
 
 /* Await result extraction. Rejection re-throws into the awaiter. */
-static bool scr_await_settled(ScrPromise *p) {
+static bool scr_await_settled_impl(ScrPromise *p, bool observe) {
 #ifdef SCR_WORKERS
   if (scr_context_checkpoint()) return false;
 #endif
@@ -4511,12 +4548,16 @@ static bool scr_await_settled(ScrPromise *p) {
   if (scr_context_checkpoint()) return false;
 #endif
 #endif
-  scr_prom_observe(p);
+  if (observe) scr_prom_observe(p);
   if (p->state == SCR_PROM_REJECTED) {
     scr_promise_rethrow(p);
     return false;
   }
   return true;
+}
+
+static bool scr_await_settled(ScrPromise *p) {
+  return scr_await_settled_impl(p, true);
 }
 
 bool scr_promise_settled_now(ScrPromise *p) {
@@ -4548,6 +4589,21 @@ void *scr_await_ref(ScrPromise *p) {
   return scr_await_settled(p) && p->payload ? p->retain_fn(p->payload) : NULL;
 }
 void scr_await_void(ScrPromise *p) { scr_await_settled(p); }
+void scr_await_void_unobserved(ScrPromise *p) { scr_await_settled_impl(p, false); }
+double scr_await_f64_unobserved(ScrPromise *p) {
+  return scr_await_settled_impl(p, false) ? p->f64 : 0;
+}
+bool scr_await_bool_unobserved(ScrPromise *p) {
+  return scr_await_settled_impl(p, false) ? p->b : false;
+}
+ScrStr *scr_await_str_unobserved(ScrPromise *p) {
+  return scr_await_settled_impl(p, false) && p->payload
+             ? scr_str_retain((ScrStr *)p->payload)
+             : NULL;
+}
+void *scr_await_ref_unobserved(ScrPromise *p) {
+  return scr_await_settled_impl(p, false) && p->payload ? p->retain_fn(p->payload) : NULL;
+}
 
 /* ECMAScript's INTERNAL module-dependency wait. Unlike a user-authored
  * await, an already-completed dependency does not introduce a promise-job
@@ -7346,19 +7402,18 @@ static void scr_hosted_io_cap(ScrNodeIoState *st, double ms) {
  * before each poll phase and after each check phase. */
 void scr_loop_hosted_io_state(ScrNodeIoState *st) {
   /* Quiescent before the poll phase: run the turn's scheduled cycle collection
-   * first so any tracked promises it reclaims are seen by the phase checkpoint
-   * and destroy_pending state on this same pass. */
+   * first so any tracked promises it reclaims are reported as destroy_pending
+   * work on this same pass (the loop wakes for the dispatch that drains it). */
   if (st->phase == SCR_NODE_IO_PREPARE) scr_cyc_collect_scheduled();
-  /* A loop phase boundary is a checkpoint between Node's callbacks: the
-   * hosted promise destroy drain waits for one. The JOBS phase is not one —
-   * it reports from the microtasks-completed callback — so the drain never
-   * restarts Node's queues from there. */
-  if (st->phase != SCR_NODE_IO_JOBS) scr_async_prom_destroy_checkpoint();
-  /* A destroy recorded during the JOBS phase cannot be scheduled from there
-   * (the checkpoint above skips it), so it is still pending when the bridge
-   * asks for state. Report it as live and ready work with a zero cap: the
-   * bridge keeps the prepare handle ref'd and wakes immediately for a loop
-   * phase that can arm the drain, instead of exiting while it is queued. */
+  /* A recorded promise destroy waits for the runtime's next dispatch pass
+   * (scr_async_prom_destroy_dispatch), which runs its drain inside a Node
+   * callback scope. The state report never schedules it: it runs from loop
+   * phase handles and the microtasks-completed callback, where a queued tick
+   * would not run until something else woke Node's loop. Until the pass, the
+   * destroy is live and ready work with a zero cap: the bridge keeps the
+   * prepare handle ref'd and the idle handle running, so the loop neither
+   * exits nor sleeps in poll while it is queued, even with only an idle
+   * referenced handle of Node's own and no timer. */
   bool destroy_pending = scr_async_prom_destroy_pending;
   st->nfds = 0;
   st->alive = 0;
@@ -7538,6 +7593,10 @@ void scr_loop_hosted_io(void) {
     scr_loop_children->poll();
     scr_hosted_macrotask_done();
   }
+  /* Last, so the destroys of promises the stations above released drain in
+   * this same pass: the checkpoint runs the drain's tick before the bridge
+   * returns to Node's loop. */
+  if (scr_async_prom_destroy_dispatch()) scr_hosted_macrotask_done();
 }
 
 /* ── the switch ── */

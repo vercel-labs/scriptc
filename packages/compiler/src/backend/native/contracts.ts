@@ -608,6 +608,7 @@ export interface LibArchiveOptions {
   assertIfErrorDyn?: boolean;
   consoleOptions?: boolean;
   symbol?: boolean;
+  parseArgs?: boolean;
   bigint?: boolean;
   searchParams?: boolean;
   emitter?: boolean;

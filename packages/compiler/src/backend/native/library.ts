@@ -113,6 +113,8 @@ export async function compileLibArchive(opts: LibArchiveOptions): Promise<void> 
       ? ["scr_inspect.c", "scr_console_native.c", "scr_util_style.c"]
       : []),
     ...(opts.symbol ? ["scr_symbol.c"] : []),
+    ...(opts.parseArgs ? ["scr_util.c"] : []),
+    ...(opts.parseArgs && opts.symbol ? ["scr_util_compare.c"] : []),
     ...(opts.assert && opts.bigint ? ["scr_bigint_assert.c"] : []),
     ...(opts.emitter ? ["scr_events_emitter.c", "scr_dyn_handle.c"] : []),
     ...(opts.dynInvoke ? ["scr_dyn_invoke.c"] : []),

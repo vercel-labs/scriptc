@@ -39,6 +39,7 @@ describe("library archive runtime gates", () => {
       "dynInvoke",
       "emitter",
       "symbol",
+      "parseArgs",
       "bigint",
       "searchParams",
       "x509",

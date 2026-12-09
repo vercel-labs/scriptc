@@ -1,4 +1,15 @@
-import { arrayOf, BIGINT_T, BOOL, BYTES_U8, DYN, F64, PROCSTREAM_T, STRING, VOID, setOf } from "../ir.js";
+import {
+  arrayOf,
+  BIGINT_T,
+  BOOL,
+  BYTES_U8,
+  DYN,
+  F64,
+  PROCSTREAM_T,
+  STRING,
+  VOID,
+  setOf,
+} from "../ir.js";
 import { defineLibFnSignatures } from "./shared.js";
 
 /** The process builtin call slots. */

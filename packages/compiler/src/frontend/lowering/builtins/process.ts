@@ -304,56 +304,91 @@ export function programPatchesStdio(lowerer: Lowerer): boolean {
   return found;
 }
 
-/** Whether the program writes `process.hrtime` or `process.hrtime.bigint`
- * (any assignment operator, delete, or increment/decrement targeting the
- * property). A direct `process.hrtime.bigint()` call site compiles to the
- * runtime's clock; that is only Node's answer while no replacement can be
- * installed, so a program that writes either property sends every such
- * site down the dynamic call instead, which reads the live member. Cached
- * per program. */
+/** Whether the program may write `process.hrtime` or its `bigint` member
+ * (fail closed). A direct `process.hrtime.bigint()` call site compiles to the
+ * runtime's clock, which is only Node's answer while nothing can replace
+ * the member. So the fact is set by any write that could reach it: an
+ * assignment (any operator), delete, or increment/decrement whose target is
+ * the hrtime object, the process global's `hrtime` member, or any value of a
+ * type that may hold the hrtime (untyped, or callable with a `bigint`
+ * member — an inferred alias keeps that shape), through dot or bracket
+ * access; and any `Object.assign`/`defineProperty`/`defineProperties` or
+ * `Reflect.set` on such a value. Such a program keeps the dynamic call,
+ * which reads the live member. Cached per program. */
 export function programPatchesHrtime(lowerer: Lowerer): boolean {
   if (lowerer.patchesHrtime !== null) return lowerer.patchesHrtime;
   let found = false;
-  /** A value that can be the hrtime object: the global member itself
-   * (through parentheses and erased casts), or any other value of an
-   * untyped type — a first-class process.hrtime is a dynamic value, so an
-   * alias of it is dynamic too. */
+  /** Whether a value could be the hrtime object. */
   const isHrtimeValue = (recv: ts.Expression): boolean => {
     const bare = withoutParenthesesTypeWrappers(recv);
     if (ts.isPropertyAccessExpression(bare)) {
       if (lowerer.stdlibGlobalMember(bare, "process") === "hrtime") return true;
     }
-    // An arbitrary receiver's mapping is a query, never a commit: a checker
-    // panic (the type has no readable form) is not a patch site.
+    if (lowerer.isStdlibGlobal(bare, "process")) return true;
     try {
       const type = lowerer.typeOf(recv);
-      if ((type.flags & ts.TypeFlags.Any) !== 0) return true;
+      if ((type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) return true;
+      // process.hrtime's type is a callable with a `bigint` member; an
+      // inferred alias of it keeps that shape.
+      if (
+        lowerer.checker.getCallSignatures(type).length > 0 &&
+        lowerer.checker.getPropertyOfType(type, "bigint") !== undefined
+      )
+        return true;
       return lowerer.mapTypeOf(type)?.kind === "dyn";
     } catch (e) {
+      // A checker panic cannot prove the write absent: fail closed.
       if (!isCheckerPanic(e)) throw e;
-      return false;
+      return true;
     }
   };
+  const isProcessGlobal = (expr: ts.Expression): boolean =>
+    lowerer.isStdlibGlobal(withoutParenthesesTypeWrappers(expr), "process");
+  /** Whether a write target can reach the hrtime member. */
   const isTarget = (node: ts.Expression): boolean => {
-    if (!ts.isPropertyAccessExpression(node)) return false;
-    if (node.name.text === "hrtime")
-      return lowerer.stdlibGlobalMember(node, "process") === "hrtime";
-    if (node.name.text === "bigint") return isHrtimeValue(node.expression);
+    if (ts.isPropertyAccessExpression(node)) {
+      if (node.name.text === "hrtime" && isProcessGlobal(node.expression)) return true;
+      // Any member of the hrtime object could be the one that matters
+      // (`bigint`), or change whether it is callable.
+      return !isProcessGlobal(node.expression) && isHrtimeValue(node.expression);
+    }
+    if (ts.isElementAccessExpression(node)) {
+      if (isProcessGlobal(node.expression)) {
+        const key = node.argumentExpression;
+        // A computed key cannot be proven not to be "hrtime".
+        return key === undefined || !ts.isStringLiteralLike(key) || key.text === "hrtime";
+      }
+      return isHrtimeValue(node.expression);
+    }
     return false;
   };
-  /** Object.assign/defineProperty/Reflect.set on the hrtime value (or on an
-   * untyped value, which may hold it) can install the member too. */
+  /** The name of a global constructor receiver (`Object`, `Reflect`,
+   * `globalThis.Object`, …), or null. */
+  const globalCtorName = (expr: ts.Expression): string | null => {
+    const bare = withoutParenthesesTypeWrappers(expr);
+    if (ts.isIdentifier(bare)) return lowerer.isStdlibGlobal(bare, bare.text) ? bare.text : null;
+    if (ts.isPropertyAccessExpression(bare) && ts.isIdentifier(bare.expression)) {
+      const root = bare.expression;
+      if (root.text === "globalThis" && lowerer.isStdlibGlobal(root, "globalThis")) {
+        return bare.name.text;
+      }
+    }
+    return null;
+  };
+  /** Object.assign/defineProperty/defineProperties and Reflect.set on a
+   * value that could hold the hrtime object install or replace the member. */
   const isMemberInstall = (node: ts.CallExpression): boolean => {
-    const callee = node.expression;
-    if (!ts.isPropertyAccessExpression(callee) || !ts.isIdentifier(callee.expression)) return false;
-    const base = callee.expression.text;
+    const callee = withoutParenthesesTypeWrappers(node.expression);
+    if (!ts.isPropertyAccessExpression(callee)) return false;
     const method = callee.name.text;
+    const base = globalCtorName(callee.expression);
     const installs =
       (base === "Object" &&
         (method === "assign" || method === "defineProperty" || method === "defineProperties")) ||
       (base === "Reflect" && method === "set");
+    if (!installs) return false;
     const target = node.arguments.nodes[0];
-    return installs && target !== undefined && isHrtimeValue(target);
+    return target !== undefined && isHrtimeValue(target);
   };
   const walk = (node: ts.Node): void => {
     if (found) return;

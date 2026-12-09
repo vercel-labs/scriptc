@@ -148,7 +148,7 @@ import {
   generatorParamsBindAtCall,
   type ParamShape,
 } from "./call-signatures.js";
-import { omittedArgFor } from "./call-arguments.js";
+import { dynArgumentPack, omittedArgFor } from "./call-arguments.js";
 import {
   checkerTypeDescription,
   isGenericCallableMemberType,
@@ -3636,15 +3636,27 @@ export function collectClassShapeInner(
         });
       }
     };
+    // A class whose base class object carries a static property table must
+    // put its OWN statics in one too: a dynamic read or call on the class
+    // value resolves the property through that table, and JavaScript's
+    // nearest declaration (a function-valued field overriding an inherited
+    // symbol-keyed method, for one) only exists there. A class that carries
+    // a `Symbol.hasInstance` hook has a class object too, so its other
+    // statics must be there for reflection and dynamic access.
+    const hasInstanceHooks = staticHasInstanceHookMembers(lowerer, decl);
+    const inheritedTable = base !== null && hasRuntimeStatics(base);
+    const tableStatics = checkedStatics || inheritedTable || hasInstanceHooks.length > 0;
     for (const member of decl.members.nodes) {
       if (
-        (perEvaluationClass(decl) || checkedStatics) &&
+        (perEvaluationClass(decl) || tableStatics) &&
         // A MIXIN instantiation is one immortal class object per call
         // site, and its static members keep their native storage (the
         // call-statement position emits them — lower-mixins.ts). Only a
         // class value built per evaluation needs its statics in the
         // property table that evaluation builds.
         (isJsSourceFile(ts.getSourceFileOfNode(decl)) ||
+          inheritedTable ||
+          hasInstanceHooks.length > 0 ||
           (perEvaluationClass(decl) &&
             (mixin !== undefined ? ts.isMethodDeclaration(member) : true))) &&
         // A `declare` static member is erased at run time: it defines no
@@ -3667,7 +3679,7 @@ export function collectClassShapeInner(
         // also stays in runtimeStatics, so its initializer runs in source
         // order with the constructor's other initializers.
         const privateStatic =
-          checkedStatics &&
+          tableStatics &&
           !perEvaluationClass(decl) &&
           (member as { name?: ts.PropertyName }).name !== undefined &&
           ts.isPrivateIdentifier((member as { name: ts.PropertyName }).name);
@@ -6226,14 +6238,13 @@ export function collectClassShapeInner(
     // VALUE carries it, so the member joins the runtime property table
     // (initializeRuntimeStatics). Only the hook members are added; every
     // other static keeps its current representation.
-    const hasInstanceHooks = staticHasInstanceHookMembers(lowerer, decl);
     for (const member of hasInstanceHooks) {
       if (!runtimeStatics.includes(member)) runtimeStatics.push(member);
     }
     const info: ClassInfo = {
       ...(hasInstanceHooks.length ? { hasInstanceHook: true as const } : {}),
       ...(reflectsStatics ? { reflectiveStatics: true as const } : {}),
-      ...(runtimeStatics.length || checkedStatics ? { runtimeStatics } : {}),
+      ...(runtimeStatics.length || tableStatics ? { runtimeStatics } : {}),
       ...(runtimePrototypeMembers.length ? { runtimePrototypeMembers } : {}),
       def: {
         name: className,
@@ -8852,14 +8863,15 @@ export function lowerClassStaticRead(
     lowerer.noLowering(`Date.${name} read through a class that extends Date`, site);
   // A statically known member that the class value's table does not carry
   // (a class whose only runtime static is its `Symbol.hasInstance` hook)
-  // reads its own storage, as it would without the hook.
+  // reads its own storage, as it would without the hook. Reflection on the
+  // class or a subclass replaces any static, fields included: the table is
+  // the live answer then.
+  const reflective = reflectiveStaticPath(info, found?.declarer ?? null);
   if (
     hasRuntimeStatics(info) &&
-    !found?.field &&
+    (!found?.field || reflective) &&
     !name.startsWith("#") &&
-    (!found ||
-      runtimeStaticDefines(lowerer, info, name) ||
-      reflectiveStaticPath(info, found?.declarer ?? null))
+    (!found || runtimeStaticDefines(lowerer, info, name) || reflective)
   )
     return {
       kind: "dynKeyGet",
@@ -10105,25 +10117,65 @@ function staticCallOn(
   const staticMember = findStaticOn(lowerer, info, access.name.text);
   // A statically known member that the class value's table does not carry
   // (a class whose only runtime static is its `Symbol.hasInstance` hook)
-  // calls its own function, as it would without the hook.
+  // calls its own function, as it would without the hook. Reflection on the
+  // class or a subclass replaces any static entry, fields included, so the
+  // call asks the table then.
+  const reflective = reflectiveStaticPath(info, staticMember?.declarer ?? null);
   if (
     (hasRuntimeStatics(info) &&
       !access.name.text.startsWith("#") &&
-      !staticMember?.field &&
-      (!staticMember || runtimeStaticDefines(lowerer, info, access.name.text))) ||
-    (reflectiveStaticPath(info, staticMember?.declarer ?? null) &&
-      !access.name.text.startsWith("#")) ||
+      (!staticMember?.field || reflective) &&
+      (!staticMember || runtimeStaticDefines(lowerer, info, access.name.text) || reflective)) ||
+    (reflective && !access.name.text.startsWith("#")) ||
     (info.callableBase && !staticMember && !findGenericStaticOn(lowerer, info, access.name.text))
-  )
+  ) {
+    const recv = lowerer.lowerExprExpecting(access.expression, DYN);
+    if (!call.arguments.nodes.some(ts.isSpreadElement))
+      return {
+        kind: "dynInvoke",
+        recv,
+        method: access.name.text,
+        calleeName: ts.getTextOfNode(access),
+        args: call.arguments.nodes.map((argument) => lowerer.lowerExprExpecting(argument, DYN)),
+        type: DYN,
+        loc,
+      };
+    // A runtime-length spread on a class value: get the method from the
+    // class object's table at its own position, build the flattened argument
+    // pack, then Reflect.apply it with the class value as receiver — JS's
+    // GetV-then-Call order and its receiver.
+    const recvLocal = lowerer.declareHiddenLocal("%staticRecv", DYN);
+    const calleeLocal = lowerer.declareHiddenLocal("%staticCallee", DYN);
+    const packed = dynArgumentPack(lowerer, call.arguments.nodes, loc);
     return {
-      kind: "dynInvoke",
-      recv: lowerer.lowerExprExpecting(access.expression, DYN),
-      method: access.name.text,
-      calleeName: ts.getTextOfNode(access),
-      args: call.arguments.nodes.map((argument) => lowerer.lowerExprExpecting(argument, DYN)),
+      kind: "seqExpr",
+      stmts: [
+        { kind: "varDecl", localId: recvLocal.id, init: recv, loc },
+        {
+          kind: "varDecl",
+          localId: calleeLocal.id,
+          init: {
+            kind: "dynKeyGet",
+            value: varRef(recvLocal.id, DYN, loc),
+            key: { kind: "strLit", value: access.name.text, type: STRING, loc },
+            type: DYN,
+            loc,
+          },
+          loc,
+        },
+        ...packed.stmts,
+      ],
+      result: {
+        kind: "libCall",
+        fn: "dyn.reflectApply",
+        args: [varRef(calleeLocal.id, DYN, loc), varRef(recvLocal.id, DYN, loc), packed.pack()],
+        type: DYN,
+        loc,
+      },
       type: DYN,
       loc,
     };
+  }
   // #private statics: through-a-VALUE receiver the call devirtualizes
   // exactly when the value can only BE the declaring class
   // (classValueIsExactlyOwn — a slot that could hold a descendant at
@@ -10673,7 +10725,7 @@ export function lowerClassValueProperty(
     info &&
     !privateName &&
     ((hasRuntimeStatics(info) &&
-      !storedMember?.field &&
+      (!storedMember?.field || reflectiveStaticPath(info, storedMember?.declarer ?? null)) &&
       (!storedMember ||
         runtimeStaticDefines(lowerer, info, member) ||
         reflectiveStaticPath(info, storedMember?.declarer ?? null))) ||

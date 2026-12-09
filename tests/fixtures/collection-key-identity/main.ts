@@ -30,3 +30,25 @@ class Explosive {
 store(Object.freeze(JSON.parse('{"parent":null,"order":1}')));
 store(new Explosive());
 store(JSON.parse('{"parent":null,"order":1}'));
+
+/* An array whose native callback loop is running on this thread cannot be
+ * adopted in place: the suspended loop reads its dynamic payload. The key
+ * conversion must not report the copy as adopted, so it refuses with SC2020
+ * instead of storing a key the program's other name will not match. */
+const active: any = [1, 2, 3];
+const activeSet = new Set<number[]>();
+try {
+  active.forEach(function (): void {
+    activeSet.add(active);
+  });
+} catch (error: any) {
+  console.log("refused", error.name, error.code, error.message);
+}
+console.log("active key", activeSet.size, activeSet.has(active));
+
+/* The same value converted into a typed slot keeps the copy while the loop
+ * runs: only a collection key has to keep the one identity. */
+active.forEach(function (): void {
+  const copy = active as number[];
+  console.log("copy", copy.join(","));
+});

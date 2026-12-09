@@ -387,6 +387,40 @@ describe("host-loop bytes return (security fix)", () => {
   });
 });
 
+describe("host-loop sanitized archive dependencies", () => {
+  test("the dynamic invoke unit links without a dynamic promise", async () => {
+    const dir = join(fixtureRoot, "host-loop-dyn-invoke");
+    const outDir = mkdtempSync(join(tmpdir(), "scriptc-hdi-"));
+    const profile = JSON.parse(readFileSync(join(dir, "profile.json"), "utf8")) as {
+      entry: string;
+    };
+    profile.entry = join(dir, profile.entry);
+    const profilePath = join(outDir, "profile.json");
+    writeFileSync(profilePath, JSON.stringify(profile, null, 2));
+    // The sanitized source lane is the archive shape that used to pull
+    // scr_dyn_invoke.o without scr_async_dyn.o.
+    const result = await compileLibrary({ profilePath, outDir, sanitize: true });
+    if (!result.ok) {
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const bin = join(outDir, "probe");
+    execFileSync("clang", [
+      "-std=c11",
+      "-fsanitize=address",
+      "-g",
+      join(dir, "probe.c"),
+      result.archivePath,
+      "-lm",
+      "-o",
+      bin,
+    ]);
+    const run = spawnSync(bin, [], { encoding: "utf8", timeout: 60_000 });
+    expect(run.stderr).toBe("");
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe("done\n");
+  });
+});
+
 describe("host-loop triple parity (P1)", () => {
   test("Node, the scriptc executable, and the host-loop library print the same ordering", async () => {
     const fixture = "host-loop-basic";

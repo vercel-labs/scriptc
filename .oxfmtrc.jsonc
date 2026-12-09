@@ -29,5 +29,8 @@
     "tests/test262/**",
     "benchmarks/**",
     "examples/**",
+    // The optional Go and Python frontends bring their own toolchains and
+    // formatters; the root JS/TS formatter does not own their sources.
+    "frontends/**",
   ],
 }

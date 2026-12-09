@@ -18,6 +18,7 @@
     "tests/test262/**",
     "benchmarks/**",
     "examples/**",
+    "frontends/**",
   ],
   "rules": {
     // Sparse capacity and snapshot iteration are intentional; review these rewrites manually.

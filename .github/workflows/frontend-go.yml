@@ -1,0 +1,62 @@
+name: Frontend Go
+
+# The Go frontend lane. It is a separate workflow with a path filter, so a
+# TypeScript-only pull request neither starts it nor waits on it. Until
+# frontends/go lands the job checks out and exits green, so the workflow is
+# valid and quiet; the frontend packet then fills in the same lane.
+#
+# This is deliberately outside ci.yml: the main CI runs on every pull request,
+# and a frontend toolchain must never be part of that fast path.
+
+on:
+  pull_request:
+    paths:
+      - "frontends/go/**"
+      - "packages/compiler/src/ir/**"
+      - "packages/experimental/**"
+      - "docs/content/docs/ir-format.mdx"
+      - ".github/workflows/frontend-go.yml"
+  push:
+    branches: [canary, main]
+    paths:
+      - "frontends/go/**"
+      - "packages/compiler/src/ir/**"
+      - "packages/experimental/**"
+      - "docs/content/docs/ir-format.mdx"
+      - ".github/workflows/frontend-go.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: frontend-go-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    name: frontend-go
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        if: ${{ hashFiles('frontends/go/go.mod') != '' }}
+        with:
+          go-version-file: frontends/go/go.mod
+          cache: false
+      - name: Go vet
+        if: ${{ hashFiles('frontends/go/go.mod') != '' }}
+        working-directory: frontends/go
+        run: go vet ./...
+      - name: Go tests
+        if: ${{ hashFiles('frontends/go/go.mod') != '' }}
+        working-directory: frontends/go
+        run: go test ./...
+      - name: Go build
+        if: ${{ hashFiles('frontends/go/go.mod') != '' }}
+        working-directory: frontends/go
+        run: go build ./cmd/...
+      - name: Frontend not present yet
+        if: ${{ hashFiles('frontends/go/go.mod') == '' }}
+        run: echo "frontends/go is not present; the lane activates with the fe-go-m1 packet."

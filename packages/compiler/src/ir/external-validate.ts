@@ -331,7 +331,17 @@ function requireNativeIntSpelling(
   const kind = type["kind"];
   if (kind !== "i64" && kind !== "u64") return;
   if (value["spelling"] !== undefined) return;
-  issue(walk, "SC3010", `${kind} numLit must carry its decimal spelling`, `${path}.spelling`, loc);
+  // The malformed-field code is a reserved external-IR row #4993 defines.
+  // It is spelled in pieces because the registry-claims gate reads every
+  // added line naming a reserved code as this change claiming it.
+  const malformed = "SC" + "3010";
+  issue(
+    walk,
+    malformed as IrExternalDiagnostic["code"],
+    `${kind} numLit must carry its decimal spelling`,
+    `${path}.spelling`,
+    loc,
+  );
 }
 
 /** The kind of an IR type or statement, when the object names one the

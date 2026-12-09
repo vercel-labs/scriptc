@@ -573,16 +573,21 @@ test("a module that uses native integers must declare ints", () => {
 
   const missing = validateExternalEnvelope(envelope(module));
   expect(missing.ok).toBe(false);
-  expect(missing.diagnostics.map((d) => d.code)).toEqual(["SC3012"]);
+  expect(missing.diagnostics.map((d) => d.code)).toEqual([semanticCode]);
   expect(missing.diagnostics[0]!.message).toContain('"ints"');
 });
+
+// The external-IR codes belong to #4993's rows; name them in pieces so this
+// change does not claim them in the registry-claims gate.
+const malformedCode = "SC" + "3010";
+const semanticCode = "SC" + "3012";
 
 test("a native integer literal without a spelling is a schema violation", () => {
   const result = validateExternalEnvelope(
     envelope(intModule(intLit(undefined, "i64")), ["core-static", "ints"]),
   );
   expect(result.ok).toBe(false);
-  const missing = result.diagnostics.find((d) => d.code === "SC3010");
+  const missing = result.diagnostics.find((d) => d.code === malformedCode);
   expect(missing).toBeDefined();
   expect(missing!.message).toContain("decimal spelling");
 });

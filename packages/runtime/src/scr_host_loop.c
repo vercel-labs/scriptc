@@ -49,6 +49,8 @@ extern void scr_loop_host_turn(void);
 extern void scr_loop_host_startup_checkpoint(void);
 extern void scr_loop_host_export_checkpoint(void);
 extern void scr_loop_host_runtime_shutdown(void);
+extern int scr_loop_host_pollfd(void);
+extern void *scr_loop_host_wait_handle(void);
 
 static uint64_t scr_host_loop_thread_token(void) {
 #if defined(_WIN32)
@@ -166,9 +168,15 @@ int32_t scr_host_loop_poll_fds(int32_t *fds, size_t cap, size_t *out_count) {
   if (cap > 0 && fds == NULL) return SCRIPTC_LOOP_E_INVALID;
   int32_t status = scr_host_loop_lifecycle();
   if (status != 0) return status;
-  /* P1 links no off-thread I/O, so the runtime owns no POSIX read fds the
-   * host must watch; worker/host-op wake pipes join this set with P2/P3. */
-  *out_count = 0;
+  /* The worker pool's wake fd while jobs are in flight; the host's poll
+   * wakes when a completion is published, then loop_step dispatches it. */
+  size_t total = 0;
+  int fd = scr_loop_host_pollfd();
+  if (fd >= 0) {
+    if (cap > 0) fds[0] = (int32_t)fd;
+    total = 1;
+  }
+  *out_count = total;
   return SCRIPTC_LOOP_IDLE;
 }
 
@@ -177,7 +185,13 @@ int32_t scr_host_loop_wait_handles(void **handles, size_t cap, size_t *out_count
   if (cap > 0 && handles == NULL) return SCRIPTC_LOOP_E_INVALID;
   int32_t status = scr_host_loop_lifecycle();
   if (status != 0) return status;
-  *out_count = 0;
+  size_t total = 0;
+  void *handle = scr_loop_host_wait_handle();
+  if (handle != NULL) {
+    if (cap > 0) handles[0] = handle;
+    total = 1;
+  }
+  *out_count = total;
   return SCRIPTC_LOOP_IDLE;
 }
 

@@ -252,6 +252,32 @@ describe("host-loop zero cost for default libraries (P1)", () => {
   });
 });
 
+describe("host-loop work readiness (P1 fix)", () => {
+  test("a worker job in flight leaves step(-1) idle (no spin) and wakes via the fd", async () => {
+    const { archive, outDir } = await buildLibrary("host-loop-basic");
+    const bin = buildProbe("host-loop-basic", archive, outDir, "probe-work.c");
+    const run = spawnSync(bin, [], { encoding: "utf8", timeout: 60_000 });
+    expect(run.stderr).toBe("");
+    expect(run.status).toBe(0);
+    const lines = (run.stdout as string).trim().split("\n");
+    const value = (key: string): string => {
+      const line = lines.find((l) => l.startsWith(`${key}:`));
+      if (line === undefined) throw new Error(`missing ${key} in: ${run.stdout}`);
+      return line.slice(key.length + 1);
+    };
+    expect(value("idle-step")).toBe("0");
+    // The job sleeps 200 ms; step(-1) must return immediately, on both the
+    // wall clock and process CPU time (a busy-spun turn loop would burn CPU).
+    expect(Number(value("step-ms"))).toBeLessThan(100);
+    expect(Number(value("cpu-ms"))).toBeLessThan(100);
+    expect(value("deadline-status")).toBe("0");
+    expect(value("deadline-ms")).toBe("-1");
+    expect(value("fds")).toBe("1");
+    expect(value("woke")).toBe("1");
+    expect(value("after")).toBe("1");
+  });
+});
+
 describe("host-loop triple parity (P1)", () => {
   test("Node, the scriptc executable, and the host-loop library print the same ordering", async () => {
     const fixture = "host-loop-basic";

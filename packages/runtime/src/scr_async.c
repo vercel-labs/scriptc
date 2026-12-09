@@ -5286,7 +5286,7 @@ ScrPromise *scr_fsp_rename(ScrStr *oldpath, ScrStr *newpath) {
  * libuv's default pool size without creating one OS thread per request. A
  * platform mutex publishes each result before the loop removes it from the
  * completion queue. */
-#if !defined(SCR_LIB) && !defined(__wasi__)
+#if (!defined(SCR_LIB) || defined(SCR_HOST_LOOP)) && !defined(__wasi__)
 /* The completion wake: a worker signals it when it publishes a completion,
  * so the loop's sleep ends for the completion — a pipe the poll(2) sleep
  * watches on POSIX, an auto-reset event the Windows sleep waits on. On
@@ -5623,6 +5623,27 @@ static void scr_fs_renames_shutdown(void) {
   }
   scr_fs_rename_next_turn_tail = &scr_fs_rename_next_turn;
 #endif
+  scr_fs_rename_worker_count = 0;
+  scr_fs_rename_stopping = false;
+  scr_fs_rename_shutdown_registered = false;
+#ifdef SCR_WORKERS
+  /* Worker contexts own their wakes. */
+#else
+#ifdef _WIN32
+  if (scr_fs_rename_wake_global.event != NULL) {
+    CloseHandle(scr_fs_rename_wake_global.event);
+    scr_fs_rename_wake_global.event = NULL;
+  }
+#else
+  for (int i = 0; i < 2; i++) {
+    if (scr_fs_rename_wake_global.fds[i] >= 0) {
+      close(scr_fs_rename_wake_global.fds[i]);
+      scr_fs_rename_wake_global.fds[i] = -1;
+    }
+  }
+  scr_fs_rename_wake_global.posted = false;
+#endif
+#endif
 }
 
 /* At the loop's sleep step: the jobs this thread completed during the turn
@@ -5857,7 +5878,7 @@ void scr_fs_rename_async(ScrStr *oldpath, ScrStr *newpath,
     scr_closure_release(cb);
     return;
   }
-#if defined(SCR_LIB)
+#if defined(SCR_LIB) && !defined(SCR_HOST_LOOP)
   (void)oldpath; (void)newpath; (void)fn;
   scr_closure_release(cb);
   scr_trap("scriptc: callback-style fs.rename is not supported by this target\n");
@@ -5884,7 +5905,7 @@ void scr_fs_rename_async(ScrStr *oldpath, ScrStr *newpath,
 
 void scr_work_submit(void *payload, ScrWorkFn work, ScrWorkFn after,
                      ScrWorkFn destroy) {
-#if defined(SCR_LIB)
+#if defined(SCR_LIB) && !defined(SCR_HOST_LOOP)
   (void)work; (void)after;
   destroy(payload);
   scr_trap("scriptc: native worker jobs are not supported by this target\n");
@@ -5916,7 +5937,7 @@ static void scr_work_already_done(void *payload) { (void)payload; }
 #endif
 
 void scr_work_submit_done(void *payload, ScrWorkFn after, ScrWorkFn destroy) {
-#if defined(SCR_LIB)
+#if defined(SCR_LIB) && !defined(SCR_HOST_LOOP)
   (void)after;
   destroy(payload);
   scr_trap("scriptc: native worker jobs are not supported by this target\n");
@@ -10229,18 +10250,44 @@ void scr_loop_host_checkpoint(void) {
   }
 }
 
+/* Worker work has two facts the pump must not conflate: a job still running
+ * keeps the instance alive and owns a wake descriptor, but it is NOT work
+ * the host can run. Only completed jobs (or same-thread completions queued
+ * for the next turn) are runnable; testing the in-flight count instead
+ * would make loop_step(-1) spin turns until the job finished. */
+bool scr_work_has_in_flight(void) {
+#if (!defined(SCR_LIB) || defined(SCR_HOST_LOOP)) && !defined(__wasi__)
+  return scr_fs_rename_pending_count != 0;
+#elif defined(__wasi__) && defined(SCR_HOST_LOOP)
+  return scr_fs_rename_pending_count != 0;
+#else
+  return false;
+#endif
+}
+
+bool scr_work_has_ready(void) {
+#if (!defined(SCR_LIB) || defined(SCR_HOST_LOOP)) && !defined(__wasi__)
+  return scr_fs_rename_done != NULL || scr_fs_rename_next_turn != NULL;
+#elif defined(__wasi__) && defined(SCR_HOST_LOOP)
+  return scr_fs_rename_done != NULL;
+#else
+  return false;
+#endif
+}
+
 /* A ref'd resource keeps the instance alive (Node's liveness test). Ticks
  * and microtasks are drained by the checkpoint and never keep the loop
- * alive by themselves. */
+ * alive by themselves; a running worker job does keep it alive (its
+ * completion is coming) but is not itself runnable. */
 static bool scr_loop_host_ref_alive(void) {
-  return scr_reffed_timers > 0 || scr_reffed_immediates > 0 || scr_fs_renames_pending() ||
+  return scr_reffed_timers > 0 || scr_reffed_immediates > 0 || scr_work_has_in_flight() ||
          scr_crypto_bytes_pending() || scr_loop_deferred_pending();
 }
 
 bool scr_loop_host_has_runnable(void) {
   if (scr_nt_head != NULL || scr_ready_len > 0) return true;
   if (scr_nunhandled > 0 || scr_rjh_pending()) return true;
-  if (scr_fs_renames_pending() || scr_crypto_bytes_pending() || scr_loop_deferred_pending())
+  if (scr_work_has_ready() || scr_crypto_bytes_pending() || scr_loop_deferred_pending())
     return true;
   bool alive = scr_loop_host_ref_alive();
   if (!alive) return false;
@@ -10297,7 +10344,7 @@ void scr_loop_host_turn(void) {
   unsigned long long timer_seq_at_turn_start = scr_timer_seq;
   /* 3. Ready I/O completions, one batch, each followed by a checkpoint. */
   scr_fs_renames_promote();
-  while (scr_fs_renames_pending() || scr_crypto_bytes_pending() || scr_loop_deferred_pending()) {
+  while (scr_work_has_ready() || scr_crypto_bytes_pending() || scr_loop_deferred_pending()) {
     bool dispatched = false;
     if (scr_fs_renames_pending()) dispatched = scr_fs_renames_dispatch();
     if (!dispatched && scr_crypto_bytes_pending()) dispatched = scr_crypto_bytes_dispatch();
@@ -10390,6 +10437,25 @@ void scr_loop_host_turn(void) {
   scr_cyc_collect_scheduled();
 }
 
+/* The worker pool's readiness descriptor/handle while jobs are IN FLIGHT
+ * (not merely completed): the host's own wait wakes when a worker
+ * publishes, then loop_step dispatches the completion. */
+int scr_loop_host_pollfd(void) {
+#if !defined(__wasi__) && !defined(_WIN32)
+  return scr_work_has_in_flight() ? scr_fs_renames_pollfd() : -1;
+#else
+  return -1;
+#endif
+}
+
+void *scr_loop_host_wait_handle(void) {
+#if defined(_WIN32) && !defined(__wasi__)
+  return scr_work_has_in_flight() ? (void *)scr_fs_rename_wake_global.event : NULL;
+#else
+  return NULL;
+#endif
+}
+
 /* Export-return checkpoint: the host's call stack is about to unwind, so
  * the module's pending microtasks run first, exactly when Node's would. */
 void scr_loop_host_export_checkpoint(void) { scr_loop_host_checkpoint(); }
@@ -10400,6 +10466,11 @@ void scr_loop_host_export_checkpoint(void) { scr_loop_host_checkpoint(); }
 extern void scr_context_reset_stop(void); /* scr_context.c */
 
 void scr_loop_host_runtime_shutdown(void) {
+#if !defined(__wasi__)
+  /* Join and reset the worker pool before unwinding fibers: a completion
+   * landing now would otherwise be dropped into a torn-down loop. */
+  scr_fs_renames_shutdown();
+#endif
   scr_loop_context_shutdown();
   /* Reopen a fresh instance on the same thread: the termination sentinel a
    * shutdown installs would otherwise make the next session's first await

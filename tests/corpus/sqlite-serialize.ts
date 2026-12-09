@@ -37,8 +37,9 @@ try {
   const e = error as { message: string; code: string };
   console.log("type:", e.message, e.code);
 }
+const badDbName: any = { dbName: 1 };
 try {
-  copy.deserialize(bytes, { dbName: 1 as any });
+  copy.deserialize(bytes, badDbName);
 } catch (error) {
   const e = error as { message: string; code: string };
   console.log("dbname:", e.message, e.code);

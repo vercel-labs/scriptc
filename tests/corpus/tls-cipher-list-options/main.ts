@@ -83,7 +83,6 @@ const tls12Table: string[] = [
   "DHE-RSA-AES128-GCM-SHA256:@SECLEVEL=0",
   "DHE-RSA-AES128-GCM-SHA256:@SECLEVEL=2",
   "DHE-RSA-AES256-GCM-SHA384",
-  "SUITEB128",
 ];
 for (const ciphers of tls12Table) {
   try {

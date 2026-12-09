@@ -203,6 +203,8 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unit((u) => u.opts.genReceiver === true, "scr_gen_receiver.c"),
   // The kept-source read a record width copy emits (scr_record_source_get.c).
   unit((u) => u.opts.recordSourceGet === true, "scr_record_source_get.c"),
+  // Decimal digit forms for float formatting (scr_float_digits.c).
+  unit((u) => u.opts.floatDigits === true, "scr_float_digits.c"),
   // The join of an array of strings (scr_arr_join_str.c).
   unit((u) => u.opts.arrJoinStr === true, "scr_arr_join_str.c"),
   unit((u) => u.opts.copying, "scr_copying.c"),

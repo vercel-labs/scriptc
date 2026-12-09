@@ -55,4 +55,11 @@ export const numSignatures = defineLibFnSignatures({
    * result; never throws. (Union-armed operands take unionEq's sameValue
    * flag instead — this is the both-f64 fast path.) */
   "num.sameValue": { argTypes: [F64, F64], result: BOOL },
+  /** Decimal digit forms for Go/Python formatting (scr_float_digits.c).
+   * The shortest forms answer the canonical "digits e exp" string; the
+   * fixed/scientific forms round the EXACT binary value half-to-even. */
+  "num.f64ShortestDigits": { argTypes: [F64], result: STRING },
+  "num.f32ShortestDigits": { argTypes: [F64], result: STRING },
+  "num.f64FixedEven": { argTypes: [F64, F64], result: STRING },
+  "num.f64ExpEven": { argTypes: [F64, F64], result: STRING },
 });

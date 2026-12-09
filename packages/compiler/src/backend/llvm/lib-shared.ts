@@ -176,6 +176,11 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "math.max": "scr_math_max",
   "math.random": "scr_math_random",
   "num.parseInt": "scr_parse_int",
+  // Decimal digit forms for Go/Python float formatting (scr_float_digits.c).
+  "num.f64ShortestDigits": "scr_f64_shortest_digits",
+  "num.f32ShortestDigits": "scr_f32_shortest_digits",
+  "num.f64FixedEven": "scr_f64_fixed_even",
+  "num.f64ExpEven": "scr_f64_exp_even",
   "num.parseIntSlice": "scr_parse_int_slice",
   "num.parseFloat": "scr_parse_float",
   "str.localeCompare": "scr_str_locale_compare",

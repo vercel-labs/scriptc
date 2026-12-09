@@ -95,6 +95,9 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   // BigIntStats member reads (`statSync(p, { bigint: true })` members). The
   // bigstats gate is narrower than bigint, which every bigint value turns on.
   ["scr_stats_bigint.c", "bigstats"],
+  // Decimal digit forms for Go/Python float formatting (scr_float_digits.c).
+  // External IR only; a TypeScript program links none of it.
+  ["scr_float_digits.c", "floatDigits"],
   ["scr_regex.c", "regex"],
   // path.win32.relative uses the regex unit's Unicode case mapping.
   ["scr_path_win32_relative.c", "regex"],

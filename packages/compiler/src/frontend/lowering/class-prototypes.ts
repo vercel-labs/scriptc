@@ -130,14 +130,15 @@ export function classPrototypeData(
   )
     return null;
   const inFlightName = `%prototype.data.${info.def.name}`;
-  if (lowerer.prototypeDataInFlight.has(inFlightName)) {
+  const inFlight = (lowerer.prototypeDataInFlight ??= new Set<string>());
+  if (inFlight.has(inFlightName)) {
     // The base recursion reflects this class's descendants, which asks for
     // its prototype data again while the outer call builds it. The outer
     // call registers %g.<name>; use that value rather than a second helper.
     return varRef(`%g.${inFlightName}`, DYN, loc);
   }
   if (info.def.prototypeDataHelper === undefined) {
-    lowerer.prototypeDataInFlight.add(inFlightName);
+    inFlight.add(inFlightName);
     try {
       const base = info.callableBase
         ? varRef(info.callableBase.prototypeId, DYN, loc)
@@ -230,7 +231,7 @@ export function classPrototypeData(
       };
       lowerer.liftedFns.push(helper);
     } finally {
-      lowerer.prototypeDataInFlight.delete(inFlightName);
+      inFlight.delete(inFlightName);
     }
   }
   if (!metadataOnly && !info.prototypeObservedMethodsReady) {

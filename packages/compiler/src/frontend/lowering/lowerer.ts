@@ -8630,6 +8630,7 @@ export class Lowerer {
   ) {
     // The mode's options, sorted by name; the values derived from them follow.
     this.alreadyFlushed = mode.alreadyFlushed ?? new Set();
+    this.prototypeDataInFlight = new Set();
     // Lenient forms are IR types of the other pass's shape tables: only the
     // whole-slot dynamic carries over as is.
     if (mode.degradedTypes)
@@ -9260,7 +9261,7 @@ export class Lowerer {
   /** Prototype-data helpers being built, by helper name. A class's base
    * recursion reflects the class's descendants back to it, so the body can
    * ask for the same helper before it is pushed. */
-  readonly prototypeDataInFlight = new Set<string>();
+  prototypeDataInFlight = new Set<string>();
 
   /** The member reads whose value already admits the undefined arm the
    * checker's narrowed type lacks (fieldGetExpr's own-field bag read):

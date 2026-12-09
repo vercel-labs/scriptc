@@ -2332,8 +2332,9 @@ bool scr_dyn_has_key(const ScrDyn *v, const ScrStr *key);
 /* The `in` operator: scr_dyn_has_key plus members inherited from builtin
  * prototypes and compiled class prototypes. */
 bool scr_dyn_in(const ScrDyn *v, const ScrStr *key);
-/* Bare `typeof v` on a dyn value: the dyn kind's JS answer (+1 string;
- * null answers "object"). Never throws. */
+/* Bare `typeof v` on a dyn value: the dyn kind's JS answer, an immortal static
+ * that the caller releases like any string it owns; null answers "object".
+ * Never throws. */
 ScrStr *scr_dyn_typeof(const ScrDyn *d);
 /* Object.prototype.toString.call over the native checked-dynamic tree; +1. */
 ScrStr *scr_dyn_object_tag(const ScrDyn *d);

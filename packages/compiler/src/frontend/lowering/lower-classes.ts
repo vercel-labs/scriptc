@@ -7002,7 +7002,7 @@ function lowerStaticFieldInitsInner(lowerer: Lowerer, info: ClassInfo): IrStmt[]
       loc: locOf(info.decl),
     });
   }
-  if (info.runtimeStatics && !info.localClass && info.decl) {
+  if (hasRuntimeStatics(info) && !info.localClass && info.decl) {
     out.push({
       kind: "exprStmt",
       expr: initializeRuntimeStatics(lowerer, info, classValueRef(lowerer, info, info.decl)),
@@ -8854,6 +8854,19 @@ export function lowerClassStaticRead(
 ): IrExpr | null {
   const loc = locOf(site);
   checkRefusedStaticUse(lowerer, info, name, site);
+  // Inside a static `[Symbol.hasInstance]` hook `this` is the constructor
+  // the test was called with (the runtime binds the callee as `this`), a
+  // dynamic class value: a subclass that inherits the hook reads its own
+  // statics (`this.tag`), never the declaring class's folded storage.
+  if (receiver.kind === ts.SyntaxKind.ThisKeyword && lowerer.inStaticHasInstanceHook) {
+    return {
+      kind: "dynKeyGet",
+      value: { kind: "libCall", fn: "dyn.this", args: [], type: DYN, loc },
+      key: { kind: "strLit", value: name, type: STRING, loc },
+      type: DYN,
+      loc,
+    };
+  }
   const found = findStaticOn(lowerer, info, name);
   // A Date static read as a value through a class declared `extends Date`:
   // the statics lower only as calls.
@@ -12844,6 +12857,9 @@ function lowerStaticMethodAttempt(
   const fnCtx = newFnCtx(false, null, null, bodyReturn);
   fnCtx.isAsync = isAsync;
   if (genCh !== null) fnCtx.generator = genCh;
+  const isHasInstanceHook = staticHasInstanceHookMember(lowerer, entry.member);
+  const previousHook = lowerer.inStaticHasInstanceHook;
+  lowerer.inStaticHasInstanceHook = isHasInstanceHook;
   lowerer.fnStack.push(fnCtx);
   try {
     rejectStaticThis(
@@ -12882,8 +12898,31 @@ function lowerStaticMethodAttempt(
     noteFunctionSourceNode(lowerer, fn, entry.member);
     return fn;
   } finally {
+    lowerer.inStaticHasInstanceHook = previousHook;
     lowerer.fnStack.pop();
   }
+}
+
+/** Whether `member` is a static `[Symbol.hasInstance]` hook: the one static
+ * member whose `this` the runtime binds to the tested constructor, so its
+ * body reads the receiver class's statics dynamically. */
+function staticHasInstanceHookMember(
+  lowerer: Lowerer,
+  member: { readonly name?: ts.PropertyName },
+): boolean {
+  const name = member.name;
+  if (name === undefined || !ts.isComputedPropertyName(name)) return false;
+  let key: ts.Expression = name.expression;
+  while (ts.isParenthesizedExpression(key)) key = key.expression;
+  const memberName =
+    ts.isPropertyAccessExpression(key) && !key.questionDotToken
+      ? key.name
+      : ts.isElementAccessExpression(key) && ts.isStringLiteralLike(key.argumentExpression)
+        ? key.argumentExpression
+        : null;
+  if (memberName === null || memberName.text !== "hasInstance") return false;
+  const root = ts.isPropertyAccessExpression(key) ? key.expression : key.expression;
+  return ts.isIdentifier(root) && lowerer.isStdlibGlobal(root, "Symbol");
 }
 
 /** A synthesized throwing setter: a getter-only override shadows the

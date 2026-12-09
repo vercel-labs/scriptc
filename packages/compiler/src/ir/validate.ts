@@ -3666,8 +3666,21 @@ function validateFunction(
         if (e.type.kind !== "dyn") err(`dynInvoke must be dyn-typed, got ${e.type.kind}`, e.loc);
         for (const a of e.args) {
           checkExpr(a);
-          if (a.type.kind !== "dyn" && a.type.kind !== "jsval")
+          if (a.type.kind !== "dyn" && !(a.type.kind === "jsval" && e.spreads === undefined))
             err(`dynInvoke argument of kind ${a.type.kind} (must be dyn)`, e.loc);
+        }
+        // The runtime-arity form mirrors dynCall's: spread entries point
+        // into args (their dyn arrays flatten at the call), increasing.
+        if (e.spreads !== undefined) {
+          if (e.spreads.length === 0)
+            err("dynInvoke spreads must be non-empty when present", e.loc);
+          let prev = -1;
+          for (const s of e.spreads) {
+            if (!Number.isInteger(s.arg) || s.arg < 0 || s.arg >= e.args.length)
+              err(`dynInvoke spread index ${s.arg} out of range`, e.loc);
+            if (s.arg <= prev) err("dynInvoke spread indices must be strictly increasing", e.loc);
+            prev = s.arg;
+          }
         }
         break;
       }

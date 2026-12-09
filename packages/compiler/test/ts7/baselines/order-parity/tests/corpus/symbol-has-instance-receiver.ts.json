@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/symbol-has-instance-receiver.ts"
+ ],
+ "diags": []
+}

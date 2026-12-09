@@ -53,6 +53,7 @@ import {
   fenceSymbolFieldCopy,
   symbolFieldDisplayName,
 } from "../symbol-fields.js";
+import { cycleBindingStorageRead } from "../cycle-initialization.js";
 import { planUnionRetag } from "../union-retag.js";
 import { literalValues } from "../../literal-values.js";
 import { jsHoldsDynObject, runtimeOptionalStorageOperand } from "../lower-exprs.js";
@@ -493,7 +494,17 @@ export function lowerDynObjectLiteral(
     if (ts.isComputedPropertyName(name)) {
       const folded = literalComputedKey(lowerer, name);
       if (folded !== null) {
-        key = { kind: "strLit", value: folded, type: STRING, loc: locOf(name) };
+        const literal: IrExpr = { kind: "strLit", value: folded, type: STRING, loc: locOf(name) };
+        const read = cycleBindingStorageRead(lowerer, name.expression, locOf(name));
+        key = read
+          ? {
+              kind: "seqExpr",
+              stmts: [{ kind: "exprStmt", expr: read, loc: locOf(name) }],
+              result: literal,
+              type: STRING,
+              loc: locOf(name),
+            }
+          : literal;
       } else {
         let k = lowerer.lowerExpr(name.expression);
         if (k.type.kind === "union" && lowerer.dynConvertible(k.type))
@@ -2055,6 +2066,9 @@ export function lowerObjectLiteral(
   };
 
   const fields: { name: string; value: IrExpr; overflow?: true }[] = [];
+  // Folded computed keys that name a cycle binding still READ the binding
+  // (Node evaluates the key), so the initialization check runs at the key.
+  const cycleKeyReads: IrExpr[] = [];
   const spreadStmts: IrStmt[] = [];
   const hasSpread = expr.properties.nodes.some(ts.isSpreadAssignment);
   const captured = new Set<IrExpr>();
@@ -2855,6 +2869,10 @@ export function lowerObjectLiteral(
       fields.push({ name: slotName, value: closure });
       continue;
     }
+    if (prop.name && ts.isComputedPropertyName(prop.name)) {
+      const read = cycleBindingStorageRead(lowerer, prop.name.expression, locOf(prop.name));
+      if (read !== null) cycleKeyReads.push(read);
+    }
     const name = propNameText(lowerer, prop.name!); // key-form-checked above
     let fieldType = fieldTypes.get(name);
     // An undeclared name against an index-signature shape is an OVERFLOW
@@ -3062,9 +3080,13 @@ export function lowerObjectLiteral(
     recordMayKeepSource(lowerer, type)
   )
     lowerer.keyOrder.width(result, widthSegments, widthDrops || widthDynSource);
-  return spreadStmts.length === 0
-    ? result
-    : { kind: "seqExpr", stmts: spreadStmts, result, type, loc };
+  const leading: IrStmt[] = cycleKeyReads.map((read) => ({
+    kind: "exprStmt",
+    expr: read,
+    loc: read.loc,
+  }));
+  const stmts = [...leading, ...spreadStmts];
+  return stmts.length === 0 ? result : { kind: "seqExpr", stmts, result, type, loc };
 }
 
 /** A spread source whose stored union holds several record arms while the

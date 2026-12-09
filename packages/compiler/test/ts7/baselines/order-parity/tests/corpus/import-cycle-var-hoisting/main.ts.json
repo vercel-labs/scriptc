@@ -1,0 +1,8 @@
+{
+ "order": [
+  "<repo>/tests/corpus/import-cycle-var-hoisting/b.ts",
+  "<repo>/tests/corpus/import-cycle-var-hoisting/a.ts",
+  "<repo>/tests/corpus/import-cycle-var-hoisting/main.ts"
+ ],
+ "diags": []
+}

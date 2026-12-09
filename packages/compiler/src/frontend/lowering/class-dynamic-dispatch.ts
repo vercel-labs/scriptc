@@ -10381,10 +10381,65 @@ export class ClassDynamicDispatch {
       }
     } else return fence();
     const incoming = dispatch.source.args.map((_, i) => varRef(`p.${i + 1}`, DYN, loc));
+    // A spread call passes one packed array at its spread positions; the
+    // concrete instance's rest parameter must receive the flattened
+    // elements, not the pack itself. Positions before the rest map
+    // one-to-one only without an earlier spread.
+    const spreadAt = new Map((dispatch.source.spreads ?? []).map((s) => [s.arg, s.what]));
     const args: IrExpr[] = [];
     let index = 0;
     for (const param of params) {
       if ((param.mode === "dynRest" || param.mode === "arguments") && param.type.kind === "dyn") {
+        if (param.mode === "dynRest" && spreadAt.size > 0) {
+          if ([...spreadAt.keys()].some((at) => at < index)) return fence();
+          const pack = {
+            id: `%restPack.${dispatch.fn.locals.length}`,
+            name: "%restPack",
+            type: DYN,
+            mutable: true,
+          };
+          dispatch.fn.locals.push(pack);
+          const ref = (): IrExpr => varRef(pack.id, DYN, loc);
+          const stmts: IrStmt[] = [
+            {
+              kind: "varDecl",
+              localId: pack.id,
+              init: { kind: "dynArrLit", elems: [], type: DYN, loc },
+              loc,
+            },
+          ];
+          for (let i = index; i < incoming.length; i++) {
+            const what = spreadAt.get(i);
+            stmts.push({
+              kind: "exprStmt",
+              expr:
+                what === undefined
+                  ? {
+                      kind: "libCall",
+                      fn: "dyn.packPush",
+                      args: [ref(), incoming[i]!],
+                      type: VOID,
+                      loc,
+                    }
+                  : {
+                      kind: "libCall",
+                      fn: "dyn.packPushSpread",
+                      args: [
+                        ref(),
+                        incoming[i]!,
+                        { kind: "strLit", value: what, type: STRING, loc },
+                      ],
+                      type: VOID,
+                      loc,
+                    },
+              loc,
+            });
+          }
+          args.push({ kind: "seqExpr", stmts, result: ref(), type: DYN, loc });
+          index = incoming.length;
+          continue;
+        }
+        if (param.mode === "arguments" && spreadAt.size > 0) return fence();
         args.push({
           kind: "dynArrLit",
           elems: param.mode === "arguments" ? incoming : incoming.slice(index),

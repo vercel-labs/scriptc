@@ -73,6 +73,7 @@ import {
   withCycleInitFlags,
 } from "./cycle-initialization.js";
 import { markRequireEarlyBindings } from "./require-initialization.js";
+import { hasRuntimeStatics } from "./class-runtime-statics.js";
 import {
   cjsConditionalAliasOf,
   cjsConditionalWholeExportTargetsOf,
@@ -5360,7 +5361,7 @@ export function lowerFileInit(
       (c.decl != null && lowerer.heritageClassChecks.has(c.decl)) ||
       c.callableBase !== undefined ||
       c.def.baseValueGlobal !== undefined ||
-      c.runtimeStatics !== undefined ||
+      hasRuntimeStatics(c) ||
       c.staticFields.length > 0 ||
       (c.staticBlocks?.length ?? 0) > 0 ||
       c.classDecorators !== undefined ||

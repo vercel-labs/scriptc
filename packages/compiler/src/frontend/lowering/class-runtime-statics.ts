@@ -31,6 +31,40 @@ export function runtimeStaticDefines(lowerer: Lowerer, info: ClassInfo, name: st
   return false;
 }
 
+/** Whether a runtime-static member is the class's `[Symbol.hasInstance]`
+ * hook, whose body the runtime calls with the tested constructor as `this`. */
+function isStaticHasInstanceHook(
+  lowerer: Lowerer,
+  member: { readonly name?: ts.PropertyName },
+): boolean {
+  const name = member.name;
+  if (name === undefined || !ts.isComputedPropertyName(name)) return false;
+  let key: ts.Expression = name.expression;
+  while (ts.isParenthesizedExpression(key)) key = key.expression;
+  const memberName =
+    ts.isPropertyAccessExpression(key) && !key.questionDotToken
+      ? key.name
+      : ts.isElementAccessExpression(key) && ts.isStringLiteralLike(key.argumentExpression)
+        ? key.argumentExpression
+        : null;
+  if (memberName === null || memberName.text !== "hasInstance") return false;
+  const root = key.expression;
+  return ts.isIdentifier(root) && lowerer.isStdlibGlobal(root, "Symbol");
+}
+
+/** A runtime static method's value: a hook body is lowered with its `this`
+ * marked as the dynamic receiver class, so `this.member` reads the tested
+ * constructor's statics rather than the declaring class's folded storage. */
+function lowerRuntimeStaticMethodValue(lowerer: Lowerer, member: ts.MethodDeclaration): IrExpr {
+  const previous = lowerer.inStaticHasInstanceHook;
+  if (isStaticHasInstanceHook(lowerer, member)) lowerer.inStaticHasInstanceHook = true;
+  try {
+    return lowerer.coerceToExpected(lowerer.lowerLambda(member), DYN);
+  } finally {
+    lowerer.inStaticHasInstanceHook = previous;
+  }
+}
+
 /** Constructor descriptors preserve inherited getter receivers and static
  * initialization order. Factory evaluations additionally own independent
  * fields and closures when the same factory is called repeatedly.
@@ -46,7 +80,13 @@ export function initializeRuntimeStatics(
   value: IrExpr,
   binding?: IrLocal,
 ): IrExpr {
-  if (!info.runtimeStatics && !info.runtimePrototypeMembers) {
+  // A class whose BASE keeps its statics in the property table still needs
+  // that table linked to the base's: static inheritance (`Sub.tag`, an
+  // inherited `[Symbol.hasInstance]`, a reflective materialization of the
+  // class value) reads the chain, and a subclass with no statics of its own
+  // would otherwise get an unlinked table when its value first crosses into
+  // the checked-dynamic tier.
+  if (!hasRuntimeStatics(info) && !info.runtimePrototypeMembers) {
     if (!binding) return value;
     return {
       kind: "seqExpr",
@@ -183,7 +223,7 @@ export function initializeRuntimeStatics(
         fields.push({
           key: "value",
           value: ts.isMethodDeclaration(member)
-            ? lowerer.coerceToExpected(lowerer.lowerLambda(member), DYN)
+            ? lowerRuntimeStaticMethodValue(lowerer, member)
             : member.initializer
               ? lowerer.lowerExprExpecting(member.initializer, DYN)
               : dynUndefinedExpr(memberLoc),

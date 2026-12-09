@@ -2246,6 +2246,17 @@ export class ClassDynamicDispatch {
    * creation tracking decision. */
   private deletedNames: Set<string> | null | undefined;
   private readonly boxed = new Set<string>();
+  /** The classes an open runtime consumer can observe as instances, with
+   * their descendants: only these need checked-view accessor tables. */
+  private readonly viewReadClasses = new Set<string>();
+  /** Some open consumer argument's static type cannot name the class it
+   * holds, so every boxed class keeps its accessor table. */
+  private viewReadAll = false;
+  /** The type keys the view-read demand walk already visited. */
+  private readonly viewReadTypesSeen = new Set<string>();
+  /** Reverse subclass links for the view-read closure, built once. */
+  private viewReadChildren: Map<string, string[]> | null = null;
+  private readonly viewReadDescendants = new Map<string, string[]>();
   /** The element types (typeKey) of the arrays the program makes dynamic
    * values. An instance of a class declared `extends Array` is such an
    * array, so the classes over these elements answer dynamic member access
@@ -3519,6 +3530,8 @@ export class ClassDynamicDispatch {
     const boxedConstructorsBefore = this.boxedConstructors.size;
     for (const fn of functions) {
       const found = this.sites.of(fn);
+      for (const type of found.viewReadArgs) this.noteViewReadDemand(lowerer, type);
+      if (found.viewReadOpen) this.viewReadAll = true;
       // A class starts tracking its own fields during this pass.
       for (const { type, fieldClass } of found.boxing)
         if (fieldClass === undefined || lowerer.classes.get(fieldClass)?.def.tracksOwnFields)
@@ -3637,6 +3650,10 @@ export class ClassDynamicDispatch {
       }
       for (const current of tagged(info)) {
         if (current.def.viewAccessors !== undefined) continue;
+        // Emit accessors only when an open consumer can materialize this
+        // class: with no materializer (or none that can hold the class) no
+        // view reads them, and the getters would only cost code size.
+        if (!this.viewAccessorsNeeded(current.def.name)) continue;
         const entries: NonNullable<IrClassDef["viewAccessors"]> = [];
         for (const { member, ret } of viewAccessorsOf(lowerer, current)) {
           const fn = viewAccessorHelper(lowerer, current, member, ret, functions[0]!.loc);
@@ -8846,6 +8863,90 @@ export class ClassDynamicDispatch {
       }
     };
     return holdsInstance(value.type);
+  }
+
+  /** Records the classes an open consumer's arguments can carry. A class is
+   * needed when an argument's static type can hold an instance of it (or of
+   * one of its subclasses, which share the view), directly or inside a
+   * record, array, union, or own field: an open consumer inspects nested
+   * values too. A dynamic or untyped argument keeps every table. */
+  private noteViewReadDemand(lowerer: Lowerer, type: IrType): void {
+    if (this.viewReadAll) return;
+    const key = typeKey(type);
+    if (this.viewReadTypesSeen.has(key)) return;
+    this.viewReadTypesSeen.add(key);
+    switch (type.kind) {
+      case "dyn":
+      case "jsval":
+        this.viewReadAll = true;
+        return;
+      case "object": {
+        this.addViewReadClass(lowerer, type.className);
+        const info = lowerer.classes.get(type.className);
+        if (info !== undefined) this.noteViewReadFields(lowerer, info);
+        for (const name of this.viewReadDescendantNames(lowerer, type.className)) {
+          const sub = lowerer.classes.get(name);
+          if (sub !== undefined) this.noteViewReadFields(lowerer, sub);
+        }
+        return;
+      }
+      case "array":
+        this.noteViewReadDemand(lowerer, type.elem);
+        return;
+      case "record": {
+        const shape = lowerer.shapes.get(type.shapeId);
+        for (const field of shape?.fields ?? []) this.noteViewReadDemand(lowerer, field.type);
+        if (shape?.indexValue) this.noteViewReadDemand(lowerer, shape.indexValue);
+        return;
+      }
+      case "union":
+        for (const arm of lowerer.unions.get(type.unionId)?.arms ?? [])
+          this.noteViewReadDemand(lowerer, arm);
+        return;
+      case "promise":
+        this.noteViewReadDemand(lowerer, type.inner);
+        return;
+      default:
+        return;
+    }
+  }
+
+  /** A class and every subclass share one view: the table is emitted per
+   * class in `tagged(info)`, so a materializer typed with the base needs the
+   * base's and each descendant's table. */
+  private addViewReadClass(lowerer: Lowerer, className: string): void {
+    this.viewReadClasses.add(className);
+    for (const name of this.viewReadDescendantNames(lowerer, className))
+      this.viewReadClasses.add(name);
+  }
+
+  private viewReadDescendantNames(lowerer: Lowerer, className: string): readonly string[] {
+    const cached = this.viewReadDescendants.get(className);
+    if (cached !== undefined) return cached;
+    if (this.viewReadChildren === null) {
+      this.viewReadChildren = new Map();
+      for (const other of lowerer.classes.values()) {
+        for (const parent of superclassNames(other)) {
+          let list = this.viewReadChildren.get(parent);
+          if (list === undefined) this.viewReadChildren.set(parent, (list = []));
+          list.push(other.def.name);
+        }
+      }
+    }
+    const names = descendantClasses(this.viewReadChildren, className);
+    this.viewReadDescendants.set(className, names);
+    return names;
+  }
+
+  /** An instance's own and inherited field values are inside the view an
+   * open consumer inspects, so a class held there needs its table too. */
+  private noteViewReadFields(lowerer: Lowerer, info: ClassInfo): void {
+    for (const type of info.fields.values()) this.noteViewReadDemand(lowerer, type);
+  }
+
+  /** Whether a boxed class needs a checked-view accessor table. */
+  private viewAccessorsNeeded(className: string): boolean {
+    return this.viewReadAll || this.viewReadClasses.has(className);
   }
 
   /** propertyReceivers results by mode, with the class graph they were

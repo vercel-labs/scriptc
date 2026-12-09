@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/view-accessors-materialized.ts"
+ ],
+ "diags": []
+}

@@ -3,6 +3,7 @@ import {
   isClassOwnEnumerableFieldName,
   isDynTypedRefType,
   typeKey,
+  type IrExpr,
   type IrFunction,
   type IrStmt,
   type IrType,
@@ -11,6 +12,7 @@ import type { IrLibFn } from "../../ir/builtin-signatures.js";
 import { everyStmtList } from "../../ir/traverse.js";
 import { toPrimitiveHint } from "./class-dynamic-dispatch.js";
 import { GENERATOR_STEP_METHODS, HELPER_METHODS } from "./generator-dynamic-dispatch.js";
+import { readsAccessorView } from "./dynamic-member-reachability.js";
 
 /** Runtime entry points that step a checked-dynamic iterable's iterator:
  * destructuring rest, the collection constructors' and Object.fromEntries'
@@ -79,7 +81,19 @@ export interface FunctionSites {
   thrown: string[];
   /** `caughtToDyn` conversions. */
   caughtValues: boolean;
+  /** Argument types of runtime consumers that may read a named property off
+   * a materialized class view, once per type key. A class reached this way
+   * needs its `viewAccessors`. */
+  viewReadArgs: IrType[];
+  /** A consumer argument whose static type cannot say which class it may
+   * hold (a dynamic or untyped JavaScript value). */
+  viewReadOpen: boolean;
 }
+
+/** Intrinsics that inspect or copy their arguments: they may read a named
+ * property off a materialized class view. `console.*` formats values,
+ * `threads.publish` and the `par.*` family hand values to another thread. */
+const VIEW_READ_INTRINSIC = /^(?:console|threads|par)\./;
 
 /** The `libCall`s the class dispatch rewrite can change. */
 const DISPATCH_LIB_CALLS = new Set<IrLibFn>([
@@ -169,8 +183,50 @@ function scanSites(statements: IrStmt[]): FunctionSites {
     basePrototypes: false,
     thrown: [],
     caughtValues: false,
+    viewReadArgs: [],
+    viewReadOpen: false,
   };
   const valueKeys = new Set<string>();
+  const viewReadKeys = new Set<string>();
+  /** The static type an open consumer sees through the `dynFrom` boundary it
+   * necessarily crosses: a class instance handed to a builtin is wrapped in
+   * `dynFrom`, whose DYNAMIC type says nothing about the class inside it. */
+  const staticTypeOf = (expr: IrExpr): IrType => {
+    let value = expr;
+    for (let steps = 0; steps < 8; steps++) {
+      if (value.kind === "dynFrom") value = value.value;
+      else if (value.kind === "seqExpr") value = value.result;
+      else break;
+    }
+    return value.type;
+  };
+  const noteViewReadArg = (expr: IrExpr): void => {
+    const type = staticTypeOf(expr);
+    if (type.kind === "dyn" || type.kind === "jsval") {
+      sites.viewReadOpen = true;
+      return;
+    }
+    const key = typeKey(type);
+    if (viewReadKeys.has(key)) return;
+    viewReadKeys.add(key);
+    sites.viewReadArgs.push(type);
+  };
+  /** The arguments an open consumer may read named properties off. A
+   * `JSON.stringify` without a replacer copies own enumerable fields only,
+   * so it never runs an accessor, even though the generic stringify entry
+   * point takes a dynamic value. */
+  const openConsumerArgs = (expr: IrExpr): readonly IrExpr[] | null => {
+    if (expr.kind === "intrinsic") return VIEW_READ_INTRINSIC.test(expr.name) ? expr.args : null;
+    if (expr.kind !== "libCall") return null;
+    if (
+      expr.fn === "json.stringifyReplacer" &&
+      expr.args[1]?.kind === "dynFrom" &&
+      expr.args[1].value.kind === "unitLit" &&
+      expr.args[1].value.unit === "undefined"
+    )
+      return null;
+    return readsAccessorView(expr.fn) ? expr.args : null;
+  };
   const boxingKeys = new Set<string>();
   const thrown = new Set<string>();
   const box = (type: IrType, fieldClass?: string): void => {
@@ -195,6 +251,7 @@ function scanSites(statements: IrStmt[]): FunctionSites {
       return true;
     },
     expr: (expr) => {
+      for (const arg of openConsumerArgs(expr) ?? []) noteViewReadArg(arg);
       if (
         expr.kind === "jsonStringify" ||
         (expr.kind === "libCall" &&
@@ -300,6 +357,8 @@ function sameSites(left: FunctionSites, right: FunctionSites): boolean {
     left.generatorSteps === right.generatorSteps &&
     left.runtimeSteps === right.runtimeSteps &&
     left.basePrototypes === right.basePrototypes &&
-    left.caughtValues === right.caughtValues
+    left.caughtValues === right.caughtValues &&
+    left.viewReadOpen === right.viewReadOpen &&
+    sameList(left.viewReadArgs, right.viewReadArgs, (a, b) => a === b)
   );
 }

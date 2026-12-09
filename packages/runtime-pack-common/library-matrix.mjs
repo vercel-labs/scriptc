@@ -59,6 +59,12 @@ export function withLibraryRuntimeFlavors(matrix) {
     // value calls scr_dyn_class_test_prototype, so the library flavors carry
     // the same optional unit the executable flavors compile.
     "scr_dyn_class_test.c",
+    // Native util parsing and comparison: a library whose program calls
+    // util.isDeepStrictEqual names scr_util_is_deep_strict_equal from
+    // scr_util_compare.c (with the parseArgs unit scr_util.c), so the library
+    // flavors carry the units the executable flavors compile.
+    "scr_util.c",
+    "scr_util_compare.c",
   ]);
   const libraryUnits = [
     ...matrix.runtime_units.filter(

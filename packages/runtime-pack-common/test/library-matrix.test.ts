@@ -102,6 +102,22 @@ test("library flavors keep the typed join of an array of strings", () => {
   }
 });
 
+test("library flavors keep the util comparison unit", () => {
+  // A library whose program calls util.isDeepStrictEqual names
+  // scr_util_is_deep_strict_equal from scr_util_compare.c (with the parseArgs
+  // unit scr_util.c). Both must ride the library flavors or the embedder's
+  // link fails on the symbol.
+  for (const optimization of ["release", "dev"]) {
+    for (const mode of ["library", "library-thread"]) {
+      const units = matrix.flavors[`${mode}-${optimization}`].runtime_units;
+      expect(units.find((entry) => entry.source === "scr_util.c")?.predicate).toBe("parseArgs");
+      expect(units.find((entry) => entry.source === "scr_util_compare.c")?.predicate).toEqual({
+        all: ["parseArgs", "symbol"],
+      });
+    }
+  }
+});
+
 test("the young-in nursery collector is an executable-only variant of scr_cycle.c", () => {
   const ids = (units: { source: string; variants: { id: string }[] }[]) =>
     units.find((unit) => unit.source === "scr_cycle.c")!.variants.map((variant) => variant.id);

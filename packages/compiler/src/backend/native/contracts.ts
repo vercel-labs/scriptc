@@ -649,6 +649,10 @@ export interface LibArchiveOptions {
   /** See CcOptions.classTestPrototype: an instanceof on an untyped value
    * reads its prototype, and the archive carries scr_dyn_class_test.c. */
   classTestPrototype?: boolean;
+  /** See CcOptions.parseArgs: the program uses native util parsing,
+   * comparison, or styling, and the archive carries scr_util.c and — with
+   * the symbol unit — scr_util_compare.c. */
+  parseArgs?: boolean;
 }
 
 export interface NativeArtifactDependency {

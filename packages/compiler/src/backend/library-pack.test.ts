@@ -47,6 +47,7 @@ describe("library archive runtime gates", () => {
       "mutableBuffers",
       "declAdopt",
       "classTestPrototype",
+      "parseArgs",
     ] as const;
     for (const gate of gates) {
       expect(libraryArchiveFeatures({ ...base, [gate]: true }), gate).toEqual({

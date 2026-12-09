@@ -105,6 +105,10 @@ export interface EarlyLibraryNativeFeatures {
   /** An instanceof on an untyped value reads the class's prototype
    * (scr_dyn_class_test.c). Absent (false) otherwise. */
   classTestPrototype?: boolean;
+  /** The program uses native util parsing or comparison: the archive
+   * carries scr_util.c and, with the symbol unit, scr_util_compare.c.
+   * Absent (false) otherwise. */
+  parseArgs?: boolean;
   /** assert.ifError's inspection table: the SCR_ASSERT_INSPECT_OPS build of
    * scr_inspect.c, installed by scr_inspect_install() from the initializer. */
   assertIfErrorDyn?: boolean;

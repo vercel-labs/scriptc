@@ -1,12 +1,12 @@
 /* respondWithFile's runtime-owned descriptor is opened close-on-exec and
- * non-blocking, and a source that is not a regular file is refused instead of
- * stalling the loop. The close-on-exec check spawns a child from the statCheck
- * callback while the descriptor is open and scans the child's own descriptor
- * table: a descriptor without FD_CLOEXEC is inherited and names the payload
- * path. The FIFO check waits on a stream 'error' with no writer in sight,
- * which only answers if the open did not park the event-loop thread. Needs a
- * native toolchain; the descriptor-table check is Linux-only, and both are
- * skipped on Windows, where mkfifo does not exist. */
+ * non-blocking, and a directory is refused instead of streamed. The
+ * close-on-exec check spawns a child from the statCheck callback while the
+ * descriptor is open and scans the child's own descriptor table: a descriptor
+ * without FD_CLOEXEC is inherited and names the payload path. The FIFO check
+ * runs the loop with no writer in sight before one connects, which only
+ * turns if the open did not park the event-loop thread. Needs a native
+ * toolchain; the descriptor-table check is Linux-only, and both are skipped
+ * on Windows, where mkfifo does not exist. */
 import { execFile } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -67,18 +67,17 @@ describe.skipIf(process.platform === "win32")("respondWithFile file sources", ()
     120_000,
   );
 
-  test("a FIFO is refused without parking the event loop", async () => {
+  test("a FIFO does not park the event loop before its writer", async () => {
     const fifo = join(dir, "pipe");
     await execFileAsync("mkfifo", [fifo]);
+    const expected = await run(process.execPath, [
+      "--disable-warning=MODULE_TYPELESS_PACKAGE_JSON",
+      fifoEntry,
+      fifo,
+    ]);
     const actual = await run(fifoBinary, [fifo]);
-    expect(actual).toBe(
-      [
-        "stream error ERR_HTTP2_SEND_FILE",
-        "next turn",
-        "request error ERR_HTTP2_STREAM_ERROR",
-        "request close 2",
-        "",
-      ].join("\n"),
-    );
+    expect(actual).toBe(expected);
+    expect(actual).toContain("next turn\n");
+    expect(actual).toContain('body "hello\\n"\n');
   }, 120_000);
 });

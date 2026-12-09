@@ -1920,14 +1920,10 @@ ScrDyn *scr_crypto_x509_legacy_object(ScrBytes *der) {
   return obj;
 }
 
-/* The handle-properties unit's hooks (scr_dyn.h): only the JavaScript
- * object model build of scr_json.c defines the slot, so only that build of
- * this unit refers to it, beside the build that defines it. Mach-O does not
- * resolve a weak TLS reference without a definition (ELF does), which is
- * why the reference is compiled out rather than resolved weakly. */
-#ifdef SCR_JS_OBJECT_MODEL
-extern SCR_TL const ScrDynHandlePropsHooks *scr_dyn_handle_props_hooks;
-#endif
+/* The handle-properties unit's hooks (scr_dyn.h): a program that links this
+ * unit without that one resolves the reference weakly to NULL and reports
+ * the release to no one, as the fetch unit does (scr_fetch.c). */
+extern SCR_TL const ScrDynHandlePropsHooks *scr_dyn_handle_props_hooks __attribute__((weak));
 
 /* The pki unit's certificate-key calls (scr_pki.c): a program that carries a
  * certificate statically does not link it, so the dynamic handle's members
@@ -1965,12 +1961,11 @@ static void scr_x509_dyn_trace(void *ptr, ScrTraceVisit visit, void *ctx) {
 
 static void scr_x509_dyn_gcfree(void *ptr) {
   ScrX509Dyn *h = ptr;
-#ifdef SCR_JS_OBJECT_MODEL
   /* The handle-property unit's slot for this handle goes with it (the table
    * is ours), as the fetch classes report. */
-  if (scr_dyn_handle_props_hooks != NULL && scr_dyn_handle_props_hooks->released)
+  if (&scr_dyn_handle_props_hooks != NULL && scr_dyn_handle_props_hooks != NULL &&
+      scr_dyn_handle_props_hooks->released)
     scr_dyn_handle_props_hooks->released(h);
-#endif
   if (h->der) scr_bytes_release(h->der);
   h->der = NULL;
   scr_cyc_free(h);

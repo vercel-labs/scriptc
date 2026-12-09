@@ -68,6 +68,14 @@ export const processSignatures = defineLibFnSignatures({
    * two differ only in dispatch order). Never `once` — that is
    * prependOnceListener, which has no lowering. */
   "process.prependSignal": { argTypes: [STRING, DYN], result: VOID },
+  /** The event-listener introspection members: a fresh checked-dynamic
+   * Function[] (once registrations answer their original listener), the
+   * matching count, and removal with a name or, in the All form, for every
+   * event. Unknown names answer [] / 0 and remove nothing. */
+  "process.listeners": { argTypes: [STRING], result: DYN },
+  "process.listenerCount": { argTypes: [STRING], result: F64 },
+  "process.removeAllListeners": { argTypes: [STRING], result: VOID },
+  "process.removeAllListenersAll": { argTypes: [], result: VOID },
   /** The process 'exit' event — process.on/once/off("exit"). args: [cb,
    * once bool] / [cb]. Listeners run SYNCHRONOUSLY at termination
    * (normal exit, process.exit(), the uncaught/unhandled exit-1 paths)

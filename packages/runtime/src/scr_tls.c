@@ -943,6 +943,12 @@ typedef struct ScrTlsCli {
    * order (mbedtls_ssl_conf_alpn_protocols keeps the pointer); NULL when
    * none are offered. */
   char **alpn;
+  /* tls.connect's ciphers option as mbedTLS ciphersuite ids, 0-terminated
+   * (owned; the config keeps the pointer): NULL keeps the engine defaults. */
+  int *ciphers;
+  /* The certificate verification profile an @SECLEVEL request installs on
+   * the config (the config keeps the pointer). */
+  mbedtls_x509_crt_profile cert_profile;
   /* No TLS version is in the configured range: the handshake fails as
    * soon as it starts (Node's ERR_SSL_NO_PROTOCOLS_AVAILABLE). */
   bool no_protocols;
@@ -1049,6 +1055,924 @@ static bool scr_tls_is_ip(const char *h) {
   return inet_pton(AF_INET, h, &a4) == 1 || inet_pton(AF_INET6, h, &a6) == 1;
 }
 
+/* The suites a cipher string can name: the IANA TLS 1.3 names, OpenSSL's
+ * TLS 1.2 GCM and CBC spellings, and mbedTLS's own names through the
+ * engine's lookup. */
+static const struct {
+  const char *name;
+  int id;
+} SCR_TLS_CIPHER_NAMES[] = {
+  {"TLS_AES_128_GCM_SHA256", MBEDTLS_TLS1_3_AES_128_GCM_SHA256},
+  {"TLS_AES_256_GCM_SHA384", MBEDTLS_TLS1_3_AES_256_GCM_SHA384},
+  {"TLS_CHACHA20_POLY1305_SHA256", MBEDTLS_TLS1_3_CHACHA20_POLY1305_SHA256},
+  {"TLS_AES_128_CCM_SHA256", MBEDTLS_TLS1_3_AES_128_CCM_SHA256},
+  {"TLS_AES_128_CCM_8_SHA256", MBEDTLS_TLS1_3_AES_128_CCM_8_SHA256},
+  {"ECDHE-RSA-AES128-GCM-SHA256", MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256},
+  {"ECDHE-RSA-AES256-GCM-SHA384", MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384},
+  {"ECDHE-ECDSA-AES128-GCM-SHA256", MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256},
+  {"ECDHE-ECDSA-AES256-GCM-SHA384", MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384},
+  {"ECDHE-RSA-CHACHA20-POLY1305", MBEDTLS_TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256},
+  {"ECDHE-ECDSA-CHACHA20-POLY1305", MBEDTLS_TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256},
+  {"AES128-GCM-SHA256", MBEDTLS_TLS_RSA_WITH_AES_128_GCM_SHA256},
+  {"AES256-GCM-SHA384", MBEDTLS_TLS_RSA_WITH_AES_256_GCM_SHA384},
+  {"ECDHE-RSA-AES128-SHA", MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA},
+  {"ECDHE-RSA-AES256-SHA", MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA},
+  {"ECDHE-ECDSA-AES128-SHA", MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA},
+  {"ECDHE-ECDSA-AES256-SHA", MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA},
+  {"AES128-SHA", MBEDTLS_TLS_RSA_WITH_AES_128_CBC_SHA},
+  {"AES256-SHA", MBEDTLS_TLS_RSA_WITH_AES_256_CBC_SHA},
+};
+
+/* OpenSSL's order over this engine's TLS 1.2 suites: the order a class or
+ * keyword addition appends them in (DEFAULT, HIGH and ALL agree over this
+ * subset), and the order @STRENGTH sorts by strength. */
+static const int SCR_TLS_CIPHER_ORDER[] = {
+  MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+  MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+  MBEDTLS_TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+  MBEDTLS_TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+  MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+  MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+  MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA,
+  MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
+  MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA,
+  MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+  MBEDTLS_TLS_RSA_WITH_AES_256_GCM_SHA384,
+  MBEDTLS_TLS_RSA_WITH_AES_128_GCM_SHA256,
+  MBEDTLS_TLS_RSA_WITH_AES_256_CBC_SHA,
+  MBEDTLS_TLS_RSA_WITH_AES_128_CBC_SHA,
+};
+
+
+static bool scr_tls_cipher_is_tls13(int id) {
+  return id >= MBEDTLS_TLS1_3_AES_128_GCM_SHA256 && id <= MBEDTLS_TLS1_3_AES_128_CCM_8_SHA256;
+}
+
+static int scr_tls_cipher_id(const char *name, size_t len) {
+  char text[96];
+  if (len == 0 || len >= sizeof text) return 0;
+  for (size_t i = 0; i < len; i++) text[i] = name[i];
+  text[len] = '\0';
+  const mbedtls_ssl_ciphersuite_t *suite = mbedtls_ssl_ciphersuite_from_string(text);
+  if (suite != NULL) return suite->MBEDTLS_PRIVATE(id);
+  for (size_t i = 0; i < sizeof SCR_TLS_CIPHER_NAMES / sizeof *SCR_TLS_CIPHER_NAMES; i++) {
+    if (strcmp(SCR_TLS_CIPHER_NAMES[i].name, text) == 0) return SCR_TLS_CIPHER_NAMES[i].id;
+  }
+  return 0;
+}
+
+static void scr_tls_cipher_append(int **ids, size_t *n, size_t *cap, int id) {
+  for (size_t i = 0; i < *n; i++) {
+    if ((*ids)[i] == id) return;
+  }
+  if (*n + 1 >= *cap) {
+    *cap *= 2;
+    int *grown = realloc(*ids, *cap * sizeof **ids);
+    if (grown == NULL) scr_tls_oom();
+    *ids = grown;
+  }
+  (*ids)[(*n)++] = id;
+}
+
+static void scr_tls_cipher_drop(int *ids, size_t *n, int id) {
+  for (size_t i = 0; i < *n; i++) {
+    if (ids[i] == id) {
+      memmove(ids + i, ids + i + 1, (*n - i - 1) * sizeof *ids);
+      (*n)--;
+      return;
+    }
+  }
+}
+
+/* OpenSSL cipher-string keywords that add suites. The token list is the TLS
+ * 1.2 one, so an addition keyword names this engine's TLS 1.2 suites. */
+static bool scr_tls_cipher_keyword_adds(const char *text) {
+  return strcmp(text, "DEFAULT") == 0 || strcmp(text, "HIGH") == 0 || strcmp(text, "ALL") == 0;
+}
+
+/* OpenSSL cipher-string keywords that select no suite in this engine but
+ * still count as a recognized addition: the cipher setter accepts the empty
+ * rule (the list stays empty, so the handshake finds no shared cipher)
+ * instead of failing with no cipher match. The names follow OpenSSL 3.5's
+ * keyword table, as Node 24 uses it. */
+static bool scr_tls_cipher_keyword_empty_ok(const char *text) {
+  static const char *const names[] = {
+    "AESCCM", "ARIA", "CAMELLIA", "COMPLEMENTOFALL", "COMPLEMENTOFDEFAULT",
+    "DEFAULT", "DH", "DHE", "DSS", "EDH", "MD5", "MEDIUM", "NULL", "PSK",
+    "SHA1", "SHA256", "SHA384", "SSLv3", "SUITEB128", "SUITEB128ONLY",
+    "SUITEB192", "TLSv1", "TLSv1.2", "aDSS", "aNULL", "aRSA", "eNULL",
+    "kDHE", "kRSA", NULL,
+  };
+  for (size_t i = 0; names[i] != NULL; i++)
+    if (strcmp(names[i], text) == 0) return true;
+  return false;
+}
+
+/* An OpenSSL cipher-string class such as kRSA or SHA1 names every suite of
+ * that class rather than one suite by name. The predicate answers
+ * membership for the suites this engine can offer; a class with no suite
+ * here is an empty class, accepted like OpenSSL accepts it with nothing to
+ * remove. */
+typedef bool (*ScrTlsCipherClassFn)(int id);
+
+static bool scr_tls_cipher_class_none(int id) {
+  (void)id;
+  return false;
+}
+
+/* kRSA: the certificate's RSA key performs the key exchange (static RSA). */
+static bool scr_tls_cipher_class_static_rsa(int id) {
+  return id == MBEDTLS_TLS_RSA_WITH_AES_128_GCM_SHA256 ||
+         id == MBEDTLS_TLS_RSA_WITH_AES_256_GCM_SHA384 ||
+         id == MBEDTLS_TLS_RSA_WITH_AES_128_CBC_SHA ||
+         id == MBEDTLS_TLS_RSA_WITH_AES_256_CBC_SHA;
+}
+
+/* aRSA: every suite that authenticates with an RSA certificate — static
+ * RSA together with ECDHE-RSA. */
+static bool scr_tls_cipher_class_rsa_auth(int id) {
+  return scr_tls_cipher_class_static_rsa(id) ||
+         id == MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 ||
+         id == MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 ||
+         id == MBEDTLS_TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 ||
+         id == MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA ||
+         id == MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA;
+}
+
+/* SHA1: the CBC suites whose MAC is SHA-1. */
+static bool scr_tls_cipher_class_cbc_sha1(int id) {
+  return id == MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA ||
+         id == MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA ||
+         id == MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA ||
+         id == MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA ||
+         id == MBEDTLS_TLS_RSA_WITH_AES_128_CBC_SHA ||
+         id == MBEDTLS_TLS_RSA_WITH_AES_256_CBC_SHA;
+}
+
+/* SSLv3: the static-RSA AES-CBC-SHA1 suites. TLSv1: the ECDHE
+ * AES-CBC-SHA1 suites. TLSv1.2: the GCM and ChaCha20 suites. */
+static bool scr_tls_cipher_class_sslv3(int id) {
+  return id == MBEDTLS_TLS_RSA_WITH_AES_128_CBC_SHA ||
+         id == MBEDTLS_TLS_RSA_WITH_AES_256_CBC_SHA;
+}
+
+static bool scr_tls_cipher_class_tlsv1(int id) {
+  return id == MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA ||
+         id == MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA ||
+         id == MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA ||
+         id == MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA;
+}
+
+static bool scr_tls_cipher_class_tlsv12(int id) {
+  return id == MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 ||
+         id == MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 ||
+         id == MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 ||
+         id == MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 ||
+         id == MBEDTLS_TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 ||
+         id == MBEDTLS_TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 ||
+         id == MBEDTLS_TLS_RSA_WITH_AES_128_GCM_SHA256 ||
+         id == MBEDTLS_TLS_RSA_WITH_AES_256_GCM_SHA384;
+}
+
+static const struct {
+  const char *name;
+  ScrTlsCipherClassFn covers;
+} SCR_TLS_CIPHER_CLASSES[] = {
+  {"kRSA", scr_tls_cipher_class_static_rsa},
+  {"aRSA", scr_tls_cipher_class_rsa_auth},
+  {"SHA1", scr_tls_cipher_class_cbc_sha1},
+  {"SSLv3", scr_tls_cipher_class_sslv3},
+  {"TLSv1", scr_tls_cipher_class_tlsv1},
+  {"TLSv1.0", scr_tls_cipher_class_tlsv1},
+  {"TLSv1.2", scr_tls_cipher_class_tlsv12},
+  /* Classes with no suite in this engine: the class is recognized, the
+   * exclusion removes nothing. */
+  {"3DES", scr_tls_cipher_class_none},
+  {"aNULL", scr_tls_cipher_class_none},
+  {"eNULL", scr_tls_cipher_class_none},
+  {"NULL", scr_tls_cipher_class_none},
+  {"MD5", scr_tls_cipher_class_none},
+  {"RC4", scr_tls_cipher_class_none},
+  {"DES", scr_tls_cipher_class_none},
+  {"EXPORT", scr_tls_cipher_class_none},
+  {"LOW", scr_tls_cipher_class_none},
+  {"MEDIUM", scr_tls_cipher_class_none},
+  {"DEFAULT", scr_tls_cipher_class_none},
+  {"COMPLEMENTOFDEFAULT", scr_tls_cipher_class_none},
+  {"COMPLEMENTOFALL", scr_tls_cipher_class_none},
+  {"PSK", scr_tls_cipher_class_none},
+  {"RSA-PSK", scr_tls_cipher_class_none},
+  {"DHE-PSK", scr_tls_cipher_class_none},
+  {"ECDHE-PSK", scr_tls_cipher_class_none},
+  {"SRP", scr_tls_cipher_class_none},
+  {"DSS", scr_tls_cipher_class_none},
+  {"aDSS", scr_tls_cipher_class_none},
+  {"DH", scr_tls_cipher_class_none},
+  {"kDH", scr_tls_cipher_class_none},
+  {"aDH", scr_tls_cipher_class_none},
+  {"DHE", scr_tls_cipher_class_none},
+  {"EDH", scr_tls_cipher_class_none},
+  {"kDHE", scr_tls_cipher_class_none},
+  {"aDHE", scr_tls_cipher_class_none},
+  {"CAMELLIA", scr_tls_cipher_class_none},
+  {"ARIA", scr_tls_cipher_class_none},
+  {"SEED", scr_tls_cipher_class_none},
+  {"AESCCM", scr_tls_cipher_class_none},
+  {"CCM", scr_tls_cipher_class_none},
+  {"CCM8", scr_tls_cipher_class_none},
+  {"SHA224", scr_tls_cipher_class_none},
+  {"SHA256", scr_tls_cipher_class_none},
+  {"SHA384", scr_tls_cipher_class_none},
+  {"SHA512", scr_tls_cipher_class_none},
+  {"SSLv2", scr_tls_cipher_class_none},
+  {"TLSv1.1", scr_tls_cipher_class_none},
+  {"GOST", scr_tls_cipher_class_none},
+  {"kGOST", scr_tls_cipher_class_none},
+  {"aGOST", scr_tls_cipher_class_none},
+  {"GOST01", scr_tls_cipher_class_none},
+  {"SUITEB128", scr_tls_cipher_class_none},
+  {"SUITEB128ONLY", scr_tls_cipher_class_none},
+  {"SUITEB192", scr_tls_cipher_class_none},
+  {NULL, NULL},
+};
+
+/* Recognized OpenSSL classes that do cover suites this engine offers but
+ * whose coverage is not modeled here. An exclusion of one of them cannot be
+ * applied faithfully, and dropping it would leave suites the caller
+ * excluded on the list, so the whole string is refused instead. */
+static bool scr_tls_cipher_class_unmapped(const char *text) {
+  static const char *const names[] = {
+    "RSA", "kECDHE", "aECDHE", "ECDHE", "kECDH", "aECDH", "ECDH",
+    "kECDSA", "aECDSA", "ECDSA", "AES", "AES128", "AES256", "GCM", "CBC",
+    "CHACHA20", "AEAD", "HIGH", "ALL", NULL,
+  };
+  for (size_t i = 0; names[i] != NULL; i++) {
+    if (strcmp(names[i], text) == 0) return true;
+  }
+  return false;
+}
+
+static ScrTlsCipherClassFn scr_tls_cipher_class(const char *text) {
+  for (size_t i = 0; SCR_TLS_CIPHER_CLASSES[i].name != NULL; i++) {
+    if (strcmp(SCR_TLS_CIPHER_CLASSES[i].name, text) == 0)
+      return SCR_TLS_CIPHER_CLASSES[i].covers;
+  }
+  return NULL;
+}
+
+static void scr_tls_cipher_append_class(int **ids, size_t *n, size_t *cap,
+                                        ScrTlsCipherClassFn covers, bool *added) {
+  for (size_t i = 0; i < sizeof SCR_TLS_CIPHER_ORDER / sizeof *SCR_TLS_CIPHER_ORDER; i++) {
+    int id = SCR_TLS_CIPHER_ORDER[i];
+    if (!covers(id)) continue;
+    size_t before = *n;
+    scr_tls_cipher_append(ids, n, cap, id);
+    if (*n != before) *added = true;
+  }
+}
+
+static void scr_tls_cipher_drop_class(int *ids, size_t *n, ScrTlsCipherClassFn covers) {
+  size_t keep = 0;
+  for (size_t i = 0; i < *n; i++) {
+    if (!covers(ids[i])) ids[keep++] = ids[i];
+  }
+  *n = keep;
+}
+
+/* A ':'-separated token Node sends to SSL_CTX_set_ciphersuites: a TLS 1.3
+ * name begins with TLS_. Node's processCiphers splits `ciphers` itself;
+ * tls.connect has no separate option for the TLS 1.3 list. A '!TLS_' token
+ * does not match, so it reaches the cipher list and, adding nothing, is
+ * Node's no-cipher-match. */
+static bool scr_tls_cipher_token_is_suites(const char *text, size_t len) {
+  return len >= 4 && memcmp(text, "TLS_", 4) == 0;
+}
+
+static bool scr_tls_cipher_no_match(void) {
+  static const char message[] = "error:0A0000B9:SSL routines::no cipher match";
+  scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1,
+                           "ERR_SSL_NO_CIPHER_MATCH");
+  return false;
+}
+
+static bool scr_tls_cipher_invalid_command(void) {
+  static const char message[] = "error:0A000118:SSL routines::invalid command";
+  scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1,
+                           "ERR_SSL_INVALID_COMMAND");
+  return false;
+}
+
+/* A cipher string made only of separators: Node validates the split array
+ * before OpenSSL sees it, and its message renders every (empty) element, as
+ * in "The property 'options.ciphers' is invalid. Received [ '', '' ]". */
+static bool scr_tls_cipher_invalid_arg_value(size_t tokens) {
+  static const char head[] = "The property 'options.ciphers' is invalid. Received [ ";
+  static const char tail[] = " ]";
+  size_t len = sizeof head - 1 + sizeof tail - 1 + tokens * 2 +
+               (tokens > 0 ? (tokens - 1) * 2 : 0);
+  char *message = malloc(len + 1);
+  if (message == NULL) scr_tls_oom();
+  size_t at = 0;
+  memcpy(message + at, head, sizeof head - 1);
+  at += sizeof head - 1;
+  for (size_t i = 0; i < tokens; i++) {
+    if (i != 0) {
+      message[at++] = ',';
+      message[at++] = ' ';
+    }
+    message[at++] = '\'';
+    message[at++] = '\'';
+  }
+  memcpy(message + at, tail, sizeof tail - 1);
+  at += sizeof tail - 1;
+  scr_throw_error_msg_code(SCR_ERR_TYPE, message, at, "ERR_INVALID_ARG_VALUE");
+  free(message);
+  return false;
+}
+
+/* Node's handshake-time verdict when a version bound leaves no suite for the
+ * version it can negotiate (OpenSSL's "no ciphers available"). The OpenSSL
+ * text carries a per-connection address, so only the code is Node's. */
+static bool scr_tls_cipher_no_ciphers_available(void) {
+  static const char message[] = "No ciphers enabled for max supported SSL/TLS version";
+  scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1,
+                           "ERR_SSL_NO_CIPHERS_AVAILABLE");
+  return false;
+}
+
+/* The encryption strength OpenSSL sorts and filters by, in bits. */
+static int scr_tls_cipher_bits(int id) {
+  switch (id) {
+    case MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384:
+    case MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384:
+    case MBEDTLS_TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256:
+    case MBEDTLS_TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256:
+    case MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA:
+    case MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA:
+    case MBEDTLS_TLS_RSA_WITH_AES_256_GCM_SHA384:
+    case MBEDTLS_TLS_RSA_WITH_AES_256_CBC_SHA:
+    case MBEDTLS_TLS1_3_AES_256_GCM_SHA384:
+    case MBEDTLS_TLS1_3_CHACHA20_POLY1305_SHA256:
+      return 256;
+    case MBEDTLS_TLS1_3_AES_128_GCM_SHA256:
+    case MBEDTLS_TLS1_3_AES_128_CCM_SHA256:
+    case MBEDTLS_TLS1_3_AES_128_CCM_8_SHA256:
+      return 128;
+    default:
+      return 128;
+  }
+}
+
+/* Whether a suite passes the security level OpenSSL applies when it picks a
+ * cipher: level 1 is the default floor (80 bits), level 2 forbids the SHA-1
+ * MAC suites, and levels 3/4/5 raise the symmetric floor to 128/192/256
+ * bits. Certificate and key-exchange strength are checked by the handshake
+ * itself, not by this list. */
+static bool scr_tls_cipher_level_allows(int id, int level) {
+  // Levels 0-2 accept every suite here: the 80/112-bit floors are below
+  // every suite this engine offers.
+  if (level <= 2) return true;
+  // A static-RSA key exchange has no ephemeral key whose size could meet a
+  // 128-bit floor, so OpenSSL drops those suites from level 3 on.
+  if (!scr_tls_cipher_is_tls13(id) && scr_tls_cipher_class_static_rsa(id)) return false;
+  // Levels 4 and 5 raise the symmetric floor to 192/256 bits; the suites
+  // here have 128 or 256, so both levels keep only the 256-bit ones. A
+  // SHA-1 MAC also falls below the 192-bit floor.
+  if (level >= 4)
+    return scr_tls_cipher_bits(id) >= 192 && !scr_tls_cipher_class_cbc_sha1(id);
+  return true;
+}
+
+/* @STRENGTH: a stable sort by encryption strength, strongest first. */
+static void scr_tls_cipher_sort_strength(int *ids, size_t n) {
+  for (size_t i = 1; i < n; i++) {
+    int id = ids[i];
+    int bits = scr_tls_cipher_bits(id);
+    size_t j = i;
+    while (j > 0 && scr_tls_cipher_bits(ids[j - 1]) < bits) {
+      ids[j] = ids[j - 1];
+      j--;
+    }
+    ids[j] = id;
+  }
+}
+
+static bool scr_tls_banned_has(const int *banned, size_t n, int id) {
+  for (size_t i = 0; i < n; i++)
+    if (banned[i] == id) return true;
+  return false;
+}
+
+static void scr_tls_ban(int **banned, size_t *n, size_t *cap, int id) {
+  if (scr_tls_banned_has(*banned, *n, id)) return;
+  if (*n == *cap) {
+    *cap = *cap == 0 ? 8 : *cap * 2;
+    int *grown = realloc(*banned, *cap * sizeof **banned);
+    if (grown == NULL) scr_tls_oom();
+    *banned = grown;
+  }
+  (*banned)[(*n)++] = id;
+}
+
+/* A class, name or keyword addition: the engine's TLS 1.2 suites it covers,
+ * in OpenSSL's order, skipped when already present or permanently excluded. */
+static void scr_tls_cipher_add(int **ids, size_t *n, size_t *cap, int id, const int *banned,
+                               size_t nbanned) {
+  if (scr_tls_cipher_is_tls13(id) || scr_tls_banned_has(banned, nbanned, id)) return;
+  scr_tls_cipher_append(ids, n, cap, id);
+}
+
+/* '+' moves the matching suites already in the list to its end, keeping
+ * their order; an absent suite is not added. */
+static void scr_tls_cipher_move_end(int *ids, size_t *n, ScrTlsCipherClassFn covers, int only) {
+  size_t keep = 0;
+  int moved[32];
+  size_t nmoved = 0;
+  for (size_t i = 0; i < *n; i++) {
+    bool hit = only != 0 ? ids[i] == only : (covers != NULL && covers(ids[i]));
+    if (hit && nmoved < sizeof moved / sizeof *moved)
+      moved[nmoved++] = ids[i];
+    else
+      ids[keep++] = ids[i];
+  }
+  *n = keep;
+  for (size_t i = 0; i < nmoved; i++) ids[(*n)++] = moved[i];
+}
+
+/* The TLS 1.2 half of `ciphers` (Node's SSL_CTX_set_cipher_list): the
+ * ':'-separated tokens that do not begin TLS_, with OpenSSL's ' ' and ','
+ * separators inside a token, '!'/'-' removing a suite or a class of suites,
+ * '+' adding one, an addition keyword (DEFAULT/HIGH/ALL) or class adding
+ * this engine's TLS 1.2 suites of that class, '@...' directives skipped
+ * (the tokens after one still apply, as OpenSSL applies them), and an
+ * unknown name skipped. An
+ * exclusion of a recognized class this engine cannot apply refuses the
+ * string rather than leaving the excluded suites listed. A non-empty list
+ * that ends with no suite is Node's ERR_SSL_NO_CIPHER_MATCH; a tab, newline
+ * or carriage return in it is ERR_SSL_INVALID_COMMAND. `given` reports a
+ * non-empty option, because set_cipher_list("") clears the list rather than
+ * restoring the defaults. */
+static bool scr_tls_cipher_parse_list(const ScrStr *list, int **out, size_t *out_n,
+                                      bool *given, int *out_level) {
+  *out = NULL;
+  *out_n = 0;
+  *given = false;
+  *out_level = -1;
+  if (list == NULL || list->len == 0) return true;
+  *given = true;
+  /* Node's validateArray rejects only a string whose every ':'-split element
+   * is empty; its message renders each of those empty elements. */
+  size_t tokens = 0, filled = 0;
+  for (size_t at = 0; at <= list->len;) {
+    size_t end = at;
+    while (end < list->len && list->data[end] != ':') end++;
+    tokens++;
+    if (end > at) filled++;
+    at = end + 1;
+  }
+  if (filled == 0) return scr_tls_cipher_invalid_arg_value(tokens);
+  size_t cap = 16, n = 0;
+  int *ids = malloc(cap * sizeof *ids);
+  if (ids == NULL) scr_tls_oom();
+  /* `!` excludes a suite for the rest of the string; `-` only removes it
+   * now, so a later name or class can add it back. */
+  int *banned = NULL;
+  size_t nbanned = 0, ban_cap = 0;
+  /* adds_any: a recognized addition keyword or class appeared, so the list
+   * supersedes the defaults even when this engine has no suite in it.
+   * added_named: an addition put a suite on the list, so an empty final list
+   * means an exclusion removed what was added — OpenSSL's setter then fails
+   * (the all-empty class case is ERR_SSL_NO_CIPHER_MATCH, not a defaults
+   * restoration). */
+  bool has_list = false, adds_any = false, added_named = false;
+  /* Node drops empty ':' groups before OpenSSL sees the list, so the first
+   * non-empty rule is the leading one (`:DEFAULT` expands). */
+  bool first_rule = true;
+  for (size_t at = 0; at <= list->len;) {
+    size_t end = at;
+    while (end < list->len && list->data[end] != ':') end++;
+    const char *token = list->data + at;
+    size_t token_len = end - at;
+    if (token_len > 0 && !scr_tls_cipher_token_is_suites(token, token_len)) {
+      has_list = true;
+      for (size_t i = 0; i < token_len; i++) {
+        if (token[i] == '\t' || token[i] == '\n' || token[i] == '\r') {
+          free(ids);
+          free(banned);
+          return scr_tls_cipher_invalid_command();
+        }
+      }
+      /* OpenSSL also separates on ' ' and ','; a directive applies at its
+       * place and the segments after it still apply. */
+      for (size_t seg = 0; seg <= token_len;) {
+        size_t seg_end = seg;
+        while (seg_end < token_len && token[seg_end] != ' ' && token[seg_end] != ',') seg_end++;
+        size_t first = seg, last = seg_end;
+        bool leading = first_rule && seg == 0;
+        /* A leading DEFAULT expands, and the rest of that rule is read as
+         * further rules (`DEFAULT:!X`, `DEFAULT@SECLEVEL=n`, `DEFAULT!X`):
+         * OpenSSL processes the rule string in place rather than dropping
+         * the characters after the keyword. */
+        bool reprocess = true;
+        while (reprocess) {
+          reprocess = false;
+          char op = 0;
+          if (first < last && (token[first] == '!' || token[first] == '-' || token[first] == '+'))
+            op = token[first++];
+        if (first < last && token[first] == '@') {
+          if (op != 0) {
+            free(ids);
+            free(banned);
+            return scr_tls_cipher_invalid_command();
+          }
+          const char *directive = token + first + 1;
+          size_t directive_len = last - first - 1;
+          if (directive_len == sizeof "STRENGTH" - 1 &&
+              memcmp(directive, "STRENGTH", sizeof "STRENGTH" - 1) == 0) {
+            scr_tls_cipher_sort_strength(ids, n);
+          } else if (directive_len == sizeof "SECLEVEL=" - 1 + 1 &&
+                     memcmp(directive, "SECLEVEL=", sizeof "SECLEVEL=" - 1) == 0) {
+            char digit = directive[sizeof "SECLEVEL=" - 1];
+            if (digit < '0' || digit > '5') {
+              free(ids);
+              free(banned);
+              return scr_tls_cipher_invalid_command();
+            }
+            *out_level = digit - '0';
+          } else {
+            free(ids);
+            free(banned);
+            return scr_tls_cipher_invalid_command();
+          }
+        } else if (first < last && last - first < 96) {
+          char text[96];
+          for (size_t i = first; i < last; i++) text[i - first] = token[i];
+          text[last - first] = '\0';
+          ScrTlsCipherClassFn covers = scr_tls_cipher_class(text);
+          bool default_alias = last - first >= (int)(sizeof "DEFAULT" - 1) &&
+                               memcmp(text, "DEFAULT", sizeof "DEFAULT" - 1) == 0;
+          if (op == 0 && default_alias) {
+            /* OpenSSL expands DEFAULT only as the whole string's first rule;
+             * a later DEFAULT is an unknown cipher name matching nothing. */
+            if (leading) {
+              adds_any = true;
+              added_named = true;
+              for (size_t i = 0; i < sizeof SCR_TLS_CIPHER_ORDER / sizeof *SCR_TLS_CIPHER_ORDER;
+                   i++)
+                scr_tls_cipher_add(&ids, &n, &cap, SCR_TLS_CIPHER_ORDER[i], banned, nbanned);
+              size_t rest = first + (sizeof "DEFAULT" - 1);
+              if (rest < last) {
+                first = rest;
+                leading = false;
+                reprocess = true;
+              }
+            }
+          } else if (op == 0 && scr_tls_cipher_keyword_adds(text)) {
+            adds_any = true;
+            added_named = true;
+            for (size_t i = 0; i < sizeof SCR_TLS_CIPHER_ORDER / sizeof *SCR_TLS_CIPHER_ORDER;
+                 i++)
+              scr_tls_cipher_add(&ids, &n, &cap, SCR_TLS_CIPHER_ORDER[i], banned, nbanned);
+          } else if (op == 0 && covers != NULL) {
+            /* A class addition adds the suites it covers. A class that
+             * selects none here counts as an addition only where OpenSSL
+             * accepts the empty rule; any other name leaves the list empty
+             * and the setter reports no cipher match. */
+            if (covers == scr_tls_cipher_class_none) {
+              if (scr_tls_cipher_keyword_empty_ok(text)) adds_any = true;
+            } else {
+              adds_any = true;
+              for (size_t i = 0; i < sizeof SCR_TLS_CIPHER_ORDER / sizeof *SCR_TLS_CIPHER_ORDER;
+                   i++) {
+                int id = SCR_TLS_CIPHER_ORDER[i];
+                if (!covers(id)) continue;
+                size_t before = n;
+                scr_tls_cipher_add(&ids, &n, &cap, id, banned, nbanned);
+                if (n != before) added_named = true;
+              }
+            }
+          } else if ((op == '!' || op == '-') && covers != NULL) {
+            if (covers != scr_tls_cipher_class_none) {
+              for (size_t i = 0; i < sizeof SCR_TLS_CIPHER_ORDER / sizeof *SCR_TLS_CIPHER_ORDER;
+                   i++) {
+                int id = SCR_TLS_CIPHER_ORDER[i];
+                if (!covers(id)) continue;
+                scr_tls_cipher_drop(ids, &n, id);
+                if (op == '!') scr_tls_ban(&banned, &nbanned, &ban_cap, id);
+              }
+            }
+          } else if (op == '+' && covers != NULL) {
+            scr_tls_cipher_move_end(ids, &n, covers, 0);
+          } else if ((op == '!' || op == '-') && scr_tls_cipher_class_unmapped(text)) {
+            /* A class this engine cannot apply: refusing the string keeps
+             * the exclusion from being silently dropped. */
+            free(ids);
+            free(banned);
+            return scr_tls_cipher_no_match();
+          } else {
+            int id = scr_tls_cipher_id(text, last - first);
+            if (id != 0 && !scr_tls_cipher_is_tls13(id)) {
+              if (op == '!') {
+                scr_tls_ban(&banned, &nbanned, &ban_cap, id);
+                scr_tls_cipher_drop(ids, &n, id);
+              } else if (op == '-') {
+                scr_tls_cipher_drop(ids, &n, id);
+              } else if (op == '+') {
+                scr_tls_cipher_move_end(ids, &n, NULL, id);
+              } else {
+                size_t before = n;
+                scr_tls_cipher_add(&ids, &n, &cap, id, banned, nbanned);
+                if (n != before) {
+                  adds_any = true;
+                  added_named = true;
+                }
+              }
+            }
+          }
+        }
+        }
+        seg = seg_end + 1;
+      }
+      first_rule = false;
+    }
+    at = end + 1;
+  }
+  free(banned);
+  if (has_list && n == 0 && (added_named || !adds_any)) {
+    free(ids);
+    return scr_tls_cipher_no_match();
+  }
+  ids[n] = 0;
+  *out = ids;
+  *out_n = n;
+  return true;
+}
+
+/* Test entry for packages/runtime/src/scr_tls_cipher_list.test.c: the parsed
+ * TLS 1.2 suite order and the @SECLEVEL the string carries (-1 for none). */
+bool scr_tls_cipher_list_test(const char *text, size_t len, int **ids, size_t *n, int *level) {
+  ScrStr *list = scr_str_new(text, len);
+  bool given = false;
+  bool ok = scr_tls_cipher_parse_list(list, ids, n, &given, level);
+  scr_str_release(list);
+  // The client configuration drops suites the requested security level
+  // refuses; the test sees the same list `openssl ciphers -s` reports.
+  if (ok && *level >= 0 && *ids != NULL) {
+    size_t keep = 0;
+    for (size_t i = 0; i < *n; i++)
+      if (scr_tls_cipher_level_allows((*ids)[i], *level)) (*ids)[keep++] = (*ids)[i];
+    *n = keep;
+    (*ids)[keep] = 0;
+  }
+  return ok;
+}
+
+/* The TLS 1.3 half of `ciphers`: its TLS_-prefixed tokens as the suite list
+ * SSL_CTX_set_ciphersuites receives. A token the engine does not know is
+ * skipped, and a group that names no suite is ERR_SSL_NO_CIPHER_MATCH (as
+ * OpenSSL's setter reports); `given` is set only when a suite was named, so
+ * the engine defaults otherwise remain. */
+static bool scr_tls_cipher_parse_suites(const ScrStr *list, int **out, size_t *out_n,
+                                        bool *given) {
+  *out = NULL;
+  *out_n = 0;
+  *given = false;
+  if (list == NULL || list->len == 0) return true;
+  size_t cap = 16, n = 0;
+  int *ids = malloc(cap * sizeof *ids);
+  if (ids == NULL) scr_tls_oom();
+  bool has_suites = false, suites_add = false;
+  for (size_t at = 0; at <= list->len;) {
+    size_t end = at;
+    while (end < list->len && list->data[end] != ':') end++;
+    const char *token = list->data + at;
+    size_t token_len = end - at;
+    if (token_len > 0 && scr_tls_cipher_token_is_suites(token, token_len)) {
+      has_suites = true;
+      if (token_len < 96) {
+        char text[96];
+        memcpy(text, token, token_len);
+        text[token_len] = '\0';
+        int id = scr_tls_cipher_id(text, token_len);
+        if (id != 0 && scr_tls_cipher_is_tls13(id)) {
+          scr_tls_cipher_append(&ids, &n, &cap, id);
+          suites_add = true;
+        }
+      }
+    }
+    at = end + 1;
+  }
+  if (has_suites && !suites_add) {
+    free(ids);
+    return scr_tls_cipher_no_match();
+  }
+  ids[n] = 0;
+  *out = ids;
+  *out_n = n;
+  *given = suites_add;
+  return true;
+}
+
+/* OpenSSL's security levels over this engine's certificate and key
+ * exchange policy. The bit floors follow OpenSSL's ssl_security_default_callback:
+ * 80/112/128/192/256-bit security for levels 1..5, mapped to RSA key sizes
+ * 1024/2048/3072/7680/15360, to signature hashes whose digest strength meets
+ * the floor, and to named groups whose strength meets it. Level 0 accepts
+ * everything. */
+static void scr_tls_profile_for_level(int level, mbedtls_x509_crt_profile *profile) {
+  uint32_t mds = MBEDTLS_X509_ID_FLAG(MBEDTLS_MD_SHA224) |
+                 MBEDTLS_X509_ID_FLAG(MBEDTLS_MD_SHA256) |
+                 MBEDTLS_X509_ID_FLAG(MBEDTLS_MD_SHA384) |
+                 MBEDTLS_X509_ID_FLAG(MBEDTLS_MD_SHA512) |
+                 MBEDTLS_X509_ID_FLAG(MBEDTLS_MD_SHA3_256) |
+                 MBEDTLS_X509_ID_FLAG(MBEDTLS_MD_SHA3_384) |
+                 MBEDTLS_X509_ID_FLAG(MBEDTLS_MD_SHA3_512);
+  uint32_t curves = MBEDTLS_X509_ID_FLAG(MBEDTLS_ECP_DP_SECP256R1) |
+                    MBEDTLS_X509_ID_FLAG(MBEDTLS_ECP_DP_SECP384R1) |
+                    MBEDTLS_X509_ID_FLAG(MBEDTLS_ECP_DP_SECP521R1) |
+                    MBEDTLS_X509_ID_FLAG(MBEDTLS_ECP_DP_BP256R1) |
+                    MBEDTLS_X509_ID_FLAG(MBEDTLS_ECP_DP_BP384R1) |
+                    MBEDTLS_X509_ID_FLAG(MBEDTLS_ECP_DP_BP512R1);
+  if (level <= 0) {
+    mds |= MBEDTLS_X509_ID_FLAG(MBEDTLS_MD_MD5) | MBEDTLS_X509_ID_FLAG(MBEDTLS_MD_SHA1);
+    curves = mbedtls_x509_crt_profile_default.allowed_curves;
+  }
+  /* The public-key algorithm is not the level's constraint: key sizes,
+   * signature hashes and curves above carry the bit floors (EC keys are
+   * classified as ECKEY, ECDSA or ECKEY_DH depending on the certificate). */
+  profile->allowed_pks = 0xFFFFFFF;
+  if (level >= 3) mds &= ~MBEDTLS_X509_ID_FLAG(MBEDTLS_MD_SHA224);
+  if (level >= 4) {
+    mds &= ~MBEDTLS_X509_ID_FLAG(MBEDTLS_MD_SHA256);
+    curves = MBEDTLS_X509_ID_FLAG(MBEDTLS_ECP_DP_SECP384R1) |
+             MBEDTLS_X509_ID_FLAG(MBEDTLS_ECP_DP_SECP521R1) |
+             MBEDTLS_X509_ID_FLAG(MBEDTLS_ECP_DP_BP384R1) |
+             MBEDTLS_X509_ID_FLAG(MBEDTLS_ECP_DP_BP512R1);
+  }
+  if (level >= 5) {
+    mds &= ~MBEDTLS_X509_ID_FLAG(MBEDTLS_MD_SHA384);
+    curves = MBEDTLS_X509_ID_FLAG(MBEDTLS_ECP_DP_SECP521R1) |
+             MBEDTLS_X509_ID_FLAG(MBEDTLS_ECP_DP_BP512R1);
+  }
+  profile->allowed_mds = mds;
+  profile->allowed_curves = curves;
+  profile->rsa_min_bitlen = level <= 0 ? 0 : level == 1 ? 1024 : level == 2 ? 2048
+                            : level == 3 ? 3072 : level == 4 ? 7680 : 15360;
+}
+
+/* The named groups a level offers: 128+-bit groups at level 3, 192+-bit at
+ * level 4 and 256-bit at level 5 (None of the finite-field groups meets
+ * level 5). */
+static const uint16_t SCR_TLS_GROUPS_L3[] = {
+  MBEDTLS_SSL_IANA_TLS_GROUP_X25519,      MBEDTLS_SSL_IANA_TLS_GROUP_SECP256R1,
+  MBEDTLS_SSL_IANA_TLS_GROUP_SECP384R1,   MBEDTLS_SSL_IANA_TLS_GROUP_SECP521R1,
+  MBEDTLS_SSL_IANA_TLS_GROUP_X448,        MBEDTLS_SSL_IANA_TLS_GROUP_BP256R1,
+  MBEDTLS_SSL_IANA_TLS_GROUP_BP384R1,     MBEDTLS_SSL_IANA_TLS_GROUP_BP512R1,
+  MBEDTLS_SSL_IANA_TLS_GROUP_FFDHE3072,   MBEDTLS_SSL_IANA_TLS_GROUP_FFDHE4096,
+  MBEDTLS_SSL_IANA_TLS_GROUP_FFDHE6144,   MBEDTLS_SSL_IANA_TLS_GROUP_FFDHE8192,
+  0,
+};
+static const uint16_t SCR_TLS_GROUPS_L4[] = {
+  MBEDTLS_SSL_IANA_TLS_GROUP_X448,      MBEDTLS_SSL_IANA_TLS_GROUP_SECP384R1,
+  MBEDTLS_SSL_IANA_TLS_GROUP_SECP521R1, MBEDTLS_SSL_IANA_TLS_GROUP_BP384R1,
+  MBEDTLS_SSL_IANA_TLS_GROUP_BP512R1,   MBEDTLS_SSL_IANA_TLS_GROUP_FFDHE8192,
+  0,
+};
+static const uint16_t SCR_TLS_GROUPS_L5[] = {
+  MBEDTLS_SSL_IANA_TLS_GROUP_SECP521R1,
+  MBEDTLS_SSL_IANA_TLS_GROUP_BP512R1,
+  0,
+};
+
+/* The handshake signature algorithms a level offers, written as the TLS 1.2
+ * HashAlgorithm/SignatureAlgorithm pairs (the same codes are the TLS 1.3
+ * schemes for the algorithms both versions share). The 192-bit floor of
+ * level 4 keeps SHA-384/SHA-512 algorithms and Ed448; the 256-bit floor of
+ * level 5 keeps only SHA-512. Levels 3 and below leave the engine defaults,
+ * whose SHA-256 algorithms are still above OpenSSL's 128-bit floor. */
+static const uint16_t SCR_TLS_SIG_ALGS_L4[] = {
+  MBEDTLS_TLS1_3_SIG_RSA_PSS_RSAE_SHA384,
+  MBEDTLS_TLS1_3_SIG_RSA_PSS_RSAE_SHA512,
+  MBEDTLS_TLS1_3_SIG_RSA_PKCS1_SHA384,
+  MBEDTLS_TLS1_3_SIG_RSA_PKCS1_SHA512,
+  MBEDTLS_TLS1_3_SIG_ECDSA_SECP384R1_SHA384,
+  MBEDTLS_TLS1_3_SIG_ECDSA_SECP521R1_SHA512,
+  MBEDTLS_TLS1_3_SIG_ED448,
+  MBEDTLS_TLS1_3_SIG_RSA_PSS_PSS_SHA384,
+  MBEDTLS_TLS1_3_SIG_RSA_PSS_PSS_SHA512,
+  0,
+};
+static const uint16_t SCR_TLS_SIG_ALGS_L5[] = {
+  MBEDTLS_TLS1_3_SIG_RSA_PSS_RSAE_SHA512,
+  MBEDTLS_TLS1_3_SIG_RSA_PKCS1_SHA512,
+  MBEDTLS_TLS1_3_SIG_ECDSA_SECP521R1_SHA512,
+  MBEDTLS_TLS1_3_SIG_RSA_PSS_PSS_SHA512,
+  0,
+};
+
+/* Test entry for packages/runtime/src/scr_tls_cipher_list.test.c: the
+ * certificate profile, named groups and handshake signature algorithms an
+ * @SECLEVEL request installs. */
+void scr_tls_level_policy_test(int level, mbedtls_x509_crt_profile *profile,
+                               const uint16_t **groups, const uint16_t **sig_algs) {
+  scr_tls_profile_for_level(level, profile);
+  *groups = level >= 5 ? SCR_TLS_GROUPS_L5 : level == 4 ? SCR_TLS_GROUPS_L4
+            : level == 3 ? SCR_TLS_GROUPS_L3
+                         : NULL;
+  *sig_algs = level >= 5 ? SCR_TLS_SIG_ALGS_L5 : level == 4 ? SCR_TLS_SIG_ALGS_L4
+                                                                 : NULL;
+}
+
+static void scr_tls_apply_level(ScrTlsCli *c, int level) {
+  if (level < 0) return;
+  scr_tls_profile_for_level(level, &c->cert_profile);
+  mbedtls_ssl_conf_cert_profile(&c->conf, &c->cert_profile);
+  if (level >= 5) {
+    mbedtls_ssl_conf_groups(&c->conf, SCR_TLS_GROUPS_L5);
+    mbedtls_ssl_conf_sig_algs(&c->conf, SCR_TLS_SIG_ALGS_L5);
+  } else if (level == 4) {
+    mbedtls_ssl_conf_groups(&c->conf, SCR_TLS_GROUPS_L4);
+    mbedtls_ssl_conf_sig_algs(&c->conf, SCR_TLS_SIG_ALGS_L4);
+  } else if (level == 3) {
+    mbedtls_ssl_conf_groups(&c->conf, SCR_TLS_GROUPS_L3);
+  }
+}
+
+/* tls.connect's `ciphers`: its TLS_ tokens reach the TLS 1.3 setter and the
+ * rest the TLS 1.2 list, as Node's processCiphers splits them. Node has no
+ * `ciphersuites` option and ignores it entirely, so TLS 1.3 narrowing comes
+ * only from those tokens; without any, both lists keep the engine defaults.
+ * A version bound that leaves no suite for the version it can negotiate is
+ * Node's ERR_SSL_NO_CIPHERS_AVAILABLE. */
+static bool scr_tls_cli_apply_cipher_options(ScrTlsCli *c, const ScrStr *ciphers,
+                                             int min_version, int max_version) {
+  int *t12 = NULL, *t13 = NULL;
+  size_t n12 = 0, n13 = 0;
+  bool g12 = false, g13 = false;
+  int level = -1;
+  if (!scr_tls_cipher_parse_list(ciphers, &t12, &n12, &g12, &level)) return false;
+  if (!scr_tls_cipher_parse_suites(ciphers, &t13, &n13, &g13)) {
+    free(t12);
+    return false;
+  }
+  if (level >= 0) scr_tls_apply_level(c, level);
+  if (!g12 && !g13) {
+    free(t12);
+    free(t13);
+    return true;
+  }
+  const int *defs = mbedtls_ssl_list_ciphersuites();
+  size_t cap = n12 + n13 + 32, n = 0;
+  int *final = malloc(cap * sizeof *final);
+  if (final == NULL) scr_tls_oom();
+  if (g12) {
+    for (size_t i = 0; i < n12; i++) scr_tls_cipher_append(&final, &n, &cap, t12[i]);
+  } else {
+    for (const int *d = defs; d != NULL && *d != 0; d++) {
+      if (!scr_tls_cipher_is_tls13(*d)) scr_tls_cipher_append(&final, &n, &cap, *d);
+    }
+  }
+  if (g13) {
+    for (size_t i = 0; i < n13; i++) scr_tls_cipher_append(&final, &n, &cap, t13[i]);
+  } else {
+    for (const int *d = defs; d != NULL && *d != 0; d++) {
+      if (scr_tls_cipher_is_tls13(*d)) scr_tls_cipher_append(&final, &n, &cap, *d);
+    }
+  }
+  free(t12);
+  free(t13);
+  if (max_version <= 12 && g12 && n12 == 0) {
+    free(final);
+    return scr_tls_cipher_no_ciphers_available();
+  }
+  if (min_version >= 13 && g13 && n13 == 0) {
+    free(final);
+    return scr_tls_cipher_no_ciphers_available();
+  }
+  if (level >= 0) {
+    size_t keep = 0;
+    for (size_t i = 0; i < n; i++)
+      if (scr_tls_cipher_level_allows(final[i], level)) final[keep++] = final[i];
+    n = keep;
+    /* A security level that leaves no suite for the versions the client can
+     * negotiate is Node's ERR_SSL_NO_CIPHERS_AVAILABLE. */
+    if (max_version <= 12) {
+      size_t tls12 = 0;
+      for (size_t i = 0; i < n; i++)
+        if (!scr_tls_cipher_is_tls13(final[i])) tls12++;
+      if (tls12 == 0) {
+        free(final);
+        return scr_tls_cipher_no_ciphers_available();
+      }
+    }
+  }
+  final[n] = 0;
+  free(c->ciphers);
+  c->ciphers = final;
+  mbedtls_ssl_conf_ciphersuites(&c->conf, c->ciphers);
+  return true;
+}
+
 static ScrTlsCli *scr_tls_cli_new2(ScrStr *host, bool reject_unauthorized, const char *ca,
                                     size_t ca_len, const char *crl, size_t crl_len,
                                     bool verify_optional) {
@@ -1149,6 +2073,7 @@ static void scr_tls_cli_free(ScrTlsCli *c) {
   mbedtls_ssl_config_free(&c->conf);
   mbedtls_ssl_session_free(&c->resume);
   scr_tls_alpn_free(c->alpn);
+  free(c->ciphers);
   mbedtls_x509_crt_free(&c->ca);
   mbedtls_x509_crl_free(&c->crl);
   mbedtls_x509_crt_free(&c->own);
@@ -2743,6 +3668,10 @@ static bool scr_tls_run_check_identity(ScrTlsSock *t) {
   return true;
 }
 
+/* Reports a resumed handshake whose offered session was captured without
+ * verification (defined with the client surface below). */
+static void scr_tls_resume_refused(ScrNetSocket *sock, uint32_t verdict);
+
 static int scr_tls_handshake(void *tctx) {
   ScrTlsSock *t = (ScrTlsSock *)tctx;
   t->handshake_started = true;
@@ -2779,6 +3708,14 @@ static int scr_tls_handshake(void *tctx) {
    * connection that established it): a pinning callback would otherwise be
    * handed an empty certificate and reject a valid resumption. */
   bool resumed = t->cli != NULL && t->cli->has_resume && !t->peer_cert_parsed;
+  /* A resumed handshake verified nothing: the verdict the offered session
+   * recorded stands, as Node/OpenSSL reports it. A server that declined
+   * resumption ran a full handshake, and that fresh verification is the
+   * one that counts. */
+  if (r == 0 && resumed && t->cli != NULL && t->cli->reject && t->cli->resume_verify != 0) {
+    scr_tls_resume_refused(t->sock, t->cli->resume_verify);
+    return -1;
+  }
   if (r == 0 && t->cli != NULL && t->cli->check_identity != NULL && !resumed) {
     t->handshake_done = true; /* the peer certificate is readable now */
     if (!scr_tls_run_check_identity(t)) return -1;
@@ -3165,19 +4102,38 @@ ScrNetServer *scr_https_create_server_sni(const char *cert, size_t cert_len, con
 
 /* ── the client surface (https.request) ──────────────────────────────── */
 
+/* Node/OpenSSL refuses to carry a session captured before its peer verified
+ * into a resumption that now verifies: a resumed handshake verifies nothing,
+ * so it fails with the verdict the session recorded. The error is the
+ * session's own verification result, with Node's openssl text and hint. */
+static void scr_tls_resume_refused(ScrNetSocket *sock, uint32_t verdict) {
+  static const char hint[] =
+      "; if the root CA is installed locally, try running Node.js with --use-system-ca";
+  const char *code = "UNABLE_TO_VERIFY_LEAF_SIGNATURE";
+  char text[160];
+  if (verdict & MBEDTLS_X509_BADCERT_EXPIRED) {
+    code = "CERT_HAS_EXPIRED";
+    snprintf(text, sizeof text, "certificate has expired");
+  } else if (verdict & MBEDTLS_X509_BADCERT_FUTURE) {
+    code = "CERT_NOT_YET_VALID";
+    snprintf(text, sizeof text, "certificate is not yet valid");
+  } else {
+    snprintf(text, sizeof text, "unable to verify the first certificate%s", hint);
+  }
+  scr_net_sock_transport_error_code(sock, text, code);
+}
+
 static void scr_tls_cli_wrap(ScrNetSocket *sock, void *ctx) {
   ScrTlsCli *cli = (ScrTlsCli *)ctx;
   ScrTlsSock *t = calloc(1, sizeof *t);
   if (!t) scr_tls_oom();
   mbedtls_ssl_init(&t->ssl);
   if (mbedtls_ssl_setup(&t->ssl, &cli->conf) != 0) scr_tls_oom();
-  /* the session option: offered for resumption from the first handshake. A
-   * session captured before its peer verified is not offered under settings
-   * that now verify: the full handshake re-checks the chain and fails the way
-   * the original verification did (Node/OpenSSL does not carry an unverified
-   * session into a verifying connection). */
-  if (cli->has_resume && !(cli->reject && cli->resume_verify != 0))
-    (void)mbedtls_ssl_set_session(&t->ssl, &cli->resume);
+  /* The session option: offered for resumption. A session captured before
+   * its peer verified carries that verdict if the server resumes it, and the
+   * handshake step reports it then; a server that declines resumption runs
+   * a fresh, verified handshake. */
+  if (cli->has_resume) (void)mbedtls_ssl_set_session(&t->ssl, &cli->resume);
   t->handshake_started = true; /* tls.connect starts the handshake at once */
   mbedtls_ssl_set_export_keys_cb(&t->ssl, &scr_tls_keylog_cb, t);
   /* NULL sends no SNI and skips mbedTLS's name check; the verify callback
@@ -3402,13 +4358,11 @@ static ScrTlsSock *scr_tls_cli_sock(ScrNetSocket *sock, ScrTlsCli *cli) {
   if (!t) scr_tls_oom();
   mbedtls_ssl_init(&t->ssl);
   if (mbedtls_ssl_setup(&t->ssl, &cli->conf) != 0) scr_tls_oom();
-  /* the session option: offered for resumption from the first handshake. A
-   * session captured before its peer verified is not offered under settings
-   * that now verify: the full handshake re-checks the chain and fails the way
-   * the original verification did (Node/OpenSSL does not carry an unverified
-   * session into a verifying connection). */
-  if (cli->has_resume && !(cli->reject && cli->resume_verify != 0))
-    (void)mbedtls_ssl_set_session(&t->ssl, &cli->resume);
+  /* The session option: offered for resumption. A session captured before
+   * its peer verified carries that verdict if the server resumes it, and the
+   * handshake step reports it then; a server that declines resumption runs
+   * a fresh, verified handshake. */
+  if (cli->has_resume) (void)mbedtls_ssl_set_session(&t->ssl, &cli->resume);
   t->handshake_started = true; /* tls.connect starts the handshake at once */
   mbedtls_ssl_set_export_keys_cb(&t->ssl, &scr_tls_keylog_cb, t);
   (void)mbedtls_ssl_set_hostname(&t->ssl, cli->hostname);
@@ -5394,7 +6348,7 @@ static bool scr_tls_alpn_dyn(const ScrDyn *v, char ***out) {
 static const char *const SCR_TLS_CONNECT_FENCED_OPTIONS[] = {
   "allowHalfOpen", "autoSelectFamily",
   "autoSelectFamilyAttemptTimeout", "certificateCompression", "checkServerIdentity",
-  "ciphers", "clientCertEngine", "dhparam", "ecdhCurve",
+  "clientCertEngine", "dhparam", "ecdhCurve",
   "enableTrace", "family", "fd", "hints", "highWaterMark",
   "honorCipherOrder", "keepAlive", "keepAliveInitialDelay",
   "localAddress", "localPort", "lookup", "minDHSize", "noDelay", "onread", "passphrase", "pfx",
@@ -5452,12 +6406,17 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
   ScrBytes *session_opt = NULL; /* options.session: the session to resume */
   const ScrStr *servername = NULL;
   const ScrStr *opt_host = NULL;
+  const ScrStr *ciphers = NULL; /* options.ciphers: the cipher string Node splits */
   char **alpn = NULL;
   const ScrDyn *alpn_value = NULL;
   const ScrDyn *timeout_value = NULL;
   int min_version = 12, max_version = 13;
   ScrNetSocket *wrap = NULL; /* options.socket: the open socket to take over */
   ScrDyn *check_identity = NULL; /* options.checkServerIdentity (+1) */
+  /* names derived below; declared here so the single failure exit can drop
+   * them whichever check it runs after */
+  ScrStr *localhost_fallback = NULL;
+  ScrStr *socket_host = NULL;
   bool ok = true;
   if (opts != NULL && opts->kind != SCR_DYN_UNDEF && opts->kind != SCR_DYN_NULL) {
     if (opts->kind != SCR_DYN_OBJ) {
@@ -5595,6 +6554,22 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
         }
         continue;
       }
+      if (strcmp(e.key, "ciphers") == 0) {
+        /* Node's validateString, then the OpenSSL cipher list parsed at
+         * context creation (Node's ERR_SSL_NO_CIPHER_MATCH for a list that
+         * names no suite). */
+        if (v->kind == SCR_DYN_STR) ciphers = v->v.str;
+        else {
+          scr_dyn_prop_type_fail("options.ciphers", "of type string", v);
+          ok = false;
+        }
+        continue;
+      }
+      if (strcmp(e.key, "ciphersuites") == 0) {
+        /* Node has no such tls.connect option: processCiphers ignores it
+         * entirely, whatever its value, so it neither applies nor refuses. */
+        continue;
+      }
       for (size_t k = 0; SCR_TLS_CONNECT_FENCED_OPTIONS[k] != NULL; k++) {
         if (strcmp(e.key, SCR_TLS_CONNECT_FENCED_OPTIONS[k]) == 0) {
           scr_tls_opt_fence("tls.connect", e.key,
@@ -5637,23 +6612,16 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
   }
   ScrStr *dial_host = (ScrStr *)(host != NULL && host->len > 0 ? host : opt_host);
   if (ok && !scr_net_host_chk(dial_host)) ok = false;
-  if (!ok) {
-    scr_tls_alpn_free(alpn);
-    scr_bytes_release(ca);
-    scr_bytes_release(crl);
-    scr_bytes_release(own_cert);
-    scr_bytes_release(own_key);
-    scr_dyn_release(check_identity);
-    scr_bytes_release(session_opt);
-    scr_closure_release(cb);
-    return NULL;
-  }
+  /* One exit releases every option resource this walk retained (ca, crl, the
+   * client certificate and key, the session, the identity verifier, the ALPN
+   * list, the callback and the derived names), so a new check added above
+   * cannot leave one of them behind. */
+  if (!ok) goto fail;
   /* SNI + verification see a non-empty servername when given, the host
    * name otherwise (Node's servername default); "" sends no SNI. */
   ScrStr *verify_host = dial_host;
-  ScrStr *localhost_fallback = NULL;
   /* over options.socket, the host that socket dialed (Node's socket._host) */
-  ScrStr *socket_host = verify_host == NULL && wrap != NULL ? scr_net_sock_dial_name(wrap) : NULL;
+  socket_host = verify_host == NULL && wrap != NULL ? scr_net_sock_dial_name(wrap) : NULL;
   if (socket_host != NULL) verify_host = socket_host;
   if (verify_host == NULL) {
     localhost_fallback = scr_str_new("localhost", 9);
@@ -5666,42 +6634,29 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
   if (wrap != NULL) {
     s = scr_net_sock_adopt(wrap);
     if (s == NULL) {
-      scr_tls_alpn_free(alpn);
-      scr_bytes_release(ca);
-      scr_bytes_release(own_cert);
-      scr_bytes_release(own_key);
-      scr_bytes_release(session_opt);
-      scr_closure_release(cb);
-      scr_str_release(localhost_fallback);
-      scr_str_release(socket_host);
       static const char msg[] =
           "tls.connect over a socket that is not connected, or is already wrapped, is not supported yet";
       scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "SC2020");
-      return NULL;
+      goto fail;
     }
   } else if (unix_path != NULL) {
     /* the Unix-socket TLS client: the same wrap over a path dial */
     s = scr_net_connect_path(unix_path, false);
-    if (cb) scr_net_sock_on_connect(s, cb, true); /* post-handshake */
+    if (cb) {
+      scr_net_sock_on_connect(s, cb, true); /* post-handshake */
+      cb = NULL; /* the socket's connect listener list owns it now */
+    }
   } else {
     ScrStr *dial_addr = dial_host != NULL ? scr_net_blocking_lookup(dial_host) : NULL;
     s = scr_net_connect(port, dial_addr, cb); /* cb fires post-handshake — secureConnect */
+    cb = NULL; /* the socket owns the connect listener, even when the dial failed */
     if (dial_addr) scr_str_release(dial_addr);
   }
   if (s == NULL) {
-    /* The dial refused the port with its exception pending and released
-     * the connect callback it took: no client transport exists yet, so
-     * every option this call still owns is released here. */
-    scr_tls_alpn_free(alpn);
-    scr_bytes_release(ca);
-    scr_bytes_release(crl);
-    scr_bytes_release(own_cert);
-    scr_bytes_release(own_key);
-    scr_dyn_release(check_identity);
-    scr_bytes_release(session_opt);
-    scr_str_release(localhost_fallback);
-    scr_str_release(socket_host);
-    return NULL;
+    /* A rejected dial port throws inside scr_net_connect and answers no
+     * socket; the shared exit releases every option this call still owns
+     * (the dial released the connect callback it took) before returning. */
+    goto fail;
   }
   ScrTlsCli *cli = scr_tls_cli_new2(verify_host, reject, scr_tls_ca_data(ca),
                                      ca != NULL ? ca->len : 0, scr_tls_crl_data(crl),
@@ -5714,6 +6669,15 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
      * fails the handshake; the caller's function decides the identity). */
     if (!cli->reject) mbedtls_ssl_conf_authmode(&cli->conf, MBEDTLS_SSL_VERIFY_OPTIONAL);
     mbedtls_ssl_conf_ca_chain(&cli->conf, cli->has_ca ? &cli->ca : scr_tls_system_ca(), NULL);
+  }
+  if (ciphers != NULL &&
+      !scr_tls_cli_apply_cipher_options(cli, ciphers, min_version, max_version)) {
+    /* Node throws this from tls.connect before the handshake starts; the
+     * socket built here is not handed out. */
+    scr_tls_cli_free(cli);
+    scr_net_sock_destroy(s);
+    scr_net_sock_release(s);
+    goto fail;
   }
   if (servername != NULL) scr_tls_cli_set_servername(cli, servername);
   if (session_opt != NULL) scr_tls_cli_set_session(cli, session_opt);
@@ -5737,6 +6701,21 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
   scr_bytes_release(ca);
   scr_bytes_release(crl);
   return s;
+
+  /* Every failure exit above lands here with the option walk's resources
+   * still owned; release all of them in one place. */
+fail:
+  scr_tls_alpn_free(alpn);
+  scr_bytes_release(ca);
+  scr_bytes_release(crl);
+  scr_bytes_release(own_cert);
+  scr_bytes_release(own_key);
+  scr_bytes_release(session_opt);
+  scr_dyn_release(check_identity);
+  scr_str_release(localhost_fallback);
+  scr_str_release(socket_host);
+  scr_closure_release(cb);
+  return NULL;
 }
 
 /* ── h2 over TLS (http2.createSecureServer / the https-authority client)
@@ -7091,9 +8070,9 @@ static bool scr_tls_dynh_get(ScrNetSocket *s, const char *key, ScrDyn **out) {
   ScrTlsSock *t = scr_tls_sock_of(s);
   if (t == NULL) return false; /* a plain socket: the net dispatch answers */
   if (strcmp(key, "authorized") == 0) {
-    bool a = t->established && t->cli != NULL && t->cli->verify_recorded &&
-             mbedtls_ssl_get_verify_result(&t->ssl) == 0;
-    *out = scr_dyn_new_bool(a);
+    /* the same answer the static member gives: a server socket's
+     * client-certificate verdict is a verdict too */
+    *out = scr_dyn_new_bool(scr_tls_sock_authorized(s));
     return true;
   }
   if (strcmp(key, "alpnProtocol") == 0) {
@@ -7101,15 +8080,13 @@ static bool scr_tls_dynh_get(ScrNetSocket *s, const char *key, ScrDyn **out) {
     return true;
   }
   if (strcmp(key, "authorizationError") == 0) {
-    if (!t->established || t->cli == NULL || !t->cli->verify_recorded ||
-        mbedtls_ssl_get_verify_result(&t->ssl) == 0) {
+    ScrStr *error = scr_tls_sock_auth_error(s);
+    if (error == NULL) {
       *out = scr_dyn_new_null();
       return true;
     }
-    const char *code = scr_tls_auth_code(t);
-    ScrStr *str = scr_str_new(code, strlen(code));
-    *out = scr_dyn_new_str(str);
-    scr_str_release(str);
+    *out = scr_dyn_new_str(error);
+    scr_str_release(error);
     return true;
   }
   return false;

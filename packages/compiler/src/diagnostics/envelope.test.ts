@@ -68,6 +68,56 @@ test("every diagnostic carries a category and a hint", () => {
   expect(hintOf(diag("SC1090", "m", 0, { hint: "specific" }))).toBe("specific");
 });
 
+test("an untyped-code hint keeps every named function in the structured envelope", () => {
+  const source = "function hot(x: any) {}\n";
+  const sources = new Map([["/src/main.ts", source]]);
+  const hint: ScrDiagnostic = diag(
+    "SC6101",
+    "1 function that likely runs often uses untyped values",
+    0,
+    {
+      severity: "warning",
+      dynamicTier: {
+        entries: [
+          {
+            name: "hot",
+            where: "main.ts:1",
+            loc: { file: "/src/main.ts", start: 0, end: 3 },
+            cause: null,
+            hot: "loop",
+          },
+        ],
+        packages: [{ name: "left-pad", functions: 2 }],
+      },
+    },
+  );
+  const envelope = buildEnvelope({
+    compilerVersion: "0.0.0",
+    entry: "/src/main.ts",
+    ok: true,
+    diagnostics: [],
+    warnings: [hint],
+    sourceTexts: sources,
+  });
+  expect(envelope.diagnostics[0]!.dynamicTier).toEqual({
+    entries: [
+      {
+        name: "hot",
+        where: "main.ts:1",
+        file: "/src/main.ts",
+        line: 1,
+        column: 1,
+        hot: "loop",
+        detail: "compiles to the dynamic tier, in a loop",
+      },
+    ],
+    packages: [{ name: "left-pad", functions: 2 }],
+  });
+  // The human message still carries only the first few entries; the field is
+  // the complete list a tool filters by file.
+  expect(envelope.diagnostics[0]!.message).toBe(hint.message);
+});
+
 test("the build envelope reports the phase that stopped the build", () => {
   const sources = new Map([["/src/main.ts", "let x = 1;\n"]]);
   const failed = buildEnvelope({

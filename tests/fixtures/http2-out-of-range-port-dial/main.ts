@@ -1,7 +1,8 @@
-// An out-of-range port in an http2 authority fails the dial's validation
-// before a socket exists: the runtime parses the authority itself, so both
-// the cleartext and the TLS authority throw the dial's catchable error and
-// the process keeps running.
+// An out-of-range port in an http2 authority is refused the way Node's URL
+// parser refuses it: the runtime parses the authority itself, so both the
+// cleartext and the TLS authority throw a catchable error and the process
+// keeps running. The numeric-port dial's own validation is pinned by
+// tests/corpus/out-of-range-port-dials.ts.
 import * as http2 from "node:http2";
 
 const attempt = (label: string, dial: () => unknown): void => {

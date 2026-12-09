@@ -569,10 +569,28 @@ interface StreamOptions {
    * _construct/_writev), applied with stream.setWritev and
    * stream.setConstruct right after construction. */
   extras: { name: string; cb: IrExpr }[];
+  /** Function-valued option hooks (`write`, `writev`, `transform`, `flush`,
+   * `final`): Node stores each on the instance as an own property, so the
+   * constructor also hands the same value to the stream hook state. */
+  hookValues: { name: string; value: IrExpr }[];
+  /** Method-shorthand option hooks: the source function lowered as an
+   * ordinary function value, which is the instance's own property a read
+   * answers while dispatch keeps the typed callback. */
+  hookShadows: { name: string; value: IrExpr }[];
   /** Present callbacks in canonical order with their flag bits. */
   flags: number;
   cbs: IrExpr[];
 }
+
+/** The five hook properties Node assigns from callable constructor options
+ * (option name -> instance property). */
+const STREAM_HOOK_OPTION_KEYS: ReadonlyMap<string, string> = new Map([
+  ["write", "_write"],
+  ["writev", "_writev"],
+  ["transform", "_transform"],
+  ["flush", "_flush"],
+  ["final", "_final"],
+]);
 
 /** The objectMode, readableObjectMode and writableObjectMode members of a
  * stream options literal (boolean literals; the sided keys count only on
@@ -760,7 +778,10 @@ function lowerStreamCallbackValue(
   which: string,
   node: ts.Expression,
   fullLen: number,
-): IrExpr {
+  /** Also answer the value for an instance read: evaluate it once into a
+   * hidden local the caller declares and use it for the adapter too. */
+  withRead = false,
+): { cb: IrExpr; dyn: IrExpr; decl: IrStmt | null } {
   const loc = locOf(node);
   const getRecord = (id: string) => lowerer.shapes.get(id);
   const getUnion = (id: string) => lowerer.unions.get(id);
@@ -801,7 +822,16 @@ function lowerStreamCallbackValue(
     Array.from({ length: fullLen }, () => DYN),
     VOID,
   );
-  return { kind: "dynCheck", value: cbDyn, type: adapterT, loc };
+  /* A constructor option's function value is evaluated once: the adapter and
+   * the instance read Node gives the option share it, so it goes through a
+   * hidden local the caller declares before the constructor call. A caller
+   * that only needs the adapter takes the value directly. */
+  if (!withRead)
+    return { cb: { kind: "dynCheck", value: cbDyn, type: adapterT, loc }, dyn: cbDyn, decl: null };
+  const local = lowerer.declareHiddenLocal("%hookOption", DYN);
+  const decl: IrStmt = { kind: "varDecl", localId: local.id, init: cbDyn, loc };
+  const ref = varRef(local.id, DYN, loc);
+  return { cb: { kind: "dynCheck", value: ref, type: adapterT, loc }, dyn: ref, decl };
 }
 
 /** A checked-dynamic options VALUE (the JS lane's `super(options)`
@@ -1044,6 +1074,8 @@ function parseStreamOptions(
     decodeStringsOff: false,
     writeEncoding: null,
     extras: [],
+    hookValues: [],
+    hookShadows: [],
     flags: 0,
     cbs: [],
   };
@@ -1138,10 +1170,17 @@ function parseStreamOptions(
           `the ${ctorName} option '${name}' as a function value`,
           "the stream",
         );
-        present.set(
+        const lowered = lowerStreamCallbackValue(
+          lowerer,
+          ctorName,
           name,
-          lowerStreamCallbackValue(lowerer, ctorName, name, valueNode, tuples[name]!.length),
+          valueNode,
+          tuples[name]!.length,
+          true,
         );
+        out.valueDecls.push(lowered.decl!);
+        present.set(name, lowered.cb);
+        if (STREAM_HOOK_OPTION_KEYS.has(name)) out.hookValues.push({ name, value: lowered.dyn });
         continue;
       }
       const full = tuples[name]!.map((t) => (t === "fn" ? null : t));
@@ -1178,6 +1217,15 @@ function parseStreamOptions(
           name,
           lowerStreamCallback(lowerer, name, fnNode, thisType, tuple, writesValues),
         );
+        if (STREAM_HOOK_OPTION_KEYS.has(name)) {
+          // The method is an own function value in Node. Lower it once more
+          // as an ordinary function (its call-site receiver is `this`) for
+          // the read; the machinery keeps the stream-bound callback above.
+          const value = lowerer.coerceToExpected(lowerer.lowerLambda(fnNode, true), DYN);
+          const local = lowerer.declareHiddenLocal("%hookShadow", DYN);
+          out.valueDecls.push({ kind: "varDecl", localId: local.id, init: value, loc });
+          out.hookShadows.push({ name, value: varRef(local.id, DYN, loc) });
+        }
       } finally {
         if (pinned) lowerer.stageSourceTypes.delete(pinned);
         if (anyChunk) lowerer.anySymbols.delete(anyChunk);
@@ -1448,6 +1496,8 @@ function streamCtorArgs(
   decodeStringsOff: boolean;
   writeEncoding: string | null;
   extras: { name: string; cb: IrExpr }[];
+  hookValues: { name: string; value: IrExpr }[];
+  hookShadows: { name: string; value: IrExpr }[];
 } {
   const shape = streamCtorShape(cls);
   const o = parseStreamOptions(
@@ -1486,6 +1536,8 @@ function streamCtorArgs(
     decodeStringsOff: o.decodeStringsOff,
     writeEncoding: o.writeEncoding,
     extras: o.extras,
+    hookValues: o.hookValues,
+    hookShadows: o.hookShadows,
   };
 }
 
@@ -1654,26 +1706,57 @@ export function lowerStreamNew(lowerer: Lowerer, expr: ts.NewExpression, info: C
       loc,
     };
   }
-  if (!parsed.decodeStringsOff && parsed.writeEncoding === null && parsed.extras.length === 0) {
+  if (
+    !parsed.decodeStringsOff &&
+    parsed.writeEncoding === null &&
+    parsed.extras.length === 0 &&
+    parsed.hookValues.length === 0 &&
+    parsed.hookShadows.length === 0
+  ) {
     return parsed.valueDecls.length > 0
       ? { kind: "seqExpr", stmts: parsed.valueDecls, result: built, type: thisType, loc }
       : built;
   }
   const fresh = lowerer.declareHiddenLocal("%stream", thisType);
-  const followUps = streamOptionFollowUps(
-    parsed,
-    () => varRef(fresh.id, thisType, loc),
-    thisType,
+  const recv = (): IrExpr => varRef(fresh.id, thisType, loc);
+  const followUps = streamOptionFollowUps(parsed, recv, thisType, loc);
+  // Node assigns a callable option hook onto the instance (`this._flush =
+  // options.flush`), so the same function value is the hook the machinery
+  // reads; the constructor keeps the typed callback it took.
+  const hookSets: IrStmt[] = parsed.hookValues.map((hook) => ({
+    kind: "exprStmt",
+    expr: {
+      kind: "libCall",
+      fn: "stream.setHookValue",
+      args: [recv(), strLit(STREAM_HOOK_OPTION_KEYS.get(hook.name)!, loc), hook.value],
+      type: VOID,
+      loc,
+    },
     loc,
-  );
+  }));
+  // A method-shorthand option's read value is the source function as an
+  // ordinary function value; dispatch keeps the constructor's typed callback.
+  const inlineSets: IrStmt[] = parsed.hookShadows.map((hook) => ({
+    kind: "exprStmt",
+    expr: {
+      kind: "libCall",
+      fn: "stream.setHookShadow",
+      args: [recv(), strLit(STREAM_HOOK_OPTION_KEYS.get(hook.name)!, loc), hook.value],
+      type: VOID,
+      loc,
+    },
+    loc,
+  }));
   return {
     kind: "seqExpr",
     stmts: [
       ...parsed.valueDecls,
       { kind: "varDecl", localId: fresh.id, init: built, loc },
       ...followUps,
+      ...hookSets,
+      ...inlineSets,
     ],
-    result: varRef(fresh.id, thisType, loc),
+    result: recv(),
     type: thisType,
     loc,
   };
@@ -1887,6 +1970,52 @@ function streamMethodWrapper(
   }
 }
 
+/** The five hook callbacks a constructor option can set: Node assigns each
+ * to the instance as its own property (`this._write = options.write`), so
+ * the machinery reads it there. */
+const STREAM_HOOK_OPTIONS: ReadonlySet<string> = new Set([
+  "write",
+  "final",
+  "transform",
+  "flush",
+  "writev",
+]);
+
+/** Whether `node` is an options literal naming one of the five hook
+ * callbacks this class's constructor accepts. */
+function literalCarriesStreamHookOption(
+  node: ts.ObjectLiteralExpression,
+  shape: { accepted: readonly string[] },
+): boolean {
+  let hook = false;
+  for (const prop of node.properties.nodes) {
+    if (
+      !ts.isMethodDeclaration(prop) &&
+      !ts.isPropertyAssignment(prop) &&
+      !ts.isShorthandPropertyAssignment(prop)
+    )
+      continue;
+    const name = prop.name;
+    const text = ts.isIdentifier(name) || ts.isStringLiteral(name) ? name.text : null;
+    // The dyn-options twin refuses `signal`; a literal carrying one keeps
+    // the static path, which applies it with addAbortSignal. The whole
+    // literal is scanned: a hook before `signal` must not decide first.
+    if (text === "signal") return false;
+    if (text === null || !STREAM_HOOK_OPTIONS.has(text)) continue;
+    if (text === "writev" || shape.accepted.includes(text)) hook = true;
+  }
+  return hook;
+}
+
+/** The five underscore hook methods an instance assignment can set. */
+const STREAM_HOOK_METHODS: ReadonlySet<string> = new Set([
+  "_flush",
+  "_final",
+  "_transform",
+  "_write",
+  "_writev",
+]);
+
 /** `super(options?)` in a class whose direct base chain lands on a
  * runtime stream class: lowers to the stream.init libCall over `this`
  * (the emitted allocation already stamped the subclass vtable and
@@ -1932,7 +2061,21 @@ export function lowerStreamSuperCall(
   };
   const thisRef = (): IrExpr => ({ kind: "varRef", localId: thisLocal.id, type: thisType, loc });
   if (argNodes[0] !== undefined) {
-    const dynOpts = dynOptionsValue(lowerer, argNodes[0]);
+    let dynOpts = dynOptionsValue(lowerer, argNodes[0]);
+    if (dynOpts === null) {
+      // A literal that carries one of the five hook callbacks takes the
+      // dyn-options twin: the option is Node's own instance property, and
+      // the runtime stores it in the hook state the machinery reads (the
+      // class's overridden method stays the fallback).
+      const followed = followOptionsArg(lowerer, argNodes[0]);
+      if (
+        followed !== null &&
+        followed !== undefined &&
+        ts.isObjectLiteralExpression(followed) &&
+        literalCarriesStreamHookOption(followed, shape)
+      )
+        dynOpts = lowerDynObjectLiteral(lowerer, followed);
+    }
     if (dynOpts !== null) {
       // The dyn-options twin: the runtime walks the record; the class's
       // overridden underscore methods ride as FALLBACK wrappers (an
@@ -2151,6 +2294,50 @@ export function lowerStreamUnderscoreAssign(
   const tuples = cbTuples(lowerer);
   let cb: IrExpr;
   const rhs = expr.right;
+  /* Node assigns whatever value the program gives as the instance's own
+   * property, a function included: the machinery reads it back from there
+   * at call time, and a delete removes it. Define the value on the stream
+   * hook state rather than only in a machinery callback slot, so a
+   * function assignment is the same own property a define makes: reads
+   * answer it, the machinery runs it, and a delete takes it away. */
+  if (STREAM_HOOK_METHODS.has(methodName)) {
+    const value = lowerer.lowerExpr(rhs);
+    const descriptor: IrExpr = {
+      kind: "dynObjLit",
+      type: DYN,
+      loc,
+      fields: [
+        {
+          key: { kind: "strLit", value: "value", type: STRING, loc },
+          value: lowerer.coerceToExpected(value, DYN),
+        },
+        ...["writable", "enumerable", "configurable"].map((flag) => ({
+          key: { kind: "strLit" as const, value: flag, type: STRING, loc },
+          value: {
+            kind: "dynFrom" as const,
+            value: { kind: "boolLit" as const, value: true, type: BOOL, loc },
+            type: DYN,
+            loc,
+          },
+        })),
+      ],
+    };
+    return {
+      kind: "exprStmt",
+      expr: {
+        kind: "libCall",
+        fn: "dyn.defineProperty",
+        args: [
+          lowerer.coerceToExpected(recv, DYN),
+          lowerer.coerceToExpected({ kind: "strLit", value: methodName, type: STRING, loc }, DYN),
+          descriptor,
+        ],
+        type: DYN,
+        loc,
+      },
+      loc,
+    };
+  }
   if (ts.isFunctionExpression(rhs) || ts.isArrowFunction(rhs)) {
     const full = tuples[which]!.map((t) => (t === "fn" ? null : t));
     const { funcType } = lowerer.lambdaSignature(rhs);
@@ -2167,7 +2354,7 @@ export function lowerStreamUnderscoreAssign(
     });
     cb = lowerStreamCallback(lowerer, which, rhs, thisType, tuple);
   } else {
-    cb = lowerStreamCallbackValue(lowerer, clsName, which, rhs, tuples[which]!.length);
+    cb = lowerStreamCallbackValue(lowerer, clsName, which, rhs, tuples[which]!.length).cb;
   }
   const SET_FNS: Record<string, IrLibFn> = {
     read: "stream.setRead",

@@ -62,7 +62,12 @@ function emitDynDestrCheck(host: LlvmEmitterContext, e: ExprOf<"dynDestrCheck">)
   // RequireObjectCoercible with V8's destructuring TypeError. dyn
   // values check in the runtime helper and pass through unchanged.
   const v = host.emitExpr(e.value);
-  const first = e.firstProp !== undefined ? host.cstr(e.firstProp) : "null";
+  // The first property is message TEXT: a quoted key may hold an embedded
+  // NUL (`{ "a\u0000b": x } = null`), which V8 prints verbatim, so the key
+  // travels as an immortal interned ScrStr — its length, not a terminator,
+  // bounds it. The source spelling is lowered source text and stays a C
+  // string.
+  const first = e.firstProp !== undefined ? host.internLiteral(e.firstProp) : "null";
 
   const helper = host.dyn.dynDestrCheckHelper();
   B.line(`call void @${helper}(ptr ${v.name}, ptr ${host.cstr(e.spelling)}, ptr ${first})`);

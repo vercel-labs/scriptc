@@ -221,6 +221,21 @@ static void scr_ws_emit_type(ScrWs *ws, const char *type) {
   scr_dyn_release(self);
 }
 
+/* A failed connection dispatches Node's ErrorEvent: the plain Event fields
+ * with an (empty) message and an error member. */
+static void scr_ws_emit_error(ScrWs *ws) {
+  scr_et_broadcast_install();
+  ScrDyn *self = scr_ws_self(ws);
+  if (self != NULL) {
+    ScrDyn *event = scr_event_new_error("", 0, NULL);
+    if (event != NULL) {
+      scr_et_dispatch(ws->et, self, event);
+      scr_dyn_release(event);
+    }
+  }
+  scr_dyn_release(self);
+}
+
 static void scr_ws_emit_close(ScrWs *ws, int64_t code, ScrStr *reason, bool was_clean) {
   if (ws->close_dispatched) return;
   ws->close_dispatched = true;
@@ -246,7 +261,7 @@ static void scr_ws_fail_impl(ScrWs *ws) {
   }
   scr_ws_destroy_socket(ws);
   if (ws->ready_state == SCR_WS_OPEN || ws->ready_state == SCR_WS_CONNECTING)
-    scr_ws_emit_type(ws, "error");
+    scr_ws_emit_error(ws);
   ScrStr *empty = scr_str_new("", 0);
   scr_ws_emit_close(ws, 1006, empty, false);
   scr_str_release(empty);
@@ -268,7 +283,7 @@ static void scr_ws_fail_close_impl(ScrWs *ws, int code) {
   }
   ws->discard = true;
   scr_ws_destroy_socket(ws);
-  scr_ws_emit_type(ws, "error");
+  scr_ws_emit_error(ws);
   ScrStr *empty = scr_str_new("", 0);
   scr_ws_emit_close(ws, 1006, empty, false);
   scr_str_release(empty);
@@ -337,7 +352,7 @@ static void scr_ws_fail_utf8_impl(ScrWs *ws) {
   }
   ws->discard = true;
   scr_ws_destroy_socket(ws);
-  scr_ws_emit_type(ws, "error");
+  scr_ws_emit_error(ws);
   ScrStr *empty = scr_str_new("", 0);
   scr_ws_emit_close(ws, 1006, empty, false);
   scr_str_release(empty);
@@ -709,7 +724,7 @@ static void scr_ws_on_eof_impl(void *ctx) {
   /* A peer that goes away without a close frame is an unclean closure:
    * Node reports 'error' before the 1006 'close', whether the client was
    * open or already closing. */
-  scr_ws_emit_type(ws, "error");
+  scr_ws_emit_error(ws);
   ScrStr *empty = scr_str_new("", 0);
   scr_ws_emit_close(ws, 1006, empty, false);
   scr_str_release(empty);
@@ -1006,7 +1021,7 @@ static ScrDyn *scr_ws_invoke(void *ptr, ScrDyn *self, const char *method, ScrDyn
       if (!ws->discard) {
         ws->discard = true;
         scr_ws_destroy_socket(ws);
-        scr_ws_emit_type(ws, "error");
+        scr_ws_emit_error(ws);
         ScrStr *empty = scr_str_new("", 0);
         scr_ws_emit_close(ws, 1006, empty, false);
         scr_str_release(empty);

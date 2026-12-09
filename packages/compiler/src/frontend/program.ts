@@ -9697,6 +9697,11 @@ function preflightGate7(load: LoadResult): PreflightGate {
       jsSymbolKeyedClassName(program, d)
     )
       return null;
+    // A JavaScript class may redeclare an inherited field without an
+    // initializer: Node defines the own property again as undefined at this
+    // class's field position. TypeScript's TS2612 asks for an initializer;
+    // the lowering resets the shared slot instead.
+    if (d.code === 2612 && d.fileName !== undefined && isJsSourceFileName(d.fileName)) return null;
     // A JavaScript source's `refuse`/`rewrite` code names the construct
     // scriptc does not lower (tsc-codes.ts): the user sees what is missing
     // instead of TypeScript's opinion about legal JavaScript.

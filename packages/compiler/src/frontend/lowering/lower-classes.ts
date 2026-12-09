@@ -1859,6 +1859,13 @@ function inheritedJsFieldType(
   type: IrType,
 ): IrType {
   for (const expression of lowerer.inheritedJsFieldWrites.get(decl)?.get(name) ?? []) {
+    if (expression === null) {
+      // A bare redeclaration in a descendant defines `undefined` at that
+      // class's field position, so the shared slot must hold undefined.
+      const widened = lowerer.withUndefinedArmOf(type) ?? DYN;
+      if (!typeEquals(type, widened)) type = widened;
+      continue;
+    }
     // Keep one shared layout, including sibling subclasses. A descendant
     // initializer that exceeds the base slot needs checked JS storage.
     if (!typeEquals(type, jsFieldInitializerType(lowerer, type, expression))) return DYN;
@@ -4453,8 +4460,20 @@ export function collectClassShapeInner(
             `${dynFieldTypeSpelling(lowerer, member.name)}-typed class fields`,
           );
         }
+        // A JavaScript class field without an initializer is [[Define]]d as
+        // `undefined` at its declaration position, before the constructor
+        // body runs. The widened type (`T | undefined`, or the checked-
+        // dynamic type) stores that value; the field-order statement below
+        // records the own property at the same position Node defines it.
         const undefinedInitializer =
-          type.kind === "dyn" && !member.initializer ? locOf(member) : undefined;
+          isJsSourceFile(ts.getSourceFileOfNode(member)) &&
+          !member.initializer &&
+          (type.kind === "dyn" ||
+            (type.kind === "union" && lowerer.armTag(type.unionId, UNDEFINED_T) >= 0))
+            ? locOf(member)
+            : type.kind === "dyn" && !member.initializer
+              ? locOf(member)
+              : undefined;
         if (fields.has(member.name.text)) {
           // REDECLARING an inherited field: Node [[Define]]s the OWN
           // property again when THIS class's field initializers run
@@ -4468,7 +4487,23 @@ export function collectClassShapeInner(
           // JS dyn redeclaration resets the existing slot to undefined.
           // Other bare or type-changing redeclarations keep the fence.
           const baseType = fields.get(member.name.text)!;
-          if ((member.initializer || type.kind === "dyn") && typeEquals(type, baseType)) {
+          // A JavaScript bare redeclaration defines `undefined` at this
+          // class's field position over a base slot that may already hold a
+          // value; the slot was widened with it before collection.
+          const jsBareRedeclare =
+            isJsSourceFile(ts.getSourceFileOfNode(member)) &&
+            !member.initializer &&
+            !ts.isPrivateIdentifier(member.name);
+          if (
+            jsBareRedeclare &&
+            (baseType.kind === "dyn" ||
+              (baseType.kind === "union" && lowerer.armTag(baseType.unionId, UNDEFINED_T) >= 0))
+          )
+            type = baseType;
+          if (
+            (member.initializer || type.kind === "dyn" || jsBareRedeclare) &&
+            typeEquals(type, baseType)
+          ) {
             fieldOrder.push({
               name: member.name.text,
               type,
@@ -6145,6 +6180,16 @@ export function collectClassShapeInner(
 
     if (isJsSourceFile(ts.getSourceFileOfNode(decl))) {
       widenJsFieldsForUndefinedWrites(lowerer, decl, fields, fieldOrder, runtimeOptionalFields);
+      // A slot an inherited bare redeclaration widened (a descendant
+      // defines the field as undefined at its own position) holds undefined
+      // at run time; this class's own reads of it must keep the stored
+      // union, like the local widenings above. A method returning the field
+      // then crosses as a checked value instead of converting the slot's
+      // undefined to its inferred stem and aborting.
+      for (const [name, t] of fields) {
+        if (t.kind === "union" && lowerer.armTag(t.unionId, UNDEFINED_T) >= 0)
+          runtimeOptionalFields.add(name);
+      }
       // The member loop above ran before the constructor scan settled the
       // field slots, so a method returning a runtime-optional field (`return
       // this.ready` after `this.ready = void 0`) still carries the checker's
@@ -11230,8 +11275,8 @@ export function collectInheritedJsFieldWrites(
         !node.heritageClauses?.nodes.length
       )
         return;
-      const writes = new Map<string, ts.Expression[]>();
-      const addWrite = (name: string, expression: ts.Expression): void => {
+      const writes = new Map<string, (ts.Expression | null)[]>();
+      const addWrite = (name: string, expression: ts.Expression | null): void => {
         const existing = writes.get(name);
         if (existing) existing.push(expression);
         else writes.set(name, [expression]);
@@ -11265,12 +11310,12 @@ export function collectInheritedJsFieldWrites(
           member.modifiers?.nodes.some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword)
         )
           continue;
-        if (ts.isPropertyDeclaration(member) && member.initializer) {
+        if (ts.isPropertyDeclaration(member)) {
           const name = ts.isPrivateIdentifier(member.name)
             ? null
             : classMemberNameOf(lowerer, member.name);
-          if (name !== null) addWrite(name, member.initializer);
-          scan(member.initializer);
+          if (name !== null) addWrite(name, member.initializer ?? null);
+          if (member.initializer) scan(member.initializer);
         }
         if (
           ts.isConstructorDeclaration(member) ||
@@ -13026,12 +13071,18 @@ export function fieldInitStmts(lowerer: Lowerer, info: ClassInfo, thisLocal: IrL
     }
     if (f.undefinedInitializer) {
       const loc = f.undefinedInitializer;
+      // The slot's own let-undefined spelling: the checked-dynamic undefined
+      // for a dyn slot, the interned undefined arm for `T | undefined`.
+      const value =
+        f.type.kind === "dyn"
+          ? dynUndefinedExpr(loc)
+          : (lowerer.wrappedUndefined(f.type, loc) ?? dynUndefinedExpr(loc));
       out.push({
         kind: "fieldSet",
         obj: { kind: "varRef", localId: thisLocal.id, type: thisType, loc },
         className: info.def.name,
         field: f.name,
-        value: dynUndefinedExpr(loc),
+        value,
         define: true,
         loc,
       });

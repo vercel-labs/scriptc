@@ -900,6 +900,15 @@ function lowerComputedCallableClassMemberCall(
   loc: SrcLoc,
 ): IrExpr | null {
   if (receiver.type.kind !== "object") return null;
+  // The fast path carries plain arguments only. Decide that BEFORE lowering
+  // anything: the caller falls back to the checked-dynamic call on a null
+  // answer, and that fallback lowers the receiver's key and arguments
+  // again. Lowering first and returning null here charged every nested
+  // subtree twice per level. A spread has no fast-path lowering, so it is
+  // syntactically knowable up front.
+  for (const argument of expr.arguments.nodes) {
+    if (ts.isSpreadElement(argument)) return null;
+  }
   const objectType = receiver.type;
   const stmts: IrStmt[] = [];
   const savedReceiver = lowerer.declareHiddenLocal("%callableReceiver", DYN);
@@ -925,7 +934,6 @@ function lowerComputedCallableClassMemberCall(
   });
   const argumentLocals: IrExpr[] = [];
   for (const argument of expr.arguments.nodes) {
-    if (ts.isSpreadElement(argument)) return null;
     const value = lowerer.lowerExpr(argument);
     const saved = lowerer.declareHiddenLocal("%callableArg", value.type);
     stmts.push({ kind: "varDecl", localId: saved.id, init: value, loc });
@@ -14885,7 +14893,11 @@ function lowerObjLitGenericMethodCall(
     // instead of the object-literal wording when the method lives on an
     // interface.
     const onInterface = propSym.declarations.some(
-      (d) => d.parent !== undefined && ts.isInterfaceDeclaration(d.parent),
+      (d) =>
+        d.parent !== undefined &&
+        (ts.isInterfaceDeclaration(d.parent) ||
+          ts.isTypeAliasDeclaration(d.parent) ||
+          ts.isTypeLiteralNode(d.parent)),
     );
     // A receiver held as a checked-dynamic value (a class-backed interface)
     // dispatches by name to the runtime object's member, which a generic

@@ -3,10 +3,15 @@
 // is not offered and so is never negotiated. `kRSA` covers the static-RSA
 // key-exchange suites, `aRSA` every RSA-authenticated suite (static-RSA and
 // ECDHE-RSA), and `SHA1` the CBC-SHA1 suites; `3DES` covers no suite this
-// engine offers and changes nothing. A list that names a suite and then
-// excludes it is empty, which is Node's ERR_SSL_NO_CIPHER_MATCH, and a list
-// whose remaining suites the server cannot use fails the handshake. The
-// expected output is Node 24's.
+// engine offers and changes nothing. A `+` inside a rule names the
+// intersection of its classes: `!kRSA+AES` drops the static-RSA AES suites
+// and leaves the ECDHE ones, an intersection with no suite here
+// (`kRSA+CHACHA20`) changes nothing, and one that keeps the named suite
+// (`!AES+ECDHE`) leaves it. The rules after an intersection are rules of
+// their own, so `!AES+ECDHE!kRSA` still excludes the static-RSA suites. A
+// list that names a suite and then excludes it is empty, which is Node's
+// ERR_SSL_NO_CIPHER_MATCH, and a list whose remaining suites the server
+// cannot use fails the handshake. The expected output is Node 24's.
 import { readFileSync } from "node:fs";
 import * as tls from "node:tls";
 
@@ -124,6 +129,42 @@ async function main(): Promise<void> {
   const ecPort = await listen(ec);
 
   await attempt("kRSA removes static RSA", rsaPort, "AES128-SHA:!kRSA", "TLSv1.2");
+  await attempt(
+    "kRSA+AES removes a static RSA suite",
+    rsaPort,
+    "AES128-SHA:!kRSA+AES",
+    "TLSv1.2",
+  );
+  await attempt(
+    "kRSA+AES keeps ECDHE-RSA",
+    rsaPort,
+    "ECDHE-RSA-AES128-GCM-SHA256:!kRSA+AES",
+    "TLSv1.2",
+  );
+  await attempt(
+    "kRSA+SHA1 keeps GCM",
+    rsaPort,
+    "ECDHE-RSA-AES128-GCM-SHA256:!kRSA+SHA1",
+    "TLSv1.2",
+  );
+  await attempt(
+    "kRSA+CHACHA20 changes nothing",
+    rsaPort,
+    "ECDHE-RSA-AES128-GCM-SHA256:!kRSA+CHACHA20",
+    "TLSv1.2",
+  );
+  await attempt(
+    "an intersection keeps a suite outside it",
+    rsaPort,
+    "AES128-SHA:!AES+ECDHE",
+    "TLSv1.2",
+  );
+  await attempt(
+    "a rule after an intersection still applies",
+    rsaPort,
+    "AES128-SHA:!AES+ECDHE!kRSA",
+    "TLSv1.2",
+  );
   await attempt(
     "kRSA keeps ECDHE-RSA",
     rsaPort,

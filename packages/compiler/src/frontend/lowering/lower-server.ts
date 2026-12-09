@@ -4,7 +4,11 @@ import { knownBufEncoding } from "./containers/bytes.js";
 import { dynUndefinedExpr, boolLit, numLit, strLit, varRef } from "../../ir/build.js";
 
 import * as ts from "../ts7/adapter.js";
-import { withoutParentheses, withoutParenthesesAssertions } from "../outer-expressions.js";
+import {
+  withoutParentheses,
+  withoutParenthesesAsSatisfiesNonNull,
+  withoutParenthesesAssertions,
+} from "../outer-expressions.js";
 import type { Lowerer } from "./lowerer.js";
 import { ladderFenceExpr } from "./lowerer.js";
 import type { FnCtx } from "./function-context.js";
@@ -105,6 +109,38 @@ function chainingResultDiscarded(lowerer: Lowerer, call: ts.CallExpression): boo
   const arrowT = lowerer.mapTypeOf(lowerer.typeOf(call.parent));
   if (arrowT === null || arrowT.kind !== "func") return true;
   return arrowT.ret.kind === "void" || arrowT.ret.kind === "undefinedT";
+}
+
+/** The event argument of off/removeListener is read from its literal type,
+ * but Node still evaluates it before the removal: `req.off(next(), cb)` runs
+ * next(), and a throw there stops the call with the listener still
+ * registered. The selector is lowered ahead of the removal, with the
+ * receiver staged first so evaluation keeps source order (receiver, event,
+ * listener). Only literal syntax is dropped from that evaluation: a binding
+ * read can still be in its temporal dead zone, and Node throws the catchable
+ * ReferenceError for it. */
+function withEvaluatedEventSelector(
+  lowerer: Lowerer,
+  eventNode: ts.Expression,
+  receiver: IrExpr,
+  build: (receiver: IrExpr) => IrExpr,
+): IrExpr {
+  const literal = withoutParenthesesAsSatisfiesNonNull(eventNode);
+  if (ts.isStringLiteral(literal) || ts.isNoSubstitutionTemplateLiteral(literal)) {
+    return build(receiver);
+  }
+  const staged = lowerer.declareHiddenLocal("%offReceiver", receiver.type);
+  const selector = lowerer.lowerExpr(eventNode);
+  const stmts: IrStmt[] = [
+    { kind: "varDecl", localId: staged.id, init: receiver, loc: receiver.loc },
+  ];
+  // A bare unitLit is not a valid IR expression statement (SC9001), and it
+  // has no effect to keep either.
+  if (selector.kind !== "unitLit") {
+    stmts.push({ kind: "exprStmt", expr: selector, loc: selector.loc });
+  }
+  const result = build(varRef(staged.id, receiver.type, receiver.loc));
+  return { kind: "seqExpr", stmts, result, type: result.type, loc: result.loc };
 }
 
 function lowerExactReusePort(lowerer: Lowerer, value: IrExpr, node: ts.Node): IrExpr {
@@ -12088,13 +12124,13 @@ function lowerHttpReqMethodCall(
     if (listener.type.kind !== "func") {
       lowerer.unsupported("SC1090", args[1]!, `req.${name} with a listener that is not a function`);
     }
-    return {
+    return withEvaluatedEventSelector(lowerer, args[0]!, receiver, (removalReceiver) => ({
       kind: "libCall",
       fn: "http.reqOff",
-      args: [receiver, listener, numLit(kind!, loc)],
+      args: [removalReceiver, listener, numLit(kind!, loc)],
       type: VOID,
       loc,
-    };
+    }));
   }
   if ((name === "on" || name === "once" || name === "addListener") && args.length === 2) {
     requireStatementPosition(lowerer, call, `req.${name}(...)`);
@@ -13380,13 +13416,13 @@ function lowerHttpResMethodCall(
     if (listener.type.kind !== "func") {
       lowerer.unsupported("SC1090", args[1]!, `res.${name} with a listener that is not a function`);
     }
-    return {
+    return withEvaluatedEventSelector(lowerer, args[0]!, receiver, (removalReceiver) => ({
       kind: "libCall",
       fn: "http.resOff",
-      args: [receiver, listener, numLit(kind!, loc)],
+      args: [removalReceiver, listener, numLit(kind!, loc)],
       type: VOID,
       loc,
-    };
+    }));
   }
   if ((name === "on" || name === "once" || name === "addListener") && args.length === 2) {
     requireStatementPosition(lowerer, call, `res.${name}(...)`);

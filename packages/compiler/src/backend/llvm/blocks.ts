@@ -9,6 +9,7 @@
  * code after it); here the lines are DROPPED instead, and emitStmts skips
  * whole statements once the current block is terminated, so no dropped
  * definition can leak into a later block. */
+import { sanitizeLlvmComments } from "../literals.js";
 import { UNWIND_RESUME, UNWIND_SLOT } from "./unwind-abi.js";
 
 /** An inline dyn release call, and the comment that marks one emitted
@@ -71,7 +72,7 @@ export class BlockBuilder {
     if (this.cur.term === null) {
       const call = this.unmergedCalls && s.startsWith("call ") ? `${s} nomerge` : s;
       const marked = this.loopDepth > 0 && s.startsWith(DYN_RELEASE_CALL) ? call + LOOP_SITE : call;
-      this.cur.lines.push(`  ${this.withDebugLocation(marked)}`);
+      this.cur.lines.push(`  ${this.withDebugLocation(sanitizeLlvmComments(marked))}`);
     }
   }
 

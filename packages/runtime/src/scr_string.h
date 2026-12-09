@@ -43,7 +43,9 @@
 #else
 #define SCR_STR_HASH_CACHE 0
 #endif
+#ifndef SCR_STR_MAX_CAP
 #define SCR_STR_MAX_CAP ((size_t)0x7fffffff)
+#endif
 
 /* Node 24's maximum string length in UTF-16 code units: V8's
  * String::kMaxLength and buffer.constants.MAX_STRING_LENGTH (2^29 - 24).
@@ -186,6 +188,21 @@ ScrStr *scr_str_new(const char *bytes, size_t len); /* returns +1 */
 /* The shared empty string: immortal, so retain and release are no-ops on
  * it. Builders that may produce an empty field take this instead of
  * allocating one per call. */
+/* Whether a string holding `units` UTF-16 code units fits the maximum
+ * length. */
+static inline bool scr_str_units_fit(size_t units) { return units <= SCR_STR_MAX_UNITS; }
+
+/* Throw Node's catchable RangeError for a string past the maximum length
+ * (scr_string.c). The operation that was building it returns the empty
+ * string, which generated code never observes: it polls the pending
+ * exception after the call. */
+SCR_COLD void scr_str_throw_too_long(void);
+
+/* The UTF-16 length of s in code units, as .length reads it: a proven-ASCII
+ * string answers its byte length, and a long non-ASCII one is counted once
+ * and remembered (scr_string.c). */
+size_t scr_str_units_count(const ScrStr *s);
+
 ScrStr *scr_str_empty_value(void); /* +1 semantics, never freed */
 /* A +1 string for a byte span: an empty or one-character ASCII span shares
  * immortal storage, a 2-4 byte span shares the per-thread tiny-span table,

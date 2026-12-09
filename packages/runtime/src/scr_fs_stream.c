@@ -763,6 +763,14 @@ static ScrStream *scr_fss_new(const ScrDyn *path, const ScrDyn *opts_in, bool re
     scr_stream_release(same);
   }
 #endif
+  /* A getter that threw while the options were read leaves its exception
+   * pending: Node never opens the path — with the default 'w' flags the open
+   * truncates an existing file — so the construct hook is never scheduled. */
+  if (scr_exc_pending()) {
+    scr_stream_release(s);
+    s = NULL;
+    goto fail;
+  }
   scr_stream_construct(s, scr_fss_hook((void *)&scr_fss_construct), &scr_fss_construct);
   if (unknown_encoding) {
     /* Node's constructor has already scheduled _construct when

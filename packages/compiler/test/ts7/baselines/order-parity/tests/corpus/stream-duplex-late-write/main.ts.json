@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/stream-duplex-late-write/main.ts"
+ ],
+ "diags": []
+}

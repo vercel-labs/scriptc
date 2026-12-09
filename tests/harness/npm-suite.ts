@@ -175,6 +175,7 @@ const TIMEOUTS: Record<string, number> = {
   undici7: 600_000,
   undici8: 600_000,
   "zod4-boundary": 900_000,
+  "zod4-to-json-schema": 900_000,
   "zod4-record": 900_000,
   zod3: 600_000,
   "zod3-adoption": 600_000,

@@ -1,5 +1,4 @@
 import { keyedHelperName } from "./stable-names.js";
-import { shadowedCollectionMember } from "./handle-properties.js";
 import * as ts from "../ts7/adapter.js";
 import { InternalCompilerError } from "../../errors.js";
 import { typeKey } from "../type-mapper.js";
@@ -19,6 +18,12 @@ import {
   type SrcLoc,
 } from "../../ir/ir.js";
 import { arrayValueStore } from "./array-values.js";
+import { siteRunsBeforeWriteNodes } from "./builtin-member-readers.js";
+import {
+  builtinMemberMayBeWritten,
+  builtinUnknownKeyPrototypeWrites,
+} from "./builtin-member-writes.js";
+import { handleMemberGranted, shadowedCollectionMember } from "./handle-properties.js";
 import { iteratorCanStep, iteratorValue } from "./iterator-consumption.js";
 import { newFnCtx, type Lowerer } from "./lowerer.js";
 
@@ -721,8 +726,10 @@ function cursorConsumption(
  * The fold applies only while the member is the builtin view: a Map the
  * program's JavaScript gave an own `keys` or `values` member (a grant) is
  * declined by collectionInput, and the chain lowers as the ordinary member
- * read and call, which dispatch through the handle's box. Null for any other
- * read. */
+ * read and call, which dispatch through the handle's box. A member the
+ * program replaces on Map.prototype keeps the ordinary call too — through the
+ * prototype object, or under a computed key, where a chain that may run after
+ * the write is refused. Null for any other read. */
 export function lowerCollectionIteratorFirstValue(
   lowerer: Lowerer,
   expr: ts.PropertyAccessExpression,
@@ -747,6 +754,28 @@ export function lowerCollectionIteratorFirstValue(
     (input.selection !== "keys" && input.selection !== "values")
   )
     return null;
+  // A map member the program's JavaScript installs on the instance (an own
+  // `values` written or defined through the handle's checked-dynamic box)
+  // is observable through the iterator call: the ordinary lowering reroutes
+  // such a member through that box, so the fold leaves the chain to the
+  // shadow-aware dispatch instead of reading native storage.
+  if (handleMemberGranted(lowerer, input.source, input.selection)) return null;
+  // A member the program replaces on Map.prototype is invisible to the native
+  // read below: the typed chain never reads the prototype object, and the
+  // checked-dynamic call reaches the map's own method. A named write is
+  // refused where the program also reads that member natively (SC1092), so
+  // the ordinary call is kept there; a write under a computed key names no
+  // member, so a chain that may run after it is refused at the chain.
+  if (builtinMemberMayBeWritten(lowerer, "Map.prototype", input.selection)) return null;
+  const prototypeWrites = builtinUnknownKeyPrototypeWrites(lowerer, "Map.prototype");
+  if (prototypeWrites.length > 0 && !siteRunsBeforeWriteNodes(expr, prototypeWrites))
+    lowerer.unsupported(
+      "SC1090",
+      expr,
+      `map.${input.selection}().next().value over a program that writes a member of 'Map.prototype' under a computed key, which may replace '${input.selection}'`,
+      undefined,
+      "compiled code does not read a built-in member from its object, so the read would not see the change (write the member under a literal key, which the build can check against the reads)",
+    );
   const collection = input.collection;
   const result = lowerer.mapTypeOf(lowerer.typeOf(expr));
   if (result === null || result.kind !== "union") return null;

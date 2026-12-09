@@ -215,7 +215,7 @@ function emitFunctionsOnWorkers(emitter: LlEmitter, workers: number): string[] |
       let code = 1;
       try {
         if (workerFailureRequested(range)) throw new Error("requested worker failure");
-        emitter.journal = new EmitJournal();
+        emitter.journal = new EmitJournal(() => emitter.currentFunctionFile);
         emitter.debug?.record();
         const texts: string[] = [];
         for (const fn of rangeFunctions(range)) {
@@ -838,6 +838,9 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   const usesDnsResolve = runtimeFeatures.dnsResolve;
   const usesHttp2 = runtimeFeatures.http2;
   const usesHttp = runtimeFeatures.http;
+  // The URLPattern global's handle ops: the registry is thread-local, so
+  // every execution context (main and each worker) installs them.
+  const usesUrlPattern = runtimeFeatures.urlPattern;
   // Fetch-referencing programs register native fetch before main.
   // Runtime selection compiles scr_fetch.c on the same predicate.
   const usesFetch = runtimeFeatures.fetch;
@@ -969,6 +972,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   if (usesDnsResolve) emitter.declare(`declare void @scr_dns_resolve_install()`);
   if (usesHttp2) emitter.declare(`declare void @scr_http2_dyn_install()`);
   if (usesHttp) emitter.declare(`declare void @scr_http_dyn_install()`);
+  if (usesUrlPattern) emitter.declare(`declare void @scr_urlpattern_install()`);
   if (usesFetch) emitter.declare(`declare void @scr_fetch_install()`);
   if (usesAsyncHooks) emitter.declare(`declare void @scr_async_hooks_install()`);
   if (usesUrlIdna) emitter.declare(`declare void @scr_url_idna_install()`);
@@ -1149,6 +1153,26 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     }
     if (emitter.mod.lib.exports.some((e) => e.returns === "cstring")) {
       emitter.declare(`declare ptr @scr_library_cstr_out(ptr)`);
+    }
+  }
+  // The IC table allocator's out-of-memory path uses sc_oom, which the
+  // helper list defines only when the flag is set before it assembles. The
+  // libc entry points are declared through the declaration table (which
+  // dedupes): a program that already declares free() would otherwise emit a
+  // second declaration, which LLVM rejects.
+  if (emitter.jsIcTableMode && emitter.icFileSiteCounts.size > 0) {
+    emitter.needOom();
+    emitter.declare(`declare ptr @calloc(i64, i64)`);
+    // Windows registers the thread's IC release on the context's exit stack,
+    // after the pass that clears the cache records; the other platforms free
+    // a table through the pthread key destructor.
+    emitter.declare(`declare void @free(ptr)`);
+    if (emitter.targetWindows) {
+      emitter.declare(`declare i32 @scr_context_atexit(ptr)`);
+    } else {
+      emitter.declare(`declare i32 @pthread_key_create(ptr, ptr)`);
+      emitter.declare(`declare ptr @pthread_getspecific(${emitter.sizeType})`);
+      emitter.declare(`declare i32 @pthread_setspecific(${emitter.sizeType}, ptr)`);
     }
   }
   // Helpers assemble BEFORE the declaration table flushes (they add
@@ -1348,6 +1372,10 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     emitter.mod.workers === true || emitter.mod.lib?.threadInstances === true
       ? "thread_local "
       : "";
+  // The program's own mutable storage follows threadLocalCode: a program
+  // that links the worker units for MessageChannel but starts no Worker runs
+  // compiled code on one thread only.
+  const codeTl = emitter.threadLocalCode ? "thread_local " : "";
   out.push(
     ``,
     `@scr_error_vts = external ${tl}global [${RUNTIME_ERROR_CLASSES.size} x %ScrVt]`,
@@ -1381,28 +1409,109 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   out.push(``);
   const flushedDecls = new Set(emitter.decls);
   {
-    const tl =
-      emitter.mod.workers === true || emitter.mod.lib?.threadInstances === true
-        ? "thread_local "
-        : "";
+    // ThreadSlots blocks keep the runtime fact: they are few, and their
+    // experimental semantics stay identical in every worker-mode build.
     out.push(...threadSlotsBlockDefinitions(emitter.threadSlotsBlocks, tl !== ""));
     const site = (name: string): string => siteNames.get(name) ?? name;
     for (let n = 0; n < emitter.dynReadIcSites; n++)
       out.push(
-        `@${site(`sc_dyn_read_ic_${n}`)} = internal ${tl}global { ptr, ${emitter.sizeType}, ${emitter.sizeType}, ptr } zeroinitializer`,
+        `@${site(`sc_dyn_read_ic_${n}`)} = internal ${codeTl}global { ptr, ${emitter.sizeType}, ${emitter.sizeType}, ptr } zeroinitializer`,
       );
-    for (let n = 0; n < emitter.jsIcSiteCount; n++)
-      out.push(
-        `@${site(`sc_js_ic_${n}`)} = internal ${tl}global [${JS_IC_WORDS} x i64] zeroinitializer`,
-      );
+    for (let n = 0; n < emitter.jsIcSiteCount; n++) {
+      // Table mode: the site names its record's byte offset in its source
+      // file's table, which the entry allocates per thread on the heap. The
+      // global stays one symbol per site so nameSitesByOwner keeps each
+      // function's text stable.
+      if (emitter.jsIcTableMode) {
+        const offset = emitter.icSiteOffsets[n];
+        if (offset === undefined)
+          throw new InternalCompilerError(`llvm emitter bug: IC site ${n} has no table offset`);
+        out.push(`@${site(`sc_js_ic_${n}`)} = internal constant i64 ${offset}`);
+      } else
+        out.push(
+          `@${site(`sc_js_ic_${n}`)} = internal ${codeTl}global [${JS_IC_WORDS} x i64] zeroinitializer`,
+        );
+    }
+    if (emitter.jsIcTableMode)
+      for (const [group] of emitter.icFileSiteCounts)
+        out.push(`@${emitter.icFileSlot(group)} = internal thread_local global ptr null`);
     for (let n = 0; n < emitter.jsGroupCount; n++)
       out.push(
-        `@${site(`sc_js_group_${n}`)} = internal ${tl}global [${JS_GROUP_WORDS} x i64] zeroinitializer`,
+        `@${site(`sc_js_group_${n}`)} = internal ${codeTl}global [${JS_GROUP_WORDS} x i64] zeroinitializer`,
       );
     for (const [name, keys] of emitter.jsGroupKeysTable)
       out.push(
         `${name} = internal constant [${keys.length} x ptr] [${keys.map((key) => `ptr ${key}`).join(", ")}]`,
       );
+  }
+  if (emitter.jsIcTableMode && emitter.icFileSiteCounts.size > 0) {
+    // Per-thread inline-cache tables (emitter.jsIcTableMode). A worker
+    // executable's IC records would otherwise all be static TLS, which the
+    // loader places at the top of every thread's stack: a large program's
+    // cache is megabytes, and the default 8 MiB stack could not hold it.
+    // Each source file's table is heap storage behind a thread_local
+    // pointer, allocated when a context thread starts and freed when the
+    // thread exits.
+    if (!emitter.targetWindows) out.push(`@sc_ic_key = internal global ${emitter.sizeType} 0`);
+    if (emitter.targetWindows)
+      // Windows has no pthread thread-exit destructors: each context thread
+      // links its blocks on one thread_local head, and the last step of the
+      // context's exit stack frees the list.
+      out.push(`@sc_ic_head = internal thread_local global ptr null`);
+    out.push(
+      `define internal void @sc_ic_free_blocks(ptr %head) {`,
+      `entry:`,
+      `  br label %loop`,
+      `loop:`,
+      `  %block = phi ptr [ %head, %entry ], [ %next, %body ]`,
+      `  %done = icmp eq ptr %block, null`,
+      `  br i1 %done, label %end, label %body`,
+      `body:`,
+      `  %next = load ptr, ptr %block`,
+      `  call void @free(ptr %block)`,
+      `  br label %loop`,
+      `end:`,
+      `  ret void`,
+      `}`,
+      ``,
+    );
+    if (emitter.targetWindows)
+      out.push(
+        `define internal void @sc_ic_release_thread() {`,
+        `entry:`,
+        `  %head = load ptr, ptr @sc_ic_head`,
+        `  store ptr null, ptr @sc_ic_head`,
+        `  call void @sc_ic_free_blocks(ptr %head)`,
+        `  ret void`,
+        `}`,
+        ``,
+      );
+    out.push(
+      `define internal ptr @sc_ic_new(i64 %bytes) {`,
+      `entry:`,
+      `  %total = add i64 %bytes, 16`,
+      `  %raw = call ptr @calloc(i64 1, i64 %total)`,
+      `  %none = icmp eq ptr %raw, null`,
+      `  br i1 %none, label %oom, label %ok`,
+      `oom:`,
+      `  call void @sc_oom()`,
+      `  unreachable`,
+      `ok:`,
+    );
+    if (!emitter.targetWindows)
+      out.push(
+        `  %key = load ${emitter.sizeType}, ptr @sc_ic_key`,
+        `  %head = call ptr @pthread_getspecific(${emitter.sizeType} %key)`,
+        `  store ptr %head, ptr %raw`,
+        `  call i32 @pthread_setspecific(${emitter.sizeType} %key, ptr %raw)`,
+      );
+    else
+      out.push(
+        `  %head = load ptr, ptr @sc_ic_head`,
+        `  store ptr %head, ptr %raw`,
+        `  store ptr %raw, ptr @sc_ic_head`,
+      );
+    out.push(`  %data = getelementptr inbounds i8, ptr %raw, i64 16`, `  ret ptr %data`, `}`, ``);
   }
   if (nodeIslandModulesCall !== null) out.push(...nodeIslandModulesCall.globals);
   for (const table of emitter.constantNumericTables.values()) {
@@ -1477,7 +1586,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   for (const [unionId, sym] of emitter.retypeGuards) {
     // Thread-local like module globals: a thread's cast caches hold only
     // its own boxes. Never written, the flag folds to false.
-    out.push(`@${sym} = internal ${tl}global i8 0 ; ${unionId} boxes in a cast cache`);
+    out.push(`@${sym} = internal ${codeTl}global i8 0 ; ${unionId} boxes in a cast cache`);
   }
   if (emitter.retypeGuards.size > 0) out.push(``);
   for (const [unionId, sym] of emitter.absentInstances) {
@@ -1540,7 +1649,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     // global, not constant. The last slot is the build-time matcher.
     const matcher = regexMatchers.has(key) ? `@${re.sym}_match` : "null";
     out.push(
-      `@${re.sym} = internal ${tl}global %ScrRegex { ${emitter.sizeType} -1, ptr ${re.src}, ptr ${re.fl}, ptr null, double 0.0, ptr null, ptr null, ptr ${matcher}, ptr null } ; ${key.replace(/\n/g, "\\n")}`,
+      `@${re.sym} = internal ${codeTl}global %ScrRegex { ${emitter.sizeType} -1, ptr ${re.src}, ptr ${re.fl}, ptr null, double 0.0, ptr null, ptr null, ptr ${matcher}, ptr null } ; ${key.replace(/\n/g, "\\n")}`,
     );
   }
   if (emitter.regexInstances.size > 0) out.push(``);
@@ -1610,7 +1719,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     const zero = ty === "double" ? f64Lit(0) : ty === "ptr" ? "null" : "false";
     const debug = emitter.debug?.global(g);
     out.push(
-      `@${mangleGlobal(g.id)} = internal ${tl}global ${ty} ${zero}${debug ? `, !dbg ${debug}` : ""} ; ${g.name}`,
+      `@${mangleGlobal(g.id)} = internal ${codeTl}global ${ty} ${zero}${debug ? `, !dbg ${debug}` : ""} ; ${g.name}`,
     );
   }
   if (globals.length > 0) out.push(``);
@@ -1746,6 +1855,24 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     return out;
   }
   if (emitter.abortFrames) out.push(...abortFramesDefinition(FN_ATTRS));
+  // Each context's thread allocates the per-file inline-cache tables before
+  // the program's module initializers can read them (js-ic table mode).
+  const icTableInit: string[] = [];
+  let icTableIndex = 0;
+  if (emitter.jsIcTableMode) {
+    for (const [group, count] of emitter.icFileSiteCounts) {
+      const slot = `%ic_table.${icTableIndex++}`;
+      icTableInit.push(
+        `  ${slot} = call ptr @sc_ic_new(i64 ${count * JS_IC_WORDS * 8})`,
+        `  store ptr ${slot}, ptr @${emitter.icFileSlot(group)}`,
+      );
+    }
+    // Windows frees a thread's tables as its last exit-stack step: the cache
+    // records that point into them are cleared by an earlier one, and this
+    // registration runs before any record can join that stack.
+    if (emitter.targetWindows && emitter.icFileSiteCounts.size > 0)
+      icTableInit.push(`  %ic.release = call i32 @scr_context_atexit(ptr @sc_ic_release_thread)`);
+  }
   const entryStart = out.length;
   // A large module has one release line pair per refcounted global: spreading
   // them (or the other epilogues' releases) into push() overflows the engine's
@@ -1774,6 +1901,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     // Each context (the main thread, every worker) installs its stack
     // guard before running compiled code that checks it.
     ...(emitter.stackChecks?.size ? [`  call void @scr_stack_guard_init()`] : []),
+    ...icTableInit,
     ...stamps,
     // Event-surface programs (signal/exit listeners) fill the loop's
     // nullable event hooks before %main — scr_events.c links only when
@@ -1828,6 +1956,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     ...(usesWebSocket && !usesNet ? [`  call void @scr_net_install()`] : []),
     ...(usesNetLookup ? [`  call void @scr_net_lookup_install()`] : []),
     ...(usesHttp ? [`  call void @scr_http_dyn_install()`] : []),
+    ...(usesUrlPattern ? [`  call void @scr_urlpattern_install()`] : []),
     ...(usesDgram ? [`  call void @scr_dgram_install()`] : []),
     ...(usesDnsResolve ? [`  call void @scr_dns_resolve_install()`] : []),
     ...(usesHttp2 ? [`  call void @scr_http2_dyn_install()`] : []),
@@ -1971,6 +2100,12 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
       `entry:`,
       // Worker threads enter at sc_worker_entry and read the level main set.
       ...(emitter.cpuDispatch ? [CPU_LEVEL_INIT_CALL] : []),
+      // One process-wide key; its destructor frees a thread's cache tables
+      // when that thread exits. Created here, before any worker thread can
+      // exist.
+      ...(emitter.jsIcTableMode && emitter.icFileSiteCounts.size > 0 && !emitter.targetWindows
+        ? [`  %ic.key = call i32 @pthread_key_create(ptr @sc_ic_key, ptr @sc_ic_free_blocks)`]
+        : []),
       `  %result = call i32 @sc_context_entry(i32 %argc, ptr %argv)`,
       `  call void @scr_context_cleanup()`,
       `  ret i32 %result`,
@@ -2018,7 +2153,9 @@ function numberMapEntryHelpers(sz: string, loop: boolean): string[] {
   const flavor = loop ? ".loop" : "";
   const attrs = loop ? `${INLINED_LOOKUP_ATTRS} ${FN_ATTRS}` : FN_ATTRS;
   let mapTmp = 0;
-  const mapIndex = exactIndexLines("%k", "%nd", sz, () => `%ix${mapTmp++}`);
+  // The direct index is keyed by the distance from its base, an int64 kept
+  // in the eight bytes before the first slot (scr_map.c dense_base).
+  const mapIndex = exactIndexLines("%off", "%nd", sz, () => `%ix${mapTmp++}`);
   return [
     `define internal ptr @sc_map_entry_f64${flavor}(ptr %m, double %k) ${attrs} {`,
     `entry:`,
@@ -2026,15 +2163,29 @@ function numberMapEntryHelpers(sz: string, loop: boolean): string[] {
     ...(sz === "i64"
       ? [`  %nd32 = load i32, ptr %ndp`, `  %nd = zext i32 %nd32 to i64`]
       : [`  %nd = load i32, ptr %ndp`]),
-    // A non-integral key inside the table is as absent as one outside it.
+    sz === "i64" ? `  %indexed = icmp ne i32 %nd32, 0` : `  %indexed = icmp ne i32 %nd, 0`,
+    `  br i1 %indexed, label %direct, label %slow`,
+    `direct:`,
+    `  %dp = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 11`,
+    `  %dense = load ptr, ptr %dp`,
+    `  %bip = getelementptr i64, ptr %dense, i64 -1`,
+    `  %bi = load i64, ptr %bip`,
+    `  %bd = sitofp i64 %bi to double`,
+    `  %off = fsub double %k, %bd`,
+    // A non-integral offset inside the table is as absent as one outside it.
     ...mapIndex.lines.map((line) => `  ${line}`),
-    `  br i1 ${mapIndex.ok}, label %slot, label %slow`,
+    // The key itself must be integral: a large base can round a tiny
+    // fractional key onto an integer offset (see scr_map_dense_slot).
+    `  %kraw = fptosi double %k to i64`,
+    `  %kw = freeze i64 %kraw`,
+    `  %kback = sitofp i64 %kw to double`,
+    `  %kint = fcmp oeq double %kback, %k`,
+    `  %direct.ok = and i1 %kint, ${mapIndex.ok}`,
+    `  br i1 %direct.ok, label %slot, label %slow`,
     `slot:`,
     sz === "i64"
       ? `  %i = add i64 ${mapIndex.wide}, 0`
       : `  %i = trunc i64 ${mapIndex.wide} to ${sz}`,
-    `  %dp = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 11`,
-    `  %dense = load ptr, ptr %dp`,
     `  %sp = getelementptr inbounds i32, ptr %dense, ${sz} %i`,
     `  %s = load i32, ptr %sp`,
     `  %empty = icmp eq i32 %s, 0`,
@@ -2062,12 +2213,18 @@ function numberMapEntryHelpers(sz: string, loop: boolean): string[] {
     `  %ndp = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 12`,
     `  %nd32 = load i32, ptr %ndp`,
     `  %nd = zext i32 %nd32 to i64`,
-    `  %inside = icmp ult i64 %ki, %nd`,
-    `  br i1 %inside, label %slot, label %slow`,
-    `slot:`,
-    sz === "i64" ? `  %i = add i64 %ki, 0` : `  %i = trunc i64 %ki to ${sz}`,
+    `  %indexed = icmp ne i32 %nd32, 0`,
+    `  br i1 %indexed, label %direct, label %slow`,
+    `direct:`,
     `  %dp = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 11`,
     `  %dense = load ptr, ptr %dp`,
+    `  %bip = getelementptr i64, ptr %dense, i64 -1`,
+    `  %bi = load i64, ptr %bip`,
+    `  %offi = sub i64 %ki, %bi`,
+    `  %inside = icmp ult i64 %offi, %nd`,
+    `  br i1 %inside, label %slot, label %slow`,
+    `slot:`,
+    sz === "i64" ? `  %i = add i64 %offi, 0` : `  %i = trunc i64 %offi to ${sz}`,
     `  %sp = getelementptr inbounds i32, ptr %dense, ${sz} %i`,
     `  %s = load i32, ptr %sp`,
     `  %empty = icmp eq i32 %s, 0`,
@@ -3180,7 +3337,7 @@ export function emitFfiCallbackDefs(emitter: LlEmitter): { globals: string[]; de
       globals.push(`@${adapter.global} = internal thread_local global ptr null`);
     if (adapter.table !== null) {
       globals.push(
-        `@${adapter.table} = internal ${emitter.mod.workers ? "thread_local " : ""}global %ScrFfiTable zeroinitializer`,
+        `@${adapter.table} = internal ${emitter.threadLocalCode ? "thread_local " : ""}global %ScrFfiTable zeroinitializer`,
       );
     }
     const params = cb.params.flatMap((param, i): string[] => {

@@ -1,0 +1,14 @@
+process.env.NODE_ENV = "development";
+const dev = require("guarded-export");
+console.log(typeof dev, dev());
+const orDev = require("guarded-or");
+console.log("or", typeof orDev, JSON.stringify(orDev));
+const cacheDev = require("guarded-cache");
+console.log("cache", typeof cacheDev, JSON.stringify(cacheDev));
+const valueDev = require("guarded-value");
+console.log("value", typeof valueDev, JSON.stringify(valueDev));
+const ternaryDev = require("guarded-value-ternary");
+console.log("ternary", typeof ternaryDev, JSON.stringify(ternaryDev));
+process.env.NODE_ENV = "production";
+const prod = require("guarded-export-prod");
+console.log(typeof prod, JSON.stringify(prod));

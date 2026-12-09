@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/stream-hook-define-plain-accessor-write/main.cjs"
+ ],
+ "diags": []
+}

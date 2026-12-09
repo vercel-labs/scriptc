@@ -1,0 +1,21 @@
+{
+  "profile_format": 1,
+  "name": "conformance-split-union-piece",
+  "entry": "lib.ts",
+  "emission": "llvm",
+  "optimization": "speed",
+  "abi": {
+    "prefix": "ku_",
+    "init_symbol": "ku_init",
+    "sink_register_symbol": "ku_set_panic_sink",
+    "collect_symbol": "ku_collect",
+    "result_reset_symbol": null
+  },
+  "exports": [
+    { "export": "inSet", "symbol": "ku_in_set", "params": ["string"], "returns": "f64" },
+    { "export": "asKey", "symbol": "ku_as_key", "params": ["string"], "returns": "f64" },
+    { "export": "inSetEach", "symbol": "ku_in_set_each", "params": ["string"], "returns": "f64" },
+    { "export": "keptEach", "symbol": "ku_kept_each", "params": ["string"], "returns": "f64" },
+    { "export": "keptOf", "symbol": "ku_kept_of", "params": ["string"], "returns": "f64" }
+  ]
+}

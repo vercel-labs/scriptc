@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/destructuring-assignment-inline-call.js"
+ ],
+ "diags": []
+}

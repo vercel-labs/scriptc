@@ -698,6 +698,30 @@ void scr_stream_set_final(ScrStream *s, ScrClosure *cb, ScrStreamPlainInv inv);
 void scr_stream_set_destroy(ScrStream *s, ScrClosure *cb, ScrStreamErrInv inv);
 void scr_stream_set_transform(ScrStream *s, ScrClosure *cb, ScrStreamChunkInv inv);
 void scr_stream_set_flush(ScrStream *s, ScrClosure *cb, ScrStreamPlainInv inv);
+/* Compiler-emitted reads and deletes of an instance hook Node keeps as an
+ * own property (the five underscore names). hook_get answers the own value
+ * the machinery would read (+1; a defined getter runs), or `fallback`
+ * (ownership moves in and out) when the instance holds no own hook, so the
+ * caller's class/prototype value answers. `has_own`, when given, receives
+ * whether the instance holds an own hook; with a NULL `fallback` the call
+ * only answers `*has_own` and never runs a getter. hook_delete removes the
+ * own hook and answers whether `key` named one of the five. */
+struct ScrDyn *scr_stream_hook_get(ScrStream *s, const char *key, size_t key_len,
+                                   struct ScrDyn *fallback, bool *has_own);
+bool scr_stream_hook_delete(ScrStream *s, const char *key, size_t key_len);
+/* Whether the instance's own hook `key` is enumerable: the descriptor's
+ * flag (a plain assignment and a define with enumerable: true), false when
+ * the instance holds no own hook. */
+bool scr_stream_hook_enumerable(ScrStream *s, const char *key, size_t key_len);
+/* A statically lowered constructor option hook stored as the instance's own
+ * callable property (the value is borrowed; the hook state retains it). */
+void scr_stream_set_hook_value(struct ScrStream *s, const char *key, size_t key_len,
+                               struct ScrDyn *value);
+/* A method-shorthand constructor option hook: store the function value a
+ * read answers as the instance's own callable property, marked so the
+ * machinery keeps dispatching the typed callback the constructor took. */
+void scr_stream_set_hook_shadow(struct ScrStream *s, const char *key, size_t key_len,
+                                struct ScrDyn *value);
 /* Runtime-built Transforms (scr_zlib_stream.c): the flush starts at
  * 'prefinish' and 'finish' does not wait for it (a _final that completes
  * at once). set_native moves one reference to the stream's own state,

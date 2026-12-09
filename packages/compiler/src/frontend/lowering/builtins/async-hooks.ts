@@ -108,8 +108,8 @@ function boxHookCallback(lowerer: Lowerer, node: ts.Node, value: IrExpr): IrExpr
  * triggerAsyncId(). The callbacks object crosses as a dyn value, so the
  * runtime applies Node's own checks (its destructuring TypeError for
  * undefined or null and ERR_ASYNC_CALLBACK for a non-function member), and
- * the AsyncHook it answers is an f64 handle whose enable()/disable() lower
- * through lowerAsyncHooksMethodCall. */
+ * the AsyncHook it answers is a checked-dynamic handle whose
+ * enable()/disable() lower through lowerAsyncHooksMethodCall. */
 export function lowerAsyncHooksCall(
   lowerer: Lowerer,
   expr: ts.CallExpression,
@@ -134,23 +134,23 @@ export function lowerAsyncHooksCall(
             kind: "libCall",
             fn: "ah.createHookParts",
             args: parts.args,
-            type: F64,
+            type: DYN,
             loc,
           };
           if (parts.stmts.length === 0) return call;
-          return { kind: "seqExpr", stmts: parts.stmts, result: call, type: F64, loc };
+          return { kind: "seqExpr", stmts: parts.stmts, result: call, type: DYN, loc };
         }
       }
     }
     const callbacks =
       node !== undefined ? lowerHookCallbacks(lowerer, node) : dynUndefinedExpr(loc);
-    return { kind: "libCall", fn: "ah.createHook", args: [callbacks], type: F64, loc };
+    return { kind: "libCall", fn: "ah.createHook", args: [callbacks], type: DYN, loc };
   }
   return null;
 }
 
 /** Method calls on AsyncHook receivers: enable() and disable() over the
- * f64 hook handle; each answers the hook (`this`), as Node's do. */
+ * checked-dynamic hook value; each answers the hook (`this`), as Node's do. */
 export function lowerAsyncHooksMethodCall(
   lowerer: Lowerer,
   call: ts.CallExpression,
@@ -161,12 +161,12 @@ export function lowerAsyncHooksMethodCall(
   if (!lowerer.isStdlibMember(access)) return null;
   const name = access.name.text;
   if ((name === "enable" || name === "disable") && call.arguments.nodes.length === 0) {
-    const receiver = lowerer.lowerExprExpecting(access.expression, F64);
+    const receiver = lowerer.lowerExprExpecting(access.expression, DYN);
     return {
       kind: "libCall",
       fn: name === "enable" ? "ah.enable" : "ah.disable",
       args: [receiver],
-      type: F64,
+      type: DYN,
       loc: locOf(call),
     };
   }

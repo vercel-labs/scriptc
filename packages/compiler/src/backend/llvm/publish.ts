@@ -1,3 +1,4 @@
+import { llvmCommentText } from "./common.js";
 /* Per-type publication walkers (@scriptc/threads publish).
  *
  * publish(root) hands the root and its static type's walker to the
@@ -403,7 +404,7 @@ export class PublishWalkers {
     ];
     for (const c of cases)
       lines.push(
-        `c${c.pre}: ; ${llvmComment(c.name)}`,
+        `c${c.pre}: ; ${llvmCommentText(llvmComment(c.name))}`,
         `  call void ${c.sym}(ptr %o, ptr %ctx)`,
         `  ret void`,
       );
@@ -619,11 +620,13 @@ export class PublishWalkers {
       if (fn === null) continue;
       if (scalarRefusal(member.type)) {
         // A scalar field (a date) always holds a value: refuse.
-        lines.push(`  call void ${fn}(ptr null, ptr %ctx) ; ${llvmComment(member.name)}`);
+        lines.push(
+          `  call void ${fn}(ptr null, ptr %ctx) ; ${llvmCommentText(llvmComment(member.name))}`,
+        );
         continue;
       }
       lines.push(
-        `  %f${n} = getelementptr inbounds %${struct}, ptr %o, i64 0, i32 ${member.index} ; ${llvmComment(member.name)}`,
+        `  %f${n} = getelementptr inbounds %${struct}, ptr %o, i64 0, i32 ${member.index} ; ${llvmCommentText(llvmComment(member.name))}`,
         ...(member.compressed === true
           ? [
               `  %v${n}.i = load i32, ptr %f${n}`,
@@ -641,7 +644,7 @@ export class PublishWalkers {
       lines.push(
         `  br label %tail.pre`,
         `tail.pre:`,
-        `  %tail.cp = getelementptr inbounds %${struct}, ptr %o, i64 0, i32 ${tail.countIndex} ; ${llvmComment(tail.name)}`,
+        `  %tail.cp = getelementptr inbounds %${struct}, ptr %o, i64 0, i32 ${tail.countIndex} ; ${llvmCommentText(llvmComment(tail.name))}`,
         `  %tail.n = load i32, ptr %tail.cp`,
         `  %tail.at = getelementptr inbounds i8, ptr %o, i64 ${tail.offset}`,
         `  br label %tail.head`,

@@ -550,6 +550,7 @@ import {
   UnionRegistry,
   withNullArm as withNullArmCanonical,
   withUndefinedArm as withUndefinedArmCanonical,
+  widenPublicParamRecord,
 } from "../type-mapper.js";
 import {
   type CompoundOp,
@@ -3817,6 +3818,21 @@ export class Lowerer {
   /** Per-symbol result of the never-reassigned file scan
    * (bindingNeverReassigned — object-literal generic-method receivers). */
   readonly neverReassignedCache = new Map<ts.Symbol, boolean>();
+  /** Per-symbol answer of the literal-value proof (literalValueAt in
+   * expressions/binary.ts) at the top level, kept for the whole pass: a const
+   * chain is walked once however many logical pairs read it. A generic
+   * instance's answers are kept per binding context instead
+   * (currentLiteralValueMemo). */
+  readonly literalValueMemo = new Map<ts.Symbol, boolean>();
+  /** The literal-value proof's per-symbol answers per generic binding
+   * context (currentLiteralValueMemo): the proof reads the active
+   * type-parameter bindings through the initializer's mapped type, so a
+   * const inside a generic body is proved again in each instantiation of it
+   * and no two instantiations share an answer. */
+  private readonly scopedLiteralValueMemos = new Map<
+    object,
+    Map<object, Map<ts.Symbol, boolean>>
+  >();
   /** Per file, the bindings something writes or whose members something
    * writes (recordBindingIsRewritten in receiver-reads.ts). */
   readonly rewrittenBindingSymbolsByFile = new Map<ts.SourceFile, Set<ts.Symbol>>();
@@ -5769,6 +5785,11 @@ export class Lowerer {
    * program replaced. Owned by the lowerer, not a weak collection keyed by
    * it: the self-compiled compiler must not hand the class over as a key. */
   builtinWrittenMemberKeys: ReadonlySet<string> | null = null;
+  /** The built-in prototypes the program's sources write a member of under a
+   * computed key, by owner (builtinUnknownKeyPrototypeWrites): a pure
+   * function of the modules, computed once and read again when a unit
+   * replays. */
+  builtinUnknownKeyPrototypeWrites: ReadonlyMap<string, readonly ts.Node[]> | null = null;
   /** The module whose ES-module link first copied each changing data export. */
   readonly cjsLinkedDataModules = new Map<ts.Symbol, ts.SourceFile>();
   /** Interned `%iter.drain.<n>` helpers (classIteratorDrainCall): one per
@@ -6436,6 +6457,35 @@ export class Lowerer {
     return memo;
   }
 
+  /** The literal-value proof's memo for the current binding context
+   * (scopedLiteralValueMemos). The proof answers whether a declaration holds
+   * a value fixed at compile time, and one of its questions — whether an
+   * initializer produces a reference value — maps the initializer's checker
+   * type through the active type-parameter bindings
+   * (producesReferenceValue). The same declaration inside a generic body is
+   * therefore a reference value in one instantiation of that body and not in
+   * another, so each binding context keeps its own entries: an answer proved
+   * while one instance lowers is never handed to the next. Outside a generic
+   * instance no binding can change an answer, and the pass-wide
+   * literalValueMemo serves the top level. */
+  currentLiteralValueMemo(): Map<ts.Symbol, boolean> {
+    if (this.typeParamBindings === null && this.typeParamTsBindings === null)
+      return this.literalValueMemo;
+    const outer: object = this.typeParamBindings ?? NO_BINDINGS;
+    const inner: object = this.typeParamTsBindings ?? NO_BINDINGS;
+    let byTs = this.scopedLiteralValueMemos.get(outer);
+    if (byTs === undefined) {
+      byTs = new Map();
+      this.scopedLiteralValueMemos.set(outer, byTs);
+    }
+    let memo = byTs.get(inner);
+    if (memo === undefined) {
+      memo = new Map();
+      byTs.set(inner, memo);
+    }
+    return memo;
+  }
+
   readonly stats: LowerStats = {
     statementsTotal: 0,
     statementsFailed: 0,
@@ -6665,6 +6715,15 @@ export class Lowerer {
     const top = this.fnStack[this.fnStack.length - 1];
     if (!top) throw new InternalCompilerError("lowerer bug: no active function context");
     return top;
+  }
+
+  /** The enclosing function context, or undefined when lowering runs
+   * outside any function body: planning a conversion for a unit test, or
+   * building an interned helper's IR body, which reads no source-scope
+   * state. A question that answers the same way without a context (a value
+   * no recorded binding proves receiver-free) asks this instead of `ctx`. */
+  get activeCtx(): FnCtx | undefined {
+    return this.fnStack[this.fnStack.length - 1];
   }
 
   get scopes(): Map<ts.Symbol, IrLocal>[] {
@@ -7364,6 +7423,13 @@ export class Lowerer {
     // The folded static-string memo: a per-lowering cache of fold results,
     // recomputed when asked; a replay folds what its units need again.
     "staticStringMemos",
+    // The literal-value proof's per-symbol answers (literalValueAt in
+    // expressions/binary.ts): a pure answer about a declaration's initializer,
+    // shared by every pair of the pass, kept per binding context for a
+    // generic instance (currentLiteralValueMemo), and recomputed when a
+    // replay asks again.
+    "literalValueMemo",
+    "scopedLiteralValueMemos",
     "mentionsProcessVersions",
     "createsWrappers",
     "memberReceivers",
@@ -7374,6 +7440,10 @@ export class Lowerer {
     // a pure function of the modules, computed once and read again when a unit
     // replays.
     "builtinWrittenMemberKeys",
+    // The built-in prototypes the program's sources write a member of under
+    // a computed key (builtinUnknownKeyPrototypeWrites): a pure function of
+    // the modules, read again when a unit replays.
+    "builtinUnknownKeyPrototypeWrites",
     // The census of the program's writes on the global object, a pure
     // function of its modules, read again when a unit replays.
     "globalObjectWrites",
@@ -7604,6 +7674,10 @@ export class Lowerer {
     "runtimeOptionalArithmeticLocals",
     "runtimeOptionalRoots",
     "coercions.planning",
+    // Completed widthLiftPlan answers of the conversion query in progress:
+    // cleared at each top-level query, so a pass that asks again recomputes
+    // them, the same lifetime as the in-progress set beside it.
+    "coercions.widthPlans",
     "coercions.copyRetags",
     // The function-view pass's served-caller state: computed after every
     // unit has lowered (the store's adapter is journaled by then), so a
@@ -8832,6 +8906,11 @@ export class Lowerer {
     if (this.moduleOrder.length === 0) this.fileTag.set(entry, "");
     const jsDynamic = this.facts.jsDynamicDeclarations();
     if (jsDynamic.size > 0) this.typeCtx.jsDynamicDeclaration = (decl) => jsDynamic.has(decl);
+    // A JavaScript module's companion declaration is the contract its callers
+    // are typed by (js-public-params.ts): a record parameter field the
+    // declaration does not guarantee carries the undefined arm in the
+    // module's compiled signatures.
+    this.typeCtx.jsPublicParamShapes = (decl) => this.facts.jsPublicParamShapes(decl);
     this.registerBuiltinErrorClasses();
     registerBuiltinEmitterClass(this);
     registerBuiltinStreamClasses(this);
@@ -22467,18 +22546,20 @@ export class Lowerer {
   /** Whether the function value `expr` is known to ignore its call
    * receiver: a closure whose lifted body never reads `this`, an immutable
    * local of the function being lowered holding exactly that closure, or a
-   * module binding whose declaration proved it. */
+   * module binding whose declaration proved it. Outside an active function
+   * context (see `activeCtx`) no local binding can answer, so only the
+   * module bindings do. */
   callReceiverFreeValue(expr: IrExpr): boolean {
-    const ctx = this.ctx;
+    const ctx = this.activeCtx;
     if (expr.kind === "varRef") {
       if (this.receiverFreeGlobalBindings.has(expr.localId)) return true;
-      if (ctx.receiverFreeLocals.has(expr.localId)) return true;
+      if (ctx?.receiverFreeLocals.has(expr.localId)) return true;
     }
     const fnName =
       expr.kind === "closure"
         ? expr.fnName
         : expr.kind === "varRef"
-          ? ctx.localClosureFunctions.get(expr.localId)
+          ? ctx?.localClosureFunctions.get(expr.localId)
           : undefined;
     return fnName !== undefined && this.callReceiverFreeFunctions.has(fnName);
   }
@@ -22487,10 +22568,13 @@ export class Lowerer {
    * receiver-free function: the fields of an object literal, or those a
    * `const` binding's literal initializer recorded (localReceiverFreeFields).
    * A record width copy adapts those fields' signatures without a dynamic
-   * call receiver. */
+   * call receiver. A value planned outside an active function context — a
+   * unit test's plan, or a synthesized helper parameter while its IR body is
+   * built — has no local bindings to consult, so it answers from the module
+   * bindings and the literal itself. */
   receiverFreeRecordFields(expr: IrExpr): ReadonlySet<string> | undefined {
     if (expr.kind === "varRef") {
-      const local = this.ctx.localReceiverFreeFields.get(expr.localId);
+      const local = this.activeCtx?.localReceiverFreeFields.get(expr.localId);
       if (local !== undefined) return local;
       const encoded = this.receiverFreeGlobalRecordFields.get(expr.localId);
       return encoded === undefined ? undefined : new Set(JSON.parse(encoded) as string[]);
@@ -24616,7 +24700,31 @@ export class Lowerer {
   }
 
   paramShape(param: ts.ParameterDeclaration): ParamShape {
-    return paramShape(this, param);
+    return this.widenPublicParamShape(param, paramShape(this, param));
+  }
+
+  /** A JavaScript parameter whose module ships a companion declaration: the
+   * declaration is the contract the module's callers are typed by, so a
+   * record field the implementation's JSDoc names and the declaration does
+   * not guarantee carries the undefined arm (js-public-params.ts). The shape
+   * is the one the declaration gives this export and this parameter position.
+   * A public-shaped argument then converts into the slot, and a read of the
+   * field keeps the undefined arm instead of reading storage no caller set. */
+  private widenPublicParamShape(param: ts.ParameterDeclaration, shape: ParamShape): ParamShape {
+    if (!isJsSourceFile(ts.getSourceFileOfNode(param))) return shape;
+    const fn = param.parent;
+    if (fn === undefined) return shape;
+    const declared = this.facts.jsPublicParamShapes(fn);
+    if (declared === null) return shape;
+    const index = ts.isFunctionLike(fn) ? fn.parameters.nodes.indexOf(param) : -1;
+    const publicShape = index < 0 ? undefined : declared[index];
+    if (publicShape === undefined) return shape;
+    const widen = (type: IrType): IrType =>
+      widenPublicParamRecord(type, publicShape, this.shapes, this.unions);
+    const widened: ParamShape = { ...shape, type: widen(shape.type) };
+    if (shape.bodyType !== undefined) widened.bodyType = widen(shape.bodyType);
+    if (shape.slotType !== undefined) widened.slotType = widen(shape.slotType);
+    return widened;
   }
 
   /** The pipeline stage source type bound to `node` (a parameter name or

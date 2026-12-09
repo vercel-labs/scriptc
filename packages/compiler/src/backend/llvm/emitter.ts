@@ -266,6 +266,7 @@ import { LlvmDebugInfo } from "./debug-info.js";
 import { StackCallbacks } from "./stack-callbacks.js";
 import { findAppendedArrayLiterals, reservedArrayLength } from "./appended-array-literals.js";
 import { AmbientReceiverReaders, findConstantCallbacks } from "./constant-callbacks.js";
+import { findAlwaysInlineClosures } from "./inline-budget.js";
 import {
   findLentRecordFields,
   findLentStringParameters,
@@ -278,6 +279,7 @@ import { LazyCaptures } from "./lazy-captures.js";
 import { type EnvironmentLayout, ValueCaptures } from "./value-captures.js";
 import { StackCaptures } from "./stack-captures.js";
 import {
+  llvmCommentText,
   CLOSURE_KIND,
   emitFieldAbsentTest,
   f64Lit,
@@ -1924,6 +1926,9 @@ export class LlEmitter {
   frameEscapes: FrameEscapes | null = null;
   readonly constantCallbacks: Map<string, Map<string, string>>;
   currentConstantCallbacks: ReadonlyMap<string, string> = new Map();
+  /** Lifted closures whose body stays under the transitive inline budget
+   * (inline-budget.ts): only these get the alwaysinline hint. */
+  readonly alwaysInlineClosures: ReadonlySet<string>;
   /** The current function's running maximum and minimum updates, whose
    * branches are weighted as rarely taken (running-extrema.ts). */
   runningExtrema: ReadonlySet<IrStmt> = new Set();
@@ -3043,6 +3048,11 @@ export class LlEmitter {
       };
     }
     this.constantCallbacks = findConstantCallbacks(mod, this.callLifetimes, this.nodeIndex);
+    this.alwaysInlineClosures = findAlwaysInlineClosures(
+      mod,
+      this.nodeIndex,
+      this.constantCallbacks,
+    );
     this.stackCallbacks = new StackCallbacks(this.fnByName);
     this.receiverReaders = new AmbientReceiverReaders(this.fnByName, this.nodeIndex);
     this.stackCaptures = new StackCaptures(this.fnByName, this.callLifetimes, this.stackCallbacks);
@@ -3880,7 +3890,7 @@ export class LlEmitter {
       const call = `call ${ret} @${this.callTarget(name)}(${args})`;
       const lending = this.lendsEveryArgument(name);
       out.push(
-        `define internal ${ret} @${mangleWrapper(name)}(ptr %env${params.length ? ", " + params.join(", ") : ""}) ${FN_ATTRS} { ; ${name} as a value`,
+        `define internal ${ret} @${mangleWrapper(name)}(ptr %env${params.length ? ", " + params.join(", ") : ""}) ${FN_ATTRS} { ; ${llvmCommentText(name)} as a value`,
         `entry:`,
         ret === "void" ? `  ${call}` : `  %r = ${call}`,
         ret === "void" ? `  ret void` : `  ret ${ret} %r`,
@@ -3890,7 +3900,7 @@ export class LlEmitter {
       );
       if (lending)
         out.push(
-          `define internal ${ret} @${mangleBorrowingWrapper(name)}(ptr %env${params.length ? ", " + params.join(", ") : ""}) ${FN_ATTRS} { ; ${name} as a value, lending its arguments`,
+          `define internal ${ret} @${mangleBorrowingWrapper(name)}(ptr %env${params.length ? ", " + params.join(", ") : ""}) ${FN_ATTRS} { ; ${llvmCommentText(name)} as a value, lending its arguments`,
           `entry:`,
           ret === "void"
             ? `  call void @${mangleBorrowedFunction(name)}(${args})`
@@ -4420,7 +4430,7 @@ export class LlEmitter {
     }
     const bodyCall = `call ${retTy} @${mangleFunction(fn.name)}(${spawnParams.join(", ")})`;
     const out = [
-      `define internal ptr @${mangleAsyncSpawn(fn.name)}(${spawnParams.join(", ")}) ${FN_ATTRS} { ; fiberless ${fn.name}`,
+      `define internal ptr @${mangleAsyncSpawn(fn.name)}(${spawnParams.join(", ")}) ${FN_ATTRS} { ; fiberless ${llvmCommentText(fn.name)}`,
       `entry:`,
       ...(framed ? [`  %frame = alloca { ptr, ptr }`] : []),
       // The fiber path holds +1 on a lifted environment for the body's
@@ -4549,7 +4559,7 @@ export class LlEmitter {
     }
     const bodyCall = `call ${retTy} @${mangleFunction(fn.name)}(${args})`;
     return [
-      `define internal ${retTy} @${mangleAsyncInlineAwaitCall(fn.name)}(${args}) ${FN_ATTRS} { ; inline await ${fn.name}`,
+      `define internal ${retTy} @${mangleAsyncInlineAwaitCall(fn.name)}(${args}) ${FN_ATTRS} { ; inline await ${llvmCommentText(fn.name)}`,
       `entry:`,
       ...(framed
         ? [`  %frame = alloca { ptr, ptr }`, `  call void @scr_async_inline_enter(ptr %frame)`]

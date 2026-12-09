@@ -2386,8 +2386,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "ar.asyncId": "scr_ar_async_id",
   "ar.triggerAsyncId": "scr_ar_trigger_id",
   "dc.chanBindStore": "scr_dc_chan_bind_store",
-  // node:async_hooks (scr_async_dyn.c / scr_async.c): the hook registry and
-  // the execution-id pair.
+  // node:async_hooks (scr_async_dyn.c / scr_async.c): the hook registry
+  // (checked-dynamic hook handles) and the execution-id pair.
   "ah.createHook": "scr_ah_create",
   "ah.createHookParts": "scr_ah_parts",
   "ah.enable": "scr_ah_enable",

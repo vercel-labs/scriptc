@@ -27,7 +27,10 @@ import { recordSourceTest } from "./record-sources.js";
 import { keyedHelperName } from "./stable-names.js";
 import { OBJECT_PROTOTYPE_KEYS } from "./expressions/relational.js";
 import { jsGlobalValueByName } from "./global-values.js";
+import { lowerGlobalObjectValue } from "./lower-global-value.js";
+import { programMayWriteGlobalName } from "./global-object-writes.js";
 import { unloweredGlobalObjectMember, unloweredGlobalValue } from "./node-value-reads.js";
+import { nodeGlobalObjectReadsRuntimeMembers } from "./node-values.js";
 import { COMMONJS_MODULE_BINDINGS } from "../builtin-modules.js";
 import { lowerTupleAliasDecl } from "./typed-arguments.js";
 import {
@@ -6642,12 +6645,26 @@ function stdlibGlobalMemberDestructure(
       // The values the bare and `globalThis.X` spellings read: the
       // global's own value (jsGlobalValueByName), undefined for a name the
       // global object does not hold in Node 24, and for the rest what
-      // Node's kind of value calls for (node-value-reads.ts).
-      value =
-        jsGlobalValueByName(lowerer, canonical, locOf(el)) ??
-        (nodeUndefinedGlobalName(canonical) || COMMONJS_MODULE_BINDINGS.has(canonical)
-          ? dynUndefinedExpr(locOf(el))
-          : unloweredGlobalValue(lowerer, canonical, el, locOf(el)));
+      // Node's kind of value calls for (node-value-reads.ts). A name the
+      // program installs on the global object (`globalThis.localStorage = …`)
+      // is read from the object, as the property spelling reads it.
+      const absentByDefault =
+        nodeUndefinedGlobalName(canonical) || COMMONJS_MODULE_BINDINGS.has(canonical);
+      if (absentByDefault && programMayWriteGlobalName(lowerer, canonical, el)) {
+        alias = null;
+        value = {
+          kind: "dynKeyGet",
+          value: lowerGlobalObjectValue(lowerer, decl.initializer, locOf(el)),
+          key: { kind: "strLit", value: canonical, type: STRING, loc: locOf(el) },
+          type: DYN,
+          loc: locOf(el),
+        };
+      } else
+        value =
+          jsGlobalValueByName(lowerer, canonical, locOf(el)) ??
+          (absentByDefault
+            ? dynUndefinedExpr(locOf(el))
+            : unloweredGlobalValue(lowerer, canonical, el, locOf(el)));
     } else if (globalName === "crypto" && propName === "subtle") {
       // `const { subtle } = crypto`: the SubtleCrypto object. The binding
       // names it for the member lowerings (`subtle.digest(...)` is
@@ -6668,6 +6685,19 @@ function stdlibGlobalMemberDestructure(
       // A member no call lowering is keyed on: what Node has under the
       // name decides, as for the property spelling (node-value-reads.ts).
       value = unloweredGlobalObjectMember(lowerer, globalName, propName, el, locOf(el));
+      // A name the census does not list on an object application code can
+      // extend (`const { customProp } = crypto`) binds what the object holds
+      // at run time, exactly as the read `crypto.customProp` answers it: the
+      // initializer is a stdlib global here, so lowering it again runs
+      // nothing.
+      if (value === null && nodeGlobalObjectReadsRuntimeMembers(globalName))
+        value = {
+          kind: "dynKeyGet",
+          value: lowerer.coerceToExpected(lowerer.lowerExpr(decl.initializer), DYN),
+          key: { kind: "strLit", value: propName, type: STRING, loc: locOf(el) },
+          type: DYN,
+          loc: locOf(el),
+        };
       if (value === null)
         lowerer.unsupported(
           "SC1031",
@@ -6698,6 +6728,19 @@ function stdlibGlobalMemberDestructure(
       // = Array`, `const { keys, entries } = Object`): the binding holds
       // the value the spelled read `Array.isArray` answers, which takes its
       // argument and no receiver.
+    } else if (nodeGlobalObjectReadsRuntimeMembers(globalName)) {
+      // An unlisted member of an object application code can extend
+      // (`const { customProp } = Array`) binds what the object holds at run
+      // time, exactly as the read `Array.customProp` answers it: the
+      // initializer is a stdlib global here, so lowering it again runs
+      // nothing.
+      value = {
+        kind: "dynKeyGet",
+        value: lowerer.coerceToExpected(lowerer.lowerExpr(decl.initializer), DYN),
+        key: { kind: "strLit", value: propName, type: STRING, loc: locOf(el) },
+        type: DYN,
+        loc: locOf(el),
+      };
     } else {
       lowerer.unsupported(
         "SC1031",
@@ -14298,26 +14341,34 @@ function firstAssignReadsWithDefault(target: ts.ObjectLiteralExpression): boolea
   );
 }
 
+/** Parentheses and the type-only wrappers are not part of the emitted
+ * JavaScript expression V8 prints. */
+function withoutTypeWrappers(e: ts.Expression): ts.Expression {
+  let x = e;
+  while (
+    ts.isParenthesizedExpression(x) ||
+    ts.isAsExpression(x) ||
+    ts.isSatisfiesExpression(x) ||
+    ts.isTypeAssertion(x) ||
+    ts.isNonNullExpression(x)
+  ) {
+    x = x.expression;
+  }
+  return x;
+}
+
 /** V8's spelling of a destructuring RHS in its TypeError message
  * ("Cannot destructure 'a' as it is undefined.") — plain identifiers
  * spell their name (parens unwrap), `this`, property chains and
  * identifier or numeric element reads spell their source, awaited and
  * yielded values spell "(intermediate value)", and calls append an
- * ellipsis to a supported callee spelling. Other CallPrinter forms keep
- * a fence. */
+ * ellipsis to a supported callee spelling, with a function or arrow
+ * literal callee reading as "(intermediate value)". Other CallPrinter
+ * forms keep a fence. */
 function destrSpellingOf(rhs: ts.Expression): string | null {
-  let e = rhs;
   // Parentheses and the type-only wrappers are not part of the emitted
   // JavaScript expression V8 prints.
-  while (
-    ts.isParenthesizedExpression(e) ||
-    ts.isAsExpression(e) ||
-    ts.isSatisfiesExpression(e) ||
-    ts.isTypeAssertion(e) ||
-    ts.isNonNullExpression(e)
-  ) {
-    e = e.expression;
-  }
+  const e = withoutTypeWrappers(rhs);
   if (ts.isIdentifier(e)) return e.text;
   if (e.kind === ts.SyntaxKind.ThisKeyword) return "this";
   // V8 prints an awaited or yielded operand as "(intermediate value)".
@@ -14329,7 +14380,8 @@ function destrSpellingOf(rhs: ts.Expression): string | null {
   // `table[key]` and `list[0]`; V8 prints a numeric key in its canonical
   // number form (`o[1.50]` reads "o[1.5]"), and a string key as a property
   // name with its text decoded (`o["a.b"]` and `o[\`a.b\`]` read "o.a.b").
-  // The message is a C string, so a key holding NUL keeps the refusal.
+  // The message builder takes the source spelling as a C string, so a key
+  // holding NUL keeps the refusal.
   if (ts.isElementAccessExpression(e) && !e.questionDotToken) {
     const base = destrSpellingOf(e.expression);
     const key = e.argumentExpression;
@@ -14344,10 +14396,23 @@ function destrSpellingOf(rhs: ts.Expression): string | null {
     return null;
   }
   if (ts.isCallExpression(e) && !e.questionDotToken) {
+    // A call whose callee is a function or arrow literal reads as V8's
+    // placeholder for an expression with no source spelling of its own
+    // ("(intermediate value)(...)"), which is what an inline IIFE
+    // destructuring source gets in Node.
     const callee = destrSpellingOf(e.expression);
-    return callee === null ? null : `${callee}(...)`;
+    if (callee !== null) return `${callee}(...)`;
+    return intermediateValueCallee(e.expression) ? "(intermediate value)(...)" : null;
   }
   return null;
+}
+
+/** True for a callee V8's CallPrinter renders as the intermediate-value
+ * placeholder instead of reading source text: a function or arrow
+ * literal. */
+function intermediateValueCallee(e: ts.Expression): boolean {
+  const callee = withoutTypeWrappers(e);
+  return ts.isFunctionExpression(callee) || ts.isArrowFunction(callee);
 }
 
 /** True when an expression is a `null` literal once parentheses and the
@@ -14355,17 +14420,7 @@ function destrSpellingOf(rhs: ts.Expression): string | null {
  * TypeErrors name without a spelling ("Cannot destructure property 'a'
  * of 'null' as it is null."). */
 function isNullLiteralSource(e: ts.Expression): boolean {
-  let x = e;
-  while (
-    ts.isParenthesizedExpression(x) ||
-    ts.isAsExpression(x) ||
-    ts.isSatisfiesExpression(x) ||
-    ts.isTypeAssertion(x) ||
-    ts.isNonNullExpression(x)
-  ) {
-    x = x.expression;
-  }
-  return x.kind === ts.SyntaxKind.NullKeyword;
+  return withoutTypeWrappers(e).kind === ts.SyntaxKind.NullKeyword;
 }
 
 /** Destructuring ASSIGNMENT (existing bindings — the declaration twin is
@@ -14534,14 +14589,18 @@ function destructuringAssignInto(
           "destructuring assignment from a checked-dynamic source whose expression spelling is unsupported (use a variable, ordinary property chain, or ordinary call)",
         );
       }
+      // The first property V8 names in the message follows the assignment
+      // path's key rule, spelled the same way the declaration path spells
+      // it: an identifier, string or numeric first key (canonical
+      // ToPropertyKey form) names itself, while a computed first key, a
+      // rest element or an empty pattern takes the bare source-only form.
       let firstProp: string | undefined;
       const p0 = target.properties.nodes[0];
       if (p0 !== undefined) {
-        if (ts.isShorthandPropertyAssignment(p0)) firstProp = (p0.name as ts.Identifier).text;
-        else if (ts.isPropertyAssignment(p0)) {
-          const n = p0.name;
-          if (ts.isIdentifier(n)) firstProp = n.text;
-          // computed first keys take V8's bare (source-only) message form
+        if (ts.isShorthandPropertyAssignment(p0)) {
+          firstProp = patternKeyNameOf(lowerer, p0.name) ?? undefined;
+        } else if (ts.isPropertyAssignment(p0) && !ts.isComputedPropertyName(p0.name)) {
+          firstProp = patternKeyNameOf(lowerer, p0.name) ?? undefined;
         }
       }
       out.push({

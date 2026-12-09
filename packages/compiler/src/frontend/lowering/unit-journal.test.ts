@@ -49,6 +49,7 @@ const sized: Record<string, readonly string[]> = {
     "journalLog",
     "journalBorn",
     "journalChanges",
+    "publicParamWidenings",
   ],
   unions: [
     "keyedNameKeys",

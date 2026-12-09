@@ -2458,6 +2458,17 @@ static void *scr_sqlite_db_retain(void *h) {
  * finalized, so the order the collector frees in is safe. */
 static void scr_sqlite_db_gcfree(void *p) {
   ScrSqliteDb *db = p;
+  /* Finalize every live statement while this database and its connection are
+   * still valid. A statement finalization runs SQLite's xFinal for a
+   * partially consumed window aggregate, and that callback reads its
+   * registration's borrowed database (callback_depth); if the collector frees
+   * the database first, the callback touches freed memory. The statements are
+   * in the same dead group (their references kept the database's count up),
+   * so finalizing them here is what their own teardown would have done. */
+  for (size_t i = 0; i < db->stmt_n; i++) {
+    ScrSqliteStmtSlot *slot = db->stmts[i];
+    if (slot != NULL && slot->stmt != NULL) scr_sqlite_stmt_finalize(slot->stmt);
+  }
   if (db->conn_ref != NULL) {
     /* Sessions waiting to be deleted hold their own reference, so the
      * connection outlives this teardown until they are gone. */

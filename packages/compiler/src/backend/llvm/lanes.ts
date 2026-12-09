@@ -60,7 +60,7 @@ import type {
 } from "../../ir/lane-plans.js";
 import { laneElem, laneShapesFromEnvironment, planLaneLoops } from "../../ir/lane-plans.js";
 import { withinInt32, type IntegerRange } from "../../ir/integer-ranges.js";
-import { f64Lit, loadArrCount, SCR_ARR_FIELD } from "./common.js";
+import { llvmCommentText, f64Lit, loadArrCount, SCR_ARR_FIELD } from "./common.js";
 import { SCR_ELEM_F64, SCR_ELEM_I32 } from "./dense-array-access.js";
 import { emitBytesData, emitBytesHeaderLength } from "./expr-bytes.js";
 import type { LlValue } from "./expr-context.js";
@@ -1266,7 +1266,9 @@ export function emitLaneOuter(emitter: LlEmitter, loop: OuterLoop, cont: string)
     if (slots.has(key)) return;
     const at = B.slot();
     const name = emitter.currentLocals.get(id)?.name ?? id;
-    B.entryAllocas.push(`${at} = alloca ${vec} ; lane ${name}${field === null ? "" : `.${field}`}`);
+    B.entryAllocas.push(
+      `${at} = alloca ${vec} ; lane ${llvmCommentText(name)}${llvmCommentText(field === null ? "" : `.${field}`)}`,
+    );
     slots.set(key, at);
   };
   for (const slot of plan.initial) allocSlot(slot.id, slot.field);

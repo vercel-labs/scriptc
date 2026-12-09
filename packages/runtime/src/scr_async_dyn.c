@@ -1006,7 +1006,7 @@ static ScrDyn *scr_ar_invoke(void *h, ScrDyn *self, const char *method, ScrDyn *
     }
     return scr_ar_make_bound(self, args[0], argc >= 2 ? args[1] : scr_dyn_undefined());
   }
-  if (strcmp(method, "emitDestroy") == 0) return scr_dyn_retain(self);
+  if (strcmp(method, "emitDestroy") == 0) return scr_ar_emit_destroy(self);
   if (strcmp(method, "asyncId") == 0) return scr_dyn_new_num(r->async_id);
   if (strcmp(method, "triggerAsyncId") == 0) return scr_dyn_new_num(r->trigger_id);
   static const char message[] = "AsyncResource member is not a function: ";
@@ -3720,13 +3720,26 @@ ScrDyn *scr_crypto_native(void) {
 /* ── node:async_hooks createHook (AsyncHook) ──────────────────────────
  * The hook registry the always-linked core dispatches through once this
  * unit installs its ops table (at startup, when the IR uses async_hooks).
- * A hook object is a 1-based f64 handle; its five callbacks are dyn
- * functions, validated with Node's ERR_ASYNC_CALLBACK. Enabled hooks run
- * in registration order, each call's ids crossing as numbers and a
- * resource as the dyn object the core allocated for it. */
-typedef struct {
+ * A hook value is a checked-dynamic handle over a refcounted hook object,
+ * so its lifetime is the program's last reference to the value; its five
+ * callbacks are dyn functions, validated with Node's ERR_ASYNC_CALLBACK.
+ * An ENABLED hook is registered — the registry holds one reference — so its
+ * callbacks fire and disable() can find it. disable() takes that reference
+ * back (the hook value the program still holds keeps the callbacks, so
+ * enable() can register it again) and enable() appends it to the enabled
+ * list, as Node's enabled list does. A disabled hook the program drops is
+ * freed with its callbacks and the closures they captured, so repeated
+ * create/enable/disable/drop cycles retain nothing. Enabled hooks run in
+ * registration order, each call's ids crossing as numbers and a resource as
+ * the dyn object the core allocated for it. */
+typedef struct ScrAhHook {
+  size_t rc;
   ScrDyn *init, *before, *after, *destroy, *promise_resolve; /* owned or NULL */
   bool enabled;
+  /* Every hook not yet freed, so the process releases the callbacks of the
+   * hooks a program still holds at exit (the AsyncResource live list's
+   * story). */
+  struct ScrAhHook *next;
 } ScrAhHook;
 
 typedef struct {
@@ -3744,27 +3757,140 @@ static const ScrAhCallbackSlot scr_ah_slots[5] = {
     {"promiseResolve", 14, "promiseResolve", 14},
 };
 
-static SCR_TL ScrAhHook *scr_ah_hooks = NULL;
-static SCR_TL size_t scr_ah_count = 0, scr_ah_cap = 0;
+/* The enabled hooks in enable order, one registry reference each. A hook
+ * leaves this list when it is disabled, and re-enters at the end when it is
+ * enabled again. */
+static SCR_TL ScrAhHook **scr_ah_active = NULL;
+static SCR_TL size_t scr_ah_active_len = 0, scr_ah_active_cap = 0;
 
-static void scr_ah_release_hook(ScrAhHook *h) {
-  scr_dyn_release(h->init);
-  scr_dyn_release(h->before);
-  scr_dyn_release(h->after);
-  scr_dyn_release(h->destroy);
-  scr_dyn_release(h->promise_resolve);
+/* Live hooks: a hook the program drops must take its callbacks (and what
+ * they captured) with it. */
+static SCR_TL ScrAhHook *scr_ah_live = NULL;
+static SCR_TL size_t scr_ah_live_count = 0;
+
+size_t scr_ah_live_hooks(void) { return scr_ah_live_count; }
+
+static void *scr_ah_retain(void *h);
+static void scr_ah_release(void *h);
+static void scr_ah_unregister(ScrAhHook *h);
+static void scr_ah_teardown(void);
+
+static void scr_ah_unlink(ScrAhHook *h) {
+  for (ScrAhHook **link = &scr_ah_live; *link != NULL; link = &(*link)->next) {
+    if (*link != h) continue;
+    *link = h->next;
+    scr_ah_live_count--;
+    return;
+  }
 }
 
+/* Detach the callbacks before releasing them: releasing one can run a
+ * collector pass that frees the hook (a callback that captured its own hook
+ * is a cycle the collector walks), and this hook must not name freed
+ * children when that happens. */
+static void scr_ah_release_payload(ScrAhHook *h) {
+  ScrDyn *fields[5] = {h->init, h->before, h->after, h->destroy, h->promise_resolve};
+  h->init = h->before = h->after = h->destroy = h->promise_resolve = NULL;
+  for (size_t i = 0; i < 5; i++) scr_dyn_release(fields[i]);
+}
+
+/* A hook is a collector object whose children are its callbacks, so a
+ * callback that captured its own hook value is one loop the collector can
+ * walk and reclaim. A collected hook releases nothing itself: the collector
+ * accounted for the children — beyond its live-list entry. */
+static void scr_ah_trace(void *o, ScrTraceVisit visit, void *ctx) {
+  ScrAhHook *h = o;
+  visit(h->init, ctx);
+  visit(h->before, ctx);
+  visit(h->after, ctx);
+  visit(h->destroy, ctx);
+  visit(h->promise_resolve, ctx);
+}
+
+static void scr_ah_gcfree(void *o) {
+  ScrAhHook *h = o;
+  scr_ah_unlink(h);
+  scr_cyc_free(h);
+}
+
+static void *scr_ah_retain(void *v) {
+  ScrAhHook *h = v;
+  if (h != NULL) h->rc++;
+  return v;
+}
+
+static void scr_ah_release(void *v) {
+  ScrAhHook *h = v;
+  if (h == NULL) return;
+  if (--h->rc != 0) {
+    scr_cyc_released(h); /* possible cycle root; may collect — h is done */
+    return;
+  }
+  scr_cyc_dead(h);
+  scr_ah_unlink(h);
+  scr_ah_release_payload(h);
+  scr_cyc_free(h);
+}
+
+static void scr_ah_unregister(ScrAhHook *h) {
+  for (size_t i = 0; i < scr_ah_active_len; i++) {
+    if (scr_ah_active[i] != h) continue;
+    memmove(&scr_ah_active[i], &scr_ah_active[i + 1],
+            (scr_ah_active_len - i - 1) * sizeof *scr_ah_active);
+    scr_ah_active_len--;
+    scr_ah_release(h); /* the registry's reference */
+    return;
+  }
+}
+
+static void scr_ah_register(ScrAhHook *h) {
+  if (scr_ah_active_len == scr_ah_active_cap) {
+    size_t cap = scr_ah_active_cap ? scr_ah_active_cap * 2 : 4;
+    ScrAhHook **grown = realloc(scr_ah_active, cap * sizeof *grown);
+    if (grown == NULL) scr_ad_oom();
+    scr_ah_active = grown;
+    scr_ah_active_cap = cap;
+  }
+  scr_ah_active[scr_ah_active_len++] = scr_ah_retain(h);
+}
+
+static SCR_TL bool scr_ah_teardown_registered = false;
+
+static void scr_ah_ensure_teardown(void) {
+  if (scr_ah_teardown_registered) return;
+  scr_ah_teardown_registered = true;
+  scr_atexit(scr_ah_teardown);
+}
+
+/* Release the registry references and every live hook's callbacks. A hook
+ * the program still holds keeps its (now empty) object for the value's own
+ * release; its callbacks are gone either way, so the exit audit sees none. */
 static void scr_ah_teardown(void) {
-  for (size_t i = 0; i < scr_ah_count; i++) scr_ah_release_hook(&scr_ah_hooks[i]);
-  free(scr_ah_hooks);
-  scr_ah_hooks = NULL;
-  scr_ah_count = scr_ah_cap = 0;
+  /* Releasing a callback can release the hook it captured, so hold every
+   * live hook for the walk: each release below is the only thing that can
+   * free its node. No collector pass may walk a half-released snapshot. */
+  scr_cyc_suspend();
+  for (ScrAhHook *h = scr_ah_live; h != NULL; h = h->next) scr_ah_retain(h);
+  for (size_t i = 0; i < scr_ah_active_len; i++) scr_ah_release(scr_ah_active[i]);
+  free(scr_ah_active);
+  scr_ah_active = NULL;
+  scr_ah_active_len = scr_ah_active_cap = 0;
+  for (ScrAhHook *h = scr_ah_live; h != NULL;) {
+    ScrAhHook *next = h->next;
+    h->enabled = false;
+    scr_ah_release_payload(h);
+    scr_ah_release(h);
+    h = next;
+  }
+  scr_cyc_resume();
 }
 
-static ScrAhHook *scr_ah_of(double handle) {
-  size_t i = (size_t)handle;
-  return handle >= 1 && i <= scr_ah_count ? &scr_ah_hooks[i - 1] : NULL;
+/* The hook behind a handle value. A value asserted past the type can carry
+ * anything, so a value that is not a live hook handle answers NULL. */
+static ScrAhHook *scr_ah_payload(const ScrDyn *value) {
+  if (value == NULL || value->kind != SCR_DYN_HANDLE || value->v.handle.tag != SCR_DYNH_ASYNC_HOOK)
+    return NULL;
+  return (ScrAhHook *)value->v.handle.ptr;
 }
 
 static void scr_ah_call(ScrDyn *fn, ScrDyn *const *args, size_t argc) {
@@ -3775,11 +3901,62 @@ static void scr_ah_call(ScrDyn *fn, ScrDyn *const *args, size_t argc) {
 
 static ScrDyn *scr_ah_num(double v) { return scr_dyn_new_num(v); }
 
+/* The enabled hooks at dispatch start, held for the pass. Node's dispatch
+ * runs every hook the enabled list held when the pass began: a callback can
+ * disable a hook before its turn and it still runs this pass, and a hook a
+ * callback enables belongs to the next pass. Holding every entry keeps the
+ * pass safe when a callback disables a hook and drops the program's last
+ * reference to it. */
+static ScrAhHook **scr_ah_snapshot(size_t *count) {
+  size_t n = scr_ah_active_len;
+  *count = n;
+  if (n == 0) return NULL;
+  ScrAhHook **snapshot = malloc(n * sizeof *snapshot);
+  if (snapshot == NULL) scr_ad_oom();
+  for (size_t i = 0; i < n; i++) snapshot[i] = scr_ah_retain(scr_ah_active[i]);
+  return snapshot;
+}
+
+static void scr_ah_snapshot_release(ScrAhHook **snapshot, size_t count) {
+  for (size_t i = 0; i < count; i++) scr_ah_release(snapshot[i]);
+  free(snapshot);
+}
+
+/* The list the outermost in-progress dispatch committed, retained for its
+ * whole extent. A hook callback can synchronously create or run another
+ * AsyncResource, which dispatches again before the first pass returns; Node
+ * runs that nested dispatch over the SAME committed list until the outermost
+ * dispatch completes. So a hook the outer callback disabled still runs in the
+ * nested pass, and a hook the outer callback enabled waits for the next
+ * top-level pass. */
+static SCR_TL ScrAhHook **scr_ah_dispatch_hooks = NULL;
+static SCR_TL size_t scr_ah_dispatch_count = 0;
+static SCR_TL unsigned scr_ah_dispatch_depth = 0;
+
+/* The committed list for a dispatch: the outermost call takes the snapshot,
+ * and each nested call reuses it. The depth counts the dispatches in flight
+ * so the snapshot is released once, when the outermost returns. */
+static ScrAhHook **scr_ah_dispatch_enter(size_t *count) {
+  if (scr_ah_dispatch_depth++ == 0)
+    scr_ah_dispatch_hooks = scr_ah_snapshot(&scr_ah_dispatch_count);
+  *count = scr_ah_dispatch_count;
+  return scr_ah_dispatch_hooks;
+}
+
+static void scr_ah_dispatch_leave(void) {
+  if (--scr_ah_dispatch_depth != 0) return;
+  scr_ah_snapshot_release(scr_ah_dispatch_hooks, scr_ah_dispatch_count);
+  scr_ah_dispatch_hooks = NULL;
+  scr_ah_dispatch_count = 0;
+}
+
 static void scr_ah_dispatch_init(double id, const char *type, size_t type_len, double trigger,
                                  ScrDyn *resource) {
-  for (size_t i = 0; i < scr_ah_count; i++) {
-    ScrAhHook *h = &scr_ah_hooks[i];
-    if (!h->enabled || h->init == NULL) continue;
+  size_t count;
+  ScrAhHook **snapshot = scr_ah_dispatch_enter(&count);
+  for (size_t i = 0; i < count; i++) {
+    ScrAhHook *h = snapshot[i];
+    if (h->init == NULL) continue;
     ScrStr *name = scr_str_new(type, type_len);
     ScrDyn *args[4] = {scr_ah_num(id), scr_dyn_new_str(name), scr_ah_num(trigger),
                        scr_dyn_retain(resource)};
@@ -3787,12 +3964,14 @@ static void scr_ah_dispatch_init(double id, const char *type, size_t type_len, d
     scr_ah_call(h->init, args, 4);
     for (size_t a = 0; a < 4; a++) scr_dyn_release(args[a]);
   }
+  scr_ah_dispatch_leave();
 }
 
 static void scr_ah_dispatch_id(double id, int which) {
-  for (size_t i = 0; i < scr_ah_count; i++) {
-    ScrAhHook *h = &scr_ah_hooks[i];
-    if (!h->enabled) continue;
+  size_t count;
+  ScrAhHook **snapshot = scr_ah_dispatch_enter(&count);
+  for (size_t i = 0; i < count; i++) {
+    ScrAhHook *h = snapshot[i];
     ScrDyn *fn = which == 0   ? h->before
                  : which == 1 ? h->after
                  : which == 2 ? h->destroy
@@ -3802,16 +3981,21 @@ static void scr_ah_dispatch_id(double id, int which) {
     scr_ah_call(fn, args, 1);
     scr_dyn_release(args[0]);
   }
+  scr_ah_dispatch_leave();
 }
 
 /* Whether any enabled hook registers the callback: 0 init, 1 before,
  * 2 after, 3 destroy, 4 promiseResolve. AsyncResource asks before an empty
  * type's ERR_ASYNC_TYPE (which only exists while an init hook would see it)
- * and before it queues a destroy. */
+ * and before it queues a destroy. While a dispatch is active the committed
+ * list answers, as Node keeps it until the outermost dispatch completes;
+ * otherwise no callback runs here, so the enabled list cannot change under
+ * the walk. */
 static bool scr_ah_has_enabled_callback(int which) {
-  for (size_t i = 0; i < scr_ah_count; i++) {
-    const ScrAhHook *h = &scr_ah_hooks[i];
-    if (!h->enabled) continue;
+  ScrAhHook **hooks = scr_ah_dispatch_depth > 0 ? scr_ah_dispatch_hooks : scr_ah_active;
+  size_t count = scr_ah_dispatch_depth > 0 ? scr_ah_dispatch_count : scr_ah_active_len;
+  for (size_t i = 0; i < count; i++) {
+    const ScrAhHook *h = hooks[i];
     const ScrDyn *fn = which == 0   ? h->init
                        : which == 1 ? h->before
                        : which == 2 ? h->after
@@ -3852,12 +4036,76 @@ void scr_async_hooks_install(void) {
   if (scr_async_hook_ops == NULL) scr_async_hook_ops = &scr_ah_ops;
 }
 
+/* The two methods an AsyncHook answers. A checked-dynamic call
+ * (`hook.enable()` on a value the program holds as checked-dynamic) rides
+ * the handle's invoke; each answers the receiver, as Node's methods answer
+ * `this`. */
+static ScrDyn *scr_ah_invoke(void *h, ScrDyn *self, const char *method, ScrDyn *const *args,
+                             size_t argc, const char *what) {
+  (void)args;
+  (void)argc;
+  (void)what;
+  if (h != NULL) {
+    ScrAhHook *hook = h;
+    if (strcmp(method, "enable") == 0) {
+      if (!hook->enabled) {
+        hook->enabled = true;
+        scr_ah_register(hook);
+      }
+      return scr_dyn_retain(self);
+    }
+    if (strcmp(method, "disable") == 0) {
+      if (hook->enabled) {
+        hook->enabled = false;
+        scr_ah_unregister(hook);
+      }
+      return scr_dyn_retain(self);
+    }
+  }
+  static const char message[] = "AsyncHook member is not a function: ";
+  ScrJsonBuf b;
+  scr_jb_init(&b);
+  scr_jb_puts(&b, message);
+  scr_jb_puts(&b, method);
+  scr_throw_error(SCR_ERR_TYPE, scr_jb_finish(&b));
+  return NULL;
+}
+
+static ScrDyn *scr_ah_empty_view(void *h) {
+  (void)h;
+  return scr_dyn_new_obj();
+}
+
+static const ScrDynHandleMethod scr_ah_methods[] = {
+    {"enable", 0, false}, {"disable", 0, false}, {NULL, 0, false}};
+
+static ScrDyn *scr_ah_box(ScrAhHook *h) {
+  static SCR_TL bool installed;
+  if (!installed) {
+    installed = true;
+    static const ScrDynHandleOps ops = {
+        .cls = "AsyncHook",
+        .retain = scr_ah_retain,
+        .release = scr_ah_release,
+        .invoke = scr_ah_invoke,
+        .inspect_view = scr_ah_empty_view,
+        .json_empty_object = true,
+        .inspect_view_empty = true,
+        .methods = scr_ah_methods,
+    };
+    scr_dyn_handle_install(SCR_DYNH_ASYNC_HOOK, &ops);
+  }
+  ScrDyn *box = scr_dyn_new_handle(h, SCR_DYNH_ASYNC_HOOK);
+  scr_ah_release(h); /* the box holds the reference */
+  return box;
+}
+
 /* createHook(callbacks): the five members are read the way Node's
  * destructuring reads them — undefined and null raise its property-read
  * TypeError, any other value reads whatever it has and a missing member is
  * no callback — and a present member that is not a function raises
- * ERR_ASYNC_CALLBACK. callbacks borrowed; the handle is 1-based. */
-double scr_ah_create(ScrDyn *options) {
+ * ERR_ASYNC_CALLBACK. callbacks borrowed; the hook answers +1. */
+ScrDyn *scr_ah_create(ScrDyn *options) {
   if (options == NULL || options->kind == SCR_DYN_UNDEF || options->kind == SCR_DYN_NULL) {
     static const char undef_message[] =
         "Cannot destructure property 'init' of 'undefined' as it is undefined.";
@@ -3867,14 +4115,14 @@ double scr_ah_create(ScrDyn *options) {
       scr_throw_error_msg(SCR_ERR_TYPE, null_message, sizeof null_message - 1);
     else
       scr_throw_error_msg(SCR_ERR_TYPE, undef_message, sizeof undef_message - 1);
-    return NAN;
+    return NULL;
   }
   /* scr_dyn_obj_get borrows its answers; scr_ah_parts retains the ones it
    * keeps. */
   ScrDyn *values[5] = {NULL, NULL, NULL, NULL, NULL};
   for (size_t i = 0; i < 5; i++) {
     ScrDyn *value = scr_dyn_obj_get(options, scr_ah_slots[i].key, scr_ah_slots[i].len);
-    if (value == NULL && scr_exc_pending()) return NAN; /* a getter threw */
+    if (value == NULL && scr_exc_pending()) return NULL; /* a getter threw */
     values[i] = value; /* absent member reads as no callback */
   }
   return scr_ah_parts(values[0], values[1], values[2], values[3], values[4]);
@@ -3883,14 +4131,12 @@ double scr_ah_create(ScrDyn *options) {
 /* The five callbacks as Node's createHook takes them: bounded (borrowed)
  * values, each either absent (undefined) or a function; an explicit null or
  * any other non-function raises Node's ERR_ASYNC_CALLBACK in slot order.
- * Answers the 1-based handle. */
-double scr_ah_parts(ScrDyn *init, ScrDyn *before, ScrDyn *after, ScrDyn *destroy,
-                    ScrDyn *promise_resolve) {
-  ScrDyn **given[5] = {&init, &before, &after, &destroy, &promise_resolve};
-  ScrAhHook hook = {NULL, NULL, NULL, NULL, NULL, false};
-  ScrDyn **dest[5] = {&hook.init, &hook.before, &hook.after, &hook.destroy, &hook.promise_resolve};
+ * Answers the hook as a checked-dynamic handle (+1). */
+ScrDyn *scr_ah_parts(ScrDyn *init, ScrDyn *before, ScrDyn *after, ScrDyn *destroy,
+                     ScrDyn *promise_resolve) {
+  ScrDyn *values[5] = {init, before, after, destroy, promise_resolve};
   for (size_t i = 0; i < 5; i++) {
-    ScrDyn *value = *given[i];
+    ScrDyn *value = values[i];
     if (value == NULL || value->kind == SCR_DYN_UNDEF) continue;
     if (value->kind != SCR_DYN_FUNC) {
       static const char prefix[] = "hook.";
@@ -3903,33 +4149,49 @@ double scr_ah_parts(ScrDyn *init, ScrDyn *before, ScrDyn *after, ScrDyn *destroy
       ScrStr *message = scr_jb_finish(&b);
       scr_throw_error_msg_code(SCR_ERR_TYPE, message->data, message->len, "ERR_ASYNC_CALLBACK");
       scr_str_release(message);
-      scr_ah_release_hook(&hook);
-      return NAN;
+      return NULL;
     }
-    *dest[i] = scr_dyn_retain(value);
   }
-  if (scr_ah_count == scr_ah_cap) {
-    size_t cap = scr_ah_cap ? scr_ah_cap * 2 : 4;
-    ScrAhHook *grown = realloc(scr_ah_hooks, cap * sizeof *grown);
-    if (!grown) scr_ad_oom();
-    scr_ah_hooks = grown;
-    scr_ah_cap = cap;
-    if (scr_ah_count == 0) scr_atexit(scr_ah_teardown);
-  }
-  scr_ah_hooks[scr_ah_count++] = hook;
-  return (double)scr_ah_count;
+  scr_ah_ensure_teardown();
+  static ScrCycType cyc_type = {&scr_ah_trace, &scr_ah_gcfree, SCR_CYC_KIND_NONE};
+  ScrAhHook *hook = scr_cyc_alloc(sizeof *hook, &cyc_type);
+  if (!hook) scr_ad_oom();
+  hook->rc = 1;
+  hook->init = NULL;
+  hook->before = NULL;
+  hook->after = NULL;
+  hook->destroy = NULL;
+  hook->promise_resolve = NULL;
+  hook->enabled = false;
+  hook->next = scr_ah_live;
+  scr_ah_live = hook;
+  scr_ah_live_count++;
+  ScrDyn **dest[5] = {&hook->init, &hook->before, &hook->after, &hook->destroy,
+                      &hook->promise_resolve};
+  for (size_t i = 0; i < 5; i++)
+    if (values[i] != NULL && values[i]->kind != SCR_DYN_UNDEF)
+      *dest[i] = scr_dyn_retain(values[i]);
+  return scr_ah_box(hook);
 }
 
-double scr_ah_enable(double handle) {
-  ScrAhHook *hook = scr_ah_of(handle);
-  if (hook != NULL) hook->enabled = true;
-  return handle;
+ScrDyn *scr_ah_enable(ScrDyn *handle) {
+  if (handle == NULL) return NULL; /* a pending exception: nothing to enable */
+  ScrAhHook *hook = scr_ah_payload(handle);
+  if (hook != NULL && !hook->enabled) {
+    hook->enabled = true;
+    scr_ah_register(hook);
+  }
+  return scr_dyn_retain(handle); /* Node's methods answer `this` */
 }
 
-double scr_ah_disable(double handle) {
-  ScrAhHook *hook = scr_ah_of(handle);
-  if (hook != NULL) hook->enabled = false;
-  return handle;
+ScrDyn *scr_ah_disable(ScrDyn *handle) {
+  if (handle == NULL) return NULL;
+  ScrAhHook *hook = scr_ah_payload(handle);
+  if (hook != NULL && hook->enabled) {
+    hook->enabled = false;
+    scr_ah_unregister(hook); /* the registry's reference goes, the value's stays */
+  }
+  return scr_dyn_retain(handle);
 }
 
 /* ── node:async_hooks asyncWrapProviders ──────────────────────────────

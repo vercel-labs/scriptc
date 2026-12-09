@@ -54,8 +54,17 @@ const PROPERTY_STORE_ARGS: ReadonlyMap<IrLibFn, number> = new Map<IrLibFn, numbe
   ["dyn.definePropsShapes", 0],
   ["dyn.reflectSet", 0],
   ["dyn.reflectDefine", 0],
+  ["dyn.assign", 0],
   ["dyn.assignAll", 0],
   ["dyn.bagSet", 3],
+]);
+
+/** Further arguments of a store that receive the property. `Reflect.set`
+ * defines the property on its fourth argument (the receiver), not on the
+ * target it reads descriptors from; a missing receiver means the target,
+ * which the store's own position already covers. */
+const PROPERTY_STORE_RECEIVER_ARGS: ReadonlyMap<IrLibFn, number> = new Map<IrLibFn, number>([
+  ["dyn.reflectSet", 3],
 ]);
 
 /** A receiver whose evaluation has no effect, so a read of it may be dropped. */
@@ -207,7 +216,12 @@ function receiverParameter(fn: IrFunction): number | null {
     const node = value as { kind?: string; fn?: IrLibFn; args?: IrExpr[] };
     if (node.kind === "libCall" && node.fn !== undefined) {
       const position = PROPERTY_STORE_ARGS.get(node.fn);
-      if (position !== undefined) return node.args?.[position] ?? null;
+      if (position !== undefined) {
+        const extra = PROPERTY_STORE_RECEIVER_ARGS.get(node.fn);
+        // The receiver a Reflect.set store writes, when the site names it.
+        if (extra !== undefined && node.args?.[extra] !== undefined) return node.args[extra];
+        return node.args?.[position] ?? null;
+      }
     }
     for (const child of Object.values(value)) {
       const found = findReceiver(child);
@@ -430,6 +444,14 @@ export function dropUnwrittenPropertyBags(mod: IrModule, nodes?: IrNodeIndex): I
             const receiver = node.args?.[position];
             if (receiver !== undefined)
               keepReached(receiverRoots(receiver, rootOf, unions, defs, moduleGlobals));
+            const extra = PROPERTY_STORE_RECEIVER_ARGS.get(node.fn);
+            if (extra !== undefined) {
+              // Reflect.set defines the property on its receiver. A site that
+              // does not name it may hand any value there: keep every bag.
+              const written = node.args?.[extra];
+              if (written === undefined) reachesAll = true;
+              else keepReached(receiverRoots(written, rootOf, unions, defs, moduleGlobals));
+            }
           }
         } else if (node.kind === "call" && node.callee !== undefined && !dispatch) {
           if (helperStores.has(node.callee)) {

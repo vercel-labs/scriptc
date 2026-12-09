@@ -79,6 +79,28 @@ int main(void) {
   check_num("runeAtByte invalid", scr_str_rune_at_byte(str("\xFF"), 0), (0xFFFD << 3) | 1);
   check_num("runeAtByte out", scr_str_rune_at_byte(e_acute, 5), 0);
 
+  /* A raw byte string may end in a truncated multi-byte sequence. The
+   * UTF-8 consumers must not read past the buffer: a short sequence is
+   * decoded as its lead byte alone. */
+  uint8_t truncated[2] = {0xF0, 0x9F};
+  ScrBytes *trunc_bytes = scr_bytes_from_data(truncated, 2);
+  ScrStr *trunc = scr_str_from_bytes_raw(trunc_bytes);
+  check_num("truncated rune charCodeAt 0", scr_str_char_code_at(trunc, 0), 0xF0);
+  (void)scr_str_char_code_at(trunc, 1);
+  (void)scr_str_char_code_at(trunc, 2);
+  (void)scr_str_utf16_len(trunc);
+  scr_str_release(trunc);
+  scr_bytes_release(trunc_bytes);
+
+  uint8_t truncated3[3] = {0x61, 0xE2, 0x82};
+  ScrBytes *trunc3_bytes = scr_bytes_from_data(truncated3, 3);
+  ScrStr *trunc3 = scr_str_from_bytes_raw(trunc3_bytes);
+  check_num("truncated 3-byte charCodeAt 1", scr_str_char_code_at(trunc3, 1), 0xE2);
+  (void)scr_str_char_code_at(trunc3, 2);
+  (void)scr_str_utf16_len(trunc3);
+  scr_str_release(trunc3);
+  scr_bytes_release(trunc3_bytes);
+
   uint8_t raw[3] = {0x61, 0xFF, 0x62};
   ScrBytes *bytes = scr_bytes_from_data(raw, 3);
   ScrStr *from_raw = scr_str_from_bytes_raw(bytes);

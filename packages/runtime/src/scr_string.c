@@ -1349,27 +1349,50 @@ static inline size_t scr_utf8_seq_len(unsigned char c) {
 
 /* Decode the code point (or lone surrogate) at p (canonical WTF-8); *adv
  * gets the byte length of the sequence. */
+static inline bool scr_utf8_cont(unsigned char c) { return (c & 0xC0u) == 0x80u; }
+
+/* Decode the sequence at p. A truncated or invalid sequence — possible once
+ * a raw byte string enters the UTF-8 string surface (Go string([]byte),
+ * str.byteSlice) — must never read past the buffer: every continuation
+ * byte is checked before the next is read, and a sequence that stops short
+ * is decoded as its lead byte alone. ScrStr buffers are NUL-terminated, so
+ * the only byte ever read past the last character is that terminator. */
 static inline uint32_t scr_utf8_decode(const char *p, size_t *adv) {
   unsigned char c = (unsigned char)p[0];
-  if (c < 0x80) {
+  /* ASCII, a stray continuation byte, or an overlong two-byte lead. */
+  if (c < 0xC2u) {
     *adv = 1;
     return c;
   }
-  if (c < 0xE0) {
+  if (c < 0xE0u) {
+    if (!scr_utf8_cont((unsigned char)p[1])) {
+      *adv = 1;
+      return c;
+    }
     *adv = 2;
-    return ((uint32_t)(c & 0x1F) << 6) | ((unsigned char)p[1] & 0x3F);
+    return ((uint32_t)(c & 0x1Fu) << 6) | ((unsigned char)p[1] & 0x3Fu);
   }
-  if (c < 0xF0) {
+  if (c < 0xF0u) {
+    if (!scr_utf8_cont((unsigned char)p[1])) {
+      *adv = 1;
+      return c;
+    }
+    if (!scr_utf8_cont((unsigned char)p[2])) {
+      *adv = 1;
+      return c;
+    }
     *adv = 3;
-    return ((uint32_t)(c & 0x0F) << 12) |
-           ((uint32_t)((unsigned char)p[1] & 0x3F) << 6) |
-           ((unsigned char)p[2] & 0x3F);
+    return ((uint32_t)(c & 0x0Fu) << 12) | ((uint32_t)((unsigned char)p[1] & 0x3Fu) << 6) |
+           ((unsigned char)p[2] & 0x3Fu);
+  }
+  if (!scr_utf8_cont((unsigned char)p[1]) || !scr_utf8_cont((unsigned char)p[2]) ||
+      !scr_utf8_cont((unsigned char)p[3])) {
+    *adv = 1;
+    return c;
   }
   *adv = 4;
-  return ((uint32_t)(c & 0x07) << 18) |
-         ((uint32_t)((unsigned char)p[1] & 0x3F) << 12) |
-         ((uint32_t)((unsigned char)p[2] & 0x3F) << 6) |
-         ((unsigned char)p[3] & 0x3F);
+  return ((uint32_t)(c & 0x07u) << 18) | ((uint32_t)((unsigned char)p[1] & 0x3Fu) << 12) |
+         ((uint32_t)((unsigned char)p[2] & 0x3Fu) << 6) | ((unsigned char)p[3] & 0x3Fu);
 }
 
 /* ── WTF-8 lone surrogates (scr_runtime.h) ────────────────────────── */

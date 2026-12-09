@@ -2460,7 +2460,7 @@ export function libHostLoopDiag(detail: string, loc: SrcLoc): ScrDiagnostic {
     message: detail,
     loc,
     hint:
-      "the host-loop pump is opt-in: set \"profile_format\": 3 and declare a \"host_loop\" object; " +
+      'the host-loop pump is opt-in: set "profile_format": 3 and declare a "host_loop" object; ' +
       "async exports must return Promise<void>, top-level await and `setHostOperationHandler` stay out of compiled code",
   };
 }

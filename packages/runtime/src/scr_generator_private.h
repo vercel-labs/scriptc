@@ -68,7 +68,7 @@ struct ScrGen {
    * yield (+1): the body's unwind runs in it, as Node resumes it from the
    * return value's await. */
   ScrAlsCtx *return_ctx;
-#ifdef SCR_WORKERS
+#ifdef SCR_CONTEXT_STOPS
   bool context_abandoned;
 #endif
 };

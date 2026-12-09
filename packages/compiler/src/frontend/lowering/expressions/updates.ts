@@ -664,10 +664,23 @@ export function lowerIncDec(
       ts.isElementAccessExpression(access) &&
       target !== null &&
       (target.container === "accessor" || target.container === "unionMember") &&
+      // Only a name the program may have replaced needs the dynamic path: a
+      // JavaScript source keeps the check for every accessor, and a typed
+      // source takes it only for a name the method census recorded as
+      // defined on an instance (Object.defineProperty) or replaced. A
+      // plain typed accessor update stays on the static getter/setter path.
+      (isJsSourceFile(ts.getSourceFileOfNode(expr)) ||
+        lowerer.prototypeMethodAccesses.has(target.field)) &&
       lowerer.dynConvertible(raw.type)
     ) {
-      const receiver = save(lowerer.coerceInto(access.expression, raw, DYN), "%incrementReceiver");
+      // The receiver and the key run ONCE, into temporaries: the read and
+      // the write must address the same instance, as Node's single
+      // reference evaluation does.
       const holder = save(raw, "%incrementAccessorReceiver");
+      const receiver = save(
+        lowerer.coerceInto(access.expression, holder, DYN),
+        "%incrementReceiver",
+      );
       const key = save(lowerer.lowerExprExpecting(access.argumentExpression, DYN), "%incrementKey");
       const writeTarget = { ...target, obj: holder };
       return finish({ kind: "dynKeyGet", value: receiver, key, type: DYN, loc }, (value) =>

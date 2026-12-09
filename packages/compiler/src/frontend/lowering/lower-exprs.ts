@@ -1490,6 +1490,10 @@ function assertionIsStoreReceiver(node: ts.NonNullExpression): boolean {
   while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
   const parent = outer.parent;
   if (!ts.isElementAccessExpression(parent) && !ts.isPropertyAccessExpression(parent)) return false;
+  // Only the access's receiver is the store's destination. The same
+  // assertion can be its computed key (`obj[record[k]!] = v`), which is a
+  // value the write converts, not the receiver.
+  if (parent.expression !== outer) return false;
   let target: ts.Node | undefined = parent.parent;
   while (
     target !== undefined &&
@@ -1518,7 +1522,10 @@ export function assertedElementKeepsUndefined(
   // observation: the store needs the present record, so the assertion is
   // extracted instead of keeping the missing-element union the store
   // lowering has no receiver for.
-  if (ts.isElementAccessExpression(parent) || ts.isPropertyAccessExpression(parent)) {
+  if (
+    (ts.isElementAccessExpression(parent) || ts.isPropertyAccessExpression(parent)) &&
+    parent.expression === outer
+  ) {
     let target: ts.Node | undefined = parent.parent;
     while (
       target !== undefined &&

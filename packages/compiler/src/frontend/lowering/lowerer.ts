@@ -26255,10 +26255,7 @@ export class Lowerer {
         passed !== null &&
         passed.type.kind === "union" &&
         this.armTag(passed.type.unionId, UNDEFINED_T) >= 0 &&
-        !(
-          shape.type.kind === "union" &&
-          this.armTag(shape.type.unionId, UNDEFINED_T) >= 0
-        )
+        !(shape.type.kind === "union" && this.armTag(shape.type.unionId, UNDEFINED_T) >= 0)
           ? (this.withUndefinedArmOf(shape.type) ?? shape.type)
           : shape.type;
       const local = this.declareLocal(decl.name, name, bodyType, true);

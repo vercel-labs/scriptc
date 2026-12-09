@@ -24,13 +24,7 @@ import { profileMatchSummary } from "./profile-match.mjs";
 import { zlibInputs } from "./zlib-inputs.mjs";
 import { zstdInputs } from "./zstd-inputs.mjs";
 import { sqliteInputs } from "./sqlite-inputs.mjs";
-import {
-  ICU_DATA_FILE,
-  ensurePackIcuData,
-  ensureDarwinPackIcuData,
-  ensureIcuSources,
-  icuSourceList,
-} from "./icu-data.mjs";
+import { ICU_DATA_FILE, ensurePackIcuData, ensureIcuSources, icuSourceList } from "./icu-data.mjs";
 import { unitVendorIncludes } from "./unit-includes.mjs";
 import { assertUnwindTails, moveUnwindTailLast, unwindTailCompileFlags } from "./unwind-tail.mjs";
 import {
@@ -69,8 +63,9 @@ const manifestPath = join(packageRoot, "runtime-pack.json");
 //     Zig's C++ driver for a glibc target): linux-x64-gnu.
 //   - `icu: "system"` links no ICU at all and calls the host's library
 //     through scr_intl_icu_system.c (macOS: /usr/lib/libicucore.A.dylib is
-//     the same ICU 78 C API with symbol renaming off), shipping only the
-//     data file so the formats match the Linux pack's.
+//     the same ICU 78 C API with symbol renaming off), shipping the same
+//     filtered data file as a built-in-ICU pack: the library's own data is a
+//     different release and is replaced when the pack's file is installed.
 // Every other pack omits the unit, the archive and the data, and the
 // compiler refuses Intl there (SC3002).
 const icuBuiltIn = config.icu === true;
@@ -456,9 +451,9 @@ async function build() {
           "--optimization=speed builds of this pack will link the release runtime units\n",
       );
     }
-    // A system-ICU pack (darwin) takes Darwin's resource-type cut; the S
-    // opt-in (SCRIPTC_DARWIN_ICU_DATA=system) ships no data at all and
-    // compiles the runtime's system-data branch instead.
+    // A system-ICU pack (darwin) ships the same filtered data file as a
+    // built-in-ICU pack; the S opt-in (SCRIPTC_DARWIN_ICU_DATA=system) ships
+    // no data at all and compiles the runtime's system-data branch instead.
     const darwinSystemPack = config.icu === "system";
     const systemOnlyData = darwinSystemPack && process.env.SCRIPTC_DARWIN_ICU_DATA === "system";
     const flavorPlan = [
@@ -834,11 +829,9 @@ async function build() {
     // S mode ships no data: the manifest carries no data entry at all.
     if (hasIcu && !systemOnlyData) {
       process.stdout.write(`building ${packageManifest.name} icu data\n`);
-      const source = darwinSystemPack
-        ? await ensureDarwinPackIcuData(
-            join(repoRoot, "node_modules", ".cache", "scriptc-icu-data"),
-          )
-        : await ensurePackIcuData(join(repoRoot, "node_modules", ".cache", "scriptc-icu-data"));
+      const source = await ensurePackIcuData(
+        join(repoRoot, "node_modules", ".cache", "scriptc-icu-data"),
+      );
       const destination = join(stagedOutputRoot, "icu", ICU_DATA_FILE);
       await mkdir(dirname(destination), { recursive: true });
       await copyFile(source, destination);

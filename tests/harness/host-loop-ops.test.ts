@@ -151,6 +151,38 @@ describe("host operations (P3)", () => {
   });
 });
 
+describe("host operations drain order (P3 fix)", () => {
+  test("same-checkpoint settlements run in the host's completion order", async () => {
+    const dir = join(fixtureRoot, "host-loop-ops");
+    const outDir = mkdtempSync(join(tmpdir(), "scriptc-hlo-order-"));
+    const profile = JSON.parse(readFileSync(join(dir, "profile.json"), "utf8")) as {
+      entry: string;
+    };
+    profile.entry = join(dir, profile.entry);
+    const profilePath = join(outDir, "profile.json");
+    writeFileSync(profilePath, JSON.stringify(profile, null, 2));
+    const result = await compileLibrary({ profilePath, outDir, sanitize: true });
+    if (!result.ok) {
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const bin = join(outDir, "probe-order");
+    execFileSync("clang", [
+      "-std=c11",
+      "-fsanitize=address",
+      "-g",
+      join(dir, "probe-order.c"),
+      result.archivePath,
+      "-lm",
+      "-o",
+      bin,
+    ]);
+    const run = spawnSync(bin, [], { encoding: "utf8", timeout: 60_000 });
+    expect(run.stderr).toBe("");
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe("b:2\na:1\n");
+  });
+});
+
 describe("host operations thread instances (P3 fix)", () => {
   test("concurrent instances claim and settle slots without corruption", async () => {
     const dir = join(fixtureRoot, "host-loop-ops-threaded");

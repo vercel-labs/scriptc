@@ -17,8 +17,6 @@
  * poisoning or allocating. */
 #include "scr_runtime.h"
 
-#if defined(SCR_LIB) && defined(SCR_HOST_LOOP)
-
 #include <math.h>
 #include <stdlib.h>
 #if !defined(_WIN32) && !defined(__wasi__)
@@ -33,6 +31,8 @@
 #endif
 
 #include "scr_host_loop.h"
+
+#if defined(SCR_LIB) && defined(SCR_HOST_LOOP)
 
 typedef enum {
   SCR_HL_UNINITIALIZED = 0,
@@ -249,8 +249,6 @@ void scr_host_loop_export_checkpoint(void) {
   scr_loop_host_export_checkpoint();
   scr_host_loop_store_state(SCR_HL_IDLE);
 }
-
-#endif /* SCR_LIB && SCR_HOST_LOOP */
 
 /* ── host operations (P3) ─────────────────────────────────────────────
  * A compiled hostOperation(slot, payload) starts a job with the embedder:
@@ -534,6 +532,7 @@ void scr_host_loop_ops_drain(void) {
     size_t len;
   } ScrHlDrain;
   ScrHlDrain *ready = NULL;
+  ScrHlDrain **ready_tail = &ready;
   ScrHlCompletion *keep = NULL;
   ScrHlCompletion **keep_tail = &keep;
   scr_hl_lock_enter();
@@ -549,12 +548,15 @@ void scr_host_loop_ops_drain(void) {
       d = malloc(sizeof *d);
     if (d != NULL) {
       ScrHlOp *op = &scr_hl_ops[slot];
-      d->next = ready;
+      d->next = NULL;
       d->promise = op->promise;
       d->kind = c->kind;
       d->data = c->data; /* ownership moves */
       d->len = c->len;
-      ready = d;
+      /* Preserve completion order: Promise.race and await continuations
+       * observe settlements in the order they finished. */
+      *ready_tail = d;
+      ready_tail = &d->next;
       atomic_store_explicit(&op->state, SCR_HL_OP_FREE, memory_order_release);
       op->generation++;
       op->handle = 0;
@@ -700,3 +702,5 @@ void scr_host_loop_ops_shutdown_owner(void) {
   }
   scr_hl_lock_leave();
 }
+
+#endif /* SCR_LIB && SCR_HOST_LOOP */

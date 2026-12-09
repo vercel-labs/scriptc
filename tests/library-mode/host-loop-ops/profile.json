@@ -24,6 +24,7 @@
   "host_operations": [{ "name": "clipboard.read" }, { "name": "http.request" }],
   "exports": [
     { "export": "run", "symbol": "hlo_run", "params": [], "returns": "void" },
+    { "export": "startOrder", "symbol": "hlo_start_order", "params": [], "returns": "void" },
     { "export": "drain", "symbol": "hlo_drain", "params": [], "returns": "void" }
   ]
 }

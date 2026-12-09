@@ -1104,6 +1104,81 @@ static void test_object_accessor_reads(void) {
   option_getter_this = NULL;
 }
 
+/* A symbol property a program defined on a capsule's view keeps its
+ * descriptor across the native refresh: the merge that carries cached-only
+ * symbols must define them from their full descriptor, not assign their
+ * values (which would make locked, hidden symbols writable and enumerable). */
+static char locked_mark;
+static void locked_mark_release(ScrSym *symbol) { (void)symbol; }
+static ScrStr *locked_mark_text(ScrSym *symbol) {
+  (void)symbol;
+  return scr_str_new("locked", 6);
+}
+
+static void symbol_view_descriptor_refresh_tests(void) {
+  LiveRecord *rec = calloc(1, sizeof *rec);
+  rec->rc = 1;
+  rec->x = 1;
+  ScrStr *x = S("x");
+  ScrStr *names[] = { x };
+  const ScrDynTypedRecordOps ops = { 1, names, live_record_has, live_record_get };
+  ScrDyn *capsule = scr_dyn_new_typed_ref(rec, live_record_retain, live_record_release,
+      "record:t", 8, live_record_materialize, NULL);
+  scr_dyn_typed_ref_bind_record(capsule, &ops);
+  ScrDyn *first = scr_dyn_typed_ref_materialize(capsule);
+  scr_dyn_release(first);
+  ScrDyn *key = scr_dyn_symbol_ref((ScrSym *)&locked_mark, locked_mark_release,
+      locked_mark_text, locked_mark_text);
+  ScrDyn *descriptor = scr_dyn_new_obj();
+  scr_dyn_obj_set(descriptor, "value", 5, scr_dyn_new_num(7));
+  scr_dyn_obj_set(descriptor, "writable", 8, scr_dyn_new_bool(false));
+  scr_dyn_obj_set(descriptor, "enumerable", 10, scr_dyn_new_bool(false));
+  scr_dyn_obj_set(descriptor, "configurable", 12, scr_dyn_new_bool(false));
+  ScrDyn *defined = scr_dyn_define_property(capsule, key, descriptor);
+  check(defined != NULL && !scr_exc_pending(), "a locked symbol is defined on the view");
+  scr_dyn_release(defined);
+  scr_dyn_release(descriptor);
+
+  /* A native change refreshes the cached view through the merge. */
+  rec->x = 2;
+  ScrDyn *fresh = scr_dyn_typed_ref_materialize(capsule);
+  scr_dyn_release(fresh);
+
+  ScrDyn *after = scr_dyn_get_own_property_descriptor(capsule, key);
+  check(after != NULL && after->kind == SCR_DYN_OBJ, "the refreshed view describes its own symbol");
+  if (after != NULL && after->kind == SCR_DYN_OBJ) {
+    ScrDyn *value = scr_dyn_obj_read(after, "value", 5);
+    ScrDyn *writable = scr_dyn_obj_read(after, "writable", 8);
+    ScrDyn *enumerable = scr_dyn_obj_read(after, "enumerable", 10);
+    ScrDyn *configurable = scr_dyn_obj_read(after, "configurable", 12);
+    check(value != NULL && value->kind == SCR_DYN_NUM && value->v.num == 7,
+        "a symbol's value survives the refresh");
+    check(writable != NULL && writable->kind == SCR_DYN_BOOL && !writable->v.b,
+        "a non-writable symbol stays non-writable after the refresh");
+    check(enumerable != NULL && enumerable->kind == SCR_DYN_BOOL && !enumerable->v.b,
+        "a non-enumerable symbol stays non-enumerable after the refresh");
+    check(configurable != NULL && configurable->kind == SCR_DYN_BOOL && !configurable->v.b,
+        "a non-configurable symbol stays non-configurable after the refresh");
+    scr_dyn_release(value);
+    scr_dyn_release(writable);
+    scr_dyn_release(enumerable);
+    scr_dyn_release(configurable);
+  }
+  scr_dyn_release(after);
+
+  /* The lock is real: an assignment the descriptor forbids raises. */
+  ScrDyn *attempt = scr_dyn_new_num(9);
+  scr_dyn_symbol_key_set(capsule, key, attempt);
+  check(scr_exc_pending(), "a locked symbol refuses assignment after the refresh");
+  scr_exc_clear();
+  scr_dyn_release(attempt);
+
+  scr_dyn_release(key);
+  scr_dyn_release(capsule);
+  live_record_release(rec);
+  scr_str_release(x);
+}
+
 int main(void) {
   test_class_values();
   scr_init();
@@ -1284,6 +1359,7 @@ int main(void) {
   typed_view_failure_tests();
   live_array_ref_tests();
   live_record_ref_tests();
+  symbol_view_descriptor_refresh_tests();
   record_reflects_static_tests();
   instance_prototype_release_tests();
 

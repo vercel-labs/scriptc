@@ -7877,11 +7877,16 @@ static void scr_typed_ref_view_merge_symbols(ScrDyn *fresh, const ScrDyn *cached
     scr_dyn_release(table);
     if (scr_exc_pending()) return;
     if (exists) continue;
-    ScrDyn *value = scr_dyn_symbol_key_get(cached, key, false);
-    if (value != NULL) {
-      scr_dyn_symbol_key_set(fresh, key, value);
-      scr_dyn_release(value);
+    // Copy the cached property, not just its value: plain assignment would
+    // rebuild a locked (non-writable/non-configurable) or hidden symbol as
+    // an ordinary writable, enumerable, configurable one, and a later write
+    // Node denies would land.
+    ScrDyn *descriptor = scr_dyn_get_own_property_descriptor((ScrDyn *)cached, key);
+    if (descriptor != NULL && descriptor->kind != SCR_DYN_UNDEF) {
+      ScrDyn *defined = scr_dyn_define_property(fresh, key, descriptor);
+      scr_dyn_release(defined);
     }
+    scr_dyn_release(descriptor);
     if (scr_exc_pending()) return;
   }
 }

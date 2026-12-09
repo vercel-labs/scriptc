@@ -229,7 +229,10 @@ test.skipIf(
        * available. The surviving count must equal the list `openssl ciphers`
        * reports for the same string, so the level's 80/112/128/192/256-bit
        * floors and its forward-secrecy rule are read the way OpenSSL reads
-       * them. CCM8 joins that list at level 0 only: OpenSSL 3.2 counts its
+       * them. PSK and SRP suites are not in that count even at level 0: this
+       * client registers no PSK or SRP callback, so OpenSSL drops them before
+       * the handshake, and `openssl ciphers` omits them unless -psk/-srp asks
+       * for them. CCM8 joins that list at level 0 only: OpenSSL 3.2 counts its
        * 8-byte tag as 64 bits, where 3.0 still counted its 128-bit key, so the
        * host's `openssl ciphers` is no oracle for it at level 1 and the row is
        * asserted below instead. */
@@ -245,22 +248,53 @@ test.skipIf(
         "ECDHE-RSA-AES256-SHA:@SECLEVEL=4",
         "PSK-AES128-GCM-SHA256:@SECLEVEL=3",
         "DHE-PSK-AES256-CBC-SHA384:@SECLEVEL=3",
+        /* A NULL-encryption suite is `SSL_STRONG_NONE`, so the intersection
+         * keeps it; the level decides whether the client may offer it. */
+        "COMPLEMENTOFDEFAULT+NULL-SHA:@SECLEVEL=0",
+        /* PSK and SRP suites need a callback this client never sets. */
+        "PSK-AES128-GCM-SHA256:@SECLEVEL=0",
+        "SRP-AES-128-CBC-SHA:@SECLEVEL=0",
         "DEFAULT:@SECLEVEL=5",
       ];
       for (const ciphers of LEVELS) {
         const { stdout } = await exec(bin, [ciphers]);
         const open = /^level \d+ open (\d+)$/.exec(stdout.split("\n")[0]!);
         expect(open, `${ciphers}: ${stdout}`).not.toBeNull();
-        const { stdout: list } = await exec("openssl", [
-          "ciphers",
-          "-s",
-          "-tls1_2",
-          "-psk",
-          ciphers,
-        ]);
+        /* No -psk/-srp: the client has no callbacks for those suites, so the
+         * list it can offer leaves them out and OpenSSL's command agrees. */
+        const { stdout: list } = await exec("openssl", ["ciphers", "-s", "-tls1_2", ciphers]);
         const trimmed = list.trim();
         const expected = trimmed === "" ? 0 : trimmed.split(":").length;
         expect(Number(open![1]), ciphers).toBe(expected);
+      }
+      /* A rule string that starts with a Suite B mode is refused whole.
+       * OpenSSL rewrites the entire string to the mode's TLS 1.2 suites, but
+       * this runtime enforces none of Suite B's curve, certificate and
+       * signature restrictions, so it must neither offer those suites nor --
+       * as dropping the unrecognized name did -- keep the rest of the string,
+       * where SUITEB128:AES added all twelve AES suites instead of none. */
+      for (const ciphers of ["SUITEB128:AES", "SUITEB128ONLY:AES", "SUITEB192:AES"]) {
+        const { stdout } = await exec(bin, [ciphers]);
+        expect(stdout.trim(), ciphers).toBe("error ERR_SSL_NO_CIPHER_MATCH");
+      }
+      /* NULL-encryption suites carry OpenSSL's `SSL_STRONG_NONE` rather than
+       * "no class", so COMPLEMENTOFDEFAULT+NULL-SHA narrows to NULL-SHA: the
+       * option is accepted, and only the level decides whether the handshake
+       * can offer it (`openssl ciphers` lists the suite at level 0). */
+      const nullComplement = await exec(bin, ["COMPLEMENTOFDEFAULT+NULL-SHA"]);
+      expect(nullComplement.stdout.split("\n")[0]).toBe("level -1 open 1");
+      const nullComplementOpen = await exec(bin, ["COMPLEMENTOFDEFAULT+NULL-SHA:@SECLEVEL=0"]);
+      expect(nullComplementOpen.stdout.split("\n")[0]).toBe("level 0 open 1");
+      /* PSK and SRP suites are dropped by a client with no callback for
+       * them, so a PSK-only list leaves nothing to negotiate: Node reports
+       * ERR_SSL_NO_CIPHERS_AVAILABLE for it under a TLS 1.2 bound, which the
+       * count here (0) is what the caller turns into that error. */
+      for (const ciphers of [
+        "PSK-AES128-GCM-SHA256:@SECLEVEL=0",
+        "SRP-AES-128-CBC-SHA:@SECLEVEL=0",
+      ]) {
+        const { stdout } = await exec(bin, [ciphers]);
+        expect(stdout.split("\n")[0], ciphers).toBe("level 0 open 0");
       }
       /* A CCM8 suite's 8-byte tag leaves it 64 bits of strength, under the
        * level-1 floor: the engine reads the tag the way OpenSSL 3.2 and the

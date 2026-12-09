@@ -1122,6 +1122,36 @@ static bool scr_tls_cipher_token_is_suites(const char *text, size_t len) {
   return len >= 4 && memcmp(text, "TLS_", 4) == 0;
 }
 
+/* OpenSSL's check_suiteb_cipher_list reads the rule string Node builds from
+ * the option: the ':' groups that are neither empty nor TLS 1.3 suites, joined
+ * back with ':'. When the first of them begins with a Suite B mode, OpenSSL
+ * replaces the whole string with that mode's TLS 1.2 suites and installs the
+ * mode's curve, certificate and signature restrictions with it. This engine
+ * enforces none of those restrictions, so it refuses the option (Node's
+ * no-cipher-match) rather than offering the mode's suites without them, and
+ * rather than the old behavior of dropping the mode as an unknown name and
+ * keeping the rest of the string, where SUITEB128:AES added every AES suite. */
+static bool scr_tls_cipher_suiteb_mode(const ScrStr *list) {
+  static const char *const MODES[] = {"SUITEB128ONLY", "SUITEB128", "SUITEB192"};
+  for (size_t at = 0; at <= list->len;) {
+    size_t end = at;
+    while (end < list->len && list->data[end] != ':') end++;
+    const char *token = list->data + at;
+    size_t len = end - at;
+    bool suites = (len >= 4 && memcmp(token, "TLS_", 4) == 0) ||
+                  (len >= 5 && memcmp(token, "!TLS_", 5) == 0);
+    if (len > 0 && !suites) {
+      for (size_t i = 0; i < sizeof MODES / sizeof *MODES; i++) {
+        size_t mode_len = strlen(MODES[i]);
+        if (len >= mode_len && memcmp(token, MODES[i], mode_len) == 0) return true;
+      }
+      return false;
+    }
+    at = end + 1;
+  }
+  return false;
+}
+
 static bool scr_tls_cipher_no_match(void) {
   static const char message[] = "error:0A0000B9:SSL routines::no cipher match";
   scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1,
@@ -1715,60 +1745,63 @@ static const ScrTlsCipherSuite SCR_TLS_CIPHER_SUITES[] = {
   {"PSK-CAMELLIA128-SHA256", 0, SCR_TLS_KX_PSK, SCR_TLS_AU_PSK,
    SCR_TLS_ENC_CAMELLIA128, SCR_TLS_MAC_SHA256, SCR_TLS_VERSION_TLS10,
    SCR_TLS_STRENGTH_HIGH | SCR_TLS_STRENGTH_NOT_DEFAULT, 128},
+  /* The eNULL suites: OpenSSL marks them SSL_STRONG_NONE, a strength class
+   * no other suite carries, so a rule that names the suite or intersects it
+   * into one selects them, while DEFAULT still excludes eNULL on its own. */
   {"ECDHE-ECDSA-NULL-SHA", 0, SCR_TLS_KX_ECDHE, SCR_TLS_AU_ECDSA,
    SCR_TLS_ENC_NULL, SCR_TLS_MAC_SHA1, SCR_TLS_VERSION_TLS10,
-   0, 0},
+   SCR_TLS_STRENGTH_NONE, 0},
   {"ECDHE-RSA-NULL-SHA", 0, SCR_TLS_KX_ECDHE, SCR_TLS_AU_RSA,
    SCR_TLS_ENC_NULL, SCR_TLS_MAC_SHA1, SCR_TLS_VERSION_TLS10,
-   0, 0},
+   SCR_TLS_STRENGTH_NONE, 0},
   {"AECDH-NULL-SHA", 0, SCR_TLS_KX_ECDHE, SCR_TLS_AU_NULL,
    SCR_TLS_ENC_NULL, SCR_TLS_MAC_SHA1, SCR_TLS_VERSION_TLS10,
-   0, 0},
+   SCR_TLS_STRENGTH_NONE, 0},
   {"NULL-SHA256", 0, SCR_TLS_KX_RSA, SCR_TLS_AU_RSA,
    SCR_TLS_ENC_NULL, SCR_TLS_MAC_SHA256, SCR_TLS_VERSION_TLS12,
-   0, 0},
+   SCR_TLS_STRENGTH_NONE, 0},
   {"ECDHE-PSK-NULL-SHA384", 0, SCR_TLS_KX_ECDHEPSK, SCR_TLS_AU_PSK,
    SCR_TLS_ENC_NULL, SCR_TLS_MAC_SHA384, SCR_TLS_VERSION_TLS10,
-   0, 0},
+   SCR_TLS_STRENGTH_NONE, 0},
   {"ECDHE-PSK-NULL-SHA256", 0, SCR_TLS_KX_ECDHEPSK, SCR_TLS_AU_PSK,
    SCR_TLS_ENC_NULL, SCR_TLS_MAC_SHA256, SCR_TLS_VERSION_TLS10,
-   0, 0},
+   SCR_TLS_STRENGTH_NONE, 0},
   {"ECDHE-PSK-NULL-SHA", 0, SCR_TLS_KX_ECDHEPSK, SCR_TLS_AU_PSK,
    SCR_TLS_ENC_NULL, SCR_TLS_MAC_SHA1, SCR_TLS_VERSION_TLS10,
-   0, 0},
+   SCR_TLS_STRENGTH_NONE, 0},
   {"RSA-PSK-NULL-SHA384", 0, SCR_TLS_KX_RSAPSK, SCR_TLS_AU_RSA,
    SCR_TLS_ENC_NULL, SCR_TLS_MAC_SHA384, SCR_TLS_VERSION_TLS10,
-   0, 0},
+   SCR_TLS_STRENGTH_NONE, 0},
   {"RSA-PSK-NULL-SHA256", 0, SCR_TLS_KX_RSAPSK, SCR_TLS_AU_RSA,
    SCR_TLS_ENC_NULL, SCR_TLS_MAC_SHA256, SCR_TLS_VERSION_TLS10,
-   0, 0},
+   SCR_TLS_STRENGTH_NONE, 0},
   {"DHE-PSK-NULL-SHA384", 0, SCR_TLS_KX_DHEPSK, SCR_TLS_AU_PSK,
    SCR_TLS_ENC_NULL, SCR_TLS_MAC_SHA384, SCR_TLS_VERSION_TLS10,
-   0, 0},
+   SCR_TLS_STRENGTH_NONE, 0},
   {"DHE-PSK-NULL-SHA256", 0, SCR_TLS_KX_DHEPSK, SCR_TLS_AU_PSK,
    SCR_TLS_ENC_NULL, SCR_TLS_MAC_SHA256, SCR_TLS_VERSION_TLS10,
-   0, 0},
+   SCR_TLS_STRENGTH_NONE, 0},
   {"RSA-PSK-NULL-SHA", 0, SCR_TLS_KX_RSAPSK, SCR_TLS_AU_RSA,
    SCR_TLS_ENC_NULL, SCR_TLS_MAC_SHA1, SCR_TLS_VERSION_SSL3,
-   0, 0},
+   SCR_TLS_STRENGTH_NONE, 0},
   {"DHE-PSK-NULL-SHA", 0, SCR_TLS_KX_DHEPSK, SCR_TLS_AU_PSK,
    SCR_TLS_ENC_NULL, SCR_TLS_MAC_SHA1, SCR_TLS_VERSION_SSL3,
-   0, 0},
+   SCR_TLS_STRENGTH_NONE, 0},
   {"NULL-SHA", 0, SCR_TLS_KX_RSA, SCR_TLS_AU_RSA,
    SCR_TLS_ENC_NULL, SCR_TLS_MAC_SHA1, SCR_TLS_VERSION_SSL3,
-   0, 0},
+   SCR_TLS_STRENGTH_NONE, 0},
   {"NULL-MD5", 0, SCR_TLS_KX_RSA, SCR_TLS_AU_RSA,
    SCR_TLS_ENC_NULL, SCR_TLS_MAC_MD5, SCR_TLS_VERSION_SSL3,
-   0, 0},
+   SCR_TLS_STRENGTH_NONE, 0},
   {"PSK-NULL-SHA384", 0, SCR_TLS_KX_PSK, SCR_TLS_AU_PSK,
    SCR_TLS_ENC_NULL, SCR_TLS_MAC_SHA384, SCR_TLS_VERSION_TLS10,
-   0, 0},
+   SCR_TLS_STRENGTH_NONE, 0},
   {"PSK-NULL-SHA256", 0, SCR_TLS_KX_PSK, SCR_TLS_AU_PSK,
    SCR_TLS_ENC_NULL, SCR_TLS_MAC_SHA256, SCR_TLS_VERSION_TLS10,
-   0, 0},
+   SCR_TLS_STRENGTH_NONE, 0},
   {"PSK-NULL-SHA", 0, SCR_TLS_KX_PSK, SCR_TLS_AU_PSK,
    SCR_TLS_ENC_NULL, SCR_TLS_MAC_SHA1, SCR_TLS_VERSION_SSL3,
-   0, 0},
+   SCR_TLS_STRENGTH_NONE, 0},
 };
 
 #define SCR_TLS_CIPHER_COUNT (sizeof SCR_TLS_CIPHER_SUITES / sizeof *SCR_TLS_CIPHER_SUITES)
@@ -2057,6 +2090,16 @@ static bool scr_tls_cipher_suite_level_allows(size_t slot, int level) {
          (SCR_TLS_KX_DHE | SCR_TLS_KX_ECDHE | SCR_TLS_KX_DHEPSK | SCR_TLS_KX_ECDHEPSK);
 }
 
+/* A suite OpenSSL's client never offers because its key exchange needs a
+ * callback this client does not register: without a PSK or SRP callback,
+ * OpenSSL drops those suites from the list before the handshake, so they do
+ * not keep an otherwise empty TLS 1.2 list usable. */
+static bool scr_tls_cipher_suite_needs_callback(size_t slot) {
+  const ScrTlsCipherSuite *suite = &SCR_TLS_CIPHER_SUITES[slot];
+  return (suite->kx & (SCR_TLS_KX_PSK_ANY | SCR_TLS_KX_SRP)) != 0 ||
+         (suite->au & (SCR_TLS_AU_PSK | SCR_TLS_AU_SRP)) != 0;
+}
+
 /* The same verdict for a suite this engine negotiates. A TLS 1.3 suite is not
  * in the TLS 1.2 table: it is AEAD with forward-secret key exchange, so only
  * the level's strength floor applies. */
@@ -2242,12 +2285,16 @@ static bool scr_tls_cipher_apply_item(ScrTlsCipherList *list, const char *text, 
  * part of. The rules are read against OpenSSL's whole TLS 1.2 suite table, so
  * a list that ends with no active suite is Node's ERR_SSL_NO_CIPHER_MATCH
  * whether or not this engine could have offered one of them; a tab, newline
- * or carriage return in it is ERR_SSL_INVALID_COMMAND. `given` reports a
- * non-empty option, because set_cipher_list("") clears the list rather than
- * restoring the defaults, `out_suites` whether the option named a TLS 1.2
- * list at all, `out_level_suites` how many suites OpenSSL's table leaves at
- * the requested security level, and the returned ids are the active suites
- * this engine negotiates, in the order the rules left them. */
+ * or carriage return in it is ERR_SSL_INVALID_COMMAND. A rule string that
+ * begins with a Suite B mode is refused, because the mode's certificate,
+ * curve and signature restrictions are not enforced here; see
+ * scr_tls_cipher_suiteb_mode. `given` reports a non-empty option, because
+ * set_cipher_list("") clears the list rather than restoring the defaults,
+ * `out_suites` whether the option named a TLS 1.2 list at all,
+ * `out_level_suites` how many suites OpenSSL's table leaves at the requested
+ * security level that a client without PSK or SRP callbacks can offer, and
+ * the returned ids are the active suites this engine negotiates, in the order
+ * the rules left them. */
 static bool scr_tls_cipher_parse_list(const ScrStr *list, int **out, size_t *out_n, bool *given,
                                       int *out_level, bool *out_suites,
                                       size_t *out_level_suites) {
@@ -2270,6 +2317,7 @@ static bool scr_tls_cipher_parse_list(const ScrStr *list, int **out, size_t *out
     at = end + 1;
   }
   if (filled == 0) return scr_tls_cipher_invalid_arg_value(tokens);
+  if (scr_tls_cipher_suiteb_mode(list)) return scr_tls_cipher_no_match();
   ScrTlsCipherList state;
   scr_tls_cipher_list_init(&state);
   bool has_list = false;
@@ -2310,10 +2358,12 @@ static bool scr_tls_cipher_parse_list(const ScrStr *list, int **out, size_t *out
   /* OpenSSL applies the security level to the list it built, at cipher
    * selection, so the caller reads that count over the whole table: a level
    * that keeps a suite this engine does not offer still leaves the list
-   * usable, and the handshake reports what it cannot negotiate. */
+   * usable, and the handshake reports what it cannot negotiate. The suites
+   * whose key exchange needs a callback this client never sets are not part
+   * of the list the client can actually offer, so they do not count. */
   for (size_t i = 0; i < state.n; i++) {
     size_t slot = state.order[i];
-    if (!state.active[slot]) continue;
+    if (!state.active[slot] || scr_tls_cipher_suite_needs_callback(slot)) continue;
     if (*out_level < 0 || scr_tls_cipher_suite_level_allows(slot, *out_level))
       (*out_level_suites)++;
   }
@@ -2339,7 +2389,8 @@ static bool scr_tls_cipher_parse_list(const ScrStr *list, int **out, size_t *out
 
 /* Test entry for packages/runtime/src/scr_tls_cipher_list.test.c: the parsed
  * TLS 1.2 suite order, the @SECLEVEL the string carries (-1 for none), and how
- * many of OpenSSL's table suites the level leaves active (`open_suites`). */
+ * many of OpenSSL's table suites the level leaves for a client without PSK or
+ * SRP callbacks to offer (`open_suites`). */
 bool scr_tls_cipher_list_test(const char *text, size_t len, int **ids, size_t *n, int *level,
                               size_t *open_suites) {
   ScrStr *list = scr_str_new(text, len);

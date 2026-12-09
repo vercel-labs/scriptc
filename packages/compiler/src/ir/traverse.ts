@@ -199,6 +199,8 @@ export function everyTypeChild(node: IrType, visit: (node: IrType) => boolean): 
     case "generator":
       return visit(node.yieldT) && visit(node.retT) && visit(node.nextT);
     case "f64":
+    case "i64":
+    case "u64":
     case "bigint":
     case "date":
     case "string":

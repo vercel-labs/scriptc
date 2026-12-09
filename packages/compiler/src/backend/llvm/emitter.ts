@@ -3627,6 +3627,11 @@ export class LlEmitter {
     switch (t.kind) {
       case "f64":
         return "double";
+      // Both signed and unsigned 64-bit scalars are LLVM i64; the signedness
+      // is carried by the operation, never by the register type.
+      case "i64":
+      case "u64":
+        return "i64";
       case "bool":
         return "i1";
       case "procStream":
@@ -6174,6 +6179,8 @@ export class LlEmitter {
         let valueName = "false";
         if (arm.kind === "f64" || arm.kind === "procStream") {
           valueName = this.unionGetF64(v.name);
+        } else if (arm.kind === "i64" || arm.kind === "u64") {
+          valueName = this.unionGetI64(v.name);
         } else if (arm.kind === "bool") {
           valueName = this.unionGetBool(v.name);
         } else if (arm.kind === "string") {
@@ -6206,6 +6213,12 @@ export class LlEmitter {
       case "f64": {
         const truthy = B.tmp();
         B.line(`${truthy} = fcmp one double ${valueName}, ${f64Lit(0)}`);
+        return truthy;
+      }
+      case "i64":
+      case "u64": {
+        const truthy = B.tmp();
+        B.line(`${truthy} = icmp ne i64 ${valueName}, 0`);
         return truthy;
       }
       case "string": {
@@ -6384,6 +6397,7 @@ export class LlEmitter {
    * a retained peek. */
   unionExtract(uName: string, unionId: string, arm: IrType): string {
     if (arm.kind === "f64" || arm.kind === "procStream") return this.unionGetF64(uName);
+    if (arm.kind === "i64" || arm.kind === "u64") return this.unionGetI64(uName);
     if (arm.kind === "bool") return this.unionGetBool(uName);
     return this.retainFrame(this.unionPeek(uName, unionId), arm);
   }
@@ -6395,6 +6409,16 @@ export class LlEmitter {
     const t = this.B.tmp();
     this.B.line(`${p} = getelementptr inbounds %ScrUnion, ptr ${uName}, i64 0, i32 5`);
     this.B.line(`${t} = load double, ptr ${p}`);
+    return t;
+  }
+
+  /** A native 64-bit integer arm's payload: the slot's raw bits, loaded as
+   * i64 so a signaling-NaN-shaped value never crosses a double register. */
+  unionGetI64(uName: string): string {
+    const p = this.B.tmp();
+    const t = this.B.tmp();
+    this.B.line(`${p} = getelementptr inbounds %ScrUnion, ptr ${uName}, i64 0, i32 5`);
+    this.B.line(`${t} = load i64, ptr ${p}`);
     return t;
   }
 
@@ -6427,6 +6451,13 @@ export class LlEmitter {
     if (v.type.kind === "f64" || v.type.kind === "procStream") {
       this.declare(`declare ptr @scr_union_new_f64(i32, double)`);
       B.line(`${t} = call ptr @scr_union_new_f64(i32 ${tag}, double ${v.name})`);
+      return t;
+    }
+    if (v.type.kind === "i64" || v.type.kind === "u64") {
+      // The slot is uint64_t: the value must not cross a double register,
+      // where a signaling-NaN bit pattern would be quieted.
+      this.declare(`declare ptr @scr_union_new_i64(i32, i64)`);
+      B.line(`${t} = call ptr @scr_union_new_i64(i32 ${tag}, i64 ${v.name})`);
       return t;
     }
     if (v.type.kind === "bool") {
@@ -7234,6 +7265,10 @@ export class LlEmitter {
         `${raw} = load i64, ptr ${this.boxSlot(box)}${this.memoryAliasAttachment("box:scalar")}`,
       );
       B.line(`${r} = icmp ne i64 ${raw}, 0`);
+    } else if (acc === "i64") {
+      B.line(
+        `${r} = load i64, ptr ${this.boxSlot(box)}${this.memoryAliasAttachment("box:scalar")}`,
+      );
     } else {
       this.declare(`declare ptr @scr_box_get_ref(ptr)`);
       B.line(`${r} = call ptr @scr_box_get_ref(ptr ${box})`); // returns +1
@@ -7254,6 +7289,10 @@ export class LlEmitter {
       B.line(`${raw} = zext i1 ${value} to i64`);
       B.line(
         `store i64 ${raw}, ptr ${this.boxSlot(box)}${this.memoryAliasAttachment("box:scalar")}`,
+      );
+    } else if (acc === "i64") {
+      B.line(
+        `store i64 ${value}, ptr ${this.boxSlot(box)}${this.memoryAliasAttachment("box:scalar")}`,
       );
     } else {
       this.declare(`declare void @scr_box_set_ref(ptr, ptr)`);
@@ -7391,7 +7430,7 @@ export class LlEmitter {
     const acc = boxAccess(t);
     const cell = B.tmp();
     B.line(`${cell} = ${arrNewCall(this.shapeHost, t, "1")} ; TDZ cell`);
-    this.arrPush(cell, acc === "bool" ? "bool" : "f64", value, null);
+    this.arrPush(cell, acc === "bool" ? "bool" : acc === "i64" ? "i64" : "f64", value, null);
     this.declare(`declare void @scr_box_set_ref(ptr, ptr)`);
     B.line(`call void @scr_box_set_ref(ptr ${box}, ptr ${cell})`);
   }
@@ -7474,7 +7513,7 @@ export class LlEmitter {
     // retain/release pair is needed for the copied-out scalar.
     const cell = B.tmp();
     B.line(`${cell} = inttoptr i64 ${slotv} to ptr`);
-    const accTy = acc === "bool" ? "i1" : "double";
+    const accTy = acc === "bool" ? "i1" : acc === "i64" ? "i64" : "double";
     this.declare(
       `declare ${acc === "bool" ? "zeroext i1" : accTy} @scr_arr_get_${acc}(ptr, double)`,
     );
@@ -10560,7 +10599,7 @@ export class LlEmitter {
     return arrPush(this, arr, acc, value, element);
   }
 
-  emitArrayCopyLoop(dst: string, src: string, acc: "f64" | "bool" | "ref"): void {
+  emitArrayCopyLoop(dst: string, src: string, acc: ArrayAccess): void {
     return emitArrayCopyLoop(this, dst, src, acc);
   }
 

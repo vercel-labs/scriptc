@@ -8,6 +8,7 @@ import { F64, type IrExpr, type IrType, isRefCounted, typeEquals, typeKey } from
 import {
   arrOps,
   elemAccess,
+  mapValueAccess,
   FN_ATTRS,
   arrNewCall,
   mapKeyAccess,
@@ -190,11 +191,13 @@ export function emitArrayValues(
       const value = values[start + i]!.name;
       // The runtime takes double bits for int32 arrays too, and converts.
       const pack =
-        acc === "f64" || acc === "i32"
-          ? `bitcast double ${value} to i64`
-          : acc === "bool"
-            ? `zext i1 ${value} to i64`
-            : `ptrtoint ptr ${value} to i64`;
+        acc === "i64"
+          ? value
+          : acc === "f64" || acc === "i32"
+            ? `bitcast double ${value} to i64`
+            : acc === "bool"
+              ? `zext i1 ${value} to i64`
+              : `ptrtoint ptr ${value} to i64`;
       B.line(`${slot} = ${pack}`);
       B.line(`${pointer} = getelementptr inbounds i64, ptr ${buffer}, ${host.sizeType} ${i}`);
       B.line(`store i64 ${slot}, ptr ${pointer}`);
@@ -313,7 +316,7 @@ export function emitArrayCopyLoop(
   host: LlvmEmitterContext,
   dst: string,
   src: string,
-  acc: "f64" | "bool" | "ref",
+  acc: ArrayAccess,
 ): void {
   void acc;
   host.declare(`declare double @scr_arr_push_spread(ptr, ptr)`);
@@ -707,7 +710,7 @@ export function emitArrIntrinsic(
   if ((access === "i32" || checked) && !INT32_ARRAY_METHODS.has(e.method))
     throw new InternalCompilerError(`llvm emitter bug: ${e.method} on an int32 array`);
   const acc = runtimeAccess(access);
-  const accTy = acc === "f64" ? "double" : acc === "bool" ? "i1" : "ptr";
+  const accTy = acc === "f64" ? "double" : acc === "bool" ? "i1" : acc === "i64" ? "i64" : "ptr";
   const accArg = acc === "bool" ? "i1 zeroext" : accTy;
   const method = e.method;
   switch (method) {
@@ -958,6 +961,7 @@ export function emitArrIntrinsic(
         return { name: into.box, type: e.type };
       }
       if (elem.kind === "f64") B.line(`${value} = bitcast i64 ${raw} to double`);
+      else if (elem.kind === "i64" || elem.kind === "u64") B.line(`${value} = add i64 ${raw}, 0`);
       else if (elem.kind === "bool") B.line(`${value} = icmp ne i64 ${raw}, 0`);
       else B.line(`${value} = inttoptr i64 ${raw} to ptr`);
       B.line(
@@ -1558,7 +1562,7 @@ export function emitMapNew(host: LlvmEmitterContext, e: IrExpr & { kind: "mapNew
   const out = host.own({ name: m, type: e.type });
   // Seeded construction: set() each pair in source order — a repeated
   // key overwrites (the runtime releases the old value).
-  const vAcc = elemAccess(value);
+  const vAcc = mapValueAccess(value);
   for (const pair of e.seed ?? []) {
     const k = emitBorrowedInput(host, pair.key);
     const v = host.emitExpr(pair.value);
@@ -1879,7 +1883,7 @@ export function emitMapLikeIntrinsic(
       const k = emitBorrowedInput(host, e.args[0]!);
       if (kAcc === "f64") noteNumberMapKey(host, k, e.args[0]!);
       const v = host.emitExpr(e.args[1]!);
-      const vAcc = elemAccess(receiverType.value);
+      const vAcc = mapValueAccess(receiverType.value);
       if (vAcc === "ref") host.toHeap(v);
       const kName = stored(k);
       const ordinary = (): void => host.mapSet(r.name, kAcc, vAcc, kName, v.name);
@@ -1977,7 +1981,7 @@ export function emitMapLikeIntrinsic(
     }
     case "iterValue": {
       if (receiverType.kind !== "map") throw new InternalCompilerError("unreachable");
-      const vAcc = elemAccess(receiverType.value);
+      const vAcc = mapValueAccess(receiverType.value);
       const i = host.emitExpr(e.args[0]!);
       const retTy = vAcc === "f64" ? "double" : vAcc === "bool" ? "i1" : "ptr";
       const symbol = `scr_map_iter_val_${vAcc}`;

@@ -84,6 +84,9 @@ export interface EarlyLibraryNativeFeatures {
   copying: boolean;
   textDecoderLegacy: boolean;
   bigintBytes: boolean;
+  /** Native i64/u64 accessors and formatting (scr_ints.c). Absent (false)
+   * otherwise. */
+  ints?: boolean;
   /** The kept-source read of a record-to-record conversion
    * (scr_record_source_get.c). Absent (false) otherwise. */
   recordSourceGet?: boolean;

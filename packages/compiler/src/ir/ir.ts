@@ -79,6 +79,17 @@ export const BYTES_ELEMENT_NAME: Record<IrBytesElem, string> = {
 
 export type IrType =
   | { kind: "f64" }
+  /** Native signed 64-bit two's-complement integer. A scalar, never
+   * refcounted, lowered to LLVM `i64`. TypeScript never emits it: it exists
+   * so a frontend for a language with fixed-width integers (Go's int64/int,
+   * Python's typed int boundaries) can target the IR without routing every
+   * value through a double. Wrapping arithmetic, exact division/remainder
+   * semantics, poison-free shifts and saturating float conversions are the
+   * backend's, not the producer's. */
+  | { kind: "i64" }
+  /** Native unsigned 64-bit integer. Same representation and rules as
+   * `i64`, with unsigned comparisons, division, shifts and conversions. */
+  | { kind: "u64" }
   /** An ECMAScript bigint primitive. Runtime values are immutable,
    * arbitrary-precision signed integers (ScrBigInt) whose numeric value,
    * not pointer identity, defines equality. The heap representation is an
@@ -514,6 +525,8 @@ export const POINTER_KINDS = irKindSet(POINTER_KIND_LIST);
  * until its one retain/release family is named here. */
 export const RUNTIME_RC_STEMS: Record<IrType["kind"], string> = {
   f64: "",
+  i64: "",
+  u64: "",
   bigint: "scr_bigint",
   date: "scr_date",
   string: "scr_str",
@@ -636,7 +649,18 @@ export const REF_TRUTHY_KINDS: ReadonlySet<string> = new Set([
 ]);
 
 export const F64: IrType = { kind: "f64" };
+export const I64: IrType = { kind: "i64" };
+export const U64: IrType = { kind: "u64" };
 export const BIGINT_T: IrType = { kind: "bigint" };
+
+/** True for the native fixed-width integer kinds a non-TypeScript frontend
+ * produces. Every TypeScript-driven pass (f64 speculation, int32 slots,
+ * dynamic conversion, JSON, console formatting) must treat these as
+ * foreign scalars and leave them alone. */
+export function isNativeIntType(t: IrType): t is { kind: "i64" | "u64" } {
+  return t.kind === "i64" || t.kind === "u64";
+}
+
 export const DATE_T: IrType = { kind: "date" };
 export const BYTES_U8: IrType = { kind: "bytes", elem: "u8" };
 export const STRING: IrType = { kind: "string" };
@@ -704,6 +728,8 @@ export function isSupportedArrayElem(t: IrType): boolean {
     // temporary vector. User-facing unknown[] still maps to a dyn array.
     case "dyn":
     case "f64":
+    case "i64":
+    case "u64":
     case "bigint":
     case "bool":
     case "string":
@@ -1032,6 +1058,8 @@ export function typeKey(t: IrType): string {
   if (HANDLE_KINDS.has(t.kind)) return t.kind;
   switch (t.kind) {
     case "f64":
+    case "i64":
+    case "u64":
     case "bigint":
     case "date":
     case "string":
@@ -5011,6 +5039,10 @@ function isJsonSafeAt(
       return runtimeScalars;
     case "caught":
     case "jsval":
+    // Native 64-bit integers have no JSON text form of their own; the
+    // format refuses them rather than silently rounding to a double.
+    case "i64":
+    case "u64":
     case "promise":
     case "generator":
     case "moduleNs":

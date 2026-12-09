@@ -311,8 +311,27 @@ function validateNode(walk: Walk, path: string, name: string, value: unknown, de
       return;
     }
     validateFields(walk, path, fields, value, nested, true);
+    if (kind === "numLit") requireNativeIntSpelling(walk, path, value, loc);
     return;
   }
+}
+
+/** A native-integer literal states its value as an exact decimal spelling;
+ * the schema declares `spelling` optional on every numLit (TypeScript
+ * numbers carry none), so the requirement is checked here as a schema
+ * violation. Range and grammar belong to the semantic pass. */
+function requireNativeIntSpelling(
+  walk: Walk,
+  path: string,
+  value: Record<string, unknown>,
+  loc: SrcLoc | undefined,
+): void {
+  const type = value["type"];
+  if (!isObject(type)) return;
+  const kind = type["kind"];
+  if (kind !== "i64" && kind !== "u64") return;
+  if (value["spelling"] !== undefined) return;
+  issue(walk, "SC3010", `${kind} numLit must carry its decimal spelling`, `${path}.spelling`, loc);
 }
 
 /** The kind of an IR type or statement, when the object names one the
@@ -322,6 +341,9 @@ function noteCapability(walk: Walk, path: string, capability: IrCapability): voi
 }
 
 const TYPE_CAPABILITIES: Readonly<Record<string, IrCapability>> = {
+  // Native fixed-width integers (external producers only).
+  i64: "ints",
+  u64: "ints",
   func: "closures",
   object: "classes",
   record: "records",
@@ -359,6 +381,7 @@ function noteUses(walk: Walk, value: unknown, path: string): void {
     if (stmtCapability !== undefined) noteCapability(walk, path, stmtCapability);
     if (kind === "libCall" && typeof value["fn"] === "string") {
       if (value["fn"].startsWith("wasm.")) noteCapability(walk, path, "wasm");
+      if (value["fn"].startsWith("int.")) noteCapability(walk, path, "ints");
     }
   }
   for (const key of Object.keys(value)) {

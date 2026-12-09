@@ -176,6 +176,14 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "math.max": "scr_math_max",
   "math.random": "scr_math_random",
   "num.parseInt": "scr_parse_int",
+  // Native integer text and BigInt conversions (external IR only). The
+  // pure register conversions are emitted inline and have no symbol.
+  "int.i64ToString": "scr_i64_to_str",
+  "int.u64ToString": "scr_u64_to_str",
+  "int.i64ToBigInt": "scr_bigint_from_i64",
+  "int.u64ToBigInt": "scr_bigint_from_u64",
+  "int.bigIntToI64": "scr_bigint_to_i64",
+  "int.bigIntToU64": "scr_bigint_to_u64",
   "num.parseIntSlice": "scr_parse_int_slice",
   "num.parseFloat": "scr_parse_float",
   "str.localeCompare": "scr_str_locale_compare",

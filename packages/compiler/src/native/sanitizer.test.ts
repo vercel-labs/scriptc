@@ -37,6 +37,7 @@ const features = {
   recordViewFrozen: false,
   genBind: false,
   genReceiver: false,
+  ints: false,
   recordSourceGet: false,
   arrJoinStr: false,
   eventsOnceSignal: false,

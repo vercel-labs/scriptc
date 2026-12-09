@@ -536,3 +536,89 @@ test("a statement field holding the wrong JSON type is refused by path", () => {
   expect(failure?.code).toBe("SC3010");
   expect(failure?.irPath).toBe("$.module.functions[0].body[0].loc");
 });
+
+/* ── native integers (`ints`) ─────────────────────────────────────────── */
+
+function intModule(expr: IrExpr): IrModule {
+  return {
+    irVersion: IR_VERSION,
+    sourceFile: loc.file,
+    entry: "main",
+    functions: [
+      {
+        name: "main",
+        params: [],
+        locals: [],
+        returnType: VOID,
+        loc,
+        body: [{ kind: "exprStmt", expr, loc }],
+      },
+    ],
+  };
+}
+
+const intLit = (spelling: string | undefined, kind: "i64" | "u64"): IrExpr => ({
+  kind: "numLit",
+  value: Number(spelling),
+  ...(spelling === undefined ? {} : { spelling }),
+  type: { kind },
+  loc,
+});
+
+test("a module that uses native integers must declare ints", () => {
+  const module = intModule(intLit("42", "i64"));
+  const declared = validateExternalEnvelope(envelope(module, ["core-static", "ints"]));
+  expectOk(declared);
+  expect(declared.capabilities).toEqual(["core-static", "ints"]);
+
+  const missing = validateExternalEnvelope(envelope(module));
+  expect(missing.ok).toBe(false);
+  expect(missing.diagnostics.map((d) => d.code)).toEqual(["SC3012"]);
+  expect(missing.diagnostics[0]!.message).toContain('"ints"');
+});
+
+test("a native integer literal without a spelling is a schema violation", () => {
+  const result = validateExternalEnvelope(
+    envelope(intModule(intLit(undefined, "i64")), ["core-static", "ints"]),
+  );
+  expect(result.ok).toBe(false);
+  const missing = result.diagnostics.find((d) => d.code === "SC3010");
+  expect(missing).toBeDefined();
+  expect(missing!.message).toContain("decimal spelling");
+});
+
+test("out-of-range, malformed and mixed-kind native integers are refused", () => {
+  const result = validateExternalEnvelope(
+    envelope(
+      intModule({
+        kind: "bin",
+        op: "+",
+        left: intLit("1", "i64"),
+        right: intLit("2", "u64"),
+        type: { kind: "i64" },
+        loc,
+      }),
+      ["core-static", "ints"],
+    ),
+  );
+  expect(result.ok).toBe(false);
+  expect(result.diagnostics.some((d) => d.message.includes("right operand is u64"))).toBe(true);
+
+  const range = validateExternalEnvelope(
+    envelope(intModule(intLit("9223372036854775808", "i64")), ["core-static", "ints"]),
+  );
+  expect(range.diagnostics.some((d) => d.message.includes("out of range"))).toBe(true);
+});
+
+test("int conversions need the capability too", () => {
+  const module = intModule({
+    kind: "libCall",
+    fn: "int.i64ToF64",
+    args: [intLit("1", "i64")],
+    type: F64,
+    loc,
+  });
+  const result = validateExternalEnvelope(envelope(module, ["core-static"]));
+  expect(result.ok).toBe(false);
+  expect(result.diagnostics.some((d) => d.message.includes('"ints"'))).toBe(true);
+});

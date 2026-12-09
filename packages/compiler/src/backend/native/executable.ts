@@ -201,6 +201,9 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unit((u) => u.opts.genBind === true, "scr_gen_bind.c"),
   // A generator function that reads `this` (scr_gen_receiver.c).
   unit((u) => u.opts.genReceiver === true, "scr_gen_receiver.c"),
+  // Native i64/u64 accessors and formatting (scr_ints.c), linked only by an
+  // external-IR module that declares the `ints` capability.
+  unit((u) => u.opts.ints === true, "scr_ints.c"),
   // The kept-source read a record width copy emits (scr_record_source_get.c).
   unit((u) => u.opts.recordSourceGet === true, "scr_record_source_get.c"),
   // The join of an array of strings (scr_arr_join_str.c).

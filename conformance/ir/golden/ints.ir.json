@@ -1,0 +1,419 @@
+{
+  "format": "scriptc-ir",
+  "formatVersion": 1,
+  "irVersion": 17,
+  "runtimeAbi": {
+    "min": 54,
+    "max": 54
+  },
+  "capabilities": [
+    "core-static",
+    "ints"
+  ],
+  "producer": {
+    "name": "scriptc-conformance",
+    "version": "1"
+  },
+  "sources": [
+    {
+      "file": "conformance/ints.ir.json"
+    }
+  ],
+  "module": {
+    "irVersion": 17,
+    "sourceFile": "conformance/ints.ir.json",
+    "entry": "main",
+    "functions": [
+      {
+        "name": "main",
+        "params": [],
+        "returnType": {
+          "kind": "void"
+        },
+        "locals": [],
+        "body": [
+          {
+            "kind": "exprStmt",
+            "expr": {
+              "kind": "call",
+              "callee": "wrap",
+              "args": [
+                {
+                  "kind": "numLit",
+                  "value": -9223372036854776000,
+                  "spelling": "-9223372036854775808",
+                  "type": {
+                    "kind": "i64"
+                  },
+                  "loc": {
+                    "file": "conformance/ints.ir.json",
+                    "start": 0,
+                    "end": 1
+                  }
+                }
+              ],
+              "type": {
+                "kind": "i64"
+              },
+              "loc": {
+                "file": "conformance/ints.ir.json",
+                "start": 0,
+                "end": 1
+              }
+            },
+            "loc": {
+              "file": "conformance/ints.ir.json",
+              "start": 0,
+              "end": 1
+            }
+          },
+          {
+            "kind": "exprStmt",
+            "expr": {
+              "kind": "call",
+              "callee": "unsigned",
+              "args": [
+                {
+                  "kind": "numLit",
+                  "value": 18446744073709552000,
+                  "spelling": "18446744073709551615",
+                  "type": {
+                    "kind": "u64"
+                  },
+                  "loc": {
+                    "file": "conformance/ints.ir.json",
+                    "start": 0,
+                    "end": 1
+                  }
+                }
+              ],
+              "type": {
+                "kind": "u64"
+              },
+              "loc": {
+                "file": "conformance/ints.ir.json",
+                "start": 0,
+                "end": 1
+              }
+            },
+            "loc": {
+              "file": "conformance/ints.ir.json",
+              "start": 0,
+              "end": 1
+            }
+          },
+          {
+            "kind": "exprStmt",
+            "expr": {
+              "kind": "call",
+              "callee": "convert",
+              "args": [
+                {
+                  "kind": "numLit",
+                  "value": 42,
+                  "spelling": "42",
+                  "type": {
+                    "kind": "i64"
+                  },
+                  "loc": {
+                    "file": "conformance/ints.ir.json",
+                    "start": 0,
+                    "end": 1
+                  }
+                }
+              ],
+              "type": {
+                "kind": "f64"
+              },
+              "loc": {
+                "file": "conformance/ints.ir.json",
+                "start": 0,
+                "end": 1
+              }
+            },
+            "loc": {
+              "file": "conformance/ints.ir.json",
+              "start": 0,
+              "end": 1
+            }
+          }
+        ],
+        "loc": {
+          "file": "conformance/ints.ir.json",
+          "start": 0,
+          "end": 1
+        }
+      },
+      {
+        "name": "wrap",
+        "params": [
+          {
+            "name": "a",
+            "localId": "a",
+            "type": {
+              "kind": "i64"
+            }
+          }
+        ],
+        "returnType": {
+          "kind": "i64"
+        },
+        "locals": [
+          {
+            "id": "a",
+            "name": "a",
+            "type": {
+              "kind": "i64"
+            },
+            "mutable": false
+          }
+        ],
+        "body": [
+          {
+            "kind": "return",
+            "value": {
+              "kind": "bin",
+              "op": "/",
+              "left": {
+                "kind": "bin",
+                "op": "+",
+                "left": {
+                  "kind": "varRef",
+                  "localId": "a",
+                  "type": {
+                    "kind": "i64"
+                  },
+                  "loc": {
+                    "file": "conformance/ints.ir.json",
+                    "start": 0,
+                    "end": 1
+                  }
+                },
+                "right": {
+                  "kind": "numLit",
+                  "value": 1,
+                  "spelling": "1",
+                  "type": {
+                    "kind": "i64"
+                  },
+                  "loc": {
+                    "file": "conformance/ints.ir.json",
+                    "start": 0,
+                    "end": 1
+                  }
+                },
+                "type": {
+                  "kind": "i64"
+                },
+                "loc": {
+                  "file": "conformance/ints.ir.json",
+                  "start": 0,
+                  "end": 1
+                }
+              },
+              "right": {
+                "kind": "numLit",
+                "value": -1,
+                "spelling": "-1",
+                "type": {
+                  "kind": "i64"
+                },
+                "loc": {
+                  "file": "conformance/ints.ir.json",
+                  "start": 0,
+                  "end": 1
+                }
+              },
+              "type": {
+                "kind": "i64"
+              },
+              "loc": {
+                "file": "conformance/ints.ir.json",
+                "start": 0,
+                "end": 1
+              }
+            },
+            "loc": {
+              "file": "conformance/ints.ir.json",
+              "start": 0,
+              "end": 1
+            }
+          }
+        ],
+        "loc": {
+          "file": "conformance/ints.ir.json",
+          "start": 0,
+          "end": 1
+        }
+      },
+      {
+        "name": "unsigned",
+        "params": [
+          {
+            "name": "a",
+            "localId": "a",
+            "type": {
+              "kind": "u64"
+            }
+          }
+        ],
+        "returnType": {
+          "kind": "u64"
+        },
+        "locals": [
+          {
+            "id": "a",
+            "name": "a",
+            "type": {
+              "kind": "u64"
+            },
+            "mutable": false
+          }
+        ],
+        "body": [
+          {
+            "kind": "return",
+            "value": {
+              "kind": "bin",
+              "op": ">>",
+              "left": {
+                "kind": "bin",
+                "op": "+",
+                "left": {
+                  "kind": "varRef",
+                  "localId": "a",
+                  "type": {
+                    "kind": "u64"
+                  },
+                  "loc": {
+                    "file": "conformance/ints.ir.json",
+                    "start": 0,
+                    "end": 1
+                  }
+                },
+                "right": {
+                  "kind": "numLit",
+                  "value": 1,
+                  "spelling": "1",
+                  "type": {
+                    "kind": "u64"
+                  },
+                  "loc": {
+                    "file": "conformance/ints.ir.json",
+                    "start": 0,
+                    "end": 1
+                  }
+                },
+                "type": {
+                  "kind": "u64"
+                },
+                "loc": {
+                  "file": "conformance/ints.ir.json",
+                  "start": 0,
+                  "end": 1
+                }
+              },
+              "right": {
+                "kind": "numLit",
+                "value": 64,
+                "spelling": "64",
+                "type": {
+                  "kind": "u64"
+                },
+                "loc": {
+                  "file": "conformance/ints.ir.json",
+                  "start": 0,
+                  "end": 1
+                }
+              },
+              "type": {
+                "kind": "u64"
+              },
+              "loc": {
+                "file": "conformance/ints.ir.json",
+                "start": 0,
+                "end": 1
+              }
+            },
+            "loc": {
+              "file": "conformance/ints.ir.json",
+              "start": 0,
+              "end": 1
+            }
+          }
+        ],
+        "loc": {
+          "file": "conformance/ints.ir.json",
+          "start": 0,
+          "end": 1
+        }
+      },
+      {
+        "name": "convert",
+        "params": [
+          {
+            "name": "a",
+            "localId": "a",
+            "type": {
+              "kind": "i64"
+            }
+          }
+        ],
+        "returnType": {
+          "kind": "f64"
+        },
+        "locals": [
+          {
+            "id": "a",
+            "name": "a",
+            "type": {
+              "kind": "i64"
+            },
+            "mutable": false
+          }
+        ],
+        "body": [
+          {
+            "kind": "return",
+            "value": {
+              "kind": "libCall",
+              "fn": "int.i64ToF64",
+              "args": [
+                {
+                  "kind": "varRef",
+                  "localId": "a",
+                  "type": {
+                    "kind": "i64"
+                  },
+                  "loc": {
+                    "file": "conformance/ints.ir.json",
+                    "start": 0,
+                    "end": 1
+                  }
+                }
+              ],
+              "type": {
+                "kind": "f64"
+              },
+              "loc": {
+                "file": "conformance/ints.ir.json",
+                "start": 0,
+                "end": 1
+              }
+            },
+            "loc": {
+              "file": "conformance/ints.ir.json",
+              "start": 0,
+              "end": 1
+            }
+          }
+        ],
+        "loc": {
+          "file": "conformance/ints.ir.json",
+          "start": 0,
+          "end": 1
+        }
+      }
+    ]
+  }
+}

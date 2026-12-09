@@ -3909,15 +3909,19 @@ static void scr_child_exit_snapshot_release(ScrChildExitEntry *snapshot, size_t 
 
 /* 'close' runs in the spawn() call's context. */
 static void scr_child_fire_close(ScrChild *c) {
-  ScrAlsCtx *prev = scr_als_dispatch_enter(c->als);
+  /* Close is the child's last terminal event: drop the spawn() call's
+   * AsyncLocalStorage snapshot. The inner path drops the registry's
+   * reference and may free the child, so hold one across the listener run
+   * and take the snapshot out of its field before releasing it: the field
+   * has exactly one owner, and a freed child is never read. */
+  scr_child_retain(c);
+  ScrAlsCtx *als = c->als;
+  c->als = NULL;
+  ScrAlsCtx *prev = scr_als_dispatch_enter(als);
   scr_child_fire_close_in(c);
   scr_als_dispatch_leave(prev);
-  /* Close is the child's last terminal event: drop the spawn() call's
-   * AsyncLocalStorage snapshot. A Set (or Map key) holding the child would
-   * otherwise keep the store that reaches it alive through an untraced
-   * child -> snapshot -> store -> Set cycle. */
-  scr_als_ctx_release(c->als);
-  c->als = NULL;
+  scr_als_ctx_release(als);
+  scr_child_release(c);
 }
 
 static void scr_child_fire_close_in(ScrChild *c) {
@@ -4095,8 +4099,9 @@ static void scr_child_settle_in(ScrChild *c) {
   scr_child_drop_terminal_listeners(c);
   if (c->n_close == 0) {
     c->close_done = true;
-    scr_als_ctx_release(c->als);
+    ScrAlsCtx *als = c->als;
     c->als = NULL;
+    scr_als_ctx_release(als);
     scr_child_release(c); /* the settle registry's reference */
   } else if (scr_child_close_ready(c)) {
     scr_child_fire_close(c);
@@ -8232,15 +8237,19 @@ static void scr_child_exit_snapshot_release(ScrChildExitEntry *snapshot, size_t 
 
 /* 'close' runs in the spawn() call's context. */
 static void scr_child_fire_close(ScrChild *c) {
-  ScrAlsCtx *prev = scr_als_dispatch_enter(c->als);
+  /* Close is the child's last terminal event: drop the spawn() call's
+   * AsyncLocalStorage snapshot. The inner path drops the registry's
+   * reference and may free the child, so hold one across the listener run
+   * and take the snapshot out of its field before releasing it: the field
+   * has exactly one owner, and a freed child is never read. */
+  scr_child_retain(c);
+  ScrAlsCtx *als = c->als;
+  c->als = NULL;
+  ScrAlsCtx *prev = scr_als_dispatch_enter(als);
   scr_child_fire_close_in(c);
   scr_als_dispatch_leave(prev);
-  /* Close is the child's last terminal event: drop the spawn() call's
-   * AsyncLocalStorage snapshot. A Set (or Map key) holding the child would
-   * otherwise keep the store that reaches it alive through an untraced
-   * child -> snapshot -> store -> Set cycle. */
-  scr_als_ctx_release(c->als);
-  c->als = NULL;
+  scr_als_ctx_release(als);
+  scr_child_release(c);
 }
 
 static void scr_child_fire_close_in(ScrChild *c) {
@@ -8413,8 +8422,9 @@ static void scr_child_settle_in(ScrChild *c) {
   scr_child_drop_terminal_listeners(c);
   if (c->n_close == 0) {
     c->close_done = true;
-    scr_als_ctx_release(c->als);
+    ScrAlsCtx *als = c->als;
     c->als = NULL;
+    scr_als_ctx_release(als);
     scr_child_release(c); /* the settle registry's reference */
   } else if (scr_child_close_ready(c) && !scr_child_stream_ended_now(c->out_stream) &&
              !scr_child_stream_ended_now(c->err_stream)) {

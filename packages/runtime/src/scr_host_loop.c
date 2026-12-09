@@ -17,8 +17,6 @@
  * poisoning or allocating. */
 #include "scr_runtime.h"
 
-#if defined(SCR_LIB) && defined(SCR_HOST_LOOP)
-
 #include <math.h>
 #include <stdlib.h>
 #if !defined(_WIN32) && !defined(__wasi__)
@@ -33,6 +31,8 @@
 #endif
 
 #include "scr_host_loop.h"
+
+#if defined(SCR_LIB) && defined(SCR_HOST_LOOP)
 
 typedef enum {
   SCR_HL_UNINITIALIZED = 0,
@@ -250,7 +250,6 @@ void scr_host_loop_export_checkpoint(void) {
   scr_host_loop_store_state(SCR_HL_IDLE);
 }
 
-#endif /* SCR_LIB && SCR_HOST_LOOP */
 
 /* ── host operations (P3) ─────────────────────────────────────────────
  * A compiled hostOperation(slot, payload) starts a job with the embedder:
@@ -654,3 +653,5 @@ void scr_host_loop_ops_shutdown_owner(void) {
   }
   scr_hl_lock_leave();
 }
+
+#endif /* SCR_LIB && SCR_HOST_LOOP */

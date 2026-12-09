@@ -8937,10 +8937,19 @@ export class ClassDynamicDispatch {
       case "object": {
         this.addViewReadClass(lowerer, type.className);
         const info = lowerer.classes.get(type.className);
-        if (info !== undefined) this.noteViewReadFields(lowerer, info);
+        if (info !== undefined) {
+          this.noteViewReadFields(lowerer, info);
+          // An accessor a consumer reads returns another value the same
+          // consumer inspects: follow the getter return types too (a
+          // property-list replacer recurses into what a getter answers).
+          this.noteGetterReturns(info, (ret) => this.noteViewReadDemand(lowerer, ret));
+        }
         for (const name of this.viewReadDescendantNames(lowerer, type.className)) {
           const sub = lowerer.classes.get(name);
-          if (sub !== undefined) this.noteViewReadFields(lowerer, sub);
+          if (sub !== undefined) {
+            this.noteViewReadFields(lowerer, sub);
+            this.noteGetterReturns(sub, (ret) => this.noteViewReadDemand(lowerer, ret));
+          }
         }
         return;
       }
@@ -8982,12 +8991,18 @@ export class ClassDynamicDispatch {
         for (const name of this.viewReadDescendantNames(lowerer, type.className))
           this.toJsonClasses.add(name);
         const info = lowerer.classes.get(type.className);
-        if (info !== undefined)
+        if (info !== undefined) {
           for (const field of info.fields.values()) this.noteToJsonDemand(lowerer, field);
+          // A getter's answer is serialized next: its classes need their
+          // own toJSON hook too.
+          this.noteGetterReturns(info, (ret) => this.noteToJsonDemand(lowerer, ret));
+        }
         for (const name of this.viewReadDescendantNames(lowerer, type.className)) {
           const sub = lowerer.classes.get(name);
-          if (sub !== undefined)
+          if (sub !== undefined) {
             for (const field of sub.fields.values()) this.noteToJsonDemand(lowerer, field);
+            this.noteGetterReturns(sub, (ret) => this.noteToJsonDemand(lowerer, ret));
+          }
         }
         return;
       }
@@ -9007,8 +9022,23 @@ export class ClassDynamicDispatch {
       case "promise":
         this.noteToJsonDemand(lowerer, type.inner);
         return;
+      case "func":
+        // A toJSON hook is a function the runtime calls; the value it
+        // serializes is its return type.
+        this.noteToJsonDemand(lowerer, type.ret);
+        return;
       default:
         return;
+    }
+  }
+
+  /** The return type of every getter at or above `info`: a consumer that
+   * reads the accessor inspects what it answers next. */
+  private noteGetterReturns(info: ClassInfo, visit: (type: IrType) => void): void {
+    for (let current: ClassInfo | null = info; current !== null; current = current.base) {
+      for (const [name, signature] of current.methods) {
+        if (name.startsWith("get:")) visit(signature.ret);
+      }
     }
   }
 

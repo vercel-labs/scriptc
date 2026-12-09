@@ -107,3 +107,23 @@ JSON.stringify(secret);
   const accessors = classDef(mod, "Secret").viewAccessors ?? [];
   expect(accessors.map((entry) => entry.member)).toEqual(["get:toJSON"]);
 });
+
+test("a class returned by a demanded getter keeps its toJSON accessor", async () => {
+  const mod = await compileToIr(`
+class Inner {
+  secret = "hunter2";
+  get toJSON(): () => unknown {
+    return () => ({ secret: "[redacted]" });
+  }
+}
+class Outer {
+  get inner(): Inner {
+    return new Inner();
+  }
+}
+JSON.stringify(new Outer(), ["inner", "secret"]);
+`);
+  expect((classDef(mod, "Inner").viewAccessors ?? []).map((entry) => entry.member)).toEqual([
+    "get:toJSON",
+  ]);
+});

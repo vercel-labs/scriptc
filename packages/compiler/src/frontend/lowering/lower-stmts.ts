@@ -11207,8 +11207,70 @@ function lowerDeleteStatement(lowerer: Lowerer, expr: ts.DeleteExpression): IrSt
       };
       // The class-view copy the define wrote (a compiler-emitted
       // subclass's, not a plain capsule's) is removed by the runtime along
-      // with the hook state, so reads fall back to the prototype hook.
-      return { kind: "exprStmt", expr: hookDelete, loc };
+      // with the hook state. A class property bag the program's
+      // defineProperty wrote into is the table class reads consult, so
+      // delete the entry there as well; otherwise the read still answers
+      // the deleted getter's value.
+      {
+        const stable = isSafeToRepeat(obj)
+          ? null
+          : lowerer.declareHiddenLocal("%hookOwner", obj.type);
+        const receiver = stable === null ? obj : varRef(stable.id, obj.type, loc);
+        const body: IrStmt[] = [];
+        if (stable !== null) body.push({ kind: "varDecl", localId: stable.id, init: obj, loc });
+        body.push({
+          kind: "exprStmt",
+          expr: { ...hookDelete, args: [receiver, strLit(hookKey, loc)] },
+          loc,
+        });
+        // A stream subclass without dynamic properties has no class
+        // property table: the read-only helper answers undefined, and
+        // deleting from that would throw where Node's delete of an absent
+        // own property answers true. Guard the table read.
+        const bag = lowerer.declareHiddenLocal("%hookBag", DYN);
+        body.push({
+          kind: "varDecl",
+          localId: bag.id,
+          init: {
+            kind: "call",
+            callee: classPropertiesHelper(lowerer, loc, true).name,
+            args: [lowerer.coerceToExpected(receiver, DYN)],
+            type: DYN,
+            loc,
+          },
+          loc,
+        });
+        body.push({
+          kind: "if",
+          cond: {
+            kind: "dynTest",
+            test: "undefined",
+            value: varRef(bag.id, DYN, loc),
+            type: BOOL,
+            loc,
+          },
+          then: [],
+          else_: [
+            {
+              kind: "exprStmt",
+              expr: {
+                kind: "libCall",
+                fn: "dyn.keyDelete",
+                args: [
+                  varRef(bag.id, DYN, loc),
+                  strLit(hookKey, loc),
+                  { kind: "boolLit", value: isStrictCode(expr), type: BOOL, loc },
+                ],
+                type: VOID,
+                loc,
+              },
+              loc,
+            },
+          ],
+          loc,
+        });
+        return { kind: "block", body, loc };
+      }
     }
   }
   if (isJsSourceFile(ts.getSourceFileOfNode(expr)) && obj.type.kind === "object") {

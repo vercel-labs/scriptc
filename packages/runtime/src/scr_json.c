@@ -6216,9 +6216,9 @@ static ScrDyn *scr_dyn_proxy_own_descriptor_key_held(const ScrDyn *value, ScrDyn
     }
     desc = view;
   }
-  ScrDynEntry *entry = symbol ? scr_dyn_symbol_entry(value->v.proxy.target, key, true)
-                              : scr_dyn_entry(value->v.proxy.target, key->v.str);
   if (desc->kind == SCR_DYN_UNDEF) {
+    ScrDynEntry *entry = symbol ? scr_dyn_symbol_entry(value->v.proxy.target, key, true)
+                                : scr_dyn_entry(value->v.proxy.target, key->v.str);
     if (entry && !entry->configurable) { scr_dyn_release(desc); scr_dyn_proxy_invariant(); return NULL; }
     return desc;
   }
@@ -6248,6 +6248,11 @@ static ScrDyn *scr_dyn_proxy_own_descriptor_key_held(const ScrDyn *value, ScrDyn
   }
   getter = fields[0]; setter = fields[1]; data = fields[2];
   writable = fields[3]; enumerable = fields[4]; configurable = fields[5];
+  /* The target's own descriptor is read only now: the property Gets above
+   * may run a getter that adds or deletes properties on the target, which
+   * can reallocate the dictionary an earlier entry pointer pointed into. */
+  ScrDynEntry *entry = symbol ? scr_dyn_symbol_entry(value->v.proxy.target, key, true)
+                              : scr_dyn_entry(value->v.proxy.target, key->v.str);
   const char *error = NULL;
   if (getter && getter->kind != SCR_DYN_FUNC && getter->kind != SCR_DYN_UNDEF) error = "Getter must be a function";
   else if (setter && setter->kind != SCR_DYN_FUNC && setter->kind != SCR_DYN_UNDEF) error = "Setter must be a function";

@@ -700,11 +700,13 @@ test("an overflow plan made under an in-progress assumption does not survive its
   // plan is null, but while the pair is marked in progress the overflow
   // planner answers optimistically. A plan made from that answer must not be
   // reused by a sibling query after the assumption fails.
-  const source = record(lowerer.shapes.intern([], false, STRING));
-  const dest = record(lowerer.shapes.intern([], false, F64));
+  const sourceId = lowerer.shapes.intern([], false, STRING);
+  const destId = lowerer.shapes.intern([], false, F64);
+  const source = record(sourceId);
+  const dest = record(destId);
   lowerer.coercions.widthPlanDepth = 1; // an outer conversion query is open
   try {
-    const key = `ovfp:${source.shapeId}:${dest.shapeId}`;
+    const key = `ovfp:${sourceId}:${destId}`;
     lowerer.coercions.planning.add(key);
     try {
       expect(lowerer.widthLiftPlan(source, dest)).toEqual({ how: "ovf" });

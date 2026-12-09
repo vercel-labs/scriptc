@@ -2233,16 +2233,65 @@ function programCalleeOf(lowerer: Lowerer, expr: ts.NonNullExpression): ts.Node 
   while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
   const parent = outer.parent;
   if (!ts.isCallExpression(parent) || !parent.arguments.nodes.includes(outer)) return null;
-  const callee = parent.expression;
-  const nameNode = ts.isPropertyAccessExpression(callee)
-    ? callee.name
-    : ts.isIdentifier(callee)
-      ? callee
+  return callableDeclOf(lowerer, parent.expression, 0);
+}
+
+/** The declaration a callee expression really calls: a function or method
+ * the program declares, or null for a standard-library one. A local alias
+ * (`const abs = Math.abs`, `const parse = parseInt`, `const { abs } = Math`)
+ * resolves to the builtin it copies, so it is not mistaken for a program
+ * function whose parameter could observe an undefined differently. */
+function callableDeclOf(lowerer: Lowerer, callee: ts.Expression, depth: number): ts.Node | null {
+  let node: ts.Expression = callee;
+  while (
+    ts.isParenthesizedExpression(node) ||
+    ts.isNonNullExpression(node) ||
+    ts.isAsExpression(node) ||
+    ts.isTypeAssertion(node) ||
+    ts.isSatisfiesExpression(node)
+  )
+    node = node.expression;
+  const nameNode = ts.isPropertyAccessExpression(node)
+    ? node.name
+    : ts.isIdentifier(node)
+      ? node
       : undefined;
   if (nameNode === undefined) return null;
+  // `Math.abs(...)` itself, or any member of a standard-library namespace.
+  if (ts.isPropertyAccessExpression(node) && stdlibGlobalNameOf(lowerer, node.expression) !== null)
+    return null;
+  if (ts.isIdentifier(node) && lowerer.isStdlibGlobal(node, node.text)) return null;
   const symbol = lowerer.checker.getSymbolAtLocation(nameNode);
   const decl = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
   if (decl === undefined || ts.getSourceFileOfNode(decl).isDeclarationFile) return null;
+  if (depth < 4 && ts.isVariableDeclaration(decl) && decl.initializer !== undefined) {
+    let init: ts.Expression = decl.initializer;
+    while (
+      ts.isParenthesizedExpression(init) ||
+      ts.isNonNullExpression(init) ||
+      ts.isAsExpression(init) ||
+      ts.isTypeAssertion(init) ||
+      ts.isSatisfiesExpression(init)
+    )
+      init = init.expression;
+    // A function literal the alias names is the program's own callee.
+    if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) return decl;
+    if (ts.isIdentifier(init) || ts.isPropertyAccessExpression(init))
+      return callableDeclOf(lowerer, init, depth + 1);
+    return decl;
+  }
+  // `const { abs } = Math`: the binding copies a standard-library member.
+  if (depth < 4 && ts.isBindingElement(decl)) {
+    const binding = decl.parent;
+    const variable = binding?.parent;
+    if (
+      variable !== undefined &&
+      ts.isVariableDeclaration(variable) &&
+      variable.initializer !== undefined &&
+      stdlibGlobalNameOf(lowerer, variable.initializer) !== null
+    )
+      return null;
+  }
   return decl;
 }
 

@@ -69,6 +69,18 @@ try {
   expect(await runSource("map", source)).toBe("3\nrefused TypeError");
 }, 120_000);
 
+test("an alias of a program function still observes the missing value", async () => {
+  const source = `const table: { [k: number]: number } = {};
+const twice = (x: number): number => x * 2;
+try {
+  console.log(twice(table[0]!));
+} catch (error) {
+  console.log("refused " + (error as { name?: string }).name);
+}
+`;
+  expect(await runSource("program-alias", source)).toBe("refused TypeError");
+}, 120_000);
+
 test("a present asserted dictionary read still reaches the parameter as a number", async () => {
   const source = `const table: { [k: number]: number } = { 0: 5 };
 function validated(n: number): string {

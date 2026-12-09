@@ -10873,11 +10873,14 @@ static bool scr_stream_ref_set(ScrDyn *capsule, const ScrStr *key, const ScrDyn 
       scr_throw_error_msg(SCR_ERR_TYPE, text, n > 0 ? (size_t)n : 0);
       return true;
     }
-    /* An assignment keeps the property's existing attributes. */
+    /* An assignment keeps the property's existing attributes. The stream is
+     * the receiver of the hook it now holds: record the capsule so the
+     * replacement runs with the stream as `this`, as Node's does. */
     ScrDyn *kept = scr_dyn_retain((ScrDyn *)value);
     ScrDyn *old = *slot;
     *slot = kept;
     scr_dyn_release(old);
+    scr_stream_hook_set_owner(stream->st, capsule);
     if (get_slot != NULL) {
       ScrDyn *old_get = *get_slot;
       *get_slot = NULL;
@@ -10977,11 +10980,15 @@ static bool scr_stream_ref_define(ScrDyn *capsule, const ScrStr *key, const ScrD
         accessor_desc != accessor)
       refuses = true;
     else if (accessor) {
-      if (get != NULL && (get != *get_slot)) refuses = true;
+      /* [[DefineOwnProperty]] compares accessor functions by SameValue. A
+       * descriptor's value reaches this unit as its own dynamic box even
+       * when the program reuses the identical function, so a boxed-address
+       * comparison refused a legal redefine; compare JS values instead. */
+      if (get != NULL && !scr_dyn_same_value(get, *get_slot)) refuses = true;
       if (set != NULL) refuses = true; /* no setter storage */
     } else if (!writable) {
       if (writable_flag != NULL && want_writable) refuses = true;
-      if (has_value && (value != *slot)) refuses = true;
+      if (has_value && (*slot == NULL || !scr_dyn_same_value(value, *slot))) refuses = true;
     }
     if (refuses) {
       scr_stream_hook_redefine_error(key);

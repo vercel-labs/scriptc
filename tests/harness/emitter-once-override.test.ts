@@ -65,10 +65,12 @@ test("once through an untyped value on an on()-overriding emitter is refused", a
   );
 }, 120_000);
 
-test("prependOnceListener through an untyped value on an on()-overriding emitter is refused", async () => {
+test("prependOnceListener through an untyped value registers through prependListener", async () => {
+  // Node's prependOnceListener registers through this.prependListener; an
+  // on() override alone does not intercept it, so it registers as usual.
   expect(
     await runSource("prepend-once", subclass.replace("EMITTER_METHOD", "prependOnceListener")),
-  ).toBe("refused SC2020 calls=0");
+  ).toBe("registered calls=0 fired=1");
 }, 120_000);
 
 test("once through an untyped value on a plain emitter keeps registering", async () => {
@@ -82,4 +84,45 @@ emitter.emit("x");
 console.log("fired=" + fired);
 `;
   expect(await runSource("plain", source)).toBe("fired=1");
+}, 120_000);
+
+test("a plain base-class instance keeps its once() beside an overriding subclass", async () => {
+  const source = `import { EventEmitter } from "node:events";
+class Base extends EventEmitter {}
+class Overriding extends Base {
+  onCalls = 0;
+  on(name: string | symbol, listener: (...args: any[]) => void): this {
+    this.onCalls++;
+    return super.on(name, listener);
+  }
+}
+const base = new Base();
+const untyped = base as any;
+let fired = 0;
+untyped.once("x", () => { fired++; });
+base.emit("x");
+base.emit("x");
+console.log("fired=" + fired);
+`;
+  expect(await runSource("base-beside-override", source)).toBe("fired=1");
+}, 120_000);
+
+test("prependOnceListener registers through prependListener, not an on() override", async () => {
+  const source = `import { EventEmitter } from "node:events";
+class OnOnly extends EventEmitter {
+  onCalls = 0;
+  on(name: string | symbol, listener: (...args: any[]) => void): this {
+    this.onCalls++;
+    return super.on(name, listener);
+  }
+}
+const emitter = new OnOnly();
+const untyped = emitter as any;
+let fired = 0;
+untyped.prependOnceListener("x", () => { fired++; });
+emitter.emit("x");
+emitter.emit("x");
+console.log("fired=" + fired + " onCalls=" + emitter.onCalls);
+`;
+  expect(await runSource("prepend-once-on-only", source)).toBe("fired=1 onCalls=0");
 }, 120_000);

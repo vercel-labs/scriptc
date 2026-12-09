@@ -42,6 +42,8 @@ int main(void) {
   check_num("cmp equal", scr_str_cmp_bytes(str("abc"), str("abc")), 0);
   /* Code-point order puts the emoji after U+E000; UTF-16 order would not. */
   check_num("cmp emoji > U+E000", scr_str_cmp_bytes(emoji, almost) > 0, 1);
+  check_num("cmp a<z normalizes", scr_str_cmp_bytes(str("a"), str("z")), -1);
+  check_num("cmp z<a normalizes", scr_str_cmp_bytes(str("z"), str("a")), 1);
 
   check_num("cpLen mixed", scr_str_cp_len(mixed), 3);
   check_num("cpLen ascii", scr_str_cp_len(str("abc")), 3);
@@ -53,6 +55,10 @@ int main(void) {
   check_str("cpSlice 0..2", scr_str_cp_slice(mixed, 0, 2), "a\xC3\xA9", 3);
   check_str("cpSlice clamped", scr_str_cp_slice(mixed, 1, 99), "\xC3\xA9\xF0\x9F\x98\x80", 6);
   check_str("cpSlice empty", scr_str_cp_slice(mixed, 2, 2), "", 0);
+  /* A NaN endpoint clamps to 0 before the size_t conversion (never a cast
+   * of NaN). */
+  check_str("cpSlice NaN start", scr_str_cp_slice(mixed, NAN, 2), "a\xC3\xA9", 3);
+  check_str("cpSlice NaN end", scr_str_cp_slice(mixed, 0, NAN), "", 0);
 
   ScrStr *repeated = str("a\xC3\xA9\xF0\x9F\x98\x80\xC3\xA9");
   check_num("cpIndexOf first", scr_str_cp_index_of(repeated, e_acute, 0), 1);
@@ -66,6 +72,8 @@ int main(void) {
   check_num("byteAt 0", scr_str_byte_at(e_acute, 0), 0xC3);
   check_num("byteAt out", scr_str_byte_at(e_acute, 2), -1);
   check_str("byteSlice raw", scr_str_byte_slice(str("a\xC3\xA9"), 1, 3), "\xC3\xA9", 2);
+  check_str("byteSlice NaN start", scr_str_byte_slice(str("ab"), NAN, 2), "ab", 2);
+  check_str("byteSlice NaN end", scr_str_byte_slice(str("ab"), 0, NAN), "", 0);
 
   check_num("runeAtByte 0", scr_str_rune_at_byte(e_acute, 0), (0xE9 << 3) | 2);
   check_num("runeAtByte invalid", scr_str_rune_at_byte(str("\xFF"), 0), (0xFFFD << 3) | 1);

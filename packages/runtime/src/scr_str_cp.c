@@ -105,7 +105,20 @@ static int utf8_encode(uint32_t code, char *out) {
 
 static ScrStr *empty_string(void) { return scr_str_new("", 0); }
 
-double scr_str_cmp_bytes(ScrStr *a, ScrStr *b) { return (double)scr_str_cmp(a, b); }
+double scr_str_cmp_bytes(ScrStr *a, ScrStr *b) {
+  /* The documented -1/0/1, not the byte difference memcmp reports. */
+  int order = scr_str_cmp(a, b);
+  return order < 0 ? -1.0 : order > 0 ? 1.0 : 0.0;
+}
+
+/* A slice endpoint clamped to [0, len]. NaN (and any non-positive value)
+ * clamps to 0 before the size_t conversion; a fraction truncates. A direct
+ * cast of NaN is undefined, so every slice endpoint goes through here. */
+static double clamp_index(double value, double len) {
+  if (isnan(value) || !(value > 0)) return 0.0;
+  if (value >= len) return len;
+  return trunc(value);
+}
 
 double scr_str_cp_len(const ScrStr *s) {
   if (scr_str_known_ascii(s)) return (double)s->len;
@@ -139,16 +152,12 @@ ScrStr *scr_str_cp_slice(const ScrStr *s, double start_index, double end_index) 
   size_t end;
   if (scr_str_known_ascii(s)) {
     double cp_len = (double)len;
-    double from = start_index < 0 ? 0 : start_index > cp_len ? cp_len : start_index;
-    double to = end_index < 0 ? 0 : end_index > cp_len ? cp_len : end_index;
-    start = (size_t)from;
-    end = (size_t)to;
+    start = (size_t)clamp_index(start_index, cp_len);
+    end = (size_t)clamp_index(end_index, cp_len);
   } else {
     size_t cp_len = cp_count(p, len);
-    double from = start_index < 0 ? 0 : start_index > (double)cp_len ? (double)cp_len : start_index;
-    double to = end_index < 0 ? 0 : end_index > (double)cp_len ? (double)cp_len : end_index;
-    start = cp_offset(p, len, from);
-    end = cp_offset(p, len, to);
+    start = cp_offset(p, len, clamp_index(start_index, (double)cp_len));
+    end = cp_offset(p, len, clamp_index(end_index, (double)cp_len));
   }
   if (start >= end) return empty_string();
   return scr_str_new(s->data + start, end - start);
@@ -194,10 +203,8 @@ double scr_str_byte_at(const ScrStr *s, double index) {
 
 ScrStr *scr_str_byte_slice(const ScrStr *s, double start_index, double end_index) {
   double len = (double)s->len;
-  double from = start_index < 0 ? 0 : start_index > len ? len : start_index;
-  double to = end_index < 0 ? 0 : end_index > len ? len : end_index;
-  size_t start = (size_t)from;
-  size_t end = (size_t)to;
+  size_t start = (size_t)clamp_index(start_index, len);
+  size_t end = (size_t)clamp_index(end_index, len);
   if (start >= end) return empty_string();
   return scr_str_new(s->data + start, end - start);
 }

@@ -22,6 +22,7 @@
 /* The unit is compiled only for programs/archives that select it. */
 
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -232,12 +233,21 @@ static int scr_fsp_do_stat(const char *path, bool no_follow, ScrRawStats *out) {
   out->fields[SCR_RAW_STATS_INO] = (uint64_t)st.st_ino;
   out->fields[SCR_RAW_STATS_SIZE] = (uint64_t)st.st_size;
   out->fields[SCR_RAW_STATS_BLOCKS] = (uint64_t)st.st_blocks;
-  out->sec[SCR_RAW_STATS_ATIME] = (int64_t)st.st_atime;
+#if defined(__APPLE__)
+  out->sec[SCR_RAW_STATS_ATIME] = (int64_t)st.st_atimespec.tv_sec;
+  out->nsec[SCR_RAW_STATS_ATIME] = (int64_t)st.st_atimespec.tv_nsec;
+  out->sec[SCR_RAW_STATS_MTIME] = (int64_t)st.st_mtimespec.tv_sec;
+  out->nsec[SCR_RAW_STATS_MTIME] = (int64_t)st.st_mtimespec.tv_nsec;
+  out->sec[SCR_RAW_STATS_CTIME] = (int64_t)st.st_ctimespec.tv_sec;
+  out->nsec[SCR_RAW_STATS_CTIME] = (int64_t)st.st_ctimespec.tv_nsec;
+#else
+  out->sec[SCR_RAW_STATS_ATIME] = (int64_t)st.st_atim.tv_sec;
   out->nsec[SCR_RAW_STATS_ATIME] = (int64_t)st.st_atim.tv_nsec;
-  out->sec[SCR_RAW_STATS_MTIME] = (int64_t)st.st_mtime;
+  out->sec[SCR_RAW_STATS_MTIME] = (int64_t)st.st_mtim.tv_sec;
   out->nsec[SCR_RAW_STATS_MTIME] = (int64_t)st.st_mtim.tv_nsec;
-  out->sec[SCR_RAW_STATS_CTIME] = (int64_t)st.st_ctime;
+  out->sec[SCR_RAW_STATS_CTIME] = (int64_t)st.st_ctim.tv_sec;
   out->nsec[SCR_RAW_STATS_CTIME] = (int64_t)st.st_ctim.tv_nsec;
+#endif
   return 0;
 }
 #endif
@@ -268,6 +278,12 @@ static int scr_fsp_mkdir_recursive_raw(const char *path, int mode) {
     }
   }
   int e = scr_fsp_mkdir_one(copy, mode);
+  if (e == EEXIST) {
+    /* Node's recursive mkdir resolves when the directory already exists;
+     * an existing non-directory at the path still reports EEXIST. */
+    ScrRawStats st;
+    if (scr_fsp_do_stat(copy, true, &st) == 0 && st.is_dir) e = 0;
+  }
   free(copy);
   return e;
 }
@@ -352,6 +368,12 @@ static int scr_fsp_copy_raw(const char *src, const char *dest, int flags, int mo
   e = scr_fsp_write_all(dest, buf, len, oflags, mode);
   free(buf);
   return e;
+}
+
+/* libuv sorts POSIX scandir names by raw bytes before decoding; match it so
+ * readdir lists the same order as canary and Node. */
+static int scr_fsp_dir_entry_cmp(const void *a, const void *b) {
+  return strcmp(((const ScrRawDirEntry *)a)->raw, ((const ScrRawDirEntry *)b)->raw);
 }
 
 /* The worker half: plain C only. */
@@ -459,6 +481,9 @@ static void scr_fsp_job_work(void *payload) {
       closedir(dir);
       job->err_syscall = "scandir";
 #endif
+      if (job->err == 0 && job->out_count > 1)
+        qsort(job->out_entries, job->out_count, sizeof *job->out_entries,
+              scr_fsp_dir_entry_cmp);
       break;
     }
     case SCR_FSP_MKDIR: {
@@ -814,9 +839,27 @@ static ScrPromise *scr_fsp_unlink_common(ScrStr *path, bool dir) {
 ScrPromise *scr_fsp_async_unlink(ScrStr *path) { return scr_fsp_unlink_common(path, false); }
 ScrPromise *scr_fsp_async_rmdir(ScrStr *path) { return scr_fsp_unlink_common(path, true); }
 
+static bool scr_fsp_retry_option_ok(double value) {
+  return !isnan(value) && !isinf(value) && value >= 0 && floor(value) == value;
+}
+
 static ScrPromise *scr_fsp_rm_common(ScrStr *path, bool recursive, bool force, double retries,
                                      double delay) {
   if (!scr_fs_path_ok(path, "path")) return scr_fsp_validation_failure();
+  /* Node validates maxRetries/retryDelay synchronously before touching the
+   * path; an invalid option must never submit work. */
+  if (!scr_fsp_retry_option_ok(retries)) {
+    scr_throw_error_msg(SCR_ERR_TYPE,
+                        "The \"maxRetries\" option must be an integer >= 0",
+                        sizeof "The \"maxRetries\" option must be an integer >= 0" - 1);
+    return scr_fsp_validation_failure();
+  }
+  if (!scr_fsp_retry_option_ok(delay)) {
+    scr_throw_error_msg(SCR_ERR_TYPE,
+                        "The \"retryDelay\" option must be an integer >= 0",
+                        sizeof "The \"retryDelay\" option must be an integer >= 0" - 1);
+    return scr_fsp_validation_failure();
+  }
   ScrFspJob *job = scr_fsp_job_new(SCR_FSP_RM, path, "rm");
   job->sub_mode = (uint8_t)((recursive ? 1 : 0) | (force ? 2 : 0));
   job->max_retries = retries > 0 ? (int)retries : 0;

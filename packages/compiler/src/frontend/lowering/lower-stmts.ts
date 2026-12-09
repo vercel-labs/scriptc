@@ -11223,25 +11223,50 @@ function lowerDeleteStatement(lowerer: Lowerer, expr: ts.DeleteExpression): IrSt
           expr: { ...hookDelete, args: [receiver, strLit(hookKey, loc)] },
           loc,
         });
+        // A stream subclass without dynamic properties has no class
+        // property table: the read-only helper answers undefined, and
+        // deleting from that would throw where Node's delete of an absent
+        // own property answers true. Guard the table read.
+        const bag = lowerer.declareHiddenLocal("%hookBag", DYN);
         body.push({
-          kind: "exprStmt",
-          expr: {
-            kind: "libCall",
-            fn: "dyn.keyDelete",
-            args: [
-              {
-                kind: "call",
-                callee: classPropertiesHelper(lowerer, loc, true).name,
-                args: [lowerer.coerceToExpected(receiver, DYN)],
-                type: DYN,
-                loc,
-              },
-              strLit(hookKey, loc),
-              { kind: "boolLit", value: isStrictCode(expr), type: BOOL, loc },
-            ],
-            type: VOID,
+          kind: "varDecl",
+          localId: bag.id,
+          init: {
+            kind: "call",
+            callee: classPropertiesHelper(lowerer, loc, true).name,
+            args: [lowerer.coerceToExpected(receiver, DYN)],
+            type: DYN,
             loc,
           },
+          loc,
+        });
+        body.push({
+          kind: "if",
+          cond: {
+            kind: "dynTest",
+            test: "undefined",
+            value: varRef(bag.id, DYN, loc),
+            type: BOOL,
+            loc,
+          },
+          then: [],
+          else_: [
+            {
+              kind: "exprStmt",
+              expr: {
+                kind: "libCall",
+                fn: "dyn.keyDelete",
+                args: [
+                  varRef(bag.id, DYN, loc),
+                  strLit(hookKey, loc),
+                  { kind: "boolLit", value: isStrictCode(expr), type: BOOL, loc },
+                ],
+                type: VOID,
+                loc,
+              },
+              loc,
+            },
+          ],
           loc,
         });
         return { kind: "block", body, loc };

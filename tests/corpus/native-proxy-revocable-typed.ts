@@ -137,3 +137,40 @@ try {
 } catch (error: any) {
   console.log("destrSet", error instanceof TypeError, error.message);
 }
+
+// A typed interface slot that receives the live proxy keeps it: the
+// parameter's checked-dynamic storage avoids copying the target, so a set
+// after revoke throws Node's revoked TypeError.
+interface ProxySlot {
+  a?: number;
+}
+const paramPair: { proxy: ProxySlot; revoke: () => void } = Proxy.revocable({ a: 10 }, {});
+function captureIntoParam(hit: ProxySlot): void {
+  hit = paramPair.proxy;
+  paramPair.revoke();
+  try {
+    hit.a = 11;
+    console.log("paramSet ok");
+  } catch (error: any) {
+    console.log("paramSet", error instanceof TypeError, error.message);
+  }
+}
+captureIntoParam({});
+
+const destrParamPair: { proxy: ProxySlot; revoke: () => void } = Proxy.revocable({ a: 12 }, {});
+function destructureIntoParam(hit: ProxySlot): void {
+  try {
+    ({ proxy: hit } = destrParamPair);
+    console.log("paramDestr ok");
+  } catch (error: any) {
+    console.log("paramDestr", error instanceof TypeError, error.message);
+  }
+  try {
+    hit.a = 13;
+    console.log("paramDestrSet ok");
+  } catch (error: any) {
+    console.log("paramDestrSet", error instanceof TypeError, error.message);
+  }
+}
+destrParamPair.revoke();
+destructureIntoParam({});

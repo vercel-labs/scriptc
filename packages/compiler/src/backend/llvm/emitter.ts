@@ -279,6 +279,7 @@ import { LazyCaptures } from "./lazy-captures.js";
 import { type EnvironmentLayout, ValueCaptures } from "./value-captures.js";
 import { StackCaptures } from "./stack-captures.js";
 import {
+  llvmCommentText,
   CLOSURE_KIND,
   emitFieldAbsentTest,
   f64Lit,
@@ -3889,7 +3890,7 @@ export class LlEmitter {
       const call = `call ${ret} @${this.callTarget(name)}(${args})`;
       const lending = this.lendsEveryArgument(name);
       out.push(
-        `define internal ${ret} @${mangleWrapper(name)}(ptr %env${params.length ? ", " + params.join(", ") : ""}) ${FN_ATTRS} { ; ${name} as a value`,
+        `define internal ${ret} @${mangleWrapper(name)}(ptr %env${params.length ? ", " + params.join(", ") : ""}) ${FN_ATTRS} { ; ${llvmCommentText(name)} as a value`,
         `entry:`,
         ret === "void" ? `  ${call}` : `  %r = ${call}`,
         ret === "void" ? `  ret void` : `  ret ${ret} %r`,
@@ -3899,7 +3900,7 @@ export class LlEmitter {
       );
       if (lending)
         out.push(
-          `define internal ${ret} @${mangleBorrowingWrapper(name)}(ptr %env${params.length ? ", " + params.join(", ") : ""}) ${FN_ATTRS} { ; ${name} as a value, lending its arguments`,
+          `define internal ${ret} @${mangleBorrowingWrapper(name)}(ptr %env${params.length ? ", " + params.join(", ") : ""}) ${FN_ATTRS} { ; ${llvmCommentText(name)} as a value, lending its arguments`,
           `entry:`,
           ret === "void"
             ? `  call void @${mangleBorrowedFunction(name)}(${args})`
@@ -4429,7 +4430,7 @@ export class LlEmitter {
     }
     const bodyCall = `call ${retTy} @${mangleFunction(fn.name)}(${spawnParams.join(", ")})`;
     const out = [
-      `define internal ptr @${mangleAsyncSpawn(fn.name)}(${spawnParams.join(", ")}) ${FN_ATTRS} { ; fiberless ${fn.name}`,
+      `define internal ptr @${mangleAsyncSpawn(fn.name)}(${spawnParams.join(", ")}) ${FN_ATTRS} { ; fiberless ${llvmCommentText(fn.name)}`,
       `entry:`,
       ...(framed ? [`  %frame = alloca { ptr, ptr }`] : []),
       // The fiber path holds +1 on a lifted environment for the body's
@@ -4558,7 +4559,7 @@ export class LlEmitter {
     }
     const bodyCall = `call ${retTy} @${mangleFunction(fn.name)}(${args})`;
     return [
-      `define internal ${retTy} @${mangleAsyncInlineAwaitCall(fn.name)}(${args}) ${FN_ATTRS} { ; inline await ${fn.name}`,
+      `define internal ${retTy} @${mangleAsyncInlineAwaitCall(fn.name)}(${args}) ${FN_ATTRS} { ; inline await ${llvmCommentText(fn.name)}`,
       `entry:`,
       ...(framed
         ? [`  %frame = alloca { ptr, ptr }`, `  call void @scr_async_inline_enter(ptr %frame)`]

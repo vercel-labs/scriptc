@@ -796,6 +796,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "dyn.compare": "scr_dyn_compare",
   "dyn.bitwise": "scr_dyn_bitwise",
   "dyn.proxyNew": "scr_dyn_proxy_new",
+  "dyn.proxyRevocable": "scr_dyn_proxy_revocable",
   "buffer.compareChk": "scr_buffer_compare_chk",
   "bytes.equalsChk": "scr_bytes_equals_chk",
   "bytes.compareChk": "scr_bytes_compare_chk",

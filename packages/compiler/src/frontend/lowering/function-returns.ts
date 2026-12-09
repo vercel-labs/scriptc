@@ -5,6 +5,7 @@ import { dynUndefinedExpr } from "../../ir/build.js";
 import { mapStmtChildren } from "../../ir/traverse.js";
 import * as ts from "../ts7/adapter.js";
 import type { Lowerer } from "./lowerer.js";
+import { isRevocablePairType } from "./expressions/proxy-sources.js";
 import { isRebindableFunction } from "./rebindable-functions.js";
 import { isNodeModuleType } from "./lower-node-module.js";
 import {
@@ -357,6 +358,15 @@ function declaredReturnTypeInner(
   const sig = lowerer.checker.getSignatureFromDeclaration(decl);
   if (!sig) lowerer.unsupported("SC1090", decl, "this function form");
   let retTsType = lowerer.checker.getReturnTypeOfSignature(sig);
+  // A function that answers a revocable pair returns the pair itself: its
+  // `proxy` member is a live Proxy identity, which a typed record result
+  // would copy at the return conversion.
+  if (
+    (decl as ts.FunctionLikeDeclaration).asteriskToken === undefined &&
+    decl.modifiers?.nodes.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) !== true &&
+    isRevocablePairType(lowerer, retTsType)
+  )
+    return DYN;
   // A JavaScript function that answers the CommonJS Module object — `module`,
   // `require.main`, `module.parent`, a child view, or a binding of one — has
   // the checker's module type as its result, and that type is the numeric

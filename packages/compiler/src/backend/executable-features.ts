@@ -103,6 +103,7 @@ export function executableLinkFeatures(
     assert: features.assert,
     inspect: features.inspect,
     dynInvoke: features.dynInvoke || features.fsWebStream || features.fsOpenAsBlob,
+    ...(features.nativeProxy ? { nativeProxy: true } : {}),
     dc: features.dc,
     dynAsync: features.dynAsync,
     ...(features.promiseGeneric ? { promiseGeneric: true } : {}),

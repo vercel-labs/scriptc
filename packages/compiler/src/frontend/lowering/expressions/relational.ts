@@ -1433,6 +1433,20 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
     const builtinClass =
       stdlibGlobalNameOf(lowerer, expr.right) ??
       (rhsBuiltin ? `${rhsBuiltin.module}.${rhsBuiltin.member}` : null);
+    if (builtinClass === "Array") {
+      // A checked-dynamic value's `instanceof Array` is OrdinaryHasInstance
+      // over the real prototype chain (a Proxy answers its getPrototypeOf
+      // trap), not IsArray.
+      const value = lowerer.coerceInto(expr.left, lowerer.lowerExpr(expr.left), DYN);
+      const callee: IrExpr = {
+        kind: "libCall",
+        fn: "dyn.arrayConstructor",
+        args: [],
+        type: DYN,
+        loc,
+      };
+      return checkedClassInstanceOf(lowerer, value, callee, "", loc);
+    }
     if (builtinClass !== null) {
       lowerer.unsupported(
         "SC1090",

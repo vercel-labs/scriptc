@@ -1095,6 +1095,7 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "dyn.compare",
   "dyn.bitwise",
   "dyn.proxyNew",
+  "dyn.proxyRevocable",
   "dyn.classBasePrototype",
   // A class's materialized prototype: a non-constructor value throws the
   // type error, and a prototype its class statement never made throws.

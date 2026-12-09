@@ -6080,6 +6080,31 @@ export class Lowerer {
   readonly dynNsBuilders = new Map<ts.SourceFile, string>();
 
   readonly checkedCallbackParams = new Set<ts.ParameterDeclaration>();
+  /** Bindings initialized by `new Proxy(...)` or a `Proxy.revocable`
+   * result: their values are Proxy identities, so a typed destructuring read
+   * must keep checked-dynamic storage instead of copying the target. */
+  readonly proxyValueSymbols = new Set<ts.Symbol>();
+  /** Bindings initialized by `Proxy.revocable(...)`: the returned record's
+   * `proxy` field is the revocable Proxy identity, so the record stays
+   * checked-dynamic instead of being materialized into a typed layout. */
+  readonly proxyRevocableSymbols = new Set<ts.Symbol>();
+  /** Bindings initialized by an object literal spreading a Proxy identity
+   * (`{ ...proxy }`): the copy's keys depend on the proxy's traps at run
+   * time, so the binding keeps checked-dynamic storage. */
+  readonly proxySpreadSymbols = new Set<ts.Symbol>();
+  /** Bindings initialized by a `proxy` or `revoke` member read of a
+   * Proxy.revocable record: the member is the live revocable value, so it
+   * keeps checked-dynamic storage instead of being copied into a typed
+   * layout. */
+  readonly proxyPairMemberSymbols = new Set<ts.Symbol>();
+  /** Symbols written by an assignment whose value is a Proxy identity, a
+   * `Proxy.revocable` record or a proxy-spreading object literal, keyed by
+   * the file the scan covered: the binding must keep checked-dynamic
+   * storage from its declaration, before the write runs. */
+  readonly proxyTaintedAssignmentSymbols = new Map<ts.SourceFile, Set<ts.Symbol>>();
+  /** The same marks across every scanned source, so a parameter written
+   * from another file's call site still keeps checked-dynamic storage. */
+  readonly proxyTaintedSymbols = new Set<ts.Symbol>();
   /** Inline Promise.then parameters whose contextual type is a builtin
    * module namespace anonymous object. The settled native token is the
    * ABI truth even when the checker type has no stable module symbol. */
@@ -7035,6 +7060,20 @@ export class Lowerer {
       checkedTable("inlineRequireCycleCalls", () => this.inlineRequireCycleCalls.size),
       checkedTable("dynamicImportRejections", () => this.dynamicImportRejections.size),
       checkedTable("staticCallables", () => this.staticCallables.size),
+      // Proxy bindings, records and member values recognized during a
+      // unit's lowering change how later typed reads and spreads of those
+      // bindings lower: a unit that grows one lowers again rather than
+      // replaying a record, so the marks reach the units that read them.
+      checkedTable("proxyValueSymbols", () => this.proxyValueSymbols.size),
+      checkedTable("proxyTaintedSymbols", () => this.proxyTaintedSymbols.size),
+      checkedTable("proxyRevocableSymbols", () => this.proxyRevocableSymbols.size),
+      checkedTable("proxySpreadSymbols", () => this.proxySpreadSymbols.size),
+      checkedTable("proxyPairMemberSymbols", () => this.proxyPairMemberSymbols.size),
+      checkedTable("proxyTaintedAssignmentSymbols", () => {
+        let symbols = 0;
+        for (const marked of this.proxyTaintedAssignmentSymbols.values()) symbols += marked.size;
+        return symbols;
+      }),
       checkedTable("genericFnsBySymbol", () => this.genericFnsBySymbol.size),
       checkedTable("objLitGenericFns", () => this.objLitGenericFns.size),
       checkedTable("bindingGenericFns", () => this.bindingGenericFns.size),
@@ -26617,6 +26656,7 @@ export class Lowerer {
     out: IrStmt[],
     dynSpell?: string,
     allowDynObject = false,
+    keepDynElement?: (el: ts.BindingElement) => boolean,
   ): void {
     if (ts.isObjectBindingPattern(pattern)) {
       fenceFetchObjectBinding(this, pattern);
@@ -26636,6 +26676,7 @@ export class Lowerer {
       out,
       dynSpell,
       allowDynObject,
+      keepDynElement,
     );
   }
 
@@ -26649,8 +26690,9 @@ export class Lowerer {
     isLet: boolean,
     out: IrStmt[],
     allowDynObject = false,
+    keepDyn = false,
   ): void {
-    return bindPatternTarget(this, name, value, isLet, out, allowDynObject);
+    return bindPatternTarget(this, name, value, isLet, out, allowDynObject, keepDyn);
   }
 
   lowerVarDeclList(list: ts.VariableDeclarationList): IrStmt | null {

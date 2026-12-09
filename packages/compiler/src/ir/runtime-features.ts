@@ -2193,6 +2193,10 @@ const RUNTIME_FEATURE_RULES = {
   /** A builtin prototype method as a function value (String's trim family,
    * RegExp's exec/test/toString; scr_dyn_builtin_methods.c). */
   builtinMethodValue: rule({ fns: ["dyn.builtinMethodValue"] }),
+  /** The Proxy runtime implementation (scr_dyn_proxy.c). Only a program
+   * that constructs a Proxy or asks Proxy.revocable links it; every other
+   * program keeps canary's scr_json.o byte for byte. */
+  nativeProxy: rule({ fns: ["dyn.proxyNew", "dyn.proxyRevocable"] }),
   dynInvoke: rule({
     initial: (mod) => mod.workers === true,
     scan: computedBufferMemberScan,
@@ -2204,6 +2208,7 @@ const RUNTIME_FEATURE_RULES = {
       // A native Proxy converts and forwards Get through the invoke unit's
       // Object.prototype table (scr_dyn_inherited_member_hook).
       "dyn.proxyNew",
+      "dyn.proxyRevocable",
       "buffer.prototypeMember",
       "buffer.prototypeObject",
       // scr_webstreams.c calls the iterators ReadableStream.from reads.
@@ -3245,6 +3250,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     weakCollections: false,
     dynConstructorAny: false,
     dynInvoke: false,
+    nativeProxy: false,
     arrayLikeDispatch: false,
     builtinMethodValue: false,
     dynTier: false,

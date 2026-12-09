@@ -427,6 +427,9 @@ function withBuildColumn(variants, id, feature, define) {
       id: other === "default" ? id : `${id}-${other}`,
       when: { ...when, [feature]: true },
       defines: [...defines, define],
+      ...(variants.find((v) => v.id === other)?.source
+        ? { source: variants.find((v) => v.id === other).source }
+        : {}),
     });
   }
   return variants;
@@ -442,6 +445,9 @@ function withJsObjectModel(variants) {
       id: `js-om${suffix}`,
       when: { ...when, jsObjectModel: true },
       defines: [...defines, "SCR_JS_OBJECT_MODEL"],
+      ...(variants.find((v) => v.id === id)?.source
+        ? { source: variants.find((v) => v.id === id).source }
+        : {}),
     });
   }
   return variants;
@@ -459,6 +465,14 @@ export function variantsFor(source) {
   // A full view holds an offset for every target field, so the NULL case is
   // unreachable in a program without a partial assertion.
   if (source === "scr_json.c") {
+    // The Proxy feature compiles the feature-gated implementation file; the
+    // default object stays canary's scr_json.c byte for byte.
+    variants.push({
+      id: "native-proxy",
+      when: { nativeProxy: true },
+      defines: ["SCR_NATIVE_PROXY"],
+      source: "scr_dyn_proxy.c",
+    });
     // A program that writes, defines or deletes one of a function's
     // inherited member names (`fn.call = f`, `Object.defineProperty(fn,
     // "bind", …)`, `delete fn.apply`) keeps the own data property JS

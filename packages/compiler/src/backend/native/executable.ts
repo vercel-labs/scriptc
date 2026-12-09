@@ -33,7 +33,7 @@ import {
 import { type CcOptions, type NativeArtifactDependency } from "./contracts.js";
 import {
   runtimeSrcDir,
-  EXECUTABLE_RUNTIME_SOURCES,
+  executableRuntimeSources,
   runtimeFingerprint,
   runtimeFingerprintInputPaths,
 } from "./runtime-inputs.js";
@@ -725,6 +725,8 @@ const RUNTIME_DEFINES: readonly {
   // scr_dyn_invoke.c's own call/apply/bind dispatch: the source build must
   // name the builds runtime-pack-matrix.mjs selects.
   { define: "SCR_FN_MEMBER_PROPS", when: (opts) => opts.fnMemberProps },
+  // The Proxy build of scr_json.c (scr_dyn_proxy.c).
+  { define: "SCR_NATIVE_PROXY", when: (opts) => opts.nativeProxy === true },
   // scr_child.c's spawnSync and exec/execFile-callback `cwd`/`input`/`shell`
   // entries.
   { define: "SCR_CHILD_CP_OPTIONS", when: (opts) => opts.childOptionExt },
@@ -817,10 +819,9 @@ export async function compileCInternal(
         `compile with a library profile (SCRIPTC_CC=zigcc scriptc build --lib --profile <profile.json>) and link the archive from the app project.`,
     );
   }
-  const runtimeSources =
-    targetPlatform(driver) === "wasi"
-      ? EXECUTABLE_RUNTIME_SOURCES.filter((source) => source !== "scr_child.c")
-      : EXECUTABLE_RUNTIME_SOURCES;
+  const runtimeSources = executableRuntimeSources(opts.nativeProxy === true).filter(
+    (source) => targetPlatform(driver) !== "wasi" || source !== "scr_child.c",
+  );
   const executableSectionFlags = executableSectionEliminationFlags(targetPlatform(driver));
   const windowsSubsystemArgs = windowsSubsystemLinkerArgs(
     targetPlatform(driver),

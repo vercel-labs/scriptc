@@ -293,6 +293,8 @@ export interface NativeLinkFeatures {
   /** `fn.constructor = value` on a function value links scr_dyn_fn_own.c;
    * absent (false) otherwise. */
   functionOwnWrite?: boolean;
+  /** The Proxy implementation build of scr_json.c (scr_dyn_proxy.c). */
+  nativeProxy?: boolean;
   /** createRequire's computed require and require.resolve link
    * scr_require.c; absent (false) otherwise. */
   computedRequire?: boolean;

@@ -618,8 +618,8 @@
   "code": "SC2020"
  },
  {
-  "file": "scr_error.c",
-  "function": "scr_error_stack",
+  "file": "scr_exception.c",
+  "function": "scr_error_prepare_stack_trace_refuse",
   "message": "Error.prepareStackTrace as a formatter is not supported yet (native stacks are formatted without calling the program's function)",
   "code": "SC2020"
  },

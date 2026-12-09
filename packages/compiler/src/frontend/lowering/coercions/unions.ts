@@ -29,7 +29,10 @@ export function unionRetagMappable(lowerer: Lowerer, fromId: string, toId: strin
   const to = lowerer.unions.get(toId);
   if (!from || !to) return false;
   const key = `u:${fromId}:${toId}`;
-  if (lowerer.coercions.planning.has(key)) return true;
+  if (lowerer.coercions.planning.has(key)) {
+    lowerer.coercions.planningHits++;
+    return true;
+  }
   lowerer.coercions.planning.add(key);
   try {
     return (

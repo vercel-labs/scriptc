@@ -1,7 +1,17 @@
-/* Writable.toWeb over a writable-like object: two settlement contracts the
- * adapter owns, asserted as the compiled program's own answers. A
- * differential case cannot state the first: Node leaves that write pending,
- * while the adapter settles it so a pipe cannot strand. */
+/* Writable.toWeb over a writable-like object and over a native Writable: the
+ * settlement contracts the adapter owns when the wrapped writable errors
+ * from inside the call that drove it, asserted as the compiled program's own
+ * answers. A differential case cannot state the dynamic ones: Node leaves
+ * that write pending, while the adapter settles it so a pipe cannot strand.
+ * For the native writable the same synchronous error runs the adapter's own
+ * end-of-stream watcher, which retires it and releases the writable before
+ * the call returns; the write, close and abort must settle on the recorded
+ * error rather than read through the retired adapter. Each native fixture
+ * builds its writable inline and gives the callback no completion parameter,
+ * so the adapter's own reference is the stream's only owner across the call
+ * and the runtime keeps no stream-owning completion closure for the
+ * callback: a missing adapter retain frees the stream inside end(), write()
+ * or destroy(), which the sanitized lane reports. */
 import { execFile } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -128,6 +138,78 @@ const outcome = await Promise.race([
 console.log("sync finish close " + outcome);
 `;
 
+// A native Writable whose _write emits 'error' synchronously while the chunk
+// is still buffered past the high water mark: the adapter's end-of-stream
+// watcher fails the pending work and retires the adapter inside write(), and
+// the native write then answers false. The writer's write must settle with
+// that error instead of reading the stream the retirement released.
+const NATIVE_SYNC_ERROR_DURING_WRITE = `import { Writable } from "node:stream";
+class FailingWrite extends Writable {
+  constructor() {
+    super({ highWaterMark: 1 });
+  }
+  _write() {
+    this.emit("error", new Error("sync write fail"));
+  }
+}
+const web = Writable.toWeb(new FailingWrite());
+const outcome = await Promise.race([
+  web.getWriter().write(new Uint8Array([120, 121])).then(
+    () => "resolved",
+    (error) => "rejected " + error.name + " " + error.message,
+  ),
+  new Promise((resolve) => setTimeout(() => resolve("pending"), 200)),
+]);
+console.log("native sync write " + outcome);
+`;
+
+// The same reentrancy in the close path: the writable's _final emits 'error'
+// synchronously, so end() retires the adapter before it returns and the
+// close the sink recorded has to reject with that error.
+const NATIVE_SYNC_ERROR_DURING_CLOSE = `import { Writable } from "node:stream";
+class FailingFinal extends Writable {
+  _write(chunk, encoding, done) {
+    done();
+  }
+  _final() {
+    this.emit("error", new Error("sync final fail"));
+  }
+}
+const web = Writable.toWeb(new FailingFinal());
+const outcome = await Promise.race([
+  web.getWriter().close().then(
+    () => "resolved",
+    (error) => "rejected " + error.name + " " + error.message,
+  ),
+  new Promise((resolve) => setTimeout(() => resolve("pending"), 200)),
+]);
+console.log("native sync close " + outcome);
+`;
+
+// And in the abort path: the writable's _destroy emits 'error' synchronously,
+// so the destroy retires the adapter while it is still running. The abort
+// resolves, as Node's writer.abort() does, and the destroy finishes on the
+// stream it retained across the call.
+const NATIVE_SYNC_ERROR_DURING_ABORT = `import { Writable } from "node:stream";
+class FailingDestroy extends Writable {
+  _write(chunk, encoding, done) {
+    done();
+  }
+  _destroy() {
+    this.emit("error", new Error("sync destroy fail"));
+  }
+}
+const web = Writable.toWeb(new FailingDestroy());
+const outcome = await Promise.race([
+  web.getWriter().abort(new Error("stop")).then(
+    () => "resolved",
+    (error) => "rejected " + error.name + " " + error.message,
+  ),
+  new Promise((resolve) => setTimeout(() => resolve("pending"), 200)),
+]);
+console.log("native sync abort " + outcome);
+`;
+
 async function run(source: string): Promise<{ stdout: string; stderr: string; code: number }> {
   const outDir = mkdtempSync(join(tmpdir(), "scriptc-writable-to-web-robustness-"));
   const entry = join(outDir, "main.mjs");
@@ -162,4 +244,22 @@ test("a synchronous error during write settles the write", async () => {
 test("a finish emitted inside end settles the close", async () => {
   const { stdout } = await run(SYNC_FINISH_ON_CLOSE);
   expect(stdout).toContain("sync finish close resolved");
+});
+
+test("a synchronous error inside a native write settles the write", async () => {
+  const { stdout, code } = await run(NATIVE_SYNC_ERROR_DURING_WRITE);
+  expect(code).toBe(0);
+  expect(stdout).toContain("native sync write rejected Error sync write fail");
+});
+
+test("a synchronous error inside a native close settles the close", async () => {
+  const { stdout, code } = await run(NATIVE_SYNC_ERROR_DURING_CLOSE);
+  expect(code).toBe(0);
+  expect(stdout).toContain("native sync close rejected Error sync final fail");
+});
+
+test("a synchronous error inside a native abort settles the abort", async () => {
+  const { stdout, code } = await run(NATIVE_SYNC_ERROR_DURING_ABORT);
+  expect(code).toBe(0);
+  expect(stdout).toContain("native sync abort resolved");
 });

@@ -1407,7 +1407,20 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
           expr.expression,
           expr.argumentExpression,
         );
-        const optional = indexValue !== null ? lowerer.withUndefinedArmOf(indexValue) : null;
+        // A container index value behind `!` takes the assertion as the
+        // presence proof: escaping it as the record/class/array itself is
+        // what the program asked for, and the store paths below have no
+        // union receiver. Scalar values keep the missing-key arm, which is
+        // what a numeric, string or typeof consumer observes in Node.
+        const container =
+          indexValue !== null &&
+          (indexValue.kind === "record" ||
+            indexValue.kind === "object" ||
+            indexValue.kind === "array");
+        const optional =
+          indexValue !== null && !(assertion !== null && container)
+            ? lowerer.withUndefinedArmOf(indexValue)
+            : null;
         return optional !== null
           ? lowerer.coerceInto(expr, read, optional)
           : lowerer.maybeNarrow(read, expr);

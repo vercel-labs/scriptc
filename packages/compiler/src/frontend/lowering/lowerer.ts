@@ -3822,6 +3822,21 @@ export class Lowerer {
   /** Per-symbol result of the never-reassigned file scan
    * (bindingNeverReassigned — object-literal generic-method receivers). */
   readonly neverReassignedCache = new Map<ts.Symbol, boolean>();
+  /** Per-symbol answer of the literal-value proof (literalValueAt in
+   * expressions/binary.ts) at the top level, kept for the whole pass: a const
+   * chain is walked once however many logical pairs read it. A generic
+   * instance's answers are kept per binding context instead
+   * (currentLiteralValueMemo). */
+  readonly literalValueMemo = new Map<ts.Symbol, boolean>();
+  /** The literal-value proof's per-symbol answers per generic binding
+   * context (currentLiteralValueMemo): the proof reads the active
+   * type-parameter bindings through the initializer's mapped type, so a
+   * const inside a generic body is proved again in each instantiation of it
+   * and no two instantiations share an answer. */
+  private readonly scopedLiteralValueMemos = new Map<
+    object,
+    Map<object, Map<ts.Symbol, boolean>>
+  >();
   /** Per file, the bindings something writes or whose members something
    * writes (recordBindingIsRewritten in receiver-reads.ts). */
   readonly rewrittenBindingSymbolsByFile = new Map<ts.SourceFile, Set<ts.Symbol>>();
@@ -4279,6 +4294,11 @@ export class Lowerer {
   readonly symbolFieldIdentities = new Map<string, (ts.Symbol | string)[]>();
   readonly httpClientFnBindings = new Map<ts.Symbol, HttpClientFnBinding>();
   streamPropMutatedSyms: Set<ts.Symbol> | null = null;
+  /** Whether some source can read one of the five underscore stream hooks
+   * dynamically (a scan of the program's modules, computed when first
+   * needed). Only then are the inline option callbacks lowered a second
+   * time as their readable shadows. */
+  streamHookShadowsNeeded: boolean | null = null;
   /** Whether some source reads process.exitCode (processReadsExitCode). */
   readsExitCode: boolean | null = null;
   /** Whether some source replaces a process output stream's write method
@@ -5778,6 +5798,11 @@ export class Lowerer {
    * program replaced. Owned by the lowerer, not a weak collection keyed by
    * it: the self-compiled compiler must not hand the class over as a key. */
   builtinWrittenMemberKeys: ReadonlySet<string> | null = null;
+  /** The built-in prototypes the program's sources write a member of under a
+   * computed key, by owner (builtinUnknownKeyPrototypeWrites): a pure
+   * function of the modules, computed once and read again when a unit
+   * replays. */
+  builtinUnknownKeyPrototypeWrites: ReadonlyMap<string, readonly ts.Node[]> | null = null;
   /** The module whose ES-module link first copied each changing data export. */
   readonly cjsLinkedDataModules = new Map<ts.Symbol, ts.SourceFile>();
   /** Interned `%iter.drain.<n>` helpers (classIteratorDrainCall): one per
@@ -5977,7 +6002,7 @@ export class Lowerer {
    * any class layout; base and derived instances share its storage ABI. */
   readonly inheritedJsFieldWrites = new Map<
     ts.ClassDeclaration | ts.ClassExpression,
-    Map<string, ts.Expression[]>
+    Map<string, (ts.Expression | null)[]>
   >();
   /** Largest fixed argument list below a JS method, discovered before any
    * base vtable signature is collected. Unused checked slots carry undefined. */
@@ -6442,6 +6467,35 @@ export class Lowerer {
     this.lastMemoOuter = outer;
     this.lastMemoInner = inner;
     this.lastMemo = memo;
+    return memo;
+  }
+
+  /** The literal-value proof's memo for the current binding context
+   * (scopedLiteralValueMemos). The proof answers whether a declaration holds
+   * a value fixed at compile time, and one of its questions — whether an
+   * initializer produces a reference value — maps the initializer's checker
+   * type through the active type-parameter bindings
+   * (producesReferenceValue). The same declaration inside a generic body is
+   * therefore a reference value in one instantiation of that body and not in
+   * another, so each binding context keeps its own entries: an answer proved
+   * while one instance lowers is never handed to the next. Outside a generic
+   * instance no binding can change an answer, and the pass-wide
+   * literalValueMemo serves the top level. */
+  currentLiteralValueMemo(): Map<ts.Symbol, boolean> {
+    if (this.typeParamBindings === null && this.typeParamTsBindings === null)
+      return this.literalValueMemo;
+    const outer: object = this.typeParamBindings ?? NO_BINDINGS;
+    const inner: object = this.typeParamTsBindings ?? NO_BINDINGS;
+    let byTs = this.scopedLiteralValueMemos.get(outer);
+    if (byTs === undefined) {
+      byTs = new Map();
+      this.scopedLiteralValueMemos.set(outer, byTs);
+    }
+    let memo = byTs.get(inner);
+    if (memo === undefined) {
+      memo = new Map();
+      byTs.set(inner, memo);
+    }
     return memo;
   }
 
@@ -7308,6 +7362,10 @@ export class Lowerer {
     // beside the program, recomputed when asked and never part of a unit's
     // emission.
     "islandTlaMemo",
+    // The prototype-data helpers being built during one lowering pass: a
+    // re-entrancy guard emptied when the helper is registered, so it is
+    // never part of a unit's emission.
+    "prototypeDataInFlight",
     // settings
     // The sharded build's inputs: the shard count, the units a producer
     // lowers itself, whether it writes records, the unit-order report and
@@ -7382,6 +7440,13 @@ export class Lowerer {
     // The folded static-string memo: a per-lowering cache of fold results,
     // recomputed when asked; a replay folds what its units need again.
     "staticStringMemos",
+    // The literal-value proof's per-symbol answers (literalValueAt in
+    // expressions/binary.ts): a pure answer about a declaration's initializer,
+    // shared by every pair of the pass, kept per binding context for a
+    // generic instance (currentLiteralValueMemo), and recomputed when a
+    // replay asks again.
+    "literalValueMemo",
+    "scopedLiteralValueMemos",
     "mentionsProcessVersions",
     "createsWrappers",
     "memberReceivers",
@@ -7392,6 +7457,10 @@ export class Lowerer {
     // a pure function of the modules, computed once and read again when a unit
     // replays.
     "builtinWrittenMemberKeys",
+    // The built-in prototypes the program's sources write a member of under
+    // a computed key (builtinUnknownKeyPrototypeWrites): a pure function of
+    // the modules, read again when a unit replays.
+    "builtinUnknownKeyPrototypeWrites",
     // The census of the program's writes on the global object, a pure
     // function of its modules, read again when a unit replays.
     "globalObjectWrites",
@@ -7410,6 +7479,7 @@ export class Lowerer {
     "thenablesMayBeDefined",
     "unixListenReachable",
     "streamPropMutatedSyms",
+    "streamHookShadowsNeeded",
     "readsExitCode",
     "patchesStdio",
     "builtinAliasNames",
@@ -7622,6 +7692,10 @@ export class Lowerer {
     "runtimeOptionalArithmeticLocals",
     "runtimeOptionalRoots",
     "coercions.planning",
+    // Completed widthLiftPlan answers of the conversion query in progress:
+    // cleared at each top-level query, so a pass that asks again recomputes
+    // them, the same lifetime as the in-progress set beside it.
+    "coercions.widthPlans",
     "coercions.copyRetags",
     // The function-view pass's served-caller state: computed after every
     // unit has lowered (the store's adapter is journaled by then), so a
@@ -8575,6 +8649,7 @@ export class Lowerer {
   ) {
     // The mode's options, sorted by name; the values derived from them follow.
     this.alreadyFlushed = mode.alreadyFlushed ?? new Set();
+    this.prototypeDataInFlight = new Set();
     // Lenient forms are IR types of the other pass's shape tables: only the
     // whole-slot dynamic carries over as is.
     if (mode.degradedTypes)
@@ -9201,6 +9276,11 @@ export class Lowerer {
    * pass creates a bag for one, it must record field presence for the whole
    * family (ClassDynamicDispatch). */
   readonly ownFieldBagFamilies = new Set<ClassInfo>();
+
+  /** Prototype-data helpers being built, by helper name. A class's base
+   * recursion reflects the class's descendants back to it, so the body can
+   * ask for the same helper before it is pushed. */
+  prototypeDataInFlight = new Set<string>();
 
   /** The member reads whose value already admits the undefined arm the
    * checker's narrowed type lacks (fieldGetExpr's own-field bag read):

@@ -26,6 +26,7 @@ execFileSync(
     "-G",
     "Ninja",
     `-DLLVM_DIR=${llvmDir}`,
+    ...(process.env.LLD_DIR === undefined ? [] : [`-DLLD_DIR=${process.env.LLD_DIR}`]),
     `-DSCRIPTC_PACKAGE_VERSION=${manifest.version}`,
     ...nativeTargetCmakeArgs,
     "-DCMAKE_BUILD_TYPE=Release",
@@ -49,6 +50,8 @@ const version = JSON.parse(
 );
 if (
   version.protocol_version !== "1" ||
+  !Array.isArray(version.features) ||
+  !version.features.includes("lld-link") ||
   version.scriptc_package_version !== manifest.version ||
   version.llvm_version !== "22.1.8" ||
   !Array.isArray(version.supported_targets) ||

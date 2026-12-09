@@ -57,6 +57,7 @@ export function buildLinuxHelper({ arch, libc, version, build, output }) {
           ]
         : []),
       `-DLLVM_DIR=${process.env.LLVM_DIR ?? "/usr/lib/llvm-22/lib/cmake/llvm"}`,
+      ...(process.env.LLD_DIR === undefined ? [] : [`-DLLD_DIR=${process.env.LLD_DIR}`]),
       `-DSCRIPTC_PACKAGE_VERSION=${version}`,
       `-DSCRIPTC_DEFAULT_TARGET=${triple}`,
       `-DSCRIPTC_DEFAULT_DATA_LAYOUT=${DATA_LAYOUTS[arch]}`,

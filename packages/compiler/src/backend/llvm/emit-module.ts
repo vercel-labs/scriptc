@@ -3184,7 +3184,10 @@ export function emitLibDefs(
   );
   const libCallbacks = lib.callbacks ?? [];
   const libHostOps = lib.hostOperations ?? [];
-  if (lib.callbackRegisterSymbol !== undefined && (libCallbacks.length > 0 || libHostOps.length > 0)) {
+  if (
+    lib.callbackRegisterSymbol !== undefined &&
+    (libCallbacks.length > 0 || libHostOps.length > 0)
+  ) {
     // Host-callback channels and host-operation dispatch share one
     // registration symbol. Callback channels store into the library's
     // channel slots; operation names store the dispatch function the pump

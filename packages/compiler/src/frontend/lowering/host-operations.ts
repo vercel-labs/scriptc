@@ -25,7 +25,11 @@ export function lowerHostOperationCall(lowerer: Lowerer, expr: ts.CallExpression
   if (member !== "hostOperation") return null;
   const loc = locOf(expr);
   if (expr.questionDotToken !== undefined)
-    lowerer.noLowering("an optional hostOperation call", expr, "call hostOperation(name, payload?) directly");
+    lowerer.noLowering(
+      "an optional hostOperation call",
+      expr,
+      "call hostOperation(name, payload?) directly",
+    );
   const args = expr.arguments.nodes;
   if (args.some((argument) => ts.isSpreadElement(argument)))
     lowerer.noLowering("hostOperation with a spread argument", expr);

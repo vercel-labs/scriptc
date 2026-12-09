@@ -747,7 +747,8 @@ export function prepareLibrary(
     type: () => true,
     stmt: () => true,
     expr: (node) => {
-      if (hostOpFault !== null || node.kind !== "libCall" || node.fn !== "hostOperation") return true;
+      if (hostOpFault !== null || node.kind !== "libCall" || node.fn !== "hostOperation")
+        return true;
       if (profile.hostLoop === null) {
         hostOpFault = libHostLoopDiag(
           "hostOperation requires a host-loop library (profile_format 3 with a host_loop)",

@@ -927,18 +927,20 @@ export function loadLibraryProfile(
     const opsRaw = p["host_operations"];
     if (opsRaw !== undefined && opsRaw !== null) {
       if (format < 3)
-        throw new ProfileCodeError(
-          "SC4027",
-          "'host_operations' requires profile_format 3",
-        );
+        throw new ProfileCodeError("SC4027", "'host_operations' requires profile_format 3");
       if (!Array.isArray(opsRaw)) throw new ProfileError("'host_operations' must be an array");
       opsRaw.forEach((entry, i) => {
         const path = `host_operations[${i}]`;
         if (entry === null || typeof entry !== "object" || Array.isArray(entry))
           throw new ProfileError(`'${path}' must be an object`);
         rejectUnknownKeys(entry, path, ["name"]);
-        const name = req<string>((entry as Record<string, unknown>)["name"], `${path}.name`, "string");
-        if (name === "") throw new ProfileError(`'${path}.name' must be a non-empty operation name`);
+        const name = req<string>(
+          (entry as Record<string, unknown>)["name"],
+          `${path}.name`,
+          "string",
+        );
+        if (name === "")
+          throw new ProfileError(`'${path}.name' must be a non-empty operation name`);
         if (name.includes("\u0000"))
           throw new ProfileError(`'${path}.name' contains a NUL, which an operation name cannot`);
         if (hostOperations.includes(name))

@@ -391,11 +391,12 @@ export function validateModule(mod: IrModule): IrValidationError[] {
           });
         }
       });
-      const returnFits = e.async === true && e.returns === "void"
-        ? true // the compiled async function returns a promise; the ABI return is void
-        : e.returns === "void"
-          ? fn.returnType.kind === "void"
-          : fits(e.returns, fn.returnType);
+      const returnFits =
+        e.async === true && e.returns === "void"
+          ? true // the compiled async function returns a promise; the ABI return is void
+          : e.returns === "void"
+            ? fn.returnType.kind === "void"
+            : fits(e.returns, fn.returnType);
       if (!returnFits) {
         errors.push({
           message: `library export "${e.symbol}": return class "${e.returns}" over IR type "${fn.returnType.kind}"`,
@@ -4362,8 +4363,7 @@ function validateFunction(
       // library prepare pass checks the declared operation list (SC4027).
       if (e.args.length !== 1 && e.args.length !== 2)
         err("hostOperation takes a name and an optional payload", e.loc);
-      if (e.args[0]?.type.kind !== "string")
-        err("hostOperation's name must be a string", e.loc);
+      if (e.args[0]?.type.kind !== "string") err("hostOperation's name must be a string", e.loc);
       if (
         e.args[1] !== undefined &&
         e.args[1].kind !== "unitLit" &&

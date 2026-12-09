@@ -105,6 +105,8 @@ export interface EarlyLibraryNativeFeatures {
   /** An instanceof on an untyped value reads the class's prototype
    * (scr_dyn_class_test.c). Absent (false) otherwise. */
   classTestPrototype?: boolean;
+  /** Primitive wrapper objects use scr_js_wrapper.c. Absent (false) otherwise. */
+  primitiveWrapper?: boolean;
   /** assert.ifError's inspection table: the SCR_ASSERT_INSPECT_OPS build of
    * scr_inspect.c, installed by scr_inspect_install() from the initializer. */
   assertIfErrorDyn?: boolean;
@@ -181,7 +183,7 @@ function validNativeFeatures(value: unknown): value is EarlyLibraryNativeFeature
 }
 
 function cacheKey(options: EarlyLibraryCacheOptions): string {
-  return sharedCacheKey("early-library-v2", [
+  return sharedCacheKey("early-library-v3", [
     resolve(options.profilePath),
     options.profileBytes,
     resolve(options.entryPath),

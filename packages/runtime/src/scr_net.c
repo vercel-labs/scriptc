@@ -6034,7 +6034,7 @@ static void scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path /*borrowed*/,
         if (wants_mode) {
           scr_net_stage_delay();
           if (scr_net_chmod_staged_socket(dirfd, (mode_t)mode) != 0) mode_error = errno;
-          else if (scr_net_publish_unix_socket(dirfd, staged, sa.sun_path) != 0)
+          else if (scr_net_publish_unix_socket(dirfd, staged, path->data) != 0)
             mode_error = errno;
         }
         if (staged_bind) {
@@ -6056,7 +6056,9 @@ static void scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path /*borrowed*/,
       } else {
         err = errno;
         if (staged_bind) scr_net_drop_unix_stage(dirfd, temp_dir);
-        if (bound == 0) (void)unlink(sa.sun_path);
+        /* `sa.sun_path` is not NUL-terminated when the name fills it exactly;
+         * the ScrStr's own buffer is. */
+        if (bound == 0) (void)unlink(path->data);
         close(fd);
       }
     }

@@ -11207,8 +11207,45 @@ function lowerDeleteStatement(lowerer: Lowerer, expr: ts.DeleteExpression): IrSt
       };
       // The class-view copy the define wrote (a compiler-emitted
       // subclass's, not a plain capsule's) is removed by the runtime along
-      // with the hook state, so reads fall back to the prototype hook.
-      return { kind: "exprStmt", expr: hookDelete, loc };
+      // with the hook state. A class property bag the program's
+      // defineProperty wrote into is the table class reads consult, so
+      // delete the entry there as well; otherwise the read still answers
+      // the deleted getter's value.
+      {
+        const stable = isSafeToRepeat(obj)
+          ? null
+          : lowerer.declareHiddenLocal("%hookOwner", obj.type);
+        const receiver = stable === null ? obj : varRef(stable.id, obj.type, loc);
+        const body: IrStmt[] = [];
+        if (stable !== null) body.push({ kind: "varDecl", localId: stable.id, init: obj, loc });
+        body.push({
+          kind: "exprStmt",
+          expr: { ...hookDelete, args: [receiver, strLit(hookKey, loc)] },
+          loc,
+        });
+        body.push({
+          kind: "exprStmt",
+          expr: {
+            kind: "libCall",
+            fn: "dyn.keyDelete",
+            args: [
+              {
+                kind: "call",
+                callee: classPropertiesHelper(lowerer, loc, true).name,
+                args: [lowerer.coerceToExpected(receiver, DYN)],
+                type: DYN,
+                loc,
+              },
+              strLit(hookKey, loc),
+              { kind: "boolLit", value: isStrictCode(expr), type: BOOL, loc },
+            ],
+            type: VOID,
+            loc,
+          },
+          loc,
+        });
+        return { kind: "block", body, loc };
+      }
     }
   }
   if (isJsSourceFile(ts.getSourceFileOfNode(expr)) && obj.type.kind === "object") {

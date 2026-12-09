@@ -1639,6 +1639,38 @@ export function emitLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
         `hostOperation names undeclared operation '${nameArg.value}'`,
       );
     const payloadArg = e.args[1];
+    if (host.wasi === true) {
+      // Wasm: the host implements scriptc.<name>(handle, ptr, len) and
+      // settles through the exported op_resolve/reject/cancel symbols.
+      const importSym = `sc_wasm_op_${slot}`;
+      host.declare(
+        `declare void @${importSym}(i64, ptr, i32) "wasm-import-module"="scriptc" "wasm-import-name"="${nameArg.value}"`,
+      );
+      host.declare(`declare ptr @scr_host_operation_begin(i32, ptr)`);
+      host.declare(`declare ptr @scr_host_loop_payload_data(ptr)`);
+      host.declare(`declare i32 @scr_host_loop_payload_len(ptr)`);
+      const handleSlot = host.B.tmp();
+      host.B.entryAllocas.push(`${handleSlot} = alloca i64`);
+      const promise = host.B.tmp();
+      host.B.line(
+        `${promise} = call ptr @scr_host_operation_begin(i32 ${slot}, ptr ${handleSlot})`,
+      );
+      const handle = host.B.tmp();
+      host.B.line(`${handle} = load i64, ptr ${handleSlot}`);
+      let data = "null";
+      let len = "0";
+      if (payloadArg !== undefined && payloadArg.kind !== "unitLit") {
+        const bytes = host.emitExpr(payloadArg);
+        const dataTmp = host.B.tmp();
+        const lenTmp = host.B.tmp();
+        host.B.line(`${dataTmp} = call ptr @scr_host_loop_payload_data(ptr ${bytes.name})`);
+        host.B.line(`${lenTmp} = call i32 @scr_host_loop_payload_len(ptr ${bytes.name})`);
+        data = dataTmp;
+        len = lenTmp;
+      }
+      host.B.line(`call void @${importSym}(i64 ${handle}, ptr ${data}, i32 ${len})`);
+      return host.own({ name: promise, type: e.type });
+    }
     const payload =
       payloadArg === undefined || payloadArg.kind === "unitLit"
         ? "null"

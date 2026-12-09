@@ -299,7 +299,11 @@ static ScrHlOwner *scr_hl_owners;
 static void (*scr_hl_op_fn[SCR_HL_MAX_OPS])(void);
 static void *scr_hl_op_ctx[SCR_HL_MAX_OPS];
 
-#if defined(_WIN32)
+#if defined(__wasi__)
+/* Single-threaded WASI: no pthread, no concurrent settler. */
+static void scr_hl_lock_enter(void) {}
+static void scr_hl_lock_leave(void) {}
+#elif defined(_WIN32)
 static SRWLOCK scr_hl_lock = SRWLOCK_INIT;
 static void scr_hl_lock_enter(void) { AcquireSRWLockExclusive(&scr_hl_lock); }
 static void scr_hl_lock_leave(void) { ReleaseSRWLockExclusive(&scr_hl_lock); }
@@ -319,7 +323,7 @@ static ScrHlOwner *scr_hl_owner_locked(uintptr_t token, bool create) {
   o->token = token;
 #ifdef _WIN32
   o->event = CreateEventW(NULL, TRUE, FALSE, NULL);
-#else
+#elif !defined(__wasi__)
   o->fds[0] = -1;
   o->fds[1] = -1;
   if (pipe(o->fds) == 0) {
@@ -339,7 +343,7 @@ static void scr_hl_wake_post(ScrHlOwner *o) {
   if (o == NULL) return;
 #ifdef _WIN32
   if (o->event != NULL) (void)SetEvent(o->event);
-#else
+#elif !defined(__wasi__)
   if (o->fds[1] >= 0) {
     char byte = 1;
     (void)write(o->fds[1], &byte, 1);
@@ -351,7 +355,7 @@ static void scr_hl_wake_drain(ScrHlOwner *o) {
   if (o == NULL) return;
 #ifdef _WIN32
   if (o->event != NULL) (void)ResetEvent(o->event);
-#else
+#elif !defined(__wasi__)
   if (o->fds[0] >= 0) {
     char buf[64];
     while (read(o->fds[0], buf, sizeof buf) == (ssize_t)sizeof buf) {
@@ -369,11 +373,7 @@ int32_t scr_host_loop_register_op(int32_t slot, void (*fn)(void), void *ctx) {
   return 0;
 }
 
-ScrPromise *scr_host_operation(int32_t slot, const char *name, ScrBytes *payload) {
-  /* Called from compiled code inside an export, a timer callback, or a
-   * microtask: the pump may be STEPPING and entry_depth is intentionally
-   * nonzero, so the pump-entry reentrancy check does not apply. Only a
-   * dead/uninitialized/foreign instance refuses here. */
+static void scr_host_operation_state_check(void) {
   if (scr_library_poisoned_check()) scr_trap("scriptc: hostOperation on a poisoned library\n");
   uint32_t state = scr_host_loop_load_state();
   if (state == SCR_HL_UNINITIALIZED || state == SCR_HL_SHUTDOWN || state == SCR_HL_POISONED)
@@ -381,10 +381,13 @@ ScrPromise *scr_host_operation(int32_t slot, const char *name, ScrBytes *payload
   if (atomic_load_explicit(&scr_host_loop_owner, memory_order_acquire) !=
       scr_host_loop_thread_token())
     scr_trap("scriptc: hostOperation from a non-owner thread\n");
+}
+
+/* On Wasm the host starts the operation through its own import, so the
+ * runtime only allocates the handle/promise and returns them. */
+ScrPromise *scr_host_operation_begin(int32_t slot, uint64_t *out_handle) {
+  scr_host_operation_state_check();
   if (slot < 0 || slot >= SCR_HL_MAX_OPS) scr_trap("scriptc: host operation slot out of range\n");
-  scr_hl_lock_enter();
-  void (*fn)(void) = scr_hl_op_fn[slot];
-  void *ctx = scr_hl_op_ctx[slot];
   ScrHlOp *op = NULL;
   for (int i = 0; i < SCR_HL_MAX_OPS; i++) {
     uint32_t state = atomic_load_explicit(&scr_hl_ops[i].state, memory_order_acquire);
@@ -402,9 +405,19 @@ ScrPromise *scr_host_operation(int32_t slot, const char *name, ScrBytes *payload
   }
   scr_hl_lock_leave();
   if (op == NULL) scr_trap("scriptc: host operation table exhausted\n");
+  if (out_handle != NULL) *out_handle = op->handle;
+  return scr_promise_retain(op->promise);
+}
+
+ScrPromise *scr_host_operation(int32_t slot, const char *name, ScrBytes *payload) {
+  scr_host_operation_state_check();
+  uint64_t handle = 0;
+  ScrPromise *promise = scr_host_operation_begin(slot, &handle);
+  scr_hl_lock_enter();
+  void (*fn)(void) = scr_hl_op_fn[slot];
+  void *ctx = scr_hl_op_ctx[slot];
+  scr_hl_lock_leave();
   if (fn == NULL) {
-    /* Unregistered dispatch is a host-contract fault (SC4025's shape); the
-     * profile's registration function records the name. */
     scr_trap_fmt("scriptc: host operation '%s' has no registered dispatch\n",
                  name != NULL ? name : "<unnamed>");
   }
@@ -413,10 +426,18 @@ ScrPromise *scr_host_operation(int32_t slot, const char *name, ScrBytes *payload
    * mutate or shut down the instance before this promise is returned. */
   scr_library_callback_begin();
   ((void (*)(void *, uint64_t, const uint8_t *, size_t))fn)(
-      ctx, op->handle, payload != NULL ? payload->data : NULL,
+      ctx, handle, payload != NULL ? payload->data : NULL,
       payload != NULL ? (size_t)payload->len : 0);
   scr_library_callback_end();
-  return scr_promise_retain(op->promise);
+  return promise;
+}
+
+const uint8_t *scr_host_loop_payload_data(ScrBytes *payload) {
+  return payload != NULL ? payload->data : NULL;
+}
+
+size_t scr_host_loop_payload_len(ScrBytes *payload) {
+  return payload != NULL ? (size_t)payload->len : 0;
 }
 
 /* Finds and claims a pending handle. The caller holds the lock and passes
@@ -638,7 +659,7 @@ void scr_host_loop_ops_shutdown_owner(void) {
     *link = o->next;
 #ifdef _WIN32
     if (o->event != NULL) CloseHandle(o->event);
-#else
+#elif !defined(__wasi__)
     for (int i = 0; i < 2; i++) if (o->fds[i] >= 0) close(o->fds[i]);
 #endif
     free(o);

@@ -51,6 +51,8 @@ $ SCRIPTC_TARGET=wasm32-wasi scriptc build --lib --profile counter.json -o count
 
 Without `-o`, the output is `.scriptc/counter.wasm` beside the profile. The compiler API's `compileLibrary()` returns this path in `archivePath`, as it does for native libraries.
 
+A profile with `"profile_format": 3` and a `host_loop` section exports the host-driven pump (`loop_init`, `loop_step`, `loop_next_deadline`, `loop_poll_fds`, `loop_shutdown`) and, when `host_operations` is declared, the settlement symbols. Each operation is an import named `scriptc.<name>(handle, payload_ptr, payload_len)`. See [Host-Driven Libraries](/docs/host-loop).
+
 The profile uses the same schema as native library builds. <code>sink_register_symbol</code> and <code>callback_register_symbol</code> name native registration functions; a Wasm reactor does not export them. Wasm binds callbacks during instantiation and delivers panics through <code>scriptc.panic</code>.
 
 Set `"optimization": "dev"` in the profile to turn off release optimization. npm dependencies compile automatically, as in executables. Add `"npm_static": ["three"]` to name packages explicitly, like the [`--npm-static`](/docs/dependencies#explicit-package-selection) option. Unsupported code that the module reaches still produces a compiler diagnostic.

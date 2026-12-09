@@ -93,6 +93,8 @@ Executables open a console window by default. For an application that shows its 
 
 WASI is a cross-compile target, so it needs [zig](https://ziglang.org) and the `@scriptc/runtime-wasm32-wasi` runtime pack, as described in [Cross-compile](#cross-compilation-via-zig). Install the runtime pack in your project at the same version as `scriptc --version`. Without it, the build fails with `SC3003`.
 
+A host-driven library reactor (`profile_format` 3 with `host_loop`) exports the pump and host-operation settlement symbols and imports each declared operation as `scriptc.<name>`; see [Host-Driven Libraries](/docs/host-loop).
+
 Set `SCRIPTC_TARGET=wasm32-wasi` to build a standalone `.wasm` module:
 
 ```console

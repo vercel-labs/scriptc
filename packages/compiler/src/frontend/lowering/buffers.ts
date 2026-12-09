@@ -62,8 +62,10 @@ export function programMentionsMutableBuffers(lowerer: Lowerer): boolean {
     const text = ts.carriedSourceText(sf);
     if (
       !text.includes("WebAssembly") &&
-      !(jsSource &&
-        (text.includes("transfer") || text.includes("resize") || text.includes("grow"))) &&
+      !(
+        jsSource &&
+        (text.includes("transfer") || text.includes("resize") || text.includes("grow"))
+      ) &&
       !text.includes("postMessage")
     )
       continue;

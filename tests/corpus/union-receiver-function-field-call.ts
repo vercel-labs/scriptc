@@ -50,3 +50,37 @@ function callLate(options: Options): number {
   return options.generation ? options.generation() : -1;
 }
 console.log(callLate(late));
+
+// A field whose call signature declares a `this` parameter. `value.run()`
+// calls the function with the record as its receiver in JavaScript, so a
+// function that reads `this` sees the arm's own members. The static field
+// call reads the function value and calls it with no receiver, so this shape
+// keeps the checked union dispatch, which passes the boxed record.
+interface Named {
+  name: string;
+  run?: (this: { name: string }) => string;
+}
+interface WithA extends Named {
+  a: number;
+}
+interface WithB extends Named {
+  b: number;
+}
+function label(value: WithA | WithB): string {
+  return value.run ? value.run() : "?";
+}
+const withA: WithA = {
+  name: "a",
+  a: 1,
+  run: function (this: { name: string }) {
+    return this.name;
+  },
+};
+const withB: WithB = {
+  name: "b",
+  b: 2,
+  run: function (this: { name: string }) {
+    return this.name.toUpperCase();
+  },
+};
+console.log(label(withA), label(withB), label({ name: "c", a: 3 }));

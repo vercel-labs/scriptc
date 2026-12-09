@@ -5914,12 +5914,17 @@ function lowerUnionRecordFieldCall(
       decl.kind === ts.SyntaxKind.MethodSignature
     )
       return null;
-    if (
-      lowerer.checker.getCallSignatures(
-        lowerer.checker.getNonNullableType(lowerer.checker.getTypeOfSymbol(prop)),
-      ).length === 0
-    )
-      return null;
+    const signatures = lowerer.checker.getCallSignatures(
+      lowerer.checker.getNonNullableType(lowerer.checker.getTypeOfSymbol(prop)),
+    );
+    if (signatures.length === 0) return null;
+    // A call signature that declares a `this` parameter receives its
+    // receiver from the call expression. JavaScript binds the record:
+    // `value.run()` calls `run` with `this === value`. The static call
+    // below reads the function value and calls it with no receiver, so a
+    // function that reads `this` would see undefined — the checked union
+    // dispatch boxes the record and passes it. Keep that dispatch.
+    if (signatures.some((signature) => signature.getThisParameter() !== undefined)) return null;
   }
   if (fieldType === null) return null;
   // The checker's type of the read at this site (a truthiness guard

@@ -129,6 +129,7 @@ import {
   widthCopyDivergences,
   type WidthCopyFact,
 } from "./width-copies.js";
+import { planArrayRetypeViews } from "./array-retype-views.js";
 import { guardedDeferredFences, type GuardedDeferredFence } from "../../ir/deferred-fence.js";
 import {
   absentDefaultStopDiag,
@@ -17242,6 +17243,11 @@ export class Lowerer {
     // copies stay native. After guardFrozenWrites, which decides which
     // shapes may be frozen: a freezable type keeps its copies, and the
     // backend declines to view it.
+    // One shared array carries one element-ops descriptor: an element type
+    // retyped to two different union arm sets keeps its copies instead.
+    this.timedPass("planArrayRetypeViews", () => {
+      planArrayRetypeViews(this, functions);
+    });
     this.timedPass("viewObservedRecordCopies", () => viewObservedRecordCopies(this, functions));
     this.timedPass("applyHandleProperties", () => applyHandleProperties(this, functions, census));
     this.timedPass("adoptIslandThenables", () => adoptIslandThenables(this, functions, census));

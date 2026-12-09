@@ -249,8 +249,12 @@ static bool scr_arr_has_ops(const ScrArr *a) {
 void scr_arr_retype_ops(ScrArr *a, ScrArrOps *ops) {
   if (!scr_arr_has_ops(a)) return;
   uint32_t id = scr_arr_ops_id(ops);
-  uint16_t flags = (uint16_t)(a->spare & ((1u << SCR_ARR_OPS_SHIFT) - 1));
+  // Allocate the ext (and move inline slots) BEFORE reading the flags:
+  // scr_arr_ext sets SCR_ARR_HAS_EXT and may move the dense storage, so
+  // writing stale flags back would drop the ext pointer and let the next
+  // operation treat the array as having no extended storage.
   if (id == SCR_ARR_OPS_OVERFLOW) scr_arr_ext(a)->ops = ops;
+  uint16_t flags = (uint16_t)(a->spare & ((1u << SCR_ARR_OPS_SHIFT) - 1));
   a->spare = (uint16_t)(flags | (id << SCR_ARR_OPS_SHIFT));
 }
 

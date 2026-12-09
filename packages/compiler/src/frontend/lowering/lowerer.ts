@@ -26276,12 +26276,16 @@ export class Lowerer {
       } else {
         params.push({ localId: local.id, name, type: local.type });
       }
+      // Register the local the body actually binds: a slot widened with
+      // undefined (an array element hole, or a bivariant optional function
+      // slot) must guard a narrowed undefined at the same type the body
+      // reads, not the parameter's original type.
       if (
         shape.mode === "required" &&
-        shape.type.kind === "union" &&
-        this.armTag(shape.type.unionId, UNDEFINED_T) >= 0 &&
+        local.type.kind === "union" &&
+        this.armTag(local.type.unionId, UNDEFINED_T) >= 0 &&
         typeEquals(
-          this.stripUndefinedArm(shape.type),
+          this.stripUndefinedArm(local.type),
           this.mapTypeOf(this.typeOf(decl.name)) ?? VOID,
         )
       ) {

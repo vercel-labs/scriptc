@@ -8822,6 +8822,21 @@ export function lowerVarDecl(
     // immediately (the type covers the unassigned state), so they
     // initialize to the interned undefined arm like an omitted optional.
     let type = lowerer.irTypeOf(decl.name);
+    // `const e = dynValue as Partial<T>`: the cast is erased, so the
+    // unannotated binding keeps the dynamic storage and member reads
+    // answer per field instead of validating the whole claimed record.
+    if (decl.type === undefined && decl.initializer !== undefined && lowerer.tierMode !== "static-only") {
+      let init: ts.Expression = decl.initializer;
+      while (ts.isParenthesizedExpression(init)) init = init.expression;
+      if (ts.isAsExpression(init) || ts.isTypeAssertion(init)) {
+        const operand = lowerer.mapTypeOf(lowerer.typeOf(init.expression));
+        const target = lowerer.mapAssertionTargetType(
+          lowerer.checker.getTypeFromTypeNode(init.type),
+        );
+        if (operand?.kind === "dyn" && (target?.kind === "record" || target?.kind === "union"))
+          type = DYN;
+      }
+    }
     const earlyRead = declSymbol !== undefined && lowerer.earlyReadVars.has(declSymbol);
     if (earlyRead) type = lowerer.runtimeOptionalBindingType(decl.name, type);
     if (type.kind === "dyn" && isLet && decl.type === undefined) {

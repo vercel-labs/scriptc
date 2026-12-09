@@ -1147,6 +1147,10 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     }
     if (emitter.mod.lib.exports.some((e) => e.returns === "bytes")) {
       emitter.declare(`declare void @scr_library_bytes_out(ptr, ptr, ptr)`);
+      if (emitter.mod.lib!.hostLoop !== undefined) {
+        emitter.declare(`declare ptr @scr_library_bytes_snapshot(ptr)`);
+        emitter.declare(`declare void @scr_bytes_release(ptr)`);
+      }
     }
     if (emitter.mod.lib.exports.some((e) => e.params.includes("cstring"))) {
       emitter.declare(`declare ptr @scr_library_cstr_in(ptr, ptr)`);
@@ -3416,13 +3420,31 @@ export function emitLibDefs(
         );
         break;
       case "bytes":
-        body.push(
-          `  %r = call ptr ${target}(${callArgs})`,
-          `  call void @scr_library_check_exc()`,
-          `  call void @scr_library_bytes_out(ptr %r, ptr %out, ptr %out_len)`,
-          ...exitLines,
-          `  ret void`,
-        );
+        if (hostLoop !== undefined) {
+          // The return checkpoint can run queued work that transfers or
+          // resizes the returned view's ArrayBuffer. Snapshot the bytes
+          // into plain runtime storage before the checkpoint, then
+          // publish that snapshot after it; the host pointer cannot be
+          // moved or freed by checkpoint work.
+          body.push(
+            `  %r = call ptr ${target}(${callArgs})`,
+            `  call void @scr_library_check_exc()`,
+            `  %snap = call ptr @scr_library_bytes_snapshot(ptr %r)`,
+            `  call void @scr_host_loop_export_checkpoint()`,
+            `  call void @scr_library_bytes_out(ptr %snap, ptr %out, ptr %out_len)`,
+            `  call void @scr_host_loop_entry_end()`,
+            `  call void @scr_bytes_release(ptr %r)`,
+            `  ret void`,
+          );
+        } else {
+          body.push(
+            `  %r = call ptr ${target}(${callArgs})`,
+            `  call void @scr_library_check_exc()`,
+            `  call void @scr_library_bytes_out(ptr %r, ptr %out, ptr %out_len)`,
+            ...exitLines,
+            `  ret void`,
+          );
+        }
         break;
       case "cstring":
         // The result's arena copy, returned as `const char *`.

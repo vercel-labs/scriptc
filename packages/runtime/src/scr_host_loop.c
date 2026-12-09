@@ -89,6 +89,14 @@ static void scr_host_loop_init_misuse(int32_t status) {
   scr_trap_fmt("scriptc: host-loop init misuse (status %d)\n", (int)status);
 }
 
+/* Pump entry: the host calls this once per session on the thread that will
+ * own the instance. It records that thread as the sole caller for every
+ * later entry, tears down any previous session (including a shutdown), runs
+ * the module's reset/init body, and answers SCRIPTC_LOOP_WORK when the pump
+ * already has runnable work (timers, ticks, or microtasks) or
+ * SCRIPTC_LOOP_IDLE when the host may sleep until its next deadline/wakeup.
+ * Negative SCRIPTC_LOOP_E_* answers are misuse and leave the instance
+ * untouched. */
 int32_t scr_host_loop_init(void (*init)(void), const char *symbol) {
   if (scr_library_poisoned_check()) return SCRIPTC_LOOP_E_POISONED;
   uint32_t state = scr_host_loop_load_state();

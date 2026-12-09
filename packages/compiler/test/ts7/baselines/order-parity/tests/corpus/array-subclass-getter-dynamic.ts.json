@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/array-subclass-getter-dynamic.ts"
+ ],
+ "diags": []
+}

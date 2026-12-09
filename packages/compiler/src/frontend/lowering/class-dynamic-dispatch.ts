@@ -248,6 +248,12 @@ const streamClassHasProperty = (sides: "r" | "w" | "rw", name: string): boolean 
  * for a reachable one. */
 const CHECK_VIEW_ACCESSORS = process.env["SCRIPTC_CHECK_VIEW_ACCESSORS"] === "1";
 
+/** Compiler-generated helpers whose own dynamic fallbacks are not user
+ * reflection sites: the prototype helper walks `dyn.getPrototype` over every
+ * boxed class itself, and reading that as demand would emit tables for the
+ * whole program. `%fn.*` closures stay in the census. */
+const GENERATED_REFLECTION_HELPER = /^%(?:class|prototype|dyn|method|obj|dict)(?:[.:])/;
+
 export function checkViewAccessorTable(
   className: string,
   boxed: boolean,
@@ -3549,8 +3555,10 @@ export class ClassDynamicDispatch {
       const found = this.sites.of(fn);
       for (const type of found.viewReadArgs) this.noteViewReadDemand(lowerer, type);
       if (found.viewReadOpen) this.viewReadAll = true;
-      for (const type of found.reflectArgs) this.noteReflectDemand(lowerer, type);
-      if (found.reflectOpen) this.reflectAll = true;
+      if (!GENERATED_REFLECTION_HELPER.test(fn.name)) {
+        for (const type of found.reflectArgs) this.noteReflectDemand(lowerer, type);
+        if (found.reflectOpen) this.reflectAll = true;
+      }
       for (const type of found.toJsonArgs) this.noteToJsonDemand(lowerer, type);
       if (found.toJsonOpen) this.toJsonAll = true;
       // A class starts tracking its own fields during this pass.
@@ -6150,13 +6158,17 @@ export class ClassDynamicDispatch {
       // The own properties an Error keeps in native slots: `stack`, and
       // `cause` for a read.
       const errorSlot = dispatch.name === "stack" || (dispatch.name === "cause" && !dispatch.write);
-      const receivingPlans = plans.filter((plan) =>
-        this.dispatchReceivesClass(lowerer, dispatch, plan.info.def.name),
-      );
       const anyReceiver =
         !isClassOwnEnumerableFieldName(dispatch.name) ||
         dispatch.name === "constructor" ||
         errorSlot;
+      // The member index is keyed by the receiver plans list; ask it about
+      // the unfiltered list (the cached array propertyReceivers returns), so
+      // a program with many dynamic names builds the index once.
+      const named = anyReceiver ? plans : receiversFor(plans, dispatch.name, "members");
+      const receivingPlans = named.filter((plan) =>
+        this.dispatchReceivesClass(lowerer, dispatch, plan.info.def.name),
+      );
       const skips = (plan: PropertyReceiver): boolean =>
         !isClassOwnEnumerableFieldName(dispatch.name) ||
         (!(plan.info.builtinStream !== undefined && streamProperty(dispatch.name)) &&
@@ -6169,16 +6181,7 @@ export class ClassDynamicDispatch {
           !(errorSlot && lowerer.isSubclassOf(plan.info.def.name, "%Error")) &&
           !findMethodOn(lowerer, plan.info, `get:${dispatch.name}`) &&
           !findMethodOn(lowerer, plan.info, `set:${dispatch.name}`));
-      const selected = anyReceiver
-        ? receivingPlans
-        : receiversFor(receivingPlans, dispatch.name, "members");
-      if (
-        CHECK_CANDIDATES &&
-        receivingPlans.some(
-          (plan) => !dispatch.classes.has(plan.key) && !skips(plan) && !selected.includes(plan),
-        )
-      )
-        throw new InternalCompilerError(`indexed receivers for ${dispatch.name} differ`);
+      const selected = receivingPlans;
       for (const plan of selected) {
         const { info } = plan;
         // Classes answered in an earlier pass skip the member lookups.
@@ -9127,6 +9130,14 @@ export class ClassDynamicDispatch {
       switch (type.kind) {
         case "object":
           return type.className === className || lowerer.isSubclassOf(className, type.className);
+        // An Array (or other built-in) subclass instance keeps the built-in's
+        // static type; the class branches answer its getters and methods.
+        case "array":
+        case "map":
+        case "set":
+        case "promise":
+        case "bytes":
+          return true;
         case "union":
           return (lowerer.unions.get(type.unionId)?.arms ?? []).some(holds);
         default:

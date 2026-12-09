@@ -7674,6 +7674,10 @@ export class Lowerer {
     "runtimeOptionalArithmeticLocals",
     "runtimeOptionalRoots",
     "coercions.planning",
+    // Completed widthLiftPlan answers of the conversion query in progress:
+    // cleared at each top-level query, so a pass that asks again recomputes
+    // them, the same lifetime as the in-progress set beside it.
+    "coercions.widthPlans",
     "coercions.copyRetags",
     // The function-view pass's served-caller state: computed after every
     // unit has lowered (the store's adapter is journaled by then), so a

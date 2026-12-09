@@ -18,6 +18,13 @@ export const strSignatures = defineLibFnSignatures({
   // chain of global one-character replacements.
   "str.replaceChars": { argTypes: [STRING, STRING, STRING], result: STRING },
   "str.codePoints": { argTypes: [STRING], result: arrayOf(STRING) },
+  /** The code-point count of a string (scr_str_code_point_count): what
+   * `Array.from(s).length` and `[...s].length` read without building the
+   * array. Never throws. */
+  "str.codePointCount": { argTypes: [STRING], result: F64 },
+  /** The code points of a string in reverse order (scr_str_reverse_code_points):
+   * `[...s].reverse().join("")` in one pass and one allocation. Never throws. */
+  "str.reverseCodePoints": { argTypes: [STRING], result: STRING },
   /** The static URI component codecs (scr_string.c), ECMA-262 Encode/
    * Decode with the component sets over the runtime's UTF-8 strings.
    * str.encodeUriComponent percent-encodes every byte outside the

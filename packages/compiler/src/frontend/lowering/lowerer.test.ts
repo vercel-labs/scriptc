@@ -668,3 +668,28 @@ test("widthLiftPlan routes a record whose field type widens in a sibling discrim
   };
   expect(lowerer.widthLiftPlan(armA, union)).toEqual({ how: "discriminantRoute" });
 });
+
+test("reuses completed width plans within one conversion query", () => {
+  const lowerer = context();
+  // Each layer is a record of two fields of the previous layer; the empty
+  // base makes every layer lift into every shallower one, so both fields of
+  // each pair ask the same nested question. The union's two sibling arms
+  // ask it once more apiece.
+  const layers = 30;
+  let prev: IrType = record(lowerer.shapes.intern([]));
+  const levels: IrType[] = [prev];
+  for (let i = 1; i <= layers; i++) {
+    prev = record(
+      lowerer.shapes.intern([
+        { name: "a", type: prev },
+        { name: "b", type: prev },
+      ]),
+    );
+    levels.push(prev);
+  }
+  const union: IrType = {
+    kind: "union",
+    unionId: lowerer.unions.intern([levels[layers - 2]!, levels[layers - 3]!]),
+  };
+  expect(lowerer.widthLiftPlan(levels[layers]!, union)).toBeNull();
+});

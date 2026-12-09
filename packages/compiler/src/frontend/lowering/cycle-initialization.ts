@@ -580,11 +580,12 @@ function coversReference(flag: CycleInitFlag, loc: SrcLoc): boolean {
   return coveredReference(flag, loc) !== undefined;
 }
 
-/** Marks every function whose own body returns a read of a widened module
- * `var` directly. Before that var's declaration runs the slot holds Node's
+/** Marks every function whose body returns a read of a widened module `var`
+ * — directly, or by calling a function already marked here (a forwarding
+ * function). Before that var's declaration runs the slot holds Node's
  * undefined, so the function's result type admits it too (declaredReturnType
- * consults this set); a return that consumes the read (a template, String(x))
- * keeps the type of what it builds. */
+ * consults this set); a return that consumes the read (a template,
+ * String(x)) keeps the type of what it builds. */
 function markCycleVarReturns(lowerer: Lowerer, widenedIds: ReadonlySet<string>): void {
   const readsWidenedVar = (expr: ts.Expression): boolean => {
     const tested = withoutParenthesesTypeWrappers(expr);
@@ -593,46 +594,86 @@ function markCycleVarReturns(lowerer: Lowerer, widenedIds: ReadonlySet<string>):
     const global = symbol === null ? undefined : lowerer.globalsBySymbol.get(symbol);
     return global !== undefined && widenedIds.has(global.id);
   };
+  // Every function-like with a body; a constructor's result is its object,
+  // not the returned value.
+  const fns: ts.SignatureDeclaration[] = [];
   for (const sf of lowerer.program.getSourceFiles()) {
     if (sf.isDeclarationFile) continue;
     ts.walkPreorder(sf, (node) => {
-      if (!ts.isFunctionLike(node) || node.body === undefined) return undefined;
-      let returnsVar = false;
-      if (!ts.isBlock(node.body)) {
-        // An expression-bodied arrow returns that expression.
-        returnsVar = readsWidenedVar(node.body as ts.Expression);
-      } else {
-        ts.walkPreorder(node.body, (inner) => {
-          if (inner !== node.body && ts.isFunctionLike(inner)) return "skip";
-          if (
-            ts.isReturnStatement(inner) &&
-            inner.expression !== undefined &&
-            readsWidenedVar(inner.expression)
-          )
-            returnsVar = true;
-          return undefined;
-        });
-      }
-      // A constructor's result is its object, not the returned value.
-      if (returnsVar && !ts.isConstructorDeclaration(node)) {
-        lowerer.cycleVarReturnWidening.add(node);
-        // The signature was collected before the widening settled (the
-        // collection pass runs before this one), so widen the cached
-        // call-site result too; the function's own lowering reads it.
-        const name = (node as ts.FunctionLikeDeclaration).name;
-        const symbol = name === undefined ? undefined : lowerer.checker.getSymbolAtLocation(name);
-        const signature = symbol === undefined ? undefined : lowerer.fnSigsBySymbol.get(symbol);
-        if (signature !== undefined)
-          signature.returnType =
-            signature.returnType.kind === "promise"
-              ? {
-                  ...signature.returnType,
-                  inner: lowerer.runtimeOptionalType(signature.returnType.inner),
-                }
-              : lowerer.runtimeOptionalType(signature.returnType);
-      }
+      if (ts.isFunctionLike(node) && node.body !== undefined && !ts.isConstructorDeclaration(node))
+        fns.push(node);
       return undefined;
     });
+  }
+  const marked = new Set<ts.SignatureDeclaration>();
+  const markedSymbols = new Set<ts.Symbol>();
+  const symbolOf = (node: ts.SignatureDeclaration): ts.Symbol | undefined => {
+    const name = (node as ts.FunctionLikeDeclaration).name;
+    if (name !== undefined) {
+      const symbol = lowerer.checker.getSymbolAtLocation(name);
+      if (symbol !== undefined) return symbol;
+    }
+    // `const f = () => …` / `const f = function () {…}`: the initializer's
+    // signature is reached through the variable's symbol.
+    const parent = node.parent;
+    if (parent !== undefined && ts.isVariableDeclaration(parent) && ts.isIdentifier(parent.name))
+      return lowerer.checker.getSymbolAtLocation(parent.name);
+    return undefined;
+  };
+  const callsMarked = (expr: ts.Expression): boolean => {
+    const call = withoutParenthesesTypeWrappers(expr);
+    if (!ts.isCallExpression(call)) return false;
+    const callee = withoutParenthesesTypeWrappers(call.expression);
+    if (!ts.isIdentifier(callee)) return false;
+    const symbol = lowerer.resolveValueSymbol(callee);
+    return symbol !== null && markedSymbols.has(symbol);
+  };
+  const returnValues = (node: ts.SignatureDeclaration): ts.Expression[] => {
+    const body = (node as ts.FunctionLikeDeclaration).body;
+    if (body === undefined) return [];
+    if (!ts.isBlock(body)) return [body as ts.Expression];
+    const values: ts.Expression[] = [];
+    ts.walkPreorder(body, (inner) => {
+      if (inner !== body && ts.isFunctionLike(inner)) return "skip";
+      if (ts.isReturnStatement(inner) && inner.expression !== undefined)
+        values.push(inner.expression);
+      return undefined;
+    });
+    return values;
+  };
+  const mark = (node: ts.SignatureDeclaration): void => {
+    marked.add(node);
+    const symbol = symbolOf(node);
+    if (symbol !== undefined) markedSymbols.add(symbol);
+  };
+  for (const node of fns) if (returnValues(node).some(readsWidenedVar)) mark(node);
+  // A forwarding function answers what the function it calls answers:
+  // `return readC()` returns the widened var's undefined too.
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const node of fns) {
+      if (marked.has(node)) continue;
+      if (returnValues(node).some(callsMarked)) {
+        mark(node);
+        changed = true;
+      }
+    }
+  }
+  for (const node of marked) {
+    lowerer.cycleVarReturnWidening.add(node);
+    // The signature was collected before the widening settled (the
+    // collection pass runs before this one), so widen the cached call-site
+    // result too; the function's own lowering reads it.
+    const symbol = symbolOf(node);
+    const signature = symbol === undefined ? undefined : lowerer.fnSigsBySymbol.get(symbol);
+    if (signature !== undefined)
+      signature.returnType =
+        signature.returnType.kind === "promise"
+          ? {
+              ...signature.returnType,
+              inner: lowerer.runtimeOptionalType(signature.returnType.inner),
+            }
+          : lowerer.runtimeOptionalType(signature.returnType);
   }
 }
 

@@ -5175,7 +5175,12 @@ export function lowerFileInit(
       entryInits.push(g);
       entryInitIds.add(g.id);
     }
+    // With an exact cycle, %main filled every var slot before any body ran
+    // (moduleVarEntryInits): a second fill here would reset a value a
+    // hoisted function wrote while this module was still unentered.
+    const preambleFilledVars = lowerer.program.analysis.exactCycleMembers.size > 0;
     for (const g of entryInits) {
+      if (preambleFilledVars) break;
       if (g.type.kind !== "union" && g.type.kind !== "dyn") continue;
       const wrapped =
         g.type.kind === "dyn" ? dynUndefinedExpr(loc0) : lowerer.unassignedSlotInit(g.type, loc0);
@@ -5696,24 +5701,33 @@ function rememberEvaluationError(
   });
 }
 
-/** Every module's undefined-armed and checked-dynamic `var` storage,
- * initialized from %main before any body evaluates (see buildMain). */
+/** Every module's undefined-armed and checked-dynamic `var` storage (and the
+ * mutable checked-dynamic storage a retyping pass created), initialized from
+ * %main before any body evaluates (see buildMain). */
 function moduleVarEntryInits(lowerer: Lowerer, loc: SrcLoc): IrStmt[] {
   const out: IrStmt[] = [];
-  for (const globals of lowerer.varGlobalEntryInits.values()) {
-    for (const g of globals) {
-      if (g.type.kind !== "union" && g.type.kind !== "dyn") continue;
-      const value =
-        g.type.kind === "dyn" ? dynUndefinedExpr(loc) : lowerer.unassignedSlotInit(g.type, loc);
-      if (value === null) continue;
-      out.push({
-        kind: "assign",
-        localId: g.id,
-        value,
-        ...(g.initFlag !== undefined ? { initializes: true as const } : {}),
-        loc,
-      });
-    }
+  const seen = new Set<string>();
+  const push = (g: IrGlobal): void => {
+    if (seen.has(g.id)) return;
+    if (g.type.kind !== "union" && g.type.kind !== "dyn") return;
+    const value =
+      g.type.kind === "dyn" ? dynUndefinedExpr(loc) : lowerer.unassignedSlotInit(g.type, loc);
+    if (value === null) return;
+    seen.add(g.id);
+    out.push({
+      kind: "assign",
+      localId: g.id,
+      value,
+      ...(g.initFlag !== undefined ? { initializes: true as const } : {}),
+      loc,
+    });
+  };
+  for (const globals of lowerer.varGlobalEntryInits.values()) for (const g of globals) push(g);
+  for (const g of lowerer.globalsList) {
+    if (!g.mutable || g.type.kind !== "dyn") continue;
+    if (g.tdz !== undefined || g.initFlag !== undefined) continue;
+    if (g.source === undefined) continue;
+    push(g);
   }
   return out;
 }

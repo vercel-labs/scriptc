@@ -1,0 +1,9 @@
+{
+ "order": [
+  "<repo>/tests/corpus/import-cycle-sibling-var-write/b.ts",
+  "<repo>/tests/corpus/import-cycle-sibling-var-write/c.ts",
+  "<repo>/tests/corpus/import-cycle-sibling-var-write/a.ts",
+  "<repo>/tests/corpus/import-cycle-sibling-var-write/main.ts"
+ ],
+ "diags": []
+}

@@ -160,3 +160,21 @@ console.log(keep(list[0]).next().done);
   expect(result.diagnostics.map((d) => d.code)).toEqual(["SC8010"]);
   expect(result.diagnostics[0]!.message).toContain("has no island export");
 });
+
+// A defaulted parameter takes an undefined arm, and a generator parameter of
+// the iterable form (returns nothing, takes no .next() values) has that arm
+// in its union form: the signature maps, and a call that omits it type-checks.
+test("a defaulted generator parameter keeps its function signature", async () => {
+  const result = await compileSource(`
+function* count(): Generator<number, void, undefined> {
+  yield 1;
+}
+function use(g: Generator<number, void, undefined> = count()): number {
+  return g.next().value as number;
+}
+const viaValue = (g: Generator<number, void, undefined> = count()): number =>
+  g.next().value as number;
+console.log(use(), viaValue());
+`);
+  expect(result.ok, JSON.stringify(result.ok ? [] : result.diagnostics)).toBe(true);
+});

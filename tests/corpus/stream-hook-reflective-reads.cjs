@@ -42,3 +42,10 @@ Object.defineProperty(accessor, "_write", {
 const hasOwn = Object.hasOwn(accessor, "_write");
 const hasOwnProto = Object.prototype.hasOwnProperty.call(accessor, "_write");
 console.log(hasOwn, hasOwnProto, reads);
+
+// A renamed destructured probe still names the extracted property.
+const O = Object;
+const { hasOwn: owns } = O;
+console.log(owns(w, "_write"));
+const { hasOwn: ownsDefault = Object.hasOwn } = O;
+console.log(ownsDefault(w, "_write"));

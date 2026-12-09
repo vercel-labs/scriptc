@@ -803,8 +803,35 @@ function programReadsStreamHooksDynamically(lowerer: Lowerer): boolean {
     }
     return true;
   };
+  /** The property path a binding element extracts, outermost first:
+   * `const { get: g }` is ["get"], `const { prototype: { get: g } }` is
+   * ["prototype", "get"]. A default (`= Reflect.get`) changes no path. */
+  const bindingProbePath = (element: ts.BindingElement): string[] | null => {
+    const name = element.propertyName ?? element.name;
+    if (!ts.isIdentifier(name)) return null;
+    const pattern = element.parent;
+    const parent = pattern?.parent;
+    if (parent !== undefined && ts.isBindingElement(parent)) {
+      const outer = bindingProbePath(parent);
+      return outer === null ? null : [...outer, name.text];
+    }
+    return [name.text];
+  };
+  /** The variable declaration a (possibly nested) binding element hangs
+   * from, whose initializer names the object being destructured. */
+  const bindingVariableOf = (element: ts.BindingElement): ts.VariableDeclaration | null => {
+    let pattern = element.parent;
+    for (;;) {
+      const parent = pattern?.parent;
+      if (parent !== undefined && ts.isBindingElement(parent)) {
+        pattern = parent.parent;
+        continue;
+      }
+      return parent !== undefined && ts.isVariableDeclaration(parent) ? parent : null;
+    }
+  };
   /** The reflective global a callee names, following local aliases and
-   * destructuring (`const get = Reflect.get`, `const { get } = Reflect`,
+   * destructuring (`const get = Reflect.get`, `const { get: g } = Reflect`,
    * `const R = Reflect; R.get(...)`), or null for any other callee. */
   const canonicalCallee = (expr: ts.Expression, depth = 0): string | null => {
     if (depth > 6) return null;
@@ -818,24 +845,22 @@ function programReadsStreamHooksDynamically(lowerer: Lowerer): boolean {
           declaration.initializer !== undefined
         )
           return canonicalCallee(declaration.initializer, depth + 1);
-        const pattern = declaration?.parent;
-        if (
-          declaration !== undefined &&
-          ts.isBindingElement(declaration) &&
-          pattern !== undefined &&
-          ts.isObjectBindingPattern(pattern)
-        ) {
-          // `const { get } = Reflect`
-          const variable = pattern.parent;
-          if (
-            variable !== undefined &&
-            ts.isVariableDeclaration(variable) &&
-            variable.initializer !== undefined &&
-            ts.isIdentifier(declaration.name)
-          ) {
+        if (declaration !== undefined && ts.isBindingElement(declaration)) {
+          const fromProperty = ((): string | null => {
+            const path = bindingProbePath(declaration);
+            const variable = bindingVariableOf(declaration);
+            if (path === null || variable === null || variable.initializer === undefined)
+              return null;
             const base = canonicalCallee(variable.initializer, depth + 1);
-            return base === null ? null : `${base}.${declaration.name.text}`;
-          }
+            return base === null ? null : [base, ...path].join(".");
+          })();
+          // A default (`const { hasOwn: owns = Reflect.hasOwn } = ...`) is
+          // the value the call takes when the property read is undefined.
+          const fromDefault =
+            declaration.initializer === undefined
+              ? null
+              : canonicalCallee(declaration.initializer, depth + 1);
+          if (fromProperty !== null || fromDefault !== null) return fromProperty ?? fromDefault;
         }
       } catch {
         return null;

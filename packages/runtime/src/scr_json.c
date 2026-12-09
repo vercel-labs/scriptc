@@ -8580,28 +8580,47 @@ static inline bool scr_typed_ref_stream(const ScrDyn *d) {
   return __builtin_expect(scr_typed_ref_adapted_stream(d), 0) && d->v.typed_ref.materialize;
 }
 
-/* A hook a view write replaced (Object.assign or Reflect.set on a live
- * stream's capsule) commits into the capsule's view; the stream unit keeps
- * the hook it dispatches in its own state, so record the capsule as the
- * hook's owner and put the same value there. Without this the replacement
- * runs detached from the stream (`this` is not the stream). */
-static void scr_typed_ref_stream_hook_sync(ScrDyn *target, ScrDyn *view) {
-  if (view == NULL || view->kind != SCR_DYN_OBJ) return;
+static bool scr_dyn_stream_hook_name(const ScrStr *key);
+
+/* A hook key a view write named (Object.assign or Reflect.set on a live
+ * stream's capsule) may be shadowed by a stale copy in the capsule's cached
+ * view, and the stream unit keeps the hook it dispatches in its own state.
+ * Record the capsule as that hook's owner and put the view's current value
+ * there — but only for a key THIS write named: replaying the other cached
+ * hooks would restore a value a later replacement superseded, and would
+ * throw on a hook the program made read-only. */
+static void scr_typed_ref_stream_hook_sync_one(ScrDyn *target, ScrDyn *view, const ScrStr *key) {
+  if (view == NULL || view->kind != SCR_DYN_OBJ || key == NULL) return;
   if (!scr_typed_ref_adapted_stream(target) || scr_stream_ref_hooks.set == NULL) return;
-  static const char *const names[] = {"_write", "_writev", "_transform", "_flush", "_final"};
-  for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
-    size_t len = strlen(names[i]);
-    ScrStr *key = scr_str_new(names[i], len);
-    ScrDynEntry *entry = scr_dyn_entry(view, key);
-    if (entry != NULL && !entry->accessor) {
-      ScrDyn *value = scr_dyn_obj_read(view, names[i], len);
-      if (value != NULL) {
-        scr_stream_ref_hooks.set(target, key, value);
-        scr_dyn_release(value);
-      }
-    }
-    scr_str_release(key);
+  ScrDynEntry *entry = scr_dyn_entry(view, key);
+  if (entry == NULL || entry->accessor) return;
+  ScrDyn *value = scr_dyn_obj_read(view, key->data, key->len);
+  if (value != NULL) {
+    scr_stream_ref_hooks.set(target, key, value);
+    scr_dyn_release(value);
   }
+}
+
+/* The same for an Object.assign source: only the hook names the source
+ * copied are touched. */
+static void scr_typed_ref_stream_hook_sync_source(ScrDyn *target, ScrDyn *view, const ScrDyn *src) {
+  if (!scr_typed_ref_adapted_stream(target) || scr_stream_ref_hooks.set == NULL) return;
+  if (src == NULL || (src->kind != SCR_DYN_OBJ && src->kind != SCR_DYN_TYPED_REF)) return;
+  ScrDyn *keys = scr_dyn_obj_keys(src);
+  if (keys == NULL) {
+    if (scr_exc_pending()) scr_exc_clear();
+    return;
+  }
+  if (keys->kind == SCR_DYN_ARR) {
+    for (size_t i = 0; i < keys->v.arr.len; i++) {
+      const ScrDyn *key = keys->v.arr.items[i];
+      if (key == NULL || key->kind != SCR_DYN_STR) continue;
+      if (!scr_dyn_stream_hook_name(key->v.str)) continue;
+      if (!scr_dyn_obj_enumerable(src, key->v.str->data, key->v.str->len)) continue;
+      scr_typed_ref_stream_hook_sync_one(target, view, key->v.str);
+    }
+  }
+  scr_dyn_release(keys);
 }
 
 /* The five underscore hooks a stream keeps in its own state rather than in
@@ -24150,7 +24169,8 @@ static bool scr_dyn_reflect_set_impl(ScrDyn *target, ScrDyn *raw_key, ScrDyn *va
   if (target->kind == SCR_DYN_TYPED_REF) {
     ScrDyn *view = scr_dyn_typed_ref_materialize(target);
     if (!scr_exc_pending()) ok = scr_dyn_reflect_set_impl(view, key, value, receiver, receiver_refused);
-    if (ok && !scr_exc_pending()) scr_typed_ref_stream_hook_sync(target, view);
+    if (ok && !scr_exc_pending() && key->kind == SCR_DYN_STR && scr_dyn_stream_hook_name(key->v.str))
+      scr_typed_ref_stream_hook_sync_one(target, view, key->v.str);
     scr_dyn_release(view);
   } else if (target->kind == SCR_DYN_PROXY) {
     ScrDyn *held = scr_dyn_retain(target); /* see scr_dyn_proxy_get_receiver */
@@ -25771,7 +25791,7 @@ ScrDyn *scr_dyn_assign(ScrDyn *target, const ScrDyn *src) {
     ScrDyn *assigned = scr_dyn_assign(materialized, src);
     if (!scr_exc_pending()) {
       scr_dyn_typed_ref_commit(target);
-      scr_typed_ref_stream_hook_sync(target, materialized);
+      scr_typed_ref_stream_hook_sync_source(target, materialized, src);
       /* An Error subclass's inherited slots take the copied values. */
       static const char *const slots[] = { "name", "message", "stack", "cause", "code" };
       for (size_t i = 0; i < sizeof slots / sizeof slots[0]; i++) {

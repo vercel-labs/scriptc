@@ -110,8 +110,9 @@ function programEnv(file: string): Record<string, string> {
 }
 
 /** `// @requires-icu` (differential.test.ts's twin): the program's Intl
- * forms are answered by ICU, which only the linux-x64 runtime pack carries
- * in this slice; other lanes skip instead of hitting the refusal. */
+ * forms are answered by ICU, which the linux-x64-gnu pack carries and the
+ * macOS packs reach through the host's ICU; other lanes skip instead of
+ * hitting the refusal. */
 function requiresIcu(file: string): boolean {
   return directiveHead(file).some((l) => /^\/\/ @requires-icu\s*$/.test(l));
 }

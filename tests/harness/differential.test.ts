@@ -190,10 +190,11 @@ function wantsNoDeprecation(file: string): boolean {
 }
 
 /** `// @requires-icu` in the directive head: the program's Intl forms are
- * answered by ICU, which the runtime packs build only for the Linux x64
- * target in this slice. Other lanes (the macOS-native contracts, the wasm
- * and Windows packs) skip these programs instead of failing: the compiler
- * refuses the forms there with SC3002. */
+ * answered by ICU, which the linux-x64-gnu pack builds and the macOS packs
+ * reach through the ICU macOS ships. Lanes on a host whose pack has neither
+ * (the wasm and Windows packs, and the other Linux targets) skip these
+ * programs instead of failing: the compiler refuses the forms there with
+ * SC3002. */
 function requiresIcu(file: string): boolean {
   return directiveHead(file).some((l) => /^\/\/ @requires-icu\s*$/.test(l));
 }

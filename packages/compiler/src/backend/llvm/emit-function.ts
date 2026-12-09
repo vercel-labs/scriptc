@@ -106,10 +106,7 @@ function versionedFunctions(emitter: LlEmitter): Set<string> {
  * the hot bodies itself, so a profile-guided build leaves the hint to it;
  * a small body keeps the forced inline, where the call is cheap and the
  * profile's absence of indirect-call targets would otherwise lose it. */
-export function closureInlineHint(
-  profileGuided: boolean,
-  ownNodes: number | undefined,
-): boolean {
+export function closureInlineHint(profileGuided: boolean, ownNodes: number | undefined): boolean {
   return profileGuided && (ownNodes === undefined || ownNodes >= 64);
 }
 
@@ -938,7 +935,12 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     !fn.generator &&
     emitter.alwaysInlineClosures.has(fn.name)
   ) {
-    if (closureInlineHint(emitter.targetOptions.profileGuided === true, emitter.nodeIndex.nodeCount(fn)))
+    if (
+      closureInlineHint(
+        emitter.targetOptions.profileGuided === true,
+        emitter.nodeIndex.nodeCount(fn),
+      )
+    )
       attrs = `inlinehint ${attrs}`;
     else attrs = `alwaysinline ${attrs}`;
   }

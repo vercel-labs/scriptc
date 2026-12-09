@@ -96,9 +96,7 @@ make()()
   // A small body keeps the forced inline even under a profile: the call is
   // cheap, and its indirect call sites would not be profile-attributed.
   const guided = emitLlvmModule(mod, { profileGuided: true });
-  expect(guided).toMatch(
-    /define internal \S+ @sc_\S+\(ptr %sc_env[^\n]*alwaysinline #0 \{/,
-  );
+  expect(guided).toMatch(/define internal \S+ @sc_\S+\(ptr %sc_env[^\n]*alwaysinline #0 \{/);
 });
 
 test("the profile-guided hint leaves larger bodies to the profile", () => {

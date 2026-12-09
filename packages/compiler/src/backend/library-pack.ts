@@ -57,6 +57,10 @@ export function libraryArchiveFeatures(options: LibArchiveOptions): NativeLinkFe
     // the SCR_FN_MEMBER_PROPS builds of scr_json.c and scr_dyn_invoke.c, the
     // same pair the executable lane links.
     ...(options.fnMemberProps === true ? { fnMemberProps: true } : {}),
+    // A JavaScript source that converts a primitive with Object() builds the
+    // wrapper through scr_js_wrapper_to_object; leaving the gate off drops
+    // scr_js_wrapper.c from the archive and the embedder's link fails on it.
+    ...(options.primitiveWrapper === true ? { primitiveWrapper: true } : {}),
     dc: false,
     dynAsync: false,
     events: false,

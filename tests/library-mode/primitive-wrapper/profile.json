@@ -1,0 +1,16 @@
+{
+  "profile_format": 1,
+  "name": "primitive-wrapper",
+  "entry": "lib.js",
+  "emission": "llvm",
+  "abi": {
+    "prefix": "pw_",
+    "init_symbol": "pw_init",
+    "sink_register_symbol": "pw_set_panic_sink",
+    "collect_symbol": "pw_collect",
+    "result_reset_symbol": null
+  },
+  "exports": [
+    { "export": "boxedType", "symbol": "pw_boxed_type", "params": [], "returns": "string" }
+  ]
+}

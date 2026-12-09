@@ -649,6 +649,10 @@ export interface LibArchiveOptions {
   /** See CcOptions.classTestPrototype: an instanceof on an untyped value
    * reads its prototype, and the archive carries scr_dyn_class_test.c. */
   classTestPrototype?: boolean;
+  /** See CcOptions.primitiveWrapper: the program converts a primitive with
+   * Object() in a JavaScript source, and the archive carries
+   * scr_js_wrapper.c. */
+  primitiveWrapper?: boolean;
 }
 
 export interface NativeArtifactDependency {

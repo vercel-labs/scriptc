@@ -2790,6 +2790,10 @@ function libraryNativeFeatures(mod: IrModule, backend: "llvm"): EarlyLibraryNati
   out.textDecoderLegacy = features.legacyTextDecoder;
   out.bigintBytes = features.bigintBytes;
   out.dynInvoke = features.dynInvoke;
+  // A JavaScript source's Object(primitive) selects scr_js_wrapper.c; the
+  // archive must carry the unit or the embedder's link fails on
+  // scr_js_wrapper_to_object.
+  out.primitiveWrapper = features.primitiveWrapper;
   if (features.recordSourceGet) out.recordSourceGet = true;
   if (features.arrJoinStr) out.arrJoinStr = true;
   if (features.dynBuffer) out.dynBuffer = true;
@@ -2920,6 +2924,9 @@ async function compileLibraryNative(
   if (features.classTestPrototype === true) archiveOptions.classTestPrototype = true;
   if (features.mutableBuffers === true) archiveOptions.mutableBuffers = true;
   if (features.fnMemberProps === true) archiveOptions.fnMemberProps = true;
+  // A JavaScript source's Object(primitive) names the wrapper unit; the
+  // archive must carry it or the embedder's link fails on the symbol.
+  if (features.primitiveWrapper === true) archiveOptions.primitiveWrapper = true;
   if (packTarget !== null) await compilePackedLibrary(archiveOptions, packTarget);
   else await compileExternalCLibrary(archiveOptions);
 }

@@ -16,6 +16,12 @@ export async function io(dir: string): Promise<void> {
   await rm(`${dir}/sub`, { recursive: true });
 }
 
+export async function one(dir: string): Promise<void> {
+  const path = `${dir}/one.txt`;
+  await writeFile(path, "x");
+  await rm(path);
+}
+
 export async function bigRead(dir: string): Promise<void> {
   const path = `${dir}/big.bin`;
   await writeFile(path, new Uint8Array(32 * 1024 * 1024));

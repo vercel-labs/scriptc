@@ -29,6 +29,14 @@
       "returns": "void"
     },
     {
+      "export": "one",
+      "symbol": "hio_one",
+      "params": [
+        "string"
+      ],
+      "returns": "void"
+    },
+    {
       "export": "bigRead",
       "symbol": "hio_big_read",
       "params": [

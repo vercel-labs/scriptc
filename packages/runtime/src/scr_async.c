@@ -5372,6 +5372,11 @@ static size_t scr_fs_rename_worker_count = 0;
  * instances; only the last instance to shut down joins it. */
 #define SCR_HOST_LOOP_POOL_OWNERS 1
 static _Atomic size_t scr_work_active_owners = 0;
+/* Serializes owner registration against the last owner's pool join.
+ * Guarded by scr_fs_rename_lock: a new owner waits here while the last
+ * owner is stopping the shared pool, so it cannot enqueue into a worker
+ * set that is being joined. */
+static bool scr_work_pool_owner_stopping = false;
 static void scr_work_pool_stop(void);
 #endif
 static bool scr_fs_rename_stopping = false;
@@ -5518,9 +5523,21 @@ static void scr_fs_rename_context_cleanup(void) {
   free(owner);
 #ifdef SCR_HOST_LOOP_POOL_OWNERS
   /* The shared pool lives until the last live thread instance shuts down;
-   * Thread A must never join workers under Thread B. */
-  if (atomic_fetch_sub_explicit(&scr_work_active_owners, 1, memory_order_acq_rel) == 1)
+   * Thread A must never join workers under Thread B. The decrement and the
+   * stop decision happen under the pool lock, and a new owner waits for
+   * the join to finish before registering. */
+  scr_fs_rename_lock_enter();
+  bool last_owner =
+    atomic_fetch_sub_explicit(&scr_work_active_owners, 1, memory_order_acq_rel) == 1;
+  if (last_owner) scr_work_pool_owner_stopping = true;
+  scr_fs_rename_lock_leave();
+  if (last_owner) {
     scr_work_pool_stop();
+    scr_fs_rename_lock_enter();
+    scr_work_pool_owner_stopping = false;
+    scr_fs_rename_broadcast();
+    scr_fs_rename_lock_leave();
+  }
 #endif
 }
 
@@ -5541,7 +5558,12 @@ static ScrFsRenameOwner *scr_fs_rename_context(void) {
 #endif
     scr_fs_rename_owner = owner;
 #ifdef SCR_HOST_LOOP_POOL_OWNERS
+    /* Wait out a last-owner pool join before joining the owner set, then
+     * register under the same lock the join decision uses. */
+    scr_fs_rename_lock_enter();
+    while (scr_work_pool_owner_stopping) scr_fs_rename_wait();
     atomic_fetch_add_explicit(&scr_work_active_owners, 1, memory_order_acq_rel);
+    scr_fs_rename_lock_leave();
 #endif
   }
   return scr_fs_rename_owner;

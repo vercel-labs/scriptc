@@ -264,4 +264,35 @@ describe("host-loop fs/promises thread instances (P2)", () => {
     expect(run.status).toBe(0);
     expect(run.stdout).toBe("a:0\nb:0\ndone\n");
   });
+
+  test("owner registration waits out a last-owner pool join", async () => {
+    const dir = join(fixtureRoot, "host-loop-io-threaded");
+    const outDir = mkdtempSync(join(tmpdir(), "scriptc-hio-race-"));
+    const profile = JSON.parse(readFileSync(join(dir, "profile.json"), "utf8")) as {
+      entry: string;
+    };
+    profile.entry = join(dir, profile.entry);
+    const profilePath = join(outDir, "profile.json");
+    writeFileSync(profilePath, JSON.stringify(profile, null, 2));
+    const result = await compileLibrary({ profilePath, outDir, sanitize: true });
+    if (!result.ok) {
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const bin = join(outDir, "probe-race");
+    execFileSync("clang", [
+      "-std=c11",
+      "-fsanitize=address",
+      "-g",
+      "-pthread",
+      join(dir, "probe-race.c"),
+      result.archivePath,
+      "-lm",
+      "-o",
+      bin,
+    ]);
+    const run = spawnSync(bin, [], { encoding: "utf8", timeout: 240_000 });
+    expect(run.stderr).toBe("");
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe("t0:0\nt1:0\nt2:0\nt3:0\nt4:0\nt5:0\ndone\n");
+  });
 });

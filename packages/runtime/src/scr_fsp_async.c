@@ -354,9 +354,121 @@ static int scr_fsp_write_all(const char *path, const uint8_t *data, size_t len, 
 }
 
 #if defined(_WIN32)
+/* Whether a reparse point is a link Node's lstat reports as a symlink.
+ * Mount-point tags also cover mounted volumes; only junction payloads are
+ * links, exactly as the sync lstat classifies them. */
+static bool scr_fsp_win_link_tag(HANDLE h, DWORD tag) {
+  if (tag == IO_REPARSE_TAG_SYMLINK || tag == IO_REPARSE_TAG_APPEXECLINK ||
+      tag == (DWORD)0xA000001D)
+    return true;
+  if (tag != IO_REPARSE_TAG_MOUNT_POINT) return false;
+  /* The mount-point payload: a fixed header, then the substitute path. */
+  typedef struct {
+    ULONG tag;
+    USHORT data_len;
+    USHORT reserved;
+    union {
+      struct {
+        USHORT substitute_offset;
+        USHORT substitute_len;
+        USHORT print_offset;
+        USHORT print_len;
+        WCHAR path[1];
+      } mount;
+      unsigned char bytes[1];
+    } body;
+  } ScrFspReparseData;
+  union {
+    ScrFspReparseData align;
+    unsigned char bytes[MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
+  } storage;
+  DWORD used = 0;
+  if (!DeviceIoControl(h, FSCTL_GET_REPARSE_POINT, NULL, 0, storage.bytes, sizeof storage.bytes,
+                       &used, NULL))
+    return false;
+  ScrFspReparseData *data = (ScrFspReparseData *)storage.bytes;
+  const size_t body = offsetof(ScrFspReparseData, body);
+  const size_t path_off = offsetof(ScrFspReparseData, body.mount.path);
+  if (used < body || data->data_len > used - body) return false;
+  size_t off = data->body.mount.substitute_offset;
+  size_t len = data->body.mount.substitute_len;
+  const unsigned char *path_base = (const unsigned char *)data->body.mount.path;
+  if (((off | len) & 1) != 0 || used < path_off || off > used - path_off ||
+      len > used - path_off - off)
+    return false;
+  return scr_win_stats_mount_target_is_junction((const uint16_t *)(path_base + off),
+                                                len / sizeof(uint16_t));
+}
+
+static void scr_fsp_win_filetime(int64_t ticks_in, int64_t *sec, int64_t *nsec) {
+  uint64_t ticks = (uint64_t)ticks_in;
+  const uint64_t unix_epoch = UINT64_C(116444736000000000);
+  if (ticks <= unix_epoch) {
+    *sec = 0;
+    *nsec = 0;
+    return;
+  }
+  uint64_t since = ticks - unix_epoch;
+  *sec = (int64_t)(since / 10000000u);
+  *nsec = (int64_t)((since % 10000000u) * 100u);
+}
+
 static int scr_fsp_do_stat(const char *path, bool no_follow, ScrRawStats *out) {
+  if (no_follow) {
+    WCHAR *wide = scr_fsp_win_wide(path, strlen(path));
+    if (wide == NULL) return errno == 0 ? EIO : errno;
+    DWORD attributes = GetFileAttributesW(wide);
+    if (attributes != INVALID_FILE_ATTRIBUTES &&
+        (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+      HANDLE h = CreateFileW(wide, FILE_READ_ATTRIBUTES,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                             OPEN_EXISTING,
+                             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+      if (h != INVALID_HANDLE_VALUE) {
+        FILE_ATTRIBUTE_TAG_INFO tagged;
+        if (GetFileInformationByHandleEx(h, FileAttributeTagInfo, &tagged, sizeof tagged) &&
+            scr_fsp_win_link_tag(h, tagged.ReparseTag)) {
+          BY_HANDLE_FILE_INFORMATION basic;
+          if (!GetFileInformationByHandle(h, &basic)) {
+            DWORD error = GetLastError();
+            CloseHandle(h);
+            free(wide);
+            return scr_fsp_win_errno(error);
+          }
+          FILE_BASIC_INFO times;
+          bool have_times =
+            GetFileInformationByHandleEx(h, FileBasicInfo, &times, sizeof times);
+          CloseHandle(h);
+          free(wide);
+          memset(out, 0, sizeof *out);
+          out->is_symlink = true;
+          out->fields[SCR_RAW_STATS_DEV] = basic.dwVolumeSerialNumber;
+          out->fields[SCR_RAW_STATS_MODE] =
+            0xA000u | ((basic.dwFileAttributes & FILE_ATTRIBUTE_READONLY) ? 0444u : 0666u);
+          out->fields[SCR_RAW_STATS_NLINK] = basic.nNumberOfLinks;
+          out->fields[SCR_RAW_STATS_BLKSIZE] = 4096;
+          out->fields[SCR_RAW_STATS_INO] =
+            ((uint64_t)basic.nFileIndexHigh << 32) | basic.nFileIndexLow;
+          if (have_times) {
+            scr_fsp_win_filetime(times.LastAccessTime.QuadPart, &out->sec[SCR_RAW_STATS_ATIME],
+                                 &out->nsec[SCR_RAW_STATS_ATIME]);
+            scr_fsp_win_filetime(times.LastWriteTime.QuadPart, &out->sec[SCR_RAW_STATS_MTIME],
+                                 &out->nsec[SCR_RAW_STATS_MTIME]);
+            scr_fsp_win_filetime(times.CreationTime.QuadPart, &out->sec[SCR_RAW_STATS_CTIME],
+                                 &out->nsec[SCR_RAW_STATS_CTIME]);
+            scr_fsp_win_filetime(times.CreationTime.QuadPart, &out->sec[SCR_RAW_STATS_BIRTHTIME],
+                                 &out->nsec[SCR_RAW_STATS_BIRTHTIME]);
+          }
+          return 0;
+        }
+        CloseHandle(h);
+      }
+    }
+    free(wide);
+    /* A non-link reparse point (a mounted volume) and an ordinary entry
+     * both take the CRT's following stat, as the sync lstat reopens. */
+  }
   struct _stat64 st;
-  (void)no_follow;
   if (_stat64(path, &st) != 0) return errno == 0 ? EIO : errno;
   memset(out, 0, sizeof *out);
   out->is_file = (st.st_mode & _S_IFREG) != 0;
@@ -1071,10 +1183,15 @@ static ScrPromise *scr_fsp_write_common(ScrStr *path, const uint8_t *data, size_
                                         double mode, double exclusive, bool append,
                                         const char *entry) {
   if (!scr_fs_path_ok(path, "path")) return scr_fsp_validation_failure();
+  /* Snapshot the payload before allocating the job's promise: an
+   * async_hooks init callback can transfer or detach a Uint8Array while
+   * that promise is created, and the raw pointer would then name freed
+   * storage. */
+  uint8_t *owned = malloc(len == 0 ? 1 : len);
+  if (owned == NULL) scr_trap("scriptc: out of memory\n");
+  if (len > 0) memcpy(owned, data, len);
   ScrFspJob *job = scr_fsp_job_new(SCR_FSP_WRITE_FILE, path, entry);
-  job->in_bytes = malloc(len == 0 ? 1 : len);
-  if (job->in_bytes == NULL) scr_trap("scriptc: out of memory\n");
-  if (len > 0) memcpy(job->in_bytes, data, len);
+  job->in_bytes = owned;
   job->in_len = len;
   /* Omitted calls pass 0666; an explicit mode of 0 is a real mode and must
    * not fall back to the default. Only NaN (an already-thrown option

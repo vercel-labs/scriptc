@@ -774,6 +774,49 @@ function programReadsStreamHooksDynamically(lowerer: Lowerer): boolean {
       return null;
     }
   };
+  // Reflective APIs read the same own properties as a member access. A
+  // keyed lookup observes the hook only for a hook name or a key the
+  // compiler cannot fold; the enumerating forms read every own property, so
+  // any stream-ish receiver reaches the hook. The spellings cover the
+  // `Object.prototype.hasOwnProperty.call(w, k)` shape too.
+  const KEYED_REFLECTIVE = new Set([
+    "Reflect.get",
+    "Reflect.has",
+    "Reflect.getOwnPropertyDescriptor",
+    "Object.hasOwn",
+    "Object.getOwnPropertyDescriptor",
+  ]);
+  const ENUMERATING_REFLECTIVE = new Set([
+    "Reflect.ownKeys",
+    "Object.keys",
+    "Object.values",
+    "Object.entries",
+    "Object.getOwnPropertyNames",
+  ]);
+  const keyReadsHook = (key: ts.Expression | undefined): boolean => {
+    if (key === undefined) return false;
+    try {
+      const folded = lowerer.foldedStringKeyOf(key);
+      if (folded !== null) return hookNames.has(folded);
+    } catch {
+      /* not a folded string: it may name a hook at run time */
+    }
+    return true;
+  };
+  const callReadsHooks = (call: ts.CallExpression): boolean => {
+    const callee = ts.getTextOfNode(call.expression);
+    const args = call.arguments.nodes;
+    // `Object.assign({}, w)` copies every own enumerable property of each
+    // source; the target is not the receiver that matters.
+    if (callee === "Object.assign") return args.slice(1).some((arg) => streamish(arg));
+    const receiver = args[0];
+    if (receiver === undefined || !streamish(receiver)) return false;
+    if (KEYED_REFLECTIVE.has(callee)) return keyReadsHook(args[1]);
+    if (callee.endsWith(".hasOwnProperty.call") || callee.endsWith(".propertyIsEnumerable.call"))
+      return keyReadsHook(args[1]);
+    if (ENUMERATING_REFLECTIVE.has(callee)) return true;
+    return false;
+  };
   for (const sf of lowerer.program.getImplementationSourceFiles()) {
     if (sf.isDeclarationFile) continue;
     const walk = (node: ts.Node): void => {
@@ -792,10 +835,24 @@ function programReadsStreamHooksDynamically(lowerer: Lowerer): boolean {
         // member-access node; the receiver's type is not worth resolving —
         // a binding named a hook is rare enough to count conservatively.
         const name = node.propertyName ?? node.name;
-        if (
-          (ts.isIdentifier(name) || ts.isStringLiteral(name)) &&
-          hookNames.has(name.text)
-        ) {
+        if ((ts.isIdentifier(name) || ts.isStringLiteral(name)) && hookNames.has(name.text)) {
+          needed = true;
+          return;
+        }
+      } else if (ts.isCallExpression(node)) {
+        if (callReadsHooks(node)) {
+          needed = true;
+          return;
+        }
+      } else if (ts.isForInStatement(node)) {
+        // `for (const k in w)` enumerates the own enumerable properties.
+        if (streamish(node.expression)) {
+          needed = true;
+          return;
+        }
+      } else if (ts.isSpreadAssignment(node)) {
+        // `{ ...w }` copies every own enumerable property.
+        if (streamish(node.expression)) {
           needed = true;
           return;
         }
@@ -1307,10 +1364,7 @@ function parseStreamOptions(
           name,
           lowerStreamCallback(lowerer, name, fnNode, thisType, tuple, writesValues),
         );
-        if (
-          STREAM_HOOK_OPTION_KEYS.has(name) &&
-          programReadsStreamHooksDynamically(lowerer)
-        ) {
+        if (STREAM_HOOK_OPTION_KEYS.has(name) && programReadsStreamHooksDynamically(lowerer)) {
           // The method is an own function value in Node. Lower it once more
           // as an ordinary function (its call-site receiver is `this`) for
           // the read; the machinery keeps the stream-bound callback above.

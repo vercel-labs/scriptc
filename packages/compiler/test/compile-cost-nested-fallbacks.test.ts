@@ -22,7 +22,10 @@ async function compileIr(source: string): Promise<{ json: string; diagnostics: s
         json: "",
         diagnostics: result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"),
       };
-    return { json: JSON.stringify(deserializeModule(await readFile(outPath, "utf8"))), diagnostics: "" };
+    return {
+      json: JSON.stringify(deserializeModule(await readFile(outPath, "utf8"))),
+      diagnostics: "",
+    };
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -121,14 +124,11 @@ test("a program that reads a hook by name keeps its shadow", async () => {
 
 // ── 3. RequestInit fallback ─────────────────────────────────────────────
 
-function pickMethod(request: Request): string {
-  return "GET";
-}
-
 /** `method: pickMethod(INNER), cache: undefined` — the string method field
  * lowers, then the unsupported cache field makes the fast path bail. */
 function nestedRequest(depth: number): string {
-  let expr = 'new Request("https://x/", { method: pickMethod(new Request("https://y/", {})), cache: undefined as any })';
+  let expr =
+    'new Request("https://x/", { method: pickMethod(new Request("https://y/", {})), cache: undefined as any })';
   for (let i = 0; i < depth; i++)
     expr = `new Request("https://x/", { method: pickMethod(${expr}), cache: undefined as any })`;
   return `function pickMethod(request: Request): string { return "GET"; }

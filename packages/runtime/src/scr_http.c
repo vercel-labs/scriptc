@@ -8413,6 +8413,21 @@ void scr_http_outgoing_cannot_pipe(ScrNetLs *l, void *self, ScrDynHandleTag tag)
 
 /* ── the wire: Node's exact request head ─────────────────────────────── */
 
+/* The array a stored request header holds, as a plain dyn array (+1), or
+ * NULL when the header holds one scalar value. getHeader(s) hand the program
+ * the stored value itself, and a checked conversion of it at a typed slot
+ * (`const v = req.getHeaders()[name]`) adopts that value in place as a live
+ * capsule of the typed array. The stored value is then no longer tagged as a
+ * dyn array, so every reader takes the array through its plain view instead
+ * of the tag; the view also follows writes made through the typed array. */
+static ScrDyn *scr_http_client_header_array(ScrHttpClientReq *c, size_t i) {
+  if (c->hraw[i] == NULL) return NULL;
+  ScrDyn *plain = scr_http_header_value_plain(c->hraw[i]);
+  if (plain->kind == SCR_DYN_ARR) return plain;
+  scr_dyn_release(plain);
+  return NULL;
+}
+
 /* Whether the header is actually SENT: the name is registered and it
  * carries at least one value. An empty array registers the name but emits
  * no line, so it must not count as the caller framing the body (a body sent
@@ -8426,8 +8441,11 @@ static bool scr_http_client_sends_header(ScrHttpClientReq *c, const char *name) 
       if (tolower((unsigned char)c->hnames[i]->data[j]) != tolower((unsigned char)name[j])) eq = false;
     }
     if (!eq) continue;
-    if (c->hraw[i] != NULL && c->hraw[i]->kind == SCR_DYN_ARR) return c->hraw[i]->v.arr.len > 0;
-    return true;
+    ScrDyn *arr = scr_http_client_header_array(c, i);
+    if (arr == NULL) return true;
+    bool sends = arr->v.arr.len > 0;
+    scr_dyn_release(arr);
+    return sends;
   }
   return false;
 }
@@ -8649,9 +8667,11 @@ void scr_http_client_append_header_dyn(ScrHttpClientReq *c, ScrStr *name, ScrDyn
   }
   ScrDyn *combined = scr_dyn_new_arr();
   ScrDyn *old = c->hraw[pos];
-  if (old != NULL && old->kind == SCR_DYN_ARR) {
-    for (size_t i = 0; i < old->v.arr.len; i++)
-      scr_dyn_arr_push(combined, scr_dyn_retain(old->v.arr.items[i]));
+  ScrDyn *old_arr = scr_http_client_header_array(c, pos);
+  if (old_arr != NULL) {
+    for (size_t i = 0; i < old_arr->v.arr.len; i++)
+      scr_dyn_arr_push(combined, scr_dyn_retain(old_arr->v.arr.items[i]));
+    scr_dyn_release(old_arr);
   } else if (old != NULL) {
     scr_dyn_arr_push(combined, scr_dyn_retain(old));
   } else {
@@ -8730,7 +8750,8 @@ static void scr_http_client_send_head(ScrHttpClientReq *c, long long body_len) {
     scr_http_buf_append(&b, c->path->data, c->path->len);
   scr_http_buf_str(&b, " HTTP/1.1\r\n");
   for (size_t i = 0; i < c->nheaders; i++) {
-    if (c->hraw[i] != NULL && c->hraw[i]->kind == SCR_DYN_ARR) {
+    ScrDyn *arr = scr_http_client_header_array(c, i);
+    if (arr != NULL) {
       bool cookie = c->hnames[i]->len == 6;
       for (size_t j = 0; j < 6 && cookie; j++)
         if (tolower((unsigned char)c->hnames[i]->data[j]) != "cookie"[j]) cookie = false;
@@ -8738,22 +8759,24 @@ static void scr_http_client_send_head(ScrHttpClientReq *c, long long body_len) {
         /* Node joins a Cookie array into one line with "; " */
         scr_http_buf_append(&b, c->hnames[i]->data, c->hnames[i]->len);
         scr_http_buf_str(&b, ": ");
-        for (size_t k = 0; k < c->hraw[i]->v.arr.len; k++) {
-          ScrStr *text = scr_http_header_value_text(c->hnames[i], c->hraw[i]->v.arr.items[k]);
+        for (size_t k = 0; k < arr->v.arr.len; k++) {
+          ScrStr *text = scr_http_header_value_text(c->hnames[i], arr->v.arr.items[k]);
           if (text == NULL) continue;
           if (k > 0) scr_http_buf_str(&b, "; ");
           scr_http_buf_append(&b, text->data, text->len);
           scr_str_release(text);
         }
         scr_http_buf_str(&b, "\r\n");
+        scr_dyn_release(arr);
         continue;
       }
       bool te = c->hnames[i]->len == 17;
       for (size_t j = 0; j < 17 && te; j++)
         if (tolower((unsigned char)c->hnames[i]->data[j]) != "transfer-encoding"[j]) te = false;
+      /* "chunked" may sit in any element of an array-valued header */
       bool chunked_item = false;
-      for (size_t k = 0; k < c->hraw[i]->v.arr.len; k++) {
-        ScrStr *text = scr_http_header_value_text(c->hnames[i], c->hraw[i]->v.arr.items[k]);
+      for (size_t k = 0; k < arr->v.arr.len; k++) {
+        ScrStr *text = scr_http_header_value_text(c->hnames[i], arr->v.arr.items[k]);
         if (text == NULL) continue;
         if (te && scr_http_header_has_token(text, "chunked")) chunked_item = true;
         scr_http_buf_append(&b, c->hnames[i]->data, c->hnames[i]->len);
@@ -8763,6 +8786,7 @@ static void scr_http_client_send_head(ScrHttpClientReq *c, long long body_len) {
         scr_str_release(text);
       }
       if (chunked_item) c->chunked = true;
+      scr_dyn_release(arr);
       continue;
     }
     scr_http_buf_append(&b, c->hnames[i]->data, c->hnames[i]->len);
@@ -8773,21 +8797,7 @@ static void scr_http_client_send_head(ScrHttpClientReq *c, long long body_len) {
     for (size_t j = 0; j < 17 && transfer; j++) {
       if (tolower((unsigned char)c->hnames[i]->data[j]) != "transfer-encoding"[j]) transfer = false;
     }
-    if (transfer) {
-      /* "chunked" may sit in any element of an array-valued header */
-      bool chunked = c->hraw[i] != NULL && c->hraw[i]->kind == SCR_DYN_ARR
-                         ? false
-                         : scr_http_header_has_token(c->hvalues[i], "chunked");
-      if (c->hraw[i] != NULL && c->hraw[i]->kind == SCR_DYN_ARR) {
-        for (size_t k = 0; k < c->hraw[i]->v.arr.len && !chunked; k++) {
-          ScrStr *text = scr_http_header_value_text(c->hnames[i], c->hraw[i]->v.arr.items[k]);
-          if (text == NULL) continue;
-          chunked = scr_http_header_has_token(text, "chunked");
-          scr_str_release(text);
-        }
-      }
-      if (chunked) c->chunked = true;
-    }
+    if (transfer && scr_http_header_has_token(c->hvalues[i], "chunked")) c->chunked = true;
   }
   if (!c->removed_host && !scr_http_client_has_header(c, "host")) {
     /* Host: name[:port] — the scheme's default port omitted (80 http,

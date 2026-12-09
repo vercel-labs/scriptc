@@ -651,24 +651,16 @@ function assemble(header: ParsedEnvelopeHeader, module: IrModule): IrEnvelopePar
       `the envelope declares IR version ${header.irVersion} but module.irVersion is ${module.irVersion}`,
     );
   }
-  // One literal with every member explicit. The self-hosted native
-  // compiler miscompiled both the conditional-spread form and a local
-  // object mutated after construction, dropping `module` (validation then
-  // saw null); this shape has no spread and no later assignment.
-  return {
-    ok: true,
-    envelope: {
-      format: IR_ENVELOPE_FORMAT,
-      formatVersion: IR_ENVELOPE_VERSION,
-      irVersion: header.irVersion,
-      runtimeAbi: header.runtimeAbi,
-      capabilities: header.capabilities,
-      producer: header.producer,
-      sources: header.sources,
-      extensions: header.extensions,
-      module: module,
-    } as IrInputEnvelope,
-  };
+  // Build the envelope through Object.assign. The self-hosted compiler
+  // miscompiled the nested object literal forms (the module member reached
+  // validation as null), so the parsed header is copied at run time and the
+  // three envelope-owned fields are overlaid.
+  const envelope = Object.assign({}, header, {
+    format: IR_ENVELOPE_FORMAT,
+    formatVersion: IR_ENVELOPE_VERSION,
+    module: module,
+  }) as IrInputEnvelope;
+  return { ok: true, envelope: envelope } as IrEnvelopeParseResult;
 }
 
 function parseJsonEnvelope(bytes: Buffer): IrEnvelopeParseResult {

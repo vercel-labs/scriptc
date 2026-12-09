@@ -4349,9 +4349,9 @@ export class LlDyn {
             `${ovfp} = getelementptr inbounds %${struct}, ptr %r0, i64 0, i32 ${shape.fields.length + base}`,
           );
           B.line(`${ovf} = load ptr, ptr ${ovfp} ; overflow map`);
-          if (shape.fields.length === 0) {
-            // Object.create(null)'s dictionary keeps its null prototype:
-            // ScrDyn.null_proto becomes SCR_MAP_NULL_PROTO.
+          // A null-prototype source keeps its null prototype: ScrDyn.null_proto
+          // becomes SCR_MAP_NULL_PROTO on the record's overflow map.
+          {
             const npp = B.tmp();
             const np = B.tmp();
             const flagsp = B.tmp();
@@ -5347,9 +5347,10 @@ export class LlDyn {
           B.line(
             `${d} = call ptr @scr_dyn_new_obj_with_identity(ptr %v, ptr ${rc.retain}, ptr @${sourceAccessor.name})`,
           );
-        } else if (shape.indexValue && shape.fields.length === 0) {
-          // A pure index-signature record keeps a null prototype
-          // (SCR_MAP_NULL_PROTO on its overflow map; Object.groupBy).
+        } else if (shape.indexValue) {
+          // An index-signature record keeps a null prototype
+          // (SCR_MAP_NULL_PROTO on its overflow map; Object.groupBy and a
+          // mixed declared-field + index record).
           host.declare(`declare ptr @scr_dyn_new_obj()`);
           host.declare(`declare ptr @scr_dyn_new_obj_null_proto()`);
           const ovfp = B.tmp();
@@ -5358,7 +5359,9 @@ export class LlDyn {
           const flags = B.tmp();
           const np = B.tmp();
           const alloc = B.tmp();
-          B.line(`${ovfp} = getelementptr inbounds %${struct}, ptr %v, i64 0, i32 1`);
+          B.line(
+            `${ovfp} = getelementptr inbounds %${struct}, ptr %v, i64 0, i32 ${shape.fields.length + base}`,
+          );
           B.line(`${ovf} = load ptr, ptr ${ovfp} ; overflow map`);
           B.line(
             `${flagsp} = getelementptr inbounds i8, ptr ${ovf}, i64 ${mapFlagsOffset(host.sizeType)}`,
@@ -6836,6 +6839,7 @@ export class LlDyn {
     host.declare(`declare void @scr_jb_init(ptr)`);
     host.declare(`declare ptr @scr_jb_finish(ptr)`);
     host.declare(`declare void @scr_jb_puts(ptr, ptr)`);
+    host.declare(`declare void @scr_jb_put_str(ptr, ptr)`);
     host.declare(`declare void @scr_throw_error(i32, ptr)`);
     const B = new BlockBuilder();
     const kd = this.kindOf(B, "%d");
@@ -6862,7 +6866,9 @@ export class LlDyn {
     B.condBr(hasProp, lProp, lBare);
     B.startBlock(lProp);
     this.puts(B, buf, "Cannot destructure property '");
-    B.line(`call void @scr_jb_puts(ptr ${buf}, ptr %firstProp)`);
+    // %firstProp is an interned ScrStr: its byte length bounds the key, so
+    // a quoted key holding an embedded NUL keeps every byte in the message.
+    B.line(`call void @scr_jb_put_str(ptr ${buf}, ptr %firstProp)`);
     this.puts(B, buf, "' of '");
     B.line(`call void @scr_jb_puts(ptr ${buf}, ptr %spell)`);
     this.puts(B, buf, "' as it is ");

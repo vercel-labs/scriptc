@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/closure-inline-chain.ts"
+ ],
+ "diags": []
+}

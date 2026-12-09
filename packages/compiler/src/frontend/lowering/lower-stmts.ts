@@ -1,4 +1,5 @@
 import { defaultExportSymbolOf } from "./lower-modules.js";
+import { callReturnsReceiverFreeRecord, recordBindingIsRewritten } from "./receiver-reads.js";
 import { funcTypeFromParamShapes } from "./call-signatures.js";
 import {
   cjsEsModuleStampObjectWrite,
@@ -26,7 +27,10 @@ import { recordSourceTest } from "./record-sources.js";
 import { keyedHelperName } from "./stable-names.js";
 import { OBJECT_PROTOTYPE_KEYS } from "./expressions/relational.js";
 import { jsGlobalValueByName } from "./global-values.js";
+import { lowerGlobalObjectValue } from "./lower-global-value.js";
+import { programMayWriteGlobalName } from "./global-object-writes.js";
 import { unloweredGlobalObjectMember, unloweredGlobalValue } from "./node-value-reads.js";
+import { nodeGlobalObjectReadsRuntimeMembers } from "./node-values.js";
 import { COMMONJS_MODULE_BINDINGS } from "../builtin-modules.js";
 import { lowerTupleAliasDecl } from "./typed-arguments.js";
 import {
@@ -119,6 +123,7 @@ import { isVoidLiteralCast } from "../js-void-initializers.js";
 import { lowerOptionalIndex } from "./undefined-index.js";
 import {
   PROCESS_STREAM_VALUE_MEMBERS,
+  isStdinStreamValue,
   processDataMemberValue,
   processStreamValueMember,
   programReadsExitCode,
@@ -1364,6 +1369,11 @@ const TDZ_KINDS = new Set<IrType["kind"]>([
   "f64",
   "bool",
   "dyn",
+  // A promise's box holds the promise reference (NULL until the declaration
+  // initializes it), so a callback the initializer registers that reads the
+  // binding after it settles (`const p = Promise.resolve(1).finally(() =>
+  // log(p))`) captures the TDZ box like any other refcounted value.
+  "promise",
   // The runtime HANDLE kinds — heap, refcounted, pointer-backed like
   // `object`, so the box's NULL sentinel works unchanged. The canonical
   // shape is the const's own initializer capturing the const:
@@ -5712,6 +5722,11 @@ function lowerProcessStreamObjectPattern(
   isLet: boolean,
   out: IrStmt[],
 ): void {
+  // `const { isRaw } = process.stdin`: the read side's members are stdin's.
+  const sourceNode = ts.isVariableDeclaration(pattern.parent)
+    ? pattern.parent.initializer
+    : undefined;
+  const stdin = sourceNode !== undefined && isStdinStreamValue(lowerer, sourceNode);
   for (const el of pattern.elements.nodes) {
     if (el.name === undefined) continue;
     if (el.dotDotDotToken) {
@@ -5731,7 +5746,7 @@ function lowerProcessStreamObjectPattern(
         : null;
     const loc = locOf(el);
     let value =
-      propName === null ? null : processStreamValueMember(lowerer, propName, srcRef(), loc);
+      propName === null ? null : processStreamValueMember(lowerer, propName, srcRef(), loc, stdin);
     if (value === null) {
       lowerer.unsupported(
         "SC1031",
@@ -6630,12 +6645,26 @@ function stdlibGlobalMemberDestructure(
       // The values the bare and `globalThis.X` spellings read: the
       // global's own value (jsGlobalValueByName), undefined for a name the
       // global object does not hold in Node 24, and for the rest what
-      // Node's kind of value calls for (node-value-reads.ts).
-      value =
-        jsGlobalValueByName(lowerer, canonical, locOf(el)) ??
-        (nodeUndefinedGlobalName(canonical) || COMMONJS_MODULE_BINDINGS.has(canonical)
-          ? dynUndefinedExpr(locOf(el))
-          : unloweredGlobalValue(lowerer, canonical, el, locOf(el)));
+      // Node's kind of value calls for (node-value-reads.ts). A name the
+      // program installs on the global object (`globalThis.localStorage = …`)
+      // is read from the object, as the property spelling reads it.
+      const absentByDefault =
+        nodeUndefinedGlobalName(canonical) || COMMONJS_MODULE_BINDINGS.has(canonical);
+      if (absentByDefault && programMayWriteGlobalName(lowerer, canonical, el)) {
+        alias = null;
+        value = {
+          kind: "dynKeyGet",
+          value: lowerGlobalObjectValue(lowerer, decl.initializer, locOf(el)),
+          key: { kind: "strLit", value: canonical, type: STRING, loc: locOf(el) },
+          type: DYN,
+          loc: locOf(el),
+        };
+      } else
+        value =
+          jsGlobalValueByName(lowerer, canonical, locOf(el)) ??
+          (absentByDefault
+            ? dynUndefinedExpr(locOf(el))
+            : unloweredGlobalValue(lowerer, canonical, el, locOf(el)));
     } else if (globalName === "crypto" && propName === "subtle") {
       // `const { subtle } = crypto`: the SubtleCrypto object. The binding
       // names it for the member lowerings (`subtle.digest(...)` is
@@ -6656,6 +6685,19 @@ function stdlibGlobalMemberDestructure(
       // A member no call lowering is keyed on: what Node has under the
       // name decides, as for the property spelling (node-value-reads.ts).
       value = unloweredGlobalObjectMember(lowerer, globalName, propName, el, locOf(el));
+      // A name the census does not list on an object application code can
+      // extend (`const { customProp } = crypto`) binds what the object holds
+      // at run time, exactly as the read `crypto.customProp` answers it: the
+      // initializer is a stdlib global here, so lowering it again runs
+      // nothing.
+      if (value === null && nodeGlobalObjectReadsRuntimeMembers(globalName))
+        value = {
+          kind: "dynKeyGet",
+          value: lowerer.coerceToExpected(lowerer.lowerExpr(decl.initializer), DYN),
+          key: { kind: "strLit", value: propName, type: STRING, loc: locOf(el) },
+          type: DYN,
+          loc: locOf(el),
+        };
       if (value === null)
         lowerer.unsupported(
           "SC1031",
@@ -6686,6 +6728,19 @@ function stdlibGlobalMemberDestructure(
       // = Array`, `const { keys, entries } = Object`): the binding holds
       // the value the spelled read `Array.isArray` answers, which takes its
       // argument and no receiver.
+    } else if (nodeGlobalObjectReadsRuntimeMembers(globalName)) {
+      // An unlisted member of an object application code can extend
+      // (`const { customProp } = Array`) binds what the object holds at run
+      // time, exactly as the read `Array.customProp` answers it: the
+      // initializer is a stdlib global here, so lowering it again runs
+      // nothing.
+      value = {
+        kind: "dynKeyGet",
+        value: lowerer.coerceToExpected(lowerer.lowerExpr(decl.initializer), DYN),
+        key: { kind: "strLit", value: propName, type: STRING, loc: locOf(el) },
+        type: DYN,
+        loc: locOf(el),
+      };
     } else {
       lowerer.unsupported(
         "SC1031",
@@ -8668,6 +8723,27 @@ export function lowerVarDecl(
       lowerer.runtimeOptionalGlobals.add(g);
     }
     const init = lowerer.coerceInto(decl.initializer, raw, g.type);
+    // A module binding of a closure that never reads `this` is receiver-free
+    // wherever it is read, and a module record literal remembers which of its
+    // function fields are: adapters of those values call without a dynamic
+    // receiver and stay static under --strict.
+    if (init.kind === "closure" && lowerer.callReceiverFreeValue(init)) {
+      lowerer.receiverFreeGlobalBindings.add(g.id);
+    } else if (init.kind === "recordLit" && !recordBindingIsRewritten(lowerer, decl)) {
+      const receiverFree: string[] = [];
+      for (const field of init.fields)
+        if (lowerer.callReceiverFreeValue(field.value)) receiverFree.push(field.name);
+      if (receiverFree.length > 0)
+        lowerer.receiverFreeGlobalRecordFields.set(g.id, JSON.stringify(receiverFree.sort()));
+    } else if (
+      init.type.kind === "record" &&
+      decl.initializer !== undefined &&
+      ts.isCallExpression(decl.initializer)
+    ) {
+      const fields = callReturnsReceiverFreeRecord(lowerer, decl.initializer);
+      if (fields !== null)
+        lowerer.receiverFreeGlobalRecordFields.set(g.id, JSON.stringify([...fields].sort()));
+    }
     refuseAssertionViewWrite(lowerer, decl);
     return {
       kind: "assign",
@@ -9570,6 +9646,35 @@ export function lowerVarDecl(
   init = lowerer.coerceInto(decl.initializer, init, settledType);
   refuseAssertionViewWrite(lowerer, decl);
   const local = lowerer.declareLocal(decl.name, decl.name.text, settledType, isLet);
+  // A `const` bound to a closure that never reads `this` is receiver-free
+  // wherever the binding is read (as a nested function declaration already
+  // records); adapters may call it without a dynamic receiver.
+  if (!isLet && init.kind === "closure" && lowerer.callReceiverFreeValue(init)) {
+    lowerer.ctx.localClosureFunctions.set(local.id, init.fnName);
+  }
+  // A `const` holding an object literal remembers which of its function
+  // fields never read `this`, so a later record width copy of this value can
+  // adapt them without a dynamic call receiver (see recordWidthHelper).
+  if (!isLet && init.kind === "recordLit" && !recordBindingIsRewritten(lowerer, decl)) {
+    let receiverFree: Set<string> | undefined;
+    for (const field of init.fields) {
+      if (!lowerer.callReceiverFreeValue(field.value)) continue;
+      if (receiverFree === undefined) receiverFree = new Set<string>();
+      receiverFree.add(field.name);
+    }
+    if (receiverFree !== undefined) lowerer.ctx.localReceiverFreeFields.set(local.id, receiverFree);
+  }
+  // A call whose declared function returns the same receiver-free record
+  // literal answers those fields too (`const app = runApp(...)`).
+  if (
+    !isLet &&
+    init.type.kind === "record" &&
+    decl.initializer !== undefined &&
+    ts.isCallExpression(decl.initializer)
+  ) {
+    const fields = callReturnsReceiverFreeRecord(lowerer, decl.initializer);
+    if (fields !== null) lowerer.ctx.localReceiverFreeFields.set(local.id, fields);
+  }
   if (runtimeStringArithmetic && init.type.kind === "union") {
     lowerer.runtimeOptionalArithmeticLocals.add(lowerer.runtimeOptionalRootOf(local));
   }
@@ -11102,8 +11207,70 @@ function lowerDeleteStatement(lowerer: Lowerer, expr: ts.DeleteExpression): IrSt
       };
       // The class-view copy the define wrote (a compiler-emitted
       // subclass's, not a plain capsule's) is removed by the runtime along
-      // with the hook state, so reads fall back to the prototype hook.
-      return { kind: "exprStmt", expr: hookDelete, loc };
+      // with the hook state. A class property bag the program's
+      // defineProperty wrote into is the table class reads consult, so
+      // delete the entry there as well; otherwise the read still answers
+      // the deleted getter's value.
+      {
+        const stable = isSafeToRepeat(obj)
+          ? null
+          : lowerer.declareHiddenLocal("%hookOwner", obj.type);
+        const receiver = stable === null ? obj : varRef(stable.id, obj.type, loc);
+        const body: IrStmt[] = [];
+        if (stable !== null) body.push({ kind: "varDecl", localId: stable.id, init: obj, loc });
+        body.push({
+          kind: "exprStmt",
+          expr: { ...hookDelete, args: [receiver, strLit(hookKey, loc)] },
+          loc,
+        });
+        // A stream subclass without dynamic properties has no class
+        // property table: the read-only helper answers undefined, and
+        // deleting from that would throw where Node's delete of an absent
+        // own property answers true. Guard the table read.
+        const bag = lowerer.declareHiddenLocal("%hookBag", DYN);
+        body.push({
+          kind: "varDecl",
+          localId: bag.id,
+          init: {
+            kind: "call",
+            callee: classPropertiesHelper(lowerer, loc, true).name,
+            args: [lowerer.coerceToExpected(receiver, DYN)],
+            type: DYN,
+            loc,
+          },
+          loc,
+        });
+        body.push({
+          kind: "if",
+          cond: {
+            kind: "dynTest",
+            test: "undefined",
+            value: varRef(bag.id, DYN, loc),
+            type: BOOL,
+            loc,
+          },
+          then: [],
+          else_: [
+            {
+              kind: "exprStmt",
+              expr: {
+                kind: "libCall",
+                fn: "dyn.keyDelete",
+                args: [
+                  varRef(bag.id, DYN, loc),
+                  strLit(hookKey, loc),
+                  { kind: "boolLit", value: isStrictCode(expr), type: BOOL, loc },
+                ],
+                type: VOID,
+                loc,
+              },
+              loc,
+            },
+          ],
+          loc,
+        });
+        return { kind: "block", body, loc };
+      }
     }
   }
   if (isJsSourceFile(ts.getSourceFileOfNode(expr)) && obj.type.kind === "object") {
@@ -14236,26 +14403,34 @@ function firstAssignReadsWithDefault(target: ts.ObjectLiteralExpression): boolea
   );
 }
 
+/** Parentheses and the type-only wrappers are not part of the emitted
+ * JavaScript expression V8 prints. */
+function withoutTypeWrappers(e: ts.Expression): ts.Expression {
+  let x = e;
+  while (
+    ts.isParenthesizedExpression(x) ||
+    ts.isAsExpression(x) ||
+    ts.isSatisfiesExpression(x) ||
+    ts.isTypeAssertion(x) ||
+    ts.isNonNullExpression(x)
+  ) {
+    x = x.expression;
+  }
+  return x;
+}
+
 /** V8's spelling of a destructuring RHS in its TypeError message
  * ("Cannot destructure 'a' as it is undefined.") — plain identifiers
  * spell their name (parens unwrap), `this`, property chains and
  * identifier or numeric element reads spell their source, awaited and
  * yielded values spell "(intermediate value)", and calls append an
- * ellipsis to a supported callee spelling. Other CallPrinter forms keep
- * a fence. */
+ * ellipsis to a supported callee spelling, with a function or arrow
+ * literal callee reading as "(intermediate value)". Other CallPrinter
+ * forms keep a fence. */
 function destrSpellingOf(rhs: ts.Expression): string | null {
-  let e = rhs;
   // Parentheses and the type-only wrappers are not part of the emitted
   // JavaScript expression V8 prints.
-  while (
-    ts.isParenthesizedExpression(e) ||
-    ts.isAsExpression(e) ||
-    ts.isSatisfiesExpression(e) ||
-    ts.isTypeAssertion(e) ||
-    ts.isNonNullExpression(e)
-  ) {
-    e = e.expression;
-  }
+  const e = withoutTypeWrappers(rhs);
   if (ts.isIdentifier(e)) return e.text;
   if (e.kind === ts.SyntaxKind.ThisKeyword) return "this";
   // V8 prints an awaited or yielded operand as "(intermediate value)".
@@ -14267,7 +14442,8 @@ function destrSpellingOf(rhs: ts.Expression): string | null {
   // `table[key]` and `list[0]`; V8 prints a numeric key in its canonical
   // number form (`o[1.50]` reads "o[1.5]"), and a string key as a property
   // name with its text decoded (`o["a.b"]` and `o[\`a.b\`]` read "o.a.b").
-  // The message is a C string, so a key holding NUL keeps the refusal.
+  // The message builder takes the source spelling as a C string, so a key
+  // holding NUL keeps the refusal.
   if (ts.isElementAccessExpression(e) && !e.questionDotToken) {
     const base = destrSpellingOf(e.expression);
     const key = e.argumentExpression;
@@ -14282,10 +14458,23 @@ function destrSpellingOf(rhs: ts.Expression): string | null {
     return null;
   }
   if (ts.isCallExpression(e) && !e.questionDotToken) {
+    // A call whose callee is a function or arrow literal reads as V8's
+    // placeholder for an expression with no source spelling of its own
+    // ("(intermediate value)(...)"), which is what an inline IIFE
+    // destructuring source gets in Node.
     const callee = destrSpellingOf(e.expression);
-    return callee === null ? null : `${callee}(...)`;
+    if (callee !== null) return `${callee}(...)`;
+    return intermediateValueCallee(e.expression) ? "(intermediate value)(...)" : null;
   }
   return null;
+}
+
+/** True for a callee V8's CallPrinter renders as the intermediate-value
+ * placeholder instead of reading source text: a function or arrow
+ * literal. */
+function intermediateValueCallee(e: ts.Expression): boolean {
+  const callee = withoutTypeWrappers(e);
+  return ts.isFunctionExpression(callee) || ts.isArrowFunction(callee);
 }
 
 /** True when an expression is a `null` literal once parentheses and the
@@ -14293,17 +14482,7 @@ function destrSpellingOf(rhs: ts.Expression): string | null {
  * TypeErrors name without a spelling ("Cannot destructure property 'a'
  * of 'null' as it is null."). */
 function isNullLiteralSource(e: ts.Expression): boolean {
-  let x = e;
-  while (
-    ts.isParenthesizedExpression(x) ||
-    ts.isAsExpression(x) ||
-    ts.isSatisfiesExpression(x) ||
-    ts.isTypeAssertion(x) ||
-    ts.isNonNullExpression(x)
-  ) {
-    x = x.expression;
-  }
-  return x.kind === ts.SyntaxKind.NullKeyword;
+  return withoutTypeWrappers(e).kind === ts.SyntaxKind.NullKeyword;
 }
 
 /** Destructuring ASSIGNMENT (existing bindings — the declaration twin is
@@ -14472,14 +14651,18 @@ function destructuringAssignInto(
           "destructuring assignment from a checked-dynamic source whose expression spelling is unsupported (use a variable, ordinary property chain, or ordinary call)",
         );
       }
+      // The first property V8 names in the message follows the assignment
+      // path's key rule, spelled the same way the declaration path spells
+      // it: an identifier, string or numeric first key (canonical
+      // ToPropertyKey form) names itself, while a computed first key, a
+      // rest element or an empty pattern takes the bare source-only form.
       let firstProp: string | undefined;
       const p0 = target.properties.nodes[0];
       if (p0 !== undefined) {
-        if (ts.isShorthandPropertyAssignment(p0)) firstProp = (p0.name as ts.Identifier).text;
-        else if (ts.isPropertyAssignment(p0)) {
-          const n = p0.name;
-          if (ts.isIdentifier(n)) firstProp = n.text;
-          // computed first keys take V8's bare (source-only) message form
+        if (ts.isShorthandPropertyAssignment(p0)) {
+          firstProp = patternKeyNameOf(lowerer, p0.name) ?? undefined;
+        } else if (ts.isPropertyAssignment(p0) && !ts.isComputedPropertyName(p0.name)) {
+          firstProp = patternKeyNameOf(lowerer, p0.name) ?? undefined;
         }
       }
       out.push({

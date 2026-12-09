@@ -85,6 +85,7 @@ import {
 } from "../backend/native-profile.js";
 import { splitLlvmLibraryProgram } from "../backend/llvm/split.js";
 import {
+  deferredFrontendCacheWrite,
   nativeFrontendExclusions,
   prepareNativeExecutable,
   prepareNativeLibrary,
@@ -1093,6 +1094,7 @@ export class NativeCompiler {
     const toolchain = this.toolchain;
     let sourceTexts = new Map<string, string>();
     let stage: string | null = null;
+    let finishCacheWrite: (() => void) | null = null;
     try {
       const loaded = loadLibraryProfile(resolve(options.profilePath));
       if (!loaded.ok) return { ok: false, diagnostics: loaded.diagnostics, sourceTexts };
@@ -1108,7 +1110,7 @@ export class NativeCompiler {
         options.outPath ?? join(options.outDir, `${stem}${wasm ? ".wasm" : ".lib.a"}`),
       );
       const llvmPath = join(options.outDir, `${stem}.lib.ll`);
-      const prepared = prepareNativeLibrary(
+      const preparation = prepareNativeLibrary(
         profile,
         options,
         archivePath,
@@ -1117,7 +1119,8 @@ export class NativeCompiler {
         this.cache,
         timing,
       );
-      if (!prepared.ok) return prepared;
+      if (!preparation.ok) return preparation;
+      const prepared = preparation.input;
       sourceTexts = new Map(prepared.sources);
       if (archivePath === profile.entry)
         throw new Error("output path must differ from the entry source");
@@ -1149,6 +1152,9 @@ export class NativeCompiler {
           )
         : stageNativeRuntimeSelection(pack, join(stage, "runtime"), this.runtimePackStore());
       timing("runtime-stage");
+      // The frontend cache entry writes in a forked process while the
+      // objects compile; the wait for it happens before the build returns.
+      finishCacheWrite = deferredFrontendCacheWrite(preparation.publish);
       const stagedArchive = join(stage, wasm ? "output.wasm" : "output.a");
       const localizeSymbols = libraryLocalizeSymbols(profile);
       const program = join(stage, "program" + toolchain.target.outputSuffixes.obj);
@@ -1191,7 +1197,15 @@ export class NativeCompiler {
         });
       }
       timing("native-archive");
-      writeTextPartsSync(llvmPath, llvm);
+      // The helper's staged IR is the text beside the archive: move it
+      // rather than write the same text a second time. A build whose paths
+      // are on different filesystems writes it as before.
+      rmSync(llvmPath, { force: true });
+      try {
+        renameSync(llvmInput, llvmPath);
+      } catch {
+        writeTextPartsSync(llvmPath, llvm);
+      }
       let irPath: string | undefined;
       if (options.emitIr) {
         irPath = join(options.outDir, `${stem}.lib.ir.json`);
@@ -1246,6 +1260,7 @@ export class NativeCompiler {
         };
       return failure(error, options.profilePath, sourceTexts);
     } finally {
+      if (finishCacheWrite !== null) finishCacheWrite();
       if (stage !== null) removeStagingDir(stage);
       this.cache?.prune();
       timing("complete");

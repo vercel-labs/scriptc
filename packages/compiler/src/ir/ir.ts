@@ -3845,7 +3845,10 @@ export type IrExpr =
    * adopts its settlement through a then job: one microtask turn before
    * the await proper. Any enclosing finally runs first, and a rejection
    * leaves the function without reaching its catch handlers. */
-  | { kind: "awaitExpr"; value: IrExpr; type: IrType; adopt?: true; loc: SrcLoc }
+  /** `unobserved` marks an internal await (the module-namespace mapper):
+   * it extracts the settlement without marking the promise handled, so the
+   * program still sees an unhandled rejection it never awaited. */
+  | { kind: "awaitExpr"; value: IrExpr; type: IrType; adopt?: true; unobserved?: true; loc: SrcLoc }
   /** Await of a promise-or-absent union (`Promise<T> | undefined`, the
    * mapped `Promise<T> | void`): `value` is a union whose arm `promiseTag`
    * is a promise and whose other arms are all units. The promise arm awaits
@@ -4269,8 +4272,10 @@ export type IrExpr =
    * a nullish value — the property form "Cannot destructure property
    * 'FIRSTPROP' of 'SPELLING' …" when `firstProp` is set (V8 names the
    * pattern's first property) — and yields the value unchanged otherwise.
-   * `spelling` is the RHS's compile-time source spelling. Value and type
-   * are dyn; the helper throws a catchable error. */
+   * `spelling` is the RHS's compile-time source spelling. `firstProp` is
+   * message text, so a quoted key's embedded NUL bytes belong to it and
+   * the backend passes it length-prefixed, never as a C string. Value and
+   * type are dyn; the helper throws a catchable error. */
   | {
       kind: "dynDestrCheck";
       value: IrExpr;
@@ -4540,7 +4545,9 @@ export type IrExpr =
         | "console.error"
         /* console.trace: the stderr line "Trace[: args]" and then the
          * captured frames, through the same ScrLogArg protocol as
-         * console.error. Never throws; a write failure is discarded. */
+         * console.error. Formatting the frames refuses a program's own
+         * Error.prepareStackTrace by name (the named Error SC2020 leaves
+         * pending); a write failure is discarded. */
         | "console.trace"
         | "promise.race"
         | "promise.all"

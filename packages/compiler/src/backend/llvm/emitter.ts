@@ -266,6 +266,7 @@ import { LlvmDebugInfo } from "./debug-info.js";
 import { StackCallbacks } from "./stack-callbacks.js";
 import { findAppendedArrayLiterals, reservedArrayLength } from "./appended-array-literals.js";
 import { AmbientReceiverReaders, findConstantCallbacks } from "./constant-callbacks.js";
+import { findAlwaysInlineClosures } from "./inline-budget.js";
 import {
   findLentRecordFields,
   findLentStringParameters,
@@ -1925,6 +1926,9 @@ export class LlEmitter {
   frameEscapes: FrameEscapes | null = null;
   readonly constantCallbacks: Map<string, Map<string, string>>;
   currentConstantCallbacks: ReadonlyMap<string, string> = new Map();
+  /** Lifted closures whose body stays under the transitive inline budget
+   * (inline-budget.ts): only these get the alwaysinline hint. */
+  readonly alwaysInlineClosures: ReadonlySet<string>;
   /** The current function's running maximum and minimum updates, whose
    * branches are weighted as rarely taken (running-extrema.ts). */
   runningExtrema: ReadonlySet<IrStmt> = new Set();
@@ -3044,6 +3048,11 @@ export class LlEmitter {
       };
     }
     this.constantCallbacks = findConstantCallbacks(mod, this.callLifetimes, this.nodeIndex);
+    this.alwaysInlineClosures = findAlwaysInlineClosures(
+      mod,
+      this.nodeIndex,
+      this.constantCallbacks,
+    );
     this.stackCallbacks = new StackCallbacks(this.fnByName);
     this.receiverReaders = new AmbientReceiverReaders(this.fnByName, this.nodeIndex);
     this.stackCaptures = new StackCaptures(this.fnByName, this.callLifetimes, this.stackCallbacks);
@@ -7647,10 +7656,12 @@ export class LlEmitter {
   /** The runtime entry extracting an await's result of `kind`. A native
    * coroutine has already suspended until the promise settled, so its
    * extraction takes no further turn. */
-  awaitResultFn(kind: "void" | "f64" | "bool" | "str" | "ref"): string {
-    return !this.wasi && this.currentCoro?.awaits === true
-      ? `scr_coro_await_${kind}`
-      : `scr_await_${kind}`;
+  awaitResultFn(kind: "void" | "f64" | "bool" | "str" | "ref", unobserved = false): string {
+    const base =
+      !this.wasi && this.currentCoro?.awaits === true
+        ? `scr_coro_await_${kind}`
+        : `scr_await_${kind}`;
+    return unobserved ? `${base}_unobserved` : base;
   }
 
   /** A native generator's OUT slot (scr_async.c's ScrGen.out, mirrored by

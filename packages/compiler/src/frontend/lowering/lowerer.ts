@@ -550,6 +550,7 @@ import {
   UnionRegistry,
   withNullArm as withNullArmCanonical,
   withUndefinedArm as withUndefinedArmCanonical,
+  widenPublicParamRecord,
 } from "../type-mapper.js";
 import {
   type CompoundOp,
@@ -3817,6 +3818,24 @@ export class Lowerer {
   /** Per-symbol result of the never-reassigned file scan
    * (bindingNeverReassigned — object-literal generic-method receivers). */
   readonly neverReassignedCache = new Map<ts.Symbol, boolean>();
+  /** Per-symbol answer of the literal-value proof (literalValueAt in
+   * expressions/binary.ts) at the top level, kept for the whole pass: a const
+   * chain is walked once however many logical pairs read it. A generic
+   * instance's answers are kept per binding context instead
+   * (currentLiteralValueMemo). */
+  readonly literalValueMemo = new Map<ts.Symbol, boolean>();
+  /** The literal-value proof's per-symbol answers per generic binding
+   * context (currentLiteralValueMemo): the proof reads the active
+   * type-parameter bindings through the initializer's mapped type, so a
+   * const inside a generic body is proved again in each instantiation of it
+   * and no two instantiations share an answer. */
+  private readonly scopedLiteralValueMemos = new Map<
+    object,
+    Map<object, Map<ts.Symbol, boolean>>
+  >();
+  /** Per file, the bindings something writes or whose members something
+   * writes (recordBindingIsRewritten in receiver-reads.ts). */
+  readonly rewrittenBindingSymbolsByFile = new Map<ts.SourceFile, Set<ts.Symbol>>();
   /** Typed-array element reads whose every consumer treats undefined like
    * NaN, which lower to plain doubles (see nan-coded-reads.ts). Settled by
    * analyzeRuntimeOptionalArrayReads before any body lowers. */
@@ -3844,6 +3863,12 @@ export class Lowerer {
   /** Syntactic writes indexed once per JS scope. Symbol and RHS type
    * checks remain contextual to each binding probe. */
   readonly jsBindingWritesByOwner = new Map<ts.Node, Map<string, ts.BinaryExpression[]>>();
+  /** The `for (x of <source>)` head sources each owner writes into a name,
+   * built by the same single walk as jsBindingWritesByOwner. */
+  readonly jsForOfHeadSourcesByOwner = new Map<
+    ts.Node,
+    Map<string, { target: ts.Identifier; source: ts.Expression }[]>
+  >();
   /** JavaScript function declarations their own module reassigns
    * (rebindable-functions.ts). */
   readonly rebindableFunctions = new Set<ts.FunctionDeclaration>();
@@ -4265,6 +4290,11 @@ export class Lowerer {
   readonly symbolFieldIdentities = new Map<string, (ts.Symbol | string)[]>();
   readonly httpClientFnBindings = new Map<ts.Symbol, HttpClientFnBinding>();
   streamPropMutatedSyms: Set<ts.Symbol> | null = null;
+  /** Whether some source can read one of the five underscore stream hooks
+   * dynamically (a scan of the program's modules, computed when first
+   * needed). Only then are the inline option callbacks lowered a second
+   * time as their readable shadows. */
+  streamHookShadowsNeeded: boolean | null = null;
   /** Whether some source reads process.exitCode (processReadsExitCode). */
   readsExitCode: boolean | null = null;
   /** Whether some source replaces a process output stream's write method
@@ -5670,6 +5700,15 @@ export class Lowerer {
    * signature adapter may call such a value without a receiver, which keeps
    * the adapter static. */
   readonly callReceiverFreeFunctions = new Set<string>();
+  /** Module bindings, by global id, that hold a receiver-free function
+   * value (`localClosureFunctions` for function-scope bindings). Recorded
+   * from the declaration's AST in collectGlobals, so a use lowered before
+   * the declaration still knows it. */
+  readonly receiverFreeGlobalBindings = new Set<string>();
+  /** Which function fields of a module record binding hold receiver-free
+   * values (the global counterpart of `localReceiverFreeFields`), as a JSON
+   * array of field names so the unit journal can carry it. */
+  readonly receiverFreeGlobalRecordFields = new Map<string, string>();
   /** The method value adapters built for an island's method table with the
    * exact-return variant (`%method.value:…exact`). Their name carries a
    * `.exact` suffix, which a method the source names `exact` also produces
@@ -5751,6 +5790,11 @@ export class Lowerer {
    * program replaced. Owned by the lowerer, not a weak collection keyed by
    * it: the self-compiled compiler must not hand the class over as a key. */
   builtinWrittenMemberKeys: ReadonlySet<string> | null = null;
+  /** The built-in prototypes the program's sources write a member of under a
+   * computed key, by owner (builtinUnknownKeyPrototypeWrites): a pure
+   * function of the modules, computed once and read again when a unit
+   * replays. */
+  builtinUnknownKeyPrototypeWrites: ReadonlyMap<string, readonly ts.Node[]> | null = null;
   /** The module whose ES-module link first copied each changing data export. */
   readonly cjsLinkedDataModules = new Map<ts.Symbol, ts.SourceFile>();
   /** Interned `%iter.drain.<n>` helpers (classIteratorDrainCall): one per
@@ -5950,7 +5994,7 @@ export class Lowerer {
    * any class layout; base and derived instances share its storage ABI. */
   readonly inheritedJsFieldWrites = new Map<
     ts.ClassDeclaration | ts.ClassExpression,
-    Map<string, ts.Expression[]>
+    Map<string, (ts.Expression | null)[]>
   >();
   /** Largest fixed argument list below a JS method, discovered before any
    * base vtable signature is collected. Unused checked slots carry undefined. */
@@ -6418,6 +6462,35 @@ export class Lowerer {
     return memo;
   }
 
+  /** The literal-value proof's memo for the current binding context
+   * (scopedLiteralValueMemos). The proof answers whether a declaration holds
+   * a value fixed at compile time, and one of its questions — whether an
+   * initializer produces a reference value — maps the initializer's checker
+   * type through the active type-parameter bindings
+   * (producesReferenceValue). The same declaration inside a generic body is
+   * therefore a reference value in one instantiation of that body and not in
+   * another, so each binding context keeps its own entries: an answer proved
+   * while one instance lowers is never handed to the next. Outside a generic
+   * instance no binding can change an answer, and the pass-wide
+   * literalValueMemo serves the top level. */
+  currentLiteralValueMemo(): Map<ts.Symbol, boolean> {
+    if (this.typeParamBindings === null && this.typeParamTsBindings === null)
+      return this.literalValueMemo;
+    const outer: object = this.typeParamBindings ?? NO_BINDINGS;
+    const inner: object = this.typeParamTsBindings ?? NO_BINDINGS;
+    let byTs = this.scopedLiteralValueMemos.get(outer);
+    if (byTs === undefined) {
+      byTs = new Map();
+      this.scopedLiteralValueMemos.set(outer, byTs);
+    }
+    let memo = byTs.get(inner);
+    if (memo === undefined) {
+      memo = new Map();
+      byTs.set(inner, memo);
+    }
+    return memo;
+  }
+
   readonly stats: LowerStats = {
     statementsTotal: 0,
     statementsFailed: 0,
@@ -6647,6 +6720,15 @@ export class Lowerer {
     const top = this.fnStack[this.fnStack.length - 1];
     if (!top) throw new InternalCompilerError("lowerer bug: no active function context");
     return top;
+  }
+
+  /** The enclosing function context, or undefined when lowering runs
+   * outside any function body: planning a conversion for a unit test, or
+   * building an interned helper's IR body, which reads no source-scope
+   * state. A question that answers the same way without a context (a value
+   * no recorded binding proves receiver-free) asks this instead of `ctx`. */
+  get activeCtx(): FnCtx | undefined {
+    return this.fnStack[this.fnStack.length - 1];
   }
 
   get scopes(): Map<ts.Symbol, IrLocal>[] {
@@ -6888,6 +6970,8 @@ export class Lowerer {
       setTable("classMethodValueHelpers", this.classMethodValueHelpers),
       setTable("receiverReadingMethodValues", this.receiverReadingMethodValues),
       setTable("callReceiverFreeFunctions", this.callReceiverFreeFunctions),
+      setTable("receiverFreeGlobalBindings", this.receiverFreeGlobalBindings),
+      mapTable("receiverFreeGlobalRecordFields", this.receiverFreeGlobalRecordFields),
       setTable("exactReturnMethodValues", this.exactReturnMethodValues),
       setTable("freshClosureAdapters", this.freshClosureAdapters),
       setTable("islandResultLambdas", this.islandResultLambdas),
@@ -6958,7 +7042,9 @@ export class Lowerer {
       checkedTable("bindingIdentifiers", () => this.bindingIdentifiers.size),
       checkedTable("ownToStringTargets", () => this.ownToStringTargets.size),
       checkedTable("neverReassignedCache", () => this.neverReassignedCache.size),
+      checkedTable("rewrittenBindingSymbolsByFile", () => this.rewrittenBindingSymbolsByFile.size),
       checkedTable("jsBindingWritesByOwner", () => this.jsBindingWritesByOwner.size),
+      checkedTable("jsForOfHeadSourcesByOwner", () => this.jsForOfHeadSourcesByOwner.size),
       checkedTable("rebindableFunctions", () => this.rebindableFunctions.size),
       checkedTable("rebindableRequireDecls", () => this.rebindableRequireDecls.size),
       checkedTable("trapBindings", () => this.trapBindings.size),
@@ -7268,6 +7354,10 @@ export class Lowerer {
     // beside the program, recomputed when asked and never part of a unit's
     // emission.
     "islandTlaMemo",
+    // The prototype-data helpers being built during one lowering pass: a
+    // re-entrancy guard emptied when the helper is registered, so it is
+    // never part of a unit's emission.
+    "prototypeDataInFlight",
     // settings
     // The sharded build's inputs: the shard count, the units a producer
     // lowers itself, whether it writes records, the unit-order report and
@@ -7342,6 +7432,13 @@ export class Lowerer {
     // The folded static-string memo: a per-lowering cache of fold results,
     // recomputed when asked; a replay folds what its units need again.
     "staticStringMemos",
+    // The literal-value proof's per-symbol answers (literalValueAt in
+    // expressions/binary.ts): a pure answer about a declaration's initializer,
+    // shared by every pair of the pass, kept per binding context for a
+    // generic instance (currentLiteralValueMemo), and recomputed when a
+    // replay asks again.
+    "literalValueMemo",
+    "scopedLiteralValueMemos",
     "mentionsProcessVersions",
     "createsWrappers",
     "memberReceivers",
@@ -7352,6 +7449,10 @@ export class Lowerer {
     // a pure function of the modules, computed once and read again when a unit
     // replays.
     "builtinWrittenMemberKeys",
+    // The built-in prototypes the program's sources write a member of under
+    // a computed key (builtinUnknownKeyPrototypeWrites): a pure function of
+    // the modules, read again when a unit replays.
+    "builtinUnknownKeyPrototypeWrites",
     // The census of the program's writes on the global object, a pure
     // function of its modules, read again when a unit replays.
     "globalObjectWrites",
@@ -7370,6 +7471,7 @@ export class Lowerer {
     "thenablesMayBeDefined",
     "unixListenReachable",
     "streamPropMutatedSyms",
+    "streamHookShadowsNeeded",
     "readsExitCode",
     "patchesStdio",
     "builtinAliasNames",
@@ -7582,6 +7684,10 @@ export class Lowerer {
     "runtimeOptionalArithmeticLocals",
     "runtimeOptionalRoots",
     "coercions.planning",
+    // Completed widthLiftPlan answers of the conversion query in progress:
+    // cleared at each top-level query, so a pass that asks again recomputes
+    // them, the same lifetime as the in-progress set beside it.
+    "coercions.widthPlans",
     "coercions.copyRetags",
     // The function-view pass's served-caller state: computed after every
     // unit has lowered (the store's adapter is journaled by then), so a
@@ -8534,6 +8640,7 @@ export class Lowerer {
   ) {
     // The mode's options, sorted by name; the values derived from them follow.
     this.alreadyFlushed = mode.alreadyFlushed ?? new Set();
+    this.prototypeDataInFlight = new Set();
     // Lenient forms are IR types of the other pass's shape tables: only the
     // whole-slot dynamic carries over as is.
     if (mode.degradedTypes)
@@ -8647,6 +8754,7 @@ export class Lowerer {
         this.genericClassInstanceType(decl, ref, mapArgument),
       runtimeClassValue: (type) => runtimeClassValueOfType(this, type),
       classTwinDeclaration: (decl) => this.declarationTwinClassDeclarationOf(decl),
+      enumTwinDeclaration: (decl) => this.enumTwinOwnedByModuleExport(decl),
       widenedParameter: (symbol) => this.runtimeOptionalBindingTypes.get(symbol)?.kind === "dyn",
       widenedResult: (decl) =>
         decl !== undefined && this.jsWidenedReturnDecls.has(decl as ts.SignatureDeclaration),
@@ -8809,6 +8917,11 @@ export class Lowerer {
     if (this.moduleOrder.length === 0) this.fileTag.set(entry, "");
     const jsDynamic = this.facts.jsDynamicDeclarations();
     if (jsDynamic.size > 0) this.typeCtx.jsDynamicDeclaration = (decl) => jsDynamic.has(decl);
+    // A JavaScript module's companion declaration is the contract its callers
+    // are typed by (js-public-params.ts): a record parameter field the
+    // declaration does not guarantee carries the undefined arm in the
+    // module's compiled signatures.
+    this.typeCtx.jsPublicParamShapes = (decl) => this.facts.jsPublicParamShapes(decl);
     this.registerBuiltinErrorClasses();
     registerBuiltinEmitterClass(this);
     registerBuiltinStreamClasses(this);
@@ -9154,6 +9267,11 @@ export class Lowerer {
    * pass creates a bag for one, it must record field presence for the whole
    * family (ClassDynamicDispatch). */
   readonly ownFieldBagFamilies = new Set<ClassInfo>();
+
+  /** Prototype-data helpers being built, by helper name. A class's base
+   * recursion reflects the class's descendants back to it, so the body can
+   * ask for the same helper before it is pushed. */
+  prototypeDataInFlight = new Set<string>();
 
   /** The member reads whose value already admits the undefined arm the
    * checker's narrowed type lacks (fieldGetExpr's own-field bag read):
@@ -9595,6 +9713,7 @@ export class Lowerer {
           kind: "awaitExpr",
           value: varRef("promise", promiseT, loc),
           type: inner,
+          unobserved: true,
           loc,
         };
         // The mapper still awaits its input: a rejected import() must reject
@@ -9635,11 +9754,42 @@ export class Lowerer {
       // promise unconverted so the destination's own fence reports it.
       if (!namespace) return null;
     }
+    // The mapped promise views the import promise: share its identity so a
+    // Set or Map keyed by either one hashes and compares alike, and the
+    // per-site key cache can reuse one view.
+    const promiseDyn: IrType & { kind: "promise" } = { kind: "promise", inner: DYN };
+    const sourceSlot = this.declareHiddenLocal("%nsPromiseSource", value.type);
+    const mappedSlot = this.declareHiddenLocal("%nsPromiseMapped", promiseDyn);
     return {
-      kind: "call",
-      callee: name,
-      args: [value],
-      type: { kind: "promise", inner: DYN },
+      kind: "seqExpr",
+      stmts: [
+        { kind: "varDecl", localId: sourceSlot.id, init: value, loc },
+        {
+          kind: "varDecl",
+          localId: mappedSlot.id,
+          init: {
+            kind: "call",
+            callee: name,
+            args: [varRef(sourceSlot.id, value.type, loc)],
+            type: promiseDyn,
+            loc,
+          },
+          loc,
+        },
+        {
+          kind: "exprStmt",
+          expr: {
+            kind: "libCall",
+            fn: "promise.shareIdentity",
+            args: [varRef(mappedSlot.id, promiseDyn, loc), varRef(sourceSlot.id, value.type, loc)],
+            type: VOID,
+            loc,
+          },
+          loc,
+        },
+      ],
+      result: varRef(mappedSlot.id, promiseDyn, loc),
+      type: promiseDyn,
       loc,
     };
   }
@@ -10146,6 +10296,69 @@ export class Lowerer {
     if (symbol === undefined) return null;
     const value = this.declarationTwinExportSymbolOf(symbol, null)?.valueDeclaration;
     return value && (ts.isClassDeclaration(value) || ts.isClassExpression(value)) ? value : null;
+  }
+
+  /** True when `decl` is an enum the project declaration file declares as
+   * part of an exported binding the compiled runtime sibling implements:
+   * `export declare namespace proto { … enum Kind … }` in `runtime.d.mts`
+   * beside the `runtime.mjs` that exports `proto`, `declare namespace
+   * listed { … enum Kind … }; export { listed }`, and `declare namespace
+   * proto { … enum Kind … }; export = proto` in `runtime.d.cts` beside the
+   * `runtime.cjs` that assigns the object alike. The enum object is the
+   * module's value only when the enum hangs off a binding the module exports
+   * as a value — a top-level `declare enum` the module does not export, a
+   * `declare global { … }` member, or a string-named ambient module is not,
+   * so its member reads keep Node's ReferenceError. Both the enum
+   * member/element lowering and the enum-object type lowering ask this one
+   * predicate. */
+  enumTwinOwnedByModuleExport(decl: ts.EnumDeclaration): boolean {
+    const file = ts.getSourceFileOfNode(decl);
+    if (!file.isDeclarationFile) return false;
+    if (this.declarationTwinFileOf(file.fileName) === null) return false;
+    const binding = enumModuleBindingOf(decl);
+    if (binding === null) return false;
+    const symbol = this.checker.getSymbolAtLocation(binding.name);
+    if (symbol === undefined) return false;
+    return this.moduleExportsValue(file, symbol);
+  }
+
+  /** Whether `file`'s module exports `symbol` as a value. The export table is
+   * the answer, not a declaration's own `export` modifier: an export list
+   * (`export { listed }`) binds the name through an alias, so every export is
+   * resolved to the declaration it names before the comparison. An export
+   * that carries `type` (`export type { listed }`) names no value at run time
+   * and does not count. A CommonJS export assignment (`export = proto`) puts
+   * the module's whole export under the table's `export=` entry rather than
+   * under the binding's name, so that entry is resolved the same way. */
+  private moduleExportsValue(file: ts.SourceFile, symbol: ts.Symbol): boolean {
+    const moduleSymbol = this.checker.getSymbolAtLocation(file);
+    if (moduleSymbol === undefined) return false;
+    for (const exported of this.checker.getExportsOfModule(moduleSymbol)) {
+      if (exportedByTypeOnlyDeclaration(exported)) continue;
+      if (this.resolvesToValueSymbol(exported, symbol)) return true;
+    }
+    const exportEquals = moduleSymbol
+      .getExports()
+      .get(ts.escapedSymbolName(ts.InternalSymbolName.ExportEquals));
+    if (exportEquals === undefined) return false;
+    return this.resolvesToValueSymbol(exportEquals, symbol);
+  }
+
+  /** Whether `exported`, an export-table entry that may be an alias, names
+   * `symbol` as a runtime value. An export assignment's target may itself be
+   * an alias, so the chain is followed to its declaration; a target that
+   * carries no value (`export = SomeInterface`) describes a type alone and
+   * does not count. */
+  private resolvesToValueSymbol(exported: ts.Symbol, symbol: ts.Symbol): boolean {
+    let target = exported;
+    // Alias chains are bounded like any other syntactic walk; the checker
+    // refuses export cycles earlier, and this is the belt.
+    for (let hops = 0; hops < 32 && (target.flags & ts.SymbolFlags.Alias) !== 0; hops++) {
+      const next = this.checker.getAliasedSymbol(target);
+      if (next === target) break;
+      target = next;
+    }
+    return target === symbol && (target.flags & ts.SymbolFlags.Value) !== 0;
   }
 
   /** The program file implementing a project declaration (`lib.d.ts` →
@@ -22273,8 +22486,13 @@ export class Lowerer {
     return describeRecordWidthBlocker(this, fromId, toId);
   }
 
-  recordWidthHelper(fromId: string, toId: string, loc: SrcLoc): string | null {
-    return recordWidthHelper(this, fromId, toId, loc);
+  recordWidthHelper(
+    fromId: string,
+    toId: string,
+    loc: SrcLoc,
+    receiverFree?: ReadonlySet<string>,
+  ): string | null {
+    return recordWidthHelper(this, fromId, toId, loc, receiverFree);
   }
 
   tupleArrayWidthHelper(
@@ -22342,17 +22560,49 @@ export class Lowerer {
   }
 
   /** Whether the function value `expr` is known to ignore its call
-   * receiver: a closure whose lifted body never reads `this`, or an
-   * immutable local of the function being lowered holding exactly that
-   * closure. */
+   * receiver: a closure whose lifted body never reads `this`, an immutable
+   * local of the function being lowered holding exactly that closure, or a
+   * module binding whose declaration proved it. Outside an active function
+   * context (see `activeCtx`) no local binding can answer, so only the
+   * module bindings do. */
   callReceiverFreeValue(expr: IrExpr): boolean {
+    const ctx = this.activeCtx;
+    if (expr.kind === "varRef") {
+      if (this.receiverFreeGlobalBindings.has(expr.localId)) return true;
+      if (ctx?.receiverFreeLocals.has(expr.localId)) return true;
+    }
     const fnName =
       expr.kind === "closure"
         ? expr.fnName
         : expr.kind === "varRef"
-          ? this.ctx.localClosureFunctions.get(expr.localId)
+          ? ctx?.localClosureFunctions.get(expr.localId)
           : undefined;
     return fnName !== undefined && this.callReceiverFreeFunctions.has(fnName);
+  }
+
+  /** The fields of the record value `expr` that are known to hold a
+   * receiver-free function: the fields of an object literal, or those a
+   * `const` binding's literal initializer recorded (localReceiverFreeFields).
+   * A record width copy adapts those fields' signatures without a dynamic
+   * call receiver. A value planned outside an active function context — a
+   * unit test's plan, or a synthesized helper parameter while its IR body is
+   * built — has no local bindings to consult, so it answers from the module
+   * bindings and the literal itself. */
+  receiverFreeRecordFields(expr: IrExpr): ReadonlySet<string> | undefined {
+    if (expr.kind === "varRef") {
+      const local = this.activeCtx?.localReceiverFreeFields.get(expr.localId);
+      if (local !== undefined) return local;
+      const encoded = this.receiverFreeGlobalRecordFields.get(expr.localId);
+      return encoded === undefined ? undefined : new Set(JSON.parse(encoded) as string[]);
+    }
+    if (expr.kind !== "recordLit") return undefined;
+    let receiverFree: Set<string> | undefined;
+    for (const field of expr.fields) {
+      if (!this.callReceiverFreeValue(field.value)) continue;
+      if (receiverFree === undefined) receiverFree = new Set<string>();
+      receiverFree.add(field.name);
+    }
+    return receiverFree;
   }
 
   namespacePromiseFnAdapter(
@@ -23253,7 +23503,11 @@ export class Lowerer {
             typeEquals(from, to) ||
             (from.kind === "object" &&
               to.kind === "object" &&
-              this.isSubclassOf(from.className, to.className)),
+              this.isSubclassOf(from.className, to.className)) ||
+            // Every promise is the same runtime object whatever its
+            // settled type: viewing it at another promise type (Promise<void>
+            // as a Set<Promise<unknown>> key) keeps the reference.
+            (from.kind === "promise" && to.kind === "promise"),
         ),
       );
     if (!preservesIdentity || value.kind === "dynCheck") {
@@ -23294,6 +23548,88 @@ export class Lowerer {
         node,
         "use the same reference type for the key and collection; copying a key would change its identity",
       );
+    }
+    // A promise key keeps one adapter per call site and source promise: a
+    // pending promise retains every settlement adapter registered on it, so
+    // repeated membership checks would otherwise grow without bound. The
+    // cache lives in hidden module globals, whose values outlive one call
+    // and are released at program teardown; a hidden local would be recreated
+    // (and its adapter retained again) on every call.
+    if (
+      value.type.kind === "promise" &&
+      expected.kind === "promise" &&
+      !typeEquals(value.type, expected)
+    ) {
+      const siteLoc = locOf(node);
+      // A stable name per site and type keeps two units' caches apart when
+      // their records are merged.
+      const cacheName = keyedHelperName(
+        this,
+        "%g.promiseKey",
+        `${siteLoc.file}:${siteLoc.start}:${typeKey(value.type)}:${typeKey(expected)}`,
+      );
+      const cached: IrGlobal = {
+        id: `${cacheName}.source`,
+        name: "%keyPromiseSource",
+        type: value.type,
+        mutable: true,
+      };
+      const converted: IrGlobal = {
+        id: `${cacheName}.view`,
+        name: "%keyPromiseView",
+        type: expected,
+        mutable: true,
+      };
+      this.globalsList.push(cached, converted);
+      const source = this.declareHiddenLocal("%keyPromise", value.type);
+      const loc = locOf(node);
+      const sourceRef = (): IrExpr => ({
+        kind: "varRef",
+        localId: source.id,
+        type: value.type,
+        loc,
+      });
+      return {
+        kind: "seqExpr",
+        stmts: [
+          { kind: "varDecl", localId: source.id, init: value, loc },
+          {
+            kind: "if",
+            cond: {
+              kind: "unary",
+              op: "!",
+              operand: {
+                kind: "libCall",
+                fn: "promise.identityEqual",
+                args: [sourceRef(), { kind: "varRef", localId: cached.id, type: value.type, loc }],
+                type: BOOL,
+                loc,
+              },
+              type: BOOL,
+              loc,
+            },
+            then: [
+              {
+                kind: "assign",
+                localId: converted.id,
+                value: this.coerceInto(node, sourceRef(), expected),
+                loc,
+              },
+              {
+                kind: "assign",
+                localId: cached.id,
+                value: sourceRef(),
+                loc,
+              },
+            ],
+            else_: null,
+            loc,
+          },
+        ],
+        result: { kind: "varRef", localId: converted.id, type: expected, loc },
+        type: expected,
+        loc,
+      };
     }
     return this.coerceInto(node, value, expected);
   }
@@ -24380,7 +24716,31 @@ export class Lowerer {
   }
 
   paramShape(param: ts.ParameterDeclaration): ParamShape {
-    return paramShape(this, param);
+    return this.widenPublicParamShape(param, paramShape(this, param));
+  }
+
+  /** A JavaScript parameter whose module ships a companion declaration: the
+   * declaration is the contract the module's callers are typed by, so a
+   * record field the implementation's JSDoc names and the declaration does
+   * not guarantee carries the undefined arm (js-public-params.ts). The shape
+   * is the one the declaration gives this export and this parameter position.
+   * A public-shaped argument then converts into the slot, and a read of the
+   * field keeps the undefined arm instead of reading storage no caller set. */
+  private widenPublicParamShape(param: ts.ParameterDeclaration, shape: ParamShape): ParamShape {
+    if (!isJsSourceFile(ts.getSourceFileOfNode(param))) return shape;
+    const fn = param.parent;
+    if (fn === undefined) return shape;
+    const declared = this.facts.jsPublicParamShapes(fn);
+    if (declared === null) return shape;
+    const index = ts.isFunctionLike(fn) ? fn.parameters.nodes.indexOf(param) : -1;
+    const publicShape = index < 0 ? undefined : declared[index];
+    if (publicShape === undefined) return shape;
+    const widen = (type: IrType): IrType =>
+      widenPublicParamRecord(type, publicShape, this.shapes, this.unions);
+    const widened: ParamShape = { ...shape, type: widen(shape.type) };
+    if (shape.bodyType !== undefined) widened.bodyType = widen(shape.bodyType);
+    if (shape.slotType !== undefined) widened.slotType = widen(shape.slotType);
+    return widened;
   }
 
   /** The pipeline stage source type bound to `node` (a parameter name or
@@ -29457,6 +29817,36 @@ function exportedByTypeOnlyDeclaration(symbol: ts.Symbol): boolean {
     }
     return owner !== undefined && ts.isExportDeclaration(owner) && owner.isTypeOnly;
   });
+}
+
+/** The declaration whose name the module exports, for an enum declaration:
+ * the enum itself, or the outermost `namespace` around it. Null when the enum
+ * is not part of a namespace at all, or when that namespace declares into
+ * another scope: `declare global { … }` augments the global scope, and a
+ * string-named ambient module (`declare module "x" { … }`) is a different
+ * module, so neither is this module's export. */
+function enumModuleBindingOf(
+  decl: ts.EnumDeclaration,
+): ts.EnumDeclaration | ts.ModuleDeclaration | null {
+  let binding: ts.EnumDeclaration | ts.ModuleDeclaration = decl;
+  for (let parent = decl.parent; parent !== undefined; parent = parent.parent) {
+    if (ts.isSourceFile(parent)) return binding;
+    if (ts.isModuleBlock(parent)) continue;
+    if (!ts.isModuleDeclaration(parent)) return null;
+    if (!ts.isIdentifier(parent.name) || isGlobalAugmentationDeclaration(parent)) return null;
+    binding = parent;
+  }
+  return null;
+}
+
+/** `declare global { … }`: the parser records each such declaration's name in
+ * the source file's `moduleAugmentations`, which is this TypeScript version's
+ * marker for a global augmentation (its `NodeFlags` carries no bit for it). A
+ * namespace merely named `global` — `export declare namespace global { … }`
+ * — augments nothing and is absent from that list. */
+function isGlobalAugmentationDeclaration(decl: ts.ModuleDeclaration): boolean {
+  const file = ts.getSourceFileOfNode(decl);
+  return file.moduleAugmentations.some((name) => name === decl.name);
 }
 
 /** A JSDoc `@param` type on a set accessor's parameter is an annotation like

@@ -801,6 +801,7 @@ function executableNativeFeatures(
       mod,
       largePages,
       carriesDebugSources(optimization, strip),
+      false,
       knownRuntimeFeatures,
     ),
   };

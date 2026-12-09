@@ -3101,11 +3101,11 @@ function buildBuiltinModuleFns(): BuiltinModuleFnTable {
     // carry canonical shapes and route the dispatch). The Channel method
     // surface lowers through lowerDiagnosticsChannelMethodCall/lowerDiagnosticsChannelProperty.
     // node:async_hooks — the hook registry and the execution-id reads. The
-    // callbacks object crosses as a dyn value and AsyncHook values are f64
-    // handles (type-mapper.ts), so the members lower in
+    // callbacks object crosses as a dyn value and AsyncHook values are
+    // checked-dynamic handles (type-mapper.ts), so the members lower in
     // lowerAsyncHooksMethodCall/lowerAsyncHooksCall.
     async_hooks: {
-      createHook: { fn: "ah.createHook", params: [DYN], result: F64 },
+      createHook: { fn: "ah.createHook", params: [DYN], result: DYN },
       executionAsyncId: { fn: "ah.executionId", params: [], result: F64 },
       triggerAsyncId: { fn: "ah.triggerId", params: [], result: F64 },
       executionAsyncResource: { fn: "ah.executionResource", params: [], result: DYN },
@@ -4321,21 +4321,21 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
       id: "node-builtin.process.isTTY",
       kind: "node-builtin",
       name: "process.isTTY",
-      fns: ["process.isTTY", "process.isTTYValue"],
+      fns: ["process.isTTY", "process.isTTYValue", "process.isTTYOf"],
       note: "the isTTY read on process.stdin/stdout/stderr — one surface across the three streams",
     },
     {
       id: "node-builtin.process.columns",
       kind: "node-builtin",
       name: "process.columns",
-      fns: ["process.columns"],
+      fns: ["process.columns", "process.columnsOf"],
       note: "the columns read on the process stdio streams (terminal geometry)",
     },
     {
       id: "node-builtin.process.rows",
       kind: "node-builtin",
       name: "process.rows",
-      fns: ["process.rows"],
+      fns: ["process.rows", "process.rowsOf"],
       note: "the rows read on process.stdout/stderr (terminal geometry)",
     },
     {

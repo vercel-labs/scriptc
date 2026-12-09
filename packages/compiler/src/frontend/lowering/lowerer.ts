@@ -7349,6 +7349,10 @@ export class Lowerer {
     // beside the program, recomputed when asked and never part of a unit's
     // emission.
     "islandTlaMemo",
+    // The prototype-data helpers being built during one lowering pass: a
+    // re-entrancy guard emptied when the helper is registered, so it is
+    // never part of a unit's emission.
+    "prototypeDataInFlight",
     // settings
     // The sharded build's inputs: the shard count, the units a producer
     // lowers itself, whether it writes records, the unit-order report and

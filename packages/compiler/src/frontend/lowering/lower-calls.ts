@@ -5863,6 +5863,105 @@ function lowerOptionalMemberCall(
   };
 }
 
+/** A call through a FUNCTION-VALUED FIELD that every arm of a union of
+ * records declares (`options.generation ? options.generation() : -1`, where
+ * both option shapes carry `generation?: () => number`). The member is no
+ * arm's method: JavaScript reads the property and calls the value, which is
+ * the static call a record receiver gets. Lowered as one shared-typed
+ * member read (unionDisc) narrowed to the call's function type, instead of
+ * boxing the receiver into the checked-dynamic tier the union METHOD
+ * dispatch uses. Null where the member could be a method (a class arm), the
+ * arms disagree on its field type, or the call site's narrowed type is not
+ * a single function. */
+function lowerUnionRecordFieldCall(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  access: ts.PropertyAccessExpression,
+  value: IrExpr & { type: IrType & { kind: "union" } },
+): IrExpr | null {
+  if (call.arguments.nodes.some(ts.isSpreadElement)) return null;
+  const def = lowerer.unions.get(value.type.unionId);
+  const name = access.name.text;
+  if (!def || def.arms.length < 2) return null;
+  let fieldType: IrType | null = null;
+  for (const arm of def.arms) {
+    if (arm.kind !== "record") return null;
+    const shape = lowerer.shapes.get(arm.shapeId);
+    // An accessor slot is no property of the value's layout: keep the
+    // checked dispatch for it.
+    if (shape === undefined || shapeHasAccessorSlots(shape)) return null;
+    const field = shape.fields.find((f) => f.name === name);
+    if (field === undefined) return null;
+    if (fieldType === null) fieldType = field.type;
+    else if (!typeEquals(fieldType, field.type)) return null;
+  }
+  // Every arm must DECLARE the member as a property: a method (a class
+  // member, an interface method) keeps the checked union dispatch.
+  const declared = lowerer.typeOf(access.expression);
+  const parts = declared.isUnionType() ? ts.constituentTypes(declared) : [declared];
+  for (const arm of def.arms) {
+    const key = typeKey(arm);
+    const part = parts.find((p) => {
+      const mapped = lowerer.mapTypeOf(p);
+      return mapped !== null && typeKey(mapped) === key;
+    });
+    if (part === undefined) return null;
+    const prop = lowerer.checker.getPropertyOfType(part, name);
+    const decl = prop?.valueDeclaration ?? prop?.declarations?.[0];
+    if (prop === undefined || decl === undefined) return null;
+    if (
+      decl.kind === ts.SyntaxKind.MethodDeclaration ||
+      decl.kind === ts.SyntaxKind.MethodSignature
+    )
+      return null;
+    if (
+      lowerer.checker.getCallSignatures(
+        lowerer.checker.getNonNullableType(lowerer.checker.getTypeOfSymbol(prop)),
+      ).length === 0
+    )
+      return null;
+  }
+  if (fieldType === null) return null;
+  // The checker's type of the read at this site (a truthiness guard
+  // narrows `F | undefined` to `F`); anything but one function keeps the
+  // existing union dispatch.
+  const callable = lowerer.mapTypeOf(lowerer.typeOf(access));
+  if (callable === null || callable.kind !== "func") return null;
+  const loc = locOf(call);
+  const source = lowerer.declareHiddenLocal("%unionReceiver", value.type);
+  const receiver: IrExpr = { kind: "varRef", localId: source.id, type: value.type, loc };
+  const disc: IrExpr = {
+    kind: "unionDisc",
+    unionId: value.type.unionId,
+    field: name,
+    value: receiver,
+    type: fieldType,
+    loc,
+  };
+  let callee: IrExpr = disc;
+  if (!typeEquals(fieldType, callable)) {
+    if (fieldType.kind !== "union") return null;
+    const tag = lowerer.armTag(fieldType.unionId, callable);
+    if (tag < 0) return null;
+    callee = {
+      kind: "unionNarrow",
+      unionId: fieldType.unionId,
+      tag,
+      value: disc,
+      type: callable,
+      loc,
+    };
+  }
+  const called = lowerCallThroughValue(lowerer, call, callee, loc);
+  return {
+    kind: "seqExpr",
+    stmts: [{ kind: "varDecl", localId: source.id, init: value, loc }],
+    result: called,
+    type: called.type,
+    loc,
+  };
+}
+
 function lowerUnionReceiverMethodCall(
   lowerer: Lowerer,
   call: ts.CallExpression,
@@ -5874,6 +5973,17 @@ function lowerUnionReceiverMethodCall(
   if (value?.type.kind !== "union") return null;
   const union = lowerer.unions.get(value.type.unionId);
   if (!union || !lowerer.dynConvertible(value.type)) return null;
+  // A function-valued FIELD every arm declares is no method: read it and
+  // call the value statically, as a record receiver does.
+  {
+    const fieldCall = lowerUnionRecordFieldCall(
+      lowerer,
+      call,
+      access,
+      value as IrExpr & { type: IrType & { kind: "union" } },
+    );
+    if (fieldCall !== null) return fieldCall;
+  }
   // The primitive arms whose own prototype declares this member. Those need
   // the static lowering under a runtime tag test; everything else can ride
   // the dynamic call.

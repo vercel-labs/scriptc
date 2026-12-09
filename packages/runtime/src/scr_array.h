@@ -333,6 +333,15 @@ extern uint8_t scr_arr_ops_release_nothing[SCR_ARR_OPS_OVERFLOW + 1];
  * load in scr_arr_ops_id stays the only cost on later arrays. */
 __attribute__((cold, noinline)) uint32_t scr_arr_ops_register(ScrArrOps *ops);
 
+/* Gives an existing array the element ops `ops` (an identity array
+ * conversion, llvm/expr-calls.ts emitArrayRetype): the compiler proved its
+ * elements are one arm of the union `ops` dispatches over, so the array may
+ * later hold another arm through that view. Called only where the element
+ * kind and cycle capability already match, outside any loop that releases
+ * elements; an array's kind still never changes, and its ops change only
+ * here. */
+void scr_arr_retype_ops(ScrArr *a, ScrArrOps *ops);
+
 /* The registry id an array of element ops `ops` stores (0 for NULL). */
 static inline uint32_t scr_arr_ops_id(const ScrArrOps *ops) {
   if (!ops) return 0;

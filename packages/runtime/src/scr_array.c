@@ -241,10 +241,24 @@ static bool scr_arr_has_ops(const ScrArr *a) {
   return a->elem == SCR_ELEM_REF || a->elem == SCR_ELEM_CREF;
 }
 
+/* The identity array conversion (scr_array.h): the array's elements are one
+ * arm of the union whose descriptor `ops` is, so from now on its element
+ * releases and traces dispatch over that union's arms. The element kind and
+ * the cycle header are the array's own and do not change; only the ops id
+ * does, once, at a source-level conversion. */
+void scr_arr_retype_ops(ScrArr *a, ScrArrOps *ops) {
+  if (!scr_arr_has_ops(a)) return;
+  uint32_t id = scr_arr_ops_id(ops);
+  uint16_t flags = (uint16_t)(a->spare & ((1u << SCR_ARR_OPS_SHIFT) - 1));
+  if (id == SCR_ARR_OPS_OVERFLOW) scr_arr_ext(a)->ops = ops;
+  a->spare = (uint16_t)(flags | (id << SCR_ARR_OPS_SHIFT));
+}
+
 /* Releases an element slot of kind `elem`, with element ops `ops` for
- * SCR_ELEM_REF. An array's kind and ops never change, so loops look them up
- * once (element releases may run teardown, which reloads anything read
- * through the array). */
+ * SCR_ELEM_REF. An array's kind never changes, and its ops change only at
+ * an arrayRetype (never between a release loop's iterations), so loops look
+ * them up once (element releases may run teardown, which reloads anything
+ * read through the array). */
 static inline void scr_elem_release_with(uint8_t elem, const ScrArrOps *ops, uint64_t slot) {
   void *p = scr_slot_to_ptr(slot);
   if (!p) return;

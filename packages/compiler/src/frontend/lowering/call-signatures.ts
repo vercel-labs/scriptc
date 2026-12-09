@@ -280,13 +280,9 @@ export function documentedParameter(param: ts.ParameterDeclaration): boolean {
   // (`/** @param ... */ export const open = config => ...`), not only
   // above the arrow itself: start the span at the enclosing statement.
   let owner: ts.Node | undefined = param.parent;
-  while (
-    owner !== undefined &&
-    (ts.isArrowFunction(owner) || ts.isFunctionExpression(owner))
-  )
+  while (owner !== undefined && (ts.isArrowFunction(owner) || ts.isFunctionExpression(owner)))
     owner = owner.parent;
-  if (owner !== undefined && ts.isVariableDeclaration(owner))
-    owner = owner.parent?.parent ?? owner;
+  if (owner !== undefined && ts.isVariableDeclaration(owner)) owner = owner.parent?.parent ?? owner;
   // The doc block may be the leading trivia of the function/method or of
   // the statement that initializes it; `pos` can start after that trivia.
   for (const candidate of [param.parent, owner]) {

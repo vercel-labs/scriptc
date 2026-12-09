@@ -5664,6 +5664,8 @@ static void scr_fs_renames_shutdown(void) {
   }
   scr_fs_rename_next_turn_tail = &scr_fs_rename_next_turn;
 #endif
+  /* A host-loop library reopens the pool on the next loop_init; executable
+   * builds keep their historical shutdown bytes. */
 #if defined(SCR_LIB) && defined(SCR_HOST_LOOP)
   scr_fs_rename_worker_count = 0;
   scr_fs_rename_stopping = false;
@@ -9284,7 +9286,7 @@ ScrGen *scr_gen_retain(ScrGen *g) {
 
 void scr_gen_release(ScrGen *g) {
   if (!g || --g->rc != 0) return;
-#ifdef SCR_WORKERS
+#ifdef SCR_CONTEXT_STOPS
   if (g->fiber && g->state != SCR_GEN_UNSTARTED && g->state != SCR_GEN_DONE) {
     /* A dropped suspended generator cannot run user finalizers. Keep its
      * native frame valid until context shutdown can unwind owned locals
@@ -9685,6 +9687,13 @@ __attribute__((always_inline)) static inline void scr_gen_coro_hop(ScrGen *g, bo
   ScrAlsCtx **resumer_slot = scr_als_active;
   scr_current = f;
   scr_exc_swap_cell(&f->exc);
+#if defined(SCR_LIB) && defined(SCR_HOST_LOOP) && defined(SCR_CONTEXT_STOPS)
+  /* Same as the fiber hop: a shutdown resume must leave the termination
+   * sentinel in the generator's own cell so the post-yield pending check
+   * unwinds the body instead of yielding again. */
+  if (scr_context_stopping() && f->exc.kind == SCR_EXC_NONE)
+    f->exc.kind = SCR_EXC_TERMINATE;
+#endif
   if (g->is_async) scr_als_active = &f->als;
   if (f->coro == NULL) f->entry(f, f->argpack);
   else scr_coro_resume(f->coro);
@@ -9749,6 +9758,16 @@ static void scr_gen_switch_in(ScrGen *g) {
   f->return_to = &here;
   ScrFiber *me = scr_current;
   ScrAlsCtx **resumer_slot = scr_als_active;
+#if defined(SCR_LIB) && defined(SCR_HOST_LOOP) && defined(SCR_CONTEXT_STOPS)
+  /* Shutdown resumes a suspended generator through this hop to unwind it.
+   * The stop sentinel lives in the resumer's cell, but scr_switch swaps in
+   * the generator's own cell, so install it there before the hop: the
+   * emitted pending check right after the suspended yield then unwinds the
+   * body instead of continuing to the next yield. */
+  if (scr_context_stopping() && f->exc.kind == SCR_EXC_NONE) {
+    f->exc.kind = SCR_EXC_TERMINATE;
+  }
+#endif
 #ifdef __wasi__
   scr_current = f;
   scr_exc_swap_cell(&f->exc);
@@ -10260,7 +10279,7 @@ void scr_loop_context_shutdown(void) {
         generator->active_request = NULL;
         scr_gen_release(generator);
       }
-#ifdef SCR_WORKERS
+#ifdef SCR_CONTEXT_STOPS
       if (generator->context_abandoned) {
         generator->context_abandoned = false;
         scr_gen_release(generator);

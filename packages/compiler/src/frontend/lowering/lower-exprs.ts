@@ -2265,6 +2265,18 @@ function callableDeclOf(lowerer: Lowerer, callee: ts.Expression, depth: number):
   const decl = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
   if (decl === undefined || ts.getSourceFileOfNode(decl).isDeclarationFile) return null;
   if (depth < 4 && ts.isVariableDeclaration(decl) && decl.initializer !== undefined) {
+    // The binding must still hold the initializer at the call. A `let`/`var`
+    // a program reassigns (`let fn = Math.abs; fn = validator`) names
+    // whatever it holds then, so only a binding nothing ever writes keeps
+    // the initializer's classification; anything else is the program's own
+    // callee and its number slot keeps refusing a missing value.
+    const constBinding =
+      ts.isVariableDeclarationList(decl.parent) && (decl.parent.flags & ts.NodeFlags.Const) !== 0;
+    if (!constBinding) {
+      const symbol = lowerer.checker.getSymbolAtLocation(decl.name);
+      if (symbol === undefined || !bindingNeverReassigned(lowerer.bindingScope(), symbol, decl))
+        return decl;
+    }
     let init: ts.Expression = decl.initializer;
     while (
       ts.isParenthesizedExpression(init) ||
@@ -2281,6 +2293,7 @@ function callableDeclOf(lowerer: Lowerer, callee: ts.Expression, depth: number):
     return decl;
   }
   // `const { abs } = Math`: the binding copies a standard-library member.
+  // A destructured `let` that is written later does not.
   if (depth < 4 && ts.isBindingElement(decl)) {
     const binding = decl.parent;
     const variable = binding?.parent;
@@ -2289,8 +2302,18 @@ function callableDeclOf(lowerer: Lowerer, callee: ts.Expression, depth: number):
       ts.isVariableDeclaration(variable) &&
       variable.initializer !== undefined &&
       stdlibGlobalNameOf(lowerer, variable.initializer) !== null
-    )
-      return null;
+    ) {
+      const constBinding =
+        ts.isVariableDeclarationList(variable.parent) &&
+        (variable.parent.flags & ts.NodeFlags.Const) !== 0;
+      if (constBinding) return null;
+      const bindingName = decl.name;
+      if (bindingName === undefined) return decl;
+      const symbol = lowerer.checker.getSymbolAtLocation(bindingName);
+      if (symbol !== undefined && bindingNeverReassigned(lowerer.bindingScope(), symbol, decl))
+        return null;
+      return decl;
+    }
   }
   return decl;
 }

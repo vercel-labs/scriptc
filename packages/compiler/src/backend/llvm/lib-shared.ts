@@ -427,6 +427,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "fs.callbackValue": "scr_fs_callback_value",
   "fs.callbackCall": "scr_fs_callback_call",
   "process.hrtimeValue": "scr_process_hrtime_value",
+  "process.hrtimeBigInt": "scr_process_hrtime_bigint",
   "process.versionsOpenssl": "scr_process_versions_openssl",
   "process.umask": "scr_process_umask",
   "process.umaskDyn": "scr_process_umask_dyn",

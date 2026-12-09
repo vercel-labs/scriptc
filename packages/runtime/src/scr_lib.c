@@ -3791,6 +3791,11 @@ uint64_t scr_hrtime_ns(void) {
 #endif
 }
 
+/* process.hrtime.bigint() at a direct call site: the reading the dynamic
+ * hrtime value's bigint member answers (scr_node_builtin.c), boxed as a
+ * typed bigint with no dynamic object, key lookup or closure call. */
+ScrBigInt *scr_process_hrtime_bigint(void) { return scr_bigint_from_u64(scr_hrtime_ns()); }
+
 #ifdef _WIN32
 /* GetProcessTimes/GetThreadTimes answer 100ns units; Node reports µs. */
 static double scr_filetime_us(FILETIME ft) {

@@ -30,6 +30,7 @@ import { resultIsDiscarded } from "../call-position.js";
 import { defaultAfterUndefined, lowerStaticallyUndefinedArgument } from "../optional-arguments.js";
 import { voidizedCallback } from "../lower-server.js";
 import {
+  BIGINT_T,
   BOOL,
   BYTES_U8,
   DYN,
@@ -2553,6 +2554,37 @@ export function lowerProcessMethodCall(
   access: ts.PropertyAccessExpression,
 ): IrExpr | null {
   if (call.questionDotToken) return null;
+  // process.hrtime.bigint(...) at a direct call site: read the monotonic
+  // clock into one bigint instead of going through the dynamic hrtime
+  // object's key lookup and closure call. The member answers the same
+  // function (scr_process_hrtime_value's bigint calls this one), so a
+  // stored value still takes the dynamic path; Node ignores the call's
+  // arguments, which are evaluated here for their side effects alone.
+  if (
+    access.name.text === "bigint" &&
+    ts.isPropertyAccessExpression(access.expression) &&
+    lowerer.stdlibGlobalMember(access.expression, "process") === "hrtime" &&
+    !call.arguments.nodes.some(ts.isSpreadElement)
+  ) {
+    const loc = locOf(call);
+    const callExpr: IrExpr = {
+      kind: "libCall",
+      fn: "process.hrtimeBigInt",
+      args: [],
+      type: BIGINT_T,
+      loc,
+    };
+    if (call.arguments.nodes.length === 0) return callExpr;
+    return {
+      kind: "seqExpr",
+      stmts: call.arguments.nodes.map(
+        (arg): IrStmt => ({ kind: "exprStmt", expr: lowerer.lowerExpr(arg), loc: locOf(arg) }),
+      ),
+      result: callExpr,
+      type: BIGINT_T,
+      loc,
+    };
+  }
   if (
     isJsSourceFile(ts.getSourceFileOfNode(call)) &&
     ts.isPropertyAccessExpression(access.expression)

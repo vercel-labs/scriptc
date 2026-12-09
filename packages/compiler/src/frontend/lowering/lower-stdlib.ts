@@ -1137,49 +1137,76 @@ function lowerStaticFixedFetchMethodCall(
     loc,
   }));
   const answer = invoke(receiverRef, argumentRefs);
-  const result: IrExpr = {
-    kind: "ternary",
-    cond: {
-      kind: "strEq",
-      negated: false,
-      left: keyRef,
-      right: { kind: "strLit", value: member, type: STRING, loc },
-      type: BOOL,
-      loc,
-    },
-    then: answer,
-    else_: nodeThrowExpr(1, "", `${ts.getTextOfNode(access)} is not a function`, answer.type, loc),
-    type: answer.type,
+  const throwMismatch = nodeThrowExpr(
+    1,
+    "",
+    `${ts.getTextOfNode(access)} is not a function`,
+    answer.type,
     loc,
-  };
-  return {
-    kind: "seqExpr",
-    stmts: [
-      { kind: "varDecl", localId: receiverLocal.id, init: receiver, loc },
-      { kind: "varDecl", localId: keyLocal.id, init: key, loc },
-      // A computed call resolves the property before evaluating arguments.
-      // Native Web handles dispatch methods by name rather than storing
-      // callable properties, so perform the keyed read for its ordering and
-      // nullish-receiver check, then use the fixed native invocation below.
-      {
-        kind: "exprStmt",
-        expr: {
-          kind: "dynKeyGet",
-          value: receiverRef,
-          key: keyRef,
-          type: DYN,
-          loc,
-        },
+  );
+  const stmts: IrStmt[] = [
+    { kind: "varDecl", localId: receiverLocal.id, init: receiver, loc },
+    { kind: "varDecl", localId: keyLocal.id, init: key, loc },
+    // A computed call resolves the property before evaluating arguments.
+    // Native Web handles dispatch methods by name rather than storing
+    // callable properties, so perform the keyed read for its ordering and
+    // nullish-receiver check, then use the fixed native invocation below.
+    {
+      kind: "exprStmt",
+      expr: {
+        kind: "dynKeyGet",
+        value: receiverRef,
+        key: keyRef,
+        type: DYN,
         loc,
       },
-      ...argumentValues.map((argument, index): IrStmt => ({
-        kind: "varDecl",
-        localId: argumentLocals[index]!.id,
-        init: argument,
-        loc: argument.loc,
-      })),
-    ],
-    result,
+      loc,
+    },
+    ...argumentValues.map((argument, index): IrStmt => ({
+      kind: "varDecl",
+      localId: argumentLocals[index]!.id,
+      init: argument,
+      loc: argument.loc,
+    })),
+  ];
+  // A void call (`controller["abort"]()`) cannot be a ternary arm. Its
+  // result is discarded, so the key check throws before the call as a
+  // statement instead.
+  if (answer.type.kind === "void") {
+    stmts.push({
+      kind: "if",
+      cond: {
+        kind: "strEq",
+        negated: true,
+        left: keyRef,
+        right: { kind: "strLit", value: member, type: STRING, loc },
+        type: BOOL,
+        loc,
+      },
+      then: [{ kind: "exprStmt", expr: throwMismatch, loc }],
+      else_: null,
+      loc,
+    });
+    return { kind: "seqExpr", stmts, result: answer, type: answer.type, loc };
+  }
+  return {
+    kind: "seqExpr",
+    stmts,
+    result: {
+      kind: "ternary",
+      cond: {
+        kind: "strEq",
+        negated: false,
+        left: keyRef,
+        right: { kind: "strLit", value: member, type: STRING, loc },
+        type: BOOL,
+        loc,
+      },
+      then: answer,
+      else_: throwMismatch,
+      type: answer.type,
+      loc,
+    },
     type: answer.type,
     loc,
   };

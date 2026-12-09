@@ -174,6 +174,11 @@ bool scr_dyn_process_stdio_is(const ScrDyn *value);
  * stream object's getColorDepth or hasColors function for that member name
  * (+1), NULL for any other name; and the release of both at exit. */
 ScrDyn *scr_tty_colors_method(const char *key, size_t length);
+/* The emitter's static getColorDepth/hasColors calls (lib-shared.ts): Node's
+ * color depth over the environment object, and hasColors over up to two
+ * arguments plus their count. */
+double scr_tty_color_depth_static(const ScrDyn *env);
+bool scr_tty_has_colors_static(const ScrDyn *first, const ScrDyn *second, double argc);
 /* Console colorMode 'auto': Node's shouldColorize over the target — the
  * environment's FORCE_COLOR first, then the terminal's color depth. */
 bool scr_tty_console_auto_colors(bool is_tty);

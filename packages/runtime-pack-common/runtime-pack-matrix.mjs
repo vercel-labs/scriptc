@@ -524,6 +524,13 @@ export function variantsFor(source) {
   // exceed the dense prefix. A program with both features links this twin;
   // every other program keeps the default object.
   if (source === "scr_stream_pair.c") withJsObjectModel(variants);
+  // A dynamic X509 certificate's handle reports its release to the handle
+  // own-property table (scr_dyn_handle_props.c), whose hook slot only the
+  // object model build of scr_json.c defines. The reference is a weak TLS
+  // one, which ELF resolves to NULL without that build but Mach-O rejects as
+  // an undefined symbol, so the reference is compiled only into the object
+  // model twin, beside the build that defines it.
+  if (source === "scr_x509.c") withJsObjectModel(variants);
   // util.inspect prints a BigInt typed array by reading its elements as
   // BigInts, whichever build of the unit the program selects.
   // A method call on an island promise reaches the island object for the

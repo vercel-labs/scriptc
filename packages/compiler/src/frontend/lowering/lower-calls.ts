@@ -98,7 +98,7 @@ import {
   lowerFsStreamMethodCall,
 } from "./builtins/fs-streams.js";
 import * as ts from "../ts7/adapter.js";
-import { withoutParentheses } from "../outer-expressions.js";
+import { withoutParentheses, withoutParenthesesTypeWrappers } from "../outer-expressions.js";
 import {
   isZlibStreamMember,
   lowerPromisifiedZlibCall,
@@ -1839,6 +1839,15 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
     const constructorText =
       name === "String" ? builtinConstructorText(lowerer, argNode, arg) : null;
     if (constructorText) return constructorText;
+    if (name === "String" && arg.type.kind === "dyn" && stringCallProvablyNotError(lowerer, expr)) {
+      return {
+        kind: "libCall",
+        fn: "string.constructor",
+        args: [arg],
+        type: STRING,
+        loc,
+      };
+    }
     if (
       name === "String" &&
       (arg.type.kind === "dyn" ||
@@ -2632,7 +2641,8 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
       // AsyncLocalStorage receivers — run/getStore/exit/enterWith over
       // the f64 store handle.
       lowerer.lowerAsyncLocalStorageMethodCall(expr, expr.expression) ??
-      // AsyncHook receivers — enable/disable over the f64 hook handle.
+      // AsyncHook receivers — enable/disable over the checked-dynamic hook
+      // value.
       lowerer.lowerAsyncHooksMethodCall(expr, expr.expression) ??
       // AsyncResource receivers — runInAsyncScope/bind/emitDestroy over
       // the f64 resource handle.
@@ -3963,6 +3973,128 @@ function primitiveConversionHandler(
   return { kind: "closure", fnName, captures: [], type: fnT, loc };
 }
 
+/** The operand and polarity of an `x instanceof Error` test, after
+ * stripping parentheses and one `!`. */
+function errorTestOf(
+  lowerer: Lowerer,
+  condition: ts.Expression,
+): { target: ts.Expression; negated: boolean } | null {
+  let cond: ts.Expression = withoutParentheses(condition);
+  let negated = false;
+  if (ts.isPrefixUnaryExpression(cond) && cond.operator === ts.SyntaxKind.ExclamationToken) {
+    negated = true;
+    cond = withoutParentheses(cond.operand);
+  }
+  if (!ts.isBinaryExpression(cond) || cond.operatorToken.kind !== ts.SyntaxKind.InstanceOfKeyword)
+    return null;
+  if (!ts.isIdentifier(cond.right) || !lowerer.isStdlibGlobal(cond.right, "Error")) return null;
+  return { target: cond.left, negated };
+}
+
+function sameExpressionReference(
+  lowerer: Lowerer,
+  left: ts.Expression,
+  right: ts.Expression,
+): boolean {
+  const a = withoutParenthesesTypeWrappers(left);
+  const b = withoutParenthesesTypeWrappers(right);
+  // Only a binding is provably the same value at both sites; a property read
+  // can run a getter twice and answer something else.
+  return (
+    ts.isIdentifier(a) &&
+    ts.isIdentifier(b) &&
+    lowerer.checker.getSymbolAtLocation(a) === lowerer.checker.getSymbolAtLocation(b)
+  );
+}
+
+/** Whether a statement always leaves its enclosing flow (an if whose every
+ * branch does counts). Used for the guard-then-fallthrough crash handler. */
+function statementExits(stmt: ts.Statement | undefined): boolean {
+  if (stmt === undefined) return false;
+  if (
+    ts.isReturnStatement(stmt) ||
+    ts.isThrowStatement(stmt) ||
+    ts.isBreakStatement(stmt) ||
+    ts.isContinueStatement(stmt)
+  )
+    return true;
+  if (ts.isBlock(stmt))
+    return statementExits(stmt.statements.nodes[stmt.statements.nodes.length - 1]);
+  if (ts.isIfStatement(stmt))
+    return (
+      stmt.elseStatement !== undefined &&
+      statementExits(stmt.thenStatement) &&
+      statementExits(stmt.elseStatement)
+    );
+  return false;
+}
+
+/** Whether `call` runs where an enclosing `x instanceof Error` test has
+ * already proven x is not an Error: the else arm of the test, the then arm
+ * of its negation, or a statement after an exiting `if (x instanceof
+ * Error) return …` guard. */
+function callOutsideErrorTest(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  argument: ts.Expression,
+): boolean {
+  let child: ts.Node = call;
+  for (let node: ts.Node | undefined = call.parent; node; node = node.parent) {
+    if (ts.isIfStatement(node) && ts.isStatement(child)) {
+      const test = errorTestOf(lowerer, node.expression);
+      if (test !== null && sameExpressionReference(lowerer, test.target, argument)) {
+        if (test.negated && child === node.thenStatement) return true;
+        if (!test.negated && child === node.elseStatement) return true;
+      }
+    }
+    if (
+      ts.isStatement(child) &&
+      (ts.isBlock(node) || ts.isSourceFile(node) || ts.isModuleBlock(node))
+    ) {
+      const statements = node.statements.nodes;
+      const index = statements.indexOf(child);
+      for (let i = 0; i < index; i++) {
+        const previous = statements[i]!;
+        if (!ts.isIfStatement(previous)) continue;
+        const test = errorTestOf(lowerer, previous.expression);
+        if (test === null || !sameExpressionReference(lowerer, test.target, argument)) continue;
+        if (!test.negated && statementExits(previous.thenStatement)) return true;
+        if (test.negated && statementExits(previous.elseStatement)) return true;
+      }
+    }
+    child = node;
+  }
+  return false;
+}
+
+/** Whether a `String(x)` call runs where an `x instanceof Error` test has
+ * already proven x is not an Error: the else arm of the test in a ternary,
+ * the then arm of its negation, or a statement after an exiting
+ * `if (x instanceof Error) return …` guard. The runtime's error-aware
+ * string constructor exists for values that may BE an Error; here the value
+ * cannot be one, so the plain ToString boundary is exact. */
+function stringCallProvablyNotError(lowerer: Lowerer, call: ts.CallExpression): boolean {
+  const arg = call.arguments.nodes[0];
+  if (arg === undefined) return false;
+  // The ternary spelling: `x instanceof Error ? a : String(x)` (or the then
+  // arm of the negated test).
+  let node: ts.Node = call;
+  while (node.parent !== undefined && ts.isParenthesizedExpression(node.parent)) node = node.parent;
+  const parent = node.parent;
+  if (parent !== undefined && ts.isConditionalExpression(parent)) {
+    const arm = parent.whenTrue === node ? "then" : parent.whenFalse === node ? "else" : null;
+    const test = errorTestOf(lowerer, parent.condition);
+    if (
+      arm !== null &&
+      test !== null &&
+      sameExpressionReference(lowerer, test.target, arg) &&
+      (arm === "else") !== test.negated
+    )
+      return true;
+  }
+  return callOutsideErrorTest(lowerer, call, arg);
+}
+
 function lowerNumberConstructorValue(
   lowerer: Lowerer,
   argNode: ts.Expression,
@@ -4022,16 +4154,24 @@ function lowerNumberConstructorValue(
         )
       : null;
   if (indexedString) return indexedString;
-  if (arg.type.kind === "union" && lowerer.dynConvertible(arg.type))
-    return {
-      kind: "libCall",
-      fn: "dyn.numberConstructor",
-      args: [lowerer.coerceToExpected(arg, DYN)],
-      type: F64,
-      loc,
-    };
-  const optionalNumber = lowerOptionalStringNumber(lowerer, arg, loc);
-  if (optionalNumber) return optionalNumber;
+  if (arg.type.kind === "union") {
+    // A union of primitives converts statically: a missing slot is
+    // ToNumber(undefined) = NaN, a string arm runs StringToNumber, and the
+    // number/boolean/unit arms fold. Only a union with arms that need
+    // JavaScript's object conversion takes the checked-dynamic constructor.
+    const optionalNumber = lowerOptionalStringNumber(lowerer, arg, loc);
+    if (optionalNumber) return optionalNumber;
+    const scalarUnionNumber = lowerScalarUnionNumber(lowerer, arg, argNode, loc);
+    if (scalarUnionNumber) return scalarUnionNumber;
+    if (lowerer.dynConvertible(arg.type))
+      return {
+        kind: "libCall",
+        fn: "dyn.numberConstructor",
+        args: [lowerer.coerceToExpected(arg, DYN)],
+        type: F64,
+        loc,
+      };
+  }
   // A Date's number hint answers its time value. The number hint reads
   // valueOf, which the program may have replaced with an own property this
   // typed path cannot see.

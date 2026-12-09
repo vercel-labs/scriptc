@@ -2514,7 +2514,12 @@ static ScrArr *scr_worker_arguments(ScrStr *filename, ScrDyn *argv) {
   if (argv->kind == SCR_DYN_ARR) {
     for (size_t i = 0; i < argv->v.arr.len; i++) {
       ScrDyn *value = scr_dyn_arr_at(argv, (double)i);
-      ScrStr *text = scr_dyn_to_string(value, NULL);
+      /* Node builds each process.argv entry with String(), so an entry's
+       * Symbol.toPrimitive member answers the conversion with the "string"
+       * hint; a symbol renders and an object without its own conversion
+       * answers "[object Object]" (scr_dyn_to_string would bypass the
+       * member). */
+      ScrStr *text = scr_dyn_string_constructor(value);
       scr_dyn_release(value);
       if (!text || scr_exc_pending()) {
         scr_str_release(text);

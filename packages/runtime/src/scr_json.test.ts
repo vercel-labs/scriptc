@@ -62,7 +62,9 @@ test.each([false, true])(
           env: {
             ...process.env,
             SCR_CYCLE_THRESHOLD: threshold,
-            ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1",
+            // LeakSanitizer watches the wide-layout snapshot and pooled slot
+            // buffers in both flavors; Darwin has no LSan.
+            ASAN_OPTIONS: `detect_leaks=${process.platform === "linux" ? "1" : "0"}:halt_on_error=1`,
             UBSAN_OPTIONS: "halt_on_error=1",
           },
         });

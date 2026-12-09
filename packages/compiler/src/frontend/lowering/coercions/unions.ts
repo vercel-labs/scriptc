@@ -18,19 +18,8 @@ import * as ts from "../../ts7/adapter.js";
 import type { IrExpr, IrType, SrcLoc } from "../../../ir/ir.js";
 import { BOOL, F64, isUnitType, STRING, typeEquals } from "../../../ir/ir.js";
 import { typeKey } from "../../type-mapper.js";
-import { widthFromOverflow } from "./structural-plans.js";
+import { armWidthLift } from "./structural-plans.js";
 import type { Lowerer } from "../lowerer.js";
-import type { WidthLift } from "../width-lift.js";
-
-/** An arm conversion reaches for the width plan of its record pair. A source
- * with an index signature can now supply a missing field from its overflow
- * map, so pairs that had no plan have one; a retag keeps the conversion it
- * took before that rule (reading the overflow across a retag would also link
- * the dynamic tier into a program that never reads one). */
-function armWidthLift(lowerer: Lowerer, src: IrType, dst: IrType): WidthLift | null {
-  if (widthFromOverflow(lowerer, src, dst)) return null;
-  return lowerer.widthLiftPlan(src, dst);
-}
 
 /** Validate the complete union conversion before interning helpers.
  * Recursive width plans close through the same in-progress pair guard;
@@ -40,7 +29,10 @@ export function unionRetagMappable(lowerer: Lowerer, fromId: string, toId: strin
   const to = lowerer.unions.get(toId);
   if (!from || !to) return false;
   const key = `u:${fromId}:${toId}`;
-  if (lowerer.coercions.planning.has(key)) return true;
+  if (lowerer.coercions.planning.has(key)) {
+    lowerer.coercions.planningHits++;
+    return true;
+  }
   lowerer.coercions.planning.add(key);
   try {
     return (

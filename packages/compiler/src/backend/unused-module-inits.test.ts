@@ -363,32 +363,42 @@ test("a pure module on a cycle through a retained initializer stays", () => {
       init(1, "barrel.ts", [2], []),
       // A is pure and unused, but its cycle reaches the retained R.
       init(2, "a.ts", [3, 4], [assign("%g.m2.state", num(1, "a.ts"), "a.ts")]),
-      init(3, "r.ts", [2], [
-        {
-          kind: "exprStmt",
-          expr: {
-            kind: "libCall",
-            fn: "console.log",
-            args: [num(1, "r.ts")],
-            type: VOID,
+      init(
+        3,
+        "r.ts",
+        [2],
+        [
+          {
+            kind: "exprStmt",
+            expr: {
+              kind: "libCall",
+              fn: "console.log",
+              args: [num(1, "r.ts")],
+              type: VOID,
+              loc: at("r.ts"),
+            },
             loc: at("r.ts"),
           },
-          loc: at("r.ts"),
-        },
-      ]),
-      init(4, "side.ts", [], [
-        {
-          kind: "exprStmt",
-          expr: {
-            kind: "libCall",
-            fn: "console.log",
-            args: [num(2, "side.ts")],
-            type: VOID,
+        ],
+      ),
+      init(
+        4,
+        "side.ts",
+        [],
+        [
+          {
+            kind: "exprStmt",
+            expr: {
+              kind: "libCall",
+              fn: "console.log",
+              args: [num(2, "side.ts")],
+              type: VOID,
+              loc: at("side.ts"),
+            },
             loc: at("side.ts"),
           },
-          loc: at("side.ts"),
-        },
-      ]),
+        ],
+      ),
     ],
     globals: [
       global(loaded(1), null, BOOL),
@@ -416,8 +426,7 @@ test("a diamond of shared imports is spliced once per module", () => {
     for (const offset of [0, 1]) {
       const n = 200 + level * 2 + offset;
       const file = `mod${n}.ts`;
-      const deps =
-        level + 1 < levels ? [200 + (level + 1) * 2, 201 + (level + 1) * 2] : [];
+      const deps = level + 1 < levels ? [200 + (level + 1) * 2, 201 + (level + 1) * 2] : [];
       const own: IrStmt[] = [assign(`%g.m${n}.state`, num(level, file), file)];
       // The deepest level prints, so it stays and every expansion carries its
       // load statement; a path-wise expansion copies it once per path.

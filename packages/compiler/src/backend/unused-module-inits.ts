@@ -315,8 +315,7 @@ export function dropUnusedModuleInitializers(mod: IrModule): IrModule {
         stmt: () => true,
       });
     }
-    for (const [from, tos] of edges)
-      for (const to of tos) reverse.get(to)!.add(from);
+    for (const [from, tos] of edges) for (const to of tos) reverse.get(to)!.add(from);
     // Iterative Kosaraju: postorder of the graph, then components in reverse.
     const seen = new Set<string>();
     const order: string[] = [];

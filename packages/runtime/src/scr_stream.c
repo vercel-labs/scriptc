@@ -1916,8 +1916,8 @@ static void scr_stream_next_wake_job(ScrClosure *job) {
 static void scr_stream_settle_next_waiter(ScrStream *s) {
   ScrStreamState *st = s->st;
   if (!st->r.next_waiter || st->r.next_reading) return;
-  if (st->destroyed && st->destroy_cb != NULL && !st->close_scheduled &&
-      !st->error_scheduled) {
+  if (st->destroyed && st->destroy_cb != NULL && !st->close_emitted &&
+      !st->close_scheduled && !st->error_scheduled) {
     /* A destroy hook that has not called its callback back yet may still
      * report an error of its own: Node's iterator waits for the eos
      * 'error'/'close' the callback precedes, so a destroy() with no
@@ -9312,6 +9312,8 @@ void scr_stream_next_error_consumed(ScrStream *s) { s->st->next_err_consumed = t
 ScrError *scr_stream_errored(ScrStream *s) {
   return s->st->errored ? scr_error_retain(s->st->errored) : NULL;
 }
+
+bool scr_stream_is_destroyed(const ScrStream *s) { return s->st->destroyed; }
 
 /* ── properties ───────────────────────────────────────────────────────── */
 

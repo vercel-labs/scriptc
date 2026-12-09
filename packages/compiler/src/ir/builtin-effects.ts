@@ -1049,6 +1049,13 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   // USVString coercion runs user toString/valueOf — throws propagate.
   "dyn.toStringCoerce",
   "dyn.stringConstructor",
+  // The typed ToString boundary runs the same object protocol (a throwing
+  // toString/valueOf propagates catchably).
+  "string.constructor",
+  // Node's color rules run user-visible environment access (a Proxy or an
+  // accessor throws), validate hasColors' count, and refuse null.
+  "stdio.colorDepth",
+  "stdio.hasColors",
   "dyn.propertyKey",
   "dyn.toNumeric",
   "dyn.increment",

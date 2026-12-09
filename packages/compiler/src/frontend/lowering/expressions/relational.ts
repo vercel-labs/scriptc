@@ -1,5 +1,6 @@
 /* instanceof and in, including private-name and runtime-key in. */
 import { withoutParentheses } from "../../outer-expressions.js";
+import { processStreamHasMethod, processStreamMemberOf } from "../builtins/process.js";
 import { classSymbolKeyOf } from "../symbol-fields.js";
 import { literalRegistrySlot } from "../symbol-methods.js";
 import { reprototypedGuard, reprototypedReceiver } from "../reprototyped-reads.js";
@@ -1527,11 +1528,11 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
     })
   )
     return classInstanceOf(lowerer, lowerer.coerceToExpected(left, DYN), target, loc);
-  if (left.type.kind === "dyn" && target.def.name === "%Error" && !lowerer.errorPrototypeValues) {
-    return { kind: "dynTest", test: "error", value: left, type: BOOL, loc };
-  }
   // An object whose prototype chain reaches Error.prototype (an ES5
-  // constructor function inheriting from it) is an instance as well.
+  // constructor function inheriting from it, or Object.create over an
+  // error's prototype) is an instance as well. The marker test alone
+  // misses those objects, and a program need not name Error.prototype for
+  // one to exist (the prototype can come from Object.getPrototypeOf).
   if (left.type.kind === "dyn" && target.def.name === "%Error") {
     const local = lowerer.declareHiddenLocal("%instanceofValue", DYN);
     const value = varRef(local.id, DYN, loc);
@@ -1607,6 +1608,12 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
           arm.kind === "set" ||
           arm.kind === "record" ||
           arm.kind === "array" ||
+          // A Date is the scalar date kind, not a class instance: a
+          // compiled Date carries its time value and holds no per-class
+          // layout, so it is never an instance of a program class (a
+          // declared class extending Date is an object-kind arm of its
+          // own, with the prototype test below).
+          arm.kind === "date" ||
           arm.kind === "f64" ||
           arm.kind === "string" ||
           arm.kind === "bool" ||
@@ -2885,6 +2892,15 @@ export function lowerInExpression(
   if (isConsoleExpression(lowerer, expr.right)) {
     const has = consoleHasKey(lowerer, expr.left, loc);
     if (has) return has;
+  }
+  // `'ref' in stream` for a process stream value (a `const` alias included,
+  // however its annotation widens it): the stream model always answers its
+  // unconditional methods, so the check is a static true.
+  {
+    const member = processStreamMemberOf(lowerer, expr.right);
+    const key = lowerer.foldedStringKeyOf(expr.left);
+    if (member !== null && key !== null && processStreamHasMethod(member, key))
+      return { kind: "boolLit", value: true, type: BOOL, loc };
   }
   // `#name in obj` — the ergonomic brand check (ES2022) — resolves
   // before any string-key machinery: the left operand is a private

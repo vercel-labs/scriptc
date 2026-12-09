@@ -1934,9 +1934,22 @@ export function lowerPropertyAccessExpr(
       if (canonical === "globalThis") return lowerGlobalValue(lowerer, expr);
       // A global the declarations type and Node 24 does not define (the
       // temporal global, localStorage), and the CommonJS module bindings,
-      // which the global object does not hold.
-      if (nodeUndefinedGlobalName(canonical) || COMMONJS_MODULE_BINDINGS.has(canonical))
+      // which the global object does not hold by default. The global object
+      // is mutable, so a program that installs either name there
+      // (`globalThis.localStorage = …`, `globalThis.require = …`) reads its
+      // own value back: the property lookup the bracket spelling already
+      // performs. A name the program never writes stays the constant.
+      if (nodeUndefinedGlobalName(canonical) || COMMONJS_MODULE_BINDINGS.has(canonical)) {
+        if (programMayWriteGlobalName(lowerer, canonical, expr))
+          return {
+            kind: "dynKeyGet",
+            value: lowerGlobalObjectValue(lowerer, expr.expression, locOf(expr.expression)),
+            key: { kind: "strLit", value: canonical, type: STRING, loc },
+            type: DYN,
+            loc,
+          };
         return dynUndefinedExpr(loc);
+      }
       const value = jsSpecialGlobalValue(lowerer, canonical, loc);
       if (value) return value;
       return (
@@ -3504,6 +3517,11 @@ export function lowerIntrinsicProperty(
     // shared with the `''.trim` and `/a/.exec` spellings below.
     const trim = builtinPrototype === "String" ? stringTrimMethodName(expr.name.text) : null;
     if (trim) return builtinMethodValue("String", trim, locOf(expr));
+    if (
+      builtinPrototype === "String" &&
+      (expr.name.text === "isWellFormed" || expr.name.text === "toWellFormed")
+    )
+      return builtinMethodValue("String", expr.name.text, locOf(expr));
     if (builtinPrototype === "RegExp" || builtinPrototype === "Function")
       return builtinMethodValue(builtinPrototype, expr.name.text, locOf(expr));
     return {
@@ -4509,8 +4527,9 @@ export function lowerIntrinsicProperty(
       // its call/apply run the method generically (scr_dyn_builtin_methods.c
       // rather than the invoke unit's table, which has no trim entry).
       const trim = stringTrimMethodName(name);
-      const method: IrExpr = trim
-        ? builtinMethodValue("String", trim, locOf(expr))
+      const owned = trim ?? (name === "isWellFormed" || name === "toWellFormed" ? name : null);
+      const method: IrExpr = owned
+        ? builtinMethodValue("String", owned, locOf(expr))
         : {
             kind: "libCall",
             fn: "dyn.builtinMethod",

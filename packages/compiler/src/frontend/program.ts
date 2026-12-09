@@ -880,18 +880,35 @@ export interface LoadResult {
   libraryWorld?: () => ts.Program;
 }
 
+/** The companion declarations TypeScript pairs with a runtime JavaScript
+ * file (`x.d.mts` with `x.mjs`, `x.d.cts` with `x.cjs`, `x.d.ts` with
+ * `x.js`), in the order its resolver tries them. */
+function declarationCandidatesForRuntimeFile(file: string): string[] {
+  const extension = /\.(mjs|cjs|js)$/.exec(file)?.[1];
+  if (extension === undefined) return [];
+  const stem = file.slice(0, -(extension.length + 1));
+  if (extension === "mjs") return [`${stem}.d.mts`, `${stem}.d.ts`];
+  if (extension === "cjs") return [`${stem}.d.cts`, `${stem}.d.ts`];
+  return [`${stem}.d.ts`, `${stem}.d.mts`, `${stem}.d.cts`];
+}
+
+/** The companion declaration file of a JavaScript module: the file
+ * TypeScript resolves an import of the module to, so every caller types the
+ * module's exports by it. Null when the module ships no declaration beside
+ * it. The pairing is the one declarationReexportTarget and
+ * declarationHasRuntimeFile use. */
+export function companionDeclarationFile(file: string): string | null {
+  for (const candidate of declarationCandidatesForRuntimeFile(file))
+    if (trackedFileExists(candidate)) return candidate;
+  return null;
+}
+
 function declarationReexportTarget(fromFile: string, specifier: string): string | null {
   const base = resolve(dirname(fromFile), specifier);
   const candidates: string[] = [];
-  const extension = /\.(mjs|cjs|js)$/.exec(base)?.[1];
-  if (extension !== undefined) {
-    const stem = base.slice(0, -(extension.length + 1));
-    if (extension === "mjs") candidates.push(`${stem}.d.mts`, `${stem}.d.ts`);
-    else if (extension === "cjs") candidates.push(`${stem}.d.cts`, `${stem}.d.ts`);
-    else candidates.push(`${stem}.d.ts`, `${stem}.d.mts`, `${stem}.d.cts`);
-  } else {
-    candidates.push(base, `${base}.d.ts`, `${base}.d.mts`, `${base}.d.cts`);
-  }
+  const paired = declarationCandidatesForRuntimeFile(base);
+  if (paired.length > 0) candidates.push(...paired);
+  else candidates.push(base, `${base}.d.ts`, `${base}.d.mts`, `${base}.d.cts`);
   candidates.push(
     resolve(base, "index.d.ts"),
     resolve(base, "index.d.mts"),

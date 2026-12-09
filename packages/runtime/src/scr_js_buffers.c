@@ -16,7 +16,10 @@
  * Registry state is borrowed: a view retains its owner (plus its node), so
  * an owner outlives its views, and the dispose observer drops both. Two
  * open-addressing pointer tables keep the lookups O(1); the views of one
- * owner form a singly linked list for the recompute. */
+ * owner form a doubly linked list for the recompute. The backward link is
+ * what keeps teardown linear: dropping N views in creation order used to
+ * scan the whole (prepend-built) list per disposal, O(N^2) from a program
+ * that merely mentions the WebAssembly API and so arms this registry. */
 
 #include "scr_runtime.h"
 
@@ -38,6 +41,7 @@
 typedef struct ScrJsBufferView {
   ScrBytes *view;
   struct ScrJsBufferView *next; /* the owner's list */
+  struct ScrJsBufferView *prev; /* the owner's list, for O(1) unlink */
   size_t offset;                /* bytes into the owner's storage */
   size_t count;                 /* elements, or SIZE_MAX when tracking */
   size_t width;                 /* bytes per element */
@@ -242,7 +246,9 @@ static void scr_js_buffer_view_register(ScrBytes *view, bool tracking) {
     if (!node) scr_trap("scriptc: out of memory\n");
     node->view = view;
     node->next = state->views;
+    node->prev = NULL;
     node->offset = (size_t)(view->data - owner->data);
+    if (state->views) state->views->prev = node;
     state->views = node;
     slot->node = node;
   }
@@ -265,6 +271,7 @@ static void scr_js_buffer_owner_forget(ScrBytes *owner) {
       free(node);
       node = next;
     }
+    entry->views = NULL;
     entry->owner = SCR_JS_BUFFER_TOMBSTONE;
     return;
   }
@@ -279,11 +286,14 @@ static void scr_js_buffer_disposed(void *object) {
     ScrJsBufferOwner *state =
         scr_js_buffer_owner_state(node->view->backing, false);
     if (state) {
-      for (ScrJsBufferView **link = &state->views; *link; link = &(*link)->next) {
-        if (*link != node) continue;
-        *link = node->next;
-        break;
+      /* O(1): the node knows both neighbours, so dropping views in any
+       * order (creation order included) stays linear in their count. */
+      if (node->prev) {
+        node->prev->next = node->next;
+      } else if (state->views == node) {
+        state->views = node->next;
       }
+      if (node->next) node->next->prev = node->prev;
     }
     free(node);
     scr_js_buffer_view_forget(view);
@@ -320,6 +330,18 @@ static bool scr_js_buffer_owner_resizable(const ScrBytes *owner) {
 static bool scr_js_buffer_owner_growable(const ScrBytes *owner) {
   ScrJsBufferOwner *state = scr_js_buffer_owner_state((ScrBytes *)owner, false);
   return state && state->growable;
+}
+
+/* Detaches `owner`: its byte length becomes 0 and every view over it reads
+ * as out of bounds, with the data pointer the views keep pointing at the
+ * caller's storage (which stays alive; WebAssembly memory growth keeps its
+ * base). */
+static void scr_js_buffer_detach(ScrBytes *owner) {
+  ScrJsBufferOwner *state = scr_js_buffer_owner_state(owner, true);
+  if (state->detached) return;
+  state->detached = true;
+  owner->len = 0;
+  scr_js_buffer_refresh(state);
 }
 
 static double scr_js_buffer_owner_capacity(const ScrBytes *owner, double fallback) {
@@ -625,6 +647,7 @@ static const ScrJsBufferOps scr_js_buffer_ops_table = {
   &scr_js_buffer_resize,
   &scr_js_buffer_grow,
   &scr_js_buffer_shared_clone,
+  &scr_js_buffer_detach,
 };
 
 /* arrayBuffer.armMutable, lowered into the top of %main: from here on the

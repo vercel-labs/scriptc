@@ -1,6 +1,6 @@
 {
   "name": "scriptc",
-  "version": "0.5.0",
+  "version": "0.5.2",
   "description": "Compile ordinary TypeScript and JavaScript to small, fast native executables and WebAssembly modules that run without Node.js",
   "license": "Apache-2.0",
   "homepage": "https://scriptc.dev",
@@ -11,11 +11,10 @@
   },
   "type": "module",
   "bin": {
-    "scriptc": "launcher.mjs"
+    "scriptc": "bin/scriptc.exe"
   },
   "files": [
     "bin",
-    "launcher.mjs",
     "scripts"
   ],
   "engines": {
@@ -23,7 +22,8 @@
   },
   "scripts": {
     "build": "node ../../scripts/materialize-node-types.mjs && node node_modules/tsc-ts/bin/tsc-ts.js -p tsconfig.json",
-    "prepack": "node scripts/prepare-native.mjs"
+    "prepack": "node scripts/prepare-native.mjs",
+    "postinstall": "node scripts/install-native.mjs"
   },
   "devDependencies": {
     "@scriptc/compiler": "workspace:*",

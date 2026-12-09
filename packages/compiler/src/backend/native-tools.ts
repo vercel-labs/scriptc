@@ -2,6 +2,7 @@
 import type { NativeOptimization } from "./optimization.js";
 import { execFile, execFileSync } from "node:child_process";
 import { readFileSync, statSync } from "node:fs";
+import { ensureExecutable } from "../executable-mode.js";
 import type { NativeHelperSpec, NativeTargetSpec } from "./targets.js";
 import { runOnCodegenServer } from "./codegen-server.js";
 import {
@@ -85,6 +86,10 @@ function helperFailureError(failure: NativeHelperFailure): Error {
  * The result is the helper's standard output, as runNativeTool returns it,
  * and a failed command throws as a failed process would. */
 function runHelperTool(server: string | null, executable: string, args: string[]): string {
+  // The helper ships in a package a package manager may have installed at
+  // 0644; repair the mode before either path spawns it. Only the LLVM helper
+  // passes through here.
+  ensureExecutable(executable);
   const result =
     server === null ? null : runOnCodegenServer(server, executable, process.cwd(), args);
   if (result === null) {

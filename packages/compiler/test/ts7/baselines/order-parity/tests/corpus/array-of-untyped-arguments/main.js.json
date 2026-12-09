@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/array-of-untyped-arguments/main.js"
+ ],
+ "diags": []
+}

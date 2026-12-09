@@ -301,12 +301,6 @@
       "signature": "exit 1, Node 0: Uncaught TypeError: scriptc: this native object cannot cross into a Node island yet (scope-B NI-5 exports native values by reference) [SC8010]"
     }
   },
-  "npm/island-json-stringify": {
-    "island:arrpack": {
-      "category": "build",
-      "signature": "SC8010"
-    }
-  },
   "npm/js-own-tostring": {
     "island:nsutil": {
       "category": "exit",
@@ -398,8 +392,8 @@
   },
   "npm/zod4-boundary": {
     "island:zod": {
-      "category": "build",
-      "signature": "SC8010"
+      "category": "exit",
+      "signature": "exit 1, Node 0: Uncaught TypeError: Reflect.get called on non-object"
     }
   },
   "npm/zod4-record": {
@@ -418,6 +412,12 @@
     "island:reassigning-pkg": {
       "category": "stdout",
       "signature": "two 7 one 7 two 8"
+    }
+  },
+  "corpus/sibling-types-exports": {
+    "island:sibling-types-pkg": {
+      "category": "build",
+      "signature": "SC0001"
     }
   }
 }

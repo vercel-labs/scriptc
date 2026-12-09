@@ -237,7 +237,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "error.newSuppressed": "scr_suppressed_new",
   "error.aggregateSetErrors": "scr_aggregate_set_errors",
   "error.aggregateErrors": "scr_aggregate_errors",
-  "dyn.errInstanceof": "scr_dyn_err_instanceof",
+  "dyn.errInstanceof": "scr_dyn_err_instanceof_ordinary",
   "num.toExponential": "scr_num_to_exponential",
   "num.toFixed0": "scr_num_to_fixed0",
   "num.toFixed": "scr_num_to_fixed",
@@ -257,6 +257,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "error.throwCoded": "scr_throw_node_coded",
   "string.lastIndexOfFrom": "scr_str_last_index_of_from",
   "string.raw": "scr_str_raw",
+  "string.constructor": "scr_dyn_string_constructor",
   "path.join": "scr_path_join",
   "path.resolve": "scr_path_resolve",
   "path.normalize": "scr_path_normalize",
@@ -584,6 +585,13 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "process.stdio": "scr_process_stdio",
   "process.configValue": "scr_process_config",
   "process.stdioOf": "scr_process_stdio",
+  "process.columnsOf": "scr_process_columns",
+  "process.rowsOf": "scr_process_rows",
+  "process.isTTYOf": "scr_process_is_tty",
+  "process.stdioFdOf": "scr_dyn_process_stdio_fd",
+  "stdio.colorDepth": "scr_tty_color_depth_static",
+  "stdio.hasColors": "scr_tty_has_colors_static",
+  "stdio.onResize": "scr_stdio_on_resize_static",
   "process.stdioSlot": "scr_process_stdio",
   "process.stdioWriteDyn": "scr_process_stdio_write_dyn",
   "process.stdioWriteStr": "scr_stdio_write_str_dyn",
@@ -1851,6 +1859,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "stdin.unref": "scr_stdin_unref",
   "stdin.isPaused": "scr_stdin_is_paused",
   "stdin.readableLength": "scr_stdin_readable_length",
+  "stdin.setEncoding": "scr_stdin_set_encoding",
   // node:events EventEmitter (scr_events_emitter.c): receivers borrowed,
   // chaining forms answer the receiver +1 (Node's `return this`). The
   // registration/removal family and emitError are may-throw (meta
@@ -2376,8 +2385,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "ar.asyncId": "scr_ar_async_id",
   "ar.triggerAsyncId": "scr_ar_trigger_id",
   "dc.chanBindStore": "scr_dc_chan_bind_store",
-  // node:async_hooks (scr_async_dyn.c / scr_async.c): the hook registry and
-  // the execution-id pair.
+  // node:async_hooks (scr_async_dyn.c / scr_async.c): the hook registry
+  // (checked-dynamic hook handles) and the execution-id pair.
   "ah.createHook": "scr_ah_create",
   "ah.createHookParts": "scr_ah_parts",
   "ah.enable": "scr_ah_enable",

@@ -25,6 +25,7 @@ import * as ts from "../../ts7/adapter.js";
 import { globalFunctionValue } from "../global-function-values.js";
 import * as posix from "node:path/posix";
 import { type Lowerer, PoisonError } from "../lowerer.js";
+import { functionReadsOwnReceiver as declReadsOwnReceiver } from "../receiver-reads.js";
 import {
   BIGINT_BYTES_NAMES,
   BOOL,
@@ -931,6 +932,18 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
       loc,
     };
     const decl = lowerer.resolveValueSymbol(expr)?.valueDeclaration;
+    // A declared function whose source never reads `this` observes no
+    // receiver: a signature adapter may call the value without a dynamic
+    // receiver, keeping the adapter static under --strict. Known from the
+    // declaration here, so the answer does not depend on whether another
+    // reference has already lowered the body.
+    if (
+      decl !== undefined &&
+      ts.isFunctionDeclaration(decl) &&
+      !isJsSourceFile(ts.getSourceFileOfNode(decl)) &&
+      !declReadsOwnReceiver(decl)
+    )
+      lowerer.callReceiverFreeFunctions.add(sig.name);
     return decl && ts.isFunctionDeclaration(decl) && funcType.kind === "func"
       ? argumentCountValue(lowerer, decl, expr, { ...closure, type: funcType })
       : closure;

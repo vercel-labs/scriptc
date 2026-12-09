@@ -81,6 +81,8 @@ static const struct {
   {"String", "trim", 0, "native:String.prototype"},
   {"String", "trimStart", 0, "native:String.prototype"},
   {"String", "trimEnd", 0, "native:String.prototype"},
+  {"String", "isWellFormed", 0, "native:String.prototype"},
+  {"String", "toWellFormed", 0, "native:String.prototype"},
   {"RegExp", "exec", 1, "native:RegExp.prototype"},
   {"RegExp", "test", 1, "native:RegExp.prototype"},
   {"RegExp", "toString", 0, "native:RegExp.prototype"},
@@ -124,7 +126,9 @@ static void bm_incompatible(const char *owner, const ScrStr *member) {
 }
 
 /** One String method run on its receiver: RequireObjectCoercible, then
- * ToString, then the trim named by `member`. */
+ * ToString, then the member's operation. The trim family answers the
+ * trimmed text; isWellFormed/toWellFormed follow 22.1.3.32/33 on the same
+ * coerced text (well-formedness of the UTF-16 sequence). */
 static ScrDyn *bm_string_call(ScrStr *member, ScrDyn *receiver) {
   if (receiver->kind == SCR_DYN_UNDEF || receiver->kind == SCR_DYN_NULL) {
     char message[80];
@@ -135,6 +139,19 @@ static ScrDyn *bm_string_call(ScrStr *member, ScrDyn *receiver) {
   }
   ScrStr *text = scr_dyn_string_coerce_js(receiver);
   if (!text) return NULL;
+  if (!strcmp(member->data, "isWellFormed")) {
+    bool well_formed = scr_str_is_well_formed(text);
+    scr_str_release(text);
+    return scr_dyn_new_bool(well_formed);
+  }
+  if (!strcmp(member->data, "toWellFormed")) {
+    ScrStr *formed = scr_str_to_well_formed(text);
+    scr_str_release(text);
+    if (!formed) return NULL;
+    ScrDyn *result = scr_dyn_new_str(formed);
+    scr_str_release(formed);
+    return result;
+  }
   ScrStr *trimmed = !strcmp(member->data, "trimStart") ? scr_str_trim_start(text)
                     : !strcmp(member->data, "trimEnd") ? scr_str_trim_end(text)
                                                        : scr_str_trim(text);

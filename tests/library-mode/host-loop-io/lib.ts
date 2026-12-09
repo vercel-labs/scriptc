@@ -20,8 +20,10 @@ export async function io(dir: string): Promise<void> {
   await copyFile(a, b);
   await rename(b, `${dir}/c.txt`);
   await mkdir(sub);
+  await mkdir(sub, { recursive: true });
+  log.push("mkdir-existing");
   const names = await readdir(dir);
-  log.push(`names:${[...names].sort().join(",")}`);
+  log.push(`names:${names.join(",")}`);
   await access(a);
   const resolved = await realpath(a);
   log.push(`real:${resolved.endsWith("a.txt")}`);
@@ -75,6 +77,16 @@ export async function errors(dir: string): Promise<void> {
   } catch (error) {
     log.push(`eisdir:${String(error).startsWith("Error: EISDIR")}`);
   }
+  const untouched = `${dir}/untouched.txt`;
+  await writeFile(untouched, "keep");
+  try {
+    await rm(untouched, { recursive: true, force: true, maxRetries: -1 });
+    log.push("bad-retries:no");
+  } catch (error) {
+    log.push(`bad-retries:${String(error).startsWith("TypeError")}`);
+  }
+  log.push(`untouched:${(await readFile(untouched, "utf8")) === "keep"}`);
+  await rm(untouched);
 }
 
 export function fire(dir: string): void {

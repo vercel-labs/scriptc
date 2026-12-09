@@ -196,19 +196,32 @@ const HOST_LOOP_ADMITTED_PREFIXES = ["timers.", "tp.", "process.nextTick"];
  * SC4005; so do the sync-deferred callback forms. */
 const HOST_LOOP_P2_FSP_ADMITTED = [
   "fsp.readFile",
+  "fsp.readFileBytes",
+  "fsp.readFileEncoded",
   "fsp.writeFile",
+  "fsp.writeFileMode",
+  "fsp.writeFileFlags",
+  "fsp.writeFileBytes",
+  "fsp.writeFileBytesFlags",
   "fsp.appendFile",
+  "fsp.appendFileBytes",
   "fsp.stat",
   "fsp.lstat",
   "fsp.readdir",
   "fsp.readdirBytes",
   "fsp.readdirEncoded",
   "fsp.mkdir",
+  "fsp.mkdirMode",
+  "fsp.mkdirRecursive",
+  "fsp.mkdirRecursiveMode",
   "fsp.unlink",
   "fsp.rmdir",
   "fsp.rm",
+  "fsp.rmOpts",
+  "fsp.rmRetry",
   "fsp.rename",
   "fsp.copyFile",
+  "fsp.copyFileFlags",
   "fsp.access",
   "fsp.realpath",
 ];
@@ -237,7 +250,7 @@ function hostLoopFspSurface(fn: string): { admitted: boolean; surface: string } 
   if (HOST_LOOP_P2_FSP_DEFERRED.some((prefix) => fn.startsWith(prefix))) {
     return { admitted: false, surface: `the deferred fs/promises surface (${fn})` };
   }
-  if (HOST_LOOP_P2_FSP_ADMITTED.some((prefix) => fn.startsWith(prefix))) {
+  if (HOST_LOOP_P2_FSP_ADMITTED.includes(fn)) {
     return { admitted: true, surface: fn };
   }
   return { admitted: false, surface: `the deferred fs/promises surface (${fn})` };

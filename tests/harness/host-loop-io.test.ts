@@ -57,6 +57,7 @@ describe("host-loop fs/promises (P2)", () => {
         "read:hello",
         "size:5",
         "bytes:5",
+        "mkdir-existing",
         "names:a.txt,c.txt,sub",
         "real:true",
         "removed",
@@ -66,6 +67,8 @@ describe("host-loop fs/promises (P2)", () => {
         "missing:true",
         "exclusive:true",
         "eisdir:true",
+        "bad-retries:true",
+        "untouched:true",
         "before",
         "timer",
         "fifo:1",
@@ -73,6 +76,7 @@ describe("host-loop fs/promises (P2)", () => {
         "read:hello",
         "size:5",
         "bytes:5",
+        "mkdir-existing",
         "names:a.txt,c.txt,sub",
         "real:true",
         "removed",
@@ -154,6 +158,44 @@ describe("host-loop fs/promises (P2)", () => {
       const codes = result.diagnostics.map((d) => d.code);
       expect(codes).toContain("SC4005");
     }
+  });
+
+  test("synchronous fsp variants are refused in a host-loop library", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scriptc-hio-sync-"));
+    writeFileSync(
+      join(dir, "lib.ts"),
+      'import { writeFile } from "node:fs/promises";\n' +
+        "function opaque(value: unknown): any { return value; }\n" +
+        "export function run(): void { void writeFile('x', opaque(1)); }\n",
+    );
+    const profilePath = join(dir, "profile.json");
+    writeFileSync(
+      profilePath,
+      JSON.stringify({
+        profile_format: 3,
+        name: "refuse-sync",
+        entry: "lib.ts",
+        emission: "llvm",
+        abi: {
+          prefix: "rs_",
+          init_symbol: "rs_init",
+          sink_register_symbol: "rs_sink",
+          collect_symbol: null,
+          result_reset_symbol: null,
+        },
+        host_loop: {
+          init_symbol: "rs_loop_init",
+          step_symbol: "rs_step",
+          next_deadline_symbol: "rs_next",
+          poll_fds_symbol: "rs_poll",
+          shutdown_symbol: "rs_shutdown",
+        },
+        exports: [{ export: "run", symbol: "rs_run", params: [], returns: "void" }],
+      }),
+    );
+    const result = await compileLibrary({ profilePath, outDir: join(dir, "out"), sanitize: true });
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.diagnostics.map((d) => d.code)).toContain("SC4005");
   });
 
   test("an executable without fs/promises links no fsp job layer", async () => {

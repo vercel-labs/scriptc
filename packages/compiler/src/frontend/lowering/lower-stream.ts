@@ -732,7 +732,10 @@ function programReadsStreamHooksDynamically(lowerer: Lowerer): boolean {
   const streamish = (expr: ts.Expression): boolean => {
     try {
       const mapped = lowerer.mapTypeOf(lowerer.typeOf(expr));
-      if (mapped === null) return false;
+      // A slot with no static mapping (an `any` value, a type this pass does
+      // not map) could hold a stream at run time: count it so a probe of it
+      // still gets the readable shadow.
+      if (mapped === null || mapped === undefined) return true;
       if (mapped.kind === "dyn") return true;
       if (mapped.kind === "object")
         return streamSidesOf(lowerer, lowerer.classes.get(mapped.className)) !== null;
@@ -920,6 +923,16 @@ function programReadsStreamHooksDynamically(lowerer: Lowerer): boolean {
         }
       } else if (ts.isCallExpression(node)) {
         if (callReadsHooks(node)) {
+          needed = true;
+          return;
+        }
+      } else if (
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind === ts.SyntaxKind.InKeyword
+      ) {
+        // `"key" in w` asks whether the property is present; a stream's
+        // hooks live in its state, so the shadow is what makes them answer.
+        if (streamish(node.right) && keyReadsHook(node.left)) {
           needed = true;
           return;
         }

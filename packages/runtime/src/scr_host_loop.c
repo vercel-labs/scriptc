@@ -304,7 +304,11 @@ static ScrHlOwner *scr_hl_owners;
 static SCR_TL void (*scr_hl_op_fn[SCR_HL_MAX_OPS])(void);
 static SCR_TL void *scr_hl_op_ctx[SCR_HL_MAX_OPS];
 
-#if defined(_WIN32)
+#if defined(__wasi__)
+/* Single-threaded WASI: no pthread and no concurrent settler. */
+static void scr_hl_lock_enter(void) {}
+static void scr_hl_lock_leave(void) {}
+#elif defined(_WIN32)
 static SRWLOCK scr_hl_lock = SRWLOCK_INIT;
 static void scr_hl_lock_enter(void) { AcquireSRWLockExclusive(&scr_hl_lock); }
 static void scr_hl_lock_leave(void) { ReleaseSRWLockExclusive(&scr_hl_lock); }
@@ -324,7 +328,7 @@ static ScrHlOwner *scr_hl_owner_locked(uintptr_t token, bool create) {
   o->token = token;
 #ifdef _WIN32
   o->event = CreateEventW(NULL, TRUE, FALSE, NULL);
-#else
+#elif !defined(__wasi__)
   o->fds[0] = -1;
   o->fds[1] = -1;
   if (pipe(o->fds) == 0) {
@@ -344,7 +348,7 @@ static void scr_hl_wake_post(ScrHlOwner *o) {
   if (o == NULL) return;
 #ifdef _WIN32
   if (o->event != NULL) (void)SetEvent(o->event);
-#else
+#elif !defined(__wasi__)
   if (o->fds[1] >= 0) {
     char byte = 1;
     (void)write(o->fds[1], &byte, 1);
@@ -356,7 +360,7 @@ static void scr_hl_wake_drain(ScrHlOwner *o) {
   if (o == NULL) return;
 #ifdef _WIN32
   if (o->event != NULL) (void)ResetEvent(o->event);
-#else
+#elif !defined(__wasi__)
   if (o->fds[0] >= 0) {
     char buf[64];
     while (read(o->fds[0], buf, sizeof buf) == (ssize_t)sizeof buf) {
@@ -404,6 +408,10 @@ ScrPromise *scr_host_operation(int32_t slot, const char *name, ScrBytes *payload
     scr_trap_fmt("scriptc: host operation '%s' has no registered dispatch\n",
                  name != NULL ? name : "<unnamed>");
   }
+  /* Allocate the promise before taking the registry lock: an OOM here
+   * runs the panic sink, which may longjmp back to the host, and must not
+   * leave the shared lock held against sibling instances. */
+  ScrPromise *candidate = scr_promise_new();
   uintptr_t me = scr_host_loop_thread_token();
   uint64_t handle = 0;
   ScrPromise *promise = NULL;
@@ -424,7 +432,7 @@ ScrPromise *scr_host_operation(int32_t slot, const char *name, ScrBytes *payload
       op->generation = gen;
       op->handle = ((uint64_t)gen << 32) | (uint64_t)i;
       op->owner = me;
-      op->promise = scr_promise_new();
+      op->promise = candidate;
       atomic_store_explicit(&op->state, SCR_HL_OP_PENDING, memory_order_release);
       (void)scr_hl_owner_locked(me, true);
       handle = op->handle;
@@ -434,6 +442,7 @@ ScrPromise *scr_host_operation(int32_t slot, const char *name, ScrBytes *payload
   }
   scr_hl_lock_leave();
   if (promise == NULL) {
+    scr_promise_release(candidate);
     /* Capacity is a per-operation failure, never a trap: another tenant
      * holding slots must not poison this instance. Answer a rejected
      * promise the script can catch. */
@@ -740,7 +749,7 @@ void scr_host_loop_ops_shutdown_owner(void) {
     *owner_link = o->next;
 #ifdef _WIN32
     if (o->event != NULL) CloseHandle(o->event);
-#else
+#elif !defined(__wasi__)
     for (int i = 0; i < 2; i++) if (o->fds[i] >= 0) close(o->fds[i]);
 #endif
     free(o);

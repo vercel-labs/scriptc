@@ -3489,12 +3489,30 @@ export function collectClassShapeInner(
     const staticBlocks: ts.ClassStaticBlockDeclaration[] = [];
     const runtimeStatics: ts.ClassElement[] = [];
     const runtimePrototypeMembers: ts.ClassElement[] = [];
+    // A symbol-keyed static is an own property of the class object under its
+    // symbol, which the native static storage cannot answer reflectively:
+    // `Object.getOwnPropertySymbols`, `Reflect.get`, `in` and a copy of the
+    // class value all read the class object's property table. Joining the
+    // runtime-statics path puts every static in that table, so the symbol
+    // entries carry the same descriptors Node defines.
+    const hasSymbolStatic = decl.members.nodes.some((member) => {
+      const name = (member as { name?: ts.PropertyName }).name;
+      return (
+        name !== undefined &&
+        ts.isComputedPropertyName(name) &&
+        ts
+          .getModifiers(member)
+          ?.some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword) === true &&
+        classSymbolKeyOf(lowerer, name.expression) !== null
+      );
+    });
     // Public JS accessors need live constructor descriptors, including
     // receiver-sensitive getters and setters inherited by subclasses.
     const checkedStatics =
       isJsSourceFile(ts.getSourceFileOfNode(decl)) &&
       ((base && hasRuntimeStatics(base)) ||
         definedThroughReflection(lowerer, decl) ||
+        hasSymbolStatic ||
         decl.members.nodes.some(
           (member) =>
             ts.isAccessor(member) &&
@@ -16887,7 +16905,9 @@ function definedThroughReflection(lowerer: Lowerer, decl: ts.ClassLikeDeclaratio
   const sf = ts.getSourceFileOfNode(decl);
   if (
     name === undefined ||
-    (!ts.sourceTextIncludes(sf, "definePropert") && !ts.sourceTextIncludes(sf, "deleteProperty"))
+    (!ts.sourceTextIncludes(sf, "definePropert") &&
+      !ts.sourceTextIncludes(sf, "deleteProperty") &&
+      !ts.sourceTextIncludes(sf, "Object.assign"))
   )
     return false;
   const symbol = lowerer.checker.getSymbolAtLocation(name);
@@ -16903,6 +16923,24 @@ function definedThroughReflection(lowerer: Lowerer, decl: ts.ClassLikeDeclaratio
         lowerer.stdlibGlobalMember(node.expression, "Object") !== null) ||
         (node.expression.name.text === "deleteProperty" &&
           lowerer.stdlibGlobalMember(node.expression, "Reflect") !== null))
+    ) {
+      const target = node.arguments.nodes[0];
+      if (
+        target !== undefined &&
+        ts.isIdentifier(target) &&
+        target.text === name.text &&
+        lowerer.checker.getSymbolAtLocation(target) === symbol
+      )
+        found = true;
+    }
+    // `Object.assign(C, { ... })` defines the source's own keys on the class
+    // object. The class's statics then live in that property table, so a
+    // read through the class value sees every key the copy defines.
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      node.expression.name.text === "assign" &&
+      lowerer.stdlibGlobalMember(node.expression, "Object") !== null
     ) {
       const target = node.arguments.nodes[0];
       if (

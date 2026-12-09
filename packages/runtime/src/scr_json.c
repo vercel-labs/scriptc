@@ -7855,6 +7855,28 @@ static void scr_typed_ref_view_keep_own(
   }
 }
 
+/* Refresh a class capsule's view: `fresh` carries the native symbol fields
+ * as they are now, while the cached view may also hold expando symbols that
+ * only the view knows. Copy the cached-only symbols into `fresh`, keeping
+ * the fresh value and attributes for every symbol the native record has. */
+static void scr_typed_ref_view_merge_symbols(ScrDyn *fresh, const ScrDyn *cached) {
+  if (cached->symbol_keys == NULL || cached->symbol_keys->kind != SCR_DYN_ARR) return;
+  for (size_t i = 0; i < cached->symbol_keys->v.arr.len; i++) {
+    ScrDyn *key = cached->symbol_keys->v.arr.items[i];
+    if (key == NULL) continue;
+    ScrDyn *present = scr_dyn_symbol_key_get(fresh, key, true);
+    bool exists = present != NULL && present->kind != SCR_DYN_UNDEF;
+    scr_dyn_release(present);
+    if (exists) continue;
+    ScrDyn *value = scr_dyn_symbol_key_get(cached, key, false);
+    if (value != NULL) {
+      scr_dyn_symbol_key_set(fresh, key, value);
+      scr_dyn_release(value);
+    }
+    if (scr_exc_pending()) return;
+  }
+}
+
 ScrDyn *scr_dyn_typed_ref_materialize(const ScrDyn *d) {
   ScrDyn *capsule = (ScrDyn *)d;
   /* The record's prototype slot answers only while the capsule has no view:
@@ -7912,10 +7934,9 @@ ScrDyn *scr_dyn_typed_ref_materialize(const ScrDyn *d) {
     scr_dyn_release(fresh->prototype);
     fresh->prototype = capsule->v.typed_ref.materialized->prototype ? scr_dyn_retain(capsule->v.typed_ref.materialized->prototype) : NULL;
     fresh->null_proto = capsule->v.typed_ref.materialized->null_proto;
-    scr_dyn_release(fresh->symbol_properties);
-    scr_dyn_release(fresh->symbol_keys);
-    fresh->symbol_properties = capsule->v.typed_ref.materialized->symbol_properties ? scr_dyn_retain(capsule->v.typed_ref.materialized->symbol_properties) : NULL;
-    fresh->symbol_keys = capsule->v.typed_ref.materialized->symbol_keys ? scr_dyn_retain(capsule->v.typed_ref.materialized->symbol_keys) : NULL;
+    /* fresh carries the native symbol fields as they are now; the cached
+     * view contributes only expando symbols the record does not hold. */
+    scr_typed_ref_view_merge_symbols(fresh, capsule->v.typed_ref.materialized);
     size_t cached_rc = capsule->v.typed_ref.materialized->rc;
     size_t fresh_rc = fresh->rc;
     ScrDyn old = *capsule->v.typed_ref.materialized;
@@ -9349,14 +9370,22 @@ static int scr_dyn_global_constructor_instanceof(const ScrDyn *value, const ScrD
  * truthiness of the method's answer with `this` bound to F, -1 when F
  * defines none, or 0 with the exception pending. Functions without a table
  * use the ordinary prototype test. */
+static bool scr_ih_require_callable(const ScrDyn *fn);
+static ScrDyn *scr_dyn_fn_properties_if_present(const ScrDyn *function);
+
 int scr_dyn_has_instance_hook(const ScrDyn *value, const ScrDyn *callee) {
   if (!scr_has_instance_symbol) return -1;
-  /* Functions without an own-property table answer -1 quickly. Any other
-   * object may carry Symbol.hasInstance (`{ [Symbol.hasInstance](v) {…} }`),
-   * which instanceof consults before requiring the right-hand side to be
-   * callable. */
+  /* A function with no property table (own or the class object's static
+   * data) cannot define a hook; any other object may carry
+   * Symbol.hasInstance (`{ [Symbol.hasInstance](v) {…} }`), which
+   * instanceof consults before requiring the right-hand side to be
+   * callable. The read walks a class's static prototype chain, so an
+   * inherited hook answers too. */
   if (callee->kind == SCR_DYN_FUNC) {
-    if (!scr_closure_identity(callee->v.fn.clo)->props) return -1;
+    ScrDyn *table = scr_dyn_fn_properties_if_present(callee);
+    bool present = table != NULL;
+    scr_dyn_release(table);
+    if (!present) return -1;
   } else if (callee->kind != SCR_DYN_OBJ && callee->kind != SCR_DYN_ARR &&
              callee->kind != SCR_DYN_PROXY && callee->kind != SCR_DYN_TYPED_REF) {
     return -1;
@@ -9366,9 +9395,15 @@ int scr_dyn_has_instance_hook(const ScrDyn *value, const ScrDyn *callee) {
     scr_dyn_release(hook);
     return 0;
   }
-  if (!hook || hook->kind != SCR_DYN_FUNC) {
+  if (!hook || hook->kind == SCR_DYN_UNDEF || hook->kind == SCR_DYN_NULL) {
     scr_dyn_release(hook);
     return -1;
+  }
+  // GetMethod: a present, non-callable hook throws Node's TypeError.
+  if (!scr_dyn_is_callable(hook)) {
+    bool ok = scr_ih_require_callable(hook);
+    scr_dyn_release(hook);
+    return ok ? -1 : 0;
   }
   scr_dyn_this_push_dyn((ScrDyn *)callee);
   ScrDyn *argument = (ScrDyn *)value;
@@ -9463,8 +9498,7 @@ static bool scr_dyn_instanceof_object(const ScrDyn *value) {
         scr_dyn_release(table);
       }
     } else if (current->kind == SCR_DYN_OBJ || current->kind == SCR_DYN_ARR ||
-               (current->kind == SCR_DYN_TYPED_REF &&
-                strncmp(current->v.typed_ref.type_key, "object:", 7) != 0)) {
+               current->kind == SCR_DYN_TYPED_REF || current->kind == SCR_DYN_PROXY) {
       next = scr_dyn_get_prototype(current);
       if (!next) {
         scr_dyn_release(current);
@@ -9497,7 +9531,8 @@ static bool scr_dyn_instanceof_function(const ScrDyn *value) {
     bool unset = !table->prototype && !table->null_proto;
     scr_dyn_release(table);
     if (unset) return true;
-  } else if (value->kind == SCR_DYN_OBJ || value->kind == SCR_DYN_ARR) {
+  } else if (value->kind == SCR_DYN_OBJ || value->kind == SCR_DYN_ARR ||
+             value->kind == SCR_DYN_TYPED_REF || value->kind == SCR_DYN_PROXY) {
     current = scr_dyn_get_prototype((ScrDyn *)value);
     if (!current) return false; /* the read threw: pending */
   }
@@ -9516,7 +9551,8 @@ static bool scr_dyn_instanceof_function(const ScrDyn *value) {
         scr_dyn_release(current);
         return true;
       }
-    } else if (current->kind == SCR_DYN_OBJ || current->kind == SCR_DYN_ARR) {
+    } else if (current->kind == SCR_DYN_OBJ || current->kind == SCR_DYN_ARR ||
+               current->kind == SCR_DYN_TYPED_REF || current->kind == SCR_DYN_PROXY) {
       next = scr_dyn_get_prototype(current);
       if (!next) {
         scr_dyn_release(current);
@@ -9600,7 +9636,9 @@ bool scr_bytes_instanceof_at(const ScrDyn *value, const ScrDyn *callee, const Sc
       if (handle_prototype == NULL && value->kind == SCR_DYN_HANDLE)
         handle_prototype = scr_builtin_class_prototype_of_tag(value->v.handle.tag);
 
-      if (handle_prototype || value->kind == SCR_DYN_OBJ || value->kind == SCR_DYN_ARR || value->kind == SCR_DYN_FUNC) {
+      if (handle_prototype || value->kind == SCR_DYN_OBJ || value->kind == SCR_DYN_ARR ||
+          value->kind == SCR_DYN_FUNC || value->kind == SCR_DYN_TYPED_REF ||
+          value->kind == SCR_DYN_PROXY) {
         ScrDyn *current = handle_prototype ? handle_prototype : scr_dyn_get_prototype((ScrDyn *)value);
         while (current && current->kind != SCR_DYN_NULL) {
           if (current == prototype) {

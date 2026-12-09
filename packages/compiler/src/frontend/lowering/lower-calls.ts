@@ -11790,9 +11790,15 @@ function lowerObjectStaticCall(
       !call.arguments.nodes.some(ts.isSpreadElement)
     ) {
       const target = tryLowerExpression(lowerer, call.arguments.nodes[0]!);
+      // A class value's own statics are a dynamic property table: assigning
+      // onto the constructor defines the source's keys on it, exactly as
+      // Node does (`Object.assign(C, { [key]: value })`).
       if (
         target &&
-        ((target.type.kind === "func" && lowerer.dynConvertible(target.type)) ||
+        ((target.type.kind === "classval" &&
+          lowerer.classes.get(target.type.className) !== undefined &&
+          lowerer.classes.get(target.type.className)!.def.runtime !== true) ||
+          (target.type.kind === "func" && lowerer.dynConvertible(target.type)) ||
           (target.type.kind === "object" && lowerer.dynConvertible(target.type)))
       ) {
         const loc = locOf(call);

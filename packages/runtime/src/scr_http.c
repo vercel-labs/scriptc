@@ -1267,19 +1267,23 @@ ScrStream *scr_http_req_body_stream(ScrHttpReq *r) {
     } else {
       scr_http_body_bridge_fail(b, r);
     }
-  } else if (r->pend_len > 0 || r->end_pending) {
-    /* The body bytes are held for a consumer, and the response may already
-     * have closed: hand the held body to the iterator, as Node yields the
-     * buffered chunks, instead of ending it empty. */
-    scr_http_req_flow(r);
-  } else if (r->h2_stream != NULL && r->local_destroy && !r->ended) {
-    /* The program destroyed the request before its body ended: Node's
-     * reader rejects with the stream's premature close, never a clean end. */
+  } else if (r->h2_stream != NULL && r->local_destroy &&
+             (!r->ended || r->pend_len > 0 || (r->body_seen && !r->end_consumed))) {
+    /* The program destroyed the request before its body reached a consumer.
+     * A delayed iterator must reject with the stream's premature close: the
+     * buffered-body arm below would otherwise hand back held bytes (or a
+     * deferred clean 'end') that Node's destroy discarded. Checked before
+     * that arm, so a held body cannot win over the local-destroy error. */
     free(r->pend);
     r->pend = NULL;
     r->pend_len = r->pend_cap = 0;
     r->end_pending = false;
     scr_http_body_bridge_fail(b, r);
+  } else if (r->pend_len > 0 || r->end_pending) {
+    /* The body bytes are held for a consumer, and the response may already
+     * have closed: hand the held body to the iterator, as Node yields the
+     * buffered chunks, instead of ending it empty. */
+    scr_http_req_flow(r);
   } else if (r->ended || r->destroyed || r->close_emitted) {
     scr_stream_push_null(s);
   } else {

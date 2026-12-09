@@ -305,6 +305,21 @@ export function emitHttp2LibCall(host: LlvmEmitterContext, e: LibCallExpr): LlVa
     case "http2.streamSetTimeoutCb":
       host.toHeap(args[2]!);
       return finishRuntimeCall(host, e, "scr_http2_stream_set_timeout_cb", [a[0]!, a[1]!, a[2]!]);
+    case "http2.serverOffTimeout":
+    case "http2.sessionOffTimeout":
+    case "http2.streamOffTimeout": {
+      host.toHeap(args[1]!);
+      return finishRuntimeCall(
+        host,
+        e,
+        e.fn === "http2.serverOffTimeout"
+          ? "scr_http2_server_off_timeout"
+          : e.fn === "http2.sessionOffTimeout"
+            ? "scr_http2_session_off_timeout"
+            : "scr_http2_stream_off_timeout",
+        [a[0]!, a[1]!],
+      );
+    }
     case "http2.serverSetTimeoutCb": {
       const cbValue = args[2]!;
       const thunk =

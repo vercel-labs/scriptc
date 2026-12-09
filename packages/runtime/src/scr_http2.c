@@ -5231,7 +5231,6 @@ static void scr_h2_file_call_fire(ScrClosure *cb) {
       }
     }
 #endif
-    st->file_saw_writer = false;
     st->file_off = start;
     /* A non-regular source with an explicit length keeps it as its budget;
      * without one it streams until EOF. */
@@ -5271,6 +5270,11 @@ void scr_http2_stream_respond_with_file(ScrH2Stream *st, ScrStr *path /*borrowed
   if (st->destroyed || st->respond_sent) {
     return;
   }
+  /* A fresh source starts with no early-writer fact; the watch records one
+   * from here until the response body is set up, and that fact must survive
+   * the setup (a writer that connects and leaves without writing means EOF,
+   * not "a writer is still to come"). */
+  st->file_saw_writer = false;
   /* Node validates the path synchronously, before any fs work. */
   if (memchr(path->data, '\0', path->len) != NULL) {
     scr_h2_path_nul_error(path);
@@ -5298,6 +5302,8 @@ void scr_http2_stream_respond_with_fd(ScrH2Stream *st, double fd, ScrArr *pairs 
   if (st->destroyed || st->respond_sent) {
     return;
   }
+  /* See respond_with_file: the setup must not wipe an early-writer fact. */
+  st->file_saw_writer = false;
   ScrH2FileCall *c = calloc(1, sizeof *c);
   if (!c) scr_h2_oom();
   c->rc = 1;
@@ -5504,6 +5510,14 @@ void scr_http2_stream_on_timeout(ScrH2Stream *st, ScrClosure *cb /*moves*/, bool
     return;
   }
   scr_net_ls_add(&st->timeout_ls, cb, NULL, once);
+}
+
+/* stream.off/removeListener("timeout", cb): the LAST registration of that
+ * function leaves the stream's own timeout list (Node's removeListener
+ * order). A destroyed stream already dropped the list, so the removal is a
+ * no-op there. */
+void scr_http2_stream_off_timeout(ScrH2Stream *st, ScrClosure *cb /*borrowed*/) {
+  if (st != NULL) scr_net_ls_remove_last(&st->timeout_ls, cb);
 }
 
 void scr_http2_stream_set_timeout(ScrH2Stream *st, double msecs) {
@@ -7768,6 +7782,12 @@ void scr_http2_session_on_timeout(ScrH2Session *s, ScrClosure *cb /*moves*/, boo
   scr_net_ls_add(&s->timeout_ls, cb, NULL, once);
 }
 
+/* session.off/removeListener("timeout", cb): the session's own timeout list
+ * drops the function's last registration. */
+void scr_http2_session_off_timeout(ScrH2Session *s, ScrClosure *cb /*borrowed*/) {
+  if (s != NULL) scr_net_ls_remove_last(&s->timeout_ls, cb);
+}
+
 /* getTimerDuration(msecs, 'msecs'): Node checks the duration before it
  * touches the timer, so a negative or non-finite value throws
  * ERR_OUT_OF_RANGE and leaves the armed timer and its listeners alone. */
@@ -7801,6 +7821,15 @@ void scr_http2_server_on_timeout(ScrNetServer *srv, ScrClosure *cb /*moves*/, Sc
     return;
   }
   scr_net_ls_add(&ctx->timeout_ls, cb, (void *)fn, once);
+}
+
+/* server.off/removeListener("timeout", cb): the server-level timeout
+ * listeners live in the h2 server context (Node's Http2Server), not in the
+ * net server's own 'timeout' list, so remove from there. */
+void scr_http2_server_off_timeout(ScrNetServer *srv, ScrClosure *cb /*borrowed*/) {
+  ScrH2SrvCtx *ctx = srv != NULL ? (ScrH2SrvCtx *)scr_net_server_get_http_ctx(srv) : NULL;
+  if (ctx == NULL || ctx->proto != SCR_NET_PROTO_H2) return;
+  scr_net_ls_remove_last(&ctx->timeout_ls, cb);
 }
 
 void scr_http2_server_set_timeout_cb(ScrNetServer *srv, double ms, ScrClosure *cb /*moves*/,

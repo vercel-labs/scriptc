@@ -221,6 +221,20 @@ test("a scalar union arm is accepted (an FFI parameter of string)", () => {
   expectOk(validateExternalEnvelope(envelope(module, ["core-static", "ffi"]), { ffi: true }));
 });
 
+test("a runtime class the compiler does not provide is refused", () => {
+  const module = valuesModule([1]);
+  module.classes = [
+    { name: "%AggregateErro", runtime: true, fields: [], loc } as unknown as NonNullable<
+      IrModule["classes"]
+    >[number],
+  ];
+  const failure = validateExternalEnvelope(envelope(module)).diagnostics.find((candidate) =>
+    candidate.message.includes("is not one this compiler provides"),
+  );
+  expect(failure?.code).toBe("SC3012");
+  expect(failure?.irPath).toBe("$.module.classes[0].name");
+});
+
 test("control characters in identifiers and paths are refused", () => {
   const cases: {
     readonly prepare: (module: IrModule) => IrInputEnvelope;

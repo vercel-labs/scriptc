@@ -7675,6 +7675,12 @@ function validateFunction(
         if (s.value.type.kind === "void" || s.value.type.kind === "caught") {
           err(`throw of a ${s.value.type.kind} value`, s.loc);
         }
+        // A thrown value is stored in the exception cell as a reference
+        // (retain/release, dyn boxing); a native 64-bit integer has no such
+        // representation. Refuse it here rather than failing in codegen.
+        if (s.value.type.kind === "i64" || s.value.type.kind === "u64") {
+          err(`throw of a ${s.value.type.kind} value (exception values are references)`, s.loc);
+        }
         break;
       case "runtimeFence":
         // The deferred JS compile fence: carries only its message/code.

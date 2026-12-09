@@ -532,3 +532,24 @@ test("an escaping exception returns an i64 dummy on the unwind path", () => {
   expect(llvm).toContain("ret i64 0");
   expect(llvm).not.toContain("ret ptr null");
 });
+
+test("throwing a native integer is refused", () => {
+  const mod: IrModule = {
+    irVersion: 17,
+    sourceFile: loc.file,
+    entry: "__main",
+    functions: [
+      {
+        name: "__main",
+        params: [],
+        returnType: VOID,
+        locals: [],
+        body: [{ kind: "throw", value: i64("1"), loc }],
+        loc,
+      },
+    ],
+  };
+  expect(validateModule(mod).map((error) => error.message)).toContainEqual(
+    expect.stringContaining("throw of a i64 value"),
+  );
+});

@@ -8560,7 +8560,7 @@ static bool scr_typed_ref_plain_array(const ScrDyn *d) {
   return !x || (x->prop_len == 0 && !x->metadata && !x->cls);
 }
 
-ScrStreamRefHooks scr_stream_ref_hooks = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
+ScrStreamRefHooks scr_stream_ref_hooks = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
 
 /* Whether capsule `d`, which has a snapshot adapter, holds a native stream
  * that answers member questions without its view: the adapter is the stream
@@ -23992,7 +23992,9 @@ ScrDyn *scr_dyn_reflect_get(ScrDyn *target, ScrDyn *raw_key, ScrDyn *receiver) {
        * and its readable shadow are stored, not in a class field. Ask the
        * stream unit first so Reflect.get answers the own property Node's
        * instance holds; a name it cannot answer falls through to the view. */
-      result = scr_stream_ref_hooks.get(target, key->v.str);
+      result = scr_stream_ref_hooks.get_with_receiver != NULL
+                   ? scr_stream_ref_hooks.get_with_receiver(target, key->v.str, receiver)
+                   : scr_stream_ref_hooks.get(target, key->v.str);
     }
     if (result == NULL && !scr_exc_pending()) {
       ScrDyn *view = scr_dyn_typed_ref_materialize(target);

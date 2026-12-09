@@ -1464,9 +1464,13 @@ function parseStreamOptions(
           // hook, and lowering it unconditionally charged every nested
           // stream-constructor body twice per level (exponential frontend
           // work): the whole-program read scan decides.
-          const value = lowerer.coerceToExpected(lowerer.lowerLambda(fnNode, true), DYN);
+          let shadow = lowerer.streamHookShadows.get(fnNode);
+          if (shadow === undefined) {
+            shadow = lowerer.coerceToExpected(lowerer.lowerLambda(fnNode, true), DYN);
+            lowerer.streamHookShadows.set(fnNode, shadow);
+          }
           const local = lowerer.declareHiddenLocal("%hookShadow", DYN);
-          out.valueDecls.push({ kind: "varDecl", localId: local.id, init: value, loc });
+          out.valueDecls.push({ kind: "varDecl", localId: local.id, init: shadow, loc });
           out.hookShadows.push({ name, value: varRef(local.id, DYN, loc) });
         }
       } finally {

@@ -4295,6 +4295,12 @@ export class Lowerer {
    * needed). Only then are the inline option callbacks lowered a second
    * time as their readable shadows. */
   streamHookShadowsNeeded: boolean | null = null;
+  /** The shadow lambda lowered for a hook option's function node. The
+   * program-wide read scan asks for the shadow only when something can read
+   * the hook; lowering the same body again at every enclosing construction
+   * site made nested stream constructors exponential, so each node's shadow
+   * is lowered once and reused. */
+  readonly streamHookShadows = new WeakMap<ts.Node, IrExpr>();
   /** Whether some source reads process.exitCode (processReadsExitCode). */
   readsExitCode: boolean | null = null;
   /** Whether some source replaces a process output stream's write method

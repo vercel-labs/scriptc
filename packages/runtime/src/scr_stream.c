@@ -134,6 +134,17 @@ enum {
   SCR_STREAM_HOOK_NC_WRITEV = 1u << 4,
 };
 
+/* Whether a defined data hook is writable (ScrStreamState.dyn_hook_writable):
+ * one bit per hook. An assignment to a non-writable hook is refused, as
+ * Node refuses a write to a read-only own property. */
+enum {
+  SCR_STREAM_HOOK_WR_FLUSH = 1u << 0,
+  SCR_STREAM_HOOK_WR_FINAL = 1u << 1,
+  SCR_STREAM_HOOK_WR_TRANSFORM = 1u << 2,
+  SCR_STREAM_HOOK_WR_WRITE = 1u << 3,
+  SCR_STREAM_HOOK_WR_WRITEV = 1u << 4,
+};
+
 /* Hooks whose own value is the function a read answers but is NOT the value
  * dispatch runs (a method-shorthand option: the machinery keeps the typed
  * callback the constructor took). One bit per hook. */
@@ -367,6 +378,14 @@ struct ScrStreamState {
   /* The hooks whose read value is a function the machinery must not
    * dispatch (SCR_STREAM_HOOK_SHADOW_*): the typed callback stays in use. */
   uint8_t dyn_hook_shadow;
+  /* The hooks whose defined data property is writable
+   * (SCR_STREAM_HOOK_WR_*): a later assignment to a read-only hook is
+   * refused, as Node refuses a write to a non-writable own property. */
+  uint8_t dyn_hook_writable;
+  /* The hooks a defineProperty wrote (SCR_STREAM_HOOK_WR_* bits): their
+   * attributes are the define's, not a constructor option's, so a write
+   * follows the writable bit instead of the configured-hook default. */
+  uint8_t dyn_hook_defined;
   /* Transform._write's backpressure: the readable length when the
    * transform started, and whether its completed write waits for the
    * readable side to read (Node's kCallback). */
@@ -1037,6 +1056,8 @@ static inline void scr_stream_settle_next(ScrStream *s) {
 }
 static int scr_stream_ref_member(void *p, const char *key, size_t key_len, ScrDyn **value);
 static ScrDyn *scr_stream_ref_symbol(void *p, const ScrDyn *key);
+static ScrDyn *scr_stream_ref_get_receiver(const ScrDyn *capsule, const ScrStr *key,
+                                          const ScrDyn *receiver);
 static bool scr_stream_ref_set(ScrDyn *capsule, const ScrStr *key, const ScrDyn *value);
 static bool scr_stream_ref_delete(ScrDyn *capsule, const ScrStr *key);
 static bool scr_stream_ref_define(ScrDyn *capsule, const ScrStr *key, const ScrDyn *descriptor);
@@ -3465,6 +3486,7 @@ static void scr_stream_install_ref_hooks(void) {
   scr_stream_ref_hooks.symbol = scr_stream_ref_symbol;
   scr_stream_ref_hooks.is_stream = scr_stream_ref_is_stream;
   scr_stream_ref_hooks.get = scr_typed_ref_stream_get;
+  scr_stream_ref_hooks.get_with_receiver = scr_stream_ref_get_receiver;
   scr_stream_ref_hooks.has = scr_typed_ref_stream_has;
   scr_stream_ref_hooks.view = scr_stream_ref_view;
   scr_stream_ref_hooks.set = scr_stream_ref_set;
@@ -10707,6 +10729,16 @@ static uint8_t scr_stream_dyn_hook_nc_bit(const char *key, size_t key_len) {
   return 0;
 }
 
+/* The SCR_STREAM_HOOK_WR_* bit of the hook `key` names, or 0. */
+static uint8_t scr_stream_dyn_hook_writable_bit(const char *key, size_t key_len) {
+  if (key_len == 6 && memcmp(key, "_flush", 6) == 0) return SCR_STREAM_HOOK_WR_FLUSH;
+  if (key_len == 6 && memcmp(key, "_final", 6) == 0) return SCR_STREAM_HOOK_WR_FINAL;
+  if (key_len == 10 && memcmp(key, "_transform", 10) == 0) return SCR_STREAM_HOOK_WR_TRANSFORM;
+  if (key_len == 6 && memcmp(key, "_write", 6) == 0) return SCR_STREAM_HOOK_WR_WRITE;
+  if (key_len == 7 && memcmp(key, "_writev", 7) == 0) return SCR_STREAM_HOOK_WR_WRITEV;
+  return 0;
+}
+
 /* The SCR_STREAM_HOOK_SHADOW_* bit of the hook `key` names, or 0. */
 static uint8_t scr_stream_dyn_hook_shadow_bit(const char *key, size_t key_len) {
   if (key_len == 6 && memcmp(key, "_flush", 6) == 0) return SCR_STREAM_HOOK_SHADOW_FLUSH;
@@ -10811,7 +10843,9 @@ static ScrDyn *scr_stream_dyn_hook_read_callable(ScrStreamState *st, ScrDyn **sl
 
 /* ScrStreamRefHooks.set: a checked-dynamic write of a hook name on a live
  * stream's capsule stores the value for dispatch (and the member read
- * answers it). Anything else is the capsule machinery's to handle. */
+ * answers it). A property a defineProperty made non-writable refuses the
+ * write, as Node's strict assignment does; an attribute-only redefine keeps
+ * its value. Anything else is the capsule machinery's to handle. */
 static bool scr_stream_ref_set(ScrDyn *capsule, const ScrStr *key, const ScrDyn *value) {
   if (capsule->kind != SCR_DYN_TYPED_REF || capsule->v.typed_ref.ptr == NULL) return false;
   if (!scr_stream_capsule_is_stream(capsule)) return false;
@@ -10819,26 +10853,60 @@ static bool scr_stream_ref_set(ScrDyn *capsule, const ScrStr *key, const ScrDyn 
   uint8_t bit = 0;
   ScrDyn **slot = scr_stream_dyn_hook_slot(stream->st, key->data, key->len, &bit);
   if (slot == NULL) return false;
+  ScrDyn **get_slot = scr_stream_dyn_hook_get_slot(stream->st, key->data, key->len);
+  uint8_t wr_bit = scr_stream_dyn_hook_writable_bit(key->data, key->len);
+  bool present = *slot != NULL || (get_slot != NULL && *get_slot != NULL);
+  if (present) {
+    bool accessor = get_slot != NULL && *get_slot != NULL;
+    bool writable;
+    if (accessor) writable = false;
+    else if ((stream->st->dyn_hook_defined & wr_bit) != 0)
+      writable = (stream->st->dyn_hook_writable & wr_bit) != 0;
+    else writable = true; /* a constructor option's own hook is writable */
+    if (!writable) {
+      /* Node's strict-mode wording for a write to a read-only own property. */
+      char text[256];
+      const char *owner = scr_dyn_class_name(capsule);
+      int n = snprintf(text, sizeof text,
+                       "Cannot assign to read only property '%.*s' of object '#<%s>'",
+                       (int)key->len, key->data, owner != NULL ? owner : "Writable");
+      scr_throw_error_msg(SCR_ERR_TYPE, text, n > 0 ? (size_t)n : 0);
+      return true;
+    }
+    /* An assignment keeps the property's existing attributes. */
+    ScrDyn *kept = scr_dyn_retain((ScrDyn *)value);
+    ScrDyn *old = *slot;
+    *slot = kept;
+    scr_dyn_release(old);
+    if (get_slot != NULL) {
+      ScrDyn *old_get = *get_slot;
+      *get_slot = NULL;
+      scr_dyn_release(old_get);
+    }
+    stream->st->dyn_hook_shadow &=
+        (uint8_t)~scr_stream_dyn_hook_shadow_bit(key->data, key->len);
+    return true;
+  }
   ScrDyn *kept = scr_dyn_retain((ScrDyn *)value);
   ScrDyn *old = *slot;
   *slot = kept;
   scr_dyn_release(old);
   /* An own data property replaces an accessor the program had defined. */
-  ScrDyn **get_slot = scr_stream_dyn_hook_get_slot(stream->st, key->data, key->len);
   if (get_slot != NULL) {
     ScrDyn *old_get = *get_slot;
     *get_slot = NULL;
     scr_dyn_release(old_get);
   }
   scr_stream_hook_set_owner(stream->st, capsule);
-  /* A plain assignment creates an enumerable, configurable own property. */
-  stream->st->dyn_hook_flags =
-      (uint8_t)((stream->st->dyn_hook_flags & (uint8_t)~bit) |
-                scr_stream_dyn_hook_enum_bit(key->data, key->len));
+  /* A plain assignment creates an enumerable, configurable, writable own
+   * property. */
+  stream->st->dyn_hook_flags |= scr_stream_dyn_hook_enum_bit(key->data, key->len);
   stream->st->dyn_hook_nc &=
       (uint8_t)~scr_stream_dyn_hook_nc_bit(key->data, key->len);
   stream->st->dyn_hook_shadow &=
       (uint8_t)~scr_stream_dyn_hook_shadow_bit(key->data, key->len);
+  stream->st->dyn_hook_defined |= wr_bit;
+  stream->st->dyn_hook_writable |= wr_bit;
   return true;
 }
 
@@ -10859,10 +10927,17 @@ static bool scr_stream_ref_delete(ScrDyn *capsule, const ScrStr *key) {
 }
 
 /* ScrStreamRefHooks.define: Object.defineProperty on a live stream's
- * capsule for a hook name. Node's instance can hold any own property there;
- * the property is what the machinery reads at call time, so a data
- * descriptor's value and an accessor's getter both become the hook (the
- * getter runs when the hook is read). */
+ * capsule for a hook name. The property is what the machinery reads at call
+ * time, so a data descriptor's value and an accessor's getter both become
+ * the hook (the getter runs when the hook is read). Descriptor fields the
+ * call omits keep the property's current value and attributes, and a
+ * non-configurable property refuses the redefinitions the spec refuses. */
+static void scr_stream_hook_redefine_error(const ScrStr *key) {
+  char text[256];
+  int n = snprintf(text, sizeof text, "Cannot redefine property: %.*s", (int)key->len, key->data);
+  scr_throw_error_msg(SCR_ERR_TYPE, text, n > 0 ? (size_t)n : 0);
+}
+
 static bool scr_stream_ref_define(ScrDyn *capsule, const ScrStr *key, const ScrDyn *descriptor) {
   if (capsule->kind != SCR_DYN_TYPED_REF || capsule->v.typed_ref.ptr == NULL) return false;
   if (!scr_stream_capsule_is_stream(capsule)) return false;
@@ -10871,14 +10946,55 @@ static bool scr_stream_ref_define(ScrDyn *capsule, const ScrStr *key, const ScrD
   ScrDyn **slot = scr_stream_dyn_hook_slot(stream->st, key->data, key->len, &bit);
   if (slot == NULL) return false;
   ScrDyn **get_slot = scr_stream_dyn_hook_get_slot(stream->st, key->data, key->len);
-  const ScrDyn *get =
-      descriptor->kind == SCR_DYN_OBJ ? scr_dyn_obj_get((ScrDyn *)descriptor, "get", 3) : NULL;
-  const ScrDyn *value =
-      descriptor->kind == SCR_DYN_OBJ ? scr_dyn_obj_get((ScrDyn *)descriptor, "value", 5) : NULL;
-  if (get != NULL) {
+  bool plain = descriptor->kind == SCR_DYN_OBJ;
+  const ScrDyn *get = plain ? scr_dyn_obj_get((ScrDyn *)descriptor, "get", 3) : NULL;
+  const ScrDyn *set = plain ? scr_dyn_obj_get((ScrDyn *)descriptor, "set", 3) : NULL;
+  const ScrDyn *value = plain ? scr_dyn_obj_get((ScrDyn *)descriptor, "value", 5) : NULL;
+  const ScrDyn *writable_flag = plain ? scr_dyn_obj_get((ScrDyn *)descriptor, "writable", 8) : NULL;
+  const ScrDyn *enum_flag = plain ? scr_dyn_obj_get((ScrDyn *)descriptor, "enumerable", 10) : NULL;
+  const ScrDyn *config_flag = plain ? scr_dyn_obj_get((ScrDyn *)descriptor, "configurable", 12) : NULL;
+  bool has_value = value != NULL;
+  bool accessor_desc = get != NULL || set != NULL;
+  uint8_t nc_bit = scr_stream_dyn_hook_nc_bit(key->data, key->len);
+  uint8_t enum_bit = scr_stream_dyn_hook_enum_bit(key->data, key->len);
+  uint8_t wr_bit = scr_stream_dyn_hook_writable_bit(key->data, key->len);
+  bool exists = *slot != NULL || (get_slot != NULL && *get_slot != NULL);
+  bool accessor = get_slot != NULL && *get_slot != NULL;
+  bool defined = (stream->st->dyn_hook_defined & wr_bit) != 0;
+  bool nc = (stream->st->dyn_hook_nc & nc_bit) != 0;
+  bool writable = defined ? (stream->st->dyn_hook_writable & wr_bit) != 0 : !accessor;
+  bool enumerable = (stream->st->dyn_hook_flags & enum_bit) != 0;
+  bool want_configurable = config_flag != NULL && scr_dyn_truthy(config_flag);
+  bool want_enumerable = enum_flag != NULL && scr_dyn_truthy(enum_flag);
+  bool want_writable = writable_flag != NULL && scr_dyn_truthy(writable_flag);
+  if (exists && nc) {
+    /* [[DefineOwnProperty]] on a non-configurable property: no attribute
+     * may change, a data value cannot change while non-writable, and the
+     * data/accessor kind cannot change. */
+    bool refuses = false;
+    if ((config_flag != NULL && want_configurable) ||
+        (enum_flag != NULL && want_enumerable != enumerable) ||
+        accessor_desc != accessor)
+      refuses = true;
+    else if (accessor) {
+      if (get != NULL && (get != *get_slot)) refuses = true;
+      if (set != NULL) refuses = true; /* no setter storage */
+    } else if (!writable) {
+      if (writable_flag != NULL && want_writable) refuses = true;
+      if (has_value && (value != *slot)) refuses = true;
+    }
+    if (refuses) {
+      scr_stream_hook_redefine_error(key);
+      return true;
+    }
+  }
+  if (accessor_desc) {
     /* An accessor descriptor: an undefined get answers undefined (no hook),
-     * and any other get is called when the hook is read. */
-    ScrDyn *kept_get = scr_dyn_retain((ScrDyn *)get);
+     * and any other get is called when the hook is read. An absent get on an
+     * existing accessor keeps the current one. */
+    ScrDyn *kept_get = get != NULL ? scr_dyn_retain((ScrDyn *)get)
+                                   : (accessor ? scr_dyn_retain(*get_slot)
+                                               : scr_dyn_retain(scr_dyn_undefined()));
     ScrDyn *old_get = *get_slot;
     *get_slot = kept_get;
     scr_dyn_release(old_get);
@@ -10886,10 +11002,12 @@ static bool scr_stream_ref_define(ScrDyn *capsule, const ScrStr *key, const ScrD
     *slot = NULL;
     scr_dyn_release(old);
   } else {
-    /* A data descriptor (Node's `{value}` or `{}`): an absent value is
-     * undefined, which is an own property with no hook. */
-    ScrDyn *kept = value != NULL ? scr_dyn_retain((ScrDyn *)value)
-                                 : scr_dyn_retain(scr_dyn_undefined());
+    /* A data descriptor. An absent value keeps the existing hook (Node's
+     * `{writable: false}` only changes attributes); a new property with no
+     * value is an own property holding undefined. */
+    ScrDyn *kept = has_value ? scr_dyn_retain((ScrDyn *)value)
+                             : (*slot != NULL ? scr_dyn_retain(*slot)
+                                              : scr_dyn_retain(scr_dyn_undefined()));
     ScrDyn *old = *slot;
     *slot = kept;
     scr_dyn_release(old);
@@ -10897,30 +11015,25 @@ static bool scr_stream_ref_define(ScrDyn *capsule, const ScrStr *key, const ScrD
     *get_slot = NULL;
     scr_dyn_release(old_get);
   }
-  /* The descriptor's own enumerable flag answers
-   * Object.prototype.propertyIsEnumerable: absent or false is the default
-   * a bare `{ value }` define leaves. */
-  const ScrDyn *enumerable_flag =
-      descriptor->kind == SCR_DYN_OBJ
-          ? scr_dyn_obj_get((ScrDyn *)descriptor, "enumerable", 10)
-          : NULL;
-  bool enumerable = enumerable_flag != NULL && scr_dyn_truthy(enumerable_flag);
-  /* The descriptor's configurable flag decides whether a later sloppy
-   * delete removes the own property; absent or false leaves it in place. */
-  const ScrDyn *configurable_flag =
-      descriptor->kind == SCR_DYN_OBJ
-          ? scr_dyn_obj_get((ScrDyn *)descriptor, "configurable", 12)
-          : NULL;
-  bool configurable = configurable_flag != NULL && scr_dyn_truthy(configurable_flag);
   scr_stream_hook_set_owner(stream->st, capsule);
-  uint8_t enum_bit = scr_stream_dyn_hook_enum_bit(key->data, key->len);
+  /* Fields the descriptor omits keep the property's current attributes; on
+   * a NEW property the spec defaults every one of them to false. */
+  bool next_enum = enum_flag != NULL ? want_enumerable : (exists ? enumerable : false);
+  bool next_nc = config_flag != NULL ? !want_configurable : (exists ? nc : true);
+  bool next_writable = accessor_desc
+                           ? false
+                           : (writable_flag != NULL ? want_writable
+                                                    : (exists ? writable : false));
   stream->st->dyn_hook_flags =
-      enumerable ? (uint8_t)((stream->st->dyn_hook_flags & (uint8_t)~bit) | enum_bit)
-                 : (uint8_t)(stream->st->dyn_hook_flags & (uint8_t)~(bit | enum_bit));
-  uint8_t nc_bit = scr_stream_dyn_hook_nc_bit(key->data, key->len);
+      next_enum ? (uint8_t)(stream->st->dyn_hook_flags | enum_bit)
+                : (uint8_t)(stream->st->dyn_hook_flags & (uint8_t)~enum_bit);
   stream->st->dyn_hook_nc =
-      configurable ? (uint8_t)(stream->st->dyn_hook_nc & (uint8_t)~nc_bit)
-                   : (uint8_t)(stream->st->dyn_hook_nc | nc_bit);
+      next_nc ? (uint8_t)(stream->st->dyn_hook_nc | nc_bit)
+              : (uint8_t)(stream->st->dyn_hook_nc & (uint8_t)~nc_bit);
+  stream->st->dyn_hook_defined |= wr_bit;
+  stream->st->dyn_hook_writable =
+      next_writable ? (uint8_t)(stream->st->dyn_hook_writable | wr_bit)
+                    : (uint8_t)(stream->st->dyn_hook_writable & (uint8_t)~wr_bit);
   stream->st->dyn_hook_shadow &=
       (uint8_t)~scr_stream_dyn_hook_shadow_bit(key->data, key->len);
   return true;
@@ -11144,6 +11257,40 @@ bool scr_stream_hook_enumerable(ScrStream *s, const char *key, size_t key_len) {
     return true;
   }
   return (st->dyn_hook_flags & scr_stream_dyn_hook_enum_bit(key, key_len)) != 0;
+}
+
+/* ScrStreamRefHooks.get_with_receiver: Reflect.get(w, hook, receiver) runs a
+ * defined accessor hook with the supplied receiver as `this`, not the
+ * capsule the property was defined on. */
+static ScrDyn *scr_stream_ref_get_receiver(const ScrDyn *capsule, const ScrStr *key,
+                                           const ScrDyn *receiver) {
+  if (capsule == NULL || capsule->kind != SCR_DYN_TYPED_REF || capsule->v.typed_ref.ptr == NULL)
+    return NULL;
+  if (!scr_stream_capsule_is_stream(capsule)) return NULL;
+  ScrStream *stream = capsule->v.typed_ref.ptr;
+  ScrDyn **hook = scr_stream_dyn_hook_slot(stream->st, key->data, key->len, NULL);
+  if (hook == NULL) return NULL;
+  ScrDyn **get_slot = scr_stream_dyn_hook_get_slot(stream->st, key->data, key->len);
+  if (*hook == NULL && (get_slot == NULL || *get_slot == NULL))
+    return scr_stream_option_hook(stream, key->data, key->len);
+  if (get_slot != NULL && *get_slot != NULL) {
+    ScrDyn *getter = *get_slot;
+    if (getter->kind == SCR_DYN_UNDEF) return scr_dyn_retain(getter);
+    ScrDyn *fn = scr_dyn_retain(getter);
+    ScrDyn *self = receiver != NULL
+                       ? scr_dyn_retain((ScrDyn *)receiver)
+                       : (stream->st->hook_owner != NULL
+                              ? scr_dyn_retain(stream->st->hook_owner)
+                              : scr_dyn_retain(scr_dyn_undefined()));
+    scr_dyn_this_push_dyn(self);
+    ScrDyn *result = scr_dyn_call(fn, NULL, 0, "getter");
+    scr_dyn_this_pop();
+    scr_dyn_release(self);
+    scr_dyn_release(fn);
+    if (result == NULL && scr_exc_pending()) return NULL;
+    return result != NULL ? result : scr_dyn_retain(scr_dyn_undefined());
+  }
+  return scr_dyn_retain(*hook);
 }
 
 static int scr_stream_ref_member(void *p, const char *key, size_t key_len, ScrDyn **value) {

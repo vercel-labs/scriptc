@@ -4290,6 +4290,11 @@ export class Lowerer {
   readonly symbolFieldIdentities = new Map<string, (ts.Symbol | string)[]>();
   readonly httpClientFnBindings = new Map<ts.Symbol, HttpClientFnBinding>();
   streamPropMutatedSyms: Set<ts.Symbol> | null = null;
+  /** Whether some source can read one of the five underscore stream hooks
+   * dynamically (a scan of the program's modules, computed when first
+   * needed). Only then are the inline option callbacks lowered a second
+   * time as their readable shadows. */
+  streamHookShadowsNeeded: boolean | null = null;
   /** Whether some source reads process.exitCode (processReadsExitCode). */
   readsExitCode: boolean | null = null;
   /** Whether some source replaces a process output stream's write method
@@ -7466,6 +7471,7 @@ export class Lowerer {
     "thenablesMayBeDefined",
     "unixListenReachable",
     "streamPropMutatedSyms",
+    "streamHookShadowsNeeded",
     "readsExitCode",
     "patchesStdio",
     "builtinAliasNames",

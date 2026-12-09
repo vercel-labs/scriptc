@@ -538,13 +538,113 @@ export function lowerNodeModuleCall(
   }
   const argumentNode = expr.arguments.nodes[0]!;
   const argument = lowerer.lowerExpr(argumentNode);
-  if (argument.type.kind !== "string") {
-    if (argument.type.kind === "dyn" || argument.type.kind === "union") {
-      lowerer.noLowering(
-        "module.isBuiltin with a runtime-polymorphic argument",
-        argumentNode,
-        "narrow the module name to a string first; statically non-string values return false",
-      );
+  const accepted = NODE_BUILTIN_MODULES_V24.flatMap((name) =>
+    name.startsWith("node:") ? [name] : [name, `node:${name}`],
+  );
+  const argumentType = argument.type;
+  if (argumentType.kind !== "string") {
+    // Node's isBuiltin answers false for every non-string value, whatever its
+    // kind (undefined, null, numbers, bigints, booleans, symbols, objects,
+    // arrays, functions and boxed strings), and never throws for them. A
+    // TypeScript parameter declared `string` may still hold a missing element
+    // at run time (the optional-read analysis widens its storage), so the
+    // argument arrives as a union or a checked-dynamic value here. Match
+    // Node: the string arm checks the builtin table, every other arm is false.
+    if (argumentType.kind === "union") {
+      const tag = lowerer.armTag(argumentType.unionId, STRING);
+      const slot = lowerer.declareHiddenLocal("%builtinArg", argumentType);
+      const ref = (): IrExpr => varRef(slot.id, argumentType, loc);
+      let result: IrExpr = boolLit(false, loc);
+      if (tag >= 0) {
+        const stringSlot = lowerer.declareHiddenLocal("%builtinName", STRING);
+        const narrowed: IrExpr = {
+          kind: "unionNarrow",
+          unionId: argumentType.unionId,
+          tag,
+          value: ref(),
+          type: STRING,
+          loc,
+        };
+        result = {
+          kind: "ternary",
+          cond: {
+            kind: "unionIsTag",
+            unionId: argumentType.unionId,
+            tag,
+            negated: false,
+            value: ref(),
+            type: BOOL,
+            loc,
+          },
+          then: {
+            kind: "seqExpr",
+            stmts: [{ kind: "varDecl", localId: stringSlot.id, init: narrowed, loc }],
+            result: builtinNameTest(() => varRef(stringSlot.id, STRING, loc), accepted, loc),
+            type: BOOL,
+            loc,
+          },
+          else_: boolLit(false, loc),
+          type: BOOL,
+          loc,
+        };
+      }
+      return {
+        kind: "seqExpr",
+        stmts: [{ kind: "varDecl", localId: slot.id, init: argument, loc }],
+        result,
+        type: BOOL,
+        loc,
+      };
+    }
+    if (argumentType.kind === "dyn") {
+      // `typeof value === "string"` decides first (a boxed String object is
+      // an object in Node, so it is false); only the string arm converts the
+      // value, once, and compares it.
+      const slot = lowerer.declareHiddenLocal("%builtinArg", DYN);
+      const ref = (): IrExpr => varRef(slot.id, DYN, loc);
+      const stringSlot = lowerer.declareHiddenLocal("%builtinName", STRING);
+      const typeOf: IrExpr = {
+        kind: "libCall",
+        fn: "dyn.typeof",
+        args: [ref()],
+        type: STRING,
+        loc,
+      };
+      const isString: IrExpr = {
+        kind: "strEq",
+        negated: false,
+        left: typeOf,
+        right: strLit("string", loc),
+        type: BOOL,
+        loc,
+      };
+      return {
+        kind: "seqExpr",
+        stmts: [{ kind: "varDecl", localId: slot.id, init: argument, loc }],
+        result: {
+          kind: "ternary",
+          cond: isString,
+          then: {
+            kind: "seqExpr",
+            stmts: [
+              {
+                kind: "varDecl",
+                localId: stringSlot.id,
+                init: lowerer.coerceInto(argumentNode, ref(), STRING),
+                loc,
+              },
+            ],
+            result: builtinNameTest(() => varRef(stringSlot.id, STRING, loc), accepted, loc),
+            type: BOOL,
+            loc,
+          },
+          else_: boolLit(false, loc),
+          type: BOOL,
+          loc,
+        },
+        type: BOOL,
+        loc,
+      };
     }
     return {
       kind: "seqExpr",
@@ -555,10 +655,6 @@ export function lowerNodeModuleCall(
     };
   }
   const slot = lowerer.declareHiddenLocal("%builtinName", STRING);
-  const ref = (): IrExpr => varRef(slot.id, STRING, loc);
-  const accepted = NODE_BUILTIN_MODULES_V24.flatMap((name) =>
-    name.startsWith("node:") ? [name] : [name, `node:${name}`],
-  );
   let staticArgument: ts.Expression = argumentNode;
   while (
     ts.isParenthesizedExpression(staticArgument) ||
@@ -571,25 +667,31 @@ export function lowerNodeModuleCall(
   if (ts.isStringLiteralLike(staticArgument)) {
     return boolLit(accepted.includes(staticArgument.text), loc);
   }
+  return {
+    kind: "seqExpr",
+    stmts: [{ kind: "varDecl", localId: slot.id, init: argument, loc }],
+    result: builtinNameTest(() => varRef(slot.id, STRING, loc), accepted, loc),
+    type: BOOL,
+    loc,
+  };
+}
+
+/** `accepted.includes(value)` over the accepted builtin spellings, as a
+ * chain of string comparisons. `value` is read once per comparison. */
+function builtinNameTest(value: () => IrExpr, accepted: readonly string[], loc: SrcLoc): IrExpr {
   let result: IrExpr = boolLit(false, loc);
   for (let i = accepted.length - 1; i >= 0; i--) {
     const equal: IrExpr = {
       kind: "strEq",
       negated: false,
-      left: ref(),
+      left: value(),
       right: strLit(accepted[i]!, loc),
       type: BOOL,
       loc,
     };
     result = { kind: "logical", op: "||", left: equal, right: result, type: BOOL, loc };
   }
-  return {
-    kind: "seqExpr",
-    stmts: [{ kind: "varDecl", localId: slot.id, init: argument, loc }],
-    result,
-    type: BOOL,
-    loc,
-  };
+  return result;
 }
 
 /** The run-time arguments of scr_require.c's computed require and

@@ -465,20 +465,22 @@ export function archiveMembers(archive) {
 
 /** The unwind tail problems of every object file and archive member under
  * `root`, as "<path>: <problem>" lines. */
-export async function unwindTailProblemsUnder(root) {
+export async function unwindTailProblemsUnder(root, shouldCheck = () => true) {
   const problems = [];
   const visit = async (directory) => {
     const entries = await readdir(directory, { withFileTypes: true });
     for (const entry of entries.sort((a, b) => (a.name < b.name ? -1 : 1))) {
       const path = join(directory, entry.name);
+      const rel = relative(root, path).replaceAll("\\", "/");
       if (entry.isDirectory()) await visit(path);
+      else if (!shouldCheck(rel)) continue;
       else if (entry.name.endsWith(".o"))
         for (const problem of unwindTailProblems(await readFile(path)))
-          problems.push(`${relative(root, path)}: ${problem}`);
+          problems.push(`${rel}: ${problem}`);
       else if (entry.name.endsWith(".a"))
         for (const member of archiveMembers(await readFile(path)))
           for (const problem of unwindTailProblems(member.data))
-            problems.push(`${relative(root, path)}(${member.name}): ${problem}`);
+            problems.push(`${rel}(${member.name}): ${problem}`);
     }
   };
   await visit(root);
@@ -486,9 +488,10 @@ export async function unwindTailProblemsUnder(root) {
 }
 
 /** Fail a pack build whose artifacts under `root` hold an object with an
- * unwind table that does not end with the unwind tail function's entry. */
-export async function assertUnwindTails(root) {
-  const problems = await unwindTailProblemsUnder(root);
+ * unwind table that does not end with the unwind tail function's entry.
+ * `shouldCheck` names the objects that must carry a table at all. */
+export async function assertUnwindTails(root, shouldCheck = () => true) {
+  const problems = await unwindTailProblemsUnder(root, shouldCheck);
   if (problems.length > 0)
     throw new Error(
       `runtime-pack artifacts whose unwind table depends on their other functions (${problems.length}):\n${problems.slice(0, 20).join("\n")}`,

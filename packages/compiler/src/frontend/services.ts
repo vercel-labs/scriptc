@@ -308,6 +308,31 @@ export class FrontendServices {
       declarations,
     );
   }
+  declaredReturns(
+    path: string,
+    source: string,
+    declarationPath: string,
+    declarationText: string,
+    moduleSpecifier: string,
+  ): syntax.NpmStaticOverloadRewrite | null {
+    this.ensureOpen();
+    // A package function the declarations type: an object literal with a
+    // container inferred from `new Map()`/`new Set()` carries `any` members
+    // the author typed. Other bodies keep their inference untouched.
+    if (
+      !source.includes("new Map(") &&
+      !source.includes("new Set(") &&
+      !source.includes("new WeakMap(") &&
+      !source.includes("new WeakSet(")
+    )
+      return null;
+    return syntax.applyNpmStaticDeclaredReturns(
+      this.parse(path, source, "js"),
+      source,
+      this.parse(declarationPath, declarationText, "ts"),
+      moduleSpecifier,
+    );
+  }
   declarationOverloads(
     path: string,
     source: string,

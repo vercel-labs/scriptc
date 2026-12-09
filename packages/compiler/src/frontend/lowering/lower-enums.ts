@@ -39,9 +39,10 @@
 import * as ts from "../ts7/adapter.js";
 import type { Lowerer } from "./lowerer.js";
 import { locOf } from "../program.js";
-import { BOOL, F64, type IrExpr, type IrStmt, STRING, UNDEFINED_T } from "../../ir/ir.js";
+import { BOOL, DYN, F64, type IrExpr, type IrStmt, STRING, UNDEFINED_T } from "../../ir/ir.js";
 import { nodeThrowExpr } from "../../ir/build.js";
 import { lowerEnumObjectInit } from "./enum-objects.js";
+import { tryLowerExpression } from "./expressions/try-lower-expression.js";
 
 /** The member's source-name text (identifiers and string-literal names —
  * the only name forms tsc allows on enum members). */
@@ -50,12 +51,24 @@ function memberNameText(member: ts.EnumMember): string {
   return ts.isIdentifier(n) || ts.isStringLiteralLike(n) ? n.text : ts.getTextOfNode(n);
 }
 
-/** Ambient: a `declare`d declaration, or one living in a .d.ts. */
+/** Ambient: a `declare`d declaration, one living in a .d.ts, or one nested
+ * in a `declare namespace` (the enclosing declaration is ambient too, and
+ * defines no runtime object). */
 function isAmbientEnumDecl(decl: ts.EnumDeclaration): boolean {
-  return (
+  if (
     (ts.getCombinedModifierFlags(decl) & ts.ModifierFlags.Ambient) !== 0 ||
     ts.getSourceFileOfNode(decl).isDeclarationFile
-  );
+  )
+    return true;
+  for (let p = decl.parent; p !== undefined; p = p.parent) {
+    if (
+      ts.isModuleDeclaration(p) &&
+      (ts.getCombinedModifierFlags(p) & ts.ModifierFlags.Ambient) !== 0
+    )
+      return true;
+    if (ts.isSourceFile(p)) break;
+  }
+  return false;
 }
 
 /** An ambient enum whose declaration file is the type companion of a
@@ -179,6 +192,37 @@ function isNumberKeyType(type: ts.Type): boolean {
   );
 }
 
+/** The identifier a property chain's member reads are rooted at. */
+function enumReceiverRoot(e: ts.Expression): ts.Expression {
+  let root = e;
+  while (
+    (ts.isPropertyAccessExpression(root) && !root.questionDotToken) ||
+    ts.isParenthesizedExpression(root)
+  )
+    root = root.expression;
+  return root;
+}
+
+/** Whether the property chain `e` is rooted at an expression that lowers to
+ * a runtime value, so its members are ordinary property reads. */
+function enumReceiverRootHasValue(lowerer: Lowerer, e: ts.Expression): boolean {
+  const root = enumReceiverRoot(e);
+  if (!ts.isIdentifier(root)) return false;
+  const sym = lowerer.resolveValueSymbol(root);
+  if (!sym) return false;
+  // A `declare namespace` root names no runtime object: its members are
+  // missing at run time, the ambient enum's own stance below.
+  const decl = sym.valueDeclaration;
+  if (
+    decl !== undefined &&
+    ts.isModuleDeclaration(decl) &&
+    ((ts.getCombinedModifierFlags(decl) & ts.ModifierFlags.Ambient) !== 0 ||
+      ts.getSourceFileOfNode(decl).isDeclarationFile)
+  )
+    return false;
+  return tryLowerExpression(lowerer, root) !== null;
+}
+
 /** One member read, folded to its constant — or the ambient/computed
  * stories (see the module comment). `expr` is the access carrying the
  * source span; `member` the resolved member declaration. */
@@ -203,12 +247,29 @@ function lowerEnumMemberRead(
     // `declare const __VERSION__` stance: ReferenceError at the access.
     const sf = ts.getSourceFileOfNode(enumDecl);
     if (lowerer.isStdlibFile(sf)) return null;
+    // An enum nested in a namespace describes a member of the namespace's
+    // runtime object (`export declare namespace proto { namespace History {
+    // enum Kind … } }` paired with a JavaScript value): the member read is
+    // an ordinary property read on that object, not the ReferenceError a
+    // root ambient enum declaration takes. Only when the receiver chain's
+    // root lowers to a value: a namespace that exists only as a declaration
+    // (`declare namespace N { enum E … }`) has no object to read.
+    if (
+      ts.isModuleBlock(enumDecl.parent) &&
+      ts.isModuleDeclaration(enumDecl.parent.parent) &&
+      enumReceiverRootHasValue(lowerer, expr.expression)
+    )
+      return null;
     const declared = lowerer.mapTypeOf(lowerer.typeOf(expr));
     if (!declared || declared.kind === "void") return null;
+    // Node's ReferenceError names the root of the member chain: the enum
+    // itself for a root declaration, the namespace for `N.E.A`.
+    const root = enumReceiverRoot(expr.expression);
+    const missing = ts.isIdentifier(root) ? root.text : enumDecl.name.text;
     return {
       kind: "libCall",
       fn: "global.undefRead",
-      args: [{ kind: "strLit", value: enumDecl.name.text, type: STRING, loc }],
+      args: [{ kind: "strLit", value: missing, type: STRING, loc }],
       type: declared,
       loc,
     };
@@ -241,15 +302,32 @@ function lowerEnumReverseRead(
 ): IrExpr | null {
   const loc = locOf(expr);
   const enumName = ts.symbolName(recvSym);
-  // Ambient: no object exists — the member-read stance.
+  // Ambient: no object exists — the member-read stance. A member read
+  // through a namespace whose value exists at run time is an ordinary
+  // keyed read on that object instead (the declaration is ambient but the
+  // namespace value is not).
   if (decls.every((d) => isAmbientEnumDecl(d))) {
     if (decls.some((d) => lowerer.isStdlibFile(ts.getSourceFileOfNode(d)))) {
       return null;
     }
+    if (enumReceiverRootHasValue(lowerer, expr.expression)) {
+      // The namespace value is the object: read the key from it, answering
+      // whatever it holds (a plain JavaScript object paired with the
+      // declaration may carry neither a reverse mapping nor a member).
+      return {
+        kind: "dynKeyGet",
+        value: lowerer.coerceToExpected(lowerer.lowerExpr(expr.expression), DYN),
+        key: lowerer.coerceToExpected(lowerer.lowerExpr(key), DYN),
+        type: DYN,
+        loc,
+      };
+    }
+    const root = enumReceiverRoot(expr.expression);
+    const missing = ts.isIdentifier(root) ? root.text : enumName;
     return {
       kind: "libCall",
       fn: "global.undefRead",
-      args: [{ kind: "strLit", value: enumName, type: STRING, loc }],
+      args: [{ kind: "strLit", value: missing, type: STRING, loc }],
       type: STRING,
       loc,
     };

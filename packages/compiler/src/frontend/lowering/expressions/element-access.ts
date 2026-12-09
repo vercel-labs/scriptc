@@ -13,6 +13,7 @@ import {
 } from "../undefined-index.js";
 import { callableBox, isCallableTableValue } from "../callable-properties.js";
 import { type Lowerer, jsFuncNameOf, neverTaintedJsType } from "../lowerer.js";
+import { convertingUseOf } from "../lower-exprs.js";
 import {
   BOOL,
   DYN,
@@ -54,7 +55,9 @@ import {
   withModuleClassReceiverLoad,
 } from "../lower-node-module.js";
 import { lowerModuleNamespaceElement } from "../module-namespace-elements.js";
+import { exactGlobalObjectMember, nodeGlobalObjectOf } from "../node-value-reads.js";
 import { type CompoundOp, stdlibGlobalNameOf } from "../surfaces.js";
+import { jsGlobalValueByName } from "../global-values.js";
 import { globalSymbolKey } from "./global-symbols.js";
 import {
   HOST_GLOBAL_PROTOTYPE_MEMBERS,
@@ -148,6 +151,7 @@ import {
 } from "../class-prototypes.js";
 import { isClassCallback } from "../class-callbacks.js";
 import {
+  elementAccessorFieldTarget,
   isKeyedFieldAccess,
   keyedFieldRead,
   keyedFieldWrite,
@@ -203,9 +207,41 @@ function classKeyedReadResult(
   expr: ts.ElementAccessExpression,
   read: IrExpr,
 ): IrExpr {
+  const declared = declaredMemberRead(lowerer, expr, read);
+  if (declared !== null) return declared;
   const indexValue = lowerer.classIndexSignatureRead(expr);
   const optional = indexValue ? lowerer.withUndefinedArmOf(indexValue) : null;
   return optional ? lowerer.coerceInto(expr, read, optional) : lowerer.maybeNarrow(read, expr);
+}
+
+/** A bracket read whose LITERAL key names a declared member (`list["length"]`,
+ * `list["item"]`) reads that member at its own type, not the index
+ * signature's value type; null for any other key. */
+function declaredMemberRead(
+  lowerer: Lowerer,
+  expr: ts.ElementAccessExpression,
+  read: IrExpr,
+): IrExpr | null {
+  const literalKey = lowerer.foldedStringKeyOf(expr.argumentExpression);
+  if (literalKey === null) return null;
+  const receiverType = lowerer.checker.getNonNullableType(lowerer.typeOf(expr.expression));
+  return lowerer.checker.getPropertyOfType(receiverType, literalKey) !== undefined
+    ? lowerer.maybeNarrow(read, expr)
+    : null;
+}
+
+/** The value type of the receiver's checker-type index signature(s), if it
+ * declares one. A checked-dynamic receiver built from such a type (a
+ * Proxy-backed interface, say) answers a missing key with undefined, so the
+ * read keeps the value type armed with undefined instead of forcing the
+ * checker's present-key type (which would throw for a missing index). */
+function receiverIndexValueType(
+  lowerer: Lowerer,
+  receiver: ts.Expression,
+  key: ts.Expression,
+): IrType | null {
+  const info = lowerer.indexSignatureForRead(lowerer.typeOf(receiver), key);
+  return info === undefined ? null : lowerer.mapTypeOf(info.type);
 }
 
 /** The well-known symbols `Symbol[name]` answers. */
@@ -226,6 +262,189 @@ const SYMBOL_WELL_KNOWN_NAMES = [
   "dispose",
   "asyncDispose",
 ];
+
+/** The members `computedConstructorMemberValue` answers for a bare builtin
+ * constructor global, in the order its property spellings lower them. The
+ * lists are per owner: a name is a static of the constructor that has it, so
+ * a key one list answers is not answered for the other. */
+const COMPUTED_CONSTRUCTOR_MEMBERS: Readonly<Record<"Symbol" | "Array", readonly string[]>> = {
+  Symbol: ["for", "keyFor", ...SYMBOL_WELL_KNOWN_NAMES, "name", "length"],
+  Array: ["isArray", "from", "fromAsync", "of", "name", "length", "prototype"],
+};
+
+/** The members of `owner` whose computed read keeps a refusing function, with
+ * Node's length for it: Array's statics the property spelling has no compiled
+ * value for. Symbol has none — every name Node's `Symbol` does not define is
+ * absent from the constructor, so its read answers the constructor value's
+ * own property (undefined, or the value the program stored there). */
+const COMPUTED_CONSTRUCTOR_REFUSALS: Readonly<
+  Record<"Symbol" | "Array", Readonly<Record<string, number>>>
+> = {
+  Symbol: {},
+  Array: { fromAsync: 1, of: 0 },
+};
+
+/** The value `member` of the builtin constructor global `owner` reads: the
+ * compiler's own value for the statics and well-known symbols, the
+ * constructor's `name` and `length`, and Array's `prototype`. Null for a
+ * member no compiled value is produced for, which the caller reads off the
+ * constructor value itself. */
+function computedConstructorMemberValue(
+  lowerer: Lowerer,
+  owner: "Symbol" | "Array",
+  member: string,
+  loc: SrcLoc,
+): IrExpr | null {
+  if (member === "name") return { kind: "strLit", value: owner, type: STRING, loc };
+  if (member === "length")
+    return { kind: "numLit", value: owner === "Array" ? 1 : 0, type: F64, loc };
+  if (owner === "Array" && member === "prototype")
+    return { kind: "libCall", fn: "dyn.arrayPrototype", args: [], type: DYN, loc };
+  const value = constructorStaticValue(lowerer, owner, member, loc);
+  if (value !== null) return value;
+  const refusals = COMPUTED_CONSTRUCTOR_REFUSALS[owner];
+  const refusedLength = Object.hasOwn(refusals, member) ? refusals[member] : undefined;
+  if (refusedLength === undefined) return null;
+  // The array constructor's members without a compiled value keep the
+  // refusal their property spelling has, as a function of Node's name and
+  // length.
+  const lifted = `%globalComputed.${owner}.${member}`;
+  const diag = unsupportedDiag("SC1090", loc, `${owner}.${member} through a computed member read`);
+  defineRefusingFunction(lowerer, lifted, diag, `${diag.message} [SC1090]`, loc);
+  return refusingFunctionRef(lifted, member, refusedLength, loc);
+}
+
+/** Reads the member `key` of the builtin constructor global `owner` for a
+ * key the compiler cannot fold, evaluating `key` once. The members the
+ * property spelling produces answer their compiled values; every other key
+ * is read off the constructor value itself, which is where the program's
+ * own members live (`Array.customProp = 1`, a custom symbol key). For
+ * `Array`, a `Symbol.species` key with no own value answers the
+ * constructor, as the property's getter does. */
+function computedConstructorKeyedRead(
+  lowerer: Lowerer,
+  owner: "Symbol" | "Array",
+  receiver: IrExpr,
+  key: IrExpr,
+  loc: SrcLoc,
+): IrExpr {
+  const name = `%computedGlobalRead.${owner}`;
+  if (lowerer.liftedFnNamed(name) === undefined) {
+    const value = varRef("value", DYN, loc);
+    const keyRef = varRef("key", DYN, loc);
+    const body: IrStmt[] = [];
+    const symbolKey: IrExpr = {
+      kind: "dynTest",
+      test: "symbol",
+      value: keyRef,
+      type: BOOL,
+      loc,
+    };
+    if (owner === "Array") {
+      const member = varRef("member", DYN, loc);
+      body.push({
+        kind: "if",
+        cond: symbolKey,
+        then: [
+          {
+            kind: "varDecl",
+            localId: "member",
+            init: { kind: "dynKeyGet", value, key: keyRef, type: DYN, loc },
+            loc,
+          },
+          {
+            kind: "if",
+            cond: {
+              kind: "logical",
+              op: "&&",
+              left: {
+                kind: "dynScalarEq",
+                left: keyRef,
+                right: lowerer.coerceToExpected(
+                  {
+                    kind: "libCall",
+                    fn: "sym.wellKnown",
+                    args: [{ kind: "strLit", value: "species", type: STRING, loc }],
+                    type: { kind: "symbol" },
+                    loc,
+                  },
+                  DYN,
+                ),
+                type: BOOL,
+                loc,
+              },
+              right: { kind: "dynTest", test: "undefined", value: member, type: BOOL, loc },
+              type: BOOL,
+              loc,
+            },
+            then: [{ kind: "return", value, loc }],
+            else_: null,
+            loc,
+          },
+          { kind: "return", value: member, loc },
+        ],
+        else_: null,
+        loc,
+      });
+    } else {
+      body.push({
+        kind: "if",
+        cond: symbolKey,
+        then: [
+          {
+            kind: "return",
+            value: { kind: "dynKeyGet", value, key: keyRef, type: DYN, loc },
+            loc,
+          },
+        ],
+        else_: null,
+        loc,
+      });
+    }
+    for (const member of COMPUTED_CONSTRUCTOR_MEMBERS[owner]) {
+      const valueExpr = computedConstructorMemberValue(lowerer, owner, member, loc);
+      if (valueExpr === null) continue;
+      body.push({
+        kind: "if",
+        cond: {
+          kind: "dynScalarEq",
+          left: keyRef,
+          right: lowerer.coerceToExpected(
+            { kind: "strLit", value: member, type: STRING, loc },
+            DYN,
+          ),
+          type: BOOL,
+          loc,
+        },
+        then: [{ kind: "return", value: lowerer.coerceToExpected(valueExpr, DYN), loc }],
+        else_: null,
+        loc,
+      });
+    }
+    body.push({
+      kind: "return",
+      value: { kind: "dynKeyGet", value, key: keyRef, type: DYN, loc },
+      loc,
+    });
+    const locals = [
+      { id: "value", name: "value", type: DYN, mutable: false },
+      { id: "key", name: "key", type: DYN, mutable: false },
+    ];
+    if (owner === "Array") locals.push({ id: "member", name: "member", type: DYN, mutable: false });
+    lowerer.liftedFns.push({
+      name,
+      params: [
+        { localId: "value", name: "value", type: DYN },
+        { localId: "key", name: "key", type: DYN },
+      ],
+      locals,
+      returnType: DYN,
+      body,
+      loc,
+    });
+  }
+  return { kind: "call", callee: name, args: [receiver, key], type: DYN, loc };
+}
 
 export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpression): IrExpr {
   // The bracket spelling of the mutableBuffers fact (`b["transfer"]()`,
@@ -453,89 +672,46 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
       loc,
     };
   }
-  // A computed member read on a bare builtin global whose members are values the compiler already
-  // produces: Symbol's well-known symbols and Array's statics. The object literal holds exactly the
-  // members the property spelling reads, so a computed key answers the same value and a key the
-  // global does not carry answers undefined, as Node does.
+  // A computed member read on a bare builtin global whose members are values
+  // the compiler produces: Symbol's statics and well-known symbols, Array's
+  // statics and function metadata. A folded key that names one of them reads
+  // the value its property spelling lowers to. Every other key reads the
+  // constructor value the property spelling reads (the object the program's
+  // own members live on); a key the compiler cannot fold is dispatched by its
+  // runtime value, evaluated once.
   if (!expr.questionDotToken && (globalName === "Symbol" || globalName === "Array")) {
     const loc = locOf(expr);
-    const fields: { key: IrExpr; value: IrExpr }[] = [];
-    const field = (name: string, value: IrExpr): void => {
-      fields.push({
-        key: { kind: "strLit", value: name, type: STRING, loc },
-        value: lowerer.coerceToExpected(value, DYN),
-      });
-    };
-    const refusing = (member: string, length: number): void => {
-      const lifted = `%globalComputed.${globalName}.${member}`;
-      const diag = unsupportedDiag(
-        "SC1090",
-        loc,
-        `${globalName}.${member} through a computed member read`,
-      );
-      defineRefusingFunction(lowerer, lifted, diag, `${diag.message} [SC1090]`, loc);
-      field(member, refusingFunctionRef(lifted, member, length, loc));
-    };
-    if (globalName === "Symbol") {
-      // for/keyFor keep their real functions; the well-known symbols are the interned values.
-      for (const name of ["for", "keyFor"]) {
-        const value = constructorStaticValue(lowerer, "Symbol", name, loc);
-        if (value !== null) field(name, value);
-        else refusing(name, 1);
-      }
-      for (const name of SYMBOL_WELL_KNOWN_NAMES) {
-        field(name, {
+    const owner = globalName;
+    // The constructor value the property spelling reads, lowered only when a
+    // key needs it: a folded member the compiler answers with its own value
+    // reads that value directly (this is the only path in a library build,
+    // which installs no runtime statics lookup).
+    const receiver = (): IrExpr =>
+      lowerer.coerceToExpected(
+        jsGlobalValueByName(lowerer, owner, loc, false) ?? {
           kind: "libCall",
-          fn: "sym.wellKnown",
-          args: [{ kind: "strLit", value: name, type: STRING, loc }],
-          type: { kind: "symbol" },
+          fn: owner === "Array" ? "dyn.arrayConstructor" : "dyn.globalConstructor",
+          args: owner === "Array" ? [] : [{ kind: "strLit", value: owner, type: STRING, loc }],
+          type: DYN,
           loc,
-        });
-      }
-    } else {
-      const isArray = constructorStaticValue(lowerer, "Array", "isArray", loc);
-      if (isArray !== null) field("isArray", isArray);
-      const from = constructorStaticValue(lowerer, "Array", "from", loc);
-      if (from !== null) field("from", from);
-      else refusing("from", 1);
-      refusing("fromAsync", 1);
-      refusing("of", 0);
+        },
+        DYN,
+      );
+    const folded = lowerer.foldedStringKeyOf(expr.argumentExpression);
+    if (folded !== null) {
+      const member = computedConstructorMemberValue(lowerer, owner, folded, loc);
+      if (member !== null) return member;
+      return {
+        kind: "dynKeyGet",
+        value: receiver(),
+        key: { kind: "strLit", value: folded, type: STRING, loc },
+        type: DYN,
+        loc,
+      };
     }
-    // Every constructor function answers `name` and `length`, and Array answers
-    // its own prototype object; the replacement object carries them too, so a
-    // computed key reads the value the property spelling does.
-    field("name", { kind: "strLit", value: globalName, type: STRING, loc });
-    field("length", { kind: "numLit", value: globalName === "Array" ? 1 : 0, type: F64, loc });
-    if (globalName === "Array")
-      field("prototype", { kind: "libCall", fn: "dyn.arrayPrototype", args: [], type: DYN, loc });
-    // Array's @@species getter answers the constructor itself; a SYMBOL key is a
-    // legal computed key, and the holder stores it as one (a symbol key typed
-    // IR would fail validation, so the key is the checked-dynamic form).
-    if (globalName === "Array")
-      fields.push({
-        key: lowerer.coerceToExpected(
-          {
-            kind: "libCall",
-            fn: "sym.wellKnown",
-            args: [{ kind: "strLit", value: "species", type: STRING, loc }],
-            type: { kind: "symbol" },
-            loc,
-          },
-          DYN,
-        ),
-        value: lowerer.coerceToExpected(
-          { kind: "libCall", fn: "dyn.arrayConstructor", args: [], type: DYN, loc },
-          DYN,
-        ),
-      });
-    const holder: IrExpr = { kind: "dynObjLit", fields, type: DYN, loc };
     const key = lowerer.lowerExpr(expr.argumentExpression);
-    // A string key keeps the interned string read; every other key (a symbol,
-    // a number, a checked-dynamic value) takes the computed-key form, which is
-    // the ToPropertyKey Node applies.
-    const keyExpr: IrExpr =
-      key.type.kind === "string" ? key : lowerer.coerceInto(expr.argumentExpression, key, DYN);
-    return { kind: "dynKeyGet", value: holder, key: keyExpr, type: DYN, loc };
+    const keyExpr = lowerer.coerceInto(expr.argumentExpression, key, DYN);
+    return computedConstructorKeyedRead(lowerer, owner, receiver(), keyExpr, loc);
   }
   // `req.headers["x-name"]` — the computed twin of `req.headers.host`
   // (the server spoke owns both; the envGet precedent).
@@ -570,6 +746,25 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
         loc: locOf(expr),
       };
       return lowerer.maybeNarrow(get, expr);
+    }
+  }
+  // A constant-key member read of a Node global object in a JavaScript
+  // source answers what the exact global-member table has (`process.type` is
+  // undefined, `process["debugPort"]` is 9229). The object is always
+  // defined, so the optional step of `process?.["type"]` cannot
+  // short-circuit. A member the table does not answer exactly falls through
+  // to the ordinary member read below, so a function the receiver object
+  // carries at run time (`crypto.subtle["digest"]`) is that function rather
+  // than a refusing value.
+  if (
+    (expr.questionDotToken === undefined || lowerer.chainHandled.has(expr)) &&
+    isJsSourceFile(ts.getSourceFileOfNode(expr))
+  ) {
+    const object = nodeGlobalObjectOf(lowerer, expr.expression);
+    const key = lowerer.foldedStringKeyOf(expr.argumentExpression);
+    if (object !== null && key !== null) {
+      const value = exactGlobalObjectMember(lowerer, object, key, expr, locOf(expr));
+      if (value !== null) return value;
     }
   }
   // Expando function members in element clothing (`foo[strMem]`,
@@ -1119,7 +1314,12 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
     // A generic mapped type can stay unresolved at this body use even
     // though its instantiated parameter has a concrete record ABI.
     // Dispatch from that stored shape, as the array fallback below does.
-    if (receiverIr === null && obj.type.kind === "record") {
+    // A UNION checker type does the same where the lowering stored a
+    // record: the regex named-groups projection is typed `{ [key: string]:
+    // string } | undefined` by the checker but lowers to one record (its
+    // helper throws Node's TypeError for the unit arms), so a keyed read
+    // reads that record rather than refusing.
+    if ((receiverIr === null || receiverIr.kind === "union") && obj.type.kind === "record") {
       const shape = lowerer.shapes.get(obj.type.shapeId);
       const index = tupleLiteralIndex(expr.argumentExpression);
       const field =
@@ -1167,8 +1367,46 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
           type: DYN,
           loc: locOf(expr),
         };
-        return obj.type.kind === "object"
-          ? classKeyedReadResult(lowerer, expr, read)
+        if (obj.type.kind === "object") return classKeyedReadResult(lowerer, expr, read);
+        // A literal key naming a DECLARED member (`list["length"]`,
+        // `list["item"]`) reads that member at its own type; only keys the
+        // index signature answers take the index value type.
+        const declared = declaredMemberRead(lowerer, expr, read);
+        if (declared !== null) return declared;
+        // An interface with an index signature answers a missing key with
+        // undefined; keep the value type armed with undefined, as a class
+        // instance's checked-dynamic view does. A non-null assertion is the
+        // explicit proven-present form (`record[key]!`): `!` performs no
+        // check, so a numeric consumer coerces the direct read (ToNumber
+        // answers NaN for undefined, as Node computes), while a use that
+        // lets the value escape keeps the index value's undefined arm.
+        const assertion =
+          ts.isNonNullExpression(expr.parent) && expr.parent.expression === expr
+            ? expr.parent
+            : null;
+        if (assertion !== null && convertingUseOf(lowerer, assertion) === "number")
+          return lowerer.maybeNarrow(read, expr);
+        const indexValue = receiverIndexValueType(
+          lowerer,
+          expr.expression,
+          expr.argumentExpression,
+        );
+        // A container index value behind `!` takes the assertion as the
+        // presence proof: escaping it as the record/class/array itself is
+        // what the program asked for, and the store paths below have no
+        // union receiver. Scalar values keep the missing-key arm, which is
+        // what a numeric, string or typeof consumer observes in Node.
+        const container =
+          indexValue !== null &&
+          (indexValue.kind === "record" ||
+            indexValue.kind === "object" ||
+            indexValue.kind === "array");
+        const optional =
+          indexValue !== null && !(assertion !== null && container)
+            ? lowerer.withUndefinedArmOf(indexValue)
+            : null;
+        return optional !== null
+          ? lowerer.coerceInto(expr, read, optional)
           : lowerer.maybeNarrow(read, expr);
       }
     }
@@ -1295,11 +1533,11 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
     }
     // A checker-`any` receiver that lowers to a string (an implicit-any
     // package parameter specialized for a string argument) indexes the
-    // string the same way.
-    if (
-      receiverIr?.kind === "string" ||
-      (receiverIr === null && receiver?.type.kind === "string")
-    ) {
+    // string the same way. A string parameter's storage may be a union the
+    // checker declares as `string` (runtime-optional storage widens a
+    // parameter so a missing argument holds undefined); the lowered value
+    // narrows back to string, and it indexes like any string receiver.
+    if (receiverIr?.kind === "string" || receiver?.type.kind === "string") {
       // An indexed string property is absent for non-integer and missing
       // indexes. charAt has different coercion and out-of-range semantics.
       const recv = lowerer.lowerExpr(expr.expression);
@@ -1345,6 +1583,39 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
           locOf(expr),
         );
       }
+      // A stored string | undefined receiver whose read the bounds proof
+      // covers: the guard that proved the index is in bounds also read the
+      // receiver's length, so a read that is reached has the string arm and
+      // names a code unit. Read it directly: no union wrapper, bounds test,
+      // integrality test or unit-arm throw remains in the loop.
+      if (
+        index.type.kind === "f64" &&
+        recv.type.kind === "union" &&
+        lowerer.stringIndexBounds.inBounds(expr)
+      ) {
+        const tag = lowerer.armTag(recv.type.unionId, STRING);
+        const present = lowerer.unions
+          .get(recv.type.unionId)
+          ?.arms.filter((arm) => !isUnitType(arm));
+        if (tag >= 0 && present?.length === 1 && present[0]?.kind === "string") {
+          const text: IrExpr = {
+            kind: "unionNarrow",
+            unionId: recv.type.unionId,
+            tag,
+            value: recv,
+            type: STRING,
+            loc: locOf(expr.expression),
+          };
+          return {
+            kind: "strIntrinsic",
+            method: "charAt",
+            receiver: text,
+            args: [index],
+            type: STRING,
+            loc: locOf(expr),
+          };
+        }
+      }
       // The checker narrowed the receiver to string, but its stored value
       // is still the union (an array-derived binding, a typeof guard).
       if (index.type.kind === "f64") {
@@ -1352,7 +1623,6 @@ export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpre
           lowerer,
           recv,
           index,
-          expr.argumentExpression,
           lowerer.withUndefinedArm(STRING),
           locOf(expr),
         );
@@ -2745,6 +3015,18 @@ export function lowerElementCompoundParts(
   if (isKeyedFieldAccess(lowerer, target))
     return { expr: lowerFieldCompoundValue(lowerer, target, op, expr.right, loc), stmts: null };
   const checked = lowerer.lowerExpr(target.expression);
+  // `n["x"] op= v` on an accessor property: the bracket spelling of the
+  // dot compound — the accessor's getter, then RHS, then setter.
+  {
+    const accessorTarget = elementAccessorFieldTarget(lowerer, target, checked);
+    if (accessorTarget)
+      return {
+        expr: lowerFieldCompoundValue(lowerer, target, op, expr.right, loc, accessorTarget, () =>
+          lowerer.lowerExpr(target.argumentExpression),
+        ),
+        stmts: null,
+      };
+  }
   // A typed callable's element is its own-property table entry: the same
   // read-modify-write the checked-dynamic receiver takes, through the
   // identity-preserving box (`fn[k] += 1`, `fn[k] -= 1`).
@@ -3305,6 +3587,33 @@ export function lowerElementWrite(lowerer: Lowerer, expr: ts.BinaryExpression): 
         kind: "exprStmt",
         expr: lowerDynMemberAssignment(lowerer, expr, receiver),
         loc: locOf(expr),
+      };
+    }
+  }
+  // `C["x"] = v` on a static accessor: the bracket spelling of the dot
+  // write — the setter runs with the class as `this`.
+  if (
+    checkedReceiver?.type.kind === "classval" ||
+    (checkedReceiver?.type.kind === "union" && hasClassPayload(lowerer, checkedReceiver.type))
+  ) {
+    const loc = locOf(expr);
+    const receiver = checkedReceiver ?? lowerer.lowerExpr(target.expression);
+    const accessorTarget = elementAccessorFieldTarget(lowerer, target, receiver);
+    if (accessorTarget) {
+      /* The receiver, then the computed key (which may have effects, and
+       * names the accessor through its type alone), then the value. */
+      const held = lowerer.declareHiddenLocal("%accessorReceiver", receiver.type);
+      accessorTarget.obj = varRef(held.id, receiver.type, loc);
+      const key = lowerer.lowerExpr(target.argumentExpression);
+      const value = lowerer.lowerExprExpecting(expr.right, accessorTarget.fieldType);
+      return {
+        kind: "block",
+        body: [
+          { kind: "varDecl", localId: held.id, init: receiver, loc },
+          { kind: "exprStmt", expr: key, loc },
+          lowerer.fieldSetStmt(accessorTarget, value, loc, target),
+        ],
+        loc,
       };
     }
   }

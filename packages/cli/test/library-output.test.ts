@@ -169,6 +169,45 @@ test("library identity source stays private and cannot overwrite a sidecar", asy
     expect(additiveIr.stderr).not.toContain("deprecated");
     expect(additiveIr.stderr).not.toContain("use --emit=ir");
     expect(await readFile(join(outDir, "lib.lib.ir.json"), "utf8")).toContain('"irVersion"');
+
+    // --print=diagnostics replaces the archive and sidecar paths on stdout
+    // with the versioned envelope that names both.
+    const printed = await execFileAsync(
+      process.execPath,
+      [
+        "--import",
+        tsxLoader,
+        cliEntry,
+        "build",
+        "--lib",
+        "--profile",
+        profilePath,
+        "--print=diagnostics",
+        "--no-keep-llvm",
+      ],
+      {
+        env: {
+          ...process.env,
+          TMPDIR: tempRoot,
+          SCRIPTC_CACHE_DIR: cacheRoot,
+        },
+        maxBuffer: 1024 * 1024,
+      },
+    );
+    expect(printed.stderr).toBe("");
+    const envelope = JSON.parse(printed.stdout) as Record<string, unknown>;
+    expect(envelope).toMatchObject({
+      schema: "scriptc-diagnostics",
+      schemaVersion: 1,
+      command: "build",
+      entry: profilePath,
+      success: true,
+      phase: "complete",
+      artifact: join(outDir, "lib.lib.a"),
+      sidecar: join(outDir, "lib.lib.identity.c"),
+      groups: [],
+      diagnostics: [],
+    });
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

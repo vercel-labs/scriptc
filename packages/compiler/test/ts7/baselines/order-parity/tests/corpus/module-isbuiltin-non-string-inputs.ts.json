@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/module-isbuiltin-non-string-inputs.ts"
+ ],
+ "diags": []
+}

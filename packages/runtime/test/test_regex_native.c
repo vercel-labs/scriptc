@@ -147,14 +147,17 @@ static const char ALPHABET[] = "aabbcxAB -.\n\"]?ksKS019/\t_";
  * scr_re_anchor_search made one attempt, or NULL when the pattern is not
  * anchored. */
 static int check(const uint8_t *bc, const ScrReNative *nat, const uint8_t *anchored_bc,
-                 const char *pat, int flags, const uint8_t *subject, int len) {
+                 const char *pat, int flags, const uint8_t *subject, int len,
+                 double ref_deadline) {
   int alloc = lre_get_alloc_count(bc);
   int ncap = lre_get_capture_count(bc);
   uint8_t **ref = calloc((size_t)alloc + 1, sizeof *ref);
   uint8_t **got = calloc((size_t)alloc + 1, sizeof *got);
   int checks = 0;
   for (int start = 0; start <= len; start++) {
-    lre_deadline = now_sec() + 0.002;
+    /* A bounded workload passes a negative deadline to bypass the reference's
+     * fuzz time limit, so every start position is compared deterministically. */
+    lre_deadline = ref_deadline < 0 ? 1e300 : now_sec() + ref_deadline;
     int a = lre_exec(ref, bc, subject, start, len, 0, NULL);
     if (a < 0) break;
     for (int engine = 0; engine < 2; engine++) {
@@ -248,7 +251,7 @@ int main(int argc, char **argv) {
         uint8_t subject[40];
         int len = (int)rnd(sizeof subject);
         for (int i = 0; i < len; i++) subject[i] = (uint8_t)ALPHABET[rnd(sizeof ALPHABET - 1)];
-        int c = check(bc, nat, anchored_bc, p.buf, flags, subject, len);
+        int c = check(bc, nat, anchored_bc, p.buf, flags, subject, len, 0.002);
         if (c < 0) return 1;
         checks += c;
       }
@@ -275,6 +278,15 @@ int main(int argc, char **argv) {
       {"(a|ab)(c|bcd)(d*)", 0, "abcd"},
       {"(?:a+|b)*c", 0, "aababbc"},
       {"x*", 0, ""},
+      {"(?=(a+))a*b\\1", 0, "aaabaaa"},
+      {"(?<=(a)?b)c", 0, "abc"},
+      {"(?<!(a|ab))c", 0, "abc"},
+      {"(a)?b\\1", 0, "b"},
+      {"(?:(?<x>a)|(?<x>b))\\k<x>", 0, "bb"},
+      {"a+(?=a)", 0, "aa"},
+      {"a*(?=a)", 0, "a"},
+      {"(?<=ab+)c", 0, "abbbc"},
+      {"-->[\\s\\S]*$", 0, "text --> comment"},
   };
   for (size_t i = 0; i < sizeof FIXED / sizeof FIXED[0]; i++) {
     char err[64];
@@ -292,9 +304,53 @@ int main(int argc, char **argv) {
     }
     uint8_t *anchored_bc = anchored_copy(bc, bc_len, nat);
     int c = check(bc, nat, anchored_bc, FIXED[i].pat, FIXED[i].flags,
-                  (const uint8_t *)FIXED[i].subject, (int)strlen(FIXED[i].subject));
+                  (const uint8_t *)FIXED[i].subject, (int)strlen(FIXED[i].subject), 0.002);
     if (c < 0) return 1;
     checks += c;
+    scr_re_native_free(nat);
+    free(anchored_bc);
+    free(bc);
+  }
+  /* A flat run of optional multi-character groups: every split's
+   * alternative is the rest of the body, the shape whose FIRST sets are
+   * memoized per op during construction. Translation and matching must be
+   * unchanged for it, capture slots included. */
+  {
+    enum { GROUPS = 4000 };
+    static const char UNIT[] = "(?:[a-z][a-z])?";
+    static const char *const SUBJECTS[] = {
+        "abababab", "ababababa",           "a",       "",         "abc", " ",
+        "ab ab ab ab ab",                  "xyzzy",   "abab",     "zzzzzzzzzzzzzzzzzzzz",
+        "abcdefghijklmnopqrst",            "aabbaabb", "abababababababababababababababab"};
+    const size_t unit = sizeof UNIT - 1;
+    char *pat = malloc((size_t)GROUPS * unit + 1);
+    if (!pat) {
+      fprintf(stderr, "optional-group run: pattern allocation failed\n");
+      return 1;
+    }
+    for (int i = 0; i < GROUPS; i++) memcpy(pat + (size_t)i * unit, UNIT, unit);
+    pat[(size_t)GROUPS * unit] = '\0';
+    char err[64];
+    int bc_len;
+    uint8_t *bc = lre_compile(&bc_len, err, sizeof err, pat, strlen(pat), 0, NULL);
+    free(pat);
+    if (!bc) {
+      fprintf(stderr, "optional-group run failed to compile: %s\n", err);
+      return 1;
+    }
+    ScrReNative *nat = scr_re_native_build(bc);
+    if (!nat) {
+      fprintf(stderr, "optional-group run not translated\n");
+      free(bc);
+      return 1;
+    }
+    uint8_t *anchored_bc = anchored_copy(bc, bc_len, nat);
+    for (size_t k = 0; k < sizeof SUBJECTS / sizeof SUBJECTS[0]; k++) {
+      int c = check(bc, nat, anchored_bc, "optional-group run", 0, (const uint8_t *)SUBJECTS[k],
+                    (int)strlen(SUBJECTS[k]), -1);
+      if (c < 0) return 1;
+      checks += c;
+    }
     scr_re_native_free(nat);
     free(anchored_bc);
     free(bc);
@@ -364,13 +420,50 @@ int main(int argc, char **argv) {
                                            "ba", "ac", "bc", "aabc", "\nb"};
     for (size_t k = 0; k < sizeof SUBJECTS / sizeof SUBJECTS[0]; k++) {
       int c = check(bc, nat, anchored_bc, ANCHORS[i].pat, ANCHORS[i].flags,
-                    (const uint8_t *)SUBJECTS[k], (int)strlen(SUBJECTS[k]));
+                    (const uint8_t *)SUBJECTS[k], (int)strlen(SUBJECTS[k]), 0.002);
       if (c < 0) return 1;
       checks += c;
     }
     scr_re_native_free(nat);
     free(anchored_bc);
     free(bc);
+  }
+  /* A deeply nested lookaround runs on the interpreter's explicit body
+   * stack: the recursive executor this replaced overflowed the C stack on
+   * this shape (V8 matches it too). */
+  {
+    const int depth = 5000;
+    size_t pat_len = (size_t)depth * 3 + 1 + (size_t)depth;
+    char *pat = malloc(pat_len + 1);
+    if (!pat) return 1;
+    size_t at = 0;
+    for (int i = 0; i < depth; i++) {
+      memcpy(pat + at, "(?=", 3);
+      at += 3;
+    }
+    pat[at++] = 'a';
+    for (int i = 0; i < depth; i++) pat[at++] = ')';
+    pat[at] = '\0';
+    char err[64];
+    int bc_len;
+    uint8_t *bc = lre_compile(&bc_len, err, sizeof err, pat, (int)at, 0, NULL);
+    if (!bc) {
+      fprintf(stderr, "deep lookaround failed to compile: %s\n", err);
+      free(pat);
+      return 1;
+    }
+    ScrReNative *nat = scr_re_native_build(bc);
+    uint8_t *anchored_bc = nat ? anchored_copy(bc, bc_len, nat) : NULL;
+    int c = nat ? check(bc, nat, anchored_bc, pat, 0, (const uint8_t *)"a", 1, 0.002) : -1;
+    if (c < 0) {
+      fprintf(stderr, "deep lookaround failed to match\n");
+      return 1;
+    }
+    checks += c;
+    scr_re_native_free(nat);
+    free(anchored_bc);
+    free(bc);
+    free(pat);
   }
   fprintf(stderr, "%ld/%ld translated, %ld anchored, %ld checks\n", translated, compiled,
           anchored, checks);

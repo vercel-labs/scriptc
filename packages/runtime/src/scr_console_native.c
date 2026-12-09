@@ -67,9 +67,9 @@ static const ScrConsoleMember scr_console_members[] = {
   {"dirxml", "console.dirxml", -1, 0},
   {"groupCollapsed", "console.groupCollapsed", -1, 0},
   {"Console", "console.Console", -1, 1},
-  {"profile", "console.profile", -1, 0},
-  {"profileEnd", "console.profileEnd", -1, 0},
-  {"timeStamp", "console.timeStamp", -1, 0},
+  {"profile", "console.profile", 3, 0},
+  {"profileEnd", "console.profileEnd", 3, 0},
+  {"timeStamp", "console.timeStamp", 3, 0},
   {"context", "console.context", -1, 1},
   {"createTask", "console.createTask", 2, 0},
 };
@@ -124,9 +124,23 @@ static ScrDyn *scr_console_create_task(ScrDyn *const *args, size_t argc) {
 
 static int scr_console_member_index(const char *key, size_t len);
 
+/* console.profile/profileEnd/timeStamp without an attached inspector: Node
+ * still applies ToString to the first argument (a Symbol, or an object whose
+ * toString throws, raises its TypeError), prints nothing, and ignores the
+ * remaining arguments, which the call already evaluated. */
+static ScrDyn *scr_console_inspector_noop(ScrDyn *const *args, size_t argc) {
+  if (argc > 0) {
+    ScrStr *text = scr_dyn_string_coerce(args[0]);
+    if (!text) return NULL;
+    scr_str_release(text);
+  }
+  return scr_dyn_retain(scr_dyn_undefined());
+}
+
 static ScrDyn *scr_console_method_call(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
   const ScrConsoleMember *member = &scr_console_members[(size_t)scr_box_get_f64(closure->caps[0])];
   if (member->target == 2) return scr_console_create_task(args, argc);
+  if (member->target == 3) return scr_console_inspector_noop(args, argc);
   if (member->target < 0) {
     char message[96];
     int len = snprintf(message, sizeof message,
@@ -1044,10 +1058,16 @@ void scr_console_inst_clear(ScrDyn *console) {
 /* console.trace on an instance: "Trace[: text]" and the captured frames,
  * written to the instance's stderr as one chunk, under its indentation.
  * The frames are scriptc's own function and file text (SEMANTICS.md
- * divergence 11). Borrows text. */
+ * divergence 11). Node prints an object whose `stack` its formatter
+ * produced, so a program's own Error.prepareStackTrace refuses the trace by
+ * name. Borrows text. */
 void scr_console_inst_trace(ScrDyn *console, ScrStr *text) {
   ScrConsoleInst *inst = scr_console_inst_of(console, "console.trace");
   if (!inst) return;
+  if (scr_error_prepare_stack_trace_custom()) {
+    scr_error_prepare_stack_trace_refuse();
+    return;
+  }
   ScrStr *head = text->len == 0 ? scr_str_new("Trace", 5) : scr_str_new("Trace: ", 7);
   ScrStr *body = scr_str_concat(head, text);
   ScrStr *frames = scr_stack_capture();
@@ -1223,7 +1243,12 @@ static ScrStr *scr_console_trace_line(ScrStr *text) {
 }
 
 /* console.trace: the heading from formatWithOptions over the arguments,
- * then the captured frames, to the instance's stderr. */
+ * then the captured frames, to the instance's stderr. Node prints an object
+ * whose `stack` its formatter produced, so a program's own
+ * Error.prepareStackTrace refuses the trace by name. The check runs after
+ * the heading formatted, as Node formats the arguments before it reads the
+ * formatter: formatting runs program code (%s with an own `toString`), and
+ * that code can install or restore the formatter before the frames. */
 void scr_console_inst_trace_args(ScrDyn *console, ScrDyn *pack) {
   ScrConsoleInst *inst = scr_console_inst_peek(console);
   bool global = inst == NULL && scr_console_is_global_value(console);
@@ -1238,6 +1263,11 @@ void scr_console_inst_trace_args(ScrDyn *console, ScrDyn *pack) {
     text = inst != NULL ? scr_console_inst_format(inst, 1, "console.trace", pack)
                         : scr_console_global_format(pack, "console.trace", 1);
     if (text == NULL) return;
+  }
+  if (scr_error_prepare_stack_trace_custom()) {
+    scr_str_release(text);
+    scr_error_prepare_stack_trace_refuse();
+    return;
   }
   ScrStr *line = scr_console_trace_line(text);
   if (inst != NULL) scr_console_inst_print(inst, 1, line);

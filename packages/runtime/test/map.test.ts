@@ -21,6 +21,9 @@ beforeAll(async () => {
     "-Wextra",
     "-fsanitize=address",
     "-DSCR_RC_AUDIT",
+    // Rebuild-work counters and the bucket reader the amortization and
+    // tombstone-reuse cases read (scr_map.c).
+    "-DSCR_MAP_WORK_AUDIT",
     "-o",
     bin,
     join(testDir, "test_map.c"),
@@ -33,6 +36,7 @@ beforeAll(async () => {
     // which pull in the closure/array/box machinery
     join(testDir, "../src/scr_union.c"),
     join(testDir, "../src/scr_array.c"),
+    join(testDir, "../src/scr_context.c"),
     join(testDir, "../src/scr_arena.c"),
     // Checked-value collection equality shares the native JSON value runtime.
     join(testDir, "../src/scr_json.c"),

@@ -70,6 +70,52 @@ export function integerOrNaNRange(host: LlvmEmitterContext, e: IrExpr): IntegerR
   return null;
 }
 
+/** The largest magnitude an integral value of `e` can have, when every
+ * operand is an integer: a typed-array or Int32[] element read, a
+ * `charCodeAt` unit, a known range, a finite integer literal, or a sum,
+ * difference or product of those. Unlike `integerOrNaNRange`, a product may
+ * exceed the exact-integer range: rounding an integer product or sum still
+ * gives an integer double, so a ToUint32 consumer needs only the magnitude —
+ * below 2^63 the i64 conversion is defined and its low 32 bits are the
+ * value's ToUint32. NaN keeps the bound and is masked by the consumer. */
+export function integralOrNaNBound(host: LlvmEmitterContext, e: IrExpr): number | null {
+  if (e.type.kind !== "f64") return null;
+  switch (e.kind) {
+    case "numLit":
+      return Number.isFinite(e.value) && Number.isInteger(e.value) && !Object.is(e.value, -0)
+        ? Math.abs(e.value)
+        : null;
+    case "bytesIntrinsic": {
+      if (e.method !== "get" || e.invalidNaN !== true || e.receiver.type.kind !== "bytes")
+        return null;
+      const range = ELEMENT_RANGES[e.receiver.type.elem];
+      return range ? Math.max(Math.abs(range.min), Math.abs(range.max)) : null;
+    }
+    case "arrIntrinsic": {
+      const int32Elements = host.int32Elements;
+      return e.method === "getNumber" && int32Elements !== null && int32Elements(e.receiver)
+        ? 2 ** 31
+        : null;
+    }
+    case "strIntrinsic":
+      return e.method === "charCodeAt" ? 65535 : null;
+    case "varRef": {
+      const range = host.integerOrNaNLocals.get(e.localId);
+      return range ? Math.max(Math.abs(range.min), Math.abs(range.max)) : null;
+    }
+    case "bin": {
+      if (e.op !== "+" && e.op !== "-" && e.op !== "*") return null;
+      const left = integralOrNaNBound(host, e.left),
+        right = integralOrNaNBound(host, e.right);
+      if (left === null || right === null) return null;
+      const bound = e.op === "*" ? left * right : left + right;
+      return Number.isFinite(bound) ? bound : null;
+    }
+    default:
+      return null;
+  }
+}
+
 /** An index that is an exact integer or NaN (`integerOrNaNRange`): the integer as an i64, and an
  * i1 that is false when the index is NaN. An index check then needs no round trip through a double:
  * the integer is the value's ToUint32 view where the range proves it holds the whole value, or one

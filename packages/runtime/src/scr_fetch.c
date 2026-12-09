@@ -388,6 +388,7 @@ static void sf_throw_dyn_reason(ScrDyn *reason) {
     scr_throw_str(scr_str_retain(reason->v.str));
     return;
   default:
+    scr_dyn_publish_consumers();
     scr_throw_ref_classified(scr_dyn_retain(reason ? reason : scr_dyn_undefined()),
                              &scr_dyn_retain_v, &scr_dyn_release_v, NULL,
                              scr_dyn_is_object(reason ? reason : scr_dyn_undefined()));
@@ -6453,11 +6454,11 @@ fail:
  * validates it after body extraction, matching Undici's two phases. */
 /* *canonical_out reports that the result copies a canonical Headers
  * object's pairs (SfHeaders.canonical). */
-static ScrArr *sf_headers_convert_init(const ScrDyn *headers, bool *canonical_out) {
+static ScrArr *sf_headers_convert_init_inner(const ScrDyn *headers, bool *canonical_out) {
   *canonical_out = false;
   if (headers && headers->kind == SCR_DYN_TYPED_REF) {
     ScrDyn *materialized = scr_dyn_typed_ref_materialize(headers);
-    ScrArr *converted = sf_headers_convert_init(materialized, canonical_out);
+    ScrArr *converted = sf_headers_convert_init_inner(materialized, canonical_out);
     scr_dyn_release(materialized);
     return converted;
   }
@@ -6545,6 +6546,19 @@ static ScrArr *sf_headers_convert_init(const ScrDyn *headers, bool *canonical_ou
   if (headers->kind == SCR_DYN_FUNC) return scr_arr_new(SCR_ELEM_STR, 8);
   sf_headers_constructor_type_error();
   return NULL;
+}
+
+/* The conversion runs the initializer's own Symbol.iterator getter and its
+ * property getters before falling back to the record arm. Those callbacks can
+ * delete the only owning property (RequestInit.headers), so hold the
+ * initializer across the walk: the fallback must not re-read a freed value. */
+static ScrArr *sf_headers_convert_init(const ScrDyn *headers, bool *canonical_out) {
+  if (headers == NULL || headers->rc == SIZE_MAX)
+    return sf_headers_convert_init_inner(headers, canonical_out);
+  ScrDyn *held = scr_dyn_retain((ScrDyn *)headers);
+  ScrArr *converted = sf_headers_convert_init_inner(headers, canonical_out);
+  scr_dyn_release(held);
+  return converted;
 }
 
 static bool sf_add_converted_headers(

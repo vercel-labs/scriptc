@@ -3,6 +3,7 @@
  * record's keys emits one walk per order and branches on the value's
  * KEY_ORDER_FIELD. */
 import type { IrRecordShape } from "../../ir/ir.js";
+import { llvmCommentText } from "./common.js";
 import { KEY_ORDER_FIELD, shapeKeyOrders } from "../../ir/ir.js";
 import { mangleRecordStruct } from "../mangle.js";
 import type { BlockBuilder } from "./blocks.js";
@@ -28,7 +29,7 @@ export function emitPerKeyOrder(
   const n = B.tmp();
   const i = B.tmp();
   B.line(
-    `${p} = getelementptr inbounds %${mangleRecordStruct(shape.id)}, ptr ${rec}, i64 0, i32 ${index} ; .${KEY_ORDER_FIELD}`,
+    `${p} = getelementptr inbounds %${mangleRecordStruct(shape.id)}, ptr ${rec}, i64 0, i32 ${index} ; .${llvmCommentText(KEY_ORDER_FIELD)}`,
   );
   B.line(`${n} = load double, ptr ${p}`);
   B.line(`${i} = fptosi double ${n} to i32`);

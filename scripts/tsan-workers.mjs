@@ -13,7 +13,7 @@
 //
 // The lane judges races only. A program's output and exit status are the differential suite's business; here a
 // program fails when ThreadSanitizer reports, when it dies of a signal, or when it runs out of time.
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -43,14 +43,36 @@ function directiveHead(file) {
 }
 
 /** The runtime packs answer `Intl` through ICU on Linux x64 (the pack builds
- * ICU) and on macOS arm64/x64 (the pack calls the host's ICU and installs its
- * own data); every other lane skips a `// @requires-icu` program instead of
- * failing it on the compiler's SC3002 refusal (differential.test.ts). */
-export function icuAvailable(platform = process.platform, arch = process.arch) {
-  return (
-    (platform === "linux" && arch === "x64") ||
-    (platform === "darwin" && (arch === "arm64" || arch === "x64"))
-  );
+ * ICU) and on macOS arm64/x64, whose pack calls the ICU the release ships —
+ * but only when that ICU's major is the one the runtime accepts (78, the
+ * pack's data release). macOS 26 and 27 ship ICU 78.1; an older release
+ * carries an older ICU, so its programs skip instead of failing at the
+ * runtime's named refusal, exactly as differential.test.ts does. */
+export const REQUIRED_ICU_MAJOR = 78;
+const MACOS_ICU_MAJOR = { 26: 78, 27: 78 };
+let hostMacosMajor;
+function macosMajorVersion() {
+  if (hostMacosMajor !== undefined) return hostMacosMajor;
+  try {
+    const major = Number.parseInt(
+      execFileSync("sw_vers", ["-productVersion"], { encoding: "utf8" }).trim(),
+      10,
+    );
+    hostMacosMajor = Number.isInteger(major) ? major : null;
+  } catch {
+    hostMacosMajor = null;
+  }
+  return hostMacosMajor;
+}
+export function icuAvailable(
+  platform = process.platform,
+  arch = process.arch,
+  macosMajor = undefined,
+) {
+  if (platform === "linux" && arch === "x64") return true;
+  if (platform !== "darwin" || (arch !== "arm64" && arch !== "x64")) return false;
+  const major = macosMajor === undefined ? macosMajorVersion() : macosMajor;
+  return major !== null && MACOS_ICU_MAJOR[major] === REQUIRED_ICU_MAJOR;
 }
 
 /** Whether a corpus program's source asks for ICU through its directive

@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { load } from "js-yaml";
+import { icuUnavailableReason } from "./icu.js";
 import { expect, test } from "vitest";
 // @ts-expect-error -- a plain script without declarations
 import {
@@ -46,14 +47,34 @@ test("a program that asks for speed compiles at --optimization=speed", () => {
   expect(buildArguments(file, "/tmp/program")).toContain("--optimization=speed");
 });
 
-test("ICU programs are skipped only where the runtime packs have no ICU", () => {
+test("ICU programs run only where the host ICU is the major the runtime accepts", () => {
   expect(requiresIcu("// @requires-icu\n")).toBe(true);
   expect(requiresIcu("// @requires-icu-something\n")).toBe(false);
   expect(icuAvailable("linux", "x64")).toBe(true);
-  expect(icuAvailable("darwin", "arm64")).toBe(true);
-  expect(icuAvailable("darwin", "x64")).toBe(true);
+  // macOS 26 and 27 ship ICU 78.1, the major the runtime accepts.
+  expect(icuAvailable("darwin", "arm64", 26)).toBe(true);
+  expect(icuAvailable("darwin", "x64", 27)).toBe(true);
+  // macOS 15 (the CI runners today) ships an older ICU; an unverified newer
+  // release may ship a newer major the runtime refuses. Both skip.
+  expect(icuAvailable("darwin", "arm64", 15)).toBe(false);
+  expect(icuAvailable("darwin", "arm64", 28)).toBe(false);
+  expect(icuAvailable("darwin", "arm64", null)).toBe(false);
   expect(icuAvailable("linux", "arm64")).toBe(false);
   expect(icuAvailable("win32", "x64")).toBe(false);
+});
+
+test("a macOS host whose ICU is not 78 skips with the reason", () => {
+  expect(icuUnavailableReason("darwin", "arm64", 26)).toBeNull();
+  expect(icuUnavailableReason("darwin", "arm64", 27)).toBeNull();
+  expect(icuUnavailableReason("darwin", "arm64", 15)).toContain(
+    "predates the release that ships ICU 78",
+  );
+  expect(icuUnavailableReason("darwin", "arm64", 28)).toContain(
+    "newer than the releases this table pins",
+  );
+  expect(icuUnavailableReason("darwin", "arm64", null)).toContain("could not be read");
+  expect(icuUnavailableReason("linux", "x64")).toBeNull();
+  expect(icuUnavailableReason("win32", "x64")).toContain("no win32-x64 runtime pack");
 });
 
 test("the shim swaps the sanitizer and instruments the program's IR", () => {

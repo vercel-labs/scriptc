@@ -13,7 +13,7 @@ import { promisify } from "node:util";
 import { describe, expect, test } from "vitest";
 import ts5 from "typescript5";
 import { compile } from "@scriptc/compiler";
-import { icuAvailable } from "./icu.js";
+import { icuUnavailableReason } from "./icu.js";
 import { corpusSelect, shardSuffix } from "./shard.js";
 import { recentCrashReport } from "./crash-report.js";
 import { spawnFailure } from "./spawn-failure.js";
@@ -111,8 +111,9 @@ function programEnv(file: string): Record<string, string> {
 
 /** `// @requires-icu` (differential.test.ts's twin): the program's Intl
  * forms are answered by ICU, which the linux-x64-gnu pack carries and the
- * macOS packs reach through the host's ICU; other lanes skip instead of
- * hitting the refusal. */
+ * macOS packs reach through the host's ICU when its major is the 78 the
+ * runtime accepts; other lanes skip with that reason instead of hitting the
+ * refusal. */
 function requiresIcu(file: string): boolean {
   return directiveHead(file).some((l) => /^\/\/ @requires-icu\s*$/.test(l));
 }
@@ -323,7 +324,10 @@ describe(`llvm differential corpus (${files.length} programs, ${optimizationMode
     async ([rel, file], { skip }) => {
       // Programs that call into Node need a libnode pack (libnode.ts).
       if (requiresLibnode(file) && libnodePack() === null) skip();
-      if (requiresIcu(file) && !icuAvailable()) skip();
+      if (requiresIcu(file)) {
+        const reason = icuUnavailableReason();
+        if (reason !== null) skip(reason);
+      }
       if (skipsDarwin(file) && process.platform === "darwin") skip();
       const oracleEnv = {
         ...programEnv(file),

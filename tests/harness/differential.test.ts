@@ -21,7 +21,7 @@ import { promisify } from "node:util";
 import { describe, expect, test } from "vitest";
 import ts5 from "typescript5";
 import { compile } from "@scriptc/compiler";
-import { icuAvailable } from "./icu.js";
+import { icuUnavailableReason } from "./icu.js";
 import { corpusSelect, shardSuffix } from "./shard.js";
 import { recentCrashReport } from "./crash-report.js";
 import { spawnFailure } from "./spawn-failure.js";
@@ -191,10 +191,12 @@ function wantsNoDeprecation(file: string): boolean {
 
 /** `// @requires-icu` in the directive head: the program's Intl forms are
  * answered by ICU, which the linux-x64-gnu pack builds and the macOS packs
- * reach through the ICU macOS ships. Lanes on a host whose pack has neither
- * (the wasm and Windows packs, and the other Linux targets) skip these
- * programs instead of failing: the compiler refuses the forms there with
- * SC3002. */
+ * reach through the ICU the release ships — the latter only when that ICU's
+ * major is the 78 the runtime accepts (icu.ts). A host whose pack has
+ * neither (the wasm and Windows packs, the other Linux targets, and a macOS
+ * older than 26) skips these programs with the reason instead of failing:
+ * the compiler refuses the forms there with SC3002, or the macOS runtime
+ * refuses the host ICU at the first use. */
 function requiresIcu(file: string): boolean {
   return directiveHead(file).some((l) => /^\/\/ @requires-icu\s*$/.test(l));
 }
@@ -411,7 +413,10 @@ describe(`differential corpus (${files.length} programs${sanitize ? ", sanitized
       // `// @requires-libnode`: the binary loads Node from a libnode pack,
       // required in the Linux CI lanes (libnode.ts), else skipped without one.
       if (requiresLibnode(file) && libnodePack() === null) skip();
-      if (requiresIcu(file) && !icuAvailable()) skip();
+      if (requiresIcu(file)) {
+        const reason = icuUnavailableReason();
+        if (reason !== null) skip(reason);
+      }
       if (skipsDarwin(file) && process.platform === "darwin") skip();
       const [nodeRes, nativeRes] = await Promise.all([
         runStep(`${rel}: node oracle`, (track) => runNode(file, track)),

@@ -10191,8 +10191,12 @@ bool scr_bytes_instanceof_at(const ScrDyn *value, const ScrDyn *callee, const Sc
     ScrDyn *prototype = scr_dyn_reflect_get((ScrDyn *)callee, key, (ScrDyn *)callee);
     scr_dyn_release(key);
     if (!prototype) return false; /* the read threw: pending */
+#ifdef SCR_NATIVE_PROXY
     if (prototype->kind == SCR_DYN_OBJ || prototype->kind == SCR_DYN_ARR ||
         prototype->kind == SCR_DYN_FUNC || prototype->kind == SCR_DYN_PROXY) {
+#else
+    if (prototype->kind == SCR_DYN_OBJ) {
+#endif
       bool found = false;
       /* A handle of a class (scr_dyn_handle_class.c) has the class's
        * prototype. */
@@ -10202,8 +10206,12 @@ bool scr_bytes_instanceof_at(const ScrDyn *value, const ScrDyn *callee, const Sc
       if (handle_prototype == NULL && value->kind == SCR_DYN_HANDLE)
         handle_prototype = scr_builtin_class_prototype_of_tag(value->v.handle.tag);
 
+#ifdef SCR_NATIVE_PROXY
       if (handle_prototype || value->kind == SCR_DYN_OBJ || value->kind == SCR_DYN_ARR ||
           value->kind == SCR_DYN_FUNC || value->kind == SCR_DYN_PROXY) {
+#else
+      if (handle_prototype || value->kind == SCR_DYN_OBJ || value->kind == SCR_DYN_ARR || value->kind == SCR_DYN_FUNC) {
+#endif
         ScrDyn *current = handle_prototype ? handle_prototype : scr_dyn_get_prototype((ScrDyn *)value);
         while (current && current->kind != SCR_DYN_NULL) {
           if (current == prototype) {
@@ -25731,8 +25739,8 @@ static ScrDyn *scr_dyn_proxy_key_list(const ScrDyn *v) {
   }
   scr_dyn_release(raw);
   const ScrDyn *target = v->v.proxy.target;
-  if (target == NULL) return keys;
 #ifdef SCR_NATIVE_PROXY
+  if (target == NULL) return keys;
   bool extensible = scr_dyn_is_extensible((ScrDyn *)target);
   /* Every non-configurable own key must be reported. */
   ScrDyn *target_names = scr_dyn_get_own_property_names(target);
@@ -26545,10 +26553,59 @@ static void scr_dyn_copy_property(ScrDyn *target, ScrStr *key, ScrDyn *value, bo
 }
 
 static void scr_dyn_assign_strings_from(ScrDyn *target, const ScrDyn *src, bool define) {
+#ifdef SCR_NATIVE_PROXY
+  if (target->kind == SCR_DYN_PROXY) {
+    scr_dyn_proxy_unsupported("Object.assign");
+    return;
+  }
+  if (src->kind == SCR_DYN_PROXY && !define) {
+    /* Object.assign still refuses a Proxy source; only the object-literal
+     * CopyDataProperties path below models its traps. */
+    scr_dyn_proxy_unsupported("Object.assign");
+    return;
+  }
+  if (src->kind == SCR_DYN_PROXY) {
+    /* CopyDataProperties over a Proxy: its ownKeys and
+     * getOwnPropertyDescriptor traps decide the keys and enumerability, and
+     * its get trap answers each copied value. */
+    ScrDyn *keys = scr_dyn_proxy_key_list(src);
+    if (!keys) return;
+    for (size_t i = 0; i < keys->v.arr.len; i++) {
+      ScrDyn *key = keys->v.arr.items[i];
+      if (key->kind != SCR_DYN_STR && key->kind != SCR_DYN_SYMBOL) continue;
+      if (!scr_dyn_property_is_enumerable_computed(src, key)) {
+        if (scr_exc_pending()) { scr_dyn_release(keys); return; }
+        continue;
+      }
+      ScrDyn *value = key->kind == SCR_DYN_STR
+                          ? scr_dyn_proxy_get(src, key->v.str)
+                          : scr_dyn_symbol_key_get(src, key, false);
+      if (value == NULL) { scr_dyn_release(keys); return; }
+      if (key->kind == SCR_DYN_STR) {
+        scr_dyn_copy_property(target, key->v.str, value, define);
+      } else {
+        /* CopyDataProperties defines a fresh enumerable data property for a
+         * symbol key too. */
+        ScrDyn *descriptor = scr_dyn_new_obj();
+        scr_dyn_obj_set(descriptor, "value", 5, scr_dyn_retain(value));
+        scr_dyn_obj_set(descriptor, "writable", 8, scr_dyn_new_bool(true));
+        scr_dyn_obj_set(descriptor, "enumerable", 10, scr_dyn_new_bool(true));
+        scr_dyn_obj_set(descriptor, "configurable", 12, scr_dyn_new_bool(true));
+        ScrDyn *defined = scr_dyn_define_property(target, key, descriptor);
+        scr_dyn_release(defined);
+        scr_dyn_release(descriptor);
+      }
+      scr_dyn_release(value);
+    }
+    scr_dyn_release(keys);
+    return;
+  }
+#else
   if (target->kind == SCR_DYN_PROXY || src->kind == SCR_DYN_PROXY) {
     scr_dyn_proxy_unsupported("Object.assign");
     return;
   }
+#endif
   if (target->kind != SCR_DYN_OBJ && target->kind != SCR_DYN_FUNC && target->kind != SCR_DYN_BYTES) return;
   if (src->kind == SCR_DYN_TYPED_REF) {
     ScrDyn *materialized = scr_dyn_typed_ref_materialize(src);
@@ -27414,12 +27471,14 @@ bool scr_dyn_has_own(const ScrDyn *v, const ScrStr *key) {
 
 bool scr_dyn_property_is_enumerable(const ScrDyn *value, const ScrStr *key) {
   if (scr_dyn_class_reflection_fence(value)) return false;
+#ifdef SCR_NATIVE_PROXY
   if (value->kind == SCR_DYN_PROXY) {
     ScrDyn *probe = scr_dyn_new_str((ScrStr *)key);
     bool out = scr_dyn_key_probe_computed(value, probe, 2);
     scr_dyn_release(probe);
     return out;
   }
+#endif
 #ifdef SCR_JS_OBJECT_MODEL
   if (SCR_HP(value)) {
     bool out;

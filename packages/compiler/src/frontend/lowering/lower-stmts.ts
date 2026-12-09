@@ -424,6 +424,7 @@ import {
 import { keptIdentityAssertion } from "./assertion-identity.js";
 import { jsArrayHoldsRawValue } from "./expressions/array-literals.js";
 import { isNativeProxyInitializer } from "./expressions/native-proxy.js";
+import { isProxyIdentitySource, spreadsProxyIdentity } from "./expressions/proxy-sources.js";
 import { tryLowerExpression } from "./expressions/try-lower-expression.js";
 import { lowerUnionFieldDelete, lowerUnionFieldWrite } from "./expressions/union-fields.js";
 import {
@@ -3894,6 +3895,78 @@ export function isParseArgsDynCheckerType(lowerer: Lowerer, type: ts.Type): bool
  * where JS binds undefined). Defaults, rest elements, and computed keys
  * are fenced — each would need machinery beyond a read (an undefined
  * test, surplus packing, dynamic lookup). */
+/** Whether `expr` is `Proxy.revocable(...)`, or a binding that holds the
+ * record it returned. That record's `proxy` field is the Proxy identity and
+ * its `revoke` closure clears it, so storing the record in a typed layout
+ * (copying the proxy's target) would lose the revocation. */
+function isProxyRevocableSource(lowerer: Lowerer, expr: ts.Expression): boolean {
+  let e = expr;
+  for (;;) {
+    if (
+      ts.isParenthesizedExpression(e) ||
+      ts.isAsExpression(e) ||
+      ts.isNonNullExpression(e) ||
+      ts.isAssertionExpression(e)
+    ) {
+      e = e.expression as ts.Expression;
+      continue;
+    }
+    break;
+  }
+  if (ts.isIdentifier(e)) {
+    const symbol = lowerer.checker.getSymbolAtLocation(e);
+    if (symbol !== undefined && lowerer.proxyRevocableSymbols.has(symbol)) return true;
+  }
+  return (
+    ts.isCallExpression(e) &&
+    ts.isPropertyAccessExpression(e.expression) &&
+    e.expression.name.text === "revocable" &&
+    ts.isIdentifier(e.expression.expression) &&
+    lowerer.isStdlibGlobal(e.expression.expression, "Proxy")
+  );
+}
+
+/** Symbols some `=` assignment in `sf` writes a Proxy-tainted value to. A
+ * binding assigned such a value later (`let pair: T; pair =
+ * Proxy.revocable(...)`) still has to keep checked-dynamic storage from its
+ * declaration: materializing the record at the assignment would copy the
+ * target and run the handler's traps there. */
+function proxyTaintedAssignmentSymbols(lowerer: Lowerer, sf: ts.SourceFile): Set<ts.Symbol> {
+  const cached = lowerer.proxyTaintedAssignmentSymbols.get(sf);
+  if (cached !== undefined) return cached;
+  const symbols = new Set<ts.Symbol>();
+  if (sf.text.includes("Proxy")) {
+    ts.walkPreorder(sf, (node) => {
+      if (!ts.isBinaryExpression(node) || node.operatorToken.kind !== ts.SyntaxKind.EqualsToken)
+        return;
+      if (!ts.isIdentifier(node.left)) return;
+      if (
+        !(
+          isProxyRevocableSource(lowerer, node.right) ||
+          spreadsProxyIdentity(lowerer, node.right) ||
+          isProxyIdentitySource(lowerer, node.right)
+        )
+      )
+        return;
+      const symbol = lowerer.checker.getSymbolAtLocation(node.left);
+      if (symbol !== undefined) symbols.add(symbol);
+    });
+  }
+  lowerer.proxyTaintedAssignmentSymbols.set(sf, symbols);
+  return symbols;
+}
+
+function proxyBindingElementKeepsDyn(
+  el: ts.BindingElement,
+  proxySource: boolean,
+  revocableSource: boolean,
+): boolean {
+  if (proxySource && el.dotDotDotToken) return true;
+  if (!revocableSource) return false;
+  const key = el.propertyName ?? el.name;
+  return ts.isIdentifier(key) && key.text === "proxy";
+}
+
 export function lowerDestructuringDecl(
   lowerer: Lowerer,
   decl: ts.VariableDeclaration,
@@ -4010,6 +4083,23 @@ export function lowerDestructuringDecl(
       : null;
   if (unitSource !== null) init = lowerer.coerceToExpected(init, DYN);
   const out: IrStmt[] = [];
+  const proxySource = isProxyIdentitySource(lowerer, decl.initializer);
+  const revocableSource = isProxyRevocableSource(lowerer, decl.initializer);
+  const keepDynElement = (el: ts.BindingElement): boolean =>
+    proxyBindingElementKeepsDyn(el, proxySource, revocableSource);
+  // A `proxy` member taken from a `Proxy.revocable` record is itself a Proxy
+  // identity: later spreads and typed reads of that binding must keep the
+  // live proxy instead of copying its target.
+  if (revocableSource && ts.isObjectBindingPattern(decl.name)) {
+    for (const el of decl.name.elements.nodes) {
+      if (el.dotDotDotToken) continue;
+      const key = el.propertyName ?? el.name;
+      if (!(ts.isIdentifier(key) && key.text === "proxy")) continue;
+      if (!ts.isIdentifier(el.name)) continue;
+      const proxySymbol = lowerer.checker.getSymbolAtLocation(el.name);
+      if (proxySymbol !== undefined) lowerer.proxyValueSymbols.add(proxySymbol);
+    }
+  }
   // V8's destructuring TypeError spells STATIC sources: an identifier
   // source reads "<name> is not iterable", an identifier-callee call
   // "<name> is not a function or its return value is not iterable";
@@ -4223,6 +4313,7 @@ export function lowerDestructuringDecl(
     out,
     dynSpell,
     parseArgsDynObject,
+    keepDynElement,
   );
   return out;
 }
@@ -4287,6 +4378,7 @@ export function lowerBindingPattern(
   out: IrStmt[],
   dynSpell?: string,
   allowDynObject = false,
+  keepDynElement?: (el: ts.BindingElement) => boolean,
 ): void {
   if (ts.isObjectBindingPattern(pattern)) {
     const patternType = lowerer.typeOf(pattern);
@@ -4317,6 +4409,7 @@ export function lowerBindingPattern(
       out,
       dynSpell,
       allowDynObject,
+      keepDynElement,
     );
     return;
   }
@@ -4868,6 +4961,7 @@ export function lowerBindingPattern(
           isLet,
           out,
           allowDynObject,
+          keepDynElement?.(el) ?? false,
         );
         continue;
       }
@@ -4913,7 +5007,14 @@ export function lowerBindingPattern(
           loc,
         };
       }
-      lowerer.bindPatternTarget(el.name, value, isLet, out, allowDynObject);
+      lowerer.bindPatternTarget(
+        el.name,
+        value,
+        isLet,
+        out,
+        allowDynObject,
+        keepDynElement?.(el) ?? false,
+      );
     }
     return;
   }
@@ -7524,13 +7625,17 @@ export function bindPatternTarget(
   isLet: boolean,
   out: IrStmt[],
   allowDynObject = false,
+  keepDyn = false,
 ): void {
   const loc = value.loc;
   if (ts.isIdentifier(name)) {
     const symbol = lowerer.checker.getSymbolAtLocation(name);
     const g = symbol ? lowerer.globalsBySymbol.get(symbol) : undefined;
     if (g) {
-      if (value.type.kind === "dyn" && jsBindingKeepsCheckedObject(lowerer, name, g.type))
+      if (
+        value.type.kind === "dyn" &&
+        (keepDyn || jsBindingKeepsCheckedObject(lowerer, name, g.type))
+      )
         g.type = DYN;
       out.push({
         kind: "assign",
@@ -7564,10 +7669,11 @@ export function bindPatternTarget(
     // the elements written before it.
     const dynStays =
       value.type.kind === "dyn" &&
-      ((() => {
-        const mapped = lowerer.mapTypeOf(lowerer.typeOf(name));
-        return mapped === null || jsBindingKeepsCheckedObject(lowerer, name, mapped);
-      })() ||
+      (keepDyn ||
+        (() => {
+          const mapped = lowerer.mapTypeOf(lowerer.typeOf(name));
+          return mapped === null || jsBindingKeepsCheckedObject(lowerer, name, mapped);
+        })() ||
         readsHeldEvolvingArray(lowerer, name));
     let type = dynStays
       ? DYN
@@ -8226,6 +8332,18 @@ export function lowerVarDecl(
     }
   }
   if (!ts.isIdentifier(decl.name)) lowerer.unsupported("SC1031", decl.name);
+  if (decl.initializer !== undefined && isNativeProxyInitializer(lowerer, decl.initializer)) {
+    const proxySymbol = lowerer.checker.getSymbolAtLocation(decl.name);
+    if (proxySymbol !== undefined) lowerer.proxyValueSymbols.add(proxySymbol);
+  }
+  if (decl.initializer !== undefined && isProxyRevocableSource(lowerer, decl.initializer)) {
+    const revocableSymbol = lowerer.checker.getSymbolAtLocation(decl.name);
+    if (revocableSymbol !== undefined) lowerer.proxyRevocableSymbols.add(revocableSymbol);
+  }
+  if (decl.initializer !== undefined && spreadsProxyIdentity(lowerer, decl.initializer)) {
+    const spreadSymbol = lowerer.checker.getSymbolAtLocation(decl.name);
+    if (spreadSymbol !== undefined) lowerer.proxySpreadSymbols.add(spreadSymbol);
+  }
   // A binding that holds `process.env` under any type but the env record
   // is a snapshot copy whose reads would drift from Node's live table
   // (refuseHeldEnvCopyHold); refuse it here, at the hold itself.
@@ -8487,6 +8605,11 @@ export function lowerVarDecl(
   // (statics are zero/NULL-initialized; uninitialized globals need no
   // statement at all).
   const declSymbol = lowerer.checker.getSymbolAtLocation(decl.name);
+  // A binding some later assignment fills with a Proxy-tainted value keeps
+  // checked-dynamic storage from its declaration.
+  const proxyTaintedWrite =
+    declSymbol !== undefined &&
+    proxyTaintedAssignmentSymbols(lowerer, ts.getSourceFileOfNode(decl)).has(declSymbol);
   const g = ts.isIdentifier(decl.name)
     ? lowerer.globalOf(decl.name)
     : declSymbol
@@ -8511,6 +8634,7 @@ export function lowerVarDecl(
       }
     }
     if (!typeEquals(promotedGlobal, g.type)) g.type = promotedGlobal;
+    if (proxyTaintedWrite) g.type = DYN;
     if (!decl.initializer) {
       // `let x: string | undefined;` at file scope: READABLE before any
       // assignment — JS gives undefined, so the slot must hold the
@@ -8565,6 +8689,14 @@ export function lowerVarDecl(
     }
     const proxyTargetGlobal = proxyTargetLiteral !== null;
     if (proxyTargetGlobal) g.type = DYN;
+    // A `Proxy.revocable` result's checked-dynamic record holds the live
+    // Proxy identity (and the closure that revokes it); a typed layout
+    // would copy the target's properties at the construction site.
+    if (
+      declSymbol !== undefined &&
+      (lowerer.proxyRevocableSymbols.has(declSymbol) || lowerer.proxySpreadSymbols.has(declSymbol))
+    )
+      g.type = DYN;
     const guardedRead = isGuardedRecordRead(lowerer, decl)
       ? lowerAbsenceProbe(lowerer, decl.initializer)
       : null;
@@ -8789,7 +8921,16 @@ export function lowerVarDecl(
       !lowerer.checkedJsFile(ts.getSourceFileOfNode(decl)) &&
       decl.initializer !== undefined &&
       jsArrayHoldsRawValue(lowerer, decl.initializer);
-    const local = hoistVarBinding(lowerer, declSymbol, decl.name, rawElements ? DYN : undefined);
+    const revocableHold =
+      decl.initializer !== undefined &&
+      (isProxyRevocableSource(lowerer, decl.initializer) ||
+        spreadsProxyIdentity(lowerer, decl.initializer));
+    const local = hoistVarBinding(
+      lowerer,
+      declSymbol,
+      decl.name,
+      rawElements || revocableHold || proxyTaintedWrite ? DYN : undefined,
+    );
     if (!decl.initializer) return null;
     const init = lowerer.lowerExprExpecting(decl.initializer, local.type);
     return { kind: "assign", localId: local.id, value: init, loc: locOf(decl) };
@@ -8822,6 +8963,7 @@ export function lowerVarDecl(
     // immediately (the type covers the unassigned state), so they
     // initialize to the interned undefined arm like an omitted optional.
     let type = lowerer.irTypeOf(decl.name);
+    if (proxyTaintedWrite) type = DYN;
     const earlyRead = declSymbol !== undefined && lowerer.earlyReadVars.has(declSymbol);
     if (earlyRead) type = lowerer.runtimeOptionalBindingType(decl.name, type);
     if (type.kind === "dyn" && isLet && decl.type === undefined) {
@@ -8873,6 +9015,19 @@ export function lowerVarDecl(
       lowerer.lowerExpr(dynamicBindingInitializer(lowerer, decl)),
       DYN,
     );
+    const local = lowerer.declareLocal(decl.name, decl.name.text, DYN, isLet);
+    return { kind: "varDecl", localId: local.id, init, loc: locOf(decl) };
+  }
+  // `Proxy.revocable(...)`'s record keeps checked-dynamic storage: its
+  // `proxy` field is the revocable Proxy identity, which a typed layout
+  // would replace with a copy of the target (and materializing it would run
+  // the handler's traps at the construction site, before any use).
+  if (
+    ts.isIdentifier(decl.name) &&
+    declSymbol !== undefined &&
+    (lowerer.proxyRevocableSymbols.has(declSymbol) || lowerer.proxySpreadSymbols.has(declSymbol))
+  ) {
+    const init = lowerer.coerceToExpected(lowerer.lowerExprExpecting(decl.initializer!, DYN), DYN);
     const local = lowerer.declareLocal(decl.name, decl.name.text, DYN, isLet);
     return { kind: "varDecl", localId: local.id, init, loc: locOf(decl) };
   }
@@ -8976,6 +9131,7 @@ export function lowerVarDecl(
   // A Proxy target's storage is the Proxy's own checked-dynamic property
   // table, whatever the checker infers for the literal.
   if (proxyTargetBinding) type = DYN;
+  if (proxyTaintedWrite) type = DYN;
   // `const made = new V()` where V is a mixin RESULT binding: the checker
   // types the value by the class expression the mixin body returns, but the
   // constructed value is that call site's INSTANTIATION. The binding keeps

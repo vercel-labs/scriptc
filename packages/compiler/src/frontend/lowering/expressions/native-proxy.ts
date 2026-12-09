@@ -6,21 +6,7 @@ import type { ClassInfo } from "../lower-classes.js";
 import { classPrototypeData } from "../class-prototypes.js";
 import { lowerDynObjectLiteral } from "./object-literals.js";
 
-/** These values must stay checked-native instead of being copied into the
- * target's inferred record layout, including hoisted and module bindings. */
-export function isNativeProxyInitializer(
-  lowerer: Lowerer,
-  expression: ts.Expression | undefined,
-): boolean {
-  if (!expression) return false;
-  while (ts.isParenthesizedExpression(expression)) expression = expression.expression;
-  return (
-    ts.isNewExpression(expression) &&
-    ts.isIdentifier(expression.expression) &&
-    expression.expression.text === "Proxy" &&
-    lowerer.isStdlibSymbol(lowerer.resolveValueSymbol(expression.expression) ?? undefined)
-  );
-}
+export { isNativeProxyInitializer } from "./proxy-sources.js";
 
 /** The ECMAScript Proxy trap names. A class passed as a Proxy handler must
  * expose each one it declares as a method value on its prototype view, so

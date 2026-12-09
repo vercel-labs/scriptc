@@ -1,8 +1,10 @@
 // Object.hasOwn, propertyIsEnumerable and object rest honor the descriptor
 // trap's answer for string and symbol keys.
 const hidden = Symbol("hidden");
+const visible = Symbol("visible");
 const target: any = { a: 1, b: 2 };
 target[hidden] = 3;
+target[visible] = 4;
 const proxy: any = new Proxy(target, {
   ownKeys(t: any) {
     return Reflect.ownKeys(t);
@@ -20,3 +22,9 @@ console.log(
 );
 const { b: _b, ...rest } = proxy as any;
 console.log(Object.keys(rest).join(","), Object.getOwnPropertySymbols(rest).length);
+const spread = { ...proxy };
+console.log(
+  Object.keys(spread).join(","),
+  Object.getOwnPropertySymbols(spread).length,
+  spread[visible],
+);

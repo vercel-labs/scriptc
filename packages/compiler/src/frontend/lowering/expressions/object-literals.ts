@@ -47,6 +47,7 @@ import {
   jsOpenObjectType,
 } from "../../type-mapper.js";
 import { isSafeToRepeat } from "./evaluation-safety.js";
+import { spreadsProxyIdentity } from "./proxy-sources.js";
 import { tryLowerExpression } from "./try-lower-expression.js";
 import {
   classSymbolKeyOf,
@@ -1069,6 +1070,11 @@ export function lowerObjectLiteral(
   // function directly.
   const spreadOnce = lowerer.spreadOnceBindings.get(expr);
   if (spreadOnce !== undefined) return spreadOnce;
+  // `{ ...proxy }`: the copy's keys, enumerability and values come from the
+  // proxy's traps at run time (a descriptor trap can hide a property the
+  // target has), so build a checked-dynamic object and let the spread run
+  // CopyDataProperties instead of the typed field-copy desugar.
+  if (spreadsProxyIdentity(lowerer, expr)) return lowerDynObjectLiteral(lowerer, expr);
   // `__proto__: v` sets the literal's [[Prototype]] as the literal is built.
   // A record is a native struct with no dynamic prototype slot, so a
   // JavaScript literal that carries one builds as a checked-dynamic object,

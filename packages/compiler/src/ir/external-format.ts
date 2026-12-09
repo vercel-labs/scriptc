@@ -651,32 +651,24 @@ function assemble(header: ParsedEnvelopeHeader, module: IrModule): IrEnvelopePar
       `the envelope declares IR version ${header.irVersion} but module.irVersion is ${module.irVersion}`,
     );
   }
-  // Build the envelope with explicit optional members. The self-hosted
-  // native compiler miscompiles nested conditional spreads in this shape
-  // (the `module` member went missing and validation then saw null), so the
-  // parser writes each optional field on its own.
-  const envelope: {
-    format: typeof IR_ENVELOPE_FORMAT;
-    formatVersion: typeof IR_ENVELOPE_VERSION;
-    irVersion: number;
-    runtimeAbi: ParsedEnvelopeHeader["runtimeAbi"];
-    capabilities: ParsedEnvelopeHeader["capabilities"];
-    producer?: NonNullable<ParsedEnvelopeHeader["producer"]>;
-    sources?: NonNullable<ParsedEnvelopeHeader["sources"]>;
-    extensions?: NonNullable<ParsedEnvelopeHeader["extensions"]>;
-    module: IrModule;
-  } = {
-    format: IR_ENVELOPE_FORMAT,
-    formatVersion: IR_ENVELOPE_VERSION,
-    irVersion: header.irVersion,
-    runtimeAbi: header.runtimeAbi,
-    capabilities: header.capabilities,
-    module,
+  // One literal with every member explicit. The self-hosted native
+  // compiler miscompiled both the conditional-spread form and a local
+  // object mutated after construction, dropping `module` (validation then
+  // saw null); this shape has no spread and no later assignment.
+  return {
+    ok: true,
+    envelope: {
+      format: IR_ENVELOPE_FORMAT,
+      formatVersion: IR_ENVELOPE_VERSION,
+      irVersion: header.irVersion,
+      runtimeAbi: header.runtimeAbi,
+      capabilities: header.capabilities,
+      producer: header.producer,
+      sources: header.sources,
+      extensions: header.extensions,
+      module: module,
+    } as IrInputEnvelope,
   };
-  if (header.producer !== undefined) envelope.producer = header.producer;
-  if (header.sources !== undefined) envelope.sources = header.sources;
-  if (header.extensions !== undefined) envelope.extensions = header.extensions;
-  return { ok: true, envelope };
 }
 
 function parseJsonEnvelope(bytes: Buffer): IrEnvelopeParseResult {

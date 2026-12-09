@@ -66,11 +66,13 @@ const manifestPath = join(packageRoot, "runtime-pack.json");
 // ICU (and so every ICU-answered Intl form) ships only in the packs that opt
 // in with `icu`. Two shapes:
 //   - `icu: true` builds the pinned ICU into the pack (libscriptc-icu.a via
-//     Zig's C++ driver for a glibc target): linux-x64-gnu.
+//     Zig's C++ driver for the pack's target): linux-x64-gnu and the macOS
+//     packs.
 //   - `icu: "system"` links no ICU at all and calls the host's library
-//     through scr_intl_icu_system.c (macOS: /usr/lib/libicucore.A.dylib is
-//     the same ICU 78 C API with symbol renaming off), shipping only the
-//     data file so the formats match the Linux pack's.
+//     through scr_intl_icu_system.c (on macOS /usr/lib/libicucore.A.dylib),
+//     shipping the same filtered data file as a built-in-ICU pack. No pack in
+//     this repository takes that shape; it stays for a pack built for a host
+//     whose ICU it does not build.
 // Every other pack omits the unit, the archive and the data, and the
 // compiler refuses Intl there (SC3002).
 const icuBuiltIn = config.icu === true;
@@ -303,7 +305,10 @@ async function build() {
     const root = join(stagedOutputRoot, "vendor", "icu");
     const objectRoot = join(root, "objects");
     const libDir = await zigLibDir();
-    const cxx = ["zig", "c++", ...config.targetArgs];
+    // Zig spells the target its own way (`aarch64-macos.14.0`, not the
+    // compiler's `arm64-apple-macosx14.0.0`), so a platform gives it its own
+    // arguments.
+    const cxx = ["zig", "c++", ...(config.zigTargetArgs ?? config.targetArgs)];
     const optimize = ["-Os"];
     const commonFlags = [
       "-std=c++17",
@@ -312,6 +317,18 @@ async function build() {
       "-ffunction-sections",
       "-fdata-sections",
     ];
+    // ICU includes <tzfile.h> under U_PLATFORM_IS_DARWIN_BASED, and Zig's
+    // bundled macOS libc headers do not carry it; the macOS SDK's include
+    // directory has the file. It joins the search path with -idirafter, so
+    // only a header Zig does not provide comes from the SDK, and the
+    // toolchain stays Zig's own for everything else.
+    const icuSystemIncludes = async () => {
+      if (!matrix.target.llvm_triple.includes("-apple-")) return [];
+      const sdk =
+        process.env.SDKROOT ??
+        (await run("xcrun", ["--show-sdk-path"], { encoding: "utf8" })).stdout.trim();
+      return ["-idirafter", join(sdk, "usr", "include")];
+    };
     const icuFlags = [
       ...commonFlags,
       "-DU_STATIC_IMPLEMENTATION",
@@ -322,6 +339,7 @@ async function build() {
       join(icu, "common"),
       "-I",
       join(icu, "i18n"),
+      ...(await icuSystemIncludes()),
     ];
     // libc++ 20 sources need C++20 (`constinit`, ranges) and libc++'s
     // charconv reads a header from `libcxx/libc`.
@@ -508,6 +526,7 @@ async function build() {
               defines: [
                 ...(flavorSpec.defines ?? []),
                 ...(systemOnlyData ? ["SCR_INTL_SYSTEM_DATA"] : []),
+                ...(icuFromSystem ? ["SCR_INTL_ICU_SYSTEM_LIBRARY"] : []),
                 ...baseVariant.defines,
               ],
             };

@@ -701,6 +701,8 @@ jobs:
           node-version-file: .node-version
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      # The darwin packs build the pinned ICU with Zig's C++ driver.
+      - uses: ./.github/actions/zig
       - uses: ./.github/actions/native-packages
         with:
           target: darwin-arm64
@@ -927,6 +929,8 @@ jobs:
           node-version-file: .node-version
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      # The darwin packs build the pinned ICU with Zig's C++ driver.
+      - uses: ./.github/actions/zig
       - uses: ./.github/actions/native-packages
         with:
           target: darwin-arm64
@@ -2113,6 +2117,8 @@ jobs:
           node-version-file: .node-version
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      # The darwin packs build the pinned ICU with Zig's C++ driver.
+      - uses: ./.github/actions/zig
       - uses: ./.github/actions/native-packages
         with:
           target: darwin-x64

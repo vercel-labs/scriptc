@@ -18,6 +18,7 @@ class PlainSub extends Plain {
 }
 Object.assign(PlainSub, { p: 3 });
 console.log(PlainSub.p, Plain.p, PlainSub.q);
+console.log(PlainSub.hasOwnProperty("p"), Plain.hasOwnProperty("p"));
 
 class Tools {
   static run(...args) {

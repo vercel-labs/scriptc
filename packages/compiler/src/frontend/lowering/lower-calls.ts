@@ -8211,6 +8211,21 @@ function lowerClassHasOwnPropertyCall(
   const info = sym ? lowerer.classBySymbol.get(sym) : undefined;
   if (!info || !info.decl) return null; // builtin/runtime classes keep the fence
   const key = argNode.text;
+  // A reflective class's own properties are its live table, not the
+  // declared member list: a key reflection added or replaced is own.
+  if (info.reflectiveStatics) {
+    const loc = locOf(call);
+    return {
+      kind: "libCall",
+      fn: "dyn.hasOwn",
+      args: [
+        lowerer.lowerExprExpecting(access.expression, DYN),
+        { kind: "strLit", value: key, type: STRING, loc },
+      ],
+      type: BOOL,
+      loc,
+    };
+  }
   const own = new Set(["prototype", "name", "length"]);
   for (const m of info.decl.members.nodes) {
     const isStatic =

@@ -7641,6 +7641,8 @@ bool scr_fs_rm_retry_options_ok(double max_retries, double retry_delay) {
  * with the failing path, exactly like the plain options form. rmSync
  * validates the options before the path. */
 void scr_fs_rm_opts_retry(ScrStr *path, bool recursive, bool force, double max_retries, double retry_delay) {
+  /* A pending exception (a failed option read) never reaches a removal. */
+  if (scr_exc_pending()) return;
   if (!scr_fs_rm_retry_options_ok(max_retries, retry_delay)) return;
   if (!scr_fs_path_ok(path, "path")) return;
   long tries = max_retries > 0 ? (long)max_retries : 0;

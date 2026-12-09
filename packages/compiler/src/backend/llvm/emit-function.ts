@@ -102,6 +102,17 @@ function versionedFunctions(emitter: LlEmitter): Set<string> {
   return names;
 }
 
+/** The hint for a closure body in alwaysInlineClosures. A profile can inline
+ * the hot bodies itself, so a profile-guided build leaves the hint to it;
+ * a small body keeps the forced inline, where the call is cheap and the
+ * profile's absence of indirect-call targets would otherwise lose it. */
+export function closureInlineHint(
+  profileGuided: boolean,
+  ownNodes: number | undefined,
+): boolean {
+  return profileGuided && (ownNodes === undefined || ownNodes >= 64);
+}
+
 export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   const B = new BlockBuilder();
   emitter.B = B;
@@ -926,8 +937,11 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     !fn.async &&
     !fn.generator &&
     emitter.alwaysInlineClosures.has(fn.name)
-  )
-    attrs = `alwaysinline ${attrs}`;
+  ) {
+    if (closureInlineHint(emitter.targetOptions.profileGuided === true, emitter.nodeIndex.nodeCount(fn)))
+      attrs = `inlinehint ${attrs}`;
+    else attrs = `alwaysinline ${attrs}`;
+  }
   if (unoptimized && attrs === FN_ATTRS) attrs = `noinline optnone ${attrs}`;
   const debug = emitter.debugScope === null ? "" : ` !dbg ${emitter.debugScope}`;
   const symbol = borrowed ? mangleBorrowedFunction(fn.name) : mangleFunction(fn.name);

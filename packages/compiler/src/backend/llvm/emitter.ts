@@ -642,6 +642,10 @@ export interface LlvmTargetOptions {
    * function's text is kept as UTF-8 bytes, off the V8 heap (emit-module.ts).
    * Tests use 0 to exercise the byte path on small modules. */
   offHeapTextChars?: number;
+  /** A `--profile-use` build: the code generation helper runs the LLVM PGO
+   * pipeline and inlines by it, so a closure body otherwise forced inline is
+   * left to the profile's inliner instead. */
+  profileGuided?: boolean;
   /** The host's process primitives, where it can fork (the native
    * compiler's). */
   forkPrimitives?: ForkPrimitives | undefined;

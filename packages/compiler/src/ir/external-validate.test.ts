@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { expect, test } from "vitest";
 import {
   IR_ENVELOPE_FORMAT,
@@ -613,4 +615,26 @@ test("a cyclic base chain with an error.stack receiver is refused, not walked fo
   expect(
     result.diagnostics.some((diagnostic) => diagnostic.message.includes("cyclic extends chain")),
   ).toBe(true);
+});
+
+test("producer-controlled pipeline stage counts fail fast", () => {
+  for (const name of ["stage-count-huge", "stage-count-infinity", "stage-count-nan"]) {
+    const path = join(
+      import.meta.dirname,
+      "../../../../tests/fixtures/external-ir/tampered",
+      `${name}.ir.json`,
+    );
+    const parsed = parseIrEnvelope(readFileSync(path));
+    if (!parsed.ok) throw new Error(`${name}: ${JSON.stringify(parsed.failures)}`);
+    const result = validateExternalEnvelope(parsed.envelope);
+    expect(result.ok, name).toBe(false);
+    if (result.ok) continue;
+    expect(
+      result.diagnostics.some(
+        (diagnostic) =>
+          diagnostic.code === "SC3012" && diagnostic.message.includes("count/arity mismatch"),
+      ),
+      `${name}: ${JSON.stringify(result.diagnostics)}`,
+    ).toBe(true);
+  }
 });

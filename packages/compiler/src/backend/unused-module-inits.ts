@@ -439,22 +439,34 @@ export function dropUnusedModuleInitializers(mod: IrModule): IrModule {
       process.stderr.write(`[unused-inits] drop ${byName.get(name)?.loc.file}: ${name}\n`);
 
   // Splice each dropped initializer's loads into its callers, recursively.
+  // A shared dependency is expanded once per splice, not once per import path:
+  // a diamond of imported modules otherwise copies the whole reachable graph
+  // into every path (exponential in the depth of shared imports). The
+  // dropped initializers all carry a run-once guard, so a later load of an
+  // already-spliced module would be a no-op; leaving it out is equivalent.
   const expandedLoads = new Map<string, IrStmt[]>();
-  const expanding = new Set<string>();
+  const expandLoads = (name: string, out: IrStmt[], emitted: Set<string>): void => {
+    for (const stmt of candidates.get(name)!.view.inner) {
+      const callee = loadOf(stmt);
+      if (callee === null) continue;
+      // The entry initializer has no run-once guard, so a repeated load of it
+      // is not the no-op every other module's load is.
+      if (callee !== "%init.0") {
+        if (emitted.has(callee)) continue;
+        emitted.add(callee);
+      }
+      if (!dropped.has(callee)) {
+        out.push(stmt);
+        continue;
+      }
+      expandLoads(callee, out, emitted);
+    }
+  };
   const loadsFor = (name: string): IrStmt[] => {
     const memo = expandedLoads.get(name);
     if (memo !== undefined) return memo;
     const out: IrStmt[] = [];
-    if (!expanding.has(name)) {
-      expanding.add(name);
-      for (const stmt of candidates.get(name)!.view.inner) {
-        const callee = loadOf(stmt);
-        if (callee !== null && dropped.has(callee)) out.push(...loadsFor(callee));
-        else if (callee === null) continue;
-        else out.push(stmt);
-      }
-      expanding.delete(name);
-    }
+    expandLoads(name, out, new Set([name]));
     expandedLoads.set(name, out);
     return out;
   };

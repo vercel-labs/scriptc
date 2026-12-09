@@ -352,6 +352,66 @@ test("an initializer on an import cycle keeps its place", () => {
   expect(out.functions.map((f) => f.name)).toContain("%init.2");
 });
 
+test("a diamond of shared imports is spliced once per module", () => {
+  // Two modules per level, every module loading both modules of the next
+  // level: 2^levels import paths over 2*levels modules. The splice must expand
+  // each module once, not once per path.
+  const levels = 18;
+  const functions: IrFunction[] = [];
+  const globals: IrGlobal[] = [];
+  const entryLoads: IrStmt[] = [];
+  for (let level = 0; level < levels; level++) {
+    for (const offset of [0, 1]) {
+      const n = 200 + level * 2 + offset;
+      const file = `mod${n}.ts`;
+      const deps =
+        level + 1 < levels ? [200 + (level + 1) * 2, 201 + (level + 1) * 2] : [];
+      const own: IrStmt[] = [assign(`%g.m${n}.state`, num(level, file), file)];
+      // The deepest level prints, so it stays and every expansion carries its
+      // load statement; a path-wise expansion copies it once per path.
+      if (level === levels - 1)
+        own.push({
+          kind: "exprStmt",
+          expr: {
+            kind: "libCall",
+            fn: "console.log",
+            args: [num(level, file)],
+            type: VOID,
+            loc: at(file),
+          },
+          loc: at(file),
+        });
+      functions.push(init(n, file, deps, own));
+      globals.push(global(loaded(n), null, BOOL), global(`%g.m${n}.state`, file));
+      if (level === 0) entryLoads.push(run(`%init.${n}`, "entry.ts"));
+    }
+  }
+  const mod: IrModule = {
+    irVersion: 17,
+    sourceFile: "entry.ts",
+    entry: "%main",
+    functions: [
+      main([run("%init.0", "entry.ts")]),
+      fn("%init.0", "entry.ts", entryLoads),
+      ...functions,
+    ],
+    globals,
+  };
+  const out = dropUnusedModuleInitializers(mod);
+  // The entry module's initializer is never a candidate; the first level is
+  // loaded from it, so the level-0 initializers stay and the level-1 ones drop.
+  expect(out.functions.map((f) => f.name)).not.toContain("%init.202");
+  expect(out.functions.map((f) => f.name)).toContain("%init.200");
+  // The two printing modules of the deepest level stay.
+  expect(out.functions.map((f) => f.name)).toContain(`%init.${234}`);
+  const kept = out.functions.find((f) => f.name === "%init.200")!;
+  const calls = kept.body.filter((stmt) => stmt.kind === "exprStmt").length;
+  // Two level-1 loads, each reaching the two printing modules once; a
+  // path-wise expansion copies them 2^(levels-2) times.
+  expect(calls).toBe(4);
+  expect(calls).toBeLessThan(4 * levels);
+});
+
 test("nothing changes when every module is used", () => {
   const mod = unusedModule();
   // The entry reads the middle module's state too, and calls the last

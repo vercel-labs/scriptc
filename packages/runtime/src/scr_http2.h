@@ -182,16 +182,19 @@ void scr_http2_stream_respond(ScrH2Stream *st, ScrArr *pairs /*borrowed, nullabl
 /* respondWithFile/respondWithFD: the open/fstat/statCheck run on a turn of
  * their own (Node's fs callbacks), then the file's bytes (offset, length;
  * -1 = from the start / to EOF) stream as the peer's windows open, with
- * END_STREAM (deferred for waitForTrailers). A failed open/stat reports
+ * END_STREAM (deferred for waitForTrailers). has_offset/has_length say
+ * whether the options spelled each at all: a non-regular path source with
+ * either is refused, whatever the value. A failed open/stat reports
  * the fs error on the stream; a failed descriptor read resets it with
  * NGHTTP2_INTERNAL_ERROR, as Node does. `check` moves in (nullable). */
 void scr_http2_stream_respond_with_file(ScrH2Stream *st, ScrStr *path /*borrowed*/,
                                        ScrArr *pairs /*borrowed, nullable*/, double offset,
-                                       double length, bool wait_trailers,
-                                       ScrDyn *check /*borrowed, nullable*/,
+                                       double length, bool has_offset, bool has_length,
+                                       bool wait_trailers, ScrDyn *check /*borrowed, nullable*/,
                                        ScrDyn *on_error /*borrowed, nullable*/);
 void scr_http2_stream_respond_with_fd(ScrH2Stream *st, double fd, ScrArr *pairs /*borrowed, nullable*/,
-                                      double offset, double length, bool wait_trailers,
+                                      double offset, double length, bool has_offset,
+                                      bool has_length, bool wait_trailers,
                                       ScrDyn *check /*borrowed, nullable*/,
                                       ScrDyn *on_error /*borrowed, nullable*/);
 /* respond(headers, { endStream, waitForTrailers }): a waiting response's

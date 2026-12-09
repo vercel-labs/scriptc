@@ -4481,14 +4481,16 @@ static ScrStr *scr_h2_file_error_message(int err, const char *action, const char
   return m;
 }
 
-/* Node's respondWithFile refusal for a source it will not stream
- * (ERR_HTTP2_SEND_FILE on the stream, then the NGHTTP2_INTERNAL_ERROR
- * reset): a directory answers Node's own message. Every other type streams;
- * a FIFO's non-blocking open and path watch keep the loop off the writer. */
-static void scr_h2_stream_fail_send_file(ScrH2Stream *st, const char *message) {
+/* Node's respondWithFile refusal for a source it will not stream (the
+ * code's error on the stream, then the NGHTTP2_INTERNAL_ERROR reset): a
+ * directory is ERR_HTTP2_SEND_FILE, and any other non-regular source with
+ * an offset or length is ERR_HTTP2_SEND_FILE_NOSEEK, each with Node's own
+ * message. Every other type streams; a FIFO's non-blocking open and path
+ * watch keep the loop off the writer. */
+static void scr_h2_stream_fail_send_file(ScrH2Stream *st, const char *message, const char *code) {
   ScrStr *m = scr_str_new(message, strlen(message));
   ScrError *e = scr_error_new(SCR_ERR_ERROR, m);
-  scr_error_set_code(e, "ERR_HTTP2_SEND_FILE");
+  scr_error_set_code(e, code);
   scr_h2_dc_publish_error_value(st, e);
   scr_h2_err_override = e;
   scr_net_fire_err_this(&st->err_ls, m, st, SCR_DYNH_H2_STREAM);
@@ -4924,6 +4926,9 @@ typedef struct ScrH2FileCall {
   ScrArr *pairs;      /* +1 */
   int fd;             /* the descriptor form's fd */
   double offset, length;
+  /* whether the options spelled offset/length at all: Node refuses a
+   * non-regular source on presence, whatever the value (-1 and NaN too) */
+  bool has_offset, has_length;
   bool wait_trailers;
   ScrDyn *check;      /* +1; the statCheck callable, nullable */
   ScrDyn *on_error;   /* +1; the onError callback, nullable */
@@ -5163,20 +5168,38 @@ static void scr_h2_file_call_fire(ScrClosure *cb) {
     return;
   }
   bool is_file = S_ISREG(info.st_mode);
-  /* Node's doSendFileFD refuses a directory as the response source: the
-   * descriptor is closed, and when the options carry onError the callback
-   * answers ERR_HTTP2_SEND_FILE, leaving the stream to the program; otherwise
-   * the stream is reset with NGHTTP2_INTERNAL_ERROR. Every other type streams,
-   * a FIFO included: the open above is non-blocking and the path watch retries
-   * it until a writer connects, so the event-loop thread never waits in open().
-   * The descriptor form's descriptor belongs to the caller: its type is not
-   * checked here, so statCheck runs as Node's doSendFD lets it. */
-  if (owns && S_ISDIR(info.st_mode)) {
-    const char *message = "Directories cannot be sent";
+  /* Node's doSendFileFD refuses a non-regular source before statCheck when
+   * it is a directory (ERR_HTTP2_SEND_FILE) or when the options carry an
+   * offset or length (ERR_HTTP2_SEND_FILE_NOSEEK: a FIFO, socket or device
+   * cannot seek): the descriptor is closed, and when the options carry
+   * onError the callback answers the refusal, leaving the stream to the
+   * program; otherwise the stream is reset with NGHTTP2_INTERNAL_ERROR.
+   * Every other non-regular source streams, a FIFO included: the open above
+   * is non-blocking and the path watch retries it until a writer connects,
+   * so the event-loop thread never waits in open(). The refusal goes by
+   * the options' presence bits, not the values: Node tests `!== undefined`,
+   * so { offset: -1 } or { offset: NaN } refuses too (an absent offset or
+   * length arrives as -1 with its bit clear). The descriptor form's
+   * descriptor belongs to the caller: its type is not checked here, so
+   * statCheck runs as Node's doSendFD lets it. */
+  bool is_dir = S_ISDIR(info.st_mode);
+  if (owns && !is_file && (is_dir || c->has_offset || c->has_length)) {
+    const char *message = is_dir ? "Directories cannot be sent"
+                                 : "Offset or length can only be specified for regular files";
+    const char *code = is_dir ? "ERR_HTTP2_SEND_FILE" : "ERR_HTTP2_SEND_FILE_NOSEEK";
     scr_h2_close_fd(fd);
+    /* The FIFO's path watch and cached path belong to this refused source:
+     * release them before onError runs, so a retry on the same stream
+     * (onError answering with another respondWithFile) installs a fresh
+     * watch on its own path instead of reusing this one. No wait job is
+     * outstanding before the source streams, so this only closes the
+     * watch descriptor. */
+    scr_h2_fifo_wait_cancel(st);
+    free(st->fifo_path);
+    st->fifo_path = NULL;
     ScrStr *refusal = scr_str_new(message, strlen(message));
-    if (!scr_h2_file_on_error_value(c, refusal, "ERR_HTTP2_SEND_FILE")) {
-      scr_h2_stream_fail_send_file(st, message);
+    if (!scr_h2_file_on_error_value(c, refusal, code)) {
+      scr_h2_stream_fail_send_file(st, message, code);
     }
     scr_str_release(refusal);
     scr_str_utf8_end(owned);
@@ -5340,8 +5363,8 @@ static void scr_h2_file_call_defer(ScrH2FileCall *c) { scr_h2_file_call_defer_ms
 
 void scr_http2_stream_respond_with_file(ScrH2Stream *st, ScrStr *path /*borrowed*/,
                                        ScrArr *pairs /*borrowed, nullable*/, double offset,
-                                       double length, bool wait_trailers,
-                                       ScrDyn *check /*borrowed, nullable*/,
+                                       double length, bool has_offset, bool has_length,
+                                       bool wait_trailers, ScrDyn *check /*borrowed, nullable*/,
                                        ScrDyn *on_error /*borrowed, nullable*/) {
   if (st->destroyed || st->respond_sent) {
     return;
@@ -5360,6 +5383,8 @@ void scr_http2_stream_respond_with_file(ScrH2Stream *st, ScrStr *path /*borrowed
   c->fd = -1;
   c->offset = offset;
   c->length = length;
+  c->has_offset = has_offset;
+  c->has_length = has_length;
   c->wait_trailers = wait_trailers;
   c->check = check != NULL ? scr_dyn_retain(check) : NULL;
   c->on_error = on_error != NULL ? scr_dyn_retain(on_error) : NULL;
@@ -5367,7 +5392,8 @@ void scr_http2_stream_respond_with_file(ScrH2Stream *st, ScrStr *path /*borrowed
 }
 
 void scr_http2_stream_respond_with_fd(ScrH2Stream *st, double fd, ScrArr *pairs /*borrowed, nullable*/,
-                                      double offset, double length, bool wait_trailers,
+                                      double offset, double length, bool has_offset,
+                                      bool has_length, bool wait_trailers,
                                       ScrDyn *check /*borrowed, nullable*/,
                                       ScrDyn *on_error /*borrowed, nullable*/) {
   if (st->destroyed || st->respond_sent) {
@@ -5382,6 +5408,8 @@ void scr_http2_stream_respond_with_fd(ScrH2Stream *st, double fd, ScrArr *pairs 
   c->fd = (int)fd;
   c->offset = offset;
   c->length = length;
+  c->has_offset = has_offset;
+  c->has_length = has_length;
   c->wait_trailers = wait_trailers;
   c->check = check != NULL ? scr_dyn_retain(check) : NULL;
   c->on_error = on_error != NULL ? scr_dyn_retain(on_error) : NULL;

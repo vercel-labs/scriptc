@@ -203,6 +203,13 @@ int32_t scr_host_loop_wait_handles(void **handles, size_t cap, size_t *out_count
   return SCRIPTC_LOOP_IDLE;
 }
 
+/* Stops the current session from its owner thread. The state is published
+ * SHUTDOWN before teardown so a concurrent cross-thread settlement is
+ * dropped instead of enqueued; the pump then unwinds suspended fibers,
+ * drops timers/queues, and clears the owner so a later loop_init opens a
+ * fresh instance. Shutdown is idempotent and returns IDLE; uninitialized
+ * loops, reentrant calls, and foreign threads get the usual negative
+ * SCRIPTC_LOOP_E_* answers. */
 int32_t scr_host_loop_shutdown(const char *symbol) {
   if (scr_library_poisoned_check()) return 0;
   uint32_t state = scr_host_loop_load_state();

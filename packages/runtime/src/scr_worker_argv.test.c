@@ -6,11 +6,13 @@
  * length on each iteration as the walk did before, and keeps each element
  * alive across its conversion.
  *
- * The same callback can replace the sibling options the constructor has
- * already read: options.env, options.name and options.workerData each lose
- * their object's reference when it does. The constructor reads those options
- * once, from the object as it was when the construction began, and retains
- * every value it reads, so its later use of each value stays valid.
+ * The same callback can replace the sibling options: options.env,
+ * options.name and options.workerData each lose their object's reference to
+ * the value they held when it does. Node reads those options only after argv
+ * has converted, so the worker uses the replacements. The constructor reads
+ * them the same way, after the conversion, and retains every value it reads,
+ * so the replaced originals are released without being read and its later
+ * use of each replacement stays valid.
  *
  * The runner compiles this file with ASan + UBSan + the RC audit, so a
  * released value is a real free: reading past the replacement is a
@@ -75,6 +77,9 @@ static int clear_calls;
 static int throw_calls;
 static int sibling_calls;
 static int sibling_throw_calls;
+static int redefine_calls;
+static int getter_calls;
+static int accessor_calls;
 
 /* +1 string value. */
 static ScrDyn *dyn_string(const char *text) {
@@ -130,9 +135,10 @@ static ScrDyn *throw_thunk(ScrClosure *closure, ScrDyn *const *args, size_t argc
   return NULL;
 }
 
-/* Replaces the sibling options the constructor already read, then converts
- * normally: each scr_dyn_obj_set drops the object's reference to the value the
- * constructor borrowed, so an unretained read of it is a use-after-free. */
+/* Replaces the sibling options while argv converts, then converts normally:
+ * each scr_dyn_obj_set drops the object's reference to the original value, so
+ * a constructor that read the originals before the conversion would start the
+ * worker with stale values (or, unretained, read freed ones). */
 static ScrDyn *sibling_thunk(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
   (void)closure;
   (void)args;
@@ -161,6 +167,42 @@ static ScrDyn *sibling_throw_thunk(ScrClosure *closure, ScrDyn *const *args, siz
   static const char message[] = "argv conversion failed";
   scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
   return NULL;
+}
+
+/* A getter the constructor must never run: Node reads options.argv once,
+ * before the conversion, so a getter installed during it is never called. */
+static ScrDyn *getter_thunk(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)closure;
+  (void)args;
+  (void)argc;
+  getter_calls++;
+  static const char message[] = "options.argv getter ran";
+  scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
+  return NULL;
+}
+
+/* Redefines options.argv as a throwing getter and adds a property the
+ * constructor does not read, then converts normally. */
+static ScrDyn *redefine_thunk(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)closure;
+  (void)args;
+  (void)argc;
+  redefine_calls++;
+  scr_dyn_obj_set_accessor(case_options, "argv", 4,
+                           scr_dyn_new_func(scr_closure_new(NULL, 0), getter_thunk, 0, "()", "get argv"),
+                           NULL);
+  scr_dyn_obj_set(case_options, "unrelated", 9, dyn_string("added"));
+  return dyn_string("first");
+}
+
+/* Converts normally and only counts: the case checks that the conversion ran
+ * before the constructor refused a sibling accessor. */
+static ScrDyn *count_thunk(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)closure;
+  (void)args;
+  (void)argc;
+  accessor_calls++;
+  return dyn_string("first");
 }
 
 /* An options object whose argv is `elements[0..count)`; the callback at index
@@ -246,9 +288,9 @@ static void run_error_case(void) {
 }
 
 /* The callback replaces options.env, options.name and options.workerData while
- * argv converts. The constructor keeps the values the object held when it
- * began reading them, so the thread runs with those rather than the
- * replacements, and the later reads are not a use-after-free. */
+ * argv converts. Node reads those options after the conversion, so the thread
+ * runs with the replacements rather than the values the object held when the
+ * construction began. */
 static void run_sibling_case(void) {
   static const char *const plain[] = {"tail"};
   static const char *const expect[] = {"worker.js", "first", "tail", NULL};
@@ -260,9 +302,9 @@ static void run_sibling_case(void) {
   scr_dyn_obj_set(options, "workerData", 10, dyn_string("option-data"));
   case_options = options;
   expected_env_key = "SCR_WORKER_SIBLING_ENV";
-  expected_env_value = "kept";
-  expected_thread_name = "option-name";
-  expected_data = "option-data";
+  expected_env_value = "replaced";
+  expected_thread_name = "replaced-name";
+  expected_data = "replaced-data";
   start_worker(options, expect);
   expected_env_key = NULL;
   expected_env_value = NULL;
@@ -296,6 +338,44 @@ static void run_sibling_error_case(void) {
   assert(sibling_throw_calls == 1);
 }
 
+/* The callback redefines options.argv as a getter and adds an unrelated
+ * property while argv converts. Node never reads options.argv again and
+ * ignores a property it does not read, so the worker starts with the argv the
+ * conversion produced and the getter never runs. */
+static void run_redefine_case(void) {
+  static const char *const plain[] = {"tail"};
+  static const char *const expect[] = {"worker.js", "first", "tail", NULL};
+  ScrDyn *options = make_options(2, redefine_thunk, plain);
+  case_options = options;
+  start_worker(options, expect);
+  scr_dyn_release(options);
+  case_options = NULL;
+  assert(redefine_calls == 1);
+  assert(getter_calls == 0);
+}
+
+/* options.env is an accessor before the construction begins. Node converts
+ * argv before it reads env, so the entry's toString runs first; the
+ * constructor then refuses the accessor without running its getter and
+ * starts no worker. */
+static void run_sibling_accessor_case(void) {
+  static const char *const plain[] = {"tail"};
+  ScrDyn *options = make_options(2, count_thunk, plain);
+  scr_dyn_obj_set_accessor(options, "env", 3,
+                           scr_dyn_new_func(scr_closure_new(NULL, 0), getter_thunk, 0, "()", "get env"), NULL);
+  case_options = options;
+  ScrStr *filename = scr_str_new("worker.js", 9);
+  ScrDyn *worker = scr_worker_new(0, filename, options);
+  scr_str_release(filename);
+  assert(worker == NULL);
+  assert(scr_exc_pending());
+  scr_exc_clear();
+  scr_dyn_release(options);
+  case_options = NULL;
+  assert(accessor_calls == 1);
+  assert(getter_calls == 0);
+}
+
 int main(void) {
   scr_init();
   scr_lib_init(0, NULL);
@@ -304,6 +384,8 @@ int main(void) {
   run_error_case();
   run_sibling_case();
   run_sibling_error_case();
+  run_redefine_case();
+  run_sibling_accessor_case();
   /* The audit runs here: a conversion or a construction that kept an array,
    * an element or an option value alive past its return fails it. */
   scr_context_cleanup();

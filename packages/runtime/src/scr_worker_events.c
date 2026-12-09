@@ -2689,79 +2689,123 @@ static bool scr_worker_env_option(ScrDyn *value, ScrContextEnv **environment, bo
   return true;
 }
 
-static ScrDyn *scr_worker_new_options(double root, ScrStr *filename, ScrDyn *options) {
-  if (!scr_worker_events_install()) return NULL;
-  /* Every option value read here is retained for the rest of the
-   * construction. options.argv converts with String() before the constructor
-   * reads the other options, and that user code can replace or delete a
-   * sibling property on the same object, which releases the value this loop
-   * borrowed from it. The retained reference keeps each value alive until the
-   * thread has copied what it needs, and every exit releases the set. */
-  ScrDyn *data = NULL;
-  ScrDyn *argv = NULL;
-  ScrDyn *transfer_list = NULL;
-  ScrDyn *limits = NULL;
-  ScrDyn *name = NULL;
-  ScrDyn *env = NULL;
-  ScrDyn *handle = NULL;
-  unsigned capture = 0;
-  bool option_stdout = false;
-  bool option_stderr = false;
-  if (options->kind != SCR_DYN_UNDEF) {
-    if (options->kind != SCR_DYN_OBJ) {
-      scr_dyn_arg_type_fail("options", "object", options);
-      return NULL;
-    }
-    for (size_t i = 0; i < scr_dyn_obj_count(options); i++) {
-      ScrDynProp entry = scr_dyn_obj_prop_at(options, i);
-      if (entry.accessor) {
-        scr_worker_refusal("Worker option accessors are not supported yet");
-        goto done;
-      }
-      if (entry.key_len == 10 && !memcmp(entry.key, "workerData", 10)) data = scr_dyn_retain(entry.value);
-      else if (entry.key_len == 4 && !memcmp(entry.key, "argv", 4)) argv = scr_dyn_retain(entry.value);
-      else if (entry.key_len == 12 && !memcmp(entry.key, "transferList", 12))
-        transfer_list = scr_dyn_retain(entry.value);
-      else if (entry.key_len == 14 && !memcmp(entry.key, "resourceLimits", 14))
-        limits = scr_dyn_retain(entry.value);
-      else if (entry.key_len == 4 && !memcmp(entry.key, "name", 4)) name = scr_dyn_retain(entry.value);
-      else if (entry.key_len == 3 && !memcmp(entry.key, "env", 3)) env = scr_dyn_retain(entry.value);
-      else if (entry.key_len == 6 && !memcmp(entry.key, "stdout", 6)) option_stdout = scr_dyn_truthy(entry.value);
-      else if (entry.key_len == 6 && !memcmp(entry.key, "stderr", 6)) option_stderr = scr_dyn_truthy(entry.value);
-      else if (entry.key_len == 5 && !memcmp(entry.key, "stdin", 5)) capture |= scr_dyn_truthy(entry.value) ? 4 : 0;
-      else {
-        scr_worker_refusal("This Worker constructor option is not supported yet");
-        goto done;
-      }
+/* The option values the constructor reads from a Worker options object. Each
+ * value is retained; scr_worker_options_release drops the set. */
+typedef struct {
+  ScrDyn *data;
+  ScrDyn *argv;
+  ScrDyn *transfer_list;
+  ScrDyn *limits;
+  ScrDyn *name;
+  ScrDyn *env;
+  ScrDyn *option_stdin;
+  ScrDyn *option_stdout;
+  ScrDyn *option_stderr;
+} ScrWorkerOptions;
+
+static void scr_worker_options_release(ScrWorkerOptions *read) {
+  scr_dyn_release(read->data);
+  scr_dyn_release(read->argv);
+  scr_dyn_release(read->transfer_list);
+  scr_dyn_release(read->limits);
+  scr_dyn_release(read->name);
+  scr_dyn_release(read->env);
+  scr_dyn_release(read->option_stdin);
+  scr_dyn_release(read->option_stdout);
+  scr_dyn_release(read->option_stderr);
+  *read = (ScrWorkerOptions){0};
+}
+
+/* Reads the one option `key` of `options` into `*slot`, retained. An option
+ * the object does not name answers undefined, the value Node's own lookup
+ * gives it. An accessor refuses: Node would run its getter, and the
+ * constructor does not take that Get yet. Answers false with the refusal
+ * pending. Only this key is looked up, so a property the constructor does not
+ * read (one an argv entry's toString added, say) is never inspected, as in
+ * Node. */
+static bool scr_worker_option_read(ScrDyn *options, const char *key, size_t key_len, ScrDyn **slot) {
+  size_t i = options->kind == SCR_DYN_OBJ ? scr_dyn_obj_index_of(options, key, key_len) : SIZE_MAX;
+  if (i == SIZE_MAX) {
+    *slot = scr_dyn_undefined();
+    return true;
+  }
+  ScrDynProp entry = scr_dyn_obj_prop_at(options, i);
+  if (entry.accessor) {
+    scr_worker_refusal("Worker option accessors are not supported yet");
+    return false;
+  }
+  *slot = scr_dyn_retain(entry.value);
+  return true;
+}
+
+/* Refuses a Node Worker option the constructor does not implement: eval,
+ * execArgv and trackUnmanagedFds. Every other property Node does not read is
+ * ignored, as Node ignores it. Answers false with the refusal pending. */
+static bool scr_worker_options_supported(ScrDyn *options) {
+  if (options->kind != SCR_DYN_OBJ) return true;
+  static const struct {
+    const char *key;
+    size_t len;
+  } unsupported[] = {{"eval", 4}, {"execArgv", 8}, {"trackUnmanagedFds", 17}};
+  for (size_t i = 0; i < sizeof unsupported / sizeof unsupported[0]; i++) {
+    if (scr_dyn_obj_index_of(options, unsupported[i].key, unsupported[i].len) != SIZE_MAX) {
+      scr_worker_refusal("This Worker constructor option is not supported yet");
+      return false;
     }
   }
-  /* An option the object did not name answers undefined, the value Node's own
-   * lookup gives it. */
-  if (!data) data = scr_dyn_undefined();
-  if (!argv) argv = scr_dyn_undefined();
-  if (!transfer_list) transfer_list = scr_dyn_undefined();
-  if (!limits) limits = scr_dyn_undefined();
-  if (!name) name = scr_dyn_undefined();
-  if (!env) env = scr_dyn_undefined();
+  return true;
+}
+
+static ScrDyn *scr_worker_new_options(double root, ScrStr *filename, ScrDyn *options) {
+  if (!scr_worker_events_install()) return NULL;
+  /* Node's constructor converts options.argv with String() first and reads
+   * the other options from the object afterwards, in the order env, name,
+   * resourceLimits, stdin, stdout, stderr, transferList, workerData. Each
+   * entry's toString is user code that can replace, delete or add any
+   * property of the same object, so the constructor looks up argv alone,
+   * converts it, and only then looks up each other option by name: a
+   * replacement the callback made is the value the worker uses, options.argv
+   * is never read again, and a property the callback added is ignored, as in
+   * Node. Every value read is retained for the rest of the construction, and
+   * every exit releases the set. */
+  ScrDyn *handle = NULL;
+  ScrArr *arguments = NULL;
+  ScrWorkerOptions read = {0};
+  if (options->kind != SCR_DYN_UNDEF && options->kind != SCR_DYN_OBJ) {
+    scr_dyn_arg_type_fail("options", "object", options);
+    return NULL;
+  }
+  if (!scr_worker_option_read(options, "argv", 4, &read.argv)) goto done;
+  arguments = scr_worker_arguments(filename, read.argv);
+  if (!arguments) goto done;
+  if (!scr_worker_options_supported(options)) goto done;
+  if (!scr_worker_option_read(options, "env", 3, &read.env) ||
+      !scr_worker_option_read(options, "name", 4, &read.name) ||
+      !scr_worker_option_read(options, "resourceLimits", 14, &read.limits) ||
+      !scr_worker_option_read(options, "stdin", 5, &read.option_stdin) ||
+      !scr_worker_option_read(options, "stdout", 6, &read.option_stdout) ||
+      !scr_worker_option_read(options, "stderr", 6, &read.option_stderr) ||
+      !scr_worker_option_read(options, "transferList", 12, &read.transfer_list) ||
+      !scr_worker_option_read(options, "workerData", 10, &read.data))
+    goto done;
+  ScrDyn *data = read.data;
+  ScrDyn *transfer_list = read.transfer_list;
+  ScrDyn *limits = read.limits;
+  ScrDyn *name = read.name;
+  ScrDyn *env = read.env;
+  bool option_stdout = scr_dyn_truthy(read.option_stdout);
+  bool option_stderr = scr_dyn_truthy(read.option_stderr);
+  unsigned capture = scr_dyn_truthy(read.option_stdin) ? 4 : 0;
   /* Both streams are captured: one the options did not ask for is piped to
    * the process's own output by the dispatcher, as Node pipes it. */
   capture |= 3;
-  size_t stack_size = 0;
-  double limits_out[4];
-  if (!scr_worker_limits(limits, &stack_size, limits_out)) goto done;
-  ScrArr *arguments = scr_worker_arguments(filename, argv);
-  if (!arguments) goto done;
   ScrContextEnv *environment;
   bool share_environment;
-  if (!scr_worker_env_option(env, &environment, &share_environment)) {
-    scr_arr_release(arguments);
-    goto done;
-  }
+  if (!scr_worker_env_option(env, &environment, &share_environment)) goto done;
   /* Node: a truthy name must be a string, trimmed; otherwise WorkerThread */
   ScrStr *thread_name;
   if (scr_dyn_truthy(name)) {
     if (name->kind != SCR_DYN_STR) {
-      scr_arr_release(arguments);
       scr_context_env_release(environment);
       scr_dyn_prop_type_fail("options.name", "of type string", name);
       goto done;
@@ -2770,9 +2814,15 @@ static ScrDyn *scr_worker_new_options(double root, ScrStr *filename, ScrDyn *opt
   } else {
     thread_name = scr_str_new("WorkerThread", 12);
   }
+  size_t stack_size = 0;
+  double limits_out[4];
+  if (!scr_worker_limits(limits, &stack_size, limits_out)) {
+    scr_str_release(thread_name);
+    scr_context_env_release(environment);
+    goto done;
+  }
   ScrDyn *transfer = scr_worker_transfer_list_form(transfer_list, SCR_TRANSFER_WORKER);
   if (scr_exc_pending()) {
-    scr_arr_release(arguments);
     scr_str_release(thread_name);
     scr_context_env_release(environment);
     goto done;
@@ -2782,7 +2832,6 @@ static ScrDyn *scr_worker_new_options(double root, ScrStr *filename, ScrDyn *opt
   if (capture & 4) scr_worker_set_stdin_attach(scr_worker_stdin_attach);
   scr_dyn_release(transfer);
   if (!wire) {
-    scr_arr_release(arguments);
     scr_str_release(thread_name);
     scr_context_env_release(environment);
     goto done;
@@ -2793,7 +2842,6 @@ static ScrDyn *scr_worker_new_options(double root, ScrStr *filename, ScrDyn *opt
                                                     scr_worker_events, arguments, stack_size, limits_out,
                                                     thread_name, capture, environment, share_environment);
   scr_str_release(thread_name);
-  scr_arr_release(arguments);
   if (!thread) goto done;
   ScrWorkerView *view = scr_worker_view_new(false);
   view->thread = thread;
@@ -2809,12 +2857,8 @@ static ScrDyn *scr_worker_new_options(double root, ScrStr *filename, ScrDyn *opt
   scr_worker_views = view;
   handle = scr_dyn_new_handle(view, SCR_DYNH_WORKER);
 done:
-  scr_dyn_release(data);
-  scr_dyn_release(argv);
-  scr_dyn_release(transfer_list);
-  scr_dyn_release(limits);
-  scr_dyn_release(name);
-  scr_dyn_release(env);
+  scr_arr_release(arguments);
+  scr_worker_options_release(&read);
   return handle;
 }
 

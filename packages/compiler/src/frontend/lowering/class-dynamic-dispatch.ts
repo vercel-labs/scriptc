@@ -127,6 +127,7 @@ import {
   emitterRooted,
   lowerDynamicEmitterEmit,
   lowerDynamicEmitterOn,
+  onOverrideComparable,
 } from "./lower-event-emitter.js";
 import { protocolArm, protocolFieldArm } from "./class-protocol-dispatch.js";
 import {
@@ -10065,6 +10066,25 @@ export class ClassDynamicDispatch {
       const ret = (value: IrExpr): IrStmt[] => [
         { kind: "return", value: lowerer.coerceToExpected(value, DYN), loc },
       ];
+      // Node's once() registers its wrapper through `this.on`, so a class
+      // that overrides `on` answers a once registration too. The runtime's
+      // registration entry points add the wrapper to the listener table
+      // directly and cannot route it through the compiled override, so the
+      // call through an untyped value is refused instead of silently
+      // bypassing the override (the typed path refuses the same shape).
+      if (
+        registering &&
+        (method === "once" || method === "prependOnceListener") &&
+        onOverrideComparable(info)
+      )
+        return [
+          {
+            kind: "runtimeFence",
+            code: "SC2020",
+            message: `'${method}' on an emitter whose class overrides 'on', called through an untyped value, is not supported yet (Node's once registers the wrapper through this.on)`,
+            loc,
+          },
+        ];
       // The event name keys Node's table: a symbol by its identity, any
       // other value by its property key. A stream keeps the string-only
       // coercion (its fixed events carry typed payload ABIs).

@@ -126,6 +126,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
 
   "util.parseArgs": "scr_util_parse_args",
   "util.getCallSites": "scr_util_call_sites",
+  // Captured stack frames for producer entry wrappers (scr_traceback.c).
+  "traceback.capture": "scr_traceback_capture",
   "util.parseEnv": "scr_util_parse_env",
   "util.getSystemErrorName": "scr_util_system_error_name",
   "util.getSystemErrorMessage": "scr_util_system_error_message",

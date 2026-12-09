@@ -133,6 +133,12 @@ Each capability is a feature group. A module declares the groups it uses, and th
 
 The format declares `workers` and `library-mode`, but the first external format version refuses both with `SC3014` until their surfaces are audited for input that did not come from the compiler's own frontend.
 
+## Tracebacks
+
+`traceback.capture()` returns the running source frames as a flat `array<string>` of four strings per frame, innermost first: `[fn0, file0, line0, col0, fn1, ...]`. `fn` and `file` are `""` when absent; `line` and `col` are decimal strings, `"0"` when unknown. It requires the `exceptions` capability. A module that calls it gets the compiler's frame-push instrumentation; a module that does not pays no frame overhead and links no traceback runtime.
+
+The producer's entry wrapper formats its language's traceback from the array (Python iterates outermost first and prints `Traceback (most recent call last):`; Go prints `panic:` and frames innermost first) and chooses the exit status.
+
 ## Fail closed
 
 Validation rejects what it cannot prove safe rather than guessing. Unknown fields, unknown discriminants, and unknown names are errors with an IR path. A feature that is not declared in `capabilities` is an error. Constructs that only the compiler's own lowering may produce, and constructs that would read files or bind symbols on the build host, are refused with `SC3014`.

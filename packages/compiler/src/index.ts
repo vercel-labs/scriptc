@@ -998,6 +998,7 @@ async function compileExecutableNative(
     ...(features.genBind ? { genBind: true } : {}),
     ...(features.genReceiver ? { genReceiver: true } : {}),
     ...(features.recordSourceGet ? { recordSourceGet: true } : {}),
+    ...(features.tracebacks ? { tracebacks: true } : {}),
     ...(features.arrJoinStr ? { arrJoinStr: true } : {}),
     ...(features.eventsOnceSignal ? { eventsOnceSignal: true } : {}),
     ...(features.mime ? { mime: true } : {}),
@@ -2791,6 +2792,7 @@ function libraryNativeFeatures(mod: IrModule, backend: "llvm"): EarlyLibraryNati
   out.bigintBytes = features.bigintBytes;
   out.dynInvoke = features.dynInvoke;
   if (features.recordSourceGet) out.recordSourceGet = true;
+  if (features.tracebacks) out.tracebacks = true;
   if (features.arrJoinStr) out.arrJoinStr = true;
   if (features.dynBuffer) out.dynBuffer = true;
   if (features.dynTier) out.dynTier = true;

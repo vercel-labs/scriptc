@@ -2340,6 +2340,10 @@ const RUNTIME_FEATURE_RULES = {
    * A program without the read records none: its generators take no
    * dynamic value. */
   genReceiver: rule({ fns: ["dyn.generatorThis"] }),
+  /** Captured stack frames for producer entry wrappers (scr_traceback.c):
+   * the traceback.capture call. Absent for every TypeScript program, whose
+   * stacks arrive through Error.stack and util.getCallSites. */
+  tracebacks: rule({ prefixes: ["traceback."] }),
   /** Buffer.prototype methods called on checked-dynamic values
    * (scr_bytes_dyn.c). */
   dynBuffer: rule({
@@ -3344,6 +3348,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     dynBuffer: false,
     dynBufferMembers: false,
     genReceiver: false,
+    tracebacks: false,
     bufferPrototypeObject: false,
     inspectFunctionValue: false,
     fsPathValue: false,

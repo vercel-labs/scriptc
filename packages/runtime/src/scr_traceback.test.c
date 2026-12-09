@@ -1,0 +1,57 @@
+/* Captured stack frames (scr_traceback.c): the flat four-string-per-frame
+ * array, innermost first, from both structured positions and dev text
+ * frames. Prints one line per check; the runner compares the output. */
+#include "scr_runtime.h"
+
+#include <stdio.h>
+#include <string.h>
+
+static int failures;
+
+static void check(const char *what, ScrArr *frames, const char *const *want, size_t count) {
+  bool ok = frames != NULL && frames->len == count * 4;
+  for (size_t i = 0; ok && i < count * 4; i++) {
+    ScrStr *value = (ScrStr *)scr_arr_get_ref(frames, (double)i);
+    size_t len = strlen(want[i]);
+    ok = value != NULL && value->len == len && memcmp(value->data, want[i], len) == 0;
+    if (!ok)
+      printf("  field %zu wanted %s, got %.*s\n", i, want[i], value ? (int)value->len : 0,
+             value ? value->data : "");
+    scr_str_release(value);
+  }
+  printf("%s: %s\n", what, ok ? "ok" : "FAILED");
+  if (!ok) failures++;
+  scr_arr_release(frames);
+}
+
+int main(void) {
+  ScrStackFrame inner;
+  ScrStackFrame outer;
+  scr_stack_enter(&outer, "at main (app.py:30:1)");
+  scr_stack_enter(&inner, "at run (app.py:12:5)");
+  const char *dev[] = {"run", "app.py", "12", "5", "main", "app.py", "30", "1"};
+  check("dev text frames, innermost first", scr_traceback_capture(), dev, 2);
+  scr_stack_leave(&inner);
+  scr_stack_leave(&outer);
+
+  ScrStackFrame structured;
+  scr_stack_enter(&structured, "");
+  structured.fn = "pkg.helper";
+  structured.script = "lib.go";
+  structured.line = 7;
+  structured.column = 3;
+  const char *one[] = {"helper", "lib.go", "7", "3"};
+  check("structured fields", scr_traceback_capture(), one, 1);
+  scr_stack_leave(&structured);
+
+  ScrStackFrame empty_frame;
+  scr_stack_enter(&empty_frame, "");
+  const char *bare[] = {"", "", "0", "0"};
+  check("a frame without a position", scr_traceback_capture(), bare, 1);
+  scr_stack_leave(&empty_frame);
+
+  check("no frames", scr_traceback_capture(), NULL, 0);
+
+  printf(failures == 0 ? "traceback checks passed\n" : "traceback checks FAILED\n");
+  return failures == 0 ? 0 : 1;
+}

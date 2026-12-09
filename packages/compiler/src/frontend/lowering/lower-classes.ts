@@ -6138,6 +6138,16 @@ export function collectClassShapeInner(
 
     if (isJsSourceFile(ts.getSourceFileOfNode(decl))) {
       widenJsFieldsForUndefinedWrites(lowerer, decl, fields, fieldOrder, runtimeOptionalFields);
+      // A slot an inherited bare redeclaration widened (a descendant
+      // defines the field as undefined at its own position) holds undefined
+      // at run time; this class's own reads of it must keep the stored
+      // union, like the local widenings above. A method returning the field
+      // then crosses as a checked value instead of converting the slot's
+      // undefined to its inferred stem and aborting.
+      for (const [name, t] of fields) {
+        if (t.kind === "union" && lowerer.armTag(t.unionId, UNDEFINED_T) >= 0)
+          runtimeOptionalFields.add(name);
+      }
       // The member loop above ran before the constructor scan settled the
       // field slots, so a method returning a runtime-optional field (`return
       // this.ready` after `this.ready = void 0`) still carries the checker's

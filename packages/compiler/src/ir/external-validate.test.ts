@@ -546,3 +546,71 @@ test("a statement field holding the wrong JSON type is refused by path", () => {
   expect(failure?.code).toBe("SC3010");
   expect(failure?.irPath).toBe("$.module.functions[0].body[0].loc");
 });
+
+/** A minimal valid module whose one function declares more locals than the
+ * WebAssembly validator's cap, so a producer can make the translator
+ * allocate for a count the frontend would have refused. */
+function oversizedLocalsWasm(): Uint8Array {
+  const bytes = [
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    // type section: one () -> () type
+    0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+    // function section: one function of type 0
+    0x03, 0x02, 0x01, 0x00,
+    // code section: one body whose local group count exceeds 50000
+    0x0a, 0x08, 0x01, 0x06, 0x01, 0xd1, 0x86, 0x03, 0x7f, 0x0b,
+  ];
+  return Uint8Array.from(bytes);
+}
+
+test("external wasm bytes are validated with the decoder's caps", () => {
+  const module = valuesModule([1]);
+  module.wasmModules = [
+    { sha256: "0".repeat(64), bytes: Buffer.from(oversizedLocalsWasm()).toString("base64") },
+  ];
+  const result = validateExternalEnvelope(envelope(module, ["core-static", "wasm"]));
+  expect(result.ok).toBe(false);
+  const failure = result.diagnostics.find((candidate) => candidate.code === "SC3012");
+  expect(failure?.message).toContain("too many locals");
+  expect(failure?.irPath).toBe("$.module.wasmModules[0]");
+});
+
+test("a cyclic base chain with an error.stack receiver is refused, not walked forever", () => {
+  const classA: IrType = { kind: "object", className: "CycleA" };
+  const module: IrModule = {
+    irVersion: IR_VERSION,
+    sourceFile: loc.file,
+    entry: "main",
+    classes: [
+      { name: "CycleA", base: "CycleB", fields: [], loc },
+      { name: "CycleB", base: "CycleA", fields: [], loc },
+    ],
+    functions: [
+      {
+        name: "main",
+        params: [],
+        locals: [{ id: "a", name: "a", type: classA, mutable: false }],
+        returnType: VOID,
+        loc,
+        body: [
+          {
+            kind: "exprStmt",
+            expr: {
+              kind: "libCall",
+              fn: "error.stack",
+              args: [{ kind: "varRef", localId: "a", type: classA, loc }],
+              type: STRING,
+              loc,
+            },
+            loc,
+          },
+        ],
+      },
+    ],
+  };
+  const result = validateExternalEnvelope(envelope(module));
+  expect(result.ok).toBe(false);
+  expect(
+    result.diagnostics.some((diagnostic) => diagnostic.message.includes("cyclic extends chain")),
+  ).toBe(true);
+});

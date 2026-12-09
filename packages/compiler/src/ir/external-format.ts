@@ -651,20 +651,32 @@ function assemble(header: ParsedEnvelopeHeader, module: IrModule): IrEnvelopePar
       `the envelope declares IR version ${header.irVersion} but module.irVersion is ${module.irVersion}`,
     );
   }
-  return {
-    ok: true,
-    envelope: {
-      format: IR_ENVELOPE_FORMAT,
-      formatVersion: IR_ENVELOPE_VERSION,
-      irVersion: header.irVersion,
-      runtimeAbi: header.runtimeAbi,
-      capabilities: header.capabilities,
-      ...(header.producer === undefined ? {} : { producer: header.producer }),
-      ...(header.sources === undefined ? {} : { sources: header.sources }),
-      ...(header.extensions === undefined ? {} : { extensions: header.extensions }),
-      module,
-    },
+  // Build the envelope with explicit optional members. The self-hosted
+  // native compiler miscompiles nested conditional spreads in this shape
+  // (the `module` member went missing and validation then saw null), so the
+  // parser writes each optional field on its own.
+  const envelope: {
+    format: typeof IR_ENVELOPE_FORMAT;
+    formatVersion: typeof IR_ENVELOPE_VERSION;
+    irVersion: number;
+    runtimeAbi: ParsedEnvelopeHeader["runtimeAbi"];
+    capabilities: ParsedEnvelopeHeader["capabilities"];
+    producer?: NonNullable<ParsedEnvelopeHeader["producer"]>;
+    sources?: NonNullable<ParsedEnvelopeHeader["sources"]>;
+    extensions?: NonNullable<ParsedEnvelopeHeader["extensions"]>;
+    module: IrModule;
+  } = {
+    format: IR_ENVELOPE_FORMAT,
+    formatVersion: IR_ENVELOPE_VERSION,
+    irVersion: header.irVersion,
+    runtimeAbi: header.runtimeAbi,
+    capabilities: header.capabilities,
+    module,
   };
+  if (header.producer !== undefined) envelope.producer = header.producer;
+  if (header.sources !== undefined) envelope.sources = header.sources;
+  if (header.extensions !== undefined) envelope.extensions = header.extensions;
+  return { ok: true, envelope };
 }
 
 function parseJsonEnvelope(bytes: Buffer): IrEnvelopeParseResult {

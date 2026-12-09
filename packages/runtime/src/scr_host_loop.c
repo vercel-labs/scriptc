@@ -153,6 +153,10 @@ int32_t scr_host_loop_step(const char *symbol, double budget_ms) {
   return scr_loop_host_has_runnable() ? SCRIPTC_LOOP_WORK : SCRIPTC_LOOP_IDLE;
 }
 
+/* Sleep hint for a host that has just seen IDLE from step: answers WORK
+ * with out_ms=0 when something is already runnable, otherwise IDLE with
+ * the earliest timer deadline in milliseconds (>= 0), or -1 when no timer
+ * exists and the host should block on poll_fds/wait_handles until woken. */
 int32_t scr_host_loop_next_deadline(const char *symbol, double *out_ms) {
   if (out_ms == NULL) return SCRIPTC_LOOP_E_INVALID;
   int32_t status = scr_host_loop_lifecycle();

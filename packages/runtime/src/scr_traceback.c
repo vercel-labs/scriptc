@@ -18,6 +18,13 @@
 /* The name part of a call site: `new Ctor` and `ns.fn` drop their prefix. */
 static void call_site_name(const char *fn, const char **name, size_t *len) {
   const char *out = fn != NULL ? fn : "";
+  /* An empty (or NULL) function name is a valid frame field: answer it
+   * explicitly, so no later step derives a length or pointer from it. */
+  if (out[0] == '\0') {
+    *name = out;
+    *len = 0;
+    return;
+  }
   if (strncmp(out, "new ", 4) == 0) {
     out += 4;
   } else {
@@ -82,6 +89,15 @@ static void frame_fields(const ScrStackFrame *frame, const char **name, size_t *
   }
   const char *text = frame->text != NULL ? frame->text : "";
   size_t n = strlen(text);
+  if (n == 0) {
+    *name = "";
+    *name_len = 0;
+    *script = "";
+    *script_len = 0;
+    *line = 0;
+    *column = 0;
+    return;
+  }
   size_t i = 0;
   while (i < n && text[i] == ' ') i++;
   if (n - i >= 3 && memcmp(text + i, "at ", 3) == 0) i += 3;

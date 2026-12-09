@@ -50,6 +50,21 @@ int main(void) {
   check("a frame without a position", scr_traceback_capture(), bare, 1);
   scr_stack_leave(&empty_frame);
 
+  /* An empty or NULL function name is a valid frame: capture must answer
+   * zero-length fields, never derive a length from a missing name. */
+  ScrStackFrame anonymous;
+  scr_stack_enter(&anonymous, "");
+  anonymous.fn = NULL;
+  anonymous.script = "anon.go";
+  anonymous.line = 2;
+  anonymous.column = 1;
+  const char *null_name[] = {"", "anon.go", "2", "1"};
+  check("anonymous frame", scr_traceback_capture(), null_name, 1);
+  anonymous.fn = "";
+  const char *empty_name[] = {"", "anon.go", "2", "1"};
+  check("empty-name frame", scr_traceback_capture(), empty_name, 1);
+  scr_stack_leave(&anonymous);
+
   check("no frames", scr_traceback_capture(), NULL, 0);
 
   printf(failures == 0 ? "traceback checks passed\n" : "traceback checks FAILED\n");

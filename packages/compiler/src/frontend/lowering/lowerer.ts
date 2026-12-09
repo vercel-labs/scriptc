@@ -9257,6 +9257,11 @@ export class Lowerer {
    * family (ClassDynamicDispatch). */
   readonly ownFieldBagFamilies = new Set<ClassInfo>();
 
+  /** Prototype-data helpers being built, by helper name. A class's base
+   * recursion reflects the class's descendants back to it, so the body can
+   * ask for the same helper before it is pushed. */
+  readonly prototypeDataInFlight = new Set<string>();
+
   /** The member reads whose value already admits the undefined arm the
    * checker's narrowed type lacks (fieldGetExpr's own-field bag read):
    * maybeNarrow must leave them alone, exactly as it leaves a

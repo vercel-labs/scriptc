@@ -3931,6 +3931,32 @@ function isProxyRevocableSource(lowerer: Lowerer, expr: ts.Expression): boolean 
  * Proxy.revocable(...)`) still has to keep checked-dynamic storage from its
  * declaration: materializing the record at the assignment would copy the
  * target and run the handler's traps there. */
+/** The member name when `expr` reads `proxy` or `revoke` from a
+ * Proxy.revocable record: both members are the live revocable values, so a
+ * binding of the read must keep checked-dynamic storage. */
+function revocablePairMember(
+  lowerer: Lowerer,
+  expr: ts.Expression | undefined,
+): "proxy" | "revoke" | null {
+  if (!expr) return null;
+  let e = expr;
+  for (;;) {
+    if (
+      ts.isParenthesizedExpression(e) ||
+      ts.isAsExpression(e) ||
+      ts.isNonNullExpression(e) ||
+      ts.isAssertionExpression(e)
+    ) {
+      e = e.expression as ts.Expression;
+      continue;
+    }
+    break;
+  }
+  if (!ts.isPropertyAccessExpression(e) || e.questionDotToken !== undefined) return null;
+  if (e.name.text !== "proxy" && e.name.text !== "revoke") return null;
+  return isProxyRevocableSource(lowerer, e.expression) ? e.name.text : null;
+}
+
 function proxyTaintedAssignmentSymbols(lowerer: Lowerer, sf: ts.SourceFile): Set<ts.Symbol> {
   const cached = lowerer.proxyTaintedAssignmentSymbols.get(sf);
   if (cached !== undefined) return cached;
@@ -3944,7 +3970,8 @@ function proxyTaintedAssignmentSymbols(lowerer: Lowerer, sf: ts.SourceFile): Set
         !(
           isProxyRevocableSource(lowerer, node.right) ||
           spreadsProxyIdentity(lowerer, node.right) ||
-          isProxyIdentitySource(lowerer, node.right)
+          isProxyIdentitySource(lowerer, node.right) ||
+          revocablePairMember(lowerer, node.right) !== null
         )
       )
         return;
@@ -8344,6 +8371,15 @@ export function lowerVarDecl(
     const spreadSymbol = lowerer.checker.getSymbolAtLocation(decl.name);
     if (spreadSymbol !== undefined) lowerer.proxySpreadSymbols.add(spreadSymbol);
   }
+  const pairMember =
+    decl.initializer !== undefined ? revocablePairMember(lowerer, decl.initializer) : null;
+  if (pairMember !== null) {
+    const memberSymbol = lowerer.checker.getSymbolAtLocation(decl.name);
+    if (memberSymbol !== undefined) {
+      lowerer.proxyPairMemberSymbols.add(memberSymbol);
+      if (pairMember === "proxy") lowerer.proxyValueSymbols.add(memberSymbol);
+    }
+  }
   // A binding that holds `process.env` under any type but the env record
   // is a snapshot copy whose reads would drift from Node's live table
   // (refuseHeldEnvCopyHold); refuse it here, at the hold itself.
@@ -8610,6 +8646,8 @@ export function lowerVarDecl(
   const proxyTaintedWrite =
     declSymbol !== undefined &&
     proxyTaintedAssignmentSymbols(lowerer, ts.getSourceFileOfNode(decl)).has(declSymbol);
+  const proxyPairMemberWrite =
+    declSymbol !== undefined && lowerer.proxyPairMemberSymbols.has(declSymbol);
   const g = ts.isIdentifier(decl.name)
     ? lowerer.globalOf(decl.name)
     : declSymbol
@@ -8634,7 +8672,7 @@ export function lowerVarDecl(
       }
     }
     if (!typeEquals(promotedGlobal, g.type)) g.type = promotedGlobal;
-    if (proxyTaintedWrite) g.type = DYN;
+    if (proxyTaintedWrite || proxyPairMemberWrite) g.type = DYN;
     if (!decl.initializer) {
       // `let x: string | undefined;` at file scope: READABLE before any
       // assignment — JS gives undefined, so the slot must hold the
@@ -8929,7 +8967,7 @@ export function lowerVarDecl(
       lowerer,
       declSymbol,
       decl.name,
-      rawElements || revocableHold || proxyTaintedWrite ? DYN : undefined,
+      rawElements || revocableHold || proxyTaintedWrite || proxyPairMemberWrite ? DYN : undefined,
     );
     if (!decl.initializer) return null;
     const init = lowerer.lowerExprExpecting(decl.initializer, local.type);
@@ -9025,7 +9063,9 @@ export function lowerVarDecl(
   if (
     ts.isIdentifier(decl.name) &&
     declSymbol !== undefined &&
-    (lowerer.proxyRevocableSymbols.has(declSymbol) || lowerer.proxySpreadSymbols.has(declSymbol))
+    (lowerer.proxyRevocableSymbols.has(declSymbol) ||
+      lowerer.proxySpreadSymbols.has(declSymbol) ||
+      lowerer.proxyPairMemberSymbols.has(declSymbol))
   ) {
     const init = lowerer.coerceToExpected(lowerer.lowerExprExpecting(decl.initializer!, DYN), DYN);
     const local = lowerer.declareLocal(decl.name, decl.name.text, DYN, isLet);

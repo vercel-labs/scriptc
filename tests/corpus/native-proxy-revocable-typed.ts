@@ -65,3 +65,33 @@ try {
 } catch (error: any) {
   console.log("assigned", error instanceof TypeError, error.message);
 }
+
+// Non-destructured member reads keep the live revocable values: reading
+// pair.proxy (or pair.revoke) must not copy the target or wrap the closure.
+const pairB = Proxy.revocable({ b: 1 }, {});
+const onlyProxy = pairB.proxy;
+pairB.revoke();
+try {
+  console.log(onlyProxy.b);
+} catch (error: any) {
+  console.log("member", error instanceof TypeError, error.message);
+}
+
+const pairC = Proxy.revocable({ c: 2 }, {});
+const revokeC = pairC.revoke;
+const proxyC = pairC.proxy;
+revokeC();
+try {
+  console.log(proxyC.c);
+} catch (error: any) {
+  console.log("closure", error instanceof TypeError, error.message);
+}
+
+const pairD: { proxy: { d: number }; revoke: () => void } = Proxy.revocable({ d: 3 }, {});
+const onlyTyped: { d: number } = pairD.proxy;
+pairD.revoke();
+try {
+  console.log(onlyTyped.d);
+} catch (error: any) {
+  console.log("typedMember", error instanceof TypeError, error.message);
+}

@@ -6087,6 +6087,11 @@ export class Lowerer {
    * (`{ ...proxy }`): the copy's keys depend on the proxy's traps at run
    * time, so the binding keeps checked-dynamic storage. */
   readonly proxySpreadSymbols = new Set<ts.Symbol>();
+  /** Bindings initialized by a `proxy` or `revoke` member read of a
+   * Proxy.revocable record: the member is the live revocable value, so it
+   * keeps checked-dynamic storage instead of being copied into a typed
+   * layout. */
+  readonly proxyPairMemberSymbols = new Set<ts.Symbol>();
   /** Symbols written by an assignment whose value is a Proxy identity, a
    * `Proxy.revocable` record or a proxy-spreading object literal, keyed by
    * the file the scan covered: the binding must keep checked-dynamic

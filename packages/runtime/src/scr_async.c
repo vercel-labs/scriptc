@@ -5623,12 +5623,12 @@ static void scr_fs_renames_shutdown(void) {
   }
   scr_fs_rename_next_turn_tail = &scr_fs_rename_next_turn;
 #endif
+  /* A host-loop library reopens the pool on the next loop_init; executable
+   * builds keep their historical shutdown bytes. */
+#if defined(SCR_LIB) && defined(SCR_HOST_LOOP)
   scr_fs_rename_worker_count = 0;
   scr_fs_rename_stopping = false;
   scr_fs_rename_shutdown_registered = false;
-#ifdef SCR_WORKERS
-  /* Worker contexts own their wakes. */
-#else
 #ifdef _WIN32
   if (scr_fs_rename_wake_global.event != NULL) {
     CloseHandle(scr_fs_rename_wake_global.event);

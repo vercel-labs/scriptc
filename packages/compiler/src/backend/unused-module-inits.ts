@@ -289,35 +289,81 @@ export function dropUnusedModuleInitializers(mod: IrModule): IrModule {
   if (candidates.size === 0) return mod;
 
   // Import cycles keep their evaluation order and partial exports: an
-  // initializer on a cycle is never dropped.
+  // initializer on a cycle is never dropped. The cycle is a property of the
+  // WHOLE module graph: a pure candidate can sit on a cycle that runs through
+  // a retained, side-effectful initializer, and dropping the candidate would
+  // splice its loads into a retained module mid-cycle, reordering observable
+  // effects. Strongly connected components are therefore computed over every
+  // module initializer, retained ones included.
   {
-    const loads = new Map<string, string[]>();
-    for (const [name, candidate] of candidates)
-      loads.set(
-        name,
-        candidate.view.inner
-          .map((stmt) => loadOf(stmt))
-          .filter((callee): callee is string => callee !== null),
-      );
-    const cycle = new Set<string>();
-    for (const name of candidates.keys()) {
-      const stack = [name];
-      const seen = new Set<string>();
+    const initNames = new Set<string>();
+    for (const fn of functions) if (isModuleInit(fn.name)) initNames.add(fn.name);
+    const edges = new Map<string, Set<string>>();
+    const reverse = new Map<string, Set<string>>();
+    for (const name of initNames) {
+      edges.set(name, new Set());
+      reverse.set(name, new Set());
+    }
+    for (const fn of functions) {
+      if (!initNames.has(fn.name)) continue;
+      const out = edges.get(fn.name)!;
+      everyStmtList(fn.body, {
+        expr: (node) => {
+          if (node.kind === "call" && initNames.has(node.callee)) out.add(node.callee);
+          return true;
+        },
+        stmt: () => true,
+      });
+    }
+    for (const [from, tos] of edges)
+      for (const to of tos) reverse.get(to)!.add(from);
+    // Iterative Kosaraju: postorder of the graph, then components in reverse.
+    const seen = new Set<string>();
+    const order: string[] = [];
+    for (const start of initNames) {
+      if (seen.has(start)) continue;
+      const stack: { name: string; index: number; out: readonly string[] }[] = [];
+      seen.add(start);
+      stack.push({ name: start, index: 0, out: [...edges.get(start)!] });
       while (stack.length > 0) {
-        for (const callee of loads.get(stack.pop()!) ?? []) {
-          if (callee === name) {
-            cycle.add(name);
-            break;
+        const top = stack[stack.length - 1]!;
+        if (top.index < top.out.length) {
+          const next = top.out[top.index++]!;
+          if (!seen.has(next)) {
+            seen.add(next);
+            stack.push({ name: next, index: 0, out: [...edges.get(next)!] });
           }
-          if (!seen.has(callee)) {
-            seen.add(callee);
-            stack.push(callee);
-          }
+        } else {
+          order.push(top.name);
+          stack.pop();
         }
-        if (cycle.has(name)) break;
       }
     }
-    for (const name of cycle) candidates.delete(name);
+    const component = new Map<string, number>();
+    let components = 0;
+    for (let i = order.length - 1; i >= 0; i--) {
+      const start = order[i]!;
+      if (component.has(start)) continue;
+      const id = components++;
+      const stack = [start];
+      component.set(start, id);
+      while (stack.length > 0) {
+        const name = stack.pop()!;
+        for (const from of reverse.get(name)!) {
+          if (!component.has(from)) {
+            component.set(from, id);
+            stack.push(from);
+          }
+        }
+      }
+    }
+    const sizes = new Map<number, number>();
+    for (const id of component.values()) sizes.set(id, (sizes.get(id) ?? 0) + 1);
+    for (const [name] of [...candidates]) {
+      const id = component.get(name)!;
+      // A component of one is still a cycle when the module loads itself.
+      if ((sizes.get(id) ?? 0) > 1 || edges.get(name)!.has(name)) candidates.delete(name);
+    }
   }
 
   // Which modules nothing reads. Start with every candidate and drop those

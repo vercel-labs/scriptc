@@ -352,6 +352,58 @@ test("an initializer on an import cycle keeps its place", () => {
   expect(out.functions.map((f) => f.name)).toContain("%init.2");
 });
 
+test("a pure module on a cycle through a retained initializer stays", () => {
+  const mod: IrModule = {
+    irVersion: 17,
+    sourceFile: "entry.ts",
+    entry: "%main",
+    functions: [
+      main([run("%init.0", "entry.ts")]),
+      fn("%init.0", "entry.ts", [run("%init.1", "entry.ts")]),
+      init(1, "barrel.ts", [2], []),
+      // A is pure and unused, but its cycle reaches the retained R.
+      init(2, "a.ts", [3, 4], [assign("%g.m2.state", num(1, "a.ts"), "a.ts")]),
+      init(3, "r.ts", [2], [
+        {
+          kind: "exprStmt",
+          expr: {
+            kind: "libCall",
+            fn: "console.log",
+            args: [num(1, "r.ts")],
+            type: VOID,
+            loc: at("r.ts"),
+          },
+          loc: at("r.ts"),
+        },
+      ]),
+      init(4, "side.ts", [], [
+        {
+          kind: "exprStmt",
+          expr: {
+            kind: "libCall",
+            fn: "console.log",
+            args: [num(2, "side.ts")],
+            type: VOID,
+            loc: at("side.ts"),
+          },
+          loc: at("side.ts"),
+        },
+      ]),
+    ],
+    globals: [
+      global(loaded(1), null, BOOL),
+      global(loaded(2), null, BOOL),
+      global(loaded(3), null, BOOL),
+      global(loaded(4), null, BOOL),
+      global("%g.m2.state", "a.ts"),
+    ],
+  };
+  const out = dropUnusedModuleInitializers(mod);
+  expect(out.functions.map((f) => f.name)).toContain("%init.2");
+  expect(out.functions.map((f) => f.name)).toContain("%init.3");
+  expect(out.functions.map((f) => f.name)).toContain("%init.4");
+});
+
 test("a diamond of shared imports is spliced once per module", () => {
   // Two modules per level, every module loading both modules of the next
   // level: 2^levels import paths over 2*levels modules. The splice must expand

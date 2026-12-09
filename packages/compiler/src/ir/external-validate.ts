@@ -27,7 +27,16 @@ import type { IrInputEnvelope } from "./external-format.js";
 import { IR_CAPABILITIES, MAX_IR_NESTING_DEPTH, type IrCapability } from "./external-format.js";
 import { IR_SCHEMA } from "./codec.generated.js";
 import { libFnSignature } from "./builtin-signatures.js";
-import type { IrFunction, IrModule, SrcLoc } from "./ir.js";
+import {
+  RUNTIME_EMITTER_CLASS,
+  RUNTIME_ERROR_CLASSES,
+  RUNTIME_EVENT_CLASS,
+  RUNTIME_EVENT_TARGET_CLASS,
+  RUNTIME_STREAM_CLASSES,
+  type IrFunction,
+  type IrModule,
+  type SrcLoc,
+} from "./ir.js";
 import type { IrSchemaField, IrSchemaNode, IrSchemaValue } from "./schema.js";
 import { validateModule } from "./validate.js";
 import { firstDynamicOperation } from "./tiers.js";
@@ -566,6 +575,29 @@ function validateRuntimeSymbols(walk: Walk, mod: IrModule): void {
     walkSymbols(mod.functions[index]!.body, `$.module.functions[${index}].body`);
 }
 
+/** A `runtime` class must be one whose layout the backend provides. */
+function validateRuntimeClasses(walk: Walk, mod: IrModule): void {
+  for (let index = 0; index < (mod.classes?.length ?? 0); index++) {
+    const cls = mod.classes![index]!;
+    if (cls.runtime !== true) continue;
+    if (
+      RUNTIME_ERROR_CLASSES.has(cls.name) ||
+      RUNTIME_STREAM_CLASSES.has(cls.name) ||
+      cls.name === RUNTIME_EMITTER_CLASS ||
+      cls.name === RUNTIME_EVENT_TARGET_CLASS ||
+      cls.name === RUNTIME_EVENT_CLASS
+    )
+      continue;
+    issue(
+      walk,
+      "SC3012",
+      `runtime class ${JSON.stringify(cls.name)} is not one this compiler provides`,
+      `$.module.classes[${index}].name`,
+      cls.loc,
+    );
+  }
+}
+
 /** Code units a name or a path may not carry: they would end a line or a
  * comment, or make an invalid source byte, in emitted text. */
 // eslint-disable-next-line no-control-regex -- control characters are the subject.
@@ -741,6 +773,8 @@ export function validateExternalEnvelope(
       noteModuleUses(walk, envelope.module);
       validateCapabilityUses(walk, envelope.capabilities);
       validateRefusals(walk, envelope.module);
+      validateRuntimeClasses(walk, envelope.module);
+
       validateControlCharacters(walk, envelope.module);
       validateEntry(walk, envelope.module);
       validateTiers(walk, envelope.module);

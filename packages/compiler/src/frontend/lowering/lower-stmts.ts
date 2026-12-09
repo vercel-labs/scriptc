@@ -8719,7 +8719,11 @@ export function lowerVarDecl(
       lowerer.armTag(raw.type.unionId, UNDEFINED_T) >= 0 &&
       typeEquals(lowerer.stripUndefinedArm(raw.type), g.type)
     ) {
-      g.type = raw.type;
+      // A lexical (TDZ) global needs pointer, record or checked-value
+      // storage: a union of any other kind (a class-instance or primitive
+      // arm beside undefined) lowers to the checked value instead, the
+      // storage the TDZ guard can test.
+      g.type = g.tdz ? DYN : raw.type;
       lowerer.runtimeOptionalGlobals.add(g);
     }
     const init = lowerer.coerceInto(decl.initializer, raw, g.type);
@@ -10381,14 +10385,6 @@ export function hasShapeOverlayType(decl: ts.VariableDeclaration): boolean {
   return text !== null && /\/\*\*[^*]*@type\b[^*]*@scriptcShape\b/.test(text);
 }
 
-/** The `for (x of <source>)` head sources each owner writes into a name,
- * collected by the same single walk as jsBindingWrites (a pure index over
- * the source, so it needs no unit-journal entry). */
-const jsForOfHeadSources = new WeakMap<
-  ts.Node,
-  Map<string, { target: ts.Identifier; source: ts.Expression }[]>
->();
-
 /** The assignments to a declaration's binding in its function (or file),
  * `=` and compound alike. Null when the name has no symbol. */
 function jsBindingWrites(
@@ -10429,7 +10425,7 @@ function jsBindingWrites(
     });
     writes = indexed;
     lowerer.jsBindingWritesByOwner.set(owner, writes);
-    jsForOfHeadSources.set(owner, loopHeads);
+    lowerer.jsForOfHeadSourcesByOwner.set(owner, loopHeads);
   }
   return (writes.get(name.text) ?? []).filter(
     (node) => lowerer.resolveValueSymbol(node.left as ts.Identifier) === symbol,
@@ -10449,11 +10445,15 @@ function jsBindingForOfHeadIsOpen(
   if (!symbol) return false;
   let owner: ts.Node = decl;
   while (owner.parent && !ts.isFunctionLike(owner) && !ts.isSourceFile(owner)) owner = owner.parent;
-  return (jsForOfHeadSources.get(owner)?.get(name.text) ?? []).some(({ target, source }) => {
-    if (lowerer.resolveValueSymbol(target) !== symbol) return false;
-    const type = lowerer.typeOf(ts.isParenthesizedExpression(source) ? source.expression : source);
-    return (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
-  });
+  return (lowerer.jsForOfHeadSourcesByOwner.get(owner)?.get(name.text) ?? []).some(
+    ({ target, source }) => {
+      if (lowerer.resolveValueSymbol(target) !== symbol) return false;
+      const type = lowerer.typeOf(
+        ts.isParenthesizedExpression(source) ? source.expression : source,
+      );
+      return (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
+    },
+  );
 }
 
 /** Whether a JavaScript binding always holds a string: the checker types it
@@ -14403,22 +14403,6 @@ function firstAssignReadsWithDefault(target: ts.ObjectLiteralExpression): boolea
   );
 }
 
-/** Parentheses and the type-only wrappers are not part of the emitted
- * JavaScript expression V8 prints. */
-function withoutTypeWrappers(e: ts.Expression): ts.Expression {
-  let x = e;
-  while (
-    ts.isParenthesizedExpression(x) ||
-    ts.isAsExpression(x) ||
-    ts.isSatisfiesExpression(x) ||
-    ts.isTypeAssertion(x) ||
-    ts.isNonNullExpression(x)
-  ) {
-    x = x.expression;
-  }
-  return x;
-}
-
 /** V8's spelling of a destructuring RHS in its TypeError message
  * ("Cannot destructure 'a' as it is undefined.") — plain identifiers
  * spell their name (parens unwrap), `this`, property chains and
@@ -14430,7 +14414,7 @@ function withoutTypeWrappers(e: ts.Expression): ts.Expression {
 function destrSpellingOf(rhs: ts.Expression): string | null {
   // Parentheses and the type-only wrappers are not part of the emitted
   // JavaScript expression V8 prints.
-  const e = withoutTypeWrappers(rhs);
+  const e = withoutParenthesesTypeWrappers(rhs);
   if (ts.isIdentifier(e)) return e.text;
   if (e.kind === ts.SyntaxKind.ThisKeyword) return "this";
   // V8 prints an awaited or yielded operand as "(intermediate value)".
@@ -14473,7 +14457,7 @@ function destrSpellingOf(rhs: ts.Expression): string | null {
  * placeholder instead of reading source text: a function or arrow
  * literal. */
 function intermediateValueCallee(e: ts.Expression): boolean {
-  const callee = withoutTypeWrappers(e);
+  const callee = withoutParenthesesTypeWrappers(e);
   return ts.isFunctionExpression(callee) || ts.isArrowFunction(callee);
 }
 
@@ -14482,7 +14466,7 @@ function intermediateValueCallee(e: ts.Expression): boolean {
  * TypeErrors name without a spelling ("Cannot destructure property 'a'
  * of 'null' as it is null."). */
 function isNullLiteralSource(e: ts.Expression): boolean {
-  return withoutTypeWrappers(e).kind === ts.SyntaxKind.NullKeyword;
+  return withoutParenthesesTypeWrappers(e).kind === ts.SyntaxKind.NullKeyword;
 }
 
 /** Destructuring ASSIGNMENT (existing bindings — the declaration twin is

@@ -1594,7 +1594,13 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
   // constructor function inheriting from it, or Object.create over an
   // error's prototype) is an instance as well. The marker test alone
   // misses those objects, and a program need not name Error.prototype for
-  // one to exist (the prototype can come from Object.getPrototypeOf).
+  // one to exist (the prototype can come from Object.getPrototypeOf; the
+  // fact is false only when the program has no such source at all).
+  if (left.type.kind === "dyn" && target.def.name === "%Error" && !lowerer.errorPrototypeValues) {
+    return { kind: "dynTest", test: "error", value: left, type: BOOL, loc };
+  }
+  // An object whose prototype chain reaches Error.prototype (an ES5
+  // constructor function inheriting from it) is an instance as well.
   if (left.type.kind === "dyn" && target.def.name === "%Error") {
     const local = lowerer.declareHiddenLocal("%instanceofValue", DYN);
     const value = varRef(local.id, DYN, loc);

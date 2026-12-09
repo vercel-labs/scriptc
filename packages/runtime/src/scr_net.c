@@ -5800,7 +5800,7 @@ void scr_net_server_address_check(ScrNetServer *s) {
  * staging directory and opening it, so a race test can replace the entry the
  * way another user sharing the directory could. No effect when unset. */
 static void scr_net_stage_delay(void) {
-  const char *value = getenv("SCRIPTC_NET_STAGE_DELAY_MS");
+  const char *value = scr_getenv("SCRIPTC_NET_STAGE_DELAY_MS");
   if (value == NULL) return;
   int ms = atoi(value);
   if (ms > 0) (void)usleep((useconds_t)ms * 1000);

@@ -4849,7 +4849,19 @@ export function collectClassShapeInner(
           // branch below needs the channels to build its metadata), which
           // fenced every `c.m` read on a prototype-accessed class. Only the
           // ARGUMENTS cross as checked values here.
-          if (ft.ret.kind !== "void" && member.asteriskToken === undefined) ft.ret = DYN;
+          // An ASYNC method's result is the promise its spawn answers, so a
+          // replacement gives the caller a promise too (a sync one would
+          // throw at the caller's `.then`, as Node does): the promise kind
+          // stays and only its settled value widens.
+          if (ft.ret.kind !== "void" && member.asteriskToken === undefined)
+            ft.ret =
+              ft.ret.kind === "promise" &&
+              !(
+                ts.isIdentifier(member.name) &&
+                lowerer.prototypeMethodSyncReplaced.has(member.name.text)
+              )
+                ? { ...ft.ret, inner: DYN }
+                : DYN;
         }
         // JS subclasses can add parameters to a method. Reserve checked
         // argument slots in the base before constructing its vtable; shorter

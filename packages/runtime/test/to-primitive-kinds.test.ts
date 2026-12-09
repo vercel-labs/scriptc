@@ -26,6 +26,9 @@ beforeAll(async () => {
     bin,
     join(testDir, "test_to_primitive_kinds.c"),
     join(testDir, "../src/scr_json.c"),
+    // scr_json's dynamic-value release goes through the consumer-ops hook
+    // #4914 added, whose default lives in scr_context.c.
+    join(testDir, "../src/scr_context.c"),
     join(testDir, "../src/scr_dyn_class_test.c"),
     join(testDir, "../src/scr_bigint.c"),
     join(testDir, "../src/scr_string.c"),

@@ -3806,22 +3806,6 @@ function lowerBufferStaticValue(
             loc,
           };
         }
-        // No arm can hold a Buffer: every value the union types is not one,
-        // so the answer is false (null and undefined included). A u8 typed
-        // view's runtime brand is the only true answer; a checked-dynamic
-        // arm may hold a Buffer at run time and keeps the refusal.
-        if (
-          arms.every((arm) => !(arm.kind === "bytes" && arm.elem === "u8") && arm.kind !== "dyn")
-        ) {
-          if (isSafeToDiscard(v)) return { kind: "boolLit", value: false, type: BOOL, loc };
-          return {
-            kind: "seqExpr",
-            stmts: [{ kind: "exprStmt", expr: v, loc: v.loc }],
-            result: { kind: "boolLit", value: false, type: BOOL, loc },
-            type: BOOL,
-            loc,
-          };
-        }
       }
       // A typed view of unknown provenance (a Uint8Array parameter,
       // safe-buffer's Buffer.from result): Buffer is a brand of the view,
@@ -3829,15 +3813,12 @@ function lowerBufferStaticValue(
       if (v.type.kind === "bytes") {
         return { kind: "libCall", fn: "buffer.isBranded", args: [v], type: BOOL, loc };
       }
-      // Every other static value is not a Buffer (a record, array, class
-      // instance, function, collection or other typed view), so Node
-      // answers false; the argument still evaluates. A checked-dynamic arm
-      // keeps the refusal: it may hold a Buffer at run time.
-      const mayHoldCheckedValue =
-        v.type.kind === "dyn" ||
-        (v.type.kind === "union" &&
-          (lowerer.unions.get(v.type.unionId)?.arms.some((arm) => arm.kind === "dyn") ?? false));
-      if (!mayHoldCheckedValue) {
+      // A literal the call creates itself (an object or array literal in the
+      // argument position) is a fresh value no program has had a chance to
+      // reparent onto a Buffer: Node answers false for it, so folding is
+      // exact. A binding holding the same shape keeps the refusal below (it
+      // may have been reprototyped).
+      if (v.kind === "recordLit" || v.kind === "arrayLit" || v.kind === "dynObjLit") {
         if (isSafeToDiscard(v)) return { kind: "boolLit", value: false, type: BOOL, loc };
         return {
           kind: "seqExpr",
@@ -3847,6 +3828,9 @@ function lowerBufferStaticValue(
           loc,
         };
       }
+      // Every other static value keeps the refusal: Node's test walks the
+      // value's prototype chain, and any object can be reprototyped onto a
+      // Buffer instance, so only the primitives above fold.
       lowerer.noLowering(
         `Buffer.isBuffer of '${lowerer.fmt(v.type)}' values`,
         args[0]!,

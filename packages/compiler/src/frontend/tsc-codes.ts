@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { parsedNodeCaches } from "./parsed-node-caches.js";
 import * as ts from "./ts7/adapter.js";
 import { bodyReadsArguments } from "./arguments-usage.js";
 import { isNodeModulesPath } from "./resolve.js";
@@ -927,7 +928,10 @@ function commonJsExportName(left: ts.Expression): string | null {
  * an export list entry (renamed exports and `as default` included), a default
  * export, or a CommonJS assignment. A re-export from another module names no
  * implementation here and is left for the module that holds it. */
-const runtimeExportTables = new WeakMap<ts.SourceFile, Map<string, ts.Node>>();
+const runtimeExportTables = parsedNodeCaches.runtimeExportTables as unknown as Map<
+  ts.SourceFile,
+  Map<string, ts.Node>
+>;
 
 function runtimeExportTable(sf: ts.SourceFile): Map<string, ts.Node> {
   // The table is read from the file's syntax, which is fixed once parsing

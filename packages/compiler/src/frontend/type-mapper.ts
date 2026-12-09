@@ -5613,6 +5613,59 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
       ]),
     };
   }
+  // Promise.withResolvers's return type — `{ promise, resolve, reject }`
+  // from the overrides declaration (or es2024's PromiseWithResolvers,
+  // the same shape): a real data record, but its anonymous literal lives
+  // in a declaration file, which recordProvenanceOk rightly refuses for
+  // lib type worlds. Map it manually with the executor's own scriptc
+  // field shapes (plain-value resolve — () => void for Promise<void> —
+  // and the reject the promise's own reason representation picks: Error
+  // for a typed payload, the checked-dynamic value for a promise whose
+  // settled value is unknown), so both the destructured and the
+  // record-holding binding forms compile. User-declared literals with
+  // these member names keep the ordinary record path (their declarations
+  // are not in declaration files).
+  const promiseDeclarations = psym ? psym.declarations : [];
+  if (
+    flags & ts.TypeFlags.Object &&
+    promiseDeclarations.length > 0 &&
+    promiseDeclarations.every((d) => ts.getSourceFileOfNode(d).isDeclarationFile)
+  ) {
+    const props = checker.getPropertiesOfType(widened);
+    if (
+      props.length === 3 &&
+      ["promise", "resolve", "reject"].every((n) => props.some((p) => ts.symbolName(p) === n))
+    ) {
+      const promProp = props.find((p) => ts.symbolName(p) === "promise")!;
+      const promT = mapType(checker.getTypeOfSymbol(promProp), ctx);
+      if (promT?.kind === "promise") {
+        const inner = promT.inner;
+        return {
+          kind: "record",
+          shapeId: ctx.shapes.intern(
+            [
+              { name: "promise", type: promT },
+              {
+                name: "reject",
+                type: {
+                  kind: "func",
+                  params: [inner.kind === "dyn" ? DYN : { kind: "object", className: "%Error" }],
+                  ret: VOID,
+                },
+              },
+              {
+                name: "resolve",
+                type: { kind: "func", params: inner.kind === "void" ? [] : [inner], ret: VOID },
+              },
+            ],
+            false,
+            undefined,
+            ["promise", "resolve", "reject"],
+          ),
+        };
+      }
+    }
+  }
   // NodeJS.ErrnoException (@types/node): an Error with optional
   // code/errno/syscall/path members. The VALUE is a plain runtime error
   // (fs/exec throw sites stamp `code`), so the type maps to the %Error
@@ -8501,6 +8554,14 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
           for (const arm of substituted.arms) byKey.set(typeKey(arm), arm);
           continue;
         }
+        // An async-iteration protocol (`AsyncIterable<T>`,
+        // `AsyncIterator<T>`) maps to an async generator, which no union can
+        // carry: its value is any object with `Symbol.asyncIterator`, kept
+        // intact only by the checked-dynamic value (the same one
+        // asyncProtocolHoldsImplementor gives a protocol type a program
+        // moves an implementor into). A union that names one is
+        // checked-dynamic.
+        if (mapped.kind === "generator" && mapped.async === true) return DYN;
         byKey.set(typeKey(mapped), mapped);
         if (mapped.kind === "record") recordParts.push({ source: part, mapped });
         if (mapped.kind === "object") classParts.push({ source: part, mapped });
@@ -11099,6 +11160,8 @@ function optionalCheckedDyn(p: ts.Symbol, type: IrType): boolean {
 }
 
 /** Preserve a nullish runtime value that JavaScript inference omitted. */
+
+
 export function withUnitArm(
   t: IrType,
   kind: "nullT" | "undefinedT",
@@ -11126,6 +11189,11 @@ export function withUnitArm(
     return null;
   }
   const arms = [t, unit];
+  // A generator arm only comes from an Iterable<T>: one over other channel
+  // types has no iterable element type and cannot be an arm (validate.ts).
+  // With no iterable source beside it there is no union to build, the same
+  // rule mapUnionType applies.
+  if (t.kind === "generator" && iterableArmsElem(arms) === null) return null;
   sortArms(arms);
   return { kind: "union", unionId: unions.intern(arms) };
 }
@@ -11903,6 +11971,74 @@ export function packageMemberIsData(
   );
 }
 
+/** An anonymous type literal written inline in a declaration file that is
+ * one of SEVERAL literal arms of a union in that declaration, sharing a
+ * property the arms spell with different literal values — Atomics.waitAsync's
+ * `{ async: false; value: … } | { async: true; value: Promise<…> }`. That is
+ * a structural data shape discriminated by its own tag, so it maps to a
+ * record like the same literal written in program code and a union field read
+ * can dispatch on the tag. An option bag (`{ type?: string }`,
+ * `{ recursive?: boolean; mode?: number | string }`) is either no union arm
+ * at all or the only literal arm of its union; it keeps the provenance
+ * refusal, so crossing a native call it stays checked-dynamic and the
+ * runtime validates it as Node does rather than a record conversion refusing
+ * or coercing it. */
+function ambientDiscriminatedLiteral(t: ts.Type, ctx: TypeMapperCtx): boolean {
+  const decls = t.getSymbol()?.declarations;
+  if (!decls || decls.length === 0) return false;
+  const literalDecls = decls.filter((d) => {
+    if (!ts.isTypeLiteralNode(d)) return false;
+    const sf = ts.getSourceFileOfNode(d);
+    return sf.isDeclarationFile && !ctx.isExternalTypeFile(sf) && !packageTypeFile(sf, ctx);
+  });
+  if (literalDecls.length === 0) return false;
+  const properties = ctx.checker.getPropertiesOfType(t);
+  for (const decl of literalDecls) {
+    const parent = decl.parent;
+    if (parent === undefined || !ts.isUnionTypeNode(parent)) continue;
+    const members: ts.TypeLiteralNode[] = [];
+    for (const member of parent.types.nodes)
+      if (ts.isTypeLiteralNode(member) && member !== decl) members.push(member);
+    const others = members;
+    if (others.length === 0) continue;
+    for (const property of properties) {
+      const own = literalPartsOf(ctx.checker.getTypeOfSymbol(property));
+      if (own.length === 0) continue;
+      const name = ts.symbolName(property);
+      for (const other of others) {
+        const otherProperty = ctx.checker.getPropertyOfType(
+          ctx.checker.getTypeAtLocation(other),
+          name,
+        );
+        if (otherProperty === undefined) continue;
+        const foreign = literalPartsOf(ctx.checker.getTypeOfSymbol(otherProperty));
+        if (foreign.length > 0 && foreign.some((part) => !own.some((p) => p === part))) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/** The distinct unit-literal spellings of `type` (`true`/`false`, `"ok"`,
+ * `1`), or none. */
+function literalPartsOf(type: ts.Type): string[] {
+  const parts = type.isUnionType() ? ts.constituentTypes(type) : [type];
+  const out: string[] = [];
+  for (const part of parts) {
+    if (
+      (part.flags &
+        (ts.TypeFlags.StringLiteral | ts.TypeFlags.NumberLiteral | ts.TypeFlags.BooleanLiteral)) !==
+      0
+    ) {
+      const text = part.value === undefined ? "" : `${typeof part.value}:${String(part.value)}`;
+      if (!out.includes(text)) out.push(text);
+    }
+  }
+  return out;
+}
+
 /** The record path's provenance fence. Declared shapes (object literals,
  * interfaces, type literals) must come from user code or an explicitly
  * mapped external type surface, never an arbitrary .d.ts — the empty
@@ -11940,7 +12076,7 @@ function recordProvenanceOk(t: ts.Type, ctx: TypeMapperCtx): boolean {
           !sf.isDeclarationFile ||
           ctx.isExternalTypeFile(sf) ||
           packageTypeFile(sf, ctx) ||
-          ts.isTypeLiteralNode(decl.parent)
+          ambientDiscriminatedLiteral(t, ctx)
         );
       }),
     );
@@ -11956,7 +12092,7 @@ function recordProvenanceOk(t: ts.Type, ctx: TypeMapperCtx): boolean {
       sf.isDeclarationFile &&
       !ctx.isExternalTypeFile(sf) &&
       !packageTypeFile(sf, ctx) &&
-      !ts.isTypeLiteralNode(d)
+      !ambientDiscriminatedLiteral(t, ctx)
     );
   });
 }

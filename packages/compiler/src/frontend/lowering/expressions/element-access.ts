@@ -3601,15 +3601,19 @@ export function lowerElementWrite(lowerer: Lowerer, expr: ts.BinaryExpression): 
     const accessorTarget = elementAccessorFieldTarget(lowerer, target, receiver);
     if (accessorTarget) {
       /* The receiver, then the computed key (which may have effects, and
-       * names the accessor through its type alone), then the value. */
-      const held = lowerer.declareHiddenLocal("%accessorReceiver", receiver.type);
-      accessorTarget.obj = varRef(held.id, receiver.type, loc);
+       * names the accessor through its type alone), then the value. The
+       * target's own object is the one the accessor call dispatches on (it
+       * carries the narrowed class view and the present-value check for a
+       * `C | undefined` receiver), so hold THAT value, not the raw receiver. */
+      const targetObj = accessorTarget.obj;
+      const held = lowerer.declareHiddenLocal("%accessorReceiver", targetObj.type);
+      accessorTarget.obj = varRef(held.id, targetObj.type, loc);
       const key = lowerer.lowerExpr(target.argumentExpression);
       const value = lowerer.lowerExprExpecting(expr.right, accessorTarget.fieldType);
       return {
         kind: "block",
         body: [
-          { kind: "varDecl", localId: held.id, init: receiver, loc },
+          { kind: "varDecl", localId: held.id, init: targetObj, loc },
           { kind: "exprStmt", expr: key, loc },
           lowerer.fieldSetStmt(accessorTarget, value, loc, target),
         ],

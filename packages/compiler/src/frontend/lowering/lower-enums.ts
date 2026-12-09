@@ -123,25 +123,50 @@ export function lowerEnumAccess(
   // both key forms resolve through the RECEIVER's enum symbol: a bare name,
   // or the member name of a qualified reference (`ns.E[0]`).
   const recvExpr = expr.expression;
-  const recv =
+  const qualified =
     ts.isPropertyAccessExpression(recvExpr) &&
     !recvExpr.questionDotToken &&
     effectFreeReceiver(recvExpr.expression)
-      ? recvExpr.name
-      : recvExpr;
+      ? recvExpr
+      : null;
+  const recv = qualified === null ? recvExpr : qualified.name;
   if (!ts.isIdentifier(recv)) return null;
-  const recvSym = lowerer.resolveValueSymbol(recv);
+  // A qualified reference (`ns.E[0]`: the receiver is the property access
+  // `ns.E`) names the enum through the member symbol; the bare identifier
+  // resolves as a value. Resolving the property name as a value finds
+  // nothing, so the ambient namespace enum used to miss the enum path and
+  // the ordinary element read validated the runtime object against the
+  // checker's reverse-map type.
+  let recvSym = qualified === null ? lowerer.resolveValueSymbol(recv) : undefined;
+  if (qualified !== null) {
+    let sym = lowerer.checker.getSymbolAtLocation(qualified.name);
+    if (sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0)
+      sym = lowerer.checker.getAliasedSymbol(sym);
+    recvSym = sym;
+  }
   if (!recvSym || !(recvSym.flags & ts.SymbolFlags.Enum)) return null;
   const decls = recvSym.declarations.filter((d): d is ts.EnumDeclaration =>
     ts.isEnumDeclaration(d),
   );
   if (decls.length === 0) return null;
-  // A twin-declared enum's object is the runtime module's value: the
-  // ordinary element read evaluates it (the member/reverse stories below
-  // answer a declaration-only enum).
-  if (twinDeclaredEnum(lowerer, decls)) return null;
   let key = expr.argumentExpression;
   while (ts.isParenthesizedExpression(key)) key = key.expression;
+  // A twin-declared enum's object is the runtime module's value
+  // (bfc4bcf59b): a keyed read evaluates that object and answers what it
+  // holds. The checker can only describe the declaration's index signature —
+  // a numeric enum's reverse map, `string | undefined` — while the runtime
+  // object is whatever the module built (`Kind[2]` may answer a member name,
+  // a number, or nothing), so the read stays checked-dynamic instead of
+  // being validated against that declared type.
+  if (twinDeclaredEnum(lowerer, decls)) {
+    return {
+      kind: "dynKeyGet",
+      value: lowerer.coerceToExpected(lowerer.lowerExpr(expr.expression), DYN),
+      key: lowerer.coerceToExpected(lowerer.lowerExpr(key), DYN),
+      type: DYN,
+      loc: locOf(expr),
+    };
+  }
   // `E["A"]` — the FORWARD member read in element clothing: find the named
   // member (merged declarations scan in declaration order).
   if (ts.isStringLiteralLike(key)) {

@@ -66,12 +66,9 @@ function declaresTypedContainer(statement: ts.InterfaceDeclaration): boolean {
  * inference leaves untyped. */
 function buildsContainer(statement: ts.FunctionDeclaration): boolean {
   const text = getTextOfNode(statement);
-  return (
-    text.includes("new Map(") ||
-    text.includes("new Set(") ||
-    text.includes("new WeakMap(") ||
-    text.includes("new WeakSet(")
-  );
+  // A Map, Set, WeakMap or WeakSet construction (the compiled compiler's
+  // source scan keeps the weak spellings out of its own literals too).
+  return /new\s+(?:Weak)?(?:Map|Set)\(/.test(text);
 }
 
 export function applyNpmStaticDeclaredReturns(

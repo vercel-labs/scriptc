@@ -10921,9 +10921,6 @@ static ScrProcessIpcListenerHooks scr_ipc_listener_hooks = {
     .remove_everything = scr_ipc_process_remove_everything,
 };
 
-__attribute__((constructor)) static void scr_ipc_listener_hooks_install(void) {
-  scr_process_ipc_listener_hooks = &scr_ipc_listener_hooks;
-}
 
 /* process.channel — Node's Control in a forked child: the cached object
  * with ref()/unref() while the channel is open, undefined in a process
@@ -11705,6 +11702,12 @@ static void scr_child_loop_install(void) {
   static SCR_TL bool installed = false;
   if (installed) return;
   installed = true;
+  /* process.listeners/listenerCount/removeAllListeners answer an IPC
+   * channel's listeners through this unit. Install the hooks here, at the
+   * first spawn, instead of from a constructor: a constructor is a section-GC
+   * root, so it kept this whole unit in every program that links the base
+   * runtime (scripts/runtime-size-budget.json's hello ceiling). */
+  scr_process_ipc_listener_hooks = &scr_ipc_listener_hooks;
   scr_loop_set_children(&scr_child_loop_hooks);
 }
 

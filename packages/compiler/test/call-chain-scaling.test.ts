@@ -296,6 +296,11 @@ test("a degraded declaration read along a chain is noted once per slot, not once
   expect(long.recorded - middle.recorded).toBeLessThanOrEqual(
     (middle.recorded - short.recorded) * 1.25,
   );
+  // This branch is based on release/0.6.0 (canary at f60bce16e9): its
+  // type-mapper still reports the declaration's degraded slot once, and the
+  // probe notes above pin that the report does not multiply with the chain
+  // length. (Newer canary maps the union element type wholesale, which is
+  // why the canary test expects no slot.)
   expect(long.slots).toContain("global all");
 }, 120_000);
 

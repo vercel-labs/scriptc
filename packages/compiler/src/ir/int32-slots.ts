@@ -98,14 +98,12 @@ export function int32ElementSlot(
  * are never
  * restricted: every reader (static code, dyn views, JSON, inspect) widens
  * the i32 exactly. */
-/** Each analysis's per-class field-name sets, beside the instance rather
- * than on it: the sets are a lookup cache the analysis's transfer encoding
- * does not need, so they stay out of the encoded and compared state. The
+/** Each analysis's per-class field-name sets: a lookup cache the analysis's
+ * transfer encoding does not need, so `encode` leaves them out of the
+ * encoded and compared state. The
  * IR's class defs hold every inherited field, so a chain of N classes
  * repeats O(N^2) field names; the sets let a family lookup test membership
  * in constant time instead of scanning the flattened list at every step. */
-const fieldNameSets = new WeakMap<Int32Slots, Map<string, ReadonlySet<string>>>();
-
 export class Int32Slots {
   /** Field families (topmost declaring class and field) stored as i32. */
   private readonly fields = new Set<string>();
@@ -144,18 +142,19 @@ export class Int32Slots {
    * write is an int32 that may be negative: `(x * 31 + n) % m` only proves
    * a result when x and n are known not to be negative. */
   private readonly nonNegative = new Set<string>();
+  /** Per-class field-name sets (fieldNames): a lookup cache, not analysis
+   * state (encode leaves it out). */
+  private readonly fieldNameSets = new Map<string, ReadonlySet<string>>();
 
   constructor(private readonly classes: ReadonlyMap<string, IrClassDef> = new Map()) {}
 
   /** The names of every field the class def holds (own and inherited). */
   private fieldNames(className: string): ReadonlySet<string> {
-    let cache = fieldNameSets.get(this);
-    if (cache === undefined) fieldNameSets.set(this, (cache = new Map()));
-    let names = cache.get(className);
+    let names = this.fieldNameSets.get(className);
     if (names === undefined) {
       const cls = this.classes.get(className);
       names = new Set(cls?.fields.map((f) => f.name) ?? []);
-      cache.set(className, names);
+      this.fieldNameSets.set(className, names);
     }
     return names;
   }

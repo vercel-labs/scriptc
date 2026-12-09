@@ -771,6 +771,10 @@ function lowerExprInner(lowerer: Lowerer, expr: ts.Expression): IrExpr {
     if (
       inner.type.kind === "union" &&
       !assertionIsStoreReceiver(expr) &&
+      // A call's callee is not a value consumer: `table[key]!(…)` must
+      // narrow to the function arm (a missing key throws Node's call
+      // TypeError), so it falls through to the checked extraction below.
+      runtimeOptionalUseOf(expr)?.kind !== "call" &&
       assertedDictionaryReceiverIsPlainDictionary(lowerer, expr.expression) &&
       assertedDictionaryRead(lowerer, expr.expression)
     ) {
@@ -4815,6 +4819,24 @@ export function hasClassPayload(lowerer: Lowerer, type: IrType): boolean {
   );
 }
 
+/** Whether `node` is the receiver of a member whose assignment or update
+ * writes it (the member TypeError's "setting" wording). */
+function memberAccessIsWrite(node: ts.Node): boolean {
+  let access: ts.Node = node;
+  while (access.parent !== undefined && ts.isParenthesizedExpression(access.parent))
+    access = access.parent;
+  const parent = access.parent;
+  if (parent === undefined) return false;
+  if (ts.isPostfixUnaryExpression(parent) && parent.operand === access) return true;
+  if (ts.isPrefixUnaryExpression(parent) && parent.operand === access) return true;
+  return (
+    ts.isBinaryExpression(parent) &&
+    parent.left === access &&
+    parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+    parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+  );
+}
+
 export function representedClassFieldTarget(
   lowerer: Lowerer,
   receiverNode: ts.Expression,
@@ -4828,7 +4850,78 @@ export function representedClassFieldTarget(
   if (!arms?.length || !arms.every((arm) => arm.kind === "object")) return null;
   const objectArms = arms as (IrType & { kind: "object" })[];
   const objectType = objectArms.length === 1 ? objectArms[0]! : null;
-  if (objectType) return classFieldTarget(lowerer, receiverNode, objectType, fieldName, value);
+  if (objectType) {
+    // A receiver that also carries a unit arm (`C | undefined`) reads and
+    // writes through a present-value check: the unit arm is Node's member
+    // TypeError ("Cannot read properties of undefined"), not a value the
+    // accessor call may dispatch on.
+    const unionType = value.type.kind === "union" ? value.type : null;
+    const def = unionType === null ? undefined : lowerer.unions.get(unionType.unionId);
+    if (unionType !== null && def !== undefined && def.arms.some((arm) => isUnitType(arm))) {
+      // A unit arm is Node's member TypeError: the access throws before any
+      // accessor runs, so the arm dispatch the target would build never sees
+      // it (and a narrow without the check would abort on the unit value).
+      const present = lowerer.runtimeOptionalPropertyReceiver(
+        receiverNode,
+        value,
+        objectType,
+        fieldName,
+        memberAccessIsWrite(receiverNode) ? "set" : "read",
+      );
+      if (present) return classFieldTarget(lowerer, receiverNode, objectType, fieldName, present);
+      const objectTag = def.arms.findIndex((arm) => typeEquals(arm, objectType));
+      if (objectTag >= 0) {
+        const loc = value.loc;
+        const stable = lowerer.declareHiddenLocal("%memberRecv", unionType);
+        const ref = (): IrExpr => varRef(stable.id, unionType, loc);
+        let result: IrExpr = {
+          kind: "unionNarrow",
+          unionId: unionType.unionId,
+          tag: objectTag,
+          value: ref(),
+          type: objectType,
+          loc,
+        };
+        const action = memberAccessIsWrite(receiverNode) ? "set" : "read";
+        for (let i = def.arms.length - 1; i >= 0; i--) {
+          const arm = def.arms[i]!;
+          if (!isUnitType(arm)) continue;
+          const unit = arm.kind === "nullT" ? "null" : "undefined";
+          result = {
+            kind: "ternary",
+            cond: {
+              kind: "unionIsTag",
+              unionId: unionType.unionId,
+              tag: i,
+              negated: false,
+              value: ref(),
+              type: BOOL,
+              loc,
+            },
+            then: nodeThrowExpr(
+              1,
+              "",
+              `Cannot ${action} properties of ${unit} (${action === "read" ? "reading" : "setting"} '${fieldName}')`,
+              objectType,
+              loc,
+            ),
+            else_: result,
+            type: objectType,
+            loc,
+          };
+        }
+        const checked: IrExpr = {
+          kind: "seqExpr",
+          stmts: [{ kind: "varDecl", localId: stable.id, init: value, loc }],
+          result,
+          type: objectType,
+          loc,
+        };
+        return classFieldTarget(lowerer, receiverNode, objectType, fieldName, checked);
+      }
+    }
+    return classFieldTarget(lowerer, receiverNode, objectType, fieldName, value);
+  }
   if (value.type.kind === "union") {
     const member = unionClassMemberTarget(lowerer, fieldName, value);
     if (member) return member;

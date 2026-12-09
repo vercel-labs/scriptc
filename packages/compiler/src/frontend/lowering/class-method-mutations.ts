@@ -45,6 +45,14 @@ export function collectClassMethodMutations(
   files: readonly ts.SourceFile[],
 ): void {
   const methods = new Set<string>();
+  /** Every name a WRITE can route per receiver: the typed methods above and
+   * the methods of unchecked JavaScript classes (whose instances a write can
+   * shadow, though the native-call proof leaves those files alone). The
+   * unknown-key expansion below stays on the typed set: a write under an
+   * unknown key in a large unchecked dependency names no class, so folding
+   * its whole API into "possibly replaced" would widen every method of every
+   * such class into checked-dynamic storage. */
+  const knownMethods = new Set<string>();
   const arrowFields = new Set<string>();
   const receiverFields = new Set<string>();
   const computedWrites: {
@@ -137,6 +145,7 @@ export function collectClassMethodMutations(
         ts.isNumericLiteral(node.name)
       ) {
         methods.add(node.name.text);
+        knownMethods.add(node.name.text);
         // A LEGACY method decorator runs at the class statement with the
         // member's descriptor and may replace its value (`descriptor.value =
         // wrapper`), so every call of the name must be able to observe a
@@ -156,10 +165,13 @@ export function collectClassMethodMutations(
   }
   lowerer.checker.prefetchClassCollection(computedMethods, []);
   for (const key of computedMethods)
-    for (const name of literalValues(lowerer.typeOf(key)) ?? []) methods.add(String(name));
+    for (const name of literalValues(lowerer.typeOf(key)) ?? []) {
+      methods.add(String(name));
+      knownMethods.add(String(name));
+    }
   const markName = (name: string, site: ts.Node, arrow = false): void => {
     if (name === "prototype" || name === "__proto__") markUnknownKey(site);
-    if (methods.has(name)) lowerer.noteMethodAccess(name, site);
+    if (knownMethods.has(name)) lowerer.noteMethodAccess(name, site);
     if (!arrow) receiverFields.add(name);
   };
   // Structural types can be live views of class instances. A fresh
@@ -341,7 +353,13 @@ export function collectClassMethodMutations(
     receiver?: ts.Expression,
     target?: ts.ElementAccessExpression,
   ): void => {
-    if (receiver && target && methods.has(name) && name !== "prototype" && name !== "__proto__") {
+    if (
+      receiver &&
+      target &&
+      knownMethods.has(name) &&
+      name !== "prototype" &&
+      name !== "__proto__"
+    ) {
       receiverFields.add(name);
       keyedWrites.push({ name, receiver, target, site });
     } else markName(name, site);
@@ -380,7 +398,7 @@ export function collectClassMethodMutations(
       const name = target.name.text;
       // A named write to a method name is judged by the written property's
       // type once types are prefetched (see propertyWrites below).
-      if (methods.has(name) && name !== "prototype" && name !== "__proto__") {
+      if (knownMethods.has(name) && name !== "prototype" && name !== "__proto__") {
         if (!arrow) receiverFields.add(name);
         propertyWrites.push({ target, site });
       } else markName(name, site, arrow);
@@ -410,8 +428,8 @@ export function collectClassMethodMutations(
         if (untypedFile) untypedClasses.push(node);
       }
       // A method of an unchecked JavaScript class is a method Node can call
-      // and a write can replace, so its name joins the census even though the
-      // native-call proof does not cover the file.
+      // and a write can replace, so a write to its name routes per receiver
+      // even though the native-call proof does not cover the file.
       if (
         untypedFile &&
         (ts.isMethodDeclaration(node) ||
@@ -422,7 +440,7 @@ export function collectClassMethodMutations(
           ts.isStringLiteralLike(node.name) ||
           ts.isNumericLiteral(node.name))
       )
-        methods.add(node.name.text);
+        knownMethods.add(node.name.text);
       if (
         (ts.isPropertyDeclaration(node) ||
           ts.isPropertyAssignment(node) ||
@@ -516,6 +534,41 @@ export function collectClassMethodMutations(
         markTarget(node.initializer, node);
       if (ts.isPropertyAccessExpression(node) && isErrorPrototypeValue(lowerer, node))
         lowerer.errorPrototypeValues = true;
+      // `C.prototype.m = <non-async function>` replaces an async method with
+      // a synchronous one: a call through the slot answers the replacement's
+      // value, not a promise.
+      if (
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isPropertyAccessExpression(node.left) &&
+        ts.isPropertyAccessExpression(node.left.expression) &&
+        node.left.expression.name.text === "prototype"
+      ) {
+        const rhs = withoutParenthesesAssertionsNonNull(node.right);
+        const asynchronous =
+          (ts.isFunctionExpression(rhs) || ts.isArrowFunction(rhs) || ts.isMethodDeclaration(rhs)) &&
+          rhs.modifiers?.nodes.some(
+            (modifier) => modifier.kind === ts.SyntaxKind.AsyncKeyword,
+          ) === true;
+        if (!asynchronous) lowerer.prototypeMethodSyncReplaced.add(node.left.name.text);
+      }
+      // Object.getPrototypeOf(value) can answer an error's prototype, and
+      // Object.create/setPrototypeOf can make an ordinary object inherit it
+      // (ES5-style error objects): a program using them may hold a value the
+      // marker test alone misses, so the instanceof fallback stays.
+      if (ts.isCallExpression(node)) {
+        const callee = withoutParenthesesAssertionsNonNull(node.expression);
+        if (
+          ts.isPropertyAccessExpression(callee) &&
+          ts.isIdentifier(withoutParenthesesAssertionsNonNull(callee.expression)) &&
+          lowerer.isStdlibGlobal(
+            withoutParenthesesAssertionsNonNull(callee.expression) as ts.Identifier,
+            "Object",
+          ) &&
+          ["getPrototypeOf", "setPrototypeOf", "create"].includes(callee.name.text)
+        )
+          lowerer.errorPrototypeValues = true;
+      }
       // A heritage evaluated at run time may be Error, which links the
       // class's instances to Error.prototype.
       if (
@@ -714,8 +767,18 @@ export function collectClassMethodMutations(
         )
       )
         continue;
-      if (ts.isIdentifier(member.name) || ts.isStringLiteralLike(member.name))
-        names.push(member.name.text);
+      if (!(ts.isIdentifier(member.name) || ts.isStringLiteralLike(member.name))) continue;
+      const text = member.name.text;
+      // Accessors are keyed by their half, as ClassInfo spells them; a bare
+      // property name would make a plain field of that name look like a
+      // replaceable method.
+      names.push(
+        ts.isGetAccessorDeclaration(member)
+          ? `get:${text}`
+          : ts.isSetAccessorDeclaration(member)
+            ? `set:${text}`
+            : text,
+      );
     }
     return names;
   };

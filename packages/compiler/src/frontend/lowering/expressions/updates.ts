@@ -935,9 +935,65 @@ function ownAccessorWrite(
     },
     loc,
   };
+  const hasSetterOrWritable: IrExpr = {
+    kind: "logical",
+    op: "||",
+    left: {
+      kind: "dynTest",
+      test: "undefined",
+      negated: true,
+      value: {
+        kind: "dynKeyGet",
+        value: descriptorRef(),
+        key: { kind: "strLit", value: "set", type: STRING, loc },
+        type: DYN,
+        loc,
+      },
+      type: BOOL,
+      loc,
+    },
+    right: {
+      kind: "dynTest",
+      test: "truthy",
+      value: {
+        kind: "dynKeyGet",
+        value: descriptorRef(),
+        key: { kind: "strLit", value: "writable", type: STRING, loc },
+        type: DYN,
+        loc,
+      },
+      type: BOOL,
+      loc,
+    },
+    type: BOOL,
+    loc,
+  };
   const ownWriteStmts = (): IrStmt[] =>
     isStrictCode(blame)
-      ? [writeOwn]
+      ? [
+          {
+            kind: "if",
+            // A strict write to a getter-only accessor or a non-writable data
+            // property throws Node's TypeError, as [[Set]]'s failed
+            // assignment does; anything writable takes the bag write.
+            cond: hasSetterOrWritable,
+            then: [writeOwn],
+            else_: [
+              {
+                kind: "exprStmt",
+                expr: nodeThrowExpr(
+                  1,
+                  "",
+                  `Cannot assign to read only property '${target.field}' of object '#<${target.className}>'`,
+                  VOID,
+                  loc,
+                ),
+                loc,
+              },
+            ],
+            loc,
+          },
+        ]
       : [
           {
             kind: "if",

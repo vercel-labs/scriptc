@@ -31,6 +31,8 @@ function helperOptions() {
     join(packageRoot, "package.json"),
     JSON.stringify({ name: helper.packageName, version: "1.2.3" }),
   );
+  const executable = join(packageRoot, "helper");
+  writeFileSync(executable, "fixture helper");
   vi.mocked(execFileSync).mockReturnValue(
     JSON.stringify({
       ok: true,
@@ -45,7 +47,7 @@ function helperOptions() {
     }),
   );
   return {
-    executable: join(packageRoot, "helper"),
+    executable,
     packageRoot,
     compilerVersion: "1.2.3",
     target,

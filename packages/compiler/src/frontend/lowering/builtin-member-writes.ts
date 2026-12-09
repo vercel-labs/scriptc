@@ -24,6 +24,7 @@
  * the member elsewhere, and the polyfill it guards is code Node 24 never
  * runs: lowering decides the test, records that it did, and a program that
  * also writes the tested member where the test would see it is refused. */
+import { isCheckerPanic } from "../../diagnostics/diagnostic.js";
 import * as ts from "../ts7/adapter.js";
 import {
   BUILTIN_OBJECT_INHERITS,
@@ -179,7 +180,12 @@ export function builtinObjectOf(lowerer: Lowerer, expr: ts.Expression, depth = 0
     if (init !== null) return builtinObjectOf(lowerer, init, depth + 1);
   }
   const instance = prototypeOperand(lowerer, e);
-  return instance === null ? null : literalPrototype(lowerer, instance);
+  if (instance === null) return null;
+  // A built-in object's own prototype (e.g. `Object.getPrototypeOf(Map.prototype)`)
+  // is its parent prototype (`Object.prototype`), never the built-in prototype its
+  // static type (`Map`) happens to name.
+  if (depth < 8 && builtinObjectOf(lowerer, instance, depth + 1) !== null) return null;
+  return literalPrototype(lowerer, instance) ?? typedPrototype(lowerer, instance);
 }
 
 /** The value whose prototype `e` reads: `Object.getPrototypeOf(v)`,
@@ -213,6 +219,42 @@ function literalPrototype(lowerer: Lowerer, value: ts.Expression): string | null
     return name !== null && table().has(`${name}.prototype`) ? `${name}.prototype` : null;
   }
   return null;
+}
+
+/** Whether `sym` is declared in the standard library, where the built-in
+ * classes' symbols live. */
+function hasStdlibDeclaration(lowerer: Lowerer, sym: ts.Symbol): boolean {
+  return (sym.declarations ?? []).some((d) => lowerer.isStdlibFile(ts.getSourceFileOfNode(d)));
+}
+
+/** The built-in prototype a typed value holds: the class the value's static
+ * type names, when that class's prototype is one the census knows
+ * (`const m = new Map<string, number>(); Object.getPrototypeOf(m)`). A
+ * union or an untyped value may hold any class, so it names no prototype. */
+function typedPrototype(lowerer: Lowerer, value: ts.Expression): string | null {
+  let name: string;
+  try {
+    const type = lowerer.typeOf(value);
+    if (
+      (type.flags &
+        (ts.TypeFlags.Union | ts.TypeFlags.Intersection | ts.TypeFlags.AnyOrUnknown)) !==
+      0
+    )
+      return null;
+    // A user-declared alias (`/** @typedef {Map<string, number>} MyMap */`)
+    // names itself and not the class it stands for, so the built-in's symbol
+    // is the type's own: falling through to it keeps the alias from hiding
+    // the prototype the value holds.
+    const alias = type.getAliasSymbol();
+    const sym =
+      alias !== undefined && hasStdlibDeclaration(lowerer, alias) ? alias : type.getSymbol();
+    if (sym === undefined || !hasStdlibDeclaration(lowerer, sym)) return null;
+    name = ts.symbolName(sym);
+  } catch (e) {
+    if (!isCheckerPanic(e) && !ts.isUnreadableConstituentsPanic(e)) throw e;
+    return null;
+  }
+  return table().has(`${name}.prototype`) ? `${name}.prototype` : null;
 }
 
 /** Whether an object literal names its prototype (`{ __proto__: null }`):
@@ -1093,14 +1135,146 @@ export function builtinMemberMayBeWritten(
   if (keys === null) {
     const found = new Set<string>();
     const files = lowerer.moduleOrder.length > 0 ? lowerer.moduleOrder : [lowerer.entry];
-    for (const file of files)
-      ts.walkPreorder(file, (node) => {
-        const write = builtinMemberWriteOf(lowerer, node);
-        if (write !== null) found.add(`${write.owner} ${write.member}`);
-        return undefined;
-      });
+    // A whole-program census owns no refusal: a type query here reports what
+    // it cannot answer instead of poisoning the statement being lowered.
+    lowerer.speculativeTypeQueries(() => {
+      for (const file of files)
+        ts.walkPreorder(file, (node) => {
+          const write = builtinMemberWriteOf(lowerer, node);
+          if (write !== null) found.add(`${write.owner} ${write.member}`);
+          return undefined;
+        });
+    });
     keys = found;
     lowerer.builtinWrittenMemberKeys = keys;
   }
   return keys.has(`${owner} ${member}`);
+}
+
+/** The built-in prototype an assignment or a `delete` writes a member of
+ * under a key it does not spell out (`Map.prototype[key] = f`), when it
+ * does. */
+function unknownKeyTargetOf(lowerer: Lowerer, expr: ts.Expression): string | null {
+  const e = withoutParenthesesTypeWrappers(expr);
+  if (!ts.isElementAccessExpression(e) || e.questionDotToken !== undefined) return null;
+  if (staticMemberKey(lowerer, e) !== null) return null;
+  if (!mayNameBuiltin(lowerer, e.expression)) return null;
+  const owner = builtinObjectOf(lowerer, e.expression);
+  return owner !== null && owner.endsWith(".prototype") ? owner : null;
+}
+
+/** Whether a key a write call passes names one member: a literal name or a
+ * well-known symbol. */
+function staticKeyArgument(lowerer: Lowerer, key: ts.Expression): boolean {
+  const k = withoutParenthesesTypeWrappers(key);
+  if (ts.isStringLiteral(k) || ts.isNoSubstitutionTemplateLiteral(k) || ts.isNumericLiteral(k))
+    return true;
+  return (
+    ts.isPropertyAccessExpression(k) &&
+    ts.isIdentifier(k.expression) &&
+    k.expression.text === "Symbol" &&
+    stdlibGlobalNameOf(lowerer, k.expression) === "Symbol"
+  );
+}
+
+/** Whether a source `Object.assign` or `Object.defineProperties` reads copies
+ * no enumerable own property into the target: `null` and `undefined` hold
+ * none (`assign` skips them, and `defineProperties` throws before it writes),
+ * and a literal primitive has none. A string literal copies its indices, so
+ * it is not one. */
+function copiesNoMembers(lowerer: Lowerer, e: ts.Expression): boolean {
+  const v = withoutParenthesesTypeWrappers(e);
+  if (v.kind === ts.SyntaxKind.NullKeyword) return true;
+  // A bare `undefined` resolves to a declaration-less global symbol, so the
+  // value's type is what says it holds nothing (a local of another type that
+  // shadows the name is not this value).
+  if (ts.isIdentifier(v) && v.text === "undefined")
+    return (lowerer.typeOf(v).flags & ts.TypeFlags.Undefined) !== 0;
+  if (ts.isVoidExpression(v)) return spellsInertValue(v.expression);
+  if (ts.isPrefixUnaryExpression(v)) {
+    const operand = withoutParenthesesTypeWrappers(v.operand);
+    if (v.operator === ts.SyntaxKind.MinusToken) {
+      return ts.isNumericLiteral(operand) || ts.isBigIntLiteral(operand);
+    }
+    if (v.operator === ts.SyntaxKind.PlusToken) return ts.isNumericLiteral(operand);
+  }
+  return (
+    ts.isNumericLiteral(v) ||
+    ts.isBigIntLiteral(v) ||
+    v.kind === ts.SyntaxKind.TrueKeyword ||
+    v.kind === ts.SyntaxKind.FalseKeyword
+  );
+}
+
+/** The built-in prototype `node` writes a member of under a key it does not
+ * spell out, when it does: an assignment or a `delete` of a computed member
+ * access, or a define, copy, set or delete call whose key, descriptor or
+ * source names no static member. Such a write can name any member of the
+ * object. */
+function unknownKeyWriteOwnerOf(lowerer: Lowerer, node: ts.Node): string | null {
+  if (ts.isBinaryExpression(node) && isAssignmentOperator(node.operatorToken.kind))
+    return unknownKeyTargetOf(lowerer, node.left);
+  if (ts.isDeleteExpression(node)) return unknownKeyTargetOf(lowerer, node.expression);
+  if (!ts.isCallExpression(node)) return null;
+  const callee = withoutParenthesesTypeWrappers(node.expression);
+  if (!ts.isPropertyAccessExpression(callee) || !ts.isIdentifier(callee.expression)) return null;
+  const holder = callee.expression.text;
+  const method = callee.name.text;
+  if (!isWriteCall(holder, method)) return null;
+  if (stdlibGlobalNameOf(lowerer, callee.expression) !== holder) return null;
+  const [target, second] = node.arguments.nodes;
+  if (target === undefined || ts.isSpreadElement(target)) return null;
+  if (!mayNameBuiltin(lowerer, target)) return null;
+  const owner = builtinObjectOf(lowerer, target);
+  if (owner === null || !owner.endsWith(".prototype")) return null;
+  if (method === "defineProperties" || method === "assign") {
+    for (const source of node.arguments.nodes.slice(1)) {
+      const literal = withoutParenthesesTypeWrappers(source);
+      // A source that copies no member leaves every one as it was:
+      // `Object.assign(Map.prototype, null)` writes nothing.
+      if (copiesNoMembers(lowerer, literal)) continue;
+      // A source the call reads as a value can hold any member; a literal's
+      // computed key can name one.
+      if (!ts.isObjectLiteralExpression(literal)) return owner;
+      for (const member of literal.properties.nodes)
+        if (literalMemberName(lowerer, member) === null) return owner;
+    }
+    return null;
+  }
+  if (second === undefined || ts.isSpreadElement(second)) return null;
+  return staticKeyArgument(lowerer, second) ? null : owner;
+}
+
+/** The nodes of the program's sources that write a member of the built-in
+ * prototype `owner` under a key they do not spell out (`Object.defineProperty(
+ * Map.prototype, key, …)`, `Map.prototype[key] = f`): the write can name any
+ * member, so code that reads one of them from the built-in cannot tell what
+ * the program replaced, and a caller weighs the write by position. Cached on
+ * the lowerer (`builtinUnknownKeyPrototypeWrites`): the first query walks
+ * every source once. */
+export function builtinUnknownKeyPrototypeWrites(
+  lowerer: Lowerer,
+  owner: string,
+): readonly ts.Node[] {
+  let found = lowerer.builtinUnknownKeyPrototypeWrites;
+  if (found === null) {
+    const writes = new Map<string, ts.Node[]>();
+    const files = lowerer.moduleOrder.length > 0 ? lowerer.moduleOrder : [lowerer.entry];
+    // A whole-program census owns no refusal: a type query here reports what
+    // it cannot answer instead of poisoning the statement being lowered.
+    lowerer.speculativeTypeQueries(() => {
+      for (const file of files)
+        ts.walkPreorder(file, (node) => {
+          const hit = unknownKeyWriteOwnerOf(lowerer, node);
+          if (hit === null) return undefined;
+          const nodes = writes.get(hit);
+          if (nodes === undefined) writes.set(hit, [node]);
+          else nodes.push(node);
+          return undefined;
+        });
+    });
+    found = writes;
+    lowerer.builtinUnknownKeyPrototypeWrites = found;
+  }
+  return found.get(owner) ?? [];
 }

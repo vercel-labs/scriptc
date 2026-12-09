@@ -18,6 +18,11 @@
   "files": [
     "dist"
   ],
+  "bin": {
+    "scriptc-linux-arm64-musl": "dist/bin/scriptc",
+    "scriptc-tsc-linux-arm64-musl": "dist/lib/typescript/lib/tsc",
+    "scriptc-tsc-ts-linux-arm64-musl": "dist/lib/tsc-ts/lib/tsc-ts"
+  },
   "dependencies": {
     "@scriptc/llvm-linux-arm64-musl": "workspace:*",
     "@scriptc/runtime-linux-arm64-musl": "workspace:*"

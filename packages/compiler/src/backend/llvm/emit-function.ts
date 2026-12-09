@@ -913,7 +913,7 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     fn.captures !== undefined &&
     !fn.async &&
     !fn.generator &&
-    (emitter.nodeIndex.nodeCount(fn) ?? Infinity) <= 120
+    emitter.alwaysInlineClosures.has(fn.name)
   )
     attrs = `alwaysinline ${attrs}`;
   if (unoptimized && attrs === FN_ATTRS) attrs = `noinline optnone ${attrs}`;

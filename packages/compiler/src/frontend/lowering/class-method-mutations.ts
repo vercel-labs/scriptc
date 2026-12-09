@@ -4,6 +4,7 @@ import { withoutParenthesesAssertionsNonNull } from "../outer-expressions.js";
 import { literalValues } from "../literal-values.js";
 import { isJsSourceFile } from "../program.js";
 import { mockMethodTarget } from "./mock-callsites.js";
+import { methodNameAncestry } from "./method-name-ancestry.js";
 import type { Lowerer } from "./lowerer.js";
 
 /** Members every function value has (Function.prototype and
@@ -710,67 +711,18 @@ export function collectClassMethodMutations(
     }
     return names;
   };
-  /** The method names a class declares or inherits, computed once per class
-   * and shared by every method query. Walking the heritage chain per class and
-   * per queried name costs the product of the class count and the name count;
-   * a dependency with a large cyclic hierarchy and many method names is
-   * linear-size source with quadratic-or-worse work. The walk is cycle-safe
-   * (a dependency's unchecked JavaScript can declare `class A extends A {}`
-   * or a longer cycle in code the program never runs) and caches the set for
-   * every class it visits, so a deep or cyclic chain is walked once. */
-  const ancestryMethodNames = new Map<ClassNode, Set<string>>();
-  const methodNamesOf = (cls: ClassNode): Set<string> => {
-    const cached = ancestryMethodNames.get(cls);
-    if (cached !== undefined) return cached;
-    // Walk up to a cached ancestor, which stays out of the chain: filling must
-    // never write a descendant's names onto an ancestor's entry (siblings of a
-    // cached base each added their own name to it, so time and memory grew
-    // with the square of the class count), or to a class already in the walk,
-    // which makes the heritage cyclic.
-    const chain: ClassNode[] = [];
-    const seen = new Set<ClassNode>();
-    let inherited: Set<string> | null = null;
-    let cyclic = false;
-    for (let current: ClassNode | undefined = cls; current !== undefined;) {
-      if (seen.has(current)) {
-        cyclic = true;
-        break;
-      }
-      seen.add(current);
-      if (current !== cls) {
-        const known = ancestryMethodNames.get(current);
-        if (known !== undefined) {
-          inherited = known;
-          break;
-        }
-      }
-      chain.push(current);
-      current = classOfBase(current);
-    }
-    if (cyclic) {
-      // Every class of a cycle inherits every name the cycle declares.
-      const names = new Set<string>(inherited ?? []);
-      for (const node of chain) for (const name of declaredMethodNames(node)) names.add(name);
-      for (const node of chain) ancestryMethodNames.set(node, names);
-      return names;
-    }
-    // Fill ancestors first, so each entry holds exactly that class's ancestry
-    // and a class that declares no method shares its base's set instead of
-    // copying it.
-    let base = inherited;
-    let names = new Set<string>();
-    for (let index = chain.length - 1; index >= 0; index--) {
-      const declared = declaredMethodNames(chain[index]!);
-      if (declared.length === 0 && base !== null) names = base;
-      else {
-        names = new Set<string>(base ?? []);
-        for (const name of declared) names.add(name);
-      }
-      ancestryMethodNames.set(chain[index]!, names);
-      base = names;
-    }
-    return names;
-  };
+  /** The method names a class declares or inherits. The inherited names are
+   * not stored per class: a chain whose classes each declare one unique member
+   * would retain a full inherited set at every link, quadratic work and memory
+   * over a graph that is linear. The index keeps each class's own declarations
+   * and its superclass links, and a query descends from the classes declaring
+   * the name to the classes that inherit it. It is built on the first query,
+   * since only a write that can replace an unchecked class's method needs it. */
+  const untypedMethodAncestry = methodNameAncestry(
+    untypedClasses,
+    classOfBase,
+    declaredMethodNames,
+  );
   const methodOwners = (name: string): ts.Type[] | null => {
     const cached = ownerTypes.get(name);
     if (cached !== undefined) return cached;
@@ -802,9 +754,10 @@ export function collectClassMethodMutations(
     // and shadows the inherited method declares no method itself). A write onto
     // one of its instances replaces the method Node calls, even though the
     // native-call proof leaves those files alone.
-    if (owners !== null)
+    if (owners !== null) {
+      const holders = untypedMethodAncestry.holdersOf(name);
       for (const cls of untypedClasses) {
-        if (!methodNamesOf(cls).has(name)) continue;
+        if (!holders.has(cls)) continue;
         const symbol = cls.name ? lowerer.checker.getSymbolAtLocation(cls.name) : undefined;
         if (!symbol || (cls.typeParameters !== undefined && cls.typeParameters.nodes.length > 0)) {
           owners = null;
@@ -812,6 +765,7 @@ export function collectClassMethodMutations(
         }
         owners.push(lowerer.checker.getDeclaredTypeOfSymbol(symbol));
       }
+    }
     ownerTypes.set(name, owners);
     return owners;
   };

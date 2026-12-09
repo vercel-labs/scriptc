@@ -24,13 +24,7 @@ import { profileMatchSummary } from "./profile-match.mjs";
 import { zlibInputs } from "./zlib-inputs.mjs";
 import { zstdInputs } from "./zstd-inputs.mjs";
 import { sqliteInputs } from "./sqlite-inputs.mjs";
-import {
-  ICU_DATA_FILE,
-  ensurePackIcuData,
-  ensureDarwinPackIcuData,
-  ensureIcuSources,
-  icuSourceList,
-} from "./icu-data.mjs";
+import { ICU_DATA_FILE, ensurePackIcuData, ensureIcuSources, icuSourceList } from "./icu-data.mjs";
 import { unitVendorIncludes } from "./unit-includes.mjs";
 import { assertUnwindTails, moveUnwindTailLast, unwindTailCompileFlags } from "./unwind-tail.mjs";
 import {
@@ -474,9 +468,9 @@ async function build() {
           "--optimization=speed builds of this pack will link the release runtime units\n",
       );
     }
-    // A system-ICU pack (darwin) takes Darwin's resource-type cut; the S
-    // opt-in (SCRIPTC_DARWIN_ICU_DATA=system) ships no data at all and
-    // compiles the runtime's system-data branch instead.
+    // A system-ICU pack (darwin) ships the same filtered data file as a
+    // built-in-ICU pack; the S opt-in (SCRIPTC_DARWIN_ICU_DATA=system) ships
+    // no data at all and compiles the runtime's system-data branch instead.
     const darwinSystemPack = config.icu === "system";
     const systemOnlyData = darwinSystemPack && process.env.SCRIPTC_DARWIN_ICU_DATA === "system";
     const flavorPlan = [
@@ -853,11 +847,9 @@ async function build() {
     // S mode ships no data: the manifest carries no data entry at all.
     if (hasIcu && !systemOnlyData) {
       process.stdout.write(`building ${packageManifest.name} icu data\n`);
-      const source = darwinSystemPack
-        ? await ensureDarwinPackIcuData(
-            join(repoRoot, "node_modules", ".cache", "scriptc-icu-data"),
-          )
-        : await ensurePackIcuData(join(repoRoot, "node_modules", ".cache", "scriptc-icu-data"));
+      const source = await ensurePackIcuData(
+        join(repoRoot, "node_modules", ".cache", "scriptc-icu-data"),
+      );
       const destination = join(stagedOutputRoot, "icu", ICU_DATA_FILE);
       await mkdir(dirname(destination), { recursive: true });
       await copyFile(source, destination);

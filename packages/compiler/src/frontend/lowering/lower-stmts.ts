@@ -426,6 +426,7 @@ import { jsArrayHoldsRawValue } from "./expressions/array-literals.js";
 import { isNativeProxyInitializer } from "./expressions/native-proxy.js";
 import {
   isProxyIdentitySource,
+  isRevocablePairType,
   proxyTaintedAssignmentSymbols,
   spreadsProxyIdentity,
 } from "./expressions/proxy-sources.js";
@@ -3917,6 +3918,7 @@ function isProxyRevocableSource(lowerer: Lowerer, expr: ts.Expression): boolean 
     }
     break;
   }
+  if (isRevocablePairType(lowerer, lowerer.typeOf(e))) return true;
   if (ts.isIdentifier(e)) {
     const symbol = lowerer.checker.getSymbolAtLocation(e);
     if (symbol !== undefined && lowerer.proxyRevocableSymbols.has(symbol)) return true;

@@ -9,7 +9,7 @@ import { InternalCompilerError } from "../../errors.js";
 import * as ts from "../ts7/adapter.js";
 import { argumentsAliasingUnobservable, bodyReadsArguments } from "../arguments-usage.js";
 import type { Lowerer } from "./lowerer.js";
-import { proxyTaintedAssignmentSymbols } from "./expressions/proxy-sources.js";
+import { isRevocablePairType, proxyTaintedAssignmentSymbols } from "./expressions/proxy-sources.js";
 import {
   canBoxFuncIntoDyn,
   DYN,
@@ -842,6 +842,9 @@ export function restTupleShapes(
  * with it, for the declaration and its call sites alike. */
 function proxyTaintedParameter(lowerer: Lowerer, param: ts.ParameterDeclaration): boolean {
   if (!ts.isIdentifier(param.name) || param.dotDotDotToken !== undefined) return false;
+  // A parameter DECLARED as a revocable pair carries the live `proxy`
+  // member itself: a typed record copy would materialize it at the call.
+  if (isRevocablePairType(lowerer, lowerer.typeOf(param.name))) return true;
   const symbol = lowerer.checker.getSymbolAtLocation(param.name);
   if (symbol === undefined) return false;
   return proxyTaintedAssignmentSymbols(lowerer, ts.getSourceFileOfNode(param)).has(symbol);

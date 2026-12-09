@@ -72,6 +72,24 @@ export function spreadsProxyIdentity(
   );
 }
 
+/** Whether `type` is the record `Proxy.revocable` returns (or a
+ * structurally identical pair): an object with a `proxy` member and a
+ * zero-argument `revoke` function. A parameter or helper result typed this
+ * way is a revocable pair even when the declaration is not a direct
+ * `Proxy.revocable` call. */
+export function isRevocablePairType(lowerer: Lowerer, type: ts.Type | undefined): boolean {
+  if (type === undefined || (type.flags & ts.TypeFlags.Object) === 0) return false;
+  const checker = lowerer.checker;
+  const proxy = checker.getPropertyOfType(type, "proxy");
+  const revoke = checker.getPropertyOfType(type, "revoke");
+  if (proxy === undefined || revoke === undefined) return false;
+  const revokeType = checker.getTypeOfSymbol(revoke);
+  if ((revokeType.flags & ts.TypeFlags.Object) === 0) return false;
+  return checker
+    .getCallSignatures(revokeType)
+    .some((signature) => signature.getParameters().length === 0);
+}
+
 /** A value the compiler tracks as a live Proxy identity or as the record
  * `Proxy.revocable` returned. */
 type ProxyValueShape = "identity" | "revocable" | null;
@@ -104,6 +122,9 @@ function proxyValueShape(
 ): ProxyValueShape {
   const e = unwrapExpression(expression);
   if (isNativeProxyInitializer(lowerer, e)) return "identity";
+  // A helper call or member read the checker types as the revocable pair
+  // (a `makePair()` result, a field of one) is a revocable source too.
+  if (isRevocablePairType(lowerer, lowerer.typeOf(e))) return "revocable";
   if (
     ts.isCallExpression(e) &&
     ts.isPropertyAccessExpression(e.expression) &&
@@ -121,6 +142,7 @@ function proxyValueShape(
     return "identity";
   if (!ts.isIdentifier(e)) return null;
   const symbol = lowerer.checker.getSymbolAtLocation(e);
+  if (isRevocablePairType(lowerer, lowerer.typeOf(e))) return "revocable";
   if (symbol === undefined) return null;
   if (revocable.has(symbol)) return "revocable";
   if (identity.has(symbol)) return "identity";

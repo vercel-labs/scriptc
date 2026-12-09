@@ -5353,6 +5353,16 @@ export function lowerFieldRead(lowerer: Lowerer, expr: ts.PropertyAccessExpressi
     if (expr.name.text === "length") {
       const type = lowerer.checker.getBaseTypeOfLiteralType(lowerer.typeOf(expr.expression));
       if (lowerer.checker.isTupleType(type)) {
+        // Fold only a FIXED tuple: its element count is its runtime length.
+        // An optional or rest element makes the length a run-time fact (a
+        // `[number, number?]` value may hold one element), so the read keeps
+        // the ordinary chain lowering, which answers the value's own length.
+        const ref = type as ts.TupleTypeReference;
+        const tupleShape =
+          (ref.elementFlags as ts.ElementFlags[] | undefined) !== undefined
+            ? ref
+            : (ref.getTarget() as ts.TupleType | undefined);
+        if (tupleShape?.elementFlags?.some((f) => !(f & ts.ElementFlags.Required))) return null;
         const arity = lowerer.checker.getTypeArguments(type as ts.TypeReference).length;
         const receiver = lowerer.lowerExpr(expr.expression);
         return {

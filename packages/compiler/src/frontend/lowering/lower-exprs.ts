@@ -2222,6 +2222,30 @@ function assertedDictionaryReadType(lowerer: Lowerer, node: ts.Expression): IrTy
   return lowerer.dynIndexSignatureValueRead(read);
 }
 
+/** The callee of the call `expr` is an argument of, when it resolves to a
+ * function or method the program declares (not a standard-library
+ * signature). Such a call passes its argument through unchanged in Node, and
+ * its parameter — even one declared `number` — can inspect the value
+ * (Number.isNaN(n), String(n), typeof), so the read must not be converted
+ * to NaN on the way in. Null for every other use. */
+function programCalleeOf(lowerer: Lowerer, expr: ts.NonNullExpression): ts.Node | null {
+  let outer: ts.Expression = expr;
+  while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
+  const parent = outer.parent;
+  if (!ts.isCallExpression(parent) || !parent.arguments.nodes.includes(outer)) return null;
+  const callee = parent.expression;
+  const nameNode = ts.isPropertyAccessExpression(callee)
+    ? callee.name
+    : ts.isIdentifier(callee)
+      ? callee
+      : undefined;
+  if (nameNode === undefined) return null;
+  const symbol = lowerer.checker.getSymbolAtLocation(nameNode);
+  const decl = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
+  if (decl === undefined || ts.getSourceFileOfNode(decl).isDeclarationFile) return null;
+  return decl;
+}
+
 /** How the consumer of a non-null asserted checked-dynamic dictionary read
  * observes it: "raw" keeps the runtime value (a missing key is undefined, so
  * String(x) is "undefined" and JSON.stringify answers undefined), "number"
@@ -2263,6 +2287,9 @@ function assertedDictionaryReadUse(lowerer: Lowerer, expr: ts.NonNullExpression)
       lowerer.isStdlibGlobal(callee.expression, "Number")
     )
       return "raw";
+    // A parameter of a function the program declares receives the value
+    // itself: the callee's own checks see the missing key's undefined.
+    if (programCalleeOf(lowerer, expr) !== null) return "raw";
     // A parameter typed unknown or any receives the value itself: a typeof
     // test through such a call must observe the undefined, not a number.
     const contextual = lowerer.checker.getContextualType(outer);
@@ -2286,6 +2313,7 @@ function numericDictionaryReadConsumer(lowerer: Lowerer, expr: ts.NonNullExpress
   while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
   const parent = outer.parent;
   if (!ts.isCallExpression(parent) || !parent.arguments.nodes.includes(outer)) return false;
+  if (programCalleeOf(lowerer, expr) !== null) return false;
   const contextual = lowerer.checker.getContextualType(outer);
   if (contextual === undefined) return false;
   return lowerer.mapTypeOf(contextual)?.kind === "f64";

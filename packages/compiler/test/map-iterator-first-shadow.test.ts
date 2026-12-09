@@ -165,6 +165,49 @@ Object.defineProperty(Map.prototype, ["val", "ues"].join(""), { value: () => 1 }
   expect(llvm).toMatch(/@scr_map_iter_start\(/);
 });
 
+// A JSDoc comment names what it mentions: the parser lifts `write` out of
+// `@param {write} write` as an identifier that starts inside the comment,
+// before the parameter it annotates, so a preorder walk visits the parameter's
+// higher start first. The reachability index keeps each name's lowest starts
+// rather than trusting visit order, so this mention reaches the chain exactly
+// as the plain `write;` naming beside it does, and both folds are refused.
+test("a JSDoc mention of the hoisted write function refuses the chain like a naming", async () => {
+  const head = `/** @type {Map<string, import("node:tls").SecureContext>} */
+const map = new Map();
+const key = "values";
+`;
+  const tail = `function write() { /** @type {any} */ (Map.prototype)[key] = () => {}; }
+console.log(String(map.keys().next().value));
+`;
+  const named = await compileProgram(`${head}write;\n${tail}`);
+  const mentioned = await compileProgram(
+    `${head}/** @param {write} write */\nfunction helper(write) { return write; }\n${tail}`,
+  );
+  for (const { ok, llvm, diagnostics } of [named, mentioned]) {
+    expect(ok, JSON.stringify(diagnostics)).toBe(true);
+    expect(llvm).not.toMatch(/@scr_map_iter_start\(/);
+    expect(
+      diagnostics.some((d) => d.message.includes("computed key") && d.message.includes("'keys'")),
+    ).toBe(true);
+  }
+});
+
+// The same mention after the chain names the function too late: the chain
+// still runs before the only write, so it folds. The mention's start is again
+// lower than the parameter the walk visits first, and it is after the chain,
+// so neither occurrence the index keeps can reach the chain.
+test("a JSDoc mention after the chain leaves the fold in place", async () => {
+  const llvm = await emitLlvm(`/** @type {Map<string, import("node:tls").SecureContext>} */
+const map = new Map();
+const key = "values";
+console.log(String(map.keys().next().value));
+/** @param {write} write */
+function helper(write) { return write; }
+function write() { /** @type {any} */ (Map.prototype)[key] = () => {}; }
+`);
+  expect(llvm).toMatch(/@scr_map_iter_start\(/);
+});
+
 test("a write of another member on Map.prototype leaves the fold in place", async () => {
   const llvm = await emitLlvm(`/** @type {Map<string, number>} */
 const map = new Map();

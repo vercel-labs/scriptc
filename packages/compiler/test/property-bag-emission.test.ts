@@ -5,7 +5,7 @@ import { expect, test } from "vitest";
 import { compile } from "../src/index.js";
 import { dynamicFieldStores } from "../src/ir/int32-slots.js";
 
-async function layoutsOf(source: string): Promise<string[]> {
+async function llvmOf(source: string): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-property-bag-"));
   try {
     const entry = join(dir, "main.ts");
@@ -13,18 +13,24 @@ async function layoutsOf(source: string): Promise<string[]> {
     await writeFile(entry, source);
     const result = await compile(entry, { outDir: dir, outPath, outputKind: "llvm" });
     expect(result.ok, JSON.stringify(result.diagnostics)).toBe(true);
-    const llvm = await readFile(outPath, "utf8");
-    return [...llvm.matchAll(/^%sc_o_(?:Base|Derived|Session|Holder) = type [^\n]*/gm)].map(
-      (m) => m[0],
-    );
+    return await readFile(outPath, "utf8");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
 }
 
-function layouts(body: string): Promise<string[]> {
-  return layoutsOf(
-    `
+function objectLayouts(llvm: string): string[] {
+  return [...llvm.matchAll(/^%sc_o_(?:Base|Derived|Session|Holder) = type [^\n]*/gm)].map(
+    (m) => m[0],
+  );
+}
+
+async function layoutsOf(source: string): Promise<string[]> {
+  return objectLayouts(await llvmOf(source));
+}
+
+function programOf(body: string): string {
+  return `
 class Base {
   id: number;
   constructor(id: number) {
@@ -50,9 +56,82 @@ function debug(x: unknown): string {
 }
 const values: Base[] = [new Base(1), new Derived(2)];
 for (const value of values) console.log(debug(value), value.describe());
-`,
-  );
+`;
 }
+
+function layouts(body: string): Promise<string[]> {
+  return layoutsOf(programOf(body));
+}
+
+test("an Error test of a value read through unknown keeps no property bag", async () => {
+  const source = programOf(`
+  if (x instanceof Error) return x.message;
+  return "";`);
+  const llvm = await llvmOf(source);
+  expect(llvm).toContain("scr_dyn_inherits_error_prototype");
+  const types = objectLayouts(llvm);
+  expect(types).toHaveLength(2);
+  for (const type of types) expect(type).not.toContain("%dynProperties");
+});
+
+function layoutOf(llvm: string, className: string): string {
+  return new RegExp(`^%sc_o_${className} = type [^\\n]*`, "m").exec(llvm)?.[0] ?? "";
+}
+
+test("a dynamic store keeps the bag of the hierarchy it can reach, and no other", async () => {
+  const llvm = await llvmOf(`
+class Base {
+  id: number;
+  constructor(id: number) {
+    this.id = id;
+  }
+}
+class Other {
+  n: number;
+  constructor(n: number) {
+    this.n = n;
+  }
+}
+function poke(value: Base): void {
+  (value as any).extra = 1;
+}
+function describe(value: unknown): string {
+  if (typeof value !== "object" || value === null) return String(value);
+  return Object.keys(value).join(",");
+}
+const base = new Base(1);
+const other = new Other(2);
+poke(base);
+console.log(describe(base), describe(other), other.n);
+`);
+  // The store reaches Base; Other is only read through unknown, so it
+  // keeps no slot for a bag.
+  expect(layoutOf(llvm, "Base")).toContain("%dynProperties");
+  expect(layoutOf(llvm, "Other")).not.toContain("%dynProperties");
+});
+
+test("a dynamic store on a record keeps no property bag", async () => {
+  const llvm = await llvmOf(`
+class Base {
+  id: number;
+  constructor(id: number) {
+    this.id = id;
+  }
+}
+function describe(value: unknown): string {
+  if (typeof value !== "object" || value === null) return String(value);
+  return Object.keys(value).join(",");
+}
+const holder: Record<string, unknown> = { a: 1 };
+const keys = ["b"];
+(holder as Record<string, unknown>)[keys[0]!] = 2;
+const base = new Base(1);
+console.log(describe(base), holder.a, holder.b);
+`);
+  // A record made dynamic is still a record: the store writes its own
+  // entries, never an instance's bag.
+  expect(layoutOf(llvm, "Base")).not.toContain("%dynProperties");
+});
 
 test("instances read through unknown keep no property bag without dynamic stores", async () => {
   const types = await layouts(`

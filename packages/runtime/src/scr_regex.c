@@ -843,6 +843,15 @@ static void scr_regex_put_span(ScrJsonBuf *b, const ScrRegexInput *input,
   else scr_jb_write(b, (const char *)input->data + start, (size_t)(end - start));
 }
 
+/* Finish a replace builder whose every byte is ASCII: the spans it takes are
+ * the subject's own bytes, which a non-wide subject proves, and each
+ * replacement carries its own ASCII fact. */
+static ScrStr *scr_regex_finish_ascii(ScrJsonBuf *b, bool ascii) {
+  ScrStr *out = scr_jb_finish(b);
+  if (ascii) scr_str_note_ascii(out);
+  return out;
+}
+
 /* The text of a capture as its own string: the interning span that charAt and
  * slice return, so a one-character ASCII match is the immortal character and a
  * short match shares a live string instead of allocating one per match. */
@@ -1847,6 +1856,7 @@ ScrStr *scr_regex_replace_callback(ScrStr *s, ScrRegex *re, ScrDyn *callback, bo
   scr_dyn_release(subject);
   ScrJsonBuf output;
   scr_jb_init(&output);
+  bool ascii = !input.wide;
   int next = 0;
   for (size_t i = 0; i < count; i++) {
     ScrReplacementMatch *match = &matches[i];
@@ -1857,6 +1867,7 @@ ScrStr *scr_regex_replace_callback(ScrStr *s, ScrRegex *re, ScrDyn *callback, bo
     ScrStr *replacement = scr_exc_pending() ? NULL : scr_dyn_string_coerce_js(raw);
     scr_dyn_release(raw);
     if (!replacement) break;
+    ascii = ascii && scr_str_known_ascii(replacement);
     scr_regex_put_span(&output, &input, next, match->start);
     scr_jb_put_str(&output, replacement);
     scr_str_release(replacement);
@@ -1871,7 +1882,7 @@ ScrStr *scr_regex_replace_callback(ScrStr *s, ScrRegex *re, ScrDyn *callback, bo
   }
   scr_regex_put_span(&output, &input, next, len);
   scr_regex_input_dispose(&input);
-  return scr_jb_finish(&output);
+  return scr_regex_finish_ascii(&output, ascii);
 }
 
 /* The closure signature scr_regex_replace_fn calls: `arity` pointer
@@ -2083,6 +2094,7 @@ scr_regex_replace_fn_impl(ScrStr *s, ScrRegex *re, ScrClosure *f, uint32_t arity
   }
   ScrJsonBuf output;
   scr_jb_init(&output);
+  bool ascii = !input.wide;
   int next = 0;
   /* One box of the subject serves every match. */
   ScrDyn *subject = NULL;
@@ -2109,6 +2121,7 @@ scr_regex_replace_fn_impl(ScrStr *s, ScrRegex *re, ScrClosure *f, uint32_t arity
       scr_str_release(replacement);
       break;
     }
+    ascii = ascii && scr_str_known_ascii(replacement);
     scr_regex_put_span(&output, &input, next, matches[i].start);
     scr_jb_put_str(&output, replacement);
     scr_str_release(replacement);
@@ -2130,7 +2143,7 @@ scr_regex_replace_fn_impl(ScrStr *s, ScrRegex *re, ScrClosure *f, uint32_t arity
   }
   scr_regex_put_span(&output, &input, next, len);
   scr_regex_input_dispose(&input);
-  return scr_jb_finish(&output);
+  return scr_regex_finish_ascii(&output, ascii);
 }
 
 __attribute__((noinline)) static ScrStr *scr_regex_replace_typed(ScrStr *s, ScrRegex *re,

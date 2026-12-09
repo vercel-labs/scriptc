@@ -93,6 +93,12 @@ export interface FunctionSites {
   reflectArgs: IrType[];
   /** A reflection call's argument cannot name the class it holds. */
   reflectOpen: boolean;
+  /** JSON.stringify value arguments whose call has no replacer: only the
+   * class's `toJSON` accessor is observed (the hook is looked up on the
+   * instance before any field is read), not every accessor. */
+  toJsonArgs: IrType[];
+  /** Such an argument's static type cannot name the class it holds. */
+  toJsonOpen: boolean;
 }
 
 /** Calls that ask a dynamic value for its prototype; a class reached this
@@ -199,6 +205,8 @@ function scanSites(statements: IrStmt[]): FunctionSites {
     viewReadOpen: false,
     reflectArgs: [],
     reflectOpen: false,
+    toJsonArgs: [],
+    toJsonOpen: false,
   };
   const valueKeys = new Set<string>();
   const viewReadKeys = new Set<string>();
@@ -237,20 +245,33 @@ function scanSites(statements: IrStmt[]): FunctionSites {
     reflectKeys.add(key);
     sites.reflectArgs.push(type);
   };
+  const isDynUndefined = (expr: IrExpr | undefined): boolean =>
+    expr?.kind === "dynFrom" && expr.value.kind === "unitLit" && expr.value.unit === "undefined";
+  const toJsonKeys = new Set<string>();
+  const noteToJsonArg = (expr: IrExpr): void => {
+    const type = staticTypeOf(expr);
+    if (type.kind === "dyn" || type.kind === "jsval") {
+      sites.toJsonOpen = true;
+      return;
+    }
+    const key = typeKey(type);
+    if (toJsonKeys.has(key)) return;
+    toJsonKeys.add(key);
+    sites.toJsonArgs.push(type);
+  };
   /** The arguments an open consumer may read named properties off. A
-   * `JSON.stringify` without a replacer copies own enumerable fields only,
-   * so it never runs an accessor, even though the generic stringify entry
-   * point takes a dynamic value. */
+   * `JSON.stringify` without a replacer copies own enumerable fields only
+   * and looks the object's `toJSON` hook up before that, so it observes the
+   * class's `toJSON` accessor rather than every accessor. A property-list
+   * (array) replacer Gets the named keys on the value, a class's prototype
+   * getters included, so it demands every accessor. */
   const openConsumerArgs = (expr: IrExpr): readonly IrExpr[] | null => {
     if (expr.kind === "intrinsic") return VIEW_READ_INTRINSIC.test(expr.name) ? expr.args : null;
     if (expr.kind !== "libCall") return null;
-    if (
-      expr.fn === "json.stringifyReplacer" &&
-      expr.args[1]?.kind === "dynFrom" &&
-      expr.args[1].value.kind === "unitLit" &&
-      expr.args[1].value.unit === "undefined"
-    )
-      return null;
+    if (expr.fn === "json.stringifyValue" || expr.fn === "json.stringifyReplacer") {
+      if (isDynUndefined(expr.args[1])) return null;
+      return [expr.args[0]!];
+    }
     return readsAccessorView(expr.fn) ? expr.args : null;
   };
   const boxingKeys = new Set<string>();
@@ -278,6 +299,13 @@ function scanSites(statements: IrStmt[]): FunctionSites {
     },
     expr: (expr) => {
       for (const arg of openConsumerArgs(expr) ?? []) noteViewReadArg(arg);
+      if (
+        expr.kind === "libCall" &&
+        (expr.fn === "json.stringifyValue" || expr.fn === "json.stringifyReplacer") &&
+        isDynUndefined(expr.args[1]) &&
+        expr.args[0] !== undefined
+      )
+        noteToJsonArg(expr.args[0]);
       if (
         expr.kind === "jsonStringify" ||
         (expr.kind === "libCall" &&
@@ -388,6 +416,8 @@ function sameSites(left: FunctionSites, right: FunctionSites): boolean {
     left.viewReadOpen === right.viewReadOpen &&
     sameList(left.viewReadArgs, right.viewReadArgs, (a, b) => a === b) &&
     left.reflectOpen === right.reflectOpen &&
-    sameList(left.reflectArgs, right.reflectArgs, (a, b) => a === b)
+    sameList(left.reflectArgs, right.reflectArgs, (a, b) => a === b) &&
+    left.toJsonOpen === right.toJsonOpen &&
+    sameList(left.toJsonArgs, right.toJsonArgs, (a, b) => a === b)
   );
 }

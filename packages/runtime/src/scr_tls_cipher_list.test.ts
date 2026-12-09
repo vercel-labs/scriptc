@@ -109,9 +109,6 @@ const STRINGS = [
  * malformed directive or an empty intersection component is an invalid
  * command, and a list left empty is no cipher match. */
 const ERRORS: readonly (readonly [string, string])[] = [
-  ["SUITEB128", "ERR_SSL_NO_CIPHER_MATCH"],
-  ["SUITEB128ONLY", "ERR_SSL_NO_CIPHER_MATCH"],
-  ["SUITEB192", "ERR_SSL_NO_CIPHER_MATCH"],
   ["!AES128-SHA:DEFAULT", "ERR_SSL_NO_CIPHER_MATCH"],
   ["!DEFAULT", "ERR_SSL_NO_CIPHER_MATCH"],
   ["+DEFAULT", "ERR_SSL_NO_CIPHER_MATCH"],

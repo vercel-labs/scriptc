@@ -7855,18 +7855,27 @@ static void scr_typed_ref_view_keep_own(
   }
 }
 
+static ScrDyn *scr_dyn_symbol_receiver(const ScrDyn *value);
+static ScrDynEntry *scr_dyn_symbol_entry(const ScrDyn *receiver, const ScrDyn *key, bool own);
+
 /* Refresh a class capsule's view: `fresh` carries the native symbol fields
  * as they are now, while the cached view may also hold expando symbols that
  * only the view knows. Copy the cached-only symbols into `fresh`, keeping
- * the fresh value and attributes for every symbol the native record has. */
+ * the fresh value and attributes for every symbol the native record has.
+ *
+ * "The native record has it" means an OWN symbol: an inherited symbol with
+ * the same key (an array's or a class prototype's) is not the native
+ * field, so a cached own symbol must still be carried over it — a plain
+ * read would find the prototype's value and drop the own one. */
 static void scr_typed_ref_view_merge_symbols(ScrDyn *fresh, const ScrDyn *cached) {
   if (cached->symbol_keys == NULL || cached->symbol_keys->kind != SCR_DYN_ARR) return;
   for (size_t i = 0; i < cached->symbol_keys->v.arr.len; i++) {
     ScrDyn *key = cached->symbol_keys->v.arr.items[i];
     if (key == NULL) continue;
-    ScrDyn *present = scr_dyn_symbol_key_get(fresh, key, true);
-    bool exists = present != NULL && present->kind != SCR_DYN_UNDEF;
-    scr_dyn_release(present);
+    ScrDyn *table = scr_dyn_symbol_receiver(fresh);
+    bool exists = table != NULL && scr_dyn_symbol_entry(table, key, true) != NULL;
+    scr_dyn_release(table);
+    if (scr_exc_pending()) return;
     if (exists) continue;
     ScrDyn *value = scr_dyn_symbol_key_get(cached, key, false);
     if (value != NULL) {

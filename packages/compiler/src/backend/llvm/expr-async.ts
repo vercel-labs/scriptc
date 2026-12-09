@@ -324,6 +324,10 @@ export function emitIntrinsicExpr(host: LlvmEmitterContext, e: ExprOf<"intrinsic
       const fn = consoleFn + (usesParts ? "_parts" : "");
       host.declare(`declare void @${fn}(${host.sizeType}, ptr)`);
       B.line(`call void @${fn}(${host.sizeType} ${args.length}, ptr %logargs)`);
+      // console.trace formats an Error stack, and a program's own
+      // Error.prepareStackTrace refuses that format (may-throw.ts seeds the
+      // same call), so the write can leave an exception pending.
+      if (e.name === "console.trace") host.emitPendingCheck();
       return { name: "", type: e.type };
     }
     default: {

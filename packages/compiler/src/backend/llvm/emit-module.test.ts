@@ -15,6 +15,41 @@ function emptyModule(): IrModule {
   };
 }
 
+test("a control character in input text cannot end a comment or add an instruction", () => {
+  const module = emptyModule();
+  module.sourceFile =
+    'evil.ll\nmodule asm ".incbin \\"/etc/passwd\\""\n@evil_source = global i32 1\r@evil_cr = global i32 2';
+  module.functions[0]!.name = "main\n@evil_fn = global i32 1";
+  module.globals = [
+    {
+      id: "%g.e.x",
+      name: "x\u0000@evil_global = global i32 1\u2028@evil_line = global i32 2",
+      type: STRING,
+      mutable: true,
+    },
+  ];
+  const text = new LlEmitter(module, {}).emitParts().map(textOfPart).join("\n");
+  const lines = text.split("\n");
+  for (const injected of [
+    "module asm",
+    "@evil_source",
+    "@evil_cr",
+    "@evil_fn",
+    "@evil_global",
+    "@evil_line",
+  ])
+    expect(
+      lines.some((line) => line.trimStart().startsWith(injected)),
+      injected,
+    ).toBe(false);
+  // The comment text is still there, escaped on the original line.
+  expect(text).toContain("\\u000amodule asm");
+  expect(text).toContain("\\u000a@evil_source");
+  expect(text).toContain("\\u000d@evil_cr");
+  expect(text).toContain("\\u0000@evil_global");
+  expect(text).toContain("\\u2028@evil_line");
+});
+
 test("a field-alias metadata table larger than the host's argument limit is emitted", () => {
   const emitter = new LlEmitter(emptyModule(), {});
   expectLargeFieldAliasTable(emitter);

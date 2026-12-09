@@ -8580,6 +8580,17 @@ static inline bool scr_typed_ref_stream(const ScrDyn *d) {
   return __builtin_expect(scr_typed_ref_adapted_stream(d), 0) && d->v.typed_ref.materialize;
 }
 
+/* The five underscore hooks a stream keeps in its own state rather than in
+ * a class field; reflective reads ask the stream unit for these names. */
+static bool scr_dyn_stream_hook_name(const ScrStr *key) {
+  static const char *const names[] = {"_write", "_writev", "_transform", "_flush", "_final"};
+  for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+    size_t len = strlen(names[i]);
+    if (key->len == len && memcmp(key->data, names[i], len) == 0) return true;
+  }
+  return false;
+}
+
 /* What the view of live stream capsule `d` holds under `key`, which is no
  * name of Object.prototype, as ScrStreamRefHooks.member answers it, without
  * building the view: a view holds 25 method closures and becomes the
@@ -23975,9 +23986,19 @@ ScrDyn *scr_dyn_reflect_get(ScrDyn *target, ScrDyn *raw_key, ScrDyn *receiver) {
   if (!key) return NULL;
   ScrDyn *result = NULL;
   if (target->kind == SCR_DYN_TYPED_REF) {
-    ScrDyn *view = scr_dyn_typed_ref_materialize(target);
-    if (!scr_exc_pending()) result = scr_dyn_reflect_get(view, key, receiver);
-    scr_dyn_release(view);
+    if (key->kind == SCR_DYN_STR && scr_dyn_stream_hook_name(key->v.str) &&
+        scr_typed_ref_stream(target) && scr_stream_ref_hooks.get != NULL) {
+      /* A stream hook lives in the stream state, where a constructor option
+       * and its readable shadow are stored, not in a class field. Ask the
+       * stream unit first so Reflect.get answers the own property Node's
+       * instance holds; a name it cannot answer falls through to the view. */
+      result = scr_stream_ref_hooks.get(target, key->v.str);
+    }
+    if (result == NULL && !scr_exc_pending()) {
+      ScrDyn *view = scr_dyn_typed_ref_materialize(target);
+      if (!scr_exc_pending()) result = scr_dyn_reflect_get(view, key, receiver);
+      scr_dyn_release(view);
+    }
   } else if (key->kind == SCR_DYN_SYMBOL) {
     result = scr_dyn_symbol_read(target, key, receiver);
   } else if (target->kind == SCR_DYN_PROXY) result = scr_dyn_proxy_get_receiver(target, key->v.str, receiver);
@@ -26221,6 +26242,15 @@ bool scr_dyn_has_own(const ScrDyn *v, const ScrStr *key) {
        * lives in the live array's own tables: ask those directly. Rebuilding
        * the whole view for every method read costs one copy of the array. */
       return scr_arr_has_named_key(v->v.typed_ref.ptr, (ScrStr *)key);
+    }
+    /* A stream's underscore hooks are own data properties in the stream
+     * state (a constructor option or its readable shadow), not class fields:
+     * ask the stream unit so Object.hasOwn sees them. A member the unit
+     * cannot answer (-1) falls through to the rebuilt view. */
+    if (scr_dyn_stream_hook_name(key) && scr_typed_ref_adapted_stream(v) &&
+        scr_stream_ref_hooks.member != NULL) {
+      int member = scr_stream_ref_hooks.member(v->v.typed_ref.ptr, key->data, key->len, NULL);
+      if (member >= 0) return member == 1;
     }
     /* The capsule's view is rebuilt from its native source on every check:
      * a property added, deleted or redefined there since the last check has
@@ -30232,11 +30262,19 @@ bool scr_error_has_key(ScrError *e, const ScrStr *key) {
 /* The `stack` accessor Error.captureStackTrace gives an object that is not
  * an error. caps[0] holds the captured frames until the first read, then the
  * stack; caps[1] is nonzero once caps[0] holds the stack. The first read
- * formats it with the receiver's name and message then, as V8 does. */
+ * formats it with the receiver's name and message then, as V8 does, and asks
+ * Error.prepareStackTrace at that point exactly as an error's own `stack`
+ * does: a program's formatter is a format this build cannot run, so the read
+ * refuses by name instead of formatting without it, and a read after the
+ * program restores the default formats the frames the capture kept. */
 static ScrDyn *scr_captured_stack_get_call(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
   (void)args; (void)argc;
+  if (scr_box_get_f64(closure->caps[1]) != 0) return scr_box_get_ref(closure->caps[0]);
+  if (scr_error_prepare_stack_trace_custom()) {
+    scr_error_prepare_stack_trace_refuse();
+    return NULL;
+  }
   ScrDyn *value = scr_box_get_ref(closure->caps[0]);
-  if (scr_box_get_f64(closure->caps[1]) != 0) return value;
   ScrDyn *self = scr_dyn_this_get();
   ScrStr *heading = scr_dyn_error_string(self);
   scr_dyn_release(self);

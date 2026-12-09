@@ -1,3 +1,4 @@
+import { llvmCommentText } from "./common.js";
 /* Group arenas (runtime scr_arena.h): objects that region-groups.ts proves
  * die together are bump-allocated in an arena and released at once.
  *
@@ -634,7 +635,7 @@ export function disposeFieldLines(
   comment: string,
 ): string[] {
   const load = [`  %f${i} = ${gep}`, `  %v${i} = load ptr, ptr %f${i}`];
-  if (!plain) return [...load, `  call void ${release}(ptr %v${i}) ; ${comment}`];
+  if (!plain) return [...load, `  call void ${release}(ptr %v${i}) ; ${llvmCommentText(comment)}`];
   return [
     ...load,
     `  %nn${i} = icmp ne ptr %v${i}, null`,
@@ -644,7 +645,7 @@ export function disposeFieldLines(
     `  %heap${i} = icmp ult i32 %rc${i}, ${2 ** 28}`,
     `  br i1 %heap${i}, label %rel${i}, label %next${i}`,
     `rel${i}:`,
-    `  call void ${release}(ptr %v${i}) ; ${comment}`,
+    `  call void ${release}(ptr %v${i}) ; ${llvmCommentText(comment)}`,
     `  br label %next${i}`,
     `next${i}:`,
   ];

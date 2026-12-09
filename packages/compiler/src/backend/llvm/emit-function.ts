@@ -927,7 +927,10 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     !fn.generator &&
     emitter.alwaysInlineClosures.has(fn.name)
   )
-    attrs = `alwaysinline ${attrs}`;
+    // A borrowing entry is the target of its owned adapter. Inlining the body
+    // here would also inline it into that adapter, emitting the body twice.
+    // Kept out of line, the adapter is a call to the one body.
+    attrs = borrowed ? `noinline ${attrs}` : `alwaysinline ${attrs}`;
   if (unoptimized && attrs === FN_ATTRS) attrs = `noinline optnone ${attrs}`;
   const debug = emitter.debugScope === null ? "" : ` !dbg ${emitter.debugScope}`;
   const symbol = borrowed ? mangleBorrowedFunction(fn.name) : mangleFunction(fn.name);

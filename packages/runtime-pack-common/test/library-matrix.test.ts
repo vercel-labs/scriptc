@@ -179,4 +179,13 @@ test("host-loop flavors carry the scheduler, pump, and checked-dynamic promise u
       expect(map?.variants.map((variant) => variant.id)).toContain("dyn-promise-keys");
     }
   }
+  // The async_free library flavors still carry no promise unit.
+  for (const optimization of ["release", "dev"]) {
+    for (const mode of ["library", "library-thread"]) {
+      const sources = matrix.flavors[`${mode}-${optimization}`].runtime_units.map(
+        (unit) => unit.source,
+      );
+      expect(sources).not.toContain("scr_async_dyn.c");
+    }
+  }
 });

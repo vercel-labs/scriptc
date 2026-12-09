@@ -30,11 +30,6 @@ export function withLibraryRuntimeFlavors(matrix) {
     "scr_x509.c",
     "scr_copying.c",
     "scr_dyn_invoke.c",
-    // The checked-dynamic promise machinery a host-loop library admits
-    // (promise reactions over dynamic values). The host-loop flavors keep
-    // its SCR_DYN_PROMISE_KEYS variant; without the unit an admitted
-    // dynamic promise call leaves unresolved symbols at link time.
-    "scr_async_dyn.c",
     "scr_bytes_dyn.c",
     "scr_js_value.c",
     "scr_js_object.c",
@@ -90,11 +85,15 @@ export function withLibraryRuntimeFlavors(matrix) {
   // scheduler unit (scr_async.c, which the async_free flavors drop) and the
   // host-driven pump unit. Their promise machinery keeps the
   // SCR_DYN_PROMISE_KEYS variants the async_free flavors strip.
+  // The checked-dynamic promise machinery is host-loop-only here: the
+  // async_free library flavors continue to carry no promise unit.
+  const hostLoopOptional = new Set([...optional, "scr_async_dyn.c"]);
   const hostLoopUnits = [
     ...matrix.runtime_units.filter(
       (unit) =>
         unit.source === "scr_async.c" ||
-        (!omitted.has(unit.source) && (unit.predicate === true || optional.has(unit.source))),
+        (!omitted.has(unit.source) &&
+          (unit.predicate === true || hostLoopOptional.has(unit.source))),
     ),
     {
       source: "scr_library.c",

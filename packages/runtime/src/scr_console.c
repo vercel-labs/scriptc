@@ -701,9 +701,15 @@ static bool scr_console_message_empty(size_t n, const ScrLogArg *args) {
  * is not. The capture happens before the write, as Node captures the
  * stack when console.trace runs: a patched write that changes
  * Error.stackTraceLimit cannot change this call's frames. Writes swallow
- * what a patched stream throws, as every console method does. Borrows the
+ * what a patched stream throws, as every console method does. Node prints an
+ * object whose `stack` its formatter produced, so a program's own
+ * Error.prepareStackTrace refuses the trace by name here too. Borrows the
  * arguments. */
 void scr_console_trace(size_t n, const ScrLogArg *args) {
+  if (scr_error_prepare_stack_trace_custom()) {
+    scr_error_prepare_stack_trace_refuse();
+    return;
+  }
   ScrStr *frames = scr_stack_capture();
   bool empty = scr_console_message_empty(n, args);
   ScrLogArg *line = malloc((n + 2) * sizeof *line);

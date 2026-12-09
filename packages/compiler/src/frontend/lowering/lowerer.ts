@@ -4290,6 +4290,11 @@ export class Lowerer {
   readonly symbolFieldIdentities = new Map<string, (ts.Symbol | string)[]>();
   readonly httpClientFnBindings = new Map<ts.Symbol, HttpClientFnBinding>();
   streamPropMutatedSyms: Set<ts.Symbol> | null = null;
+  /** Whether some source can read one of the five underscore stream hooks
+   * dynamically (a scan of the program's modules, computed when first
+   * needed). Only then are the inline option callbacks lowered a second
+   * time as their readable shadows. */
+  streamHookShadowsNeeded: boolean | null = null;
   /** Whether some source reads process.exitCode (processReadsExitCode). */
   readsExitCode: boolean | null = null;
   /** Whether some source replaces a process output stream's write method
@@ -5995,7 +6000,7 @@ export class Lowerer {
    * any class layout; base and derived instances share its storage ABI. */
   readonly inheritedJsFieldWrites = new Map<
     ts.ClassDeclaration | ts.ClassExpression,
-    Map<string, ts.Expression[]>
+    Map<string, (ts.Expression | null)[]>
   >();
   /** Largest fixed argument list below a JS method, discovered before any
    * base vtable signature is collected. Unused checked slots carry undefined. */
@@ -7355,6 +7360,10 @@ export class Lowerer {
     // beside the program, recomputed when asked and never part of a unit's
     // emission.
     "islandTlaMemo",
+    // The prototype-data helpers being built during one lowering pass: a
+    // re-entrancy guard emptied when the helper is registered, so it is
+    // never part of a unit's emission.
+    "prototypeDataInFlight",
     // settings
     // The sharded build's inputs: the shard count, the units a producer
     // lowers itself, whether it writes records, the unit-order report and
@@ -7468,6 +7477,7 @@ export class Lowerer {
     "thenablesMayBeDefined",
     "unixListenReachable",
     "streamPropMutatedSyms",
+    "streamHookShadowsNeeded",
     "readsExitCode",
     "patchesStdio",
     "builtinAliasNames",
@@ -7680,6 +7690,10 @@ export class Lowerer {
     "runtimeOptionalArithmeticLocals",
     "runtimeOptionalRoots",
     "coercions.planning",
+    // Completed widthLiftPlan answers of the conversion query in progress:
+    // cleared at each top-level query, so a pass that asks again recomputes
+    // them, the same lifetime as the in-progress set beside it.
+    "coercions.widthPlans",
     "coercions.copyRetags",
     // The function-view pass's served-caller state: computed after every
     // unit has lowered (the store's adapter is journaled by then), so a
@@ -8632,6 +8646,7 @@ export class Lowerer {
   ) {
     // The mode's options, sorted by name; the values derived from them follow.
     this.alreadyFlushed = mode.alreadyFlushed ?? new Set();
+    this.prototypeDataInFlight = new Set();
     // Lenient forms are IR types of the other pass's shape tables: only the
     // whole-slot dynamic carries over as is.
     if (mode.degradedTypes)
@@ -9258,6 +9273,11 @@ export class Lowerer {
    * pass creates a bag for one, it must record field presence for the whole
    * family (ClassDynamicDispatch). */
   readonly ownFieldBagFamilies = new Set<ClassInfo>();
+
+  /** Prototype-data helpers being built, by helper name. A class's base
+   * recursion reflects the class's descendants back to it, so the body can
+   * ask for the same helper before it is pushed. */
+  prototypeDataInFlight = new Set<string>();
 
   /** The member reads whose value already admits the undefined arm the
    * checker's narrowed type lacks (fieldGetExpr's own-field bag read):

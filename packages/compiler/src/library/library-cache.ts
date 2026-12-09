@@ -66,6 +66,10 @@ interface EarlyLibraryCacheStamp {
 export interface EarlyLibraryNativeFeatures {
   backend: "llvm";
   dynInvoke: boolean;
+  /** Checked-dynamic promise work (`.then` over a dynamic value, dynamic
+   * Promise.all): scr_async_dyn.c. A host-loop library admits it; the
+   * async_free formats never reach it (SC4005). */
+  dynAsync?: boolean;
   /** Buffer.prototype methods on checked-dynamic values (scr_bytes_dyn.c). */
   dynBuffer?: boolean;
   dynTier?: boolean;
@@ -170,6 +174,7 @@ const BOOLEAN_NATIVE_KEYS = [
   "bigintBytes",
   "mutableBuffers",
   "fnMemberProps",
+  "dynAsync",
 ] as const satisfies readonly (keyof EarlyLibraryNativeFeatures)[];
 
 function validNativeFeatures(value: unknown): value is EarlyLibraryNativeFeatures {

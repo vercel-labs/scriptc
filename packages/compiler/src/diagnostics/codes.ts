@@ -104,6 +104,7 @@ export const DIAGNOSTIC_CODES = {
   SC4024: "host callback reference the profile cannot serve",
   SC4025: "host callback invoked before registration (runtime)",
   SC4026: "library re-entered from a host callback (runtime)",
+  SC4027: "host-loop library surface misuse",
   SC5001: "FFI manifest malformed",
   SC5002: "FFI binding is not an ambient function declaration",
   SC5003: "FFI signature does not match its native ABI",

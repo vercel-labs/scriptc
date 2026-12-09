@@ -1,0 +1,292 @@
+/* Host-loop library mode (profile_format 3): the embedder drives the pump.
+ * P1 covers the lifecycle/ownership state machine, timers, immediates,
+ * nextTicks, microtasks, async exports, the export-return checkpoint, and
+ * clean shutdown/re-init of suspended fibers. */
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, test } from "vitest";
+import { compile, compileLibrary } from "@scriptc/compiler";
+
+const repoRoot = join(import.meta.dirname, "../..");
+const fixtureRoot = join(repoRoot, "tests/library-mode");
+const cacheDir = join(repoRoot, "node_modules/.cache/scriptc-tests/host-loop");
+
+async function buildLibrary(fixture: string): Promise<{ archive: string; outDir: string }> {
+  const dir = join(fixtureRoot, fixture);
+  const outDir = join(cacheDir, fixture);
+  mkdirSync(outDir, { recursive: true });
+  const profile = JSON.parse(readFileSync(join(dir, "profile.json"), "utf8")) as {
+    entry: string;
+    emission: string;
+  };
+  profile.entry = join(dir, profile.entry);
+  const profilePath = join(outDir, "profile.json");
+  writeFileSync(profilePath, JSON.stringify(profile, null, 2));
+  const result = await compileLibrary({ profilePath, outDir, sanitize: false });
+  if (!result.ok) {
+    throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+  }
+  return { archive: result.archivePath, outDir };
+}
+
+function buildProbe(fixture: string, archive: string, outDir: string, source = "probe.c"): string {
+  const bin = join(outDir, source.replace(/\.c$/, ""));
+  execFileSync("clang", [
+    "-std=c11",
+    "-pthread",
+    join(fixtureRoot, fixture, source),
+    archive,
+    "-lm",
+    "-o",
+    bin,
+  ]);
+  return bin;
+}
+
+describe("host-loop library mode (P1)", () => {
+  test("pump drives timers, immediates, ticks, microtasks, async exports, and re-init", async () => {
+    const { archive, outDir } = await buildLibrary("host-loop-basic");
+    const bin = buildProbe("host-loop-basic", archive, outDir);
+    const run = spawnSync(bin, [], { encoding: "utf8", timeout: 60_000 });
+    expect(run.stderr).toBe("");
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe(
+      [
+        "init:0",
+        "phase-1",
+        "start",
+        "async:start",
+        "tick",
+        "microtask",
+        "async:end",
+        "timer",
+        "phase-2",
+        "immediate",
+        "phase-3",
+        "refresh:start",
+        "refresh:end",
+        "phase-4",
+        "stuck:start",
+        "after-shutdown",
+        "reinit:0",
+        "done",
+        "",
+      ].join("\n"),
+    );
+  });
+});
+
+interface FixtureProfile {
+  profile_format?: number;
+  host_loop?: unknown;
+  exports?: unknown[];
+  [key: string]: unknown;
+}
+
+/** Compile an in-memory fixture: entry source + profile. */
+async function compileCase(
+  source: string,
+  profile: FixtureProfile,
+): Promise<{ ok: boolean; diagnostics: { code: string; message: string }[] }> {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-host-loop-case-"));
+  writeFileSync(join(dir, "lib.ts"), source);
+  const full = {
+    profile_format: 3,
+    name: "case",
+    entry: "lib.ts",
+    emission: "llvm",
+    abi: {
+      prefix: "hl_",
+      init_symbol: "hl_init",
+      sink_register_symbol: "hl_set_panic_sink",
+      collect_symbol: null,
+      result_reset_symbol: null,
+    },
+    host_loop: {
+      init_symbol: "hl_loop_init",
+      step_symbol: "hl_loop_step",
+      next_deadline_symbol: "hl_loop_next_deadline",
+      poll_fds_symbol: "hl_loop_poll_fds",
+      shutdown_symbol: "hl_loop_shutdown",
+    },
+    exports: [{ export: "run", symbol: "hl_run", params: [], returns: "void" }],
+    ...profile,
+  };
+  const profilePath = join(dir, "profile.json");
+  writeFileSync(profilePath, JSON.stringify(full, null, 2));
+  const result = await compileLibrary({
+    profilePath,
+    outDir: join(dir, "out"),
+    sanitize: true, // source lane: no prebuilt host-loop pack needed
+  });
+  return result.ok
+    ? { ok: true, diagnostics: [] }
+    : {
+        ok: false,
+        diagnostics: result.diagnostics.map((d) => ({ code: d.code, message: d.message })),
+      };
+}
+
+describe("host-loop profile and surface gates (P1)", () => {
+  test("host_loop in profile_format 2 refuses SC4027", async () => {
+    const result = await compileCase("export function run(): void {}\n", { profile_format: 2 });
+    expect(result.ok).toBe(false);
+    expect(result.diagnostics.map((d) => d.code)).toContain("SC4027");
+  });
+
+  test("a format-3 profile without host_loop keeps the async_free library", async () => {
+    const result = await compileCase("export function run(): void { setTimeout(() => {}, 0); }\n", {
+      host_loop: null,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.diagnostics.map((d) => d.code)).toContain("SC4005");
+  });
+
+  test("top-level await refuses SC4027 in a host-loop library", async () => {
+    const result = await compileCase(
+      "await Promise.resolve();\nexport function run(): void {}\n",
+      {},
+    );
+    expect(result.ok).toBe(false);
+    expect(result.diagnostics.map((d) => d.code)).toContain("SC4027");
+  });
+
+  test("async export must be Promise<void>", async () => {
+    const result = await compileCase(
+      "export async function run(): Promise<number> { return 1; }\n",
+      {},
+    );
+    expect(result.ok).toBe(false);
+    expect(result.diagnostics.map((d) => d.code)).toContain("SC4004");
+  });
+
+  test("fs/promises stays refused in the P1 host-loop allowlist", async () => {
+    const result = await compileCase(
+      'import { readFile } from "node:fs/promises";\n' +
+        "export async function run(): Promise<void> { await readFile('x'); }\n",
+      {},
+    );
+    expect(result.ok).toBe(false);
+    expect(result.diagnostics.map((d) => d.code)).toContain("SC4005");
+  });
+
+  test("a host-loop async void export and timers compile", async () => {
+    const result = await compileCase(
+      "export function run(): void { setTimeout(() => {}, 0); }\n" +
+        "export async function tick(): Promise<void> { await null; }\n",
+      {
+        exports: [
+          { export: "run", symbol: "hl_run", params: [], returns: "void" },
+          { export: "tick", symbol: "hl_tick", params: [], returns: "void" },
+        ],
+      },
+    );
+    expect(result.diagnostics).toEqual([]);
+    expect(result.ok).toBe(true);
+  });
+});
+
+describe("host-loop zero cost for default libraries (P1)", () => {
+  test("the misuse matrix returns its documented codes", async () => {
+    const { archive, outDir } = await buildLibrary("host-loop-basic");
+    const bin = buildProbe("host-loop-basic", archive, outDir, "probe-misuse.c");
+    const run = spawnSync(bin, [], { encoding: "utf8", timeout: 60_000 });
+    expect(run.stderr).toBe("");
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe(
+      [
+        "before-init-step:-1",
+        "before-init-deadline:-1",
+        "init:0",
+        "nan-budget:-6",
+        "inf-budget:-6",
+        "null-deadline:-6",
+        "cap-with-null-buf:-6",
+        "null-out-count:-6",
+        "wrong-thread:-3",
+        "shutdown:0",
+        "shutdown-again:0",
+        "after-shutdown-step:-2",
+        "after-shutdown-deadline:-2",
+        "reinit:0",
+        "final-shutdown:0",
+        "",
+      ].join("\n"),
+    );
+  });
+
+  test("an async_free library carries no scheduler or pump members", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scriptc-host-loop-default-"));
+    writeFileSync(
+      join(dir, "lib.ts"),
+      "export function add(a: number, b: number): number { return a + b; }\n",
+    );
+    const profilePath = join(dir, "profile.json");
+    writeFileSync(
+      profilePath,
+      JSON.stringify({
+        profile_format: 1,
+        name: "default-cost",
+        entry: "lib.ts",
+        emission: "llvm",
+        abi: {
+          prefix: "zc_",
+          init_symbol: "zc_init",
+          sink_register_symbol: "zc_set_panic_sink",
+          collect_symbol: null,
+          result_reset_symbol: null,
+        },
+        exports: [{ export: "add", symbol: "zc_add", params: ["f64", "f64"], returns: "f64" }],
+      }),
+    );
+    const result = await compileLibrary({ profilePath, outDir: join(dir, "out"), sanitize: false });
+    if (!result.ok)
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    const members = execFileSync("ar", ["t", result.archivePath], { encoding: "utf8" });
+    expect(members).not.toMatch(/scr_async/);
+    expect(members).not.toMatch(/scr_host_loop/);
+    const undef = execFileSync("nm", ["-u", result.archivePath], { encoding: "utf8" });
+    expect(undef).not.toMatch(/scr_host_loop_/);
+  });
+});
+
+describe("host-loop triple parity (P1)", () => {
+  test("Node, the scriptc executable, and the host-loop library print the same ordering", async () => {
+    const fixture = "host-loop-basic";
+    const dir = join(fixtureRoot, fixture);
+    const { archive, outDir } = await buildLibrary(fixture);
+    const probe = buildProbe(fixture, archive, outDir);
+    const probeRun = spawnSync(probe, [], { encoding: "utf8", timeout: 60_000 });
+    expect(probeRun.status).toBe(0);
+    const hostLines = (probeRun.stdout as string)
+      .split("\n")
+      .filter(
+        (line) =>
+          !/^(init:|reinit:|phase-|after-shutdown$|done$|stuck:start$)/.test(line) && line !== "",
+      );
+
+    const nodeRun = spawnSync("node", [join(dir, "main.ts")], {
+      encoding: "utf8",
+      timeout: 60_000,
+    });
+    expect(nodeRun.status).toBe(0);
+    const nodeLines = (nodeRun.stdout as string).split("\n").filter((line) => line !== "");
+    expect(hostLines).toEqual(nodeLines);
+
+    const exeDir = mkdtempSync(join(tmpdir(), "scriptc-host-loop-exe-"));
+    const compiled = await compile(join(dir, "main.ts"), {
+      outPath: join(exeDir, "program"),
+      outDir: exeDir,
+      backend: "llvm",
+    });
+    if (!compiled.ok) {
+      throw new Error(compiled.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const exeRun = spawnSync(compiled.binaryPath, [], { encoding: "utf8", timeout: 60_000 });
+    expect(exeRun.status).toBe(0);
+    const exeLines = (exeRun.stdout as string).split("\n").filter((line) => line !== "");
+    expect(exeLines).toEqual(nodeLines);
+  });
+});

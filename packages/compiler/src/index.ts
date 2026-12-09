@@ -2790,6 +2790,7 @@ function libraryNativeFeatures(mod: IrModule, backend: "llvm"): EarlyLibraryNati
   out.textDecoderLegacy = features.legacyTextDecoder;
   out.bigintBytes = features.bigintBytes;
   out.dynInvoke = features.dynInvoke;
+  if (features.dynAsync) out.dynAsync = true;
   if (features.recordSourceGet) out.recordSourceGet = true;
   if (features.arrJoinStr) out.arrJoinStr = true;
   if (features.dynBuffer) out.dynBuffer = true;
@@ -2822,6 +2823,7 @@ async function compileLibraryNative(
         cPath: llvmPath,
         outPath: archivePath,
         optimization: profile.optimization,
+        ...(profile.hostLoop !== null ? { hostLoop: true } : {}),
         ...features,
       },
       wasmTarget,
@@ -2886,6 +2888,7 @@ async function compileLibraryNative(
     optimization: profile.optimization,
     ...(localizeSymbols !== undefined ? { localizeSymbols } : {}),
     ...(profile.instancePerThread ? { threadInstances: true } : {}),
+    ...(profile.hostLoop !== null ? { hostLoop: true } : {}),
   };
   // The record's link features are turned on here; their names live in the
   // interface (and in noLinkFeatures()), not as a list in this literal.
@@ -2902,6 +2905,7 @@ async function compileLibraryNative(
   archiveOptions.textDecoderLegacy = features.textDecoderLegacy;
   archiveOptions.bigintBytes = features.bigintBytes;
   archiveOptions.dynInvoke = features.dynInvoke;
+  if (features.dynAsync === true) archiveOptions.dynAsync = true;
   if (features.recordSourceGet === true) archiveOptions.recordSourceGet = true;
   if (features.arrJoinStr === true) archiveOptions.arrJoinStr = true;
   if (features.dynBuffer === true) archiveOptions.dynBuffer = true;

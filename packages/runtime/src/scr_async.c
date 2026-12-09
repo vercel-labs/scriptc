@@ -1028,9 +1028,15 @@ extern void scr_ctx_swap(ScrCtx *from, ScrCtx *to);
 #endif
 
 struct ScrFiber {
-#ifdef SCR_WORKERS
+#if defined(SCR_WORKERS) || (defined(SCR_LIB) && defined(SCR_HOST_LOOP))
+  /* The teardown registry: every live fiber (suspended bodies and generator
+   * frames) is reachable so a context shutdown can resume only its
+   * compiler-owned unwind path, without running JS catch/finally. Worker
+   * executables and host-loop libraries both need it. */
   struct ScrFiber *context_next;
   struct ScrFiber **context_previous;
+#endif
+#ifdef SCR_WORKERS
   ScrPromise *waiting;
 #endif
   ScrCtx ctx;
@@ -1387,7 +1393,7 @@ static void scr_async_prom_dropped(ScrPromise *p) {
  * active slot, the snapshot RC pair, enter/restore, and the
  * switch/spawn/destroy wiring. */
 static SCR_TL ScrAlsCtx *scr_als_main_slot = NULL;
-#ifdef SCR_WORKERS
+#ifdef SCR_ISOLATED_TLS
 SCR_TL ScrAlsCtx **scr_als_active;
 ScrAlsCtx **scr_als_slot(void) {
   return scr_als_active ? scr_als_active : &scr_als_main_slot;
@@ -1578,7 +1584,7 @@ static SCR_TL ScrFiber *scr_loop_reap = NULL;
 static SCR_TL long scr_fibers_live = 0;
 static SCR_TL long scr_fibers_abandoned = 0;
 
-#ifdef SCR_WORKERS
+#if defined(SCR_WORKERS) || (defined(SCR_LIB) && defined(SCR_HOST_LOOP))
 static SCR_TL ScrFiber *scr_context_fibers;
 static void scr_fiber_track(ScrFiber *fiber) {
   fiber->context_next = scr_context_fibers;
@@ -1831,8 +1837,12 @@ static inline void scr_coro_destroy(void *handle) { ((ScrCoroFn *)handle)[1](han
 
 void scr_coro_started(void *handle) {
   if (scr_current == NULL || !scr_current->stackless) {
+#if defined(SCR_LIB) && defined(SCR_HOST_LOOP)
+    scr_trap("scriptc: internal error: coroutine started outside a stackless generator\n");
+#else
     fputs("scriptc: internal error: coroutine started outside a stackless generator\n", stderr);
     abort();
+#endif
   }
   scr_current->coro = handle;
 }
@@ -1844,8 +1854,12 @@ extern void scr_wasi_coro_destroy(void *handle);
 
 void scr_wasi_coro_started(void *handle) {
   if (scr_current == NULL) {
+#if defined(SCR_LIB) && defined(SCR_HOST_LOOP)
+    scr_trap("scriptc: internal error: coroutine started outside a fiber\n");
+#else
     fputs("scriptc: internal error: coroutine started outside a fiber\n", stderr);
     abort();
+#endif
   }
   scr_current->coro = handle;
 }
@@ -3507,7 +3521,7 @@ static void scr_fiber_finish(ScrFiber *self) {
     return;
   }
   ScrPromise *p = self->promise;
-#ifdef SCR_WORKERS
+#ifdef SCR_CONTEXT_STOPS
   /* Checkpoint, not just test: the body may have unwound for a stop
    * request that its cell does not show yet. */
   if (scr_context_checkpoint()) {
@@ -3617,7 +3631,7 @@ static void scr_fiber_context_init(ScrFiber *f) { scr_fiber_context_start(f, scr
  * fiber object and its stack — legal here because a finished fiber has
  * switched away and can never be current again. */
 static void scr_fiber_destroy(ScrFiber *f) {
-#ifdef SCR_WORKERS
+#if defined(SCR_WORKERS) || (defined(SCR_LIB) && defined(SCR_HOST_LOOP))
   if (f->context_previous) {
     *f->context_previous = f->context_next;
     if (f->context_next) f->context_next->context_previous = f->context_previous;
@@ -4161,7 +4175,7 @@ bool scr_coro_await_prepare(ScrFiber *self, ScrPromise *p) {
   return scr_coro_hop_needed(self);
 }
 
-#ifdef SCR_WORKERS
+#ifdef SCR_CONTEXT_STOPS
 /* Shutdown resumes suspended stacks without settling their dependencies
  * (scr_loop_context_shutdown). A resumed stack must leave the promise's
  * waiter list first, as a resumed fiber's park epilogue does, or a later
@@ -4181,7 +4195,7 @@ static void scr_coro_waiter_drop(ScrPromise *p) {
  * the body leaves the waiter list and unwinds through the termination
  * sentinel instead of trapping on a still-pending promise. */
 bool scr_coro_await_abort(ScrPromise *p) {
-#ifdef SCR_WORKERS
+#ifdef SCR_CONTEXT_STOPS
   if (!scr_context_checkpoint()) return false;
   scr_coro_waiter_drop(p);
   return true;
@@ -4410,7 +4424,7 @@ static void scr_promise_rethrow(ScrPromise *p) {
 
 /* Await result extraction. Rejection re-throws into the awaiter. */
 static bool scr_await_settled_impl(ScrPromise *p, bool observe) {
-#ifdef SCR_WORKERS
+#ifdef SCR_CONTEXT_STOPS
   if (scr_context_checkpoint()) return false;
 #endif
 #ifdef __wasi__
@@ -4421,12 +4435,12 @@ static bool scr_await_settled_impl(ScrPromise *p, bool observe) {
 #else
   if (p->state != SCR_PROM_PENDING) scr_await_yield();
   while (p->state == SCR_PROM_PENDING) {
-#ifdef SCR_WORKERS
+#ifdef SCR_CONTEXT_STOPS
     if (scr_context_checkpoint()) return false;
 #endif
     scr_await_park(p);
   }
-#ifdef SCR_WORKERS
+#ifdef SCR_CONTEXT_STOPS
   if (scr_context_checkpoint()) return false;
 #endif
 #endif
@@ -5954,7 +5968,7 @@ typedef struct ScrCryptoBytesOp {
 } ScrCryptoBytesOp;
 
 static SCR_TL ScrCryptoBytesOp *scr_crypto_bytes_head = NULL;
-#ifdef SCR_WORKERS
+#ifdef SCR_ISOLATED_TLS
 static SCR_TL ScrCryptoBytesOp **scr_crypto_bytes_tail;
 #else
 static SCR_TL ScrCryptoBytesOp **scr_crypto_bytes_tail = &scr_crypto_bytes_head;
@@ -8705,6 +8719,16 @@ bool scr_report_unhandled_rejections(void) {
         }
       } else if (!any) {
         any = true;
+#if defined(SCR_LIB) && defined(SCR_HOST_LOOP)
+        /* A library host owns the process: an unhandled rejection is a
+         * script fault, not a stderr line. Rethrow it into the pending
+         * exception cell and let the library funnel deliver the structured
+         * "Uncaught ..." trap through the panic sink (SC4013), poisoning
+         * the instance. Never returns. */
+        scr_promise_rethrow(p);
+        scr_library_check_exc();
+        continue;
+#endif
 #ifdef SCR_WORKERS
         if (scr_context_report_error) {
           scr_promise_rethrow(p);
@@ -10074,7 +10098,7 @@ static void scr_async_gen_resume_ready(ScrGen *g) {
   scr_gen_release(g);
 }
 
-#ifdef SCR_WORKERS
+#if defined(SCR_WORKERS) || (defined(SCR_LIB) && defined(SCR_HOST_LOOP))
 static void scr_context_ready_discard(void) {
   while (scr_ready_len) {
     ScrFiber *fiber = scr_ready[scr_ready_head++];
@@ -10137,10 +10161,12 @@ void scr_loop_context_shutdown(void) {
         generator->active_request = NULL;
         scr_gen_release(generator);
       }
+#ifdef SCR_WORKERS
       if (generator->context_abandoned) {
         generator->context_abandoned = false;
         scr_gen_release(generator);
       }
+#endif
       scr_gen_release(generator);
     } else {
       scr_resume_fiber(fiber);
@@ -10160,3 +10186,226 @@ void scr_loop_context_shutdown(void) {
   scr_note_abandoned_fibers(0);
 }
 #endif
+
+/* ── host-driven pump (profile_format 3, -DSCR_HOST_LOOP) ─────────────────
+ * The embedder owns the thread: loop_step runs complete loop turns and
+ * never sleeps or polls, and the host waits on its own fds/handles using
+ * next_deadline/poll_fds/wait_handles. The phase bodies below mirror
+ * scr_loop_run_pass's Node ordering (checkpoint, I/O batch, timers,
+ * check) but stop at turn boundaries; they compile only into host-loop
+ * library flavors, so executable and async_free library builds are
+ * untouched. */
+#if defined(SCR_LIB) && defined(SCR_HOST_LOOP)
+
+#include <math.h>
+
+/* A pending JS exception (a tick, microtask, timer, or completion callback
+ * threw) is a script fault in library mode: route it through the panic
+ * sink, which poisons the instance. Never returns. */
+static void scr_loop_host_check_exc(void) {
+  if (scr_exc_pending()) scr_library_check_exc();
+}
+
+/* Node's checkpoint: processTicksAndRejections to exhaustion. */
+void scr_loop_host_checkpoint(void) {
+  for (;;) {
+    if (!scr_loop_run_checkpoint()) {
+      scr_loop_host_check_exc();
+      return;
+    }
+    if (!scr_drain_rejection_handled()) {
+      scr_loop_host_check_exc();
+      return;
+    }
+    if (scr_report_unhandled_rejections()) {
+      /* Under SCR_HOST_LOOP the report traps through the sink; reaching
+       * here with a non-zero answer means the report path returned. */
+      scr_loop_host_check_exc();
+      return;
+    }
+    if (scr_ready_len > 0 || scr_nt_head != NULL || scr_nunhandled > 0 || scr_rjh_pending())
+      continue;
+    return;
+  }
+}
+
+/* A ref'd resource keeps the instance alive (Node's liveness test). Ticks
+ * and microtasks are drained by the checkpoint and never keep the loop
+ * alive by themselves. */
+static bool scr_loop_host_ref_alive(void) {
+  return scr_reffed_timers > 0 || scr_reffed_immediates > 0 || scr_fs_renames_pending() ||
+         scr_crypto_bytes_pending() || scr_loop_deferred_pending();
+}
+
+bool scr_loop_host_has_runnable(void) {
+  if (scr_nt_head != NULL || scr_ready_len > 0) return true;
+  if (scr_nunhandled > 0 || scr_rjh_pending()) return true;
+  if (scr_fs_renames_pending() || scr_crypto_bytes_pending() || scr_loop_deferred_pending())
+    return true;
+  bool alive = scr_loop_host_ref_alive();
+  if (!alive) return false;
+  if (scr_pending_immediates > 0) return true;
+  if (scr_ntimers > 0 && scr_timers[0].deadline_ms <= scr_now_ms()) return true;
+  return false;
+}
+
+/* The earliest armed timer the host may sleep to: −1 when none is armed
+ * (or only unref'd timers remain while nothing ref'd keeps the instance
+ * alive). A ref'd timer, worker completion, or host operation keeps the
+ * instance ref-alive, and then the heap minimum governs the sleep — an
+ * earlier unref'd timer may fire in that wait, like Node. */
+bool scr_loop_host_next_deadline(double *out_ms) {
+  if (scr_ntimers == 0 || !scr_loop_host_ref_alive()) return false;
+  double delta = scr_timers[0].deadline_ms - scr_now_ms();
+  if (delta < 0) delta = 0;
+  *out_ms = ceil(delta);
+  return true;
+}
+
+/* The startup checkpoint after the module body: an ESM main's first
+ * checkpoint drains promise jobs before nextTicks exactly once, as the
+ * executable loop's first_checkpoint does. */
+void scr_loop_host_startup_checkpoint(void) {
+  if (!scr_loop_started) {
+    scr_loop_started = true;
+    scr_cyc_note_event_loop();
+    if (scr_als_main_slot != NULL) scr_als_main_clear();
+  }
+  if (!scr_loop_cjs_entry) {
+    while (scr_ready_len > 0) {
+      ScrFiber *f = scr_ready[scr_ready_head++];
+      scr_ready_len--;
+      SCR_RESUME_JOB(f);
+    }
+    scr_loop_host_check_exc();
+  }
+  scr_loop_host_checkpoint();
+}
+
+/* One complete loop turn. Never sleeps, never polls. */
+void scr_loop_host_turn(void) {
+  if (!scr_loop_started) scr_loop_host_startup_checkpoint();
+  /* 1. The turn's startup checkpoint. */
+  scr_loop_host_checkpoint();
+  /* Nothing runnable and nothing ref'd keeps the instance alive (Node's
+   * liveness test): unref'd timers/immediates are dropped rather than
+   * fired, so an idle host never sees them. */
+  if (!scr_loop_host_has_runnable()) return;
+  /* 2. Timers armed before this point are eligible for this turn's timers
+   * phase; timers armed by the I/O/timers/check callbacks below belong to
+   * the next turn. */
+  unsigned long long timer_seq_at_turn_start = scr_timer_seq;
+  /* 3. Ready I/O completions, one batch, each followed by a checkpoint. */
+  scr_fs_renames_promote();
+  while (scr_fs_renames_pending() || scr_crypto_bytes_pending() || scr_loop_deferred_pending()) {
+    bool dispatched = false;
+    if (scr_fs_renames_pending()) dispatched = scr_fs_renames_dispatch();
+    if (!dispatched && scr_crypto_bytes_pending()) dispatched = scr_crypto_bytes_dispatch();
+    if (!dispatched && scr_loop_deferred_pending()) {
+      scr_loop_deferred_ready = scr_loop_deferred_count;
+      dispatched = scr_loop_deferred_dispatch();
+    }
+    if (!dispatched) break;
+    scr_loop_host_check_exc();
+    scr_loop_host_checkpoint();
+    if (scr_nt_head != NULL || scr_ready_len > 0) break;
+  }
+  /* 4. Due timers in (deadline, seq) order; microtasks/tick queues drain
+   * after EACH callback, and remaining due timers still run this turn. */
+  for (;;) {
+    double now = scr_now_ms();
+    if (scr_ntimers == 0 || scr_timers[0].deadline_ms > now ||
+        scr_timers[0].seq >= timer_seq_at_turn_start)
+      break;
+    ScrTimer t = scr_timer_pop();
+    if (t.id != 0) {
+      scr_firing_id = t.id;
+      scr_firing_cleared = false;
+      scr_firing_reffed = t.reffed;
+      scr_firing_refresh = false;
+    }
+    double started = t.id != 0 && t.repeat_ms > 0 ? scr_now_ms() : 0;
+    ScrAsyncExecState async_prev = scr_async_fire_begin(t.async_ids);
+    ((void (*)(ScrClosure *))t.cb->fn)(t.cb);
+    scr_async_fire_after(t.async_ids, async_prev);
+    bool keep_ids = t.id != 0 && !scr_firing_cleared && (t.repeat_ms > 0 || scr_firing_refresh);
+    if (t.id != 0 && t.repeat_ms > 0 && !scr_firing_cleared) {
+      ScrTimer again = {started + t.repeat_ms, scr_timer_seq++, t.cb, t.repeat_ms, t.id,
+                        scr_firing_reffed, t.delay_ms, t.async_ids};
+      scr_timer_push(again);
+    } else if (t.id != 0 && scr_firing_refresh && !scr_firing_cleared) {
+      ScrTimer again = {scr_now_ms() + t.delay_ms, scr_timer_seq++, t.cb, 0, t.id,
+                        scr_firing_reffed, t.delay_ms, t.async_ids};
+      scr_timer_push(again);
+    } else {
+      scr_closure_release(t.cb);
+    }
+    if (!keep_ids) {
+      scr_firing_id = 0;
+      scr_async_fire_destroy(t.async_ids);
+    }
+    scr_firing_id = 0;
+    scr_loop_host_check_exc();
+    scr_loop_host_checkpoint();
+  }
+  /* 5. Check phase: immediates queued before the phase started, FIFO; ones
+   * a callback queues wait for the next turn (the end snapshot). */
+  if (scr_ready_len == 0 && scr_nt_head == NULL && scr_nunhandled == 0 && !scr_rjh_pending() &&
+      scr_pending_immediates > 0) {
+    if (scr_immediates_head >= scr_nimmediates - scr_immediates_head) {
+      size_t pending = scr_nimmediates - scr_immediates_head;
+      memmove(scr_immediates, scr_immediates + scr_immediates_head, pending * sizeof *scr_immediates);
+      memset(scr_immediates + pending, 0, scr_immediates_head * sizeof *scr_immediates);
+      scr_nimmediates = pending;
+      scr_immediates_head = 0;
+    }
+    size_t end = scr_nimmediates;
+    while (scr_immediates_head < end) {
+      size_t i = scr_immediates_head++;
+      ScrClosure *cb = scr_immediates[i].cb;
+      if (cb == NULL) continue;
+      scr_immediates[i].cb = NULL;
+      if (scr_pending_immediates > 0) scr_pending_immediates--;
+      if (scr_immediates[i].reffed) {
+        scr_immediates[i].reffed = false;
+        if (scr_reffed_immediates > 0) scr_reffed_immediates--;
+      }
+      scr_immediate_firing = scr_immediates[i].id;
+      ScrAsyncIds *async_ids = scr_immediates[i].async_ids;
+      scr_immediates[i].async_ids = NULL;
+      ScrAsyncExecState async_prev = scr_async_fire_begin(async_ids);
+      ((void (*)(ScrClosure *))cb->fn)(cb);
+      scr_async_fire_end(async_ids, async_prev, true);
+      scr_immediate_firing = 0;
+      scr_closure_release(cb);
+      scr_loop_host_check_exc();
+      scr_loop_host_checkpoint();
+    }
+  }
+  if (scr_pending_immediates == 0) {
+    scr_immediates_head = 0;
+    scr_nimmediates = 0;
+  }
+  /* 6. Idle collector moment. */
+  scr_cyc_collect_scheduled();
+}
+
+/* Export-return checkpoint: the host's call stack is about to unwind, so
+ * the module's pending microtasks run first, exactly when Node's would. */
+void scr_loop_host_export_checkpoint(void) { scr_loop_host_checkpoint(); }
+
+/* Teardown: unwind every suspended fiber through the compiler-owned
+ * terminate path (no JS catch/finally), drop the scheduler queues/timers,
+ * and leave the instance ready for a fresh loop_init. */
+extern void scr_context_reset_stop(void); /* scr_context.c */
+
+void scr_loop_host_runtime_shutdown(void) {
+  scr_loop_context_shutdown();
+  /* Reopen a fresh instance on the same thread: the termination sentinel a
+   * shutdown installs would otherwise make the next session's first await
+   * unwind immediately. */
+  scr_context_reset_stop();
+  scr_loop_started = false;
+}
+
+#endif /* SCR_LIB && SCR_HOST_LOOP */

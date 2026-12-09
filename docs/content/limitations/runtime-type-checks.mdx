@@ -1,9 +1,11 @@
-Casts from values whose type is only known at runtime validate the value.
-For example, `JSON.parse(s) as Config` throws a catchable error if the data does not match `Config`, identifying the offending path, such as `expected number at $.port, got string`.
-An assertion through `unknown`, such as `value as unknown as Config`, is checked the same way, and a failing check names the cast, where it is, and the expression it applies to; the build warns about one whose target layout the value's static type cannot have (`SC6016`).
+Casts from values whose type is only known at runtime follow Node.js in the default tier: an assertion does not validate the value when the cast runs.
+An unannotated binding initialized by such a cast keeps the value's members, and a member whose value does not match the declared type reads as Node.js reads it, such as `null` in a member the type declares an object.
+A typed slot the value reaches — a parameter, a return value, or an annotated binding — checks the layout it converts into when it runs, and a value that does not fit throws a catchable error identifying the offending path, such as `expected number at $.port, got string`.
+With `--strict`, the cast itself is checked when it runs: the assertion throws for a value outside the claimed layout, naming the cast, where it is, and the expression it applies to.
+An assertion through `unknown`, such as `value as unknown as Config`, is checked the same way in `--strict`, and the build warns about one whose target layout the value's static type cannot have (`SC6016`).
 A TypeScript assertion alone does not perform this validation when run under Node.js.
-A program that catches that error without reading it therefore takes the handler's path for data that Node.js accepts, and prints nothing.
-In the program below, the second line is valid JSON without `usage.total`: Node.js prints `message 1` for it, and the compiled program prints `skipped`.
+A program that catches an error from a typed slot without reading it therefore takes the handler's path for data that Node.js accepts, and prints nothing.
+In the program below, the second line is valid JSON without `usage.total`: Node.js prints `message 1` for it, and the compiled program prints `skipped`, because the function returns the value into a slot typed `Entry`, which checks the layout.
 
 ```ts:log.ts
 interface Usage {

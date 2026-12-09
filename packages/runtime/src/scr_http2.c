@@ -4763,6 +4763,8 @@ static bool scr_h2_file_pump(ScrH2Stream *st) {
     int64_t window = st->send_window < s->send_window ? st->send_window : s->send_window;
     if (window <= 0) return false;
     if (st->file_eof_mode) {
+      bool direct_read = false;
+      (void)direct_read;
       /* A source with no length streams until it ends. A non-blocking read
        * that returns 0 before any byte arrived means no writer has produced
        * one yet (Node's open/read wait off the loop); the pump parks like a
@@ -4778,35 +4780,54 @@ static bool scr_h2_file_pump(ScrH2Stream *st) {
        * data and at EOF — when its writer left, even one that never wrote.
        * poll has no EOF signal for a FIFO on macOS (no POLLHUP), so a zero
        * read was never reached there and the source waited forever. A FIFO
-       * that is not readable yet has no data and no EOF: the pump parks. */
-      if (st->file_fd >= FD_SETSIZE) {
-        /* Outside the select set limit: the loop retry stays as the
-         * fallback (the runtime's own sources stay far below it). */
-        scr_h2_file_schedule_retry(st);
-        return false;
-      }
-      fd_set readable;
-      FD_ZERO(&readable);
-      FD_SET(st->file_fd, &readable);
-      struct timeval no_wait = {0, 0};
-      if (select(st->file_fd + 1, &readable, NULL, NULL, &no_wait) <= 0) {
-        if (st->file_is_fifo && scr_h2_fifo_wait_start(st)) return false;
-        scr_h2_file_schedule_retry(st);
-        return false;
+       * that is not readable yet has no data and no EOF: the pump parks.
+       * select cannot watch a descriptor at or above FD_SETSIZE: those are
+       * read directly below, with O_NONBLOCK ensured for the call, so the
+       * read itself reports data, a connected writer (EAGAIN), or EOF. */
+      direct_read = st->file_fd >= FD_SETSIZE;
+      if (!direct_read) {
+        fd_set readable;
+        FD_ZERO(&readable);
+        FD_SET(st->file_fd, &readable);
+        struct timeval no_wait = {0, 0};
+        if (select(st->file_fd + 1, &readable, NULL, NULL, &no_wait) <= 0) {
+          if (st->file_is_fifo && scr_h2_fifo_wait_start(st)) return false;
+          scr_h2_file_schedule_retry(st);
+          return false;
+        }
       }
 #endif
       char *buf = malloc(chunk);
       if (!buf) scr_h2_oom();
 #ifndef _WIN32
-      ssize_t got = read(st->file_fd, buf, chunk);
+      ssize_t got;
+      int saved_flags = -1;
+      if (direct_read) {
+        /* A borrowed descriptor can be blocking; a read that would wait for
+         * a writer must not park the loop, so make this call non-blocking
+         * and put the status flags back afterwards. */
+        saved_flags = fcntl(st->file_fd, F_GETFL);
+        if (saved_flags >= 0 && (saved_flags & O_NONBLOCK) == 0)
+          (void)fcntl(st->file_fd, F_SETFL, saved_flags | O_NONBLOCK);
+      }
+      got = read(st->file_fd, buf, chunk);
+      int read_err = errno;
+      if (direct_read && saved_flags >= 0 && (saved_flags & O_NONBLOCK) == 0)
+        (void)fcntl(st->file_fd, F_SETFL, saved_flags);
 #else
       int got = _read(st->file_fd, buf, (unsigned)chunk);
+      int read_err = errno;
 #endif
       if (got < 0) {
-        int err = errno;
+        int err = read_err;
         free(buf);
 #ifndef _WIN32
         if (err == EAGAIN || err == EWOULDBLOCK || err == EINTR) {
+          /* EAGAIN on a FIFO means a writer holds it open with no data yet;
+           * remember that so its later EOF is not mistaken for "no writer
+           * yet" on the direct path. */
+          if (st->file_is_fifo && err != EINTR) st->file_saw_writer = true;
+          if (st->file_is_fifo && scr_h2_fifo_wait_start(st)) return false;
           scr_h2_file_schedule_retry(st);
           return false;
         }
@@ -4817,11 +4838,18 @@ static bool scr_h2_file_pump(ScrH2Stream *st) {
       }
       if (got == 0) {
         free(buf);
-        /* select said the source was readable and the read returned nothing:
-         * EOF. A FIFO reports it once its writer left, whether it wrote or
-         * not (a writer still open with no data is not readable); any other
-         * lengthless source (/dev/null, a device) ends at its first zero
-         * read, as Node's stream does. */
+        /* select said the source was readable — or the direct path read it
+         * — and the read returned nothing: EOF. A FIFO reports it once its
+         * writer left, whether it wrote or not (a writer still open with no
+         * data is EAGAIN); any other lengthless source (/dev/null, a device)
+         * ends at its first zero read, as Node's stream does. On the direct
+         * path a FIFO that has never had a writer also reads zero: that is
+         * "no writer yet", so park until one is seen. */
+        if (st->file_is_fifo && direct_read && !st->file_got_data && !st->file_saw_writer) {
+          if (scr_h2_fifo_wait_start(st)) return false;
+          scr_h2_file_schedule_retry(st);
+          return false;
+        }
         st->file_remaining = 0;
         break;
       }

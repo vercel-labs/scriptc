@@ -1,0 +1,81 @@
+{
+  "format": "scriptc-ir",
+  "formatVersion": 1,
+  "irVersion": 17,
+  "runtimeAbi": {
+    "min": 54,
+    "max": 54
+  },
+  "capabilities": [
+    "core-static",
+    "async",
+    "ints"
+  ],
+  "producer": {
+    "name": "scriptc-conformance",
+    "version": "1"
+  },
+  "sources": [
+    {
+      "file": "conformance/ints.ir.json"
+    }
+  ],
+  "module": {
+    "irVersion": 17,
+    "sourceFile": "conformance/ints.ir.json",
+    "entry": "main",
+    "functions": [
+      {
+        "name": "main",
+        "params": [],
+        "returnType": {
+          "kind": "void"
+        },
+        "locals": [],
+        "body": [],
+        "loc": {
+          "file": "conformance/ints.ir.json",
+          "start": 0,
+          "end": 0
+        }
+      },
+      {
+        "name": "later",
+        "params": [],
+        "returnType": {
+          "kind": "i64"
+        },
+        "locals": [],
+        "body": [
+          {
+            "kind": "return",
+            "value": {
+              "kind": "numLit",
+              "value": 1,
+              "spelling": "1",
+              "type": {
+                "kind": "i64"
+              },
+              "loc": {
+                "file": "conformance/ints.ir.json",
+                "start": 0,
+                "end": 0
+              }
+            },
+            "loc": {
+              "file": "conformance/ints.ir.json",
+              "start": 0,
+              "end": 0
+            }
+          }
+        ],
+        "loc": {
+          "file": "conformance/ints.ir.json",
+          "start": 0,
+          "end": 0
+        },
+        "async": true
+      }
+    ]
+  }
+}

@@ -5440,7 +5440,9 @@ export class LlEmitter {
                 ? `ret double ${f64Lit(0)}`
                 : t === "i1"
                   ? "ret i1 false"
-                  : "ret ptr null";
+                  : t === "i64"
+                    ? "ret i64 0"
+                    : "ret ptr null";
     }
     // Copy the scopes now: later declarations extend these lexical scopes.
     // Their bindings release in releaseScope's order: each scope's bindings

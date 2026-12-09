@@ -1154,6 +1154,25 @@ function validateFunction(
   if (fn.asyncCycleCacheGlobal !== undefined && fn.asyncCacheGlobal === undefined) {
     err("an asyncCycleCacheGlobal requires a module asyncCacheGlobal", fn.loc);
   }
+  // Promise and generator payloads travel through the reference settlement
+  // path (retain/release, dyn boxing), which a native 64-bit integer does
+  // not have. Refuse the channel until the payload path carries raw bits.
+  if (fn.async === true && (fn.returnType.kind === "i64" || fn.returnType.kind === "u64")) {
+    err(
+      `an async function cannot return ${fn.returnType.kind} (promise payloads are references)`,
+      fn.loc,
+    );
+  }
+  if (fn.generator !== undefined) {
+    for (const [channel, type] of [
+      ["yield", fn.generator.yieldT],
+      ["return", fn.returnType],
+      ["next", fn.generator.nextT],
+    ] as const) {
+      if (type.kind === "i64" || type.kind === "u64")
+        err(`a generator ${channel} channel cannot be ${type.kind}`, fn.loc);
+    }
+  }
 
   // Virtual slots and constructor ABIs follow physical inheritance only.
   // Erased family identity does not supply their specialized layout or ABI.

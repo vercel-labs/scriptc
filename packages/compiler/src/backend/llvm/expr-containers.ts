@@ -189,15 +189,22 @@ export function emitArrayValues(
       const slot = B.tmp(),
         pointer = B.tmp();
       const value = values[start + i]!.name;
+      // A native 64-bit element is already an i64 register value (or a
+      // literal): store it into the buffer directly. Never route it through
+      // the double-bit packing the other kinds use.
+      if (acc === "i64") {
+        const pointer = B.tmp();
+        B.line(`${pointer} = getelementptr inbounds i64, ptr ${buffer}, ${host.sizeType} ${i}`);
+        B.line(`store i64 ${value}, ptr ${pointer}`);
+        continue;
+      }
       // The runtime takes double bits for int32 arrays too, and converts.
       const pack =
-        acc === "i64"
-          ? value
-          : acc === "f64" || acc === "i32"
-            ? `bitcast double ${value} to i64`
-            : acc === "bool"
-              ? `zext i1 ${value} to i64`
-              : `ptrtoint ptr ${value} to i64`;
+        acc === "f64" || acc === "i32"
+          ? `bitcast double ${value} to i64`
+          : acc === "bool"
+            ? `zext i1 ${value} to i64`
+            : `ptrtoint ptr ${value} to i64`;
       B.line(`${slot} = ${pack}`);
       B.line(`${pointer} = getelementptr inbounds i64, ptr ${buffer}, ${host.sizeType} ${i}`);
       B.line(`store i64 ${slot}, ptr ${pointer}`);

@@ -13,6 +13,7 @@ import {
   F64,
   I64,
   NULL_T,
+  STRING,
   U64,
   VOID,
   type IrExpr,
@@ -348,6 +349,13 @@ test("a native-integer program assembles, links and computes its constants", asy
             else_: [exit(6)],
             loc,
           },
+          {
+            kind: "if",
+            cond: call("check_array"),
+            then: [],
+            else_: [exit(7)],
+            loc,
+          },
           exit(0),
         ],
         loc,
@@ -376,6 +384,62 @@ test("a native-integer program assembles, links and computes its constants", asy
             value: bin("===", { kind: "varRef", localId: "x", type: I64, loc }, i64("7"), BOOL),
             loc,
           },
+        ],
+        loc,
+      },
+      {
+        // A two-element native-integer array literal fills the runtime
+        // buffer with raw i64 stores (the multi-value path), and the dense
+        // element read answers the exact bits.
+        name: "check_array",
+        params: [],
+        returnType: BOOL,
+        locals: [],
+        body: [
+          {
+            kind: "return",
+            value: bin(
+              "===",
+              {
+                kind: "arrayGet",
+                arr: {
+                  kind: "arrayLit",
+                  elems: [i64("7"), i64("8")],
+                  type: { kind: "array", elem: I64 },
+                  loc,
+                },
+                index: { kind: "numLit", value: 1, type: F64, loc },
+                type: I64,
+                loc,
+              },
+              i64("8"),
+              BOOL,
+            ),
+            loc,
+          },
+        ],
+        loc,
+      },
+      {
+        // An i64-returning function whose exception escapes through a
+        // finally: the unwind path must return an i64 dummy, never a
+        // pointer (LLVM rejects the function otherwise).
+        name: "escaping",
+        params: [],
+        returnType: I64,
+        locals: [],
+        body: [
+          {
+            kind: "tryCatch",
+            tryBody: [
+              { kind: "throw", value: { kind: "strLit", value: "x", type: STRING, loc }, loc },
+            ],
+            catchBody: null,
+            catchLocalId: null,
+            finallyBody: [],
+            loc,
+          },
+          { kind: "return", value: i64("1"), loc },
         ],
         loc,
       },
@@ -410,4 +474,61 @@ test("a native-integer program assembles, links and computes its constants", asy
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("an async function cannot return a native integer", () => {
+  const mod: IrModule = {
+    irVersion: 17,
+    sourceFile: loc.file,
+    entry: "__main",
+    functions: [
+      { name: "__main", params: [], returnType: VOID, locals: [], body: [], loc },
+      {
+        name: "later",
+        params: [],
+        returnType: I64,
+        locals: [],
+        body: [{ kind: "return", value: i64("1"), loc }],
+        loc,
+        async: true,
+      },
+    ],
+  };
+  expect(validateModule(mod).map((error) => error.message)).toContainEqual(
+    expect.stringContaining("cannot return i64"),
+  );
+});
+
+test("an escaping exception returns an i64 dummy on the unwind path", () => {
+  const mod: IrModule = {
+    irVersion: 17,
+    sourceFile: loc.file,
+    entry: "__main",
+    functions: [
+      { name: "__main", params: [], returnType: VOID, locals: [], body: [], loc },
+      {
+        name: "escaping",
+        params: [],
+        returnType: I64,
+        locals: [],
+        body: [
+          {
+            kind: "tryCatch",
+            tryBody: [
+              { kind: "throw", value: { kind: "strLit", value: "x", type: STRING, loc }, loc },
+            ],
+            catchBody: null,
+            catchLocalId: null,
+            finallyBody: [],
+            loc,
+          },
+          { kind: "return", value: i64("1"), loc },
+        ],
+        loc,
+      },
+    ],
+  };
+  const llvm = emitLlvmModule(mod);
+  expect(llvm).toContain("ret i64 0");
+  expect(llvm).not.toContain("ret ptr null");
 });

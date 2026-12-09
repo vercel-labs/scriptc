@@ -272,6 +272,20 @@ bool scr_error_prepare_stack_trace_custom(void) {
   return scr_prepare_stack_trace_custom_value;
 }
 
+/* A program's own Error.prepareStackTrace is a formatter this build cannot
+ * run. Every path that would format a stack — an Error's `stack`, the one
+ * Error.captureStackTrace installs on another object, and console.trace's
+ * frames — asks scr_error_prepare_stack_trace_custom where the format would
+ * run and refuses through here by name, so a formatter is never silently
+ * ignored. A stack that already holds a value is answered without formatting
+ * and never reaches this call. */
+void scr_error_prepare_stack_trace_refuse(void) {
+  static const char msg[] =
+      "Error.prepareStackTrace as a formatter is not supported yet (native stacks are formatted "
+      "without calling the program's function)";
+  scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "SC2020");
+}
+
 /* One frame's line: its positioned call/throw site when it holds one, and
  * its constant line otherwise. dst may be NULL when only the length is
  * wanted (cap 0). */

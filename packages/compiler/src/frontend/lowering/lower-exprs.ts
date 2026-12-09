@@ -770,6 +770,7 @@ function lowerExprInner(lowerer: Lowerer, expr: ts.Expression): IrExpr {
     // signature too.
     if (
       inner.type.kind === "union" &&
+      !assertionIsStoreReceiver(expr) &&
       assertedDictionaryReceiverIsPlainDictionary(lowerer, expr.expression) &&
       assertedDictionaryRead(lowerer, expr.expression)
     ) {
@@ -1480,6 +1481,31 @@ function isEqualityOperand(node: ts.Expression): boolean {
   );
 }
 
+/** Whether a non-null assertion is the receiver of a keyed or member write
+ * (`d[k]!["x"] = v`, `d[k]!.x = v`, `delete d[k]!.x`). The assertion there
+ * is a destination, not an observation: the store needs the present record,
+ * so the missing-element union the read lowers to must be extracted. */
+function assertionIsStoreReceiver(node: ts.NonNullExpression): boolean {
+  let outer: ts.Expression = node;
+  while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
+  const parent = outer.parent;
+  if (!ts.isElementAccessExpression(parent) && !ts.isPropertyAccessExpression(parent)) return false;
+  // Only the access's receiver is the store's destination. The same
+  // assertion can be its computed key (`obj[record[k]!] = v`), which is a
+  // value the write converts, not the receiver.
+  if (parent.expression !== outer) return false;
+  let target: ts.Node | undefined = parent.parent;
+  while (
+    target !== undefined &&
+    (ts.isParenthesizedExpression(target) || ts.isNonNullExpression(target))
+  )
+    target = target.parent;
+  return (
+    (ts.isBinaryExpression(target) && target.left === parent) ||
+    (ts.isDeleteExpression(target) && target.expression === parent)
+  );
+}
+
 /** Whether `xs[i]!` lands where an absent element's undefined is
  * representable: array storage (a literal element, a push/unshift
  * argument, an element assignment — arrays record the undefined state),
@@ -1492,6 +1518,26 @@ export function assertedElementKeepsUndefined(
   let outer: ts.Expression = node;
   while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
   const parent = outer.parent;
+  // A keyed or member write's receiver is a destination, not an
+  // observation: the store needs the present record, so the assertion is
+  // extracted instead of keeping the missing-element union the store
+  // lowering has no receiver for.
+  if (
+    (ts.isElementAccessExpression(parent) || ts.isPropertyAccessExpression(parent)) &&
+    parent.expression === outer
+  ) {
+    let target: ts.Node | undefined = parent.parent;
+    while (
+      target !== undefined &&
+      (ts.isParenthesizedExpression(target) || ts.isNonNullExpression(target))
+    )
+      target = target.parent;
+    if (
+      (ts.isBinaryExpression(target) && target.left === parent) ||
+      (ts.isDeleteExpression(target) && target.expression === parent)
+    )
+      return false;
+  }
   if (ts.isArrayLiteralExpression(parent)) return true;
   // An equality test observes the missing element itself.
   if (

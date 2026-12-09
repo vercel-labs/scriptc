@@ -747,6 +747,21 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     tracked: "pi-decisions DECISIONS.md 2026-11-09, the integrity flag rulings",
     lowererFields: ["computedEnvironmentWrite"],
   },
+  {
+    name: "stream-hook-shadows",
+    file: `${SRC}/frontend/lowering/lower-stream.ts`,
+    symbol: "programReadsStreamHooksDynamically",
+    source: "types",
+    scope: "program",
+    setBy:
+      "a read of one of the five underscore stream hooks on a stream-rooted or checked-dynamic receiver, by name or through a run-time key, or through a keyed or enumerating reflective probe (`Reflect.get`, `Object.keys`, `hasOwnProperty.call`, ...)",
+    gates:
+      "an inline stream-constructor option callback for that hook is lowered a second time as the readable hook shadow, so an `in` or a property read on the instance observes it",
+    narrower:
+      "the hook name and the receiver whose value the callback reaches, by escape analysis of the callback value; today any hook read anywhere in the program arms every inline option callback",
+    tracked: null,
+    lowererFields: ["streamHookShadowsNeeded"],
+  },
 ];
 
 /** Why a whole-program scan decides no registered fact.
@@ -851,6 +866,11 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     1,
     "closed-world",
     "whether one binding is never read",
+  ),
+  decides(
+    "frontend/lowering/lower-stream.ts#programReadsStreamHooksDynamically",
+    1,
+    "stream-hook-shadows",
   ),
   decides("frontend/lowering/builtins/process.ts#programReadsExitCode", 1, "reads-exit-code"),
   decides("frontend/lowering/builtins/process.ts#programPatchesStdio", 1, "patches-stdio"),

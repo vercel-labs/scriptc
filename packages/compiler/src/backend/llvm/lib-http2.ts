@@ -308,7 +308,10 @@ export function emitHttp2LibCall(host: LlvmEmitterContext, e: LibCallExpr): LlVa
     case "http2.serverOffTimeout":
     case "http2.sessionOffTimeout":
     case "http2.streamOffTimeout": {
-      host.toHeap(args[1]!);
+      /* The removal functions borrow the callback (they only compare it
+       * against the list and release the list's own reference), so the
+       * argument is passed borrowed; transferring ownership here would leak
+       * the closure and everything it captured on every off(). */
       return finishRuntimeCall(
         host,
         e,

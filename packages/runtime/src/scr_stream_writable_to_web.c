@@ -333,9 +333,12 @@ static ScrDyn *stw3_write(ScrClosure *cl, ScrDyn *const *args, size_t argc) {
     scr_promise_reject_pending(p);
     if (scr_exc_pending()) scr_exc_clear();
   } else if (retired) {
-    /* The write errored the writable and retired this adapter before it
-     * returned, so the error it recorded is this write's error; a clean
-     * retirement releases the write, as the retired branch above does. */
+    /* The write synchronously ended or errored the stream: end-of-stream
+     * handling ran inside it, retired the adapter, and let go of the
+     * writable. Answer this write the way a write that reaches a retired
+     * adapter is answered instead of reading through the cleared pointer; an
+     * error that retired it is this write's error, as the retired branch above
+     * answers it. */
     if (c->error) stw3_reject(p, c->error);
     else scr_promise_fulfill_void(p);
   } else if (!needed && accepted) {

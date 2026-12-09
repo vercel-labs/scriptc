@@ -1,6 +1,10 @@
 /** Runtime requirements derived from the lowered program, shared by compiler hosts. */
 import { type IrModule } from "../ir/ir.js";
-import { jsObjectModelFact, moduleRuntimeFeatures } from "../ir/runtime-features.js";
+import {
+  jsObjectModelFact,
+  moduleRuntimeFeatures,
+  type RuntimeFeatures,
+} from "../ir/runtime-features.js";
 import { hasForeignFfiCallback } from "./ffi-callbacks.js";
 import type { NativeLinkFeatures } from "./native-link-info.js";
 import { withRequiredLinkFeatures } from "./native-link-info-core.js";
@@ -24,8 +28,11 @@ export function executableLinkFeatures(
   largePages = false,
   debugSources = false,
   coff = false,
+  /** The module's runtime features when the caller already computed them
+   * (the LLVM emitter does, in its one walk of the module). */
+  knownRuntimeFeatures?: RuntimeFeatures,
 ): NativeLinkFeatures {
-  const features = moduleRuntimeFeatures(mod);
+  const features = knownRuntimeFeatures ?? moduleRuntimeFeatures(mod);
   // A Node island can hand its own AbortSignal to any native receiver of one,
   // and a native signal then stands for it (scr_node_island_abort.c); a
   // FileHandle web stream reaches the stream machinery's signals too.
@@ -200,6 +207,7 @@ export function executableLinkFeatures(
     x509: features.x509 || features.tls,
     webcrypto: features.webcrypto,
     perfLoop: features.perfLoop,
+    ...(features.urlPattern ? { urlPattern: true } : {}),
     ...(features.webSocket ? { webSocket: true } : {}),
     ...(features.icu ? { intl: true } : {}),
   });

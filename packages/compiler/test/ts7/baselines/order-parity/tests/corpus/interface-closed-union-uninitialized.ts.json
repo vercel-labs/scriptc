@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/interface-closed-union-uninitialized.ts"
+ ],
+ "diags": []
+}

@@ -17,6 +17,12 @@ export const dynSignatures = defineLibFnSignatures({
   "dyn.keySet": { argTypes: [DYN, STRING, DYN], result: VOID },
   "dyn.fnOwnSet": { argTypes: [DYN, STRING, DYN], result: VOID },
   "dyn.keySetComputed": { argTypes: [DYN, DYN, DYN], result: VOID },
+  /** A write of an array's `length` through a checked-dynamic value whose
+   * static type is an array (a `T[]` that reaches checked-dynamic code as
+   * itself): the runtime applies the array-length rules of `dyn.keySet` on
+   * "length". The receiver is an array, so no class instance's property bag
+   * can be written by this store. */
+  "dyn.arrayLengthSet": { argTypes: [DYN, STRING, DYN], result: VOID },
   /** Delete an ordinary checked-native object's own key. Borrows both
    * arguments; other receiver representations retain a runtime refusal. */
   "dyn.keyDelete": { argTypes: [DYN, STRING, BOOL], result: VOID },
@@ -222,6 +228,12 @@ export const dynSignatures = defineLibFnSignatures({
    * no file system state, so it is not an ambient operation (the fs call
    * that takes the path is). */
   "dyn.validateFsPath": { argTypes: [DYN, STRING, BOOL], result: STRING },
+  /** getValidatedPath as a value over an untyped path of an fs.promises
+   * function (JavaScript sources): [value, Node's parameter name]. A
+   * string, a URL or a Uint8Array answers its path; anything else answers
+   * Node's ERR_INVALID_ARG_TYPE as a value, so the call rejects the
+   * returned promise instead of throwing. Never throws. */
+  "dyn.validateFsPathValue": { argTypes: [DYN, STRING], result: DYN },
   /** markAsUncloneable(value) (scr_json.c; the value borrowed). */
   "dyn.markUncloneable": { argTypes: [DYN], result: VOID },
   "dyn.this": { argTypes: [], result: DYN },
@@ -397,6 +409,7 @@ export const dynSignatures = defineLibFnSignatures({
    * unit in scr_data_view_proto.c. */
   "dyn.dataViewPrototype": { argTypes: [DYN], result: DYN },
   "dyn.classPrototype": { argTypes: [DYN, DYN], result: DYN },
+  "dyn.classPrototypeData": { argTypes: [DYN], result: DYN },
   "dyn.classBasePrototype": { argTypes: [DYN], result: DYN },
   "dyn.classInherit": { argTypes: [DYN, DYN], result: DYN },
   /** EventEmitter (0), Stream (1), Readable (2), Writable (3), Duplex (4),

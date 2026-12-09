@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/stream-transform-late-final/main.ts"
+ ],
+ "diags": []
+}

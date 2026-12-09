@@ -762,6 +762,28 @@ describe("runtime feature snapshots", () => {
     expect(lifted(boxed(recordValue), boxed(str("constructor")))).toBe(false);
     expect(lifted(receiver, boxed(str("toString")))).toBe(false);
     expect(lifted(receiver, { kind: "varRef", localId: "k", type: DYN, loc })).toBe(false);
+    // `Object.assign(fn, exports)` copies keys the IR cannot spell. The
+    // target proves whether the function-property path can see them: a
+    // boxed callable and a checked-dynamic value can, a boxed record cannot.
+    const assigned = (target: IrExpr): boolean => {
+      const mod = module();
+      mod.functions[0]!.body.push({
+        kind: "exprStmt",
+        loc,
+        expr: {
+          kind: "libCall",
+          fn: "dyn.assignAll",
+          args: [target, { kind: "dynArrLit", elems: [boxed(receiver)], type: DYN, loc }],
+          type: DYN,
+          loc,
+        },
+      });
+      return moduleRuntimeFeatures(mod).fnMemberProps;
+    };
+    expect(assigned(boxed(fnValue))).toBe(true);
+    expect(assigned(boxed(classValue))).toBe(true);
+    expect(assigned(receiver)).toBe(true);
+    expect(assigned(boxed(recordValue))).toBe(false);
     // A key computed at run time cannot be proven a protocol member.
     expect(
       selects("dyn.keySetComputed", receiver, { kind: "varRef", localId: "k", type: DYN, loc }),

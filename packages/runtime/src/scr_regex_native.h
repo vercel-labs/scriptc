@@ -22,15 +22,23 @@
  * - splits, gotos, saves and capture resets keep libregexp's exact
  *   backtracking order and capture undo semantics;
  * - an unanchored search starts the program only at positions whose byte can
- *   begin a match (memchr when exactly one byte can).
+ *   begin a match (memchr when exactly one byte can, a 16-byte SIMD scan for
+ *   a small set, Horspool over a required literal run when there is one);
+ * - lookarounds run their body as a nested attempt sharing the captures:
+ *   a positive body's captures and undo records survive, a negative body's
+ *   always unwind; a lookbehind body runs right to left and restores the
+ *   outer position afterwards;
+ * - a back reference copies the first participating capture (forward or
+ *   backward, exact or case-folded) or matches empty when none did;
+ * - a split whose branch cannot start with the current byte skips its
+ *   frame, so a disjoint alternation dispatches without trying each branch.
  *
  * A pattern that can only match at position 0 (every path meets a
  * non-multiline `^` first) is searched with one attempt, here and in the
  * interpreter: see scr_re_anchor_search.
  *
- * Patterns using anything else (lookaround, back references) are not
- * translated: they keep the
- * libregexp path, as do all subjects with non-ASCII text.
+ * Every libregexp opcode is translated. Subjects with non-ASCII text keep
+ * the interpreter.
  */
 #ifndef SCR_REGEX_NATIVE_H
 #define SCR_REGEX_NATIVE_H
@@ -42,6 +50,25 @@
 
 #include "libregexp.h"
 #include "libunicode.h"
+
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
+/* Thread-local scratch for the executor's capture and backtrack buffers.
+ * The runtime defines RN_ATEXIT before including this header so a worker
+ * thread releases its buffers when its context ends; the standalone fuzz
+ * harness lets the process own them. */
+#ifndef RN_TL
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__STDC_NO_THREADS__)
+#define RN_TL _Thread_local
+#else
+#define RN_TL
+#endif
+#endif
+#ifndef RN_ATEXIT
+#define RN_ATEXIT(fn) ((void)0)
+#endif
 
 /* libregexp's opcode numbering and bytecode header (pinned vendored
  * version; any opcode outside the translated subset is rejected). */
@@ -86,6 +113,15 @@ enum {
   RN_SETI32,   /* register slot a = b */
   RN_LOOPCNT,  /* --slot a; jump to target unless it reached 0 */
   RN_LOOPSPLIT, /* --slot a; loop while > b, then split (chk: empty check) */
+  RN_PREV,       /* step back one character */
+  RN_LOOKAHEAD,  /* run at a, continue at b, keep its captures on success */
+  RN_NEG_LOOKAHEAD, /* run at a, continue at b, undo its captures either way */
+  RN_LOOKAHEAD_MATCH, /* end of a lookahead body */
+  RN_NEG_LOOKAHEAD_MATCH,
+  RN_BACKREF,      /* copy group(s) at str, a of them, forward, exact */
+  RN_BACKREF_I,    /* ... case-insensitive */
+  RN_BACKREF_BACK,
+  RN_BACKREF_BACK_I,
 };
 
 typedef struct {
@@ -93,10 +129,18 @@ typedef struct {
   uint8_t greedy;
   uint8_t possessive;
   uint8_t chk;
-  int a, b; /* LOOP: min, max; SAVE: slot; RESET: first/last slot; STR: length */
+  int a, b; /* LOOP: min, max; SAVE: slot; RESET: first/last slot; STR: length;
+               LOOKAHEAD: body op, continuation op; BACKREF: group count */
   int target;
   const uint8_t *tab; /* CLASS/LOOP: 128-entry table */
-  const uint8_t *str; /* STR bytes */
+  const uint8_t *str; /* STR bytes, or BACKREF's group list */
+  /* First-byte set of the branch a split would take on backtracking, when
+   * the branch consumes and no path through it can match empty. A split
+   * whose alternative cannot start with the current byte skips its frame,
+   * and SPLIT_GOTO jumps straight to the alternative. */
+  uint64_t alt_lo, alt_hi;
+  bool alt_known;
+  bool backward; /* inside a lookbehind body, which runs right to left */
 } RnOp;
 
 typedef struct ScrReNative {
@@ -110,6 +154,16 @@ typedef struct ScrReNative {
   bool first_bol; /* some path is anchored at position 0 */
   int first_byte; /* the only byte that can start a match, or -1 */
   uint8_t first[128];
+  uint8_t first_list[8]; /* the set's members when it has at most 8 */
+  int first_count;
+  /* A literal run every match starts with (after leading zero-width
+   * instructions), for Horspool skipping, or NULL. */
+  const uint8_t *lit_prefix;
+  int lit_len;
+  /* A literal run can be longer than 65535 bytes; the shift is the run's
+   * length, so it must not truncate to zero (which would stop the search
+   * from advancing). */
+  uint32_t bmh_shift[256];
   /* scr_regex.c: the ScrStr text of a pattern that matches only itself,
    * or NULL. Owned by the matcher; released before scr_re_native_free. */
   void *lit;
@@ -229,7 +283,7 @@ static bool rn_search_prefix(const uint8_t *body, int blen) {
  * anchored. Anything else (an instruction that consumes, a back reference,
  * the match, an unknown or malformed instruction) makes the pattern
  * unanchored. Every instruction is visited once, and split targets go on
- * `work`, not the C stack (see rn_first). */
+ * `work`, not the C stack. */
 RN_ONCE static bool rn_anchored(const uint8_t *body, int blen, int start) {
   const uint8_t *end = body + blen;
   uint8_t *seen = calloc((size_t)blen + 1, 1);
@@ -299,65 +353,200 @@ RN_ONCE static bool rn_anchored(const uint8_t *body, int blen, int start) {
   return anchored;
 }
 
-/* First-byte analysis from op `start`: which bytes can the first consumed
- * character be, whether a path is anchored at position 0, and whether a
- * path can reach the match without consuming. Zero-width assertions are
- * transparent (they only restrict positions further).
+/* First-byte analysis of one op: which bytes can be its first consumed
+ * character (`lo` holds bytes 0-63, `hi` bytes 64-127), whether a path
+ * through it reaches the match without consuming (`any`), and whether it is
+ * anchored at position 0 (`bol`) or checks the current position
+ * (`positional`). */
+typedef struct {
+  uint64_t lo, hi;
+  bool any, bol, positional;
+} RnFirst;
+
+/* The bytes op i itself contributes, before its successors' sets. */
+RN_ONCE static void rn_first_local(const RnOp *op, RnFirst *f) {
+  memset(f, 0, sizeof *f);
+  switch (op->op) {
+    case RN_CLASS:
+    case RN_LOOP:
+      for (int c = 0; c < 128; c++) {
+        if (!op->tab[c]) continue;
+        if (c < 64) f->lo |= UINT64_C(1) << c;
+        else f->hi |= UINT64_C(1) << (c - 64);
+      }
+      break;
+    case RN_STR:
+      if (op->str[0] < 64) f->lo |= UINT64_C(1) << op->str[0];
+      else f->hi |= UINT64_C(1) << (op->str[0] - 64);
+      break;
+    case RN_BOL:
+      f->bol = true;
+      f->positional = true;
+      break;
+    case RN_EOL:
+    case RN_BOL_M:
+    case RN_EOL_M:
+    case RN_WORDB:
+    case RN_NWORDB:
+    case RN_CHECKADV:
+      /* Zero-width: the position is restricted but nothing is consumed. */
+      f->positional = true;
+      break;
+    case RN_LOOKAHEAD:
+    case RN_NEG_LOOKAHEAD:
+      /* Zero-width: the body constrains the position but consumes nothing
+       * in the outer stream. A loop before one cannot be possessive,
+       * because giving characters back changes the position the lookahead
+       * evaluates. */
+      f->positional = true;
+      break;
+    case RN_MATCH:
+    /* Reaching a lookahead body's end completes it without consuming: a
+     * branch that jumps here can match empty. */
+    case RN_LOOKAHEAD_MATCH:
+    case RN_NEG_LOOKAHEAD_MATCH:
+    case RN_BACKREF:
+    case RN_BACKREF_I:
+    case RN_BACKREF_BACK:
+    case RN_BACKREF_BACK_I:
+      /* Any byte, or nothing at all (an unset group). */
+      f->any = true;
+      break;
+    default: /* SAVE, RESET, SETPOS, SETI32, PREV: transparent */
+      break;
+  }
+}
+
+/* The positions whose sets op i adds to its own. A consuming op, the match
+ * and a back reference add none: the walk stops there. */
+RN_ONCE static int rn_first_succs(const RnOp *op, int i, int out[2]) {
+  switch (op->op) {
+    case RN_CLASS:
+    case RN_STR:
+    case RN_MATCH:
+    case RN_LOOKAHEAD_MATCH:
+    case RN_NEG_LOOKAHEAD_MATCH:
+    case RN_BOL:
+    case RN_BACKREF:
+    case RN_BACKREF_I:
+    case RN_BACKREF_BACK:
+    case RN_BACKREF_BACK_I:
+      return 0;
+    case RN_LOOP:
+      /* min > 0 consumes a character of the class before anything else. */
+      if (op->a > 0) return 0;
+      out[0] = i + 1;
+      return 1;
+    case RN_GOTO:
+      out[0] = op->target;
+      return 1;
+    case RN_LOOKAHEAD:
+    case RN_NEG_LOOKAHEAD:
+      /* The body is not read; execution continues after the lookaround. */
+      out[0] = op->b;
+      return 1;
+    case RN_SPLIT_NEXT:
+    case RN_SPLIT_GOTO:
+    case RN_LOOPCNT:
+    case RN_LOOPSPLIT:
+      out[0] = op->target;
+      out[1] = i + 1;
+      return 2;
+    default:
+      out[0] = i + 1;
+      return 1;
+  }
+}
+
+#ifdef SCR_REGEX_TEST_HOOKS
+/* Counts the edge relaxations rn_first_all performs, so a test can assert the
+ * whole-program FIRST analysis is linear in the bytecode size instead of
+ * timing it. Defined once by the translation unit that includes this header
+ * (scr_regex.c) and read by the test through its extern declaration. */
+long scr_first_work_hook;
+#endif
+
+/* Fills `out` (nops + 1 entries; the last stays the empty set, for a
+ * successor that leaves the program) with every op's first-byte set: the
+ * union of its own contribution and its successors' sets, taken to the least
+ * fixpoint because splits and loops jump backwards.
  *
- * The walk is iterative: split targets go on `work` (nops + 1 entries)
- * instead of the C stack, because a flat pattern such as a long run of empty
- * alternatives chains one split per alternative and would otherwise recurse
- * once per alternative while the regex is constructed. Every op is processed
- * at most once (`visited`), so each split pushes at most one entry, and the
- * accumulated set/any/bol do not depend on the visiting order. */
-RN_ONCE static void rn_first(const ScrReNative *p, int start, uint8_t *visited, int *work,
-                             uint8_t *set, bool *any, bool *bol) {
+ * Computing it once for the whole program instead of per query is what keeps
+ * construction linear: a flat sequence of optional multi-character groups
+ * makes every split's alternative the rest of the body, so a fresh walk per
+ * split cost time quadratic in the bytecode size. Here an op is re-examined
+ * only when a successor's set gained something, and a set has 128 bits and
+ * three flags to gain, so each edge is relaxed at most that many times. */
+RN_ONCE static bool rn_first_all(const ScrReNative *p, RnFirst *out) {
+  int n = p->nops;
+  int *beg = calloc((size_t)n + 2, sizeof *beg);  /* predecessor slices */
+  int *pos = malloc(((size_t)n + 1) * sizeof *pos);
+  int *pred = malloc(((size_t)n + 1) * 2 * sizeof *pred);
+  int *queue = malloc(((size_t)n + 1) * sizeof *queue);
+  uint8_t *queued = calloc((size_t)n + 1, 1);
+  if (!beg || !pos || !pred || !queue || !queued) {
+    free(beg);
+    free(pos);
+    free(pred);
+    free(queue);
+    free(queued);
+    return false;
+  }
+  for (int i = 0; i < n; i++) {
+    int s[2], k = rn_first_succs(&p->ops[i], i, s);
+    rn_first_local(&p->ops[i], &out[i]);
+    for (int e = 0; e < k; e++)
+      if (s[e] >= 0 && s[e] < n) beg[s[e] + 1]++;
+  }
+  for (int i = 0; i < n; i++) beg[i + 1] += beg[i];
+  memcpy(pos, beg, ((size_t)n + 1) * sizeof *pos);
+  for (int i = 0; i < n; i++) {
+    int s[2], k = rn_first_succs(&p->ops[i], i, s);
+    for (int e = 0; e < k; e++)
+      if (s[e] >= 0 && s[e] < n) pred[pos[s[e]]++] = i;
+  }
+  /* Relax every edge backwards, propagating a set to its predecessors when it
+   * grew. Each entry is queued at most once at a time, so n slots suffice. */
   int top = 0;
-  work[top++] = start;
+  for (int i = 0; i < n; i++) {
+    queue[top++] = i;
+    queued[i] = 1;
+  }
   while (top > 0) {
-    int i = work[--top];
-    bool stop = false;
-    while (!stop && i >= 0 && i < p->nops && !visited[i]) {
-      visited[i] = 1;
-      const RnOp *op = &p->ops[i];
-      switch (op->op) {
-        case RN_CLASS:
-          for (int c = 0; c < 128; c++) set[c] |= op->tab[c];
-          stop = true;
-          break;
-        case RN_STR:
-          set[op->str[0]] = 1;
-          stop = true;
-          break;
-        case RN_LOOP:
-          for (int c = 0; c < 128; c++) set[c] |= op->tab[c];
-          if (op->a > 0) stop = true;
-          else i++;
-          break;
-        case RN_BOL:
-          *bol = true;
-          stop = true;
-          break;
-        case RN_GOTO:
-          i = op->target;
-          break;
-        case RN_SPLIT_NEXT:
-        case RN_SPLIT_GOTO:
-        case RN_LOOPCNT:
-        case RN_LOOPSPLIT:
-          if (top <= p->nops) work[top++] = op->target;
-          i++;
-          break;
-        case RN_MATCH:
-          *any = true;
-          stop = true;
-          break;
-        default: /* SAVE, RESET, BOL_M, EOL, EOL_M, WORDB, NWORDB, SETPOS, CHECKADV, SETI32 */
-          i++;
-          break;
+    int j = queue[--top];
+    queued[j] = 0;
+    for (int k = beg[j]; k < beg[j + 1]; k++) {
+#ifdef SCR_REGEX_TEST_HOOKS
+      scr_first_work_hook++;
+#endif
+      int i = pred[k];
+      RnFirst merged = out[i];
+      merged.lo |= out[j].lo;
+      merged.hi |= out[j].hi;
+      merged.any |= out[j].any;
+      merged.bol |= out[j].bol;
+      merged.positional |= out[j].positional;
+      if (merged.lo == out[i].lo && merged.hi == out[i].hi && merged.any == out[i].any &&
+          merged.bol == out[i].bol && merged.positional == out[i].positional)
+        continue;
+      out[i] = merged;
+      if (!queued[i]) {
+        queued[i] = 1;
+        queue[top++] = i;
       }
     }
   }
+  free(beg);
+  free(pos);
+  free(pred);
+  free(queue);
+  free(queued);
+  return true;
+}
+
+/* Whether byte `c` is in `f`'s set. */
+static bool rn_first_has(const RnFirst *f, int c) {
+  return c < 64 ? (f->lo >> c) & 1u : (f->hi >> (c - 64)) & 1u;
 }
 
 RN_ONCE static void scr_re_native_free(ScrReNative *p) {
@@ -367,8 +556,9 @@ RN_ONCE static void scr_re_native_free(ScrReNative *p) {
   free(p);
 }
 
-/* Translate libregexp bytecode, or NULL when the pattern uses anything
- * outside the subset (callers keep lre_exec). */
+/* Translate libregexp bytecode into a program for one-byte subjects, or
+ * NULL when the bytecode is malformed or allocation fails (callers keep
+ * lre_exec). */
 RN_ONCE static ScrReNative *scr_re_native_build(const uint8_t *bc) {
   int flags = (int)rn_u16(bc);
   bool unicode = (flags & (LRE_FLAG_UNICODE | LRE_FLAG_UNICODE_SETS)) != 0;
@@ -407,9 +597,15 @@ RN_ONCE static ScrReNative *scr_re_native_build(const uint8_t *bc) {
   p->nslots = 2 * bc[2] + bc[3];
   p->sticky = (flags & LRE_FLAG_STICKY) != 0;
   p->ops = calloc((size_t)n + 1, sizeof *p->ops);
-  /* Upper bound: one table per instruction, plus one literal byte each. */
-  p->tabs = malloc((size_t)n * 129 + 1);
-  if (!p->ops || !p->tabs) goto fail;
+  /* Upper bound: one 128-byte table per instruction plus the literal run,
+   * or a back reference's list of up to 255 group numbers. */
+  p->tabs = malloc((size_t)n * 384 + 1);
+  int *open = malloc(((size_t)n + 1) * sizeof *open);
+  uint8_t *open_back = calloc((size_t)n + 1, 1);
+  /* The fail label releases both lookaround stacks it allocated; freeing
+   * them here too would release them twice. */
+  if (!p->ops || !p->tabs || !open || !open_back) goto fail;
+  int open_top = 0;
   size_t tab_used = 0;
 
   /* Jump-target offsets, resolved after emission. Interior instructions of a
@@ -534,6 +730,50 @@ RN_ONCE static ScrReNative *scr_re_native_build(const uint8_t *bc) {
           op->a = 2 * p->ncap + ins[1];
           op->target = rn_loop_jump(body, off);
           break;
+        case SCR_REOP_lookahead:
+        case SCR_REOP_negative_lookahead:
+          /* The body follows the instruction; the operand is the
+           * continuation after the matching lookahead_match. */
+          op->op = opcode == SCR_REOP_lookahead ? RN_LOOKAHEAD : RN_NEG_LOOKAHEAD;
+          op->a = off + 5;
+          op->b = rn_jump(body, off);
+          if (open_top >= n) goto fail;
+          open[open_top++] = p->nops;
+          break;
+        case SCR_REOP_lookahead_match:
+        case SCR_REOP_negative_lookahead_match:
+          if (open_top == 0) goto fail;
+          {
+            int opener = open[--open_top];
+            if (open_back[open_top]) {
+              /* A prev inside makes this a lookbehind body: its first
+               * forward byte analysis does not describe a position. */
+              for (int j = opener + 1; j <= p->nops; j++) p->ops[j].backward = true;
+            }
+            open_back[open_top] = 0;
+          }
+          op->op = opcode == SCR_REOP_lookahead_match ? RN_LOOKAHEAD_MATCH : RN_NEG_LOOKAHEAD_MATCH;
+          break;
+        case SCR_REOP_prev:
+          op->op = RN_PREV;
+          if (open_top > 0) open_back[open_top - 1] = 1;
+          break;
+        case SCR_REOP_back_reference:
+        case SCR_REOP_back_reference_i:
+        case SCR_REOP_backward_back_reference:
+        case SCR_REOP_backward_back_reference_i: {
+          int count = ins[1];
+          uint8_t *groups = p->tabs + tab_used;
+          memcpy(groups, ins + 2, (size_t)count);
+          tab_used += (size_t)count;
+          op->op = opcode == SCR_REOP_back_reference     ? RN_BACKREF
+                   : opcode == SCR_REOP_back_reference_i ? RN_BACKREF_I
+                   : opcode == SCR_REOP_backward_back_reference ? RN_BACKREF_BACK
+                                                                 : RN_BACKREF_BACK_I;
+          op->a = count;
+          op->str = groups;
+          break;
+        }
         case SCR_REOP_loop_split_goto_first:
         case SCR_REOP_loop_split_next_first:
         case SCR_REOP_loop_check_adv_split_goto_first:
@@ -569,6 +809,8 @@ RN_ONCE static ScrReNative *scr_re_native_build(const uint8_t *bc) {
   }
   map[blen] = -1;
 
+  if (open_top != 0) goto fail;
+
   /* Resolve jump targets. */
   for (int i = 0; i < p->nops; i++) {
     RnOp *op = &p->ops[i];
@@ -576,6 +818,11 @@ RN_ONCE static ScrReNative *scr_re_native_build(const uint8_t *bc) {
         op->op == RN_LOOPCNT || op->op == RN_LOOPSPLIT) {
       if (op->target < 0 || op->target >= blen || map[op->target] < 0) goto fail;
       op->target = map[op->target];
+    } else if (op->op == RN_LOOKAHEAD || op->op == RN_NEG_LOOKAHEAD) {
+      if (op->a < 0 || op->a >= blen || map[op->a] < 0) goto fail;
+      if (op->b < 0 || op->b >= blen || map[op->b] < 0) goto fail;
+      op->a = map[op->a];
+      op->b = map[op->b];
     }
   }
 
@@ -589,6 +836,10 @@ RN_ONCE static ScrReNative *scr_re_native_build(const uint8_t *bc) {
       if (op->op == RN_GOTO || op->op == RN_SPLIT_NEXT || op->op == RN_SPLIT_GOTO ||
           op->op == RN_LOOPCNT || op->op == RN_LOOPSPLIT)
         targeted[op->target] = 1;
+      else if (op->op == RN_LOOKAHEAD || op->op == RN_NEG_LOOKAHEAD) {
+        targeted[op->a] = 1;
+        targeted[op->b] = 1;
+      }
     }
     int *remap = malloc(((size_t)p->nops + 1) * sizeof *remap);
     if (!remap) {
@@ -633,23 +884,28 @@ RN_ONCE static ScrReNative *scr_re_native_build(const uint8_t *bc) {
       if (op->op == RN_GOTO || op->op == RN_SPLIT_NEXT || op->op == RN_SPLIT_GOTO ||
           op->op == RN_LOOPCNT || op->op == RN_LOOPSPLIT)
         op->target = remap[op->target];
+      else if (op->op == RN_LOOKAHEAD || op->op == RN_NEG_LOOKAHEAD) {
+        op->a = remap[op->a];
+        op->b = remap[op->b];
+      }
     }
     p->nops = out;
     free(remap);
     free(targeted);
   }
 
-  /* First-byte prefilter. */
+  /* First-byte prefilter: one analysis of the whole program answers the
+   * program's own set and every split's alternative. */
   {
-    uint8_t *visited = calloc((size_t)p->nops + 1, 1);
-    int *work = malloc(((size_t)p->nops + 1) * sizeof *work);
-    if (!visited || !work) {
-      free(visited);
-      free(work);
+    RnFirst *firsts = calloc((size_t)p->nops + 1, sizeof *firsts);
+    if (!firsts || !rn_first_all(p, firsts)) {
+      free(firsts);
       goto fail;
     }
     memset(p->first, 0, sizeof p->first);
-    rn_first(p, 0, visited, work, p->first, &p->first_any, &p->first_bol);
+    for (int c = 0; c < 128; c++) p->first[c] = rn_first_has(&firsts[0], c);
+    p->first_any = firsts[0].any;
+    p->first_bol = firsts[0].bol;
     p->first_byte = -1;
     int count = 0;
     for (int c = 0; c < 128; c++) {
@@ -659,13 +915,56 @@ RN_ONCE static ScrReNative *scr_re_native_build(const uint8_t *bc) {
       }
     }
     if (count != 1) p->first_byte = -1;
+    p->first_count = count;
+    if (count <= (int)sizeof p->first_list)
+      for (int c = 0, k = 0; c < 128; c++)
+        if (p->first[c]) p->first_list[k++] = (uint8_t)c;
+
+    /* For each split, the first-byte set of the branch it would take:
+     * SPLIT_NEXT's alternative (op->target) or SPLIT_GOTO's primary
+     * (op->target). A branch that can start with none of the possible
+     * bytes is not entered, which keeps the common alternation shape from
+     * pushing and popping a frame per alternative per position. */
+    for (int i = 0; i < p->nops; i++) {
+      RnOp *op = &p->ops[i];
+      if ((op->op != RN_SPLIT_NEXT && op->op != RN_SPLIT_GOTO) || op->backward) continue;
+      const RnFirst *branch =
+          op->target >= 0 && op->target < p->nops ? &firsts[op->target] : &firsts[p->nops];
+      if (branch->any || branch->bol) continue;
+      op->alt_lo = branch->lo;
+      op->alt_hi = branch->hi;
+      op->alt_known = true;
+    }
+
+    /* A literal run every match starts with, after leading zero-width
+     * instructions: Horspool can skip the text between its occurrences. */
+    int start = 0;
+    while (start < p->nops) {
+      RnOp *op = &p->ops[start];
+      if (op->op == RN_SAVE || op->op == RN_RESET || op->op == RN_BOL || op->op == RN_BOL_M) {
+        start++;
+        continue;
+      }
+      if (op->op == RN_LOOKAHEAD || op->op == RN_NEG_LOOKAHEAD) {
+        start = op->b;
+        continue;
+      }
+      break;
+    }
+    if (start < p->nops && p->ops[start].op == RN_STR && p->ops[start].a >= 2) {
+      p->lit_prefix = p->ops[start].str;
+      p->lit_len = p->ops[start].a;
+      for (int c = 0; c < 256; c++) p->bmh_shift[c] = (uint32_t)p->lit_len;
+      for (int k = 0; k < p->lit_len - 1; k++)
+        p->bmh_shift[p->lit_prefix[k]] = (uint32_t)(p->lit_len - 1 - k);
+    }
 
     /* Possessive greedy loops: when no continuation path can start with a
      * byte of the loop's class (and none can match without consuming),
      * giving characters back can never succeed. */
     for (int i = 0; i < p->nops; i++) {
       RnOp *op = &p->ops[i];
-      if (op->op != RN_LOOP || !op->greedy || op->a == op->b) continue;
+      if (op->op != RN_LOOP || !op->greedy || op->a == op->b || op->backward) continue;
       /* A continuation of saves and then the match always succeeds on the
        * first attempt, so the loop is never re-entered. */
       int next = i + 1;
@@ -674,28 +973,28 @@ RN_ONCE static ScrReNative *scr_re_native_build(const uint8_t *bc) {
         op->possessive = 1;
         continue;
       }
-      uint8_t follow[128] = {0};
-      bool any = false, bol = false;
-      memset(visited, 0, (size_t)p->nops + 1);
-      rn_first(p, i + 1, visited, work, follow, &any, &bol);
-      if (any || bol) continue;
+      const RnFirst *follow = &firsts[i + 1];
+      if (follow->any || follow->bol || follow->positional) continue;
       bool disjoint = true;
       for (int c = 0; c < 128; c++) {
-        if (follow[c] && op->tab[c]) {
+        if (rn_first_has(follow, c) && op->tab[c]) {
           disjoint = false;
           break;
         }
       }
       op->possessive = disjoint;
     }
-    free(visited);
-    free(work);
+    free(firsts);
   }
+  free(open);
+  free(open_back);
   free(offs);
   free(map);
   return p;
 
 fail:
+  free(open);
+  free(open_back);
   scr_re_native_free(p);
 fail_alloc:
   free(offs);
@@ -736,6 +1035,7 @@ typedef struct {
   int old;
 } RnUndo;
 
+typedef struct RnArena RnArena;
 typedef struct {
   RnFrame *frames;
   int nframes, frames_cap;
@@ -743,16 +1043,82 @@ typedef struct {
   int nundo, undo_cap;
   RnFrame frames_buf[64];
   RnUndo undo_buf[128];
+  RnArena *frames_arena;
+  RnArena *undo_arena;
+  /* A lookahead body records every capture/register write, even before its
+   * first choice point, so the caller can restore the entry state when the
+   * body fails or a negative lookahead matches. */
+  bool record_all;
 } RnStack;
 
-static bool rn_grow(void **buf, int *cap, size_t elem, void *inline_buf) {
+/* Reusable per-thread buffer for the executor's growable arrays. A call
+ * takes an arena for its own use; the next call on the same thread reuses
+ * the grown block with no allocation. Past `RN_SCRATCH_MAX` bytes (or when
+ * a call is nested, which the matcher never does but a future embedder
+ * might) the array falls back to the heap for that call. */
+struct RnArena {
+  void *p;
+  size_t cap;
+  bool busy;
+};
+
+enum {
+  RN_CAP_SCRATCH_MAX = 64 * 1024,
+  RN_FRAMES_SCRATCH_MAX = 64 * 1024,
+  RN_UNDO_SCRATCH_MAX = 64 * 1024,
+};
+
+static RN_TL RnArena rn_cap_arena, rn_frames_arena, rn_undo_arena;
+static RN_TL bool rn_scratch_armed;
+
+static void rn_scratch_free(void) {
+  free(rn_cap_arena.p);
+  free(rn_frames_arena.p);
+  free(rn_undo_arena.p);
+  rn_cap_arena.p = rn_frames_arena.p = rn_undo_arena.p = NULL;
+  rn_cap_arena.cap = rn_frames_arena.cap = rn_undo_arena.cap = 0;
+}
+
+static void *rn_scratch_take(RnArena *a, size_t bytes, size_t limit) {
+  if (!rn_scratch_armed) {
+    rn_scratch_armed = true;
+    RN_ATEXIT(rn_scratch_free);
+  }
+  if (a->busy || bytes > limit) return NULL;
+  if (a->cap < bytes) {
+    void *grown = realloc(a->p, bytes);
+    if (!grown) return NULL;
+    a->p = grown;
+    a->cap = bytes;
+  }
+  a->busy = true;
+  return a->p;
+}
+
+static void rn_scratch_give(RnArena *a) { a->busy = false; }
+
+/* Grow a growable array whose current block came from `inline_buf` (the
+ * stack), from a scratch arena, or from the heap. */
+static bool rn_grow(void **buf, int *cap, size_t elem, void *inline_buf, RnArena *arena,
+                    size_t arena_limit) {
   int ncap = *cap * 2;
+  size_t bytes = (size_t)ncap * elem;
   void *grown;
   if (*buf == inline_buf) {
-    grown = malloc((size_t)ncap * elem);
+    grown = malloc(bytes);
     if (grown) memcpy(grown, *buf, (size_t)*cap * elem);
+  } else if (arena != NULL && *buf == arena->p) {
+    if (bytes <= arena_limit) {
+      grown = realloc(arena->p, bytes);
+      if (!grown) return false;
+      arena->p = grown;
+      arena->cap = bytes;
+    } else {
+      grown = malloc(bytes);
+      if (grown) memcpy(grown, *buf, (size_t)*cap * elem);
+    }
   } else {
-    grown = realloc(*buf, (size_t)ncap * elem);
+    grown = realloc(*buf, bytes);
   }
   if (!grown) return false;
   *buf = grown;
@@ -764,19 +1130,93 @@ static inline bool rn_word(const uint8_t *s, int len, int i) {
   return i >= 0 && i < len && lre_is_word_byte(s[i]);
 }
 
+static inline bool rn_bit(uint64_t lo, uint64_t hi, unsigned c);
+
+static void rn_stack_dispose(RnStack *st) {
+  if (st->frames != st->frames_buf &&
+      (st->frames_arena == NULL || st->frames != st->frames_arena->p))
+    free(st->frames);
+  if (st->undo != st->undo_buf && (st->undo_arena == NULL || st->undo != st->undo_arena->p))
+    free(st->undo);
+}
+
+/* Restore every recorded write, newest first. Re-applying an entry that an
+ * inner backtrack already undid is harmless: the values are the ones the
+ * slot held before that write. */
+static void rn_undo_all(int *cap, RnStack *st) {
+  while (st->nundo > 0) {
+    st->nundo--;
+    cap[st->undo[st->nundo].slot] = st->undo[st->nundo].old;
+  }
+}
+
+/* Carry a successful lookahead body's undo records to the caller, so a
+ * later outer backtrack past the lookahead restores its captures. */
+static bool rn_undo_append(RnStack *dst, const RnUndo *src, int n) {
+  while (dst->nundo + n > dst->undo_cap) {
+    if (!rn_grow((void **)&dst->undo, &dst->undo_cap, sizeof(RnUndo), dst->undo_buf,
+                 dst->undo_arena, RN_UNDO_SCRATCH_MAX))
+      return false;
+  }
+  memcpy(dst->undo + dst->nundo, src, (size_t)n * sizeof *src);
+  dst->nundo += n;
+  return true;
+}
+
+/* One lookaround body suspended on the interpreter's explicit stack. A body
+ * runs on the same loop with its own backtracking stack, so nesting costs
+ * heap rather than C stack and deeply nested lookarounds cannot overflow it.
+ * A body stops at its LOOKAHEAD_MATCH/NEG_LOOKAHEAD_MATCH instruction; a
+ * match carries its undo records to the outer stack, and a body that runs
+ * out of backtracking states returns to the lookaround that started it. */
+typedef struct RnBody {
+  RnStack *outer;  /* the stack the body returns to */
+  int outer_pc;    /* the continuation after the lookaround */
+  int outer_pos;   /* the position the lookaround started at */
+  bool positive;   /* a positive body keeps its captures on success */
+  RnStack body;
+} RnBody;
+
+static RnBody *rn_body_new(void) {
+  RnBody *b = malloc(sizeof *b);
+  if (b == NULL) return NULL;
+  RnStack *body = &b->body;
+  body->frames = body->frames_buf;
+  body->frames_cap = (int)(sizeof body->frames_buf / sizeof body->frames_buf[0]);
+  body->undo = body->undo_buf;
+  body->undo_cap = (int)(sizeof body->undo_buf / sizeof body->undo_buf[0]);
+  body->frames_arena = NULL;
+  body->undo_arena = NULL;
+  body->record_all = true;
+  body->nframes = 0;
+  body->nundo = 0;
+  return b;
+}
+
+static void rn_body_free(RnBody *b) {
+  if (b == NULL) return;
+  rn_stack_dispose(&b->body);
+  free(b);
+}
+
 /* One anchored attempt at `pos`. Returns 1 on match (cap filled), 0 on
- * failure, -1 on allocation failure. */
+ * failure, -1 on allocation failure. A lookaround body runs on this same
+ * loop (see RnBody), so the attempt never recurses. */
 static int rn_run(const ScrReNative *p, int *cap, const uint8_t *s, int len, int pos,
-                  RnStack *st) {
+                  int start_pc, RnStack *st) {
   const RnOp *ops = p->ops;
-  int pc = 0;
+  int pc = start_pc;
   st->nframes = 0;
   st->nundo = 0;
+  RnBody **bodies = NULL;
+  int nbodies = 0, bodies_cap = 0;
+  int rc = 0;
 #define RN_PUSH_FRAME(k, tpc, tpos, cnt)                                              \
   do {                                                                                \
     if (st->nframes == st->frames_cap &&                                              \
-        !rn_grow((void **)&st->frames, &st->frames_cap, sizeof(RnFrame), st->frames_buf)) \
-      return -1;                                                                      \
+        !rn_grow((void **)&st->frames, &st->frames_cap, sizeof(RnFrame), st->frames_buf, \
+                 st->frames_arena, RN_FRAMES_SCRATCH_MAX))                            \
+      { rc = -1; goto done; }                                                         \
     RnFrame *f_ = &st->frames[st->nframes++];                                         \
     f_->kind = (k);                                                                   \
     f_->pc = (tpc);                                                                   \
@@ -786,10 +1226,11 @@ static int rn_run(const ScrReNative *p, int *cap, const uint8_t *s, int len, int
   } while (0)
 #define RN_SET_CAP(slot_, value_)                                                     \
   do {                                                                                \
-    if (st->nframes > 0) {                                                            \
+    if (st->record_all || st->nframes > 0) {                                          \
       if (st->nundo == st->undo_cap &&                                                \
-          !rn_grow((void **)&st->undo, &st->undo_cap, sizeof(RnUndo), st->undo_buf))  \
-        return -1;                                                                    \
+          !rn_grow((void **)&st->undo, &st->undo_cap, sizeof(RnUndo), st->undo_buf,   \
+                   st->undo_arena, RN_UNDO_SCRATCH_MAX))                              \
+        { rc = -1; goto done; }                                                       \
       st->undo[st->nundo].slot = (slot_);                                             \
       st->undo[st->nundo].old = cap[slot_];                                           \
       st->nundo++;                                                                    \
@@ -840,10 +1281,22 @@ static int rn_run(const ScrReNative *p, int *cap, const uint8_t *s, int len, int
         pc++;
         continue;
       case RN_SPLIT_NEXT:
+        /* The alternative at target is only reached by backtracking; when
+         * its first byte cannot match here, it would fail at once. */
+        if (op->alt_known && (pos >= len || !rn_bit(op->alt_lo, op->alt_hi, s[pos]))) {
+          pc++;
+          continue;
+        }
         RN_PUSH_FRAME(0, op->target, pos, 0);
         pc++;
         continue;
       case RN_SPLIT_GOTO:
+        /* The primary branch is target; when it cannot start here, the
+         * fallthrough is the only remaining choice. */
+        if (op->alt_known && (pos >= len || !rn_bit(op->alt_lo, op->alt_hi, s[pos]))) {
+          pc++;
+          continue;
+        }
         RN_PUSH_FRAME(0, pc + 1, pos, 0);
         pc = op->target;
         continue;
@@ -874,7 +1327,98 @@ static int rn_run(const ScrReNative *p, int *cap, const uint8_t *s, int len, int
         continue;
       }
       case RN_MATCH:
-        return 1;
+        rc = 1;
+        goto done;
+      case RN_LOOKAHEAD:
+      case RN_NEG_LOOKAHEAD: {
+        RnBody *body = rn_body_new();
+        if (body == NULL) { rc = -1; goto done; }
+        if (nbodies == bodies_cap) {
+          int ncap = bodies_cap == 0 ? 8 : bodies_cap * 2;
+          RnBody **grown = realloc(bodies, (size_t)ncap * sizeof *grown);
+          if (grown == NULL) { rn_body_free(body); rc = -1; goto done; }
+          bodies = grown;
+          bodies_cap = ncap;
+        }
+        body->outer = st;
+        body->outer_pc = op->b;
+        body->outer_pos = pos;
+        body->positive = op->op == RN_LOOKAHEAD;
+        bodies[nbodies++] = body;
+        st = &body->body;
+        pc = op->a;
+        continue;
+      }
+      case RN_LOOKAHEAD_MATCH:
+      case RN_NEG_LOOKAHEAD_MATCH: {
+        if (nbodies == 0) goto fail;
+        RnBody *body = bodies[nbodies - 1];
+        if (body->positive != (op->op == RN_LOOKAHEAD_MATCH)) goto fail;
+        nbodies--;
+        if (body->positive) {
+          bool carried = rn_undo_append(body->outer, body->body.undo, body->body.nundo);
+          RnStack *outer = body->outer;
+          int outer_pc = body->outer_pc, outer_pos = body->outer_pos;
+          rn_body_free(body);
+          if (!carried) { rc = -1; goto done; }
+          st = outer;
+          pc = outer_pc;
+          pos = outer_pos;
+          continue;
+        }
+        /* A negative body that matched fails the lookaround. */
+        rn_undo_all(cap, &body->body);
+        RnStack *outer = body->outer;
+        int outer_pos = body->outer_pos;
+        rn_body_free(body);
+        st = outer;
+        pos = outer_pos;
+        goto fail;
+      }
+      case RN_PREV:
+        if (pos <= 0) goto fail;
+        pos--;
+        pc++;
+        continue;
+      case RN_BACKREF:
+      case RN_BACKREF_I:
+      case RN_BACKREF_BACK:
+      case RN_BACKREF_BACK_I: {
+        bool back = op->op == RN_BACKREF_BACK || op->op == RN_BACKREF_BACK_I;
+        bool ignore = op->op == RN_BACKREF_I || op->op == RN_BACKREF_BACK_I;
+        int n = op->a;
+        for (int gi = 0; gi < n; gi++) {
+          int g = op->str[gi];
+          if (g >= p->ncap) goto fail;
+          int gs = cap[2 * g], ge = cap[2 * g + 1];
+          /* The first capture with both ends set is the reference; unset
+           * and empty ones are skipped, and a list with none matches
+           * empty. */
+          if (gs < 0 || ge < 0) continue;
+          if (!back) {
+            for (int k = gs; k < ge; k++) {
+              if (pos >= len) goto fail;
+              int a = s[k], b = s[pos];
+              if (ignore && a >= 'A' && a <= 'Z') a += 'a' - 'A';
+              if (ignore && b >= 'A' && b <= 'Z') b += 'a' - 'A';
+              if (a != b) goto fail;
+              pos++;
+            }
+          } else {
+            for (int k = ge - 1; k >= gs; k--) {
+              if (pos <= 0) goto fail;
+              pos--;
+              int a = s[k], b = s[pos];
+              if (ignore && a >= 'A' && a <= 'Z') a += 'a' - 'A';
+              if (ignore && b >= 'A' && b <= 'Z') b += 'a' - 'A';
+              if (a != b) goto fail;
+            }
+          }
+          break;
+        }
+        pc++;
+        continue;
+      }
       case RN_SETPOS:
         RN_SET_CAP(op->a, pos);
         pc++;
@@ -918,7 +1462,23 @@ static int rn_run(const ScrReNative *p, int *cap, const uint8_t *s, int len, int
     }
   fail:
     for (;;) {
-      if (st->nframes == 0) return 0;
+      if (st->nframes == 0) {
+        if (nbodies == 0) {
+          rc = 0;
+          goto done;
+        }
+        RnBody *body = bodies[--nbodies];
+        rn_undo_all(cap, &body->body);
+        RnStack *outer = body->outer;
+        int outer_pc = body->outer_pc, outer_pos = body->outer_pos;
+        bool positive = body->positive;
+        rn_body_free(body);
+        st = outer;
+        pos = outer_pos;
+        if (positive) goto fail; /* the body failed: the lookaround fails */
+        pc = outer_pc;           /* the negative body found no match */
+        break;
+      }
       RnFrame *f = &st->frames[st->nframes - 1];
       while (st->nundo > f->undo) {
         st->nundo--;
@@ -951,6 +1511,10 @@ static int rn_run(const ScrReNative *p, int *cap, const uint8_t *s, int len, int
       st->nframes--;
     }
   }
+done:
+  while (nbodies > 0) rn_body_free(bodies[--nbodies]);
+  free(bodies);
+  return rc;
 #undef RN_PUSH_FRAME
 #undef RN_SET_CAP
 }
@@ -959,15 +1523,53 @@ static int rn_run(const ScrReNative *p, int *cap, const uint8_t *s, int len, int
  * one-byte subject. Same contract as lre_exec: returns 1 on a match with
  * capture[0 .. 2*ncap) set to pointers into `s` (NULL when unset), 0 when
  * nothing matches, < 0 on allocation failure. */
+static inline bool rn_bit(uint64_t lo, uint64_t hi, unsigned c) {
+  return c < 64 ? (lo >> c) & 1 : (hi >> (c - 64)) & 1;
+}
+
+/* The first position >= at holding a byte of a small start set. */
+static int rn_scan_set(const ScrReNative *p, const uint8_t *s, int at, int len) {
+#if defined(__SSE2__)
+  const int n = p->first_count;
+  while (at + 16 <= len) {
+    __m128i v = _mm_loadu_si128((const __m128i *)(const void *)(s + at));
+    __m128i hit = _mm_setzero_si128();
+    for (int k = 0; k < n; k++)
+      hit = _mm_or_si128(hit, _mm_cmpeq_epi8(v, _mm_set1_epi8((char)p->first_list[k])));
+    unsigned mask = (unsigned)_mm_movemask_epi8(hit);
+    if (mask != 0) return at + __builtin_ctz(mask);
+    at += 16;
+  }
+#endif
+  for (; at < len; at++)
+    if (p->first[s[at]]) return at;
+  return -1;
+}
+
+/* Horspool over a literal run every match starts with. */
+static int rn_bmh(const ScrReNative *p, const uint8_t *s, int at, int len) {
+  int m = p->lit_len;
+  int last = len - m;
+  while (at <= last) {
+    uint8_t c = s[at + m - 1];
+    if (c == p->lit_prefix[m - 1] && memcmp(s + at, p->lit_prefix, (size_t)m) == 0) return at;
+    at += p->bmh_shift[c];
+  }
+  return -1;
+}
+
 /* The next position >= at where an unanchored match can begin, or -1. */
 static int rn_next(const ScrReNative *p, const uint8_t *s, int at, int len) {
   if (p->first_any) return at <= len ? at : -1;
   if (at == 0 && p->first_bol) return 0;
   if (at >= len) return -1;
+  if (p->lit_len >= 4) return rn_bmh(p, s, at, len);
   if (p->first_byte >= 0) {
     const uint8_t *hit = memchr(s + at, p->first_byte, (size_t)(len - at));
     return hit ? (int)(hit - s) : -1;
   }
+  if (p->first_count > 0 && p->first_count <= (int)sizeof p->first_list)
+    return rn_scan_set(p, s, at, len);
   for (; at < len; at++) {
     if (p->first[s[at]]) return at;
   }
@@ -977,28 +1579,41 @@ static int rn_next(const ScrReNative *p, const uint8_t *s, int at, int len) {
 static int scr_re_native_exec(const ScrReNative *p, uint8_t **capture, const uint8_t *s,
                               int start, int len) {
   int cap_buf[64];
-  int *cap = p->nslots <= 64 ? cap_buf : malloc((size_t)p->nslots * sizeof *cap);
-  if (!cap) return -1;
+  int *cap = cap_buf;
+  RnArena *cap_arena = NULL;
+  if (p->nslots > 64) {
+    cap = rn_scratch_take(&rn_cap_arena, (size_t)p->nslots * sizeof *cap, RN_CAP_SCRATCH_MAX);
+    if (cap != NULL) cap_arena = &rn_cap_arena;
+    else if ((cap = malloc((size_t)p->nslots * sizeof *cap)) == NULL) return -1;
+  }
   RnStack st;
-  st.frames = st.frames_buf;
-  st.frames_cap = (int)(sizeof st.frames_buf / sizeof st.frames_buf[0]);
-  st.undo = st.undo_buf;
-  st.undo_cap = (int)(sizeof st.undo_buf / sizeof st.undo_buf[0]);
+  st.frames = rn_scratch_take(&rn_frames_arena, sizeof st.frames_buf, RN_FRAMES_SCRATCH_MAX);
+  st.frames_arena = st.frames != NULL ? &rn_frames_arena : NULL;
+  if (st.frames == NULL) st.frames = st.frames_buf;
+  st.frames_cap = (int)((st.frames_arena ? rn_frames_arena.cap : sizeof st.frames_buf) /
+                        sizeof(RnFrame));
+  st.undo = rn_scratch_take(&rn_undo_arena, sizeof st.undo_buf, RN_UNDO_SCRATCH_MAX);
+  st.undo_arena = st.undo != NULL ? &rn_undo_arena : NULL;
+  if (st.undo == NULL) st.undo = st.undo_buf;
+  st.undo_cap = (int)((st.undo_arena ? rn_undo_arena.cap : sizeof st.undo_buf) / sizeof(RnUndo));
+  st.record_all = false;
   int rc = 0;
   for (int at = start; at <= len; at++) {
     if (!p->sticky && (at = rn_next(p, s, at, len)) < 0) break;
     cap[0] = cap[1] = -1; /* nslots >= 2: the whole-match pair */
     for (int i = 2; i < p->nslots; i++) cap[i] = -1;
-    rc = rn_run(p, cap, s, len, at, &st);
+    rc = rn_run(p, cap, s, len, at, 0, &st);
     if (rc != 0 || p->sticky) break;
   }
   if (rc == 1) {
     for (int i = 0; i < 2 * p->ncap; i++)
       capture[i] = cap[i] < 0 ? NULL : (uint8_t *)(s + cap[i]);
   }
-  if (st.frames != st.frames_buf) free(st.frames);
-  if (st.undo != st.undo_buf) free(st.undo);
-  if (cap != cap_buf) free(cap);
+  rn_stack_dispose(&st);
+  if (st.frames_arena != NULL) rn_scratch_give(st.frames_arena);
+  if (st.undo_arena != NULL) rn_scratch_give(st.undo_arena);
+  if (cap != cap_buf && cap_arena == NULL) free(cap);
+  if (cap_arena != NULL) rn_scratch_give(cap_arena);
   return rc;
 }
 

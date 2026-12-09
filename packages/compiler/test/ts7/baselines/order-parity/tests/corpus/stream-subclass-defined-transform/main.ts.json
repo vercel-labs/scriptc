@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/stream-subclass-defined-transform/main.ts"
+ ],
+ "diags": []
+}

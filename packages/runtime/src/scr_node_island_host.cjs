@@ -679,6 +679,30 @@ const islandHelpers = {
     else if (mode === 4) process.prependOnceListener(event, listener);
     else process.removeListener(event, listener);
   },
+  // process.listeners/listenerCount/removeAllListeners after the hand-off:
+  // Node's process object is the one registry, so the native introspection
+  // entry points ask it rather than the emptied runtime lists
+  // (scr_node_island_events.c). `event` is undefined for removeAllListeners().
+  processListeners(event) {
+    return process.listeners(event);
+  },
+  processListenerCount(event) {
+    return process.listenerCount(event);
+  },
+  processRemoveAllListeners(event) {
+    if (event === undefined) {
+      process.removeAllListeners();
+      // The bridge's own tracking hooks are not the program's listeners:
+      // removing them would stop island signal/exit registrations added
+      // later from reaching the runtime registries.
+      process.on("newListener", onNewListener);
+      process.on("removeListener", onRemoveListener);
+    } else {
+      process.removeAllListeners(event);
+      if (event === "newListener") process.on("newListener", onNewListener);
+      else if (event === "removeListener") process.on("removeListener", onRemoveListener);
+    }
+  },
   // An error native code let escape, as Node handles one of its own: the
   // monitors, then the capture callback or the listeners. false: nobody
   // handled it and the runtime reports it; a throw is the listener's own
@@ -993,13 +1017,15 @@ for (const [event, name] of [
   }
 }
 
-process.on("newListener", (event, listener) => {
+function onNewListener(event, listener) {
   const kind = eventKind(event);
   if (kind === 0) return;
   const id = nextListener++;
   islandListeners.push({ event, listener, id, raw: undefined });
   nativeHost.listen(kind, event, id, 1, 0);
-});
+}
+
+process.on("newListener", onNewListener);
 
 function forget(i, kind) {
   const entry = islandListeners[i];
@@ -1007,7 +1033,7 @@ function forget(i, kind) {
   nativeHost.listen(kind, entry.event, entry.id, 0, 0);
 }
 
-process.on("removeListener", (event, listener) => {
+function onRemoveListener(event, listener) {
   const kind = eventKind(event);
   if (kind === 0) return;
   // Node reports the removed registration as the raw listener it installed (a
@@ -1030,7 +1056,9 @@ process.on("removeListener", (event, listener) => {
   // Duplicate registrations of one function share a raw listener; Node
   // removes the most recent, which is the last matching entry.
   if (same >= 0) forget(same, kind);
-});
+}
+
+process.on("removeListener", onRemoveListener);
 
 // The raw listener is the function handed to the emitter (a once wrapper
 // for process.once, which registers through process.on): tag each entry

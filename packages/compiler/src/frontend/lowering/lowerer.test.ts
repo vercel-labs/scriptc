@@ -693,3 +693,27 @@ test("reuses completed width plans within one conversion query", () => {
   };
   expect(lowerer.widthLiftPlan(levels[layers]!, union)).toBeNull();
 });
+
+test("an overflow plan made under an in-progress assumption does not survive its failure", () => {
+  const lowerer = context();
+  // A source whose index value cannot enter the destination's: the completed
+  // plan is null, but while the pair is marked in progress the overflow
+  // planner answers optimistically. A plan made from that answer must not be
+  // reused by a sibling query after the assumption fails.
+  const source = record(lowerer.shapes.intern([], false, STRING));
+  const dest = record(lowerer.shapes.intern([], false, F64));
+  lowerer.coercions.widthPlanDepth = 1; // an outer conversion query is open
+  try {
+    const key = `ovfp:${source.shapeId}:${dest.shapeId}`;
+    lowerer.coercions.planning.add(key);
+    try {
+      expect(lowerer.widthLiftPlan(source, dest)).toEqual({ how: "ovf" });
+    } finally {
+      lowerer.coercions.planning.delete(key);
+    }
+    expect(lowerer.widthLiftPlan(source, dest)).toBeNull();
+  } finally {
+    lowerer.coercions.widthPlanDepth = 0;
+    lowerer.coercions.widthPlans.clear();
+  }
+});

@@ -36,7 +36,9 @@ test(
         declarations.push(`export declare function f${i}(o: { a: number }): void;`);
         implementation.push(`function f${i}(o) {}`);
       }
-      implementation.push(`export { ${Array.from({ length: count }, (_, i) => `f${i}`).join(", ")} };`);
+      implementation.push(
+        `export { ${Array.from({ length: count }, (_, i) => `f${i}`).join(", ")} };`,
+      );
       writeFileSync(join(dir, "impl.d.ts"), declarations.join("\n") + "\n");
       writeFileSync(join(dir, "impl.js"), implementation.join("\n") + "\n");
       const calls: string[] = [];

@@ -253,6 +253,79 @@ static void ws_parts_free(WsParts *list) {
   list->len = list->cap = 0;
 }
 
+/* The capture names a component has added so far: an open-addressed hash set
+ * over the parts' names. A component is validated before the regex engine
+ * rejects it for its capture count, so a pattern with many groups reaches this
+ * check; a scan over every earlier part would make that validation quadratic
+ * in the number of parts. The slots borrow the names the parts own. */
+typedef struct {
+  const ScrStr **slots; /* a NULL slot is free */
+  size_t len;
+  size_t cap; /* a power of two, kept at most half full */
+} WsNameSet;
+
+/* What a set costs: each occupied slot a lookup compares and each slot a grow
+ * reinserts. A white-box test (-DSCR_URLPATTERN_TEST_HOOKS) compares the work
+ * at two set sizes; other builds compile the counters out. */
+#ifdef SCR_URLPATTERN_TEST_HOOKS
+static unsigned long long ws_name_set_probes;
+static unsigned long long ws_name_set_moves;
+#define WS_NAME_SET_PROBE() (ws_name_set_probes++)
+#define WS_NAME_SET_MOVE() (ws_name_set_moves++)
+#else
+#define WS_NAME_SET_PROBE() ((void)0)
+#define WS_NAME_SET_MOVE() ((void)0)
+#endif
+
+static uint64_t ws_name_hash(const ScrStr *name) {
+  uint64_t hash = UINT64_C(0xcbf29ce484222325); /* FNV-1a */
+  for (size_t i = 0; i < name->len; i++)
+    hash = (hash ^ (uint64_t)(unsigned char)name->data[i]) * UINT64_C(0x100000001b3);
+  return hash;
+}
+
+static void ws_name_set_free(WsNameSet *set) {
+  free(set->slots);
+  memset(set, 0, sizeof *set);
+}
+
+static void ws_name_set_place(const ScrStr **slots, size_t cap, const ScrStr *name) {
+  size_t at = (size_t)(ws_name_hash(name) & (uint64_t)(cap - 1));
+  while (slots[at] != NULL) {
+    WS_NAME_SET_PROBE();
+    at = (at + 1) & (cap - 1);
+  }
+  slots[at] = name;
+}
+
+/* Record `name`; false when an equal name was recorded already. */
+static bool ws_name_set_add(WsNameSet *set, const ScrStr *name) {
+  if ((set->len + 1) * 2 > set->cap) {
+    size_t cap = set->cap != 0 ? set->cap * 2 : 16;
+    const ScrStr **slots = calloc(cap, sizeof *slots);
+    if (slots == NULL) scr_trap("scriptc: out of memory\n");
+    for (size_t i = 0; i < set->cap; i++)
+      if (set->slots[i] != NULL) {
+        WS_NAME_SET_MOVE();
+        ws_name_set_place(slots, cap, set->slots[i]);
+      }
+    free(set->slots);
+    set->slots = slots;
+    set->cap = cap;
+  }
+  size_t at = (size_t)(ws_name_hash(name) & (uint64_t)(set->cap - 1));
+  for (;; at = (at + 1) & (set->cap - 1)) {
+    const ScrStr *slot = set->slots[at];
+    if (slot == NULL) {
+      set->slots[at] = name;
+      set->len++;
+      return true;
+    }
+    WS_NAME_SET_PROBE();
+    if (slot->len == name->len && memcmp(slot->data, name->data, name->len) == 0) return false;
+  }
+}
+
 static ScrStr *ws_str_lower(ScrStr *s) {
   ScrStr *out = scr_str_new(s->data, s->len);
   for (size_t i = 0; i < out->len; i++)
@@ -267,6 +340,7 @@ typedef struct {
   const char *prefix_char; /* one byte, "" for none */
   ScrStr *pending;        /* owned buffered fixed text */
   WsParts parts;
+  WsNameSet names;        /* the parts' names, for the duplicate check */
   size_t next_numeric;
   bool canonicalize_case; /* protocol and hostname fold literal case */
 } WsParser;
@@ -288,6 +362,7 @@ static ScrStr *ws_parser_encode(WsParser *p, ScrStr *text) {
 static void ws_parser_free(WsParser *p) {
   scr_str_release(p->pending);
   ws_parts_free(&p->parts);
+  ws_name_set_free(&p->names);
 }
 
 static const WsToken *ws_try_consume(WsParser *p, int type) {
@@ -354,14 +429,6 @@ static const WsToken *ws_try_consume_modifier(WsParser *p) {
   return NULL;
 }
 
-static bool ws_has_name(const WsParts *parts, ScrStr *name) {
-  for (size_t i = 0; i < parts->len; i++)
-    if (parts->items[i].name->len == name->len &&
-        memcmp(parts->items[i].name->data, name->data, name->len) == 0)
-      return true;
-  return false;
-}
-
 /* Add one part per the standard's algorithm. false with a TypeError
  * pending (a duplicate group name). */
 static bool ws_add_part(WsParser *p, ScrStr *prefix /* owned */, const WsToken *name,
@@ -419,7 +486,7 @@ static bool ws_add_part(WsParser *p, ScrStr *prefix /* owned */, const WsToken *
     int n = snprintf(digits, sizeof digits, "%zu", p->next_numeric++);
     name_value = scr_str_new(digits, (size_t)n);
   }
-  if (ws_has_name(&p->parts, name_value)) {
+  if (!ws_name_set_add(&p->names, name_value)) {
     scr_str_release(name_value);
     if (regexp_value != NULL) scr_str_release(regexp_value);
     scr_str_release(prefix);

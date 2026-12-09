@@ -394,12 +394,14 @@ static void scr_host_operation_state_check(void) {
 
 /* Allocates the handle and pending promise without dispatching. The Wasm
  * host starts the operation from its own import, so it calls this directly;
- * the native path follows it with the registered dispatch. Answers a
- * rejected promise (+1) when this instance's budget is full. */
+ * the native path follows it with the registered dispatch. The promise is
+ * allocated before the registry lock: an OOM reaches the panic sink with no
+ * lock held. Answers a rejected promise (+1) when the budget is full. */
 ScrPromise *scr_host_operation_begin(int32_t slot, uint64_t *out_handle) {
   scr_host_operation_state_check();
   if (slot < 0 || slot >= SCR_HL_MAX_OPS) scr_trap("scriptc: host operation slot out of range\n");
   if (out_handle != NULL) *out_handle = 0;
+  ScrPromise *candidate = scr_promise_new();
   uintptr_t me = scr_host_loop_thread_token();
   uint64_t handle = 0;
   ScrPromise *promise = NULL;
@@ -420,7 +422,7 @@ ScrPromise *scr_host_operation_begin(int32_t slot, uint64_t *out_handle) {
       op->generation = gen;
       op->handle = ((uint64_t)gen << 32) | (uint64_t)i;
       op->owner = me;
-      op->promise = scr_promise_new();
+      op->promise = candidate;
       atomic_store_explicit(&op->state, SCR_HL_OP_PENDING, memory_order_release);
       (void)scr_hl_owner_locked(me, true);
       handle = op->handle;
@@ -430,9 +432,7 @@ ScrPromise *scr_host_operation_begin(int32_t slot, uint64_t *out_handle) {
   }
   scr_hl_lock_leave();
   if (promise == NULL) {
-    /* Capacity is a per-operation failure, never a trap: another tenant
-     * holding slots must not poison this instance. Answer a rejected
-     * promise the script can catch. */
+    scr_promise_release(candidate);
     static const char text[] = "host operation table exhausted";
     ScrPromise *failed = scr_promise_new();
     scr_throw_error_msg(SCR_ERR_ERROR, text, sizeof text - 1);
@@ -458,17 +458,12 @@ ScrPromise *scr_host_operation(int32_t slot, const char *name, ScrBytes *payload
   void (*fn)(void) = scr_hl_op_fn[slot];
   void *ctx = scr_hl_op_ctx[slot];
   if (fn == NULL) {
-    /* Unregistered dispatch is a host-contract fault (SC4025's shape); the
-     * profile's registration function records the name. */
     scr_trap_fmt("scriptc: host operation '%s' has no registered dispatch\n",
                  name != NULL ? name : "<unnamed>");
   }
   uint64_t handle = 0;
   ScrPromise *promise = scr_host_operation_begin(slot, &handle);
   if (handle == 0) return promise; /* budget exhausted: catchable rejection */
-  /* The dispatch is a host callback: bracket it with the library's
-   * callback depth so a handler cannot re-enter an ordinary export and
-   * mutate or shut down the instance before this promise is returned. */
   scr_library_callback_begin();
   ((void (*)(void *, uint64_t, const uint8_t *, size_t))fn)(
       ctx, handle, payload != NULL ? payload->data : NULL,

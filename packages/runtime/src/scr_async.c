@@ -503,7 +503,20 @@ static void scr_promise_gcfree(void *o) {
   scr_cyc_free_inline(p);
 }
 
+#ifdef SCR_RC_AUDIT
+/* Runtime-test hook: make the next promise allocation take the OOM trap,
+ * so tests can check that callers' locks are not held across the sink. */
+static _Atomic int scr_test_promise_alloc_fail = 0;
+void scr_test_fail_next_promise_alloc(void) {
+  atomic_store_explicit(&scr_test_promise_alloc_fail, 1, memory_order_release);
+}
+#endif
+
 ScrPromise *scr_promise_new(void) {
+#ifdef SCR_RC_AUDIT
+  if (atomic_exchange_explicit(&scr_test_promise_alloc_fail, 0, memory_order_acq_rel))
+    scr_trap("scriptc: out of memory\n");
+#endif
   static ScrCycType cyc_type = { &scr_promise_trace, &scr_promise_gcfree, SCR_CYC_KIND_PROMISE };
   ScrPromise *p = scr_cyc_alloc_inline(sizeof *p, &cyc_type); /* constant size: zeroing inlines */
   p->rc = 1;

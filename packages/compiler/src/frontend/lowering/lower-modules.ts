@@ -5696,6 +5696,28 @@ function rememberEvaluationError(
   });
 }
 
+/** Every module's undefined-armed and checked-dynamic `var` storage,
+ * initialized from %main before any body evaluates (see buildMain). */
+function moduleVarEntryInits(lowerer: Lowerer, loc: SrcLoc): IrStmt[] {
+  const out: IrStmt[] = [];
+  for (const globals of lowerer.varGlobalEntryInits.values()) {
+    for (const g of globals) {
+      if (g.type.kind !== "union" && g.type.kind !== "dyn") continue;
+      const value =
+        g.type.kind === "dyn" ? dynUndefinedExpr(loc) : lowerer.unassignedSlotInit(g.type, loc);
+      if (value === null) continue;
+      out.push({
+        kind: "assign",
+        localId: g.id,
+        value,
+        ...(g.initFlag !== undefined ? { initializes: true as const } : {}),
+        loc,
+      });
+    }
+  }
+  return out;
+}
+
 /** %main is just the entry's %init call: Node's whole module evaluation
  * order lives in the init functions themselves — each file's hoisted
  * import header runs its dependencies first (depth-first postorder by
@@ -5710,6 +5732,15 @@ export function buildMain(lowerer: Lowerer): IrFunction {
     ...handleEventReaderPrelude(lowerer, loc),
     ...dateClassOperationPrelude(lowerer, loc),
   ];
+  // A hoisted function can run before its OWN module was ever entered —
+  // another member of the cycle calls it while that sibling's module is
+  // still uninstantiated relative to our per-module entry assigns. Node
+  // instantiates every module of the graph (module `var` = undefined)
+  // before ANY body evaluates, so with an exact cycle in the program the
+  // whole graph's var slots are filled here, before the entry's %init runs.
+  // Acyclic programs emit nothing here.
+  if (lowerer.program.analysis.exactCycleMembers.size > 0)
+    body.push(...moduleVarEntryInits(lowerer, loc));
   const roots = [lowerer.entry, ...lowerer.forkTargets, ...lowerer.workerTargets];
   const isAsync = roots.some((root) => lowerer.asyncInitFiles.has(root));
   const callRoot = (root: ts.SourceFile): IrStmt[] => {

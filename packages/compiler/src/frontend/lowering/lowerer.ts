@@ -6702,6 +6702,11 @@ export class Lowerer {
    * storage and are only ever called (cycle-initialization.ts). */
   readonly calledBindingInitFlags: CycleInitFlag[] = [];
   readonly cycleInitDeclarations = new Map<ts.Statement, CycleInitFlag[]>();
+  /** Functions whose body returns a module `var` a cycle program widened
+   * to hold undefined: their result can be undefined before that var's
+   * declaration runs, so the return type admits it too
+   * (cycle-initialization.ts, declaredReturnType). */
+  readonly cycleVarReturnWidening = new Set<ts.SignatureDeclaration>();
   /** `<IR class name>\0<symbol global id>` pairs whose class statement
    * carries the initialization check for a cyclic symbol-keyed member
    * (cycle-initialization.ts): the layout reads the module global that

@@ -98,6 +98,27 @@ export function markCycleEarlyBindings(lowerer: Lowerer): void {
     if (lowerer.remainder) return;
     lowerer.pushDiag(unsupportedDiag("SC1016", locOf(node), `circular imports (${reason})`));
   };
+  // ECMAScript instantiates every module of the graph before any body
+  // evaluates: a module `var` already holds undefined while the module it
+  // belongs to has not been entered. A cycle lets a hoisted function run
+  // before its own module's body does, and that function can read a var of
+  // a module outside the cycle too (the exact rule below only names the
+  // cycle's own bindings). When an exact cycle exists, widen every module
+  // var slot so it can hold undefined; buildMain fills them all before the
+  // entry %init runs, and each declaration site narrows/stores normally.
+  // Acyclic programs keep their slots exactly as inferred.
+  const widenedVarIds = new Set<string>();
+  if (lowerer.program.analysis.exactCycleMembers.size > 0) {
+    for (const globals of lowerer.varGlobalEntryInits.values()) {
+      for (const global of globals) {
+        const widened = lowerer.withUndefinedArmOf(global.type) ?? DYN;
+        if (!typeEquals(widened, global.type)) {
+          global.type = widened;
+          widenedVarIds.add(global.id);
+        }
+      }
+    }
+  }
   for (const binding of early) {
     const where = `'${binding.name.text}' declared in ${binding.module.fileName} can be accessed before its declaration runs`;
     if (binding.kind === "var") {
@@ -114,7 +135,10 @@ export function markCycleEarlyBindings(lowerer: Lowerer): void {
         continue;
       }
       const widened = lowerer.withUndefinedArmOf(global.type) ?? DYN;
-      if (!typeEquals(widened, global.type)) global.type = widened;
+      if (!typeEquals(widened, global.type)) {
+        global.type = widened;
+        widenedVarIds.add(global.id);
+      }
       continue;
     }
     if (binding.kind === "class") {
@@ -167,6 +191,7 @@ export function markCycleEarlyBindings(lowerer: Lowerer): void {
     // at the expression's own position, exactly where Node throws.
     registerInitFlag(lowerer, binding, global, true);
   }
+  if (widenedVarIds.size > 0) markCycleVarReturns(lowerer, widenedVarIds);
   // A class layout that evaluates a symbol-keyed member reads the module
   // global holding the symbol when the class statement runs. A cyclic global
   // gets its initialization check at that statement (withClassInitFlag),
@@ -553,6 +578,62 @@ function coveredReference(flag: CycleInitFlag, loc: SrcLoc): ClassReference | un
 /** Whether `loc` is the IR of a source reference to the flagged class. */
 function coversReference(flag: CycleInitFlag, loc: SrcLoc): boolean {
   return coveredReference(flag, loc) !== undefined;
+}
+
+/** Marks every function whose own body returns a read of a widened module
+ * `var` directly. Before that var's declaration runs the slot holds Node's
+ * undefined, so the function's result type admits it too (declaredReturnType
+ * consults this set); a return that consumes the read (a template, String(x))
+ * keeps the type of what it builds. */
+function markCycleVarReturns(lowerer: Lowerer, widenedIds: ReadonlySet<string>): void {
+  const readsWidenedVar = (expr: ts.Expression): boolean => {
+    const tested = withoutParenthesesTypeWrappers(expr);
+    if (!ts.isIdentifier(tested)) return false;
+    const symbol = lowerer.resolveValueSymbol(tested);
+    const global = symbol === null ? undefined : lowerer.globalsBySymbol.get(symbol);
+    return global !== undefined && widenedIds.has(global.id);
+  };
+  for (const sf of lowerer.program.getSourceFiles()) {
+    if (sf.isDeclarationFile) continue;
+    ts.walkPreorder(sf, (node) => {
+      if (!ts.isFunctionLike(node) || node.body === undefined) return undefined;
+      let returnsVar = false;
+      if (!ts.isBlock(node.body)) {
+        // An expression-bodied arrow returns that expression.
+        returnsVar = readsWidenedVar(node.body as ts.Expression);
+      } else {
+        ts.walkPreorder(node.body, (inner) => {
+          if (inner !== node.body && ts.isFunctionLike(inner)) return "skip";
+          if (
+            ts.isReturnStatement(inner) &&
+            inner.expression !== undefined &&
+            readsWidenedVar(inner.expression)
+          )
+            returnsVar = true;
+          return undefined;
+        });
+      }
+      // A constructor's result is its object, not the returned value.
+      if (returnsVar && !ts.isConstructorDeclaration(node)) {
+        lowerer.cycleVarReturnWidening.add(node);
+        // The signature was collected before the widening settled (the
+        // collection pass runs before this one), so widen the cached
+        // call-site result too; the function's own lowering reads it.
+        const name = (node as ts.FunctionLikeDeclaration).name;
+        const symbol = name === undefined ? undefined : lowerer.checker.getSymbolAtLocation(name);
+        const signature = symbol === undefined ? undefined : lowerer.fnSigsBySymbol.get(symbol);
+        if (signature !== undefined)
+          signature.returnType =
+            signature.returnType.kind === "promise"
+              ? {
+                  ...signature.returnType,
+                  inner: lowerer.runtimeOptionalType(signature.returnType.inner),
+                }
+              : lowerer.runtimeOptionalType(signature.returnType);
+      }
+      return undefined;
+    });
+  }
 }
 
 /** The storage READ of a flagged cycle binding that `expr` names, or null.

@@ -2195,6 +2195,14 @@ export function lowerObjectLiteral(
     };
   };
   for (const prop of expr.properties.nodes) {
+    // A folded computed key that names a cycle binding registers its read
+    // before any member kind handles the property: accessors (get/set)
+    // evaluate their key too, and Node runs that read at the key's own
+    // position whether or not a data field follows.
+    if (prop.name && ts.isComputedPropertyName(prop.name)) {
+      const read = cycleBindingStorageRead(lowerer, prop.name.expression, locOf(prop.name));
+      if (read !== null) cycleKeyReads.set(prop, read);
+    }
     // A later contributor can mutate an earlier source or overwrite a
     // value with effects. Snapshot pending fields at their source position,
     // before evaluating the next contributor, even if they are overwritten.
@@ -2884,10 +2892,6 @@ export function lowerObjectLiteral(
       if (!typeEquals(closure.type, slotT)) lowerer.badType(prop, lowerer.typeOf(prop));
       fields.push({ name: slotName, value: withCycleKeyRead(prop, closure) });
       continue;
-    }
-    if (prop.name && ts.isComputedPropertyName(prop.name)) {
-      const read = cycleBindingStorageRead(lowerer, prop.name.expression, locOf(prop.name));
-      if (read !== null) cycleKeyReads.set(prop, read);
     }
     const name = propNameText(lowerer, prop.name!); // key-form-checked above
     let fieldType = fieldTypes.get(name);

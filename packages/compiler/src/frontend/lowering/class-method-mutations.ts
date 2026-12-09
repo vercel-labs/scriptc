@@ -4,6 +4,7 @@ import { withoutParenthesesAssertionsNonNull } from "../outer-expressions.js";
 import { literalValues } from "../literal-values.js";
 import { isJsSourceFile } from "../program.js";
 import { mockMethodTarget } from "./mock-callsites.js";
+import { methodNameAncestry } from "./method-name-ancestry.js";
 import type { Lowerer } from "./lowerer.js";
 
 /** Members every function value has (Function.prototype and
@@ -76,6 +77,9 @@ export function collectClassMethodMutations(
    * calls the census found (null: a reference to the function that is not
    * a call, or a call without a target). */
   const allClasses: (ts.ClassDeclaration | ts.ClassExpression)[] = [];
+  /** Classes declared in unchecked JavaScript files, whose methods the
+   * native-call proof skips but whose instances a write can still shadow. */
+  const untypedClasses: (ts.ClassDeclaration | ts.ClassExpression)[] = [];
   const prototypeTargets: (ts.Expression | null)[] = [];
   const symbolMethods = new Set<string>();
   let unknownKey: ts.Node | undefined;
@@ -398,9 +402,27 @@ export function collectClassMethodMutations(
     )
       markTarget(target.left, site);
   };
-  for (const file of files)
+  for (const file of files) {
+    const untypedFile = isJsSourceFile(file) && !lowerer.checkedJsFile(file);
     ts.walkPreorder(file, (node) => {
-      if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) allClasses.push(node);
+      if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
+        allClasses.push(node);
+        if (untypedFile) untypedClasses.push(node);
+      }
+      // A method of an unchecked JavaScript class is a method Node can call
+      // and a write can replace, so its name joins the census even though the
+      // native-call proof does not cover the file.
+      if (
+        untypedFile &&
+        (ts.isMethodDeclaration(node) ||
+          ts.isGetAccessorDeclaration(node) ||
+          ts.isSetAccessorDeclaration(node)) &&
+        (ts.isClassDeclaration(node.parent) || ts.isClassExpression(node.parent)) &&
+        (ts.isIdentifier(node.name) ||
+          ts.isStringLiteralLike(node.name) ||
+          ts.isNumericLiteral(node.name))
+      )
+        methods.add(node.name.text);
       if (
         (ts.isPropertyDeclaration(node) ||
           ts.isPropertyAssignment(node) ||
@@ -547,6 +569,7 @@ export function collectClassMethodMutations(
       )
         reflection.push(node);
     });
+  }
   // The census crosses deferred bodies. Batch only the binding and key
   // queries it actually needs instead of eagerly querying every identifier.
   lowerer.checker.prefetchClassCollection(
@@ -650,6 +673,56 @@ export function collectClassMethodMutations(
   // a generic class (an instantiation may fit where the declaration does not)
   // or an anonymous class with a base or its own such method.
   const ownerTypes = new Map<string, ts.Type[] | null>();
+  type ClassNode = ts.ClassDeclaration | ts.ClassExpression;
+  /** The class a class extends: the class declaration its heritage expression
+   * resolves to. */
+  const classOfBase = (cls: ClassNode): ClassNode | undefined => {
+    for (const clause of cls.heritageClauses?.nodes ?? []) {
+      if (clause.token !== ts.SyntaxKind.ExtendsKeyword) continue;
+      const type = clause.types.nodes[0];
+      if (type === undefined) return undefined;
+      let expression = type.expression;
+      if (expression === undefined) return undefined;
+      while (ts.isPropertyAccessExpression(expression)) expression = expression.expression;
+      const declaration = lowerer.checker.getSymbolAtLocation(expression)?.valueDeclaration;
+      if (
+        declaration !== undefined &&
+        (ts.isClassDeclaration(declaration) || ts.isClassExpression(declaration))
+      )
+        return declaration;
+    }
+    return undefined;
+  };
+  /** The method-like names the class declares itself. */
+  const declaredMethodNames = (cls: ClassNode): string[] => {
+    const names: string[] = [];
+    for (const member of cls.members.nodes) {
+      if (
+        !(
+          ts.isMethodDeclaration(member) ||
+          ts.isGetAccessorDeclaration(member) ||
+          ts.isSetAccessorDeclaration(member) ||
+          ts.isPropertyDeclaration(member)
+        )
+      )
+        continue;
+      if (ts.isIdentifier(member.name) || ts.isStringLiteralLike(member.name))
+        names.push(member.name.text);
+    }
+    return names;
+  };
+  /** The method names a class declares or inherits. The inherited names are
+   * not stored per class: a chain whose classes each declare one unique member
+   * would retain a full inherited set at every link, quadratic work and memory
+   * over a graph that is linear. The index keeps each class's own declarations
+   * and its superclass links, and a query descends from the classes declaring
+   * the name to the classes that inherit it. It is built on the first query,
+   * since only a write that can replace an unchecked class's method needs it. */
+  const untypedMethodAncestry = methodNameAncestry(
+    untypedClasses,
+    classOfBase,
+    declaredMethodNames,
+  );
   const methodOwners = (name: string): ts.Type[] | null => {
     const cached = ownerTypes.get(name);
     if (cached !== undefined) return cached;
@@ -675,6 +748,23 @@ export function collectClassMethodMutations(
         break;
       }
       owners.push(type);
+    }
+    // A class from an unchecked JavaScript file can have the method too — its
+    // own declaration, or one it inherits (a subclass that adds its own field
+    // and shadows the inherited method declares no method itself). A write onto
+    // one of its instances replaces the method Node calls, even though the
+    // native-call proof leaves those files alone.
+    if (owners !== null) {
+      const holders = untypedMethodAncestry.holdersOf(name);
+      for (const cls of untypedClasses) {
+        if (!holders.has(cls)) continue;
+        const symbol = cls.name ? lowerer.checker.getSymbolAtLocation(cls.name) : undefined;
+        if (!symbol || (cls.typeParameters !== undefined && cls.typeParameters.nodes.length > 0)) {
+          owners = null;
+          break;
+        }
+        owners.push(lowerer.checker.getDeclaredTypeOfSymbol(symbol));
+      }
     }
     ownerTypes.set(name, owners);
     return owners;

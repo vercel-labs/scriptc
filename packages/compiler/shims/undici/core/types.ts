@@ -2,8 +2,8 @@
 // own declarations (types/dispatcher.d.ts, connector.d.ts, ...) that the
 // shim implements; test/package-shims/undici-types.test.ts checks them
 // against the installed 5.x and 7.x declarations.
-import type { Socket } from "node:net";
 import type { Readable } from "node:stream";
+import type { Socket } from "node:net";
 import type { PeerCertificate } from "node:tls";
 import type { Dispatcher } from "./dispatcher.ts";
 
@@ -15,13 +15,15 @@ export type IncomingHttpHeaders = Record<string, string | string[] | undefined>;
 export type UndiciHeaders = Record<string, string | string[] | undefined> | string[] | null;
 
 /** The payloads the shim writes: strings and bytes with a known length,
- * and a Node Readable written as a stream (undici's own declarations take
- * `Readable` here). At run time any async iterable of bytes or strings is
- * streamed too; the request path checks the protocol on the untyped
- * value, so a JavaScript caller may pass one where the declarations ask
- * for a Readable. Blob and FormData bodies are outside the implemented
- * subset. */
-export type RequestBody = string | Buffer | Uint8Array | Readable | null;
+ * and async iterables (a Node Readable, an async generator) written as a
+ * stream. Blob and FormData bodies are outside the implemented subset. */
+export type RequestBody =
+  | string
+  | Buffer
+  | Uint8Array
+  | AsyncIterable<Uint8Array | string>
+  | Readable
+  | null;
 
 /** undici's Dispatcher.DispatchOptions. The method is any string, as it
  * is in 7.x's declarations (5.x's name nine). A dispatcher typed by a

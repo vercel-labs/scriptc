@@ -9,14 +9,15 @@
  *
  *   { schema: "scriptc-diagnostics", schemaVersion: 1, compilerVersion,
  *     command: "coverage" | "build", entry, success, phase, stats?,
- *     artifact?, groups: DiagnosticGroup[], diagnostics: LocatedDiagnostic[] }
+ *     artifact?, sidecar?, groups: DiagnosticGroup[],
+ *     diagnostics: LocatedDiagnostic[] }
  *
  * Additive changes (new optional fields, new categories or codes) keep the
  * version; renaming or removing a field, or changing a field's meaning,
  * bumps it. */
 import { readFileSync } from "node:fs";
 import { isTypePatchCode, type ScrDiagnostic } from "./diagnostic.js";
-import { isPerformanceCode } from "./dynamic-tier.js";
+import { entryDetail, isPerformanceCode } from "./dynamic-tier.js";
 import type { WasmModuleReport } from "../wasm/discover.js";
 
 export const DIAGNOSTICS_SCHEMA = "scriptc-diagnostics";
@@ -67,9 +68,35 @@ export interface LocatedDiagnostic extends SourcePosition {
   hint: string;
   /** The id of the root-cause group this site belongs to. */
   group: string;
+  /** SC6101/SC6107 only: every named function, so a tool can attribute the
+   *  hint by file instead of reading the (truncated) message list. */
+  dynamicTier?: { entries: LocatedTierEntry[]; packages: LocatedTierUsage[] };
   /** Deferred scope only: the statement is module top-level code, so it
    * runs when its module loads. */
   startup?: true;
+}
+
+/** One function the untyped-code hint (SC6101/SC6107) names, with both the
+ *  human `where` text and the resolved location. Every named function is
+ *  listed here, including the ones the message itself truncates. */
+export interface LocatedTierEntry {
+  /** Display name (`advance`, `Parser.next`). */
+  name: string;
+  /** The declaration as the human message prints it (`runtime/sheets.ts:140`). */
+  where: string;
+  file: string;
+  line: number;
+  column: number;
+  /** Why the function likely runs often (`in a loop`), or null. */
+  hot: string | null;
+  /** The untyped construct, as the human message prints it after the colon. */
+  detail: string;
+}
+
+/** Untyped code the hint found in an npm package, with its function count. */
+export interface LocatedTierUsage {
+  name: string;
+  functions: number;
 }
 
 export interface DiagnosticGroup {
@@ -238,8 +265,12 @@ export interface DiagnosticsEnvelope {
     functionsSkipped: number;
     percentStatic: number;
   };
-  /** build only: the produced artifact path. */
+  /** build only: the produced artifact path. For a library build this is
+   * the archive (or the Wasm reactor). */
   artifact?: string;
+  /** build only: the contract sidecar written beside a library archive,
+   * present exactly when the profile declares a `sidecar` section. */
+  sidecar?: string;
   /** coverage only, when there are any: the checked dynamic slots
    * (localized failure, SC6104). */
   dynamicSlots?: (SourcePosition & {
@@ -493,6 +524,28 @@ export function locateDiagnostic(
     message: diag.message,
     hint: hintOf(diag),
     group: groupId(diag, scope),
+    ...(diag.dynamicTier === undefined
+      ? {}
+      : {
+          dynamicTier: {
+            entries: diag.dynamicTier.entries.map((entry) => {
+              const at = locator.position(entry.loc.file, entry.loc.start);
+              return {
+                name: entry.name,
+                where: entry.where,
+                file: entry.loc.file,
+                line: at.line,
+                column: at.column,
+                hot: entry.hot,
+                detail: entryDetail(entry),
+              };
+            }),
+            packages: diag.dynamicTier.packages.map((pkg) => ({
+              name: pkg.name,
+              functions: pkg.functions,
+            })),
+          },
+        }),
     ...(scope === "deferred" && diag.startup === true ? { startup: true as const } : {}),
   };
 }
@@ -552,6 +605,7 @@ export function buildEnvelope(opts: {
   entry: string;
   ok: boolean;
   artifact?: string;
+  sidecar?: string;
   diagnostics: readonly ScrDiagnostic[];
   warnings?: readonly ScrDiagnostic[];
   sourceTexts?: ReadonlyMap<string, string>;
@@ -588,6 +642,7 @@ export function buildEnvelope(opts: {
           ? "native"
           : "compile",
     ...(opts.artifact === undefined ? {} : { artifact: opts.artifact }),
+    ...(opts.sidecar === undefined ? {} : { sidecar: opts.sidecar }),
     groups,
     diagnostics: located,
   };

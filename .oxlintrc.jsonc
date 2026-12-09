@@ -114,6 +114,10 @@
                   "keyedHelperName",
                   "contentDigest",
                   "lowerToIr",
+                  // The lowering driver selects the sharded build here
+                  // (lowering/sharded-build.ts); it is the same pipeline
+                  // entry the single-pass build calls.
+                  "lowerSharded",
                   // The member census (builtin-module-members.ts) imports
                   // only its generated table, never the lowering graph:
                   // program.ts links a builtin's named imports against it.
@@ -349,6 +353,7 @@
         "packages/compiler/src/frontend/npm-static-bundled-cjs.ts",
         "packages/compiler/src/library/semantic-source.ts",
         "packages/compiler/src/node-islands/effect-gate.ts",
+        "packages/compiler/src/node-islands/tla-graph.ts",
       ],
       "rules": {
         "typescript/no-import-type-side-effects": "error",

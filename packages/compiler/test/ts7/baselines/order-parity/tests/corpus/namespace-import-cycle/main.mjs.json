@@ -1,0 +1,8 @@
+{
+ "order": [
+  "<repo>/tests/corpus/namespace-import-cycle/b.mjs",
+  "<repo>/tests/corpus/namespace-import-cycle/a.mjs",
+  "<repo>/tests/corpus/namespace-import-cycle/main.mjs"
+ ],
+ "diags": []
+}

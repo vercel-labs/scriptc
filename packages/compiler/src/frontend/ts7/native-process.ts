@@ -1,3 +1,4 @@
+import { ensureExecutable } from "../../executable-mode.js";
 import { Ts7Wire, type Ts7WireIo } from "./rpc-wire.js";
 import { processHasExited } from "./process-exit.js";
 import { TS7_FILE_SYSTEM_CALLBACKS } from "./rpc-filesystem.js";
@@ -149,6 +150,10 @@ export function attachNativeTs7Process(
   collectTiming = false,
   librariesFromDisk = false,
 ): NativeTs7Process | null {
+  // The native server is started with posix_spawn, outside the Node host's
+  // spawn boundary that repairs a payload's mode; a package manager that
+  // installed the checker at 0644 would otherwise fail with EACCES.
+  ensureExecutable(executable);
   const handle = ts7NativeAttach(
     name,
     executable,
@@ -168,5 +173,7 @@ export function spawnNativeTs7Wire(
   collectTiming = false,
   librariesFromDisk = false,
 ): Ts7Wire {
+  // See attachNativeTs7Process: the native spawn path does not repair modes.
+  ensureExecutable(executable);
   return new Ts7Wire(new NativeTs7Process(executable, cwd, collectTiming, 0, librariesFromDisk));
 }

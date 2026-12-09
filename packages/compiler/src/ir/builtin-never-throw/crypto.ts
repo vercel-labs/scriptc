@@ -6,12 +6,9 @@ export const cryptoNeverThrow: readonly IrLibFn[] = [
   // extension: a certificate without one answers undefined and a malformed
   // extension is skipped, so no program-visible error is raised.
   "crypto.x509KeyUsage",
-  // scr_crypto_x509_dyn copies the record's DER into a dynamic handle whose
-  // property table starts empty: it parses no certificate and raises no
-  // program-visible error.
+  // The certificate's dynamic handle for a record's DER and the handle
+  // test: allocation and a tag comparison, no program code and no error.
   "crypto.x509Dyn",
-  // scr_crypto_x509_is_dyn compares the handle's kind and tag; it runs no
-  // program code and raises nothing.
   "crypto.x509IsDyn",
   // parsePKCS12's parts accessors read the handle the parse itself built:
   // an absent key or certificate answers null or empty bytes, and an index

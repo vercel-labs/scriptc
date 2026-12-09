@@ -291,7 +291,7 @@ static void scr_sa_pf_populate(char *lo, char *hi) {
  * SCR_SA_PREFAULT_HEAP=0 keeps glibc's defaults and no polling.
  *
  * Where THP is in madvise mode none of this runs. The heap policy below
- * moves the heap to huge pages at the same 32 MiB, so the owner takes one
+ * moves the heap to huge pages from 8 MiB, so the owner takes one
  * fault per 2 MiB and faulting ahead saves it little, while the helper's
  * populates cost more: ranges it reaches before the owner advises them (and
  * the partial huge pages at the ends of each extension) stay on small pages,
@@ -564,8 +564,10 @@ static void scr_sa_prefault_ahead(unsigned c, char *lo, char *hi) {
  * memory when the glibc.malloc.hugetlb tunable is set in the environment,
  * which a program cannot do for itself. So once the brk heap has grown
  * past SCR_SA_HEAP_HUGE_AFTER (small programs keep small pages and their
- * RSS), every large allocation advises the heap grown since the previous
- * one, and the aligned interior of a block mapped outside the heap.
+ * RSS; 8 MiB covers the 20-30 MiB heaps a compiler settles at, which a
+ * 32 MiB trigger left entirely on 4 KiB pages), every large allocation
+ * advises the heap grown since the previous one, and the aligned interior
+ * of a block mapped outside the heap.
  * glibc grows the heap by its top pad beyond each request; the default
  * (128 KiB) is smaller than a huge page, so every 2 MiB range would be
  * first touched while it still straddles the heap end, where it can only
@@ -576,7 +578,7 @@ static void scr_sa_prefault_ahead(unsigned c, char *lo, char *hi) {
 #include <malloc.h>
 #include <stdatomic.h>
 #include <unistd.h>
-#define SCR_SA_HEAP_HUGE_AFTER ((uintptr_t)32 << 20)
+#define SCR_SA_HEAP_HUGE_AFTER ((uintptr_t)8 << 20)
 #define SCR_SA_HEAP_TOP_PAD (32 << 20)
 #define SCR_SA_HEAP_MMAP_THRESHOLD (32 << 20) /* glibc's adaptive maximum */
 #define SCR_SA_HEAP_TRIM_THRESHOLD (64 << 20) /* twice that, as glibc keeps it */
@@ -984,6 +986,12 @@ static bool scr_sa_window_reserve(void) {
   scr_sa_window_lock_drop();
   return __atomic_load_n(&scr_sa_window, __ATOMIC_ACQUIRE) != NULL;
 }
+
+#ifdef SCR_SA_TEST
+/* The allocator checks start with the window reserved, the state a program
+ * reaches with its first allocation past the scratch budget. */
+void scr_sa_test_reserve_window(void) { (void)scr_sa_window_reserve(); }
+#endif
 
 /* Takes n contiguous chunks for `owner` (their chunk-table entry); NULL
  * when the window has no room left. */
@@ -2721,6 +2729,26 @@ static inline bool scr_sa_window_required(void) {
  * (group arenas): they take it from the window when the program requires it. */
 bool scr_sa_refs_required(void) { return scr_sa_window_required(); }
 
+#if SCR_SMALL_ALLOC
+/* Small blocks a program may take from the system allocator before the
+ * window is reserved (scr_sa_slow). A program whose allocations are only
+ * its startup objects (process.argv and the strings and arrays around it)
+ * then starts without the window's mapping, its chunk metadata and the
+ * core-pattern read. The blocks it made are system blocks: they free and
+ * realloc through the system allocator, as every block outside the window
+ * already does, and a program that stores references in 32-bit fields is
+ * served from the window from its first allocation. The first small
+ * allocation past the budget reserves the window as it always did. */
+#ifndef SCR_SA_SCRATCH_BYTES
+#define SCR_SA_SCRATCH_BYTES ((size_t)64 << 10)
+#endif
+static bool scr_sa_scratch_take(size_t n) {
+  static size_t used;
+  size_t before = __atomic_fetch_add(&used, n, __ATOMIC_RELAXED);
+  return before + n <= SCR_SA_SCRATCH_BYTES;
+}
+#endif
+
 /* The window has no room left (for a reference block, or for the region of
  * program-lifetime objects): ended as Node ends at its heap limit, with this
  * message and an abort. */
@@ -2733,7 +2761,16 @@ static _Noreturn void scr_sa_window_limit(void) {
 /* Runs once per class (to reserve the window and open a chunk) and then only for
  * blocks the fast path does not serve. */
 __attribute__((cold, noinline)) void *scr_sa_slow(size_t n, bool zero) {
-  if (n - 1 < SCR_SA_MAX && (scr_sa.span || (!scr_sa_refused && scr_sa_reserve()))) {
+  bool scratch = false;
+#if SCR_SMALL_ALLOC
+  /* See scr_sa_scratch_take. The window is process-wide and its reservation
+   * is what a program's startup set avoids: once it exists, every thread
+   * takes its arena as before. */
+  scratch = n - 1 < SCR_SA_MAX && !scr_sa.span && !scr_sa_refused &&
+            __atomic_load_n(&scr_sa_window, __ATOMIC_ACQUIRE) == NULL &&
+            !scr_sa_window_required() && scr_sa_scratch_take(n);
+#endif
+  if (!scratch && n - 1 < SCR_SA_MAX && (scr_sa.span || (!scr_sa_refused && scr_sa_reserve()))) {
     unsigned c = scr_sa_class(n);
 #ifdef SCR_WORKERS
     /* A claimed arena may be a parked one with free blocks and bump room,

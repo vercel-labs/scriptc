@@ -7052,6 +7052,19 @@ export class Lowerer {
       checkedTable("inlineRequireCycleCalls", () => this.inlineRequireCycleCalls.size),
       checkedTable("dynamicImportRejections", () => this.dynamicImportRejections.size),
       checkedTable("staticCallables", () => this.staticCallables.size),
+      // Proxy bindings, records and member values recognized during a
+      // unit's lowering change how later typed reads and spreads of those
+      // bindings lower: a unit that grows one lowers again rather than
+      // replaying a record, so the marks reach the units that read them.
+      checkedTable("proxyValueSymbols", () => this.proxyValueSymbols.size),
+      checkedTable("proxyRevocableSymbols", () => this.proxyRevocableSymbols.size),
+      checkedTable("proxySpreadSymbols", () => this.proxySpreadSymbols.size),
+      checkedTable("proxyPairMemberSymbols", () => this.proxyPairMemberSymbols.size),
+      checkedTable("proxyTaintedAssignmentSymbols", () => {
+        let symbols = 0;
+        for (const marked of this.proxyTaintedAssignmentSymbols.values()) symbols += marked.size;
+        return symbols;
+      }),
       checkedTable("genericFnsBySymbol", () => this.genericFnsBySymbol.size),
       checkedTable("objLitGenericFns", () => this.objLitGenericFns.size),
       checkedTable("bindingGenericFns", () => this.bindingGenericFns.size),

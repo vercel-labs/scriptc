@@ -164,10 +164,28 @@ test("scr_json builds one object per flavor, plus its object model twin", () => 
   const variants = variantsFor("scr_json.c");
   expect(variants.map((variant: { id: string }) => variant.id)).toEqual([
     "default",
+    "native-proxy",
     "fn-member-props",
+    "fn-member-props-native-proxy",
     "js-om",
+    "js-om-native-proxy",
     "js-om-fn-member-props",
+    "js-om-fn-member-props-native-proxy",
   ]);
+  // A program that constructs a Proxy selects the feature build, which
+  // compiles scr_dyn_proxy.c instead of the default scr_json.c.
+  expect(selected("scr_json.c", { workers: false, nativeProxy: true }).id).toBe("native-proxy");
+  expect(selected("scr_json.c", { workers: false, nativeProxy: true }).defines).toEqual([
+    "SCR_NATIVE_PROXY",
+  ]);
+  expect(
+    selected("scr_json.c", {
+      workers: false,
+      nativeProxy: true,
+      jsObjectModel: true,
+      fnMemberProps: true,
+    }).id,
+  ).toBe("js-om-fn-member-props-native-proxy");
   for (const variant of variants) {
     if (!variant.id.startsWith("js-om")) continue;
     expect(variant.when.jsObjectModel).toBe(true);

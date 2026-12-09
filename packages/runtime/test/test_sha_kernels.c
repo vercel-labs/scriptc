@@ -3,9 +3,10 @@
  * each kernel the CPU supports and the portable blocks over the same
  * inputs: known vectors, every length from 0 to 1100 bytes, and 1 MiB,
  * each fed whole and in 1-, 7-, 64- and 100-byte updates. The SHA-1 and
- * SHA-256 kernels use the SHA extensions; the SHA-512 kernels use AVX2 or
- * AVX-512VL on x86-64 and the SHA-512 extension on arm64. On CPUs without
- * them only the portable blocks run. */
+ * SHA-256 kernels use the SHA extensions on x86-64 and the ARMv8 SHA-2
+ * extension on arm64; the SHA-512 kernels use AVX2 or AVX-512VL on
+ * x86-64 and the SHA-512 extension on arm64. On CPUs without them only
+ * the portable blocks run. */
 #include "../src/scr_lib.c"
 
 #include <stdio.h>
@@ -110,6 +111,32 @@ static bool select512(int kernel) {
 #endif
 }
 
+/* Selects the SHA-1/SHA-256 kernel: 0 the portable blocks, otherwise the
+ * CPU's kernel. Returns false when the CPU has no kernel. */
+static bool select_cpu(int kernel) {
+#ifdef SCR_SHA_NI
+  bool available = scr_sha_ni();
+  if (kernel == 0) {
+    scr_sha_ni_state = 2;
+    return true;
+  }
+  if (!available) return false;
+  scr_sha_ni_state = 1;
+  return true;
+#elif defined(SCR_SHA_ARM)
+  bool available = scr_sha_arm();
+  if (kernel == 0) {
+    scr_sha_arm_state = 2;
+    return true;
+  }
+  if (!available) return false;
+  scr_sha_arm_state = 1;
+  return true;
+#else
+  return kernel == 0;
+#endif
+}
+
 static const char *const kernel512_names[] = {"portable", "avx2-or-arm", "avx512"};
 
 static void vectors(const char *path) {
@@ -143,38 +170,35 @@ int main(void) {
     data[i] = (unsigned char)x;
   }
   static const size_t chunks[] = {0, 1, 7, 64, 100};
-  bool ni = false;
-#ifdef SCR_SHA_NI
-  ni = scr_sha_ni();
+  bool cpu = false;
+#if defined(SCR_SHA_NI) || defined(SCR_SHA_ARM)
+  cpu = select_cpu(1);
+  select_cpu(0);
 #endif
-  vectors("portable-or-ni");
+  vectors("portable-or-cpu");
   for (size_t len = 0; len <= 1100 + 1; len++) {
     size_t n = len == 1101 ? BIG : len;
     for (size_t c = 0; c < sizeof chunks / sizeof chunks[0]; c++) {
-#ifdef SCR_SHA_NI
-      if (!ni) continue;
+      if (!cpu) continue;
       unsigned char a[32], b[32];
-      scr_sha_ni_state = 1;
+      select_cpu(1);
       sha256_of(data, n, chunks[c], a);
-      scr_sha_ni_state = 2;
+      select_cpu(0);
       sha256_of(data, n, chunks[c], b);
-      check(memcmp(a, b, 32) == 0, "sha256 ni vs portable", n, chunks[c]);
-      scr_sha_ni_state = 1;
+      check(memcmp(a, b, 32) == 0, "sha256 cpu vs portable", n, chunks[c]);
+      select_cpu(1);
       sha1_of(data, n, chunks[c], a);
-      scr_sha_ni_state = 2;
+      select_cpu(0);
       sha1_of(data, n, chunks[c], b);
-      check(memcmp(a, b, 20) == 0, "sha1 ni vs portable", n, chunks[c]);
-#endif
+      check(memcmp(a, b, 20) == 0, "sha1 cpu vs portable", n, chunks[c]);
     }
   }
-#ifdef SCR_SHA_NI
-  if (ni) {
-    scr_sha_ni_state = 2;
+  if (cpu) {
+    select_cpu(0);
     vectors("portable");
-    scr_sha_ni_state = 1;
-    vectors("ni");
+    select_cpu(1);
+    vectors("cpu");
   }
-#endif
   /* SHA-512 and SHA-384: every kernel against the portable blocks, and
    * the known vectors through each. */
   int kernels512 = 0;
@@ -198,7 +222,7 @@ int main(void) {
     }
   }
   free(data);
-  fprintf(stderr, "sha-ni %s\n", ni ? "available" : "absent");
+  fprintf(stderr, "sha-1/256 cpu kernel %s\n", cpu ? "available" : "absent");
   fprintf(stderr, "sha-512 kernels %d\n", kernels512);
   fprintf(stderr, "%ld/%ld cases passed\n", total - failed, total);
   return failed != 0;

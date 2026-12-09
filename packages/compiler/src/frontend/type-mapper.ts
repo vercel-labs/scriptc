@@ -11119,6 +11119,10 @@ export function withUnitArm(
   if (
     t.kind === "void" ||
     t.kind === "dyn" ||
+    // A generator has no union home beside a unit: its own union form is the
+    // iterable union (an array/set/string arm beside it), never a bare
+    // generator with null or undefined.
+    t.kind === "generator" ||
     // A bare unit field type cannot occur (units live only inside unions),
     // but guard against constructing a single-arm union from one.
     isUnitType(t)

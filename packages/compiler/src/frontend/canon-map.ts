@@ -20,6 +20,7 @@ import {
   STRING,
   UNDEFINED_T,
   isSupportedArrayElem,
+  iterableArmsElem,
   sortArms,
   typeKey,
   type IrType,
@@ -153,6 +154,15 @@ function mapCanonicalAt(
           (a) => a.kind === "dyn" || (depth === 0 && a.kind === "array" && a.elem.kind === "dyn"),
         )
       ) {
+        if (notes !== undefined) notes.collapsedToDynamic = true;
+        return DYN;
+      }
+      // A generator has no union home beside another value unless the
+      // union is the iterable union (its array, set or string arm names the
+      // same element). A structural union that reached one through an
+      // unmappable member has no representation: the checked-dynamic value
+      // is its degraded form.
+      if (arms.some((a) => a.kind === "generator") && iterableArmsElem(arms) === null) {
         if (notes !== undefined) notes.collapsedToDynamic = true;
         return DYN;
       }

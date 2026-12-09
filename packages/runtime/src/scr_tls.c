@@ -8554,31 +8554,65 @@ ScrDyn *scr_tls_sock_get_protocol(ScrNetSocket *s) {
   return d;
 }
 
-/* OpenSSL's names for the suites mbedTLS negotiates, keyed by the IANA
- * name. TLS 1.3 suites share theirs. */
-static const char *scr_tls_openssl_cipher_name(const char *iana) {
-  static const char *const map[][2] = {
-    { "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "ECDHE-RSA-AES128-GCM-SHA256" },
-    { "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384", "ECDHE-RSA-AES256-GCM-SHA384" },
-    { "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256", "ECDHE-ECDSA-AES128-GCM-SHA256" },
-    { "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384", "ECDHE-ECDSA-AES256-GCM-SHA384" },
-    { "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256", "ECDHE-RSA-CHACHA20-POLY1305" },
-    { "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256", "ECDHE-ECDSA-CHACHA20-POLY1305" },
-    { "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256", "ECDHE-RSA-AES128-SHA256" },
-    { "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384", "ECDHE-RSA-AES256-SHA384" },
-    { "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256", "ECDHE-ECDSA-AES128-SHA256" },
-    { "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384", "ECDHE-ECDSA-AES256-SHA384" },
-  };
-  if (strncmp(iana, "TLS_AES_", 8) == 0 || strncmp(iana, "TLS_CHACHA20_", 13) == 0) return iana;
-  for (size_t i = 0; i < sizeof map / sizeof map[0]; i++) {
-    if (strcmp(map[i][0], iana) == 0) return map[i][1];
+/* Suites mbedTLS negotiates by default that OpenSSL's table carries without an
+ * mbedTLS id: their rows stay parser-only (`id` 0, so a cipher string cannot
+ * select a suite the option parser would have to map back), yet the engine
+ * still negotiates them, so getCipher() names them here. Their minimum
+ * version is TLS 1.2. */
+static const struct {
+  int id;
+  const char *name;
+} SCR_TLS_NEGOTIATED_SUITES[] = {
+  {MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256, "ECDHE-RSA-AES128-SHA256"},
+  {MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384, "ECDHE-RSA-AES256-SHA384"},
+  {MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256, "ECDHE-ECDSA-AES128-SHA256"},
+  {MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384, "ECDHE-ECDSA-AES256-SHA384"},
+};
+
+/* OpenSSL's SSL_CIPHER_get_version: the protocol a suite was defined in, which
+ * the suite's minimum version names. */
+static const char *scr_tls_cipher_version(int min_tls) {
+  switch (min_tls) {
+    case SCR_TLS_VERSION_SSL3:
+      return "SSLv3";
+    case SCR_TLS_VERSION_TLS10:
+      return "TLSv1.0";
+    default:
+      return "TLSv1.2";
+  }
+}
+
+/* OpenSSL's name and version for a suite the engine negotiated, by its mbedTLS
+ * id: the row of the cipher-suite table above whose id it is (the table the
+ * cipher-string parser reads, so the spelling is OpenSSL's), else one of the
+ * suites the parser leaves id-less. TLS 1.3 suites are not in the TLS 1.2
+ * table: their OpenSSL name is their IANA name, so the caller keeps that. NULL
+ * for a suite this engine cannot name. */
+static const char *scr_tls_negotiated_cipher_name(int id, const char **version) {
+  for (size_t i = 0; i < sizeof SCR_TLS_CIPHER_SUITES / sizeof SCR_TLS_CIPHER_SUITES[0]; i++) {
+    if (id == 0 || SCR_TLS_CIPHER_SUITES[i].id != id) continue;
+    *version = scr_tls_cipher_version(SCR_TLS_CIPHER_SUITES[i].min_tls);
+    return SCR_TLS_CIPHER_SUITES[i].name;
+  }
+  for (size_t i = 0;
+       i < sizeof SCR_TLS_NEGOTIATED_SUITES / sizeof SCR_TLS_NEGOTIATED_SUITES[0]; i++) {
+    if (SCR_TLS_NEGOTIATED_SUITES[i].id != id) continue;
+    *version = "TLSv1.2";
+    return SCR_TLS_NEGOTIATED_SUITES[i].name;
   }
   return NULL;
 }
 
+/* Test hook: the OpenSSL name and version getCipher() reports for the suite
+ * with this mbedTLS id, NULL when the engine cannot name the suite. */
+const char *scr_tls_negotiated_cipher_test(int id, const char **version) {
+  return scr_tls_negotiated_cipher_name(id, version);
+}
+
 /* tlsSocket.getCipher(): { name, standardName, version } for the
- * negotiated suite (OpenSSL's name, the IANA name, and the suite's
- * minimum protocol version as OpenSSL reports it), undefined before the
+ * negotiated suite (OpenSSL's name, the IANA name, and the version
+ * OpenSSL's SSL_CIPHER_get_version reports for the suite -- the protocol
+ * it was defined in, "SSLv3" through "TLSv1.3"), undefined before the
  * handshake and null after close. A suite without a known OpenSSL name
  * throws the "not supported yet" error. +1. */
 ScrDyn *scr_tls_sock_get_cipher(ScrNetSocket *s) {
@@ -8589,19 +8623,23 @@ ScrDyn *scr_tls_sock_get_cipher(ScrNetSocket *s) {
   if (suite == NULL) return scr_dyn_retain(scr_dyn_undefined());
   /* mbedTLS spells "TLS1-3-AES-128-GCM-SHA256" and
    * "TLS-ECDHE-RSA-WITH-AES-128-GCM-SHA256"; the IANA names use '_' */
+  bool v13 = strncmp(suite, "TLS1-3-", 7) == 0;
   char iana[128];
-  const char *src = strncmp(suite, "TLS1-3-", 7) == 0 ? suite + 7 : suite;
-  int n = snprintf(iana, sizeof iana, "%s%s", src == suite ? "" : "TLS_", src);
+  const char *src = v13 ? suite + 7 : suite;
+  int n = snprintf(iana, sizeof iana, "%s%s", v13 ? "TLS_" : "", src);
   for (int i = 0; i < n; i++)
     if (iana[i] == '-') iana[i] = '_';
-  const char *name = scr_tls_openssl_cipher_name(iana);
+  const char *name = iana;
+  const char *version = "TLSv1.3";
+  if (!v13)
+    name = scr_tls_negotiated_cipher_name(mbedtls_ssl_get_ciphersuite_id_from_ssl(&t->ssl),
+                                          &version);
   if (name == NULL) {
     char msg[192];
     int len = snprintf(msg, sizeof msg, "tlsSocket.getCipher() for %s is not supported yet", iana);
     scr_throw_error_msg_code(SCR_ERR_ERROR, msg, (size_t)len, "SC2020");
     return NULL;
   }
-  bool v13 = strncmp(suite, "TLS1-3-", 7) == 0;
   ScrDyn *out = scr_dyn_new_obj();
   ScrStr *a = scr_str_new(name, strlen(name));
   scr_dyn_obj_set(out, "name", 4, scr_dyn_new_str(a));
@@ -8609,8 +8647,6 @@ ScrDyn *scr_tls_sock_get_cipher(ScrNetSocket *s) {
   ScrStr *b = scr_str_new(iana, strlen(iana));
   scr_dyn_obj_set(out, "standardName", 12, scr_dyn_new_str(b));
   scr_str_release(b);
-  /* OpenSSL's SSL_CIPHER_get_version: the suite's minimum protocol */
-  const char *version = v13 ? "TLSv1.3" : "TLSv1.2";
   ScrStr *c = scr_str_new(version, strlen(version));
   scr_dyn_obj_set(out, "version", 7, scr_dyn_new_str(c));
   scr_str_release(c);

@@ -223,20 +223,22 @@ test.skipIf(
       }
       /* OpenSSL applies @SECLEVEL to its whole TLS 1.2 table, not only to the
        * suites this engine can offer: a weak suite (NULL-SHA encrypts nothing,
-       * so it counts 0 bits), an anonymous one (ADH), a short CCM tag (CCM8
-       * counts 64 bits), a static-RSA exchange, a non-forward-secret PSK
-       * exchange or a SHA-1 MAC that the level refuses leaves the list empty,
-       * and a TLS 1.2 bound then reports no ciphers available. The surviving
-       * count must equal the list `openssl ciphers` reports for the same
-       * string, so the level's 80/112/128/192/256-bit floors and its
-       * forward-secrecy rule are read the way OpenSSL reads them. */
+       * so it counts 0 bits), an anonymous one (ADH), a static-RSA exchange, a
+       * non-forward-secret PSK exchange or a SHA-1 MAC that the level refuses
+       * leaves the list empty, and a TLS 1.2 bound then reports no ciphers
+       * available. The surviving count must equal the list `openssl ciphers`
+       * reports for the same string, so the level's 80/112/128/192/256-bit
+       * floors and its forward-secrecy rule are read the way OpenSSL reads
+       * them. CCM8 joins that list at level 0 only: OpenSSL 3.2 counts its
+       * 8-byte tag as 64 bits, where 3.0 still counted its 128-bit key, so the
+       * host's `openssl ciphers` is no oracle for it at level 1 and the row is
+       * asserted below instead. */
       const LEVELS = [
         "NULL-SHA:@SECLEVEL=0",
         "NULL-SHA:@SECLEVEL=1",
         "ADH-AES128-GCM-SHA256:@SECLEVEL=0",
         "ADH-AES128-GCM-SHA256:@SECLEVEL=1",
         "AES128-CCM8:@SECLEVEL=0",
-        "AES128-CCM8:@SECLEVEL=1",
         "DHE-RSA-AES128-GCM-SHA256:@SECLEVEL=3",
         "DHE-RSA-AES128-GCM-SHA256:@SECLEVEL=4",
         "ECDHE-RSA-AES256-SHA:@SECLEVEL=3",
@@ -260,6 +262,13 @@ test.skipIf(
         const expected = trimmed === "" ? 0 : trimmed.split(":").length;
         expect(Number(open![1]), ciphers).toBe(expected);
       }
+      /* A CCM8 suite's 8-byte tag leaves it 64 bits of strength, under the
+       * level-1 floor: the engine reads the tag the way OpenSSL 3.2 and the
+       * OpenSSL Node 24 bundles do. The `openssl ciphers` CI runs (Ubuntu
+       * 24.04's 3.0) counts only the 128-bit key, so it cannot state the
+       * count. */
+      const ccm8 = await exec(bin, ["AES128-CCM8:@SECLEVEL=1"]);
+      expect(ccm8.stdout.split("\n")[0]).toBe("level 1 open 0");
       const secLevel = await exec(bin, ["DEFAULT:AES128-SHA:@SECLEVEL=2"]);
       expect(secLevel.stdout.split("\n")[0]).toMatch(/^level 2 open \d+$/);
       /* The certificate and group policy an @SECLEVEL request installs:
@@ -392,6 +401,44 @@ test.skipIf(
         expect(value("sig rsa_pkcs1_sha384"), `level ${policy.level} sha384`).toBe(policy.sig384);
         expect(value("sig ed25519"), `level ${policy.level} ed25519`).toBe(policy.ed25519);
         expect(value("sig ed448"), `level ${policy.level} ed448`).toBe(policy.ed448);
+      }
+      /* getCipher() names every suite the engine negotiates, and reports the
+       * version SSL_CIPHER_get_version gives it: the protocol the suite was
+       * defined in, not the one negotiated. The fourteen table rows the engine
+       * offers come first, then the TLS 1.2 CBC suites mbedTLS negotiates
+       * while the cipher-string table keeps them id-less (so an explicit
+       * cipher string cannot select them), then an id no suite has. */
+      const GET_CIPHER = [
+        "ECDHE-ECDSA-AES256-GCM-SHA384 TLSv1.2",
+        "ECDHE-RSA-AES256-GCM-SHA384 TLSv1.2",
+        "ECDHE-ECDSA-CHACHA20-POLY1305 TLSv1.2",
+        "ECDHE-RSA-CHACHA20-POLY1305 TLSv1.2",
+        "ECDHE-ECDSA-AES128-GCM-SHA256 TLSv1.2",
+        "ECDHE-RSA-AES128-GCM-SHA256 TLSv1.2",
+        "ECDHE-ECDSA-AES256-SHA TLSv1.0",
+        "ECDHE-RSA-AES256-SHA TLSv1.0",
+        "ECDHE-ECDSA-AES128-SHA TLSv1.0",
+        "ECDHE-RSA-AES128-SHA TLSv1.0",
+        "AES256-GCM-SHA384 TLSv1.2",
+        "AES128-GCM-SHA256 TLSv1.2",
+        "AES256-SHA SSLv3",
+        "AES128-SHA SSLv3",
+        "ECDHE-RSA-AES128-SHA256 TLSv1.2",
+        "ECDHE-RSA-AES256-SHA384 TLSv1.2",
+        "ECDHE-ECDSA-AES128-SHA256 TLSv1.2",
+        "ECDHE-ECDSA-AES256-SHA384 TLSv1.2",
+        "unmapped -",
+      ];
+      const { stdout: named } = await exec(bin, ["--get-cipher"]);
+      expect(named.trim().split("\n")).toEqual(GET_CIPHER);
+      /* `openssl ciphers -v` states the same per-suite version, spelling TLS
+       * 1.0 "TLSv1" where SSL_CIPHER_get_version says "TLSv1.0". */
+      for (const row of GET_CIPHER.slice(0, -1)) {
+        const [name, version] = row.split(" ") as [string, string];
+        const { stdout: verbose } = await exec("openssl", ["ciphers", "-s", "-v", name]);
+        const line = verbose.split("\n").find((text) => text.split(/\s+/)[0] === name);
+        expect(line, name).toBeDefined();
+        expect(version, name).toBe(line!.split(/\s+/)[1]!.replace(/^TLSv1$/, "TLSv1.0"));
       }
     } finally {
       await rm(dir, { recursive: true, force: true });

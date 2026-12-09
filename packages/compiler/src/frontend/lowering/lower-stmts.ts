@@ -424,7 +424,11 @@ import {
 import { keptIdentityAssertion } from "./assertion-identity.js";
 import { jsArrayHoldsRawValue } from "./expressions/array-literals.js";
 import { isNativeProxyInitializer } from "./expressions/native-proxy.js";
-import { isProxyIdentitySource, spreadsProxyIdentity } from "./expressions/proxy-sources.js";
+import {
+  isProxyIdentitySource,
+  proxyTaintedAssignmentSymbols,
+  spreadsProxyIdentity,
+} from "./expressions/proxy-sources.js";
 import { tryLowerExpression } from "./expressions/try-lower-expression.js";
 import { lowerUnionFieldDelete, lowerUnionFieldWrite } from "./expressions/union-fields.js";
 import {
@@ -3955,32 +3959,6 @@ function revocablePairMember(
   if (!ts.isPropertyAccessExpression(e) || e.questionDotToken !== undefined) return null;
   if (e.name.text !== "proxy" && e.name.text !== "revoke") return null;
   return isProxyRevocableSource(lowerer, e.expression) ? e.name.text : null;
-}
-
-function proxyTaintedAssignmentSymbols(lowerer: Lowerer, sf: ts.SourceFile): Set<ts.Symbol> {
-  const cached = lowerer.proxyTaintedAssignmentSymbols.get(sf);
-  if (cached !== undefined) return cached;
-  const symbols = new Set<ts.Symbol>();
-  if (sf.text.includes("Proxy")) {
-    ts.walkPreorder(sf, (node) => {
-      if (!ts.isBinaryExpression(node) || node.operatorToken.kind !== ts.SyntaxKind.EqualsToken)
-        return;
-      if (!ts.isIdentifier(node.left)) return;
-      if (
-        !(
-          isProxyRevocableSource(lowerer, node.right) ||
-          spreadsProxyIdentity(lowerer, node.right) ||
-          isProxyIdentitySource(lowerer, node.right) ||
-          revocablePairMember(lowerer, node.right) !== null
-        )
-      )
-        return;
-      const symbol = lowerer.checker.getSymbolAtLocation(node.left);
-      if (symbol !== undefined) symbols.add(symbol);
-    });
-  }
-  lowerer.proxyTaintedAssignmentSymbols.set(sf, symbols);
-  return symbols;
 }
 
 function proxyBindingElementKeepsDyn(
@@ -8371,13 +8349,16 @@ export function lowerVarDecl(
     const spreadSymbol = lowerer.checker.getSymbolAtLocation(decl.name);
     if (spreadSymbol !== undefined) lowerer.proxySpreadSymbols.add(spreadSymbol);
   }
-  const pairMember =
-    decl.initializer !== undefined ? revocablePairMember(lowerer, decl.initializer) : null;
-  if (pairMember !== null) {
+  // Only the `proxy` member is a live Proxy identity; `revoke` converts
+  // into a typed function slot like any other dynamic closure.
+  if (
+    decl.initializer !== undefined &&
+    revocablePairMember(lowerer, decl.initializer) === "proxy"
+  ) {
     const memberSymbol = lowerer.checker.getSymbolAtLocation(decl.name);
     if (memberSymbol !== undefined) {
       lowerer.proxyPairMemberSymbols.add(memberSymbol);
-      if (pairMember === "proxy") lowerer.proxyValueSymbols.add(memberSymbol);
+      lowerer.proxyValueSymbols.add(memberSymbol);
     }
   }
   // A binding that holds `process.env` under any type but the env record

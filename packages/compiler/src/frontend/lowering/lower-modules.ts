@@ -207,6 +207,7 @@ import { cjsModuleRef, cjsModuleRegistryPrelude } from "./lower-node-module.js";
 import { forkTargetPaths } from "../fork-target.js";
 import { workerTargetPaths } from "../worker-target.js";
 import { isNativeProxyInitializer } from "./expressions/native-proxy.js";
+import { proxyTaintedAssignmentSymbols } from "./expressions/proxy-sources.js";
 import { handleEventReaderPrelude } from "./lower-event-target.js";
 import { dateClassOperationPrelude } from "./builtins/date-classes.js";
 import {
@@ -4487,6 +4488,12 @@ export function collectGlobals(
             );
           }
           const symbol = lowerer.checker.getSymbolAtLocation(nameNode);
+          // A global written a Proxy-tainted value keeps checked-dynamic
+          // storage from its declaration: destructuring assignments lower
+          // before the declarations they write to, so the decision cannot
+          // wait for lowerVarDecl.
+          if (symbol !== undefined && proxyTaintedAssignmentSymbols(lowerer, sf).has(symbol))
+            type = DYN;
           // Merged `var` redeclarations (`var y = 1; ...; var y = 2;` —
           // one symbol) register exactly one global; later declarations
           // are plain assignments.

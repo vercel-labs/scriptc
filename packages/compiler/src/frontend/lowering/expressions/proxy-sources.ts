@@ -71,3 +71,213 @@ export function spreadsProxyIdentity(
     )
   );
 }
+
+/** A value the compiler tracks as a live Proxy identity or as the record
+ * `Proxy.revocable` returned. */
+type ProxyValueShape = "identity" | "revocable" | null;
+
+function unwrapExpression(expression: ts.Expression): ts.Expression {
+  let e = expression;
+  for (;;) {
+    if (
+      ts.isParenthesizedExpression(e) ||
+      ts.isAsExpression(e) ||
+      ts.isNonNullExpression(e) ||
+      ts.isAssertionExpression(e) ||
+      ts.isSatisfiesExpression(e)
+    ) {
+      e = e.expression as ts.Expression;
+      continue;
+    }
+    return e;
+  }
+}
+
+/** Syntactic shape of `expression`, using the declaration/assignment
+ * knowledge gathered so far. Runs before lowering, so it cannot consult the
+ * lowering-time symbol sets. */
+function proxyValueShape(
+  lowerer: Lowerer,
+  expression: ts.Expression,
+  revocable: Set<ts.Symbol>,
+  identity: Set<ts.Symbol>,
+): ProxyValueShape {
+  const e = unwrapExpression(expression);
+  if (isNativeProxyInitializer(lowerer, e)) return "identity";
+  if (
+    ts.isCallExpression(e) &&
+    ts.isPropertyAccessExpression(e.expression) &&
+    e.expression.name.text === "revocable" &&
+    ts.isIdentifier(e.expression.expression) &&
+    lowerer.isStdlibGlobal(e.expression.expression, "Proxy")
+  )
+    return "revocable";
+  if (
+    ts.isPropertyAccessExpression(e) &&
+    e.name.text === "proxy" &&
+    e.questionDotToken === undefined &&
+    proxyValueShape(lowerer, e.expression, revocable, identity) === "revocable"
+  )
+    return "identity";
+  if (!ts.isIdentifier(e)) return null;
+  const symbol = lowerer.checker.getSymbolAtLocation(e);
+  if (symbol === undefined) return null;
+  if (revocable.has(symbol)) return "revocable";
+  if (identity.has(symbol)) return "identity";
+  return null;
+}
+
+function spreadsProxyIdentitySyntactically(
+  lowerer: Lowerer,
+  expression: ts.Expression,
+  revocable: Set<ts.Symbol>,
+  identity: Set<ts.Symbol>,
+): boolean {
+  const e = unwrapExpression(expression);
+  return (
+    ts.isObjectLiteralExpression(e) &&
+    e.properties.nodes.some(
+      (prop) =>
+        ts.isSpreadAssignment(prop) &&
+        proxyValueShape(lowerer, prop.expression, revocable, identity) === "identity",
+    )
+  );
+}
+
+/** Every symbol a `=` write or a declaration fills with a Proxy-tainted
+ * value: a Proxy identity, a `Proxy.revocable` record, a `proxy` member read
+ * of one, or an object literal spreading one. Computed syntactically so the
+ * module collector can give such a global checked-dynamic storage before any
+ * statement lowers — destructuring assignments lower before the declarations
+ * they write to. */
+export function proxyTaintedAssignmentSymbols(lowerer: Lowerer, sf: ts.SourceFile): Set<ts.Symbol> {
+  const cached = lowerer.proxyTaintedAssignmentSymbols.get(sf);
+  if (cached !== undefined) return cached;
+  const revocable = new Set<ts.Symbol>();
+  const identity = new Set<ts.Symbol>();
+  const tainted = new Set<ts.Symbol>();
+  if (sf.text.includes("Proxy")) {
+    const symbolOf = (node: ts.Node): ts.Symbol | undefined =>
+      lowerer.checker.getSymbolAtLocation(node) ?? undefined;
+    const markTarget = (target: ts.Expression, shape: ProxyValueShape): void => {
+      const e = unwrapExpression(target);
+      if (ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+        markTarget(e.left as ts.Expression, shape);
+        return;
+      }
+      if (!ts.isIdentifier(e)) return;
+      // A class-typed slot keeps its own contract: converting the Proxy
+      // there reports the typed-slot diagnostic instead of storing it.
+      if (lowerer.mapTypeOf(lowerer.typeOf(e))?.kind === "object") return;
+      const symbol = symbolOf(e);
+      if (symbol === undefined) return;
+      tainted.add(symbol);
+      if (shape === "revocable") revocable.add(symbol);
+      if (shape === "identity") identity.add(symbol);
+    };
+    const shapeOf = (expr: ts.Expression): ProxyValueShape =>
+      proxyValueShape(lowerer, expr, revocable, identity);
+    const destructuredTargets = (
+      pattern: ts.ObjectLiteralExpression | ts.ArrayLiteralExpression,
+      rhs: ts.Expression,
+    ): void => {
+      const rhsShape = shapeOf(rhs);
+      const literal = unwrapExpression(rhs);
+      if (ts.isObjectLiteralExpression(pattern)) {
+        for (const el of pattern.properties.nodes) {
+          if (ts.isSpreadAssignment(el)) {
+            if (rhsShape === "revocable") markTarget(el.expression, "identity");
+            continue;
+          }
+          const key = ts.isShorthandPropertyAssignment(el)
+            ? el.name.text
+            : !ts.isComputedPropertyName(el.name)
+              ? el.name.text
+              : null;
+          if (key === null) continue;
+          const target = (
+            ts.isShorthandPropertyAssignment(el)
+              ? el.name
+              : ts.isPropertyAssignment(el)
+                ? el.initializer
+                : null
+          ) as ts.Expression | null;
+          if (target === null) continue;
+          let shape: ProxyValueShape =
+            key === "proxy" && rhsShape === "revocable" ? "identity" : null;
+          if (shape === null && ts.isObjectLiteralExpression(literal)) {
+            const source = literal.properties.nodes.find(
+              (p) =>
+                ts.isPropertyAssignment(p) &&
+                !ts.isComputedPropertyName(p.name) &&
+                p.name.text === key,
+            );
+            if (source !== undefined && ts.isPropertyAssignment(source))
+              shape = shapeOf(source.initializer);
+          }
+          if (shape !== null) markTarget(target, shape);
+        }
+        return;
+      }
+      if (!ts.isArrayLiteralExpression(literal)) return;
+      for (let i = 0; i < pattern.elements.nodes.length; i++) {
+        const el = pattern.elements.nodes[i];
+        const src = literal.elements.nodes[i];
+        if (el === undefined || src === undefined) continue;
+        const shape = shapeOf(src as ts.Expression);
+        if (shape === null) continue;
+        let target: ts.Expression | null = null;
+        if (ts.isIdentifier(el)) target = el;
+        else if (ts.isSpreadElement(el)) target = el.expression;
+        else if (ts.isBinaryExpression(el) && el.operatorToken.kind === ts.SyntaxKind.EqualsToken)
+          target = el.left as ts.Expression;
+        if (target !== null) markTarget(target, shape);
+      }
+    };
+    // Declarations and assignments feed each other (`let pair; pair =
+    // Proxy.revocable(...); let p = pair.proxy`), so iterate to a stable
+    // set; each pass only adds symbols.
+    for (let pass = 0; pass < 4; pass++) {
+      const before = tainted.size + revocable.size + identity.size;
+      ts.walkPreorder(sf, (node) => {
+        if (ts.isVariableDeclaration(node) && node.initializer !== undefined) {
+          if (ts.isIdentifier(node.name)) {
+            const shape = shapeOf(node.initializer);
+            if (shape !== null) markTarget(node.name, shape);
+            if (spreadsProxyIdentitySyntactically(lowerer, node.initializer, revocable, identity))
+              markTarget(node.name, null);
+            const e = unwrapExpression(node.initializer);
+            if (
+              ts.isPropertyAccessExpression(e) &&
+              e.name.text === "proxy" &&
+              shapeOf(e.expression) === "revocable"
+            )
+              markTarget(node.name, "identity");
+          } else if (ts.isObjectBindingPattern(node.name)) {
+            if (shapeOf(node.initializer) !== "revocable") return;
+            for (const el of node.name.elements.nodes) {
+              const key = el.propertyName ?? el.name;
+              if (!(ts.isIdentifier(key) && key.text === "proxy")) continue;
+              if (ts.isIdentifier(el.name)) markTarget(el.name, "identity");
+            }
+          }
+          return;
+        }
+        if (!ts.isBinaryExpression(node) || node.operatorToken.kind !== ts.SyntaxKind.EqualsToken)
+          return;
+        if (ts.isObjectLiteralExpression(node.left) || ts.isArrayLiteralExpression(node.left)) {
+          destructuredTargets(node.left, node.right);
+          return;
+        }
+        if (!ts.isIdentifier(node.left)) return;
+        const shape = shapeOf(node.right);
+        if (shape !== null) markTarget(node.left, shape);
+        else if (spreadsProxyIdentitySyntactically(lowerer, node.right, revocable, identity))
+          markTarget(node.left, null);
+      });
+      if (tainted.size + revocable.size + identity.size === before) break;
+    }
+  }
+  lowerer.proxyTaintedAssignmentSymbols.set(sf, tainted);
+  return tainted;
+}

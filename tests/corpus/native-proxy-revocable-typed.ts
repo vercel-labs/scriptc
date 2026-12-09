@@ -95,3 +95,45 @@ try {
 } catch (error: any) {
   console.log("typedMember", error instanceof TypeError, error.message);
 }
+
+// A trap that captures the revoke handle into a typed binding: the dynamic
+// closure converts into the typed function slot and revokes on call.
+const capturePair: { proxy: { g: number }; revoke: () => void } = Proxy.revocable(
+  { g: 7 },
+  {
+    get() {
+      capturedRevoke();
+      throw new Error("captured revoke");
+    },
+  },
+);
+let capturedRevoke: () => void;
+capturedRevoke = capturePair.revoke;
+try {
+  console.log(capturePair.proxy.g);
+} catch (error: any) {
+  console.log("captured", error.message);
+}
+try {
+  console.log(capturePair.proxy.g);
+} catch (error: any) {
+  console.log("capturedAfter", error instanceof TypeError, error.message);
+}
+
+// A typed destructured assignment from the pair stores the live proxy: the
+// revoked proxy reports Node's 'set' on the next write, not a 'get' at the
+// assignment itself.
+const destrPair: { proxy: { h?: number }; revoke: () => void } = Proxy.revocable({ h: 8 }, {});
+let destrHit: { h?: number } = {};
+destrPair.revoke();
+try {
+  ({ proxy: destrHit } = destrPair);
+  console.log("destrAssign ok");
+} catch (error: any) {
+  console.log("destrAssign", error.message);
+}
+try {
+  ({ h: destrHit.h } = { h: 9 });
+} catch (error: any) {
+  console.log("destrSet", error instanceof TypeError, error.message);
+}

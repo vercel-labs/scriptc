@@ -2512,8 +2512,15 @@ static ScrArr *scr_worker_arguments(ScrStr *filename, ScrDyn *argv) {
   ScrArr *arguments = scr_arr_new(SCR_ELEM_STR, 0);
   scr_arr_push_ref(arguments, scr_str_retain(filename));
   if (argv->kind == SCR_DYN_ARR) {
-    for (size_t i = 0; i < argv->v.arr.len; i++) {
-      ScrDyn *value = scr_dyn_arr_at(argv, (double)i);
+    /* The conversion below runs program code (an entry's toString or
+     * Symbol.toPrimitive), which may delete options.argv and drop the array's
+     * last reference. Hold the array for the loop and snapshot its length
+     * first, as Node's own walk does: rereading either would be a
+     * use-after-free. */
+    ScrDyn *held = scr_dyn_retain(argv);
+    size_t count = (size_t)scr_dyn_arr_len(held);
+    for (size_t i = 0; i < count; i++) {
+      ScrDyn *value = scr_dyn_arr_at(held, (double)i);
       /* Node builds each process.argv entry with String(), so an entry's
        * Symbol.toPrimitive member answers the conversion with the "string"
        * hint; a symbol renders and an object without its own conversion
@@ -2523,17 +2530,20 @@ static ScrArr *scr_worker_arguments(ScrStr *filename, ScrDyn *argv) {
       scr_dyn_release(value);
       if (!text || scr_exc_pending()) {
         scr_str_release(text);
+        scr_dyn_release(held);
         scr_arr_release(arguments);
         return NULL;
       }
       if (memchr(text->data, 0, text->len)) {
         scr_str_release(text);
+        scr_dyn_release(held);
         scr_arr_release(arguments);
         scr_worker_refusal("Worker argv strings containing null bytes are not supported yet");
         return NULL;
       }
       scr_arr_push_ref(arguments, text);
     }
+    scr_dyn_release(held);
   }
   return arguments;
 }

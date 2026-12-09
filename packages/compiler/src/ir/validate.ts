@@ -6551,7 +6551,7 @@ function validateFunction(
         // (count, s1..sn, cb) → the destination's type.
         const count = e.args[0];
         const n = count?.kind === "numLit" ? count.value : -1;
-        if (n < 2 || e.args.length !== n + 2) {
+        if (!Number.isSafeInteger(n) || n < 2 || e.args.length !== n + 2) {
           err(`libCall ${e.fn} count/arity mismatch`, e.loc);
           return true;
         }
@@ -6845,7 +6845,7 @@ function validateFunction(
       if (e.fn === "emitter.emitMixed") {
         const count = e.args[2];
         const k = count?.kind === "numLit" ? count.value : -1;
-        if (!Number.isInteger(k) || k < 0 || e.args.length < 3 + k) {
+        if (!Number.isSafeInteger(k) || k < 0 || e.args.length < 3 + k) {
           err("libCall emitter.emitMixed needs a literal argument count", e.loc);
         } else if (e.args.slice(3, 3 + k).some((arg) => arg.type.kind !== "dyn")) {
           err("libCall emitter.emitMixed untyped arguments must be checked-dynamic", e.loc);

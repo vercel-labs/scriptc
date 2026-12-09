@@ -618,7 +618,14 @@ test("a cyclic base chain with an error.stack receiver is refused, not walked fo
 });
 
 test("producer-controlled pipeline stage counts fail fast", () => {
-  for (const name of ["stage-count-huge", "stage-count-infinity", "stage-count-nan"]) {
+  for (const name of [
+    "stage-count-huge",
+    "stage-count-infinity",
+    "stage-count-nan",
+    "pipeline-count-huge",
+    "pipeline-count-infinity",
+    "pipeline-count-nan",
+  ]) {
     const path = join(
       import.meta.dirname,
       "../../../../tests/fixtures/external-ir/tampered",

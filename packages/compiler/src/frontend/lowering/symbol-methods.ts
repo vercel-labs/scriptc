@@ -90,16 +90,31 @@ function runtimeSymbolStaticMethod(
   slot: string,
 ): { declarer: ClassInfo; member: ts.MethodDeclaration } | null {
   for (let c: ClassInfo | null = info; c; c = c.base) {
+    // Only the NEAREST declaration of the slot decides: a native static
+    // field (a function-valued wrapper, for one), accessor, or method is a
+    // shadow the ordinary lowering must call, as JavaScript resolves the
+    // subclass's own property before the base's.
+    if (c.staticFields.some((field) => field.name === slot)) return null;
+    if (
+      c.staticMethods?.has(slot) === true ||
+      c.staticMethods?.has(`get:${slot}`) === true ||
+      c.staticMethods?.has(`set:${slot}`) === true ||
+      c.genericStatics?.has(slot) === true
+    )
+      return null;
+    let nearest: ts.ClassElement | undefined = undefined;
     for (const element of c.runtimeStatics ?? []) {
       const name = (element as { name?: ts.PropertyName }).name;
-      if (
-        name !== undefined &&
-        ts.isMethodDeclaration(element) &&
-        element.body !== undefined &&
-        classMemberNameOf(lowerer, name) === slot
-      )
-        return { declarer: c, member: element };
+      if (name !== undefined && classMemberNameOf(lowerer, name) === slot) {
+        nearest = element;
+        break;
+      }
     }
+    if (nearest !== undefined)
+      return ts.isMethodDeclaration(nearest) && nearest.body !== undefined
+        ? { declarer: c, member: nearest }
+        : null;
+    if (c.declaredStatics?.has(slot) === true) return null;
   }
   return null;
 }

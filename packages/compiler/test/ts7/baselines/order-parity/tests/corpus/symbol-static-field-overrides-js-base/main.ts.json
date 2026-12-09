@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/symbol-static-field-overrides-js-base/base.js",
+  "<repo>/tests/corpus/symbol-static-field-overrides-js-base/main.ts"
+ ],
+ "diags": []
+}

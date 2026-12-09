@@ -6355,13 +6355,18 @@ static ScrDyn *scr_dyn_proxy_own_descriptor_key_held(const ScrDyn *value, ScrDyn
     return NULL;
   }
   if (error) {
-    for (size_t i = 0; i < sizeof fields / sizeof fields[0]; i++) scr_dyn_release(fields[i]);
+    /* Render the message before releasing the fields: error_value aliases a
+     * getter/setter value (or the descriptor itself), and the detail
+     * renderer reads it. An accessor that computed the value leaves nothing
+     * else owning it, so releasing the fields first would free it under the
+     * renderer. */
     ScrJsonBuf message;
     scr_jb_init(&message);
     scr_jb_puts(&message, error);
     scr_jb_puts(&message, error_sep);
     scr_dyn_descriptor_error_detail(&message, error_value);
     ScrStr *text = scr_jb_finish(&message);
+    for (size_t i = 0; i < sizeof fields / sizeof fields[0]; i++) scr_dyn_release(fields[i]);
     scr_throw_error_msg(SCR_ERR_TYPE, text->data, text->len);
     scr_str_release(text);
     scr_dyn_release(desc);

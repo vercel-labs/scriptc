@@ -317,13 +317,25 @@ static ScrStr *exp_even(double x, int digits) {
   int e10 = n - 1;
   char qdigits[800];
   size_t length = 0;
+  /* The shortest decimal is only the starting anchor: rounding to
+   * digits + 1 significant digits can cross a power of ten (9.9999e-5 to
+   * 1.00e-4), so the exponent is recomputed from the ROUNDED value
+   * (digits(q) - 1 + p) until the digit count settles. Deriving it from
+   * the shortest form alone could print a leading zero and drop a
+   * significant digit. */
+  int p = e10 - digits;
   for (int guard = 0; guard < 8; guard++) {
     Big q;
-    round_scaled(m, e, e10 - digits, &q);
+    round_scaled(m, e, p, &q);
     length = big_decimal(&q, qdigits);
-    if (length <= (size_t)digits + 1) break;
-    /* The rounding carried into a new leading digit. */
-    e10 += (int)(length - ((size_t)digits + 1));
+    e10 = (int)length - 1 + p;
+    if (length == (size_t)digits + 1) break;
+    p = e10 - digits;
+    if (guard == 7) {
+      round_scaled(m, e, p, &q);
+      length = big_decimal(&q, qdigits);
+      e10 = (int)length - 1 + p;
+    }
   }
   if (length < (size_t)digits + 1) {
     /* Keep the promised digit count for a value that rounded down past
@@ -426,6 +438,10 @@ ScrStr *scr_f32_shortest_digits(double x) {
   if (!isfinite(x)) return nonfinite(x);
   bool negative = signbit(x) != 0;
   float f = (float)fabs(x);
+  /* A finite double beyond FLT_MAX converts to infinity: answer Inf/-Inf
+   * rather than asking f2s for digits it does not have. */
+  if (isinf(f)) return new_str(negative ? "-Inf" : "Inf", negative ? 4 : 3);
+  if (isnan(f)) return new_str("NaN", 3);
   if (f == 0.0f) return new_str(negative ? "-0" : "0", negative ? 2 : 1);
   char text[32];
   int length = f2s_buffered_n(f, text);

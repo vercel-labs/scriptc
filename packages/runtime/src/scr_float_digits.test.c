@@ -36,6 +36,14 @@ int main(void) {
   check("f32 0.1", scr_f32_shortest_digits(0.1), "1e-1");
   check("f32 1/3", scr_f32_shortest_digits(1.0 / 3.0), "33333334e-1");
   check("f32 1.0", scr_f32_shortest_digits(1.0), "1e0");
+  /* A finite double beyond FLT_MAX converts to infinity, not "e0". */
+  check("f32 overflow 1e39", scr_f32_shortest_digits(1e39), "Inf");
+  check("f32 overflow -1e39", scr_f32_shortest_digits(-1e39), "-Inf");
+  check("f32 overflow 3.5e38", scr_f32_shortest_digits(3.5e38), "Inf");
+  check("f32 overflow -3.5e38", scr_f32_shortest_digits(-3.5e38), "-Inf");
+  check("f32 1e38", scr_f32_shortest_digits(1e38), "1e38");
+  check("f32 3.4e38", scr_f32_shortest_digits(3.4e38), "34e38");
+  check("f32 FLT_MAX", scr_f32_shortest_digits(3.4028234e38), "34028235e38");
 
   /* ── fixed, half-to-even on the exact value ── */
   check("fixed 2.5 .0", scr_f64_fixed_even(2.5, 0), "2");
@@ -60,6 +68,16 @@ int main(void) {
   check("exp 1e308 .2", scr_f64_exp_even(1e308, 2), "1.00e+308");
   check("exp -0.0 .2", scr_f64_exp_even(-0.0, 2), "-0.00e+00");
   check("exp 0 .2", scr_f64_exp_even(0.0, 2), "0.00e+00");
+  /* Rounding across a power of ten recomputes the exponent from the
+   * rounded value; the shortest form is only an anchor. */
+  check("exp 9.9999e-5 .0", scr_f64_exp_even(9.9999e-5, 0), "1e-04");
+  check("exp 9.9999e-5 .1", scr_f64_exp_even(9.9999e-5, 1), "1.0e-04");
+  check("exp 9.9999e-5 .2", scr_f64_exp_even(9.9999e-5, 2), "1.00e-04");
+  check("exp 9.999999e20 .2", scr_f64_exp_even(9.999999e20, 2), "1.00e+21");
+  check("exp 1e21 .2", scr_f64_exp_even(1e21, 2), "1.00e+21");
+  check("exp 1e38 .2", scr_f64_exp_even(1e38, 2), "1.00e+38");
+  check("exp 1e-5 .3", scr_f64_exp_even(1e-5, 3), "1.000e-05");
+  check("exp 1e-4 .0", scr_f64_exp_even(1e-4, 0), "1e-04");
 
   printf(failures == 0 ? "float digits checks passed\n" : "float digits checks FAILED\n");
   return failures == 0 ? 0 : 1;

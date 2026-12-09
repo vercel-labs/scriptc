@@ -8475,10 +8475,22 @@ ScrStr *scr_http_header_array_element(ScrArr *values /*borrowed*/, double index)
 /* getHeader(name): the value as set (case-insensitive), +1 — an array value
  * answers the array the record holds, a scalar its string, and the undefined
  * value when the header is absent (Node's getHeader). */
+/* A request header's array value as the readers answer it: a fresh array,
+ * not the request's own storage. A program conversion of the value it reads
+ * (an assertion or a typed slot) can adopt a dynamic array in place; handing
+ * out the internal array would then turn the stored value into a capsule the
+ * head writer does not see as the array it is. */
+static ScrDyn *scr_http_hraw_copy(const ScrDyn *raw) {
+  ScrDyn *copy = scr_dyn_new_arr();
+  size_t n = (size_t)scr_dyn_arr_len(raw);
+  for (size_t i = 0; i < n; i++) scr_dyn_arr_push(copy, scr_dyn_arr_at(raw, (double)i));
+  return copy;
+}
+
 ScrDyn *scr_http_client_get_header_dyn(ScrHttpClientReq *c, ScrStr *name) {
   for (size_t i = 0; i < c->nheaders; i++) {
     if (!scr_http_name_eq(c->hnames[i], name)) continue;
-    if (c->hraw[i] != NULL) return scr_dyn_retain(c->hraw[i]);
+    if (c->hraw[i] != NULL) return scr_http_hraw_copy(c->hraw[i]);
     return scr_dyn_new_str(c->hvalues[i]);
   }
   return scr_dyn_retain(scr_dyn_undefined());
@@ -8507,7 +8519,7 @@ ScrDyn *scr_http_client_get_headers(ScrHttpClientReq *c) {
     for (size_t j = 0; j < len; j++)
       lower[j] = (char)tolower((unsigned char)c->hnames[i]->data[j]);
     lower[len] = '\0';
-    ScrDyn *v = c->hraw[i] != NULL ? scr_dyn_retain(c->hraw[i])
+    ScrDyn *v = c->hraw[i] != NULL ? scr_http_hraw_copy(c->hraw[i])
                                    : scr_dyn_new_str(c->hvalues[i]);
     scr_dyn_obj_set(out, lower, len, v);
     free(lower);

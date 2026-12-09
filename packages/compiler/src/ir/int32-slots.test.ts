@@ -730,3 +730,53 @@ test("proves a shared field-store DAG once per field", () => {
   expect(stores.names.has("length")).toBe(false);
   expect(fieldReads).toBeLessThanOrEqual(readLimit);
 });
+
+test("proves a chained field store graph once per field", () => {
+  // Each layer stores the previous layer's field twice, so a proof that
+  // re-walked every store would take 2^layer visits. The empty-array base
+  // makes every layer a real array.
+  const chained = (layers: number, base: IrExpr): IrModule => {
+    const fields = Array.from({ length: layers + 1 }, (_, i) => `f${i}`);
+    const self = (): IrExpr => ref("this", obj("Chain"));
+    const ctor = fn(
+      "%Chain.constructor",
+      [{ id: "this", type: obj("Chain") }],
+      [set(self(), "Chain", "f0", base)],
+    );
+    const body: IrStmt[] = [];
+    for (let i = 1; i <= layers; i++) {
+      body.push(set(self(), "Chain", `f${i}`, get(self(), "Chain", `f${i - 1}`)));
+      body.push(set(self(), "Chain", `f${i}`, get(self(), "Chain", `f${i - 1}`)));
+    }
+    const init = fn("%Chain.init", [{ id: "this", type: obj("Chain") }], body);
+    const lengthWrite = fn(
+      "%use",
+      [],
+      [
+        stmt({
+          loc,
+          kind: "libCall",
+          fn: "dyn.arrayLengthSet",
+          // The write's receiver and value are checked-dynamic in the IR the
+          // lowering produces for a dyn-typed receiver.
+          args: [
+            { ...get(self(), "Chain", `f${layers}`), type: DYN } as IrExpr,
+            { loc, kind: "strLit", value: "length", type: STRING },
+            { ...num(3), type: DYN } as IrExpr,
+          ],
+          type: VOID,
+        } as IrExpr),
+      ],
+    );
+    return mod([cls("Chain", fields)], [ctor, init, lengthWrite]);
+  };
+  const arrayBase: IrExpr = { loc, kind: "dynArrLit", elems: [], type: DYN };
+  const proven = dynamicFieldStores(chained(30, arrayBase));
+  expect(proven.all).toBe(false);
+  // The receiver is proven a real array, so its length write is not a
+  // dynamic property store.
+  expect(proven.names.has("length")).toBe(false);
+  // A base that is not an array keeps the conservative answer.
+  const other = dynamicFieldStores(chained(30, num(0)));
+  expect(other.names.has("length")).toBe(true);
+});

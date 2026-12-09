@@ -437,6 +437,21 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     lowererFields: [],
   },
   {
+    name: "builtin-prototype-computed-writes",
+    file: `${SRC}/frontend/lowering/builtin-member-writes.ts`,
+    symbol: "builtinUnknownKeyPrototypeWrites",
+    source: "syntax",
+    scope: "program",
+    setBy:
+      "a write of a member of a built-in prototype under a key the source does not spell out (`Object.defineProperty(Map.prototype, key, …)`, `Map.prototype[key] = f`), anywhere in a program",
+    gates:
+      "whether a map's `values().next().value` / `keys().next().value` chain keeps its direct-storage fold or is refused (SC1090): the write can name the member the chain reads",
+    narrower:
+      "the key, once a computed key that resolves to a literal (a constant join) is folded; and the site, by reading the member from the map itself",
+    tracked: null,
+    lowererFields: ["builtinUnknownKeyPrototypeWrites"],
+  },
+  {
     name: "node-stream-modes",
     file: `${SRC}/frontend/lowering/lowerer.ts`,
     symbol: "requiresGeneralNodeStreams",

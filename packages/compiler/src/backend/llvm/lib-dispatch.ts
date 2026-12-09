@@ -1674,12 +1674,23 @@ export function emitLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
       );
       const handle = host.B.tmp();
       host.B.line(`${handle} = load i64, ptr ${handleSlot}`);
+      // A rejected begin (budget exhausted) returns a settled rejection
+      // promise and a zero handle. Do not call the host handler: untracked
+      // host I/O would bypass admission and backpressure.
+      const empty = host.B.tmp();
+      const dispatchLabel = host.B.newLabel("op.dispatch");
+      const doneLabel = host.B.newLabel("op.admit.done");
+      host.B.line(`${empty} = icmp eq i64 ${handle}, 0`);
+      host.B.condBr(empty, doneLabel, dispatchLabel);
+      host.B.startBlock(dispatchLabel);
       // The import is a host callback: its handler must not re-enter an
       // ordinary export while the promise is being created (the same
       // bracket the native host-operation dispatch uses).
       host.B.line(`call void @scr_library_callback_begin()`);
       host.B.line(`call void @${importSym}(i64 ${handle}, ptr ${data}, i32 ${len})`);
       host.B.line(`call void @scr_library_callback_end()`);
+      host.B.br(doneLabel);
+      host.B.startBlock(doneLabel);
       return host.own({ name: promise, type: e.type });
     }
     const payload =

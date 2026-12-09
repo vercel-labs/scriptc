@@ -24,6 +24,18 @@
     { "export": "run", "symbol": "whl_run", "params": [], "returns": "void" },
     { "export": "summary", "symbol": "whl_summary", "params": [], "returns": "f64" },
     { "export": "begin", "symbol": "whl_begin", "params": [], "returns": "void" },
-    { "export": "churn", "symbol": "whl_churn", "params": [], "returns": "f64" }
+    { "export": "churn", "symbol": "whl_churn", "params": [], "returns": "f64" },
+    {
+      "export": "overflowBudget",
+      "symbol": "whl_overflow_budget",
+      "params": [],
+      "returns": "void"
+    },
+    {
+      "export": "overflowBudgetResult",
+      "symbol": "whl_overflow_budget_result",
+      "params": [],
+      "returns": "f64"
+    }
   ]
 }

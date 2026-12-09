@@ -50,3 +50,18 @@ export function churn(): number {
   }
   return caught;
 }
+
+let budgetRejected = 0;
+
+export async function overflowBudget(): Promise<void> {
+  for (let i = 0; i < 16; i++) void hostOperation("echo");
+  try {
+    await hostOperation("echo");
+  } catch {
+    budgetRejected = 1;
+  }
+}
+
+export function overflowBudgetResult(): number {
+  return budgetRejected;
+}

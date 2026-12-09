@@ -174,4 +174,25 @@ describe.skipIf(!hasZig || !hasWasmPack)("Wasm host-loop reactor", () => {
     expect(api.whl_churn()).toBe(80);
     expect(api.whl_loop_shutdown()).toBe(0);
   });
+
+  test("budget rejection never dispatches handle 0 to the host", () => {
+    let echoCalls = 0;
+    let api!: Record<string, any>;
+    ({ api } = instantiate({
+      echo: () => {
+        echoCalls++;
+      },
+      panic: (ptr, len) => {
+        throw new Error(new TextDecoder().decode(new Uint8Array(api.memory.buffer, ptr, len)));
+      },
+    }));
+    expect(api.whl_loop_init()).toBe(0);
+    api.whl_overflow_budget();
+    for (let i = 0; i < 100 && api.whl_overflow_budget_result() === 0; i++) {
+      if (api.whl_loop_step(-1) < 0) throw new Error("step failed");
+    }
+    expect(api.whl_overflow_budget_result()).toBe(1);
+    expect(echoCalls).toBe(16);
+    expect(api.whl_loop_shutdown()).toBe(0);
+  });
 });

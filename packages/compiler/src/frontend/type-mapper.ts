@@ -9352,21 +9352,28 @@ function unionDiscriminant(
       byTag.set(tag, grouped);
     }
     if (complete) {
-      return {
-        field: ts.symbolName(candidate),
-        cases: [...byTag]
-          .sort(([a], [b]) => a - b)
-          .map(([tag, values]) => ({
-            tag,
-            values: values.sort((a, b) =>
-              JSON.stringify(a) < JSON.stringify(b)
-                ? -1
-                : JSON.stringify(a) > JSON.stringify(b)
-                  ? 1
-                  : 0,
-            ),
-          })),
-      };
+      const cases = [...byTag]
+        .sort(([a], [b]) => a - b)
+        .map(([tag, values]) => ({
+          tag,
+          values: values.sort((a, b) =>
+            JSON.stringify(a) < JSON.stringify(b)
+              ? -1
+              : JSON.stringify(a) > JSON.stringify(b)
+                ? 1
+                : 0,
+          ),
+        }));
+      // Every record arm must own a case. A generic instantiation can add
+      // record arms the mapped parts do not cover (the type parameter's
+      // instantiation beside the substituted union's arms): a discriminant
+      // over the covered arms alone cannot dispatch the others, and the
+      // union keeps its structural boundary behavior instead.
+      const covered = new Set(cases.map((entry) => entry.tag));
+      for (let tag = 0; tag < arms.length; tag++) {
+        if (arms[tag]!.kind === "record" && !covered.has(tag)) return undefined;
+      }
+      return { field: ts.symbolName(candidate), cases };
     }
   }
   return undefined;

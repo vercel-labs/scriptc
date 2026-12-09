@@ -1670,6 +1670,12 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
           arm.kind === "set" ||
           arm.kind === "record" ||
           arm.kind === "array" ||
+          // A Date is the scalar date kind, not a class instance: a
+          // compiled Date carries its time value and holds no per-class
+          // layout, so it is never an instance of a program class (a
+          // declared class extending Date is an object-kind arm of its
+          // own, with the prototype test below).
+          arm.kind === "date" ||
           arm.kind === "f64" ||
           arm.kind === "string" ||
           arm.kind === "bool" ||

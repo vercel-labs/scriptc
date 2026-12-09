@@ -87,8 +87,7 @@ function lowerProxyArgument(
       t.kind === "record" ||
       t.kind === "array" ||
       t.kind === "object" ||
-      (t.kind === "union" &&
-        (lowerer.unions.get(t.unionId)?.arms.some(referenceArm) ?? false));
+      (t.kind === "union" && (lowerer.unions.get(t.unionId)?.arms.some(referenceArm) ?? false));
     if (type.kind !== "bytes" && referenceArm(type)) value = { ...value, liveRef: true };
   }
   if (index === 1 && value.kind === "dynFrom") {

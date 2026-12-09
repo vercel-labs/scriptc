@@ -1115,7 +1115,16 @@ export function emitDynamicExpr(
           // Array.isArray: a native array answers inline; a capsule or a
           // Proxy asks scr_dyn_is_array, which follows the target chain and
           // throws for a revoked Proxy. `instanceof Array` stays a
-          // prototype-chain walk and runs the getPrototypeOf trap.
+          // prototype-chain walk and runs the getPrototypeOf trap. The
+          // helper lives in the Proxy build of the runtime, so a program
+          // without that build keeps the capsule-only test.
+          if (!host.runtimeFeatures.nativeProxy) {
+            test = orNativeRef(oneOf([DYN_KIND.ARR]), "scr_dyn_ref_is_array");
+            if (!e.negated) return { name: test, type: e.type };
+            const neg = B.tmp();
+            B.line(`${neg} = xor i1 ${test}, true`);
+            return { name: neg, type: e.type };
+          }
           const array = oneOf([DYN_KIND.ARR]);
           const asks = oneOf([DYN_KIND.TYPED_REF, DYN_KIND.PROXY]);
           const answer = B.slot();

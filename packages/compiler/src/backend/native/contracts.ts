@@ -303,6 +303,9 @@ export interface CcOptions {
    * data property (`fn.call = f`; that build of scr_json.c and
    * scr_dyn_invoke.c). */
   fnMemberProps?: boolean;
+  /** The program constructs a Proxy: the runtime compiles scr_dyn_proxy.c
+   * (the SCR_NATIVE_PROXY build) in place of scr_json.c. */
+  nativeProxy?: boolean;
   /** The BYTE-data spellings of the options write and
    * fs.promises.writeFile: compiles scr_fs_bytes_write.c. */
   fsBytesWrites?: boolean;

@@ -5155,6 +5155,10 @@ ScrDyn *scr_dyn_set_prototype(ScrDyn *object, ScrDyn *prototype) {
       scr_dyn_release(target_proto);
       return NULL;
     }
+    if (object->v.proxy.target == NULL) {
+      scr_dyn_release(target_proto);
+      return ok ? scr_dyn_retain(object) : NULL;
+    }
     if (!ok) {
       scr_dyn_release(target_proto);
       static const char message[] = "'setPrototypeOf' on proxy: trap returned falsish";
@@ -5532,6 +5536,7 @@ ScrDyn *scr_dyn_prevent_extensions(ScrDyn *object) {
       scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
       return NULL;
     }
+    if (object->v.proxy.target == NULL) return scr_dyn_retain(object);
     if (scr_dyn_is_extensible(object->v.proxy.target)) {
       static const char message[] =
           "'preventExtensions' on proxy: trap returned truish but the proxy target is extensible";
@@ -5578,13 +5583,17 @@ bool scr_dyn_is_extensible(ScrDyn *object) {
   if (object->kind == SCR_DYN_PROXY) {
     ScrDyn *trap = scr_dyn_proxy_trap(object, "isExtensible");
     if (scr_exc_pending()) return false;
-    bool target = scr_dyn_is_extensible(object->v.proxy.target);
-    if (!trap) return target;
+    if (!trap) return scr_dyn_is_extensible(object->v.proxy.target);
     ScrDyn *args[] = { object->v.proxy.target };
     ScrDyn *answer = scr_dyn_proxy_call(object, trap, args, 1, "isExtensible");
     bool ok = answer && scr_dyn_truthy(answer);
     scr_dyn_release(answer);
     if (scr_exc_pending()) return false;
+    if (object->v.proxy.target == NULL) return ok;
+    /* [[IsExtensible]] is asked of the target AFTER the trap ran: a trap
+     * that prevents extensions itself (and answers false) agrees with the
+     * target it just changed. */
+    bool target = scr_dyn_is_extensible(object->v.proxy.target);
     if (ok != target) {
       ScrJsonBuf msg;
       scr_jb_init(&msg);
@@ -5876,8 +5885,9 @@ ScrDyn *scr_dyn_proxy_revocable(const ScrDyn *target, const ScrDyn *handler) {
   ScrDyn *proxy = scr_dyn_proxy_new(target, handler);
   if (proxy == NULL) return NULL;
   ScrClosure *closure = scr_closure_new(NULL, 1);
-  closure->caps[0] = scr_box_new_obj(scr_dyn_retain_v, scr_dyn_release_v, NULL);
-  scr_box_set_ref(closure->caps[0], proxy);
+  closure->caps[0] = scr_box_new_obj(scr_dyn_retain_v, scr_dyn_release_v, scr_dyn_trace_v);
+  /* The capture and the returned object each own a retained reference. */
+  scr_box_set_ref(closure->caps[0], scr_dyn_retain(proxy));
   ScrDyn *revoke = scr_dyn_new_func(closure, scr_dyn_proxy_revoke_call, 0, "()", "revoke");
   ScrStr *proxy_name = scr_str_new("proxy", 5);
   ScrStr *revoke_name = scr_str_new("revoke", 6);
@@ -5925,7 +5935,11 @@ static ScrDyn *scr_dyn_proxy_trap(const ScrDyn *proxy, const char *name) {
     scr_dyn_proxy_revoked(name);
     return NULL;
   }
-  ScrDyn *method = scr_dyn_proxy_handler_get(proxy->v.proxy.handler, name);
+  /* GetMethod can run a handler getter that revokes the proxy, releasing
+   * the handler; hold the snapshot until the lookup finishes. */
+  ScrDyn *handler = scr_dyn_retain(proxy->v.proxy.handler);
+  ScrDyn *method = scr_dyn_proxy_handler_get(handler, name);
+  scr_dyn_release(handler);
 #else
   ScrDyn *method = scr_dyn_obj_read(proxy->v.proxy.handler, name, strlen(name));
 #endif
@@ -5957,11 +5971,16 @@ static ScrDyn *scr_dyn_proxy_trap(const ScrDyn *proxy, const char *name) {
 #ifdef SCR_NATIVE_PROXY
 static ScrDyn *scr_dyn_proxy_call(const ScrDyn *proxy, ScrDyn *trap, ScrDyn *const *args, size_t argc,
                                   const char *name) {
+  /* Snapshot both children: a trap may call revoke(), which clears the
+   * proxy's target and handler fields. The snapshot keeps the operation's
+   * target and handler alive for the call and the commit below. */
+  ScrDyn *handler = scr_dyn_retain(proxy->v.proxy.handler);
+  ScrDyn *target = scr_dyn_retain(proxy->v.proxy.target);
   ScrDyn *result;
   bool class_handler =
-      proxy->v.proxy.handler->kind == SCR_DYN_TYPED_REF &&
-      proxy->v.proxy.handler->v.typed_ref.type_key_len >= 7 &&
-      memcmp(proxy->v.proxy.handler->v.typed_ref.type_key, "object:", 7) == 0;
+      handler->kind == SCR_DYN_TYPED_REF &&
+      handler->v.typed_ref.type_key_len >= 7 &&
+      memcmp(handler->v.typed_ref.type_key, "object:", 7) == 0;
   if (class_handler && scr_dyn_invoke_fn != NULL) {
     /* A class handler's trap runs as a method of the instance: the class
      * dispatch binds the native instance as `this` without copying it, so a
@@ -5969,27 +5988,28 @@ static ScrDyn *scr_dyn_proxy_call(const ScrDyn *proxy, ScrDyn *trap, ScrDyn *con
      * The invoke unit installs the pointer when the program links it (every
      * program that writes dyn.proxyNew does); the direct symbol would make
      * scr_json.o unlinkable for programs that never link it. */
-    result = scr_dyn_invoke_fn((ScrDyn *)proxy->v.proxy.handler, name, args, argc, "Proxy trap");
+    result = scr_dyn_invoke_fn(handler, name, args, argc, "Proxy trap");
     scr_dyn_release(trap);
   } else {
-    scr_dyn_this_push_dyn(proxy->v.proxy.handler);
+    scr_dyn_this_push_dyn(handler);
     result = scr_dyn_call(trap, args, argc, "Proxy trap");
     scr_dyn_this_pop();
     scr_dyn_release(trap);
   }
   /* A trap that mutates its handler (`this.log.push(...)`) writes the
    * handler's materialized view; commit it back to the native instance so
-   * the next operation and the program's own reads see the change. */
-  /* A class handler's trap runs against the native instance, so its writes
-   * are already there; committing the stale materialized view would undo
-   * them. A record handler's dynamic writes live in its view. */
-  if (proxy->v.proxy.handler->kind == SCR_DYN_TYPED_REF && !class_handler && !scr_exc_pending())
-    scr_dyn_typed_ref_commit((ScrDyn *)proxy->v.proxy.handler);
+   * the next operation and the program's own reads see the change. A class
+   * handler's writes already hit the native instance, so its stale view is
+   * not committed. */
+  if (handler->kind == SCR_DYN_TYPED_REF && !class_handler && !scr_exc_pending())
+    scr_dyn_typed_ref_commit(handler);
   /* The same for a typed target: a trap forwarding Reflect.set or
    * defineProperty writes the target's materialized view, and the commit
    * carries the mutation to the native object the program holds. */
-  if (scr_dyn_proxy_typed_target(proxy->v.proxy.target) && !scr_exc_pending())
-    scr_dyn_typed_ref_commit((ScrDyn *)proxy->v.proxy.target);
+  if (scr_dyn_proxy_typed_target(target) && !scr_exc_pending())
+    scr_dyn_typed_ref_commit(target);
+  scr_dyn_release(handler);
+  scr_dyn_release(target);
 #else
 static ScrDyn *scr_dyn_proxy_call(const ScrDyn *proxy, ScrDyn *trap, ScrDyn *const *args, size_t argc) {
   scr_dyn_this_push_dyn(proxy->v.proxy.handler);
@@ -6217,6 +6237,7 @@ static ScrDyn *scr_dyn_proxy_get_receiver_held(const ScrDyn *proxy, const ScrStr
 #endif
   scr_dyn_release(property);
 #ifdef SCR_NATIVE_PROXY
+  if (proxy->v.proxy.target == NULL) return result;
   ScrDyn *descriptor = scr_dyn_proxy_target_descriptor(proxy, key);
   if (result && descriptor->kind == SCR_DYN_OBJ &&
       !scr_dyn_proxy_descriptor_flag(descriptor, "configurable", 12)) {
@@ -6286,6 +6307,7 @@ static bool scr_dyn_proxy_has_held(const ScrDyn *proxy, const ScrStr *key) {
   bool has = result && scr_dyn_truthy(result);
   scr_dyn_release(result);
 #ifdef SCR_NATIVE_PROXY
+  if (proxy->v.proxy.target == NULL) return has;
   ScrDyn *descriptor = scr_dyn_proxy_target_descriptor(proxy, key);
   if (!scr_exc_pending() && !has && !scr_dyn_proxy_descriptor_absent(descriptor)) {
     bool configurable = scr_dyn_proxy_descriptor_flag(descriptor, "configurable", 12);
@@ -6578,7 +6600,9 @@ static ScrDyn *scr_dyn_proxy_own_descriptor_held(const ScrDyn *value, const ScrS
     desc = view;
   }
 #ifdef SCR_NATIVE_PROXY
-  ScrDyn *target_desc = scr_dyn_own_descriptor(value->v.proxy.target, key);
+  ScrDyn *target_desc =
+      value->v.proxy.target != NULL ? scr_dyn_own_descriptor(value->v.proxy.target, key)
+                                    : scr_dyn_retain(scr_dyn_undefined());
   bool target_present = target_desc && !scr_dyn_proxy_descriptor_absent(target_desc);
   bool target_configurable =
       !target_present || scr_dyn_proxy_descriptor_flag(target_desc, "configurable", 12);
@@ -6822,6 +6846,7 @@ static void scr_dyn_proxy_set_held(ScrDyn *proxy, ScrStr *key, ScrDyn *value) {
     return;
   }
 #ifdef SCR_NATIVE_PROXY
+  if (proxy->v.proxy.target == NULL) { scr_dyn_release(result); return; }
   ScrDyn *descriptor = scr_dyn_proxy_target_descriptor(proxy, key);
   if (!scr_exc_pending() && descriptor->kind == SCR_DYN_OBJ &&
       !scr_dyn_proxy_descriptor_flag(descriptor, "configurable", 12)) {
@@ -6910,6 +6935,7 @@ static void scr_dyn_proxy_delete_held(ScrDyn *proxy, const ScrStr *key) {
   bool ok = result && scr_dyn_truthy(result);
   scr_dyn_release(result);
   if (scr_exc_pending() || !ok) return false;
+  if (proxy->v.proxy.target == NULL) return true;
   ScrDyn *descriptor = scr_dyn_proxy_target_descriptor(proxy, key);
   if (!scr_exc_pending() && !scr_dyn_proxy_descriptor_absent(descriptor) &&
       (!scr_dyn_proxy_descriptor_flag(descriptor, "configurable", 12) ||
@@ -15144,10 +15170,98 @@ static bool scr_dyn_key_probe_computed(const ScrDyn *value, const ScrDyn *raw_ke
       return out;
     }
     if (mode != 0) {
-      /* The descriptor traps for symbols go through the target's own
-       * descriptor path until the symbol descriptor API is shared. */
-      scr_dyn_release(trap);
-      bool out = scr_dyn_key_probe_computed(target, key, mode);
+      /* Object.hasOwn and propertyIsEnumerable go through the Proxy's
+       * [[GetOwnProperty]]: honor the descriptor trap's answer, its
+       * exceptions, and the target invariants. */
+      ScrDyn *args_desc[] = { (ScrDyn *)target, key };
+      ScrDyn *desc = scr_dyn_proxy_call(value, trap, args_desc, 2, "getOwnPropertyDescriptor");
+      if (scr_exc_pending()) {
+        scr_dyn_release(key);
+        return false;
+      }
+      if (value->v.proxy.target == NULL) {
+        bool out = desc != NULL && desc->kind == SCR_DYN_OBJ &&
+                   (mode == 1 || scr_dyn_proxy_descriptor_flag(desc, "enumerable", 10));
+        scr_dyn_release(desc);
+        scr_dyn_release(key);
+        return out;
+      }
+      if (desc != NULL && desc->kind == SCR_DYN_TYPED_REF) {
+        ScrDyn *view = scr_dyn_typed_ref_materialize(desc);
+        scr_dyn_release(desc);
+        desc = view;
+        if (desc == NULL && !scr_exc_pending()) {
+          static const char msg[] =
+              "'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined";
+          scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
+        }
+      }
+      bool absent = desc == NULL || desc->kind == SCR_DYN_UNDEF;
+      if (!absent && desc->kind != SCR_DYN_OBJ) {
+        scr_dyn_release(desc);
+        scr_dyn_release(key);
+        static const char msg[] =
+            "'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined";
+        scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
+        return false;
+      }
+      /* The target's own descriptor decides the probes' invariants. */
+      bool target_present = false, target_nonconfigurable = false;
+      bool target_accessor = false;
+      if (key->kind == SCR_DYN_STR) {
+        ScrDyn *target_desc = scr_dyn_own_descriptor(target, key->v.str);
+        if (target_desc == NULL) {
+          scr_dyn_release(desc);
+          scr_dyn_release(key);
+          return false;
+        }
+        target_present = !scr_dyn_proxy_descriptor_absent(target_desc);
+        if (target_present) {
+          target_nonconfigurable =
+              !scr_dyn_proxy_descriptor_flag(target_desc, "configurable", 12);
+          target_accessor = scr_dyn_obj_get(target_desc, "get", 3) != NULL ||
+                            scr_dyn_obj_get(target_desc, "set", 3) != NULL;
+        }
+        scr_dyn_release(target_desc);
+      } else {
+        ScrDynEntry *entry = scr_dyn_own_symbol_entry(target, key);
+        target_present = entry != NULL;
+        target_nonconfigurable = entry != NULL && !entry->configurable;
+        target_accessor = entry != NULL && entry->accessor;
+      }
+      if (absent && target_present && target_nonconfigurable) {
+        ScrStr *shown;
+        if (key->kind == SCR_DYN_STR) shown = scr_str_new(key->v.str->data, key->v.str->len);
+        else shown = key->v.symbol.render(key->v.symbol.value);
+        scr_dyn_release(desc);
+        scr_dyn_release(key);
+        ScrJsonBuf msg;
+        scr_jb_init(&msg);
+        scr_jb_puts(&msg,
+                    "'getOwnPropertyDescriptor' on proxy: trap returned undefined for property '");
+        scr_jb_write(&msg, shown->data, shown->len);
+        scr_jb_puts(&msg, "' which is non-configurable in the proxy target");
+        scr_str_release(shown);
+        scr_throw_error(SCR_ERR_TYPE, scr_jb_finish(&msg));
+        return false;
+      }
+      bool out = false;
+      if (!absent && desc->kind == SCR_DYN_OBJ) {
+        bool configurable = scr_dyn_proxy_descriptor_flag(desc, "configurable", 12);
+        bool accessor = scr_dyn_obj_get(desc, "get", 3) != NULL ||
+                        scr_dyn_obj_get(desc, "set", 3) != NULL;
+        if (target_present && target_nonconfigurable &&
+            (configurable || accessor != target_accessor)) {
+          scr_dyn_release(desc);
+          scr_dyn_release(key);
+          scr_dyn_proxy_invariant();
+          return false;
+        }
+        out = mode == 1
+                  ? true
+                  : scr_dyn_proxy_descriptor_flag(desc, "enumerable", 10);
+      }
+      scr_dyn_release(desc);
       scr_dyn_release(key);
       return out;
     }
@@ -15155,6 +15269,10 @@ static bool scr_dyn_key_probe_computed(const ScrDyn *value, const ScrDyn *raw_ke
     ScrDyn *result = scr_dyn_proxy_call(value, trap, args, 2, "has");
     bool found = result && scr_dyn_truthy(result);
     scr_dyn_release(result);
+    if (value->v.proxy.target == NULL) {
+      scr_dyn_release(key);
+      return !scr_exc_pending() && found;
+    }
     if (!scr_exc_pending() && !found) {
       bool nonconfigurable = false;
       if (key->kind == SCR_DYN_STR) {
@@ -15457,6 +15575,7 @@ static ScrDyn *scr_dyn_proxy_define_property(ScrDyn *proxy, ScrDyn *key, ScrDyn 
     scr_throw_error(SCR_ERR_TYPE, scr_jb_finish(&msg));
     return NULL;
   }
+  if (proxy->v.proxy.target == NULL) return scr_dyn_retain(proxy);
   bool extensible = scr_dyn_is_extensible(target);
   ScrDyn *target_desc = key->kind == SCR_DYN_STR ? scr_dyn_own_descriptor(target, key->v.str) : NULL;
   bool target_present = target_desc != NULL && !scr_dyn_proxy_descriptor_absent(target_desc);
@@ -25612,6 +25731,7 @@ static ScrDyn *scr_dyn_proxy_key_list(const ScrDyn *v) {
   }
   scr_dyn_release(raw);
   const ScrDyn *target = v->v.proxy.target;
+  if (target == NULL) return keys;
 #ifdef SCR_NATIVE_PROXY
   bool extensible = scr_dyn_is_extensible((ScrDyn *)target);
   /* Every non-configurable own key must be reported. */
@@ -27294,6 +27414,12 @@ bool scr_dyn_has_own(const ScrDyn *v, const ScrStr *key) {
 
 bool scr_dyn_property_is_enumerable(const ScrDyn *value, const ScrStr *key) {
   if (scr_dyn_class_reflection_fence(value)) return false;
+  if (value->kind == SCR_DYN_PROXY) {
+    ScrDyn *probe = scr_dyn_new_str((ScrStr *)key);
+    bool out = scr_dyn_key_probe_computed(value, probe, 2);
+    scr_dyn_release(probe);
+    return out;
+  }
 #ifdef SCR_JS_OBJECT_MODEL
   if (SCR_HP(value)) {
     bool out;

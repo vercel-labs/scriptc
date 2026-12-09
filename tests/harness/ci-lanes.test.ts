@@ -24,6 +24,22 @@ type Selection = { on: Record<string, boolean>; reasons: string[] };
 const lanesOf = (files: string[], lines: { file: string; text: string }[] = []) =>
   (select(files, lines) as Selection).on;
 
+// The table below states the lanes a change turns on; every lane it does not name is off.
+const ALL_LANES = [
+  "linux",
+  "macos",
+  "effects",
+  "bootstrap",
+  "profile",
+  "islands",
+  "self_build",
+  "ir_contract",
+  "frontend_python",
+  "frontend_go",
+] as const;
+const withDefaults = (expected: Record<string, boolean | undefined>) =>
+  Object.fromEntries(ALL_LANES.map((lane) => [lane, expected[lane] ?? false]));
+
 test.each([
   [
     "a compiler change",
@@ -88,6 +104,80 @@ test.each([
       profile: true,
       islands: false,
       self_build: false,
+    },
+  ],
+  [
+    "a Python frontend change",
+    ["frontends/python/prog.py"],
+    {
+      frontend_python: true,
+    },
+  ],
+  [
+    "the Python conformance corpus",
+    ["conformance/python/m1/hello.py"],
+    {
+      frontend_python: true,
+    },
+  ],
+  [
+    "a Go frontend change",
+    ["frontends/go/main.go"],
+    {
+      frontend_go: true,
+    },
+  ],
+  [
+    "the Go conformance corpus",
+    ["conformance/go/m1/hello.go"],
+    {
+      frontend_go: true,
+    },
+  ],
+  [
+    "the IR types",
+    ["packages/compiler/src/ir/ir.ts"],
+    {
+      linux: true,
+      ir_contract: true,
+      frontend_python: true,
+      frontend_go: true,
+    },
+  ],
+  [
+    "the experimental IR entry",
+    ["packages/experimental/src/index.ts"],
+    {
+      linux: true,
+      ir_contract: true,
+      frontend_python: true,
+      frontend_go: true,
+    },
+  ],
+  [
+    "the IR format document",
+    ["docs/content/docs/ir-format.mdx"],
+    {
+      ir_contract: true,
+      frontend_python: true,
+      frontend_go: true,
+    },
+  ],
+  [
+    "the IR conformance fixtures",
+    ["conformance/ir/golden/empty.json"],
+    {
+      ir_contract: true,
+      frontend_python: true,
+      frontend_go: true,
+    },
+  ],
+  [
+    "a frontend change beside a TypeScript test",
+    ["frontends/python/prog.py", "packages/compiler/test/emit.test.ts"],
+    {
+      linux: true,
+      frontend_python: true,
     },
   ],
   [
@@ -322,6 +412,9 @@ test.each([
       profile: true,
       islands: true,
       self_build: true,
+      ir_contract: true,
+      frontend_python: true,
+      frontend_go: true,
     },
   ],
   [
@@ -335,6 +428,9 @@ test.each([
       profile: true,
       islands: true,
       self_build: true,
+      ir_contract: true,
+      frontend_python: true,
+      frontend_go: true,
     },
   ],
   [
@@ -348,6 +444,9 @@ test.each([
       profile: true,
       islands: true,
       self_build: true,
+      ir_contract: true,
+      frontend_python: true,
+      frontend_go: true,
     },
   ],
   [
@@ -361,6 +460,9 @@ test.each([
       profile: true,
       islands: true,
       self_build: true,
+      ir_contract: true,
+      frontend_python: true,
+      frontend_go: true,
     },
   ],
   [
@@ -374,6 +476,9 @@ test.each([
       profile: true,
       islands: true,
       self_build: true,
+      ir_contract: true,
+      frontend_python: true,
+      frontend_go: true,
     },
   ],
   [
@@ -387,10 +492,68 @@ test.each([
       profile: true,
       islands: true,
       self_build: true,
+      ir_contract: true,
+      frontend_python: true,
+      frontend_go: true,
     },
   ],
 ])("CI lanes for %s", (_name, files, expected) => {
-  expect(lanesOf(files)).toEqual(expected);
+  expect(lanesOf(files)).toEqual(withDefaults(expected as Record<string, boolean>));
+});
+
+test("the frontend lanes isolate in both directions", () => {
+  // A TypeScript-only change starts none of the contract lanes.
+  for (const file of [
+    "packages/compiler/src/backend/emit.ts",
+    "packages/compiler/test/emit.test.ts",
+    "tests/corpus/1234-example.ts",
+  ]) {
+    const on = lanesOf([file]);
+    expect(on.ir_contract, file).toBe(false);
+    expect(on.frontend_python, file).toBe(false);
+    expect(on.frontend_go, file).toBe(false);
+  }
+  // A Python-only or Go-only change runs its lane and no TypeScript lane.
+  const python = lanesOf(["frontends/python/prog.py"]);
+  const go = lanesOf(["conformance/go/m1/hello.go"]);
+  for (const lane of [
+    "linux",
+    "macos",
+    "effects",
+    "bootstrap",
+    "profile",
+    "islands",
+    "self_build",
+    "ir_contract",
+    "frontend_go",
+  ] as const)
+    expect(python[lane], lane).toBe(false);
+  expect(python.frontend_python).toBe(true);
+  for (const lane of [
+    "linux",
+    "macos",
+    "effects",
+    "bootstrap",
+    "profile",
+    "islands",
+    "self_build",
+    "ir_contract",
+    "frontend_python",
+  ] as const)
+    expect(go[lane], lane).toBe(false);
+  expect(go.frontend_go).toBe(true);
+  // Every IR-contract path starts all three contract lanes.
+  for (const file of [
+    "packages/compiler/src/ir/ir.ts",
+    "packages/experimental/ir.d.ts",
+    "docs/content/docs/ir-format.mdx",
+    "conformance/ir/golden/empty.json",
+  ]) {
+    const on = lanesOf([file]);
+    expect(on.ir_contract, file).toBe(true);
+    expect(on.frontend_python, file).toBe(true);
+    expect(on.frontend_go, file).toBe(true);
+  }
 });
 
 test("compiler and runtime changes sample one Effect shard; the Effect harness runs all sixteen", () => {

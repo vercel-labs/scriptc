@@ -29,5 +29,9 @@
     "tests/test262/**",
     "benchmarks/**",
     "examples/**",
+    // The optional frontends and the conformance corpora bring their own
+    // toolchains and formatters; the root JS/TS formatter does not own them.
+    "frontends/**",
+    "conformance/**",
   ],
 }

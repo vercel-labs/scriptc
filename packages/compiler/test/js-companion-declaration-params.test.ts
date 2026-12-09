@@ -1369,3 +1369,26 @@ export const handler = open
   expect(a).toBeDefined();
   expect(hasUndefinedArm(built.ir!, fieldTypes(built.ir!, a!).get("b")!)).toBe(true);
 });
+
+// A companion declaration types the parameter for callers, but a body that
+// writes it needs checked-dynamic storage: a valid reassignment stores
+// instead of throwing at the documented record slot.
+test("a body-written companion parameter keeps checked-dynamic storage", async () => {
+  const built = await build({
+    "host.mjs": `/** @param {{ ready: boolean; legacy: number }} config */
+export function open(config) {
+  config = { ready: true };
+  return config.ready
+}
+`,
+    "host.d.mts": `export declare function open(config: { ready: boolean }): boolean;
+`,
+    "main.mjs": `import { open } from './host.mjs'
+console.log(open({ ready: true }))
+`,
+  });
+  expect(built.ok).toBe(true);
+  expect(built.ir).not.toBeNull();
+  expect(built.statementsFailed).toBe(0);
+  expect(built.warnings).toEqual([]);
+});

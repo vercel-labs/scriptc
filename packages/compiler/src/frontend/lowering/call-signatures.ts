@@ -526,7 +526,15 @@ export function paramShape(lowerer: Lowerer, param: ts.ParameterDeclaration): Pa
   ) {
     const symbol = lowerer.resolveValueSymbol(param.name);
     const widened = symbol === null ? undefined : lowerer.runtimeOptionalBindingTypes.get(symbol);
-    if (widened?.kind === "dyn" && !hasDeclaredPublicShape(lowerer, param))
+    // A companion declaration keeps the documented record shape, but a
+    // parameter the body writes keeps the checked-dynamic storage that
+    // write needs: a valid reassignment stores instead of throwing at the
+    // record slot.
+    if (
+      widened?.kind === "dyn" &&
+      (!hasDeclaredPublicShape(lowerer, param) ||
+        (symbol !== null && lowerer.jsWidenedBindings.has(symbol)))
+    )
       return param.initializer !== undefined
         ? { type: DYN, mode: "omittable", bodyType: DYN }
         : { type: DYN, mode: param.questionToken ? "omittable" : "required" };

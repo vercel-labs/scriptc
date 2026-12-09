@@ -25,6 +25,8 @@
 #include "scr_message.h" /* the message format's wrapper hook */
 #include "scr_dyn_ops.h"
 
+#include <stddef.h>
+
 /* The consumer entry points, for units that hold a checked-dynamic value in
  * a typed container. This unit's constructor publishes the table before
  * main; a program without a dyn value never links the unit and leaves the
@@ -3717,6 +3719,10 @@ static int scr_dyn_small_ints_fill(void) {
   return 2;
 }
 
+/* A number as a dynamic value, or one of the shared immortal boxes for a small
+ * integer. A NaN is stored in its canonical form: a jsval word reads a bit
+ * pattern at or above the double limit as a tag, so an uncanonicalized payload
+ * must never travel in a box. */
 ScrDyn *scr_dyn_new_num(double n) {
   /* Preserve negative zero as a distinct payload. */
   if (n >= -128 && n <= 255) {
@@ -3726,6 +3732,10 @@ ScrDyn *scr_dyn_new_num(double n) {
       if (__builtin_expect(state != 2, 0)) state = scr_dyn_small_ints_fill();
       if (state == 2) return &scr_dyn_small_ints[value + 128];
     }
+  }
+  if (n != n) {
+    uint64_t bits = UINT64_C(0x7ff8000000000000);
+    memcpy(&n, &bits, sizeof bits);
   }
   ScrDyn *d = scr_dyn_leaf_alloc(SCR_DYN_NUM);
   d->v.num = n;
@@ -15108,45 +15118,83 @@ bool scr_dyn_truthy(const ScrDyn *d) {
   }
 }
 
-/* Bare `typeof v` on a dyn value: the dyn kind's JS answer (+1 string).
- * null answers "object" — JS's oldest wart, preserved. */
+/* The `typeof` answers as immortal statics (rc == SIZE_MAX, so retain and
+ * release are no-ops), in ScrStr's own layout: `raw` repeats ScrStr's field
+ * declarations, and every reader of the answer sees the capacity word, the
+ * proven-ASCII bit and the bytes written once through the union. */
+typedef union {
+  ScrStr str;
+  struct {
+    size_t rc;
+    size_t len;
+#if SCR_STR_HASH_CACHE
+    uint32_t cap : 31;
+    uint32_t ascii : 1;
+    uint32_t hash;
+#else
+    size_t cap : 31;
+    size_t ascii : 1;
+#endif
+    char data[10];
+  } raw;
+} ScrTypeofName;
+
+_Static_assert(offsetof(ScrStr, data) == offsetof(ScrTypeofName, raw.data),
+               "ScrTypeofName layout matches ScrStr");
+
+#if SCR_STR_HASH_CACHE
+#define SCR_TYPEOF_NAME(text) \
+  { .raw = { SIZE_MAX, sizeof text - 1, (uint32_t)(sizeof text - 1), 1, 0, text } }
+#else
+#define SCR_TYPEOF_NAME(text) \
+  { .raw = { SIZE_MAX, sizeof text - 1, sizeof text - 1, 1, text } }
+#endif
+static const ScrTypeofName scr_typeof_undefined = SCR_TYPEOF_NAME("undefined");
+static const ScrTypeofName scr_typeof_boolean = SCR_TYPEOF_NAME("boolean");
+static const ScrTypeofName scr_typeof_number = SCR_TYPEOF_NAME("number");
+static const ScrTypeofName scr_typeof_string = SCR_TYPEOF_NAME("string");
+static const ScrTypeofName scr_typeof_object = SCR_TYPEOF_NAME("object");
+static const ScrTypeofName scr_typeof_function = SCR_TYPEOF_NAME("function");
+static const ScrTypeofName scr_typeof_bigint = SCR_TYPEOF_NAME("bigint");
+static const ScrTypeofName scr_typeof_symbol = SCR_TYPEOF_NAME("symbol");
+
+/* Bare `typeof v` on a dyn value: a +1 string the caller always releases. The
+ * native kinds answer an immortal static, a Node-island handle delegates to
+ * scr_ni_dyn_ops->type_of and a typed ref may materialize first; null answers
+ * "object", JS's oldest wart. */
 ScrStr *scr_dyn_typeof(const ScrDyn *d) {
-  const char *s;
   if (d->kind == SCR_DYN_PROXY) return scr_dyn_typeof(d->v.proxy.target);
   if (d->kind == SCR_DYN_TYPED_REF) {
     if ((d->v.typed_ref.type_key_len >= 7 &&
          memcmp(d->v.typed_ref.type_key, "object:", 7) == 0) ||
         d->v.typed_ref.record || scr_dyn_typed_ref_array_ops(d))
-      return scr_str_new("object", 6);
+      return (ScrStr *)&scr_typeof_object.str;
     ScrDyn *materialized = scr_dyn_typed_ref_materialize(d);
     ScrStr *out = scr_dyn_typeof(materialized);
     scr_dyn_release(materialized);
     return out;
   }
 
-
   switch (d->kind) {
-  case SCR_DYN_UNDEF: s = "undefined"; break;
+  case SCR_DYN_UNDEF: return (ScrStr *)&scr_typeof_undefined.str;
   case SCR_DYN_HANDLE:
     if (scr_ni_dyn_handle(d)) return scr_ni_dyn_ops->type_of((ScrDyn *)d);
-    s = "object";
-    break;
+    return (ScrStr *)&scr_typeof_object.str;
   case SCR_DYN_NULL:
   case SCR_DYN_OBJ:
   case SCR_DYN_ARR:
   case SCR_DYN_BYTES:
   case SCR_DYN_PROMISE:
   case SCR_DYN_PROXY:
-  case SCR_DYN_TYPED_REF: s = "object"; break; /* handled above */
-  case SCR_DYN_BOOL: s = "boolean"; break;
-  case SCR_DYN_BIGINT: s = "bigint"; break;
-  case SCR_DYN_SYMBOL: s = "symbol"; break;
-  case SCR_DYN_NUM: s = "number"; break;
-  case SCR_DYN_STR: s = "string"; break;
-  case SCR_DYN_FUNC: s = "function"; break;
-  default: s = "undefined"; break;
+  case SCR_DYN_TYPED_REF: return (ScrStr *)&scr_typeof_object.str;
+  case SCR_DYN_BOOL: return (ScrStr *)&scr_typeof_boolean.str;
+  case SCR_DYN_BIGINT: return (ScrStr *)&scr_typeof_bigint.str;
+  case SCR_DYN_SYMBOL: return (ScrStr *)&scr_typeof_symbol.str;
+  case SCR_DYN_NUM: return (ScrStr *)&scr_typeof_number.str;
+  case SCR_DYN_STR: return (ScrStr *)&scr_typeof_string.str;
+  case SCR_DYN_FUNC: return (ScrStr *)&scr_typeof_function.str;
+  default: return (ScrStr *)&scr_typeof_undefined.str;
   }
-  return scr_str_new(s, strlen(s));
 }
 
 bool scr_dyn_is_callable(const ScrDyn *value) {

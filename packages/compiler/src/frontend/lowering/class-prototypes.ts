@@ -244,9 +244,13 @@ export function classPrototypeData(
     // gets no slot: lookup continues to the ancestors, and the concrete
     // descendants' prototypes carry the implementations.
     for (const [method, access] of lowerer.prototypeMethodAccesses) {
+      const declared = info.methods.get(method);
+      // A generic method has no vtable slot; its erased dynamic wrapper is
+      // the prototype value a checked-dynamic call dispatches to.
+      const generic = info.genericMethods?.has(method) === true;
       if (
-        !info.methods.has(method) ||
-        info.methods.get(method)?.abstract ||
+        (!declared && !generic) ||
+        declared?.abstract ||
         method.startsWith("get:") ||
         method.startsWith("set:")
       )

@@ -6179,6 +6179,47 @@ ScrDyn *scr_dyn_own_descriptor(const ScrDyn *value, const ScrStr *key) {
   return out;
 }
 
+/* V8's ToDetailString for a property-descriptor error's value: null,
+ * undefined, numbers, strings, booleans, arrays, symbols and objects with a
+ * class name (the value the message appends after ": " or ", "). */
+static void scr_dyn_descriptor_error_detail(ScrJsonBuf *b, const ScrDyn *value) {
+  if (value == NULL) { scr_jb_puts(b, "undefined"); return; }
+  switch (value->kind) {
+  case SCR_DYN_NULL: scr_jb_puts(b, "null"); break;
+  case SCR_DYN_UNDEF: scr_jb_puts(b, "undefined"); break;
+  case SCR_DYN_BOOL: scr_jb_puts(b, value->v.b ? "true" : "false"); break;
+  case SCR_DYN_NUM: {
+    char text[40];
+    size_t n = scr_f64_to_str(value->v.num, text);
+    scr_jb_write(b, text, n);
+    break;
+  }
+  case SCR_DYN_STR: scr_jb_write(b, value->v.str->data, value->v.str->len); break;
+  case SCR_DYN_ARR: scr_jb_puts(b, "[object Array]"); break;
+  case SCR_DYN_SYMBOL: {
+    ScrStr *rendered = value->v.symbol.render(value->v.symbol.value);
+    scr_jb_puts(b, "Symbol(");
+    scr_jb_write(b, rendered->data, rendered->len);
+    scr_jb_puts(b, ")");
+    scr_str_release(rendered);
+    break;
+  }
+  case SCR_DYN_OBJ:
+  case SCR_DYN_TYPED_REF: {
+    const char *name = scr_dyn_class_name(value);
+    if (name != NULL) {
+      scr_jb_puts(b, "#<");
+      scr_jb_puts(b, name);
+      scr_jb_puts(b, ">");
+    } else {
+      scr_jb_puts(b, "#<Object>");
+    }
+    break;
+  }
+  default: scr_jb_puts(b, "#<Object>"); break;
+  }
+}
+
 /* The [[GetOwnProperty]] answer for a property-key node (a string or a
  * symbol): the handler's getOwnPropertyDescriptor trap answers when it has
  * one, the target answers when there is none, and a trap's answer is
@@ -6231,36 +6272,73 @@ static ScrDyn *scr_dyn_proxy_own_descriptor_key_held(const ScrDyn *value, ScrDyn
     scr_dyn_release(desc);
     return NULL;
   }
-  ScrDyn *getter = scr_dyn_obj_read_receiver(desc, "get", 3, desc);
-  ScrDyn *setter = scr_dyn_obj_read_receiver(desc, "set", 3, desc);
-  ScrDyn *data = scr_dyn_obj_read_receiver(desc, "value", 5, desc);
-  ScrDyn *writable = scr_dyn_obj_read_receiver(desc, "writable", 8, desc);
-  ScrDyn *enumerable = scr_dyn_obj_read_receiver(desc, "enumerable", 10, desc);
-  ScrDyn *configurable = scr_dyn_obj_read_receiver(desc, "configurable", 12, desc);
-  /* An undefined field is the absent field ToPropertyDescriptor treats it
-   * as; keep that distinction for the checks below. */
-  ScrDyn *fields[] = {getter, setter, data, writable, enumerable, configurable};
-  for (size_t i = 0; i < sizeof fields / sizeof fields[0]; i++) {
-    if (fields[i] != NULL && fields[i]->kind == SCR_DYN_UNDEF) {
-      scr_dyn_release(fields[i]);
-      fields[i] = NULL;
+  /* ToPropertyDescriptor: each field is tested with HasProperty (which
+   * walks the prototype chain) and read with a Get only when present, in
+   * the specification's order — enumerable, configurable, value, writable,
+   * get, set. A getter that throws stops the walk, so later fields never
+   * run. Presence, not the value, decides accessor/data: an explicitly
+   * undefined `get` is present (and fails the callable check below), and an
+   * explicitly undefined `value` is a data field. */
+  static const char *const field_names[6] = {"enumerable", "configurable", "value",
+                                             "writable", "get", "set"};
+  static const size_t field_lens[6] = {10, 12, 5, 8, 3, 3};
+  ScrDyn *fields[6] = {NULL, NULL, NULL, NULL, NULL, NULL};
+  bool present[6] = {false, false, false, false, false, false};
+  for (size_t i = 0; i < 6; i++) {
+    ScrStr *name = scr_str_new(field_names[i], field_lens[i]);
+    if (name == NULL) {
+      for (size_t j = 0; j < 6; j++) scr_dyn_release(fields[j]);
+      scr_dyn_release(desc);
+      return NULL;
     }
+    bool has = scr_dyn_in(desc, name);
+    scr_str_release(name);
+    if (has && !scr_exc_pending()) {
+      fields[i] = scr_dyn_obj_read_receiver(desc, field_names[i], field_lens[i], desc);
+      if (fields[i] == NULL) has = false; /* the getter threw */
+    }
+    if (scr_exc_pending()) {
+      for (size_t j = 0; j < 6; j++) scr_dyn_release(fields[j]);
+      scr_dyn_release(desc);
+      return NULL;
+    }
+    present[i] = has;
   }
-  getter = fields[0]; setter = fields[1]; data = fields[2];
-  writable = fields[3]; enumerable = fields[4]; configurable = fields[5];
+  ScrDyn *enumerable = present[0] ? fields[0] : NULL;
+  ScrDyn *configurable = present[1] ? fields[1] : NULL;
+  ScrDyn *data = present[2] ? fields[2] : NULL;
+  ScrDyn *writable = present[3] ? fields[3] : NULL;
+  ScrDyn *getter = present[4] ? fields[4] : NULL;
+  ScrDyn *setter = present[5] ? fields[5] : NULL;
   /* The target's own descriptor is read only now: the property Gets above
    * may run a getter that adds or deletes properties on the target, which
    * can reallocate the dictionary an earlier entry pointer pointed into. */
   ScrDynEntry *entry = symbol ? scr_dyn_symbol_entry(value->v.proxy.target, key, true)
                               : scr_dyn_entry(value->v.proxy.target, key->v.str);
   const char *error = NULL;
-  if (getter && getter->kind != SCR_DYN_FUNC && getter->kind != SCR_DYN_UNDEF) error = "Getter must be a function";
-  else if (setter && setter->kind != SCR_DYN_FUNC && setter->kind != SCR_DYN_UNDEF) error = "Setter must be a function";
-  else if ((getter || setter) && (data || writable)) error = "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute";
-  bool c = configurable && scr_dyn_truthy(configurable);
-  bool e = enumerable && scr_dyn_truthy(enumerable);
-  bool w = writable && scr_dyn_truthy(writable);
-  bool accessor = getter || setter;
+  const ScrDyn *error_value = NULL;
+  const char *error_sep = NULL;
+  bool accessor = present[4] || present[5];
+  /* Node's order: a present getter/setter that is neither a function nor
+   * undefined fails first (an explicitly undefined accessor is allowed);
+   * only then is a mix of accessor and data fields invalid. Both checks use
+   * presence, so an explicit undefined field still counts as that field. */
+  if (present[4] && getter->kind != SCR_DYN_FUNC && getter->kind != SCR_DYN_UNDEF) {
+    error = "Getter must be a function";
+    error_value = getter;
+    error_sep = ": ";
+  } else if (present[5] && setter->kind != SCR_DYN_FUNC && setter->kind != SCR_DYN_UNDEF) {
+    error = "Setter must be a function";
+    error_value = setter;
+    error_sep = ": ";
+  } else if (accessor && (present[2] || present[3])) {
+    error = "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute";
+    error_value = desc;
+    error_sep = ", ";
+  }
+  bool c = present[1] && scr_dyn_truthy(configurable);
+  bool e = present[0] && scr_dyn_truthy(enumerable);
+  bool w = present[3] && scr_dyn_truthy(writable);
   if (!error && ((!c && (!entry || entry->configurable)) ||
       (entry && !entry->configurable &&
        (c || e != entry->enumerable || accessor != entry->accessor ||
@@ -6278,7 +6356,14 @@ static ScrDyn *scr_dyn_proxy_own_descriptor_key_held(const ScrDyn *value, ScrDyn
   }
   if (error) {
     for (size_t i = 0; i < sizeof fields / sizeof fields[0]; i++) scr_dyn_release(fields[i]);
-    scr_throw_error_msg(SCR_ERR_TYPE, error, strlen(error));
+    ScrJsonBuf message;
+    scr_jb_init(&message);
+    scr_jb_puts(&message, error);
+    scr_jb_puts(&message, error_sep);
+    scr_dyn_descriptor_error_detail(&message, error_value);
+    ScrStr *text = scr_jb_finish(&message);
+    scr_throw_error_msg(SCR_ERR_TYPE, text->data, text->len);
+    scr_str_release(text);
     scr_dyn_release(desc);
     return NULL;
   }

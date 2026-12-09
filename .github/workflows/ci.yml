@@ -2473,11 +2473,6 @@ jobs:
                 full)
                   require queue_plan "${{ needs.queue_plan.result }}"
                   lane fast_tests "${{ needs.fast_tests.result }}" "${{ needs.lanes.outputs.fast }}"
-                  # ir_contract is required on IR-contract paths, and each frontend lane on its own paths; elsewhere
-                  # the lane is off and the skipped job passes this aggregate.
-                  lane ir_contract "${{ needs.ir_contract.result }}" "${{ needs.lanes.outputs.ir_contract }}"
-                  lane frontend_python "${{ needs.frontend_python.result }}" "${{ needs.lanes.outputs.frontend_python }}"
-                  lane frontend_go "${{ needs.frontend_go.result }}" "${{ needs.lanes.outputs.frontend_go }}"
                   lane native_macos "${{ needs.native_macos.result }}" "${{ needs.lanes.outputs.macos }}"
                   lane tests "${{ needs.tests.result }}" "${{ needs.lanes.outputs.linux }}"
                   lane tests_macos "${{ needs.tests_macos.result }}" "${{ needs.lanes.outputs.macos }}"
@@ -2510,6 +2505,12 @@ jobs:
                   lane mobile_runtime_packs_ios "${{ needs.mobile_runtime_packs_ios.result }}" "${{ needs.lanes.outputs.macos }}"
                   ;;
               esac
+              # The contract and frontend lanes are required whenever selected, in every mode: a failure in one of
+              # them fails this aggregate on main's merge queue and pushes too, not only in the full case. When the
+              # lane is off the job is skipped and the lane check accepts it.
+              lane ir_contract "${{ needs.ir_contract.result }}" "${{ needs.lanes.outputs.ir_contract }}"
+              lane frontend_python "${{ needs.frontend_python.result }}" "${{ needs.lanes.outputs.frontend_python }}"
+              lane frontend_go "${{ needs.frontend_go.result }}" "${{ needs.lanes.outputs.frontend_go }}"
               ;;
             false)
               if [ "${{ needs.validation_scope.outputs.tier }}" = superseded ]; then

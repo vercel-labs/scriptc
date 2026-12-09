@@ -351,6 +351,9 @@ const queueJobs = new Set([
   "code_quality",
   "native_linux",
   "tests",
+  "ir_contract",
+  "frontend_python",
+  "frontend_go",
 ]);
 const postJobs = new Set([
   "validation_scope",
@@ -359,6 +362,9 @@ const postJobs = new Set([
   "code_quality",
   "native_linux",
   "tests",
+  "ir_contract",
+  "frontend_python",
+  "frontend_go",
   "native_compiler",
   "effects",
   "island_conformance",
@@ -524,6 +530,37 @@ test("full validation rejects any failed, cancelled or skipped expensive job", (
   for (const job of heavyJobs)
     for (const result of ["failure", "cancelled", "skipped"])
       expect(runGate("true", { [job]: result }).status, `${job}: ${result}`).toBe(1);
+});
+
+test("a selected contract or frontend lane failing fails the required check in every mode", () => {
+  const selected = {
+    linux: "true",
+    macos: "false",
+    effects: "true",
+    bootstrap: "true",
+    profile: "true",
+    islands: "true",
+    macos_smoke: "true",
+    fast: "false",
+    ir_contract: "true",
+    frontend_python: "true",
+    frontend_go: "true",
+  };
+  for (const mode of ["full", "queue", "post"] as const)
+    for (const job of ["ir_contract", "frontend_python", "frontend_go"])
+      expect(
+        runGate("true", { [job]: "failure" }, selected, "full", mode).status,
+        `${mode}: ${job}`,
+      ).toBe(1);
+  // A lane that is off may skip its job in every mode.
+  const off = {
+    ...selected,
+    ir_contract: "false",
+    frontend_python: "false",
+    frontend_go: "false",
+  };
+  for (const mode of ["full", "queue", "post"] as const)
+    expect(runGate("true", {}, off, "full", mode).status, mode).toBe(0);
 });
 
 test("the merge queue's required check passes on the fast gate alone", () => {

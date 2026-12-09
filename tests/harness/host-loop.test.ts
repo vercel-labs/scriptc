@@ -252,6 +252,19 @@ describe("host-loop zero cost for default libraries (P1)", () => {
   });
 });
 
+describe("host-loop microtask faults (P1 fix)", () => {
+  test("a queueMicrotask throw reaches the panic sink and poisons", async () => {
+    const { archive, outDir } = await buildLibrary("host-loop-basic");
+    const bin = buildProbe("host-loop-basic", archive, outDir, "probe-mic.c");
+    const run = spawnSync(bin, [], { encoding: "utf8", timeout: 60_000 });
+    expect(run.stdout).toContain("SINK:");
+    expect(run.stdout).toContain("micro boom");
+    expect(run.stdout).not.toContain("NO-SINK");
+    // The trap aborts after the sink returns.
+    expect(run.status === 0 && run.signal === null).toBe(false);
+  });
+});
+
 describe("host-loop work readiness (P1 fix)", () => {
   test("a worker job in flight leaves step(-1) idle (no spin) and wakes via the fd", async () => {
     const { archive, outDir } = await buildLibrary("host-loop-basic");

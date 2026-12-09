@@ -48,6 +48,12 @@
       "symbol": "hl_stuck",
       "params": [],
       "returns": "void"
+    },
+    {
+      "export": "micThrow",
+      "symbol": "hl_mic_throw",
+      "params": [],
+      "returns": "void"
     }
   ]
 }

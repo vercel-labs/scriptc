@@ -10234,6 +10234,11 @@ void scr_loop_host_checkpoint(void) {
       scr_loop_host_check_exc();
       return;
     }
+    /* A microtask (queueMicrotask or a promise reaction) that threw leaves
+     * a pending exception without making scr_loop_run_checkpoint() return
+     * false (it drains queues, not JS throws): deliver it through the sink
+     * now instead of returning IDLE with a poisoned heap pending. */
+    scr_loop_host_check_exc();
     if (!scr_drain_rejection_handled()) {
       scr_loop_host_check_exc();
       return;
@@ -10257,7 +10262,15 @@ void scr_loop_host_checkpoint(void) {
  * would make loop_step(-1) spin turns until the job finished. */
 bool scr_work_has_in_flight(void) {
 #if (!defined(SCR_LIB) || defined(SCR_HOST_LOOP)) && !defined(__wasi__)
-  return scr_fs_rename_pending_count != 0;
+#ifdef SCR_WORKERS
+  if (!scr_fs_rename_owner) return false;
+#endif
+  /* pending_count and the completion queues are guarded by the pool lock:
+   * workers publish under it, so an unlocked read is a data race. */
+  scr_fs_rename_lock_enter();
+  bool pending = scr_fs_rename_pending_count != 0;
+  scr_fs_rename_lock_leave();
+  return pending;
 #elif defined(__wasi__) && defined(SCR_HOST_LOOP)
   return scr_fs_rename_pending_count != 0;
 #else
@@ -10267,7 +10280,13 @@ bool scr_work_has_in_flight(void) {
 
 bool scr_work_has_ready(void) {
 #if (!defined(SCR_LIB) || defined(SCR_HOST_LOOP)) && !defined(__wasi__)
-  return scr_fs_rename_done != NULL || scr_fs_rename_next_turn != NULL;
+#ifdef SCR_WORKERS
+  if (!scr_fs_rename_owner) return false;
+#endif
+  scr_fs_rename_lock_enter();
+  bool ready = scr_fs_rename_done != NULL || scr_fs_rename_next_turn != NULL;
+  scr_fs_rename_lock_leave();
+  return ready;
 #elif defined(__wasi__) && defined(SCR_HOST_LOOP)
   return scr_fs_rename_done != NULL;
 #else

@@ -156,6 +156,11 @@ export async function compileLibArchive(opts: LibArchiveOptions): Promise<void> 
     "-Wno-deprecated-declarations",
     "-DSCR_LIB",
     ...(opts.hostLoop === true ? ["-DSCR_HOST_LOOP"] : []),
+    // The checked-dynamic promise machinery's Map/Set key adapters: the
+    // pack's host-loop flavors keep the SCR_DYN_PROMISE_KEYS variants, so a
+    // source-built archive names the same build or equal boxed adapters of
+    // one promise miss each other in Map/Set lookups.
+    ...(opts.hostLoop === true && opts.dynAsync === true ? ["-DSCR_DYN_PROMISE_KEYS"] : []),
     ...(opts.threadInstances ? ["-DSCR_THREAD_INSTANCES"] : []),
     ...(opts.textDecoderLegacy ? ["-DSCR_TEXT_DECODER_LEGACY"] : []),
     // The program's unit reads the JavaScript object model build

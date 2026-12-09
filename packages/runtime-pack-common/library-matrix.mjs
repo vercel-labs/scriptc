@@ -30,6 +30,11 @@ export function withLibraryRuntimeFlavors(matrix) {
     "scr_x509.c",
     "scr_copying.c",
     "scr_dyn_invoke.c",
+    // The checked-dynamic promise machinery a host-loop library admits
+    // (promise reactions over dynamic values). The host-loop flavors keep
+    // its SCR_DYN_PROMISE_KEYS variant; without the unit an admitted
+    // dynamic promise call leaves unresolved symbols at link time.
+    "scr_async_dyn.c",
     "scr_bytes_dyn.c",
     "scr_js_value.c",
     "scr_js_object.c",
@@ -106,8 +111,7 @@ export function withLibraryRuntimeFlavors(matrix) {
     // Worker-executable and young-nursery builds are executable-lane
     // experiments; the pump links neither.
     variants: unit.variants.filter(
-      (variant) =>
-        !variant.defines.includes("SCR_WORKERS") && !variant.defines.includes("SCR_YIN"),
+      (variant) => !variant.defines.includes("SCR_WORKERS") && !variant.defines.includes("SCR_YIN"),
     ),
   }));
   const flavors = { ...matrix.flavors };

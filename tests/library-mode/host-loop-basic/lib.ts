@@ -42,6 +42,14 @@ export async function stuck(): Promise<void> {
   log.push("stuck:end");
 }
 
+export function micThrow(): void {
+  setTimeout(() => {
+    queueMicrotask(() => {
+      throw new Error("micro boom");
+    });
+  }, 0);
+}
+
 export function drain(): void {
   for (const line of log) console.log(line);
   log.length = 0;

@@ -369,6 +369,15 @@ int32_t scr_host_loop_register_op(int32_t slot, void (*fn)(void), void *ctx) {
   return 0;
 }
 
+/* Starts one host operation from compiled code: slot is the profile's
+ * declaration index, name the profile-declared operation name used for the
+ * missing-dispatch diagnostic, and payload a borrowed Uint8Array (NULL for
+ * none). The runtime allocates a generation-tagged handle and a pending
+ * promise, calls the registered dispatch on the owner thread, and returns
+ * the promise with its +1 reference. The host may settle synchronously from
+ * inside the dispatch or later from any thread; settlement is copied into
+ * the owner's completion queue and applied at the next checkpoint, so a
+ * foreign thread never touches reference-counted runtime state. */
 ScrPromise *scr_host_operation(int32_t slot, const char *name, ScrBytes *payload) {
   /* Called from compiled code inside an export, a timer callback, or a
    * microtask: the pump may be STEPPING and entry_depth is intentionally

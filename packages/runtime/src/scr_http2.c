@@ -67,6 +67,7 @@
 #include <time.h>
 #ifndef _WIN32
 #include <poll.h>
+#include <sys/select.h>
 #include <unistd.h>
 #if defined(__linux__)
 #include <sys/inotify.h>
@@ -4772,14 +4773,23 @@ static bool scr_h2_file_pump(ScrH2Stream *st) {
 #ifndef _WIN32
       /* Readiness before the read: a borrowed descriptor can be blocking
        * (respondWithFD's caller opened the FIFO), and a read with no data
-       * would park the event loop. Polling reports readiness without
-       * changing a shared descriptor's status flags; with no data the pump
-       * parks like a window-blocked body. */
-      struct pollfd ready_pfd;
-      ready_pfd.fd = st->file_fd;
-      ready_pfd.events = POLLIN;
-      ready_pfd.revents = 0;
-      if (poll(&ready_pfd, 1, 0) == 0) {
+       * would park the event loop. select reports readiness without changing
+       * a shared descriptor's status flags, and a FIFO is readable both with
+       * data and at EOF — when its writer left, even one that never wrote.
+       * poll has no EOF signal for a FIFO on macOS (no POLLHUP), so a zero
+       * read was never reached there and the source waited forever. A FIFO
+       * that is not readable yet has no data and no EOF: the pump parks. */
+      if (st->file_fd >= FD_SETSIZE) {
+        /* Outside the select set limit: the loop retry stays as the
+         * fallback (the runtime's own sources stay far below it). */
+        scr_h2_file_schedule_retry(st);
+        return false;
+      }
+      fd_set readable;
+      FD_ZERO(&readable);
+      FD_SET(st->file_fd, &readable);
+      struct timeval no_wait = {0, 0};
+      if (select(st->file_fd + 1, &readable, NULL, NULL, &no_wait) <= 0) {
         if (st->file_is_fifo && scr_h2_fifo_wait_start(st)) return false;
         scr_h2_file_schedule_retry(st);
         return false;
@@ -4807,38 +4817,11 @@ static bool scr_h2_file_pump(ScrH2Stream *st) {
       }
       if (got == 0) {
         free(buf);
-        /* With no writer a FIFO reads as ended, and one whose writer closed
-         * without writing reads the same; Node's blocking open/read only
-         * reaches the second. poll tells them apart: a connected writer
-         * clears POLLHUP, and a closed one sets it again. Any other
+        /* select said the source was readable and the read returned nothing:
+         * EOF. A FIFO reports it once its writer left, whether it wrote or
+         * not (a writer still open with no data is not readable); any other
          * lengthless source (/dev/null, a device) ends at its first zero
          * read, as Node's stream does. */
-        bool ends = true;
-        if (st->file_is_fifo) {
-#ifndef _WIN32
-          struct pollfd pfd;
-          pfd.fd = st->file_fd;
-          pfd.events = POLLIN;
-          pfd.revents = 0;
-          int pr = poll(&pfd, 1, 0);
-          if (pr > 0 && (pfd.revents & POLLHUP) == 0) {
-            st->file_saw_writer = true; /* a writer is connected */
-            ends = false;
-          } else {
-            /* A writer that already came and went leaves POLLHUP behind like
-             * a FIFO no writer ever opened; the bytes it delivered are what
-             * tell the two apart. */
-            ends = st->file_saw_writer || st->file_got_data;
-          }
-#endif
-        }
-        if (!ends) {
-          /* Wait for the writer off the loop: one bounded poll per job, and
-           * the loop retry stays as the fallback when a job cannot start. */
-          if (scr_h2_fifo_wait_start(st)) return false;
-          scr_h2_file_schedule_retry(st);
-          return false;
-        }
         st->file_remaining = 0;
         break;
       }

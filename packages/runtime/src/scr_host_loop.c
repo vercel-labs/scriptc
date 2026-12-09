@@ -522,29 +522,47 @@ static void scr_hl_settle(ScrHlOp *op, ScrHlCompletion *c) {
 void scr_host_loop_ops_drain(void) {
   if (scr_library_poisoned_check()) return;
   uintptr_t me = scr_host_loop_thread_token();
+  /* Completions whose handle belongs to this owner are claimed under the
+   * lock and detached into `ready`; settling their promises runs outside
+   * it. The op table and owner list are never read or written without the
+   * lock, which is what keeps two thread-instanced owners from racing. */
+  typedef struct ScrHlDrain {
+    struct ScrHlDrain *next;
+    ScrPromise *promise;
+    uint8_t kind;
+    uint8_t *data;
+    size_t len;
+  } ScrHlDrain;
+  ScrHlDrain *ready = NULL;
   ScrHlCompletion *keep = NULL;
   ScrHlCompletion **keep_tail = &keep;
   scr_hl_lock_enter();
   ScrHlCompletion *c = scr_hl_completions;
   scr_hl_completions = NULL;
   scr_hl_completions_tail = &scr_hl_completions;
-  scr_hl_lock_leave();
   while (c != NULL) {
     ScrHlCompletion *next = c->next;
     uint32_t slot = (uint32_t)(c->handle & 0xffffffffu);
+    ScrHlDrain *d = NULL;
     if (slot < SCR_HL_MAX_OPS && scr_hl_ops[slot].owner == me &&
-        scr_hl_ops[slot].handle == c->handle) {
+        scr_hl_ops[slot].handle == c->handle)
+      d = malloc(sizeof *d);
+    if (d != NULL) {
       ScrHlOp *op = &scr_hl_ops[slot];
-      scr_hl_settle(op, c);
+      d->next = ready;
+      d->promise = op->promise;
+      d->kind = c->kind;
+      d->data = c->data; /* ownership moves */
+      d->len = c->len;
+      ready = d;
       atomic_store_explicit(&op->state, SCR_HL_OP_FREE, memory_order_release);
       op->generation++;
       op->handle = 0;
       op->owner = 0;
-      scr_promise_release(op->promise);
       op->promise = NULL;
-      free(c->data);
       free(c);
     } else {
+      /* Not this owner, or no drain record: leave it for the next turn. */
       c->next = NULL;
       *keep_tail = c;
       keep_tail = &c->next;
@@ -552,10 +570,25 @@ void scr_host_loop_ops_drain(void) {
     c = next;
   }
   if (keep != NULL) {
-    scr_hl_lock_enter();
     *scr_hl_completions_tail = keep;
     scr_hl_completions_tail = keep_tail;
-    scr_hl_lock_leave();
+  }
+  scr_hl_lock_leave();
+  while (ready != NULL) {
+    ScrHlDrain *d = ready;
+    ready = d->next;
+    ScrHlOp op;
+    memset(&op, 0, sizeof op);
+    op.promise = d->promise;
+    ScrHlCompletion done;
+    memset(&done, 0, sizeof done);
+    done.kind = d->kind;
+    done.data = d->data;
+    done.len = d->len;
+    scr_hl_settle(&op, &done);
+    scr_promise_release(d->promise);
+    free(d->data);
+    free(d);
   }
 }
 

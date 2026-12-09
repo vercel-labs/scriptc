@@ -8822,21 +8822,6 @@ export function lowerVarDecl(
     // immediately (the type covers the unassigned state), so they
     // initialize to the interned undefined arm like an omitted optional.
     let type = lowerer.irTypeOf(decl.name);
-    // `const e = dynValue as Partial<T>`: the cast is erased, so the
-    // unannotated binding keeps the dynamic storage and member reads
-    // answer per field instead of validating the whole claimed record.
-    if (decl.type === undefined && decl.initializer !== undefined && lowerer.tierMode !== "static-only") {
-      let init: ts.Expression = decl.initializer;
-      while (ts.isParenthesizedExpression(init)) init = init.expression;
-      if (ts.isAsExpression(init) || ts.isTypeAssertion(init)) {
-        const operand = lowerer.mapTypeOf(lowerer.typeOf(init.expression));
-        const target = lowerer.mapAssertionTargetType(
-          lowerer.checker.getTypeFromTypeNode(init.type),
-        );
-        if (operand?.kind === "dyn" && (target?.kind === "record" || target?.kind === "union"))
-          type = DYN;
-      }
-    }
     const earlyRead = declSymbol !== undefined && lowerer.earlyReadVars.has(declSymbol);
     if (earlyRead) type = lowerer.runtimeOptionalBindingType(decl.name, type);
     if (type.kind === "dyn" && isLet && decl.type === undefined) {
@@ -8983,11 +8968,26 @@ export function lowerVarDecl(
   // is inference residue, not element information — unmappable, so the
   // dyn initializer keeps the binding checked-dynamic.
   const bindingTainted = neverTaintedJsType(lowerer, decl.name, lowerer.typeOf(decl.name));
-  let type =
-    (bindingTainted ? null : lowerer.mapTypeOf(lowerer.typeOf(decl.name))) ??
-    staticImportNamespaceType(lowerer, decl.initializer) ??
-    (init.type.kind === "moduleNs" ? init.type : null) ??
-    (init.type.kind === "dyn" ? DYN : null);
+  // `const e = dynValue as Partial<T>`: the cast is erased, so an
+  // unannotated binding keeps the dynamic storage the initializer produced
+  // and member reads answer per field instead of validating the whole
+  // claimed record at the declaration.
+  const erasedDynCast = (() => {
+    if (decl.type !== undefined || decl.initializer === undefined) return false;
+    if (lowerer.tierMode === "static-only") return false;
+    if (init.type.kind !== "dyn") return false;
+    let source: ts.Expression = decl.initializer;
+    while (ts.isParenthesizedExpression(source)) source = source.expression;
+    if (!ts.isAsExpression(source) && !ts.isTypeAssertion(source)) return false;
+    const target = lowerer.mapAssertionTargetType(lowerer.checker.getTypeFromTypeNode(source.type));
+    return target?.kind === "record" || target?.kind === "union";
+  })();
+  let type = erasedDynCast
+    ? DYN
+    : ((bindingTainted ? null : lowerer.mapTypeOf(lowerer.typeOf(decl.name))) ??
+      staticImportNamespaceType(lowerer, decl.initializer) ??
+      (init.type.kind === "moduleNs" ? init.type : null) ??
+      (init.type.kind === "dyn" ? DYN : null));
   // A Proxy target's storage is the Proxy's own checked-dynamic property
   // table, whatever the checker infers for the literal.
   if (proxyTargetBinding) type = DYN;

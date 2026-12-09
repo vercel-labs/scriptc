@@ -58,6 +58,7 @@ function context() {
     protocolDispatches: new Map(),
     classMethodValueSelections: new Map(),
     ownFieldBagFamilies: new Set(),
+    prototypeDataInFlight: new Set<string>(),
     isSubclassOf: () => false,
     nodeAtLoc: () => null,
   } as unknown as Lowerer;

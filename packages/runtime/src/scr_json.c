@@ -30232,11 +30232,19 @@ bool scr_error_has_key(ScrError *e, const ScrStr *key) {
 /* The `stack` accessor Error.captureStackTrace gives an object that is not
  * an error. caps[0] holds the captured frames until the first read, then the
  * stack; caps[1] is nonzero once caps[0] holds the stack. The first read
- * formats it with the receiver's name and message then, as V8 does. */
+ * formats it with the receiver's name and message then, as V8 does, and asks
+ * Error.prepareStackTrace at that point exactly as an error's own `stack`
+ * does: a program's formatter is a format this build cannot run, so the read
+ * refuses by name instead of formatting without it, and a read after the
+ * program restores the default formats the frames the capture kept. */
 static ScrDyn *scr_captured_stack_get_call(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
   (void)args; (void)argc;
+  if (scr_box_get_f64(closure->caps[1]) != 0) return scr_box_get_ref(closure->caps[0]);
+  if (scr_error_prepare_stack_trace_custom()) {
+    scr_error_prepare_stack_trace_refuse();
+    return NULL;
+  }
   ScrDyn *value = scr_box_get_ref(closure->caps[0]);
-  if (scr_box_get_f64(closure->caps[1]) != 0) return value;
   ScrDyn *self = scr_dyn_this_get();
   ScrStr *heading = scr_dyn_error_string(self);
   scr_dyn_release(self);

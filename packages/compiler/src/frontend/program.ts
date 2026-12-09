@@ -9575,13 +9575,18 @@ function preflightGate7(load: LoadResult): PreflightGate {
   const { program, entry } = load;
   const diags: ScrDiagnostic[] = [];
   const unselectedPackageJsFile = unselectedPackageJsFilePredicate(entry.fileName);
-  const toPassthrough = (d: ts.Diagnostic): ScrDiagnostic => {
+  const toPassthrough = (d: ts.Diagnostic): ScrDiagnostic | null => {
     const message = ts.flattenDiagnosticMessageText(d, "\n");
     // File-less (global/options) diagnostics anchor at the entry with a
     // zero span, exactly like the 5.9.3 lane's `d.start ?? 0` fallback.
     const file = d.fileName ?? entry.fileName;
     const start = d.fileName !== undefined ? d.pos : 0;
     const end = d.fileName !== undefined ? d.end : 0;
+    // A JavaScript class may redeclare an inherited field without an
+    // initializer: Node defines the own property again as undefined at this
+    // class's field position. TypeScript's TS2612 asks for an initializer;
+    // the lowering resets the shared slot instead.
+    if (d.code === 2612 && d.fileName !== undefined && isJsSourceFileName(d.fileName)) return null;
     // A JavaScript source's `refuse`/`rewrite` code names the construct
     // scriptc does not lower (tsc-codes.ts): the user sees what is missing
     // instead of TypeScript's opinion about legal JavaScript.
@@ -10040,6 +10045,7 @@ function preflightGate7(load: LoadResult): PreflightGate {
     const moduleFormat: ScrDiagnostic[] = [];
     for (const d of errorsOf(world)) {
       const diag = toPassthrough(d);
+      if (diag === null) continue;
       if (projectModule !== null && (d.code === 1202 || d.code === 1203)) {
         moduleFormat.push(diag);
         continue;
@@ -10072,6 +10078,7 @@ function preflightGate7(load: LoadResult): PreflightGate {
       const own = [...program.getSyntacticDiagnostics(sf), ...program.getSemanticDiagnostics(sf)];
       for (const d of keptErrors(program, own)) {
         const diag = toPassthrough(d);
+        if (diag === null) continue;
         diag.message = `${diag.message} (in the call this JSX lowers to)`;
         diags.push(diag);
       }

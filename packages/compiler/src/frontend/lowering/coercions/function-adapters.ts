@@ -218,7 +218,10 @@ export function cleanFuncAdaptable(
   // the same pair again one parameter down: assume it converts, the same
   // coinductive answer recordWidthPlan gives its own back-edges.
   const key = `funcClean:${typeKey(src)}:${typeKey(dst)}`;
-  if (lowerer.coercions.planning.has(key)) return true;
+  if (lowerer.coercions.planning.has(key)) {
+    lowerer.coercions.planningHits++;
+    return true;
+  }
   lowerer.coercions.planning.add(key);
   try {
     for (let i = dst.params.length; i < src.params.length; i++) {

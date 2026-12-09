@@ -1112,8 +1112,30 @@ export function emitDynamicExpr(
           test = B.tmp();
           B.line(`${test} = load i1, ptr ${answer}`);
         } else if (e.test === "array") {
-          // Array.isArray accepts native arrays and typed array capsules.
-          test = orNativeRef(oneOf([DYN_KIND.ARR]), "scr_dyn_ref_is_array");
+          // Array.isArray: a native array answers inline; a capsule or a
+          // Proxy asks scr_dyn_is_array, which follows the target chain and
+          // throws for a revoked Proxy. `instanceof Array` stays a
+          // prototype-chain walk and runs the getPrototypeOf trap.
+          const array = oneOf([DYN_KIND.ARR]);
+          const asks = oneOf([DYN_KIND.TYPED_REF, DYN_KIND.PROXY]);
+          const answer = B.slot();
+          B.entryAllocas.push(`${answer} = alloca i1`);
+          B.line(`store i1 ${array}, ptr ${answer}`);
+          const ask = B.newLabel("darr.ask");
+          const store = B.newLabel("darr.store");
+          const done = B.newLabel("darr.j");
+          B.condBr(asks, ask, done);
+          B.startBlock(ask);
+          host.declare("declare zeroext i1 @scr_dyn_is_array(ptr)");
+          const slow = B.tmp();
+          B.line(`${slow} = call zeroext i1 @scr_dyn_is_array(ptr ${d.name})`);
+          B.br(store);
+          B.startBlock(store);
+          B.line(`store i1 ${slow}, ptr ${answer}`);
+          B.br(done);
+          B.startBlock(done);
+          test = B.tmp();
+          B.line(`${test} = load i1, ptr ${answer}`);
         } else if (e.test === "function") {
           host.declare("declare zeroext i1 @scr_dyn_is_callable(ptr)");
           test = B.tmp();

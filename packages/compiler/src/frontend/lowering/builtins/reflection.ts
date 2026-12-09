@@ -698,16 +698,6 @@ export function reflectMemberValue(lowerer: Lowerer, member: string, loc: SrcLoc
           type: BOOL,
           loc,
         };
-        const unchanged: IrExpr = {
-          kind: "libCall",
-          fn: "dyn.sameValue",
-          args: [
-            prototype,
-            { kind: "libCall", fn: "dyn.getPrototype", args: [target], type: DYN, loc },
-          ],
-          type: BOOL,
-          loc,
-        };
         return [
           { kind: "varDecl", localId: "t.0", init: actualArgument(args, 0, loc), loc },
           guard(target),
@@ -727,15 +717,6 @@ export function reflectMemberValue(lowerer: Lowerer, member: string, loc: SrcLoc
                 },
                 loc,
               },
-            ],
-            else_: null,
-            loc,
-          },
-          {
-            kind: "if",
-            cond: unchanged,
-            then: [
-              { kind: "return", value: { kind: "boolLit", value: true, type: BOOL, loc }, loc },
             ],
             else_: null,
             loc,

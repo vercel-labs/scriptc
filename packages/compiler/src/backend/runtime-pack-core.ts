@@ -446,6 +446,8 @@ export function effectiveRuntimeFeatures(
     hostAbsentGlobals: features.hostAbsentGlobals === true,
     deferredFence: features.deferredFence === true,
     functionOwnWrite: features.functionOwnWrite === true,
+    // The Proxy implementation build of scr_json.c (scr_dyn_proxy.c).
+    nativeProxy: features.nativeProxy === true,
     arrayLikeDispatch: features.arrayLikeDispatch === true,
     builtinMethodValue: features.builtinMethodValue === true,
     computedRequire: features.computedRequire === true,

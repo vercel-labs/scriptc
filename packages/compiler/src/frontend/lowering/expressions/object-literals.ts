@@ -332,6 +332,36 @@ function protoLiteralHelper(lowerer: Lowerer, loc: SrcLoc): string {
   return name;
 }
 
+/** A Proxy handler literal contextually typed by the standard library's
+ * ProxyHandler: its trap parameters receive the live target, key, value and
+ * receiver, so they stay checked-dynamic instead of taking the contextual
+ * record and symbol types (which would copy a record target or box an
+ * unboxable string|symbol closure signature). Called before the literal
+ * lowers, from either the construction site or the binding's initializer. */
+export function markProxyHandlerCallbacks(
+  lowerer: Lowerer,
+  expr: ts.ObjectLiteralExpression,
+): void {
+  const contextual = lowerer.checker.getContextualType(expr);
+  const symbol = contextual?.getSymbol();
+  if (symbol === undefined || ts.symbolName(symbol) !== "ProxyHandler") return;
+  if (!lowerer.isStdlibSymbol(symbol)) return;
+  for (const prop of expr.properties.nodes) {
+    const callback = ts.isMethodDeclaration(prop)
+      ? prop
+      : ts.isPropertyAssignment(prop) &&
+          (ts.isFunctionExpression(prop.initializer) || ts.isArrowFunction(prop.initializer))
+        ? prop.initializer
+        : null;
+    if (!callback) continue;
+    if (!callback.type) lowerer.runtimeOptionalFunctionReturns.set(callback, DYN);
+    for (const param of callback.parameters.nodes) {
+      if (ts.isIdentifier(param.name) && !param.type && !param.dotDotDotToken)
+        lowerer.checkedCallbackParams.add(param);
+    }
+  }
+}
+
 /** The runtime-keyed JS object literal (a computed key that doesn't fold):
  * builds a dyn object member-by-member. Keys evaluate before their values,
  * properties in source order — JS's object-literal evaluation exactly.
@@ -353,6 +383,7 @@ export function lowerDynObjectLiteral(
    * reference (view-literals.ts). */
   declaredMembers = false,
 ): IrExpr {
+  markProxyHandlerCallbacks(lowerer, expr);
   const loc = locOf(expr);
   let fields: { key: IrExpr; value: IrExpr }[] = [];
   let acc: IrExpr | null = null;

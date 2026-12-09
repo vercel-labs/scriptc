@@ -54,7 +54,7 @@ console.log("after");
         "JSON.stringify on a native Proxy is not supported yet",
         "DataCloneError",
         "'set' on proxy: trap returned falsish for property 'value'",
-        "falsish deleteProperty traps on a native Proxy is not supported yet",
+        "'deleteProperty' on proxy: trap returned falsish for property 'value'",
         "after",
         "",
       ].join("\n"),

@@ -744,23 +744,20 @@ function emitScopedBytesSet(
   if (elem === "u8c") {
     // ToUint8Clamp, as scr_bytes_to_u8_clamp computes it: NaN and values
     // at most 0 store 0, values at least 255 store 255, and values between
-    // round to the nearest integer, ties to even. Adding and subtracting
-    // 2^52 rounds a value in (0, 255) that way in the default rounding mode,
-    // with no call or branch, so loops of clamped stores can vectorize.
-    const positive = B.tmp(),
+    // round to the nearest integer, ties to even. maxnum turns NaN into the
+    // 0 it clamps to, so minnum then bounds the value and roundeven rounds
+    // it in the one form a clamped store needs.
+    host.declare(`declare double @llvm.maxnum.f64(double, double)`);
+    host.declare(`declare double @llvm.minnum.f64(double, double)`);
+    host.declare(`declare double @llvm.roundeven.f64(double)`);
+    const low = B.tmp(),
       high = B.tmp(),
-      shifted = B.tmp(),
-      rounded = B.tmp(),
-      upper = B.tmp(),
-      clamped = B.tmp();
+      rounded = B.tmp();
     stored = B.tmp();
-    B.line(`${positive} = fcmp ogt double ${value.name}, 0.0`);
-    B.line(`${high} = fcmp oge double ${value.name}, 255.0`);
-    B.line(`${shifted} = fadd double ${value.name}, 0x4330000000000000`);
-    B.line(`${rounded} = fsub double ${shifted}, 0x4330000000000000`);
-    B.line(`${upper} = select i1 ${high}, double 255.0, double ${rounded}`);
-    B.line(`${clamped} = select i1 ${positive}, double ${upper}, double 0.0`);
-    B.line(`${stored} = fptoui double ${clamped} to i32`);
+    B.line(`${low} = call double @llvm.maxnum.f64(double ${value.name}, double 0.0)`);
+    B.line(`${high} = call double @llvm.minnum.f64(double ${low}, double 255.0)`);
+    B.line(`${rounded} = call double @llvm.roundeven.f64(double ${high})`);
+    B.line(`${stored} = fptoui double ${rounded} to i32`);
   } else
     stored =
       elem === "f16" || elem === "f32" || elem === "f64"

@@ -7838,6 +7838,9 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
     if (SCR_PASS_HANDED_OVER()) return rejection_failed; /* never wait once Node's loop does */
     bool kids = scr_loop_children != NULL && scr_loop_children->pending();
     bool kids_reffed = scr_loop_children != NULL && scr_loop_children->reffed_pending();
+    /* A failed spawn's 'error' is a queued next-tick event: Node keeps the
+     * loop alive until it is delivered, even on an unref'd child. */
+    bool kids_failed = scr_loop_children != NULL && scr_loop_children->failed_pending();
     /* exec/execFile's timeout: the deadline keeps the loop alive and wakes
      * it, like Node's setTimeout timer. */
     double kids_deadline =
@@ -7866,11 +7869,13 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
      * not by itself keep the process alive — Node's unref semantics.
      * Children follow the same rule: an unref'd child is still REAPED
      * while the loop runs (kids drives the sweeps and sleeps above) but
-     * only reffed ones keep the process alive. */
+     * only reffed ones keep the process alive. A failed spawn's queued
+     * 'error' is the exception: it is delivered even on an unref'd child,
+     * so it holds the loop like Node's ChildProcess handle does. */
 #ifdef SCR_NODE_ISLANDS
-    if (scr_reffed_timers == 0 && scr_reffed_immediates == 0 && !kids_reffed && kids_deadline < 0 && !events && !net && !dgram && !watch && !ffi && !renames && !crypto && !workers && !islands) {
+    if (scr_reffed_timers == 0 && scr_reffed_immediates == 0 && !kids_reffed && !kids_failed && kids_deadline < 0 && !events && !net && !dgram && !watch && !ffi && !renames && !crypto && !workers && !islands) {
 #else
-    if (scr_reffed_timers == 0 && scr_reffed_immediates == 0 && !kids_reffed && kids_deadline < 0 && !events && !net && !dgram && !watch && !ffi && !renames && !crypto && !workers) {
+    if (scr_reffed_timers == 0 && scr_reffed_immediates == 0 && !kids_reffed && !kids_failed && kids_deadline < 0 && !events && !net && !dgram && !watch && !ffi && !renames && !crypto && !workers) {
 #endif
       /* Out of ref'd work: Node emits 'beforeExit' here — the per-thread
        * loop's exhaustion, so a worker's own loop emits it too — with
@@ -8325,6 +8330,7 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
  * loop alive by themselves. */
 static bool scr_loop_has_reffed_work(void) {
   bool kids_reffed = scr_loop_children != NULL && scr_loop_children->reffed_pending();
+  bool kids_failed = scr_loop_children != NULL && scr_loop_children->failed_pending();
   bool events = scr_events_pending_fn != NULL && scr_events_pending_fn();
   bool net = scr_net_pending_fn != NULL && scr_net_pending_fn();
   bool dgram = scr_dgram_pending_fn != NULL && scr_dgram_pending_fn();
@@ -8336,7 +8342,8 @@ static bool scr_loop_has_reffed_work(void) {
 #ifdef SCR_NODE_ISLANDS
   bool islands = scr_ni_remote_pending();
 #endif
-  return !(scr_reffed_timers == 0 && scr_reffed_immediates == 0 && !kids_reffed && !events && !net &&
+  return !(scr_reffed_timers == 0 && scr_reffed_immediates == 0 && !kids_reffed && !kids_failed &&
+           !events && !net &&
            !dgram && !watch && !ffi && !renames && !crypto && !workers
 #ifdef SCR_NODE_ISLANDS
            && !islands

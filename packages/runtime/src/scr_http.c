@@ -418,6 +418,7 @@ ScrDyn *scr_http_req_signal(ScrHttpReq *r) {
 }
 
 static void scr_http_client_queue_close(struct ScrHttpClientReq *c);
+static void scr_http_client_queue_close_at_finish(struct ScrHttpClientReq *c);
 /* The request is a collector node: an object the program attaches to it —
  * the headers object an assignment stores, or a bag that holds the request
  * itself — can point back, and the cycle has to be walkable for either to
@@ -477,7 +478,7 @@ static void scr_http_req_teardown(ScrHttpReq *r, bool traced) {
      * drain ever fired 'end'): nothing can deliver its deferred closes, so
      * settle the client here through the queue instead of leaving the handle
      * registered for the rest of the process. */
-    scr_http_client_queue_close(r->close_client);
+    scr_http_client_queue_close_at_finish(r->close_client);
     scr_http_client_release(r->close_client);
   }
   if (r->destroy_error != NULL) scr_error_release(r->destroy_error);
@@ -4233,6 +4234,7 @@ static SCR_TL size_t scr_http_emits_head = 0, scr_http_emits_len = 0, scr_http_e
 static void scr_http_client_release_internal(struct ScrHttpClientReq *c);
 static void scr_http_client_settle(struct ScrHttpClientReq *c);
 static void scr_http_client_queue_close(struct ScrHttpClientReq *c);
+static void scr_http_client_queue_close_at_finish(struct ScrHttpClientReq *c);
 static void scr_http_client_fire_error_cb(ScrClosure *listener, const char *code,
                                           const char *message);
 static void scr_http_client_emit_socket(struct ScrHttpClientReq *c);
@@ -4847,7 +4849,7 @@ static void scr_http_proto_sweep(void) {
             req->close_after_end = false;
             /* Node's order: the request's 'close' precedes the response's. */
             if (req->close_client != NULL) {
-              scr_http_client_queue_close(req->close_client);
+              scr_http_client_queue_close_at_finish(req->close_client);
               scr_http_client_release(req->close_client);
               req->close_client = NULL;
             }
@@ -7931,6 +7933,13 @@ struct ScrHttpClientReq {
   ScrBox *wcb_box;
   ScrBox *drain_box;
   bool close_queued;
+  /* The request's 'close' waits for its writable side: an early response
+   * settles first, and the close follows the upload's finish. */
+  bool close_after_finish;
+  /* The keep-alive verdict waits for the same finish: an upload still in
+   * the socket's buffer holds both the pool and the close. */
+  bool pool_pending;
+  double pool_hint;
   bool close_emitted; /* settled: listeners dropped, off the registry */
   ScrHttpReq *res; /* +1 once the head parses */
   ScrNetLs resp_ls, err_ls, timeout_ls, close_ls, upgrade_ls, socket_ls, finish_ls, abort_ls;
@@ -8241,6 +8250,13 @@ static void scr_http_client_queue_close(ScrHttpClientReq *c) {
   scr_http_emit_push(SCR_HTTP_EMIT_CLIENT_CLOSE, scr_http_client_retain(c));
 }
 
+/* Node emits the client request's 'close' after its writable side finished:
+ * an early response settles first, and the close follows 'finish'. */
+static void scr_http_client_queue_close_at_finish(ScrHttpClientReq *c) {
+  if (c->writable_finished) scr_http_client_queue_close(c);
+  else c->close_after_finish = true;
+}
+
 static void scr_http_client_cork_flush(ScrHttpClientReq *c);
 
 /* The write callbacks whose chunks waited in the message's own buffer (a
@@ -8346,6 +8362,20 @@ static void scr_http_client_emit_finish(ScrHttpClientReq *c) {
   scr_net_fire0_this(&c->finish_ls, c, SCR_DYNH_HTTP_CLIENT);
   scr_net_ls_drop(&c->finish_ls);
   scr_net_ls_drop(&c->wcb_ls);
+  if (scr_exc_pending()) return;
+  /* Node's order after a finish that an early response deferred: the
+   * request's 'close', then the socket returns to the agent or closes. */
+  if (c->close_after_finish) {
+    c->close_after_finish = false;
+    scr_http_client_queue_close(c);
+  }
+  if (c->pool_pending) {
+    c->pool_pending = false;
+    struct ScrHttpConn *conn = c->conn;
+    if (conn == NULL || !scr_http_client_pool(conn, c, c->pool_hint)) {
+      if (c->sock != NULL) scr_net_sock_destroy(c->sock);
+    }
+  }
 }
 
 static void scr_http_client_emit_abort(ScrHttpClientReq *c) {
@@ -9899,7 +9929,7 @@ static void scr_http_client_response_done(ScrHttpConn *conn) {
     res->close_after_end = true;
     res->close_client = scr_http_client_retain(c);
   } else {
-    scr_http_client_queue_close(c);
+    scr_http_client_queue_close_at_finish(c);
   }
   if (res) {
     if (!res->close_after_end) scr_http_queue_req_close(res);
@@ -9910,8 +9940,17 @@ static void scr_http_client_response_done(ScrHttpConn *conn) {
     conn->req = NULL;
     scr_http_req_release(res);
   }
-  /* a keepAlive agent takes the socket back; otherwise it closes quietly */
-  if (c->sock && !scr_http_client_pool(conn, c, keep_alive_hint)) scr_net_sock_destroy(c->sock);
+  /* a keepAlive agent takes the socket back once the upload drained;
+   * otherwise it closes quietly. While bytes are still in its buffer, the
+   * verdict waits for the request's 'finish' (scr_http_client_emit_finish). */
+  if (c->sock != NULL) {
+    if (c->writable_finished) {
+      if (!scr_http_client_pool(conn, c, keep_alive_hint)) scr_net_sock_destroy(c->sock);
+    } else {
+      c->pool_pending = true;
+      c->pool_hint = keep_alive_hint;
+    }
+  }
 }
 
 /* Premature teardown classification, shared by eof/closed/error:

@@ -201,23 +201,18 @@ test("ci-flakes reads the failed tests from a job log", () => {
   const esc = String.fromCharCode(27);
   const log = [
     "2026-11-21T16:28:48.3335194Z  FAIL  tests/harness/llvm-differential.test.ts > llvm differential corpus (374 programs, dev, shard 17/20) > worker-message-map-set.ts",
-    `2026-11-21T16:28:48.3335194Z ${esc}[31m FAIL ${esc}[39m tests/harness/npm-static.test.ts > npm-static pilots > the published Effect generator logs and completes statically`,
+    `2026-11-21T16:28:48.3335194Z ${esc}[31m FAIL ${esc}[39m tests/harness/llvm-differential.test.ts > llvm differential corpus (247 programs, dev, sanitized, shard 7/30) > dns-tcp-zero-frame.cjs`,
     "2026-11-21T16:28:48.3335194Z  ✓ tests/harness/three.test.ts (3 tests) 1234ms",
   ].join("\n");
   const found = failedTests(log);
   expect(found.map((f) => [f.file, f.name])).toEqual([
     ["tests/harness/llvm-differential.test.ts", "worker-message-map-set.ts"],
-    [
-      "tests/harness/npm-static.test.ts",
-      "the published Effect generator logs and completes statically",
-    ],
+    ["tests/harness/llvm-differential.test.ts", "dns-tcp-zero-frame.cjs"],
   ]);
   // Each failed test it finds is matched against the quarantine as the runner matches it.
   // (The worker-message-map-set entry that once anchored this check lapsed and
-  // its row now passes; the Effect entry is the registry's remaining match.)
-  expect(quarantineEntry(found[1]!, entries, "2026-11-22")?.test).toBe(
-    "the published Effect generator logs and completes statically",
-  );
+  // its row now passes; this check anchors on a live entry.)
+  expect(quarantineEntry(found[1]!, entries, "2026-12-09")?.test).toBe("dns-tcp-zero-frame.cjs");
 });
 
 test("the quarantine file says how entries work", () => {

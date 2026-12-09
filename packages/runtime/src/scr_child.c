@@ -9913,6 +9913,10 @@ struct ScrIpc {
   /* The context the channel was created in (+1): 'message' and
    * 'disconnect' run in it. */
   ScrAlsCtx *als;
+  /* The servicing pass that last ran this channel (scr_ipc_service): a
+   * callback that forks pushes the replacement at the head, and the epoch
+   * walk reaches it in the same pass. */
+  unsigned service_epoch;
   struct ScrIpc *next;
 };
 
@@ -9920,6 +9924,7 @@ static SCR_TL ScrIpc *scr_ipcs = NULL;
 static SCR_TL ScrIpc *scr_process_ipc = NULL;
 static SCR_TL double scr_process_fork_id = -2;
 static SCR_TL bool scr_ipc_cleanup_registered = false;
+static SCR_TL unsigned scr_ipc_service_epoch = 0;
 
 static ScrIpc *scr_ipc_retain(ScrIpc *ipc) {
   if (ipc && ipc->rc != SIZE_MAX) ipc->rc++;
@@ -10502,15 +10507,20 @@ static void scr_ipc_unregister(ScrIpc *ipc) {
 }
 
 static void scr_ipc_service(void) {
-  /* The callback may append at the head, so hold the next channel rather
-   * than a list slot across it. */
-  ScrIpc *ipc = scr_ipcs;
-  while (ipc != NULL) {
-    ScrIpc *next = ipc->next;
+  /* A callback serviced here can fork a replacement worker, whose channel
+   * is pushed at the head of scr_ipcs: walk by servicing epoch rather than
+   * by links captured before the callback, so that channel is serviced in
+   * this pass too. */
+  unsigned epoch = ++scr_ipc_service_epoch;
+  if (epoch == 0) epoch = ++scr_ipc_service_epoch;
+  for (;;) {
+    ScrIpc *ipc = scr_ipcs;
+    while (ipc != NULL && ipc->service_epoch == epoch) ipc = ipc->next;
+    if (ipc == NULL) return;
+    ipc->service_epoch = epoch;
     scr_ipc_service_one(ipc);
     if (ipc->disconnect_emitted && ipc->n_send == 0) scr_ipc_unregister(ipc);
     if (scr_exc_pending()) return;
-    ipc = next;
   }
 }
 

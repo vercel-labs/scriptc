@@ -29,7 +29,7 @@ if (cluster.isPrimary) {
     console.log("replacement timed out");
     if (replacement !== null) replacement.kill("SIGKILL");
     clearTimeout(keepAlive);
-  }, 3000);
+  }, 15000);
   // Sent while the channel is open; the old worker exits before reading it,
   // so this callback runs while the primary services the closing channel.
   oldWorker.send({ big: "x".repeat(2 * 1024 * 1024) }, () => {

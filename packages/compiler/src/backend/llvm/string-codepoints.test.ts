@@ -1,0 +1,119 @@
+import { expect, test } from "vitest";
+import {
+  BYTES_U8,
+  F64,
+  STRING,
+  VOID,
+  type IrExpr,
+  type IrModule,
+  type IrType,
+} from "../../ir/ir.js";
+import { validateModule } from "../../ir/validate.js";
+import { emitLlvmModule } from "./emitter.js";
+
+const loc = { file: "string-codepoints.ir.json", start: 0, end: 0 };
+const text = (): IrExpr => ({ kind: "strLit", value: "aé😀", type: STRING, loc });
+const number = (value: number): IrExpr => ({ kind: "numLit", value, type: F64, loc });
+const bytesRef = (): IrExpr => ({ kind: "varRef", localId: "%g.b", type: BYTES_U8, loc });
+
+function call(fn: string, args: IrExpr[], type: IrType): IrExpr {
+  return { kind: "libCall", fn: fn as "str.cpLen", args, type, loc };
+}
+
+const CASES: readonly {
+  fn: string;
+  args: IrExpr[];
+  type: IrType;
+  declare: string;
+}[] = [
+  {
+    fn: "str.cmpBytes",
+    args: [text(), text()],
+    type: F64,
+    declare: "declare double @scr_str_cmp_bytes(ptr, ptr)",
+  },
+  { fn: "str.cpLen", args: [text()], type: F64, declare: "declare double @scr_str_cp_len(ptr)" },
+  {
+    fn: "str.cpAtIndex",
+    args: [text(), number(1)],
+    type: STRING,
+    declare: "declare ptr @scr_str_cp_at_index(ptr, double)",
+  },
+  {
+    fn: "str.cpCodeAtIndex",
+    args: [text(), number(1)],
+    type: F64,
+    declare: "declare double @scr_str_cp_code_at_index(ptr, double)",
+  },
+  {
+    fn: "str.cpSlice",
+    args: [text(), number(0), number(2)],
+    type: STRING,
+    declare: "declare ptr @scr_str_cp_slice(ptr, double, double)",
+  },
+  {
+    fn: "str.cpIndexOf",
+    args: [text(), text(), number(0)],
+    type: F64,
+    declare: "declare double @scr_str_cp_index_of(ptr, ptr, double)",
+  },
+  {
+    fn: "str.fromCodePoint",
+    args: [number(0x1f600)],
+    type: STRING,
+    declare: "declare ptr @scr_str_from_code_point_one(double)",
+  },
+  {
+    fn: "str.byteAt",
+    args: [text(), number(0)],
+    type: F64,
+    declare: "declare double @scr_str_byte_at(ptr, double)",
+  },
+  {
+    fn: "str.byteSlice",
+    args: [text(), number(0), number(2)],
+    type: STRING,
+    declare: "declare ptr @scr_str_byte_slice(ptr, double, double)",
+  },
+  {
+    fn: "str.runeAtByte",
+    args: [text(), number(0)],
+    type: F64,
+    declare: "declare double @scr_str_rune_at_byte(ptr, double)",
+  },
+  {
+    fn: "str.fromBytesRaw",
+    args: [bytesRef()],
+    type: STRING,
+    declare: "declare ptr @scr_str_from_bytes_raw(ptr)",
+  },
+  {
+    fn: "str.toBytesRaw",
+    args: [text()],
+    type: BYTES_U8,
+    declare: "declare ptr @scr_str_to_bytes_raw(ptr)",
+  },
+];
+
+test("every code-point call validates and lowers to its runtime symbol", () => {
+  const module: IrModule = {
+    irVersion: 17,
+    sourceFile: loc.file,
+    entry: "__main",
+    globals: [{ id: "%g.b", name: "b", type: BYTES_U8, mutable: true }],
+    functions: [
+      { name: "__main", params: [], returnType: VOID, locals: [], body: [], loc },
+      ...CASES.map((entry, index) => ({
+        name: `c${index}`,
+        params: [],
+        returnType: entry.type,
+        locals: [],
+        body: [{ kind: "return" as const, value: call(entry.fn, entry.args, entry.type), loc }],
+        loc,
+      })),
+    ],
+  };
+  expect(validateModule(module)).toEqual([]);
+  const llvm = emitLlvmModule(module);
+  for (const entry of CASES) expect(llvm).toContain(entry.declare);
+});

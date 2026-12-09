@@ -75,6 +75,9 @@
 #include "scr_generator.h"
 #include "scr_number.h"
 #include "scr_bytes.h"
+/* Code-point and raw-byte string operations (scr_str_cp.c), linked only by a
+ * program that calls them. */
+#include "scr_str_cp.h"
 #include "scr_inspect.h"
 #include "scr_zlib.h"
 #include "scr_net.h"

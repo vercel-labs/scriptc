@@ -38,6 +38,7 @@ const features = {
   genBind: false,
   genReceiver: false,
   recordSourceGet: false,
+  stringCodepoints: false,
   arrJoinStr: false,
   eventsOnceSignal: false,
   mime: false,

@@ -8715,21 +8715,41 @@ static void scr_http_client_send_head(ScrHttpClientReq *c, long long body_len) {
    * table and its values can change while a value's conversion runs; and
    * reading a hole through the accessor-aware array path would run an
    * inherited getter mid-walk. Each line's name and text are retained here,
-   * the array elements are read with the raw index accessor (no inherited
-   * getters), and framing is decided from this same snapshot. */
+   * the array elements are resolved through the accessor-aware array read
+   * during this phase, and framing is decided from this same snapshot. */
   typedef struct {
     ScrStr *name;
     ScrStr **values;
     size_t nvalues;
   } ScrHttpHeadLine;
+  /* Copy the whole table first: names, raw values and scalar texts are
+   * retained before any user conversion runs. A conversion (an element's
+   * toString) can call setHeader and grow c->nheaders; the snapshot is sized
+   * from and iterates only this captured count, so the new header is not
+   * written for this message (Node's keys snapshot behaves the same) and the
+   * growth can never write past the allocation. */
+  size_t head_count = c->nheaders;
+  ScrStr **cap_names = head_count ? malloc(head_count * sizeof *cap_names) : NULL;
+  ScrDyn **cap_raw = head_count ? malloc(head_count * sizeof *cap_raw) : NULL;
+  ScrStr **cap_text = head_count ? malloc(head_count * sizeof *cap_text) : NULL;
+  if (head_count && (!cap_names || !cap_raw || !cap_text)) scr_http_oom();
+  for (size_t i = 0; i < head_count; i++) {
+    cap_names[i] = scr_str_retain(c->hnames[i]);
+    cap_raw[i] = c->hraw[i] != NULL ? scr_dyn_retain(c->hraw[i]) : NULL;
+    const ScrDyn *raw = cap_raw[i];
+    bool arrayish = raw != NULL &&
+                    (raw->kind == SCR_DYN_ARR ||
+                     (raw->kind == SCR_DYN_TYPED_REF && scr_dyn_typed_ref_array_ops(raw)));
+    cap_text[i] = arrayish ? NULL : scr_str_retain(c->hvalues[i]);
+  }
+  ScrHttpHeadLine *snap = head_count ? calloc(head_count, sizeof *snap) : NULL;
+  if (head_count && snap == NULL) scr_http_oom();
   size_t nsnap = 0;
-  ScrHttpHeadLine *snap = c->nheaders ? calloc(c->nheaders, sizeof *snap) : NULL;
-  if (c->nheaders && snap == NULL) scr_http_oom();
   bool snap_host = false, snap_connection = false, snap_trailer = false;
   bool snap_sends_cl = false, snap_sends_te = false, snap_te_chunked = false;
-  for (size_t i = 0; i < c->nheaders; i++) {
-    ScrStr *name = scr_str_retain(c->hnames[i]);
-    const ScrDyn *raw = c->hraw[i];
+  for (size_t i = 0; i < head_count; i++) {
+    ScrStr *name = cap_names[i];
+    const ScrDyn *raw = cap_raw[i];
     bool arrayish = raw != NULL &&
                     (raw->kind == SCR_DYN_ARR ||
                      (raw->kind == SCR_DYN_TYPED_REF && scr_dyn_typed_ref_array_ops(raw)));
@@ -8739,7 +8759,8 @@ static void scr_http_client_send_head(ScrHttpClientReq *c, long long body_len) {
       count = 1;
       values = malloc(sizeof *values);
       if (values == NULL) scr_http_oom();
-      values[0] = scr_str_retain(c->hvalues[i]);
+      values[0] = cap_text[i]; /* ownership moves into the snapshot */
+      cap_text[i] = NULL;
     } else {
       count = (size_t)scr_dyn_arr_len(raw);
       if (count) {
@@ -8747,11 +8768,11 @@ static void scr_http_client_send_head(ScrHttpClientReq *c, long long body_len) {
         if (values == NULL) scr_http_oom();
         /* Accessor-aware, as Node's array iteration is: a hole reads through
          * the prototype chain and runs its inherited getter here, before
-         * anything is written. Hold the array so a getter that removes this
-         * header cannot free it, and re-read its length after each element
-         * (Node's iterator sees the live length). The header name is our
-         * retained copy, so a getter cannot invalidate it. */
-        ScrDyn *raw_held = raw->rc == SIZE_MAX ? NULL : scr_dyn_retain((ScrDyn *)raw);
+         * anything is written. The array is a retained copy of the stored
+         * value, so a getter that removes this header cannot free it; its
+         * live length is re-read after each element (Node's iterator sees
+         * the live length). The header name is our retained copy, so a
+         * getter cannot invalidate it either. */
         size_t k = 0;
         for (;;) {
           size_t live = (size_t)scr_dyn_arr_len(raw);
@@ -8774,7 +8795,6 @@ static void scr_http_client_send_head(ScrHttpClientReq *c, long long body_len) {
           values[k++] = text;
         }
         count = k;
-        scr_dyn_release(raw_held);
       }
     }
     snap[nsnap].name = name;
@@ -8797,6 +8817,13 @@ static void scr_http_client_send_head(ScrHttpClientReq *c, long long body_len) {
       for (size_t k = 0; k < count && !snap_te_chunked; k++)
         snap_te_chunked = scr_http_header_has_token(values[k], "chunked");
   }
+  for (size_t i = 0; i < head_count; i++) {
+    scr_dyn_release(cap_raw[i]);
+    scr_str_release(cap_text[i]);
+  }
+  free(cap_names);
+  free(cap_raw);
+  free(cap_text);
   for (size_t i = 0; i < nsnap; i++) {
     ScrHttpHeadLine *h = &snap[i];
     if (h->nvalues == 0) continue; /* an empty array sends no line */

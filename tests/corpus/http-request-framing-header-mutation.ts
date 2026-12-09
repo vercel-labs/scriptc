@@ -1,6 +1,8 @@
 import * as http from "node:http";
 import * as net from "node:net";
 
+let requested: any = null;
+
 type Setup = (req: http.ClientRequest) => void;
 async function run(label: string, setup: Setup, streaming: boolean): Promise<void> {
   const head = await new Promise<string>((resolve) => {
@@ -60,6 +62,24 @@ await run("reentrant-value", (r) => {
       },
     },
   ] as any);
+}, true);
+await run("add-header-during-value", (r) => {
+  requested = r;
+  r.setHeader("x-a", "A");
+  let calls = 0;
+  r.setHeader("x-h", [
+    "1",
+    {
+      toString(): string {
+        calls++;
+        if (calls === 2) requested.setHeader("x-new", "v");
+        return "2";
+      },
+    },
+  ] as any);
+  setTimeout(() => {
+    requested = null;
+  }, 0);
 }, true);
 await run("array-te", (r) => r.setHeader("transfer-encoding", ["chunked"]), true);
 await run("scalar-cl-enddata", (r) => r.setHeader("content-length", "3"), false);

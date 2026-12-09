@@ -7060,6 +7060,7 @@ export class Lowerer {
       // bindings lower: a unit that grows one lowers again rather than
       // replaying a record, so the marks reach the units that read them.
       checkedTable("proxyValueSymbols", () => this.proxyValueSymbols.size),
+      checkedTable("proxyTaintedSymbols", () => this.proxyTaintedSymbols.size),
       checkedTable("proxyRevocableSymbols", () => this.proxyRevocableSymbols.size),
       checkedTable("proxySpreadSymbols", () => this.proxySpreadSymbols.size),
       checkedTable("proxyPairMemberSymbols", () => this.proxyPairMemberSymbols.size),

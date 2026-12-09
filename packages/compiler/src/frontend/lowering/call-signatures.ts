@@ -842,6 +842,10 @@ export function restTupleShapes(
  * with it, for the declaration and its call sites alike. */
 function proxyTaintedParameter(lowerer: Lowerer, param: ts.ParameterDeclaration): boolean {
   if (!ts.isIdentifier(param.name) || param.dotDotDotToken !== undefined) return false;
+  // A class-typed parameter keeps its nominal brand check: widening its ABI
+  // for one Proxy call would remove the conversion that rejects a forged
+  // plain object for every caller.
+  if (lowerer.mapTypeOf(lowerer.typeOf(param.name))?.kind === "object") return false;
   // A parameter DECLARED as a revocable pair carries the live `proxy`
   // member itself: a typed record copy would materialize it at the call.
   if (isRevocablePairType(lowerer, lowerer.typeOf(param.name))) return true;

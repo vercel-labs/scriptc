@@ -5141,28 +5141,25 @@ ScrDyn *scr_dyn_set_prototype(ScrDyn *object, ScrDyn *prototype) {
     if (scr_exc_pending()) return NULL;
     if (!trap) return scr_dyn_set_prototype(object->v.proxy.target, prototype);
     const ScrDyn *target = object->v.proxy.target;
-    bool extensible = scr_dyn_is_extensible((ScrDyn *)target);
-    ScrDyn *target_proto = scr_dyn_get_prototype((ScrDyn *)target);
-    if (scr_exc_pending()) {
-      scr_dyn_release(target_proto);
-      return NULL;
-    }
     ScrDyn *args[] = { (ScrDyn *)target, prototype };
     ScrDyn *answer = scr_dyn_proxy_call(object, trap, args, 2, "setPrototypeOf");
     bool ok = answer && scr_dyn_truthy(answer);
     scr_dyn_release(answer);
-    if (scr_exc_pending()) {
-      scr_dyn_release(target_proto);
-      return NULL;
-    }
-    if (object->v.proxy.target == NULL) {
-      scr_dyn_release(target_proto);
-      return ok ? scr_dyn_retain(object) : NULL;
-    }
+    if (scr_exc_pending()) return NULL;
+    if (object->v.proxy.target == NULL) return ok ? scr_dyn_retain(object) : NULL;
     if (!ok) {
-      scr_dyn_release(target_proto);
       static const char message[] = "'setPrototypeOf' on proxy: trap returned falsish";
       scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
+      return NULL;
+    }
+    /* The trap may have changed the target's extensibility or prototype
+     * itself (Object.preventExtensions(target), Reflect.setPrototypeOf):
+     * the invariant is checked against the state the trap left. */
+    const ScrDyn *live_target = object->v.proxy.target;
+    bool extensible = scr_dyn_is_extensible((ScrDyn *)live_target);
+    ScrDyn *target_proto = scr_dyn_get_prototype((ScrDyn *)live_target);
+    if (scr_exc_pending()) {
+      scr_dyn_release(target_proto);
       return NULL;
     }
     bool same = (prototype->kind == SCR_DYN_NULL && target_proto->kind == SCR_DYN_NULL) ||
@@ -5813,6 +5810,10 @@ static bool scr_dyn_proxy_descriptor_flag(const ScrDyn *descriptor, const char *
 
 #else
 #endif
+#ifdef SCR_NATIVE_PROXY
+static bool scr_dyn_constructible_value(const ScrDyn *value);
+#endif
+
 ScrDyn *scr_dyn_proxy_new(const ScrDyn *target, const ScrDyn *handler) {
 #ifdef SCR_NATIVE_PROXY
   if (!scr_dyn_to_primitive_result_is_object(target) ||
@@ -5852,8 +5853,12 @@ ScrDyn *scr_dyn_proxy_new(const ScrDyn *target, const ScrDyn *handler) {
   out->v.proxy.handler = scr_dyn_retain((ScrDyn *)handler);
 #ifdef SCR_NATIVE_PROXY
   out->v.proxy.callable = scr_dyn_is_callable(target) ? 1 : 0;
-  out->v.proxy.constructible =
-      (target->kind == SCR_DYN_FUNC || target->kind == SCR_DYN_HANDLE) ? 1 : 0;
+  /* [[Construct]] presence at creation: an ordinary function with its own
+   * prototype, a class, a native constructor, an island constructor, or a
+   * constructor Proxy (whose flag was captured when it was created). An
+   * arrow or method has no [[Construct]]; a Proxy around one is not a
+   * constructor. */
+  out->v.proxy.constructible = scr_dyn_constructible_value(target) ? 1 : 0;
 #else
 #endif
   return out;
@@ -15282,28 +15287,31 @@ static bool scr_dyn_key_probe_computed(const ScrDyn *value, const ScrDyn *raw_ke
       return !scr_exc_pending() && found;
     }
     if (!scr_exc_pending() && !found) {
+      bool target_present = false;
       bool nonconfigurable = false;
       if (key->kind == SCR_DYN_STR) {
         ScrDyn *desc = scr_dyn_own_descriptor(target, key->v.str);
-        nonconfigurable = desc != NULL && !scr_dyn_proxy_descriptor_absent(desc) &&
-                          !scr_dyn_proxy_descriptor_flag(desc, "configurable", 12);
+        target_present = desc != NULL && !scr_dyn_proxy_descriptor_absent(desc);
+        nonconfigurable =
+            target_present && !scr_dyn_proxy_descriptor_flag(desc, "configurable", 12);
         scr_dyn_release(desc);
       } else {
         ScrDynEntry *entry = scr_dyn_own_symbol_entry(target, key);
-        nonconfigurable = entry != NULL && !entry->configurable;
+        target_present = entry != NULL;
+        nonconfigurable = target_present && !entry->configurable;
       }
       bool extensible = scr_dyn_is_extensible((ScrDyn *)target);
-      scr_dyn_release(key);
-      if (nonconfigurable) {
-        ScrJsonBuf msg;
-        scr_jb_init(&msg);
-        scr_jb_puts(&msg, "'has' on proxy: trap returned falsish for a property that exists in the proxy target as non-configurable");
-        scr_throw_error(SCR_ERR_TYPE, scr_jb_finish(&msg));
-      } else if (!extensible) {
-        static const char message[] =
-            "'has' on proxy: trap returned falsish but the proxy target is not extensible";
-        scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
+      if (nonconfigurable || (target_present && !extensible)) {
+        if (key->kind == SCR_DYN_STR) {
+          scr_dyn_proxy_invariant_named(
+              "has", "returned falsish", key,
+              nonconfigurable ? " which exists in the proxy target as non-configurable"
+                              : " but the proxy target is not extensible");
+        } else {
+          scr_dyn_proxy_invariant();
+        }
       }
+      scr_dyn_release(key);
       return false;
     }
     scr_dyn_release(key);
@@ -15619,7 +15627,8 @@ static ScrDyn *scr_dyn_proxy_define_property(ScrDyn *proxy, ScrDyn *key, ScrDyn 
     ScrDyn *writable = scr_dyn_obj_get(descriptor, "writable", 8);
     bool desc_writable_false = writable != NULL && !scr_dyn_truthy(writable);
     if (!target_configurable) {
-      violates = setting_config_false || desc_accessor != target_accessor ||
+      bool desc_configurable_true = configurable != NULL && scr_dyn_truthy(configurable);
+      violates = desc_configurable_true || desc_accessor != target_accessor ||
                  (desc_writable_false && target_writable) ||
                  (!target_writable && writable != NULL && scr_dyn_truthy(writable));
     }

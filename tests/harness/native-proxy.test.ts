@@ -105,4 +105,49 @@ try {
     );
     expect(stderr).toBe("");
   });
+  test(`a class-typed parameter keeps its brand check (${backend})`, async () => {
+    const outDir = mkdtempSync(join(tmpdir(), "scriptc-proxy-class-param-"));
+    const entry = join(outDir, "main.ts");
+    writeFileSync(
+      entry,
+      `
+class Box {
+  n = 1;
+  value(): number {
+    return this.n;
+  }
+}
+function take(box: Box): number {
+  return box.value();
+}
+function attempt(label: string, value: any): void {
+  try {
+    console.log(label, "accepted", take(value));
+  } catch (error: any) {
+    console.log(label, error.name);
+  }
+}
+const real = new Box();
+const proxied: any = new Proxy(real, {
+  get(t: any, k: any) {
+    return Reflect.get(t, k);
+  },
+});
+attempt("proxied", proxied);
+attempt("forged", { n: 2, value() { return 2; } });
+console.log("real", take(real));
+`,
+    );
+    const result = await compile(entry, {
+      backend,
+      sanitize: process.env["SCRIPTC_SAN"] === "1",
+      outDir,
+      outPath: join(outDir, "program"),
+    });
+    expect(result.ok, JSON.stringify(result.diagnostics)).toBe(true);
+    if (!result.ok) return;
+    const { stdout, stderr } = await execFileAsync(result.binaryPath, [], { encoding: "utf8" });
+    expect(stdout).toBe(["proxied TypeError", "forged TypeError", "real 1", ""].join("\n"));
+    expect(stderr).toBe("");
+  });
 }

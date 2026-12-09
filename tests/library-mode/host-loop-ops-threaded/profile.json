@@ -1,0 +1,38 @@
+{
+  "profile_format": 3,
+  "name": "host-loop-ops-threaded",
+  "entry": "lib.ts",
+  "emission": "llvm",
+  "abi": {
+    "prefix": "hlt_",
+    "init_symbol": "hlt_init",
+    "sink_register_symbol": "hlt_sink",
+    "collect_symbol": null,
+    "result_reset_symbol": null,
+    "callback_register_symbol": "hlt_callback",
+    "instance_per_thread": true
+  },
+  "host_loop": {
+    "init_symbol": "hlt_loop_init",
+    "step_symbol": "hlt_step",
+    "next_deadline_symbol": "hlt_next_deadline",
+    "poll_fds_symbol": "hlt_poll_fds",
+    "shutdown_symbol": "hlt_loop_shutdown",
+    "op_resolve_symbol": "hlt_op_resolve",
+    "op_reject_symbol": "hlt_op_reject",
+    "op_cancel_symbol": "hlt_op_cancel"
+  },
+  "host_operations": [{ "name": "echo" }],
+  "exports": [
+    { "export": "one", "symbol": "hlt_one", "params": ["f64"], "returns": "void" },
+    { "export": "holdOne", "symbol": "hlt_hold_one", "params": [], "returns": "void" },
+    { "export": "overflow", "symbol": "hlt_overflow", "params": [], "returns": "void" },
+    { "export": "summary", "symbol": "hlt_summary", "params": [], "returns": "f64" },
+    {
+      "export": "overflowResult",
+      "symbol": "hlt_overflow_result",
+      "params": [],
+      "returns": "f64"
+    }
+  ]
+}

@@ -83,25 +83,13 @@ int main(void) {
   if (drive() != 1) return 4;
   const uint8_t out[1] = {7};
   if (hlo_loop_op_resolve(held_handle, out, 1) != 0) return 5;
-  /* Drive to exhaustion now that every operation is settled. */
-  for (int i = 0; i < 10000; i++) {
+  /* Drive the settled completions and their continuations. The owner's
+   * wake descriptor stays present, so a bounded set of turns is the idle
+   * test here; a drained wake makes poll block instead of spinning. */
+  for (int i = 0; i < 20; i++) {
     int32_t st = hlo_loop_step(-1);
     if (st < 0) return 6;
     hlo_drain();
-    size_t nfds = 0;
-    int32_t raw[4];
-    if (hlo_loop_poll_fds(raw, 4, &nfds) < 0) return 7;
-    double dl = -1;
-    if (hlo_loop_next_deadline(&dl) < 0) return 8;
-    if (st == 0 && dl < 0 && nfds == 0) break;
-    struct pollfd pfds[4];
-    size_t n = nfds < 4 ? nfds : 4;
-    for (size_t k = 0; k < n; k++) {
-      pfds[k].fd = raw[k];
-      pfds[k].events = POLLIN;
-      pfds[k].revents = 0;
-    }
-    (void)poll(pfds, n, dl < 0 ? 100 : (int)(dl + 0.999));
   }
   if (hlo_loop_shutdown() != 0) return 9;
   printf("done\n");

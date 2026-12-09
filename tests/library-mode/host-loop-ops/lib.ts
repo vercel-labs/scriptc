@@ -23,6 +23,10 @@ export async function run(): Promise<void> {
   }
 }
 
+export function startOne(): void {
+  void hostOperation("clipboard.read");
+}
+
 export function drain(): void {
   for (const line of log) console.log(line);
   log.length = 0;

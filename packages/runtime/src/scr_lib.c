@@ -10923,12 +10923,15 @@ static const uint32_t scr_sha1_k[80] = {
 
 /* One group of four rounds with the choose (SHA1C), parity (SHA1P) or
  * majority (SHA1M) function. The vector holds A, B, C, D in its lanes in
- * that order; E is a scalar, and the vector's D lane after the group is
- * the next group's E. */
-#define SCR_SHA1_ARM_GROUP(w, k, fn)                    \
-  do {                                                  \
-    abcd = fn(abcd, e, vaddq_u32((w), vld1q_u32(k)));   \
-    e = vgetq_lane_u32(abcd, 3);                        \
+ * that order, and E is a scalar. The group's E is ROL30 of the A it
+ * starts from (E after four rounds is D, which the round chain unrolls to
+ * ROL30 of that A), so the next group's E comes from the vector's A lane
+ * read BEFORE the group, not from the D lane it computes. */
+#define SCR_SHA1_ARM_GROUP(w, k, fn)                            \
+  do {                                                          \
+    uint32_t a = vgetq_lane_u32(abcd, 0);                       \
+    abcd = fn(abcd, e, vaddq_u32((w), vld1q_u32(k)));           \
+    e = vsha1h_u32(a);                                          \
   } while (0)
 
 /* The next four schedule words from the four groups before them. */

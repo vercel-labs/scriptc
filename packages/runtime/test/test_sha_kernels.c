@@ -115,21 +115,23 @@ static bool select512(int kernel) {
  * CPU's kernel. Returns false when the CPU has no kernel. */
 static bool select_cpu(int kernel) {
 #ifdef SCR_SHA_NI
-  bool available = scr_sha_ni();
   if (kernel == 0) {
     scr_sha_ni_state = 2;
     return true;
   }
-  if (!available) return false;
+  /* Re-detect: the check caches its answer, and forcing the portable
+   * kernel above writes "absent" into that cache. */
+  scr_sha_ni_state = 0;
+  if (!scr_sha_ni()) return false;
   scr_sha_ni_state = 1;
   return true;
 #elif defined(SCR_SHA_ARM)
-  bool available = scr_sha_arm();
   if (kernel == 0) {
     scr_sha_arm_state = 2;
     return true;
   }
-  if (!available) return false;
+  scr_sha_arm_state = 0;
+  if (!scr_sha_arm()) return false;
   scr_sha_arm_state = 1;
   return true;
 #else

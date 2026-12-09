@@ -32,6 +32,13 @@ export async function io(dir: string): Promise<void> {
   log.push("removed");
 }
 
+export async function mkdirSymlink(link: string): Promise<void> {
+  // Recursive mkdir follows an existing symlink to a directory (Node) and
+  // still reports EEXIST when the link does not name one.
+  await mkdir(link, { recursive: true });
+  log.push("mkdir-symlink");
+}
+
 export async function bigRead(dir: string): Promise<void> {
   const path = `${dir}/big.bin`;
   const data = new Uint8Array(64 * 1024 * 1024);
@@ -79,11 +86,41 @@ export async function errors(dir: string): Promise<void> {
   }
   const untouched = `${dir}/untouched.txt`;
   await writeFile(untouched, "keep");
+  // Node's rm validates both retry options before touching the path:
+  // non-integers and values outside [0, 4294967295]/[0, 2147483647] throw
+  // RangeError ERR_OUT_OF_RANGE, and the file must survive. Each options
+  // record is a literal so the lowering sees its shape.
   try {
     await rm(untouched, { recursive: true, force: true, maxRetries: -1 });
     log.push("bad-retries:no");
   } catch (error) {
-    log.push(`bad-retries:${String(error).startsWith("TypeError")}`);
+    const code = (error as { code?: string }).code;
+    log.push(`bad-retries:${String(error).startsWith("RangeError") && code === "ERR_OUT_OF_RANGE"}`);
+  }
+  try {
+    await rm(untouched, { recursive: true, force: true, maxRetries: 4294967296 });
+    log.push("bad-retries-high:no");
+  } catch (error) {
+    const code = (error as { code?: string }).code;
+    log.push(
+      `bad-retries-high:${String(error).startsWith("RangeError") && code === "ERR_OUT_OF_RANGE"}`,
+    );
+  }
+  try {
+    await rm(untouched, { recursive: true, force: true, retryDelay: -1 });
+    log.push("bad-delay:no");
+  } catch (error) {
+    const code = (error as { code?: string }).code;
+    log.push(`bad-delay:${String(error).startsWith("RangeError") && code === "ERR_OUT_OF_RANGE"}`);
+  }
+  try {
+    await rm(untouched, { recursive: true, force: true, retryDelay: 2147483648 });
+    log.push("bad-delay-high:no");
+  } catch (error) {
+    const code = (error as { code?: string }).code;
+    log.push(
+      `bad-delay-high:${String(error).startsWith("RangeError") && code === "ERR_OUT_OF_RANGE"}`,
+    );
   }
   log.push(`untouched:${(await readFile(untouched, "utf8")) === "keep"}`);
   await rm(untouched);

@@ -80,7 +80,7 @@ typedef struct ScrFspJob {
   int oflags;
   uint32_t mode;
   uint8_t sub_mode;
-  int max_retries;
+  long max_retries;
   int retry_delay_ms;
   /* Plain C outputs: */
   int err;
@@ -282,7 +282,10 @@ static int scr_fsp_mkdir_recursive_raw(const char *path, int mode) {
     /* Node's recursive mkdir resolves when the directory already exists;
      * an existing non-directory at the path still reports EEXIST. */
     ScrRawStats st;
-    if (scr_fsp_do_stat(copy, true, &st) == 0 && st.is_dir) e = 0;
+    /* Follow a symlink here: mkdir(2) reports EEXIST for an existing link,
+     * but Node's recursive form resolves when the link targets a directory
+     * and still reports EEXIST when it does not. */
+    if (scr_fsp_do_stat(copy, false, &st) == 0 && st.is_dir) e = 0;
   }
   free(copy);
   return e;
@@ -839,30 +842,19 @@ static ScrPromise *scr_fsp_unlink_common(ScrStr *path, bool dir) {
 ScrPromise *scr_fsp_async_unlink(ScrStr *path) { return scr_fsp_unlink_common(path, false); }
 ScrPromise *scr_fsp_async_rmdir(ScrStr *path) { return scr_fsp_unlink_common(path, true); }
 
-static bool scr_fsp_retry_option_ok(double value) {
-  return !isnan(value) && !isinf(value) && value >= 0 && floor(value) == value;
-}
-
 static ScrPromise *scr_fsp_rm_common(ScrStr *path, bool recursive, bool force, double retries,
                                      double delay) {
-  if (!scr_fs_path_ok(path, "path")) return scr_fsp_validation_failure();
   /* Node validates maxRetries/retryDelay synchronously before touching the
-   * path; an invalid option must never submit work. */
-  if (!scr_fsp_retry_option_ok(retries)) {
-    scr_throw_error_msg(SCR_ERR_TYPE,
-                        "The \"maxRetries\" option must be an integer >= 0",
-                        sizeof "The \"maxRetries\" option must be an integer >= 0" - 1);
+   * path; an invalid option must never submit work. Same ladder and
+   * ERR_OUT_OF_RANGE shapes as fs.rmSync (retryDelay first, then
+   * maxRetries). */
+  if (!scr_bytes_validate_off("options.retryDelay", delay, 2147483647.0) ||
+      !scr_bytes_validate_off("options.maxRetries", retries, 4294967295.0))
     return scr_fsp_validation_failure();
-  }
-  if (!scr_fsp_retry_option_ok(delay)) {
-    scr_throw_error_msg(SCR_ERR_TYPE,
-                        "The \"retryDelay\" option must be an integer >= 0",
-                        sizeof "The \"retryDelay\" option must be an integer >= 0" - 1);
-    return scr_fsp_validation_failure();
-  }
+  if (!scr_fs_path_ok(path, "path")) return scr_fsp_validation_failure();
   ScrFspJob *job = scr_fsp_job_new(SCR_FSP_RM, path, "rm");
   job->sub_mode = (uint8_t)((recursive ? 1 : 0) | (force ? 2 : 0));
-  job->max_retries = retries > 0 ? (int)retries : 0;
+  job->max_retries = retries > 0 ? (long)retries : 0;
   job->retry_delay_ms = delay > 0 ? (int)delay : 0;
   ScrPromise *p = scr_promise_retain(job->promise);
   scr_fsp_submit(job);

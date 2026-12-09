@@ -80,6 +80,14 @@
         "string"
       ],
       "returns": "void"
+    },
+    {
+      "export": "mkdirSymlink",
+      "symbol": "hio_mkdir_symlink",
+      "params": [
+        "string"
+      ],
+      "returns": "void"
     }
   ]
 }

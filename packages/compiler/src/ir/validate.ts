@@ -391,11 +391,12 @@ export function validateModule(mod: IrModule): IrValidationError[] {
           });
         }
       });
-      const returnFits = e.async === true && e.returns === "void"
-        ? true // the compiled async function returns a promise; the ABI return is void
-        : e.returns === "void"
-          ? fn.returnType.kind === "void"
-          : fits(e.returns, fn.returnType);
+      const returnFits =
+        e.async === true && e.returns === "void"
+          ? true // the compiled async function returns a promise; the ABI return is void
+          : e.returns === "void"
+            ? fn.returnType.kind === "void"
+            : fits(e.returns, fn.returnType);
       if (!returnFits) {
         errors.push({
           message: `library export "${e.symbol}": return class "${e.returns}" over IR type "${fn.returnType.kind}"`,

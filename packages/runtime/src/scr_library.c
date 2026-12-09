@@ -442,8 +442,25 @@ static _Noreturn void scr_library_callback_reentry(const char *entry_symbol) {
   scr_trap_fmt("scriptc: library entry '%s' invoked from a host callback\n", entry_symbol);
 }
 
+#if defined(__wasi__)
+/* A Wasm host settles a host operation from inside its import callback
+ * and needs the allocator exports to pass bytes back. Those two ABI
+ * entries touch only the memory allocator, never program state, so they
+ * stay legal inside a callback; every ordinary export still traps. */
+static bool scr_library_allocator_entry(const char *entry_symbol) {
+  return entry_symbol != NULL &&
+         (strcmp(entry_symbol, "scriptc_alloc") == 0 ||
+          strcmp(entry_symbol, "scriptc_free") == 0);
+}
+#endif
+
 void scr_library_callback_entry_guard(const char *entry_symbol) {
+#if defined(__wasi__)
+  if (scr_library_host_state.cb_depth != 0 && !scr_library_allocator_entry(entry_symbol))
+    scr_library_callback_reentry(entry_symbol);
+#else
   if (scr_library_host_state.cb_depth != 0) scr_library_callback_reentry(entry_symbol);
+#endif
 }
 
 void scr_library_entry(bool reset_arena, const char *entry_symbol) {
@@ -452,8 +469,14 @@ void scr_library_entry(bool reset_arena, const char *entry_symbol) {
   * included) then reports the right symbol. */
   scr_library_entry_symbol = entry_symbol;
   /* Re-entry must win over poison and reset: no inner ABI entry may mutate
-   * globals, release arena data, collect, or replace state from a callback. */
+   * globals, release arena data, collect, or replace state from a callback.
+   * On WASI the allocator entries have no program state and are exempt. */
+#if defined(__wasi__)
+  if (scr_library_host_state.cb_depth != 0 && !scr_library_allocator_entry(entry_symbol))
+    scr_library_callback_reentry(entry_symbol);
+#else
   if (scr_library_host_state.cb_depth != 0) scr_library_callback_reentry(entry_symbol);
+#endif
   /* A poisoned library's entries abort deterministically — never through the
    * sink again (it received its exactly-once message when the trap fired),
    * never into a heap whose invariants already failed. */

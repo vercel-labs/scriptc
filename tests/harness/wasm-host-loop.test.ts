@@ -97,4 +97,67 @@ describe.skipIf(!hasZig || !hasWasmPack)("Wasm host-loop reactor", () => {
     expect(api.whl_summary()).toBe(601);
     if (api.whl_loop_shutdown() !== 0) throw new Error("shutdown failed");
   });
+
+  function instantiate(callbacks: {
+    echo: (handle: number, ptr: number, len: number) => void;
+    panic: (ptr: number, len: number) => never;
+  }): { api: Record<string, any>; wasi: WASI } {
+    const wasi = new WASI({ version: "preview1" });
+    let api: Record<string, any>;
+    const instance = new WebAssembly.Instance(module, {
+      ...wasi.getImportObject(),
+      scriptc: {
+        echo: (handle: number, ptr: number, len: number) => callbacks.echo(handle, ptr, len),
+        panic: (ptr: number, len: number) => callbacks.panic(ptr, len),
+      },
+    });
+    api = instance.exports as Record<string, any>;
+    wasi.initialize(instance);
+    return { api, wasi };
+  }
+
+  test("a host-operation handler cannot re-enter an ordinary export", () => {
+    let api!: Record<string, any>;
+    let trapped = false;
+    ({ api } = instantiate({
+      echo: () => {
+        try {
+          api.whl_summary();
+        } catch (error) {
+          trapped = true;
+          throw error;
+        }
+      },
+      panic: (ptr, len) => {
+        throw new Error(new TextDecoder().decode(new Uint8Array(api.memory.buffer, ptr, len)));
+      },
+    }));
+    expect(api.whl_loop_init()).toBe(0);
+    expect(() => api.whl_run()).toThrow(/SC4026/);
+    expect(trapped).toBe(true);
+  });
+
+  test("loop shutdown invalidates pending operations and frees their slots", () => {
+    const handles: number[] = [];
+    const { api } = instantiate({
+      echo: (handle) => handles.push(handle),
+      panic: () => {
+        throw new Error("panic");
+      },
+    });
+    expect(api.whl_loop_init()).toBe(0);
+    api.whl_begin();
+    expect(handles.length).toBe(1);
+    const stale = handles[0]!;
+    expect(api.whl_loop_shutdown()).toBe(0);
+    expect(api.whl_loop_init()).toBe(0);
+    const out = api.scriptc_alloc(1);
+    const status = api.whl_op_resolve(stale, out, 0);
+    api.scriptc_free(out);
+    expect(status).toBe(-7); // SCRIPTC_LOOP_E_NOT_FOUND
+    api.whl_begin();
+    expect(handles.length).toBe(2);
+    expect(handles[1]).not.toBe(stale);
+    expect(api.whl_loop_shutdown()).toBe(0);
+  });
 });

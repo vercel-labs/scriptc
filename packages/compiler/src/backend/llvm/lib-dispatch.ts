@@ -1649,6 +1649,8 @@ export function emitLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
       host.declare(`declare ptr @scr_host_operation_begin(i32, ptr)`);
       host.declare(`declare ptr @scr_host_loop_payload_data(ptr)`);
       host.declare(`declare i32 @scr_host_loop_payload_len(ptr)`);
+      host.declare(`declare void @scr_library_callback_begin()`);
+      host.declare(`declare void @scr_library_callback_end()`);
       const handleSlot = host.B.tmp();
       host.B.entryAllocas.push(`${handleSlot} = alloca i64`);
       const promise = host.B.tmp();
@@ -1668,7 +1670,12 @@ export function emitLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
         data = dataTmp;
         len = lenTmp;
       }
+      // The import is a host callback: its handler must not re-enter an
+      // ordinary export while the promise is being created (the same
+      // bracket the native host-operation dispatch uses).
+      host.B.line(`call void @scr_library_callback_begin()`);
       host.B.line(`call void @${importSym}(i64 ${handle}, ptr ${data}, i32 ${len})`);
+      host.B.line(`call void @scr_library_callback_end()`);
       return host.own({ name: promise, type: e.type });
     }
     const payload =

@@ -30,3 +30,7 @@ export async function run(): Promise<void> {
 export function summary(): number {
   return lines * 100 + echoOk;
 }
+
+export function begin(): void {
+  void hostOperation("echo");
+}

@@ -4768,6 +4768,45 @@ ScrPromise *scr_promise_race_dyn_entry(ScrDyn *value) {
 
 
 
+ScrPromise *scr_fsp_read_file(ScrStr *path) {
+  return scr_promise_settled_str(scr_fs_read_file(path));
+}
+
+ScrPromise *scr_fsp_write_file(ScrStr *path, ScrStr *data) {
+  scr_fs_write_file(path, data);
+  return scr_promise_settled_void();
+}
+
+ScrPromise *scr_fsp_write_file_mode(ScrStr *path, ScrStr *data, double mode) {
+  scr_fs_write_file_mode(path, data, mode);
+  return scr_promise_settled_void();
+}
+
+ScrPromise *scr_fsp_mkdir(ScrStr *path) {
+  scr_fs_mkdir(path);
+  return scr_promise_settled_void();
+}
+
+ScrPromise *scr_fsp_mkdir_mode(ScrStr *path, double mode) {
+  scr_fs_mkdir_mode(path, mode);
+  return scr_promise_settled_void();
+}
+
+ScrPromise *scr_fsp_mkdir_recursive(ScrStr *path) {
+  scr_fs_mkdir_recursive(path);
+  return scr_promise_settled_void();
+}
+
+ScrPromise *scr_fsp_mkdir_recursive_mode(ScrStr *path, double mode) {
+  scr_fs_mkdir_recursive_mode(path, mode);
+  return scr_promise_settled_void();
+}
+
+ScrPromise *scr_fsp_unlink(ScrStr *path) {
+  scr_fs_unlink(path);
+  return scr_promise_settled_void();
+}
+
 ScrPromise *scr_fsp_chmod(ScrStr *path, double mode) {
   scr_fs_chmod(path, mode);
   return scr_promise_settled_void();
@@ -4783,17 +4822,40 @@ ScrPromise *scr_fsp_lchown(ScrStr *path, double uid, double gid) {
   return scr_promise_settled_void();
 }
 
+ScrPromise *scr_fsp_access(ScrStr *path, double mode) {
+  scr_fs_access(path, mode);
+  return scr_promise_settled_void();
+}
 
+ScrPromise *scr_fsp_append_file(ScrStr *path, ScrStr *data) {
+  scr_fs_append_file(path, data);
+  return scr_promise_settled_void();
+}
 
+ScrPromise *scr_fsp_append_file_bytes(ScrStr *path, ScrBytes *data) {
+  scr_fs_append_file_bytes(path, data);
+  return scr_promise_settled_void();
+}
 
+ScrPromise *scr_fsp_copyfile(ScrStr *src, ScrStr *dest) {
+  scr_fs_copyfile(src, dest);
+  return scr_promise_settled_void();
+}
 
 /* readFile(path, encoding | { encoding }): the encoding is checked first,
  * so an unknown name rejects before the read. */
+ScrPromise *scr_fsp_read_file_encoded(ScrStr *path, ScrStr *encoding) {
+  return scr_promise_settled_str(scr_fs_read_file_encoded(path, encoding));
+}
 
 ScrPromise *scr_fsp_mkdtemp(ScrStr *prefix) {
   return scr_promise_settled_str(scr_fs_mkdtemp_async(prefix));
 }
 
+ScrPromise *scr_fsp_rmdir(ScrStr *path) {
+  scr_fs_rmdir(path);
+  return scr_promise_settled_void();
+}
 
 ScrPromise *scr_fsp_truncate(ScrStr *path, double length) {
   scr_fs_truncate(path, length);
@@ -4844,20 +4906,57 @@ ScrPromise *scr_fsp_lutimes(const ScrDyn *path, const ScrDyn *atime, const ScrDy
   return scr_promise_settled_void();
 }
 
+ScrPromise *scr_fsp_readdir(ScrStr *path) {
+  ScrArr *names = scr_fs_readdir(path);
+  return scr_promise_settled_ref(names, &scr_arr_retain_v, &scr_arr_release_v, NULL);
+}
 
 ScrPromise *scr_fsp_readdir_recursive(ScrStr *path) {
   ScrArr *names = scr_fs_readdir_recursive_async(path);
   return scr_promise_settled_ref(names, &scr_arr_retain_v, &scr_arr_release_v, NULL);
 }
 
+ScrPromise *scr_fsp_readdir_bytes(ScrStr *path) {
+  ScrArr *names = scr_fs_readdir_bytes(path);
+  return scr_promise_settled_ref(names, &scr_arr_retain_v, &scr_arr_release_v, NULL);
+}
 
+ScrPromise *scr_fsp_readdir_encoded(ScrStr *path, ScrStr *encoding) {
+  ScrArr *names = scr_fs_readdir_encoded(path, encoding);
+  return scr_promise_settled_ref(names, &scr_arr_retain_v, &scr_arr_release_v, NULL);
+}
 
+ScrPromise *scr_fsp_rm(ScrStr *path) {
+  scr_fs_rm(path);
+  return scr_promise_settled_void();
+}
 
+ScrPromise *scr_fsp_rm_opts(ScrStr *path, bool recursive, bool force) {
+  scr_fs_rm_opts(path, recursive, force);
+  return scr_promise_settled_void();
+}
 
 /* fs.promises.rm validates the path before its options, unlike rmSync. */
+ScrPromise *scr_fsp_rm_opts_retry(ScrStr *path, bool recursive, bool force, double max_retries,
+                                  double retry_delay) {
+  if (scr_fs_path_ok(path, "path") && scr_fs_rm_retry_options_ok(max_retries, retry_delay))
+    scr_fs_rm_opts_retry(path, recursive, force, max_retries, retry_delay);
+  return scr_promise_settled_void();
+}
 
+ScrPromise *scr_fsp_stat(ScrStr *path) {
+  ScrStats *st = scr_fs_stat(path);
+  return scr_promise_settled_ref(st, &scr_stats_retain_v, &scr_stats_release_v, NULL);
+}
 
+ScrPromise *scr_fsp_realpath(ScrStr *path) {
+  return scr_promise_settled_str(scr_fs_realpath_promise(path));
+}
 
+ScrPromise *scr_fsp_lstat(ScrStr *path) {
+  ScrStats *st = scr_fs_lstat(path);
+  return scr_promise_settled_ref(st, &scr_stats_retain_v, &scr_stats_release_v, NULL);
+}
 
 /* fs.promises.stat/lstat(path, options): the options ladder from the
  * synchronous forms, with a pending exception or a real error becoming the
@@ -5180,6 +5279,11 @@ void scr_defer_pending_throw(void) {
 }
 
 
+ScrPromise *scr_fsp_rename(ScrStr *oldpath, ScrStr *newpath) {
+  scr_fs_rename(oldpath, newpath);
+  return scr_promise_settled_void();
+}
+
 /* Shared native work queue, initially introduced by fs.rename and also used
  * by node:zlib's callback codecs. Work starts immediately on a native worker,
  * matching libuv's key contract while JS/main is synchronously occupied.
@@ -5263,8 +5367,13 @@ static ScrFsRenameOp **scr_fs_rename_next_turn_tail = &scr_fs_rename_next_turn;
 static ScrFsRenameWake scr_fs_rename_wake_global = SCR_FS_RENAME_WAKE_NONE;
 #endif
 static size_t scr_fs_rename_worker_count = 0;
+#if defined(SCR_LIB) && defined(SCR_HOST_LOOP) && defined(SCR_THREAD_INSTANCES)
+/* A thread-instanced host-loop library shares one pool across thread
+ * instances; only the last instance to shut down joins it. */
+#define SCR_HOST_LOOP_POOL_OWNERS 1
 static _Atomic size_t scr_work_active_owners = 0;
 static void scr_work_pool_stop(void);
+#endif
 static bool scr_fs_rename_stopping = false;
 static bool scr_fs_rename_shutdown_registered = false;
 
@@ -5305,7 +5414,11 @@ static void scr_fs_rename_wake_open(ScrFsRenameWake *wake) {
   /* Manual-reset: the event stays set until the loop consumed the whole
    * done queue, so a budgeted step that leaves completions cannot lose the
    * wake. */
+#if defined(SCR_LIB) && defined(SCR_HOST_LOOP)
   if (wake->event == NULL) wake->event = CreateEventW(NULL, TRUE, FALSE, NULL);
+#else
+  if (wake->event == NULL) wake->event = CreateEventW(NULL, FALSE, FALSE, NULL);
+#endif
 #else
   if (wake->fds[0] >= 0) return;
   int fds[2];
@@ -5336,8 +5449,12 @@ static void scr_fs_rename_wake_post(ScrFsRenameWake *wake) {
  * Windows event resets when a wait consumes it. */
 static void scr_fs_rename_wake_drain(ScrFsRenameWake *wake) {
 #ifdef _WIN32
+#if defined(SCR_LIB) && defined(SCR_HOST_LOOP)
   /* Called only when the done queue is empty. */
   if (wake->event != NULL) (void)ResetEvent(wake->event);
+#else
+  (void)wake;
+#endif
 #else
   if (wake->fds[0] < 0 || !wake->posted) return;
   wake->posted = false;
@@ -5399,10 +5516,12 @@ static void scr_fs_rename_context_cleanup(void) {
   scr_fs_rename_owner = NULL;
   scr_fs_rename_wake_close(&owner->wake);
   free(owner);
+#ifdef SCR_HOST_LOOP_POOL_OWNERS
   /* The shared pool lives until the last live thread instance shuts down;
    * Thread A must never join workers under Thread B. */
   if (atomic_fetch_sub_explicit(&scr_work_active_owners, 1, memory_order_acq_rel) == 1)
     scr_work_pool_stop();
+#endif
 }
 
 static ScrFsRenameOwner *scr_fs_rename_context(void) {
@@ -5421,7 +5540,9 @@ static ScrFsRenameOwner *scr_fs_rename_context(void) {
     }
 #endif
     scr_fs_rename_owner = owner;
+#ifdef SCR_HOST_LOOP_POOL_OWNERS
     atomic_fetch_add_explicit(&scr_work_active_owners, 1, memory_order_acq_rel);
+#endif
   }
   return scr_fs_rename_owner;
 }
@@ -5543,6 +5664,7 @@ static void scr_fs_renames_shutdown(void) {
   }
   scr_fs_rename_next_turn_tail = &scr_fs_rename_next_turn;
 #endif
+#if defined(SCR_LIB) && defined(SCR_HOST_LOOP)
   scr_fs_rename_worker_count = 0;
   scr_fs_rename_stopping = false;
   scr_fs_rename_shutdown_registered = false;
@@ -5564,11 +5686,13 @@ static void scr_fs_renames_shutdown(void) {
   scr_fs_rename_wake_global.posted = false;
 #endif
 #endif
+#endif /* SCR_LIB && SCR_HOST_LOOP */
 }
 
 /* The last live thread instance shut down: stop and join the shared pool,
  * then reset its process-wide state so a later loop_init can spawn fresh
  * workers. Called with no owner left, so no RC payloads remain. */
+#ifdef SCR_HOST_LOOP_POOL_OWNERS
 static void scr_work_pool_stop(void) {
 #ifdef SCR_ISOLATED_TLS
   scr_fs_rename_lock_enter();
@@ -5594,6 +5718,7 @@ static void scr_work_pool_stop(void) {
   scr_fs_rename_lock_leave();
 #endif
 }
+#endif /* SCR_HOST_LOOP_POOL_OWNERS */
 
 /* At the loop's sleep step: the jobs this thread completed during the turn
  * join the done queue, so the next turn delivers them, one per checkpoint

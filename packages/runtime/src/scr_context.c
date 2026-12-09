@@ -343,13 +343,6 @@ bool scr_context_quiet(void) {
   return !scr_context_stopped && !scr_context_signaled();
 }
 
-/* Host-loop reopen (loop_shutdown -> loop_init): clear the termination
- * sentinel a prior shutdown installed so the same thread can run a fresh
- * instance. Executables never call this; the process exits instead. */
-void scr_context_reset_stop(void) {
-  scr_context_stopped = false;
-  scr_context_signal = &scr_context_unsignaled;
-}
 
 void scr_context_stop(int code) {
   scr_context_stopped = true;

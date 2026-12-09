@@ -670,7 +670,7 @@ static ScrPromise *scr_fsp_validation_failure(void) { return scr_promise_settled
 
 /* ── public entries ──────────────────────────────────────────────────── */
 
-ScrPromise *scr_fsp_read_file(ScrStr *path) {
+ScrPromise *scr_fsp_async_read_file(ScrStr *path) {
   if (!scr_fs_path_ok(path, "path")) return scr_fsp_validation_failure();
   ScrFspJob *job = scr_fsp_job_new(SCR_FSP_READ_FILE, path, "readFile");
   job->sub_mode = SCR_FSP_READ_UTF8;
@@ -679,7 +679,7 @@ ScrPromise *scr_fsp_read_file(ScrStr *path) {
   return p;
 }
 
-ScrPromise *scr_fsp_read_file_bytes(ScrStr *path) {
+ScrPromise *scr_fsp_async_read_file_bytes(ScrStr *path) {
   if (!scr_fs_path_ok(path, "path")) return scr_fsp_validation_failure();
   ScrFspJob *job = scr_fsp_job_new(SCR_FSP_READ_FILE, path, "readFile");
   job->sub_mode = SCR_FSP_READ_BYTES;
@@ -688,7 +688,7 @@ ScrPromise *scr_fsp_read_file_bytes(ScrStr *path) {
   return p;
 }
 
-ScrPromise *scr_fsp_read_file_encoded(ScrStr *path, ScrStr *encoding) {
+ScrPromise *scr_fsp_async_read_file_encoded(ScrStr *path, ScrStr *encoding) {
   if (!scr_fs_path_ok(path, "path")) return scr_fsp_validation_failure();
   ScrFspJob *job = scr_fsp_job_new(SCR_FSP_READ_FILE, path, "readFile");
   job->sub_mode = SCR_FSP_READ_ENCODED;
@@ -715,36 +715,36 @@ static ScrPromise *scr_fsp_write_common(ScrStr *path, const uint8_t *data, size_
   return p;
 }
 
-ScrPromise *scr_fsp_write_file(ScrStr *path, ScrStr *data) {
+ScrPromise *scr_fsp_async_write_file(ScrStr *path, ScrStr *data) {
   return scr_fsp_write_common(path, (const uint8_t *)data->data, data->len, 0666, 0, false,
                               "writeFile");
 }
 
-ScrPromise *scr_fsp_write_file_mode(ScrStr *path, ScrStr *data, double mode) {
+ScrPromise *scr_fsp_async_write_file_mode(ScrStr *path, ScrStr *data, double mode) {
   return scr_fsp_write_common(path, (const uint8_t *)data->data, data->len, mode, 0, false,
                               "writeFile");
 }
 
-ScrPromise *scr_fsp_write_file_flags(ScrStr *path, ScrStr *data, double mode, double exclusive) {
+ScrPromise *scr_fsp_async_write_file_flags(ScrStr *path, ScrStr *data, double mode, double exclusive) {
   return scr_fsp_write_common(path, (const uint8_t *)data->data, data->len, mode, exclusive, false,
                               "writeFile");
 }
 
-ScrPromise *scr_fsp_write_file_bytes(ScrStr *path, ScrBytes *data) {
+ScrPromise *scr_fsp_async_write_file_bytes(ScrStr *path, ScrBytes *data) {
   return scr_fsp_write_common(path, data->data, data->len, 0666, 0, false, "writeFile");
 }
 
-ScrPromise *scr_fsp_write_file_flags_bytes(ScrStr *path, ScrBytes *data, double mode,
+ScrPromise *scr_fsp_async_write_file_flags_bytes(ScrStr *path, ScrBytes *data, double mode,
                                            double exclusive) {
   return scr_fsp_write_common(path, data->data, data->len, mode, exclusive, false, "writeFile");
 }
 
-ScrPromise *scr_fsp_append_file(ScrStr *path, ScrStr *data) {
+ScrPromise *scr_fsp_async_append_file(ScrStr *path, ScrStr *data) {
   return scr_fsp_write_common(path, (const uint8_t *)data->data, data->len, 0666, 0, true,
                               "appendFile");
 }
 
-ScrPromise *scr_fsp_append_file_bytes(ScrStr *path, ScrBytes *data) {
+ScrPromise *scr_fsp_async_append_file_bytes(ScrStr *path, ScrBytes *data) {
   return scr_fsp_write_common(path, data->data, data->len, 0666, 0, true, "appendFile");
 }
 
@@ -757,8 +757,8 @@ static ScrPromise *scr_fsp_stat_common(ScrStr *path, bool no_follow, const char 
   return p;
 }
 
-ScrPromise *scr_fsp_stat(ScrStr *path) { return scr_fsp_stat_common(path, false, "stat"); }
-ScrPromise *scr_fsp_lstat(ScrStr *path) { return scr_fsp_stat_common(path, true, "lstat"); }
+ScrPromise *scr_fsp_async_stat(ScrStr *path) { return scr_fsp_stat_common(path, false, "stat"); }
+ScrPromise *scr_fsp_async_lstat(ScrStr *path) { return scr_fsp_stat_common(path, true, "lstat"); }
 
 static ScrPromise *scr_fsp_readdir_common(ScrStr *path, int mode, ScrStr *encoding,
                                           const char *entry) {
@@ -771,15 +771,15 @@ static ScrPromise *scr_fsp_readdir_common(ScrStr *path, int mode, ScrStr *encodi
   return p;
 }
 
-ScrPromise *scr_fsp_readdir(ScrStr *path) {
+ScrPromise *scr_fsp_async_readdir(ScrStr *path) {
   return scr_fsp_readdir_common(path, SCR_FSP_READ_UTF8, NULL, "readdir");
 }
 
-ScrPromise *scr_fsp_readdir_bytes(ScrStr *path) {
+ScrPromise *scr_fsp_async_readdir_bytes(ScrStr *path) {
   return scr_fsp_readdir_common(path, SCR_FSP_READ_BYTES, NULL, "readdir");
 }
 
-ScrPromise *scr_fsp_readdir_encoded(ScrStr *path, ScrStr *encoding) {
+ScrPromise *scr_fsp_async_readdir_encoded(ScrStr *path, ScrStr *encoding) {
   return scr_fsp_readdir_common(path, SCR_FSP_READ_ENCODED, encoding, "readdir");
 }
 
@@ -793,12 +793,12 @@ static ScrPromise *scr_fsp_mkdir_common(ScrStr *path, double mode, bool recursiv
   return p;
 }
 
-ScrPromise *scr_fsp_mkdir(ScrStr *path) { return scr_fsp_mkdir_common(path, 0777, false); }
-ScrPromise *scr_fsp_mkdir_mode(ScrStr *path, double mode) {
+ScrPromise *scr_fsp_async_mkdir(ScrStr *path) { return scr_fsp_mkdir_common(path, 0777, false); }
+ScrPromise *scr_fsp_async_mkdir_mode(ScrStr *path, double mode) {
   return scr_fsp_mkdir_common(path, mode, false);
 }
-ScrPromise *scr_fsp_mkdir_recursive(ScrStr *path) { return scr_fsp_mkdir_common(path, 0777, true); }
-ScrPromise *scr_fsp_mkdir_recursive_mode(ScrStr *path, double mode) {
+ScrPromise *scr_fsp_async_mkdir_recursive(ScrStr *path) { return scr_fsp_mkdir_common(path, 0777, true); }
+ScrPromise *scr_fsp_async_mkdir_recursive_mode(ScrStr *path, double mode) {
   return scr_fsp_mkdir_common(path, mode, true);
 }
 
@@ -811,8 +811,8 @@ static ScrPromise *scr_fsp_unlink_common(ScrStr *path, bool dir) {
   return p;
 }
 
-ScrPromise *scr_fsp_unlink(ScrStr *path) { return scr_fsp_unlink_common(path, false); }
-ScrPromise *scr_fsp_rmdir(ScrStr *path) { return scr_fsp_unlink_common(path, true); }
+ScrPromise *scr_fsp_async_unlink(ScrStr *path) { return scr_fsp_unlink_common(path, false); }
+ScrPromise *scr_fsp_async_rmdir(ScrStr *path) { return scr_fsp_unlink_common(path, true); }
 
 static ScrPromise *scr_fsp_rm_common(ScrStr *path, bool recursive, bool force, double retries,
                                      double delay) {
@@ -826,16 +826,16 @@ static ScrPromise *scr_fsp_rm_common(ScrStr *path, bool recursive, bool force, d
   return p;
 }
 
-ScrPromise *scr_fsp_rm(ScrStr *path) { return scr_fsp_rm_common(path, false, false, 0, 0); }
-ScrPromise *scr_fsp_rm_opts(ScrStr *path, bool recursive, bool force) {
+ScrPromise *scr_fsp_async_rm(ScrStr *path) { return scr_fsp_rm_common(path, false, false, 0, 0); }
+ScrPromise *scr_fsp_async_rm_opts(ScrStr *path, bool recursive, bool force) {
   return scr_fsp_rm_common(path, recursive, force, 0, 0);
 }
-ScrPromise *scr_fsp_rm_opts_retry(ScrStr *path, bool recursive, bool force, double max_retries,
+ScrPromise *scr_fsp_async_rm_opts_retry(ScrStr *path, bool recursive, bool force, double max_retries,
                                   double retry_delay) {
   return scr_fsp_rm_common(path, recursive, force, max_retries, retry_delay);
 }
 
-ScrPromise *scr_fsp_rename(ScrStr *oldpath, ScrStr *newpath) {
+ScrPromise *scr_fsp_async_rename(ScrStr *oldpath, ScrStr *newpath) {
   if (!scr_fs_path_ok(oldpath, "oldPath") || !scr_fs_path_ok(newpath, "newPath"))
     return scr_fsp_validation_failure();
   ScrFspJob *job = scr_fsp_job_new(SCR_FSP_RENAME, oldpath, "rename");
@@ -858,14 +858,14 @@ static ScrPromise *scr_fsp_copy_common(ScrStr *src, ScrStr *dest, double mode) {
   return p;
 }
 
-ScrPromise *scr_fsp_copyfile(ScrStr *src, ScrStr *dest) {
+ScrPromise *scr_fsp_async_copyfile(ScrStr *src, ScrStr *dest) {
   return scr_fsp_copy_common(src, dest, 0);
 }
-ScrPromise *scr_fsp_copyfile_flags(ScrStr *src, ScrStr *dest, double mode) {
+ScrPromise *scr_fsp_async_copyfile_flags(ScrStr *src, ScrStr *dest, double mode) {
   return scr_fsp_copy_common(src, dest, mode);
 }
 
-ScrPromise *scr_fsp_access(ScrStr *path, double mode) {
+ScrPromise *scr_fsp_async_access(ScrStr *path, double mode) {
   if (!scr_fs_path_ok(path, "path")) return scr_fsp_validation_failure();
   ScrFspJob *job = scr_fsp_job_new(SCR_FSP_ACCESS, path, "access");
   job->mode = (uint32_t)(mode == mode ? mode : 0);
@@ -874,7 +874,7 @@ ScrPromise *scr_fsp_access(ScrStr *path, double mode) {
   return p;
 }
 
-ScrPromise *scr_fsp_realpath(ScrStr *path) {
+ScrPromise *scr_fsp_async_realpath(ScrStr *path) {
   if (!scr_fs_path_ok(path, "path")) return scr_fsp_validation_failure();
   ScrFspJob *job = scr_fsp_job_new(SCR_FSP_REALPATH, path, "realpath");
   ScrPromise *p = scr_promise_retain(job->promise);

@@ -53,7 +53,9 @@ __attribute__((import_module("scriptc"), import_name("panic")))
 extern void scr_wasm_panic(const uint8_t *message, size_t length);
 #endif
 
+#ifdef SCR_HOST_LOOP
 bool scr_library_poisoned_check(void) { return scr_library_poisoned; }
+#endif
 
 void scr_library_set_sink(ScrLibSinkFn fn, void *ctx) {
   /* Latest registration wins; re-registration is permitted before a trap.
@@ -302,7 +304,9 @@ static void scr_library_heap_abandon(void) {
  * NULL (never entered) renders as the empty symbol field. */
 static SCR_TL const char *scr_library_entry_symbol = NULL;
 
+#ifdef SCR_HOST_LOOP
 void scr_library_set_entry_symbol(const char *symbol) { scr_library_entry_symbol = symbol; }
+#endif
 
 /* Detected-trap classification: the runtime's trap sites self-classify
  * through their message conventions (the exact bytes the executable lane

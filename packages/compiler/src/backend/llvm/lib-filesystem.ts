@@ -530,9 +530,9 @@ export function emitFilesystemLibCall(host: LlvmEmitterContext, e: LibCallExpr):
     // would declare a second parameter the runtime never had. Settles
     // the +1 promise instead of throwing — no pending check.
     const args = e.args.map((a) => host.emitExpr(a));
-    host.declare(`declare ptr @scr_fsp_read_file(ptr)`);
+    host.declare(`declare ptr @scr_fsp_async_read_file(ptr)`);
     const t = B.tmp();
-    B.line(`${t} = call ptr @scr_fsp_read_file(ptr ${args[0]!.name})`);
+    B.line(`${t} = call ptr @scr_fsp_async_read_file(ptr ${args[0]!.name})`);
     return host.own({ name: t, type: e.type });
   }
   if (e.fn === "fs.watch") {

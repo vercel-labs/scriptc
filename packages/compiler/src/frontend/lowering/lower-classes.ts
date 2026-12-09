@@ -15437,7 +15437,78 @@ export function lowerNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr {
         const time: IrExpr = { kind: "libCall", fn: "date.getTime", args: [arg], type: F64, loc };
         return { kind: "libCall", fn: "date.newMs", args: [time], type: DATE_T, loc };
       }
-      // A union (`Date | string | number`) or checked-dynamic value: the
+      // A union of numbers, strings and Dates selects the constructor's
+      // own path per arm: a Date copies its time value, a string parses,
+      // and a number is TimeClip'd. The value is bound once, so the tag
+      // tests read the same stored value. Other unions (an undefined arm,
+      // a class arm) keep the runtime constructor below.
+      if (arg.type.kind === "union") {
+        const unionType = arg.type;
+        const arms = lowerer.unions.get(unionType.unionId)?.arms ?? [];
+        if (
+          arms.length > 0 &&
+          arms.every((arm) => arm.kind === "f64" || arm.kind === "string" || arm.kind === "date")
+        ) {
+          const stmts: IrStmt[] = [];
+          let value = arg;
+          if (value.kind !== "varRef") {
+            const local = lowerer.declareHiddenLocal("%dateArg", unionType);
+            stmts.push({ kind: "varDecl", localId: local.id, init: arg, loc });
+            value = varRef(local.id, unionType, loc);
+          }
+          const construct = (arm: IrType, tag: number): IrExpr => {
+            const narrowed: IrExpr = {
+              kind: "unionNarrow",
+              unionId: unionType.unionId,
+              tag,
+              value,
+              type: arm,
+              loc,
+            };
+            if (arm.kind === "date") {
+              const time: IrExpr = {
+                kind: "libCall",
+                fn: "date.getTime",
+                args: [narrowed],
+                type: F64,
+                loc,
+              };
+              return { kind: "libCall", fn: "date.newMs", args: [time], type: DATE_T, loc };
+            }
+            return {
+              kind: "libCall",
+              fn: arm.kind === "string" ? "date.newString" : "date.newMs",
+              args: [narrowed],
+              type: DATE_T,
+              loc,
+            };
+          };
+          let result = construct(arms[arms.length - 1]!, arms.length - 1);
+          for (let i = arms.length - 2; i >= 0; i--) {
+            result = {
+              kind: "ternary",
+              cond: {
+                kind: "unionIsTag",
+                unionId: unionType.unionId,
+                tag: i,
+                negated: false,
+                value,
+                type: BOOL,
+                loc,
+              },
+              then: construct(arms[i]!, i),
+              else_: result,
+              type: DATE_T,
+              loc,
+            };
+          }
+          return stmts.length === 0
+            ? result
+            : { kind: "seqExpr", stmts, result, type: DATE_T, loc };
+        }
+      }
+      // A union the per-arm paths do not cover (`Date | string | number`
+      // beside an undefined or class arm) or a checked-dynamic value: the
       // runtime's constructor reads a Date's time value, parses a string
       // and converts anything else to a primitive and a number.
       if (

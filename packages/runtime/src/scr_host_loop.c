@@ -388,6 +388,7 @@ static void scr_host_operation_state_check(void) {
 ScrPromise *scr_host_operation_begin(int32_t slot, uint64_t *out_handle) {
   scr_host_operation_state_check();
   if (slot < 0 || slot >= SCR_HL_MAX_OPS) scr_trap("scriptc: host operation slot out of range\n");
+  scr_hl_lock_enter();
   ScrHlOp *op = NULL;
   for (int i = 0; i < SCR_HL_MAX_OPS; i++) {
     uint32_t state = atomic_load_explicit(&scr_hl_ops[i].state, memory_order_acquire);

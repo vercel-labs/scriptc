@@ -34,3 +34,19 @@ export function summary(): number {
 export function begin(): void {
   void hostOperation("echo");
 }
+
+function badPayload(): Uint8Array {
+  throw new Error("payload");
+}
+
+export function churn(): number {
+  let caught = 0;
+  for (let i = 0; i < 80; i++) {
+    try {
+      void hostOperation("echo", badPayload());
+    } catch {
+      caught++;
+    }
+  }
+  return caught;
+}

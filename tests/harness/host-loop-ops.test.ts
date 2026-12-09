@@ -151,6 +151,39 @@ describe("host operations (P3)", () => {
   });
 });
 
+describe("host operations thread instances (P3 fix)", () => {
+  test("concurrent instances claim and settle slots without corruption", async () => {
+    const dir = join(fixtureRoot, "host-loop-ops-threaded");
+    const outDir = mkdtempSync(join(tmpdir(), "scriptc-hlo-mt-"));
+    const profile = JSON.parse(readFileSync(join(dir, "profile.json"), "utf8")) as {
+      entry: string;
+    };
+    profile.entry = join(dir, profile.entry);
+    const profilePath = join(outDir, "profile.json");
+    writeFileSync(profilePath, JSON.stringify(profile, null, 2));
+    const result = await compileLibrary({ profilePath, outDir, sanitize: true });
+    if (!result.ok) {
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const bin = join(outDir, "probe");
+    execFileSync("clang", [
+      "-std=c11",
+      "-fsanitize=address",
+      "-g",
+      "-pthread",
+      join(dir, "probe.c"),
+      result.archivePath,
+      "-lm",
+      "-o",
+      bin,
+    ]);
+    const run = spawnSync(bin, [], { encoding: "utf8", timeout: 240_000 });
+    expect(run.stderr).toBe("");
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe("t0:0\nt1:0\nt2:0\nt3:0\nt4:0\nt5:0\ndone\n");
+  });
+});
+
 describe("host operations (P3) cross-thread settle", () => {
   test("a foreign thread settles a handle while the owner pumps", async () => {
     const dir = join(fixtureRoot, "host-loop-ops");

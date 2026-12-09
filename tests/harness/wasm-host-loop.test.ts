@@ -160,4 +160,18 @@ describe.skipIf(!hasZig || !hasWasmPack)("Wasm host-loop reactor", () => {
     expect(handles[1]).not.toBe(stale);
     expect(api.whl_loop_shutdown()).toBe(0);
   });
+
+  test("caught payload throws do not reserve operation slots", () => {
+    const { api } = instantiate({
+      echo: () => {
+        throw new Error("a throwing payload must not reach the import");
+      },
+      panic: (ptr, len) => {
+        throw new Error(new TextDecoder().decode(new Uint8Array(api.memory.buffer, ptr, len)));
+      },
+    });
+    expect(api.whl_loop_init()).toBe(0);
+    expect(api.whl_churn()).toBe(80);
+    expect(api.whl_loop_shutdown()).toBe(0);
+  });
 });

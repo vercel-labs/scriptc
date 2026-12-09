@@ -1651,14 +1651,10 @@ export function emitLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
       host.declare(`declare i32 @scr_host_loop_payload_len(ptr)`);
       host.declare(`declare void @scr_library_callback_begin()`);
       host.declare(`declare void @scr_library_callback_end()`);
-      const handleSlot = host.B.tmp();
-      host.B.entryAllocas.push(`${handleSlot} = alloca i64`);
-      const promise = host.B.tmp();
-      host.B.line(
-        `${promise} = call ptr @scr_host_operation_begin(i32 ${slot}, ptr ${handleSlot})`,
-      );
-      const handle = host.B.tmp();
-      host.B.line(`${handle} = load i64, ptr ${handleSlot}`);
+      // Evaluate the payload before reserving a slot: a caught throw from
+      // the expression must not leave an operation the host can never
+      // settle. The native path evaluates its payload before
+      // scr_host_operation for the same reason.
       let data = "null";
       let len = "0";
       if (payloadArg !== undefined && payloadArg.kind !== "unitLit") {
@@ -1670,6 +1666,14 @@ export function emitLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
         data = dataTmp;
         len = lenTmp;
       }
+      const handleSlot = host.B.tmp();
+      host.B.entryAllocas.push(`${handleSlot} = alloca i64`);
+      const promise = host.B.tmp();
+      host.B.line(
+        `${promise} = call ptr @scr_host_operation_begin(i32 ${slot}, ptr ${handleSlot})`,
+      );
+      const handle = host.B.tmp();
+      host.B.line(`${handle} = load i64, ptr ${handleSlot}`);
       // The import is a host callback: its handler must not re-enter an
       // ordinary export while the promise is being created (the same
       // bracket the native host-operation dispatch uses).

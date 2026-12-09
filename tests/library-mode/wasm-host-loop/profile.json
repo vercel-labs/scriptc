@@ -23,6 +23,7 @@
   "exports": [
     { "export": "run", "symbol": "whl_run", "params": [], "returns": "void" },
     { "export": "summary", "symbol": "whl_summary", "params": [], "returns": "f64" },
-    { "export": "begin", "symbol": "whl_begin", "params": [], "returns": "void" }
+    { "export": "begin", "symbol": "whl_begin", "params": [], "returns": "void" },
+    { "export": "churn", "symbol": "whl_churn", "params": [], "returns": "f64" }
   ]
 }

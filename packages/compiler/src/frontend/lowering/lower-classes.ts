@@ -8858,7 +8858,14 @@ export function lowerClassStaticRead(
   // the test was called with (the runtime binds the callee as `this`), a
   // dynamic class value: a subclass that inherits the hook reads its own
   // statics (`this.tag`), never the declaring class's folded storage.
-  if (receiver.kind === ts.SyntaxKind.ThisKeyword && lowerer.inStaticHasInstanceHook) {
+  // Private statics are lexically bound to the declaring class's own slot
+  // (brand-checked by lowerStaticPrivateRead) and must never read a public
+  // property of the same spelling.
+  if (
+    receiver.kind === ts.SyntaxKind.ThisKeyword &&
+    lowerer.inStaticHasInstanceHook &&
+    !name.startsWith("#")
+  ) {
     return {
       kind: "dynKeyGet",
       value: { kind: "libCall", fn: "dyn.this", args: [], type: DYN, loc },

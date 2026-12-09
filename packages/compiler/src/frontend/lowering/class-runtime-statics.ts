@@ -57,9 +57,10 @@ function isStaticHasInstanceHook(
  * constructor's statics rather than the declaring class's folded storage. */
 function lowerRuntimeStaticMethodValue(lowerer: Lowerer, member: ts.MethodDeclaration): IrExpr {
   const previous = lowerer.inStaticHasInstanceHook;
-  if (isStaticHasInstanceHook(lowerer, member)) lowerer.inStaticHasInstanceHook = true;
+  const isHook = isStaticHasInstanceHook(lowerer, member);
+  if (isHook) lowerer.inStaticHasInstanceHook = true;
   try {
-    return lowerer.coerceToExpected(lowerer.lowerLambda(member), DYN);
+    return lowerer.coerceToExpected(lowerer.lowerLambda(member, isHook), DYN);
   } finally {
     lowerer.inStaticHasInstanceHook = previous;
   }

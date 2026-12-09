@@ -2254,6 +2254,11 @@ export class ClassDynamicDispatch {
   private viewReadAll = false;
   /** The type keys the view-read demand walk already visited. */
   private readonly viewReadTypesSeen = new Set<string>();
+  /** The classes a no-replacer JSON.stringify observes: only their `toJSON`
+   * accessor is demanded (the hook is looked up before any field read). */
+  private readonly toJsonClasses = new Set<string>();
+  private toJsonAll = false;
+  private readonly toJsonTypesSeen = new Set<string>();
   /** Reverse subclass links for the view-read closure, built once. */
   private viewReadChildren: Map<string, string[]> | null = null;
   private readonly viewReadDescendants = new Map<string, string[]>();
@@ -3532,6 +3537,8 @@ export class ClassDynamicDispatch {
       const found = this.sites.of(fn);
       for (const type of found.viewReadArgs) this.noteViewReadDemand(lowerer, type);
       if (found.viewReadOpen) this.viewReadAll = true;
+      for (const type of found.toJsonArgs) this.noteToJsonDemand(lowerer, type);
+      if (found.toJsonOpen) this.toJsonAll = true;
       // A class starts tracking its own fields during this pass.
       for (const { type, fieldClass } of found.boxing)
         if (fieldClass === undefined || lowerer.classes.get(fieldClass)?.def.tracksOwnFields)
@@ -3650,12 +3657,17 @@ export class ClassDynamicDispatch {
       }
       for (const current of tagged(info)) {
         if (current.def.viewAccessors !== undefined) continue;
-        // Emit accessors only when an open consumer can materialize this
-        // class: with no materializer (or none that can hold the class) no
-        // view reads them, and the getters would only cost code size.
-        if (!this.viewAccessorsNeeded(current.def.name)) continue;
+        // Emit accessors only when a consumer can materialize this class:
+        // with none that can hold the class no view reads them. A class only
+        // reached by a no-replacer JSON.stringify keeps its `toJSON` hook,
+        // which the runtime looks up on the view before reading fields.
+        const allAccessors = this.viewAccessorsNeeded(current.def.name);
+        const toJsonOnly =
+          !allAccessors && (this.toJsonAll || this.toJsonClasses.has(current.def.name));
+        if (!allAccessors && !toJsonOnly) continue;
         const entries: NonNullable<IrClassDef["viewAccessors"]> = [];
         for (const { member, ret } of viewAccessorsOf(lowerer, current)) {
+          if (toJsonOnly && member !== "get:toJSON") continue;
           const fn = viewAccessorHelper(lowerer, current, member, ret, functions[0]!.loc);
           entries.push({ member, helper: fn.name });
           this.generated.add(fn);
@@ -8905,6 +8917,53 @@ export class ClassDynamicDispatch {
         return;
       case "promise":
         this.noteViewReadDemand(lowerer, type.inner);
+        return;
+      default:
+        return;
+    }
+  }
+
+  /** The classes a no-replacer JSON.stringify can carry, through the same
+   * containers as the view-read walk: only `toJSON` is observed. */
+  private noteToJsonDemand(lowerer: Lowerer, type: IrType): void {
+    if (this.toJsonAll) return;
+    const key = typeKey(type);
+    if (this.toJsonTypesSeen.has(key)) return;
+    this.toJsonTypesSeen.add(key);
+    switch (type.kind) {
+      case "dyn":
+      case "jsval":
+        this.toJsonAll = true;
+        return;
+      case "object": {
+        this.toJsonClasses.add(type.className);
+        for (const name of this.viewReadDescendantNames(lowerer, type.className))
+          this.toJsonClasses.add(name);
+        const info = lowerer.classes.get(type.className);
+        if (info !== undefined)
+          for (const field of info.fields.values()) this.noteToJsonDemand(lowerer, field);
+        for (const name of this.viewReadDescendantNames(lowerer, type.className)) {
+          const sub = lowerer.classes.get(name);
+          if (sub !== undefined)
+            for (const field of sub.fields.values()) this.noteToJsonDemand(lowerer, field);
+        }
+        return;
+      }
+      case "array":
+        this.noteToJsonDemand(lowerer, type.elem);
+        return;
+      case "record": {
+        const shape = lowerer.shapes.get(type.shapeId);
+        for (const field of shape?.fields ?? []) this.noteToJsonDemand(lowerer, field.type);
+        if (shape?.indexValue) this.noteToJsonDemand(lowerer, shape.indexValue);
+        return;
+      }
+      case "union":
+        for (const arm of lowerer.unions.get(type.unionId)?.arms ?? [])
+          this.noteToJsonDemand(lowerer, arm);
+        return;
+      case "promise":
+        this.noteToJsonDemand(lowerer, type.inner);
         return;
       default:
         return;

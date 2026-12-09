@@ -89,3 +89,21 @@ structuredClone(value)
   expect((classDef(mod, "Outer").viewAccessors ?? []).length).toBe(1);
   expect((classDef(mod, "Inner").viewAccessors ?? []).length).toBe(1);
 });
+
+test("a class only serialized by JSON.stringify keeps its toJSON accessor", async () => {
+  const mod = await compileToIr(`
+class Secret {
+  value = "hunter2"
+  get toJSON(): () => unknown {
+    return () => ({ value: "[redacted]" });
+  }
+  get other(): string {
+    return "other";
+  }
+}
+const secret: any = new Secret();
+JSON.stringify(secret);
+`);
+  const accessors = classDef(mod, "Secret").viewAccessors ?? [];
+  expect(accessors.map((entry) => entry.member)).toEqual(["get:toJSON"]);
+});

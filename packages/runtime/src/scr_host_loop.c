@@ -408,9 +408,14 @@ ScrPromise *scr_host_operation(int32_t slot, const char *name, ScrBytes *payload
     scr_trap_fmt("scriptc: host operation '%s' has no registered dispatch\n",
                  name != NULL ? name : "<unnamed>");
   }
+  /* The dispatch is a host callback: bracket it with the library's
+   * callback depth so a handler cannot re-enter an ordinary export and
+   * mutate or shut down the instance before this promise is returned. */
+  scr_library_callback_begin();
   ((void (*)(void *, uint64_t, const uint8_t *, size_t))fn)(
       ctx, op->handle, payload != NULL ? payload->data : NULL,
       payload != NULL ? (size_t)payload->len : 0);
+  scr_library_callback_end();
   return scr_promise_retain(op->promise);
 }
 

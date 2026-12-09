@@ -78,6 +78,38 @@ describe("host operations (P3) gating", () => {
   });
 });
 
+describe("host operations callback depth (P3 fix)", () => {
+  test("dispatch cannot re-enter an ordinary library export before its promise returns", async () => {
+    const dir = join(fixtureRoot, "host-loop-ops");
+    const outDir = mkdtempSync(join(tmpdir(), "scriptc-hlo-reentry-"));
+    const profile = JSON.parse(readFileSync(join(dir, "profile.json"), "utf8")) as {
+      entry: string;
+    };
+    profile.entry = join(dir, profile.entry);
+    const profilePath = join(outDir, "profile.json");
+    writeFileSync(profilePath, JSON.stringify(profile, null, 2));
+    const result = await compileLibrary({ profilePath, outDir, sanitize: true });
+    if (!result.ok) {
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const bin = join(outDir, "probe-reentry");
+    execFileSync("clang", [
+      "-std=c11",
+      "-fsanitize=address",
+      "-g",
+      join(dir, "probe-reentry.c"),
+      result.archivePath,
+      "-lm",
+      "-o",
+      bin,
+    ]);
+    const run = spawnSync(bin, [], { encoding: "utf8", timeout: 60_000 });
+    expect(run.signal).toBe("SIGABRT");
+    expect(run.stderr).toContain("SC4026");
+    expect(run.stderr).toContain("hlo_drain");
+  });
+});
+
 describe("host operations (P3)", () => {
   test("out-of-order resolve, synchronous resolve, reject, and cancel through the pump match Node", async () => {
     const dir = join(fixtureRoot, "host-loop-ops");

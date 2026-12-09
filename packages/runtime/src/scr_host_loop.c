@@ -121,6 +121,13 @@ void scr_host_loop_init_abi(void (*init)(void), const char *symbol) {
   if (status < 0) scr_host_loop_init_misuse(status);
 }
 
+/* Pump turn: the owner thread calls this whenever it is awake. A zero budget
+ * runs at most one complete turn (timers due now, ticks, microtasks, then
+ * immediates); a negative budget drains until nothing is runnable without
+ * waiting; a positive budget keeps completing turns until the deadline. The
+ * call never sleeps or polls descriptors itself. It answers WORK when more
+ * is runnable, IDLE when the host may sleep until next_deadline/poll_fds,
+ * and a negative SCRIPTC_LOOP_E_* code for misuse or a foreign caller. */
 int32_t scr_host_loop_step(const char *symbol, double budget_ms) {
   if (isnan(budget_ms) || isinf(budget_ms)) return SCRIPTC_LOOP_E_INVALID;
   int32_t status = scr_host_loop_lifecycle();

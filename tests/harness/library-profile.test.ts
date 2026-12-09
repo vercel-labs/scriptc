@@ -770,7 +770,7 @@ describe("library profile host-callback channels", () => {
   test("a registration symbol without channels refuses (the anti-inert posture)", () =>
     expectSc4001(
       { ...good, abi: { ...good.abi, callback_register_symbol: "kx_set_callback" } },
-      "declares no channels",
+      "neither 'callbacks' nor 'host_operations'",
     ));
 
   test("the registration symbol keeps the prefix and pairwise-distinct rules", () => {

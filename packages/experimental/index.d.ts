@@ -173,3 +173,17 @@ export declare function parallelFor(
   body: (start: number, end: number) => void,
   options?: ParallelOptions,
 ): void;
+
+/** Run a host operation declared in a host-loop library profile. Under
+ * Node.js, invokes the handler registered with setHostOperationHandler and
+ * wraps its answer in a promise (so await always yields a microtask). In a
+ * scriptc host-loop build the embedder's dispatch receives the call and
+ * settles it through the profile's op symbols. */
+export declare function hostOperation(name: string, payload?: Uint8Array): Promise<Uint8Array>;
+
+/** Register the Node.js implementation of a host operation. Refused inside
+ * compiled scriptc code; Node-only test/dev harness hook. */
+export declare function setHostOperationHandler(
+  name: string,
+  handler: ((payload: Uint8Array) => Promise<Uint8Array> | Uint8Array) | null,
+): void;

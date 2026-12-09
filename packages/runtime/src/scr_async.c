@@ -10298,6 +10298,15 @@ void scr_loop_context_shutdown(void) {
 
 #include <math.h>
 
+extern bool scr_host_loop_ops_ready(void);
+extern bool scr_host_loop_ops_pending(void);
+extern void scr_host_loop_ops_drain(void);
+extern int scr_host_loop_ops_pollfd(void);
+extern void *scr_host_loop_ops_wait_handle(void);
+extern void scr_host_loop_ops_shutdown_owner(void);
+
+/* Host-operation pump hooks (scr_host_loop.c). */
+
 /* A pending JS exception (a tick, microtask, timer, or completion callback
  * threw) is a script fault in library mode: route it through the panic
  * sink, which poisons the instance. Never returns. */
@@ -10307,6 +10316,9 @@ static void scr_loop_host_check_exc(void) {
 
 /* Node's checkpoint: processTicksAndRejections to exhaustion. */
 void scr_loop_host_checkpoint(void) {
+  /* Host-operation settlements published by any thread become ready fibers
+   * here, before the tick/microtask drain. */
+  scr_host_loop_ops_drain();
   for (;;) {
     if (!scr_loop_run_checkpoint()) {
       scr_loop_host_check_exc();
@@ -10378,13 +10390,14 @@ bool scr_work_has_ready(void) {
  * completion is coming) but is not itself runnable. */
 static bool scr_loop_host_ref_alive(void) {
   return scr_reffed_timers > 0 || scr_reffed_immediates > 0 || scr_work_has_in_flight() ||
-         scr_crypto_bytes_pending() || scr_loop_deferred_pending();
+         scr_host_loop_ops_pending() || scr_crypto_bytes_pending() || scr_loop_deferred_pending();
 }
 
 bool scr_loop_host_has_runnable(void) {
   if (scr_nt_head != NULL || scr_ready_len > 0) return true;
   if (scr_nunhandled > 0 || scr_rjh_pending()) return true;
-  if (scr_work_has_ready() || scr_crypto_bytes_pending() || scr_loop_deferred_pending())
+  if (scr_work_has_ready() || scr_host_loop_ops_ready() || scr_crypto_bytes_pending() ||
+      scr_loop_deferred_pending())
     return true;
   bool alive = scr_loop_host_ref_alive();
   if (!alive) return false;
@@ -10561,9 +10574,11 @@ void scr_loop_host_export_checkpoint(void) { scr_loop_host_checkpoint(); }
  * terminate path (no JS catch/finally), drop the scheduler queues/timers,
  * and leave the instance ready for a fresh loop_init. */
 extern void scr_context_reset_stop(void); /* scr_context.c */
-
 void scr_loop_host_runtime_shutdown(void) {
 #if !defined(__wasi__)
+  /* Settle nothing for this owner: invalidate handles and drop queued
+   * completions before the instance tears down. */
+  scr_host_loop_ops_shutdown_owner();
   /* Join and reset the worker pool before unwinding fibers: a completion
    * landing now would otherwise be dropped into a torn-down loop. A
    * thread-instanced instance drains only its own work and joins the shared

@@ -21,6 +21,10 @@
 
 #include <math.h>
 #include <stdlib.h>
+#if !defined(_WIN32) && !defined(__wasi__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -51,6 +55,12 @@ extern void scr_loop_host_export_checkpoint(void);
 extern void scr_loop_host_runtime_shutdown(void);
 extern int scr_loop_host_pollfd(void);
 extern void *scr_loop_host_wait_handle(void);
+bool scr_host_loop_ops_ready(void);
+bool scr_host_loop_ops_pending(void);
+void scr_host_loop_ops_drain(void);
+int scr_host_loop_ops_pollfd(void);
+void *scr_host_loop_ops_wait_handle(void);
+void scr_host_loop_ops_shutdown_owner(void);
 
 static uint64_t scr_host_loop_thread_token(void) {
 #if defined(_WIN32)
@@ -172,9 +182,12 @@ int32_t scr_host_loop_poll_fds(int32_t *fds, size_t cap, size_t *out_count) {
    * wakes when a completion is published, then loop_step dispatches it. */
   size_t total = 0;
   int fd = scr_loop_host_pollfd();
-  if (fd >= 0) {
-    if (cap > 0) fds[0] = (int32_t)fd;
-    total = 1;
+  if (fd >= 0 && total < cap) fds[total] = (int32_t)fd;
+  if (fd >= 0) total++;
+  int opfd = scr_host_loop_ops_pollfd();
+  if (opfd >= 0 && opfd != fd) {
+    if (total < cap) fds[total] = (int32_t)opfd;
+    total++;
   }
   *out_count = total;
   return SCRIPTC_LOOP_IDLE;
@@ -187,9 +200,12 @@ int32_t scr_host_loop_wait_handles(void **handles, size_t cap, size_t *out_count
   if (status != 0) return status;
   size_t total = 0;
   void *handle = scr_loop_host_wait_handle();
-  if (handle != NULL) {
-    if (cap > 0) handles[0] = handle;
-    total = 1;
+  if (handle != NULL && total < cap) handles[total] = handle;
+  if (handle != NULL) total++;
+  void *op_handle = scr_host_loop_ops_wait_handle();
+  if (op_handle != NULL && op_handle != handle) {
+    if (total < cap) handles[total] = op_handle;
+    total++;
   }
   *out_count = total;
   return SCRIPTC_LOOP_IDLE;
@@ -235,3 +251,392 @@ void scr_host_loop_export_checkpoint(void) {
 }
 
 #endif /* SCR_LIB && SCR_HOST_LOOP */
+
+/* ── host operations (P3) ─────────────────────────────────────────────
+ * A compiled hostOperation(slot, payload) starts a job with the embedder:
+ * the runtime allocates a generation-tagged handle, calls the registered
+ * dispatch function on the owner thread with the payload borrowed, and
+ * returns a pending promise. The host may settle the handle from any
+ * thread (or synchronously inside the dispatch call): the settlement is
+ * copied into a completion queue and signalled through the owner's wake
+ * pipe/event; the owner drains it at the next checkpoint and settles the
+ * promise there. Settling builds ScrBytes/ScrError/DOMException on the
+ * owner thread only — workers and foreign threads never touch RC state. */
+#define SCR_HL_MAX_OPS 64
+enum { SCR_HL_OP_FREE = 0, SCR_HL_OP_PENDING = 1, SCR_HL_OP_SETTLING = 2 };
+
+typedef struct {
+  _Atomic uint32_t state;
+  uint32_t generation;
+  uint64_t handle;
+  uintptr_t owner;
+  ScrPromise *promise; /* owner thread only */
+} ScrHlOp;
+
+typedef struct ScrHlCompletion {
+  struct ScrHlCompletion *next;
+  uint64_t handle;
+  uint8_t kind; /* 0 resolve, 1 reject, 2 cancel */
+  uint8_t *data;
+  size_t len;
+} ScrHlCompletion;
+
+typedef struct ScrHlOwner {
+  struct ScrHlOwner *next;
+  uintptr_t token;
+#ifdef _WIN32
+  HANDLE event; /* manual-reset, created lazily */
+#else
+  int fds[2];
+#endif
+} ScrHlOwner;
+
+static _Atomic uint32_t scr_hl_next_generation = 1;
+static ScrHlOp scr_hl_ops[SCR_HL_MAX_OPS];
+static ScrHlCompletion *scr_hl_completions;
+static ScrHlCompletion **scr_hl_completions_tail = &scr_hl_completions;
+static ScrHlOwner *scr_hl_owners;
+static void (*scr_hl_op_fn[SCR_HL_MAX_OPS])(void);
+static void *scr_hl_op_ctx[SCR_HL_MAX_OPS];
+
+#if defined(_WIN32)
+static SRWLOCK scr_hl_lock = SRWLOCK_INIT;
+static void scr_hl_lock_enter(void) { AcquireSRWLockExclusive(&scr_hl_lock); }
+static void scr_hl_lock_leave(void) { ReleaseSRWLockExclusive(&scr_hl_lock); }
+#else
+static pthread_mutex_t scr_hl_lock = PTHREAD_MUTEX_INITIALIZER;
+static void scr_hl_lock_enter(void) { (void)pthread_mutex_lock(&scr_hl_lock); }
+static void scr_hl_lock_leave(void) { (void)pthread_mutex_unlock(&scr_hl_lock); }
+#endif
+
+/* The caller holds the lock. */
+static ScrHlOwner *scr_hl_owner_locked(uintptr_t token, bool create) {
+  for (ScrHlOwner *o = scr_hl_owners; o != NULL; o = o->next)
+    if (o->token == token) return o;
+  if (!create) return NULL;
+  ScrHlOwner *o = calloc(1, sizeof *o);
+  if (o == NULL) return NULL;
+  o->token = token;
+#ifdef _WIN32
+  o->event = CreateEventW(NULL, TRUE, FALSE, NULL);
+#else
+  o->fds[0] = -1;
+  o->fds[1] = -1;
+  if (pipe(o->fds) == 0) {
+    for (int i = 0; i < 2; i++) {
+      (void)fcntl(o->fds[i], F_SETFD, FD_CLOEXEC);
+      (void)fcntl(o->fds[i], F_SETFL, fcntl(o->fds[i], F_GETFL) | O_NONBLOCK);
+    }
+  }
+#endif
+  o->next = scr_hl_owners;
+  scr_hl_owners = o;
+  return o;
+}
+
+/* The caller holds the lock. */
+static void scr_hl_wake_post(ScrHlOwner *o) {
+  if (o == NULL) return;
+#ifdef _WIN32
+  if (o->event != NULL) (void)SetEvent(o->event);
+#else
+  if (o->fds[1] >= 0) {
+    char byte = 1;
+    (void)write(o->fds[1], &byte, 1);
+  }
+#endif
+}
+
+static void scr_hl_wake_drain(ScrHlOwner *o) {
+  if (o == NULL) return;
+#ifdef _WIN32
+  if (o->event != NULL) (void)ResetEvent(o->event);
+#else
+  if (o->fds[0] >= 0) {
+    char buf[64];
+    while (read(o->fds[0], buf, sizeof buf) == (ssize_t)sizeof buf) {
+    }
+  }
+#endif
+}
+
+int32_t scr_host_loop_register_op(int32_t slot, void (*fn)(void), void *ctx) {
+  if (slot < 0 || slot >= SCR_HL_MAX_OPS || fn == NULL) return -1;
+  scr_hl_lock_enter();
+  scr_hl_op_fn[slot] = fn;
+  scr_hl_op_ctx[slot] = ctx;
+  scr_hl_lock_leave();
+  return 0;
+}
+
+ScrPromise *scr_host_operation(int32_t slot, const char *name, ScrBytes *payload) {
+  /* Called from compiled code inside an export, a timer callback, or a
+   * microtask: the pump may be STEPPING and entry_depth is intentionally
+   * nonzero, so the pump-entry reentrancy check does not apply. Only a
+   * dead/uninitialized/foreign instance refuses here. */
+  if (scr_library_poisoned_check()) scr_trap("scriptc: hostOperation on a poisoned library\n");
+  uint32_t state = scr_host_loop_load_state();
+  if (state == SCR_HL_UNINITIALIZED || state == SCR_HL_SHUTDOWN || state == SCR_HL_POISONED)
+    scr_trap("scriptc: hostOperation outside an initialized host loop\n");
+  if (atomic_load_explicit(&scr_host_loop_owner, memory_order_acquire) !=
+      scr_host_loop_thread_token())
+    scr_trap("scriptc: hostOperation from a non-owner thread\n");
+  if (slot < 0 || slot >= SCR_HL_MAX_OPS) scr_trap("scriptc: host operation slot out of range\n");
+  scr_hl_lock_enter();
+  void (*fn)(void) = scr_hl_op_fn[slot];
+  void *ctx = scr_hl_op_ctx[slot];
+  ScrHlOp *op = NULL;
+  for (int i = 0; i < SCR_HL_MAX_OPS; i++) {
+    uint32_t state = atomic_load_explicit(&scr_hl_ops[i].state, memory_order_acquire);
+    if (state != SCR_HL_OP_FREE) continue;
+    op = &scr_hl_ops[i];
+    uint32_t gen = atomic_fetch_add_explicit(&scr_hl_next_generation, 1, memory_order_acq_rel);
+    if (gen == 0) gen = atomic_fetch_add_explicit(&scr_hl_next_generation, 1, memory_order_acq_rel);
+    op->generation = gen;
+    op->handle = ((uint64_t)gen << 32) | (uint64_t)i;
+    op->owner = scr_host_loop_thread_token();
+    op->promise = scr_promise_new();
+    atomic_store_explicit(&op->state, SCR_HL_OP_PENDING, memory_order_release);
+    (void)scr_hl_owner_locked(op->owner, true);
+    break;
+  }
+  scr_hl_lock_leave();
+  if (op == NULL) scr_trap("scriptc: host operation table exhausted\n");
+  if (fn == NULL) {
+    /* Unregistered dispatch is a host-contract fault (SC4025's shape); the
+     * profile's registration function records the name. */
+    scr_trap_fmt("scriptc: host operation '%s' has no registered dispatch\n",
+                 name != NULL ? name : "<unnamed>");
+  }
+  ((void (*)(void *, uint64_t, const uint8_t *, size_t))fn)(
+      ctx, op->handle, payload != NULL ? payload->data : NULL,
+      payload != NULL ? (size_t)payload->len : 0);
+  return scr_promise_retain(op->promise);
+}
+
+/* Finds and claims a pending handle. The caller holds the lock and passes
+ * the completion kind; returns the record or NULL for an unknown/stale/
+ * settled handle. */
+static ScrHlOp *scr_hl_claim_locked(uint64_t handle) {
+  uint32_t slot = (uint32_t)(handle & 0xffffffffu);
+  uint32_t gen = (uint32_t)(handle >> 32);
+  if (slot >= SCR_HL_MAX_OPS || handle == 0) return NULL;
+  ScrHlOp *op = &scr_hl_ops[slot];
+  if (op->generation != gen) return NULL;
+  uint32_t expected = SCR_HL_OP_PENDING;
+  if (!atomic_compare_exchange_strong_explicit(&op->state, &expected, SCR_HL_OP_SETTLING,
+                                               memory_order_acq_rel, memory_order_acquire))
+    return NULL;
+  return op;
+}
+
+static int32_t scr_hl_complete(uint64_t handle, uint8_t kind, const uint8_t *data, size_t len) {
+  if (kind != 2 && data == NULL && len > 0) return SCRIPTC_LOOP_E_INVALID;
+  scr_hl_lock_enter();
+  ScrHlOp *op = scr_hl_claim_locked(handle);
+  if (op == NULL) {
+    scr_hl_lock_leave();
+    return SCRIPTC_LOOP_E_NOT_FOUND;
+  }
+  ScrHlCompletion *c = calloc(1, sizeof *c);
+  if (c == NULL) {
+    atomic_store_explicit(&op->state, SCR_HL_OP_PENDING, memory_order_release);
+    scr_hl_lock_leave();
+    return SCRIPTC_LOOP_E_NO_MEM;
+  }
+  c->handle = handle;
+  c->kind = kind;
+  if (data != NULL && len > 0) {
+    c->data = malloc(len);
+    if (c->data == NULL) {
+      free(c);
+      atomic_store_explicit(&op->state, SCR_HL_OP_PENDING, memory_order_release);
+      scr_hl_lock_leave();
+      return SCRIPTC_LOOP_E_NO_MEM;
+    }
+    memcpy(c->data, data, len);
+    c->len = len;
+  }
+  *scr_hl_completions_tail = c;
+  scr_hl_completions_tail = &c->next;
+  scr_hl_wake_post(scr_hl_owner_locked(op->owner, false));
+  scr_hl_lock_leave();
+  return SCRIPTC_LOOP_IDLE;
+}
+
+int32_t scr_host_loop_op_resolve(uint64_t handle, const uint8_t *data, size_t len) {
+  return scr_hl_complete(handle, 0, data, len);
+}
+
+int32_t scr_host_loop_op_reject(uint64_t handle, const uint8_t *message, size_t len) {
+  return scr_hl_complete(handle, 1, message, len);
+}
+
+int32_t scr_host_loop_op_cancel(uint64_t handle) { return scr_hl_complete(handle, 2, NULL, 0); }
+
+static void scr_hl_settle(ScrHlOp *op, ScrHlCompletion *c) {
+  if (c->kind == 0) {
+    ScrBytes *bytes = scr_bytes_new(SCR_BYTES_U8, (double)c->len);
+    if (c->len > 0) memcpy(bytes->data, c->data, c->len);
+    scr_promise_fulfill_ref(op->promise, bytes, scr_bytes_retain_v, scr_bytes_release_v, NULL);
+  } else if (c->kind == 1) {
+    if (c->len > 0) {
+      scr_throw_error_msg(SCR_ERR_ERROR, (const char *)c->data, c->len);
+    } else {
+      scr_throw_error_msg(SCR_ERR_ERROR, "Host operation failed", 21);
+    }
+    scr_promise_reject_pending(op->promise);
+  } else {
+    scr_throw_domex("AbortError", "The operation was aborted");
+    scr_promise_reject_pending(op->promise);
+  }
+}
+
+void scr_host_loop_ops_drain(void) {
+  if (scr_library_poisoned_check()) return;
+  uintptr_t me = scr_host_loop_thread_token();
+  ScrHlCompletion *keep = NULL;
+  ScrHlCompletion **keep_tail = &keep;
+  scr_hl_lock_enter();
+  ScrHlCompletion *c = scr_hl_completions;
+  scr_hl_completions = NULL;
+  scr_hl_completions_tail = &scr_hl_completions;
+  scr_hl_lock_leave();
+  while (c != NULL) {
+    ScrHlCompletion *next = c->next;
+    uint32_t slot = (uint32_t)(c->handle & 0xffffffffu);
+    if (slot < SCR_HL_MAX_OPS && scr_hl_ops[slot].owner == me &&
+        scr_hl_ops[slot].handle == c->handle) {
+      ScrHlOp *op = &scr_hl_ops[slot];
+      scr_hl_settle(op, c);
+      atomic_store_explicit(&op->state, SCR_HL_OP_FREE, memory_order_release);
+      op->generation++;
+      op->handle = 0;
+      op->owner = 0;
+      scr_promise_release(op->promise);
+      op->promise = NULL;
+      free(c->data);
+      free(c);
+    } else {
+      c->next = NULL;
+      *keep_tail = c;
+      keep_tail = &c->next;
+    }
+    c = next;
+  }
+  if (keep != NULL) {
+    scr_hl_lock_enter();
+    *scr_hl_completions_tail = keep;
+    scr_hl_completions_tail = keep_tail;
+    scr_hl_lock_leave();
+  }
+}
+
+bool scr_host_loop_ops_ready(void) {
+  uintptr_t me = scr_host_loop_thread_token();
+  bool ready = false;
+  scr_hl_lock_enter();
+  for (ScrHlCompletion *c = scr_hl_completions; c != NULL; c = c->next) {
+    uint32_t slot = (uint32_t)(c->handle & 0xffffffffu);
+    if (slot < SCR_HL_MAX_OPS && scr_hl_ops[slot].owner == me) {
+      ready = true;
+      break;
+    }
+  }
+  scr_hl_lock_leave();
+  return ready;
+}
+
+bool scr_host_loop_ops_pending(void) {
+  uintptr_t me = scr_host_loop_thread_token();
+  bool pending = false;
+  scr_hl_lock_enter();
+  for (int i = 0; i < SCR_HL_MAX_OPS; i++) {
+    if (scr_hl_ops[i].owner == me &&
+        atomic_load_explicit(&scr_hl_ops[i].state, memory_order_acquire) != SCR_HL_OP_FREE) {
+      pending = true;
+      break;
+    }
+  }
+  scr_hl_lock_leave();
+  return pending;
+}
+
+int scr_host_loop_ops_pollfd(void) {
+#if !defined(_WIN32) && !defined(__wasi__)
+  scr_hl_lock_enter();
+  ScrHlOwner *o = scr_hl_owner_locked(scr_host_loop_thread_token(), false);
+  int fd = o != NULL ? o->fds[0] : -1;
+  scr_hl_lock_leave();
+  return fd;
+#else
+  return -1;
+#endif
+}
+
+void *scr_host_loop_ops_wait_handle(void) {
+#if defined(_WIN32) && !defined(__wasi__)
+  scr_hl_lock_enter();
+  ScrHlOwner *o = scr_hl_owner_locked(scr_host_loop_thread_token(), false);
+  void *handle = o != NULL ? (void *)o->event : NULL;
+  scr_hl_lock_leave();
+  return handle;
+#else
+  return NULL;
+#endif
+}
+
+void scr_host_loop_ops_shutdown_owner(void) {
+  uintptr_t me = scr_host_loop_thread_token();
+  scr_hl_lock_enter();
+  /* Drop this owner's queued completions before invalidating its records
+   * (the record's owner is the filter). */
+  ScrHlCompletion *c = scr_hl_completions;
+  ScrHlCompletion *keep = NULL;
+  ScrHlCompletion **keep_tail = &keep;
+  scr_hl_completions = NULL;
+  scr_hl_completions_tail = &scr_hl_completions;
+  while (c != NULL) {
+    ScrHlCompletion *next = c->next;
+    uint32_t slot = (uint32_t)(c->handle & 0xffffffffu);
+    if (slot < SCR_HL_MAX_OPS && scr_hl_ops[slot].owner == me) {
+      free(c->data);
+      free(c);
+    } else {
+      c->next = NULL;
+      *keep_tail = c;
+      keep_tail = &c->next;
+    }
+    c = next;
+  }
+  if (keep != NULL) {
+    *scr_hl_completions_tail = keep;
+    scr_hl_completions_tail = keep_tail;
+  }
+  for (int i = 0; i < SCR_HL_MAX_OPS; i++) {
+    ScrHlOp *op = &scr_hl_ops[i];
+    if (op->owner != me) continue;
+    atomic_store_explicit(&op->state, SCR_HL_OP_FREE, memory_order_release);
+    op->generation++;
+    op->handle = 0;
+    op->owner = 0;
+    if (op->promise != NULL) scr_promise_release(op->promise);
+    op->promise = NULL;
+  }
+  ScrHlOwner **link = &scr_hl_owners;
+  while (*link != NULL) {
+    ScrHlOwner *o = *link;
+    if (o->token != me) {
+      link = &o->next;
+      continue;
+    }
+    *link = o->next;
+#ifdef _WIN32
+    if (o->event != NULL) CloseHandle(o->event);
+#else
+    for (int i = 0; i < 2; i++) if (o->fds[i] >= 0) close(o->fds[i]);
+#endif
+    free(o);
+  }
+  scr_hl_lock_leave();
+}

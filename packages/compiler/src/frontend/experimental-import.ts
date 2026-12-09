@@ -15,7 +15,9 @@ export type ExperimentalMember =
   | "ThreadSlots"
   | "parallelInto"
   | "parallelReduce"
-  | "parallelFor";
+  | "parallelFor"
+  | "hostOperation"
+  | "setHostOperationHandler";
 
 /** The @scriptc/experimental export an identifier is a named-import binding of. */
 export function experimentalImportOf(
@@ -39,7 +41,9 @@ export function experimentalImportOf(
     member === "ThreadSlots" ||
     member === "parallelInto" ||
     member === "parallelReduce" ||
-    member === "parallelFor"
+    member === "parallelFor" ||
+    member === "hostOperation" ||
+    member === "setHostOperationHandler"
     ? member
     : null;
 }

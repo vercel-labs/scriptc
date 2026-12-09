@@ -166,6 +166,29 @@ function spreadsProxyIdentitySyntactically(
   );
 }
 
+/** Whether `expression` is a revocable pair: a direct Proxy.revocable
+ * call, a binding of one, or any expression the checker types as the
+ * revocable pair record (an `as unknown as Pair` cast included). */
+export function isRevocablePairSource(
+  lowerer: Lowerer,
+  expression: ts.Expression | undefined,
+): boolean {
+  if (expression === undefined) return false;
+  const e = unwrapExpression(expression);
+  if (isRevocablePairType(lowerer, lowerer.typeOf(e))) return true;
+  if (
+    ts.isCallExpression(e) &&
+    ts.isPropertyAccessExpression(e.expression) &&
+    e.expression.name.text === "revocable" &&
+    ts.isIdentifier(e.expression.expression) &&
+    lowerer.isStdlibGlobal(e.expression.expression, "Proxy")
+  )
+    return true;
+  if (!ts.isIdentifier(e)) return false;
+  const symbol = lowerer.checker.getSymbolAtLocation(e);
+  return symbol !== undefined && lowerer.proxyRevocableSymbols.has(symbol);
+}
+
 /** Every symbol a `=` write or a declaration fills with a Proxy-tainted
  * value: a Proxy identity, a `Proxy.revocable` record, a `proxy` member read
  * of one, or an object literal spreading one. Computed syntactically so the
@@ -194,6 +217,7 @@ export function proxyTaintedAssignmentSymbols(lowerer: Lowerer, sf: ts.SourceFil
       const symbol = symbolOf(e);
       if (symbol === undefined) return;
       tainted.add(symbol);
+      lowerer.proxyTaintedSymbols.add(symbol);
       if (shape === "revocable") revocable.add(symbol);
       if (shape === "identity") identity.add(symbol);
     };
@@ -282,6 +306,28 @@ export function proxyTaintedAssignmentSymbols(lowerer: Lowerer, sf: ts.SourceFil
               if (!(ts.isIdentifier(key) && key.text === "proxy")) continue;
               if (ts.isIdentifier(el.name)) markTarget(el.name, "identity");
             }
+          }
+          return;
+        }
+        if (ts.isCallExpression(node)) {
+          // A proxy identity passed to an interface-typed parameter makes
+          // that parameter keep the live value: its ABI turns
+          // checked-dynamic, for this call and every other.
+          const declaration = lowerer.checker.getResolvedSignature(node)?.declaration;
+          if (declaration !== undefined && ts.isFunctionLike(declaration)) {
+            const params = declaration.parameters.nodes.filter(
+              (p) => !(ts.isIdentifier(p.name) && p.name.text === "this"),
+            );
+            node.arguments.nodes.forEach((argument, index) => {
+              if (proxyValueShape(lowerer, argument, revocable, identity) !== "identity") return;
+              const param = params[Math.min(index, params.length - 1)];
+              if (param === undefined || !ts.isIdentifier(param.name) || param.dotDotDotToken)
+                return;
+              const symbol = symbolOf(param.name);
+              if (symbol === undefined) return;
+              tainted.add(symbol);
+              lowerer.proxyTaintedSymbols.add(symbol);
+            });
           }
           return;
         }

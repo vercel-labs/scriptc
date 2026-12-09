@@ -721,6 +721,52 @@ export function reflectMemberValue(lowerer: Lowerer, member: string, loc: SrcLoc
             else_: null,
             loc,
           },
+          // An unchanged prototype answers true without touching the
+          // target (a non-extensible object, even Object.prototype itself).
+          // A Proxy target skips this shortcut: its setPrototypeOf trap
+          // runs even when the prototype is unchanged.
+          {
+            kind: "if",
+            cond: {
+              kind: "libCall",
+              fn: "util.typeIs",
+              args: [target, str("isProxy", loc)],
+              type: BOOL,
+              loc,
+            },
+            then: [],
+            else_: [
+              {
+                kind: "if",
+                cond: {
+                  kind: "libCall",
+                  fn: "dyn.sameValue",
+                  args: [
+                    prototype,
+                    {
+                      kind: "libCall",
+                      fn: "dyn.getPrototype",
+                      args: [target],
+                      type: DYN,
+                      loc,
+                    },
+                  ],
+                  type: BOOL,
+                  loc,
+                },
+                then: [
+                  {
+                    kind: "return",
+                    value: { kind: "boolLit", value: true, type: BOOL, loc },
+                    loc,
+                  },
+                ],
+                else_: null,
+                loc,
+              },
+            ],
+            loc,
+          },
           answerFalseOnRejection(
             locals,
             loc,

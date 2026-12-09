@@ -53,3 +53,18 @@ function makeRevocablePair(): RevocablePair {
   return Proxy.revocable({ a: 2 }, {});
 }
 exercisePair(makeRevocablePair());
+
+// A cast of the revocable pair to the typed interface keeps the live pair
+// (checked-dynamic ABI), so the same four paths throw on revoke.
+exercisePair(Proxy.revocable({ a: 3 }, {}) as unknown as RevocablePair);
+
+// A revoked proxy member passed to an uncast interface-typed parameter is
+// still the live proxy: the callee's write throws Node's revoked set.
+function writeThroughParam(hit: RevocableSlot): void {
+  hit.a = 2;
+}
+const uncastPair: RevocablePair = Proxy.revocable({ a: 4 }, {});
+uncastPair.revoke();
+attempt("uncastParam", () => {
+  writeThroughParam(uncastPair.proxy);
+});

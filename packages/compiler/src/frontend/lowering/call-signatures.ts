@@ -847,7 +847,10 @@ function proxyTaintedParameter(lowerer: Lowerer, param: ts.ParameterDeclaration)
   if (isRevocablePairType(lowerer, lowerer.typeOf(param.name))) return true;
   const symbol = lowerer.checker.getSymbolAtLocation(param.name);
   if (symbol === undefined) return false;
-  return proxyTaintedAssignmentSymbols(lowerer, ts.getSourceFileOfNode(param)).has(symbol);
+  return (
+    lowerer.proxyTaintedSymbols.has(symbol) ||
+    proxyTaintedAssignmentSymbols(lowerer, ts.getSourceFileOfNode(param)).has(symbol)
+  );
 }
 
 export function paramShapes(

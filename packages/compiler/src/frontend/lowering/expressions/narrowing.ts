@@ -1,5 +1,6 @@
 /* Type narrowing of lowered values, conditional and as-expressions, and runtime-optional receiver reads. */
 import { heritageArmReaches } from "./relational.js";
+import { isProxyIdentitySource, isRevocablePairSource } from "./proxy-sources.js";
 import { consoleInto, isConsoleObjectRead, isConsoleTyped } from "../coercions/console-records.js";
 import { declBoundaryOrigin } from "../../decl-projection.js";
 import { ORIGIN_SEPARATOR } from "../decl-origin.js";
@@ -2989,6 +2990,16 @@ function checkedDynCast(
   target: IrType,
   originId?: number,
 ): IrExpr {
+  // A cast of a live Proxy (or of the record Proxy.revocable returned)
+  // keeps the checked-dynamic value: an adopted record view would copy the
+  // target, so writes would reach the copy and the traps would stop
+  // answering. Class-typed slots keep their own conversion and diagnostic.
+  if (
+    target.kind === "record" &&
+    (isProxyIdentitySource(lowerer, expr.expression) ||
+      isRevocablePairSource(lowerer, expr.expression))
+  )
+    return inner;
   if (
     holdsReference(lowerer, target) &&
     !freshDynSource(lowerer, expr, inner) &&

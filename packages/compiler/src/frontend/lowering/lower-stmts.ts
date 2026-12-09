@@ -8628,7 +8628,8 @@ export function lowerVarDecl(
   // checked-dynamic storage from its declaration.
   const proxyTaintedWrite =
     declSymbol !== undefined &&
-    proxyTaintedAssignmentSymbols(lowerer, ts.getSourceFileOfNode(decl)).has(declSymbol);
+    (lowerer.proxyTaintedSymbols.has(declSymbol) ||
+      proxyTaintedAssignmentSymbols(lowerer, ts.getSourceFileOfNode(decl)).has(declSymbol));
   const proxyPairMemberWrite =
     declSymbol !== undefined && lowerer.proxyPairMemberSymbols.has(declSymbol);
   const g = ts.isIdentifier(decl.name)

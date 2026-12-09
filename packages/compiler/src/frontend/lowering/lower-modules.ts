@@ -4492,7 +4492,11 @@ export function collectGlobals(
           // storage from its declaration: destructuring assignments lower
           // before the declarations they write to, so the decision cannot
           // wait for lowerVarDecl.
-          if (symbol !== undefined && proxyTaintedAssignmentSymbols(lowerer, sf).has(symbol))
+          if (
+            symbol !== undefined &&
+            (lowerer.proxyTaintedSymbols.has(symbol) ||
+              proxyTaintedAssignmentSymbols(lowerer, sf).has(symbol))
+          )
             type = DYN;
           // Merged `var` redeclarations (`var y = 1; ...; var y = 2;` —
           // one symbol) register exactly one global; later declarations

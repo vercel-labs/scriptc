@@ -6097,6 +6097,9 @@ export class Lowerer {
    * the file the scan covered: the binding must keep checked-dynamic
    * storage from its declaration, before the write runs. */
   readonly proxyTaintedAssignmentSymbols = new Map<ts.SourceFile, Set<ts.Symbol>>();
+  /** The same marks across every scanned source, so a parameter written
+   * from another file's call site still keeps checked-dynamic storage. */
+  readonly proxyTaintedSymbols = new Set<ts.Symbol>();
   /** Inline Promise.then parameters whose contextual type is a builtin
    * module namespace anonymous object. The settled native token is the
    * ABI truth even when the checker type has no stable module symbol. */

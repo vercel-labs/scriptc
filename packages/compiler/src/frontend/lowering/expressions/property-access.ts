@@ -185,6 +185,7 @@ import {
   findGenericMethodOn,
   lowerStaticFieldRead,
   lowerStaticSuperRead,
+  privateMemberSlotName,
   staticAccessorRead,
   type ClassInfo,
 } from "../lower-classes.js";
@@ -868,7 +869,8 @@ export function lowerPropertyAccessExpr(
   // one: the field of the brand-checked receiver (checkedPrivateValue).
   if (ts.isPrivateIdentifier(expr.name)) {
     const owner = privateNameClass(lowerer, expr.name);
-    const field = owner?.fields.get(expr.name.text);
+    const slot = privateMemberSlotName(expr.name);
+    const field = owner?.fields.get(slot);
     const probed = field ? tryLowerExpression(lowerer, expr.expression) : null;
     if (owner && field && probed && checkedDynamicValue(probed)) {
       const value = checkedDynamicValue(lowerer.lowerExpr(expr.expression))!;
@@ -876,7 +878,7 @@ export function lowerPropertyAccessExpr(
         kind: "fieldGet",
         obj: checkedPrivateValue(lowerer, owner, expr, value, loc),
         className: owner.def.name,
-        field: expr.name.text,
+        field: slot,
         type: field,
         loc,
       };
@@ -2694,13 +2696,14 @@ export function lowerPropertyAccessExpr(
   // an absent element takes the normal checked-value TypeError.
   const nativeReceiver = lowerer.stripUndefinedArm(recvLowered.type);
   if (ts.isPrivateIdentifier(expr.name) && recvLowered.type.kind === "object") {
-    const field = lowerer.classes.get(recvLowered.type.className)?.fields.get(expr.name.text);
+    const slot = privateMemberSlotName(expr.name);
+    const field = lowerer.classes.get(recvLowered.type.className)?.fields.get(slot);
     if (field)
       return {
         kind: "fieldGet",
         obj: recvLowered,
         className: recvLowered.type.className,
-        field: expr.name.text,
+        field: slot,
         type: field,
         loc,
       };
@@ -6792,16 +6795,20 @@ export function fieldTarget(
         kind: "object",
         className: owner.info.def.name,
       };
-      return classFieldTarget(lowerer, access.expression, ownerType, access.name.text);
+      return classFieldTarget(
+        lowerer,
+        access.expression,
+        ownerType,
+        privateMemberSlotName(access.name),
+      );
     }
   }
   // `value.#x = v` on a checked-dynamic value: the field of the
   // brand-checked receiver (checkedPrivateValue).
   if (ts.isPrivateIdentifier(access.name)) {
     const owner = privateNameClass(lowerer, access.name);
-    const probed = owner?.fields.has(access.name.text)
-      ? tryLowerExpression(lowerer, access.expression)
-      : null;
+    const slot = privateMemberSlotName(access.name);
+    const probed = owner?.fields.has(slot) ? tryLowerExpression(lowerer, access.expression) : null;
     if (owner && probed && checkedDynamicValue(probed)) {
       const receiver = checkedPrivateValue(
         lowerer,
@@ -6814,7 +6821,7 @@ export function fieldTarget(
         lowerer,
         access.expression,
         { kind: "object", className: owner.def.name },
-        access.name.text,
+        slot,
         receiver,
       );
     }
@@ -6823,7 +6830,9 @@ export function fieldTarget(
   // type maps to its array): the class object's field.
   {
     const owner = arrayClassMemberOwner(lowerer, access);
-    const name = access.name.text;
+    const name = ts.isPrivateIdentifier(access.name)
+      ? privateMemberSlotName(access.name)
+      : access.name.text;
     if (
       owner !== null &&
       (owner.fields.has(name) ||
@@ -6868,7 +6877,12 @@ export function fieldTarget(
         ? stored
         : narrowed;
   if (receiverIr?.kind === "object") {
-    const target = classFieldTarget(lowerer, access.expression, receiverIr, access.name.text);
+    const target = classFieldTarget(
+      lowerer,
+      access.expression,
+      receiverIr,
+      ts.isPrivateIdentifier(access.name) ? privateMemberSlotName(access.name) : access.name.text,
+    );
     if (target) return target;
     // Abstract properties declare no base storage. Resolve the concrete
     // instance's live field or accessor through the existing class bridge;

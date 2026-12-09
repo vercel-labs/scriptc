@@ -186,6 +186,29 @@ const inCheckedJs = (row: Opinion): Opinion => ({ ...row, checkedJs: "enforce" }
 const notPrivateName = (node: ts.Node, d: ts.Diagnostic): boolean =>
   !ts.isPrivateIdentifier(node) && !ts.getSourceFileOfNode(node).text.startsWith("#", d.pos ?? -1);
 
+/** TS2729 on a PUBLIC INSTANCE field: the read answers the property's
+ * current value at run time (undefined until an earlier initializer or
+ * assignment defines it), and the collector widens that slot. A private
+ * name's brand check throws instead, and a static field's module global is
+ * not widened, so both keep the triage row. */
+const publicFieldReadBeforeInitialization = (
+  node: ts.Node,
+  _diagnostic: ts.Diagnostic,
+  program: ts.Program,
+): boolean => {
+  if (ts.isPrivateIdentifier(node)) return false;
+  const checker = program.getTypeChecker();
+  const symbol = checker.getSymbolAtLocation(node);
+  const declaration = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
+  if (
+    declaration !== undefined &&
+    ts.isPropertyDeclaration(declaration) &&
+    (ts.getCombinedModifierFlags(declaration) & ts.ModifierFlags.Static) !== 0
+  )
+    return false;
+  return true;
+};
+
 /** TS1533/TS1534 report a decimal escape (`\1`, `\8`) that names no
  * capture group, and TS1536 one inside a character class (`[\1]`). Without
  * the `u` or `v` flag, JavaScript reads such an escape as a legacy octal or
@@ -3070,6 +3093,22 @@ const OPINION_ROWS: readonly (readonly [number, Opinion])[] = [
       ),
     ),
   ],
+  // 2729, a public class field read inside an earlier field initializer:
+  // Node defines each field as its own initializer finishes, so the read
+  // answers whatever the slot holds then — undefined unless an earlier
+  // initializer or assignment wrote it. The collector widens that field's
+  // slot to carry undefined. A private name keeps the refusal: its brand
+  // check throws instead.
+  [
+    2729,
+    at(
+      publicFieldReadBeforeInitialization,
+      WIDEN(
+        "a public class field read before its initializer runs answers the slot's current value, which is undefined until an earlier initializer or assignment defines it",
+        ["tests/corpus/4944-js-field-order-and-private-redeclare.js"],
+      ),
+    ),
+  ],
 ];
 
 /** Every JavaScript checker opinion, by TypeScript code. */
@@ -3498,8 +3537,8 @@ const TRIAGE_ROWS: readonly (readonly [number, JsTscCodeTriage])[] = [
   [
     2729,
     REWRITE(
-      "a private field read before its initialization",
-      "Node throws a TypeError at the read",
+      "a static or private field read before its initialization",
+      "Node reads undefined for a public static field and throws a TypeError for a private name",
     ),
   ],
   [2736, REWRITE("unary '+' on a bigint", "Node throws a TypeError at the operator")],

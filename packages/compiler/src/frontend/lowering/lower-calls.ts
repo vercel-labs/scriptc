@@ -345,6 +345,7 @@ import {
   lowerStaticMethodCall,
   lowerStaticSuperCall,
   lowerStaticFieldRead,
+  privateMemberSlotName,
   returnsOnlyThis,
   storedClassValueType,
   type ClassInfo,
@@ -15349,7 +15350,9 @@ function lowerObjectMethodCallOn(
   }
   // A field in call position (`this.cb()`): the call of the field's value.
   if (info && !found) {
-    const fieldType = info.fields.get(access.name.text);
+    const fieldType = info.fields.get(
+      ts.isPrivateIdentifier(access.name) ? privateMemberSlotName(access.name) : access.name.text,
+    );
     if (fieldType) return lowerFieldValueCall(lowerer, call, access, fieldType);
     if (
       isJsSourceFile(ts.getSourceFileOfNode(call)) &&
@@ -16687,7 +16690,7 @@ function lowerCheckedPrivateFieldCall(
 ): IrExpr | null {
   if (!ts.isPrivateIdentifier(access.name) || lowerer.chainBlocked(access, call)) return null;
   const owner = privateNameClass(lowerer, access.name);
-  const fieldType = owner?.fields.get(access.name.text);
+  const fieldType = owner?.fields.get(privateMemberSlotName(access.name));
   if (!fieldType) return null;
   const probed = tryLowerExpression(lowerer, access.expression);
   if (!probed || !checkedDynamicOperand(probed)) return null;

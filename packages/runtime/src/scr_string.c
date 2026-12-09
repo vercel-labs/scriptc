@@ -37,6 +37,13 @@ SCR_COLD void scr_str_throw_too_long(void) {
   scr_throw_error_msg(SCR_ERR_RANGE, message, sizeof message - 1);
 }
 
+/* The UTF-16 length of s: a proven-ASCII string is its byte length, and a
+ * long non-ASCII string is counted once and remembered
+ * (scr_str_utf16_len). */
+size_t scr_str_units_count(const ScrStr *s) {
+  return s->ascii ? s->len : (size_t)scr_str_utf16_len((ScrStr *)s);
+}
+
 /* Weak, bounded interning for tiny slices (including non-ASCII characters).
  * Unlike an owning cache, this never keeps a string alive: its last release
  * removes the entry. Collisions simply replace the weak pointer. A unique
@@ -602,7 +609,20 @@ static inline bool scr_str_concat_overflows(const ScrStr *a, const ScrStr *b, bo
   return b->len - (joins ? 2u : 0u) > SCR_STR_MAX_CAP - a->len;
 }
 
-ScrStr *scr_str_concat(ScrStr *a, ScrStr *b) {
+/* `a + b`. `slack` is for a consuming concatenation (`s = s + b`, whose
+ * result the caller alone will own): a copy from an interned literal starts
+ * with geometric growth room, so an append loop's next step writes in
+ * place instead of copying the whole text a second time. Without it, a
+ * left side that is not the caller's sole reference is copied at its exact
+ * length, since another holder may keep it.
+ *
+ * The body is always inlined: `scr_str_concat`, the one-off concat, must
+ * compile to the exact-size code it had before builders took slack, with the
+ * flag folded away, so that a hot one-off concat (a key or a SKU) pays
+ * nothing for a builder's growth policy. Only the builder's release path,
+ * reached from scr_str_concat_move, carries the slack copy. */
+static inline __attribute__((always_inline)) ScrStr *
+scr_str_concat_impl(ScrStr *a, ScrStr *b, bool slack) {
   if (a->len == 0) return scr_str_retain(b);
   if (b->len == 0) return scr_str_retain(a);
   /* Only two strings that are not proven ASCII can complete a pair. */
@@ -643,11 +663,14 @@ ScrStr *scr_str_concat(ScrStr *a, ScrStr *b) {
   }
   /* Copy path. Geometric slack keeps uniquely-owned concat chains and the
    * optimized self-assignment handoff amortized when they outgrow capacity.
-   * Aliases and `s = s + s` deliberately arrive with rc > 1 and stay on this
-   * path, preserving string immutability; their sizable replacement results
-   * can still benefit from the spare-block cache above. */
+   * A consuming copy whose left side is an interned literal also takes
+   * slack: it is the first append of a text whose next step would otherwise
+   * copy the result once more. Aliases and `s = s + s` deliberately arrive
+   * with rc > 1 and stay exact, preserving string immutability; their
+   * sizable replacement results can still benefit from the spare-block
+   * cache above. */
   size_t newcap = newlen;
-  if (a->rc == 1) {
+  if (a->rc == 1 || (slack && a->rc == SIZE_MAX)) {
     size_t grown = (size_t)a->cap + (a->cap >> 1) + 16;
     if (grown > newcap) newcap = grown;
   } else if (newlen >= 512) {
@@ -662,6 +685,8 @@ ScrStr *scr_str_concat(ScrStr *a, ScrStr *b) {
   s->ascii = ascii;
   return s;
 }
+
+ScrStr *scr_str_concat(ScrStr *a, ScrStr *b) { return scr_str_concat_impl(a, b, false); }
 
 /* String and number operands of one concatenation, numbers formatted with
  * JavaScript's Number::toString straight into the result instead of through
@@ -3207,6 +3232,31 @@ ScrArr *scr_str_split(ScrStr *s, ScrStr *sep) {
   return scr_str_split_limit(s, sep, 4294967295.0);
 }
 
+/* The number of pieces scr_str_split_limit would produce, without building
+ * the array (the compiler streams an indexed loop over a split whose array
+ * never escapes and asks only for its length). Same limit conversion and
+ * same boundary rules as the split traversal above. */
+double scr_str_split_count(ScrStr *s, ScrStr *sep, uint32_t limit_num) {
+  if (limit_num == 0) return 0.0;
+  if (sep->len == 0) {
+    size_t pieces = s->ascii ? s->len : scr_sidx_len(s, scr_sidx(s));
+    if (pieces > limit_num) pieces = limit_num;
+    return (double)pieces;
+  }
+  size_t pieces = 0;
+  size_t offset = 0;
+  for (;;) {
+    if (pieces == limit_num) break;
+    pieces++;
+    if (offset > s->len) break;
+    const char *found = scr_byte_find(s->data + offset, s->len - offset,
+                                      sep->data, sep->len);
+    if (!found) break;
+    offset = (size_t)(found - s->data) + sep->len;
+  }
+  return (double)pieces;
+}
+
 /* ── replace / replaceAll with a string search value ──────────────────
  * One forward scan over the subject bytes. A nonempty needle is canonical
  * WTF-8, so every byte match starts on a character boundary and is a
@@ -3275,43 +3325,45 @@ ScrStr *scr_str_replace_bytes(ScrStr *s, const char *pat, size_t plen, ScrStr *r
   size_t used = 0;
   const char *from = s->data;
   /* A seam can complete a surrogate pair only where a piece starts with a
-   * lone low surrogate: the replacement, or the subject after a match. */
-  bool joins = false;
+   * lone low surrogate: the replacement, or the subject after a match. The
+   * width check counts the pair's four bytes, not the temporary six-byte
+   * form, so a result exactly at SCR_STR_MAX_CAP is admitted; the copy
+   * writes the fused character directly and never stages the two units. */
   for (;;) {
     size_t gap = hit ? (size_t)(hit - from) : (size_t)(end - from);
     size_t piece = hit ? rep->len : 0;
-    if (gap > SCR_STR_MAX_CAP - piece || gap + piece > SCR_STR_MAX_CAP - used) {
+    size_t added = scr_wtf8_added(used ? out->data : NULL, used, from, gap);
+    if (hit) {
+      const char *prev = gap ? from : (used ? out->data : NULL);
+      size_t prev_len = gap ? gap : used;
+      added += scr_wtf8_added(prev, prev_len, rep->data, piece);
+    }
+    if (added > SCR_STR_MAX_CAP - used) {
       scr_str_throw_too_long();
       scr_str_release(out);
       return scr_str_empty();
     }
-    size_t need = gap + piece;
-    if (need > cap - used) {
-      size_t required = used + need;
-      size_t want = scr_str_grow_cap(cap, required, SCR_STR_MAX_CAP);
+    size_t need = used + added;
+    if (need > cap) {
+      size_t want = scr_str_grow_cap(cap, need, SCR_STR_MAX_CAP);
       size_t rest = (size_t)(end - from);
-      if (rest <= SCR_STR_MAX_CAP - required && required + rest > want) want = required + rest;
+      if (rest <= SCR_STR_MAX_CAP - need && need + rest > want) want = need + rest;
       if (want > SCR_STR_MAX_CAP) want = SCR_STR_MAX_CAP;
       out->len = used;
       out = scr_str_regrow(out, want);
       cap = want;
     }
-    scr_copy_bytes(out->data + used, from, gap);
-    used += gap;
+    used = scr_wtf8_add_piece(out->data, used, from, gap);
     if (!hit) break;
-    if (rep->len) joins |= scr_wtf8_joins(out->data, used, rep->data, rep->len);
-    scr_copy_bytes(out->data + used, rep->data, rep->len);
-    used += rep->len;
+    used = scr_wtf8_add_piece(out->data, used, rep->data, piece);
     from = hit + plen;
-    joins |= (unsigned char)*from == 0xED;
     hit = all ? scr_byte_find(from, (size_t)(end - from), pat, plen) : NULL;
   }
   out->len = used;
   if (cap - used > used / 4 + 64) out = scr_str_regrow(out, used);
   out->data[used] = '\0';
   scr_str_hash_forget(out);
-  if (joins && scr_wtf8_any()) scr_str_fuse_surrogates(out);
-  else if (s->ascii && rep->ascii) scr_str_note_ascii(out);
+  if (s->ascii && rep->ascii) scr_str_note_ascii(out);
   return out;
 }
 
@@ -3859,6 +3911,31 @@ static double scr_digits_to_double(const char *p, size_t n, int radix) {
 
 double scr_parse_int(ScrStr *s, double radix) {
   return scr_parse_int_bytes(s->data, s->len, radix);
+}
+
+/* parseInt(slice(start, end)) without materializing the slice: the parsed
+ * range is a byte span of the receiver at character boundaries, so the
+ * digits are read in place. A range that splits an astral pair (a lone
+ * surrogate half) keeps the ordinary slice and its WTF-8 bytes. */
+double scr_parse_int_slice(ScrStr *s, double start, double end, bool substring, double radix) {
+  ScrStringSlice range;
+  scr_str_slice_range(s, start, end, substring, &range);
+  if (range.length == 0) return scr_parse_int_bytes("", 0, radix);
+  if (s->ascii) return scr_parse_int_bytes(s->data + range.start, range.length, radix);
+  if (!range.split) {
+    ScrSidx *e = scr_sidx_for(s);
+    bool first, last;
+    size_t from = scr_u16_to_byte_c(s, e, range.start, &first);
+    size_t to = scr_u16_to_byte_c(s, e, range.start + range.length, &last);
+    if (!first && !last) return scr_parse_int_bytes(s->data + from, to - from, radix);
+  }
+  /* A range that splits a surrogate pair keeps the original bounds only when
+   * they are the method's own: substring clamps negatives to 0 and swaps
+   * start/end, so materialize with the method's semantics, not slice's. */
+  ScrStr *piece = substring ? scr_str_substring(s, start, end) : scr_str_slice(s, start, end);
+  double value = scr_parse_int_bytes(piece->data, piece->len, radix);
+  scr_str_release(piece);
+  return value;
 }
 
 double scr_parse_int_bytes(const char *p, size_t n, double radix) {

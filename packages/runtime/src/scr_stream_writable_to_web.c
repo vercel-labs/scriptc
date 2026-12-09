@@ -324,6 +324,13 @@ static ScrDyn *stw3_write(ScrClosure *cl, ScrDyn *const *args, size_t argc) {
      * encoding it does not know): the sink's throw rejects this write. */
     scr_promise_reject_pending(p);
     if (scr_exc_pending()) scr_exc_clear();
+  } else if (c->writable == NULL) {
+    /* The write synchronously ended the stream: end-of-stream handling ran
+     * inside it, retired the adapter, and let go of the writable. Answer
+     * this write the way a write that reaches a retired adapter is answered
+     * instead of reading through the cleared pointer. */
+    if (c->error) stw3_reject(p, c->error);
+    else scr_promise_fulfill_void(p);
   } else if (!needed && accepted) {
     scr_promise_fulfill_void(p);
   } else if (scr_stream_prop(c->writable, "writableNeedDrain") == 0) {

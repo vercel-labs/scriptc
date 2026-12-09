@@ -2517,6 +2517,24 @@ function lowerNetServerMethodCall(
         );
         return listenResult("net.listenBoundCb", [receiver, bound, cb]);
       }
+      // Any documented listen option the typed lane below does not carry
+      // (backlog, exclusive, readableAll, writableAll, signal, a path-only
+      // bag, or an unknown key Node ignores) walks the runtime's listen
+      // ladder with the literal as a dynamic options record — the same walk
+      // an options variable takes, so the option set, the validation and
+      // the effects are Node's.
+      const typedKeys = new Set(["port", "host", "ipv6Only", "reusePort"]);
+      let hasPort = false;
+      const typedOnly = (args[0] as ts.ObjectLiteralExpression).properties.nodes.every((prop) => {
+        if (!(ts.isPropertyAssignment(prop) || ts.isShorthandPropertyAssignment(prop)))
+          return false;
+        if (!(ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name))) return false;
+        if (prop.name.text === "port") hasPort = true;
+        return typedKeys.has(prop.name.text);
+      });
+      // A bag without a port (a path-only bag, or neither — Node throws
+      // ERR_INVALID_ARG_VALUE from the ladder) takes the ladder too.
+      if (!typedOnly || !hasPort) return lowerListenDyn(args);
       let port: IrExpr | null = null;
       let host: IrExpr | null = null;
       let v6only: IrExpr | null = null;

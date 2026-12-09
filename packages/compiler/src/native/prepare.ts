@@ -19,6 +19,7 @@ import { carriesDebugSources, executableLinkFeatures } from "../backend/executab
 import { sourceTextLoader } from "../backend/source-text-loader.js";
 import { REQUIRED_LINK_FEATURES } from "../backend/native-link-info-core.js";
 import type { NativeLinkFeatures } from "../backend/native-link-info-core.js";
+import type { RuntimeFeatures } from "../ir/runtime-features.js";
 import { finishNodeIslands } from "../executable/islands.js";
 import {
   loweringOptions,
@@ -45,7 +46,7 @@ import { ffiProfileDigest } from "../units/key.js";
 import { observeUnits } from "../units/observe.js";
 import { unitStoreRootOf } from "../units/store.js";
 import { provenanceSources } from "../frontend/provenance-registry.js";
-import { processFork } from "../frontend/process-fork.js";
+import { processFork, type ProcessFork } from "../frontend/process-fork.js";
 import { unitReuseEnabled, type UnitStore } from "../frontend/lowering/unit-reuse.js";
 import {
   sourceEditDifference,
@@ -163,6 +164,39 @@ function publishFrontendCache(
     key,
     boundedParts(frontendCacheParts(probes, input, llvmDigest), NATIVE_STRING_BYTES),
   );
+}
+
+/** Starts `publish`, the write of a library build's frontend cache entry, in
+ * a forked process and returns a function that waits for it, so the caller
+ * can compile the build's objects meanwhile. The child exits without running
+ * the build's remaining steps, so only the parent touches its files. A host
+ * without fork primitives, or a worker process, writes the entry here
+ * instead, before returning. */
+export function deferredFrontendCacheWrite(
+  publish: (() => void) | null,
+  primitives: ProcessFork | null = processFork.primitives,
+): () => void {
+  if (publish === null) return () => {};
+  if (primitives === null || processFork.worker) {
+    publish();
+    return () => {};
+  }
+  const pid = primitives.fork();
+  if (pid === 0) {
+    try {
+      publish();
+    } finally {
+      primitives.exit(0);
+    }
+    return () => {};
+  }
+  if (pid < 0) {
+    publish();
+    return () => {};
+  }
+  return () => {
+    primitives.wait(pid);
+  };
 }
 
 /** The LLVM text of an entry, from its `frontend-llvm` entry; null when
@@ -675,6 +709,10 @@ export function prepareNativeExecutable(
   const conversionTrace =
     carriesDebugSources(options.optimization, options.strip) &&
     (outputKind === "exe" || (outputKind === "obj" && options.nativeLinkInfo === true));
+  // The emitter computes the module's runtime features for its own emission;
+  // the link below needs the same answer and must not walk every function
+  // again for it.
+  const emitted: { runtimeFeatures?: RuntimeFeatures } = {};
   const llvm =
     outputKind === "ir"
       ? []
@@ -703,7 +741,12 @@ export function prepareNativeExecutable(
           ...targetCpuField(options.targetCpu),
           ...(options.cpuDispatch === true && outputKind === "exe" ? { cpuDispatch: true } : {}),
           ...(carriesDebugSources(options.optimization, options.strip)
-            ? { debugSources: prepared.sourceTexts }
+            ? {
+                debugSources: prepared.sourceTexts,
+                debugInfo: (options.debugInfo === "full" ? "full" : "line-tables") as
+                  | "full"
+                  | "line-tables",
+              }
             : {}),
           positionSources: prepared.sourceTexts,
           ...(options.fromLowered === undefined
@@ -711,13 +754,15 @@ export function prepareNativeExecutable(
             : { positionSourceLoader: sourceTextLoader() }),
           ...(conversionTrace ? { conversionTrace: true } : {}),
           ...(islandModuleData === undefined ? {} : { nodeIslandModuleData: islandModuleData }),
+          runtimeFeaturesOut: emitted,
         });
   timing("llvm-emit");
   const features = executableLinkFeatures(
     prepared.mod,
     options.largePages === true && outputKind === "exe",
     conversionTrace,
-    toolchain.target.objectFormat === "coff",
+    false,
+    emitted.runtimeFeatures,
   );
   const input: NativeExecutableInput = {
     ok: true,
@@ -754,6 +799,18 @@ export function prepareNativeExecutable(
   return input;
 }
 
+/** A prepared library build: its input and the write of the frontend cache
+ * entry the preparation produced. The write is returned rather than
+ * performed so the caller can run it in a forked process while the objects
+ * compile (`deferredFrontendCacheWrite`). */
+export interface PreparedNativeLibrary {
+  ok: true;
+  input: NativeExecutableInput;
+  /** Writes the entry; null when the preparation produced none (a cache
+   * hit, or a build the cache cannot describe). */
+  publish: (() => void) | null;
+}
+
 /** Library preparation also ends before the native optimizer starts. The
  * cached form contains emitted artifacts, source frames, and the sidecar. */
 export function prepareNativeLibrary(
@@ -764,7 +821,7 @@ export function prepareNativeLibrary(
   frontend: FrontendFactory,
   cache: NativeCache | null,
   timing: CompilationTiming = () => {},
-): NativeExecutableInput | CompileFailure {
+): PreparedNativeLibrary | CompileFailure {
   const stem = basename(profile.entry).replace(/\.(ts|mts|cts|js|mjs|cjs)$/, "");
   const outputPaths = [
     archivePath,
@@ -804,7 +861,7 @@ export function prepareNativeLibrary(
       const cached = readFrontendCache(cache, key, exclusions);
       if (cached !== null && "input" in cached) {
         timing("frontend-cache-hit");
-        return cached.input;
+        return { ok: true, input: cached.input, publish: null };
       }
     } catch {
       key = null;
@@ -863,10 +920,13 @@ export function prepareNativeLibrary(
   timing("link-features");
   const probes = tracker.snapshot();
   const unpublished = cache === null || key === null ? null : unpublishable(probes, exclusions);
-  if (cache !== null && key !== null && unpublished === null)
-    publishFrontendCache(cache, key, probes, input);
+  const cacheKey = key;
+  const publish =
+    cache !== null && cacheKey !== null && unpublished === null
+      ? () => publishFrontendCache(cache, cacheKey, probes, input)
+      : null;
   timing("frontend-cache-publish", unpublished === null ? undefined : { skipped: unpublished });
-  return input;
+  return { ok: true, input, publish };
 }
 
 /** Worker processes that emit function bodies at a time: up to eight, one

@@ -564,7 +564,8 @@ test("immediate optional reads borrow preserved parameter edges on both pointer 
   for (const bits of [32, 64] as const) {
     const ir = workBody(module, bits);
     expect(ir).toContain("alloca %ScrUnion");
-    expect(ir).toContain("@sc_bf_consume");
+    // `consume` returns its parameter, so it takes the owned entry.
+    expect(ir).toMatch(/@sc_(?:b)?f_consume/);
     expect(ir).toContain("local.array.dense");
     expect(ir).not.toContain("@sc_bf_read");
     expect(ir).not.toContain("@scr_union_new_ref");
@@ -610,7 +611,8 @@ test("mutation inside the consuming helper also snapshots an immediate payload",
   expect(immediateFacts(module).get(read)?.borrow).not.toBe(true);
   expect(validateModule(module)).toEqual([]);
   const ir = workBody(module);
-  expect(ir).toContain("@sc_bf_consume");
+  // `consume` returns its parameter, so it takes the owned entry.
+  expect(ir).toMatch(/@sc_(?:b)?f_consume/);
   expect(ir).toContain("@sc_rretain_");
   expect(ir).toContain("@sc_rrelease_");
 });
@@ -625,7 +627,8 @@ test("escaping consumers keep a heap union across a borrowed call", () => {
   expect(immediateFacts(module).size).toBe(0);
   const ir = workBody(module);
   expect(ir).toContain("@sc_bf_read");
-  expect(ir).toContain("@sc_bf_consume");
+  // `consume` returns its parameter, so it takes the owned entry.
+  expect(ir).toMatch(/@sc_(?:b)?f_consume/);
   expect(ir).not.toContain("alloca %ScrUnion");
 });
 
@@ -1115,7 +1118,7 @@ test("a nullable element read through a retag is one guard and a direct map", ()
 test("the lifted union retag itself keeps the pointer and maps the null arm", () => {
   const mod = retagFixture();
   const ir = emitLlvmModule(mod);
-  const retag = /^define internal ptr @sc_bf__x25_union_retag\([^]*?^}/m.exec(ir)!;
+  const retag = /^define internal ptr @sc_[bf]__x25_union_retag\([^]*?^}/m.exec(ir)!;
   expect(retag[0]).toContain("@sc_nullable_null");
   expect(retag[0]).not.toContain("sc_bad_tag");
   expect(retag[0]).not.toContain("switch");

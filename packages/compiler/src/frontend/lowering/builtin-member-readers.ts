@@ -980,6 +980,16 @@ function runsBeforeWrites(site: ts.Node, writes: readonly BuiltinMemberWrite[]):
   return true;
 }
 
+/** Whether the site runs before every one of the writes (runsBeforeWrites),
+ * for a caller that holds write nodes rather than recorded writes: a write
+ * under a computed key names no member, so only its position matters. */
+export function siteRunsBeforeWriteNodes(site: ts.Node, nodes: readonly ts.Node[]): boolean {
+  return runsBeforeWrites(
+    site,
+    nodes.map((node) => ({ owner: "", member: "", action: "replace" as const, node, at: node })),
+  );
+}
+
 /** Refuses each recorded write to a built-in member that the program also
  * reads natively (SC1092), at the write, naming the first such read. A
  * program that recorded no write pays one size test. */

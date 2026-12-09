@@ -674,6 +674,12 @@ export function emitArrIntrinsic(
   into?: { box: string; tag: string; payload: string },
 ): LlValue {
   const B = host.B;
+  // A split whose array is never built has no header to read: its length is
+  // the number of pieces the source holds.
+  if (e.method === "length" && e.receiver.kind === "varRef") {
+    const streamed = host.splitStreamLength(e.receiver.localId);
+    if (streamed !== null) return { name: streamed, type: e.type };
+  }
   // The length of an inline array field, read from the instance.
   if (e.method === "length" && e.receiver.kind === "fieldGet") {
     const tail = inlineFieldTail(host, e.receiver.className, e.receiver.field);
@@ -1022,9 +1028,11 @@ export function emitArrIntrinsic(
         const helper = host.walkers.unionJoinHelper(elem.unionId);
         const t = B.tmp();
         B.line(`${t} = call ptr @${helper}(ptr ${r.name}, ptr ${sep.name})`);
-        const joined = host.own({ name: t, type: e.type });
+        // A join past Node's maximum string length throws its catchable
+        // RangeError and answers the empty sentinel: poll it here so the
+        // caller's catch runs (as repeat, pad and normalize do).
         host.emitPendingCheck();
-        return joined;
+        return host.own({ name: t, type: e.type });
       }
       if (elem.kind === "date") {
         host.declare(`declare ptr @scr_date_arr_join(ptr, ptr)`);
@@ -1041,9 +1049,11 @@ export function emitArrIntrinsic(
       host.declare(`declare ptr @${entry}(ptr, ptr)`);
       const t = B.tmp();
       B.line(`${t} = call ptr @${entry}(ptr ${r.name}, ptr ${sep.name})`);
-      const joined = host.own({ name: t, type: e.type });
+      // A join past Node's maximum string length throws its catchable
+      // RangeError and answers the empty sentinel: poll it here so compiled
+      // code enters the catch handler (repeat, pad and normalize do).
       host.emitPendingCheck();
-      return joined;
+      return host.own({ name: t, type: e.type });
     }
     case "slice": {
       // Receiver borrowed; the result a fresh +1 shallow copy (ref

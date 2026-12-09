@@ -81,12 +81,20 @@ ScrStr *scr_arr_join_str(ScrArr *a, ScrStr *sep) {
    * piece, fusing as it goes, so it decides on the fused width. */
   if (n > 1 && sep_len > limit / (n - 1)) return scr_arr_join(a, sep);
   size_t total = n > 1 ? (n - 1) * sep_len : 0;
+  /* Node's maximum is UTF-16 units too, so an astral result whose bytes fit
+   * can still pass it; the generic join reports that RangeError. */
+  size_t sep_units = scr_str_units_count(sep);
+  if (n > 1 && sep_units > SCR_STR_MAX_UNITS / (n - 1)) return scr_arr_join(a, sep);
+  size_t units = n > 1 ? (n - 1) * sep_units : 0;
   size_t facts = n > 1 ? scr_join_cap_word(sep) : SCR_STR_ASCII_BIT;
   for (size_t i = 0; i < n; i++) {
     const ScrStr *s = scr_join_slot(slots[i]);
     if (__builtin_expect(s != NULL, 1)) {
       if (s->len > limit - total) return scr_arr_join(a, sep);
+      size_t piece_units = scr_str_units_count(s);
+      if (piece_units > SCR_STR_MAX_UNITS - units) return scr_arr_join(a, sep);
       total += s->len;
+      units += piece_units;
       facts &= scr_join_cap_word(s);
     }
   }

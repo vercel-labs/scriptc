@@ -31,14 +31,15 @@ header transfer-encoding: threw InvalidArgumentError UND_ERR_INVALID_ARG: invali
 header keep-alive: threw InvalidArgumentError UND_ERR_INVALID_ARG: invalid keep-alive header | proxy saw nothing
 header upgrade: threw InvalidArgumentError UND_ERR_INVALID_ARG: invalid upgrade header | proxy saw nothing
 header expect: threw NotSupportedError UND_ERR_NOT_SUPPORTED: expect header not supported | proxy saw nothing
-requestTls timeout: threw NotSupportedError UND_ERR_NOT_SUPPORTED: scriptc's undici ProxyAgent does not apply 'timeout' of requestTls yet (applied: servername, rejectUnauthorized, ca) | proxy saw nothing
-requestTls keepAlive: threw NotSupportedError UND_ERR_NOT_SUPPORTED: scriptc's undici ProxyAgent does not apply 'keepAlive' of requestTls yet (applied: servername, rejectUnauthorized, ca) | proxy saw nothing
+requestTls timeout: 200 origin GET /p | proxy saw CONNECT 127.0.0.1:PORT HTTP/1.1 / host: 127.0.0.1:PORT / connection: close
+requestTls keepAlive: 200 origin GET /p | proxy saw CONNECT 127.0.0.1:PORT HTTP/1.1 / host: 127.0.0.1:PORT / connection: close
 requestTls servername, plain origin: 200 origin GET /p | proxy saw CONNECT 127.0.0.1:PORT HTTP/1.1 / host: 127.0.0.1:PORT / connection: close
+requestTls ciphers: 200 origin GET /p | proxy saw CONNECT 127.0.0.1:PORT HTTP/1.1 / host: 127.0.0.1:PORT / connection: close
 proxyTls timeout: 200 origin GET /p | proxy saw CONNECT 127.0.0.1:PORT HTTP/1.1 / host: 127.0.0.1:PORT / connection: close
-proxyTls keepAlive: threw NotSupportedError UND_ERR_NOT_SUPPORTED: scriptc's undici ProxyAgent does not apply 'keepAlive' of proxyTls yet (applied: servername, rejectUnauthorized, ca, timeout, maxCachedSessions, socketPath, lookup) | proxy saw nothing
-proxyTls noDelay: threw NotSupportedError UND_ERR_NOT_SUPPORTED: scriptc's undici ProxyAgent does not apply 'noDelay' of proxyTls yet (applied: servername, rejectUnauthorized, ca, timeout, maxCachedSessions, socketPath, lookup) | proxy saw nothing
-proxyTls port: threw NotSupportedError UND_ERR_NOT_SUPPORTED: scriptc's undici ProxyAgent does not apply 'port' of proxyTls yet (applied: servername, rejectUnauthorized, ca, timeout, maxCachedSessions, socketPath, lookup) | proxy saw nothing
-proxyTls autoSelectFamily: threw NotSupportedError UND_ERR_NOT_SUPPORTED: scriptc's undici ProxyAgent does not apply 'autoSelectFamily' of proxyTls yet (applied: servername, rejectUnauthorized, ca, timeout, maxCachedSessions, socketPath, lookup) | proxy saw nothing
+proxyTls keepAlive: threw NotSupportedError UND_ERR_NOT_SUPPORTED: scriptc's undici ProxyAgent does not apply 'keepAlive' of proxyTls yet (applied: servername, rejectUnauthorized, ca, checkServerIdentity, timeout, maxCachedSessions, socketPath, lookup and the tls.connect client options) | proxy saw nothing
+proxyTls noDelay: threw NotSupportedError UND_ERR_NOT_SUPPORTED: scriptc's undici ProxyAgent does not apply 'noDelay' of proxyTls yet (applied: servername, rejectUnauthorized, ca, checkServerIdentity, timeout, maxCachedSessions, socketPath, lookup and the tls.connect client options) | proxy saw nothing
+proxyTls port: threw NotSupportedError UND_ERR_NOT_SUPPORTED: scriptc's undici ProxyAgent does not apply 'port' of proxyTls yet (applied: servername, rejectUnauthorized, ca, checkServerIdentity, timeout, maxCachedSessions, socketPath, lookup and the tls.connect client options) | proxy saw nothing
+proxyTls autoSelectFamily: threw NotSupportedError UND_ERR_NOT_SUPPORTED: scriptc's undici ProxyAgent does not apply 'autoSelectFamily' of proxyTls yet (applied: servername, rejectUnauthorized, ca, checkServerIdentity, timeout, maxCachedSessions, socketPath, lookup and the tls.connect client options) | proxy saw nothing
 proxyTls maxCachedSessions invalid: threw InvalidArgumentError UND_ERR_INVALID_ARG: maxCachedSessions must be a positive integer or zero | proxy saw nothing
 connect option: 200 origin GET /p | proxy saw CONNECT 127.0.0.1:PORT HTTP/1.1 / host: 127.0.0.1:PORT / connection: close
 pool options: 200 origin GET /p | proxy saw CONNECT 127.0.0.1:PORT HTTP/1.1 / host: 127.0.0.1:PORT / connection: close

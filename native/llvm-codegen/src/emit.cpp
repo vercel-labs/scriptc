@@ -158,14 +158,20 @@ struct EmitFailure {
   std::string Message;
 };
 
-// Library defaults leave SLP vectorization disabled. Enable both
-// vectorizers for speed builds, without permitting floating-point
-// reassociation or changing the size/debug optimization policies.
+// Library defaults leave SLP vectorization disabled. Enable both vectorizers
+// for optimized builds and, at -O3, state the loop tuning a speed build
+// expects explicitly, without permitting floating-point reassociation or
+// changing the size/debug optimization policies.
 PipelineTuningOptions tuningFor(OptimizationLevel Level) {
   PipelineTuningOptions Tuning;
   if (Level == OptimizationLevel::O2 || Level == OptimizationLevel::O3) {
     Tuning.LoopVectorization = true;
     Tuning.SLPVectorization = true;
+  }
+  if (Level == OptimizationLevel::O3) {
+    Tuning.LoopInterleaving = true;
+    Tuning.LoopUnrolling = true;
+    Tuning.CallGraphProfile = true;
   }
   return Tuning;
 }
@@ -265,16 +271,17 @@ void limitProfileImports() {
 // into every partition that calls it, and each partition then optimizes and
 // compiles its imported copies again. On tsc-ts (64 partitions) a limit of 40
 // takes about 7% off the helper's time, and the program runs as fast; 30 and
-// below made it run 1-8% slower. The limit is a process-wide option; the
-// helper sets it once.
-void limitImports() {
-  static const bool Limited = [] {
-    if (cl::Option *Option =
-            cl::getRegisteredOptions().lookup("import-instr-limit"))
-      Option->addOccurrence(0, "import-instr-limit", ImportInstructionLimit);
-    return true;
-  }();
-  (void)Limited;
+// below made it run 1-8% slower. A speed build pays that build time back for
+// the cross-partition inlining instead, so it keeps the default. The limit is
+// a process-wide option and a resident server answers many emits in one
+// process, so every emit resets it to its default before choosing.
+void setImportInstructionLimit(OptimizationLevel Level) {
+  cl::Option *Option =
+      cl::getRegisteredOptions().lookup("import-instr-limit");
+  if (Option == nullptr) return;
+  Option->reset();
+  if (Level == OptimizationLevel::O3) return;
+  Option->addOccurrence(0, "import-instr-limit", ImportInstructionLimit);
 }
 
 // The SLP vectorizer's cost model can estimate a break-even gain for packing
@@ -1473,7 +1480,7 @@ compileOptimizedPartitions(const EmitOptions &Options,
     }
     return true;
   };
-  limitImports();
+  setImportInstructionLimit(Level);
   if (!Options.ProfileUse.empty())
     limitProfileImports();
   lto::LTO Link(std::move(Config),

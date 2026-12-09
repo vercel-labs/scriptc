@@ -15,6 +15,7 @@ import { dirname, join } from "node:path";
 import { afterEach, expect, test } from "vitest";
 import {
   emitNativeArtifact,
+  nativeProgramOptimizationLevel,
   writeLlvmSource,
   NativeCodegenError,
   validateNativeCodegenVersion,
@@ -155,6 +156,27 @@ test("a dispatch level reaches a helper that advertises it and keys the cache", 
   const calls = (await readFile(pkg.log, "utf8")).trim().split("\n");
   expect(calls).toHaveLength(2);
   expect(calls[1]).not.toContain("--dispatch-opt");
+});
+
+test("a speed build compiles program objects at -O3 and release keeps -O2", async () => {
+  expect(nativeProgramOptimizationLevel(undefined)).toBe("2");
+  expect(nativeProgramOptimizationLevel("release")).toBe("2");
+  expect(nativeProgramOptimizationLevel("dev")).toBe("0");
+  expect(nativeProgramOptimizationLevel("speed")).toBe("3");
+
+  const pkg = await fakePackage();
+  await emitNativeArtifact({
+    ...request(pkg.root, pkg.packageJson),
+    optimization: nativeProgramOptimizationLevel("release"),
+  });
+  await emitNativeArtifact({
+    ...request(pkg.root, pkg.packageJson, join(pkg.root, "speed.o")),
+    optimization: nativeProgramOptimizationLevel("speed"),
+  });
+  const calls = (await readFile(pkg.log, "utf8")).trim().split("\n");
+  expect(calls).toHaveLength(2);
+  expect(calls[0]).toContain("--opt-level 2");
+  expect(calls[1]).toContain("--opt-level 3");
 });
 
 test("caps codegen lanes by the memory available", () => {

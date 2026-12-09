@@ -227,8 +227,10 @@ int runtimeUnit(int Argc, char **Argv) {
   if (!supportsTarget(Options->Target))
     return fail("unsupported_target", Twine("unsupported target '") +
                                           Options->Target + "'");
+  StringRef CodeGenLevel =
+      Options->OptLevel.empty() ? StringRef("2") : StringRef(Options->OptLevel);
   std::unique_ptr<TargetMachine> Machine = createTargetMachine(
-      UnitTriple.str(), "2", Error, /*RequireAllowed=*/false);
+      UnitTriple.str(), CodeGenLevel, Error, /*RequireAllowed=*/false);
   if (!Machine)
     return fail("target_machine_failed", Error);
   if (M->getDataLayout() != Machine->createDataLayout())

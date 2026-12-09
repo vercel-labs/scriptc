@@ -1,5 +1,6 @@
 /** Native tool invocation without a JavaScript host or shell command construction. */
 import type { NativeOptimization } from "./optimization.js";
+import { nativeProgramOptimizationLevel } from "./native-codegen.js";
 import { execFile, execFileSync } from "node:child_process";
 import { readFileSync, statSync } from "node:fs";
 import { ensureExecutable } from "../executable-mode.js";
@@ -158,7 +159,7 @@ export function emitNativeObject(options: {
     "--target",
     options.target.llvmTriple,
     "--opt-level",
-    options.optimization === "dev" ? "0" : "2",
+    nativeProgramOptimizationLevel(options.optimization),
     "--relocation-model",
     options.target.relocationModel,
     "--diagnostic-format",

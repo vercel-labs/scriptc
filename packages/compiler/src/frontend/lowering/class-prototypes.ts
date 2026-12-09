@@ -193,7 +193,13 @@ export function classPrototypeData(
                 kind: "assign",
                 localId: globalId,
                 value: base
-                  ? { kind: "libCall", fn: "dyn.objCreate", args: [selected ?? base], type: DYN, loc }
+                  ? {
+                      kind: "libCall",
+                      fn: "dyn.objCreate",
+                      args: [selected ?? base],
+                      type: DYN,
+                      loc,
+                    }
                   : { kind: "dynObjLit", fields: [], type: DYN, loc },
                 loc,
               },

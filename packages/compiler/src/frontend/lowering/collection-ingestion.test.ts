@@ -358,3 +358,91 @@ console.log(m.values().next().value);
   expect(ir).toContain('"mapIntrinsic"');
   expect(ir).not.toContain('"dynKeyGet"');
 });
+
+test("an own member defined under a constant key is granted by the key's value", async () => {
+  // The key's type names the member the definition installs; the variable's
+  // spelling names nothing.
+  const ir = await compileIrText(
+    `const m = new Map([["a", 1]]);
+const key = "values";
+Object.defineProperty(m, key, { value: function () { return { next: function () { return { value: "own", done: true }; } }; }, configurable: true });
+console.log(m.values().next().value);
+`,
+    "js",
+  );
+  expect(ir).toContain('"value":"Map:values"');
+  expect(ir).not.toContain('"mapIntrinsic"');
+  expect(ir).toContain('"dynKeyGet"');
+  expect(ir).toContain('"dynInvoke"');
+});
+
+test("a key variable spelled like a member grants only the member its value names", async () => {
+  const ir = await compileIrText(
+    `const m = new Map([["a", 1]]);
+const values = "label";
+Object.defineProperty(m, values, { value: 5, configurable: true });
+console.log(m.values().next().value);
+`,
+    "js",
+  );
+  expect(ir).not.toContain('"fn":"handle.propsGrant"');
+  expect(ir).toContain('"mapIntrinsic"');
+});
+
+test("a definition under a key of unknown value opens every member of the class", async () => {
+  const ir = await compileIrText(
+    `const m = new Map([["a", 1]]);
+let key = "val";
+key += "ues";
+Object.defineProperty(m, key, { value: function () { return { next: function () { return { value: "own", done: true }; } }; }, configurable: true });
+console.log(m.values().next().value);
+`,
+    "js",
+  );
+  expect(ir).toContain('"value":"Map:*"');
+  expect(ir).not.toContain('"mapIntrinsic"');
+  expect(ir).toContain('"dynKeyGet"');
+});
+
+test("a computed defineProperties name is granted by its value", async () => {
+  const ir = await compileIrText(
+    `const m = new Map([["a", 1]]);
+const key = "values";
+Object.defineProperties(m, { [key]: { value: function () { return { next: function () { return { value: "own", done: true }; } }; }, configurable: true } });
+console.log(m.values().next().value);
+`,
+    "js",
+  );
+  expect(ir).toContain('"value":"Map:values"');
+  expect(ir).not.toContain('"mapIntrinsic"');
+});
+
+test("a grant on a Map applies to a ReadonlyMap view of it", async () => {
+  const ir = await compileIrText(
+    `const m = new Map([["a", 1]]);
+${ownIterable("m", "values")}
+/** @type {ReadonlyMap<string, number>} */
+const view = m;
+for (const v of view.values()) console.log(v);
+`,
+    "js",
+  );
+  expect(ir).not.toContain('"mapIntrinsic"');
+  expect(ir).toContain('"dynKeyGet"');
+  expect(ir).toContain('"dynInvoke"');
+});
+
+test("a grant on a Set applies to a ReadonlySet view of it", async () => {
+  const ir = await compileIrText(
+    `const s = new Set([1]);
+${ownIterable("s", "values")}
+/** @type {ReadonlySet<number>} */
+const view = s;
+for (const v of view.values()) console.log(v);
+`,
+    "js",
+  );
+  expect(ir).not.toContain('"setIntrinsic"');
+  expect(ir).toContain('"dynKeyGet"');
+  expect(ir).toContain('"dynInvoke"');
+});

@@ -1,6 +1,6 @@
 import { keyedHelperName } from "./stable-names.js";
 import { forwardedTupleType, pureForwardedValues } from "./typed-arguments.js";
-import { dynUndefinedExpr, varRef } from "../../ir/build.js";
+import { dynUndefinedExpr, nodeThrowExpr, varRef } from "../../ir/build.js";
 import { InternalCompilerError } from "../../errors.js";
 import * as ts from "../ts7/adapter.js";
 import { withoutParenthesesTypeWrappers } from "../outer-expressions.js";
@@ -16,6 +16,8 @@ import {
   type SrcLoc,
   UNDEFINED_T,
   VOID,
+  BOOL,
+  NULL_T,
   arrayOf,
   canBoxFuncIntoDyn,
   canConvertToDyn,
@@ -448,17 +450,85 @@ export function completeArgs(
         if (absent && effect) return defaultAfterUndefined(effect, absent);
       }
       if (shape.type.kind === "f64") {
-        // A number parameter is a ToNumber sink in Node: a value the checker
-        // types number but whose runtime value may still be undefined — a
-        // non-null asserted dictionary read widened into an undefined-bearing
-        // union — computes NaN, as `undefined + n` does, instead of trapping
-        // at the parameter slot. 0.5.1 and pre-#4946 builds behaved this way.
-        // The argument lowers EXACTLY ONCE: the ToNumber treatment is decided
-        // from the lowered value's type, never by re-lowering through
-        // lowerExprExpecting (a second pass would duplicate side effects and
-        // hidden locals, doubling the work of nested numeric calls level by
-        // level).
+        // A number parameter is a ToNumber sink in the native ABI, but NOT
+        // in Node: a call passes its argument through unchanged, so a
+        // non-null asserted value that still holds undefined at run time
+        // reaches the callee as undefined, and the callee's own checks see
+        // it. The native slot cannot hold undefined, and ToNumber would turn
+        // a missing value into NaN — a number a validating callee accepts.
+        // The asserted value therefore keeps v0.5.2's refusal at the slot:
+        // the unit arm throws when it is read instead of being converted.
+        // The argument lowers EXACTLY ONCE (never by re-lowering through
+        // lowerExprExpecting, which would duplicate side effects and hidden
+        // locals).
         const value = lowerer.lowerExprBeforeSlotCoercion(arg, shape.type);
+        let assertedRead: ts.ElementAccessExpression | null = null;
+        {
+          let node: ts.Expression = arg;
+          while (ts.isParenthesizedExpression(node)) node = node.expression;
+          if (ts.isNonNullExpression(node)) {
+            let read: ts.Expression = node.expression;
+            while (ts.isParenthesizedExpression(read)) read = read.expression;
+            if (ts.isElementAccessExpression(read) && !read.questionDotToken) assertedRead = read;
+          }
+        }
+        if (assertedRead !== null && value.type.kind === "union") {
+          // A read whose every consumer treats undefined like NaN lowers to
+          // the numeric read already (the NaN-coded analysis proved the
+          // callee cannot tell the two apart), so the slot's conversion is
+          // Node-exact and nothing is refused.
+          if (lowerer.nanCodedReads?.isNumericRead(assertedRead) === true) {
+            const converted = lowerScalarUnionNumber(lowerer, value, arg, loc);
+            return converted ?? lowerer.coerceExistingInto(arg, value, shape.type);
+          }
+          const unionId = value.type.unionId;
+          const units = [
+            [lowerer.armTag(unionId, UNDEFINED_T), "undefined"] as const,
+            [lowerer.armTag(unionId, NULL_T), "null"] as const,
+          ].filter(([tag]) => tag >= 0);
+          if (units.length > 0) {
+            const held = lowerer.declareHiddenLocal("%callArgAsserted", value.type);
+            const present = (): IrExpr => varRef(held.id, value.type, loc);
+            // The present value converts exactly as the slot did before;
+            // only a unit arm differs, and it throws instead of becoming
+            // NaN (or 0 for null).
+            let result: IrExpr =
+              lowerScalarUnionNumber(lowerer, present(), arg, loc) ??
+              lowerer.coerceExistingInto(arg, present(), shape.type);
+            for (let i = units.length - 1; i >= 0; i--) {
+              const [tag, unit] = units[i]!;
+              result = {
+                kind: "ternary",
+                cond: {
+                  kind: "unionIsTag",
+                  unionId,
+                  tag,
+                  value: present(),
+                  negated: false,
+                  type: BOOL,
+                  loc,
+                },
+                then: nodeThrowExpr(
+                  1,
+                  "",
+                  `a non-null asserted value passed to a number parameter was ${unit} (Node passes ${unit} through; a native number cannot hold it)`,
+                  F64,
+                  loc,
+                ),
+                else_: result,
+                type: F64,
+                loc,
+              };
+            }
+            return {
+              kind: "seqExpr",
+              stmts: [{ kind: "varDecl", localId: held.id, init: value, loc }],
+              result,
+              type: F64,
+              loc,
+            };
+          }
+        }
         const converted = lowerScalarUnionNumber(lowerer, value, arg, loc);
         return converted ?? lowerer.coerceExistingInto(arg, value, shape.type);
       }

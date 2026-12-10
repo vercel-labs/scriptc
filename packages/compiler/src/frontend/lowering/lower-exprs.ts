@@ -2226,6 +2226,347 @@ function assertedDictionaryReadType(lowerer: Lowerer, node: ts.Expression): IrTy
   return lowerer.dynIndexSignatureValueRead(read);
 }
 
+/** The callee of the call `expr` is an argument of, when it resolves to a
+ * function or method the program declares (not a standard-library
+ * signature). Such a call passes its argument through unchanged in Node, and
+ * its parameter — even one declared `number` — can inspect the value
+ * (Number.isNaN(n), String(n), typeof), so the read must not be converted
+ * to NaN on the way in. Null for every other use. */
+function programCalleeOf(lowerer: Lowerer, expr: ts.NonNullExpression): ts.Node | null {
+  let outer: ts.Expression = expr;
+  while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
+  const parent = outer.parent;
+  if (!ts.isCallExpression(parent) || !parent.arguments.nodes.includes(outer)) return null;
+  return callableDeclOf(lowerer, parent.expression, 0);
+}
+
+/** The declaration a callee expression really calls: a function or method
+ * the program declares, or null for a standard-library one. A local alias
+ * (`const abs = Math.abs`, `const parse = parseInt`, `const { abs } = Math`)
+ * resolves to the builtin it copies, so it is not mistaken for a program
+ * function whose parameter could observe an undefined differently. */
+function callableDeclOf(lowerer: Lowerer, callee: ts.Expression, depth: number): ts.Node | null {
+  let node: ts.Expression = callee;
+  while (
+    ts.isParenthesizedExpression(node) ||
+    ts.isNonNullExpression(node) ||
+    ts.isAsExpression(node) ||
+    ts.isTypeAssertion(node) ||
+    ts.isSatisfiesExpression(node)
+  )
+    node = node.expression;
+  let decl: ts.Node | undefined;
+  if (ts.isPropertyAccessExpression(node)) {
+    // `Math.abs(...)` itself, or any member of a standard-library namespace.
+    if (stdlibGlobalNameOf(lowerer, node.expression) !== null) return null;
+    const symbol = lowerer.checker.getSymbolAtLocation(node.name);
+    decl = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
+  } else if (ts.isIdentifier(node)) {
+    if (lowerer.isStdlibGlobal(node, node.text)) return null;
+    const symbol = lowerer.checker.getSymbolAtLocation(node);
+    decl = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
+  } else if (ts.isElementAccessExpression(node)) {
+    // `ops["read"]` names the same property as `ops.read`: a literal key
+    // resolves the property through the receiver's type. A non-literal key
+    // names no provable declaration.
+    if (stdlibGlobalNameOf(lowerer, node.expression) !== null) return null;
+    const key = node.argumentExpression;
+    if (
+      !ts.isStringLiteral(key) &&
+      !ts.isNoSubstitutionTemplateLiteral(key) &&
+      !ts.isNumericLiteral(key)
+    )
+      return null;
+    const property = lowerer.checker.getPropertyOfType(
+      lowerer.checker.getTypeAtLocation(node.expression),
+      key.text,
+    );
+    decl = property?.valueDeclaration ?? property?.declarations?.[0];
+  } else return null;
+  if (decl === undefined || ts.getSourceFileOfNode(decl).isDeclarationFile) return null;
+  if (depth < 4 && ts.isVariableDeclaration(decl) && decl.initializer !== undefined) {
+    // The binding must still hold the initializer at the call. A `let`/`var`
+    // a program reassigns (`let fn = Math.abs; fn = validator`) names
+    // whatever it holds then, so only a binding nothing ever writes keeps
+    // the initializer's classification; anything else is the program's own
+    // callee and its number slot keeps refusing a missing value.
+    const constBinding =
+      ts.isVariableDeclarationList(decl.parent) && (decl.parent.flags & ts.NodeFlags.Const) !== 0;
+    if (!constBinding) {
+      const symbol = lowerer.checker.getSymbolAtLocation(decl.name);
+      if (symbol === undefined || !bindingNeverReassigned(lowerer.bindingScope(), symbol, decl))
+        return decl;
+    }
+    let init: ts.Expression = decl.initializer;
+    while (
+      ts.isParenthesizedExpression(init) ||
+      ts.isNonNullExpression(init) ||
+      ts.isAsExpression(init) ||
+      ts.isTypeAssertion(init) ||
+      ts.isSatisfiesExpression(init)
+    )
+      init = init.expression;
+    // A function literal the alias names is the program's own callee.
+    if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) return decl;
+    if (ts.isIdentifier(init) || ts.isPropertyAccessExpression(init))
+      return callableDeclOf(lowerer, init, depth + 1);
+    return decl;
+  }
+  // A numeric builtin stored in a const object literal's property
+  // (`const ops = { abs: Math.abs }; ops.abs(x!)`): the property still names
+  // the builtin while nothing writes it and the object never escapes.
+  if (depth < 4 && ts.isPropertyAssignment(decl)) {
+    const literal = decl.parent;
+    if (
+      ts.isObjectLiteralExpression(literal) &&
+      ts.isIdentifier(decl.name) &&
+      objectLiteralPropertyStable(lowerer, literal, decl.name.text)
+    ) {
+      let init: ts.Expression = decl.initializer;
+      while (
+        ts.isParenthesizedExpression(init) ||
+        ts.isNonNullExpression(init) ||
+        ts.isAsExpression(init) ||
+        ts.isTypeAssertion(init) ||
+        ts.isSatisfiesExpression(init)
+      )
+        init = init.expression;
+      if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) return decl;
+      if (ts.isIdentifier(init) || ts.isPropertyAccessExpression(init))
+        return callableDeclOf(lowerer, init, depth + 1);
+    }
+    return decl;
+  }
+  // `const { abs } = Math`: the binding copies a standard-library member.
+  // A destructured `let` that is written later does not.
+  if (depth < 4 && ts.isBindingElement(decl)) {
+    const binding = decl.parent;
+    const variable = binding?.parent;
+    if (
+      variable !== undefined &&
+      ts.isVariableDeclaration(variable) &&
+      variable.initializer !== undefined &&
+      stdlibGlobalNameOf(lowerer, variable.initializer) !== null
+    ) {
+      const constBinding =
+        ts.isVariableDeclarationList(variable.parent) &&
+        (variable.parent.flags & ts.NodeFlags.Const) !== 0;
+      if (constBinding) return null;
+      const bindingName = decl.name;
+      if (bindingName === undefined) return decl;
+      const symbol = lowerer.checker.getSymbolAtLocation(bindingName);
+      if (symbol !== undefined && bindingNeverReassigned(lowerer.bindingScope(), symbol, decl))
+        return null;
+      return decl;
+    }
+  }
+  return decl;
+}
+
+/** Whether the object of a `const obj = { ... }` literal still holds
+ * `propertyName` unchanged at the call: the binding is const (or never
+ * written), the literal has no spread, the name is spelled once, and the
+ * object is never written or let out of the scan's sight — see
+ * objectBindingReadOnly. Conservative by construction: anything not proven
+ * here leaves the callee program-defined. */
+function objectLiteralPropertyStable(
+  lowerer: Lowerer,
+  literal: ts.ObjectLiteralExpression,
+  propertyName: string,
+): boolean {
+  const variable = literal.parent;
+  if (
+    variable === undefined ||
+    !ts.isVariableDeclaration(variable) ||
+    !ts.isIdentifier(variable.name)
+  )
+    return false;
+  const constBinding =
+    ts.isVariableDeclarationList(variable.parent) &&
+    (variable.parent.flags & ts.NodeFlags.Const) !== 0;
+  const objectSymbol = lowerer.checker.getSymbolAtLocation(variable.name);
+  if (objectSymbol === undefined) return false;
+  if (!constBinding && !bindingNeverReassigned(lowerer.bindingScope(), objectSymbol, variable))
+    return false;
+  if (literal.properties.nodes.some(ts.isSpreadAssignment)) return false;
+  const named = literal.properties.nodes.filter(
+    (prop) =>
+      (ts.isPropertyAssignment(prop) || ts.isShorthandPropertyAssignment(prop)) &&
+      ts.isIdentifier(prop.name) &&
+      prop.name.text === propertyName,
+  );
+  if (named.length !== 1 || !ts.isPropertyAssignment(named[0]!)) return false;
+  return objectBindingReadOnly(lowerer, variable, objectSymbol, literal);
+}
+
+/** Whether every use of the object binding provably only reads one of its
+ * properties, and nothing can write the object or let it escape. Structural,
+ * not a catalogue of write forms: a use counts only when it is a property or
+ * element access that is not a write target; every other use — an argument,
+ * a spread, a return, a stored reference, a destructuring target, delete,
+ * increment — leaves the object open. A method of the literal that mentions
+ * `this` can write any property through its receiver, which the binding's
+ * identifier uses cannot see, so it opens the object too. Cached per binding
+ * symbol: a file with many calls through one literal walks it once. */
+const objectReadOnlyScans = new WeakMap<ts.Symbol, boolean>();
+function objectBindingReadOnly(
+  lowerer: Lowerer,
+  variable: ts.VariableDeclaration,
+  objectSymbol: ts.Symbol,
+  literal: ts.ObjectLiteralExpression,
+): boolean {
+  const cached = objectReadOnlyScans.get(objectSymbol);
+  if (cached !== undefined) return cached;
+  const result = ((): boolean => {
+    if (!ts.isIdentifier(variable.name)) return false;
+    if (literalMembersUseThis(literal)) return false;
+    let readOnly = true;
+    const visit = (node: ts.Node): void => {
+      if (!readOnly) return;
+      if (
+        ts.isIdentifier(node) &&
+        node !== variable.name &&
+        node.text === variable.name.text &&
+        lowerer.checker.getSymbolAtLocation(node) === objectSymbol &&
+        !objectUseReadsProperty(node)
+      ) {
+        readOnly = false;
+        return;
+      }
+      ts.forEachChild(node, visit);
+    };
+    ts.forEachChild(ts.getSourceFileOfNode(variable), visit);
+    return readOnly;
+  })();
+  objectReadOnlyScans.set(objectSymbol, result);
+  return result;
+}
+
+/** Whether one use of the object binding is a property or element read that
+ * writes nothing. Every other use is unprovable: the object may be written
+ * through it or escape the scan's sight. */
+function objectUseReadsProperty(ident: ts.Identifier): boolean {
+  let outer: ts.Node = ident;
+  let parent = outer.parent;
+  while (parent !== undefined && ts.isParenthesizedExpression(parent)) {
+    outer = parent;
+    parent = outer.parent;
+  }
+  if (parent === undefined) return false;
+  if (
+    (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) &&
+    parent.expression === outer
+  )
+    return !isWrittenTarget(parent);
+  return false;
+}
+
+/** Whether a member of the literal that receives the object as `this` — a
+ * method, an accessor, or a function-valued property — mentions `this`. Such
+ * a member can write any property through its receiver, and the binding's
+ * identifier uses do not show it. An arrow does not bind `this`, so its
+ * mentions are the enclosing scope's. */
+function literalMembersUseThis(literal: ts.ObjectLiteralExpression): boolean {
+  for (const member of literal.properties.nodes) {
+    let holder: ts.Node | undefined;
+    if (
+      ts.isMethodDeclaration(member) ||
+      ts.isGetAccessorDeclaration(member) ||
+      ts.isSetAccessorDeclaration(member)
+    )
+      holder = member;
+    else if (ts.isPropertyAssignment(member) && ts.isFunctionExpression(member.initializer))
+      holder = member.initializer;
+    if (holder === undefined) continue;
+    let usesThis = false;
+    const visit = (node: ts.Node): void => {
+      if (usesThis) return;
+      if (node.kind === ts.SyntaxKind.ThisKeyword) {
+        usesThis = true;
+        return;
+      }
+      ts.forEachChild(node, visit);
+    };
+    ts.forEachChild(holder, visit);
+    if (usesThis) return true;
+  }
+  return false;
+}
+
+/** Whether `node` is assigned to, deleted, incremented, or the target of a
+ * destructuring pattern or a for-of/for-in head. An object or array literal
+ * above it is a possible destructuring target (`({a: obj.x} = src)`,
+ * `[obj.x] = [v]`). */
+function isWrittenTarget(node: ts.Expression): boolean {
+  let outer: ts.Node = node;
+  let parent = outer.parent;
+  while (parent !== undefined && ts.isParenthesizedExpression(parent)) {
+    outer = parent;
+    parent = outer.parent;
+  }
+  if (parent === undefined) return false;
+  if (
+    ts.isBinaryExpression(parent) &&
+    parent.left === outer &&
+    parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+    parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+  )
+    return true;
+  if (ts.isDeleteExpression(parent)) return true;
+  if (
+    (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) &&
+    (parent.operator === ts.SyntaxKind.PlusPlusToken ||
+      parent.operator === ts.SyntaxKind.MinusMinusToken)
+  )
+    return true;
+  if ((ts.isForOfStatement(parent) || ts.isForInStatement(parent)) && parent.initializer === outer)
+    return true;
+  // A literal that holds this position is a write only when the literal is
+  // itself a destructuring target: `({ read: ops.read } = src)` and
+  // `[ops.read] = [fn]` write; `{ read: ops.read }` in a value position
+  // reads.
+  if (ts.isArrayLiteralExpression(parent)) return isPatternContainerTarget(parent);
+  if (
+    ts.isPropertyAssignment(parent) &&
+    parent.initializer === outer &&
+    ts.isObjectLiteralExpression(parent.parent)
+  )
+    return isPatternContainerTarget(parent.parent);
+  return false;
+}
+
+/** Whether a literal holding a destructuring position is the target of an
+ * assignment or a for-of/for-in head, possibly nested in another pattern
+ * (`[a, { b: [c] }] = src`). */
+function isPatternContainerTarget(container: ts.Expression): boolean {
+  let outer: ts.Node = container;
+  let parent = outer.parent;
+  while (parent !== undefined && ts.isParenthesizedExpression(parent)) {
+    outer = parent;
+    parent = outer.parent;
+  }
+  if (parent === undefined) return false;
+  if (
+    ts.isBinaryExpression(parent) &&
+    parent.left === outer &&
+    parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+    parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+  )
+    return true;
+  if ((ts.isForOfStatement(parent) || ts.isForInStatement(parent)) && parent.initializer === outer)
+    return true;
+  if (ts.isArrayLiteralExpression(parent)) return isPatternContainerTarget(parent);
+  if (ts.isSpreadElement(parent) && ts.isArrayLiteralExpression(parent.parent))
+    return isPatternContainerTarget(parent.parent);
+  if (
+    ts.isPropertyAssignment(parent) &&
+    parent.initializer === outer &&
+    ts.isObjectLiteralExpression(parent.parent)
+  )
+    return isPatternContainerTarget(parent.parent);
+  return false;
+}
+
 /** How the consumer of a non-null asserted checked-dynamic dictionary read
  * observes it: "raw" keeps the runtime value (a missing key is undefined, so
  * String(x) is "undefined" and JSON.stringify answers undefined), "number"
@@ -2267,6 +2608,9 @@ function assertedDictionaryReadUse(lowerer: Lowerer, expr: ts.NonNullExpression)
       lowerer.isStdlibGlobal(callee.expression, "Number")
     )
       return "raw";
+    // A parameter of a function the program declares receives the value
+    // itself: the callee's own checks see the missing key's undefined.
+    if (programCalleeOf(lowerer, expr) !== null) return "raw";
     // A parameter typed unknown or any receives the value itself: a typeof
     // test through such a call must observe the undefined, not a number.
     const contextual = lowerer.checker.getContextualType(outer);
@@ -2290,6 +2634,7 @@ function numericDictionaryReadConsumer(lowerer: Lowerer, expr: ts.NonNullExpress
   while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
   const parent = outer.parent;
   if (!ts.isCallExpression(parent) || !parent.arguments.nodes.includes(outer)) return false;
+  if (programCalleeOf(lowerer, expr) !== null) return false;
   const contextual = lowerer.checker.getContextualType(outer);
   if (contextual === undefined) return false;
   return lowerer.mapTypeOf(contextual)?.kind === "f64";

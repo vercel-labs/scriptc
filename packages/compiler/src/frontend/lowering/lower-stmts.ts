@@ -2792,7 +2792,15 @@ export function lowerStmt(lowerer: Lowerer, stmt: ts.Statement): IrStmt | IrStmt
     if (first && ts.getCombinedModifierFlags(first) & ts.ModifierFlags.Ambient) return null;
     return lowerer.lowerVarStatement(stmt);
   }
-  if (ts.isExpressionStatement(stmt)) return lowerer.lowerExprStatement(stmt.expression);
+  if (ts.isExpressionStatement(stmt)) {
+    // A package-installed prototype member lowered to a static class
+    // method (prototype-augmentation.ts): the class carries it now, so the
+    // runtime installation would only add the same function twice.
+    const call = withoutParentheses(stmt.expression);
+    if (ts.isCallExpression(call) && lowerer.installedPrototypeDefines.has(call))
+      return { kind: "block", body: [], loc: locOf(stmt) };
+    return lowerer.lowerExprStatement(stmt.expression);
+  }
   // `export default <expr>` (top-level only — preflight admitted it):
   // the assignment of the module's pre-registered `default` global.
   if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {

@@ -1090,7 +1090,6 @@ export class NativeCompiler {
           target.platform === "darwin" &&
           optimization === "dev" &&
           !options.strip &&
-          !bundled &&
           resolveCommandFile(toolchain.dsymutil) !== null
         ) {
           runNativeTool(toolchain.dsymutil, [stagedOutput, "-o", stagedOutput + ".dSYM"]);

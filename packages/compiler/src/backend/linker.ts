@@ -598,6 +598,27 @@ async function bundledPlanFor(
   });
 }
 
+/** Writes the .dSYM a development build keeps beside its executable. A host
+ * without dsymutil still links; only the debug symbols are absent. */
+async function installLinkedDarwinDebugSymbols(
+  plan: NativeLinkPlan,
+  linked: string,
+): Promise<void> {
+  try {
+    await createDarwinDebugSymbols(linked);
+    await installDarwinDebugSymbols(await readDarwinDebugSymbols(linked), plan.outputPath);
+  } catch (error) {
+    if (!isMissingExecutable(error)) {
+      const detail = subprocessFailureDetail(error);
+      throw new CcCompileError(
+        "dsymutil",
+        detail,
+        `dsymutil failed to collect the debug symbols for ${basename(plan.outputPath)}:\n${detail}`,
+      );
+    }
+  }
+}
+
 /** Runs a bundled link on the installed helper and publishes its output. */
 async function linkBundled(
   plan: NativeLinkPlan,
@@ -620,12 +641,13 @@ async function linkBundled(
   const output = await stat(privateOut);
   if (!output.isFile() || output.size === 0) throw new Error("linker produced no executable");
   if (plan.hugeText === true) rewriteHugeTextExecutable(privateOut);
+  if (plan.darwinDebugSymbols) await installLinkedDarwinDebugSymbols(plan, privateOut);
   await rename(privateOut, plan.outputPath).catch(async () => {
     await rm(plan.outputPath, { force: true });
     await rename(privateOut, plan.outputPath);
   });
   await installRuntimeDataFiles(plan.runtimePack, plan.outputPath);
-  if (plan.target.platform === "darwin")
+  if (plan.target.platform === "darwin" && !plan.darwinDebugSymbols)
     await rm(`${plan.outputPath}.dSYM`, { recursive: true, force: true });
 }
 
@@ -803,24 +825,7 @@ export async function linkNativeExecutable(
       const refusal = staticExecutableRefusal(plan.target, true, await readFile(linkMap, "utf8"));
       if (refusal !== null) throw new NativeCodegenError("SC3002", refusal);
     }
-    if (plan.darwinDebugSymbols) {
-      try {
-        await createDarwinDebugSymbols(privateOut);
-        await installDarwinDebugSymbols(await readDarwinDebugSymbols(privateOut), plan.outputPath);
-      } catch (error) {
-        // A host without dsymutil (the Command Line Tools are not installed)
-        // still links: the executable is complete, only its debug symbols are
-        // absent, so a development build goes on without them.
-        if (!isMissingExecutable(error)) {
-          const detail = subprocessFailureDetail(error);
-          throw new CcCompileError(
-            "dsymutil",
-            detail,
-            `dsymutil failed to collect the debug symbols for ${basename(plan.outputPath)}:\n${detail}`,
-          );
-        }
-      }
-    }
+    if (plan.darwinDebugSymbols) await installLinkedDarwinDebugSymbols(plan, privateOut);
     await rename(privateOut, plan.outputPath).catch(async () => {
       await rm(plan.outputPath, { force: true });
       await rename(privateOut, plan.outputPath);

@@ -25,11 +25,19 @@ import type {
 } from "../compile-types.js";
 import { LlvmUnsupportedError } from "../backend/llvm/emitter.js";
 import { executableLinkInputs, systemLibraryLinkerArgs } from "../backend/link-plan-core.js";
+import {
+  bundledLinkPlan,
+  bundledLinkRefusal,
+  bundledLinkerMode,
+  useBundledLinker,
+} from "../backend/bundled-link.js";
 import { formatNativeLinkInfo } from "../backend/native-link-info-core.js";
 import {
   emitNativeObject,
+  nativeHelperLinks,
   partitionNativeObject,
   requireNativeArtifact,
+  runNativeHelperLink,
   runNativeTool,
   runNativeToolAsync,
   verifyNativeHelper,
@@ -100,7 +108,7 @@ import {
   toolchainEnvironmentCachePolicy,
   toolchainEnvironmentFingerprint,
 } from "../backend/toolchain-environment.js";
-import { inputsWithoutLld, lldLinkerArgs } from "../backend/lld.js";
+import { inputsWithoutLld, lldLinkerArgs, resolveCommandFile } from "../backend/lld.js";
 import {
   hugeTextLinkerArgs,
   hugeTextProgram,
@@ -800,6 +808,57 @@ export class NativeCompiler {
           "executable",
           this.runtimePackStore(),
         ));
+      // Whether this build links with the helper's lld instead of a compiler
+      // driver. `auto` falls back only when the driver is not installed;
+      // `1` forces it and `0` turns it off. A link the sysroot cannot serve
+      // keeps the driver, unless the build forced bundled linking.
+      const bundledMode = bundledLinkerMode(process.env);
+      if (bundledMode === null)
+        throw new NativeCodegenError("SC3002", "SCRIPTC_BUNDLED_LINKER must be auto, 1 or 0");
+      const driverFound =
+        process.env["SCRIPTC_LINKER"] !== undefined ||
+        resolveCommandFile(toolchain.linker) !== null;
+      const wantBundled =
+        outputKind === "exe" &&
+        (bundledMode === "force" || (bundledMode === "auto" && !driverFound));
+      let bundled = false;
+      if (wantBundled) {
+        const selection = selectPack();
+        const sysroot = selection.selected.sysroot;
+        let refusal =
+          sysroot === undefined
+            ? `the ${target.name} runtime pack has no sysroot`
+            : bundledLinkRefusal({
+                target,
+                sysroot,
+                inputs: [],
+                output: stagedOutput,
+                optimization,
+                strip: options.strip ?? false,
+                staticLink: options.staticLink ?? false,
+                hugeText: false,
+                sanitize: options.sanitize ?? false,
+                profileGenerate: profile?.generate !== undefined,
+                systemLibraries: ffi?.systemLibraries ?? [],
+                frameworks: ffi?.frameworks ?? [],
+              });
+        if (
+          refusal === null &&
+          !nativeHelperLinks({
+            executable: toolchain.helperExecutable,
+            compilerVersion: toolchain.compilerVersion,
+            target,
+            helper: toolchain.helper,
+            packageRoot: toolchain.helperPackageRoot,
+            server: this.codegenServer,
+          })
+        )
+          refusal =
+            "the LLVM helper in this installation has no in-process linker; reinstall scriptc";
+        const decision = useBundledLinker({ env: process.env, driverFound, refusal });
+        if (decision.error !== null) throw new NativeCodegenError("SC3002", decision.error);
+        bundled = decision.bundled;
+      }
       const executableCache =
         outputKind === "exe"
           ? openNativeExecutableCache(
@@ -816,6 +875,7 @@ export class NativeCompiler {
                 flavor: optimization,
                 select: selectPack,
               },
+              bundled,
             )
           : null;
       // An unchanged rebuild keeps the executable the last build left.
@@ -952,25 +1012,59 @@ export class NativeCompiler {
           [...plan.inputs, stagedOutput, ...(mapArgs.length === 0 ? [] : [linkMap])],
           stage,
         );
-        const cacheable = executableCache?.trace(linkArgs, stage, job) ?? false;
-        timing("link-inputs");
-        // A successful dependency trace already produced this executable.
-        // Keep its verified output instead of asking the linker to repeat it.
-        if (!cacheable && (job?.run(linkArgs, true) ?? null) === null) {
-          const driver = options.sanitize ? sanitizerDriver(toolchain) : toolchain.linker;
-          try {
+        let cacheable = false;
+        if (bundled) {
+          const sysroot = runtime.sysroot;
+          if (sysroot === undefined)
+            throw new NativeCodegenError("SC3002", "the runtime pack has no sysroot");
+          const bundledPlan = bundledLinkPlan({
+            target,
+            sysroot,
+            inputs: plan.inputs,
+            output: stagedOutput,
+            optimization,
+            strip: options.strip ?? false,
+            staticLink: options.staticLink ?? false,
+            hugeText,
+            profileLayout: nativeProfileLayout(profile),
+            sanitize: options.sanitize ?? false,
+            profileGenerate: profile?.generate !== undefined,
+            systemLibraries: plan.systemLibraries,
+            frameworks: ffi?.frameworks ?? [],
+          });
+          cacheable = executableCache?.recordBundled() ?? false;
+          runNativeHelperLink(
+            {
+              executable: toolchain.helperExecutable,
+              compilerVersion: toolchain.compilerVersion,
+              target,
+              helper: toolchain.helper,
+              packageRoot: toolchain.helperPackageRoot,
+              server: this.codegenServer,
+            },
+            [bundledPlan.flavor, "--", ...bundledPlan.args],
+          );
+        } else {
+          cacheable = executableCache?.trace(linkArgs, stage, job) ?? false;
+          timing("link-inputs");
+          // A successful dependency trace already produced this executable.
+          // Keep its verified output instead of asking the linker to repeat it.
+          if (!cacheable && (job?.run(linkArgs, true) ?? null) === null) {
+            const driver = options.sanitize ? sanitizerDriver(toolchain) : toolchain.linker;
             try {
-              runNativeTool(driver, linkArgs);
+              try {
+                runNativeTool(driver, linkArgs);
+              } catch (error) {
+                // A failed link with lld runs again with the driver's default
+                // linker, whose error (if any) is the one reported.
+                if (lld.length === 0) throw error;
+                runNativeTool(driver, linkArgsWith(false));
+              }
             } catch (error) {
-              // A failed link with lld runs again with the driver's default
-              // linker, whose error (if any) is the one reported.
-              if (lld.length === 0) throw error;
-              runNativeTool(driver, linkArgsWith(false));
+              const note = staticLinkFailureNote(target, options.staticLink === true);
+              if (note === "") throw error;
+              throw new Error(`${error instanceof Error ? error.message : String(error)}${note}`);
             }
-          } catch (error) {
-            const note = staticLinkFailureNote(target, options.staticLink === true);
-            if (note === "") throw error;
-            throw new Error(`${error instanceof Error ? error.message : String(error)}${note}`);
           }
         }
         timing("native-link");

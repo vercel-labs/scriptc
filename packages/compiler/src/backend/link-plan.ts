@@ -33,6 +33,14 @@ export interface NativeLinkPlan {
   staticLink?: boolean;
   /** Program code large enough for text on huge pages (huge-text.ts). */
   hugeText?: boolean;
+  /** The posture the link's flags and runtime artifacts were selected for. */
+  optimization: NativeOptimization;
+  /** --strip: remove the symbol and debug payload at link time. */
+  strip?: boolean;
+  /** Laid out by a profile's context-sensitive counts. */
+  profileLayout?: boolean;
+  /** Instrumented for profile-guided optimization. */
+  profileGenerate?: boolean;
   /** The program's start-up functions by symbol, first-reach order: the linker
    * places their code first (function-layout.ts). */
   startupSymbols?: readonly string[];
@@ -103,6 +111,10 @@ export async function createNativeLinkPlan(options: {
     dependencyPaths: [...runtimePack.dependencyPaths, ...(options.ffi?.libraries ?? [])],
     programObjectDependencies: [...(options.programObjectDependencies ?? [])],
     runtimePack,
+    optimization: options.optimization,
+    ...(options.strip === true ? { strip: true } : {}),
+    ...(options.profileLayout === true ? { profileLayout: true } : {}),
+    ...(options.profileGenerate === true ? { profileGenerate: true } : {}),
     ...(options.staticLink === true ? { staticLink: true } : {}),
     ...(hugeText ? { hugeText: true } : {}),
     ...(options.startupSymbols === undefined || options.startupSymbols.length === 0

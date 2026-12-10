@@ -1774,6 +1774,30 @@ jobs:
         run: |
           node packages/cli/dist/main.js build tests/corpus/001-hello.ts -o "$RUNNER_TEMP/hello"
           test "$("$RUNNER_TEMP/hello")" = 'hello world'
+      - name: Bundled link without a toolchain (clean container)
+        # A container with Node only: no compiler, linker or C library
+        # headers. The helper's in-process lld links from the pack's sysroot.
+        run: |
+          cat > "$RUNNER_TEMP/raises.ts" <<'EOF'
+          try {
+            throw new Error("raised");
+          } catch (error) {
+            console.log((error as Error).message, Math.pow(2, 10));
+          }
+          EOF
+          docker run --rm --volume "$GITHUB_WORKSPACE:/work:ro" --volume "$RUNNER_TEMP:/out" \
+            --workdir /work node:24-bookworm-slim sh -ec '
+              SCRIPTC_BUNDLED_LINKER=1 SCRIPTC_NO_CACHE=1 SCRIPTC_LEGACY_C_PIPELINE=0 \
+                node packages/cli/dist/main.js build tests/corpus/001-hello.ts -o /out/hello
+              test "$(/out/hello)" = "hello world"
+              SCRIPTC_BUNDLED_LINKER=1 SCRIPTC_NO_CACHE=1 \
+                node packages/cli/dist/main.js build /out/raises.ts -o /out/raises
+              test "$(/out/raises)" = "raised 1024"
+            '
+      - name: Bundled and driver links share the ELF structure
+        env:
+          SCRIPTC_REQUIRE_BUNDLED_PARITY: "1"
+        run: pnpm test tests/harness/bundled-link-parity.test.ts
       - name: Linux release runtime reachability and debug payload
         run: pnpm test tests/harness/runtime-tree-shaking.test.ts
       - name: Debian 12 glibc 2.36 runtime-pack smoke

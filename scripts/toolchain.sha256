@@ -21,3 +21,6 @@ b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489  zig-aarch64-ma
 68659eb5f1e4eb1437a722f1dd889c5a322c9954607f5edcf337bc3684a75a7e  zig-x86_64-windows-0.16.0.zip
 # https://apt.llvm.org/llvm-snapshot.gpg.key, the key that signs the LLVM apt packages of the Sandbox image
 8b2a587ffd672c4687e7581dad4b2f6c1bb2ad6b480cd9771ba2ff48e0b8c75d  llvm-snapshot.gpg.key
+
+# https://github.com/rhysd/actionlint/releases/download/v1.7.12/
+8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint_1.7.12_linux_amd64.tar.gz

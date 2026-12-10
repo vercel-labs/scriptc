@@ -25,8 +25,8 @@ on:
     inputs:
       cache:
         description: Restore and save the libnode build cache. Publishing workflows must set false.
-        type: string
-        default: "true"
+        type: boolean
+        default: true
       ref:
         description: The commit to build. Empty builds the caller's commit.
         type: string
@@ -97,7 +97,7 @@ jobs:
         run: node packages/libnode-common/scripts/cache-key.mjs --platform ${{ matrix.platform }} >> "$GITHUB_OUTPUT"
 
       - name: Restore the libnode build
-        if: inputs.cache != 'false'
+        if: inputs.cache != false
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: .libnode-cache/${{ steps.key.outputs.path }}

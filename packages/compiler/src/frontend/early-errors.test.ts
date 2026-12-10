@@ -3,6 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
 import { checkPreflight, loadProgram } from "./program-node.js";
+import * as ts from "./ts7/adapter.js";
+import { AstNode } from "./ts7/ast-node.js";
 
 /** The preflight diagnostics of a CommonJS script (sloppy unless it says
  * "use strict"). */
@@ -29,6 +31,34 @@ function moduleDiagnostics(source: string, siblings: Record<string, string> = {}
   try {
     return checkPreflight(load).map((diagnostic) => diagnostic.code);
   } finally {
+    load.dispose();
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+/** How many times the preflight pass reads the source text of a string
+ * literal, counted at `getStart` — the walk over the trivia in front of the
+ * literal that reading it costs. The parse is done before the counter is
+ * installed, so only the pass is measured. */
+function stringLiteralReads(source: string): number {
+  const directory = mkdtempSync(join(tmpdir(), "scriptc-early-errors-"));
+  writeFileSync(join(directory, "main.cjs"), source);
+  const load = loadProgram(join(directory, "main.cjs"));
+  const original = AstNode.prototype.getStart;
+  let reads = 0;
+  AstNode.prototype.getStart = function (
+    this: AstNode,
+    sourceFile?: AstNode,
+    includeJsDocComment?: boolean,
+  ) {
+    if (this.kind === ts.SyntaxKind.StringLiteral) reads++;
+    return original.call(this, sourceFile, includeJsDocComment);
+  };
+  try {
+    checkPreflight(load);
+    return reads;
+  } finally {
+    AstNode.prototype.getStart = original;
     load.dispose();
     rmSync(directory, { recursive: true, force: true });
   }
@@ -259,6 +289,9 @@ test.for([
   ['"use strict";\n([eval] = [1]);', "SC0014"],
   ['"use strict";\nfor (arguments of [1]) break;', "SC0014"],
   ["'use strict';\neval = 1;", "SC0014"],
+  // A comment in front of the directive is trivia, not a statement: the
+  // prologue still opens the file.
+  ['/* a prologue */\n"use strict";\narguments = 1;', "SC0014"],
 ])("Node refuses (strict eval/arguments targets): %s", ([source, code]) => {
   expect(diagnostics(source!)).toContain(code);
 });
@@ -271,8 +304,22 @@ test.for([
   // SC0014 on top of it.
   '"\\u0075se strict";\neval = 1;',
   'function f() { "\\u0075se strict";\narguments = 1; }\nf();',
+  // The escape still leaves the code sloppy when a comment comes first.
+  '/* a prologue */\n"\\u0075se strict";\neval = 1;',
 ])("Node accepts (escaped directive prologue): %s", (source) => {
   expect(diagnostics(source)).not.toContain("SC0014");
+});
+
+/* Every assignment whose target needs the strictness of its scope asks that
+ * scope's prologue, and the prologue answers from the directive's text as
+ * written — read through getText(), which walks back over the comment in
+ * front of it. The answer is kept per statement list, so the reads must not
+ * grow with the number of assignments in the file. */
+test("a prologue's text is read once per statement list, not once per assignment", () => {
+  const directive = `/*${"a".repeat(10_000)}*/\n"use strict";\n`;
+  const reads = (assignments: number) =>
+    stringLiteralReads(directive + "arguments = 1;\n".repeat(assignments));
+  expect(reads(64)).toBe(reads(1));
 });
 
 test.for([

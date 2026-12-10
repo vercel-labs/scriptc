@@ -78,7 +78,11 @@ export function earlyErrorDiagnostics7(
   isModuleCode: (sf: ts.SourceFile) => boolean,
 ): ScrDiagnostic[] {
   const diags: ScrDiagnostic[] = [];
-  const isStrict: IsStrictCode = (sf, node) => isStrictCode(sf, node, isModuleCode);
+  // Prologue answers, per statement list, for this run only: a body's prologue
+  // is asked about once for every assignment in its scope whose target needs
+  // its strictness, and answering reads the directive's text as written.
+  const prologues = new WeakMap<readonly ts.Statement[], boolean>();
+  const isStrict: IsStrictCode = (sf, node) => isStrictCode(sf, node, isModuleCode, prologues);
   // PrivateBoundNames per class, for this run only.
   const privateNames = new Map<ts.ClassLikeDeclaration, Set<string>>();
   for (const sf of files) {
@@ -701,21 +705,41 @@ function isStrictCode(
   sf: ts.SourceFile,
   node: ts.Node,
   isModuleCode: (sf: ts.SourceFile) => boolean,
+  prologues: WeakMap<readonly ts.Statement[], boolean>,
 ): boolean {
   if (isModuleCode(sf)) return true;
   for (let n: ts.Node | undefined = node.parent; n !== undefined; n = n.parent) {
-    if (ts.isSourceFile(n)) return hasUseStrictPrologue(n.statements.nodes);
+    if (ts.isSourceFile(n)) return hasUseStrictPrologue(n.statements.nodes, prologues);
     if (ts.isClassDeclaration(n) || ts.isClassExpression(n)) return true;
     if (ts.isFunctionLike(n)) {
       const body = n.body;
-      if (body !== undefined && ts.isBlock(body) && hasUseStrictPrologue(body.statements.nodes))
+      if (
+        body !== undefined &&
+        ts.isBlock(body) &&
+        hasUseStrictPrologue(body.statements.nodes, prologues)
+      )
         return true;
     }
   }
   return false;
 }
 
-function hasUseStrictPrologue(statements: readonly ts.Statement[]): boolean {
+/** Whether a statement list opens with a "use strict" directive. `prologues`
+ * keeps the answer per list, so a list whose strictness many assignments ask
+ * about is read once: the directive's text as written comes from getText(),
+ * which walks back over the comments before it. */
+function hasUseStrictPrologue(
+  statements: readonly ts.Statement[],
+  prologues: WeakMap<readonly ts.Statement[], boolean>,
+): boolean {
+  const known = prologues.get(statements);
+  if (known !== undefined) return known;
+  const answer = opensWithUseStrict(statements);
+  prologues.set(statements, answer);
+  return answer;
+}
+
+function opensWithUseStrict(statements: readonly ts.Statement[]): boolean {
   for (const stmt of statements) {
     if (!ts.isExpressionStatement(stmt)) return false;
     const expr = stmt.expression;

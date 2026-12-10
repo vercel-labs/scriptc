@@ -3,11 +3,12 @@
  * run could ship whatever that cache held. scripts/check-publishing-caches.mjs
  * walks the publishing workflows, the composite actions and the reusable
  * workflows they use, and fails on an ungated cache. */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
-import { checkPublishingCaches } from "../../scripts/check-publishing-caches.mjs";
+import { parse } from "yaml";
+import { checkPublishingCaches, evaluate } from "../../scripts/check-publishing-caches.mjs";
 
 test("publishing workflows never reach a cache", () => {
   expect(checkPublishingCaches()).toEqual([]);
@@ -248,6 +249,97 @@ jobs:
   });
   try {
     expect(checkPublishingCaches(root, ["release.yml"])).not.toEqual([]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("libnode caches on push/PR/manual and skips only a publishing call", () => {
+  const workflow = parse(
+    readFileSync(new URL("../../.github/workflows/libnode-packs.yml", import.meta.url), "utf8"),
+  ) as { jobs: { build: { steps: { uses?: string; if?: string }[] } } };
+  const step = workflow.jobs.build.steps.find((entry) =>
+    String(entry.uses ?? "").startsWith("actions/cache"),
+  )!;
+  expect(evaluate(step.if, {}, "push")).toBe(true);
+  expect(evaluate(step.if, {}, "pull_request")).toBe(true);
+  expect(evaluate(step.if, {}, "workflow_dispatch")).toBe(true);
+  expect(evaluate(step.if, { cache: false }, "workflow_call")).toBe(false);
+});
+
+test("a reusable workflow reaching a cache only through a composite is followed", () => {
+  const root = fixture({
+    ".github/workflows/release.yml": `name: release
+on: workflow_dispatch
+jobs:
+  build:
+    uses: ./.github/workflows/reusable.yml
+`,
+    ".github/workflows/reusable.yml": `name: reusable
+on:
+  workflow_call:
+    inputs:
+      cache:
+        type: boolean
+        default: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ./.github/actions/inner
+        with:
+          cache: \${{ inputs.cache }}
+`,
+    ".github/actions/inner/action.yml": `name: Inner
+inputs:
+  cache:
+    default: "true"
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@v4
+      if: inputs.cache != 'false'
+      with:
+        path: cache
+        key: k
+`,
+  });
+  try {
+    expect(checkPublishingCaches(root, ["release.yml"])).not.toEqual([]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("an undeclared cache input cannot gate a step", () => {
+  const root = fixture({
+    ".github/workflows/release.yml": WORKFLOW,
+    ".github/actions/example/action.yml": `name: Example
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache/restore@v4
+      if: inputs.cache != 'false'
+      with:
+        path: cache
+        key: k
+`,
+  });
+  try {
+    expect(checkPublishingCaches(root, ["release.yml"])).not.toEqual([]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("malformed YAML in a reached file is a clean failure", () => {
+  const root = fixture({
+    ".github/workflows/release.yml": WORKFLOW,
+    ".github/actions/example/action.yml": "name: [unterminated\n",
+  });
+  try {
+    const failures = checkPublishingCaches(root, ["release.yml"]);
+    expect(failures.some((failure) => failure.includes("not valid YAML"))).toBe(true);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

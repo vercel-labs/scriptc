@@ -363,13 +363,7 @@ jobs:
       - run: pnpm format:check
       - run: pnpm lint
       - name: Lint GitHub workflows
-        run: |
-          archive="$RUNNER_TEMP/actionlint_1.7.12_linux_amd64.tar.gz"
-          curl -fL --retry 3 --retry-delay 30 -o "$archive" \
-            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
-          sh scripts/verify-toolchain.sh "$archive" actionlint_1.7.12_linux_amd64.tar.gz
-          tar -xzf "$archive" -C "$RUNNER_TEMP"
-          "$RUNNER_TEMP/actionlint" -color .github/workflows/*.yml
+        run: sh scripts/check-workflows.sh
       # A missing runtime include, or a relocated header the builds' include
       # lists do not carry, is a parse away: catch it here instead of in a
       # merge-queue rebuild-emit run.

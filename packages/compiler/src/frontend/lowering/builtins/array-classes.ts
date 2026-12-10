@@ -757,17 +757,36 @@ export function arrayClassSpeciesFn(lowerer: Lowerer, info: ClassInfo): IrFuncti
     ];
   }
   if (withLength === null) return null;
+  // A function-local class is constructed from the class value its
+  // evaluation stored on the instance the species is built from; a
+  // module-level class is constructed by name.
+  const self = (): IrExpr => ({ kind: "varRef", localId: "s.0", type: arrT, loc });
   const construct = (args: IrExpr[]): IrStmt => ({
     kind: "return",
     value: arrayOfClassInstance(
       info,
-      {
-        kind: "new",
-        className: info.def.name,
-        args,
-        type: { kind: "object", className: info.def.name },
-        loc,
-      },
+      info.localClass
+        ? {
+            kind: "newValue",
+            callee: {
+              kind: "fieldGet",
+              obj: arrayClassView(info, self(), loc),
+              className: info.def.name,
+              field: `%classEnvironment:${info.def.name}`,
+              type: { kind: "classval", className: info.def.name },
+              loc,
+            },
+            args,
+            type: { kind: "object", className: info.def.name },
+            loc,
+          }
+        : {
+            kind: "new",
+            className: info.def.name,
+            args,
+            type: { kind: "object", className: info.def.name },
+            loc,
+          },
       loc,
     ),
     loc,
@@ -786,11 +805,13 @@ export function arrayClassSpeciesFn(lowerer: Lowerer, info: ClassInfo): IrFuncti
   return {
     name: `%${info.def.name}.species`,
     params: [
+      { localId: "s.0", name: "self", type: arrT },
       { localId: "n.0", name: "n", type: F64 },
       { localId: "w.0", name: "withLength", type: BOOL },
     ],
     returnType: arrT,
     locals: [
+      { id: "s.0", name: "self", type: arrT, mutable: false },
       { id: "n.0", name: "n", type: F64, mutable: false },
       { id: "w.0", name: "withLength", type: BOOL, mutable: false },
     ],
@@ -1290,6 +1311,15 @@ export function lowerArrayClassStaticCall(
   if (decl === undefined || !ts.isClassLikeDeclaration(decl)) return null;
   const info = arrayClassOfDecl(lowerer, decl);
   if (info === null || lowerer.findStaticOn(info, name)) return null;
+  // `Array.of`/`Array.from` adopt their result into an instance built from
+  // the class alone; a function-local class is built from the class value of
+  // its evaluation, which these calls do not carry.
+  if (info.localClass)
+    lowerer.unsupported(
+      "SC1090",
+      call,
+      `Array.${name} on an Array subclass declared inside a function`,
+    );
   const loc = locOf(call);
   const args = call.arguments.nodes;
   let ctorLength: number;

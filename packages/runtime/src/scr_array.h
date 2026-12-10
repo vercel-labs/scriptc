@@ -211,9 +211,12 @@ typedef struct ScrArrClass {
   struct ScrDyn *(*fields)(ScrArr *a);
   /* `new C(length)` (`new C()` without `with_length`): the instance
    * ArraySpeciesCreate makes for map, filter, slice, splice, concat, flat
-   * and flatMap, and Array.of / Array.from called on the class. NULL when
-   * the class's constructor cannot take that argument. */
-  ScrArr *(*species)(double length, bool with_length);
+   * and flatMap, and Array.of / Array.from called on the class. `self` is
+   * the receiver the species is built from (NULL for a class-only
+   * construction), which a function-local class's constructor reads its
+   * class value from. NULL when the class's constructor cannot take that
+   * argument. */
+  ScrArr *(*species)(ScrArr *self, double length, bool with_length);
   /* The names of the methods and accessors the class declares (immortal
    * strings), which `in` answers on an instance as its prototype's. */
   size_t member_count;

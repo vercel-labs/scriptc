@@ -408,6 +408,7 @@ import { lowerEnumDeclaration } from "./lower-enums.js";
 import {
   abstractPropertyDeclOf,
   aliasTypeofNarrows,
+  hasClassPayload,
   isMatchSliceType,
   lowerAbsenceProbe,
   lowerCompoundValueToTarget,
@@ -3995,7 +3996,12 @@ export function lowerDestructuringDecl(
     init.type.kind !== "array" &&
     init.type.kind !== "dyn"
   ) {
-    lowerer.anyOpFence("destructuring", decl);
+    // A class instance destructures through the checked-dynamic value it
+    // boxes to: the pattern names its members (methods, accessors, fields)
+    // with the runtime's own lookups, as a JavaScript file's pattern does.
+    if (init.type.kind === "object" || hasClassPayload(lowerer, init.type))
+      init = lowerer.coerceInto(decl.initializer, init, DYN);
+    else lowerer.anyOpFence("destructuring", decl);
   }
   // An IR-string source the CHECKER does not type as a string: the
   // string lowerings below would read a value (its length, its code

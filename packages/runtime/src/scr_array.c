@@ -2117,8 +2117,8 @@ void scr_arr_subclass_construct_dyn(ScrArr *a, const ScrDyn *args, bool dyn_elem
 
 static void scr_arr_set_slot(ScrArr *a, double i, uint64_t slot);
 
-static ScrArr *scr_arr_species_fill(const ScrArrClass *cls, ScrArr *result, double ctor_length,
-                                    bool with_length, bool set_length);
+static ScrArr *scr_arr_species_fill(const ScrArrClass *cls, ScrArr *self, ScrArr *result,
+                                    double ctor_length, bool with_length, bool set_length);
 static ScrArr *scr_arr_species_move(ScrArr *species, ScrArr *result, bool set_length);
 
 /* Gives an Array subclass instance holding no elements (only holes) another
@@ -2246,7 +2246,7 @@ ScrArr *scr_arr_species_adopt(ScrArr *recv, ScrArr *result, double ctor_length, 
   const ScrArrClass *cls = scr_arr_class_of(recv);
   if (cls == NULL || !scr_arr_species_is_class(recv, cls)) return result;
   if (ctor_length < 0) ctor_length = (double)result->len;
-  return scr_arr_species_fill(cls, result, ctor_length, true, set_length);
+  return scr_arr_species_fill(cls, recv, result, ctor_length, true, set_length);
 }
 
 ScrArr *scr_arr_species_create(ScrArr *recv, double ctor_length) {
@@ -2263,7 +2263,9 @@ ScrArr *scr_arr_species_create(ScrArr *recv, double ctor_length) {
     scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
     return scr_arr_retain(recv);
   }
-  ScrArr *species = cls->species(ctor_length, true);
+  /* The species pointer is an owning wrapper: it releases the receiver it is
+   * given, as the field lister's does, so the receiver is passed owned. */
+  ScrArr *species = cls->species(scr_arr_retain(recv), ctor_length, true);
   if (scr_exc_pending()) {
     scr_arr_release(species);
     return scr_arr_retain(recv);
@@ -2277,18 +2279,20 @@ ScrArr *scr_arr_species_finish(ScrArr *species, ScrArr *result, bool set_length)
 }
 
 ScrArr *scr_arr_class_construct_adopt(const ScrArrClass *cls, ScrArr *result, double ctor_length) {
-  return scr_arr_species_fill(cls, result, ctor_length < 0 ? 0 : ctor_length, ctor_length >= 0, true);
+  return scr_arr_species_fill(cls, NULL, result, ctor_length < 0 ? 0 : ctor_length,
+                              ctor_length >= 0, true);
 }
 
-static ScrArr *scr_arr_species_fill(const ScrArrClass *cls, ScrArr *result, double ctor_length,
-                                    bool with_length, bool set_length) {
+static ScrArr *scr_arr_species_fill(const ScrArrClass *cls, ScrArr *self, ScrArr *result,
+                                    double ctor_length, bool with_length, bool set_length) {
   if (cls->species == NULL) {
     static const char msg[] =
         "this Array subclass's constructor cannot construct a species result (Symbol.species)";
     scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
     return result;
   }
-  ScrArr *species = cls->species(ctor_length, with_length);
+  ScrArr *species =
+      cls->species(self == NULL ? NULL : scr_arr_retain(self), ctor_length, with_length);
   if (scr_exc_pending()) {
     scr_arr_release(species);
     return result;

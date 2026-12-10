@@ -1016,6 +1016,7 @@ import {
 import type { ExpandoMembers } from "./lower-expando.js";
 import { funduleMemberOf, type FunduleMember } from "./lower-fundule.js";
 import { lowerRecordFieldCall, lowerObjectMethodCall } from "./lower-calls.js";
+import { registerPrototypeAugmentations } from "./prototype-augmentation.js";
 import { fenceCrossBlockNsRef, nsPathPrefix } from "./lower-namespaces.js";
 import { isSafeToRepeat } from "./expressions/evaluation-safety.js";
 import {
@@ -5932,6 +5933,13 @@ export class Lowerer {
   /** Named method slots observed before class collection need a callable
    * ABI and shared prototype descriptors instead of call-site specialization. */
   readonly prototypeMethodAccesses = new Map<string, ts.Node>();
+  /** The `Object.defineProperty` calls whose members registered as static
+   * class methods (prototype-augmentation.ts). Their statements lower to
+   * nothing: the class gains the method, not a runtime installation. */
+  readonly installedPrototypeDefines = new Set<ts.CallExpression>();
+  /** Installed prototype members the program writes again, keyed
+   * `class\0member`: their calls read the receiver at the call. */
+  readonly observedInstalledMembers = new Set<string>();
   /** Every site the census found for a name in prototypeMethodAccesses (which
    * keeps one): reads of the method and writes that may replace it. The
    * key-order witness asks which replacements can return records. */
@@ -16911,6 +16919,7 @@ export class Lowerer {
       this.analyzeJsForInKeyBindings(parts);
     });
     this.collectProgram(parts);
+    registerPrototypeAugmentations(this, parts);
     this.speculativeTypeQueries(() => {
       extendAssertedRecordMembers(
         this,
@@ -17771,6 +17780,7 @@ export class Lowerer {
       });
       const collectStarted = performance.now();
       this.collectProgram(parts);
+      registerPrototypeAugmentations(this, parts);
       this.emitPhase("collect", collectStarted);
       const scansStarted = performance.now();
       this.speculativeTypeQueries(() => {
@@ -17916,7 +17926,11 @@ export class Lowerer {
             lower: () =>
               info.localClass && !info.localClass.ready
                 ? null
-                : this.lowerClassMethodMember(info, member),
+                : this.lowerClassMethodMember(
+                    info,
+                    member,
+                    info.installedMethods?.get(mName) === member ? mName : undefined,
+                  ),
             source: member,
             owners: info.decl ? [info.decl] : [],
           });
@@ -18098,7 +18112,11 @@ export class Lowerer {
         register(`%${cName}.${mName}`, functionRoots(member), () =>
           info.localClass && !info.localClass.ready
             ? null
-            : this.lowerClassMethodMember(info, member),
+            : this.lowerClassMethodMember(
+                info,
+                member,
+                info.installedMethods?.get(mName) === member ? mName : undefined,
+              ),
         );
       }
       if (info.staticMethods)
@@ -25640,8 +25658,16 @@ export class Lowerer {
   classMethodMembers(
     info: ClassInfo,
     includeAbstract = false,
-  ): { mName: string; member: ts.MethodDeclaration | ts.AccessorDeclaration }[] {
-    const members: { mName: string; member: ts.MethodDeclaration | ts.AccessorDeclaration }[] = [];
+  ): {
+    mName: string;
+    member: ts.MethodDeclaration | ts.AccessorDeclaration | ts.FunctionExpression;
+  }[] {
+    const members: {
+      mName: string;
+      member: ts.MethodDeclaration | ts.AccessorDeclaration | ts.FunctionExpression;
+    }[] = [];
+    for (const [mName, member] of info.installedMethods ?? [])
+      if (info.methods.has(mName)) members.push({ mName, member });
     if (!info.decl) return members; // builtin error classes: runtime-provided bodies
     for (const member of info.decl.members.nodes) {
       const fnLike =
@@ -25677,9 +25703,10 @@ export class Lowerer {
 
   lowerClassMethodMember(
     info: ClassInfo,
-    fnLike: ts.MethodDeclaration | ts.AccessorDeclaration,
+    fnLike: ts.MethodDeclaration | ts.AccessorDeclaration | ts.FunctionExpression,
+    mName?: string,
   ): IrFunction | null {
-    return this.lowerUnitRetrying(() => lowerClassMethodMember(this, info, fnLike));
+    return this.lowerUnitRetrying(() => lowerClassMethodMember(this, info, fnLike, mName));
   }
 
   throwingSetterFn(info: ClassInfo, prop: string): IrFunction {

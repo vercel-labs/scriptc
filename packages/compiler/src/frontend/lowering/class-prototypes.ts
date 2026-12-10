@@ -243,7 +243,14 @@ export function classPrototypeData(
     // abstract declaration emits no prototype member in JavaScript, so it
     // gets no slot: lookup continues to the ancestors, and the concrete
     // descendants' prototypes carry the implementations.
-    for (const [method, access] of lowerer.prototypeMethodAccesses) {
+    // Members a linked module installed on the prototype are part of the
+    // prototype object even though no source read or write named them
+    // (prototype-augmentation.ts): their slots make reflection and
+    // checked-dynamic reads answer them.
+    const slots = new Map(lowerer.prototypeMethodAccesses);
+    for (const [method, fn] of info.installedMethods ?? [])
+      if (!slots.has(method)) slots.set(method, fn);
+    for (const [method, access] of slots) {
       const declared = info.methods.get(method);
       // A generic method has no vtable slot; its erased dynamic wrapper is
       // the prototype value a checked-dynamic call dispatches to.

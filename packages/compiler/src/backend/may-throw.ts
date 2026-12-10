@@ -371,9 +371,16 @@ export function computeMayThrow(
         case "bytesNew": {
           // The size form (`new Uint8Array(n)`) throws Node's "Invalid
           // typed array length" RangeError on a bad length. Checked
-          // inputs can also throw during element conversion.
+          // inputs can also throw during element conversion. A string's
+          // length cannot: it is a non-negative integer below the engine's
+          // maximum string length, which is below the typed-array limit.
           const source = rec.source;
-          if (source && (source.type?.kind === "f64" || source.type?.kind === "dyn"))
+          const stringLength = source?.kind === "strIntrinsic" && source.method === "length";
+          if (
+            source &&
+            !stringLength &&
+            (source.type?.kind === "f64" || source.type?.kind === "dyn")
+          )
             f.throws = true;
           break;
         }

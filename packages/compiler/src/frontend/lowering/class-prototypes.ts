@@ -259,13 +259,16 @@ export function classPrototypeData(
         lowerer.observedInstalledMembers.has(`${info.def.name}\0${method}`)
       )
         continue;
-      const declared = info.methods.get(method);
-      // A generic method has no vtable slot; its erased dynamic wrapper is
-      // the prototype value a checked-dynamic call dispatches to.
-      const generic = info.genericMethods?.has(method) === true;
       if (
-        (!declared && !generic) ||
-        declared?.abstract ||
+        !info.methods.has(method) ||
+        info.methods.get(method)?.abstract ||
+        method.startsWith("get:") ||
+        method.startsWith("set:")
+      )
+        continue;
+      if (
+        !info.methods.has(method) ||
+        info.methods.get(method)?.abstract ||
         method.startsWith("get:") ||
         method.startsWith("set:")
       )

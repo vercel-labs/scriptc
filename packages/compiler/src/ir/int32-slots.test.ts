@@ -291,12 +291,35 @@ test("dynamic stores disqualify the field names they can reach", () => {
     ]);
   const strLit = (value: string): IrExpr => ({ loc, kind: "strLit", value, type: STRING });
 
-  const named = analyzeInt32Slots(program(write("dyn.keySet", [view, strLit("a"), num(0)])));
+  // The value decides: a store that can hold any dynamic value keeps the
+  // field a double, and one that only ever writes a proven int32 keeps it.
+  const anyValue: IrExpr = { loc, kind: "varRef", localId: "v", type: DYN };
+  const named = analyzeInt32Slots(program(write("dyn.keySet", [view, strLit("a"), anyValue])));
   expect([named.isField("C", "a"), named.isField("C", "b"), named.isField("Hidden", "c")]).toEqual([
     false,
     true,
     true,
   ]);
+  const int32Stored = analyzeInt32Slots(
+    program(
+      write("dyn.keySet", [view, strLit("a"), { loc, kind: "dynFrom", value: num(0), type: DYN }]),
+    ),
+  );
+  expect([
+    int32Stored.isField("C", "a"),
+    int32Stored.isField("C", "b"),
+    int32Stored.isField("Hidden", "c"),
+  ]).toEqual([true, true, true]);
+  const fractional = analyzeInt32Slots(
+    program(
+      write("dyn.keySet", [
+        view,
+        strLit("a"),
+        { loc, kind: "dynFrom", value: num(1.5), type: DYN },
+      ]),
+    ),
+  );
+  expect([fractional.isField("C", "a"), fractional.isField("C", "b")]).toEqual([false, true]);
   const computed = analyzeInt32Slots(program(write("dyn.keySetComputed", [view, view, view])));
   expect([computed.isField("C", "a"), computed.isField("C", "b")]).toEqual([false, false]);
   // Classes that never reach dynamic code are unaffected by dynamic stores.

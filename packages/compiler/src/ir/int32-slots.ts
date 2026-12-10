@@ -1,4 +1,13 @@
-import type { IrClassDef, IrExpr, IrFunction, IrGlobal, IrModule, IrStmt, IrType } from "./ir.js";
+import type {
+  IrClassDef,
+  IrExpr,
+  IrFunction,
+  IrGlobal,
+  IrModule,
+  IrStmt,
+  IrType,
+  SrcLoc,
+} from "./ir.js";
 import type { IrLibFn } from "./builtin-signatures.js";
 import {
   analyzeIntegerRanges,
@@ -929,6 +938,7 @@ const CANDIDATE_WRITE_KINDS: readonly IrNodeKind[] = [
 const CALL_KINDS: readonly IrNodeKind[] = ["call", "new"];
 const SLOT_WRITE_KINDS: readonly IrNodeKind[] = ["return", "call", "new"];
 const NARROW_WRITE_KINDS: readonly IrNodeKind[] = ["assign", "varDecl", "fieldSet", "assignExpr"];
+const FIELD_SET_KINDS: readonly IrNodeKind[] = ["fieldSet"];
 
 /** Visits the nodes of `fn` in walk order; with `scan`, only those of its
  * kinds, read from the module's node index (the visitors must ignore the
@@ -956,6 +966,23 @@ function walkFunction(
   for (const s of fn.body) stmt(s);
 }
 
+/** One store a runtime view commits back into an instance's native field
+ * slots. */
+export interface DynamicStoreSite {
+  /** The function whose body holds the store. */
+  fn: string;
+  /** The store call, for diagnostics. */
+  loc: SrcLoc;
+  /** The field names the store can write, or null for any field (a key the
+   * program does not spell). */
+  names: ReadonlySet<string> | null;
+  /** The value the store writes when the call carries it as one argument
+   * (`dyn.keySet`, `dyn.keySetComputed`, `dyn.arrayLengthSet`); null when
+   * the IR does not name it (a delete, a helper that stores into an
+   * argument), which no int32 proof can cover. */
+  value: IrExpr | null;
+}
+
 /** The class field names that runtime stores through live dynamic views
  * (typed-ref capsules) can write: every name when `all` (a dynamic store
  * whose key is not a literal), otherwise the
@@ -964,6 +991,8 @@ function walkFunction(
 export interface DynamicFieldStores {
   all: boolean;
   names: Set<string>;
+  /** Every store, with the value it writes where the IR names one. */
+  sites: DynamicStoreSite[];
 }
 
 /** Computes DynamicFieldStores with one walk of every function. Analyses of
@@ -1035,16 +1064,23 @@ export function dynamicFieldStores(
       },
     });
   const dynWritten = new Set<string>();
-  const arrayLengthStores: IrExpr[] = [];
+  const arrayLengthStores: {
+    fn: string;
+    loc: SrcLoc;
+    receiver: IrExpr;
+    value: IrExpr | null;
+  }[] = [];
+  const sites: DynamicStoreSite[] = [];
   let dynWritesAll = false;
-  // A store whose key is not a literal names every field: later stores add
-  // nothing, so the walk stops there.
+  // An all-name store whose value no proof can name keeps every field from
+  // the i32 store: later stores add nothing, so the walk stops there.
+  let unprovableAll = false;
   const scan = nodes?.scan(LIB_CALL_KINDS);
   for (const fn of mod.functions) {
-    if (dynWritesAll) break;
+    if (unprovableAll) break;
     walkFunction(fn, scan, {
       expr: (e) => {
-        if (dynWritesAll) return;
+        if (unprovableAll) return;
         if (
           e.kind === "libCall" &&
           !DYN_READ_ONLY.has(e.fn) &&
@@ -1054,13 +1090,30 @@ export function dynamicFieldStores(
           if (e.fn === "dyn.arrayLengthSet") {
             // Decided once every dynamic store is known (a field it reads may be
             // replaced by one).
-            arrayLengthStores.push(e.args[0]!);
+            arrayLengthStores.push({
+              fn: fn.name,
+              loc: e.loc,
+              receiver: e.args[0]!,
+              value: e.args[2] ?? null,
+            });
             return;
           }
           const key = e.args[1];
-          if ((e.fn === "dyn.keySet" || e.fn === "dyn.keyDelete") && key?.kind === "strLit")
+          if ((e.fn === "dyn.keySet" || e.fn === "dyn.keyDelete") && key?.kind === "strLit") {
             dynWritten.add(key.value);
-          else dynWritesAll = true;
+            sites.push({
+              fn: fn.name,
+              loc: e.loc,
+              names: new Set([key.value]),
+              value: e.fn === "dyn.keySet" ? (e.args[2] ?? null) : null,
+            });
+          } else {
+            dynWritesAll = true;
+            const value = e.fn === "dyn.keySetComputed" ? (e.args[2] ?? null) : null;
+            const named = value !== null && value.kind === "dynFrom";
+            sites.push({ fn: fn.name, loc: e.loc, names: null, value: named ? value : null });
+            if (!named) unprovableAll = true;
+          }
         }
       },
     });
@@ -1068,23 +1121,25 @@ export function dynamicFieldStores(
   // The store is array-only where the receiver is proven a real array; for any other
   // receiver it writes the instance's own `length` property, the same as `dyn.keySet`.
   if (!dynWritesAll)
-    for (const receiver of arrayLengthStores)
+    for (const { fn, loc, receiver, value } of arrayLengthStores)
       // One proof state per receiver: the proof may add "length" to dynWritten
       // when it fails, so the set is not fixed across receivers.
-      if (!provenArrayValue(receiver, fieldStores, localDefs, dynWritten, newProvenArrayProof()))
+      if (!provenArrayValue(receiver, fieldStores, localDefs, dynWritten, newProvenArrayProof())) {
         dynWritten.add("length");
-  return { all: dynWritesAll, names: dynWritten };
+        sites.push({ fn, loc, names: new Set(["length"]), value });
+      }
+  return { all: dynWritesAll, names: dynWritten, sites };
 }
 
 /** The f64 class field families a runtime store through a live dynamic view
- * can write: the class reaches checked-dynamic code (directly or through
- * another exposed type), and some dynamic store in the program can name the
- * field. */
-export function dynamicallyStoredFamilies(
+ * can write, with the stores that can write each: the class reaches
+ * checked-dynamic code (directly or through another exposed type), and some
+ * dynamic store in the program can name the field. */
+export function dynamicallyStoredFamilySites(
   mod: IrModule,
   slots: Int32Slots,
   stores?: DynamicFieldStores,
-): Set<string> {
+): Map<string, DynamicStoreSite[]> {
   const records = new Map((mod.records ?? []).map((r) => [r.id, r]));
   const unions = new Map((mod.unions ?? []).map((u) => [u.id, u]));
   // A live dyn view (typed-ref capsule) of an instance writes back into
@@ -1092,22 +1147,163 @@ export function dynamicallyStoredFamilies(
   // writes every field from the view, which holds the exact snapshot value
   // of any property no store named. So reaching dynamic code disqualifies
   // exactly the field names some dynamic store in the program can name.
-  const { all: dynWritesAll, names: dynWritten } =
-    stores ?? dynamicFieldStores(mod, records, unions);
+  const { sites } = stores ?? dynamicFieldStores(mod, records, unions);
   const storable = (field: { name: string; type: IrType }): boolean =>
     field.type.kind === "f64" &&
     !field.name.startsWith("%") &&
-    (dynWritesAll || dynWritten.has(field.name));
-  const families = new Set<string>();
+    sites.some((site) => site.names === null || site.names.has(field.name));
+  const families = new Map<string, DynamicStoreSite[]>();
   // Without a field some store can name, no class is worth exposing.
   if (!(mod.classes ?? []).some((cls) => cls.fields.some(storable))) return families;
   const exposed = dynamicallyExposedClasses(mod, records, unions);
   for (const cls of mod.classes ?? []) {
     if (!exposed.all && !exposed.classes.has(cls.name)) continue;
-    for (const field of cls.fields)
-      if (storable(field)) families.add(slots.family(cls.name, field.name)!);
+    for (const field of cls.fields) {
+      if (!storable(field)) continue;
+      const family = slots.family(cls.name, field.name)!;
+      const writing = sites.filter((site) => site.names === null || site.names.has(field.name));
+      const list = families.get(family);
+      if (list === undefined) families.set(family, [...writing]);
+      else list.push(...writing);
+    }
   }
   return families;
+}
+
+/** The f64 class field families a runtime store through a live dynamic view
+ * can write, ignoring whether any proof covers the stored values. */
+export function dynamicallyStoredFamilies(
+  mod: IrModule,
+  slots: Int32Slots,
+  stores?: DynamicFieldStores,
+): Set<string> {
+  return new Set(dynamicallyStoredFamilySites(mod, slots, stores).keys());
+}
+
+/** One value a dynamic store writes, in the function that computes it. */
+export interface DynamicStoreValue {
+  fn: string;
+  value: IrExpr;
+}
+
+/** A dynamic store's effect on one field family, with the values its value
+ * argument comes from: the boxed expression itself, and, where the store
+ * writes a parameter of a shared helper, the argument of every direct call
+ * of that helper. `values` is null when a store's value path leaves the
+ * code the module shows (a delete, a helper that stores an argument the IR
+ * does not name, a function called other than directly). */
+export interface DynamicStoreWrite {
+  fn: string;
+  family: string;
+  loc: SrcLoc;
+  values: DynamicStoreValue[] | null;
+}
+
+/** The dynamic stores that write each class field family, with the values
+ * they store: the stores a live view commits, and typed stores whose value
+ * is a checked-dynamic conversion (`dynCheck`, a dispatch helper's store of
+ * a value it received as `dyn`). Every value is an f64 expression the
+ * integer range analysis judges where it is computed: a store whose every
+ * value is a proven int32 (and never -0) leaves the field's native slot
+ * exact. */
+export function dynamicStoreWrites(
+  mod: IrModule,
+  slots: Int32Slots,
+  stores?: DynamicFieldStores,
+  nodes?: IrNodeIndex,
+): DynamicStoreWrite[] {
+  type RawWrite = { fn: string; family: string; loc: SrcLoc; value: IrExpr | null };
+  const raw: RawWrite[] = [];
+  for (const [family, sites] of dynamicallyStoredFamilySites(mod, slots, stores))
+    for (const site of sites) raw.push({ fn: site.fn, family, loc: site.loc, value: site.value });
+  // A field store whose value is a checked-dynamic conversion: the value is
+  // whatever the dyn expression holds, exactly as a view's commit sees it.
+  const fieldSetScan = nodes?.scan(FIELD_SET_KINDS);
+  for (const fn of mod.functions)
+    walkFunction(fn, fieldSetScan, {
+      stmt: (s) => {
+        if (s.kind !== "fieldSet" || s.value.kind !== "dynCheck") return;
+        const family = slots.family(s.className, s.field);
+        if (family !== null) raw.push({ fn: fn.name, family, loc: s.loc, value: s.value.value });
+      },
+    });
+  if (raw.length === 0) return [];
+  const functions = new Map(mod.functions.map((fn) => [fn.name, fn]));
+  // Direct calls: callee → its callers and the arguments they pass.
+  const calls = new Map<string, { caller: string; args: IrExpr[] }[]>();
+  const callScan = nodes?.scan(CALL_KINDS);
+  for (const fn of mod.functions)
+    walkFunction(fn, callScan, {
+      expr: (e) => {
+        if (e.kind !== "call") return;
+        const site = { caller: fn.name, args: e.args };
+        const list = calls.get(e.callee);
+        if (list === undefined) calls.set(e.callee, [site]);
+        else list.push(site);
+      },
+    });
+  // A function reached other than through the calls above may be called with
+  // values the module does not show.
+  const classes = new Map((mod.classes ?? []).map((c) => [c.name, c]));
+  const facts = functionCallFacts(mod, classes, () => [], nodes);
+  const hidden = (name: string): boolean =>
+    facts.valueEscaped.has(name) || facts.virtualTargets.has(name) || facts.runtimeVirtual(name);
+  const MAX_DEPTH = 32;
+  const resolve = (
+    fnName: string,
+    expr: IrExpr,
+    seen: Set<string>,
+    out: DynamicStoreValue[],
+    depth: number,
+  ): boolean => {
+    if (depth > MAX_DEPTH) return false;
+    switch (expr.kind) {
+      case "dynFrom":
+        if (expr.value.type.kind !== "f64") return false;
+        out.push({ fn: fnName, value: expr.value });
+        return true;
+      case "numLit":
+        if (expr.type.kind !== "f64") return false;
+        out.push({ fn: fnName, value: expr });
+        return true;
+      case "upcast":
+      case "downcast":
+      case "unionNarrow":
+      case "unionRetype":
+      case "dynCheck":
+        return resolve(fnName, expr.value, seen, out, depth + 1);
+      case "varRef": {
+        const fn = functions.get(fnName);
+        const index =
+          fn === undefined ? -1 : fn.params.findIndex((p) => p.localId === expr.localId);
+        if (fn === undefined || index < 0 || hidden(fnName)) return false;
+        const key = `${fnName}\0${expr.localId}`;
+        if (seen.has(key)) return false;
+        const sites = calls.get(fnName) ?? [];
+        if (sites.length === 0) return false;
+        seen.add(key);
+        for (const site of sites) {
+          const arg = site.args[index];
+          if (arg === undefined || !resolve(site.caller, arg, seen, out, depth + 1)) {
+            seen.delete(key);
+            return false;
+          }
+        }
+        seen.delete(key);
+        return true;
+      }
+      default:
+        return false;
+    }
+  };
+  const writes: DynamicStoreWrite[] = [];
+  for (const { fn, family, loc, value } of raw) {
+    const values: DynamicStoreValue[] = [];
+    const resolvable =
+      value !== null && resolve(fn, value, new Set(), values, 0) && values.length > 0;
+    writes.push({ fn, family, loc, values: resolvable ? values : null });
+  }
+  return writes;
 }
 
 /** The classes whose instances can reach checked-dynamic code, where a live
@@ -1488,9 +1684,28 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
     }
 
   /* ── dynamic, reflective and runtime exposure ── */
-  for (const family of dynamicallyStoredFamilies(mod, slots, inputs.dynamicStores)) {
-    if (slots.isPinnedField(family)) continue;
-    dropFamily(family, "dynamic stores can name the field");
+  // A store through a live dynamic view commits the value it wrote into the
+  // native slot. The field stays i32 when every such store writes a proven
+  // int32 (the commit's checked int store converts it exactly); the fixpoint
+  // below drops the family of any store whose value it cannot prove.
+  const dynamicStores =
+    inputs.dynamicStores ?? dynamicFieldStores(mod, undefined, undefined, nodes);
+  // The families a dynamic store can write, judged where each stored value
+  // is computed: an unresolvable store is judged in the helper that writes.
+  type DynamicWrite = { family: string; values: DynamicStoreValue[] | null };
+  const dynamicFamiliesByFunction = new Map<string, DynamicWrite[]>();
+  const addDynamicWrite = (
+    fn: string,
+    family: string,
+    values: DynamicStoreValue[] | null,
+  ): void => {
+    const list = dynamicFamiliesByFunction.get(fn);
+    if (list === undefined) dynamicFamiliesByFunction.set(fn, [{ family, values }]);
+    else list.push({ family, values });
+  };
+  for (const write of dynamicStoreWrites(mod, slots, dynamicStores, nodes)) {
+    if (write.values === null) addDynamicWrite(write.fn, write.family, null);
+    else for (const value of write.values) addDynamicWrite(value.fn, write.family, [value]);
   }
 
   /* ── functions: escapes, parameter and return candidates ── */
@@ -1770,6 +1985,7 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
   const hasCandidateWrite = (fn: IrFunction): boolean => {
     if (arrayCandidates.has(fn.name)) return true;
     if (globalArrayFunctions.has(fn.name)) return true;
+    if ((dynamicFamiliesByFunction.get(fn.name)?.length ?? 0) > 0) return true;
     const box = (localId: string): boolean => slots.hasBox(slots.boxGroup(fn.name, localId));
     const returns = slots.hasReturn(fn.name);
     let found = false;
@@ -1864,6 +2080,21 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
       continue;
     }
     const int32 = (e: IrExpr): boolean => withinInt32(ranges.get(e));
+    // A dynamic store's value: the view holds the boxed expression, so a
+    // proven int32 (or a literal) is the exact int32 the field stores. Any
+    // other value keeps its field a double: the native slot has no room for
+    // it, and the commit may only store what the value is.
+    const int32Stored = (value: IrExpr): boolean =>
+      int32(value) ||
+      (value.kind === "numLit" && Number.isSafeInteger(value.value) && !Object.is(value.value, -0));
+    const dynWrites = dynamicFamiliesByFunction.get(fn.name);
+    if (dynWrites !== undefined)
+      for (const { family, values } of dynWrites) {
+        if (!slots.hasFamily(family)) continue;
+        if (values !== null && values.every((v) => int32Stored(v.value))) continue;
+        dropFamily(family, `a dynamic store in ${fn.name} is not int32`);
+        invalidate(`field:${family}`);
+      }
     // The range of an exact integer that may also be NaN: an element read
     // of a candidate through `getNumber` (`a[k]!` in arithmetic, NaN for a
     // missing element), and `+`, `-` and `*` over such values and integers.
@@ -2040,7 +2271,10 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
         if (s.kind === "fieldSet") {
           const family = slots.family(s.className, s.field);
           if (!family || !slots.hasFamily(family)) return;
-          if (int32(s.value)) proven.push(s.value);
+          // A checked-dynamic value: the dynamicStoreWrites check above
+          // judges every value the store can receive, and drops the family
+          // when one is not a proven int32.
+          if (int32(s.value) || s.value.kind === "dynCheck") proven.push(s.value);
           else {
             dropFamily(family, `write in ${fn.name} is not int32`);
             invalidate(`field:${family}`);

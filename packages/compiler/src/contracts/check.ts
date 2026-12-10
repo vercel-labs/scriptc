@@ -52,7 +52,12 @@ import {
 } from "../ir/integer-ranges.js";
 import { findInitializerBindings, withInitializerBindings } from "../ir/initializer-bindings.js";
 import { unshareNodes } from "../ir/unshare.js";
-import { dynamicallyStoredFamilies, functionCallFacts, Int32Slots } from "../ir/int32-slots.js";
+import {
+  dynamicStoreWrites,
+  functionCallFacts,
+  Int32Slots,
+  type DynamicStoreWrite,
+} from "../ir/int32-slots.js";
 import { computeMayThrow, type MayThrowReason } from "../backend/may-throw.js";
 import {
   computeTraced,
@@ -840,10 +845,10 @@ class Int32Contracts {
     this.c.record("int32Elements", [...this.elements.int32Slots]);
   }
 
-  private refuse(note: ContractNote, why: string, hint: string): void {
+  private refuse(note: ContractNote, why: string, hint: string, at?: SrcLoc): void {
     this.c.report(
       "SC7003",
-      note.loc,
+      at ?? note.loc,
       `the Int32 contract on '${note.name}' cannot be checked: ${why}`,
       hint,
     );
@@ -962,7 +967,6 @@ class Int32Contracts {
     const c = this.c;
     const mod = c.mod;
     if (this.fields.size > 0) {
-      const dynamic = dynamicallyStoredFamilies(mod, this.slots);
       for (const [family, note] of this.fields) {
         const owner = family.slice(0, family.indexOf("\0"));
         let generic = false;
@@ -985,12 +989,6 @@ class Int32Contracts {
             note,
             "the class is generic or extends a runtime-provided class",
             "move the field to a non-generic class",
-          );
-        else if (dynamic.has(family))
-          this.refuse(
-            note,
-            "instances of the class reach dynamic code (any or unknown casts) where a store to the field is not checked",
-            "keep instances of this class out of any-typed values, or remove Int32",
           );
       }
     }
@@ -1065,10 +1063,49 @@ class Int32Contracts {
     };
     const elementFunctions = this.elements.functionsWithWrites();
     const elementRanges = new Map<string, IntegerRanges>();
+    // Stores a runtime view commits into the native slots. A store whose
+    // value the contract's own range facts prove an int32 is exact; any
+    // other store leaves the field's slot at a value the i32 store cannot
+    // hold, so the contract cannot be checked.
+    const dynamicWrites = new Map<string, DynamicStoreWrite[]>();
+    if (this.fields.size > 0)
+      for (const write of dynamicStoreWrites(c.mod, this.slots))
+        push(dynamicWrites, write.family, write);
     for (const fn of c.mod.functions) {
       const numeric = withInitializerBindings(fn, bindings.get(fn.name) ?? []);
       const ranges = analyzeIntegerRanges(numeric, this.int32Facts(fn.name));
       if (elementFunctions.has(fn.name)) elementRanges.set(fn.name, ranges);
+      if (dynamicWrites.size > 0)
+        for (const [family, note] of this.fields) {
+          for (const write of dynamicWrites.get(family) ?? []) {
+            let hint: string;
+            if (write.values === null) {
+              if (write.fn !== fn.name) continue;
+              hint = "keep instances of this class out of any-typed values, or remove Int32";
+            } else {
+              const values = write.values.filter((v) => v.fn === fn.name);
+              if (values.length === 0) continue;
+              if (
+                values.every(
+                  (v) =>
+                    withinInt32(ranges.get(v.value)) ||
+                    (v.value.kind === "numLit" &&
+                      Number.isSafeInteger(v.value.value) &&
+                      !Object.is(v.value.value, -0)),
+                )
+              )
+                continue;
+              const shown = c.text(write.loc);
+              hint = `make the int32 conversion explicit, for example '${int32Rewrite(shown)}', so Node computes the same value`;
+            }
+            this.refuse(
+              note,
+              "a store to the field through a dynamic value is not checked: its value is not provably an int32",
+              hint,
+              write.loc,
+            );
+          }
+        }
       // Scalar Int32 slots accept exactly what the backend's int32 storage
       // proves (int32-slots.ts stores pinned slots from proven writes).
       const int32 = (e: IrExpr): boolean => e.type.kind === "f64" && withinInt32(ranges.get(e));
@@ -1114,7 +1151,10 @@ class Int32Contracts {
           } else if (s.kind === "fieldSet") {
             const family = this.slots.family(s.className, s.field);
             const note = family !== null ? this.fields.get(family) : undefined;
-            if (note && !int32(s.value)) fail(note, s.value, s.value.loc, "the value stored into");
+            // A checked-dynamic value is judged by the store check below,
+            // which every value the store can receive must pass.
+            if (note && !int32(s.value) && s.value.kind !== "dynCheck")
+              fail(note, s.value, s.value.loc, "the value stored into");
           } else if (s.kind === "return") {
             const note = this.returns.get(fn.name);
             if (note && (!s.value || !int32(s.value)))

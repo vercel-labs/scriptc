@@ -14378,6 +14378,16 @@ static ScrDyn *scr_iterator_read(const ScrDyn *value, const char *key, size_t le
     scr_str_release(name);
     return result;
   }
+  /* A typed array read as an array-like (Function.prototype.apply's
+   * CreateListFromArrayLike): its length and indexed elements as JS values —
+   * numbers, or BigInt for the BigInt element kinds. A detached view answers
+   * length 0 and no elements, as it does in Node. */
+  if (value->kind == SCR_DYN_BYTES) {
+    ScrStr *name = scr_str_new(key, len);
+    ScrDyn *result = scr_dyn_bytes_key_get(value, name);
+    scr_str_release(name);
+    return result;
+  }
   if (value->kind == SCR_DYN_OBJ || value->kind == SCR_DYN_ARR) return scr_dyn_obj_read(value, key, len);
   if (value->kind == SCR_DYN_FUNC) {
     ScrDyn *result = scr_dyn_fn_get(value, key, len);

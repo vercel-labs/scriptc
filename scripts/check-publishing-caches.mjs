@@ -9,6 +9,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parse } from "yaml";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 
@@ -21,86 +22,310 @@ export const PUBLISHING_WORKFLOWS = [
   "llvm-dist.yml",
 ];
 
-const CACHE_USE = /actions\/cache(?:\/restore|\/save)?@/;
-const PNPM_CACHE = /^\s*cache:\s*pnpm\b/m;
+const UNKNOWN = Symbol("unknown");
 
-function block(lines, index) {
-  const indent = lines[index].match(/^\s*/)[0].length;
-  const found = [];
-  for (let at = index; at < lines.length; at++) {
-    if (at > index) {
-      const line = lines[at];
-      const own = line.match(/^\s*/)[0].length;
-      if (/^\s*-\s/.test(line) && own <= indent) break;
-      if (/^\S/.test(line)) break;
+/** A tiny evaluator for the boolean subset of GitHub expressions the cache
+ * guards use: inputs, true/false, string literals, ==, !=, &&, ||, ! and
+ * parentheses. Anything else is unknown, and an unknown value never counts
+ * as gating. */
+function evaluate(expression, inputs) {
+  if (typeof expression === "boolean") return expression;
+  if (typeof expression !== "string") return UNKNOWN;
+  let text = expression.trim();
+  if (text.startsWith("${{") && text.endsWith("}}")) text = text.slice(3, -2).trim();
+  const tokens = [];
+  const pattern = /\s*([A-Za-z_][A-Za-z0-9_.-]*|'[^']*'|"[^"]*"|\(|\)|!=|==|&&|\|\||!)/y;
+  let at = 0;
+  while (at < text.length) {
+    if (/^\s*$/.test(text.slice(at))) break;
+    pattern.lastIndex = at;
+    const match = pattern.exec(text);
+    if (match === null) return UNKNOWN;
+    tokens.push(match[1]);
+    at = pattern.lastIndex;
+  }
+  let index = 0;
+  const fail = () => {
+    throw new Error("unparseable");
+  };
+  const value = (token) => {
+    if (token === "true") return true;
+    if (token === "false") return false;
+    if (/^'.*'$|^".*"$/.test(token)) return token.slice(1, -1);
+    if (token.startsWith("inputs.")) {
+      const name = token.slice("inputs.".length);
+      return name in inputs ? inputs[name] : UNKNOWN;
     }
-    found.push(lines[at]);
+    // Other identifiers (steps, needs, github, ...) are not part of the
+    // boolean subset this evaluator decides; they stay unknown.
+    return UNKNOWN;
+  };
+  const truthy = (v) =>
+    v !== UNKNOWN && v !== false && v !== undefined && v !== null && v !== "" && v !== 0;
+  const equal = (a, b) =>
+    a === UNKNOWN || b === UNKNOWN ? UNKNOWN : typeof a === typeof b ? a === b : false;
+  const primary = () => {
+    const token = tokens[index++];
+    if (token === "!") {
+      const operand = primary();
+      return operand === UNKNOWN ? UNKNOWN : !truthy(operand);
+    }
+    if (token === "(") {
+      const inner = or();
+      if (tokens[index++] !== ")") fail();
+      return inner;
+    }
+    const result = value(token);
+    // A function call such as hashFiles(...) is not part of the boolean
+    // subset; consume its arguments and stay unknown.
+    if (tokens[index] === "(") {
+      let depth = 0;
+      for (; index < tokens.length; index++) {
+        if (tokens[index] === "(") depth++;
+        else if (tokens[index] === ")" && --depth === 0) {
+          index++;
+          break;
+        }
+      }
+      return UNKNOWN;
+    }
+    return result;
+  };
+  const equality = () => {
+    let left = primary();
+    for (;;) {
+      const operator = tokens[index];
+      if (operator !== "!=" && operator !== "==") return left;
+      index++;
+      const right = primary();
+      const same = equal(left, right);
+      left = same === UNKNOWN ? UNKNOWN : operator === "==" ? same : !same;
+    }
+  };
+  const and = () => {
+    let left = equality();
+    while (tokens[index] === "&&") {
+      index++;
+      const right = equality();
+      left =
+        left === false || right === false
+          ? false
+          : left === true && right === true
+            ? true
+            : UNKNOWN;
+    }
+    return left;
+  };
+  const or = () => {
+    let left = and();
+    while (tokens[index] === "||") {
+      index++;
+      const right = and();
+      left =
+        left === true || right === true
+          ? true
+          : left === false && right === false
+            ? false
+            : UNKNOWN;
+    }
+    return left;
+  };
+  try {
+    const result = or();
+    return index === tokens.length ? result : UNKNOWN;
+  } catch {
+    return UNKNOWN;
   }
-  return found.join("\n");
 }
 
-/** Every cache step in `text` must be guarded by `inputs.cache != 'false'`. */
-function gated(text) {
-  const lines = text.split(/\r?\n/);
-  for (let index = 0; index < lines.length; index++) {
-    if (!CACHE_USE.test(lines[index])) continue;
-    const window = lines.slice(Math.max(0, index - 3), index + 4).join("\n");
-    if (!window.includes("inputs.cache != 'false'")) return false;
+/** A step that restores or saves a cache. */
+function cacheStep(step) {
+  if (typeof step?.uses !== "string") return null;
+  if (step.uses.startsWith("actions/cache")) return "uses " + step.uses;
+  if (step.uses.startsWith("actions/setup-") && step.with && typeof step.with === "object") {
+    for (const key of ["cache", "cache-dependency-path"]) {
+      const value = step.with[key];
+      if (value !== undefined && value !== false && value !== "false")
+        return `${step.uses} ${key}: ${String(value)}`;
+    }
   }
-  return true;
-}
-
-function targetPath(specifier) {
-  if (specifier.startsWith("./.github/workflows/"))
-    return join(root, ".github/workflows", specifier.slice("./.github/workflows/".length));
-  if (specifier.startsWith("./.github/actions/"))
-    return join(
-      root,
-      ".github/actions",
-      specifier.slice("./.github/actions/".length),
-      "action.yml",
-    );
   return null;
 }
 
-export function checkPublishingCaches() {
-  const failures = [];
-  const visited = new Set();
+/** Whether the step is provably skipped when inputs.cache is false. */
+function gated(step, inputs, specs) {
+  const cacheType = specs.cache?.type ?? "string";
+  return evaluate(step.if, { ...inputs, cache: coerce(false, cacheType) }) === false;
+}
 
-  function visit(file, path) {
-    if (visited.has(file)) return;
-    visited.add(file);
-    const text = readFileSync(file, "utf8");
-    const lines = text.split(/\r?\n/);
-    if (CACHE_USE.test(text) || PNPM_CACHE.test(text)) {
-      if (!gated(text)) failures.push(`${path} has a cache step that is not gated on inputs.cache`);
+function isActionTarget(path) {
+  return /[\\/]action\.ya?ml$/.test(path);
+}
+
+function localTarget(specifier, base) {
+  if (specifier.startsWith("./.github/workflows/"))
+    return join(base, ".github/workflows", specifier.slice("./.github/workflows/".length));
+  if (specifier.startsWith("./.github/actions/")) {
+    const directory = join(base, ".github/actions", specifier.slice("./.github/actions/".length));
+    for (const name of ["action.yml", "action.yaml"]) {
+      const path = join(directory, name);
+      if (existsSync(path)) return path;
     }
-    for (let index = 0; index < lines.length; index++) {
-      const match = /uses:\s+(\.\/\.github\/(?:workflows|actions)\/[^\s]+)/.exec(lines[index]);
-      if (match === null) continue;
-      const target = targetPath(match[1]);
-      if (target === null || !existsSync(target)) continue;
-      const targetText = readFileSync(target, "utf8");
-      const targetHasCache = CACHE_USE.test(targetText) || PNPM_CACHE.test(targetText);
-      if (!targetHasCache) continue;
-      const call = block(lines, index);
-      if (!/cache:\s*(?:false|\$\{\{\s*inputs\.cache\s*\}\})/.test(call))
-        failures.push(`${path} reaches a cache through ${match[1]} without cache: false`);
-      visit(target, match[1].replace(/^\.\//, ""));
-    }
+    return join(directory, "action.yml");
   }
+  return null;
+}
 
-  for (const name of PUBLISHING_WORKFLOWS) {
-    const file = join(root, ".github/workflows", name);
-    if (!existsSync(file)) {
-      failures.push(`missing publishing workflow ${name}`);
+/** Input declarations: composite action inputs are strings; a workflow_call
+ * input has its declared type. Defaults are coerced the same way a caller's
+ * value is. */
+function inputSpecs(document, isAction) {
+  const declared = isAction
+    ? (document?.inputs ?? {})
+    : (document?.on?.workflow_call?.inputs ?? {});
+  const specs = {};
+  for (const [name, value] of Object.entries(declared)) {
+    specs[name] = {
+      type: isAction ? "string" : (value?.type ?? "string"),
+      default: value?.default,
+    };
+  }
+  return specs;
+}
+
+function coerce(value, type) {
+  if (value === UNKNOWN) return UNKNOWN;
+  if (type === "boolean")
+    return typeof value === "boolean" ? value : String(value).toLowerCase() === "true";
+  if (type === "number") return Number(value);
+  if (value === undefined) return UNKNOWN;
+  return String(value);
+}
+
+function defaultInputs(specs) {
+  const inputs = {};
+  for (const [name, spec] of Object.entries(specs)) {
+    const value = coerce(spec.default, spec.type);
+    if (value !== UNKNOWN) inputs[name] = value;
+  }
+  return inputs;
+}
+
+/** Resolve a `with:` mapping against the current inputs. Expressions that are
+ * not literals or inputs are unknown. */
+function passedInputs(withs, inputs) {
+  const passed = {};
+  for (const [name, raw] of Object.entries(withs ?? {})) {
+    if (typeof raw !== "string" || !raw.includes("${{")) {
+      passed[name] = raw;
       continue;
     }
-    const text = readFileSync(file, "utf8");
-    if (CACHE_USE.test(text)) failures.push(`${name} restores or saves a cache directly`);
-    if (PNPM_CACHE.test(text)) failures.push(`${name} restores the pnpm store cache`);
-    visit(file, name);
+    const expression = raw
+      .trim()
+      .replace(/^\$\{\{/, "")
+      .replace(/\}\}$/, "")
+      .trim();
+    const evaluated = evaluate(expression, inputs);
+    if (evaluated !== UNKNOWN) passed[name] = evaluated;
   }
+  return passed;
+}
+
+export function checkPublishingCaches(base = root, workflows = PUBLISHING_WORKFLOWS) {
+  const failures = [];
+  const parsed = new Map();
+  const hasCache = new Map();
+
+  const read = (path) => {
+    if (!parsed.has(path)) parsed.set(path, parse(readFileSync(path, "utf8")));
+    return parsed.get(path);
+  };
+  const isAction = (path) => /[\\/]action\.ya?ml$/.test(path);
+
+  function documentHasCache(path, visiting = new Set()) {
+    if (hasCache.has(path)) return hasCache.get(path);
+    if (visiting.has(path)) return false;
+    visiting.add(path);
+    const document = read(path);
+    const action = isAction(path);
+    const steps = action
+      ? (document?.runs?.steps ?? [])
+      : Object.values(document?.jobs ?? {}).flatMap((job) => job?.steps ?? []);
+    let found = steps.some((step) => cacheStep(step) !== null);
+    const uses = action
+      ? steps.map((step) => step?.uses)
+      : Object.values(document?.jobs ?? {}).map((job) => job?.uses);
+    for (const specifier of uses) {
+      if (typeof specifier !== "string" || !specifier.startsWith("./.github/")) continue;
+      const target = localTarget(specifier, base);
+      if (target !== null && existsSync(target) && documentHasCache(target, visiting)) found = true;
+    }
+    visiting.delete(path);
+    hasCache.set(path, found);
+    return found;
+  }
+
+  const visited = new Set();
+  function visit(path, label, inputs, rootLevel = false) {
+    const key = `${path}\0${JSON.stringify(inputs)}`;
+    if (visited.has(key)) return;
+    visited.add(key);
+    if (!existsSync(path)) {
+      failures.push(`missing ${label}`);
+      return;
+    }
+    let document;
+    try {
+      document = read(path);
+    } catch (error) {
+      failures.push(`${label} is not valid YAML: ${error.message}`);
+      return;
+    }
+    const action = isAction(path);
+    const specs = inputSpecs(document, action);
+    const context = { ...defaultInputs(specs), ...inputs };
+    const steps = action
+      ? (document?.runs?.steps ?? [])
+      : Object.values(document?.jobs ?? {}).flatMap((job) => job?.steps ?? []);
+    for (const step of steps) {
+      const cache = cacheStep(step);
+      if (cache !== null) {
+        if (rootLevel) failures.push(`${label} has a cache step (${cache})`);
+        else if (!gated(step, context, specs))
+          failures.push(`${label} has an ungated cache step (${cache})`);
+      }
+      if (typeof step?.uses !== "string" || !step.uses.startsWith("./.github/")) continue;
+      const target = localTarget(step.uses, base);
+      if (target === null || !existsSync(target)) continue;
+      if (documentHasCache(target)) {
+        const passed = passedInputs(
+          step.with,
+          context,
+          inputSpecs(read(target), isActionTarget(target)),
+        );
+        if (passed.cache !== false && passed.cache !== "false")
+          failures.push(`${label} reaches a cache through ${step.uses} without cache: false`);
+        visit(target, step.uses.replace(/^\.\//, ""), passed);
+      }
+    }
+    if (!action) {
+      for (const [name, job] of Object.entries(document?.jobs ?? {})) {
+        if (typeof job?.uses !== "string" || !job.uses.startsWith("./.github/")) continue;
+        const target = localTarget(job.uses, base);
+        if (target === null || !existsSync(target)) continue;
+        if (documentHasCache(target)) {
+          const passed = passedInputs(job.with, context, inputSpecs(read(target), false));
+          if (passed.cache !== false && passed.cache !== "false")
+            failures.push(
+              `${label} job ${name} reaches a cache through ${job.uses} without cache: false`,
+            );
+          visit(target, job.uses.replace(/^\.\//, ""), passed);
+        }
+      }
+    }
+  }
+
+  for (const name of workflows) visit(join(base, ".github/workflows", name), name, {}, true);
   return failures;
 }
 

@@ -450,6 +450,7 @@ jobs:
           ref: ${{ inputs.ref }}
       - uses: ./.github/actions/mobile-runtime-pack
         with:
+          cache: false
           runtime: ${{ matrix.runtime }}
       - name: Stage mobile runtime pack
         run: |

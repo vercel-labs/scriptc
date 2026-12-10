@@ -807,10 +807,10 @@ const decides = (site: string, count: number, fact: string): ProgramScan =>
 
 export const PROGRAM_SCANS: readonly ProgramScan[] = [
   scan(
-    "frontend/lowering/lower-calls.ts#unionFieldCallMayReadReceiver",
+    "frontend/lowering/lower-calls.ts#membersWithReceiverReadingValues",
     1,
     "discovery",
-    "whether a function stored in a union arm's function-valued field can read its call receiver (a method, a non-arrow function spelling `this`, or a function reference), which decides whether that call keeps the checked union dispatch; cached per union arms and member name",
+    "every member name whose stored function values can read their call receiver (a method, a non-arrow function spelling `this`, a reference, including one assigned after construction), which decides whether a call through that field name keeps the checked union dispatch; one pass, cached per lowering pass",
   ),
   scan(
     "frontend/program.ts#voidCallResultReadDiags7",

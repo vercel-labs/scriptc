@@ -55,3 +55,16 @@ const arrow: Small = {
   describe: () => "arrow",
 };
 console.log(arrow.describe ? arrow.describe() : "none");
+
+// A function assigned to the field after the object is built is the
+// member's value when the call runs: the receiver is the object.
+const late: WithA = { name: "late", a: 2 };
+late.run = function () {
+  return this.name;
+};
+console.log(use(late));
+const lateB: WithB = { name: "bee", b: "x" };
+lateB["run"] = function () {
+  return this.name;
+};
+console.log(use(lateB));

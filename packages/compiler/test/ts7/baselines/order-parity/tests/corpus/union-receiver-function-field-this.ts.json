@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/union-receiver-function-field-this.ts"
+ ],
+ "diags": []
+}

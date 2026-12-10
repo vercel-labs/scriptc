@@ -5863,27 +5863,25 @@ function lowerOptionalMemberCall(
   };
 }
 
-const receiverReadCaches = new WeakMap<Lowerer, Map<string, boolean>>();
+const receiverReadMembers = new WeakMap<Lowerer, ReadonlySet<string>>();
 
-/** Whether a function value stored in `name` by the program can read its
- * call receiver: an object-literal method, a non-arrow function that spells
- * `this`, or a reference to a function. Such a value called as
- * `value.name()` sees `value` as `this` in JavaScript, which the static
- * field call (no receiver) cannot pass, so the checked union dispatch has to
- * run instead. Cached per union arms and member name. */
-function unionFieldCallMayReadReceiver(
-  lowerer: Lowerer,
-  arms: readonly ts.Type[],
-  name: string,
-): boolean {
-  let cache = receiverReadCaches.get(lowerer);
-  if (cache === undefined) {
-    cache = new Map<string, boolean>();
-    receiverReadCaches.set(lowerer, cache);
-  }
-  const key = `${name}\0${arms.map((arm) => lowerer.checker.typeToString(arm)).join("\0")}`;
-  const cached = cache.get(key);
+/** The member names whose stored function values can read their call
+ * receiver, found in one pass over the program: an object-literal method, a
+ * non-arrow function spelling `this`, a function reference, and the same
+ * values assigned to `value.name = ...` (or `value["name"] = ...`) after the
+ * object is built. Such a value called as `value.name()` sees `value` as
+ * `this` in JavaScript, which the static field call (no receiver) cannot
+ * pass, so a call through a field of that name keeps the checked union
+ * dispatch. One pass, cached per lowering pass: the answer is a function of
+ * the whole program, not of one union or call site. */
+function membersWithReceiverReadingValues(lowerer: Lowerer): ReadonlySet<string> {
+  const cached = receiverReadMembers.get(lowerer);
   if (cached !== undefined) return cached;
+  const members = new Set<string>();
+  const nameOf = (node: ts.Node | undefined): string | null => {
+    if (node === undefined) return null;
+    return ts.isIdentifier(node) || ts.isStringLiteralLike(node) ? node.text : null;
+  };
   const spellsThis = (expression: ts.Expression): boolean => {
     let found = false;
     const visit = (node: ts.Node): void => {
@@ -5905,50 +5903,49 @@ function unionFieldCallMayReadReceiver(
     ts.forEachChild(expression, visit);
     return found;
   };
-  let answer = false;
+  const readsReceiver = (value: ts.Expression): boolean => {
+    if (ts.isArrowFunction(value)) return false;
+    if (ts.isFunctionExpression(value)) return spellsThis(value);
+    // A reference to a function, or any value the scan cannot name.
+    return true;
+  };
   for (const sf of lowerer.program.getSourceFiles()) {
-    if (answer) break;
     if (sf.isDeclarationFile) continue;
     ts.walkPreorder(sf, (node) => {
-      if (answer) return "stop";
-      if (!ts.isObjectLiteralExpression(node)) return undefined;
-      const member = node.properties.nodes.find((property) => {
-        const propertyName = (property as { name?: ts.PropertyName }).name;
-        if (propertyName === undefined) return false;
-        const text =
-          ts.isIdentifier(propertyName) || ts.isStringLiteralLike(propertyName)
-            ? propertyName.text
-            : null;
-        return text === name;
-      });
-      if (member === undefined) return undefined;
-      const assignable = arms.some((arm) => {
-        try {
-          return lowerer.checker.isTypeAssignableTo(lowerer.checker.getTypeAtLocation(node), arm);
-        } catch {
-          return false;
-        }
-      });
-      if (!assignable) return undefined;
-      if (ts.isMethodDeclaration(member) || ts.isShorthandPropertyAssignment(member)) {
-        answer = true;
-        return "stop";
-      }
-      if (ts.isPropertyAssignment(member)) {
-        const initializer = member.initializer;
-        if (ts.isArrowFunction(initializer)) return undefined;
-        if (!ts.isFunctionExpression(initializer) || spellsThis(initializer)) {
-          answer = true;
-          return "stop";
+      if (ts.isObjectLiteralExpression(node)) {
+        for (const property of node.properties.nodes) {
+          const name = nameOf((property as { name?: ts.Node }).name);
+          if (name === null) continue;
+          if (ts.isPropertyAssignment(property)) {
+            if (readsReceiver(property.initializer)) members.add(name);
+          } else if (ts.isSpreadAssignment(property)) {
+            // A spread can carry the member from anywhere.
+            continue;
+          } else {
+            // A method, an accessor, a shorthand or an unknown member form.
+            members.add(name);
+          }
         }
         return undefined;
       }
-      answer = true;
-      return "stop";
+      if (
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+        node.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+      ) {
+        const left = node.left;
+        if (ts.isPropertyAccessExpression(left)) {
+          if (readsReceiver(node.right)) members.add(left.name.text);
+        } else if (ts.isElementAccessExpression(left)) {
+          const name = nameOf(left.argumentExpression);
+          if (name !== null && readsReceiver(node.right)) members.add(name);
+        }
+      }
+      return undefined;
     });
   }
-  cache.set(key, answer);
-  return answer;
+  receiverReadMembers.set(lowerer, members);
+  return members;
 }
 
 /** A call through a FUNCTION-VALUED FIELD that every arm of a union of
@@ -6016,11 +6013,11 @@ function lowerUnionRecordFieldCall(
   }
   if (fieldType === null) return null;
   // The signature says nothing about a `this` parameter, but a value the
-  // program stores in the member may still read its receiver: a method, or a
-  // non-arrow function spelling `this`, called as `value.name()` sees
-  // `value` as `this`. Only when no such value can flow does the static
-  // call stand.
-  if (unionFieldCallMayReadReceiver(lowerer, parts, name)) return null;
+  // program stores in a member of this name may still read its receiver — a
+  // method, a non-arrow function spelling `this`, a reference, including one
+  // assigned after the object was built. Then `value.name()` runs with
+  // `value` as `this`, which the static call cannot pass.
+  if (membersWithReceiverReadingValues(lowerer).has(name)) return null;
   // The checker's type of the read at this site (a truthiness guard
   // narrows `F | undefined` to `F`); anything but one function keeps the
   // existing union dispatch.

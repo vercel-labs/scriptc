@@ -11,11 +11,16 @@
  * the oracle): parse's interleaved sep/eq scan with its naive
  * partial-match resets and the encodeCheck fast path, unescapeBuffer's
  * UTF-16-code-unit byte truncation, and stringify's encodeStringified
- * value rules. The scans run byte-wise over the runtime's UTF-8 storage —
- * equivalent to Node's code-unit scans for well-formed input, because the
- * machine only assigns meaning to ASCII ('%', '+', hex, and the sep/eq
- * sequences positionally) and UTF-8 multibyte alignment mirrors UTF-16
- * unit alignment. */
+ * value rules. parse's scan runs byte-wise over the runtime's UTF-8
+ * storage while both sequences are ASCII — there the machine only assigns
+ * meaning to ASCII ('%', '+', hex, and the sequences positionally), and an
+ * ASCII sequence cannot begin inside a multibyte character — and over
+ * UTF-16 code units otherwise: two characters may share their UTF-8 lead
+ * byte ('é' C3 A9 and 'è' C3 A8) while staying distinct code units to
+ * Node's scan. Both decoders are length-bounded — a string may come from
+ * outside the process (a POSIX environment variable is raw OS bytes) and
+ * end inside a sequence, which becomes U+FFFD — and the wide scan decodes
+ * the query string only as far as it scans. */
 #include "scr_runtime.h"
 
 #include <math.h>
@@ -55,8 +60,6 @@ static void qb_append(QsBuf *b, const char *bytes, size_t n) {
   b->len += n;
 }
 
-static void qb_push(QsBuf *b, char c) { qb_append(b, &c, 1); }
-
 static void qb_append_str(QsBuf *b, const ScrStr *s) {
   qb_append(b, s->data, s->len);
 }
@@ -76,29 +79,61 @@ static int qs_unhex(unsigned c) {
   return -1;
 }
 
-/* One UTF-8 code point at p (well-formed by the runtime invariant);
- * *adv gets the byte length. */
-static uint32_t qs_utf8_decode(const char *p, size_t *adv) {
-  unsigned char b0 = (unsigned char)p[0];
+/* One code point from the at most `len` bytes at p, with its byte length in
+ * *adv (always 1..len). The runtime's storage is canonical WTF-8, so a lone
+ * surrogate decodes to itself when `surrogates` is set. A string that came
+ * from outside the process is not guaranteed to hold that — a POSIX
+ * environment variable is raw OS bytes (scr_env_get) — so a malformed or
+ * truncated sequence yields U+FFFD and consumes its maximal subpart, and no
+ * read ever goes past the supplied length. */
+static inline uint32_t qs_utf8_next(const unsigned char *p, size_t len, bool surrogates,
+                             size_t *adv) {
+  unsigned char b0 = p[0];
   if (b0 < 0x80) {
     *adv = 1;
     return b0;
   }
-  if (b0 < 0xE0) {
-    *adv = 2;
-    return (uint32_t)((b0 & 0x1Fu) << 6) | ((unsigned char)p[1] & 0x3Fu);
+  int need;
+  unsigned lo = 0x80, hi = 0xBF;
+  if (b0 >= 0xC2 && b0 <= 0xDF) {
+    need = 1;
+  } else if (b0 == 0xE0) {
+    need = 2;
+    lo = 0xA0; /* no overlong */
+  } else if (b0 == 0xED && !surrogates) {
+    need = 2;
+    hi = 0x9F; /* UTF-8: a surrogate is not text */
+  } else if (b0 >= 0xE1 && b0 <= 0xEF) {
+    need = 2;
+  } else if (b0 == 0xF0) {
+    need = 3;
+    lo = 0x90; /* no overlong */
+  } else if (b0 == 0xF4) {
+    need = 3;
+    hi = 0x8F; /* nothing above U+10FFFF */
+  } else if (b0 >= 0xF1 && b0 <= 0xF3) {
+    need = 3;
+  } else { /* a continuation byte, an overlong lead, or 0xF5..0xFF */
+    *adv = 1;
+    return 0xFFFD;
   }
-  if (b0 < 0xF0) {
-    *adv = 3;
-    return (uint32_t)((b0 & 0x0Fu) << 12) |
-           (uint32_t)(((unsigned char)p[1] & 0x3Fu) << 6) |
-           ((unsigned char)p[2] & 0x3Fu);
+  uint32_t cp = b0 & (uint32_t)(0xFFu >> (need + 2));
+  size_t j = 1;
+  for (int k = 0; k < need; k++, j++) {
+    if (j >= len) { /* truncated: the consumed prefix is one maximal subpart */
+      *adv = j;
+      return 0xFFFD;
+    }
+    unsigned c = p[j];
+    unsigned clo = (k == 0) ? lo : 0x80, chi = (k == 0) ? hi : 0xBF;
+    if (c < clo || c > chi) { /* rescan at the offending byte */
+      *adv = j;
+      return 0xFFFD;
+    }
+    cp = (cp << 6) | (c & 0x3Fu);
   }
-  *adv = 4;
-  return (uint32_t)((b0 & 0x07u) << 18) |
-         (uint32_t)(((unsigned char)p[1] & 0x3Fu) << 12) |
-         (uint32_t)(((unsigned char)p[2] & 0x3Fu) << 6) |
-         ((unsigned char)p[3] & 0x3Fu);
+  *adv = j;
+  return cp;
 }
 
 static void qs_utf8_encode(QsBuf *b, uint32_t cp) {
@@ -126,20 +161,22 @@ static void qs_utf8_encode(QsBuf *b, uint32_t cp) {
 
 /* ── unescape (Node's qsUnescape) ────────────────────────────────────── */
 
-/* The string's UTF-16 code units (astral chars split into surrogate
- * pairs) — unescapeBuffer's scan is defined over these, byte-truncation
- * quirk included, so the fallback builds them first. Caller frees. */
-static uint16_t *qs_utf16_units(const ScrStr *s, size_t *out_n) {
-  /* One unit per byte is a safe cap (ASCII 1:1; multibyte shrinks). */
-  uint16_t *units = malloc(sizeof(uint16_t) * (s->len ? s->len : 1));
+/* A string's UTF-16 code units (astral chars split into surrogate pairs)
+ * — unescapeBuffer's scan is defined over these, byte-truncation quirk
+ * included, and the wide parse uses them for the short sequences and for
+ * as much of the query string as it scans. Caller frees. */
+static uint16_t *qs_utf16_units(const char *data, size_t len, size_t *out_n) {
+  /* One unit per byte is a safe cap (ASCII 1:1; anything else shrinks,
+   * a replacement consumes at least one byte as well). */
+  uint16_t *units = malloc(sizeof(uint16_t) * (len ? len : 1));
   if (!units) {
     fputs("scriptc: out of memory\n", stderr);
     abort();
   }
   size_t n = 0, i = 0;
-  while (i < s->len) {
+  while (i < len) {
     size_t adv;
-    uint32_t cp = qs_utf8_decode(s->data + i, &adv);
+    uint32_t cp = qs_utf8_next((const unsigned char *)data + i, len - i, true, &adv);
     i += adv;
     if (cp >= 0x10000) {
       cp -= 0x10000;
@@ -153,54 +190,135 @@ static uint16_t *qs_utf16_units(const ScrStr *s, size_t *out_n) {
   return units;
 }
 
+/* ── the wide scan's query-string units, decoded on demand ───────────── */
+
+/* The wide parse compares the query string's UTF-16 code units, but it
+ * stops at the pair budget, so decoding the whole string up front would
+ * cost up to twice its byte length even when the first pair ends the scan.
+ * This reads the units a chunk at a time, as the scan reaches them, into a
+ * sliding window: a refill first drops the units before the earliest one
+ * the scan can still slice, so a scan holds only the pending key or value
+ * span plus one chunk, however many pairs it has already finished. */
+#define QS_UNIT_CHUNK 256
+
+#ifdef SCR_QS_TEST
+/* Units the wide scan decoded from the query string, and the largest unit
+ * window it allocated, for the bounded-decode and bounded-window tests
+ * (never compiled into a normal build). */
+size_t scr_qs_test_units_decoded;
+size_t scr_qs_test_units_peak_cap;
+#endif
+
+typedef struct {
+  const unsigned char *bytes;
+  size_t len; /* bytes */
+  size_t pos; /* next byte to decode */
+  uint16_t *units; /* units[k] is the unit at index base + k */
+  size_t base; /* index of the first retained unit */
+  size_t have; /* index one past the last decoded unit */
+  size_t cap;  /* window capacity, in units */
+} QsUnitSrc;
+
+/* The unit at index `index`, which the window holds. */
+static inline uint16_t qs_unit_at(const QsUnitSrc *s, size_t index) {
+  return s->units[index - s->base];
+}
+
+/* Makes unit `index` available; false when the string ends before it.
+ * Units before `keep` are no longer read and may be dropped. */
+static bool qs_unit_src_ensure(QsUnitSrc *s, size_t index, size_t keep) {
+  while (s->have <= index && s->pos < s->len) {
+    /* Room for a whole chunk, plus the pair that may straddle its end. */
+    if (s->cap - (s->have - s->base) < QS_UNIT_CHUNK + 2) {
+      if (keep > s->base) { /* slide: drop what the scan is past */
+        size_t drop = (keep < s->have ? keep : s->have) - s->base;
+        memmove(s->units, s->units + drop, sizeof(uint16_t) * (s->have - s->base - drop));
+        s->base += drop;
+      }
+      size_t used = s->have - s->base;
+      if (s->cap - used < QS_UNIT_CHUNK + 2) {
+        size_t cap = s->cap ? s->cap * 2 : QS_UNIT_CHUNK * 2;
+        if (cap < used + QS_UNIT_CHUNK + 2) cap = used + QS_UNIT_CHUNK + 2;
+        uint16_t *grown = realloc(s->units, sizeof(uint16_t) * cap);
+        if (!grown) {
+          fputs("scriptc: out of memory\n", stderr);
+          abort();
+        }
+        s->units = grown;
+        s->cap = cap;
+#ifdef SCR_QS_TEST
+        if (cap > scr_qs_test_units_peak_cap) scr_qs_test_units_peak_cap = cap;
+#endif
+      }
+    }
+    size_t stop = s->have + QS_UNIT_CHUNK;
+    const unsigned char *bytes = s->bytes;
+    uint16_t *units = s->units; /* unit `have` goes to units[have - base] */
+    size_t pos = s->pos, have = s->have, len = s->len, base = s->base;
+    while (pos < len && have < stop) {
+      size_t adv;
+      uint32_t cp = qs_utf8_next(bytes + pos, len - pos, true, &adv);
+      pos += adv;
+      if (cp >= 0x10000) {
+        cp -= 0x10000;
+        units[have++ - base] = (uint16_t)(0xD800 + (cp >> 10));
+        units[have++ - base] = (uint16_t)(0xDC00 + (cp & 0x3FF));
+      } else {
+        units[have++ - base] = (uint16_t)cp;
+      }
+    }
+    s->pos = pos;
+    s->have = have;
+  }
+#ifdef SCR_QS_TEST
+  scr_qs_test_units_decoded = s->have;
+#endif
+  return index < s->have;
+}
+
+/* Appends the window's units [from, to) to the runtime's WTF-8 storage: a
+ * surrogate pair joins into one 4-byte sequence, a lone unit keeps its
+ * three bytes (a separator ending between the halves of a pair splits it,
+ * and Node's slice does the same). */
+static void qs_units_append(QsBuf *b, const QsUnitSrc *s, size_t from, size_t to) {
+  size_t i = from;
+  while (i < to) {
+    uint32_t cp = qs_unit_at(s, i);
+    if (cp >= 0xD800 && cp < 0xDC00 && i + 1 < to) {
+      uint32_t lo = qs_unit_at(s, i + 1);
+      if (lo >= 0xDC00 && lo < 0xE000) {
+        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+        i++;
+      }
+    }
+    i++;
+    char encoded[4];
+    size_t k = scr_wtf8_put(encoded, cp);
+    qb_append(b, encoded, k);
+  }
+}
+
+/* Appends the source slice [from, to): its UTF-8 bytes, or (src non-NULL)
+ * its code units re-encoded to the runtime's WTF-8 storage. */
+static void qs_slice_append(QsBuf *b, const char *bytes, const QsUnitSrc *src,
+                            size_t from, size_t to) {
+  if (to <= from) return;
+  if (src) qs_units_append(b, src, from, to);
+  else qb_append(b, bytes + from, to - from);
+}
+
 /* WHATWG UTF-8 decode with replacement (maximal subpart) — the semantics
- * of Buffer.prototype.toString('utf8') the fallback path ends with. */
+ * of Buffer.prototype.toString('utf8') the fallback path ends with. A lone
+ * surrogate is not UTF-8, so it is one more thing that decodes to U+FFFD. */
 static ScrStr *qs_utf8_replace_decode(const unsigned char *p, size_t n) {
   QsBuf out;
   qb_init(&out);
   size_t i = 0;
   while (i < n) {
-    unsigned char b0 = p[i];
-    if (b0 < 0x80) {
-      qb_push(&out, (char)b0);
-      i++;
-      continue;
-    }
-    int need;
-    unsigned lo = 0x80, hi = 0xBF;
-    if (b0 >= 0xC2 && b0 <= 0xDF) need = 1;
-    else if (b0 == 0xE0) { need = 2; lo = 0xA0; }
-    else if (b0 == 0xED) { need = 2; hi = 0x9F; }
-    else if (b0 >= 0xE1 && b0 <= 0xEF) need = 2;
-    else if (b0 == 0xF0) { need = 3; lo = 0x90; }
-    else if (b0 == 0xF4) { need = 3; hi = 0x8F; }
-    else if (b0 >= 0xF1 && b0 <= 0xF3) need = 3;
-    else { /* 0x80..0xC1, 0xF5..0xFF: never a leading byte */
-      qs_utf8_encode(&out, 0xFFFD);
-      i++;
-      continue;
-    }
-    /* Consume as many valid continuations as exist (maximal subpart):
-     * an invalid or missing continuation replaces the consumed prefix
-     * with ONE U+FFFD and rescans at the offending byte. */
-    uint32_t cp = b0 & (uint32_t)(0xFF >> (need + 2));
-    size_t j = i + 1;
-    int k = 0;
-    bool ok = true;
-    for (; k < need; k++, j++) {
-      if (j >= n) { ok = false; break; }
-      unsigned c = p[j];
-      unsigned clo = (k == 0) ? lo : 0x80, chi = (k == 0) ? hi : 0xBF;
-      if (c < clo || c > chi) { ok = false; break; }
-      cp = (cp << 6) | (c & 0x3F);
-    }
-    if (!ok) {
-      qs_utf8_encode(&out, 0xFFFD);
-      i = j; /* prefix consumed; rescan at the offending byte */
-      continue;
-    }
+    size_t adv;
+    uint32_t cp = qs_utf8_next(p + i, n - i, false, &adv);
+    i += adv;
     qs_utf8_encode(&out, cp);
-    i = j;
   }
   return qb_take(&out);
 }
@@ -209,7 +327,7 @@ static ScrStr *qs_utf8_replace_decode(const unsigned char *p, size_t n) {
  * buffer and its length. Caller frees *out. */
 static unsigned char *qs_unescape_bytes(const ScrStr *s, bool decode_spaces, size_t *out_len) {
   size_t n;
-  uint16_t *units = qs_utf16_units(s, &n);
+  uint16_t *units = qs_utf16_units(s->data, s->len, &n);
   unsigned char *out = malloc(n ? n : 1);
   if (!out) {
     fputs("scriptc: out of memory\n", stderr);
@@ -383,9 +501,14 @@ static bool qs_add_key_val(QsSink *out, ScrStr *key, ScrStr *value,
   return true;
 }
 
-static void qs_parse(QsSink *out, const ScrStr *qs, const ScrStr *sep,
-                     const ScrStr *eq, double max_keys) {
-  if (qs->len == 0) return;
+/* One query-string scan, instantiated once per symbol representation: with
+ * `wide` false it reads UTF-8 bytes (Node's fast path), with `wide` true
+ * the string's UTF-16 code units. Both call sites pass a literal and the
+ * function is inlined, so each instantiation reads its symbols with no
+ * branch of its own. */
+static inline __attribute__((always_inline)) void qs_parse_impl(
+    QsSink *out, const ScrStr *qs, const ScrStr *sep, const ScrStr *eq,
+    double max_keys, bool wide) {
   /* NULL is the default; the frontend resolves Node's falsy rule, so an
    * empty sequence here is an explicitly empty one (String([]) is ''),
    * which never matches. */
@@ -398,8 +521,29 @@ static void qs_parse(QsSink *out, const ScrStr *qs, const ScrStr *sep,
    * decrements forever, exactly like Node's -1 sentinel. */
   double pairs = max_keys > 0 ? max_keys : -1;
 
-  const char *p = qs->data;
+  /* The symbols the scan compares: the query string's UTF-8 bytes, or its
+   * UTF-16 code units (astral characters as surrogate pairs) when a
+   * sequence is not ASCII, which are the units lib/querystring.js compares.
+   * The short sequences decode here; the query string decodes as the scan
+   * reaches it. Caller frees everything decoded. */
   size_t n = qs->len;
+  const char *src_b = qs->data;
+  QsUnitSrc src = {0};
+  const uint16_t *sep_u = NULL, *eq_u = NULL;
+  uint16_t *sep_units = NULL, *eq_units = NULL;
+  if (wide) {
+    size_t sep_n = 0, eq_n = 0;
+    src.bytes = (const unsigned char *)qs->data;
+    src.len = qs->len;
+    sep_units = qs_utf16_units(sep_b, sep_len, &sep_n);
+    eq_units = qs_utf16_units(eq_b, eq_len, &eq_n);
+    sep_len = sep_n;
+    eq_len = eq_n;
+    sep_u = sep_units;
+    eq_u = eq_units;
+  }
+
+  const QsUnitSrc *src_w = wide ? &src : NULL;
   QsBuf key, value;
   qb_init(&key);
   qb_init(&value);
@@ -413,18 +557,29 @@ static void qs_parse(QsSink *out, const ScrStr *qs, const ScrStr *sep,
   int encode_check = 0;
   bool returned = false;
 
-  for (size_t i = 0; i < n; ++i) {
-    unsigned char code = (unsigned char)p[i];
+  for (size_t i = 0;; ++i) {
+    uint32_t code;
+    if (wide) {
+      /* Decodes from the string only as far as the scan has reached, so a
+       * scan that ends at the pair budget leaves the rest undecoded. */
+      /* Every later slice starts at last_pos, and the scan reads on from i. */
+      if (!qs_unit_src_ensure(&src, i, last_pos < i ? last_pos : i)) break;
+      code = qs_unit_at(&src, i);
+    } else {
+      if (i >= n) break;
+      code = (unsigned char)src_b[i];
+    }
 
     /* Try matching the pair separator (e.g. '&'). */
-    if (sep_len > 0 && code == (unsigned char)sep_b[sep_idx]) {
+    if (sep_len > 0 &&
+        code == (wide ? (uint32_t)sep_u[sep_idx] : (uint32_t)(unsigned char)sep_b[sep_idx])) {
       if (++sep_idx == sep_len) {
         /* Key/value pair separator match. */
         size_t end = i - sep_idx + 1;
         if (eq_idx < eq_len) {
           /* No (entire) key/value separator seen. */
           if (last_pos < end) {
-            qb_append(&key, p + last_pos, end - last_pos);
+            qs_slice_append(&key, src_b, src_w, last_pos, end);
           } else if (key.len == 0) {
             /* An empty substring between separators. */
             if (--pairs == 0) { returned = true; break; }
@@ -433,7 +588,7 @@ static void qs_parse(QsSink *out, const ScrStr *qs, const ScrStr *sep,
             continue;
           }
         } else if (last_pos < end) {
-          qb_append(&value, p + last_pos, end - last_pos);
+          qs_slice_append(&value, src_b, src_w, last_pos, end);
         }
 
         if (!qs_add_key_val(out, scr_str_new(key.data, key.len),
@@ -454,11 +609,11 @@ static void qs_parse(QsSink *out, const ScrStr *qs, const ScrStr *sep,
       sep_idx = 0;
       /* Try matching the key/value separator (e.g. '=') if we haven't. */
       if (eq_idx < eq_len) {
-        if (code == (unsigned char)eq_b[eq_idx]) {
+        if (code == (wide ? (uint32_t)eq_u[eq_idx] : (uint32_t)(unsigned char)eq_b[eq_idx])) {
           if (++eq_idx == eq_len) {
             /* Key/value separator match. */
             size_t end = i - eq_idx + 1;
-            if (last_pos < end) qb_append(&key, p + last_pos, end - last_pos);
+            if (last_pos < end) qs_slice_append(&key, src_b, src_w, last_pos, end);
             encode_check = 0;
             last_pos = i + 1;
           }
@@ -480,14 +635,14 @@ static void qs_parse(QsSink *out, const ScrStr *qs, const ScrStr *sep,
           }
         }
         if (code == '+') {
-          if (last_pos < i) qb_append(&key, p + last_pos, i - last_pos);
+          if (last_pos < i) qs_slice_append(&key, src_b, src_w, last_pos, i);
           qb_append(&key, plus, plus_len);
           last_pos = i + 1;
           continue;
         }
       }
       if (code == '+') {
-        if (last_pos < i) qb_append(&value, p + last_pos, i - last_pos);
+        if (last_pos < i) qs_slice_append(&value, src_b, src_w, last_pos, i);
         qb_append(&value, plus, plus_len);
         last_pos = i + 1;
       } else if (!val_encoded) {
@@ -504,12 +659,15 @@ static void qs_parse(QsSink *out, const ScrStr *qs, const ScrStr *sep,
     }
   }
 
+  /* A scan that ran to the end decoded the whole string. */
+  if (wide) n = src.have;
+
   if (!returned) {
     /* Leftover key or value data. */
     bool ended_empty = false;
     if (last_pos < n) {
-      if (eq_idx < eq_len) qb_append(&key, p + last_pos, n - last_pos);
-      else if (sep_idx < sep_len) qb_append(&value, p + last_pos, n - last_pos);
+      if (eq_idx < eq_len) qs_slice_append(&key, src_b, src_w, last_pos, n);
+      else if (sep_idx < sep_len) qs_slice_append(&value, src_b, src_w, last_pos, n);
     } else if (eq_idx == 0 && key.len == 0) {
       ended_empty = true; /* ended on an empty substring */
     }
@@ -521,6 +679,34 @@ static void qs_parse(QsSink *out, const ScrStr *qs, const ScrStr *sep,
   }
   free(key.data);
   free(value.data);
+  free(src.units);
+  free(sep_units);
+  free(eq_units);
+}
+
+/* Whether a sequence holds a byte that is not ASCII: only then does the
+ * byte scan disagree with Node's code-unit scan (see qs_parse). */
+static bool qs_seq_wide(const char *seq, size_t len) {
+  for (size_t i = 0; i < len; i++) {
+    if ((unsigned char)seq[i] >= 0x80) return true;
+  }
+  return false;
+}
+
+static void qs_parse(QsSink *out, const ScrStr *qs, const ScrStr *sep,
+                     const ScrStr *eq, double max_keys) {
+  if (qs->len == 0) return;
+  /* lib/querystring.js compares UTF-16 code units, and UTF-8 bytes agree
+   * with them only for ASCII: 'é' (C3 A9) and 'è' (C3 A8) share their lead
+   * byte, so a byte scan matching 'é' as the sep steps over the 'C3' of
+   * 'è' and never lets 'è' match as the eq. An ASCII sep/eq keeps the byte
+   * fast path, and a scan of either kind is one inlined instantiation. */
+  if (qs_seq_wide(sep ? sep->data : "&", sep ? sep->len : 1) ||
+      qs_seq_wide(eq ? eq->data : "=", eq ? eq->len : 1)) {
+    qs_parse_impl(out, qs, sep, eq, max_keys, true);
+  } else {
+    qs_parse_impl(out, qs, sep, eq, max_keys, false);
+  }
 }
 
 void scr_qs_parse_into(ScrMap *out, const ScrStr *qs, const ScrStr *sep,
@@ -662,16 +848,8 @@ ScrStr *scr_qs_stringify(const ScrDyn *obj, const ScrStr *sep,
   for (size_t i = 0; i < keys->v.arr.len; i++) {
     const ScrStr *k = keys->v.arr.items[i]->v.str;
     ScrDyn *v = qs_member(obj, k);
-    if (!v) goto fail;
+    if (!v) { scr_dyn_release(keys); free(fields.data); return NULL; }
     ScrStr *ks = scr_qs_escape((ScrStr *)k);
-    /* A lone surrogate in the key raises URIError [ERR_INVALID_URI] here:
-     * Node never reaches the next key's read, so stop before any getter
-     * for a later key runs. */
-    if (scr_exc_pending()) {
-      scr_str_release(ks);
-      scr_dyn_release(v);
-      goto fail;
-    }
     if (v->kind == SCR_DYN_ARR) {
       for (size_t j = 0; j < v->v.arr.len; j++) {
         if (fields.len) qb_append(&fields, sep_b, sep_len);
@@ -680,26 +858,12 @@ ScrStr *scr_qs_stringify(const ScrDyn *obj, const ScrStr *sep,
         ScrDyn *item = scr_dyn_arr_at(v, (double)j); /* a hole reads undefined */
         qs_stringify_value(&fields, item);
         scr_dyn_release(item);
-        /* A lone surrogate in an element raises URIError: Node stops
-         * before reading the next element. */
-        if (scr_exc_pending()) {
-          scr_str_release(ks);
-          scr_dyn_release(v);
-          goto fail;
-        }
       }
     } else {
       if (fields.len) qb_append(&fields, sep_b, sep_len);
       qb_append_str(&fields, ks);
       qb_append(&fields, eq_b, eq_len);
       qs_stringify_value(&fields, v);
-      /* A lone surrogate in the value raises URIError: Node stops before
-       * reading the next key. */
-      if (scr_exc_pending()) {
-        scr_str_release(ks);
-        scr_dyn_release(v);
-        goto fail;
-      }
     }
     scr_str_release(ks);
     scr_dyn_release(v);
@@ -710,10 +874,6 @@ ScrStr *scr_qs_stringify(const ScrDyn *obj, const ScrStr *sep,
     return NULL;
   }
   return qb_take(&fields);
-fail:
-  scr_dyn_release(keys);
-  free(fields.data);
-  return NULL;
 }
 
 /* stringify with a custom encodeURIComponent: Node's

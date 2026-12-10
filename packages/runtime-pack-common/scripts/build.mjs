@@ -33,7 +33,7 @@ import {
   packStripsUnwindTables,
 } from "../unwind-units.mjs";
 import { assertPackIcu } from "./pack-icu-check.mjs";
-import { buildLinuxSysroot } from "./sysroot.mjs";
+import { buildSysroot } from "./sysroot.mjs";
 
 const run = promisify(execFile);
 
@@ -888,13 +888,14 @@ async function build() {
     // needs. Zig builds them for the pack's own target and glibc floor, so
     // the stubs carry no symbol newer than the floor the pack promises.
     let sysroot;
-    if (config.platform === "linux") {
+    if (["linux", "darwin", "win32"].includes(config.platform)) {
       if (process.env.SCRIPTC_SYSROOT === "0") {
         process.stdout.write(`skipping the ${packageManifest.name} sysroot (SCRIPTC_SYSROOT=0)\n`);
       } else {
         process.stdout.write(`building ${packageManifest.name} sysroot\n`);
-        sysroot = await buildLinuxSysroot({
-          zig: compiler,
+        sysroot = await buildSysroot({
+          // A Darwin pack builds with clang, so the sysroot names Zig itself.
+          zig: process.env.SCRIPTC_SYSROOT_ZIG ?? (basename(compiler) === "zig" ? compiler : "zig"),
           target: config.target,
           buildRoot,
           outputRoot: stagedOutputRoot,

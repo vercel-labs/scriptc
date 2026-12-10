@@ -20,7 +20,7 @@ export interface BundledSysrootFile {
 }
 
 export interface BundledSysroot {
-  libc: "glibc" | "musl";
+  libc: "glibc" | "musl" | "darwin" | "ucrt";
   version: string;
   /** The program interpreter a dynamic glibc executable names. */
   interpreter?: string;
@@ -48,6 +48,8 @@ export interface BundledLinkOptions {
   frameworks?: readonly string[];
   /** An lld symbol-ordering file for the program's start-up functions. */
   symbolOrderingFile?: string;
+  /** The PE subsystem a Windows executable names. */
+  windowsSubsystem?: "console" | "gui";
 }
 
 export interface BundledLinkPlan {
@@ -68,8 +70,10 @@ const MUSL_LIBRARIES = new Set(["c", "m", "gcc_eh", "unwind"]);
 /** Why this link cannot run through the helper's lld, or null when it can. */
 export function bundledLinkRefusal(options: BundledLinkOptions): string | null {
   const { target, sysroot } = options;
+  if (target.platform === "darwin") return bundledMachORefusal(options);
+  if (target.platform === "win32") return bundledCOFFRefusal(options);
   if (target.platform !== "linux")
-    return `bundled linking supports Linux executables, not ${target.name}`;
+    return `bundled linking supports Linux, macOS and Windows executables, not ${target.name}`;
   if (options.sanitize === true)
     return "--sanitize needs AddressSanitizer's compiler and runtime, which only a system toolchain provides";
   if (options.profileGenerate === true)
@@ -103,6 +107,8 @@ export function bundledLinkRefusal(options: BundledLinkOptions): string | null {
 export function bundledLinkPlan(options: BundledLinkOptions): BundledLinkPlan {
   const refusal = bundledLinkRefusal(options);
   if (refusal !== null) throw new Error(refusal);
+  if (options.target.platform === "darwin") return bundledMachOPlan(options);
+  if (options.target.platform === "win32") return bundledCOFFPlan(options);
   const { target, sysroot } = options;
   const musl = sysroot.libc === "musl";
   const file = (id: RuntimePackSysrootFileId): string => {
@@ -202,4 +208,121 @@ export function useBundledLinker(options: {
           : null,
     };
   return { bundled: true, error: null };
+}
+
+const MACHO_SYSTEM_LIBRARIES = new Set(["System"]);
+const COFF_SYSTEM_LIBRARIES = new Set([
+  "kernel32",
+  "ntdll",
+  "user32",
+  "shell32",
+  "advapi32",
+  "iphlpapi",
+  "ws2_32",
+  "bcrypt",
+  "crypt32",
+]);
+
+function bundledMachORefusal(options: BundledLinkOptions): string | null {
+  if (options.sanitize === true)
+    return "--sanitize needs AddressSanitizer's compiler and runtime, which only a system toolchain provides";
+  if (options.profileGenerate === true)
+    return "--profile-generate needs the compiler's profiling runtime, which only a system toolchain provides";
+  if (options.staticLink === true)
+    return "--static is only supported for Linux executables; macOS executables link libSystem dynamically";
+  if (options.sysroot.libc !== "darwin")
+    return `the ${options.target.name} runtime pack carries a ${options.sysroot.libc} sysroot`;
+  const frameworks = (options.frameworks ?? []).map((name) => `-framework ${name}`);
+  if (frameworks.length !== 0)
+    return `${frameworks[0]} needs the macOS SDK's stubs, which a runtime pack does not carry; install a system toolchain`;
+  const extra = (options.systemLibraries ?? []).filter((name) => !MACHO_SYSTEM_LIBRARIES.has(name));
+  if (extra.length !== 0)
+    return `-l${extra[0]} needs a system library the runtime pack does not carry; install a system toolchain`;
+  const present = new Set(options.sysroot.files.map((file) => file.id));
+  for (const id of ["libSystem.tbd", "libcompiler_rt.a"] as const)
+    if (!present.has(id))
+      return `the ${options.target.name} runtime pack has no ${id}; build the pack with its sysroot or install a system toolchain`;
+  return null;
+}
+
+function bundledMachOPlan(options: BundledLinkOptions): BundledLinkPlan {
+  const { target, sysroot } = options;
+  const file = (id: RuntimePackSysrootFileId): string => {
+    const found = sysroot.files.find((entry) => entry.id === id);
+    if (found === undefined) throw new Error(`the runtime sysroot has no ${id}`);
+    return found.path;
+  };
+  const architecture = target.architecture === "x64" ? "x86_64" : "arm64";
+  const args = [
+    "-arch",
+    architecture,
+    "-platform_version",
+    "macos",
+    target.minimumOs,
+    target.minimumOs,
+    "-e",
+    "_main",
+    "-dynamic",
+    "-dead_strip",
+  ];
+  if (options.strip === true) args.push("-S", "-x");
+  args.push("-o", options.output, ...options.inputs);
+  args.push(file("libSystem.tbd"), file("libcompiler_rt.a"));
+  // arm64 images carry an ad-hoc signature; ld64.lld writes one when asked.
+  if (architecture === "arm64") args.push("-adhoc_codesign");
+  return {
+    flavor: "macho",
+    args,
+    dependencies: [...options.inputs, ...sysroot.files.map((entry) => entry.path)],
+  };
+}
+
+function bundledCOFFRefusal(options: BundledLinkOptions): string | null {
+  if (options.sanitize === true)
+    return "--sanitize needs AddressSanitizer's compiler and runtime, which only a system toolchain provides";
+  if (options.profileGenerate === true)
+    return "--profile-generate needs the compiler's profiling runtime, which only a system toolchain provides";
+  if (options.sysroot.libc !== "ucrt")
+    return `the ${options.target.name} runtime pack carries a ${options.sysroot.libc} sysroot`;
+  const frameworks = (options.frameworks ?? []).map((name) => `-framework ${name}`);
+  if (frameworks.length !== 0)
+    return `${frameworks[0]} needs a platform framework, which a runtime pack does not carry; install a system toolchain`;
+  const extra = (options.systemLibraries ?? []).filter((name) => !COFF_SYSTEM_LIBRARIES.has(name));
+  if (extra.length !== 0)
+    return `-l${extra[0]} needs a system library the runtime pack does not carry; install a system toolchain`;
+  const present = new Set(options.sysroot.files.map((file) => file.id));
+  for (const id of ["crt2.obj", "libmingw32.lib", "compiler_rt.lib"] as const)
+    if (!present.has(id))
+      return `the ${options.target.name} runtime pack has no ${id}; build the pack with its sysroot or install a system toolchain`;
+  return null;
+}
+
+function bundledCOFFPlan(options: BundledLinkOptions): BundledLinkPlan {
+  const { sysroot } = options;
+  const file = (id: RuntimePackSysrootFileId): string => {
+    const found = sysroot.files.find((entry) => entry.id === id);
+    if (found === undefined) throw new Error(`the runtime sysroot has no ${id}`);
+    return found.path;
+  };
+  const args = [
+    "-lldmingw",
+    "-NOLOGO",
+    "-ERRORLIMIT:0",
+    "-MACHINE:X64",
+    `-OUT:${options.output}`,
+    "-ALTERNATENAME:__image_base__=__ImageBase",
+    `-SUBSYSTEM:${options.windowsSubsystem === "gui" ? "WINDOWS" : "CONSOLE"}`,
+    "-STACK:16777216",
+  ];
+  if (options.strip === true) args.push("-DEBUG:NONE");
+  args.push(...options.inputs, file("crt2.obj"), file("libmingw32.lib"), file("zigc.lib"));
+  // compiler-rt, then the UCRT and Win32 import libraries in the manifest's
+  // order, without the start-up files already named.
+  const startup = new Set(["crt2.obj", "libmingw32.lib", "zigc.lib"]);
+  for (const entry of sysroot.files) if (!startup.has(entry.id)) args.push(entry.path);
+  return {
+    flavor: "coff",
+    args,
+    dependencies: [...options.inputs, ...sysroot.files.map((entry) => entry.path)],
+  };
 }

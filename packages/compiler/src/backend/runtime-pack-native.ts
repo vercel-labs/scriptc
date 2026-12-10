@@ -43,7 +43,7 @@ import {
 /** A staged sysroot: the pack's C library files, copied privately for one
  * link. `path` is the staged file. */
 export interface NativeRuntimeSysroot {
-  libc: "glibc" | "musl";
+  libc: "glibc" | "musl" | "darwin" | "ucrt";
   version: string;
   interpreter?: string;
   files: { id: RuntimePackSysrootFileId; path: string }[];

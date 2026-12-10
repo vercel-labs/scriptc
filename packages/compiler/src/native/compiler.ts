@@ -1031,6 +1031,9 @@ export class NativeCompiler {
             profileGenerate: profile?.generate !== undefined,
             systemLibraries: plan.systemLibraries,
             frameworks: ffi?.frameworks ?? [],
+            ...(options.windowsSubsystem === undefined
+              ? {}
+              : { windowsSubsystem: options.windowsSubsystem }),
           });
           cacheable = executableCache?.recordBundled() ?? false;
           runNativeHelperLink(
@@ -1074,12 +1077,25 @@ export class NativeCompiler {
           const refusal = staticExecutableRefusal(target, true, readFileSync(linkMap, "utf8"));
           if (refusal !== null) throw new NativeCodegenError("SC3002", refusal);
         }
-        if (target.platform === "darwin" && optimization === "dev" && !options.strip) {
+        // A host without the Command Line Tools still links; a development
+        // build then simply has no .dSYM.
+        if (
+          target.platform === "darwin" &&
+          optimization === "dev" &&
+          !options.strip &&
+          !bundled &&
+          resolveCommandFile(toolchain.dsymutil) !== null
+        ) {
           runNativeTool(toolchain.dsymutil, [stagedOutput, "-o", stagedOutput + ".dSYM"]);
         }
         if (cacheable) executableCache?.publish(stagedOutput);
       }
-      if (target.platform === "darwin" && optimization === "dev" && !options.strip) {
+      if (
+        target.platform === "darwin" &&
+        optimization === "dev" &&
+        !options.strip &&
+        existsSync(stagedOutput + ".dSYM")
+      ) {
         rmSync(output + ".dSYM", { recursive: true, force: true });
         renameSync(stagedOutput + ".dSYM", output + ".dSYM");
       }

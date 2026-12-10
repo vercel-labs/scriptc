@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { chmod, mkdtemp, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -604,7 +605,7 @@ describe("runtime pack manifests", () => {
     });
   });
 
-  test("a dev build whose link succeeds but cannot run dsymutil names dsymutil", async () => {
+  test("a dev build without dsymutil links and skips the debug symbols", async () => {
     const { root, packagePath } = await fixture();
     const programObject = join(root, "program.o");
     const linker = join(root, "linker.mjs");
@@ -633,14 +634,11 @@ describe("runtime pack manifests", () => {
     });
     expect(plan.darwinDebugSymbols).toBe(true);
 
-    const failure = await linkNativeExecutable(plan, { linker }).then(
-      () => null,
-      (error: unknown) => error as { name?: string; driver?: string; message?: string },
-    );
-    expect(failure?.name).toBe("CcCompileError");
-    expect(failure?.driver).toBe("dsymutil");
-    expect(failure?.message).toContain("dsymutil failed to collect the debug symbols for program:");
-    expect(failure?.message).not.toContain("cannot run the link driver");
+    await linkNativeExecutable(plan, { linker });
+    // The executable is complete; only the debug symbols the host cannot
+    // collect are absent.
+    expect((await stat(join(root, "program"))).size).toBeGreaterThan(0);
+    expect(existsSync(join(root, "program.dSYM"))).toBe(false);
   });
 
   test("a missing driver names the toolchain its target links with", () => {

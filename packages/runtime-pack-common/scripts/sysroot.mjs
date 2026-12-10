@@ -67,18 +67,17 @@ int main() {
 }
 `;
 
-/** The `ld.lld` lines a verbose Zig link printed. */
+/** The linker command lines a verbose Zig link printed. */
 function linkerLines(output) {
-  return output
-    .split(/\r?\n/)
-    .filter((line) => line.startsWith("ld.lld ") || line.startsWith("ld64.lld "));
+  const prefixes = ["ld.lld ", "ld64.lld ", "lld-link ", "zig ld "];
+  return output.split(/\r?\n/).filter((line) => prefixes.some((prefix) => line.startsWith(prefix)));
 }
 
 function linkInputs(line) {
-  return line
-    .split(/\s+/)
-    .slice(1)
-    .filter((token) => !token.startsWith("-"));
+  const tokens = line.trim().split(/\s+/);
+  // A Mach-O link runs `zig ld <ld64 arguments>`.
+  const rest = tokens[0] === "zig" && tokens[1] === "ld" ? tokens.slice(2) : tokens.slice(1);
+  return rest.filter((token) => !token.startsWith("-"));
 }
 
 /** Runs one Zig driver invocation with a private cache and returns the link
@@ -106,9 +105,22 @@ async function probe({ zig, driver, targetArgs, source, output, extra = [], cach
  * a runner of their own architecture, whose strip understands the objects
  * Zig emits for the pack's target. */
 async function stripDebug(source, destination) {
+  const detail = (error) => `${error.stdout ?? ""}${error.stderr ?? ""}`;
+  // LLVM's strip understands every object format the packs ship and keeps
+  // COFF addrsig tables consistent; the host strip is the fallback.
+  try {
+    await run("llvm-strip", ["--strip-debug", source, "-o", destination]);
+    return;
+  } catch (error) {
+    if (!/ENOENT/.test(detail(error))) {
+      await run("strip", ["--strip-debug", source, "-o", destination]).catch((fallback) => {
+        throw new Error(`could not strip ${basename(source)}:\n${detail(fallback).slice(-2000)}`);
+      });
+      return;
+    }
+  }
   await run("strip", ["--strip-debug", source, "-o", destination]).catch((error) => {
-    const text = `${error.stdout ?? ""}${error.stderr ?? ""}`;
-    throw new Error(`could not strip ${basename(source)}:\n${text.slice(-2000)}`);
+    throw new Error(`could not strip ${basename(source)}:\n${detail(error).slice(-2000)}`);
   });
 }
 
@@ -124,9 +136,19 @@ async function stripArchive(zig, source, destination, scratch) {
   try {
     await run(zig, ["ar", "x", source], { cwd: dir });
     for (const name of names) {
+      // An import library also carries the DLL's name as a member; only the
+      // COFF object members have debug information to remove.
+      if (!/\.(?:o|obj)$/i.test(name)) continue;
+      const member = join(dir, name);
+      // A COFF addrsig table indexes the symbol table, which stripping
+      // rewrites; dropping the table keeps the object linkable.
+      const copy = `${member}.addrsig`;
+      await run("llvm-objcopy", ["--remove-section=.llvm_addrsig", member, copy])
+        .then(() => rename(copy, member))
+        .catch(() => undefined);
       const stripped = `${name}.stripped`;
-      await stripDebug(join(dir, name), join(dir, stripped));
-      await rename(join(dir, stripped), join(dir, name));
+      await stripDebug(member, join(dir, stripped));
+      await rename(join(dir, stripped), member);
     }
     await run(zig, ["ar", "rcs", destination, ...names], { cwd: dir });
   } finally {
@@ -242,4 +264,137 @@ function tripleForGlibc(target) {
 function tripleForMusl(target) {
   const arch = target.architecture === "x64" ? "x86_64" : "aarch64";
   return `${arch}-linux-musl`;
+}
+
+/** Zig's library directory, where the Darwin SDK stub lives. */
+async function zigLibDir(zig) {
+  const { stdout } = await run(zig, ["env"]);
+  const match = /\.lib_dir\s*=\s*"([^"]+)"/.exec(stdout);
+  if (match === null) throw new Error(`could not read zig's lib directory from \`${zig} env\``);
+  return match[1];
+}
+
+/** The Mach-O sysroot: the Darwin SDK's linker stub and compiler-rt. Zig's
+ * libSystem.tbd is the MIT-licensed stub it ships instead of Apple's SDK. */
+async function buildDarwinSysroot({ zig, target, buildRoot, outputRoot }) {
+  const architecture = target.architecture === "x64" ? "x86_64" : "aarch64";
+  const cache = join(buildRoot, "zig-sysroot-cache");
+  const probeRoot = join(buildRoot, "zig-sysroot-probe");
+  const sysrootRoot = join(outputRoot, "sysroot");
+  await rm(sysrootRoot, { recursive: true, force: true });
+  await mkdir(sysrootRoot, { recursive: true });
+  await mkdir(probeRoot, { recursive: true });
+  const targetArgs = ["-target", `${architecture}-macos.${target.minimum_os}`];
+  const cSource = join(probeRoot, "probe.c");
+  const cxxSource = join(probeRoot, "probe.cpp");
+  await writeFile(cSource, C_PROBE);
+  await writeFile(cxxSource, CXX_PROBE);
+  const found = new Map();
+  for (const probeSpec of [
+    { driver: "cc", source: cSource, output: join(probeRoot, "probe") },
+    { driver: "c++", source: cxxSource, output: join(probeRoot, "probe-cxx") },
+  ]) {
+    for (const path of await probe({
+      zig,
+      driver: probeSpec.driver,
+      targetArgs,
+      source: probeSpec.source,
+      output: probeSpec.output,
+      cache,
+      cwd: probeRoot,
+    }))
+      found.set(basename(path), path);
+  }
+  const compilerRt = found.get("libcompiler_rt.a");
+  if (compilerRt === undefined)
+    throw new Error(`Zig's link for ${target.name} does not name libcompiler_rt.a`);
+  const tbd = join(await zigLibDir(zig), "libc", "darwin", "libSystem.tbd");
+  const files = [];
+  const tbdDestination = join(sysrootRoot, "libSystem.tbd");
+  await writeFile(tbdDestination, await readFile(tbd));
+  files.push({
+    id: "libSystem.tbd",
+    path: "artifacts/sysroot/libSystem.tbd",
+    sha256: await sha256(tbdDestination),
+    size: (await stat(tbdDestination)).size,
+  });
+  const compilerRtDestination = join(sysrootRoot, "libcompiler_rt.a");
+  await stripArchive(zig, compilerRt, compilerRtDestination, probeRoot);
+  files.push({
+    id: "libcompiler_rt.a",
+    path: "artifacts/sysroot/libcompiler_rt.a",
+    sha256: await sha256(compilerRtDestination),
+    size: (await stat(compilerRtDestination)).size,
+  });
+  await rm(probeRoot, { recursive: true, force: true });
+  await rm(cache, { recursive: true, force: true });
+  return { libc: "darwin", version: target.minimum_os, files };
+}
+
+/** The Windows MinGW/UCRT sysroot: the start-up object, the MinGW runtime,
+ * compiler-rt, and the UCRT and Win32 import libraries the runtime links. */
+async function buildWindowsSysroot({ zig, target, buildRoot, outputRoot }) {
+  const cache = join(buildRoot, "zig-sysroot-cache");
+  const probeRoot = join(buildRoot, "zig-sysroot-probe");
+  const sysrootRoot = join(outputRoot, "sysroot");
+  await rm(sysrootRoot, { recursive: true, force: true });
+  await mkdir(sysrootRoot, { recursive: true });
+  await mkdir(probeRoot, { recursive: true });
+  const cSource = join(probeRoot, "probe.c");
+  await writeFile(cSource, C_PROBE);
+  const inputs = await probe({
+    zig,
+    driver: "cc",
+    targetArgs: ["-target", "x86_64-windows-gnu"],
+    source: cSource,
+    output: join(probeRoot, "probe.exe"),
+    // Every import library the runtime's systemLibraries can ask for.
+    extra: ["-liphlpapi", "-lws2_32", "-ladvapi32", "-lbcrypt", "-lcrypt32"],
+    cache,
+    cwd: probeRoot,
+  });
+  const files = [];
+  const seen = new Set();
+  // Import libraries carry a linker index that a strip/re-archive cycle does
+  // not preserve; only the MinGW runtime archives are rebuilt.
+  const strippedArchives = new Set(["libmingw32.lib", "zigc.lib", "compiler_rt.lib"]);
+  for (const source of inputs) {
+    const name = basename(source);
+    // The probe's own object and the sanitizer archive are not link inputs of
+    // a scriptc executable.
+    if (!name.endsWith(".lib") && !name.endsWith(".obj")) continue;
+    if (name.startsWith("probe") || name === "ubsan_rt.lib" || name === "w.lib") continue;
+    if (seen.has(name)) continue;
+    seen.add(name);
+    const destination = join(sysrootRoot, name);
+    if (name.endsWith(".lib")) {
+      if (strippedArchives.has(name)) await stripArchive(zig, source, destination, probeRoot);
+      else await writeFile(destination, await readFile(source));
+    } else await stripDebug(source, destination);
+    files.push({
+      id: name,
+      path: `artifacts/sysroot/${name}`,
+      sha256: await sha256(destination),
+      size: (await stat(destination)).size,
+    });
+  }
+  if (!seen.has("crt2.obj") || !seen.has("libmingw32.lib") || !seen.has("compiler_rt.lib"))
+    throw new Error(`Zig's link for ${target.name} does not name the MinGW startup files`);
+  await rm(probeRoot, { recursive: true, force: true });
+  await rm(cache, { recursive: true, force: true });
+  return { libc: "ucrt", version: "10.0", files };
+}
+
+/** Builds the sysroot for a pack target's object format. */
+export async function buildSysroot(options) {
+  switch (options.target.object_format) {
+    case "elf":
+      return buildLinuxSysroot(options);
+    case "macho":
+      return buildDarwinSysroot(options);
+    case "coff":
+      return buildWindowsSysroot(options);
+    default:
+      throw new Error(`no sysroot for ${options.target.name}`);
+  }
 }

@@ -39,7 +39,7 @@ runs:
         path: |
           packages/runtime-${{ inputs.target }}/artifacts
           packages/runtime-${{ inputs.target }}/runtime-pack.json
-        key: runtime-v1-${{ inputs.target }}-${{ steps.host.outputs.image }}-${{ steps.host.outputs.zig }}-${{ hashFiles('.node-version', '.github/actions/native-packages/action.yml', '.github/actions/llvm-linux/action.yml', 'packages/runtime/package.json', 'packages/runtime/LICENSE', 'packages/runtime/src/**', 'packages/runtime/vendor/**', 'packages/runtime-*/package.json', 'packages/runtime-*/scripts/**', 'packages/runtime-*/*.mjs', 'packages/runtime-*/*.h', 'packages/runtime-pack-common/profiles/**', 'native/llvm-codegen/**', 'packages/llvm-*/package.json', 'packages/llvm-*/scripts/**', 'packages/runtime/vendor/quickjs-ng/**', 'packages/runtime/src/scr_ieee754.*') }}
+        key: runtime-v1-${{ inputs.target }}-${{ steps.host.outputs.image }}-${{ steps.host.outputs.zig }}-${{ hashFiles('.node-version', '.github/actions/native-packages/action.yml', '.github/actions/llvm-linux/action.yml', 'packages/runtime/package.json', 'packages/runtime/LICENSE', 'packages/runtime/src/**', 'packages/runtime/vendor/**', 'packages/runtime-*/package.json', 'packages/runtime-*/scripts/**', 'packages/runtime-*/*.mjs', 'packages/runtime-*/*.h', 'packages/runtime-pack-common/notices/**', 'packages/runtime-pack-common/scripts/sysroot.mjs', 'packages/runtime-pack-common/profiles/**', 'native/llvm-codegen/**', 'packages/llvm-*/package.json', 'packages/llvm-*/scripts/**', 'packages/runtime/vendor/quickjs-ng/**', 'packages/runtime/src/scr_ieee754.*') }}
     # ICU's release archives are the one build input the pack build downloads
     # (packages/runtime-pack-common/scripts/icu-inputs.mjs). They are cached
     # apart from the built pack and keyed by their pins alone, so a pack whose
@@ -58,6 +58,10 @@ runs:
       if: runner.os == 'macOS' && inputs.helper == 'true' && steps.helper.outputs.cache-hit != 'true'
       shell: bash
       run: brew install llvm@22
+    # The Darwin runtime pack builds with clang but ships a Zig-built
+    # sysroot (libSystem.tbd and compiler-rt).
+    - uses: ./.github/actions/zig
+      if: runner.os == 'macOS' && inputs.runtime == 'true'
     - name: Build LLVM helper
       if: inputs.helper == 'true' && steps.helper.outputs.cache-hit != 'true'
       shell: bash
@@ -73,7 +77,7 @@ runs:
         if test "$RUNNER_OS" = Linux; then
           CC=zig AR=zig pnpm --filter "@scriptc/runtime-$SCRIPTC_PACKAGE_TARGET" build:native
         else
-          pnpm --filter "@scriptc/runtime-$SCRIPTC_PACKAGE_TARGET" build:native
+          SCRIPTC_SYSROOT_ZIG=zig pnpm --filter "@scriptc/runtime-$SCRIPTC_PACKAGE_TARGET" build:native
         fi
     # Saved right after the build, and only by a build that downloaded both
     # archives (a pack without ICU downloads neither).

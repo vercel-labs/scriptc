@@ -19,6 +19,7 @@ export type NativeTargetName =
   | "linux-x64-musl"
   | "linux-arm64-musl"
   | "wasm32-wasi"
+  | "wasm32-wasip2"
   | "ios-arm64"
   | "ios-simulator-arm64"
   | "android-arm64";
@@ -552,6 +553,16 @@ export const WASM32_WASI_TARGET: NativeTargetSpec = {
   runtimePackPackage: "@scriptc/runtime-wasm32-wasi",
 };
 
+/** WASI 0.2: the same preview1 core emission as wasm32-wasi, wrapped into
+ * a component with the pinned preview1 adapter after the link
+ * (wasi-component.ts). The component imports the `wasi:*@0.2.x` interfaces
+ * a component-model host serves, where the core module would need a
+ * preview1 host directly. */
+export const WASM32_WASIP2_TARGET: NativeTargetSpec = {
+  ...WASM32_WASI_TARGET,
+  name: "wasm32-wasip2",
+};
+
 export const IOS_ARM64_TARGET: NativeTargetSpec = {
   ...MACOS_ARM64_TARGET,
   name: "ios-arm64",
@@ -591,6 +602,7 @@ export const NATIVE_TARGETS = [
   LINUX_X64_MUSL_TARGET,
   LINUX_ARM64_MUSL_TARGET,
   WASM32_WASI_TARGET,
+  WASM32_WASIP2_TARGET,
   IOS_ARM64_TARGET,
   IOS_SIMULATOR_ARM64_TARGET,
   ANDROID_ARM64_TARGET,
@@ -710,6 +722,9 @@ function requestedTarget(
     case "wasm32-wasi":
     case "wasm32-unknown-wasi":
       return WASM32_WASI_TARGET;
+    case "wasm32-wasip2":
+    case "wasm32-unknown-wasip2":
+      return WASM32_WASIP2_TARGET;
     case "x86_64-windows-gnu":
     case "x86_64-pc-windows-msvc":
       return WINDOWS_X64_MSVC_TARGET;

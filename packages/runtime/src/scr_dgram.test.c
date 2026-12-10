@@ -188,6 +188,111 @@ int main(void) {
     printf("the wake predicate covers deliverable work only\n");
   }
 
+#ifndef _WIN32
+  /* The unix-dgram addon's connect() address is a strncpy of the name into
+   * sun_path: at most sizeof(sun_path) - 1 bytes, stopping at the first NUL.
+   * A longer name, or one carrying a NUL, therefore dials the shorter name
+   * its first bytes spell. Each case below binds a live socket at that
+   * shorter name and expects the datagram to arrive there. */
+  {
+    enum { SCR_DGRAM_TEST_MAX = sizeof(((struct sockaddr_un *)0)->sun_path) };
+    char dir[] = "/tmp/scriptc-dgram-path-XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    char full[SCR_DGRAM_TEST_MAX + 4];
+    int base = snprintf(full, sizeof full, "%s/", dir);
+    assert(base > 0 && (size_t)base < SCR_DGRAM_TEST_MAX);
+    size_t max_len = (size_t)SCR_DGRAM_TEST_MAX - 1; /* the addon's width */
+    memset(full + base, 's', max_len - (size_t)base);
+    full[max_len] = '\0';
+
+    int listener = (int)socket(AF_UNIX, SOCK_DGRAM, 0);
+    assert(listener >= 0);
+    struct sockaddr_un bound;
+    memset(&bound, 0, sizeof bound);
+    bound.sun_family = AF_UNIX;
+    memcpy(bound.sun_path, full, max_len);
+    assert(bind(listener, (struct sockaddr *)&bound, sizeof bound) == 0);
+
+    ScrBytes *payload = scr_bytes_from_data((const uint8_t *)"boundary", 8);
+    char got[16];
+
+    /* The full-width name itself. */
+    ScrStr *max_name = scr_str_new(full, max_len);
+    int fd = (int)scr_dgram_unix_socket();
+    assert(fd >= 0);
+    assert(scr_dgram_unix_connect((double)fd, max_name) == 0);
+    assert(scr_dgram_unix_send((double)fd, payload) == 0);
+    assert(recv(listener, got, sizeof got, 0) == 8);
+    assert(memcmp(got, "boundary", 8) == 0);
+    assert(scr_dgram_unix_close((double)fd) == 0);
+    scr_str_release(max_name);
+
+    /* One and two bytes past it keep only the first sun_path - 1 bytes, the
+     * addon's truncation, so the same socket receives them. */
+    for (size_t extra = 1; extra <= 2; extra++) {
+      memcpy(full + max_len, "xy", extra);
+      ScrStr *long_name = scr_str_new(full, max_len + extra);
+      int long_fd = (int)scr_dgram_unix_socket();
+      assert(long_fd >= 0);
+      assert(scr_dgram_unix_connect((double)long_fd, long_name) == 0);
+      assert(scr_dgram_unix_send((double)long_fd, payload) == 0);
+      assert(recv(listener, got, sizeof got, 0) == 8);
+      assert(memcmp(got, "boundary", 8) == 0);
+      assert(scr_dgram_unix_close((double)long_fd) == 0);
+      scr_str_release(long_name);
+    }
+    full[max_len] = '\0'; /* the loop wrote past the full-width name */
+
+    /* A truncated name nothing listens at is the addon's ENOENT, not a
+     * refusal of the longer name it was given. */
+    char other[SCR_DGRAM_TEST_MAX + 2];
+    int other_base = snprintf(other, sizeof other, "%s/", dir);
+    assert(other_base > 0 && (size_t)other_base < max_len);
+    memset(other + other_base, 't', max_len - (size_t)other_base);
+    other[max_len] = 'x';
+    ScrStr *other_name = scr_str_new(other, max_len + 1);
+    int other_fd = (int)scr_dgram_unix_socket();
+    assert(other_fd >= 0);
+    assert(scr_dgram_unix_connect((double)other_fd, other_name) == -(double)ENOENT);
+    assert(scr_dgram_unix_close((double)other_fd) == 0);
+    scr_str_release(other_name);
+
+    /* A live name, then a NUL and more bytes: the addon stops at the NUL, so
+     * the datagram reaches the live socket. */
+    char prefix[64];
+    int prefix_len = snprintf(prefix, sizeof prefix, "%s/n", dir);
+    assert(prefix_len > 0 && (size_t)prefix_len < max_len);
+    int live = (int)socket(AF_UNIX, SOCK_DGRAM, 0);
+    assert(live >= 0);
+    struct sockaddr_un live_bound;
+    memset(&live_bound, 0, sizeof live_bound);
+    live_bound.sun_family = AF_UNIX;
+    memcpy(live_bound.sun_path, prefix, (size_t)prefix_len);
+    assert(bind(live, (struct sockaddr *)&live_bound, sizeof live_bound) == 0);
+    char nul_name[SCR_DGRAM_TEST_MAX + 2];
+    memcpy(nul_name, prefix, (size_t)prefix_len);
+    nul_name[prefix_len] = '\0';
+    memset(nul_name + prefix_len + 1, 'z', 4);
+    ScrStr *nul_str = scr_str_new(nul_name, (size_t)prefix_len + 5);
+    int nul_fd = (int)scr_dgram_unix_socket();
+    assert(nul_fd >= 0);
+    assert(scr_dgram_unix_connect((double)nul_fd, nul_str) == 0);
+    assert(scr_dgram_unix_send((double)nul_fd, payload) == 0);
+    assert(recv(live, got, sizeof got, 0) == 8);
+    assert(memcmp(got, "boundary", 8) == 0);
+    assert(scr_dgram_unix_close((double)nul_fd) == 0);
+    scr_str_release(nul_str);
+
+    close(live);
+    close(listener);
+    scr_bytes_release(payload);
+    assert(unlink(full) == 0);
+    assert(unlink(prefix) == 0);
+    assert(rmdir(dir) == 0);
+    printf("the unix datagram dial truncates and NUL-stops the name as the addon does\n");
+  }
+#endif
+
   scr_dgram_unregister(live); /* the registry reference was the last one */
   printf("a key no socket owns is not read as a socket\n");
   printf("bind({ fd }) adopts the descriptor with the poller up\n");

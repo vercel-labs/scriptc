@@ -17682,6 +17682,10 @@ static bool scr_dyn_number_coerce_js_held(const ScrDyn *d, double *out) {
     for (int i = 0; i < 2; i++) {
       const ScrDyn *owner = scr_dyn_property_owner(d, hint[i], strlen(hint[i]));
       ScrDyn *m = owner ? scr_dyn_obj_read(d, hint[i], strlen(hint[i])) : NULL;
+      /* A throwing accessor on either method ends the conversion here: NULL
+       * means the read failed, not that the method is absent, so the other
+       * method must not run and replace the pending error. */
+      if (scr_exc_pending()) { scr_dyn_release(m); return false; }
       if (!m) {
         if (scr_dyn_has_object_prototype(d) && i == 0) {
           /* Inherited Object.prototype.valueOf returns the object, so the

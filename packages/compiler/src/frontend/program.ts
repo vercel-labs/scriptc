@@ -9571,6 +9571,111 @@ interface PreflightGate {
   admittedOpinions: readonly AdmittedOpinion[];
 }
 
+/** A JavaScript class field's computed name that folds to a symbol the
+ * class-field lowering can key: `Symbol.for(<constant>)`, `Symbol(<constant>)`,
+ * or a module-level `const` holding one. TS1166 rejects the form TypeScript
+ * requires (`unique symbol`), but Node evaluates the key at class-definition
+ * time and the lowering keys the field by the same value. */
+function jsSymbolKeyedClassName(program: ts.Program, d: ts.Diagnostic): boolean {
+  if (d.fileName === undefined || d.pos === undefined) return false;
+  const sf = program.getSourceFile(d.fileName);
+  if (sf === undefined) return false;
+  const checker = program.getTypeChecker();
+  /** A string argument a Symbol() call can fold: a literal, a template of
+   * literals, or a `+` of those. */
+  const constantString = (e: ts.Expression, seen: Set<ts.Symbol>): boolean => {
+    let node = e;
+    while (ts.isParenthesizedExpression(node)) node = node.expression;
+    if (ts.isStringLiteralLike(node)) return true;
+    if (ts.isTemplateExpression(node))
+      return node.templateSpans.nodes.every((span) =>
+        constantString(span.expression, new Set(seen)),
+      );
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken)
+      return constantString(node.left, new Set(seen)) && constantString(node.right, new Set(seen));
+    if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) {
+      const name = ts.isPropertyAccessExpression(node) ? node.name : node;
+      if (!ts.isIdentifier(name)) return false;
+      const symbol = checker.getSymbolAtLocation(name);
+      if (symbol === undefined || seen.has(symbol)) return false;
+      seen.add(symbol);
+      const decl = symbol.valueDeclaration;
+      return (
+        decl !== undefined &&
+        ts.isVariableDeclaration(decl) &&
+        decl.initializer !== undefined &&
+        (ts.getCombinedNodeFlags(decl) & ts.NodeFlags.Const) !== 0 &&
+        ts.isVariableStatement(decl.parent?.parent) &&
+        ts.isSourceFile(decl.parent?.parent?.parent) &&
+        constantString(decl.initializer, seen)
+      );
+    }
+    return false;
+  };
+  /** An expression whose value is a symbol: a literal Symbol() call, or a
+   * module-level const holding one. A string key is NOT a symbol key and
+   * keeps tsc's TS1166. */
+  const symbolKey = (e: ts.Expression, seen: Set<ts.Symbol>): boolean => {
+    let node = e;
+    while (ts.isParenthesizedExpression(node)) node = node.expression;
+    if (ts.isCallExpression(node)) {
+      const callee = node.expression;
+      if (
+        ts.isPropertyAccessExpression(callee) &&
+        !callee.questionDotToken &&
+        ts.isIdentifier(callee.expression) &&
+        callee.expression.text === "Symbol" &&
+        callee.name.text === "for"
+      )
+        return (
+          node.arguments.nodes.length === 1 &&
+          constantString(node.arguments.nodes[0]!, new Set(seen))
+        );
+      if (ts.isIdentifier(callee) && callee.text === "Symbol")
+        return (
+          node.arguments.nodes.length === 0 ||
+          (node.arguments.nodes.length === 1 &&
+            constantString(node.arguments.nodes[0]!, new Set(seen)))
+        );
+      return false;
+    }
+    const name = ts.isPropertyAccessExpression(node)
+      ? node.name
+      : ts.isIdentifier(node)
+        ? node
+        : undefined;
+    if (name === undefined || !ts.isIdentifier(name)) return false;
+    const symbol = checker.getSymbolAtLocation(name);
+    if (symbol === undefined || seen.has(symbol)) return false;
+    seen.add(symbol);
+    const decl = symbol.valueDeclaration;
+    if (
+      decl === undefined ||
+      !ts.isVariableDeclaration(decl) ||
+      decl.initializer === undefined ||
+      !(ts.getCombinedNodeFlags(decl) & ts.NodeFlags.Const)
+    )
+      return false;
+    // Module level only: a fresh symbol per call would give the field a
+    // different key each evaluation, which the class layout cannot carry.
+    return (
+      ts.isVariableStatement(decl.parent?.parent) &&
+      ts.isSourceFile(decl.parent?.parent?.parent) &&
+      symbolKey(decl.initializer, seen)
+    );
+  };
+  let folds = false;
+  ts.walkPreorder(sf, (node) => {
+    if (folds) return "stop";
+    if (!ts.isComputedPropertyName(node) || !ts.isPropertyDeclaration(node.parent))
+      return undefined;
+    if (!(node.pos <= d.pos! && d.pos! <= node.end)) return undefined;
+    folds = symbolKey(node.expression, new Set());
+    return "stop";
+  });
+  return folds;
+}
+
 function preflightGate7(load: LoadResult): PreflightGate {
   const { program, entry } = load;
   const diags: ScrDiagnostic[] = [];
@@ -9582,6 +9687,16 @@ function preflightGate7(load: LoadResult): PreflightGate {
     const file = d.fileName ?? entry.fileName;
     const start = d.fileName !== undefined ? d.pos : 0;
     const end = d.fileName !== undefined ? d.end : 0;
+    // A JavaScript class field keyed by a stable symbol: Node defines the
+    // property, the lowering keys it by the same symbol, and only tsc's
+    // `unique symbol` opinion rejects the spelling.
+    if (
+      d.code === 1166 &&
+      d.fileName !== undefined &&
+      isJsSourceFileName(d.fileName) &&
+      jsSymbolKeyedClassName(program, d)
+    )
+      return null;
     // A JavaScript class may redeclare an inherited field without an
     // initializer: Node defines the own property again as undefined at this
     // class's field position. TypeScript's TS2612 asks for an initializer;

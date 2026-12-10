@@ -8211,6 +8211,21 @@ function lowerClassHasOwnPropertyCall(
   const info = sym ? lowerer.classBySymbol.get(sym) : undefined;
   if (!info || !info.decl) return null; // builtin/runtime classes keep the fence
   const key = argNode.text;
+  // A reflective class's own properties are its live table, not the
+  // declared member list: a key reflection added or replaced is own.
+  if (info.reflectiveStatics) {
+    const loc = locOf(call);
+    return {
+      kind: "libCall",
+      fn: "dyn.hasOwn",
+      args: [
+        lowerer.lowerExprExpecting(access.expression, DYN),
+        { kind: "strLit", value: key, type: STRING, loc },
+      ],
+      type: BOOL,
+      loc,
+    };
+  }
   const own = new Set(["prototype", "name", "length"]);
   for (const m of info.decl.members.nodes) {
     const isStatic =
@@ -11798,9 +11813,15 @@ function lowerObjectStaticCall(
       !call.arguments.nodes.some(ts.isSpreadElement)
     ) {
       const target = tryLowerExpression(lowerer, call.arguments.nodes[0]!);
+      // A class value's own statics are a dynamic property table: assigning
+      // onto the constructor defines the source's keys on it, exactly as
+      // Node does (`Object.assign(C, { [key]: value })`).
       if (
         target &&
-        ((target.type.kind === "func" && lowerer.dynConvertible(target.type)) ||
+        ((target.type.kind === "classval" &&
+          lowerer.classes.get(target.type.className) !== undefined &&
+          lowerer.classes.get(target.type.className)!.def.runtime !== true) ||
+          (target.type.kind === "func" && lowerer.dynConvertible(target.type)) ||
           (target.type.kind === "object" && lowerer.dynConvertible(target.type)))
       ) {
         const loc = locOf(call);

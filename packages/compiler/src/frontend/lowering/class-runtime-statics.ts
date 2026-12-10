@@ -221,3 +221,17 @@ export function initializeRuntimeStatics(
   }
   return { kind: "seqExpr", stmts: statements, result: receiver, type: receiver.type, loc };
 }
+
+/** Whether reflection can replace or add the static `name` on the class
+ * object `info` reads through: some class from `info` up to the collected
+ * declarer (inclusive) keeps a live table because reflection mutates it
+ * (`reflectiveStatics`, lower-classes definedThroughReflection). A call or
+ * read must then ask the class value's table, which resolves the name
+ * through the same chain Node does. */
+export function reflectiveStaticPath(info: ClassInfo, declarer: ClassInfo | null): boolean {
+  for (let current: ClassInfo | null = info; current; current = current.base) {
+    if (current.reflectiveStatics) return true;
+    if (current === declarer) break;
+  }
+  return false;
+}

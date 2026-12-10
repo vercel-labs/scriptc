@@ -58,3 +58,20 @@ function via(base: Storer, target: any, value: number): void {
 }
 via(sub, virtual, 1.5);
 console.log("virtual", virtual.size);
+
+class StoreBase {
+  length: number;
+
+  constructor(value: any) {
+    this.length = 0;
+    (this as any).length = value;
+  }
+}
+
+class StoreSub extends StoreBase {
+  constructor() {
+    super(1);
+  }
+}
+
+console.log("constructor", new StoreBase(1).length, new StoreBase(2.5).length, new StoreSub().length);

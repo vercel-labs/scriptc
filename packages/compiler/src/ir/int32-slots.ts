@@ -1248,16 +1248,26 @@ export function dynamicStoreWrites(
     });
   if (raw.length === 0) return [];
   const functions = new Map(mod.functions.map((fn) => [fn.name, fn]));
-  // Direct calls: callee → its callers and the arguments they pass.
-  const calls = new Map<string, { caller: string; args: IrExpr[] }[]>();
+  // Every caller: a direct call (a `super()` call passes the instance first,
+  // like any constructor call) and a `new`, whose arguments follow the
+  // instance parameter.
+  type CallSite = { caller: string; args: IrExpr[]; offset: number };
+  const calls = new Map<string, CallSite[]>();
   const callScan = nodes?.scan(CALL_KINDS);
   for (const fn of mod.functions)
     walkFunction(fn, callScan, {
       expr: (e) => {
-        if (e.kind !== "call") return;
-        const site = { caller: fn.name, args: e.args };
-        const list = calls.get(e.callee);
-        if (list === undefined) calls.set(e.callee, [site]);
+        let callee: string;
+        let site: CallSite;
+        if (e.kind === "call") {
+          callee = e.callee;
+          site = { caller: fn.name, args: e.args, offset: 0 };
+        } else if (e.kind === "new") {
+          callee = `%${e.className}.constructor`;
+          site = { caller: fn.name, args: e.args, offset: 1 };
+        } else return;
+        const list = calls.get(callee);
+        if (list === undefined) calls.set(callee, [site]);
         else list.push(site);
       },
     });
@@ -1352,7 +1362,7 @@ export function dynamicStoreWrites(
     const values = new Map<IrExpr, DynamicStoreValue>();
     let ok = true;
     for (const site of sites) {
-      const arg = site.args[index];
+      const arg = site.args[index - site.offset];
       const resolved = arg === undefined ? null : resolveValue(site.caller, arg, depth + 1);
       if (resolved === null) {
         ok = false;

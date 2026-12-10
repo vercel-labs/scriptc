@@ -282,3 +282,30 @@ test("a branching forwarding chain resolves in linear time", async () => {
   // The same program needs 2^26 parameter expansions without the memo.
   expect(elapsed).toBeLessThan(10_000);
 }, 30_000);
+
+test("a constructor called by new and super() keeps the field a double", async () => {
+  // The super() call passes an int32, and a `new` of the same constructor
+  // passes a fraction: every caller is an argument source.
+  const source = `
+class Box {
+  length: number;
+  constructor(value: any) {
+    this.length = 0;
+    (this as any).length = value;
+  }
+}
+class Sub extends Box {
+  constructor() {
+    super(1);
+  }
+}
+new Box(1);
+new Box(2.5);
+new Sub();
+console.log(new Box(1).length, new Box(2.5).length);
+`;
+  const { llvm } = await llvmOf(source);
+  const layout = /^%sc_o_Box = type [^\n]*/m.exec(llvm);
+  expect(layout, "no Box struct in the LLVM module").not.toBeNull();
+  expect(layout![0]).toContain("double");
+});

@@ -1030,3 +1030,72 @@ test("a virtual call through a base class reaches an override's parameter", () =
   ]);
   expect(analyzeInt32Slots(module).isField("C", "a")).toBe(false);
 });
+
+test("a constructor parameter is proven only from every new and super() caller", () => {
+  // `%Base.constructor` is called by `super(1)` and by `new Base(2.5)`. The
+  // super call alone would prove the parameter an int32.
+  const classes = [cls("Base", []), cls("Sub", [], "Base"), cls("C", ["b"])];
+  const view: IrExpr = { loc, kind: "dynFrom", value: ref("c", obj("C")), type: DYN };
+  const base = fn(
+    "%Base.constructor",
+    [
+      { id: "self", type: obj("Base") },
+      { id: "v", type: DYN },
+    ],
+    [
+      libCall("dyn.keySet", [
+        view,
+        { loc, kind: "strLit", value: "b", type: STRING },
+        ref("v", DYN),
+      ]),
+    ],
+  );
+  const sub = fn(
+    "%Sub.constructor",
+    [{ id: "self", type: obj("Sub") }],
+    [
+      stmt(
+        call(
+          "%Base.constructor",
+          [ref("self", obj("Base")), { loc, kind: "dynFrom", value: num(1), type: DYN }],
+          VOID,
+        ),
+      ),
+    ],
+  );
+  const module = mod(classes, [
+    base,
+    sub,
+    fn(
+      "init",
+      [
+        { id: "c", type: obj("C") },
+        { id: "s", type: obj("Sub") },
+      ],
+      [
+        set(ref("c", obj("C")), "C", "b", num(1)),
+        stmt(call("%Sub.constructor", [ref("s", obj("Sub"))], VOID)),
+        stmt(newOf("Base", [{ loc, kind: "dynFrom", value: num(2.5), type: DYN }])),
+      ],
+    ),
+  ]);
+  expect(analyzeInt32Slots(module).isField("C", "b")).toBe(false);
+  // The same constructor without the fractional `new` keeps the field.
+  const onlyInts = mod(classes, [
+    base,
+    sub,
+    fn(
+      "init",
+      [
+        { id: "c", type: obj("C") },
+        { id: "s", type: obj("Sub") },
+      ],
+      [
+        set(ref("c", obj("C")), "C", "b", num(1)),
+        stmt(call("%Sub.constructor", [ref("s", obj("Sub"))], VOID)),
+        stmt(newOf("Base", [{ loc, kind: "dynFrom", value: num(2), type: DYN }])),
+      ],
+    ),
+  ]);
+  expect(analyzeInt32Slots(onlyInts).isField("C", "b")).toBe(true);
+});

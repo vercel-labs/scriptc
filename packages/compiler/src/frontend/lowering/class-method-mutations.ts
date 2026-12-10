@@ -546,10 +546,11 @@ export function collectClassMethodMutations(
       ) {
         const rhs = withoutParenthesesAssertionsNonNull(node.right);
         const asynchronous =
-          (ts.isFunctionExpression(rhs) || ts.isArrowFunction(rhs) || ts.isMethodDeclaration(rhs)) &&
-          rhs.modifiers?.nodes.some(
-            (modifier) => modifier.kind === ts.SyntaxKind.AsyncKeyword,
-          ) === true;
+          (ts.isFunctionExpression(rhs) ||
+            ts.isArrowFunction(rhs) ||
+            ts.isMethodDeclaration(rhs)) &&
+          rhs.modifiers?.nodes.some((modifier) => modifier.kind === ts.SyntaxKind.AsyncKeyword) ===
+            true;
         if (!asynchronous) lowerer.prototypeMethodSyncReplaced.add(node.left.name.text);
       }
       // Object.getPrototypeOf(value) can answer an error's prototype, and
@@ -558,16 +559,22 @@ export function collectClassMethodMutations(
       // marker test alone misses, so the instanceof fallback stays.
       if (ts.isCallExpression(node)) {
         const callee = withoutParenthesesAssertionsNonNull(node.expression);
-        if (
+        const owner =
           ts.isPropertyAccessExpression(callee) &&
-          ts.isIdentifier(withoutParenthesesAssertionsNonNull(callee.expression)) &&
-          lowerer.isStdlibGlobal(
-            withoutParenthesesAssertionsNonNull(callee.expression) as ts.Identifier,
-            "Object",
-          ) &&
-          ["getPrototypeOf", "setPrototypeOf", "create"].includes(callee.name.text)
-        )
-          lowerer.errorPrototypeValues = true;
+          ts.isIdentifier(withoutParenthesesAssertionsNonNull(callee.expression))
+            ? withoutParenthesesAssertionsNonNull(callee.expression)
+            : null;
+        const member = ts.isPropertyAccessExpression(callee) ? callee.name?.text : undefined;
+        if (owner !== null && member !== undefined) {
+          // Any Object/Reflect static can hand a program an error prototype
+          // (getPrototypeOf answers it; descriptor reads and Reflect.get can
+          // fetch it; create and setPrototypeOf install one), and the
+          // instanceof fast path is only sound when no such value can exist.
+          const namespaceCall =
+            lowerer.isStdlibGlobal(owner as ts.Identifier, "Object") ||
+            lowerer.isStdlibGlobal(owner as ts.Identifier, "Reflect");
+          if (namespaceCall) lowerer.errorPrototypeValues = true;
+        }
       }
       // A heritage evaluated at run time may be Error, which links the
       // class's instances to Error.prototype.
@@ -998,6 +1005,39 @@ export function collectClassMethodMutations(
     }
   }
   if (unknownKey) {
+    // A write under a runtime-computed key that can reach an unchecked
+    // JavaScript class's instances replaces any of its methods, so those
+    // names join the unknown-key census for that case only. A computed write
+    // on unrelated values keeps the narrower per-name routing above, which
+    // is what keeps a large dependency's API from widening wholesale.
+    for (const cls of untypedClasses) {
+      const symbol = cls.name ? lowerer.checker.getSymbolAtLocation(cls.name) : undefined;
+      const instance = symbol ? lowerer.checker.getDeclaredTypeOfSymbol(symbol) : null;
+      const reachable = computedWrites.some((write) => {
+        if (write.receiver === undefined) return true;
+        const type = receiverType(write.receiver);
+        // An any/unknown receiver can hold an instance of any class.
+        if (type === null) return true;
+        return instance !== null && lowerer.checker.isTypeAssignableTo(type, instance);
+      });
+      if (!reachable) continue;
+      for (const member of cls.members.nodes) {
+        if (
+          !(
+            ts.isMethodDeclaration(member) ||
+            ts.isGetAccessorDeclaration(member) ||
+            ts.isSetAccessorDeclaration(member)
+          )
+        )
+          continue;
+        if (
+          ts.isIdentifier(member.name) ||
+          ts.isStringLiteralLike(member.name) ||
+          ts.isNumericLiteral(member.name)
+        )
+          methods.add(member.name.text);
+      }
+    }
     for (const method of methods) {
       lowerer.prototypeMethodAccesses.set(method, unknownKey);
       for (const site of unknownKeySites) lowerer.noteMethodSite(method, site);

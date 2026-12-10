@@ -39,6 +39,18 @@ import {
 } from "./int32-arrays.js";
 import { everyExprChild, everyStmtChild, everyStmtList, everyTypeChild } from "./traverse.js";
 
+/** Whether `value` is a literal the i32 field slot holds exactly: a signed
+ * 32-bit value that is not -0. Shared by the storage analysis and the Int32
+ * contract check, so both accept the same literals. */
+export function int32Literal(value: number): boolean {
+  return (
+    Number.isInteger(value) &&
+    value >= INT32_RANGE.min &&
+    value <= INT32_RANGE.max &&
+    !Object.is(value, -0)
+  );
+}
+
 /** The storage slot an array-valued expression reads, as an
  * IrContracts.int32Elements key: a local or parameter
  * (`l:${function}\0${localId}`), a module global (`g:${globalId}`), a class
@@ -1120,14 +1132,16 @@ export function dynamicFieldStores(
   }
   // The store is array-only where the receiver is proven a real array; for any other
   // receiver it writes the instance's own `length` property, the same as `dyn.keySet`.
-  if (!dynWritesAll)
-    for (const { fn, loc, receiver, value } of arrayLengthStores)
-      // One proof state per receiver: the proof may add "length" to dynWritten
-      // when it fails, so the set is not fixed across receivers.
-      if (!provenArrayValue(receiver, fieldStores, localDefs, dynWritten, newProvenArrayProof())) {
-        dynWritten.add("length");
-        sites.push({ fn, loc, names: new Set(["length"]), value });
-      }
+  // Every such store is recorded even when another store names every field: the
+  // int32 proof judges each store's own value, so one proven all-name store must not
+  // hide a fractional length store.
+  for (const { fn, loc, receiver, value } of arrayLengthStores)
+    // One proof state per receiver: the proof may add "length" to dynWritten
+    // when it fails, so the set is not fixed across receivers.
+    if (!provenArrayValue(receiver, fieldStores, localDefs, dynWritten, newProvenArrayProof())) {
+      dynWritten.add("length");
+      sites.push({ fn, loc, names: new Set(["length"]), value });
+    }
   return { all: dynWritesAll, names: dynWritten, sites };
 }
 
@@ -1199,6 +1213,11 @@ export interface DynamicStoreWrite {
   values: DynamicStoreValue[] | null;
 }
 
+/** The most parameter expansions one module's dynamic stores may ask the
+ * resolver for. A program that needs more keeps every dynamically stored field
+ * a double, so the verdict never depends on the order stores are resolved in. */
+const DYNAMIC_STORE_WORK_BUDGET = 20_000;
+
 /** The dynamic stores that write each class field family, with the values
  * they store: the stores a live view commits, and typed stores whose value
  * is a checked-dynamic conversion (`dynCheck`, a dispatch helper's store of
@@ -1243,65 +1262,140 @@ export function dynamicStoreWrites(
       },
     });
   // A function reached other than through the calls above may be called with
-  // values the module does not show.
+  // values the module does not show: it escapes as a value, the runtime calls
+  // it, or a virtual call reaches it through a subclass.
   const classes = new Map((mod.classes ?? []).map((c) => [c.name, c]));
-  const facts = functionCallFacts(mod, classes, () => [], nodes);
+  const children = new Map<string, string[]>();
+  for (const cls of classes.values())
+    if (cls.base) {
+      const list = children.get(cls.base);
+      if (list) list.push(cls.name);
+      else children.set(cls.base, [cls.name]);
+    }
+  const subtree = (name: string): string[] => {
+    const out: string[] = [];
+    const stack = [name];
+    while (stack.length) {
+      const next = stack.pop()!;
+      out.push(next);
+      for (const child of children.get(next) ?? []) stack.push(child);
+    }
+    return out;
+  };
+  const facts = functionCallFacts(mod, classes, subtree, nodes);
   const hidden = (name: string): boolean =>
     facts.valueEscaped.has(name) || facts.virtualTargets.has(name) || facts.runtimeVirtual(name);
-  const MAX_DEPTH = 32;
-  const resolve = (
+  const MAX_DEPTH = 64;
+  // Every local the function writes. A parameter keeps the value its caller
+  // passed only when the function never writes it; a captured parameter is
+  // boxed, so a closure can write it too.
+  const writtenLocals = new Map<string, ReadonlySet<string>>();
+  const writtenIn = (name: string): ReadonlySet<string> => {
+    const cached = writtenLocals.get(name);
+    if (cached !== undefined) return cached;
+    const fn = functions.get(name);
+    const written = new Set<string>();
+    if (fn !== undefined)
+      walkFunction(fn, undefined, {
+        stmt: (s) => {
+          if (s.kind === "assign" || s.kind === "forOf") written.add(s.localId);
+        },
+        expr: (e) => {
+          if (e.kind === "assignExpr" || e.kind === "incDec") written.add(e.localId);
+        },
+      });
+    writtenLocals.set(name, written);
+    return written;
+  };
+  const parameterMayHold = (fn: IrFunction, localId: string): boolean => {
+    if (writtenIn(fn.name).has(localId)) return false;
+    const local = fn.locals.find((l) => l.id === localId);
+    return local?.boxed !== true;
+  };
+  // Each (function, parameter) is resolved once: the caller graph can branch
+  // and share callees, and walking every path through it costs exponential
+  // time. A parameter's values are the union over its call sites, deduplicated
+  // by expression; a cycle, a function reached other than directly, or a
+  // parameter the function writes fails closed.
+  const paramValues = new Map<string, DynamicStoreValue[] | null>();
+  const resolving = new Set<string>();
+  let budget = DYNAMIC_STORE_WORK_BUDGET;
+  let exhausted = false;
+  const resolveParam = (
     fnName: string,
-    expr: IrExpr,
-    seen: Set<string>,
-    out: DynamicStoreValue[],
+    localId: string,
     depth: number,
-  ): boolean => {
-    if (depth > MAX_DEPTH) return false;
+  ): DynamicStoreValue[] | null => {
+    const key = `${fnName}\0${localId}`;
+    const memoized = paramValues.get(key);
+    if (memoized !== undefined) return memoized;
+    if (resolving.has(key) || depth > MAX_DEPTH) return null;
+    const fn = functions.get(fnName);
+    const index = fn === undefined ? -1 : fn.params.findIndex((p) => p.localId === localId);
+    if (fn === undefined || index < 0 || hidden(fnName) || !parameterMayHold(fn, localId)) {
+      paramValues.set(key, null);
+      return null;
+    }
+    // The budget bounds the work one module's stores can ask for; exceeding it
+    // keeps every dynamically stored field a double, whatever order the stores
+    // are resolved in.
+    if (budget-- <= 0) {
+      exhausted = true;
+      return null;
+    }
+    const sites = calls.get(fnName) ?? [];
+    if (sites.length === 0) {
+      paramValues.set(key, null);
+      return null;
+    }
+    resolving.add(key);
+    const values = new Map<IrExpr, DynamicStoreValue>();
+    let ok = true;
+    for (const site of sites) {
+      const arg = site.args[index];
+      const resolved = arg === undefined ? null : resolveValue(site.caller, arg, depth + 1);
+      if (resolved === null) {
+        ok = false;
+        break;
+      }
+      for (const value of resolved) values.set(value.value, value);
+    }
+    resolving.delete(key);
+    const result = ok ? [...values.values()] : null;
+    paramValues.set(key, result);
+    return result;
+  };
+  function resolveValue(fnName: string, expr: IrExpr, depth: number): DynamicStoreValue[] | null {
+    if (depth > MAX_DEPTH) return null;
     switch (expr.kind) {
       case "dynFrom":
-        if (expr.value.type.kind !== "f64") return false;
-        out.push({ fn: fnName, value: expr.value });
-        return true;
+        return expr.value.type.kind === "f64" ? [{ fn: fnName, value: expr.value }] : null;
       case "numLit":
-        if (expr.type.kind !== "f64") return false;
-        out.push({ fn: fnName, value: expr });
-        return true;
+        return expr.type.kind === "f64" ? [{ fn: fnName, value: expr }] : null;
       case "upcast":
       case "downcast":
       case "unionNarrow":
       case "unionRetype":
       case "dynCheck":
-        return resolve(fnName, expr.value, seen, out, depth + 1);
+        return resolveValue(fnName, expr.value, depth + 1);
       case "varRef": {
         const fn = functions.get(fnName);
-        const index =
-          fn === undefined ? -1 : fn.params.findIndex((p) => p.localId === expr.localId);
-        if (fn === undefined || index < 0 || hidden(fnName)) return false;
-        const key = `${fnName}\0${expr.localId}`;
-        if (seen.has(key)) return false;
-        const sites = calls.get(fnName) ?? [];
-        if (sites.length === 0) return false;
-        seen.add(key);
-        for (const site of sites) {
-          const arg = site.args[index];
-          if (arg === undefined || !resolve(site.caller, arg, seen, out, depth + 1)) {
-            seen.delete(key);
-            return false;
-          }
-        }
-        seen.delete(key);
-        return true;
+        if (fn === undefined || !fn.params.some((p) => p.localId === expr.localId)) return null;
+        return resolveParam(fnName, expr.localId, depth + 1);
       }
       default:
-        return false;
+        return null;
     }
-  };
+  }
   const writes: DynamicStoreWrite[] = [];
   for (const { fn, family, loc, value } of raw) {
-    const values: DynamicStoreValue[] = [];
-    const resolvable =
-      value !== null && resolve(fn, value, new Set(), values, 0) && values.length > 0;
-    writes.push({ fn, family, loc, values: resolvable ? values : null });
+    const values = value === null ? null : resolveValue(fn, value, 0);
+    writes.push({
+      fn,
+      family,
+      loc,
+      values: exhausted || values === null || values.length === 0 ? null : values,
+    });
   }
   return writes;
 }
@@ -2085,8 +2179,7 @@ export function analyzeInt32Slots(mod: IrModule, inputs: Int32SlotInputs = {}): 
     // other value keeps its field a double: the native slot has no room for
     // it, and the commit may only store what the value is.
     const int32Stored = (value: IrExpr): boolean =>
-      int32(value) ||
-      (value.kind === "numLit" && Number.isSafeInteger(value.value) && !Object.is(value.value, -0));
+      int32(value) || (value.kind === "numLit" && int32Literal(value.value));
     const dynWrites = dynamicFamiliesByFunction.get(fn.name);
     if (dynWrites !== undefined)
       for (const { family, values } of dynWrites) {

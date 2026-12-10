@@ -56,6 +56,7 @@ import {
   dynamicStoreWrites,
   functionCallFacts,
   Int32Slots,
+  int32Literal,
   type DynamicStoreWrite,
 } from "../ir/int32-slots.js";
 import { computeMayThrow, type MayThrowReason } from "../backend/may-throw.js";
@@ -1089,9 +1090,7 @@ class Int32Contracts {
                 values.every(
                   (v) =>
                     withinInt32(ranges.get(v.value)) ||
-                    (v.value.kind === "numLit" &&
-                      Number.isSafeInteger(v.value.value) &&
-                      !Object.is(v.value.value, -0)),
+                    (v.value.kind === "numLit" && int32Literal(v.value.value)),
                 )
               )
                 continue;

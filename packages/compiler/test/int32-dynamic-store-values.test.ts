@@ -183,3 +183,102 @@ test("an Int32 field refuses a dynamic store of another value", async () => {
   expect(diagnostics).toContain("a store to the field through a dynamic value is not checked");
   expect(diagnostics).toContain("NodeList.length");
 });
+
+test("a dynamic store of a literal outside int32 keeps the field a double", async () => {
+  const { llvm } = await llvmOf(listSource("view.length = 4294967295;"));
+  expect(layoutOf(llvm)).toContain("double");
+});
+
+test("a dynamic store at the int32 boundary keeps the field's i32 storage", async () => {
+  const { llvm } = await llvmOf(listSource("view.length = 2147483647;"));
+  const layout = layoutOf(llvm);
+  expect(layout).toMatch(/^%sc_o_NodeList = type \{ i64, i32, i32, i32, i32, ptr/);
+  expect(layout).not.toContain("double");
+});
+
+test("an Int32 field refuses a dynamic store outside the int32 range", async () => {
+  const diagnostics = await diagnosticsOf(listSource("view.length = 4294967295;", "Int32"));
+  expect(diagnostics).toContain("SC7003");
+  expect(diagnostics).toContain("NodeList.length");
+});
+
+test("a helper that rebinds its parameter keeps the field a double", async () => {
+  // The call site passes an int32, but the store writes the rebound value.
+  const source = listSource(`
+function setLength(list: NodeList, value: any): void {
+  value = 1.5;
+  (list as any).length = value;
+}
+setLength(list, 1000);
+`);
+  const { llvm } = await llvmOf(source);
+  expect(layoutOf(llvm)).toContain("double");
+});
+
+test("a helper whose closure rebinds its parameter keeps the field a double", async () => {
+  const source = listSource(`
+function setLength(list: NodeList, value: any): void {
+  const rebind = (): void => {
+    value = 1.5;
+  };
+  rebind();
+  (list as any).length = value;
+}
+setLength(list, 1000);
+`);
+  const { llvm } = await llvmOf(source);
+  expect(layoutOf(llvm)).toContain("double");
+});
+
+test("a virtual call reaching an override keeps the field a double", async () => {
+  // The override's parameter is only directly called with an int32, but a
+  // base-typed dispatch can pass it any number.
+  const source = `
+class Box {
+  length: number = 0;
+}
+const box = new Box();
+class Base {
+  store(value: number): void {}
+}
+class Sub extends Base {
+  override store(value: number): void {
+    const untyped: any = box;
+    untyped.length = value;
+  }
+}
+const sub = new Sub();
+sub.store(7);
+function via(base: Base, value: number): void {
+  base.store(value);
+}
+via(sub, 1.5);
+console.log(box.length);
+`;
+  const { llvm } = await llvmOf(source);
+  const layout = /^%sc_o_Box = type [^\n]*/m.exec(llvm);
+  expect(layout, "no Box struct in the LLVM module").not.toBeNull();
+  expect(layout![0]).toContain("double");
+});
+
+test("a branching forwarding chain resolves in linear time", async () => {
+  // Every level forwards to the level below twice, so the caller graph holds
+  // 2^depth paths to the store; a resolver that walks them all cannot finish.
+  const depth = 26;
+  const chain = [
+    `function f0(value: any): void { const untyped: any = list; untyped.length = value; }`,
+    ...Array.from(
+      { length: depth },
+      (_, level) =>
+        `function f${level + 1}(value: any): void { f${level}(value); f${level}(value); }`,
+    ),
+    `f${depth}(1000);`,
+  ].join("\n");
+  const started = performance.now();
+  const { llvm } = await llvmOf(listSource(chain));
+  const elapsed = performance.now() - started;
+  const layout = layoutOf(llvm);
+  expect(layout).toMatch(/^%sc_o_NodeList = type \{ i64, i32, i32, i32, i32, ptr/);
+  // The same program needs 2^26 parameter expansions without the memo.
+  expect(elapsed).toBeLessThan(10_000);
+}, 30_000);

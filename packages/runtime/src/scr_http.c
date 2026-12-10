@@ -3377,6 +3377,12 @@ typedef struct {
   bool declared_trailer;
   bool user_keep_alive;
   bool user_chunked;
+  /* The strictContentLength state this head would install; committed to
+   * the response only once every pair has validated, so a failed writeHead
+   * leaves the response's own framing flags untouched. */
+  bool wire_has_content_length;
+  double wire_content_length;
+  bool wire_has_transfer_encoding;
 } ScrHttpWireInfo;
 
 /* The framing half of scr_http_res_build_head for a wire-only writeHead:
@@ -3395,6 +3401,17 @@ static bool scr_http_res_build_head_wire(ScrHttpRes *r, long long body_len,
   if (r->status_msg) scr_http_buf_append(&b, r->status_msg->data, r->status_msg->len);
   else scr_http_buf_str(&b, scr_http_reason(status));
   scr_http_buf_str(&b, "\r\n");
+  /* The framing decisions below write response fields; a failed head (an
+   * invalid trailer state) restores them so a caught writeHead leaves the
+   * response exactly as it found it. */
+  bool keep_alive0 = r->keep_alive;
+  bool chunked0 = r->chunked;
+  bool no_body0 = r->no_body;
+  bool head_sent0 = r->head_sent;
+  bool ska_has0 = r->has_should_keep_alive;
+  bool ska_val0 = r->should_keep_alive_val;
+  ScrDyn *ska_obj0 =
+      r->should_keep_alive_obj != NULL ? scr_dyn_retain(r->should_keep_alive_obj) : NULL;
   if (lines_len > 0) scr_http_buf_append(&b, lines, lines_len);
   bool user_chunked = info->user_chunked;
   bool have_date = info->have_date;
@@ -3462,9 +3479,18 @@ static bool scr_http_res_build_head_wire(ScrHttpRes *r, long long body_len,
   if (declared_trailer && !r->chunked) {
     static const char msg[] = "Trailers are invalid with this transfer encoding";
     free(b.data);
+    r->keep_alive = keep_alive0;
+    r->chunked = chunked0;
+    r->no_body = no_body0;
+    r->head_sent = head_sent0;
+    scr_dyn_release(r->should_keep_alive_obj);
+    r->should_keep_alive_obj = ska_obj0;
+    r->has_should_keep_alive = ska_has0;
+    r->should_keep_alive_val = ska_val0;
     scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "ERR_HTTP_TRAILER_INVALID");
     return false;
   }
+  scr_dyn_release(ska_obj0);
   scr_http_buf_str(&b, "\r\n");
   r->head_sent = true;
   *out = b;
@@ -3473,7 +3499,7 @@ static bool scr_http_res_build_head_wire(ScrHttpRes *r, long long body_len,
 
 /* One user line into the wire-only head scratch, with the scan build_head
  * uses (case-insensitive names, Node's token checks already passed). */
-static void scr_http_res_wire_line(ScrHttpRes *r, ScrHttpBuf *b, ScrHttpWireInfo *info,
+static void scr_http_res_wire_line(ScrHttpBuf *b, ScrHttpWireInfo *info,
                                    const ScrStr *name, const ScrStr *value) {
   scr_http_buf_append(b, name->data, name->len);
   scr_http_buf_str(b, ": ");
@@ -3500,15 +3526,16 @@ static void scr_http_res_wire_line(ScrHttpRes *r, ScrHttpBuf *b, ScrHttpWireInfo
     if (scr_http_name_is(name, "content-length")) {
       info->have_len = true;
       /* The header array's Content-Length is what strictContentLength
-       * reads on the stored paths; the wire path stores it here. */
-      r->wire_has_content_length = true;
-      r->wire_content_length = strtod(value->data, NULL);
+       * reads on the stored paths; the wire path records it here and the
+       * caller commits it after the whole head validates. */
+      info->wire_has_content_length = true;
+      info->wire_content_length = strtod(value->data, NULL);
     }
     break;
   case 17:
     if (scr_http_name_is(name, "transfer-encoding")) {
       info->have_len = true;
-      r->wire_has_transfer_encoding = true;
+      info->wire_has_transfer_encoding = true;
       if (scr_http_header_has_token(value, "chunked")) info->user_chunked = true;
     }
     break;
@@ -4213,7 +4240,7 @@ void scr_http_res_write_head_pairs(ScrHttpRes *r, double status, ScrArr *pairs /
           free(wire.data);
           return;
         }
-        scr_http_res_wire_line(r, &wire, &info, name, value);
+        scr_http_res_wire_line(&wire, &info, name, value);
       }
       ScrHttpBuf head;
       if (!scr_http_res_build_head_wire(r, -1, wire.data, wire.len, &info, &head)) {
@@ -4221,6 +4248,10 @@ void scr_http_res_write_head_pairs(ScrHttpRes *r, double status, ScrArr *pairs /
         return;
       }
       free(wire.data);
+      /* Every pair validated: install the framing state this head declared. */
+      r->wire_has_content_length = info.wire_has_content_length;
+      r->wire_content_length = info.wire_content_length;
+      r->wire_has_transfer_encoding = info.wire_has_transfer_encoding;
       r->held_head = head.data;
       r->held_head_len = head.len;
       r->held_head_cap = head.cap;

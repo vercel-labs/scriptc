@@ -61,6 +61,27 @@ const server = createServer((incoming, outgoing) => {
     }
     return;
   }
+  if (incoming.url === "/strict-recover") {
+    outgoing.strictContentLength = true;
+    const declared: Record<string, string> = {};
+    declared["Bad\nName"] = "x";
+    declared["Transfer-Encoding"] = "chunked";
+    try {
+      outgoing.writeHead(200, declared);
+      console.log("recover head ok");
+    } catch (error) {
+      console.log("recover head throw", (error as NodeJS.ErrnoException).code ?? "");
+    }
+    outgoing.setHeader("content-length", "5");
+    try {
+      outgoing.end("hello world");
+      console.log("recover end ok");
+    } catch (error) {
+      console.log("recover end throw", (error as NodeJS.ErrnoException).code ?? "");
+      outgoing.destroy();
+    }
+    return;
+  }
   if (incoming.url === "/keepalive") {
     console.log("sk-before", outgoing.shouldKeepAlive);
     outgoing.shouldKeepAlive = false;
@@ -94,6 +115,7 @@ server.listen(0, () => {
     "/strict-literal",
     "/strict-record",
     "/strict-array",
+    "/strict-recover",
   ];
   const next = (index: number): void => {
     if (index === paths.length) {
@@ -112,13 +134,17 @@ server.listen(0, () => {
       response.on("data", (chunk) => (body += chunk));
       response.on("end", () => {
         finish(() => {
-          console.log(
-            paths[index],
-            response.statusCode,
-            wire(response.rawHeaders as string[]),
-            response.headers.connection,
-            body,
-          );
+          if (paths[index] === "/strict-recover") {
+            console.log("recover client settled");
+          } else {
+            console.log(
+              paths[index],
+              response.statusCode,
+              wire(response.rawHeaders as string[]),
+              response.headers.connection,
+              body,
+            );
+          }
           next(index + 1);
         });
       });
@@ -126,7 +152,11 @@ server.listen(0, () => {
     outbound.on("error", (error) => {
       const code = (error as NodeJS.ErrnoException).code;
       finish(() => {
-        console.log(paths[index], "error", `${error.name}:${code ?? ""}`);
+        if (paths[index] === "/strict-recover") {
+          console.log("recover client settled");
+        } else {
+          console.log(paths[index], "error", `${error.name}:${code ?? ""}`);
+        }
         next(index + 1);
       });
     });

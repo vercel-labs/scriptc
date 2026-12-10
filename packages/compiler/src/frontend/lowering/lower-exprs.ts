@@ -2292,6 +2292,31 @@ function callableDeclOf(lowerer: Lowerer, callee: ts.Expression, depth: number):
       return callableDeclOf(lowerer, init, depth + 1);
     return decl;
   }
+  // A numeric builtin stored in a const object literal's property
+  // (`const ops = { abs: Math.abs }; ops.abs(x!)`): the property still names
+  // the builtin while nothing writes it and the object never escapes.
+  if (depth < 4 && ts.isPropertyAssignment(decl)) {
+    const literal = decl.parent;
+    if (
+      ts.isObjectLiteralExpression(literal) &&
+      ts.isIdentifier(decl.name) &&
+      objectLiteralPropertyStable(lowerer, literal, decl.name.text)
+    ) {
+      let init: ts.Expression = decl.initializer;
+      while (
+        ts.isParenthesizedExpression(init) ||
+        ts.isNonNullExpression(init) ||
+        ts.isAsExpression(init) ||
+        ts.isTypeAssertion(init) ||
+        ts.isSatisfiesExpression(init)
+      )
+        init = init.expression;
+      if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) return decl;
+      if (ts.isIdentifier(init) || ts.isPropertyAccessExpression(init))
+        return callableDeclOf(lowerer, init, depth + 1);
+    }
+    return decl;
+  }
   // `const { abs } = Math`: the binding copies a standard-library member.
   // A destructured `let` that is written later does not.
   if (depth < 4 && ts.isBindingElement(decl)) {
@@ -2316,6 +2341,113 @@ function callableDeclOf(lowerer: Lowerer, callee: ts.Expression, depth: number):
     }
   }
   return decl;
+}
+
+/** Whether the object of a `const obj = { ... }` literal still holds
+ * `propertyName` unchanged at the call: the binding is const (or never
+ * written), the literal has no spread, the name is spelled once, and every
+ * other use of the object in the file is a property read (a write to this
+ * name, an unknown-key write, or passing/spreading the object out of the
+ * file's sight makes it unprovable). Conservative by construction: anything
+ * not proven here leaves the callee program-defined. */
+function objectLiteralPropertyStable(
+  lowerer: Lowerer,
+  literal: ts.ObjectLiteralExpression,
+  propertyName: string,
+): boolean {
+  const variable = literal.parent;
+  if (
+    variable === undefined ||
+    !ts.isVariableDeclaration(variable) ||
+    !ts.isIdentifier(variable.name)
+  )
+    return false;
+  const constBinding =
+    ts.isVariableDeclarationList(variable.parent) &&
+    (variable.parent.flags & ts.NodeFlags.Const) !== 0;
+  const objectSymbol = lowerer.checker.getSymbolAtLocation(variable.name);
+  if (objectSymbol === undefined) return false;
+  if (!constBinding && !bindingNeverReassigned(lowerer.bindingScope(), objectSymbol, variable))
+    return false;
+  if (literal.properties.nodes.some(ts.isSpreadAssignment)) return false;
+  const named = literal.properties.nodes.filter(
+    (prop) =>
+      (ts.isPropertyAssignment(prop) || ts.isShorthandPropertyAssignment(prop)) &&
+      ts.isIdentifier(prop.name) &&
+      prop.name.text === propertyName,
+  );
+  if (named.length !== 1 || !ts.isPropertyAssignment(named[0]!)) return false;
+  const file = ts.getSourceFileOfNode(variable);
+  let stable = true;
+  const visit = (node: ts.Node): void => {
+    if (!stable) return;
+    if (
+      ts.isIdentifier(node) &&
+      node !== variable.name &&
+      node.text === variable.name.text &&
+      lowerer.checker.getSymbolAtLocation(node) === objectSymbol &&
+      !objectUseIsReadOnly(node, propertyName)
+    )
+      stable = false;
+    if (stable) ts.forEachChild(node, visit);
+  };
+  ts.forEachChild(file, visit);
+  return stable;
+}
+
+/** Whether `ident` (the object binding) is only read: the receiver of a
+ * property read, or of an element read or a non-targeting write to another
+ * literal name. Everything else — an argument, a spread, a return, a write
+ * to this property or through an unknown key — is not provable. */
+function objectUseIsReadOnly(ident: ts.Identifier, propertyName: string): boolean {
+  let outer: ts.Node = ident;
+  let parent = outer.parent;
+  while (parent !== undefined && ts.isParenthesizedExpression(parent)) {
+    outer = parent;
+    parent = outer.parent;
+  }
+  if (parent === undefined) return false;
+  if (ts.isPropertyAccessExpression(parent) && parent.expression === outer) {
+    if (!isWrittenTarget(parent)) return true;
+    // Writing another literal-named property leaves this one in place.
+    return parent.name.text !== propertyName;
+  }
+  if (ts.isElementAccessExpression(parent) && parent.expression === outer) {
+    const key = parent.argumentExpression;
+    if (!isWrittenTarget(parent)) return true;
+    return (
+      (ts.isStringLiteral(key) || ts.isNoSubstitutionTemplateLiteral(key)) &&
+      key.text !== propertyName
+    );
+  }
+  return false;
+}
+
+/** Whether `node` is assigned to, deleted, or incremented. A property access
+ * inside an object literal is treated as a possible destructuring target. */
+function isWrittenTarget(node: ts.Expression): boolean {
+  let outer: ts.Node = node;
+  let parent = outer.parent;
+  while (parent !== undefined && ts.isParenthesizedExpression(parent)) {
+    outer = parent;
+    parent = outer.parent;
+  }
+  if (parent === undefined) return false;
+  if (
+    ts.isBinaryExpression(parent) &&
+    parent.left === outer &&
+    parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+    parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+  )
+    return true;
+  if (ts.isDeleteExpression(parent)) return true;
+  if (
+    (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) &&
+    (parent.operator === ts.SyntaxKind.PlusPlusToken ||
+      parent.operator === ts.SyntaxKind.MinusMinusToken)
+  )
+    return true;
+  return ts.isObjectLiteralExpression(parent);
 }
 
 /** How the consumer of a non-null asserted checked-dynamic dictionary read

@@ -127,6 +127,7 @@ import {
   emitterRooted,
   lowerDynamicEmitterEmit,
   lowerDynamicEmitterOn,
+  methodOverrideAtOrAbove,
 } from "./lower-event-emitter.js";
 import { protocolArm, protocolFieldArm } from "./class-protocol-dispatch.js";
 import {
@@ -10065,6 +10066,27 @@ export class ClassDynamicDispatch {
       const ret = (value: IrExpr): IrStmt[] => [
         { kind: "return", value: lowerer.coerceToExpected(value, DYN), loc },
       ];
+      // Node's once() registers its wrapper through `this.on`, and
+      // prependOnceListener() registers through `this.prependListener`. The
+      // runtime's registration entry points add the wrapper to the listener
+      // table directly and cannot route it through a compiled override, so
+      // the call through an untyped value is refused when the receiver's
+      // class really has the method it would call: an override at or above
+      // this class. A subclass's instance dispatches through its own class's
+      // entry (the class tables resolve the exact class), and a plain
+      // base-class instance never runs a subclass's override.
+      if (registering && (method === "once" || method === "prependOnceListener")) {
+        const registrationMethod = method === "prependOnceListener" ? "prependListener" : "on";
+        if (methodOverrideAtOrAbove(info, registrationMethod) !== null)
+          return [
+            {
+              kind: "runtimeFence",
+              code: "SC2020",
+              message: `'${method}' on an emitter whose class overrides '${registrationMethod}', called through an untyped value, is not supported yet (Node registers the wrapper through this.${registrationMethod})`,
+              loc,
+            },
+          ];
+      }
       // The event name keys Node's table: a symbol by its identity, any
       // other value by its property key. A stream keeps the string-only
       // coercion (its fixed events carry typed payload ABIs).

@@ -2755,6 +2755,20 @@ export function onOverrideComparable(info: ClassInfo): ClassInfo | null {
   return onOverrideAtOrAbove(info) ?? onOverrideBelow(info);
 }
 
+/** The class at or above `info` that declares `method` itself (the compiled
+ * override an instance of that class chain really has). Null for a plain
+ * base-class instance whose subclasses declare the method: that instance
+ * never runs it. */
+export function methodOverrideAtOrAbove(
+  info: ClassInfo | null | undefined,
+  method: string,
+): ClassInfo | null {
+  for (let c: ClassInfo | null = info ?? null; c; c = c.base) {
+    if (c.methods.has(method)) return c;
+  }
+  return null;
+}
+
 /** Every STRICT descendant of `info` declaring an emit override. */
 function collectEmitOverridesBelow(info: ClassInfo, out: ClassInfo[]): void {
   for (const s of info.subclasses) {

@@ -44,3 +44,27 @@ test("a strict build does not reuse an ordinary build's executable entry", async
     await rm(dir, { recursive: true, force: true });
   }
 }, 300_000);
+
+test("the strict executable cache keys differ from the ordinary keys", async () => {
+  const { earlyExecutableCacheKeys } = await import("../src/executable/executable-cache.js");
+  const base = {
+    entryPath: "/e/main.ts",
+    outDir: "/e/out",
+    outPath: "/e/out/program",
+    emitIr: false,
+    sanitize: false,
+    backend: "llvm" as const,
+    target: "x86_64-unknown-linux-gnu",
+    compiler: ["clang"],
+    nativeEnvironment: "env",
+    nodeVersion: process.version,
+    implementation: "impl",
+    ffiProfile: null,
+    npmStatic: null,
+  };
+  const plain = earlyExecutableCacheKeys(base);
+  const strict = earlyExecutableCacheKeys({ ...base, strict: true });
+  expect(strict.entry).not.toBe(plain.entry);
+  expect(strict.route).not.toBe(plain.route);
+  expect(earlyExecutableCacheKeys({ ...base }).entry).toBe(plain.entry);
+});

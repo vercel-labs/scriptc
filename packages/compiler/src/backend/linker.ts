@@ -34,6 +34,14 @@ import {
 } from "./runtime-pack.js";
 import type { NativeLinkPlan } from "./link-plan.js";
 import { inputsWithoutLld, lldLinkerArgs, resolveCommandFile, resolvedLldFile } from "./lld.js";
+import {
+  bundledLinkPlan,
+  bundledLinkRefusal,
+  bundledLinkerMode,
+  useBundledLinker,
+  type BundledLinkPlan,
+} from "./bundled-link.js";
+import { resolveNativeHelperExecutable } from "./native-codegen.js";
 import { hugeTextLinkerArgs, rewriteHugeTextExecutable } from "./huge-text.js";
 import { systemLibraryLinkerArgs } from "./link-plan-core.js";
 import {
@@ -502,6 +510,104 @@ function reportDroppedSymbolOrder(
  * extensions cannot cover every language a driver accepts. */
 const LINKABLE_INPUT = /\.(?:o|obj|lo|a|lib|so(?:\.\d+)*|dylib|dll|tbd|ld|lds|lscript)$/i;
 
+/** Fills in the plan a bundled link runs, when the build chose one: a forced
+ * bundled link always, an automatic one only when the driver is missing and
+ * the pack can serve every file the link names. Null keeps the driver. */
+function bundledPlanFor(
+  plan: NativeLinkPlan,
+  replacements: Map<string, string>,
+  explicitLinker: string | undefined,
+  output: string,
+  symbolOrderingFile: string | null,
+): BundledLinkPlan | null {
+  const mode = bundledLinkerMode(process.env);
+  if (mode === null)
+    throw new NativeCodegenError("SC3002", "SCRIPTC_BUNDLED_LINKER must be auto, 1 or 0");
+  const linker = explicitLinker ?? plan.target.defaultLinker;
+  const driverFound =
+    explicitLinker !== undefined || resolveCommandFile(linker, process.env) !== null;
+  if (mode === "off" || (mode === "auto" && driverFound)) return null;
+  const sysroot = plan.runtimePack.sysroot;
+  const stagedSysroot =
+    sysroot === undefined
+      ? undefined
+      : {
+          ...sysroot,
+          files: sysroot.files.map((file) => ({
+            id: file.id,
+            path: replacements.get(file.path) ?? file.path,
+          })),
+        };
+  const frameworks: string[] = [];
+  for (let index = 0; index < plan.driverFlags.length; index++)
+    if (plan.driverFlags[index] === "-framework" && index + 1 < plan.driverFlags.length)
+      frameworks.push(plan.driverFlags[++index]!);
+  const refusal =
+    stagedSysroot === undefined
+      ? `the ${plan.target.name} runtime pack has no sysroot`
+      : bundledLinkRefusal({
+          target: plan.target,
+          sysroot: stagedSysroot,
+          inputs: [],
+          output,
+          optimization: plan.optimization,
+          strip: plan.strip === true,
+          staticLink: plan.staticLink === true,
+          hugeText: plan.hugeText === true,
+          profileLayout: plan.profileLayout === true,
+          profileGenerate: plan.profileGenerate === true,
+          systemLibraries: plan.systemLibraries,
+          frameworks,
+        });
+  const decision = useBundledLinker({ env: process.env, driverFound, refusal });
+  if (decision.error !== null) throw new NativeCodegenError("SC3002", decision.error);
+  if (!decision.bundled || stagedSysroot === undefined) return null;
+  return bundledLinkPlan({
+    target: plan.target,
+    sysroot: stagedSysroot,
+    inputs: plan.inputs.map((input) => replacements.get(input) ?? input),
+    output,
+    optimization: plan.optimization,
+    strip: plan.strip === true,
+    staticLink: plan.staticLink === true,
+    hugeText: plan.hugeText === true,
+    profileLayout: plan.profileLayout === true,
+    profileGenerate: plan.profileGenerate === true,
+    systemLibraries: plan.systemLibraries,
+    frameworks,
+    ...(symbolOrderingFile === null ? {} : { symbolOrderingFile }),
+  });
+}
+
+/** Runs a bundled link on the installed helper and publishes its output. */
+async function linkBundled(
+  plan: NativeLinkPlan,
+  bundled: BundledLinkPlan,
+  privateOut: string,
+): Promise<void> {
+  const helper = await resolveNativeHelperExecutable(plan.target);
+  try {
+    await execFileAsync(helper, ["link", bundled.flavor, "--", ...bundled.args], {
+      maxBuffer: 16 * 1024 * 1024,
+    });
+  } catch (error) {
+    const detail = subprocessFailureDetail(error);
+    throw new CcCompileError(
+      helper,
+      detail,
+      `the LLVM helper failed linking ${basename(plan.outputPath)} from the precompiled runtime pack.\n${detail}`,
+    );
+  }
+  const output = await stat(privateOut);
+  if (!output.isFile() || output.size === 0) throw new Error("linker produced no executable");
+  if (plan.hugeText === true) rewriteHugeTextExecutable(privateOut);
+  await rename(privateOut, plan.outputPath).catch(async () => {
+    await rm(plan.outputPath, { force: true });
+    await rename(privateOut, plan.outputPath);
+  });
+  await installRuntimeDataFiles(plan.runtimePack, plan.outputPath);
+}
+
 export async function linkNativeExecutable(
   plan: NativeLinkPlan,
   options: {
@@ -525,10 +631,23 @@ export async function linkNativeExecutable(
   try {
     const staged = await stageRuntimePackArtifacts(plan.runtimePack);
     stagedRoot = staged.root;
+    const startupOrder = await startupOrderingFile(plan, privateOutRoot);
+    // A link with the helper's in-process lld names its startup files and C
+    // library itself; the driver path below starts clang or zig instead.
+    const bundled = bundledPlanFor(
+      plan,
+      staged.replacements,
+      explicitLinker,
+      privateOut,
+      startupOrder,
+    );
+    if (bundled !== null) {
+      await linkBundled(plan, bundled, privateOut);
+      return;
+    }
     // Linux links with lld when the default driver finds it.
     const lld = explicitLinker === undefined ? lldLinkerArgs(plan.target.platform, linker) : [];
     const zig = explicitLinker === undefined && plan.target.defaultLinker === "zig";
-    const startupOrder = await startupOrderingFile(plan, privateOutRoot);
     // Zig targets link through Zig's own lld and never take the driver's
     // -fuse-ld path.
     const orderingUsesDriverLld = plan.target.defaultLinker !== "zig";

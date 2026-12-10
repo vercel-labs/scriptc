@@ -62,3 +62,75 @@ console.log(process.env.NODE_ENV);
       "changing process.env.NODE_ENV when --define fixes its value",
     );
 });
+
+test("an any-typed const key that names a defined variable is refused", async () => {
+  const outDir = mkdtempSync(join(tmpdir(), "scriptc-const-env-key-any-"));
+  const entry = join(outDir, "main.ts");
+  writeFileSync(
+    entry,
+    `
+const KEY: any = "NODE_ENV";
+process.env[KEY] = "development";
+console.log(process.env.NODE_ENV);
+`,
+  );
+  const result = await compile(entry, {
+    outputKind: "ir",
+    outDir,
+    outPath: join(outDir, "main.ir"),
+    define: { "process.env.NODE_ENV": "production" },
+  });
+  expect(result.ok).toBe(false);
+  if (!result.ok)
+    expect(result.diagnostics.map((d) => `${d.code} ${d.message}`).join("\n")).toContain(
+      "changing process.env.NODE_ENV when --define fixes its value",
+    );
+});
+
+test("an unknown-typed const delete of a defined variable is refused", async () => {
+  const outDir = mkdtempSync(join(tmpdir(), "scriptc-const-env-key-unknown-"));
+  const entry = join(outDir, "main.ts");
+  writeFileSync(
+    entry,
+    `
+const KEY: unknown = "NODE_ENV";
+delete process.env[KEY as string];
+console.log(process.env.NODE_ENV);
+`,
+  );
+  const result = await compile(entry, {
+    outputKind: "ir",
+    outDir,
+    outPath: join(outDir, "main.ir"),
+    define: { "process.env.NODE_ENV": "production" },
+  });
+  expect(result.ok).toBe(false);
+  if (!result.ok)
+    expect(result.diagnostics.map((d) => `${d.code} ${d.message}`).join("\n")).toContain(
+      "changing process.env.NODE_ENV when --define fixes its value",
+    );
+});
+
+test("an any-typed const statement-delete of a defined variable is refused", async () => {
+  const outDir = mkdtempSync(join(tmpdir(), "scriptc-const-env-key-stmt-delete-"));
+  const entry = join(outDir, "main.ts");
+  writeFileSync(
+    entry,
+    `
+const KEY: any = "NODE_ENV";
+delete process.env[KEY];
+console.log(process.env.NODE_ENV);
+`,
+  );
+  const result = await compile(entry, {
+    outputKind: "ir",
+    outDir,
+    outPath: join(outDir, "main.ir"),
+    define: { "process.env.NODE_ENV": "production" },
+  });
+  expect(result.ok).toBe(false);
+  if (!result.ok)
+    expect(result.diagnostics.map((d) => `${d.code} ${d.message}`).join("\n")).toContain(
+      "changing process.env.NODE_ENV when --define fixes its value",
+    );
+});

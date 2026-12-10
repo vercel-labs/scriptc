@@ -1606,36 +1606,111 @@ bool scr_dyn_builtin_instanceof(ScrDyn *value, double kind) {
   return found;
 }
 
-/* Whether `value` is an object for OrdinaryHasInstance's non-object
- * prototype check: the checked-dynamic value of a static object, array or
- * function, or a typed reference that still holds one (a capsule of an
- * absent slot is undefined to JavaScript). */
-static bool fn_value_is_object(ScrDyn *value) {
-  if (value->kind == SCR_DYN_OBJ || value->kind == SCR_DYN_ARR || value->kind == SCR_DYN_FUNC)
+/* Every checked-dynamic kind whose value is a JavaScript object. Only the
+ * primitive and unit kinds (null, undefined, booleans, numbers, strings,
+ * bigints, symbols) are not. */
+static bool fn_object_kind(const ScrDyn *value) {
+  switch (value->kind) {
+  case SCR_DYN_OBJ:
+  case SCR_DYN_ARR:
+  case SCR_DYN_BYTES:
+  case SCR_DYN_FUNC:
+  case SCR_DYN_HANDLE:
+  case SCR_DYN_PROMISE:
+  case SCR_DYN_TYPED_REF:
+  case SCR_DYN_PROXY:
     return true;
-  if (value->kind != SCR_DYN_TYPED_REF) return false;
-  ScrDyn *view = scr_dyn_typed_ref_materialize(value);
-  if (!view) return false; /* the materialization threw */
-  bool object = view->kind != SCR_DYN_UNDEF && view->kind != SCR_DYN_NULL;
-  scr_dyn_release(view);
-  return object;
+
+  default:
+    return false;
+  }
 }
 
-/* OrdinaryHasInstance over a value that may be a typed reference: the
- * class instance (or record) a static value boxes into keeps the class's
- * prototype identity, which the materialized view's chain answers. A
- * capsule whose view is absent (an undefined slot) has no chain. */
+/* Whether `value` is an object for OrdinaryHasInstance's non-object
+ * prototype check, and for a prototype slot (any object is a valid
+ * prototype). A typed reference of an absent slot is undefined to
+ * JavaScript, so it counts only when its view is an object. */
+static bool fn_value_is_object(ScrDyn *value) {
+  if (value->kind == SCR_DYN_TYPED_REF) {
+    ScrDyn *view = scr_dyn_typed_ref_materialize(value);
+    if (!view) return false; /* the materialization threw */
+    bool object = fn_object_kind(view);
+    scr_dyn_release(view);
+    return object;
+  }
+  return fn_object_kind(value);
+}
+
+/* The [[Prototype]] of a checked-dynamic object, +1, or NULL. A typed
+ * array answers its element class's prototype (the constructors are
+ * interned by the bytes unit); a promise answers Object.prototype, the end
+ * of the chain it shares with every other object the runtime does not
+ * model. `modelled` is false when the runtime has no answer for the
+ * native kind: the walk then knows only that every object inherits
+ * Object.prototype. */
+static ScrDyn *fn_value_prototype(ScrDyn *value, bool *modelled) {
+  *modelled = true;
+  if (value->kind == SCR_DYN_BYTES) {
+    const char *name = scr_bytes_elem_name(value->v.bytes->elem);
+    ScrStr *text = scr_str_new(name, strlen(name));
+    ScrDyn *constructor = scr_bytes_constructor(text);
+    scr_str_release(text);
+    ScrDyn *prototype = constructor ? scr_dyn_fn_get(constructor, "prototype", 9) : NULL;
+    if (constructor) scr_dyn_release(constructor);
+    if (prototype) return prototype;
+    *modelled = false;
+    return NULL;
+  }
+  if (value->kind == SCR_DYN_PROMISE) return scr_dyn_object_prototype();
+  ScrDyn *prototype = scr_dyn_get_prototype(value);
+  if (!prototype && scr_exc_pending()) {
+    /* The native kind's prototype has no lowering (a typed array's, a
+     * handle class without one): the refusal is the walk's boundary, not
+     * the program's error. */
+    scr_exc_clear();
+    *modelled = false;
+  }
+  return prototype;
+}
+
+/* OrdinaryHasInstance over a value that may be any object kind. The chain
+ * starts at the value's [[Prototype]] and ends at null. A typed reference
+ * answers through the view it materializes, which keeps the class's
+ * prototype identity on its chain. */
 static bool fn_chain_has(ScrDyn *value, ScrDyn *prototype) {
   if (value->kind == SCR_DYN_TYPED_REF) {
     ScrDyn *view = scr_dyn_typed_ref_materialize(value);
     if (!view) return false; /* the materialization threw */
     bool found = false;
-    if (view->kind != SCR_DYN_UNDEF && view->kind != SCR_DYN_NULL)
-      found = fn_chain_has(view, prototype);
+    if (fn_object_kind(view)) found = fn_chain_has(view, prototype);
     scr_dyn_release(view);
     return found;
   }
-  return bc_chain_has(value, prototype);
+  if (!fn_object_kind(value)) return false;
+  bool modelled = true;
+  ScrDyn *current = fn_value_prototype(value, &modelled);
+  for (;;) {
+    if (!modelled) {
+      /* The chain cannot be followed past a native prototype the runtime
+       * does not model. Every object except a null-prototype one inherits
+       * Object.prototype, which is the one target still answerable. */
+      if (current) scr_dyn_release(current);
+      return scr_dyn_is_object_prototype(prototype);
+    }
+    if (!current) return false;
+    if (current->kind == SCR_DYN_NULL || current->kind == SCR_DYN_UNDEF) {
+      scr_dyn_release(current);
+      return false;
+    }
+    if (scr_dyn_strict_eq(current, prototype)) {
+      scr_dyn_release(current);
+      return true;
+    }
+    ScrDyn *next = fn_object_kind(current) ? fn_value_prototype(current, &modelled) : NULL;
+    scr_dyn_release(current);
+    current = next;
+    if (!next && modelled) return false;
+  }
 }
 
 /* `value instanceof callee` for an untyped constructor function. */
@@ -1655,8 +1730,7 @@ bool scr_dyn_function_instanceof(ScrDyn *value, ScrDyn *callee) {
   ScrDyn *prototype = bc_get(callee, "prototype");
   if (!prototype) return false;
   bool found = false;
-  if (prototype->kind == SCR_DYN_OBJ || prototype->kind == SCR_DYN_ARR || prototype->kind == SCR_DYN_FUNC ||
-      prototype->kind == SCR_DYN_PROXY || prototype->kind == SCR_DYN_TYPED_REF) {
+  if (fn_object_kind(prototype)) {
     found = fn_chain_has(value, prototype);
   } else if (fn_value_is_object(value)) {
     static const char message[] = "Function has non-object prototype 'undefined' in instanceof check";

@@ -1,6 +1,7 @@
 /* A bundled macOS link has to produce the executable a clang+ld64 link
  * produces: LC_BUILD_VERSION minos 14.0, LC_MAIN, only libSystem.B.dylib,
- * an ad-hoc signature on arm64, and a size within 2%. */
+ * an ad-hoc signature on arm64, the same __TEXT size, and a file size within
+ * 128 bytes. */
 import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -38,6 +39,10 @@ async function build(name: string, bundled: "0" | "1"): Promise<string> {
   writeFileSync(sourcePath, HELLO);
   const saved = { ...process.env };
   process.env["SCRIPTC_BUNDLED_LINKER"] = bundled;
+  // The baseline is the machine's own driver (clang -> Apple ld64), not an
+  // lld that happens to be on PATH: an explicit driver skips -fuse-ld=lld.
+  if (bundled === "0") process.env["SCRIPTC_LINKER"] = "/usr/bin/clang";
+  else delete process.env["SCRIPTC_LINKER"];
   process.env["SCRIPTC_NO_CACHE"] = "1";
   delete process.env["SCRIPTC_TARGET"];
   try {
@@ -58,19 +63,42 @@ async function build(name: string, bundled: "0" | "1"): Promise<string> {
   }
 }
 
+/** The file size of one segment in `otool -l` output. */
+function segmentFileSize(headers: string, segment: string): number {
+  const block = headers
+    .split(/\n(?=Load command)/)
+    .find((part) => part.includes(`segname ${segment}`));
+  const size = block === undefined ? null : /filesize (\d+|0x[0-9a-f]+)/.exec(block);
+  if (size === null) throw new Error(`no filesize for segment ${segment}`);
+  return size[1]!.startsWith("0x") ? Number.parseInt(size[1]!, 16) : Number(size[1]);
+}
+
+/** The size of one section in `otool -l` output. */
+function sectionSize(headers: string, section: string): number {
+  const block = headers.split(/\nSection\n/).find((part) => part.includes(`sectname ${section}`));
+  const size = block === undefined ? null : /\n\s*size (0x[0-9a-f]+)/.exec(block);
+  if (size === null) throw new Error(`no size for section ${section}`);
+  return Number.parseInt(size[1]!, 16);
+}
+
 test.runIf(supported)(
   "a bundled macOS link matches the clang+ld64 link's Mach-O structure",
   async () => {
     const driver = await build("driver", "0");
     const bundled = await build("bundled", "1");
+    const structures: { text: number; unwind: number }[] = [];
     for (const binary of [driver, bundled]) {
       const headers = (await execFileAsync("otool", ["-l", binary], { encoding: "utf8" })).stdout;
+      structures.push({
+        text: segmentFileSize(headers, "__TEXT"),
+        unwind: sectionSize(headers, "__unwind_info"),
+      });
       const libraries = (await execFileAsync("otool", ["-L", binary], { encoding: "utf8" })).stdout;
       expect(headers).toMatch(/LC_BUILD_VERSION/);
       expect(headers).toMatch(/minos 14\.0/);
       expect(headers).toMatch(/LC_MAIN/);
       expect(libraries).toMatch(/\/usr\/lib\/libSystem\.B\.dylib/);
-      expect(libraries.split("\n").filter((line) => line.includes("/usr/lib/"))).toHaveLength(2);
+      expect(libraries.split("\n").filter((line) => line.includes("/usr/lib/"))).toHaveLength(1);
       if (process.arch === "arm64") {
         const signature = (await execFileAsync("codesign", ["-dvv", binary], {
           encoding: "utf8",
@@ -88,7 +116,16 @@ test.runIf(supported)(
       ),
     );
     const [driverSize, bundledSize] = sizes as [number, number];
-    expect(Math.abs(bundledSize - driverSize) / driverSize).toBeLessThan(0.02);
+    const [driverStructure, bundledStructure] = structures as [
+      { text: number; unwind: number },
+      { text: number; unwind: number },
+    ];
+    // Compact unwind pages must stay packed: reserving 4 KiB for each page
+    // pushes __TEXT past 64 KiB and grows the file by a whole page.
+    expect(bundledStructure.unwind).toBeLessThanOrEqual(driverStructure.unwind + 64);
+    expect(bundledStructure.text).toBe(driverStructure.text);
+    // Byte parity: the two links may differ only by linker-internal tables.
+    expect(Math.abs(bundledSize - driverSize)).toBeLessThanOrEqual(128);
   },
   120_000,
 );

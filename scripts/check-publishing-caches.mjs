@@ -24,6 +24,12 @@ export const PUBLISHING_WORKFLOWS = [
 
 const UNKNOWN = Symbol("unknown");
 
+/** Explicit exceptions to fail-closed checks, each with the reason it is safe
+ * in a publishing job. Keys are "<action> <input>" for cache-like inputs and
+ * the full specifier for a remote reusable workflow. */
+export const CACHE_INPUT_ALLOWLIST = new Map([]);
+export const REMOTE_WORKFLOW_ALLOWLIST = new Map([]);
+
 /** A tiny evaluator for the boolean subset of GitHub expressions the cache
  * guards use: inputs, true/false, string literals, ==, !=, &&, ||, ! and
  * parentheses. Anything else is unknown, and an unknown value never counts
@@ -34,7 +40,7 @@ export function evaluate(expression, inputs, eventName = undefined) {
   let text = expression.trim();
   if (text.startsWith("${{") && text.endsWith("}}")) text = text.slice(3, -2).trim();
   const tokens = [];
-  const pattern = /\s*([A-Za-z_][A-Za-z0-9_.-]*|'[^']*'|"[^"]*"|\(|\)|!=|==|&&|\|\||!)/y;
+  const pattern = /\s*([A-Za-z_][A-Za-z0-9_.-]*|'[^']*'|"[^"]*"|\(|\)|,|!=|==|&&|\|\||!)/y;
   let at = 0;
   while (at < text.length) {
     if (/^\s*$/.test(text.slice(at))) break;
@@ -54,7 +60,9 @@ export function evaluate(expression, inputs, eventName = undefined) {
     if (/^'.*'$|^".*"$/.test(token)) return token.slice(1, -1);
     if (token.startsWith("inputs.")) {
       const name = token.slice("inputs.".length);
-      return name in inputs ? inputs[name] : UNKNOWN;
+      // A missing input is null in GitHub expressions, not unknown: the
+      // cache:false check must tell an absent input from a false one.
+      return name in inputs ? inputs[name] : null;
     }
     if (token === "github.event_name" && eventName !== undefined) return eventName;
     // Other identifiers (steps, needs, github, ...) are not part of the
@@ -76,9 +84,29 @@ export function evaluate(expression, inputs, eventName = undefined) {
       if (tokens[index++] !== ")") fail();
       return inner;
     }
+    if (token === "format" && tokens[index] === "(") {
+      index++;
+      const args = [];
+      if (tokens[index] !== ")") {
+        for (;;) {
+          args.push(or());
+          if (tokens[index] === ",") {
+            index++;
+            continue;
+          }
+          break;
+        }
+      }
+      if (tokens[index++] !== ")") fail();
+      const template = typeof args[0] === "string" ? args[0] : "";
+      return template.replace(/\{(\d+)\}/g, (_, at) => {
+        const value = args[Number(at) + 1];
+        return value === null || value === undefined || value === UNKNOWN ? "" : String(value);
+      });
+    }
     const result = value(token);
-    // A function call such as hashFiles(...) is not part of the boolean
-    // subset; consume its arguments and stay unknown.
+    // Any other function call is not part of the boolean subset; consume its
+    // arguments and stay unknown.
     if (tokens[index] === "(") {
       let depth = 0;
       for (; index < tokens.length; index++) {
@@ -139,18 +167,33 @@ export function evaluate(expression, inputs, eventName = undefined) {
   }
 }
 
-/** A step that restores or saves a cache. */
+/** A step that restores or saves a cache, or a third-party action whose
+ * inputs ask it to cache. */
 function cacheStep(step) {
   if (typeof step?.uses !== "string") return null;
-  if (step.uses.startsWith("actions/cache")) return "uses " + step.uses;
-  if (step.uses.startsWith("actions/setup-") && step.with && typeof step.with === "object") {
-    for (const key of ["cache", "cache-dependency-path"]) {
-      const value = step.with[key];
-      if (value !== undefined && value !== false && value !== "false")
-        return `${step.uses} ${key}: ${String(value)}`;
-    }
+  const action = step.uses.split("@", 1)[0];
+  if (action.startsWith("actions/cache"))
+    return { kind: "cache-action", label: "uses " + step.uses };
+  // A local action is followed and its own cache steps checked; its cache:
+  // input is a propagation, not a cache use.
+  if (action.startsWith("./")) return null;
+  if (!step.with || typeof step.with !== "object") return null;
+  const cacheInputs = Object.entries(step.with).filter(([name]) => /cache/i.test(name));
+  if (cacheInputs.length === 0) return null;
+  if (!action.startsWith("actions/") && !action.startsWith("./")) {
+    // A third-party action owns whatever the cache input does; it cannot be
+    // verified from this repository, so any non-allowlisted cache-like input
+    // fails closed regardless of its value.
+    const allowed = cacheInputs.every(([name]) => CACHE_INPUT_ALLOWLIST.has(`${action} ${name}`));
+    if (allowed) return null;
+    return {
+      kind: "third-party",
+      label: `${action} ${cacheInputs[0][0]}: ${String(cacheInputs[0][1])}`,
+    };
   }
-  return null;
+  const enabled = cacheInputs.filter(([, value]) => value !== false && value !== "false");
+  if (enabled.length === 0) return null;
+  return { kind: "first-party", label: `${action} ${enabled[0][0]}: ${String(enabled[0][1])}` };
 }
 
 /** Whether the step is provably skipped when inputs.cache is false. */
@@ -244,6 +287,13 @@ export function checkPublishingCaches(base = root, workflows = PUBLISHING_WORKFL
     if (!parsed.has(path)) parsed.set(path, parse(readFileSync(path, "utf8")));
     return parsed.get(path);
   };
+  const parseFailures = new Set();
+  const reportParse = (path, error) => {
+    if (parseFailures.has(path)) return;
+    parseFailures.add(path);
+    const label = path.startsWith(base) ? path.slice(base.length + 1) : path;
+    failures.push(`${label} is not valid YAML: ${error.message}`);
+  };
   const isAction = (path) => /[\\/]action\.ya?ml$/.test(path);
 
   function documentHasCache(path, visiting = new Set()) {
@@ -253,9 +303,13 @@ export function checkPublishingCaches(base = root, workflows = PUBLISHING_WORKFL
     let document;
     try {
       document = read(path);
-    } catch {
-      hasCache.set(path, false);
-      return false;
+    } catch (error) {
+      // Any malformed file on the reach fails the guard, even one behind a
+      // target that does not itself carry a cache.
+      reportParse(path, error);
+      hasCache.set(path, true);
+      visiting.delete(path);
+      return true;
     }
     const action = isAction(path);
     const steps = action
@@ -303,9 +357,11 @@ export function checkPublishingCaches(base = root, workflows = PUBLISHING_WORKFL
     for (const step of steps) {
       const cache = cacheStep(step);
       if (cache !== null) {
-        if (rootLevel) failures.push(`${label} has a cache step (${cache})`);
+        if (cache.kind === "third-party")
+          failures.push(`${label} uses a third-party cache input (${cache.label})`);
+        else if (rootLevel) failures.push(`${label} has a cache step (${cache.label})`);
         else if (!gated(step, context, specs, eventName))
-          failures.push(`${label} has an ungated cache step (${cache})`);
+          failures.push(`${label} has an ungated cache step (${cache.label})`);
       }
       if (typeof step?.uses !== "string" || !step.uses.startsWith("./.github/")) continue;
       const target = localTarget(step.uses, base);
@@ -314,7 +370,7 @@ export function checkPublishingCaches(base = root, workflows = PUBLISHING_WORKFL
       try {
         targetDocument = read(target);
       } catch (error) {
-        failures.push(`${step.uses} is not valid YAML: ${error.message}`);
+        reportParse(target, error);
         continue;
       }
       if (documentHasCache(target)) {
@@ -328,31 +384,34 @@ export function checkPublishingCaches(base = root, workflows = PUBLISHING_WORKFL
           passed.cache !== "false"
         )
           failures.push(`${label} reaches a cache through ${step.uses} without cache: false`);
-        visit(
-          target,
-          step.uses.replace(/^\.\//, ""),
-          passed,
-          false,
-          isActionTarget(target) ? eventName : "workflow_call",
-        );
+        visit(target, step.uses.replace(/^\.\//, ""), passed, false, eventName);
       }
     }
     if (!action) {
       for (const [name, job] of Object.entries(document?.jobs ?? {})) {
-        if (typeof job?.uses !== "string" || !job.uses.startsWith("./.github/")) continue;
+        if (typeof job?.uses !== "string") continue;
+        if (!job.uses.startsWith("./.github/")) {
+          // A remote reusable workflow cannot be scanned here.
+          if (!REMOTE_WORKFLOW_ALLOWLIST.has(job.uses))
+            failures.push(
+              `${label} job ${name} calls a remote reusable workflow (${job.uses}) that cannot be scanned`,
+            );
+          continue;
+        }
         const target = localTarget(job.uses, base);
         if (target === null || !existsSync(target)) continue;
         let targetDocument;
         try {
           targetDocument = read(target);
         } catch (error) {
-          failures.push(`${job.uses} is not valid YAML: ${error.message}`);
+          reportParse(target, error);
           continue;
         }
-        if (documentHasCache(target)) {
+        {
           const targetSpecs = inputSpecs(targetDocument, false);
           const passed = passedInputs(job.with, context, targetSpecs);
           if (
+            documentHasCache(target) &&
             Object.hasOwn(targetSpecs, "cache") &&
             passed.cache !== false &&
             passed.cache !== "false"
@@ -360,7 +419,10 @@ export function checkPublishingCaches(base = root, workflows = PUBLISHING_WORKFL
             failures.push(
               `${label} job ${name} reaches a cache through ${job.uses} without cache: false`,
             );
-          visit(target, job.uses.replace(/^\.\//, ""), passed, false, "workflow_call");
+          // Traverse every local reusable workflow, cache-free or not, so its
+          // own remote workflows, third-party cache inputs and caches are
+          // checked.
+          visit(target, job.uses.replace(/^\.\//, ""), passed, false, eventName);
         }
       }
     }

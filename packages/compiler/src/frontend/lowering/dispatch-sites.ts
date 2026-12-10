@@ -202,8 +202,11 @@ function scanSites(statements: IrStmt[]): FunctionSites {
   const valueKeys = new Set<string>();
   const viewReadKeys = new Set<string>();
   /** Each local's initializer, for the hidden JSON callback slot a lowered
-   * `JSON.stringify` call passes as its replacer. */
+   * `JSON.stringify` call passes as its replacer. A local the body assigns
+   * again has no single definition: a replacer it names may be the function
+   * an assignment stored, so it counts as unknown. */
   const localInits = new Map<string, IrExpr>();
+  const writtenLocals = new Set<string>();
   /** A replacer the IR names as an array (a property list) answers no
    * values of its own. Anything else may be a function whose answers carry
    * classes the root's type never names. */
@@ -211,6 +214,7 @@ function scanSites(statements: IrStmt[]): FunctionSites {
     let value = expr;
     for (let steps = 0; steps < 4; steps++) {
       if (value.kind === "varRef") {
+        if (writtenLocals.has(value.localId)) return false;
         const init = localInits.get(value.localId);
         if (init === undefined) return false;
         value = init;
@@ -286,6 +290,7 @@ function scanSites(statements: IrStmt[]): FunctionSites {
   };
   everyStmtList(statements, {
     stmt: (statement) => {
+      if (statement.kind === "assign") writtenLocals.add(statement.localId);
       if (statement.kind === "varDecl" && statement.init != null)
         localInits.set(statement.localId, statement.init);
       if (statement.kind === "throw" && statement.value.type.kind === "object") {
@@ -302,6 +307,8 @@ function scanSites(statements: IrStmt[]): FunctionSites {
       return true;
     },
     expr: (expr) => {
+      if ((expr.kind === "assignExpr" || expr.kind === "incDec") && expr.localId !== undefined)
+        writtenLocals.add(expr.localId);
       for (const arg of openConsumerArgs(expr) ?? []) noteViewReadArg(arg);
       if (
         expr.kind === "libCall" &&

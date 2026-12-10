@@ -82,8 +82,12 @@ jobs:
           node-version: "24"
           cache: pnpm
       - uses: ./.github/actions/llvm-linux
+        with:
+          cache: false
       - run: pnpm install --frozen-lockfile
       - uses: ./.github/actions/zig
+        with:
+          cache: false
       - uses: ./.github/actions/native-packages
         with:
           target: linux-x64-gnu
@@ -134,8 +138,12 @@ jobs:
           node-version: "24"
           cache: pnpm
       - uses: ./.github/actions/llvm-linux
+        with:
+          cache: false
       - run: pnpm install --frozen-lockfile
       - uses: ./.github/actions/zig
+        with:
+          cache: false
       - uses: ./.github/actions/native-packages
         with:
           target: linux-x64-gnu
@@ -198,6 +206,8 @@ jobs:
           llvm-asset: ${{ matrix.llvm_asset }}
       # Platforms whose runtime pack builds with Zig install it from the pinned archive (see the action).
       - uses: ./.github/actions/zig
+        with:
+          cache: false
         if: matrix.use_zig || startsWith(matrix.platform, 'darwin')
       # The Linux helpers link LLVM built with ThinLTO and a profile of the
       # helper's code generation (native/llvm-codegen/llvm-dist.mjs), from a
@@ -225,6 +235,8 @@ jobs:
       # a Homebrew-linked helper would need LLVM's dylib at run time, so the
       # static LLVM and lld come from the pinned source build (cached).
       - uses: ./.github/actions/macos-lld
+        with:
+          cache: false
         if: matrix.lld_dist != ''
       # A musl CLI ships tsc-ts's musl executable, and these jobs run on glibc
       # runners, where pnpm installs only the glibc platform packages.
@@ -325,6 +337,8 @@ jobs:
           llvm-asset: ${{ matrix.llvm_asset }}
       # Platforms whose runtime pack builds with Zig install it from the pinned archive (see the action).
       - uses: ./.github/actions/zig
+        with:
+          cache: false
         if: matrix.use_zig || startsWith(matrix.platform, 'darwin')
       # A musl CLI ships tsc-ts's musl executable, and these jobs run on glibc
       # runners, where pnpm installs only the glibc platform packages.

@@ -83,6 +83,16 @@ runs:
         if otool -L "$helper" | grep -E '/(opt/homebrew|usr/local/opt)/'; then
           echo "::error::$helper depends on a Homebrew library"; exit 1
         fi
+    # The Darwin sysroot strips with LLVM's strip; select it even when the
+    # helper came from the cache and the macos-lld action did not run.
+    - name: Select LLVM strip for the Darwin sysroot
+      if: runner.os == 'macOS' && inputs.runtime == 'true' && steps.runtime.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        if ! command -v llvm-strip >/dev/null 2>&1; then brew install llvm@22; fi
+        llvm_bin="$(brew --prefix llvm@22)/bin"
+        echo "SCRIPTC_LLVM_STRIP=$llvm_bin/llvm-strip" >> "$GITHUB_ENV"
+        echo "SCRIPTC_LLVM_OBJCOPY=$llvm_bin/llvm-objcopy" >> "$GITHUB_ENV"
     - name: Build runtime pack
       if: inputs.runtime == 'true' && steps.runtime.outputs.cache-hit != 'true'
       shell: bash

@@ -109,7 +109,11 @@ jobs:
       # from the pinned source build, and the runtime pack builds with the
       # runner's clang.
       - uses: ./.github/actions/macos-lld
+        with:
+          cache: false
       - uses: ./.github/actions/zig
+        with:
+          cache: false
       - name: Build native packages (POSIX)
         run: |
           pnpm --filter @scriptc/llvm-darwin-arm64 build:native

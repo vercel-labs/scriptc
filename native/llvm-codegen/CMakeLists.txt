@@ -108,6 +108,9 @@ else()
   set(SCRIPTC_LLD_DRIVERS ELF Wasm)
 endif()
 set(SCRIPTC_LLD_LIBS)
+# Archives found by path rather than an imported target. A static build passes
+# these on their own, since there is no interface graph to flatten for them.
+set(SCRIPTC_LLD_ARCHIVES)
 set(SCRIPTC_LLD_DEFINES)
 foreach(SCRIPTC_LLD_DRIVER IN LISTS SCRIPTC_LLD_DRIVERS)
   string(TOUPPER "${SCRIPTC_LLD_DRIVER}" SCRIPTC_LLD_DRIVER_UPPER)
@@ -124,6 +127,7 @@ foreach(SCRIPTC_LLD_DRIVER IN LISTS SCRIPTC_LLD_DRIVERS)
         "LLVM ${LLVM_VERSION} build; install lld's development files or set LLD_DIR")
     endif()
     list(APPEND SCRIPTC_LLD_LIBS "${SCRIPTC_LLD_${SCRIPTC_LLD_DRIVER_UPPER}_LIB}")
+    list(APPEND SCRIPTC_LLD_ARCHIVES "${SCRIPTC_LLD_${SCRIPTC_LLD_DRIVER_UPPER}_LIB}")
   endif()
   list(APPEND SCRIPTC_LLD_DEFINES "SCRIPTC_LLD_${SCRIPTC_LLD_DRIVER_UPPER}=1")
 endforeach()
@@ -137,6 +141,7 @@ else()
       "${LLVM_VERSION} build; install lld's development files or set LLD_DIR")
   endif()
   list(APPEND SCRIPTC_LLD_LIBS "${SCRIPTC_LLD_COMMON_LIB}")
+  list(APPEND SCRIPTC_LLD_ARCHIVES "${SCRIPTC_LLD_COMMON_LIB}")
 endif()
 
 # LLVM's exported Support target names zstd's shared target even when the
@@ -270,7 +275,25 @@ if(SCRIPTC_STATIC_LINUX_BUILD)
     endif()
   endfunction()
 
-  set(SCRIPTC_LLVM_LINK_ROOTS ${SCRIPTC_LLVM_TARGET_LIBS} BitReader BitWriter IRReader LTO Linker Passes ProfileData TransformUtils)
+  # lld's drivers use these components in addition to the helper's own; an
+  # archive found by path carries no interface list to add them.
+  set(SCRIPTC_LLD_LLVM_COMPONENTS
+    BinaryFormat Demangle DTLTO MC Object Option TargetParser TextAPI)
+  # The installed lld's drivers name every backend the archive was built for;
+  # an archive found by path has no interface list that would add them.
+  if(SCRIPTC_LLD_ARCHIVES)
+    foreach(target IN LISTS LLVM_TARGETS_TO_BUILD)
+      foreach(suffix CodeGen AsmParser Desc Disassembler Info Utils)
+        if(TARGET "LLVM${target}${suffix}")
+          list(APPEND SCRIPTC_LLD_LLVM_COMPONENTS "${target}${suffix}")
+        endif()
+      endforeach()
+    endforeach()
+  endif()
+  if(WIN32)
+    list(APPEND SCRIPTC_LLD_LLVM_COMPONENTS WindowsDriver WindowsManifest)
+  endif()
+  set(SCRIPTC_LLVM_LINK_ROOTS ${SCRIPTC_LLVM_TARGET_LIBS} BitReader BitWriter IRReader LTO Linker Passes ProfileData TransformUtils ${SCRIPTC_LLD_LLVM_COMPONENTS})
   # lld's archives join the same flattened graph: they are built from this
   # LLVM's sources and satisfy the helper's lldMain entry points.
   list(APPEND SCRIPTC_LLVM_LINK_ROOTS ${SCRIPTC_LLD_LIBS})
@@ -289,8 +312,8 @@ if(SCRIPTC_STATIC_LINUX_BUILD)
   # lld's archives are already in the flattened list. Passing its imported
   # targets to the link would re-add the whole interface graph after the
   # flatten, shared-library edges included, and a -static link cannot take
-  # those.
-  set(SCRIPTC_LLD_LIBS)
+  # those. Archives found by path have no interface to flatten and stay.
+  set(SCRIPTC_LLD_LIBS ${SCRIPTC_LLD_ARCHIVES})
   # Paths and shared-library names the imported graph named are host inputs a
   # static executable cannot carry; the portable names below cover the two
   # archives LLVMSupport actually reads. Z3 is attached by some distributions
@@ -315,6 +338,30 @@ else()
     Target
     TransformUtils
   )
+  # lld's drivers call these components too; add the ones this LLVM has.
+  set(SCRIPTC_LLD_LLVM_COMPONENTS
+    BinaryFormat Demangle DTLTO MC Object Option TargetParser TextAPI)
+  if(SCRIPTC_LLD_ARCHIVES)
+    foreach(target IN LISTS LLVM_TARGETS_TO_BUILD)
+      foreach(suffix CodeGen AsmParser Desc Disassembler Info Utils)
+        if(TARGET "LLVM${target}${suffix}")
+          list(APPEND SCRIPTC_LLD_LLVM_COMPONENTS "${target}${suffix}")
+        endif()
+      endforeach()
+    endforeach()
+  endif()
+  foreach(component IN LISTS SCRIPTC_LLD_LLVM_COMPONENTS)
+    if(TARGET "LLVM${component}")
+      list(APPEND SCRIPTC_LLVM_LIBS "LLVM${component}")
+    endif()
+  endforeach()
+  if(WIN32)
+    foreach(component WindowsDriver WindowsManifest)
+      if(TARGET "LLVM${component}")
+        list(APPEND SCRIPTC_LLVM_LIBS "LLVM${component}")
+      endif()
+    endforeach()
+  endif()
   list(REMOVE_DUPLICATES SCRIPTC_LLVM_LIBS)
 endif()
 target_link_libraries(scriptc-llvm-codegen PRIVATE

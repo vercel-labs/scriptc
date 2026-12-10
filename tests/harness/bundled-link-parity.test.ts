@@ -10,7 +10,6 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { expect, test } from "vitest";
-import { compile } from "@scriptc/compiler";
 
 const execFileAsync = promisify(execFile);
 const repoRoot = join(import.meta.dirname, "../..");
@@ -19,8 +18,17 @@ const require = createRequire(import.meta.url);
 // platform packages the way the compiler resolves them, through its own
 // manifest. A workspace install links them beside @scriptc/compiler, not
 // beside this test.
-const compilerRequire = createRequire(require.resolve("@scriptc/compiler"));
+// A fresh install without a compiler build has no entry to resolve yet; the
+// collection of this file must not throw for that, only the test's guard.
+const compilerRequire = (() => {
+  try {
+    return createRequire(require.resolve("@scriptc/compiler"));
+  } catch {
+    return null;
+  }
+})();
 const resolvePlatform = (name: string): string | null => {
+  if (compilerRequire === null) return null;
   try {
     return compilerRequire.resolve(`${name}/package.json`);
   } catch {
@@ -70,6 +78,7 @@ async function build(name: string, bundled: "0" | "1"): Promise<string> {
   const sourcePath = join(outDir, "main.ts");
   mkdirSync(outDir, { recursive: true });
   writeFileSync(sourcePath, HELLO);
+  const { compile } = await import("@scriptc/compiler");
   const saved = { ...process.env };
   process.env["SCRIPTC_BUNDLED_LINKER"] = bundled;
   process.env["SCRIPTC_NO_CACHE"] = "1";

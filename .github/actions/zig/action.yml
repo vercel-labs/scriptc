@@ -1,5 +1,9 @@
 name: Pinned Zig
 description: Reuse the verified Zig installation across hosted runners
+inputs:
+  cache:
+    description: Restore and save the Zig cache. Publishing workflows must set false.
+    default: "true"
 runs:
   using: composite
   steps:
@@ -23,6 +27,7 @@ runs:
         fi
     - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       id: zig
+      if: inputs.cache != 'false'
       with:
         path: ${{ runner.tool_cache }}/zig/0.16.0
         # The pin file and the layout marker are part of the key, so a cache never outlives the digest its archive
@@ -172,7 +177,7 @@ runs:
     # <tool cache>/zig/0.16.0/<target> path), so a fallback seeds it and later runs take the hit and skip every
     # download. Unpinned platforms are not cached: their fallback sets PATH each run, and a hit would skip it.
     - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-      if: steps.target.outputs.supported == 'true' && steps.restored.outputs.usable != 'true' && (steps.pinned.outputs.installed == 'true' || steps.windows-download.outputs.installed == 'true' || steps.fallback.outcome == 'success')
+      if: inputs.cache != 'false' && steps.target.outputs.supported == 'true' && steps.restored.outputs.usable != 'true' && (steps.pinned.outputs.installed == 'true' || steps.windows-download.outputs.installed == 'true' || steps.fallback.outcome == 'success')
       with:
         path: ${{ runner.tool_cache }}/zig/0.16.0
         key: ${{ steps.zig.outputs.cache-primary-key }}

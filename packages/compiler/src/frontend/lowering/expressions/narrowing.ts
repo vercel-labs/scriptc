@@ -2982,6 +2982,19 @@ function checkedUndefinedCast(
  * a value another holder may still reference keeps one identity with it
  * (adoptingCast); only a source nothing else can hold (freshDynSource)
  * converts outright, which keeps the fused `JSON.parse(text) as T`. */
+/** The value a cast from a dynamic value produces: the checked conversion,
+ * adopting a source another holder can still reach (checkedDynCast). The
+ * lenient binding's fit probe stores this value, so its reads see the
+ * source's live state rather than a snapshot. */
+export function dynCastValue(
+  lowerer: Lowerer,
+  expr: ts.AsExpression | ts.TypeAssertion,
+  inner: IrExpr,
+  target: IrType,
+): IrExpr {
+  return checkedDynCast(lowerer, expr, inner, target);
+}
+
 function checkedDynCast(
   lowerer: Lowerer,
   expr: ts.AsExpression | ts.TypeAssertion,
@@ -3143,7 +3156,7 @@ function resultOnlyRead(lowerer: Lowerer, expr: ts.AsExpression | ts.TypeAsserti
  * runtime delivers once and the program reads at this site only (`workerData`
  * read nowhere else; the parameter of the program's one `"message"`
  * listener, read nowhere else in it). Anything else is adopted. */
-function freshDynSource(
+export function freshDynSource(
   lowerer: Lowerer,
   expr: ts.AsExpression | ts.TypeAssertion,
   inner: IrExpr,

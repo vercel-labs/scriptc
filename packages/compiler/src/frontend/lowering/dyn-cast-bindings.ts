@@ -1,5 +1,5 @@
 import * as ts from "../ts7/adapter.js";
-import type { IrType } from "../../ir/ir.js";
+import { isDynTypedRefType, type IrLocal, type IrType } from "../../ir/ir.js";
 import type { Lowerer } from "./lowerer.js";
 
 /** `const x = dynValue as RecordT` whose every reference READS a declared
@@ -80,6 +80,81 @@ export function lenientDynCastBinding(lowerer: Lowerer, decl: ts.VariableDeclara
   const value = safe && uses > 0;
   lenientCache.set(decl, { tier: lowerer.tierMode, value });
   return value;
+}
+
+/** The storage a member read consults: the dynamic value the cast kept,
+ * the typed record the fit probe built, and whether the value fit. */
+export interface LenientCastStorage {
+  readonly source: IrLocal;
+  /** The typed record and its fit flag, present only when the cast's operand
+   * is fresh (nothing else can reach it), so a snapshot of it cannot go
+   * stale; reads of a shared operand stay on the dynamic value. */
+  readonly record: IrLocal | null;
+  readonly fits: IrLocal | null;
+}
+
+/** Storage by declaration, written by the declaration's lowering and read
+ * by the member reads of the same unit (the gate keeps every use in the
+ * declaring scope). */
+const storageByDecl = new WeakMap<ts.VariableDeclaration, LenientCastStorage>();
+
+export function recordLenientCastStorage(
+  decl: ts.VariableDeclaration,
+  storage: LenientCastStorage,
+): void {
+  storageByDecl.set(decl, storage);
+}
+
+/** The storage of the binding `expression` names, or null for any other
+ * expression. */
+export function lenientCastStorageOf(
+  lowerer: Lowerer,
+  expression: ts.Expression,
+): LenientCastStorage | null {
+  let e: ts.Expression = expression;
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  if (!ts.isIdentifier(e)) return null;
+  let symbol: ts.Symbol | undefined;
+  try {
+    symbol = lowerer.checker.getSymbolAtLocation(e);
+  } catch {
+    return null;
+  }
+  for (const decl of symbol?.declarations ?? []) {
+    if (!ts.isVariableDeclaration(decl)) continue;
+    const storage = storageByDecl.get(decl);
+    if (storage !== undefined) return storage;
+  }
+  return null;
+}
+
+/** The record type a lenient binding's cast claims, for the typed read. */
+export function lenientCastTarget(
+  lowerer: Lowerer,
+  decl: ts.VariableDeclaration,
+): (IrType & { kind: "record" }) | null {
+  const cast = assertionInitializerOf(decl);
+  if (cast === null) return null;
+  let target: IrType | null = null;
+  try {
+    target = lowerer.mapAssertionTargetType(lowerer.checker.getTypeFromTypeNode(cast.type));
+  } catch {
+    return null;
+  }
+  return target?.kind === "record" ? target : null;
+}
+
+/** Whether a `dynFrom` of this type takes a live reference rather than a
+ * snapshot: a record, an array, bytes, or a typed-ref kind. A string or a
+ * union (a string arm, for one) boxes as a snapshot, and asking for a live
+ * box of it is a compiler error. */
+export function boxesLive(type: IrType): boolean {
+  return (
+    type.kind === "record" ||
+    type.kind === "array" ||
+    type.kind === "bytes" ||
+    isDynTypedRefType(type)
+  );
 }
 
 /** Per-declaration memo of the gate's answer: a member read asks it for

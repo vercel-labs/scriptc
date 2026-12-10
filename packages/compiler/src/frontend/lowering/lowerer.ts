@@ -1855,6 +1855,24 @@ export function runsWhereWritten(lowerer: Lowerer, fn: ts.Node): boolean {
   return isArrayIterationCallback(lowerer, fn);
 }
 
+/** Whether `node` sits in code that runs after its module initializes: the
+ * body of a function that does not run where it is written, or the
+ * initializer of a class field that runs per instance. Module code runs when
+ * the module evaluates, so a deferred statement there throws at startup.
+ * The module passes ask the same question of a runtime fence's site before
+ * they mark the fence (`runsAfterModuleInit` in lower-modules.ts). */
+function runsAfterModuleInit(lowerer: Lowerer, node: ts.Node): boolean {
+  for (let at: ts.Node | undefined = node.parent; at !== undefined; at = at.parent) {
+    if (
+      (ts.isFunctionLike(at) && !runsWhereWritten(lowerer, at)) ||
+      (ts.isPropertyDeclaration(at) &&
+        !at.modifiers?.nodes.some((m) => m.kind === ts.SyntaxKind.StaticKeyword))
+    )
+      return true;
+  }
+  return false;
+}
+
 /** Marks the runtime fences in npm package code whose site is module-init
  * code: top-level module code outside every function body, or the body of a
  * function that runs where it is written, at such a place (a UMD wrapper's
@@ -1989,13 +2007,14 @@ function deferredFenceWarnings(
       continue;
     if (!throwsRefusal(fence.message)) continue;
     seen.add(key);
-    out.push(
-      deferredRefusalDiag(
+    out.push({
+      ...deferredRefusalDiag(
         `${fence.code}: ${fence.message}`,
         fence.loc,
         "rewrite the statement so that it compiles, or accept that it throws when it runs; 'scriptc coverage' lists every deferred site",
       ),
-    );
+      ...(fence.startup === true ? { startup: true as const } : {}),
+    });
   }
   return out;
 }
@@ -4958,6 +4977,50 @@ export class Lowerer {
       return objects.every((part) => {
         const symbol = this.checker.getPropertyOfType(part, name);
         return symbol !== undefined && (symbol.flags & ts.SymbolFlags.Optional) !== 0;
+      });
+    });
+  }
+
+  /** A fresh literal entering a checked-dynamic slot with a member whose
+   * value is untyped (`any`: `{ dbName: 1 as any }`) where the contextual
+   * type declares that member with a type. The checker admits the member
+   * only because `any` is assignable to everything, so nothing proves the
+   * value has the declared type: the callee (a native option bag that
+   * validates its own arguments) receives whatever the value is. Built as
+   * the plain object, the member keeps its value instead of being
+   * converted into the declared type's layout, which would throw before
+   * the callee runs. */
+  private untypedMemberLiteral(
+    literal: ts.ObjectLiteralExpression,
+    contextual: readonly ts.Type[],
+  ): boolean {
+    const objects = contextual.filter(
+      (part) =>
+        (part.flags &
+          (ts.TypeFlags.Undefined |
+            ts.TypeFlags.Null |
+            ts.TypeFlags.Void |
+            ts.TypeFlags.Any |
+            ts.TypeFlags.Unknown)) ===
+          0 && (part.flags & ts.TypeFlags.Object) !== 0,
+    );
+    if (objects.length === 0) return false;
+    return literal.properties.nodes.some((prop) => {
+      if (!ts.isPropertyAssignment(prop) && !ts.isShorthandPropertyAssignment(prop)) return false;
+      const name =
+        ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name)
+          ? prop.name.text
+          : ts.isComputedPropertyName(prop.name)
+            ? this.foldedStringKeyOf(prop.name.expression)
+            : null;
+      if (name === null) return false;
+      const value = ts.isPropertyAssignment(prop) ? prop.initializer : prop.name;
+      if ((this.typeOf(value).flags & ts.TypeFlags.Any) === 0) return false;
+      return objects.some((part) => {
+        const symbol = this.checker.getPropertyOfType(part, name);
+        if (symbol === undefined) return false;
+        const declared = this.checker.getTypeOfSymbol(symbol);
+        return (declared.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0;
       });
     });
   }
@@ -19465,6 +19528,10 @@ export class Lowerer {
   noteDeferredRefusal(node: ts.Node, refusal: string, hint: string): void {
     if (isJsSourceFile(ts.getSourceFileOfNode(node))) return;
     const diag = deferredRefusalDiag(refusal, locOf(node), hint);
+    // Module code runs when the module initializes, so its statement throws
+    // at startup; a runtime fence at the same site is marked the same way
+    // (lower-modules.ts, markModuleInitFences).
+    if (!runsAfterModuleInit(this, node)) diag.startup = true;
     if (
       !this.deferredRefusalWarnings.some(
         (w) => w.loc.file === diag.loc.file && w.loc.start === diag.loc.start,
@@ -19503,6 +19570,7 @@ export class Lowerer {
   noteStrandedInstanceArm(node: ts.Node, target: string, others: number): void {
     if (isJsSourceFile(ts.getSourceFileOfNode(node))) return;
     const diag = strandedInstanceArmDiag(target, others, locOf(node));
+    if (!runsAfterModuleInit(this, node)) diag.startup = true;
     if (
       !this.deferredRefusalWarnings.some(
         (w) => w.loc.file === diag.loc.file && w.loc.start === diag.loc.start,
@@ -23849,6 +23917,7 @@ export class Lowerer {
           !this.mapTypeOf(this.typeOf(x)) ||
           this.excessJsContextualProperty(x, parts) ||
           this.reshapeableContextualLiteral(x, parts) ||
+          this.untypedMemberLiteral(x, parts) ||
           this.untypedLiteralContext(x) ||
           holdsEvolvingArray(this, x)
         ) {

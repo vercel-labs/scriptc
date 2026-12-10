@@ -1885,6 +1885,10 @@ void scr_dyn_typed_ref_bind_bag_class(ScrDyn *d, const ScrDynTypedBagClassOps *o
 typedef struct ScrStreamRefHooks {
   ScrDyn *(*_Atomic view)(void *stream);
   ScrDyn *(*_Atomic get)(const ScrDyn *capsule, const ScrStr *key);
+  /* ScrStreamRefHooks.get with the caller's `receiver` (Reflect.get's third
+   * argument): a defined hook getter runs with that receiver as `this`. */
+  ScrDyn *(*_Atomic get_with_receiver)(const ScrDyn *capsule, const ScrStr *key,
+                                       const ScrDyn *receiver);
   int (*_Atomic has)(const ScrDyn *capsule, const ScrStr *key);
   int (*_Atomic member)(void *stream, const char *key, size_t key_len, ScrDyn **value);
   /* The symbol-keyed member a live stream answers itself (its

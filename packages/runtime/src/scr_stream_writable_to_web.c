@@ -325,8 +325,13 @@ static ScrDyn *stw3_write(ScrClosure *cl, ScrDyn *const *args, size_t argc) {
    * error already took away. */
   ScrStream *w = scr_stream_retain(c->writable);
   bool accepted = scr_stream_write_dyn(w, chunk, NULL);
-  bool retired = c->writable == NULL;
+  /* The write promise's creation runs async_hooks init callbacks
+   * synchronously, and one of them can destroy the backpressured writable
+   * and signal its error. Take the retirement snapshot AFTER creation, so
+   * this write's bookkeeping cannot be left on an adapter the callback
+   * already retired. */
   ScrPromise *p = scr_promise_new();
+  bool retired = c->writable == NULL;
   if (scr_exc_pending()) {
     /* The native write refused the chunk outright (write after end, an
      * encoding it does not know): the sink's throw rejects this write. */

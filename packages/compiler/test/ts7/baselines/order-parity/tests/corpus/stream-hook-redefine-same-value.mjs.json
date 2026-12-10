@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/stream-hook-redefine-same-value.mjs"
+ ],
+ "diags": []
+}

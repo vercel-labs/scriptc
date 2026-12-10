@@ -1464,9 +1464,38 @@ function parseStreamOptions(
           // hook, and lowering it unconditionally charged every nested
           // stream-constructor body twice per level (exponential frontend
           // work): the whole-program read scan decides.
-          const value = lowerer.coerceToExpected(lowerer.lowerLambda(fnNode, true), DYN);
+          // The same body can be lowered under different lexical receivers
+          // (a nested hook closing over the enclosing hook's `this`): the
+          // bound callback sees the stream class, the shadow an ordinary
+          // function's receiver. Share an IR only between lowerings with the
+          // same receiver type, or the reused capture has the wrong type.
+          const thisLocal = lowerer.peekThis();
+          // The same body also lowers once per generic instantiation: the
+          // lexical receiver's spelling can be identical (Box<T>) while the
+          // instantiated captures differ (Box<number> vs Box<string>), so a
+          // cache keyed by the lexical type alone hands one instance's IR to
+          // another. Include the instantiation's type bindings as well.
+          const bindings = lowerer.typeParamBindings;
+          const instantiated =
+            bindings === null
+              ? ""
+              : [...bindings]
+                  .map(([symbol, type]) => `${String(symbol.escapedName)}=${lowerer.fmt(type)}`)
+                  .sort()
+                  .join(";");
+          const shadowKey = `${thisLocal === null ? "" : lowerer.fmt(thisLocal.type)}\u0000${instantiated}`;
+          let byReceiver = lowerer.streamHookShadows.get(fnNode);
+          let shadow = byReceiver?.get(shadowKey);
+          if (shadow === undefined) {
+            shadow = lowerer.coerceToExpected(lowerer.lowerLambda(fnNode, true), DYN);
+            if (byReceiver === undefined) {
+              byReceiver = new Map();
+              lowerer.streamHookShadows.set(fnNode, byReceiver);
+            }
+            byReceiver.set(shadowKey, shadow);
+          }
           const local = lowerer.declareHiddenLocal("%hookShadow", DYN);
-          out.valueDecls.push({ kind: "varDecl", localId: local.id, init: value, loc });
+          out.valueDecls.push({ kind: "varDecl", localId: local.id, init: shadow, loc });
           out.hookShadows.push({ name, value: varRef(local.id, DYN, loc) });
         }
       } finally {

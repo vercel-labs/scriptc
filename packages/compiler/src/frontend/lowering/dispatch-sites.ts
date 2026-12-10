@@ -94,6 +94,10 @@ export interface FunctionSites {
   toJsonArgs: IrType[];
   /** Such an argument's static type cannot name the class it holds. */
   toJsonOpen: boolean;
+  /** A `JSON.stringify` call whose replacer may be a function: its answers
+   * can carry classes the root's type never names. Derived from the IR, so
+   * a reused unit's call still counts in an incremental rebuild. */
+  jsonReplacer: boolean;
 }
 
 /** Intrinsics that inspect or copy their arguments: they may read a named
@@ -193,9 +197,33 @@ function scanSites(statements: IrStmt[]): FunctionSites {
     viewReadOpen: false,
     toJsonArgs: [],
     toJsonOpen: false,
+    jsonReplacer: false,
   };
   const valueKeys = new Set<string>();
   const viewReadKeys = new Set<string>();
+  /** Each local's initializer, for the hidden JSON callback slot a lowered
+   * `JSON.stringify` call passes as its replacer. */
+  const localInits = new Map<string, IrExpr>();
+  /** A replacer the IR names as an array (a property list) answers no
+   * values of its own. Anything else may be a function whose answers carry
+   * classes the root's type never names. */
+  const certainlyArrayReplacer = (expr: IrExpr): boolean => {
+    let value = expr;
+    for (let steps = 0; steps < 4; steps++) {
+      if (value.kind === "varRef") {
+        const init = localInits.get(value.localId);
+        if (init === undefined) return false;
+        value = init;
+        continue;
+      }
+      if (value.kind === "dynFrom") {
+        value = value.value;
+        continue;
+      }
+      break;
+    }
+    return value.kind === "arrayLit" || value.type.kind === "array";
+  };
   /** The static type an open consumer sees through the `dynFrom` boundary it
    * necessarily crosses: a class instance handed to a builtin is wrapped in
    * `dynFrom`, whose DYNAMIC type says nothing about the class inside it. */
@@ -258,6 +286,8 @@ function scanSites(statements: IrStmt[]): FunctionSites {
   };
   everyStmtList(statements, {
     stmt: (statement) => {
+      if (statement.kind === "varDecl" && statement.init != null)
+        localInits.set(statement.localId, statement.init);
       if (statement.kind === "throw" && statement.value.type.kind === "object") {
         const className = statement.value.type.className;
         if (!thrown.has(className)) {
@@ -276,10 +306,21 @@ function scanSites(statements: IrStmt[]): FunctionSites {
       if (
         expr.kind === "libCall" &&
         (expr.fn === "json.stringifyValue" || expr.fn === "json.stringifyReplacer") &&
-        isDynUndefined(expr.args[1]) &&
         expr.args[0] !== undefined
-      )
+      ) {
         noteToJsonArg(expr.args[0]);
+        // A replacer's answers are serialized like the root's: the classes
+        // reachable from the root keep their hooks either way. A replacer
+        // that may be a function can answer classes of its own, which no
+        // static type names.
+        const replacer = expr.args[1];
+        if (
+          replacer !== undefined &&
+          !isDynUndefined(replacer) &&
+          !certainlyArrayReplacer(replacer)
+        )
+          sites.jsonReplacer = true;
+      }
       if (
         expr.kind === "jsonStringify" ||
         (expr.kind === "libCall" &&
@@ -389,6 +430,7 @@ function sameSites(left: FunctionSites, right: FunctionSites): boolean {
     left.viewReadOpen === right.viewReadOpen &&
     sameList(left.viewReadArgs, right.viewReadArgs, (a, b) => a === b) &&
     left.toJsonOpen === right.toJsonOpen &&
+    left.jsonReplacer === right.jsonReplacer &&
     sameList(left.toJsonArgs, right.toJsonArgs, (a, b) => a === b)
   );
 }

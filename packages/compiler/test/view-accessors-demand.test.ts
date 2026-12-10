@@ -164,3 +164,26 @@ JSON.stringify({ a: 1 }, ["a"]);
 `);
   expect(classDef(mod, "Secret").viewAccessors ?? []).toEqual([]);
 });
+
+test("an array replacer follows a toJSON getter's callback result", async () => {
+  const mod = await compileToIr(`
+class Leaf {
+  get secret(): string {
+    return "hunter2";
+  }
+  get other(): string {
+    return "other";
+  }
+}
+class Root {
+  get toJSON(): () => { leaf: Leaf } {
+    return () => ({ leaf: new Leaf() });
+  }
+}
+JSON.stringify(new Root(), ["leaf", "secret"]);
+`);
+  expect((classDef(mod, "Leaf").viewAccessors ?? []).map((entry) => entry.member)).toEqual([
+    "get:secret",
+    "get:other",
+  ]);
+});

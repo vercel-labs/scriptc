@@ -3533,17 +3533,17 @@ export class ClassDynamicDispatch {
     };
     const boxedBefore = this.boxed.size;
     const boxedConstructorsBefore = this.boxedConstructors.size;
-    // A JSON.stringify replacer callback can hand the serializer class
-    // instances the root's type never mentions: their `toJSON` hooks are
-    // the hooks Node applies when it reaches them, so every boxed class
-    // keeps one (builtins/json.ts records a function or untyped replacer).
-    if (lowerer.jsonReplacerOpen) this.toJsonAll = true;
     for (const fn of functions) {
       const found = this.sites.of(fn);
       for (const type of found.viewReadArgs) this.noteViewReadDemand(lowerer, type);
       if (found.viewReadOpen) this.viewReadAll = true;
       for (const type of found.toJsonArgs) this.noteToJsonDemand(lowerer, type);
-      if (found.toJsonOpen) this.toJsonAll = true;
+      // A replacer that may be a function can hand the serializer class
+      // instances the root's type never mentions: their `toJSON` hooks are
+      // the hooks Node applies when it reaches them, so every boxed class
+      // keeps one. The indicator is read from the module's current IR
+      // (dispatch-sites), so a reused unit still counts.
+      if (found.toJsonOpen || found.jsonReplacer) this.toJsonAll = true;
       // A class starts tracking its own fields during this pass.
       for (const { type, fieldClass } of found.boxing)
         if (fieldClass === undefined || lowerer.classes.get(fieldClass)?.def.tracksOwnFields)
@@ -8931,6 +8931,12 @@ export class ClassDynamicDispatch {
         return;
       case "promise":
         this.noteViewReadDemand(lowerer, type.inner);
+        return;
+      case "func":
+        // A getter (a `toJSON` hook among them) answers a function the
+        // consumer calls; the value it serializes or inspects is its
+        // return type.
+        this.noteViewReadDemand(lowerer, type.ret);
         return;
       default:
         return;

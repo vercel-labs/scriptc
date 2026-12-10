@@ -93,10 +93,6 @@ export function lowerJsonMethodCall(
         !ts.isNoSubstitutionTemplateLiteral(spaceNode) &&
         !(ts.isPrefixUnaryExpression(spaceNode) && ts.isNumericLiteral(spaceNode.operand)));
     if (runtimeOptions && call.arguments.nodes[0]) {
-      // A dynamic replacer is still a callback: its answers may carry
-      // classes the root never mentions.
-      if (replacerNode && !jsonNullishArgument(lowerer, replacerNode))
-        noteJsonReplacerIntroductions(lowerer, replacerNode);
       const args = [0, 1, 2].map((index) =>
         call.arguments.nodes[index]
           ? lowerer.lowerExprExpecting(call.arguments.nodes[index]!, DYN)
@@ -158,9 +154,6 @@ export function lowerJsonMethodCall(
     const replacer = call.arguments.nodes[1];
     if (replacer && !jsonNullishArgument(lowerer, replacer)) {
       const callback = lowerJsonCallback(lowerer, replacer, "replacer");
-      // The serializer applies each answered value's own `toJSON` hook, so
-      // the classes the callback can answer keep theirs.
-      noteJsonReplacerIntroductions(lowerer, replacer);
       if (value.type.kind === "undefinedT" || value.type.kind === "nullT")
         value = lowerer.coerceToExpected(value, DYN);
       // Evaluate the original arguments before taking a typed snapshot.
@@ -692,33 +685,6 @@ function jsonNullishArgument(lowerer: Lowerer, node: ts.Expression): boolean {
   );
 }
 
-/** Whether a replacer can answer values of its own: a function callback (or
- * one held untyped), whose answers the serializer walks and applies their
- * own `toJSON` hooks to. An array property list answers nothing of its own:
- * it only names keys read off the root. */
-function replacerMayAnswerValues(lowerer: Lowerer, node: ts.Expression): boolean {
-  const type = lowerer.mapTypeOf(lowerer.typeOf(node));
-  if (type === null || type.kind === "dyn" || type.kind === "jsval" || type.kind === "func")
-    return true;
-  if (type.kind !== "union") return false;
-  return (lowerer.unions.get(type.unionId)?.arms ?? []).some(
-    (arm) => arm.kind === "func" || arm.kind === "dyn" || arm.kind === "jsval",
-  );
-}
-
-/** A replacer callback may answer class instances the root's type never
- * mentions, and the serializer applies each answered value's own `toJSON`
- * hook. The callback's answers cannot be named, so every boxed class keeps
- * its hook (class-dynamic-dispatch.ts). */
-function noteJsonReplacerIntroductions(lowerer: Lowerer, node: ts.Expression): void {
-  if (replacerMayAnswerValues(lowerer, node)) lowerer.jsonReplacerOpen = true;
-}
-
-/** JSON callbacks cross the same checked native function boundary as other
- * runtime callbacks. Reviver source contexts need parser source tracking;
- * refuse signatures that request one until that protocol is implemented.
- * A replacer may also be an array of property names, which the runtime
- * reads as Node's PropertyList. */
 function lowerJsonCallback(
   lowerer: Lowerer,
   node: ts.Expression,

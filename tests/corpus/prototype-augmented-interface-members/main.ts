@@ -21,6 +21,12 @@ const replaced = (Widget.prototype as any).boost;
 console.log(widget.boost(2), gauge.boost(2));
 (Widget.prototype as any).boost = replaced;
 console.log(widget.boost(2));
+let receiverCalls = 0;
+const pick = (): Widget => {
+  receiverCalls += 1;
+  return widget;
+};
+console.log(pick().boost(2), receiverCalls);
 delete (Widget.prototype as any).boost;
 try {
   widget.boost(2);

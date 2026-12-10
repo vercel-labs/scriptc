@@ -153,3 +153,50 @@ console.log(proxied.boost(2));
       "a Proxy over a class instance",
     );
 });
+
+function countCalls(ir: string, callee: string): number {
+  let count = 0;
+  const walk = (node: unknown): void => {
+    if (Array.isArray(node)) {
+      for (const entry of node) walk(entry);
+      return;
+    }
+    if (node === null || typeof node !== "object") return;
+    const record = node as Record<string, unknown>;
+    if (record["kind"] === "call" && record["callee"] === callee) count += 1;
+    for (const value of Object.values(record)) walk(value);
+  };
+  walk(JSON.parse(ir));
+  return count;
+}
+
+test("a replaced installed member evaluates a side-effecting receiver once", async () => {
+  const ir = await emitIr({
+    "main.ts": `
+class W { v = 1; }
+interface W { hit(): number; }
+Object.defineProperty(W.prototype, "hit", {
+  value: function (this: W) { return this.v; },
+});
+const w = new W();
+(W.prototype as any).hit = function (this: W) { return this.v + 10; };
+function pick(): W { return w; }
+console.log(pick().hit());
+`,
+  });
+  expect(countCalls(ir, "pick")).toBe(1);
+});
+
+test("an effectful descriptor keeps its evaluation", async () => {
+  const ir = await emitIr({
+    "main.ts": `
+class W {}
+interface W { tagged(): void; }
+Object.defineProperty(W.prototype, "tagged", {
+  value: function (this: W): void {},
+  configurable: (console.log("descriptor effect"), true),
+});
+`,
+  });
+  expect(ir).toContain("descriptor effect");
+});

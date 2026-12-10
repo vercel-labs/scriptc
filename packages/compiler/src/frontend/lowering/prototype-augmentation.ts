@@ -153,6 +153,21 @@ function memberNameOf(lowerer: Lowerer, expr: ts.Expression): string | null {
   return constantStringKey(lowerer, e);
 }
 
+/** A literal that runs nothing when the descriptor is evaluated. */
+function sideEffectFreeLiteral(expr: ts.Expression): boolean {
+  const e = withoutParenthesesAsSatisfiesNonNull(expr);
+  switch (e.kind) {
+    case ts.SyntaxKind.TrueKeyword:
+    case ts.SyntaxKind.FalseKeyword:
+    case ts.SyntaxKind.NullKeyword:
+    case ts.SyntaxKind.NumericLiteral:
+    case ts.SyntaxKind.StringLiteral:
+      return true;
+    default:
+      return ts.isNoSubstitutionTemplateLiteral(e);
+  }
+}
+
 /** The installed function of a plain data descriptor, or null for
  * accessors, computed keys, enumerable members and non-function values. */
 function descriptorValueOf(
@@ -167,22 +182,29 @@ function descriptorValueOf(
     if (ts.isMethodDeclaration(property)) {
       if (property.asteriskToken !== undefined || property.name === undefined) return null;
       if (!ts.isIdentifier(property.name) && !ts.isStringLiteralLike(property.name)) return null;
-      if (property.name.text !== "value") continue;
+      if (property.name.text !== "value") return null;
       value = property;
       continue;
     }
     if (!ts.isPropertyAssignment(property) || ts.isComputedPropertyName(property.name)) return null;
     const name = property.name.text;
     if (name === "get" || name === "set") return null;
+    if (name === "value") {
+      const fn = withoutParenthesesAsSatisfiesNonNull(property.initializer);
+      if (!ts.isFunctionExpression(fn) || fn.name !== undefined || fn.asteriskToken !== undefined)
+        return null;
+      value = fn;
+      continue;
+    }
+    // The other descriptor fields are evaluated when the call runs. The
+    // promotion drops that evaluation, so only a literal may stand there;
+    // an effectful expression keeps the ordinary defineProperty lowering.
+    if (!sideEffectFreeLiteral(property.initializer)) return null;
     if (name === "enumerable") {
       if (property.initializer.kind !== ts.SyntaxKind.FalseKeyword) return null;
       continue;
     }
-    if (name !== "value") continue;
-    const fn = withoutParenthesesAsSatisfiesNonNull(property.initializer);
-    if (!ts.isFunctionExpression(fn) || fn.name !== undefined || fn.asteriskToken !== undefined)
-      return null;
-    value = fn;
+    if (name !== "configurable" && name !== "writable") return null;
   }
   return value;
 }
@@ -235,9 +257,18 @@ export function lowerObservedInstalledMemberCall(
   const boxed = receiver.type.kind === "dyn" ? receiver : lowerer.coerceToExpected(receiver, DYN);
   if (boxed.type.kind !== "dyn") return null;
   const loc = locOf(call);
+  // The receiver expression evaluates once; the member read and the call
+  // both name the same value.
+  const receiverLocal = lowerer.declareHiddenLocal("%installedReceiver", DYN);
+  const receiverRef = (): IrExpr => ({
+    kind: "varRef",
+    localId: receiverLocal.id,
+    type: DYN,
+    loc,
+  });
   const callee: IrExpr = {
     kind: "dynKeyGet",
-    value: boxed,
+    value: receiverRef(),
     key: { kind: "strLit", value: access.name.text, type: { kind: "string" }, loc },
     type: DYN,
     loc,
@@ -245,14 +276,22 @@ export function lowerObservedInstalledMemberCall(
   const invoked: IrExpr = {
     kind: "dynCall",
     callee,
-    receiver: boxed,
+    receiver: receiverRef(),
     calleeName: ts.getTextOfNode(access),
     args: call.arguments.nodes.map((argument) => lowerer.lowerExprExpecting(argument, DYN)),
     type: DYN,
     loc,
   };
   const resultType = lowerer.irTypeOf(call);
-  return resultType.kind === "void" ? invoked : lowerer.coerceInto(call, invoked, resultType);
+  const result =
+    resultType.kind === "void" ? invoked : lowerer.coerceInto(call, invoked, resultType);
+  return {
+    kind: "seqExpr",
+    stmts: [{ kind: "varDecl", localId: receiverLocal.id, init: boxed, loc }],
+    result,
+    type: result.type,
+    loc,
+  };
 }
 
 /** Whether the program names the same prototype member anywhere but at

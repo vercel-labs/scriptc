@@ -4,6 +4,7 @@ declare module "./widget.ts" {
   interface Widget {
     boost(n: number): number;
     scale(n: number): number;
+    tagged(): void;
   }
 }
 
@@ -21,4 +22,9 @@ Object.defineProperty(Widget.prototype, "scale", {
   },
   configurable: true,
   writable: true,
+});
+
+Object.defineProperty(Widget.prototype, "tagged", {
+  value: function (this: Widget): void {},
+  configurable: (console.log("descriptor effect"), true),
 });

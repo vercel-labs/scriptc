@@ -23,7 +23,11 @@ import {
 import { numLit, strLit } from "../../ir/build.js";
 import { locOf } from "../program.js";
 import type { Lowerer } from "./lowerer.js";
-import { denotesEnvironment, refuseDefinedEnvKey, refuseDefinedEnvWrite } from "./builtins/environment.js";
+import {
+  denotesEnvironment,
+  refuseDefinedEnvKey,
+  refuseDefinedEnvWrite,
+} from "./builtins/environment.js";
 import {
   DELETE_NULLISH_RECEIVER,
   erasedDeletePlan,

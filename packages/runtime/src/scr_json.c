@@ -12869,20 +12869,29 @@ static ScrDynEntry *scr_dyn_symbol_entry(const ScrDyn *receiver, const ScrDyn *k
 static ScrDynEntry *scr_dyn_symbol_entry_holder(const ScrDyn *receiver, const ScrDyn *key, const ScrDyn **holder) {
   ScrStr *name = scr_dyn_symbol_storage_key(key);
   ScrDynEntry *entry = NULL;
+  /* A class instance's checked view has no prototype of its own: the walk
+   * reaches it through its capsule, which keeps the class name. An entry the
+   * view holds is named the way V8 names the instance, so the capsule is the
+   * holder there. */
+  const ScrDyn *class_link = NULL;
   for (const ScrDyn *current = receiver; current;) {
     ScrDyn *table = current->kind == SCR_DYN_FUNC ? scr_dyn_fn_properties(current) : NULL;
     const ScrDyn *link = table ? table : current;
+    const ScrDyn *proto = link->prototype;
     if (link->symbol_properties) entry = scr_dyn_entry(link->symbol_properties, name);
-    const ScrDyn *next = link->prototype ? scr_dyn_proto_next(link)
+    const ScrDyn *next = proto ? scr_dyn_proto_next(link)
                          : link->kind == SCR_DYN_ARR && link != scr_builtin_array_prototype && !link->null_proto
                              ? scr_builtin_array_prototype
                              : NULL;
+    const ScrDyn *next_class =
+        next && proto && proto->kind == SCR_DYN_TYPED_REF && proto->v.typed_ref.klass ? proto : NULL;
     scr_dyn_release(table); /* the function owns its table */
     if (entry) {
-      *holder = current;
+      *holder = class_link ? class_link : current;
       break;
     }
     current = next;
+    class_link = next_class;
   }
   scr_str_release(name);
   return entry;
@@ -19108,6 +19117,16 @@ static void scr_dyn_v8_tag_name(ScrJsonBuf *buffer, const ScrDyn *object, const 
  * or class, a plain object whose toString is not Object.prototype's by the
  * `[object Object]` tag, and any other object as `#<Class>`. */
 static void scr_dyn_v8_holder_name(ScrJsonBuf *buffer, const ScrDyn *object) {
+  if (object->kind == SCR_DYN_TYPED_REF) {
+    /* A class instance's capsule names the instance: its checked view has no
+     * prototype of its own, so the class name comes from the class ops. */
+    const ScrDynTypedClassOps *ops = object->v.typed_ref.klass ? scr_typed_ref_class_ops(object) : NULL;
+    const ScrStr *name = ops ? ops->class_name : NULL;
+    scr_jb_puts(buffer, "#<");
+    scr_jb_puts(buffer, name && name->len ? name->data : "Object");
+    scr_jb_puts(buffer, ">");
+    return;
+  }
   if (object->kind == SCR_DYN_FUNC) {
     const char *source = scr_dyn_fn_source_text(object);
     if (source != NULL) {

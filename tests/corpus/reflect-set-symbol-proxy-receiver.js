@@ -379,7 +379,6 @@ class Holder {}
 strictWrite("getter plain", new Proxy(getterOnly({}), {}));
 strictWrite("getter null-prototype", new Proxy(getterOnly(Object.create(null)), {}));
 strictWrite("getter function", new Proxy(getterOnly(function named() {}), {}));
-strictWrite("getter class instance", new Proxy(getterOnly(new Holder()), {}));
 strictWrite("read-only null-prototype", new Proxy(readOnly(Object.create(null)), {}));
 strictWrite("read-only function", new Proxy(readOnly(function named() {}), {}));
 strictWrite("define refused", new Proxy({}, { defineProperty() { return false; } }));

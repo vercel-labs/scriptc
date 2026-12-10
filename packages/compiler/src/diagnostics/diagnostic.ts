@@ -469,12 +469,11 @@ export function strandedInstanceArmDiag(
 
 /** SC6016 — a double assertion (`value as unknown as T`) whose target is a
  * layout type the source's static type cannot have: the checker relates the
- * two only through `unknown`, and Node erases both assertions. The default
- * tier does the same: the value flows on as it is, an unannotated binding
- * answers each member as the value stores it, and a typed slot the value
- * reaches checks the layout it converts into. The static-only tier
- * (`--strict`) checks the cast itself when it runs, throwing the TypeError
- * of a value that does not fit. The build names the cast before run time. */
+ * two only through `unknown`, Node erases both assertions and the value
+ * flows on as it is, and the compiled program checks it when the cast runs,
+ * throwing the TypeError of a value that does not fit. The build names the
+ * cast before run time; the check itself stays (erasing it is not
+ * representable at a typed slot). */
 export function castThroughUnknownDiag(
   cast: string,
   source: string,
@@ -484,9 +483,9 @@ export function castThroughUnknownDiag(
 ): ScrDiagnostic {
   return {
     code: "SC6016",
-    message: `'${cast}' asserts '${source}' (of type '${from}') to '${to}' through 'unknown': Node erases both assertions and the value flows on as it is, while every typed slot the value reaches still has to produce a '${to}' from it and throws a TypeError when the value has another layout (--strict checks the cast itself when it runs)`,
+    message: `'${cast}' asserts '${source}' (of type '${from}') to '${to}' through 'unknown': Node erases both assertions and the value flows on as it is, while the compiled program still has to produce a '${to}' from it and throws a TypeError when the value has another layout`,
     loc,
-    hint: `narrow '${source}' to a value that can be checked against '${to}' (a type guard or a schema check), or convert it explicitly; --strict checks an assertion through 'unknown' when it runs`,
+    hint: `narrow '${source}' to a value that can be checked against '${to}' (a type guard or a schema check), or convert it explicitly; an assertion through 'unknown' is still checked at run time`,
   };
 }
 
@@ -1226,6 +1225,7 @@ export function ffiBindingDiag(name: string, detail: string, loc: SrcLoc): ScrDi
 export function ffiUnusedBindingDiag(name: string, loc: SrcLoc): ScrDiagnostic {
   return {
     code: "SC5005",
+    severity: "warning",
     message: `FFI manifest binding '${name}' is not declared in this program, so it is not bound`,
     loc,
     hint:

@@ -2153,9 +2153,7 @@ function numberMapEntryHelpers(sz: string, loop: boolean): string[] {
   const flavor = loop ? ".loop" : "";
   const attrs = loop ? `${INLINED_LOOKUP_ATTRS} ${FN_ATTRS}` : FN_ATTRS;
   let mapTmp = 0;
-  // The direct index is keyed by the distance from its base, an int64 kept
-  // in the eight bytes before the first slot (scr_map.c dense_base).
-  const mapIndex = exactIndexLines("%off", "%nd", sz, () => `%ix${mapTmp++}`);
+  const mapIndex = exactIndexLines("%k", "%nd", sz, () => `%ix${mapTmp++}`);
   return [
     `define internal ptr @sc_map_entry_f64${flavor}(ptr %m, double %k) ${attrs} {`,
     `entry:`,
@@ -2163,29 +2161,15 @@ function numberMapEntryHelpers(sz: string, loop: boolean): string[] {
     ...(sz === "i64"
       ? [`  %nd32 = load i32, ptr %ndp`, `  %nd = zext i32 %nd32 to i64`]
       : [`  %nd = load i32, ptr %ndp`]),
-    sz === "i64" ? `  %indexed = icmp ne i32 %nd32, 0` : `  %indexed = icmp ne i32 %nd, 0`,
-    `  br i1 %indexed, label %direct, label %slow`,
-    `direct:`,
-    `  %dp = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 11`,
-    `  %dense = load ptr, ptr %dp`,
-    `  %bip = getelementptr i64, ptr %dense, i64 -1`,
-    `  %bi = load i64, ptr %bip`,
-    `  %bd = sitofp i64 %bi to double`,
-    `  %off = fsub double %k, %bd`,
-    // A non-integral offset inside the table is as absent as one outside it.
+    // A non-integral key inside the table is as absent as one outside it.
     ...mapIndex.lines.map((line) => `  ${line}`),
-    // The key itself must be integral: a large base can round a tiny
-    // fractional key onto an integer offset (see scr_map_dense_slot).
-    `  %kraw = fptosi double %k to i64`,
-    `  %kw = freeze i64 %kraw`,
-    `  %kback = sitofp i64 %kw to double`,
-    `  %kint = fcmp oeq double %kback, %k`,
-    `  %direct.ok = and i1 %kint, ${mapIndex.ok}`,
-    `  br i1 %direct.ok, label %slot, label %slow`,
+    `  br i1 ${mapIndex.ok}, label %slot, label %slow`,
     `slot:`,
     sz === "i64"
       ? `  %i = add i64 ${mapIndex.wide}, 0`
       : `  %i = trunc i64 ${mapIndex.wide} to ${sz}`,
+    `  %dp = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 11`,
+    `  %dense = load ptr, ptr %dp`,
     `  %sp = getelementptr inbounds i32, ptr %dense, ${sz} %i`,
     `  %s = load i32, ptr %sp`,
     `  %empty = icmp eq i32 %s, 0`,
@@ -2213,18 +2197,12 @@ function numberMapEntryHelpers(sz: string, loop: boolean): string[] {
     `  %ndp = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 12`,
     `  %nd32 = load i32, ptr %ndp`,
     `  %nd = zext i32 %nd32 to i64`,
-    `  %indexed = icmp ne i32 %nd32, 0`,
-    `  br i1 %indexed, label %direct, label %slow`,
-    `direct:`,
-    `  %dp = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 11`,
-    `  %dense = load ptr, ptr %dp`,
-    `  %bip = getelementptr i64, ptr %dense, i64 -1`,
-    `  %bi = load i64, ptr %bip`,
-    `  %offi = sub i64 %ki, %bi`,
-    `  %inside = icmp ult i64 %offi, %nd`,
+    `  %inside = icmp ult i64 %ki, %nd`,
     `  br i1 %inside, label %slot, label %slow`,
     `slot:`,
-    sz === "i64" ? `  %i = add i64 %offi, 0` : `  %i = trunc i64 %offi to ${sz}`,
+    sz === "i64" ? `  %i = add i64 %ki, 0` : `  %i = trunc i64 %ki to ${sz}`,
+    `  %dp = getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 11`,
+    `  %dense = load ptr, ptr %dp`,
     `  %sp = getelementptr inbounds i32, ptr %dense, ${sz} %i`,
     `  %s = load i32, ptr %sp`,
     `  %empty = icmp eq i32 %s, 0`,

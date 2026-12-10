@@ -31,11 +31,17 @@ const server = createServer((incoming, outgoing) => {
     outgoing.end("recovered");
     return;
   }
-  if (incoming.url === "/strict-literal" || incoming.url === "/strict-record") {
+  if (
+    incoming.url === "/strict-literal" ||
+    incoming.url === "/strict-record" ||
+    incoming.url === "/strict-array"
+  ) {
     outgoing.strictContentLength = true;
     try {
       if (incoming.url === "/strict-literal") {
         outgoing.writeHead(200, { "content-length": "5" });
+      } else if (incoming.url === "/strict-array") {
+        outgoing.writeHead(200, ["Content-Length", "5"]);
       } else {
         const declared: Record<string, string> = {};
         declared["content-length"] = "5";
@@ -80,7 +86,15 @@ function wire(headers: string[]): string {
 
 server.listen(0, () => {
   const port = server.address().port;
-  const paths = ["/record", "/invalid", "/empty", "/keepalive", "/strict-literal", "/strict-record"];
+  const paths = [
+    "/record",
+    "/invalid",
+    "/empty",
+    "/keepalive",
+    "/strict-literal",
+    "/strict-record",
+    "/strict-array",
+  ];
   const next = (index: number): void => {
     if (index === paths.length) {
       server.close();

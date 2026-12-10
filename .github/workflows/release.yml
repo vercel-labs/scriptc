@@ -658,13 +658,12 @@ jobs:
       - name: Extract changelog entry
         run: |
           VERSION="${{ needs.check-release.outputs.version }}"
-          awk '/<!-- release:start -->/{found=1; next} /<!-- release:end -->/{exit} found{print}' CHANGELOG.md > /tmp/release-notes.md
+          # The script refuses a marked range that does not hold exactly the
+          # release's one version heading, so a marker left around an older
+          # entry cannot put two releases in one GitHub release.
+          node scripts/release-notes.mjs > /tmp/release-notes.md
 
           LINES=$(wc -l < /tmp/release-notes.md | tr -d ' ')
-          if [ "$LINES" -lt 2 ]; then
-            echo "Error: No release notes found between <!-- release:start --> and <!-- release:end --> markers in CHANGELOG.md"
-            exit 1
-          fi
           echo "Extracted release notes for $VERSION ($LINES lines)"
 
       - name: Download native distributions and runtime packs

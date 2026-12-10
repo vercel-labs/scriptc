@@ -2398,6 +2398,11 @@ export interface TypeMapperCtx {
    * and static types name the compiled class rather than a structural
    * copy. */
   classTwinDeclaration?: (decl: ts.ClassLikeDeclaration) => ts.ClassLikeDeclaration | null;
+  /** An ambient enum the checker declares in a project declaration that has
+   * a runtime sibling (`shapes.d.mts` beside `shapes.mjs`): the enum object
+   * is the module's ordinary JavaScript object, so `typeof E` is the
+   * checked-dynamic value rather than a declaration-only refusal. */
+  enumTwinDeclaration?: (decl: ts.EnumDeclaration) => boolean;
   /** MIXIN instance INTERSECTIONS (`Tagged.C & Derived` — values built
    * through a mixin result): resolved by chain structure to the unique
    * pinned instantiation they describe; null when ambiguous or when no
@@ -3853,6 +3858,22 @@ function mapTypeEntry(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   {
     const twinClass = mapTwinClassInstance(type, ctx);
     if (twinClass !== null) return twinClass;
+  }
+  // The OBJECT of an enum a project declaration declares beside its runtime
+  // module (`shapes.d.mts` beside `shapes.mjs`): the module exports that
+  // object, an ordinary JavaScript object, so `typeof E` is the
+  // checked-dynamic value. The enum TYPE itself stays its primitive.
+  if (
+    ctx.enumTwinDeclaration !== undefined &&
+    (flags & (ts.TypeFlags.EnumLike | ts.TypeFlags.Object)) === ts.TypeFlags.Object
+  ) {
+    const symbol = type.getSymbol();
+    if (symbol !== undefined && (symbol.flags & ts.SymbolFlags.Enum) !== 0) {
+      const decls = symbol.declarations.filter((d): d is ts.EnumDeclaration =>
+        ts.isEnumDeclaration(d),
+      );
+      if (decls.length > 0 && decls.every((d) => ctx.enumTwinDeclaration!(d))) return DYN;
+    }
   }
   const localValue = ctx.localClassValue?.(type);
   if (localValue) {

@@ -116,7 +116,7 @@ export interface ShapeHost {
   declare(decl: string): void;
   /** The kinds whose per-module trace stubs this module must define
    * (traceAdapter records a kind the first time it is named). */
-  readonly traceStubs?: Set<string>;
+  readonly traceStubs: Set<string>;
   /** The module constant for a string (LlEmitter.cstr), for a trap message
    * an emitted accessor passes to the runtime. */
   cstr(text: string): string;
@@ -1311,7 +1311,7 @@ export function traceAdapter(host: ShapeHost, t: IrType, inside?: Set<string>): 
       // trace only hands the referent to the visit callback; the collector
       // reads the referent's own registered descriptor. A per-module stub
       // keeps the call local, so the runtime exports nothing for it.
-      host.traceStubs?.add(t.kind);
+      host.traceStubs.add(t.kind);
       return t.kind === "httpReq" ? "@__sc_trace_http_req" : "@__sc_trace_http_res";
     }
     case "array":

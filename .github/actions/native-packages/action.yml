@@ -77,6 +77,10 @@ runs:
       if: runner.os == 'macOS' && inputs.helper == 'true' && steps.helper.outputs.cache-hit != 'true'
       with:
         cache: ${{ inputs.cache }}
+    # The Windows LLVM package exports LLVMWindowsManifest with a libxml2
+    # dependency it does not ship, and lld's COFF driver links it.
+    - uses: ./.github/actions/libxml2
+      if: runner.os == 'Windows' && inputs.helper == 'true' && steps.helper.outputs.cache-hit != 'true'
     - name: Build LLVM helper
       if: inputs.helper == 'true' && steps.helper.outputs.cache-hit != 'true'
       shell: bash

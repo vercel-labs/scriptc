@@ -1,0 +1,57 @@
+name: Static libxml2 for Windows
+description: >-
+  Build the pinned libxml2 the Windows LLVM package's LLVMWindowsManifest
+  target links. The package exports that target with libxml2 in its link
+  interface but does not ship libxml2 itself, and lld's COFF driver, which the
+  helper links, depends on it. Exports CMAKE_PREFIX_PATH for the helper build.
+runs:
+  using: composite
+  steps:
+    - name: Build static libxml2 (Windows)
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = "Stop"
+        $archive = "$env:RUNNER_TEMP\libxml2-2.9.12.tar.xz"
+        if (-not (Test-Path $archive)) {
+          curl.exe -fL --retry 4 --retry-delay 30 -o $archive https://download.gnome.org/sources/libxml2/2.9/libxml2-2.9.12.tar.xz
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        }
+        # Checked against scripts/toolchain.sha256 before anything unpacks it.
+        bash scripts/verify-toolchain.sh $archive libxml2-2.9.12.tar.xz
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        tar.exe -xJf $archive -C $env:RUNNER_TEMP
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $source = "$env:RUNNER_TEMP\libxml2-2.9.12"
+        $build = "$env:RUNNER_TEMP\libxml2-build"
+        $prefix = "$env:RUNNER_TEMP\libxml2"
+        # The same options the LLVM release build uses, so the headers and
+        # symbols LLVMWindowsManifest was compiled against are all present.
+        cmake -S $source -B $build -A x64 `
+          -DBUILD_SHARED_LIBS=OFF `
+          -DLIBXML2_WITH_C14N=OFF -DLIBXML2_WITH_CATALOG=OFF `
+          -DLIBXML2_WITH_DEBUG=OFF -DLIBXML2_WITH_DOCB=OFF `
+          -DLIBXML2_WITH_FTP=OFF -DLIBXML2_WITH_HTML=OFF `
+          -DLIBXML2_WITH_HTTP=OFF -DLIBXML2_WITH_ICONV=OFF `
+          -DLIBXML2_WITH_ICU=OFF -DLIBXML2_WITH_ISO8859X=OFF `
+          -DLIBXML2_WITH_LEGACY=OFF -DLIBXML2_WITH_LZMA=OFF `
+          -DLIBXML2_WITH_MEM_DEBUG=OFF -DLIBXML2_WITH_MODULES=OFF `
+          -DLIBXML2_WITH_OUTPUT=ON -DLIBXML2_WITH_PATTERN=OFF `
+          -DLIBXML2_WITH_PROGRAMS=OFF -DLIBXML2_WITH_PUSH=OFF `
+          -DLIBXML2_WITH_PYTHON=OFF -DLIBXML2_WITH_READER=OFF `
+          -DLIBXML2_WITH_REGEXPS=OFF -DLIBXML2_WITH_RUN_DEBUG=OFF `
+          -DLIBXML2_WITH_SAX1=ON -DLIBXML2_WITH_SCHEMAS=OFF `
+          -DLIBXML2_WITH_SCHEMATRON=OFF -DLIBXML2_WITH_TESTS=OFF `
+          -DLIBXML2_WITH_THREADS=ON -DLIBXML2_WITH_THREAD_ALLOC=OFF `
+          -DLIBXML2_WITH_TREE=ON -DLIBXML2_WITH_VALID=OFF `
+          -DLIBXML2_WITH_WRITER=OFF -DLIBXML2_WITH_XINCLUDE=OFF `
+          -DLIBXML2_WITH_XPATH=OFF -DLIBXML2_WITH_XPTR=OFF `
+          -DLIBXML2_WITH_ZLIB=OFF `
+          -DCMAKE_INSTALL_PREFIX=$prefix
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        cmake --build $build --config Release --target install
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $config = Get-ChildItem (Join-Path $prefix "lib\cmake") -Recurse -Filter libxml2-config.cmake |
+          Select-Object -First 1
+        if (-not $config) { throw "libxml2 did not install its CMake package" }
+        "CMAKE_PREFIX_PATH=$($prefix -replace '\\', '/')" |
+          Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8

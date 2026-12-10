@@ -2,17 +2,21 @@ import { nodeThrowExpr } from "../../ir/build.js";
 import { BOOL, type IrExpr, type IrType, type SrcLoc } from "../../ir/ir.js";
 import type { Lowerer } from "./lowerer.js";
 
-/** Records that can have a null prototype: index-signature shapes, whose
- * overflow map carries the flag. Object.groupBy builds the empty form with a
- * `nullProto` recordLit; a mixed declared-field + index-signature record
- * keeps the flag on the same map. Other shapes never carry it. */
+/** Records that can have a null prototype: pure index-signature shapes,
+ * which Object.groupBy builds with a `nullProto` recordLit. The flag lives
+ * on the record's overflow map, so other shapes never carry it. */
 export function nullProtoRecordShape(
   lowerer: Lowerer,
   t: IrType,
 ): (IrType & { kind: "record" }) | null {
   if (t.kind !== "record") return null;
   const shape = lowerer.shapes.get(t.shapeId);
-  return shape !== undefined && shape.indexValue !== undefined && !shape.tuple ? t : null;
+  return shape !== undefined &&
+    shape.indexValue !== undefined &&
+    !shape.tuple &&
+    shape.fields.length === 0
+    ? t
+    : null;
 }
 
 /** `obj` has a null prototype (`obj` is a borrowed, pure read). */

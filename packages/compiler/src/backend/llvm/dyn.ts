@@ -4349,9 +4349,9 @@ export class LlDyn {
             `${ovfp} = getelementptr inbounds %${struct}, ptr %r0, i64 0, i32 ${shape.fields.length + base}`,
           );
           B.line(`${ovf} = load ptr, ptr ${ovfp} ; overflow map`);
-          // A null-prototype source keeps its null prototype: ScrDyn.null_proto
-          // becomes SCR_MAP_NULL_PROTO on the record's overflow map.
-          {
+          if (shape.fields.length === 0) {
+            // Object.create(null)'s dictionary keeps its null prototype:
+            // ScrDyn.null_proto becomes SCR_MAP_NULL_PROTO.
             const npp = B.tmp();
             const np = B.tmp();
             const flagsp = B.tmp();
@@ -5347,10 +5347,9 @@ export class LlDyn {
           B.line(
             `${d} = call ptr @scr_dyn_new_obj_with_identity(ptr %v, ptr ${rc.retain}, ptr @${sourceAccessor.name})`,
           );
-        } else if (shape.indexValue) {
-          // An index-signature record keeps a null prototype
-          // (SCR_MAP_NULL_PROTO on its overflow map; Object.groupBy and a
-          // mixed declared-field + index record).
+        } else if (shape.indexValue && shape.fields.length === 0) {
+          // A pure index-signature record keeps a null prototype
+          // (SCR_MAP_NULL_PROTO on its overflow map; Object.groupBy).
           host.declare(`declare ptr @scr_dyn_new_obj()`);
           host.declare(`declare ptr @scr_dyn_new_obj_null_proto()`);
           const ovfp = B.tmp();
@@ -5359,9 +5358,7 @@ export class LlDyn {
           const flags = B.tmp();
           const np = B.tmp();
           const alloc = B.tmp();
-          B.line(
-            `${ovfp} = getelementptr inbounds %${struct}, ptr %v, i64 0, i32 ${shape.fields.length + base}`,
-          );
+          B.line(`${ovfp} = getelementptr inbounds %${struct}, ptr %v, i64 0, i32 ${base}`);
           B.line(`${ovf} = load ptr, ptr ${ovfp} ; overflow map`);
           B.line(
             `${flagsp} = getelementptr inbounds i8, ptr ${ovf}, i64 ${mapFlagsOffset(host.sizeType)}`,

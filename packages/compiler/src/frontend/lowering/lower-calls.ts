@@ -14900,11 +14900,7 @@ function lowerObjLitGenericMethodCall(
     // instead of the object-literal wording when the method lives on an
     // interface.
     const onInterface = propSym.declarations.some(
-      (d) =>
-        d.parent !== undefined &&
-        (ts.isInterfaceDeclaration(d.parent) ||
-          ts.isTypeAliasDeclaration(d.parent) ||
-          ts.isTypeLiteralNode(d.parent)),
+      (d) => d.parent !== undefined && ts.isInterfaceDeclaration(d.parent),
     );
     // A receiver held as a checked-dynamic value (a class-backed interface)
     // dispatches by name to the runtime object's member, which a generic

@@ -6024,7 +6024,7 @@ export class Lowerer {
    * any class layout; base and derived instances share its storage ABI. */
   readonly inheritedJsFieldWrites = new Map<
     ts.ClassDeclaration | ts.ClassExpression,
-    Map<string, (ts.Expression | null)[]>
+    Map<string, ts.Expression[]>
   >();
   /** Largest fixed argument list below a JS method, discovered before any
    * base vtable signature is collected. Unused checked slots carry undefined. */

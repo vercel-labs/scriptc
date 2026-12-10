@@ -1377,9 +1377,11 @@ export function lowerFsMkdirSyncCall(
   }
   // An options value whose arms only the runtime sees, or whose typed arms
   // are ones Node's ladder reports rather than folds: the runtime runs that
-  // ladder over the whole object.
-  const lowered = lowerer.lowerExpr(optsNode!);
-  const value = lowered.type.kind === "dyn" ? lowered : lowerer.coerceInto(optsNode!, lowered, DYN);
+  // ladder over the whole object. Lower it into that dynamic slot, not in
+  // the declared option record's layout: a member Node reports has to reach
+  // the ladder as the program wrote it, and a checked conversion into the
+  // record's union would throw first, with an error that is not Node's.
+  const value = lowerer.lowerExprExpecting(optsNode!, DYN);
   return {
     kind: "libCall",
     fn: type.kind === "void" ? "fs.mkdirDynVoidSync" : "fs.mkdirDynSync",

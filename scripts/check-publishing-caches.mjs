@@ -28,7 +28,7 @@ const UNKNOWN = Symbol("unknown");
  * guards use: inputs, true/false, string literals, ==, !=, &&, ||, ! and
  * parentheses. Anything else is unknown, and an unknown value never counts
  * as gating. */
-function evaluate(expression, inputs) {
+export function evaluate(expression, inputs, eventName = undefined) {
   if (typeof expression === "boolean") return expression;
   if (typeof expression !== "string") return UNKNOWN;
   let text = expression.trim();
@@ -56,6 +56,7 @@ function evaluate(expression, inputs) {
       const name = token.slice("inputs.".length);
       return name in inputs ? inputs[name] : UNKNOWN;
     }
+    if (token === "github.event_name" && eventName !== undefined) return eventName;
     // Other identifiers (steps, needs, github, ...) are not part of the
     // boolean subset this evaluator decides; they stay unknown.
     return UNKNOWN;
@@ -153,9 +154,12 @@ function cacheStep(step) {
 }
 
 /** Whether the step is provably skipped when inputs.cache is false. */
-function gated(step, inputs, specs) {
-  const cacheType = specs.cache?.type ?? "string";
-  return evaluate(step.if, { ...inputs, cache: coerce(false, cacheType) }) === false;
+function gated(step, inputs, specs, eventName) {
+  // A gate that names an input the action or workflow does not declare can
+  // never be trusted: the caller's value lands somewhere else.
+  if (!Object.hasOwn(specs, "cache")) return false;
+  const cacheType = specs.cache.type;
+  return evaluate(step.if, { ...inputs, cache: coerce(false, cacheType) }, eventName) === false;
 }
 
 function isActionTarget(path) {
@@ -246,7 +250,13 @@ export function checkPublishingCaches(base = root, workflows = PUBLISHING_WORKFL
     if (hasCache.has(path)) return hasCache.get(path);
     if (visiting.has(path)) return false;
     visiting.add(path);
-    const document = read(path);
+    let document;
+    try {
+      document = read(path);
+    } catch {
+      hasCache.set(path, false);
+      return false;
+    }
     const action = isAction(path);
     const steps = action
       ? (document?.runs?.steps ?? [])
@@ -254,7 +264,10 @@ export function checkPublishingCaches(base = root, workflows = PUBLISHING_WORKFL
     let found = steps.some((step) => cacheStep(step) !== null);
     const uses = action
       ? steps.map((step) => step?.uses)
-      : Object.values(document?.jobs ?? {}).map((job) => job?.uses);
+      : [
+          ...steps.map((step) => step?.uses),
+          ...Object.values(document?.jobs ?? {}).map((job) => job?.uses),
+        ];
     for (const specifier of uses) {
       if (typeof specifier !== "string" || !specifier.startsWith("./.github/")) continue;
       const target = localTarget(specifier, base);
@@ -266,7 +279,7 @@ export function checkPublishingCaches(base = root, workflows = PUBLISHING_WORKFL
   }
 
   const visited = new Set();
-  function visit(path, label, inputs, rootLevel = false) {
+  function visit(path, label, inputs, rootLevel = false, eventName = undefined) {
     const key = `${path}\0${JSON.stringify(inputs)}`;
     if (visited.has(key)) return;
     visited.add(key);
@@ -291,21 +304,37 @@ export function checkPublishingCaches(base = root, workflows = PUBLISHING_WORKFL
       const cache = cacheStep(step);
       if (cache !== null) {
         if (rootLevel) failures.push(`${label} has a cache step (${cache})`);
-        else if (!gated(step, context, specs))
+        else if (!gated(step, context, specs, eventName))
           failures.push(`${label} has an ungated cache step (${cache})`);
       }
       if (typeof step?.uses !== "string" || !step.uses.startsWith("./.github/")) continue;
       const target = localTarget(step.uses, base);
       if (target === null || !existsSync(target)) continue;
+      let targetDocument;
+      try {
+        targetDocument = read(target);
+      } catch (error) {
+        failures.push(`${step.uses} is not valid YAML: ${error.message}`);
+        continue;
+      }
       if (documentHasCache(target)) {
-        const passed = passedInputs(
-          step.with,
-          context,
-          inputSpecs(read(target), isActionTarget(target)),
-        );
-        if (passed.cache !== false && passed.cache !== "false")
+        const targetSpecs = inputSpecs(targetDocument, isActionTarget(target));
+        const passed = passedInputs(step.with, context, targetSpecs);
+        // A target that declares a cache input only disables its caches when
+        // this call passes false; one that does not gates them for every run.
+        if (
+          Object.hasOwn(targetSpecs, "cache") &&
+          passed.cache !== false &&
+          passed.cache !== "false"
+        )
           failures.push(`${label} reaches a cache through ${step.uses} without cache: false`);
-        visit(target, step.uses.replace(/^\.\//, ""), passed);
+        visit(
+          target,
+          step.uses.replace(/^\.\//, ""),
+          passed,
+          false,
+          isActionTarget(target) ? eventName : "workflow_call",
+        );
       }
     }
     if (!action) {
@@ -313,13 +342,25 @@ export function checkPublishingCaches(base = root, workflows = PUBLISHING_WORKFL
         if (typeof job?.uses !== "string" || !job.uses.startsWith("./.github/")) continue;
         const target = localTarget(job.uses, base);
         if (target === null || !existsSync(target)) continue;
+        let targetDocument;
+        try {
+          targetDocument = read(target);
+        } catch (error) {
+          failures.push(`${job.uses} is not valid YAML: ${error.message}`);
+          continue;
+        }
         if (documentHasCache(target)) {
-          const passed = passedInputs(job.with, context, inputSpecs(read(target), false));
-          if (passed.cache !== false && passed.cache !== "false")
+          const targetSpecs = inputSpecs(targetDocument, false);
+          const passed = passedInputs(job.with, context, targetSpecs);
+          if (
+            Object.hasOwn(targetSpecs, "cache") &&
+            passed.cache !== false &&
+            passed.cache !== "false"
+          )
             failures.push(
               `${label} job ${name} reaches a cache through ${job.uses} without cache: false`,
             );
-          visit(target, job.uses.replace(/^\.\//, ""), passed);
+          visit(target, job.uses.replace(/^\.\//, ""), passed, false, "workflow_call");
         }
       }
     }

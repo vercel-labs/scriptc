@@ -332,6 +332,12 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "fetch.headersGet",
   "fetch.headersHas",
   "fetch.headersForEach",
+  "fetch.headersGetStr",
+  "fetch.headersHasStr",
+  "fetch.headersSetStr",
+  "fetch.headersAppendStr",
+  "fetch.headersDeleteStr",
+  "fetch.headersForEachTyped",
   // Response.blob() is a body collector like the siblings above: a receiver
   // that is not a fetch response throws "Illegal invocation" before its
   // promise exists.

@@ -291,6 +291,10 @@ static uint64_t scr_elem_retain_slot(const ScrArr *a, uint64_t slot) {
   return scr_elem_retain_with(a->elem, scr_arr_ops(a), slot);
 }
 
+void scr_arr_release_element(ScrArr *a, void *p) {
+  scr_elem_release(a, scr_slot_from_ptr(p));
+}
+
 /* ToNumber and ToString of a foreign element. Both can run user code and
  * pull in the dynamic tier, so they are reached through this table, which
  * scr_arr_set_foreign installs: every foreign element is stored by it, and

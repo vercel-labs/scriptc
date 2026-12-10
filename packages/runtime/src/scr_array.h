@@ -342,6 +342,13 @@ __attribute__((cold, noinline)) uint32_t scr_arr_ops_register(ScrArrOps *ops);
  * here. */
 void scr_arr_retype_ops(ScrArr *a, ScrArrOps *ops);
 
+/* Releases the element in `p` through the array's own element ops. A shared
+ * array conversion (scr_arr_retype_ops) may have replaced the narrow view's
+ * static descriptor with the union's dispatch, and the slot can then hold
+ * another arm; a release with the static type would free it with the wrong
+ * layout. */
+void scr_arr_release_element(ScrArr *a, void *p);
+
 /* The registry id an array of element ops `ops` stores (0 for NULL). */
 static inline uint32_t scr_arr_ops_id(const ScrArrOps *ops) {
   if (!ops) return 0;

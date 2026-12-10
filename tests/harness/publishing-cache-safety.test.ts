@@ -264,7 +264,11 @@ test("libnode caches on push/PR/manual and skips only a publishing call", () => 
   expect(evaluate(step.if, {}, "push")).toBe(true);
   expect(evaluate(step.if, {}, "pull_request")).toBe(true);
   expect(evaluate(step.if, {}, "workflow_dispatch")).toBe(true);
+  expect(evaluate(step.if, { cache: true }, "workflow_call")).toBe(true);
   expect(evaluate(step.if, { cache: false }, "workflow_call")).toBe(false);
+  // The event name inside a called workflow is the caller's; the gate must
+  // not depend on it.
+  expect(evaluate(step.if, { cache: false }, "push")).toBe(false);
 });
 
 test("a reusable workflow reaching a cache only through a composite is followed", () => {
@@ -340,6 +344,41 @@ test("malformed YAML in a reached file is a clean failure", () => {
   try {
     const failures = checkPublishingCaches(root, ["release.yml"]);
     expect(failures.some((failure) => failure.includes("not valid YAML"))).toBe(true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a gate keyed on github.event_name is ungated inside a called workflow", () => {
+  const root = fixture({
+    ".github/workflows/release.yml": `name: release
+on: workflow_dispatch
+jobs:
+  build:
+    uses: ./.github/workflows/reusable.yml
+    with:
+      cache: false
+`,
+    ".github/workflows/reusable.yml": `name: reusable
+on:
+  workflow_call:
+    inputs:
+      cache:
+        type: boolean
+        default: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache@v4
+        if: github.event_name != 'workflow_call' || inputs.cache != false
+        with:
+          path: cache
+          key: k
+`,
+  });
+  try {
+    expect(checkPublishingCaches(root, ["release.yml"])).not.toEqual([]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

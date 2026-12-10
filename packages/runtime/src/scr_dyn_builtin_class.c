@@ -1606,6 +1606,38 @@ bool scr_dyn_builtin_instanceof(ScrDyn *value, double kind) {
   return found;
 }
 
+/* Whether `value` is an object for OrdinaryHasInstance's non-object
+ * prototype check: the checked-dynamic value of a static object, array or
+ * function, or a typed reference that still holds one (a capsule of an
+ * absent slot is undefined to JavaScript). */
+static bool fn_value_is_object(ScrDyn *value) {
+  if (value->kind == SCR_DYN_OBJ || value->kind == SCR_DYN_ARR || value->kind == SCR_DYN_FUNC)
+    return true;
+  if (value->kind != SCR_DYN_TYPED_REF) return false;
+  ScrDyn *view = scr_dyn_typed_ref_materialize(value);
+  if (!view) return false; /* the materialization threw */
+  bool object = view->kind != SCR_DYN_UNDEF && view->kind != SCR_DYN_NULL;
+  scr_dyn_release(view);
+  return object;
+}
+
+/* OrdinaryHasInstance over a value that may be a typed reference: the
+ * class instance (or record) a static value boxes into keeps the class's
+ * prototype identity, which the materialized view's chain answers. A
+ * capsule whose view is absent (an undefined slot) has no chain. */
+static bool fn_chain_has(ScrDyn *value, ScrDyn *prototype) {
+  if (value->kind == SCR_DYN_TYPED_REF) {
+    ScrDyn *view = scr_dyn_typed_ref_materialize(value);
+    if (!view) return false; /* the materialization threw */
+    bool found = false;
+    if (view->kind != SCR_DYN_UNDEF && view->kind != SCR_DYN_NULL)
+      found = fn_chain_has(view, prototype);
+    scr_dyn_release(view);
+    return found;
+  }
+  return bc_chain_has(value, prototype);
+}
+
 /* `value instanceof callee` for an untyped constructor function. */
 bool scr_dyn_function_instanceof(ScrDyn *value, ScrDyn *callee) {
   /* An island constructor answers through V8; only a program that links
@@ -1624,9 +1656,9 @@ bool scr_dyn_function_instanceof(ScrDyn *value, ScrDyn *callee) {
   if (!prototype) return false;
   bool found = false;
   if (prototype->kind == SCR_DYN_OBJ || prototype->kind == SCR_DYN_ARR || prototype->kind == SCR_DYN_FUNC ||
-      prototype->kind == SCR_DYN_PROXY) {
-    found = bc_chain_has(value, prototype);
-  } else if (value->kind == SCR_DYN_OBJ || value->kind == SCR_DYN_ARR || value->kind == SCR_DYN_FUNC) {
+      prototype->kind == SCR_DYN_PROXY || prototype->kind == SCR_DYN_TYPED_REF) {
+    found = fn_chain_has(value, prototype);
+  } else if (fn_value_is_object(value)) {
     static const char message[] = "Function has non-object prototype 'undefined' in instanceof check";
     scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
   }

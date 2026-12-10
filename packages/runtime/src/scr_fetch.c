@@ -4001,11 +4001,21 @@ static void sf_header_name_lut_init(void) {
   sf_header_name_lut_ready = true;
 }
 
+/* Node's trimHTTPWhitespace: SP, HT, CR and LF come off a header value's
+ * ends (an interior CR or LF is rejected afterwards). */
+static bool sf_header_trim_space(char c) {
+  return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
 /* The name a method stores: Node's token check, then lowercase when the
  * caller spelled an uppercase byte. Returns +1, or NULL with an exception
  * pending. The pass is one byte walk in the common already-lowercase case. */
 static ScrStr *sf_headers_name_from_str(ScrStr *raw, const char *method) {
   sf_header_name_lut_init();
+  if (raw->len == 0) {
+    sf_headers_invalid(method, raw, "name");
+    return NULL;
+  }
   const unsigned char *data = (const unsigned char *)raw->data;
   bool upper = false;
   for (size_t i = 0; i < raw->len; i++) {
@@ -4113,20 +4123,23 @@ static void sf_headers_delete_name(SfHeaders *h, const ScrStr *name) {
  * or NULL with an exception pending. */
 static bool sf_headers_value_from_str(
     ScrStr *raw, const char *method, ScrStr **value_out) {
-  /* The common case is an ASCII value with nothing to trim: one pass finds
-   * the trimmed span, the ByteString boundary and Node's NUL/CR/LF check. */
+  /* Node trims HTTP whitespace at both ends — SP, HT, CR and LF — before
+   * its NUL/CR/LF check, so a value whose newlines are all at the ends is
+   * stored without them while an interior one still throws. */
   size_t start = 0;
   size_t end = raw->len;
   bool ascii = true;
-  bool invalid = false;
   for (size_t i = 0; i < raw->len; i++) {
+    if ((unsigned char)raw->data[i] >= 0x80) ascii = false;
+  }
+  while (start < end && sf_header_trim_space(raw->data[start])) start++;
+  while (end > start && sf_header_trim_space(raw->data[end - 1])) end--;
+  bool invalid = false;
+  for (size_t i = start; i < end; i++) {
     unsigned char c = (unsigned char)raw->data[i];
-    if (c >= 0x80) ascii = false;
     if (c == 0x00 || c == 0x0a || c == 0x0d) invalid = true;
   }
   if (ascii) {
-    while (start < end && sf_http_whitespace(raw->data[start])) start++;
-    while (end > start && sf_http_whitespace(raw->data[end - 1])) end--;
     if (invalid) {
       ScrStr *display = scr_str_new(raw->data + start, end - start);
       sf_headers_invalid(method, display, "value");
@@ -4142,9 +4155,18 @@ static bool sf_headers_value_from_str(
   }
   ScrStr *bytes = sf_header_value_bytestring(raw);
   if (!bytes) return false;
-  ScrStr *trimmed = sf_trim_header_value(bytes);
+  size_t bstart = 0;
+  size_t bend = bytes->len;
+  while (bstart < bend && sf_header_trim_space(bytes->data[bstart])) bstart++;
+  while (bend > bstart && sf_header_trim_space(bytes->data[bend - 1])) bend--;
+  bool binvalid = false;
+  for (size_t i = bstart; i < bend; i++) {
+    unsigned char c = (unsigned char)bytes->data[i];
+    if (c == 0x00 || c == 0x0a || c == 0x0d) binvalid = true;
+  }
+  ScrStr *trimmed = scr_str_new(bytes->data + bstart, bend - bstart);
   scr_str_release(bytes);
-  if (!sf_header_value_ok(trimmed)) {
+  if (binvalid) {
     ScrStr *display = sf_latin1_to_utf8(trimmed);
     sf_headers_invalid(method, display, "value");
     scr_str_release(display);

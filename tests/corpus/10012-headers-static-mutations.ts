@@ -110,3 +110,32 @@ report("wide-name", () => {
 report("wide-value", () => {
   latin.set("x-test", "aĀb");
 });
+report("set-empty-name", () => {
+  latin.set("", "v");
+});
+report("append-empty-name", () => {
+  latin.append("", "v");
+});
+report("get-empty-name", () => {
+  latin.get("");
+});
+report("has-empty-name", () => {
+  latin.has("");
+});
+report("delete-empty-name", () => {
+  latin.delete("");
+});
+
+// CR and LF at the ends are trimmed like SP and HT; an interior one still
+// throws.
+const edge = new Headers();
+edge.set("x-edge", "\r\n value \n");
+console.log("edge", JSON.stringify(edge.get("x-edge")));
+edge.append("x-edge-only", "\n\r\t ");
+console.log("edge-only", JSON.stringify(edge.get("x-edge-only")));
+report("edge-interior", () => {
+  edge.set("x-edge-bad", "a\rb");
+});
+edge.append("x-edge-append", "\r\nd\r\n");
+console.log("edge-append", JSON.stringify(edge.get("x-edge-append")));
+console.log("edge-entries", JSON.stringify([...edge]));

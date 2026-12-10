@@ -25,6 +25,7 @@ import * as ts from "./ts7/adapter.js";
 import type { ScrDiagnostic } from "../diagnostics/diagnostic.js";
 import type { SrcLoc } from "../ir/ir.js";
 import { isJsSourceFileName } from "./tsc-codes.js";
+import { opensWithUseStrict } from "./directive-prologue.js";
 
 /** The early-error codes. SC0005 and SC0006 are the Block/CaseBlock static
  * semantics (a statement list may not declare one lexical name twice, and a
@@ -737,21 +738,6 @@ function hasUseStrictPrologue(
   const answer = opensWithUseStrict(statements);
   prologues.set(statements, answer);
   return answer;
-}
-
-function opensWithUseStrict(statements: readonly ts.Statement[]): boolean {
-  for (const stmt of statements) {
-    if (!ts.isExpressionStatement(stmt)) return false;
-    const expr = stmt.expression;
-    if (!ts.isStringLiteral(expr)) return false;
-    // A directive is the literal as written, not the string it denotes: the
-    // directive prologue's "use strict" is the source text, so an escape such
-    // as `"\u0075se strict"` has the same StringValue and still leaves the
-    // code sloppy (ECMA-262 §11.2.1).
-    const raw = expr.getText();
-    if (raw === '"use strict"' || raw === "'use strict'") return true;
-  }
-  return false;
 }
 
 /* ── SC0011: `await` where the grammar makes it an operator ─────────────

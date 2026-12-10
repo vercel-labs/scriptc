@@ -357,9 +357,25 @@ static bool scr_brotli_options_object(int mode, const ScrDyn *opts, ScrZlibOptio
   }
   out->codec_state = b;
   out->codec_state_free = scr_brotli_free;
-  /* ZlibBase's `if (opts)`: a falsy value reads no more options. */
+  /* ZlibBase's `if (opts)`: a falsy value reads no more options. A getter
+   * read above can adopt the option bag in place as a typed reference
+   * (scr_dyn_decl_become), whose members the base parser's own-member read
+   * does not answer; hand it the bag's current representation instead. */
   if (opts == NULL || !scr_dyn_truthy(opts)) return true;
-  return scr_zlib_base_options(opts, BROTLI_OPERATION_EMIT_METADATA, out);
+  const ScrDyn *base = opts;
+  ScrDyn *view = NULL;
+  if (opts->kind == SCR_DYN_TYPED_REF) {
+    view = scr_dyn_typed_ref_materialize(opts);
+    if (view == NULL || scr_exc_pending()) {
+      scr_dyn_release(view);
+      scr_zlib_options_drop(out);
+      return false;
+    }
+    base = view;
+  }
+  bool ok = scr_zlib_base_options(base, BROTLI_OPERATION_EMIT_METADATA, out);
+  scr_dyn_release(view);
+  return ok;
 }
 
 /* A typed options object is read through its materialized view. */

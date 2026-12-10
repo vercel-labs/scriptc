@@ -1158,6 +1158,19 @@ function readOnlyPrototypeUse(lowerer: Lowerer, node: ts.Expression, depth: numb
       (parent.operatorToken.kind === ts.SyntaxKind.InKeyword && parent.right === child))
   )
     return true;
+  // The value side of `fn.prototype = C.prototype` (WebIDL's legacy factory
+  // idiom: the function's prototype IS the class's): the read only hands
+  // the shared prototype object to the function's own writable slot, never
+  // writes through it.
+  if (
+    ts.isBinaryExpression(parent) &&
+    parent.right === child &&
+    parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+    parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
+    ts.isPropertyAccessExpression(parent.left) &&
+    parent.left.name.text === "prototype"
+  )
+    return true;
   // A member read or call through a binding of the prototype; the direct
   // `C.prototype.m` spelling lowers through the named prototype paths.
   if (depth > 0 && ts.isPropertyAccessExpression(parent) && parent.expression === child)

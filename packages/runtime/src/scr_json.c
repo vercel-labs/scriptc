@@ -6079,6 +6079,24 @@ ScrDyn *scr_dyn_own_descriptor(const ScrDyn *value, const ScrStr *key) {
       scr_dyn_release(desc);
       return member;
     }
+    /* An ordinary function's own writable `prototype` slot is seeded lazily,
+     * as every read of it does (scr_dyn_fn_get): seed it here too, so the
+     * descriptor of a function that never used its property table answers
+     * { value, writable: true, enumerable: false, configurable: false }
+     * rather than undefined. A class constructor's prototype is its class
+     * object's, not this table's. */
+    if (!value->v.fn.class_obj && key->len == 9 && memcmp(key->data, "prototype", 9) == 0 &&
+        (scr_closure_identity(value->v.fn.clo)->function_kind & SCR_CLOSURE_KIND_OWN_PROTOTYPE)) {
+      ScrDyn *table = scr_dyn_fn_properties(value);
+      scr_dyn_release(table);
+      if (scr_exc_pending()) return NULL;
+      if (scr_closure_identity(value->v.fn.clo)->props) {
+        ScrDyn *grown = (ScrDyn *)scr_box_get_ref(scr_closure_identity(value->v.fn.clo)->props);
+        ScrDyn *desc = grown ? scr_dyn_own_descriptor(grown, key) : NULL;
+        scr_dyn_release(grown);
+        return desc;
+      }
+    }
     bool name = key->len == 4 && memcmp(key->data, "name", 4) == 0;
     bool length = key->len == 6 && memcmp(key->data, "length", 6) == 0;
     if (!name && !length) {

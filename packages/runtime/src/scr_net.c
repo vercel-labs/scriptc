@@ -28,9 +28,6 @@
 #include <sys/uio.h>
 #include <sys/stat.h> /* fstat: the adopted-fd type audit */
 #include <sys/un.h> /* AF_UNIX: listen(path) and http's socketPath */
-#if defined(__linux__)
-#include <sys/syscall.h> /* SYS_renameat2: the no-replace socket publication */
-#endif
 #if defined(__FreeBSD__) || defined(__DragonFly__) || defined(_AIX) || defined(__sun)
 #include <sys/param.h>
 #endif
@@ -45,34 +42,6 @@
 #else
 #define ENOTSUP 4095
 #endif
-#endif
-
-/* The flag renameat2(2) takes to refuse a rename onto an existing name; the
- * value <linux/fs.h> gives it, spelled here so the publication below needs
- * none of that header's kernel-only declarations. */
-#ifndef RENAME_NOREPLACE
-#define RENAME_NOREPLACE 1
-#endif
-
-/* renameatx_np(2) is the same refusal on macOS, and its flag value and
- * declaration are spelled the same way: <stdio.h> only offers them to a
- * translation unit compiled with the full C dialect, while the publication
- * below has to work in the strict-ANSI one the tests use. */
-#if defined(__APPLE__) && !defined(RENAME_EXCL)
-#define RENAME_EXCL 0x00000004
-extern int renameatx_np(int, const char *, int, const char *, unsigned int);
-#endif
-
-/* bind(2) takes a pathname and has no descriptor-relative form, so a staged
- * Unix socket is named through the platform spelling that does resolve from a
- * directory descriptor: Darwin's per-thread working directory (no public
- * prototype) and FreeBSD's bindat(2). The Darwin symbol is weak so a target
- * that does not export it still links, and the bind fails closed there. */
-#if defined(__APPLE__)
-extern int pthread_fchdir_np(int) __attribute__((weak_import));
-#endif
-#if defined(__FreeBSD__)
-extern int bindat(int, int, const struct sockaddr *, socklen_t);
 #endif
 
 #include "scr_system_error_event.h"
@@ -2188,15 +2157,9 @@ bool scr_net_is_block_list(const ScrDyn *v);
 static bool scr_net_sock_ip_blocked(ScrNetSocket *s, const char *ip, int family);
 /* the dial's local-address bind (defined with the address chain) */
 static int scr_net_sock_bind_local(ScrNetSocket *s, int fd, int family, char *err, size_t errcap);
-/* the Unix/Windows-pipe listener (defined with the listen path entry);
- * answers the errno of a chmod that failed after a successful bind, which
- * Node throws as 'uv_pipe_chmod', and 0 otherwise */
-static int scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path, int backlog, ScrClosure *cb,
-                                    bool readable_all, bool writable_all);
-#ifndef _WIN32
-/* the post-bind chmod failure, thrown as Node's 'uv_pipe_chmod' error */
-static void scr_net_throw_pipe_chmod(int err);
-#endif
+/* the Unix/Windows-pipe listener (defined with the listen path entry) */
+static void scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path, int backlog,
+                                      unsigned mode, ScrClosure *cb);
 /* libuv's spelling of an errno for the adopted-fd listen path */
 static int scr_net_fd_uv_errno(int err);
 static const char *scr_net_uv_reason(int err);
@@ -5603,13 +5566,9 @@ void scr_net_listen_dyn(ScrNetServer *s, const ScrDyn *a0, const ScrDyn *a1, con
   if (o.path != NULL && o.path->kind == SCR_DYN_STR && scr_net_dyn_is_pipe_name(o.path)) {
     const ScrDyn *readable = scr_dyn_obj_get(bag, "readableAll", 11);
     const ScrDyn *writable = scr_dyn_obj_get(bag, "writableAll", 11);
-    /* Node's abstract-socket check reads the options as truthy; its fchmod
-     * arm reads them as strictly true. */
-    bool readable_set = readable != NULL && scr_net_dyn_truthy(readable);
-    bool writable_set = writable != NULL && scr_net_dyn_truthy(writable);
-    bool ra = readable != NULL && readable->kind == SCR_DYN_BOOL && readable->v.b;
-    bool wa = writable != NULL && writable->kind == SCR_DYN_BOOL && writable->v.b;
-    if (o.path->v.str->data[0] == '\0' && (readable_set || writable_set)) {
+    bool ra = readable != NULL && scr_net_dyn_truthy(readable);
+    bool wa = writable != NULL && scr_net_dyn_truthy(writable);
+    if (o.path->v.str->data[0] == '\0' && (ra || wa)) {
       scr_net_throw_arg_value("options", bag,
                               "can not set readableAll or writableAllt to true when path is "
                               "abstract unix socket");
@@ -5617,17 +5576,10 @@ void scr_net_listen_dyn(ScrNetServer *s, const ScrDyn *a0, const ScrDyn *a1, con
       scr_dyn_release(made);
       return;
     }
-    int mode_err = scr_net_listen_path_impl(s, o.path->v.str, backlog, NULL, ra, wa);
+    unsigned mode = ra && wa ? 0666u : ra ? 0444u : wa ? 0222u : 0u;
+    scr_net_listen_path_impl(s, o.path->v.str, backlog, mode, NULL);
     scr_net_listen_bag_drop(&o);
     scr_dyn_release(made);
-#ifndef _WIN32
-    /* A chmod that failed after the bind is thrown, not deferred; the release
-     * above runs first so the exception does not strand the option bag. Only
-     * the Unix listen path chmods, so the Windows one never answers it. */
-    if (mode_err != 0) scr_net_throw_pipe_chmod(mode_err);
-#else
-    (void)mode_err;
-#endif
     return;
   }
 
@@ -5713,7 +5665,6 @@ static const char *scr_net_unix_errname(int err) {
   case ENAMETOOLONG: return "ENAMETOOLONG";
   case EAGAIN: return "EAGAIN";
   case EPROTOTYPE: return "EPROTOTYPE";
-  case EPERM: return "EPERM";
   default: return scr_net_errname(err);
   }
 }
@@ -5722,7 +5673,6 @@ static const char *scr_net_unix_reason(int err) {
   switch (err) {
   case EADDRINUSE: return "address already in use";
   case EACCES: return "permission denied";
-  case EPERM: return "operation not permitted";
   case ENOENT: return "no such file or directory";
   case ENOTDIR: return "not a directory";
   case ENAMETOOLONG: return "name too long";
@@ -5731,509 +5681,23 @@ static const char *scr_net_unix_reason(int err) {
   }
 }
 
-/* Fills a sockaddr_un from `len` bytes of `name`; false (with errno set) when
- * the name is not one address can carry. Node (libuv) accepts a path that
- * fills sun_path exactly — no NUL terminator — and reports anything longer,
- * and an embedded NUL, as EINVAL for both listen and connect. The address goes
- * to bind()/connect() with its size, so the kernel reads exactly the bytes the
- * name holds and needs no terminator. Every use that needs the name as a C
- * string reads the NUL-terminated buffer it came from instead of sun_path,
- * which a maximum-length name fills to its last byte. */
+/* Fills a sockaddr_un for `path`; false (with errno set) when it does not
+ * fit or carries an embedded NUL. Node (libuv) accepts a path that fills
+ * sun_path exactly — no NUL terminator — and reports anything longer, and an
+ * embedded NUL, as EINVAL for both listen and connect. */
 #ifndef _WIN32
-static bool scr_net_unix_addr_bytes(const char *name, size_t len, struct sockaddr_un *sa) {
+static bool scr_net_unix_addr(const ScrStr *path, struct sockaddr_un *sa) {
   memset(sa, 0, sizeof *sa);
 #if defined(__APPLE__)
   sa->sun_len = (unsigned char)sizeof *sa;
 #endif
   sa->sun_family = AF_UNIX;
-  if (len > sizeof sa->sun_path || memchr(name, '\0', len) != NULL) {
+  if (path->len > sizeof sa->sun_path || memchr(path->data, '\0', path->len) != NULL) {
     errno = EINVAL;
     return false;
   }
-  memcpy(sa->sun_path, name, len);
+  memcpy(sa->sun_path, path->data, path->len);
   return true;
-}
-
-static bool scr_net_unix_addr(const ScrStr *path, struct sockaddr_un *sa) {
-  return scr_net_unix_addr_bytes(path->data, path->len, sa);
-}
-
-/* Node's readableAll/writableAll listen options: libuv chmods the bound
- * socket file to the requested bits (0444, 0222, or 0666), and a listen
- * that sets neither keeps the mode bind() created. */
-static mode_t scr_net_unix_mode(bool readable_all, bool writable_all) {
-  mode_t mode = 0;
-  if (readable_all) mode |= 0444;
-  if (writable_all) mode |= 0222;
-  return mode;
-}
-
-/* SCRIPTC_NET_STAGE_DELAY_MS: a test-only window between creating the
- * staging directory and opening it, so a race test can replace the entry the
- * way another user sharing the directory could. No effect when unset. */
-static void scr_net_stage_delay(void) {
-  const char *value = getenv("SCRIPTC_NET_STAGE_DELAY_MS");
-  if (value == NULL) return;
-  int ms = atoi(value);
-  if (ms > 0) (void)usleep((useconds_t)ms * 1000);
-}
-
-/* The staging directory's name: a prefix and six drawn characters, the shape
- * mkdtemp(3) gives, created by mkdirat(2) inside the destination directory the
- * descriptor pins. The array holds that name and its terminator. */
-#define SCR_NET_UNIX_STAGE_PREFIX ".scriptc-sock-"
-#define SCR_NET_UNIX_STAGE SCR_NET_UNIX_STAGE_PREFIX "XXXXXX"
-#define SCR_NET_UNIX_STAGE_DRAW (sizeof SCR_NET_UNIX_STAGE - sizeof SCR_NET_UNIX_STAGE_PREFIX)
-
-/* The name the staged socket carries inside that directory, and the Linux
- * spelling of that name through the descriptor that pins the directory, short
- * for any destination. */
-#define SCR_NET_UNIX_STAGE_SOCK "s"
-#define SCR_NET_UNIX_STAGE_PROC "/proc/self/fd/%d/" SCR_NET_UNIX_STAGE_SOCK
-
-/* Publishes the staged socket — SCR_NET_UNIX_STAGE_SOCK under
- * `stage_dirfd` — as `base` under `dest_dirfd`, replacing nothing: a name
- * already at the destination, a symlink included, is EEXIST and left exactly
- * as it was. Both names resolve from the open directory descriptors, so
- * neither the destination's ancestors nor the staging entry is looked up
- * again. RENAME_NOREPLACE on Linux and RENAME_EXCL on macOS do the rename;
- * where neither exists linkat() refuses an existing destination just the
- * same, and leaves the staged name for the caller to remove. The caller owns
- * that cleanup, and this function never removes the destination. */
-static int scr_net_unix_publish(int stage_dirfd, int dest_dirfd, const char *base) {
-#if defined(__linux__) && defined(SYS_renameat2)
-  if (syscall(SYS_renameat2, stage_dirfd, SCR_NET_UNIX_STAGE_SOCK, dest_dirfd, base,
-              RENAME_NOREPLACE) == 0)
-    return 0;
-  /* An older kernel answers ENOSYS, a filesystem without rename flags EINVAL
-   * or EOPNOTSUPP, and a sandbox that filters the call EPERM: each falls
-   * through to the hard link, whose EEXIST is the same refusal. */
-  if (errno != EINVAL && errno != ENOSYS && errno != EPERM && errno != ENOTSUP) return -1;
-#endif
-#if defined(__APPLE__)
-  if (renameatx_np(stage_dirfd, SCR_NET_UNIX_STAGE_SOCK, dest_dirfd, base, RENAME_EXCL) == 0)
-    return 0;
-  if (errno != EINVAL && errno != ENOSYS && errno != ENOTSUP) return -1;
-#endif
-  return linkat(stage_dirfd, SCR_NET_UNIX_STAGE_SOCK, dest_dirfd, base, 0);
-}
-
-/* Draws a fresh staging directory name and creates it under `dirfd` with
- * mkdirat(2), never through a path: the destination directory the descriptor
- * pins is the only directory this attempt may create in. A name already taken
- * is drawn again, as mkdtemp(3) does. The 0700 is filtered by the process
- * umask; scr_net_unix_listen_mode restores it through the descriptor it opens.
- * Answers 0, or -1 with errno. */
-static int scr_net_unix_stage_make(int dirfd, char *name /* sizeof SCR_NET_UNIX_STAGE */) {
-  static const char alphabet[] = "abcdefghijklmnopqrstuvwxyz0123456789";
-  unsigned char draw[SCR_NET_UNIX_STAGE_DRAW]; /* the six X's */
-  memcpy(name, SCR_NET_UNIX_STAGE_PREFIX, sizeof SCR_NET_UNIX_STAGE_PREFIX - 1);
-  for (int attempt = 0; attempt < 100; attempt++) {
-    arc4random_buf(draw, sizeof draw);
-    for (size_t i = 0; i < sizeof draw; i++)
-      name[sizeof SCR_NET_UNIX_STAGE_PREFIX - 1 + i] = alphabet[draw[i] % (sizeof alphabet - 1)];
-    name[sizeof SCR_NET_UNIX_STAGE - 1] = '\0';
-    if (mkdirat(dirfd, name, 0700) == 0) {
-      scr_net_stage_delay();
-      return 0;
-    }
-    if (errno != EEXIST) return -1;
-  }
-  errno = EEXIST;
-  return -1;
-}
-
-/* The sticky bit, which <sys/stat.h> leaves to the feature macros: the mode
- * /tmp is created with, where an entry may be renamed or removed by its own
- * owner and the directory's owner alone. */
-#define SCR_NET_UNIX_STICKY 01000
-
-/* Whether the entries of the directory `dir` describes belong to this user
- * alone: it grants no group or other write permission, or it carries the
- * sticky bit, under which an entry this user created cannot be renamed,
- * replaced or removed by another user. Only under that condition do a name's
- * lookup, its comparison with a held descriptor and its removal run without
- * another user placing a different entry at the name between them. The
- * directory's owner, root, and another process running as this user are
- * outside what a mode check can exclude. */
-static bool scr_net_unix_dir_exclusive(const struct stat *dir) {
-  return (dir->st_mode & (S_IWGRP | S_IWOTH)) == 0 || (dir->st_mode & SCR_NET_UNIX_STICKY) != 0;
-}
-
-/* Removes the staging directory by the name it was created under, only in a
- * destination directory whose entries this user alone can change
- * (scr_net_unix_dir_exclusive) and only while that name still answers with the
- * directory `stage_dirfd` holds: the comparison and the removal are separate
- * steps, so a name another user could retake between them is left alone
- * instead of removing a directory this attempt did not create. The socket
- * inside the directory is removed through the descriptor before this. */
-static void scr_net_unix_stage_remove(int dirfd, const char *name, int stage_dirfd,
-                                      bool exclusive) {
-  if (!exclusive) return;
-  struct stat named, held;
-  if (fstat(stage_dirfd, &held) != 0) return;
-  if (fstatat(dirfd, name, &named, AT_SYMLINK_NOFOLLOW) != 0) return;
-  if (named.st_dev != held.st_dev || named.st_ino != held.st_ino) return;
-  (void)unlinkat(dirfd, name, AT_REMOVEDIR);
-}
-
-/* Binds `fd` to the staged socket name inside `stage_dirfd`. bind(2) takes a
- * pathname and has no *at form, so the name resolves from the descriptor that
- * pins the directory instead of through a path that would name the
- * destination's directory again: Linux goes through /proc/self/fd, Darwin sets
- * the calling thread's working directory, FreeBSD calls bindat(2). A Linux
- * without /proc cannot resolve that name, so the bind fails there instead of
- * falling back to a pathname; a platform with no descriptor-relative spelling
- * answers ENOTSUP. Either way the listen fails closed rather than bind a name
- * a second resolution could place outside the staging directory. */
-static int scr_net_unix_bind_staged(int fd, int stage_dirfd) {
-  struct sockaddr_un sa;
-#if defined(__linux__)
-  char path[sizeof "/proc/self/fd/" + 3 * sizeof(int) + sizeof "/" SCR_NET_UNIX_STAGE_SOCK];
-  int len = snprintf(path, sizeof path, SCR_NET_UNIX_STAGE_PROC, stage_dirfd);
-  if (len <= 0 || (size_t)len >= sizeof path ||
-      !scr_net_unix_addr_bytes(path, (size_t)len, &sa)) {
-    errno = ENAMETOOLONG;
-    return -1;
-  }
-  return bind(fd, (struct sockaddr *)&sa, sizeof sa);
-#elif defined(__APPLE__)
-  if (pthread_fchdir_np == NULL) {
-    errno = ENOTSUP;
-    return -1;
-  }
-  if (pthread_fchdir_np(stage_dirfd) != 0) return -1;
-  int rc;
-  if (!scr_net_unix_addr_bytes(SCR_NET_UNIX_STAGE_SOCK, sizeof SCR_NET_UNIX_STAGE_SOCK - 1,
-                               &sa)) {
-    rc = -1;
-  } else {
-    rc = bind(fd, (struct sockaddr *)&sa, sizeof sa);
-  }
-  int saved = errno;
-  (void)pthread_fchdir_np(-1);
-  errno = saved;
-  return rc;
-#elif defined(__FreeBSD__)
-  if (!scr_net_unix_addr_bytes(SCR_NET_UNIX_STAGE_SOCK, sizeof SCR_NET_UNIX_STAGE_SOCK - 1,
-                               &sa)) {
-    errno = EINVAL;
-    return -1;
-  }
-  return bindat(stage_dirfd, fd, (struct sockaddr *)&sa, sizeof sa);
-#else
-  (void)fd;
-  (void)stage_dirfd;
-  errno = ENOTSUP;
-  return -1;
-#endif
-}
-
-/* Applies the mode to the staged socket without following a link at its name:
- * the staging directory is created private and verified, so no other user can
- * add one, and this keeps a same-user replacement of that directory from
- * redirecting the mode change. Linux has fchmodat2 with AT_SYMLINK_NOFOLLOW;
- * an older kernel falls back to checking the name is a socket first. */
-static int scr_net_unix_chmod_staged(int stage_dirfd, mode_t mode) {
-#if defined(__linux__)
-#ifndef __NR_fchmodat2
-#define __NR_fchmodat2 452
-#endif
-  if (syscall(__NR_fchmodat2, stage_dirfd, SCR_NET_UNIX_STAGE_SOCK, mode,
-              AT_SYMLINK_NOFOLLOW) == 0)
-    return 0;
-  if (errno != ENOSYS && errno != EINVAL && errno != EOPNOTSUPP) return -1;
-  struct stat st;
-  if (fstatat(stage_dirfd, SCR_NET_UNIX_STAGE_SOCK, &st, AT_SYMLINK_NOFOLLOW) != 0) return -1;
-  if (!S_ISSOCK(st.st_mode)) {
-    errno = EINVAL;
-    return -1;
-  }
-#endif
-  return fchmodat(stage_dirfd, SCR_NET_UNIX_STAGE_SOCK, mode, 0);
-}
-
-/* Binds, listens, and gives `mode` to the Unix socket at `path`.
- *
- * A chmod by pathname on a socket bound at the destination reads that name
- * again, and the name can be replaced with a symlink between bind() and the
- * chmod, which the chmod would then follow. So the socket is bound in a
- * private staging directory beside the destination, chmod'ed there, and
- * published with a rename that neither follows nor replaces whatever already
- * holds the name (scr_net_unix_publish). The staging directory itself is
- * mkdirat-created and then chmod'ed to 0700 through its descriptor, so a
- * restrictive umask cannot leave it unwritable for the bind. A name already at
- * the destination is EADDRINUSE, as bind() reports it, and is left untouched.
- *
- * Every step resolves relative to two open directory descriptors — the
- * destination's directory and the staging directory — so no staged name is
- * read as a path: the staging directory is created by mkdirat(2) in the
- * destination directory, the socket is bound through the descriptor-relative
- * name scr_net_unix_bind_staged gives it, and the mode change and the
- * publication both run under stage_dirfd. Replacing the staging entry or a
- * directory above the destination cannot redirect the bind, the mode change
- * or the publication. The staging directory is opened once and accepted only
- * when it is the private directory this attempt made: a directory this user
- * owns with no group or other access, whose name still answers with the
- * inode the descriptor holds. A directory that private is the only property
- * the steps below need — every one of them resolves from the descriptor, so a
- * private directory of this user is as safe to bind in and publish from as
- * the particular inode mkdirat(2) returned, which no check can tell apart from
- * it against another process running as the same user.
- *
- * Cleanup follows the same rule: the staged socket's name is removed only
- * once bind(2) created it, so a bind that failed leaves an entry this attempt
- * did not make untouched, and the staging directory's own name is removed
- * only from a destination directory whose entries this user alone can change
- * (scr_net_unix_dir_exclusive). Where another user could retake that name
- * between its comparison and its removal, the empty directory is left behind
- * rather than risk removing one this attempt did not create.
- *
- * The destination may fill sun_path exactly: it never enters an address
- * itself.
- *
- * Answers the listening fd. A failure answers -1 with *err_out set to the
- * failing step's errno and *chmod_failed marking the mode step, the one
- * failure Node throws from listen() as 'uv_pipe_chmod' instead of deferring
- * as a 'listen' error. Everything the attempt created is removed either way,
- * except a staging name it can no longer prove is its own. */
-/* A name ending in '/' names no socket. The staged listen never binds the
- * destination, so this read-only probe answers what that bind() would; the
- * outcome is the errno (0 when the name does not end in '/'), and a name that
- * is not there keeps the lookup's ENOENT, which the caller reports as EACCES.
- * Linux's bind() looks the entry up without its trailing slashes and without
- * following a symlink there, refusing any entry (a directory, a file, or a
- * symlink, dangling included) with EADDRINUSE, so lstat reads the stripped
- * name. Darwin's bind() keeps the slash and follows it: a symlink resolves to
- * its target, a non-directory before the slash is ENOTDIR, and an entry the
- * lookup reaches is EADDRINUSE, so stat reads the name as given.
- * The buffer holds every byte the address validator accepts — a destination
- * that fills sun_path exactly, with no room in sun_path for a terminator —
- * plus that terminator. */
-static int scr_net_unix_trailing_slash_errno(const ScrStr *path) {
-  if (path->len == 0 || path->data[path->len - 1] != '/') return 0;
-  size_t len = path->len;
-#if !defined(__APPLE__)
-  while (len > 1 && path->data[len - 1] == '/') len--;
-#endif
-  char name[sizeof ((struct sockaddr_un *)0)->sun_path + 1];
-  memcpy(name, path->data, len);
-  name[len] = '\0';
-  struct stat st;
-#if defined(__APPLE__)
-  return stat(name, &st) == 0 ? EADDRINUSE : errno;
-#else
-  return lstat(name, &st) == 0 ? EADDRINUSE : errno;
-#endif
-}
-
-static int scr_net_unix_listen_mode(const ScrStr *path, int backlog, mode_t mode, int *err_out,
-                                    bool *chmod_failed) {
-  *chmod_failed = false;
-  size_t sun_len = sizeof ((struct sockaddr_un *)0)->sun_path;
-  /* The destination's final name and the directory holding it, slash
-   * included: the staged socket is a sibling of the destination. */
-  size_t cut = path->len;
-  while (cut > 0 && path->data[cut - 1] != '/') cut--;
-  if (cut == path->len) {
-    /* A trailing slash names no file, and nothing below binds this name at
-     * the destination, so the probe answers what that bind() would: an entry
-     * there is EADDRINUSE and a missing name keeps its lookup error. */
-    *err_out = scr_net_unix_trailing_slash_errno(path);
-    return -1;
-  }
-  size_t dir_len = cut > 0 ? cut : 2; /* "./" when the name has no directory */
-  if (dir_len > sun_len) {
-    *err_out = ENAMETOOLONG;
-    return -1;
-  }
-  /* The destination directory, held open for the whole attempt. */
-  char dir_path[sizeof ((struct sockaddr_un *)0)->sun_path + 1];
-  if (cut > 0) {
-    memcpy(dir_path, path->data, cut);
-  } else {
-    dir_path[0] = '.';
-    dir_path[1] = '/';
-  }
-  dir_path[dir_len] = '\0';
-  int dirfd = open(dir_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-#if defined(__linux__) && defined(O_PATH)
-  /* A directory that grants write and execute but not read still takes a
-   * bind() and a rename; O_PATH opens it without asking for read, and every
-   * *at() call below accepts such a descriptor as its directory. */
-  if (dirfd < 0 && (errno == EACCES || errno == EPERM))
-    dirfd = open(dir_path, O_PATH | O_DIRECTORY | O_CLOEXEC);
-#endif
-  if (dirfd < 0) {
-    *err_out = errno;
-    return -1;
-  }
-  /* Whether the staging name can be removed again afterwards: only while this
-   * user alone can change an entry of the destination directory. */
-  bool dest_exclusive = false;
-  {
-    struct stat st;
-    if (fstat(dirfd, &st) == 0) dest_exclusive = scr_net_unix_dir_exclusive(&st);
-  }
-  /* The socket descriptor comes before anything is created on disk, so a
-   * failure here leaves nothing behind. */
-  int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-  if (fd < 0) {
-    fputs("scriptc: socket() failed\n", stderr);
-    abort();
-  }
-  scr_net_nonblock(fd);
-  char stage_name[sizeof SCR_NET_UNIX_STAGE];
-  int stage_dirfd = -1;
-  int err = 0;
-  bool stage_ours = false; /* the staging name answers with this attempt's private directory */
-  bool bound = false;      /* bind(2) created the staged socket name */
-  if (scr_net_unix_stage_make(dirfd, stage_name) != 0) {
-    err = errno;
-    goto fail;
-  }
-  /* The one read of the name the draw made: it must answer with the directory
-   * the draw created, and everything after this resolves from stage_dirfd. */
-  stage_dirfd = openat(dirfd, stage_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-  if (stage_dirfd < 0) {
-    err = errno;
-    goto fail;
-  }
-  {
-    struct stat held, named;
-    if (fstat(stage_dirfd, &held) != 0) {
-      err = errno;
-      goto fail;
-    }
-    if (!S_ISDIR(held.st_mode) || held.st_uid != geteuid() || (held.st_mode & 0077) != 0) {
-      /* Another directory answers to that name, or one another user may write
-       * to: nothing under it is this attempt's to change or publish. */
-      err = EACCES;
-      goto fail;
-    }
-    if (fstatat(dirfd, stage_name, &named, AT_SYMLINK_NOFOLLOW) != 0) {
-      err = errno;
-      goto fail;
-    }
-    if (named.st_dev != held.st_dev || named.st_ino != held.st_ino) {
-      /* The name no longer answers with the directory the descriptor holds, so
-       * neither is this attempt's to use or to remove. */
-      err = EACCES;
-      goto fail;
-    }
-  }
-  stage_ours = true;
-  /* mkdirat(2) filters the 0700 through the process umask, so a restrictive
-   * one can leave the stage without its owner's write bit: umask 0200 creates
-   * it 0500, which still passes the privacy check above and opens, but makes
-   * the bind() inside it fail with EACCES. The descriptor now pins the private
-   * directory this attempt made, so restore the mode the draw asked for
-   * through it before anything is created in it, and check the result rather
-   * than trust the call. */
-  if (fchmod(stage_dirfd, (mode_t)0700) != 0) {
-    err = errno;
-    goto fail;
-  }
-  {
-    struct stat staged;
-    if (fstat(stage_dirfd, &staged) != 0) {
-      err = errno;
-      goto fail;
-    }
-    if ((staged.st_mode & 07777) != 0700) {
-      err = EPERM;
-      goto fail;
-    }
-  }
-  if (scr_net_unix_bind_staged(fd, stage_dirfd) != 0) {
-    err = errno;
-    goto fail;
-  }
-  bound = true;
-  if (listen(fd, backlog > 0 ? backlog : 511) != 0) {
-    err = errno;
-    goto fail;
-  }
-  /* The mode change resolves the staged name inside the directory the
-   * descriptor pins, and never follows a link at it: the destination's name
-   * is never read for it. */
-  if (scr_net_unix_chmod_staged(stage_dirfd, mode) != 0) {
-    /* Node chmods after it listens and throws this one from listen(); the
-     * caller throws it as 'uv_pipe_chmod' (scr_net_throw_pipe_chmod). */
-    err = errno;
-    *chmod_failed = true;
-    goto fail;
-  }
-  if (scr_net_unix_publish(stage_dirfd, dirfd, path->data + cut) != 0) {
-    /* Publication is where a taken destination name surfaces, as bind()
-     * reports it. */
-    err = errno == EEXIST ? EADDRINUSE : errno;
-    goto fail;
-  }
-  /* Published: the destination belongs to this socket, and cleanup touches
-   * the staging names only — a rename moved the socket's name away, a hard
-   * link left a second one for it. Both names belong to this attempt: bind(2)
-   * created the staged one and the destination directory alone decides
-   * whether its own name can be removed (scr_net_unix_stage_remove). */
-  (void)unlinkat(stage_dirfd, SCR_NET_UNIX_STAGE_SOCK, 0);
-  scr_net_unix_stage_remove(dirfd, stage_name, stage_dirfd, dest_exclusive);
-  (void)close(stage_dirfd);
-  (void)close(dirfd);
-  return fd;
-fail:
-  (void)close(fd);
-  if (stage_ours) {
-    /* The staged socket is removed only once bind(2) created it: a bind that
-     * failed leaves an entry this attempt did not make where the staged name
-     * would be. Both removals resolve through a descriptor, and the staging
-     * directory's own name is removed only while no other user can retake it
-     * (scr_net_unix_stage_remove). */
-    if (bound) (void)unlinkat(stage_dirfd, SCR_NET_UNIX_STAGE_SOCK, 0);
-    scr_net_unix_stage_remove(dirfd, stage_name, stage_dirfd, dest_exclusive);
-  }
-  if (stage_dirfd >= 0) (void)close(stage_dirfd);
-  (void)close(dirfd);
-  *err_out = err;
-  return -1;
-}
-
-/* Node throws this one instead of reporting a deferred bind-style 'listen'
- * error: net.js reads the handle's fchmod result after setupListenHandle has
- * bound and listened, and on failure closes the handle and throws
- * ErrnoException(err, 'uv_pipe_chmod') — the message "<syscall> <CODE>",
- * with errno, code and syscall own properties and no path. The close removes
- * the socket file the bind created, as libuv's pipe close does.
- *
- * The code is libuv's name for the errno itself, read from the map's own
- * rows by value: a chmod the filesystem refuses with EIO, EROFS or EACCES
- * reports that errno's code, not the unknown one a socket-only table would
- * fall back to. On POSIX a libuv errno is the negative errno, one the map
- * does not name keeps that negative value, and its code is Node's
- * "Unknown system error <errno>" placeholder. */
-static void scr_net_throw_pipe_chmod(int err) {
-  int uv_errno = err > 0 ? -err : err;
-  char unnamed[48];
-  const char *name = NULL;
-  for (size_t i = 0; i < sizeof scr_uv_errors / sizeof scr_uv_errors[0]; i++) {
-    if (scr_uv_errors[i].value == uv_errno) {
-      name = scr_uv_errors[i].name;
-      break;
-    }
-  }
-  if (name == NULL) {
-    snprintf(unnamed, sizeof unnamed, "Unknown system error %d", uv_errno);
-    name = unnamed;
-  }
-  char text[64];
-  int n = snprintf(text, sizeof text, "uv_pipe_chmod %s", name);
-  ScrStr *message = scr_str_new(text, n < 0 ? 0 : (size_t)n);
-  ScrError *error = scr_error_new(SCR_ERR_ERROR, message);
-  scr_str_release(message);
-  scr_error_set_code(error, name);
-  error->system_errno = (double)uv_errno;
-  error->system_call = scr_str_new("uv_pipe_chmod", 13);
-  error->errno_order = true;
-  scr_throw_obj(error, &scr_error_retain_v, &scr_error_release_v, scr_error_trace_arg());
 }
 #endif
 
@@ -6331,32 +5795,170 @@ void scr_net_server_address_check(ScrNetServer *s) {
   scr_throw_error_msg(SCR_ERR_ERROR, msg, sizeof msg - 1);
 }
 
-/* server.listen(path[, cb]): binds a Unix socket now; a failure is the
- * deferred 'error', success the deferred 'listening', as for a port.
- * `readable_all`/`writable_all` are Node's options of those names. Answers 0
- * when it reported the outcome itself, or the errno of a chmod that failed
- * after a successful bind — Node closes the handle and throws that one from
- * listen() instead of deferring it as a 'listen' error. */
-static int scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path /*borrowed*/, int backlog,
-                                    ScrClosure *cb /*moves, nullable*/, bool readable_all,
-                                    bool writable_all) {
-#ifdef _WIN32
-  (void)readable_all; /* the Windows listen path binds a pipe, which has no mode to set */
-  (void)writable_all;
+#ifndef _WIN32
+/* SCRIPTC_NET_STAGE_DELAY_MS: a test-only window between creating the
+ * staging directory and opening it, so a race test can replace the entry the
+ * way another user sharing the directory could. No effect when unset. */
+static void scr_net_stage_delay(void) {
+  const char *value = getenv("SCRIPTC_NET_STAGE_DELAY_MS");
+  if (value == NULL) return;
+  int ms = atoi(value);
+  if (ms > 0) (void)usleep((useconds_t)ms * 1000);
+}
+
+/* A private 0700 staging directory beside the socket path. readableAll/
+ * writableAll bind the socket inside it and apply the mode through its
+ * descriptor, so a writer in the target's directory can neither replace the
+ * entry between the bind and the chmod nor plant a link the chmod follows,
+ * and nothing process-wide (the umask) is changed. Returns the directory's
+ * descriptor, or -1 with errno set. */
+static int scr_net_stage_unix_socket(const ScrStr *path, char *temp_dir, size_t cap) {
+  size_t slash = 0;
+  for (size_t i = path->len; i > 0; i--) {
+    if (path->data[i - 1] == '/') {
+      slash = i;
+      break;
+    }
+  }
+  if ((slash == 0 ? 0 : slash) + 20 > cap) {
+    errno = ENAMETOOLONG;
+    return -1;
+  }
+  if (slash == 0) (void)snprintf(temp_dir, cap, ".scriptc-sock-XXXXXX");
+  else {
+    memcpy(temp_dir, path->data, slash);
+    (void)snprintf(temp_dir + slash, cap - slash, ".scriptc-sock-XXXXXX");
+  }
+  if (mkdtemp(temp_dir) == NULL) return -1;
+  scr_net_stage_delay();
+  // The name can be swapped between mkdtemp and the open in a directory
+  // other users can write. O_NOFOLLOW refuses a link; the descriptor then
+  // pins whatever the name resolved to, so verify it is the private
+  // directory this process created before anything runs through it. A
+  // directory another user owns is refused (chmod 0700 does not revoke an
+  // owner), and so is anything that is not a directory; every later step
+  // uses this descriptor, never the name again.
+  int dirfd = open(temp_dir, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (dirfd < 0) {
+    int e = errno;
+    (void)rmdir(temp_dir);
+    errno = e;
+    return -1;
+  }
+  struct stat st;
+  if (fstat(dirfd, &st) != 0) {
+    int e = errno;
+    close(dirfd);
+    (void)rmdir(temp_dir);
+    errno = e;
+    return -1;
+  }
+  if (!S_ISDIR(st.st_mode) || st.st_uid != geteuid()) {
+    close(dirfd);
+    (void)rmdir(temp_dir);
+    errno = EPERM;
+    return -1;
+  }
+  // mkdtemp's 0700 is filtered by the process umask; the stage must be
+  // private whatever it is.
+  if (fchmod(dirfd, (mode_t)0700) != 0) {
+    int e = errno;
+    close(dirfd);
+    (void)rmdir(temp_dir);
+    errno = e;
+    return -1;
+  }
+  if (fstat(dirfd, &st) != 0 || (st.st_mode & 07777) != 0700) {
+    int e = errno;
+    close(dirfd);
+    (void)rmdir(temp_dir);
+    errno = e == 0 ? EPERM : e;
+    return -1;
+  }
+  return dirfd;
+}
+
+/* Drops an unpublished stage: the bound socket (if still there) and the
+ * directory. */
+static void scr_net_drop_unix_stage(int dirfd, const char *temp_dir) {
+  (void)unlinkat(dirfd, "sock", 0);
+  close(dirfd);
+  (void)rmdir(temp_dir);
+}
+
+/* Applies the mode to the staged socket, never through a link (defense in
+ * depth: the staging directory is private and verified, so no other user can
+ * put a name in it). Linux has fchmodat2 with AT_SYMLINK_NOFOLLOW; older
+ * kernels fall back to checking the name is a socket first. */
+static int scr_net_chmod_staged_socket(int dirfd, mode_t mode) {
+#if defined(__linux__)
+#ifndef __NR_fchmodat2
+#define __NR_fchmodat2 452
 #endif
+  if (syscall(__NR_fchmodat2, dirfd, "sock", mode, AT_SYMLINK_NOFOLLOW) == 0) return 0;
+  if (errno != ENOSYS && errno != EINVAL && errno != EOPNOTSUPP) return -1;
+  struct stat st;
+  if (fstatat(dirfd, "sock", &st, AT_SYMLINK_NOFOLLOW) != 0) return -1;
+  if (!S_ISSOCK(st.st_mode)) {
+    errno = EINVAL;
+    return -1;
+  }
+#endif
+  return fchmodat(dirfd, "sock", mode, 0);
+}
+
+/* Publishes the staged socket at `path` without replacing an existing entry,
+ * so a concurrent bind keeps Node's EADDRINUSE. */
+static int scr_net_publish_unix_socket(int dirfd, const char *staged, const char *path) {
+#if defined(__linux__)
+#ifndef __NR_renameat2
+#define __NR_renameat2 316
+#endif
+  if (syscall(__NR_renameat2, dirfd, "sock", AT_FDCWD, path, 1 /* RENAME_NOREPLACE */) == 0)
+    return 0;
+  if (errno != ENOSYS && errno != EINVAL) return -1;
+#endif
+  // Hard links publish without replacing an existing entry (link(2) fails
+  // with EEXIST), and they work on socket files.
+  if (linkat(dirfd, "sock", AT_FDCWD, path, 0) == 0) {
+    (void)unlinkat(dirfd, "sock", 0);
+    return 0;
+  }
+  if (errno != EPERM && errno != EACCES && errno != EOPNOTSUPP) return -1;
+  // Last resort for a filesystem that supports neither: check, then rename.
+  struct stat st;
+  if (lstat(path, &st) == 0) {
+    errno = EEXIST;
+    return -1;
+  }
+  if (rename(staged, path) != 0) return -1;
+  (void)unlinkat(dirfd, "sock", 0);
+  return 0;
+}
+
+#endif
+
+/* server.listen(path[, cb]): binds a Unix socket now; a failure is the
+ * deferred 'error', success the deferred 'listening', as for a port. */
+static void scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path /*borrowed*/, int backlog,
+                                     unsigned mode, ScrClosure *cb /*moves, nullable*/) {
+  /* Node's pipe mode: `readableAll`/`writableAll` decide the socket file's
+   * mode exactly (0444, 0222 or 0666, not filtered through the caller's
+   * umask), and a plain listen asks for no mode and keeps the bind's
+   * umask-derived 0777. */
   /* Node's isPipeName: a string that reads as a non-negative number is a port */
   double port = scr_string_to_number(path);
   if (port >= 0) {
     scr_net_listen_any(s, port, false, false, backlog, cb);
-    return 0;
+    return;
   }
   if (s->listening) {
     scr_net_listen_again(cb);
-    return 0;
+    return;
   }
-  if (!scr_net_listen_add_cb(s, cb)) return 0;
+  if (!scr_net_listen_add_cb(s, cb)) return;
   scr_net_server_capture_listen(s);
-  if (s->close_emitted) return 0;
+  if (s->close_emitted) return;
   if (!scr_net_poller_init()) {
     fputs("scriptc: event poller init failed\n", stderr);
     abort();
@@ -6365,54 +5967,98 @@ static int scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path /*borrowed*/, 
 #ifndef _WIN32
   struct sockaddr_un sa;
   if (scr_net_unix_addr(path, &sa)) {
-    mode_t mode = scr_net_unix_mode(readable_all, writable_all);
-    int fd;
-    if (mode != 0) {
-      /* Node's readableAll/writableAll: the socket is bound, put in listening
-       * state and chmod'ed inside a private staging directory, every step
-       * after it resolved from directory descriptors, and published at the
-       * destination name. The mode change therefore never reads the
-       * destination, nor anything a symlink there points at: see
-       * scr_net_unix_listen_mode. The helper removes everything it created on
-       * failure. */
-      bool chmod_failed = false;
-      fd = scr_net_unix_listen_mode(path, backlog, mode, &err, &chmod_failed);
-      if (fd < 0 && chmod_failed) return err; /* thrown as 'uv_pipe_chmod' */
-    } else {
-      /* No option asks for a mode, so nothing reads the name after bind() and
-       * the socket binds at the destination itself, which makes every
-       * failure — a name ending in '/' included — the bind's own answer.
-       * bind() creates the socket file, which splits these failures in two: a
-       * failed bind removed nothing and leaves nothing behind, while a failed
-       * listen() closes the descriptor and removes the file the bind created
-       * (libuv's pipe close does the same). Each arm reads the failing call's
-       * errno before close and unlink can overwrite it. */
-      fd = socket(AF_UNIX, SOCK_STREAM, 0);
-      if (fd < 0) {
-        fputs("scriptc: socket() failed\n", stderr);
-        abort();
-      }
-      scr_net_nonblock(fd);
-      if (bind(fd, (struct sockaddr *)&sa, sizeof sa) != 0) {
-        err = errno;
-        close(fd);
-        fd = -1;
-      } else if (listen(fd, backlog > 0 ? backlog : 511) != 0) {
-        err = errno;
-        close(fd);
-        (void)unlink(path->data);
-        fd = -1;
-      }
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+      fputs("scriptc: socket() failed\n", stderr);
+      abort();
     }
-    if (fd >= 0) {
-      s->fd = fd;
-      s->listening = true;
-      s->emit_listening = true;
-      scr_str_release(s->unix_path);
-      s->unix_path = scr_str_retain(path);
-      scr_net_watch_read(fd, s, true);
-      scr_net_server_register(s);
-      return 0;
+    scr_net_nonblock(fd);
+    /* readableAll/writableAll set the socket file's mode exactly. The mode
+     * is applied to the socket bind(2) created, not to a path looked up
+     * later: the socket is bound inside a private 0700 directory beside the
+     * target, chmodded through that directory's descriptor, and published at
+     * the target path without replacing an existing entry. A plain listen
+     * asks for no mode (bind's umask-derived 0777) and binds at the path
+     * directly. No process-wide state (the umask) is touched. */
+    char temp_dir[PATH_MAX];
+    char staged[PATH_MAX];
+    int dirfd = -1;
+    int stage_error = 0;
+    struct sockaddr_un bind_sa = sa;
+    bool staged_bind = false;
+    bool wants_mode = mode != 0 && sa.sun_path[0] != '\0';
+    if (wants_mode) {
+      dirfd = scr_net_stage_unix_socket(path, temp_dir, sizeof temp_dir);
+      if (dirfd < 0) stage_error = errno;
+#if defined(__linux__)
+      else {
+        // The directory's own descriptor names the stage: the bind lands in
+        // the inode opened above even if the name was replaced since.
+        int n = snprintf(staged, sizeof staged, "/proc/self/fd/%d/sock", dirfd);
+        if (n > 0 && (size_t)n < sizeof staged && (size_t)n < sizeof bind_sa.sun_path) {
+          memset(&bind_sa, 0, sizeof bind_sa);
+          bind_sa.sun_family = AF_UNIX;
+          memcpy(bind_sa.sun_path, staged, (size_t)n);
+          staged_bind = true;
+        } else {
+          scr_net_drop_unix_stage(dirfd, temp_dir);
+          dirfd = -1;
+          stage_error = ENAMETOOLONG;
+        }
+      }
+#else
+      else {
+        int n = snprintf(staged, sizeof staged, "%s/sock", temp_dir);
+        if (n > 0 && (size_t)n < sizeof staged && (size_t)n < sizeof bind_sa.sun_path) {
+          memset(&bind_sa, 0, sizeof bind_sa);
+          bind_sa.sun_family = AF_UNIX;
+          memcpy(bind_sa.sun_path, staged, (size_t)n);
+          staged_bind = true;
+        } else {
+          scr_net_drop_unix_stage(dirfd, temp_dir);
+          dirfd = -1;
+          stage_error = ENAMETOOLONG;
+        }
+      }
+#endif
+    }
+    if (wants_mode && !staged_bind) {
+      // No private stage, no mode: report the failure rather than bind a
+      // socket whose requested mode was silently ignored.
+      err = stage_error == 0 ? ENAMETOOLONG : stage_error;
+      close(fd);
+    } else {
+      int bound = bind(fd, (struct sockaddr *)&bind_sa, sizeof bind_sa);
+      if (bound == 0 && listen(fd, backlog > 0 ? backlog : 511) == 0) {
+        int mode_error = 0;
+        if (wants_mode) {
+          scr_net_stage_delay();
+          if (scr_net_chmod_staged_socket(dirfd, (mode_t)mode) != 0) mode_error = errno;
+          else if (scr_net_publish_unix_socket(dirfd, staged, sa.sun_path) != 0)
+            mode_error = errno;
+        }
+        if (staged_bind) {
+          scr_net_drop_unix_stage(dirfd, temp_dir);
+          dirfd = -1;
+        }
+        if (mode_error == 0) {
+          s->fd = fd;
+          s->listening = true;
+          s->emit_listening = true;
+          scr_str_release(s->unix_path);
+          s->unix_path = scr_str_retain(path);
+          scr_net_watch_read(fd, s, true);
+          scr_net_server_register(s);
+          return;
+        }
+        err = mode_error == EEXIST ? EADDRINUSE : mode_error;
+        close(fd);
+      } else {
+        err = errno;
+        if (staged_bind) scr_net_drop_unix_stage(dirfd, temp_dir);
+        if (bound == 0) (void)unlink(sa.sun_path);
+        close(fd);
+      }
     }
   } else {
     err = errno;
@@ -6431,13 +6077,11 @@ static int scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path /*borrowed*/, 
   if (!s->pending_err) s->pending_err = scr_jb_finish(&b);
   else scr_str_release(scr_jb_finish(&b));
   scr_net_server_register(s); /* the sweep delivers the failure */
-  return 0;
 }
 
 void scr_net_listen_path(ScrNetServer *s, ScrStr *path /*borrowed*/,
                          ScrClosure *cb /*moves, nullable*/) {
-  /* Neither option is set here, so the chmod cannot fail. */
-  (void)scr_net_listen_path_impl(s, path, 0, cb, false, false);
+  scr_net_listen_path_impl(s, path, 0, 0u, cb);
 }
 
 /* ── the caller-lookup dial (net.connect with a lookup option) ─────────
@@ -9522,76 +9166,8 @@ void scr_net_sock_set_timeout_cb(ScrNetSocket *s, double ms, ScrClosure *cb /*mo
   scr_net_sock_on_timeout(s, cb, true);
 }
 
-/* net.isIP / isIPv4 / isIPv6, as Node's IPv4Reg and IPv6Reg match: dotted
- * decimal without leading zeros, and the RFC 4291 text forms (one "::"
- * standing for at least one group, an IPv4 tail as two groups) with an
- * optional %zone. */
-static bool scr_net_ipv4_text(const char *p, size_t n) {
-  size_t i = 0;
-  for (int part = 0; part < 4; part++) {
-    if (part > 0) {
-      if (i >= n || p[i] != '.') return false;
-      i++;
-    }
-    size_t start = i;
-    int value = 0;
-    while (i < n && p[i] >= '0' && p[i] <= '9' && i - start < 3) value = value * 10 + (p[i++] - '0');
-    size_t digits = i - start;
-    if (digits == 0 || (digits > 1 && p[start] == '0') || value > 255) return false;
-  }
-  return i == n;
-}
-
-static bool scr_net_ipv6_text(const char *p, size_t n) {
-  /* an optional zone: '%' and at least one of [0-9a-zA-Z-.:] */
-  for (size_t i = 0; i < n; i++) {
-    if (p[i] != '%') continue;
-    if (i + 1 == n) return false;
-    for (size_t j = i + 1; j < n; j++) {
-      char c = p[j];
-      if (!(isalnum((unsigned char)c) || c == '-' || c == '.' || c == ':')) return false;
-    }
-    n = i;
-    break;
-  }
-  int groups = 0;
-  bool compressed = false;
-  size_t i = 0;
-  if (n >= 2 && p[0] == ':' && p[1] == ':') {
-    compressed = true;
-    i = 2;
-    if (i == n) return true;
-  } else if (n >= 1 && p[0] == ':') {
-    return false;
-  }
-  while (i < n) {
-    size_t start = i;
-    while (i < n && isxdigit((unsigned char)p[i]) && i - start < 5) i++;
-    size_t digits = i - start;
-    if (i < n && p[i] == '.') {
-      /* the IPv4 tail ends the address */
-      if (!scr_net_ipv4_text(p + start, n - start)) return false;
-      groups += 2;
-      i = n;
-      break;
-    }
-    if (digits == 0 || digits > 4) return false;
-    groups++;
-    if (i == n) break;
-    if (p[i] != ':') return false;
-    i++;
-    if (i < n && p[i] == ':') {
-      if (compressed) return false;
-      compressed = true;
-      i++;
-      if (i == n) break;
-    } else if (i == n) {
-      return false; /* a single trailing ':' */
-    }
-  }
-  return compressed ? groups <= 7 : groups == 8;
-}
-
+/* The literal tests themselves are inline in scr_net.h, so the dgram unit's
+ * dns literal checks share them without linking this unit. */
 static ScrStr *scr_net_ip_input(const ScrDyn *input) {
   return input->kind == SCR_DYN_STR ? scr_str_retain(input->v.str) : scr_dyn_string_coerce_js(input);
 }
@@ -9599,7 +9175,7 @@ static ScrStr *scr_net_ip_input(const ScrDyn *input) {
 double scr_net_is_ip(const ScrDyn *input) {
   ScrStr *t = scr_net_ip_input(input);
   if (!t) return 0;
-  double r = scr_net_ipv4_text(t->data, t->len) ? 4 : scr_net_ipv6_text(t->data, t->len) ? 6 : 0;
+  double r = scr_net_ip_text_family(t->data, t->len);
   scr_str_release(t);
   return r;
 }

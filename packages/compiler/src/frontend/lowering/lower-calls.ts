@@ -351,6 +351,7 @@ import {
 } from "./lower-classes.js";
 import { checkRefusedMemberUse } from "./class-member-refusals.js";
 import { classCallbackCall, isClassCallback } from "./class-callbacks.js";
+import { lowerObservedInstalledMemberCall } from "./prototype-augmentation.js";
 import { checkedClassAssertion } from "./class-assertions.js";
 import { lowerInstanceConstructorStaticCall } from "./class-instance-constructor.js";
 import {
@@ -900,6 +901,15 @@ function lowerComputedCallableClassMemberCall(
   loc: SrcLoc,
 ): IrExpr | null {
   if (receiver.type.kind !== "object") return null;
+  // The fast path carries plain arguments only. Decide that BEFORE lowering
+  // anything: the caller falls back to the checked-dynamic call on a null
+  // answer, and that fallback lowers the receiver's key and arguments
+  // again. Lowering first and returning null here charged every nested
+  // subtree twice per level. A spread has no fast-path lowering, so it is
+  // syntactically knowable up front.
+  for (const argument of expr.arguments.nodes) {
+    if (ts.isSpreadElement(argument)) return null;
+  }
   const objectType = receiver.type;
   const stmts: IrStmt[] = [];
   const savedReceiver = lowerer.declareHiddenLocal("%callableReceiver", DYN);
@@ -925,7 +935,6 @@ function lowerComputedCallableClassMemberCall(
   });
   const argumentLocals: IrExpr[] = [];
   for (const argument of expr.arguments.nodes) {
-    if (ts.isSpreadElement(argument)) return null;
     const value = lowerer.lowerExpr(argument);
     const saved = lowerer.declareHiddenLocal("%callableArg", value.type);
     stmts.push({ kind: "varDecl", localId: saved.id, init: value, loc });
@@ -14879,7 +14888,11 @@ function lowerObjLitGenericMethodCall(
     // instead of the object-literal wording when the method lives on an
     // interface.
     const onInterface = propSym.declarations.some(
-      (d) => d.parent !== undefined && ts.isInterfaceDeclaration(d.parent),
+      (d) =>
+        d.parent !== undefined &&
+        (ts.isInterfaceDeclaration(d.parent) ||
+          ts.isTypeAliasDeclaration(d.parent) ||
+          ts.isTypeLiteralNode(d.parent)),
     );
     // A receiver held as a checked-dynamic value (a class-backed interface)
     // dispatches by name to the runtime object's member, which a generic
@@ -15200,6 +15213,17 @@ function lowerObjectMethodCallOn(
   const info =
     lowerer.classes.get(receiverIr.className) ?? lowerer.flushDeferredClass(receiverIr.className);
   const found = info ? lowerer.findMethodOn(info, access.name.text) : null;
+  // A prototype member a linked module installed and the program writes
+  // again: read it from the receiver at the call, as JavaScript does
+  // (prototype-augmentation.ts).
+  if (
+    info !== undefined &&
+    info.installedMethods?.has(access.name.text) &&
+    lowerer.observedInstalledMembers.has(`${info.def.name}\0${access.name.text}`)
+  ) {
+    const installed = lowerObservedInstalledMemberCall(lowerer, call, access);
+    if (installed !== null) return installed;
+  }
   // A member the class refused (class-member-refusals.ts): this call is a
   // statically visible use of it.
   if (found) checkRefusedMemberUse(lowerer, found.declarer, access.name.text, access.name);

@@ -129,91 +129,110 @@ export function classPrototypeData(
     info.builtinError
   )
     return null;
+  const inFlightName = `%prototype.data.${info.def.name}`;
+  const inFlight = (lowerer.prototypeDataInFlight ??= new Set<string>());
+  if (inFlight.has(inFlightName)) {
+    // The base recursion reflects this class's descendants, which asks for
+    // its prototype data again while the outer call builds it. The outer
+    // call registers %g.<name>; use that value rather than a second helper.
+    return varRef(`%g.${inFlightName}`, DYN, loc);
+  }
   if (info.def.prototypeDataHelper === undefined) {
-    const base = info.callableBase
-      ? varRef(info.callableBase.prototypeId, DYN, loc)
-      : info.base && !info.base.builtinError
-        ? classPrototypeData(
-            lowerer,
-            info.base,
-            loc,
-            info.def.baseValueGlobal
-              ? varRef(
-                  info.def.baseValueGlobal,
-                  { kind: "classval", className: info.base.def.name },
-                  loc,
-                )
-              : undefined,
-            metadataOnly,
-          )
-        : null;
-    if (info.base && !info.base.builtinError && base === null) return null;
-    const selected = selectedArmPrototype(lowerer, info, loc, metadataOnly);
-    const name = `%prototype.data.${info.def.name}`;
-    const globalId = `%g.${name}`;
-    const readyId = `${globalId}.ready`;
-    info.def.prototypeDataHelper = name;
-    lowerer.shareHelper(name);
-    const className = info.def.jsName ?? info.def.name;
-    lowerer.globalsList.push({
-      id: globalId,
-      name: `${className}.prototype`,
-      type: DYN,
-      mutable: true,
-    });
-    lowerer.globalsList.push({
-      id: readyId,
-      name: `${className}.prototype.ready`,
-      type: BOOL,
-      mutable: true,
-    });
-    const value = varRef(globalId, DYN, loc);
-    const helper: IrFunction = {
-      name,
-      params: [],
-      returnType: DYN,
-      locals: [],
-      loc,
-      speculativeDispatch: true,
-      body: [
-        {
-          kind: "if",
-          cond: { kind: "unary", op: "!", operand: varRef(readyId, BOOL, loc), type: BOOL, loc },
-          then: [
-            {
-              kind: "assign",
-              localId: globalId,
-              value: base
-                ? { kind: "libCall", fn: "dyn.objCreate", args: [selected ?? base], type: DYN, loc }
-                : { kind: "dynObjLit", fields: [], type: DYN, loc },
+    inFlight.add(inFlightName);
+    try {
+      const base = info.callableBase
+        ? varRef(info.callableBase.prototypeId, DYN, loc)
+        : info.base && !info.base.builtinError
+          ? classPrototypeData(
+              lowerer,
+              info.base,
               loc,
-            },
-            // util.inspect prints an instance with its class's name.
-            {
-              kind: "exprStmt",
-              expr: {
-                kind: "libCall",
-                fn: "dyn.nameClassPrototype",
-                args: [value, { kind: "strLit", value: className, type: STRING, loc }],
-                type: VOID,
+              info.def.baseValueGlobal
+                ? varRef(
+                    info.def.baseValueGlobal,
+                    { kind: "classval", className: info.base.def.name },
+                    loc,
+                  )
+                : undefined,
+              metadataOnly,
+            )
+          : null;
+      if (info.base && !info.base.builtinError && base === null) return null;
+      const selected = selectedArmPrototype(lowerer, info, loc, metadataOnly);
+      const name = inFlightName;
+      const globalId = `%g.${name}`;
+      const readyId = `${globalId}.ready`;
+      info.def.prototypeDataHelper = name;
+      lowerer.shareHelper(name);
+      const className = info.def.jsName ?? info.def.name;
+      lowerer.globalsList.push({
+        id: globalId,
+        name: `${className}.prototype`,
+        type: DYN,
+        mutable: true,
+      });
+      lowerer.globalsList.push({
+        id: readyId,
+        name: `${className}.prototype.ready`,
+        type: BOOL,
+        mutable: true,
+      });
+      const value = varRef(globalId, DYN, loc);
+      const helper: IrFunction = {
+        name,
+        params: [],
+        returnType: DYN,
+        locals: [],
+        loc,
+        speculativeDispatch: true,
+        body: [
+          {
+            kind: "if",
+            cond: { kind: "unary", op: "!", operand: varRef(readyId, BOOL, loc), type: BOOL, loc },
+            then: [
+              {
+                kind: "assign",
+                localId: globalId,
+                value: base
+                  ? {
+                      kind: "libCall",
+                      fn: "dyn.objCreate",
+                      args: [selected ?? base],
+                      type: DYN,
+                      loc,
+                    }
+                  : { kind: "dynObjLit", fields: [], type: DYN, loc },
                 loc,
               },
-              loc,
-            },
-            {
-              kind: "assign",
-              localId: readyId,
-              value: { kind: "boolLit", value: true, type: BOOL, loc },
-              loc,
-            },
-          ],
-          else_: null,
-          loc,
-        },
-        { kind: "return", value, loc },
-      ],
-    };
-    lowerer.liftedFns.push(helper);
+              // util.inspect prints an instance with its class's name.
+              {
+                kind: "exprStmt",
+                expr: {
+                  kind: "libCall",
+                  fn: "dyn.nameClassPrototype",
+                  args: [value, { kind: "strLit", value: className, type: STRING, loc }],
+                  type: VOID,
+                  loc,
+                },
+                loc,
+              },
+              {
+                kind: "assign",
+                localId: readyId,
+                value: { kind: "boolLit", value: true, type: BOOL, loc },
+                loc,
+              },
+            ],
+            else_: null,
+            loc,
+          },
+          { kind: "return", value, loc },
+        ],
+      };
+      lowerer.liftedFns.push(helper);
+    } finally {
+      inFlight.delete(inFlightName);
+    }
   }
   if (!metadataOnly && !info.prototypeObservedMethodsReady) {
     info.prototypeObservedMethodsReady = true;
@@ -224,10 +243,29 @@ export function classPrototypeData(
     // abstract declaration emits no prototype member in JavaScript, so it
     // gets no slot: lookup continues to the ancestors, and the concrete
     // descendants' prototypes carry the implementations.
-    for (const [method, access] of lowerer.prototypeMethodAccesses) {
+    // Members a linked module installed on the prototype are part of the
+    // prototype object even though no source read or write named them
+    // (prototype-augmentation.ts): their slots make reflection and
+    // checked-dynamic reads answer them.
+    const slots = new Map(lowerer.prototypeMethodAccesses);
+    for (const [method, fn] of info.installedMethods ?? [])
+      if (!slots.has(method)) slots.set(method, fn);
+    for (const [method, access] of slots) {
+      // A retained installation defines its own property when the module
+      // evaluates; synthesizing the slot too would make that defineProperty
+      // a redefinition of a non-configurable property.
       if (
-        !info.methods.has(method) ||
-        info.methods.get(method)?.abstract ||
+        info.installedMethods?.has(method) &&
+        lowerer.observedInstalledMembers.has(`${info.def.name}\0${method}`)
+      )
+        continue;
+      const declared = info.methods.get(method);
+      // A generic method has no vtable slot; its erased dynamic wrapper is
+      // the prototype value a checked-dynamic call dispatches to.
+      const generic = info.genericMethods?.has(method) === true;
+      if (
+        (!declared && !generic) ||
+        declared?.abstract ||
         method.startsWith("get:") ||
         method.startsWith("set:")
       )
@@ -256,7 +294,17 @@ export function classPrototypeData(
           },
           {
             key: { kind: "strLit", value: "writable", type: STRING, loc },
-            value: lowerer.coerceToExpected({ kind: "boolLit", value: true, type: BOOL, loc }, DYN),
+            value: lowerer.coerceToExpected(
+              {
+                kind: "boolLit",
+                value:
+                  info.installedMethodAttributes?.get(method)?.writable ??
+                  !info.installedMethods?.has(method),
+                type: BOOL,
+                loc,
+              },
+              DYN,
+            ),
           },
           {
             key: { kind: "strLit", value: "enumerable", type: STRING, loc },
@@ -267,7 +315,17 @@ export function classPrototypeData(
           },
           {
             key: { kind: "strLit", value: "configurable", type: STRING, loc },
-            value: lowerer.coerceToExpected({ kind: "boolLit", value: true, type: BOOL, loc }, DYN),
+            value: lowerer.coerceToExpected(
+              {
+                kind: "boolLit",
+                value:
+                  info.installedMethodAttributes?.get(method)?.configurable ??
+                  !info.installedMethods?.has(method),
+                type: BOOL,
+                loc,
+              },
+              DYN,
+            ),
           },
         ],
         type: DYN,
@@ -712,7 +770,11 @@ export function reflectClassPrototype(
           (statement.expr.kind === "call" && statement.expr.callee === "%dyn.class.defineProperty"))
       ),
   );
-  const define = (key: IrExpr, fields: { key: string; value: IrExpr }[]): IrStmt => ({
+  const define = (
+    key: IrExpr,
+    fields: { key: string; value: IrExpr }[],
+    configurable = true,
+  ): IrStmt => ({
     kind: "exprStmt",
     expr: {
       kind: "libCall",
@@ -726,7 +788,7 @@ export function reflectClassPrototype(
             ...fields,
             {
               key: "configurable",
-              value: { kind: "boolLit" as const, value: true, type: BOOL, loc },
+              value: { kind: "boolLit" as const, value: configurable, type: BOOL, loc },
             },
           ].map((field) => ({
             key: { kind: "strLit", value: field.key, type: STRING, loc },
@@ -825,6 +887,26 @@ export function reflectClassPrototype(
           ts.isMethodDeclaration(member)
             ? [{ key: "value", value }, writable]
             : [{ key: ts.isGetAccessor(member) ? "get" : "set", value }],
+        ),
+      );
+    }
+    // Members a linked module installed on the prototype are not class
+    // declarations; the rebuild above removed their slots with every other
+    // defineProperty statement, so restore them with their own descriptor
+    // attributes.
+    for (const [name, fn] of info.installedMethods ?? []) {
+      if (lowerer.observedInstalledMembers.has(`${info.def.name}\0${name}`)) continue;
+      const value = classMethodValue(lowerer, fn, info, name, locOf(fn));
+      if (value === null || !lowerer.dynConvertible(value.type))
+        return refuse(
+          "prototype reflection with an installed member that cannot cross a checked value boundary is not supported yet",
+        );
+      const attributes = info.installedMethodAttributes?.get(name);
+      initialization.then.push(
+        define(
+          { kind: "strLit", value: name, type: STRING, loc },
+          [{ key: "value", value }, ...(attributes?.writable ? [writable] : [])],
+          attributes?.configurable ?? false,
         ),
       );
     }

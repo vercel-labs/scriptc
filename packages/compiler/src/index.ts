@@ -127,6 +127,7 @@ import {
   llvmInputBytes,
   type LlvmInput,
   NativeCodegenError,
+  nativeProgramOptimizationLevel,
   readProfileFunctionNames,
   writeLlvmSource,
 } from "./backend/native-codegen.js";
@@ -1123,7 +1124,7 @@ async function emitNativeProgramObject(
       llvm,
       outputKind: "obj",
       sourcePath: entryPath,
-      optimization: opts.optimization === "dev" ? "0" : "2",
+      optimization: nativeProgramOptimizationLevel(opts.optimization),
       dispatchOpt: generatedDispatchOptFor(opts.optimization),
       ...(opts.sanitize === undefined ? {} : { sanitize: opts.sanitize }),
       partitions,
@@ -1496,7 +1497,7 @@ async function prepareExecutableInput(
           llvm,
           outputKind,
           sourcePath: entryPath,
-          optimization: opts.optimization === "dev" ? "0" : "2",
+          optimization: nativeProgramOptimizationLevel(opts.optimization),
           dispatchOpt: generatedDispatchOptFor(opts.optimization),
           ...(opts.sanitize === undefined ? {} : { sanitize: opts.sanitize }),
         });

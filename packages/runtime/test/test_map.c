@@ -24,6 +24,13 @@ long scr_arr_live_count(void);
 long scr_union_live_count(void);
 #endif
 
+#ifdef SCR_MAP_WORK_AUDIT
+/* Provided by scr_map.c: rebuild work of the direct index, and the entry a
+ * bucket slot holds. */
+extern unsigned long scr_map_audit_dense_rebuilds, scr_map_audit_dense_rescans;
+size_t scr_map_audit_bucket(const ScrMap *m, size_t slot);
+#endif
+
 static long total = 0, failed = 0;
 
 static void check(bool ok, const char *what) {
@@ -1020,6 +1027,9 @@ static void test_dense_window(void) {
       check(!scr_map_get_f64_f64(m, (double)(i - 100 + 1000000), &out), "evicted window key absent");
     if (i > 0 && i % 997 == 0) {
       check(m->ndense > 0 && m->nbuckets == 0, "moving window stays directly indexed");
+      /* Generated code reads the base as one i64 at dense - 8 (emit-module.ts). */
+      check(((uintptr_t)m->dense & (sizeof(int64_t) - 1)) == 0,
+            "the direct index keeps its base 8-byte aligned");
       dense_checks++;
     }
   }
@@ -1284,6 +1294,142 @@ static void test_dense_descending_rebases(void) {
   }
 }
 
+/* ── amortized rebasing ───────────────────────────────────────────────
+ * Deleting the outlier leaves the direct index in place, so a key that is
+ * inserted and deleted again around a stable key set lands outside the
+ * window on every insertion. Rebuilding the table for it rescans every
+ * entry, which costs O(keys) per round unless the rebuild is charged to the
+ * mutations since the last one. The budget bounds that, so the churn below
+ * must stay linear in its mutation count: scr_map.c's audit counters measure
+ * the entries every rebuild rescans, which is exactly the work an unbudgeted
+ * rebase would repeat on each insertion. */
+
+/* Alternate one outlier above and one below the stable key set `keys`. Both
+ * are far enough out that a table covering them would hold eight slots per
+ * live key, and the same two keys come back every round, so no window grows
+ * towards them. Four mutations per round. */
+static void outliers_round(ScrMap *m, size_t keys, size_t rounds) {
+  double d = 3.5 * (double)keys;
+  for (size_t r = 0; r < rounds; r++) {
+    scr_map_set_f64_f64(m, d, 1);
+    scr_map_delete_f64(m, d);
+    scr_map_set_f64_f64(m, -d, 1);
+    scr_map_delete_f64(m, -d);
+  }
+}
+
+static void test_dense_outlier_alternation(void) {
+  const size_t keys = 16384, rounds = 20000;
+  const unsigned long mutations = 4 * (unsigned long)rounds;
+  double outlier = 3.5 * (double)keys;
+  ScrMap *large = scr_map_new(SCR_MAP_KEY_F64, SCR_MAP_VAL_F64, NULL);
+  for (size_t i = 0; i < keys; i++) scr_map_set_f64_f64(large, (double)i, (double)i);
+  check(large->ndense > 0, "outlier alternation starts directly indexed");
+
+  unsigned long rebuilds_before = scr_map_audit_dense_rebuilds;
+  unsigned long rescans_before = scr_map_audit_dense_rescans;
+  outliers_round(large, keys, rounds);
+  unsigned long rebuilds = scr_map_audit_dense_rebuilds - rebuilds_before;
+  unsigned long rescans = scr_map_audit_dense_rescans - rescans_before;
+  if (rescans > 8 * mutations)
+    fprintf(stderr, "alternating outliers: %lu rebuilds rescanned %lu entries over %lu mutations\n",
+            rebuilds, rescans, mutations);
+  /* A rebuild rescans the entries array once, so this bound is the work an
+   * unbudgeted rebase would repeat per insertion, decided without a clock. */
+  check(rescans <= 8 * mutations,
+        "outlier alternation rescans entries at an amortized constant per mutation");
+  check(rebuilds <= 64, "outlier alternation rebuilds the direct index a bounded number of times");
+
+  /* One rebuild may cover the outliers, so the index stays window-sized; the
+   * entries must not collect a tombstone per round beyond the compaction
+   * threshold that keeps them proportional to the live set. */
+  check(large->ndense == 0 || large->ndense <= 8 * keys + 64,
+        "outlier churn leaves the direct index window-sized");
+  check(large->nentries <= 4 * keys + 64, "outlier churn leaves the entries bounded");
+  check(scr_map_size(large) == (double)keys, "outlier churn keeps the live size");
+  check(!scr_map_has_f64(large, outlier) && !scr_map_has_f64(large, -outlier),
+        "deleted outliers stay absent");
+  double out = -1;
+  bool all = true;
+  for (size_t i = 0; i < keys; i++)
+    all &= scr_map_get_f64_f64(large, (double)i, &out) && out == (double)i;
+  check(all, "stable keys keep their values through the churn");
+  /* Every outlier was deleted again, so iteration is the stable keys in
+   * insertion order. */
+  size_t seen = 0;
+  bool ordered = true;
+  double prev = -1;
+  for (double e = scr_map_iter_start(large); e < scr_map_iter_count(large);
+       e = scr_map_iter_skip(large, e + 1)) {
+    if (!scr_map_iter_live(large, e)) continue;
+    double k = scr_map_iter_key_f64(large, e);
+    if (!(k > prev)) ordered = false;
+    prev = k;
+    seen++;
+  }
+  check(seen == keys && ordered, "outlier churn keeps insertion order");
+
+  /* Compact keys bring the direct index back once the bucket table grows. */
+  for (size_t i = 0; i < 4 * keys; i++) scr_map_set_f64_f64(large, (double)(keys + i), (double)i);
+  check(large->ndense > 0 && large->nbuckets == 0, "compact keys return to the direct index");
+  check(scr_map_get_f64_f64(large, (double)(5 * keys - 1), &out) && out == (double)(4 * keys - 1),
+        "keys added after the churn read back");
+  scr_map_release(large);
+}
+
+/* ── tombstone bucket reuse ───────────────────────────────────────────
+ * A delete leaves its bucket in place so probe chains stay intact. Inserting
+ * the key again puts the new entry in that bucket and appends a new iteration
+ * entry, instead of leaving one dead bucket behind per delete/insert cycle. */
+
+/* The live entry holding `key`, or SIZE_MAX. */
+static size_t entry_of_f64(const ScrMap *m, double key) {
+  for (size_t e = 0; e < m->nentries; e++) {
+    if (scr_map_iter_live(m, (double)e) && scr_map_iter_key_f64(m, (double)e) == key) return e;
+  }
+  return SIZE_MAX;
+}
+
+/* The bucket slot holding entry `e`, or SIZE_MAX. */
+static size_t bucket_of_entry(const ScrMap *m, size_t e) {
+  for (size_t slot = 0; slot < m->nbuckets; slot++) {
+    if (scr_map_audit_bucket(m, slot) == e) return slot;
+  }
+  return SIZE_MAX;
+}
+
+static void test_hashed_reinsertion_reuses_bucket(void) {
+  ScrMap *m = scr_map_new(SCR_MAP_KEY_F64, SCR_MAP_VAL_F64, NULL);
+  /* Fractional keys never enter the direct index, so the map hashes through
+   * its bucket table. The 40 keys leave the table room for the reinserted
+   * entry, so the append below does not grow it and rebuild its buckets. */
+  for (size_t i = 0; i < 40; i++) scr_map_set_f64_f64(m, (double)i + 0.5, (double)i);
+  check(m->nbuckets >= 2 * (m->nentries + 1) && m->ndense == 0,
+        "fractional keys hash through a bucket table");
+
+  const double key = 7.5;
+  size_t before = entry_of_f64(m, key);
+  size_t slot = before == SIZE_MAX ? SIZE_MAX : bucket_of_entry(m, before);
+  check(before != SIZE_MAX && slot != SIZE_MAX, "hashed key resolves to a bucket");
+
+  check(scr_map_delete_f64(m, key), "hashed key deletes");
+  uint32_t entries = m->nentries;
+  check(scr_map_audit_bucket(m, slot) == before, "a delete keeps its bucket as a tombstone");
+
+  scr_map_set_f64_f64(m, key, 99);
+  size_t after = entry_of_f64(m, key);
+  check(m->nentries == entries + 1, "reinsertion appends a new iteration entry");
+  check(after == (size_t)entries && after != before,
+        "the reinserted key owns the appended entry, not the tombstone's");
+  check(scr_map_audit_bucket(m, slot) == after, "reinsertion reuses the tombstone's bucket");
+  double out = -1;
+  check(scr_map_get_f64_f64(m, key, &out) && out == 99, "reinserted key reads back");
+  check(scr_map_iter_live(m, (double)entries) && scr_map_iter_count(m) == (double)(entries + 1) &&
+            scr_map_iter_key_f64(m, (double)entries) == key,
+        "iteration sees the reinserted key last");
+  scr_map_release(m);
+}
+
 int main(void) {
   test_key_bytes();
   test_string_bucket_collisions();
@@ -1305,6 +1451,8 @@ int main(void) {
   test_dense_exact_base();
   test_dense_wide_spread();
   test_dense_descending_rebases();
+  test_dense_outlier_alternation();
+  test_hashed_reinsertion_reuses_bucket();
   test_dense_window();
   test_identity_key_ownership();
   test_identity_scalar_values();

@@ -25,16 +25,26 @@ runs:
         if test "$RUNNER_OS" = Linux; then
           echo "zig=$(zig version)" >> "$GITHUB_OUTPUT"
         fi
+    # Both keys hash the same list (cache-inputs.json), and the runtime group
+    # starts from the helper's, so a pack is never restored with a helper that
+    # predates one of its inputs.
+    - name: Hash the build inputs
+      id: inputs
+      shell: bash
+      run: |
+        echo "helper=$(node scripts/cache-input-hash.mjs helper)" >> "$GITHUB_OUTPUT"
+        echo "runtime=$(node scripts/cache-input-hash.mjs runtime)" >> "$GITHUB_OUTPUT"
     - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       id: helper
       if: inputs.cache != 'false' && inputs.helper == 'true'
       with:
         path: packages/llvm-${{ inputs.target }}/bin
-        key: helper-v2-${{ inputs.target }}-${{ steps.host.outputs.image }}-${{ steps.host.outputs.zig }}-${{ hashFiles('.node-version', '.github/actions/native-packages/action.yml', '.github/actions/llvm-linux/action.yml', '.github/actions/macos-lld/action.yml', 'scripts/build-static-lld.mjs', 'native/llvm-codegen/**', 'packages/llvm-*/package.json', 'packages/llvm-*/scripts/**', 'packages/runtime/vendor/quickjs-ng/**', 'packages/runtime/src/scr_ieee754.*') }}
+        key: helper-v3-${{ inputs.target }}-${{ steps.host.outputs.image }}-${{ steps.host.outputs.zig }}-${{ steps.inputs.outputs.helper }}
     # The pack's key names every file its build reads: the runtime sources,
     # the pack build's scripts, matrices, forced include and committed
-    # profiles, and the LLVM helper's sources, because the helper compiles the
-    # speed units and applies the profile to them.
+    # profiles, and the helper's inputs, because the helper compiles the speed
+    # units and applies the profile to them. cache-inputs.json holds both
+    # lists; the runtime group includes the helper's.
     - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       id: runtime
       if: inputs.cache != 'false' && inputs.runtime == 'true'
@@ -42,7 +52,7 @@ runs:
         path: |
           packages/runtime-${{ inputs.target }}/artifacts
           packages/runtime-${{ inputs.target }}/runtime-pack.json
-        key: runtime-v1-${{ inputs.target }}-${{ steps.host.outputs.image }}-${{ steps.host.outputs.zig }}-${{ hashFiles('.node-version', '.github/actions/native-packages/action.yml', '.github/actions/llvm-linux/action.yml', 'packages/runtime/package.json', 'packages/runtime/LICENSE', 'packages/runtime/src/**', 'packages/runtime/vendor/**', 'packages/runtime-*/package.json', 'packages/runtime-*/scripts/**', 'packages/runtime-*/*.mjs', 'packages/runtime-*/*.h', 'packages/runtime-pack-common/profiles/**', 'native/llvm-codegen/**', 'packages/llvm-*/package.json', 'packages/llvm-*/scripts/**', 'packages/runtime/vendor/quickjs-ng/**', 'packages/runtime/src/scr_ieee754.*') }}
+        key: runtime-v2-${{ inputs.target }}-${{ steps.host.outputs.image }}-${{ steps.host.outputs.zig }}-${{ steps.inputs.outputs.runtime }}
     # ICU's release archives are the one build input the pack build downloads
     # (packages/runtime-pack-common/scripts/icu-inputs.mjs). They are cached
     # apart from the built pack and keyed by their pins alone, so a pack whose
@@ -67,6 +77,10 @@ runs:
       if: runner.os == 'macOS' && inputs.helper == 'true' && steps.helper.outputs.cache-hit != 'true'
       with:
         cache: ${{ inputs.cache }}
+    # The Windows LLVM package exports LLVMWindowsManifest with a libxml2
+    # dependency it does not ship, and lld's COFF driver links it.
+    - uses: ./.github/actions/libxml2
+      if: runner.os == 'Windows' && inputs.helper == 'true' && steps.helper.outputs.cache-hit != 'true'
     - name: Build LLVM helper
       if: inputs.helper == 'true' && steps.helper.outputs.cache-hit != 'true'
       shell: bash

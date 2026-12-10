@@ -888,7 +888,9 @@ async function build() {
     // needs. Zig builds them for the pack's own target and glibc floor, so
     // the stubs carry no symbol newer than the floor the pack promises.
     let sysroot;
-    if (config.platform === "linux") {
+    // Android packs share the linux platform entry but link the NDK's C
+    // library, not a sysroot this script builds.
+    if (config.platform === "linux" && config.target.name.startsWith("linux-")) {
       if (process.env.SCRIPTC_SYSROOT === "0") {
         process.stdout.write(`skipping the ${packageManifest.name} sysroot (SCRIPTC_SYSROOT=0)\n`);
       } else {

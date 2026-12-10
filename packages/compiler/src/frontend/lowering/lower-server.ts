@@ -3467,6 +3467,23 @@ function lowerNetServerMethodCall(
         `server.${name} with a listener that is not a function`,
       );
     }
+    /* An Http2Server's server-level 'timeout' listeners live in the h2
+     * server context, not in the net server's own list: the net/http off
+     * would leave them registered (and their captured session data alive)
+     * on a long-lived server. */
+    const serverType = ts.symbolNameOf(lowerer.typeOf(access.expression).getSymbol());
+    if (
+      (serverType === "Http2Server" || serverType === "Http2SecureServer") &&
+      event === "timeout"
+    ) {
+      return {
+        kind: "libCall",
+        fn: "http2.serverOffTimeout",
+        args: [receiver, listener],
+        type: VOID,
+        loc,
+      };
+    }
     return {
       kind: "libCall",
       fn: httpKind !== null ? "http.serverOff" : "net.serverOff",
@@ -5340,6 +5357,30 @@ function lowerH2SessionMethodCall(
       loc,
     };
   }
+  if ((name === "off" || name === "removeListener") && args.length === 2) {
+    /* The session's own 'timeout' list is removable; the other session
+     * registries have no off lowering, so they keep refusing rather than
+     * silently leaving the listener in place. */
+    const evT = lowerer.typeOf(args[0]!);
+    if (evT.isStringLiteralType() && evT.value === "timeout") {
+      requireStatementPosition(lowerer, call, `session.${name}(...)`);
+      const listener = lowerer.lowerExpr(args[1]!);
+      if (listener.type.kind !== "func") {
+        lowerer.unsupported(
+          "SC1090",
+          args[1]!,
+          `session.${name} with a listener that is not a function`,
+        );
+      }
+      return {
+        kind: "libCall",
+        fn: "http2.sessionOffTimeout",
+        args: [receiver(), listener],
+        type: VOID,
+        loc,
+      };
+    }
+  }
   if ((name === "on" || name === "once" || name === "addListener") && args.length === 2) {
     requireStatementPosition(lowerer, call, `session.${name}(...)`);
     const once = boolLit(name === "once", loc);
@@ -5970,6 +6011,29 @@ function lowerH2StreamMethodCall(
       type: VOID,
       loc,
     };
+  }
+  if ((name === "off" || name === "removeListener") && args.length === 2) {
+    /* The stream's own 'timeout' list is removable; its other registries
+     * keep refusing off rather than silently leaving the listener. */
+    const evT = lowerer.typeOf(args[0]!);
+    if (evT.isStringLiteralType() && evT.value === "timeout") {
+      requireStatementPosition(lowerer, call, `stream.${name}(...)`);
+      const listener = lowerer.lowerExpr(args[1]!);
+      if (listener.type.kind !== "func") {
+        lowerer.unsupported(
+          "SC1090",
+          args[1]!,
+          `stream.${name} with a listener that is not a function`,
+        );
+      }
+      return {
+        kind: "libCall",
+        fn: "http2.streamOffTimeout",
+        args: [receiver(), listener],
+        type: VOID,
+        loc,
+      };
+    }
   }
   if ((name === "on" || name === "once" || name === "addListener") && args.length === 2) {
     requireStatementPosition(lowerer, call, `stream.${name}(...)`);

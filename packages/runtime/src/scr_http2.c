@@ -67,6 +67,7 @@
 #include <time.h>
 #ifndef _WIN32
 #include <poll.h>
+#include <sys/select.h>
 #include <unistd.h>
 #if defined(__linux__)
 #include <sys/inotify.h>
@@ -4762,6 +4763,8 @@ static bool scr_h2_file_pump(ScrH2Stream *st) {
     int64_t window = st->send_window < s->send_window ? st->send_window : s->send_window;
     if (window <= 0) return false;
     if (st->file_eof_mode) {
+      bool direct_read = false;
+      (void)direct_read;
       /* A source with no length streams until it ends. A non-blocking read
        * that returns 0 before any byte arrived means no writer has produced
        * one yet (Node's open/read wait off the loop); the pump parks like a
@@ -4772,31 +4775,59 @@ static bool scr_h2_file_pump(ScrH2Stream *st) {
 #ifndef _WIN32
       /* Readiness before the read: a borrowed descriptor can be blocking
        * (respondWithFD's caller opened the FIFO), and a read with no data
-       * would park the event loop. Polling reports readiness without
-       * changing a shared descriptor's status flags; with no data the pump
-       * parks like a window-blocked body. */
-      struct pollfd ready_pfd;
-      ready_pfd.fd = st->file_fd;
-      ready_pfd.events = POLLIN;
-      ready_pfd.revents = 0;
-      if (poll(&ready_pfd, 1, 0) == 0) {
-        if (st->file_is_fifo && scr_h2_fifo_wait_start(st)) return false;
-        scr_h2_file_schedule_retry(st);
-        return false;
+       * would park the event loop. select reports readiness without changing
+       * a shared descriptor's status flags, and a FIFO is readable both with
+       * data and at EOF — when its writer left, even one that never wrote.
+       * poll has no EOF signal for a FIFO on macOS (no POLLHUP), so a zero
+       * read was never reached there and the source waited forever. A FIFO
+       * that is not readable yet has no data and no EOF: the pump parks.
+       * select cannot watch a descriptor at or above FD_SETSIZE: those are
+       * read directly below, with O_NONBLOCK ensured for the call, so the
+       * read itself reports data, a connected writer (EAGAIN), or EOF. */
+      direct_read = st->file_fd >= FD_SETSIZE;
+      if (!direct_read) {
+        fd_set readable;
+        FD_ZERO(&readable);
+        FD_SET(st->file_fd, &readable);
+        struct timeval no_wait = {0, 0};
+        if (select(st->file_fd + 1, &readable, NULL, NULL, &no_wait) <= 0) {
+          if (st->file_is_fifo && scr_h2_fifo_wait_start(st)) return false;
+          scr_h2_file_schedule_retry(st);
+          return false;
+        }
       }
 #endif
       char *buf = malloc(chunk);
       if (!buf) scr_h2_oom();
 #ifndef _WIN32
-      ssize_t got = read(st->file_fd, buf, chunk);
+      ssize_t got;
+      int saved_flags = -1;
+      if (direct_read) {
+        /* A borrowed descriptor can be blocking; a read that would wait for
+         * a writer must not park the loop, so make this call non-blocking
+         * and put the status flags back afterwards. */
+        saved_flags = fcntl(st->file_fd, F_GETFL);
+        if (saved_flags >= 0 && (saved_flags & O_NONBLOCK) == 0)
+          (void)fcntl(st->file_fd, F_SETFL, saved_flags | O_NONBLOCK);
+      }
+      got = read(st->file_fd, buf, chunk);
+      int read_err = errno;
+      if (direct_read && saved_flags >= 0 && (saved_flags & O_NONBLOCK) == 0)
+        (void)fcntl(st->file_fd, F_SETFL, saved_flags);
 #else
       int got = _read(st->file_fd, buf, (unsigned)chunk);
+      int read_err = errno;
 #endif
       if (got < 0) {
-        int err = errno;
+        int err = read_err;
         free(buf);
 #ifndef _WIN32
         if (err == EAGAIN || err == EWOULDBLOCK || err == EINTR) {
+          /* EAGAIN on a FIFO means a writer holds it open with no data yet;
+           * remember that so its later EOF is not mistaken for "no writer
+           * yet" on the direct path. */
+          if (st->file_is_fifo && err != EINTR) st->file_saw_writer = true;
+          if (st->file_is_fifo && scr_h2_fifo_wait_start(st)) return false;
           scr_h2_file_schedule_retry(st);
           return false;
         }
@@ -4807,34 +4838,14 @@ static bool scr_h2_file_pump(ScrH2Stream *st) {
       }
       if (got == 0) {
         free(buf);
-        /* With no writer a FIFO reads as ended, and one whose writer closed
-         * without writing reads the same; Node's blocking open/read only
-         * reaches the second. poll tells them apart: a connected writer
-         * clears POLLHUP, and a closed one sets it again. Any other
-         * lengthless source (/dev/null, a device) ends at its first zero
-         * read, as Node's stream does. */
-        bool ends = true;
-        if (st->file_is_fifo) {
-#ifndef _WIN32
-          struct pollfd pfd;
-          pfd.fd = st->file_fd;
-          pfd.events = POLLIN;
-          pfd.revents = 0;
-          int pr = poll(&pfd, 1, 0);
-          if (pr > 0 && (pfd.revents & POLLHUP) == 0) {
-            st->file_saw_writer = true; /* a writer is connected */
-            ends = false;
-          } else {
-            /* A writer that already came and went leaves POLLHUP behind like
-             * a FIFO no writer ever opened; the bytes it delivered are what
-             * tell the two apart. */
-            ends = st->file_saw_writer || st->file_got_data;
-          }
-#endif
-        }
-        if (!ends) {
-          /* Wait for the writer off the loop: one bounded poll per job, and
-           * the loop retry stays as the fallback when a job cannot start. */
+        /* select said the source was readable — or the direct path read it
+         * — and the read returned nothing: EOF. A FIFO reports it once its
+         * writer left, whether it wrote or not (a writer still open with no
+         * data is EAGAIN); any other lengthless source (/dev/null, a device)
+         * ends at its first zero read, as Node's stream does. On the direct
+         * path a FIFO that has never had a writer also reads zero: that is
+         * "no writer yet", so park until one is seen. */
+        if (st->file_is_fifo && direct_read && !st->file_got_data && !st->file_saw_writer) {
           if (scr_h2_fifo_wait_start(st)) return false;
           scr_h2_file_schedule_retry(st);
           return false;
@@ -5231,7 +5242,6 @@ static void scr_h2_file_call_fire(ScrClosure *cb) {
       }
     }
 #endif
-    st->file_saw_writer = false;
     st->file_off = start;
     /* A non-regular source with an explicit length keeps it as its budget;
      * without one it streams until EOF. */
@@ -5271,6 +5281,11 @@ void scr_http2_stream_respond_with_file(ScrH2Stream *st, ScrStr *path /*borrowed
   if (st->destroyed || st->respond_sent) {
     return;
   }
+  /* A fresh source starts with no early-writer fact; the watch records one
+   * from here until the response body is set up, and that fact must survive
+   * the setup (a writer that connects and leaves without writing means EOF,
+   * not "a writer is still to come"). */
+  st->file_saw_writer = false;
   /* Node validates the path synchronously, before any fs work. */
   if (memchr(path->data, '\0', path->len) != NULL) {
     scr_h2_path_nul_error(path);
@@ -5298,6 +5313,8 @@ void scr_http2_stream_respond_with_fd(ScrH2Stream *st, double fd, ScrArr *pairs 
   if (st->destroyed || st->respond_sent) {
     return;
   }
+  /* See respond_with_file: the setup must not wipe an early-writer fact. */
+  st->file_saw_writer = false;
   ScrH2FileCall *c = calloc(1, sizeof *c);
   if (!c) scr_h2_oom();
   c->rc = 1;
@@ -5504,6 +5521,14 @@ void scr_http2_stream_on_timeout(ScrH2Stream *st, ScrClosure *cb /*moves*/, bool
     return;
   }
   scr_net_ls_add(&st->timeout_ls, cb, NULL, once);
+}
+
+/* stream.off/removeListener("timeout", cb): the LAST registration of that
+ * function leaves the stream's own timeout list (Node's removeListener
+ * order). A destroyed stream already dropped the list, so the removal is a
+ * no-op there. */
+void scr_http2_stream_off_timeout(ScrH2Stream *st, ScrClosure *cb /*borrowed*/) {
+  if (st != NULL) scr_net_ls_remove_last(&st->timeout_ls, cb);
 }
 
 void scr_http2_stream_set_timeout(ScrH2Stream *st, double msecs) {
@@ -7768,6 +7793,12 @@ void scr_http2_session_on_timeout(ScrH2Session *s, ScrClosure *cb /*moves*/, boo
   scr_net_ls_add(&s->timeout_ls, cb, NULL, once);
 }
 
+/* session.off/removeListener("timeout", cb): the session's own timeout list
+ * drops the function's last registration. */
+void scr_http2_session_off_timeout(ScrH2Session *s, ScrClosure *cb /*borrowed*/) {
+  if (s != NULL) scr_net_ls_remove_last(&s->timeout_ls, cb);
+}
+
 /* getTimerDuration(msecs, 'msecs'): Node checks the duration before it
  * touches the timer, so a negative or non-finite value throws
  * ERR_OUT_OF_RANGE and leaves the armed timer and its listeners alone. */
@@ -7801,6 +7832,15 @@ void scr_http2_server_on_timeout(ScrNetServer *srv, ScrClosure *cb /*moves*/, Sc
     return;
   }
   scr_net_ls_add(&ctx->timeout_ls, cb, (void *)fn, once);
+}
+
+/* server.off/removeListener("timeout", cb): the server-level timeout
+ * listeners live in the h2 server context (Node's Http2Server), not in the
+ * net server's own 'timeout' list, so remove from there. */
+void scr_http2_server_off_timeout(ScrNetServer *srv, ScrClosure *cb /*borrowed*/) {
+  ScrH2SrvCtx *ctx = srv != NULL ? (ScrH2SrvCtx *)scr_net_server_get_http_ctx(srv) : NULL;
+  if (ctx == NULL || ctx->proto != SCR_NET_PROTO_H2) return;
+  scr_net_ls_remove_last(&ctx->timeout_ls, cb);
 }
 
 void scr_http2_server_set_timeout_cb(ScrNetServer *srv, double ms, ScrClosure *cb /*moves*/,

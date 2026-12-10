@@ -286,6 +286,9 @@ struct ScrHttpReq {
    * until the response finishes and the unread request is dumped. */
   bool gated;     /* holds until flowing */
   bool flowing;   /* a consumer or the dump started the flow */
+  bool consumer;  /* the program attached a reader: resume(), a data listener
+                   * or a pipe, even when the flow does not start (a server
+                   * compat request's resume has no status to gate on) */
   bool received;  /* the whole body arrived (req.complete) */
   bool body_seen; /* body bytes arrived */
   bool destroyed; /* req.destroy()/the teardown ran — req.destroyed */
@@ -912,6 +915,7 @@ void scr_http_req_on_data(ScrHttpReq *r, ScrClosure *cb /*moves*/, ScrNetDataFn 
     scr_closure_release(cb);
     return;
   }
+  r->consumer = true;
   scr_net_ls_add(&r->data_ls, cb, (void *)fn, once);
   scr_http_req_consume(r);
 }
@@ -997,6 +1001,7 @@ static void scr_http_req_consume(ScrHttpReq *r) {
  * its own 'data' listener, so a destination piped after an unpipe still
  * receives the whole body. */
 static void scr_http_req_pipe_flow(ScrHttpReq *r) {
+  r->consumer = true;
   if (r->flowing && !r->paused) return;
   scr_http_req_flow(r);
 }
@@ -1043,6 +1048,7 @@ void scr_http_req_unpipe_sock(ScrHttpReq *r, ScrNetSocket *dst /*borrowed*/) {
 
 /* resume(): releases what pause() or the initial paused state held. */
 void scr_http_req_resume(ScrHttpReq *r) {
+  r->consumer = true;
   if (!scr_http_req_holding(r)) {
     /* Node's resume() starts the flow even before a body chunk arrives (a
      * client response whose callback resumes immediately): later chunks are
@@ -1267,19 +1273,26 @@ ScrStream *scr_http_req_body_stream(ScrHttpReq *r) {
     } else {
       scr_http_body_bridge_fail(b, r);
     }
-  } else if (r->pend_len > 0 || r->end_pending) {
-    /* The body bytes are held for a consumer, and the response may already
-     * have closed: hand the held body to the iterator, as Node yields the
-     * buffered chunks, instead of ending it empty. */
-    scr_http_req_flow(r);
-  } else if (r->h2_stream != NULL && r->local_destroy && !r->ended) {
-    /* The program destroyed the request before its body ended: Node's
-     * reader rejects with the stream's premature close, never a clean end. */
+  } else if (r->h2_stream != NULL && r->local_destroy &&
+             (!r->ended || r->pend_len > 0 || (r->body_seen && !r->consumer))) {
+    /* The program destroyed the request before its body reached a consumer.
+     * A delayed iterator must reject with the stream's premature close: the
+     * buffered-body arm below would otherwise hand back held bytes (or a
+     * deferred clean 'end') that Node's destroy discarded. Checked before
+     * that arm, so a held body cannot win over the local-destroy error. A
+     * body that had a consumer (resume(), a data listener or a pipe) and
+     * ended is the stream Node leaves alone: destroy() after 'end' does not
+     * make a later iteration reject. */
     free(r->pend);
     r->pend = NULL;
     r->pend_len = r->pend_cap = 0;
     r->end_pending = false;
     scr_http_body_bridge_fail(b, r);
+  } else if (r->pend_len > 0 || r->end_pending) {
+    /* The body bytes are held for a consumer, and the response may already
+     * have closed: hand the held body to the iterator, as Node yields the
+     * buffered chunks, instead of ending it empty. */
+    scr_http_req_flow(r);
   } else if (r->ended || r->destroyed || r->close_emitted) {
     scr_stream_push_null(s);
   } else {

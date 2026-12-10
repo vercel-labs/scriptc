@@ -752,8 +752,7 @@ export function collectClassMethodMutations(
         // checker for the class's own declared type and take its first base
         // type. That names the superclass declaration in its own file
         // regardless of how the heritage expression was written.
-        const ownName = cls.name;
-        const ownSymbol = ownName ? lowerer.checker.getSymbolAtLocation(ownName) : undefined;
+        const ownSymbol = classSymbol(cls);
         if (ownSymbol !== undefined) {
           const declared = lowerer.checker.getDeclaredTypeOfSymbol(ownSymbol);
           const target = declared.isTypeReference() ? (declared.getTarget() ?? declared) : declared;
@@ -774,6 +773,14 @@ export function collectClassMethodMutations(
     baseCache.set(cls, resolved);
     return resolved;
   };
+  /** The class's own symbol. A class expression need not have a name
+   * (`const C = class { ... }`, `module.exports = class { ... }`), so the
+   * declaration node itself — then its constructor type — answers the symbol
+   * a name would otherwise provide. */
+  const classSymbol = (cls: ClassNode): ts.Symbol | undefined =>
+    (cls.name ? lowerer.checker.getSymbolAtLocation(cls.name) : undefined) ??
+    lowerer.checker.getSymbolAtLocation(cls) ??
+    lowerer.checker.getTypeAtLocation(cls).getSymbol();
   /** The method-like names the class declares itself. */
   const declaredMethodNames = (cls: ClassNode): string[] => {
     const names: string[] = [];
@@ -819,7 +826,7 @@ export function collectClassMethodMutations(
     if (cached !== undefined) return cached;
     let owners: ts.Type[] | null = [];
     for (const cls of typedClasses) {
-      const symbol = cls.name ? lowerer.checker.getSymbolAtLocation(cls.name) : undefined;
+      const symbol = classSymbol(cls);
       if (!symbol) {
         const declares = cls.members.nodes.some(
           (member) =>
@@ -849,7 +856,7 @@ export function collectClassMethodMutations(
       const holders = untypedMethodAncestry.holdersOf(name);
       for (const cls of untypedClasses) {
         if (!holders.has(cls)) continue;
-        const symbol = cls.name ? lowerer.checker.getSymbolAtLocation(cls.name) : undefined;
+        const symbol = classSymbol(cls);
         if (!symbol || (cls.typeParameters !== undefined && cls.typeParameters.nodes.length > 0)) {
           owners = null;
           break;
@@ -876,8 +883,7 @@ export function collectClassMethodMutations(
         member = member.parent;
       }
       const cls = member.parent;
-      if (!cls || !(ts.isClassDeclaration(cls) || ts.isClassExpression(cls)) || !cls.name)
-        return null;
+      if (!cls || !(ts.isClassDeclaration(cls) || ts.isClassExpression(cls))) return null;
       if (ts.isConstructorDeclaration(member)) {
         // The constructor's `this` is the instance.
       } else if (
@@ -891,7 +897,7 @@ export function collectClassMethodMutations(
         )
           return null;
       } else return null;
-      const symbol = lowerer.checker.getSymbolAtLocation(cls.name);
+      const symbol = classSymbol(cls);
       return symbol ? lowerer.checker.getDeclaredTypeOfSymbol(symbol) : null;
     }
     const type = lowerer.typeOf(receiver);
@@ -909,7 +915,7 @@ export function collectClassMethodMutations(
       break;
     }
     for (const cls of allClasses) {
-      const symbol = cls.name ? lowerer.checker.getSymbolAtLocation(cls.name) : undefined;
+      const symbol = classSymbol(cls);
       if (!symbol) {
         lowerer.reprototypedClasses.decls.add(cls);
         continue;
@@ -1029,7 +1035,7 @@ export function collectClassMethodMutations(
     const instanceTypes = new Map<ts.Node, ts.Type | null>();
     const instanceTypeOf = (cls: ts.ClassDeclaration | ts.ClassExpression): ts.Type | null => {
       if (instanceTypes.has(cls)) return instanceTypes.get(cls) ?? null;
-      const symbol = cls.name ? lowerer.checker.getSymbolAtLocation(cls.name) : undefined;
+      const symbol = classSymbol(cls);
       const type = symbol ? lowerer.checker.getDeclaredTypeOfSymbol(symbol) : null;
       instanceTypes.set(cls, type);
       return type;
@@ -1069,12 +1075,20 @@ export function collectClassMethodMutations(
       for (const candidate of allClasses) {
         const instance = instanceTypeOf(candidate);
         if (instance === null || !lowerer.checker.isTypeAssignableTo(instance, type)) continue;
+        // Unchecked JavaScript may declare cyclic heritage in code that never
+        // runs (`class A extends B {} class B extends A {}`). Stop at a class
+        // already on this walk: every class visited, each member of a cycle
+        // included, is reachable from the receiver, so its unchecked methods
+        // join the census (fail closed) and the walk still terminates.
+        const visited = new Set<ts.ClassDeclaration | ts.ClassExpression>();
         for (
           let ancestor: ts.ClassDeclaration | ts.ClassExpression | undefined = candidate;
-          ancestor !== undefined;
+          ancestor !== undefined && !visited.has(ancestor);
           ancestor = classOfBase(ancestor)
-        )
+        ) {
+          visited.add(ancestor);
           if (uncheckedSet.has(ancestor)) addUncheckedMethods(ancestor);
+        }
       }
     }
     for (const method of methods) {

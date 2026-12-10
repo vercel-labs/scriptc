@@ -6179,11 +6179,68 @@ ScrDyn *scr_dyn_own_descriptor(const ScrDyn *value, const ScrStr *key) {
   return out;
 }
 
-static ScrDyn *scr_dyn_proxy_own_descriptor_held(const ScrDyn *value, const ScrStr *key) {
+/* V8's ToDetailString for a property-descriptor error's value: null,
+ * undefined, numbers, strings, booleans, arrays, symbols and objects with a
+ * class name (the value the message appends after ": " or ", "). */
+static void scr_dyn_descriptor_error_detail(ScrJsonBuf *b, const ScrDyn *value) {
+  if (value == NULL) { scr_jb_puts(b, "undefined"); return; }
+  switch (value->kind) {
+  case SCR_DYN_NULL: scr_jb_puts(b, "null"); break;
+  case SCR_DYN_UNDEF: scr_jb_puts(b, "undefined"); break;
+  case SCR_DYN_BOOL: scr_jb_puts(b, value->v.b ? "true" : "false"); break;
+  case SCR_DYN_NUM: {
+    char text[40];
+    size_t n = scr_f64_to_str(value->v.num, text);
+    scr_jb_write(b, text, n);
+    break;
+  }
+  case SCR_DYN_STR: scr_jb_write(b, value->v.str->data, value->v.str->len); break;
+  case SCR_DYN_ARR: scr_jb_puts(b, "[object Array]"); break;
+  case SCR_DYN_SYMBOL: {
+    ScrStr *rendered = value->v.symbol.render(value->v.symbol.value);
+    scr_jb_puts(b, "Symbol(");
+    scr_jb_write(b, rendered->data, rendered->len);
+    scr_jb_puts(b, ")");
+    scr_str_release(rendered);
+    break;
+  }
+  case SCR_DYN_OBJ:
+  case SCR_DYN_TYPED_REF: {
+    const char *name = scr_dyn_class_name(value);
+    if (name != NULL) {
+      scr_jb_puts(b, "#<");
+      scr_jb_puts(b, name);
+      scr_jb_puts(b, ">");
+    } else {
+      scr_jb_puts(b, "#<Object>");
+    }
+    break;
+  }
+  default: scr_jb_puts(b, "#<Object>"); break;
+  }
+}
+
+/* The [[GetOwnProperty]] answer for a property-key node (a string or a
+ * symbol): the handler's getOwnPropertyDescriptor trap answers when it has
+ * one, the target answers when there is none, and a trap's answer is
+ * normalized and checked against the target's invariants. A descriptor
+ * field is read with a property Get, so a getter-backed field of a typed
+ * descriptor runs, as Node's ToPropertyDescriptor reads it. */
+static ScrDynEntry *scr_dyn_symbol_entry(const ScrDyn *receiver, const ScrDyn *key, bool own);
+
+static ScrDyn *scr_dyn_proxy_own_descriptor_key_held(const ScrDyn *value, ScrDyn *key) {
+  const bool symbol = key->kind == SCR_DYN_SYMBOL;
   ScrDyn *trap = scr_dyn_proxy_trap(value, "getOwnPropertyDescriptor");
   if (scr_exc_pending()) return NULL;
-  if (!trap) return scr_dyn_own_descriptor(value->v.proxy.target, key);
-  ScrDyn *property = scr_dyn_new_str((ScrStr *)key);
+  if (!trap) {
+    if (!symbol) return scr_dyn_own_descriptor(value->v.proxy.target, key->v.str);
+    /* A symbol key: a nested Proxy target answers through its own trap; any
+     * other target answers from its own symbol properties. */
+    if (value->v.proxy.target->kind == SCR_DYN_PROXY)
+      return scr_dyn_proxy_own_descriptor_key_held(value->v.proxy.target, key);
+    return scr_dyn_get_own_property_descriptor((ScrDyn *)value->v.proxy.target, key);
+  }
+  ScrDyn *property = symbol ? scr_dyn_retain(key) : scr_dyn_new_str(key->v.str);
   ScrDyn *args[] = { value->v.proxy.target, property };
   ScrDyn *desc = scr_dyn_proxy_call(value, trap, args, 2);
   scr_dyn_release(property);
@@ -6200,8 +6257,9 @@ static ScrDyn *scr_dyn_proxy_own_descriptor_held(const ScrDyn *value, const ScrS
     }
     desc = view;
   }
-  ScrDynEntry *entry = scr_dyn_entry(value->v.proxy.target, key);
   if (desc->kind == SCR_DYN_UNDEF) {
+    ScrDynEntry *entry = symbol ? scr_dyn_symbol_entry(value->v.proxy.target, key, true)
+                                : scr_dyn_entry(value->v.proxy.target, key->v.str);
     if (entry && !entry->configurable) { scr_dyn_release(desc); scr_dyn_proxy_invariant(); return NULL; }
     return desc;
   }
@@ -6214,20 +6272,73 @@ static ScrDyn *scr_dyn_proxy_own_descriptor_held(const ScrDyn *value, const ScrS
     scr_dyn_release(desc);
     return NULL;
   }
-  ScrDyn *getter = scr_dyn_obj_get(desc, "get", 3);
-  ScrDyn *setter = scr_dyn_obj_get(desc, "set", 3);
-  ScrDyn *data = scr_dyn_obj_get(desc, "value", 5);
-  ScrDyn *writable = scr_dyn_obj_get(desc, "writable", 8);
-  ScrDyn *enumerable = scr_dyn_obj_get(desc, "enumerable", 10);
-  ScrDyn *configurable = scr_dyn_obj_get(desc, "configurable", 12);
+  /* ToPropertyDescriptor: each field is tested with HasProperty (which
+   * walks the prototype chain) and read with a Get only when present, in
+   * the specification's order — enumerable, configurable, value, writable,
+   * get, set. A getter that throws stops the walk, so later fields never
+   * run. Presence, not the value, decides accessor/data: an explicitly
+   * undefined `get` is present (and fails the callable check below), and an
+   * explicitly undefined `value` is a data field. */
+  static const char *const field_names[6] = {"enumerable", "configurable", "value",
+                                             "writable", "get", "set"};
+  static const size_t field_lens[6] = {10, 12, 5, 8, 3, 3};
+  ScrDyn *fields[6] = {NULL, NULL, NULL, NULL, NULL, NULL};
+  bool present[6] = {false, false, false, false, false, false};
+  for (size_t i = 0; i < 6; i++) {
+    ScrStr *name = scr_str_new(field_names[i], field_lens[i]);
+    if (name == NULL) {
+      for (size_t j = 0; j < 6; j++) scr_dyn_release(fields[j]);
+      scr_dyn_release(desc);
+      return NULL;
+    }
+    bool has = scr_dyn_in(desc, name);
+    scr_str_release(name);
+    if (has && !scr_exc_pending()) {
+      fields[i] = scr_dyn_obj_read_receiver(desc, field_names[i], field_lens[i], desc);
+      if (fields[i] == NULL) has = false; /* the getter threw */
+    }
+    if (scr_exc_pending()) {
+      for (size_t j = 0; j < 6; j++) scr_dyn_release(fields[j]);
+      scr_dyn_release(desc);
+      return NULL;
+    }
+    present[i] = has;
+  }
+  ScrDyn *enumerable = present[0] ? fields[0] : NULL;
+  ScrDyn *configurable = present[1] ? fields[1] : NULL;
+  ScrDyn *data = present[2] ? fields[2] : NULL;
+  ScrDyn *writable = present[3] ? fields[3] : NULL;
+  ScrDyn *getter = present[4] ? fields[4] : NULL;
+  ScrDyn *setter = present[5] ? fields[5] : NULL;
+  /* The target's own descriptor is read only now: the property Gets above
+   * may run a getter that adds or deletes properties on the target, which
+   * can reallocate the dictionary an earlier entry pointer pointed into. */
+  ScrDynEntry *entry = symbol ? scr_dyn_symbol_entry(value->v.proxy.target, key, true)
+                              : scr_dyn_entry(value->v.proxy.target, key->v.str);
   const char *error = NULL;
-  if (getter && getter->kind != SCR_DYN_FUNC && getter->kind != SCR_DYN_UNDEF) error = "Getter must be a function";
-  else if (setter && setter->kind != SCR_DYN_FUNC && setter->kind != SCR_DYN_UNDEF) error = "Setter must be a function";
-  else if ((getter || setter) && (data || writable)) error = "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute";
-  bool c = configurable && scr_dyn_truthy(configurable);
-  bool e = enumerable && scr_dyn_truthy(enumerable);
-  bool w = writable && scr_dyn_truthy(writable);
-  bool accessor = getter || setter;
+  const ScrDyn *error_value = NULL;
+  const char *error_sep = NULL;
+  bool accessor = present[4] || present[5];
+  /* Node's order: a present getter/setter that is neither a function nor
+   * undefined fails first (an explicitly undefined accessor is allowed);
+   * only then is a mix of accessor and data fields invalid. Both checks use
+   * presence, so an explicit undefined field still counts as that field. */
+  if (present[4] && getter->kind != SCR_DYN_FUNC && getter->kind != SCR_DYN_UNDEF) {
+    error = "Getter must be a function";
+    error_value = getter;
+    error_sep = ": ";
+  } else if (present[5] && setter->kind != SCR_DYN_FUNC && setter->kind != SCR_DYN_UNDEF) {
+    error = "Setter must be a function";
+    error_value = setter;
+    error_sep = ": ";
+  } else if (accessor && (present[2] || present[3])) {
+    error = "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute";
+    error_value = desc;
+    error_sep = ", ";
+  }
+  bool c = present[1] && scr_dyn_truthy(configurable);
+  bool e = present[0] && scr_dyn_truthy(enumerable);
+  bool w = present[3] && scr_dyn_truthy(writable);
   if (!error && ((!c && (!entry || entry->configurable)) ||
       (entry && !entry->configurable &&
        (c || e != entry->enumerable || accessor != entry->accessor ||
@@ -6238,12 +6349,26 @@ static ScrDyn *scr_dyn_proxy_own_descriptor_held(const ScrDyn *value, const ScrS
                                           setter ? setter : scr_dyn_undefined()))
           : (w != entry->writable ||
              (!w && !scr_dyn_property_same_value(entry->value, data ? data : scr_dyn_undefined())))))))) {
+    for (size_t i = 0; i < sizeof fields / sizeof fields[0]; i++) scr_dyn_release(fields[i]);
     scr_dyn_release(desc);
     scr_dyn_proxy_invariant();
     return NULL;
   }
   if (error) {
-    scr_throw_error_msg(SCR_ERR_TYPE, error, strlen(error));
+    /* Render the message before releasing the fields: error_value aliases a
+     * getter/setter value (or the descriptor itself), and the detail
+     * renderer reads it. An accessor that computed the value leaves nothing
+     * else owning it, so releasing the fields first would free it under the
+     * renderer. */
+    ScrJsonBuf message;
+    scr_jb_init(&message);
+    scr_jb_puts(&message, error);
+    scr_jb_puts(&message, error_sep);
+    scr_dyn_descriptor_error_detail(&message, error_value);
+    ScrStr *text = scr_jb_finish(&message);
+    for (size_t i = 0; i < sizeof fields / sizeof fields[0]; i++) scr_dyn_release(fields[i]);
+    scr_throw_error_msg(SCR_ERR_TYPE, text->data, text->len);
+    scr_str_release(text);
     scr_dyn_release(desc);
     return NULL;
   }
@@ -6257,7 +6382,26 @@ static ScrDyn *scr_dyn_proxy_own_descriptor_held(const ScrDyn *value, const ScrS
   }
   scr_dyn_obj_set(out, "enumerable", 10, scr_dyn_new_bool(enumerable && scr_dyn_truthy(enumerable)));
   scr_dyn_obj_set(out, "configurable", 12, scr_dyn_new_bool(c));
+  for (size_t i = 0; i < sizeof fields / sizeof fields[0]; i++) scr_dyn_release(fields[i]);
   scr_dyn_release(desc);
+  return out;
+}
+
+/* The string form the ordinary lookup and Object.getOwnPropertyDescriptor
+ * use. */
+static ScrDyn *scr_dyn_proxy_own_descriptor_held(const ScrDyn *value, const ScrStr *key) {
+  ScrDyn *node = scr_dyn_new_str((ScrStr *)key);
+  ScrDyn *out = scr_dyn_proxy_own_descriptor_key_held(value, node);
+  scr_dyn_release(node);
+  return out;
+}
+
+/* Symbol-keyed [[GetOwnProperty]] on a Proxy, holding the Proxy across its
+ * trap (see scr_dyn_proxy_get_receiver). */
+static ScrDyn *scr_dyn_proxy_symbol_own_descriptor(const ScrDyn *value, ScrDyn *key) {
+  ScrDyn *held = scr_dyn_retain((ScrDyn *)value);
+  ScrDyn *out = scr_dyn_proxy_own_descriptor_key_held(held, key);
+  scr_dyn_release(held);
   return out;
 }
 
@@ -24111,6 +24255,22 @@ bool scr_dyn_reflect_define(ScrDyn *receiver, ScrDyn *raw_key, ScrDyn *value) {
   return ok && !scr_exc_pending();
 }
 
+/* OrdinarySetWithOwnDescriptor's Receiver.[[GetOwnProperty]](P) for a
+ * symbol key: a Proxy answers through its getOwnPropertyDescriptor trap (a
+ * trap may throw, and the throw propagates), a typed reference through its
+ * materialized view, and any other object through the ordinary own
+ * descriptor. */
+static ScrDyn *scr_dyn_receiver_symbol_descriptor(ScrDyn *receiver, ScrDyn *key) {
+  if (receiver->kind == SCR_DYN_TYPED_REF) {
+    ScrDyn *view = scr_dyn_typed_ref_materialize(receiver);
+    ScrDyn *out = scr_exc_pending() ? NULL : scr_dyn_receiver_symbol_descriptor(view, key);
+    scr_dyn_release(view);
+    return out;
+  }
+  if (receiver->kind == SCR_DYN_PROXY) return scr_dyn_proxy_symbol_own_descriptor(receiver, key);
+  return scr_dyn_get_own_property_descriptor(receiver, key);
+}
+
 static bool scr_dyn_reflect_set_impl(ScrDyn *target, ScrDyn *raw_key, ScrDyn *value,
                                      ScrDyn *receiver, bool *receiver_refused) {
   if (!scr_dyn_to_primitive_result_is_object(target)) {
@@ -24169,8 +24329,11 @@ static bool scr_dyn_reflect_set_impl(ScrDyn *target, ScrDyn *raw_key, ScrDyn *va
        * throw; the throw propagates. */
       bool allowed = true;
       bool refused_here = false;
-      if (key->kind == SCR_DYN_STR && scr_dyn_to_primitive_result_is_object(receiver)) {
-        ScrDyn *existing = scr_dyn_own_descriptor(receiver, key->v.str);
+      if ((key->kind == SCR_DYN_STR || key->kind == SCR_DYN_SYMBOL) &&
+          scr_dyn_to_primitive_result_is_object(receiver)) {
+        ScrDyn *existing = key->kind == SCR_DYN_STR
+          ? scr_dyn_own_descriptor(receiver, key->v.str)
+          : scr_dyn_receiver_symbol_descriptor(receiver, key);
         if (existing == NULL) allowed = false;
         else {
           if (existing->kind == SCR_DYN_OBJ) {

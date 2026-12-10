@@ -70,13 +70,17 @@ find_package(LLVM 22.1.8 EXACT REQUIRED CONFIG)
 # headers from the same LLVM build. The release distribution is built with
 # LLVM_ENABLE_PROJECTS=lld; a Homebrew llvm@22 plus lld@22 keg exports them
 # from a sibling prefix, which LLD_DIR names.
-find_package(LLD CONFIG QUIET)
-if(NOT TARGET lldCommon AND LLD_DIR)
+# The lld used must come from the same LLVM install as LLVM_DIR: a driver
+# compiler on PATH can pull a different prefix into CMake's search path.
+if(LLD_DIR)
   find_package(LLD CONFIG QUIET PATHS "${LLD_DIR}" NO_DEFAULT_PATH)
 endif()
 if(NOT TARGET lldCommon AND LLVM_DIR)
   get_filename_component(SCRIPTC_LLVM_PREFIX "${LLVM_DIR}/../../.." ABSOLUTE)
-  find_package(LLD CONFIG QUIET HINTS "${SCRIPTC_LLVM_PREFIX}/lib/cmake/lld")
+  find_package(LLD CONFIG QUIET PATHS "${SCRIPTC_LLVM_PREFIX}/lib/cmake/lld" NO_DEFAULT_PATH)
+endif()
+if(NOT TARGET lldCommon)
+  find_package(LLD CONFIG QUIET)
 endif()
 if(APPLE AND TARGET lldCommon)
   # A Homebrew lld bottle links lld as dylibs; the packaged helper must not

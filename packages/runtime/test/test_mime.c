@@ -2,7 +2,12 @@
  * WHATWG MIME Sniffing 4.4 step 11.10 skips everything between the closing
  * quote and the next ';', so trailing characters there must not become a
  * parameter. Run by mime.test.ts under ASan + the RC audit, so a clean exit
- * also proves the parsed handle tree is freed. */
+ * also proves the parsed handle tree is freed.
+ *
+ * Asserted here rather than in tests/corpus: the differential lane compares a
+ * compiled program against the pinned Node, whose MIMEParams still parses that
+ * trailing text as another parameter, so a corpus program would disagree with
+ * its own oracle. The expected strings below are the spec result. */
 #include "scr_runtime.h"
 
 #include <stdbool.h>

@@ -502,12 +502,16 @@ static void test_delete_reinsert_refresh_stays_linear(void) {
    * ~1:4:16. */
   check(s20 <= 3.5 * (double)s10 + 1000.0, "20k delete/reinsert refreshes use linear probe work");
   check(s40 <= 6.5 * (double)s10 + 1000.0, "40k delete/reinsert refreshes use linear probe work");
+#ifdef SCR_MAP_WORK_AUDIT_VERBOSE
   fprintf(stderr, "refresh probe steps 10k/20k/40k: %lu / %lu / %lu (ms %.3f / %.3f / %.3f)\n",
           s10, s20, s40, m10, m20, m40);
+#endif
 #else
   check(m20 <= 3.5 * m10 + 10.0, "20k delete/reinsert refreshes scale linearly");
   check(m40 <= 6.5 * m10 + 20.0, "40k delete/reinsert refreshes scale linearly");
+#ifdef SCR_MAP_WORK_AUDIT_VERBOSE
   fprintf(stderr, "refresh ms 10k/20k/40k: %.3f / %.3f / %.3f\n", m10, m20, m40);
+#endif
 #endif
 }
 

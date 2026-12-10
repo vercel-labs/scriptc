@@ -14,6 +14,11 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <time.h>
+
+#ifdef SCR_MAP_WORK_AUDIT
+extern unsigned long scr_map_audit_probe_steps; /* provided by scr_map.c */
+#endif
 #include <stdlib.h>
 #include <string.h>
 
@@ -432,6 +437,78 @@ static void test_churn_stays_bounded(void) {
    * set, not to the 100k total insertions */
   check(m->nentries <= 64, "tombstones compacted under churn");
   scr_map_release(m);
+}
+
+static double monotonic_ms(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
+
+/* A Map-backed LRU refresh deletes and reinserts the same key. A delete leaves
+ * the key's bucket dead but keeps it so the chain stays searchable; if the
+ * reinsert does not reuse that dead bucket, every cycle appends another dead
+ * bucket for the same hash and the next probe walks a chain that grows with
+ * the refresh count, so 10k/20k/40k refreshes cost about 1:4:16. Bucket reuse
+ * keeps the chain at one slot and the cost linear, 1:2:4. The ratios are the
+ * test: absolute times differ per host and per sanitizer. */
+static void refresh_time(size_t refreshes, double *ms, unsigned long *steps) {
+  /* Bucket-backed keys, not a dense number index: the chain this measures is
+   * the hash probe's, and 15000 live keys keep compaction from clearing the
+   * tombstones inside 40000 refreshes (compaction needs nlive below a quarter
+   * of the entries). */
+  enum { LIVE = 15000 };
+  ScrMap *m = scr_map_new(SCR_MAP_KEY_STR, SCR_MAP_VAL_F64, NULL);
+  char name[32];
+  for (int i = 0; i < LIVE; i++) {
+    snprintf(name, sizeof name, "live-%d", i);
+    ScrStr *key = S(name);
+    scr_map_set_str_f64(m, key, (double)i); /* the map retains its own reference */
+    scr_str_release(key);
+  }
+  ScrStr *refresh = S("refresh");
+  scr_map_set_str_f64(m, refresh, 1);
+  double best = 0;
+  for (int round = 0; round < 3; round++) {
+#ifdef SCR_MAP_WORK_AUDIT
+    if (round == 0) scr_map_audit_probe_steps = 0;
+#endif
+    double start = monotonic_ms();
+    for (size_t i = 0; i < refreshes; i++) {
+      scr_map_delete_str(m, refresh); /* content-equal delete releases the stored key */
+      scr_map_set_str_f64(m, refresh, 1);
+    }
+    double elapsed = monotonic_ms() - start;
+#ifdef SCR_MAP_WORK_AUDIT
+    if (round == 0) *steps = scr_map_audit_probe_steps;
+#endif
+    if (round == 0 || elapsed < best) best = elapsed;
+  }
+  check(scr_map_size(m) == LIVE + 1, "refresh keeps the map size");
+  scr_str_release(refresh);
+  scr_map_release(m);
+  *ms = best;
+}
+
+static void test_delete_reinsert_refresh_stays_linear(void) {
+  double m10, m20, m40;
+  unsigned long s10 = 0, s20 = 0, s40 = 0;
+  refresh_time(10000, &m10, &s10);
+  refresh_time(20000, &m20, &s20);
+  refresh_time(40000, &m40, &s40);
+#ifdef SCR_MAP_WORK_AUDIT
+  /* Probe steps are deterministic, so the assertion does not depend on the
+   * host: linear is 1:2:4, a chain that grows with the refresh count is
+   * ~1:4:16. */
+  check(s20 <= 3.5 * (double)s10 + 1000.0, "20k delete/reinsert refreshes use linear probe work");
+  check(s40 <= 6.5 * (double)s10 + 1000.0, "40k delete/reinsert refreshes use linear probe work");
+  fprintf(stderr, "refresh probe steps 10k/20k/40k: %lu / %lu / %lu (ms %.3f / %.3f / %.3f)\n",
+          s10, s20, s40, m10, m20, m40);
+#else
+  check(m20 <= 3.5 * m10 + 10.0, "20k delete/reinsert refreshes scale linearly");
+  check(m40 <= 6.5 * m10 + 20.0, "40k delete/reinsert refreshes scale linearly");
+  fprintf(stderr, "refresh ms 10k/20k/40k: %.3f / %.3f / %.3f\n", m10, m20, m40);
+#endif
 }
 
 static void test_live_iteration_indices(void) {
@@ -1018,6 +1095,7 @@ int main(void) {
   test_rc_accounting();
 #endif
   test_churn_stays_bounded();
+  test_delete_reinsert_refresh_stays_linear();
   test_live_iteration_indices();
   test_small_storage_transitions();
   test_identity_key_ownership();

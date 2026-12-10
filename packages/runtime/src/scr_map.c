@@ -467,25 +467,54 @@ static void scr_map_bucket_set(ScrMap *m, size_t slot, size_t entry, uint64_t ha
   }
 }
 
+#ifdef SCR_MAP_WORK_AUDIT
+/* Probe steps the churn tests count: one per bucket examined while looking a
+ * key up or placing it. A direct-index map makes no probe; a bucket-backed one
+ * is linear in the probe chain, so this counter shows a chain that grows with
+ * the refresh count without depending on wall-clock time. */
+unsigned long scr_map_audit_probe_steps;
+#endif
+
 static inline __attribute__((always_inline)) size_t scr_map_probe_with(
     const ScrMap *m, uint64_t hash, uint64_t key, ScrMapLookup lookup) {
   if (m->nbuckets == 0) return SCR_MAP_EMPTY;
   size_t mask = m->nbuckets - 1;
+  /* A deleted entry keeps its bucket so probe chains stay intact. An absent
+   * key belongs in the first dead bucket its tag reaches on the chain, so
+   * deleting and re-adding a key reuses its slot instead of leaving another
+   * dead one behind for every cycle. The compact path tests the tag before
+   * the entry: an unrelated bucket is rejected without loading its ordered
+   * entry. */
+  size_t dead = SCR_MAP_EMPTY;
   if (scr_map_compact_buckets(m->nbuckets)) {
     const uint32_t *buckets = m->buckets;
     uint32_t tag = (uint32_t)(hash >> 32 & UINT32_C(0xff000000));
     for (size_t i = hash & mask;; i = (i + 1) & mask) {
+#ifdef SCR_MAP_WORK_AUDIT
+      scr_map_audit_probe_steps++;
+#endif
       uint32_t bucket = buckets[i];
-      if (!bucket) return i;
+      if (!bucket) return dead == SCR_MAP_EMPTY ? i : dead;
       if ((bucket & ~SCR_MAP_INDEX_MASK) != tag) continue;
       size_t b = (bucket & SCR_MAP_INDEX_MASK) - 1;
+      if (!scr_map_live_at(m, b)) {
+        if (dead == SCR_MAP_EMPTY) dead = i;
+        continue;
+      }
       if (scr_map_match_at(m, b, hash, key, lookup)) return i;
     }
   }
   const size_t *buckets = m->buckets;
   for (size_t i = hash & mask;; i = (i + 1) & mask) {
+#ifdef SCR_MAP_WORK_AUDIT
+    scr_map_audit_probe_steps++;
+#endif
     size_t b = buckets[i];
-    if (b == SCR_MAP_EMPTY) return i;
+    if (b == SCR_MAP_EMPTY) return dead == SCR_MAP_EMPTY ? i : dead;
+    if (!scr_map_live_at(m, b)) {
+      if (dead == SCR_MAP_EMPTY) dead = i;
+      continue;
+    }
     if (scr_map_match_at(m, b, hash, key, lookup)) return i;
   }
 }
@@ -499,6 +528,9 @@ static inline __attribute__((always_inline)) size_t scr_map_probe_entry_with(
     const uint32_t *buckets = m->buckets;
     uint32_t tag = (uint32_t)(hash >> 32 & UINT32_C(0xff000000));
     for (size_t i = hash & mask;; i = (i + 1) & mask) {
+#ifdef SCR_MAP_WORK_AUDIT
+      scr_map_audit_probe_steps++;
+#endif
       uint32_t bucket = buckets[i];
       if (!bucket) return SCR_MAP_EMPTY;
       if ((bucket & ~SCR_MAP_INDEX_MASK) != tag) continue;
@@ -508,6 +540,9 @@ static inline __attribute__((always_inline)) size_t scr_map_probe_entry_with(
   }
   const size_t *buckets = m->buckets;
   for (size_t i = hash & mask;; i = (i + 1) & mask) {
+#ifdef SCR_MAP_WORK_AUDIT
+    scr_map_audit_probe_steps++;
+#endif
     size_t b = buckets[i];
     if (b == SCR_MAP_EMPTY) return SCR_MAP_EMPTY;
     if (scr_map_match_at(m, b, hash, key, lookup)) return b;
@@ -1206,6 +1241,9 @@ static inline __attribute__((always_inline)) void scr_map_set_with(
   } else {
     slot = scr_map_probe_with(m, hash, key, lookup);
     e = scr_map_bucket(m, slot);
+    /* The probe answers a deleted entry's bucket for a key that is absent;
+     * the entry belongs to the new key, so it is not an overwrite. */
+    if (e != SCR_MAP_EMPTY && !scr_map_live_at(m, e)) e = SCR_MAP_EMPTY;
   }
   if (e != SCR_MAP_EMPTY) {
     if (scr_map_lookup_c(lookup)) {

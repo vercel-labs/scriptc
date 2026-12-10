@@ -1,0 +1,116 @@
+import { expect, test } from "vitest";
+import {
+  F64,
+  VOID,
+  type IrClassDef,
+  type IrExpr,
+  type IrFunction,
+  type IrModule,
+  type IrStmt,
+} from "./ir.js";
+import { dropUnusedClassFields } from "./unused-fields.js";
+
+const loc = { file: "unused-fields.ts", start: 0, end: 0 };
+const num = (value: number): IrExpr => ({ loc, kind: "numLit", value, type: F64 });
+const ref = (localId: string): IrExpr => ({ loc, kind: "varRef", localId, type: F64 });
+const set = (field: string, value: IrExpr): IrStmt => ({
+  loc,
+  kind: "fieldSet",
+  obj: ref("this.0"),
+  className: "%C",
+  field,
+  value,
+});
+const get = (field: string): IrExpr => ({
+  loc,
+  kind: "fieldGet",
+  obj: ref("this.0"),
+  className: "%C",
+  field,
+  type: F64,
+});
+const fn = (body: IrStmt[]): IrFunction => ({
+  loc,
+  name: "f",
+  params: [],
+  locals: [],
+  returnType: VOID,
+  body,
+});
+const cls = (fields: string[]): IrClassDef => ({
+  name: "%C",
+  fields: fields.map((name) => ({ name, type: F64 })),
+  loc,
+});
+const mod = (def: IrClassDef, body: IrStmt[]): IrModule => ({
+  irVersion: 17,
+  sourceFile: "unused-fields.ts",
+  entry: "%main",
+  functions: [fn(body)],
+  classes: [def],
+  records: [],
+  unions: [],
+});
+
+test("an unread field and its store are dropped", () => {
+  const input = mod(cls(["x", "y"]), [
+    set("x", num(1)),
+    set("y", num(2)),
+    { loc, kind: "exprStmt", expr: get("x") },
+  ]);
+  const out = dropUnusedClassFields(input);
+  expect(out.classes?.[0]?.fields.map((field) => field.name)).toEqual(["x"]);
+  expect(out.functions[0]!.body.map((stmt) => stmt.kind)).toEqual([
+    "fieldSet",
+    "block",
+    "exprStmt",
+  ]);
+});
+
+test("a read keeps its field", () => {
+  const input = mod(cls(["x", "y"]), [
+    set("x", num(1)),
+    set("y", num(2)),
+    { loc, kind: "exprStmt", expr: get("x") },
+  ]);
+  expect(dropUnusedClassFields(input).classes?.[0]?.fields.map((f) => f.name)).toEqual(["x"]);
+});
+
+test("an impure store keeps its field", () => {
+  const call: IrExpr = { loc, kind: "call", callee: "f", args: [], type: F64 };
+  const input = mod(cls(["x"]), [set("x", call)]);
+  expect(dropUnusedClassFields(input)).toBe(input);
+});
+
+test("a private field is dropped without an enumeration escape", () => {
+  const input = mod(cls(["#secret"]), [set("#secret", num(1))]);
+  expect(dropUnusedClassFields(input).classes?.[0]?.fields).toEqual([]);
+});
+
+test("Object.keys over the hierarchy keeps a public field", () => {
+  const keys: IrStmt = {
+    loc,
+    kind: "exprStmt",
+    expr: {
+      loc,
+      kind: "libCall",
+      fn: "object.keys",
+      args: [{ loc, kind: "varRef", localId: "o", type: { kind: "object", className: "%C" } }],
+      type: VOID,
+    },
+  };
+  const input = mod(cls(["x"]), [set("x", num(1)), keys]);
+  expect(dropUnusedClassFields(input)).toBe(input);
+});
+
+test("an orphaned record type is pruned", () => {
+  const input: IrModule = {
+    ...mod({ ...cls(["x"]), fields: [{ name: "x", type: { kind: "record", shapeId: "r0" } }] }, [
+      set("x", num(1)),
+    ]),
+    records: [{ id: "r0", fields: [{ name: "a", type: F64 }] }],
+  };
+  const out = dropUnusedClassFields(input);
+  expect(out.classes?.[0]?.fields).toEqual([]);
+  expect(out.records).toEqual([]);
+});

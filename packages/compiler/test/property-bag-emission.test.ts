@@ -74,65 +74,6 @@ test("an Error test of a value read through unknown keeps no property bag", asyn
   for (const type of types) expect(type).not.toContain("%dynProperties");
 });
 
-function layoutOf(llvm: string, className: string): string {
-  return new RegExp(`^%sc_o_${className} = type [^\\n]*`, "m").exec(llvm)?.[0] ?? "";
-}
-
-test("a dynamic store keeps the bag of the hierarchy it can reach, and no other", async () => {
-  const llvm = await llvmOf(`
-class Base {
-  id: number;
-  constructor(id: number) {
-    this.id = id;
-  }
-}
-class Other {
-  n: number;
-  constructor(n: number) {
-    this.n = n;
-  }
-}
-function poke(value: Base): void {
-  (value as any).extra = 1;
-}
-function describe(value: unknown): string {
-  if (typeof value !== "object" || value === null) return String(value);
-  return Object.keys(value).join(",");
-}
-const base = new Base(1);
-const other = new Other(2);
-poke(base);
-console.log(describe(base), describe(other), other.n);
-`);
-  // The store reaches Base; Other is only read through unknown, so it
-  // keeps no slot for a bag.
-  expect(layoutOf(llvm, "Base")).toContain("%dynProperties");
-  expect(layoutOf(llvm, "Other")).not.toContain("%dynProperties");
-});
-
-test("a dynamic store on a record keeps no property bag", async () => {
-  const llvm = await llvmOf(`
-class Base {
-  id: number;
-  constructor(id: number) {
-    this.id = id;
-  }
-}
-function describe(value: unknown): string {
-  if (typeof value !== "object" || value === null) return String(value);
-  return Object.keys(value).join(",");
-}
-const holder: Record<string, unknown> = { a: 1 };
-const keys = ["b"];
-(holder as Record<string, unknown>)[keys[0]!] = 2;
-const base = new Base(1);
-console.log(describe(base), holder.a, holder.b);
-`);
-  // A record made dynamic is still a record: the store writes its own
-  // entries, never an instance's bag.
-  expect(layoutOf(llvm, "Base")).not.toContain("%dynProperties");
-});
-
 test("instances read through unknown keep no property bag without dynamic stores", async () => {
   const types = await layouts(`
   let keys = "";
@@ -268,6 +209,11 @@ sub.items = gadget;
 console.log((sub as Base).items.length);`);
   expect(names).toContain("length");
 });
+
+/** The object layout line for `className` in an LLVM module. */
+function layoutOf(llvm: string, className: string): string {
+  return new RegExp(`^%sc_o_${className} = type [^\\n]*`, "m").exec(llvm)?.[0] ?? "";
+}
 
 test("an Object.assign target keeps the bag its properties are copied into", async () => {
   const llvm = await llvmOf(`

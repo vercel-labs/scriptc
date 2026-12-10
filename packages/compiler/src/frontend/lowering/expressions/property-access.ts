@@ -3422,6 +3422,14 @@ function dynCollectionCombineValue(
       };
 }
 
+/** `Array.from(s).length` and `[...s].length` measure a fresh code-point array
+ * that exists only to be counted: scr_str_code_point_count answers the string's
+ * code-point count with no array, no character strings and no release. */
+function codePointCountOf(receiver: IrExpr, loc: SrcLoc): IrExpr | null {
+  if (receiver.kind !== "libCall" || receiver.fn !== "str.codePoints") return null;
+  return { kind: "libCall", fn: "str.codePointCount", args: receiver.args, type: F64, loc };
+}
+
 /** Property access on a string or array receiver: `.length` lowers to the
  * matching intrinsic; a bare method reference (`const f = s.slice` — a
  * function value) is rejected with a specific message. Returns null for
@@ -4507,6 +4515,8 @@ export function lowerIntrinsicProperty(
       if (expr.questionDotToken) return read;
       return { kind: "dynCheck", value: read, type: F64, loc: locOf(expr) };
     }
+    const counted = codePointCountOf(receiver, locOf(expr));
+    if (counted !== null) return counted;
     return kind === "string"
       ? { kind: "strIntrinsic", method: "length", receiver, args: [], type: F64, loc: locOf(expr) }
       : { kind: "arrIntrinsic", method: "length", receiver, args: [], type: F64, loc: locOf(expr) };

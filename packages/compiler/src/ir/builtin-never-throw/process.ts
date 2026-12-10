@@ -2,6 +2,9 @@ import type { IrLibFn } from "../builtin-signatures.js";
 
 /** The builtins in the process module decided never to throw. */
 export const processNeverThrow: readonly IrLibFn[] = [
+  // Reads the monotonic clock and boxes it into one bigint; only an
+  // out-of-memory allocation failure stops it, and that traps.
+  "process.hrtimeBigInt",
   "process.finalization",
   // Builds the flags object once from constants and retains it.
   "process.features",

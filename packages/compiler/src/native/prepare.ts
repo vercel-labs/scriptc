@@ -725,6 +725,7 @@ export function prepareNativeExecutable(
       ? []
       : emitLlvmModuleParts(prepared.mod, {
           targetTriple: toolchain.target.llvmTriple,
+          dataLayout: toolchain.target.dataLayout,
           pointerBits: toolchain.target.pointerBits,
           wasi: toolchain.target.platform === "wasi",
           runtimeAbiMarker: outputKind === "obj" || outputKind === "exe",
@@ -895,6 +896,7 @@ export function prepareNativeLibrary(
   if (!prepared.ok) return prepared;
   const llvm = emitLlvmModuleParts(prepared.mod, {
     targetTriple: toolchain.target.llvmTriple,
+    dataLayout: toolchain.target.dataLayout,
     pointerBits: toolchain.target.pointerBits,
     wasi: toolchain.target.platform === "wasi",
     objectAudit: options.sanitize === true,

@@ -11395,22 +11395,21 @@ const char *scr_dyn_inspect_lite(const ScrDyn *v, char *buf, size_t cap) {
   }
 }
 
-/* util.inspect's string rendering (inspect.js strEscape): single quotes
- * unless the string contains one, then double quotes or backticks when the
- * string has none of those; C0 controls, the active quote, backslashes,
- * U+007F-U+009F, and unpaired surrogates are escaped. The ERR_INVALID_ARG_*
- * messages print it truncated to 128 UTF-16 units plus "...". Lives in the
- * dyn core so validators in optional units can render without the inspect
- * unit. */
-ScrStr *scr_str_inspect_quoted(const ScrStr *s, bool truncate) {
-  static const char *const c0[32] = {
-    "\\x00", "\\x01", "\\x02", "\\x03", "\\x04", "\\x05", "\\x06", "\\x07",
-    "\\b",   "\\t",   "\\n",   "\\x0B", "\\f",   "\\r",   "\\x0E", "\\x0F",
-    "\\x10", "\\x11", "\\x12", "\\x13", "\\x14", "\\x15", "\\x16", "\\x17",
-    "\\x18", "\\x19", "\\x1A", "\\x1B", "\\x1C", "\\x1D", "\\x1E", "\\x1F",
-  };
-  const unsigned char *p = (const unsigned char *)s->data;
-  size_t n = s->len;
+/* C0 controls as inspect's strEscape spells them (the `meta` table). */
+static const char *const scr_inspect_c0[32] = {
+  "\\x00", "\\x01", "\\x02", "\\x03", "\\x04", "\\x05", "\\x06", "\\x07",
+  "\\b",   "\\t",   "\\n",   "\\x0B", "\\f",   "\\r",   "\\x0E", "\\x0F",
+  "\\x10", "\\x11", "\\x12", "\\x13", "\\x14", "\\x15", "\\x16", "\\x17",
+  "\\x18", "\\x19", "\\x1A", "\\x1B", "\\x1C", "\\x1D", "\\x1E", "\\x1F",
+};
+
+/* util.inspect's string rendering (inspect.js strEscape) for one run of a
+ * string value: single quotes unless the run contains one, then double
+ * quotes or backticks when the run has none of those; C0 controls, the
+ * active quote, backslashes, U+007F-U+009F, and unpaired surrogates are
+ * escaped. */
+static void scr_inspect_quote_into(ScrJsonBuf *out, const char *data, size_t n) {
+  const unsigned char *p = (const unsigned char *)data;
   char quote = '\'';
   if (memchr(p, '\'', n) != NULL) {
     bool brace = false;
@@ -11418,51 +11417,117 @@ ScrStr *scr_str_inspect_quoted(const ScrStr *s, bool truncate) {
     if (memchr(p, '"', n) == NULL) quote = '"';
     else if (memchr(p, '`', n) == NULL && !brace) quote = '`';
   }
-  ScrJsonBuf out;
-  scr_jb_init(&out);
-  scr_jb_putc(&out, quote);
+  scr_jb_putc(out, quote);
   for (size_t i = 0; i < n;) {
     unsigned char c = p[i];
     char hex[8];
     if (c < 0x20) {
-      scr_jb_puts(&out, c0[c]);
+      scr_jb_puts(out, scr_inspect_c0[c]);
       i++;
     } else if (c == '\\') {
-      scr_jb_puts(&out, "\\\\");
+      scr_jb_puts(out, "\\\\");
       i++;
     } else if (c == '\'' && quote == '\'') {
-      scr_jb_puts(&out, "\\'");
+      scr_jb_puts(out, "\\'");
       i++;
     } else if (c == 0x7f) {
-      scr_jb_puts(&out, "\\x7F");
+      scr_jb_puts(out, "\\x7F");
       i++;
     } else if (c == 0xc2 && i + 1 < n && p[i + 1] >= 0x80 && p[i + 1] <= 0x9f) {
       snprintf(hex, sizeof hex, "\\x%02X", p[i + 1]);
-      scr_jb_puts(&out, hex);
+      scr_jb_puts(out, hex);
       i += 2;
     } else if (c == 0xed && i + 2 < n && p[i + 1] >= 0xa0 && p[i + 1] <= 0xbf) {
       /* a WTF-8 surrogate code unit: paired surrogates arrive as one
        * four-byte sequence, so this one is unpaired */
       unsigned unit = 0xd000u | ((unsigned)(p[i + 1] & 0x3f) << 6) | (p[i + 2] & 0x3f);
       snprintf(hex, sizeof hex, "\\u%04x", unit);
-      scr_jb_puts(&out, hex);
+      scr_jb_puts(out, hex);
       i += 3;
     } else {
-      scr_jb_putc(&out, (char)c);
+      scr_jb_putc(out, (char)c);
       i++;
     }
   }
-  scr_jb_putc(&out, quote);
-  ScrStr *text = scr_jb_finish(&out);
-  if (truncate && scr_str_utf16_len(text) > 128) {
-    ScrStr *head = scr_str_slice(text, 0, 128);
-    ScrStr *dots = scr_str_new("...", 3);
-    scr_str_release(text);
-    text = scr_str_concat(head, dots);
-    scr_str_release(head);
-    scr_str_release(dots);
-  }
+  scr_jb_putc(out, quote);
+}
+
+/* The rendered text cut to errors.js's cap: past 128 UTF-16 units it keeps
+ * the first 128 and appends "...". */
+static ScrStr *scr_inspect_cut128(ScrStr *text) {
+  if (scr_str_utf16_len(text) <= 128) return text;
+  ScrStr *head = scr_str_slice(text, 0, 128);
+  ScrStr *dots = scr_str_new("...", 3);
+  scr_str_release(text);
+  text = scr_str_concat(head, dots);
+  scr_str_release(head);
+  scr_str_release(dots);
   return text;
+}
+
+/* util.inspect's one-line string rendering with errors.js's truncation: the
+ * whole value escaped, then cut to 128 UTF-16 units plus "..." when asked.
+ * Lives in the dyn core so validators in optional units can render without
+ * the inspect unit. */
+ScrStr *scr_str_inspect_quoted(const ScrStr *s, bool truncate) {
+  ScrJsonBuf out;
+  scr_jb_init(&out);
+  scr_inspect_quote_into(&out, s->data, s->len);
+  ScrStr *text = scr_jb_finish(&out);
+  return truncate ? scr_inspect_cut128(text) : text;
+}
+
+/* util.inspect's default layout for a string value (formatPrimitive with
+ * maxStringLength 10000, breakLength 80, no indentation, no colors), which
+ * is what errors.js renders for ERR_INVALID_ARG_VALUE's "Received" tail:
+ * the value is capped to 10000 UTF-16 units BEFORE a quote is chosen, a
+ * value longer than 16 units and longer than breakLength - 4 is split after
+ * each newline with the chunks joined by " +\n  ", the cut characters are
+ * counted in a trailer, and the rendered result is then cut to 128 UTF-16
+ * units plus "...", the cap errors.js applies after inspecting. */
+SCR_TL ScrStr *(*scr_str_inspect_value_hook)(ScrStr *s) = NULL;
+
+ScrStr *scr_str_inspect_value(ScrStr *s) {
+  if (scr_str_inspect_value_hook) {
+    /* the program read util.inspect.defaultOptions, so its values decide
+     * the layout; errors.js's cap still applies to the result */
+    ScrStr *inspected = scr_str_inspect_value_hook(s);
+    if (inspected) return scr_inspect_cut128(inspected);
+  }
+  const ScrStr *value = s;
+  ScrStr *capped = NULL;
+  char trailer[64] = "";
+  size_t units = scr_str_utf16_len(s);
+  if (units > 10000) {
+    size_t remaining = units - 10000;
+    capped = scr_str_slice(s, 0, 10000);
+    value = capped;
+    units = 10000;
+    snprintf(trailer, sizeof trailer, "... %zu more character%s", remaining,
+             remaining > 1 ? "s" : "");
+  }
+  ScrJsonBuf out;
+  scr_jb_init(&out);
+  if (units > 16 && units > 80 - 4 && memchr(value->data, '\n', value->len) != NULL) {
+    /* split after each newline; quote each chunk; join with ` +\n<indent+2>` */
+    size_t chunk_start = 0;
+    bool first = true;
+    for (size_t i = 0; i <= value->len; i++) {
+      bool at_end = i == value->len;
+      if (at_end ? i > chunk_start : value->data[i] == '\n') {
+        size_t end = at_end ? i : i + 1;
+        if (!first) scr_jb_puts(&out, " +\n  ");
+        scr_inspect_quote_into(&out, value->data + chunk_start, end - chunk_start);
+        chunk_start = end;
+        first = false;
+      }
+    }
+  } else {
+    scr_inspect_quote_into(&out, value->data, value->len);
+  }
+  if (trailer[0]) scr_jb_puts(&out, trailer);
+  if (capped) scr_str_release(capped);
+  return scr_inspect_cut128(scr_jb_finish(&out));
 }
 
 /* Node's ERR_INVALID_ARG_VALUE thrower: "The <argument|property> '<name>'

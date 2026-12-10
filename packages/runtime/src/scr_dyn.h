@@ -3483,6 +3483,17 @@ const char *scr_dyn_inspect_lite(const ScrDyn *v, char *buf, size_t cap);
  * "Received" half of the empty-view ERR_INVALID_ARG_VALUE messages (+1). */
 ScrStr *scr_dyn_empty_view_inspect(const ScrDyn *value);
 ScrStr *scr_str_inspect_quoted(const ScrStr *s, bool truncate);
+/* The same rendering with util.inspect's default layout (10000-unit input
+ * cap before quote selection, ` +\n  ` joins for a multi-line value, the
+ * "N more characters" trailer, then the 128-unit cap) — the whole of
+ * ERR_INVALID_ARG_VALUE's "Received" tail for a string. */
+ScrStr *scr_str_inspect_value(ScrStr *s);
+/* util.inspect(s) over the program's util.inspect.defaultOptions, which
+ * scr_str_inspect_value uses in place of the built-in layout. The inspect
+ * unit stores it when the program first reads defaultOptions, the only way
+ * those options can differ, so a program that never did links no inspect
+ * code for it. NULL until then. */
+extern SCR_TL ScrStr *(*scr_str_inspect_value_hook)(ScrStr *s);
 /* A ladder's post-validation refuse: throws the compiler-rendered SC2020
  * statement-fence text verbatim (Node's validation errors run first). */
 SCR_COLD void scr_throw_lowering_fence(const ScrStr *msg);

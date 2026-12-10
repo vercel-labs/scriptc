@@ -1793,6 +1793,8 @@ jobs:
               test "$(/out/raises)" = "raised 1024"
             '
       - name: Bundled and driver links share the ELF structure
+        env:
+          SCRIPTC_REQUIRE_BUNDLED_PARITY: "1"
         run: pnpm test tests/harness/bundled-link-parity.test.ts
       - name: Linux release runtime reachability and debug payload
         run: pnpm test tests/harness/runtime-tree-shaking.test.ts

@@ -105,12 +105,17 @@ jobs:
             echo "full_sha=$full_sha"
           } >> "$GITHUB_OUTPUT"
 
-      # release-build.yml's darwin-arm64 entry: the helper builds against the
-      # runner's pinned LLVM (SCRIPTC_HELPER_LLVM_DIR is selected on Linux
-      # only) and the runtime pack builds with the runner's clang.
+      # release-build.yml's darwin-arm64 entry: the helper links static lld
+      # from the pinned source build, and the runtime pack builds with the
+      # runner's clang.
+      - uses: ./.github/actions/macos-lld
       - name: Build native packages (POSIX)
         run: |
           pnpm --filter @scriptc/llvm-darwin-arm64 build:native
+          otool -L packages/llvm-darwin-arm64/bin/scriptc-llvm-codegen
+          if otool -L packages/llvm-darwin-arm64/bin/scriptc-llvm-codegen | grep -E '/(opt/homebrew|usr/local/opt)/'; then
+            echo "::error::the helper depends on a Homebrew library"; exit 1
+          fi
           CC=clang AR=llvm-ar pnpm --filter @scriptc/runtime-darwin-arm64 build:native
 
       - name: Build native CLI distribution

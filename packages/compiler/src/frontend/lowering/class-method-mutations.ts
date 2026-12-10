@@ -718,31 +718,61 @@ export function collectClassMethodMutations(
   const ownerTypes = new Map<string, ts.Type[] | null>();
   type ClassNode = ts.ClassDeclaration | ts.ClassExpression;
   /** The class a class extends: the class declaration its heritage expression
-   * resolves to. */
+   * resolves to. Memoized: the ancestry query and the reachability walk both
+   * ask for the same links repeatedly. */
+  const baseCache = new Map<ClassNode, ClassNode | undefined>();
   const classOfBase = (cls: ClassNode): ClassNode | undefined => {
-    for (const clause of cls.heritageClauses?.nodes ?? []) {
-      if (clause.token !== ts.SyntaxKind.ExtendsKeyword) continue;
-      const type = clause.types.nodes[0];
-      if (type === undefined) return undefined;
-      let expression = type.expression;
-      if (expression === undefined) return undefined;
-      while (ts.isParenthesizedExpression(expression)) expression = expression.expression;
-      // `Sub`, `mod.Sub` and `mod.ns.Sub` all name the class through their
-      // final identifier; an import binding is an alias the checker must
-      // resolve to the class declaration in its own file.
-      const nameNode = ts.isPropertyAccessExpression(expression) ? expression.name : expression;
-      if (!ts.isIdentifier(nameNode)) return undefined;
-      let symbol = lowerer.checker.getSymbolAtLocation(nameNode);
-      if (symbol !== undefined && (symbol.flags & ts.SymbolFlags.Alias) !== 0)
-        symbol = lowerer.checker.getAliasedSymbol(symbol);
-      const declaration = symbol?.valueDeclaration;
-      if (
-        declaration !== undefined &&
-        (ts.isClassDeclaration(declaration) || ts.isClassExpression(declaration))
-      )
-        return declaration;
-    }
-    return undefined;
+    const memo = baseCache.get(cls);
+    if (memo !== undefined || baseCache.has(cls)) return memo;
+    const resolve = (): ClassNode | undefined => {
+      for (const clause of cls.heritageClauses?.nodes ?? []) {
+        if (clause.token !== ts.SyntaxKind.ExtendsKeyword) continue;
+        const type = clause.types.nodes[0];
+        if (type === undefined) return undefined;
+        let expression = type.expression;
+        if (expression === undefined) return undefined;
+        while (ts.isParenthesizedExpression(expression)) expression = expression.expression;
+        // `Sub`, `mod.Sub` and `mod.ns.Sub` all name the class through their
+        // final identifier; an import binding is an alias the checker must
+        // resolve to the class declaration in its own file.
+        const nameNode = ts.isPropertyAccessExpression(expression) ? expression.name : expression;
+        if (!ts.isIdentifier(nameNode)) return undefined;
+        let symbol = lowerer.checker.getSymbolAtLocation(nameNode);
+        if (symbol !== undefined && (symbol.flags & ts.SymbolFlags.Alias) !== 0)
+          symbol = lowerer.checker.getAliasedSymbol(symbol);
+        const declaration = symbol?.valueDeclaration;
+        if (
+          declaration !== undefined &&
+          (ts.isClassDeclaration(declaration) || ts.isClassExpression(declaration))
+        )
+          return declaration;
+        // A CommonJS export table (`module.exports = { Greeter }`) resolves
+        // the import alias to the export entry, not the class, and the
+        // heritage expression's type may carry no class symbol: ask the
+        // checker for the class's own declared type and take its first base
+        // type. That names the superclass declaration in its own file
+        // regardless of how the heritage expression was written.
+        const ownName = cls.name;
+        const ownSymbol = ownName ? lowerer.checker.getSymbolAtLocation(ownName) : undefined;
+        if (ownSymbol !== undefined) {
+          const declared = lowerer.checker.getDeclaredTypeOfSymbol(ownSymbol);
+          const target = declared.isTypeReference() ? (declared.getTarget() ?? declared) : declared;
+          if (target?.isClassOrInterface()) {
+            const base = lowerer.checker.getBaseTypes(target)[0];
+            const baseSymbol = base?.getSymbol();
+            const baseDeclaration = baseSymbol?.declarations?.find(
+              (d): d is ts.ClassDeclaration | ts.ClassExpression =>
+                ts.isClassDeclaration(d) || ts.isClassExpression(d),
+            );
+            if (baseDeclaration !== undefined) return baseDeclaration;
+          }
+        }
+      }
+      return undefined;
+    };
+    const resolved = resolve();
+    baseCache.set(cls, resolved);
+    return resolved;
   };
   /** The method-like names the class declares itself. */
   const declaredMethodNames = (cls: ClassNode): string[] => {
@@ -988,25 +1018,23 @@ export function collectClassMethodMutations(
     }
   }
   if (unknownKey) {
-    // A write under a runtime-computed key that can reach an unchecked
-    // JavaScript class's instances replaces any of its methods, so those
-    // names join the unknown-key census for that case only. A computed write
-    // on unrelated values keeps the narrower per-name routing above, which
-    // is what keeps a large dependency's API from widening wholesale.
-    for (const cls of untypedClasses) {
+    // A write under a runtime-computed key can reach a class instance
+    // through any subclass of it as well: when an instance of some class C
+    // can be the receiver, every unchecked JavaScript class in C's
+    // prototype chain can have its methods replaced. Add those classes'
+    // names for this case only; computed writes on unrelated values keep
+    // the narrower per-name routing (a large dependency's API is not
+    // widened wholesale).
+    const uncheckedSet = new Set<ts.Node>(untypedClasses);
+    const instanceTypes = new Map<ts.Node, ts.Type | null>();
+    const instanceTypeOf = (cls: ts.ClassDeclaration | ts.ClassExpression): ts.Type | null => {
+      if (instanceTypes.has(cls)) return instanceTypes.get(cls) ?? null;
       const symbol = cls.name ? lowerer.checker.getSymbolAtLocation(cls.name) : undefined;
-      const instance = symbol ? lowerer.checker.getDeclaredTypeOfSymbol(symbol) : null;
-      const reachable = computedWrites.some((write) => {
-        if (write.receiver === undefined) return true;
-        const type = receiverType(write.receiver);
-        // An any/unknown receiver can hold an instance of any class.
-        if (type === null) return true;
-        // Can the class instance be seen as the receiver type? A computed
-        // write through a structural supertype still reaches an instance
-        // of the class (the reverse is not required).
-        return instance !== null && lowerer.checker.isTypeAssignableTo(instance, type);
-      });
-      if (!reachable) continue;
+      const type = symbol ? lowerer.checker.getDeclaredTypeOfSymbol(symbol) : null;
+      instanceTypes.set(cls, type);
+      return type;
+    };
+    const addUncheckedMethods = (cls: ts.ClassDeclaration | ts.ClassExpression): void => {
       for (const member of cls.members.nodes) {
         if (
           !(
@@ -1022,6 +1050,31 @@ export function collectClassMethodMutations(
           ts.isNumericLiteral(member.name)
         )
           methods.add(member.name.text);
+      }
+    };
+    const addAllUnchecked = (): void => {
+      for (const cls of untypedClasses) addUncheckedMethods(cls);
+    };
+    for (const write of computedWrites) {
+      if (write.receiver === undefined) {
+        addAllUnchecked();
+        continue;
+      }
+      const type = receiverType(write.receiver);
+      // An any/unknown receiver can hold an instance of any class.
+      if (type === null) {
+        addAllUnchecked();
+        continue;
+      }
+      for (const candidate of allClasses) {
+        const instance = instanceTypeOf(candidate);
+        if (instance === null || !lowerer.checker.isTypeAssignableTo(instance, type)) continue;
+        for (
+          let ancestor: ts.ClassDeclaration | ts.ClassExpression | undefined = candidate;
+          ancestor !== undefined;
+          ancestor = classOfBase(ancestor)
+        )
+          if (uncheckedSet.has(ancestor)) addUncheckedMethods(ancestor);
       }
     }
     for (const method of methods) {

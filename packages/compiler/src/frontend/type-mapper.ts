@@ -11998,20 +11998,18 @@ function ambientDiscriminatedLiteral(t: ts.Type, ctx: TypeMapperCtx): boolean {
     const members: ts.TypeLiteralNode[] = [];
     for (const member of parent.types.nodes)
       if (ts.isTypeLiteralNode(member) && member !== decl) members.push(member);
-    const others = members;
-    if (others.length === 0) continue;
     for (const property of properties) {
       const own = literalPartsOf(ctx.checker.getTypeOfSymbol(property));
       if (own.length === 0) continue;
       const name = ts.symbolName(property);
-      for (const other of others) {
+      for (const other of members) {
         const otherProperty = ctx.checker.getPropertyOfType(
           ctx.checker.getTypeAtLocation(other),
           name,
         );
         if (otherProperty === undefined) continue;
         const foreign = literalPartsOf(ctx.checker.getTypeOfSymbol(otherProperty));
-        if (foreign.length > 0 && foreign.some((part) => !own.some((p) => p === part))) {
+        if (foreign.some((part) => !own.some((p) => p === part))) {
           return true;
         }
       }

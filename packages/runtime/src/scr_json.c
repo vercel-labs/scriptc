@@ -198,6 +198,10 @@ static ScrDyn *scr_dyn_inherited_lookup(const ScrDyn *d, const ScrStr *key) {
 #ifdef SCR_RC_AUDIT
 static SCR_TL long scr_live_dyns = 0;
 long scr_dyn_live_count(void) { return scr_live_dyns; }
+/* Every dyn node this unit allocated, freed or not, so a test can assert a
+ * path allocates none. */
+static SCR_TL long scr_dyn_allocs = 0;
+long scr_dyn_alloc_count(void) { return scr_dyn_allocs; }
 /* A published dyn value is immortal: it is never freed, so it leaves the count. */
 void scr_dyn_live_forget(void) { scr_live_dyns--; }
 #endif
@@ -2138,6 +2142,7 @@ static ScrDyn *scr_dyn_alloc(ScrDynKind kind) {
   }
 #ifdef SCR_RC_AUDIT
   scr_live_dyns++;
+  scr_dyn_allocs++;
 #endif
 #ifdef SCR_LSAN_IMMORTAL
   scr_lsan_dyns_add(fresh);

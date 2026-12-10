@@ -6,7 +6,7 @@
  * pack, where the compiler finds them in runtime-pack.json's `sysroot`. */
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { promisify } from "node:util";
 
@@ -101,59 +101,28 @@ async function probe({ zig, driver, targetArgs, source, output, extra = [], cach
   return lines.flatMap(linkInputs).map((path) => resolve(cwd, path));
 }
 
-/** Strips debug information from one object or shared object. Packs build on
- * a runner of their own architecture, whose strip understands the objects
- * Zig emits for the pack's target. */
-async function stripDebug(source, destination) {
-  const detail = (error) => `${error.stdout ?? ""}${error.stderr ?? ""}`;
-  // LLVM's strip understands every object format the packs ship and keeps
-  // COFF addrsig tables consistent; the host strip is the fallback.
-  try {
-    await run("llvm-strip", ["--strip-debug", source, "-o", destination]);
-    return;
-  } catch (error) {
-    if (!/ENOENT/.test(detail(error))) {
-      await run("strip", ["--strip-debug", source, "-o", destination]).catch((fallback) => {
-        throw new Error(`could not strip ${basename(source)}:\n${detail(fallback).slice(-2000)}`);
-      });
-      return;
-    }
-  }
-  await run("strip", ["--strip-debug", source, "-o", destination]).catch((error) => {
-    throw new Error(`could not strip ${basename(source)}:\n${detail(error).slice(-2000)}`);
-  });
+/** The pinned LLVM strip: it understands every object format and target the
+ * packs ship, so a pack cross-built on another architecture still strips.
+ * SCRIPTC_LLVM_STRIP names it when it is not on PATH. */
+function stripProgram() {
+  return process.env["SCRIPTC_LLVM_STRIP"] ?? "llvm-strip";
 }
 
-/** Strips an archive's members. Its members can live in separate Zig cache
- * directories, which a host strip cannot rewrite in place, so each is
- * extracted, stripped, and written back in the archive's own member order. */
-async function stripArchive(zig, source, destination, scratch) {
-  const names = (await run(zig, ["ar", "t", source])).stdout
-    .split(/\r?\n/)
-    .filter((name) => name !== "")
-    .map((name) => basename(name));
-  const dir = await mkdtemp(join(scratch, "archive-"));
-  try {
-    await run(zig, ["ar", "x", source], { cwd: dir });
-    for (const name of names) {
-      // An import library also carries the DLL's name as a member; only the
-      // COFF object members have debug information to remove.
-      if (!/\.(?:o|obj)$/i.test(name)) continue;
-      const member = join(dir, name);
-      // A COFF addrsig table indexes the symbol table, which stripping
-      // rewrites; dropping the table keeps the object linkable.
-      const copy = `${member}.addrsig`;
-      await run("llvm-objcopy", ["--remove-section=.llvm_addrsig", member, copy])
-        .then(() => rename(copy, member))
-        .catch(() => undefined);
-      const stripped = `${name}.stripped`;
-      await stripDebug(member, join(dir, stripped));
-      await rename(join(dir, stripped), member);
-    }
-    await run(zig, ["ar", "rcs", destination, ...names], { cwd: dir });
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
+function objcopyProgram() {
+  return process.env["SCRIPTC_LLVM_OBJCOPY"] ?? "llvm-objcopy";
+}
+
+/** Strips debug information from one object, shared object or archive.
+ * llvm-strip keeps an archive's members and their order, duplicate names
+ * included, where extracting by name would lose one of musl's two clone.o
+ * members. */
+async function stripDebug(source, destination) {
+  await run(stripProgram(), ["--strip-debug", source, "-o", destination]).catch((error) => {
+    const text = `${error.stdout ?? ""}${error.stderr ?? ""}`;
+    throw new Error(
+      `could not strip ${basename(source)} with ${stripProgram()}:\n${text.slice(-2000)}`,
+    );
+  });
 }
 
 async function sha256(path) {
@@ -233,8 +202,7 @@ export async function buildLinuxSysroot({ zig, target, buildRoot, outputRoot }) 
     if (source === undefined)
       throw new Error(`Zig's link for ${target.name} does not name ${input}`);
     const destination = join(sysrootRoot, name);
-    if (name.endsWith(".a")) await stripArchive(zig, source, destination, probeRoot);
-    else await stripDebug(source, destination);
+    await stripDebug(source, destination);
     files.push({
       id: name,
       path: `artifacts/sysroot/${name}`,
@@ -319,7 +287,7 @@ async function buildDarwinSysroot({ zig, target, buildRoot, outputRoot }) {
     size: (await stat(tbdDestination)).size,
   });
   const compilerRtDestination = join(sysrootRoot, "libcompiler_rt.a");
-  await stripArchive(zig, compilerRt, compilerRtDestination, probeRoot);
+  await stripDebug(compilerRt, compilerRtDestination);
   files.push({
     id: "libcompiler_rt.a",
     path: "artifacts/sysroot/libcompiler_rt.a",
@@ -368,8 +336,14 @@ async function buildWindowsSysroot({ zig, target, buildRoot, outputRoot }) {
     seen.add(name);
     const destination = join(sysrootRoot, name);
     if (name.endsWith(".lib")) {
-      if (strippedArchives.has(name)) await stripArchive(zig, source, destination, probeRoot);
-      else await writeFile(destination, await readFile(source));
+      if (strippedArchives.has(name)) {
+        // A COFF addrsig table indexes the symbol table llvm-strip rewrites;
+        // dropping it keeps the stripped archive linkable.
+        const stripped = `${destination}.noaddrsig`;
+        await run(objcopyProgram(), ["--remove-section=.llvm_addrsig", source, stripped]);
+        await stripDebug(stripped, destination);
+        await rm(stripped, { force: true });
+      } else await writeFile(destination, await readFile(source));
     } else await stripDebug(source, destination);
     files.push({
       id: name,
@@ -383,6 +357,12 @@ async function buildWindowsSysroot({ zig, target, buildRoot, outputRoot }) {
   await rm(probeRoot, { recursive: true, force: true });
   await rm(cache, { recursive: true, force: true });
   return { libc: "ucrt", version: "10.0", files };
+}
+
+/** Whether a pack target links its C library from a sysroot at all. iOS and
+ * Android build against the Apple SDK and the NDK; WASI has its own libc. */
+export function targetHasSysroot(target) {
+  return /^(?:linux|macos|windows)-/.test(target.name);
 }
 
 /** Builds the sysroot for a pack target's object format. */

@@ -124,21 +124,23 @@ jobs:
           sh scripts/verify-toolchain.sh "$RUNNER_TEMP/llvm-src.tar.xz" llvm-project-22.1.8.src.tar.xz
           tar -xJf "$RUNNER_TEMP/llvm-src.tar.xz" -C "$RUNNER_TEMP"
           rm "$RUNNER_TEMP/llvm-src.tar.xz"
-      - name: Build static lld
+      - name: Build static LLVM and lld
         env:
           ARCH: ${{ matrix.arch }}
         run: |
           prefix="$RUNNER_TEMP/dist/scriptc-lld-22.1.8-darwin-$ARCH"
-          cmake -S "$RUNNER_TEMP/llvm-project-22.1.8.src/lld" -B "$RUNNER_TEMP/lld-build" -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_INSTALL_PREFIX="$prefix" \
-            -DBUILD_SHARED_LIBS=OFF \
-            -DLLVM_ENABLE_LTO=OFF \
-            -DLLVM_INCLUDE_TESTS=OFF \
-            -DLLVM_INCLUDE_DOCS=OFF \
-            -DLLVM_DIR="$(brew --prefix llvm@22)/lib/cmake/llvm" \
-            -DLLD_VENDOR=scriptc
-          cmake --build "$RUNNER_TEMP/lld-build" --target install
+          llvm_prefix="$(brew --prefix llvm@22)"
+          # LLVM itself is built static here: Homebrew's LLVM exports a dylib,
+          # and lld built against it would keep that dependency.
+          CC="$llvm_prefix/bin/clang" CXX="$llvm_prefix/bin/clang++" \
+            node scripts/build-static-lld.mjs \
+              --source "$RUNNER_TEMP/llvm-project-22.1.8.src" \
+              --prefix "$prefix" \
+              --work "$RUNNER_TEMP/lld-build-work" \
+              --jobs 4
+          if ls "$prefix"/lib/liblld*.dylib >/dev/null 2>&1; then
+            echo "::error::the lld install is shared"; exit 1
+          fi
           asset="$RUNNER_TEMP/scriptc-lld-22.1.8-darwin-$ARCH.tar.xz"
           tar -C "$RUNNER_TEMP/dist" -cJf "$asset" "$(basename "$prefix")"
           shasum -a 256 "$asset" | tee "$asset.sha256"

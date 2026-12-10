@@ -33,7 +33,7 @@ import {
   packStripsUnwindTables,
 } from "../unwind-units.mjs";
 import { assertPackIcu } from "./pack-icu-check.mjs";
-import { buildSysroot } from "./sysroot.mjs";
+import { buildSysroot, targetHasSysroot } from "./sysroot.mjs";
 
 const run = promisify(execFile);
 
@@ -888,7 +888,10 @@ async function build() {
     // needs. Zig builds them for the pack's own target and glibc floor, so
     // the stubs carry no symbol newer than the floor the pack promises.
     let sysroot;
-    if (["linux", "darwin", "win32"].includes(config.platform)) {
+    // Only the targets whose C library the compiler links from a pack get a
+    // sysroot. iOS, Android and WASI build against the Apple SDK, the NDK and
+    // their own libc, so their packs leave the section out.
+    if (targetHasSysroot(config.target)) {
       if (process.env.SCRIPTC_SYSROOT === "0") {
         process.stdout.write(`skipping the ${packageManifest.name} sysroot (SCRIPTC_SYSROOT=0)\n`);
       } else {

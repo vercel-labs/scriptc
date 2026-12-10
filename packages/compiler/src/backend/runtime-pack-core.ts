@@ -367,7 +367,10 @@ function validSysroot(value: unknown): value is RuntimePackSysroot {
   const sysroot = object(value);
   if (
     sysroot === null ||
-    (sysroot.libc !== "glibc" && sysroot.libc !== "musl") ||
+    (sysroot.libc !== "glibc" &&
+      sysroot.libc !== "musl" &&
+      sysroot.libc !== "darwin" &&
+      sysroot.libc !== "ucrt") ||
     typeof sysroot.version !== "string" ||
     sysroot.version === "" ||
     (sysroot.interpreter !== undefined && typeof sysroot.interpreter !== "string") ||

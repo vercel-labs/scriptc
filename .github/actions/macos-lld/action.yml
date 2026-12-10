@@ -1,0 +1,57 @@
+name: Static LLVM and lld for macOS
+description: >-
+  Build (or restore) the static LLVM 22.1.8 and lld libraries the macOS helper
+  links in process. LLVM is built here without a dylib, so the helper carries
+  no Homebrew runtime dependency. Exports LLVM_DIR and LLD_DIR.
+runs:
+  using: composite
+  steps:
+    - name: Restore static LLVM and lld
+      id: restore
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: ${{ runner.tool_cache }}/scriptc-lld/22.1.8/${{ runner.arch }}
+        key: scriptc-lld-22.1.8-${{ runner.arch }}-v1-${{ hashFiles('scripts/toolchain.sha256', 'scripts/build-static-lld.mjs', 'native/llvm-codegen/llvm-dist.mjs') }}
+    - name: Build static LLVM and lld
+      if: steps.restore.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        brew install cmake ninja llvm@22
+        base=https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8
+        curl -fL --retry 4 --retry-delay 30 -o "$RUNNER_TEMP/llvm-src.tar.xz" "$base/llvm-project-22.1.8.src.tar.xz"
+        sh scripts/verify-toolchain.sh "$RUNNER_TEMP/llvm-src.tar.xz" llvm-project-22.1.8.src.tar.xz
+        tar -xJf "$RUNNER_TEMP/llvm-src.tar.xz" -C "$RUNNER_TEMP"
+        rm "$RUNNER_TEMP/llvm-src.tar.xz"
+        prefix="$RUNNER_TOOL_CACHE/scriptc-lld/22.1.8/${{ runner.arch }}"
+        rm -rf "$prefix"
+        llvm_prefix="$(brew --prefix llvm@22)"
+        CC="$llvm_prefix/bin/clang" CXX="$llvm_prefix/bin/clang++" \
+          node scripts/build-static-lld.mjs \
+            --source "$RUNNER_TEMP/llvm-project-22.1.8.src" \
+            --prefix "$prefix" \
+            --work "$RUNNER_TEMP/lld-build-work" \
+            --jobs 4
+    - name: Select static LLVM and lld
+      shell: bash
+      run: |
+        set -euo pipefail
+        prefix="$RUNNER_TOOL_CACHE/scriptc-lld/22.1.8/${{ runner.arch }}"
+        test -f "$prefix/lib/liblldCommon.a" || { echo "::error::$prefix has no static lldCommon"; exit 1; }
+        if ls "$prefix"/lib/liblld*.dylib >/dev/null 2>&1; then
+          echo "::error::the lld install at $prefix is shared"; exit 1
+        fi
+        llvm_bin="$(brew --prefix llvm@22)/bin"
+        echo "LLVM_DIR=$prefix/lib/cmake/llvm" >> "$GITHUB_ENV"
+        echo "LLD_DIR=$prefix/lib/cmake/lld" >> "$GITHUB_ENV"
+        echo "SCRIPTC_STATIC_LLD_PREFIX=$prefix" >> "$GITHUB_ENV"
+        # The sysroot build strips with LLVM's strip, which Homebrew's LLVM
+        # provides (the static build installs libraries, not tools).
+        echo "SCRIPTC_LLVM_STRIP=$llvm_bin/llvm-strip" >> "$GITHUB_ENV"
+        echo "SCRIPTC_LLVM_OBJCOPY=$llvm_bin/llvm-objcopy" >> "$GITHUB_ENV"
+    - name: Save static LLVM and lld
+      if: steps.restore.outputs.cache-hit != 'true'
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: ${{ runner.tool_cache }}/scriptc-lld/22.1.8/${{ runner.arch }}
+        key: scriptc-lld-22.1.8-${{ runner.arch }}-v1-${{ hashFiles('scripts/toolchain.sha256', 'scripts/build-static-lld.mjs', 'native/llvm-codegen/llvm-dist.mjs') }}

@@ -15,18 +15,23 @@ import { compile } from "@scriptc/compiler";
 const execFileAsync = promisify(execFile);
 const repoRoot = join(import.meta.dirname, "../..");
 const require = createRequire(import.meta.url);
-
-const helperPackage = (() => {
+// The harness directory is not the compiler package: resolve the optional
+// platform packages the way the compiler resolves them, through its own
+// manifest. A workspace install links them beside @scriptc/compiler, not
+// beside this test.
+const compilerRequire = createRequire(require.resolve("@scriptc/compiler"));
+const resolvePlatform = (name: string): string | null => {
   try {
-    return require.resolve("@scriptc/llvm-linux-x64-gnu/package.json");
+    return compilerRequire.resolve(`${name}/package.json`);
   } catch {
     return null;
   }
-})();
+};
+const helperPackage = resolvePlatform("@scriptc/llvm-linux-x64-gnu");
 const helper =
   helperPackage === null ? null : join(dirname(helperPackage), "bin", "scriptc-llvm-codegen");
-const packRoot =
-  helperPackage === null ? null : join(repoRoot, "packages", "runtime-linux-x64-gnu");
+const runtimePackage = resolvePlatform("@scriptc/runtime-linux-x64-gnu");
+const packRoot = runtimePackage === null ? null : dirname(runtimePackage);
 const sysroot = packRoot === null ? null : join(packRoot, "artifacts", "sysroot");
 const clang = (() => {
   for (const directory of (process.env["PATH"] ?? "").split(":")) {
@@ -43,15 +48,19 @@ const ldLld =
     : [dirname(clang), ...(process.env["PATH"] ?? "").split(":")]
         .map((directory) => join(directory, "ld.lld"))
         .find((candidate) => existsSync(candidate));
-const supported =
+/** The helper and the pack's sysroot: what this test exists to exercise. */
+const helperReady =
   process.platform === "linux" &&
   process.arch === "x64" &&
   helper !== null &&
   existsSync(helper) &&
   sysroot !== null &&
-  existsSync(join(sysroot, "Scrt1.o")) &&
-  clang !== null &&
-  ldLld !== undefined;
+  existsSync(join(sysroot, "Scrt1.o"));
+/** A driver with the same linker engine, for the parity comparison. */
+const supported = helperReady && clang !== null && ldLld !== undefined;
+/** The dedicated CI lane sets this: a missing helper is a lane failure, not a
+ * skip. */
+const required = process.env["SCRIPTC_REQUIRE_BUNDLED_PARITY"] === "1";
 
 const cacheDir = join(repoRoot, "node_modules/.cache/scriptc-tests/bundled-link-parity");
 const HELLO = `console.log("hello", "world");\n`;
@@ -113,9 +122,15 @@ async function structure(binary: string) {
   };
 }
 
-test.runIf(supported)(
+test.runIf(supported || required)(
   "a bundled glibc link matches the clang+lld link's ELF structure",
   async () => {
+    if (!helperReady)
+      throw new Error(
+        "the bundled-link parity lane needs the @scriptc/llvm-linux-x64-gnu helper and the @scriptc/runtime-linux-x64-gnu sysroot",
+      );
+    // Without clang and ld.lld there is no driver link to compare against.
+    if (!supported) return;
     const driver = await build("driver", "0");
     const bundled = await build("bundled", "1");
     const [a, b] = await Promise.all([structure(driver), structure(bundled)]);

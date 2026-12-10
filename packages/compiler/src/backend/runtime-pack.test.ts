@@ -20,6 +20,7 @@ import {
 import { speedFlavorFallbackWarning, selectRuntimePackArtifacts } from "./runtime-pack-core.js";
 import { HUGE_TEXT_MIN_CODE_BYTES } from "./huge-text.js";
 import { createNativeLinkPlan } from "./link-plan.js";
+import { targetHasSysroot } from "../../../runtime-pack-common/scripts/sysroot.mjs";
 import {
   executableLinkerEnvironmentFingerprint,
   linkNativeExecutable,
@@ -1206,6 +1207,41 @@ describe("runtime pack sysroot", () => {
     expect(selected.sysroot).toEqual(sysroot);
     // A pack built without Zig carries no sysroot and selects none.
     expect(selectRuntimePackArtifacts(manifest, BASE, "release").sysroot).toBeUndefined();
+  });
+
+  test("Darwin and Windows sysroots are accepted", async () => {
+    const darwin = await fixture(MACOS_ARM64_TARGET);
+    const darwinSysroot = {
+      libc: "darwin",
+      version: "14.0",
+      files: [
+        artifact("libSystem.tbd", "libSystem.tbd"),
+        artifact("libcompiler_rt.a", "libcompiler_rt.a"),
+      ],
+    };
+    expect(() =>
+      parseRuntimePackManifest({ ...darwin.manifest, sysroot: darwinSysroot }),
+    ).not.toThrow();
+    const windows = await fixture(WINDOWS_X64_MSVC_TARGET);
+    const windowsSysroot = {
+      libc: "ucrt",
+      version: "10.0",
+      files: [
+        artifact("crt2.obj", "crt2.obj"),
+        artifact("libmingw32.lib", "libmingw32.lib"),
+        artifact("compiler_rt.lib", "compiler_rt.lib"),
+      ],
+    };
+    expect(() =>
+      parseRuntimePackManifest({ ...windows.manifest, sysroot: windowsSysroot }),
+    ).not.toThrow();
+  });
+
+  test("only targets whose C library comes from a pack build a sysroot", () => {
+    for (const name of ["linux-x64-gnu", "linux-arm64-musl", "macos-arm64", "windows-x64-msvc"])
+      expect(targetHasSysroot({ name }), name).toBe(true);
+    for (const name of ["ios-arm64", "ios-simulator-arm64", "android-arm64", "wasm32-wasi"])
+      expect(targetHasSysroot({ name }), name).toBe(false);
   });
 
   test("a malformed sysroot is refused", async () => {

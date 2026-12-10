@@ -221,23 +221,11 @@ jobs:
           else
             echo "::warning::$asset is not available from release $tag; the helper links LLVM's release archive"
           fi
-      # The macOS helpers link static lld libraries for the in-process
-      # linker; Homebrew's lld keg links them as dylibs. The llvm-dist
-      # workflow builds the archives from lld's sources against Homebrew's
-      # llvm@22 and attaches them to the same release.
-      - name: Select the static lld (macOS)
+      # The macOS helpers link lld in process. Homebrew's lld keg is shared and
+      # a Homebrew-linked helper would need LLVM's dylib at run time, so the
+      # static LLVM and lld come from the pinned source build (cached).
+      - uses: ./.github/actions/macos-lld
         if: matrix.lld_dist != ''
-        env:
-          ARCH: ${{ matrix.lld_dist }}
-        run: |
-          tag=$(node --input-type=module -e "import { LLVM_DIST_TAG } from './native/llvm-codegen/llvm-dist.mjs'; console.log(LLVM_DIST_TAG)")
-          asset=$(node --input-type=module -e "import { lldDistAsset } from './native/llvm-codegen/llvm-dist.mjs'; console.log(lldDistAsset(process.env.ARCH))")
-          base="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag"
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$asset" "$base/$asset"
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$asset.sha256" "$base/$asset.sha256"
-          (cd "$RUNNER_TEMP" && shasum -a 256 --check "$asset.sha256")
-          tar -xJf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP"
-          echo "SCRIPTC_HELPER_LLD_DIR=$RUNNER_TEMP/${asset%.tar.xz}/lib/cmake/lld" >> "$GITHUB_ENV"
       # A musl CLI ships tsc-ts's musl executable, and these jobs run on glibc
       # runners, where pnpm installs only the glibc platform packages.
       - name: Let pnpm install musl platform packages
@@ -270,6 +258,14 @@ jobs:
         run: |
           pnpm --filter @scriptc/${{ matrix.helper }} build:native
           pnpm --filter @scriptc/${{ matrix.runtime }} build:native
+      - name: Verify the macOS helper keeps no Homebrew runtime dependency
+        if: startsWith(matrix.platform, 'darwin')
+        run: |
+          helper="packages/${{ matrix.helper }}/bin/scriptc-llvm-codegen"
+          otool -L "$helper"
+          if otool -L "$helper" | grep -E '/(opt/homebrew|usr/local/opt)/'; then
+            echo "::error::$helper depends on a Homebrew library"; exit 1
+          fi
       - name: Build host helper for cross-libc bootstrap
         if: matrix.seed_helper != ''
         run: pnpm --filter @scriptc/${{ matrix.seed_helper }} build:native

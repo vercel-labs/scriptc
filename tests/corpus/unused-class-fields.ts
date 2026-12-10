@@ -46,3 +46,17 @@ console.log(typeof seen);
 
 console.log(Object.getOwnPropertyDescriptor(listed, "unused")?.value);
 console.log(Reflect.has(listed, "unused"));
+
+// A field read only by an expression-position increment keeps its slot.
+class Ticker {
+  count = 1;
+}
+const ticker = new Ticker();
+console.log(ticker.count++);
+console.log(ticker.count);
+
+// A record type that lives only in a value position survives field pruning.
+class Payload {
+  unused = 1;
+}
+console.log(new Payload() instanceof Payload, JSON.stringify({ alpha: 1 }));

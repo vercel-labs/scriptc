@@ -114,3 +114,38 @@ test("an orphaned record type is pruned", () => {
   expect(out.classes?.[0]?.fields).toEqual([]);
   expect(out.records).toEqual([]);
 });
+
+test("an expression-position increment keeps its field", () => {
+  const increment: IrExpr = {
+    loc,
+    kind: "fieldIncDec",
+    op: "+",
+    prefix: false,
+    obj: ref("this.0"),
+    className: "%C",
+    field: "count",
+    fieldDyn: false,
+    type: F64,
+  };
+  const input = mod(cls(["count"]), [
+    { loc, kind: "exprStmt", expr: increment },
+    { loc, kind: "exprStmt", expr: increment },
+  ]);
+  expect(dropUnusedClassFields(input).classes?.[0]?.fields.map((f) => f.name)).toEqual(["count"]);
+});
+
+test("a record that lives only in an expression survives pruning", () => {
+  const literal: IrExpr = {
+    loc,
+    kind: "recordLit",
+    fields: [{ name: "alpha", value: num(1) }],
+    type: { kind: "record", shapeId: "r0" },
+  };
+  const input: IrModule = {
+    ...mod(cls(["unused"]), [set("unused", num(1)), { loc, kind: "exprStmt", expr: literal }]),
+    records: [{ id: "r0", fields: [{ name: "alpha", type: F64 }] }],
+  };
+  const out = dropUnusedClassFields(input);
+  expect(out.classes?.[0]?.fields).toEqual([]);
+  expect(out.records?.map((record) => record.id)).toEqual(["r0"]);
+});

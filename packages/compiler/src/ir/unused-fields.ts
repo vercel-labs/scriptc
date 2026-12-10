@@ -21,7 +21,7 @@
  * afterwards. Library builds keep their layout: an embedder reads it
  * across the boundary. */
 import type { IrClassDef, IrExpr, IrFunction, IrModule, IrStmt, IrType } from "./ir.js";
-import { everyStmtList, transformStmtList } from "./traverse.js";
+import { everyModuleNode, everyStmtList, transformStmtList } from "./traverse.js";
 
 /** Type ids named by the module's slots and contracts. */
 export function dropUnusedClassFields(mod: IrModule): IrModule {
@@ -51,7 +51,7 @@ export function dropUnusedClassFields(mod: IrModule): IrModule {
         return true;
       },
       expr: (expr) => {
-        if (expr.kind === "fieldGet")
+        if (expr.kind === "fieldGet" || expr.kind === "fieldIncDec")
           fieldGets.set(
             key(expr.className, expr.field),
             (fieldGets.get(key(expr.className, expr.field)) ?? 0) + 1,
@@ -316,14 +316,22 @@ function pruneTypes(
   const note = (type: IrType | undefined): void => {
     if (type !== undefined) queue.push(type);
   };
-  for (const fn of mod.functions) {
-    for (const param of [...fn.params, ...(fn.captures ?? []), ...(fn.classCaptures ?? [])])
-      note(param.type);
-    note(fn.returnType);
-    for (const local of fn.locals) note(local.type);
-  }
-  for (const global of mod.globals ?? []) note(global.type);
-  for (const cls of mod.classes ?? []) for (const field of cls.fields) note(field.type);
+  // Every typed slot outside the record and union definitions themselves:
+  // expressions (including temporaries that live only in a value position),
+  // statements, locals, parameters, captures, globals and class metadata.
+  // The definitions' own bodies are reached only through the fixed point
+  // below, so an unused shape stays prunable.
+  everyModuleNode(
+    { ...mod, records: [], unions: [] },
+    {
+      expr: () => true,
+      stmt: () => true,
+      type: (type) => {
+        note(type);
+        return true;
+      },
+    },
+  );
   while (queue.length > 0) {
     const type = queue.pop()!;
     switch (type.kind) {

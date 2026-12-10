@@ -3438,7 +3438,13 @@ function lowerVarDeclarator(
   // `const x = dynValue as T` whose every use reads a declared member
   // (dyn-cast-bindings.ts): the probe and its hidden locals belong to the
   // enclosing statement list, where the reads that consult them live.
-  if (ts.isIdentifier(decl.name) && lenientDynCastBinding(lowerer, decl)) {
+  if (
+    ts.isIdentifier(decl.name) &&
+    !isVarDeclared(decl) &&
+    lenientDynCastBinding(lowerer, decl)
+  ) {
+    // A `var` hoists to the function; the lenient storage lives in the
+    // declaring statement list, so var bindings keep the checked conversion.
     const global = lowerer.globalOf(decl.name) ?? null;
     const stmts = lenientCastBindingStatements(lowerer, decl, decl.name.text, isLet, global);
     if (stmts !== null) {
@@ -8275,6 +8281,13 @@ function lenientCastBindingStatements(
       init: { kind: "boolLit", value: true, type: BOOL, loc },
       loc,
     },
+    // The probe assigns the typed record inside the catch region. Only a
+    // declaration registers the local's slot for scope cleanup, and an
+    // assignment alone moves the conversion result out of temporary
+    // cleanup, so the record and everything it holds would leak on every
+    // return. The empty initializer keeps the slot null until the fit
+    // branch stores it; the release at scope end answers null.
+    { kind: "varDecl", localId: record.id, init: null, loc },
     {
       kind: "tryCatch",
       tryBody: [
@@ -8985,7 +8998,11 @@ export function lowerVarDecl(
   // `const x = dynValue as T` whose every use reads a declared member:
   // TypeScript erases the assertion, so the binding holds the dynamic value
   // and each read answers the member's actual value (dyn-cast-bindings.ts).
-  if (ts.isIdentifier(decl.name) && lenientDynCastBinding(lowerer, decl)) {
+  if (
+    ts.isIdentifier(decl.name) &&
+    !isVarDeclared(decl) &&
+    lenientDynCastBinding(lowerer, decl)
+  ) {
     const stmts = lenientCastBindingStatements(lowerer, decl, decl.name.text, isLet, null);
     if (stmts !== null) return { kind: "block", body: stmts, loc: locOf(decl) };
   }

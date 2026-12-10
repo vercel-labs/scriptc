@@ -88,6 +88,11 @@ export interface FunctionSites {
   /** A consumer argument whose static type cannot say which class it may
    * hold (a dynamic or untyped JavaScript value). */
   viewReadOpen: boolean;
+  /** Argument types of prototype-reflection calls (`Object.getPrototypeOf`
+   * and `Reflect.getPrototypeOf`), once per type key. */
+  reflectArgs: IrType[];
+  /** A reflection call's argument cannot name the class it holds. */
+  reflectOpen: boolean;
   /** JSON.stringify value arguments whose call has no replacer: only the
    * class's `toJSON` accessor is observed (the hook is looked up on the
    * instance before any field is read), not every accessor. */
@@ -99,6 +104,13 @@ export interface FunctionSites {
    * a reused unit's call still counts in an incremental rebuild. */
   jsonReplacer: boolean;
 }
+
+/** Calls that ask a dynamic value for its prototype; a class reached this
+ * way needs its reflected `%prototype.data`. */
+const REFLECT_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
+  "dyn.getPrototype",
+  "dyn.reflectGetPrototypeTarget",
+]);
 
 /** Intrinsics that inspect or copy their arguments: they may read a named
  * property off a materialized class view. `console.*` formats values,
@@ -195,6 +207,8 @@ function scanSites(statements: IrStmt[]): FunctionSites {
     caughtValues: false,
     viewReadArgs: [],
     viewReadOpen: false,
+    reflectArgs: [],
+    reflectOpen: false,
     toJsonArgs: [],
     toJsonOpen: false,
     jsonReplacer: false,
@@ -223,6 +237,18 @@ function scanSites(statements: IrStmt[]): FunctionSites {
     if (viewReadKeys.has(key)) return;
     viewReadKeys.add(key);
     sites.viewReadArgs.push(type);
+  };
+  const reflectKeys = new Set<string>();
+  const noteReflectArg = (expr: IrExpr): void => {
+    const type = staticTypeOf(expr);
+    if (type.kind === "dyn" || type.kind === "jsval") {
+      sites.reflectOpen = true;
+      return;
+    }
+    const key = typeKey(type);
+    if (reflectKeys.has(key)) return;
+    reflectKeys.add(key);
+    sites.reflectArgs.push(type);
   };
   const isDynUndefined = (expr: IrExpr | undefined): boolean =>
     expr?.kind === "dynFrom" && expr.value.kind === "unitLit" && expr.value.unit === "undefined";
@@ -382,6 +408,7 @@ function scanSites(statements: IrStmt[]): FunctionSites {
         case "libCall":
           if (expr.fn === "dyn.classBasePrototype") sites.basePrototypes = true;
           if (DISPATCH_LIB_CALLS.has(expr.fn)) sites.dispatches = true;
+          if (REFLECT_LIB_FNS.has(expr.fn)) for (const arg of expr.args) noteReflectArg(arg);
           break;
       }
       return true;
@@ -412,6 +439,8 @@ function sameSites(left: FunctionSites, right: FunctionSites): boolean {
     left.caughtValues === right.caughtValues &&
     left.viewReadOpen === right.viewReadOpen &&
     sameList(left.viewReadArgs, right.viewReadArgs, (a, b) => a === b) &&
+    left.reflectOpen === right.reflectOpen &&
+    sameList(left.reflectArgs, right.reflectArgs, (a, b) => a === b) &&
     left.toJsonOpen === right.toJsonOpen &&
     left.jsonReplacer === right.jsonReplacer &&
     sameList(left.toJsonArgs, right.toJsonArgs, (a, b) => a === b)

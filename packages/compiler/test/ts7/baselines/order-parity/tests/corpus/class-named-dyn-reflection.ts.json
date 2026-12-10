@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/class-named-dyn-reflection.ts"
+ ],
+ "diags": []
+}

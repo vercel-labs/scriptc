@@ -544,6 +544,13 @@ interface PropertyDispatch {
    * value that is neither a class capsule nor a function, whose bag is the
    * value. */
   plain?: { tail: readonly IrStmt[]; access: IrStmt[] };
+  /** The static receiver types of the sites this helper answers, once per
+   * type key. A class branch is emitted only for a class one of them can
+   * hold. */
+  receiverTypes?: Map<string, IrType>;
+  /** Some site's receiver is typed only at run time, so every class branch
+   * stays. */
+  receiverOpen?: boolean;
 }
 
 export function classInstanceOf(
@@ -2254,6 +2261,11 @@ export class ClassDynamicDispatch {
   private viewReadAll = false;
   /** The type keys the view-read demand walk already visited. */
   private readonly viewReadTypesSeen = new Set<string>();
+  /** The classes a prototype-reflection call can reach, with descendants. */
+  private readonly reflectClasses = new Set<string>();
+  /** A reflection argument's static type cannot name the class it holds. */
+  private reflectAll = false;
+  private readonly reflectTypesSeen = new Set<string>();
   /** The classes a no-replacer JSON.stringify observes: only their `toJSON`
    * accessor is demanded (the hook is looked up before any field read). */
   private readonly toJsonClasses = new Set<string>();
@@ -3537,6 +3549,16 @@ export class ClassDynamicDispatch {
       const found = this.sites.of(fn);
       for (const type of found.viewReadArgs) this.noteViewReadDemand(lowerer, type);
       if (found.viewReadOpen) this.viewReadAll = true;
+      // Generated helpers' own dynamic fallbacks are not reflection sites:
+      // the dispatch prototype helper walks dyn.getPrototype over every
+      // boxed class, and reading that as demand would emit tables for the
+      // whole program. Exclude this pass's helper functions by identity (no
+      // name heuristic: a user class named dyn, obj or dict names its own
+      // methods the same way); source closures are never in the set.
+      if (!this.generated.has(fn)) {
+        for (const type of found.reflectArgs) this.noteReflectDemand(lowerer, type);
+        if (found.reflectOpen) this.reflectAll = true;
+      }
       for (const type of found.toJsonArgs) this.noteToJsonDemand(lowerer, type);
       // A replacer that may be a function can hand the serializer class
       // instances the root's type never mentions: their `toJSON` hooks are
@@ -3688,7 +3710,11 @@ export class ClassDynamicDispatch {
             (name) => lowerer.liftedFnNamed(name) !== undefined,
           );
       }
-      if (this.prototypeHelper && !this.prototypeClasses.has(className)) {
+      if (
+        this.prototypeHelper &&
+        !this.prototypeClasses.has(className) &&
+        this.reflectClassNeeded(className)
+      ) {
         this.prototypeClasses.add(className);
         const loc = this.prototypeHelper.loc;
         const type: IrType = { kind: "object", className };
@@ -5199,6 +5225,16 @@ export class ClassDynamicDispatch {
             lowerer.liftedFns.push(helper);
             changed = true;
           }
+          this.noteDispatchReceiver(
+            dispatch,
+            this.staticReceiverType(
+              reflect
+                ? (reflectRead ?? reflectWrite)!.args[0]!
+                : computedRead
+                  ? computedRead.value
+                  : (computedWrite ?? computedProbe)!.args[0]!,
+            ),
+          );
           return {
             kind: "call",
             callee: dispatch.fn.name,
@@ -5411,6 +5447,10 @@ export class ClassDynamicDispatch {
             lowerer.liftedFns.push(helper);
             changed = true;
           }
+          this.noteDispatchReceiver(
+            dispatch,
+            this.staticReceiverType(read ? read.value : write!.args[0]!),
+          );
           return {
             kind: "call",
             callee: dispatch.fn.name,
@@ -6127,6 +6167,13 @@ export class ClassDynamicDispatch {
         !isClassOwnEnumerableFieldName(dispatch.name) ||
         dispatch.name === "constructor" ||
         errorSlot;
+      // The member index is keyed by the receiver plans list; ask it about
+      // the unfiltered list (the cached array propertyReceivers returns), so
+      // a program with many dynamic names builds the index once.
+      const named = anyReceiver ? plans : receiversFor(plans, dispatch.name, "members");
+      const receivingPlans = named.filter((plan) =>
+        this.dispatchReceivesClass(lowerer, dispatch, plan.info.def.name),
+      );
       const skips = (plan: PropertyReceiver): boolean =>
         !isClassOwnEnumerableFieldName(dispatch.name) ||
         (!(plan.info.builtinStream !== undefined && streamProperty(dispatch.name)) &&
@@ -6139,14 +6186,7 @@ export class ClassDynamicDispatch {
           !(errorSlot && lowerer.isSubclassOf(plan.info.def.name, "%Error")) &&
           !findMethodOn(lowerer, plan.info, `get:${dispatch.name}`) &&
           !findMethodOn(lowerer, plan.info, `set:${dispatch.name}`));
-      const selected = anyReceiver ? plans : receiversFor(plans, dispatch.name, "members");
-      if (
-        CHECK_CANDIDATES &&
-        plans.some(
-          (plan) => !dispatch.classes.has(plan.key) && !skips(plan) && !selected.includes(plan),
-        )
-      )
-        throw new InternalCompilerError(`indexed receivers for ${dispatch.name} differ`);
+      const selected = receivingPlans;
       for (const plan of selected) {
         const { info } = plan;
         // Classes answered in an earlier pass skip the member lookups.
@@ -6195,7 +6235,9 @@ export class ClassDynamicDispatch {
       if (!dispatch.instances) continue;
       // Array subclasses are in the plans too (an Array subclass instance
       // keeps no property bag of its own; the PR's branch below handles it).
-      const plans = this.propertyReceivers(lowerer, true, true, true);
+      const plans = this.propertyReceivers(lowerer, true, true, true).filter((plan) =>
+        this.dispatchReceivesClass(lowerer, dispatch, plan.info.def.name),
+      );
       // The classes that get a table of their own for this dispatch, which a
       // class may delegate to.
       const tableClasses = new Set(plans.map((plan) => plan.info.def.name));
@@ -9047,6 +9089,104 @@ export class ClassDynamicDispatch {
   /** Whether a boxed class needs a checked-view accessor table. */
   private viewAccessorsNeeded(className: string): boolean {
     return this.viewReadAll || this.viewReadClasses.has(className);
+  }
+
+  /** Records which classes a prototype-reflection call can ask for. Only a
+   * class the program can reflect on needs `%prototype.data`; an untyped
+   * argument keeps every class's. */
+  private noteReflectDemand(lowerer: Lowerer, type: IrType): void {
+    if (this.reflectAll) return;
+    const key = typeKey(type);
+    if (this.reflectTypesSeen.has(key)) return;
+    this.reflectTypesSeen.add(key);
+    switch (type.kind) {
+      case "dyn":
+      case "jsval":
+        this.reflectAll = true;
+        return;
+      case "object":
+        this.reflectClasses.add(type.className);
+        for (const name of this.viewReadDescendantNames(lowerer, type.className))
+          this.reflectClasses.add(name);
+        return;
+      case "union":
+        for (const arm of lowerer.unions.get(type.unionId)?.arms ?? [])
+          this.noteReflectDemand(lowerer, arm);
+        return;
+      default:
+        return;
+    }
+  }
+
+  private reflectClassNeeded(className: string): boolean {
+    return this.reflectAll || this.reflectClasses.has(className);
+  }
+
+  /** The static type of a dispatch site's receiver, through the `dynFrom`
+   * boundary the helper parameter sits behind. */
+  private staticReceiverType(receiver: IrExpr): IrType {
+    let value = receiver;
+    for (let steps = 0; steps < 8; steps++) {
+      if (value.kind === "dynFrom") value = value.value;
+      else if (value.kind === "seqExpr") value = value.result;
+      else break;
+    }
+    return value.type;
+  }
+
+  /** Records the static type of a property dispatch site's receiver. The
+   * dispatch helper is shared by every site with the same name and write
+   * mode, so one dynamic or untyped receiver keeps every class branch. */
+  private noteDispatchReceiver(
+    dispatch: Pick<PropertyDispatch, "receiverTypes" | "receiverOpen">,
+    type: IrType,
+  ): void {
+    const value: IrType = type;
+    // The receiver a dispatch helper takes is a DYN parameter; the site's
+    // static type is the value the conversion wrapped.
+    if (value.kind === "dyn" || value.kind === "jsval") {
+      dispatch.receiverOpen = true;
+      return;
+    }
+    dispatch.receiverTypes ??= new Map();
+    dispatch.receiverTypes.set(typeKey(value), value);
+  }
+
+  /** Whether a dispatch helper's sites can receive an instance of
+   * `className` (or a subclass of it). An unrecognized receiver keeps the
+   * branch. */
+  private dispatchReceivesClass(
+    lowerer: Lowerer,
+    dispatch: Pick<PropertyDispatch, "receiverTypes" | "receiverOpen">,
+    className: string,
+  ): boolean {
+    if (dispatch.receiverOpen === true) return true;
+    const types = dispatch.receiverTypes;
+    if (types === undefined || types.size === 0) return true;
+    const seen = new Set<string>();
+    const holds = (type: IrType): boolean => {
+      const key = typeKey(type);
+      if (seen.has(key)) return false;
+      seen.add(key);
+      switch (type.kind) {
+        case "object":
+          return type.className === className || lowerer.isSubclassOf(className, type.className);
+        // An Array (or other built-in) subclass instance keeps the built-in's
+        // static type; the class branches answer its getters and methods.
+        case "array":
+        case "map":
+        case "set":
+        case "promise":
+        case "bytes":
+          return true;
+        case "union":
+          return (lowerer.unions.get(type.unionId)?.arms ?? []).some(holds);
+        default:
+          return false;
+      }
+    };
+    for (const type of types.values()) if (holds(type)) return true;
+    return false;
   }
 
   /** propertyReceivers results by mode, with the class graph they were

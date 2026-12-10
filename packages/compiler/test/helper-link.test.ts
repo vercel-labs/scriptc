@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { connect } from "node:net";
@@ -9,6 +9,7 @@ import { afterEach, describe, expect, test } from "vitest";
 import { nativeCodegenTarget, nativeHelperForTarget } from "../src/backend/targets.js";
 
 const target = nativeCodegenTarget();
+const nativeTarget = nativeCodegenTarget()!;
 const helperSpec = target === null ? null : nativeHelperForTarget(target);
 const executableName =
   process.platform === "win32" ? "scriptc-llvm-codegen.exe" : "scriptc-llvm-codegen";
@@ -123,6 +124,51 @@ describe.runIf(helper !== null)("the helper's in-process lld", () => {
     ) as { features?: string[] };
     expect(version.features).toContain("lld-link");
   });
+
+  test("advertises emit-and-link and links its own outputs", async () => {
+    const version = JSON.parse(
+      execFileSync(helper!, ["version", "--format=json"], { encoding: "utf8" }),
+    ) as { features?: string[] };
+    expect(version.features).toContain("emit-and-link");
+    const dir = await mkdtemp(join(tmpdir(), "scriptc-helper-emit-link-"));
+    dirs.push(dir);
+    const input = join(dir, "main.ll");
+    const output = join(dir, "main.o");
+    writeFileSync(input, "define i32 @main() {\n  ret i32 0\n}\n");
+    // A version request stands in for the link line: it proves the command
+    // ran after emission without needing a runtime pack on this host.
+    const child = spawn(
+      helper!,
+      [
+        "emit-and-link",
+        "--input",
+        input,
+        "--output",
+        output,
+        "--filetype",
+        "obj",
+        "--target",
+        nativeTarget.llvmTriple,
+        "--opt-level",
+        "0",
+        "--relocation-model",
+        "pic",
+        "--diagnostic-format",
+        "json",
+        "--link-flavor",
+        flavor,
+        "--",
+        ...versionArgs,
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+    children.push(child);
+    let stdout = "";
+    child.stdout!.on("data", (chunk: Buffer) => (stdout += chunk.toString("utf8")));
+    expect(await exitOf(child)).toBe(0);
+    expect(existsSync(output)).toBe(true);
+    expect(stdout.length).toBeGreaterThan(0);
+  }, 30_000);
 
   test("runs a link in one shot", async () => {
     const child = spawn(helper!, ["link", flavor, "--", ...versionArgs], {

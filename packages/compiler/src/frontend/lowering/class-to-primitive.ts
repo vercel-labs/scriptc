@@ -111,12 +111,6 @@ function numberOfPrimitive(
   operator: "Number" | "unary plus",
 ): IrExpr {
   const loc = value.loc;
-  if (operator === "unary plus" && mayBeBigint(lowerer, value.type))
-    lowerer.unsupported(
-      "SC1090",
-      node,
-      "unary plus of class instances whose conversion can return a bigint",
-    );
   switch (value.type.kind) {
     case "f64":
       return value;
@@ -132,26 +126,21 @@ function numberOfPrimitive(
         loc,
       };
     case "bigint":
-      return { kind: "libCall", fn: "bigint.toF64", args: [value], type: F64, loc };
-    default:
-      if (!lowerer.dynConvertible(value.type))
-        lowerer.unsupported("SC1090", node, "number conversions of this class's primitive value");
-      return {
-        kind: "libCall",
-        fn: "dyn.numberConstructor",
-        args: [lowerer.coerceToExpected(value, DYN)],
-        type: F64,
-        loc,
-      };
+      // Number() converts the BigInt; unary plus is ToNumber, which throws
+      // instead, as the checked-dynamic conversion below does.
+      if (operator === "Number")
+        return { kind: "libCall", fn: "bigint.toF64", args: [value], type: F64, loc };
+      break;
   }
-}
-
-function mayBeBigint(lowerer: Lowerer, type: IrType): boolean {
-  if (type.kind === "bigint") return true;
-  return (
-    type.kind === "union" &&
-    lowerer.unions.get(type.unionId)?.arms.some((arm) => arm.kind === "bigint") === true
-  );
+  if (!lowerer.dynConvertible(value.type))
+    lowerer.unsupported("SC1090", node, "number conversions of this class's primitive value");
+  return {
+    kind: "libCall",
+    fn: operator === "unary plus" ? "dyn.toNumberCoerce" : "dyn.numberConstructor",
+    args: [lowerer.coerceToExpected(value, DYN)],
+    type: F64,
+    loc,
+  };
 }
 
 function classConversion(

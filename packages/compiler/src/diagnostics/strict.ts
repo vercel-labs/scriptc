@@ -12,8 +12,6 @@
  * separate them). It silences only that code at that line, and only under
  * strict mode: the ordinary warning output never consults it.
  */
-import { createRequire } from "node:module";
-import type ts from "typescript5";
 import type { ScrDiagnostic } from "./diagnostic.js";
 import type { SrcLoc } from "../ir/ir.js";
 import {
@@ -22,8 +20,6 @@ import {
   STRICT_DYNAMIC_TIER_CODE,
   strictDynamicTierDiag,
 } from "./dynamic-tier.js";
-
-const require = createRequire(import.meta.url);
 
 /** Whether strict mode promotes `code` to an error. */
 export function isStrictCode(code: string): boolean {
@@ -69,71 +65,341 @@ function lineOf(starts: readonly number[], offset: number): number {
   return low;
 }
 
-/** The spans of the tokens whose text can hold `//` or `/*` without opening a
- * comment: string, template, and regular expression literals and JSX text,
- * sorted by offset. TypeScript's parser classifies them, since only the
- * grammar decides whether a slash opens a regular expression (after the `)`
- * of an `if`, for example, it does). The parser is loaded on first use, so a
- * strict check over files without allow comments never pays for it. */
-function literalSpans(file: string, text: string): [number, number][] {
-  const parser = require("typescript5") as typeof ts;
-  const sourceFile = parser.createSourceFile(file, text, parser.ScriptTarget.Latest, true);
-  const spans: [number, number][] = [];
-  const stack: ts.Node[] = [sourceFile];
-  const pushChild = (child: ts.Node): void => {
-    stack.push(child);
-  };
-  while (stack.length > 0) {
-    const node = stack.pop()!;
-    switch (node.kind) {
-      case parser.SyntaxKind.StringLiteral:
-      case parser.SyntaxKind.NoSubstitutionTemplateLiteral:
-      case parser.SyntaxKind.TemplateHead:
-      case parser.SyntaxKind.TemplateMiddle:
-      case parser.SyntaxKind.TemplateTail:
-      case parser.SyntaxKind.RegularExpressionLiteral:
-      case parser.SyntaxKind.JsxText:
-        spans.push([node.getStart(sourceFile), node.end]);
-        continue;
-    }
-    parser.forEachChild(node, pushChild);
-  }
-  return spans.sort((x, y) => x[0] - y[0]);
+/** Keywords after which a slash opens a regular expression. */
+const REGEX_AFTER_KEYWORD = new Set([
+  "await",
+  "case",
+  "delete",
+  "do",
+  "else",
+  "in",
+  "instanceof",
+  "new",
+  "of",
+  "return",
+  "throw",
+  "typeof",
+  "void",
+  "yield",
+]);
+
+/** The keywords whose parenthesized head is followed by a statement, where a
+ * slash opens a regular expression: `if (ready) /x/.test(text)`. */
+const CONTROL_KEYWORD = new Set(["for", "if", "while", "with"]);
+
+/** How deep a template expression or JSX element may nest before the scan
+ * stops reading the rest of the file: a pathological source must not recurse
+ * without bound. */
+const NESTING_LIMIT = 200;
+
+function isNameStart(ch: string): boolean {
+  return /[A-Za-z_$\u0080-\uffff]/.test(ch);
 }
 
-/** The `//` comment body that starts on each line of `file`. Every literal
- * span is skipped whole, so a `//` or a `/*` is read as a comment only where
- * the parser left it outside a token. Each comment belongs to the line its
- * `//` sits on. */
+function isNamePart(ch: string): boolean {
+  return /[A-Za-z0-9_$\u0080-\uffff]/.test(ch);
+}
+
+function isLineTerminator(ch: string): boolean {
+  return ch === "\n" || ch === "\r" || ch === "\u2028" || ch === "\u2029";
+}
+
+/** The `//` comment body that starts on each line of `file`. The scan skips
+ * the tokens whose text can hold `//` or `/*` without opening a comment:
+ * string, template, and regular expression literals, and JSX text. Only the
+ * grammar decides whether a slash opens a regular expression, so the scan
+ * follows the token before it and the `)` that closes a control statement's
+ * head. Each comment belongs to the line its `//` sits on, and a line with
+ * more than one keeps the first. */
 function scanComments(file: string, text: string): SourceComments {
   const starts = lineStarts(text);
   const bodies = new Map<number, string>();
-  // A file without an allow comment allows nothing: skip the parse.
+  // A file without an allow comment allows nothing: skip the scan.
   if (!text.includes("scriptc-allow")) return { starts, bodies };
-  const spans = literalSpans(file, text);
-  let next = 0;
+  const n = text.length;
+  const jsx = /\.(?:jsx|tsx)$/i.test(file);
   let i = text.startsWith("#!") ? lineEnd(text, 0) : 0;
-  while (i < text.length) {
-    while (next < spans.length && spans[next]![1] <= i) next++;
-    const span = spans[next];
-    if (span !== undefined && span[0] <= i) {
-      i = span[1];
-      continue;
-    }
-    if (text[i] === "/" && text[i + 1] === "/") {
-      const end = lineEnd(text, i + 2);
-      const line = lineOf(starts, i);
-      if (!bodies.has(line)) bodies.set(line, text.slice(i + 2, end));
-      i = end;
-      continue;
-    }
-    if (text[i] === "/" && text[i + 1] === "*") {
-      const end = text.indexOf("*/", i + 2);
-      i = end < 0 ? text.length : end + 2;
-      continue;
-    }
+  /** Whether a slash here opens a regular expression: true unless the token
+   * before it can end an expression. */
+  let regexAllowed = true;
+  /** Whether the next `(` opens a control statement's head. */
+  let controlNext = false;
+  /** The control-statement marks of the open `(` groups, innermost last. */
+  const controlParens: boolean[] = [];
+  /** Recursive nesting of templates and JSX, and whether it ran too deep. */
+  let nesting = 0;
+  let over = false;
+
+  /** Skips a quoted string, including a line continuation. */
+  const string = (quote: string): void => {
     i++;
-  }
+    while (i < n) {
+      const ch = text[i]!;
+      if (ch === "\\") {
+        i += text[i + 1] === "\r" && text[i + 2] === "\n" ? 3 : 2;
+        continue;
+      }
+      if (ch === quote) {
+        i++;
+        return;
+      }
+      if (isLineTerminator(ch)) return;
+      i++;
+    }
+  };
+
+  /** Skips a number's digits, exponent, and type suffix. */
+  const number = (): void => {
+    while (i < n && /[0-9A-Za-z_.]/.test(text[i]!)) i++;
+  };
+
+  /** Skips a template's text, and the expressions its `${` opens. */
+  const template = (): void => {
+    while (i < n) {
+      const ch = text[i]!;
+      if (ch === "\\") {
+        i += text[i + 1] === "\r" && text[i + 2] === "\n" ? 3 : 2;
+        continue;
+      }
+      if (ch === "`") {
+        i++;
+        regexAllowed = false;
+        return;
+      }
+      if (ch === "$" && text[i + 1] === "{") {
+        if (nesting >= NESTING_LIMIT) {
+          over = true;
+          i = n;
+          return;
+        }
+        i += 2;
+        nesting++;
+        code(true);
+        nesting--;
+        regexAllowed = false;
+        continue;
+      }
+      i++;
+    }
+  };
+
+  /** Skips a regular expression literal and its flags. */
+  const regex = (): void => {
+    i++;
+    let inClass = false;
+    while (i < n) {
+      const ch = text[i]!;
+      if (ch === "\\") {
+        i += 2;
+        continue;
+      }
+      if (isLineTerminator(ch)) break;
+      if (ch === "[") inClass = true;
+      else if (ch === "]") inClass = false;
+      else if (ch === "/" && !inClass) {
+        i++;
+        break;
+      }
+      i++;
+    }
+    while (i < n && isNamePart(text[i]!)) i++;
+    regexAllowed = false;
+  };
+
+  /** Skips JSX children up to and including the closing tag. */
+  const jsxChildren = (): void => {
+    while (i < n) {
+      const ch = text[i]!;
+      if (ch === "<") {
+        if (text[i + 1] === "/") {
+          const end = text.indexOf(">", i);
+          i = end < 0 ? n : end + 1;
+          regexAllowed = false;
+          return;
+        }
+        jsxElement();
+        continue;
+      }
+      if (ch === "{") {
+        i++;
+        nesting++;
+        code(true);
+        nesting--;
+        continue;
+      }
+      i++;
+    }
+  };
+
+  /** Skips a JSX element or fragment from its `<`, text and children
+   * included, and reports whether the text was one. */
+  const jsxElement = (): boolean => {
+    const start = i;
+    i++;
+    if (text[i] === ">") {
+      i++;
+      jsxChildren();
+      return true;
+    }
+    if (!isNameStart(text[i] ?? "")) {
+      i = start + 1;
+      return false;
+    }
+    while (i < n && (isNamePart(text[i]!) || text[i] === "." || text[i] === ":" || text[i] === "-"))
+      i++;
+    for (;;) {
+      const ch = text[i];
+      if (ch === undefined) {
+        i = start + 1;
+        return false;
+      }
+      if (ch === ">") {
+        i++;
+        if (nesting >= NESTING_LIMIT) {
+          over = true;
+          i = n;
+          return true;
+        }
+        nesting++;
+        jsxChildren();
+        nesting--;
+        return true;
+      }
+      if (ch === "/" && text[i + 1] === ">") {
+        i += 2;
+        regexAllowed = false;
+        return true;
+      }
+      // `<T,>(value: T) => value` and `<T extends U>(value: T) => value` are
+      // type parameter lists, not tags.
+      if (
+        ch === "," ||
+        (isNameStart(ch) && text.startsWith("extends", i) && !isNamePart(text[i + 7] ?? ""))
+      ) {
+        i = start + 1;
+        return false;
+      }
+      if (ch === '"' || ch === "'") {
+        i++;
+        while (i < n && text[i] !== ch) i++;
+        if (i < n) i++;
+        continue;
+      }
+      if (ch === "{") {
+        i++;
+        nesting++;
+        code(true);
+        nesting--;
+        continue;
+      }
+      i++;
+    }
+  };
+
+  /** Scans code from `i`, recording each `//` comment body by line. With
+   * `closeAtBrace`, returns just after the `}` that closes the level the
+   * caller opened: a template's `${` or a JSX expression container. */
+  const code = (closeAtBrace: boolean): void => {
+    let depth = 0;
+    while (i < n && !over) {
+      const ch = text[i]!;
+      if (ch === " " || ch === "\t" || ch === "\f" || ch === "\v" || isLineTerminator(ch)) {
+        i++;
+        continue;
+      }
+      if (ch === "/" && text[i + 1] === "/") {
+        const end = lineEnd(text, i + 2);
+        const line = lineOf(starts, i);
+        if (!bodies.has(line)) bodies.set(line, text.slice(i + 2, end));
+        i = end;
+        continue;
+      }
+      if (ch === "/" && text[i + 1] === "*") {
+        const end = text.indexOf("*/", i + 2);
+        i = end < 0 ? n : end + 2;
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        string(ch);
+        regexAllowed = false;
+        continue;
+      }
+      if (ch === "`") {
+        i++;
+        template();
+        continue;
+      }
+      if (ch === "/" && regexAllowed) {
+        regex();
+        continue;
+      }
+      if (
+        jsx &&
+        ch === "<" &&
+        regexAllowed &&
+        (isNameStart(text[i + 1] ?? "") || text[i + 1] === ">")
+      ) {
+        jsxElement();
+        continue;
+      }
+      if (isNameStart(ch)) {
+        const start = i;
+        while (i < n && isNamePart(text[i]!)) i++;
+        const name = text.slice(start, i);
+        controlNext = CONTROL_KEYWORD.has(name);
+        regexAllowed = REGEX_AFTER_KEYWORD.has(name);
+        continue;
+      }
+      if (/[0-9]/.test(ch) || (ch === "." && /[0-9]/.test(text[i + 1] ?? ""))) {
+        number();
+        regexAllowed = false;
+        controlNext = false;
+        continue;
+      }
+      if ((ch === "+" || ch === "-") && text[i + 1] === ch) {
+        i += 2;
+        regexAllowed = false;
+        controlNext = false;
+        continue;
+      }
+      if (ch === "(") {
+        controlParens.push(controlNext);
+        controlNext = false;
+        regexAllowed = true;
+        i++;
+        continue;
+      }
+      if (ch === ")") {
+        regexAllowed = controlParens.pop() ?? false;
+        controlNext = false;
+        i++;
+        continue;
+      }
+      if (ch === "{") {
+        depth++;
+        regexAllowed = true;
+        controlNext = false;
+        i++;
+        continue;
+      }
+      if (ch === "}") {
+        i++;
+        controlNext = false;
+        if (depth === 0 && closeAtBrace) {
+          regexAllowed = false;
+          return;
+        }
+        if (depth > 0) depth--;
+        regexAllowed = false;
+        continue;
+      }
+      regexAllowed = ch !== "]";
+      controlNext = false;
+      i++;
+    }
+  };
+
+  code(false);
   return { starts, bodies };
 }
 

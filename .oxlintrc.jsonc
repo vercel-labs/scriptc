@@ -353,7 +353,6 @@
         "packages/compiler/src/frontend/jsx-source.test.ts",
         "packages/compiler/src/frontend/npm-static-rewrite.ts",
         "packages/compiler/src/frontend/npm-static-bundled-cjs.ts",
-        "packages/compiler/src/diagnostics/strict.ts",
         "packages/compiler/src/library/semantic-source.ts",
         "packages/compiler/src/node-islands/effect-gate.ts",
         "packages/compiler/src/node-islands/tla-graph.ts",

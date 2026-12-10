@@ -201,33 +201,6 @@ function scanSites(statements: IrStmt[]): FunctionSites {
   };
   const valueKeys = new Set<string>();
   const viewReadKeys = new Set<string>();
-  /** Each local's initializer, for the hidden JSON callback slot a lowered
-   * `JSON.stringify` call passes as its replacer. A local the body assigns
-   * again has no single definition: a replacer it names may be the function
-   * an assignment stored, so it counts as unknown. */
-  const localInits = new Map<string, IrExpr>();
-  const writtenLocals = new Set<string>();
-  /** A replacer the IR names as an array (a property list) answers no
-   * values of its own. Anything else may be a function whose answers carry
-   * classes the root's type never names. */
-  const certainlyArrayReplacer = (expr: IrExpr): boolean => {
-    let value = expr;
-    for (let steps = 0; steps < 4; steps++) {
-      if (value.kind === "varRef") {
-        if (writtenLocals.has(value.localId)) return false;
-        const init = localInits.get(value.localId);
-        if (init === undefined) return false;
-        value = init;
-        continue;
-      }
-      if (value.kind === "dynFrom") {
-        value = value.value;
-        continue;
-      }
-      break;
-    }
-    return value.kind === "arrayLit" || value.type.kind === "array";
-  };
   /** The static type an open consumer sees through the `dynFrom` boundary it
    * necessarily crosses: a class instance handed to a builtin is wrapped in
    * `dynFrom`, whose DYNAMIC type says nothing about the class inside it. */
@@ -274,7 +247,11 @@ function scanSites(statements: IrStmt[]): FunctionSites {
   const openConsumerArgs = (expr: IrExpr): readonly IrExpr[] | null => {
     if (expr.kind === "intrinsic") return VIEW_READ_INTRINSIC.test(expr.name) ? expr.args : null;
     if (expr.kind !== "libCall") return null;
-    if (expr.fn === "json.stringifyValue" || expr.fn === "json.stringifyReplacer") {
+    if (
+      expr.fn === "json.stringifyValue" ||
+      expr.fn === "json.stringifyReplacer" ||
+      expr.fn === "json.stringifyArrayReplacer"
+    ) {
       if (isDynUndefined(expr.args[1])) return null;
       return [expr.args[0]!];
     }
@@ -290,9 +267,6 @@ function scanSites(statements: IrStmt[]): FunctionSites {
   };
   everyStmtList(statements, {
     stmt: (statement) => {
-      if (statement.kind === "assign") writtenLocals.add(statement.localId);
-      if (statement.kind === "varDecl" && statement.init != null)
-        localInits.set(statement.localId, statement.init);
       if (statement.kind === "throw" && statement.value.type.kind === "object") {
         const className = statement.value.type.className;
         if (!thrown.has(className)) {
@@ -307,12 +281,12 @@ function scanSites(statements: IrStmt[]): FunctionSites {
       return true;
     },
     expr: (expr) => {
-      if ((expr.kind === "assignExpr" || expr.kind === "incDec") && expr.localId !== undefined)
-        writtenLocals.add(expr.localId);
       for (const arg of openConsumerArgs(expr) ?? []) noteViewReadArg(arg);
       if (
         expr.kind === "libCall" &&
-        (expr.fn === "json.stringifyValue" || expr.fn === "json.stringifyReplacer") &&
+        (expr.fn === "json.stringifyValue" ||
+          expr.fn === "json.stringifyReplacer" ||
+          expr.fn === "json.stringifyArrayReplacer") &&
         expr.args[0] !== undefined
       ) {
         noteToJsonArg(expr.args[0]);
@@ -322,16 +296,18 @@ function scanSites(statements: IrStmt[]): FunctionSites {
         // static type names.
         const replacer = expr.args[1];
         if (
+          expr.fn !== "json.stringifyArrayReplacer" &&
           replacer !== undefined &&
-          !isDynUndefined(replacer) &&
-          !certainlyArrayReplacer(replacer)
+          !isDynUndefined(replacer)
         )
           sites.jsonReplacer = true;
       }
       if (
         expr.kind === "jsonStringify" ||
         (expr.kind === "libCall" &&
-          (expr.fn === "json.stringifyValue" || expr.fn === "json.stringifyReplacer"))
+          (expr.fn === "json.stringifyValue" ||
+            expr.fn === "json.stringifyReplacer" ||
+            expr.fn === "json.stringifyArrayReplacer"))
       )
         sites.serializes = true;
       if (

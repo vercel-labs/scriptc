@@ -7335,6 +7335,9 @@ export class Lowerer {
    * unwinds before the unit ends, and state that applying the unit's events
    * rebuilds. */
   static readonly unjournaled: readonly string[] = [
+    // A memo of the checker's write references per replacer binding: read
+    // only to classify a replacer, and the same answer on every build.
+    "arrayReplacerWritten",
     // The classes whose instances the program makes dynamic, settled by the
     // final class-dynamic-dispatch pass, and the String(instance) helper
     // names it generated: final-assembly state, not a unit's lowering.
@@ -9131,6 +9134,88 @@ export class Lowerer {
       this.closedProtocolInProgress.delete(type);
     }
   }
+
+  /** Whether a binding is assigned anywhere in the program after its
+   * declaration, nested functions included (the checker's own reference
+   * walk over the identifier). */
+  private bindingIsWritten(symbol: ts.Symbol, name: string): boolean {
+    let written = false;
+    const isWrite = (id: ts.Identifier): boolean => {
+      let node: ts.Node = id;
+      let parent = node.parent;
+      // A binding element / property assignment inside a destructuring
+      // target climbs to the assignment that writes it.
+      while (
+        parent !== undefined &&
+        (ts.isParenthesizedExpression(parent) ||
+          ts.isBindingElement(parent) ||
+          ts.isObjectLiteralExpression(parent) ||
+          ts.isArrayLiteralExpression(parent) ||
+          ts.isPropertyAssignment(parent) ||
+          ts.isSpreadElement(parent) ||
+          ts.isOmittedExpression(parent))
+      ) {
+        node = parent;
+        parent = node.parent;
+      }
+      if (parent === undefined) return false;
+      if (ts.isBinaryExpression(parent)) {
+        const op = parent.operatorToken.kind;
+        if (op >= ts.SyntaxKind.FirstAssignment && op <= ts.SyntaxKind.LastAssignment)
+          return parent.left === node;
+      }
+      if (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent))
+        return (
+          parent.operator === ts.SyntaxKind.PlusPlusToken ||
+          parent.operator === ts.SyntaxKind.MinusMinusToken
+        );
+      return false;
+    };
+    for (const sf of this.program.getSourceFiles()) {
+      if (written) break;
+      if (sf.isDeclarationFile) continue;
+      ts.walkPreorder(sf, (node) => {
+        if (written) return "stop";
+        if (!ts.isIdentifier(node) || node.text !== name) return undefined;
+        let at: ts.Symbol | undefined;
+        try {
+          at = this.checker.getSymbolAtLocation(node);
+        } catch {
+          at = undefined;
+        }
+        if (at === symbol && isWrite(node)) written = true;
+        return undefined;
+      });
+    }
+    return written;
+  }
+
+  /** Whether `node` is a property-list (array) replacer: its value is an
+   * array, and the binding it names is never assigned after its declaration
+   * — a write in any nested function or IIFE counts. An array literal or a
+   * const binding qualifies; anything else may be a function. */
+  isFixedArrayReplacer(node: ts.Expression): boolean {
+    let target: ts.Expression = node;
+    while (
+      ts.isParenthesizedExpression(target) ||
+      ts.isAsExpression(target) ||
+      ts.isTypeAssertion(target) ||
+      ts.isNonNullExpression(target)
+    )
+      target = target.expression;
+    const mapped = this.mapTypeOf(this.typeOf(target));
+    if (mapped === null || mapped.kind !== "array") return false;
+    if (ts.isArrayLiteralExpression(target)) return true;
+    if (!ts.isIdentifier(target)) return false;
+    const symbol = this.checker.getSymbolAtLocation(target);
+    if (symbol === undefined) return false;
+    const cached = this.arrayReplacerWritten.get(symbol);
+    const written = cached ?? this.bindingIsWritten(symbol, target.text);
+    if (cached === undefined) this.arrayReplacerWritten.set(symbol, written);
+    return !written;
+  }
+
+  private readonly arrayReplacerWritten = new Map<ts.Symbol, boolean>();
 
   /** The untyped island values the program stores where their origin is no
    * longer followed (class-protocols.ts, noteIslandEscapes). */

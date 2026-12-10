@@ -152,6 +152,7 @@ import {
 } from "../../ir/int32-slots.js";
 import { analyzeFinalFields, type FinalFields } from "../../ir/final-fields.js";
 import { foldConstantGlobals } from "../../ir/constant-globals.js";
+import { dropUnusedConstantGlobals } from "../../ir/unused-constants.js";
 import { dropUnwrittenPropertyBags } from "../../ir/property-bags.js";
 import { freezeInitOnlyGlobals } from "../../ir/init-only-globals.js";
 import { hoistFinalFieldReads } from "../../ir/field-values.js";
@@ -947,8 +948,9 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
                           inlineArraysPass(
                             options,
                             inlineExpressionFunctions(
-                              foldConstantGlobals(
-                                copyStableCaptures(
+                              dropUnusedConstantGlobals(
+                                foldConstantGlobals(
+                                  copyStableCaptures(
                                   resolveSelfCaptures(
                                     hoistFinalFieldReads(
                                       freezeInitOnlyGlobals(
@@ -968,6 +970,8 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
                                   nodes,
                                 ),
                                 nodes,
+                              ),
+                              nodes,
                               ),
                               nodes,
                             ),

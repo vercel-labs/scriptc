@@ -93,7 +93,11 @@ import {
   lowerRecordMemberDelete,
 } from "./expressions/erased-delete.js";
 import { declaresHoistedBinding, staticCondition } from "./static-typeof.js";
-import { conditionRunsNothing, constantCondition } from "./constant-conditions.js";
+import {
+  conditionRunsNothing,
+  constantCondition,
+  pureConstantCondition,
+} from "./constant-conditions.js";
 import {
   builtinPolyfillGuard,
   isBuiltinPolyfillEarlyExit,
@@ -2802,7 +2806,7 @@ export function lowerStmt(lowerer: Lowerer, stmt: ts.Statement): IrStmt | IrStmt
       stmt.elseStatement,
       declaresHoistedBinding,
     );
-    const cond: IrExpr =
+    const lowerTest = (): IrExpr =>
       polyfill === null || !polyfill.pure
         ? lowerer.lowerCondition(test)
         : { kind: "boolLit", value: polyfill.value, type: BOOL, loc: locOf(test) };
@@ -2819,6 +2823,13 @@ export function lowerStmt(lowerer: Lowerer, stmt: ts.Statement): IrStmt | IrStmt
       const taken = decided ? stmt.thenStatement : stmt.elseStatement;
       const untaken = decided ? stmt.elseStatement : stmt.thenStatement;
       if (untaken === undefined || !declaresHoistedBinding(untaken)) {
+        // A condition that is pure as well as constant (pureConstantCondition)
+        // runs nothing: lowering it would only rebuild the literal it already
+        // answers, so it is decided before the test lowers.
+        const pure = constant !== null && pureConstantCondition(lowerer, test);
+        const cond: IrExpr = pure
+          ? { kind: "boolLit", value: decided, type: BOOL, loc: locOf(test) }
+          : lowerTest();
         const arm = taken === undefined ? [] : lowerer.lowerScopedBlock(taken);
         const folded: IrStmt =
           constant !== null
@@ -2835,6 +2846,7 @@ export function lowerStmt(lowerer: Lowerer, stmt: ts.Statement): IrStmt | IrStmt
         return leading ? { kind: "block", body: [leading, folded], loc: locOf(stmt) } : folded;
       }
     }
+    const cond = lowerTest();
     // Aliased-typeof narrows (ms's `var type = typeof val` guard): the
     // then-branch lowers under what a TRUE condition proves, the
     // else-branch under a FALSE one — the var/let alias narrowing the

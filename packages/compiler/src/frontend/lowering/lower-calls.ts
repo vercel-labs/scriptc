@@ -5863,6 +5863,94 @@ function lowerOptionalMemberCall(
   };
 }
 
+const receiverReadCaches = new WeakMap<Lowerer, Map<string, boolean>>();
+
+/** Whether a function value stored in `name` by the program can read its
+ * call receiver: an object-literal method, a non-arrow function that spells
+ * `this`, or a reference to a function. Such a value called as
+ * `value.name()` sees `value` as `this` in JavaScript, which the static
+ * field call (no receiver) cannot pass, so the checked union dispatch has to
+ * run instead. Cached per union arms and member name. */
+function unionFieldCallMayReadReceiver(
+  lowerer: Lowerer,
+  arms: readonly ts.Type[],
+  name: string,
+): boolean {
+  let cache = receiverReadCaches.get(lowerer);
+  if (cache === undefined) {
+    cache = new Map<string, boolean>();
+    receiverReadCaches.set(lowerer, cache);
+  }
+  const key = `${name}\0${arms.map((arm) => lowerer.checker.typeToString(arm)).join("\0")}`;
+  const cached = cache.get(key);
+  if (cached !== undefined) return cached;
+  const spellsThis = (expression: ts.Expression): boolean => {
+    let found = false;
+    const visit = (node: ts.Node): void => {
+      if (found) return;
+      // A nested plain function has its own receiver; an arrow keeps the
+      // enclosing one, so only the plain functions stop the walk.
+      if (
+        ts.isFunctionExpression(node) ||
+        ts.isFunctionDeclaration(node) ||
+        ts.isMethodDeclaration(node)
+      )
+        return;
+      if (node.kind === ts.SyntaxKind.ThisKeyword) {
+        found = true;
+        return;
+      }
+      ts.forEachChild(node, visit);
+    };
+    ts.forEachChild(expression, visit);
+    return found;
+  };
+  let answer = false;
+  for (const sf of lowerer.program.getSourceFiles()) {
+    if (answer) break;
+    if (sf.isDeclarationFile) continue;
+    ts.walkPreorder(sf, (node) => {
+      if (answer) return "stop";
+      if (!ts.isObjectLiteralExpression(node)) return undefined;
+      const member = node.properties.nodes.find((property) => {
+        const propertyName = (property as { name?: ts.PropertyName }).name;
+        if (propertyName === undefined) return false;
+        const text =
+          ts.isIdentifier(propertyName) || ts.isStringLiteralLike(propertyName)
+            ? propertyName.text
+            : null;
+        return text === name;
+      });
+      if (member === undefined) return undefined;
+      const assignable = arms.some((arm) => {
+        try {
+          return lowerer.checker.isTypeAssignableTo(lowerer.checker.getTypeAtLocation(node), arm);
+        } catch {
+          return false;
+        }
+      });
+      if (!assignable) return undefined;
+      if (ts.isMethodDeclaration(member) || ts.isShorthandPropertyAssignment(member)) {
+        answer = true;
+        return "stop";
+      }
+      if (ts.isPropertyAssignment(member)) {
+        const initializer = member.initializer;
+        if (ts.isArrowFunction(initializer)) return undefined;
+        if (!ts.isFunctionExpression(initializer) || spellsThis(initializer)) {
+          answer = true;
+          return "stop";
+        }
+        return undefined;
+      }
+      answer = true;
+      return "stop";
+    });
+  }
+  cache.set(key, answer);
+  return answer;
+}
+
 /** A call through a FUNCTION-VALUED FIELD that every arm of a union of
  * records declares (`options.generation ? options.generation() : -1`, where
  * both option shapes carry `generation?: () => number`). The member is no
@@ -5927,6 +6015,12 @@ function lowerUnionRecordFieldCall(
     if (signatures.some((signature) => signature.getThisParameter() !== undefined)) return null;
   }
   if (fieldType === null) return null;
+  // The signature says nothing about a `this` parameter, but a value the
+  // program stores in the member may still read its receiver: a method, or a
+  // non-arrow function spelling `this`, called as `value.name()` sees
+  // `value` as `this`. Only when no such value can flow does the static
+  // call stand.
+  if (unionFieldCallMayReadReceiver(lowerer, parts, name)) return null;
   // The checker's type of the read at this site (a truthiness guard
   // narrows `F | undefined` to `F`); anything but one function keeps the
   // existing union dispatch.

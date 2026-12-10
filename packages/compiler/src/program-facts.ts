@@ -1099,7 +1099,7 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     "frontend/lowering/lowerer.ts#Lowerer",
     5,
     "prefilter",
-    "analyzeDateJsonResults spells `toJSON` and analyzeJsonStringifyBindings spells `stringify`; each decides the result types of individual bindings, and unitObservation (SCRIPTC_UNITS=observe, report-only) lists the implementation files to attribute them to compilation units; isNativeProxyTargetSymbol walks the sources once for the bindings a `new Proxy(binding, ...)` uses as its target, which decides that binding's checked-dynamic storage (the Proxy's own property table); bindingIsWritten walks the sources for a JSON replacer binding's writes, which decides whether that one call site treats the replacer as a property list or leaves it open",
+    "analyzeDateJsonResults spells `toJSON` and analyzeJsonStringifyBindings spells `stringify`; each decides the result types of individual bindings, and unitObservation (SCRIPTC_UNITS=observe, report-only) lists the implementation files to attribute them to compilation units; isNativeProxyTargetSymbol walks the sources once for the bindings a `new Proxy(binding, ...)` uses as its target, which decides that binding's checked-dynamic storage (the Proxy's own property table); writtenBindings walks the sources once for every binding the program assigns, which decides for each JSON replacer call site whether the replacer is treated as a property list or left open",
   ),
   scan(
     "frontend/lowering/native-ffi.ts#validateFfiImports",

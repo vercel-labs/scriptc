@@ -8917,6 +8917,17 @@ export class ClassDynamicDispatch {
         return;
       }
       case "array":
+        // A dynamic alias can store any value into a native array whose
+        // element type cannot hold it (SCR_ARR_FOREIGN); a consumer that
+        // Gets named keys reads the stored value's getters, and one that
+        // serializes it reads its `toJSON`. The alias reaches the array
+        // with any class instance, so every materialized class keeps its
+        // accessors and its hook.
+        if (lowerer.elementsMayHoldForeign(type.elem)) {
+          this.viewReadAll = true;
+          this.toJsonAll = true;
+          return;
+        }
         this.noteViewReadDemand(lowerer, type.elem);
         return;
       case "record": {
@@ -8976,6 +8987,15 @@ export class ClassDynamicDispatch {
         return;
       }
       case "array":
+        // A dynamic alias can store any value into a native array whose
+        // element type cannot hold it (SCR_ARR_FOREIGN); serializing that
+        // array serializes the stored value, whose own `toJSON` the
+        // serializer reads. The alias reaches the array with any class
+        // instance, so every materialized class keeps its hook.
+        if (lowerer.elementsMayHoldForeign(type.elem)) {
+          this.toJsonAll = true;
+          return;
+        }
         this.noteToJsonDemand(lowerer, type.elem);
         return;
       case "record": {

@@ -302,6 +302,10 @@ function scanSites(statements: IrStmt[]): FunctionSites {
         )
           sites.jsonReplacer = true;
       }
+      // The static-tier serializer walks the value's type: the classes it
+      // meets (and any foreign element a dynamic alias stored in an array
+      // it walks) keep their `toJSON` hook.
+      if (expr.kind === "jsonStringify") noteToJsonArg(expr.value);
       if (
         expr.kind === "jsonStringify" ||
         (expr.kind === "libCall" &&

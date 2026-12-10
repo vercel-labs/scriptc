@@ -4733,6 +4733,14 @@ export class Lowerer {
   elementsMayBeMissing(elem: IrType): boolean {
     return this.elementFacts?.keyHoldsMissing(typeKey(elem)) ?? true;
   }
+  /** Native arrays with this element type can hold a value outside it,
+   * stored through a dynamic view (SCR_ARR_FOREIGN): such a value is any
+   * value the dynamic alias carried, so consumers must treat the element
+   * as untyped rather than as the element type. */
+  elementsMayHoldForeign(elem: IrType): boolean {
+    if (this.foreignElementKeys.size === 0) return false;
+    return this.foreignElementKeys.has("*") || this.foreignElementKeys.has(typeKey(elem));
+  }
   /** The fs/promises glob() call lowerForOf is lowering as a for await
    * head; other glob() calls have no lowering. */
   fspGlobHead: ts.Node | null = null;
@@ -7364,9 +7372,10 @@ export class Lowerer {
    * unwinds before the unit ends, and state that applying the unit's events
    * rebuilds. */
   static readonly unjournaled: readonly string[] = [
-    // A memo of the checker's write references per replacer binding: read
-    // only to classify a replacer, and the same answer on every build.
-    "arrayReplacerWritten",
+    // Every binding the program writes, collected in one walk of the
+    // sources: a memo read only to classify a replacer, and the same answer
+    // on every build.
+    "writtenBindingSymbols",
     // The classes whose instances the program makes dynamic, settled by the
     // final class-dynamic-dispatch pass, and the String(instance) helper
     // names it generated: final-assembly state, not a unit's lowering.
@@ -9166,57 +9175,28 @@ export class Lowerer {
   }
 
   /** Whether a binding is assigned anywhere in the program after its
-   * declaration, nested functions included (the checker's own reference
-   * walk over the identifier). */
-  private bindingIsWritten(symbol: ts.Symbol, name: string): boolean {
-    let written = false;
-    const isWrite = (id: ts.Identifier): boolean => {
-      let node: ts.Node = id;
-      let parent = node.parent;
-      // A binding element / property assignment inside a destructuring
-      // target climbs to the assignment that writes it.
-      while (
-        parent !== undefined &&
-        (ts.isParenthesizedExpression(parent) ||
-          ts.isBindingElement(parent) ||
-          ts.isObjectLiteralExpression(parent) ||
-          ts.isArrayLiteralExpression(parent) ||
-          ts.isPropertyAssignment(parent) ||
-          ts.isSpreadElement(parent) ||
-          ts.isOmittedExpression(parent))
-      ) {
-        node = parent;
-        parent = node.parent;
-      }
-      if (parent === undefined) return false;
-      if (ts.isBinaryExpression(parent)) {
-        const op = parent.operatorToken.kind;
-        if (op >= ts.SyntaxKind.FirstAssignment && op <= ts.SyntaxKind.LastAssignment)
-          return parent.left === node;
-      }
-      if (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent))
-        return (
-          parent.operator === ts.SyntaxKind.PlusPlusToken ||
-          parent.operator === ts.SyntaxKind.MinusMinusToken
-        );
-      return false;
-    };
+   * declaration, nested functions included. One walk of every source file
+   * collects the symbols written anywhere; asking about a binding is a set
+   * lookup, so classifying N replacer bindings costs one walk, not N. */
+  private writtenBindingSymbols: ReadonlySet<ts.Symbol> | null = null;
+  private writtenBindings(): ReadonlySet<ts.Symbol> {
+    if (this.writtenBindingSymbols !== null) return this.writtenBindingSymbols;
+    const written = new Set<ts.Symbol>();
     for (const sf of this.program.getSourceFiles()) {
-      if (written) break;
       if (sf.isDeclarationFile) continue;
       ts.walkPreorder(sf, (node) => {
-        if (written) return "stop";
-        if (!ts.isIdentifier(node) || node.text !== name) return undefined;
+        if (!ts.isIdentifier(node) || !isWriteTarget(node)) return undefined;
         let at: ts.Symbol | undefined;
         try {
           at = this.checker.getSymbolAtLocation(node);
         } catch {
           at = undefined;
         }
-        if (at === symbol && isWrite(node)) written = true;
+        if (at !== undefined) written.add(at);
         return undefined;
       });
     }
+    this.writtenBindingSymbols = written;
     return written;
   }
 
@@ -9239,13 +9219,8 @@ export class Lowerer {
     if (!ts.isIdentifier(target)) return false;
     const symbol = this.checker.getSymbolAtLocation(target);
     if (symbol === undefined) return false;
-    const cached = this.arrayReplacerWritten.get(symbol);
-    const written = cached ?? this.bindingIsWritten(symbol, target.text);
-    if (cached === undefined) this.arrayReplacerWritten.set(symbol, written);
-    return !written;
+    return !this.writtenBindings().has(symbol);
   }
-
-  private readonly arrayReplacerWritten = new Map<ts.Symbol, boolean>();
 
   /** The untyped island values the program stores where their origin is no
    * longer followed (class-protocols.ts, noteIslandEscapes). */
@@ -30145,5 +30120,38 @@ function dynSlotsWiden(from: IrType, to: IrType): boolean {
   if (from.kind === "map" && to.kind === "map")
     return widens(from.key, to.key) && widens(from.value, to.value);
   if (from.kind === "set" && to.kind === "set") return widens(from.elem, to.elem);
+  return false;
+}
+
+/** Whether `id` is the target of an assignment or an increment: the binding
+ * it names is written. Destructuring targets climb to the assignment that
+ * writes them; an object literal that is merely a value is not a target. */
+function isWriteTarget(id: ts.Identifier): boolean {
+  let node: ts.Node = id;
+  let parent = node.parent;
+  while (
+    parent !== undefined &&
+    (ts.isParenthesizedExpression(parent) ||
+      ts.isBindingElement(parent) ||
+      ts.isObjectLiteralExpression(parent) ||
+      ts.isArrayLiteralExpression(parent) ||
+      ts.isPropertyAssignment(parent) ||
+      ts.isSpreadElement(parent) ||
+      ts.isOmittedExpression(parent))
+  ) {
+    node = parent;
+    parent = node.parent;
+  }
+  if (parent === undefined) return false;
+  if (ts.isBinaryExpression(parent)) {
+    const op = parent.operatorToken.kind;
+    if (op >= ts.SyntaxKind.FirstAssignment && op <= ts.SyntaxKind.LastAssignment)
+      return parent.left === node;
+  }
+  if (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent))
+    return (
+      parent.operator === ts.SyntaxKind.PlusPlusToken ||
+      parent.operator === ts.SyntaxKind.MinusMinusToken
+    );
   return false;
 }

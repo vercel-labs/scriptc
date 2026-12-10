@@ -1751,6 +1751,12 @@ struct ScrHttpRes {
   bool removed_connection, removed_content_length, removed_te;
   bool strict_content_length;
   size_t strict_bytes_written; /* Node counts UTF-8 bytes, not JS characters */
+  /* A wire-only writeHead writes its framing headers to the wire without
+   * storing them in the header arrays. strictContentLength reads the
+   * declared Content-Length and the presence of Transfer-Encoding here. */
+  bool wire_has_content_length;
+  double wire_content_length;
+  bool wire_has_transfer_encoding;
   bool keep_alive; /* the REQUEST's verdict; Connection: close overrides */
   /* res.shouldKeepAlive — Node's plain property: the request's verdict at
    * construction, a program's assignment replaces it as-is (0 reads back
@@ -1963,7 +1969,8 @@ static bool scr_http_res_has_header(ScrHttpRes *r, const char *name);
 static bool scr_http_res_expected_length(ScrHttpRes *r, double *expected) {
   if (!r->strict_content_length || r->h2_stream || r->chunked ||
       (r->status >= 100 && r->status < 200) || r->status == 204 || r->status == 304 ||
-      scr_http_res_has_header(r, "transfer-encoding")) return false;
+      scr_http_res_has_header(r, "transfer-encoding") || r->wire_has_transfer_encoding)
+    return false;
   if (r->req_ref && r->req_ref->method && r->req_ref->method->len == 4 &&
       memcmp(r->req_ref->method->data, "HEAD", 4) == 0) return false;
   for (size_t i = 0; i < r->nheaders; i++) {
@@ -1977,6 +1984,10 @@ static bool scr_http_res_expected_length(ScrHttpRes *r, double *expected) {
     }
     if (!match) continue;
     *expected = strtod(r->hvalues[i]->data, NULL);
+    return true;
+  }
+  if (r->wire_has_content_length) {
+    *expected = r->wire_content_length;
     return true;
   }
   return false;
@@ -3462,7 +3473,7 @@ static bool scr_http_res_build_head_wire(ScrHttpRes *r, long long body_len,
 
 /* One user line into the wire-only head scratch, with the scan build_head
  * uses (case-insensitive names, Node's token checks already passed). */
-static void scr_http_res_wire_line(ScrHttpBuf *b, ScrHttpWireInfo *info,
+static void scr_http_res_wire_line(ScrHttpRes *r, ScrHttpBuf *b, ScrHttpWireInfo *info,
                                    const ScrStr *name, const ScrStr *value) {
   scr_http_buf_append(b, name->data, name->len);
   scr_http_buf_str(b, ": ");
@@ -3486,11 +3497,18 @@ static void scr_http_res_wire_line(ScrHttpBuf *b, ScrHttpWireInfo *info,
     }
     break;
   case 14:
-    info->have_len = info->have_len || scr_http_name_is(name, "content-length");
+    if (scr_http_name_is(name, "content-length")) {
+      info->have_len = true;
+      /* The header array's Content-Length is what strictContentLength
+       * reads on the stored paths; the wire path stores it here. */
+      r->wire_has_content_length = true;
+      r->wire_content_length = strtod(value->data, NULL);
+    }
     break;
   case 17:
     if (scr_http_name_is(name, "transfer-encoding")) {
       info->have_len = true;
+      r->wire_has_transfer_encoding = true;
       if (scr_http_header_has_token(value, "chunked")) info->user_chunked = true;
     }
     break;
@@ -4195,7 +4213,7 @@ void scr_http_res_write_head_pairs(ScrHttpRes *r, double status, ScrArr *pairs /
           free(wire.data);
           return;
         }
-        scr_http_res_wire_line(&wire, &info, name, value);
+        scr_http_res_wire_line(r, &wire, &info, name, value);
       }
       ScrHttpBuf head;
       if (!scr_http_res_build_head_wire(r, -1, wire.data, wire.len, &info, &head)) {

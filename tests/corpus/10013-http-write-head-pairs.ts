@@ -31,6 +31,30 @@ const server = createServer((incoming, outgoing) => {
     outgoing.end("recovered");
     return;
   }
+  if (incoming.url === "/strict-literal" || incoming.url === "/strict-record") {
+    outgoing.strictContentLength = true;
+    try {
+      if (incoming.url === "/strict-literal") {
+        outgoing.writeHead(200, { "content-length": "5" });
+      } else {
+        const declared: Record<string, string> = {};
+        declared["content-length"] = "5";
+        outgoing.writeHead(200, declared);
+      }
+      outgoing.end("abc");
+      console.log("strict", incoming.url, "ok");
+    } catch (error) {
+      console.log(
+        "strict",
+        incoming.url,
+        error instanceof Error
+          ? `${error.name}:${(error as NodeJS.ErrnoException).code}:${error.message}`
+          : "unexpected",
+      );
+      outgoing.destroy();
+    }
+    return;
+  }
   if (incoming.url === "/keepalive") {
     console.log("sk-before", outgoing.shouldKeepAlive);
     outgoing.shouldKeepAlive = false;
@@ -56,30 +80,50 @@ function wire(headers: string[]): string {
 
 server.listen(0, () => {
   const port = server.address().port;
-  const paths = ["/record", "/invalid", "/empty", "/keepalive"];
+  const paths = ["/record", "/invalid", "/empty", "/keepalive", "/strict-literal", "/strict-record"];
   const next = (index: number): void => {
     if (index === paths.length) {
       server.close();
       return;
     }
     const path = paths[index] ?? "/";
+    let settled = false;
+    const finish = (run: () => void): void => {
+      if (settled) return;
+      settled = true;
+      run();
+    };
     const outbound = request({ hostname: "127.0.0.1", port, path }, (response) => {
       let body = "";
       response.on("data", (chunk) => (body += chunk));
       response.on("end", () => {
-        console.log(
-          paths[index],
-          response.statusCode,
-          wire(response.rawHeaders as string[]),
-          response.headers.connection,
-          body,
-        );
-        next(index + 1);
+        finish(() => {
+          console.log(
+            paths[index],
+            response.statusCode,
+            wire(response.rawHeaders as string[]),
+            response.headers.connection,
+            body,
+          );
+          next(index + 1);
+        });
       });
     });
     outbound.on("error", (error) => {
-      console.log(paths[index], "error", error.message);
-      next(index + 1);
+      const code = (error as NodeJS.ErrnoException).code;
+      finish(() => {
+        console.log(paths[index], "error", `${error.name}:${code ?? ""}`);
+        next(index + 1);
+      });
+    });
+    // A response that promises more bytes than it sends never ends; fail
+    // deterministically instead of hanging the corpus.
+    outbound.setTimeout(2000, () => {
+      finish(() => {
+        console.log(paths[index], "timeout");
+        outbound.destroy();
+        next(index + 1);
+      });
     });
     outbound.end();
   };

@@ -123,6 +123,22 @@ test("an unread module initializer is dropped with its guard and globals", () =>
   ).toMatchObject([{ kind: "call", callee: "%init.3" }]);
 });
 
+test("a module whose top level is only its loads is dropped and its loads splice", () => {
+  const mod = unusedModule();
+  // The unread module's body holds nothing but the loads of its imports.
+  mod.functions[3] = init(2, "unused.ts", [3], []);
+  const out = dropUnusedModuleInitializers(mod);
+  expect(out.functions.map((f) => f.name)).not.toContain("%init.2");
+  expect(out.globals?.map((g) => g.id)).not.toContain("%g.m2.%loaded");
+  // The barrel's load of the dropped module becomes the module's own load,
+  // so the dependency still runs where the module did.
+  const barrel = out.functions.find((f) => f.name === "%init.1")!;
+  const calls = barrel.body
+    .filter((s) => s.kind === "exprStmt")
+    .map((s) => (s as { expr: IrExpr }).expr);
+  expect(calls).toContainEqual(expect.objectContaining({ kind: "call", callee: "%init.3" }));
+});
+
 test("a module another module reads keeps its initializer", () => {
   const mod = unusedModule();
   mod.functions.push(

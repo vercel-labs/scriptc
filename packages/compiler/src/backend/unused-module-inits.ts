@@ -118,9 +118,6 @@ export function dropUnusedModuleInitializers(mod: IrModule): IrModule {
     if (!isModuleInit(fn.name) || fn.loc.file === entryFile) continue;
     const shape = initializerShape(fn, globalsById);
     if (shape === null || shape.record !== null || !loadsFirst(shape.inner)) continue;
-    // A module whose body is only its loads costs nothing worth the
-    // splice: its initializer stays, as it did before this pass.
-    if (!shape.inner.some((stmt) => loadOf(stmt) === null)) continue;
     const file = fn.loc.file;
     // A class definition outlives its module's functions in the IR: the
     // emitter builds its vtable and helpers from the member functions it

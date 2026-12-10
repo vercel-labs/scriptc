@@ -127,3 +127,40 @@ JSON.stringify(new Outer(), ["inner", "secret"]);
     "get:toJSON",
   ]);
 });
+
+test("a class introduced by a replacer callback keeps its toJSON accessor", async () => {
+  const mod = await compileToIr(`
+class Secret {
+  value = "hunter2";
+  get toJSON(): () => unknown {
+    return () => ({ value: "[redacted]" });
+  }
+  get other(): string {
+    return "other";
+  }
+}
+const replacer = (key: string, value: unknown): unknown => {
+  if (typeof value === "number") return new Secret();
+  return value;
+};
+console.log(JSON.stringify({ a: 1 }, replacer));
+`);
+  expect((classDef(mod, "Secret").viewAccessors ?? []).map((entry) => entry.member)).toEqual([
+    "get:toJSON",
+  ]);
+});
+
+test("an array replacer opens no class's toJSON accessor", async () => {
+  const mod = await compileToIr(`
+class Secret {
+  value = "hunter2";
+  get toJSON(): () => unknown {
+    return () => ({ value: "[redacted]" });
+  }
+}
+const secret: any = new Secret();
+void secret;
+JSON.stringify({ a: 1 }, ["a"]);
+`);
+  expect(classDef(mod, "Secret").viewAccessors ?? []).toEqual([]);
+});

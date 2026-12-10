@@ -5642,6 +5642,12 @@ export class Lowerer {
    * undeclared source keys (record-sources.ts). Settled once lowering ends,
    * before the shape helpers finalize their bodies. */
   recordSourcesPossible = false;
+  /** Whether a lowered `JSON.stringify` takes a replacer callback that can
+   * answer values of its own (a function, or one held untyped): the callback
+   * can hand the serializer any class instance it creates, so every boxed
+   * class keeps its `toJSON` hook (builtins/json.ts). An array property
+   * list answers nothing and leaves this false. */
+  jsonReplacerOpen = false;
   /** Construction witnesses that choose each shape's enumeration order
    * once lowering settles (key-order-witness.ts). */
   readonly keyOrder = new KeyOrderNotes();

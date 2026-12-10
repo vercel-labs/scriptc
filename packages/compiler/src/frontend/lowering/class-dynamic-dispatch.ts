@@ -3533,6 +3533,11 @@ export class ClassDynamicDispatch {
     };
     const boxedBefore = this.boxed.size;
     const boxedConstructorsBefore = this.boxedConstructors.size;
+    // A JSON.stringify replacer callback can hand the serializer class
+    // instances the root's type never mentions: their `toJSON` hooks are
+    // the hooks Node applies when it reaches them, so every boxed class
+    // keeps one (builtins/json.ts records a function or untyped replacer).
+    if (lowerer.jsonReplacerOpen) this.toJsonAll = true;
     for (const fn of functions) {
       const found = this.sites.of(fn);
       for (const type of found.viewReadArgs) this.noteViewReadDemand(lowerer, type);

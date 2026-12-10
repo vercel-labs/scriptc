@@ -522,6 +522,7 @@ import {
   workerMinFunctions,
 } from "./emit-module.js";
 import { forkedAnalysis } from "./forked-analysis.js";
+import { foldSymbolIdenticalBodyParts } from "./symbol-fold.js";
 import {
   emitLoopCopies,
   emitSpeculativeWrite,
@@ -3690,7 +3691,29 @@ export class LlEmitter {
           );
     const all: TextPart[] =
       this.heapCensus === null ? out : [...out, this.heapCensus.definitions().join("\n")];
-    return alignFunctionEntries(all);
+    // Symbol-only fold: generic instances (and their lifted closures) whose
+    // bodies are instruction-identical apart from the symbols they name become
+    // one body. A closure's JavaScript name and toString text are looked up by
+    // its entry address, so entries with different identities must not share
+    // one. Debug builds keep every body: their per-function metadata is not
+    // part of the proof.
+    const closureIdentity = new Map<string, { names: string[]; texts: string[] }>();
+    const identityOf = (entry: string): { names: string[]; texts: string[] } => {
+      const key = `@${entry}`;
+      let found = closureIdentity.get(key);
+      if (found === undefined) {
+        found = { names: [], texts: [] };
+        closureIdentity.set(key, found);
+      }
+      return found;
+    };
+    for (const { entry, name } of this.closureNames()) identityOf(entry).names.push(name);
+    for (const { entry, text } of this.closureSources()) identityOf(entry).texts.push(text);
+    const serializedIdentity = new Map<string, string>();
+    for (const [key, value] of closureIdentity)
+      serializedIdentity.set(key, JSON.stringify([value.names.sort(), value.texts.sort()]));
+    const folded = foldSymbolIdenticalBodyParts(all, this.debug !== null, serializedIdentity);
+    return alignFunctionEntries(folded);
   }
 
   /** The entry point and JavaScript name of each named function the

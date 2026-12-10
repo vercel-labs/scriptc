@@ -1225,6 +1225,7 @@ export function ffiBindingDiag(name: string, detail: string, loc: SrcLoc): ScrDi
 export function ffiUnusedBindingDiag(name: string, loc: SrcLoc): ScrDiagnostic {
   return {
     code: "SC5005",
+    severity: "warning",
     message: `FFI manifest binding '${name}' is not declared in this program, so it is not bound`,
     loc,
     hint:

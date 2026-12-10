@@ -960,6 +960,13 @@ export interface ClassInfo {
    * no-dynamic-dispatch semantics by construction). A `gen` entry has a
    * generator body whose direct calls enter through its spawn wrapper. */
   methods: Map<string, ClassMethodSignature>;
+  /** Members a linked module installed on this class's prototype once at
+   * its top level (prototype-augmentation.ts): the function expression the
+   * method body lowers from. Absent for a class nothing augments. */
+  installedMethods?: Map<string, ts.FunctionExpression | ts.MethodDeclaration>;
+  /** The descriptor flags an installed member was defined with; omitted
+   * fields default to false, as Object.defineProperty's do. */
+  installedMethodAttributes?: Map<string, { writable: boolean; configurable: boolean }>;
   /** Own JS overrides whose signature cannot use the inherited ABI. The slot
    * retains that ABI, but its implementation throws before executing. */
   methodEntryFences?: Map<string, ScrDiagnostic>;
@@ -11756,7 +11763,11 @@ export function lowerClassMembers(lowerer: Lowerer, info: ClassInfo): IrFunction
   for (const { mName, member } of lowerer.classMethodMembers(info)) {
     if (!always && !lowerer.wantBody(`%${className}.${mName}`)) continue;
     try {
-      const fn = lowerer.lowerClassMethodMember(info, member);
+      const fn = lowerer.lowerClassMethodMember(
+        info,
+        member,
+        info.installedMethods?.get(mName) === member ? mName : undefined,
+      );
       if (fn) out.push(fn);
     } catch (e) {
       if (!(e instanceof PoisonError)) throw e;
@@ -12573,9 +12584,14 @@ export function classIteratorRestDrainCall(
 export function lowerClassMethodMember(
   lowerer: Lowerer,
   info: ClassInfo,
-  fnLike: ts.MethodDeclaration | ts.AccessorDeclaration,
+  fnLike: ts.MethodDeclaration | ts.AccessorDeclaration | ts.FunctionExpression,
+  mName?: string,
 ): IrFunction | null {
   if (info.localClass?.ready) {
+    if (mName !== undefined)
+      return info.localClass.bodies.get(`%${info.def.name}.${mName}`) ?? null;
+    if (!ts.isMethodDeclaration(fnLike) && !ts.isGetAccessor(fnLike) && !ts.isSetAccessor(fnLike))
+      return null;
     const member = classMemberNameOf(lowerer, fnLike.name);
     const name = ts.isMethodDeclaration(fnLike)
       ? member
@@ -12583,28 +12599,37 @@ export function lowerClassMethodMember(
     return info.localClass.bodies.get(`%${info.def.name}.${name}`) ?? null;
   }
   return withInstanceBindings(lowerer, info, () =>
-    lowerClassMethodMemberInner(lowerer, info, fnLike),
+    lowerClassMethodMemberInner(lowerer, info, fnLike, mName),
   );
 }
 
 function lowerClassMethodMemberInner(
   lowerer: Lowerer,
   info: ClassInfo,
-  fnLike: ts.MethodDeclaration | ts.AccessorDeclaration,
+  fnLike: ts.MethodDeclaration | ts.AccessorDeclaration | ts.FunctionExpression,
+  nameOverride?: string,
 ): IrFunction | null {
   const className = info.def.name;
   const thisType: IrType = { kind: "object", className };
-  const memberName = classMemberNameOf(lowerer, fnLike.name);
+  const blameNode: ts.Node = fnLike.name ?? fnLike;
+  let memberName: string | null = nameOverride ?? null;
+  if (memberName === null) {
+    if (!ts.isMethodDeclaration(fnLike) && !ts.isGetAccessor(fnLike) && !ts.isSetAccessor(fnLike))
+      return null;
+    memberName = classMemberNameOf(lowerer, fnLike.name);
+  }
   if (memberName === null) return null;
-  const mName = ts.isMethodDeclaration(fnLike)
-    ? memberName
-    : `${ts.isGetAccessor(fnLike) ? "get" : "set"}:${memberName}`;
+  const mName = ts.isGetAccessor(fnLike)
+    ? `get:${memberName}`
+    : ts.isSetAccessor(fnLike)
+      ? `set:${memberName}`
+      : memberName;
   const sig = info.methods.get(mName);
   if (!sig || !fnLike.body) return null;
   const entryFence = info.methodEntryFences?.get(mName);
   if (entryFence) {
     lowerer.runtimeFences.push(entryFence);
-    return lowerer.deferToRuntimeFence(lowerer.diags.length, fnLike.name, {
+    return lowerer.deferToRuntimeFence(lowerer.diags.length, blameNode, {
       kind: "function",
       name: `%${className}.${mName}`,
       params: [
@@ -12651,14 +12676,14 @@ function lowerClassMethodMemberInner(
           return (
             narrowOverrideArgument(
               lowerer,
-              fnLike.name,
+              blameNode,
               ref,
               adapter.params[i - 1]!.type,
               `${info.def.jsName ?? className.replace(/^%/, "")}.${mName}`,
               declared !== undefined && ts.isIdentifier(declared.name)
                 ? declared.name.text
                 : `#${i}`,
-            ) ?? lowerer.coerceInto(fnLike.name, ref, adapter.params[i - 1]!.type)
+            ) ?? lowerer.coerceInto(blameNode, ref, adapter.params[i - 1]!.type)
           );
         }),
         type: adapter.ret,
@@ -12674,7 +12699,7 @@ function lowerClassMethodMemberInner(
         if (!absent)
           lowerer.unsupported(
             "SC1090",
-            fnLike.name,
+            blameNode,
             "an override's extra trailing parameter has no omitted value",
           );
         call.args.push(absent);
@@ -12688,8 +12713,8 @@ function lowerClassMethodMemberInner(
         mName === "toString" && sig.ret.kind === "string"
           ? call.type.kind === "dyn"
             ? { kind: "libCall", fn: "dyn.stringConstructor", args: [call], type: STRING, loc }
-            : lowerer.ensureString(call, fnLike.name)
-          : lowerer.coerceInto(fnLike.name, call, sig.ret);
+            : lowerer.ensureString(call, blameNode)
+          : lowerer.coerceInto(blameNode, call, sig.ret);
       const body: IrStmt[] =
         sig.ret.kind === "void"
           ? [
@@ -12718,7 +12743,7 @@ function lowerClassMethodMemberInner(
 function lowerClassMethodBody(
   lowerer: Lowerer,
   info: ClassInfo,
-  fnLike: ts.MethodDeclaration | ts.AccessorDeclaration,
+  fnLike: ts.MethodDeclaration | ts.AccessorDeclaration | ts.FunctionExpression,
   fnName: string,
   sig: ClassMethodSignature,
 ): IrFunction | null {

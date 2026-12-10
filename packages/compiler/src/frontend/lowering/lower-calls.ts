@@ -351,6 +351,7 @@ import {
 } from "./lower-classes.js";
 import { checkRefusedMemberUse } from "./class-member-refusals.js";
 import { classCallbackCall, isClassCallback } from "./class-callbacks.js";
+import { lowerObservedInstalledMemberCall } from "./prototype-augmentation.js";
 import { checkedClassAssertion } from "./class-assertions.js";
 import { lowerInstanceConstructorStaticCall } from "./class-instance-constructor.js";
 import {
@@ -15212,6 +15213,17 @@ function lowerObjectMethodCallOn(
   const info =
     lowerer.classes.get(receiverIr.className) ?? lowerer.flushDeferredClass(receiverIr.className);
   const found = info ? lowerer.findMethodOn(info, access.name.text) : null;
+  // A prototype member a linked module installed and the program writes
+  // again: read it from the receiver at the call, as JavaScript does
+  // (prototype-augmentation.ts).
+  if (
+    info !== undefined &&
+    info.installedMethods?.has(access.name.text) &&
+    lowerer.observedInstalledMembers.has(`${info.def.name}\0${access.name.text}`)
+  ) {
+    const installed = lowerObservedInstalledMemberCall(lowerer, call, access);
+    if (installed !== null) return installed;
+  }
   // A member the class refused (class-member-refusals.ts): this call is a
   // statically visible use of it.
   if (found) checkRefusedMemberUse(lowerer, found.declarer, access.name.text, access.name);

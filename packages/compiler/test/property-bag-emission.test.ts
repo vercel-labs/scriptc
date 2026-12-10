@@ -5,7 +5,7 @@ import { expect, test } from "vitest";
 import { compile } from "../src/index.js";
 import { dynamicFieldStores } from "../src/ir/int32-slots.js";
 
-async function layoutsOf(source: string): Promise<string[]> {
+async function llvmOf(source: string): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-property-bag-"));
   try {
     const entry = join(dir, "main.ts");
@@ -13,18 +13,24 @@ async function layoutsOf(source: string): Promise<string[]> {
     await writeFile(entry, source);
     const result = await compile(entry, { outDir: dir, outPath, outputKind: "llvm" });
     expect(result.ok, JSON.stringify(result.diagnostics)).toBe(true);
-    const llvm = await readFile(outPath, "utf8");
-    return [...llvm.matchAll(/^%sc_o_(?:Base|Derived|Session|Holder) = type [^\n]*/gm)].map(
-      (m) => m[0],
-    );
+    return await readFile(outPath, "utf8");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
 }
 
-function layouts(body: string): Promise<string[]> {
-  return layoutsOf(
-    `
+function objectLayouts(llvm: string): string[] {
+  return [...llvm.matchAll(/^%sc_o_(?:Base|Derived|Session|Holder) = type [^\n]*/gm)].map(
+    (m) => m[0],
+  );
+}
+
+async function layoutsOf(source: string): Promise<string[]> {
+  return objectLayouts(await llvmOf(source));
+}
+
+function programOf(body: string): string {
+  return `
 class Base {
   id: number;
   constructor(id: number) {
@@ -50,9 +56,23 @@ function debug(x: unknown): string {
 }
 const values: Base[] = [new Base(1), new Derived(2)];
 for (const value of values) console.log(debug(value), value.describe());
-`,
-  );
+`;
 }
+
+function layouts(body: string): Promise<string[]> {
+  return layoutsOf(programOf(body));
+}
+
+test("an Error test of a value read through unknown keeps no property bag", async () => {
+  const source = programOf(`
+  if (x instanceof Error) return x.message;
+  return "";`);
+  const llvm = await llvmOf(source);
+  expect(llvm).toContain("scr_dyn_inherits_error_prototype");
+  const types = objectLayouts(llvm);
+  expect(types).toHaveLength(2);
+  for (const type of types) expect(type).not.toContain("%dynProperties");
+});
 
 test("instances read through unknown keep no property bag without dynamic stores", async () => {
   const types = await layouts(`
@@ -188,4 +208,58 @@ sub.items = gadget;
 (sub as Base).items.length = 3;
 console.log((sub as Base).items.length);`);
   expect(names).toContain("length");
+});
+
+/** The object layout line for `className` in an LLVM module. */
+function layoutOf(llvm: string, className: string): string {
+  return new RegExp(`^%sc_o_${className} = type [^\\n]*`, "m").exec(llvm)?.[0] ?? "";
+}
+
+test("an Object.assign target keeps the bag its properties are copied into", async () => {
+  const llvm = await llvmOf(`
+class Base {
+  id: number;
+  constructor(id: number) {
+    this.id = id;
+  }
+}
+const base: any = new Base(1);
+Object.assign(base, { extra: 1 });
+console.log(base.extra);
+`);
+  expect(layoutOf(llvm, "Base")).toContain("%dynProperties");
+});
+
+test("a Reflect.set receiver keeps the bag the property is defined on", async () => {
+  const llvm = await llvmOf(`
+class Base {
+  id: number;
+  constructor(id: number) {
+    this.id = id;
+  }
+}
+const target: Record<string, unknown> = {};
+const base: any = new Base(1);
+Reflect.set(target, "extra", 1, base);
+console.log(base.extra);
+`);
+  expect(layoutOf(llvm, "Base")).toContain("%dynProperties");
+});
+
+test("a Reflect.set through a plain receiver still drops the class target's bag", async () => {
+  const llvm = await llvmOf(`
+class Base {
+  id: number;
+  constructor(id: number) {
+    this.id = id;
+  }
+}
+const target: Record<string, unknown> = {};
+const base: any = new Base(1);
+Reflect.set(target, "extra", 1);
+console.log(base.id);
+`);
+  // The store targets a record, so it reaches no class hierarchy: the class
+  // still drops its bag even though it is boxed and read dynamically.
+  expect(layoutOf(llvm, "Base")).not.toContain("%dynProperties");
 });

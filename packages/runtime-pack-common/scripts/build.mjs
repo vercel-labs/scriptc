@@ -219,9 +219,9 @@ async function build() {
   const speedProfile = !unitProfiles
     ? null
     : process.env.SCRIPTC_RUNTIME_PROFILE_GENERATE === "1"
-      ? { args: ["--opt-level", "2", "--profile-generate", ""] }
+      ? { args: ["--opt-level", "3", "--profile-generate", ""] }
       : existsSync(committedProfile)
-        ? { args: ["--opt-level", "2", "--profile-use", unpackedProfile], unpack: true }
+        ? { args: ["--opt-level", "3", "--profile-use", unpackedProfile], unpack: true }
         : null;
   // Speed units the helper optimizes without the profile (at the same level).
   // scr_message.c: with the profile on its decoding, a program whose workers
@@ -464,6 +464,7 @@ async function build() {
     ];
     for (const [flavor, flavorSpec] of flavorPlan) {
       process.stdout.write(`building ${packageManifest.name} ${flavor} runtime\n`);
+      const flavorCompileLevel = flavor === "speed" ? "-O3" : flavorSpec.optimization;
       // Release and speed x86-64 ELF runtime objects carry no asynchronous
       // unwind tables: an Error's backtrace shows the program's own frames,
       // which the program object describes, and the runtime frames below
@@ -563,7 +564,7 @@ async function build() {
                 : [];
             const unitFlags = [
               ...commonFlags,
-              flavorSpec.optimization,
+              flavorCompileLevel,
               ...debugFlags,
               ...variant.defines.map((define) => `-D${define}`),
               // Debug flavors keep the process stack budget for their fibers.
@@ -572,12 +573,12 @@ async function build() {
               // optimized form), so a top-level-await module's synchronous
               // import graph still evaluates on a fiber and needs the depth
               // Node's main stack gives it.
-              ...(flavorSpec.optimization === "-O0" ? ["-DSCR_FIBER_STACK=(8*1024*1024)"] : []),
+              ...(flavorCompileLevel === "-O0" ? ["-DSCR_FIBER_STACK=(8*1024*1024)"] : []),
               ...tlsFlags,
               ...includeFlags,
               // Zero-initialized small locals and, on Linux, stack-clash probes.
               ...runtimeHardeningFlags(config, {
-                optimized: flavorSpec.optimization !== "-O0",
+                optimized: flavorCompileLevel !== "-O0",
                 ...hardeningSupport,
               }),
             ];
@@ -594,17 +595,19 @@ async function build() {
                     ...(unitUnwindTables ? unwindTailFlags : []),
                     ...unitFlags,
                     "-g0",
-                    ...(speedProfile === null ? [] : ["-Xclang", "-disable-llvm-passes"]),
+                    ...(unitProfiles ? ["-Xclang", "-disable-llvm-passes"] : []),
                     "-emit-llvm",
                     "-c",
                     join(runtimeSrc, unit.source),
                     "-o",
                     optimized,
                   ]),
-                helperArgs:
-                  speedProfile?.unpack && unprofiledUnits.has(unit.source)
-                    ? ["--opt-level", "2"]
-                    : (speedProfile?.args ?? []),
+                helperArgs: !unitProfiles
+                  ? []
+                  : speedProfile === null ||
+                      (speedProfile.unpack && unprofiledUnits.has(unit.source))
+                    ? ["--opt-level", "3"]
+                    : speedProfile.args,
                 object: output,
                 triple: matrix.target.llvm_triple,
                 tag: unit.source.replace(/\.c$/, ""),

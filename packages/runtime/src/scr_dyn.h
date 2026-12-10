@@ -2332,8 +2332,8 @@ bool scr_dyn_has_key(const ScrDyn *v, const ScrStr *key);
 /* The `in` operator: scr_dyn_has_key plus members inherited from builtin
  * prototypes and compiled class prototypes. */
 bool scr_dyn_in(const ScrDyn *v, const ScrStr *key);
-/* Bare `typeof v` on a dyn value: the dyn kind's JS answer (+1 string;
- * null answers "object"). Never throws. */
+/* Bare `typeof v` on a dyn value: a +1 string the caller always releases, an
+ * immortal static for the native kinds; null answers "object". Never throws. */
 ScrStr *scr_dyn_typeof(const ScrDyn *d);
 /* Object.prototype.toString.call over the native checked-dynamic tree; +1. */
 ScrStr *scr_dyn_object_tag(const ScrDyn *d);
@@ -3520,6 +3520,7 @@ void scr_dyn_trace_v(void *d, ScrTraceVisit visit, void *ctx);
 
 #ifdef SCR_RC_AUDIT
 long scr_dyn_live_count(void);
+long scr_dyn_alloc_count(void);
 #endif
 
 /* Checked-object primitives the dynamic tier's inline caches build on

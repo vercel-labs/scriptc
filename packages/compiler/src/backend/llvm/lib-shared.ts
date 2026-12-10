@@ -184,6 +184,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "str.replaceLiteral": "scr_str_replace_literal",
   "str.replaceChars": "scr_str_replace_chars",
   "str.codePoints": "scr_str_code_points",
+  "str.codePointCount": "scr_str_code_point_count",
+  "str.reverseCodePoints": "scr_str_reverse_code_points",
   "num.fromString": "scr_string_to_number",
   "math.round": "scr_math_round",
   // Math's transcendental functions are V8's (scr_ieee754.c), so their
@@ -425,6 +427,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "fs.callbackValue": "scr_fs_callback_value",
   "fs.callbackCall": "scr_fs_callback_call",
   "process.hrtimeValue": "scr_process_hrtime_value",
+  "process.hrtimeBigInt": "scr_process_hrtime_bigint",
   "process.versionsOpenssl": "scr_process_versions_openssl",
   "process.umask": "scr_process_umask",
   "process.umaskDyn": "scr_process_umask_dyn",

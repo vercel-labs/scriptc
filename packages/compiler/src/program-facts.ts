@@ -295,6 +295,19 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     lowererFields: ["patchesStdio"],
   },
   {
+    name: "patches-hrtime",
+    file: `${SRC}/frontend/lowering/builtins/process.ts`,
+    symbol: "programPatchesHrtime",
+    source: "symbols",
+    scope: "program",
+    setBy: "an assignment to or delete of `process.hrtime` or `process.hrtime.bigint`",
+    gates:
+      "a direct `process.hrtime.bigint()` call site lowers to the typed builtin; when set, every such site takes the dynamic call so a replacement is honoured",
+    narrower: "none wanted: a closed-world fact about two host members",
+    tracked: "designs/host-patching",
+    lowererFields: ["patchesHrtime"],
+  },
+  {
     name: "reads-exit-code",
     file: `${SRC}/frontend/lowering/builtins/process.ts`,
     symbol: "programReadsExitCode",
@@ -874,6 +887,7 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
   ),
   decides("frontend/lowering/builtins/process.ts#programReadsExitCode", 1, "reads-exit-code"),
   decides("frontend/lowering/builtins/process.ts#programPatchesStdio", 1, "patches-stdio"),
+  decides("frontend/lowering/builtins/process.ts#programPatchesHrtime", 1, "patches-hrtime"),
   scan(
     "frontend/lowering/builtins/process.ts#programMentionsVersions",
     2,

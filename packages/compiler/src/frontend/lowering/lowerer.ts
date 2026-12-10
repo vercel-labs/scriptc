@@ -1016,6 +1016,7 @@ import {
 import type { ExpandoMembers } from "./lower-expando.js";
 import { funduleMemberOf, type FunduleMember } from "./lower-fundule.js";
 import { lowerRecordFieldCall, lowerObjectMethodCall } from "./lower-calls.js";
+import { registerPrototypeAugmentations } from "./prototype-augmentation.js";
 import { fenceCrossBlockNsRef, nsPathPrefix } from "./lower-namespaces.js";
 import { isSafeToRepeat } from "./expressions/evaluation-safety.js";
 import {
@@ -4300,6 +4301,9 @@ export class Lowerer {
   /** Whether some source replaces a process output stream's write method
    * (programPatchesStdio in builtins/process.ts). */
   patchesStdio: boolean | null = null;
+  /** Whether some source writes process.hrtime or its bigint member
+   * (programPatchesHrtime in builtins/process.ts). */
+  patchesHrtime: boolean | null = null;
   /** The writes to members of built-in objects that lowering met, by the
    * node each is reported at: the end of lowering refuses the ones whose
    * member the program also uses natively (builtin-member-readers.ts). */
@@ -5324,6 +5328,22 @@ export class Lowerer {
   ): IrExpr | null {
     const source = this.runtimeOptionalSourceValue(node, value);
     if (source?.type.kind !== "union") return null;
+    return this.unionMemberReceiver(node, source, expected, member, action);
+  }
+
+  /** A member receiver over a union value the source shows: evaluate the
+   * value once, throw Node's member-read TypeError for a unit arm, and
+   * extract `expected`. Used for stored optional values and for the union an
+   * assignment, conditional or comma expression carries (`(cache ??= new
+   * Map()).set(k, v)`). Null when the union is not `expected` plus unit arms. */
+  unionMemberReceiver(
+    node: ts.Expression,
+    source: IrExpr,
+    expected: IrType,
+    member: string,
+    action: "read" | "set" = "read",
+  ): IrExpr | null {
+    if (source.type.kind !== "union") return null;
     const def = this.unions.get(source.type.unionId);
     const valueTag = this.armTag(source.type.unionId, expected);
     if (
@@ -5929,6 +5949,13 @@ export class Lowerer {
   /** Named method slots observed before class collection need a callable
    * ABI and shared prototype descriptors instead of call-site specialization. */
   readonly prototypeMethodAccesses = new Map<string, ts.Node>();
+  /** The `Object.defineProperty` calls whose members registered as static
+   * class methods (prototype-augmentation.ts). Their statements lower to
+   * nothing: the class gains the method, not a runtime installation. */
+  readonly installedPrototypeDefines = new Set<ts.CallExpression>();
+  /** Installed prototype members the program writes again, keyed
+   * `class\0member`: their calls read the receiver at the call. */
+  readonly observedInstalledMembers = new Set<string>();
   /** Every site the census found for a name in prototypeMethodAccesses (which
    * keeps one): reads of the method and writes that may replace it. The
    * key-order witness asks which replacements can return records. */
@@ -7153,6 +7180,8 @@ export class Lowerer {
       checkedTable("classes", () => this.classes.size),
       checkedTable("classBySymbol", () => this.classBySymbol.size),
       checkedTable("prototypeMethodAccesses", () => this.prototypeMethodAccesses.size),
+      checkedTable("installedPrototypeDefines", () => this.installedPrototypeDefines.size),
+      checkedTable("observedInstalledMembers", () => this.observedInstalledMembers.size),
       checkedTable("replacedSymbolMethods", () => this.replacedSymbolMethods.size),
       checkedTable("protocolDispatches", () => this.protocolDispatches.size),
       checkedTable("protocolOwnedBindings", () => this.protocolOwnedBindings.size),
@@ -7477,6 +7506,7 @@ export class Lowerer {
     "streamHookShadowsNeeded",
     "readsExitCode",
     "patchesStdio",
+    "patchesHrtime",
     "builtinAliasNames",
     "requestInitPropMutatedSyms",
     // familyFieldLayoutFixed and familyAnswersFromInstance answer from the
@@ -16992,6 +17022,7 @@ export class Lowerer {
       this.analyzeJsForInKeyBindings(parts);
     });
     this.collectProgram(parts);
+    registerPrototypeAugmentations(this, parts);
     this.speculativeTypeQueries(() => {
       extendAssertedRecordMembers(
         this,
@@ -17852,6 +17883,7 @@ export class Lowerer {
       });
       const collectStarted = performance.now();
       this.collectProgram(parts);
+      registerPrototypeAugmentations(this, parts);
       this.emitPhase("collect", collectStarted);
       const scansStarted = performance.now();
       this.speculativeTypeQueries(() => {
@@ -17997,7 +18029,11 @@ export class Lowerer {
             lower: () =>
               info.localClass && !info.localClass.ready
                 ? null
-                : this.lowerClassMethodMember(info, member),
+                : this.lowerClassMethodMember(
+                    info,
+                    member,
+                    info.installedMethods?.get(mName) === member ? mName : undefined,
+                  ),
             source: member,
             owners: info.decl ? [info.decl] : [],
           });
@@ -18179,7 +18215,11 @@ export class Lowerer {
         register(`%${cName}.${mName}`, functionRoots(member), () =>
           info.localClass && !info.localClass.ready
             ? null
-            : this.lowerClassMethodMember(info, member),
+            : this.lowerClassMethodMember(
+                info,
+                member,
+                info.installedMethods?.get(mName) === member ? mName : undefined,
+              ),
         );
       }
       if (info.staticMethods)
@@ -18889,6 +18929,7 @@ export class Lowerer {
       ],
       ["unix-listen-reachable", JSON.stringify(describeFactValue(this.unixListenReachable))],
       ["patches-stdio", JSON.stringify(describeFactValue(this.patchesStdio))],
+      ["patches-hrtime", JSON.stringify(describeFactValue(this.patchesHrtime))],
       ["reads-exit-code", JSON.stringify(describeFactValue(this.readsExitCode))],
       ["async-protocol-holders", JSON.stringify(describeFactValue(this.ownAsyncProtocolHolders))],
       ["imports-node-api", JSON.stringify(describeFactValue(this.importsNodeApi))],
@@ -25720,8 +25761,16 @@ export class Lowerer {
   classMethodMembers(
     info: ClassInfo,
     includeAbstract = false,
-  ): { mName: string; member: ts.MethodDeclaration | ts.AccessorDeclaration }[] {
-    const members: { mName: string; member: ts.MethodDeclaration | ts.AccessorDeclaration }[] = [];
+  ): {
+    mName: string;
+    member: ts.MethodDeclaration | ts.AccessorDeclaration | ts.FunctionExpression;
+  }[] {
+    const members: {
+      mName: string;
+      member: ts.MethodDeclaration | ts.AccessorDeclaration | ts.FunctionExpression;
+    }[] = [];
+    for (const [mName, member] of info.installedMethods ?? [])
+      if (info.methods.has(mName)) members.push({ mName, member });
     if (!info.decl) return members; // builtin error classes: runtime-provided bodies
     for (const member of info.decl.members.nodes) {
       const fnLike =
@@ -25757,9 +25806,10 @@ export class Lowerer {
 
   lowerClassMethodMember(
     info: ClassInfo,
-    fnLike: ts.MethodDeclaration | ts.AccessorDeclaration,
+    fnLike: ts.MethodDeclaration | ts.AccessorDeclaration | ts.FunctionExpression,
+    mName?: string,
   ): IrFunction | null {
-    return this.lowerUnitRetrying(() => lowerClassMethodMember(this, info, fnLike));
+    return this.lowerUnitRetrying(() => lowerClassMethodMember(this, info, fnLike, mName));
   }
 
   throwingSetterFn(info: ClassInfo, prop: string): IrFunction {

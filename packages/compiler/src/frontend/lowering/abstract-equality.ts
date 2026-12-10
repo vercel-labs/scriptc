@@ -41,6 +41,9 @@ const IDENTITY_KINDS: ReadonlySet<IrType["kind"]> = new Set([
   "symbol",
   "classval",
   "moduleNs",
+  "date",
+  "regex",
+  "url",
 ]);
 
 const PRIMITIVE_KINDS: ReadonlySet<IrType["kind"]> = new Set([
@@ -167,6 +170,9 @@ function primitivePair(
       case "promise":
       case "classval":
       case "moduleNs":
+      case "date":
+      case "regex":
+      case "url":
         return { kind: "bin", op: "===", left, right, type: BOOL, loc };
       default:
         break;

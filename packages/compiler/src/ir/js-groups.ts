@@ -1,3 +1,4 @@
+import type { IrLibFn } from "./builtin-signatures.js";
 /* Object guard groups (shape-tier design 3.3): runs of constant-key reads
  * and stores on one dynamic subject inside one straight-line piece of a
  * function.
@@ -380,19 +381,31 @@ export function inertValue(value: IrExpr): boolean {
       value.fnName === undefined &&
       INERT_SOURCES.has(value.value.type.kind)
     );
-  return (
-    value.kind === "libCall" &&
-    value.fn === "js.toDyn" &&
-    INERT_SOURCES.has(value.args[0]!.type.kind)
-  );
+  // ir/jsval.ts boxes an immediate the program computed as a jsval back into
+  // a cell with `js.toDyn`, so the box's kind, not the argument's, says
+  // whether the region treats it as inert.
+  if (value.kind !== "libCall" || value.fn !== "js.toDyn") return false;
+  const boxed = value.args[0]!;
+  return boxed.kind === "libCall" && INERT_BOXINGS.has(boxed.fn);
 }
 
 /** Type kinds whose dyn conversion is one of the region's inert values
- * (scr_dyn.h: numbers, strings, booleans, null). */
+ * (scr_dyn.h: numbers, strings, booleans, null, undefined). */
 const INERT_SOURCES: ReadonlySet<IrType["kind"]> = new Set<IrType["kind"]>([
   "f64",
   "bool",
   "string",
+  "nullT",
+  "undefinedT",
+]);
+
+/** The jsval conversions of the inert sources: their boxes stay inert. A
+ * `js.fromBigInt` box is not inert, since scr_dyn_region_inert does not
+ * cover SCR_DYN_BIGINT. */
+const INERT_BOXINGS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
+  "js.fromF64",
+  "js.fromBool",
+  "js.fromStr",
 ]);
 
 /** Keys whose store the interpreter synchronizes with an Error's fields. */

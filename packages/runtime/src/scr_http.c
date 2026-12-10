@@ -8413,6 +8413,21 @@ void scr_http_outgoing_cannot_pipe(ScrNetLs *l, void *self, ScrDynHandleTag tag)
 
 /* ── the wire: Node's exact request head ─────────────────────────────── */
 
+/* The array a stored request header holds, as a plain dyn array (+1), or
+ * NULL when the header holds one scalar value. getHeader(s) hand the program
+ * the stored value itself, and a checked conversion of it at a typed slot
+ * (`const v = req.getHeaders()[name]`) adopts that value in place as a live
+ * capsule of the typed array. The stored value is then no longer tagged as a
+ * dyn array, so every reader takes the array through its plain view instead
+ * of the tag; the view also follows writes made through the typed array. */
+static ScrDyn *scr_http_client_header_array(ScrHttpClientReq *c, size_t i) {
+  if (c->hraw[i] == NULL) return NULL;
+  ScrDyn *plain = scr_http_header_value_plain(c->hraw[i]);
+  if (plain->kind == SCR_DYN_ARR) return plain;
+  scr_dyn_release(plain);
+  return NULL;
+}
+
 static bool scr_http_client_has_header(ScrHttpClientReq *c, const char *name) {
   size_t len = strlen(name);
   for (size_t i = 0; i < c->nheaders; i++) {
@@ -8630,9 +8645,11 @@ void scr_http_client_append_header_dyn(ScrHttpClientReq *c, ScrStr *name, ScrDyn
   }
   ScrDyn *combined = scr_dyn_new_arr();
   ScrDyn *old = c->hraw[pos];
-  if (old != NULL && old->kind == SCR_DYN_ARR) {
-    for (size_t i = 0; i < old->v.arr.len; i++)
-      scr_dyn_arr_push(combined, scr_dyn_retain(old->v.arr.items[i]));
+  ScrDyn *old_arr = scr_http_client_header_array(c, pos);
+  if (old_arr != NULL) {
+    for (size_t i = 0; i < old_arr->v.arr.len; i++)
+      scr_dyn_arr_push(combined, scr_dyn_retain(old_arr->v.arr.items[i]));
+    scr_dyn_release(old_arr);
   } else if (old != NULL) {
     scr_dyn_arr_push(combined, scr_dyn_retain(old));
   } else {

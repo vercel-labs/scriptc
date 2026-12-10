@@ -1008,6 +1008,64 @@ static void checked_number_storage(void) {
 #endif
 }
 
+/* A number box never carries a NaN payload from outside: a jsval word reads a
+ * bit pattern at or above the double limit as a tag, so a payload in the
+ * tagged range and a positive one are both stored as the canonical quiet NaN. */
+static void checked_number_nan_payload(void) {
+  const uint64_t payloads[] = {UINT64_C(0xfff9123456789abc), UINT64_C(0x7ff9000000000001)};
+  for (size_t i = 0; i < sizeof payloads / sizeof payloads[0]; i++) {
+    double n;
+    uint64_t bits;
+    memcpy(&n, &payloads[i], sizeof n);
+    assert(isnan(n));
+    ScrDyn *value = scr_dyn_new_num(n);
+    assert(value->rc != SIZE_MAX);
+    memcpy(&bits, &value->v.num, sizeof bits);
+    assert(bits == UINT64_C(0x7ff8000000000000));
+    scr_dyn_release(value);
+  }
+}
+
+/* `typeof` names come back as immortal statics a caller releases like any
+ * string it owns, in ScrStr's layout, and hash as Map keys without a write to
+ * their read-only storage. */
+static void dyn_typeof_name_strings(void) {
+#ifdef SCR_RC_AUDIT
+  long before = scr_dyn_live_count();
+#endif
+  ScrStr *text = scr_str_new("text", 4);
+  ScrDyn *values[] = {scr_dyn_new_num(1.5), scr_dyn_new_bool(true), scr_dyn_undefined(),
+                      scr_dyn_new_null(),   scr_dyn_new_obj(),      scr_dyn_new_str(text)};
+  const char *expected[] = {"number", "boolean", "undefined", "object", "object", "string"};
+  scr_str_release(text);
+  ScrMap *map = scr_map_new(SCR_MAP_KEY_STR, SCR_MAP_VAL_F64, NULL);
+  for (size_t i = 0; i < sizeof values / sizeof values[0]; i++) {
+    ScrStr *name = scr_dyn_typeof(values[i]);
+    assert(name->rc == SIZE_MAX);
+    assert(name->len == strlen(expected[i]));
+    assert(memcmp(name->data, expected[i], name->len) == 0);
+    assert(name->data[name->len] == '\0');
+    assert(scr_dyn_typeof(values[i]) == name);
+    scr_str_release(scr_str_retain(name));
+    scr_map_set_str_f64(map, name, (double)i);
+    scr_str_release(name);
+  }
+  for (size_t i = 0; i < sizeof values / sizeof values[0]; i++) {
+    ScrStr *name = scr_dyn_typeof(values[i]);
+    double found = -1;
+    double want = (i == 3) ? 4.0 : (double)i;
+    assert(scr_map_has_str(map, name));
+    assert(scr_map_get_str_f64(map, name, &found));
+    assert(found == want);
+    scr_str_release(name);
+  }
+  scr_map_release(map);
+  for (size_t i = 0; i < sizeof values / sizeof values[0]; i++) scr_dyn_release(values[i]);
+#ifdef SCR_RC_AUDIT
+  assert(scr_dyn_live_count() == before);
+#endif
+}
+
 /* ── intact parse regions ───────────────────────────────────────────── */
 
 static bool buffered(ScrDyn *d) { return scr_cyc_is_buffered(scr_cyc_hdr(d)); }
@@ -2292,6 +2350,8 @@ int main(void) {
   checked_leaf_cycles();
   error_payload_cycles();
   checked_number_storage();
+  checked_number_nan_payload();
+  dyn_typeof_name_strings();
   buffered_leaf_release();
   json_intact_regions();
   parked_capsules();

@@ -34,7 +34,7 @@ export function evaluate(expression, inputs, eventName = undefined) {
   let text = expression.trim();
   if (text.startsWith("${{") && text.endsWith("}}")) text = text.slice(3, -2).trim();
   const tokens = [];
-  const pattern = /\s*([A-Za-z_][A-Za-z0-9_.-]*|'[^']*'|"[^"]*"|\(|\)|!=|==|&&|\|\||!)/y;
+  const pattern = /\s*([A-Za-z_][A-Za-z0-9_.-]*|'[^']*'|"[^"]*"|\(|\)|,|!=|==|&&|\|\||!)/y;
   let at = 0;
   while (at < text.length) {
     if (/^\s*$/.test(text.slice(at))) break;
@@ -54,7 +54,9 @@ export function evaluate(expression, inputs, eventName = undefined) {
     if (/^'.*'$|^".*"$/.test(token)) return token.slice(1, -1);
     if (token.startsWith("inputs.")) {
       const name = token.slice("inputs.".length);
-      return name in inputs ? inputs[name] : UNKNOWN;
+      // A missing input is null in GitHub expressions, not unknown: the
+      // cache:false check must tell an absent input from a false one.
+      return name in inputs ? inputs[name] : null;
     }
     if (token === "github.event_name" && eventName !== undefined) return eventName;
     // Other identifiers (steps, needs, github, ...) are not part of the
@@ -76,9 +78,29 @@ export function evaluate(expression, inputs, eventName = undefined) {
       if (tokens[index++] !== ")") fail();
       return inner;
     }
+    if (token === "format" && tokens[index] === "(") {
+      index++;
+      const args = [];
+      if (tokens[index] !== ")") {
+        for (;;) {
+          args.push(or());
+          if (tokens[index] === ",") {
+            index++;
+            continue;
+          }
+          break;
+        }
+      }
+      if (tokens[index++] !== ")") fail();
+      const template = typeof args[0] === "string" ? args[0] : "";
+      return template.replace(/\{(\d+)\}/g, (_, at) => {
+        const value = args[Number(at) + 1];
+        return value === null || value === undefined || value === UNKNOWN ? "" : String(value);
+      });
+    }
     const result = value(token);
-    // A function call such as hashFiles(...) is not part of the boolean
-    // subset; consume its arguments and stay unknown.
+    // Any other function call is not part of the boolean subset; consume its
+    // arguments and stay unknown.
     if (tokens[index] === "(") {
       let depth = 0;
       for (; index < tokens.length; index++) {
@@ -328,13 +350,7 @@ export function checkPublishingCaches(base = root, workflows = PUBLISHING_WORKFL
           passed.cache !== "false"
         )
           failures.push(`${label} reaches a cache through ${step.uses} without cache: false`);
-        visit(
-          target,
-          step.uses.replace(/^\.\//, ""),
-          passed,
-          false,
-          isActionTarget(target) ? eventName : "workflow_call",
-        );
+        visit(target, step.uses.replace(/^\.\//, ""), passed, false, eventName);
       }
     }
     if (!action) {
@@ -360,7 +376,7 @@ export function checkPublishingCaches(base = root, workflows = PUBLISHING_WORKFL
             failures.push(
               `${label} job ${name} reaches a cache through ${job.uses} without cache: false`,
             );
-          visit(target, job.uses.replace(/^\.\//, ""), passed, false, "workflow_call");
+          visit(target, job.uses.replace(/^\.\//, ""), passed, false, eventName);
         }
       }
     }

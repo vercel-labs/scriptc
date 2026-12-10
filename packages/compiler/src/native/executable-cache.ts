@@ -423,9 +423,7 @@ function openBundledExecutableCache(
     // executable, which dsymutil writes after the link; the entry stores it
     // like the driver route's does.
     const debug =
-      toolchain.target.platform === "darwin" &&
-      options.optimization === "dev" &&
-      !options.strip;
+      toolchain.target.platform === "darwin" && options.optimization === "dev" && !options.strip;
     if (debug) {
       const dsymutil = commandPath(toolchain.dsymutil);
       if (realpathSync(dsymutil) !== "/usr/bin/dsymutil") return null;

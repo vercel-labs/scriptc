@@ -185,6 +185,170 @@ test("an effectful initializer keeps its effect and loses the computations nothi
   expect(out.globals?.map((g) => g.id)).not.toContain("%g.m2.size");
 });
 
+test("a mutation of a global aliased from another module stays", () => {
+  const mod = unusedModule();
+  const bytes: IrType = { kind: "bytes", elem: "u8" };
+  // `const buf = imported.shared; buf.fill(42)` — the module-local name is
+  // not private storage: it aliases the other module's buffer.
+  const fill: IrStmt = {
+    kind: "exprStmt",
+    expr: {
+      kind: "bytesIntrinsic",
+      method: "fillElem",
+      receiver: ref("%g.m2.buf", "unused.ts", bytes),
+      args: [num(42, "unused.ts")],
+      type: bytes,
+      loc: at("unused.ts"),
+    },
+    loc: at("unused.ts"),
+  };
+  mod.functions[3] = init(
+    2,
+    "unused.ts",
+    [],
+    [
+      assign("%g.m2.buf", ref("%g.m1.shared", "unused.ts", bytes), "unused.ts"),
+      fill,
+      {
+        kind: "exprStmt",
+        expr: {
+          kind: "intrinsic",
+          name: "console.log",
+          args: [{ kind: "strLit", value: "kept", type: { kind: "string" }, loc: at("unused.ts") }],
+          type: VOID,
+          loc: at("unused.ts"),
+        },
+        loc: at("unused.ts"),
+      },
+    ],
+  );
+  mod.globals?.push(
+    global("%g.m2.buf", "unused.ts", bytes),
+    global("%g.m1.shared", "barrel.ts", bytes),
+  );
+  const out = dropUnusedModuleInitializers(mod);
+  const initOut = out.functions.find((f) => f.name === "%init.2");
+  expect(initOut).toBeDefined();
+  expect(initOut!.body).toContainEqual(fill);
+});
+
+test("a registered handler keeps the state it reads later", () => {
+  const mod = unusedModule();
+  const log: IrStmt = {
+    kind: "exprStmt",
+    expr: {
+      kind: "intrinsic",
+      name: "console.log",
+      args: [{ kind: "strLit", value: "kept", type: { kind: "string" }, loc: at("unused.ts") }],
+      type: VOID,
+      loc: at("unused.ts"),
+    },
+    loc: at("unused.ts"),
+  };
+  const register: IrStmt = {
+    kind: "exprStmt",
+    expr: {
+      kind: "call",
+      callee: "%m2.register",
+      args: [
+        {
+          kind: "closure",
+          fnName: "%m2.handler",
+          captures: [],
+          type: { kind: "func", params: [], ret: F64 },
+          loc: at("unused.ts"),
+        },
+      ],
+      type: VOID,
+      loc: at("unused.ts"),
+    },
+    loc: at("unused.ts"),
+  };
+  mod.functions[3] = init(
+    2,
+    "unused.ts",
+    [],
+    [assign("%g.m2.data", num(3, "unused.ts"), "unused.ts"), register, log],
+  );
+  // The handler runs after module evaluation and reads the array.
+  mod.functions.push(
+    fn(
+      "%m2.handler",
+      "unused.ts",
+      [{ kind: "return", value: ref("%g.m2.data", "unused.ts"), loc: at("unused.ts") }],
+      F64,
+    ),
+  );
+  mod.globals?.push(global("%g.m2.data", "unused.ts"));
+  const out = dropUnusedModuleInitializers(mod);
+  const initOut = out.functions.find((f) => f.name === "%init.2");
+  expect(initOut).toBeDefined();
+  expect(initOut!.body).toContainEqual(expect.objectContaining({ localId: "%g.m2.data" }));
+  expect(out.functions.map((f) => f.name)).toContain("%m2.handler");
+});
+
+test("an initializer whose body is only its guard is dropped with its globals", () => {
+  const mod = unusedModule();
+  mod.functions[3] = init(2, "unused.ts", [], []);
+  const out = dropUnusedModuleInitializers(mod);
+  expect(out.functions.map((f) => f.name)).not.toContain("%init.2");
+  expect(out.globals?.map((g) => g.id)).not.toContain("%g.m2.%loaded");
+  expect(out.globals?.map((g) => g.id)).not.toContain("%g.m2.state");
+});
+
+test("an initializer left with only an empty block is dropped", () => {
+  const mod = unusedModule();
+  mod.functions[3] = init(2, "unused.ts", [], [{ kind: "block", body: [], loc: at("unused.ts") }]);
+  const out = dropUnusedModuleInitializers(mod);
+  expect(out.functions.map((f) => f.name)).not.toContain("%init.2");
+  expect(out.globals?.map((g) => g.id)).not.toContain("%g.m2.%loaded");
+});
+
+test("an initializer that only loads an initialized module is dropped", () => {
+  const log: IrStmt = {
+    kind: "exprStmt",
+    expr: {
+      kind: "intrinsic",
+      name: "console.log",
+      args: [{ kind: "strLit", value: "a", type: { kind: "string" }, loc: at("a.ts") }],
+      type: VOID,
+      loc: at("a.ts"),
+    },
+    loc: at("a.ts"),
+  };
+  const module = (functions: IrFunction[], globals: IrGlobal[]): IrModule => ({
+    irVersion: 17,
+    sourceFile: "entry.ts",
+    entry: "%main",
+    functions,
+    globals,
+  });
+  const shared = (): IrModule =>
+    module(
+      [
+        main([run("%init.0", "entry.ts")]),
+        fn("%init.0", "entry.ts", [run("%init.1", "entry.ts"), run("%init.2", "entry.ts")]),
+        init(1, "a.ts", [], [log]),
+        init(2, "b.ts", [1], []),
+      ],
+      [global(loaded(1), null, BOOL), global(loaded(2), null, BOOL)],
+    );
+  // a.ts runs first, so b.ts's load of it is a no-op: both the redundant
+  // load and b.ts's now-empty initializer go.
+  const out = dropUnusedModuleInitializers(shared());
+  expect(out.functions.map((f) => f.name)).not.toContain("%init.2");
+  expect(out.functions.map((f) => f.name)).toContain("%init.1");
+  // The other order: a.ts is initialized BY b.ts, so the load is real and
+  // b.ts's initializer stays.
+  const ordered = shared();
+  ordered.functions[1] = fn("%init.0", "entry.ts", [
+    run("%init.2", "entry.ts"),
+    run("%init.1", "entry.ts"),
+  ]);
+  const kept = dropUnusedModuleInitializers(ordered);
+  expect(kept.functions.map((f) => f.name)).toContain("%init.2");
+});
+
 test("a kept reader blocks stripping an effectful initializer", () => {
   const mod = unusedModule();
   mod.functions[3] = init(

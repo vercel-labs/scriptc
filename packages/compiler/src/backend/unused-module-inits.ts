@@ -155,7 +155,6 @@ export function dropUnusedModuleInitializers(mod: IrModule): IrModule {
     views.set(file, view);
     candidates.set(fn.name, { fn, view });
   }
-  if (candidates.size === 0) return mod;
 
   const initCallers = new Map<string, Set<string>>();
   const nestedCalls = new Set<string>();
@@ -204,11 +203,11 @@ export function dropUnusedModuleInitializers(mod: IrModule): IrModule {
         break;
       }
   }
-  if (candidates.size === 0) return mod;
 
   // Closedness of each candidate's own statements, on its own module's
   // state. Function calls are followed into the module's own functions.
   const pureMemo = new Map<string, boolean>();
+  const ownedGlobalsMemo = new Map<string, ReadonlySet<string>>();
   const mkCheckers = (view: ModuleView) => {
     const reached = new Set<string>();
     const reads = (id: string): boolean => {
@@ -224,8 +223,10 @@ export function dropUnusedModuleInitializers(mod: IrModule): IrModule {
     };
     const isGlobal = (id: string): boolean => globalsById.has(id);
     /** A value the module itself created: a literal, a fresh allocation, or a
-     * module-owned binding. Mutating one is private to the module. */
-    const isPrivateValue = (value: IrExpr, owned: ReadonlySet<string>): boolean => {
+     * binding that provably only ever holds such a value. Mutating one is
+     * private to the module. A name alone proves nothing: `const buf =
+     * imported.shared` holds another module's storage. */
+    const isPrivateValue = (value: IrExpr, isPrivate: (id: string) => boolean): boolean => {
       switch (value.kind) {
         case "numLit":
         case "strLit":
@@ -233,27 +234,66 @@ export function dropUnusedModuleInitializers(mod: IrModule): IrModule {
         case "unitLit":
           return true;
         case "arrayLit":
-          return value.elems.every((elem) => isPrivateValue(elem, owned));
+          return value.elems.every((elem) => isPrivateValue(elem, isPrivate));
         case "arrayNewLen":
-          return isPrivateValue(value.length, owned);
+          return isPrivateValue(value.length, isPrivate);
         case "bytesNew":
           return true; // a fresh buffer, whoever sized it
         case "varRef":
-          return view.globals.has(value.localId) || owned.has(value.localId);
+          return isPrivate(value.localId);
         case "bin":
-          return isPrivateValue(value.left, owned) && isPrivateValue(value.right, owned);
+          return isPrivateValue(value.left, isPrivate) && isPrivateValue(value.right, isPrivate);
         case "unary":
-          return isPrivateValue(value.operand, owned);
+          return isPrivateValue(value.operand, isPrivate);
         case "ternary":
           return (
-            isPrivateValue(value.cond, owned) &&
-            isPrivateValue(value.then, owned) &&
-            isPrivateValue(value.else_, owned)
+            isPrivateValue(value.cond, isPrivate) &&
+            isPrivateValue(value.then, isPrivate) &&
+            isPrivateValue(value.else_, isPrivate)
           );
         default:
           return false;
       }
     };
+    /** The module's globals whose every write in this module stores a private
+     * value: a literal, a fresh allocation, or another such global. The module
+     * is externally unused (moduleUsed), so no other module reads them, and a
+     * kept statement that reads one blocks the strip below. Everything else,
+     * including a re-exported import binding, is foreign storage. */
+    const ownedGlobals = (): ReadonlySet<string> => {
+      const memo = ownedGlobalsMemo.get(view.file);
+      if (memo !== undefined) return memo;
+      const assigned = new Map<string, IrExpr[]>();
+      for (const fn of functions) {
+        if (fn.loc.file !== view.file) continue;
+        everyStmtList(fn.body, {
+          expr: () => true,
+          stmt: (stmt) => {
+            if (stmt.kind === "assign" && view.globals.has(stmt.localId)) {
+              const list = assigned.get(stmt.localId);
+              if (list === undefined) assigned.set(stmt.localId, [stmt.value]);
+              else list.push(stmt.value);
+            }
+            return true;
+          },
+        });
+      }
+      const owned = new Set<string>();
+      for (;;) {
+        let changed = false;
+        for (const [id, values] of assigned) {
+          if (owned.has(id)) continue;
+          if (values.every((value) => isPrivateValue(value, (name) => owned.has(name)))) {
+            owned.add(id);
+            changed = true;
+          }
+        }
+        if (!changed) break;
+      }
+      ownedGlobalsMemo.set(view.file, owned);
+      return owned;
+    };
+    const moduleOwned = (id: string): boolean => ownedGlobals().has(id);
     /** The locals of `fn` that only ever hold private values: every write is
      * an initializer or assignment of a literal, a fresh allocation, or a
      * module-owned value. Parameters are never private (a caller's value may
@@ -279,7 +319,11 @@ export function dropUnusedModuleInitializers(mod: IrModule): IrModule {
         let changed = false;
         for (const [id, values] of assigned) {
           if (owned.has(id) || params.has(id) || values.length === 0) continue;
-          if (values.every((value) => isPrivateValue(value, owned))) {
+          if (
+            values.every((value) =>
+              isPrivateValue(value, (name) => owned.has(name) || moduleOwned(name)),
+            )
+          ) {
             owned.add(id);
             changed = true;
           }
@@ -290,7 +334,7 @@ export function dropUnusedModuleInitializers(mod: IrModule): IrModule {
     };
     const ownsIn = (fn: IrFunction): ((id: string) => boolean) => {
       const owned = ownedLocals(fn);
-      return (id) => view.globals.has(id) || owned.has(id);
+      return (id) => moduleOwned(id) || owned.has(id);
     };
     const pure = (name: string, stack: Set<string>): boolean => {
       if (stack.has(name)) return false;
@@ -348,7 +392,6 @@ export function dropUnusedModuleInitializers(mod: IrModule): IrModule {
     }
     for (const fnName of reached) reachedFunctions.add(fnName);
   }
-  if (candidates.size === 0) return mod;
 
   // Cannot throw: computeMayThrow over exactly the code the candidates run.
   {
@@ -368,7 +411,6 @@ export function dropUnusedModuleInitializers(mod: IrModule): IrModule {
     );
     for (const name of [...candidates.keys()]) if (may.fns.has(name)) candidates.delete(name);
   }
-  if (candidates.size === 0) return mod;
 
   // Import cycles keep their evaluation order and partial exports: a cycle
   // drops as a unit or not at all. The cycle is a property of the
@@ -600,6 +642,10 @@ export function dropUnusedModuleInitializers(mod: IrModule): IrModule {
   const strippedInits = new Map<string, IrStmt[]>();
   const strippedGlobals = new Set<string>();
   const strippedFunctions = new Set<string>();
+  // Every initializer this phase could prove something about: its module is
+  // externally unused, so its remaining work decides whether it can go
+  // whole. Its kept statements are the body after any strip.
+  const analyzed = new Map<string, { fn: IrFunction; view: ModuleView; kept: IrStmt[] }>();
   {
     const droppedFilesForUsage = new Set<string>();
     for (const name of dropped) {
@@ -659,7 +705,10 @@ export function dropUnusedModuleInitializers(mod: IrModule): IrModule {
         else if (inertStmt(stmt, ctx)) removable.push(stmt);
         else kept.push(stmt);
       }
-      if (removable.length === 0) continue;
+      if (removable.length === 0) {
+        analyzed.set(fn.name, { fn, view, kept: [...shape.inner] });
+        continue;
+      }
       // The removed statements must be unable to throw (a throw is
       // observable even when the values are not).
       const reduced: IrFunction = { ...fn, body: removable };
@@ -667,7 +716,10 @@ export function dropUnusedModuleInitializers(mod: IrModule): IrModule {
         { ...mod, functions: [reduced, ...moduleFunctions] },
         { stackChecks: "everyCycleMember" },
       );
-      if (may.fns.has(fn.name)) continue;
+      if (may.fns.has(fn.name)) {
+        analyzed.set(fn.name, { fn, view, kept: [...shape.inner] });
+        continue;
+      }
       // No kept statement may read a binding the removed statements write.
       const written = new Set<string>();
       for (const stmt of removable)
@@ -696,39 +748,239 @@ export function dropUnusedModuleInitializers(mod: IrModule): IrModule {
           },
           stmt: () => true,
         });
-      if (readKept) continue;
-      // Functions the kept statements reach (directly or through closures).
+      if (readKept) {
+        analyzed.set(fn.name, { fn, view, kept: [...shape.inner] });
+        continue;
+      }
+      // What survives must not read what the strip removes. The kept
+      // statements are only the roots: their calls, closures and callback
+      // arguments reach module functions, whose bodies reach more functions
+      // and globals. A global read anywhere in that closure of code is
+      // retained, and a removable statement that writes one moves to the
+      // kept set. Unknown or dynamic reach (a call through a value, a
+      // dynamic invocation) fails closed: every module function is retained.
       const local = new Map(moduleFunctions.map((item) => [item.name, item]));
+      const globalIds = view.globals;
+      const readBy = new Set<string>();
       const reachable = new Set<string>();
-      const scan = (body: readonly IrStmt[]): void => {
-        everyStmtList([...body], {
+      // Statements stay in their original order: a moved statement returns to
+      // its place among the kept ones, never after them.
+      const removed = new Set(removable);
+      for (;;) {
+        readBy.clear();
+        reachable.clear();
+        let dynamic = false;
+        const keptNow = shape.inner.filter((stmt) => !removed.has(stmt));
+        const scan = (body: readonly IrStmt[]): void => {
+          everyStmtList([...body], {
+            expr: (node) => {
+              if (node.kind === "call") {
+                if (local.has(node.callee)) reachable.add(node.callee);
+              } else if (node.kind === "closure") {
+                if (local.has(node.fnName)) reachable.add(node.fnName);
+              } else if (node.kind === "callValue" || node.kind === "dynCall") {
+                dynamic = true;
+              }
+              if (
+                "localId" in node &&
+                typeof node.localId === "string" &&
+                globalIds.has(node.localId)
+              )
+                readBy.add(node.localId);
+              return true;
+            },
+            stmt: (node) => {
+              if (
+                "localId" in node &&
+                typeof node.localId === "string" &&
+                globalIds.has(node.localId)
+              )
+                readBy.add(node.localId);
+              return true;
+            },
+          });
+        };
+        const scanned = new Set<string>();
+        const scanFn = (name: string): void => {
+          if (scanned.has(name)) return;
+          const target = local.get(name);
+          if (target === undefined) return;
+          scanned.add(name);
+          // A boxed closure's jsval entry is named only by the field.
+          if (target.jsEntry !== undefined) reachable.add(target.jsEntry);
+          scan(target.body);
+        };
+        scan(keptNow);
+        // Follow every function the kept statements reach, through their
+        // calls, closures and callback arguments, until no new one appears.
+        while (true) {
+          const next = [...reachable].find((name) => !scanned.has(name));
+          if (next === undefined) break;
+          scanFn(next);
+        }
+        if (dynamic) {
+          for (const item of moduleFunctions) {
+            scan(item.body);
+            reachable.add(item.name);
+          }
+        }
+        const moved = [...removed].filter((stmt) => {
+          let touches = false;
+          everyStmtList([stmt], {
+            expr: (node) => {
+              if ("localId" in node && typeof node.localId === "string" && readBy.has(node.localId))
+                touches = true;
+              return true;
+            },
+            stmt: (node) => {
+              if ("localId" in node && typeof node.localId === "string" && readBy.has(node.localId))
+                touches = true;
+              return true;
+            },
+          });
+          return touches;
+        });
+        if (moved.length === 0) break;
+        for (const stmt of moved) removed.delete(stmt);
+      }
+      const stripKept = shape.inner.filter((stmt) => !removed.has(stmt));
+      const stripRemovable = shape.inner.filter((stmt) => removed.has(stmt));
+      analyzed.set(fn.name, { fn, view, kept: stripKept });
+      if (process.env["SCRIPTC_UNUSED_INITS_TRACE"] !== undefined)
+        process.stderr.write(
+          `[strip] ${file} removed=${stripRemovable.length} kept=${stripKept.length}\n`,
+        );
+      strippedInits.set(fn.name, stripKept);
+      for (const stmt of stripRemovable)
+        everyStmtList([stmt], {
           expr: (node) => {
-            if (node.kind === "call") reachable.add(node.callee);
-            else if (node.kind === "closure") reachable.add(node.fnName);
+            if ("localId" in node && globalIds.has(node.localId)) strippedGlobals.add(node.localId);
+            return true;
+          },
+          stmt: (node) => {
+            if ("localId" in node && globalIds.has(node.localId)) strippedGlobals.add(node.localId);
+            return true;
+          },
+        });
+      for (const item of moduleFunctions)
+        if (!reachable.has(item.name)) strippedFunctions.add(item.name);
+    }
+  }
+
+  // An initializer whose whole remaining body is residue is dropped: only
+  // its guard, empty blocks, and calls to initializers that have already
+  // run by the time it would (the module evaluation pre-order from the
+  // entry). Its loaded flag and unread module globals go with it, and the
+  // calls to it from other initializers become no-ops. Everything is a
+  // proof over the static initializer graph: an initializer the graph does
+  // not reach, or one a function mentions, stays.
+  const droppedEmptyInits = new Set<string>();
+  {
+    const entryInit = functions.find(
+      (item) => isModuleInit(item.name) && item.loc.file === entryFile,
+    );
+    const preOf = new Map<string, number>();
+    if (entryInit !== undefined) {
+      let next = 0;
+      const visit = (name: string): void => {
+        if (preOf.has(name)) return;
+        preOf.set(name, next++);
+        const fn = byName.get(name);
+        if (fn === undefined) return;
+        for (const stmt of fn.body) {
+          const callee = loadOf(stmt);
+          if (callee !== null) visit(callee);
+        }
+      };
+      visit(entryInit.name);
+    }
+    // A function that is not one of the analyzed initializers keeps every
+    // initializer it names: dropping one would leave a dangling call.
+    // Only a top-level load in the entry initializer or in an analyzed one
+    // can be dropped with the initializer it names. Any other mention (a
+    // nested call, a function, a value) keeps that initializer.
+    const protectedInits = new Set<string>();
+    for (const fn of functions) {
+      if (fn === entryInit) {
+        for (const stmt of fn.body) {
+          if (loadOf(stmt) !== null) continue;
+          everyStmtList([stmt], {
+            expr: (node) => {
+              if (node.kind === "call" && isModuleInit(node.callee))
+                protectedInits.add(node.callee);
+              return true;
+            },
+            stmt: () => true,
+          });
+        }
+        continue;
+      }
+      const analyzedInit = analyzed.get(fn.name);
+      for (const stmt of fn.body) {
+        if (analyzedInit !== undefined && loadOf(stmt) !== null) continue;
+        everyStmtList([stmt], {
+          expr: (node) => {
+            if (node.kind === "call" && isModuleInit(node.callee)) protectedInits.add(node.callee);
+            const id = "localId" in node ? node.localId : undefined;
+            if (typeof id === "string" && isModuleInit(id)) protectedInits.add(id);
             return true;
           },
           stmt: () => true,
         });
-      };
-      scan(kept);
-      for (let changed = true; changed;) {
-        changed = false;
-        for (const name of [...reachable]) {
-          const target = local.get(name);
-          if (target === undefined || local.get(name) === undefined) continue;
-          if (target !== undefined && reachable.has(`!${name}`)) continue;
-          reachable.add(`!${name}`);
-          scan(target.body);
+      }
+    }
+    const pureValue = (expr: IrExpr): boolean =>
+      expr.kind === "numLit" ||
+      expr.kind === "strLit" ||
+      expr.kind === "boolLit" ||
+      expr.kind === "unitLit" ||
+      expr.kind === "varRef";
+    const residue = (initName: string, stmt: IrStmt): boolean => {
+      const callee = loadOf(stmt);
+      if (callee !== null) {
+        if (droppedEmptyInits.has(callee)) return true;
+        // %init.0 has no run-once guard: a second call runs its body again.
+        if (callee === entryInit?.name) return false;
+        const before = preOf.get(callee);
+        const self = preOf.get(initName);
+        return before !== undefined && self !== undefined && before < self;
+      }
+      if (stmt.kind === "block" && stmt.body.length === 0) return true;
+      if (
+        stmt.kind === "if" &&
+        stmt.then.length === 0 &&
+        (stmt.else_ === null || stmt.else_.length === 0) &&
+        pureValue(stmt.cond)
+      )
+        return true;
+      return false;
+    };
+    for (let changed = true; changed;) {
+      changed = false;
+      for (const [name, item] of analyzed) {
+        if (droppedEmptyInits.has(name) || protectedInits.has(name)) continue;
+        if (item.kept.every((stmt) => residue(name, stmt))) {
+          droppedEmptyInits.add(name);
           changed = true;
         }
       }
-      if (process.env["SCRIPTC_UNUSED_INITS_TRACE"] !== undefined)
-        process.stderr.write(`[strip] ${file} removed=${removable.length} kept=${kept.length}\n`);
-      strippedInits.set(fn.name, kept);
-      for (const id of written) if (view.globals.has(id)) strippedGlobals.add(id);
-      for (const item of moduleFunctions)
-        if (!reachable.has(item.name)) strippedFunctions.add(item.name);
     }
+    for (const [name, item] of analyzed) {
+      if (droppedEmptyInits.has(name)) {
+        strippedInits.delete(name);
+        strippedGlobals.add(item.view.guard);
+        for (const id of item.view.globals) strippedGlobals.add(id);
+        continue;
+      }
+      const kept = item.kept.filter((stmt) => {
+        const callee = loadOf(stmt);
+        return callee === null || !droppedEmptyInits.has(callee);
+      });
+      if (kept.length !== item.kept.length) strippedInits.set(name, kept);
+    }
+    if (process.env["SCRIPTC_UNUSED_INITS_TRACE"] !== undefined)
+      for (const name of droppedEmptyInits)
+        process.stderr.write(`[unused-inits] drop empty ${byName.get(name)?.loc.file}: ${name}\n`);
   }
 
   // Splice each dropped initializer's loads into its callers, recursively.
@@ -784,16 +1036,25 @@ export function dropUnusedModuleInitializers(mod: IrModule): IrModule {
   let rewritten = false;
   for (const fn of functions) {
     if (dropped.has(fn.name)) continue;
+    if (droppedEmptyInits.has(fn.name)) continue;
     if (strippedFunctions.has(fn.name)) continue;
     if (droppedFiles.has(fn.loc.file)) continue; // the module's other code dies with its init
+    const withoutEmpty = (body: IrStmt[]): IrStmt[] => {
+      if (droppedEmptyInits.size === 0) return body;
+      const out = body.filter((stmt) => {
+        const callee = loadOf(stmt);
+        return callee === null || !droppedEmptyInits.has(callee);
+      });
+      return out.length === body.length ? body : out;
+    };
     const stripped = strippedInits.get(fn.name);
     if (stripped !== undefined) {
-      const body = rewrite([...fn.body.slice(0, 2), ...stripped]);
+      const body = withoutEmpty(rewrite([...fn.body.slice(0, 2), ...stripped]));
       keptFunctions.push({ ...fn, body });
       rewritten = true;
       continue;
     }
-    const body = rewrite(fn.body);
+    const body = withoutEmpty(rewrite(fn.body));
     if (body !== fn.body) rewritten = true;
     keptFunctions.push(body === fn.body ? fn : { ...fn, body });
   }

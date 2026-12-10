@@ -261,6 +261,16 @@ function moduleGlobalDefinitions(mod: IrModule): Map<string, IrExpr | null> {
       return;
     }
     const node = value as { kind?: string; localId?: string; init?: IrExpr | null; value?: IrExpr };
+    if (node.localId !== undefined && globals.has(node.localId)) {
+      // An assignment expression (`a = b = x`, a comma operator, a
+      // conditional arm) or an increment can run at any point and any
+      // number of times, so a global it targets has no fixed definition.
+      if (node.kind === "assignExpr" || node.kind === "incDec") {
+        defs.set(node.localId, null);
+        for (const child of Object.values(value)) visit(child);
+        return;
+      }
+    }
     if (
       node.localId !== undefined &&
       globals.has(node.localId) &&

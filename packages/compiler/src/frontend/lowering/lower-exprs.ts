@@ -2345,11 +2345,10 @@ function callableDeclOf(lowerer: Lowerer, callee: ts.Expression, depth: number):
 
 /** Whether the object of a `const obj = { ... }` literal still holds
  * `propertyName` unchanged at the call: the binding is const (or never
- * written), the literal has no spread, the name is spelled once, and every
- * other use of the object in the file is a property read (a write to this
- * name, an unknown-key write, or passing/spreading the object out of the
- * file's sight makes it unprovable). Conservative by construction: anything
- * not proven here leaves the callee program-defined. */
+ * written), the literal has no spread, the name is spelled once, and the
+ * object is never written or let out of the scan's sight — see
+ * objectBindingReadOnly. Conservative by construction: anything not proven
+ * here leaves the callee program-defined. */
 function objectLiteralPropertyStable(
   lowerer: Lowerer,
   literal: ts.ObjectLiteralExpression,
@@ -2377,91 +2376,107 @@ function objectLiteralPropertyStable(
       prop.name.text === propertyName,
   );
   if (named.length !== 1 || !ts.isPropertyAssignment(named[0]!)) return false;
-  const scan = objectAliasScan(lowerer, variable, objectSymbol);
-  return scan !== null && !scan.unknownKeyWrite && !scan.written.has(propertyName);
+  return objectBindingReadOnly(lowerer, variable, objectSymbol, literal);
 }
 
-interface ObjectAliasScan {
-  /** Literal-named properties some use writes. */
-  written: Set<string>;
-  /** An element write with a key that is not a literal (it may name any
-   * property). */
-  unknownKeyWrite: boolean;
-}
-
-/** The per-object scan behind objectLiteralPropertyStable, cached per binding
- * symbol: a file with many calls through one literal walks it once, not once
- * per call. Null when a use of the object is not a provable property read. */
-const objectAliasScans = new WeakMap<ts.Symbol, ObjectAliasScan | null>();
-function objectAliasScan(
+/** Whether every use of the object binding provably only reads one of its
+ * properties, and nothing can write the object or let it escape. Structural,
+ * not a catalogue of write forms: a use counts only when it is a property or
+ * element access that is not a write target; every other use — an argument,
+ * a spread, a return, a stored reference, a destructuring target, delete,
+ * increment — leaves the object open. A method of the literal that mentions
+ * `this` can write any property through its receiver, which the binding's
+ * identifier uses cannot see, so it opens the object too. Cached per binding
+ * symbol: a file with many calls through one literal walks it once. */
+const objectReadOnlyScans = new WeakMap<ts.Symbol, boolean>();
+function objectBindingReadOnly(
   lowerer: Lowerer,
   variable: ts.VariableDeclaration,
   objectSymbol: ts.Symbol,
-): ObjectAliasScan | null {
-  const cached = objectAliasScans.get(objectSymbol);
+  literal: ts.ObjectLiteralExpression,
+): boolean {
+  const cached = objectReadOnlyScans.get(objectSymbol);
   if (cached !== undefined) return cached;
-  const scan: ObjectAliasScan = { written: new Set(), unknownKeyWrite: false };
-  let proven = true;
-  const visit = (node: ts.Node): void => {
-    if (!proven || !ts.isIdentifier(variable.name)) return;
-    if (
-      ts.isIdentifier(node) &&
-      node !== variable.name &&
-      node.text === variable.name.text &&
-      lowerer.checker.getSymbolAtLocation(node) === objectSymbol
-    ) {
-      const use = objectUseOf(node);
-      if (use === null) proven = false;
-      else if (use.kind === "unknown-key-write") scan.unknownKeyWrite = true;
-      else if (use.kind === "write") scan.written.add(use.name);
-    }
-    if (proven) ts.forEachChild(node, visit);
-  };
-  ts.forEachChild(ts.getSourceFileOfNode(variable), visit);
-  const result = proven ? scan : null;
-  objectAliasScans.set(objectSymbol, result);
+  const result = ((): boolean => {
+    if (!ts.isIdentifier(variable.name)) return false;
+    if (literalMembersUseThis(literal)) return false;
+    let readOnly = true;
+    const visit = (node: ts.Node): void => {
+      if (!readOnly) return;
+      if (
+        ts.isIdentifier(node) &&
+        node !== variable.name &&
+        node.text === variable.name.text &&
+        lowerer.checker.getSymbolAtLocation(node) === objectSymbol &&
+        !objectUseReadsProperty(node)
+      ) {
+        readOnly = false;
+        return;
+      }
+      ts.forEachChild(node, visit);
+    };
+    ts.forEachChild(ts.getSourceFileOfNode(variable), visit);
+    return readOnly;
+  })();
+  objectReadOnlyScans.set(objectSymbol, result);
   return result;
 }
 
-/** How one use of the object binding reads: a plain read, a write to a
- * literal-named property (which names the property it writes), an element
- * write with an unknown key, or null when the use escapes (an argument, a
- * spread, a return). A tagged result, not a bare string: a property may
- * itself be named "read", and a write to it must not pass for the read
- * marker. */
-type ObjectUse =
-  | { kind: "read" }
-  | { kind: "write"; name: string }
-  | { kind: "unknown-key-write" }
-  | null;
-
-function objectUseOf(ident: ts.Identifier): ObjectUse {
+/** Whether one use of the object binding is a property or element read that
+ * writes nothing. Every other use is unprovable: the object may be written
+ * through it or escape the scan's sight. */
+function objectUseReadsProperty(ident: ts.Identifier): boolean {
   let outer: ts.Node = ident;
   let parent = outer.parent;
   while (parent !== undefined && ts.isParenthesizedExpression(parent)) {
     outer = parent;
     parent = outer.parent;
   }
-  if (parent === undefined) return null;
-  if (ts.isPropertyAccessExpression(parent) && parent.expression === outer) {
-    if (!isWrittenTarget(parent)) return { kind: "read" };
-    // Writing another literal-named property leaves this one in place.
-    return ts.isIdentifier(parent.name)
-      ? { kind: "write", name: parent.name.text }
-      : { kind: "unknown-key-write" };
-  }
-  if (ts.isElementAccessExpression(parent) && parent.expression === outer) {
-    const key = parent.argumentExpression;
-    if (!isWrittenTarget(parent)) return { kind: "read" };
-    return ts.isStringLiteral(key) || ts.isNoSubstitutionTemplateLiteral(key)
-      ? { kind: "write", name: key.text }
-      : { kind: "unknown-key-write" };
-  }
-  return null;
+  if (parent === undefined) return false;
+  if (
+    (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) &&
+    parent.expression === outer
+  )
+    return !isWrittenTarget(parent);
+  return false;
 }
 
-/** Whether `node` is assigned to, deleted, or incremented. A property access
- * inside an object literal is treated as a possible destructuring target. */
+/** Whether a member of the literal that receives the object as `this` — a
+ * method, an accessor, or a function-valued property — mentions `this`. Such
+ * a member can write any property through its receiver, and the binding's
+ * identifier uses do not show it. An arrow does not bind `this`, so its
+ * mentions are the enclosing scope's. */
+function literalMembersUseThis(literal: ts.ObjectLiteralExpression): boolean {
+  for (const member of literal.properties.nodes) {
+    let holder: ts.Node | undefined;
+    if (
+      ts.isMethodDeclaration(member) ||
+      ts.isGetAccessorDeclaration(member) ||
+      ts.isSetAccessorDeclaration(member)
+    )
+      holder = member;
+    else if (ts.isPropertyAssignment(member) && ts.isFunctionExpression(member.initializer))
+      holder = member.initializer;
+    if (holder === undefined) continue;
+    let usesThis = false;
+    const visit = (node: ts.Node): void => {
+      if (usesThis) return;
+      if (node.kind === ts.SyntaxKind.ThisKeyword) {
+        usesThis = true;
+        return;
+      }
+      ts.forEachChild(node, visit);
+    };
+    ts.forEachChild(holder, visit);
+    if (usesThis) return true;
+  }
+  return false;
+}
+
+/** Whether `node` is assigned to, deleted, incremented, or the target of a
+ * destructuring pattern or a for-of/for-in head. An object or array literal
+ * above it is a possible destructuring target (`({a: obj.x} = src)`,
+ * `[obj.x] = [v]`). */
 function isWrittenTarget(node: ts.Expression): boolean {
   let outer: ts.Node = node;
   let parent = outer.parent;
@@ -2484,7 +2499,9 @@ function isWrittenTarget(node: ts.Expression): boolean {
       parent.operator === ts.SyntaxKind.MinusMinusToken)
   )
     return true;
-  return ts.isObjectLiteralExpression(parent);
+  if ((ts.isForOfStatement(parent) || ts.isForInStatement(parent)) && parent.initializer === outer)
+    return true;
+  return ts.isObjectLiteralExpression(parent) || ts.isArrayLiteralExpression(parent);
 }
 
 /** How the consumer of a non-null asserted checked-dynamic dictionary read

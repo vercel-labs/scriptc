@@ -42,9 +42,7 @@ function adapterUrl(kind: WasiAdapterKind): string {
 }
 
 function adapterCacheRoot(env: NodeJS.ProcessEnv): string {
-  return (
-    env["SCRIPTC_WASI_ADAPTER_CACHE"] ?? join(homedir(), ".cache", "scriptc", "wasi-adapters")
-  );
+  return env["SCRIPTC_WASI_ADAPTER_CACHE"] ?? join(homedir(), ".cache", "scriptc", "wasi-adapters");
 }
 
 function sha256Of(path: string): string {

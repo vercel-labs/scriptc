@@ -38,6 +38,9 @@ export function dropUnusedClassFields(mod: IrModule): IrModule {
   const dropped = new Map<string, Set<string>>();
   const fieldSets = new Set<string>();
   const fieldGets = new Map<string, number>();
+  const noteRead = (className: string, field: string): void => {
+    fieldGets.set(key(className, field), (fieldGets.get(key(className, field)) ?? 0) + 1);
+  };
   for (const fn of mod.functions)
     everyStmtList(fn.body as IrStmt[], {
       stmt: (stmt) => {
@@ -52,10 +55,19 @@ export function dropUnusedClassFields(mod: IrModule): IrModule {
       },
       expr: (expr) => {
         if (expr.kind === "fieldGet" || expr.kind === "fieldIncDec")
-          fieldGets.set(
-            key(expr.className, expr.field),
-            (fieldGets.get(key(expr.className, expr.field)) ?? 0) + 1,
-          );
+          noteRead(expr.className, expr.field);
+        // A discriminant read over a union of classes/prototypes reads
+        // each class arm's slot; the shared-field projection names the
+        // field on the union, not on any one class.
+        if (expr.kind === "unionDisc") {
+          const union = mod.unions?.find((entry) => entry.id === expr.unionId);
+          for (const arm of union?.arms ?? []) {
+            if (arm.kind !== "object") continue;
+            const cls = mod.classes?.find((entry) => entry.name === arm.className);
+            if (cls?.fields.some((field) => field.name === expr.field))
+              noteRead(arm.className, expr.field);
+          }
+        }
         return true;
       },
     });
@@ -360,6 +372,7 @@ function pruneTypes(
           reachableRecords.add(type.shapeId);
           const shape = mod.records?.find((entry) => entry.id === type.shapeId);
           for (const field of shape?.fields ?? []) note(field.type);
+          note(shape?.indexValue);
         }
         break;
       case "union":

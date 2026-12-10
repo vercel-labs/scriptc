@@ -149,3 +149,48 @@ test("a record that lives only in an expression survives pruning", () => {
   expect(out.classes?.[0]?.fields).toEqual([]);
   expect(out.records?.map((record) => record.id)).toEqual(["r0"]);
 });
+
+test("a field read through a shared-field union projection is kept", () => {
+  const other: IrClassDef = { ...cls(["kind"]), name: "%D" };
+  const disc: IrExpr = {
+    loc,
+    kind: "unionDisc",
+    unionId: "u0",
+    field: "kind",
+    value: { loc, kind: "varRef", localId: "u.0", type: { kind: "union", unionId: "u0" } },
+    type: F64,
+  };
+  const input: IrModule = mod(cls(["kind"]), []);
+  input.classes = [cls(["kind"]), other];
+  input.unions = [
+    {
+      id: "u0",
+      arms: [
+        { kind: "object", className: "%C" },
+        { kind: "object", className: "%D" },
+      ],
+    },
+  ];
+  input.functions = [fn([{ loc, kind: "exprStmt", expr: disc }])];
+  const out = dropUnusedClassFields(input);
+  expect(out.classes?.[0]?.fields.map((f) => f.name)).toEqual(["kind"]);
+  expect(out.classes?.[1]?.fields.map((f) => f.name)).toEqual(["kind"]);
+});
+
+test("a type named only by a record's index value survives pruning", () => {
+  const mapRef: IrExpr = {
+    loc,
+    kind: "varRef",
+    localId: "m.0",
+    type: { kind: "record", shapeId: "r0" },
+  };
+  const input: IrModule = {
+    ...mod(cls(["unused"]), [set("unused", num(1)), { loc, kind: "exprStmt", expr: mapRef }]),
+    records: [
+      { id: "r0", fields: [], indexValue: { kind: "record", shapeId: "r1" } },
+      { id: "r1", fields: [{ name: "deep", type: F64 }] },
+    ],
+  };
+  const out = dropUnusedClassFields(input);
+  expect(out.records?.map((record) => record.id).sort()).toEqual(["r0", "r1"]);
+});

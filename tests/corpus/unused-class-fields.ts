@@ -60,3 +60,20 @@ class Payload {
   unused = 1;
 }
 console.log(new Payload() instanceof Payload, JSON.stringify({ alpha: 1 }));
+
+// A field read only through a shared-field union projection keeps its slot.
+class Alpha {
+  kind = 1;
+}
+class Beta {
+  kind = 2;
+}
+const shared: Alpha | Beta = process.argv.length > 0 ? new Alpha() : new Beta();
+console.log(shared.kind);
+
+// A record type reached only through a live record's index value survives.
+class Holder {
+  unused = 1;
+}
+const table: { [key: string]: { deep: number } } = { a: { deep: 1 } };
+console.log(new Holder() instanceof Holder, table["a"]?.deep);

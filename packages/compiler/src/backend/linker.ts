@@ -575,6 +575,9 @@ function bundledPlanFor(
     profileGenerate: plan.profileGenerate === true,
     systemLibraries: plan.systemLibraries,
     frameworks,
+    ...(plan.driverFlags.includes("-Wl,--subsystem,windows")
+      ? { windowsSubsystem: "gui" as const }
+      : {}),
     ...(symbolOrderingFile === null ? {} : { symbolOrderingFile }),
   });
 }
@@ -606,6 +609,8 @@ async function linkBundled(
     await rename(privateOut, plan.outputPath);
   });
   await installRuntimeDataFiles(plan.runtimePack, plan.outputPath);
+  if (plan.target.platform === "darwin")
+    await rm(`${plan.outputPath}.dSYM`, { recursive: true, force: true });
 }
 
 export async function linkNativeExecutable(
@@ -785,20 +790,20 @@ export async function linkNativeExecutable(
     if (plan.darwinDebugSymbols) {
       try {
         await createDarwinDebugSymbols(privateOut);
+        await installDarwinDebugSymbols(await readDarwinDebugSymbols(privateOut), plan.outputPath);
       } catch (error) {
-        // The link succeeded and only the debug symbols are missing, so name
-        // the tool that could not produce them rather than the driver.
-        const detail = subprocessFailureDetail(error);
-        throw new CcCompileError(
-          "dsymutil",
-          detail,
-          `dsymutil failed to collect the debug symbols for ${basename(plan.outputPath)}:\n${detail}` +
-            (isMissingExecutable(error)
-              ? '\ndsymutil comes with Apple\'s developer tools: on macOS, install them with "xcode-select --install".'
-              : ""),
-        );
+        // A host without dsymutil (the Command Line Tools are not installed)
+        // still links: the executable is complete, only its debug symbols are
+        // absent, so a development build goes on without them.
+        if (!isMissingExecutable(error)) {
+          const detail = subprocessFailureDetail(error);
+          throw new CcCompileError(
+            "dsymutil",
+            detail,
+            `dsymutil failed to collect the debug symbols for ${basename(plan.outputPath)}:\n${detail}`,
+          );
+        }
       }
-      await installDarwinDebugSymbols(await readDarwinDebugSymbols(privateOut), plan.outputPath);
     }
     await rename(privateOut, plan.outputPath).catch(async () => {
       await rm(plan.outputPath, { force: true });

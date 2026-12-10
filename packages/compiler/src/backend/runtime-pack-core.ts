@@ -29,6 +29,35 @@ export type RuntimePackSysrootFileId =
   | "Scrt1.o"
   | "crt1.o"
   | "rcrt1.o"
+  | "libSystem.tbd"
+  | "crt2.obj"
+  | "libmingw32.lib"
+  | "zigc.lib"
+  | "compiler_rt.lib"
+  | "iphlpapi.lib"
+  | "ws2_32.lib"
+  | "advapi32.lib"
+  | "bcrypt.lib"
+  | "crypt32.lib"
+  | "kernel32.lib"
+  | "ntdll.lib"
+  | "shell32.lib"
+  | "user32.lib"
+  | "api-ms-win-crt-conio-l1-1-0.lib"
+  | "api-ms-win-crt-convert-l1-1-0.lib"
+  | "api-ms-win-crt-environment-l1-1-0.lib"
+  | "api-ms-win-crt-filesystem-l1-1-0.lib"
+  | "api-ms-win-crt-heap-l1-1-0.lib"
+  | "api-ms-win-crt-locale-l1-1-0.lib"
+  | "api-ms-win-crt-math-l1-1-0.lib"
+  | "api-ms-win-crt-multibyte-l1-1-0.lib"
+  | "api-ms-win-crt-private-l1-1-0.lib"
+  | "api-ms-win-crt-process-l1-1-0.lib"
+  | "api-ms-win-crt-runtime-l1-1-0.lib"
+  | "api-ms-win-crt-stdio-l1-1-0.lib"
+  | "api-ms-win-crt-string-l1-1-0.lib"
+  | "api-ms-win-crt-time-l1-1-0.lib"
+  | "api-ms-win-crt-utility-l1-1-0.lib"
   | "libc.so.6"
   | "libm.so.6"
   | "libld.so.2"
@@ -47,7 +76,7 @@ export interface RuntimePackSysrootFile extends RuntimePackArtifact {
  * C library floor. `interpreter` is the program interpreter a dynamic glibc
  * executable names. */
 export interface RuntimePackSysroot {
-  libc: "glibc" | "musl";
+  libc: "glibc" | "musl" | "darwin" | "ucrt";
   /** The C library release the files are built for ("2.34", "1.2"). */
   version: string;
   interpreter?: string;
@@ -294,6 +323,35 @@ const SYSROOT_FILE_IDS: readonly RuntimePackSysrootFileId[] = [
   "Scrt1.o",
   "crt1.o",
   "rcrt1.o",
+  "libSystem.tbd",
+  "crt2.obj",
+  "libmingw32.lib",
+  "zigc.lib",
+  "compiler_rt.lib",
+  "iphlpapi.lib",
+  "ws2_32.lib",
+  "advapi32.lib",
+  "bcrypt.lib",
+  "crypt32.lib",
+  "kernel32.lib",
+  "ntdll.lib",
+  "shell32.lib",
+  "user32.lib",
+  "api-ms-win-crt-conio-l1-1-0.lib",
+  "api-ms-win-crt-convert-l1-1-0.lib",
+  "api-ms-win-crt-environment-l1-1-0.lib",
+  "api-ms-win-crt-filesystem-l1-1-0.lib",
+  "api-ms-win-crt-heap-l1-1-0.lib",
+  "api-ms-win-crt-locale-l1-1-0.lib",
+  "api-ms-win-crt-math-l1-1-0.lib",
+  "api-ms-win-crt-multibyte-l1-1-0.lib",
+  "api-ms-win-crt-private-l1-1-0.lib",
+  "api-ms-win-crt-process-l1-1-0.lib",
+  "api-ms-win-crt-runtime-l1-1-0.lib",
+  "api-ms-win-crt-stdio-l1-1-0.lib",
+  "api-ms-win-crt-string-l1-1-0.lib",
+  "api-ms-win-crt-time-l1-1-0.lib",
+  "api-ms-win-crt-utility-l1-1-0.lib",
   "libc.so.6",
   "libm.so.6",
   "libld.so.2",
@@ -309,7 +367,10 @@ function validSysroot(value: unknown): value is RuntimePackSysroot {
   const sysroot = object(value);
   if (
     sysroot === null ||
-    (sysroot.libc !== "glibc" && sysroot.libc !== "musl") ||
+    (sysroot.libc !== "glibc" &&
+      sysroot.libc !== "musl" &&
+      sysroot.libc !== "darwin" &&
+      sysroot.libc !== "ucrt") ||
     typeof sysroot.version !== "string" ||
     sysroot.version === "" ||
     (sysroot.interpreter !== undefined && typeof sysroot.interpreter !== "string") ||

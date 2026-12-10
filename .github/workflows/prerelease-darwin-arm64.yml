@@ -110,6 +110,9 @@ jobs:
       - uses: ./.github/actions/macos-lld
         with:
           cache: false
+      - uses: ./.github/actions/zig
+        with:
+          cache: false
       - name: Build native packages (POSIX)
         run: |
           pnpm --filter @scriptc/llvm-darwin-arm64 build:native
@@ -117,7 +120,7 @@ jobs:
           if otool -L packages/llvm-darwin-arm64/bin/scriptc-llvm-codegen | grep -E '/(opt/homebrew|usr/local/opt)/'; then
             echo "::error::the helper depends on a Homebrew library"; exit 1
           fi
-          CC=clang AR=llvm-ar pnpm --filter @scriptc/runtime-darwin-arm64 build:native
+          SCRIPTC_SYSROOT_ZIG=zig CC=clang AR=llvm-ar pnpm --filter @scriptc/runtime-darwin-arm64 build:native
 
       - name: Build native CLI distribution
         run: |

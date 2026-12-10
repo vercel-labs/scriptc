@@ -33,7 +33,7 @@ import {
   packStripsUnwindTables,
 } from "../unwind-units.mjs";
 import { assertPackIcu } from "./pack-icu-check.mjs";
-import { buildLinuxSysroot } from "./sysroot.mjs";
+import { buildSysroot, targetHasSysroot } from "./sysroot.mjs";
 
 const run = promisify(execFile);
 
@@ -888,15 +888,17 @@ async function build() {
     // needs. Zig builds them for the pack's own target and glibc floor, so
     // the stubs carry no symbol newer than the floor the pack promises.
     let sysroot;
-    // Android packs share the linux platform entry but link the NDK's C
-    // library, not a sysroot this script builds.
-    if (config.platform === "linux" && config.target.name.startsWith("linux-")) {
+    // Only the targets whose C library the compiler links from a pack get a
+    // sysroot. iOS, Android and WASI build against the Apple SDK, the NDK and
+    // their own libc, so their packs leave the section out.
+    if (targetHasSysroot(config.target)) {
       if (process.env.SCRIPTC_SYSROOT === "0") {
         process.stdout.write(`skipping the ${packageManifest.name} sysroot (SCRIPTC_SYSROOT=0)\n`);
       } else {
         process.stdout.write(`building ${packageManifest.name} sysroot\n`);
-        sysroot = await buildLinuxSysroot({
-          zig: compiler,
+        sysroot = await buildSysroot({
+          // A Darwin pack builds with clang, so the sysroot names Zig itself.
+          zig: process.env.SCRIPTC_SYSROOT_ZIG ?? (basename(compiler) === "zig" ? compiler : "zig"),
           target: config.target,
           buildRoot,
           outputRoot: stagedOutputRoot,

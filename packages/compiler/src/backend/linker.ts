@@ -41,7 +41,10 @@ import {
   useBundledLinker,
   type BundledLinkPlan,
 } from "./bundled-link.js";
-import { resolveNativeHelperExecutable } from "./native-codegen.js";
+import {
+  resolveNativeHelperExecutable,
+  resolveNativeHelperSupportsLinks,
+} from "./native-codegen.js";
 import { hugeTextLinkerArgs, rewriteHugeTextExecutable } from "./huge-text.js";
 import { systemLibraryLinkerArgs } from "./link-plan-core.js";
 import {
@@ -510,23 +513,32 @@ function reportDroppedSymbolOrder(
  * extensions cannot cover every language a driver accepts. */
 const LINKABLE_INPUT = /\.(?:o|obj|lo|a|lib|so(?:\.\d+)*|dylib|dll|tbd|ld|lds|lscript)$/i;
 
-/** Fills in the plan a bundled link runs, when the build chose one: a forced
- * bundled link always, an automatic one only when the driver is missing and
- * the pack can serve every file the link names. Null keeps the driver. */
-function bundledPlanFor(
+/** Fills in the plan a bundled link runs, when the build chose one: the
+ * default whenever the pack can serve every file the link names, and a forced
+ * bundled link even when it cannot (which then reports why). Null keeps the
+ * driver, either because bundled linking is off or because the caller
+ * selected a driver with SCRIPTC_LINKER. */
+async function bundledPlanFor(
   plan: NativeLinkPlan,
   replacements: Map<string, string>,
   explicitLinker: string | undefined,
   output: string,
   symbolOrderingFile: string | null,
-): BundledLinkPlan | null {
+): Promise<BundledLinkPlan | null> {
   const mode = bundledLinkerMode(process.env);
   if (mode === null)
     throw new NativeCodegenError("SC3002", "SCRIPTC_BUNDLED_LINKER must be auto, 1 or 0");
-  const linker = explicitLinker ?? plan.target.defaultLinker;
-  const driverFound =
-    explicitLinker !== undefined || resolveCommandFile(linker, process.env) !== null;
-  if (mode === "off" || (mode === "auto" && driverFound)) return null;
+  if (mode === "off") return null;
+  if (mode === "auto" && explicitLinker !== undefined) return null;
+  // Outside Linux and macOS an automatic link keeps the driver it already
+  // used when one is installed; bundled linking there is the fallback it was.
+  if (
+    mode === "auto" &&
+    plan.target.platform !== "darwin" &&
+    plan.target.platform !== "linux" &&
+    resolveCommandFile(plan.target.defaultLinker, process.env) !== null
+  )
+    return null;
   const sysroot = plan.runtimePack.sysroot;
   const stagedSysroot =
     sysroot === undefined
@@ -542,7 +554,7 @@ function bundledPlanFor(
   for (let index = 0; index < plan.driverFlags.length; index++)
     if (plan.driverFlags[index] === "-framework" && index + 1 < plan.driverFlags.length)
       frameworks.push(plan.driverFlags[++index]!);
-  const refusal =
+  let refusal =
     stagedSysroot === undefined
       ? `the ${plan.target.name} runtime pack has no sysroot`
       : bundledLinkRefusal({
@@ -559,7 +571,11 @@ function bundledPlanFor(
           systemLibraries: plan.systemLibraries,
           frameworks,
         });
-  const decision = useBundledLinker({ env: process.env, driverFound, refusal });
+  // An installation whose helper predates the in-process linker keeps the
+  // driver under auto; a forced link reports the helper it needs instead.
+  if (refusal === null && !(await resolveNativeHelperSupportsLinks(plan.target)))
+    refusal = "the LLVM helper in this installation has no in-process linker; reinstall scriptc";
+  const decision = useBundledLinker({ env: process.env, refusal });
   if (decision.error !== null) throw new NativeCodegenError("SC3002", decision.error);
   if (!decision.bundled || stagedSysroot === undefined) return null;
   return bundledLinkPlan({
@@ -580,6 +596,27 @@ function bundledPlanFor(
       : {}),
     ...(symbolOrderingFile === null ? {} : { symbolOrderingFile }),
   });
+}
+
+/** Writes the .dSYM a development build keeps beside its executable. A host
+ * without dsymutil still links; only the debug symbols are absent. */
+async function installLinkedDarwinDebugSymbols(
+  plan: NativeLinkPlan,
+  linked: string,
+): Promise<void> {
+  try {
+    await createDarwinDebugSymbols(linked);
+    await installDarwinDebugSymbols(await readDarwinDebugSymbols(linked), plan.outputPath);
+  } catch (error) {
+    if (!isMissingExecutable(error)) {
+      const detail = subprocessFailureDetail(error);
+      throw new CcCompileError(
+        "dsymutil",
+        detail,
+        `dsymutil failed to collect the debug symbols for ${basename(plan.outputPath)}:\n${detail}`,
+      );
+    }
+  }
 }
 
 /** Runs a bundled link on the installed helper and publishes its output. */
@@ -604,12 +641,13 @@ async function linkBundled(
   const output = await stat(privateOut);
   if (!output.isFile() || output.size === 0) throw new Error("linker produced no executable");
   if (plan.hugeText === true) rewriteHugeTextExecutable(privateOut);
+  if (plan.darwinDebugSymbols) await installLinkedDarwinDebugSymbols(plan, privateOut);
   await rename(privateOut, plan.outputPath).catch(async () => {
     await rm(plan.outputPath, { force: true });
     await rename(privateOut, plan.outputPath);
   });
   await installRuntimeDataFiles(plan.runtimePack, plan.outputPath);
-  if (plan.target.platform === "darwin")
+  if (plan.target.platform === "darwin" && !plan.darwinDebugSymbols)
     await rm(`${plan.outputPath}.dSYM`, { recursive: true, force: true });
 }
 
@@ -639,7 +677,7 @@ export async function linkNativeExecutable(
     const startupOrder = await startupOrderingFile(plan, privateOutRoot);
     // A link with the helper's in-process lld names its startup files and C
     // library itself; the driver path below starts clang or zig instead.
-    const bundled = bundledPlanFor(
+    const bundled = await bundledPlanFor(
       plan,
       staged.replacements,
       explicitLinker,
@@ -787,24 +825,7 @@ export async function linkNativeExecutable(
       const refusal = staticExecutableRefusal(plan.target, true, await readFile(linkMap, "utf8"));
       if (refusal !== null) throw new NativeCodegenError("SC3002", refusal);
     }
-    if (plan.darwinDebugSymbols) {
-      try {
-        await createDarwinDebugSymbols(privateOut);
-        await installDarwinDebugSymbols(await readDarwinDebugSymbols(privateOut), plan.outputPath);
-      } catch (error) {
-        // A host without dsymutil (the Command Line Tools are not installed)
-        // still links: the executable is complete, only its debug symbols are
-        // absent, so a development build goes on without them.
-        if (!isMissingExecutable(error)) {
-          const detail = subprocessFailureDetail(error);
-          throw new CcCompileError(
-            "dsymutil",
-            detail,
-            `dsymutil failed to collect the debug symbols for ${basename(plan.outputPath)}:\n${detail}`,
-          );
-        }
-      }
-    }
+    if (plan.darwinDebugSymbols) await installLinkedDarwinDebugSymbols(plan, privateOut);
     await rename(privateOut, plan.outputPath).catch(async () => {
       await rm(plan.outputPath, { force: true });
       await rename(privateOut, plan.outputPath);

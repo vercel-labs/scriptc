@@ -173,8 +173,9 @@ export function bundledLinkPlan(options: BundledLinkOptions): BundledLinkPlan {
 
 export type BundledLinkerMode = "auto" | "force" | "off";
 
-/** The mode `SCRIPTC_BUNDLED_LINKER` names. Auto links with the helper only
- * when the driver is not installed. */
+/** The mode `SCRIPTC_BUNDLED_LINKER` names. Auto links with the helper when
+ * the runtime pack can serve every file the link names, and keeps a compiler
+ * driver only for links the pack cannot serve. */
 export function bundledLinkerMode(env: NodeJS.ProcessEnv): BundledLinkerMode | null {
   const value = env["SCRIPTC_BUNDLED_LINKER"] ?? "auto";
   if (value === "auto") return "auto";
@@ -183,22 +184,21 @@ export function bundledLinkerMode(env: NodeJS.ProcessEnv): BundledLinkerMode | n
   return null;
 }
 
-/** Whether a link uses the bundled linker. `driverFound` is whether the
- * compiler driver the build would start exists, and `refusal` why a bundled
- * link could not run (null when it can). */
-export function useBundledLinker(options: {
-  env: NodeJS.ProcessEnv;
-  driverFound: boolean;
-  refusal: string | null;
-}): { bundled: boolean; error: string | null } {
+/** Whether a link uses the bundled linker. `refusal` is why a bundled link
+ * could not run (null when it can). The bundled linker is the default: auto
+ * uses it whenever the pack can serve the link and a compiler driver only for
+ * a link the pack cannot serve. */
+export function useBundledLinker(options: { env: NodeJS.ProcessEnv; refusal: string | null }): {
+  bundled: boolean;
+  error: string | null;
+} {
   const mode = bundledLinkerMode(options.env);
   if (mode === null)
     return {
       bundled: false,
       error: "SCRIPTC_BUNDLED_LINKER must be auto, 1 or 0",
     };
-  if (mode === "off" || (mode === "auto" && options.driverFound))
-    return { bundled: false, error: null };
+  if (mode === "off") return { bundled: false, error: null };
   if (options.refusal !== null)
     return {
       bundled: false,

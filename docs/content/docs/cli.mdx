@@ -287,6 +287,9 @@ Each command is one tool: `scriptc_build`, `scriptc_run`, `scriptc_coverage`, `s
   <dt><code>SCRIPTC_LINKER</code></dt>
   <dd>The linker driver for executable builds, in place of the default (clang on macOS and glibc Linux, zig elsewhere). It receives only object files, archives, and system libraries, and locates the platform SDK and C runtime itself.</dd>
 
+  <dt><code>SCRIPTC_BUNDLED_LINKER</code></dt>
+  <dd>Controls the linker inside the LLVM helper, which links an executable without starting a compiler driver. On Linux and macOS the default, <code>auto</code>, uses it whenever the installed runtime pack provides every file the link names, and a compiler driver for a link the pack cannot serve, such as a sanitized build or a link against a system library the pack does not carry. Set to <code>1</code> to require it, or <code>0</code> to keep the compiler driver.</dd>
+
   <dt><code>SCRIPTC_TARGET</code></dt>
   <dd>Target triple for cross-compilation, such as <code>aarch64-linux-gnu.2.36</code>, <code>x86_64-windows-gnu</code>, or <code>wasm32-wasi</code>. WASI builds default to a <code>.wasm</code> output name. See <a href="/docs/platforms">Platform Support</a>.</dd>
 

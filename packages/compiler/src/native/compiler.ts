@@ -809,18 +809,25 @@ export class NativeCompiler {
           this.runtimePackStore(),
         ));
       // Whether this build links with the helper's lld instead of a compiler
-      // driver. `auto` falls back only when the driver is not installed;
-      // `1` forces it and `0` turns it off. A link the sysroot cannot serve
-      // keeps the driver, unless the build forced bundled linking.
+      // driver. `auto` is the default and prefers the helper's lld for every
+      // link the runtime pack can serve, so no driver is spawned; a link the
+      // pack cannot serve keeps the driver. `1` forces it and `0` turns it
+      // off, and a caller-selected driver stays selected under `auto`.
       const bundledMode = bundledLinkerMode(process.env);
       if (bundledMode === null)
         throw new NativeCodegenError("SC3002", "SCRIPTC_BUNDLED_LINKER must be auto, 1 or 0");
-      const driverFound =
-        process.env["SCRIPTC_LINKER"] !== undefined ||
-        resolveCommandFile(toolchain.linker) !== null;
+      const explicitLinker = process.env["SCRIPTC_LINKER"];
+      // The helper's lld is the default on Linux and macOS. Elsewhere an
+      // automatic link keeps the driver it already used when one is
+      // installed, and links with the helper only without one.
+      const preferBundled =
+        target.platform === "darwin" ||
+        target.platform === "linux" ||
+        resolveCommandFile(toolchain.linker) === null;
       const wantBundled =
         outputKind === "exe" &&
-        (bundledMode === "force" || (bundledMode === "auto" && !driverFound));
+        (bundledMode === "force" ||
+          (bundledMode === "auto" && explicitLinker === undefined && preferBundled));
       let bundled = false;
       if (wantBundled) {
         const selection = selectPack();
@@ -855,7 +862,7 @@ export class NativeCompiler {
         )
           refusal =
             "the LLVM helper in this installation has no in-process linker; reinstall scriptc";
-        const decision = useBundledLinker({ env: process.env, driverFound, refusal });
+        const decision = useBundledLinker({ env: process.env, refusal });
         if (decision.error !== null) throw new NativeCodegenError("SC3002", decision.error);
         bundled = decision.bundled;
       }
@@ -1083,7 +1090,6 @@ export class NativeCompiler {
           target.platform === "darwin" &&
           optimization === "dev" &&
           !options.strip &&
-          !bundled &&
           resolveCommandFile(toolchain.dsymutil) !== null
         ) {
           runNativeTool(toolchain.dsymutil, [stagedOutput, "-o", stagedOutput + ".dSYM"]);

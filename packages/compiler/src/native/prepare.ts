@@ -4,6 +4,7 @@ import type { CompilationTiming } from "../timing.js";
 import { existsSync, readFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type {
   CompileFailure,
   CompileLibraryOptions,
@@ -59,6 +60,7 @@ import { libnodeCacheKeyFor } from "../node-islands/libnode.js";
 import type { LibraryProfile } from "../library/library-profile.js";
 import { serializeModuleParts } from "../ir/serialize.js";
 import { contentDigest, NATIVE_STRING_BYTES, type NativeCache } from "./cache.js";
+import { distContentIdentity } from "./compiler-identity.js";
 import { batchTextParts, joinedParts } from "./text-file.js";
 import type { NativeToolchain } from "./toolchain.js";
 import { nativeFileIdentity } from "./file-identity.js";
@@ -361,11 +363,16 @@ function nativeUnitStore(cache: NativeCache, key: string): UnitStore {
 }
 
 function implementationIdentity(toolchain: NativeToolchain): string {
-  // Release versions alone cannot distinguish two development builds.
+  // Release versions alone cannot distinguish two development builds, and a
+  // development build shares its version with every other build of the
+  // package: the compiler's own modules are part of what a cached frontend
+  // result depends on, or an unchanged program would be answered with the
+  // earlier build's IR and LLVM after the compiler changed.
   return contentDigest(
     JSON.stringify({
       compiler: nativeFileIdentity(process.execPath),
       checker: nativeFileIdentity(toolchain.ts7Executable),
+      dist: distContentIdentity(resolve(dirname(fileURLToPath(import.meta.url)), "..")),
       // A helper package without the evaluator fails a `comptime` call, not
       // every build.
       evaluator:

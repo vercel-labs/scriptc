@@ -955,6 +955,40 @@ test("synchronous bodies load the active exception cell once for all pending che
   expect(looped).not.toContain("unordered");
 });
 
+test("console.trace tests the pending exception after its write; console.log does not", () => {
+  // console.trace formats an Error stack, and a program's own
+  // Error.prepareStackTrace refuses that format with the named Error, so the
+  // intrinsic leaves an exception pending and the emitter unwinds on it
+  // right after the call (may-throw.ts seeds the same intrinsic).
+  const intrinsic = (name: "console.log" | "console.trace", fnName: string): IrFunction => ({
+    name: fnName,
+    params: [],
+    returnType: VOID,
+    locals: [],
+    body: [{ kind: "exprStmt", expr: { kind: "intrinsic", name, args: [], type: VOID, loc }, loc }],
+    loc,
+  });
+  const base = moduleFor([]);
+  const llvm = emitLlvmModule({
+    ...base,
+    functions: [
+      ...base.functions,
+      intrinsic("console.trace", "traces"),
+      intrinsic("console.log", "logs"),
+    ],
+  });
+  const bodyOf = (name: string): string => {
+    const lines = llvm.split("\n");
+    const start = lines.findIndex((line) => line.endsWith(`{ ; ${name}`));
+    expect(start).toBeGreaterThanOrEqual(0);
+    return lines.slice(start, lines.indexOf("}", start)).join("\n");
+  };
+  expect(bodyOf("traces")).toContain("call void @scr_console_trace");
+  expect(bodyOf("traces")).toMatch(PENDING_CHECK);
+  expect(bodyOf("logs")).toContain("call void @scr_console_log");
+  expect(bodyOf("logs")).not.toMatch(PENDING_CHECK);
+});
+
 test("workerThreads decides the program's own storage, not the runtime units", () => {
   // A function used as a value and a module variable are program storage.
   const value: IrStmt = {

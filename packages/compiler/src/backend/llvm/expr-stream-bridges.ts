@@ -157,7 +157,7 @@ export function dynPromiseAdapter(host: LlvmEmitterContext, inner: IrType): stri
   }
   B.terminate(`ret void`);
   host.resolveThunkDefs.push(
-    `define internal void @${sym}(ptr %dst, ptr %src) ${FN_ATTRS} { ; checked-dynamic promise exit ${key}`,
+    `define internal void @${sym}(ptr %dst, ptr %src) ${FN_ATTRS} { ; checked-dynamic promise exit ${llvmCommentText(key)}`,
     B.render(),
     `}`,
     ``,
@@ -180,7 +180,7 @@ export function streamTypedRefCommitAdapter(
     host.declare(`declare void @scr_bytes_copy_contents(ptr, ptr)`);
     host.declare(`declare void @scr_bytes_release(ptr)`);
     host.resolveThunkDefs.push(
-      `define internal void @${commit}(ptr %target, ptr %d) ${FN_ATTRS} { ; commit live stream element ${typeKey(t)}`,
+      `define internal void @${commit}(ptr %target, ptr %d) ${FN_ATTRS} { ; commit live stream element ${llvmCommentText(typeKey(t))}`,
       `entry:`,
       `  %next = call ptr @${check}(ptr %d, ptr null)`,
       `  %missing = icmp eq ptr %next, null`,
@@ -207,7 +207,7 @@ export function streamTypedRefCommitAdapter(
     host.declare(`declare void @scr_arr_outline(ptr)`);
     host.declare(`declare void @scr_arr_adopt_view_properties(ptr, ptr, ptr)`);
     const lines = [
-      `define internal void @${commit}(ptr %target, ptr %d) ${FN_ATTRS} { ; commit live stream element ${typeKey(t)}`,
+      `define internal void @${commit}(ptr %target, ptr %d) ${FN_ATTRS} { ; commit live stream element ${llvmCommentText(typeKey(t))}`,
       `entry:`,
       `  %next = call ptr @${check}(ptr %d, ptr null)`,
       `  %missing = icmp eq ptr %next, null`,
@@ -262,7 +262,7 @@ export function streamTypedRefCommitAdapter(
     host.declare(`declare ptr @scr_dyn_obj_get(ptr, ptr, ${host.sizeType})`);
     host.declare(`declare ptr @scr_dyn_undefined()`);
     const lines = [
-      `define internal void @${commit}(ptr %target, ptr %d) ${FN_ATTRS} { ; commit unknown class ${typeKey(t)}`,
+      `define internal void @${commit}(ptr %target, ptr %d) ${FN_ATTRS} { ; commit unknown class ${llvmCommentText(typeKey(t))}`,
       `entry:`,
     ];
     if (meta.hierarchy && meta.children.length) {
@@ -583,7 +583,7 @@ export function streamTypedRefCommitAdapter(
   const commit = `${snapshot}_commit`;
   const check = host.dyn.dynCheckHelper(t);
   const lines = [
-    `define internal void @${commit}(ptr %target, ptr %d) ${FN_ATTRS} { ; commit live stream element ${typeKey(t)}`,
+    `define internal void @${commit}(ptr %target, ptr %d) ${FN_ATTRS} { ; commit live stream element ${llvmCommentText(typeKey(t))}`,
     `entry:`,
     `  %next = call ptr @${check}(ptr %d, ptr null)`,
     `  %missing = icmp eq ptr %next, null`,
@@ -751,7 +751,7 @@ export function liveDynUnionRefAdapter(
   B.line(`call void @scr_trap(ptr ${host.cstr("scriptc: internal error: invalid union tag\n")})`);
   B.terminate(`unreachable`);
   host.resolveThunkDefs.push(
-    `define internal ptr @${sym}(ptr %u) ${FN_ATTRS} { ; materialize live union value ${key}`,
+    `define internal ptr @${sym}(ptr %u) ${FN_ATTRS} { ; materialize live union value ${llvmCommentText(key)}`,
     B.render(),
     `}`,
     ``,
@@ -822,7 +822,7 @@ export function streamTypedDesc(host: LlvmEmitterContext, t: IrType): string | n
   B.terminate(`ret ptr ${boxed}`);
   const rc = vAdapters(host.shapeHost, t);
   host.resolveThunkDefs.push(
-    `define internal ptr @${sym}_box(ptr %p) ${FN_ATTRS} { ; box a typed stream chunk ${key}`,
+    `define internal ptr @${sym}_box(ptr %p) ${FN_ATTRS} { ; box a typed stream chunk ${llvmCommentText(key)}`,
     B.render(),
     `}`,
     ``,
@@ -1471,7 +1471,7 @@ export function streamTypedRefMaterializeAdapter(
     return adapter;
   }
   host.resolveThunkDefs.push(
-    `define internal ptr @${snapshot}(ptr %p) ${FN_ATTRS} { ; materialize live stream value ${key}`,
+    `define internal ptr @${snapshot}(ptr %p) ${FN_ATTRS} { ; materialize live stream value ${llvmCommentText(key)}`,
     B.render(),
     `}`,
     ``,
@@ -1586,11 +1586,11 @@ function liveArrayOps(
   S.terminate(`ret i1 true`);
 
   host.resolveThunkDefs.push(
-    `define internal ptr @${get}(ptr %p, double %i) ${FN_ATTRS} { ; live element of ${typeKey(t)}`,
+    `define internal ptr @${get}(ptr %p, double %i) ${FN_ATTRS} { ; live element of ${llvmCommentText(typeKey(t))}`,
     G.render(),
     `}`,
     ``,
-    `define internal zeroext i1 @${set}(ptr %p, double %i, ptr %v) ${FN_ATTRS} { ; live element store into ${typeKey(t)}`,
+    `define internal zeroext i1 @${set}(ptr %p, double %i, ptr %v) ${FN_ATTRS} { ; live element store into ${llvmCommentText(typeKey(t))}`,
     S.render(),
     `}`,
     ``,
@@ -1706,11 +1706,11 @@ function liveRecordOps(
       ? `@${mangleRecordProtoSet(t.shapeId)}`
       : "null";
   host.resolveThunkDefs.push(
-    `define internal zeroext i1 @${has}(ptr %p, ${host.sizeType} %i) ${FN_ATTRS} { ; live field presence of ${typeKey(t)}`,
+    `define internal zeroext i1 @${has}(ptr %p, ${host.sizeType} %i) ${FN_ATTRS} { ; live field presence of ${llvmCommentText(typeKey(t))}`,
     H.render(),
     `}`,
     ``,
-    `define internal ptr @${get}(ptr %p, ${host.sizeType} %i) ${FN_ATTRS} { ; live field of ${typeKey(t)}`,
+    `define internal ptr @${get}(ptr %p, ${host.sizeType} %i) ${FN_ATTRS} { ; live field of ${llvmCommentText(typeKey(t))}`,
     G.render(),
     `}`,
     ``,
@@ -1800,7 +1800,7 @@ function liveRecordSet(
   S.startBlock(refuse);
   S.terminate(`ret i1 false`);
   return [
-    `define internal zeroext i1 @${sym}(ptr %p, ${host.sizeType} %i, ptr %v) ${FN_ATTRS} { ; live field store into ${typeKey(t)}`,
+    `define internal zeroext i1 @${sym}(ptr %p, ${host.sizeType} %i, ptr %v) ${FN_ATTRS} { ; live field store into ${llvmCommentText(typeKey(t))}`,
     S.render(),
     `}`,
     ``,
@@ -1895,7 +1895,7 @@ function liveClassOps(host: LlvmEmitterContext, snapshot: string, meta: LlClassM
     }
     B.terminate(`ret ptr @${ops}`);
     host.resolveThunkDefs.push(
-      `define internal ptr ${exact}(ptr %p) ${FN_ATTRS} { ; exact class members of ${meta.def.name}`,
+      `define internal ptr ${exact}(ptr %p) ${FN_ATTRS} { ; exact class members of ${llvmCommentText(meta.def.name)}`,
       B.render(),
       `}`,
       ``,
@@ -1912,7 +1912,7 @@ function liveClassOps(host: LlvmEmitterContext, snapshot: string, meta: LlClassM
     stringTag = `@${snapshot}_ctag`;
     const retain = vAdapters(host.shapeHost, { kind: "object", className: meta.def.name }).retain;
     host.resolveThunkDefs.push(
-      `define internal ptr ${stringTag}(ptr %p) ${FN_ATTRS} { ; Symbol.toStringTag of ${meta.def.name}`,
+      `define internal ptr ${stringTag}(ptr %p) ${FN_ATTRS} { ; Symbol.toStringTag of ${llvmCommentText(meta.def.name)}`,
       `entry:`,
       `  %owned = call ptr ${retain}(ptr %p)`,
       `  %tag = call ptr @${mangleFunction(meta.def.stringTagHelper)}(ptr %owned)`,
@@ -1939,7 +1939,7 @@ function liveClassOps(host: LlvmEmitterContext, snapshot: string, meta: LlClassM
       const thunk = `${snapshot}_aget${index}`;
       getters.push(`ptr @${thunk}`);
       thunks.push(
-        `define internal ptr @${thunk}(ptr %p) ${FN_ATTRS} { ; ${entry.member} of ${meta.def.name}`,
+        `define internal ptr @${thunk}(ptr %p) ${FN_ATTRS} { ; ${llvmCommentText(entry.member)} of ${llvmCommentText(meta.def.name)}`,
         `entry:`,
         `  %owned = call ptr ${retain}(ptr %p)`,
         `  %value = call ptr @${mangleFunction(entry.helper)}(ptr %owned)`,
@@ -1955,7 +1955,7 @@ function liveClassOps(host: LlvmEmitterContext, snapshot: string, meta: LlClassM
       ...thunks,
       `${accessorNames} = internal constant [${accessors.length} x ptr] [${accessorLiterals.join(", ")}]`,
       `@${snapshot}_agetters = internal constant [${accessors.length} x ptr] [${getters.join(", ")}]`,
-      `define internal ptr ${accessorGet}(ptr %p, ${host.sizeType} %i) ${FN_ATTRS} { ; accessor-backed members of ${meta.def.name}`,
+      `define internal ptr ${accessorGet}(ptr %p, ${host.sizeType} %i) ${FN_ATTRS} { ; accessor-backed members of ${llvmCommentText(meta.def.name)}`,
       `entry:`,
       `  %slot = getelementptr inbounds [${accessors.length} x ptr], ptr @${snapshot}_agetters, ${host.sizeType} 0, ${host.sizeType} %i`,
       `  %getter = load ptr, ptr %slot`,
@@ -2114,18 +2114,18 @@ function liveBagClassOps(
   get.terminate(`ret ptr null`);
   const names = fields.map((field) => `ptr ${host.internLiteral(field.name)}`);
   host.resolveThunkDefs.push(
-    `define internal ptr @${snapshot}_field(ptr %p, ${host.sizeType} %i) ${FN_ATTRS} { ; view field of ${meta.def.name}`,
+    `define internal ptr @${snapshot}_field(ptr %p, ${host.sizeType} %i) ${FN_ATTRS} { ; view field of ${llvmCommentText(meta.def.name)}`,
     get.render(),
     `}`,
     ``,
     `@${snapshot}_fnames = internal constant [${names.length} x ptr] ${names.length ? `[${names.join(", ")}]` : "zeroinitializer"}`,
   );
   host.resolveThunkDefs.push(
-    `define internal ptr @${snapshot}_bag(ptr %p) ${FN_ATTRS} { ; property bag of ${meta.def.name}`,
+    `define internal ptr @${snapshot}_bag(ptr %p) ${FN_ATTRS} { ; property bag of ${llvmCommentText(meta.def.name)}`,
     bag.render(),
     `}`,
     ``,
-    `define internal ptr @${snapshot}_proto(ptr %p) ${FN_ATTRS} { ; view prototype of ${meta.def.name}`,
+    `define internal ptr @${snapshot}_proto(ptr %p) ${FN_ATTRS} { ; view prototype of ${llvmCommentText(meta.def.name)}`,
     proto.render(),
     `}`,
     ``,
@@ -2243,7 +2243,7 @@ export function streamFromArrayAdapter(
         B.line(`store ptr ${armBoxed}, ptr ${boxedSlot}`);
         B.br(join);
         host.resolveThunkDefs.push(
-          `define internal ptr @${armSnapshot}(ptr %p) ${FN_ATTRS} { ; materialize stream union arm ${armKey}`,
+          `define internal ptr @${armSnapshot}(ptr %p) ${FN_ATTRS} { ; materialize stream union arm ${llvmCommentText(armKey)}`,
           `entry:`,
           `  %d = call ptr @${host.dyn.toDynHelper(arm)}(ptr %p)`,
           `  ret ptr %d`,
@@ -2273,7 +2273,7 @@ export function streamFromArrayAdapter(
     } else {
       commit = host.streamTypedRefCommitAdapter(elem, snapshot);
       host.resolveThunkDefs.push(
-        `define internal ptr @${snapshot}(ptr %p) ${FN_ATTRS} { ; materialize stream element ${key}`,
+        `define internal ptr @${snapshot}(ptr %p) ${FN_ATTRS} { ; materialize stream element ${llvmCommentText(key)}`,
         `entry:`,
         `  %d = call ptr @${host.dyn.toDynHelper(elem)}(ptr %p)`,
         `  ret ptr %d`,
@@ -2295,7 +2295,7 @@ export function streamFromArrayAdapter(
   }
   B.terminate(`ret ptr ${boxed}`);
   host.resolveThunkDefs.push(
-    `define internal ptr @${sym}(ptr %a, double %i) ${FN_ATTRS} { ; ReadableStream.from array<${key}>`,
+    `define internal ptr @${sym}(ptr %a, double %i) ${FN_ATTRS} { ; ReadableStream.from array<${llvmCommentText(key)}>`,
     B.render(),
     `}`,
     ``,

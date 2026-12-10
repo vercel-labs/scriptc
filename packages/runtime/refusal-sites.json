@@ -618,8 +618,8 @@
   "code": "SC2020"
  },
  {
-  "file": "scr_error.c",
-  "function": "scr_error_stack",
+  "file": "scr_exception.c",
+  "function": "scr_error_prepare_stack_trace_refuse",
   "message": "Error.prepareStackTrace as a formatter is not supported yet (native stacks are formatted without calling the program's function)",
   "code": "SC2020"
  },
@@ -2227,13 +2227,13 @@
  },
  {
   "file": "scr_worker_events.c",
-  "function": "scr_worker_new_options",
+  "function": "scr_worker_option_read",
   "message": "Worker option accessors are not supported yet",
   "code": "SC2020"
  },
  {
   "file": "scr_worker_events.c",
-  "function": "scr_worker_new_options",
+  "function": "scr_worker_options_supported",
   "message": "This Worker constructor option is not supported yet",
   "code": "SC2020"
  },

@@ -4642,12 +4642,18 @@ static ScrDyn *scr_fs_sync_write_file(const ScrDyn *path_arg, const ScrDyn *data
     ScrDyn *value = scr_dyn_new_num(fd);
     bool ok = scr_fs_int_range_chk(value, "fd", 0, 2147483647.0, ">= 0 && <= 2147483647");
     scr_dyn_release(value);
-    if (!ok) return NULL;
+    if (!ok) {
+      scr_bytes_release(write_data);
+      return NULL;
+    }
   }
   ScrStr *path = NULL;
   if (!descriptor) {
     path = scr_fs_checked_path(path_arg, "path");
-    if (!path) return NULL;
+    if (!path) {
+      scr_bytes_release(write_data);
+      return NULL;
+    }
   }
   int bits = 0;
   double mode = 0666;
@@ -4670,6 +4676,7 @@ static ScrDyn *scr_fs_sync_write_file(const ScrDyn *path_arg, const ScrDyn *data
         scr_dyn_release(mode_value);
       }
       if (!ok) {
+        scr_bytes_release(write_data);
         scr_str_release(path);
         return NULL;
       }

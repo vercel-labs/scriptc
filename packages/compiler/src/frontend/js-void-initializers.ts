@@ -93,19 +93,15 @@ export function castVoidInitializers(sf: ts.SourceFile): VoidInitializerCasts | 
     if ((list.flags & (ts.NodeFlags.Const | ts.NodeFlags.Using | ts.NodeFlags.AwaitUsing)) !== 0)
       return;
     // An annotation types the binding, and the declarator stays as written.
-    // What leads the statement types every declarator of it, and a tag
-    // written between declarators types the one that follows it. The text of
-    // an earlier declarator's own initializer types none of the later ones:
-    // an inline `@type` there, or a written cast of `void 0`, is a cast of
-    // that initializer, as in `var a = /** @type {number} *\/ (1), b = void 0;`.
-    const declarations = list.declarations.nodes;
-    const first = declarations[0];
-    const annotatedList =
-      first !== undefined && /@type\b/.test(source.slice(from, tokenStartOfNode(first)));
+    // The checker applies a statement-leading JSDoc to the first declarator
+    // alone, and a tag written between declarators types the one that
+    // follows it. The text of an earlier declarator's own initializer types
+    // none of the later ones: an inline `@type` there, or a written cast of
+    // `void 0`, is a cast of that initializer, as in
+    // `var a = /** @type {number} *\/ (1), b = void 0;`.
     let unread = from;
-    for (const decl of declarations) {
-      const annotated: boolean =
-        annotatedList || /@type\b/.test(source.slice(unread, tokenStartOfNode(decl)));
+    for (const decl of list.declarations.nodes) {
+      const annotated: boolean = /@type\b/.test(source.slice(unread, tokenStartOfNode(decl)));
       const init = decl.initializer;
       unread = decl.end;
       if (annotated || init === undefined || !ts.isIdentifier(decl.name)) continue;

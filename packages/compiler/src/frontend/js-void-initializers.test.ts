@@ -107,8 +107,6 @@ test("the declarators that keep their text", () => {
     // annotated: the annotation types the binding
     `/** @type {string | undefined} */\nvar a = void 0;`,
     `var b = 1, /** @type {string | undefined} */ a = void 0;`,
-    // a statement's annotation speaks for its declarators, as in the lowering
-    `/** @type {number | undefined} */ var a = void 0, b = void 0;`,
     // patterns and defaults
     `var { a = void 0 } = {};`,
     `var [a = void 0] = [];`,
@@ -134,7 +132,7 @@ test("a written cast of an earlier declarator annotates no later one", () => {
   expect(casts(source)!.text).toBe(`var a = /** @type {any} */ (void 0), b = ${CAST};`);
 });
 
-test("an annotation inside an earlier initializer annotates no later declarator", () => {
+test("an annotation types only the declarator it leads", () => {
   // The `@type` types `a`'s initializer, not the declarators that follow it.
   expect(casts(`var a = /** @type {number} */ (1), b = void 0;`)!.text).toBe(
     `var a = /** @type {number} */ (1), b = ${CAST};`,
@@ -146,13 +144,21 @@ test("an annotation inside an earlier initializer annotates no later declarator"
   expect(casts(`var a = /** @type {number} */ (1), b = 2, c = void 0;`)!.text).toBe(
     `var a = /** @type {number} */ (1), b = 2, c = ${CAST};`,
   );
-  // A statement-level annotation still types every declarator of the statement.
-  expect(casts(`/** @type {number} */ var a = 1, b = void 0;`)).toBeNull();
+  // A statement-leading tag types the first declarator alone, as the checker
+  // reads it, so a later declarator's `void 0` still takes the cast.
+  expect(casts(`/** @type {number} */ var a = 1, b = void 0;`)!.text).toBe(
+    `/** @type {number} */ var a = 1, b = ${CAST};`,
+  );
+  expect(casts(`/** @type {number} */ var a = void 0, b = void 0;`)!.text).toBe(
+    `/** @type {number} */ var a = void 0, b = ${CAST};`,
+  );
 });
 
 test("serving is idempotent: the served text holds no further declarator", () => {
   const served = shadow(`var a = void 0, b = void 0;\nlet c = void 0;\n`)!;
   expect(casts(served)).toBeNull();
+  // A statement whose leading tag types the first declarator is served once too.
+  expect(casts(shadow(`/** @type {number} */ var a = 1, b = void 0;`)!)).toBeNull();
 });
 
 test("only JavaScript files are served", () => {

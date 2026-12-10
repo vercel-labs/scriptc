@@ -20,6 +20,40 @@ export interface RuntimePackArtifact {
   size: number;
 }
 
+/** The sysroot files a link names explicitly. A glibc executable starts
+ * through `Scrt1.o` and links the libc, libm, loader and resolv stubs, the
+ * nonshared libc pieces and the static compiler-rt and unwinder archives; a
+ * musl executable is static and starts through `crt1.o` or, when
+ * position-independent, `rcrt1.o`. */
+export type RuntimePackSysrootFileId =
+  | "Scrt1.o"
+  | "crt1.o"
+  | "rcrt1.o"
+  | "libc.so.6"
+  | "libm.so.6"
+  | "libld.so.2"
+  | "libresolv.so.2"
+  | "libc_nonshared.a"
+  | "libc.a"
+  | "libcompiler_rt.a"
+  | "libzigc.a"
+  | "libunwind.a";
+
+export interface RuntimePackSysrootFile extends RuntimePackArtifact {
+  id: RuntimePackSysrootFileId;
+}
+
+/** The C library files a bundled link uses, built for this pack's target and
+ * C library floor. `interpreter` is the program interpreter a dynamic glibc
+ * executable names. */
+export interface RuntimePackSysroot {
+  libc: "glibc" | "musl";
+  /** The C library release the files are built for ("2.34", "1.2"). */
+  version: string;
+  interpreter?: string;
+  files: RuntimePackSysrootFile[];
+}
+
 export interface RuntimePackVariant extends RuntimePackArtifact {
   id: string;
   when: Record<string, boolean>;
@@ -82,6 +116,10 @@ export interface RuntimePackManifest {
    * headers scr_intl.c includes, which a sanitized build compiles that unit
    * against (native/sanitizer.ts). Only a pack that ships ICU lists them. */
   headers?: RuntimePackArtifact[];
+  /** The startup files, C library stubs and static archives a link can use
+   * without a system compiler. Optional: a pack built without Zig has none,
+   * and bundled linking falls back to the external driver there. */
+  sysroot?: RuntimePackSysroot;
   system_libraries: { name: string; predicate: RuntimePredicate }[];
   licenses: { path: string; license: string }[];
 }
@@ -252,6 +290,48 @@ function validArtifact(value: unknown): value is RuntimePackArtifact {
   );
 }
 
+const SYSROOT_FILE_IDS: readonly RuntimePackSysrootFileId[] = [
+  "Scrt1.o",
+  "crt1.o",
+  "rcrt1.o",
+  "libc.so.6",
+  "libm.so.6",
+  "libld.so.2",
+  "libresolv.so.2",
+  "libc_nonshared.a",
+  "libc.a",
+  "libcompiler_rt.a",
+  "libzigc.a",
+  "libunwind.a",
+];
+
+function validSysroot(value: unknown): value is RuntimePackSysroot {
+  const sysroot = object(value);
+  if (
+    sysroot === null ||
+    (sysroot.libc !== "glibc" && sysroot.libc !== "musl") ||
+    typeof sysroot.version !== "string" ||
+    sysroot.version === "" ||
+    (sysroot.interpreter !== undefined && typeof sysroot.interpreter !== "string") ||
+    !Array.isArray(sysroot.files) ||
+    sysroot.files.length === 0
+  )
+    return false;
+  const ids = new Set<string>();
+  return sysroot.files.every((raw) => {
+    const file = object(raw);
+    if (
+      !validArtifact(raw) ||
+      typeof file?.id !== "string" ||
+      !SYSROOT_FILE_IDS.includes(file.id as RuntimePackSysrootFileId) ||
+      ids.has(file.id)
+    )
+      return false;
+    ids.add(file.id);
+    return true;
+  });
+}
+
 export function parseRuntimePackManifest(value: unknown): RuntimePackManifest {
   const manifest = object(value);
   const target = object(manifest?.target);
@@ -335,6 +415,7 @@ export function parseRuntimePackManifest(value: unknown): RuntimePackManifest {
       (!Array.isArray(manifest.data) || !manifest.data.every(validArtifact))) ||
     (manifest.headers !== undefined &&
       (!Array.isArray(manifest.headers) || !manifest.headers.every(validArtifact))) ||
+    (manifest.sysroot !== undefined && !validSysroot(manifest.sysroot)) ||
     !Array.isArray(manifest.system_libraries) ||
     !manifest.system_libraries.every((raw) => {
       const library = object(raw);
@@ -566,6 +647,8 @@ export interface RuntimePackArtifacts {
   archives: RuntimePackArtifact[];
   /** Files to install beside the executable (ICU's data file for Intl). */
   data: RuntimePackArtifact[];
+  /** The pack's sysroot when it ships one (Linux packs built with Zig). */
+  sysroot?: RuntimePackSysroot;
   systemLibraries: string[];
 }
 
@@ -674,6 +757,7 @@ export function selectRuntimePackArtifacts(
     ),
     // ICU's data file is 11.1 MiB: only a program that links ICU installs it.
     data: features.intl === true ? (manifest.data ?? []) : [],
+    ...(manifest.sysroot === undefined ? {} : { sysroot: manifest.sysroot }),
     systemLibraries: manifest.system_libraries
       .filter((entry) => evaluateRuntimePredicate(entry.predicate, features))
       .map((entry) => entry.name),

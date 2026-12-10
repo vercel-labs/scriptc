@@ -44,3 +44,35 @@ test("only the reflected class gets %prototype.data", async () => {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("reflection inside a user class named dyn is still a reflection site", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-prototype-dyn-"));
+  try {
+    const entry = join(dir, "main.ts");
+    const outPath = join(dir, "main.ir.json");
+    await writeFile(
+      entry,
+      `
+class Target {
+  greet(): string { return "hello"; }
+}
+class dyn {
+  target(): any {
+    const t = new Target();
+    return Object.getPrototypeOf(t);
+  }
+}
+const d: any = new dyn();
+const proto: any = d.target();
+console.log(proto.greet.call(new Target()));
+`,
+    );
+    const result = await compile(entry, { outDir: dir, outPath, outputKind: "ir" });
+    if (!result.ok)
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    const mod: IrModule = deserializeModule(await readFile(outPath, "utf8"));
+    expect((mod.functions ?? []).map((fn) => fn.name)).toContain("%prototype.data.Target");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

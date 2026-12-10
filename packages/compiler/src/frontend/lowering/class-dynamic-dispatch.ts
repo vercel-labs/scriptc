@@ -252,7 +252,8 @@ const CHECK_VIEW_ACCESSORS = process.env["SCRIPTC_CHECK_VIEW_ACCESSORS"] === "1"
  * reflection sites: the prototype helper walks `dyn.getPrototype` over every
  * boxed class itself, and reading that as demand would emit tables for the
  * whole program. `%fn.*` closures stay in the census. */
-const GENERATED_REFLECTION_HELPER = /^%(?:class|prototype|dyn|method|obj|dict)(?:[.:])/;
+const GENERATED_REFLECTION_HELPER =
+  /^%(?:class\.|dyn\.(?:class|error)\.|prototype\.data\.|method\.value:|obj\.(?:keys|values|entries)(?:\.|$)|dict\.)/;
 
 export function checkViewAccessorTable(
   className: string,

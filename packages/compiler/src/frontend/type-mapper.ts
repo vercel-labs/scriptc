@@ -13030,6 +13030,14 @@ function mapRecordTypeInner(
           .getPropertiesOfType(widened)
           .every((p) => fits(mapType(checker.getTypeOfSymbol(p), ctx)))
       ) {
+        /* An INCOMING-header record ({ [name]: string | string[] |
+         * undefined }) is the runtime IncomingMessage.headers object.
+         * Checking it into a struct/record copy would answer a new object
+         * on every read and lose writes made through an alias; it stays the
+         * checked-dynamic object itself, and per-name reads keep their
+         * specialized lowerings. The outgoing slot (which carries a number
+         * arm) still maps to the record the writeHead paths build. */
+        if (!slotDef.arms.some((arm) => arm.kind === "f64")) return DYN;
         return { kind: "record", shapeId: shapes.intern([], false, canonical, []) };
       }
     }

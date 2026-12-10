@@ -8,7 +8,8 @@
 import * as http from "node:http";
 
 const server = http.createServer((req, res) => {
-  const host = (req.headers.host ?? "").replace(/:\d+$/, ":<port>");
+  const hostHeader = req.headers.host;
+  const host = (typeof hostHeader === "string" ? hostHeader : "").replace(/:\d+$/, ":<port>");
   res.end(`${req.method} ${req.url} host=${host} connection=${req.headers.connection} n=${req.headers["x-n"]}`);
 });
 

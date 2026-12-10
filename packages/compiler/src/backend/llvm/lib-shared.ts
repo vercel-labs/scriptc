@@ -2154,6 +2154,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "http.reqSetHeaderName": "scr_http_req_set_header_name",
   "http.reqHasHeadersOverride": "scr_http_req_has_headers_override",
   "http.reqHeadersOverride": "scr_http_req_headers_override",
+  "http.reqHeadersView": "scr_http_req_headers_view",
   "http.reqSignal": "scr_http_req_signal",
   "http.reqBodyStream": "scr_http_req_body_stream",
   "http.validateHeaderName": "scr_http_validate_header_name",

@@ -129,6 +129,7 @@ export const httpSignatures = defineLibFnSignatures({
   "http.reqSetHeaderName": { argTypes: [HTTPREQ_T, STRING, DYN], result: VOID },
   "http.reqHasHeadersOverride": { argTypes: [HTTPREQ_T], result: BOOL },
   "http.reqHeadersOverride": { argTypes: [HTTPREQ_T], result: DYN },
+  "http.reqHeadersView": { argTypes: [HTTPREQ_T], result: DYN },
   "http.reqHeader": { argTypes: [HTTPREQ_T, STRING], result: VOID },
   "http.reqTrailer": { argTypes: [HTTPREQ_T, STRING], result: VOID },
   "http.reqHeaderValues": { argTypes: [HTTPREQ_T, STRING], result: VOID },

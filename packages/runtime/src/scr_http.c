@@ -754,6 +754,35 @@ ScrArr *scr_http_req_header_values(ScrHttpReq *r, ScrStr *name /*borrowed*/) {
 /* Every value of a header in arrival order, as Node stores set-cookie:
  * a fresh +1 array, empty when the header is absent. */
 ScrArr *scr_http_req_header_list(ScrHttpReq *r, ScrStr *name /*borrowed*/) {
+  if (r->headers_view != NULL) {
+    char lower[128];
+    const char *key = name->data;
+    size_t key_len = name->len;
+    bool upper = false;
+    for (size_t i = 0; i < name->len; i++) {
+      if (name->data[i] >= 'A' && name->data[i] <= 'Z') {
+        upper = true;
+        break;
+      }
+    }
+    if (upper && name->len <= sizeof lower) {
+      for (size_t i = 0; i < name->len; i++) {
+        char c = name->data[i];
+        lower[i] = c >= 'A' && c <= 'Z' ? (char)(c - 'A' + 'a') : c;
+      }
+      key = lower;
+    }
+    ScrDyn *value = scr_dyn_obj_get(r->headers_view, key, key_len);
+    ScrArr *out = scr_arr_new(SCR_ELEM_STR,
+                              value != NULL && value->kind == SCR_DYN_ARR ? value->v.arr.len : 0);
+    if (value != NULL && value->kind == SCR_DYN_ARR) {
+      for (size_t i = 0; i < value->v.arr.len; i++) {
+        ScrDyn *item = value->v.arr.items[i];
+        if (item->kind == SCR_DYN_STR) scr_arr_push_ref(out, scr_str_retain(item->v.str));
+      }
+    }
+    return out;
+  }
   ScrArr *out = scr_http_req_header_values(r, name);
   return out ? out : scr_arr_new(SCR_ELEM_STR, 0);
 }
@@ -822,6 +851,34 @@ ScrStr *scr_http_req_status_message(ScrHttpReq *r) {
 /* Header lookup by (case-insensitively matched) name: +1 value, or NULL —
  * the compiler's undefined arm, exactly process.envGet's contract. */
 ScrStr *scr_http_req_header(ScrHttpReq *r, ScrStr *name) {
+  /* Once the program holds the headers OBJECT (req.headers, or a write
+   * through it), the object is Node's source of truth: reads answer its
+   * members, including writes and deletes made through any alias. */
+  if (r->headers_view != NULL) {
+    char lower[128];
+    const char *key = name->data;
+    size_t key_len = name->len;
+    bool upper = false;
+    for (size_t i = 0; i < name->len; i++) {
+      if (name->data[i] >= 'A' && name->data[i] <= 'Z') {
+        upper = true;
+        break;
+      }
+    }
+    if (upper && name->len <= sizeof lower) {
+      for (size_t i = 0; i < name->len; i++) {
+        char c = name->data[i];
+        lower[i] = c >= 'A' && c <= 'Z' ? (char)(c - 'A' + 'a') : c;
+      }
+      key = lower;
+    } else if (upper) {
+      return NULL; /* an uppercased name beyond the stack copy: the parsed
+                      scan below uses the lowercased stored names */
+    }
+    ScrDyn *value = scr_dyn_obj_get(r->headers_view, key, key_len);
+    if (value != NULL && value->kind == SCR_DYN_STR) return scr_str_retain(value->v.str);
+    return NULL;
+  }
   size_t visible = scr_http_req_visible(r);
   for (size_t i = 0; i < visible; i++) {
     if (scr_http_name_eq(r->hnames[i], name))
@@ -13317,6 +13374,15 @@ static ScrDyn *scr_http_req_headers_view_build(ScrHttpReq *r) {
   }
   r->headers_view = scr_dyn_retain(obj);
   return obj;
+}
+
+/* The headers object a plain `req.headers` read answers: the assigned
+ * object when the program replaced it, otherwise the cached parsed view —
+ * the same instance every read (Node's identity), whose set-cookie member
+ * is an array and whose writes persist. +1. */
+ScrDyn *scr_http_req_headers_view(ScrHttpReq *r) {
+  if (scr_http_req_headers_assigned(r)) return scr_dyn_retain(r->headers_override);
+  return scr_http_req_headers_view_build(r);
 }
 
 static ScrDyn *scr_http_dynh_req_get(void *h, const char *key, size_t key_len) {

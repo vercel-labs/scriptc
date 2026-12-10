@@ -50,6 +50,16 @@ export const NODE_GLOBALS_WITHOUT_NATIVE: ReadonlySet<string> = new Set([
   "Performance",
 ]);
 
+/** Globals whose VALUE a stored global object's member read answers, beyond
+ * NODE_GLOBALS_WITHOUT_NATIVE: URLPattern has a native constructor and
+ * instance lowering for `new`/instanceof, so its identifier and call paths
+ * must not take the host-global fence, but a value read (typeof, .name,
+ * storage) is still the constructor value native code does not intern. */
+const VALUE_READ_GLOBALS: ReadonlySet<string> = new Set([
+  ...NODE_GLOBALS_WITHOUT_NATIVE,
+  "URLPattern",
+]);
+
 /** Whether the read is the callee of a call or `new` — the one use a listed
  * global's value refuses. A bare read answers the constructor (see
  * host-global-values.ts); constructing or calling it can only produce an
@@ -177,7 +187,7 @@ export function hostGlobalNameOfMember(
   access: ts.PropertyAccessExpression,
 ): string | null {
   const name = access.name.text;
-  if (!NODE_GLOBALS_WITHOUT_NATIVE.has(name)) return null;
+  if (!VALUE_READ_GLOBALS.has(name)) return null;
   return isGlobalObjectRead(lowerer, access.expression) ? name : null;
 }
 
@@ -189,7 +199,7 @@ export function hostGlobalNameOfElement(
 ): string | null {
   const key = access.argumentExpression;
   if (!ts.isStringLiteralLike(key)) return null;
-  if (!NODE_GLOBALS_WITHOUT_NATIVE.has(key.text)) return null;
+  if (!VALUE_READ_GLOBALS.has(key.text)) return null;
   return isGlobalObjectRead(lowerer, access.expression) ? key.text : null;
 }
 

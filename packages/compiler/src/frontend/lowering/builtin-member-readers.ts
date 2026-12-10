@@ -35,6 +35,7 @@
  * every write of the member is none either (`const original = Date.now`
  * in front of `Date.now = …`). A write nothing reads natively keeps the
  * lowering it has always had. */
+import { parsedNodeCaches } from "../parsed-node-caches.js";
 import { dirname, relative } from "node:path";
 import { builtinMemberWriteDiag } from "../../diagnostics/diagnostic.js";
 import type { ScrDiagnostic } from "../../diagnostics/diagnostic.js";
@@ -959,7 +960,10 @@ function recordIdentifierUse(lowest: IdentifierUse[], use: IdentifierUse): void 
  * question about that file; without this, a write inside a hoisted function
  * declaration would walk the file once per check, and a module with many such
  * writes and many reads of one member paid that walk for every pair. */
-const identifierUsesByFile = new WeakMap<ts.SourceFile, ReadonlyMap<string, IdentifierUses>>();
+const identifierUsesByFile = parsedNodeCaches.builtinIdentifierUses as unknown as Map<
+  ts.SourceFile,
+  ReadonlyMap<string, IdentifierUses>
+>;
 
 /** The identifiers walked while building those indexes since the last read. A
  * scaling test reads this count for programs of different sizes instead of

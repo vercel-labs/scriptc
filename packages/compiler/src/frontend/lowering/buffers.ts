@@ -20,6 +20,7 @@ import {
   type SrcLoc,
 } from "../../ir/ir.js";
 import * as ts from "../ts7/adapter.js";
+import { withoutParenthesesAssertionsNonNull } from "../outer-expressions.js";
 import { isJsSourceFile } from "../program.js";
 import { ENTRY_NAME, type Lowerer } from "./lowerer.js";
 import { isWebAssemblyGlobal } from "./builtins/webassembly.js";
@@ -117,17 +118,7 @@ export function programMentionsMutableBuffers(lowerer: Lowerer): boolean {
       return !(ts.isArrayLiteralExpression(list) && list.elements.nodes.length === 0);
     };
     const callsPostMessage = (callee: ts.Expression): boolean => {
-      const skip = (node: ts.Expression): ts.Expression => {
-        let current = node;
-        while (
-          ts.isParenthesizedExpression(current) ||
-          ts.isAsExpression(current) ||
-          ts.isNonNullExpression(current)
-        )
-          current = current.expression;
-        return current;
-      };
-      const target = skip(callee);
+      const target = withoutParenthesesAssertionsNonNull(callee);
       if (ts.isPropertyAccessExpression(target)) return target.name.text === "postMessage";
       return (
         ts.isElementAccessExpression(target) &&

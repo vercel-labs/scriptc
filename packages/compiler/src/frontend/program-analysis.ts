@@ -7,6 +7,7 @@ import type {
 } from "./ts7/ast-types.js";
 import type { ModuleSourceCandidates } from "./module-source-candidates.js";
 import type { CycleEarlyBinding } from "./program.js";
+import { clearParsedNodeCaches } from "./parsed-node-caches.js";
 
 /** Early bindings computed for one module order of a program. */
 export interface EarlyBindingsMemo {
@@ -69,6 +70,7 @@ export class ProgramAnalysis {
   >();
 
   clear(): void {
+    clearParsedNodeCaches();
     this.createRequireReasons.clear();
     this.nodeEsmFiles.clear();
     this.prunedNpmReexports.clear();

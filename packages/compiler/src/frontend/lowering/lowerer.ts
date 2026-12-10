@@ -482,6 +482,7 @@ import {
   isJsonSafeType,
   isJsonStringifySafeType,
   isPrimitiveCollectionKey,
+  iterableArmsElem,
   isSupportedMapKey,
   isSupportedMapValue,
   isUndefinedArmedUnion,
@@ -551,6 +552,7 @@ import {
   withNullArm as withNullArmCanonical,
   withUndefinedArm as withUndefinedArmCanonical,
   widenPublicParamRecord,
+  type PublicParamShape,
 } from "../type-mapper.js";
 import {
   type CompoundOp,
@@ -5134,6 +5136,23 @@ export class Lowerer {
       ts.isPropertyAccessExpression(e) ? null : e.argumentExpression,
     );
     if (signature === undefined) return null;
+    // An array, typed array or tuple answers a numeric key from its own
+    // element storage, bounds-checked where a dictionary's missing key would
+    // be undefined; its reads keep the asserted-read handling of arrays
+    // instead of the dictionary absence arm (an element read's checker type
+    // is already the element, and arming it with undefined would convert the
+    // value into that arm instead of reading it in place).
+    if ((signature.keyType.flags & ts.TypeFlags.Number) !== 0) {
+      const receiver = panicSafe(() => this.mapTypeOf(receiverType), null);
+      const shape = receiver?.kind === "record" ? this.shapes.get(receiver.shapeId) : undefined;
+      if (
+        receiver?.kind === "array" ||
+        receiver?.kind === "bytes" ||
+        receiver?.kind === "string" ||
+        shape?.tuple === true
+      )
+        return null;
+    }
     const value = panicSafe(() => this.mapTypeOf(signature.type), null);
     if (!value || value.kind === "dyn" || value.kind === "void" || isUnitType(value)) return null;
     if (value.kind === "union" && this.armTag(value.unionId, UNDEFINED_T) >= 0) return null;
@@ -5952,6 +5971,11 @@ export class Lowerer {
    * only then can a value that is not an Error instance be
    * `instanceof Error`. */
   errorPrototypeValues = false;
+  /** JS class method names whose prototype slot the program replaces with a
+   * NON-async function (or a non-function): a call through the slot answers
+   * whatever the replacement returns, so its result stays checked-dynamic
+   * rather than the async declaration's promise kind. */
+  readonly prototypeMethodSyncReplaced = new Set<string>();
   /** Every write of the global object the program makes, by any spelling
    * (global-object-writes.ts), collected on first use. */
   globalObjectWrites: import("./global-object-writes.js").GlobalObjectWrites | null = null;
@@ -7153,6 +7177,11 @@ export class Lowerer {
       checkedTable("classes", () => this.classes.size),
       checkedTable("classBySymbol", () => this.classBySymbol.size),
       checkedTable("prototypeMethodAccesses", () => this.prototypeMethodAccesses.size),
+      // The census records which prototype slots the program replaces with a
+      // non-async function before any unit lowers; their return kinds depend on
+      // it (lower-classes.ts). A replay that finds a different set lowers again
+      // instead of reusing a record.
+      checkedTable("prototypeMethodSyncReplaced", () => this.prototypeMethodSyncReplaced.size),
       checkedTable("replacedSymbolMethods", () => this.replacedSymbolMethods.size),
       checkedTable("protocolDispatches", () => this.protocolDispatches.size),
       checkedTable("protocolOwnedBindings", () => this.protocolOwnedBindings.size),
@@ -9021,7 +9050,10 @@ export class Lowerer {
       const targets = new Set<ts.Symbol>();
       for (const sf of this.program.getSourceFiles()) {
         if (sf.isDeclarationFile) continue;
-        const visit = (node: ts.Node): void => {
+        // walkPreorder is iterative: a deeply nested expression must not
+        // overflow the JS stack before the expression lowering's named
+        // nesting fence can fire (errors.test's 7000-level case).
+        ts.walkPreorder(sf, (node) => {
           if (
             ts.isNewExpression(node) &&
             ts.isIdentifier(node.expression) &&
@@ -9039,9 +9071,8 @@ export class Lowerer {
               if (symbolAt !== undefined) targets.add(symbolAt);
             }
           }
-          ts.forEachChild(node, visit);
-        };
-        visit(sf);
+          return undefined;
+        });
       }
       this.nativeProxyTargetSymbolsCache = targets;
     }
@@ -9758,6 +9789,11 @@ export class Lowerer {
     // Set or Map keyed by either one hashes and compares alike, and the
     // per-site key cache can reuse one view.
     const promiseDyn: IrType & { kind: "promise" } = { kind: "promise", inner: DYN };
+    // Class-value tables build their static members' IR without an active
+    // function context; there is no place for a hidden slot then, so the
+    // mapper call stands alone (identity sharing needs the slot pair).
+    if (this.activeCtx === undefined)
+      return { kind: "call", callee: name, args: [value], type: promiseDyn, loc };
     const sourceSlot = this.declareHiddenLocal("%nsPromiseSource", value.type);
     const mappedSlot = this.declareHiddenLocal("%nsPromiseMapped", promiseDyn);
     return {
@@ -12560,6 +12596,30 @@ export class Lowerer {
             )
           )
             continue;
+          // A companion declaration that types this parameter position
+          // already admits the declaration-shaped argument: the field the
+          // declaration does not guarantee carries the undefined arm
+          // (js-public-params.ts), so the slot keeps its documented record
+          // instead of taking checked-dynamic storage. The declaration is
+          // the contract both for the call and for the parameter.
+          const publicShape = this.publicParamShapeOf(parameter);
+          const mappedParameter = this.mapTypeOf(parameterType);
+          // A parameter the body writes keeps checked-dynamic storage: a
+          // reassignment stores into the slot, and the record shape could
+          // not hold it.
+          const parameterOwner = parameter.parent;
+          const bodyWrites =
+            parameterOwner !== undefined &&
+            ts.isSignatureDeclaration(parameterOwner) &&
+            this.parameterWrittenInBody(parameterOwner, symbol);
+          if (
+            publicShape !== undefined &&
+            mappedParameter !== null &&
+            !bodyWrites &&
+            widenPublicParamRecord(mappedParameter, publicShape, this.shapes, this.unions) !==
+              mappedParameter
+          )
+            continue;
           this.runtimeOptionalBindingTypes.set(symbol, DYN);
           this.jsWidenedBindings.add(symbol);
           // A local the body initializes from the parameter carries the
@@ -12580,6 +12640,27 @@ export class Lowerer {
         return undefined;
       });
     }
+  }
+
+  /** Whether the function body ASSIGNS the parameter `symbol` names (an
+   * assignment, compound assignment, or increment/decrement through it).
+   * Such a parameter needs a slot that stores the new value, so a companion
+   * declaration's record shape cannot stand in for checked-dynamic storage. */
+  private parameterWrittenInBody(owner: ts.SignatureDeclaration, symbol: ts.Symbol): boolean {
+    const body = owner.body;
+    if (body === undefined) return false;
+    let written = false;
+    ts.walkPreorder(body, (node) => {
+      if (written) return undefined;
+      if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)) {
+        let target: ts.Expression = node.left;
+        while (ts.isParenthesizedExpression(target)) target = target.expression;
+        if (ts.isIdentifier(target) && this.checker.getSymbolAtLocation(target) === symbol)
+          written = true;
+      }
+      return undefined;
+    });
+    return written;
   }
 
   /** Whether `actual` is a record missing a field `expected` requires (a
@@ -24712,6 +24793,16 @@ export class Lowerer {
       return t;
     }
     const arms = sortArms([t, UNDEFINED_T]);
+    // A generator arm only comes from an Iterable<T>; with no iterable
+    // element beside it the union is invalid IR (validate.ts), so the
+    // optional value is the checked-dynamic one instead.
+    if (
+      (t.kind === "generator" && iterableArmsElem(arms) === null) ||
+      (t.kind === "union" &&
+        (this.unions.get(t.unionId)?.arms ?? []).some((a) => a.kind === "generator") &&
+        iterableArmsElem(arms) === null)
+    )
+      return DYN;
     return { kind: "union", unionId: this.unions.intern(arms) };
   }
 
@@ -24726,6 +24817,17 @@ export class Lowerer {
    * is the one the declaration gives this export and this parameter position.
    * A public-shaped argument then converts into the slot, and a read of the
    * field keeps the undefined arm instead of reading storage no caller set. */
+  /** The companion declaration's shape for a JavaScript parameter position
+   * (js-public-params.ts), or undefined when the module's declaration does
+   * not type that position. */
+  private publicParamShapeOf(param: ts.ParameterDeclaration): PublicParamShape | undefined {
+    const fn = param.parent;
+    if (fn === undefined || !ts.isFunctionLike(fn)) return undefined;
+    const declared = this.facts.jsPublicParamShapes(fn);
+    const index = fn.parameters.nodes.indexOf(param);
+    return declared === null || index < 0 ? undefined : declared[index];
+  }
+
   private widenPublicParamShape(param: ts.ParameterDeclaration, shape: ParamShape): ParamShape {
     if (!isJsSourceFile(ts.getSourceFileOfNode(param))) return shape;
     const fn = param.parent;

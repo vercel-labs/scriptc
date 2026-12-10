@@ -14,7 +14,14 @@ const tsxLoader = join(dirname(require.resolve("tsx/package.json")), "dist/loade
 const fixtures = join(repoRoot, "tests/coverage-fixtures/dynamic-tier");
 
 const HEADER =
-  "warning SC6101: 3 functions that likely run often use untyped values, which runs slower than typed code.";
+  "warning SC6101: 3 functions that likely run often use untyped values, which runs slower than typed code:";
+// The build warning names every likely-hot function (the diagnostic's own
+// message; --explain-dynamic adds the untyped slots behind them).
+const NAMED = [
+  "  centroid (hot.js:7): a for…of loop over `any`, because the file is untyped JavaScript",
+  "  spread (hot.js:23): a `for` loop over `any`, because the file is untyped JavaScript",
+  "  distance (hot.js:17): untyped JavaScript file, called in a loop",
+];
 const HINT =
   "  hint: add types to compile these statically; see scriptc coverage --explain-dynamic";
 const CLOSING =
@@ -52,17 +59,15 @@ test("a build names its likely-hot untyped functions, also when it comes from th
     const first = await build();
     expect(first.code).toBe(0);
     expect(first.stderr).toContain("scriptc lowering");
-    // One line by default: the function list stays in the diagnostic that
-    // --print=diagnostics writes, and --explain-dynamic names them.
-    expect(first.stderr).toContain([HEADER, HINT, "", CLOSING].join("\n"));
-    expect(first.stderr).not.toContain("centroid (hot.js");
-    expect(first.stderr).not.toContain("spread (hot.js");
+    // The warning names the functions, then the hint and the closing line.
+    expect(first.stderr).toContain([HEADER, ...NAMED, HINT, "", CLOSING].join("\n"));
 
     // The cache hit skips lowering and repeats the warning.
     const cached = await build();
     expect(cached.code).toBe(0);
     expect(cached.stderr).not.toContain("scriptc lowering");
     expect(cached.stderr).toContain(HEADER);
+    expect(cached.stderr).toContain(NAMED[0]);
     expect(cached.stderr).toContain(CLOSING);
 
     const silenced = await build(["--no-dynamic-tier-warning"]);

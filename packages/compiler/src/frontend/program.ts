@@ -38,6 +38,7 @@
  *    JSON.parse's wording rather than tsc's, the one message-text delta on
  *    that path (no snapshot pins it). */
 
+import { parsedNodeCaches } from "./parsed-node-caches.js";
 import { isFrontendIsland } from "../node-islands/boundary.js";
 import { builtinModules } from "node:module";
 import { dirname, isAbsolute, resolve } from "node:path";
@@ -11583,7 +11584,10 @@ export type CjsExportAssignment =
  * walk asks about one statement from many earlier positions, and each
  * question walks the statement's own syntax. A statement node never changes
  * after parsing, so one answer per node serves every caller. */
-const cjsExportAssignments = new WeakMap<ts.Statement, CjsExportAssignment | null>();
+const cjsExportAssignments = parsedNodeCaches.cjsExportAssignments as unknown as Map<
+  ts.Statement,
+  CjsExportAssignment | null
+>;
 
 export function cjsExportAssignmentOf(stmt: ts.Statement): CjsExportAssignment | null {
   const cached = cjsExportAssignments.get(stmt);
@@ -11661,7 +11665,10 @@ interface CjsExportTableFacts {
   readonly replacesExports: boolean;
 }
 
-const cjsExportTableFacts = new WeakMap<ts.SourceFile, CjsExportTableFacts>();
+const cjsExportTableFacts = parsedNodeCaches.cjsExportTableFacts as unknown as Map<
+  ts.SourceFile,
+  CjsExportTableFacts
+>;
 
 function cjsExportTableFactsOf(sf: ts.SourceFile): CjsExportTableFacts {
   const cached = cjsExportTableFacts.get(sf);

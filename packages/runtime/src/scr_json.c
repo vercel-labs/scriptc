@@ -16333,9 +16333,18 @@ ScrDyn *scr_error_dyn_fields(const ScrError *e) {
    * its view keeps the shape the constructor read below expects, so
    * `error.constructor` still answers NodeError rather than the Error
    * prototype's constructor. */
+  const char *class_name =
+      kind == SCR_ERR_ERROR ? "Error" : scr_error_prototype_class_name(kind);
+  /* The shared standard prototype carries its class's `name`. An error whose
+   * inherited name differs from it — a WebAssembly.CompileError is an
+   * SCR_ERR_ERROR whose slot says "CompileError" — keeps its own prototype
+   * carrying that name (below), as Node inherits it from the wasm class's
+   * prototype rather than Error.prototype. */
   bool standard =
-      !domex && e->system_message == NULL &&
-      (kind == SCR_ERR_ERROR || scr_error_prototype_class_name(kind) != NULL);
+      !domex && e->system_message == NULL && class_name != NULL &&
+      (e->name_present ||
+       (e->name != NULL && e->name->len == strlen(class_name) &&
+        memcmp(e->name->data, class_name, e->name->len) == 0));
   if (e->system_message != NULL) {
     /* A SystemError is Node's internal NodeError: its view chains to
      * NodeError.prototype, so reflection and the inherited constructor

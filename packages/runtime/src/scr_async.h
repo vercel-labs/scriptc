@@ -580,6 +580,14 @@ void scr_process_emit_warning(ScrDyn *args);
  * existed (Node's EventEmitter return). The compiler refuses the typed
  * listener families, and a name none of these matches answers false. */
 bool scr_process_emit_named(ScrDyn *event, ScrDyn *args);
+/* process.listeners(name) / listenerCount(name) / removeAllListeners(name)
+ * and removeAllListeners(): the introspection and removal surface over the
+ * process event registries (a fresh Function[] holding each registration's
+ * original listener, the matching count, and the removed registrations). */
+ScrDyn *scr_process_listeners(ScrStr *name);
+double scr_process_listener_count(ScrStr *name);
+void scr_process_remove_all_listeners(ScrStr *name);
+void scr_process_remove_all_listener_events(void);
 /* process.emit('error', ...): no 'error' listener can be registered, so
  * Node's EventEmitter contract throws — an Error payload throws itself, any
  * other payload throws ERR_UNHANDLED_ERROR. */

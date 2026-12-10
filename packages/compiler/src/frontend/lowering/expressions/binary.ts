@@ -1322,10 +1322,11 @@ export function ensureString(
     };
   }
   if (e.type.kind === "dyn") {
-    // String(u) / `${u}`: a runtime dispatch over the dyn kind — Node's
-    // String() exactly (undefined/null texts, JS number formatting,
-    // strings verbatim, arrays via join, objects as "[object Object]").
-    return { kind: "toString", operand: e, type: STRING, loc: e.loc };
+    // `${u}` / `"" + u`: ToString(ToPrimitive(u, string)) — a symbol throws
+    // Node's TypeError (String(sym) does not, and that call lowers through
+    // dyn.stringConstructor instead), while an island handle answers through
+    // its own Symbol.toPrimitive/toString.
+    return { kind: "libCall", fn: "dyn.toStringCoerce", args: [e], type: STRING, loc: e.loc };
   }
   if (e.type.kind === "bytes") {
     // Preserve the runtime brand: typed arrays join numeric elements,
@@ -3757,6 +3758,30 @@ export function lowerStrictEquality(
       };
     }
     if ((sameUnion || !bothUnion) && lowerer.eqComparableUnion(ut.unionId)) {
+      // JS's strict equality never converts. A non-union operand whose type
+      // is not already an arm of the union would be WIDTH-COPIED into it
+      // (a record of another shape becomes the arm's layout), and the
+      // identity test would then compare the original with a copy. Compare
+      // both sides as checked-dynamic values instead: the boxes keep the
+      // objects' identity, so `===` asks Node's question.
+      const arms = lowerer.unions.get(ut.unionId)?.arms ?? [];
+      const needsConversion = (side: IrExpr): boolean =>
+        side.type.kind !== "union" && !arms.some((arm) => typeEquals(arm, side.type));
+      if (
+        !sameUnion &&
+        (needsConversion(left) || needsConversion(right)) &&
+        lowerer.dynConvertible(left.type) &&
+        lowerer.dynConvertible(right.type)
+      ) {
+        return {
+          kind: "dynScalarEq",
+          left: lowerer.coerceToExpected(left, DYN),
+          right: lowerer.coerceToExpected(right, DYN),
+          ...(negated ? { negated: true as const } : {}),
+          type: BOOL,
+          loc,
+        };
+      }
       aliasRefusal(ut);
       return {
         kind: "unionEq",

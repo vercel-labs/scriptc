@@ -7,6 +7,7 @@ import {
   STRING,
   UNDEFINED_T,
   shapeHasAccessorSlots,
+  isUnitType,
   typeEquals,
   type IrExpr,
   type IrRecordShape,
@@ -43,7 +44,29 @@ export function elementAccessorFieldTarget(
   if (key === null) return null;
   if (receiver.type.kind === "object" || receiver.type.kind === "union") {
     const target = representedClassFieldTarget(lowerer, access.expression, key, receiver);
-    return target?.container === "accessor" || target?.container === "unionMember" ? target : null;
+    if (target?.container === "accessor" || target?.container === "unionMember") return target;
+    // A runtime-optional receiver (`C | undefined`, a JavaScript class field
+    // inferred that way) narrows to its class arm with the present-value
+    // check, so the accessor target's own-descriptor write still sees the
+    // instance rather than a checked-dynamic copy.
+    if (receiver.type.kind === "union") {
+      const arms = lowerer.unions.get(receiver.type.unionId)?.arms ?? [];
+      const present = arms.filter((arm) => !isUnitType(arm));
+      if (present.length === 1 && present[0]?.kind === "object") {
+        const check = lowerer.runtimeOptionalPropertyReceiver(
+          access.expression,
+          receiver,
+          present[0],
+          key,
+        );
+        if (check) {
+          const narrowed = representedClassFieldTarget(lowerer, access.expression, key, check);
+          if (narrowed?.container === "accessor" || narrowed?.container === "unionMember")
+            return narrowed;
+        }
+      }
+    }
+    return null;
   }
   if (receiver.type.kind === "classval")
     return staticAccessorFieldTargetForName(lowerer, access.expression, key, access);

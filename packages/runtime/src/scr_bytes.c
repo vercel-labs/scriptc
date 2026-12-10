@@ -557,7 +557,7 @@ double scr_bytes_byte_len(const ScrBytes *b) {
  * installs it, so a program without the fact pays one pointer test in front
  * of the view hooks below and links no registry at all. Defined in every
  * build: scr_wasm.c is built once and asks the unit the program links. */
-SCR_TL const ScrJsBufferOps *scr_js_buffer_ops;
+SCR_TL const ScrJsBufferOps *scr_js_buffer_ops = NULL;
 
 #ifdef SCR_JS_OBJECT_MODEL
 /* Records a view in the registry when the program may move buffers. */

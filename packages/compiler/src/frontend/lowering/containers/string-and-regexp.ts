@@ -1572,9 +1572,12 @@ function lowerLocaleCompareCall(
     );
   }
   const receiver = lowerMethodReceiver(lowerer, access.expression, STRING, access.name.text);
-  const arg = lowerer.lowerExpr(call.arguments.nodes[0]!);
-  if (arg.type.kind !== "string")
-    lowerer.badType(call.arguments.nodes[0]!, lowerer.typeOf(call.arguments.nodes[0]!));
+  // Node's localeCompare takes ToString of its argument: a string-typed
+  // argument may still carry an undefined arm at run time (a dictionary
+  // read behind `!`, a runtime-optional slot), which converts to the text
+  // "undefined" instead of being refused.
+  const argNode = call.arguments.nodes[0]!;
+  const arg = lowerer.ensureString(lowerer.lowerExpr(argNode), argNode);
   return { kind: "libCall", fn: "str.localeCompare", args: [receiver, arg], type: F64, loc };
 }
 

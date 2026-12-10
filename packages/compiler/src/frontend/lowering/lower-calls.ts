@@ -98,7 +98,11 @@ import {
   lowerFsStreamMethodCall,
 } from "./builtins/fs-streams.js";
 import * as ts from "../ts7/adapter.js";
-import { withoutParentheses, withoutParenthesesTypeWrappers } from "../outer-expressions.js";
+import {
+  withoutParentheses,
+  withoutParenthesesAssertionsNonNull,
+  withoutParenthesesTypeWrappers,
+} from "../outer-expressions.js";
 import {
   isZlibStreamMember,
   lowerPromisifiedZlibCall,
@@ -7474,22 +7478,12 @@ function transferListMayCarryBuffer(
    * name a transfer list. */
   const transferArg = call.arguments.nodes[1];
   if (transferArg === undefined) return false;
-  const skip = (node: ts.Expression): ts.Expression => {
-    let current = node;
-    while (
-      ts.isParenthesizedExpression(current) ||
-      ts.isAsExpression(current) ||
-      ts.isNonNullExpression(current)
-    )
-      current = current.expression;
-    return current;
-  };
-  const list = skip(transferArg);
+  const list = withoutParenthesesAssertionsNonNull(transferArg);
   if (list.kind === ts.SyntaxKind.NullKeyword) return false;
   if (ts.isIdentifier(list) && list.text === "undefined") return false;
   if (!ts.isArrayLiteralExpression(list)) return true;
   for (const element of list.elements.nodes) {
-    const value = skip(element);
+    const value = withoutParenthesesAssertionsNonNull(element);
     if (ts.isSpreadElement(value)) return true;
     const symbol = lowerer.typeOf(value)?.getSymbol?.();
     if (symbol === undefined || ts.symbolName(symbol) !== "MessagePort") return true;
@@ -11323,9 +11317,28 @@ function lowerDefineReceiver(lowerer: Lowerer, targetNode: ts.Expression): IrExp
     !isJsSourceFile(ts.getSourceFileOfNode(targetNode))
       ? lowerer.mapTypeOf(lowerer.typeOf(targetNode))
       : null;
-  return target && declaredTarget && isDynTypedRefType(declaredTarget)
-    ? lowerer.coerceToExpected(target, declaredTarget)
-    : target;
+  const narrowed =
+    target && declaredTarget && isDynTypedRefType(declaredTarget)
+      ? lowerer.coerceToExpected(target, declaredTarget)
+      : target;
+  // A receiver that may hold a unit (a JavaScript class field inferred
+  // `C | undefined`) keeps the class object itself: the class's own property
+  // bag is what a definition targets, so narrow to the present arm with the
+  // member TypeError for the unit arm.
+  if (narrowed?.type.kind === "union") {
+    const arms = lowerer.unions.get(narrowed.type.unionId)?.arms ?? [];
+    const present = arms.filter((arm) => !isUnitType(arm));
+    if (present.length === 1 && present[0]?.kind === "object") {
+      const check = lowerer.runtimeOptionalPropertyReceiver(
+        targetNode,
+        narrowed,
+        present[0],
+        "defineProperty",
+      );
+      if (check) return check;
+    }
+  }
+  return narrowed;
 }
 
 /** A property key as a define call names it: a name known here (a string

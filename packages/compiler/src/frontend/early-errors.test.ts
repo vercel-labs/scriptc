@@ -19,10 +19,12 @@ function diagnostics(source: string) {
 }
 
 /** The preflight diagnostics of an ES module (`.mjs`), the goal symbol the
- * [Await] and top-level-`using` rules differ under. */
-function moduleDiagnostics(source: string) {
+ * [Await] and top-level-`using` rules differ under. `siblings` names the
+ * modules it imports, written beside it. */
+function moduleDiagnostics(source: string, siblings: Record<string, string> = {}) {
   const directory = mkdtempSync(join(tmpdir(), "scriptc-early-errors-"));
   writeFileSync(join(directory, "main.mjs"), source);
+  for (const [name, text] of Object.entries(siblings)) writeFileSync(join(directory, name), text);
   const load = loadProgram(join(directory, "main.mjs"));
   try {
     return checkPreflight(load).map((diagnostic) => diagnostic.code);
@@ -115,11 +117,31 @@ test.for([
   // async method's own [Await] does not reach its name.
   "function outer() { var await = 'm'; class C { async [await]() {} } return new C(); }\nconsole.log(outer());",
   "function outer() { var await = 'k'; return { async [await]() { return 1; } }; }\nconsole.log(outer());",
+  // A function declaration's name takes the enclosing context, and a
+  // non-async function expression's name resets [Await] on its own, so the
+  // same names are ordinary identifiers where that context is not one.
+  "function f() { const C = class await {}; }\nf();",
   // `let`/`const` at the top level of a script are ordinary declarations:
   // the Using bit is what SC0013 reads, and Const carries its own bit.
   "const a = 1;\nlet b = 2;\nconsole.log(a + b);",
 ])("Node accepts (await as an identifier): %s", (source) => {
   expect(diagnostics(source)).toEqual([]);
+});
+
+/* The checker forces an external-module scope on JavaScript sources, so it
+ * reports its own pass-through codes (SC0001) for some programs Node accepts;
+ * those are not this rule's, and no early error may name the site. */
+test.for([
+  "async function f() { const g = function await() {}; }\nf();",
+  "function await() {}\nconsole.log(1);",
+  "class await {}\nconsole.log(1);",
+  // An ordinary function or method body is not an [Await] context, so a name
+  // declared there stays an identifier however async the code around it is.
+  "async function f() { var o = { m() { class await {} } }; }\nf();",
+  "async function f() { var o = { m() { function await() {} } }; }\nf();",
+  "class C { m() { function await() {} } }\nnew C().m();",
+])("Node accepts (await as a name outside an [Await] context): %s", (source) => {
+  expect(diagnostics(source)).not.toContain("SC0011");
 });
 
 test.for([
@@ -130,6 +152,18 @@ test.for([
   // tsc accepts these two, and Node does not.
   ["class C { static { ((x = await) => 0); } }\nnew C();", "SC0011"],
   ["async () => { (a = await) => 0; };", "SC0011"],
+  // A class's or a function declaration's name is a BindingIdentifier in the
+  // enclosing [Await] context, and an async function expression's name is
+  // parsed with the expression's own.
+  ["async function f() { function await() {} }\nf();", "SC0011"],
+  ["async function f() { class await {} }\nf();", "SC0011"],
+  ["const g = async function await() {};", "SC0011"],
+  ["async function f() { const C = class await {}; }\nf();", "SC0011"],
+  ["async function f() { async function await() {} }\nf();", "SC0011"],
+  // A static block is an [Await] context of its own, and a declaration name
+  // inside one inherits it.
+  ["class C { static { function await() {} } }", "SC0011"],
+  ["async function f() { { function await() {} } }\nf();", "SC0011"],
 ])("Node refuses (await as an identifier): %s", ([source, code]) => {
   expect(diagnostics(source!)).toContain(code);
 });
@@ -150,6 +184,30 @@ test.for([
   ["const { await } = { await: 1 };\nconsole.log(await);", "SC0011"],
 ])("Node refuses (await as a binding in a module): %s", ([source, code]) => {
   expect(moduleDiagnostics(source!)).toContain(code);
+});
+
+/* A specifier has two identifier slots and only the exported side is a
+ * ModuleExportName: `x as await` on an export and `await as x` on an import
+ * spell a name the other module sees, while the local binding, the local
+ * reference, and a plain `import { await }` are Identifiers and so reserved
+ * words in a module. A re-export clause moves the referenced name to the
+ * other module as well. */
+test.for([
+  ['import { x as await } from "./m.mjs";', "SC0011"],
+  ['import { await } from "./m.mjs";', "SC0011"],
+  ["const x = 1;\nexport { await as x };", "SC0011"],
+  ["export { await };", "SC0011"],
+])("Node refuses (await bound or referenced by a specifier): %s", ([source, code]) => {
+  expect(moduleDiagnostics(source!, { "m.mjs": "export const x = 1;" })).toContain(code);
+});
+
+test.for([
+  ['import { await as x } from "./m.mjs";\nconsole.log(x);', "export const x = 1;"],
+  ["const x = 1;\nexport { x as await };", ""],
+  ['export { await } from "./m.mjs";', "export const x = 1;"],
+  ['export { await as x } from "./m.mjs";', "export const x = 1;"],
+])("Node accepts (await as a specifier's exported name): %s", ([source, sibling]) => {
+  expect(moduleDiagnostics(source!, { "m.mjs": sibling! })).not.toContain("SC0011");
 });
 
 test.for([
@@ -200,8 +258,21 @@ test.for([
   ['"use strict";\narguments = 1;', "SC0014"],
   ['"use strict";\n([eval] = [1]);', "SC0014"],
   ['"use strict";\nfor (arguments of [1]) break;', "SC0014"],
+  ["'use strict';\neval = 1;", "SC0014"],
 ])("Node refuses (strict eval/arguments targets): %s", ([source, code]) => {
   expect(diagnostics(source!)).toContain(code);
+});
+
+test.for([
+  // A directive prologue holds the literal as written, not the string it
+  // denotes: an escape gives the same StringValue and leaves the code sloppy
+  // (ECMA-262 §11.2.1), which Node agrees with. The checker's forced module
+  // scope reports its own pass-through code here; this rule must not add
+  // SC0014 on top of it.
+  '"\\u0075se strict";\neval = 1;',
+  'function f() { "\\u0075se strict";\narguments = 1; }\nf();',
+])("Node accepts (escaped directive prologue): %s", (source) => {
+  expect(diagnostics(source)).not.toContain("SC0014");
 });
 
 test.for([

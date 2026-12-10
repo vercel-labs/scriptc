@@ -720,7 +720,12 @@ function hasUseStrictPrologue(statements: readonly ts.Statement[]): boolean {
     if (!ts.isExpressionStatement(stmt)) return false;
     const expr = stmt.expression;
     if (!ts.isStringLiteral(expr)) return false;
-    if (expr.text === "use strict") return true;
+    // A directive is the literal as written, not the string it denotes: the
+    // directive prologue's "use strict" is the source text, so an escape such
+    // as `"\u0075se strict"` has the same StringValue and still leaves the
+    // code sloppy (ECMA-262 §11.2.1).
+    const raw = expr.getText();
+    if (raw === '"use strict"' || raw === "'use strict'") return true;
   }
   return false;
 }
@@ -744,11 +749,16 @@ function hasUseStrictPrologue(statements: readonly ts.Statement[]): boolean {
  * tsc accepts every one of these positions, so nothing in the checker's
  * gate rejects them; Node's parser does (`var await = 1` in an async
  * function is "Unexpected reserved word"), and the position a negative
- * parse test pins is exactly this one. The IdentifierName positions stay
- * open — `o.await`, `{ await: 1 }`, `class C { await() {} }` are ordinary
- * JavaScript — as do the labels' identifier slots only where [Await] is
- * false (`await: for (;;) break await;` is legal in sloppy script code and
- * a Syntax Error inside an async function). */
+ * parse test pins is exactly this one. A class's or a function's NAME is a
+ * BindingIdentifier in its enclosing [Await] context — only a function
+ * expression's name is parsed with the expression's own — and of an import or
+ * export specifier only the exported side is a ModuleExportName, so `class
+ * await {}`, `function await() {}`, `import { x as await }` and `export
+ * { await }` are errors exactly where that context reserves the word. The
+ * IdentifierName positions stay open — `o.await`, `{ await: 1 }`, `class C
+ * { await() {} }` are ordinary JavaScript — as do the labels' identifier slots
+ * only where [Await] is false (`await: for (;;) break await;` is legal in
+ * sloppy script code and a Syntax Error inside an async function). */
 function checkAwaitIdentifier(
   node: ts.Node,
   diags: ScrDiagnostic[],
@@ -790,6 +800,12 @@ function awaitIsReservedAt(node: ts.Node, isModuleCode: (sf: ts.SourceFile) => b
       // to the name that puts the member on the object or class.
       const name = (n as { name?: ts.PropertyName }).name;
       if (name !== undefined && ts.isComputedPropertyName(name) && isWithin(name, child)) continue;
+      // A function DECLARATION's name is a BindingIdentifier in the enclosing
+      // [Await] context (BindingIdentifier[?Yield, ?Await]); a function
+      // EXPRESSION's name is parsed with the expression's own
+      // (BindingIdentifier[~Yield, +Await] when the expression is async), so
+      // only that one answers with the function itself.
+      if (name === child && !ts.isFunctionExpression(n)) continue;
       return isAsyncFunction(n);
     }
     if (ts.isClassDeclaration(n) || ts.isClassExpression(n)) continue;
@@ -815,13 +831,18 @@ function isAsyncFunction(node: ts.Node): boolean {
 
 /** The positions whose identifier slot is an IdentifierName or a keyword the
  * grammar spells out, never a ReservedWord-checked Identifier: property
- * names, member names, labels, specifier names, and type references. */
+ * names, member names, labels, the exported side of a specifier, and type
+ * references. */
 function isIdentifierNamePosition(node: ts.Identifier): boolean {
   const parent = node.parent;
   if (parent === undefined) return false;
   if (ts.isPropertyAccessExpression(parent) && parent.name === node) return true;
   if (ts.isQualifiedName(parent) && parent.right === node) return true;
-  if (ts.isImportSpecifier(parent) || ts.isExportSpecifier(parent)) return true;
+  // An import's ModuleExportName is an IdentifierName; its local binding is
+  // not. `import { await as x }` names the export, `import { await }` and
+  // `import { x as await }` bind a BindingIdentifier.
+  if (ts.isImportSpecifier(parent)) return parent.propertyName === node;
+  if (ts.isExportSpecifier(parent)) return exportSpecifierIsIdentifierName(parent, node);
   // A destructuring rename's property name is an IdentifierName; its binding
   // name (`{ await: x }` vs `{ await }`) is a BindingIdentifier and is not.
   if (ts.isBindingElement(parent) && parent.propertyName === node) return true;
@@ -837,15 +858,33 @@ function isIdentifierNamePosition(node: ts.Identifier): boolean {
       ts.isGetAccessorDeclaration(parent) ||
       ts.isSetAccessorDeclaration(parent) ||
       ts.isEnumMember(parent) ||
-      ts.isModuleDeclaration(parent) ||
-      ts.isClassDeclaration(parent) ||
-      ts.isClassExpression(parent) ||
-      ts.isFunctionDeclaration(parent) ||
-      ts.isFunctionExpression(parent)
+      ts.isModuleDeclaration(parent)
     )
       return true;
   }
   return false;
+}
+
+/** Whether the specifier's spelling of `await` is the exported name — a
+ * ModuleExportName — rather than a reference to a binding. `export { x as
+ * await }` exports under that name; `export { await }` and `export { await as
+ * x }` reference the module's binding, and only a re-export clause makes the
+ * referenced name the other module's export. */
+function exportSpecifierIsIdentifierName(parent: ts.ExportSpecifier, node: ts.Identifier): boolean {
+  const reExport = isReExportSpecifier(parent);
+  if (parent.name === node) return parent.propertyName !== undefined || reExport;
+  return parent.propertyName === node && reExport;
+}
+
+function isReExportSpecifier(specifier: ts.ExportSpecifier): boolean {
+  const clause = specifier.parent;
+  if (clause === undefined || !ts.isNamedExports(clause)) return false;
+  const declaration = clause.parent;
+  return (
+    declaration !== undefined &&
+    ts.isExportDeclaration(declaration) &&
+    declaration.moduleSpecifier !== undefined
+  );
 }
 
 /* ── SC0012: ContainsArguments in a class field initializer ─────────────

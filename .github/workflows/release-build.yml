@@ -187,8 +187,9 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.platforms) }}
     runs-on: ${{ matrix.runner }}
-    # The Intel macOS helper and pack take the longest.
-    timeout-minutes: 90
+    # The Intel macOS helper and pack take the longest: the static LLVM and
+    # lld build alone approaches an hour and a half there.
+    timeout-minutes: ${{ matrix.platform == 'darwin-x64' && 180 || 90 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -244,6 +245,10 @@ jobs:
         run: |
           printf 'supportedArchitectures:\n  libc: [current, musl]\n' >> pnpm-workspace.yaml
       - run: pnpm install --frozen-lockfile
+      # The Windows LLVM package exports LLVMWindowsManifest with a libxml2
+      # dependency it does not ship, and lld's COFF driver links it.
+      - uses: ./.github/actions/libxml2
+        if: matrix.platform == 'windows-x64'
       - name: Build native packages (POSIX)
         if: matrix.platform != 'windows-x64'
         run: |

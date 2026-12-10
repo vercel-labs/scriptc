@@ -33,12 +33,14 @@ export function freezeInitOnlyGlobals(mod: IrModule, nodes?: IrNodeIndex): IrMod
       candidates.set(g.id, g);
   if (candidates.size === 0) return mod;
 
-  // Every node other than a read that names a candidate is a write
+  // Every node other than a read that names a binding is a write
   // (assignments, loop and catch bindings, compound updates); lifted
-  // captures keep their own discipline.
+  // captures keep their own discipline. Counts cover every binding, not
+  // only the candidates, because a guard global is internal and its write
+  // count decides whether an initializer is the only writer.
   const writes = new Map<string, number>();
   const write = (id: string): void => {
-    if (candidates.has(id)) writes.set(id, (writes.get(id) ?? 0) + 1);
+    writes.set(id, (writes.get(id) ?? 0) + 1);
   };
   for (const cls of mod.classes ?? [])
     for (const capture of cls.localCaptures ?? []) candidates.delete(capture.localId);
@@ -57,7 +59,7 @@ export function freezeInitOnlyGlobals(mod: IrModule, nodes?: IrNodeIndex): IrMod
 
   const frozen = new Set<string>();
   for (const fn of mod.functions) {
-    if (!isGuardedInitializer(fn, mod)) continue;
+    if (!isGuardedInitializer(fn, mod, writes)) continue;
     const readBefore = new Set<string>();
     const noteReads = (s: IrStmt): void => {
       everyStmtList([s], {
@@ -77,6 +79,9 @@ export function freezeInitOnlyGlobals(mod: IrModule, nodes?: IrNodeIndex): IrMod
           scan(s.body);
           continue;
         }
+        // An assignment's own RHS reads happen before its store, so a
+        // self-referencing `g = g + 1` counts as reading `g` first.
+        noteReads(s);
         if (
           s.kind === "assign" &&
           candidates.has(s.localId) &&
@@ -84,7 +89,6 @@ export function freezeInitOnlyGlobals(mod: IrModule, nodes?: IrNodeIndex): IrMod
           !readBefore.has(s.localId)
         )
           frozen.add(s.localId);
-        noteReads(s);
       }
     };
     scan(fn.body);
@@ -98,7 +102,11 @@ export function freezeInitOnlyGlobals(mod: IrModule, nodes?: IrNodeIndex): IrMod
 
 /** `if (loaded) return; loaded = true; ...`: a synchronous module initializer
  * that runs its body at most once, whose guard only it writes. */
-function isGuardedInitializer(fn: IrFunction, mod: IrModule): boolean {
+function isGuardedInitializer(
+  fn: IrFunction,
+  mod: IrModule,
+  writes: ReadonlyMap<string, number>,
+): boolean {
   if (fn.async || fn.generator || fn.captures?.length) return false;
   const check = fn.body[0],
     set = fn.body[1];
@@ -116,7 +124,7 @@ function isGuardedInitializer(fn: IrFunction, mod: IrModule): boolean {
   )
     return false;
   const guard = mod.globals?.find((g) => g.id === set.localId);
-  return guard?.type.kind === "bool" && guard.tdz !== true;
+  return guard?.type.kind === "bool" && guard.tdz !== true && writes.get(set.localId) === 1;
 }
 
 function immutableGlobal(global: IrGlobal): IrGlobal {

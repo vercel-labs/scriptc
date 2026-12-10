@@ -99,7 +99,11 @@ import {
   lowerRecordMemberDelete,
 } from "./expressions/erased-delete.js";
 import { declaresHoistedBinding, staticCondition } from "./static-typeof.js";
-import { conditionRunsNothing, constantCondition } from "./constant-conditions.js";
+import {
+  conditionRunsNothing,
+  constantCondition,
+  pureConstantCondition,
+} from "./constant-conditions.js";
 import {
   builtinPolyfillGuard,
   isBuiltinPolyfillEarlyExit,
@@ -462,7 +466,7 @@ import { fencePerfEntryKeyWalk } from "./builtins/performance.js";
 import { fenceX509KeyWalk } from "./builtins/x509.js";
 import { classGeneratorIterable } from "./class-iterables.js";
 import { iterableUnionOf, lowerForOfIterable } from "./iterable-values.js";
-import { refuseDefinedEnvWrite } from "./builtins/environment.js";
+import { refuseDefinedEnvKey, refuseDefinedEnvWrite } from "./builtins/environment.js";
 import { sharedInitFlagStores } from "./lower-shared-modules.js";
 import { declaredTupleRestStart } from "./tuple-rest.js";
 import { guessedOverloadValue } from "./overload-choice.js";
@@ -2808,7 +2812,7 @@ export function lowerStmt(lowerer: Lowerer, stmt: ts.Statement): IrStmt | IrStmt
       stmt.elseStatement,
       declaresHoistedBinding,
     );
-    const cond: IrExpr =
+    const lowerTest = (): IrExpr =>
       polyfill === null || !polyfill.pure
         ? lowerer.lowerCondition(test)
         : { kind: "boolLit", value: polyfill.value, type: BOOL, loc: locOf(test) };
@@ -2825,6 +2829,13 @@ export function lowerStmt(lowerer: Lowerer, stmt: ts.Statement): IrStmt | IrStmt
       const taken = decided ? stmt.thenStatement : stmt.elseStatement;
       const untaken = decided ? stmt.elseStatement : stmt.thenStatement;
       if (untaken === undefined || !declaresHoistedBinding(untaken)) {
+        // A condition that is pure as well as constant (pureConstantCondition)
+        // runs nothing: lowering it would only rebuild the literal it already
+        // answers, so it is decided before the test lowers.
+        const pure = constant !== null && pureConstantCondition(lowerer, test);
+        const cond: IrExpr = pure
+          ? { kind: "boolLit", value: decided, type: BOOL, loc: locOf(test) }
+          : lowerTest();
         const arm = taken === undefined ? [] : lowerer.lowerScopedBlock(taken);
         const folded: IrStmt =
           constant !== null
@@ -2841,6 +2852,7 @@ export function lowerStmt(lowerer: Lowerer, stmt: ts.Statement): IrStmt | IrStmt
         return leading ? { kind: "block", body: [leading, folded], loc: locOf(stmt) } : folded;
       }
     }
+    const cond = lowerTest();
     // Aliased-typeof narrows (ms's `var type = typeof val` guard): the
     // then-branch lowers under what a TRUE condition proves, the
     // else-branch under a FALSE one — the var/let alias narrowing the
@@ -11132,6 +11144,8 @@ function lowerDeleteStatement(lowerer: Lowerer, expr: ts.DeleteExpression): IrSt
     lowerer.isProcessEnv(target.expression) ||
     heldEnvValueType(lowerer, target.expression) !== null
   ) {
+    if (ts.isElementAccessExpression(target))
+      refuseDefinedEnvKey(lowerer, target.argumentExpression, target);
     // A dynamic key keeps Node's delete trap semantics: a Symbol removes
     // nothing (and never converts), anything else ToStrings first.
     if (

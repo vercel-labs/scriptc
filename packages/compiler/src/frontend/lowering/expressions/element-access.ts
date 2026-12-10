@@ -169,7 +169,7 @@ import {
   lowerIndexedUnionWrite,
 } from "../indexed-unions.js";
 import { lowerBufferPrototypeMember } from "../containers/bytes.js";
-import { refuseDefinedEnvWrite } from "../builtins/environment.js";
+import { refuseDefinedEnvKey, refuseDefinedEnvWrite } from "../builtins/environment.js";
 import { nullishReadTypeError, throwAfterEach } from "../primitive-throws.js";
 
 /** The per-arm answer for a presence probe of an element read through an
@@ -3489,6 +3489,7 @@ export function lowerElementWrite(lowerer: Lowerer, expr: ts.BinaryExpression): 
       heldEnvValueType(lowerer, target.expression) !== null)
   ) {
     const loc = locOf(expr);
+    refuseDefinedEnvKey(lowerer, target.argumentExpression, target);
     // Node's env proxy ToStrings the key and the value (a Symbol on
     // either side throws); string keys and values keep the fast setenv.
     if (envKeyIsString(lowerer, target.argumentExpression)) {

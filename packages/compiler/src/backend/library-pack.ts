@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { installBytes } from "../library/cache-primitives.js";
-import { emitNativeArtifact } from "./native-codegen.js";
+import { emitNativeArtifact, nativeProgramOptimizationLevel } from "./native-codegen.js";
 import { linkNativeExecutable } from "./linker.js";
 import type { NativeLinkFeatures } from "./native-link-info.js";
 import { isZigDriver, type CcDriver } from "./native/driver.js";
@@ -124,7 +124,7 @@ export async function compilePackedLibrary(
         llvm: await readFile(options.cPath, "utf8"),
         sourcePath: options.cPath,
         outputKind: "obj",
-        optimization: optimization === "dev" ? "0" : "2",
+        optimization: nativeProgramOptimizationLevel(optimization),
         target,
       });
       await mkdir(dirname(options.outPath), { recursive: true });
@@ -175,7 +175,7 @@ export async function compilePackedLibrary(
           llvm: source,
           sourcePath: options.cPath,
           outputKind: "obj",
-          optimization: optimization === "dev" ? "0" : "2",
+          optimization: nativeProgramOptimizationLevel(optimization),
           target,
         });
         return outputPath;

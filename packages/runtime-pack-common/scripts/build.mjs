@@ -24,13 +24,7 @@ import { profileMatchSummary } from "./profile-match.mjs";
 import { zlibInputs } from "./zlib-inputs.mjs";
 import { zstdInputs } from "./zstd-inputs.mjs";
 import { sqliteInputs } from "./sqlite-inputs.mjs";
-import {
-  ICU_DATA_FILE,
-  ensurePackIcuData,
-  ensureDarwinPackIcuData,
-  ensureIcuSources,
-  icuSourceList,
-} from "./icu-data.mjs";
+import { ICU_DATA_FILE, ensurePackIcuData, ensureIcuSources, icuSourceList } from "./icu-data.mjs";
 import { unitVendorIncludes } from "./unit-includes.mjs";
 import { assertUnwindTails, moveUnwindTailLast, unwindTailCompileFlags } from "./unwind-tail.mjs";
 import {
@@ -69,8 +63,9 @@ const manifestPath = join(packageRoot, "runtime-pack.json");
 //     Zig's C++ driver for a glibc target): linux-x64-gnu.
 //   - `icu: "system"` links no ICU at all and calls the host's library
 //     through scr_intl_icu_system.c (macOS: /usr/lib/libicucore.A.dylib is
-//     the same ICU 78 C API with symbol renaming off), shipping only the
-//     data file so the formats match the Linux pack's.
+//     the same ICU 78 C API with symbol renaming off), shipping the same
+//     filtered data file as a built-in-ICU pack: the library's own data is a
+//     different release and is replaced when the pack's file is installed.
 // Every other pack omits the unit, the archive and the data, and the
 // compiler refuses Intl there (SC3002).
 const icuBuiltIn = config.icu === true;
@@ -224,9 +219,9 @@ async function build() {
   const speedProfile = !unitProfiles
     ? null
     : process.env.SCRIPTC_RUNTIME_PROFILE_GENERATE === "1"
-      ? { args: ["--opt-level", "2", "--profile-generate", ""] }
+      ? { args: ["--opt-level", "3", "--profile-generate", ""] }
       : existsSync(committedProfile)
-        ? { args: ["--opt-level", "2", "--profile-use", unpackedProfile], unpack: true }
+        ? { args: ["--opt-level", "3", "--profile-use", unpackedProfile], unpack: true }
         : null;
   // Speed units the helper optimizes without the profile (at the same level).
   // scr_message.c: with the profile on its decoding, a program whose workers
@@ -456,9 +451,9 @@ async function build() {
           "--optimization=speed builds of this pack will link the release runtime units\n",
       );
     }
-    // A system-ICU pack (darwin) takes Darwin's resource-type cut; the S
-    // opt-in (SCRIPTC_DARWIN_ICU_DATA=system) ships no data at all and
-    // compiles the runtime's system-data branch instead.
+    // A system-ICU pack (darwin) ships the same filtered data file as a
+    // built-in-ICU pack; the S opt-in (SCRIPTC_DARWIN_ICU_DATA=system) ships
+    // no data at all and compiles the runtime's system-data branch instead.
     const darwinSystemPack = config.icu === "system";
     const systemOnlyData = darwinSystemPack && process.env.SCRIPTC_DARWIN_ICU_DATA === "system";
     const flavorPlan = [
@@ -469,6 +464,7 @@ async function build() {
     ];
     for (const [flavor, flavorSpec] of flavorPlan) {
       process.stdout.write(`building ${packageManifest.name} ${flavor} runtime\n`);
+      const flavorCompileLevel = flavor === "speed" ? "-O3" : flavorSpec.optimization;
       // Release and speed x86-64 ELF runtime objects carry no asynchronous
       // unwind tables: an Error's backtrace shows the program's own frames,
       // which the program object describes, and the runtime frames below
@@ -568,7 +564,7 @@ async function build() {
                 : [];
             const unitFlags = [
               ...commonFlags,
-              flavorSpec.optimization,
+              flavorCompileLevel,
               ...debugFlags,
               ...variant.defines.map((define) => `-D${define}`),
               // Debug flavors keep the process stack budget for their fibers.
@@ -577,12 +573,12 @@ async function build() {
               // optimized form), so a top-level-await module's synchronous
               // import graph still evaluates on a fiber and needs the depth
               // Node's main stack gives it.
-              ...(flavorSpec.optimization === "-O0" ? ["-DSCR_FIBER_STACK=(8*1024*1024)"] : []),
+              ...(flavorCompileLevel === "-O0" ? ["-DSCR_FIBER_STACK=(8*1024*1024)"] : []),
               ...tlsFlags,
               ...includeFlags,
               // Zero-initialized small locals and, on Linux, stack-clash probes.
               ...runtimeHardeningFlags(config, {
-                optimized: flavorSpec.optimization !== "-O0",
+                optimized: flavorCompileLevel !== "-O0",
                 ...hardeningSupport,
               }),
             ];
@@ -599,17 +595,19 @@ async function build() {
                     ...(unitUnwindTables ? unwindTailFlags : []),
                     ...unitFlags,
                     "-g0",
-                    ...(speedProfile === null ? [] : ["-Xclang", "-disable-llvm-passes"]),
+                    ...(unitProfiles ? ["-Xclang", "-disable-llvm-passes"] : []),
                     "-emit-llvm",
                     "-c",
                     join(runtimeSrc, unit.source),
                     "-o",
                     optimized,
                   ]),
-                helperArgs:
-                  speedProfile?.unpack && unprofiledUnits.has(unit.source)
-                    ? ["--opt-level", "2"]
-                    : (speedProfile?.args ?? []),
+                helperArgs: !unitProfiles
+                  ? []
+                  : speedProfile === null ||
+                      (speedProfile.unpack && unprofiledUnits.has(unit.source))
+                    ? ["--opt-level", "3"]
+                    : speedProfile.args,
                 object: output,
                 triple: matrix.target.llvm_triple,
                 tag: unit.source.replace(/\.c$/, ""),
@@ -834,11 +832,9 @@ async function build() {
     // S mode ships no data: the manifest carries no data entry at all.
     if (hasIcu && !systemOnlyData) {
       process.stdout.write(`building ${packageManifest.name} icu data\n`);
-      const source = darwinSystemPack
-        ? await ensureDarwinPackIcuData(
-            join(repoRoot, "node_modules", ".cache", "scriptc-icu-data"),
-          )
-        : await ensurePackIcuData(join(repoRoot, "node_modules", ".cache", "scriptc-icu-data"));
+      const source = await ensurePackIcuData(
+        join(repoRoot, "node_modules", ".cache", "scriptc-icu-data"),
+      );
       const destination = join(stagedOutputRoot, "icu", ICU_DATA_FILE);
       await mkdir(dirname(destination), { recursive: true });
       await copyFile(source, destination);

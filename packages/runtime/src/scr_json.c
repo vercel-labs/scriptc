@@ -11142,6 +11142,44 @@ static ScrDyn *scr_dyn_render_hold(ScrDyn *d) {
   return scr_dyn_hold_managed(d);
 }
 
+/* determineSpecificType's string form: the whole value up to 28 UTF-16
+ * units, otherwise its first 25 units plus "...". The walk stops once the
+ * 29th unit is seen, so a long rejected value is never counted to its end;
+ * a cut inside an astral character keeps its high surrogate (canonical
+ * WTF-8), as String.prototype.slice does. +1. */
+static ScrStr *scr_dyn_received_str(ScrStr *s) {
+  if (s->ascii) {
+    if (s->len <= 28) return scr_str_retain(s);
+    ScrStr *cut = scr_str_new(s->data, 28);
+    memcpy(cut->data + 25, "...", 3);
+    return cut;
+  }
+  size_t units = 0, i = 0, cut = 0;
+  uint32_t split = 0;
+  while (i < s->len && units <= 28) {
+    unsigned char c = (unsigned char)s->data[i];
+    size_t width = c < 0xC0 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+    if (width > s->len - i) width = s->len - i;
+    size_t u = width == 4 ? 2 : 1;
+    if (units + u <= 25) {
+      cut = i + width;
+    } else if (units < 25 && width == 4) {
+      uint32_t cp = ((uint32_t)(c & 0x07) << 18) | ((uint32_t)(s->data[i + 1] & 0x3F) << 12) |
+                    ((uint32_t)(s->data[i + 2] & 0x3F) << 6) | (uint32_t)(s->data[i + 3] & 0x3F);
+      split = 0xD800 + ((cp - 0x10000) >> 10);
+    }
+    units += u;
+    i += width;
+  }
+  if (units <= 28) return scr_str_retain(s);
+  char buf[25 * 4 + 3 + 3];
+  memcpy(buf, s->data, cut);
+  size_t n = cut;
+  if (split) n += scr_wtf8_put(buf + n, split);
+  memcpy(buf + n, "...", 3);
+  return scr_str_new(buf, n + 3);
+}
+
 /* errors.js's determineSpecificType over a dyn value — the "Received
  * ..." tail of Node's ERR_INVALID_ARG_TYPE messages. Renders into buf
  * when the shape needs a payload; returns the text either way. Lives
@@ -11239,15 +11277,7 @@ static const char *scr_dyn_specific_type_impl(const ScrDyn *cb, char *detail, si
     break;
   }
   case SCR_DYN_STR: {
-    ScrStr *value = scr_str_retain(cb->v.str);
-    if (scr_str_utf16_len(value) > 28) {
-      ScrStr *prefix = scr_str_slice(value, 0, 25);
-      ScrStr *dots = scr_str_new("...", 3);
-      scr_str_release(value);
-      value = scr_str_concat(prefix, dots);
-      scr_str_release(prefix);
-      scr_str_release(dots);
-    }
+    ScrStr *value = scr_dyn_received_str(cb->v.str);
     ScrJsonBuf shown;
     scr_jb_init(&shown);
     scr_jb_puts(&shown, "type string (");
@@ -11294,6 +11324,24 @@ const char *scr_dyn_specific_type_len(const ScrDyn *cb, char *detail, size_t cap
   return scr_dyn_specific_type_impl(cb, detail, cap, len);
 }
 
+/* The Received tail appended to a message that grows to fit it: a bigint's
+ * decimal form has no length bound, so it is copied by length rather than
+ * through the fixed buffer the other shapes render into. */
+static void scr_dyn_put_specific_type(ScrJsonBuf *b, const ScrDyn *got) {
+  if (got->kind == SCR_DYN_BIGINT) {
+    ScrStr *value = scr_bigint_inspect(got->v.bigint);
+    scr_jb_puts(b, "type bigint (");
+    scr_jb_write(b, value->data, value->len);
+    scr_jb_putc(b, ')');
+    scr_str_release(value);
+    return;
+  }
+  char detail[256];
+  size_t dlen = 0;
+  const char *d = scr_dyn_specific_type_len(got, detail, sizeof detail, &dlen);
+  scr_jb_write(b, d, dlen);
+}
+
 /* Node's ERR_INVALID_ARG_TYPE thrower ("The \"chunk\" argument must be
  * of type string or an instance of Buffer or Uint8Array. Received type
  * number (5)") — the handle dispatchers' and argument validators'
@@ -11311,9 +11359,6 @@ void scr_dyn_arg_type_fail(const char *argname, const char *expected, const ScrD
   /* A value whose own code runs while the Received tail renders may free
    * itself there; the reference is kept until the message text is complete. */
   ScrDyn *held = scr_dyn_render_hold((ScrDyn *)got);
-  char detail[256];
-  size_t dlen = 0;
-  const char *d = scr_dyn_specific_type_len(got, detail, sizeof detail, &dlen);
   ScrJsonBuf b;
   scr_jb_init(&b);
   scr_jb_puts(&b, "The \"");
@@ -11322,7 +11367,7 @@ void scr_dyn_arg_type_fail(const char *argname, const char *expected, const ScrD
   scr_jb_puts(&b, strchr(argname, '.') ? "\" property must be " : "\" argument must be ");
   scr_jb_puts(&b, expected);
   scr_jb_puts(&b, ". Received ");
-  scr_jb_write(&b, d, dlen);
+  scr_dyn_put_specific_type(&b, got);
   ScrStr *msg = scr_jb_finish(&b);
   scr_throw_error_msg_code(SCR_ERR_TYPE, msg->data, msg->len,
                            "ERR_INVALID_ARG_TYPE");
@@ -11338,9 +11383,6 @@ void scr_dyn_prop_type_fail(const char *name, const char *expected, const ScrDyn
   /* A value whose own code runs while the Received tail renders may free
    * itself there; the reference is kept until the message text is complete. */
   ScrDyn *held = scr_dyn_render_hold((ScrDyn *)got);
-  char detail[256];
-  size_t dlen = 0;
-  const char *d = scr_dyn_specific_type_len(got, detail, sizeof detail, &dlen);
   ScrJsonBuf b;
   scr_jb_init(&b);
   scr_jb_puts(&b, "The \"");
@@ -11348,7 +11390,7 @@ void scr_dyn_prop_type_fail(const char *name, const char *expected, const ScrDyn
   scr_jb_puts(&b, "\" property must be ");
   scr_jb_puts(&b, expected);
   scr_jb_puts(&b, ". Received ");
-  scr_jb_write(&b, d, dlen);
+  scr_dyn_put_specific_type(&b, got);
   ScrStr *msg = scr_jb_finish(&b);
   scr_throw_error_msg_code(SCR_ERR_TYPE, msg->data, msg->len,
                            "ERR_INVALID_ARG_TYPE");
@@ -17682,10 +17724,6 @@ static bool scr_dyn_number_coerce_js_held(const ScrDyn *d, double *out) {
     for (int i = 0; i < 2; i++) {
       const ScrDyn *owner = scr_dyn_property_owner(d, hint[i], strlen(hint[i]));
       ScrDyn *m = owner ? scr_dyn_obj_read(d, hint[i], strlen(hint[i])) : NULL;
-      /* A throwing accessor on either method ends the conversion here: NULL
-       * means the read failed, not that the method is absent, so the other
-       * method must not run and replace the pending error. */
-      if (scr_exc_pending()) { scr_dyn_release(m); return false; }
       if (!m) {
         if (scr_dyn_has_object_prototype(d) && i == 0) {
           /* Inherited Object.prototype.valueOf returns the object, so the

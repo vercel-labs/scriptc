@@ -271,6 +271,7 @@ int main(void) {
     assert(bind(live, (struct sockaddr *)&live_bound, sizeof live_bound) == 0);
     char nul_name[SCR_DGRAM_TEST_MAX + 2];
     memcpy(nul_name, prefix, (size_t)prefix_len);
+    nul_name[prefix_len] = '\0';
     memset(nul_name + prefix_len + 1, 'z', 4);
     ScrStr *nul_str = scr_str_new(nul_name, (size_t)prefix_len + 5);
     int nul_fd = (int)scr_dgram_unix_socket();

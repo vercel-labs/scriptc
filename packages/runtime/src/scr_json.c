@@ -24169,8 +24169,24 @@ static bool scr_dyn_reflect_set_impl(ScrDyn *target, ScrDyn *raw_key, ScrDyn *va
   if (target->kind == SCR_DYN_TYPED_REF) {
     ScrDyn *view = scr_dyn_typed_ref_materialize(target);
     if (!scr_exc_pending()) ok = scr_dyn_reflect_set_impl(view, key, value, receiver, receiver_refused);
-    if (ok && !scr_exc_pending() && key->kind == SCR_DYN_STR && scr_dyn_stream_hook_name(key->v.str))
-      scr_typed_ref_stream_hook_sync_one(target, view, key->v.str);
+    if (ok && !scr_exc_pending() && key->kind == SCR_DYN_STR && scr_dyn_stream_hook_name(key->v.str)) {
+      /* OrdinarySet defines the value on the RECEIVER. With a distinct
+       * receiver the target stream was not written, so its cached hook must
+       * not be replayed; only a receiver that is itself a stream keeps the
+       * written hook, on the receiver. */
+      const ScrDyn *written =
+          receiver != NULL && receiver->kind != SCR_DYN_UNDEF && receiver->kind != SCR_DYN_NULL
+              ? receiver
+              : target;
+      if (written == target) {
+        scr_typed_ref_stream_hook_sync_one(target, view, key->v.str);
+      } else if (written->kind == SCR_DYN_TYPED_REF && scr_typed_ref_adapted_stream(written)) {
+        ScrDyn *written_view = scr_dyn_typed_ref_materialize(written);
+        if (written_view != NULL && !scr_exc_pending())
+          scr_typed_ref_stream_hook_sync_one((ScrDyn *)written, written_view, key->v.str);
+        scr_dyn_release(written_view);
+      }
+    }
     scr_dyn_release(view);
   } else if (target->kind == SCR_DYN_PROXY) {
     ScrDyn *held = scr_dyn_retain(target); /* see scr_dyn_proxy_get_receiver */

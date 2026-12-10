@@ -23,7 +23,7 @@ import {
 import { numLit, strLit } from "../../ir/build.js";
 import { locOf } from "../program.js";
 import type { Lowerer } from "./lowerer.js";
-import { denotesEnvironment, refuseDefinedEnvWrite } from "./builtins/environment.js";
+import { denotesEnvironment, refuseDefinedEnvKey, refuseDefinedEnvWrite } from "./builtins/environment.js";
 import {
   DELETE_NULLISH_RECEIVER,
   erasedDeletePlan,
@@ -221,6 +221,8 @@ function lowerEnvironmentDeleteExpr(
   // A dynamic key keeps Node's delete trap semantics: a Symbol removes
   // nothing (and never converts), anything else ToStrings first. A string
   // key keeps the plain unsetenv.
+  if (ts.isElementAccessExpression(target))
+    refuseDefinedEnvKey(lowerer, target.argumentExpression, target);
   const key: IrExpr = ts.isPropertyAccessExpression(target)
     ? lowerDeleteKey(lowerer, target)
     : lowerer.mapTypeOf(lowerer.typeOf(target.argumentExpression))?.kind === "string"

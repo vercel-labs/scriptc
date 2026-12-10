@@ -13,9 +13,12 @@ if (DEV) {
   console.log("production branch");
 }
 console.log(process.env.NODE_ENV === "production" ? "production arm" : "development arm");
-console.log(process.env[KEY], process.env.NODE_ENV);
+const ANY_KEY: any = "SCRIPTC_ANY_KEY";
+process.env[ANY_KEY] = "any-value";
+console.log(process.env[KEY], process.env[ANY_KEY], process.env.NODE_ENV);
 for (const name of ["SCRIPTC_CONST_KEY"]) {
   console.log(name, process.env[name]);
 }
 delete process.env[KEY];
-console.log(process.env[KEY] === undefined);
+delete process.env[ANY_KEY];
+console.log(process.env[KEY] === undefined, process.env[ANY_KEY] === undefined);

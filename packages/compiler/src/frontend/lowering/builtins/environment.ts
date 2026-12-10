@@ -437,12 +437,26 @@ export function lowerProcessEnvGet(
  * follow the change. A bracket key that reads a `const` string binding
  * names the same variable as the literal it holds (constant-keys.ts). */
 export function refuseDefinedEnvWrite(lowerer: Lowerer, key: IrExpr, node: ts.Node): void {
-  const name =
+  const fromIr =
     key.kind === "strLit"
       ? key.value
       : ts.isElementAccessExpression(node)
         ? constantStringKey(lowerer, node.argumentExpression)
         : null;
+  refuseDefinedEnvName(lowerer, fromIr, node);
+}
+
+/** The same refusal for a computed key read from source: its value decides
+ * the variable however its static type maps (`any` and `unknown` included). */
+export function refuseDefinedEnvKey(
+  lowerer: Lowerer,
+  key: ts.Expression,
+  node: ts.Node,
+): void {
+  refuseDefinedEnvName(lowerer, constantStringKey(lowerer, key), node);
+}
+
+function refuseDefinedEnvName(lowerer: Lowerer, name: string | null, node: ts.Node): void {
   if (name !== null && definedEnvValue(lowerer.define, name) !== undefined) {
     lowerer.unsupported(
       "SC1090",

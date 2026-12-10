@@ -2412,8 +2412,8 @@ function objectAliasScan(
     ) {
       const use = objectUseOf(node);
       if (use === null) proven = false;
-      else if (use === "unknown-key-write") scan.unknownKeyWrite = true;
-      else if (use !== "read") scan.written.add(use);
+      else if (use.kind === "unknown-key-write") scan.unknownKeyWrite = true;
+      else if (use.kind === "write") scan.written.add(use.name);
     }
     if (proven) ts.forEachChild(node, visit);
   };
@@ -2423,10 +2423,19 @@ function objectAliasScan(
   return result;
 }
 
-/** How one use of the object binding reads: a plain read, a write to the
- * literal-named property it is part of, an element write with an unknown
- * key, or null when the use escapes (an argument, a spread, a return). */
-function objectUseOf(ident: ts.Identifier): "read" | string | "unknown-key-write" | null {
+/** How one use of the object binding reads: a plain read, a write to a
+ * literal-named property (which names the property it writes), an element
+ * write with an unknown key, or null when the use escapes (an argument, a
+ * spread, a return). A tagged result, not a bare string: a property may
+ * itself be named "read", and a write to it must not pass for the read
+ * marker. */
+type ObjectUse =
+  | { kind: "read" }
+  | { kind: "write"; name: string }
+  | { kind: "unknown-key-write" }
+  | null;
+
+function objectUseOf(ident: ts.Identifier): ObjectUse {
   let outer: ts.Node = ident;
   let parent = outer.parent;
   while (parent !== undefined && ts.isParenthesizedExpression(parent)) {
@@ -2435,16 +2444,18 @@ function objectUseOf(ident: ts.Identifier): "read" | string | "unknown-key-write
   }
   if (parent === undefined) return null;
   if (ts.isPropertyAccessExpression(parent) && parent.expression === outer) {
-    if (!isWrittenTarget(parent)) return "read";
+    if (!isWrittenTarget(parent)) return { kind: "read" };
     // Writing another literal-named property leaves this one in place.
-    return ts.isIdentifier(parent.name) ? parent.name.text : "unknown-key-write";
+    return ts.isIdentifier(parent.name)
+      ? { kind: "write", name: parent.name.text }
+      : { kind: "unknown-key-write" };
   }
   if (ts.isElementAccessExpression(parent) && parent.expression === outer) {
     const key = parent.argumentExpression;
-    if (!isWrittenTarget(parent)) return "read";
+    if (!isWrittenTarget(parent)) return { kind: "read" };
     return ts.isStringLiteral(key) || ts.isNoSubstitutionTemplateLiteral(key)
-      ? key.text
-      : "unknown-key-write";
+      ? { kind: "write", name: key.text }
+      : { kind: "unknown-key-write" };
   }
   return null;
 }

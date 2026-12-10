@@ -286,9 +286,17 @@ if(SCRIPTC_STATIC_LINUX_BUILD)
   list(REMOVE_DUPLICATES SCRIPTC_LLVM_LIBS)
   list(REVERSE SCRIPTC_LLVM_LIBS)
   list(REMOVE_DUPLICATES SCRIPTC_LLVM_SYSTEM_LIBS)
-  # Some distribution builds attach Z3 to LLVMSupport. The helper never uses
-  # the solver, and its shared library cannot be part of a static executable.
-  list(FILTER SCRIPTC_LLVM_SYSTEM_LIBS EXCLUDE REGEX "(^|/)(lib)?([zZ]3|z|zstd)([.].*)?$")
+  # lld's archives are already in the flattened list. Passing its imported
+  # targets to the link would re-add the whole interface graph after the
+  # flatten, shared-library edges included, and a -static link cannot take
+  # those.
+  set(SCRIPTC_LLD_LIBS)
+  # Paths and shared-library names the imported graph named are host inputs a
+  # static executable cannot carry; the portable names below cover the two
+  # archives LLVMSupport actually reads. Z3 is attached by some distributions
+  # and never used here.
+  list(FILTER SCRIPTC_LLVM_SYSTEM_LIBS EXCLUDE REGEX
+    "[/\\]|\\.(so(\\.[0-9.]+)?|dylib|dll)$|^(lib)?([zZ]3|z|zstd)([.].*)?$")
   list(APPEND SCRIPTC_LLVM_SYSTEM_LIBS z zstd)
 else()
   llvm_map_components_to_libnames(SCRIPTC_LLVM_LIBS

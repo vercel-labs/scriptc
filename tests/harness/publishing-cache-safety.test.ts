@@ -8,7 +8,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
 import { parse } from "yaml";
-import { checkPublishingCaches, evaluate } from "../../scripts/check-publishing-caches.mjs";
+import {
+  CACHE_INPUT_ALLOWLIST,
+  REMOTE_WORKFLOW_ALLOWLIST,
+  checkPublishingCaches,
+  evaluate,
+} from "../../scripts/check-publishing-caches.mjs";
 
 test("publishing workflows never reach a cache", () => {
   expect(checkPublishingCaches()).toEqual([]);
@@ -264,7 +269,11 @@ test("libnode caches on push/PR/manual and skips only a publishing call", () => 
   expect(evaluate(step.if, {}, "push")).toBe(true);
   expect(evaluate(step.if, {}, "pull_request")).toBe(true);
   expect(evaluate(step.if, {}, "workflow_dispatch")).toBe(true);
+  expect(evaluate(step.if, { cache: true }, "workflow_call")).toBe(true);
   expect(evaluate(step.if, { cache: false }, "workflow_call")).toBe(false);
+  // The event name inside a called workflow is the caller's; the gate must
+  // not depend on it.
+  expect(evaluate(step.if, { cache: false }, "push")).toBe(false);
 });
 
 test("a reusable workflow reaching a cache only through a composite is followed", () => {
@@ -340,6 +349,129 @@ test("malformed YAML in a reached file is a clean failure", () => {
   try {
     const failures = checkPublishingCaches(root, ["release.yml"]);
     expect(failures.some((failure) => failure.includes("not valid YAML"))).toBe(true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a gate keyed on github.event_name is ungated inside a called workflow", () => {
+  const root = fixture({
+    ".github/workflows/release.yml": `name: release
+on: workflow_dispatch
+jobs:
+  build:
+    uses: ./.github/workflows/reusable.yml
+    with:
+      cache: false
+`,
+    ".github/workflows/reusable.yml": `name: reusable
+on:
+  workflow_call:
+    inputs:
+      cache:
+        type: boolean
+        default: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache@v4
+        if: github.event_name != 'workflow_call' || inputs.cache != false
+        with:
+          path: cache
+          key: k
+`,
+  });
+  try {
+    expect(checkPublishingCaches(root, ["release.yml"])).not.toEqual([]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("malformed YAML behind a cache-free intermediate fails", () => {
+  const root = fixture({
+    ".github/workflows/release.yml": WORKFLOW,
+    ".github/actions/example/action.yml": `name: Example
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/inner
+`,
+    ".github/actions/inner/action.yml": "name: [unterminated\n",
+  });
+  try {
+    const failures = checkPublishingCaches(root, ["release.yml"]);
+    expect(failures.some((failure) => failure.includes("not valid YAML"))).toBe(true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a third-party action with a cache-like input fails unless allowlisted", () => {
+  const root = fixture({
+    ".github/workflows/release.yml": `name: release
+on: workflow_dispatch
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+`,
+  });
+  try {
+    expect(checkPublishingCaches(root, ["release.yml"])).not.toEqual([]);
+    CACHE_INPUT_ALLOWLIST.set(
+      "astral-sh/setup-uv enable-cache",
+      "the action verifies its own cache contents",
+    );
+    expect(checkPublishingCaches(root, ["release.yml"])).toEqual([]);
+  } finally {
+    CACHE_INPUT_ALLOWLIST.delete("astral-sh/setup-uv enable-cache");
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a remote reusable workflow fails unless allowlisted", () => {
+  const specifier = "some-owner/some-repo/.github/workflows/x.yml@main";
+  const root = fixture({
+    ".github/workflows/release.yml": `name: release
+on: workflow_dispatch
+jobs:
+  build:
+    uses: ${specifier}
+`,
+  });
+  try {
+    expect(checkPublishingCaches(root, ["release.yml"])).not.toEqual([]);
+    REMOTE_WORKFLOW_ALLOWLIST.set(specifier, "reviewed external release workflow");
+    expect(checkPublishingCaches(root, ["release.yml"])).toEqual([]);
+  } finally {
+    REMOTE_WORKFLOW_ALLOWLIST.delete(specifier);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a remote workflow behind a cache-free local wrapper fails", () => {
+  const root = fixture({
+    ".github/workflows/release.yml": `name: release
+on: workflow_dispatch
+jobs:
+  build:
+    uses: ./.github/workflows/wrapper.yml
+`,
+    ".github/workflows/wrapper.yml": `name: wrapper
+on:
+  workflow_call:
+jobs:
+  build:
+    uses: some-owner/some-repo/.github/workflows/x.yml@main
+`,
+  });
+  try {
+    expect(checkPublishingCaches(root, ["release.yml"])).not.toEqual([]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

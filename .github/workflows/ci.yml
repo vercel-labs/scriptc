@@ -486,10 +486,10 @@ jobs:
             changed=$(git diff --name-only --no-color "$sha" "$HEAD" || true)
             helper_changed=false
             pack_changed=false
-            if printf '%s\n' "$changed" | grep -qE '^(\.node-version$|scripts/toolchain\.sha256$|\.github/actions/native-packages/|\.github/actions/llvm-linux/|native/llvm-codegen/|packages/llvm-[^/]+/|packages/runtime/vendor/quickjs-ng/|packages/runtime/src/scr_ieee754\.)'; then
+            if printf '%s\n' "$changed" | grep -qE '^(\.node-version$|scripts/toolchain\.sha256$|\.github/actions/native-packages/|\.github/actions/llvm-linux/|\.github/actions/libxml2/|native/llvm-codegen/|packages/llvm-[^/]+/|packages/runtime/vendor/quickjs-ng/|packages/runtime/src/scr_ieee754\.)'; then
               helper_changed=true
             fi
-            if printf '%s\n' "$changed" | grep -qE '^(\.node-version$|scripts/toolchain\.sha256$|\.github/actions/native-packages/|\.github/actions/llvm-linux/|\.github/actions/zig/|packages/runtime/|packages/runtime-[^/]+/|packages/runtime-pack-common/|native/llvm-codegen/|packages/llvm-[^/]+/)'; then
+            if printf '%s\n' "$changed" | grep -qE '^(\.node-version$|scripts/toolchain\.sha256$|\.github/actions/native-packages/|\.github/actions/llvm-linux/|\.github/actions/libxml2/|\.github/actions/zig/|packages/runtime/|packages/runtime-[^/]+/|packages/runtime-pack-common/|native/llvm-codegen/|packages/llvm-[^/]+/)'; then
               pack_changed=true
             fi
             # Each artifact is one tar: upload-artifact does not carry file modes, and the helper binary must

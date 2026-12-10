@@ -66,6 +66,22 @@ endif()
 
 find_package(LLVM 22.1.8 EXACT REQUIRED CONFIG)
 
+# The Windows LLVM package builds LLVMWindowsManifest against libxml2 and
+# exports that dependency, but ships neither libxml2 nor its CMake target.
+# lld's COFF driver links the manifest merger, so the target must exist before
+# the link graph is generated.
+if(WIN32 AND TARGET LLVMWindowsManifest AND NOT TARGET LibXml2::LibXml2)
+  find_package(LibXml2 CONFIG QUIET)
+  if(NOT TARGET LibXml2::LibXml2)
+    find_package(LibXml2 QUIET)
+  endif()
+  if(NOT TARGET LibXml2::LibXml2)
+    message(FATAL_ERROR
+      "lld's COFF driver links LLVMWindowsManifest, which needs libxml2; "
+      "install libxml2 or set CMAKE_PREFIX_PATH to its install prefix")
+  endif()
+endif()
+
 # lld's drivers run in process, so the helper needs lld's static libraries and
 # headers from the same LLVM build. The release distribution is built with
 # LLVM_ENABLE_PROJECTS=lld; a Homebrew llvm@22 plus lld@22 keg exports them

@@ -12,6 +12,7 @@ import {
   undefinedTypedArrayKeyFence,
 } from "../undefined-index.js";
 import { callableBox, isCallableTableValue } from "../callable-properties.js";
+import { erasedCastBindingReceiver } from "../dyn-cast-bindings.js";
 import { type Lowerer, jsFuncNameOf, neverTaintedJsType } from "../lowerer.js";
 import { convertingUseOf } from "../lower-exprs.js";
 import {
@@ -447,6 +448,22 @@ function computedConstructorKeyedRead(
 }
 
 export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpression): IrExpr {
+  // A member read through a binding a cast-erased dynamic value initialized
+  // answers the member the value actually stores (dyn-cast-bindings.ts).
+  if (expr.questionDotToken === undefined && erasedCastBindingReceiver(lowerer, expr.expression)) {
+    const key = lowerer.foldedStringKeyOf(expr.argumentExpression);
+    if (key !== null) {
+      const recv = lowerer.lowerExpr(expr.expression);
+      if (recv.type.kind === "dyn")
+        return {
+          kind: "dynKeyGet",
+          key: { kind: "strLit", value: key, type: STRING, loc: locOf(expr.argumentExpression) },
+          value: recv,
+          type: DYN,
+          loc: locOf(expr),
+        };
+    }
+  }
   // The bracket spelling of the mutableBuffers fact (`b["transfer"]()`,
   // buffers.ts, t262-dc §2.4).
   if (isJsSourceFile(ts.getSourceFileOfNode(expr))) {

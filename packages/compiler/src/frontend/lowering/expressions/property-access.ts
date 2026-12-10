@@ -9,6 +9,7 @@ import { lowerStaticPrivateRead } from "../private-statics.js";
 import { lowerModuleNamespaceProperty } from "../module-namespace-elements.js";
 import { missingNamespaceMemberValue } from "../missing-namespace-member.js";
 import { widthNarrowHelper } from "../coercions/unions.js";
+import { erasedCastBindingReceiver } from "../dyn-cast-bindings.js";
 /* Property reads (`a.b`): lowerExprInner's property-access branch, intrinsic and union properties, field reads and targets, and match-group reads. */
 import { jsSpecialGlobalValue } from "../global-values.js";
 import {
@@ -666,6 +667,20 @@ export function lowerPropertyAccessExpr(
   expr: ts.PropertyAccessExpression,
   loc: SrcLoc,
 ): IrExpr {
+  // A member read through a binding a cast-erased dynamic value initialized
+  // answers the member the value actually stores: the cast validated
+  // nothing, so the read does not either (dyn-cast-bindings.ts).
+  if (expr.questionDotToken === undefined && erasedCastBindingReceiver(lowerer, expr.expression)) {
+    const recv = lowerer.lowerExpr(expr.expression);
+    if (recv.type.kind === "dyn")
+      return {
+        kind: "dynKeyGet",
+        key: { kind: "strLit", value: expr.name.text, type: STRING, loc: locOf(expr.name) },
+        value: recv,
+        type: DYN,
+        loc,
+      };
+  }
   // `map.keys().next().value` on a fresh iterator: the first key (or value),
   // read through the native iteration primitives (no boxed iterator).
   {

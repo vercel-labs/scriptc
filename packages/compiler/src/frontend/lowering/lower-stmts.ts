@@ -1,5 +1,11 @@
 import { defaultExportSymbolOf } from "./lower-modules.js";
 import { callReturnsReceiverFreeRecord, recordBindingIsRewritten } from "./receiver-reads.js";
+import {
+  assertionInitializerOf,
+  lenientDynCastBinding,
+  lenientDynCastOperand,
+} from "./dyn-cast-bindings.js";
+import { noteDoubleAssertionWarning } from "./expressions/narrowing.js";
 import { funcTypeFromParamShapes } from "./call-signatures.js";
 import {
   cjsEsModuleStampObjectWrite,
@@ -8533,6 +8539,20 @@ export function lowerVarDecl(
       if (wrapped) return { kind: "assign", localId: g.id, value: wrapped, loc: locOf(decl) };
       return null;
     }
+    // `const x = dynValue as T` whose every use reads a declared member:
+    // the assertion erases, so the global holds the dynamic value
+    // (dyn-cast-bindings.ts).
+    if (ts.isIdentifier(decl.name) && lenientDynCastBinding(lowerer, decl)) {
+      noteDoubleAssertionWarning(lowerer, assertionInitializerOf(decl)!);
+      g.type = DYN;
+      return {
+        kind: "assign",
+        localId: g.id,
+        value: lowerer.lowerExprExpecting(lenientDynCastOperand(decl)!, DYN),
+        ...(g.tdz ? { initializes: true as const } : {}),
+        loc: locOf(decl),
+      };
+    }
     // `const files = pkg.list()`: an undeclared island object stays a
     // handle (lower-node-island.ts), so the binding holds it as dyn, and a
     // binding of a class's prototype view holds the prototype object.
@@ -8860,6 +8880,17 @@ export function lowerVarDecl(
       type.kind === "dyn"
         ? dynUndefinedExpr(locOf(decl))
         : lowerer.unassignedSlotInit(type, locOf(decl));
+    return { kind: "varDecl", localId: local.id, init, loc: locOf(decl) };
+  }
+
+  // `const x = dynValue as T` whose every use reads a declared member:
+  // TypeScript erases the assertion, so the binding holds the dynamic value
+  // and each read answers the member's actual value (dyn-cast-bindings.ts).
+  if (ts.isIdentifier(decl.name) && lenientDynCastBinding(lowerer, decl)) {
+    noteDoubleAssertionWarning(lowerer, assertionInitializerOf(decl)!);
+    const operand = lenientDynCastOperand(decl)!;
+    const init = lowerer.lowerExprExpecting(operand, DYN);
+    const local = lowerer.declareLocal(decl.name, decl.name.text, DYN, isLet);
     return { kind: "varDecl", localId: local.id, init, loc: locOf(decl) };
   }
 

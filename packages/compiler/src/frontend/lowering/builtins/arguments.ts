@@ -7,6 +7,7 @@ import {
   F64,
   type IrExpr,
   type IrLibFn,
+  type IrStmt,
   type IrType,
   STRING,
   type SrcLoc,
@@ -143,7 +144,9 @@ export function lowerOptionalNumberPredicate(
 }
 /** Complete an optional builtin argument. Statically undefined spellings
  * preserve their effects and select the default; a runtime unit-armed union
- * uses nullish selection when every non-unit arm is the expected type. */
+ * uses nullish selection when every non-unit arm is the expected type; a
+ * dynamic value evaluates once, selects the default for undefined (or
+ * nullish when nullIsDefault), and keeps the checked conversion otherwise. */
 export function lowerBuiltinOptionalDefault(
   lowerer: Lowerer,
   node: ts.Expression,
@@ -168,6 +171,34 @@ export function lowerBuiltinOptionalDefault(
     if (allowed && def!.arms.some((arm) => isUnitType(arm))) {
       return { kind: "nullish", left: value, right: dflt, type: expected, loc: value.loc };
     }
+  }
+  if (value.type.kind === "dyn") {
+    const stmts: IrStmt[] = [];
+    let read: () => IrExpr;
+    if (value.kind === "varRef") {
+      read = () => ({ ...value });
+    } else {
+      const local = lowerer.declareHiddenLocal("%optionalArg", DYN);
+      stmts.push({ kind: "varDecl", localId: local.id, init: value, loc: value.loc });
+      read = () => varRef(local.id, DYN, value.loc);
+    }
+    const result: IrExpr = {
+      kind: "ternary",
+      cond: {
+        kind: "dynTest",
+        test: nullIsDefault ? "nullish" : "undefined",
+        value: read(),
+        type: BOOL,
+        loc: value.loc,
+      },
+      then: dflt,
+      else_: lowerer.coerceInto(node, read(), expected),
+      type: expected,
+      loc: value.loc,
+    };
+    return stmts.length === 0
+      ? result
+      : { kind: "seqExpr", stmts, result, type: expected, loc: value.loc };
   }
   return lowerer.coerceInto(node, value, expected);
 }

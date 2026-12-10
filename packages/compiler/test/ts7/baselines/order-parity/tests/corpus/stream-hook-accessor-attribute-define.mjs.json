@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/stream-hook-accessor-attribute-define.mjs"
+ ],
+ "diags": []
+}

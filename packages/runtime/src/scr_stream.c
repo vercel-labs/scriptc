@@ -10957,7 +10957,13 @@ static bool scr_stream_ref_define(ScrDyn *capsule, const ScrStr *key, const ScrD
   const ScrDyn *enum_flag = plain ? scr_dyn_obj_get((ScrDyn *)descriptor, "enumerable", 10) : NULL;
   const ScrDyn *config_flag = plain ? scr_dyn_obj_get((ScrDyn *)descriptor, "configurable", 12) : NULL;
   bool has_value = value != NULL;
+  bool data_desc = has_value || writable_flag != NULL;
   bool accessor_desc = get != NULL || set != NULL;
+  /* A descriptor that names neither a value/writable nor a get/set is a
+   * generic descriptor: it cannot change the property's kind (ECMA-262
+   * IsGenericDescriptor). An empty or attribute-only define on an accessor
+   * hook must not be read as a change to a data property. */
+  bool generic_desc = !data_desc && !accessor_desc;
   uint8_t nc_bit = scr_stream_dyn_hook_nc_bit(key->data, key->len);
   uint8_t enum_bit = scr_stream_dyn_hook_enum_bit(key->data, key->len);
   uint8_t wr_bit = scr_stream_dyn_hook_writable_bit(key->data, key->len);
@@ -10977,7 +10983,7 @@ static bool scr_stream_ref_define(ScrDyn *capsule, const ScrStr *key, const ScrD
     bool refuses = false;
     if ((config_flag != NULL && want_configurable) ||
         (enum_flag != NULL && want_enumerable != enumerable) ||
-        accessor_desc != accessor)
+        (!generic_desc && accessor_desc != accessor))
       refuses = true;
     else if (accessor) {
       /* [[DefineOwnProperty]] compares accessor functions by SameValue. A
@@ -10995,7 +11001,12 @@ static bool scr_stream_ref_define(ScrDyn *capsule, const ScrStr *key, const ScrD
       return true;
     }
   }
-  if (accessor_desc) {
+  if (generic_desc && exists) {
+    /* A generic descriptor names no value and no accessor, so it changes only
+     * the attributes (handled below) and keeps the current hook. A new
+     * property with one is created as a data property holding undefined, the
+     * branch the spec's generic-descriptor path falls into. */
+  } else if (accessor_desc) {
     /* An accessor descriptor: an undefined get answers undefined (no hook),
      * and any other get is called when the hook is read. An absent get on an
      * existing accessor keeps the current one. */

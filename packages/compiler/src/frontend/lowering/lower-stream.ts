@@ -1476,12 +1476,13 @@ function parseStreamOptions(
           // cache keyed by the lexical type alone hands one instance's IR to
           // another. Include the instantiation's type bindings as well.
           const bindings = lowerer.typeParamBindings;
-          const instantiated = bindings === null
-            ? ""
-            : [...bindings]
-                .map(([symbol, type]) => `${String(symbol.escapedName)}=${lowerer.fmt(type)}`)
-                .sort()
-                .join(";");
+          const instantiated =
+            bindings === null
+              ? ""
+              : [...bindings]
+                  .map(([symbol, type]) => `${String(symbol.escapedName)}=${lowerer.fmt(type)}`)
+                  .sort()
+                  .join(";");
           const shadowKey = `${thisLocal === null ? "" : lowerer.fmt(thisLocal.type)}\u0000${instantiated}`;
           let byReceiver = lowerer.streamHookShadows.get(fnNode);
           let shadow = byReceiver?.get(shadowKey);

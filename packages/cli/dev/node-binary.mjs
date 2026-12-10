@@ -6,7 +6,12 @@
 import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { delimiter, dirname, join } from "node:path";
-import { ensureNodeBinary, nodeBinaryVersion } from "./download.mjs";
+import {
+  ensureNodeBinary,
+  nodeBinaryVersion,
+  prepareNodeCache,
+  verifyNodeBinaryFile,
+} from "./download.mjs";
 
 function isMusl() {
   if (process.platform !== "linux") return false;
@@ -142,25 +147,42 @@ export async function resolveNodeBinary(options) {
     throw new Error(`scriptc dev has no Node.js build for ${process.platform}-${process.arch}`);
   const entry = manifest.platforms[platformKey];
   const cacheRootResolved = cacheRoot;
-  const directory = join(cacheRootResolved, `v${pinned}`, platformKey);
-  const cached = join(directory, process.platform === "win32" ? "node.exe" : "node");
-  if (existsSync(cached)) {
-    const version = await nodeBinaryVersion(cached);
-    if (version === pinned) return { binary: cached, version, source: "cache" };
-    try {
-      // A damaged or replaced cache entry is installed again from the pin.
-      rmSync(cached, { force: true });
-    } catch {
-      // A read-only cache reports the failure when the install is attempted.
+  let cacheDirectory = null;
+  if (entry !== undefined) {
+    // Never execute a cached binary to learn its version: verify the pinned
+    // size, SHA-256 and ownership first, and only then use it.
+    cacheDirectory = prepareNodeCache(cacheRootResolved, pinned, platformKey);
+    const cached = join(cacheDirectory, entry.binary);
+    if (existsSync(cached)) {
+      const verdict = await verifyNodeBinaryFile(cached, entry);
+      if (verdict.ok) return { binary: cached, version: pinned, source: "cache" };
+      if (verdict.reason === "owner" || verdict.reason === "symlink" || verdict.reason === "file")
+        throw new Error(`refusing the cached Node.js at ${cached}: ${verdict.reason}`);
+      if (verdict.reason === "pin")
+        throw new Error("the pinned Node.js manifest has no binary size and SHA-256");
+      try {
+        // A damaged cache entry is installed again from the pin.
+        rmSync(cached, { force: true });
+      } catch {
+        // A read-only cache reports the failure when the install is attempted.
+      }
     }
   }
   const optional = fromOptionalPackage(projectRoot, platformKey);
-  if (optional !== null)
-    return {
-      binary: optional,
-      version: await verify(optional, { pinned, quiet, log }),
-      source: "package",
-    };
+  if (optional !== null) {
+    if (entry !== undefined) {
+      // An optional package carries the same pinned build, so a binary that
+      // does not match it is not run.
+      const verdict = await verifyNodeBinaryFile(optional, entry);
+      if (verdict.ok) return { binary: optional, version: pinned, source: "package" };
+    } else {
+      return {
+        binary: optional,
+        version: await verify(optional, { pinned, quiet, log }),
+        source: "package",
+      };
+    }
+  }
   const system = await fromPath(pinned);
   if (system !== null) return { ...system, source: "system" };
   if (entry === undefined)
@@ -169,7 +191,7 @@ export async function resolveNodeBinary(options) {
     );
   if (!quiet)
     log(
-      `fetching Node.js v${pinned} (${Math.round(entry.sizeBytes / 1_000_000)} MB) into ${directory}`,
+      `fetching Node.js v${pinned} (${Math.round(entry.sizeBytes / 1_000_000)} MB) into ${cacheDirectory}`,
     );
   const binary = await ensureNodeBinary({
     version: pinned,

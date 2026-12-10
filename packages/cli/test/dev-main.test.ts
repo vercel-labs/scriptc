@@ -33,9 +33,11 @@ afterEach(() => {
 
 describe("cache locations", () => {
   test("follow XDG_CACHE_HOME and the build cache", () => {
-    expect(nodeCacheRoot({ XDG_CACHE_HOME: "/cache" })).toBe("/cache/scriptc/node");
-    expect(nodeCacheRoot({ XDG_CACHE_HOME: "/cache", SCRIPTC_CACHE_DIR: "/build" })).toBe("/node");
-    expect(devCacheRoot({ XDG_CACHE_HOME: "/cache" })).toBe("/cache/scriptc/dev");
+    expect(nodeCacheRoot({ XDG_CACHE_HOME: "/cache" })).toBe(join("/cache", "scriptc", "node"));
+    expect(nodeCacheRoot({ XDG_CACHE_HOME: "/cache", SCRIPTC_CACHE_DIR: "/build" })).toBe(
+      join("/build", "node"),
+    );
+    expect(devCacheRoot({ XDG_CACHE_HOME: "/cache" })).toBe(join("/cache", "scriptc", "dev"));
     expect(nodeCacheRoot({ SCRIPTC_NODE_CACHE_DIR: "/nodes" })).toBe("/nodes");
     expect(devCacheRoot({ SCRIPTC_DEV_CACHE_DIR: "/dev" })).toBe("/dev");
   });

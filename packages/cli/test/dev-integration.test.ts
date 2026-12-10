@@ -1,7 +1,19 @@
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { stageDev } from "../../../scripts/stage-dev.mjs";
+import { hostNativePackage } from "../scripts/install-native.mjs";
+import { linkNativeBin } from "../scripts/link-native-bin.mjs";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, test } from "vitest";
 
@@ -30,6 +42,61 @@ function run(
 ): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolveRun, reject) => {
     const child = spawn(process.execPath, [devMain, ...args], {
+      cwd,
+      env: {
+        ...process.env,
+        SCRIPTC_DEV_CACHE_DIR: join(cwd, ".dev-cache"),
+        NO_COLOR: "1",
+        ...extraEnv,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => (stdout += chunk));
+    child.stderr.on("data", (chunk) => (stderr += chunk));
+    child.on("error", reject);
+    child.on("exit", (code) => resolveRun({ code, stdout, stderr }));
+  });
+}
+
+function spawnNode(
+  cwd: string,
+  args: string[],
+  extraEnv: Record<string, string> = {},
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolveRun, reject) => {
+    const child = spawn(process.execPath, args, {
+      cwd,
+      env: {
+        ...process.env,
+        SCRIPTC_DEV_CACHE_DIR: join(cwd, ".dev-cache"),
+        NO_COLOR: "1",
+        ...extraEnv,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => (stdout += chunk));
+    child.stderr.on("data", (chunk) => (stderr += chunk));
+    child.on("error", reject);
+    child.on("exit", (code) => resolveRun({ code, stdout, stderr }));
+  });
+}
+
+function spawnFile(
+  file: string,
+  cwd: string,
+  args: string[],
+  extraEnv: Record<string, string> = {},
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolveRun, reject) => {
+    const child = spawn(file, args, {
       cwd,
       env: {
         ...process.env,
@@ -246,6 +313,116 @@ describe("scriptc dev", () => {
     });
     expect(result.code).toBe(1);
     expect(result.stderr).toContain("native stdout differs");
+  });
+
+  test("a packed scriptc runs dev from its platform package without a dev directory", async () => {
+    let platformName;
+    try {
+      platformName = hostNativePackage();
+    } catch {
+      return;
+    }
+    const root = project({
+      "project/package.json": JSON.stringify({ type: "module" }),
+      "project/app.ts": 'console.log("packed");\n',
+    });
+    const pkg = join(root, "pkg");
+    const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
+    mkdirSync(pkg, { recursive: true });
+    cpSync(join(repo, "packages/cli/launcher.mjs"), join(pkg, "launcher.mjs"));
+    cpSync(join(repo, "packages/cli/scripts"), join(pkg, "scripts"), { recursive: true });
+    writeFileSync(
+      join(pkg, "package.json"),
+      JSON.stringify({
+        name: "scriptc",
+        version: "0.5.2",
+        type: "module",
+        bin: { scriptc: "launcher.mjs" },
+      }),
+    );
+    const platform = join(pkg, "node_modules", platformName);
+    mkdirSync(platform, { recursive: true });
+    writeFileSync(join(platform, "package.json"), JSON.stringify({ name: platformName }));
+    stageDev(platform, {
+      source: join(repo, "packages/cli/dev"),
+      packages: join(repo, "packages"),
+    });
+    expect(existsSync(join(pkg, "dev"))).toBe(false);
+    const result = await spawnNode(join(root, "project"), [
+      join(pkg, "launcher.mjs"),
+      "dev",
+      ...BASE_ARGS,
+      "app.ts",
+    ]);
+    expect(result.stderr).toBe("");
+    expect(result.code).toBe(0);
+    expect(result.stdout).toBe("packed\n");
+  });
+
+  test("dev survives the relink, including a compare build", async () => {
+    let platformName;
+    try {
+      platformName = hostNativePackage();
+    } catch {
+      return;
+    }
+    const root = project({
+      "project/package.json": JSON.stringify({ type: "module" }),
+      "project/app.ts": 'console.log("packed");\n',
+      "fake-native.sh": [
+        "#!/bin/sh",
+        'if [ "$1" = build ]; then',
+        '  out=""',
+        '  while [ $# -gt 0 ]; do if [ "$1" = -o ]; then out="$2"; shift 2; else shift; fi; done',
+        '  printf "#!/bin/sh\\necho packed\\n" > "$out"',
+        '  chmod +x "$out"',
+        "  exit 0",
+        "fi",
+        'printf "native %s\\n" "$*"',
+        "",
+      ].join("\n"),
+    });
+    const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
+    const pkg = join(root, "pkg");
+    mkdirSync(join(pkg, "bin"), { recursive: true });
+    cpSync(join(repo, "packages/cli/launcher.mjs"), join(pkg, "launcher.mjs"));
+    cpSync(join(repo, "packages/cli/scripts"), join(pkg, "scripts"), { recursive: true });
+    writeFileSync(
+      join(pkg, "package.json"),
+      JSON.stringify({
+        name: "scriptc",
+        version: "0.5.2",
+        type: "module",
+        bin: { scriptc: "launcher.mjs" },
+      }),
+    );
+    const platform = join(pkg, "node_modules", platformName);
+    mkdirSync(platform, { recursive: true });
+    writeFileSync(join(platform, "package.json"), JSON.stringify({ name: platformName }));
+    stageDev(platform, {
+      source: join(repo, "packages/cli/dev"),
+      packages: join(repo, "packages"),
+    });
+    const fakeNative = join(root, "fake-native.sh");
+    execFileSync("chmod", ["+x", fakeNative]);
+    const bin = join(root, ".bin", "scriptc");
+    mkdirSync(join(root, ".bin"), { recursive: true });
+    symlinkSync("../pkg/launcher.mjs", bin);
+    expect(linkNativeBin(pkg, fakeNative)).toBe(true);
+
+    const dev = (args: string[]) =>
+      spawnFile(bin, join(root, "project"), args, { SCRIPTC_DEV_SCRIPTC: fakeNative });
+    const first = await dev(["dev", ...BASE_ARGS, "app.ts"]);
+    expect(first.stdout).toBe("packed\n");
+    // A non-dev command relinks the bin entry; dev must still route.
+    linkNativeBin(pkg, fakeNative);
+    expect((await dev(["dev", "--quiet", "app.ts"])).stdout).toBe("packed\n");
+    const compared = await dev(["dev", ...BASE_ARGS, "--compare", "app.ts"]);
+    expect(compared.stderr).toBe("");
+    expect(compared.code).toBe(0);
+    expect(compared.stdout).toContain("matches the scriptc build");
+    linkNativeBin(pkg, fakeNative);
+    expect((await dev(["dev", ...BASE_ARGS, "app.ts"])).stdout).toBe("packed\n");
   });
 
   test("scriptc dev test runs node:test on the pinned loader", async () => {

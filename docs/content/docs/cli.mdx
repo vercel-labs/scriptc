@@ -130,7 +130,7 @@ $ scriptc dev test -- --test-name-pattern="parse"
 
 `--compare` runs the program twice, once on Node.js and once as the executable `scriptc build` produces, and compares the exit code, stdout and stderr. The two runs use `TZ=UTC` and `LANG=C` and run without `NODE_TEST_CONTEXT`. On a difference it prints the first differing line and exits 1. When either run fails, it compares the uncaught error's class and message rather than the rest of the report, which Node.js and the compiled runtime format differently. It builds the program first, so the host needs the toolchain a build needs.
 
-The pinned release is Node.js 24.22.1. `scriptc dev` looks for it in `--node`, `SCRIPTC_DEV_NODE`, the managed cache, an optional `@scriptc/dev-node-<platform>` package installed by a project, or `node` on `PATH` with that exact version. When none has it, it downloads the official archive once, verifies the SHA-256 compiled into scriptc, and installs only its `bin/node` executable in the cache with an atomic rename. The download is HTTPS only, and `SCRIPTC_NODE_MIRROR` can name another HTTPS mirror; the pinned hash still applies. Node.js publishes no musl builds, so on musl systems point `--node` at a Node.js 24 build from the system package manager. `scriptc cache warm node` performs the download without running a program, for CI and Docker images. A project that never runs `scriptc dev` downloads no Node.js binary, and scriptc has no install scripts.
+The pinned release is Node.js 24.22.1. `scriptc dev` looks for it in `--node`, `SCRIPTC_DEV_NODE`, the managed cache, an optional `@scriptc/dev-node-<platform>` package installed by a project, or `node` on `PATH` with that exact version. When none has it, it downloads the official archive once, verifies the SHA-256 compiled into scriptc, and installs only its `bin/node` executable in a private, user-owned cache directory with an atomic rename. A cached binary is checked for the pinned size, SHA-256 and ownership before it runs. The download is HTTPS only, and `SCRIPTC_NODE_MIRROR` can name another HTTPS mirror; the pinned hash still applies. Node.js publishes no musl builds, so on musl systems point `--node` at a Node.js 24 build from the system package manager. `scriptc cache warm node` performs the download without running a program, for CI and Docker images. A project that never runs `scriptc dev` downloads no Node.js binary, and scriptc has no install scripts.
 
 Options:
 
@@ -142,7 +142,7 @@ Options:
 - `--quiet`: suppress the command's own status messages.
 - `-h, --help`: show usage for `scriptc dev` and `scriptc dev test`.
 
-Each file's stripped JavaScript is cached by the file's contents, so an edit transforms only the file that changed. `SCRIPTC_DEV_CACHE_DIR` overrides that cache.
+Each file's stripped JavaScript is cached by the file's contents, so an edit transforms only the file that changed. `SCRIPTC_DEV_CACHE_DIR` overrides that cache. The command's implementation is part of the platform compiler package, not a separate dependency.
 
 ## scriptc types
 
@@ -324,7 +324,7 @@ Each command is one tool: `scriptc_build`, `scriptc_run`, `scriptc_coverage`, `s
   <dd>An HTTPS base URL to download the pinned Node.js archive from instead of <code>nodejs.org</code>. The SHA-256 compiled into scriptc still decides whether the archive is used.</dd>
 
   <dt><code>SCRIPTC_NODE_CACHE_DIR</code></dt>
-  <dd>The directory the pinned Node.js binaries are installed in. The default is <code>$XDG_CACHE_HOME/scriptc/node</code> when set, <code>$HOME/Library/Caches/scriptc/node</code> on macOS, <code>%LOCALAPPDATA%\scriptc\cache\node</code> on Windows, and <code>$HOME/.cache/scriptc/node</code> elsewhere. When <code>SCRIPTC_CACHE_DIR</code> is set, the default is its sibling <code>node</code> directory.</dd>
+  <dd>The directory the pinned Node.js binaries are installed in. The default is <code>$XDG_CACHE_HOME/scriptc/node</code> when set, <code>$HOME/Library/Caches/scriptc/node</code> on macOS, <code>%LOCALAPPDATA%\scriptc\cache\node</code> on Windows, and <code>$HOME/.cache/scriptc/node</code> elsewhere. When <code>SCRIPTC_CACHE_DIR</code> is set, the default is its <code>node</code> child directory. The directory must be owned by the current user and not writable by other users; scriptc refuses one that is not.</dd>
 
   <dt><code>SCRIPTC_DEV_CACHE_DIR</code></dt>
   <dd>The directory that holds the per-file transform cache of <code>scriptc dev</code>. The default is <code>$XDG_CACHE_HOME/scriptc/dev</code> when set, <code>$HOME/Library/Caches/scriptc/dev</code> on macOS, <code>%LOCALAPPDATA%\scriptc\cache\dev</code> on Windows, and <code>$HOME/.cache/scriptc/dev</code> elsewhere. Each entry is keyed by the file's contents, so an edit misses only that file.</dd>

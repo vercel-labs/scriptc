@@ -20,6 +20,8 @@ interface NodeManifest {
       format: string;
       member: string;
       binary: string;
+      binarySize: number;
+      binarySha256: string;
     }
   >;
 }
@@ -52,6 +54,9 @@ describe("the pinned Node.js release", () => {
       expect(entry.sha256, key).toMatch(/^[0-9a-f]{64}$/);
       expect(entry.sizeBytes, key).toBeGreaterThan(1_000_000);
       expect(entry.member.startsWith(`node-v${manifest.nodeVersion}-`), key).toBe(true);
+      expect(entry.binarySize, key).toBeGreaterThan(1_000_000);
+      expect(entry.binarySha256, key).toMatch(/^[0-9a-f]{64}$/);
+      expect(entry.member.split("/").pop(), key).toBe(entry.binary);
       if (key === "win32-x64") {
         expect(entry.format).toBe("zip");
         expect(entry.member.endsWith("/node.exe")).toBe(true);
@@ -89,9 +94,15 @@ describe("the pinned Node.js release", () => {
     expect(Object.keys(pkg.dependencies ?? {})).toEqual([]);
     for (const name of Object.keys(pkg.optionalDependencies ?? {}))
       expect(name.startsWith("@scriptc/cli-"), name).toBe(true);
-    expect(pkg.files).toContain("dev");
+    expect(pkg.files).not.toContain("dev");
     expect(existsSync(join(packageRoot, "dev", "node-manifest.json"))).toBe(true);
     expect(existsSync(join(packageRoot, "dev", "register.mjs"))).toBe(true);
+    // The published platform package carries the development files beside
+    // the native compiler.
+    const platform = readJson<{ scripts: Record<string, string> }>(
+      "packages/cli-linux-x64-gnu/package.json",
+    );
+    expect(platform.scripts.prepack).toContain("scripts/stage-dev.mjs");
   });
 
   test("keeps a place in the load hook for checked casts", async () => {

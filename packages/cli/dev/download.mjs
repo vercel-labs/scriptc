@@ -20,13 +20,13 @@ import {
   unlinkSync,
   writeSync,
 } from "node:fs";
-import { readdir, rename, rm, stat } from "node:fs/promises";
+import { lstat, readdir, rename, rm, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { createGunzip } from "node:zlib";
-import { ensurePrivateDirectory } from "./paths.mjs";
+import { assertSafeAncestors, ensurePrivateDirectory } from "./paths.mjs";
 import { extractTarEntry } from "./tar.mjs";
 import { extractZipEntry } from "./zip.mjs";
 
@@ -41,6 +41,51 @@ export function nodeInstallDirectory(cacheRoot, version, platformKey) {
 
 export function nodeBinaryPath(cacheRoot, version, platformKey, binary = "node") {
   return join(nodeInstallDirectory(cacheRoot, version, platformKey), binary);
+}
+
+/** Creates and verifies the private directory chain a managed Node.js binary
+ * lives in, with every directory owned by the user and 0700. */
+export function prepareNodeCache(cacheRoot, version, platformKey) {
+  assertSafeAncestors(cacheRoot);
+  const root = ensurePrivateDirectory(cacheRoot);
+  const versions = ensurePrivateDirectory(join(root, `v${version}`));
+  return ensurePrivateDirectory(join(versions, platformKey));
+}
+
+/** The SHA-256 of a file, read as a stream. */
+export function sha256File(path) {
+  return new Promise((resolveHash, reject) => {
+    const hash = createHash("sha256");
+    const stream = createReadStream(path);
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("error", reject);
+    stream.on("end", () => resolveHash(hash.digest("hex")));
+  });
+}
+
+/** Checks that `path` is the pinned executable: a regular file, owned by the
+ * user, not writable by other users, of the pinned size, with the pinned
+ * SHA-256. */
+export async function verifyNodeBinaryFile(path, entry) {
+  if (typeof entry?.binarySha256 !== "string" || typeof entry?.binarySize !== "number")
+    return { ok: false, reason: "pin" };
+  let info;
+  try {
+    info = await lstat(path);
+  } catch {
+    return { ok: false, reason: "missing" };
+  }
+  if (info.isSymbolicLink()) return { ok: false, reason: "symlink" };
+  if (!info.isFile()) return { ok: false, reason: "file" };
+  if (info.size !== entry.binarySize) return { ok: false, reason: "size" };
+  if (process.platform !== "win32") {
+    if (typeof process.getuid === "function" && info.uid !== process.getuid())
+      return { ok: false, reason: "owner" };
+    if ((info.mode & 0o022) !== 0) return { ok: false, reason: "mode" };
+  }
+  return (await sha256File(path)) === entry.binarySha256
+    ? { ok: true }
+    : { ok: false, reason: "hash" };
 }
 
 /** Whether `url` may be fetched: HTTPS always, plain HTTP only for a loopback
@@ -123,6 +168,8 @@ async function clearStaleTemporaries(directory) {
 
 async function downloadToFile(url, path, expectedSize, onProgress, allowTestHttp) {
   if (!allowedNodeUrl(url, allowTestHttp)) throw new Error(`refusing to download from ${url}`);
+  if (!Number.isSafeInteger(expectedSize) || expectedSize <= 0)
+    throw new Error(`downloading ${url}: the pinned size ${expectedSize} is invalid`);
   const response = await fetch(url, {
     redirect: "follow",
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
@@ -140,6 +187,16 @@ async function downloadToFile(url, path, expectedSize, onProgress, allowTestHttp
   const sink = createWriteStream(path, { flags: "wx", mode: 0o600 });
   const meter = new Transform({
     transform(chunk, _encoding, callback) {
+      // Stop at the pinned size instead of filling the disk first: a response
+      // without a Content-Length never gets to write beyond it.
+      if (written + chunk.length > expectedSize) {
+        callback(
+          new Error(
+            `downloading ${url}: the response is larger than the pinned ${expectedSize} bytes`,
+          ),
+        );
+        return;
+      }
       hash.update(chunk);
       written += chunk.length;
       onProgress?.(written, expectedSize);
@@ -201,12 +258,26 @@ export async function ensureNodeBinary({
   onProgress,
   allowTestHttp = false,
 }) {
-  const directory = nodeInstallDirectory(cacheRoot, version, platformKey);
+  const directory = prepareNodeCache(cacheRoot, version, platformKey);
   const target = join(directory, entry.binary);
-  if (existsSync(target)) return target;
+  if (existsSync(target)) {
+    const verdict = await verifyNodeBinaryFile(target, entry);
+    if (verdict.ok) return target;
+    if (verdict.reason === "owner" || verdict.reason === "symlink" || verdict.reason === "file")
+      throw new Error(`refusing the cached Node.js at ${target}: ${verdict.reason}`);
+    if (verdict.reason === "pin")
+      throw new Error("the pinned Node.js manifest has no binary size and SHA-256");
+    await rm(target, { force: true });
+  }
   const release = await acquireLock(directory);
   try {
-    if (existsSync(target)) return target;
+    if (existsSync(target)) {
+      const verdict = await verifyNodeBinaryFile(target, entry);
+      if (verdict.ok) return target;
+      if (verdict.reason === "owner" || verdict.reason === "symlink" || verdict.reason === "file")
+        throw new Error(`refusing the cached Node.js at ${target}: ${verdict.reason}`);
+      await rm(target, { force: true });
+    }
     await clearStaleTemporaries(directory);
     const archiveName = basename(new URL(entry.url).pathname);
     const url = mirrorBase ? new URL(archiveName, mirrorBase).href : entry.url;
@@ -226,6 +297,9 @@ export async function ensureNodeBinary({
         );
       const found = await extractMember(downloadPath, entry, tempPath);
       if (!found) throw new Error(`the Node.js archive has no member '${entry.member}'`);
+      const verdict = await verifyNodeBinaryFile(tempPath, entry);
+      if (!verdict.ok)
+        throw new Error(`the extracted Node.js binary does not match the pin: ${verdict.reason}`);
       if (process.platform !== "win32") chmodSync(tempPath, 0o755);
       await rename(tempPath, target);
     } finally {

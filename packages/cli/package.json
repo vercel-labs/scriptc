@@ -15,7 +15,6 @@
   },
   "files": [
     "bin",
-    "dev",
     "launcher.mjs",
     "scripts"
   ],
@@ -24,7 +23,7 @@
   },
   "scripts": {
     "build": "node ../../scripts/materialize-node-types.mjs && node node_modules/tsc-ts/bin/tsc-ts.js -p tsconfig.json",
-    "prepack": "node scripts/prepare-native.mjs && node scripts/prepare-dev.mjs"
+    "prepack": "node scripts/prepare-native.mjs"
   },
   "devDependencies": {
     "@scriptc/compiler": "workspace:*",

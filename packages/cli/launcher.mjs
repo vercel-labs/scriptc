@@ -19,6 +19,7 @@ import {
   installNativeCli,
   installedNativeCli,
 } from "./scripts/install-native.mjs";
+import { devEntryPath } from "./scripts/dev-entry.mjs";
 import { linkNativeBin } from "./scripts/link-native-bin.mjs";
 
 const packageRoot = realpathSync(dirname(fileURLToPath(import.meta.url)));
@@ -26,7 +27,7 @@ const packageRoot = realpathSync(dirname(fileURLToPath(import.meta.url)));
 /** `scriptc dev` and `scriptc cache warm node` run in this Node process: they
  * spawn the pinned Node.js release and never load the native compiler. */
 async function runDevelopmentCommand(args) {
-  const { main, runCacheWarmNode } = await import("./dev/main.mjs");
+  const { main, runCacheWarmNode } = await import(devEntryPath(packageRoot));
   if (args[0] === "dev") return main(args.slice(1));
   const rest = args.slice(2);
   const quiet = rest.includes("--quiet");

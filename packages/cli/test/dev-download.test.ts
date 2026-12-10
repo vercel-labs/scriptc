@@ -1,11 +1,29 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, test } from "vitest";
-import { allowedNodeUrl, ensureNodeBinary, nodeInstallDirectory } from "../dev/download.mjs";
+import {
+  allowedNodeUrl,
+  ensureNodeBinary,
+  nodeInstallDirectory,
+  prepareNodeCache,
+  verifyNodeBinaryFile,
+} from "../dev/download.mjs";
+import { nodePlatformKey, resolveNodeBinary } from "../dev/node-binary.mjs";
+import { assertSafeAncestors, ensurePrivateDirectory, nodeCacheRoot } from "../dev/paths.mjs";
 import { extractTarEntry } from "../dev/tar.mjs";
 import { extractZipEntry } from "../dev/zip.mjs";
 
@@ -102,14 +120,14 @@ function makeZip(entries: Array<{ name: string; data: Buffer }>): Buffer {
 
 async function mockServer(
   body: Buffer,
-  options: { truncateAt?: number; reportLength?: number } = {},
+  options: { truncateAt?: number; reportLength?: number; omitLength?: boolean } = {},
 ): Promise<{ base: string; requests: () => number }> {
   let requests = 0;
   const server = createServer((request, response) => {
     requests++;
     response.writeHead(200, {
       "content-type": "application/octet-stream",
-      "content-length": `${options.reportLength ?? body.length}`,
+      ...(options.omitLength ? {} : { "content-length": `${options.reportLength ?? body.length}` }),
     });
     if (options.truncateAt !== undefined) {
       response.write(body.subarray(0, options.truncateAt));
@@ -127,6 +145,7 @@ async function mockServer(
 
 const member = "node-v24.22.1-linux-x64/bin/node";
 const fakeNode = Buffer.from("#!/bin/sh\necho v24.22.1\n");
+const fakeNodeSha256 = createHash("sha256").update(fakeNode).digest("hex");
 
 function entryFor(url: string, sha256: string, size: number) {
   return {
@@ -136,7 +155,47 @@ function entryFor(url: string, sha256: string, size: number) {
     format: "tar.gz",
     member,
     binary: "node",
+    binarySize: fakeNode.length,
+    binarySha256: fakeNodeSha256,
   };
+}
+
+/** Installs a planted executable in `cacheRoot` for the current platform and
+ * resolves Node.js with `env`, returning the result and the marker path. */
+async function resolveWithPlantedCache(env: Record<string, string>) {
+  const platformKey = nodePlatformKey();
+  if (platformKey === null) return null;
+  const archive = gzipSync(makeTar([{ name: member, data: fakeNode }]));
+  const sha256 = createHash("sha256").update(archive).digest("hex");
+  const server = await mockServer(archive);
+  const cacheRoot = nodeCacheRoot(env);
+  const directoryPath = nodeInstallDirectory(cacheRoot, "24.22.1", platformKey);
+  mkdirSync(directoryPath, { recursive: true, mode: 0o700 });
+  const marker = join(directoryPath, "executed");
+  const planted = join(directoryPath, "node");
+  writeFileSync(planted, `#!/bin/sh\nprintf planted > ${JSON.stringify(marker)}\n`);
+  chmodSync(planted, 0o755);
+  const savedPath = process.env["PATH"];
+  process.env["PATH"] = directory();
+  try {
+    const result = await resolveNodeBinary({
+      projectRoot: directory(),
+      env,
+      quiet: true,
+      cacheRoot,
+      allowTestHttp: true,
+      manifest: {
+        nodeVersion: "24.22.1",
+        platforms: {
+          [platformKey]: entryFor(`${server.base}node.tar.gz`, sha256, archive.length),
+        },
+      },
+    });
+    return { result, marker, planted };
+  } finally {
+    if (savedPath === undefined) delete process.env["PATH"];
+    else process.env["PATH"] = savedPath;
+  }
 }
 
 describe("url policy", () => {
@@ -252,6 +311,160 @@ describe("installing the pinned Node.js binary", () => {
       extractZipEntry(unsafe, "../escape.exe", join(directory(), "out.exe")),
     ).rejects.toThrow(/unsafe archive member|escapes the archive/);
   });
+
+  test("aborts a body larger than the pinned size without a Content-Length", async () => {
+    const body = Buffer.alloc(4096, 7);
+    const server = await mockServer(body, { omitLength: true });
+    const cacheRoot = directory();
+    const entry = entryFor(`${server.base}node.tar.gz`, "0".repeat(64), 1024);
+    await expect(
+      ensureNodeBinary({
+        version: "24.22.1",
+        platformKey: "linux-x64-gnu",
+        entry,
+        cacheRoot,
+        allowTestHttp: true,
+      }),
+    ).rejects.toThrow(/larger than the pinned 1024 bytes/);
+    expect(
+      existsSync(join(nodeInstallDirectory(cacheRoot, "24.22.1", "linux-x64-gnu"), "node")),
+    ).toBe(false);
+  });
+
+  test("rejects a Content-Length that does not match the pin before reading", async () => {
+    const archive = gzipSync(makeTar([{ name: member, data: fakeNode }]));
+    const server = await mockServer(archive, { reportLength: archive.length - 1 });
+    const cacheRoot = directory();
+    await expect(
+      ensureNodeBinary({
+        version: "24.22.1",
+        platformKey: "linux-x64-gnu",
+        entry: entryFor(`${server.base}node.tar.gz`, "0".repeat(64), archive.length),
+        cacheRoot,
+        allowTestHttp: true,
+      }),
+    ).rejects.toThrow(/server reported/);
+  });
+
+  test.skipIf(process.platform === "win32")(
+    "refuses a planted cache binary without executing it, then installs the pin",
+    async () => {
+      const platformKey = nodePlatformKey();
+      if (platformKey === null) return;
+      const archive = gzipSync(makeTar([{ name: member, data: fakeNode }]));
+      const sha256 = createHash("sha256").update(archive).digest("hex");
+      const server = await mockServer(archive);
+      const cacheRoot = directory();
+      const directoryPath = nodeInstallDirectory(cacheRoot, "24.22.1", platformKey);
+      mkdirSync(directoryPath, { recursive: true, mode: 0o700 });
+      const marker = join(directoryPath, "executed");
+      const planted = join(directoryPath, "node");
+      writeFileSync(planted, `#!/bin/sh\nprintf planted > ${JSON.stringify(marker)}\n`);
+      chmodSync(planted, 0o755);
+
+      const savedPath = process.env["PATH"];
+      process.env["PATH"] = directory();
+      try {
+        const result = await resolveNodeBinary({
+          projectRoot: directory(),
+          env: {},
+          quiet: true,
+          cacheRoot,
+          allowTestHttp: true,
+          manifest: {
+            nodeVersion: "24.22.1",
+            platforms: {
+              [platformKey]: entryFor(`${server.base}node.tar.gz`, sha256, archive.length),
+            },
+          },
+        });
+        expect(result.source).toBe("download");
+        expect(existsSync(marker)).toBe(false);
+        expect(readFileSync(planted)).toEqual(fakeNode);
+      } finally {
+        if (savedPath === undefined) delete process.env["PATH"];
+        else process.env["PATH"] = savedPath;
+      }
+    },
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "an explicit SCRIPTC_NODE_CACHE_DIR with a planted binary is replaced without running it",
+    async () => {
+      const root = join(directory(), "explicit");
+      mkdirSync(root, { mode: 0o777 });
+      chmodSync(root, 0o777);
+      const planted = await resolveWithPlantedCache({ SCRIPTC_NODE_CACHE_DIR: root });
+      if (planted === null) return;
+      expect(planted.result.source).toBe("download");
+      expect(existsSync(planted.marker)).toBe(false);
+      expect(readFileSync(planted.planted)).toEqual(fakeNode);
+      expect(statSync(root).mode & 0o777).toBe(0o700);
+    },
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "a derived cache under SCRIPTC_CACHE_DIR is replaced without running a planted binary",
+    async () => {
+      const base = join(directory(), "build-cache");
+      mkdirSync(base, { mode: 0o700 });
+      const planted = await resolveWithPlantedCache({ SCRIPTC_CACHE_DIR: base });
+      if (planted === null) return;
+      expect(planted.result.source).toBe("download");
+      expect(existsSync(planted.marker)).toBe(false);
+      expect(planted.result.binary.startsWith(join(base, "node"))).toBe(true);
+    },
+  );
+
+  test.skipIf(process.platform === "win32")("a directory owned by another user is refused", () => {
+    const owned = join(directory(), "owned");
+    mkdirSync(owned, { mode: 0o700 });
+    expect(() => ensurePrivateDirectory(owned, { owner: process.getuid!() + 1 })).toThrow(
+      /owned by another user/,
+    );
+    expect(() =>
+      assertSafeAncestors(join(owned, "cache"), { owner: process.getuid!() + 1 }),
+    ).toThrow(/another user owns it/);
+  });
+
+  test.skipIf(process.platform === "win32")(
+    "refuses a cache root under a directory other users can write",
+    () => {
+      const open = join(directory(), "open");
+      mkdirSync(open, { mode: 0o777 });
+      chmodSync(open, 0o777);
+      expect(() => prepareNodeCache(join(open, "node"), "24.22.1", "linux-x64-gnu")).toThrow(
+        /another user can write/,
+      );
+    },
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "repairs a world-writable cache directory to 0700",
+    () => {
+      const shared = join(directory(), "shared");
+      mkdirSync(shared, { mode: 0o777 });
+      chmodSync(shared, 0o777);
+      ensurePrivateDirectory(shared);
+      expect(statSync(shared).mode & 0o777).toBe(0o700);
+    },
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "a symlinked cached binary is not accepted",
+    async () => {
+      const root = directory();
+      const real = join(root, "real-node");
+      writeFileSync(real, fakeNode);
+      const link = join(root, "node");
+      symlinkSync(real, link);
+      const verdict = await verifyNodeBinaryFile(
+        link,
+        entryFor("https://nodejs.org/x.tar.gz", "0".repeat(64), 1),
+      );
+      expect(verdict).toEqual({ ok: false, reason: "symlink" });
+    },
+  );
 
   test("concurrent installs wait for the first and download once", async () => {
     const archive = gzipSync(makeTar([{ name: member, data: fakeNode }]));

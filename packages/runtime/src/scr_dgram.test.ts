@@ -50,7 +50,7 @@ test("a poll key no registered socket owns is not read as one", async () => {
       // The fixture's unix-socket case is compiled only off Windows.
       (process.platform === "win32"
         ? ""
-        : "the unix datagram dial reads the whole name, or refuses it\n") +
+        : "the unix datagram dial truncates and NUL-stops the name as the addon does\n") +
       "a key no socket owns is not read as a socket\n" +
       "bind({ fd }) adopts the descriptor with the poller up\n",
   );

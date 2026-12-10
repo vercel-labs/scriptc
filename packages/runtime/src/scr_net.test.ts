@@ -61,7 +61,7 @@ test.skipIf(process.platform === "win32")(
           "a taken staging name is drawn again\n" +
           "a symlink at the destination is EADDRINUSE and keeps its target's mode\n" +
           "a taken destination keeps the occupied socket file and defers its error\n" +
-          "a name with no directory stages beside it, and a trailing slash names no file\n",
+          "a name with no directory stages beside it, and a trailing slash names a directory\n",
       );
       expect(result.stderr).toBe("");
     } finally {

@@ -5997,6 +5997,36 @@ static int scr_net_unix_chmod_staged(int stage_dirfd, mode_t mode) {
  * failure Node throws from listen() as 'uv_pipe_chmod' instead of deferring
  * as a 'listen' error. Everything the attempt created is removed either way,
  * except a staging name it can no longer prove is its own. */
+/* A name ending in '/' names no socket. The staged listen never binds the
+ * destination, so this read-only probe answers what that bind() would; the
+ * outcome is the errno (0 when the name does not end in '/'), and a name that
+ * is not there keeps the lookup's ENOENT, which the caller reports as EACCES.
+ * Linux's bind() looks the entry up without its trailing slashes and without
+ * following a symlink there, refusing any entry (a directory, a file, or a
+ * symlink, dangling included) with EADDRINUSE, so lstat reads the stripped
+ * name. Darwin's bind() keeps the slash and follows it: a symlink resolves to
+ * its target, a non-directory before the slash is ENOTDIR, and an entry the
+ * lookup reaches is EADDRINUSE, so stat reads the name as given.
+ * The buffer holds every byte the address validator accepts — a destination
+ * that fills sun_path exactly, with no room in sun_path for a terminator —
+ * plus that terminator. */
+static int scr_net_unix_trailing_slash_errno(const ScrStr *path) {
+  if (path->len == 0 || path->data[path->len - 1] != '/') return 0;
+  size_t len = path->len;
+#if !defined(__APPLE__)
+  while (len > 1 && path->data[len - 1] == '/') len--;
+#endif
+  char name[sizeof ((struct sockaddr_un *)0)->sun_path + 1];
+  memcpy(name, path->data, len);
+  name[len] = '\0';
+  struct stat st;
+#if defined(__APPLE__)
+  return stat(name, &st) == 0 ? EADDRINUSE : errno;
+#else
+  return lstat(name, &st) == 0 ? EADDRINUSE : errno;
+#endif
+}
+
 static int scr_net_unix_listen_mode(const ScrStr *path, int backlog, mode_t mode, int *err_out,
                                     bool *chmod_failed) {
   *chmod_failed = false;
@@ -6006,9 +6036,10 @@ static int scr_net_unix_listen_mode(const ScrStr *path, int backlog, mode_t mode
   size_t cut = path->len;
   while (cut > 0 && path->data[cut - 1] != '/') cut--;
   if (cut == path->len) {
-    /* A trailing slash names no file, as bind() finds (ENOENT); the caller
-     * reports it the way it reports any bind failure. */
-    *err_out = ENOENT;
+    /* A trailing slash names no file, and nothing below binds this name at
+     * the destination, so the probe answers what that bind() would: an entry
+     * there is EADDRINUSE and a missing name keeps its lookup error. */
+    *err_out = scr_net_unix_trailing_slash_errno(path);
     return -1;
   }
   size_t dir_len = cut > 0 ? cut : 2; /* "./" when the name has no directory */
@@ -6349,12 +6380,13 @@ static int scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path /*borrowed*/, 
       if (fd < 0 && chmod_failed) return err; /* thrown as 'uv_pipe_chmod' */
     } else {
       /* No option asks for a mode, so nothing reads the name after bind() and
-       * the socket binds at the destination itself. bind() creates the socket
-       * file, which splits these failures in two: a failed bind removed
-       * nothing and leaves nothing behind, while a failed listen() closes the
-       * descriptor and removes the file the bind created (libuv's pipe close
-       * does the same). Each arm reads the failing call's errno before close
-       * and unlink can overwrite it. */
+       * the socket binds at the destination itself, which makes every
+       * failure — a name ending in '/' included — the bind's own answer.
+       * bind() creates the socket file, which splits these failures in two: a
+       * failed bind removed nothing and leaves nothing behind, while a failed
+       * listen() closes the descriptor and removes the file the bind created
+       * (libuv's pipe close does the same). Each arm reads the failing call's
+       * errno before close and unlink can overwrite it. */
       fd = socket(AF_UNIX, SOCK_STREAM, 0);
       if (fd < 0) {
         fputs("scriptc: socket() failed\n", stderr);

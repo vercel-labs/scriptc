@@ -688,9 +688,10 @@ int main(void) {
   }
 
   /* A destination with no directory part stages in "./", beside the name in
-   * the working directory, and one with a trailing slash names no file for
-   * bind() either (ENOENT, which libuv reports as EACCES): neither leaves
-   * anything behind. */
+   * the working directory. A trailing slash names no socket at all: Node's
+   * bind stats the name first, so an existing entry there is EADDRINUSE and a
+   * missing one keeps the bind's ENOENT, which the report gives as EACCES.
+   * Neither leaves anything behind. */
   {
     char cwd[4096];
     assert(getcwd(cwd, sizeof cwd) != NULL);
@@ -709,19 +710,91 @@ int main(void) {
     scr_net_test_assert_no_staging(".");
     assert(chdir(cwd) == 0);
 
-    char slash[sizeof dir + 4];
-    assert(snprintf(slash, sizeof slash, "%s/", dir) > 0);
-    s = scr_net_create_server(NULL, NULL);
-    scr_net_test_listen(s, slash, true, false);
-    assert(!scr_exc_pending());
-    assert(!s->listening);
-    assert(s->fd == -1);
-    assert(s->pending_err != NULL);
-    assert(s->pending_err->len > strlen("listen EACCES") &&
-           memcmp(s->pending_err->data, "listen EACCES", strlen("listen EACCES")) == 0);
-    scr_net_server_release(s);
-    scr_net_test_assert_no_staging(dir);
-    printf("a name with no directory stages beside it, and a trailing slash names no file\n");
+    /* A trailing slash names no socket. bind() answers with what the name
+     * holds: on Linux an entry of any kind is EADDRINUSE, while Darwin follows
+     * the slash, so a regular file there is ENOTDIR and a dangling symlink is
+     * its target's ENOENT. A missing name is its ENOENT (reported as EACCES),
+     * and a non-directory parent is ENOTDIR. Nothing
+     * below binds the destination in the staged mode, so its probe has to
+     * answer the same, in either listen mode. A destination that fills
+     * sun_path exactly ends in the slash, since its name plus one more byte
+     * would not be an address; it keeps its entry's answer rather than
+     * ENAMETOOLONG. */
+    {
+      size_t sun = sizeof ((struct sockaddr_un *)0)->sun_path;
+      char slash[sizeof dir + 4];
+      char file_slash[sizeof dir + 24];
+      char dangling_slash[sizeof dir + 24];
+      char child_slash[sizeof dir + 32];
+      char missing_slash[sizeof dir + 24];
+      char full_dir[sizeof dir + 112];
+      char full_name[sizeof dir + 112];
+      char full_missing[sizeof dir + 112];
+      char fill[sizeof ((struct sockaddr_un *)0)->sun_path];
+
+      assert(strlen(dir) + 3 <= sun);
+      assert(snprintf(slash, sizeof slash, "%s/", dir) > 0);
+      assert(snprintf(file_slash, sizeof file_slash, "%s/occupied/", dir) > 0);
+      assert(snprintf(dangling_slash, sizeof dangling_slash, "%s/dangling/", dir) > 0);
+      assert(snprintf(child_slash, sizeof child_slash, "%s/occupied/child/", dir) > 0);
+      assert(snprintf(missing_slash, sizeof missing_slash, "%s/nope/", dir) > 0);
+
+      char occupied[sizeof dir + 16];
+      char dangling[sizeof dir + 16];
+      assert(snprintf(occupied, sizeof occupied, "%s/occupied", dir) > 0);
+      assert(snprintf(dangling, sizeof dangling, "%s/dangling", dir) > 0);
+      int occupied_fd = open(occupied, O_CREAT | O_WRONLY, 0644);
+      assert(occupied_fd >= 0);
+      assert(close(occupied_fd) == 0);
+      assert(symlink("/nonexistent/scriptc-target", dangling) == 0);
+
+      memset(fill, 'L', sun - strlen(dir) - 2);
+      fill[sun - strlen(dir) - 2] = '\0';
+      assert(snprintf(full_name, sizeof full_name, "%s/%s", dir, fill) == (int)(sun - 1));
+      assert(mkdir(full_name, 0700) == 0);
+      assert(snprintf(full_dir, sizeof full_dir, "%s/", full_name) == (int)sun);
+      memset(fill, 'M', sun - strlen(dir) - 2);
+      fill[sun - strlen(dir) - 2] = '\0';
+      assert(snprintf(full_missing, sizeof full_missing, "%s/%s/", dir, fill) == (int)sun);
+
+      const struct {
+        const char *path;
+        const char *err;
+      } cases[] = {
+          {slash, "listen EADDRINUSE"},
+#if defined(__APPLE__)
+          {file_slash, "listen ENOTDIR"},
+          {dangling_slash, "listen EACCES"},
+#else
+          {file_slash, "listen EADDRINUSE"},
+          {dangling_slash, "listen EADDRINUSE"},
+#endif
+          {child_slash, "listen ENOTDIR"},
+          {missing_slash, "listen EACCES"},
+          {full_dir, "listen EADDRINUSE"},
+          {full_missing, "listen EACCES"},
+      };
+      for (int mode = 0; mode < 2; mode++) {
+        for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+          ScrNetServer *taken = scr_net_create_server(NULL, NULL);
+          scr_net_test_mode_calls = 0;
+          scr_net_test_listen(taken, cases[i].path, mode == 1, false);
+          assert(!scr_exc_pending());
+          assert(!taken->listening);
+          assert(taken->fd == -1);
+          assert(scr_net_test_mode_calls == 0); /* the name is refused before staging */
+          assert(taken->pending_err != NULL);
+          assert(taken->pending_err->len > strlen(cases[i].err) &&
+                 memcmp(taken->pending_err->data, cases[i].err, strlen(cases[i].err)) == 0);
+          scr_net_server_release(taken);
+          scr_net_test_assert_no_staging(dir);
+        }
+      }
+      assert(unlink(occupied) == 0);
+      assert(unlink(dangling) == 0);
+      assert(rmdir(full_name) == 0);
+    }
+    printf("a name with no directory stages beside it, and a trailing slash names a directory\n");
   }
 
   assert(unlink(path) == 0);

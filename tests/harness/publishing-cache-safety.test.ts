@@ -454,6 +454,29 @@ jobs:
   }
 });
 
+test("a remote workflow behind a cache-free local wrapper fails", () => {
+  const root = fixture({
+    ".github/workflows/release.yml": `name: release
+on: workflow_dispatch
+jobs:
+  build:
+    uses: ./.github/workflows/wrapper.yml
+`,
+    ".github/workflows/wrapper.yml": `name: wrapper
+on:
+  workflow_call:
+jobs:
+  build:
+    uses: some-owner/some-repo/.github/workflows/x.yml@main
+`,
+  });
+  try {
+    expect(checkPublishingCaches(root, ["release.yml"])).not.toEqual([]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("a real inputs.cache if: passes", () => {
   const root = fixture({
     ".github/workflows/release.yml": WORKFLOW,

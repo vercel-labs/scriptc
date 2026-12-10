@@ -407,10 +407,11 @@ export function checkPublishingCaches(base = root, workflows = PUBLISHING_WORKFL
           reportParse(target, error);
           continue;
         }
-        if (documentHasCache(target)) {
+        {
           const targetSpecs = inputSpecs(targetDocument, false);
           const passed = passedInputs(job.with, context, targetSpecs);
           if (
+            documentHasCache(target) &&
             Object.hasOwn(targetSpecs, "cache") &&
             passed.cache !== false &&
             passed.cache !== "false"
@@ -418,6 +419,9 @@ export function checkPublishingCaches(base = root, workflows = PUBLISHING_WORKFL
             failures.push(
               `${label} job ${name} reaches a cache through ${job.uses} without cache: false`,
             );
+          // Traverse every local reusable workflow, cache-free or not, so its
+          // own remote workflows, third-party cache inputs and caches are
+          // checked.
           visit(target, job.uses.replace(/^\.\//, ""), passed, false, eventName);
         }
       }

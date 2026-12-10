@@ -448,11 +448,7 @@ export function refuseDefinedEnvWrite(lowerer: Lowerer, key: IrExpr, node: ts.No
 
 /** The same refusal for a computed key read from source: its value decides
  * the variable however its static type maps (`any` and `unknown` included). */
-export function refuseDefinedEnvKey(
-  lowerer: Lowerer,
-  key: ts.Expression,
-  node: ts.Node,
-): void {
+export function refuseDefinedEnvKey(lowerer: Lowerer, key: ts.Expression, node: ts.Node): void {
   refuseDefinedEnvName(lowerer, constantStringKey(lowerer, key), node);
 }
 

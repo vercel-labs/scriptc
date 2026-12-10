@@ -43,6 +43,93 @@ test("an allow comment names the codes on its line", () => {
   expect([...allowedCodesAt(text, at(4))]).toEqual([]);
 });
 
+test("a block comment does not hide or supply a trailing allow comment", () => {
+  // An apostrophe inside a block comment must not swallow the real comment.
+  expect([...allowedCodesAt("const x = a; /* don't narrow */ // scriptc-allow SC6101", 0)]).toEqual(
+    ["SC6101"],
+  );
+  // An allow comment inside a block comment exempts nothing.
+  expect([...allowedCodesAt("/* see // scriptc-allow SC6101 */ const x = a;", 0)]).toEqual([]);
+  // A block comment that stays open hides the rest of the line.
+  expect([...allowedCodesAt("const x = a; /* // scriptc-allow SC6101", 0)]).toEqual([]);
+  // A string that opens a block comment is still just a string.
+  expect([...allowedCodesAt('const s = "/*"; const y = a; // scriptc-allow SC6001', 0)]).toEqual([
+    "SC6001",
+  ]);
+});
+
+test("a regex literal does not hide a trailing allow comment", () => {
+  // The `/*` in the character class is part of the pattern, not a comment.
+  expect([
+    ...allowedCodesAt("const rx = /[/*]/; annotate(wide); // scriptc-allow SC6001", 0),
+  ]).toEqual(["SC6001"]);
+  // A line that starts with a regular expression is still code.
+  expect([...allowedCodesAt("/[/*]/.test(text); // scriptc-allow SC6101", 0)]).toEqual(["SC6101"]);
+  // A division is not a regular expression, so the comment after it counts.
+  expect([...allowedCodesAt("const share = total / count; // scriptc-allow SC6001", 0)]).toEqual([
+    "SC6001",
+  ]);
+  // A directive spelled inside a regular expression grants nothing.
+  expect([...allowedCodesAt("const rx = /\\/\\/ scriptc-allow SC6001/; const y = a;", 0)]).toEqual(
+    [],
+  );
+});
+
+test("a block comment that started on an earlier line ends where it closes", () => {
+  const text = [
+    "const x = a; /* open",
+    "still inside // scriptc-allow SC6101 */ // scriptc-allow SC6001",
+  ].join("\n");
+  expect([...allowedCodesAt(text, 0)]).toEqual([]);
+  expect([...allowedCodesAt(text, text.indexOf("still inside"))]).toEqual(["SC6001"]);
+});
+
+test("a regex literal after a closing parenthesis does not hide the allow comment", () => {
+  // After the `)` of an `if`, a slash opens a regular expression.
+  const text = 'if (wide.a > 0) /[/*]/.test("x"); annotate(wide); // scriptc-allow SC6001';
+  expect([...allowedCodesAt(text, 0)]).toEqual(["SC6001"]);
+});
+
+test("a division continued from the previous line is not a regex literal", () => {
+  const text = ["const n = 12", "  / 2; annotate(wide); /* note */ // scriptc-allow SC6001"].join(
+    "\n",
+  );
+  expect([...allowedCodesAt(text, text.indexOf("annotate"))]).toEqual(["SC6001"]);
+  expect([...allowedCodesAt(text, 0)]).toEqual([]);
+});
+
+test.each([
+  ["LF", "\n"],
+  ["CRLF", "\r\n"],
+])("an allow comment after a %s line continuation waives only its own line", (_name, eol) => {
+  for (const [open, close] of [
+    ['"', '"'],
+    ["`", "`"],
+    ["`${1}", "`"],
+  ] as const) {
+    const text = `annotate(wide); const s = ${open}x\\${eol}y${close}; // scriptc-allow SC6001${eol}`;
+    expect([...allowedCodesAt(text, 0)]).toEqual([]);
+    expect([...allowedCodesAt(text, text.indexOf("y"))]).toEqual(["SC6001"]);
+    const errors = strictErrors([diag("SC6001", 0)], new Map([["main.ts", text]]));
+    expect(errors.map((d) => d.code)).toEqual(["SC6001"]);
+  }
+});
+
+test("a template that spans lines leaves each directive on its own line", () => {
+  const text = ["annotate(wide); const s = `x", "// scriptc-allow SC6001", "`; const y = 1;"].join(
+    "\n",
+  );
+  expect([...allowedCodesAt(text, 0)]).toEqual([]);
+  expect([...allowedCodesAt(text, text.indexOf("//"))]).toEqual([]);
+});
+
+test("JSX text that spells a comment is not one", () => {
+  const text = "const el = <p>don't // scriptc-allow SC6001</p>; const y = a;";
+  expect([...allowedCodesAt(text, 0, "view.tsx")]).toEqual([]);
+  const real = "const el = <p>don't</p>; annotate(wide); // scriptc-allow SC6001";
+  expect([...allowedCodesAt(real, 0, "view.tsx")]).toEqual(["SC6001"]);
+});
+
 test("strictErrors promotes codes and honors the allow comment", () => {
   const source = "const w: W = x; // scriptc-allow SC6001\nconst n: N = w;";
   const sourceTexts = new Map([["main.ts", source]]);
@@ -147,4 +234,16 @@ test("a package-only aggregate is not exempted by a fallback line", () => {
   const errors = strictErrors([aggregate], new Map([["one.ts", "// scriptc-allow SC6107\n"]]));
   expect(errors).toHaveLength(1);
   expect(errors[0]?.code).toBe("SC6107");
+});
+
+test("deeply nested expressions do not overflow the stack when scanning allow comments", () => {
+  const sum = Array.from({ length: 8_000 }, () => "1").join(" + ");
+  const text = `const total = ${sum};\nconst other = x; // scriptc-allow SC6001`;
+  const otherAt = text.indexOf("const other");
+  expect([...allowedCodesAt(text, otherAt)]).toEqual(["SC6001"]);
+  const errors = strictErrors(
+    [diag("SC6001", 0), diag("SC6001", otherAt)],
+    new Map([["main.ts", text]]),
+  );
+  expect(errors.map((d) => d.loc.start)).toEqual([0]);
 });

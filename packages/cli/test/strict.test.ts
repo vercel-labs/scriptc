@@ -91,6 +91,48 @@ test("coverage --strict fails on conversion copies, and the project setting turn
     expect(strict.stdout).toContain("blockers:");
     expect(strict.stdout).toContain("SC6001");
 
+    // A regular expression earlier on the line does not hide the allow comment.
+    const withRegex = join(dir, "regex.ts");
+    await writeFile(
+      withRegex,
+      COPY.replace(
+        "annotate(wide);",
+        "const rx = /[/*]/; annotate(wide); // scriptc-allow SC6001",
+      ).replace("console.log(wide.a);", "console.log(wide.a, rx.source);"),
+    );
+    const allowed = await cli(["coverage", withRegex, "--strict"], join(dir, "regex-cache"));
+    expect(allowed.code).toBe(0);
+    expect(allowed.stdout).not.toContain("blockers:");
+
+    // After the `)` of an `if`, a slash opens a regular expression.
+    const afterIf = join(dir, "after-if.ts");
+    await writeFile(
+      afterIf,
+      COPY.replace(
+        "annotate(wide);",
+        'if (wide.a > 0) /[/*]/.test("x"); annotate(wide); // scriptc-allow SC6001',
+      ),
+    );
+    const afterIfRun = await cli(["coverage", afterIf, "--strict"], join(dir, "after-if-cache"));
+    expect(afterIfRun.code).toBe(0);
+    expect(afterIfRun.stdout).not.toContain("blockers:");
+
+    // An allow comment on a string's second line does not waive the first.
+    const continued = join(dir, "continued.ts");
+    await writeFile(
+      continued,
+      COPY.replace(
+        "annotate(wide);",
+        'annotate(wide); const s = "x\\\ny"; // scriptc-allow SC6001',
+      ).replace("console.log(wide.a);", "console.log(wide.a, s);"),
+    );
+    const continuedRun = await cli(
+      ["coverage", continued, "--strict"],
+      join(dir, "continued-cache"),
+    );
+    expect(continuedRun.code).toBe(1);
+    expect(continuedRun.stdout).toContain("SC6001");
+
     const project = join(dir, "project");
     await mkdir(project, { recursive: true });
     await writeFile(join(project, "main.ts"), COPY);

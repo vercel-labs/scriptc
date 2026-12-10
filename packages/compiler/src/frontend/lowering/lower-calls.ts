@@ -5863,8 +5863,6 @@ function lowerOptionalMemberCall(
   };
 }
 
-const receiverReadMembers = new WeakMap<Lowerer, ReadonlySet<string>>();
-
 /** The member names whose stored function values can read their call
  * receiver, found in one pass over the program: an object-literal method, a
  * non-arrow function spelling `this`, a function reference, and the same
@@ -5875,8 +5873,8 @@ const receiverReadMembers = new WeakMap<Lowerer, ReadonlySet<string>>();
  * dispatch. One pass, cached per lowering pass: the answer is a function of
  * the whole program, not of one union or call site. */
 function membersWithReceiverReadingValues(lowerer: Lowerer): ReadonlySet<string> {
-  const cached = receiverReadMembers.get(lowerer);
-  if (cached !== undefined) return cached;
+  const cached = lowerer.memberReceiverReads;
+  if (cached !== null) return cached;
   const members = new Set<string>();
   const nameOf = (node: ts.Node | undefined): string | null => {
     if (node === undefined) return null;
@@ -5944,7 +5942,7 @@ function membersWithReceiverReadingValues(lowerer: Lowerer): ReadonlySet<string>
       return undefined;
     });
   }
-  receiverReadMembers.set(lowerer, members);
+  lowerer.memberReceiverReads = members;
   return members;
 }
 

@@ -27,7 +27,7 @@ runs:
       if: inputs.helper == 'true'
       with:
         path: packages/llvm-${{ inputs.target }}/bin
-        key: helper-v1-${{ inputs.target }}-${{ steps.host.outputs.image }}-${{ steps.host.outputs.zig }}-${{ hashFiles('.node-version', '.github/actions/native-packages/action.yml', '.github/actions/llvm-linux/action.yml', 'native/llvm-codegen/**', 'packages/llvm-*/package.json', 'packages/llvm-*/scripts/**', 'packages/runtime/vendor/quickjs-ng/**', 'packages/runtime/src/scr_ieee754.*') }}
+        key: helper-v2-${{ inputs.target }}-${{ steps.host.outputs.image }}-${{ steps.host.outputs.zig }}-${{ hashFiles('.node-version', '.github/actions/native-packages/action.yml', '.github/actions/llvm-linux/action.yml', '.github/actions/macos-lld/action.yml', 'scripts/build-static-lld.mjs', 'native/llvm-codegen/**', 'packages/llvm-*/package.json', 'packages/llvm-*/scripts/**', 'packages/runtime/vendor/quickjs-ng/**', 'packages/runtime/src/scr_ieee754.*') }}
     # The pack's key names every file its build reads: the runtime sources,
     # the pack build's scripts, matrices, forced include and committed
     # profiles, and the LLVM helper's sources, because the helper compiles the
@@ -58,12 +58,27 @@ runs:
       if: runner.os == 'macOS' && inputs.helper == 'true' && steps.helper.outputs.cache-hit != 'true'
       shell: bash
       run: brew install llvm@22
+    # The macOS helper links lld in process; Homebrew's lld keg is shared, so
+    # the static LLVM and lld come from the pinned source build.
+    - uses: ./.github/actions/macos-lld
+      if: runner.os == 'macOS' && inputs.helper == 'true' && steps.helper.outputs.cache-hit != 'true'
     - name: Build LLVM helper
       if: inputs.helper == 'true' && steps.helper.outputs.cache-hit != 'true'
       shell: bash
       env:
         SCRIPTC_PACKAGE_TARGET: ${{ inputs.target }}
       run: pnpm --filter "@scriptc/llvm-$SCRIPTC_PACKAGE_TARGET" build:native
+    - name: Verify the macOS helper keeps no Homebrew runtime dependency
+      if: runner.os == 'macOS' && inputs.helper == 'true' && steps.helper.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        SCRIPTC_PACKAGE_TARGET: ${{ inputs.target }}
+      run: |
+        helper="packages/llvm-$SCRIPTC_PACKAGE_TARGET/bin/scriptc-llvm-codegen"
+        otool -L "$helper"
+        if otool -L "$helper" | grep -E '/(opt/homebrew|usr/local/opt)/'; then
+          echo "::error::$helper depends on a Homebrew library"; exit 1
+        fi
     - name: Build runtime pack
       if: inputs.runtime == 'true' && steps.runtime.outputs.cache-hit != 'true'
       shell: bash

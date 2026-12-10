@@ -6,7 +6,7 @@
  * pack, where the compiler finds them in runtime-pack.json's `sysroot`. */
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { promisify } from "node:util";
 
@@ -102,36 +102,24 @@ async function probe({ zig, driver, targetArgs, source, output, extra = [], cach
   return lines.flatMap(linkInputs).map((path) => resolve(cwd, path));
 }
 
-/** Strips debug information from one object or shared object. Packs build on
- * a runner of their own architecture, whose strip understands the objects
- * Zig emits for the pack's target. */
-async function stripDebug(source, destination) {
-  await run("strip", ["--strip-debug", source, "-o", destination]).catch((error) => {
-    const text = `${error.stdout ?? ""}${error.stderr ?? ""}`;
-    throw new Error(`could not strip ${basename(source)}:\n${text.slice(-2000)}`);
-  });
+/** The pinned LLVM strip: it understands every object format and target the
+ * packs ship, so a pack cross-built on another architecture still strips.
+ * SCRIPTC_LLVM_STRIP names it when it is not on PATH. */
+function stripProgram() {
+  return process.env["SCRIPTC_LLVM_STRIP"] ?? "llvm-strip";
 }
 
-/** Strips an archive's members. Its members can live in separate Zig cache
- * directories, which a host strip cannot rewrite in place, so each is
- * extracted, stripped, and written back in the archive's own member order. */
-async function stripArchive(zig, source, destination, scratch) {
-  const names = (await run(zig, ["ar", "t", source])).stdout
-    .split(/\r?\n/)
-    .filter((name) => name !== "")
-    .map((name) => basename(name));
-  const dir = await mkdtemp(join(scratch, "archive-"));
-  try {
-    await run(zig, ["ar", "x", source], { cwd: dir });
-    for (const name of names) {
-      const stripped = `${name}.stripped`;
-      await stripDebug(join(dir, name), join(dir, stripped));
-      await rename(join(dir, stripped), join(dir, name));
-    }
-    await run(zig, ["ar", "rcs", destination, ...names], { cwd: dir });
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
+/** Strips debug information from one object, shared object or archive.
+ * llvm-strip keeps an archive's members and their order, duplicate names
+ * included, where extracting by name would lose one of musl's two clone.o
+ * members. */
+async function stripDebug(source, destination) {
+  await run(stripProgram(), ["--strip-debug", source, "-o", destination]).catch((error) => {
+    const text = `${error.stdout ?? ""}${error.stderr ?? ""}`;
+    throw new Error(
+      `could not strip ${basename(source)} with ${stripProgram()}:\n${text.slice(-2000)}`,
+    );
+  });
 }
 
 async function sha256(path) {
@@ -211,8 +199,7 @@ export async function buildLinuxSysroot({ zig, target, buildRoot, outputRoot }) 
     if (source === undefined)
       throw new Error(`Zig's link for ${target.name} does not name ${input}`);
     const destination = join(sysrootRoot, name);
-    if (name.endsWith(".a")) await stripArchive(zig, source, destination, probeRoot);
-    else await stripDebug(source, destination);
+    await stripDebug(source, destination);
     files.push({
       id: name,
       path: `artifacts/sysroot/${name}`,

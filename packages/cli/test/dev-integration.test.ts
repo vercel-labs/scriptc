@@ -173,6 +173,25 @@ describe("scriptc dev", () => {
     expect(second.stdout).toBe("cached\n");
   });
 
+  test("refuses a bare specifier that only names a local file, like build", async () => {
+    for (const tsconfig of [
+      null,
+      JSON.stringify({ compilerOptions: { strict: true, baseUrl: "." } }),
+    ]) {
+      const files: Record<string, string> = {
+        "package.json": JSON.stringify({ type: "module" }),
+        "foo.ts": 'export const x: string = "local";\n',
+        "app.ts": 'import { x } from "foo";\nconsole.log(x);\n',
+      };
+      if (tsconfig !== null) files["tsconfig.json"] = tsconfig;
+      const directory = project(files);
+      const result = await run(directory, [...BASE_ARGS, "app.ts"]);
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain("SC1010");
+      expect(result.stderr).toContain("the 'foo' package (nothing installed resolves it)");
+    }
+  });
+
   test("applies tsconfig paths, the scriptc condition, and the bundled shims", async () => {
     const directory = project({
       "package.json": JSON.stringify({ type: "module" }),

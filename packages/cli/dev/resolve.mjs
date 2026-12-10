@@ -260,12 +260,9 @@ export function createResolver({ projectRoot, shimsRoots = [], refusals = new Ma
       }
       return null;
     }
-    if (!bare.startsWith(".") && !isAbsolute(bare)) {
-      const absolute = resolvePath(project.baseDirectory, bare);
-      for (const candidate of extensionCandidates(absolute))
-        if (isFile(candidate)) return pathToFileURL(candidate).href + suffix;
-      return null;
-    }
+    // A bare specifier is a package import or a tsconfig paths match, never a
+    // file relative to baseUrl: scriptc build maps only `paths`.
+    if (!bare.startsWith(".") && !isAbsolute(bare)) return null;
     const base = isAbsolute(bare)
       ? bare
       : resolvePath(
@@ -323,20 +320,16 @@ export function createResolver({ projectRoot, shimsRoots = [], refusals = new Ma
           );
         }
       }
+      if (found === null && mapped === null) {
+        const error = new Error(`the '${bare}' package (nothing installed resolves it)`);
+        error.code = "SC1010";
+        throw error;
+      }
     } else if (!specifier.startsWith("#")) {
       const resolved = resolveFromPath(specifier, context.parentURL);
       if (resolved !== null) return { url: resolved, shortCircuit: true };
     }
-    let result;
-    try {
-      result = nextResolve(specifier, context);
-    } catch (error) {
-      // TypeScript's baseUrl lets a bare specifier name a project file even
-      // when no package of that name is installed.
-      const resolved = resolveFromPath(specifier, context.parentURL);
-      if (resolved !== null) return { url: resolved, shortCircuit: true };
-      throw error;
-    }
+    const result = nextResolve(specifier, context);
     if (typeof result?.url === "string" && result.url.split(/[?#]/, 1)[0].endsWith(".node"))
       throw Object.assign(
         new Error(

@@ -145,7 +145,11 @@ export function dynamicClassSites(
     });
   };
   for (const fn of functions) {
-    if (fn.name.startsWith(DISPATCH_HELPER_PREFIX) || fn.name.startsWith(METHOD_RECEIVER_PREFIX))
+    if (
+      fn.name.startsWith(DISPATCH_HELPER_PREFIX) ||
+      fn.name.startsWith(METHOD_RECEIVER_PREFIX) ||
+      fn.name.startsWith("%dict.")
+    )
       continue;
     everyStmtList(fn.body, {
       stmt: () => true,

@@ -1381,6 +1381,11 @@ export interface LowerOptions {
   /** Where reachable emit stores its units' records and finds an earlier
    * build's (unit-reuse.ts). */
   unitStore?: UnitStore | null;
+  /** `--strict`: a known-name write through a `[key: string]: any`
+   * dictionary stays on the dynamic tier (SC6107); only an `unknown`-valued
+   * dictionary with a concretely typed right-hand side takes the static
+   * write tiers. */
+  strict?: boolean;
   /** The project's tsconfig sets `checkJs` (see isCheckedJsSourceFile). */
   projectCheckJs?: boolean;
   /** LoadResult.dependencyJs: a JavaScript file the project's own tsc does
@@ -1766,6 +1771,13 @@ class StreamFlagsAbort {}
  * after its request which the general stream pass did not meet. */
 const CHECK_STREAM_MODE = process.env["SCRIPTC_CHECK_STREAM_MODE"] === "1";
 
+/** `--strict` while a lowerToIr call runs: the static dictionary-write
+ * tiers leave an `any`-valued dictionary on the dynamic tier under it. */
+let loweringStrict = false;
+export function setLoweringStrict(value: boolean): void {
+  loweringStrict = value;
+}
+
 /** The class values a pass after `pass` holds as it did
  * (LowererMode.dynamicClassValues). */
 function dynamicClassValuesOf(pass: Lowerer): { dynamicClassValues?: ReadonlySet<ts.Node> } {
@@ -1779,6 +1791,7 @@ export function lowerToIr(
   options: LowerOptions = {},
 ): LowerResult {
   setActiveNodeIslands(options.nodeIslands ?? null);
+  setLoweringStrict(options.strict === true);
   resetTypeWalkBudget();
   try {
     const result = lowerToIrWithIslands(program, entry, moduleOrder, options);
@@ -1792,6 +1805,7 @@ export function lowerToIr(
     return typeWalkBudgetFailure(e, entry);
   } finally {
     setActiveNodeIslands(null);
+    setLoweringStrict(false);
   }
 }
 
@@ -8627,6 +8641,11 @@ export class Lowerer {
 
   get declBoundary(): boolean {
     return this.facts.declBoundary;
+  }
+
+  /** The build runs `--strict` (LowerOptions.strict). */
+  get strict(): boolean {
+    return loweringStrict;
   }
   /** Tracked classes' bag initializers over a typed `this`
    * (class-dynamic-dispatch.ts recordBagInitializers). */

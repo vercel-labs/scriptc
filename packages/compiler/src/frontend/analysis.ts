@@ -236,6 +236,7 @@ export function analyzeWithFrontend(
       const islandsActive = islands !== null && islands.packages.size > 0;
       return lowerFrontend(islands).lower({
         coverage: true,
+        ...(opts.strict === true ? { strict: true } : {}),
         ...(opts.coverage === "reached" ? { coverageRemainder: false } : {}),
         targetPlatform: buildPlatform,
         ...(islandsActive ? { nodeIslands: islands } : {}),

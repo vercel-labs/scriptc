@@ -1,0 +1,102 @@
+/* Tier 1C keeps a known-name write to a dictionary-typed value out of the
+ * caller's dynamic tier by calling a shared `%dict.set:<name>` boundary
+ * helper. Under --strict an `any`-valued index signature stays dynamic
+ * (SC6107); an `unknown`-valued one with a concretely typed right-hand side
+ * takes the static tier. */
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, test } from "vitest";
+import { compile, deserializeModule } from "../src/index.js";
+import type { IrModule } from "../src/ir/ir.js";
+
+async function compileToIr(source: string, strict = false): Promise<IrModule> {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-dict-writes-"));
+  try {
+    const entry = join(dir, "main.ts");
+    const outPath = join(dir, "main.ir.json");
+    await writeFile(entry, source);
+    const result = await compile(entry, {
+      outDir: dir,
+      outPath,
+      outputKind: "ir",
+      ...(strict ? { strict: true } : {}),
+    });
+    if (!result.ok)
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    return deserializeModule(await readFile(outPath, "utf8"));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+function helperNames(mod: IrModule): string[] {
+  return (mod.functions ?? []).map((fn) => fn.name).filter((name) => name.startsWith("%dict."));
+}
+
+function tierOf(mod: IrModule, name: string): string | undefined {
+  return (mod.functions ?? []).find((fn) => fn.name.endsWith(name))?.tier;
+}
+
+const DICT_ANY = `
+interface Dict { [key: string]: any }
+function write(d: Dict): void {
+  d.foo = "red";
+  d["bar"] = 1;
+}
+const d: Dict = {};
+write(d);
+console.log(d.foo, d.bar);
+`;
+
+test("a known-name write through an any-valued dictionary takes the static tier", async () => {
+  const mod = await compileToIr(DICT_ANY);
+  expect(helperNames(mod)).toEqual(["%dict.set:bar", "%dict.set:foo"]);
+  expect(tierOf(mod, "write")).not.toBe("dynamic");
+});
+
+test("under --strict an any-valued dictionary write stays dynamic", async () => {
+  const mod = await compileToIr(DICT_ANY, true);
+  expect(helperNames(mod)).toEqual([]);
+  expect(tierOf(mod, "write")).toBe("dynamic");
+});
+
+test("under --strict an unknown-valued dictionary with a typed value is static", async () => {
+  const mod = await compileToIr(
+    `
+interface Dict { [key: string]: unknown }
+function write(d: Dict): void {
+  d.foo = "red";
+}
+const d: Dict = {};
+write(d);
+`,
+    true,
+  );
+  expect(helperNames(mod)).toEqual(["%dict.set:foo"]);
+  expect(tierOf(mod, "write")).not.toBe("dynamic");
+});
+
+test("an untyped right-hand side keeps the dynamic store", async () => {
+  const mod = await compileToIr(`
+interface Dict { [key: string]: unknown }
+function write(d: Dict, untyped: any): void {
+  d.foo = untyped;
+}
+const d: Dict = {};
+write(d, 1);
+`);
+  expect(helperNames(mod)).toEqual([]);
+  expect(tierOf(mod, "write")).toBe("dynamic");
+});
+
+test("a bare any receiver keeps the dynamic store", async () => {
+  const mod = await compileToIr(`
+function write(d: any): void {
+  d.foo = "red";
+}
+write({});
+`);
+  expect(helperNames(mod)).toEqual([]);
+  expect(tierOf(mod, "write")).toBe("dynamic");
+});

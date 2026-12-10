@@ -13,6 +13,7 @@ import {
   arrayRootOf,
 } from "./builtins/array-classes.js";
 import { keyedHelperName } from "./stable-names.js";
+import { knownDictionaryWrite, lowerKnownDictionaryWriteValue } from "./dict-writes.js";
 import {
   isNewTarget,
   lowerNewTarget,
@@ -3453,8 +3454,26 @@ export function dynMemberReference(
   target: ts.ElementAccessExpression | ts.PropertyAccessExpression,
   recv: IrExpr,
   loc: SrcLoc,
+  /** A constant name whose write takes the static dictionary tier. */
+  dictName: string | null = null,
 ): { stmts: IrStmt[]; store: (stored: IrExpr) => IrStmt } {
   const receiver = lowerer.declareHiddenLocal("%setReceiver", DYN);
+  if (dictName !== null)
+    return {
+      stmts: [{ kind: "varDecl", localId: receiver.id, init: recv, loc }],
+      store: (stored) => ({
+        kind: "exprStmt",
+        expr: lowerKnownDictionaryWriteValue(
+          lowerer,
+          target.expression,
+          varRef(receiver.id, DYN, loc),
+          dictName,
+          stored,
+          loc,
+        ),
+        loc,
+      }),
+    };
   const boxedKey = ts.isElementAccessExpression(target)
     ? lowerer.lowerExprExpecting(target.argumentExpression, DYN)
     : lowerer.coerceToExpected({ kind: "strLit", value: target.name.text, type: STRING, loc }, DYN);
@@ -3502,7 +3521,16 @@ export function lowerDynMemberAssignment(
 ): IrExpr {
   const loc = locOf(expr);
   const target = expr.left as ts.ElementAccessExpression | ts.PropertyAccessExpression;
-  const reference = dynMemberReference(lowerer, target, recv, loc);
+  const constantName = ts.isPropertyAccessExpression(target)
+    ? target.name.text
+    : ts.isElementAccessExpression(target) && ts.isStringLiteralLike(target.argumentExpression)
+      ? target.argumentExpression.text
+      : null;
+  const dictName =
+    constantName !== null && knownDictionaryWrite(lowerer, target.expression, expr.right)
+      ? constantName
+      : null;
+  const reference = dynMemberReference(lowerer, target, recv, loc, dictName);
   // In UNCHECKED JavaScript the stored value is whatever the program
   // computed, and a checked-dynamic member slot holds it unconverted: build
   // it AT that destination. Lowering it without one takes the checker's

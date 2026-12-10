@@ -379,7 +379,7 @@ function constructAt(
 }
 
 /** Generated functions (see scanDynamicTier), after any module prefix. */
-const GENERATED = /^%*(?:m\d+\.)?%*(?:dyn|caught|init)\./;
+const GENERATED = /^%*(?:m\d+\.)?%*(?:dyn|caught|init|dict)\./;
 
 /** A module's top level (`%init.*`). Strict mode names it when it operates
  * on dynamic values; the hot ranking never does. */

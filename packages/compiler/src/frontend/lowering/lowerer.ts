@@ -4300,6 +4300,9 @@ export class Lowerer {
   /** Whether some source replaces a process output stream's write method
    * (programPatchesStdio in builtins/process.ts). */
   patchesStdio: boolean | null = null;
+  /** Whether some source writes process.hrtime or its bigint member
+   * (programPatchesHrtime in builtins/process.ts). */
+  patchesHrtime: boolean | null = null;
   /** The writes to members of built-in objects that lowering met, by the
    * node each is reported at: the end of lowering refuses the ones whose
    * member the program also uses natively (builtin-member-readers.ts). */
@@ -7474,6 +7477,7 @@ export class Lowerer {
     "streamHookShadowsNeeded",
     "readsExitCode",
     "patchesStdio",
+    "patchesHrtime",
     "builtinAliasNames",
     "requestInitPropMutatedSyms",
     // familyFieldLayoutFixed and familyAnswersFromInstance answer from the
@@ -18804,6 +18808,7 @@ export class Lowerer {
       ],
       ["unix-listen-reachable", JSON.stringify(describeFactValue(this.unixListenReachable))],
       ["patches-stdio", JSON.stringify(describeFactValue(this.patchesStdio))],
+      ["patches-hrtime", JSON.stringify(describeFactValue(this.patchesHrtime))],
       ["reads-exit-code", JSON.stringify(describeFactValue(this.readsExitCode))],
       ["async-protocol-holders", JSON.stringify(describeFactValue(this.ownAsyncProtocolHolders))],
       ["imports-node-api", JSON.stringify(describeFactValue(this.importsNodeApi))],

@@ -566,6 +566,34 @@ function widenedConcatElement(
   return changed ? widened : elem;
 }
 
+/** `[...s].reverse().join("")` and `Array.from(s).reverse().join("")` reverse
+ * a fresh array of the string's code points and join it with nothing between:
+ * scr_str_reverse_code_points reverses the string's own code points in one pass
+ * and one allocation, with no array and no character strings. */
+function reversedCodePointsJoin(
+  receiver: IrExpr,
+  separator: ts.Expression | undefined,
+  loc: SrcLoc,
+): IrExpr | null {
+  if (
+    separator === undefined ||
+    !ts.isStringLiteral(separator) ||
+    separator.text !== "" ||
+    receiver.kind !== "arrIntrinsic" ||
+    receiver.method !== "reverse" ||
+    receiver.receiver.kind !== "libCall" ||
+    receiver.receiver.fn !== "str.codePoints"
+  )
+    return null;
+  return {
+    kind: "libCall",
+    fn: "str.reverseCodePoints",
+    args: receiver.receiver.args,
+    type: STRING,
+    loc,
+  };
+}
+
 export function lowerArrayMethodCall(
   lowerer: Lowerer,
   call: ts.CallExpression,
@@ -1621,7 +1649,10 @@ export function lowerArrayMethodCall(
       );
     }
     const receiver = lowerer.lowerExpr(access.expression);
-    return lowerArrayJoin(lowerer, receiver, call.arguments.nodes[0], loc);
+    const separator = call.arguments.nodes[0];
+    const reversed = reversedCodePointsJoin(receiver, separator, loc);
+    if (reversed !== null) return reversed;
+    return lowerArrayJoin(lowerer, receiver, separator, loc);
   }
   if (name === "map" || name === "filter" || name === "forEach") {
     return lowerArrayHofCall(lowerer, call, access, name, elem);

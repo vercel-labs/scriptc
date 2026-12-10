@@ -1,0 +1,30 @@
+{
+  "helper": [
+    ".node-version",
+    ".github/actions/native-packages/action.yml",
+    ".github/actions/native-packages/cache-inputs.json",
+    ".github/actions/llvm-linux/action.yml",
+    ".github/actions/macos-lld/action.yml",
+    ".github/actions/libxml2/action.yml",
+    "scripts/build-static-lld.mjs",
+    "scripts/cache-input-hash.mjs",
+    "scripts/toolchain.sha256",
+    "native/llvm-codegen/**",
+    "packages/llvm-*/package.json",
+    "packages/llvm-*/scripts/**",
+    "packages/runtime/vendor/quickjs-ng/**",
+    "packages/runtime/src/scr_ieee754.*"
+  ],
+  "runtime": [
+    "packages/runtime/package.json",
+    "packages/runtime/LICENSE",
+    "packages/runtime/src/**",
+    "packages/runtime/vendor/**",
+    "packages/runtime-*/package.json",
+    "packages/runtime-*/scripts/**",
+    "packages/runtime-*/*.mjs",
+    "packages/runtime-*/*.h",
+    "packages/runtime-pack-common/profiles/**",
+    "packages/runtime-pack-common/notices/**"
+  ]
+}

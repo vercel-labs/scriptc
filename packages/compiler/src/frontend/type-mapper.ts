@@ -11161,7 +11161,6 @@ function optionalCheckedDyn(p: ts.Symbol, type: IrType): boolean {
 
 /** Preserve a nullish runtime value that JavaScript inference omitted. */
 
-
 export function withUnitArm(
   t: IrType,
   kind: "nullT" | "undefinedT",

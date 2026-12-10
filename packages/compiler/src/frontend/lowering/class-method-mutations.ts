@@ -553,29 +553,6 @@ export function collectClassMethodMutations(
             true;
         if (!asynchronous) lowerer.prototypeMethodSyncReplaced.add(node.left.name.text);
       }
-      // Object.getPrototypeOf(value) can answer an error's prototype, and
-      // Object.create/setPrototypeOf can make an ordinary object inherit it
-      // (ES5-style error objects): a program using them may hold a value the
-      // marker test alone misses, so the instanceof fallback stays.
-      if (ts.isCallExpression(node)) {
-        const callee = withoutParenthesesAssertionsNonNull(node.expression);
-        const owner =
-          ts.isPropertyAccessExpression(callee) &&
-          ts.isIdentifier(withoutParenthesesAssertionsNonNull(callee.expression))
-            ? withoutParenthesesAssertionsNonNull(callee.expression)
-            : null;
-        const member = ts.isPropertyAccessExpression(callee) ? callee.name?.text : undefined;
-        if (owner !== null && member !== undefined) {
-          // Any Object/Reflect static can hand a program an error prototype
-          // (getPrototypeOf answers it; descriptor reads and Reflect.get can
-          // fetch it; create and setPrototypeOf install one), and the
-          // instanceof fast path is only sound when no such value can exist.
-          const namespaceCall =
-            lowerer.isStdlibGlobal(owner as ts.Identifier, "Object") ||
-            lowerer.isStdlibGlobal(owner as ts.Identifier, "Reflect");
-          if (namespaceCall) lowerer.errorPrototypeValues = true;
-        }
-      }
       // A heritage evaluated at run time may be Error, which links the
       // class's instances to Error.prototype.
       if (
@@ -649,12 +626,18 @@ export function collectClassMethodMutations(
       lowerer.noteMethodAccess(name, access);
   }
   lowerer.checker.prefetchSymbolRoots([...globals, ...reflection]);
-  for (const node of globals)
-    if (
-      (lowerer.isStdlibGlobal(node, "Object") || lowerer.isStdlibGlobal(node, "Reflect")) &&
-      (!ts.isPropertyAccessExpression(node.parent) || node.parent.expression !== node)
-    )
+  for (const node of globals) {
+    const stdlibObject = lowerer.isStdlibGlobal(node, "Object");
+    const stdlibReflect = lowerer.isStdlibGlobal(node, "Reflect");
+    if (!stdlibObject && !stdlibReflect) continue;
+    // Any reference to Object or Reflect can reach a prototype-creating or
+    // prototype-changing operation, including through an alias
+    // (`const getProto = Reflect.getPrototypeOf`): the instanceof fast path
+    // is only sound when the program names neither global at all.
+    lowerer.errorPrototypeValues = true;
+    if (!ts.isPropertyAccessExpression(node.parent) || node.parent.expression !== node)
       markUnknownKey(node);
+  }
   for (const node of reflection) {
     const objectMethod = lowerer.stdlibGlobalMember(node, "Object");
     const reflectMethod = lowerer.stdlibGlobalMember(node, "Reflect");
@@ -1018,7 +1001,10 @@ export function collectClassMethodMutations(
         const type = receiverType(write.receiver);
         // An any/unknown receiver can hold an instance of any class.
         if (type === null) return true;
-        return instance !== null && lowerer.checker.isTypeAssignableTo(type, instance);
+        // Can the class instance be seen as the receiver type? A computed
+        // write through a structural supertype still reaches an instance
+        // of the class (the reverse is not required).
+        return instance !== null && lowerer.checker.isTypeAssignableTo(instance, type);
       });
       if (!reachable) continue;
       for (const member of cls.members.nodes) {

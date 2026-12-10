@@ -951,12 +951,14 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
                               dropUnusedConstantGlobals(
                                 foldConstantGlobals(
                                   copyStableCaptures(
-                                  resolveSelfCaptures(
-                                    hoistFinalFieldReads(
-                                      freezeInitOnlyGlobals(
-                                        holdCharLocalsAsUnits(
-                                          dropUnwrittenPropertyBags(
-                                            runPairedWhileLoopsAsFor(mod, nodes),
+                                    resolveSelfCaptures(
+                                      hoistFinalFieldReads(
+                                        freezeInitOnlyGlobals(
+                                          holdCharLocalsAsUnits(
+                                            dropUnwrittenPropertyBags(
+                                              runPairedWhileLoopsAsFor(mod, nodes),
+                                              nodes,
+                                            ),
                                             nodes,
                                           ),
                                           nodes,
@@ -970,8 +972,6 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
                                   nodes,
                                 ),
                                 nodes,
-                              ),
-                              nodes,
                               ),
                               nodes,
                             ),

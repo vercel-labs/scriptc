@@ -2377,50 +2377,76 @@ function objectLiteralPropertyStable(
       prop.name.text === propertyName,
   );
   if (named.length !== 1 || !ts.isPropertyAssignment(named[0]!)) return false;
-  const file = ts.getSourceFileOfNode(variable);
-  let stable = true;
+  const scan = objectAliasScan(lowerer, variable, objectSymbol);
+  return scan !== null && !scan.unknownKeyWrite && !scan.written.has(propertyName);
+}
+
+interface ObjectAliasScan {
+  /** Literal-named properties some use writes. */
+  written: Set<string>;
+  /** An element write with a key that is not a literal (it may name any
+   * property). */
+  unknownKeyWrite: boolean;
+}
+
+/** The per-object scan behind objectLiteralPropertyStable, cached per binding
+ * symbol: a file with many calls through one literal walks it once, not once
+ * per call. Null when a use of the object is not a provable property read. */
+const objectAliasScans = new WeakMap<ts.Symbol, ObjectAliasScan | null>();
+function objectAliasScan(
+  lowerer: Lowerer,
+  variable: ts.VariableDeclaration,
+  objectSymbol: ts.Symbol,
+): ObjectAliasScan | null {
+  const cached = objectAliasScans.get(objectSymbol);
+  if (cached !== undefined) return cached;
+  const scan: ObjectAliasScan = { written: new Set(), unknownKeyWrite: false };
+  let proven = true;
   const visit = (node: ts.Node): void => {
-    if (!stable) return;
+    if (!proven || !ts.isIdentifier(variable.name)) return;
     if (
       ts.isIdentifier(node) &&
       node !== variable.name &&
       node.text === variable.name.text &&
-      lowerer.checker.getSymbolAtLocation(node) === objectSymbol &&
-      !objectUseIsReadOnly(node, propertyName)
-    )
-      stable = false;
-    if (stable) ts.forEachChild(node, visit);
+      lowerer.checker.getSymbolAtLocation(node) === objectSymbol
+    ) {
+      const use = objectUseOf(node);
+      if (use === null) proven = false;
+      else if (use === "unknown-key-write") scan.unknownKeyWrite = true;
+      else if (use !== "read") scan.written.add(use);
+    }
+    if (proven) ts.forEachChild(node, visit);
   };
-  ts.forEachChild(file, visit);
-  return stable;
+  ts.forEachChild(ts.getSourceFileOfNode(variable), visit);
+  const result = proven ? scan : null;
+  objectAliasScans.set(objectSymbol, result);
+  return result;
 }
 
-/** Whether `ident` (the object binding) is only read: the receiver of a
- * property read, or of an element read or a non-targeting write to another
- * literal name. Everything else — an argument, a spread, a return, a write
- * to this property or through an unknown key — is not provable. */
-function objectUseIsReadOnly(ident: ts.Identifier, propertyName: string): boolean {
+/** How one use of the object binding reads: a plain read, a write to the
+ * literal-named property it is part of, an element write with an unknown
+ * key, or null when the use escapes (an argument, a spread, a return). */
+function objectUseOf(ident: ts.Identifier): "read" | string | "unknown-key-write" | null {
   let outer: ts.Node = ident;
   let parent = outer.parent;
   while (parent !== undefined && ts.isParenthesizedExpression(parent)) {
     outer = parent;
     parent = outer.parent;
   }
-  if (parent === undefined) return false;
+  if (parent === undefined) return null;
   if (ts.isPropertyAccessExpression(parent) && parent.expression === outer) {
-    if (!isWrittenTarget(parent)) return true;
+    if (!isWrittenTarget(parent)) return "read";
     // Writing another literal-named property leaves this one in place.
-    return parent.name.text !== propertyName;
+    return ts.isIdentifier(parent.name) ? parent.name.text : "unknown-key-write";
   }
   if (ts.isElementAccessExpression(parent) && parent.expression === outer) {
     const key = parent.argumentExpression;
-    if (!isWrittenTarget(parent)) return true;
-    return (
-      (ts.isStringLiteral(key) || ts.isNoSubstitutionTemplateLiteral(key)) &&
-      key.text !== propertyName
-    );
+    if (!isWrittenTarget(parent)) return "read";
+    return ts.isStringLiteral(key) || ts.isNoSubstitutionTemplateLiteral(key)
+      ? key.text
+      : "unknown-key-write";
   }
-  return false;
+  return null;
 }
 
 /** Whether `node` is assigned to, deleted, or incremented. A property access

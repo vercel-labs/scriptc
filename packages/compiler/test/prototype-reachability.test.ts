@@ -45,7 +45,7 @@ test("only the reflected class gets %prototype.data", async () => {
   }
 });
 
-test("reflection inside a user class named dyn is still a reflection site", async () => {
+test("reflection inside user classes named dyn, obj or dict is still reflection", async () => {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-prototype-dyn-"));
   try {
     const entry = join(dir, "main.ts");
@@ -58,13 +58,23 @@ class Target {
 }
 class dyn {
   target(): any {
-    const t = new Target();
-    return Object.getPrototypeOf(t);
+    return Object.getPrototypeOf(new Target());
+  }
+}
+class obj {
+  keys(): any {
+    return Object.getPrototypeOf(new Target());
+  }
+}
+class dict {
+  inspect(): any {
+    return Object.getPrototypeOf(new Target());
   }
 }
 const d: any = new dyn();
-const proto: any = d.target();
-console.log(proto.greet.call(new Target()));
+const o: any = new obj();
+const c: any = new dict();
+console.log(d.target().greet.call(new Target()), o.keys(), c.inspect());
 `,
     );
     const result = await compile(entry, { outDir: dir, outPath, outputKind: "ir" });

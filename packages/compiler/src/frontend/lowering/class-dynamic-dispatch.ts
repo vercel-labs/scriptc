@@ -248,13 +248,6 @@ const streamClassHasProperty = (sides: "r" | "w" | "rw", name: string): boolean 
  * for a reachable one. */
 const CHECK_VIEW_ACCESSORS = process.env["SCRIPTC_CHECK_VIEW_ACCESSORS"] === "1";
 
-/** Compiler-generated helpers whose own dynamic fallbacks are not user
- * reflection sites: the prototype helper walks `dyn.getPrototype` over every
- * boxed class itself, and reading that as demand would emit tables for the
- * whole program. `%fn.*` closures stay in the census. */
-const GENERATED_REFLECTION_HELPER =
-  /^%(?:class\.|dyn\.(?:class|error)\.|prototype\.data\.|method\.value:|obj\.(?:keys|values|entries)(?:\.|$)|dict\.)/;
-
 export function checkViewAccessorTable(
   className: string,
   boxed: boolean,
@@ -3556,7 +3549,13 @@ export class ClassDynamicDispatch {
       const found = this.sites.of(fn);
       for (const type of found.viewReadArgs) this.noteViewReadDemand(lowerer, type);
       if (found.viewReadOpen) this.viewReadAll = true;
-      if (!GENERATED_REFLECTION_HELPER.test(fn.name)) {
+      // Generated helpers' own dynamic fallbacks are not reflection sites:
+      // the dispatch prototype helper walks dyn.getPrototype over every
+      // boxed class, and reading that as demand would emit tables for the
+      // whole program. Exclude this pass's helper functions by identity (no
+      // name heuristic: a user class named dyn, obj or dict names its own
+      // methods the same way); source closures are never in the set.
+      if (!this.generated.has(fn)) {
         for (const type of found.reflectArgs) this.noteReflectDemand(lowerer, type);
         if (found.reflectOpen) this.reflectAll = true;
       }

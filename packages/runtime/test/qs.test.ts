@@ -72,5 +72,5 @@ test("querystring.parse scans non-ASCII separators by UTF-16 code units", async 
   );
   const { stdout, stderr } = await execFileAsync(bin, [], { maxBuffer: 16 << 20 });
   expect(stderr.trim()).toBe("");
-  expect(stdout.trim()).toBe("20/20 cases passed");
+  expect(stdout.trim()).toBe("21/21 cases passed");
 }, 120_000);

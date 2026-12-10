@@ -297,6 +297,13 @@ int main(void) {
   /* The ASCII fast path is unchanged. */
   const Want plain[] = {{"a", "1"}, {"b", "2"}};
   check_case("ascii defaults", "a=1&b=2", NULL, NULL, plain, 2);
+  /* Key characters that set keyEncoded must not feed the value's encode
+   * check: after '%3a%ba' the value '%€' stays undecoded (Node's
+   * "Don't let key characters affect value encoding"). keyEncoded and
+   * valEncoded are separate, but they share encodeCheck. */
+  const Want encoded_key[] = {{":\xEF\xBF\xBD", "%\xE2\x82\xAC"}};
+  check_case("encoded key does not mark the value", "%3a%baX%\xE2\x82\xAC", NULL, "X",
+             encoded_key, 1);
 
   /* Malformed input: a string is not always well-formed (scr_env_get copies
    * raw OS bytes), so decoding must stay inside the supplied length. Each

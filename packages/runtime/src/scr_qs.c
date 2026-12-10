@@ -640,6 +640,10 @@ static inline __attribute__((always_inline)) void qs_parse_impl(
           last_pos = i + 1;
           continue;
         }
+        /* Key characters must not feed the value's encode check: keyEncoded
+         * and valEncoded are separate, but they share encode_check, and
+         * Node skips the value branch for every key character. */
+        continue;
       }
       if (code == '+') {
         if (last_pos < i) qs_slice_append(&value, src_b, src_w, last_pos, i);

@@ -1,4 +1,4 @@
-import { Widget } from "./widget.ts";
+import { Plain, Widget } from "./widget.ts";
 import "./augmentation.ts";
 
 const widget = new Widget(3);
@@ -35,3 +35,24 @@ try {
 }
 (Widget.prototype as any).boost = replaced;
 console.log(widget.boost(2));
+
+// A full prototype reflection rebuild keeps a promoted member's slot.
+const plain = new Plain();
+console.log(Object.getOwnPropertyNames(Plain.prototype).includes("twice"), (plain as any)["twice"]());
+
+// A descriptor that omits writable/configurable defaults both to false, so
+// a strict-mode replacement throws, as in Node.
+class Sealed {}
+interface Sealed {
+  hit(): void;
+}
+Object.defineProperty(Sealed.prototype, "hit", {
+  value: function (this: Sealed): void {},
+});
+let replacementThrew = false;
+try {
+  (Sealed.prototype as any).hit = function (): void {};
+} catch {
+  replacementThrew = true;
+}
+console.log(replacementThrew);

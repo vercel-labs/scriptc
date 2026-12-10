@@ -49,11 +49,11 @@ export function registerPrototypeAugmentations(
       if (target === null) continue;
       const name = memberNameOf(lowerer, call.arguments.nodes[1]!);
       if (name === null) continue;
-      const fn = descriptorValueOf(call.arguments.nodes[2]!);
-      if (fn === null) continue;
+      const descriptor = descriptorValueOf(call.arguments.nodes[2]!);
+      if (descriptor === null) continue;
       const key = `${target.info.def.name}\0${name}`;
       seen.set(key, (seen.get(key) ?? 0) + 1);
-      if (!installs.has(key)) installs.set(key, { info: target.info, name, fn, call });
+      if (!installs.has(key)) installs.set(key, { info: target.info, name, ...descriptor, call });
     }
   }
   for (const [key, install] of installs) {
@@ -103,6 +103,11 @@ export function registerPrototypeAugmentations(
     info.methods.set(name, sig);
     info.installedMethods ??= new Map();
     info.installedMethods.set(name, install.fn);
+    info.installedMethodAttributes ??= new Map();
+    info.installedMethodAttributes.set(name, {
+      writable: install.writable,
+      configurable: install.configurable,
+    });
     const def = info.def;
     if (!def.methods?.includes(name)) (def.methods ??= []).push(name);
     // The member's body lowers with the class: the reachability scan ran
@@ -137,6 +142,8 @@ interface Install {
   info: ClassInfo;
   name: string;
   fn: ts.FunctionExpression | ts.MethodDeclaration;
+  writable: boolean;
+  configurable: boolean;
   call: ts.CallExpression;
 }
 
@@ -206,12 +213,16 @@ function sideEffectFreeLiteral(expr: ts.Expression): boolean {
 
 /** The installed function of a plain data descriptor, or null for
  * accessors, computed keys, enumerable members and non-function values. */
-function descriptorValueOf(
-  expr: ts.Expression,
-): ts.FunctionExpression | ts.MethodDeclaration | null {
+function descriptorValueOf(expr: ts.Expression): {
+  fn: ts.FunctionExpression | ts.MethodDeclaration;
+  writable: boolean;
+  configurable: boolean;
+} | null {
   const e = withoutParenthesesAsSatisfiesNonNull(expr);
   if (!ts.isObjectLiteralExpression(e)) return null;
   let value: ts.FunctionExpression | ts.MethodDeclaration | null = null;
+  let writable = false;
+  let configurable = false;
   for (const property of e.properties.nodes) {
     if (ts.isSpreadAssignment(property) || ts.isShorthandPropertyAssignment(property)) return null;
     if (ts.isAccessor(property)) return null;
@@ -241,8 +252,11 @@ function descriptorValueOf(
       continue;
     }
     if (name !== "configurable" && name !== "writable") return null;
+    if (name === "configurable")
+      configurable = property.initializer.kind === ts.SyntaxKind.TrueKeyword;
+    else writable = property.initializer.kind === ts.SyntaxKind.TrueKeyword;
   }
-  return value;
+  return value === null ? null : { fn: value, writable, configurable };
 }
 
 /** The merged interface's call signature as the method's ABI. */

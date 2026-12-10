@@ -683,8 +683,16 @@ export function collectClassMethodMutations(
       if (type === undefined) return undefined;
       let expression = type.expression;
       if (expression === undefined) return undefined;
-      while (ts.isPropertyAccessExpression(expression)) expression = expression.expression;
-      const declaration = lowerer.checker.getSymbolAtLocation(expression)?.valueDeclaration;
+      while (ts.isParenthesizedExpression(expression)) expression = expression.expression;
+      // `Sub`, `mod.Sub` and `mod.ns.Sub` all name the class through their
+      // final identifier; an import binding is an alias the checker must
+      // resolve to the class declaration in its own file.
+      const nameNode = ts.isPropertyAccessExpression(expression) ? expression.name : expression;
+      if (!ts.isIdentifier(nameNode)) return undefined;
+      let symbol = lowerer.checker.getSymbolAtLocation(nameNode);
+      if (symbol !== undefined && (symbol.flags & ts.SymbolFlags.Alias) !== 0)
+        symbol = lowerer.checker.getAliasedSymbol(symbol);
+      const declaration = symbol?.valueDeclaration;
       if (
         declaration !== undefined &&
         (ts.isClassDeclaration(declaration) || ts.isClassExpression(declaration))

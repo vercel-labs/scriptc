@@ -703,9 +703,13 @@ static bool scr_zlib_base_options_held(const ScrDyn *o, double flush_max, ScrZli
     }
     scr_dyn_release(rg);
   }
-  /* `if (opts.encoding || opts.objectMode || opts.writableObjectMode ||
-   * opts.decodeStrings === false) { opts = { ...opts }; ... }`, followed by
-   * `Transform.call(this, { autoDestroy: true, ...opts })`. */
+  /* `if (opts.encoding || opts.objectMode || opts.writableObjectMode) {
+   * opts = { ...opts }; ... }`, followed by
+   * `Transform.call(this, { autoDestroy: true, ...opts })`. decodeStrings is
+   * neither a condition load nor a member the copy rewrites, so an unsupported
+   * `decodeStrings: false` keeps flowing into the stream options and reaches
+   * the guard that refuses it; Node reads it only as an own enumerable member
+   * of the spread. */
   ScrDyn *flag = NULL;
   bool copy_first = false;
   if (!scr_zlib_base_read(o, "encoding", out, &flag)) return false;
@@ -721,11 +725,6 @@ static bool scr_zlib_base_options_held(const ScrDyn *o, double flush_max, ScrZli
     copy_first = flag != NULL && scr_dyn_truthy(flag);
     scr_dyn_release(flag);
   }
-  if (!copy_first) {
-    if (!scr_zlib_base_read(o, "decodeStrings", out, &flag)) return false;
-    copy_first = flag != NULL && flag->kind == SCR_DYN_BOOL && !flag->v.b;
-    scr_dyn_release(flag);
-  }
   ScrDyn *copied_opts = NULL;
   if (copy_first) {
     copied_opts = scr_dyn_new_obj();
@@ -737,7 +736,6 @@ static bool scr_zlib_base_options_held(const ScrDyn *o, double flush_max, ScrZli
     scr_dyn_obj_set(copied_opts, "encoding", 8, scr_dyn_new_null());
     scr_dyn_obj_set(copied_opts, "objectMode", 10, scr_dyn_new_bool(false));
     scr_dyn_obj_set(copied_opts, "writableObjectMode", 18, scr_dyn_new_bool(false));
-    scr_dyn_obj_set(copied_opts, "decodeStrings", 13, scr_dyn_new_bool(true));
     o = copied_opts;
   }
   ScrDyn *transform_opts = scr_dyn_new_obj();

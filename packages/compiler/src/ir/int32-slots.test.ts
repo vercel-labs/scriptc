@@ -675,6 +675,62 @@ test("drops module globals with a write the fixpoint cannot prove", () => {
   expect(analyzeInt32Slots(contract).hasGlobal("%g.e.state")).toBe(false);
 });
 
+test("proves a shared field-store DAG once per field", () => {
+  // A layer stores the preceding field twice, so a proof without a memo
+  // rechecks every lower layer once per path and doubles at each layer. The
+  // array-length write forces the proof for the top field.
+  const depth = 30;
+  const names = Array.from({ length: depth + 1 }, (_, i) => `f${i}`);
+  const holder = ref("holder", obj("Holder"));
+  // Reads are counted instead of timed: the memoized proof reads the fixture's
+  // 61 field expressions a fixed few hundred times at most, while a proof
+  // without the memo follows 2^30 paths. The limit stops that regression at
+  // once instead of after a second of work.
+  const readLimit = 300;
+  let fieldReads = 0;
+  const fieldValue = (field: string): IrExpr => ({
+    loc,
+    kind: "fieldGet",
+    obj: holder,
+    className: "Holder",
+    get field() {
+      fieldReads++;
+      if (fieldReads > readLimit)
+        throw new Error(`field reads passed ${readLimit} proving a ${depth}-layer chain`);
+      return field;
+    },
+    type: DYN,
+  });
+  const body: IrStmt[] = [
+    set(holder, "Holder", names[0]!, { loc, kind: "arrayLit", elems: [], type: DYN }),
+  ];
+  for (let i = 1; i < names.length; i++) {
+    body.push(set(holder, "Holder", names[i]!, fieldValue(names[i - 1]!)));
+    body.push(set(holder, "Holder", names[i]!, fieldValue(names[i - 1]!)));
+  }
+  body.push(
+    stmt({
+      loc,
+      kind: "libCall",
+      fn: "dyn.arrayLengthSet",
+      args: [
+        fieldValue(names[depth]!),
+        { loc, kind: "strLit", value: "length", type: STRING },
+        num(0),
+      ],
+      type: VOID,
+    }),
+  );
+  const stores = dynamicFieldStores(
+    mod([cls("Holder", names)], [fn("use", [{ id: "holder", type: obj("Holder") }], body)]),
+  );
+  expect(stores.all).toBe(false);
+  // Every store into the chain holds an array, so the length write is
+  // array-only and does not name the property.
+  expect(stores.names.has("length")).toBe(false);
+  expect(fieldReads).toBeLessThanOrEqual(readLimit);
+});
+
 test("proves a chained field store graph once per field", () => {
   // Each layer stores the previous layer's field twice, so a proof that
   // re-walked every store would take 2^layer visits. The empty-array base

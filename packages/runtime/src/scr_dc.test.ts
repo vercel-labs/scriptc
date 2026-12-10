@@ -40,7 +40,7 @@ test.skipIf(process.platform === "win32")(
         join(runtime, "scr_async_dyn.c"),
         join(runtime, "scr_events.c"),
         ...EXECUTABLE_RUNTIME_SOURCES.map((source) => join(runtime, source)),
-        ...(process.platform === "linux" ? ["-lm", "-lunwind"] : ["-lm"]),
+        "-lm",
         "-o",
         bin,
       ]);

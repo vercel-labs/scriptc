@@ -5876,6 +5876,7 @@ function membersWithReceiverReadingValues(lowerer: Lowerer): ReadonlySet<string>
   const cached = lowerer.memberReceiverReads;
   if (cached !== null) return cached;
   const members = new Set<string>();
+  let open = false;
   const nameOf = (node: ts.Node | undefined): string | null => {
     if (node === undefined) return null;
     // A computed property name counts when it spells a literal: `{ ["run"]:
@@ -5914,13 +5915,43 @@ function membersWithReceiverReadingValues(lowerer: Lowerer): ReadonlySet<string>
     // A reference to a function, or any value the scan cannot name.
     return true;
   };
+  /** The names a computed member key declares, by the property node the
+   * checker's object type lists. A constant key spelled by an identifier
+   * (`const key = "run"; { [key]: … }`) has no literal in its expression,
+   * but its property's symbol still carries the name. */
+  const declaredComputedNames = (
+    literal: ts.ObjectLiteralExpression,
+  ): ReadonlyMap<ts.Node, string> => {
+    const names = new Map<ts.Node, string>();
+    const type = lowerer.checker.getTypeAtLocation(literal);
+    if (type === undefined) return names;
+    for (const symbol of lowerer.checker.getPropertiesOfType(type)) {
+      const name = ts.symbolName(symbol);
+      for (const declaration of symbol.declarations ?? []) names.set(declaration, name);
+    }
+    return names;
+  };
   for (const sf of lowerer.program.getSourceFiles()) {
     if (sf.isDeclarationFile) continue;
     ts.walkPreorder(sf, (node) => {
       if (ts.isObjectLiteralExpression(node)) {
+        // Only an object with a computed key the syntax cannot read needs
+        // the checker's property names.
+        const unresolved = node.properties.nodes.some(
+          (property) =>
+            ts.isComputedPropertyName((property as { name?: ts.Node }).name) &&
+            nameOf((property as { name?: ts.Node }).name) === null,
+        );
+        const declared = unresolved ? declaredComputedNames(node) : null;
         for (const property of node.properties.nodes) {
-          const name = nameOf((property as { name?: ts.Node }).name);
-          if (name === null) continue;
+          const name =
+            nameOf((property as { name?: ts.Node }).name) ?? declared?.get(property) ?? null;
+          if (name === null) {
+            // A computed member the checker cannot name could be any
+            // member of the object at run time.
+            if (ts.isComputedPropertyName((property as { name?: ts.Node }).name)) open = true;
+            continue;
+          }
           if (ts.isPropertyAssignment(property)) {
             if (readsReceiver(property.initializer)) members.add(name);
           } else if (ts.isSpreadAssignment(property)) {
@@ -5943,13 +5974,15 @@ function membersWithReceiverReadingValues(lowerer: Lowerer): ReadonlySet<string>
           if (readsReceiver(node.right)) members.add(left.name.text);
         } else if (ts.isElementAccessExpression(left)) {
           const name = nameOf(left.argumentExpression);
-          if (name !== null && readsReceiver(node.right)) members.add(name);
+          if (name === null) open = true;
+          else if (readsReceiver(node.right)) members.add(name);
         }
       }
       return undefined;
     });
   }
   lowerer.memberReceiverReads = members;
+  lowerer.memberReceiverReadsOpen = open;
   return members;
 }
 
@@ -6022,7 +6055,10 @@ function lowerUnionRecordFieldCall(
   // method, a non-arrow function spelling `this`, a reference, including one
   // assigned after the object was built. Then `value.name()` runs with
   // `value` as `this`, which the static call cannot pass.
-  if (membersWithReceiverReadingValues(lowerer).has(name)) return null;
+  const receiverReading = membersWithReceiverReadingValues(lowerer);
+  // A computed member the checker could not name can carry any member at
+  // run time, so no field call may take the static path.
+  if (lowerer.memberReceiverReadsOpen || receiverReading.has(name)) return null;
   // The checker's type of the read at this site (a truthiness guard
   // narrows `F | undefined` to `F`); anything but one function keeps the
   // existing union dispatch.

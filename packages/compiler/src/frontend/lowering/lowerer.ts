@@ -7340,6 +7340,7 @@ export class Lowerer {
     // classification: the same answer on every build, read only while
     // lowering call sites.
     "memberReceiverReads",
+    "memberReceiverReadsOpen",
     // The classes whose instances the program makes dynamic, settled by the
     // final class-dynamic-dispatch pass, and the String(instance) helper
     // names it generated: final-assembly state, not a unit's lowering.
@@ -9143,6 +9144,11 @@ export class Lowerer {
    * dynamic boundary, so the memo lives here rather than in a map keyed by
    * the Lowerer (self-compile budget: neverDynamicClasses). */
   memberReceiverReads: ReadonlySet<string> | null = null;
+  /** Whether the program stores a receiver-reading value under a computed
+   * member name the checker cannot resolve: such an object can carry any
+   * member, so no union field call may take the static path. Set by the
+   * same scan. */
+  memberReceiverReadsOpen = false;
 
   /** The untyped island values the program stores where their origin is no
    * longer followed (class-protocols.ts, noteIslandEscapes). */

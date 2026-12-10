@@ -1855,6 +1855,24 @@ export function runsWhereWritten(lowerer: Lowerer, fn: ts.Node): boolean {
   return isArrayIterationCallback(lowerer, fn);
 }
 
+/** Whether `node` sits in code that runs after its module initializes: the
+ * body of a function that does not run where it is written, or the
+ * initializer of a class field that runs per instance. Module code runs when
+ * the module evaluates, so a deferred statement there throws at startup.
+ * The module passes ask the same question of a runtime fence's site before
+ * they mark the fence (`runsAfterModuleInit` in lower-modules.ts). */
+function runsAfterModuleInit(lowerer: Lowerer, node: ts.Node): boolean {
+  for (let at: ts.Node | undefined = node.parent; at !== undefined; at = at.parent) {
+    if (
+      (ts.isFunctionLike(at) && !runsWhereWritten(lowerer, at)) ||
+      (ts.isPropertyDeclaration(at) &&
+        !at.modifiers?.nodes.some((m) => m.kind === ts.SyntaxKind.StaticKeyword))
+    )
+      return true;
+  }
+  return false;
+}
+
 /** Marks the runtime fences in npm package code whose site is module-init
  * code: top-level module code outside every function body, or the body of a
  * function that runs where it is written, at such a place (a UMD wrapper's
@@ -1989,13 +2007,14 @@ function deferredFenceWarnings(
       continue;
     if (!throwsRefusal(fence.message)) continue;
     seen.add(key);
-    out.push(
-      deferredRefusalDiag(
+    out.push({
+      ...deferredRefusalDiag(
         `${fence.code}: ${fence.message}`,
         fence.loc,
         "rewrite the statement so that it compiles, or accept that it throws when it runs; 'scriptc coverage' lists every deferred site",
       ),
-    );
+      ...(fence.startup === true ? { startup: true as const } : {}),
+    });
   }
   return out;
 }
@@ -19465,6 +19484,10 @@ export class Lowerer {
   noteDeferredRefusal(node: ts.Node, refusal: string, hint: string): void {
     if (isJsSourceFile(ts.getSourceFileOfNode(node))) return;
     const diag = deferredRefusalDiag(refusal, locOf(node), hint);
+    // Module code runs when the module initializes, so its statement throws
+    // at startup; a runtime fence at the same site is marked the same way
+    // (lower-modules.ts, markModuleInitFences).
+    if (!runsAfterModuleInit(this, node)) diag.startup = true;
     if (
       !this.deferredRefusalWarnings.some(
         (w) => w.loc.file === diag.loc.file && w.loc.start === diag.loc.start,
@@ -19503,6 +19526,7 @@ export class Lowerer {
   noteStrandedInstanceArm(node: ts.Node, target: string, others: number): void {
     if (isJsSourceFile(ts.getSourceFileOfNode(node))) return;
     const diag = strandedInstanceArmDiag(target, others, locOf(node));
+    if (!runsAfterModuleInit(this, node)) diag.startup = true;
     if (
       !this.deferredRefusalWarnings.some(
         (w) => w.loc.file === diag.loc.file && w.loc.start === diag.loc.start,

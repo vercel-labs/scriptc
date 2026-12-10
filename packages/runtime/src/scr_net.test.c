@@ -57,10 +57,12 @@
 static int (*scr_net_test_fchmodat_real)(int, const char *, mode_t, int) = fchmodat;
 static int scr_net_test_mode_calls;
 static mode_t scr_net_test_mode_value;
+static int scr_net_test_mode_flags;
 static int scr_net_test_mode_errno;
 static int scr_net_test_fchmodat(int dirfd, const char *path, mode_t mode, int flags) {
   scr_net_test_mode_calls++;
   scr_net_test_mode_value = mode;
+  scr_net_test_mode_flags = flags;
   if (scr_net_test_mode_errno != 0) {
     errno = scr_net_test_mode_errno;
     return -1;
@@ -274,10 +276,12 @@ int main(void) {
       ScrNetServer *s = scr_net_create_server(NULL, NULL);
       scr_net_test_mode_calls = 0;
       scr_net_test_mode_value = 0;
+      scr_net_test_mode_flags = -1;
       scr_net_test_listen(s, path, modes[i].readable, modes[i].writable);
       assert(!scr_exc_pending());
       assert(scr_net_test_mode_calls == 1);
       assert(scr_net_test_mode_value == modes[i].mode);
+      assert(scr_net_test_mode_flags == AT_SYMLINK_NOFOLLOW);
       assert(s->listening);
       assert(s->fd >= 0);
       assert(scr_net_test_file_mode(path) == modes[i].mode);
@@ -795,6 +799,55 @@ int main(void) {
       assert(rmdir(full_name) == 0);
     }
     printf("a name with no directory stages beside it, and a trailing slash names a directory\n");
+  }
+
+  /* scr_net_unix_chmod_staged never follows a symlink placed at the staged
+   * socket name, and on supported non-Linux platforms fails closed when
+   * AT_SYMLINK_NOFOLLOW is unavailable rather than retrying with flags 0. */
+  {
+    char stage_dir[sizeof dir + 32];
+    char stage_sock[sizeof stage_dir + 16];
+    char target[sizeof dir + 32];
+    assert(snprintf(stage_dir, sizeof stage_dir, "%s/chmod-stage", dir) > 0);
+    assert(snprintf(stage_sock, sizeof stage_sock, "%s/" SCR_NET_UNIX_STAGE_SOCK, stage_dir) > 0);
+    assert(snprintf(target, sizeof target, "%s/chmod-target", dir) > 0);
+    assert(mkdir(stage_dir, 0700) == 0);
+    int target_fd = open(target, O_CREAT | O_WRONLY, 0640);
+    assert(target_fd >= 0);
+    assert(close(target_fd) == 0);
+    assert(scr_net_test_fchmodat_real(AT_FDCWD, target, 0640, 0) == 0);
+    assert(symlink(target, stage_sock) == 0);
+
+    int stage_fd = open(stage_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    assert(stage_fd >= 0);
+    scr_net_test_mode_calls = 0;
+    scr_net_test_mode_errno = 0;
+    assert(scr_net_unix_chmod_staged(stage_fd, 0666) == -1);
+    assert(scr_net_test_file_mode(target) == 0640);
+    assert(unlink(stage_sock) == 0);
+
+#if defined(__APPLE__) || defined(__FreeBSD__)
+    int sock_fd = (int)socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(sock_fd >= 0);
+    struct sockaddr_un sa;
+    assert(scr_net_unix_addr_bytes(stage_sock, strlen(stage_sock), &sa));
+    assert(bind(sock_fd, (struct sockaddr *)&sa, sizeof sa) == 0);
+    scr_net_test_mode_calls = 0;
+    scr_net_test_mode_flags = -1;
+    scr_net_test_mode_errno = ENOTSUP;
+    assert(scr_net_unix_chmod_staged(stage_fd, 0666) == -1);
+    assert(errno == ENOTSUP);
+    assert(scr_net_test_mode_calls == 1);
+    assert(scr_net_test_mode_flags == AT_SYMLINK_NOFOLLOW);
+    scr_net_test_mode_errno = 0;
+    assert(close(sock_fd) == 0);
+    assert(unlink(stage_sock) == 0);
+#endif
+
+    assert(close(stage_fd) == 0);
+    assert(unlink(target) == 0);
+    assert(rmdir(stage_dir) == 0);
+    printf("staged chmod uses AT_SYMLINK_NOFOLLOW and refuses symlinks\n");
   }
 
   assert(unlink(path) == 0);

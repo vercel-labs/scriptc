@@ -7813,6 +7813,13 @@ export class Lowerer {
         () => this.errorPrototypeValues,
         () => (this.errorPrototypeValues = true),
       ),
+      // A lowered JSON.stringify replacer can answer values of its own: the
+      // class dispatch keeps every boxed class's toJSON hook when this is set.
+      flag(
+        "jsonReplacerOpen",
+        () => this.jsonReplacerOpen,
+        () => (this.jsonReplacerOpen = true),
+      ),
       flag(
         "usesWorkers",
         () => this.usesWorkers,

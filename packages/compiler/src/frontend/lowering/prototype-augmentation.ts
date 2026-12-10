@@ -28,7 +28,7 @@ import { isThisParameter, paramShapes, type ParamShape } from "./call-signatures
 import type { ClassInfo } from "./lower-classes.js";
 import type { Lowerer } from "./lowerer.js";
 import { constantStringKey } from "./constant-keys.js";
-import { DYN, type IrExpr, type IrType } from "../../ir/ir.js";
+import { DYN, type IrExpr, type IrType, typeEquals } from "../../ir/ir.js";
 import { PoisonError } from "./lowerer.js";
 import { locOf } from "../program.js";
 
@@ -64,6 +64,42 @@ export function registerPrototypeAugmentations(
     const otherWrite = hasOtherWrite(lowerer, info, name, install.call, parts);
     const sig = memberSignature(lowerer, info, name, install.fn);
     if (sig === null) continue;
+    // Class collection checked every override against the methods known
+    // then; this member appeared after that. Every descendant that declares
+    // its own method keeps the vtable slot this promotion creates, so its
+    // ABI must be exactly the promoted one. A covariant return may be
+    // legal TypeScript (`unknown` narrowed to `number`) while its native
+    // ABI differs (dyn pointer vs double): a virtual call through the base
+    // type would pass the wrong representation. There is no adapter here,
+    // so such a program is refused rather than compiled unsafely.
+    for (const descendant of lowerer.classes.values()) {
+      if (descendant === info || !lowerer.isSubclassOf(descendant.def.name, info.def.name))
+        continue;
+      if (descendant.fields.has(name) || descendant.genericMethods?.has(name)) {
+        lowerer.unsupported(
+          "SC1090",
+          descendant.decl ?? install.call,
+          `installing '${name}' on '${info.def.name}' while '${descendant.def.name}' declares a conflicting field or generic method of that name`,
+        );
+      }
+      const own = descendant.methods.get(name);
+      if (own === undefined) continue;
+      const sameAbi =
+        !own.async &&
+        !sig.async &&
+        own.gen === undefined &&
+        own.abstract !== true &&
+        own.params.length === sig.params.length &&
+        own.params.every((param, index) => typeEquals(param.type, sig.params[index]!.type)) &&
+        typeEquals(own.ret, sig.ret);
+      if (!sameAbi) {
+        lowerer.unsupported(
+          "SC1090",
+          descendant.decl ?? install.call,
+          `installing '${name}' on '${info.def.name}' while '${descendant.def.name}' overrides it with a different native signature`,
+        );
+      }
+    }
     info.methods.set(name, sig);
     info.installedMethods ??= new Map();
     info.installedMethods.set(name, install.fn);

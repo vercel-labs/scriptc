@@ -200,3 +200,37 @@ Object.defineProperty(W.prototype, "tagged", {
   });
   expect(ir).toContain("descriptor effect");
 });
+
+test("a promoted member with a covariant override of a different native ABI is refused", async () => {
+  // Base returns unknown (checked-dynamic ABI), derived returns number
+  // (double ABI). A virtual call through Base would pass the wrong
+  // representation, so promotion is refused instead of compiling it.
+  const outDir = mkdtempSync(join(tmpdir(), "scriptc-prototype-augmentation-covariant-"));
+  const entry = join(outDir, "main.ts");
+  writeFileSync(
+    entry,
+    `
+class Base { tag = 1; }
+interface Base { value(): unknown; }
+Object.defineProperty(Base.prototype, "value", {
+  value: function (this: Base): unknown { return this.tag; },
+  configurable: true,
+});
+class Derived extends Base {
+  value(): number { return 2; }
+}
+const base: Base = new Derived();
+console.log(base.value());
+`,
+  );
+  const result = await compile(entry, {
+    outputKind: "ir",
+    outDir,
+    outPath: join(outDir, "main.ir"),
+  });
+  expect(result.ok).toBe(false);
+  if (!result.ok)
+    expect(result.diagnostics.map((d) => d.message).join("\n")).toContain(
+      "overrides it with a different native signature",
+    );
+});

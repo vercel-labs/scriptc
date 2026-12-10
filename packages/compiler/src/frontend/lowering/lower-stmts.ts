@@ -3438,11 +3438,7 @@ function lowerVarDeclarator(
   // `const x = dynValue as T` whose every use reads a declared member
   // (dyn-cast-bindings.ts): the probe and its hidden locals belong to the
   // enclosing statement list, where the reads that consult them live.
-  if (
-    ts.isIdentifier(decl.name) &&
-    !isVarDeclared(decl) &&
-    lenientDynCastBinding(lowerer, decl)
-  ) {
+  if (ts.isIdentifier(decl.name) && !isVarDeclared(decl) && lenientDynCastBinding(lowerer, decl)) {
     // A `var` hoists to the function; the lenient storage lives in the
     // declaring statement list, so var bindings keep the checked conversion.
     const global = lowerer.globalOf(decl.name) ?? null;
@@ -8660,7 +8656,14 @@ export function lowerVarDecl(
     // `const x = dynValue as T` whose every use reads a declared member:
     // the assertion erases, so the global holds the dynamic value
     // (dyn-cast-bindings.ts).
-    if (ts.isIdentifier(decl.name) && lenientDynCastBinding(lowerer, decl)) {
+    if (
+      ts.isIdentifier(decl.name) &&
+      !isVarDeclared(decl) &&
+      lenientDynCastBinding(lowerer, decl)
+    ) {
+      // A module-level `var` hoists to the module; its lenient storage
+      // lives in the declaring statement list, so it keeps the checked
+      // conversion like every other var.
       g.type = DYN;
       const stmts = lenientCastBindingStatements(lowerer, decl, decl.name.text, false, g);
       if (stmts !== null) return { kind: "block", body: stmts, loc: locOf(decl) };
@@ -8998,11 +9001,7 @@ export function lowerVarDecl(
   // `const x = dynValue as T` whose every use reads a declared member:
   // TypeScript erases the assertion, so the binding holds the dynamic value
   // and each read answers the member's actual value (dyn-cast-bindings.ts).
-  if (
-    ts.isIdentifier(decl.name) &&
-    !isVarDeclared(decl) &&
-    lenientDynCastBinding(lowerer, decl)
-  ) {
+  if (ts.isIdentifier(decl.name) && !isVarDeclared(decl) && lenientDynCastBinding(lowerer, decl)) {
     const stmts = lenientCastBindingStatements(lowerer, decl, decl.name.text, isLet, null);
     if (stmts !== null) return { kind: "block", body: stmts, loc: locOf(decl) };
   }

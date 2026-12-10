@@ -56,3 +56,36 @@ try {
   replacementThrew = true;
 }
 console.log(replacementThrew);
+
+// Descriptor flags are read through the same constant evaluator: parentheses,
+// assertions and `!0` keep their boolean value.
+class Cast {}
+interface Cast {
+  m(): number;
+}
+Object.defineProperty(Cast.prototype, "m", {
+  value: function (this: Cast): number {
+    return 1;
+  },
+  writable: (true),
+  configurable: true as boolean,
+});
+const castDescriptor = Object.getOwnPropertyDescriptor(Cast.prototype, "m");
+console.log(castDescriptor?.writable, castDescriptor?.configurable);
+
+// A flag that is not a known constant keeps the ordinary defineProperty
+// path, so its evaluation still runs.
+let flagEvaluated = false;
+function checkFlag(): boolean {
+  flagEvaluated = true;
+  return true;
+}
+class Unpromoted {}
+interface Unpromoted {
+  only(): void;
+}
+Object.defineProperty(Unpromoted.prototype, "only", {
+  value: function (this: Unpromoted): void {},
+  writable: checkFlag(),
+});
+console.log(flagEvaluated);

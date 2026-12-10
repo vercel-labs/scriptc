@@ -7164,6 +7164,8 @@ export class Lowerer {
       checkedTable("classes", () => this.classes.size),
       checkedTable("classBySymbol", () => this.classBySymbol.size),
       checkedTable("prototypeMethodAccesses", () => this.prototypeMethodAccesses.size),
+      checkedTable("installedPrototypeDefines", () => this.installedPrototypeDefines.size),
+      checkedTable("observedInstalledMembers", () => this.observedInstalledMembers.size),
       checkedTable("replacedSymbolMethods", () => this.replacedSymbolMethods.size),
       checkedTable("protocolDispatches", () => this.protocolDispatches.size),
       checkedTable("protocolOwnedBindings", () => this.protocolOwnedBindings.size),

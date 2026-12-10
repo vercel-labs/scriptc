@@ -196,6 +196,47 @@ function memberNameOf(lowerer: Lowerer, expr: ts.Expression): string | null {
   return constantStringKey(lowerer, e);
 }
 
+/** The ToBoolean value a descriptor flag expression has in every run of
+ * the program, or null when it is not a known constant. Parentheses,
+ * assertions, `satisfies`, `!`, and the short-circuit operators over
+ * constants keep their constant value; anything that can run code is
+ * unknown. */
+function constantBoolean(expr: ts.Expression): boolean | null {
+  let e = expr;
+  for (;;) {
+    if (
+      ts.isParenthesizedExpression(e) ||
+      ts.isAsExpression(e) ||
+      ts.isSatisfiesExpression(e) ||
+      ts.isNonNullExpression(e) ||
+      ts.isTypeAssertion(e)
+    ) {
+      e = e.expression;
+      continue;
+    }
+    break;
+  }
+  if (e.kind === ts.SyntaxKind.TrueKeyword) return true;
+  if (e.kind === ts.SyntaxKind.FalseKeyword || e.kind === ts.SyntaxKind.NullKeyword) return false;
+  if (ts.isNumericLiteral(e)) return Number(e.text) !== 0;
+  if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) return e.text.length > 0;
+  if (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.ExclamationToken) {
+    const operand = constantBoolean(e.operand);
+    return operand === null ? null : !operand;
+  }
+  if (ts.isBinaryExpression(e)) {
+    const op = e.operatorToken.kind;
+    if (op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.BarBarToken) {
+      const left = constantBoolean(e.left);
+      if (left === null) return null;
+      const isAnd = op === ts.SyntaxKind.AmpersandAmpersandToken;
+      if (left !== isAnd) return left;
+      return constantBoolean(e.right);
+    }
+  }
+  return null;
+}
+
 /** A literal that runs nothing when the descriptor is evaluated. */
 function sideEffectFreeLiteral(expr: ts.Expression): boolean {
   const e = withoutParenthesesAsSatisfiesNonNull(expr);
@@ -244,17 +285,21 @@ function descriptorValueOf(expr: ts.Expression): {
       continue;
     }
     // The other descriptor fields are evaluated when the call runs. The
-    // promotion drops that evaluation, so only a literal may stand there;
-    // an effectful expression keeps the ordinary defineProperty lowering.
-    if (!sideEffectFreeLiteral(property.initializer)) return null;
+    // promotion drops that evaluation, so an effectful expression keeps the
+    // ordinary defineProperty lowering.
     if (name === "enumerable") {
-      if (property.initializer.kind !== ts.SyntaxKind.FalseKeyword) return null;
+      // An enumerable member is not modeled: only false promotes.
+      if (constantBoolean(property.initializer) !== false) return null;
       continue;
     }
-    if (name !== "configurable" && name !== "writable") return null;
-    if (name === "configurable")
-      configurable = property.initializer.kind === ts.SyntaxKind.TrueKeyword;
-    else writable = property.initializer.kind === ts.SyntaxKind.TrueKeyword;
+    if (name !== "configurable" && name !== "writable") {
+      if (!sideEffectFreeLiteral(property.initializer)) return null;
+      continue;
+    }
+    const flag = constantBoolean(property.initializer);
+    if (flag === null) return null;
+    if (name === "configurable") configurable = flag;
+    else writable = flag;
   }
   return value === null ? null : { fn: value, writable, configurable };
 }

@@ -3520,6 +3520,7 @@ void scr_dyn_trace_v(void *d, ScrTraceVisit visit, void *ctx);
 
 #ifdef SCR_RC_AUDIT
 long scr_dyn_live_count(void);
+long scr_dyn_alloc_count(void);
 #endif
 
 /* Checked-object primitives the dynamic tier's inline caches build on

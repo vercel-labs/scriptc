@@ -194,3 +194,16 @@ test("a type named only by a record's index value survives pruning", () => {
   const out = dropUnusedClassFields(input);
   expect(out.records?.map((record) => record.id).sort()).toEqual(["r0", "r1"]);
 });
+
+test("a metadata-retained type keeps its dependent definitions", () => {
+  const input: IrModule = {
+    ...mod(cls(["unused"]), [set("unused", num(1))]),
+    records: [
+      { id: "r0", fields: [{ name: "inner", type: { kind: "record", shapeId: "r1" } }] },
+      { id: "r1", fields: [{ name: "x", type: F64 }] },
+    ],
+    recordSourcesFolded: ["r0"],
+  };
+  const out = dropUnusedClassFields(input);
+  expect(out.records?.map((record) => record.id).sort()).toEqual(["r0", "r1"]);
+});

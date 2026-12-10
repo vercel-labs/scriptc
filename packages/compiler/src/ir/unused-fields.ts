@@ -328,6 +328,22 @@ function pruneTypes(
   const note = (type: IrType | undefined): void => {
     if (type !== undefined) queue.push(type);
   };
+  // A type the module's metadata retains survives pruning, so its own
+  // dependencies must be traversed too; seeding happens before the fixed
+  // point so a metadata-retained record's fields, union arms and index
+  // value keep their definitions.
+  const contractText = [
+    mod.contracts === undefined ? "" : JSON.stringify(mod.contracts),
+    ...(mod.recordLinks ?? []).flatMap((link) => [link.from, link.to]),
+    ...(mod.recordSourcesFolded ?? []),
+    ...(mod.weakKeys ?? []),
+    ...(mod.foreignElementKeys ?? []),
+    ...(mod.freezableArrays ?? []),
+  ].join("\n");
+  for (const record of mod.records ?? [])
+    if (contractText.includes(record.id)) note({ kind: "record", shapeId: record.id });
+  for (const union of mod.unions ?? [])
+    if (contractText.includes(union.id)) note({ kind: "union", unionId: union.id });
   // Every typed slot outside the record and union definitions themselves:
   // expressions (including temporaries that live only in a value position),
   // statements, locals, parameters, captures, globals and class metadata.
@@ -386,14 +402,6 @@ function pruneTypes(
         break;
     }
   }
-  const contractText = [
-    mod.contracts === undefined ? "" : JSON.stringify(mod.contracts),
-    ...(mod.recordLinks ?? []).flatMap((link) => [link.from, link.to]),
-    ...(mod.recordSourcesFolded ?? []),
-    ...(mod.weakKeys ?? []),
-    ...(mod.foreignElementKeys ?? []),
-    ...(mod.freezableArrays ?? []),
-  ].join("\n");
   const keepRecords = mod.records?.filter(
     (record) => reachableRecords.has(record.id) || contractText.includes(record.id),
   );

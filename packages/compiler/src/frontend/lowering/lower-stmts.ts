@@ -1,5 +1,11 @@
 import { defaultExportSymbolOf } from "./lower-modules.js";
 import { callReturnsReceiverFreeRecord, recordBindingIsRewritten } from "./receiver-reads.js";
+import {
+  assertionInitializerOf,
+  lenientDynCastBinding,
+  lenientDynCastOperand,
+} from "./dyn-cast-bindings.js";
+import { noteDoubleAssertionWarning } from "./expressions/narrowing.js";
 import { funcTypeFromParamShapes } from "./call-signatures.js";
 import {
   cjsEsModuleStampObjectWrite,
@@ -93,7 +99,11 @@ import {
   lowerRecordMemberDelete,
 } from "./expressions/erased-delete.js";
 import { declaresHoistedBinding, staticCondition } from "./static-typeof.js";
-import { conditionRunsNothing, constantCondition } from "./constant-conditions.js";
+import {
+  conditionRunsNothing,
+  constantCondition,
+  pureConstantCondition,
+} from "./constant-conditions.js";
 import {
   builtinPolyfillGuard,
   isBuiltinPolyfillEarlyExit,
@@ -456,7 +466,7 @@ import { fencePerfEntryKeyWalk } from "./builtins/performance.js";
 import { fenceX509KeyWalk } from "./builtins/x509.js";
 import { classGeneratorIterable } from "./class-iterables.js";
 import { iterableUnionOf, lowerForOfIterable } from "./iterable-values.js";
-import { refuseDefinedEnvWrite } from "./builtins/environment.js";
+import { refuseDefinedEnvKey, refuseDefinedEnvWrite } from "./builtins/environment.js";
 import { sharedInitFlagStores } from "./lower-shared-modules.js";
 import { declaredTupleRestStart } from "./tuple-rest.js";
 import { guessedOverloadValue } from "./overload-choice.js";
@@ -2802,7 +2812,7 @@ export function lowerStmt(lowerer: Lowerer, stmt: ts.Statement): IrStmt | IrStmt
       stmt.elseStatement,
       declaresHoistedBinding,
     );
-    const cond: IrExpr =
+    const lowerTest = (): IrExpr =>
       polyfill === null || !polyfill.pure
         ? lowerer.lowerCondition(test)
         : { kind: "boolLit", value: polyfill.value, type: BOOL, loc: locOf(test) };
@@ -2819,6 +2829,13 @@ export function lowerStmt(lowerer: Lowerer, stmt: ts.Statement): IrStmt | IrStmt
       const taken = decided ? stmt.thenStatement : stmt.elseStatement;
       const untaken = decided ? stmt.elseStatement : stmt.thenStatement;
       if (untaken === undefined || !declaresHoistedBinding(untaken)) {
+        // A condition that is pure as well as constant (pureConstantCondition)
+        // runs nothing: lowering it would only rebuild the literal it already
+        // answers, so it is decided before the test lowers.
+        const pure = constant !== null && pureConstantCondition(lowerer, test);
+        const cond: IrExpr = pure
+          ? { kind: "boolLit", value: decided, type: BOOL, loc: locOf(test) }
+          : lowerTest();
         const arm = taken === undefined ? [] : lowerer.lowerScopedBlock(taken);
         const folded: IrStmt =
           constant !== null
@@ -2835,6 +2852,7 @@ export function lowerStmt(lowerer: Lowerer, stmt: ts.Statement): IrStmt | IrStmt
         return leading ? { kind: "block", body: [leading, folded], loc: locOf(stmt) } : folded;
       }
     }
+    const cond = lowerTest();
     // Aliased-typeof narrows (ms's `var type = typeof val` guard): the
     // then-branch lowers under what a TRUE condition proves, the
     // else-branch under a FALSE one — the var/let alias narrowing the
@@ -8533,6 +8551,20 @@ export function lowerVarDecl(
       if (wrapped) return { kind: "assign", localId: g.id, value: wrapped, loc: locOf(decl) };
       return null;
     }
+    // `const x = dynValue as T` whose every use reads a declared member:
+    // the assertion erases, so the global holds the dynamic value
+    // (dyn-cast-bindings.ts).
+    if (ts.isIdentifier(decl.name) && lenientDynCastBinding(lowerer, decl)) {
+      noteDoubleAssertionWarning(lowerer, assertionInitializerOf(decl)!);
+      g.type = DYN;
+      return {
+        kind: "assign",
+        localId: g.id,
+        value: lowerer.lowerExprExpecting(lenientDynCastOperand(decl)!, DYN),
+        ...(g.tdz ? { initializes: true as const } : {}),
+        loc: locOf(decl),
+      };
+    }
     // `const files = pkg.list()`: an undeclared island object stays a
     // handle (lower-node-island.ts), so the binding holds it as dyn, and a
     // binding of a class's prototype view holds the prototype object.
@@ -8860,6 +8892,17 @@ export function lowerVarDecl(
       type.kind === "dyn"
         ? dynUndefinedExpr(locOf(decl))
         : lowerer.unassignedSlotInit(type, locOf(decl));
+    return { kind: "varDecl", localId: local.id, init, loc: locOf(decl) };
+  }
+
+  // `const x = dynValue as T` whose every use reads a declared member:
+  // TypeScript erases the assertion, so the binding holds the dynamic value
+  // and each read answers the member's actual value (dyn-cast-bindings.ts).
+  if (ts.isIdentifier(decl.name) && lenientDynCastBinding(lowerer, decl)) {
+    noteDoubleAssertionWarning(lowerer, assertionInitializerOf(decl)!);
+    const operand = lenientDynCastOperand(decl)!;
+    const init = lowerer.lowerExprExpecting(operand, DYN);
+    const local = lowerer.declareLocal(decl.name, decl.name.text, DYN, isLet);
     return { kind: "varDecl", localId: local.id, init, loc: locOf(decl) };
   }
 
@@ -11101,6 +11144,8 @@ function lowerDeleteStatement(lowerer: Lowerer, expr: ts.DeleteExpression): IrSt
     lowerer.isProcessEnv(target.expression) ||
     heldEnvValueType(lowerer, target.expression) !== null
   ) {
+    if (ts.isElementAccessExpression(target))
+      refuseDefinedEnvKey(lowerer, target.argumentExpression, target);
     // A dynamic key keeps Node's delete trap semantics: a Symbol removes
     // nothing (and never converts), anything else ToStrings first.
     if (

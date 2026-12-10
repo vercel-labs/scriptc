@@ -770,6 +770,33 @@ const DYN_CALLS_ARGUMENT = new Map<IrLibFn, number>([
   ["als.exitRun", 1],
 ]);
 
+/** The path a `provenArrayValue` proof is following, plus the answers it has
+ * already established. fieldStores/localDefs are fixed before the proof runs,
+ * and dynamicallyWritten does not change during it, so a completed local's or
+ * field's answer is reused on every other path that reaches it: a field-store
+ * DAG whose layers share the preceding field is checked once per field instead
+ * of once per path. The two `seen` sets stop a cyclic store or definition graph
+ * from recursing forever, and stay separate (as do the two answer maps) because
+ * a local id and a field name are different namespaces. `cuts` counts the
+ * visits that hit the in-progress path (a cyclic store graph); an answer that
+ * depended on such a visit is path-specific and is not memoized. */
+interface ProvenArrayProof {
+  readonly seenLocals: Set<string>;
+  readonly seenFields: Set<string>;
+  readonly completedLocals: Map<string, boolean>;
+  readonly completedFields: Map<string, boolean>;
+  cuts: number;
+}
+/** A fresh proof state for one array-length receiver. */
+function newProvenArrayProof(): ProvenArrayProof {
+  return {
+    seenLocals: new Set(),
+    seenFields: new Set(),
+    completedLocals: new Map(),
+    completedFields: new Map(),
+    cuts: 0,
+  };
+}
 /** Whether a checked-dynamic expression is proven, from the store sites the module shows, to hold a
  * real array at run time: a fresh array literal, a local assigned once from such a value, or a
  * class field every static and dynamic store to which is such a value. A declared or asserted
@@ -781,8 +808,7 @@ function provenArrayValue(
   fieldStores: ReadonlyMap<string, readonly IrExpr[]>,
   localDefs: ReadonlyMap<string, readonly IrExpr[]>,
   dynamicallyWritten: ReadonlySet<string> | null,
-  seen: Set<string>,
-  memo: ProvenValueMemo,
+  proof: ProvenArrayProof,
 ): boolean {
   switch (expr.kind) {
     case "dynArrLit":
@@ -791,59 +817,66 @@ function provenArrayValue(
     case "dynFrom":
       // A conversion alone does not prove the value is an array: follow the converted
       // expression to a construction site.
-      return provenArrayValue(expr.value, fieldStores, localDefs, dynamicallyWritten, seen, memo);
+      return provenArrayValue(expr.value, fieldStores, localDefs, dynamicallyWritten, proof);
     case "downcast":
     case "unionNarrow":
       // These keep the value's identity; whether that value is an array is decided below.
-      return provenArrayValue(expr.value, fieldStores, localDefs, dynamicallyWritten, seen, memo);
+      return provenArrayValue(expr.value, fieldStores, localDefs, dynamicallyWritten, proof);
     case "varRef": {
+      const completed = proof.completedLocals.get(expr.localId);
+      if (completed !== undefined) return completed;
       // A parameter has no definition in the body, and a local written twice could
       // hold the other value at the store.
       const defs = localDefs.get(expr.localId);
-      const key = `l:${expr.localId}`;
-      const cached = memo.answers.get(key);
-      if (cached !== undefined) return cached;
-      if (defs === undefined || defs.length !== 1 || seen.has(expr.localId)) {
-        if (seen.has(expr.localId)) memo.cuts++;
+      if (defs === undefined || defs.length !== 1) {
+        proof.completedLocals.set(expr.localId, false);
         return false;
       }
-      const cutsBefore = memo.cuts;
-      seen.add(expr.localId);
-      const proven = provenArrayValue(
-        defs[0]!,
-        fieldStores,
-        localDefs,
-        dynamicallyWritten,
-        seen,
-        memo,
-      );
-      seen.delete(expr.localId);
+      // A local already on the path closes a definition cycle, which proves nothing.
+      if (proof.seenLocals.has(expr.localId)) {
+        proof.cuts++;
+        return false;
+      }
+      const cutsBefore = proof.cuts;
+      proof.seenLocals.add(expr.localId);
+      const proven = provenArrayValue(defs[0]!, fieldStores, localDefs, dynamicallyWritten, proof);
+      proof.seenLocals.delete(expr.localId);
       // A proof that consulted the in-progress path is path-specific (the
       // local or field is assumed non-array only while it is being visited);
       // one that never did is fixed by the module's store sites.
-      if (memo.cuts === cutsBefore) memo.answers.set(key, proven);
+      if (proof.cuts === cutsBefore) proof.completedLocals.set(expr.localId, proven);
       return proven;
     }
     case "fieldGet": {
+      // A completed field is answered from the memo: its stores do not change
+      // during a proof, and a repeated subtree would otherwise be rechecked on
+      // every path that reaches it.
+      const completed = proof.completedFields.get(expr.field);
+      if (completed !== undefined) return completed;
       // A dynamic store can replace the field regardless of its declared type, and a
       // store naming that field from any class reaches the same member through a base
       // or subclass view: merge the stores of the name across the module.
-      if (dynamicallyWritten === null || dynamicallyWritten.has(expr.field)) return false;
-      const stores = fieldStores.get(expr.field);
-      const key = `f:${expr.field}`;
-      const cached = memo.answers.get(key);
-      if (cached !== undefined) return cached;
-      if (stores === undefined || stores.length === 0 || seen.has(expr.field)) {
-        if (seen.has(expr.field)) memo.cuts++;
+      if (dynamicallyWritten === null || dynamicallyWritten.has(expr.field)) {
+        proof.completedFields.set(expr.field, false);
         return false;
       }
-      const cutsBefore = memo.cuts;
-      seen.add(expr.field);
+      const stores = fieldStores.get(expr.field);
+      if (stores === undefined || stores.length === 0) {
+        proof.completedFields.set(expr.field, false);
+        return false;
+      }
+      // A field already on the path closes a store cycle, which proves nothing.
+      if (proof.seenFields.has(expr.field)) {
+        proof.cuts++;
+        return false;
+      }
+      const cutsBefore = proof.cuts;
+      proof.seenFields.add(expr.field);
       const proven = stores.every((value) =>
-        provenArrayValue(value, fieldStores, localDefs, dynamicallyWritten, seen, memo),
+        provenArrayValue(value, fieldStores, localDefs, dynamicallyWritten, proof),
       );
-      seen.delete(expr.field);
-      if (memo.cuts === cutsBefore) memo.answers.set(key, proven);
+      proof.seenFields.delete(expr.field);
+      if (proof.cuts === cutsBefore) proof.completedFields.set(expr.field, proven);
       return proven;
     }
     default:
@@ -851,15 +884,6 @@ function provenArrayValue(
   }
 }
 
-/** Completed provenArrayValue answers of one array-length receiver proof.
- * fieldStores/localDefs are fixed before the proof runs, and
- * dynamicallyWritten does not change during it, so each local id and field
- * name answers once; `cuts` counts the visits that hit the in-progress path
- * (a cyclic store graph), whose answers are not memoized. */
-interface ProvenValueMemo {
-  readonly answers: Map<string, boolean>;
-  cuts: number;
-}
 /** Whether a callee handed to a runtime helper is a function of this module
  * boxed where it is written. An adapter closure holds a boxed function of
  * unknown origin, and any other expression can hold a built-in or a
@@ -1045,14 +1069,9 @@ export function dynamicFieldStores(
   // receiver it writes the instance's own `length` property, the same as `dyn.keySet`.
   if (!dynWritesAll)
     for (const receiver of arrayLengthStores)
-      // One memo per receiver: the proof may add "length" to dynWritten when
-      // it fails, so the set is not fixed across receivers.
-      if (
-        !provenArrayValue(receiver, fieldStores, localDefs, dynWritten, new Set(), {
-          answers: new Map(),
-          cuts: 0,
-        })
-      )
+      // One proof state per receiver: the proof may add "length" to dynWritten
+      // when it fails, so the set is not fixed across receivers.
+      if (!provenArrayValue(receiver, fieldStores, localDefs, dynWritten, newProvenArrayProof()))
         dynWritten.add("length");
   return { all: dynWritesAll, names: dynWritten };
 }

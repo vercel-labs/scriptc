@@ -209,3 +209,57 @@ sub.items = gadget;
 console.log((sub as Base).items.length);`);
   expect(names).toContain("length");
 });
+
+/** The object layout line for `className` in an LLVM module. */
+function layoutOf(llvm: string, className: string): string {
+  return new RegExp(`^%sc_o_${className} = type [^\\n]*`, "m").exec(llvm)?.[0] ?? "";
+}
+
+test("an Object.assign target keeps the bag its properties are copied into", async () => {
+  const llvm = await llvmOf(`
+class Base {
+  id: number;
+  constructor(id: number) {
+    this.id = id;
+  }
+}
+const base: any = new Base(1);
+Object.assign(base, { extra: 1 });
+console.log(base.extra);
+`);
+  expect(layoutOf(llvm, "Base")).toContain("%dynProperties");
+});
+
+test("a Reflect.set receiver keeps the bag the property is defined on", async () => {
+  const llvm = await llvmOf(`
+class Base {
+  id: number;
+  constructor(id: number) {
+    this.id = id;
+  }
+}
+const target: Record<string, unknown> = {};
+const base: any = new Base(1);
+Reflect.set(target, "extra", 1, base);
+console.log(base.extra);
+`);
+  expect(layoutOf(llvm, "Base")).toContain("%dynProperties");
+});
+
+test("a Reflect.set through a plain receiver still drops the class target's bag", async () => {
+  const llvm = await llvmOf(`
+class Base {
+  id: number;
+  constructor(id: number) {
+    this.id = id;
+  }
+}
+const target: Record<string, unknown> = {};
+const base: any = new Base(1);
+Reflect.set(target, "extra", 1);
+console.log(base.id);
+`);
+  // The store targets a record, so it reaches no class hierarchy: the class
+  // still drops its bag even though it is boxed and read dynamically.
+  expect(layoutOf(llvm, "Base")).not.toContain("%dynProperties");
+});

@@ -2395,7 +2395,7 @@ function castWhere(lowerer: Lowerer, loc: SrcLoc): string {
  * type cannot have, before any branch of the lowering runs, so the warning
  * covers the erased form (`arr as unknown as Row` is pure typing here) as
  * well as the checked one. */
-function noteDoubleAssertionWarning(
+export function noteDoubleAssertionWarning(
   lowerer: Lowerer,
   expr: ts.AsExpression | ts.TypeAssertion,
 ): void {

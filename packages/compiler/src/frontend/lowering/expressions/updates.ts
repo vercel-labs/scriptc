@@ -651,6 +651,47 @@ export function lowerIncDec(
       : (symbolFieldTarget(lowerer, access) ??
         elementAccessorFieldTarget(lowerer, access, raw) ??
         keyedFieldTarget(lowerer, access, true));
+    // A bracket accessor update on a class instance (`c["value"]++`): the
+    // instance may carry its own accessor, which a program installed with
+    // Object.defineProperty. Node's [[Get]]/[[Set]] consults the receiver's
+    // own descriptor before the class prototype's, while the static
+    // getter call reads the prototype's getter and never sees the own one.
+    // The value is read through the checked-dynamic keyed read (Node's
+    // [[Get]]), and the write goes through the field target, whose accessor
+    // write consults the instance's own descriptor when the program
+    // replaces one (ownAccessorWrite).
+    if (
+      ts.isElementAccessExpression(access) &&
+      target !== null &&
+      (target.container === "accessor" || target.container === "unionMember") &&
+      // Only a name the program may have replaced needs the dynamic path: a
+      // JavaScript source keeps the check for every accessor, and a typed
+      // source takes it only for a name the method census recorded as
+      // defined on an instance (Object.defineProperty) or replaced. A
+      // plain typed accessor update stays on the static getter/setter path.
+      (isJsSourceFile(ts.getSourceFileOfNode(expr)) ||
+        lowerer.prototypeMethodAccesses.has(target.field)) &&
+      lowerer.dynConvertible(raw.type)
+    ) {
+      // The receiver and the key run ONCE, into temporaries: the read and
+      // the write must address the same instance, as Node's single
+      // reference evaluation does.
+      const holder = save(raw, "%incrementAccessorReceiver");
+      const receiver = save(
+        lowerer.coerceInto(access.expression, holder, DYN),
+        "%incrementReceiver",
+      );
+      const key = save(lowerer.lowerExprExpecting(access.argumentExpression, DYN), "%incrementKey");
+      const writeTarget = { ...target, obj: holder };
+      return finish({ kind: "dynKeyGet", value: receiver, key, type: DYN, loc }, (value) =>
+        lowerer.fieldSetStmt(
+          writeTarget,
+          lowerer.coerceInto(access, value, target.fieldType),
+          loc,
+          access,
+        ),
+      );
+    }
     if (target && lowerer.dynConvertible(target.fieldType)) {
       checkDeferredMemberReceiver(lowerer, target, access);
       target.obj = save(target.obj, "%incrementReceiver");
@@ -896,9 +937,19 @@ function ownAccessorWrite(
   if (target.obj.type.kind !== "object") return null;
   const info = lowerer.classes.get(target.className);
   if (!info || info.decl === null || runtimeRooted(info)) return null;
+  // A typed class declares its own accessors on the prototype too, and a
+  // program can install an own descriptor on an instance with
+  // Object.defineProperty; Node's [[Set]] consults it first here as well.
+  // Every JavaScript source keeps the check; a typed source takes it only
+  // for a name the program defines or replaces somewhere (the method
+  // census recorded it), so ordinary accessor writes keep the direct
+  // setter path.
   if (
-    !isJsSourceFile(ts.getSourceFileOfNode(info.decl)) ||
-    !isJsSourceFile(ts.getSourceFileOfNode(blame))
+    !(
+      isJsSourceFile(ts.getSourceFileOfNode(info.decl)) &&
+      isJsSourceFile(ts.getSourceFileOfNode(blame))
+    ) &&
+    !lowerer.prototypeMethodAccesses.has(target.field)
   )
     return null;
   const receiverValue = target.obj;

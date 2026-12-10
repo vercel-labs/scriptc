@@ -648,6 +648,15 @@ export function collectClassMethodMutations(
       if (ts.isStringLiteralLike(key) || ts.isNumericLiteral(key))
         lowerer.noteMethodAccess(String(key.text), call);
     }
+    // A descriptor defined on an INSTANCE (Object.defineProperty(obj, "x",
+    // …)) makes `x` an own property: a compiled accessor write of that name
+    // must consult the instance's own descriptor before the class's
+    // prototype setter, as Node's [[Set]] does.
+    if (single && !prototypeTarget && call.arguments.nodes[1]) {
+      const key = withoutParenthesesAssertionsNonNull(call.arguments.nodes[1]);
+      if (ts.isStringLiteralLike(key) || ts.isNumericLiteral(key))
+        lowerer.noteMethodAccess(String(key.text), call);
+    }
     if (single && call.arguments.nodes[1]) markKey(call.arguments.nodes[1], call, receiver);
     else if (objectMethod === "defineProperties" && call.arguments.nodes[1]) {
       notePrototypeKeys(call.arguments.nodes[1]);

@@ -1641,13 +1641,12 @@ static bool fn_value_is_object(ScrDyn *value) {
   return fn_object_kind(value);
 }
 
-/* The [[Prototype]] of a checked-dynamic object, +1, or NULL. A typed
- * array answers its element class's prototype (the constructors are
- * interned by the bytes unit); a promise answers Object.prototype, the end
- * of the chain it shares with every other object the runtime does not
- * model. `modelled` is false when the runtime has no answer for the
- * native kind: the walk then knows only that every object inherits
- * Object.prototype. */
+/* The [[Prototype]] of a checked-dynamic object, +1, or NULL. `modelled`
+ * is false when the runtime has no prototype lowering for the native kind:
+ * the walk then knows only that every such object inherits Object.prototype.
+ * A genuine exception — a Proxy getPrototypeOf trap, the proxy invariant
+ * check, an island's V8 getter — stays pending; the caller propagates it.
+ * Nothing in this walk clears a pending exception. */
 static ScrDyn *fn_value_prototype(ScrDyn *value, bool *modelled) {
   *modelled = true;
   if (value->kind == SCR_DYN_BYTES) {
@@ -1662,14 +1661,29 @@ static ScrDyn *fn_value_prototype(ScrDyn *value, bool *modelled) {
     return NULL;
   }
   if (value->kind == SCR_DYN_PROMISE) return scr_dyn_object_prototype();
-  ScrDyn *prototype = scr_dyn_get_prototype(value);
-  if (!prototype && scr_exc_pending()) {
-    /* The native kind's prototype has no lowering (a typed array's, a
-     * handle class without one): the refusal is the walk's boundary, not
-     * the program's error. */
-    scr_exc_clear();
+  if (value->kind == SCR_DYN_HANDLE && !scr_ni_dyn_handle(value)) {
+    /* The handle classes the runtime models answer here; a tag without one
+     * has no dyn prototype lowering. No user code runs on this path, so an
+     * unmodelled tag is a walk boundary rather than a program error. */
+    ScrDyn *prototype = scr_dyn_handle_class_ops ? scr_dyn_handle_class_ops->prototype_of(value) : NULL;
+    if (prototype) return prototype;
+    if (value->v.handle.tag == SCR_DYNH_DATE && scr_dyn_date_proto_hook) {
+      prototype = scr_dyn_date_proto_hook();
+      if (prototype) return prototype;
+    }
+    if (value->v.handle.tag == SCR_DYNH_ARRAY_BUFFER && scr_dyn_array_buffer_proto_hook) {
+      prototype = scr_dyn_array_buffer_proto_hook();
+      if (prototype) return prototype;
+    }
+    if (scr_dyn_collection_proto_hook) {
+      prototype = scr_dyn_collection_proto_hook(value);
+      if (prototype) return prototype;
+    }
     *modelled = false;
+    return NULL;
   }
+  ScrDyn *prototype = scr_dyn_get_prototype(value);
+  if (!prototype && !scr_exc_pending()) *modelled = false;
   return prototype;
 }
 
@@ -1697,6 +1711,8 @@ static bool fn_chain_has(ScrDyn *value, ScrDyn *prototype) {
       if (current) scr_dyn_release(current);
       return scr_dyn_is_object_prototype(prototype);
     }
+    /* A pending exception (a Proxy trap or its invariant check) is the
+     * test's own failure: it stays pending and reaches the caller. */
     if (!current) return false;
     if (current->kind == SCR_DYN_NULL || current->kind == SCR_DYN_UNDEF) {
       scr_dyn_release(current);

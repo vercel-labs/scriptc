@@ -1423,6 +1423,7 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   "dyn.bagGet",
   "dyn.bagSet",
   "dyn.defineProperty",
+  "dyn.reflectDefineProperty",
   // The same operations for a descriptor built by an expression; they throw
   // the same TypeErrors, and a getter on the descriptor can throw.
   "dyn.definePropsShapes",

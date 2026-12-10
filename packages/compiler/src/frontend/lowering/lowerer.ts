@@ -7177,6 +7177,11 @@ export class Lowerer {
       checkedTable("classes", () => this.classes.size),
       checkedTable("classBySymbol", () => this.classBySymbol.size),
       checkedTable("prototypeMethodAccesses", () => this.prototypeMethodAccesses.size),
+      // The census records which prototype slots the program replaces with a
+      // non-async function before any unit lowers; their return kinds depend on
+      // it (lower-classes.ts). A replay that finds a different set lowers again
+      // instead of reusing a record.
+      checkedTable("prototypeMethodSyncReplaced", () => this.prototypeMethodSyncReplaced.size),
       checkedTable("replacedSymbolMethods", () => this.replacedSymbolMethods.size),
       checkedTable("protocolDispatches", () => this.protocolDispatches.size),
       checkedTable("protocolOwnedBindings", () => this.protocolOwnedBindings.size),

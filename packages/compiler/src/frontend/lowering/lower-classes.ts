@@ -6658,7 +6658,11 @@ export function genericClassInstanceType(
     .getTypeArguments(ref as ts.TypeReference)
     .slice(0, gci.typeParams.length);
   const mapped: IrType[] = [];
-  const tsArgs: ts.Type[] = [];
+  /** The checker type of each type parameter's argument, index-aligned with
+   * `gci.typeParams`. A parameter whose checker type is unknown here gets
+   * `undefined`: the self-reference below has one only for the parameters
+   * the members bind (literal-sensitive ones). */
+  const tsArgs: (ts.Type | undefined)[] = [];
   if (args.length === gci.typeParams.length) {
     for (const a of args) {
       tsArgs.push(lowerer.typeParamTsResolver(a) ?? a);
@@ -6696,8 +6700,11 @@ export function genericClassInstanceType(
       const b = lowerer.typeParamBindings?.get(tp);
       if (!b) return null;
       mapped.push(b);
-      const bound = lowerer.typeParamTsBindings?.get(tp);
-      if (bound) tsArgs.push(bound);
+      // Push for every parameter so an index still names its own type
+      // parameter. The members bind only literal-sensitive parameters,
+      // and their checker types are the ones the key needs: dropping them
+      // (or shifting the array) would name a second instance for `this`.
+      tsArgs.push(lowerer.typeParamTsBindings?.get(tp));
     }
   }
   // A type parameter that a conditional type in the class depends on
@@ -6707,9 +6714,17 @@ export function genericClassInstanceType(
   // "optional"> would otherwise share one layout. The other parameters get
   // no checker binding, so nothing in the members depends on a literal
   // the key does not carry.
+  //
+  // A parameter is keyed by its checker type whenever this reference knows
+  // one. A reference with an argument list knows every argument; the
+  // `this` reference inside the body knows the bound ones, which are the
+  // same checker types the instantiation was created from. Requiring the
+  // whole argument list here did neither: it dropped the bound types of a
+  // partially bound parameter list, so `this` keyed (and named) a second
+  // instance of the very instantiation being collected.
   gci.literalSensitive ??= literalSensitiveTypeParams(lowerer, gci);
   const sensitive = (i: number): boolean =>
-    tsArgs.length === gci.typeParams.length && gci.literalSensitive!.has(gci.typeParams[i]!);
+    gci.literalSensitive!.has(gci.typeParams[i]!) && tsArgs[i] !== undefined;
   const checkerKey = gci.typeParams
     .map((_, i) => (sensitive(i) ? `#${tsArgs[i]!.id}` : "*"))
     .join(",");

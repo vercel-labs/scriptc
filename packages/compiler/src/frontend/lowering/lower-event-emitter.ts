@@ -836,6 +836,24 @@ function eventNameArg(lowerer: Lowerer, member: string, arg: ts.Expression): IrE
   );
 }
 
+/** Whether a lowered event name can be a symbol's registry key at run time:
+ * `emitter.symName` converts a symbol by identity and `emitter.nameDyn` an
+ * untyped value that may be one, while every other form is real string
+ * storage. The key a symbol converts to is a pointer-backed sentinel only
+ * the native registry operations understand: string operations read its
+ * pointer bytes and its SIZE_MAX length, so it cannot cross a boundary
+ * typed as a string. `emitter.errorMonitor` is string storage, but it
+ * stands for Node's errorMonitor symbol: a string-typed slot would see
+ * the key's printable text where Node passes the symbol. */
+function symbolCapableNameKey(name: IrExpr): boolean {
+  return (
+    name.kind === "libCall" &&
+    (name.fn === "emitter.symName" ||
+      name.fn === "emitter.nameDyn" ||
+      name.fn === "emitter.errorMonitor")
+  );
+}
+
 /** Whether a name that is neither a compile-time key nor a computed name
  * with a constant prefix or suffix reaches the emitter through the bridge
  * typed code uses for untyped receivers (lowerDynamicEmitterOn and
@@ -3784,6 +3802,25 @@ function onRegistrationDispatch(
   const nameNode = args[0]!;
   const listenerNode = args[1]!;
   const name = eventNameArg(lowerer, "on", nameNode);
+  // The slot's event parameter is an ordinary string, while a symbol name
+  // reaches the native registry as a pointer-backed key sentinel that only
+  // the registry operations understand. Refuse such a name at the site that
+  // would hand it to an override, so it can never reach application code as
+  // a string; a registration no override can answer keeps Node's symbol
+  // handling. A checked-dynamic name is refused too: its value may be a
+  // symbol at run time. So is errorMonitor: the override would receive
+  // its key's text rather than the symbol Node passes.
+  if (symbolCapableNameKey(name)) {
+    const declarer = above !== null ? above.def.jsName || above.def.name : null;
+    lowerer.unsupported(
+      "SC1090",
+      nameNode,
+      declarer !== null
+        ? `registering a symbol or checked-dynamic event name that the 'on' override of '${declarer}' cannot carry (the override's event parameter is a string, and a symbol name is a registry key rather than string storage)`
+        : `registering a symbol or checked-dynamic event name where an 'on' override below this receiver may answer (an override's event parameter is a string, and a symbol name is a registry key rather than string storage)`,
+      "register a string event name here, or register the event where no 'on' override can answer",
+    );
+  }
   const listener = lowerer.lowerExpr(listenerNode);
   if (listener.type.kind !== "func" && listener.type.kind !== "dyn") {
     lowerer.noLowering("'on' with a non-function listener", listenerNode);

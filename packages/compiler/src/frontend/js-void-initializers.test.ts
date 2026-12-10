@@ -134,6 +134,22 @@ test("a written cast of an earlier declarator annotates no later one", () => {
   expect(casts(source)!.text).toBe(`var a = /** @type {any} */ (void 0), b = ${CAST};`);
 });
 
+test("an annotation inside an earlier initializer annotates no later declarator", () => {
+  // The `@type` types `a`'s initializer, not the declarators that follow it.
+  expect(casts(`var a = /** @type {number} */ (1), b = void 0;`)!.text).toBe(
+    `var a = /** @type {number} */ (1), b = ${CAST};`,
+  );
+  // The same text inside a string literal is not an annotation either.
+  expect(casts(`var a = "/* @type {number} */", b = void 0;`)!.text).toBe(
+    `var a = "/* @type {number} */", b = ${CAST};`,
+  );
+  expect(casts(`var a = /** @type {number} */ (1), b = 2, c = void 0;`)!.text).toBe(
+    `var a = /** @type {number} */ (1), b = 2, c = ${CAST};`,
+  );
+  // A statement-level annotation still types every declarator of the statement.
+  expect(casts(`/** @type {number} */ var a = 1, b = void 0;`)).toBeNull();
+});
+
 test("serving is idempotent: the served text holds no further declarator", () => {
   const served = shadow(`var a = void 0, b = void 0;\nlet c = void 0;\n`)!;
   expect(casts(served)).toBeNull();

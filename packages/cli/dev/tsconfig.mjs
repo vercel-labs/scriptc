@@ -95,7 +95,27 @@ function mergedOptions(path, seen = new Set()) {
     const inherited = mergedOptions(parentPath, seen);
     options = { ...options, ...inherited.options };
   }
-  options = { ...options, ...document.compilerOptions };
+  const declared = document.compilerOptions ?? {};
+  // A relative baseUrl belongs to the config that declares it: resolve it
+  // there, not against the inheriting config. Paths targets are made
+  // absolute against the baseUrl in effect for this config, so inherited
+  // aliases keep the directory their own config meant.
+  const baseUrl =
+    typeof declared.baseUrl === "string"
+      ? resolve(directory, declared.baseUrl)
+      : (options.baseUrl ?? directory);
+  const paths =
+    declared.paths !== null && typeof declared.paths === "object"
+      ? Object.fromEntries(
+          Object.entries(declared.paths).map(([key, targets]) => [
+            key,
+            (Array.isArray(targets) ? targets : [targets]).map((target) =>
+              typeof target === "string" ? resolve(baseUrl, target) : target,
+            ),
+          ]),
+        )
+      : null;
+  options = { ...options, ...declared, baseUrl, ...(paths === null ? {} : { paths }) };
   return { options, directory };
 }
 
@@ -117,10 +137,13 @@ export function loadProjectResolution(startDirectory) {
   const configPath = findTsconfig(startDirectory);
   if (configPath === null)
     return { configPath: null, baseDirectory: resolve(startDirectory), paths: null };
-  const { options, directory } = mergedOptions(configPath);
-  const baseDirectory = options.baseUrl ? resolve(directory, options.baseUrl) : directory;
+  const { options } = mergedOptions(configPath);
   const paths = options.paths && typeof options.paths === "object" ? options.paths : null;
-  return { configPath, baseDirectory, paths };
+  return {
+    configPath,
+    baseDirectory: typeof options.baseUrl === "string" ? options.baseUrl : dirname(configPath),
+    paths,
+  };
 }
 
 /** The files a path mapping's target may name, in TypeScript's bundler

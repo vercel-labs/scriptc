@@ -247,9 +247,15 @@ async function runOnce(options) {
   const node = await pinnedNode(runOptions, projectRoot);
   const registerPath = join(here, "register.mjs");
   const args = [...nodeFlags(registerPath, {}), entry, ...[...programArgs, ...passthrough]];
-  const env = devEnvironment(projectRoot, runOptions);
+  const env = devEnvironment(projectRoot, runOptions, {
+    SCRIPTC_DEV_TSCONFIG_CWD: dirname(entry),
+  });
   if (values.compare) {
-    const compareEnv = devEnvironment(projectRoot, runOptions, { TZ: "UTC", LANG: "C" });
+    const compareEnv = devEnvironment(projectRoot, runOptions, {
+      TZ: "UTC",
+      LANG: "C",
+      SCRIPTC_DEV_TSCONFIG_CWD: dirname(entry),
+    });
     delete compareEnv["NODE_TEST_CONTEXT"];
     const nodeRun = await runCaptured(node.binary, args, compareEnv);
     const native = await buildAndRun(
@@ -356,8 +362,12 @@ async function runTests(options) {
   };
   const node = await pinnedNode(runOptions, projectRoot);
   const registerPath = join(here, "register.mjs");
-  const args = ["--test", ...nodeFlags(registerPath, runOptions), ...files, ...passthrough];
-  return runInherit(node.binary, args, { env: devEnvironment(projectRoot, runOptions) });
+  // Runner options come before the positional test files; Node treats
+  // everything after a positional file as another positional.
+  const args = ["--test", ...nodeFlags(registerPath, runOptions), ...passthrough, ...files];
+  return runInherit(node.binary, args, {
+    env: devEnvironment(projectRoot, runOptions, { SCRIPTC_DEV_TSCONFIG_CWD: projectRoot }),
+  });
 }
 
 /** Builds `entry` with the scriptc CLI and runs it. Returns null after
@@ -399,6 +409,9 @@ async function buildAndRun(entry, programArgs, projectRoot, options, defineArgs 
 export function scriptcInvocation() {
   const explicit = process.env["SCRIPTC_DEV_SCRIPTC"];
   if (explicit) return { command: explicit, prefix: [] };
+  const launcherFromEnvironment = process.env["SCRIPTC_DEV_LAUNCHER"];
+  if (launcherFromEnvironment)
+    return { command: process.execPath, prefix: [launcherFromEnvironment] };
   const self = fileURLToPath(import.meta.url);
   if (
     process.argv[1] &&
@@ -406,8 +419,9 @@ export function scriptcInvocation() {
     /\.(?:mjs|cjs|js|ts|mts)$/.test(process.argv[1])
   )
     return { command: process.execPath, prefix: [...process.execArgv, process.argv[1]] };
-  const launcher = join(packageRoot, "launcher.mjs");
-  if (existsSync(launcher)) return { command: process.execPath, prefix: [launcher] };
+  const packagedLauncher = join(packageRoot, "launcher.mjs");
+  if (existsSync(packagedLauncher))
+    return { command: process.execPath, prefix: [packagedLauncher] };
   return { command: process.platform === "win32" ? "scriptc.cmd" : "scriptc", prefix: [] };
 }
 

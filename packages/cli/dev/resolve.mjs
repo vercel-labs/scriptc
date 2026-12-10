@@ -31,7 +31,10 @@ function isFile(path) {
 }
 
 function splitSuffix(specifier) {
-  const at = specifier.search(/[?#]/);
+  // A leading `#` is part of a package-import specifier (`#value`), not a
+  // fragment separator.
+  const found = specifier.length > 1 ? specifier.slice(1).search(/[?#]/) : -1;
+  const at = found < 0 ? -1 : found + 1;
   return at < 0
     ? { path: specifier, suffix: "" }
     : { path: specifier.slice(0, at), suffix: specifier.slice(at) };
@@ -233,9 +236,14 @@ function resolveImports(specifier, parentURL, active, readPackage) {
 /** Builds the resolve hook and the project data it shares with the load
  * hook. `shimsRoots` are directories holding experimental/, node/ and
  * threads/, most specific first. */
-export function createResolver({ projectRoot, shimsRoots = [], refusals = new Map() }) {
+export function createResolver({
+  projectRoot,
+  configFrom = projectRoot,
+  shimsRoots = [],
+  refusals = new Map(),
+}) {
   const readPackage = createPackageReader();
-  const project = loadProjectResolution(projectRoot);
+  const project = loadProjectResolution(configFrom);
 
   function refuseBuiltin(specifier) {
     const name = specifier.startsWith("node:") ? specifier.slice(5) : specifier;
@@ -244,6 +252,20 @@ export function createResolver({ projectRoot, shimsRoots = [], refusals = new Ma
     const error = new Error(row.message.replace(`'${row.binding.module}'`, `'${specifier}'`));
     error.code = row.code;
     throw error;
+  }
+
+  function refuseNativeAddon(specifier, url) {
+    if (!url.split(/[?#]/, 1)[0].endsWith(".node")) return url;
+    throw Object.assign(
+      new Error(
+        `native addon '${specifier}' requires Node's addon runtime, which is unavailable in scriptc`,
+      ),
+      { code: "SC2020" },
+    );
+  }
+
+  function resolved(specifier, url) {
+    return { url: refuseNativeAddon(specifier, url), shortCircuit: true };
   }
 
   function resolveFromPath(specifier, parentURL) {
@@ -289,7 +311,7 @@ export function createResolver({ projectRoot, shimsRoots = [], refusals = new Ma
         context.conditions ?? ["node", "import"],
         readPackage,
       );
-      if (imported !== null) return { url: pathToFileURL(imported).href, shortCircuit: true };
+      if (imported !== null) return resolved(specifier, pathToFileURL(imported).href);
     }
     const mapped = matchPathMapping(project.paths, bare);
     if (
@@ -297,46 +319,43 @@ export function createResolver({ projectRoot, shimsRoots = [], refusals = new Ma
       (mapped !== null || bare.startsWith(".") || isAbsolute(bare)) &&
       !/^[A-Za-z][A-Za-z+.-]*:/.test(bare)
     ) {
-      const resolved = resolveFromPath(specifier, context.parentURL);
-      if (resolved !== null) return { url: resolved, shortCircuit: true };
+      const resolvedPath = resolveFromPath(specifier, context.parentURL);
+      if (resolvedPath !== null) return resolved(specifier, resolvedPath);
     }
     const name = packageNameOfSpecifier(bare);
-    if (name !== null) {
+    const requireOnly =
+      context.conditions?.includes("require") === true &&
+      context.conditions?.includes("import") !== true;
+    if (name !== null && name !== "") {
       const found = packageDirectory(name, context.parentURL, readPackage);
       if (found !== null && namesScriptcCondition(found.manifest)) {
         const subpath = "." + bare.slice(name.length);
         const active = context.conditions ?? ["node", "import"];
         const target = resolvePackageExports(found.manifest, subpath, active, found.directory);
-        if (target !== null) return { url: pathToFileURL(target).href, shortCircuit: true };
+        if (target !== null) return resolved(specifier, pathToFileURL(target).href);
       }
       if (Object.hasOwn(SHIM_FILES, bare)) {
         try {
           return nextResolve(specifier, context);
         } catch {
           const shim = shimFile(shimsRoots, bare);
-          if (shim !== null) return { url: pathToFileURL(shim).href, shortCircuit: true };
+          if (shim !== null) return resolved(specifier, pathToFileURL(shim).href);
           throw new Error(
             `${bare} is not installed and scriptc dev found no bundled copy; install it with scriptc, or run npm install ${name}`,
           );
         }
       }
-      if (found === null && mapped === null) {
+      if (found === null && mapped === null && !requireOnly && !bare.startsWith("#")) {
         const error = new Error(`the '${bare}' package (nothing installed resolves it)`);
         error.code = "SC1010";
         throw error;
       }
     } else if (!specifier.startsWith("#")) {
-      const resolved = resolveFromPath(specifier, context.parentURL);
-      if (resolved !== null) return { url: resolved, shortCircuit: true };
+      const resolvedPath = resolveFromPath(specifier, context.parentURL);
+      if (resolvedPath !== null) return resolved(specifier, resolvedPath);
     }
     const result = nextResolve(specifier, context);
-    if (typeof result?.url === "string" && result.url.split(/[?#]/, 1)[0].endsWith(".node"))
-      throw Object.assign(
-        new Error(
-          `native addon '${specifier}' requires Node's addon runtime, which is unavailable in scriptc`,
-        ),
-        { code: "SC2020" },
-      );
+    if (typeof result?.url === "string") refuseNativeAddon(specifier, result.url);
     return result;
   }
 

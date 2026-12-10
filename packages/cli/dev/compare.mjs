@@ -37,7 +37,7 @@ export function normalizeNodeTestOutput(stdout) {
  * "TypeError: message" after its source frame. */
 export function uncaughtHeadline(stderr) {
   const match =
-    /^(?:Uncaught[ \t]+)?([A-Za-z_$][\w$]*(?:Error|Exception))(?:[ \t]*\[[^\]]+\])?:[ \t]*(.*)$/m.exec(
+    /^(?:Uncaught[ \t]+)?([A-Za-z_$][\w$]*(?:Error|Exception)|Error|Exception)(?:[ \t]*\[[^\]]+\])?:[ \t]*(.*)$/m.exec(
       stderr,
     );
   return match === null ? null : `${match[1]}: ${match[2]}`.trimEnd();

@@ -134,7 +134,7 @@ describe("tsconfig resolution", () => {
     });
     const resolution = loadProjectResolution(directory);
     expect(resolution.baseDirectory).toBe(directory);
-    expect(resolution.paths).toEqual({ "@app/*": ["src/*"] });
+    expect(resolution.paths).toEqual({ "@app/*": [join(directory, "src", "*")] });
   });
 
   test("resolves a package's scriptc branch ahead of node, including patterns", () => {
@@ -162,6 +162,20 @@ describe("tsconfig resolution", () => {
     expect(
       resolvePackageExports(manifest, "./missing", ["node", "import", "scriptc"], directory),
     ).toBeNull();
+  });
+
+  test("resolves an inherited relative baseUrl against the config that declares it", () => {
+    const directory = project({
+      "config/base.json": JSON.stringify({
+        compilerOptions: { baseUrl: ".", paths: { "@lib/*": ["lib/*"] } },
+      }),
+      "config/lib/x.ts": "",
+      "tsconfig.json": JSON.stringify({ extends: "./config/base.json" }),
+      "src/app.ts": "",
+    });
+    const resolution = loadProjectResolution(join(directory, "src"));
+    expect(resolution.paths?.["@lib/*"]).toEqual([join(directory, "config", "lib", "*")]);
+    expect(resolution.baseDirectory).toBe(join(directory, "config"));
   });
 
   test("matches exact keys before the longest wildcard key", () => {
@@ -224,9 +238,20 @@ describe("comparison", () => {
 
   test("extracts an uncaught headline from either report", () => {
     expect(uncaughtHeadline("Uncaught RangeError: x\n")).toBe("RangeError: x");
+    expect(uncaughtHeadline("Error: boom\n")).toBe("Error: boom");
+    expect(uncaughtHeadline("Uncaught Exception: boom\n")).toBe("Exception: boom");
     expect(uncaughtHeadline("app.ts:1\nAssertionError [ERR_ASSERTION]: nope\n")).toBe(
       "AssertionError: nope",
     );
+  });
+
+  test("reports different plain Error messages", () => {
+    const node = lane(1, "", "Error: node message\n");
+    const native = lane(1, "", "Uncaught Error: native message\n");
+    const differences = compareLanes(node, native);
+    expect(differences?.[0]?.stream).toBe("stderr");
+    expect(differences?.[0]?.node).toBe("Error: node message");
+    expect(differences?.[0]?.native).toBe("Error: native message");
   });
 
   test("describes the first difference", () => {

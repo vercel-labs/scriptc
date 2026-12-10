@@ -121,6 +121,7 @@ function writeTransform(path, code) {
 /** Installs the hooks. Called by register.mjs in the pinned process. */
 export function registerDevHooks({
   projectRoot,
+  configFrom,
   shimsRoots,
   refusalsPath,
   cacheDirectory,
@@ -129,7 +130,7 @@ export function registerDevHooks({
   if (typeof registerHooks !== "function")
     throw new Error("scriptc dev needs Node.js 24 or newer, for module.registerHooks");
   const refusals = readRefusals(refusalsPath);
-  const { resolve } = createResolver({ projectRoot, shimsRoots, refusals });
+  const { resolve } = createResolver({ projectRoot, configFrom, shimsRoots, refusals });
 
   function load(url, context, nextLoad) {
     if (!url.startsWith("file:")) return nextLoad(url, context);

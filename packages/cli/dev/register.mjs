@@ -18,6 +18,7 @@ if (!Array.isArray(shims) || shims.some((path) => typeof path !== "string"))
 
 registerDevHooks({
   projectRoot: required("SCRIPTC_DEV_PROJECT_ROOT"),
+  configFrom: process.env["SCRIPTC_DEV_TSCONFIG_CWD"] ?? undefined,
   shimsRoots: shims,
   refusalsPath: required("SCRIPTC_DEV_REFUSALS"),
   cacheDirectory: process.env["SCRIPTC_DEV_CACHE_DIR"] ?? null,

@@ -388,18 +388,6 @@ describe("scriptc dev", () => {
     const root = project({
       "project/package.json": JSON.stringify({ type: "module" }),
       "project/app.ts": 'console.log("packed");\n',
-      "fake-native.sh": [
-        "#!/bin/sh",
-        'if [ "$1" = build ]; then',
-        '  out=""',
-        '  while [ $# -gt 0 ]; do if [ "$1" = -o ]; then out="$2"; shift 2; else shift; fi; done',
-        '  printf "#!/bin/sh\\necho packed\\n" > "$out"',
-        '  chmod +x "$out"',
-        "  exit 0",
-        "fi",
-        'printf "native %s\\n" "$*"',
-        "",
-      ].join("\n"),
     });
     const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
     const pkg = join(root, "pkg");
@@ -422,15 +410,36 @@ describe("scriptc dev", () => {
       source: join(repo, "packages/cli/dev"),
       packages: join(repo, "packages"),
     });
-    const fakeNative = join(root, "fake-native.sh");
+    // A materialized native compiler, as the first launcher run would install
+    // it, so `dev --compare` can find this package's own compiler without
+    // scriptc being on PATH.
+    const fakeNative = join(pkg, "bin", "scriptc.exe");
+    writeFileSync(
+      fakeNative,
+      [
+        "#!/bin/sh",
+        'if [ "$1" = build ]; then',
+        '  out=""',
+        '  while [ $# -gt 0 ]; do if [ "$1" = -o ]; then out="$2"; shift 2; else shift; fi; done',
+        '  printf "#!/bin/sh\\necho packed\\n" > "$out"',
+        '  chmod +x "$out"',
+        "  exit 0",
+        "fi",
+        'printf "native %s\\n" "$*"',
+        "",
+      ].join("\n"),
+    );
     execFileSync("chmod", ["+x", fakeNative]);
+    writeFileSync(
+      join(pkg, "bin", "scriptc.exe.json"),
+      JSON.stringify({ schema: "scriptc.native-toolchain.v1", compiler_version: "0.5.2" }),
+    );
     const bin = join(root, ".bin", "scriptc");
     mkdirSync(join(root, ".bin"), { recursive: true });
     symlinkSync("../pkg/launcher.mjs", bin);
     expect(linkNativeBin(pkg, fakeNative)).toBe(true);
 
-    const dev = (args: string[]) =>
-      spawnFile(bin, join(root, "project"), args, { SCRIPTC_DEV_SCRIPTC: fakeNative });
+    const dev = (args: string[]) => spawnFile(bin, join(root, "project"), args);
     const first = await dev(["dev", ...BASE_ARGS, "app.ts"]);
     expect(first.stdout).toBe("packed\n");
     // A non-dev command relinks the bin entry; dev must still route.
@@ -442,6 +451,116 @@ describe("scriptc dev", () => {
     expect(compared.stdout).toContain("matches the scriptc build");
     linkNativeBin(pkg, fakeNative);
     expect((await dev(["dev", ...BASE_ARGS, "app.ts"])).stdout).toBe("packed\n");
+  });
+
+  test("refuses a relative or path-mapped native addon with SC2020", async () => {
+    const relative = project({
+      "package.json": JSON.stringify({ type: "module" }),
+      "addon.node": "",
+      "app.ts": 'import "./addon.node";\n',
+    });
+    const first = await run(relative, [...BASE_ARGS, "app.ts"]);
+    expect(first.code).toBe(1);
+    expect(first.stderr).toContain("SC2020");
+    expect(first.stderr).toContain("native addon './addon.node'");
+
+    const mapped = project({
+      "package.json": JSON.stringify({ type: "module" }),
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { baseUrl: ".", paths: { "@addon": ["addon.node"] } },
+      }),
+      "addon.node": "",
+      "app.ts": 'import "@addon";\n',
+    });
+    const second = await run(mapped, [...BASE_ARGS, "app.ts"]);
+    expect(second.code).toBe(1);
+    expect(second.stderr).toContain("SC2020");
+  });
+
+  test("resolves aliases inherited from a config in another directory", async () => {
+    const directory = project({
+      "package.json": JSON.stringify({ type: "module" }),
+      "config/base.json": JSON.stringify({
+        compilerOptions: { baseUrl: ".", paths: { "@lib/*": ["lib/*"] } },
+      }),
+      "config/lib/value.ts": 'export const value: string = "inherited";\n',
+      "tsconfig.json": JSON.stringify({ extends: "./config/base.json" }),
+      "src/app.ts": 'import { value } from "@lib/value.js";\nconsole.log(value);\n',
+    });
+    const result = await run(directory, [...BASE_ARGS, "src/app.ts"]);
+    expect(result.stderr).toBe("");
+    expect(result.code).toBe(0);
+    expect(result.stdout).toBe("inherited\n");
+  });
+
+  test("uses the entry's nearest tsconfig when it is below the package root", async () => {
+    const directory = project({
+      "package.json": JSON.stringify({ type: "module" }),
+      "pkg/tsconfig.json": JSON.stringify({
+        compilerOptions: { baseUrl: ".", paths: { "@v/*": ["lib/*"] } },
+      }),
+      "pkg/lib/v.ts": 'export const value: string = "nested";\n',
+      "pkg/src/app.ts": 'import { value } from "@v/v.js";\nconsole.log(value);\n',
+    });
+    const result = await run(directory, [...BASE_ARGS, "pkg/src/app.ts"]);
+    expect(result.stderr).toBe("");
+    expect(result.code).toBe(0);
+    expect(result.stdout).toBe("nested\n");
+  });
+
+  test("resolves a package imports entry (#value)", async () => {
+    const directory = project({
+      "package.json": JSON.stringify({
+        type: "module",
+        imports: { "#value": "./value.js" },
+      }),
+      "value.js": 'export const value = "imported";\n',
+      "app.ts": 'import { value } from "#value";\nconsole.log(value);\n',
+    });
+    const result = await run(directory, [...BASE_ARGS, "app.ts"]);
+    expect(result.stderr).toBe("");
+    expect(result.code).toBe(0);
+    expect(result.stdout).toBe("imported\n");
+  });
+
+  test("keeps a require() failure as MODULE_NOT_FOUND", async () => {
+    const directory = project({
+      "package.json": JSON.stringify({ type: "module" }),
+      "app.ts": [
+        'import { createRequire } from "node:module";',
+        "const require = createRequire(import.meta.url);",
+        'try { require("missing-optional-dependency"); }',
+        "catch (error) { console.log(error.code); }",
+        "",
+      ].join("\n"),
+    });
+    const result = await run(directory, [...BASE_ARGS, "app.ts"]);
+    expect(result.stderr).toBe("");
+    expect(result.code).toBe(0);
+    expect(result.stdout).toBe("MODULE_NOT_FOUND\n");
+  });
+
+  test("passes runner options before the test files", async () => {
+    const directory = project({
+      "package.json": JSON.stringify({ type: "module" }),
+      "test/two.test.ts": [
+        'import { test } from "node:test";',
+        'test("first", () => {});',
+        'test("second", () => {});',
+        "",
+      ].join("\n"),
+    });
+    const result = await run(directory, [
+      "test",
+      ...BASE_ARGS,
+      "test/two.test.ts",
+      "--",
+      "--test-name-pattern=first",
+    ]);
+    expect(result.stderr).toBe("");
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("✔ first");
+    expect(result.stdout).not.toContain("second");
   });
 
   test("scriptc dev test runs node:test on the pinned loader", async () => {

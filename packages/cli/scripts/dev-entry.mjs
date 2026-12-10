@@ -9,7 +9,14 @@
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { hostNativePackage } from "./install-native.mjs";
+
+/** The development entry as a URL. A plain absolute path must not be passed
+ * to import(): on Windows `C:\...` reads as a URL with scheme `c:`. */
+export function devEntryUrl(packageRoot) {
+  return pathToFileURL(devEntryPath(packageRoot)).href;
+}
 
 export function devEntryPath(packageRoot) {
   const local = join(packageRoot, "dev", "main.mjs");

@@ -1,9 +1,10 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, test } from "vitest";
 import { stageDev } from "../../../scripts/stage-dev.mjs";
-import { devEntryPath } from "../scripts/dev-entry.mjs";
+import { devEntryPath, devEntryUrl } from "../scripts/dev-entry.mjs";
 import { hostNativePackage } from "../scripts/install-native.mjs";
 
 const temporary: string[] = [];
@@ -71,5 +72,7 @@ describe("staging the development command", () => {
     writeFileSync(join(platform, "package.json"), JSON.stringify({ name: platformName }));
     writeFileSync(join(platform, "dist", "dev", "main.mjs"), "export const main = 1;\n");
     expect(devEntryPath(root)).toBe(join(platform, "dist", "dev", "main.mjs"));
+    expect(devEntryUrl(root)).toBe(pathToFileURL(join(platform, "dist", "dev", "main.mjs")).href);
+    expect(devEntryUrl(root).startsWith("file:")).toBe(true);
   });
 });

@@ -662,8 +662,16 @@ ScrStr *scr_qs_stringify(const ScrDyn *obj, const ScrStr *sep,
   for (size_t i = 0; i < keys->v.arr.len; i++) {
     const ScrStr *k = keys->v.arr.items[i]->v.str;
     ScrDyn *v = qs_member(obj, k);
-    if (!v) { scr_dyn_release(keys); free(fields.data); return NULL; }
+    if (!v) goto fail;
     ScrStr *ks = scr_qs_escape((ScrStr *)k);
+    /* A lone surrogate in the key raises URIError [ERR_INVALID_URI] here:
+     * Node never reaches the next key's read, so stop before any getter
+     * for a later key runs. */
+    if (scr_exc_pending()) {
+      scr_str_release(ks);
+      scr_dyn_release(v);
+      goto fail;
+    }
     if (v->kind == SCR_DYN_ARR) {
       for (size_t j = 0; j < v->v.arr.len; j++) {
         if (fields.len) qb_append(&fields, sep_b, sep_len);
@@ -672,12 +680,26 @@ ScrStr *scr_qs_stringify(const ScrDyn *obj, const ScrStr *sep,
         ScrDyn *item = scr_dyn_arr_at(v, (double)j); /* a hole reads undefined */
         qs_stringify_value(&fields, item);
         scr_dyn_release(item);
+        /* A lone surrogate in an element raises URIError: Node stops
+         * before reading the next element. */
+        if (scr_exc_pending()) {
+          scr_str_release(ks);
+          scr_dyn_release(v);
+          goto fail;
+        }
       }
     } else {
       if (fields.len) qb_append(&fields, sep_b, sep_len);
       qb_append_str(&fields, ks);
       qb_append(&fields, eq_b, eq_len);
       qs_stringify_value(&fields, v);
+      /* A lone surrogate in the value raises URIError: Node stops before
+       * reading the next key. */
+      if (scr_exc_pending()) {
+        scr_str_release(ks);
+        scr_dyn_release(v);
+        goto fail;
+      }
     }
     scr_str_release(ks);
     scr_dyn_release(v);
@@ -688,6 +710,10 @@ ScrStr *scr_qs_stringify(const ScrDyn *obj, const ScrStr *sep,
     return NULL;
   }
   return qb_take(&fields);
+fail:
+  scr_dyn_release(keys);
+  free(fields.data);
+  return NULL;
 }
 
 /* stringify with a custom encodeURIComponent: Node's

@@ -1,0 +1,269 @@
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, test } from "vitest";
+
+const devMain = resolve(dirname(fileURLToPath(import.meta.url)), "../dev/main.mjs");
+const temporary: string[] = [];
+
+function project(files: Record<string, string>): string {
+  const directory = mkdtempSync(join(tmpdir(), "scriptc-dev-project-"));
+  temporary.push(directory);
+  for (const [name, content] of Object.entries(files)) {
+    const path = join(directory, name);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, content);
+  }
+  return directory;
+}
+
+afterEach(() => {
+  for (const directory of temporary.splice(0)) rmSync(directory, { recursive: true, force: true });
+});
+
+function run(
+  cwd: string,
+  args: string[],
+  extraEnv: Record<string, string> = {},
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolveRun, reject) => {
+    const child = spawn(process.execPath, [devMain, ...args], {
+      cwd,
+      env: {
+        ...process.env,
+        SCRIPTC_DEV_CACHE_DIR: join(cwd, ".dev-cache"),
+        NO_COLOR: "1",
+        ...extraEnv,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => (stdout += chunk));
+    child.stderr.on("data", (chunk) => (stderr += chunk));
+    child.on("error", reject);
+    child.on("exit", (code) => resolveRun({ code, stdout, stderr }));
+  });
+}
+
+const BASE_ARGS = ["--node", "system", "--quiet"];
+
+describe("scriptc dev", () => {
+  test("runs a TypeScript entry with bundler extension resolution", async () => {
+    const directory = project({
+      "package.json": JSON.stringify({ type: "module" }),
+      "app.ts": [
+        'import { wordCount } from "./lib/words.js";',
+        'const count: number = wordCount("one two three");',
+        "console.log(`words: ${count}`);",
+        "",
+      ].join("\n"),
+      "lib/words.ts":
+        "export function wordCount(text: string): number {\n  return text.trim().split(/\\s+/).length;\n}\n",
+    });
+    const result = await run(directory, [...BASE_ARGS, "app.ts"]);
+    expect(result.stderr).toBe("");
+    expect(result.code).toBe(0);
+    expect(result.stdout).toBe("words: 3\n");
+  });
+
+  test("loads a .ts file as CommonJS in a CommonJS package", async () => {
+    const directory = project({
+      "package.json": JSON.stringify({ type: "commonjs" }),
+      "lib.ts": "const answer: number = 42;\nmodule.exports = { answer };\n",
+      "main.cjs": 'const { answer } = require("./lib.ts");\nconsole.log(answer);\n',
+    });
+    const result = await run(directory, [...BASE_ARGS, "main.cjs"]);
+    expect(result.stderr).toBe("");
+    expect(result.code).toBe(0);
+    expect(result.stdout).toBe("42\n");
+  });
+
+  test("reuses the per-file transform cache on a second run", async () => {
+    const directory = project({
+      "package.json": JSON.stringify({ type: "module" }),
+      "app.ts": 'console.log("cached");\n',
+    });
+    const first = await run(directory, [...BASE_ARGS, "app.ts"]);
+    expect(first.code).toBe(0);
+    const root = join(directory, ".dev-cache", "transform", "v1");
+    const formats = readdirSync(root);
+    expect(formats).toContain("module");
+    const cached = formats.flatMap((format) => readdirSync(join(root, format)));
+    expect(cached.length).toBeGreaterThan(0);
+    expect(
+      cached.every(
+        (name) =>
+          existsSync(join(root, "module", name)) || existsSync(join(root, "commonjs", name)),
+      ),
+    ).toBe(true);
+    const second = await run(directory, [...BASE_ARGS, "app.ts"]);
+    expect(second.code).toBe(0);
+    expect(second.stdout).toBe("cached\n");
+  });
+
+  test("applies tsconfig paths, the scriptc condition, and the bundled shims", async () => {
+    const directory = project({
+      "package.json": JSON.stringify({ type: "module" }),
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { baseUrl: ".", paths: { "@lib/*": ["lib/*"] } },
+      }),
+      "node_modules/dual/package.json": JSON.stringify({
+        name: "dual",
+        exports: {
+          node: "./node.js",
+          scriptc: "./scriptc.ts",
+          default: "./node.js",
+        },
+      }),
+      "node_modules/dual/node.js": 'export const which = "node";\n',
+      "node_modules/dual/scriptc.ts": 'export const which: string = "scriptc";\n',
+      "app.ts": [
+        'import { two } from "@lib/numbers.js";',
+        'import { which } from "dual";',
+        'import { LifetimeRegion } from "@scriptc/experimental";',
+        "const region = new LifetimeRegion();",
+        "console.log(`${two()} ${which} ${region.run(() => 1)}`);",
+        "",
+      ].join("\n"),
+      "lib/numbers.ts": "export function two(): number {\n  return 2;\n}\n",
+    });
+    const result = await run(directory, [...BASE_ARGS, "app.ts"]);
+    expect(result.stderr).toBe("");
+    expect(result.code).toBe(0);
+    expect(result.stdout).toBe("2 scriptc 1\n");
+  });
+
+  test("refuses a builtin module a build refuses, with its diagnostic code", async () => {
+    const directory = project({
+      "package.json": JSON.stringify({ type: "module" }),
+      "app.ts": 'import vm from "node:vm";\nconsole.log(typeof vm);\n',
+    });
+    const result = await run(directory, [...BASE_ARGS, "app.ts"]);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("SC1010");
+    expect(result.stderr).toContain("node:vm");
+  });
+
+  test("points a stack trace at the TypeScript source", async () => {
+    const directory = project({
+      "package.json": JSON.stringify({ type: "module" }),
+      "app.ts": [
+        "const value: number = 1;",
+        "function boom(): never {",
+        "  throw new Error(`bad ${value}`);",
+        "}",
+        "boom();",
+        "",
+      ].join("\n"),
+    });
+    const result = await run(directory, [...BASE_ARGS, "app.ts"]);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("app.ts:3");
+    expect(result.stderr).toContain("Error: bad 1");
+  });
+
+  test("forwards the arguments after --", async () => {
+    const directory = project({
+      "package.json": JSON.stringify({ type: "module" }),
+      "app.ts": "console.log(JSON.stringify(process.argv.slice(2)));\n",
+    });
+    const result = await run(directory, [...BASE_ARGS, "app.ts", "--", "--port", "3000"]);
+    expect(result.code).toBe(0);
+    expect(result.stdout.trim()).toBe('["--port","3000"]');
+
+    const positional = await run(directory, [...BASE_ARGS, "app.ts", "one", "two"]);
+    expect(positional.code).toBe(0);
+    expect(positional.stdout.trim()).toBe('["one","two"]');
+  });
+
+  test("defines process.env values", async () => {
+    const directory = project({
+      "package.json": JSON.stringify({ type: "module" }),
+      "app.ts": "console.log(process.env.GREETING);\n",
+    });
+    const result = await run(directory, [
+      ...BASE_ARGS,
+      '--define=process.env.GREETING="hello"',
+      "app.ts",
+    ]);
+    expect(result.code).toBe(0);
+    expect(result.stdout).toBe("hello\n");
+  });
+
+  test("finds the entry from package.json", async () => {
+    const directory = project({
+      "package.json": JSON.stringify({ type: "module", scriptc: { entry: "./src/server.ts" } }),
+      "src/server.ts": 'console.log("server");\n',
+    });
+    const result = await run(directory, BASE_ARGS);
+    expect(result.code).toBe(0);
+    expect(result.stdout).toBe("server\n");
+  });
+
+  test("--compare reports a matching build", async () => {
+    const directory = project({
+      "package.json": JSON.stringify({ type: "module" }),
+      "app.ts": 'console.log("hello");\n',
+      "fake-scriptc.sh": [
+        "#!/bin/sh",
+        'out=""',
+        'while [ $# -gt 0 ]; do if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi; done',
+        'printf "#!/bin/sh\\necho hello\\n" > "$out"',
+        'chmod +x "$out"',
+        "",
+      ].join("\n"),
+    });
+    execFileSync("chmod", ["+x", join(directory, "fake-scriptc.sh")]);
+    const result = await run(directory, [...BASE_ARGS, "--compare", "app.ts"], {
+      SCRIPTC_DEV_SCRIPTC: join(directory, "fake-scriptc.sh"),
+    });
+    expect(result.stderr).toBe("");
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("matches the scriptc build");
+  });
+
+  test("--compare reports a different output", async () => {
+    const directory = project({
+      "package.json": JSON.stringify({ type: "module" }),
+      "app.ts": 'console.log("hello");\n',
+      "fake-scriptc.sh": [
+        "#!/bin/sh",
+        'out=""',
+        'while [ $# -gt 0 ]; do if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi; done',
+        'printf "#!/bin/sh\\necho bye\\n" > "$out"',
+        'chmod +x "$out"',
+        "",
+      ].join("\n"),
+    });
+    execFileSync("chmod", ["+x", join(directory, "fake-scriptc.sh")]);
+    const result = await run(directory, [...BASE_ARGS, "--compare", "app.ts"], {
+      SCRIPTC_DEV_SCRIPTC: join(directory, "fake-scriptc.sh"),
+    });
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("native stdout differs");
+  });
+
+  test("scriptc dev test runs node:test on the pinned loader", async () => {
+    const directory = project({
+      "package.json": JSON.stringify({ type: "module" }),
+      "lib/sum.ts": "export function sum(a: number, b: number): number {\n  return a + b;\n}\n",
+      "test/sum.test.ts": [
+        'import { test } from "node:test";',
+        'import assert from "node:assert/strict";',
+        'import { sum } from "../lib/sum.js";',
+        'test("adds", () => { assert.equal(sum(2, 3), 5); });',
+        "",
+      ].join("\n"),
+    });
+    const result = await run(directory, ["test", ...BASE_ARGS]);
+    expect(result.stderr).toBe("");
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("✔ adds");
+    expect(result.stdout).toMatch(/pass 1/);
+  });
+});

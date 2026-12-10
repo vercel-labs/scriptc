@@ -950,6 +950,10 @@ export const CLI_COMMANDS: readonly CliCommand[] = [
           "for the current compiler/SDK/target",
         ],
       },
+      {
+        term: "scriptc cache warm node",
+        help: ["download the pinned Node.js 24 binary for scriptc dev"],
+      },
     ],
     positionals: [
       {
@@ -1095,6 +1099,19 @@ function renderEntries(entries: readonly CliHelpEntry[], column: number): string
   return text;
 }
 
+/** `scriptc dev`, which the `scriptc` launcher answers in its own Node.js
+ * process instead of the native compiler, so it is not one of `CLI_COMMANDS`. */
+const DEV_USAGE: readonly CliHelpEntry[] = [
+  {
+    term: "scriptc dev [file.ts|.js] [options]",
+    help: ["run under pinned Node.js 24 with scriptc checks"],
+  },
+  {
+    term: "scriptc dev test [files...] [options]",
+    help: ["run node:test under pinned Node.js 24 with scriptc checks"],
+  },
+];
+
 /** `scriptc mcp`, which serves the commands above and so is not one of `CLI_COMMANDS`. */
 const MCP_USAGE: CliHelpEntry = {
   term: "scriptc mcp",
@@ -1105,7 +1122,7 @@ const MCP_USAGE: CliHelpEntry = {
 export const USAGE =
   "scriptc — TypeScript/JavaScript to native and WebAssembly executables (experimental)\n\nUsage:\n" +
   renderEntries(
-    [...CLI_COMMANDS.flatMap((command) => command.usage), MCP_USAGE],
+    [...CLI_COMMANDS.flatMap((command) => command.usage), ...DEV_USAGE, MCP_USAGE],
     USAGE_HELP_COLUMN,
   ) +
   "\nOptions:\n" +

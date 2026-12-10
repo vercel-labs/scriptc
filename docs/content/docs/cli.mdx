@@ -2,7 +2,7 @@
 title: "CLI Reference"
 ---
 
-The `scriptc` command has seven subcommands: `build`, `run`, `coverage`, `types`, `cache warm`, `merge-profiles`, and `mcp`. `scriptc --help` prints this summary and the options below, and `scriptc --version` prints the installed version.
+The `scriptc` command has eight subcommands: `build`, `run`, `coverage`, `dev`, `types`, `cache warm`, `merge-profiles`, and `mcp`. `scriptc --help` prints this summary and the options below, and `scriptc --version` prints the installed version.
 
 ```console
 $ scriptc --help
@@ -32,6 +32,7 @@ Usage:
                                             they match
   scriptc cache warm [runtime|tls…]         verify and load precompiled runtime families
                                             for the current compiler/SDK/target
+  scriptc cache warm node                   download the pinned Node.js 24 binary for scriptc dev
   scriptc merge-profiles -o <out.profdata> [--sparse] <profile…>
                                             merge the raw profiles that
                                             --profile-generate runs wrote (or
@@ -39,6 +40,8 @@ Usage:
                                             profile for --profile-use;
                                             --sparse leaves out functions
                                             that never ran (a smaller file)
+  scriptc dev [file.ts|.js] [options]       run under pinned Node.js 24 with scriptc checks
+  scriptc dev test [files...] [options]     run node:test under pinned Node.js 24 with scriptc checks
   scriptc mcp                               serve these commands as MCP tools over stdio
 ```
 
@@ -98,6 +101,49 @@ $ scriptc run fib.ts
 
 Analyzes the program without building it and reports what compiles and what blocks the rest. See [Coverage Reports](/docs/coverage).
 
+## scriptc dev
+
+Runs and tests the project on the Node.js release scriptc pins, with the module resolution and load-time refusals a build applies. Use it as the edit and run loop; use `scriptc build` for the binary you ship.
+
+```console
+$ scriptc dev app.ts
+$ scriptc dev --watch app.ts
+$ scriptc dev test
+```
+
+`scriptc dev` starts the pinned Node.js 24 release with type stripping, the `scriptc` package condition, the nearest `tsconfig.json` `paths`, bundler extension resolution, and the bundled `@scriptc/experimental`, `@scriptc/node` and `@scriptc/threads` implementations. It refuses the builtin modules and native addons a build refuses, with the same diagnostic codes. Positional arguments after the entry file reach the program, and everything after `--` is passed through, including flags:
+
+```console
+$ scriptc dev app.ts -- --port 3000
+```
+
+With no file, it uses `scriptc.entry` from `package.json`, a single `bin` entry, `main`, then `src/index.ts`, `src/main.ts`, `index.ts` or `main.ts`.
+
+`--watch` runs the program again when a project source file changes, leaving out `node_modules`, `.git` and `.scriptc`. A program that exits stays watched; the next edit runs it again. `--no-clear` keeps the terminal contents between restarts.
+
+`scriptc dev test` runs `node --test` with the same loader. Pass test files to select them, or arguments after `--` to the test runner:
+
+```console
+$ scriptc dev test test/parse.test.ts
+$ scriptc dev test -- --test-name-pattern="parse"
+```
+
+`--compare` runs the program twice, once on Node.js and once as the executable `scriptc build` produces, and compares the exit code, stdout and stderr. The two runs use `TZ=UTC` and `LANG=C` and run without `NODE_TEST_CONTEXT`. On a difference it prints the first differing line and exits 1. When either run fails, it compares the uncaught error's class and message rather than the rest of the report, which Node.js and the compiled runtime format differently. It builds the program first, so the host needs the toolchain a build needs.
+
+The pinned release is Node.js 24.22.1. `scriptc dev` looks for it in `--node`, `SCRIPTC_DEV_NODE`, the managed cache, an optional `@scriptc/dev-node-<platform>` package installed by a project, or `node` on `PATH` with that exact version. When none has it, it downloads the official archive once, verifies the SHA-256 compiled into scriptc, and installs only its `bin/node` executable in the cache with an atomic rename. The download is HTTPS only, and `SCRIPTC_NODE_MIRROR` can name another HTTPS mirror; the pinned hash still applies. Node.js publishes no musl builds, so on musl systems point `--node` at a Node.js 24 build from the system package manager. `scriptc cache warm node` performs the download without running a program, for CI and Docker images. A project that never runs `scriptc dev` downloads no Node.js binary, and scriptc has no install scripts.
+
+Options:
+
+- `--watch`: restart the program when a project source file changes.
+- `--compare`: run both ways and compare the output. It cannot be combined with `--watch`.
+- `--define <process.env.NAME=value>`: set an environment variable for the program. The value is a JSON string, as with `scriptc build`. Repeatable.
+- `--node <path|system>`: use a specific Node.js 24 or newer binary. `system` uses the Node.js that runs scriptc when it is 24 or newer, then the first one on `PATH`.
+- `--no-clear`: do not clear the terminal before a watch restart.
+- `--quiet`: suppress the command's own status messages.
+- `-h, --help`: show usage for `scriptc dev` and `scriptc dev test`.
+
+Each file's stripped JavaScript is cached by the file's contents, so an edit transforms only the file that changed. `SCRIPTC_DEV_CACHE_DIR` overrides that cache.
+
 ## scriptc types
 
 Writes and lists [type patches](/docs/dependencies#fix-a-packages-types), the project's fixes for wrong declarations of npm packages.
@@ -119,6 +165,8 @@ commander@^15.0.0
 ## scriptc cache warm
 
 Verifies and loads the installed precompiled runtime objects and vendored libraries, and prints the cache directory. Pass `runtime`, `tls`, or both to select which to warm. Ordinary builds don't need this step. With `--sanitize`, it builds the instrumented runtime objects using a C toolchain.
+
+`scriptc cache warm node` downloads and verifies the pinned Node.js release that `scriptc dev` runs, and prints the executable's path. Use it in a Dockerfile or a CI setup step, so the first development run does not download.
 
 ## scriptc merge-profiles
 
@@ -269,6 +317,18 @@ Each command is one tool: `scriptc_build`, `scriptc_run`, `scriptc_coverage`, `s
 ## Environment variables
 
 <dl>
+  <dt><code>SCRIPTC_DEV_NODE</code></dt>
+  <dd>The Node.js binary `scriptc dev` runs, as a path or <code>system</code> for the <code>node</code> on <code>PATH</code>. The release must be 24 or newer; a different version than the pinned one prints a notice.</dd>
+
+  <dt><code>SCRIPTC_NODE_MIRROR</code></dt>
+  <dd>An HTTPS base URL to download the pinned Node.js archive from instead of <code>nodejs.org</code>. The SHA-256 compiled into scriptc still decides whether the archive is used.</dd>
+
+  <dt><code>SCRIPTC_NODE_CACHE_DIR</code></dt>
+  <dd>The directory the pinned Node.js binaries are installed in. The default is <code>$XDG_CACHE_HOME/scriptc/node</code> when set, <code>$HOME/Library/Caches/scriptc/node</code> on macOS, <code>%LOCALAPPDATA%\scriptc\cache\node</code> on Windows, and <code>$HOME/.cache/scriptc/node</code> elsewhere. When <code>SCRIPTC_CACHE_DIR</code> is set, the default is its sibling <code>node</code> directory.</dd>
+
+  <dt><code>SCRIPTC_DEV_CACHE_DIR</code></dt>
+  <dd>The directory that holds the per-file transform cache of <code>scriptc dev</code>. The default is <code>$XDG_CACHE_HOME/scriptc/dev</code> when set, <code>$HOME/Library/Caches/scriptc/dev</code> on macOS, <code>%LOCALAPPDATA%\scriptc\cache\dev</code> on Windows, and <code>$HOME/.cache/scriptc/dev</code> elsewhere. Each entry is keyed by the file's contents, so an edit misses only that file.</dd>
+
   <dt><code>SCRIPTC_CACHE_DIR</code></dt>
   <dd>Override the persistent build-cache root. By default it is <code>$XDG_CACHE_HOME/scriptc/build</code> when set, <code>$HOME/Library/Caches/scriptc/build</code> on macOS, <code>%LOCALAPPDATA%\scriptc\cache\build</code> on Windows, and <code>$HOME/.cache/scriptc/build</code> elsewhere. Cached frontend results and LLVM artifacts, including the compiled partitions of large executables, are verified against their source, helper, target, and compilation settings. Native outputs also depend on the selected runtime pack and linker inputs. FFI objects, archives, and system libraries relink against their current dependencies. Sanitizer development builds additionally cache instrumented runtime objects and verify external compiler and header inputs. An existing POSIX override must already be private; otherwise caching is bypassed without changing the directory's permissions.</dd>
 

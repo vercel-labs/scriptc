@@ -5878,6 +5878,13 @@ function membersWithReceiverReadingValues(lowerer: Lowerer): ReadonlySet<string>
   const members = new Set<string>();
   const nameOf = (node: ts.Node | undefined): string | null => {
     if (node === undefined) return null;
+    // A computed property name counts when it spells a literal: `{ ["run"]:
+    // function () { … } }` declares the member `run`, exactly as an
+    // uncomputed name does. Any other expression names no member here.
+    if (ts.isComputedPropertyName(node))
+      return ts.isStringLiteralLike(node.expression) || ts.isNumericLiteral(node.expression)
+        ? node.expression.text
+        : null;
     return ts.isIdentifier(node) || ts.isStringLiteralLike(node) ? node.text : null;
   };
   const spellsThis = (expression: ts.Expression): boolean => {

@@ -5327,6 +5327,22 @@ export class Lowerer {
   ): IrExpr | null {
     const source = this.runtimeOptionalSourceValue(node, value);
     if (source?.type.kind !== "union") return null;
+    return this.unionMemberReceiver(node, source, expected, member, action);
+  }
+
+  /** A member receiver over a union value the source shows: evaluate the
+   * value once, throw Node's member-read TypeError for a unit arm, and
+   * extract `expected`. Used for stored optional values and for the union an
+   * assignment, conditional or comma expression carries (`(cache ??= new
+   * Map()).set(k, v)`). Null when the union is not `expected` plus unit arms. */
+  unionMemberReceiver(
+    node: ts.Expression,
+    source: IrExpr,
+    expected: IrType,
+    member: string,
+    action: "read" | "set" = "read",
+  ): IrExpr | null {
+    if (source.type.kind !== "union") return null;
     const def = this.unions.get(source.type.unionId);
     const valueTag = this.armTag(source.type.unionId, expected);
     if (

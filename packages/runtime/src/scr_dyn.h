@@ -267,6 +267,7 @@ typedef enum {
  * objects are pinned above at the values they had (100 to 102), so the two
  * Intl formatters could join without renumbering them. */
 #define SCR_DYNH_NEW_TAGS(Y) \
+  Y(ASYNC_HOOK) /* async_hooks AsyncHook (scr_async_dyn.c) */ \
   Y(ASYNC_RESOURCE) /* async_hooks AsyncResource (scr_async_dyn.c) */ \
   Y(CHILD_CHANNEL) /* subprocess.channel's Control object (scr_child.c) */ \
   Y(CLOSE_EVENT) /* CloseEvent (scr_event_target.c) */ \
@@ -671,7 +672,11 @@ struct ScrDyn {
        * interfaces may request a fresh snapshot with the true arm. */
       void *source_identity;
       ScrDyn *(*source_access)(void *, bool materialize);
-      struct ScrDynObjectIndex *index; /* dictionary mode: optional wide-object lookup; owns no values */
+      /* Dictionary mode: the optional wide-object lookup. Layout mode with
+       * more than one word of slots: the traced-slot bitmap, a block whose
+       * first word is its capacity in words (NULL when no slot holds a
+       * traced value; the two modes never coexist). Owns no values. */
+      struct ScrDynObjectIndex *index;
       /* On a runtime-built class prototype (e.g. url.Url.prototype) and
        * on a compiled class's prototype object: the constructor name
        * (static or immortal text) util.inspect prints for objects
@@ -825,7 +830,11 @@ _Static_assert(sizeof(void *) != 4 || offsetof(ScrDyn, v.arr.length) == 44, "v.a
  * Layouts belong to one thread and live until its runtime state is torn
  * down; they are never owned by a parse region. Each holds one reference
  * to its key's bytes (scr_json.c's shared key storage). */
-#define SCR_LAYOUT_MAX_KEYS (8 * sizeof(size_t))
+/* One byte of ScrLayout.lookup stores slot + 1, so the last index (count - 1)
+ * is 254 and the cap is 255. Wide JSON/CSV rows (128 columns and up) stay in
+ * layout mode, where a property costs one slot word instead of a 48-byte
+ * dictionary entry. */
+#define SCR_LAYOUT_MAX_KEYS 255
 
 typedef struct ScrLayoutKey {
   char *key; /* shared key bytes; one reference belongs to the layout that added it */
@@ -2183,8 +2192,21 @@ void scr_dyn_obj_set(ScrDyn *obj, const char *key, size_t key_len, ScrDyn *value
 void scr_dyn_fn_set_prop(ScrDyn *function, const char *key, size_t key_len, ScrDyn *value);
 void scr_dyn_obj_set_field(ScrDyn *obj, const char *key, size_t key_len, ScrDyn *value);
 ScrDyn *scr_dyn_define_property(ScrDyn *target, ScrDyn *key, ScrDyn *descriptor);
+/* The same operation for the internal callers that carry a
+ * Reflect.defineProperty result (scr_dyn_reflect_define_property and the
+ * handle hooks' table definition): a definition the target or a trap REFUSES
+ * sets `rejected` and keeps its TypeError pending, while every other failure
+ * (an invalid descriptor, an unsupported target, a user getter's or a trap's
+ * own error) does not. `rejected` is NULL when the caller reports every
+ * failure by throwing. */
+ScrDyn *scr_dyn_define_property_impl(ScrDyn *target, ScrDyn *key, ScrDyn *descriptor,
+                                     bool *rejected);
 /* The same, where the descriptor may be any object (scr_dyn_descriptor_snapshot). */
 ScrDyn *scr_dyn_define_property_shapes(ScrDyn *target, ScrDyn *key, ScrDyn *descriptor);
+/* Reflect.defineProperty: the Object.defineProperty operation, answering true
+ * or false, and throwing only the failures a rejected definition does not
+ * cover (an invalid descriptor, an unsupported target, a user getter). */
+bool scr_dyn_reflect_define_property(ScrDyn *target, ScrDyn *key, ScrDyn *descriptor);
 /* ToPropertyDescriptor of any object: a plain object holding the present
  * fields as own data properties (+1), or NULL with an exception pending. */
 ScrDyn *scr_dyn_descriptor_snapshot(const ScrDyn *descriptor);
@@ -2323,8 +2345,8 @@ bool scr_dyn_has_key(const ScrDyn *v, const ScrStr *key);
 /* The `in` operator: scr_dyn_has_key plus members inherited from builtin
  * prototypes and compiled class prototypes. */
 bool scr_dyn_in(const ScrDyn *v, const ScrStr *key);
-/* Bare `typeof v` on a dyn value: the dyn kind's JS answer (+1 string;
- * null answers "object"). Never throws. */
+/* Bare `typeof v` on a dyn value: a +1 string the caller always releases, an
+ * immortal static for the native kinds; null answers "object". Never throws. */
 ScrStr *scr_dyn_typeof(const ScrDyn *d);
 /* Object.prototype.toString.call over the native checked-dynamic tree; +1. */
 ScrStr *scr_dyn_object_tag(const ScrDyn *d);
@@ -2410,6 +2432,19 @@ ScrStr *scr_dyn_string_coerce(const ScrDyn *d);
  * called, their throws propagating) — the WHATWG USVString conversions.
  * Borrows; +1 or NULL with the exception pending. */
 ScrStr *scr_dyn_string_coerce_js(const ScrDyn *d);
+/* Buffer.from's Symbol.toPrimitive lookup for a Date, with the receiver held
+ * across the getter. Node's from() reads the member once for its typeof and,
+ * only when that answer is callable, reads it a second time to call it, so an
+ * accessor runs twice and the second answer is the one called. *present
+ * reports whether the value owns the member at all: a Date without one
+ * inherits Date.prototype's conversion and keeps its class text, while any
+ * own member — a non-callable value, undefined, null, or a getter answering
+ * one of those — shadows it and leaves from()'s own argument validation in
+ * charge. +1 callable second answer; NULL with *present false for an absent
+ * member; NULL with *present true and no exception for a non-callable first
+ * answer; or NULL with the exception pending (a getter threw, or the second
+ * read was no longer callable and threw Node's "is not a function"). */
+ScrDyn *scr_dyn_to_primitive_method(const ScrDyn *value, bool *present);
 ScrStr *scr_regex_replace_callback(ScrStr *subject, ScrRegex *regex, ScrDyn *callback, bool all);
 bool scr_dyn_number_coerce_js(const ScrDyn *d, double *out);
 /* Direct-return ABI wrapper for compiler libCalls: JS ToNumber, or NaN
@@ -2428,6 +2463,10 @@ ScrDyn *scr_dyn_bitwise(const ScrDyn *left, const ScrDyn *right, const ScrStr *o
  * back to its runtime error and the class's stamped preorder interval
  * answers. A dyn value that never came from an error answers false. */
 bool scr_dyn_err_instanceof(const ScrDyn *d, double kind);
+/* The `instanceof` operator's answer against a built-in error class: the
+ * brand test above, or an object whose [[Prototype]] chain reaches the
+ * class's prototype (Object.create over an error prototype). */
+bool scr_dyn_err_instanceof_ordinary(const ScrDyn *d, double kind);
 /* Property read on a checked-dynamic object. Own fields take precedence;
  * runtime Error instances inherit their exact builtin constructor token.
  * The result is owned. */
@@ -3041,8 +3080,11 @@ typedef struct ScrDynHandleOps {
    * properties, `descriptor` read as any descriptor object: the class
    * applies the definition (an added property, or a class accessor's
    * identity rule) or raises Node's TypeError. True when handled (defined
-   * or threw); false to leave the definition to the ordinary path. */
-  bool (*define_own)(void *h, const char *key, size_t key_len, ScrDyn *descriptor);
+   * or threw); false to leave the definition to the ordinary path.
+   * `rejected` marks a TypeError that reports a REJECTED definition (one
+   * Reflect.defineProperty answers false for); NULL when the caller reports
+   * every failure by throwing. */
+  bool (*define_own)(void *h, const char *key, size_t key_len, ScrDyn *descriptor, bool *rejected);
   /* The properties a program set on the handle as a checked object
    * (Node's expando), borrowed; NULL when it has none. The WebIDL stream
    * classes keep their expando here; own-property reflection reads its
@@ -3079,7 +3121,11 @@ typedef struct ScrDynHandlePropsHooks {
   bool (*has_own)(const ScrDyn *handle, const ScrStr *key, bool enumerable_only, bool *out);
   bool (*delete_key)(ScrDyn *handle, const ScrStr *key, bool strict);
   bool (*own_descriptor)(ScrDyn *handle, ScrDyn *key, ScrDyn **out);
-  bool (*define)(ScrDyn *handle, ScrDyn *key, ScrDyn *descriptor, ScrDyn **out);
+  /* The same definition for a handle's table. `rejected` carries the
+   * Reflect.defineProperty result into the table's definition (see
+   * ScrDynHandleOps.define_own); NULL when the caller reports every failure
+   * by throwing. */
+  bool (*define)(ScrDyn *handle, ScrDyn *key, ScrDyn *descriptor, ScrDyn **out, bool *rejected);
   bool (*own_names)(const ScrDyn *handle, ScrDyn **out);
   /* The ScrObjWalk modes private to scr_json.c: keys 0, values 1, entries 2. */
   bool (*objwalk)(const ScrDyn *handle, int mode, ScrDyn **out);
@@ -3438,6 +3484,9 @@ ScrArr *scr_value_strings(const ScrDyn *args, ScrStr *name);
  * to a number as that test does (a symbol throws), and a number keeps a
  * named refusal. Borrows both. */
 ScrStr *scr_value_fs_path(const ScrDyn *value, ScrStr *name, bool descriptor);
+/* getValidatedPath as a value for the fs.promises functions: the path
+ * string, or the error the conversion would throw. Borrows both. */
+ScrDyn *scr_value_fs_path_value(const ScrDyn *value, ScrStr *name);
 /* The property flavor ("The \"options.x\" property must be ...") — the
  * option-bag validators' gate (error.propTypeThrow). Always throws. */
 SCR_COLD void scr_throw_prop_type(const ScrStr *name, const ScrStr *expected, const ScrDyn *got);
@@ -3454,6 +3503,17 @@ const char *scr_dyn_inspect_lite(const ScrDyn *v, char *buf, size_t cap);
  * "Received" half of the empty-view ERR_INVALID_ARG_VALUE messages (+1). */
 ScrStr *scr_dyn_empty_view_inspect(const ScrDyn *value);
 ScrStr *scr_str_inspect_quoted(const ScrStr *s, bool truncate);
+/* The same rendering with util.inspect's default layout (10000-unit input
+ * cap before quote selection, ` +\n  ` joins for a multi-line value, the
+ * "N more characters" trailer, then the 128-unit cap) — the whole of
+ * ERR_INVALID_ARG_VALUE's "Received" tail for a string. */
+ScrStr *scr_str_inspect_value(ScrStr *s);
+/* util.inspect(s) over the program's util.inspect.defaultOptions, which
+ * scr_str_inspect_value uses in place of the built-in layout. The inspect
+ * unit stores it when the program first reads defaultOptions, the only way
+ * those options can differ, so a program that never did links no inspect
+ * code for it. NULL until then. */
+extern SCR_TL ScrStr *(*scr_str_inspect_value_hook)(ScrStr *s);
 /* A ladder's post-validation refuse: throws the compiler-rendered SC2020
  * statement-fence text verbatim (Node's validation errors run first). */
 SCR_COLD void scr_throw_lowering_fence(const ScrStr *msg);
@@ -3491,6 +3551,7 @@ void scr_dyn_trace_v(void *d, ScrTraceVisit visit, void *ctx);
 
 #ifdef SCR_RC_AUDIT
 long scr_dyn_live_count(void);
+long scr_dyn_alloc_count(void);
 #endif
 
 /* Checked-object primitives the dynamic tier's inline caches build on

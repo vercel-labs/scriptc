@@ -14,6 +14,7 @@ import { lowerStaticPrivateAssignment } from "../private-statics.js";
 import { keyedHelperName } from "../stable-names.js";
 import * as ts from "../../ts7/adapter.js";
 import { withoutParentheses } from "../../outer-expressions.js";
+import { bindingNeverReassigned } from "../../binding-writes.js";
 import { stdlibGlobalNameOf } from "../surfaces.js";
 import {
   lowerOptionalIndex,
@@ -23,6 +24,7 @@ import {
 import { cleanFuncAdaptable } from "../coercions/function-adapters.js";
 import { checkedNarrowOperand } from "../coercions/unions.js";
 import { type Lowerer, jsFuncNameOf } from "../lowerer.js";
+import { processStreamMemberOf } from "../builtins/process.js";
 import { refuseCopiedStore } from "../structural-instances.js";
 import { recordMayKeepSource } from "../record-sources.js";
 import { recordStringCall } from "../record-links.js";
@@ -1331,6 +1333,12 @@ export function ensureString(
     const boxed: IrExpr = { kind: "dynFrom", value: e, type: DYN, loc: e.loc };
     return { kind: "toString", operand: boxed, type: STRING, loc: e.loc };
   }
+  if (e.type.kind === "procStream") {
+    // String(stream) / `${stream}`: the stream object's Object.prototype
+    // toString ("[object Object]"), through the boxed handle.
+    const boxed: IrExpr = { kind: "dynFrom", value: e, type: DYN, loc: e.loc };
+    return { kind: "toString", operand: boxed, type: STRING, loc: e.loc };
+  }
 
   if (e.type.kind === "object") {
     // String(err) / `${err}` uses the same dispatch as err.toString().
@@ -2595,6 +2603,22 @@ export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr
     // whose arms all answer alike): a binding an import cycle can reach
     // before its declaration ran keeps its checked read.
     if (test) return withTypeofTestCycleRead(lowerer, expr, test, loc);
+  }
+  // A process stream value (a `const` alias widened to `unknown` included)
+  // is the stream object, never null: `stream === null` folds.
+  if (
+    op === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+    op === ts.SyntaxKind.ExclamationEqualsEqualsToken
+  ) {
+    const negated = op === ts.SyntaxKind.ExclamationEqualsEqualsToken;
+    for (const [side, other] of [
+      [expr.left, expr.right],
+      [expr.right, expr.left],
+    ] as const) {
+      if (!ts.isNullLiteral(withoutParentheses(other))) continue;
+      if (processStreamMemberOf(lowerer, side) === null) continue;
+      return { kind: "boolLit", value: negated, type: BOOL, loc };
+    }
   }
   // `Object.getPrototypeOf(value) === Object.prototype`: the plain-object
   // test, answered from the value's kind (a primitive, a Date, an array or a
@@ -4069,6 +4093,91 @@ function lowerLogicalPair(lowerer: Lowerer, expr: ts.BinaryExpression, left: IrE
       loc,
     };
   }
+  // The CHECKER's type can settle the pair before a shared representation is
+  // chosen. A left operand whose type has only truthy values (`true`, a
+  // non-zero or non-empty literal, an object or a function) answers the
+  // RIGHT operand of `&&` and the LEFT operand of `||`; one whose type has
+  // only falsy values (`false`, `0`, `""`, `null`, `undefined`, and unions
+  // of those) the other way round. JS evaluates the left either way, and
+  // the answered operand is the one the checker typed the pair as, so the
+  // two operand types never need a shared result: a pair like `1 && "x"`
+  // used to have no representation at all (SC1042), and a pair whose result
+  // union the left could not enter through any arm trapped on the left value
+  // (`1 && (c ? "a" : { … })`).
+  const leftTsType = lowerer.typeOf(expr.left);
+  const leftTruthy = truthyValuesOnly(leftTsType);
+  const leftFalsy = falsyValuesOnly(leftTsType);
+  if (
+    leftTruthy !== leftFalsy &&
+    // A literal-only type can be the checker's flow narrowing of a mutable
+    // binding (`let ok = false`) or of a member whose declared type is
+    // broader (`gate.open`), and a closure the checker did not follow can
+    // have written it since that narrowing: the flow type is not the value's
+    // type there, and folding on it would drop the operand the value
+    // actually selects. Only a value whose own type carries the literal
+    // (a `const`, a binding nothing writes, a member declared that narrow)
+    // is folded.
+    !flowTypeOnlyNarrows(lowerer, expr.left) &&
+    // A union-typed left keeps the union lowering below, whose retag and
+    // lift paths already carry a decided left; the fold covers the plain
+    // operands that had no representation there.
+    left.type.kind !== "union" &&
+    // A read that can be absent at run time (an unchecked element read, a
+    // deferred-init field) is typed present: it can still be `undefined`,
+    // and the absent-aware lowering below keeps its fallback reachable.
+    !absentDespiteType(lowerer, expr.left)
+  ) {
+    const and = op === ts.SyntaxKind.AmpersandAmpersandToken;
+    const answersLeft = and === leftFalsy;
+    const resultType = resultHoldingBuilt(
+      lowerer,
+      lowerer.mapTypeOf(lowerer.typeOf(expr)),
+      right.type,
+      op === ts.SyntaxKind.BarBarToken ? left.type : null,
+    );
+    // Leave every pair the existing lowering already carries to it: a
+    // union result that holds both operands is lifted as before, and a
+    // same-kind scalar pair needs no fold. The fold is for the shapes that
+    // used to refuse (SC1042) or trap: a result that is not a union although
+    // the operand kinds differ, and one whose union cannot hold an operand
+    // the old lift would store (`1 && (c ? "a" : { … })` — the left has no
+    // arm there).
+    const holdsBoth =
+      resultType !== null &&
+      conversionKeepsValue(lowerer, left.type, resultType) &&
+      conversionKeepsValue(lowerer, right.type, resultType);
+    const plainScalarPair =
+      left.type.kind === right.type.kind &&
+      (left.type.kind === "f64" || left.type.kind === "string" || left.type.kind === "bool");
+    const uncovered =
+      resultType === null || (resultType.kind === "union" ? !holdsBoth : !plainScalarPair);
+    // `0 && x` and `"" && x` answer the left; `1 || x` and `"x" || x` do
+    // too. The other pairs answer the right operand, after the left runs
+    // for its effects. The shapes match the always-truthy reference branch
+    // below. A result the answered operand cannot enter is left to the old
+    // lowering, which names the conversion it cannot do.
+    if (uncovered && answersLeft) {
+      const answerType = resultType ?? left.type;
+      if (resultType === null || conversionKeepsValue(lowerer, left.type, resultType))
+        return lowerer.coerceInto(expr.left, left, answerType);
+    }
+    if (uncovered && !answersLeft) {
+      const answerType = resultType ?? right.type;
+      if (
+        answerType.kind !== "void" &&
+        (resultType === null || conversionKeepsValue(lowerer, right.type, answerType))
+      ) {
+        const value = lowerer.coerceInto(expr.right, right, answerType);
+        return {
+          kind: "seqExpr",
+          stmts: [{ kind: "exprStmt", expr: left, loc }],
+          result: value,
+          type: answerType,
+          loc,
+        };
+      }
+    }
+  }
   if (left.type.kind === "union" || right.type.kind === "union") {
     // Test the deciding operand in its own representation. The result
     // contains only the values that can survive short-circuit evaluation.
@@ -4676,6 +4785,270 @@ function canBeNonUnitFalsy(type: ts.Type): boolean {
   if (flags & ts.TypeFlags.BigIntLiteral) return (type as ts.BigIntLiteralType).value === BigInt(0);
   if (flags & ts.TypeFlags.Object) return false;
   return true;
+}
+
+/** Whether the checker's literal-only type for `node` is only a flow
+ * narrowing rather than a value the source fixes at compile time. The fold
+ * answers one operand statically, so the operand must be a literal here: see
+ * literalValueAt. */
+function flowTypeOnlyNarrows(lowerer: Lowerer, node: ts.Expression): boolean {
+  // The fold is sound only on a value that IS a compile-time literal at this
+  // point: a literal expression, or a const (or a binding nothing in its file
+  // writes) whose initializer chain reaches one. A literal-only checker type
+  // can also be a flow narrowing of a mutable binding, which a callback, an
+  // `any`-typed write or an await can have changed before the value was
+  // copied — at any depth of const copies — so any value that flows through
+  // one is not literal and the pair keeps the ordinary lowering (SC1042 when
+  // no operand representation fits).
+  return !literalValueAt(lowerer, node, new Set(), lowerer.currentLiteralValueMemo());
+}
+
+/** The checker symbols the literal-value proof has walked, across every pair
+ * and lowering pass since the last read. The proof's work is proportional to
+ * the program when one memo serves the pass (literalValueAt); a regression
+ * test reads this count for chains of different lengths instead of timing
+ * them. */
+let literalValueProofSymbols = 0;
+
+/** The proof symbols walked since the last read. */
+export function takeLiteralValueProofSymbols(): number {
+  const count = literalValueProofSymbols;
+  literalValueProofSymbols = 0;
+  return count;
+}
+
+/** While a test watches (watchLiteralValueProofContexts), the binding context
+ * that proved each memo entry, so the test can see whether a memo handed one
+ * instantiation of a generic body another instantiation's answer. Null in an
+ * ordinary build: the record would hold a symbol per entry for the whole
+ * pass. The context is the identity of the type mapper's memo for it
+ * (Lowerer.currentTypeMemo), which is one object per binding context. */
+let watchedLiteralValueProofContexts: Map<ts.Symbol, object> | null = null;
+
+/** The proof answers a memo handed to a binding context other than the one
+ * that proved them, since the last read. */
+let crossContextLiteralValueReads = 0;
+
+/** Start watching the binding context each literal-value answer is proved
+ * in. The proof reads the active type-parameter bindings, so a memo must
+ * never answer for a context other than the one it proved in
+ * (Lowerer.currentLiteralValueMemo); a regression test reads
+ * takeCrossContextLiteralValueReads for that. */
+export function watchLiteralValueProofContexts(): void {
+  watchedLiteralValueProofContexts = new Map();
+  crossContextLiteralValueReads = 0;
+}
+
+/** The answers a memo handed to another binding context than the one that
+ * proved them since the last read, and stop watching. */
+export function takeCrossContextLiteralValueReads(): number {
+  const count = crossContextLiteralValueReads;
+  watchedLiteralValueProofContexts = null;
+  crossContextLiteralValueReads = 0;
+  return count;
+}
+
+/** A literal expression whose runtime value the source fixes here. */
+function isLiteralAtSource(expr: ts.Expression): boolean {
+  return (
+    expr.kind === ts.SyntaxKind.TrueKeyword ||
+    expr.kind === ts.SyntaxKind.FalseKeyword ||
+    expr.kind === ts.SyntaxKind.NullKeyword ||
+    ts.isStringLiteral(expr) ||
+    ts.isNoSubstitutionTemplateLiteral(expr) ||
+    ts.isNumericLiteral(expr) ||
+    ts.isBigIntLiteral(expr)
+  );
+}
+
+/** Whether `node`'s runtime value is fixed at compile time. Type-only
+ * wrappers and a comma's left operand do not change the value; `!` of a
+ * literal is still literal. An identifier proves itself only through its
+ * initializer, and only a const or a binding its file never writes may be
+ * trusted to hold that initializer; a parameter or import has no such
+ * initializer, and a call, an await or any other expression is not a
+ * literal. `memo` keeps each declaration's answer for the rest of the
+ * binding context (Lowerer.currentLiteralValueMemo: the proof reads the
+ * active type-parameter bindings, so an answer proved inside one
+ * instantiation of a generic body is no other instantiation's answer), and
+ * `seen` is the DFS path being walked, so an initializer chain is proved
+ * once however many pairs read it. */
+function literalValueAt(
+  lowerer: Lowerer,
+  node: ts.Expression,
+  seen: Set<ts.Symbol>,
+  memo: Map<ts.Symbol, boolean>,
+): boolean {
+  let expr = node;
+  for (;;) {
+    if (
+      ts.isParenthesizedExpression(expr) ||
+      ts.isNonNullExpression(expr) ||
+      ts.isAsExpression(expr) ||
+      ts.isTypeAssertion(expr) ||
+      ts.isSatisfiesExpression(expr)
+    ) {
+      expr = expr.expression;
+      continue;
+    }
+    // A comma expression's value is its RIGHT operand; its left runs for
+    // effects only.
+    if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.CommaToken) {
+      expr = expr.right;
+      continue;
+    }
+    break;
+  }
+  if (isLiteralAtSource(expr)) return true;
+  // `undefined`, `NaN` and `Infinity` are non-writable globals: their value
+  // is a literal of the language, and a local shadow resolves to its own
+  // symbol (isStdlibGlobal answers false there).
+  if (
+    ts.isIdentifier(expr) &&
+    (lowerer.isStdlibGlobal(expr, "undefined") ||
+      lowerer.isStdlibGlobal(expr, "NaN") ||
+      lowerer.isStdlibGlobal(expr, "Infinity"))
+  )
+    return true;
+  if (ts.isPrefixUnaryExpression(expr) && expr.operator === ts.SyntaxKind.ExclamationToken)
+    return literalValueAt(lowerer, expr.operand, seen, memo);
+  // A value the source produces HERE as a reference (a call's result, `new`,
+  // an object/array/function literal) is always truthy and cannot have been
+  // narrowed earlier; its contents may change, its truthiness cannot.
+  if (producesReferenceValue(lowerer, expr)) return true;
+  // A nested logical pair whose operands are both literal-valued (or fresh
+  // references) answers one of them, so its own value is literal too: the
+  // chain `(alwaysTrue && one && text) || "unused"` is fixed at the use.
+  // The operands are siblings, not ancestors: the walk removes every symbol
+  // it adds before it returns, so both share the one active set instead of
+  // copying the ancestry at every pair.
+  if (
+    ts.isBinaryExpression(expr) &&
+    (expr.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+      expr.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
+      expr.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken)
+  )
+    return (
+      literalValueAt(lowerer, expr.left, seen, memo) &&
+      literalValueAt(lowerer, expr.right, seen, memo)
+    );
+  if (!ts.isIdentifier(expr)) return false;
+  const symbol = lowerer.checker.getSymbolAtLocation(expr);
+  const declaration = symbol?.valueDeclaration;
+  if (symbol === undefined || declaration === undefined) return false;
+  // A const referenced more than once (a chain where each step uses the
+  // previous one twice) must not expand again per reference: one answer per
+  // declaration, kept for the rest of the binding context, keeps the
+  // analysis linear in the program's size. The `seen` set is the in-progress
+  // DFS path, added on entry and removed in `finally`, so a cycle answers
+  // false instead of recursing and a sibling operand sees the ancestry its
+  // parent had.
+  const cached = memo.get(symbol);
+  if (cached !== undefined) {
+    // A watcher (watchLiteralValueProofContexts) compares the context the
+    // answer was proved in with the one asking for it.
+    const proved = watchedLiteralValueProofContexts?.get(symbol);
+    if (proved !== undefined && proved !== lowerer.currentTypeMemo())
+      crossContextLiteralValueReads++;
+    return cached;
+  }
+  literalValueProofSymbols++;
+  if (seen.has(symbol)) return false;
+  seen.add(symbol);
+  try {
+    let result: boolean;
+    // A parameter's value comes from the caller and an import's from another
+    // module: neither has a literal initializer here.
+    if (!ts.isVariableDeclaration(declaration)) result = false;
+    else {
+      const list = declaration.parent;
+      const isConst = ts.isVariableDeclarationList(list) && (list.flags & ts.NodeFlags.Const) !== 0;
+      // A binding the file writes can hold another value by the time the copy
+      // runs, whatever its initializer says.
+      if (!isConst && !bindingNeverReassigned(lowerer.bindingScope(), symbol, declaration))
+        result = false;
+      else if (declaration.initializer === undefined) result = false;
+      else
+        result =
+          literalValueAt(lowerer, declaration.initializer, seen, memo) ||
+          producesReferenceValue(lowerer, declaration.initializer);
+    }
+    memo.set(symbol, result);
+    if (watchedLiteralValueProofContexts !== null)
+      watchedLiteralValueProofContexts.set(symbol, lowerer.currentTypeMemo());
+    return result;
+  } finally {
+    seen.delete(symbol);
+  }
+}
+
+/** Whether `expr` produces a reference value (object, array, function, map,
+ * set, promise, generator, bytes or record) at the point it runs: a call, a
+ * `new`, or a fresh object/array/function/class literal. Such a value is
+ * truthy whatever its contents do afterwards, and it is not a flow narrowing
+ * of a mutable binding. */
+function producesReferenceValue(lowerer: Lowerer, expr: ts.Expression): boolean {
+  let e = expr;
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  if (
+    !(
+      ts.isCallExpression(e) ||
+      ts.isNewExpression(e) ||
+      ts.isObjectLiteralExpression(e) ||
+      ts.isArrayLiteralExpression(e) ||
+      ts.isFunctionExpression(e) ||
+      ts.isArrowFunction(e) ||
+      ts.isClassExpression(e)
+    )
+  )
+    return false;
+  const type = lowerer.mapTypeOf(lowerer.typeOf(e));
+  if (type === null) return false;
+  switch (type.kind) {
+    case "object":
+    case "array":
+    case "func":
+    case "classval":
+    case "record":
+    case "map":
+    case "set":
+    case "promise":
+    case "generator":
+    case "bytes":
+      return true;
+    default:
+      return false;
+  }
+}
+
+/** Whether EVERY value the checker gives `type` is truthy: `true`, a
+ * non-empty string or non-zero number/bigint literal, an object, a symbol.
+ * A union answers true when all its arms do; `never` has no value at all and
+ * answers false here and for `falsyValuesOnly`, so a `never` operand never
+ * satisfies the exactly-one test the caller makes. */
+function truthyValuesOnly(type: ts.Type): boolean {
+  if (type.isUnionType()) return ts.constituentTypes(type).every(truthyValuesOnly);
+  const flags = type.flags;
+  if (flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Void)) return false;
+  if (flags & ts.TypeFlags.BooleanLiteral) return (type as ts.BooleanLiteralType).value === true;
+  if (flags & ts.TypeFlags.StringLiteral) return (type as ts.StringLiteralType).value !== "";
+  if (flags & ts.TypeFlags.NumberLiteral) return (type as ts.NumberLiteralType).value !== 0;
+  if (flags & ts.TypeFlags.BigIntLiteral) return (type as ts.BigIntLiteralType).value !== BigInt(0);
+  return (flags & (ts.TypeFlags.Object | ts.TypeFlags.ESSymbolLike)) !== 0;
+}
+
+/** Whether EVERY value the checker gives `type` is falsy: the unit types,
+ * `false`, the empty string and the zero literals. A union answers true when
+ * all its arms do. */
+function falsyValuesOnly(type: ts.Type): boolean {
+  if (type.isUnionType()) return ts.constituentTypes(type).every(falsyValuesOnly);
+  const flags = type.flags;
+  if (flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Void)) return true;
+  if (flags & ts.TypeFlags.BooleanLiteral) return (type as ts.BooleanLiteralType).value === false;
+  if (flags & ts.TypeFlags.StringLiteral) return (type as ts.StringLiteralType).value === "";
+  if (flags & ts.TypeFlags.NumberLiteral) return (type as ts.NumberLiteralType).value === 0;
+  if (flags & ts.TypeFlags.BigIntLiteral) return (type as ts.BigIntLiteralType).value === BigInt(0);
+  return false;
 }
 
 function lowerAbsenceAwareOrChain(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr | null {

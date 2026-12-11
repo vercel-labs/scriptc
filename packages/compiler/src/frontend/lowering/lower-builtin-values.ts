@@ -73,6 +73,8 @@ const PROTOTYPE_METHODS: Record<string, readonly string[]> = {
     "trimEnd",
     "trimLeft",
     "trimRight",
+    "isWellFormed",
+    "toWellFormed",
   ],
   Number: ["toString", "valueOf"],
   Object: ["hasOwnProperty", "propertyIsEnumerable", "toString", "valueOf"],
@@ -694,7 +696,10 @@ function moduleValue(lowerer: Lowerer, module: string, loc: SrcLoc): IrExpr {
         add(member, moduleMemberUnsupported(module, key, loc));
         continue;
       }
-      const worker = module === "worker_threads" ? lowerWorkerMetadata(lowerer, member, loc) : null;
+      // This builds the module object's member table; the program reads a
+      // member only when it names one, so the table does not set the fact.
+      const worker =
+        module === "worker_threads" ? lowerWorkerMetadata(lowerer, member, loc, true) : null;
       const value = builtinModuleConstOf(lowerer, module, member);
       if (worker) add(member, worker);
       else if (value !== undefined) add(member, builtinConstLit(value, loc));
@@ -708,7 +713,7 @@ function moduleValue(lowerer: Lowerer, module: string, loc: SrcLoc): IrExpr {
     }
     if (module === "worker_threads") {
       for (const member of ["isInternalThread", "parentPort", "workerData"])
-        add(member, lowerWorkerMetadata(lowerer, member, loc)!);
+        add(member, lowerWorkerMetadata(lowerer, member, loc, true)!);
     }
     // A path family, like node:sea, is the whole of Node's object, so
     // another key is absent there too.
@@ -892,6 +897,10 @@ export function lowerBuiltinLoaderValue(lowerer: Lowerer, loc: SrcLoc, held = fa
   // the program asked for `process`, not for the loader, and holding it
   // decides nothing (settleLoaderShareEnv).
   if (!held) lowerer.usesWorkers = true;
+  // Spelled, the loader can hand the program worker_threads at run time and
+  // it can construct a Worker through it: compiled code can then run on
+  // another thread.
+  if (!held) lowerer.workerThreads = true;
   const cacheKey = "%builtin.process.getBuiltinModule";
   let name = lowerer.builtinCallableValueFns.get(cacheKey);
   if (!name) {

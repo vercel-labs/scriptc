@@ -183,6 +183,10 @@ export const dynSignatures = defineLibFnSignatures({
    * object and reads each field through [[HasProperty]] and [[Get]]. */
   "dyn.definePropsShapes": { argTypes: [DYN, DYN], result: DYN },
   "dyn.definePropertyShapes": { argTypes: [DYN, DYN, DYN], result: DYN },
+  /** Reflect.defineProperty: the definition above, answering true or false;
+   * a rejected definition is false, and an invalid descriptor or a user
+   * getter's error still throws. */
+  "dyn.reflectDefineProperty": { argTypes: [DYN, DYN, DYN], result: BOOL },
   "dyn.objCreateWithPropertiesShapes": { argTypes: [DYN, DYN], result: DYN },
   "dyn.getOwnPropertyDescriptor": { argTypes: [DYN, DYN], result: DYN },
   "dyn.arrayProtoCall": { argTypes: [DYN, STRING, DYN], result: DYN },
@@ -228,6 +232,12 @@ export const dynSignatures = defineLibFnSignatures({
    * no file system state, so it is not an ambient operation (the fs call
    * that takes the path is). */
   "dyn.validateFsPath": { argTypes: [DYN, STRING, BOOL], result: STRING },
+  /** getValidatedPath as a value over an untyped path of an fs.promises
+   * function (JavaScript sources): [value, Node's parameter name]. A
+   * string, a URL or a Uint8Array answers its path; anything else answers
+   * Node's ERR_INVALID_ARG_TYPE as a value, so the call rejects the
+   * returned promise instead of throwing. Never throws. */
+  "dyn.validateFsPathValue": { argTypes: [DYN, STRING], result: DYN },
   /** markAsUncloneable(value) (scr_json.c; the value borrowed). */
   "dyn.markUncloneable": { argTypes: [DYN], result: VOID },
   "dyn.this": { argTypes: [], result: DYN },

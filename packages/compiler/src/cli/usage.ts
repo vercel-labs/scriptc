@@ -31,6 +31,7 @@ export const CLI_OPTIONS = {
   range: { type: "string" },
   "dry-run": { type: "boolean", default: false },
   "keep-llvm": { type: "boolean", default: true },
+  debug: { type: "string" },
   "emit-ir": { type: "boolean", default: false },
   "emit-lowered": { type: "string" },
   "from-lowered": { type: "string" },
@@ -187,9 +188,10 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
           "native optimization posture (default: release/-O2). dev",
           "uses -O0, source breakpoints, and cached LLVM object shards;",
           "macOS executable builds also produce an adjacent .dSYM.",
-          "speed trades larger executables and longer builds for",
-          "faster programs (runtime inlining, inline reference",
-          "counting, cache-line-aligned runtime code on x86-64)",
+          "speed uses -O3 and trades larger executables and longer",
+          "builds for faster programs (runtime inlining, inline",
+          "reference counting, cache-line-aligned runtime code on",
+          "x86-64)",
         ],
       },
     ],
@@ -367,6 +369,18 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
     entries: [
       { term: "--keep-llvm", help: ["keep generated LLVM IR beside the executable (default)"] },
       { term: "--no-keep-llvm", help: ["delete generated LLVM IR after compiling"] },
+    ],
+  },
+  debug: {
+    entries: [
+      {
+        term: "--debug <mode>",
+        help: [
+          "debug info in dev builds: line-tables (default) keeps",
+          "source lines for breakpoints and stepping; full adds",
+          "local variables and types for debugger inspection",
+        ],
+      },
     ],
   },
   "emit-ir": {
@@ -726,6 +740,7 @@ const EXECUTABLE_OPTIONS: readonly CliOptionName[] = [
   "backend",
   "optimization",
   "strip",
+  "debug",
   "static",
   "windows-subsystem",
   "detached-exit",
@@ -853,9 +868,13 @@ export const CLI_COMMANDS: readonly CliCommand[] = [
           "contract sidecar JSON beside the archive",
         ],
       },
+      {
+        term: "scriptc build --lib --profile <p.json> --print=diagnostics",
+        help: ["write the versioned JSON diagnostics envelope to stdout"],
+      },
     ],
     positionals: [],
-    options: ["profile", "out", "emit-ir", "sanitize", "keep-llvm"],
+    options: ["profile", "out", "emit-ir", "sanitize", "keep-llvm", "print"],
     toleratedOptions: [
       "libnode",
       "shape-overlay",
@@ -864,6 +883,43 @@ export const CLI_COMMANDS: readonly CliCommand[] = [
       "wasm",
     ],
     requiredOptions: ["profile"],
+    diagnostics: true,
+    effect: "write",
+  },
+  {
+    name: "build-ir",
+    argv: ["build-ir"],
+    usage: [
+      {
+        term: "scriptc build-ir <envelope.json> -o <out> [options]",
+        help: [
+          "build a native binary or object from an",
+          "external IR envelope, validating it first",
+        ],
+      },
+    ],
+    positionals: [
+      {
+        name: "envelope",
+        summary: "the external IR envelope (UTF-8 JSON, or the framed binary form)",
+        required: true,
+        variadic: false,
+      },
+    ],
+    options: [
+      "out",
+      "emit",
+      "optimization",
+      "strip",
+      "static",
+      "windows-subsystem",
+      "target-cpu",
+      "sanitize",
+      "ffi",
+      "keep-llvm",
+    ],
+    toleratedOptions: [],
+    requiredOptions: ["out"],
     diagnostics: false,
     effect: "write",
   },

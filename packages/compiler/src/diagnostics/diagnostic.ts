@@ -1225,6 +1225,7 @@ export function ffiBindingDiag(name: string, detail: string, loc: SrcLoc): ScrDi
 export function ffiUnusedBindingDiag(name: string, loc: SrcLoc): ScrDiagnostic {
   return {
     code: "SC5005",
+    severity: "warning",
     message: `FFI manifest binding '${name}' is not declared in this program, so it is not bound`,
     loc,
     hint:
@@ -1364,7 +1365,7 @@ export const UNSUPPORTED: Record<string, UnsupportedEntry> = {
   SC1042: {
     feature: "logical operators on mixed operand types",
     milestone: "later",
-    hint: "give both operands the same type (number, string, or boolean)",
+    hint: "a left operand the checker proves truthy or falsy compiles (the pair answers the operand JS picks); a result with no representable type — a `never` operand or an unmappable union — still stops here",
   },
   SC1043: { feature: "comparing non-number, non-string values", milestone: "M1" },
   SC1045: {

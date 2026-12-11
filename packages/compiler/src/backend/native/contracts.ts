@@ -527,11 +527,22 @@ export interface CcOptions {
   onArtifactReady?: (artifact: ValidatedNativeArtifact) => Promise<void>;
 }
 
+/** Whether a link applied the symbol ordering file the program needed. A
+ * local link that could not select lld drops the order and warns; CI treats
+ * that drop as an error, so a cache entry that records it must not answer a
+ * CI build. */
+export interface NativeSymbolOrderState {
+  required: boolean;
+  applied: boolean;
+}
+
 /** Native dependency proof attached to an executable frontend-cache entry.
  * compileC produces this only after its strict local/CAS validation succeeds;
  * the early reader replays it before restoring the final executable. */
 export interface ValidatedNativeArtifact {
   dependencies: NativeArtifactDependency[];
+  /** Set when the link had a symbol ordering file to apply. */
+  symbolOrder?: NativeSymbolOrderState;
 }
 
 export interface LibArchiveOptions {

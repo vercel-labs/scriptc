@@ -3909,9 +3909,19 @@ static void scr_child_exit_snapshot_release(ScrChildExitEntry *snapshot, size_t 
 
 /* 'close' runs in the spawn() call's context. */
 static void scr_child_fire_close(ScrChild *c) {
-  ScrAlsCtx *prev = scr_als_dispatch_enter(c->als);
+  /* Close is the child's last terminal event: drop the spawn() call's
+   * AsyncLocalStorage snapshot. The inner path drops the registry's
+   * reference and may free the child, so hold one across the listener run
+   * and take the snapshot out of its field before releasing it: the field
+   * has exactly one owner, and a freed child is never read. */
+  scr_child_retain(c);
+  ScrAlsCtx *als = c->als;
+  c->als = NULL;
+  ScrAlsCtx *prev = scr_als_dispatch_enter(als);
   scr_child_fire_close_in(c);
   scr_als_dispatch_leave(prev);
+  scr_als_ctx_release(als);
+  scr_child_release(c);
 }
 
 static void scr_child_fire_close_in(ScrChild *c) {
@@ -4089,6 +4099,9 @@ static void scr_child_settle_in(ScrChild *c) {
   scr_child_drop_terminal_listeners(c);
   if (c->n_close == 0) {
     c->close_done = true;
+    ScrAlsCtx *als = c->als;
+    c->als = NULL;
+    scr_als_ctx_release(als);
     scr_child_release(c); /* the settle registry's reference */
   } else if (scr_child_close_ready(c)) {
     scr_child_fire_close(c);
@@ -8224,9 +8237,19 @@ static void scr_child_exit_snapshot_release(ScrChildExitEntry *snapshot, size_t 
 
 /* 'close' runs in the spawn() call's context. */
 static void scr_child_fire_close(ScrChild *c) {
-  ScrAlsCtx *prev = scr_als_dispatch_enter(c->als);
+  /* Close is the child's last terminal event: drop the spawn() call's
+   * AsyncLocalStorage snapshot. The inner path drops the registry's
+   * reference and may free the child, so hold one across the listener run
+   * and take the snapshot out of its field before releasing it: the field
+   * has exactly one owner, and a freed child is never read. */
+  scr_child_retain(c);
+  ScrAlsCtx *als = c->als;
+  c->als = NULL;
+  ScrAlsCtx *prev = scr_als_dispatch_enter(als);
   scr_child_fire_close_in(c);
   scr_als_dispatch_leave(prev);
+  scr_als_ctx_release(als);
+  scr_child_release(c);
 }
 
 static void scr_child_fire_close_in(ScrChild *c) {
@@ -8399,6 +8422,9 @@ static void scr_child_settle_in(ScrChild *c) {
   scr_child_drop_terminal_listeners(c);
   if (c->n_close == 0) {
     c->close_done = true;
+    ScrAlsCtx *als = c->als;
+    c->als = NULL;
+    scr_als_ctx_release(als);
     scr_child_release(c); /* the settle registry's reference */
   } else if (scr_child_close_ready(c) && !scr_child_stream_ended_now(c->out_stream) &&
              !scr_child_stream_ended_now(c->err_stream)) {
@@ -10427,6 +10453,7 @@ static void scr_ipc_fire_send_callbacks(ScrIpc *ipc) {
   }
 }
 
+static void scr_ipc_drop_stream_ctx(ScrIpc *ipc);
 static void scr_ipc_fire_disconnect_in(ScrIpc *ipc);
 
 /* 'disconnect' runs in the channel's creation context. */
@@ -10434,6 +10461,13 @@ static void scr_ipc_fire_disconnect(ScrIpc *ipc) {
   ScrAlsCtx *prev = scr_als_dispatch_enter(ipc->als);
   scr_ipc_fire_disconnect_in(ipc);
   scr_als_dispatch_leave(prev);
+  /* The channel's last event has been delivered: its creation-time context
+   * (which a request-scoped Set of children can reach) goes with it. */
+  if (ipc->disconnect_emitted) {
+    scr_als_ctx_release(ipc->als);
+    ipc->als = NULL;
+    scr_ipc_drop_stream_ctx(ipc);
+  }
 }
 
 static void scr_ipc_fire_disconnect_in(ScrIpc *ipc) {
@@ -10548,14 +10582,37 @@ static void scr_ipc_deliver(void) {
 /* The reaped child's channel: everything it wrote before exiting is
  * readable now, so read it and deliver its messages, and the
  * 'disconnect' an EOF read schedules, before 'exit'. */
+/* The channel's own handles captured the creation-time context too: its
+ * reader (message bytes) and writer (send bytes) each hold a snapshot. Once
+ * the channel is done no stream event runs in them, so drop them with the
+ * channel's own snapshot. */
+static void scr_ipc_drop_stream_ctx(ScrIpc *ipc) {
+  if (!ipc) return;
+  if (ipc->reader) {
+    scr_als_ctx_release(ipc->reader->als);
+    ipc->reader->als = NULL;
+  }
+  if (ipc->writer) {
+    scr_als_ctx_release(ipc->writer->als);
+    ipc->writer->als = NULL;
+    scr_als_ctx_release(ipc->writer->end_als);
+    ipc->writer->end_als = NULL;
+  }
+}
+
 static void scr_ipc_settle(ScrIpc *ipc) {
   if (ipc == NULL) return;
   if (!ipc->armed) {
     /* No 'message' or 'disconnect' listener ever armed the reader, so
      * nothing observes the pipe's EOF; the child's exit closed its end
-     * all the same, and Node's channel reads null from 'exit' on. */
+     * all the same, and Node's channel reads null from 'exit' on. No
+     * listener can run in the channel's creation context after this, so
+     * release the snapshot with it. */
     ipc->connected = false;
     ipc->eof = true;
+    scr_als_ctx_release(ipc->als);
+    ipc->als = NULL;
+    scr_ipc_drop_stream_ctx(ipc);
     return;
   }
   scr_child_stream_drain_now(ipc->reader);
@@ -10564,6 +10621,9 @@ static void scr_ipc_settle(ScrIpc *ipc) {
    * even when the pipe's EOF has not been read yet; on macOS the read ordering otherwise leaves it connected and
    * a send issued from the 'exit' listener reports success. */
   ipc->connected = false;
+  /* The reader/writer snapshots die with the channel's events: the exit
+   * settles the channel, and no further stream callback uses them. */
+  scr_ipc_drop_stream_ctx(ipc);
 }
 
 /* Node's 'close' waits for the channel's EOF read, not for 'disconnect':
@@ -10747,6 +10807,122 @@ void scr_process_ipc_off_message(ScrClosure *cb) {
 void scr_process_ipc_off_disconnect(ScrClosure *cb) {
   if (scr_process_ipc == NULL) return;
   scr_ipc_remove_disconnect(scr_process_ipc, cb);
+}
+
+/* ── process listeners introspection over the IPC registries ──────────
+ * process.listeners/listenerCount/removeAllListeners see the channel's
+ * 'message' and 'disconnect' listeners (the introspection entry points live
+ * in the dyn-async unit, so these are installed through a hook when this
+ * unit is linked). Removing every listener drops the callbacks and unrefs
+ * the channel, as Node does, so a child whose listeners are gone can exit. */
+
+static bool scr_ipc_name_is(const ScrStr *name, const char *literal) {
+  size_t len = strlen(literal);
+  return name->len == len && memcmp(name->data, literal, len) == 0;
+}
+
+/* A listeners() value for a channel listener. Its own fn is the adapter the
+ * runtime dispatches through (the compiler's typed message thunk, or the
+ * disconnect listener's compiled fn); caps[0] holds the compiled listener
+ * that adapter/invocation needs. The wrapper adopts the listener's identity
+ * root, so it is the same JS function Node answers. */
+static ScrDyn *scr_ipc_listener_value(ScrClosure *cb, void *fn, uint32_t arity,
+                                      ScrDynThunk thunk) {
+  ScrClosure *wrapper = scr_closure_new(fn, 1);
+  ScrBox *box = scr_box_new(SCR_BOX_FUNC);
+  scr_box_set_ref(box, scr_closure_retain(cb));
+  wrapper->caps[0] = box;
+  scr_closure_adopt_identity(wrapper, cb, arity);
+  return scr_dyn_new_func(wrapper, thunk, arity, arity == 1 ? "(message)" : "()", NULL);
+}
+
+static ScrDyn *scr_ipc_message_listener_call(ScrClosure *clo, ScrDyn *const *args,
+                                              size_t argc) {
+  ScrDyn *message = argc > 0 && args[0] != NULL ? args[0] : scr_dyn_undefined();
+  ScrClosure *target = scr_box_get_ref(clo->caps[0]);
+  if (target != NULL) {
+    // Through the registered adapter: it converts and checks the dynamic
+    // message by the listener's declared parameter, as real dispatch does.
+    ((ScrIpcMessageFn)clo->fn)(target, message);
+    scr_closure_release(target);
+  }
+  return scr_dyn_retain(scr_dyn_undefined());
+}
+
+static ScrDyn *scr_ipc_disconnect_listener_call(ScrClosure *clo, ScrDyn *const *args,
+                                                 size_t argc) {
+  (void)args;
+  (void)argc;
+  ScrClosure *target = scr_box_get_ref(clo->caps[0]);
+  if (target != NULL) {
+    ((void (*)(ScrClosure *))clo->fn)(target);
+    scr_closure_release(target);
+  }
+  return scr_dyn_retain(scr_dyn_undefined());
+}
+
+static double scr_ipc_process_listener_count(ScrStr *name) {
+  if (scr_process_ipc == NULL) return 0;
+  if (scr_ipc_name_is(name, "message")) return (double)scr_process_ipc->n_message;
+  if (scr_ipc_name_is(name, "disconnect")) return (double)scr_process_ipc->n_disconnect;
+  return 0;
+}
+
+static ScrDyn *scr_ipc_process_listeners(ScrStr *name) {
+  ScrDyn *out = scr_dyn_new_arr();
+  if (scr_process_ipc == NULL) return out;
+  if (scr_ipc_name_is(name, "message")) {
+    for (size_t i = 0; i < scr_process_ipc->n_message; i++)
+      scr_dyn_arr_push(out, scr_ipc_listener_value(scr_process_ipc->message_ls[i].cb,
+                                                   (void *)scr_process_ipc->message_ls[i].fn, 1,
+                                                   scr_ipc_message_listener_call));
+  } else if (scr_ipc_name_is(name, "disconnect")) {
+    for (size_t i = 0; i < scr_process_ipc->n_disconnect; i++)
+      scr_dyn_arr_push(out, scr_ipc_listener_value(scr_process_ipc->disconnect_ls[i].cb,
+                                                   scr_process_ipc->disconnect_ls[i].cb->fn, 0,
+                                                   scr_ipc_disconnect_listener_call));
+  }
+  return out;
+}
+
+static void scr_ipc_process_remove_all(ScrStr *name) {
+  if (scr_process_ipc == NULL) return;
+  if (scr_ipc_name_is(name, "message")) {
+    for (size_t i = 0; i < scr_process_ipc->n_message; i++)
+      scr_closure_release(scr_process_ipc->message_ls[i].cb);
+    scr_process_ipc->n_message = 0;
+  } else if (scr_ipc_name_is(name, "disconnect")) {
+    for (size_t i = 0; i < scr_process_ipc->n_disconnect; i++)
+      scr_closure_release(scr_process_ipc->disconnect_ls[i].cb);
+    scr_process_ipc->n_disconnect = 0;
+  } else {
+    return;
+  }
+  // No listeners left on a channel: unref it so the child can exit (Node's
+  // receiver refcount).
+  scr_ipc_listener_balance(scr_process_ipc);
+}
+
+static void scr_ipc_process_remove_everything(void) {
+  if (scr_process_ipc == NULL) return;
+  for (size_t i = 0; i < scr_process_ipc->n_message; i++)
+    scr_closure_release(scr_process_ipc->message_ls[i].cb);
+  scr_process_ipc->n_message = 0;
+  for (size_t i = 0; i < scr_process_ipc->n_disconnect; i++)
+    scr_closure_release(scr_process_ipc->disconnect_ls[i].cb);
+  scr_process_ipc->n_disconnect = 0;
+  scr_ipc_listener_balance(scr_process_ipc);
+}
+
+static ScrProcessIpcListenerHooks scr_ipc_listener_hooks = {
+    .listener_count = scr_ipc_process_listener_count,
+    .listeners = scr_ipc_process_listeners,
+    .remove_all = scr_ipc_process_remove_all,
+    .remove_everything = scr_ipc_process_remove_everything,
+};
+
+__attribute__((constructor)) static void scr_ipc_listener_hooks_install(void) {
+  scr_process_ipc_listener_hooks = &scr_ipc_listener_hooks;
 }
 
 /* process.channel — Node's Control in a forked child: the cached object
@@ -11152,6 +11328,32 @@ static bool scr_child_dyn_matches(ScrClosure *cb, void *fire, const ScrDyn *fn) 
   return matches;
 }
 
+/* Drops the channel's 'message' listeners (removeAllListeners' named and
+ * no-argument forms). Node's ChildProcess keeps these in the channel's own
+ * registry, not the four lifecycle lists, so clearing the lifecycle lists
+ * alone would leave every IPC callback — and the request data it captured —
+ * registered on a persistent worker. */
+static void scr_ipc_clear_messages(ScrIpc *ipc) {
+  if (!ipc || ipc->n_message == 0) {
+    if (ipc) scr_ipc_listener_balance(ipc);
+    return;
+  }
+  for (size_t i = 0; i < ipc->n_message; i++) scr_closure_release(ipc->message_ls[i].cb);
+  ipc->n_message = 0;
+  scr_ipc_listener_balance(ipc);
+}
+
+/* Drops the channel's 'disconnect' listeners, the same two forms. */
+static void scr_ipc_clear_disconnect(ScrIpc *ipc) {
+  if (!ipc || ipc->n_disconnect == 0) {
+    if (ipc) scr_ipc_listener_balance(ipc);
+    return;
+  }
+  for (size_t i = 0; i < ipc->n_disconnect; i++) scr_closure_release(ipc->disconnect_ls[i].cb);
+  ipc->n_disconnect = 0;
+  scr_ipc_listener_balance(ipc);
+}
+
 /* Drops one lifecycle list's listeners (removeAllListeners' named form and
  * its all-events form): spawn entries are bare closures, the others carry
  * their typed invoke alongside. */
@@ -11273,12 +11475,18 @@ static ScrDyn *scr_child_dyn_invoke(
       scr_child_dyn_clear(child, 2);
       scr_child_dyn_clear(child, 3);
       scr_child_dyn_clear(child, 4);
+      /* Node's ChildProcess extends EventEmitter: its channel-backed
+       * 'message' and 'disconnect' events are removed by the same call. */
+      scr_ipc_clear_messages(child->ipc);
+      scr_ipc_clear_disconnect(child->ipc);
     } else if (event->kind == SCR_DYN_STR) {
       const ScrStr *name = event->v.str;
       if (name->len == 5 && !memcmp(name->data, "spawn", 5)) scr_child_dyn_clear(child, 1);
       else if (name->len == 4 && !memcmp(name->data, "exit", 4)) scr_child_dyn_clear(child, 2);
       else if (name->len == 5 && !memcmp(name->data, "close", 5)) scr_child_dyn_clear(child, 3);
       else if (name->len == 5 && !memcmp(name->data, "error", 5)) scr_child_dyn_clear(child, 4);
+      else if (name->len == 7 && !memcmp(name->data, "message", 7)) scr_ipc_clear_messages(child->ipc);
+      else if (name->len == 10 && !memcmp(name->data, "disconnect", 10)) scr_ipc_clear_disconnect(child->ipc);
     }
     return scr_dyn_retain(self);
   }

@@ -50,6 +50,10 @@ export type WidthLift =
    * every arm converts on its own tag, unit arms take the stranded
    * TypeError. */
   | { how: "unionArr" }
+  /** An array whose element type IS one arm of the destination array's
+   * union element type: an identity conversion (arrayRetype), answered with
+   * the very same array where the union's values are the arm pointers. */
+  | { how: "arrayRetype"; tag: number }
   | { how: "arr" }
   | { how: "tupleArr" }
   /** An array claimed as a fixed tuple (`table as [Handler]` where the

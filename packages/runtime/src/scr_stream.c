@@ -1916,8 +1916,8 @@ static void scr_stream_next_wake_job(ScrClosure *job) {
 static void scr_stream_settle_next_waiter(ScrStream *s) {
   ScrStreamState *st = s->st;
   if (!st->r.next_waiter || st->r.next_reading) return;
-  if (st->destroyed && st->destroy_cb != NULL && !st->close_scheduled &&
-      !st->error_scheduled) {
+  if (st->destroyed && st->destroy_cb != NULL && !st->close_emitted &&
+      !st->close_scheduled && !st->error_scheduled) {
     /* A destroy hook that has not called its callback back yet may still
      * report an error of its own: Node's iterator waits for the eos
      * 'error'/'close' the callback precedes, so a destroy() with no
@@ -9313,6 +9313,8 @@ ScrError *scr_stream_errored(ScrStream *s) {
   return s->st->errored ? scr_error_retain(s->st->errored) : NULL;
 }
 
+bool scr_stream_is_destroyed(const ScrStream *s) { return s->st->destroyed; }
+
 /* ── properties ───────────────────────────────────────────────────────── */
 
 /* readableEncoding: NULL (null) without a decoder, else the `encoding`
@@ -11153,19 +11155,26 @@ static int scr_stream_ref_member(void *p, const char *key, size_t key_len, ScrDy
   ScrDyn **hook = scr_stream_dyn_hook_slot(stream->st, key, key_len, NULL);
   if (hook != NULL) {
     ScrDyn **get_slot = scr_stream_dyn_hook_get_slot(stream->st, key, key_len);
+    if (value == NULL) {
+      /* A presence query (`in`, hasOwnProperty, Object.hasOwn) must not run
+       * a defined getter: answer from the own data value or accessor slot. */
+      if (*hook != NULL || (get_slot != NULL && *get_slot != NULL)) return 1;
+      ScrDyn *option = scr_stream_option_hook(stream, key, key_len);
+      if (option == NULL) return 0;
+      scr_dyn_release(option);
+      return 1;
+    }
     if (*hook == NULL && (get_slot == NULL || *get_slot == NULL)) {
       /* A runtime stream's callable constructor option is an own instance
        * property in Node: the dynamic read answers that function. */
       ScrDyn *option = scr_stream_option_hook(stream, key, key_len);
       if (option == NULL) return 0;
-      if (value) *value = option;
-      else scr_dyn_release(option);
+      *value = option;
       return 1;
     }
     ScrDyn *answer = scr_stream_dyn_hook_read(stream->st, hook, get_slot);
     if (answer == NULL) return 0; /* a defined getter threw */
-    if (value) *value = answer;
-    else scr_dyn_release(answer);
+    *value = answer;
     return 1;
   }
   /* Every member starts with a lowercase letter: most absent names stop at

@@ -187,6 +187,15 @@ double scr_coro_await_f64(ScrPromise *p);
 bool scr_coro_await_bool(ScrPromise *p);
 ScrStr *scr_coro_await_str(ScrPromise *p); /* +1 */
 void *scr_coro_await_ref(ScrPromise *p);   /* +1 via the stored retain */
+/* The same extraction without marking the promise handled: the compiler's
+ * module-namespace mapper awaits the import promise it maps, and that
+ * internal wait must not count as the program's reaction (a rejection
+ * nobody awaits still reaches unhandledRejection). */
+void scr_coro_await_void_unobserved(ScrPromise *p);
+double scr_coro_await_f64_unobserved(ScrPromise *p);
+bool scr_coro_await_bool_unobserved(ScrPromise *p);
+ScrStr *scr_coro_await_str_unobserved(ScrPromise *p); /* +1 */
+void *scr_coro_await_ref_unobserved(ScrPromise *p);   /* +1 via the stored retain */
 /* A direct await of a stackless body: its promise stays inside the fiber
  * record the spawn returns, and the awaiter takes the result from it. */
 ScrFiber *scr_async_spawn_direct(void (*entry)(ScrFiber *, void *), void *argpack);
@@ -448,6 +457,8 @@ typedef struct ScrAsyncHookOps {
   void (*init)(double id, const char *type, size_t type_len, double trigger, ScrDyn *resource);
   void (*before)(double id); /* about to run this resource's callback */
   void (*after)(double id);  /* the callback returned or threw */
+  /* The resource's lifetime ended. A promise reports it at a later runtime
+   * checkpoint, never inside the release or collector pass that ended it. */
   void (*destroy)(double id);
   void (*promise_resolve)(double id); /* a tracked promise settled */
 } ScrAsyncHookOps;
@@ -467,17 +478,23 @@ void scr_async_exec_leave(ScrAsyncExecState prev);
 double scr_async_next_id(void);
 
 /* createHook and the table's installation (scr_async_dyn.c). createHook
- * validates its five callbacks with Node's ERR_ASYNC_CALLBACK and answers a
- * 1-based f64 handle (NaN with the exception pending); enable/disable flip
- * the hook and answer the handle, as Node's methods answer `this`; the
+ * validates its five callbacks with Node's ERR_ASYNC_CALLBACK and answers
+ * the hook as a checked-dynamic handle (+1, or NULL with the exception
+ * pending); enable/disable register or unregister the enabled hook and
+ * answer the hook value itself, as Node's methods answer `this`; the
  * install entry is emitted before the entry of a program whose IR uses
- * async_hooks. */
+ * async_hooks. An enabled hook keeps a registry reference; a disabled one
+ * the program drops is freed with its callbacks, and the exit walk releases
+ * the callbacks of hooks the program still holds. */
 void scr_async_hooks_install(void);
-double scr_ah_create(ScrDyn *options);
-double scr_ah_parts(ScrDyn *init, ScrDyn *before, ScrDyn *after, ScrDyn *destroy,
-                    ScrDyn *promise_resolve);
-double scr_ah_enable(double handle);
-double scr_ah_disable(double handle);
+ScrDyn *scr_ah_create(ScrDyn *options);
+ScrDyn *scr_ah_parts(ScrDyn *init, ScrDyn *before, ScrDyn *after, ScrDyn *destroy,
+                     ScrDyn *promise_resolve);
+ScrDyn *scr_ah_enable(ScrDyn *handle);
+ScrDyn *scr_ah_disable(ScrDyn *handle);
+/* Live hooks (the runtime's white-box tests): a created hook the program
+ * drops leaves it, whether or not it was enabled. */
+size_t scr_ah_live_hooks(void);
 /* asyncWrapProviders: Node 24's published provider-name → id table as a
  * null-prototype checked-dynamic object (+1). */
 ScrDyn *scr_ah_providers(void);
@@ -884,5 +901,18 @@ extern SCR_TL void (*scr_raw_tick_teardown_hook)(void);
  * child's 'exit'). false: a tick threw (uncaught, pending). */
 bool scr_loop_drain_checkpoint(void);
 void scr_nticks_teardown(void);
+
+/* process.listeners/listenerCount/removeAllListeners over the IPC channel's
+ * 'message'/'disconnect' registries (scr_child.c). The introspection entry
+ * points live in the dyn-async unit, which a program may link without
+ * child_process; the child unit installs these hooks at startup, and NULL
+ * means the program has no channel, so there are no IPC listeners. */
+typedef struct {
+  double (*listener_count)(ScrStr *name);
+  ScrDyn *(*listeners)(ScrStr *name);
+  void (*remove_all)(ScrStr *name);
+  void (*remove_everything)(void);
+} ScrProcessIpcListenerHooks;
+extern ScrProcessIpcListenerHooks *scr_process_ipc_listener_hooks;
 
 #endif /* SCR_ASYNC_H */

@@ -332,6 +332,12 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "fetch.headersGet",
   "fetch.headersHas",
   "fetch.headersForEach",
+  "fetch.headersGetStr",
+  "fetch.headersHasStr",
+  "fetch.headersSetStr",
+  "fetch.headersAppendStr",
+  "fetch.headersDeleteStr",
+  "fetch.headersForEachTyped",
   // Response.blob() is a body collector like the siblings above: a receiver
   // that is not a fetch response throws "Illegal invocation" before its
   // promise exists.
@@ -504,6 +510,10 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   "process.onSignal",
   "process.offSignal",
   "process.prependSignal",
+  "process.listeners",
+  "process.listenerCount",
+  "process.removeAllListeners",
+  "process.removeAllListenersAll",
   "process.onBeforeExit",
   "process.offBeforeExit",
   "process.prependBeforeExit",
@@ -1045,6 +1055,13 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   // USVString coercion runs user toString/valueOf — throws propagate.
   "dyn.toStringCoerce",
   "dyn.stringConstructor",
+  // The typed ToString boundary runs the same object protocol (a throwing
+  // toString/valueOf propagates catchably).
+  "string.constructor",
+  // Node's color rules run user-visible environment access (a Proxy or an
+  // accessor throws), validate hasColors' count, and refuse null.
+  "stdio.colorDepth",
+  "stdio.hasColors",
   "dyn.propertyKey",
   "dyn.toNumeric",
   "dyn.increment",
@@ -1406,6 +1423,7 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   "dyn.bagGet",
   "dyn.bagSet",
   "dyn.defineProperty",
+  "dyn.reflectDefineProperty",
   // The same operations for a descriptor built by an expression; they throw
   // the same TypeErrors, and a getter on the descriptor can throw.
   "dyn.definePropsShapes",

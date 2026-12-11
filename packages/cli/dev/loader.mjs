@@ -1,0 +1,204 @@
+// The load hook `scriptc dev` installs in the pinned Node.js process.
+//
+// It strips TypeScript the way a scriptc build reads it (enums, namespaces
+// and parameter properties transformed, source maps kept), refuses the
+// builtin modules and native addons a build refuses, and applies scriptc's
+// module resolution (resolve.mjs). The transformed JavaScript of a file is
+// cached by that file's content, so an edit re-transforms only the file that
+// changed; every other file is served from the cache.
+//
+// Checked casts are not part of this release. The load hook calls
+// setCheckedCastRewrite below for a file whose types it must check; a later
+// release plugs the compiler-derived cast manifest in there, and nothing else
+// in the loop changes.
+
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { mkdirSync, renameSync, writeFileSync, rmSync } from "node:fs";
+import { registerHooks, stripTypeScriptTypes } from "node:module";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createResolver } from "./resolve.mjs";
+
+export const LOADER_VERSION = "1";
+
+let checkedCastRewrite = null;
+
+/** Registers the rewrite a later release applies to a file with checked `as`
+ * casts. `rewrite({ url, code, source })` returns the JavaScript to load, or
+ * null to load the stripped source unchanged. */
+export function setCheckedCastRewrite(rewrite) {
+  checkedCastRewrite = rewrite;
+}
+
+/** The module type the nearest package.json declares for `path`, or null. */
+function packageType(path) {
+  let directory = dirname(path);
+  for (;;) {
+    try {
+      const manifest = JSON.parse(readFileSync(join(directory, "package.json"), "utf8"));
+      return typeof manifest.type === "string" ? manifest.type : null;
+    } catch {
+      // No manifest here; try the parent.
+    }
+    const parent = dirname(directory);
+    if (parent === directory) return null;
+    directory = parent;
+  }
+}
+
+/** The format for a file Node will not classify itself, such as TypeScript
+ * in node_modules: .mts is a module, and .ts follows its package's "type",
+ * or its module syntax in a package without one. */
+function fallbackFormat(path, code) {
+  if (path.endsWith(".mts")) return "module";
+  const type = packageType(path);
+  if (type === "commonjs") return "commonjs";
+  if (type === "module") return "module";
+  return /^(?:\s*)(?:import\s|export\s|import\.meta)/m.test(code) ? "module" : "commonjs";
+}
+
+function readRefusals(path) {
+  const map = new Map();
+  if (path === null || !existsSync(path)) return map;
+  const table = JSON.parse(readFileSync(path, "utf8"));
+  for (const row of table.refusals ?? []) {
+    if (row.layer !== "load" || row.binding?.access !== "import") continue;
+    const module = row.binding.module;
+    if (typeof module !== "string" || typeof row.code !== "string") continue;
+    const name = module.startsWith("node:") ? module.slice(5) : module;
+    if (!map.has(name)) map.set(name, row);
+  }
+  return map;
+}
+
+/** The content key of one file's transform: the file's text, its URL, the
+ * Node.js version, its package's declared type, and whether a checked-cast
+ * rewrite contributed to the output. */
+function transformKey({ url, source, nodeVersion, type }) {
+  return createHash("sha256")
+    .update(LOADER_VERSION)
+    .update("\0")
+    .update(nodeVersion)
+    .update("\0")
+    .update(url)
+    .update("\0")
+    .update(type)
+    .update("\0")
+    .update(checkedCastRewrite === null ? "plain" : "rewritten")
+    .update("\0")
+    .update(source)
+    .digest("hex");
+}
+
+function transformCachePath(cacheDirectory, key, format) {
+  return join(cacheDirectory, "transform", `v${LOADER_VERSION}`, format, `${key}.js`);
+}
+
+function readTransform(path) {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+function writeTransform(path, code) {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const temporary = `${path}.${process.pid}.tmp`;
+  try {
+    writeFileSync(temporary, code, { mode: 0o600 });
+    renameSync(temporary, path);
+  } catch {
+    try {
+      rmSync(temporary, { force: true });
+    } catch {
+      // The write never happened.
+    }
+  }
+}
+
+/** Installs the hooks. Called by register.mjs in the pinned process. */
+export function registerDevHooks({
+  projectRoot,
+  configFrom,
+  shimsRoots,
+  refusalsPath,
+  cacheDirectory,
+  nodeVersion,
+}) {
+  if (typeof registerHooks !== "function")
+    throw new Error("scriptc dev needs Node.js 24 or newer, for module.registerHooks");
+  const refusals = readRefusals(refusalsPath);
+  const { resolve } = createResolver({ projectRoot, configFrom, shimsRoots, refusals });
+
+  function load(url, context, nextLoad) {
+    if (!url.startsWith("file:")) return nextLoad(url, context);
+    const withoutSuffix = url.split(/[?#]/, 1)[0];
+    if (!/\.(?:ts|mts)$/.test(withoutSuffix) || withoutSuffix.endsWith(".d.ts"))
+      return nextLoad(url, context);
+    const path = fileURLToPath(withoutSuffix);
+    const source = readFileSync(path, "utf8");
+    // A cached transform is keyed by the file's own contents, so a saved file
+    // misses the cache and every other file hits it.
+    const key =
+      cacheDirectory === null
+        ? null
+        : transformKey({ url, source, nodeVersion, type: packageType(path) ?? "" });
+    if (cacheDirectory !== null && key !== null) {
+      for (const format of ["module", "commonjs"]) {
+        const cached = readTransform(transformCachePath(cacheDirectory, key, format));
+        if (cached !== null) return { format, source: cached, shortCircuit: true };
+      }
+    }
+    // Node decides the module format from the nearest package.json and the
+    // source's own syntax, including the ambiguous "type"-less case. It
+    // refuses to strip TypeScript under node_modules, so those files, which
+    // scriptc packages may publish as source, are judged here instead.
+    const underNodeModules = /[\\/]node_modules[\\/]/.test(path);
+    let loadedFormat = null;
+    if (!underNodeModules) {
+      const loaded = nextLoad(url, context);
+      loadedFormat = typeof loaded?.format === "string" ? loaded.format : null;
+      if (loadedFormat !== null && !loadedFormat.endsWith("-typescript")) return loaded;
+    }
+    let code = stripTypeScriptTypes(source, {
+      mode: "transform",
+      sourceMap: true,
+      sourceUrl: url,
+    });
+    if (checkedCastRewrite !== null) {
+      const rewritten = checkedCastRewrite({ url, code, source });
+      if (typeof rewritten === "string") code = rewritten;
+    }
+    const format =
+      loadedFormat !== null
+        ? loadedFormat.startsWith("commonjs")
+          ? "commonjs"
+          : "module"
+        : fallbackFormat(path, code);
+    if (cacheDirectory !== null && key !== null)
+      writeTransform(transformCachePath(cacheDirectory, key, format), code);
+    return { format, source: code, shortCircuit: true };
+  }
+
+  registerHooks({ resolve, load });
+
+  // process.getBuiltinModule runs no hook. Apply the same module check, with
+  // the message the runtime raises for a builtin a compiled program cannot
+  // serve through this call.
+  const getBuiltinModule = process.getBuiltinModule;
+  process.getBuiltinModule = function getBuiltinModuleChecked(id) {
+    if (typeof id === "string") {
+      const name = id.startsWith("node:") ? id.slice(5) : id;
+      if (refusals.has(name)) {
+        const error = new Error(
+          `native builtin '${name}' is not supported through process.getBuiltinModule yet [SC2020]`,
+        );
+        error.code = "SC2020";
+        throw error;
+      }
+    }
+    return getBuiltinModule.call(process, id);
+  };
+}

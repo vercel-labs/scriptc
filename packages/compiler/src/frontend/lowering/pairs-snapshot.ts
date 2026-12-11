@@ -7,6 +7,7 @@ import {
   type IrExpr,
   type IrLibFn,
   type IrParam,
+  type IrStmt,
   type IrType,
   STRING,
   type SrcLoc,
@@ -72,6 +73,57 @@ export function pairsSnapshotHelper(
     type: STRING,
     loc,
   });
+  const listStatement: IrStmt | null =
+    listTag >= 0
+      ? {
+          kind: "if" as const,
+          cond: {
+            kind: "strEq" as const,
+            negated: false,
+            left: pairAt(0),
+            right: {
+              kind: "strLit" as const,
+              value: options.listKey!.name,
+              type: STRING,
+              loc,
+            },
+            type: BOOL,
+            loc,
+          },
+          then: [
+            {
+              kind: "recordKeySet" as const,
+              obj: varRef("out.0", recordType, loc),
+              shapeId,
+              key: pairAt(0),
+              value: {
+                kind: "unionWrap" as const,
+                unionId: indexValue.unionId,
+                tag: listTag,
+                value: {
+                  kind: "dynCheck" as const,
+                  value: {
+                    kind: "libCall" as const,
+                    fn: options.listKey!.libCall,
+                    args: [...(options.callArgs ?? []), pairAt(0)],
+                    type: DYN,
+                    loc,
+                  },
+                  shared: true as const,
+                  type: arrayOf(STRING),
+                  loc,
+                },
+                type: indexValue,
+                loc,
+              },
+              loc,
+            },
+            { kind: "continue" as const, loc },
+          ],
+          else_: null,
+          loc,
+        }
+      : null;
   lowerer.liftedFns.push({
     name,
     params: options.params ?? [],
@@ -138,58 +190,7 @@ export function pairsSnapshotHelper(
           loc,
         },
         body: [
-          ...(listTag >= 0
-            ? [
-                {
-                  kind: "if" as const,
-                  cond: {
-                    kind: "strEq" as const,
-                    negated: false,
-                    left: pairAt(0),
-                    right: {
-                      kind: "strLit" as const,
-                      value: options.listKey!.name,
-                      type: STRING,
-                      loc,
-                    },
-                    type: BOOL,
-                    loc,
-                  },
-                  then: [
-                    {
-                      kind: "recordKeySet" as const,
-                      obj: varRef("out.0", recordType, loc),
-                      shapeId,
-                      key: pairAt(0),
-                      value: {
-                        kind: "unionWrap" as const,
-                        unionId: indexValue.unionId,
-                        tag: listTag,
-                        value: {
-                          kind: "dynCheck" as const,
-                          value: {
-                            kind: "libCall" as const,
-                            fn: options.listKey!.libCall,
-                            args: [...(options.callArgs ?? []), pairAt(0)],
-                            type: DYN,
-                            loc,
-                          },
-                          shared: true,
-                          type: arrayOf(STRING),
-                          loc,
-                        },
-                        type: indexValue,
-                        loc,
-                      },
-                      loc,
-                    },
-                    { kind: "continue" as const, loc },
-                  ],
-                  else_: null,
-                  loc,
-                },
-              ]
-            : []),
+          ...(listStatement === null ? [] : [listStatement]),
           {
             kind: "recordKeySet",
             obj: varRef("out.0", recordType, loc),

@@ -13,6 +13,9 @@ const server = createServer((incoming, outgoing) => {
     outgoing.end("missing-ok");
     return;
   }
+  const key = "set-cookie";
+  const computed = incoming.headers[key];
+  console.log("computed", JSON.stringify(computed ?? null));
   const first = incoming.headers["set-cookie"];
   console.log("first", JSON.stringify(first ?? null));
   console.log("identity", first === incoming.headers["set-cookie"]);

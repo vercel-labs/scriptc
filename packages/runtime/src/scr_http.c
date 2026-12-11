@@ -866,6 +866,12 @@ ScrStr *scr_http_req_status_message(ScrHttpReq *r) {
  * write, or NULL for an absent member. The parsed path answers the same
  * joined string the string read does. */
 ScrDyn *scr_http_req_header_value(ScrHttpReq *r, ScrStr *name /*borrowed*/) {
+  /* The headers object stores set-cookie as the array of every line, so a
+   * per-name read answers that array under any spelling; a computed key
+   * reaches this entry rather than the literal-key list lowering. */
+  if (name->len == sizeof "set-cookie" - 1 &&
+      memcmp(name->data, "set-cookie", sizeof "set-cookie" - 1) == 0)
+    return scr_http_req_header_list_value(r, name);
   if (r->headers_view != NULL) {
     ScrDyn *value = scr_dyn_obj_get(r->headers_view, name->data, name->len);
     return value != NULL ? scr_dyn_retain(value) : scr_dyn_retain(scr_dyn_undefined());

@@ -2844,7 +2844,10 @@ function libraryNativeFeatures(mod: IrModule, backend: "llvm"): EarlyLibraryNati
   out.copying = features.copying;
   out.textDecoderLegacy = features.legacyTextDecoder;
   out.bigintBytes = features.bigintBytes;
-  out.dynInvoke = features.dynInvoke;
+  // scr_json.c's object model build reads inherited members through
+  // scr_dyn_inherited_read (scr_dyn_invoke.c), so a program that reaches the
+  // object model through a JavaScript-only fact links that unit too.
+  out.dynInvoke = features.dynInvoke || jsObjectModelFact(features);
   if (features.recordSourceGet) out.recordSourceGet = true;
   if (features.arrJoinStr) out.arrJoinStr = true;
   if (features.dynBuffer) out.dynBuffer = true;

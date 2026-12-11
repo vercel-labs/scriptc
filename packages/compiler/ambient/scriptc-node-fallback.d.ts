@@ -727,6 +727,16 @@ declare var process: {
     event: "uncaughtException" | "uncaughtExceptionMonitor",
     listener: (err: Error, origin: "uncaughtException" | "unhandledRejection") => void,
   ): void;
+  /* Event-listener introspection over the process events this runtime
+   * registers: the signal family, 'exit', 'beforeExit',
+   * 'uncaughtException'/'uncaughtExceptionMonitor', 'unhandledRejection',
+   * 'rejectionHandled', 'multipleResolves' and 'warning'. A once
+   * registration answers its original listener (Node unwraps the once
+   * wrapper), an unknown event name answers [] / 0, and removing a
+   * signal's last listener restores its default disposition. */
+  listeners(event: string | symbol): Function[];
+  listenerCount(event: string | symbol): number;
+  removeAllListeners(event?: string | symbol): this;
   /* emitWarning — Node's full grammar (string or Error warning; type/
    * ctor/options second; code/ctor third). */
   emitWarning(warning: string | Error, ...args: any[]): void;
@@ -1552,6 +1562,60 @@ interface EventTarget {
 declare var EventTarget: {
   new (): EventTarget;
   readonly prototype: EventTarget;
+};
+
+/* The global URLPattern class (scr_urlpattern.c). Node's component
+ * properties are the compiled pattern strings; exec/test answer matched
+ * components and their groups. */
+interface URLPatternComponentResult {
+  input: string;
+  groups: Record<string, string | undefined>;
+}
+interface URLPatternInit {
+  protocol?: string;
+  username?: string;
+  password?: string;
+  hostname?: string;
+  port?: string;
+  pathname?: string;
+  search?: string;
+  hash?: string;
+  baseURL?: string;
+}
+interface URLPatternOptions {
+  ignoreCase?: boolean;
+}
+interface URLPatternResult {
+  inputs: (string | URLPatternInit)[];
+  protocol: URLPatternComponentResult;
+  username: URLPatternComponentResult;
+  password: URLPatternComponentResult;
+  hostname: URLPatternComponentResult;
+  port: URLPatternComponentResult;
+  pathname: URLPatternComponentResult;
+  search: URLPatternComponentResult;
+  hash: URLPatternComponentResult;
+}
+interface URLPattern {
+  exec(input?: string | URLPatternInit, baseURL?: string): URLPatternResult | null;
+  test(input?: string | URLPatternInit, baseURL?: string): boolean;
+  readonly hasRegExpGroups: boolean;
+  readonly protocol: string;
+  readonly username: string;
+  readonly password: string;
+  readonly hostname: string;
+  readonly port: string;
+  readonly pathname: string;
+  readonly search: string;
+  readonly hash: string;
+}
+declare var URLPattern: {
+  new (
+    input?: string | URLPatternInit,
+    options?: URLPatternOptions | string,
+    options2?: URLPatternOptions,
+  ): URLPattern;
+  readonly prototype: URLPattern;
 };
 
 /* Node's BroadcastChannel global is the worker_threads class itself: the

@@ -613,7 +613,40 @@ export function lowerArrayOfCall(
     if (contextual) result = lowerer.mapTypeOf(contextual);
   }
   if (result?.kind !== "array" || !isSupportedArrayElem(result.elem)) {
-    lowerer.badType(call, lowerer.typeOf(call));
+    // An untyped element type (`any[]`, the type `Array.of` answers in a
+    // JavaScript source, and the type the checker gives it whenever its
+    // arguments are `any`) has no static representation: the arguments are
+    // checked-dynamic values, and the result is the checked-dynamic array
+    // the equivalent array literal builds.
+    const dynamic =
+      !arrayClassReceiver &&
+      (result?.kind === "dyn" ||
+        lowerer.checkerAnyArray(call) ||
+        isJsSourceFile(ts.getSourceFileOfNode(call)));
+    if (!dynamic) lowerer.badType(call, lowerer.typeOf(call));
+    const nodes = call.arguments.nodes;
+    if (nodes.some(ts.isSpreadElement)) {
+      const items = lowerArraySpreadItems(
+        lowerer,
+        nodes,
+        DYN,
+        arrayOf(DYN) as IrType & { kind: "array" },
+        locOf(call),
+      );
+      return lowerer.coerceInto(call, items, DYN);
+    }
+    const elems = nodes.map((arg): IrExpr => {
+      const value = lowerer.coerceToExpected(lowerer.lowerExpr(arg), DYN);
+      if (value.type.kind !== "dyn") {
+        lowerer.unsupported(
+          "SC1101",
+          arg,
+          `holding '${lowerer.fmt(value.type)}' values in a dynamic (unknown[]) array`,
+        );
+      }
+      return value;
+    });
+    return { kind: "dynArrLit", elems, type: DYN, loc: locOf(call) };
   }
   if (call.arguments.nodes.some(ts.isSpreadElement)) {
     return lowerArraySpreadItems(lowerer, call.arguments.nodes, result.elem, result, locOf(call));

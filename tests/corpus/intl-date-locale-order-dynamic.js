@@ -1,3 +1,4 @@
+// @requires-icu
 // A checked-dynamic Date (a JavaScript file's Date) reads its time value
 // after the locale and options arguments, so an argument that moves the
 // Date is seen by the formatter, as in Node.

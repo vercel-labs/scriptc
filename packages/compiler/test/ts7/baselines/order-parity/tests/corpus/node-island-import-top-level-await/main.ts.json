@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/node-island-import-top-level-await/reexport.js",
+  "<repo>/tests/corpus/node-island-import-top-level-await/main.ts"
+ ],
+ "diags": []
+}

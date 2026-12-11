@@ -1,4 +1,15 @@
-import { arrayOf, BOOL, BYTES_U8, DYN, F64, PROCSTREAM_T, STRING, VOID, setOf } from "../ir.js";
+import {
+  arrayOf,
+  BIGINT_T,
+  BOOL,
+  BYTES_U8,
+  DYN,
+  F64,
+  PROCSTREAM_T,
+  STRING,
+  VOID,
+  setOf,
+} from "../ir.js";
 import { defineLibFnSignatures } from "./shared.js";
 
 /** The process builtin call slots. */
@@ -68,6 +79,14 @@ export const processSignatures = defineLibFnSignatures({
    * two differ only in dispatch order). Never `once` — that is
    * prependOnceListener, which has no lowering. */
   "process.prependSignal": { argTypes: [STRING, DYN], result: VOID },
+  /** The event-listener introspection members: a fresh checked-dynamic
+   * Function[] (once registrations answer their original listener), the
+   * matching count, and removal with a name or, in the All form, for every
+   * event. Unknown names answer [] / 0 and remove nothing. */
+  "process.listeners": { argTypes: [STRING], result: DYN },
+  "process.listenerCount": { argTypes: [STRING], result: F64 },
+  "process.removeAllListeners": { argTypes: [STRING], result: VOID },
+  "process.removeAllListenersAll": { argTypes: [], result: VOID },
   /** The process 'exit' event — process.on/once/off("exit"). args: [cb,
    * once bool] / [cb]. Listeners run SYNCHRONOUSLY at termination
    * (normal exit, process.exit(), the uncaught/unhandled exit-1 paths)
@@ -298,6 +317,11 @@ export const processSignatures = defineLibFnSignatures({
   "process.builtinObject": { argTypes: [STRING, DYN, arrayOf(STRING)], result: DYN },
   "process.builtinUnsupported": { argTypes: [STRING, STRING], result: DYN },
   "process.hrtimeValue": { argTypes: [], result: DYN },
+  /** process.hrtime.bigint(): the monotonic clock (ns) as one bigint.
+   * A direct call site takes this instead of the dynamic hrtime object's
+   * bigint member, skipping the key lookup and the closure call; the
+   * object's member answers the same function, so both paths agree. */
+  "process.hrtimeBigInt": { argTypes: [], result: BIGINT_T },
   /** process.versions.node: the runtime's Node COMPATIBILITY TARGET —
    * there is no Node under the binary, so this reports the version whose
    * semantics the runtime implements (SEMANTICS.md divergence 60, the

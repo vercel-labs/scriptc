@@ -27,6 +27,19 @@ export type UntypedCause =
   | { kind: "json-binding"; name: string }
   | { kind: "json" }
   | { kind: "javascript" }
+  /** A class instance the program makes a dynamic value. `where` is the
+   * crossing source site (`file:line`); `parameter` is the call parameter
+   * that received it, when the crossing is a call argument. */
+  | {
+      kind: "class-crossing";
+      name: string;
+      className: string;
+      where: string;
+      /** An untyped callback checked into a signature that accepts the
+       * class, rather than an instance handed to untyped code. */
+      callback?: boolean;
+      parameter?: { name: string; type: string };
+    }
   | {
       kind: "slot";
       name: string;
@@ -45,6 +58,16 @@ export function causePhrase(cause: UntypedCause): string {
       return "untyped `JSON.parse` result";
     case "javascript":
       return "untyped JavaScript file";
+    case "class-crossing": {
+      if (cause.callback === true)
+        return `an untyped callback receiving \`${cause.className}\` values is checked at ${cause.where}`;
+      if (cause.parameter === undefined)
+        return `an instance of \`${cause.className}\` flows into untyped code at ${cause.where}`;
+      const { type, name } = cause.parameter;
+      const article = /^(any|unknown)$/.test(type) ? "an" : "a";
+      const parameter = name === "" ? `\`${type}\` parameter` : `\`${type}\` parameter \`${name}\``;
+      return `an instance of \`${cause.className}\` flows into ${article} ${parameter} at ${cause.where}`;
+    }
     case "slot":
       return cause.owner === undefined
         ? `\`${cause.name}\` is a dynamic slot (declared \`${cause.declaredType}\`, which does not compile)`
@@ -93,10 +116,15 @@ function causeClause(cause: UntypedCause): string {
   return cause.kind === "javascript" ? "the file is untyped JavaScript" : causePhrase(cause);
 }
 
+/** Whether the construct's phrase already says "loop", so the hot reason
+ * does not repeat it. */
+function constructIsLoop(construct: UntypedConstruct): boolean {
+  return construct.kind === "for-of" || construct.kind === "for" || construct.kind === "while";
+}
+
 /** One named function in the warning: its construct, its untyped value and
- * why it likely runs often (the construct already says "loop" when it is
- * one). */
-function entryDetail(entry: DynamicTierEntry): string {
+ * why it likely runs often (a loop construct already says "loop"). */
+export function entryDetail(entry: DynamicTierEntry): string {
   const parts: string[] = [];
   if (entry.construct !== undefined) parts.push(constructPhrase(entry.construct));
   if (entry.cause === null) {
@@ -107,7 +135,10 @@ function entryDetail(entry: DynamicTierEntry): string {
     parts.push(`because ${causeClause(entry.cause)}`);
   }
   let text = parts.join(", ");
-  if (entry.hot !== null && !(entry.construct !== undefined && entry.hot === "loop"))
+  if (
+    entry.hot !== null &&
+    !(entry.hot === "loop" && entry.construct !== undefined && constructIsLoop(entry.construct))
+  )
     text += `, ${HOT_PHRASE[entry.hot]}`;
   return text;
 }

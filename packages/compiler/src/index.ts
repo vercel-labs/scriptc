@@ -37,7 +37,7 @@ import {
   libraryWasmRefusal,
 } from "./library/prepare.js";
 import { analyzeWithFrontend } from "./frontend/analysis.js";
-import { checkerCacheIdentity } from "./frontend/ts7/checker-backend.js";
+import { checkerCacheIdentity, checkerContentIdentity } from "./frontend/ts7/checker-backend.js";
 import { setLibDiagnosticsStore } from "./frontend/ts7/lib-diagnostics.js";
 import { analyzeWithVerdictCache, fileVerdictStore } from "./coverage/verdict-cache.js";
 import { coverageCompilerIdentity } from "./coverage/verdict-startup.js";
@@ -93,7 +93,7 @@ import { InternalCompilerError } from "./errors.js";
 import { frontendProcessExecArgv } from "./frontend-process-args.js";
 import { type ChildProcess, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { copyFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -127,6 +127,7 @@ import {
   llvmInputBytes,
   type LlvmInput,
   NativeCodegenError,
+  nativeProgramOptimizationLevel,
   readProfileFunctionNames,
   writeLlvmSource,
 } from "./backend/native-codegen.js";
@@ -171,6 +172,7 @@ import {
   splitLlvmProgram,
   splitLlvmProgramFile,
 } from "./backend/llvm/split.js";
+import { splitSanitizedProgramFile } from "./backend/llvm/partition.js";
 import {
   emitLibraryIdentityLines,
   replaceLibraryIdentity,
@@ -183,11 +185,7 @@ import {
   type ScrDiagnostic,
 } from "./diagnostics/diagnostic.js";
 import { libnodeCacheKey, libnodeTarget } from "./node-islands/libnode.js";
-import {
-  emittedSourcePath,
-  loadLibraryProfile,
-  type LibraryProfile,
-} from "./library/library-profile.js";
+import { loadLibraryProfile, type LibraryProfile } from "./library/library-profile.js";
 import { clearFenceEvalCaches, decorateLibraryRefusals } from "./library/fence-eval.js";
 import {
   canonicalModuleGraph,
@@ -197,7 +195,12 @@ import {
   updateSidecarIdentity,
 } from "./library/sidecar.js";
 import { type IrModule, type SrcLoc } from "./ir/ir.js";
-import { jsObjectModelFact, moduleRuntimeFeatures } from "./ir/runtime-features.js";
+import { buildIrWith, type IrBuildOptions, type IrBuildResult } from "./ir/external-build.js";
+import {
+  jsObjectModelFact,
+  moduleRuntimeFeatures,
+  type RuntimeFeatures,
+} from "./ir/runtime-features.js";
 import { serializeModuleParts } from "./ir/serialize.js";
 import { isFileTextPart, readTextParts, type TextPart, writeTextParts } from "./text-parts.js";
 import { validateModule } from "./ir/validate.js";
@@ -354,6 +357,34 @@ export const LIB_FN_SIGS = libFnSignatures();
  * loads; the native compiler does not load this module. */
 export const NODE24_FETCH_COMPAT_PROFILE = node24FetchCompatProfile();
 export { validateModule } from "./ir/validate.js";
+export type {
+  IrClassDef,
+  IrExpr,
+  IrFunction,
+  IrLocal,
+  IrModule,
+  IrParam,
+  IrRecordField,
+  IrRecordShape,
+  IrStmt,
+  IrType,
+  SrcLoc,
+} from "./ir/ir.js";
+export { parseIrEnvelope } from "./ir/external-format.js";
+export type {
+  IrEnvelopeParseFailure,
+  IrEnvelopeParseResult,
+  IrInputEnvelope,
+  IrCapability,
+} from "./ir/external-format.js";
+export {
+  moduleCapabilities,
+  validateExternalEnvelope,
+  type IrExternalDiagnostic,
+  type IrExternalValidationOptions,
+  type IrExternalValidationResult,
+} from "./ir/external-validate.js";
+export type { IrBuildDiagnostic, IrBuildOptions, IrBuildResult } from "./ir/external-build.js";
 export {
   assignLegacyTiers,
   dynamicOperationOf,
@@ -569,6 +600,14 @@ function checkerField(): { checker?: string } {
   return checker === undefined ? {} : { checker };
 }
 
+/** The checker's part of a lowered program's compiler identity: the checker
+ * version alone, so a file written on one runner is accepted on another at
+ * the same commit. The executable cache above stays per host. */
+function checkerContentField(): { checker?: string } {
+  const checker = checkerContentIdentity();
+  return checker === undefined ? {} : { checker };
+}
+
 /** The whole pipeline: load → preflight → lower → validate → emit LLVM → link. */
 function clearCompileSessionCaches(): void {
   clearResolveCaches();
@@ -635,6 +674,18 @@ export async function compile(
       else process.env["SCRIPTC_SHAPE_OVERLAY"] = overlayEnv;
     }
   }
+}
+
+/** Build a native binary or object from an external IR envelope
+ * (ir/external-build.ts). The envelope is parsed and validated first; only
+ * a module that passes every external check reaches the executable
+ * pipeline, and every refusal is returned as a diagnostic rather than
+ * thrown. */
+export function buildFromIr(
+  input: string | Uint8Array,
+  options: IrBuildOptions,
+): Promise<IrBuildResult> {
+  return buildIrWith(compile, input, options);
 }
 
 /** Divergence warnings collected while a compile lowers (none when a cache
@@ -742,11 +793,18 @@ function executableNativeFeatures(
   optimization: NativeOptimization,
   largePages: boolean,
   strip: boolean,
+  knownRuntimeFeatures?: RuntimeFeatures,
 ): EarlyExecutableNativeFeatures {
   const features = {
     backend,
     ...optimizationField(optimization),
-    ...executableLinkFeatures(mod, largePages, carriesDebugSources(optimization, strip)),
+    ...executableLinkFeatures(
+      mod,
+      largePages,
+      carriesDebugSources(optimization, strip),
+      false,
+      knownRuntimeFeatures,
+    ),
   };
   // The executable cache record spells every boolean key (BOOLEAN_NATIVE_KEYS
   // in executable-cache.ts), and mutableBuffers is optional in the link
@@ -863,11 +921,31 @@ async function compileExecutableNative(
     });
     return;
   }
-  const effectiveProgramSplit =
-    programSplit ??
-    (!programIsObject && features.optimization === "dev" && features.backend === "llvm"
-      ? splitLlvmProgramFile(llvmPath)
-      : null);
+  let partitionDirectory: string | null = null;
+  let effectiveProgramSplit = programSplit;
+  if (
+    effectiveProgramSplit === null &&
+    !programIsObject &&
+    features.optimization === "dev" &&
+    features.backend === "llvm"
+  ) {
+    if (sanitize) {
+      // The helper's text partitioner emits only the declarations each
+      // partition references, so a large debug module becomes partitions
+      // instead of several copies of every declaration. Sharding is an
+      // optimization: an installation without the helper keeps the
+      // in-process splitter below.
+      const partitioned = await splitSanitizedProgramFile(llvmPath).catch((error: unknown) => {
+        if (error instanceof NativeCodegenError && error.diagnosticCode === "SC3003") return null;
+        throw error;
+      });
+      if (partitioned !== null) {
+        effectiveProgramSplit = partitioned;
+        partitionDirectory = partitioned.directory;
+      }
+    }
+    effectiveProgramSplit ??= splitLlvmProgramFile(llvmPath);
+  }
   if (programIsObject)
     throw new InternalCompilerError("program objects must link against a precompiled runtime pack");
   if (staticLink)
@@ -1027,6 +1105,7 @@ async function compileExecutableNative(
     x509: features.x509,
     webcrypto: features.webcrypto,
     perfLoop: features.perfLoop,
+    ...(features.urlPattern ? { urlPattern: true } : {}),
     ...(features.webSocket ? { webSocket: true } : {}),
     ...(onArtifactReady === undefined ? {} : { onArtifactReady }),
     ...(ffi === null
@@ -1036,6 +1115,14 @@ async function compileExecutableNative(
           systemLibraries: ffi.systemLibraries,
           frameworks: ffi.frameworks,
         }),
+  }).finally(() => {
+    if (partitionDirectory === null) return;
+    try {
+      rmSync(partitionDirectory, { recursive: true, force: true });
+    } catch {
+      // The artifact is written; a leftover private directory must not fail a
+      // build whose result is already decided.
+    }
   });
   if (intlPack !== null) await installRuntimeDataFiles(intlPack, outPath);
 }
@@ -1078,7 +1165,7 @@ async function emitNativeProgramObject(
       llvm,
       outputKind: "obj",
       sourcePath: entryPath,
-      optimization: opts.optimization === "dev" ? "0" : "2",
+      optimization: nativeProgramOptimizationLevel(opts.optimization),
       dispatchOpt: generatedDispatchOptFor(opts.optimization),
       ...(opts.sanitize === undefined ? {} : { sanitize: opts.sanitize }),
       partitions,
@@ -1307,7 +1394,7 @@ async function prepareExecutableInput(
   // native code generation run after it, and no idle checker process holds
   // its heap through them.
   const unitStore =
-    opts.fromLowered === undefined
+    opts.fromLowered === undefined && opts.fromModule === undefined
       ? await nodeUnitStore(entryPath, opts, ffi, buildPlatform)
       : null;
   const frontend = (): PreparedExecutableModule | CompileFailure => {
@@ -1336,24 +1423,37 @@ async function prepareExecutableInput(
     ? createHash("sha256")
         .update(
           JSON.stringify({
-            implementation: (await compilerImplementationIdentity(false)).digest,
+            implementation: (
+              await compilerImplementationIdentity(false, undefined, {
+                ignoreInstalledPackages: true,
+              })
+            ).digest,
             node: process.version,
-            ...checkerField(),
+            ...checkerContentField(),
           }),
         )
         .digest("hex")
     : "";
-  const prepared = prepareLoweredProgram(
-    entryPath,
-    opts,
-    buildPlatform,
-    timing,
-    {
-      compiler: () => compilerIdentity,
-      outputs: loweredBuildOutputs(entryPath, opts),
-    },
-    frontend,
-  );
+  const prepared =
+    opts.fromModule === undefined
+      ? prepareLoweredProgram(
+          entryPath,
+          opts,
+          buildPlatform,
+          timing,
+          {
+            compiler: () => compilerIdentity,
+            outputs: loweredBuildOutputs(entryPath, opts),
+          },
+          frontend,
+        )
+      : {
+          ok: true as const,
+          mod: opts.fromModule.module,
+          sourceTexts: new Map(opts.fromModule.sourceTexts ?? []),
+          stats: { statementsTotal: 0, statementsFailed: 0, functionsSkipped: 0 },
+          warnings: [],
+        };
   if (!prepared.ok) return prepared;
   if (prepared.unitObservation !== undefined)
     await finishObservedUnits(prepared.unitObservation, opts, ffi, buildPlatform);
@@ -1383,7 +1483,10 @@ async function prepareExecutableInput(
     llvm: join(opts.outDir, `${stem}.ll`),
   } as const;
   const debugOptions = carriesDebugSources(opts.optimization, opts.strip)
-    ? { debugSources: sourceTexts }
+    ? {
+        debugSources: sourceTexts,
+        debugInfo: (opts.debugInfo === "full" ? "full" : "line-tables") as "full" | "line-tables",
+      }
     : {};
   // An executable, and a program object that carries its link information,
   // link what their features name (executableNativeFeatures sets
@@ -1406,6 +1509,7 @@ async function prepareExecutableInput(
     try {
       llvm = emitLlvmModuleSource(mod, {
         targetTriple: process.env["SCRIPTC_TARGET"] ?? "",
+        profileGuided: opts.profileUse !== undefined,
         ...debugOptions,
         positionSources: sourceTexts,
         ...(opts.fromLowered === undefined ? {} : { positionSourceLoader: sourceTextLoader() }),
@@ -1444,7 +1548,7 @@ async function prepareExecutableInput(
           llvm,
           outputKind,
           sourcePath: entryPath,
-          optimization: opts.optimization === "dev" ? "0" : "2",
+          optimization: nativeProgramOptimizationLevel(opts.optimization),
           dispatchOpt: generatedDispatchOptFor(opts.optimization),
           ...(opts.sanitize === undefined ? {} : { sanitize: opts.sanitize }),
         });
@@ -1499,10 +1603,15 @@ async function prepareExecutableInput(
   const useRuntimePack =
     opts.nativeProgramObject === true || usesPrecompiledRuntimePack(opts, backend);
   const cpuCopyFunctionNames = await cpuCopyFunctions(opts);
+  // The emitter computes the module's runtime features for its own emission;
+  // the link features below reuse them instead of walking every function
+  // again.
+  const emitted: { runtimeFeatures?: RuntimeFeatures } = {};
   let llvmSource: LlvmInput;
   try {
     llvmSource = emitLlvmModuleSource(mod, {
       targetTriple: process.env["SCRIPTC_TARGET"] ?? "",
+      profileGuided: opts.profileUse !== undefined,
       ...debugOptions,
       positionSources: sourceTexts,
       ...(opts.fromLowered === undefined ? {} : { positionSourceLoader: sourceTextLoader() }),
@@ -1527,6 +1636,7 @@ async function prepareExecutableInput(
       ...(opts.cpuDispatch === true ? { cpuDispatch: true } : {}),
       ...(opts.profileGenerate === undefined ? {} : { profileGenerate: true }),
       ...(cpuCopyFunctionNames === undefined ? {} : { cpuCopyFunctions: cpuCopyFunctionNames }),
+      runtimeFeaturesOut: emitted,
     });
   } catch (err) {
     if (!(err instanceof LlvmUnsupportedError)) throw err;
@@ -1554,6 +1664,7 @@ async function prepareExecutableInput(
     opts.optimization ?? "release",
     opts.largePages === true,
     opts.strip === true,
+    emitted.runtimeFeatures,
   );
   timing("link-features");
   // A development build's shards are computed from the written file when the
@@ -1677,6 +1788,7 @@ function preparesInChildProcess(opts: CompileRequestOptions): boolean {
   return (
     process.env["SCRIPTC_FRONTEND_PROCESS"] !== "0" &&
     (opts.outputKind ?? "exe") === "exe" &&
+    opts.fromModule === undefined &&
     existsSync(frontendProcessEntry)
   );
 }
@@ -2253,9 +2365,11 @@ async function compileTracked(
       outDir: opts.outDir,
       outPath: opts.outPath,
       emitIr: opts.emitIr ?? false,
+      ...(opts.fromModule === undefined ? {} : { moduleDigest: opts.fromModule.digest }),
       sanitize: opts.sanitize ?? false,
       backend: "llvm",
       ...optimizationField(opts.optimization),
+      ...(opts.debugInfo === undefined ? {} : { debugInfo: opts.debugInfo }),
       ...(opts.strip ? { strip: true as const } : {}),
       ...(opts.staticLink === true ? { staticLink: true as const } : {}),
       ...(opts.windowsSubsystem === "gui" ? { windowsSubsystem: "gui" as const } : {}),
@@ -2450,7 +2564,7 @@ async function compileTracked(
         nativeProgramObject?.dependencies,
         opts.nativeProgramObject === true
           ? undefined
-          : async ({ dependencies }) => {
+          : async ({ dependencies, symbolOrder }) => {
               await publishEarlyExecutableCache(cacheRoot, executableCacheOptions, {
                 ...earlyHit,
                 llvmPath: nativeSources.llvmSourcePath,
@@ -2459,6 +2573,7 @@ async function compileTracked(
                   : { irPath: nativeSources.irSourcePath }),
                 executableRestored: true,
                 nativeDependencies: dependencies,
+                ...(symbolOrder === undefined ? {} : { symbolOrder }),
                 frontend: earlyHit.frontend,
                 ...(earlyHit.warningSources === undefined
                   ? {}
@@ -2607,12 +2722,13 @@ async function compileTracked(
       nativeProgramObject?.dependencies,
       opts.nativeProgramObject === true
         ? undefined
-        : async ({ dependencies }) => {
+        : async ({ dependencies, symbolOrder }) => {
             await publishEarlyExecutableCache(cacheRoot, executableCacheOptions, {
               llvmPath: llvmSourcePath,
               native: nativeFeatures,
               executableRestored: true,
               nativeDependencies: dependencies,
+              ...(symbolOrder === undefined ? {} : { symbolOrder }),
               frontend: frontendInputs.snapshot(),
               ...(irSourcePath === undefined ? {} : { irPath: irSourcePath }),
               ...warningFields(warningSink),
@@ -2825,8 +2941,40 @@ async function compileLibraryNative(
     optimization: profile.optimization,
     ...(localizeSymbols !== undefined ? { localizeSymbols } : {}),
     ...(profile.instancePerThread ? { threadInstances: true } : {}),
-    ...features,
   };
+  // The record's link features are turned on here; their names live in the
+  // interface (and in noLinkFeatures()), not as a list in this literal.
+  archiveOptions.regex = features.regex;
+  archiveOptions.assert = features.assert;
+  archiveOptions.inspect = features.inspect;
+  archiveOptions.symbol = features.symbol;
+  archiveOptions.bigint = features.bigint;
+  archiveOptions.searchParams = features.searchParams;
+  archiveOptions.emitter = features.emitter;
+  archiveOptions.zlib = features.zlib;
+  archiveOptions.x509 = features.x509;
+  archiveOptions.copying = features.copying;
+  archiveOptions.textDecoderLegacy = features.textDecoderLegacy;
+  archiveOptions.bigintBytes = features.bigintBytes;
+  archiveOptions.dynInvoke = features.dynInvoke;
+  if (features.recordSourceGet === true) archiveOptions.recordSourceGet = true;
+  if (features.arrJoinStr === true) archiveOptions.arrJoinStr = true;
+  if (features.dynBuffer === true) archiveOptions.dynBuffer = true;
+  if (features.dynTier === true) archiveOptions.dynTier = true;
+  if (features.hostAbsentGlobals === true) archiveOptions.hostAbsentGlobals = true;
+  // A library whose program can call assert.ifError with a non-Error value
+  // compiles the SCR_ASSERT_INSPECT_OPS build of scr_inspect.c and calls
+  // scr_inspect_install from its initializer (libraryNativeFeatures); the
+  // archive must carry the same flag or the installer is not defined for an
+  // embedder to link.
+  if (features.assertIfErrorDyn === true) archiveOptions.assertIfErrorDyn = true;
+  // A dynamic record cast adopts through scr_decl_adopt.c and an instanceof
+  // on a checked-dynamic value walks scr_dyn_class_test.c; the archive must
+  // carry both units or the embedder's link fails on the symbols.
+  if (features.declAdopt === true) archiveOptions.declAdopt = true;
+  if (features.classTestPrototype === true) archiveOptions.classTestPrototype = true;
+  if (features.mutableBuffers === true) archiveOptions.mutableBuffers = true;
+  if (features.fnMemberProps === true) archiveOptions.fnMemberProps = true;
   if (packTarget !== null) await compilePackedLibrary(archiveOptions, packTarget);
   else await compileExternalCLibrary(archiveOptions);
 }
@@ -3155,9 +3303,7 @@ async function compileLibraryTracked(
       // A dev library carries the sources a dev executable does, so native
       // debuggers and stack frames name the TypeScript lines.
       ...(carriesDebugSources(profile.optimization, false) ? { debugSources: sourceTexts } : {}),
-      ...(profile.filePrefixMap.length === 0
-        ? {}
-        : { sourcePathMap: (file: string) => emittedSourcePath(profile, file) }),
+      ...(profile.filePrefixMap.length === 0 ? {} : { sourcePathMap: profile }),
     });
     timing("llvm-emit", {
       output_bytes:

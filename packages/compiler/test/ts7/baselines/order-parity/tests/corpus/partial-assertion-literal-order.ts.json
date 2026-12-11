@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/partial-assertion-literal-order.ts"
+ ],
+ "diags": []
+}

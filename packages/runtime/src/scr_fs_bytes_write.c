@@ -58,6 +58,9 @@ static bool scr_fs_bytes_write_mode_ok(double mode) {
 static void scr_fs_write_file_open_bytes(ScrStr *path, const ScrBytes *data, mode_t mode,
                                          int extra) {
   if (!scr_fs_path_ok(path, "path")) return;
+  /* O_TRUNC destroys the existing contents: an exception already waiting (an
+   * encoding or mode read that threw) stops the write before the open. */
+  if (scr_exc_pending()) return;
   SCR_BYTES_SNAPSHOT(data);
   int fd = open(path->data, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY | extra, mode);
   if (fd < 0) {

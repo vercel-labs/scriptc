@@ -41,10 +41,13 @@ import { stdlibGlobalNameOf } from "./surfaces.js";
  * same reason.
  */
 export const NODE_GLOBALS_WITHOUT_NATIVE: ReadonlySet<string> = new Set([
+  // WebSocket has a native client for `new WebSocket(url)`; a VALUE read
+  // (name, length, statics, prototype, instanceof) still answers the
+  // constructor value here, as it did before the client landed.
+  "WebSocket",
   "FormData",
   "Navigator",
   "Performance",
-  "URLPattern",
 ]);
 
 /** Whether the read is the callee of a call or `new` — the one use a listed
@@ -70,6 +73,29 @@ export function hostGlobalCallTarget(node: ts.Expression): boolean {
     return (
       (ts.isCallExpression(parent) || ts.isNewExpression(parent)) && parent.expression === current
     );
+  }
+}
+
+/** Whether the read is the callee of `new` (through parentheses, casts and
+ * non-null assertions): the shape whose native constructor lowerings run
+ * before the host-global fence (WebSocket keeps its native client while its
+ * value read answers the constructor). */
+export function hostGlobalNewTarget(node: ts.Expression): boolean {
+  let current: ts.Node = node;
+  for (;;) {
+    const parent = current.parent;
+    if (parent === undefined) return false;
+    if (
+      ts.isParenthesizedExpression(parent) ||
+      ts.isAsExpression(parent) ||
+      ts.isTypeAssertion(parent) ||
+      ts.isNonNullExpression(parent)
+    ) {
+      if (parent.expression !== current) return false;
+      current = parent;
+      continue;
+    }
+    return ts.isNewExpression(parent) && parent.expression === current;
   }
 }
 
@@ -184,6 +210,13 @@ export const HOST_GLOBAL_VALUE_MEMBERS: ReadonlySet<string> = new Set([
  * carries the class's instance methods (`FormData.prototype.append`), which
  * native code does not have; reading one refuses (SC2020, host-global). */
 export const HOST_GLOBAL_PROTOTYPE_MEMBERS: ReadonlySet<string> = new Set(["constructor"]);
+
+/** Static members a listed global's constructor value answers from its
+ * native class: WebSocket's four readyState constants, which #4237's client
+ * supplies and the host-global value must not refuse. */
+export const HOST_GLOBAL_STATICS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ["WebSocket", new Set(["CONNECTING", "OPEN", "CLOSING", "CLOSED"])],
+]);
 
 /** The listed global whose `prototype` object `node` reads — a member read's
  * receiver (`FormData.prototype.append`), a `const` holding that object

@@ -246,6 +246,31 @@ test("coverage --explain-dynamic names likely-hot functions and their constructs
   expect(explained).toContain("countRegions (typed-hot.ts:11): a `for` loop over `unknown`");
 });
 
+test("--explain-dynamic names the crossing that demotes a class", () => {
+  const scriptcCli = join(repoRoot, "packages/cli/src/main.ts");
+  const run = spawnSync(
+    process.execPath,
+    [
+      "--import",
+      "tsx",
+      scriptcCli,
+      "coverage",
+      fixture("dynamic-tier/class-crossing.ts"),
+      "--strict",
+      "--explain-dynamic",
+    ],
+    { cwd: repoRoot, encoding: "utf8", env: { ...process.env, SCRIPTC_NO_CACHE: "1" } },
+  );
+  expect(run.status).toBe(1);
+  // The generated helper's line is longer than the blocker header's cap;
+  // --explain-dynamic prints it whole, ending at the crossing site.
+  expect(run.stdout).toContain(
+    "an instance of `Box` flows into an `any` parameter `value` at class-crossing.ts:18",
+  );
+  // The typed method bodies are not demoted by the crossing.
+  expect(run.stdout).not.toContain("Box.add");
+});
+
 test("TextDecoder and TextEncoder construction stays in the static tier", () => {
   const { coverage } = analyze(fixture("dynamic-tier/text-codec.ts"), { explainDynamic: true });
   expect(coverage.diagnostics).toEqual([]);
@@ -278,6 +303,16 @@ test("the performance warning names neither type names nor generated helpers", (
   const { coverage } = analyze(fixture("dynamic-tier/unnamed.ts"));
   expect(coverage.diagnostics).toEqual([]);
   expect(coverage.performance).toBeUndefined();
+});
+
+test("a shared catch helper's classes do not blame a typed loop", () => {
+  const { coverage } = analyze(fixture("dynamic-tier/unnamed.ts"));
+  const entries = coverage.strictDynamic?.dynamicTier?.entries ?? [];
+  const readEntries = entries.find((entry) => entry.name === "readEntries");
+  expect(readEntries).toBeDefined();
+  // `readEntries` uses the same %caught helper as the ReadError throw in
+  // `readAll`; that helper's class must not be attributed to this loop.
+  expect(readEntries?.cause?.kind).not.toBe("class-crossing");
 });
 
 test("dynamic-tier code in npm packages is summarized by package", () => {
@@ -1588,4 +1623,14 @@ test("island packages: package data types and callable handles cross the boundar
       name,
     ).toContain(pkg);
   }
+});
+
+test("a typed AbortSignal's fixed members compile statically under --strict", () => {
+  // The handle stays checked-dynamic (identity and listener state are the
+  // runtime's), but aborted, the inherited EventTarget methods,
+  // throwIfAborted and AbortController's signal/abort lower to typed native
+  // calls. No function in the fixture may enter the dynamic tier.
+  const { coverage } = analyze(fixture("abort-signal-static.ts"), { strict: true });
+  expect(coverage.diagnostics).toEqual([]);
+  expect(coverage.strictDynamic).toBeUndefined();
 });

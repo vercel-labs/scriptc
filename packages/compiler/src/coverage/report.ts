@@ -39,6 +39,7 @@ import {
   type TypeClaimGroup,
   type TypeClaimSite,
 } from "../diagnostics/type-claims.js";
+import { isImportFence } from "../frontend/import-fences.js";
 import type { LowerStats } from "../frontend/lowering/lowerer.js";
 import type { NpmStaticStatus } from "../frontend/npm-static-status.js";
 import type { ProvenanceSources } from "../frontend/provenance-registry.js";
@@ -140,6 +141,39 @@ const MESSAGE_CAP = 200;
 /** Sites listed per group before "+N more". */
 const SITES_SHOWN = 3;
 
+/** The preflight gates that stop the analysis without being a TypeScript
+ * error, an incompatible project configuration or one of our import fences
+ * (frontend/import-fences.ts). Each prints what actually failed, so a
+ * malformed JSON module is not reported as an unsupported import site. */
+const PREFLIGHT_SHAPES: {
+  one: string;
+  many: string;
+  test: (code: string) => boolean;
+}[] = [
+  {
+    one: "malformed JSON module",
+    many: "malformed JSON modules",
+    test: (code) => code === "SC0003",
+  },
+  { one: "checker panic", many: "checker panics", test: (code) => code === "SC0004" },
+  // SC0005-SC0015 are the ECMAScript early errors the checker does not model.
+  {
+    one: "early syntax error",
+    many: "early syntax errors",
+    test: (code) => /^SC00(?:0[5-9]|1[0-5])$/.test(code),
+  },
+  {
+    one: "incompatible tsconfig setting",
+    many: "incompatible tsconfig settings",
+    test: (code) => code === "SC0016",
+  },
+  {
+    one: "internal compiler error",
+    many: "internal compiler errors",
+    test: (code) => /^SC9\d{3}$/.test(code),
+  },
+];
+
 interface Blocker {
   code: string;
   /** Root-cause message (per-instantiation type arguments collapsed). */
@@ -167,7 +201,12 @@ export function renderCoverage(input: CoverageInput, opts: CoverageRenderOptions
   // (first sites in source order) and what to do about it.
   const renderRows = (group: Blocker[], tone: string, dim = false) => {
     for (const b of group) {
-      const what = capMessage(b.what);
+      // --explain-dynamic prints the per-function lines in full: a class
+      // crossing's site is at the end of a line a fixed cap would cut.
+      const explained =
+        input.tiers !== undefined &&
+        (b.code === DYNAMIC_TIER_CODE || b.code === STRICT_DYNAMIC_TIER_CODE);
+      const what = explained ? b.what : capMessage(b.what);
       out.push(
         `    ${c(dim ? DIM : tone, `×${b.count}`.padStart(4))}  ${c(DIM, b.code)}  ${dim ? c(DIM, what) : what}`,
       );
@@ -191,16 +230,36 @@ export function renderCoverage(input: CoverageInput, opts: CoverageRenderOptions
   out.push("");
 
   if (input.preflightFailed) {
-    // Three preflight failure shapes, in order of "whose problem is it":
-    // an incompatible project config (SC0002 — ours to explain), real
-    // TypeScript errors (theirs to fix), and OUR import-form fences
-    // (SC1xxx from checkPreflight — lowering-style blockers that shape
-    // the module graph, reported as blockers instead of masquerading as
-    // "TypeScript errors").
+    // Preflight failure shapes, in order of "whose problem is it": an
+    // incompatible project config (SC0002 — ours to explain), real TypeScript
+    // errors (theirs to fix), the preflight gates that are neither (malformed
+    // JSON, checker panics, the ECMAScript early errors, unfollowed tsconfig
+    // settings, internal errors), and last OUR import-form fences (SC1xxx
+    // from checkPreflight — lowering-style blockers that shape the module
+    // graph, reported as blockers instead of masquerading as "TypeScript
+    // errors").
+    // A failure can carry several shapes at once: each special heading below
+    // explains its own code, and every other diagnostic is still classified
+    // and rendered instead of being hidden by the first match.
+    const rendered = new Set<string>();
     const config = input.diagnostics.filter((d) => d.code === "SC0002");
     if (config.length > 0) {
-      out.push(`  ${c(RED, "not analyzable")}: ${config[0]!.message}`);
-      return out.join("\n");
+      // One conflict is its own explanation; several are listed, since the
+      // first alone would hide the rest.
+      if (config.length === 1) {
+        out.push(`  ${c(RED, "not analyzable")}: ${config[0]!.message}`);
+      } else {
+        out.push(
+          `  ${c(RED, "not analyzable")}: the project configuration is incompatible with scriptc in ${config.length} places`,
+        );
+        for (const d of config) {
+          const p = locator.position(d.loc.file, d.loc.start);
+          out.push(`    ${c(DIM, d.code)}  ${d.message}`);
+          out.push(`          ${c(DIM, `at ${where({ file: d.loc.file, ...p })}`)}`);
+          if (d.hint !== undefined) out.push(`          ${c(DIM, `hint: ${d.hint}`)}`);
+        }
+      }
+      rendered.add("SC0002");
     }
     const projectConfig = input.diagnostics.filter((d) => d.code === "SC8004");
     if (projectConfig.length > 0) {
@@ -213,7 +272,7 @@ export function renderCoverage(input: CoverageInput, opts: CoverageRenderOptions
         out.push(`          ${c(DIM, `at ${where({ file: d.loc.file, ...p })}`)}`);
         if (d.hint !== undefined) out.push(`          ${c(DIM, `hint: ${d.hint}`)}`);
       }
-      return out.join("\n");
+      rendered.add("SC8004");
     }
     const tsc = input.diagnostics.filter((d) => d.code === "SC0001");
     if (tsc.length > 0) {
@@ -228,26 +287,52 @@ export function renderCoverage(input: CoverageInput, opts: CoverageRenderOptions
             `not necessarily from the project's own tsc configuration — see each hint`,
         );
       }
-      // The same rendered diagnostics a build prints: coverage is the
-      // command people reach for first, so the verdict line alone would
-      // swallow the code frames that say what to fix.
-      if (opts.sourceTexts) {
-        out.push("");
-        out.push(renderDiagnostics(tsc, opts.sourceTexts, { color: opts.color ?? false }));
-      }
-      return out.join("\n");
+      rendered.add("SC0001");
     }
-    const n = input.diagnostics.length;
-    out.push(
-      `  ${c(RED, "analysis stopped at preflight")}: ${n} unsupported import site${n === 1 ? "" : "s"} — ` +
-        `the module graph must load before statements can be counted`,
-    );
-    renderRows(groupBlockers(input.diagnostics, "preflight"), RED);
-    if (opts.sourceTexts) {
-      out.push("");
+    // The remaining preflight gates, each named by what actually failed: a
+    // malformed JSON module, a checker panic, an early error, an unfollowed
+    // tsconfig setting or an internal error is not an import site. Codes the
+    // special headings above already explained are left out.
+    const remaining = input.diagnostics.filter((d) => !rendered.has(d.code));
+    const fences = remaining.filter((d) => isImportFence(d.code));
+    const stopped = remaining.filter((d) => !isImportFence(d.code));
+    const unshaped = stopped.filter((d) => !PREFLIGHT_SHAPES.some((s) => s.test(d.code)));
+    for (const shape of PREFLIGHT_SHAPES) {
+      const diags = stopped.filter((d) => shape.test(d.code));
+      if (diags.length === 0) continue;
       out.push(
-        renderDiagnostics(input.diagnostics, opts.sourceTexts, { color: opts.color ?? false }),
+        `  ${c(RED, "analysis stopped at preflight")}: ${diags.length} ${diags.length === 1 ? shape.one : shape.many} — no statements can be counted`,
       );
+      renderRows(groupBlockers(diags, "preflight"), RED);
+    }
+    // A preflight code with no shape of its own (a package mark, a refusal
+    // only the configuration explains): named by code, never as an import
+    // site.
+    if (unshaped.length > 0) {
+      out.push(
+        `  ${c(RED, "analysis stopped at preflight")}: ${unshaped.length} blocking diagnostic${unshaped.length === 1 ? "" : "s"} — no statements can be counted`,
+      );
+      renderRows(groupBlockers(unshaped, "preflight"), RED);
+    }
+    if (fences.length > 0) {
+      const n = fences.length;
+      out.push(
+        `  ${c(RED, "analysis stopped at preflight")}: ${n} unsupported import site${n === 1 ? "" : "s"} — ` +
+          `the module graph must load before statements can be counted`,
+      );
+      renderRows(groupBlockers(fences, "preflight"), RED);
+    }
+    if (remaining.length === 0 && rendered.size === 0) {
+      out.push(`  ${c(RED, "analysis stopped at preflight")}: no statements can be counted`);
+    }
+    // The same rendered diagnostics a build prints: coverage is the command
+    // people reach for first, so the verdict lines alone would swallow the
+    // code frames that say what to fix. The two special headings above carry
+    // their own wording and locations, so their codes stay out of this pass.
+    const framed = input.diagnostics.filter((d) => d.code !== "SC0002" && d.code !== "SC8004");
+    if (opts.sourceTexts && framed.length > 0) {
+      out.push("");
+      out.push(renderDiagnostics(framed, opts.sourceTexts, { color: opts.color ?? false }));
     }
     return out.join("\n");
   }

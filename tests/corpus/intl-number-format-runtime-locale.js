@@ -1,3 +1,4 @@
+// @requires-icu
 // A NumberFormat locale can be a string the program holds: ICU canonicalizes
 // it, and a structurally invalid tag throws Node's RangeError.
 function format(value, locale) {

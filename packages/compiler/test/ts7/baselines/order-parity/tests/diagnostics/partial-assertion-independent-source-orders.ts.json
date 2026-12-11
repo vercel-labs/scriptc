@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/diagnostics/partial-assertion-independent-source-orders.ts"
+ ],
+ "diags": []
+}

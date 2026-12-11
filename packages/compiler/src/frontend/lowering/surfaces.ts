@@ -3101,11 +3101,11 @@ function buildBuiltinModuleFns(): BuiltinModuleFnTable {
     // carry canonical shapes and route the dispatch). The Channel method
     // surface lowers through lowerDiagnosticsChannelMethodCall/lowerDiagnosticsChannelProperty.
     // node:async_hooks — the hook registry and the execution-id reads. The
-    // callbacks object crosses as a dyn value and AsyncHook values are f64
-    // handles (type-mapper.ts), so the members lower in
+    // callbacks object crosses as a dyn value and AsyncHook values are
+    // checked-dynamic handles (type-mapper.ts), so the members lower in
     // lowerAsyncHooksMethodCall/lowerAsyncHooksCall.
     async_hooks: {
-      createHook: { fn: "ah.createHook", params: [DYN], result: F64 },
+      createHook: { fn: "ah.createHook", params: [DYN], result: DYN },
       executionAsyncId: { fn: "ah.executionId", params: [], result: F64 },
       triggerAsyncId: { fn: "ah.triggerId", params: [], result: F64 },
       executionAsyncResource: { fn: "ah.executionResource", params: [], result: DYN },
@@ -3627,9 +3627,9 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
     {
       id: "node-builtin.fs.callbacks",
       kind: "node-builtin",
-      name: "fs error-first callbacks",
+      name: "fs callbacks and function values",
       fns: ["fs.callbackValue", "fs.callbackCall", "fs.callbackGlob"],
-      note: "native filesystem callbacks, including stored platform adapter functions",
+      note: "native filesystem callbacks and stored function values (statSync, lstatSync, readFileSync, writeFileSync, readdirSync, openSync, existsSync, rmSync, mkdirSync and mkdtempSync), including stored platform adapter functions",
     },
     // fs.Utf8Stream lowers in lowerUtf8StreamNew, ahead of the module
     // table (the ambient declaration's constructor value).
@@ -4098,7 +4098,7 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
       id: "node-builtin.process.hrtime",
       kind: "node-builtin",
       name: "process.hrtime",
-      fns: ["process.hrtimeValue"],
+      fns: ["process.hrtimeValue", "process.hrtimeBigInt"],
       note: "native monotonic tuple clock and bigint member; direct calls and stored JavaScript callable values",
     },
     {
@@ -4640,6 +4640,39 @@ export const FS_CALLBACK_VALUE_LENGTHS: Readonly<Record<string, number | undefin
   appendFile: 4,
   readdir: 3,
 };
+
+/** The `length` Node's synchronous filesystem functions carry
+ * (`fs.writeFileSync.length` is 3). The value adapters report it through
+ * Function.length and their name through Function.name. */
+export const FS_SYNC_VALUE_LENGTHS: Readonly<Record<string, number | undefined>> = {
+  statSync: 1,
+  lstatSync: 1,
+  readFileSync: 2,
+  writeFileSync: 3,
+  readdirSync: 2,
+  openSync: 3,
+  existsSync: 1,
+  rmSync: 2,
+  mkdirSync: 2,
+  mkdtempSync: 2,
+  createReadStream: 2,
+  createWriteStream: 2,
+};
+
+/** The synchronous members whose value is the checked-dynamic function the
+ * fs.callbackValue entry dispatches (the stream factories and existsSync
+ * keep lifted adapters of their own). */
+export const FS_SYNC_VALUE_MEMBERS: ReadonlySet<string> = new Set([
+  "statSync",
+  "lstatSync",
+  "readFileSync",
+  "writeFileSync",
+  "readdirSync",
+  "openSync",
+  "rmSync",
+  "mkdirSync",
+  "mkdtempSync",
+]);
 
 /** One member's fence hint, own-property-safe (a collision would print an
  * inherited function into the diagnostic text). */
@@ -5621,18 +5654,17 @@ function webcryptoAliasNameOf(lowerer: Lowerer, expr: ts.Expression): string | n
  * code, so an awaited initializer (a literal import's microtask hop) would
  * be dropped; such declarations keep their ordinary lane. */
 function containsAwait(node: ts.Node): boolean {
-  // An explicit stack: the walk visits a program's whole initializer, and a
-  // deeply nested expression (a 7000-level cast chain) would overflow the
-  // call stack before the lowering's own depth fence reports it.
-  const pending: ts.Node[] = [node];
-  while (pending.length > 0) {
-    const n = pending.pop()!;
-    if (ts.isAwaitExpression(n)) return true;
-    ts.forEachChild(n, (child) => {
-      pending.push(child);
-    });
-  }
-  return false;
+  let found = false;
+  // Iterative walking keeps absurd nesting (the binderBinaryExpressionStress
+  // program) from overflowing the stack before the lowering's nesting fence.
+  ts.walkPreorder(node, (child) => {
+    if (ts.isAwaitExpression(child)) {
+      found = true;
+      return "stop";
+    }
+    return undefined;
+  });
+  return found;
 }
 
 export function stdlibGlobalAliasNameOf(

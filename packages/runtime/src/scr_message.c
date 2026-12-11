@@ -1,4 +1,5 @@
 #include "scr_message.h"
+#include "scr_bytes.h"
 #include "scr_mailbox.h"
 
 #include <stdatomic.h>
@@ -848,19 +849,44 @@ ScrMessage *scr_message_encode_transfer(const ScrDyn *value, const ScrDyn *trans
     int side = 0;
     ScrChannel *channel = item && item->kind == SCR_DYN_HANDLE && scr_message_port_ops
         ? scr_message_port_ops->channel_of(item, &side) : NULL;
-    if (!channel) {
-      static const char text[] = "Transfer lists with values other than MessagePorts are not supported yet";
-      ScrStr *m = scr_str_new(text, sizeof text - 1);
-      scr_throw_lowering_fence(m);
-      scr_str_release(m);
-      return NULL;
+    if (channel) {
+      scr_message_port_ops->release(channel);
+      continue;
     }
-    scr_message_port_ops->release(channel);
+#ifdef SCR_JS_OBJECT_MODEL
+    /* A listed ArrayBuffer is detached once the message is packed; a
+     * program that linked no buffer unit keeps the refusal. */
+    if (item && scr_array_buffer_is(item) && !scr_shared_array_buffer_is(item) && scr_js_buffer_ops &&
+        scr_js_buffer_ops->transfer)
+      continue;
+#endif
+    static const char text[] = "Transfer lists with values other than MessagePorts are not supported yet";
+    ScrStr *m = scr_str_new(text, sizeof text - 1);
+    scr_throw_lowering_fence(m);
+    scr_str_release(m);
+    return NULL;
   }
   ScrMessage *message = scr_message_encode_with(value, transfer);
   if (!message) return NULL;
   /* the listed ports now belong to the message */
   for (size_t i = 0; i < transfer->v.arr.len; i++) scr_message_port_ops->detach(transfer->v.arr.items[i]);
+#ifdef SCR_JS_OBJECT_MODEL
+  /* The bytes are in the message: a listed buffer detaches now, and every
+   * view over it follows, as Node's transfer does. The moved copy the
+   * transfer hands back is dropped. */
+  const ScrJsBufferOps *buffer_ops = scr_js_buffer_ops;
+  if (buffer_ops && buffer_ops->transfer) {
+    for (size_t i = 0; i < transfer->v.arr.len; i++) {
+      const ScrDyn *item = transfer->v.arr.items[i];
+      if (!item || !scr_array_buffer_is(item)) continue;
+      /* A borrowed mapping (a WebAssembly.Memory buffer) has no allocation
+       * of ours to hand over or free. */
+      if (((const ScrBytes *)item->v.handle.ptr)->external) continue;
+      ScrDyn *moved = buffer_ops->transfer((ScrBytes *)item->v.handle.ptr, false, 0, false);
+      scr_dyn_release(moved);
+    }
+  }
+#endif
   return message;
 }
 

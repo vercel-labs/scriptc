@@ -290,6 +290,11 @@ export function computeMayThrow(
           if (rec.name === "module.await") f.throws = true;
           // A cycle binding read before its declaration ran (TDZ).
           if (rec.name === "module.tdzCheck") f.throws = true;
+          // console.trace formats an Error stack, and a program's own
+          // Error.prepareStackTrace refuses that format with the named
+          // Error (SC2020): the call leaves an exception pending, which the
+          // emitter tests for right after it.
+          if (rec.name === "console.trace") f.throws = true;
           // publish() throws on an unpublishable dyn value.
           if (rec.name === "threads.publish") f.throws = true;
           // An InternTable array key longer than a table accepts.
@@ -332,19 +337,15 @@ export function computeMayThrow(
           }
           break;
         }
-        case "strConcat":
-          // A concatenation (operator +, a template literal, a self-append)
-          // whose result passes the maximum string length throws Node's
-          // RangeError from scr_str_concat and its parts/mixed forms.
-          f.throws = true;
-          break;
         case "jsonStringify": {
-          // Every root can throw: dyn (a runtime handle inside the dyn), a
-          // record/array/union root whose type is recursive (the
-          // circular-structure TypeError), and any result past the maximum
-          // string length (the RangeError scr_jb_finish throws). The poll
-          // costs one flag read where nothing throws.
-          f.throws = true;
+          // Composite roots can throw: dyn (a runtime handle inside the
+          // dyn), and record/array/union roots whose types are recursive
+          // (the circular-structure TypeError). Kind-level conservatism —
+          // the emitters place the pending check only for cycle-capable
+          // types, and a never-taken caller-side check costs one flag
+          // read.
+          const vt = rec.value.type.kind;
+          if (vt === "dyn" || vt === "record" || vt === "array" || vt === "union") f.throws = true;
           break;
         }
         case "toString":
@@ -393,16 +394,14 @@ export function computeMayThrow(
           f.throws = true;
           break;
         case "strIntrinsic":
-          // normalize and repeat validate their form/count; padStart,
-          // padEnd and the case mappings can pass the maximum string length
-          // (a target past it, or a mapping that grows: ß to SS).
+          // normalize and repeat validate their form/count; padStart and
+          // padEnd throw Node's RangeError for a target past the maximum
+          // string length.
           if (
             rec.method === "normalize" ||
             rec.method === "repeat" ||
             rec.method === "padStart" ||
-            rec.method === "padEnd" ||
-            rec.method === "toLowerCase" ||
-            rec.method === "toUpperCase"
+            rec.method === "padEnd"
           )
             f.throws = true;
           break;
@@ -410,7 +409,6 @@ export function computeMayThrow(
           // Keep the conservative exception check for these operations;
           // replaceAll and matchAll without /g throw Node's TypeError.
           if (
-            rec.method === "replace" ||
             rec.method === "replaceAll" ||
             rec.method === "split" ||
             rec.method === "matchAll" ||
@@ -925,6 +923,7 @@ const BOUNDED_KINDS: ReadonlySet<string> = new Set([
   "selfRef",
   "unionWrap",
   "unionRetype",
+  "arrayRetype",
   "unionNarrow",
   "unionDisc",
   "unionIsTag",

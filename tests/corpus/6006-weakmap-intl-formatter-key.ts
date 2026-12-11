@@ -1,3 +1,4 @@
+// @requires-icu
 // Intl formatters are ordinary object keys of a WeakMap in Node. The native
 // NumberFormat and DateTimeFormat handles are keyed weakly too, and a key
 // deleted is gone.

@@ -190,10 +190,10 @@ function wantsNoDeprecation(file: string): boolean {
 }
 
 /** `// @requires-icu` in the directive head: the program's Intl forms are
- * answered by ICU, which the runtime packs build only for the Linux x64
- * target in this slice. Other lanes (the macOS-native contracts, the wasm
- * and Windows packs) skip these programs instead of failing: the compiler
- * refuses the forms there with SC3002. */
+ * answered by ICU, which the linux-x64-gnu and macOS packs build the pinned
+ * release into. Lanes whose pack has none of it (the wasm and Windows packs,
+ * and the other Linux targets) skip these programs instead of failing: the
+ * compiler refuses the forms there with SC3002. */
 function requiresIcu(file: string): boolean {
   return directiveHead(file).some((l) => /^\/\/ @requires-icu\s*$/.test(l));
 }
@@ -203,7 +203,7 @@ function requiresIcu(file: string): boolean {
  * output to compare a compiled program against. The program still runs on
  * every other platform. A program states the abort in its own comment. */
 function skipsDarwin(file: string): boolean {
-  return directiveHead(file).some((l) => /^\/\/ @skip-darwin\s*$/.test(l));
+  return directiveHead(file).some((l) => /^\/\/ @skip-darwin\b/.test(l));
 }
 
 /** `// @normalize-pid` in the directive head: Node's process warnings
@@ -300,12 +300,19 @@ async function runBinary(
  * interceptor; Apple's ASan never intercepts ucontext) — same treatment. */
 function comparableStderr(stderr: Buffer): Buffer {
   if (!sanitize) return stderr;
-  const lines = stderr.toString("utf8").split("\n");
-  const kept = lines.filter(
-    (l) =>
-      !l.startsWith("scriptc RC audit skipped:") &&
-      !/^==\d+==WARNING: ASan doesn't fully support makecontext\/swapcontext/.test(l),
-  );
+  // The fiber-swapcontext warning can follow program output on the same
+  // line, so it is removed anywhere, not only at a line's start.
+  const text = stderr
+    .toString("utf8")
+    .replace(/==\d+==WARNING: ASan doesn't fully support makecontext\/swapcontext[^\n]*\n?/g, "")
+    // A forked child's exit runs ASan's __asan_handle_no_return probe with a
+    // stack it does not track (optional-options-undefined-fork): sanitizer
+    // noise on stderr, not the program's.
+    .replace(
+      /==\d+==WARNING: ASan is ignoring requested __asan_handle_no_return:[^\n]*\n?(?:False positive error reports may follow\n?)?(?:For details see https:\/\/github\.com\/google\/sanitizers\/issues\/189\n?)?/g,
+      "",
+    );
+  const kept = text.split("\n").filter((l) => !l.startsWith("scriptc RC audit skipped:"));
   return Buffer.from(kept.join("\n"), "utf8");
 }
 

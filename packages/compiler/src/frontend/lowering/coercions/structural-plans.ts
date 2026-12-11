@@ -3,10 +3,12 @@ import { discriminantField, discriminantOwners } from "../../union-discriminants
 import type { WidthLift } from "../width-lift.js";
 import type { IrRecordField, IrRecordShape, IrType, IrUnionDef } from "../../../ir/ir.js";
 import {
+  KEY_ORDER_FIELD,
   canDynCheckTo,
   isUnitType,
   shapeHasAccessorSlots,
   typeEquals,
+  typeKey,
   UNDEFINED_T,
 } from "../../../ir/ir.js";
 import { type ClassInfo, findMethodOn, findGenericMethodOn } from "../lower-classes.js";
@@ -32,6 +34,20 @@ export function widthFromOverflow(lowerer: Lowerer, from: IrType, to: IrType): b
     toShape.indexValue === undefined &&
     toShape.fields.some((field) => !fromShape.fields.some((own) => own.name === field.name))
   );
+}
+
+/** The conversion a retag plans for one source arm into one destination arm:
+ * the record width plan, except a pair that relates ONLY through the
+ * destination reading the source's index-signature overflow. A retag keeps
+ * the conversion it took before overflow reads joined width plans (reading
+ * the overflow across a retag would also link the dynamic tier into a
+ * program that never reads one), so such a pair has no route. Every retag
+ * plan asks this one function — the probe that validates a checked
+ * conversion and the builder that interns it — so both answer a pair the
+ * same way instead of the probe admitting an arm the builder then refuses. */
+export function armWidthLift(lowerer: Lowerer, src: IrType, dst: IrType): WidthLift | null {
+  if (widthFromOverflow(lowerer, src, dst)) return null;
+  return lowerer.widthLiftPlan(src, dst);
 }
 
 export type FieldLift =
@@ -68,6 +84,32 @@ function overflowReadsAt(lowerer: Lowerer, from: IrRecordShape, to: IrType): boo
  * Validate the entire plan before building it; ambiguous union destinations
  * and conversions that can only throw are not structural conversions. */
 export function widthLiftPlan(lowerer: Lowerer, src: IrType, dst: IrType): WidthLift | null {
+  const state = lowerer.coercions;
+  // One memo per outermost query: the shape and union registries can gain
+  // entries between conversions, so completed answers do not outlive it.
+  const root = state.widthPlanDepth === 0;
+  if (root) state.widthPlans.clear();
+  // The answer depends on the checked context flags (a method field takes
+  // checked adapters only under methodFieldDepth, an asserted operand admits
+  // trapping arms); cache only within one value of all three.
+  const key = `${typeKey(src)}>${typeKey(dst)}|${state.assertedOperand}|${state.checkedRetags}|${state.methodFieldDepth}`;
+  const memo = state.widthPlans;
+  if (memo.has(key)) return memo.get(key)!;
+  const hitsBefore = state.planningHits;
+  state.widthPlanDepth++;
+  let result: WidthLift | null;
+  try {
+    result = widthLiftPlanUncached(lowerer, src, dst);
+  } finally {
+    state.widthPlanDepth--;
+  }
+  // An answer that leaned on the in-progress assumption of a pair is only
+  // valid while that assumption holds; a completed one is reusable.
+  if (state.planningHits === hitsBefore) memo.set(key, result);
+  return result;
+}
+
+function widthLiftPlanUncached(lowerer: Lowerer, src: IrType, dst: IrType): WidthLift | null {
   if (typeEquals(src, dst)) return { how: "copy" };
   // A builtin handle's members into a record the handle has them for (the
   // process streams into `{ write }` / `{ isTTY }`): the member projection.
@@ -117,7 +159,11 @@ export function widthLiftPlan(lowerer: Lowerer, src: IrType, dst: IrType): Width
         return { how: "unitRetag" };
       // Inside a checked method adapter (contravariant positions) and inside
       // the operand of a type assertion: source arms with no destination
-      // home trap instead of refusing the pair.
+      // home trap instead of refusing the pair. Both questions below — which
+      // arms have a home, and whether the plan builds — route through
+      // armWidthLift, the policy the builder plans with, so an arm the
+      // builder will not route is planned as a trap here rather than
+      // accepted here and refused there.
       if (lowerer.coercions.checkedRetags > 0 || lowerer.coercions.assertedOperand > 0) {
         const from = lowerer.unions.get(src.unionId);
         const to = lowerer.unions.get(dst.unionId);
@@ -125,7 +171,7 @@ export function widthLiftPlan(lowerer: Lowerer, src: IrType, dst: IrType): Width
           const trappable: number[] = [];
           from.arms.forEach((arm, tag) => {
             if (isUnitType(arm) || lowerer.armTag(dst.unionId, arm) >= 0) return;
-            if (to.arms.some((d) => !isUnitType(d) && lowerer.widthLiftPlan(arm, d) !== null))
+            if (to.arms.some((d) => !isUnitType(d) && armWidthLift(lowerer, arm, d) !== null))
               return;
             trappable.push(tag);
           });
@@ -136,7 +182,7 @@ export function widthLiftPlan(lowerer: Lowerer, src: IrType, dst: IrType): Width
               from,
               to,
               (id) => lowerer.shapes.get(id),
-              (s, d) => lowerer.widthLiftPlan(s, d),
+              (s, d) => armWidthLift(lowerer, s, d),
               new Set(trappable),
             ) !== null
           )
@@ -153,7 +199,10 @@ export function widthLiftPlan(lowerer: Lowerer, src: IrType, dst: IrType): Width
     if (!def) return null;
     if (src.kind === "record" && def.discriminant !== undefined) {
       const ruKey = `ru:${src.shapeId}:${def.id}`;
-      if (lowerer.coercions.planning.has(ruKey)) return { how: "discriminantRoute" };
+      if (lowerer.coercions.planning.has(ruKey)) {
+        lowerer.coercions.planningHits++;
+        return { how: "discriminantRoute" };
+      }
     }
     if (tag >= 0) {
       const shape = src.kind === "record" ? lowerer.shapes.get(src.shapeId) : undefined;
@@ -412,7 +461,10 @@ export function widthLiftPlan(lowerer: Lowerer, src: IrType, dst: IrType): Width
     if (!from || from.arms.length === 0 || !from.arms.every((arm) => arm.kind === "record"))
       return null;
     const key = `unionWidth:${src.unionId}:${dst.shapeId}`;
-    if (lowerer.coercions.planning.has(key)) return { how: "unionWidth" };
+    if (lowerer.coercions.planning.has(key)) {
+      lowerer.coercions.planningHits++;
+      return { how: "unionWidth" };
+    }
     lowerer.coercions.planning.add(key);
     try {
       return from.arms.every((arm) => lowerer.widthLiftPlan(arm, dst) !== null)
@@ -433,6 +485,14 @@ export function widthLiftPlan(lowerer: Lowerer, src: IrType, dst: IrType): Width
       : null;
   }
   if (dst.kind === "array" && src.kind === "array") {
+    // The source element IS one arm of the destination's union element
+    // type: every element already is a value of the union (the erased cast
+    // Node.js performs), so the array itself carries over where the union's
+    // values are the arm pointers (arrayRetype).
+    if (dst.elem.kind === "union") {
+      const tag = lowerer.armTag(dst.elem.unionId, src.elem);
+      if (tag >= 0) return { how: "arrayRetype", tag };
+    }
     if (lowerer.widthLiftPlan(src.elem, dst.elem) !== null) return { how: "arr" };
     // A unit-only element array (`never[]`, `readonly []`) into a data
     // element array has no plan: an empty array is one array under every
@@ -752,12 +812,19 @@ export function recordWidthPlan(
   const key = `${fromId}:${toId}`;
   // Recursive shapes: an in-progress pair re-entered through its own
   // fields answers "assume coercible" — see CoercionState.planning.
-  if (lowerer.coercions.planning.has(key)) return new Map();
+  if (lowerer.coercions.planning.has(key)) {
+    lowerer.coercions.planningHits++;
+    return new Map();
+  }
   lowerer.coercions.planning.add(key);
   lowerer.coercions.methodFieldDepth++;
   try {
     const plan = new Map<string, FieldLift>();
     for (const tf of to.fields) {
+      // The hidden key-order slot is the witness pass's: a copy literal
+      // records its source's order, so the plan neither requires nor
+      // writes it.
+      if (tf.name === KEY_ORDER_FIELD) continue;
       const ff = from.fields.find((f) => f.name === tf.name);
       if (!ff) {
         // A target field MISSING on the source: the source's INDEX
@@ -935,7 +1002,10 @@ export function objToRecordPlan(
     }
   }
   const key = `obj:${className}:${toId}`;
-  if (lowerer.coercions.planning.has(key)) return new Map();
+  if (lowerer.coercions.planning.has(key)) {
+    lowerer.coercions.planningHits++;
+    return new Map();
+  }
   lowerer.coercions.planning.add(key);
   try {
     const plan = new Map<string, FieldLift>();
@@ -1004,7 +1074,10 @@ export function recordToClassPlan(
   // diagnostic).
   if (info.def.fields.length !== props.length) return null;
   const key = `cls:${fromId}:${className}`;
-  if (lowerer.coercions.planning.has(key)) return [];
+  if (lowerer.coercions.planning.has(key)) {
+    lowerer.coercions.planningHits++;
+    return [];
+  }
   lowerer.coercions.planning.add(key);
   try {
     const plan: ({ field: string; src: IrType; lift: WidthLift } | { absent: true })[] = [];

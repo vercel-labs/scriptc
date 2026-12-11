@@ -108,6 +108,7 @@ typedef struct ScrWs {
  * network callbacks below). */
 static void scr_ws_on_data(void *ctx, const char *buf, size_t n);
 static void scr_ws_on_eof(void *ctx);
+static bool scr_ws_on_sock_err(void *ctx, ScrStr *msg);
 static size_t scr_ws_send_frame(ScrWs *ws, int opcode, const unsigned char *payload,
                                 size_t length);
 
@@ -124,10 +125,14 @@ static void scr_ws_drop_client(ScrWs *ws) {
 
 static void scr_ws_destroy_socket(ScrWs *ws) {
   if (ws->sock == NULL) return;
-  scr_net_sock_clear_native_reader(ws->sock);
-  scr_net_sock_destroy(ws->sock);
-  scr_net_sock_release(ws->sock);
+  ScrNetSocket *sock = ws->sock;
   ws->sock = NULL;
+  /* The WebSocket is about to be freed; no native callback may still hold
+   * its ctx when the socket's teardown reports an error. */
+  scr_net_sock_set_native_events(sock, NULL, NULL);
+  scr_net_sock_clear_native_reader(sock);
+  scr_net_sock_destroy(sock);
+  scr_net_sock_release(sock);
 }
 
 /* A handler that captures its own socket makes a cycle: the socket holds
@@ -216,6 +221,21 @@ static void scr_ws_emit_type(ScrWs *ws, const char *type) {
   scr_dyn_release(self);
 }
 
+/* A failed connection dispatches Node's ErrorEvent: the plain Event fields
+ * with an (empty) message and an error member. */
+static void scr_ws_emit_error(ScrWs *ws) {
+  scr_et_broadcast_install();
+  ScrDyn *self = scr_ws_self(ws);
+  if (self != NULL) {
+    ScrDyn *event = scr_event_new_error("", 0, NULL);
+    if (event != NULL) {
+      scr_et_dispatch(ws->et, self, event);
+      scr_dyn_release(event);
+    }
+  }
+  scr_dyn_release(self);
+}
+
 static void scr_ws_emit_close(ScrWs *ws, int64_t code, ScrStr *reason, bool was_clean) {
   if (ws->close_dispatched) return;
   ws->close_dispatched = true;
@@ -241,7 +261,7 @@ static void scr_ws_fail_impl(ScrWs *ws) {
   }
   scr_ws_destroy_socket(ws);
   if (ws->ready_state == SCR_WS_OPEN || ws->ready_state == SCR_WS_CONNECTING)
-    scr_ws_emit_type(ws, "error");
+    scr_ws_emit_error(ws);
   ScrStr *empty = scr_str_new("", 0);
   scr_ws_emit_close(ws, 1006, empty, false);
   scr_str_release(empty);
@@ -263,7 +283,7 @@ static void scr_ws_fail_close_impl(ScrWs *ws, int code) {
   }
   ws->discard = true;
   scr_ws_destroy_socket(ws);
-  scr_ws_emit_type(ws, "error");
+  scr_ws_emit_error(ws);
   ScrStr *empty = scr_str_new("", 0);
   scr_ws_emit_close(ws, 1006, empty, false);
   scr_str_release(empty);
@@ -332,7 +352,7 @@ static void scr_ws_fail_utf8_impl(ScrWs *ws) {
   }
   ws->discard = true;
   scr_ws_destroy_socket(ws);
-  scr_ws_emit_type(ws, "error");
+  scr_ws_emit_error(ws);
   ScrStr *empty = scr_str_new("", 0);
   scr_ws_emit_close(ws, 1006, empty, false);
   scr_str_release(empty);
@@ -704,7 +724,7 @@ static void scr_ws_on_eof_impl(void *ctx) {
   /* A peer that goes away without a close frame is an unclean closure:
    * Node reports 'error' before the 1006 'close', whether the client was
    * open or already closing. */
-  scr_ws_emit_type(ws, "error");
+  scr_ws_emit_error(ws);
   ScrStr *empty = scr_str_new("", 0);
   scr_ws_emit_close(ws, 1006, empty, false);
   scr_str_release(empty);
@@ -778,8 +798,8 @@ static bool scr_ws_protocol_ok(ScrWs *ws, ScrStr *chosen) {
 static void scr_ws_on_upgrade(ScrClosure *cb, ScrHttpReq *res, ScrNetSocket *socket,
                               ScrBytes *head) {
   ScrWs *ws = scr_ws_from(cb);
-  scr_http_req_release(res);
   if (ws == NULL) {
+    scr_http_req_release(res);
     scr_bytes_release(head);
     scr_net_sock_destroy(socket);
     scr_net_sock_release(socket);
@@ -787,6 +807,7 @@ static void scr_ws_on_upgrade(ScrClosure *cb, ScrHttpReq *res, ScrNetSocket *soc
   }
   if (ws->discard || ws->ready_state == SCR_WS_CLOSED || ws->ready_state == SCR_WS_CLOSING) {
     /* A close() during the handshake fails the connection. */
+    scr_http_req_release(res);
     scr_bytes_release(head);
     scr_net_sock_destroy(socket);
     scr_net_sock_release(socket);
@@ -805,6 +826,7 @@ static void scr_ws_on_upgrade(ScrClosure *cb, ScrHttpReq *res, ScrNetSocket *soc
   ScrStr *protocol_name = scr_str_new("sec-websocket-protocol", 22);
   ScrStr *chosen = scr_http_req_header(res, protocol_name);
   scr_str_release(protocol_name);
+  scr_http_req_release(res);
   bool protocol_ok = scr_ws_protocol_ok(ws, chosen);
   scr_str_release(chosen);
   if (!accept_ok || !protocol_ok) {
@@ -816,9 +838,16 @@ static void scr_ws_on_upgrade(ScrClosure *cb, ScrHttpReq *res, ScrNetSocket *soc
     return;
   }
   ws->sock = socket; /* takes the callback's reference */
-  /* The HTTP parser's context stays registered on the socket (freed at its
-   * death); the frame reader's callbacks receive the WebSocket instead. */
-  scr_net_sock_set_native_reader_keep_ctx(ws->sock, scr_ws_on_data, scr_ws_on_eof, scr_ws_on_eof, ws);
+  scr_ws_drop_client(ws);
+  /* The live socket takes ownership of the WebSocket (retiring the HTTP
+   * parser context until socket death), so an open WebSocket whose listeners
+   * do not capture the handle stays alive after the upgrade HTTP request
+   * settles; scr_ws_destroy_socket breaks the ws->sock edge on teardown. */
+  scr_net_sock_adopt_native_reader(ws->sock, scr_ws_on_data, scr_ws_on_eof, scr_ws_on_eof,
+                                   scr_ws_retain_v(ws), scr_ws_release_v);
+  /* adopt_native_reader moved native_ctx to the WebSocket; the inherited
+   * HTTP error/timeout callbacks would still cast that ctx to ScrHttpConn. */
+  scr_net_sock_set_native_events(ws->sock, NULL, &scr_ws_on_sock_err);
   ws->ready_state = SCR_WS_OPEN;
   scr_ws_emit_type(ws, "open");
   if (head != NULL && head->len > 0) scr_ws_on_data(ws, (const char *)head->data, (size_t)head->len);
@@ -868,6 +897,22 @@ static void scr_ws_on_eof(void *ctx) {
   scr_ws_retain_v(ws);
   scr_ws_on_eof_impl(ws);
   scr_ws_release_v(ws);
+}
+
+/* The socket's error owner after the upgrade. The HTTP client's native error
+ * callback expects its ScrHttpConn as the context; the socket's native_ctx is
+ * now the ScrWs, so that callback would read a ScrHttpConn out of a WebSocket
+ * (a heap-buffer-overflow and a type confusion). The WebSocket owns the
+ * socket's error story: a transport error fails it exactly like an unclean
+ * peer close, and is consumed here. */
+static bool scr_ws_on_sock_err(void *ctx, ScrStr *msg) {
+  (void)msg; /* the socket error is borrowed; the fail path reports its own */
+  ScrWs *ws = ctx;
+  if (ws == NULL) return true;
+  scr_ws_retain_v(ws);
+  scr_ws_fail(ws);
+  scr_ws_release_v(ws);
+  return true;
 }
 
 /* ── the member surface ────────────────────────────────────────────── */
@@ -976,7 +1021,7 @@ static ScrDyn *scr_ws_invoke(void *ptr, ScrDyn *self, const char *method, ScrDyn
       if (!ws->discard) {
         ws->discard = true;
         scr_ws_destroy_socket(ws);
-        scr_ws_emit_type(ws, "error");
+        scr_ws_emit_error(ws);
         ScrStr *empty = scr_str_new("", 0);
         scr_ws_emit_close(ws, 1006, empty, false);
         scr_str_release(empty);

@@ -2,7 +2,7 @@ import { type IntegerRanges, withinInt32 } from "../../ir/integer-ranges.js";
 import type { IrExpr, IrFunction, IrLocal, IrModule, IrStmt, IrType } from "../../ir/ir.js";
 import { mangleFunction } from "../mangle.js";
 import { BlockBuilder } from "./blocks.js";
-import { SCR_ARR_FIELD } from "./common.js";
+import { llvmCommentText, SCR_ARR_FIELD } from "./common.js";
 import { SCR_ELEM_F64, SCR_ELEM_I32 } from "./dense-array-access.js";
 
 /** Speculative integer clones of pure number-valued functions.
@@ -675,7 +675,7 @@ class CloneEmitter {
         : scalarKind(local.type);
       if (kind === null || local.boxed) continue;
       const slot = `%l${this.slotCount++}`;
-      B.entryAllocas.push(`${slot} = alloca ${kindType(kind)} ; ${local.name}`);
+      B.entryAllocas.push(`${slot} = alloca ${kindType(kind)} ; ${llvmCommentText(local.name)}`);
       frame.slots.set(local.id, { slot, kind });
     }
     fn.params.forEach((p, i) => {
@@ -822,7 +822,7 @@ class CloneEmitter {
       B.terminate(`ret ${BAIL}`);
     }
     const symbol = `${mangleFunction(fn.name)}${INTEGER_CLONE_SUFFIX}`;
-    return `define internal ${CLONE_RESULT} @${symbol}(${params.join(", ")}) #0 { ; ${fn.name} (integer clone)\n${B.render()}\n}`;
+    return `define internal ${CLONE_RESULT} @${symbol}(${params.join(", ")}) #0 { ; ${llvmCommentText(fn.name)} (integer clone)\n${B.render()}\n}`;
   }
 
   /** A non-tail self call of the clone's own activation, inlined: the
@@ -1701,7 +1701,7 @@ export function emitIntegerDispatcher(
     `  %o = call ${ret} @${entry}(${entryArgs.join(", ")})`,
     `  ret ${ret} %o`,
   );
-  return `define internal ${ret} @${entry}${INTEGER_DISPATCH_SUFFIX}(${params.join(", ")}) #0 { ; ${fn.name} (integer dispatch)\nentry:\n${lines.join("\n")}\n}`;
+  return `define internal ${ret} @${entry}${INTEGER_DISPATCH_SUFFIX}(${params.join(", ")}) #0 { ; ${llvmCommentText(fn.name)} (integer dispatch)\nentry:\n${lines.join("\n")}\n}`;
 }
 
 /** The integer clone of member `fn`. */

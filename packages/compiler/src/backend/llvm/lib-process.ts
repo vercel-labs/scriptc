@@ -12,7 +12,7 @@ import {
 } from "../../ir/ir.js";
 import type { IrLibFn } from "../../ir/ir.js";
 import type { LlvmEmitterContext, LibCallExpr, LlValue } from "./expr-context.js";
-import { f64Lit } from "./common.js";
+import { llvmCommentText, f64Lit } from "./common.js";
 import { mockTimerSym } from "./lib-shared.js";
 import { FN_ATTRS } from "./shapes.js";
 import { registerReplay } from "./emit-journal.js";
@@ -657,7 +657,7 @@ function boundCallbackThunk(host: LlvmEmitterContext, cbT: IrType & { kind: "fun
   const params = cbT.params.map((p, i) => `${host.llType(p)} %a${i}`);
   const call = `call ${ret} %fn(${["ptr %cb", ...params].join(", ")})`;
   host.resolveThunkDefs.push(
-    `define internal ${ret} @${sym}(${["ptr %self", ...params].join(", ")}) ${FN_ATTRS} { ; AsyncLocalStorage-bound callback ${typeKey(cbT)}`,
+    `define internal ${ret} @${sym}(${["ptr %self", ...params].join(", ")}) ${FN_ATTRS} { ; AsyncLocalStorage-bound callback ${llvmCommentText(typeKey(cbT))}`,
     `entry:`,
     `  %cb = call ptr @scr_als_bound_target(ptr %self)`,
     `  %prev = call ptr @scr_als_bound_enter(ptr %self)`,
@@ -964,7 +964,7 @@ export function emitProcessLibCall(host: LlvmEmitterContext, e: LibCallExpr): Ll
       B.line(`${raw} = call ptr @${getter}(ptr ${args[0]!.name})`);
       // The dynamic key's ToString (or a key object's toString) can throw;
       // the generic path's post-call check cannot see this hand-emitted call.
-      if (isEnvDyn) host.emitPendingCheck();
+      if (e.fn === "process.envGetDyn") host.emitPendingCheck();
       B.line(`${present} = icmp ne ptr ${raw}, null`);
     } else if (isRaw) {
       host.declare(`declare double @scr_process_stdin_is_raw()`);

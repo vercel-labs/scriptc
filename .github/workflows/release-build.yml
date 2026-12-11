@@ -122,6 +122,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.ref }}
+          # Full history: the helper restored from cache is dated against the
+          # last commit that touched native/llvm-codegen (helper-check.mjs),
+          # and a shallow checkout would report the tip commit as that change.
+          fetch-depth: 0
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
         with:
           version: 11.1.3
@@ -192,9 +196,11 @@ jobs:
         with:
           platform: ${{ matrix.platform }}
           llvm-asset: ${{ matrix.llvm_asset }}
-      # Platforms whose runtime pack builds with Zig install it from the pinned archive (see the action).
+      # Platforms whose runtime pack builds with Zig install it from the
+      # pinned archive (see the action); the darwin packs keep Apple clang for
+      # the C units and use Zig's C++ driver only for their ICU archive.
       - uses: ./.github/actions/zig
-        if: matrix.use_zig
+        if: matrix.use_zig || startsWith(matrix.platform, 'darwin')
       # The Linux helpers link LLVM built with ThinLTO and a profile of the
       # helper's code generation (native/llvm-codegen/llvm-dist.mjs), from a
       # release of this repository. Without that archive they link LLVM's
@@ -284,8 +290,10 @@ jobs:
     runs-on: ${{ matrix.runner }}
     # The optimized native CLI takes most of a platform's build: 56-63
     # minutes on darwin-x64, and from 68 to over 90 on darwin-arm64, whose
-    # runner has 7 GB of memory and swaps for most of it.
-    timeout-minutes: 120
+    # runner has 7 GB of memory and swaps for most of it. That platform's
+    # build has run 87+ minutes and still counts, so it gets 150; every
+    # other platform keeps 120.
+    timeout-minutes: ${{ matrix.platform == 'darwin-arm64' && 150 || 120 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -301,16 +309,24 @@ jobs:
         with:
           platform: ${{ matrix.platform }}
           llvm-asset: ${{ matrix.llvm_asset }}
-      # Platforms whose runtime pack builds with Zig install it from the pinned archive (see the action).
+      # Platforms whose runtime pack builds with Zig install it from the
+      # pinned archive (see the action); the darwin packs keep Apple clang for
+      # the C units and use Zig's C++ driver only for their ICU archive.
       - uses: ./.github/actions/zig
-        if: matrix.use_zig
+        if: matrix.use_zig || startsWith(matrix.platform, 'darwin')
       # A musl CLI ships tsc-ts's musl executable, and these jobs run on glibc
       # runners, where pnpm installs only the glibc platform packages.
       - name: Let pnpm install musl platform packages
         if: endsWith(matrix.cli_target, '-musl')
         run: |
           printf 'supportedArchitectures:\n  libc: [current, musl]\n' >> pnpm-workspace.yaml
-      - run: pnpm install --frozen-lockfile
+      # tsc-ts resolves each file it loads through its real path. A Windows
+      # runner can report a package file's real path inside pnpm's store (the
+      # failing build loaded files from .pnpm-store/v11/files), where the
+      # package's sibling files are absent, and the compiler build then cannot
+      # resolve the packages it imports. Copying the store's files into
+      # node_modules keeps every real path inside the checkout.
+      - run: pnpm install --frozen-lockfile ${{ matrix.platform == 'windows-x64' && '--package-import-method=copy' || '' }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: packs-${{ matrix.platform }}

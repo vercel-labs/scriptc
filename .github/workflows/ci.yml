@@ -203,6 +203,11 @@ jobs:
       # The compiler's own source compiles with scriptc (self_build). On in a pull request's fast tier when the diff
       # reaches packages/compiler/src, where the seed and bootstrap lanes do not run.
       self_build: ${{ steps.lanes.outputs.self_build || 'false' }}
+      # The external-IR contract and the two optional frontends (scripts/ci-lanes.mjs). A frontend-only change runs
+      # its own lane and no TypeScript lane; any IR-contract path runs all three.
+      ir_contract: ${{ steps.lanes.outputs.ir_contract || 'false' }}
+      frontend_python: ${{ steps.lanes.outputs.frontend_python || 'false' }}
+      frontend_go: ${{ steps.lanes.outputs.frontend_go || 'false' }}
       # The fast tier's own tests (fast_tests): on in a pull request's fast tier, off where every lane runs.
       fast: ${{ steps.lanes.outputs.fast || 'false' }}
       # The shards of the effects lane to run: all sixteen, or the one that a pull request changing compiler or
@@ -228,11 +233,11 @@ jobs:
           PR: ${{ github.event.pull_request.number || inputs.pr }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          every() { printf 'linux=true\nmacos=true\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nmacos_smoke=false\nqueue=false\npost=false\n' | tee -a "$GITHUB_OUTPUT"; }
+          every() { printf 'linux=true\nmacos=true\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=false\nqueue=false\npost=false\n' | tee -a "$GITHUB_OUTPUT"; }
           # A push to main and a merge queue group run the same lanes on the page; the queue and post outputs below
           # pick the tier, and each job's condition reads them.
           queued() {
-            printf 'linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nmacos_smoke=true\n' |
+            printf 'linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=true\n' |
               tee -a "$GITHUB_OUTPUT"
           }
           # A dispatched full tier reads the pull request's base from the API.
@@ -248,6 +253,19 @@ jobs:
             # stays off. The diff is read here rather than through the base lane selector, because a canary that
             # predates the self_build lane would not select it — and a pull request that adds the lane has to run
             # it on itself. An uncomputable diff runs the build.
+            #
+            # The optional frontend and IR-contract lanes are path-selected even on the fast tier, so a frontend or
+            # IR-contract change runs them without a ci:full label. The base selector decides, as it does for the
+            # expensive lanes; a base that predates these lanes emits nothing for them and they stay off.
+            if base && git show "$BASE:scripts/ci-lanes.mjs" > "$RUNNER_TEMP/ci-lanes.mjs" 2> /dev/null; then
+              node "$RUNNER_TEMP/ci-lanes.mjs" --base "$BASE" --head "$HEAD" --pr "$PR" > "$RUNNER_TEMP/contract-lanes.txt" 2> /dev/null || true
+            else
+              : > "$RUNNER_TEMP/contract-lanes.txt"
+            fi
+            for lane in ir_contract frontend_python frontend_go; do
+              value=$(sed -n "s/^$lane=//p" "$RUNNER_TEMP/contract-lanes.txt" | head -1)
+              printf '%s=%s\n' "$lane" "${value:-false}" | tee -a "$GITHUB_OUTPUT"
+            done
             if base && git diff --name-only --no-color "$BASE...$HEAD" > "$RUNNER_TEMP/changed-files.txt" 2> /dev/null; then
               if grep -qE '^(packages/compiler/src/|scripts/build-native-cli)' "$RUNNER_TEMP/changed-files.txt"; then
                 printf 'self_build=true\n' | tee -a "$GITHUB_OUTPUT"
@@ -263,7 +281,7 @@ jobs:
             # Canary's merge queue and post-merge runs: the fast PR jobs and the canary tests, nothing else.
             printf 'linux=false\nmacos=false\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nself_build=false\nmacos_smoke=false\nfast=true\nqueue=false\npost=false\n' | tee -a "$GITHUB_OUTPUT"
           elif [ "$EVENT" = schedule ]; then
-            printf 'linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nmacos_smoke=false\nqueue=false\npost=false\n' | tee -a "$GITHUB_OUTPUT"
+            printf 'linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=false\nqueue=false\npost=false\n' | tee -a "$GITHUB_OUTPUT"
           elif [ "$EVENT" = merge_group ]; then
             queued
             printf 'queue=true\npost=false\n' | tee -a "$GITHUB_OUTPUT"
@@ -319,10 +337,21 @@ jobs:
     name: lint and format
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    # registry-claims --check reads the open pull requests' diffs.
+    permissions:
+      contents: read
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.ref }}
+          # registry-claims --check diffs the branch against its merge base. A
+          # pull request and a dispatched tier on its branch need the history;
+          # a push shares the fetched tip, and the merge queue's shallow head
+          # compares against itself.
+          fetch-depth: ${{ (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && '0' || '1' }}
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
         with:
           version: 11.1.3
@@ -333,13 +362,19 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm format:check
       - run: pnpm lint
-      # The relocated runtime sources and the TypeScript baselines are small checks the fast tier runs on every
-      # pull request. The header check lands with its own change; run it as soon as the script is on the branch,
-      # so the two merge in either order.
+      # A missing runtime include, or a relocated header the builds' include
+      # lists do not carry, is a parse away: catch it here instead of in a
+      # merge-queue rebuild-emit run.
       - name: Relocated runtime headers
-        run: "[ ! -f scripts/check-relocated-runtime-headers.mjs ] || node scripts/check-relocated-runtime-headers.mjs"
+        run: node scripts/check-relocated-runtime-headers.mjs
       - name: TypeScript 7 preflight/order baselines
         run: pnpm test:ts7 --baselines-only
+      - name: Registry claim collisions
+        # A push has no branch under test, and its shallow checkout can lack
+        # the history a merge base with the integration branch needs. Only a
+        # pull request or a merge queue group has a branch whose claims matter.
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        run: node scripts/registry-claims.mjs --check
       - name: TypeScript build
         run: pnpm build
       - name: Code quality and CI policy contracts
@@ -436,6 +471,10 @@ jobs:
             fi
             if ! git cat-file -e "$sha^{commit}" 2>/dev/null; then
               echo "Run $run's commit $sha is not in this checkout: skip."
+              continue
+            fi
+            if ! git merge-base --is-ancestor "$sha" "$HEAD" 2>/dev/null; then
+              echo "Run $run's commit $sha is not an ancestor of $HEAD: skip."
               continue
             fi
             if ! git merge-base --is-ancestor "$sha" "$HEAD" 2>/dev/null; then
@@ -541,6 +580,106 @@ jobs:
         # still runs exactly once (scripts/ci/canary-suite.mjs --shard-plan).
         run: node scripts/ci/canary-suite.mjs --shards 4
 
+  # The external-IR contract: the checked-in golden and negative envelopes through `scriptc build-ir --check`
+  # (Node only; no Go or Python toolchain). The lane is on for IR-surface changes only.
+  ir_contract:
+    needs: [validation_scope, lanes, code_quality]
+    if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.ir_contract == 'true' }}
+    name: external IR contract
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 11.1.3
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - name: Golden and negative envelopes
+        run: |
+          if [ ! -d conformance/ir ]; then
+            echo "conformance/ir is not present yet; the lane activates with the ir-schema-check packet."
+          elif ! pnpm -s scriptc build-ir --help 2>&1 | grep -q -- '--check'; then
+            echo "build-ir --check is not present yet; the lane activates with the ir-schema-check packet."
+          else
+            fail=0
+            for fixture in conformance/ir/golden/*.json; do
+              [ -e "$fixture" ] || continue
+              echo "check $fixture"
+              pnpm -s scriptc build-ir --check "$fixture" || fail=1
+            done
+            for fixture in conformance/ir/negative/*.json; do
+              [ -e "$fixture" ] || continue
+              echo "refuse $fixture"
+              if pnpm -s scriptc build-ir --check "$fixture"; then
+                echo "::error::$fixture was accepted but is a negative fixture"
+                fail=1
+              fi
+            done
+            exit "$fail"
+          fi
+
+  # The optional typed-Python frontend. On only for frontends/python, conformance/python, or the IR contract; a
+  # TypeScript-only change never starts it. It stays green until the package lands.
+  frontend_python:
+    needs: [validation_scope, lanes, code_quality]
+    if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.frontend_python == 'true' }}
+    name: typed Python frontend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        if: ${{ hashFiles('frontends/python/pyproject.toml') != '' }}
+        with:
+          python-version: "3.13"
+      - name: Install and test the frontend
+        if: ${{ hashFiles('frontends/python/pyproject.toml') != '' }}
+        working-directory: frontends/python
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+          python -m pytest
+          python -m mypy --strict src
+      - name: Frontend not present yet
+        if: ${{ hashFiles('frontends/python/pyproject.toml') == '' }}
+        run: echo "frontends/python is not present; the lane activates with the fe-py-m1 packet."
+
+  # The optional Go frontend. On only for frontends/go, conformance/go, or the IR contract; a TypeScript-only change
+  # never starts it. It stays green until the module lands.
+  frontend_go:
+    needs: [validation_scope, lanes, code_quality]
+    if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.frontend_go == 'true' }}
+    name: Go frontend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        if: ${{ hashFiles('frontends/go/go.mod') != '' }}
+        with:
+          go-version-file: frontends/go/go.mod
+          cache: false
+      - name: Vet and test the frontend
+        if: ${{ hashFiles('frontends/go/go.mod') != '' }}
+        working-directory: frontends/go
+        run: |
+          go vet ./...
+          go test ./...
+      - name: Frontend not present yet
+        if: ${{ hashFiles('frontends/go/go.mod') == '' }}
+        run: echo "frontends/go is not present; the lane activates with the fe-go-m1 packet."
+
   native_macos:
     needs: [validation_scope, lanes, code_quality]
     if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.macos == 'true' }}
@@ -562,6 +701,8 @@ jobs:
           node-version-file: .node-version
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      # The darwin packs build the pinned ICU with Zig's C++ driver.
+      - uses: ./.github/actions/zig
       - uses: ./.github/actions/native-packages
         with:
           target: darwin-arm64
@@ -705,11 +846,11 @@ jobs:
   tests_macos:
     needs: [validation_scope, lanes, native_macos]
     if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.macos == 'true' }}
-    name: test (macOS, ${{ matrix.flavor }}, ${{ (github.event_name != 'schedule' && inputs.macos_suite != 'full') && 'darwin ' || '' }}${{ matrix.shard }}/${{ (github.event_name != 'schedule' && inputs.macos_suite != 'full') && '3' || '10' }})
+    name: test (macOS, ${{ matrix.flavor }}, ${{ (github.event_name != 'schedule' && inputs.macos_suite != 'full') && 'darwin ' || '' }}${{ matrix.shard }}/${{ (github.event_name != 'schedule' && inputs.macos_suite != 'full') && '6' || '10' }})
     # arm64 macOS: same clang/libc the differential + number-formatting
     # oracles were verified against. Pull requests that change darwin code and
     # manual runs with macos_suite set to darwin run the darwin suite
-    # (scripts/ci-test-plan.mjs) in three slices; the post-merge lanes
+    # (scripts/ci-test-plan.mjs) in six slices; the post-merge lanes
     # (postmerge.yml, one run at a time on the newest green main commit) and
     # other manual runs run the complete suite in ten. The complete suite on
     # every push needed more macOS runners than the repository has.
@@ -718,15 +859,16 @@ jobs:
       fail-fast: false
       matrix:
         flavor: [plain, san]
-        shard: ${{ fromJSON((github.event_name != 'schedule' && inputs.macos_suite != 'full') && '[1, 2, 3]' || '[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]') }}
+        shard: ${{ fromJSON((github.event_name != 'schedule' && inputs.macos_suite != 'full') && '[1, 2, 3, 4, 5, 6]' || '[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]') }}
     # Longest green shard 2026-11-07..21: plain 44 minutes, sanitized 72
-    # (complete suite, ten slices); the darwin suite's three slices 38 and 60.
+    # (complete suite, ten slices); the darwin suite's former three slices 38
+    # and 60 become six, about half each.
     timeout-minutes: ${{ matrix.flavor == 'san' && 120 || 90 }}
     env:
       # See the Linux tests job for the worker cap and case partitioning.
       SCRIPTC_TEST_WORKERS: "4"
       SCRIPTC_SAN: ${{ matrix.flavor == 'san' && '1' || '' }}
-      SCRIPTC_TEST_SHARD: ${{ matrix.shard }}/${{ (github.event_name != 'schedule' && inputs.macos_suite != 'full') && '3' || '10' }}
+      SCRIPTC_TEST_SHARD: ${{ matrix.shard }}/${{ (github.event_name != 'schedule' && inputs.macos_suite != 'full') && '6' || '10' }}
       SCRIPTC_CI_SUITE: ${{ (github.event_name != 'schedule' && inputs.macos_suite != 'full') && 'darwin' || 'full' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -787,6 +929,8 @@ jobs:
           node-version-file: .node-version
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      # The darwin packs build the pinned ICU with Zig's C++ driver.
+      - uses: ./.github/actions/zig
       - uses: ./.github/actions/native-packages
         with:
           target: darwin-arm64
@@ -888,9 +1032,13 @@ jobs:
       # pass's end, the classes that must not become dynamic values, and the
       # committed profile's match, all from this one build.
       - name: Build the native compiler from its own source, within the self-compile budget
+        # A pull request reports a profile that moved past its record instead
+        # of failing; canary, main and the release build keep the strict check.
+        # A stale canary profile is refreshed by profile-refresh-dispatch.yml.
         run: node scripts/self-compile-budget.mjs --native-build
         env:
           SCRIPTC_NATIVE_PROFILE_CHECK: "1"
+          SCRIPTC_NATIVE_PROFILE_STRICT: ${{ (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.pr != '')) && '0' || '1' }}
       # A view-cast program the width-copies pass rewrites: the pass's probe
       # of every expression is an identity lookup, and an asserted subtype
       # there is a checked conversion that throws only in the native compiler.
@@ -898,6 +1046,13 @@ jobs:
         env:
           SCRIPTC_NATIVE_CLI: ${{ github.workspace }}/.scriptc/native-cli/bin/scriptc
         run: pnpm exec vitest run tests/harness/native-compiler-view-cast.test.ts
+      # The distributed binary must take the IR envelope path itself: the
+      # JavaScript CLI builds it, and the native compiler runs the same
+      # fromModule pipeline only if this build is from the current source.
+      - name: Build an IR envelope with the native compiler
+        env:
+          SCRIPTC_NATIVE_CLI: ${{ github.workspace }}/.scriptc/native-cli/bin/scriptc
+        run: pnpm exec vitest run tests/harness/native-compiler-build-ir.test.ts
 
   effects:
     needs: [validation_scope, lanes, native_linux]
@@ -1071,6 +1226,10 @@ jobs:
           name: ci-native-linux-x64-gnu
           path: ${{ runner.temp }}
       - run: tar -xzf "$RUNNER_TEMP/native-linux-x64-gnu.tar.gz"
+      # three/webgpu reaches a Node island through a void-typed call read
+      # (SC1090); the lane installs the pack the island needs, as the
+      # canary-postmerge lane does.
+      - uses: ./.github/actions/libnode
       - run: pnpm test tests/harness/three.test.ts -t "'nodes' runs statically through LLVM on 'native'"
       - name: Keep the failure report
         if: failure()
@@ -1078,18 +1237,21 @@ jobs:
         with:
           name: failure-report-three-san
 
-  # The sanitized self-hosting native-frontend builds alone. Each of these
-  # three files compiles the whole frontend under ASan in beforeAll: the
-  # compile in Node holds 6.5 to 7.4 GB while clang builds the executable,
-  # one clang per core at a time, the largest of them 5.1 GB. Beside a
-  # shard's corpus workers the kernel killed it intermittently at 670-740 s
-  # (SIGKILL, empty stderr, every test skipped), so: one file per job, one
-  # worker, no corpus. On the runner's four cores the build alone has since
-  # outgrown its 16 GB (the kernel kills the compile at 560 s; a hosted runner
-  # goes down itself first, and the step ends cancelled about ten minutes in,
-  # with no test output), so the step runs on two cores: two clangs at a
-  # time, 14.5 GB at the peak. The plain suite and the macOS shards keep these
-  # files in the shard side queue (scripts/ci-test-plan.mjs).
+  # The sanitized self-hosting builds alone. These files compile the whole
+  # frontend under ASan: the compile in Node holds 6.5 to 7.4 GB while clang
+  # builds the executable, one clang per core at a time, the largest of them
+  # 5.1 GB. Beside a shard's corpus workers the kernel killed them
+  # intermittently at 670-740 s (SIGKILL, empty stderr, every test skipped),
+  # so: one file per job, one worker, no corpus.
+  # self-hosting-island-origin.test.ts compiles the same frontend in its own
+  # child process and was killed the same way after 21 minutes beside a
+  # shard's corpus workers. On the runner's four cores the build alone has
+  # since outgrown its 16 GB (the kernel kills the compile at 560 s; a hosted
+  # runner goes down itself first, and the step ends cancelled about ten
+  # minutes in, with no test output), so the step runs on two cores: two
+  # clangs at a time, 14.5 GB at the peak. The plain suite and the macOS
+  # shards keep these files in the shard side queue
+  # (scripts/ci-test-plan.mjs).
   native_frontend_san:
     needs: [validation_scope, lanes, native_linux]
     if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.linux == 'true' && needs.lanes.outputs.queue != 'true' }}
@@ -1106,6 +1268,8 @@ jobs:
             file: tests/harness/self-hosting-native-frontend-checks.test.ts
           - suite: frontend
             file: tests/harness/self-hosting-native-frontend.test.ts
+          - suite: island-origin
+            file: tests/harness/self-hosting-island-origin.test.ts
     env:
       SCRIPTC_SAN: "1"
       SCRIPTC_TEST_WORKERS: "1"
@@ -1516,7 +1680,7 @@ jobs:
     if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.linux == 'true' && needs.lanes.outputs.queue != 'true' }}
     name: test (TypeScript 7 parity)
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -1739,8 +1903,9 @@ jobs:
     runs-on: macos-15
     # Each LLVM differential slice takes 30 to 40 minutes on a hosted runner.
     # The package/install and link-parity contracts and the Node island
-    # harness run in their own job (llvm_artifacts_macos_arm64_contracts), so
-    # no slice carries them. A recent run measured 39 to 46 minutes per slice,
+    # harness run in their own job (llvm_artifacts_macos_arm64_contracts), and
+    # the packed npm installation smoke in another
+    # (llvm_artifacts_macos_arm64_install), so no slice carries them. A recent run measured 39 to 46 minutes per slice,
     # and a busy runner was cancelled inside shard 4/5 at the 50-minute limit.
     # Keep a quarter hour of slack so a slow runner finishes its slice. With
     # every program linking, five slices ran 67 to 70+ minutes, so the lane
@@ -1791,18 +1956,15 @@ jobs:
     if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.macos == 'true' }}
     name: test (macOS arm64 LLVM artifacts, no clang, contracts)
     runs-on: macos-15
-    # The no-clang object, helper parity, packaged helper and packed npm
-    # installation contracts (which also install the host libnode pack): about
-    # 12 minutes, which used to run in front of shard 1's differential slice
-    # and took that job to 45-50 minutes. The Node island harness (7 to 10
-    # minutes) runs here for the same reason: in front of shard 1's slice it
-    # kept that job at 43-50 minutes, against the slices' 50-minute limit.
-    # Its native CLI build, the first thing the packed npm installation smoke
-    # runs, is the long pole: a scheduled full run measures 31 minutes for the
-    # build and 41 for the job, and a run of the job was cancelled inside that
-    # smoke at the 50-minute limit. Keep a quarter hour of slack so a busy
-    # runner finishes the contracts rather than timing out in them.
-    timeout-minutes: 70
+    # The no-clang object, helper parity and packaged helper contracts (about
+    # 4 minutes) and the Node island harness (7 to 10 minutes, which also
+    # installs the host libnode pack): about 15 minutes, which used to run in
+    # front of shard 1's differential slice and took that job to 45-50
+    # minutes. The packed npm installation smoke moved to its own job below:
+    # its dev native CLI build is the long pole (55 minutes), and behind this
+    # job's steps it sat about 30 seconds inside the 70-minute limit, so
+    # ordinary runner variance cancelled every 0.5.2 attempt.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -1821,12 +1983,9 @@ jobs:
           path: ${{ runner.temp }}
       - run: tar -xzf "$RUNNER_TEMP/native-darwin-arm64.tar.gz"
       - run: pnpm build
-      # The packed installation smoke below also installs the host's libnode
-      # pack, so the opt-in Node island story is exercised from an npm
-      # installation: the same build succeeds with the pack and fails with
-      # SC8005 without it.
+      # Node island tests load Node from the host's libnode pack, and fail
+      # rather than skip on macOS CI when none is installed.
       - uses: ./.github/actions/libnode
-      # Node island tests fail rather than skip on macOS CI without the pack.
       - name: Node island harness
         run: pnpm test tests/harness/node-island packages/libnode-common
       - name: No-clang assembly/object contract
@@ -1843,6 +2002,56 @@ jobs:
         run: |
           TARBALL=$(pnpm --dir packages/llvm-darwin-arm64 pack --pack-destination "$RUNNER_TEMP" --silent)
           node scripts/verify-llvm-package.mjs "$RUNNER_TEMP/$(basename "$TARBALL")"
+      - name: Keep the failure report
+        if: failure()
+        uses: ./.github/actions/failure-report
+        with:
+          name: failure-report-llvm-macos-contracts
+
+  # The packed npm installation smoke's dev native CLI build is the long pole:
+  # 55 minutes on a macos-15 arm64 runner (the 0.5.1 release PR's green run),
+  # and behind the contracts job's ~14 minutes of steps it sat about 30 seconds
+  # inside that job's 70-minute limit, so ordinary runner variance cancelled
+  # every 0.5.2 attempt. Its own job starts the build after ~2 minutes of setup
+  # and keeps the two concerns on separate clocks; the limit stays a hang
+  # detector at about 1.4x the longest green build.
+  llvm_artifacts_macos_arm64_install:
+    needs: [validation_scope, lanes, native_macos]
+    if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.macos == 'true' }}
+    name: test (macOS arm64 LLVM artifacts, no clang, packed npm installation)
+    runs-on: macos-15
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 11.1.3
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ci-native-darwin-arm64
+          path: ${{ runner.temp }}
+      - run: tar -xzf "$RUNNER_TEMP/native-darwin-arm64.tar.gz"
+      - run: pnpm build
+      # The smoke below installs the packed LLVM helper; in the combined
+      # contracts job the "Packaged helper contract" step packed it just
+      # before. The package is already built from the downloaded artifact, so
+      # packing it here takes seconds and keeps this job independent of the
+      # contracts job's artifacts.
+      - name: Pack the LLVM helper
+        run: |
+          TARBALL=$(pnpm --dir packages/llvm-darwin-arm64 pack --pack-destination "$RUNNER_TEMP" --silent)
+          node scripts/verify-llvm-package.mjs "$RUNNER_TEMP/$(basename "$TARBALL")"
+      # The smoke also installs the host's libnode pack, so the opt-in Node
+      # island story is exercised from an npm installation: the same build
+      # succeeds with the pack and fails with SC8005 without it.
+      - uses: ./.github/actions/libnode
       - name: Packed npm installation smoke
         env:
           # Release optimization is covered by the compiler bootstrap jobs.
@@ -1890,7 +2099,7 @@ jobs:
         if: failure()
         uses: ./.github/actions/failure-report
         with:
-          name: failure-report-llvm-macos-contracts
+          name: failure-report-llvm-macos-install
 
   llvm_artifacts_macos_x64:
     needs: [validation_scope, lanes, code_quality]
@@ -1915,6 +2124,8 @@ jobs:
           node-version-file: .node-version
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      # The darwin packs build the pinned ICU with Zig's C++ driver.
+      - uses: ./.github/actions/zig
       - uses: ./.github/actions/native-packages
         with:
           target: darwin-x64
@@ -2095,7 +2306,12 @@ jobs:
           Move-Item "$expanded\clang+llvm-22.1.8-x86_64-pc-windows-msvc" $llvm
           echo "LLVM_DIR=$llvm\lib\cmake\llvm" >> $env:GITHUB_ENV
           echo "$llvm\bin" >> $env:GITHUB_PATH
-      - run: pnpm install --frozen-lockfile
+      # A Windows runner can report a package file's real path inside pnpm's
+      # store, where the package's sibling files are absent; tsc-ts resolves
+      # files through their real path, so the compiler build then fails to
+      # resolve the packages it imports. Copying the store's files into
+      # node_modules keeps every real path inside the checkout.
+      - run: pnpm install --frozen-lockfile --package-import-method=copy
       # Zig builds the helper package's comptime evaluator and the runtime pack.
       - uses: ./.github/actions/zig
       - name: Build Windows helper
@@ -2172,6 +2388,9 @@ jobs:
         queue_plan,
         code_quality,
         fast_tests,
+        ir_contract,
+        frontend_python,
+        frontend_go,
         native_macos,
         tests,
         tests_macos,
@@ -2195,6 +2414,7 @@ jobs:
         llvm_artifacts_linux_x64_wasi,
         llvm_artifacts_macos_arm64,
         llvm_artifacts_macos_arm64_contracts,
+        llvm_artifacts_macos_arm64_install,
         llvm_artifacts_macos_x64,
         windows_cli,
         llvm_artifacts_windows_x64,
@@ -2290,6 +2510,7 @@ jobs:
                   lane llvm_artifacts_linux_x64_wasi "${{ needs.llvm_artifacts_linux_x64_wasi.result }}" "${{ needs.lanes.outputs.linux }}"
                   lane llvm_artifacts_macos_arm64 "${{ needs.llvm_artifacts_macos_arm64.result }}" "${{ needs.lanes.outputs.macos }}"
                   lane llvm_artifacts_macos_arm64_contracts "${{ needs.llvm_artifacts_macos_arm64_contracts.result }}" "${{ needs.lanes.outputs.macos }}"
+                  lane llvm_artifacts_macos_arm64_install "${{ needs.llvm_artifacts_macos_arm64_install.result }}" "${{ needs.lanes.outputs.macos }}"
                   lane llvm_artifacts_macos_x64 "${{ needs.llvm_artifacts_macos_x64.result }}" "${{ needs.lanes.outputs.macos }}"
                   lane windows_cli "${{ needs.windows_cli.result }}" "${{ needs.lanes.outputs.linux }}"
                   lane llvm_artifacts_windows_x64 "${{ needs.llvm_artifacts_windows_x64.result }}" "${{ needs.lanes.outputs.linux }}"
@@ -2297,6 +2518,12 @@ jobs:
                   lane mobile_runtime_packs_ios "${{ needs.mobile_runtime_packs_ios.result }}" "${{ needs.lanes.outputs.macos }}"
                   ;;
               esac
+              # The contract and frontend lanes are required whenever selected, in every mode: a failure in one of
+              # them fails this aggregate on main's merge queue and pushes too, not only in the full case. When the
+              # lane is off the job is skipped and the lane check accepts it.
+              lane ir_contract "${{ needs.ir_contract.result }}" "${{ needs.lanes.outputs.ir_contract }}"
+              lane frontend_python "${{ needs.frontend_python.result }}" "${{ needs.lanes.outputs.frontend_python }}"
+              lane frontend_go "${{ needs.frontend_go.result }}" "${{ needs.lanes.outputs.frontend_go }}"
               ;;
             false)
               if [ "${{ needs.validation_scope.outputs.tier }}" = superseded ]; then

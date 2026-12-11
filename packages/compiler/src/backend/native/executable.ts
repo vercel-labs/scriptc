@@ -3,6 +3,7 @@ import {
   toolchainEnvironmentFingerprint,
 } from "../toolchain-environment.js";
 import { isMobileTarget } from "../target-platform.js";
+import { clangOptimizationFlag } from "../optimization.js";
 import { createHash } from "node:crypto";
 import { chmod, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { availableParallelism, tmpdir } from "node:os";
@@ -610,6 +611,7 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unitArgs((u) => (u.tlsCa && targetPlatform(u.driver) === "win32" ? ["-lcrypt32"] : [])),
   // Fetch uses the native network, TLS, and HTTP runtime.
   unit((u) => u.nativeFetch, "scr_fetch.c"),
+  unit((u) => u.opts.urlPattern === true, "scr_urlpattern.c"),
   unit((u) => u.opts.webSocket === true, "scr_websocket.c"),
   unit(
     (u) => u.opts.nodeIsland === true,
@@ -1225,7 +1227,7 @@ export async function compileCInternal(
     ...(opts.workers ? ["-DSCR_WORKERS"] : []),
     ...(sanitize
       ? ["-O1", SANITIZER_FLAG, "-DSCR_RC_AUDIT"]
-      : [optimization === "dev" ? "-O0" : "-O2"]),
+      : [clangOptimizationFlag(optimization)]),
     ...executableSectionFlags.compile,
     ...runtimeDefineArgs(opts),
     "-fno-math-errno",
@@ -1310,7 +1312,7 @@ export async function compileCInternal(
     ...(opts.workers ? ["-DSCR_WORKERS"] : []),
     ...(sanitize
       ? ["-O1", SANITIZER_FLAG, "-DSCR_RC_AUDIT"]
-      : [optimization === "dev" ? "-O0" : "-O2"]),
+      : [clangOptimizationFlag(optimization)]),
     ...executableSectionFlags.compile,
     ...runtimeDefineArgs(opts),
     "-fno-math-errno",
@@ -1958,8 +1960,14 @@ export async function compileCInternal(
         // failed shard stops the others from taking more work.
         let nextShard = 0;
         let failed = false;
+        // A sanitized shard is a debug-instrumented partition of a large
+        // module and peaks higher than a plain one; four at a time keeps a
+        // 16 GB runner out of swap. Plain shards keep one per core.
+        const shardLanes = sanitize
+          ? Math.min(entries.length, 4, availableParallelism())
+          : Math.min(entries.length, 8, availableParallelism());
         await Promise.all(
-          Array.from({ length: Math.min(entries.length, 8, availableParallelism()) }, async () => {
+          Array.from({ length: shardLanes }, async () => {
             while (!failed && nextShard < entries.length) {
               const entry = entries[nextShard++]!;
               await writeFile(entry.sourcePath, entry.source());

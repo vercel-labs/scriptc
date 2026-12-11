@@ -30,6 +30,7 @@ import { resultIsDiscarded } from "../call-position.js";
 import { defaultAfterUndefined, lowerStaticallyUndefinedArgument } from "../optional-arguments.js";
 import { voidizedCallback } from "../lower-server.js";
 import {
+  BIGINT_T,
   BOOL,
   BYTES_U8,
   DYN,
@@ -300,6 +301,131 @@ export function programPatchesStdio(lowerer: Lowerer): boolean {
     if (found) break;
   }
   lowerer.patchesStdio = found;
+  return found;
+}
+
+/** Whether the program may write `process.hrtime` or its `bigint` member
+ * (fail closed). A direct `process.hrtime.bigint()` call site compiles to the
+ * runtime's clock, which is only Node's answer while nothing can replace
+ * the member. So the fact is set by any write that could reach it: an
+ * assignment (any operator), delete, or increment/decrement whose target is
+ * the hrtime object, the process global's `hrtime` member, or any value of a
+ * type that may hold the hrtime (untyped, or callable with a `bigint`
+ * member — an inferred alias keeps that shape), through dot or bracket
+ * access; and any `Object.assign`/`defineProperty`/`defineProperties` or
+ * `Reflect.set` on such a value. Such a program keeps the dynamic call,
+ * which reads the live member. Cached per program. */
+export function programPatchesHrtime(lowerer: Lowerer): boolean {
+  if (lowerer.patchesHrtime !== null) return lowerer.patchesHrtime;
+  let found = false;
+  /** Whether a value could be the hrtime object. */
+  const isHrtimeValue = (recv: ts.Expression): boolean => {
+    const bare = withoutParenthesesTypeWrappers(recv);
+    if (ts.isPropertyAccessExpression(bare)) {
+      if (lowerer.stdlibGlobalMember(bare, "process") === "hrtime") return true;
+    }
+    if (lowerer.isStdlibGlobal(bare, "process")) return true;
+    try {
+      const type = lowerer.typeOf(recv);
+      if ((type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) return true;
+      // process.hrtime's type is a callable with a `bigint` member; an
+      // inferred alias of it keeps that shape.
+      if (
+        lowerer.checker.getCallSignatures(type).length > 0 &&
+        lowerer.checker.getPropertyOfType(type, "bigint") !== undefined
+      )
+        return true;
+      return lowerer.mapTypeOf(type)?.kind === "dyn";
+    } catch (e) {
+      // A checker panic cannot prove the write absent: fail closed.
+      if (!isCheckerPanic(e)) throw e;
+      return true;
+    }
+  };
+  const isProcessGlobal = (expr: ts.Expression): boolean =>
+    lowerer.isStdlibGlobal(withoutParenthesesTypeWrappers(expr), "process");
+  /** Whether a write target can reach the hrtime member. */
+  const isTarget = (node: ts.Expression): boolean => {
+    if (ts.isPropertyAccessExpression(node)) {
+      if (node.name.text === "hrtime" && isProcessGlobal(node.expression)) return true;
+      // Any member of the hrtime object could be the one that matters
+      // (`bigint`), or change whether it is callable.
+      return !isProcessGlobal(node.expression) && isHrtimeValue(node.expression);
+    }
+    if (ts.isElementAccessExpression(node)) {
+      if (isProcessGlobal(node.expression)) {
+        const key = node.argumentExpression;
+        // A computed key cannot be proven not to be "hrtime".
+        return key === undefined || !ts.isStringLiteralLike(key) || key.text === "hrtime";
+      }
+      return isHrtimeValue(node.expression);
+    }
+    return false;
+  };
+  /** The name of a global constructor receiver (`Object`, `Reflect`,
+   * `globalThis.Object`, …), or null. */
+  const globalCtorName = (expr: ts.Expression): string | null => {
+    const bare = withoutParenthesesTypeWrappers(expr);
+    if (ts.isIdentifier(bare)) return lowerer.isStdlibGlobal(bare, bare.text) ? bare.text : null;
+    if (ts.isPropertyAccessExpression(bare) && ts.isIdentifier(bare.expression)) {
+      const root = bare.expression;
+      if (root.text === "globalThis" && lowerer.isStdlibGlobal(root, "globalThis")) {
+        return bare.name.text;
+      }
+    }
+    return null;
+  };
+  /** Object.assign/defineProperty/defineProperties and Reflect.set on a
+   * value that could hold the hrtime object install or replace the member. */
+  const isMemberInstall = (node: ts.CallExpression): boolean => {
+    const callee = withoutParenthesesTypeWrappers(node.expression);
+    if (!ts.isPropertyAccessExpression(callee)) return false;
+    const method = callee.name.text;
+    const base = globalCtorName(callee.expression);
+    const installs =
+      (base === "Object" &&
+        (method === "assign" || method === "defineProperty" || method === "defineProperties")) ||
+      (base === "Reflect" && method === "set");
+    if (!installs) return false;
+    const target = node.arguments.nodes[0];
+    return target !== undefined && isHrtimeValue(target);
+  };
+  const walk = (node: ts.Node): void => {
+    if (found) return;
+    if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+      node.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
+      isTarget(node.left)
+    ) {
+      found = true;
+      return;
+    }
+    if (ts.isDeleteExpression(node) && isTarget(node.expression)) {
+      found = true;
+      return;
+    }
+    if (
+      ts.isPrefixUnaryExpression(node) &&
+      (node.operator === ts.SyntaxKind.PlusPlusToken ||
+        node.operator === ts.SyntaxKind.MinusMinusToken) &&
+      isTarget(node.operand)
+    ) {
+      found = true;
+      return;
+    }
+    if (ts.isCallExpression(node) && isMemberInstall(node)) {
+      found = true;
+      return;
+    }
+    ts.forEachChild(node, walk);
+  };
+  for (const sf of lowerer.program.getImplementationSourceFiles()) {
+    if (sf.isDeclarationFile) continue;
+    walk(sf);
+    if (found) break;
+  }
+  lowerer.patchesHrtime = found;
   return found;
 }
 
@@ -1066,10 +1192,26 @@ export function lowerProcStreamMethodCall(
       : (lowerer.peekLocal(access.expression)?.type ?? lowerer.globalOf(access.expression)?.type);
   // A binding that kept the descriptor of a stream under a record
   // annotation (`const sink: Sink = process.stdout`) still names that
-  // stream: its `write` member is the stream's own method.
-  if (declared?.kind !== "procStream" && stored?.kind !== "procStream") return null;
-  if (!lowerer.isStdlibMember(access) && access.name.text !== "write") return null;
+  // stream: its `write` member is the stream's own method. A `const` alias
+  // of a stream member (even one widened to `unknown`) names it too, but a
+  // widened or record-typed binding does not hold the descriptor scalar:
+  // its members keep the lowering their value type names (the dynamic call,
+  // or the record's own function member), so only stdin's value calls are
+  // answered from the model the alias still names.
+  const streamAlias = processStreamMemberOf(lowerer, access.expression);
+  const nativeReceiver = declared?.kind === "procStream" || stored?.kind === "procStream";
   const name = access.name.text;
+  const stdinAlias =
+    !nativeReceiver && streamAlias === "stdin" && !isJsSourceFile(ts.getSourceFileOfNode(call));
+  if (!nativeReceiver && !stdinAlias) return null;
+  if (nativeReceiver && !lowerer.isStdlibMember(access) && name !== "write") return null;
+  if (stdinAlias) {
+    const stdinCall = lowerStdinValueCall(lowerer, call, access);
+    if (stdinCall !== null) return stdinCall;
+    // A member the stdin lowering does not model keeps the ordinary dynamic
+    // call, as the widened alias did before.
+    return null;
+  }
   if (
     !isJsSourceFile(ts.getSourceFileOfNode(call)) &&
     isStdinStreamValue(lowerer, access.expression)
@@ -2081,9 +2223,67 @@ export function processStreamMemberOf(
   }
   if (!ts.isIdentifier(expr)) return null;
   const binding = lowerer.builtinImportOf(expr);
-  return binding?.module === "process" && isProcessStreamMember(binding.member)
-    ? binding.member
-    : null;
+  if (binding?.module === "process" && isProcessStreamMember(binding.member)) return binding.member;
+  return aliasedStreamMember(lowerer, expr, 0);
+}
+
+/** The member a `const` binding holds a process stream value under, however
+ * its annotation widens it (`const input: unknown = process.stdin` still
+ * holds the stream descriptor at run time). Aliases chain; reassignable
+ * bindings name no stream. */
+function aliasedStreamMember(
+  lowerer: Lowerer,
+  ident: ts.Identifier,
+  depth: number,
+): ProcessStreamMember | null {
+  if (depth > 8) return null;
+  const symbol = lowerer.resolveValueSymbol(ident) ?? lowerer.checker.getSymbolAtLocation(ident);
+  const declaration = symbol?.valueDeclaration;
+  if (declaration === undefined || !ts.isVariableDeclaration(declaration)) return null;
+  if ((ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) === 0) return null;
+  if (declaration.initializer === undefined) return null;
+  const init = withoutParenthesesTypeWrappers(declaration.initializer);
+  if (ts.isPropertyAccessExpression(init)) {
+    const member = lowerer.stdlibGlobalMember(init, "process");
+    return isProcessStreamMember(member) ? member : null;
+  }
+  return ts.isIdentifier(init) ? aliasedStreamMember(lowerer, init, depth + 1) : null;
+}
+
+/** Methods every process stream value answers in the runtime's stream model,
+ * so `'name' in value` and `typeof value.name` answer without reading the
+ * stream. Conditional members (`setRawMode`, `getWindowSize`, the color
+ * methods) are absent here. */
+const STDIN_ALWAYS_METHODS: ReadonlySet<string> = new Set([
+  "on",
+  "once",
+  "removeListener",
+  "addListener",
+  "off",
+  "pause",
+  "resume",
+  "isPaused",
+  "read",
+  "setEncoding",
+  "destroy",
+  "ref",
+  "unref",
+]);
+const OUTPUT_ALWAYS_METHODS: ReadonlySet<string> = new Set([
+  "on",
+  "once",
+  "removeListener",
+  "addListener",
+  "off",
+  "write",
+  "setEncoding",
+  "destroy",
+]);
+
+/** Whether the runtime stream model always answers `name` as a method on
+ * the named process stream. */
+export function processStreamHasMethod(member: ProcessStreamMember, name: string): boolean {
+  return (member === "stdin" ? STDIN_ALWAYS_METHODS : OUTPUT_ALWAYS_METHODS).has(name);
 }
 
 /** The VALUE of a process stream. A TypeScript source reads the
@@ -2479,6 +2679,42 @@ export function lowerProcessMethodCall(
   access: ts.PropertyAccessExpression,
 ): IrExpr | null {
   if (call.questionDotToken) return null;
+  // process.hrtime.bigint(...) at a direct call site: read the monotonic
+  // clock into one bigint instead of going through the dynamic hrtime
+  // object's key lookup and closure call. The member answers the same
+  // function (scr_process_hrtime_value's bigint calls this one), so a
+  // stored value still takes the dynamic path; Node ignores the call's
+  // arguments, which are evaluated here for their side effects alone. A
+  // program that writes the property keeps the dynamic call, which reads
+  // whatever was installed there, as Node does.
+  if (
+    access.name.text === "bigint" &&
+    ts.isPropertyAccessExpression(access.expression) &&
+    lowerer.stdlibGlobalMember(access.expression, "process") === "hrtime" &&
+    !programPatchesHrtime(lowerer) &&
+    !call.arguments.nodes.some(ts.isSpreadElement)
+  ) {
+    const loc = locOf(call);
+    const callExpr: IrExpr = {
+      kind: "libCall",
+      fn: "process.hrtimeBigInt",
+      args: [],
+      type: BIGINT_T,
+      loc,
+    };
+    if (call.arguments.nodes.length === 0) return callExpr;
+    return {
+      kind: "seqExpr",
+      stmts: call.arguments.nodes.map((arg): IrStmt => ({
+        kind: "exprStmt",
+        expr: lowerer.lowerExpr(arg),
+        loc: locOf(arg),
+      })),
+      result: callExpr,
+      type: BIGINT_T,
+      loc,
+    };
+  }
   if (
     isJsSourceFile(ts.getSourceFileOfNode(call)) &&
     ts.isPropertyAccessExpression(access.expression)
@@ -3314,6 +3550,54 @@ export function lowerProcessMethodCall(
       access,
       "use prependListener or once (prependOnceListener has no lowering)",
     );
+  }
+  // process.listeners / listenerCount / removeAllListeners: the runtime's
+  // process-event introspection. Node answers a fresh Function[] for the
+  // first (a once registration answers its original listener), the matching
+  // number for the second, and removes the event's listeners (or, without
+  // an argument, every registered process listener) for the third.
+  if (member === "listeners" || member === "listenerCount" || member === "removeAllListeners") {
+    const args = call.arguments.nodes;
+    if (member === "removeAllListeners" ? args.length > 1 : args.length !== 1) {
+      lowerer.noLowering(`process.${member} with ${args.length} arguments`, call);
+    }
+    if (member === "removeAllListeners" && !resultIsDiscarded(call)) {
+      lowerer.unsupported(
+        "SC1090",
+        call,
+        "chaining process.removeAllListeners (it answers the process object; call it in its own statement)",
+      );
+    }
+    if (member === "removeAllListeners" && args.length === 0) {
+      return {
+        kind: "libCall",
+        fn: "process.removeAllListenersAll",
+        args: [],
+        type: VOID,
+        loc,
+      };
+    }
+    // The runtime keys listeners by a string name; a symbol event name is
+    // not modeled (Node accepts one for a listener nobody could have
+    // registered here anyway), so only string and checked-dynamic names
+    // reach the runtime.
+    const name = lowerer.coerceToExpected(lowerer.lowerExpr(args[0]!), STRING);
+    if (name.type.kind !== "string" && name.type.kind !== "dyn") {
+      lowerer.noLowering(`process.${member} with a non-string event name`, args[0]!);
+    }
+    const event: IrExpr =
+      name.type.kind === "string" ? name : { kind: "dynCheck", value: name, type: STRING, loc };
+    if (member === "listeners")
+      return { kind: "libCall", fn: "process.listeners", args: [event], type: DYN, loc };
+    if (member === "listenerCount")
+      return { kind: "libCall", fn: "process.listenerCount", args: [event], type: F64, loc };
+    return {
+      kind: "libCall",
+      fn: "process.removeAllListeners",
+      args: [event],
+      type: VOID,
+      loc,
+    };
   }
   if (member === "on" || member === "once" || isOff || isPrepend) {
     if (call.arguments.nodes.length !== 2) {

@@ -81,16 +81,20 @@ export const memoryHeavyFiles = {
 // one clang per core, the largest of them 5.1 GB, beside a compile in Node
 // that holds 6.5 to 7.4 GB. Beside a shard's corpus workers an OOM killed it
 // intermittently (SIGKILL at 670-740 s, empty stderr, every test skipped).
-// The sanitized Linux suite runs these three files in the
-// native_frontend_san jobs (.github/workflows/ci.yml), one file per job with
-// one worker and no corpus, on two of the runner's cores: four clangs at once
-// no longer fit. The plain suite and the macOS shards keep them in
-// the shard side queue, where the compiler's peak fits (macOS has no
-// LeakSanitizer and runs these files one at a time beside the corpus).
+// The sanitized Linux suite runs these files in the native_frontend_san jobs
+// (.github/workflows/ci.yml), one file per job with one worker and no corpus,
+// on two of the runner's cores: four clangs at once no longer fit.
+// self-hosting-island-origin.test.ts compiles the same frontend in its own
+// child process; beside a shard's corpus workers the kernel killed it with an
+// empty stderr after 21 minutes, so it runs there too. The plain suite and
+// the macOS shards keep them in the shard side queue, where the compiler's
+// peak fits (macOS has no LeakSanitizer and runs these files one at a time
+// beside the corpus).
 export const nativeFrontendFiles = [
   "tests/harness/self-hosting-native-frontend.test.ts",
   "tests/harness/self-hosting-native-frontend-programs.test.ts",
   "tests/harness/self-hosting-native-frontend-checks.test.ts",
+  "tests/harness/self-hosting-island-origin.test.ts",
 ];
 
 /** The files a shard job leaves to a dedicated job. */

@@ -9,10 +9,12 @@ import { lowerStaticPrivateRead } from "../private-statics.js";
 import { lowerModuleNamespaceProperty } from "../module-namespace-elements.js";
 import { missingNamespaceMemberValue } from "../missing-namespace-member.js";
 import { widthNarrowHelper } from "../coercions/unions.js";
+import { boxesLive, lenientCastStorageOf } from "../dyn-cast-bindings.js";
 /* Property reads (`a.b`): lowerExprInner's property-access branch, intrinsic and union properties, field reads and targets, and match-group reads. */
 import { jsSpecialGlobalValue } from "../global-values.js";
 import {
   HOST_GLOBAL_PROTOTYPE_MEMBERS,
+  HOST_GLOBAL_STATICS,
   HOST_GLOBAL_VALUE_MEMBERS,
   hostGlobalCallTarget,
   hostGlobalNameOfMember,
@@ -127,6 +129,7 @@ import {
   typeKey,
   unionContainerArmsOk,
   BYTES_ELEMENT_SIZE,
+  DYN_CLASS_PROPERTIES,
   DYN_HANDLE_KINDS,
 } from "../../../ir/ir.js";
 import { isWorkerThreadsClass, workerStdioSequence } from "../builtins/workers.js";
@@ -183,6 +186,7 @@ import {
   findGenericMethodOn,
   lowerStaticFieldRead,
   lowerStaticSuperRead,
+  staticAccessorRead,
   type ClassInfo,
 } from "../lower-classes.js";
 import { checkRefusedMemberUse } from "../class-member-refusals.js";
@@ -198,6 +202,7 @@ import {
   hasOptionalChainGuard,
   isOptionalChainTail,
   isRequireMainFilename,
+  lowerChainTailRead,
 } from "./optional-chains.js";
 import {
   isCjsModuleGlobal,
@@ -265,6 +270,7 @@ import { lowerWebSocketStaticProperty } from "../builtins/websocket.js";
 import { lowerStreamProperty, lowerStreamStateProperty, streamSidesOf } from "../lower-stream.js";
 import { lowerValueStreamProperty } from "../builtins/hash-stream.js";
 import { lowerEventObjectProperty } from "../lower-event-target.js";
+import { lowerAbortHandleProperty, lowerOptionalAbortProperty } from "../builtins/abort-signal.js";
 import { iteratorResultValueRead } from "../lower-generators.js";
 import { lowerGlobalObjectValue, lowerGlobalValue } from "../lower-global-value.js";
 import {
@@ -601,16 +607,130 @@ function lowerBuiltinNamespaceMemberRead(
   return builtinNamespaceMemberValue(lowerer, owner, expr.name.text, loc);
 }
 
+/** `.length` on a union receiver that includes an array or string arm: the
+ * read is the runtime value's own length (undefined when the value has
+ * none), which is what Node reads off a member a stale guard narrowed. The
+ * checked-dynamic keyed read answers by the stored value's kind; a record's
+ * number `length` maps to the number arm and the absent/unit answers to
+ * undefined. */
+function lowerUnionLengthRead(
+  lowerer: Lowerer,
+  expr: ts.PropertyAccessExpression,
+  loc: SrcLoc,
+): IrExpr | null {
+  if (expr.name.text !== "length" || expr.questionDotToken) return null;
+  // Only a read the checker narrowed to an array or string while the
+  // lowered value kept its signed union (a stale guard) needs this: other
+  // union receivers keep their own lowerings.
+  const checkerT = lowerer.mapTypeOf(lowerer.typeOf(expr.expression));
+  if (checkerT?.kind !== "array" && checkerT?.kind !== "string") return null;
+  // Only a narrowing the stability analysis calls stale needs this read: a
+  // fresh guard keeps its ordinary static length lowering.
+  if (
+    (!ts.isPropertyAccessExpression(expr.expression) &&
+      !ts.isElementAccessExpression(expr.expression)) ||
+    !lowerer.narrowing.untrusted(expr.expression, checkerT)
+  )
+    return null;
+  const probe = tryLowerExpression(lowerer, expr.expression);
+  if (probe?.type.kind !== "union") return null;
+  const def = lowerer.unions.get(probe.type.unionId);
+  if (!def) return null;
+  const resultT = lowerer.withUndefinedArm(F64);
+  if (resultT === null) return null;
+  const read = (receiver: IrExpr): IrExpr =>
+    lowerer.coerceToExpected(
+      {
+        kind: "dynKeyGet",
+        value: lowerer.coerceToExpected(receiver, DYN),
+        key: { kind: "strLit", value: "length", type: STRING, loc },
+        type: DYN,
+        loc,
+      },
+      resultT,
+    );
+  if (isSafeToRepeat(probe)) return read(probe);
+  // The receiver cannot be lowered twice (an effectful read): keep the one
+  // evaluation in the temporary and read its length, not the probe's.
+  const temp = lowerer.declareHiddenLocal("%lengthReceiver", probe.type);
+  return {
+    kind: "seqExpr",
+    stmts: [{ kind: "varDecl", localId: temp.id, init: probe, loc }],
+    result: read({ kind: "varRef", localId: temp.id, type: probe.type, loc }),
+    type: resultT,
+    loc,
+  };
+}
+
 export function lowerPropertyAccessExpr(
   lowerer: Lowerer,
   expr: ts.PropertyAccessExpression,
   loc: SrcLoc,
 ): IrExpr {
+  // A member read through a binding a cast-erased dynamic value initialized
+  // reads the typed record when the fit probe built it, and the dynamic
+  // value's own member otherwise (dyn-cast-bindings.ts).
+  if (expr.questionDotToken === undefined) {
+    const storage = lenientCastStorageOf(lowerer, expr.expression);
+    const target = storage?.record?.type;
+    const field =
+      target?.kind === "record"
+        ? lowerer.shapes.get(target.shapeId)?.fields.find((f) => f.name === expr.name.text)
+        : undefined;
+    if (
+      storage !== null &&
+      storage.record !== null &&
+      storage.fits !== null &&
+      target?.kind === "record" &&
+      field !== undefined
+    ) {
+      const typed: IrExpr = {
+        kind: "recordGet",
+        obj: { kind: "varRef", localId: storage.record.id, type: target, loc },
+        shapeId: target.shapeId,
+        field: expr.name.text,
+        type: field.type,
+        loc,
+      };
+      return {
+        kind: "ternary",
+        cond: { kind: "varRef", localId: storage.fits.id, type: BOOL, loc },
+        then: {
+          kind: "dynFrom",
+          value: typed,
+          ...(boxesLive(field.type) ? { liveRef: true as const } : {}),
+          type: DYN,
+          loc,
+        },
+        else_: {
+          kind: "dynKeyGet",
+          key: { kind: "strLit", value: expr.name.text, type: STRING, loc: locOf(expr.name) },
+          value: { kind: "varRef", localId: storage.source.id, type: DYN, loc },
+          type: DYN,
+          loc,
+        },
+        type: DYN,
+        loc,
+      };
+    }
+    if (storage !== null)
+      return {
+        kind: "dynKeyGet",
+        key: { kind: "strLit", value: expr.name.text, type: STRING, loc: locOf(expr.name) },
+        value: { kind: "varRef", localId: storage.source.id, type: DYN, loc },
+        type: DYN,
+        loc,
+      };
+  }
   // `map.keys().next().value` on a fresh iterator: the first key (or value),
   // read through the native iteration primitives (no boxed iterator).
   {
     const first = lowerCollectionIteratorFirstValue(lowerer, expr, loc);
     if (first !== null) return first;
+  }
+  {
+    const unionLength = lowerUnionLengthRead(lowerer, expr, loc);
+    if (unionLength !== null) return unionLength;
   }
   // A name the JavaScript module does not export, read through its
   // namespace object: undefined (only a named import is a link error).
@@ -641,6 +761,9 @@ export function lowerPropertyAccessExpr(
     isWorkerThreadsClass(lowerer, expr.expression, "Worker")
   ) {
     lowerer.usesWorkers = true;
+    // The receiver is a Worker instance, so compiled code can run on another
+    // thread.
+    lowerer.workerThreads = true;
     return {
       kind: "libCall",
       fn: "worker.performance",
@@ -1031,6 +1154,40 @@ export function lowerPropertyAccessExpr(
         loc,
       };
   }
+  // `F.prototype` on a constructor FUNCTION that is not a class: the live
+  // prototype object the function owns, held checked-dynamically. A
+  // defineProperty, defineProperties or setPrototypeOf on it mutates the
+  // object every `new F()` instance inherits, exactly as in Node. Classes
+  // keep the static prototype lowering above, and a standard library
+  // global's prototype keeps its own path (Date.prototype's read surface)
+  // or its fence, never this dynamic one. A JavaScript source already
+  // reaches the function's own property through the untyped value; this is
+  // the typed read TypeScript's checker gives the instance type.
+  // A value whose checker type is a standard library constructor (the Date
+  // constructor reached through an alias, `const D = Date`) keeps the
+  // standard library member fence; only a program's own constructor
+  // function gets the dynamic prototype read here.
+  const receiverTypeSymbol = lowerer.typeOf(expr.expression).getSymbol();
+  const stdlibConstructorValue =
+    receiverTypeSymbol !== undefined && lowerer.isStdlibSymbol(receiverTypeSymbol);
+  if (
+    expr.name.text === "prototype" &&
+    !expr.questionDotToken &&
+    !isJsSourceFile(ts.getSourceFileOfNode(expr)) &&
+    stdlibGlobalNameOf(lowerer, expr.expression) === null &&
+    !stdlibConstructorValue &&
+    builtinConstructorNames(lowerer, expr.expression) === null &&
+    lowerer.mapTypeOf(lowerer.typeOf(expr.expression))?.kind === "func"
+  ) {
+    const receiver = lowerer.lowerExpr(expr.expression);
+    return {
+      kind: "dynKeyGet",
+      value: lowerer.coerceToExpected(receiver, DYN),
+      key: { kind: "strLit", value: "prototype", type: STRING, loc },
+      type: DYN,
+      loc,
+    };
+  }
   // `super.x`: the base chain's GETTER, called directly (super
   // dispatch is static in JS — never through the dynamic class).
   // super.method() calls are routed at the call site; a bare super
@@ -1165,7 +1322,12 @@ export function lowerPropertyAccessExpr(
   {
     const hostGlobal = hostGlobalNameOfRead(lowerer, expr.expression);
     if (hostGlobal !== null) {
-      if (!HOST_GLOBAL_VALUE_MEMBERS.has(expr.name.text)) lowerer.hostGlobalFence(hostGlobal, expr);
+      const statics = HOST_GLOBAL_STATICS.get(hostGlobal);
+      if (
+        !HOST_GLOBAL_VALUE_MEMBERS.has(expr.name.text) &&
+        !(statics?.has(expr.name.text) ?? false)
+      )
+        lowerer.hostGlobalFence(hostGlobal, expr);
     } else {
       const prototypeOf = hostGlobalPrototypeOf(lowerer, expr.expression);
       if (prototypeOf !== null && !HOST_GLOBAL_PROTOTYPE_MEMBERS.has(expr.name.text))
@@ -1252,7 +1414,17 @@ export function lowerPropertyAccessExpr(
   // the plain property lowering below); the handled marker keeps this
   // re-entrant dispatch from looping.
   if (expr.questionDotToken && !lowerer.chainHandled.has(expr)) {
+    const optionalAbort = lowerOptionalAbortProperty(lowerer, expr);
+    if (optionalAbort !== null) return optionalAbort;
     return lowerer.lowerOptionalChain(expr);
+  }
+  // A member read on the tail of a chain guarded by an optional call
+  // (`f?.().x`, `a?.m().x`): the read runs on the call's result inside the
+  // callee guard, so an absent callee short-circuits and a present callee's
+  // undefined result reaches the required member.
+  if (!expr.questionDotToken) {
+    const chainRead = lowerChainTailRead(lowerer, expr);
+    if (chainRead) return chainRead;
   }
   // `a?.b.c` — the tail of a chain whose token sits deeper: the whole
   // tail short-circuits with the guard.
@@ -1265,6 +1437,13 @@ export function lowerPropertyAccessExpr(
   lowerer.fenceStaticResponseMember(expr, "read");
   lowerer.fenceStaticHeadersMember(expr, "read");
   lowerer.fenceStaticReadableStreamMember(expr, "read");
+  // A typed Response property read stays in the static tier: read the
+  // modeled property through the native handle and convert its box at the
+  // boundary, rather than the class-dispatch helper's dynamic operation.
+  {
+    const staticResponse = lowerer.lowerStaticResponseRead(expr);
+    if (staticResponse !== null) return staticResponse;
+  }
 
   // — reading off null/undefined — bridged catchably like everything
   // at the boundary). `o?.x` arrives here too, through the chain
@@ -1675,7 +1854,7 @@ export function lowerPropertyAccessExpr(
   // the declared type does not describe (node-value-reads.ts): answered
   // before the typed lowerings and never narrowed to the declared type.
   if (!expr.questionDotToken && isJsSourceFile(ts.getSourceFileOfNode(expr))) {
-    const untyped = untypedNodeMemberRead(lowerer, expr, loc);
+    const untyped = lowerStreamHookRead(lowerer, expr) ?? untypedNodeMemberRead(lowerer, expr, loc);
     if (untyped !== null) return untyped;
   }
   const handled =
@@ -1715,7 +1894,12 @@ export function lowerPropertyAccessExpr(
     // asserts) — checked before the generic stream property surface:
     // the inner access maps no type of its own.
     lowerStreamStateProperty(lowerer, expr) ??
+    // The five hooks answer from the stream hook state before the generic
+    // stream property surface, which has no lowering for them on a plain
+    // constructor stream.
+    lowerStreamHookRead(lowerer, expr) ??
     lowerStreamObjectProperty(lowerer, expr) ??
+    lowerAbortHandleProperty(lowerer, expr) ??
     lowerEventObjectProperty(lowerer, expr) ??
     lowerer.lowerUnionProperty(expr) ??
     // A builtin constructor reached through another binding (`const D =
@@ -1806,9 +1990,22 @@ export function lowerPropertyAccessExpr(
       if (canonical === "globalThis") return lowerGlobalValue(lowerer, expr);
       // A global the declarations type and Node 24 does not define (the
       // temporal global, localStorage), and the CommonJS module bindings,
-      // which the global object does not hold.
-      if (nodeUndefinedGlobalName(canonical) || COMMONJS_MODULE_BINDINGS.has(canonical))
+      // which the global object does not hold by default. The global object
+      // is mutable, so a program that installs either name there
+      // (`globalThis.localStorage = …`, `globalThis.require = …`) reads its
+      // own value back: the property lookup the bracket spelling already
+      // performs. A name the program never writes stays the constant.
+      if (nodeUndefinedGlobalName(canonical) || COMMONJS_MODULE_BINDINGS.has(canonical)) {
+        if (programMayWriteGlobalName(lowerer, canonical, expr))
+          return {
+            kind: "dynKeyGet",
+            value: lowerGlobalObjectValue(lowerer, expr.expression, locOf(expr.expression)),
+            key: { kind: "strLit", value: canonical, type: STRING, loc },
+            type: DYN,
+            loc,
+          };
         return dynUndefinedExpr(loc);
+      }
       const value = jsSpecialGlobalValue(lowerer, canonical, loc);
       if (value) return value;
       return (
@@ -1824,8 +2021,15 @@ export function lowerPropertyAccessExpr(
   // undefined, as in Node (`process.browser`); a function is a function
   // value that refuses when it is called; any other value is refused by
   // name. Without this the member would be read off whatever the object
-  // itself lowers to as a value, and the object has none.
-  if (!expr.questionDotToken && isJsSourceFile(ts.getSourceFileOfNode(expr))) {
+  // itself lowers to as a value, and the object has none. An optional step
+  // over the object is the same read: the chain lowering re-dispatches it
+  // when the receiver is a Node global that is always defined, so `?.`
+  // cannot short-circuit (`process?.browser` reads what `process.browser`
+  // does).
+  if (
+    (expr.questionDotToken === undefined || lowerer.chainHandled.has(expr)) &&
+    isJsSourceFile(ts.getSourceFileOfNode(expr))
+  ) {
     const object = nodeGlobalObjectOf(lowerer, expr.expression);
     if (object !== null) {
       // The Crypto object's subtle member is the module's SubtleCrypto
@@ -3077,6 +3281,23 @@ function datePrototypeDepth(lowerer: Lowerer, node: ts.Expression): number | nul
   }
 }
 
+/** Whether a typed `Date.prototype` read is used AS A VALUE (bound, passed,
+ * compared, `typeof`ed, inspected) rather than as the base of a member read
+ * (`Date.prototype.getTime`). The prototype object is not a Date, but a
+ * typed source's checker gives the read the Date type, so binding the value
+ * would convert the object to a Date and trap at run time; a value use keeps
+ * a named refusal instead. Member reads through the prototype lower as
+ * before. */
+function datePrototypeValueUse(expr: ts.Expression): boolean {
+  let cur: ts.Node = expr;
+  while (ts.isParenthesizedExpression(cur.parent)) cur = cur.parent;
+  const parent = cur.parent;
+  return !(
+    (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) &&
+    parent.expression === cur
+  );
+}
+
 /** The prototype object and its members are a read surface: a write that
  * replaces a member, or a key of the prototype itself, keeps the SC1090
  * refusal it reached before the prototype had a value, because a typed Date
@@ -3257,6 +3478,14 @@ function dynCollectionCombineValue(
       };
 }
 
+/** `Array.from(s).length` and `[...s].length` measure a fresh code-point array
+ * that exists only to be counted: scr_str_code_point_count answers the string's
+ * code-point count with no array, no character strings and no release. */
+function codePointCountOf(receiver: IrExpr, loc: SrcLoc): IrExpr | null {
+  if (receiver.kind !== "libCall" || receiver.fn !== "str.codePoints") return null;
+  return { kind: "libCall", fn: "str.codePointCount", args: receiver.args, type: F64, loc };
+}
+
 /** Property access on a string or array receiver: `.length` lowers to the
  * matching intrinsic; a bare method reference (`const f = s.slice` — a
  * function value) is rejected with a specific message. Returns null for
@@ -3352,8 +3581,13 @@ export function lowerIntrinsicProperty(
     // shared with the `''.trim` and `/a/.exec` spellings below.
     const trim = builtinPrototype === "String" ? stringTrimMethodName(expr.name.text) : null;
     if (trim) return builtinMethodValue("String", trim, locOf(expr));
-    if (builtinPrototype === "RegExp")
-      return builtinMethodValue("RegExp", expr.name.text, locOf(expr));
+    if (
+      builtinPrototype === "String" &&
+      (expr.name.text === "isWellFormed" || expr.name.text === "toWellFormed")
+    )
+      return builtinMethodValue("String", expr.name.text, locOf(expr));
+    if (builtinPrototype === "RegExp" || builtinPrototype === "Function")
+      return builtinMethodValue(builtinPrototype, expr.name.text, locOf(expr));
     return {
       kind: "libCall",
       fn: "dyn.builtinMethod",
@@ -3435,8 +3669,16 @@ export function lowerIntrinsicProperty(
   // interface's methods), not a Date. `Date.prototype.hasOwnProperty("x")`
   // and `Date.prototype.getTime` are reads of that object; a Date method
   // CALLED on it is a TypeError, which the checked-dynamic method dispatch
-  // answers because the receiver is not a Date handle.
+  // answers because the receiver is not a Date handle. A typed source that
+  // BINDS the read has no value form for the object (its checker type is
+  // Date), so a value use keeps a named refusal instead of a run-time trap.
   if (lowerer.stdlibGlobalMember(expr, "Date") === "prototype") {
+    if (!isJsSourceFile(ts.getSourceFileOfNode(expr)) && datePrototypeValueUse(expr))
+      lowerer.noLowering(
+        "Date.prototype bound as a value",
+        expr,
+        "read a member through the prototype (`Date.prototype.getTime`); the prototype object is not a Date",
+      );
     return {
       kind: "libCall",
       fn: "dyn.stdlibPrototype",
@@ -4329,6 +4571,8 @@ export function lowerIntrinsicProperty(
       if (expr.questionDotToken) return read;
       return { kind: "dynCheck", value: read, type: F64, loc: locOf(expr) };
     }
+    const counted = codePointCountOf(receiver, locOf(expr));
+    if (counted !== null) return counted;
     return kind === "string"
       ? { kind: "strIntrinsic", method: "length", receiver, args: [], type: F64, loc: locOf(expr) }
       : { kind: "arrIntrinsic", method: "length", receiver, args: [], type: F64, loc: locOf(expr) };
@@ -4349,8 +4593,9 @@ export function lowerIntrinsicProperty(
       // its call/apply run the method generically (scr_dyn_builtin_methods.c
       // rather than the invoke unit's table, which has no trim entry).
       const trim = stringTrimMethodName(name);
-      const method: IrExpr = trim
-        ? builtinMethodValue("String", trim, locOf(expr))
+      const owned = trim ?? (name === "isWellFormed" || name === "toWellFormed" ? name : null);
+      const method: IrExpr = owned
+        ? builtinMethodValue("String", owned, locOf(expr))
         : {
             kind: "libCall",
             fn: "dyn.builtinMethod",
@@ -7081,6 +7326,77 @@ export function fieldGetExpr(
       loc,
     };
   }
+  if (target.container === "staticAccessor") {
+    const info = lowerer.classes.get(target.className);
+    const read = info ? staticAccessorRead(lowerer, info, target.field, blame, loc) : null;
+    if (!read) {
+      lowerer.unsupported(
+        "SC1090",
+        blame,
+        `reading the static accessor '${target.field}' of '${target.className}'`,
+      );
+    }
+    return read;
+  }
+  if (target.container === "unionMember") {
+    const receiverNode =
+      ts.isPropertyAccessExpression(blame) || ts.isElementAccessExpression(blame)
+        ? blame.expression
+        : undefined;
+    if (receiverNode === undefined) {
+      lowerer.unsupported("SC1090", blame, `reading the union member '${target.field}'`);
+    }
+    const recvType = target.obj.type;
+    const recv = lowerer.declareHiddenLocal("%unionMember", recvType);
+    const recvRef = (): IrExpr => varRef(recv.id, recvType, loc);
+    let result: IrExpr | null = null;
+    for (const arm of target.arms) {
+      const narrowed: IrExpr = {
+        kind: "unionNarrow",
+        unionId: target.unionId,
+        tag: arm.tag,
+        value: recvRef(),
+        type: arm.type,
+        loc,
+      };
+      const armTarget = classFieldTarget(lowerer, receiverNode, arm.type, target.field, narrowed);
+      if (!armTarget) {
+        lowerer.unsupported("SC1090", blame, `reading the union member '${target.field}'`);
+      }
+      const read = lowerer.coerceInto(
+        blame,
+        fieldGetExpr(lowerer, armTarget, loc, blame),
+        target.fieldType,
+      );
+      result =
+        result === null
+          ? read
+          : {
+              kind: "ternary",
+              cond: {
+                kind: "unionIsTag",
+                unionId: target.unionId,
+                tag: arm.tag,
+                value: recvRef(),
+                negated: false,
+                type: BOOL,
+                loc,
+              },
+              then: read,
+              else_: result,
+              type: target.fieldType,
+              loc,
+            };
+    }
+    if (result === null) lowerer.unsupported("SC1090", blame, `reading '${target.field}'`);
+    return {
+      kind: "seqExpr",
+      stmts: [{ kind: "varDecl", localId: recv.id, init: target.obj, loc }],
+      result,
+      type: target.fieldType,
+      loc,
+    };
+  }
   if (target.container === "accessor") {
     const getF = lowerer.findMethodOn(
       lowerer.classes.get(target.className) ?? null,
@@ -7276,6 +7592,120 @@ export function fieldGetExpr(
       type: target.fieldType,
       loc,
     };
+    /* An own field of a JavaScript class family that keeps no fixed layout
+     * can lose its property through an untyped delete. A statically typed
+     * read then answers the prototype value or undefined, as Node's [[Get]]
+     * does, not the stale slot; the read type admits undefined. A bag that
+     * does not exist yet has lost no entry, so the slot answers. */
+    const trackedInfo =
+      target.field.startsWith("#") || target.field.startsWith("%")
+        ? undefined
+        : lowerer.classes.get(target.className);
+    const widened =
+      trackedInfo !== undefined && trackedInfo.deferredInitFields?.has(target.field) !== true
+        ? target.fieldType.kind === "dyn"
+          ? DYN
+          : lowerer.withUndefinedArmOf(target.fieldType)
+        : null;
+    const trackedRead =
+      widened !== null &&
+      (widened.kind === "dyn" ||
+        (widened.kind === "union" && lowerer.armTag(widened.unionId, UNDEFINED_T) >= 0)) &&
+      lowerer.ownFieldBagReadable(trackedInfo!);
+    if (trackedRead) {
+      const readType = widened!;
+      const coerce = (value: IrExpr): IrExpr =>
+        readType.kind === "dyn" ? value : lowerer.coerceToExpected(value, readType);
+      const stable =
+        isSafeToRepeat(target.obj) || lowerer.fnStack.length === 0
+          ? null
+          : lowerer.declareHiddenLocal("%trackedReceiver", target.obj.type);
+      const receiver = (): IrExpr =>
+        stable === null ? target.obj : varRef(stable.id, target.obj.type, loc);
+      const key: IrExpr = { kind: "strLit", value: target.field, type: STRING, loc };
+      const bag: IrExpr = {
+        kind: "fieldGet",
+        obj: receiver(),
+        className: target.className,
+        field: DYN_CLASS_PROPERTIES,
+        type: DYN,
+        loc,
+      };
+      const view =
+        trackedInfo!.decl != null && prototypeViewable(trackedInfo!)
+          ? receiverPrototypeView(
+              lowerer,
+              trackedInfo!,
+              trackedInfo!,
+              lowerer.coerceToExpected(receiver(), DYN),
+              loc,
+            )
+          : null;
+      const absentUndefined: IrExpr =
+        readType.kind === "union"
+          ? {
+              kind: "unionWrap",
+              unionId: readType.unionId,
+              tag: lowerer.armTag(readType.unionId, UNDEFINED_T),
+              value: { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc },
+              type: readType,
+              loc,
+            }
+          : dynUndefinedExpr(loc);
+      const absent: IrExpr =
+        view !== null && view.start.prototypeReflectionRefusal === undefined
+          ? coerce({
+              kind: "libCall",
+              fn: "dyn.reflectGet",
+              args: [
+                view.prototype,
+                lowerer.coerceToExpected(key, DYN),
+                lowerer.coerceToExpected(receiver(), DYN),
+              ],
+              type: DYN,
+              loc,
+            })
+          : absentUndefined;
+      const slot = (): IrExpr =>
+        coerce({
+          kind: "fieldGet",
+          obj: receiver(),
+          className: target.className,
+          field: target.field,
+          type: target.fieldType,
+          loc,
+        });
+      const tracked: IrExpr = {
+        kind: "ternary",
+        cond: { kind: "dynTest", test: "undefined", value: bag, type: BOOL, loc },
+        then: slot(),
+        else_: {
+          kind: "ternary",
+          cond: {
+            kind: "libCall",
+            fn: "dyn.hasOwn",
+            args: [bag, key],
+            type: BOOL,
+            loc,
+          },
+          then: slot(),
+          else_: absent,
+          type: readType,
+          loc,
+        },
+        type: readType,
+        loc,
+      };
+      lowerer.bagCheckedFieldReads.add(blame);
+      if (stable === null) return tracked;
+      return {
+        kind: "seqExpr",
+        stmts: [{ kind: "varDecl", localId: stable.id, init: target.obj, loc }],
+        result: tracked,
+        type: readType,
+        loc,
+      };
+    }
     // DEFERRED-INIT fields (`stream!: T` assigned past the constructor's
     // top level — ClassInfo.deferredInitFields): the SLOT is the
     // undefined-armed union; the read CHECKED-extracts the declared type
@@ -7353,6 +7783,85 @@ export function fieldGetExpr(
     shapeId: target.shapeId,
     field: target.field,
     type: target.fieldType,
+    loc,
+  };
+}
+
+/** The five underscore methods Node's stream machinery reads as ordinary
+ * instance properties when it calls them. */
+const STREAM_HOOK_NAMES: ReadonlySet<string> = new Set([
+  "_flush",
+  "_final",
+  "_transform",
+  "_write",
+  "_writev",
+]);
+
+/** A read of one of the five hooks on a stream-rooted class instance: the
+ * instance's own hook (assigned, defined, or a constructor option) when it
+ * has one, else the class's prototype method (or undefined). Node's
+ * machinery reads the instance property at call time; answering from the
+ * same stream state keeps the read and the call in agreement. Null off the
+ * stream hierarchy, for a name the class stores as a field or accessor, and
+ * for every other member. */
+function lowerStreamHookRead(lowerer: Lowerer, expr: ts.PropertyAccessExpression): IrExpr | null {
+  if (expr.questionDotToken) return null;
+  const name = expr.name.text;
+  if (!STREAM_HOOK_NAMES.has(name)) return null;
+  const recvT = lowerer.mapTypeOf(lowerer.typeOf(expr.expression));
+  if (recvT?.kind !== "object") return null;
+  const info = lowerer.classes.get(recvT.className);
+  if (!info || streamSidesOf(lowerer, info) === null) return null;
+  if (info.fields.has(name) || lowerer.findMethodOn(info, `get:${name}`)) return null;
+  const loc = locOf(expr);
+  const recv = lowerer.lowerExpr(expr.expression);
+  if (info.def.runtime) {
+    // A plain constructor stream holds a defined or assigned hook in its
+    // stream state; there is no compiler prototype value to fall back to
+    // here, and no own hook answers undefined.
+    return {
+      kind: "libCall",
+      fn: "stream.hookGetOr",
+      args: [recv, strLit(name, loc), lowerer.coerceToExpected(dynUndefinedExpr(loc), DYN)],
+      type: DYN,
+      loc,
+    };
+  }
+  const method = lowerer.findMethodOn(info, name);
+  if (method === null)
+    return {
+      kind: "libCall",
+      fn: "stream.hookGetOr",
+      args: [recv, strLit(name, loc), lowerer.coerceToExpected(dynUndefinedExpr(loc), DYN)],
+      type: DYN,
+      loc,
+    };
+  /* The prototype fallback lowers the receiver a second time: only a
+   * repeatable receiver keeps one evaluation, Node's. */
+  if (!isSafeToRepeat(recv)) return null;
+  const methodValue = lowerClassMethodValue(lowerer, expr, info);
+  if (methodValue === null) return null;
+  /* Read the own hook only when the instance has one; the prototype value
+   * is evaluated just when it does not, as Node's read of the property
+   * does. */
+  return {
+    kind: "ternary",
+    cond: {
+      kind: "libCall",
+      fn: "stream.hookHas",
+      args: [recv, strLit(name, loc)],
+      type: BOOL,
+      loc,
+    },
+    then: {
+      kind: "libCall",
+      fn: "stream.hookGetOr",
+      args: [recv, strLit(name, loc), lowerer.coerceToExpected(dynUndefinedExpr(loc), DYN)],
+      type: DYN,
+      loc,
+    },
+    else_: methodValue,
+    type: DYN,
     loc,
   };
 }

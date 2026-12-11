@@ -69,6 +69,7 @@ import {
   KEY_ORDER_FIELD,
   STRING,
   shapeHasAccessorSlots,
+  shapeKeyOrders,
   typeEquals,
   UNDEFINED_T,
   VOID,
@@ -873,6 +874,17 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
     }
     return f;
   };
+  /** Partial record assertions: the literal a partial view keeps, and the
+   * asserted shape whose key-order table the literal's own order indexes. */
+  const viewPairs: { literal: IrExpr & { kind: "recordLit" }; target: string; loc: SrcLoc }[] = [];
+  /** Partial-view target shapes: their runtime values may enumerate keys
+   * in the order writes added them, so a spread copies the value's own
+   * source rather than reading the shape's table. */
+  const viewTargets = new Set<string>();
+  /** Record literals built at each shape, whether or not the pass notes an
+   * order for them: a shape a partial view adds a hidden slot to must be
+   * built by nothing but those partial literals. */
+  const literalCounts = new Map<string, number>();
   const observedRoots: IrType[] = [];
   /** The receivers of the program's own-key presence tests. */
   const presenceRoots: IrType[] = [];
@@ -1049,6 +1061,7 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
     switch (e.kind) {
       case "recordLit": {
         if (e.type.kind !== "record") return;
+        literalCounts.set(e.type.shapeId, (literalCounts.get(e.type.shapeId) ?? 0) + 1);
         const f = factsOf(e.type.shapeId);
         f.site ??= e.loc;
         const presentKeys = new Set<string>();
@@ -1171,7 +1184,34 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
         if (result.kind === "record") opaqueShapes.add(result.shapeId);
         return;
       }
-      case "dynCheck":
+      case "dynCheck": {
+        const checked = e.value;
+        // A partial record assertion keeps the literal's own object: the
+        // asserted type enumerates it through a view, in the order the
+        // literal built its keys.
+        if (e.partialView === true && e.type.kind === "record" && checked.kind === "dynFrom") {
+          const literal = checked.value;
+          if (literal.kind === "recordLit" && literal.type.kind === "record") {
+            const targetId = e.type.shapeId;
+            const sourceId = literal.type.shapeId;
+            const sourceShape = shapes.get(sourceId);
+            if (sourceShape !== undefined) {
+              // The view keeps the literal's OWN key order: count it as a
+              // construction of the asserted type in that order, so a table
+              // holds every partial literal's order, not just the source
+              // shape's first one.
+              factsOf(targetId).literals.push(
+                literal.fields
+                  .filter((field) => field.name !== KEY_ORDER_FIELD)
+                  .map((field) => ({ kind: "key" as const, name: field.name, definite: true })),
+              );
+              factsOf(targetId).site ??= literal.loc;
+              viewTargets.add(targetId);
+              viewPairs.push({ literal, target: targetId, loc: e.loc });
+            }
+            return;
+          }
+        }
         conversionShapes(lowerer, e.type, convertedShapes, convertedSeen);
         if (e.adopt === true) shapesIn(e.type, declaredShapes, declaredSeen);
         // Conversions that build no record: a boxed primitive, and a
@@ -1181,6 +1221,7 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
         else if (!orderPreservingClone(e) && !primitiveSource(e) && !unchangedMethodResult(e))
           producedBy(e.type, false);
         return;
+      }
       case "dynDestrCheck":
       case "caughtCheck":
       case "caughtNarrow":
@@ -1699,7 +1740,10 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
     const first = segments[0];
     if (first?.kind !== "spread" || first.maybeAbsent || first.value === undefined) return false;
     const sourceId = first.shapeId;
-    if (facts.get(sourceId)?.runtime !== true || sites.length !== literalSites.get(segments))
+    if (
+      (facts.get(sourceId)?.runtime !== true && !viewTargets.has(sourceId)) ||
+      sites.length !== literalSites.get(segments)
+    )
       return false;
     const target = sites[0]!.literal.type;
     if (target.kind !== "record" || !keepsSource(sourceId) || !keepsSource(target.shapeId))
@@ -1880,7 +1924,8 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
   ): boolean => {
     const first = segments[0];
     if (first === undefined || first.kind !== "spread" || first.shapeId !== id) return false;
-    if (first.maybeAbsent || (f.runtime && !orderedSpreads.has(segments))) return false;
+    if (first.maybeAbsent || ((f.runtime || viewTargets.has(id)) && !orderedSpreads.has(segments)))
+      return false;
     if (segments.length === 1) return true;
     return segments.every((s) => s.kind !== "opaque") && table.every((k) => !maybeAbsent(id, k));
   };
@@ -1933,7 +1978,7 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
   /** A source's order as its copies see it: values of a shape built by a
    * checked conversion keep their source's own order. */
   const asSource = (id: string, resolved: Resolved): Resolved =>
-    facts.get(id)?.runtime === true ? "unknown" : resolved;
+    facts.get(id)?.runtime === true || viewTargets.has(id) ? "unknown" : resolved;
 
   // Tarjan's SCCs over "depends on" edges: sources finish first.
   const index = new Map<string, number>();
@@ -2858,6 +2903,104 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
       tables.push(table);
     }
     shape.orderVariants = tables;
+  }
+  // ── Partial record assertions: the literal's own key order ──────────
+  // A partial view keeps the literal's object, and Node enumerates it in
+  // the order the literal wrote its keys. The asserted type's table holds
+  // that order (the view's keys are its declared fields), and a read of the
+  // hidden order slot through the asserted type answers from the viewed
+  // record: give the literal's shape the slot and record the index of the
+  // literal's order. An order the table does not hold yet joins it — the
+  // table's snapshot helpers are built after this pass.
+  //
+  // One shape id is interned for every assertion with that key set, so the
+  // slot can be added only when every assertion keeping the shape can answer
+  // it (each one's asserted type tracks key orders and gets a view). An
+  // assertion whose type can have no view — a shared or published type, a
+  // traced one — leaves the shape alone, and every assertion keeping it
+  // keeps the compile-time refusal.
+  const pairsBySource = new Map<
+    string,
+    { literal: IrExpr & { kind: "recordLit" }; target: string; loc: SrcLoc }[]
+  >();
+  const sourceEligible = new Map<string, boolean>();
+  for (const pair of viewPairs) {
+    const sourceId = (pair.literal.type as IrType & { kind: "record" }).shapeId;
+    const list = pairsBySource.get(sourceId);
+    if (list === undefined) pairsBySource.set(sourceId, [pair]);
+    else list.push(pair);
+    const target = shapes.get(pair.target);
+    const eligible =
+      !dropped.has(pair.target) &&
+      target !== undefined &&
+      target.fields.some((field) => field.name === KEY_ORDER_FIELD);
+    if (!eligible) sourceEligible.set(sourceId, false);
+    else if (!sourceEligible.has(sourceId)) sourceEligible.set(sourceId, true);
+  }
+  for (const [sourceId, pairs] of pairsBySource) {
+    if (sourceEligible.get(sourceId) !== true) continue;
+    const literalShape = shapes.get(sourceId);
+    if (literalShape === undefined) continue;
+    if (literalShape.fields.some((field) => field.name === KEY_ORDER_FIELD)) continue;
+    // Every construction of this interned shape must be one of these partial
+    // literals: an ordinary literal sharing it would carry the added slot
+    // without a value, and the shape cannot take the slot for some of its
+    // literals only.
+    if ((literalCounts.get(sourceId) ?? 0) !== pairs.length) continue;
+    const planned: { pair: (typeof pairs)[number]; index: number }[] = [];
+    let blocked = false;
+    for (const pair of pairs) {
+      const target = shapes.get(pair.target)!;
+      const present = pair.literal.fields
+        .map((field) => field.name)
+        .filter((name) => name !== KEY_ORDER_FIELD);
+      // The materialized view records the SOURCE SHAPE's declared order, so
+      // a literal writing its keys in another order would enumerate in the
+      // shape's order afterwards: a silent wrong answer. Refuse that pair
+      // (the planner declines and the site keeps its named refusal).
+      const shapeOrder = (
+        literalShape.declaredOrder ?? literalShape.fields.map((f) => f.name)
+      ).filter((name) => name !== KEY_ORDER_FIELD);
+      if (shapeOrder.join("\u0000") !== present.join("\u0000")) {
+        blocked = true;
+        break;
+      }
+      const presentKeys = new Set(present);
+      const tables: string[][] = (target.orderVariants ?? [shapeKeyOrders(target)[0]!]).map(
+        (row) => [...row],
+      );
+      let index = tables.findIndex(
+        (row) =>
+          row.filter((key: string) => presentKeys.has(key)).join("\u0000") ===
+          present.join("\u0000"),
+      );
+      if (index < 0) {
+        // A table's integer-like keys stay first; a literal that writes them
+        // in another order cannot join it.
+        const first = tables[0]!;
+        const indexKeys = first.filter(isArrayIndex);
+        if (indexKeys.some((key: string) => presentKeys.has(key))) {
+          blocked = true;
+          break;
+        }
+        tables.push([
+          ...indexKeys,
+          ...present,
+          ...first.filter((key: string) => !presentKeys.has(key) && !indexKeys.includes(key)),
+        ]);
+        target.orderVariants = tables;
+        index = tables.length - 1;
+      }
+      planned.push({ pair, index });
+    }
+    if (blocked) continue;
+    shapes.addKeyOrderField(sourceId);
+    for (const { pair, index } of planned) {
+      pair.literal.fields.push({
+        name: KEY_ORDER_FIELD,
+        value: { kind: "numLit", value: index, type: F64, loc: pair.loc },
+      });
+    }
   }
 }
 

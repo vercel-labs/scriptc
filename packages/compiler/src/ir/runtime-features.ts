@@ -146,6 +146,13 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "process.onUncaughtException",
   "process.prependUncaughtException",
   "process.onUnhandledRejection",
+  // The process listener introspection entry points live in this unit (they
+  // dispatch to scr_events.c's signal/exit registries and these families);
+  // naming one links both units so the calls need no weak references.
+  "process.listeners",
+  "process.listenerCount",
+  "process.removeAllListeners",
+  "process.removeAllListenersAll",
   "process.onWarning",
   "process.setDeprecationFlag",
   "process.setEmitWarning",
@@ -342,6 +349,20 @@ export function dgramCreateReadsSignal(arg: IrExpr | undefined): boolean {
 
 /** Signal-taking readline, stream and timers/promises entry points, which register abort listeners. */
 const ABORT_SIGNAL_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
+  // The typed AbortSignal/AbortController member calls run on the signal's
+  // EventTarget core, so they select the event-target unit with the abort
+  // unit.
+  "abort.controllerSignal",
+  "abort.controllerAbort",
+  "abort.signalAborted",
+  "abort.signalReason",
+  "abort.signalOnAbort",
+  "abort.signalOnAbortSet",
+  "abort.signalThrowIfAborted",
+  "abort.signalAddEventListener",
+  "abort.signalRemoveEventListener",
+  "abort.signalDispatchEvent",
+  "abort.anyArray",
   "events.onceSignal",
   "events.onceAny",
   "fileHandle.createReadStreamSignal",
@@ -560,6 +581,7 @@ const DYN_INVOKE_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "dyn.stdlibPrototype",
   "dyn.dataViewPrototype",
   "dyn.defineProperty",
+  "dyn.reflectDefineProperty",
   "dyn.definePropertyShapes",
   "handle.propsDefineProps",
   // The table's member test reads inherited prototype members through
@@ -999,6 +1021,10 @@ const PROCESS_EVENT_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "process.offBeforeExit",
   "process.offExit",
   "process.offSignal",
+  "process.listeners",
+  "process.listenerCount",
+  "process.removeAllListeners",
+  "process.removeAllListenersAll",
   "process.finalization",
   "process.onBeforeExit",
   "process.onExit",
@@ -1451,7 +1477,14 @@ function literalIndex(expr: IrExpr): number | undefined {
 function writeArgs(node: IrExpr): [IrExpr | undefined, IrExpr | undefined, IrExpr | undefined] {
   const none: [undefined, undefined, undefined] = [undefined, undefined, undefined];
   if (node.kind === "libCall") {
-    if (node.fn !== "dyn.keySet" && node.fn !== "dyn.keySetComputed") return none;
+    // An array-length store is keyed like any other dynamic write: a large
+    // spelled length is the sparse growth this scan looks for.
+    if (
+      node.fn !== "dyn.keySet" &&
+      node.fn !== "dyn.keySetComputed" &&
+      node.fn !== "dyn.arrayLengthSet"
+    )
+      return none;
     return [node.args[0], node.args[1], node.args[2]];
   }
   if (
@@ -1643,6 +1676,7 @@ const FN_OWN_MEMBER_NAMES: ReadonlySet<string> = new Set([
  * name is the second argument. */
 const FN_MEMBER_KEY_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   "dyn.defineProperty",
+  "dyn.reflectDefineProperty",
   "dyn.definePropertyShapes",
   "dyn.keyDelete",
   "dyn.keyDeleteComputed",
@@ -1811,6 +1845,14 @@ function functionShadowsMember(fn: IrFunction): boolean {
   everyStmtList(fn.body, {
     expr: (node) => {
       if (found) return false;
+      // `Object.assign(fn, sources)` copies keys the IR cannot spell (a
+      // package's exports object). A reserved name among them is an own
+      // property Node stores on the function, so a target that can be a
+      // function selects the build that admits it.
+      if (node.kind === "libCall" && node.fn === "dyn.assignAll" && mayHoldCallable(node.args[0])) {
+        found = true;
+        return false;
+      }
       const op = ownMemberOp(node);
       if (op === undefined) return true;
       const name = op.key === undefined ? undefined : spelledMemberName(op.key, definitions);
@@ -1996,6 +2038,12 @@ const RUNTIME_FEATURE_RULES = {
   cipher: rule({
     fns: [
       "crypto.cipherNew",
+      "crypto.cipherUpdate",
+      "crypto.cipherFinal",
+      "crypto.cipherSetAAD",
+      "crypto.cipherSetAutoPadding",
+      "crypto.cipherGetAuthTag",
+      "crypto.cipherSetAuthTag",
       "webcrypto.encrypt",
       "webcrypto.decrypt",
       "webcrypto.wrapKey",
@@ -2070,6 +2118,7 @@ const RUNTIME_FEATURE_RULES = {
       ...READABLE_DYN_ASYNC_LIB_FNS,
       ...LEGACY_URL_LIB_FNS,
       "crypto.cipherNew",
+      "crypto.cipherSetAuthTag",
       "crypto.hmacNewDyn",
       "crypto.hmacNewAny",
       "webcrypto.encrypt",
@@ -2077,6 +2126,7 @@ const RUNTIME_FEATURE_RULES = {
       "webcrypto.wrapKey",
       "webcrypto.unwrapKey",
       "crypto.ecdhNew",
+      "crypto.ecdhSetPublicKey",
       // crypto.fips reports DEP0093 once per process on its first read.
       "crypto.fipsGet",
       "crypto.generateKeyPairCb",
@@ -2324,7 +2374,7 @@ const RUNTIME_FEATURE_RULES = {
   /** An untyped path of a synchronous fs function in a JavaScript source
    * (scr_fs_path_value.c): a unit of its own, so no other executable
    * changes. */
-  fsPathValue: rule({ fns: ["dyn.validateFsPath"] }),
+  fsPathValue: rule({ fns: ["dyn.validateFsPath", "dyn.validateFsPathValue"] }),
   /** Builtin functions read as values (scr_builtin_values.c). */
   builtinValues: rule({
     fns: [
@@ -2351,7 +2401,18 @@ const RUNTIME_FEATURE_RULES = {
   /** scr_ecdh.c over the mbedTLS archive; DEP0031 reports through the
    * process-warning unit, and unknown encodings and formats render through
    * the inspect unit. */
-  ecdh: rule({ fns: ["crypto.ecdhNew", "crypto.ecdhConvertKey"] }),
+  ecdh: rule({
+    fns: [
+      "crypto.ecdhNew",
+      "crypto.ecdhConvertKey",
+      "crypto.ecdhGenerateKeys",
+      "crypto.ecdhComputeSecret",
+      "crypto.ecdhGetPublicKey",
+      "crypto.ecdhGetPrivateKey",
+      "crypto.ecdhSetPrivateKey",
+      "crypto.ecdhSetPublicKey",
+    ],
+  }),
   /** scr_dh.c over the mbedTLS archive, also for checkPrime and
    * generatePrime; unknown encodings and argument values render through
    * the inspect unit. */
@@ -2548,6 +2609,8 @@ const RUNTIME_FEATURE_RULES = {
    * program does not resolve to a typed tuple (scr_events_once_signal.c). */
   eventsOnceSignal: rule({ fns: ["events.onceSignal", "events.onceAny"] }),
   fetch: rule({ prefixes: ["fetch."] }),
+  /** The URLPattern global: scr_urlpattern.c. */
+  urlPattern: rule({ fns: ["urlpattern.new", "urlpattern.is"] }),
   /** The WebSocket client (the global WebSocket class): scr_websocket.c. */
   webSocket: rule({ fns: ["websocket.new", "websocket.is"] }),
   fileHandle: rule({ types: ["fileHandle"] }),
@@ -3156,6 +3219,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
   return {
     assert: false,
     asyncContext: false,
+    urlPattern: false,
     webSocket: false,
     asyncHooks: false,
     bigint: false,

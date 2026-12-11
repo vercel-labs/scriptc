@@ -393,10 +393,7 @@ ScrStr *scr_error_stack(ScrError *e) {
      * Undefined, null and non-callable values are Node's own formatter,
      * which native formatting reproduces. */
     if (scr_error_prepare_stack_trace_custom()) {
-      static const char msg[] =
-          "Error.prepareStackTrace as a formatter is not supported yet (native stacks are formatted "
-          "without calling the program's function)";
-      scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "SC2020");
+      scr_error_prepare_stack_trace_refuse();
       return NULL;
     }
     ScrStr *heading = scr_error_to_string(e);

@@ -355,8 +355,8 @@ static bool scr_zstd_params(const ScrDyn *params, int max, uint32_t **out) {
   const ScrDyn *p = view ? view : params;
   if (p->kind == SCR_DYN_STR) {
     /* Object.keys of a string names its indices; the first value is a
-     * one-character string, which the type check rejects. */
-    ScrStr *first = scr_str_new(p->v.str->data, 1);
+     * one-code-unit string, which the type check rejects. */
+    ScrStr *first = scr_str_char_at(p->v.str, 0);
     ScrDyn *value = scr_dyn_new_str(first);
     scr_str_release(first);
     scr_dyn_prop_type_fail("options.params[key]", "of type number", value);

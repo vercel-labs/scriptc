@@ -105,8 +105,9 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       # release-build.yml's darwin-arm64 entry: the helper links static lld
-      # from the pinned source build, and the runtime pack builds with the
-      # runner's clang.
+      # from the pinned source build, the runtime pack builds with the runner's
+      # clang, and Zig's C++ driver builds the pinned ICU.
+      - uses: ./.github/actions/zig
       - uses: ./.github/actions/macos-lld
         with:
           cache: false

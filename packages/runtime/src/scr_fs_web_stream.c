@@ -3,7 +3,9 @@
  * program uses it). Semantics, matched against Node
  * (internal/fs/promises.js readableWebStream + webstreams/readablestream):
  * - The handle is locked while the stream lives, and a handle that is
- *   closed throws Node's ERR_INVALID_STATE at the call.
+ *   closed throws Node's ERR_INVALID_STATE at the call. The lock is taken
+ *   before the options are read, so a rejected options argument leaves the
+ *   handle locked as it does in Node.
  * - Each pull reads up to 16 KiB at the handle's CURRENT position
  *   (FileHandle.read with no position), so successive pulls advance the
  *   file offset; the chunks are written into the pending read's view by the
@@ -212,10 +214,67 @@ static const ScrWebStreamSource scr_fs_web_stream_source = {
     .set_read_limit = scr_fs_web_stream_set_read_limit,
 };
 
+/* Node's validateObject(options, "options"): options must have typeof
+ * "object" and Array.isArray(options) must be false, so null, a function, an
+ * array and the primitives are rejected. A proxy answers for its target (an
+ * array or callable target is no options record), and a typed reference
+ * capsule answers for the value it holds. Classification only: the rejected
+ * value's Received tail is rendered from the value the call was given
+ * (scr_fs_ws_options_type_fail), not from the unwrapped target. */
+static bool scr_fs_ws_options_is_object(const ScrDyn *options) {
+  const ScrDyn *value = options;
+  while (value->kind == SCR_DYN_PROXY) value = value->v.proxy.target;
+  switch (value->kind) {
+  case SCR_DYN_OBJ:
+  case SCR_DYN_BYTES:
+  case SCR_DYN_PROMISE:
+  case SCR_DYN_HANDLE:
+    return true;
+  case SCR_DYN_TYPED_REF:
+    return scr_dyn_ref_typeof_is(value, "object") && !scr_dyn_ref_is_array(value);
+  default:
+    /* null, undefined, arrays, functions, and the primitives. */
+    return false;
+  }
+}
+
+/* Raises the rejected options argument's ERR_INVALID_ARG_TYPE. A callable
+ * (an ordinary function or a proxy over one) is rendered as Node's
+ * determineSpecificType does, `function ${value.name}`: `name` is read
+ * through the value itself, so an accessor or a proxy's get trap runs, and
+ * the result is interpolated with ToString, so a symbol or a throwing
+ * coercion hook throws. Either exception surfaces in place of the argument
+ * error, and this returns false with it pending. Every other rejected value
+ * is a non-proxy (a proxy over a plain object or record passes validation,
+ * and a proxy over an array cannot be built), and is named directly. */
+static bool scr_fs_ws_options_type_fail(const ScrDyn *options) {
+  const ScrDyn *target = options;
+  while (target->kind == SCR_DYN_PROXY) target = target->v.proxy.target;
+  if (target->kind != SCR_DYN_FUNC) {
+    scr_dyn_arg_type_fail("options", "of type object", target);
+    return true;
+  }
+  ScrDyn *name = scr_dyn_option_read(options, "name", 4); /* +1 */
+  if (name == NULL) return false;                       /* the getter or trap threw */
+  ScrStr *text = scr_dyn_string_coerce(name);           /* +1 */
+  scr_dyn_release(name);
+  if (text == NULL) return false; /* ToString threw */
+  ScrJsonBuf b;
+  scr_jb_init(&b);
+  scr_jb_puts(&b, "The \"options\" argument must be of type object. Received function ");
+  scr_jb_put_str(&b, text);
+  scr_str_release(text);
+  ScrStr *msg = scr_jb_finish(&b);
+  scr_throw_error_msg_code(SCR_ERR_TYPE, msg->data, msg->len, "ERR_INVALID_ARG_TYPE");
+  scr_str_release(msg);
+  return true;
+}
+
 /* FileHandle.readableWebStream([options]) — the options record's
  * `autoClose` (default false); a `type` other than "bytes" has no effect,
  * as Node's byte-oriented stream is always created. A closed handle throws
- * Node's ERR_INVALID_STATE at the call. */
+ * Node's ERR_INVALID_STATE at the call. The options record is validated as
+ * Node's validateObject and validateBoolean do at the call. */
 ScrDyn *scr_file_handle_readable_web_stream(ScrFileHandle *h, ScrDyn *options) {
   if (scr_file_handle_fd(h) < 0) {
     static const char message[] = "Invalid state: The FileHandle is closed";
@@ -229,27 +288,29 @@ ScrDyn *scr_file_handle_readable_web_stream(ScrFileHandle *h, ScrDyn *options) {
     scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "ERR_INVALID_STATE");
     return NULL;
   }
+  /* Node locks the handle after the state checks and before it reads the
+   * options: a rejected options argument leaves it locked, and an options
+   * getter cannot start a second stream on the handle it is read from. */
+  scr_file_handle_lock(h);
   bool auto_close = false;
-  if (options != NULL && options->kind != SCR_DYN_UNDEF && options->kind != SCR_DYN_NULL &&
-      options->kind != SCR_DYN_FUNC) {
-    if (options->kind == SCR_DYN_OBJ || options->kind == SCR_DYN_ARR ||
-        options->kind == SCR_DYN_TYPED_REF || options->kind == SCR_DYN_HANDLE ||
-        options->kind == SCR_DYN_PROXY || options->kind == SCR_DYN_BYTES) {
-      ScrDyn *value = scr_dyn_option_read(options, "autoClose", 9);
-      if (value == NULL) return NULL; /* the getter's exception is pending */
-      if (value->kind != SCR_DYN_UNDEF && value->kind != SCR_DYN_NULL) {
-        if (value->kind != SCR_DYN_BOOL) {
-          scr_dyn_arg_type_fail("options.autoClose", "of type boolean", value);
-          scr_dyn_release(value);
-          return NULL;
-        }
-        auto_close = scr_dyn_truthy(value);
-      }
-      scr_dyn_release(value);
-    } else {
-      scr_dyn_arg_type_fail("options", "of type object", options);
+  if (options != NULL && options->kind != SCR_DYN_UNDEF) {
+    if (!scr_fs_ws_options_is_object(options)) {
+      scr_fs_ws_options_type_fail(options);
       return NULL;
     }
+    ScrDyn *value = scr_dyn_option_read(options, "autoClose", 9);
+    if (value == NULL) return NULL; /* the getter's exception is pending */
+    /* Node destructures `autoClose` with a false default and validates the
+     * result, so only undefined means the option was not given. */
+    if (value->kind != SCR_DYN_UNDEF) {
+      if (value->kind != SCR_DYN_BOOL) {
+        scr_dyn_arg_type_fail("options.autoClose", "of type boolean", value);
+        scr_dyn_release(value);
+        return NULL;
+      }
+      auto_close = scr_dyn_truthy(value);
+    }
+    scr_dyn_release(value);
   }
   ScrFsWebStream *st = calloc(1, sizeof *st);
   if (st == NULL) scr_fs_web_stream_oom();
@@ -265,7 +326,6 @@ ScrDyn *scr_file_handle_readable_web_stream(ScrFileHandle *h, ScrDyn *options) {
     st->handle_ref = true;
     st->close_hook = scr_file_handle_on_close(h, &scr_fs_web_stream_handle_closed, st);
   }
-  scr_file_handle_lock(h);
   ScrDyn *stream = scr_webstream_bytes_over(&scr_fs_web_stream_source, st);
   return stream;
 }

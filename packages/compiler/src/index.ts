@@ -195,6 +195,7 @@ import {
   updateSidecarIdentity,
 } from "./library/sidecar.js";
 import { type IrModule, type SrcLoc } from "./ir/ir.js";
+import { buildIrWith, type IrBuildOptions, type IrBuildResult } from "./ir/external-build.js";
 import {
   jsObjectModelFact,
   moduleRuntimeFeatures,
@@ -356,6 +357,34 @@ export const LIB_FN_SIGS = libFnSignatures();
  * loads; the native compiler does not load this module. */
 export const NODE24_FETCH_COMPAT_PROFILE = node24FetchCompatProfile();
 export { validateModule } from "./ir/validate.js";
+export type {
+  IrClassDef,
+  IrExpr,
+  IrFunction,
+  IrLocal,
+  IrModule,
+  IrParam,
+  IrRecordField,
+  IrRecordShape,
+  IrStmt,
+  IrType,
+  SrcLoc,
+} from "./ir/ir.js";
+export { parseIrEnvelope } from "./ir/external-format.js";
+export type {
+  IrEnvelopeParseFailure,
+  IrEnvelopeParseResult,
+  IrInputEnvelope,
+  IrCapability,
+} from "./ir/external-format.js";
+export {
+  moduleCapabilities,
+  validateExternalEnvelope,
+  type IrExternalDiagnostic,
+  type IrExternalValidationOptions,
+  type IrExternalValidationResult,
+} from "./ir/external-validate.js";
+export type { IrBuildDiagnostic, IrBuildOptions, IrBuildResult } from "./ir/external-build.js";
 export {
   assignLegacyTiers,
   dynamicOperationOf,
@@ -645,6 +674,18 @@ export async function compile(
       else process.env["SCRIPTC_SHAPE_OVERLAY"] = overlayEnv;
     }
   }
+}
+
+/** Build a native binary or object from an external IR envelope
+ * (ir/external-build.ts). The envelope is parsed and validated first; only
+ * a module that passes every external check reaches the executable
+ * pipeline, and every refusal is returned as a diagnostic rather than
+ * thrown. */
+export function buildFromIr(
+  input: string | Uint8Array,
+  options: IrBuildOptions,
+): Promise<IrBuildResult> {
+  return buildIrWith(compile, input, options);
 }
 
 /** Divergence warnings collected while a compile lowers (none when a cache
@@ -1353,7 +1394,7 @@ async function prepareExecutableInput(
   // native code generation run after it, and no idle checker process holds
   // its heap through them.
   const unitStore =
-    opts.fromLowered === undefined
+    opts.fromLowered === undefined && opts.fromModule === undefined
       ? await nodeUnitStore(entryPath, opts, ffi, buildPlatform)
       : null;
   const frontend = (): PreparedExecutableModule | CompileFailure => {
@@ -1393,17 +1434,26 @@ async function prepareExecutableInput(
         )
         .digest("hex")
     : "";
-  const prepared = prepareLoweredProgram(
-    entryPath,
-    opts,
-    buildPlatform,
-    timing,
-    {
-      compiler: () => compilerIdentity,
-      outputs: loweredBuildOutputs(entryPath, opts),
-    },
-    frontend,
-  );
+  const prepared =
+    opts.fromModule === undefined
+      ? prepareLoweredProgram(
+          entryPath,
+          opts,
+          buildPlatform,
+          timing,
+          {
+            compiler: () => compilerIdentity,
+            outputs: loweredBuildOutputs(entryPath, opts),
+          },
+          frontend,
+        )
+      : {
+          ok: true as const,
+          mod: opts.fromModule.module,
+          sourceTexts: new Map(opts.fromModule.sourceTexts ?? []),
+          stats: { statementsTotal: 0, statementsFailed: 0, functionsSkipped: 0 },
+          warnings: [],
+        };
   if (!prepared.ok) return prepared;
   if (prepared.unitObservation !== undefined)
     await finishObservedUnits(prepared.unitObservation, opts, ffi, buildPlatform);
@@ -1459,6 +1509,7 @@ async function prepareExecutableInput(
     try {
       llvm = emitLlvmModuleSource(mod, {
         targetTriple: process.env["SCRIPTC_TARGET"] ?? "",
+        profileGuided: opts.profileUse !== undefined,
         ...debugOptions,
         positionSources: sourceTexts,
         ...(opts.fromLowered === undefined ? {} : { positionSourceLoader: sourceTextLoader() }),
@@ -1560,6 +1611,7 @@ async function prepareExecutableInput(
   try {
     llvmSource = emitLlvmModuleSource(mod, {
       targetTriple: process.env["SCRIPTC_TARGET"] ?? "",
+      profileGuided: opts.profileUse !== undefined,
       ...debugOptions,
       positionSources: sourceTexts,
       ...(opts.fromLowered === undefined ? {} : { positionSourceLoader: sourceTextLoader() }),
@@ -1736,6 +1788,7 @@ function preparesInChildProcess(opts: CompileRequestOptions): boolean {
   return (
     process.env["SCRIPTC_FRONTEND_PROCESS"] !== "0" &&
     (opts.outputKind ?? "exe") === "exe" &&
+    opts.fromModule === undefined &&
     existsSync(frontendProcessEntry)
   );
 }
@@ -2312,6 +2365,7 @@ async function compileTracked(
       outDir: opts.outDir,
       outPath: opts.outPath,
       emitIr: opts.emitIr ?? false,
+      ...(opts.fromModule === undefined ? {} : { moduleDigest: opts.fromModule.digest }),
       sanitize: opts.sanitize ?? false,
       backend: "llvm",
       ...optimizationField(opts.optimization),

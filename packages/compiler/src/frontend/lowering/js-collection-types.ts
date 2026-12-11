@@ -324,62 +324,135 @@ function isAssignment(kind: ts.SyntaxKind): boolean {
 }
 
 /** Decides each candidate's key and value types: a fixed point in which a
- * decided candidate's reads type the expressions built from them. */
+ * decided candidate's reads type the expressions built from them. A candidate
+ * whose lookups disagree loses the types it reached; the candidates that read
+ * it then infer again without them, so none keeps a type that only a rejected
+ * candidate proved. Every expression records the candidates it reads, so a
+ * decision wakes only the candidates that read it and a changed or cleared
+ * type makes only those infer and validate again: the inference costs the reads it makes
+ * rather than a sweep of the file per rejection. */
 function solve(lowerer: Lowerer, candidates: Candidate[]): void {
   const bySymbol = new Map<ts.Symbol, Candidate>();
   for (const c of candidates) {
     const symbol = lowerer.checker.getSymbolAtLocation(c.declaration.name);
     if (symbol) bySymbol.set(symbol, c);
   }
-  for (let changed = true; changed;) {
-    changed = false;
-    for (const c of candidates) {
-      if (c.kind !== "array" && c.key === undefined) {
-        const key = uniform(lowerer, bySymbol, c.keyWrites);
-        if (key !== null) {
-          c.key = key;
-          changed = true;
-        }
-      }
-      if (c.kind !== "set" && c.value === undefined) {
-        // Each candidate type is assumed for this collection's own reads.
-        const accepted = PRIMITIVES.filter((assumed) => {
-          c.value = assumed;
-          const found = uniform(lowerer, bySymbol, c.valueWrites);
-          c.value = undefined;
-          return found === assumed;
-        });
-        if (accepted.length === 1) {
-          c.value = accepted[0];
-          changed = true;
-        }
+  const rejected = new Set<Candidate>();
+  /** The candidates a candidate's expressions read, and the reverse. */
+  const reads = new Map<Candidate, Set<Candidate>>();
+  const readers = new Map<Candidate, Set<Candidate>>();
+  const groupOf = (map: Map<Candidate, Set<Candidate>>, c: Candidate): Set<Candidate> => {
+    const known = map.get(c);
+    if (known !== undefined) return known;
+    const set = new Set<Candidate>();
+    map.set(c, set);
+    return set;
+  };
+  const record = (c: Candidate, deps: Set<Candidate>): void => {
+    const set = groupOf(reads, c);
+    for (const dep of deps) {
+      if (dep === c || set.has(dep)) continue;
+      set.add(dep);
+      groupOf(readers, dep).add(c);
+    }
+  };
+  /** The candidates the next pass decides again. */
+  const queue: Candidate[] = [...candidates];
+  let head = 0;
+  const queued = new Set(queue);
+  const enqueue = (c: Candidate): void => {
+    if (rejected.has(c) || queued.has(c)) return;
+    queued.add(c);
+    queue.push(c);
+  };
+  /** The candidates the next settled pass validates again. */
+  const unchecked = new Set<Candidate>(candidates);
+
+  /** Decides a candidate's types again from its writes, answering whether
+   * they changed. */
+  const decide = (c: Candidate): boolean => {
+    const knownKey = c.key;
+    const knownValue = c.value;
+    const deps = new Set<Candidate>();
+    c.key = undefined;
+    c.value = undefined;
+    let value: Primitive | undefined;
+    if (c.kind !== "set") {
+      // Each candidate type is assumed for this collection's own reads.
+      const accepted = PRIMITIVES.filter((assumed) => {
+        c.value = assumed;
+        return uniform(lowerer, bySymbol, c.valueWrites, deps) === assumed;
+      });
+      if (accepted.length === 1) value = accepted[0];
+    }
+    // The value is decided first: a key write may read this collection's
+    // own values (`m.set(m.get(0) ?? 0, 1)`).
+    c.value = value;
+    c.key =
+      c.kind === "array" ? undefined : (uniform(lowerer, bySymbol, c.keyWrites, deps) ?? undefined);
+    record(c, deps);
+    return c.key !== knownKey || c.value !== knownValue;
+  };
+
+  for (;;) {
+    for (; head < queue.length; head++) {
+      const c = queue[head]!;
+      queued.delete(c);
+      if (rejected.has(c) || !decide(c)) continue;
+      unchecked.add(c);
+      // A reader infers from the changed type or compares a lookup with it,
+      // so it decides and validates again even when its own writes keep
+      // their types.
+      for (const reader of readers.get(c) ?? []) {
+        unchecked.add(reader);
+        enqueue(reader);
       }
     }
-  }
-  for (const c of candidates) {
-    const element = c.kind === "array" ? c.value : c.key;
-    // Lookups compare with the stored type; an index is a number.
-    const lookupsAgree =
-      element !== undefined &&
-      c.lookups.every((e) => primitiveOf(lowerer, bySymbol, e, new Set()) === element) &&
-      c.indexes.every((e) => primitiveOf(lowerer, bySymbol, e, new Set()) === "number") &&
-      c.separators.every((e) => primitiveOf(lowerer, bySymbol, e, new Set()) === "string");
-    if (!lookupsAgree) {
+    queue.length = 0;
+    head = 0;
+    // The types have settled: check the lookups that compare with them.
+    const pending = [...unchecked];
+    unchecked.clear();
+    let cleared = false;
+    for (const c of pending) {
+      if (rejected.has(c)) continue;
+      const element = c.kind === "array" ? c.value : c.key;
+      const deps = new Set<Candidate>();
+      // Lookups compare with the stored type; an index is a number.
+      const lookupsAgree =
+        element !== undefined &&
+        c.lookups.every((e) => primitiveOf(lowerer, bySymbol, e, new Set(), deps) === element) &&
+        c.indexes.every((e) => primitiveOf(lowerer, bySymbol, e, new Set(), deps) === "number") &&
+        c.separators.every((e) => primitiveOf(lowerer, bySymbol, e, new Set(), deps) === "string");
+      record(c, deps);
+      if (lookupsAgree) continue;
+      const had = c.key !== undefined || c.value !== undefined;
       c.key = undefined;
       c.value = undefined;
+      if (!had) continue;
+      rejected.add(c);
+      cleared = true;
+      // A reader may have inferred or matched against the cleared type.
+      for (const reader of readers.get(c) ?? []) {
+        unchecked.add(reader);
+        enqueue(reader);
+      }
     }
+    if (!cleared) return;
   }
 }
 
-/** The one primitive type of every expression, or null. */
+/** The one primitive type of every expression, or null. Every candidate the
+ * expressions read is added to `deps`. */
 function uniform(
   lowerer: Lowerer,
   bySymbol: Map<ts.Symbol, Candidate>,
   exprs: readonly ts.Expression[],
+  deps: Set<Candidate>,
 ): Primitive | null {
   let found: Primitive | null = null;
   for (const e of exprs) {
-    const p = primitiveOf(lowerer, bySymbol, e, new Set());
+    const p = primitiveOf(lowerer, bySymbol, e, new Set(), deps);
     if (p === null || (found !== null && p !== found)) return null;
     found = p;
   }
@@ -391,6 +464,27 @@ function checkerPrimitive(type: ts.Type): Primitive | null {
   if (flags & (ts.TypeFlags.String | ts.TypeFlags.StringLiteral)) return "string";
   if (flags & (ts.TypeFlags.Number | ts.TypeFlags.NumberLiteral)) return "number";
   if (flags & (ts.TypeFlags.Boolean | ts.TypeFlags.BooleanLiteral)) return "boolean";
+  // A template literal type is always a string.
+  if (flags & (ts.TypeFlags.TemplateLiteral | ts.TypeFlags.StringMapping)) return "string";
+  // `typeof x`, `"a" | "b"` and `0 | 1` are unions of literals. The union is
+  // that primitive when every constituent has the same one.
+  if ((flags & ts.TypeFlags.Union) !== 0) {
+    let members: readonly ts.Type[];
+    try {
+      members = ts.constituentTypes(type);
+    } catch (e) {
+      // A union whose constituents cannot be read stays untyped.
+      if (ts.isUnreadableConstituentsPanic(e)) return null;
+      throw e;
+    }
+    let found: Primitive | null = null;
+    for (const member of members) {
+      const p = checkerPrimitive(member);
+      if (p === null || (found !== null && p !== found)) return null;
+      found = p;
+    }
+    return found;
+  }
   return null;
 }
 
@@ -398,19 +492,21 @@ function checkerPrimitive(type: ts.Type): Primitive | null {
  * where it knows; where it types `e` as `any`, the value's structure does:
  * a read of a decided candidate, arithmetic and comparisons over such
  * values, and constants defined from them. An expression nested deeper than
- * the lowering's nesting limit answers null. */
+ * the lowering's nesting limit answers null. Every candidate the expression
+ * reads is added to `deps`. */
 function primitiveOf(
   lowerer: Lowerer,
   bySymbol: Map<ts.Symbol, Candidate>,
   e: ts.Expression,
   visiting: Set<ts.Node>,
+  deps: Set<Candidate>,
   depth = 0,
 ): Primitive | null {
   if (depth > MAX_DEPTH) return null;
   const type = lowerer.checker.getTypeAtLocation(e);
   if ((type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0) return checkerPrimitive(type);
   const of = (x: ts.Expression): Primitive | null =>
-    primitiveOf(lowerer, bySymbol, x, visiting, depth + 1);
+    primitiveOf(lowerer, bySymbol, x, visiting, deps, depth + 1);
   if (ts.isParenthesizedExpression(e)) return of(e.expression);
   if (ts.isPrefixUnaryExpression(e)) {
     if (e.operator === ts.SyntaxKind.ExclamationToken) return "boolean";
@@ -439,7 +535,7 @@ function primitiveOf(
       case ts.SyntaxKind.QuestionQuestionToken:
       case ts.SyntaxKind.BarBarToken: {
         // `m.get(k) ?? d` and `a.pop() || d`: the stored type or a default of it.
-        const stored = storedRead(lowerer, bySymbol, e.left);
+        const stored = storedRead(lowerer, bySymbol, e.left, deps);
         const fallback = of(e.right);
         return stored !== null && stored === fallback ? stored : null;
       }
@@ -481,7 +577,7 @@ function primitiveOf(
       (declaration.parent.flags & ts.NodeFlags.Const) !== 0
     ) {
       visiting.add(e);
-      const p = primitiveOf(lowerer, bySymbol, declaration.initializer, visiting, depth + 1);
+      const p = primitiveOf(lowerer, bySymbol, declaration.initializer, visiting, deps, depth + 1);
       visiting.delete(e);
       return p;
     }
@@ -504,20 +600,27 @@ function candidateOf(
 }
 
 /** The type of a candidate's read that may answer undefined: `m.get(k)`,
- * `a.pop()`, `a.shift()`, `a.at(i)`. */
+ * `a.pop()`, `a.shift()`, `a.at(i)`. The read depends on the candidate's
+ * value type, so the candidate is added to `deps`. */
 function storedRead(
   lowerer: Lowerer,
   bySymbol: Map<ts.Symbol, Candidate>,
   e: ts.Expression,
+  deps: Set<Candidate>,
 ): Primitive | null {
   while (ts.isParenthesizedExpression(e)) e = e.expression;
   if (!ts.isCallExpression(e)) return null;
   const read = candidateOf(lowerer, bySymbol, e);
   if (read === null) return null;
   const { candidate, member } = read;
-  if (candidate.kind === "map" && member === "get") return candidate.value ?? null;
-  if (candidate.kind === "array" && (ARRAY_READS.has(member) || member === "at"))
+  if (candidate.kind === "map" && member === "get") {
+    deps.add(candidate);
     return candidate.value ?? null;
+  }
+  if (candidate.kind === "array" && (ARRAY_READS.has(member) || member === "at")) {
+    deps.add(candidate);
+    return candidate.value ?? null;
+  }
   return null;
 }
 

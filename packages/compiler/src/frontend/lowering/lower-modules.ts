@@ -170,6 +170,7 @@ import {
   rawCallAnswer,
   stdlibBufferVarAlias,
 } from "./lower-stmts.js";
+import { lenientDynCastBinding } from "./dyn-cast-bindings.js";
 import { objectFactoryGlobalType } from "./object-factory-new.js";
 import { streamClassAliasDecl } from "./lower-stream.js";
 import { isAssertClassNew } from "./assert-instances.js";
@@ -1375,6 +1376,9 @@ export function moduleArtifacts(
           break;
         case "unionRetype":
           visitUnion(node.fromId);
+          visitUnion(node.unionId);
+          break;
+        case "arrayRetype":
           visitUnion(node.unionId);
           break;
         case "yieldExpr":
@@ -4194,6 +4198,9 @@ export function collectGlobals(
           // assertion left.
           const assertedDictionaryType = assertedDictionaryBindingType(lowerer, decl);
           if (assertedDictionaryType !== null) type = assertedDictionaryType;
+          // `const x = dynValue as T` whose uses only read declared members:
+          // the assertion erases, so the binding holds the dynamic value.
+          if (lenientDynCastBinding(lowerer, decl)) type = DYN;
           // `const made = new V()` where V is a mixin RESULT binding: the
           // checker types the value by the class expression the mixin body
           // returns, but the binding holds the call site's INSTANTIATION

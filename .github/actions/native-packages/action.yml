@@ -22,7 +22,9 @@ runs:
       run: |
         # Runner image changes can update the SDK, C++ ABI, and C compiler.
         echo "image=${ImageOS}-${ImageVersion}" >> "$GITHUB_OUTPUT"
-        if test "$RUNNER_OS" = Linux; then
+        # A pack whose ICU it builds needs zig on every platform, so the key
+        # records it wherever the caller installed it.
+        if command -v zig >/dev/null 2>&1; then
           echo "zig=$(zig version)" >> "$GITHUB_OUTPUT"
         fi
     # Both keys hash the same list (cache-inputs.json), and the runtime group

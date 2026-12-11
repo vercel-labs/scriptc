@@ -160,8 +160,11 @@ export function moduleWasiUnavailableSurface(
     ["dgram.", "network sockets (WASI Preview 1 has no socket API)"],
     ["dns.", "network sockets (WASI Preview 1 has no socket API)"],
     ["tls.", "network sockets (WASI Preview 1 has no socket API)"],
+    ["websocket.", "network sockets (WASI Preview 1 has no socket API)"],
     ["fetch.", "network-backed fetch (WASI Preview 1 has no socket API)"],
     ["fs.watch", "filesystem watching (WASI Preview 1 has no notification API)"],
+    ["fsp.watch", "filesystem watching (WASI Preview 1 has no notification API)"],
+    ["watchEvents.", "filesystem watching (WASI Preview 1 has no notification API)"],
     ["watcher.", "filesystem watching (WASI Preview 1 has no notification API)"],
   ];
   const kinds: ReadonlyMap<string, string> = new Map([

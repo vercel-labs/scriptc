@@ -26,6 +26,7 @@ import * as ts from "../ts7/adapter.js";
 import { constituentTypes } from "../ts7/checker.js";
 import { isJsSourceFile, locOf } from "../program.js";
 import { literalValues } from "../literal-values.js";
+import { builtinObjectOf } from "./builtin-member-writes.js";
 import type { IrExpr, IrFunction, IrLibFn, IrStmt, IrType, SrcLoc } from "../../ir/ir.js";
 import { DYN, F64, STRING, VOID } from "../../ir/ir.js";
 import { moduleUsesChildProcess } from "../../ir/runtime-features.js";
@@ -515,9 +516,10 @@ function handleAdditions(lowerer: Lowerer): HandleAdditions {
   // defineProperties descriptor: the names its value can hold. A literal, or
   // an expression whose type is a union of literals (`const key = "values"`),
   // names those entries; the spelling of a variable key names nothing. Any
-  // other key can name any member, so the class opens every member name
-  // (`*`): each typed member read and call then goes through the box, and the
-  // runtime accepts the definition whatever the key turns out to be.
+  // other key can name any member of a handle instance, so the class opens
+  // every member name (`*`): each typed member read and call then goes through
+  // the box, and the runtime accepts the definition whatever the key turns out
+  // to be. A definition on a built-in object opens nothing (see below).
   const definedKey = (cls: string, target: ts.Expression, key: ts.Expression): void => {
     if (ts.isStringLiteralLike(key) || ts.isNumericLiteral(key)) {
       definedName(cls, target, key.text);
@@ -525,7 +527,15 @@ function handleAdditions(lowerer: Lowerer): HandleAdditions {
     }
     const values = literalValues(lowerer.typeOf(key));
     if (values === null) {
-      grant(cls, ANY_MEMBER);
+      // A definition on a built-in object (`Object.defineProperty(
+      // Map.prototype, …)`) installs nothing on the class's instances: the
+      // member lives on the prototype, which the builtin-member census
+      // answers for (SC1092 at a named write the program reads natively,
+      // SC1090 at a chain that may run after a computed one). Opening every
+      // member name here would route each instance's read through the
+      // handle's box, which answers a member from its own model, and skip
+      // that fence, so the prototype's replacement would go unseen.
+      if (builtinObjectOf(lowerer, target) === null) grant(cls, ANY_MEMBER);
       return;
     }
     for (const value of values) definedName(cls, target, String(value));

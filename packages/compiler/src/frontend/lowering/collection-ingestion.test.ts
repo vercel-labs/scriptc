@@ -23,6 +23,22 @@ async function compileIrText(source: string, extension: "js" | "ts"): Promise<st
   }
 }
 
+/** The diagnostic codes of a multi-file program, which must not compile. */
+async function compileCodes(files: Record<string, string>): Promise<string[]> {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-collection-ingestion-"));
+  try {
+    for (const [name, source] of Object.entries(files)) await writeFile(join(dir, name), source);
+    const result = await compile(join(dir, "main.ts"), {
+      outDir: dir,
+      outPath: join(dir, "main.ir.json"),
+      outputKind: "ir",
+    });
+    return result.ok ? [] : result.diagnostics.map((d) => d.code);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
 /** An own getter on `target`'s member, installed through
  * Object.defineProperty: the grant the typed-handle census records. */
 function ownIterable(target: string, member: string): string {
@@ -33,6 +49,20 @@ function ownIterable(target: string, member: string): string {
  * chain calls `.next()` on. */
 function ownIterator(target: string, member: string): string {
   return `Object.defineProperty(${target}, "${member}", { get() { return function () { return { next: function () { return { value: "own", done: true }; } }; }; }, configurable: true });`;
+}
+
+/** A definition of `target`'s member under a key of unknown value, which may
+ * name any member. */
+function unknownKey(target: string, call: "defineProperty" | "defineProperties"): string {
+  const descriptor = `{ value: function () { return { next: function () { return { value: 99, done: true }; } }; }, configurable: true }`;
+  const write =
+    call === "defineProperty"
+      ? `Object.defineProperty(${target}, key, ${descriptor});`
+      : `Object.defineProperties(${target}, { [key]: ${descriptor} });`;
+  return `let key = "val";
+key += "ues";
+${write}
+`;
 }
 
 test("map.values().next().value folds to the native iteration primitives", async () => {
@@ -445,4 +475,26 @@ for (const v of view.values()) console.log(v);
   expect(ir).not.toContain('"setIntrinsic"');
   expect(ir).toContain('"dynKeyGet"');
   expect(ir).toContain('"dynInvoke"');
+});
+
+test("a computed-key definition on Map.prototype grants nothing and keeps the chain fence", async () => {
+  // The definition installs on the prototype, not on an instance: a `*` grant
+  // would route every instance's read through the handle's box, which answers
+  // the member from its own model, and skip the SC1090 fence the prototype
+  // write raises at a chain that may run after it.
+  for (const call of ["defineProperty", "defineProperties"] as const) {
+    const codes = await compileCodes({
+      "main.ts": `import "./setup.js";\nconst m: Map<string, number> = new Map([["a", 1]]);\nconsole.log(m.values().next().value);\n`,
+      "setup.js": unknownKey("Map.prototype", call),
+    });
+    expect(codes, call).toContain("SC1090");
+  }
+});
+
+test("a computed-key definition on an instance still opens every member of the class", async () => {
+  const codes = await compileCodes({
+    "main.ts": `import "./setup.js";\nconst m: Map<string, number> = new Map([["a", 1]]);\nconsole.log(m.get("a"), m.values().next().value);\n`,
+    "setup.js": `export const only = new Map([["b", 2]]);\n${unknownKey("only", "defineProperty")}`,
+  });
+  expect(codes).toEqual([]);
 });

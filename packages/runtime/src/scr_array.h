@@ -550,9 +550,16 @@ ScrArr *scr_arr_new_r(ScrElemKind elem, size_t initial_cap);
 ScrArr *scr_arr_new_small_r(ScrElemKind elem);
 ScrArr *scr_arr_new_ops_r(const ScrArrOps *ops, size_t initial_cap);
 ScrArr *scr_arr_new_ops_small_r(const ScrArrOps *ops);
+/* Whether an inline block of `cap` slots of `elem` (plus the state bytes
+ * when `states`) fits the address space. A test build lowers
+ * SCR_ARR_INLINE_MAX_BYTES (scr_array.c) so a small array can stand in for
+ * a 32-bit size_t's overflow point. */
+bool scr_arr_inline_fits(ScrElemKind elem, size_t cap, bool states);
 /* scr_arr_new(elem, cap) for a known final length: the `cap` slots share
  * the array's own block (one allocation). With `states`, the array starts
- * with states (for holes or present undefined). Returns +1. */
+ * with states (for holes or present undefined). Returns +1; a cap whose
+ * block cannot fit the address space (scr_arr_inline_fits) traps, so a
+ * caller that turns a program-visible length into one checks first. */
 ScrArr *scr_arr_new_inline(ScrElemKind elem, size_t cap, bool states);
 /* The heap header of the immortal array `image` (a header in the
  * executable's image, such as a tagged template's strings), made once and

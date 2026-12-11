@@ -4318,12 +4318,39 @@ static size_t scr_str_cp_count(const ScrStr *s) {
  * the array of characters. Borrows s. */
 double scr_str_code_point_count(const ScrStr *s) { return (double)scr_str_cp_count(s); }
 
+/* The exact number of pieces the decode walk below yields, one per code
+ * point or stray byte. It is at most the byte length, and unlike the
+ * byte-reduction count it never undercounts a raw byte string. */
+static size_t scr_str_decode_pieces(const ScrStr *s) {
+  size_t pieces = 0;
+  for (size_t b = 0; b < s->len;) {
+    if ((unsigned char)s->data[b] < 0x80) {
+      b++;
+    } else {
+      size_t adv;
+      (void)scr_utf8_decode(s->data + b, &adv);
+      b += adv;
+    }
+    pieces++;
+  }
+  return pieces;
+}
+
 ScrArr *scr_str_code_points(ScrStr *s) {
-  /* A raw byte string can hold stray continuation or truncated lead bytes;
-   * the decode walk then yields more pieces than the byte-reduction count
-   * scr_str_cp_count gives. Allocate the byte length (the true upper bound)
-   * and set the exact length from the walk. */
-  ScrArr *out = scr_arr_new_inline(SCR_ELEM_STR, s->len, false);
+  size_t pieces = scr_str_decode_pieces(s);
+  /* Size the array from the exact piece count. A raw byte string can hold
+   * stray continuation or truncated lead bytes, so the byte-reduction count
+   * scr_str_cp_count gives undercounts it, but its byte length would make a
+   * 32-bit target multiply past size_t: on wasm32 cap * 8 wraps and the
+   * header-only block was then written past. Node throws RangeError for an
+   * array length it cannot represent; throw the same instead of a short
+   * block. */
+  if (!scr_arr_inline_fits(SCR_ELEM_STR, pieces, false)) {
+    static const char message[] = "Invalid array length";
+    scr_throw_error_msg(SCR_ERR_RANGE, message, sizeof message - 1);
+    return NULL;
+  }
+  ScrArr *out = scr_arr_new_inline(SCR_ELEM_STR, pieces, false);
   size_t k = 0;
   for (size_t b = 0; b < s->len;) {
     unsigned char c = (unsigned char)s->data[b];

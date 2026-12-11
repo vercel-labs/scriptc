@@ -33,6 +33,34 @@ static void check_num(const char *what, double got, double want) {
 
 static ScrStr *str(const char *bytes) { return scr_str_new(bytes, strlen(bytes)); }
 
+#ifdef SCR_TEST_INLINE_ARRAY_LIMIT
+/* With a small SCR_ARR_INLINE_MAX_BYTES (scr_array.c), a modest astral
+ * string reaches the block-size check that a 32-bit size_t hits only near
+ * 4 GiB. The piece count times the slot width no longer fits the budget, so
+ * code_points must throw Node's RangeError and return NULL instead of
+ * allocating a header-only block and writing past it. */
+static ScrStr *astral_repeat(size_t n) {
+  char *buf = malloc(4 * n);
+  if (buf == NULL) scr_trap("scriptc: out of memory\n");
+  for (size_t i = 0; i < n; i++) memcpy(buf + 4 * i, "\xF0\x9F\x98\x80", 4);
+  ScrStr *s = scr_str_new(buf, 4 * n);
+  free(buf);
+  return s;
+}
+
+static bool invalid_array_length(void) {
+  ScrExcCell *cell = scr_exc_current_cell();
+  bool ok = scr_exc_pending() && cell->kind == SCR_EXC_OBJ;
+  if (ok) {
+    ScrError *e = (ScrError *)cell->payload;
+    ok = e->name != NULL && strcmp(e->name->data, "RangeError") == 0 && e->message != NULL &&
+         strcmp(e->message->data, "Invalid array length") == 0;
+  }
+  if (scr_exc_pending()) scr_exc_clear();
+  return ok;
+}
+#endif
+
 int main(void) {
   /* "a" U+00E9 U+1F600 */
   ScrStr *mixed = str("a\xC3\xA9\xF0\x9F\x98\x80");
@@ -196,7 +224,9 @@ int main(void) {
   scr_bytes_release(lead_data);
 
   /* A quadratic code-point search would take minutes on this almost-match
-   * haystack; the KMP search is linear. */
+   * haystack; the KMP search is linear. wasm32-wasi has no clock(); the
+   * timing bound runs on the native lanes. */
+#ifndef __wasi__
   {
     size_t n = 2000000, m = 1000000;
     char *hay = malloc(n);
@@ -217,6 +247,7 @@ int main(void) {
     free(hay);
     free(nd);
   }
+#endif
 
   uint8_t raw[3] = {0x61, 0xFF, 0x62};
   ScrBytes *bytes = scr_bytes_from_data(raw, 3);
@@ -228,6 +259,28 @@ int main(void) {
   scr_bytes_release(back);
   scr_bytes_release(bytes);
 
+#ifdef SCR_TEST_INLINE_ARRAY_LIMIT
+  {
+    /* 50,000 astral characters need 400 KB of slots: inside the budget. */
+    ScrStr *small = astral_repeat(50000);
+    ScrArr *fits = scr_str_code_points(small);
+    bool ok = fits != NULL && fits->len == 50000 && !scr_exc_pending();
+    printf("code points under the inline budget: %s\n", ok ? "ok" : "FAILED");
+    if (!ok) failures++;
+    if (scr_exc_pending()) scr_exc_clear();
+    scr_arr_release(fits);
+    scr_str_release(small);
+
+    /* 200,000 pieces need 1.6 MB: past the budget and, on wasm32, the point
+       where cap * 8 wraps. */
+    ScrStr *large = astral_repeat(200000);
+    ScrArr *over = scr_str_code_points(large);
+    bool range = over == NULL && invalid_array_length();
+    printf("code points over the inline budget: %s\n", range ? "RangeError" : "FAILED");
+    if (!range) failures++;
+    scr_str_release(large);
+  }
+#endif
   ScrStr *releases[] = {mixed, e_acute, emoji, almost, repeated, str("z")};
   for (size_t i = 0; i < sizeof releases / sizeof releases[0]; i++)
     scr_str_release(releases[i]);

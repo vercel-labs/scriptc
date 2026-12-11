@@ -377,31 +377,109 @@ typedef struct ScrWasmEntry {
   uintptr_t frame; /* the entry's frame address: exhaustion resumes below it */
 } ScrWasmEntry;
 
+/* Code with explicit bounds checks: the lowest stack address translated
+ * code may use before it traps with stack exhaustion (translate.ts checks
+ * it in the entry of every function through which the stack can grow
+ * without bound): the runtime's own stack guard for the running stack
+ * (thread or async fiber), read at each outermost export call. Declared
+ * here because scr_wasm_fiber_enter mirrors it across a fiber switch; the
+ * translated code loads it as a thread-local. */
+_Thread_local uint64_t scr_wasm_stack_limit;
+
+/* One stack's WebAssembly execution state: the trap entry stack, whether
+ * translated code is on top, the trap code of the call being unwound, the
+ * externrefs an import returned, and the stack limit translated code
+ * checks. A thread's main stack uses scr_wasm_main_state. An async fiber
+ * carries a record of its own in a slot scr_async.c's SCR_WASM_FIBER_STATE
+ * build hands to scr_wasm_fiber_enter on every fiber switch; the record is
+ * created on the fiber's first entry into Wasm and freed with the fiber.
+ * A fiber parked inside an import therefore keeps its trap stack,
+ * keep-list and stack limit while another fiber or the main stack runs
+ * Wasm. */
+typedef struct ScrWasmFiberState {
+  ScrWasmEntry *top;
+  bool running; /* translated code (not an import) is on top */
+  int trap_code;
+  /* Externref values an import returned: translated code holds them
+   * without a reference, so they stay alive until the outermost export call
+   * returns. */
+  ScrDyn **kept;
+  size_t kept_count, kept_cap;
+  /* scr_wasm_stack_limit's value for this stack (see above). */
+  uint64_t stack_limit;
+  /* WebAssembly.Suspending (stack switching): whether translated code on
+   * this stack may suspend, and the JavaScript frames between it and the
+   * promising entry. */
+  bool suspendable;
+  uint32_t non_wasm_depth;
+} ScrWasmFiberState;
+
 /* Thread-local in every build: each thread runs its own instances, and
  * the fault handler reads them. */
-static _Thread_local ScrWasmEntry *scr_wasm_top;
-static _Thread_local bool scr_wasm_running; /* translated code (not an import) is on top */
-static _Thread_local int scr_wasm_trap_code;
+static _Thread_local ScrWasmFiberState scr_wasm_main_state;
+/* The record of the running stack. NULL while a fiber's record has not been
+ * created yet, with scr_wasm_state_slot naming its slot. */
+static _Thread_local ScrWasmFiberState *scr_wasm_state;
+/* The running fiber's slot for its record (NULL on the main stack). The
+ * record is created on first entry into Wasm, so a fiber that never runs
+ * Wasm costs nothing. */
+static _Thread_local void **scr_wasm_state_slot;
 
-/* Externref values an import returned: translated code holds them without
- * a reference, so they stay alive until the outermost export call
- * returns. */
-static _Thread_local ScrDyn **scr_wasm_kept;
-static _Thread_local size_t scr_wasm_kept_count, scr_wasm_kept_cap;
-
-static void scr_wasm_keep(ScrDyn *d) {
-  if (scr_wasm_kept_count == scr_wasm_kept_cap) {
-    size_t cap = scr_wasm_kept_cap ? scr_wasm_kept_cap * 2 : 16;
-    ScrDyn **grown = realloc(scr_wasm_kept, cap * sizeof *grown);
-    if (!grown) scr_trap("scriptc: out of memory\n");
-    scr_wasm_kept = grown;
-    scr_wasm_kept_cap = cap;
+/* The running stack's record, creating a fiber's on first use. */
+static ScrWasmFiberState *scr_wasm_live(void) {
+  ScrWasmFiberState *s = scr_wasm_state;
+  if (s != NULL) return s;
+  if (scr_wasm_state_slot == NULL) return &scr_wasm_main_state;
+  s = *scr_wasm_state_slot;
+  if (s == NULL) {
+    s = calloc(1, sizeof *s);
+    if (!s) scr_trap("scriptc: out of memory\n");
+    *scr_wasm_state_slot = s;
   }
-  scr_wasm_kept[scr_wasm_kept_count++] = scr_dyn_retain(d);
+  scr_wasm_state = s;
+  return s;
 }
 
-static void scr_wasm_release_kept(void) {
-  while (scr_wasm_kept_count) scr_dyn_release(scr_wasm_kept[--scr_wasm_kept_count]);
+#if SCR_WASM_SIGNALS
+/* The fault handler's reader. A fault inside translated code always has its
+ * stack's record created, so this never allocates (handlers may not). */
+static ScrWasmFiberState *scr_wasm_signal_live(void) {
+  return scr_wasm_state != NULL ? scr_wasm_state : &scr_wasm_main_state;
+}
+#endif
+
+/* Binds this thread's state to the stack that is now running (scr_async.c):
+ * `slot` is the fiber's field for its record, NULL for the main stack. */
+void scr_wasm_fiber_enter(void **slot) {
+  scr_wasm_state_slot = slot;
+  scr_wasm_state = slot != NULL ? *slot : &scr_wasm_main_state;
+  scr_wasm_stack_limit = scr_wasm_state != NULL ? scr_wasm_state->stack_limit : 0;
+}
+
+/* Releases a finished fiber's record and the references it kept
+ * (scr_async.c; the slot dies with the fiber). */
+void scr_wasm_fiber_state_free(void *state) {
+  ScrWasmFiberState *s = state;
+  if (s == NULL) return;
+  while (s->kept_count) scr_dyn_release(s->kept[--s->kept_count]);
+  free(s->kept);
+  free(s);
+}
+
+static void scr_wasm_keep(ScrDyn *d) {
+  ScrWasmFiberState *state = scr_wasm_live();
+  if (state->kept_count == state->kept_cap) {
+    size_t cap = state->kept_cap ? state->kept_cap * 2 : 16;
+    ScrDyn **grown = realloc(state->kept, cap * sizeof *grown);
+    if (!grown) scr_trap("scriptc: out of memory\n");
+    state->kept = grown;
+    state->kept_cap = cap;
+  }
+  state->kept[state->kept_count++] = scr_dyn_retain(d);
+}
+
+static void scr_wasm_release_kept(ScrWasmFiberState *state) {
+  while (state->kept_count) scr_dyn_release(state->kept[--state->kept_count]);
 }
 
 #ifdef SCR_WASM_ASAN
@@ -412,10 +490,11 @@ __attribute__((no_sanitize("address")))
 _Noreturn
 #endif
 void scr_wasm_trap(int32_t code) {
-  ScrWasmEntry *top = scr_wasm_top;
+  ScrWasmFiberState *state = scr_wasm_live();
+  ScrWasmEntry *top = state->top;
   if (!top) scr_trap("scriptc: WebAssembly trap outside an export call\n");
-  scr_wasm_running = false;
-  scr_wasm_trap_code = code;
+  state->running = false;
+  state->trap_code = code;
 #ifdef SCR_WASM_ASAN
   /* The real frame address: a local's address may be on the sanitizer's
    * fake stack. */
@@ -431,13 +510,6 @@ static void scr_wasm_thread_init(void);
 static void scr_wasm_guard_fiber(uintptr_t frame);
 #endif
 
-/* Code with explicit bounds checks: the lowest stack address translated
- * code may use before it traps with stack exhaustion (translate.ts checks
- * it in the entry of every function through which the stack can grow
- * without bound): the runtime's own stack guard for the running stack
- * (thread or async fiber), read at each outermost export call. */
-_Thread_local uint64_t scr_wasm_stack_limit;
-
 /* Windows knows the running stack's extent too (GetCurrentThreadStackLimits,
  * in scr_context.c), so the check is armed there as well: without it a
  * module that recurses past the stack faults on the guard page instead of
@@ -451,13 +523,15 @@ _Thread_local uint64_t scr_wasm_stack_limit;
 
 static void scr_wasm_set_stack_limit(void) {
 #if !defined(__wasi__)
+  ScrWasmFiberState *state = scr_wasm_live();
   if (!scr_stack_guard) scr_stack_guard_init();
 #if defined(_WIN32)
   if (scr_stack_guard != 0)
-    scr_wasm_stack_limit = (uint64_t)scr_stack_guard + SCR_WASM_STACK_MARGIN;
+    state->stack_limit = (uint64_t)scr_stack_guard + SCR_WASM_STACK_MARGIN;
 #else
-  scr_wasm_stack_limit = scr_stack_guard;
+  state->stack_limit = scr_stack_guard;
 #endif
+  scr_wasm_stack_limit = state->stack_limit;
 #endif
 }
 
@@ -468,8 +542,9 @@ static __attribute__((noinline)) int scr_wasm_enter_ref(ScrWasmThunk fn, ScrWasm
 #if SCR_WASM_SIGNALS
   scr_wasm_thread_init();
 #endif
+  ScrWasmFiberState *state = scr_wasm_live();
   ScrWasmEntry entry;
-  entry.prev = scr_wasm_top;
+  entry.prev = state->top;
   entry.frame = (uintptr_t)__builtin_frame_address(0);
   if (!entry.prev) {
     scr_wasm_set_stack_limit();
@@ -477,18 +552,18 @@ static __attribute__((noinline)) int scr_wasm_enter_ref(ScrWasmThunk fn, ScrWasm
     scr_wasm_guard_fiber(entry.frame);
 #endif
   }
-  bool was_running = scr_wasm_running;
-  scr_wasm_top = &entry;
+  bool was_running = state->running;
+  state->top = &entry;
   int code = 0;
   if (SCR_WASM_SETJMP(entry.jmp) == 0) {
-    scr_wasm_running = true;
+    state->running = true;
     if (call) call(ref_code, inst, args, results);
     else fn(inst, args, results);
   } else {
-    code = scr_wasm_trap_code;
+    code = state->trap_code;
   }
-  scr_wasm_running = was_running;
-  scr_wasm_top = entry.prev;
+  state->running = was_running;
+  state->top = entry.prev;
   return code;
 }
 
@@ -502,7 +577,8 @@ static int scr_wasm_enter(ScrWasmThunk fn, void *inst, const uint64_t *args, uin
  * guest could still hold them) are released. The results' externrefs are
  * borrowed from that list until then. */
 static void scr_wasm_leave(void) {
-  if (!scr_wasm_top && scr_wasm_kept_count) scr_wasm_release_kept();
+  ScrWasmFiberState *state = scr_wasm_live();
+  if (!state->top && state->kept_count) scr_wasm_release_kept(state);
 }
 
 static void scr_wasm_init_thunk(void *inst, const uint64_t *args, uint64_t *results) {
@@ -636,7 +712,8 @@ static void scr_wasm_chain(int sig, siginfo_t *info, void *context) {
 }
 
 static void scr_wasm_fault(int sig, siginfo_t *info, void *context) {
-  if (scr_wasm_running && scr_wasm_top) {
+  ScrWasmFiberState *state = scr_wasm_signal_live();
+  if (state->running && state->top) {
     uintptr_t addr = (uintptr_t)info->si_addr;
     for (size_t i = 0; i < scr_wasm_range_count; i++) {
       if (addr >= scr_wasm_ranges[i].start && addr < scr_wasm_ranges[i].end) {
@@ -647,7 +724,7 @@ static void scr_wasm_fault(int sig, siginfo_t *info, void *context) {
     if (sp && addr + 65536 >= sp && addr <= sp + 65536) {
       /* Stack exhaustion: resume below the export entry's frame, over the
        * abandoned translated frames. */
-      uintptr_t below = scr_wasm_top->frame - 4096;
+      uintptr_t below = state->top->frame - 4096;
       if (scr_wasm_redirect(context, SCR_WASM_TRAP_EXHAUSTION, below)) return;
     }
   }
@@ -1056,7 +1133,7 @@ static void *scr_wasm_ref_retain(char elem, void *v) {
  * before the store), so it stays alive until the outermost call returns. */
 static void scr_wasm_drop_ref(ScrDyn *old) {
   if (!old) return;
-  if (scr_wasm_top) scr_wasm_keep(old);
+  if (scr_wasm_live()->top) scr_wasm_keep(old);
   scr_dyn_release(old);
 }
 
@@ -1484,6 +1561,7 @@ void *scr_wasm_import_funcref(void *hostp, int32_t index) {
 
 void scr_wasm_import_call(void *hostp, int32_t index, const uint64_t *args, uint64_t *results) {
   ScrWasmInst *host = hostp;
+  ScrWasmFiberState *state = scr_wasm_live();
   const char *sig = host->desc->func_sigs[index];
   size_t np = scr_wasm_params(sig);
   ScrDyn *stack_argv[16];
@@ -1498,7 +1576,7 @@ void scr_wasm_import_call(void *hostp, int32_t index, const uint64_t *args, uint
       break;
     }
   }
-  scr_wasm_running = false;
+  state->running = false;
   ScrDyn *res = NULL;
   if (ok) {
     scr_dyn_this_push_dyn(scr_dyn_undefined());
@@ -1526,7 +1604,7 @@ void scr_wasm_import_call(void *hostp, int32_t index, const uint64_t *args, uint
     ok = false;
   }
   if (!ok) scr_wasm_trap(SCR_WASM_TRAP_HOST);
-  scr_wasm_running = true;
+  state->running = true;
 }
 
 /* ── handle members ──────────────────────────────────────────────────── */

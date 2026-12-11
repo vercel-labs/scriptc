@@ -436,6 +436,21 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     lowererFields: [],
   },
   {
+    name: "instance-defined-accessors",
+    file: `${SRC}/frontend/lowering/class-method-mutations.ts`,
+    symbol: "collectClassMethodMutations",
+    source: "types",
+    scope: "program",
+    setBy:
+      "an Object.defineProperty, Object.defineProperties or Reflect.defineProperty call with a literal or literal-typed key naming an accessor of the receiver's class, or one whose receiver type or key bounds nothing (`any`, `unknown`, a type parameter, a plain `string`), which marks the name for every class",
+    gates:
+      "reads and writes of that accessor name on class instances consult the instance's own property first (a dyn.hasOwn read, and the property bag's own descriptor before the setter) instead of calling the class getter or setter directly, as Node's [[Get]] and [[Set]] do",
+    narrower:
+      "the receiver's class and the definition site's value flow; a definition through an untyped receiver or an unnameable key guards every class that declares an accessor",
+    tracked: null,
+    lowererFields: [],
+  },
+  {
     name: "member-assigned",
     file: `${SRC}/frontend/lowering/lower-classes.ts`,
     symbol: "memberAssigned",

@@ -65,7 +65,8 @@ import {
   npmPackageNameOf,
   packageNameOfSpecifier,
 } from "./workspace-registry.js";
-import { lowerToIr, type LowerOptions, type LowerResult } from "./lowering/lowerer.js";
+import type { LowerOptions, LowerResult } from "./lowering/lowerer.js";
+import { lowerSharded } from "./lowering/sharded-build.js";
 import type { FrontendServices } from "./services.js";
 import type { Ladder, LadderRung } from "./npm-static-ladder.js";
 import {
@@ -970,25 +971,37 @@ function loadFrontend(
       // published implementation to compile.
       if (resolveWorkspaceSourceModule(entryPath, name) !== null) continue;
       if (isShimmedImport(entryPath, name)) continue;
-      const js =
-        resolveBareModule(entryPath, name, "js-only") ??
-        resolveBareModule(entryPath, name, "js-only", "require");
+      // Probe the specifiers the mapped sources actually import, never the
+      // package root first: a declaration-less package may export only
+      // subpaths (`"exports": { "./sub": … }` with no "."), which Node
+      // resolves fine, and a package's root entry need not exist for the
+      // subpath the program imports. Each specifier answers with its own
+      // shipped-JavaScript entry; one that resolves nowhere stays
+      // unresolved instead of falling back to the package root.
+      const resolved = provenancePublishedSpecifiers(name).flatMap((spec) => {
+        const answer =
+          resolveBareModule(entryPath, spec, "js-only") ??
+          resolveBareModule(entryPath, spec, "js-only", "require");
+        return answer === null ? [] : [{ spec, file: answer.typesFile }];
+      });
       // A type-only import loads nothing in Node: the package joins the
       // program only when the app has an implementation of it (a value can
       // be typed by its declarations), and its absence is not an error.
-      if (js === null && !value) continue;
+      if (resolved.length === 0 && !value) continue;
       const reason =
-        js === null
+        resolved.length === 0
           ? "no runtime JS entry resolves in the app's realm"
           : // Its declarations type the importer (the app's dependency
             // mapping); the JavaScript is the compile target, so a package
             // without its own .d.ts is still selected and each value that
-            // stays untyped reports where it is used.
-            npmStaticIneligibleReason(name, js.typesFile, js.typesFile, true);
+            // stays untyped reports where it is used. One ineligible entry
+            // speaks for the package, as the root entry used to.
+            (resolved
+              .map(({ file }) => npmStaticIneligibleReason(name, file, file, true))
+              .find((entry) => entry !== null) ?? null);
       if (reason === null) {
         requested.push(name);
-        for (const spec of provenancePublishedSpecifiers(name))
-          setPublishedImplementation(spec, js!.typesFile);
+        for (const { spec, file } of resolved) setPublishedImplementation(spec, file);
         // The scout's refusal is superseded: the package is program code now.
         for (let i = statuses.length - 1; i >= 0; i--) {
           if (statuses[i]!.package === name && statuses[i]!.status === "refused")
@@ -1500,26 +1513,33 @@ function loadFrontend(
         }
         return kept;
       };
+      const lowerOptionsFor = (l: typeof finalLoad): LowerOptions => ({
+        ...opts,
+        define: options.define,
+        frontendServices: l.services,
+        startupCrash: l.startupCrash ?? null,
+        admittedOpinions: l.admittedOpinions,
+        inlineRequireCycleCalls: l.inlineRequireCycleCalls,
+        moduleEdges: l.moduleEdges,
+        unitOriginalTexts: l.elidedSources,
+        dynamicImportRejections: l.dynamicImportRejections,
+        projectCheckJs: l.typeWorld?.projectCheckJs ?? false,
+        dependencyJs: l.dependencyJs,
+        parameterPropertiesFirst: l.parameterPropertiesFirst,
+        legacyDecoratorFiles: l.typeWorld?.legacyDecoratorFiles,
+        decoratorMetadataFiles: l.typeWorld?.decoratorMetadataFiles,
+        externalTypes: l.externalTypes,
+        externalTypeSpecifiersByFile: l.externalTypeSpecifiersByFile,
+      });
       const lowerLoad = (l: typeof finalLoad): LowerResult => {
-        if (l.shapeOverlayState !== undefined) restoreShapeOverlayState(l.shapeOverlayState);
-        return lowerToIr(l.program, l.entry, lowerOrder(l), {
-          ...opts,
-          define: options.define,
-          frontendServices: l.services,
-          startupCrash: l.startupCrash ?? null,
-          admittedOpinions: l.admittedOpinions,
-          inlineRequireCycleCalls: l.inlineRequireCycleCalls,
-          moduleEdges: l.moduleEdges,
-          unitOriginalTexts: l.elidedSources,
-          dynamicImportRejections: l.dynamicImportRejections,
-          projectCheckJs: l.typeWorld?.projectCheckJs ?? false,
-          dependencyJs: l.dependencyJs,
-          parameterPropertiesFirst: l.parameterPropertiesFirst,
-          legacyDecoratorFiles: l.typeWorld?.legacyDecoratorFiles,
-          decoratorMetadataFiles: l.typeWorld?.decoratorMetadataFiles,
-          externalTypes: l.externalTypes,
-          externalTypeSpecifiersByFile: l.externalTypeSpecifiersByFile,
-        });
+        const overlay = l.shapeOverlayState;
+        if (overlay !== undefined) restoreShapeOverlayState(overlay);
+        // A sharded build runs several lowerings of the same program
+        // (sharded-build.ts); each starts from the overlay state the load
+        // handed this build.
+        const beforeBuild =
+          overlay === undefined ? undefined : () => restoreShapeOverlayState(overlay);
+        return lowerSharded(l.program, l.entry, lowerOrder(l), lowerOptionsFor(l), beforeBuild);
       };
       const lowerOnce = (): LowerResult => lowerLoad(finalLoad);
       let lowered = lowerOnce();

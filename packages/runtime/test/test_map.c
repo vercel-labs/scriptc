@@ -24,6 +24,13 @@ long scr_arr_live_count(void);
 long scr_union_live_count(void);
 #endif
 
+#ifdef SCR_MAP_WORK_AUDIT
+/* Provided by scr_map.c: rebuild work of the direct index, and the entry a
+ * bucket slot holds. */
+extern unsigned long scr_map_audit_dense_rebuilds, scr_map_audit_dense_rescans;
+size_t scr_map_audit_bucket(const ScrMap *m, size_t slot);
+#endif
+
 static long total = 0, failed = 0;
 
 static void check(bool ok, const char *what) {
@@ -1003,6 +1010,426 @@ static void test_compact_values(void) {
   for (size_t i = 0; i < N; i++) scr_str_release(keys[i]);
 }
 
+/* The direct index has a movable base: a window of integer keys that walks
+ * forward rebases instead of falling back to the bucket table, a window
+ * below zero indexes from a negative base, and the table stays proportional
+ * to the window rather than to the keys' absolute value. */
+static void test_dense_window(void) {
+  ScrMap *m = scr_map_new(SCR_MAP_KEY_F64, SCR_MAP_VAL_F64, NULL);
+  int dense_checks = 0;
+  for (int i = 0; i < 20000; i++) {
+    double k = (double)(i + 1000000);
+    scr_map_set_f64_f64(m, k, (double)i);
+    if (i >= 100) scr_map_delete_f64(m, (double)(i - 100 + 1000000));
+    double out = -1;
+    check(scr_map_get_f64_f64(m, k, &out) && out == (double)i, "newest window key readable");
+    if (i >= 100)
+      check(!scr_map_get_f64_f64(m, (double)(i - 100 + 1000000), &out), "evicted window key absent");
+    if (i > 0 && i % 997 == 0) {
+      check(m->ndense > 0 && m->nbuckets == 0, "moving window stays directly indexed");
+      /* Generated code reads the base as one i64 at dense - 8 (emit-module.ts). */
+      check(((uintptr_t)m->dense & (sizeof(int64_t) - 1)) == 0,
+            "the direct index keeps its base 8-byte aligned");
+      dense_checks++;
+    }
+  }
+  check(dense_checks > 0 && m->ndense > 0 && m->ndense <= 8 * 100 + 64,
+        "window index stays window-sized");
+  double prev = -1;
+  size_t count = (size_t)scr_map_iter_count(m);
+  for (size_t e = 0; e < count; e++) {
+    if (!scr_map_iter_live(m, (double)e)) continue;
+    double k = scr_map_iter_key_f64(m, (double)e);
+    check(k > prev, "rebased window keeps insertion order");
+    prev = k;
+  }
+  check(scr_map_size(m) == 100, "window size after churn");
+  scr_map_release(m);
+
+  m = scr_map_new(SCR_MAP_KEY_F64, SCR_MAP_VAL_F64, NULL);
+  for (int i = -50; i < 50; i++) scr_map_set_f64_f64(m, (double)i, (double)(i * i));
+  double out = -1;
+  check(m->ndense > 0 && m->nbuckets == 0, "a window below zero uses a negative base");
+  check(scr_map_get_f64_f64(m, -50, &out) && out == 2500, "negative minimum readable");
+  check(scr_map_get_f64_f64(m, 49, &out) && out == 2401, "positive maximum readable");
+  check(!scr_map_has_f64(m, 50) && !scr_map_has_f64(m, -51), "keys outside the window absent");
+  prev = -51;
+  count = (size_t)scr_map_iter_count(m);
+  for (size_t e = 0; e < count; e++) {
+    if (!scr_map_iter_live(m, (double)e)) continue;
+    double k = scr_map_iter_key_f64(m, (double)e);
+    check(k > prev, "negative-base window keeps insertion order");
+    prev = k;
+  }
+  scr_map_release(m);
+
+  m = scr_map_new(SCR_MAP_KEY_F64, SCR_MAP_VAL_F64, NULL);
+  for (int i = 0; i < 11; i++) scr_map_set_f64_f64(m, (double)i, (double)i);
+  scr_map_set_f64_f64(m, -0.0, 42);
+  check(scr_map_get_f64_f64(m, -0.0, &out) && out == 42, "direct index stores -0 as the +0 key");
+  check(scr_map_get_f64_f64(m, 0.0, &out) && out == 42, "+0 reads the -0 insertion");
+  check(scr_map_size(m) == 11, "-0 overwrites the +0 key");
+  scr_map_set_f64_f64(m, NAN, 7);
+  check(scr_map_has_f64(m, NAN) && scr_map_get_f64_f64(m, NAN, &out) && out == 7,
+        "NaN key survives the move off the direct index");
+  check(scr_map_size(m) == 12, "NaN adds one key");
+  scr_map_release(m);
+  /* A tiny fractional key must not alias a large-window base: subtracting
+   * 2^52 rounds 1e-300 onto an integer offset unless the key itself is
+   * tested for integrality. */
+  m = scr_map_new(SCR_MAP_KEY_F64, SCR_MAP_VAL_F64, NULL);
+  scr_map_set_f64_f64(m, 4503599627370496.0, 1);
+  scr_map_set_f64_f64(m, 4503599627370497.0, 2);
+  check(m->ndense > 0 && m->nbuckets == 0, "large window uses the direct index");
+  scr_map_set_f64_f64(m, 1e-300, 3);
+  check(scr_map_get_f64_f64(m, 4503599627370496.0, &out) && out == 1, "base key survives a tiny fractional key");
+  check(scr_map_get_f64_f64(m, 4503599627370497.0, &out) && out == 2, "window key survives a tiny fractional key");
+  check(scr_map_get_f64_f64(m, 1e-300, &out) && out == 3, "tiny fractional key keeps its own value");
+  scr_map_release(m);
+
+}
+
+/* Cloning a directly indexed map carries the source's base and cushion:
+ * without them the copy indexes from zero or uninitialized bytes and can
+ * write outside its table. Covers small keys (0 and 1), a large window and
+ * a source with tombstones, for both whole and key-only clones. */
+static void test_dense_clone(void) {
+  ScrMap *m = scr_map_new(SCR_MAP_KEY_F64, SCR_MAP_VAL_F64, NULL);
+  for (int i = 0; i < 3; i++)
+    scr_map_set_f64_f64(m, 4503599627370496.0 + (double)i, (double)(i + 1));
+  double out = 0;
+  check(m->ndense > 0, "large-key map uses the direct index");
+  ScrMap *c = scr_map_clone(m, false, NULL);
+  check(c->ndense > 0 && c->nbuckets == 0, "clone keeps the direct index");
+  check(c->ndense < 4096, "clone sizes the index from the copied keys, not their absolute value");
+  check(scr_map_size(c) == 3, "clone size");
+  check(scr_map_get_f64_f64(c, 4503599627370496.0, &out) && out == 1, "clone first key");
+  check(scr_map_get_f64_f64(c, 4503599627370498.0, &out) && out == 3, "clone last key");
+  scr_map_set_f64_f64(c, 4503599627370496.0, 9);
+  check(scr_map_get_f64_f64(c, 4503599627370496.0, &out) && out == 9, "clone stores its own value");
+  check(scr_map_get_f64_f64(m, 4503599627370496.0, &out) && out == 1, "source is unchanged");
+  ScrMap *keys = scr_map_clone(m, true, NULL);
+  check(keys->ndense > 0 && keys->ndense < 4096, "key-only clone keeps a window-sized index");
+  check(scr_map_size(keys) == 3 && scr_map_has_f64(keys, 4503599627370497.0), "key-only clone contents");
+  scr_map_release(c);
+
+  /* Small keys 0 and 1 (the review case) and a source with a tombstone. */
+  scr_map_set_f64_f64(m, 0.0, 10);
+  scr_map_set_f64_f64(m, 1.0, 11);
+  scr_map_delete_f64(m, 4503599627370497.0);
+  ScrMap *d = scr_map_clone(m, false, NULL);
+  check(scr_map_size(d) == 4 && scr_map_get_f64_f64(d, 0.0, &out) && out == 10,
+        "clone of a mixed-key dense map");
+  check(scr_map_get_f64_f64(d, 1.0, &out) && out == 11, "small key readable in clone");
+  check(!scr_map_has_f64(d, 4503599627370497.0), "deleted key stays absent in clone");
+  check(d->ndense < 4096, "clone keeps a bounded index after deletes");
+  scr_map_release(d);
+  scr_map_release(keys);
+  scr_map_release(m);
+}
+
+/* A dense base must stay exactly representable as a double: keys near
+ * -2^53 would otherwise push lo - cushion past -2^53, where the int64
+ * rebuild and the double lookup disagree about a key's slot and clear() can
+ * release a value whose index entry is still reachable. Exercises clear,
+ * delete, iteration and reuse with string values under the RC audit. */
+static void test_dense_exact_base(void) {
+  const double k0 = -9007199254740992.0; /* -2^53 */
+  ScrMap *m = scr_map_new(SCR_MAP_KEY_F64, SCR_MAP_VAL_REF,
+                          ops_of(NULL, NULL, NULL, scr_str_retain_v, scr_str_release_v, NULL, NULL));
+  ScrStr *v0 = S("v0"), *v1 = S("v1"), *v2 = S("v2");
+  scr_map_set_f64_ref(m, k0, scr_str_retain(v0));
+  scr_map_set_f64_ref(m, k0 + 1, scr_str_retain(v1));
+  scr_map_set_f64_ref(m, k0 + 2, scr_str_retain(v2));
+  scr_map_delete_f64(m, k0 + 1);
+  ScrStr *got = scr_map_get_f64_ref(m, k0);
+  check(got == v0, "large negative keys stay readable");
+  scr_str_release(got);
+  got = scr_map_get_f64_ref(m, k0 + 2);
+  check(got == v2, "large negative window end readable");
+  scr_str_release(got);
+  check(!scr_map_has_f64(m, k0 + 1), "deleted large negative key absent");
+  size_t seen = 0;
+  for (double i = scr_map_iter_start(m); i < scr_map_iter_count(m); i = scr_map_iter_skip(m, i + 1)) {
+    if (scr_map_iter_live(m, i)) seen++;
+  }
+  check(seen == 2, "large negative window iteration");
+  scr_map_clear(m);
+  check(scr_map_size(m) == 0, "clear empties the large negative window");
+  check(!scr_map_has_f64(m, k0) && !scr_map_has_f64(m, k0 + 2),
+        "no stale slot survives clear at -2^53");
+  scr_map_set_f64_ref(m, k0, scr_str_retain(v0));
+  got = scr_map_get_f64_ref(m, k0);
+  check(got == v0, "reuse after clear at -2^53");
+  scr_str_release(got);
+  scr_map_release(m);
+
+  /* An odd cushion below -2^53 makes the stored base non-representable as
+   * a double: the integer rebuild and double lookup would pick different
+   * slots, and clear() would release a value whose index entry is still
+   * reachable. 131 keys give cushion 65. */
+  ScrStr *shared = S("shared");
+  ScrMap *w = scr_map_new(SCR_MAP_KEY_F64, SCR_MAP_VAL_REF,
+                          ops_of(NULL, NULL, NULL, scr_str_retain_v, scr_str_release_v, NULL, NULL));
+  for (int i = 0; i < 131; i++)
+    scr_map_set_f64_ref(w, k0 + (double)i, scr_str_retain(shared));
+  check(scr_map_size(w) == 131, "odd-cushion window size");
+  got = scr_map_get_f64_ref(w, k0);
+  check(got == shared, "odd-cushion window first key");
+  scr_str_release(got);
+  got = scr_map_get_f64_ref(w, k0 + 130);
+  check(got == shared, "odd-cushion window last key");
+  scr_str_release(got);
+  scr_map_clear(w);
+  bool none = scr_map_size(w) == 0;
+  for (int i = 0; i < 131; i++) none &= !scr_map_has_f64(w, k0 + (double)i);
+  check(none, "no stale slot survives clear past -2^53");
+  scr_map_release(w);
+  scr_str_release(shared);
+  scr_str_release(v0);
+  scr_str_release(v1);
+  scr_str_release(v2);
+}
+
+/* A spread wider than the table must be rejected before narrowing: on a
+ * 32-bit target a cast to size_t would truncate 2^53 to a small value and
+ * admit a table that cannot hold the keys. The map must stay correct (it
+ * keeps hashing) for widely separated 64-bit keys. */
+static void test_dense_wide_spread(void) {
+  const double far = 4503599627370496.0; /* 2^52 */
+  ScrMap *m = scr_map_new(SCR_MAP_KEY_F64, SCR_MAP_VAL_F64, NULL);
+  for (double k = -far; k <= far; k += far) scr_map_set_f64_f64(m, k, k / far);
+  check(scr_map_size(m) == 3, "wide spread size");
+  double out = 0;
+  check(scr_map_get_f64_f64(m, -far, &out) && out == -1, "wide spread negative key");
+  check(scr_map_get_f64_f64(m, 0, &out) && out == 0, "wide spread zero key");
+  check(scr_map_get_f64_f64(m, far, &out) && out == 1, "wide spread positive key");
+  check(scr_map_delete_f64(m, 0), "wide spread delete");
+  check(!scr_map_has_f64(m, 0), "wide spread deleted key absent");
+  size_t seen = 0;
+  for (double i = scr_map_iter_start(m); i < scr_map_iter_count(m); i = scr_map_iter_skip(m, i + 1)) {
+    if (scr_map_iter_live(m, i)) seen++;
+  }
+  check(seen == 2, "wide spread iteration");
+  scr_map_clear(m);
+  check(scr_map_size(m) == 0 && !scr_map_has_f64(m, far), "wide spread clear");
+  scr_map_release(m);
+}
+
+/* Read the direct index's base from the eight bytes before its table, the
+ * way the runtime keeps it. Used to count window rebuilds. */
+static int64_t dense_base_of(const ScrMap *m) {
+  int64_t base;
+  memcpy(&base, (const char *)m->dense - sizeof base, sizeof base);
+  return base;
+}
+
+/* A downward build whose key stride sits just past the cushion used to
+ * rebase on almost every other insert: the layout kept a fixed cushion (the
+ * old code shrank the cushion to `limit - spread`, here about 8 slots), so
+ * N inserts cost O(N^2) rescans. The cushion now grows geometrically across
+ * rebuilds, and a window that cannot keep it moves to hashing. Count base
+ * moves to prove the rebuilds stay bounded, and verify values, size,
+ * insertion order, delete, reinsert and clear for strides around the old
+ * cushion boundary. */
+static void test_dense_descending_rebases(void) {
+  const double top = 900000000.0;
+  const int strides[] = {1, 7, 8, 9, 16};
+  const int n = 5000;
+  for (size_t si = 0; si < sizeof strides / sizeof strides[0]; si++) {
+    int stride = strides[si];
+    ScrMap *m = scr_map_new(SCR_MAP_KEY_F64, SCR_MAP_VAL_F64, NULL);
+    size_t rebases = 0;
+    bool was_dense = m->ndense != 0;
+    int64_t was_base = was_dense ? dense_base_of(m) : 0;
+    for (int i = 0; i < n; i++) {
+      scr_map_set_f64_f64(m, top - (double)(i * stride), (double)i);
+      bool dense = m->ndense != 0;
+      int64_t base = dense ? dense_base_of(m) : 0;
+      if (was_dense && dense && base != was_base) rebases++;
+      was_dense = dense;
+      was_base = base;
+    }
+    check(rebases <= 128, "descending window rebuild count stays bounded");
+    check(scr_map_size(m) == (size_t)n, "descending window size");
+    double out = 0;
+    bool all = true;
+    for (int i = 0; i < n; i++)
+      all &= scr_map_get_f64_f64(m, top - (double)(i * stride), &out) && out == (double)i;
+    check(all, "descending window values readable");
+    /* Insertion order: the first key is the largest, then strictly down. */
+    size_t seen = 0;
+    double prev = INFINITY;
+    bool ordered = true;
+    for (double e = scr_map_iter_start(m); e < scr_map_iter_count(m); e = scr_map_iter_skip(m, e + 1)) {
+      if (!scr_map_iter_live(m, e)) continue;
+      double k = scr_map_iter_key_f64(m, e);
+      if (k >= prev) ordered = false;
+      prev = k;
+      seen++;
+    }
+    check(seen == (size_t)n && ordered, "descending window keeps insertion order");
+    /* Delete every third key and reinsert half of them with new values. */
+    int deleted = 0;
+    for (int i = 0; i < n; i += 3)
+      deleted += scr_map_delete_f64(m, top - (double)(i * stride)) ? 1 : 0;
+    check(deleted > 1600 && scr_map_size(m) == (size_t)(n - deleted), "descending window delete");
+    check(!scr_map_has_f64(m, top - (double)(3 * stride)), "deleted descending key absent");
+    int reinserted = 0;
+    for (int i = 0; i < n; i += 6) {
+      scr_map_set_f64_f64(m, top - (double)(i * stride), 1000000.0 + i);
+      reinserted++;
+    }
+    check(scr_map_get_f64_f64(m, top, &out) && out == 1000000.0, "descending window reinsert");
+    check(scr_map_size(m) == (size_t)(n - deleted + reinserted), "reinsert appends deleted keys");
+    scr_map_clear(m);
+    bool none = scr_map_size(m) == 0;
+    for (int i = 0; i < n; i++) none &= !scr_map_has_f64(m, top - (double)(i * stride));
+    check(none, "no stale descending key after clear");
+    scr_map_set_f64_f64(m, top, 7);
+    scr_map_set_f64_f64(m, top - stride, 8);
+    check(scr_map_size(m) == 2 && scr_map_get_f64_f64(m, top - stride, &out) && out == 8,
+          "descending window reuse after clear");
+    scr_map_release(m);
+  }
+}
+
+/* ── amortized rebasing ───────────────────────────────────────────────
+ * Deleting the outlier leaves the direct index in place, so a key that is
+ * inserted and deleted again around a stable key set lands outside the
+ * window on every insertion. Rebuilding the table for it rescans every
+ * entry, which costs O(keys) per round unless the rebuild is charged to the
+ * mutations since the last one. The budget bounds that, so the churn below
+ * must stay linear in its mutation count: scr_map.c's audit counters measure
+ * the entries every rebuild rescans, which is exactly the work an unbudgeted
+ * rebase would repeat on each insertion. */
+
+/* Alternate one outlier above and one below the stable key set `keys`. Both
+ * are far enough out that a table covering them would hold eight slots per
+ * live key, and the same two keys come back every round, so no window grows
+ * towards them. Four mutations per round. */
+static void outliers_round(ScrMap *m, size_t keys, size_t rounds) {
+  double d = 3.5 * (double)keys;
+  for (size_t r = 0; r < rounds; r++) {
+    scr_map_set_f64_f64(m, d, 1);
+    scr_map_delete_f64(m, d);
+    scr_map_set_f64_f64(m, -d, 1);
+    scr_map_delete_f64(m, -d);
+  }
+}
+
+static void test_dense_outlier_alternation(void) {
+  const size_t keys = 16384, rounds = 20000;
+  const unsigned long mutations = 4 * (unsigned long)rounds;
+  double outlier = 3.5 * (double)keys;
+  ScrMap *large = scr_map_new(SCR_MAP_KEY_F64, SCR_MAP_VAL_F64, NULL);
+  for (size_t i = 0; i < keys; i++) scr_map_set_f64_f64(large, (double)i, (double)i);
+  check(large->ndense > 0, "outlier alternation starts directly indexed");
+
+  unsigned long rebuilds_before = scr_map_audit_dense_rebuilds;
+  unsigned long rescans_before = scr_map_audit_dense_rescans;
+  outliers_round(large, keys, rounds);
+  unsigned long rebuilds = scr_map_audit_dense_rebuilds - rebuilds_before;
+  unsigned long rescans = scr_map_audit_dense_rescans - rescans_before;
+  if (rescans > 8 * mutations)
+    fprintf(stderr, "alternating outliers: %lu rebuilds rescanned %lu entries over %lu mutations\n",
+            rebuilds, rescans, mutations);
+  /* A rebuild rescans the entries array once, so this bound is the work an
+   * unbudgeted rebase would repeat per insertion, decided without a clock. */
+  check(rescans <= 8 * mutations,
+        "outlier alternation rescans entries at an amortized constant per mutation");
+  check(rebuilds <= 64, "outlier alternation rebuilds the direct index a bounded number of times");
+
+  /* One rebuild may cover the outliers, so the index stays window-sized; the
+   * entries must not collect a tombstone per round beyond the compaction
+   * threshold that keeps them proportional to the live set. */
+  check(large->ndense == 0 || large->ndense <= 8 * keys + 64,
+        "outlier churn leaves the direct index window-sized");
+  check(large->nentries <= 4 * keys + 64, "outlier churn leaves the entries bounded");
+  check(scr_map_size(large) == (double)keys, "outlier churn keeps the live size");
+  check(!scr_map_has_f64(large, outlier) && !scr_map_has_f64(large, -outlier),
+        "deleted outliers stay absent");
+  double out = -1;
+  bool all = true;
+  for (size_t i = 0; i < keys; i++)
+    all &= scr_map_get_f64_f64(large, (double)i, &out) && out == (double)i;
+  check(all, "stable keys keep their values through the churn");
+  /* Every outlier was deleted again, so iteration is the stable keys in
+   * insertion order. */
+  size_t seen = 0;
+  bool ordered = true;
+  double prev = -1;
+  for (double e = scr_map_iter_start(large); e < scr_map_iter_count(large);
+       e = scr_map_iter_skip(large, e + 1)) {
+    if (!scr_map_iter_live(large, e)) continue;
+    double k = scr_map_iter_key_f64(large, e);
+    if (!(k > prev)) ordered = false;
+    prev = k;
+    seen++;
+  }
+  check(seen == keys && ordered, "outlier churn keeps insertion order");
+
+  /* Compact keys bring the direct index back once the bucket table grows. */
+  for (size_t i = 0; i < 4 * keys; i++) scr_map_set_f64_f64(large, (double)(keys + i), (double)i);
+  check(large->ndense > 0 && large->nbuckets == 0, "compact keys return to the direct index");
+  check(scr_map_get_f64_f64(large, (double)(5 * keys - 1), &out) && out == (double)(4 * keys - 1),
+        "keys added after the churn read back");
+  scr_map_release(large);
+}
+
+/* ── tombstone bucket reuse ───────────────────────────────────────────
+ * A delete leaves its bucket in place so probe chains stay intact. Inserting
+ * the key again puts the new entry in that bucket and appends a new iteration
+ * entry, instead of leaving one dead bucket behind per delete/insert cycle. */
+
+/* The live entry holding `key`, or SIZE_MAX. */
+static size_t entry_of_f64(const ScrMap *m, double key) {
+  for (size_t e = 0; e < m->nentries; e++) {
+    if (scr_map_iter_live(m, (double)e) && scr_map_iter_key_f64(m, (double)e) == key) return e;
+  }
+  return SIZE_MAX;
+}
+
+/* The bucket slot holding entry `e`, or SIZE_MAX. */
+static size_t bucket_of_entry(const ScrMap *m, size_t e) {
+  for (size_t slot = 0; slot < m->nbuckets; slot++) {
+    if (scr_map_audit_bucket(m, slot) == e) return slot;
+  }
+  return SIZE_MAX;
+}
+
+static void test_hashed_reinsertion_reuses_bucket(void) {
+  ScrMap *m = scr_map_new(SCR_MAP_KEY_F64, SCR_MAP_VAL_F64, NULL);
+  /* Fractional keys never enter the direct index, so the map hashes through
+   * its bucket table. The 40 keys leave the table room for the reinserted
+   * entry, so the append below does not grow it and rebuild its buckets. */
+  for (size_t i = 0; i < 40; i++) scr_map_set_f64_f64(m, (double)i + 0.5, (double)i);
+  check(m->nbuckets >= 2 * (m->nentries + 1) && m->ndense == 0,
+        "fractional keys hash through a bucket table");
+
+  const double key = 7.5;
+  size_t before = entry_of_f64(m, key);
+  size_t slot = before == SIZE_MAX ? SIZE_MAX : bucket_of_entry(m, before);
+  check(before != SIZE_MAX && slot != SIZE_MAX, "hashed key resolves to a bucket");
+
+  check(scr_map_delete_f64(m, key), "hashed key deletes");
+  uint32_t entries = m->nentries;
+  check(scr_map_audit_bucket(m, slot) == before, "a delete keeps its bucket as a tombstone");
+
+  scr_map_set_f64_f64(m, key, 99);
+  size_t after = entry_of_f64(m, key);
+  check(m->nentries == entries + 1, "reinsertion appends a new iteration entry");
+  check(after == (size_t)entries && after != before,
+        "the reinserted key owns the appended entry, not the tombstone's");
+  check(scr_map_audit_bucket(m, slot) == after, "reinsertion reuses the tombstone's bucket");
+  double out = -1;
+  check(scr_map_get_f64_f64(m, key, &out) && out == 99, "reinserted key reads back");
+  check(scr_map_iter_live(m, (double)entries) && scr_map_iter_count(m) == (double)(entries + 1) &&
+            scr_map_iter_key_f64(m, (double)entries) == key,
+        "iteration sees the reinserted key last");
+  scr_map_release(m);
+}
+
 int main(void) {
   test_key_bytes();
   test_string_bucket_collisions();
@@ -1020,6 +1447,13 @@ int main(void) {
   test_churn_stays_bounded();
   test_live_iteration_indices();
   test_small_storage_transitions();
+  test_dense_clone();
+  test_dense_exact_base();
+  test_dense_wide_spread();
+  test_dense_descending_rebases();
+  test_dense_outlier_alternation();
+  test_hashed_reinsertion_reuses_bucket();
+  test_dense_window();
   test_identity_key_ownership();
   test_identity_scalar_values();
   test_closure_identity_keys();

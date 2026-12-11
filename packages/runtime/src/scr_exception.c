@@ -9,6 +9,7 @@
  * dummy returns); this file only stores, renders, and releases the value.
  */
 #include "scr_runtime.h"
+#include "scr_dyn_ops.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -226,10 +227,10 @@ static ScrDyn *scr_prepare_stack_trace_thunk(ScrClosure *clo, ScrDyn *const *arg
   return NULL;
 }
 static void scr_prepare_stack_trace_reset(void) {
-  if (scr_prepare_stack_trace != NULL) scr_dyn_release(scr_prepare_stack_trace);
+  if (scr_prepare_stack_trace != NULL) scr_dyn_consumer_ops_acquire()->release(scr_prepare_stack_trace);
   scr_prepare_stack_trace = NULL;
   scr_prepare_stack_trace_custom_value = false;
-  if (scr_prepare_stack_trace_default != NULL) scr_dyn_release(scr_prepare_stack_trace_default);
+  if (scr_prepare_stack_trace_default != NULL) scr_dyn_consumer_ops_acquire()->release(scr_prepare_stack_trace_default);
   scr_prepare_stack_trace_default = NULL;
   scr_prepare_stack_trace_reset_registered = false;
 }
@@ -254,7 +255,7 @@ ScrDyn *scr_error_prepare_stack_trace_get(void) {
 void scr_error_prepare_stack_trace_set(ScrDyn *value) {
   scr_prepare_stack_trace_own_cleanup();
   ScrDyn *retained = value == NULL ? scr_dyn_undefined() : scr_dyn_retain(value);
-  if (scr_prepare_stack_trace != NULL) scr_dyn_release(scr_prepare_stack_trace);
+  if (scr_prepare_stack_trace != NULL) scr_dyn_consumer_ops_acquire()->release(scr_prepare_stack_trace);
   scr_prepare_stack_trace = retained;
   /* Node formats with its own formatter when the member holds no callable
    * value (undefined, null, a number), so only a program's function is a
@@ -275,10 +276,30 @@ bool scr_error_prepare_stack_trace_custom(void) {
 /* The plain build: no program-visible call-site formatter, so the member
  * answers no value and every stack is formatted natively. No program in
  * this build reads it (observesStacks gates the whole stack surface). */
-ScrDyn *scr_error_prepare_stack_trace_get(void) { return NULL; }
-void scr_error_prepare_stack_trace_set(ScrDyn *value) { (void)value; }
-bool scr_error_prepare_stack_trace_custom(void) { return false; }
+ScrDyn *scr_error_prepare_stack_trace_get(void) {
+  return NULL;
+}
+void scr_error_prepare_stack_trace_set(ScrDyn *value) {
+  (void)value;
+}
+bool scr_error_prepare_stack_trace_custom(void) {
+  return false;
+}
 #endif
+
+/* A program's own Error.prepareStackTrace is a formatter this build cannot
+ * run. Every path that would format a stack — an Error's `stack`, the one
+ * Error.captureStackTrace installs on another object, and console.trace's
+ * frames — asks scr_error_prepare_stack_trace_custom where the format would
+ * run and refuses through here by name, so a formatter is never silently
+ * ignored. A stack that already holds a value is answered without formatting
+ * and never reaches this call. */
+void scr_error_prepare_stack_trace_refuse(void) {
+  static const char msg[] =
+      "Error.prepareStackTrace as a formatter is not supported yet (native stacks are formatted "
+      "without calling the program's function)";
+  scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "SC2020");
+}
 
 /* One frame's line: its positioned call/throw site when it holds one, and
  * its constant line otherwise. dst may be NULL when only the length is
@@ -489,10 +510,10 @@ ScrDyn *scr_util_call_sites(ScrDyn *frame_count, ScrDyn *options) {
     if (!source_map) return NULL;
     if (source_map->kind != SCR_DYN_UNDEF && source_map->kind != SCR_DYN_BOOL) {
       scr_dyn_prop_type_fail("options.sourceMap", "of type boolean", source_map);
-      scr_dyn_release(source_map);
+      scr_dyn_consumer_ops_acquire()->release(source_map);
       return NULL;
     }
-    scr_dyn_release(source_map);
+    scr_dyn_consumer_ops_acquire()->release(source_map);
   }
   ScrDyn *out = scr_dyn_new_arr();
   size_t made = 0;
@@ -818,7 +839,8 @@ ScrStr *scr_caught_to_string(const ScrCaught *c) {
   case SCR_EXC_REF:
   case SCR_EXC_PRIMITIVE_REF:
 #ifndef SCR_PLAIN_STACK
-    if (c->retain_fn == scr_dyn_retain_v) return scr_dyn_string_constructor(c->payload);
+    if (scr_dyn_consumer_ops_acquire() != NULL && c->retain_fn == scr_dyn_consumer_ops_acquire()->retain_v)
+      return scr_dyn_string_constructor(c->payload);
 #endif
     /* Object.prototype.toString — exact for thrown class instances
      * without a toString override; thrown closures and union boxes print
@@ -1098,7 +1120,8 @@ void scr_exc_print_uncaught(void) {
      * primitive the way Node's uncaught report does — a string's own
      * text, numbers/booleans/null/undefined by their names. */
 #ifndef SCR_PLAIN_STACK
-    if (scr_exc_release_fn == scr_dyn_release_v && scr_exc_payload != NULL &&
+    if (scr_dyn_consumer_ops_acquire() != NULL && scr_exc_release_fn == scr_dyn_consumer_ops_acquire()->release_v &&
+        scr_exc_payload != NULL &&
         scr_uncaught_print_dyn_primitive((const ScrDyn *)scr_exc_payload))
       break;
 #endif

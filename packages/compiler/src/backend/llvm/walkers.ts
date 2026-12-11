@@ -1,6 +1,6 @@
 import { emitPerKeyOrder } from "./key-orders.js";
 import { recordViewFieldPtr } from "./record-views.js";
-import { f64Lit } from "./common.js";
+import { llvmCommentText, f64Lit } from "./common.js";
 import { InternalCompilerError } from "../../errors.js";
 /* Structure-walking helper EMITTERS for the LLVM backend — the .ll mirror
  * of walkers.ts's phase-3 slice: type-directed JSON serializers over
@@ -29,7 +29,6 @@ import { jsonObjectKeyLabel } from "../json-literal.js";
 import { llvmBytes, wtf8Bytes } from "../literals.js";
 import { mangleFunction, mangleRecordStruct } from "../mangle.js";
 import { BlockBuilder } from "./blocks.js";
-import { llvmCommentText } from "./common.js";
 import {
   llFieldType,
   loadStructField,
@@ -118,7 +117,7 @@ export class LlWalkers {
     this.appendBytes(B, buf, text, () => {
       this.host.declare(`declare void @scr_jb_write_utf8(ptr, ptr, ${this.S})`);
       B.line(
-        `call void @scr_jb_write_utf8(ptr ${buf}, ptr ${this.host.cstr(text)}, ${this.S} ${Buffer.byteLength(text, "utf8")}) ; ${JSON.stringify(text)}`,
+        `call void @scr_jb_write_utf8(ptr ${buf}, ptr ${this.host.cstr(text)}, ${this.S} ${Buffer.byteLength(text, "utf8")}) ; ${llvmCommentText(JSON.stringify(text))}`,
       );
     });
   }
@@ -153,7 +152,7 @@ export class LlWalkers {
     B.line(`${data} = load ptr, ptr ${buf}`);
     B.line(`${at} = getelementptr inbounds i8, ptr ${data}, ${S} ${len}`);
     B.line(
-      `store [${bytes.length} x i8] c"${llvmBytes(bytes, false)}", ptr ${at}, align 1 ; ${JSON.stringify(text)}`,
+      `store [${bytes.length} x i8] c"${llvmBytes(bytes, false)}", ptr ${at}, align 1 ; ${llvmCommentText(JSON.stringify(text))}`,
     );
     B.line(`store ${S} ${end}, ptr ${lenp}`);
     B.br(done);
@@ -206,7 +205,7 @@ export class LlWalkers {
   private jbEdgeProp(B: BlockBuilder, name: string): void {
     this.host.declare(`declare void @scr_jb_edge_prop(ptr, ptr)`);
     B.line(
-      `call void @scr_jb_edge_prop(ptr %b, ptr ${this.host.cstr(name)}) ; ${JSON.stringify(name)}`,
+      `call void @scr_jb_edge_prop(ptr %b, ptr ${this.host.cstr(name)}) ; ${llvmCommentText(JSON.stringify(name))}`,
     );
   }
 
@@ -287,7 +286,7 @@ export class LlWalkers {
     }
     B.terminate("ret void");
     this.defs.push(
-      `define internal void @${name}(ptr %b, ${this.valTy(t)} %v) ${FN_ATTRS} { ; stringify ${key}`,
+      `define internal void @${name}(ptr %b, ${this.valTy(t)} %v) ${FN_ATTRS} { ; stringify ${llvmCommentText(key)}`,
       B.render(),
       `}`,
       ``,
@@ -606,7 +605,7 @@ export class LlWalkers {
     B.startBlock(lSkip);
     B.terminate("ret i1 false");
     this.defs.push(
-      `define internal zeroext i1 @${name}(ptr %b, ptr %v, ${this.S} %i, i1 zeroext %first) ${FN_ATTRS} { ; kept-source fields of ${shapeId}`,
+      `define internal zeroext i1 @${name}(ptr %b, ptr %v, ${this.S} %i, i1 zeroext %first) ${FN_ATTRS} { ; kept-source fields of ${llvmCommentText(shapeId)}`,
       B.render(),
       `}`,
       ``,
@@ -800,7 +799,9 @@ export class LlWalkers {
   private writeField(B: BlockBuilder, v: string, t: IrType, comment: string): void {
     const held = isRefCounted(t) && this.serializationMayCallUserCode(t);
     if (held) B.line(`call ptr ${retainSym(this.host, t)}(ptr ${v})`);
-    B.line(`call void @${this.jsonWriteHelper(t)}(ptr %b, ${this.valTy(t)} ${v}) ; ${comment}`);
+    B.line(
+      `call void @${this.jsonWriteHelper(t)}(ptr %b, ${this.valTy(t)} ${v}) ; ${llvmCommentText(comment)}`,
+    );
     if (held) B.line(`call void ${releaseSym(this.host, t)}(ptr ${v})`);
   }
 
@@ -1000,7 +1001,7 @@ export class LlWalkers {
       } else {
         // Payload is BORROWED out of the box for the write.
         const p = this.unionPeek(B, "%v", unionId);
-        B.line(`call void @${w}(ptr %b, ptr ${p}) ; ${arm.kind}`);
+        B.line(`call void @${w}(ptr %b, ptr ${p}) ; ${llvmCommentText(arm.kind)}`);
       }
       B.br(done);
     });
@@ -1032,7 +1033,8 @@ export class LlWalkers {
 
     const host = this.host;
     host.declare(`declare void @scr_jb_init(ptr)`);
-    host.declare(`declare ptr @scr_jb_finish(ptr)`);
+    host.declare(`declare void @scr_jb_limit_units(ptr)`);
+    host.declare(`declare ptr @scr_jb_finish_join(ptr)`);
     host.declare(`declare double @scr_arr_len(ptr)`);
     host.declare(`declare double @scr_arr_state(ptr, double)`);
     host.declare(`declare ptr @scr_arr_peek_ref(ptr, double) memory(read)`);
@@ -1040,6 +1042,7 @@ export class LlWalkers {
     const buf = "%jb";
     B.entryAllocas.push(`${buf} = alloca %ScrJsonBuf`);
     B.line(`call void @scr_jb_init(ptr ${buf})`);
+    B.line(`call void @scr_jb_limit_units(ptr ${buf})`);
     const len = B.tmp();
     B.line(`${len} = call double @scr_arr_len(ptr %a)`);
     B.countedLoop(len, (i, next) => {
@@ -1151,10 +1154,10 @@ export class LlWalkers {
       B.startBlock(written);
     });
     const r = B.tmp();
-    B.line(`${r} = call ptr @scr_jb_finish(ptr ${buf})`);
+    B.line(`${r} = call ptr @scr_jb_finish_join(ptr ${buf})`);
     B.terminate(`ret ptr ${r}`);
     this.defs.push(
-      `define internal ptr @${name}(ptr %a, ptr %sep) ${FN_ATTRS} { ; Array#join over ${unionId}: nullish arms print empty`,
+      `define internal ptr @${name}(ptr %a, ptr %sep) ${FN_ATTRS} { ; Array#join over ${llvmCommentText(unionId)}: nullish arms print empty`,
       B.render(),
       `}`,
       ``,

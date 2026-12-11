@@ -7,5 +7,5 @@
   `Intl.ListFormat` compiles with its `localeMatcher`, `type` and `style` options and `format()`; the list is an iterable whose elements must already be strings, and an element of any other type throws Node.js's `TypeError`, quoting the value the way Node.js does.
   `formatToParts` and `resolvedOptions` are unsupported, and the constructor has no call form (TypeScript rejects it, and the call throws in Node.js).
   The other `Intl` constructors (`Collator`, `PluralRules`, `RelativeTimeFormat`, `DisplayNames`, `DurationFormat`, `Locale`) and `localeCompare` with a locale argument are unsupported.
-  A program that uses these forms links ICU and needs the data file `icudt78l.dat` (18.7 MiB) beside the executable; `scriptc build` puts it there.
+  A program that uses these forms links ICU and needs the data file `icudt78l.dat` (18.7 MiB) beside the executable; the macOS packs ship the same file, installed over the data of the ICU macOS carries; `scriptc build` puts it there.
   Time zone rules and names are those of the ICU release, which can be older than the time zone data Node.js ships: Node.js 24.22 prints the offset for the names `EST5EDT`, `CST6CDT`, `MST7MDT` and `PST8PDT` and `UTC` for `GMT0` where scriptc prints the zone's name, and the two disagree about `Africa/Casablanca` and `Africa/El_Aaiun` from October 2026 on.

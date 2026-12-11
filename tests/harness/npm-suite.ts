@@ -61,8 +61,6 @@ const KNOWN: Record<string, Known> = {
   "dynamic-import": { island: true },
   "dynamic-import-local": { build: "SC2012" },
   "esbuild-require": { island: true },
-  "esm-missing-default": { build: "SC1090" },
-  "esm-missing-export": { build: "SC1090" },
   "fs-shims": { run: "SC1101" },
   "import-refusal": { build: "SC2020" },
   "island-registry": { build: "SC2011" },

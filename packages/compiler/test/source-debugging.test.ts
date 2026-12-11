@@ -21,7 +21,14 @@ test.runIf(process.platform === "darwin").each(["llvm"] as const)(
       await cp(corpus, source, { recursive: true });
       const entry = join(source, "main.ts");
       const outPath = join(dir, "program");
-      const options = { outDir: dir, outPath, backend, optimization: "dev" as const, sanitize };
+      const options = {
+        outDir: dir,
+        outPath,
+        backend,
+        optimization: "dev" as const,
+        debugInfo: "full" as const,
+        sanitize,
+      };
       const oracle = await exec(process.execPath, [entry]);
       for (let build = 0; build < 2; build++) {
         const result = await compile(entry, options);

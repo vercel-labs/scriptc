@@ -47,6 +47,7 @@ on:
       - "scripts/package-native-cli.mjs"
       - "scripts/verify-llvm-package.mjs"
       - "scripts/verify-llvm-package-mode.mjs"
+      - "scripts/verify-native-cli-package-mode.mjs"
       - "scripts/smoke-native-install.mjs"
 
 concurrency:
@@ -119,7 +120,7 @@ jobs:
             cp -R "libnode-artifacts/libnode-$platform/." "packages/libnode-$platform/"
           done
           find packages -type f \( -path '*/bin/scriptc-llvm-codegen' -o -path '*/bin/scriptc-comptime' \) -exec chmod 755 {} +
-          find packages -type f \( -path '*/dist/bin/scriptc' -o -path '*/dist/lib/typescript/lib/tsc' \) -exec chmod 755 {} +
+          find packages -type f \( -path '*/dist/bin/scriptc' -o -path '*/dist/lib/typescript/lib/tsc' -o -path '*/dist/lib/tsc-ts/lib/tsc-ts' \) -exec chmod 755 {} +
           pnpm -r build
       - name: Check version sync
         run: |
@@ -136,7 +137,8 @@ jobs:
           done
       # Every package the publish job uploads, packed the way it packs them
       # (pnpm pack runs each package's prepack verification), and the LLVM
-      # helpers' file modes checked as it checks them before upload.
+      # helpers' and platform CLIs' file modes checked as it checks them
+      # before upload.
       - name: Pack every package
         run: |
           mkdir -p "$RUNNER_TEMP/packed"
@@ -168,6 +170,9 @@ jobs:
             case "$pkg" in
               packages/llvm-darwin-*|packages/llvm-linux-*)
                 node scripts/verify-llvm-package-mode.mjs "$tarball" "$name" || { echo "::error::$name failed its file mode check"; failed=1; }
+                ;;
+              packages/cli-*)
+                node scripts/verify-native-cli-package-mode.mjs "$tarball" "$name" || { echo "::error::$name failed its file mode check"; failed=1; }
                 ;;
             esac
             echo "$name: $(basename "$tarball")"

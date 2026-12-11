@@ -43,6 +43,9 @@ const DECLARATION_KINDS: readonly IrNodeKind[] = ["varDecl"];
 const STACK_READS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   "error.stack",
   "console.instTrace",
+  // The args variant is what a trace with any arguments emits; it formats the
+  // heading and then captures the frames, so its program keeps them too.
+  "console.instTraceArgs",
   "util.getCallSites",
 ]);
 

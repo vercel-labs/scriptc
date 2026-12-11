@@ -41,7 +41,27 @@ console.log(count(process.argv[1] ?? ""));
 test("spread and Array.from of a string build the array in one call", async () => {
   const llvm = await emit(`
 const s = process.argv[1] ?? "";
-console.log([...s].length, Array.from(s).length);
+const a = [...s];
+const b = Array.from(s);
+console.log(a.length + b.length);
 `);
   expect(calls(llvm, "scr_str_code_points")).toHaveLength(2);
+});
+
+test("a string spread or Array.from read only for its length counts code points", async () => {
+  const llvm = await emit(`
+const s = process.argv[1] ?? "";
+console.log([...s].length, Array.from(s).length);
+`);
+  expect(calls(llvm, "scr_str_code_points")).toHaveLength(0);
+  expect(calls(llvm, "scr_str_code_point_count")).toHaveLength(2);
+});
+
+test("[...s].reverse().join('') reverses the string's code points in one call", async () => {
+  const llvm = await emit(`
+const s = process.argv[1] ?? "";
+console.log([...s].reverse().join("").length, Array.from(s).reverse().join("").length);
+`);
+  expect(calls(llvm, "scr_str_code_points")).toHaveLength(0);
+  expect(calls(llvm, "scr_str_reverse_code_points")).toHaveLength(2);
 });

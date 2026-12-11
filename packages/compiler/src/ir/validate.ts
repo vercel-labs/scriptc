@@ -626,6 +626,7 @@ export function validateModule(mod: IrModule): IrValidationError[] {
   // Hierarchy invariants: bases exist, the graph is acyclic, and every
   // derived class's field list starts with its base's EXACTLY (the prefix
   // layout that makes upcasts pointer reinterprets).
+  let classGraphCyclic = false;
   for (const cls of mod.classes ?? []) {
     if (cls.base === undefined) continue;
     const base = classesByName.get(cls.base);
@@ -651,6 +652,7 @@ export function validateModule(mod: IrModule): IrValidationError[] {
     ) {
       if (seen.has(c.name)) {
         errors.push({ message: `class ${cls.name}: cyclic extends chain`, loc: cls.loc });
+        classGraphCyclic = true;
         break;
       }
       seen.add(c.name);
@@ -667,6 +669,10 @@ export function validateModule(mod: IrModule): IrValidationError[] {
       });
     }
   }
+  // A cyclic base chain has already been diagnosed. Every later walk that
+  // follows bases would loop forever (error.stack's receiver is one), so
+  // stop here: the module is invalid and no further check can be trusted.
+  if (classGraphCyclic) return errors;
   // Family membership is nominal; an instance may have a separately
   // specialized base. The family's inherited prefix must remain valid.
   const physicalRoot = (cls: IrClassDef): IrClassDef | undefined => {
@@ -4467,7 +4473,13 @@ function validateFunction(
     ) {
       const recv = e.args[0];
       let cls = recv?.type.kind === "object" ? classes.get(recv.type.className) : undefined;
-      while (cls?.base) cls = classes.get(cls.base);
+      // Guard the walk itself: a caller that ignored the cycle diagnostic
+      // must not hang here. A cycle cannot reach %Error, so the check fails.
+      const seen = new Set<string>();
+      while (cls?.base !== undefined && !seen.has(cls.name)) {
+        seen.add(cls.name);
+        cls = classes.get(cls.base);
+      }
       if (cls?.name !== "%Error") err(`libCall ${e.fn} receiver must be an error object`, e.loc);
     }
     if (e.fn === "error.ctor" || e.fn === "error.ctorOptions" || e.fn === "error.toString") {
@@ -6439,7 +6451,7 @@ function validateFunction(
         // (count, s1..sn) → a Duplex (n >= 2), or the lone stream.
         const count = e.args[0];
         const n = count?.kind === "numLit" ? count.value : -1;
-        if (n < 1 || e.args.length !== n + 1) {
+        if (!Number.isSafeInteger(n) || n < 1 || e.args.length !== n + 1) {
           err(`libCall ${e.fn} count/arity mismatch`, e.loc);
           return true;
         }
@@ -6466,6 +6478,25 @@ function validateFunction(
         const [n, k, positions, flags] = e.args
           .slice(0, 4)
           .map((a) => (a?.kind === "numLit" ? a.value : -1));
+        // Every count is producer-controlled. Validate all four before any
+        // loop, shift or exponentiation consumes them: a huge, infinite or
+        // NaN count must fail here, not drive an unbounded stage loop.
+        if (
+          !Number.isSafeInteger(n) ||
+          !Number.isSafeInteger(k) ||
+          !Number.isSafeInteger(positions) ||
+          !Number.isSafeInteger(flags) ||
+          n! < 0 ||
+          k! < 1 ||
+          flags! < 0 ||
+          positions! < 1 ||
+          n! + k! < 2 ||
+          n! + k! > 52 ||
+          positions! >= 2 ** (n! + k!)
+        ) {
+          err(`libCall ${e.fn} count/arity mismatch`, e.loc);
+          return true;
+        }
         const total = n! + k!;
         const destKind = (flags! >> 1) & 3;
         let functions = 0;
@@ -6540,7 +6571,7 @@ function validateFunction(
         // (count, s1..sn, cb) → the destination's type.
         const count = e.args[0];
         const n = count?.kind === "numLit" ? count.value : -1;
-        if (n < 2 || e.args.length !== n + 2) {
+        if (!Number.isSafeInteger(n) || n < 2 || e.args.length !== n + 2) {
           err(`libCall ${e.fn} count/arity mismatch`, e.loc);
           return true;
         }
@@ -6834,7 +6865,7 @@ function validateFunction(
       if (e.fn === "emitter.emitMixed") {
         const count = e.args[2];
         const k = count?.kind === "numLit" ? count.value : -1;
-        if (!Number.isInteger(k) || k < 0 || e.args.length < 3 + k) {
+        if (!Number.isSafeInteger(k) || k < 0 || e.args.length < 3 + k) {
           err("libCall emitter.emitMixed needs a literal argument count", e.loc);
         } else if (e.args.slice(3, 3 + k).some((arg) => arg.type.kind !== "dyn")) {
           err("libCall emitter.emitMixed untyped arguments must be checked-dynamic", e.loc);

@@ -436,3 +436,45 @@ jobs:
           name: native-${{ matrix.runtime }}
           path: ${{ runner.temp }}/mobile-pack
           retention-days: 7
+
+  # The ARM64 Windows pack has no hosted ARM64 build host in this repository
+  # and needs no Windows SDK: Zig's aarch64-windows-gnu sysroot builds it on
+  # Linux, like the Android pack. Its speed units still come from the host
+  # Linux helper, so the job builds that helper first and the pack then finds
+  # it beside its package, as a release platform job does.
+  windows-arm64-runtime:
+    name: Build runtime-win32-arm64-msvc
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 11.1.3
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          cache: pnpm
+      - uses: ./.github/actions/release-toolchain
+        with:
+          platform: linux-x64
+          llvm-asset: LLVM-22.1.8-Linux-X64
+      - uses: ./.github/actions/zig
+      - run: pnpm install --frozen-lockfile
+      - name: Build the Linux x64 helper the pack emits its speed units with
+        run: pnpm --filter @scriptc/llvm-linux-x64-gnu build:native
+      - name: Build the ARM64 Windows runtime pack
+        run: CC=zig AR=zig pnpm --filter @scriptc/runtime-win32-arm64-msvc build:native
+      - name: Verify the ARM64 Windows runtime pack
+        run: node packages/runtime-win32-arm64-msvc/scripts/verify.mjs
+      - name: Stage the ARM64 Windows runtime pack
+        run: |
+          mkdir -p "$RUNNER_TEMP/windows-arm64-pack/runtime-win32-arm64-msvc"
+          cp -R packages/runtime-win32-arm64-msvc/. "$RUNNER_TEMP/windows-arm64-pack/runtime-win32-arm64-msvc/"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-runtime-win32-arm64-msvc
+          path: ${{ runner.temp }}/windows-arm64-pack
+          retention-days: 7

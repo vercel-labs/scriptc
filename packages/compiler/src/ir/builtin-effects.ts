@@ -401,6 +401,8 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "wasm.moduleExports",
   "wasm.moduleCustomSections",
   "wasm.valueOf",
+  "wasm.suspendingNew",
+  "wasm.promising",
   "events.addAbortListener",
   "fetch.streamNew",
   "fetch.streamFrom",

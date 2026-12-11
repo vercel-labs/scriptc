@@ -73,6 +73,8 @@ export interface EarlyExecutableNativeFeatures {
   webSocket?: boolean;
   eventTarget?: boolean;
   wasm?: boolean;
+  /** The stack-switching build of scr_wasm.c (SCR_WASM_JSPI). */
+  wasmJspi?: boolean;
   warningReplace?: boolean;
   promiseRejectDyn?: boolean;
   jsObjectModel?: boolean;

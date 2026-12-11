@@ -753,6 +753,16 @@ export function variantsFor(source) {
       });
     }
   }
+  // A program that uses WebAssembly's stack switching (Suspending,
+  // promising, SuspendError) gets the build of the wasm unit that carries
+  // it; every other Wasm program keeps the default object, byte for byte.
+  if (source === "scr_wasm.c") {
+    variants.push({
+      id: "jspi",
+      when: { wasmJspi: true },
+      defines: ["SCR_WASM_JSPI"],
+    });
+  }
   // A program that names getColorDepth or hasColors of a process stream it
   // holds as a value: the stream object asks scr_tty_colors.c for the two
   // methods on a terminal. Every other program keeps the default object,

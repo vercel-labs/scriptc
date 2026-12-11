@@ -27,5 +27,11 @@ ScrDyn *scr_wasm_module_imports(ScrDyn *module);
 ScrDyn *scr_wasm_module_exports(ScrDyn *module);
 ScrDyn *scr_wasm_module_custom_sections(ScrDyn *module, ScrDyn *name);
 ScrDyn *scr_wasm_value_of(ScrDyn *value);
+#ifdef SCR_WASM_JSPI
+/* new WebAssembly.Suspending(fn) and WebAssembly.promising(export), in the
+ * stack-switching build of the unit. */
+ScrDyn *scr_wasm_suspending_new(ScrDyn *fn);
+ScrDyn *scr_wasm_promising(ScrDyn *fn);
+#endif
 
 #endif /* SCR_WASM_H */

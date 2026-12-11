@@ -275,6 +275,9 @@ export interface CcOptions {
   eventTarget?: boolean;
   /** The WebAssembly API: compiles scr_wasm.c. */
   wasm?: boolean;
+  /** SCR_WASM_JSPI: the build of scr_wasm.c with WebAssembly.Suspending,
+   * WebAssembly.promising and SuspendError. */
+  wasmJspi?: boolean;
   /** SCR_WARNING_REPLACE: process.emitWarning replacement support. */
   warningReplace?: boolean;
   /** SCR_PROMISE_REJECT_DYN: the scr_async.c build with the reject closure

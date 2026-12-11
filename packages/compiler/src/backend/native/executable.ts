@@ -754,6 +754,9 @@ const RUNTIME_DEFINES: readonly {
   // change of the current fiber; only a program that compiles WebAssembly
   // has any such state to bind.
   { define: "SCR_WASM_FIBER_STATE", when: (opts) => opts.wasm === true },
+  // scr_wasm.c's stack-switching half: WebAssembly.Suspending, promising and
+  // SuspendError. Every other Wasm program keeps the default build.
+  { define: "SCR_WASM_JSPI", when: (opts) => opts.wasmJspi === true },
   // scr_node_island.c's bootstrap carries the stdio accessor and calls
   // scr_node_island_stdio.c when Node has started.
   { define: "SCR_NODE_ISLAND_STDIO", when: (opts) => opts.nodeIsland && opts.stdioObject },

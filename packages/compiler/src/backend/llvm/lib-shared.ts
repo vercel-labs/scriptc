@@ -1518,6 +1518,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "wasm.moduleExports": "scr_wasm_module_exports",
   "wasm.moduleCustomSections": "scr_wasm_module_custom_sections",
   "wasm.valueOf": "scr_wasm_value_of",
+  "wasm.suspendingNew": "scr_wasm_suspending_new",
+  "wasm.promising": "scr_wasm_promising",
   "wasm.function": "scr_wasm_function",
   "wasm.namespace": "scr_wasm_namespace",
   "wasm.globalView": "scr_wasm_global_view",

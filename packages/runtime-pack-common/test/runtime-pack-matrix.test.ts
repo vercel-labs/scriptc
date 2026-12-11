@@ -133,6 +133,20 @@ test("WebAssembly selects the async build that binds per-stack wasm state", () =
   });
 });
 
+test("stack switching selects the wasm unit's JSPI build", () => {
+  // A program that uses WebAssembly.Suspending, promising or SuspendError
+  // links the build that carries the stack-switching half; every other Wasm
+  // program keeps the default object, byte for byte.
+  expect(selected("scr_wasm.c", { workers: false }).defines).toEqual([]);
+  expect(selected("scr_wasm.c", { wasmJspi: true, workers: false }).defines).toEqual([
+    "SCR_WASM_JSPI",
+  ]);
+  expect(selected("scr_wasm.c", { wasmJspi: false, workers: false })).toMatchObject({
+    id: "default",
+    defines: [],
+  });
+});
+
 test("web streams select no async build of their own: every build has native reactions", () => {
   expect(
     selected("scr_async.c", { webStreams: true, nodeIsland: true, workers: false }).defines,

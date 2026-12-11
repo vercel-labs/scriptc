@@ -14,6 +14,7 @@ const features = {
   youngNursery: false,
   eventTarget: false,
   wasm: false,
+  wasmJspi: false,
   dynTier: false,
   streamDyn: false,
   handleProps: false,

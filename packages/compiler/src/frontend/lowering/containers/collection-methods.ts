@@ -177,8 +177,21 @@ export function lowerMapMethodCall(
     (value.type.key.kind === "dyn" || value.type.value.kind === "dyn")
   )
     receiverIr = value.type;
-  const receiver =
+  let receiver =
     lowerer.runtimeOptionalPropertyReceiver(access.expression, value, receiverIr, name) ?? value;
+  if (receiver.type.kind !== "map") {
+    // A receiver an expression carries (`(cache ??= new Map())`, `(a = new
+    // Map())`, a conditional or a comma expression) lowers to a union of the
+    // map and the member's unit arm. Evaluate it once into a temp and
+    // dispatch on the map arm; a unit value throws Node's member TypeError.
+    const arm = unitArmedCollectionArm(lowerer, value.type, "map");
+    const narrowed =
+      arm === null ? null : lowerer.unionMemberReceiver(access.expression, value, arm, name);
+    if (narrowed !== null && narrowed.type.kind === "map") {
+      receiver = narrowed;
+      receiverIr = narrowed.type;
+    }
+  }
   if (receiver.type.kind !== "map") {
     lowerer.noLowering(
       "chained Map method calls",
@@ -737,8 +750,19 @@ export function lowerSetMethodCall(
   if (!probedUntyped && !lowerer.isStdlibMember(access) && name !== "has") return null;
   const loc = locOf(call);
   const value = lowerer.lowerExpr(access.expression);
-  const receiver =
+  let receiver =
     lowerer.runtimeOptionalPropertyReceiver(access.expression, value, receiverIr, name) ?? value;
+  if (receiver.type.kind !== "set") {
+    // The Map path's union receiver: evaluate once, then dispatch on the
+    // set arm.
+    const arm = unitArmedCollectionArm(lowerer, value.type, "set");
+    const narrowed =
+      arm === null ? null : lowerer.unionMemberReceiver(access.expression, value, arm, name);
+    if (narrowed !== null && narrowed.type.kind === "set") {
+      receiver = narrowed;
+      receiverIr = narrowed.type;
+    }
+  }
   // A used add() result lowers to its receiver (below), so a chained
   // receiver is a Set; anything else lowering to a non-Set stays fenced.
   if (receiver.type.kind !== "set") {

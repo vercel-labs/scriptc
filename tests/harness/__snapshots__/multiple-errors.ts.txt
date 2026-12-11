@@ -1,8 +1,17 @@
-multiple-errors.ts:8:13 - error SC1042: logical operators on mixed operand types are not supported yet
+multiple-errors.ts:8:7 - error SC2020: 'BigInt64Array<ArrayBuffer>' is part of the standard library types but has no scriptc lowering yet
 
   7 | }
-  8 | const bad = 1 && "mixed";
-    |             ^~~~~~~~~~~~
+  8 | const typed = new BigInt64Array(4);
+    |       ^~~~~
   9 | while (true) {
 
-  hint: give both operands the same type (number, string, or boolean)
+  hint: the type checker sees the full standard library, but only the supported surface compiles (https://scriptc.dev/limitations)
+
+multiple-errors.ts:8:15 - error SC2020: 'new BigInt64Array' is part of the standard library types but has no scriptc lowering yet
+
+  7 | }
+  8 | const typed = new BigInt64Array(4);
+    |               ^~~~~~~~~~~~~~~~~~~~
+  9 | while (true) {
+
+  hint: the type checker sees the full standard library, but only the supported surface compiles (https://scriptc.dev/limitations)

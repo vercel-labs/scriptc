@@ -2,6 +2,7 @@ import { emitPerKeyOrder } from "./key-orders.js";
 import { typedRefConstructor } from "./shapes.js";
 import { bindLiveArrayOps } from "./expr-stream-bridges.js";
 import {
+  llvmCommentText,
   BYTES_ELEM_NUM,
   CLOSURE_KIND,
   SCR_ARR_FIELD,
@@ -69,7 +70,6 @@ import {
   encodeCollectionKeyIn,
   releaseKeyTemporary,
 } from "./string-union-keys.js";
-import { llvmCommentText } from "./common.js";
 import { JS_BITS } from "./jsval-encoding.js";
 import {
   arrNewCall,
@@ -569,7 +569,7 @@ export class LlDyn {
     if (mode === "match" || mode === "visit") {
       host.declare(`declare zeroext i1 @scr_dyn_match_visit(ptr, ptr, ptr)`);
       this.defs.push(
-        `define internal zeroext i1 @${name}(ptr %d) ${FN_ATTRS} { ; matches ${llvmCommentText(typeKey(t))}, ${what}`,
+        `define internal zeroext i1 @${name}(ptr %d) ${FN_ATTRS} { ; matches ${llvmCommentText(typeKey(t))}, ${llvmCommentText(what)}`,
         `entry:`,
         `  %ok = call zeroext i1 @scr_dyn_match_visit(ptr %d, ptr ${mode === "match" ? `@${name}` : "null"}, ptr @${name}_body)`,
         `  ret i1 %ok`,
@@ -581,7 +581,7 @@ export class LlDyn {
     const retain = mode === "build" ? vAdapters(host, t).retain : "null";
     host.declare(`declare ptr @scr_dyn_build_visit(ptr, ptr, ptr, ptr, ptr)`);
     this.defs.push(
-      `define internal ptr @${name}(ptr %d, ptr %path) ${FN_ATTRS} { ; check ${llvmCommentText(typeKey(t))}, ${what}`,
+      `define internal ptr @${name}(ptr %d, ptr %path) ${FN_ATTRS} { ; check ${llvmCommentText(typeKey(t))}, ${llvmCommentText(what)}`,
       `entry:`,
       `  %r = call ptr @scr_dyn_build_visit(ptr %d, ptr %path, ptr ${mode === "build" ? `@${name}` : "null"}, ptr @${name}_body, ptr ${retain})`,
       `  ret ptr %r`,
@@ -1452,7 +1452,7 @@ export class LlDyn {
   private puts(B: BlockBuilder, buf: string, text: string): void {
     this.host.declare(`declare void @scr_jb_write_utf8(ptr, ptr, ${this.S})`);
     B.line(
-      `call void @scr_jb_write_utf8(ptr ${buf}, ptr ${this.host.cstr(text)}, ${this.S} ${Buffer.byteLength(text, "utf8")}) ; ${JSON.stringify(text)}`,
+      `call void @scr_jb_write_utf8(ptr ${buf}, ptr ${this.host.cstr(text)}, ${this.S} ${Buffer.byteLength(text, "utf8")}) ; ${llvmCommentText(JSON.stringify(text))}`,
     );
   }
 
@@ -1504,7 +1504,7 @@ export class LlDyn {
   private mapHeaderField(B: BlockBuilder, map: string, index: number): string {
     const p = B.tmp();
     B.line(
-      `${p} = getelementptr inbounds { ${this.S}, i8, i8, i8, i8, i32, i32, i32, ptr, ptr, i64, ptr, i32, i32, ptr, ptr, i32, i32 }, ptr ${map}, i32 0, i32 ${index} ; ${MAP_HEADER_FIELDS[index]!.name}`,
+      `${p} = getelementptr inbounds { ${this.S}, i8, i8, i8, i8, i32, i32, i32, ptr, ptr, i64, ptr, i32, i32, ptr, ptr, i32, i32 }, ptr ${map}, i32 0, i32 ${index} ; ${llvmCommentText(MAP_HEADER_FIELDS[index]!.name)}`,
     );
     return p;
   }
@@ -2218,7 +2218,7 @@ export class LlDyn {
     }
     B.terminate(`ret i1 false`);
     this.defs.push(
-      `define internal zeroext i1 @${name}(ptr %d) noinline cold ${FN_ATTRS} { ; holds ${typeKey({ kind: "object", className })}`,
+      `define internal zeroext i1 @${name}(ptr %d) noinline cold ${FN_ATTRS} { ; holds ${llvmCommentText(typeKey({ kind: "object", className }))}`,
       B.render(),
       `}`,
       ``,
@@ -2315,7 +2315,7 @@ export class LlDyn {
       const matched = this.handleTagMatches(B, TEXT_CODEC_TAG_NUM[codec]);
       B.terminate(`ret i1 ${matched}`);
       this.defs.push(
-        `define internal zeroext i1 @${name}(ptr %d) ${FN_ATTRS} { ; matches ${key}`,
+        `define internal zeroext i1 @${name}(ptr %d) ${FN_ATTRS} { ; matches ${llvmCommentText(key)}`,
         B.render(),
         `}`,
         ``,
@@ -2781,7 +2781,7 @@ export class LlDyn {
       }
     }
     this.defs.push(
-      `define internal zeroext i1 @${wrapped ? `${name}_body` : name}(ptr %d) ${FN_ATTRS} { ; matches ${key}`,
+      `define internal zeroext i1 @${wrapped ? `${name}_body` : name}(ptr %d) ${FN_ATTRS} { ; matches ${llvmCommentText(key)}`,
       B.render(),
       `}`,
       ``,
@@ -3286,7 +3286,7 @@ export class LlDyn {
     });
     B.terminate(`ret ptr ${a}`);
     this.defs.push(
-      `define internal ptr @${name}(ptr %d, ptr %path) ${FN_ATTRS} { ; view commit ${typeKey(t)}`,
+      `define internal ptr @${name}(ptr %d, ptr %path) ${FN_ATTRS} { ; view commit ${llvmCommentText(typeKey(t))}`,
       B.render(),
       `}`,
       ``,
@@ -4349,9 +4349,9 @@ export class LlDyn {
             `${ovfp} = getelementptr inbounds %${struct}, ptr %r0, i64 0, i32 ${shape.fields.length + base}`,
           );
           B.line(`${ovf} = load ptr, ptr ${ovfp} ; overflow map`);
-          if (shape.fields.length === 0) {
-            // Object.create(null)'s dictionary keeps its null prototype:
-            // ScrDyn.null_proto becomes SCR_MAP_NULL_PROTO.
+          // A null-prototype source keeps its null prototype: ScrDyn.null_proto
+          // becomes SCR_MAP_NULL_PROTO on the record's overflow map.
+          {
             const npp = B.tmp();
             const np = B.tmp();
             const flagsp = B.tmp();
@@ -4735,7 +4735,9 @@ export class LlDyn {
           B.line(
             `${checkedPtr} = getelementptr inbounds %ScrUnion, ptr ${checked}, i64 0, i32 ${index}`,
           );
-          B.line(`${oldValue} = load ${fieldType}, ptr ${cachedPtr} ; ${fieldName}`);
+          B.line(
+            `${oldValue} = load ${fieldType}, ptr ${cachedPtr} ; ${llvmCommentText(fieldName)}`,
+          );
           B.line(`${newValue} = load ${fieldType}, ptr ${checkedPtr}`);
           B.line(`store ${fieldType} ${newValue}, ptr ${cachedPtr}`);
           B.line(`store ${fieldType} ${oldValue}, ptr ${checkedPtr}`);
@@ -4860,7 +4862,7 @@ export class LlDyn {
       }
     }
     this.defs.push(
-      `define internal ${retTy === "i1" ? "zeroext i1" : retTy} @${recursive || memo ? `${name}_body` : name}(ptr %d, ptr %path) ${FN_ATTRS} { ; check ${key}`,
+      `define internal ${retTy === "i1" ? "zeroext i1" : retTy} @${recursive || memo ? `${name}_body` : name}(ptr %d, ptr %path) ${FN_ATTRS} { ; check ${llvmCommentText(key)}`,
       B.render(),
       `}`,
       ``,
@@ -5345,9 +5347,10 @@ export class LlDyn {
           B.line(
             `${d} = call ptr @scr_dyn_new_obj_with_identity(ptr %v, ptr ${rc.retain}, ptr @${sourceAccessor.name})`,
           );
-        } else if (shape.indexValue && shape.fields.length === 0) {
-          // A pure index-signature record keeps a null prototype
-          // (SCR_MAP_NULL_PROTO on its overflow map; Object.groupBy).
+        } else if (shape.indexValue) {
+          // An index-signature record keeps a null prototype
+          // (SCR_MAP_NULL_PROTO on its overflow map; Object.groupBy and a
+          // mixed declared-field + index record).
           host.declare(`declare ptr @scr_dyn_new_obj()`);
           host.declare(`declare ptr @scr_dyn_new_obj_null_proto()`);
           const ovfp = B.tmp();
@@ -5356,7 +5359,9 @@ export class LlDyn {
           const flags = B.tmp();
           const np = B.tmp();
           const alloc = B.tmp();
-          B.line(`${ovfp} = getelementptr inbounds %${struct}, ptr %v, i64 0, i32 1`);
+          B.line(
+            `${ovfp} = getelementptr inbounds %${struct}, ptr %v, i64 0, i32 ${shape.fields.length + base}`,
+          );
           B.line(`${ovf} = load ptr, ptr ${ovfp} ; overflow map`);
           B.line(
             `${flagsp} = getelementptr inbounds i8, ptr ${ovf}, i64 ${mapFlagsOffset(host.sizeType)}`,
@@ -5692,7 +5697,9 @@ export class LlDyn {
           } else {
             const p = emitUnionPeek(B, nullable, "%v");
             const r = B.tmp();
-            B.line(`${r} = call ptr @${this.toDynHelper(arm)}(ptr ${p}) ; ${arm.kind}`);
+            B.line(
+              `${r} = call ptr @${this.toDynHelper(arm)}(ptr ${p}) ; ${llvmCommentText(arm.kind)}`,
+            );
             B.terminate(`ret ptr ${r}`);
           }
         });
@@ -5746,14 +5753,14 @@ export class LlDyn {
       }
     }
     this.defs.push(
-      `define internal ptr @${name}(${this.valTy(t)} %v) ${FN_ATTRS} { ; to-dyn ${key}`,
+      `define internal ptr @${name}(${this.valTy(t)} %v) ${FN_ATTRS} { ; to-dyn ${llvmCommentText(key)}`,
       B.render(),
       `}`,
       ``,
     );
     if (sourceAccessor) {
       this.defs.push(
-        `define internal ptr @${sourceAccessor.name}(ptr %v, i1 %materialize) ${FN_ATTRS} { ; record source ${key}`,
+        `define internal ptr @${sourceAccessor.name}(ptr %v, i1 %materialize) ${FN_ATTRS} { ; record source ${llvmCommentText(key)}`,
         `entry:`,
         `  br i1 %materialize, label %snapshot, label %release`,
         `snapshot:`,
@@ -5864,7 +5871,7 @@ export class LlDyn {
     }
     B.terminate(`ret void`);
     this.defs.push(
-      `define internal void @${name}(ptr %dst, ptr %src) ${FN_ATTRS} { ; dyn-box settle adapter for promise<${key}>`,
+      `define internal void @${name}(ptr %dst, ptr %src) ${FN_ATTRS} { ; dyn-box settle adapter for promise<${llvmCommentText(key)}>`,
       B.render(),
       `}`,
       ``,
@@ -6832,6 +6839,7 @@ export class LlDyn {
     host.declare(`declare void @scr_jb_init(ptr)`);
     host.declare(`declare ptr @scr_jb_finish(ptr)`);
     host.declare(`declare void @scr_jb_puts(ptr, ptr)`);
+    host.declare(`declare void @scr_jb_put_str(ptr, ptr)`);
     host.declare(`declare void @scr_throw_error(i32, ptr)`);
     const B = new BlockBuilder();
     const kd = this.kindOf(B, "%d");
@@ -6858,7 +6866,9 @@ export class LlDyn {
     B.condBr(hasProp, lProp, lBare);
     B.startBlock(lProp);
     this.puts(B, buf, "Cannot destructure property '");
-    B.line(`call void @scr_jb_puts(ptr ${buf}, ptr %firstProp)`);
+    // %firstProp is an interned ScrStr: its byte length bounds the key, so
+    // a quoted key holding an embedded NUL keeps every byte in the message.
+    B.line(`call void @scr_jb_put_str(ptr ${buf}, ptr %firstProp)`);
     this.puts(B, buf, "' of '");
     B.line(`call void @scr_jb_puts(ptr ${buf}, ptr %spell)`);
     this.puts(B, buf, "' as it is ");
@@ -7370,7 +7380,7 @@ export class LlDyn {
       B.terminate(`ret ptr ${out}`);
     }
     this.defs.push(
-      `define internal ptr @${name}(ptr %c, ptr %args, ${host.sizeType} %argc) ${FN_ATTRS} { ; dyn call thunk for ${key}`,
+      `define internal ptr @${name}(ptr %c, ptr %args, ${host.sizeType} %argc) ${FN_ATTRS} { ; dyn call thunk for ${llvmCommentText(key)}`,
       B.render(),
       `}`,
       ``,
@@ -7559,7 +7569,7 @@ export class LlDyn {
         .join(", ")}]`,
       `@${sorted} = internal ${storage}global i1 false`,
       ``,
-      `define internal i32 @${symbol}_order(ptr %a, ptr %b) ${FN_ATTRS} { ; orders two ${what} rows by entry address`,
+      `define internal i32 @${symbol}_order(ptr %a, ptr %b) ${FN_ATTRS} { ; orders two ${llvmCommentText(what)} rows by entry address`,
       `entry:`,
       `  %x = load ptr, ptr %a`,
       `  %y = load ptr, ptr %b`,
@@ -7571,14 +7581,14 @@ export class LlDyn {
       `  ret i32 %order`,
       `}`,
       ``,
-      `define internal void @${table}_sort() cold noinline ${FN_ATTRS} { ; sorts the ${what} rows by entry address, once`,
+      `define internal void @${table}_sort() cold noinline ${FN_ATTRS} { ; sorts the ${llvmCommentText(what)} rows by entry address, once`,
       `entry:`,
       `  call void @qsort(ptr @${table}, ${S} ${count}, ${S} ptrtoint (ptr getelementptr ({ ptr, ptr }, ptr null, i32 1) to ${S}), ptr @${symbol}_order)`,
       `  store i1 true, ptr @${sorted}`,
       `  ret void`,
       `}`,
       ``,
-      `define internal ptr @${symbol}(ptr %v) ${FN_ATTRS} { ; ${description}`,
+      `define internal ptr @${symbol}(ptr %v) ${FN_ATTRS} { ; ${llvmCommentText(description)}`,
       `entry:`,
       `  %idp = getelementptr inbounds %ScrClosure, ptr %v, i64 0, i32 6`,
       `  %id = load ptr, ptr %idp`,
@@ -7639,7 +7649,7 @@ export class LlDyn {
     // The first box defines the table and its lookup.
     const table = this.closureNameTable()!;
     this.defs.push(
-      `define internal ptr @${name}(ptr %v) ${FN_ATTRS} { ; box ${key} into dyn with its own name`,
+      `define internal ptr @${name}(ptr %v) ${FN_ATTRS} { ; box ${llvmCommentText(key)} into dyn with its own name`,
       `entry:`,
       `  %n = call ptr @${table.symbol}(ptr %v)`,
       `  %r = call ptr @${box}(ptr %v, ptr %n)`,
@@ -7739,7 +7749,7 @@ export class LlDyn {
       });
     }
     this.defs.push(
-      `define internal ptr @${name}(ptr %v, ptr %fname) ${FN_ATTRS} { ; box ${key} into dyn`,
+      `define internal ptr @${name}(ptr %v, ptr %fname) ${FN_ATTRS} { ; box ${llvmCommentText(key)} into dyn`,
       `entry:`,
       ...through,
       `  %c = call ptr @scr_closure_retain_v(ptr %v)`,
@@ -8182,7 +8192,7 @@ export class LlDyn {
       ...(checkedRest ? ["ptr %rest"] : []),
     ].join(", ");
     this.defs.push(
-      `define internal ${retTy === "i1" ? "zeroext i1" : retTy} @${name}(${params}) ${FN_ATTRS} { ; dyn fn adapter to ${key}`,
+      `define internal ${retTy === "i1" ? "zeroext i1" : retTy} @${name}(${params}) ${FN_ATTRS} { ; dyn fn adapter to ${llvmCommentText(key)}`,
       B.render(),
       `}`,
       ``,

@@ -1196,7 +1196,7 @@ describe("runtime pack Intl capability", () => {
   test("a pack without ICU refuses Intl by target and names the packs that provide it", async () => {
     const { manifest } = await fixture(MACOS_ARM64_TARGET);
     expect(() => selectRuntimePackArtifacts(manifest, { ...BASE, intl: true }, "release")).toThrow(
-      /the macos-arm64 runtime pack has no Intl support: it carries no ICU, and only the linux-x64-gnu and macos-arm64 packs \(@scriptc\/runtime-linux-x64-gnu, @scriptc\/runtime-darwin-arm64\) provide Intl/,
+      /the macos-arm64 runtime pack has no Intl support: it carries no ICU, and only the linux-x64-gnu, macos-arm64 and macos-x64 runtime packs \(@scriptc\/runtime-linux-x64-gnu, @scriptc\/runtime-darwin-arm64, @scriptc\/runtime-darwin-x64\) provide Intl/,
     );
   });
 

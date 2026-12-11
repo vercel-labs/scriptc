@@ -442,9 +442,9 @@ test("Uint8ClampedArray stores clamp and round without a runtime call", () => {
   expect(validateModule(mod)).toEqual([]);
   const body = /^define internal [^\n]*@sc_bf_store[^]*?^}/m.exec(emitLlvmModule(mod))![0];
   expect(body).not.toContain("scr_bytes_to_u8_clamp");
-  expect(body).toMatch(/fcmp ogt double %\S+, 0\.0/);
-  expect(body).toMatch(/fcmp oge double %\S+, 255\.0/);
-  expect(body).toMatch(/fadd double %\S+, 0x4330000000000000/);
-  expect(body).toMatch(/fsub double %\S+, 0x4330000000000000/);
+  expect(body).toMatch(/call double @llvm\.maximumnum\.f64\(double %\S+, double 0\.0\)/);
+  expect(body).toMatch(/call double @llvm\.minnum\.f64\(double %\S+, double 255\.0\)/);
+  expect(body).toMatch(/call double @llvm\.roundeven\.f64\(double %\S+\)/);
+  expect(body).toMatch(/fptoui double %\S+ to i32/);
   expect(body).toMatch(/store i8 [^\n]*, align 1/);
 });

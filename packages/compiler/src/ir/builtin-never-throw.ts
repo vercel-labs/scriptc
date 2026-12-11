@@ -36,12 +36,14 @@ import { sourceMapNeverThrow } from "./builtin-never-throw/sourceMap.js";
 import { sqliteNeverThrow } from "./builtin-never-throw/sqlite.js";
 import { statWatcherNeverThrow } from "./builtin-never-throw/statWatcher.js";
 import { streamNeverThrow } from "./builtin-never-throw/stream.js";
+import { strNeverThrow } from "./builtin-never-throw/str.js";
 import { teNeverThrow } from "./builtin-never-throw/te.js";
 import { testNeverThrow } from "./builtin-never-throw/test.js";
 import { textNeverThrow } from "./builtin-never-throw/text.js";
 import { timersNeverThrow } from "./builtin-never-throw/timers.js";
 import { tlsNeverThrow } from "./builtin-never-throw/tls.js";
 import { utilNeverThrow } from "./builtin-never-throw/util.js";
+import { urlpatternNeverThrow } from "./builtin-never-throw/urlpattern.js";
 import { watchEventsNeverThrow } from "./builtin-never-throw/watchEvents.js";
 import { watcherNeverThrow } from "./builtin-never-throw/watcher.js";
 import { weakMapNeverThrow } from "./builtin-never-throw/weakMap.js";
@@ -100,12 +102,14 @@ export const NEVER_THROW_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   ...sqliteNeverThrow,
   ...statWatcherNeverThrow,
   ...streamNeverThrow,
+  ...strNeverThrow,
   ...teNeverThrow,
   ...testNeverThrow,
   ...textNeverThrow,
   ...timersNeverThrow,
   ...tlsNeverThrow,
   ...utilNeverThrow,
+  ...urlpatternNeverThrow,
   ...watchEventsNeverThrow,
   ...watcherNeverThrow,
   ...weakMapNeverThrow,

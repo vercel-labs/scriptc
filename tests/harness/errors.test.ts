@@ -158,9 +158,7 @@ Promise.reject(list[1]!);
 `,
     );
     expect(rejected.exitCode).toBe(1);
-    expect(rejected.stderr).toBe(
-      "Unhandled promise rejection: RangeError: rejected from a union\n",
-    );
+    expect(rejected.stderr).toBe("RangeError: rejected from a union\n");
   });
 
   test("toString's empty-half rules shape the line", async () => {
@@ -215,17 +213,20 @@ console.log("sync done");
     );
     expect(r.exitCode).toBe(1);
     expect(r.stdout).toBe("sync done\n");
-    expect(r.stderr).toBe("Unhandled promise rejection: RangeError: nobody awaits this\n");
+    expect(r.stderr).toBe("RangeError: nobody awaits this\n");
   });
 
   // A promise whose settled value is unknown rejects with the value the
-  // program passed; the report renders it like the uncaught path does.
+  // program passed: an Error reason prints its own name: message block, and
+  // anything else is wrapped in Node's UnhandledPromiseRejection error.
+  const wrappedRejection = (reason: string): string =>
+    `UnhandledPromiseRejection: This error originated either by throwing inside of an async function without a catch block, or by rejecting a promise which was not handled with .catch(). The promise rejected with the reason "${reason}".\n  code: 'ERR_UNHANDLED_REJECTION'\n`;
   test.each([
-    ["error", `reject(new Error("boom"))`, "Error: boom"],
+    ["error", `reject(new Error("boom"))`, "Error: boom\n"],
     [
       "subclass",
       `reject(new MyError("custom"))`,
-      "MyError: custom",
+      "MyError: custom\n",
       `class MyError extends Error {
   constructor(message: string) {
     super(message);
@@ -234,9 +235,9 @@ console.log("sync done");
 }
 `,
     ],
-    ["number", `reject(42)`, "42"],
-    ["string", `reject("plain")`, "plain"],
-    ["undefined", `reject()`, "undefined"],
+    ["number", `reject(42)`, wrappedRejection("42")],
+    ["string", `reject("plain")`, wrappedRejection("plain")],
+    ["undefined", `reject()`, wrappedRejection("undefined")],
   ])(
     "an unhandled checked-dynamic %s rejection renders its reason",
     async (name, call, reason, prelude = "") => {
@@ -248,7 +249,7 @@ console.log("sync done");
       );
       expect(r.exitCode).toBe(1);
       expect(r.stdout).toBe("sync done\n");
-      expect(r.stderr).toBe(`Unhandled promise rejection: ${reason}\n`);
+      expect(r.stderr).toBe(reason);
     },
   );
 
@@ -262,7 +263,7 @@ console.log("sync done");
     );
     expect(r.exitCode).toBe(1);
     expect(r.stdout).toBe("sync done\n");
-    expect(r.stderr).toBe("Unhandled promise rejection: TypeError: from resolvers\n");
+    expect(r.stderr).toBe("TypeError: from resolvers\n");
   });
 
   // A program that reads a stack trace keeps source frames in every
@@ -339,7 +340,7 @@ main();
     expect(r.exitCode).toBe(1);
     expect(r.stdout).toBe("2\n");
     expect(r.stderr).toMatch(
-      /^Unhandled promise rejection: TypeError: bad n 5\n    at load \(.*unhandled-rejection-frames\.ts:\d+:\d+\)\n$/,
+      /^TypeError: bad n 5\n    at load \(.*unhandled-rejection-frames\.ts:\d+:\d+\)\n$/,
     );
   });
 
@@ -356,7 +357,7 @@ new Promise((resolve, reject) => reject(make()));
     expect(r.exitCode).toBe(1);
     expect(r.stdout).toBe("3\n");
     expect(r.stderr).toMatch(
-      /^Unhandled promise rejection: Error: boom\n    at make \(.*unhandled-dyn-rejection-frames\.ts:\d+:\d+\)\n    at <anonymous> \(.*unhandled-dyn-rejection-frames\.ts:\d+:\d+\)\n    at .*unhandled-dyn-rejection-frames\.ts:\d+:\d+\n$/,
+      /^Error: boom\n    at make \(.*unhandled-dyn-rejection-frames\.ts:\d+:\d+\)\n    at <anonymous> \(.*unhandled-dyn-rejection-frames\.ts:\d+:\d+\)\n    at .*unhandled-dyn-rejection-frames\.ts:\d+:\d+\n$/,
     );
   });
 });
@@ -425,7 +426,7 @@ start();
     expect(r.exitCode).toBe(1);
     expect(located(r.stderr)).toBe(
       [
-        "Unhandled promise rejection: Error: rejected first",
+        "Error: rejected first",
         "    at start (located-rejection.ts:2:25)",
         "    at located-rejection.ts:4:1",
         "",
@@ -577,11 +578,7 @@ main();
     expect(r.exitCode).toBe(1);
     expect(r.stdout).toBe("2\n");
     expect(located(r.stderr)).toBe(
-      [
-        "Unhandled promise rejection: TypeError: bad n 2",
-        "    at load (located-async.ts:6:20)",
-        "",
-      ].join("\n"),
+      ["TypeError: bad n 2", "    at load (located-async.ts:6:20)", ""].join("\n"),
     );
   });
 
@@ -2100,7 +2097,7 @@ subtle.digest('SHA-256');
     expect(r.exitCode).toBe(1);
     expect(r.stdout).toBe("bound true\n");
     expect(r.stderr).toMatch(
-      /^Unhandled promise rejection: TypeError \[ERR_MISSING_ARGS\]: Failed to execute 'digest' on 'SubtleCrypto': 2 arguments required, but only 1 present\.\n$/,
+      /^TypeError \[ERR_MISSING_ARGS\]: Failed to execute 'digest' on 'SubtleCrypto': 2 arguments required, but only 1 present\.\n$/,
     );
   });
 

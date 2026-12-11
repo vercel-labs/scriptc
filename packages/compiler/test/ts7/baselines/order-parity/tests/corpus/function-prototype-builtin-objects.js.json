@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/function-prototype-builtin-objects.js"
+ ],
+ "diags": []
+}

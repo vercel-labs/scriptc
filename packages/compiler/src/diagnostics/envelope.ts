@@ -9,14 +9,15 @@
  *
  *   { schema: "scriptc-diagnostics", schemaVersion: 1, compilerVersion,
  *     command: "coverage" | "build", entry, success, phase, stats?,
- *     artifact?, groups: DiagnosticGroup[], diagnostics: LocatedDiagnostic[] }
+ *     artifact?, sidecar?, groups: DiagnosticGroup[],
+ *     diagnostics: LocatedDiagnostic[] }
  *
  * Additive changes (new optional fields, new categories or codes) keep the
  * version; renaming or removing a field, or changing a field's meaning,
  * bumps it. */
 import { readFileSync } from "node:fs";
 import { isTypePatchCode, type ScrDiagnostic } from "./diagnostic.js";
-import { isPerformanceCode } from "./dynamic-tier.js";
+import { entryDetail, isPerformanceCode } from "./dynamic-tier.js";
 import type { WasmModuleReport } from "../wasm/discover.js";
 
 export const DIAGNOSTICS_SCHEMA = "scriptc-diagnostics";
@@ -41,8 +42,8 @@ export type DiagnosticCategory =
  *  - preflight: before lowering (type checking, configuration, module graph)
  *  - reached: code the entry path reaches (fails a build)
  *  - unreached: code nothing on the entry path reaches (cannot fail a build)
- *  - deferred: a JavaScript statement that compiles to a throw of this
- *    diagnostic when it executes */
+ *  - deferred: a statement that compiles to a throw of this diagnostic, so it
+ *    reports only if it executes */
 export type DiagnosticScope = "preflight" | "reached" | "unreached" | "deferred";
 
 export interface SourcePosition {
@@ -67,9 +68,35 @@ export interface LocatedDiagnostic extends SourcePosition {
   hint: string;
   /** The id of the root-cause group this site belongs to. */
   group: string;
+  /** SC6101/SC6107 only: every named function, so a tool can attribute the
+   *  hint by file instead of reading the (truncated) message list. */
+  dynamicTier?: { entries: LocatedTierEntry[]; packages: LocatedTierUsage[] };
   /** Deferred scope only: the statement is module top-level code, so it
    * runs when its module loads. */
   startup?: true;
+}
+
+/** One function the untyped-code hint (SC6101/SC6107) names, with both the
+ *  human `where` text and the resolved location. Every named function is
+ *  listed here, including the ones the message itself truncates. */
+export interface LocatedTierEntry {
+  /** Display name (`advance`, `Parser.next`). */
+  name: string;
+  /** The declaration as the human message prints it (`runtime/sheets.ts:140`). */
+  where: string;
+  file: string;
+  line: number;
+  column: number;
+  /** Why the function likely runs often (`in a loop`), or null. */
+  hot: string | null;
+  /** The untyped construct, as the human message prints it after the colon. */
+  detail: string;
+}
+
+/** Untyped code the hint found in an npm package, with its function count. */
+export interface LocatedTierUsage {
+  name: string;
+  functions: number;
 }
 
 export interface DiagnosticGroup {
@@ -238,8 +265,12 @@ export interface DiagnosticsEnvelope {
     functionsSkipped: number;
     percentStatic: number;
   };
-  /** build only: the produced artifact path. */
+  /** build only: the produced artifact path. For a library build this is
+   * the archive (or the Wasm reactor). */
   artifact?: string;
+  /** build only: the contract sidecar written beside a library archive,
+   * present exactly when the profile declares a `sidecar` section. */
+  sidecar?: string;
   /** coverage only, when there are any: the checked dynamic slots
    * (localized failure, SC6104). */
   dynamicSlots?: (SourcePosition & {
@@ -341,6 +372,12 @@ export function categoryOf(diag: ScrDiagnostic): DiagnosticCategory {
   if (code === "SC0001") return diag.typeWorld === true ? "environment" : "invalid-source";
   if (code === "SC0003") return "invalid-source";
   if (code === "SC0002" || code === "SC0004" || code === "SC0016") return "environment";
+  // SC0005–SC0015 are the parser's early errors (duplicate lexical
+  // declarations, a private name used outside its class, 'await' used as an
+  // identifier in a keyword-await context, a strict-mode assignment to
+  // 'eval'/'arguments'): the source text itself is wrong, so there is
+  // nothing for scriptc to compile yet.
+  if (/^SC00(?:0[5-9]|1[0-5])$/.test(code)) return "invalid-source";
   if (/^SC[35]\d{3}$/.test(code)) return "environment";
   if (code === "SC8004" || code === "SC8005" || code === "SC8012") return "environment";
   if (isTypePatchCode(code)) return "environment";
@@ -460,12 +497,15 @@ export function locateDiagnostic(
   const end = locator.position(diag.loc.file, diag.loc.end);
   // What a source shadow inserted into the diagnostic's lines is not part
   // of the columns: they are the file's as written (ScrDiagnostic.inserted).
+  // Each end's line start is read once, from the column before any insertion
+  // is subtracted: the loop below mutates `pos.column`, so computing the
+  // start inside it would shift it rightward for the next insertion.
+  const ends = [
+    { pos: start, offset: diag.loc.start, lineStart: diag.loc.start - (start.column - 1) },
+    { pos: end, offset: diag.loc.end, lineStart: diag.loc.end - (end.column - 1) },
+  ] as const;
   for (const [at, length] of diag.inserted ?? []) {
-    for (const [pos, offset] of [
-      [start, diag.loc.start],
-      [end, diag.loc.end],
-    ] as const) {
-      const lineStart = offset - (pos.column - 1);
+    for (const { pos, offset, lineStart } of ends) {
       if (at >= lineStart && at < offset) pos.column -= Math.min(length, offset - at);
     }
   }
@@ -493,6 +533,28 @@ export function locateDiagnostic(
     message: diag.message,
     hint: hintOf(diag),
     group: groupId(diag, scope),
+    ...(diag.dynamicTier === undefined
+      ? {}
+      : {
+          dynamicTier: {
+            entries: diag.dynamicTier.entries.map((entry) => {
+              const at = locator.position(entry.loc.file, entry.loc.start);
+              return {
+                name: entry.name,
+                where: entry.where,
+                file: entry.loc.file,
+                line: at.line,
+                column: at.column,
+                hot: entry.hot,
+                detail: entryDetail(entry),
+              };
+            }),
+            packages: diag.dynamicTier.packages.map((pkg) => ({
+              name: pkg.name,
+              functions: pkg.functions,
+            })),
+          },
+        }),
     ...(scope === "deferred" && diag.startup === true ? { startup: true as const } : {}),
   };
 }
@@ -546,12 +608,14 @@ export function comparePositions(a: SourcePosition, b: SourcePosition): number {
 
 /** The versioned machine-readable form of a build's outcome
  * (`scriptc build --print=diagnostics`). Build diagnostics are all reached
- * (or preflight) errors; divergence warnings ride along on success. */
+ * (or preflight) errors; the warnings of a build that succeeds ride along,
+ * and the statements deferred to run time (SC6015) keep the deferred scope. */
 export function buildEnvelope(opts: {
   compilerVersion: string;
   entry: string;
   ok: boolean;
   artifact?: string;
+  sidecar?: string;
   diagnostics: readonly ScrDiagnostic[];
   warnings?: readonly ScrDiagnostic[];
   sourceTexts?: ReadonlyMap<string, string>;
@@ -572,7 +636,11 @@ export function buildEnvelope(opts: {
     opts.diagnostics.filter((d) => !preflight.includes(d)),
     "reached",
   );
-  add(opts.warnings ?? [], "reached");
+  add(opts.warnings?.filter((d) => d.code !== "SC6015") ?? [], "reached");
+  // A statement deferred to run time (SC6015) throws only when it runs, so it
+  // keeps the deferred scope the coverage envelope gives it, along with the
+  // `startup` flag of module top-level code.
+  add(opts.warnings?.filter((d) => d.code === "SC6015") ?? [], "deferred");
   return {
     schema: DIAGNOSTICS_SCHEMA,
     schemaVersion: DIAGNOSTICS_SCHEMA_VERSION,
@@ -588,6 +656,7 @@ export function buildEnvelope(opts: {
           ? "native"
           : "compile",
     ...(opts.artifact === undefined ? {} : { artifact: opts.artifact }),
+    ...(opts.sidecar === undefined ? {} : { sidecar: opts.sidecar }),
     groups,
     diagnostics: located,
   };

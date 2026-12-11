@@ -552,14 +552,12 @@ double scr_bytes_byte_len(const ScrBytes *b) {
   return (double)(b->len * scr_bytes_elem_size(b->elem));
 }
 
-#ifdef SCR_JS_OBJECT_MODEL
 /* The mutable-buffers registry's table (scr_js_buffers.c, the optional
  * unit a `mutableBuffers` program links). NULL until scr_js_buffers_arm
  * installs it, so a program without the fact pays one pointer test in front
- * of the view hooks below and links no registry at all. */
+ * of the view hooks below and links no registry at all. Defined in every
+ * build: scr_wasm.c is built once and asks the unit the program links. */
 SCR_TL const ScrJsBufferOps *scr_js_buffer_ops;
-
-#endif
 
 #ifdef SCR_JS_OBJECT_MODEL
 /* Records a view in the registry when the program may move buffers. */

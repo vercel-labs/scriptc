@@ -18,6 +18,8 @@
     "tests/test262/**",
     "benchmarks/**",
     "examples/**",
+    "frontends/**",
+    "conformance/**",
   ],
   "rules": {
     // Sparse capacity and snapshot iteration are intentional; review these rewrites manually.
@@ -114,6 +116,10 @@
                   "keyedHelperName",
                   "contentDigest",
                   "lowerToIr",
+                  // The lowering driver selects the sharded build here
+                  // (lowering/sharded-build.ts); it is the same pipeline
+                  // entry the single-pass build calls.
+                  "lowerSharded",
                   // The member census (builtin-module-members.ts) imports
                   // only its generated table, never the lowering graph:
                   // program.ts links a builtin's named imports against it.
@@ -387,6 +393,7 @@
         "packages/compiler/src/backend/may-throw.test.ts",
         "packages/compiler/src/backend/stack-observations.test.ts",
         "packages/compiler/src/backend/tree-classes.test.ts",
+        "packages/compiler/src/backend/unused-module-inits.test.ts",
         "packages/compiler/src/ir/**",
         "packages/compiler/src/library/*.test.ts",
         "packages/compiler/test/**",

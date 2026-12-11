@@ -745,12 +745,48 @@ function lowerExprInner(lowerer: Lowerer, expr: ts.Expression): IrExpr {
         const armed = withNull === null ? null : (lowerer.withUndefinedArmOf(withNull) ?? withNull);
         return armed !== null ? lowerer.coerceToExpected(inner, armed) : inner;
       }
-      if (asserted !== null && numericAssertionType(lowerer, asserted))
-        // ToNumber with the missing key answered as NaN on the inline fast
-        // path (js.toNumberOrNaN), so the read stays unboxed: a present
+      if (
+        asserted !== null &&
+        numericAssertionType(lowerer, asserted) &&
+        numericDictionaryReadConsumer(lowerer, expr)
+      )
+        // A numeric consumer (arithmetic, Math.*, a number-typed parameter)
+        // gets ToNumber with the missing key answered as NaN on the inline
+        // fast path (js.toNumberOrNaN), so the read stays unboxed: a present
         // number unboxes in place, `undefined` is NaN and `null` is 0,
-        // exactly what the arithmetic computes.
+        // exactly what the arithmetic computes. Every other consumer keeps
+        // the runtime value; a string slot must never receive a NaN.
         return { kind: "libCall", fn: "dyn.toNumberOrNaN", args: [inner], type: F64, loc };
+      return inner;
+    }
+    // The same reader through a receiver that lowers straight to the index
+    // value's undefined-bearing union (an annotated dictionary local, an
+    // interface or type literal with a string or numeric index signature):
+    // `!` performs no check there either, so a missing key reaches a value
+    // consumer as undefined (typeof answers "undefined", String() prints it,
+    // a binding keeps the arm for its later uses) and a numeric consumer as
+    // NaN (undefined + n). Arrays, typed arrays and strings keep their own
+    // asserted-read handling even though the checker gives them an index
+    // signature too.
+    if (
+      inner.type.kind === "union" &&
+      !assertionIsStoreReceiver(expr) &&
+      assertedDictionaryReceiverIsPlainDictionary(lowerer, expr.expression) &&
+      assertedDictionaryRead(lowerer, expr.expression)
+    ) {
+      if (assertedDictionaryReadUse(lowerer, expr) === "raw") return inner;
+      const asserted = lowerer.mapTypeOf(lowerer.typeOf(expr));
+      if (
+        asserted !== null &&
+        numericAssertionType(lowerer, asserted) &&
+        numericDictionaryReadConsumer(lowerer, expr)
+      ) {
+        const numeric = lowerPrimitiveUnionNumber(lowerer, inner, expr, loc);
+        if (numeric !== null) return numeric;
+      }
+      // Any other slot (a string, object or boolean parameter) keeps the
+      // union: its own coercion runs the checked extraction, so a string
+      // slot never receives a NaN.
       return inner;
     }
     if (inner.type.kind === "union") {
@@ -1445,6 +1481,31 @@ function isEqualityOperand(node: ts.Expression): boolean {
   );
 }
 
+/** Whether a non-null assertion is the receiver of a keyed or member write
+ * (`d[k]!["x"] = v`, `d[k]!.x = v`, `delete d[k]!.x`). The assertion there
+ * is a destination, not an observation: the store needs the present record,
+ * so the missing-element union the read lowers to must be extracted. */
+function assertionIsStoreReceiver(node: ts.NonNullExpression): boolean {
+  let outer: ts.Expression = node;
+  while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
+  const parent = outer.parent;
+  if (!ts.isElementAccessExpression(parent) && !ts.isPropertyAccessExpression(parent)) return false;
+  // Only the access's receiver is the store's destination. The same
+  // assertion can be its computed key (`obj[record[k]!] = v`), which is a
+  // value the write converts, not the receiver.
+  if (parent.expression !== outer) return false;
+  let target: ts.Node | undefined = parent.parent;
+  while (
+    target !== undefined &&
+    (ts.isParenthesizedExpression(target) || ts.isNonNullExpression(target))
+  )
+    target = target.parent;
+  return (
+    (ts.isBinaryExpression(target) && target.left === parent) ||
+    (ts.isDeleteExpression(target) && target.expression === parent)
+  );
+}
+
 /** Whether `xs[i]!` lands where an absent element's undefined is
  * representable: array storage (a literal element, a push/unshift
  * argument, an element assignment — arrays record the undefined state),
@@ -1457,6 +1518,26 @@ export function assertedElementKeepsUndefined(
   let outer: ts.Expression = node;
   while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
   const parent = outer.parent;
+  // A keyed or member write's receiver is a destination, not an
+  // observation: the store needs the present record, so the assertion is
+  // extracted instead of keeping the missing-element union the store
+  // lowering has no receiver for.
+  if (
+    (ts.isElementAccessExpression(parent) || ts.isPropertyAccessExpression(parent)) &&
+    parent.expression === outer
+  ) {
+    let target: ts.Node | undefined = parent.parent;
+    while (
+      target !== undefined &&
+      (ts.isParenthesizedExpression(target) || ts.isNonNullExpression(target))
+    )
+      target = target.parent;
+    if (
+      (ts.isBinaryExpression(target) && target.left === parent) ||
+      (ts.isDeleteExpression(target) && target.expression === parent)
+    )
+      return false;
+  }
   if (ts.isArrayLiteralExpression(parent)) return true;
   // An equality test observes the missing element itself.
   if (
@@ -2115,6 +2196,22 @@ function assertedDictionaryRead(lowerer: Lowerer, node: ts.Expression): boolean 
   return assertedDictionaryReadType(lowerer, node) !== null;
 }
 
+/** Whether the receiver of an asserted element read is a plain dictionary
+ * (an object with an index signature) rather than an array, typed array or
+ * string, whose reads keep their own asserted-read handling. */
+function assertedDictionaryReceiverIsPlainDictionary(
+  lowerer: Lowerer,
+  node: ts.Expression,
+): boolean {
+  let read = node;
+  while (ts.isParenthesizedExpression(read)) read = read.expression;
+  if (!ts.isElementAccessExpression(read) && !ts.isPropertyAccessExpression(read)) return false;
+  const receiverType = lowerer.typeOf(read.expression);
+  if (lowerer.checker.isArrayType(receiverType)) return false;
+  const kind = lowerer.mapTypeOf(receiverType)?.kind;
+  return kind !== "bytes" && kind !== "string";
+}
+
 /** The declared index-signature value type of a dictionary read, or null
  * when `node` is not one. The runtime value may be absent (undefined) or the
  * index value's own null arm whatever the assertion claims. */
@@ -2141,6 +2238,10 @@ function assertedDictionaryReadUse(lowerer: Lowerer, expr: ts.NonNullExpression)
   // typeof answers "undefined"), as Node does.
   if (ts.isPropertyAssignment(parent) && parent.initializer === outer) return "raw";
   if (ts.isShorthandPropertyAssignment(parent)) return "raw";
+  // A binding holds the runtime value: a missing read keeps its undefined
+  // arm, so a later typeof, string conversion or arithmetic observes
+  // undefined as Node does instead of a NaN the declarator made.
+  if (ts.isVariableDeclaration(parent) && parent.initializer === outer) return "raw";
   if (ts.isCallExpression(parent) && parent.arguments.nodes.includes(outer)) {
     const callee = parent.expression;
     if (
@@ -2171,7 +2272,26 @@ function assertedDictionaryReadUse(lowerer: Lowerer, expr: ts.NonNullExpression)
   return "number";
 }
 
-function convertingUseOf(
+/** Whether the consumer of an asserted dictionary read applies a numeric
+ * conversion itself: arithmetic and the numeric unary operators, Math.*
+ * calls, or a parameter typed exactly number. A call argument in any other
+ * slot — a string, object or boolean parameter, or a number | undefined
+ * parameter that can hold the absence — keeps the read's union so the
+ * slot's own coercion runs, as it did before the direct lowering; a string
+ * slot must never receive a NaN and a slot that can hold undefined keeps
+ * it. */
+function numericDictionaryReadConsumer(lowerer: Lowerer, expr: ts.NonNullExpression): boolean {
+  if (convertingUseOf(lowerer, expr) === "number") return true;
+  let outer: ts.Expression = expr;
+  while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
+  const parent = outer.parent;
+  if (!ts.isCallExpression(parent) || !parent.arguments.nodes.includes(outer)) return false;
+  const contextual = lowerer.checker.getContextualType(outer);
+  if (contextual === undefined) return false;
+  return lowerer.mapTypeOf(contextual)?.kind === "f64";
+}
+
+export function convertingUseOf(
   lowerer: Lowerer,
   expr: ts.NonNullExpression,
 ): "number" | "string" | "value" | null {

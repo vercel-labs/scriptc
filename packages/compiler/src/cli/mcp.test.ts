@@ -12,7 +12,35 @@ type JsonObject = Record<string, unknown>;
 
 const scratch = mkdtempSync(join(tmpdir(), "scriptc-mcp-test-"));
 const declaration = join(scratch, "host.d.ts");
+const envelope = join(scratch, "envelope.json");
+const ffiManifest = join(scratch, "ffi.json");
 writeFileSync(declaration, "export declare const value: number;\n");
+writeFileSync(ffiManifest, JSON.stringify({ ffi_format: 7, functions: [] }));
+writeFileSync(
+  envelope,
+  JSON.stringify({
+    format: "scriptc-ir",
+    formatVersion: 1,
+    irVersion: 17,
+    runtimeAbi: { min: 54, max: 54 },
+    capabilities: ["core-static"],
+    module: {
+      irVersion: 17,
+      sourceFile: "toy.toy",
+      entry: "main",
+      functions: [
+        {
+          name: "main",
+          params: [],
+          locals: [],
+          returnType: { kind: "void" },
+          body: [],
+          loc: { file: "toy.toy", start: 0, end: 0 },
+        },
+      ],
+    },
+  }),
+);
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 
 beforeEach(() => {
@@ -77,6 +105,7 @@ async function dispatch(argv: string[], platform?: string): Promise<Reached | nu
 
 const SAMPLES: Record<string, Json> = {
   file: join(scratch, "main.ts"),
+  envelope,
   package: "commander",
   selector: "HelpContext.helpWidth",
   type: "| undefined",
@@ -94,7 +123,7 @@ const SAMPLES: Record<string, Json> = {
   emit_lowered: join(scratch, "main.lowered"),
   from_lowered: join(scratch, "main.lowered"),
   from_lowered_accept: ["compiler"],
-  ffi: join(scratch, "ffi.json"),
+  ffi: ffiManifest,
   npm_static: ["auto"],
   define: ['process.env.NODE_ENV="production"'],
   external_types: [`host-module=${declaration}`],
@@ -106,6 +135,7 @@ const SAMPLES: Record<string, Json> = {
   node: process.execPath,
   wasm: [join(scratch, "module.wasm")],
   range: "^1.0.0",
+  debug: "line-tables",
   profile: join(scratch, "profile.json"),
   fail_on: "blockers",
   coverage: "reached",

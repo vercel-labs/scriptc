@@ -63,6 +63,38 @@ Validation runs after the envelope is parsed and before any code generation. It 
 
 A construct the compiler reserves for its own lowering is refused with `SC3014` before the semantic pass. A module that fails any pass produces no object and no executable.
 
+A capped fuzzer keeps this rule honest. Its seeds are the compiler's own IR for a handful of corpus programs, one per feature group. It mutates them and requires every module the validator accepts to reach LLVM emission without an error; a validator crash, or a validator-accepted module that emission rejects, fails the CI job. The run is seeded and capped by both iterations and wall-clock time.
+
+## Building from IR
+
+The stable entry is `buildFromIr` in `@scriptc/experimental/ir`. It takes the envelope as UTF-8 text or as a `Uint8Array` (either encoding) and returns a native binary by default, or an object with `outputKind: "obj"`.
+
+```ts
+import { buildFromIr } from "@scriptc/experimental/ir";
+
+const result = await buildFromIr(envelopeText, { outPath: "out/program" });
+if (!result.ok) {
+  for (const diagnostic of result.diagnostics)
+    console.error(
+      `${diagnostic.code}: ${diagnostic.message}` +
+        (diagnostic.irPath ? ` (at ${diagnostic.irPath})` : ""),
+    );
+}
+```
+
+`buildFromIr` returns `{ ok: false, diagnostics }` for every refusal, including a malformed envelope, a schema or semantic violation, an incompatible runtime ABI, and a later pipeline failure. Each diagnostic has a `code`, a `message`, an optional `irPath`, and the optional `file`/`start`/`end` of the IR node. It does not throw for invalid input and it writes no artifact for a refused build. `parseIrEnvelope` and `validateExternalEnvelope` expose the two stages on their own, and `moduleCapabilities` reports the capability groups a module uses so the envelope can declare them.
+
+The command line takes the same envelope:
+
+```console
+$ scriptc build-ir envelope.json -o out/program
+$ scriptc build-ir envelope.json --emit=obj -o out/program.o
+```
+
+Options are a subset of `scriptc build`: `--optimization`, `--strip`, `--static`, `--windows-subsystem`, `--target-cpu`, `--sanitize`, and `--ffi` for a module that declares the `ffi` capability.
+
+A worked producer for a toy language (arithmetic, a loop, strings, and a struct) is in `examples/external-ir`. It emits modules with the exported IR types, states their capabilities, and builds them through the same entry. It is type-checked in CI.
+
 ## Versioning
 
 Every version and extension field fails closed.

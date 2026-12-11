@@ -1,0 +1,66 @@
+name: External IR fuzz
+
+# Mutates the compiler's own IR for a handful of corpus programs and holds
+# every candidate to one rule: a module the external validator accepts must
+# emit LLVM without throwing. A refused module is the intended outcome for a
+# mutation; a validator crash or an accepted module the emitter crashes on
+# fails the job and leaves the envelope under .scriptc/ir-fuzz.
+#
+# The corpus is regenerated from compiler output with --check, so a fixture
+# that no longer matches what the compiler lowers (or a corpus program that
+# stopped lowering) fails here too. The run is seeded and capped by both
+# iterations and wall-clock seconds (scripts/fuzz-ir.mjs).
+on:
+  pull_request:
+    paths:
+      - "packages/compiler/src/ir/**"
+      - "packages/compiler/src/backend/llvm/**"
+      - "scripts/fuzz-ir.mjs"
+      - "scripts/generate-ir-fuzz-corpus.mjs"
+      - "tests/fixtures/external-ir/**"
+      - ".github/workflows/ir-fuzz.yml"
+  schedule:
+    # Nightly, after the generative lanes.
+    - cron: "41 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fuzz:
+    if: github.repository == 'vercel-labs/scriptc'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 11.1.3
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # The corpus generator runs the CLI's --emit=ir path; the fuzzer
+      # imports the compiler's IR modules and emitter directly.
+      - run: pnpm --filter @scriptc/compiler --filter scriptc build
+      - name: Type-check the worked producer
+        run: node packages/compiler/node_modules/tsc-ts/bin/tsc-ts.js -p examples/external-ir/tsconfig.json
+      - name: The fixtures match what the compiler lowers
+        run: node scripts/generate-ir-fuzz-corpus.mjs --check
+      - name: Fuzz
+        run: node scripts/fuzz-ir.mjs --iterations 800 --seconds 150
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: failure()
+        with:
+          name: ir-fuzz
+          path: .scriptc/ir-fuzz
+          include-hidden-files: true
+          retention-days: 14

@@ -1379,13 +1379,12 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
         loc,
       );
     }
-    // `this instanceof Glob` in a JavaScript constructor function: the
-    // function's prototype against the value's prototype chain.
-    if (
-      constructor?.type.kind === "func" &&
-      isJsSourceFile(ts.getSourceFileOfNode(expr)) &&
-      lowerer.dynConvertible(constructor.type)
-    ) {
+    // `value instanceof F` for a function value (a typed function
+    // declaration or expression included): Node's OrdinaryHasInstance over
+    // the function's CURRENT `prototype` — a writable slot a program may
+    // replace, so the answer comes from the value at run time, never from
+    // the static class graph.
+    if (constructor?.type.kind === "func" && lowerer.dynConvertible(constructor.type)) {
       const value = lowerer.coerceInto(expr.left, lowerer.lowerExpr(expr.left), DYN);
       return {
         kind: "libCall",
@@ -1670,6 +1669,12 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
           arm.kind === "set" ||
           arm.kind === "record" ||
           arm.kind === "array" ||
+          // A Date is the scalar date kind, not a class instance: a
+          // compiled Date carries its time value and holds no per-class
+          // layout, so it is never an instance of a program class (a
+          // declared class extending Date is an object-kind arm of its
+          // own, with the prototype test below).
+          arm.kind === "date" ||
           arm.kind === "f64" ||
           arm.kind === "string" ||
           arm.kind === "bool" ||

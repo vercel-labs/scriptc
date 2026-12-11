@@ -25,9 +25,20 @@
  * construct reserved for the compiler's own lowering. */
 import type { IrInputEnvelope } from "./external-format.js";
 import { IR_CAPABILITIES, MAX_IR_NESTING_DEPTH, type IrCapability } from "./external-format.js";
+import { analyzeWasm } from "../wasm/binary.js";
+import { decodeBase64 } from "../wasm/base64.js";
 import { IR_SCHEMA } from "./codec.generated.js";
 import { libFnSignature } from "./builtin-signatures.js";
-import type { IrFunction, IrModule, SrcLoc } from "./ir.js";
+import {
+  RUNTIME_EMITTER_CLASS,
+  RUNTIME_ERROR_CLASSES,
+  RUNTIME_EVENT_CLASS,
+  RUNTIME_EVENT_TARGET_CLASS,
+  RUNTIME_STREAM_CLASSES,
+  type IrFunction,
+  type IrModule,
+  type SrcLoc,
+} from "./ir.js";
 import type { IrSchemaField, IrSchemaNode, IrSchemaValue } from "./schema.js";
 import { validateModule } from "./validate.js";
 import { firstDynamicOperation } from "./tiers.js";
@@ -500,6 +511,44 @@ function validateCapabilityUses(walk: Walk, declared: readonly string[]): void {
 }
 
 /** Refuse fields the compiler reserves for its own lowering. */
+/** An external module's WebAssembly bytes must pass the same decoder and
+ * validator the frontend runs before any translation sees them. Without
+ * this, a producer-controlled local count reaches translateWasmModule,
+ * which allocates from it. The cap bounds the work this validation can be
+ * asked to do. */
+const MAX_EXTERNAL_WASM_BYTES = 64 * 1024 * 1024;
+
+function validateWasmModules(walk: Walk, mod: IrModule): void {
+  const modules = mod.wasmModules;
+  if (modules === undefined) return;
+  for (let index = 0; index < modules.length; index++) {
+    const module = modules[index]!;
+    const path = `$.module.wasmModules[${index}]`;
+    const bytes = decodeBase64(module.bytes);
+    if (bytes === null) {
+      issue(walk, "SC3012", "wasm module bytes are not valid base64", `${path}.bytes`);
+      continue;
+    }
+    if (bytes.length > MAX_EXTERNAL_WASM_BYTES) {
+      issue(
+        walk,
+        "SC3012",
+        `wasm module is ${bytes.length} bytes; the external IR limit is ${MAX_EXTERNAL_WASM_BYTES}`,
+        `${path}.bytes`,
+      );
+      continue;
+    }
+    const summary = analyzeWasm(bytes);
+    if (summary.status !== "valid")
+      issue(
+        walk,
+        "SC3012",
+        `wasm module is ${summary.status}${summary.error === null ? "" : `: ${summary.error}`}`,
+        path,
+      );
+  }
+}
+
 function validateRefusals(walk: Walk, mod: IrModule): void {
   for (const [field, reason] of INTERNAL_MODULE_FIELDS) {
     if (mod[field] !== undefined) issue(walk, "SC3014", reason, `$.module.${String(field)}`);
@@ -564,6 +613,29 @@ function validateRuntimeSymbols(walk: Walk, mod: IrModule): void {
   };
   for (let index = 0; index < mod.functions.length; index++)
     walkSymbols(mod.functions[index]!.body, `$.module.functions[${index}].body`);
+}
+
+/** A `runtime` class must be one whose layout the backend provides. */
+function validateRuntimeClasses(walk: Walk, mod: IrModule): void {
+  for (let index = 0; index < (mod.classes?.length ?? 0); index++) {
+    const cls = mod.classes![index]!;
+    if (cls.runtime !== true) continue;
+    if (
+      RUNTIME_ERROR_CLASSES.has(cls.name) ||
+      RUNTIME_STREAM_CLASSES.has(cls.name) ||
+      cls.name === RUNTIME_EMITTER_CLASS ||
+      cls.name === RUNTIME_EVENT_TARGET_CLASS ||
+      cls.name === RUNTIME_EVENT_CLASS
+    )
+      continue;
+    issue(
+      walk,
+      "SC3012",
+      `runtime class ${JSON.stringify(cls.name)} is not one this compiler provides`,
+      `$.module.classes[${index}].name`,
+      cls.loc,
+    );
+  }
 }
 
 /** Code units a name or a path may not carry: they would end a line or a
@@ -741,9 +813,12 @@ export function validateExternalEnvelope(
       noteModuleUses(walk, envelope.module);
       validateCapabilityUses(walk, envelope.capabilities);
       validateRefusals(walk, envelope.module);
+      validateRuntimeClasses(walk, envelope.module);
+
       validateControlCharacters(walk, envelope.module);
       validateEntry(walk, envelope.module);
       validateTiers(walk, envelope.module);
+      validateWasmModules(walk, envelope.module);
       validateRuntimeSymbols(walk, envelope.module);
       semanticDiagnostics(walk, envelope.module);
     }

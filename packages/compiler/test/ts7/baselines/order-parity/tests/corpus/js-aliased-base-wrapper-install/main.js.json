@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/js-aliased-base-wrapper-install/base.js",
+  "<repo>/tests/corpus/js-aliased-base-wrapper-install/main.js"
+ ],
+ "diags": []
+}

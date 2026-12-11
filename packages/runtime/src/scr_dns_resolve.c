@@ -2109,28 +2109,73 @@ ScrDyn *scr_dns_resolver_new(const ScrDyn *options, bool promises) {
 }
 
 static ScrDyn *scr_dns_resolver_new_plain(const ScrDyn *options, bool promises) {
-  /* { ...options } — only an object contributes members. */
-  const ScrDyn *o = options != NULL && options->kind == SCR_DYN_OBJ ? options : NULL;
-  const ScrDyn *timeout = o ? scr_dyn_obj_get(o, "timeout", 7) : NULL;
-  const ScrDyn *tries = o ? scr_dyn_obj_get(o, "tries", 5) : NULL;
-  const ScrDyn *max_timeout = o ? scr_dyn_obj_get(o, "maxTimeout", 10) : NULL;
-  double t = -1, tr = 4, mt = 0;
-  if (timeout != NULL && timeout->kind != SCR_DYN_UNDEF) {
-    if (!scr_dnsq_int32(timeout, "options.timeout", -1, 2147483647)) return NULL;
-    t = timeout->v.num + 0; /* -0 → +0 */
+  /* Node validates each member off its own `{ ...options }` copy, in timeout,
+   * tries, maxTimeout order. Every own enumerable accessor runs once per copy,
+   * in the object's own key order: three times when all three validators pass,
+   * fewer when one throws. The first copy or validator that throws is the
+   * constructor's answer, and prototype-only or non-enumerable members are
+   * never read. A proxy has no spread path in this runtime, so it keeps the
+   * fallback that contributes no members. A primitive (a string's index keys
+   * included) has no member these validators read and no accessor to run, so
+   * it is never copied. */
+  static const struct {
+    const char *name;
+    size_t len;
+    const char *label;
+    double min, max;
+  } members[] = {
+      {"timeout", 7, "options.timeout", -1, 2147483647},
+      {"tries", 5, "options.tries", 1, 2147483647},
+      {"maxTimeout", 10, "options.maxTimeout", 0, 4294967295.0},
+  };
+  const ScrDyn *source = NULL;
+  if (options != NULL) {
+    switch (options->kind) {
+      case SCR_DYN_NULL:
+      case SCR_DYN_UNDEF:
+      case SCR_DYN_BOOL:
+      case SCR_DYN_NUM:
+      case SCR_DYN_STR:
+      case SCR_DYN_BIGINT:
+      case SCR_DYN_SYMBOL:
+      case SCR_DYN_PROXY:
+        break;
+      default:
+        source = options;
+        break;
+    }
   }
-  if (tries != NULL && tries->kind != SCR_DYN_UNDEF) {
-    if (!scr_dnsq_int32(tries, "options.tries", 1, 2147483647)) return NULL;
-    tr = tries->v.num;
-  }
-  if (max_timeout != NULL && max_timeout->kind != SCR_DYN_UNDEF) {
-    if (!scr_dnsq_int32(max_timeout, "options.maxTimeout", 0, 4294967295.0)) return NULL;
-    mt = max_timeout->v.num;
+  double values[] = {-1, 4, 0};
+  for (size_t i = 0; i < sizeof members / sizeof members[0]; i++) {
+    ScrDyn *copy = NULL;
+    ScrDyn *value = NULL;
+    if (source != NULL) {
+      copy = scr_dyn_new_obj();
+      ScrDyn *copied = scr_dyn_copy_data_properties(copy, source);
+      scr_dyn_release(copied);
+      if (scr_exc_pending()) {
+        scr_dyn_release(copy);
+        return NULL;
+      }
+      const ScrDyn *member = scr_dyn_obj_get(copy, members[i].name, members[i].len);
+      if (member != NULL) value = scr_dyn_retain((ScrDyn *)member);
+      scr_dyn_release(copy);
+    }
+    if (value != NULL && value->kind != SCR_DYN_UNDEF) {
+      bool ok = scr_dnsq_int32(value, members[i].label, members[i].min, members[i].max);
+      /* Node's timeout and maxTimeout validators coerce -0 to +0; tries can
+       * only be >= 1 by the time it is used. */
+      if (ok) values[i] = value->v.num + 0;
+      scr_dyn_release(value);
+      if (!ok) return NULL;
+    } else {
+      scr_dyn_release(value);
+    }
   }
   ScrDnsResolver *r = scr_dnsr_new(promises);
-  r->timeout = (int)t;
-  r->tries = (int)tr;
-  r->max_timeout = (unsigned)mt;
+  r->timeout = (int)values[0];
+  r->tries = (int)values[1];
+  r->max_timeout = (unsigned)values[2];
   ScrDyn *handle = scr_dyn_new_handle(r, promises ? SCR_DYNH_DNS_RESOLVER_PROMISES : SCR_DYNH_DNS_RESOLVER);
   scr_dnsr_release(r); /* the handle's reference is the only one */
   return handle;

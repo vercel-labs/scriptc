@@ -1,5 +1,16 @@
 import { defaultExportSymbolOf } from "./lower-modules.js";
 import { callReturnsReceiverFreeRecord, recordBindingIsRewritten } from "./receiver-reads.js";
+import {
+  assertionInitializerOf,
+  lenientCastTarget,
+  lenientDynCastBinding,
+  recordLenientCastStorage,
+} from "./dyn-cast-bindings.js";
+import {
+  dynCastValue,
+  freshDynSource,
+  noteDoubleAssertionWarning,
+} from "./expressions/narrowing.js";
 import { funcTypeFromParamShapes } from "./call-signatures.js";
 import {
   cjsEsModuleStampObjectWrite,
@@ -93,7 +104,11 @@ import {
   lowerRecordMemberDelete,
 } from "./expressions/erased-delete.js";
 import { declaresHoistedBinding, staticCondition } from "./static-typeof.js";
-import { conditionRunsNothing, constantCondition } from "./constant-conditions.js";
+import {
+  conditionRunsNothing,
+  constantCondition,
+  pureConstantCondition,
+} from "./constant-conditions.js";
 import {
   builtinPolyfillGuard,
   isBuiltinPolyfillEarlyExit,
@@ -456,7 +471,7 @@ import { fencePerfEntryKeyWalk } from "./builtins/performance.js";
 import { fenceX509KeyWalk } from "./builtins/x509.js";
 import { classGeneratorIterable } from "./class-iterables.js";
 import { iterableUnionOf, lowerForOfIterable } from "./iterable-values.js";
-import { refuseDefinedEnvWrite } from "./builtins/environment.js";
+import { refuseDefinedEnvKey, refuseDefinedEnvWrite } from "./builtins/environment.js";
 import { sharedInitFlagStores } from "./lower-shared-modules.js";
 import { declaredTupleRestStart } from "./tuple-rest.js";
 import { guessedOverloadValue } from "./overload-choice.js";
@@ -2777,7 +2792,15 @@ export function lowerStmt(lowerer: Lowerer, stmt: ts.Statement): IrStmt | IrStmt
     if (first && ts.getCombinedModifierFlags(first) & ts.ModifierFlags.Ambient) return null;
     return lowerer.lowerVarStatement(stmt);
   }
-  if (ts.isExpressionStatement(stmt)) return lowerer.lowerExprStatement(stmt.expression);
+  if (ts.isExpressionStatement(stmt)) {
+    // A package-installed prototype member lowered to a static class
+    // method (prototype-augmentation.ts): the class carries it now, so the
+    // runtime installation would only add the same function twice.
+    const call = withoutParentheses(stmt.expression);
+    if (ts.isCallExpression(call) && lowerer.installedPrototypeDefines.has(call))
+      return { kind: "block", body: [], loc: locOf(stmt) };
+    return lowerer.lowerExprStatement(stmt.expression);
+  }
   // `export default <expr>` (top-level only — preflight admitted it):
   // the assignment of the module's pre-registered `default` global.
   if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
@@ -2802,7 +2825,7 @@ export function lowerStmt(lowerer: Lowerer, stmt: ts.Statement): IrStmt | IrStmt
       stmt.elseStatement,
       declaresHoistedBinding,
     );
-    const cond: IrExpr =
+    const lowerTest = (): IrExpr =>
       polyfill === null || !polyfill.pure
         ? lowerer.lowerCondition(test)
         : { kind: "boolLit", value: polyfill.value, type: BOOL, loc: locOf(test) };
@@ -2819,6 +2842,13 @@ export function lowerStmt(lowerer: Lowerer, stmt: ts.Statement): IrStmt | IrStmt
       const taken = decided ? stmt.thenStatement : stmt.elseStatement;
       const untaken = decided ? stmt.elseStatement : stmt.thenStatement;
       if (untaken === undefined || !declaresHoistedBinding(untaken)) {
+        // A condition that is pure as well as constant (pureConstantCondition)
+        // runs nothing: lowering it would only rebuild the literal it already
+        // answers, so it is decided before the test lowers.
+        const pure = constant !== null && pureConstantCondition(lowerer, test);
+        const cond: IrExpr = pure
+          ? { kind: "boolLit", value: decided, type: BOOL, loc: locOf(test) }
+          : lowerTest();
         const arm = taken === undefined ? [] : lowerer.lowerScopedBlock(taken);
         const folded: IrStmt =
           constant !== null
@@ -2835,6 +2865,7 @@ export function lowerStmt(lowerer: Lowerer, stmt: ts.Statement): IrStmt | IrStmt
         return leading ? { kind: "block", body: [leading, folded], loc: locOf(stmt) } : folded;
       }
     }
+    const cond = lowerTest();
     // Aliased-typeof narrows (ms's `var type = typeof val` guard): the
     // then-branch lowers under what a TRUE condition proves, the
     // else-branch under a FALSE one — the var/let alias narrowing the
@@ -3412,6 +3443,19 @@ function lowerVarDeclarator(
   isConst: boolean,
   isLet: boolean,
 ): IrStmt[] {
+  // `const x = dynValue as T` whose every use reads a declared member
+  // (dyn-cast-bindings.ts): the probe and its hidden locals belong to the
+  // enclosing statement list, where the reads that consult them live.
+  if (ts.isIdentifier(decl.name) && !isVarDeclared(decl) && lenientDynCastBinding(lowerer, decl)) {
+    // A `var` hoists to the function; the lenient storage lives in the
+    // declaring statement list, so var bindings keep the checked conversion.
+    const global = lowerer.globalOf(decl.name) ?? null;
+    const stmts = lenientCastBindingStatements(lowerer, decl, decl.name.text, isLet, global);
+    if (stmts !== null) {
+      if (global !== null) global.type = DYN;
+      return stmts;
+    }
+  }
   // An EXPORTED member of a function+namespace merge: its value is an own
   // property of the merged function object, written here at its source
   // position (lower-fundule.ts) — no module global exists for it.
@@ -8189,6 +8233,90 @@ function dynamicBindingInitializer(lowerer: Lowerer, decl: ts.VariableDeclaratio
   return made !== null && isPrototypeMadeBinding(lowerer, decl) ? made : decl.initializer!;
 }
 
+/** A lenient cast binding's statements: the dynamic value keeps Node's
+ * object, a fit probe runs the SAME dynCheck under a catch, and the typed
+ * record it builds holds the value when it fits. Member reads branch on
+ * the fits flag (dyn-cast-bindings.ts). */
+function lenientCastBindingStatements(
+  lowerer: Lowerer,
+  decl: ts.VariableDeclaration,
+  name: string,
+  isLet: boolean,
+  global: IrLocal | null,
+): IrStmt[] | null {
+  const cast = assertionInitializerOf(decl);
+  const target = lenientCastTarget(lowerer, decl);
+  if (cast === null || target === null || lowerer.shapes.get(target.shapeId) === undefined)
+    return null;
+  noteDoubleAssertionWarning(lowerer, cast);
+  const loc = locOf(decl);
+  const operand = lowerer.lowerExprExpecting(cast.expression, DYN);
+  // Only a fresh operand can be snapshotted: nothing else reaches it, so
+  // a typed record and later dynamic reads cannot disagree. A shared
+  // operand keeps its reads on the dynamic value, which Node's aliases
+  // mutate.
+  const fresh = freshDynSource(lowerer, cast, operand);
+  const source = lowerer.declareHiddenLocal("%castSource", DYN);
+  const binding = global ?? lowerer.declareLocal(decl.name as ts.Identifier, name, DYN, isLet);
+  const sourceRef = (): IrExpr => ({ kind: "varRef", localId: source.id, type: DYN, loc });
+  const storeBinding: IrStmt =
+    global === null
+      ? { kind: "varDecl", localId: binding.id, init: sourceRef(), loc }
+      : {
+          kind: "assign",
+          localId: binding.id,
+          value: sourceRef(),
+          ...(global.tdz ? { initializes: true as const } : {}),
+          loc,
+        };
+  if (!fresh) {
+    recordLenientCastStorage(decl, { source, record: null, fits: null });
+    return [{ kind: "varDecl", localId: source.id, init: operand, loc }, storeBinding];
+  }
+  const record = lowerer.declareHiddenLocal("%castRecord", target, true);
+  const fits = lowerer.declareHiddenLocal("%castFits", BOOL, true);
+  recordLenientCastStorage(decl, { source, record, fits });
+  return [
+    { kind: "varDecl", localId: source.id, init: operand, loc },
+    storeBinding,
+    {
+      kind: "varDecl",
+      localId: fits.id,
+      init: { kind: "boolLit", value: true, type: BOOL, loc },
+      loc,
+    },
+    // The probe assigns the typed record inside the catch region. Only a
+    // declaration registers the local's slot for scope cleanup, and an
+    // assignment alone moves the conversion result out of temporary
+    // cleanup, so the record and everything it holds would leak on every
+    // return. The empty initializer keeps the slot null until the fit
+    // branch stores it; the release at scope end answers null.
+    { kind: "varDecl", localId: record.id, init: null, loc },
+    {
+      kind: "tryCatch",
+      tryBody: [
+        {
+          kind: "assign",
+          localId: record.id,
+          value: dynCastValue(lowerer, cast, sourceRef(), target),
+          loc,
+        },
+      ],
+      catchBody: [
+        {
+          kind: "assign",
+          localId: fits.id,
+          value: { kind: "boolLit", value: false, type: BOOL, loc },
+          loc,
+        },
+      ],
+      catchLocalId: null,
+      finallyBody: null,
+      loc,
+    },
+  ];
+}
+
 export function lowerVarDecl(
   lowerer: Lowerer,
   decl: ts.VariableDeclaration,
@@ -8533,6 +8661,21 @@ export function lowerVarDecl(
       if (wrapped) return { kind: "assign", localId: g.id, value: wrapped, loc: locOf(decl) };
       return null;
     }
+    // `const x = dynValue as T` whose every use reads a declared member:
+    // the assertion erases, so the global holds the dynamic value
+    // (dyn-cast-bindings.ts).
+    if (
+      ts.isIdentifier(decl.name) &&
+      !isVarDeclared(decl) &&
+      lenientDynCastBinding(lowerer, decl)
+    ) {
+      // A module-level `var` hoists to the module; its lenient storage
+      // lives in the declaring statement list, so it keeps the checked
+      // conversion like every other var.
+      g.type = DYN;
+      const stmts = lenientCastBindingStatements(lowerer, decl, decl.name.text, false, g);
+      if (stmts !== null) return { kind: "block", body: stmts, loc: locOf(decl) };
+    }
     // `const files = pkg.list()`: an undeclared island object stays a
     // handle (lower-node-island.ts), so the binding holds it as dyn, and a
     // binding of a class's prototype view holds the prototype object.
@@ -8861,6 +9004,14 @@ export function lowerVarDecl(
         ? dynUndefinedExpr(locOf(decl))
         : lowerer.unassignedSlotInit(type, locOf(decl));
     return { kind: "varDecl", localId: local.id, init, loc: locOf(decl) };
+  }
+
+  // `const x = dynValue as T` whose every use reads a declared member:
+  // TypeScript erases the assertion, so the binding holds the dynamic value
+  // and each read answers the member's actual value (dyn-cast-bindings.ts).
+  if (ts.isIdentifier(decl.name) && !isVarDeclared(decl) && lenientDynCastBinding(lowerer, decl)) {
+    const stmts = lenientCastBindingStatements(lowerer, decl, decl.name.text, isLet, null);
+    if (stmts !== null) return { kind: "block", body: stmts, loc: locOf(decl) };
   }
 
   if (
@@ -11101,6 +11252,8 @@ function lowerDeleteStatement(lowerer: Lowerer, expr: ts.DeleteExpression): IrSt
     lowerer.isProcessEnv(target.expression) ||
     heldEnvValueType(lowerer, target.expression) !== null
   ) {
+    if (ts.isElementAccessExpression(target))
+      refuseDefinedEnvKey(lowerer, target.argumentExpression, target);
     // A dynamic key keeps Node's delete trap semantics: a Symbol removes
     // nothing (and never converts), anything else ToStrings first.
     if (
@@ -11207,8 +11360,70 @@ function lowerDeleteStatement(lowerer: Lowerer, expr: ts.DeleteExpression): IrSt
       };
       // The class-view copy the define wrote (a compiler-emitted
       // subclass's, not a plain capsule's) is removed by the runtime along
-      // with the hook state, so reads fall back to the prototype hook.
-      return { kind: "exprStmt", expr: hookDelete, loc };
+      // with the hook state. A class property bag the program's
+      // defineProperty wrote into is the table class reads consult, so
+      // delete the entry there as well; otherwise the read still answers
+      // the deleted getter's value.
+      {
+        const stable = isSafeToRepeat(obj)
+          ? null
+          : lowerer.declareHiddenLocal("%hookOwner", obj.type);
+        const receiver = stable === null ? obj : varRef(stable.id, obj.type, loc);
+        const body: IrStmt[] = [];
+        if (stable !== null) body.push({ kind: "varDecl", localId: stable.id, init: obj, loc });
+        body.push({
+          kind: "exprStmt",
+          expr: { ...hookDelete, args: [receiver, strLit(hookKey, loc)] },
+          loc,
+        });
+        // A stream subclass without dynamic properties has no class
+        // property table: the read-only helper answers undefined, and
+        // deleting from that would throw where Node's delete of an absent
+        // own property answers true. Guard the table read.
+        const bag = lowerer.declareHiddenLocal("%hookBag", DYN);
+        body.push({
+          kind: "varDecl",
+          localId: bag.id,
+          init: {
+            kind: "call",
+            callee: classPropertiesHelper(lowerer, loc, true).name,
+            args: [lowerer.coerceToExpected(receiver, DYN)],
+            type: DYN,
+            loc,
+          },
+          loc,
+        });
+        body.push({
+          kind: "if",
+          cond: {
+            kind: "dynTest",
+            test: "undefined",
+            value: varRef(bag.id, DYN, loc),
+            type: BOOL,
+            loc,
+          },
+          then: [],
+          else_: [
+            {
+              kind: "exprStmt",
+              expr: {
+                kind: "libCall",
+                fn: "dyn.keyDelete",
+                args: [
+                  varRef(bag.id, DYN, loc),
+                  strLit(hookKey, loc),
+                  { kind: "boolLit", value: isStrictCode(expr), type: BOOL, loc },
+                ],
+                type: VOID,
+                loc,
+              },
+              loc,
+            },
+          ],
+          loc,
+        });
+        return { kind: "block", body, loc };
+      }
     }
   }
   if (isJsSourceFile(ts.getSourceFileOfNode(expr)) && obj.type.kind === "object") {
@@ -13446,6 +13661,14 @@ export function lowerExprStatement(
           if (
             recv &&
             (recv.type.kind === "dyn" ||
+              // A class constructor's `prototype` is non-writable: Node
+              // evaluates the receiver and the value, then throws a TypeError
+              // from the store. The runtime's class function table keeps the
+              // slot non-writable, so the checked store produces exactly that
+              // throw (and a plain function held by the slot keeps JS's
+              // writable behavior). Compile it instead of refusing the build:
+              // the throw happens only where Node's does.
+              (expr.left.name.text === "prototype" && recv.type.kind === "classval") ||
               (isJsSourceFile(ts.getSourceFileOfNode(expr)) &&
                 recv.type.kind === "union" &&
                 lowerer.dynConvertible(recv.type)))

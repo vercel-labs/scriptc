@@ -843,6 +843,9 @@ static void scr_regex_put_span(ScrJsonBuf *b, const ScrRegexInput *input,
   else scr_jb_write(b, (const char *)input->data + start, (size_t)(end - start));
 }
 
+/* The text of a capture as its own string: the interning span that charAt and
+ * slice return, so a one-character ASCII match is the immortal character and a
+ * short match shares a live string instead of allocating one per match. */
 static ScrStr *scr_regex_span(const ScrRegexInput *input, int start, int end) {
   if (start < end && (scr_regex_mid(input, start) || scr_regex_mid(input, end))) {
     ScrJsonBuf b;
@@ -850,7 +853,7 @@ static ScrStr *scr_regex_span(const ScrRegexInput *input, int start, int end) {
     scr_regex_put_split_span(&b, input, start, end);
     return scr_jb_finish(&b);
   }
-  return scr_str_new((const char *)input->data + start, (size_t)(end - start));
+  return scr_str_intern_span((const char *)input->data + start, (size_t)(end - start));
 }
 
 /* ── match metadata ───────────────────────────────────────────────────── */
@@ -1956,6 +1959,18 @@ __attribute__((noinline)) static void scr_regex_replacer_args(
   }
 }
 
+/* One collected match: its byte span and, when the replacer reads it, its
+ * UTF-16 offset. */
+typedef struct ScrRegexReplaceMatch {
+  int start;
+  int end;
+  int offset;
+} ScrRegexReplaceMatch;
+
+/* The matches and captures a replace call keeps on its own stack; only a
+ * longer run of matches grows them on the heap. */
+enum { SCR_REPLACE_INLINE_MATCHES = 32 };
+
 /* scr_regex_replace_callback's algorithm for a typed replacer: the matches
  * are collected first, keeping only the captures and groups objects the
  * replacer reads, then the replacer runs once per match in order. Typed
@@ -1995,8 +2010,10 @@ scr_regex_replace_fn_impl(ScrStr *s, ScrRegex *re, ScrClosure *f, uint32_t arity
   int len = input.len;
   /* `offset` is the match's UTF-16 index, kept when the replacer reads it. */
   bool offset_read = capture_count < (int)arity;
-  struct { int start, end, offset; } *matches = NULL;
-  ScrStr **caps = NULL;
+  ScrRegexReplaceMatch matches_buf[SCR_REPLACE_INLINE_MATCHES];
+  ScrStr *caps_buf[SCR_REPLACE_INLINE_MATCHES * SCR_REPLACER_MAX_ARITY];
+  ScrRegexReplaceMatch *matches = matches_buf;
+  ScrStr **caps = caps_buf;
   ScrDyn **groups = NULL;
   size_t count = 0, capacity = 0;
   if (global) re->last_index = 0;
@@ -2009,18 +2026,31 @@ scr_regex_replace_fn_impl(ScrStr *s, ScrRegex *re, ScrClosure *f, uint32_t arity
     int end = scr_capture_index(&input, capture[1]);
     if (sticky && !global) re->last_index = scr_regex_unit(&input, end);
     if (count == capacity) {
-      size_t next = capacity ? capacity * 2 : 8;
+      size_t next = capacity ? capacity * 2 : SCR_REPLACE_INLINE_MATCHES;
       if (next < capacity || next > SIZE_MAX / sizeof(*matches) / (keep + 1)) scr_regex_oom();
-      void *grown = realloc(matches, next * sizeof(*matches));
-      if (!grown) scr_regex_oom();
-      matches = grown;
-      if (keep) {
-        grown = realloc(caps, next * keep * sizeof(*caps));
+      if (next > (size_t)SCR_REPLACE_INLINE_MATCHES && matches == matches_buf) {
+        void *fresh = malloc(next * sizeof(*matches));
+        if (!fresh) scr_regex_oom();
+        memcpy(fresh, matches_buf, capacity * sizeof(*matches));
+        matches = fresh;
+        if (keep) {
+          fresh = malloc(next * keep * sizeof(*caps));
+          if (!fresh) scr_regex_oom();
+          memcpy(fresh, caps_buf, capacity * keep * sizeof(*caps));
+          caps = fresh;
+        }
+      } else if (next > (size_t)SCR_REPLACE_INLINE_MATCHES) {
+        void *grown = realloc(matches, next * sizeof(*matches));
         if (!grown) scr_regex_oom();
-        caps = grown;
+        matches = grown;
+        if (keep) {
+          grown = realloc(caps, next * keep * sizeof(*caps));
+          if (!grown) scr_regex_oom();
+          caps = grown;
+        }
       }
       if (groups_read) {
-        grown = realloc(groups, next * sizeof(*groups));
+        void *grown = realloc(groups, next * sizeof(*groups));
         if (!grown) scr_regex_oom();
         groups = grown;
       }
@@ -2091,8 +2121,8 @@ scr_regex_replace_fn_impl(ScrStr *s, ScrRegex *re, ScrClosure *f, uint32_t arity
     for (size_t i = 0; i < count; i++) scr_dyn_release(groups[i]);
     free(groups);
   }
-  free(caps);
-  free(matches);
+  if (caps != caps_buf) free(caps);
+  if (matches != matches_buf) free(matches);
   if (scr_exc_pending()) {
     scr_jb_abandon(&output);
     scr_regex_input_dispose(&input);

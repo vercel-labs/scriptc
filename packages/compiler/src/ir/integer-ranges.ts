@@ -47,6 +47,14 @@ function merge(into: Facts, left: Facts, right: Facts): void {
     if (other) into.set(id, union(value, other));
   }
 }
+/** Whether a product of a value in `left` and one in `right` can be -0: a
+ * zero of one range times a negative of the other. */
+export function productCanBeNegativeZero(left: IntegerRange, right: IntegerRange): boolean {
+  return (
+    (left.min <= 0 && left.max >= 0 && right.min < 0) ||
+    (right.min <= 0 && right.max >= 0 && left.min < 0)
+  );
+}
 export function integerArithmeticRange(
   op: string,
   left: IntegerRange,
@@ -61,11 +69,7 @@ export function integerArithmeticRange(
     min = left.min - right.max;
     max = left.max - right.min;
   } else if (op === "*") {
-    if (
-      (left.min <= 0 && left.max >= 0 && right.min < 0) ||
-      (right.min <= 0 && right.max >= 0 && left.min < 0)
-    )
-      return null;
+    if (productCanBeNegativeZero(left, right)) return null;
     const products = [
       left.min * right.min,
       left.min * right.max,

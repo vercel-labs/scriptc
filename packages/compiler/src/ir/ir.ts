@@ -1668,6 +1668,11 @@ export interface IrLibExport {
     | "u64"
   )[];
   returns: "f64" | "bool" | "string" | "cstring" | "bytes" | "void" | "i64" | "u64";
+  /** Host-loop only (profile_format 3): the mapped declaration is an
+   * `async function` returning `Promise<void>`. The generated wrapper calls
+   * the spawn entry, releases the promise, and runs the export-return
+   * checkpoint before returning to the host. */
+  async?: boolean;
   /** The exact sink-message bytes this wrapper passes to the inbound-bytes
    * marshalling helper's trap — present exactly when a parameter is
    * bytes-classed. Already the assembled structured trap-teaching form
@@ -1748,6 +1753,9 @@ export interface IrLibSection {
   callbackRegisterSymbol?: string;
   /** The resolved host-callback channels, slot-ordered. */
   callbacks?: IrLibCallback[];
+  /** The opt-in host-loop pump (profile_format 3). Absent keeps every
+   * async_free library's serialized IR and emitted TU identical. */
+  hostLoop?: IrLibHostLoop;
   exports: IrLibExport[];
   /** Profile-declared teaching/remediation overlays for the runtime
    * detected-trap code family (SC4013–SC4019, diagnostics registry): both
@@ -1763,6 +1771,21 @@ export interface IrLibSection {
    * prologue — exempt from the poisoned guard and every runtime touch
    * (ratified), so a host can read them before init and after a trap. */
   identity?: IrLibIdentity;
+}
+
+/** The profile_format-3 host-loop pump's profile-named entries. */
+export interface IrLibHostLoop {
+  initSymbol: string;
+  stepSymbol: string;
+  nextDeadlineSymbol: string;
+  pollFdsSymbol: string;
+  /** Windows wait-handle readiness; absent when the profile declares none
+   * (the WASM/POSIX story needs only poll_fds). */
+  waitHandlesSymbol?: string;
+  shutdownSymbol: string;
+  opResolveSymbol?: string;
+  opRejectSymbol?: string;
+  opCancelSymbol?: string;
 }
 
 /** The profile-declared identity getters' facts, landed on the IR so native

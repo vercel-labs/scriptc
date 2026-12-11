@@ -178,17 +178,51 @@ const LIB_MODE_REFUSED_KINDS: ReadonlyMap<string, string> = new Map([
  * coarse moduleUses* predicates are the safety net behind the fine-grained
  * table (a surface reached only through a spelling the table misses still
  * refuses, anchored at the entry). */
-export function moduleLibAsyncSurface(mod: IrModule): { surface: string; loc: SrcLoc } | null {
+/** Surfaces a host-loop library (P1) admits that the async_free gate
+ * refuses: the promise/generator/fiber kinds and the scheduling families
+ * the pump owns. Everything else stays refused until a later packet widens
+ * the allowlist (P2: fs/promises and async fs/crypto callbacks). */
+const HOST_LOOP_ADMITTED_KINDS = new Set([
+  "promise",
+  "generator",
+  "awaitExpr",
+  "awaitUnionExpr",
+  "yieldExpr",
+]);
+const HOST_LOOP_ADMITTED_PREFIXES = ["timers.", "tp.", "process.nextTick"];
+/** fs/promises and FileHandles still need the off-thread pool and the
+ * library's I/O wake story (P2): a host-loop P1 library refuses them rather
+ * than running file I/O synchronously on the host's frame. */
+const HOST_LOOP_P1_REFUSED_PREFIXES: readonly [string, string][] = [
+  ["fsp.", "the fs/promises surface (off-thread file I/O arrives with host-loop P2)"],
+  ["fs.promises", "the fs/promises surface (off-thread file I/O arrives with host-loop P2)"],
+  ["fileHandle.", "the fs FileHandle surface (off-thread file I/O arrives with host-loop P2)"],
+];
+
+export function moduleLibAsyncSurface(
+  mod: IrModule,
+  opts: { hostLoop?: boolean } = {},
+): { surface: string; loc: SrcLoc } | null {
+  const hostLoop = opts.hostLoop === true;
+  const admittedKind = (kind: string): boolean => hostLoop && HOST_LOOP_ADMITTED_KINDS.has(kind);
   for (const fn of mod.functions) {
-    if (fn.async === true)
+    if (!hostLoop && fn.async === true)
       return { surface: `an async function ('${fn.name.replace(/^%/, "")}')`, loc: fn.loc };
-    if (fn.generator !== undefined) {
+    if (!hostLoop && fn.generator !== undefined) {
       return { surface: `a generator function ('${fn.name.replace(/^%/, "")}')`, loc: fn.loc };
     }
   }
   const entryLoc: SrcLoc = { file: mod.sourceFile, start: 0, end: 0 };
   let found: { surface: string; loc: SrcLoc } | null = null;
   const checkKind = (kind: string, loc: SrcLoc): boolean => {
+    if (admittedKind(kind)) return true;
+    if (hostLoop && kind === "fileHandle") {
+      found = {
+        surface: "the fs FileHandle surface (off-thread file I/O arrives with host-loop P2)",
+        loc,
+      };
+      return false;
+    }
     const surface = LIB_MODE_REFUSED_KINDS.get(kind);
     if (surface === undefined) return true;
     found = { surface, loc };
@@ -200,6 +234,15 @@ export function moduleLibAsyncSurface(mod: IrModule): { surface: string; loc: Sr
     expr: (node) => {
       if (!checkKind(node.kind, node.loc)) return false;
       if (node.kind === "libCall") {
+        if (hostLoop) {
+          for (const [prefix, surface] of HOST_LOOP_P1_REFUSED_PREFIXES) {
+            if (node.fn.startsWith(prefix)) {
+              found = { surface, loc: node.loc };
+              return false;
+            }
+          }
+          if (HOST_LOOP_ADMITTED_PREFIXES.some((prefix) => node.fn.startsWith(prefix))) return true;
+        }
         for (const [prefix, surface] of LIB_MODE_REFUSED_PREFIXES) {
           if (node.fn.startsWith(prefix)) {
             found = { surface, loc: node.loc };
@@ -229,6 +272,11 @@ export function moduleLibAsyncSurface(mod: IrModule): { surface: string; loc: Sr
     [features.fetch, "fetch"],
     [features.eventTarget, "the EventTarget surface"],
     [features.nodeTest, "the node:test surface"],
+    // Checked-dynamic promise reactions build native reaction contexts that
+    // the cycle collector does not trace. A pending promise whose handler
+    // captures that promise therefore survives every application reference
+    // drop, shutdown and re-init. Keep the surface refused until reaction
+    // contexts take part in collection (follow-up: reaction-context tracing).
     [features.dynAsync, "the checked-dynamic async surface"],
     [features.dc, "the diagnostics_channel surface"],
     [features.perfLoop, "the perf_hooks event-loop metrics"],
@@ -265,6 +313,16 @@ export function moduleLibAsyncSurface(mod: IrModule): { surface: string; loc: Sr
  * stated. */
 export const LIB_NONDETERMINISTIC_PREFIXES: readonly [string, string][] = [
   ["math.random", "Math.random"],
+  // The host-loop pump admits scheduling the async_free gate refused before:
+  // timers observe the live clock and their firing order is host-scheduled,
+  // an immediate/microtask resumption observes scheduling, and a host
+  // operation's answer belongs to the embedder. None may attest
+  // `deterministic: true`. (In formats 1/2 these prefixes are unreachable
+  // — SC4005 refused the surface first — so the attestation is unchanged.)
+  ["timers.", "timers (host-clock scheduling)"],
+  ["tp.", "timers/promises (host-clock scheduling)"],
+  ["process.nextTick", "process.nextTick (scheduling)"],
+  ["hostOperation", "host operations (embedder-provided answers)"],
   ["crypto.random", "crypto randomness"],
   ["date.", "the live clock (Date)"],
   ["perf.", "the live clock (performance)"],

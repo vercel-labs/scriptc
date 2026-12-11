@@ -58,7 +58,10 @@ export function libraryArchiveFeatures(options: LibArchiveOptions): NativeLinkFe
     // same pair the executable lane links.
     ...(options.fnMemberProps === true ? { fnMemberProps: true } : {}),
     dc: false,
-    dynAsync: false,
+    // Checked-dynamic promise work (`.then` over a dynamic value, dynamic
+    // Promise.all) needs its own unit; a host-loop library admits it, but
+    // only a program that actually reaches it links the unit.
+    dynAsync: options.dynAsync === true,
     events: false,
     emitter: options.emitter ?? false,
     symbol: options.symbol ?? false,
@@ -107,11 +110,21 @@ export async function compilePackedLibrary(
 ): Promise<void> {
   const optimization = options.optimization ?? "release";
   const features = libraryArchiveFeatures(options);
+  // The host-loop flavors carry the scheduler units and the pump; the
+  // thread-instanced variant composes them with SCR_THREAD_INSTANCES.
+  const mode =
+    options.hostLoop === true
+      ? options.threadInstances
+        ? "library-thread-host-loop"
+        : "library-host-loop"
+      : options.threadInstances
+        ? "library-thread"
+        : "library";
   const selection = await loadRuntimePack({
     target,
     features,
     optimization,
-    mode: options.threadInstances ? "library-thread" : "library",
+    mode,
   });
   if (target.platform === "wasi") {
     if (wasmExports === undefined)

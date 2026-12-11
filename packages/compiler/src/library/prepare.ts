@@ -9,6 +9,7 @@ import {
 import {
   libAsyncExportDiag,
   libAsyncSurfaceDiag,
+  libHostLoopDiag,
   libExportUnresolvedDiag,
   libGenericExportDiag,
   libIntBoundaryDiag,
@@ -120,10 +121,6 @@ function resolveLibrarySection(
       diagnostics.push(libGenericExportDiag(e.export, info.loc));
       continue;
     }
-    if (info.async || info.generator) {
-      diagnostics.push(libAsyncExportDiag(e.export, info.async ? "async" : "generator", info.loc));
-      continue;
-    }
     // The unit that supplies the export: the entry module's own function
     // for a direct export, the declaring module's tagged unit when the
     // entry re-exports it.
@@ -137,6 +134,20 @@ function resolveLibrarySection(
           info.loc,
         ),
       );
+      continue;
+    }
+    // A host-loop profile admits an `async function` mapped to a void
+    // return (the wrapper drives it on the pump); generators and async
+    // exports with a value return stay SC4004. `fn.returnType` on an async
+    // function is its INNER result type (the promise wraps it at call
+    // sites), so void is exactly `Promise<void>`.
+    const hostAsyncVoid =
+      profile.hostLoop !== null &&
+      info.async === true &&
+      e.returns === "void" &&
+      fn.returnType.kind === "void";
+    if (info.generator || (info.async && !hostAsyncVoid)) {
+      diagnostics.push(libAsyncExportDiag(e.export, info.async ? "async" : "generator", info.loc));
       continue;
     }
     if (fn.params.length !== e.params.length) {
@@ -165,7 +176,11 @@ function resolveLibrarySection(
       }
     });
     if (
-      e.returns === "void" ? fn.returnType.kind !== "void" : !libClassFits(e.returns, fn.returnType)
+      hostAsyncVoid
+        ? false // the compiled function returns a promise; the ABI return is void
+        : e.returns === "void"
+          ? fn.returnType.kind !== "void"
+          : !libClassFits(e.returns, fn.returnType)
     ) {
       bad = true;
       diagnostics.push(
@@ -183,6 +198,7 @@ function resolveLibrarySection(
         fnName,
         params: e.params,
         returns: e.returns,
+        ...(hostAsyncVoid ? { async: true } : {}),
       };
       if (e.params.includes("bytes")) {
         // The wrapper's one host-contract trap (an inbound bytes length
@@ -277,6 +293,25 @@ function resolveLibrarySection(
       returns: cb.returns,
       unregisteredTrap: `scriptc: library callback '${cb.name}' invoked before registration\n`,
     }));
+  }
+  if (profile.hostLoop !== null) {
+    lib.hostLoop = {
+      initSymbol: profile.hostLoop.initSymbol,
+      stepSymbol: profile.hostLoop.stepSymbol,
+      nextDeadlineSymbol: profile.hostLoop.nextDeadlineSymbol,
+      pollFdsSymbol: profile.hostLoop.pollFdsSymbol,
+      ...(profile.hostLoop.waitHandlesSymbol !== null
+        ? { waitHandlesSymbol: profile.hostLoop.waitHandlesSymbol }
+        : {}),
+      shutdownSymbol: profile.hostLoop.shutdownSymbol,
+      ...(profile.hostLoop.opResolveSymbol !== null
+        ? {
+            opResolveSymbol: profile.hostLoop.opResolveSymbol,
+            opRejectSymbol: profile.hostLoop.opRejectSymbol!,
+            opCancelSymbol: profile.hostLoop.opCancelSymbol!,
+          }
+        : {}),
+    };
   }
   return { lib };
 }
@@ -686,7 +721,22 @@ export function prepareLibrary(
     entryPath,
   );
   if ("diagnostics" in resolved) return fail(resolved.diagnostics);
-  const asyncSurface = moduleLibAsyncSurface(mod);
+  // Top-level await makes the entry module's evaluation asynchronous; the
+  // host-loop contract keeps loop_init synchronously complete in v1, so the
+  // shape is refused here rather than leaving a pending module body behind
+  // an IDLE status. (Nested async functions and awaits are admitted.)
+  if (profile.hostLoop !== null) {
+    const entryFn = mod.functions.find((f) => f.name === mod.entry);
+    if (entryFn?.async === true) {
+      return fail([
+        libHostLoopDiag(
+          "top-level await is not supported in a host-loop library (v1): loop_init returns once the module body has run to completion",
+          entryFn.loc,
+        ),
+      ]);
+    }
+  }
+  const asyncSurface = moduleLibAsyncSurface(mod, { hostLoop: profile.hostLoop !== null });
   if (asyncSurface !== null) {
     return fail([libAsyncSurfaceDiag(asyncSurface.surface, asyncSurface.loc)]);
   }
@@ -791,6 +841,25 @@ export function prepareLibrary(
   return { ok: true, mod, sourceTexts, sidecarJson };
 }
 
+/** Every non-null host-loop entry, in profile order. */
+function hostLoopSymbols(profile: LibraryProfile, opts: { wasm: boolean }): string[] {
+  const hl = profile.hostLoop;
+  if (hl === null) return [];
+  return [
+    hl.initSymbol,
+    hl.stepSymbol,
+    hl.nextDeadlineSymbol,
+    hl.pollFdsSymbol,
+    // wait_handles is Windows-only; a Wasm profile that omits it stays
+    // omitted (POSIX hosts ignore the symbol either way).
+    ...(hl.waitHandlesSymbol !== null && !opts.wasm ? [hl.waitHandlesSymbol] : []),
+    hl.shutdownSymbol,
+    ...(hl.opResolveSymbol !== null ? [hl.opResolveSymbol] : []),
+    ...(hl.opRejectSymbol !== null ? [hl.opRejectSymbol] : []),
+    ...(hl.opCancelSymbol !== null ? [hl.opCancelSymbol] : []),
+  ];
+}
+
 export function libraryLocalizeSymbols(profile: LibraryProfile): string[] | undefined {
   return profile.localizeRuntime
     ? [
@@ -799,6 +868,7 @@ export function libraryLocalizeSymbols(profile: LibraryProfile): string[] | unde
         ...(profile.collectSymbol !== null ? [profile.collectSymbol] : []),
         ...(profile.resultResetSymbol !== null ? [profile.resultResetSymbol] : []),
         ...(profile.callbackRegisterSymbol !== null ? [profile.callbackRegisterSymbol] : []),
+        ...hostLoopSymbols(profile, { wasm: false }),
         ...(profile.sidecar !== null
           ? [profile.sidecar.buildIdSymbol, profile.sidecar.abiVersionSymbol]
           : []),
@@ -814,6 +884,7 @@ export function libraryWasmExports(profile: LibraryProfile): string[] {
     "scriptc_free",
     ...(profile.collectSymbol === null ? [] : [profile.collectSymbol]),
     ...(profile.resultResetSymbol === null ? [] : [profile.resultResetSymbol]),
+    ...hostLoopSymbols(profile, { wasm: true }),
     ...(profile.sidecar === null
       ? []
       : [profile.sidecar.buildIdSymbol, profile.sidecar.abiVersionSymbol]),
@@ -832,6 +903,7 @@ export function libraryWasmRefusal(
     profile.collectSymbol,
     profile.resultResetSymbol,
     profile.callbackRegisterSymbol,
+    ...hostLoopSymbols(profile, { wasm: true }),
     ...profile.exports.map((entry) => entry.symbol),
     profile.sidecar?.buildIdSymbol,
     profile.sidecar?.abiVersionSymbol,

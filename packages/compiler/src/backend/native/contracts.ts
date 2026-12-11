@@ -597,6 +597,13 @@ export interface LibArchiveOptions {
    * every cache tier keys it automatically; omitted = the classic
    * archive, unchanged. */
   threadInstances?: boolean;
+  /** The profile_format-3 host-loop pump: compile the source archive with
+   * -DSCR_HOST_LOOP and append scr_async.c + scr_host_loop.c (the pump's
+   * units), or select the matching prebuilt library-pack flavor. Omitted =
+   * the async_free library, byte for byte. */
+  hostLoop?: boolean;
+  /** Checked-dynamic promise work (scr_async_dyn.c). */
+  dynAsync?: boolean;
   /** IR-detected link gates (the compileC precedent, refusal-narrowed). */
   dynInvoke?: boolean;
   /** Buffer.prototype methods on checked-dynamic values: scr_bytes_dyn.c,

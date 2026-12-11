@@ -37,7 +37,12 @@ interface RuntimePackArchive extends RuntimePackArtifact {
   predicate: RuntimePredicate;
 }
 
-export type RuntimePackMode = "executable" | "library" | "library-thread";
+export type RuntimePackMode =
+  | "executable"
+  | "library"
+  | "library-thread"
+  | "library-host-loop"
+  | "library-thread-host-loop";
 export type RuntimePackFlavor =
   | "release"
   | "dev"
@@ -45,7 +50,11 @@ export type RuntimePackFlavor =
   | "library-release"
   | "library-dev"
   | "library-thread-release"
-  | "library-thread-dev";
+  | "library-thread-dev"
+  | "library-host-loop-release"
+  | "library-host-loop-dev"
+  | "library-thread-host-loop-release"
+  | "library-thread-host-loop-dev";
 
 interface RuntimePackFlavorManifest {
   optimization: "-O2" | "-O0";
@@ -315,6 +324,10 @@ export function parseRuntimePackManifest(value: unknown): RuntimePackManifest {
           "library-dev",
           "library-thread-release",
           "library-thread-dev",
+          "library-host-loop-release",
+          "library-host-loop-dev",
+          "library-thread-host-loop-release",
+          "library-thread-host-loop-dev",
         ].includes(name),
     ) ||
     ((flavors.release !== undefined || flavors.dev !== undefined) &&
@@ -582,6 +595,12 @@ export function runtimePackFlavorKey(
   if (mode === "library") return optimized === "release" ? "library-release" : "library-dev";
   if (mode === "library-thread")
     return optimized === "release" ? "library-thread-release" : "library-thread-dev";
+  if (mode === "library-host-loop")
+    return optimized === "release" ? "library-host-loop-release" : "library-host-loop-dev";
+  if (mode === "library-thread-host-loop")
+    return optimized === "release"
+      ? "library-thread-host-loop-release"
+      : "library-thread-host-loop-dev";
   if (optimization === "speed" && manifest.flavors.speed !== undefined) return "speed";
   return optimized;
 }

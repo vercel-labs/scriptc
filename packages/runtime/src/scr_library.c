@@ -53,6 +53,10 @@ __attribute__((import_module("scriptc"), import_name("panic")))
 extern void scr_wasm_panic(const uint8_t *message, size_t length);
 #endif
 
+#ifdef SCR_HOST_LOOP
+bool scr_library_poisoned_check(void) { return scr_library_poisoned; }
+#endif
+
 void scr_library_set_sink(ScrLibSinkFn fn, void *ctx) {
   /* Latest registration wins; re-registration is permitted before a trap.
    * Deliberately NOT poison-guarded: a pure store, touching no runtime
@@ -300,6 +304,10 @@ static void scr_library_heap_abandon(void) {
  * NULL (never entered) renders as the empty symbol field. */
 static SCR_TL const char *scr_library_entry_symbol = NULL;
 
+#ifdef SCR_HOST_LOOP
+void scr_library_set_entry_symbol(const char *symbol) { scr_library_entry_symbol = symbol; }
+#endif
+
 /* Detected-trap classification: the runtime's trap sites self-classify
  * through their message conventions (the exact bytes the executable lane
  * prints), so the kind → code mapping keys on those prefixes. The codes are
@@ -539,6 +547,20 @@ void scr_library_bytes_out(ScrBytes *b, const uint8_t **out, size_t *out_len) {
   *out = b->data; /* elem is always u8 at the boundary (v1 bytes class) */
   *out_len = b->len;
 }
+
+#if defined(SCR_LIB) && defined(SCR_HOST_LOOP)
+/* The host-loop export epilogue copies a returned bytes value before the
+ * return checkpoint runs. The checkpoint's microtasks can transfer or
+ * resize the returned view's ArrayBuffer, moving the storage out from
+ * under the pointer the host is about to receive; this snapshot owns
+ * plain storage the object-model registry cannot move. A view already
+ * detached when it reaches the boundary is a host-contract fault. */
+ScrBytes *scr_library_bytes_snapshot(ScrBytes *b) {
+  if (!scr_bytes_view_usable(b))
+    scr_trap("scriptc: library export returned a detached bytes view\n");
+  return scr_bytes_copy(b);
+}
+#endif
 
 ScrStr *scr_library_cstr_in(const char *p, const char *trap_msg) {
   if (p == NULL) scr_trap(trap_msg);

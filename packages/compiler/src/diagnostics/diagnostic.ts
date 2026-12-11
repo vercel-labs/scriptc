@@ -2449,6 +2449,23 @@ export function libAsyncSurfaceDiag(surface: string, loc: SrcLoc): ScrDiagnostic
   };
 }
 
+/** SC4027 — host-loop profile/API misuse: the host-loop surface belongs in
+ * a profile_format 3 profile with a `host_loop` object; top-level await in a
+ * host-loop library; `hostOperation` outside one, with a non-literal or
+ * undeclared operation name; `setHostOperationHandler` in compiled code.
+ * Separate from SC4001 (malformed profile JSON shape) because the misuse is
+ * a semantic/host contract question, not a typo. */
+export function libHostLoopDiag(detail: string, loc: SrcLoc): ScrDiagnostic {
+  return {
+    code: "SC4027",
+    message: detail,
+    loc,
+    hint:
+      'the host-loop pump is opt-in: set "profile_format": 3 and declare a "host_loop" object; ' +
+      "async exports must return Promise<void>, top-level await and `setHostOperationHandler` stay out of compiled code",
+  };
+}
+
 /** SC4008 — the ask-5 determinism denial: the profile fences a surface by
  * its surface-manifest id, and the compiled library module graph REACHES
  * it. Minted only for manifest entries the static tier compiles (a fenced

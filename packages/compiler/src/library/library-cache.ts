@@ -66,6 +66,10 @@ interface EarlyLibraryCacheStamp {
 export interface EarlyLibraryNativeFeatures {
   backend: "llvm";
   dynInvoke: boolean;
+  /** Checked-dynamic promise work (`.then` over a dynamic value, dynamic
+   * Promise.all): scr_async_dyn.c. A host-loop library admits it; the
+   * async_free formats never reach it (SC4005). */
+  dynAsync?: boolean;
   /** Buffer.prototype methods on checked-dynamic values (scr_bytes_dyn.c). */
   dynBuffer?: boolean;
   dynTier?: boolean;
@@ -176,7 +180,12 @@ function validNativeFeatures(value: unknown): value is EarlyLibraryNativeFeature
   return validSharedNativeFeatures<EarlyLibraryNativeFeatures>(
     value,
     BOOLEAN_NATIVE_KEYS,
-    (native) => native.buildId === undefined || /^[0-9a-f]{16}$/.test(native.buildId),
+    (native) =>
+      (native.buildId === undefined || /^[0-9a-f]{16}$/.test(native.buildId)) &&
+      // Absent is the async_free formats' stamp (and every stamp written
+      // before the host-loop flavor): no library that reaches the unit was
+      // built, which is the same as false.
+      (native.dynAsync === undefined || typeof native.dynAsync === "boolean"),
   );
 }
 

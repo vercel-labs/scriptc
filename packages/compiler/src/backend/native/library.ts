@@ -94,6 +94,21 @@ export async function compileLibArchive(opts: LibArchiveOptions): Promise<void> 
   const regex = opts.regex ?? false;
   const sources = [
     ...LIB_RUNTIME_SOURCES,
+    // The host-loop pump links the scheduler's units the async_free archive
+    // deliberately excludes: scr_async.c (fibers, timers, microtasks) and
+    // scr_host_loop.c (the host-driven state machine). Default libraries
+    // keep their exact source list.
+    ...(opts.hostLoop === true ? ["scr_async.c", "scr_host_loop.c"] : []),
+    // Checked-dynamic promise work (promise reactions over dynamic values,
+    // dynamic combinators): the unit the executable lane links too.
+    // scr_dyn_invoke.c's host-loop promise arm calls scr_dyn_promise_then
+    // even when the program never touches a dynamic promise, so selecting
+    // the invoke unit (Object.defineProperty, Object.create, prototype
+    // reads, ...) pulls this one too. Programs that select neither unit
+    // keep the same archive.
+    ...(opts.hostLoop === true && (opts.dynAsync === true || opts.dynInvoke === true)
+      ? ["scr_async_dyn.c"]
+      : []),
     // win32 targets compile the libc-shim TU into the archive (stpcpy,
     // arc4random_buf — scr_number.c/scr_lib.c/scr_bytes_io.c call them and
     // mingw's CRT has neither), exactly like compileC's unconditional win32
@@ -148,6 +163,12 @@ export async function compileLibArchive(opts: LibArchiveOptions): Promise<void> 
     "-fno-strict-aliasing", // the emitted object model type-puns — see compileC's buildArgs
     "-Wno-deprecated-declarations",
     "-DSCR_LIB",
+    ...(opts.hostLoop === true ? ["-DSCR_HOST_LOOP"] : []),
+    // The checked-dynamic promise machinery's Map/Set key adapters: the
+    // pack's host-loop flavors keep the SCR_DYN_PROMISE_KEYS variants, so a
+    // source-built archive names the same build or equal boxed adapters of
+    // one promise miss each other in Map/Set lookups.
+    ...(opts.hostLoop === true && opts.dynAsync === true ? ["-DSCR_DYN_PROMISE_KEYS"] : []),
     ...(opts.threadInstances ? ["-DSCR_THREAD_INSTANCES"] : []),
     ...(opts.textDecoderLegacy ? ["-DSCR_TEXT_DECODER_LEGACY"] : []),
     // The program's unit reads the JavaScript object model build

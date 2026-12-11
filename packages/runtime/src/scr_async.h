@@ -8,6 +8,13 @@
 
 #include <stdatomic.h>
 
+/* Mirrors scr_core.h for includers that pull this header directly. */
+#ifndef SCR_ISOLATED_TLS
+#if defined(SCR_WORKERS) || (defined(SCR_LIB) && defined(SCR_THREAD_INSTANCES))
+#define SCR_ISOLATED_TLS 1
+#endif
+#endif
+
 /* ── node:timers/promises (scr_async.c) ──────────────────────────────
  * The promisified pair: a PENDING void promise a one-shot heap timer /
  * the immediate queue fulfills (the armed entry keeps the loop alive
@@ -329,7 +336,7 @@ typedef struct ScrAlsCtx {
 } ScrAlsCtx;
 /* Runtime-internal (the fiber machinery's always-linked core). */
 extern SCR_TL ScrAlsCtx **scr_als_active;
-#ifdef SCR_WORKERS
+#ifdef SCR_ISOLATED_TLS
 ScrAlsCtx **scr_als_slot(void);
 #define SCR_ALS_SLOT() scr_als_slot()
 #else

@@ -1,0 +1,29 @@
+{
+  "profile_format": 3,
+  "name": "host-loop-export-transfer",
+  "entry": "lib.ts",
+  "emission": "llvm",
+  "abi": {
+    "prefix": "het_",
+    "init_symbol": "het_init",
+    "sink_register_symbol": "het_set_panic_sink",
+    "collect_symbol": null,
+    "result_reset_symbol": null
+  },
+  "host_loop": {
+    "init_symbol": "het_loop_init",
+    "step_symbol": "het_loop_step",
+    "next_deadline_symbol": "het_loop_next_deadline",
+    "poll_fds_symbol": "het_loop_poll_fds",
+    "wait_handles_symbol": null,
+    "shutdown_symbol": "het_loop_shutdown"
+  },
+  "exports": [
+    {
+      "export": "leak",
+      "symbol": "het_leak",
+      "params": [],
+      "returns": "bytes"
+    }
+  ]
+}

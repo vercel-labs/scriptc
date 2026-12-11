@@ -343,6 +343,7 @@ bool scr_context_quiet(void) {
   return !scr_context_stopped && !scr_context_signaled();
 }
 
+
 void scr_context_stop(int code) {
   scr_context_stopped = true;
   scr_context_signal = &scr_context_raised;
@@ -531,3 +532,52 @@ __attribute__((cold, noinline)) void scr_stack_overflow(void) {
   static const char text[] = "Maximum call stack size exceeded";
   scr_throw_error_msg(SCR_ERR_RANGE, text, sizeof text - 1);
 }
+
+/* ── host-loop libraries (profile_format 3) ──────────────────────────────
+ * The worker executable's stop contract, for a pump library: loop_shutdown
+ * asserts termination, unwinds suspended fibers through the compiler's
+ * terminate path without running JS catch/finally, then clears the sentinel
+ * so loop_init can reopen a fresh instance on the same thread. */
+#if defined(SCR_LIB) && defined(SCR_HOST_LOOP) && !defined(SCR_WORKERS)
+#include <stdatomic.h>
+
+static const atomic_bool scr_context_unsignaled = false;
+static const atomic_bool scr_context_raised = true;
+static SCR_TL bool scr_context_stopped;
+static SCR_TL const atomic_bool *scr_context_signal = &scr_context_unsignaled;
+
+void scr_context_stop(int code) {
+  scr_context_stopped = true;
+  scr_context_signal = &scr_context_raised;
+  scr_exit_code_note(code);
+  scr_exc_clear();
+  scr_exc_current_cell()->kind = SCR_EXC_TERMINATE;
+  scr_exc_cell_changed();
+}
+
+void scr_context_reset_stop(void) {
+  scr_context_stopped = false;
+  scr_context_signal = &scr_context_unsignaled;
+}
+
+bool scr_context_stopping(void) { return scr_context_stopped; }
+
+bool scr_context_quiet(void) {
+  return !scr_context_stopped && !atomic_load_explicit(scr_context_signal, memory_order_relaxed);
+}
+
+/* Reinstall the termination sentinel in the running fiber's cell. An await
+ * extraction or a body finish calls this before reading a dependency: a
+ * stopped shutdown resumes the body without settling the promise, and the
+ * body must unwind through the sentinel rather than trap on a pending
+ * await. */
+bool scr_context_checkpoint(void) {
+  if (!scr_context_stopped) return false;
+  if (scr_exc_current_cell()->kind != SCR_EXC_TERMINATE) {
+    scr_exc_clear();
+    scr_exc_current_cell()->kind = SCR_EXC_TERMINATE;
+    scr_exc_cell_changed();
+  }
+  return true;
+}
+#endif /* SCR_LIB && SCR_HOST_LOOP && !SCR_WORKERS */

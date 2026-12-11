@@ -131,8 +131,12 @@ test("mobile packs ship only library modes and their permitted vendor archives",
   });
   expect(Object.keys(mobile.flavors).sort()).toEqual([
     "library-dev",
+    "library-host-loop-dev",
+    "library-host-loop-release",
     "library-release",
     "library-thread-dev",
+    "library-thread-host-loop-dev",
+    "library-thread-host-loop-release",
     "library-thread-release",
   ]);
   expect(mobile.archives.map(({ id }) => id)).toEqual(["libregexp", "zlib"]);
@@ -147,6 +151,8 @@ test("Wasm packs include reactor runtimes without thread-local state or a JS eng
   expect(Object.keys(wasm.flavors).sort()).toEqual([
     "dev",
     "library-dev",
+    "library-host-loop-dev",
+    "library-host-loop-release",
     "library-release",
     "release",
   ]);
@@ -158,5 +164,28 @@ test("Wasm packs include reactor runtimes without thread-local state or a JS eng
     // The wasm pack adds the EventTarget unit to every flavor, and that unit
     // spawns through the async runtime, so the library flavors link it.
     expect(sources).toContain("scr_async.c");
+  }
+});
+
+test("host-loop flavors carry the scheduler, pump, and checked-dynamic promise unit", () => {
+  for (const optimization of ["release", "dev"]) {
+    for (const mode of ["library-host-loop", "library-thread-host-loop"]) {
+      const flavor = matrix.flavors[`${mode}-${optimization}`];
+      const sources = flavor.runtime_units.map((unit) => unit.source);
+      for (const source of ["scr_async.c", "scr_host_loop.c", "scr_async_dyn.c", "scr_library.c"])
+        expect(sources).toContain(source);
+      // The promise adapter variants the async_free library flavors strip.
+      const map = flavor.runtime_units.find((unit) => unit.source === "scr_map.c");
+      expect(map?.variants.map((variant) => variant.id)).toContain("dyn-promise-keys");
+    }
+  }
+  // The async_free library flavors still carry no promise unit.
+  for (const optimization of ["release", "dev"]) {
+    for (const mode of ["library", "library-thread"]) {
+      const sources = matrix.flavors[`${mode}-${optimization}`].runtime_units.map(
+        (unit) => unit.source,
+      );
+      expect(sources).not.toContain("scr_async_dyn.c");
+    }
   }
 });

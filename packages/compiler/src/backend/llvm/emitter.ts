@@ -5389,7 +5389,10 @@ export class LlEmitter {
    * unwind returns it as the dummy, so a call in tail position keeps a single
    * return and stays eligible for tail-call and recursion elimination. */
   emitUnwind(passThrough?: string): void {
-    if (this.mod.workers && this.tryStack.length > 0) {
+    // A host-loop library unwinds suspended fibers at loop_shutdown through
+    // the same termination sentinel: skip JS catch/finally on that path.
+    const contextStops = this.mod.workers === true || this.mod.lib?.hostLoop !== undefined;
+    if (contextStops && this.tryStack.length > 0) {
       const stop = this.B.newLabel("context.stop");
       const ordinary = this.B.newLabel("context.throw");
       if (this.executableTls) {

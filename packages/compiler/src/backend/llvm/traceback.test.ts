@@ -3,6 +3,7 @@ import { arrayOf, STRING, VOID, type IrExpr, type IrModule } from "../../ir/ir.j
 import { validateModule } from "../../ir/validate.js";
 import { emitLlvmModule } from "./emitter.js";
 import { MAY_THROW_LIB_FNS } from "../../ir/builtin-effects.js";
+import { NEVER_THROW_LIB_FNS } from "../../ir/builtin-never-throw.js";
 
 const loc = { file: "traceback.ir.json", start: 0, end: 0 };
 
@@ -40,4 +41,5 @@ test("traceback.capture records its call-site position like other stack reads", 
   // Not never-throwing: a release build only records the frame position
   // before a call that may unwind, and that position is what capture reads.
   expect(MAY_THROW_LIB_FNS.has("traceback.capture")).toBe(true);
+  expect(NEVER_THROW_LIB_FNS.has("traceback.capture")).toBe(false);
 });

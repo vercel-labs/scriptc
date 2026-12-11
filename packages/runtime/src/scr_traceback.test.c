@@ -44,6 +44,12 @@ int main(void) {
   check("top-level unpositioned frame", scr_traceback_capture(), plain, 1);
   scr_stack_leave(&top);
 
+  ScrStackFrame empty_named;
+  scr_stack_enter(&empty_named, "at  (app.py:3:4)");
+  const char *empty_named_fields[] = {"", "app.py", "3", "4"};
+  check("empty-name positioned frame", scr_traceback_capture(), empty_named_fields, 1);
+  scr_stack_leave(&empty_named);
+
   ScrStackFrame structured;
   scr_stack_enter(&structured, "");
   structured.fn = "pkg.helper";

@@ -116,6 +116,7 @@ static void frame_fields(const ScrStackFrame *frame, const char **name, size_t *
       }
     }
   }
+  bool parenthesized = inner != rest;
   while (name_end > 0 && rest[name_end - 1] == ' ') name_end--;
   size_t script_part_len = 0;
   unsigned parsed_line = 0;
@@ -124,6 +125,13 @@ static void frame_fields(const ScrStackFrame *frame, const char **name, size_t *
     call_site_where(inner, inner_len, &script_part_len, &parsed_line, &parsed_column);
     *name = rest;
     *name_len = name_end;
+  } else if (parenthesized) {
+    /* `at  (app.py:3:4)`: an empty function name with a real position.
+     * The parenthesized text is still the script and position, not the
+     * name. */
+    call_site_where(inner, inner_len, &script_part_len, &parsed_line, &parsed_column);
+    *name = "";
+    *name_len = 0;
   } else {
     /* A bare text frame (top-level code): it has no function name — the
      * whole text names the script (with its position when one is present).

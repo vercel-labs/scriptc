@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/guard-generic-instantiation/generic.js",
+  "<repo>/tests/corpus/guard-generic-instantiation/main.ts"
+ ],
+ "diags": []
+}

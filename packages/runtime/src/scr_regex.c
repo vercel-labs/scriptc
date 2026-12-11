@@ -7,6 +7,9 @@
 #include <string.h>
 
 #include "libregexp.h"
+/* The native matcher's per-thread scratch is released with the thread's
+ * runtime context (or at process exit outside a worker). */
+#define RN_ATEXIT(fn) ((void)scr_atexit(fn))
 #include "scr_regex_native.h"
 
 #if defined(__APPLE__)
@@ -41,6 +44,18 @@ void *lre_realloc(void *opaque, void *ptr, size_t size) {
   }
   return realloc(ptr, size);
 }
+
+/* libregexp's bytecode header (see RE_HEADER_* in libregexp.c): flags at
+ * byte 0, capture count at byte 2, loop-register count at byte 3. Reading
+ * the three fields inline keeps the executor's hot path out of the
+ * vendored archive's out-of-line accessors. */
+static inline int scr_bc_flags(const uint8_t *bc) {
+  uint16_t flags;
+  memcpy(&flags, bc, sizeof flags);
+  return flags;
+}
+static inline int scr_bc_capture_count(const uint8_t *bc) { return bc[2]; }
+static inline int scr_bc_alloc_count(const uint8_t *bc) { return bc[2] * 2 + bc[3]; }
 
 /* The plain-text form of a pattern rides on its matcher (see
  * scr_regex_plain_text): NULL when there is none. */
@@ -234,7 +249,7 @@ static uint8_t *scr_regex_bc(ScrRegex *re) {
   re->bc = bc;
   re->native = scr_regex_native_build(re, bc);
   /* A build-time matcher must agree with the bytecode's capture count. */
-  if (re->matcher && re->matcher(NULL, -1, 0, NULL) != lre_get_capture_count(bc))
+  if (re->matcher && re->matcher(NULL, -1, 0, NULL) != scr_bc_capture_count(bc))
     re->matcher = NULL;
   scr_note_compiled(re);
   return bc;
@@ -398,6 +413,7 @@ typedef struct ScrRegexInput {
   int len;
   bool wide; /* not ASCII: the interpreter reads WTF-8 */
   uint8_t **capture;
+  bool capture_is_scratch; /* capture is the thread's reusable buffer */
   uint8_t *registers[32];
 } ScrRegexInput;
 
@@ -465,6 +481,42 @@ static ScrRegexCursor *scr_regex_cursor(ScrRegexInput *input) {
   return input->subject == scr_subject_str ? &scr_subject_cursor : &input->cursor;
 }
 
+/* The capture-pointer array for a call with more than 32 slots: one
+ * buffer per thread, grown on demand. A pattern such as Hono's 40-capture
+ * router then allocates nothing per match. Past the bound (or for a
+ * nested call, which the runtime does not make) the call uses the heap. */
+enum { SCR_CAPTURE_SCRATCH_MAX = 1024 };
+typedef struct {
+  uint8_t **p;
+  size_t cap;
+  bool busy;
+} ScrRegexCaptureScratch;
+static SCR_TL ScrRegexCaptureScratch scr_capture_scratch;
+static SCR_TL bool scr_capture_scratch_armed;
+
+static void scr_capture_scratch_free(void) {
+  free(scr_capture_scratch.p);
+  scr_capture_scratch.p = NULL;
+  scr_capture_scratch.cap = 0;
+}
+
+/* A buffer of at least `count` entries, or NULL to use the heap. */
+static uint8_t **scr_capture_scratch_take(int count) {
+  if (!scr_capture_scratch_armed) {
+    scr_capture_scratch_armed = true;
+    scr_atexit(scr_capture_scratch_free);
+  }
+  if (scr_capture_scratch.busy || (size_t)count > SCR_CAPTURE_SCRATCH_MAX) return NULL;
+  if (scr_capture_scratch.cap < (size_t)count) {
+    uint8_t **grown = realloc(scr_capture_scratch.p, (size_t)count * sizeof *grown);
+    if (!grown) return NULL;
+    scr_capture_scratch.p = grown;
+    scr_capture_scratch.cap = (size_t)count;
+  }
+  scr_capture_scratch.busy = true;
+  return scr_capture_scratch.p;
+}
+
 static void scr_regex_input_init(ScrRegexInput *input, const ScrRegex *re,
                                   const uint8_t *bc, ScrStr *s) {
   if (s->len > (size_t)INT32_MAX - 1) scr_regex_oom();
@@ -476,14 +528,22 @@ static void scr_regex_input_init(ScrRegexInput *input, const ScrRegex *re,
   input->subject = s;
   input->cursor = (ScrRegexCursor){0, 0};
   input->len = (int)s->len;
+  input->capture_is_scratch = false;
   /* The executor writes temporary registers beyond the capture pairs. */
-  int count = lre_get_alloc_count(bc);
-  input->capture = count <= 32 ? input->registers : malloc((size_t)count * sizeof(uint8_t *));
-  if (!input->capture) scr_regex_oom();
+  int count = scr_bc_alloc_count(bc);
+  if (count <= 32) {
+    input->capture = input->registers;
+  } else if ((input->capture = scr_capture_scratch_take(count)) != NULL) {
+    input->capture_is_scratch = true;
+  } else {
+    input->capture = malloc((size_t)count * sizeof(uint8_t *));
+    if (!input->capture) scr_regex_oom();
+  }
 }
 
 static void scr_regex_input_dispose(ScrRegexInput *input) {
-  if (input->capture != input->registers) free(input->capture);
+  if (input->capture_is_scratch) scr_capture_scratch.busy = false;
+  else if (input->capture != input->registers) free(input->capture);
 }
 
 /* The bytecode engines; kept out of line so a build-time matcher call does
@@ -685,26 +745,30 @@ static const ScrSimpleScan *scr_simple_scan(const ScrRegex *re) {
   return *cell;
 }
 
-/* Runs the simple scan for a pattern it describes; -1 when the pattern is
- * anything else and the engine must answer. */
-__attribute__((noinline)) static int scr_try_simple_scan(ScrRegexInput *input, const ScrRegex *re,
-                                                         int index) {
-  const ScrSimpleScan *scan = scr_simple_scan(re);
-  if (scan->count == 0) return -1;
-  return scr_exec_alternation(input, scan->prog, scan->start, scan->steps, scan->firsts,
-                              scan->firstMask, scan->secondMask, scan->thirdMask, scan->singleBit,
-                              scan->shortBit, scan->count, index);
+/* The simple scan is an alternative to the engine, not to the build-time
+ * matcher: keeping it out of line keeps scr_exec small enough that the
+ * matcher check and its indirect call stay in the caller's per-match loop
+ * (scr_regex_match/exec), which is what most matcher-heavy programs run. */
+__attribute__((noinline)) static int scr_exec_scan(ScrRegexInput *input, const uint8_t *bc,
+                                                   int index) {
+  const ScrRegex *re = input->re;
+  const ScrSimpleScan *scan = (const ScrSimpleScan *)re->simple;
+  if (scan == NULL) scan = scr_simple_scan(re);
+  if (scan->count != 0)
+    return scr_exec_alternation(input, scan->prog, scan->start, scan->steps, scan->firsts,
+                                scan->firstMask, scan->secondMask, scan->thirdMask,
+                                scan->singleBit, scan->shortBit, scan->count, index);
+  return scr_exec_engine(input, bc, index);
 }
 
 /* Build-time matchers trap on allocation failure themselves. */
-static inline int scr_exec(ScrRegexInput *input, const uint8_t *bc, int index) {
+static inline __attribute__((always_inline)) int scr_exec(ScrRegexInput *input, const uint8_t *bc,
+                                                          int index) {
   if (input->matcher) return input->matcher(input->data, input->len, index, input->capture);
   const ScrRegex *re = input->re;
   if (!input->wide && re->flags->len <= 1 &&
-      (re->flags->len == 0 || re->flags->data[0] == 'g')) {
-    int rc = scr_try_simple_scan(input, re, index);
-    if (rc >= 0) return rc;
-  }
+      (re->flags->len == 0 || re->flags->data[0] == 'g'))
+    return scr_exec_scan(input, bc, index);
   return scr_exec_engine(input, bc, index);
 }
 
@@ -779,6 +843,9 @@ static void scr_regex_put_span(ScrJsonBuf *b, const ScrRegexInput *input,
   else scr_jb_write(b, (const char *)input->data + start, (size_t)(end - start));
 }
 
+/* The text of a capture as its own string: the interning span that charAt and
+ * slice return, so a one-character ASCII match is the immortal character and a
+ * short match shares a live string instead of allocating one per match. */
 static ScrStr *scr_regex_span(const ScrRegexInput *input, int start, int end) {
   if (start < end && (scr_regex_mid(input, start) || scr_regex_mid(input, end))) {
     ScrJsonBuf b;
@@ -786,7 +853,7 @@ static ScrStr *scr_regex_span(const ScrRegexInput *input, int start, int end) {
     scr_regex_put_split_span(&b, input, start, end);
     return scr_jb_finish(&b);
   }
-  return scr_str_new((const char *)input->data + start, (size_t)(end - start));
+  return scr_str_intern_span((const char *)input->data + start, (size_t)(end - start));
 }
 
 /* ── match metadata ───────────────────────────────────────────────────── */
@@ -865,7 +932,7 @@ static ScrDyn *scr_regex_source_input(ScrRegexMatchSource *src) {
 static ScrDyn *scr_regex_groups_of(const ScrArr *a, uint8_t *bc) {
   const char *groupnames = lre_get_groupnames(bc);
   if (!groupnames) return scr_dyn_retain(scr_dyn_undefined());
-  int capture_count = lre_get_capture_count(bc);
+  int capture_count = scr_bc_capture_count(bc);
   ScrDyn *groups = scr_dyn_new_obj_null_proto();
   const char *name = groupnames;
   for (int k = 1; k < capture_count; k++) {
@@ -910,6 +977,11 @@ static bool scr_regex_copy_pending_metadata(ScrArr *a, ScrDyn *target) {
 }
 
 ScrDyn *scr_regex_result_prop(ScrArr *a, ScrStr *key) {
+  /* A result whose captures are all unread carries only its index. */
+  const ScrArrExt *only = scr_arr_ext_of(a);
+  if (only != NULL && only->match_index_valid && key->len == 5 &&
+      memcmp(key->data, "index", 5) == 0)
+    return scr_dyn_new_num(only->match_index);
   ScrRegexMatchSource *src = scr_regex_pending(a);
   if (src) {
     if (key->len == 5 && memcmp(key->data, "index", 5) == 0)
@@ -983,7 +1055,7 @@ static int scr_regex_start(ScrRegex *re, ScrRegexInput *input) {
 /* A predicate needs only boundaries; it never materializes result strings. */
 bool scr_regex_test(ScrRegex *re, ScrStr *s) {
   uint8_t *bc = scr_regex_bc(re);
-  bool stateful = (lre_get_flags(bc) & (LRE_FLAG_GLOBAL | LRE_FLAG_STICKY)) != 0;
+  bool stateful = (scr_bc_flags(bc) & (LRE_FLAG_GLOBAL | LRE_FLAG_STICKY)) != 0;
   const ScrStr *lit = scr_regex_lit(re);
   if (lit && !stateful) return scr_str_find_bytes(s->data, s->len, lit->data, lit->len) != NULL;
   ScrRegexInput input;
@@ -1009,6 +1081,11 @@ bool scr_regex_test(ScrRegex *re, ScrStr *s) {
  * are observable. Every other case stores lazy captures as strings, and
  * non-participating lazy captures keep SCR_RE_NO_SPAN. */
 #define SCR_RE_NO_SPAN UINT64_MAX
+/* No capture is read (see execResultCaptureMask): the result needs only
+ * nullness/truthiness and its `.index`, so the runtime builds an empty
+ * array with the index and allocates no match source, strings or dyn
+ * handle. A capture bit is always below 2^53, so the top bits are free. */
+#define SCR_RE_EXEC_INDEX_ONLY (UINT64_C(1) << 62)
 
 static uint64_t scr_regex_mask_bits(double mask) {
   return mask >= 0 && mask < 18446744073709551616.0 ? (uint64_t)mask : UINT64_MAX;
@@ -1046,7 +1123,7 @@ static inline void scr_regex_fill_slot(const ScrRegexInput *input, uint64_t *dat
 static ScrArr *scr_regex_exec_core(ScrStr *s, ScrRegex *re, uint64_t mask, bool metadata,
                                    uint64_t lazy) {
   uint8_t *bc = scr_regex_bc(re);
-  bool stateful = (lre_get_flags(bc) & (LRE_FLAG_GLOBAL | LRE_FLAG_STICKY)) != 0;
+  bool stateful = (scr_bc_flags(bc) & (LRE_FLAG_GLOBAL | LRE_FLAG_STICKY)) != 0;
   ScrRegexInput input;
   scr_regex_input_init(&input, re, bc, s);
   uint8_t **capture = input.capture;
@@ -1055,8 +1132,14 @@ static ScrArr *scr_regex_exec_core(ScrStr *s, ScrRegex *re, uint64_t mask, bool 
   if (stateful) re->last_index = rc == 1
     ? (double)scr_regex_unit(&input, scr_capture_index(&input, capture[1])) : 0;
   ScrArr *out = NULL;
-  if (rc == 1) {
-    int count = lre_get_capture_count(bc);
+  if (rc == 1 && mask == SCR_RE_EXEC_INDEX_ONLY && lazy == 0) {
+    /* Only nullness, truthiness or `.index` can be observed. */
+    out = scr_arr_new_inline(SCR_ELEM_STR, 0, false);
+    ScrArrExt *x = scr_arr_ext(out);
+    x->match_index = (double)scr_regex_unit(&input, scr_capture_index(&input, capture[0]));
+    x->match_index_valid = true;
+  } else if (rc == 1) {
+    int count = scr_bc_capture_count(bc);
     bool spans = lazy != 0 && !input.wide && (count >= 64 || ((mask | lazy) >> count) == 0);
     out = scr_arr_new_inline(SCR_ELEM_STR, (size_t)count + spans, true);
     /* A fresh dense array: every slot is written directly, then the
@@ -1162,13 +1245,13 @@ double scr_regex_group_parse_int(ScrArr *m, double k, double radix) {
  * stop at the first gap; empty matches advance by a Unicode code point
  * under /u and by one UTF-16 unit otherwise. */
 ScrArr *scr_regex_match_groups(ScrStr *s, ScrRegex *re, double mask, double lazy) {
-  if (lre_get_flags(scr_regex_bc(re)) & LRE_FLAG_GLOBAL) return scr_regex_match(s, re);
+  if (scr_bc_flags(scr_regex_bc(re)) & LRE_FLAG_GLOBAL) return scr_regex_match(s, re);
   return scr_regex_exec_spans(s, re, mask, lazy);
 }
 
 ScrArr *scr_regex_match(ScrStr *s, ScrRegex *re) {
   uint8_t *bc = scr_regex_bc(re);
-  int flags = lre_get_flags(bc);
+  int flags = scr_bc_flags(bc);
   if (!(flags & LRE_FLAG_GLOBAL)) return scr_regex_exec(s, re);
   re->last_index = 0;
   bool unicode = (flags & (LRE_FLAG_UNICODE | LRE_FLAG_UNICODE_SETS)) != 0;
@@ -1236,7 +1319,7 @@ double scr_regex_search(ScrStr *s, ScrRegex *re) {
 static ScrArr *scr_regex_match_all_core(ScrStr *s, ScrRegex *re, ScrArr *indices,
                                         bool metadata) {
   uint8_t *bc = scr_regex_bc(re);
-  int re_flags = lre_get_flags(bc);
+  int re_flags = scr_bc_flags(bc);
   if (!(re_flags & LRE_FLAG_GLOBAL)) {
     static const char msg[] =
         "String.prototype.matchAll called with a non-global RegExp argument";
@@ -1244,7 +1327,7 @@ static ScrArr *scr_regex_match_all_core(ScrStr *s, ScrRegex *re, ScrArr *indices
     return NULL; /* callers are compiler-emitted pending checks */
   }
   bool unicode = (re_flags & (LRE_FLAG_UNICODE | LRE_FLAG_UNICODE_SETS)) != 0;
-  int capture_count = lre_get_capture_count(bc);
+  int capture_count = scr_bc_capture_count(bc);
   ScrDyn *source = metadata ? scr_regex_source_new(s, re) : NULL;
   ScrRegexInput input;
   scr_regex_input_init(&input, re, bc, s);
@@ -1484,17 +1567,10 @@ typedef struct {
   char *data;
   size_t len;
   size_t cap;
-  /* A piece past the capacity field is past Node's maximum string length:
-   * the growth throws the catchable RangeError and the loop stops. */
-  bool failed;
 } ScrReOut;
 
 static ScrReOut scr_re_out_grow(ScrReOut o, size_t n) {
-  if (n > SCR_STR_MAX_CAP - o.len) {
-    o.failed = true;
-    scr_str_throw_too_long();
-    return o;
-  }
+  if (n > SCR_STR_MAX_CAP - o.len) scr_regex_oom();
   size_t cap = o.cap * 2;
   if (cap < o.len + n) cap = o.len + n;
   if (cap > SCR_STR_MAX_CAP) cap = SCR_STR_MAX_CAP;
@@ -1506,11 +1582,7 @@ static ScrReOut scr_re_out_grow(ScrReOut o, size_t n) {
 }
 
 static inline void scr_re_out_put(ScrReOut *o, const char *p, size_t n) {
-  if (o->failed) return;
-  if (n > o->cap - o->len) {
-    *o = scr_re_out_grow(*o, n);
-    if (o->failed) return;
-  }
+  if (n > o->cap - o->len) *o = scr_re_out_grow(*o, n);
   scr_copy_bytes(o->data + o->len, p, n);
   o->len += n;
 }
@@ -1536,7 +1608,7 @@ static ScrStr *scr_replace_matcher(ScrStr *s, ScrRegex *re, ScrStr *rep,
   int next = 0, pos = sticky ? scr_regex_start(re, input) : 0;
   if (pos < 0) pos = len + 1;
   if (sticky && !global) re->last_index = 0;
-  ScrReOut out = { NULL, NULL, 0, 0, false };
+  ScrReOut out = { NULL, NULL, 0, 0 };
   while (pos <= len) {
     if (matcher(data, len, pos, capture) != 1) break;
     int start = (int)(capture[0] - data);
@@ -1562,21 +1634,12 @@ static ScrStr *scr_replace_matcher(ScrStr *s, ScrRegex *re, ScrStr *rep,
       }
     }
     next = end;
-    if (out.failed) break;
     if (!global) break;
     /* ASCII holds no surrogate pair: an empty match advances one unit. */
     pos = end == start ? end + 1 : end;
   }
   if (!out.s) return scr_str_retain(s);
-  if (out.failed) {
-    scr_str_release(out.s);
-    return scr_str_empty_value();
-  }
   scr_re_out_put(&out, text + next, (size_t)(len - next));
-  if (out.failed) {
-    scr_str_release(out.s);
-    return scr_str_empty_value();
-  }
   out.s->len = out.len;
   out.data[out.len] = '\0';
   /* The subject is ASCII, so a surrogate pair can only form where two
@@ -1586,11 +1649,6 @@ static ScrStr *scr_replace_matcher(ScrStr *s, ScrRegex *re, ScrStr *rep,
     scr_str_fuse_surrogates(out.s);
   else if (scr_str_known_ascii(rep) || scr_bytes_all_ascii(rep->data, rep->len))
     scr_str_note_ascii(out.s);
-  if (__builtin_expect(out.len > SCR_STR_MAX_UNITS, 0) && !scr_str_units_fit(scr_str_units_count(out.s))) {
-    scr_str_release(out.s);
-    scr_str_throw_too_long();
-    return scr_str_empty_value();
-  }
   return out.s;
 }
 
@@ -1599,7 +1657,7 @@ static ScrStr *scr_replace_matcher(ScrStr *s, ScrRegex *re, ScrStr *rep,
  * end when global — advancing zero-length matches per AdvanceStringIndex. */
 static ScrStr *scr_replace_impl(ScrStr *s, ScrRegex *re, ScrStr *rep) {
   uint8_t *bc = scr_regex_bc(re);
-  int re_flags = lre_get_flags(bc);
+  int re_flags = scr_bc_flags(bc);
   bool global = (re_flags & LRE_FLAG_GLOBAL) != 0;
   bool sticky = (re_flags & LRE_FLAG_STICKY) != 0;
   bool unicode = (re_flags & (LRE_FLAG_UNICODE | LRE_FLAG_UNICODE_SETS)) != 0;
@@ -1610,7 +1668,7 @@ static ScrStr *scr_replace_impl(ScrStr *s, ScrRegex *re, ScrStr *rep) {
     if (global) re->last_index = 0;
     return scr_str_replace_bytes(s, lit->data, lit->len, rep, global);
   }
-  int capture_count = lre_get_capture_count(bc);
+  int capture_count = scr_bc_capture_count(bc);
   const char *groupnames = lre_get_groupnames(bc);
   ScrRegexInput input;
   scr_regex_input_init(&input, re, bc, s);
@@ -1659,13 +1717,7 @@ ScrStr *scr_regex_replace(ScrStr *s, ScrRegex *re, ScrStr *rep) {
 }
 
 void scr_re_replace_out_reserve(ScrReReplaceOut *o, int64_t need) {
-  if (need < 0 || (uint64_t)need > SCR_STR_MAX_CAP - (uint64_t)o->len) {
-    /* The emitted replacer checks the capacity before it reserves, so only
-     * the tail can arrive here; it checks the pending exception before it
-     * copies. */
-    scr_str_throw_too_long();
-    return;
-  }
+  if (need < 0 || (uint64_t)need > SCR_STR_MAX_CAP - (uint64_t)o->len) scr_regex_oom();
   size_t cap = (size_t)o->cap * 2;
   if (cap < (size_t)(o->len + need)) cap = (size_t)(o->len + need);
   if (cap > SCR_STR_MAX_CAP) cap = SCR_STR_MAX_CAP;
@@ -1694,36 +1746,18 @@ ScrStr *scr_regex_replace_with(ScrStr *s, ScrRegex *re, ScrStr *rep,
   o.cap = (int64_t)o.str->cap;
   o.next = 0;
   int32_t n = replacer((const uint8_t *)s->data, (int32_t)s->len, 0, (uint8_t **)(void *)&o);
-  if (scr_exc_pending()) {
-    o.str->len = 0;
-    scr_str_release(o.str);
-    return scr_str_empty_value();
-  }
   if (n == 0) {
     o.str->len = 0;
     scr_str_release(o.str);
     return scr_str_retain(s);
   }
   size_t tail = s->len - (size_t)o.next;
-  if ((int64_t)(tail + 1) > o.cap - o.len) {
-    scr_re_replace_out_reserve(&o, (int64_t)tail + 1);
-    if (scr_exc_pending()) {
-      o.str->len = 0;
-      scr_str_release(o.str);
-      return scr_str_empty_value();
-    }
-  }
+  if ((int64_t)(tail + 1) > o.cap - o.len) scr_re_replace_out_reserve(&o, (int64_t)tail + 1);
   scr_copy_bytes(o.data + o.len, s->data + o.next, tail);
   o.len += (int64_t)tail;
   o.str->len = (size_t)o.len;
   o.data[o.len] = '\0';
   scr_str_note_ascii(o.str);
-  if (__builtin_expect(o.len > SCR_STR_MAX_UNITS, 0) && !scr_str_units_fit(scr_str_units_count(o.str))) {
-    o.str->len = 0;
-    scr_str_release(o.str);
-    scr_str_throw_too_long();
-    return scr_str_empty_value();
-  }
   return o.str;
 }
 
@@ -1748,7 +1782,7 @@ static ScrDyn *scr_regex_capture_value(const ScrRegexInput *input,
  * belong to each snapshot, not to the engine's reused capture buffer. */
 ScrStr *scr_regex_replace_callback(ScrStr *s, ScrRegex *re, ScrDyn *callback, bool all) {
   uint8_t *bc = scr_regex_bc(re);
-  int flags = lre_get_flags(bc);
+  int flags = scr_bc_flags(bc);
   bool global = (flags & LRE_FLAG_GLOBAL) != 0;
   if (all && !global) {
     static const char message[] = "String.prototype.replaceAll called with a non-global RegExp argument";
@@ -1764,7 +1798,7 @@ ScrStr *scr_regex_replace_callback(ScrStr *s, ScrRegex *re, ScrDyn *callback, bo
   }
   bool sticky = (flags & LRE_FLAG_STICKY) != 0;
   bool unicode = (flags & (LRE_FLAG_UNICODE | LRE_FLAG_UNICODE_SETS)) != 0;
-  int capture_count = lre_get_capture_count(bc);
+  int capture_count = scr_bc_capture_count(bc);
   const char *groupnames = lre_get_groupnames(bc);
   ScrRegexInput input;
   scr_regex_input_init(&input, re, bc, s);
@@ -1925,6 +1959,18 @@ __attribute__((noinline)) static void scr_regex_replacer_args(
   }
 }
 
+/* One collected match: its byte span and, when the replacer reads it, its
+ * UTF-16 offset. */
+typedef struct ScrRegexReplaceMatch {
+  int start;
+  int end;
+  int offset;
+} ScrRegexReplaceMatch;
+
+/* The matches and captures a replace call keeps on its own stack; only a
+ * longer run of matches grows them on the heap. */
+enum { SCR_REPLACE_INLINE_MATCHES = 32 };
+
 /* scr_regex_replace_callback's algorithm for a typed replacer: the matches
  * are collected first, keeping only the captures and groups objects the
  * replacer reads, then the replacer runs once per match in order. Typed
@@ -1936,7 +1982,7 @@ static inline __attribute__((always_inline)) ScrStr *
 scr_regex_replace_fn_impl(ScrStr *s, ScrRegex *re, ScrClosure *f, uint32_t arity, uint32_t kinds,
                           bool all) {
   uint8_t *bc = scr_regex_bc(re);
-  int flags = lre_get_flags(bc);
+  int flags = scr_bc_flags(bc);
   bool global = (flags & LRE_FLAG_GLOBAL) != 0;
   if (all && !global) {
     static const char message[] = "String.prototype.replaceAll called with a non-global RegExp argument";
@@ -1946,7 +1992,7 @@ scr_regex_replace_fn_impl(ScrStr *s, ScrRegex *re, ScrClosure *f, uint32_t arity
   if (arity > SCR_REPLACER_MAX_ARITY) scr_trap("scriptc: internal error: typed replacer arity\n");
   bool sticky = (flags & LRE_FLAG_STICKY) != 0;
   bool unicode = (flags & (LRE_FLAG_UNICODE | LRE_FLAG_UNICODE_SETS)) != 0;
-  int capture_count = lre_get_capture_count(bc);
+  int capture_count = scr_bc_capture_count(bc);
   size_t keep = arity < (uint32_t)capture_count ? arity : (size_t)capture_count;
   /* Node passes the groups object after the subject when the pattern has
    * named groups; only a checked-dynamic parameter can read it, and no
@@ -1964,8 +2010,10 @@ scr_regex_replace_fn_impl(ScrStr *s, ScrRegex *re, ScrClosure *f, uint32_t arity
   int len = input.len;
   /* `offset` is the match's UTF-16 index, kept when the replacer reads it. */
   bool offset_read = capture_count < (int)arity;
-  struct { int start, end, offset; } *matches = NULL;
-  ScrStr **caps = NULL;
+  ScrRegexReplaceMatch matches_buf[SCR_REPLACE_INLINE_MATCHES];
+  ScrStr *caps_buf[SCR_REPLACE_INLINE_MATCHES * SCR_REPLACER_MAX_ARITY];
+  ScrRegexReplaceMatch *matches = matches_buf;
+  ScrStr **caps = caps_buf;
   ScrDyn **groups = NULL;
   size_t count = 0, capacity = 0;
   if (global) re->last_index = 0;
@@ -1978,18 +2026,31 @@ scr_regex_replace_fn_impl(ScrStr *s, ScrRegex *re, ScrClosure *f, uint32_t arity
     int end = scr_capture_index(&input, capture[1]);
     if (sticky && !global) re->last_index = scr_regex_unit(&input, end);
     if (count == capacity) {
-      size_t next = capacity ? capacity * 2 : 8;
+      size_t next = capacity ? capacity * 2 : SCR_REPLACE_INLINE_MATCHES;
       if (next < capacity || next > SIZE_MAX / sizeof(*matches) / (keep + 1)) scr_regex_oom();
-      void *grown = realloc(matches, next * sizeof(*matches));
-      if (!grown) scr_regex_oom();
-      matches = grown;
-      if (keep) {
-        grown = realloc(caps, next * keep * sizeof(*caps));
+      if (next > (size_t)SCR_REPLACE_INLINE_MATCHES && matches == matches_buf) {
+        void *fresh = malloc(next * sizeof(*matches));
+        if (!fresh) scr_regex_oom();
+        memcpy(fresh, matches_buf, capacity * sizeof(*matches));
+        matches = fresh;
+        if (keep) {
+          fresh = malloc(next * keep * sizeof(*caps));
+          if (!fresh) scr_regex_oom();
+          memcpy(fresh, caps_buf, capacity * keep * sizeof(*caps));
+          caps = fresh;
+        }
+      } else if (next > (size_t)SCR_REPLACE_INLINE_MATCHES) {
+        void *grown = realloc(matches, next * sizeof(*matches));
         if (!grown) scr_regex_oom();
-        caps = grown;
+        matches = grown;
+        if (keep) {
+          grown = realloc(caps, next * keep * sizeof(*caps));
+          if (!grown) scr_regex_oom();
+          caps = grown;
+        }
       }
       if (groups_read) {
-        grown = realloc(groups, next * sizeof(*groups));
+        void *grown = realloc(groups, next * sizeof(*groups));
         if (!grown) scr_regex_oom();
         groups = grown;
       }
@@ -2060,8 +2121,8 @@ scr_regex_replace_fn_impl(ScrStr *s, ScrRegex *re, ScrClosure *f, uint32_t arity
     for (size_t i = 0; i < count; i++) scr_dyn_release(groups[i]);
     free(groups);
   }
-  free(caps);
-  free(matches);
+  if (caps != caps_buf) free(caps);
+  if (matches != matches_buf) free(matches);
   if (scr_exc_pending()) {
     scr_jb_abandon(&output);
     scr_regex_input_dispose(&input);
@@ -2232,7 +2293,7 @@ ScrStr *scr_util_strip_vt(const ScrDyn *input) {
 }
 
 ScrStr *scr_regex_replace_all(ScrStr *s, ScrRegex *re, ScrStr *rep) {
-  if (!(lre_get_flags(scr_regex_bc(re)) & LRE_FLAG_GLOBAL)) {
+  if (!(scr_bc_flags(scr_regex_bc(re)) & LRE_FLAG_GLOBAL)) {
     /* Node's exact TypeError — a real instance now: catch bindings narrow
      * it and e.message carries V8's exact text. */
     static const char msg[] =
@@ -2253,8 +2314,8 @@ ScrArr *scr_regex_split_limit(ScrStr *s, ScrRegex *re, double limit_num) {
   if (lit) return scr_str_split_limit(s, (ScrStr *)lit, limit_num);
   uint32_t limit = scr_to_uint32(limit_num);
   if (limit == 0) return scr_arr_new(SCR_ELEM_STR, 0);
-  int capture_count = lre_get_capture_count(bc);
-  int re_flags = lre_get_flags(bc);
+  int capture_count = scr_bc_capture_count(bc);
+  int re_flags = scr_bc_flags(bc);
   bool unicode = (re_flags & (LRE_FLAG_UNICODE | LRE_FLAG_UNICODE_SETS)) != 0;
   bool sticky = (re_flags & LRE_FLAG_STICKY) != 0;
   ScrRegexInput input;

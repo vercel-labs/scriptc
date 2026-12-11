@@ -65,7 +65,7 @@ function absoluteCommand(command: string): string {
 // or more. Its own limit is twice the 1800 s a step once had, which the
 // fastest build reaches after about ten more weeks of the same growth on the
 // slowest machine; the limit is the place to look when it does. CI builds the
-// seed in a job of its own (bootstrap_seed) and never runs this step.
+// seed in a job of its own (bootstrap_seed_<flavor>) and never runs this step.
 //
 // Every step of the rebuild contracts gets this limit too, because they build
 // that compiler again: on 2026-11-23 1.66 times the 1289 s a green plain
@@ -879,9 +879,55 @@ console.log(reached, table[0] === Math.sin(0.5), table[1] === Math.cbrt(2), tabl
         for (const check of await Promise.allSettled(checks))
           if (check.status === "rejected") throw check.reason;
       };
+      // The plain lane owns the third-generation fixed point: the rebuilt
+      // compiler emits itself and the LLVM must equal the seed's. The
+      // sanitizer lane compares both artifacts in its two rebuild halves and
+      // executes the new compiler instead.
+      const fixedPoint = async () => {
+        const seedLlvm = join(directory, "cli.ll");
+        const rebuiltLlvm = join(directory, "rebuilt.ll");
+        // Every range's emit worker exits failing (SCRIPTC_EMIT_WORKER_FAIL),
+        // so this generation runs the serial fallback for the whole module
+        // and must still write the LLVM the seed wrote.
+        await bootstrapStep("rebuilt compiler emits itself", () =>
+          invoke(
+            rebuilt,
+            [
+              "build",
+              entry,
+              "--emit=llvm",
+              "-o",
+              rebuiltLlvm,
+              "--ffi",
+              ffi,
+              quiet,
+              copies,
+              keyOrders,
+            ],
+            "",
+            { SCRIPTC_EMIT_WORKER_FAIL: "all" },
+          ),
+        );
+        // Executable output adds a runtime ABI check; textual LLVM emission
+        // omits it. Compare all other output without changing either mode.
+        const withoutAbiCheck = (path: string): Buffer =>
+          withoutFirstLine(
+            withoutFirstLine(
+              readFileSync(path),
+              "declare void @scr_runtime_abi_v",
+              /^declare void @scr_runtime_abi_v\d+\(\)\n$/,
+            ),
+            "  call void @scr_runtime_abi_v",
+            /^  call void @scr_runtime_abi_v\d+\(\)\n$/,
+          );
+        expect(
+          withoutAbiCheck(seedLlvm).equals(withoutAbiCheck(rebuiltLlvm)),
+          "native compiler generations must emit identical LLVM",
+        ).toBe(true);
+      };
       // --strip keeps debug metadata out of the IR/LLVM equality comparison.
       const rebuildChecks = async () => {
-        // The plain lane optimizes the next generation for its fixed-point check.
+        // The direct plain invocation keeps its single chained rebuild.
         const self = await bootstrapStep("production CLI rebuilds itself", () =>
           invoke(
             seed,
@@ -903,119 +949,80 @@ console.log(reached, table[0] === Math.sin(0.5), table[1] === Math.cbrt(2), tabl
           ),
         );
         expect(self.trim()).toBe(rebuilt);
-        const fixedPoint = async () => {
-          // The plain lane owns the third-generation fixed point. The sanitizer
-          // lane runs the complete frontend and emitter under ASan in its two
-          // rebuild halves, compares both artifacts, and executes the new
-          // compiler.
-          const seedLlvm = join(directory, "cli.ll");
-          const rebuiltLlvm = join(directory, "rebuilt.ll");
-          // Every range's emit worker exits failing (SCRIPTC_EMIT_WORKER_FAIL),
-          // so this generation runs the serial fallback for the whole module
-          // and must still write the LLVM the seed wrote.
-          await bootstrapStep("rebuilt compiler emits itself", () =>
-            invoke(
-              rebuilt,
-              [
-                "build",
-                entry,
-                "--emit=llvm",
-                "-o",
-                rebuiltLlvm,
-                "--ffi",
-                ffi,
-                quiet,
-                copies,
-                keyOrders,
-              ],
-              "",
-              { SCRIPTC_EMIT_WORKER_FAIL: "all" },
-            ),
-          );
-          // Executable output adds a runtime ABI check; textual LLVM emission
-          // omits it. Compare all other output without changing either mode.
-          const withoutAbiCheck = (path: string): Buffer =>
-            withoutFirstLine(
-              withoutFirstLine(
-                readFileSync(path),
-                "declare void @scr_runtime_abi_v",
-                /^declare void @scr_runtime_abi_v\d+\(\)\n$/,
-              ),
-              "  call void @scr_runtime_abi_v",
-              /^  call void @scr_runtime_abi_v\d+\(\)\n$/,
-            );
-          expect(
-            withoutAbiCheck(seedLlvm).equals(withoutAbiCheck(rebuiltLlvm)),
-            "native compiler generations must emit identical LLVM",
-          ).toBe(true);
-        };
         await settle([compareArtifacts({ ir: true, llvm: true }), probeRebuilt(), fixedPoint()]);
       };
-      // The sanitizer lane splits the instrumented self-rebuild at the IR
-      // boundary. Its frontend half lowers the compiler inside the instrumented
-      // seed and compares that IR with the seed's; lowering does not depend on
-      // the output's sanitizer or optimization options. Its emitter half runs
-      // the instrumented LLVM emitter on the seed's IR (equal to the native IR
-      // by the frontend half's comparison), compares the LLVM, then links and
-      // executes an instrumented development compiler.
+      // CI splits the self-rebuild at the IR boundary, in both lanes. The
+      // frontend half lowers the compiler inside the seed and compares that IR
+      // with the seed's; lowering does not depend on the output's sanitizer or
+      // optimization options. The emitter half runs the seed's LLVM emitter on
+      // the seed's IR (equal to the native IR by the frontend half's
+      // comparison), compares the LLVM, then links and executes the new
+      // compiler. The plain lane's emitter half also runs the fixed point.
       const rebuildFrontend = async () => {
         const lowered = join(directory, "cli.ir.json");
-        const output = await bootstrapStep("sanitized native frontend lowers the compiler", () =>
-          invoke(seed, [
-            "build",
-            entry,
-            "--emit=ir",
-            "-o",
-            lowered,
-            "--ffi",
-            ffi,
-            quiet,
-            copies,
-            keyOrders,
-          ]),
+        const output = await bootstrapStep(
+          `${sanitize ? "sanitized " : ""}native frontend lowers the compiler`,
+          () =>
+            invoke(seed, [
+              "build",
+              entry,
+              "--emit=ir",
+              "-o",
+              lowered,
+              "--ffi",
+              ffi,
+              quiet,
+              copies,
+              keyOrders,
+            ]),
         );
         expect(output.trim()).toBe(lowered);
         await compareArtifacts({ ir: true, llvm: false });
       };
       const rebuildEmit = async () => {
-        const self = await bootstrapStep("sanitized native emitter rebuilds the compiler", () =>
-          invoke(
-            seed,
-            [
-              "build",
-              entry,
-              "-o",
-              rebuilt,
-              "--strip",
-              "--keep-llvm",
-              "--ffi",
-              ffi,
-              "--sanitize",
-              "--optimization=dev",
-              // The seed's IR, lowered by the JavaScript compiler with the
-              // seed build's options: an IR artifact records none of what a
-              // lowered program depends on, so each kind is accepted here,
-              // and the two comparisons around this build stand in for them.
-              "--from-lowered",
-              seedIr,
-              "--from-lowered-accept=compiler,options,inputs",
-              quiet,
-              copies,
-              keyOrders,
-            ],
-            "scriptc: warning: --from-lowered: building from " +
-              seedIr +
-              " although its compiler differs: the file holds only an IR module, which does not record its compiler\n" +
+        const self = await bootstrapStep(
+          `${sanitize ? "sanitized " : ""}native emitter rebuilds the compiler`,
+          () =>
+            invoke(
+              seed,
+              [
+                "build",
+                entry,
+                "-o",
+                rebuilt,
+                "--strip",
+                "--keep-llvm",
+                "--ffi",
+                ffi,
+                ...(sanitize ? ["--sanitize", "--optimization=dev"] : []),
+                // The seed's IR, lowered by the JavaScript compiler with the
+                // seed build's options: an IR artifact records none of what a
+                // lowered program depends on, so each kind is accepted here,
+                // and the two comparisons around this build stand in for them.
+                "--from-lowered",
+                seedIr,
+                "--from-lowered-accept=compiler,options,inputs",
+                quiet,
+                copies,
+                keyOrders,
+              ],
               "scriptc: warning: --from-lowered: building from " +
-              seedIr +
-              " although its options differ: the file holds only an IR module, which does not record its options\n" +
-              "scriptc: warning: --from-lowered: building from " +
-              seedIr +
-              " although its inputs differ: the file holds only an IR module, which does not record its inputs\n",
-          ),
+                seedIr +
+                " although its compiler differs: the file holds only an IR module, which does not record its compiler\n" +
+                "scriptc: warning: --from-lowered: building from " +
+                seedIr +
+                " although its options differ: the file holds only an IR module, which does not record its options\n" +
+                "scriptc: warning: --from-lowered: building from " +
+                seedIr +
+                " although its inputs differ: the file holds only an IR module, which does not record its inputs\n",
+            ),
         );
         expect(self.trim()).toBe(rebuilt);
-        await settle([compareArtifacts({ ir: false, llvm: true }), probeRebuilt()]);
+        await settle([
+          compareArtifacts({ ir: false, llvm: true }),
+          probeRebuilt(),
+          ...(sanitize ? [] : [fixedPoint()]),
+        ]);
       };
       await runNativeBootstrapChecks(plan, {
         commands: () => bootstrapStep("seed command and library probes", seedChecks),

@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/stream-destroy-hook-iterator-error.ts"
+ ],
+ "diags": []
+}

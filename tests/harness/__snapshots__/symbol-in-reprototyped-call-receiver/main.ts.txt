@@ -1,0 +1,6 @@
+symbol-in-reprototyped-call-receiver/main.ts:14:13 - error SC1090: a symbol-keyed 'in' check on an instance with a replaced class prototype (for a prototype member the answer is a run-time fact) is not supported yet
+
+  13 | const holder = { c };
+  14 | console.log(K in get(), K in holder.c);
+     |             ^~~~~~~~~~
+  15 | 

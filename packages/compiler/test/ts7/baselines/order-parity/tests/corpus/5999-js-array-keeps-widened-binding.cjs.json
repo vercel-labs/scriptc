@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/5999-js-array-keeps-widened-binding.cjs"
+ ],
+ "diags": []
+}

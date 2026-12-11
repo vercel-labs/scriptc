@@ -8,11 +8,16 @@ export const textNeverThrow: readonly IrLibFn[] = [
   // own check, and running out of memory ends it too. The call reports no
   // error the emitter could deliver.
   "text.encodeIntoStr",
+  // The decoder state object and its property flags: an object allocation
+  // and a truthiness test, no program code and no error the emitter could
+  // deliver.
+  "text.decoderState",
+  "text.decoderFlagValue",
   // scr_str_includes searches two borrowed byte strings for a substring; it
   // runs no program code (both arguments are STRING) and raises nothing.
   "string.includes",
-  // scr_str_inspect_quoted writes Node's quoted form of a borrowed string
-  // with an ascii-only flag; no getter or conversion runs and it raises
-  // nothing the emitter could deliver.
-  "str.inspectQuoted",
+  // scr_parse_int_slice parses a range of a borrowed string with parseInt's
+  // own digit reader: it runs no program code (the receiver and radix are
+  // STRING and F64) and an unparsable range answers NaN, as parseInt does.
+  "num.parseIntSlice",
 ];

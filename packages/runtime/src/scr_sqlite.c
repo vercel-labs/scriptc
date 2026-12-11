@@ -258,7 +258,8 @@ static ScrDyn *scr_sqlite_stmt_own_names(void *h);
 static ScrDyn *scr_sqlite_stmt_own_enum_names(void *h);
 static ScrDyn *scr_sqlite_stmt_own_view(void *h);
 static ScrDyn *scr_sqlite_stmt_inspect_view(void *h);
-static bool scr_sqlite_stmt_define_own(void *h, const char *key, size_t key_len, ScrDyn *descriptor);
+static bool scr_sqlite_stmt_define_own(void *h, const char *key, size_t key_len,
+                                       ScrDyn *descriptor, bool *rejected);
 static ScrDyn *scr_sqlite_stmt_own_descriptor(void *h, const char *key, size_t key_len);
 static bool scr_sqlite_stmt_own_set(void *h, const char *key, size_t key_len, const ScrDyn *value);
 static bool scr_sqlite_stmt_own_delete(void *h, const char *key, size_t key_len);
@@ -266,7 +267,8 @@ static ScrDyn *scr_sqlite_tag_own_names(void *h);
 static ScrDyn *scr_sqlite_tag_own_enum_names(void *h);
 static ScrDyn *scr_sqlite_tag_own_view(void *h);
 static ScrDyn *scr_sqlite_tag_inspect_view(void *h);
-static bool scr_sqlite_tag_define_own(void *h, const char *key, size_t key_len, ScrDyn *descriptor);
+static bool scr_sqlite_tag_define_own(void *h, const char *key, size_t key_len,
+                                      ScrDyn *descriptor, bool *rejected);
 static ScrDyn *scr_sqlite_tag_own_descriptor(void *h, const char *key, size_t key_len);
 static bool scr_sqlite_tag_own_set(void *h, const char *key, size_t key_len, const ScrDyn *value);
 static bool scr_sqlite_tag_own_delete(void *h, const char *key, size_t key_len);
@@ -274,7 +276,8 @@ static ScrDyn *scr_sqlite_db_own_names(void *h);
 static ScrDyn *scr_sqlite_db_own_enum_names(void *h);
 static ScrDyn *scr_sqlite_db_own_view(void *h);
 static ScrDyn *scr_sqlite_db_inspect_view(void *h);
-static bool scr_sqlite_db_define_own(void *h, const char *key, size_t key_len, ScrDyn *descriptor);
+static bool scr_sqlite_db_define_own(void *h, const char *key, size_t key_len,
+                                     ScrDyn *descriptor, bool *rejected);
 static ScrDyn *scr_sqlite_db_own_descriptor(void *h, const char *key, size_t key_len);
 static bool scr_sqlite_db_own_set(void *h, const char *key, size_t key_len, const ScrDyn *value);
 static bool scr_sqlite_db_own_delete(void *h, const char *key, size_t key_len);
@@ -291,7 +294,7 @@ static bool scr_sqlite_table_write(ScrDyn **expandos, const char *cls, void *h, 
                                    const char *key, size_t len, const ScrDyn *value);
 static bool scr_sqlite_define_own(const char *const *names, size_t count, ScrDynHandleTag tag,
                                   void *h, ScrDyn **expandos, const char *key, size_t len,
-                                  ScrDyn *descriptor);
+                                  ScrDyn *descriptor, bool *rejected);
 static void scr_sqlite_inspect_expandos(ScrDyn *view, const ScrDyn *expandos, ScrDynHandleTag tag,
                                         void *h);
 static void scr_sqlite_add_expandos(ScrDyn *view, const ScrDyn *expandos, void *h,
@@ -839,6 +842,10 @@ static void scr_sqlite_stmt_destroy(ScrSqliteStmt *s) {
   scr_sqlite_stmt_gcfree(s);
 }
 
+/* A void*-signature destroy for scr_rc_destroy: calling the typed one through
+ * the generic pointer type is undefined behavior under -fsanitize=function. */
+static void scr_sqlite_stmt_destroy_v(void *p) { scr_sqlite_stmt_destroy(p); }
+
 static void scr_sqlite_stmt_release(void *h) {
   ScrSqliteStmt *s = h;
   if (s == NULL) return;
@@ -851,7 +858,7 @@ static void scr_sqlite_stmt_release(void *h) {
     return;
   }
   scr_cyc_dead(s);
-  scr_rc_destroy(s, (void (*)(void *))scr_sqlite_stmt_destroy);
+  scr_rc_destroy(s, scr_sqlite_stmt_destroy_v);
 }
 
 static void scr_sqlite_stmt_trace(void *p, ScrTraceVisit visit, void *ctx) {
@@ -1525,6 +1532,10 @@ static void scr_sqlite_tag_destroy(ScrSqliteTagStore *store) {
   scr_sqlite_db_release(db);
 }
 
+/* A void*-signature destroy for scr_rc_destroy: calling the typed one through
+ * the generic pointer type is undefined behavior under -fsanitize=function. */
+static void scr_sqlite_tag_destroy_v(void *p) { scr_sqlite_tag_destroy(p); }
+
 static void scr_sqlite_tag_release(void *h) {
   ScrSqliteTagStore *store = h;
   if (store == NULL) return;
@@ -1533,7 +1544,7 @@ static void scr_sqlite_tag_release(void *h) {
     return;
   }
   scr_cyc_dead(store);
-  scr_rc_destroy(store, (void (*)(void *))scr_sqlite_tag_destroy);
+  scr_rc_destroy(store, scr_sqlite_tag_destroy_v);
 }
 
 static void scr_sqlite_tag_trace(void *p, ScrTraceVisit visit, void *ctx) {
@@ -1823,6 +1834,10 @@ static void scr_sqlite_limits_destroy(ScrSqliteLimits *l) {
   if (db != NULL) scr_sqlite_db_release(db);
 }
 
+/* A void*-signature destroy for scr_rc_destroy: calling the typed one through
+ * the generic pointer type is undefined behavior under -fsanitize=function. */
+static void scr_sqlite_limits_destroy_v(void *p) { scr_sqlite_limits_destroy(p); }
+
 static void scr_sqlite_limits_release(void *h) {
   ScrSqliteLimits *l = h;
   if (l == NULL) return;
@@ -1831,7 +1846,7 @@ static void scr_sqlite_limits_release(void *h) {
     return;
   }
   scr_cyc_dead(l);
-  scr_rc_destroy(l, (void (*)(void *))scr_sqlite_limits_destroy);
+  scr_rc_destroy(l, scr_sqlite_limits_destroy_v);
 }
 
 static void scr_sqlite_limits_trace(void *p, ScrTraceVisit visit, void *ctx) {
@@ -2074,13 +2089,16 @@ static ScrDyn *scr_sqlite_limits_inspect_view(void *h) {
 
 /* Object.defineProperty on the limits object: a limit keeps its attributes
  * (Node applies a value through the limit's setter and ignores writable),
- * while any other key is an added property. */
-static bool scr_sqlite_limits_define(void *h, const char *key, size_t len, ScrDyn *descriptor) {
+ * while any other key is an added property. A refused change of a limit's
+ * attributes is a REJECTED definition, so Reflect.defineProperty answers
+ * false for it and Object.defineProperty keeps the throw. */
+static bool scr_sqlite_limits_define(void *h, const char *key, size_t len, ScrDyn *descriptor,
+                                     bool *rejected) {
   ScrSqliteLimits *l = h;
   if (scr_sqlite_limit_index(key, len) < 0) {
     if (l->expandos == NULL) l->expandos = scr_dyn_new_obj_null_proto();
     return scr_sqlite_define_own(NULL, 0, SCR_DYNH_SQLITE_LIMITS, h, &l->expandos, key, len,
-                                 descriptor);
+                                 descriptor, rejected);
   }
   ScrDyn *snapshot = scr_dyn_descriptor_snapshot(descriptor);
   if (snapshot == NULL) return true;
@@ -2095,6 +2113,7 @@ static bool scr_sqlite_limits_define(void *h, const char *key, size_t len, ScrDy
     char message[160];
     snprintf(message, sizeof message, "Cannot redefine property: %.*s", (int)len, key);
     scr_throw_error_msg(SCR_ERR_TYPE, message, strlen(message));
+    if (rejected != NULL) *rejected = true;
   } else if (value != NULL) {
     (void)scr_sqlite_limits_set(h, key, len, value);
   }
@@ -2439,6 +2458,17 @@ static void *scr_sqlite_db_retain(void *h) {
  * finalized, so the order the collector frees in is safe. */
 static void scr_sqlite_db_gcfree(void *p) {
   ScrSqliteDb *db = p;
+  /* Finalize every live statement while this database and its connection are
+   * still valid. A statement finalization runs SQLite's xFinal for a
+   * partially consumed window aggregate, and that callback reads its
+   * registration's borrowed database (callback_depth); if the collector frees
+   * the database first, the callback touches freed memory. The statements are
+   * in the same dead group (their references kept the database's count up),
+   * so finalizing them here is what their own teardown would have done. */
+  for (size_t i = 0; i < db->stmt_n; i++) {
+    ScrSqliteStmtSlot *slot = db->stmts[i];
+    if (slot != NULL && slot->stmt != NULL) scr_sqlite_stmt_finalize(slot->stmt);
+  }
   if (db->conn_ref != NULL) {
     /* Sessions waiting to be deleted hold their own reference, so the
      * connection outlives this teardown until they are gone. */
@@ -2481,6 +2511,10 @@ static void scr_sqlite_db_destroy(ScrSqliteDb *db) {
   scr_sqlite_db_gcfree(db);
 }
 
+/* A void*-signature destroy for scr_rc_destroy: calling the typed one through
+ * the generic pointer type is undefined behavior under -fsanitize=function. */
+static void scr_sqlite_db_destroy_v(void *p) { scr_sqlite_db_destroy(p); }
+
 static void scr_sqlite_db_release(void *h) {
   ScrSqliteDb *db = h;
   if (db == NULL) return;
@@ -2489,7 +2523,7 @@ static void scr_sqlite_db_release(void *h) {
     return;
   }
   scr_cyc_dead(db);
-  scr_rc_destroy(db, (void (*)(void *))scr_sqlite_db_destroy);
+  scr_rc_destroy(db, scr_sqlite_db_destroy_v);
 }
 
 static void scr_sqlite_db_trace(void *p, ScrTraceVisit visit, void *ctx) {
@@ -3378,6 +3412,10 @@ static void scr_sqlite_session_destroy(ScrSqliteSession *session) {
   scr_sqlite_session_gcfree(session);
 }
 
+/* A void*-signature destroy for scr_rc_destroy: calling the typed one through
+ * the generic pointer type is undefined behavior under -fsanitize=function. */
+static void scr_sqlite_session_destroy_v(void *p) { scr_sqlite_session_destroy(p); }
+
 static void scr_sqlite_session_release(void *h) {
   ScrSqliteSession *session = h;
   if (session == NULL) return;
@@ -3386,7 +3424,7 @@ static void scr_sqlite_session_release(void *h) {
     return;
   }
   scr_cyc_dead(session);
-  scr_rc_destroy(session, (void (*)(void *))scr_sqlite_session_destroy);
+  scr_rc_destroy(session, scr_sqlite_session_destroy_v);
 }
 
 static void scr_sqlite_session_trace(void *p, ScrTraceVisit visit, void *ctx) {
@@ -4456,14 +4494,16 @@ static bool scr_sqlite_own_method_call(ScrDyn *expandos, void *h, ScrDynHandleTa
   return true;
 }
 
-/* Defines an added property with an ordinary object's rules. */
+/* An added property defined on the class's expando table: the ordinary rules
+ * (attributes, non-configurable properties, accessors). A refusal leaves its
+ * TypeError pending and marks `rejected` for the Reflect.defineProperty form. */
 static bool scr_sqlite_define_added(ScrDyn **expandos, const char *key, size_t len,
-                                    ScrDyn *snapshot) {
+                                    ScrDyn *snapshot, bool *rejected) {
   if (*expandos == NULL) *expandos = scr_dyn_new_obj();
   ScrStr *name = scr_str_new(key, len);
   ScrDyn *key_value = scr_dyn_new_str(name);
   scr_str_release(name);
-  ScrDyn *defined = scr_dyn_define_property(*expandos, key_value, snapshot);
+  ScrDyn *defined = scr_dyn_define_property_impl(*expandos, key_value, snapshot, rejected);
   scr_dyn_release(key_value);
   bool ok = defined != NULL && !scr_exc_pending();
   scr_dyn_release(defined);
@@ -4475,14 +4515,14 @@ static bool scr_sqlite_define_added(ScrDyn **expandos, const char *key, size_t l
  * accessor), and any other key is an added property. */
 static bool scr_sqlite_define_own(const char *const *names, size_t count, ScrDynHandleTag tag,
                                   void *h, ScrDyn **expandos, const char *key, size_t len,
-                                  ScrDyn *descriptor) {
+                                  ScrDyn *descriptor, bool *rejected) {
   ScrDyn *snapshot = scr_dyn_descriptor_snapshot(descriptor);
   if (snapshot == NULL) return true;
   const char *accessor_name = scr_sqlite_own_name(names, count, key, len);
   if (accessor_name == NULL) {
-    /* An added property: the ordinary rules (attributes, non-configurable
-     * properties, accessors). A refusal leaves its TypeError pending. */
-    (void)scr_sqlite_define_added(expandos, key, len, snapshot);
+    /* An added property: the ordinary rules, whose rejection the table's
+     * definition reports. */
+    (void)scr_sqlite_define_added(expandos, key, len, snapshot, rejected);
     scr_dyn_release(snapshot);
     return true;
   }
@@ -4507,6 +4547,7 @@ static bool scr_sqlite_define_own(const char *const *names, size_t count, ScrDyn
     char message[160];
     snprintf(message, sizeof message, "Cannot redefine property: %.*s", (int)len, key);
     scr_throw_error_msg(SCR_ERR_TYPE, message, strlen(message));
+    if (rejected != NULL) *rejected = true;
   }
   scr_dyn_release(snapshot);
   return true;
@@ -4684,10 +4725,11 @@ static bool scr_sqlite_stmt_own_delete(void *h, const char *key, size_t key_len)
 }
 
 static bool scr_sqlite_stmt_define_own(void *h, const char *key, size_t key_len,
-                                       ScrDyn *descriptor) {
+                                       ScrDyn *descriptor, bool *rejected) {
   ScrSqliteStmt *s = h;
   return scr_sqlite_define_own(scr_sqlite_stmt_own, SCR_SQLITE_STMT_OWN_COUNT,
-                               SCR_DYNH_SQLITE_STATEMENT, h, &s->expandos, key, key_len, descriptor);
+                               SCR_DYNH_SQLITE_STATEMENT, h, &s->expandos, key, key_len, descriptor,
+                               rejected);
 }
 
 static ScrDyn *scr_sqlite_tag_own_names(void *h) {
@@ -4751,11 +4793,11 @@ static bool scr_sqlite_tag_own_delete(void *h, const char *key, size_t key_len) 
 }
 
 static bool scr_sqlite_tag_define_own(void *h, const char *key, size_t key_len,
-                                      ScrDyn *descriptor) {
+                                      ScrDyn *descriptor, bool *rejected) {
   ScrSqliteTagStore *store = h;
   return scr_sqlite_define_own(scr_sqlite_tag_own, SCR_SQLITE_TAG_OWN_COUNT,
                                SCR_DYNH_SQLITE_TAG_STORE, h, &store->expandos, key, key_len,
-                               descriptor);
+                               descriptor, rejected);
 }
 
 static ScrDyn *scr_sqlite_db_own_names(void *h) {
@@ -4842,10 +4884,10 @@ static bool scr_sqlite_db_own_delete(void *h, const char *key, size_t key_len) {
 }
 
 static bool scr_sqlite_db_define_own(void *h, const char *key, size_t key_len,
-                                     ScrDyn *descriptor) {
+                                     ScrDyn *descriptor, bool *rejected) {
   ScrSqliteDb *db = h;
   return scr_sqlite_define_own(scr_sqlite_db_own, SCR_SQLITE_DB_OWN_COUNT, SCR_DYNH_SQLITE_DB, h,
-                               &db->expandos, key, key_len, descriptor);
+                               &db->expandos, key, key_len, descriptor, rejected);
 }
 
 static ScrDyn *scr_sqlite_db_dispose_call(ScrClosure *clo, ScrDyn *const *args, size_t argc) {

@@ -12,8 +12,17 @@ export const textSignatures = defineLibFnSignatures({
    * lower to buffer.fromStr(s, "utf8") (identical bytes — both write each
    * lone surrogate as U+FFFD). Borrowed arg; owned (+1) string; never throws. */
   "text.decode": { argTypes: [BYTES_U8], result: STRING },
+  /** A fresh empty TextDecoder streaming-state object (pending bytes and
+   * the BOM flag scr_bytes.c writes). Created through a typed call that
+   * returns a dynamic value — a boundary — so constructing a decoder is
+   * not itself a dynamic operation. */
+  "text.decoderState": { argTypes: [], result: DYN },
   "text.decoderInput": { argTypes: [DYN, F64, DYN, BOOL], result: BYTES_U8 },
   "text.decoderFlag": { argTypes: [DYN, STRING], result: BOOL },
+  /** ToBoolean of a literal TextDecoder option's value. A typed API over a
+   * dynamic argument: the call is the static tier's boundary, not a
+   * dynamic operation, so a decoder factory stays static. */
+  "text.decoderFlagValue": { argTypes: [DYN], result: BOOL },
   "text.decodeStreamOption": { argTypes: [DYN], result: BOOL },
   "text.encodeInput": { argTypes: [DYN], result: STRING },
   "text.decoderEncodingOptions": { argTypes: [DYN, DYN], result: F64 },

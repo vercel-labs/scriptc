@@ -1,7 +1,8 @@
 // A request's ALPNProtocols, minVersion/maxVersion and crl are applied to
-// the connection it dials, as tls.connect applies them, and they join the
-// agent's pool key the way Node's getName keys them: two requests that
-// differ in one never share a socket, and the same list reuses.
+// the connection it dials, as tls.connect applies them. Node's getName keys
+// minVersion/maxVersion and crl, so those never share a socket; ALPNProtocols
+// is not in the key, so a request that differs only in ALPN reuses the pooled
+// connection (and its negotiated protocol).
 //
 // The peer is a TLS server that advertises http/1.1 and answers HTTP/1.1 by
 // hand, so the negotiated protocol is readable from the client socket.

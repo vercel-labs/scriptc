@@ -78,17 +78,17 @@ const FSP_PATHS: Readonly<Record<string, FsPathRow>> = {
   appendFile: { paths: [0], pathsFirst: false },
   chmod: { paths: [0], pathsFirst: true },
   chown: { paths: [0], pathsFirst: true },
-  copyFile: { paths: [0, 1], pathsFirst: true },
+  copyFile: { paths: [0, 1], pathsFirst: true, names: ["src", "dest"] },
   lchown: { paths: [0], pathsFirst: true },
   lstat: { paths: [0], pathsFirst: true },
   mkdir: { paths: [0], pathsFirst: false },
-  mkdtemp: { paths: [0], pathsFirst: false },
+  mkdtemp: { paths: [0], pathsFirst: false, names: ["prefix"] },
   open: { paths: [0], pathsFirst: true },
   opendir: { paths: [0], pathsFirst: true },
   readFile: { paths: [0], pathsFirst: false },
   readdir: { paths: [0], pathsFirst: false },
   realpath: { paths: [0], pathsFirst: false },
-  rename: { paths: [0, 1], pathsFirst: true },
+  rename: { paths: [0, 1], pathsFirst: true, names: ["oldPath", "newPath"] },
   rm: { paths: [0], pathsFirst: true },
   rmdir: { paths: [0], pathsFirst: true },
   stat: { paths: [0], pathsFirst: true },
@@ -257,13 +257,15 @@ export function checkFsUrlPaths(
   });
 }
 
-/** existsSync and the fs.promises functions with URL paths: each URL
- * converts to a value (url.fileURLToPathValue) after the arguments are
- * evaluated, and the call runs on the converted paths only when every
- * conversion produced a string; otherwise existsSync answers false and an
- * fs.promises function a promise rejected with the first conversion's
- * error. `lowerCall` lowers the call itself, whose URL paths then read the
- * converted values. Null for every other call. */
+/** existsSync and the fs.promises functions with URL or untyped paths: each
+ * path becomes a value after the arguments are evaluated, and the call runs
+ * on the converted paths only when every conversion produced a string;
+ * otherwise existsSync answers false and an fs.promises function a promise
+ * rejected with the first conversion's error. A URL converts with
+ * url.fileURLToPathValue; an untyped fs.promises path validates with
+ * dyn.validateFsPathValue, which answers the path or Node's
+ * ERR_INVALID_ARG_TYPE as a value. `lowerCall` lowers the call itself, whose
+ * paths then read the converted values. Null for every other call. */
 export function lowerFallibleFsUrlCall(
   lowerer: Lowerer,
   call: ts.CallExpression,
@@ -278,51 +280,164 @@ export function lowerFallibleFsUrlCall(
         : undefined;
   if (!row) return null;
   const args = call.arguments.nodes;
+  const staticKind = (index: number) =>
+    args[index] === undefined ? undefined : lowerer.mapTypeOf(lowerer.typeOf(args[index]!))?.kind;
   const urls = row.paths.filter((i) => isUrlArgument(lowerer, args[i]));
-  if (urls.length === 0 || lowerer.fallibleFsCalls.has(call)) return null;
+  // Node validates an fs.promises path inside the async function, so an
+  // invalid value rejects the promise. A JavaScript source's untyped path
+  // (not statically a string or a URL) is validated at run time for that.
+  const untypedType = (index: number): boolean => {
+    const checkerType = lowerer.typeOf(args[index]!);
+    const type = lowerer.mapTypeOf(checkerType);
+    // An `any` value (a TypeScript `any`, or a JavaScript source's
+    // implicit-any parameter, which the mapper leaves unmapped) reaches the
+    // call as a dynamic value, so it takes the same validation as any other
+    // untyped path. An unmappable non-`any` type (a type parameter, a
+    // foreign class) stays on its checked conversion.
+    if (type === null) return (checkerType.flags & ts.TypeFlags.Any) !== 0;
+    return (
+      type.kind === "dyn" ||
+      type.kind === "nullT" ||
+      type.kind === "undefinedT" ||
+      lowerer.dynConvertible(type)
+    );
+  };
+  const unitLiteral = (index: number): boolean => {
+    const node = withoutParentheses(args[index]!);
+    return (
+      node.kind === ts.SyntaxKind.NullKeyword ||
+      (ts.isIdentifier(node) && node.text === "undefined")
+    );
+  };
+  const untyped =
+    bi.module === "fs/promises"
+      ? row.paths.filter(
+          (i) =>
+            args[i] !== undefined &&
+            !isUrlArgument(lowerer, args[i]) &&
+            (unitLiteral(i) || (staticKind(i) !== "string" && untypedType(i))),
+        )
+      : [];
+  const converting = [...urls, ...untyped].sort((a, b) => a - b);
+  // Node validates the paths in argument order, and each validation checks
+  // both the type and the null byte. When a later path is validated here, a
+  // statically string path before it is validated here too, so its
+  // null-byte error comes first; the call then runs on that same value.
+  const validated = [...converting];
+  if (converting.length > 0) {
+    const firstConverting = converting[0]!;
+    for (const i of row.paths) {
+      if (
+        i < firstConverting &&
+        args[i] !== undefined &&
+        staticKind(i) === "string" &&
+        !validated.includes(i)
+      )
+        validated.push(i);
+    }
+    validated.sort((a, b) => a - b);
+  }
+  if (validated.length === 0 || lowerer.fallibleFsCalls.has(call)) return null;
+  const first = validated[0]!;
   const name = bi.module === "fs/promises" ? `fs.promises.${bi.member}` : bi.member;
   if (args.some(ts.isSpreadElement))
     lowerer.noLowering(`${name} with spread arguments and a URL path`, call);
-  const first = urls[0]!;
-  // A string path before the URL would be checked in the call itself,
-  // after the conversion.
-  if (row.paths.some((i) => i < first && args[i] !== undefined))
-    lowerer.noLowering(`${name} with a string path before a URL path`, call, HINT);
-  if (optionsBeforePaths(lowerer, args, bi.member, row, name) !== null)
+  // A non-string path before the first URL would be checked in the call
+  // itself, after the conversion.
+  const firstUrl = urls[0];
+  if (
+    firstUrl !== undefined &&
+    row.paths.some(
+      (i) =>
+        i < firstUrl &&
+        args[i] !== undefined &&
+        !validated.includes(i) &&
+        staticKind(i) !== "string",
+    )
+  )
+    lowerer.noLowering(`${name} with a non-string path before a URL path`, call, HINT);
+  if (urls.length > 0 && optionsBeforePaths(lowerer, args, bi.member, row, name) !== null)
     lowerer.noLowering(`${name} with a URL path and options that are not literals`, args[1]!, HINT);
   const loc = locOf(call);
   const stmts: IrStmt[] = [];
-  const values = new Map<number, string>();
+  const urlValues = new Map<number, string>();
+  const untypedValues = new Map<number, string>();
   const save = (value: IrExpr, label: string, at: ts.Node): string => {
     const slot = lowerer.declareHiddenLocal(label, value.type);
     stmts.push({ kind: "varDecl", localId: slot.id, init: value, loc: locOf(at) });
     return slot.id;
   };
-  values.set(first, save(lowerer.lowerExprExpecting(args[first]!, URL_T), "%fsUrl", args[first]!));
-  const staged = stagedAfter(lowerer, args, first, name, (_e, i) => urls.includes(i));
+  const asDyn = (value: IrExpr): IrExpr | null =>
+    value.type.kind === "dyn"
+      ? value
+      : value.kind === "unitLit" ||
+          value.type.kind === "nullT" ||
+          value.type.kind === "undefinedT" ||
+          lowerer.dynConvertible(value.type)
+        ? { kind: "dynFrom", value, type: DYN, loc: value.loc }
+        : null;
+  if (urls.includes(first)) {
+    urlValues.set(
+      first,
+      save(lowerer.lowerExprExpecting(args[first]!, URL_T), "%fsUrl", args[first]!),
+    );
+  } else {
+    const value = lowerer.lowerExpr(args[first]!);
+    const dynValue = asDyn(value);
+    if (dynValue === null)
+      throw new InternalCompilerError("an fs.promises path value has no untyped form");
+    untypedValues.set(first, save(dynValue, "%fsArg", args[first]!));
+  }
+  const staged = stagedAfter(lowerer, args, first, name, (_e, i) => validated.includes(i));
   for (const e of staged) {
     // A call lowered again (an array-literal element) evaluates the
     // argument anew; the slot an earlier lowering saved it in is gone.
     lowerer.stagedArguments.delete(e);
     const value = lowerer.lowerExpr(e);
+    const index = args.findIndex((arg) => withoutParenthesesTypeWrappers(arg) === e);
+    if (validated.includes(index) && !urls.includes(index)) {
+      // A null or undefined literal has a bare unit type, which has no
+      // local of its own: wrap it as a dynamic value before the shared
+      // path validation.
+      const dynValue = asDyn(value);
+      if (dynValue === null)
+        throw new InternalCompilerError("an fs.promises path value has no untyped form");
+      const slot = save(dynValue, "%fsArg", e);
+      lowerer.stagedArguments.set(e, { localId: slot, type: DYN });
+      untypedValues.set(index, slot);
+      continue;
+    }
     const slot = save(value, "%fsArg", e);
     lowerer.stagedArguments.set(e, { localId: slot, type: value.type });
-    const index = args.findIndex((arg) => withoutParenthesesTypeWrappers(arg) === e);
-    if (urls.includes(index)) values.set(index, slot);
+    if (urls.includes(index)) urlValues.set(index, slot);
   }
   const results: string[] = [];
-  for (const i of urls) {
-    const url = varRef(values.get(i)!, URL_T, loc);
-    const converted: IrExpr = {
-      kind: "libCall",
-      fn: "url.fileURLToPathValue",
-      args: [url],
-      type: DYN,
-      loc,
-    };
-    const local = save(converted, "%fsPathValue", args[i]!);
-    lowerer.fsPathPlans.set(withoutParentheses(args[i]!), { kind: "value", local });
-    results.push(local);
+  for (const i of validated) {
+    if (urls.includes(i)) {
+      const url = varRef(urlValues.get(i)!, URL_T, loc);
+      const converted: IrExpr = {
+        kind: "libCall",
+        fn: "url.fileURLToPathValue",
+        args: [url],
+        type: DYN,
+        loc,
+      };
+      const local = save(converted, "%fsPathValue", args[i]!);
+      lowerer.fsPathPlans.set(withoutParentheses(args[i]!), { kind: "value", local });
+      results.push(local);
+    } else {
+      const value = varRef(untypedValues.get(i)!, DYN, loc);
+      const checked: IrExpr = {
+        kind: "libCall",
+        fn: "dyn.validateFsPathValue",
+        args: [value, strLit(row.names?.[i] ?? "path", loc)],
+        type: DYN,
+        loc,
+      };
+      const local = save(checked, "%fsPathValue", args[i]!);
+      lowerer.fsPathPlans.set(withoutParentheses(args[i]!), { kind: "value", local });
+      results.push(local);
+    }
   }
   lowerer.fallibleFsCalls.add(call);
   let inner: IrExpr;
@@ -414,6 +529,18 @@ function jsUntypedFsPath(lowerer: Lowerer, node: ts.Expression): IrExpr | null {
   const value = lowerer.lowerExpr(node);
   if (value.type.kind === "string") return value;
   return jsFsPathValue(lowerer, node, value) ?? lowerer.coerceInto(node, value, STRING);
+}
+
+/** A path argument of an fs.promises call as the dynamic value the call
+ * takes: the value lowerFallibleFsUrlCall saved (the validated or converted
+ * path) when this call is lowered inside it, else the argument lowered once.
+ * A saved path is never lowered again, so a branch that takes the untyped
+ * value cannot evaluate the expression a second time. */
+export function lowerFsPathValue(lowerer: Lowerer, node: ts.Expression): IrExpr {
+  const loc = locOf(node);
+  const plan = lowerer.fsPathPlans.get(withoutParentheses(node));
+  if (plan?.kind === "value") return varRef(plan.local, DYN, loc);
+  return lowerer.lowerExprExpecting(node, DYN);
 }
 
 /** An fs path argument as a string: a URL converts with fileURLToPath's

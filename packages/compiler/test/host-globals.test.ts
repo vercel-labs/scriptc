@@ -74,6 +74,13 @@ test("NODE_GLOBALS_WITHOUT_NATIVE is the ledger's derived set", () => {
   // typeof is "function", so it is the table's one documented extra.
   derived.add("Performance");
 
+  // WebSocket has a native client for `new WebSocket(url)` (#4237) but no
+  // lowering for a VALUE read of the global (name, length, statics,
+  // prototype, instanceof): the host-global value answers it, as it did
+  // before the client landed, so the name stays listed although the bundled
+  // declaration knows it. Construction is exempted where the client lowers.
+  derived.add("WebSocket");
+
   expect([...NODE_GLOBALS_WITHOUT_NATIVE].sort()).toEqual([...derived].sort());
 });
 

@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/optional-options-undefined-fork/main.ts"
+ ],
+ "diags": []
+}

@@ -204,7 +204,7 @@ declare module "child_process" {
      * event, a name clears that event, and listenerCount answers the live
      * count for it. */
     removeAllListeners(event?: string): this;
-    listenerCount(event: string): number;
+    listenerCount(event: string, listener?: (...args: any[]) => void): number;
     /* The lifecycle members, Node's exact shapes: pid is undefined exactly
      * when the spawn failed; exitCode is null while running, the code
      * after a normal exit, null for a signal death, and -errno once a

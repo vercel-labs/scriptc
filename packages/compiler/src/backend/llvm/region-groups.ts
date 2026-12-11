@@ -298,6 +298,7 @@ export const SOURCE_KINDS: Record<IrExpr["kind"], "allocation" | "some" | "none"
   fieldAbsent: "none",
   unionWrap: "none",
   unionRetype: "none",
+  arrayRetype: "none",
   unionFuncEq: "none",
   caughtTest: "none",
   caughtNarrow: "none",

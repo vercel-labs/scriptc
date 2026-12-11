@@ -151,6 +151,11 @@ export type IntrinsicKind =
   | "classval"
   | "promise"
   | "caught"
+  /** The http message types are collector nodes (scr_http.c): a value they
+   * hold can point back at them, so a shape holding one can lie on a cycle
+   * through it. */
+  | "httpReq"
+  | "httpRes"
   /** The unit's values are keys of weak-collection entries (`field` is empty). */
   | "weakKey";
 
@@ -431,6 +436,8 @@ function analyzeCycles(
       case "classval":
       case "promise":
       case "caught":
+      case "httpReq":
+      case "httpRes":
         from.intrinsic = true;
         from.edges.clear();
         if (from.labels !== null) {

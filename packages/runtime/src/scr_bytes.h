@@ -355,7 +355,6 @@ bool scr_bytes_view_usable(const ScrBytes *b);
  * in a build without the JavaScript object model. */
 bool scr_bytes_view_byte_length(const ScrBytes *b, double *length);
 
-#ifdef SCR_JS_OBJECT_MODEL
 /* ── mutable buffers (t262-dc) ────────────────────────────────────────
  * A JavaScript program with the `mutableBuffers` fact may resize, grow or
  * detach an ArrayBuffer, so a view's header (its length and data pointer)
@@ -366,7 +365,10 @@ bool scr_bytes_view_byte_length(const ScrBytes *b, double *length);
  * reach it through this one per-thread table, so a program without the fact
  * links no part of the registry: the pointer stays NULL and each hook below
  * costs one branch. scr_js_buffers_arm, lowered into the top of %main, sets
- * the table. */
+ * the table. The table and its pointer are declared in every build because
+ * a unit built once (scr_wasm.c, for a program whose memory may grow) asks
+ * the build of this unit the program links; only an object-model build
+ * defines the pointer. */
 typedef struct ScrJsBufferOps {
   /* Record (or update) a view over its owner (`view->backing`) with the
    * view's declared byte offset and either its fixed element count or, for
@@ -397,10 +399,19 @@ typedef struct ScrJsBufferOps {
    * false with the exception pending on a bad receiver or argument. */
   bool (*resize)(ScrBytes *owner, double length);
   bool (*grow)(ScrBytes *owner, double length);
+  /* The clone of a SharedArrayBuffer: a fresh owner over the same store at
+   * the source's current byte length, and a growable source's capacity and
+   * growable flag (+1). NULL for a source that has no shared store. */
+  ScrBytes *(*shared_clone)(const ScrBytes *source);
+  /* Detaches `owner` (and the views over it) in place: Node's WebAssembly
+   * memory growth does this to every ArrayBuffer it handed out. The
+   * caller's storage stays where it is; only the views stop being usable. */
+  void (*detach)(ScrBytes *owner);
 } ScrJsBufferOps;
 
 extern SCR_TL const ScrJsBufferOps *scr_js_buffer_ops;
 
+#ifdef SCR_JS_OBJECT_MODEL
 /* `new ArrayBuffer(len, options)` / `new SharedArrayBuffer(len, options)`
  * (the options object's maxByteLength; undefined or a non-object is a
  * fixed buffer). +1. */

@@ -785,7 +785,16 @@ export function isIdentityCollectionKey(t: IrType): boolean {
     // terminal event, so a held child cannot cycle through the
     // collection for longer than the child lives (the same stance as a
     // Map value).
-    t.kind === "child"
+    t.kind === "child" ||
+    // The net Socket and http ClientRequest handles are one object each
+    // for their whole life (a pool's Set of sockets/requests): pointer
+    // identity is JS identity, and scr_net_sock_retain/release_v and
+    // scr_http_client_retain/release_v serve the ref slot. Each handle
+    // drops its listener closures at its terminal event (Socket close,
+    // ClientRequest settle), so a held handle cannot cycle through the
+    // collection past that event — the child stance.
+    t.kind === "netSocket" ||
+    t.kind === "httpClientReq"
   );
 }
 
@@ -1254,8 +1263,23 @@ export interface IrModule {
   unions?: IrUnionDef[];
   /** Name of the synthetic function holding top-level statements. */
   entry: string;
-  /** Executable roots run in isolated native worker contexts. */
+  /** The program links the worker-mode runtime units: it uses `Worker` or
+   * another thread API, or the web `MessageChannel`/`MessagePort` pair the
+   * worker unit serves. Selecting the units does not by itself mean compiled
+   * code runs on more than one thread (`workerThreads`). */
   workers?: boolean;
+  /** Compiled code can run on more than one thread: the program constructs a
+   * `Worker`, is a worker entry, or can obtain `worker_threads` at run time
+   * (`process.getBuiltinModule`). The emitter then puts the program's own
+   * mutable storage — module globals, closure globals, class objects, IC
+   * sites, the FFI callback table — in thread-local storage. A program that
+   * only uses `MessageChannel`, `MessagePort`, `BroadcastChannel` or the
+   * other port APIs links the worker runtime units (`workers`) but never runs
+   * compiled code on another thread, so it keeps ordinary storage.
+   *
+   * Absent on IR from before the fact existed, and then `workers === true`
+   * is the answer: those programs were compiled thread-local. */
+  workerThreads?: boolean;
   /** The program has declaration-typed boundary casts (decl-projection.ts):
    * closures boxed for package code return records and arrays as live
    * capsules, so a value that comes back keeps its identity. */
@@ -1814,7 +1838,11 @@ export interface IrClassDef {
   /** Stable symbol identities for public instance layout fields: the
    * module global holding the key, or the name of the well-known symbol
    * (`toStringTag` for `Symbol.toStringTag`). */
-  symbolFields?: ({ field: string } & ({ globalId: string } | { wellKnown: string }))[];
+  symbolFields?: ({ field: string } & (
+    | { globalId: string }
+    | { wellKnown: string }
+    | { registry: string }
+  ))[];
   /** RUNTIME-PROVIDED class (the builtin Error hierarchy): the struct, RC
    * helpers, and vtable live in the runtime (ScrError / scr_error_*), so
    * backends emit no definitions for it — only the preorder-interval
@@ -2738,7 +2766,17 @@ export type IrStmt =
    * `try` block of a `try`/`catch` of the same function, in the source: the
    * program has its own handler for the statement, so the build names the
    * site (SC6012) and the run reports it only when asked to. */
-  | { kind: "runtimeFence"; code: string; message: string; guarded?: true; loc: SrcLoc }
+  | {
+      kind: "runtimeFence";
+      code: string;
+      message: string;
+      guarded?: true;
+      /** A parameter boundary the compiler guards Node's way: throws a
+       * TypeError (a value outside the declared parameter type) rather
+       * than the generic Error a deferred compiler fence throws. */
+      errorClass?: "type";
+      loc: SrcLoc;
+    }
   /** Rethrow of a catch binding (`throw e` where e is the binding):
    * re-raises the SAVED exception exactly — kind and payload preserved,
    * payload retained (the binding stays live until its scope exits).
@@ -2863,8 +2901,9 @@ export const MAY_THROW_ARR_METHODS: ReadonlySet<IrArrIntrinsicMethod> = new Set(
   "withUndefined",
   "sortValues",
   "sortDense",
-  // Array.prototype.join raises Node's RangeError for a result past the
-  // maximum string length.
+  // A join past the maximum string length throws Node's RangeError, and an
+  // element's ToString can throw; callers of a helper that joins must keep
+  // their exception check.
   "join",
 ]);
 
@@ -3143,9 +3182,6 @@ export type IrBytesIntrinsicMethod =
  * may-throw analyses seed on these exactly like MAY_THROW_LIB_FNS. */
 export const MAY_THROW_BYTES_METHODS: ReadonlySet<IrBytesIntrinsicMethod> = new Set([
   "sortCompare",
-  // Buffer#toString raises ERR_STRING_TOO_LONG for a result past the
-  // maximum string length, whichever encoding form.
-  "toString",
   "toStringVar",
   "with",
   "setFrom",
@@ -3809,7 +3845,10 @@ export type IrExpr =
    * adopts its settlement through a then job: one microtask turn before
    * the await proper. Any enclosing finally runs first, and a rejection
    * leaves the function without reaching its catch handlers. */
-  | { kind: "awaitExpr"; value: IrExpr; type: IrType; adopt?: true; loc: SrcLoc }
+  /** `unobserved` marks an internal await (the module-namespace mapper):
+   * it extracts the settlement without marking the promise handled, so the
+   * program still sees an unhandled rejection it never awaited. */
+  | { kind: "awaitExpr"; value: IrExpr; type: IrType; adopt?: true; unobserved?: true; loc: SrcLoc }
   /** Await of a promise-or-absent union (`Promise<T> | undefined`, the
    * mapped `Promise<T> | void`): `value` is a union whose arm `promiseTag`
    * is a promise and whose other arms are all units. The promise arm awaits
@@ -4233,8 +4272,10 @@ export type IrExpr =
    * a nullish value — the property form "Cannot destructure property
    * 'FIRSTPROP' of 'SPELLING' …" when `firstProp` is set (V8 names the
    * pattern's first property) — and yields the value unchanged otherwise.
-   * `spelling` is the RHS's compile-time source spelling. Value and type
-   * are dyn; the helper throws a catchable error. */
+   * `spelling` is the RHS's compile-time source spelling. `firstProp` is
+   * message text, so a quoted key's embedded NUL bytes belong to it and
+   * the backend passes it length-prefixed, never as a C string. Value and
+   * type are dyn; the helper throws a catchable error. */
   | {
       kind: "dynDestrCheck";
       value: IrExpr;
@@ -4323,6 +4364,23 @@ export type IrExpr =
       unionId: string;
       tags: number[];
       value: IrExpr;
+      type: IrType;
+      loc: SrcLoc;
+    }
+  /** Array conversion of `value` (an array of the record type at arm `tag`
+   * of union `unionId`) into an array of that union (`type`). Where the
+   * union's values are the arm pointers themselves (a shape, class or
+   * single-pointer union with no cycle-carrying arm) the result is the very
+   * same array, its elements already the union's values: array identity and
+   * element identity both hold, as the erased cast does in Node.js. Every
+   * other case calls `fallback` (a lifted `%arr.width` helper) and copies.
+   * Owned (+1). Never throws where it shares the array. */
+  | {
+      kind: "arrayRetype";
+      unionId: string;
+      tag: number;
+      value: IrExpr;
+      fallback: string;
       type: IrType;
       loc: SrcLoc;
     }
@@ -4504,7 +4562,9 @@ export type IrExpr =
         | "console.error"
         /* console.trace: the stderr line "Trace[: args]" and then the
          * captured frames, through the same ScrLogArg protocol as
-         * console.error. Never throws; a write failure is discarded. */
+         * console.error. Formatting the frames refuses a program's own
+         * Error.prepareStackTrace by name (the named Error SC2020 leaves
+         * pending); a write failure is discarded. */
         | "console.trace"
         | "promise.race"
         | "promise.all"

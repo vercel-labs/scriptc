@@ -176,6 +176,9 @@ typedef struct ScrArrExt {
    * array's other children, and the teardown releases it. */
   struct ScrDyn *prototype;
   double match_index;
+  /* match_index is the result's UTF-16 start index even when the result
+   * carries no match source (a result whose captures are all unread). */
+  bool match_index_valid;
   /* The element ops of an array whose ops have no registry id
    * (SCR_ARR_OPS_OVERFLOW). */
   const ScrArrOps *ops;
@@ -329,6 +332,22 @@ extern uint8_t scr_arr_ops_release_nothing[SCR_ARR_OPS_OVERFLOW + 1];
 /* Assigns the id on a descriptor's first array; out of line, so the id
  * load in scr_arr_ops_id stays the only cost on later arrays. */
 __attribute__((cold, noinline)) uint32_t scr_arr_ops_register(ScrArrOps *ops);
+
+/* Gives an existing array the element ops `ops` (an identity array
+ * conversion, llvm/expr-calls.ts emitArrayRetype): the compiler proved its
+ * elements are one arm of the union `ops` dispatches over, so the array may
+ * later hold another arm through that view. Called only where the element
+ * kind and cycle capability already match, outside any loop that releases
+ * elements; an array's kind still never changes, and its ops change only
+ * here. */
+void scr_arr_retype_ops(ScrArr *a, ScrArrOps *ops);
+
+/* Releases the element in `p` through the array's own element ops. A shared
+ * array conversion (scr_arr_retype_ops) may have replaced the narrow view's
+ * static descriptor with the union's dispatch, and the slot can then hold
+ * another arm; a release with the static type would free it with the wrong
+ * layout. */
+void scr_arr_release_element(ScrArr *a, void *p);
 
 /* The registry id an array of element ops `ops` stores (0 for NULL). */
 static inline uint32_t scr_arr_ops_id(const ScrArrOps *ops) {

@@ -4279,6 +4279,7 @@ static ScrDyn *insp_default_options_object(void) {
 }
 
 static void insp_apply_default_options(ScrInspFormatOptions *o);
+static ScrStr *insp_str_with_defaults(ScrStr *s);
 
 static SCR_TL ScrDyn *g_inspect_default_options;
 
@@ -4292,6 +4293,7 @@ static void insp_default_options_cleanup(void) {
   scr_dyn_release(g_inspect_default_options);
   g_inspect_default_options = NULL;
   scr_insp_apply_defaults_hook = NULL;
+  scr_str_inspect_value_hook = NULL;
 }
 
 /* The defaults object, built on first access. Borrowed; NULL with the
@@ -4302,6 +4304,7 @@ static ScrDyn *insp_default_options(void) {
     if (!o) return NULL;
     g_inspect_default_options = o;
     scr_insp_apply_defaults_hook = insp_apply_default_options;
+    scr_str_inspect_value_hook = insp_str_with_defaults;
     scr_atexit(insp_default_options_cleanup);
   }
   return g_inspect_default_options;
@@ -5008,15 +5011,17 @@ static ScrStr *scr_insp_search_params(ScrSearchParams *sp, double recurse, doubl
 }
 
 /* assert.ifError reaches util.inspect's defaults through scr_optional.h.
- * The constructor that installs the entry keeps scr_insp_dyn and its dyn
- * renderer reachable across --gc-sections, so only the build a program
- * using assert.ifError selects has it: every other program (a console.log
- * of records, the regex class, which links this unit too) keeps the
- * default object with no constructor, and the dyn tier with it drops. */
+ * The compiler emits scr_inspect_install() from main() (and the library
+ * initializer) only for a program that can call assert.ifError with a
+ * non-Error value. Deliberately not a constructor: .init_array is a linker
+ * GC root, so a constructor here kept this table, and through it the whole
+ * renderer, in every program that links this unit for its own printing. The
+ * build carrying the table is the one the fact selects, so every other
+ * program keeps the default object without it. */
 #ifdef SCR_ASSERT_INSPECT_OPS
 static const ScrInspectOps scr_inspect_ops = {scr_insp_dyn};
 
-__attribute__((constructor)) static void scr_inspect_install(void) {
+void scr_inspect_install(void) {
   scr_optional_inspect = &scr_inspect_ops;
 }
 #endif
@@ -5787,6 +5792,18 @@ static ScrStr *insp_fmt_inspect(ScrDyn *value, const ScrInspFormatOptions *o, do
     scr_str_release(text);
     return NULL;
   }
+  return text;
+}
+
+/* scr_str_inspect_value_hook (scr_dyn.h): inspect(s) as util.inspect with
+ * no options renders it, over the program's defaultOptions. +1, or NULL
+ * when the render failed, which leaves the built-in layout to the caller. */
+static ScrStr *insp_str_with_defaults(ScrStr *s) {
+  ScrInspFormatOptions o;
+  scr_insp_format_defaults(&o, "util.inspect");
+  ScrDyn *value = scr_dyn_new_str(s);
+  ScrStr *text = insp_fmt_inspect(value, &o, o.depth, o.compact, o.colors);
+  scr_dyn_release(value);
   return text;
 }
 

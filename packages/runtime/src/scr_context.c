@@ -1,7 +1,25 @@
 #include "scr_runtime.h"
+#include "scr_dyn_ops.h"
 /* worker.performance: a worker thread's loop-utilization snapshot, published
  * by scr_perf_loop.c on each loop turn once the worker unit installs it. */
 SCR_TL void (*scr_context_publish_loop_metrics)(double loop_start_ms, double idle_ms) = NULL;
+
+/* The table is never NULL: before the dynamic object unit publishes its real
+ * entry points it points at no-ops. A checked-dynamic value can only be made
+ * by that unit's producers (the dyn constructors, JSON, an island boundary,
+ * an untyped value's native conversion), and its first allocation installs
+ * the real table, so a container holding one always calls the real release.
+ * A program with no dyn value never links the unit and never takes those
+ * paths. */
+static void scr_dyn_ops_no_release(ScrDyn *d) { (void)d; }
+static void scr_dyn_ops_no_release_v(void *d) { (void)d; }
+static void *scr_dyn_ops_no_retain_v(void *d) { return d; }
+static const ScrDynConsumerOps scr_dyn_consumer_ops_none = {
+    .release = scr_dyn_ops_no_release,
+    .release_v = scr_dyn_ops_no_release_v,
+    .retain_v = scr_dyn_ops_no_retain_v,
+};
+const ScrDynConsumerOps *scr_dyn_consumer_ops = &scr_dyn_consumer_ops_none;
 
 
 #ifdef SCR_WORKERS
@@ -487,8 +505,25 @@ void scr_stack_guard_init(void) {
   if (page == 0 || (page & (page - 1)) != 0) page = 4096;
   high = (high + page - 1) & ~(page - 1);
   if (high > size) scr_stack_guard = scr_stack_guard_for(high - size, size);
+#elif defined(_WIN32)
+  /* The reserved extent of the running stack. The guard keeps the usual
+   * reserve above the extent's low end, which is the room a trap or an
+   * exception handler runs in once code traps below it; the thread guarantee
+   * below the guard page is what lets Windows run that handler at all when
+   * the frames above it were the ones that overflowed. */
+  scr_stack_guard_follow_current_stack();
+  ULONG guarantee = 128UL << 10;
+  SetThreadStackGuarantee(&guarantee);
 #endif
 }
+
+#if defined(_WIN32)
+void scr_stack_guard_follow_current_stack(void) {
+  ULONG_PTR low = 0, high = 0;
+  GetCurrentThreadStackLimits(&low, &high);
+  if (high > low) SCR_STACK_GUARD_SET(scr_stack_guard_for((uintptr_t)low, (size_t)(high - low)));
+}
+#endif
 
 /* Out of line and cold: the generated entry checks branch here and then
  * unwind like any other pending exception. */

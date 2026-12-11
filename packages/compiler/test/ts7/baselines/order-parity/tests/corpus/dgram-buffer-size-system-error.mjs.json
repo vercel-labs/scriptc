@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/dgram-buffer-size-system-error.mjs"
+ ],
+ "diags": []
+}

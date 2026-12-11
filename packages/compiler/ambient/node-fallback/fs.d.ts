@@ -832,15 +832,15 @@ declare module "node:fs" {
      * watcher; the bundle's handles answer void, like dgram's. */
     ref(): void;
     unref(): void;
-    on(event: "change", listener: (eventType: string, filename: string | Buffer) => void): this;
+    on(event: "change", listener: (eventType: string, filename: string | null) => void): this;
     on(event: "error", listener: (error: Error) => void): this;
     on(event: "close", listener: () => void): this;
-    once(event: "change", listener: (eventType: string, filename: string | Buffer) => void): this;
+    once(event: "change", listener: (eventType: string, filename: string | null) => void): this;
     once(event: "error", listener: (error: Error) => void): this;
     once(event: "close", listener: () => void): this;
     addListener(
       event: "change",
-      listener: (eventType: string, filename: string | Buffer) => void,
+      listener: (eventType: string, filename: string | null) => void,
     ): this;
     addListener(event: "error", listener: (error: Error) => void): this;
     addListener(event: "close", listener: () => void): this;

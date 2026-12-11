@@ -6,11 +6,11 @@
 //
 // with a falsy port or localAddress contributing nothing, and the https
 // fields appended in Node's order, each after its own ':' — a truthy option
-// contributes its serialization, an absent one leaves the colon. Strings and
-// buffers are tagged and length-prefixed (s2:CA, v3:Q0VSVA==), arrays carry
-// each element's serialized length, sigalgs is JSON, and the definedness
-// tested options (rejectUnauthorized, honorCipherOrder, secureOptions, …)
-// contribute even when falsy.
+// contributes String(value) (so a ca given as a string and the same bytes as
+// a Buffer key the same), arrays join with ',', sigalgs is JSON, and the
+// definedness-tested options (rejectUnauthorized, honorCipherOrder,
+// secureOptions, …) contribute even when falsy. ALPNProtocols and the other
+// newer options are not part of the key, as in Node.
 import * as http from "node:http";
 import * as https from "node:https";
 
@@ -65,4 +65,28 @@ show("https-reject-true", secure.getName({ host: "h", port: 443, rejectUnauthori
 show(
   "https-everything-off",
   secure.getName({ host: "h", port: 443, rejectUnauthorized: undefined }),
+);
+
+// pfx: a single value is String(pfx) (the passphrase is not part of it); an
+// array appends each entry's buf (or the entry) and passphrase (or the
+// option's) between colons.
+show("https-pfx-string", secure.getName({ host: "h", port: 443, pfx: "P" }));
+show("https-pfx-string-pass", secure.getName({ host: "h", port: 443, pfx: "P", passphrase: "x" }));
+show("https-pfx-buffer", secure.getName({ host: "h", port: 443, pfx: Buffer.from("P") }));
+show("https-pfx-array", secure.getName({ host: "h", port: 443, pfx: ["A", "BB"] }));
+show(
+  "https-pfx-array-buffers",
+  secure.getName({ host: "h", port: 443, pfx: [Buffer.from("A"), Buffer.from("BB")] }),
+);
+show(
+  "https-pfx-entries",
+  secure.getName({ host: "h", port: 443, pfx: [{ buf: "A", passphrase: "pa" }, { buf: "BB" }] }),
+);
+show(
+  "https-pfx-entries-pass",
+  secure.getName({ host: "h", port: 443, pfx: [{ buf: "A" }, { buf: "BB" }], passphrase: "x" }),
+);
+show(
+  "https-pfx-object",
+  secure.getName({ host: "h", port: 443, pfx: { buf: "A", passphrase: "p" } }),
 );

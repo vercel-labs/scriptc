@@ -8,7 +8,7 @@ import { F64_INF, exactIndexLines, exactOffsetIndexLines, f64Lit, sizeToDouble }
 import { alwaysExactInteger, exactInteger } from "./integer-values.js";
 import { byteNumberAccess } from "../../ir/byte-numbers.js";
 import { emitByteNumber } from "./byte-numbers.js";
-import { integerOrNaNIndex, integerOrNaNRange } from "./wrapping-sums.js";
+import { integralOrNaNBound, integerOrNaNIndex, integerOrNaNRange } from "./wrapping-sums.js";
 import { bytesElementAlias, bytesHeaderAlias, bytesHeaderValueAlias } from "./bytes-alias.js";
 
 const BYTES_NUM_KIND: Record<string, { kind: number; le: boolean } | undefined> = {
@@ -610,6 +610,25 @@ export function emitToUint32(
     B.line(`${out} = select i1 ${ordered}, i32 ${low}, i32 0`);
     return out;
   }
+  // An integral value whose operands are integers but whose product may
+  // round past the exact-integer range: within 2^63 the i64 conversion is
+  // defined (the rounding keeps it an integer), and its low 32 bits are the
+  // value's ToUint32. A NaN operand reads as 0. No branch, so a loop of
+  // integer typed-array stores vectorizes. The bound is computed in doubles
+  // over operand bounds, so it can round down by less than an ulp; the 2^40
+  // margin keeps the value clear of the i64 conversion's upper limit.
+  const bound = expr ? integralOrNaNBound(host, expr) : null;
+  if (bound !== null && bound < 2 ** 63 - 2 ** 40) {
+    const integer = B.tmp();
+    const low = B.tmp();
+    const ordered = B.tmp();
+    const out = B.tmp();
+    B.line(`${integer} = fptosi double ${value} to i64`);
+    B.line(`${low} = trunc i64 ${integer} to i32`);
+    B.line(`${ordered} = fcmp ord double ${value}, 0.0`);
+    B.line(`${out} = select i1 ${ordered}, i32 ${low}, i32 0`);
+    return out;
+  }
   // Below 2^63 in magnitude, the i64 conversion truncates exactly (every
   // double above 2^53 is an integer), and its low 32 bits are ToUint32.
   const aboveMin = B.tmp();
@@ -696,6 +715,9 @@ export function emitBytesSet(
   }
 }
 
+/** A bytes store with the access scope set. ToUint8Clamp stores 0 for every
+ * NaN, and maximumnum returns its number operand for a signaling NaN where
+ * maxnum quiets it to a NaN the following minnum would drop. */
 function emitScopedBytesSet(
   host: LlvmEmitterContext,
   elem: IrBytesElem,
@@ -723,25 +745,17 @@ function emitScopedBytesSet(
   }
   let stored: string | null;
   if (elem === "u8c") {
-    // ToUint8Clamp, as scr_bytes_to_u8_clamp computes it: NaN and values
-    // at most 0 store 0, values at least 255 store 255, and values between
-    // round to the nearest integer, ties to even. Adding and subtracting
-    // 2^52 rounds a value in (0, 255) that way in the default rounding mode,
-    // with no call or branch, so loops of clamped stores can vectorize.
-    const positive = B.tmp(),
+    host.declare(`declare double @llvm.maximumnum.f64(double, double)`);
+    host.declare(`declare double @llvm.minnum.f64(double, double)`);
+    host.declare(`declare double @llvm.roundeven.f64(double)`);
+    const low = B.tmp(),
       high = B.tmp(),
-      shifted = B.tmp(),
-      rounded = B.tmp(),
-      upper = B.tmp(),
-      clamped = B.tmp();
+      rounded = B.tmp();
     stored = B.tmp();
-    B.line(`${positive} = fcmp ogt double ${value.name}, 0.0`);
-    B.line(`${high} = fcmp oge double ${value.name}, 255.0`);
-    B.line(`${shifted} = fadd double ${value.name}, 0x4330000000000000`);
-    B.line(`${rounded} = fsub double ${shifted}, 0x4330000000000000`);
-    B.line(`${upper} = select i1 ${high}, double 255.0, double ${rounded}`);
-    B.line(`${clamped} = select i1 ${positive}, double ${upper}, double 0.0`);
-    B.line(`${stored} = fptoui double ${clamped} to i32`);
+    B.line(`${low} = call double @llvm.maximumnum.f64(double ${value.name}, double 0.0)`);
+    B.line(`${high} = call double @llvm.minnum.f64(double ${low}, double 255.0)`);
+    B.line(`${rounded} = call double @llvm.roundeven.f64(double ${high})`);
+    B.line(`${stored} = fptoui double ${rounded} to i32`);
   } else
     stored =
       elem === "f16" || elem === "f32" || elem === "f64"
@@ -1026,11 +1040,10 @@ export function emitBytesIntrinsic(
     case "toStringVar": {
       // The encoding arg is always present (the frontend completes an
       // omitted one to "utf8"). The runtime-valued form validates and
-      // may throw ERR_UNKNOWN_ENCODING; either form may throw
-      // ERR_STRING_TOO_LONG for a result past the maximum string length.
-      // Both return +1. Range forms: [enc, start] decode to the buffer's
-      // end (the element count — r->len in the C spelling); [enc, start,
-      // end] clamps.
+      // may throw ERR_UNKNOWN_ENCODING; the literal form is canonical
+      // and cannot throw. Both return +1. Range forms: [enc, start]
+      // decode to the buffer's end (the element count — r->len in the C
+      // spelling); [enc, start, end] clamps.
       const checked = method === "toStringVar";
       const stem = checked ? "scr_bytes_to_str_checked" : "scr_bytes_to_str";
       if (e.args.length === 3) {
@@ -1039,7 +1052,7 @@ export function emitBytesIntrinsic(
           "ptr (ptr, ptr, double, double)",
           `ptr ${r.name}, ptr ${args[0]!.name}, double ${args[1]!.name}, double ${args[2]!.name}`,
           true,
-          true,
+          checked,
         );
       }
       if (e.args.length === 2) {
@@ -1051,10 +1064,10 @@ export function emitBytesIntrinsic(
           "ptr (ptr, ptr, double, double)",
           `ptr ${r.name}, ptr ${args[0]!.name}, double ${args[1]!.name}, double ${len}`,
           true,
-          true,
+          checked,
         );
       }
-      return call(stem, "ptr (ptr, ptr)", `ptr ${r.name}, ptr ${args[0]!.name}`, true, true);
+      return call(stem, "ptr (ptr, ptr)", `ptr ${r.name}, ptr ${args[0]!.name}`, true, checked);
     }
     case "equals":
       return call(

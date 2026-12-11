@@ -42,17 +42,28 @@
  * instance exports, so either kind can be imported; WebAssembly.Module.
  * imports, exports and customSections read the descriptor.
  *
- * Gaps (results/opt-wasm-design/DESIGN.md, stages W6-W9): Memory.grow
- * does not detach the previous ArrayBuffer (the memory never moves with
- * guard pages, and explicit-bounds memories keep their previous blocks, so
- * old views stay valid with their old length); shared memories are not
- * constructed; instances, their imports and exports are never freed (the
- * cycle collector does not trace them yet). */
+ * Gaps (results/opt-wasm-design/DESIGN.md, stages W6-W9): shared memories
+ * are not constructed; instances, their imports and exports are never
+ * freed (the cycle collector does not trace them yet). */
 #if !defined(_GNU_SOURCE) && defined(__linux__)
 #define _GNU_SOURCE /* REG_RIP and friends in <ucontext.h> */
 #endif
 #include "scr_runtime.h"
 #include "scr_wasm_abi.h"
+
+/* Detected before scr_wasm_jump_win.h: a sanitized Windows build selects the
+ * compiler's builtin jump pair, not the runtime's Win64 one, so the header
+ * must stay out of that build (it defines the same buffer type). */
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define SCR_WASM_ASAN 1
+#endif
+#endif
+#if !defined(SCR_WASM_ASAN) && defined(__SANITIZE_ADDRESS__)
+#define SCR_WASM_ASAN 1
+#endif
+
+#include "scr_wasm_jump_win.h"
 
 #include <math.h>
 #include <setjmp.h>
@@ -81,15 +92,6 @@
 #else
 #include <ucontext.h>
 #endif
-#endif
-
-#if defined(__has_feature)
-#if __has_feature(address_sanitizer)
-#define SCR_WASM_ASAN 1
-#endif
-#endif
-#if !defined(SCR_WASM_ASAN) && defined(__SANITIZE_ADDRESS__)
-#define SCR_WASM_ASAN 1
 #endif
 
 /* Entry points of translated code. */
@@ -358,14 +360,16 @@ typedef void *ScrWasmJmp[5];
 #define SCR_WASM_SETJMP(buf) __builtin_setjmp(buf)
 #define SCR_WASM_LONGJMP(buf) __builtin_longjmp(buf, 1)
 #elif defined(_WIN32)
-typedef jmp_buf ScrWasmJmp;
-#define SCR_WASM_SETJMP(buf) setjmp(buf)
-#define SCR_WASM_LONGJMP(buf) longjmp(buf, 1)
+/* The runtime's own jump pair, which saves and restores every Win64
+ * nonvolatile register (scr_wasm_jump_win.h). */
+#define SCR_WASM_SETJMP(buf) scr_wasm_setjmp_win(buf)
+#define SCR_WASM_LONGJMP(buf) scr_wasm_longjmp_win(buf)
 #else
 typedef sigjmp_buf ScrWasmJmp;
 #define SCR_WASM_SETJMP(buf) sigsetjmp(buf, 0)
 #define SCR_WASM_LONGJMP(buf) siglongjmp(buf, 1)
 #endif
+
 
 typedef struct ScrWasmEntry {
   ScrWasmJmp jmp;
@@ -434,10 +438,26 @@ static void scr_wasm_guard_fiber(uintptr_t frame);
  * (thread or async fiber), read at each outermost export call. */
 _Thread_local uint64_t scr_wasm_stack_limit;
 
+/* Windows knows the running stack's extent too (GetCurrentThreadStackLimits,
+ * in scr_context.c), so the check is armed there as well: without it a
+ * module that recurses past the stack faults on the guard page instead of
+ * trapping. The guard follows the running stack, so the limit is the one for
+ * the thread or fiber this export call runs on. The trap must fire while
+ * there is still room to build the RangeError and unwind to the export's
+ * frame, so the limit sits this much above the runtime's guard reserve. */
+#if defined(_WIN32)
+#define SCR_WASM_STACK_MARGIN ((uint64_t)1 << 20)
+#endif
+
 static void scr_wasm_set_stack_limit(void) {
-#if !defined(_WIN32) && !defined(__wasi__)
+#if !defined(__wasi__)
   if (!scr_stack_guard) scr_stack_guard_init();
+#if defined(_WIN32)
+  if (scr_stack_guard != 0)
+    scr_wasm_stack_limit = (uint64_t)scr_stack_guard + SCR_WASM_STACK_MARGIN;
+#else
   scr_wasm_stack_limit = scr_stack_guard;
+#endif
 #endif
 }
 
@@ -890,6 +910,27 @@ static ScrWasmMemory *scr_wasm_memory_new(uint64_t min, uint64_t max, bool guard
   return m;
 }
 
+/* Node detaches every ArrayBuffer a non-shared memory handed out when the
+ * memory grows: their byteLength becomes 0 and their views become
+ * unusable. The storage itself does not move here (guard pages and the
+ * stable reservation keep the base), so the old owners are marked detached
+ * instead of being released. */
+static void scr_wasm_memory_detach_buffers(ScrWasmMemory *m) {
+  for (size_t i = 0; i < m->exposed_count; i++) {
+    ScrBytes *buffer = m->exposed[i];
+    /* A zero-length buffer (a memory that started with no pages) is not a
+     * detached one: the registry still has to mark it and its views. */
+    buffer->len = 0;
+    /* The registry refreshes every view over the buffer (a program that can
+     * grow memory armed it); without it the owner's zero length still
+     * answers ArrayBuffer.byteLength. */
+    const ScrJsBufferOps *ops = scr_js_buffer_ops;
+    if (ops != NULL && ops->detach != NULL) ops->detach(buffer);
+  }
+  scr_dyn_release(m->buffer);
+  m->buffer = NULL;
+}
+
 /* Grows by `delta` pages; answers the previous page count or -1. */
 static int64_t scr_wasm_memory_grow_by(ScrWasmMemory *m, uint64_t delta) {
   uint64_t old = m->size / SCR_WASM_PAGE;
@@ -900,6 +941,7 @@ static int64_t scr_wasm_memory_grow_by(ScrWasmMemory *m, uint64_t delta) {
   if (m->guarded) {
     if (mprotect(m->base + m->size, size - m->size, PROT_READ | PROT_WRITE) != 0) return -1;
     m->size = size;
+    scr_wasm_memory_detach_buffers(m);
     return (int64_t)old;
   }
 #endif
@@ -918,6 +960,7 @@ static int64_t scr_wasm_memory_grow_by(ScrWasmMemory *m, uint64_t delta) {
   m->reserved = size;
   m->size = size;
 #endif
+  scr_wasm_memory_detach_buffers(m);
   return (int64_t)old;
 }
 
@@ -1499,6 +1542,10 @@ static ScrDyn *scr_wasm_memory_buffer(ScrWasmMemory *m) {
     m->buffer_exposed = true;
     m->buffer_size = m->size;
     ScrBytes *bytes = scr_bytes_from_external(m->base, (size_t)m->size);
+    /* The storage is the engine's mapped memory, not a malloc block this
+     * runtime owns: a transfer cannot detach or free it, and Node refuses
+     * the transfer too (its buffer is untransferable). */
+    bytes->untransferable = true;
     /* Earlier buffers JavaScript no longer holds need no tracking. */
     size_t kept = 0;
     for (size_t i = 0; i < m->exposed_count; i++) {
@@ -1605,7 +1652,8 @@ static ScrDyn *scr_wasm_invoke(void *h, ScrDyn *self, const char *method, ScrDyn
       return NULL;
     }
     if (o->inst && o->inst->memory == o->memory) o->inst->inst[1] = o->memory->base;
-    /* The previous buffer keeps its length (no detachment). */
+    /* Growth detached the buffers already handed out; the cache is
+     * cleared so the next `buffer` read builds one over the new size. */
     scr_dyn_release(o->memory->buffer);
     o->memory->buffer = NULL;
     return scr_dyn_new_num((double)old);

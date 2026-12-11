@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/json-import-type-uppercase/main.mjs"
+ ],
+ "diags": []
+}

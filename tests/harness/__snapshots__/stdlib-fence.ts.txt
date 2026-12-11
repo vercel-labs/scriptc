@@ -23,7 +23,7 @@ stdlib-fence.ts:20:7 - error SC2020: 'PluralRules' is part of the standard libra
      |       ^~~
   21 | 
 
-  hint: values of this Intl type have no representation — what compiles: Intl.NumberFormat and Intl.DateTimeFormat objects with format(), the toLocaleString(), toLocaleDateString() and toLocaleTimeString() forms with a locale and options, and Intl.Segmenter with grapheme or word granularity; locale negotiation, resolvedOptions and the other Intl constructors remain unsupported
+  hint: values of this Intl type have no representation — what compiles: Intl.NumberFormat and Intl.DateTimeFormat objects with format(), the toLocaleString(), toLocaleDateString() and toLocaleTimeString() forms with a locale and options, and Intl.Segmenter with grapheme or word granularity, and Intl.NumberFormat's resolvedOptions(); locale negotiation, DateTimeFormat/ListFormat resolvedOptions and the other Intl constructors remain unsupported
 
 stdlib-fence.ts:20:13 - error SC2020: 'new Intl.PluralRules' is part of the standard library types but has no scriptc lowering yet
 

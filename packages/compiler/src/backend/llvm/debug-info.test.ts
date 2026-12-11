@@ -34,6 +34,25 @@ test("missing sources leave functions and bindings without invented positions", 
   expect(debug.render()).not.toContain("DILocation");
 });
 
+test("a line-table build describes lines but no variables", () => {
+  const debug = new LlvmDebugInfo(
+    file,
+    new Map([[file, text]]),
+    64,
+    [],
+    new Map(),
+    undefined,
+    false,
+  );
+  const scope = debug.function(fn([local("outer")]));
+  expect(debug.local(local("outer"), scope)).toBeNull();
+  expect(debug.location(at("outer"), scope)).not.toBeNull();
+  const rendered = debug.render();
+  expect(rendered).toContain("emissionKind: LineTablesOnly");
+  expect(rendered).not.toContain("DILocalVariable");
+  expect(rendered).toContain("line: 2, column: 9");
+});
+
 test("parameters retain argument numbers and source positions across CRLF", () => {
   const debug = new LlvmDebugInfo(file, new Map([[file, text]]));
   const value = local("value");
@@ -159,9 +178,9 @@ test.each([32, 64])(
 );
 
 test("a sourcePathMap renames the emitted file, not the text it looks up", () => {
-  const debug = new LlvmDebugInfo(file, new Map([[file, text]]), 64, [], new Map(), (path) =>
-    path === file ? "/project/src/lib.ts" : path,
-  );
+  const debug = new LlvmDebugInfo(file, new Map([[file, text]]), 64, [], new Map(), {
+    filePrefixMap: [{ folder: file, prefix: "/project/src/lib.ts" }],
+  });
   expect(debug.function(fn())).not.toBeNull();
   const rendered = debug.render();
   expect(rendered).toContain('filename: "lib.ts"');

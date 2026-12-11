@@ -22,6 +22,7 @@ import {
   npmStaticPackageOfPath,
   npmStaticTransformPkgJson,
 } from "./npm-static.js";
+import { packageJsonString, parsePackageJson } from "./package-json.js";
 import {
   clearPackageShimCaches,
   isUnloadedPackage,
@@ -91,17 +92,39 @@ interface PkgJson {
 
 const pkgJsonCache = new Map<string, PkgJson | null>();
 
+/** A manifest's typed view of its parsed fields. Node ignores a field whose
+ * value is not the type it reads the field as, so a non-string `main` is
+ * simply absent. */
+function pkgJsonFromFields(fields: Record<string, unknown>): PkgJson {
+  const pkg: PkgJson = {};
+  const name = packageJsonString(fields, "name");
+  if (name !== undefined) pkg.name = name;
+  const version = packageJsonString(fields, "version");
+  if (version !== undefined) pkg.version = version;
+  const type = packageJsonString(fields, "type");
+  if (type !== undefined) pkg.type = type;
+  const types = packageJsonString(fields, "types");
+  if (types !== undefined) pkg.types = types;
+  const typings = packageJsonString(fields, "typings");
+  if (typings !== undefined) pkg.typings = typings;
+  const main = packageJsonString(fields, "main");
+  if (main !== undefined) pkg.main = main;
+  if (fields["imports"] !== undefined) pkg.imports = fields["imports"];
+  if (fields["exports"] !== undefined) pkg.exports = fields["exports"];
+  if (fields["workspaces"] !== undefined) pkg.workspaces = fields["workspaces"];
+  if (fields["scriptc"] !== undefined) pkg.scriptc = fields["scriptc"];
+  return pkg;
+}
+
 function pkgJsonOf(dir: string): PkgJson | null {
   let cached = pkgJsonCache.get(dir);
   if (cached === undefined) {
     const path = join(dir, "package.json");
     let parsed: PkgJson | null = null;
     if (trackedExists(path)) {
-      try {
-        parsed = JSON.parse(trackedReadFile(path)!) as PkgJson;
-      } catch {
-        parsed = null;
-      }
+      const text = trackedReadFile(path);
+      const fields = text === null ? null : parsePackageJson(text);
+      parsed = fields === null ? null : pkgJsonFromFields(fields);
     }
     cached = parsed;
     pkgJsonCache.set(dir, cached);
@@ -325,6 +348,20 @@ export function projectDtsRuntimeSibling(path: string): string | null {
     if (!path.endsWith(declaration)) continue;
     const sibling = path.slice(0, -declaration.length) + runtime;
     return isFile(sibling) ? sibling : null;
+  }
+  return null;
+}
+
+/** The declaration a project runtime file answers to (`lib.js` ->
+ * `lib.d.ts`): the same-stem declaration whose runtime sibling this file
+ * is under the project realm rule. Null for a runtime file with no such
+ * declaration (or one outside the program's realm). */
+export function projectDeclarationSiblingOf(runtimePath: string): string | null {
+  for (const [declaration, runtime] of DTS_RUNTIME_SIBLINGS) {
+    if (!runtimePath.endsWith(runtime)) continue;
+    const candidate = runtimePath.slice(0, -runtime.length) + declaration;
+    if (!isFile(candidate)) return null;
+    return projectDtsRuntimeSibling(candidate) !== null ? normalizeResolvedPath(candidate) : null;
   }
   return null;
 }

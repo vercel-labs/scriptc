@@ -643,8 +643,24 @@ export function cjsRuntimeWholeExportValueWritesOf(
 ): ts.BinaryExpression[] | null {
   if (depth > 32) return null;
   // A top-level whole-export statement keeps its own treatment (alias
-  // plumbing for a value, member slots for a chosen table).
-  if (sf.statements.nodes.some((stmt) => cjsExportAssignmentOf(stmt) !== null)) return null;
+  // plumbing for a value, member slots for a chosen table). A member written
+  // through `module.exports` itself is different: it lands on whatever value
+  // the whole-export writes chose, which is the slot this function fills
+  // (React's `module.exports.default = module.exports` after an
+  // environment-dependent function export). The walker below accepts that
+  // member write; only the other top-level export shapes bail here.
+  if (
+    sf.statements.nodes.some((stmt) => {
+      const cjs = cjsExportAssignmentOf(stmt);
+      if (cjs === null) return false;
+      return !(
+        cjs.kind === "member" &&
+        ts.isPropertyAccessExpression(cjs.expr.left) &&
+        isCjsModuleExports(lowerer, cjs.expr.left.expression)
+      );
+    })
+  )
+    return null;
   if (!ts.sourceTextIncludes(sf, "module.exports")) return null;
   const writes: ts.BinaryExpression[] = [];
   let conforms = true;
@@ -698,16 +714,143 @@ export function cjsRuntimeWholeExportValueWritesOf(
 }
 
 /** The expression statement a run-time `module.exports = value` write is,
- * through parentheses, or null when the write is nested in another
- * expression (where the statement lowering does not store it). */
+ * through parentheses and comma lists, or null when the write is nested in
+ * another expression (where the statement lowering does not store it).
+ *
+ * A write that is reached through the RIGHT operand of a short circuit
+ * (`cond && (module.exports = value)`, or a comma list among which one element
+ * is the write, the shape a bundler emits for an environment-dependent
+ * export) is also a whole-export write of the statement: Node stores the value
+ * when the operator evaluates its right operand, and the statement lowering
+ * stores it in the module's export slot under the same condition. A write that
+ * is the LEFT operand runs unconditionally but makes the statement's value
+ * depend on it, so it keeps its refusal. A bare comma list that a short
+ * circuit does not select reaches the statement unconditionally, which the
+ * conditional lowering does not represent; it keeps its refusal too. */
 function runtimeWholeExportWriteStatementOf(node: ts.Node): ts.ExpressionStatement | null {
   let current: ts.Node = node;
-  while (current.parent !== undefined && ts.isParenthesizedExpression(current.parent))
-    current = current.parent;
-  const parent = current.parent;
-  return parent !== undefined && ts.isExpressionStatement(parent) && parent.expression === current
-    ? parent
-    : null;
+  let viaShortCircuit = false;
+  let viaComma = false;
+  for (;;) {
+    while (current.parent !== undefined && ts.isParenthesizedExpression(current.parent))
+      current = current.parent;
+    const parent = current.parent;
+    if (
+      parent !== undefined &&
+      ts.isBinaryExpression(parent) &&
+      parent.operatorToken.kind === ts.SyntaxKind.CommaToken
+    ) {
+      viaComma = true;
+      current = parent;
+      continue;
+    }
+    if (
+      parent !== undefined &&
+      ts.isBinaryExpression(parent) &&
+      (parent.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+        parent.operatorToken.kind === ts.SyntaxKind.BarBarToken)
+    ) {
+      // A write the operator evaluates on its left runs unconditionally and
+      // makes the statement's value depend on it; the conditional lowering
+      // does not represent that, so keep the nested-replacement refusal.
+      if (parent.left === current) return null;
+      if (parent.right !== current) return null;
+      viaShortCircuit = true;
+      current = parent;
+      continue;
+    }
+    // A bare comma list that no short circuit selects reaches the statement
+    // unconditionally, which the conditional lowering does not represent.
+    if (
+      parent === undefined ||
+      !ts.isExpressionStatement(parent) ||
+      parent.expression !== current ||
+      (viaComma && !viaShortCircuit)
+    )
+      return null;
+    // The short-circuit form is a module statement: the conditional lowering
+    // runs it at the module's top level, and only the write that statement's
+    // own lowering stores is a whole-export write. A write the statement's
+    // short circuit does not select (an operand of a further `&&`, a second
+    // whole export in the same list) keeps its nested-replacement refusal.
+    if (viaShortCircuit || viaComma) {
+      if (!ts.isSourceFile(parent.parent)) return null;
+      const conditional = conditionalWholeExportWriteOf(parent.expression);
+      if (conditional === null || conditional.write !== node) return null;
+    }
+    return parent;
+  }
+}
+
+function stripExportParens(e: ts.Expression): ts.Expression {
+  let value = e;
+  while (ts.isParenthesizedExpression(value)) value = value.expression;
+  return value;
+}
+
+/** The elements of a comma expression in evaluation order. */
+function commaElements(e: ts.Expression, out: ts.Expression[]): void {
+  const value = stripExportParens(e);
+  if (ts.isBinaryExpression(value) && value.operatorToken.kind === ts.SyntaxKind.CommaToken) {
+    commaElements(value.left, out);
+    commaElements(value.right, out);
+    return;
+  }
+  out.push(value);
+}
+
+/** The `cond && (…)` / `cond || (…)` expression statement shape that selects a
+ * whole-export write: the short circuit's right operand is the write itself or
+ * a comma list with exactly one `module.exports = value` element among it. The
+ * statement lowering evaluates the condition once, then the right operand's
+ * elements in order when Node's short-circuit evaluation reaches them, storing
+ * the write's value in the module's export slot at the write's position.
+ * Null for every other expression (a write under `??`, a ternary, a call
+ * argument, or a short circuit with more than one whole-export write keeps
+ * its existing refusal: the statement's representation there has not been
+ * built). */
+export interface ConditionalWholeExportWrite {
+  op: "&&" | "||";
+  condition: ts.Expression;
+  /** The right operand's elements in evaluation order. */
+  elements: ts.Expression[];
+  /** The element index holding the whole-export write. */
+  writeIndex: number;
+  write: ts.BinaryExpression;
+}
+
+export function conditionalWholeExportWriteOf(
+  expr: ts.Expression,
+): ConditionalWholeExportWrite | null {
+  const e = stripExportParens(expr);
+  if (!ts.isBinaryExpression(e)) return null;
+  const operator = e.operatorToken.kind;
+  if (operator !== ts.SyntaxKind.AmpersandAmpersandToken && operator !== ts.SyntaxKind.BarBarToken)
+    return null;
+  const elements: ts.Expression[] = [];
+  commaElements(e.right, elements);
+  let writeIndex = -1;
+  let write: ts.BinaryExpression | null = null;
+  for (let i = 0; i < elements.length; i++) {
+    const element = elements[i]!;
+    if (
+      ts.isBinaryExpression(element) &&
+      element.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      isModuleExportsAccess(element.left)
+    ) {
+      if (write !== null) return null;
+      write = element;
+      writeIndex = i;
+    }
+  }
+  if (write === null) return null;
+  return {
+    op: operator === ts.SyntaxKind.AmpersandAmpersandToken ? "&&" : "||",
+    condition: e.left,
+    elements,
+    writeIndex,
+    write,
+  };
 }
 
 /** Whether one run-time whole-export write's value converts to the
@@ -2127,48 +2270,6 @@ export function cjsExportIsRuntimeOptional(
     lowerer.cjsInFileExportMemberGlobals.get(target)?.get(name) ??
     (symbol === undefined ? undefined : lowerer.globalsBySymbol.get(symbol));
   return g !== undefined && lowerer.isRuntimeOptionalGlobal(g);
-}
-
-/** The storage of a CommonJS module member whose value is a checked-dynamic
- * object (a JS object other modules may write), read through a require or
- * default-import binding (`m.name`, `require("./m").name`). A binding that
- * copies that read must hold the same dynamic value, or its writes would
- * be checked against the checker's static shape. Null for every other
- * member read. */
-export function cjsDynamicExportStorage(
-  lowerer: Lowerer,
-  access: ts.PropertyAccessExpression,
-  /** A type-only question (does this read reach a checked-dynamic export
-   * slot?): answer the storage without the module-init lowering a read at
-   * this position would need. Collection asks before any module's %init is
-   * named, so a require at file scope must not lower its initializer there. */
-  probe = false,
-): IrExpr | null {
-  if (lowerer.cjsInFileExportMemberGlobals.size === 0) return null;
-  const recv = access.expression;
-  let dep: ts.SourceFile | null = null;
-  if (ts.isCallExpression(recv)) {
-    const req = inlineProgramRequireOf(lowerer, recv);
-    dep = req === null ? null : req.dep;
-  } else if (ts.isIdentifier(recv)) {
-    dep = lowerer.cjsModuleBindingDepOf(recv);
-  } else if (ts.isPropertyAccessExpression(recv)) {
-    dep = lowerer.cjsModuleRefDepOf(recv);
-  }
-  if (dep === null) return null;
-  const target = cjsNamespaceTargetOf(lowerer, dep) ?? dep;
-  const symbol = lowerer.cjsModuleExportSymbol(target, access.name.text);
-  const g =
-    lowerer.cjsInFileExportMemberGlobals.get(target)?.get(access.name.text) ??
-    (symbol === undefined ? undefined : lowerer.globalsBySymbol.get(symbol));
-  if (g === undefined || g.type.kind !== "dyn") return null;
-  const storage: IrExpr = { kind: "varRef", localId: g.id, type: g.type, loc: locOf(access) };
-  if (!probe && ts.isCallExpression(access.expression)) {
-    const req = inlineProgramRequireOf(lowerer, access.expression);
-    if (req !== null && !lowerer.inlineRequireInitDone.has(req.call))
-      return withRequireInit(lowerer, req, storage);
-  }
-  return storage;
 }
 
 /** The storage of a CommonJS module member the module may leave unassigned

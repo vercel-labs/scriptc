@@ -34,6 +34,20 @@ export interface FnCtx {
   superInitialized?: IrLocal;
   superCall?: (call: ts.CallExpression) => unknown;
   localCounters: Map<string, number>;
+  /** Local IDs are unique only within this function: which of its bindings
+   * hold a named closure that never reads its call receiver. Scoped per
+   * function so a same-numbered local in another function cannot make an
+   * unrelated value look receiver-free. */
+  localClosureFunctions: Map<string, string>;
+  /** Which record fields of each `const` row binding hold a receiver-free
+   * function value (a closure that never reads `this`). A record width copy
+   * adapts those fields' signatures without a dynamic call receiver, so the
+   * adapter stays static under --strict. Scoped per function like
+   * `localClosureFunctions`. */
+  localReceiverFreeFields: Map<string, ReadonlySet<string>>;
+  /** Parameter bindings known to hold a function the runtime calls without a
+   * receiver (a Promise executor's resolve and reject). */
+  receiverFreeLocals: Set<string>;
   /** Bindings belong to this lowering of the body. Generic specializations
    * share checker symbols and AST declarations, but never local storage. */
   hoistedVars: Map<ts.Symbol, IrLocal>;
@@ -112,6 +126,9 @@ export function newFnCtx(
     scopes: [new Map()],
     thisLocal: null,
     localCounters: new Map(),
+    localClosureFunctions: new Map(),
+    localReceiverFreeFields: new Map(),
+    receiverFreeLocals: new Set(),
     hoistedVars: new Map(),
     hoistedFnDecls: new Set(),
     tdzPredeclared: new Map(),

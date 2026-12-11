@@ -132,6 +132,13 @@ export function validateModule(mod: IrModule): IrValidationError[] {
   const moduleLoc: SrcLoc = { file: mod.sourceFile, start: 0, end: 0 };
   if (mod.workers !== undefined && typeof mod.workers !== "boolean")
     errors.push({ message: "worker execution mode must be a boolean", loc: moduleLoc });
+  if (mod.workerThreads !== undefined && typeof mod.workerThreads !== "boolean")
+    errors.push({ message: "workerThreads must be a boolean", loc: moduleLoc });
+  if (mod.workerThreads === true && mod.workers !== true)
+    errors.push({
+      message: "workerThreads requires worker execution mode",
+      loc: moduleLoc,
+    });
   if (mod.declBoundary !== undefined && mod.declBoundary !== true)
     errors.push({ message: "declBoundary must be true when present", loc: moduleLoc });
   const declOrigins = mod.declOrigins;
@@ -563,7 +570,11 @@ export function validateModule(mod: IrModule): IrValidationError[] {
       const global =
         "globalId" in symbol ? mod.globals?.find((global) => global.id === symbol.globalId) : null;
       if (
-        ("globalId" in symbol ? global?.type.kind !== "symbol" : symbol.wellKnown === "") ||
+        ("globalId" in symbol
+          ? global?.type.kind !== "symbol"
+          : "registry" in symbol
+            ? symbol.registry === ""
+            : symbol.wellKnown === "") ||
         !cls.fields.some((field) => field.name === symbol.field)
       ) {
         errors.push({ message: `class ${cls.name}: invalid symbol field metadata`, loc: cls.loc });
@@ -615,6 +626,7 @@ export function validateModule(mod: IrModule): IrValidationError[] {
   // Hierarchy invariants: bases exist, the graph is acyclic, and every
   // derived class's field list starts with its base's EXACTLY (the prefix
   // layout that makes upcasts pointer reinterprets).
+  let classGraphCyclic = false;
   for (const cls of mod.classes ?? []) {
     if (cls.base === undefined) continue;
     const base = classesByName.get(cls.base);
@@ -640,6 +652,7 @@ export function validateModule(mod: IrModule): IrValidationError[] {
     ) {
       if (seen.has(c.name)) {
         errors.push({ message: `class ${cls.name}: cyclic extends chain`, loc: cls.loc });
+        classGraphCyclic = true;
         break;
       }
       seen.add(c.name);
@@ -656,6 +669,10 @@ export function validateModule(mod: IrModule): IrValidationError[] {
       });
     }
   }
+  // A cyclic base chain has already been diagnosed. Every later walk that
+  // follows bases would loop forever (error.stack's receiver is one), so
+  // stop here: the module is invalid and no further check can be trusted.
+  if (classGraphCyclic) return errors;
   // Family membership is nominal; an instance may have a separately
   // specialized base. The family's inherited prefix must remain valid.
   const physicalRoot = (cls: IrClassDef): IrClassDef | undefined => {
@@ -1445,6 +1462,8 @@ function validateFunction(
         return checkUnionExpr(e);
       case "unionRetype":
         return checkUnionRetype(e);
+      case "arrayRetype":
+        return checkArrayRetype(e);
       case "intrinsic":
         return checkIntrinsicExpr(e);
       case "libCall":
@@ -1496,12 +1515,12 @@ function validateFunction(
         // ±Infinity and NaN are real literals (the globals
         // `Infinity`/`NaN`, Number constants) — the backend spells them
         // (bit-encoded f64 in LLVM).
-        // procStream is the ONE non-f64 numLit: process.stdout/stderr as
-        // first-class values mint the stream's fd (1/2) as the scalar —
+        // procStream is the ONE non-f64 numLit: process.stdin/stdout/stderr
+        // as first-class values mint the stream's fd (0/1/2) as the scalar —
         // the prefixStream idiom.
         if (
           e.type.kind !== "f64" &&
-          !(e.type.kind === "procStream" && (e.value === 1 || e.value === 2))
+          !(e.type.kind === "procStream" && (e.value === 0 || e.value === 1 || e.value === 2))
         ) {
           err("numLit must be f64", e.loc);
         }
@@ -3838,6 +3857,24 @@ function validateFunction(
     }
   }
 
+  function checkArrayRetype(e: IrExpr & { kind: "arrayRetype" }): void {
+    checkExpr(e.value);
+    const def = unions.get(e.unionId);
+    if (!def) {
+      err(`arrayRetype of undeclared union "${e.unionId}"`, e.loc);
+      return;
+    }
+    if (e.value.type.kind !== "array")
+      err(`arrayRetype operand is ${e.value.type.kind}, not an array`, e.loc);
+    if (e.type.kind !== "array" || !typeEquals(e.type.elem, { kind: "union", unionId: e.unionId }))
+      err(`arrayRetype type is not an array of union ${e.unionId}`, e.loc);
+    const arm = def.arms[e.tag];
+    if (!Number.isInteger(e.tag) || !arm)
+      err(`arrayRetype tag ${e.tag} is not an arm of ${e.unionId}`, e.loc);
+    else if (e.value.type.kind === "array" && !typeEquals(arm, e.value.type.elem))
+      err(`arrayRetype element is not arm ${e.tag} of ${e.unionId}`, e.loc);
+  }
+
   function checkUnionExpr(
     e: IrExpr & { kind: "unionNarrow" | "unionDisc" | "unionKeyGet" | "unionIsTag" },
   ): void {
@@ -4436,7 +4473,13 @@ function validateFunction(
     ) {
       const recv = e.args[0];
       let cls = recv?.type.kind === "object" ? classes.get(recv.type.className) : undefined;
-      while (cls?.base) cls = classes.get(cls.base);
+      // Guard the walk itself: a caller that ignored the cycle diagnostic
+      // must not hang here. A cycle cannot reach %Error, so the check fails.
+      const seen = new Set<string>();
+      while (cls?.base !== undefined && !seen.has(cls.name)) {
+        seen.add(cls.name);
+        cls = classes.get(cls.base);
+      }
       if (cls?.name !== "%Error") err(`libCall ${e.fn} receiver must be an error object`, e.loc);
     }
     if (e.fn === "error.ctor" || e.fn === "error.ctorOptions" || e.fn === "error.toString") {
@@ -4888,7 +4931,12 @@ function validateFunction(
       }
       return true;
     }
-    if (e.fn === "process.columns" || e.fn === "process.rows") {
+    if (
+      e.fn === "process.columns" ||
+      e.fn === "process.rows" ||
+      e.fn === "process.columnsOf" ||
+      e.fn === "process.rowsOf"
+    ) {
       // Result is the module's interned `number | undefined` union.
       const def = e.type.kind === "union" ? unions.get(e.type.unionId) : undefined;
       const ok =
@@ -6403,7 +6451,7 @@ function validateFunction(
         // (count, s1..sn) → a Duplex (n >= 2), or the lone stream.
         const count = e.args[0];
         const n = count?.kind === "numLit" ? count.value : -1;
-        if (n < 1 || e.args.length !== n + 1) {
+        if (!Number.isSafeInteger(n) || n < 1 || e.args.length !== n + 1) {
           err(`libCall ${e.fn} count/arity mismatch`, e.loc);
           return true;
         }
@@ -6430,6 +6478,25 @@ function validateFunction(
         const [n, k, positions, flags] = e.args
           .slice(0, 4)
           .map((a) => (a?.kind === "numLit" ? a.value : -1));
+        // Every count is producer-controlled. Validate all four before any
+        // loop, shift or exponentiation consumes them: a huge, infinite or
+        // NaN count must fail here, not drive an unbounded stage loop.
+        if (
+          !Number.isSafeInteger(n) ||
+          !Number.isSafeInteger(k) ||
+          !Number.isSafeInteger(positions) ||
+          !Number.isSafeInteger(flags) ||
+          n! < 0 ||
+          k! < 1 ||
+          flags! < 0 ||
+          positions! < 1 ||
+          n! + k! < 2 ||
+          n! + k! > 52 ||
+          positions! >= 2 ** (n! + k!)
+        ) {
+          err(`libCall ${e.fn} count/arity mismatch`, e.loc);
+          return true;
+        }
         const total = n! + k!;
         const destKind = (flags! >> 1) & 3;
         let functions = 0;
@@ -6504,7 +6571,7 @@ function validateFunction(
         // (count, s1..sn, cb) → the destination's type.
         const count = e.args[0];
         const n = count?.kind === "numLit" ? count.value : -1;
-        if (n < 2 || e.args.length !== n + 2) {
+        if (!Number.isSafeInteger(n) || n < 2 || e.args.length !== n + 2) {
           err(`libCall ${e.fn} count/arity mismatch`, e.loc);
           return true;
         }
@@ -6798,7 +6865,7 @@ function validateFunction(
       if (e.fn === "emitter.emitMixed") {
         const count = e.args[2];
         const k = count?.kind === "numLit" ? count.value : -1;
-        if (!Number.isInteger(k) || k < 0 || e.args.length < 3 + k) {
+        if (!Number.isSafeInteger(k) || k < 0 || e.args.length < 3 + k) {
           err("libCall emitter.emitMixed needs a literal argument count", e.loc);
         } else if (e.args.slice(3, 3 + k).some((arg) => arg.type.kind !== "dyn")) {
           err("libCall emitter.emitMixed untyped arguments must be checked-dynamic", e.loc);

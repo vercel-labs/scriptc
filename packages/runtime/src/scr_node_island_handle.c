@@ -1743,6 +1743,11 @@ static void nh_throw_value(const ScrNodeValue *v) {
   scr_dyn_throw(d);
 }
 
+/* The conversion for a throw that starts outside this file (a signal
+ * listener of process.emit): the same one every other thrown island value
+ * takes, so the native catch sees the same shape. */
+void scr_ni_throw_value_in(const ScrNodeValue *v) { nh_throw_value(v); }
+
 /* V8's reaction job for a promise native code reacted to (a mirror, or the
  * promise of an awaited island value). This job is the turn the native
  * reactions take in Node, so they run here, in the order they attached:

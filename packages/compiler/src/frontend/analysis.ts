@@ -16,6 +16,7 @@ import { buildNodeIslandReport, reportIslandSet } from "../node-islands/report.j
 import { hasNodeIslandFindings } from "../node-islands/summary.js";
 import { outsideGraphIslands } from "../node-islands/graph-islands.js";
 import { growIslandSet, type IslandGrowthContext } from "../node-islands/growth.js";
+import { checkContracts } from "../contracts/check.js";
 
 /** Analysis without codegen: how much of the program compiles statically.
  * Unlike compile(), lowering diagnostics are data here, not failure. */
@@ -316,6 +317,19 @@ export function analyzeWithFrontend(
       lowerIslandsLocal = nodeIslandSet(grown, known.modules);
       lowered = lowerWith(lowerIslandsLocal);
     }
+    const sourceTexts =
+      lowerLoad.fe === null
+        ? fe.sourceTexts()
+        : new Map([...fe.sourceTexts(), ...lowerLoad.fe.sourceTexts()]);
+    // A build rejects a program whose written contracts do not hold
+    // (contracts/check.ts): a NoThrow function that reaches a throwing
+    // operation, including one whose parameter a possibly-missing argument
+    // widened. Coverage reports the same diagnostics as blockers, so a
+    // coverage gate never passes a program a build would refuse.
+    const contractDiagnostics: ScrDiagnostic[] =
+      lowered.module !== null && lowered.contracts !== undefined
+        ? checkContracts(lowered.module, lowered.contracts, sourceTexts).diagnostics
+        : [];
     const provenance = provenanceSources();
     const islandReport =
       scan === undefined
@@ -360,7 +374,12 @@ export function analyzeWithFrontend(
         // which the report groups with these).
         // --strict-user-js: R2 constructs in user JavaScript are blockers
         // (SC8101–SC8105), as scope B's builds will make them errors.
-        diagnostics: [...preflight, ...lowered.diagnostics, ...(nodeIslands?.userJs ?? [])],
+        diagnostics: [
+          ...preflight,
+          ...lowered.diagnostics,
+          ...contractDiagnostics,
+          ...(nodeIslands?.userJs ?? []),
+        ],
         ...(lowered.runtimeFences.length > 0 ? { runtimeFences: lowered.runtimeFences } : {}),
         ...(divergences !== undefined && divergences.length > 0 ? { divergences } : {}),
         ...(lowered.performance !== undefined ? { performance: lowered.performance } : {}),
@@ -380,12 +399,9 @@ export function analyzeWithFrontend(
         ...(nodeIslands !== null ? { nodeIslands } : {}),
         preflightFailed: false,
       },
-      // The island reload's files are a subset of the first load's; merging
-      // keeps both loads' texts for whatever a diagnostic names.
-      sourceTexts:
-        lowerLoad.fe === null
-          ? fe.sourceTexts()
-          : new Map([...fe.sourceTexts(), ...lowerLoad.fe.sourceTexts()]),
+      // The island reload's files are a subset of the first load's; source
+      // texts merge both loads for whatever a diagnostic names.
+      sourceTexts,
       ...(lowered.widthCopies !== undefined ? { widthCopies: lowered.widthCopies } : {}),
     };
   } finally {

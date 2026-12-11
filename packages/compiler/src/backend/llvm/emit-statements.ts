@@ -32,6 +32,7 @@ import {
   emitSplitScratch,
   emitSplitSnapshot,
   emitSplitSpanNext,
+  type IndexedSplitLoop,
   loadSplitSnapshot,
   storeSplitSnapshot,
   stringSplit,
@@ -105,19 +106,15 @@ import {
   speculativeWriteTarget,
 } from "./speculative-integers.js";
 import {
-  emitConcatAddCheck,
-  emitConcatCheck,
   emitConcatInputs,
-  emitMixedConcatCall,
-  emitMixedConcatCheck,
-  emitMixedConcatInputs,
-  type MixedConcatSlots,
+  emitMixedConcat,
   numberPart,
   stringParts,
 } from "./string-construction.js";
 import { emitStringInputs } from "./string-lifetimes.js";
 import { LOOPS } from "./loop-state.js";
 import { emitLaneLoop, emitLaneOuter, laneLoopPlan, outerLanePlan } from "./lanes.js";
+import { emitTypedArrayUpdate, matchTypedArrayUpdate } from "./typed-array-updates.js";
 import { loopUnrollAttachment, periodicGuardPeriod } from "./periodic-guards.js";
 import { containsLoop, loopAccessesTypedArrays } from "../loop-polls.js";
 import { emitConstantChoice, matchConstantChoice } from "./constant-choices.js";
@@ -125,6 +122,73 @@ import { emitFusedRecordSet } from "./record-entry-fusion.js";
 
 /** A callback loop version copies the loop; keep the copies small. */
 const MAX_CALLBACK_VERSION_COST = 400;
+
+/** `for (let i = 0; i < a.length; i++) { const x = a[i]; … }` over a split
+ * result whose array is never built (findSplitStreams): the cursor yields
+ * one piece per iteration, and the `a[i]` local owns it. The iteration's
+ * scope releases it, so every exit path balances the count and the split's
+ * scratch slot can reuse the allocation on the next iteration. The counter
+ * is not emitted: every use of it is one this form accounts for. */
+function emitIndexedSplitLoop(
+  emitter: LlEmitter,
+  s: IrStmt & { kind: "for" },
+  loop: IndexedSplitLoop,
+): void {
+  const B = emitter.B;
+  const stored = emitter.storedSplits.get(loop.arrayLocalId);
+  if (!stored)
+    throw new InternalCompilerError("llvm emitter bug: indexed split loop without a snapshot");
+  const snapshot = loadSplitSnapshot(emitter, stored);
+  const cursor = emitSplitCursor(emitter, snapshot);
+  const scratch = emitSplitScratch(emitter);
+  const lc = B.newLabel("isplit.c"),
+    lb = B.newLabel("isplit.b"),
+    lu = B.newLabel("isplit.u"),
+    le = B.newLabel("isplit.e");
+  const workerBudget = emitter.workerLoopBudget(s);
+  // The counter is a real local: the loop body may read it (the synthetic
+  // forEach helper passes it to the callback). Its initializer runs once in
+  // a scope that wraps the whole loop, and only the loop's own update may
+  // write it.
+  emitter.scopes.push([]);
+  if (s.init) emitter.emitStmt(s.init);
+  B.br(lc);
+  B.startBlock(lc);
+  const piece = emitSplitNext(emitter, snapshot, cursor, scratch);
+  const more = B.tmp();
+  B.line(`${more} = icmp ne ptr ${piece}, null`);
+  B.condBr(more, lb, le);
+  B.startBlock(lb);
+  emitter.jumpTargets.push({
+    kind: "loop",
+    brkLabel: le,
+    contLabel: lu,
+    labels: s.labels,
+    frameDepth: emitter.frames.length,
+    scopeDepth: emitter.scopes.length,
+    finallyDepth: emitter.finallyStack.length,
+  });
+  emitter.scopes.push([]);
+  const previous = emitter.currentSplitPiece;
+  emitter.currentSplitPiece = piece;
+  try {
+    emitter.emitStmts(s.body);
+  } finally {
+    emitter.currentSplitPiece = previous;
+  }
+  const endedWithJump = endsWithJump(s.body);
+  const scope = emitter.scopes.pop()!;
+  if (!endedWithJump) emitter.releaseScope(scope);
+  emitter.jumpTargets.pop();
+  B.br(lu);
+  B.startBlock(lu);
+  if (s.update) emitter.emitStmt(s.update);
+  emitter.emitWorkerLoopCheck(workerBudget);
+  B.br(lc);
+  B.startBlock(le);
+  const initScope = emitter.scopes.pop()!;
+  emitter.releaseScope(initScope);
+}
 
 export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
   const B = emitter.B;
@@ -139,6 +203,19 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         break;
       }
       const b = emitter.binding(s.localId);
+      // A piece of a streamed split's indexed loop: the cursor's +1 moves
+      // into this local, which the iteration's scope releases.
+      if (s.init && emitter.indexedSplitPieces.has(s.localId)) {
+        const piece = emitter.currentSplitPiece;
+        if (piece === null || b.kind !== "local")
+          throw new InternalCompilerError("llvm emitter bug: split piece outside its loop");
+        B.line(`store ptr ${piece}, ptr ${b.slot}`);
+        if (isRefCounted(b.type)) {
+          emitter.scopes[emitter.scopes.length - 1]!.push({ slot: b.slot, type: b.type });
+          emitter.noteLastUseMove(s, b);
+        }
+        break;
+      }
       // A binding whose captures copy its value (value-captures.ts) owns
       // that value like the box it replaces did: closures created later
       // read the slot, so it takes none of the borrowed forms below.
@@ -189,6 +266,12 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       if (split) {
         const snapshot = storeSplitSnapshot(emitter, emitSplitSnapshot(emitter, split));
         emitter.storedSplits.set(s.localId, snapshot);
+        // `.length` is the piece count of the immutable snapshots; compute
+        // it at most once per declaration.
+        const lengthSlot = B.slot();
+        B.entryAllocas.push(`${lengthSlot} = alloca double`);
+        B.line(`store double 0x7FF8000000000000, ptr ${lengthSlot}`);
+        emitter.splitLengthSlots.set(s.localId, lengthSlot);
         emitter.scopes[emitter.scopes.length - 1]!.push(
           { slot: snapshot.sourceSlot, type: STRING },
           { slot: snapshot.separatorSlot, type: STRING },
@@ -286,7 +369,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
             ? (emitter.declare(`declare ptr @scr_box_new(i32)`), `call ptr @scr_box_new(i32 3)`)
             : boxNewCall(emitter.shapeHost, b.type);
         const box = B.tmp();
-        B.line(`${box} = ${boxNew} ; let ${b.local!.name} (boxed)`);
+        B.line(`${box} = ${boxNew} ; let ${llvmCommentText(b.local!.name)} (boxed)`);
         B.line(`store ptr ${box}, ptr ${b.slot}`);
         emitter.scopes[emitter.scopes.length - 1]!.push({
           slot: b.slot,
@@ -716,7 +799,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
           if (acc === "ref" && isRefCounted(elem)) {
             const old = B.tmp();
             B.line(`${old} = inttoptr i64 ${raw} to ptr`);
-            emitter.releaseHeap(old, elem);
+            emitter.releaseArrayElem(arr.name, old, elem);
           }
         }
         B.br(done);
@@ -1278,6 +1361,11 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         emitCallbackVersionedLoop(emitter, s, callbacks);
         break;
       }
+      const indexedSplit = emitter.indexedSplitLoops.get(s);
+      if (indexedSplit) {
+        emitIndexedSplitLoop(emitter, s, indexedSplit);
+        break;
+      }
       // The init's scope wraps the whole loop (break/continue must NOT
       // release it — scopeDepth captured after the push, C parity).
       const integerArrayLoop =
@@ -1445,7 +1533,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       if (integerLoop) {
         integerSlot = B.slot();
         B.entryAllocas.push(
-          `${integerSlot} = alloca ${emitter.sizeType} ; integer induction ${emitter.currentLocals.get(integerLoop.localId)!.name}`,
+          `${integerSlot} = alloca ${emitter.sizeType} ; integer induction ${llvmCommentText(emitter.currentLocals.get(integerLoop.localId)!.name)}`,
         );
         let start = "0";
         if (integerArrayLoop && s.init?.kind === "varDecl" && s.init.init) {
@@ -1470,7 +1558,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       } else if (countedLoop) {
         integerSlot = B.slot();
         B.entryAllocas.push(
-          `${integerSlot} = alloca i64 ; integer induction ${emitter.currentLocals.get(countedLoop.localId)!.name}`,
+          `${integerSlot} = alloca i64 ; integer induction ${llvmCommentText(emitter.currentLocals.get(countedLoop.localId)!.name)}`,
         );
         const start = emitCountedStart(emitter, countedLoop.start);
         B.line(`store i64 ${start}, ptr ${integerSlot}`);
@@ -1486,7 +1574,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         for (const follower of countedLoop.followers) {
           const slot = B.slot();
           B.entryAllocas.push(
-            `${slot} = alloca i64 ; integer induction ${emitter.currentLocals.get(follower.localId)!.name}`,
+            `${slot} = alloca i64 ; integer induction ${llvmCommentText(emitter.currentLocals.get(follower.localId)!.name)}`,
           );
           const followerStart = emitCountedStart(emitter, follower.start);
           B.line(`store i64 ${followerStart}, ptr ${slot}`);
@@ -1503,7 +1591,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         for (const counter of [pairedLoop.low, pairedLoop.high]) {
           const slot = B.slot();
           B.entryAllocas.push(
-            `${slot} = alloca i64 ; integer induction ${emitter.currentLocals.get(counter.localId)!.name}`,
+            `${slot} = alloca i64 ; integer induction ${llvmCommentText(emitter.currentLocals.get(counter.localId)!.name)}`,
           );
           const start = emitCountedStart(emitter, counter.start);
           B.line(`store i64 ${start}, ptr ${slot}`);
@@ -1543,7 +1631,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
           const fresh = B.tmp();
           const old = B.tmp();
           B.line(
-            `${fresh} = ${boxNewCall(emitter.shapeHost, local.type)} ; per-iteration ${local.name}`,
+            `${fresh} = ${boxNewCall(emitter.shapeHost, local.type)} ; per-iteration ${llvmCommentText(local.name)}`,
           );
           B.line(`${old} = load ptr, ptr ${slot}`);
           const val = emitter.boxGet(old, local.type);
@@ -1747,6 +1835,30 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
           B.br(lc, backEdge);
         }
       };
+      // An element-wise typed-array update (`c[base + i] += a * b[base2 + i]`)
+      // runs a hand-emitted vector loop first; its store converts in-range
+      // lanes with vector i32 conversions and leaves any group with an
+      // out-of-range lane to the scalar loop (typed-array-updates.ts).
+      if (
+        countedLoop !== null &&
+        integerSlot !== null &&
+        countedLimit !== null &&
+        !stripMined &&
+        capturedLets.length === 0 &&
+        !containsLoop(s.body) &&
+        emitter.loopCopiesEnabled
+      ) {
+        const update =
+          s.body.length === 1 ? matchTypedArrayUpdate(s.body[0]!, countedLoop, emitter) : null;
+        if (update !== null)
+          emitTypedArrayUpdate(
+            emitter,
+            update,
+            integerSlot,
+            countedLimit,
+            B.newLabel("update.after"),
+          );
+      }
       // A planned loop runs whole vectors first and leaves the rest to its
       // own copies, which start at the counter the lane loop leaves behind
       // (lanes.ts). The plan is consulted here, before any copy is chosen:
@@ -1961,7 +2073,9 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         // fresh const binding. The box takes ownership of a ref element's
         // +1 and is released with the iteration's scope.
         const box = B.tmp();
-        B.line(`${box} = ${boxNewCall(emitter.shapeHost, elem)} ; per-iteration ${localInfo.name}`);
+        B.line(
+          `${box} = ${boxNewCall(emitter.shapeHost, elem)} ; per-iteration ${llvmCommentText(localInfo.name)}`,
+        );
         emitter.boxSet(box, elem, cur);
         B.line(`store ptr ${box}, ptr ${slot}`);
         emitter.scopes[emitter.scopes.length - 1]!.push({ slot, type: elem, boxed: true });
@@ -2176,6 +2290,19 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       // tells its host goes through the host's sink, not the process's
       // stderr.
       const bytes = Buffer.byteLength(s.message, "utf8");
+      // A parameter boundary (`values where … is expected`): the guard is
+      // the compiler's, not a deferred gap, and Node throws a TypeError for
+      // a value outside a declared parameter type. SCR_ERR_TYPE = 1.
+      if (s.errorClass === "type") {
+        emitter.declare(
+          `declare void @scr_throw_error_msg_code(i32, ptr, ${emitter.sizeType}, ptr)`,
+        );
+        B.line(
+          `call void @scr_throw_error_msg_code(i32 1, ptr ${emitter.cstr(s.message)}, ${emitter.sizeType} ${bytes}, ptr ${emitter.cstr(s.code)})`,
+        );
+        emitter.emitUnwind();
+        break;
+      }
       if (
         emitter.mod.lib === undefined &&
         isDeferredDiagnosticFence(s.code, s.message, s.loc.file)
@@ -2299,7 +2426,7 @@ function storeIntegerTemp(
   let slot = emitter.integerTemps.get(localId)?.slot;
   if (slot === undefined) {
     slot = B.slot();
-    B.entryAllocas.push(`${slot} = alloca i64 ; integer ${local.name}`);
+    B.entryAllocas.push(`${slot} = alloca i64 ; integer ${llvmCommentText(local.name)}`);
   }
   B.line(`store i64 ${widenInteger(emitter, v.integer)}, ptr ${slot}`);
   emitter.integerTemps.set(localId, {
@@ -2471,7 +2598,9 @@ export function emitSwitch(emitter: LlEmitter, s: IrStmt & { kind: "switch" }): 
       if (stmt.kind !== "varDecl") continue;
       const local = emitter.currentLocals.get(stmt.localId)!;
       if (local.boxed || isRefCounted(local.type)) {
-        B.line(`store ptr null, ptr %${mangleLocal(local.id)} ; case-scoped ${local.name}`);
+        B.line(
+          `store ptr null, ptr %${mangleLocal(local.id)} ; case-scoped ${llvmCommentText(local.name)}`,
+        );
       }
     }
   }
@@ -2984,7 +3113,7 @@ function emitSpeculativeLoop(
   for (const id of plan.locals.keys()) {
     const shadow = B.slot();
     B.entryAllocas.push(
-      `${shadow} = alloca i64 ; speculative integer ${emitter.currentLocals.get(id)?.name ?? id}`,
+      `${shadow} = alloca i64 ; speculative integer ${llvmCommentText(emitter.currentLocals.get(id)?.name ?? id)}`,
     );
     const entry = entries.get(id);
     if (entry !== undefined) {
@@ -3469,7 +3598,7 @@ function emitProvenLoop(
   for (const [id, range] of plan.locals) {
     const shadow = B.slot();
     B.entryAllocas.push(
-      `${shadow} = alloca i64 ; integer ${emitter.currentLocals.get(id)?.name ?? id}`,
+      `${shadow} = alloca i64 ; integer ${llvmCommentText(emitter.currentLocals.get(id)?.name ?? id)}`,
     );
     const value = B.tmp(),
       integer = B.tmp();
@@ -3613,18 +3742,6 @@ export function emitStringSelfConcatAssign(
   const right = mixed || charCode !== null ? null : emitStringInputs(emitter, [suffix])[0]!;
   const b = emitter.binding(localId);
   const B = emitter.B;
-  // The length check runs before the binding's reference goes (the unlink
-  // below is what lets the concat write in place): a result past Node's
-  // maximum string length throws its RangeError with the binding unchanged.
-  let slots: MixedConcatSlots | null = null;
-  if (charCode !== null) {
-    emitConcatAddCheck(emitter, snapshot.name);
-  } else if (right === null) {
-    slots = emitMixedConcatInputs(emitter, inputs);
-    emitMixedConcatCheck(emitter, snapshot.name, slots);
-  } else {
-    emitConcatCheck(emitter, snapshot.name, right.name);
-  }
   if (b.kind === "boxed") {
     // set_ref(NULL) unlinks then releases the binding's post-suffix value.
     emitter.boxSet(emitter.loadBox(b.slot), b.type, "null");
@@ -3645,7 +3762,7 @@ export function emitStringSelfConcatAssign(
       `${raw} = call ptr @scr_str_concat_move_char_code(ptr ${snapshot.name}, double ${charCode.name})`,
     );
   } else if (right === null) {
-    raw = emitMixedConcatCall(emitter, snapshot.name, slots!);
+    raw = emitMixedConcat(emitter, snapshot.name, inputs);
   } else {
     emitter.declare(`declare ptr @scr_str_concat(ptr, ptr)`);
     raw = B.tmp();
@@ -3665,8 +3782,6 @@ export function emitStringSelfConcatAssign(
     if (b.kind === "boxed") emitter.boxSet(emitter.loadBox(b.slot), b.type, result.name);
     else B.line(`store ptr ${result.name}, ptr ${b.slot}`);
   }
-  // The binding owns the result before the mixed concat's pending check runs.
-  if (slots !== null) emitter.emitPendingCheck();
   return result;
 }
 

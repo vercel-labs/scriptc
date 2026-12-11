@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/proxy-getter-only-object-message/main.mjs"
+ ],
+ "diags": []
+}

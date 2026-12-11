@@ -4,7 +4,11 @@ import { knownBufEncoding } from "./containers/bytes.js";
 import { dynUndefinedExpr, boolLit, numLit, strLit, varRef } from "../../ir/build.js";
 
 import * as ts from "../ts7/adapter.js";
-import { withoutParentheses, withoutParenthesesAssertions } from "../outer-expressions.js";
+import {
+  withoutParentheses,
+  withoutParenthesesAsSatisfiesNonNull,
+  withoutParenthesesAssertions,
+} from "../outer-expressions.js";
 import type { Lowerer } from "./lowerer.js";
 import { ladderFenceExpr } from "./lowerer.js";
 import type { FnCtx } from "./function-context.js";
@@ -105,6 +109,38 @@ function chainingResultDiscarded(lowerer: Lowerer, call: ts.CallExpression): boo
   const arrowT = lowerer.mapTypeOf(lowerer.typeOf(call.parent));
   if (arrowT === null || arrowT.kind !== "func") return true;
   return arrowT.ret.kind === "void" || arrowT.ret.kind === "undefinedT";
+}
+
+/** The event argument of off/removeListener is read from its literal type,
+ * but Node still evaluates it before the removal: `req.off(next(), cb)` runs
+ * next(), and a throw there stops the call with the listener still
+ * registered. The selector is lowered ahead of the removal, with the
+ * receiver staged first so evaluation keeps source order (receiver, event,
+ * listener). Only literal syntax is dropped from that evaluation: a binding
+ * read can still be in its temporal dead zone, and Node throws the catchable
+ * ReferenceError for it. */
+function withEvaluatedEventSelector(
+  lowerer: Lowerer,
+  eventNode: ts.Expression,
+  receiver: IrExpr,
+  build: (receiver: IrExpr) => IrExpr,
+): IrExpr {
+  const literal = withoutParenthesesAsSatisfiesNonNull(eventNode);
+  if (ts.isStringLiteral(literal) || ts.isNoSubstitutionTemplateLiteral(literal)) {
+    return build(receiver);
+  }
+  const staged = lowerer.declareHiddenLocal("%offReceiver", receiver.type);
+  const selector = lowerer.lowerExpr(eventNode);
+  const stmts: IrStmt[] = [
+    { kind: "varDecl", localId: staged.id, init: receiver, loc: receiver.loc },
+  ];
+  // A bare unitLit is not a valid IR expression statement (SC9001), and it
+  // has no effect to keep either.
+  if (selector.kind !== "unitLit") {
+    stmts.push({ kind: "exprStmt", expr: selector, loc: selector.loc });
+  }
+  const result = build(varRef(staged.id, receiver.type, receiver.loc));
+  return { kind: "seqExpr", stmts, result, type: result.type, loc: result.loc };
 }
 
 function lowerExactReusePort(lowerer: Lowerer, value: IrExpr, node: ts.Node): IrExpr {
@@ -1078,6 +1114,21 @@ export function lowerNetConnectCall(
         });
       if (typedLookup) return lowerNetConnectOptions(lowerer, expr, member, loc);
     }
+    // A first argument the checker calls a string is Node's path-or-port
+    // form even in a JavaScript source: the runtime decides which one the
+    // string is (isPipeName), exactly like the typed lane.
+    // Only a lone string, or a string followed by the connect listener,
+    // is the path-or-port form of the typed lane; a host (or any other
+    // second argument) is Node's (port, host[, listener]) shape, which the
+    // checked-dynamic ladder reads — including a numeric-string port.
+    if (
+      args.length >= 1 &&
+      args.length <= 2 &&
+      lowerer.mapTypeOf(lowerer.typeOf(args[0]!))?.kind === "string" &&
+      (args.length === 1 || lowerer.mapTypeOf(lowerer.typeOf(args[1]!))?.kind === "func")
+    ) {
+      return lowerNetConnectPath(lowerer, expr, member, lowerer.lowerExpr(args[0]!), true, args[1]);
+    }
     return lowerNetConnectDyn(lowerer, expr, member, args, loc);
   }
   // The options-object form — connect({ port, host?, autoSelectFamily?,
@@ -1815,11 +1866,47 @@ export function lowerHttpResPropertyAssignment(
     name !== "statusCode" &&
     name !== "statusMessage" &&
     name !== "sendDate" &&
-    name !== "strictContentLength"
+    name !== "strictContentLength" &&
+    name !== "shouldKeepAlive"
   )
     return null;
   if (lowerer.mapTypeOf(lowerer.typeOf(left.expression))?.kind !== "httpRes") return null;
   if (!lowerer.isStdlibMember(left)) return null;
+  if (name === "shouldKeepAlive") {
+    // Node's plain property: the value is stored as-is (0 reads back 0) and
+    // the head writer reads its truthiness when it decides Connection and
+    // the close (the read twin lives in the member-read lowering).
+    const recvLocal = lowerer.declareHiddenLocal("%res", HTTPRES_T);
+    const recv = (): IrExpr => varRef(recvLocal.id, HTTPRES_T, loc);
+    return {
+      kind: "exprStmt",
+      expr: {
+        kind: "seqExpr",
+        stmts: [
+          {
+            kind: "varDecl",
+            localId: recvLocal.id,
+            init: coerceToHandle(lowerer, left.expression, HTTPRES_T),
+            loc,
+          },
+        ],
+        result: {
+          kind: "libCall",
+          fn: "dyn.keySet",
+          args: [
+            lowerer.coerceToExpected(recv(), DYN),
+            { kind: "strLit", value: "shouldKeepAlive", type: STRING, loc },
+            lowerer.coerceToExpected(lowerer.lowerExpr(right), DYN),
+          ],
+          type: VOID,
+          loc,
+        },
+        type: VOID,
+        loc,
+      },
+      loc,
+    };
+  }
   if (
     name === "statusMessage" &&
     ts.symbolNameOf(lowerer.typeOf(left.expression).getSymbol()) === "Http2ServerResponse"
@@ -2466,6 +2553,24 @@ function lowerNetServerMethodCall(
         );
         return listenResult("net.listenBoundCb", [receiver, bound, cb]);
       }
+      // Any documented listen option the typed lane below does not carry
+      // (backlog, exclusive, readableAll, writableAll, signal, a path-only
+      // bag, or an unknown key Node ignores) walks the runtime's listen
+      // ladder with the literal as a dynamic options record — the same walk
+      // an options variable takes, so the option set, the validation and
+      // the effects are Node's.
+      const typedKeys = new Set(["port", "host", "ipv6Only", "reusePort"]);
+      let hasPort = false;
+      const typedOnly = (args[0] as ts.ObjectLiteralExpression).properties.nodes.every((prop) => {
+        if (!(ts.isPropertyAssignment(prop) || ts.isShorthandPropertyAssignment(prop)))
+          return false;
+        if (!(ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name))) return false;
+        if (prop.name.text === "port") hasPort = true;
+        return typedKeys.has(prop.name.text);
+      });
+      // A bag without a port (a path-only bag, or neither — Node throws
+      // ERR_INVALID_ARG_VALUE from the ladder) takes the ladder too.
+      if (!typedOnly || !hasPort) return lowerListenDyn(args);
       let port: IrExpr | null = null;
       let host: IrExpr | null = null;
       let v6only: IrExpr | null = null;
@@ -6704,6 +6809,42 @@ export function lowerServerProperty(
     // twin lives in lowerHttpResPropertyAssignment.
     const receiver = coerceToHandle(lowerer, expr.expression, HTTPRES_T);
     return { kind: "libCall", fn: "http.resStatusGet", args: [receiver], type: F64, loc };
+  }
+  if (
+    recvKind === "httpRes" &&
+    lowerer.isStdlibMember(expr) &&
+    expr.name.text === "shouldKeepAlive"
+  ) {
+    // Node's plain property: the handle answers what an assignment stored
+    // (the request's verdict by default), coerced to the declared boolean.
+    // The receiver is evaluated once; the assignment twin lives in
+    // lowerHttpResPropertyAssignment.
+    const recvLocal = lowerer.declareHiddenLocal("%res", HTTPRES_T);
+    const recv = (): IrExpr => varRef(recvLocal.id, HTTPRES_T, loc);
+    const raw: IrExpr = {
+      kind: "dynKeyGet",
+      value: lowerer.coerceToExpected(recv(), DYN),
+      key: { kind: "strLit", value: "shouldKeepAlive", type: STRING, loc },
+      type: DYN,
+      loc,
+    };
+    // A JavaScript source sees the value as stored (0 reads back 0); a
+    // typed read is the declared boolean.
+    const isJs = isJsSourceFile(ts.getSourceFileOfNode(expr));
+    return {
+      kind: "seqExpr",
+      stmts: [
+        {
+          kind: "varDecl",
+          localId: recvLocal.id,
+          init: coerceToHandle(lowerer, expr.expression, HTTPRES_T),
+          loc,
+        },
+      ],
+      result: isJs ? raw : lowerer.coerceToExpected(raw, BOOL),
+      type: isJs ? DYN : BOOL,
+      loc,
+    };
   }
   if (
     recvKind === "httpRes" &&
@@ -11983,13 +12124,13 @@ function lowerHttpReqMethodCall(
     if (listener.type.kind !== "func") {
       lowerer.unsupported("SC1090", args[1]!, `req.${name} with a listener that is not a function`);
     }
-    return {
+    return withEvaluatedEventSelector(lowerer, args[0]!, receiver, (removalReceiver) => ({
       kind: "libCall",
       fn: "http.reqOff",
-      args: [receiver, listener, numLit(kind!, loc)],
+      args: [removalReceiver, listener, numLit(kind!, loc)],
       type: VOID,
       loc,
-    };
+    }));
   }
   if ((name === "on" || name === "once" || name === "addListener") && args.length === 2) {
     requireStatementPosition(lowerer, call, `req.${name}(...)`);
@@ -13275,13 +13416,13 @@ function lowerHttpResMethodCall(
     if (listener.type.kind !== "func") {
       lowerer.unsupported("SC1090", args[1]!, `res.${name} with a listener that is not a function`);
     }
-    return {
+    return withEvaluatedEventSelector(lowerer, args[0]!, receiver, (removalReceiver) => ({
       kind: "libCall",
       fn: "http.resOff",
-      args: [receiver, listener, numLit(kind!, loc)],
+      args: [removalReceiver, listener, numLit(kind!, loc)],
       type: VOID,
       loc,
-    };
+    }));
   }
   if ((name === "on" || name === "once" || name === "addListener") && args.length === 2) {
     requireStatementPosition(lowerer, call, `res.${name}(...)`);

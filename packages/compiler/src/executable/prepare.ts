@@ -17,6 +17,7 @@ import {
   nodeIslandUnmatchedPackageDiag,
   npmStaticRefusalDiag,
   nativePackageDiag,
+  packageCodeGenerationDiag,
   iceDiag,
   type ScrDiagnostic,
 } from "../diagnostics/diagnostic.js";
@@ -34,6 +35,7 @@ import type { Frontend, FrontendFactory } from "../frontend/pipeline.js";
 import { shapeOverlayEnabled } from "../frontend/shape-inference/index.js";
 import type { NpmStaticStatus } from "../coverage/report.js";
 import type { UnitStore } from "../frontend/lowering/unit-reuse.js";
+import type { UnitObservation } from "../units/types.js";
 import type { CompilationTiming } from "../timing.js";
 import { readProjectConfig } from "../project-config.js";
 import {
@@ -89,6 +91,9 @@ export interface PreparedExecutableModule {
   /** The first place the program reached into Node (LowerResult), for
    * SC8005's hint when no pack can be recorded. */
   nodeIslandUse?: { file: string; api: string };
+  /** SCRIPTC_UNITS=observe: the unit observation the host reports and
+   * stores (units/observe.ts). Absent in every other build. */
+  unitObservation?: UnitObservation;
 }
 
 /** prepareRounds, with each diagnostic and warning on a line a source shadow
@@ -827,8 +832,10 @@ function prepareRound(
     stats: lowered.stats,
     ...(lowered.changedUnits !== undefined ? { changedUnits: lowered.changedUnits } : {}),
     ...(lowered.nodeIslandUse !== undefined ? { nodeIslandUse: lowered.nodeIslandUse } : {}),
+    ...(lowered.unitObservation !== undefined ? { unitObservation: lowered.unitObservation } : {}),
     warnings: [
       ...(islandDecision?.notes ?? []),
+      ...(islandDecision?.warnings ?? []),
       ...(fe.warnings ?? []),
       ...(lowered.divergences ?? []),
       // Strict mode's dynamic-tier finding (SC6107) rides with the build's
@@ -1037,7 +1044,13 @@ function decideNodeIslands(
   fe: IslandDecisionInputs,
   lowerIslands: ReadonlyMap<string, IslandPackage>,
   lowerModules: ReadonlyMap<string, IslandModule>,
-): (NodeIslandSet & { notes: ScrDiagnostic[]; errors: ScrDiagnostic[] }) | null {
+):
+  | (NodeIslandSet & {
+      notes: ScrDiagnostic[];
+      errors: ScrDiagnostic[];
+      warnings: ScrDiagnostic[];
+    })
+  | null {
   const policy = nodeIslandPolicy(readProjectConfig(entryPath), opts.nodeIslands, entryPath);
   if (policy.mode === "off" || fe.nodeIslandScan === undefined) return null;
   // A package marked native stays refused: the build reports it rather
@@ -1058,6 +1071,7 @@ function decideNodeIslands(
       ? { marked: (file: string) => isMarkedUserModule(policy, file) !== null }
       : {}),
   });
+  const codeGenerationSites = packageCodeGenerationSites(scan);
   const moduleDecision = moduleIslands(entryPath, policy, scan);
   const modules = moduleDecision.modules;
   // A sloppy write to an undeclared name creates a global — a sloppy-only
@@ -1224,7 +1238,13 @@ function decideNodeIslands(
       }
     }
   }
-  if (errors.length > 0) return { ...nodeIslandSet(new Map(), new Map()), notes: [], errors };
+  if (errors.length > 0)
+    return {
+      ...nodeIslandSet(new Map(), new Map()),
+      notes: [],
+      errors,
+      warnings: codeGenerationSites.map((site) => site.diag),
+    };
   // A user module that reads a patched member runs in a Node island, so its
   // read goes through the patched object exactly as in Node (H3.4).
   for (const [file, reader] of readerModules) {
@@ -1243,7 +1263,14 @@ function decideNodeIslands(
     readerPackages.size === 0 &&
     readerGlobals.size === 0
   )
-    return null;
+    return codeGenerationSites.length === 0
+      ? null
+      : {
+          ...nodeIslandSet(new Map(), new Map()),
+          notes: [],
+          errors: [],
+          warnings: codeGenerationSites.map((site) => site.diag),
+        };
   const report = buildNodeIslandReport({
     entry: entryPath,
     scan,
@@ -1384,6 +1411,7 @@ function decideNodeIslands(
     return {
       ...nodeIslandSet(new Map(), new Map()),
       notes: [],
+      warnings: codeGenerationSites.map((site) => site.diag),
       errors: unhonored.map((mark) =>
         nodeIslandUnmatchedPackageDiag(
           mark,
@@ -1399,9 +1427,49 @@ function decideNodeIslands(
       ),
     };
   }
-  return packages.size === 0 && modules.size === 0
-    ? null
-    : { ...nodeIslandSet(packages, modules), notes, errors };
+  const codeGenerationWarnings = codeGenerationSites
+    .filter((site) => !packages.has(site.package))
+    .map((site) => site.diag);
+  if (packages.size === 0 && modules.size === 0) {
+    return codeGenerationWarnings.length === 0
+      ? null
+      : {
+          ...nodeIslandSet(new Map(), new Map()),
+          notes: [],
+          errors: [],
+          warnings: codeGenerationWarnings,
+        };
+  }
+  return { ...nodeIslandSet(packages, modules), notes, errors, warnings: codeGenerationWarnings };
+}
+
+/** SC6010 warnings for code generation from strings in npm package code:
+ * each site compiles natively and throws EvalError where it runs. The
+ * message names the package, the file relative to it, and the line. */
+function packageCodeGenerationSites(
+  scan: NodeIslandScan,
+): { package: string; diag: ScrDiagnostic }[] {
+  const out: { package: string; diag: ScrDiagnostic }[] = [];
+  const seen = new Set<string>();
+  for (const m of scan.modules) {
+    if (m.origin !== "npm" || m.packageName === null) continue;
+    for (const marker of m.markers) {
+      if (marker.reason !== "code-from-string") continue;
+      const key = `${m.packageName}\0${m.file}\0${marker.loc.start}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const line = marker.line ?? 0;
+      const file =
+        m.packageDir !== null && m.file.startsWith(m.packageDir + "/")
+          ? m.file.slice(m.packageDir.length + 1)
+          : m.file;
+      out.push({
+        package: m.packageName,
+        diag: packageCodeGenerationDiag(m.packageName, file, line, marker.loc),
+      });
+    }
+  }
+  return out;
 }
 
 /** What to do about a package that neither compiles nor runs in a Node

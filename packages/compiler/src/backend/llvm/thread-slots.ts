@@ -2,7 +2,9 @@
  * frontend/lowering/thread-slots.ts).
  *
  * Each family name has one `{ ptr, i32, i32, ptr, ptr }` ScrSlots block,
- * an internal global that is thread-local where module globals are. A key
+ * an internal global that is thread-local where module globals are; a
+ * thread-local build materializes the block's address once per function
+ * (slotsBlockAddress), since reaching it costs a call on Darwin. A key
  * class's hierarchy carries an i32 slot word after its header words
  * (classSlotWordIndex). A read is inline: the slot word, then the page
  * and the entry,
@@ -19,9 +21,34 @@ import { isUnitType, typeKey, type IrType } from "../../ir/ir.js";
 import { classSlotWordIndex, classStructSym } from "./classes.js";
 import { llvmCommentText } from "./common.js";
 import type { ExprOf, LlValue, LlvmEmitterContext } from "./expr-context.js";
-import { releaseSym } from "./shapes.js";
+import { vAdapters } from "./shapes.js";
 
 const BLOCK = "{ ptr, i32, i32, ptr, ptr }";
+
+/** Whether module globals live in thread-local storage (emit-module.ts):
+ * a worker-mode or thread-instance build gives every thread its own copy. */
+export function threadLocalGlobals(mod: {
+  workers?: boolean;
+  lib?: { threadInstances?: boolean };
+}): boolean {
+  return mod.workers === true || mod.lib?.threadInstances === true;
+}
+
+/** The address of this thread's `block`. A thread-local global is reached
+ * through a call on Darwin, so the emitter materializes it once per function
+ * in the entry block and every read and write of the block uses that. */
+function slotsBlockAddress(host: LlvmEmitterContext, block: string): string {
+  if (!threadLocalGlobals(host.mod)) return block;
+  const B = host.B;
+  let address = B.threadLocalAddresses.get(block);
+  if (address === undefined) {
+    host.declare(`declare nonnull ptr @llvm.threadlocal.address.p0(ptr nonnull)`);
+    address = B.tmp();
+    B.entryAllocas.push(`${address} = call ptr @llvm.threadlocal.address.p0(ptr ${block})`);
+    B.threadLocalAddresses.set(block, address);
+  }
+  return address;
+}
 
 /** The slots.* intrinsics. */
 export function emitThreadSlotsIntrinsic(
@@ -32,7 +59,7 @@ export function emitThreadSlotsIntrinsic(
   const [nameArg, slotsArg, keyArg, valueArg] = e.args;
   if (nameArg?.kind !== "strLit" || slotsArg === undefined || keyArg === undefined)
     throw new InternalCompilerError(`llvm emitter bug: ${e.name} operands`);
-  const block = host.threadSlotsBlock(nameArg.value);
+  const block = slotsBlockAddress(host, host.threadSlotsBlock(nameArg.value));
   // The slots value is read for its effects (a module const's TDZ check).
   const slots = host.emitReadReceiver(slotsArg);
   const key = host.emitReadReceiver(keyArg);
@@ -69,8 +96,11 @@ export function emitThreadSlotsIntrinsic(
       // The value moves into the block.
       host.toHeap(value);
       host.declare(`declare void @scr_slots_set(ptr, ptr, ptr, ptr, ptr)`);
+      // The table stores one `void (*)(void *)` per block: hand it the
+      // erased `_v` adapter, never a typed `scr_arr_release`/`scr_map_release`
+      // (the sanitized lane's function-type check traps that indirect call).
       B.line(
-        `call void @scr_slots_set(ptr ${block}, ptr ${key.name}, ptr ${word}, ptr ${value.name}, ptr ${releaseSym(host.shapeHost, value.type)})`,
+        `call void @scr_slots_set(ptr ${block}, ptr ${key.name}, ptr ${word}, ptr ${value.name}, ptr ${vAdapters(host.shapeHost, value.type).release})`,
       );
       if (e.type.kind === "void") return { name: "", type: e.type };
       return host.own({ name: host.retainFrame(slots.name, e.type), type: e.type });

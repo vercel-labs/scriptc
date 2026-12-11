@@ -1,5 +1,8 @@
 /* instanceof and in, including private-name and runtime-key in. */
 import { withoutParentheses } from "../../outer-expressions.js";
+import { processStreamHasMethod, processStreamMemberOf } from "../builtins/process.js";
+import { classSymbolKeyOf } from "../symbol-fields.js";
+import { literalRegistrySlot } from "../symbol-methods.js";
 import { reprototypedGuard, reprototypedReceiver } from "../reprototyped-reads.js";
 import { mayReplacePrototype } from "../class-method-mutations.js";
 import { consoleHasKey, isConsoleExpression } from "../coercions/console-records.js";
@@ -54,6 +57,7 @@ import {
 import { nodeThrowExpr, numLit, strLit, varRef } from "../../../ir/build.js";
 import { lowerDisposableStackInstanceOf } from "../builtins/disposable-stack.js";
 import { lowerAbortSignalInstanceOf } from "../builtins/abort-signal.js";
+import { lowerUrlPatternInstanceOf } from "../builtins/urlpattern.js";
 import { lowerWebSocketInstanceOf } from "../builtins/websocket.js";
 import { lowerBlobInstanceof } from "../builtins/blob.js";
 import { lowerReadlineInstanceof } from "../builtins/readline.js";
@@ -97,6 +101,7 @@ import { foldedStringKeyOf } from "./object-literals.js";
 import { NARROW_FIRST, sideEffectFreeOptionValue, stdlibGlobalNameOf } from "../surfaces.js";
 import { isExecExceptionType, refuseExecExceptionCode } from "../builtins/errors.js";
 import { isX509Type } from "../builtins/x509.js";
+import { checkedArmExtraction } from "../coercions/unions.js";
 import { hasRuntimeStatics } from "../class-runtime-statics.js";
 import { nullProtoRecordShape, recordNullProtoTest } from "../null-prototype.js";
 import { recordMayKeepSource } from "../record-sources.js";
@@ -446,6 +451,143 @@ function hostGlobalInstanceOfAnswer(
   };
 }
 
+/** The right operand's receiver, lowered for its effects: in
+ * `x instanceof ns.X509Certificate` the expression that produces `ns` (a
+ * call, a getter, a dynamic import) runs, and can throw, after the left
+ * value, as Node evaluates the operands in source order. The member read
+ * itself has no effects. Null for an imported class binding, and for a
+ * receiver that only reads a binding or a namespace token. */
+function x509NamespaceReceiver(lowerer: Lowerer, right: ts.Expression): IrExpr | null {
+  if (!ts.isPropertyAccessExpression(right)) return null;
+  const receiver = lowerer.lowerExpr(right.expression);
+  // A namespace token names the module without running anything; every
+  // other pure read is unobservable too.
+  if (receiver.kind === "moduleNsRef" || isSafeToDiscard(receiver)) return null;
+  return receiver;
+}
+
+/** A statically-decided answer whose operands still evaluate in source
+ * order, each exactly once: the left value, then the right operand's
+ * receiver (absent when it has no effects). */
+function staticInstanceOfAnswerAfter(
+  value: IrExpr,
+  receiver: IrExpr | null,
+  answer: boolean,
+  loc: SrcLoc,
+): IrExpr {
+  const stmts: IrStmt[] = [];
+  if (!isSafeToDiscard(value)) stmts.push({ kind: "exprStmt", expr: value, loc });
+  if (receiver !== null) stmts.push({ kind: "exprStmt", expr: receiver, loc });
+  const result: IrExpr = { kind: "boolLit", value: answer, type: BOOL, loc };
+  if (stmts.length === 0) return result;
+  return { kind: "seqExpr", stmts, result, type: BOOL, loc };
+}
+
+/** `x instanceof crypto.X509Certificate`: a statically typed certificate
+ * is one, a dynamic value answers from its handle's tag, and any other
+ * value is not one. The right operand's receiver still evaluates after the
+ * left value, before the test answers. */
+function lowerX509InstanceOf(
+  lowerer: Lowerer,
+  expr: ts.BinaryExpression,
+  loc: SrcLoc,
+): IrExpr | null {
+  const right = expr.right;
+  // An optional access (`x!?.X509Certificate`) can produce `undefined` at
+  // run time, and Node then throws for a non-object right operand; only a
+  // plain member read can take the fast path.
+  const isX509 =
+    (ts.isPropertyAccessExpression(right) &&
+      right.questionDotToken === undefined &&
+      right.name.text === "X509Certificate" &&
+      lowerer.builtinNamespaceModuleOf(right.expression) === "crypto") ||
+    (ts.isIdentifier(right) &&
+      (() => {
+        const bi = lowerer.builtinImportOf(right);
+        return bi?.module === "crypto" && bi.member === "X509Certificate";
+      })());
+  if (!isX509) return null;
+  const value = lowerer.lowerExpr(expr.left);
+  const receiver = x509NamespaceReceiver(lowerer, right);
+  if (isX509Type(lowerer, value.type))
+    return staticInstanceOfAnswerAfter(value, receiver, true, loc);
+  if (value.type.kind === "dyn") {
+    if (receiver === null)
+      return { kind: "libCall", fn: "crypto.x509IsDyn", args: [value], type: BOOL, loc };
+    // The value reads once, before the receiver runs: the receiver may
+    // reassign what the value expression read.
+    const local = lowerer.declareHiddenLocal("%x509Value", value.type);
+    return {
+      kind: "seqExpr",
+      stmts: [
+        { kind: "varDecl", localId: local.id, init: value, loc },
+        { kind: "exprStmt", expr: receiver, loc },
+      ],
+      result: {
+        kind: "libCall",
+        fn: "crypto.x509IsDyn",
+        args: [varRef(local.id, value.type, loc)],
+        type: BOOL,
+        loc,
+      },
+      type: BOOL,
+      loc,
+    };
+  }
+  /* A union holding a certificate (a populated certificate lookup, say):
+   * the answer reads which arm the value carries, and a dynamic arm asks
+   * its handle. */
+  if (value.type.kind === "union") {
+    const union = lowerer.unions.get(value.type.unionId);
+    if (!union) return staticInstanceOfAnswerAfter(value, receiver, false, loc);
+    const local = lowerer.declareHiddenLocal("%x509Test", value.type);
+    const reference = varRef(local.id, value.type, loc);
+    const tagTest = (tag: number): IrExpr => ({
+      kind: "unionIsTag",
+      unionId: union.id,
+      value: reference,
+      tag,
+      negated: false,
+      type: BOOL,
+      loc,
+    });
+    let result: IrExpr | null = null;
+    union.arms.forEach((arm, tag) => {
+      let answer: IrExpr | null = null;
+      if (isX509Type(lowerer, arm)) {
+        answer = tagTest(tag);
+      } else if (arm.kind === "dyn") {
+        const extracted = checkedArmExtraction(lowerer, reference, tag, arm, () => null);
+        if (extracted)
+          answer = {
+            kind: "logical",
+            op: "&&",
+            left: tagTest(tag),
+            right: { kind: "libCall", fn: "crypto.x509IsDyn", args: [extracted], type: BOOL, loc },
+            type: BOOL,
+            loc,
+          };
+      }
+      if (!answer) return;
+      result =
+        result === null
+          ? answer
+          : { kind: "logical", op: "||", left: result, right: answer, type: BOOL, loc };
+    });
+    if (result === null) return staticInstanceOfAnswerAfter(value, receiver, false, loc);
+    const stmts: IrStmt[] = [{ kind: "varDecl", localId: local.id, init: value, loc }];
+    if (receiver !== null) stmts.push({ kind: "exprStmt", expr: receiver, loc });
+    return {
+      kind: "seqExpr",
+      stmts,
+      result,
+      type: BOOL,
+      loc,
+    };
+  }
+  return staticInstanceOfAnswerAfter(value, receiver, false, loc);
+}
+
 /** `x instanceof C` for a program-declared class C. When x's static
  * class and C are both in extends-hierarchies the test is dynamic — the
  * O(1) preorder-interval check against the vtable (`instanceOf` node).
@@ -462,6 +604,9 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
   // instances, and the handle's tag answers the test (abort-signal.ts).
   const abortSignalTest = lowerAbortSignalInstanceOf(lowerer, expr);
   if (abortSignalTest !== null) return abortSignalTest;
+  // `value instanceof URLPattern`: only the runtime pattern handles are.
+  const urlPatternTest = lowerUrlPatternInstanceOf(lowerer, expr);
+  if (urlPatternTest !== null) return urlPatternTest;
   // `value instanceof WebSocket`: only the runtime's socket handles are.
   const webSocketTest = lowerWebSocketInstanceOf(lowerer, expr);
   if (webSocketTest !== null) return webSocketTest;
@@ -497,6 +642,8 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
   }
   const arrayClassTest = lowerArrayClassInstanceOf(lowerer, expr, loc);
   if (arrayClassTest !== null) return arrayClassTest;
+  const x509Test = lowerX509InstanceOf(lowerer, expr, loc);
+  if (x509Test !== null) return x509Test;
   const webAssembly = lowerWebAssemblyInstanceof(lowerer, expr);
   if (webAssembly !== null) return webAssembly;
   refuseWebAssemblyUse(lowerer, expr.right);
@@ -1232,13 +1379,12 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
         loc,
       );
     }
-    // `this instanceof Glob` in a JavaScript constructor function: the
-    // function's prototype against the value's prototype chain.
-    if (
-      constructor?.type.kind === "func" &&
-      isJsSourceFile(ts.getSourceFileOfNode(expr)) &&
-      lowerer.dynConvertible(constructor.type)
-    ) {
+    // `value instanceof F` for a function value (a typed function
+    // declaration or expression included): Node's OrdinaryHasInstance over
+    // the function's CURRENT `prototype` — a writable slot a program may
+    // replace, so the answer comes from the value at run time, never from
+    // the static class graph.
+    if (constructor?.type.kind === "func" && lowerer.dynConvertible(constructor.type)) {
       const value = lowerer.coerceInto(expr.left, lowerer.lowerExpr(expr.left), DYN);
       return {
         kind: "libCall",
@@ -1443,11 +1589,11 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
     })
   )
     return classInstanceOf(lowerer, lowerer.coerceToExpected(left, DYN), target, loc);
-  if (left.type.kind === "dyn" && target.def.name === "%Error" && !lowerer.errorPrototypeValues) {
-    return { kind: "dynTest", test: "error", value: left, type: BOOL, loc };
-  }
   // An object whose prototype chain reaches Error.prototype (an ES5
-  // constructor function inheriting from it) is an instance as well.
+  // constructor function inheriting from it, or Object.create over an
+  // error's prototype) is an instance as well. The marker test alone
+  // misses those objects, and a program need not name Error.prototype for
+  // one to exist (the prototype can come from Object.getPrototypeOf).
   if (left.type.kind === "dyn" && target.def.name === "%Error") {
     const local = lowerer.declareHiddenLocal("%instanceofValue", DYN);
     const value = varRef(local.id, DYN, loc);
@@ -1523,6 +1669,12 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
           arm.kind === "set" ||
           arm.kind === "record" ||
           arm.kind === "array" ||
+          // A Date is the scalar date kind, not a class instance: a
+          // compiled Date carries its time value and holds no per-class
+          // layout, so it is never an instance of a program class (a
+          // declared class extending Date is an object-kind arm of its
+          // own, with the prototype test below).
+          arm.kind === "date" ||
           arm.kind === "f64" ||
           arm.kind === "string" ||
           arm.kind === "bool" ||
@@ -2746,6 +2898,42 @@ export function lowerInGlobalObject(
  * idiom over multiple shapes), index-signature keys, class instances,
  * and dyn/unknown stay fenced. Keys are literal strings — a computed key
  * over a shape would need the runtime key table. */
+/** The statement that runs what Node evaluates for a FOLDED `in` key: the
+ * receiver of a key written as a property access and an element key's
+ * argument may run code (a call that can throw, an authorization check), and
+ * the member read itself is alias plumbing. Null when every part is a plain
+ * name, a literal or `this`. */
+function foldKeyEvaluation(lowerer: Lowerer, key: ts.Expression, loc: SrcLoc): IrStmt | null {
+  let e = key;
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  const parts: ts.Expression[] = [];
+  if (ts.isPropertyAccessExpression(e) && !e.questionDotToken) parts.push(e.expression);
+  else if (ts.isElementAccessExpression(e)) parts.push(e.expression, e.argumentExpression);
+  else parts.push(e);
+  const effectful = parts.filter((part) => !provablyEffectFree(part));
+  if (effectful.length === 0) return null;
+  const stmts: IrStmt[] = effectful.map((part) => ({
+    kind: "exprStmt" as const,
+    expr: lowerer.lowerExpr(part),
+    loc,
+  }));
+  return stmts.length === 1 ? stmts[0]! : { kind: "block", body: stmts, loc };
+}
+
+/** `expr` cannot run code: a name, a literal, `this`, or a property read off
+ * one of those. */
+function provablyEffectFree(expr: ts.Expression): boolean {
+  let e = expr;
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  if (ts.isIdentifier(e) || ts.isStringLiteralLike(e) || ts.isNumericLiteral(e)) return true;
+  if (e.kind === ts.SyntaxKind.ThisKeyword || e.kind === ts.SyntaxKind.SuperKeyword) return true;
+  if (ts.isPropertyAccessExpression(e) && !e.questionDotToken)
+    return provablyEffectFree(e.expression);
+  if (ts.isElementAccessExpression(e) && ts.isStringLiteralLike(e.argumentExpression))
+    return provablyEffectFree(e.expression);
+  return false;
+}
+
 export function lowerInExpression(
   lowerer: Lowerer,
   expr: ts.BinaryExpression,
@@ -2765,6 +2953,15 @@ export function lowerInExpression(
   if (isConsoleExpression(lowerer, expr.right)) {
     const has = consoleHasKey(lowerer, expr.left, loc);
     if (has) return has;
+  }
+  // `'ref' in stream` for a process stream value (a `const` alias included,
+  // however its annotation widens it): the stream model always answers its
+  // unconditional methods, so the check is a static true.
+  {
+    const member = processStreamMemberOf(lowerer, expr.right);
+    const key = lowerer.foldedStringKeyOf(expr.left);
+    if (member !== null && key !== null && processStreamHasMethod(member, key))
+      return { kind: "boolLit", value: true, type: BOOL, loc };
   }
   // `#name in obj` — the ergonomic brand check (ES2022) — resolves
   // before any string-key machinery: the left operand is a private
@@ -2788,6 +2985,62 @@ export function lowerInExpression(
   // instance; a literal or a name is read where the guard needs it.
   const keyNode = withoutParentheses(expr.left);
   const keyType = lowerer.mapTypeOf(lowerer.typeOf(expr.left))?.kind;
+  // `Symbol.for(<name>) in instance` where the class declares that
+  // symbol-keyed member: its prototype carries the member, so the answer is
+  // true (the receiver still evaluates first).
+  if (keyType === "symbol") {
+    const receiverIr = lowerer.mapTypeOf(lowerer.typeOf(expr.right));
+    if (receiverIr?.kind === "object") {
+      const info = lowerer.classes.get(receiverIr.className);
+      const key = classSymbolKeyOf(lowerer, expr.left);
+      const slot = key?.fieldName ?? literalRegistrySlot(lowerer, expr.left);
+      const instanceField = info !== undefined && slot !== null && info.fields.has(slot);
+      const declared =
+        info !== undefined &&
+        slot !== null &&
+        (lowerer.findMethodOn(info, slot) !== null ||
+          instanceField ||
+          (key !== null && info.symbolFields?.has(key.identity) === true));
+      if (declared) {
+        // A method lives on the class prototype, which a replaced prototype
+        // takes away (`Object.setPrototypeOf(instance, null)`), and no
+        // runtime helper answers a symbol-keyed `in`: the answer is a
+        // run-time fact, so the check refuses instead of folding a wrong
+        // true. A call or property-access receiver can hold the replaced
+        // instance too, which the name guard cannot judge, so the class-level
+        // fact decides. An instance field is an own property and survives.
+        if (!instanceField && mayReplacePrototype(lowerer, info)) {
+          // A JavaScript source defers an ordinary fence to run time, which
+          // would throw where the check runs: this one is a compile fence.
+          for (let p: ts.Node | undefined = expr.parent; p !== undefined; p = p.parent) {
+            if (!ts.isStatement(p)) continue;
+            lowerer.refuseFenceDeferral(p);
+            break;
+          }
+          lowerer.unsupported(
+            "SC1090",
+            expr,
+            "a symbol-keyed 'in' check on an instance with a replaced class prototype (for a prototype member the answer is a run-time fact)",
+          );
+        }
+        // Node evaluates the key before the receiver. The symbol and the
+        // member answer the fold, but the key expression's own effects (the
+        // receiver of a key written as a property access, an element key's
+        // argument) still run, and a call that throws there throws first.
+        const keyEffect = foldKeyEvaluation(lowerer, expr.left, loc);
+        return {
+          kind: "seqExpr",
+          stmts: [
+            ...(keyEffect === null ? [] : [keyEffect]),
+            { kind: "exprStmt", expr: lowerer.lowerExpr(expr.right), loc },
+          ],
+          result: { kind: "boolLit", value: true, type: BOOL, loc },
+          type: BOOL,
+          loc,
+        };
+      }
+    }
+  }
   if (keyType === "string" && !ts.isStringLiteralLike(keyNode) && !ts.isIdentifier(keyNode)) {
     const receiver = reprototypedReceiver(lowerer, expr.right);
     if (receiver !== null) {

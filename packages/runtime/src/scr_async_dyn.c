@@ -1006,7 +1006,7 @@ static ScrDyn *scr_ar_invoke(void *h, ScrDyn *self, const char *method, ScrDyn *
     }
     return scr_ar_make_bound(self, args[0], argc >= 2 ? args[1] : scr_dyn_undefined());
   }
-  if (strcmp(method, "emitDestroy") == 0) return scr_dyn_retain(self);
+  if (strcmp(method, "emitDestroy") == 0) return scr_ar_emit_destroy(self);
   if (strcmp(method, "asyncId") == 0) return scr_dyn_new_num(r->async_id);
   if (strcmp(method, "triggerAsyncId") == 0) return scr_dyn_new_num(r->trigger_id);
   static const char message[] = "AsyncResource member is not a function: ";
@@ -1377,8 +1377,42 @@ static ScrStr *scr_rejection_reason_text(const ScrDyn *reason, const ScrDyn *vie
   case SCR_DYN_SYMBOL: return reason->v.symbol.render(reason->v.symbol.value);
   case SCR_DYN_ARR: return scr_str_new("[object Array]", 14);
   case SCR_DYN_PROMISE: return scr_str_new("#<Promise>", 10);
+  case SCR_DYN_BYTES: {
+    const ScrBytes *bytes = reason->v.bytes;
+    const char *tag = bytes->is_data_view ? "DataView"
+                      : bytes->is_buffer   ? "Uint8Array"
+                                           : scr_bytes_elem_name(bytes->elem);
+    ScrStr *parts[3] = {
+      scr_str_new("[object ", 8),
+      scr_str_new(tag, strlen(tag)),
+      scr_str_new("]", 1),
+    };
+    ScrStr *text = scr_str_concat_parts(parts, 3);
+    for (size_t i = 0; i < 3; i++) scr_str_release(parts[i]);
+    return text;
+  }
+  case SCR_DYN_HANDLE: {
+    const ScrDynHandleOps *ops = scr_dyn_handle_ops_of((const ScrDyn *)reason);
+    const char *cls = ops != NULL ? ops->cls : NULL;
+    if (cls == NULL) break;
+    bool tagged = strcmp(cls, "Date") == 0 || strcmp(cls, "RegExp") == 0;
+    ScrStr *parts[3] = {
+      scr_str_new(tagged ? "[object " : "#<", tagged ? 8 : 2),
+      scr_str_new(cls, strlen(cls)),
+      scr_str_new(tagged ? "]" : ">", 1),
+    };
+    ScrStr *text = scr_str_concat_parts(parts, 3);
+    for (size_t i = 0; i < 3; i++) scr_str_release(parts[i]);
+    return text;
+  }
   case SCR_DYN_OBJ: {
     if (scr_rejection_custom_to_string(reason) || scr_rejection_custom_to_string(view))
+      return scr_str_new("[object Object]", 15);
+    /* An object created with a NULL prototype has no constructor to name:
+     * Node prints the Object.prototype.toString form. An ordinary object's
+     * implicit prototype is also a NULL pointer here, which still names
+     * Object, so the explicit flag is the answer. */
+    if (reason->kind == SCR_DYN_OBJ && reason->null_proto)
       return scr_str_new("[object Object]", 15);
     const char *name = reason->kind == SCR_DYN_OBJ ? scr_dyn_class_name(reason) : NULL;
     const ScrStr *typed = reason->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_class_name(reason) : NULL;
@@ -2139,6 +2173,52 @@ static SCR_TL size_t scr_nwarn = 0, scr_warn_cap = 0;
 
 static void scr_emit_leak_warning(ScrDyn *type, double count, ScrDyn *emitter, ScrStr *message);
 
+/* Node installs one default 'warning' listener at startup (onWarning): it
+ * prints the report, listeners('warning') answers it, and removing it
+ * silences the default output for the rest of the process. Model it as an
+ * implicit first entry, so a program that never touches warnings pays for
+ * no listener object; NODE_NO_WARNINGS=1 leaves it out, as Node does.
+ * `scr_warn_default` is the one function value listeners() answers (+1
+ * held), so identity comparisons and off() behave like Node's. */
+static SCR_TL bool scr_warn_default_removed = false;
+static SCR_TL ScrDyn *scr_warn_default = NULL;
+
+static bool scr_warnings_silenced(void);
+static void scr_warning_report(const ScrDyn *w);
+static void scr_warn_teardown(void);
+
+/* The warning registry owns `scr_warn_default` as soon as introspection or a
+ * program listener asks for it, not only once a listener is registered:
+ * arm its release here so a program that only inspects the default listener
+ * still passes the exit-time RC audit. */
+static SCR_TL bool scr_warn_cleanup_armed = false;
+
+static void scr_warn_arm_cleanup(void) {
+  if (scr_warn_cleanup_armed) return;
+  scr_warn_cleanup_armed = true;
+  scr_atexit(scr_warn_teardown);
+}
+
+static ScrDyn *scr_warning_default_thunk(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
+  (void)clo;
+  if (argc > 0 && args[0] != NULL) scr_warning_report(args[0]);
+  return scr_dyn_retain(scr_dyn_undefined());
+}
+
+static bool scr_warning_default_present(void) {
+  return !scr_warn_default_removed && !scr_warnings_silenced();
+}
+
+static ScrDyn *scr_warning_default_listener(void) {
+  if (scr_warn_default == NULL) {
+    ScrClosure *clo = scr_closure_new((void *)scr_warning_default_thunk, 0);
+    scr_warn_default =
+        scr_dyn_new_func(clo, scr_warning_default_thunk, 1, "(warning)", "onWarning");
+    scr_warn_arm_cleanup();
+  }
+  return scr_dyn_retain(scr_warn_default);
+}
+
 #ifdef SCR_WARNING_REPLACE
 /* The program's process.emitWarning replacement, or NULL while the
  * property holds Node's own function (defined below). */
@@ -2150,6 +2230,8 @@ static void scr_warn_teardown(void) {
   free(scr_warn_listeners);
   scr_warn_listeners = NULL;
   scr_nwarn = scr_warn_cap = 0;
+  scr_dyn_release(scr_warn_default);
+  scr_warn_default = NULL;
 }
 
 void scr_process_on_warning(ScrDyn *fn) {
@@ -2169,12 +2251,23 @@ void scr_process_on_warning(ScrDyn *fn) {
       abort();
     }
   }
-  if (scr_nwarn == 0) scr_atexit(scr_warn_teardown);
+  scr_warn_arm_cleanup();
   scr_warn_listeners[scr_nwarn++] = scr_dyn_retain(fn);
 }
 
 void scr_process_off_warning(ScrDyn *fn) {
   if (scr_pe_listen(3, "warning", fn)) return;
+  if (scr_warning_default_present()) {
+    ScrDyn *def = scr_warning_default_listener();
+    bool same = scr_dyn_strict_eq(def, fn);
+    scr_dyn_release(def);
+    if (same) {
+      // Node's onWarning is gone for good: no later registration brings it
+      // back (a fresh process.on('warning') adds the program's listener only).
+      scr_warn_default_removed = true;
+      return;
+    }
+  }
   for (size_t i = 0; i < scr_nwarn; i++) {
     ScrDyn *l = scr_warn_listeners[i];
     bool same = l == fn || (l->kind == SCR_DYN_FUNC && fn->kind == SCR_DYN_FUNC &&
@@ -2289,36 +2382,14 @@ static bool scr_warning_is_deprecation(const ScrDyn *w) {
  * assignment at run time changes nothing here, as in Node. */
 static bool scr_warnings_silenced(void) { return scr_env_no_warnings(); }
 
-/* The default stderr report + dispatch over a built warning dyn node.
- * Borrowed. A listener throw propagates (the dc publish stance). */
-static void scr_warning_dispatch(ScrDyn *w) {
-#ifdef SCR_NODE_ISLANDS
-  /* Node's `process` holds the listeners, Node's own report first among
-   * them: it prints what the report below prints, under the same rule for
-   * deprecations (process.noDeprecation, which the emit carries over). */
-  if (scr_pe_node) {
-    /* The V8 error the warning crosses as holds its name, message and
-     * stack; the report also prints its code and its detail. */
-    ScrDyn *code = scr_warning_field(w, "code", 4);
-    ScrDyn *detail = scr_exc_pending() ? NULL : scr_warning_field(w, "detail", 6);
-    if (!scr_exc_pending())
-      (void)scr_ni_warning(w, code, detail,
-                           scr_warning_is_deprecation(w) && scr_process_deprecation_flag_on(0),
-                           scr_process_deprecation_flag_on(3) != 0,
-                           scr_process_deprecation_flag_on(2) != 0);
-    scr_dyn_release(code);
-    scr_dyn_release(detail);
-    return;
-  }
-#endif
-  /* "(node:pid) [CODE] Name: message" + "\n<detail>" — Node's
-   * onWarning report, written as ONE console.error line (so the global
-   * console's group indentation applies to each of its lines). Node
-   * registers that listener at startup, so it runs before the program's,
-   * and skips deprecations while process.noDeprecation is set. */
+/* The body of Node's startup 'warning' listener: "(node:pid) [CODE] Name:
+ * message" + "\n<detail>", written as ONE console.error line (so the global
+ * console's group indentation applies to each of its lines), with Node's
+ * one-time trace hint. Deprecations are skipped while process.noDeprecation
+ * is set. */
+static void scr_warning_report(const ScrDyn *w) {
   bool deprecation = scr_warning_is_deprecation(w);
-  if (deprecation && scr_process_deprecation_flag_on(0)) goto listeners;
-  if (scr_warnings_silenced()) goto listeners;
+  if (deprecation && scr_process_deprecation_flag_on(0)) return;
   ScrStr *name = scr_warning_name(w);
   /* process.traceProcessWarnings / process.traceDeprecation: the report
    * prints the warning's own stack instead of the one-line heading (Node's
@@ -2380,6 +2451,37 @@ static void scr_warning_dispatch(ScrDyn *w) {
   line.v.s = scr_jb_finish(&report);
   scr_console_error(1, &line);
   scr_str_release(line.v.s);
+}
+
+/* Dispatch over a built warning dyn node: Node's startup report first (its
+ * default listener), then the program's listeners. Borrowed. A listener
+ * throw propagates (the dc publish stance). */
+static void scr_warning_dispatch(ScrDyn *w) {
+#ifdef SCR_NODE_ISLANDS
+  /* Node's `process` holds the listeners, Node's own report first among
+   * them: it prints what the report below prints, under the same rule for
+   * deprecations (process.noDeprecation, which the emit carries over). */
+  if (scr_pe_node) {
+    /* The V8 error the warning crosses as holds its name, message and
+     * stack; the report also prints its code and its detail. */
+    ScrDyn *code = scr_warning_field(w, "code", 4);
+    ScrDyn *detail = scr_exc_pending() ? NULL : scr_warning_field(w, "detail", 6);
+    if (!scr_exc_pending())
+      (void)scr_ni_warning(w, code, detail,
+                           scr_warning_is_deprecation(w) && scr_process_deprecation_flag_on(0),
+                           scr_process_deprecation_flag_on(3) != 0,
+                           scr_process_deprecation_flag_on(2) != 0);
+    scr_dyn_release(code);
+    scr_dyn_release(detail);
+    return;
+  }
+#endif
+  /* Node's startup listener runs before the program's, and is skipped once
+   * removed; NODE_NO_WARNINGS leaves it out entirely. */
+  if (scr_warning_default_present()) {
+    scr_warning_report(w);
+    if (scr_exc_pending()) return;
+  }
 listeners:
   SCR_PE_ENTER();
   for (size_t i = 0; i < scr_nwarn; i++) {
@@ -2429,6 +2531,15 @@ static void scr_pe_move_all(void) {
   scr_pe_move(&scr_urj_listeners, &scr_nurj, &scr_urj_cap, "unhandledRejection", front);
   scr_pe_move(&scr_rjh_listeners, &scr_nrjh, &scr_rjh_cap, "rejectionHandled", front);
   scr_pe_move(&scr_mr_listeners, &scr_nmr, &scr_mr_cap, "multipleResolves", front);
+  /* Node brings its own startup 'warning' listener. A program that removed
+   * the runtime's default, or runs with warnings silenced, does not get it
+   * back when Node loads; remove Node's before the program's listeners move
+   * onto it. */
+  if (scr_warn_default_removed || scr_warnings_silenced()) {
+    ScrStr *warning = scr_str_new("warning", 7);
+    scr_ni_process_remove_all_listeners(warning);
+    scr_str_release(warning);
+  }
   ScrDyn **warn = scr_warn_listeners;
   size_t nwarn = scr_nwarn;
   scr_warn_listeners = NULL;
@@ -3609,13 +3720,26 @@ ScrDyn *scr_crypto_native(void) {
 /* ── node:async_hooks createHook (AsyncHook) ──────────────────────────
  * The hook registry the always-linked core dispatches through once this
  * unit installs its ops table (at startup, when the IR uses async_hooks).
- * A hook object is a 1-based f64 handle; its five callbacks are dyn
- * functions, validated with Node's ERR_ASYNC_CALLBACK. Enabled hooks run
- * in registration order, each call's ids crossing as numbers and a
- * resource as the dyn object the core allocated for it. */
-typedef struct {
+ * A hook value is a checked-dynamic handle over a refcounted hook object,
+ * so its lifetime is the program's last reference to the value; its five
+ * callbacks are dyn functions, validated with Node's ERR_ASYNC_CALLBACK.
+ * An ENABLED hook is registered — the registry holds one reference — so its
+ * callbacks fire and disable() can find it. disable() takes that reference
+ * back (the hook value the program still holds keeps the callbacks, so
+ * enable() can register it again) and enable() appends it to the enabled
+ * list, as Node's enabled list does. A disabled hook the program drops is
+ * freed with its callbacks and the closures they captured, so repeated
+ * create/enable/disable/drop cycles retain nothing. Enabled hooks run in
+ * registration order, each call's ids crossing as numbers and a resource as
+ * the dyn object the core allocated for it. */
+typedef struct ScrAhHook {
+  size_t rc;
   ScrDyn *init, *before, *after, *destroy, *promise_resolve; /* owned or NULL */
   bool enabled;
+  /* Every hook not yet freed, so the process releases the callbacks of the
+   * hooks a program still holds at exit (the AsyncResource live list's
+   * story). */
+  struct ScrAhHook *next;
 } ScrAhHook;
 
 typedef struct {
@@ -3633,27 +3757,140 @@ static const ScrAhCallbackSlot scr_ah_slots[5] = {
     {"promiseResolve", 14, "promiseResolve", 14},
 };
 
-static SCR_TL ScrAhHook *scr_ah_hooks = NULL;
-static SCR_TL size_t scr_ah_count = 0, scr_ah_cap = 0;
+/* The enabled hooks in enable order, one registry reference each. A hook
+ * leaves this list when it is disabled, and re-enters at the end when it is
+ * enabled again. */
+static SCR_TL ScrAhHook **scr_ah_active = NULL;
+static SCR_TL size_t scr_ah_active_len = 0, scr_ah_active_cap = 0;
 
-static void scr_ah_release_hook(ScrAhHook *h) {
-  scr_dyn_release(h->init);
-  scr_dyn_release(h->before);
-  scr_dyn_release(h->after);
-  scr_dyn_release(h->destroy);
-  scr_dyn_release(h->promise_resolve);
+/* Live hooks: a hook the program drops must take its callbacks (and what
+ * they captured) with it. */
+static SCR_TL ScrAhHook *scr_ah_live = NULL;
+static SCR_TL size_t scr_ah_live_count = 0;
+
+size_t scr_ah_live_hooks(void) { return scr_ah_live_count; }
+
+static void *scr_ah_retain(void *h);
+static void scr_ah_release(void *h);
+static void scr_ah_unregister(ScrAhHook *h);
+static void scr_ah_teardown(void);
+
+static void scr_ah_unlink(ScrAhHook *h) {
+  for (ScrAhHook **link = &scr_ah_live; *link != NULL; link = &(*link)->next) {
+    if (*link != h) continue;
+    *link = h->next;
+    scr_ah_live_count--;
+    return;
+  }
 }
 
+/* Detach the callbacks before releasing them: releasing one can run a
+ * collector pass that frees the hook (a callback that captured its own hook
+ * is a cycle the collector walks), and this hook must not name freed
+ * children when that happens. */
+static void scr_ah_release_payload(ScrAhHook *h) {
+  ScrDyn *fields[5] = {h->init, h->before, h->after, h->destroy, h->promise_resolve};
+  h->init = h->before = h->after = h->destroy = h->promise_resolve = NULL;
+  for (size_t i = 0; i < 5; i++) scr_dyn_release(fields[i]);
+}
+
+/* A hook is a collector object whose children are its callbacks, so a
+ * callback that captured its own hook value is one loop the collector can
+ * walk and reclaim. A collected hook releases nothing itself: the collector
+ * accounted for the children — beyond its live-list entry. */
+static void scr_ah_trace(void *o, ScrTraceVisit visit, void *ctx) {
+  ScrAhHook *h = o;
+  visit(h->init, ctx);
+  visit(h->before, ctx);
+  visit(h->after, ctx);
+  visit(h->destroy, ctx);
+  visit(h->promise_resolve, ctx);
+}
+
+static void scr_ah_gcfree(void *o) {
+  ScrAhHook *h = o;
+  scr_ah_unlink(h);
+  scr_cyc_free(h);
+}
+
+static void *scr_ah_retain(void *v) {
+  ScrAhHook *h = v;
+  if (h != NULL) h->rc++;
+  return v;
+}
+
+static void scr_ah_release(void *v) {
+  ScrAhHook *h = v;
+  if (h == NULL) return;
+  if (--h->rc != 0) {
+    scr_cyc_released(h); /* possible cycle root; may collect — h is done */
+    return;
+  }
+  scr_cyc_dead(h);
+  scr_ah_unlink(h);
+  scr_ah_release_payload(h);
+  scr_cyc_free(h);
+}
+
+static void scr_ah_unregister(ScrAhHook *h) {
+  for (size_t i = 0; i < scr_ah_active_len; i++) {
+    if (scr_ah_active[i] != h) continue;
+    memmove(&scr_ah_active[i], &scr_ah_active[i + 1],
+            (scr_ah_active_len - i - 1) * sizeof *scr_ah_active);
+    scr_ah_active_len--;
+    scr_ah_release(h); /* the registry's reference */
+    return;
+  }
+}
+
+static void scr_ah_register(ScrAhHook *h) {
+  if (scr_ah_active_len == scr_ah_active_cap) {
+    size_t cap = scr_ah_active_cap ? scr_ah_active_cap * 2 : 4;
+    ScrAhHook **grown = realloc(scr_ah_active, cap * sizeof *grown);
+    if (grown == NULL) scr_ad_oom();
+    scr_ah_active = grown;
+    scr_ah_active_cap = cap;
+  }
+  scr_ah_active[scr_ah_active_len++] = scr_ah_retain(h);
+}
+
+static SCR_TL bool scr_ah_teardown_registered = false;
+
+static void scr_ah_ensure_teardown(void) {
+  if (scr_ah_teardown_registered) return;
+  scr_ah_teardown_registered = true;
+  scr_atexit(scr_ah_teardown);
+}
+
+/* Release the registry references and every live hook's callbacks. A hook
+ * the program still holds keeps its (now empty) object for the value's own
+ * release; its callbacks are gone either way, so the exit audit sees none. */
 static void scr_ah_teardown(void) {
-  for (size_t i = 0; i < scr_ah_count; i++) scr_ah_release_hook(&scr_ah_hooks[i]);
-  free(scr_ah_hooks);
-  scr_ah_hooks = NULL;
-  scr_ah_count = scr_ah_cap = 0;
+  /* Releasing a callback can release the hook it captured, so hold every
+   * live hook for the walk: each release below is the only thing that can
+   * free its node. No collector pass may walk a half-released snapshot. */
+  scr_cyc_suspend();
+  for (ScrAhHook *h = scr_ah_live; h != NULL; h = h->next) scr_ah_retain(h);
+  for (size_t i = 0; i < scr_ah_active_len; i++) scr_ah_release(scr_ah_active[i]);
+  free(scr_ah_active);
+  scr_ah_active = NULL;
+  scr_ah_active_len = scr_ah_active_cap = 0;
+  for (ScrAhHook *h = scr_ah_live; h != NULL;) {
+    ScrAhHook *next = h->next;
+    h->enabled = false;
+    scr_ah_release_payload(h);
+    scr_ah_release(h);
+    h = next;
+  }
+  scr_cyc_resume();
 }
 
-static ScrAhHook *scr_ah_of(double handle) {
-  size_t i = (size_t)handle;
-  return handle >= 1 && i <= scr_ah_count ? &scr_ah_hooks[i - 1] : NULL;
+/* The hook behind a handle value. A value asserted past the type can carry
+ * anything, so a value that is not a live hook handle answers NULL. */
+static ScrAhHook *scr_ah_payload(const ScrDyn *value) {
+  if (value == NULL || value->kind != SCR_DYN_HANDLE || value->v.handle.tag != SCR_DYNH_ASYNC_HOOK)
+    return NULL;
+  return (ScrAhHook *)value->v.handle.ptr;
 }
 
 static void scr_ah_call(ScrDyn *fn, ScrDyn *const *args, size_t argc) {
@@ -3664,11 +3901,62 @@ static void scr_ah_call(ScrDyn *fn, ScrDyn *const *args, size_t argc) {
 
 static ScrDyn *scr_ah_num(double v) { return scr_dyn_new_num(v); }
 
+/* The enabled hooks at dispatch start, held for the pass. Node's dispatch
+ * runs every hook the enabled list held when the pass began: a callback can
+ * disable a hook before its turn and it still runs this pass, and a hook a
+ * callback enables belongs to the next pass. Holding every entry keeps the
+ * pass safe when a callback disables a hook and drops the program's last
+ * reference to it. */
+static ScrAhHook **scr_ah_snapshot(size_t *count) {
+  size_t n = scr_ah_active_len;
+  *count = n;
+  if (n == 0) return NULL;
+  ScrAhHook **snapshot = malloc(n * sizeof *snapshot);
+  if (snapshot == NULL) scr_ad_oom();
+  for (size_t i = 0; i < n; i++) snapshot[i] = scr_ah_retain(scr_ah_active[i]);
+  return snapshot;
+}
+
+static void scr_ah_snapshot_release(ScrAhHook **snapshot, size_t count) {
+  for (size_t i = 0; i < count; i++) scr_ah_release(snapshot[i]);
+  free(snapshot);
+}
+
+/* The list the outermost in-progress dispatch committed, retained for its
+ * whole extent. A hook callback can synchronously create or run another
+ * AsyncResource, which dispatches again before the first pass returns; Node
+ * runs that nested dispatch over the SAME committed list until the outermost
+ * dispatch completes. So a hook the outer callback disabled still runs in the
+ * nested pass, and a hook the outer callback enabled waits for the next
+ * top-level pass. */
+static SCR_TL ScrAhHook **scr_ah_dispatch_hooks = NULL;
+static SCR_TL size_t scr_ah_dispatch_count = 0;
+static SCR_TL unsigned scr_ah_dispatch_depth = 0;
+
+/* The committed list for a dispatch: the outermost call takes the snapshot,
+ * and each nested call reuses it. The depth counts the dispatches in flight
+ * so the snapshot is released once, when the outermost returns. */
+static ScrAhHook **scr_ah_dispatch_enter(size_t *count) {
+  if (scr_ah_dispatch_depth++ == 0)
+    scr_ah_dispatch_hooks = scr_ah_snapshot(&scr_ah_dispatch_count);
+  *count = scr_ah_dispatch_count;
+  return scr_ah_dispatch_hooks;
+}
+
+static void scr_ah_dispatch_leave(void) {
+  if (--scr_ah_dispatch_depth != 0) return;
+  scr_ah_snapshot_release(scr_ah_dispatch_hooks, scr_ah_dispatch_count);
+  scr_ah_dispatch_hooks = NULL;
+  scr_ah_dispatch_count = 0;
+}
+
 static void scr_ah_dispatch_init(double id, const char *type, size_t type_len, double trigger,
                                  ScrDyn *resource) {
-  for (size_t i = 0; i < scr_ah_count; i++) {
-    ScrAhHook *h = &scr_ah_hooks[i];
-    if (!h->enabled || h->init == NULL) continue;
+  size_t count;
+  ScrAhHook **snapshot = scr_ah_dispatch_enter(&count);
+  for (size_t i = 0; i < count; i++) {
+    ScrAhHook *h = snapshot[i];
+    if (h->init == NULL) continue;
     ScrStr *name = scr_str_new(type, type_len);
     ScrDyn *args[4] = {scr_ah_num(id), scr_dyn_new_str(name), scr_ah_num(trigger),
                        scr_dyn_retain(resource)};
@@ -3676,12 +3964,14 @@ static void scr_ah_dispatch_init(double id, const char *type, size_t type_len, d
     scr_ah_call(h->init, args, 4);
     for (size_t a = 0; a < 4; a++) scr_dyn_release(args[a]);
   }
+  scr_ah_dispatch_leave();
 }
 
 static void scr_ah_dispatch_id(double id, int which) {
-  for (size_t i = 0; i < scr_ah_count; i++) {
-    ScrAhHook *h = &scr_ah_hooks[i];
-    if (!h->enabled) continue;
+  size_t count;
+  ScrAhHook **snapshot = scr_ah_dispatch_enter(&count);
+  for (size_t i = 0; i < count; i++) {
+    ScrAhHook *h = snapshot[i];
     ScrDyn *fn = which == 0   ? h->before
                  : which == 1 ? h->after
                  : which == 2 ? h->destroy
@@ -3691,16 +3981,21 @@ static void scr_ah_dispatch_id(double id, int which) {
     scr_ah_call(fn, args, 1);
     scr_dyn_release(args[0]);
   }
+  scr_ah_dispatch_leave();
 }
 
 /* Whether any enabled hook registers the callback: 0 init, 1 before,
  * 2 after, 3 destroy, 4 promiseResolve. AsyncResource asks before an empty
  * type's ERR_ASYNC_TYPE (which only exists while an init hook would see it)
- * and before it queues a destroy. */
+ * and before it queues a destroy. While a dispatch is active the committed
+ * list answers, as Node keeps it until the outermost dispatch completes;
+ * otherwise no callback runs here, so the enabled list cannot change under
+ * the walk. */
 static bool scr_ah_has_enabled_callback(int which) {
-  for (size_t i = 0; i < scr_ah_count; i++) {
-    const ScrAhHook *h = &scr_ah_hooks[i];
-    if (!h->enabled) continue;
+  ScrAhHook **hooks = scr_ah_dispatch_depth > 0 ? scr_ah_dispatch_hooks : scr_ah_active;
+  size_t count = scr_ah_dispatch_depth > 0 ? scr_ah_dispatch_count : scr_ah_active_len;
+  for (size_t i = 0; i < count; i++) {
+    const ScrAhHook *h = hooks[i];
     const ScrDyn *fn = which == 0   ? h->init
                        : which == 1 ? h->before
                        : which == 2 ? h->after
@@ -3741,12 +4036,76 @@ void scr_async_hooks_install(void) {
   if (scr_async_hook_ops == NULL) scr_async_hook_ops = &scr_ah_ops;
 }
 
+/* The two methods an AsyncHook answers. A checked-dynamic call
+ * (`hook.enable()` on a value the program holds as checked-dynamic) rides
+ * the handle's invoke; each answers the receiver, as Node's methods answer
+ * `this`. */
+static ScrDyn *scr_ah_invoke(void *h, ScrDyn *self, const char *method, ScrDyn *const *args,
+                             size_t argc, const char *what) {
+  (void)args;
+  (void)argc;
+  (void)what;
+  if (h != NULL) {
+    ScrAhHook *hook = h;
+    if (strcmp(method, "enable") == 0) {
+      if (!hook->enabled) {
+        hook->enabled = true;
+        scr_ah_register(hook);
+      }
+      return scr_dyn_retain(self);
+    }
+    if (strcmp(method, "disable") == 0) {
+      if (hook->enabled) {
+        hook->enabled = false;
+        scr_ah_unregister(hook);
+      }
+      return scr_dyn_retain(self);
+    }
+  }
+  static const char message[] = "AsyncHook member is not a function: ";
+  ScrJsonBuf b;
+  scr_jb_init(&b);
+  scr_jb_puts(&b, message);
+  scr_jb_puts(&b, method);
+  scr_throw_error(SCR_ERR_TYPE, scr_jb_finish(&b));
+  return NULL;
+}
+
+static ScrDyn *scr_ah_empty_view(void *h) {
+  (void)h;
+  return scr_dyn_new_obj();
+}
+
+static const ScrDynHandleMethod scr_ah_methods[] = {
+    {"enable", 0, false}, {"disable", 0, false}, {NULL, 0, false}};
+
+static ScrDyn *scr_ah_box(ScrAhHook *h) {
+  static SCR_TL bool installed;
+  if (!installed) {
+    installed = true;
+    static const ScrDynHandleOps ops = {
+        .cls = "AsyncHook",
+        .retain = scr_ah_retain,
+        .release = scr_ah_release,
+        .invoke = scr_ah_invoke,
+        .inspect_view = scr_ah_empty_view,
+        .json_empty_object = true,
+        .inspect_view_empty = true,
+        .methods = scr_ah_methods,
+    };
+    scr_dyn_handle_install(SCR_DYNH_ASYNC_HOOK, &ops);
+  }
+  ScrDyn *box = scr_dyn_new_handle(h, SCR_DYNH_ASYNC_HOOK);
+  scr_ah_release(h); /* the box holds the reference */
+  return box;
+}
+
 /* createHook(callbacks): the five members are read the way Node's
  * destructuring reads them — undefined and null raise its property-read
  * TypeError, any other value reads whatever it has and a missing member is
  * no callback — and a present member that is not a function raises
- * ERR_ASYNC_CALLBACK. callbacks borrowed; the handle is 1-based. */
-double scr_ah_create(ScrDyn *options) {
+ * ERR_ASYNC_CALLBACK. callbacks borrowed; the hook answers +1. */
+ScrDyn *scr_ah_create(ScrDyn *options) {
   if (options == NULL || options->kind == SCR_DYN_UNDEF || options->kind == SCR_DYN_NULL) {
     static const char undef_message[] =
         "Cannot destructure property 'init' of 'undefined' as it is undefined.";
@@ -3756,14 +4115,14 @@ double scr_ah_create(ScrDyn *options) {
       scr_throw_error_msg(SCR_ERR_TYPE, null_message, sizeof null_message - 1);
     else
       scr_throw_error_msg(SCR_ERR_TYPE, undef_message, sizeof undef_message - 1);
-    return NAN;
+    return NULL;
   }
   /* scr_dyn_obj_get borrows its answers; scr_ah_parts retains the ones it
    * keeps. */
   ScrDyn *values[5] = {NULL, NULL, NULL, NULL, NULL};
   for (size_t i = 0; i < 5; i++) {
     ScrDyn *value = scr_dyn_obj_get(options, scr_ah_slots[i].key, scr_ah_slots[i].len);
-    if (value == NULL && scr_exc_pending()) return NAN; /* a getter threw */
+    if (value == NULL && scr_exc_pending()) return NULL; /* a getter threw */
     values[i] = value; /* absent member reads as no callback */
   }
   return scr_ah_parts(values[0], values[1], values[2], values[3], values[4]);
@@ -3772,14 +4131,12 @@ double scr_ah_create(ScrDyn *options) {
 /* The five callbacks as Node's createHook takes them: bounded (borrowed)
  * values, each either absent (undefined) or a function; an explicit null or
  * any other non-function raises Node's ERR_ASYNC_CALLBACK in slot order.
- * Answers the 1-based handle. */
-double scr_ah_parts(ScrDyn *init, ScrDyn *before, ScrDyn *after, ScrDyn *destroy,
-                    ScrDyn *promise_resolve) {
-  ScrDyn **given[5] = {&init, &before, &after, &destroy, &promise_resolve};
-  ScrAhHook hook = {NULL, NULL, NULL, NULL, NULL, false};
-  ScrDyn **dest[5] = {&hook.init, &hook.before, &hook.after, &hook.destroy, &hook.promise_resolve};
+ * Answers the hook as a checked-dynamic handle (+1). */
+ScrDyn *scr_ah_parts(ScrDyn *init, ScrDyn *before, ScrDyn *after, ScrDyn *destroy,
+                     ScrDyn *promise_resolve) {
+  ScrDyn *values[5] = {init, before, after, destroy, promise_resolve};
   for (size_t i = 0; i < 5; i++) {
-    ScrDyn *value = *given[i];
+    ScrDyn *value = values[i];
     if (value == NULL || value->kind == SCR_DYN_UNDEF) continue;
     if (value->kind != SCR_DYN_FUNC) {
       static const char prefix[] = "hook.";
@@ -3792,33 +4149,49 @@ double scr_ah_parts(ScrDyn *init, ScrDyn *before, ScrDyn *after, ScrDyn *destroy
       ScrStr *message = scr_jb_finish(&b);
       scr_throw_error_msg_code(SCR_ERR_TYPE, message->data, message->len, "ERR_ASYNC_CALLBACK");
       scr_str_release(message);
-      scr_ah_release_hook(&hook);
-      return NAN;
+      return NULL;
     }
-    *dest[i] = scr_dyn_retain(value);
   }
-  if (scr_ah_count == scr_ah_cap) {
-    size_t cap = scr_ah_cap ? scr_ah_cap * 2 : 4;
-    ScrAhHook *grown = realloc(scr_ah_hooks, cap * sizeof *grown);
-    if (!grown) scr_ad_oom();
-    scr_ah_hooks = grown;
-    scr_ah_cap = cap;
-    if (scr_ah_count == 0) scr_atexit(scr_ah_teardown);
-  }
-  scr_ah_hooks[scr_ah_count++] = hook;
-  return (double)scr_ah_count;
+  scr_ah_ensure_teardown();
+  static ScrCycType cyc_type = {&scr_ah_trace, &scr_ah_gcfree, SCR_CYC_KIND_NONE};
+  ScrAhHook *hook = scr_cyc_alloc(sizeof *hook, &cyc_type);
+  if (!hook) scr_ad_oom();
+  hook->rc = 1;
+  hook->init = NULL;
+  hook->before = NULL;
+  hook->after = NULL;
+  hook->destroy = NULL;
+  hook->promise_resolve = NULL;
+  hook->enabled = false;
+  hook->next = scr_ah_live;
+  scr_ah_live = hook;
+  scr_ah_live_count++;
+  ScrDyn **dest[5] = {&hook->init, &hook->before, &hook->after, &hook->destroy,
+                      &hook->promise_resolve};
+  for (size_t i = 0; i < 5; i++)
+    if (values[i] != NULL && values[i]->kind != SCR_DYN_UNDEF)
+      *dest[i] = scr_dyn_retain(values[i]);
+  return scr_ah_box(hook);
 }
 
-double scr_ah_enable(double handle) {
-  ScrAhHook *hook = scr_ah_of(handle);
-  if (hook != NULL) hook->enabled = true;
-  return handle;
+ScrDyn *scr_ah_enable(ScrDyn *handle) {
+  if (handle == NULL) return NULL; /* a pending exception: nothing to enable */
+  ScrAhHook *hook = scr_ah_payload(handle);
+  if (hook != NULL && !hook->enabled) {
+    hook->enabled = true;
+    scr_ah_register(hook);
+  }
+  return scr_dyn_retain(handle); /* Node's methods answer `this` */
 }
 
-double scr_ah_disable(double handle) {
-  ScrAhHook *hook = scr_ah_of(handle);
-  if (hook != NULL) hook->enabled = false;
-  return handle;
+ScrDyn *scr_ah_disable(ScrDyn *handle) {
+  if (handle == NULL) return NULL;
+  ScrAhHook *hook = scr_ah_payload(handle);
+  if (hook != NULL && hook->enabled) {
+    hook->enabled = false;
+    scr_ah_unregister(hook); /* the registry's reference goes, the value's stays */
+  }
+  return scr_dyn_retain(handle);
 }
 
 /* ── node:async_hooks asyncWrapProviders ──────────────────────────────
@@ -4176,4 +4549,307 @@ ScrDyn *scr_te_get_enabled_categories(void) {
   ScrDyn *result = scr_dyn_new_str(text);
   scr_str_release(text);
   return result;
+}
+
+/* ── process listener introspection: the rejection, exception and warning
+ * families ─────────────────────────────────────────────────────────────
+ * The public process.listeners/listenerCount/removeAllListeners entry
+ * points at the end of this file compose these families with scr_events.c's
+ * signal and exit registries; every introspection program links both units.
+ * Only the program's own registrations are reported: Node's built-in
+ * warning reporter is not one of this unit's listeners, and scriptc models
+ * it as the emission default instead. */
+
+static bool scr_pd_name(const ScrStr *name, const char *literal) {
+  size_t len = strlen(literal);
+  return name->len == len && memcmp(name->data, literal, len) == 0;
+}
+
+/* The uncaughtException (0) and uncaughtExceptionMonitor (1) registries. */
+static bool scr_pd_uncaught(const ScrStr *name, size_t *registry) {
+  if (scr_pd_name(name, "uncaughtException")) {
+    *registry = 0;
+    return true;
+  }
+  if (scr_pd_name(name, "uncaughtExceptionMonitor")) {
+    *registry = 1;
+    return true;
+  }
+  return false;
+}
+
+bool scr_process_dyn_family(ScrStr *name) {
+  size_t registry;
+  return scr_pd_uncaught(name, &registry) || scr_pd_name(name, "unhandledRejection") ||
+         scr_pd_name(name, "rejectionHandled") || scr_pd_name(name, "multipleResolves") ||
+         scr_pd_name(name, "warning");
+}
+
+static void scr_pd_clear_rejections(ScrRejListener **list, size_t *n) {
+  for (size_t i = 0; i < *n; i++) scr_rej_release(&(*list)[i]);
+  *n = 0;
+}
+
+static ScrDyn *scr_pd_rejection_array(const ScrRejListener *list, size_t n) {
+  ScrDyn *out = scr_dyn_new_arr();
+  for (size_t i = 0; i < n; i++) scr_dyn_arr_push(out, scr_dyn_retain(list[i].fn));
+  return out;
+}
+
+static double scr_pd_rejection_count(ScrStr *name) {
+  if (scr_pd_name(name, "unhandledRejection")) return (double)scr_nurj;
+  if (scr_pd_name(name, "rejectionHandled")) return (double)scr_nrjh;
+  if (scr_pd_name(name, "multipleResolves")) return (double)scr_nmr;
+  return 0;
+}
+
+ScrDyn *scr_process_dyn_listeners(ScrStr *name) {
+  size_t registry;
+  if (scr_pd_uncaught(name, &registry))
+    return scr_pd_rejection_array(scr_uncaught_ls[registry], scr_uncaught_n[registry]);
+  if (scr_pd_name(name, "unhandledRejection"))
+    return scr_pd_rejection_array(scr_urj_listeners, scr_nurj);
+  if (scr_pd_name(name, "rejectionHandled"))
+    return scr_pd_rejection_array(scr_rjh_listeners, scr_nrjh);
+  if (scr_pd_name(name, "multipleResolves"))
+    return scr_pd_rejection_array(scr_mr_listeners, scr_nmr);
+  ScrDyn *out = scr_dyn_new_arr();
+  if (scr_pd_name(name, "warning")) {
+    // Node's startup listener is first, before the program's.
+    if (scr_warning_default_present()) scr_dyn_arr_push(out, scr_warning_default_listener());
+    for (size_t i = 0; i < scr_nwarn; i++)
+      scr_dyn_arr_push(out, scr_dyn_retain(scr_warn_listeners[i]));
+  }
+  return out;
+}
+
+double scr_process_dyn_listener_count(ScrStr *name) {
+  size_t registry;
+  if (scr_pd_uncaught(name, &registry)) return (double)scr_uncaught_n[registry];
+  if (scr_pd_name(name, "warning"))
+    return (double)scr_nwarn + (scr_warning_default_present() ? 1 : 0);
+  return scr_pd_rejection_count(name);
+}
+
+void scr_process_dyn_remove_all(ScrStr *name) {
+  size_t registry;
+  if (scr_pd_uncaught(name, &registry)) {
+    scr_pd_clear_rejections(&scr_uncaught_ls[registry], &scr_uncaught_n[registry]);
+    scr_uncaught_sync_hook();
+    return;
+  }
+  if (scr_pd_name(name, "unhandledRejection")) {
+    scr_pd_clear_rejections(&scr_urj_listeners, &scr_nurj);
+    scr_urj_sync_hook();
+    return;
+  }
+  if (scr_pd_name(name, "rejectionHandled")) {
+    scr_pd_clear_rejections(&scr_rjh_listeners, &scr_nrjh);
+    scr_rjh_sync_hook();
+    return;
+  }
+  if (scr_pd_name(name, "multipleResolves")) {
+    scr_pd_clear_rejections(&scr_mr_listeners, &scr_nmr);
+    scr_multiple_resolves_fn = NULL;
+    return;
+  }
+  if (scr_pd_name(name, "warning")) {
+    for (size_t i = 0; i < scr_nwarn; i++) scr_dyn_release(scr_warn_listeners[i]);
+    scr_nwarn = 0;
+    // Removing every listener removes Node's startup one for good.
+    scr_warn_default_removed = true;
+  }
+}
+
+void scr_process_dyn_remove_everything(void) {
+  for (size_t k = 0; k < 2; k++) {
+    scr_pd_clear_rejections(&scr_uncaught_ls[k], &scr_uncaught_n[k]);
+    scr_uncaught_sync_hook();
+  }
+  scr_pd_clear_rejections(&scr_urj_listeners, &scr_nurj);
+  scr_urj_sync_hook();
+  scr_pd_clear_rejections(&scr_rjh_listeners, &scr_nrjh);
+  scr_rjh_sync_hook();
+  scr_pd_clear_rejections(&scr_mr_listeners, &scr_nmr);
+  scr_multiple_resolves_fn = NULL;
+  for (size_t i = 0; i < scr_nwarn; i++) scr_dyn_release(scr_warn_listeners[i]);
+  scr_nwarn = 0;
+  scr_warn_default_removed = true;
+}
+
+/* ── process listeners/listenerCount/removeAllListeners ────────────────
+ * The public entry points the emitter calls. The signal, 'exit' and
+ * 'beforeExit' registries are scr_events.c's (strong: a program that uses
+ * an introspection member links that unit); the rejection, exception and
+ * warning families are the accessors above.
+ *
+ * A program with a Node island has one registry once Node loads:
+ * scr_process_events_to_node moves the families Node raises itself onto
+ * Node's `process`, and Node owns every later registration. The signal,
+ * 'exit' and 'beforeExit' registries stay native (they own the signal
+ * dispositions and the exit sequence; island listeners sit in them as ids),
+ * so those names keep the runtime path and the id slots are filled from
+ * Node's own listener list. The channel's 'message' and 'disconnect'
+ * listeners are not moved either: the compiled program's registrations stay
+ * in the runtime's channel registry, while island code registers on Node's
+ * `process`, so introspection combines the two and a removal clears both.
+ * Every other name — and every name at all for the no-argument removal — is
+ * answered by Node after the hand-off. */
+static bool scr_process_ipc_event(const ScrStr *name) {
+  size_t len = strlen("message");
+  if (name->len == len && memcmp(name->data, "message", len) == 0) return true;
+  len = strlen("disconnect");
+  return name->len == len && memcmp(name->data, "disconnect", len) == 0;
+}
+
+#ifdef SCR_NODE_ISLANDS
+static bool scr_process_native_event(const ScrStr *name) {
+  if (name->len >= 3 && memcmp(name->data, "SIG", 3) == 0) return true;
+  if (name->len == 4 && memcmp(name->data, "exit", 4) == 0) return true;
+  return name->len == 10 && memcmp(name->data, "beforeExit", 10) == 0;
+}
+
+/* The length of Node's listener array. The bridge returns it as an island
+ * array handle, not a native dyn array; a helper that copied the elements
+ * natively (if one is ever added) answers SCR_DYN_ARR and is accepted too. */
+static size_t scr_process_island_length(ScrDyn *island) {
+  if (island->kind == SCR_DYN_ARR) return island->v.arr.len;
+  ScrDyn *length = scr_ni_get_str(island, "length", 6);
+  size_t count = 0;
+  if (length != NULL && length->kind == SCR_DYN_NUM && length->v.num > 0)
+    count = (size_t)length->v.num;
+  scr_dyn_release(length);
+  return count;
+}
+
+/* Element `at` of Node's listener array as a native value (+1), or NULL
+ * (with any exception pending). */
+static ScrDyn *scr_process_island_at(ScrDyn *island, size_t at) {
+  if (island->kind == SCR_DYN_ARR)
+    return at < island->v.arr.len ? scr_dyn_retain(island->v.arr.items[at]) : NULL;
+  ScrDyn *index = scr_dyn_new_num((double)at);
+  ScrDyn *value = scr_ni_get(island, index);
+  scr_dyn_release(index);
+  return value;
+}
+
+/* Signals and 'exit' keep id-only island entries in the native registry.
+ * Node's process object holds those listener functions in the same relative
+ * order; replace each id slot with its Node function. */
+static void scr_process_fill_island_listeners(ScrStr *name, ScrDyn *list) {
+  if (list == NULL || list->kind != SCR_DYN_ARR) return;
+  ScrDyn *island = NULL;
+  size_t length = 0;
+  size_t at = 0;
+  for (size_t i = 0; i < list->v.arr.len; i++) {
+    ScrDyn *slot = list->v.arr.items[i];
+    if (slot == NULL || slot->kind != SCR_DYN_UNDEF) continue;
+    if (island == NULL) {
+      island = scr_ni_process_listeners(name);
+      if (island == NULL) break;
+      length = scr_process_island_length(island);
+    }
+    if (at >= length) break;
+    ScrDyn *fn = scr_process_island_at(island, at++);
+    if (fn == NULL) break;
+    scr_dyn_release(slot);
+    list->v.arr.items[i] = fn; /* the +1 moves into the array */
+  }
+  scr_dyn_release(island);
+}
+
+/* Appends Node's listeners for `name` to `out`. The hand-off leaves the
+ * families Node raises on Node's `process`; the channel's 'message' and
+ * 'disconnect' registries stay native, so island registrations for those
+ * events are on Node's side and are added beside the compiled program's. */
+static void scr_process_island_append(ScrStr *name, ScrDyn *out) {
+  if (out == NULL || out->kind != SCR_DYN_ARR) return;
+  ScrDyn *island = scr_ni_process_listeners(name);
+  if (island == NULL) return;
+  size_t length = scr_process_island_length(island);
+  for (size_t i = 0; i < length; i++) {
+    ScrDyn *value = scr_process_island_at(island, i);
+    if (value == NULL) break;
+    scr_dyn_arr_push(out, value);
+  }
+  scr_dyn_release(island);
+}
+#endif
+
+double scr_process_listener_count(ScrStr *name) {
+  if (name == NULL) return 0;
+  bool ipc = scr_process_ipc_event(name);
+  double count = 0;
+  if (ipc && scr_process_ipc_listener_hooks != NULL)
+    count = scr_process_ipc_listener_hooks->listener_count(name);
+#ifdef SCR_NODE_ISLANDS
+  // The channel's registries stay native after the hand-off while island
+  // listeners for the same events sit on Node's process: count both.
+  if (scr_pe_node && !scr_process_native_event(name))
+    return ipc ? count + scr_ni_process_listener_count(name)
+               : scr_ni_process_listener_count(name);
+#endif
+  if (ipc) return count;
+  if (scr_process_dyn_family(name)) return scr_process_dyn_listener_count(name);
+  return scr_process_events_listener_count(name);
+}
+
+ScrDyn *scr_process_listeners(ScrStr *name) {
+  if (name == NULL) return scr_dyn_new_arr();
+  bool ipc = scr_process_ipc_event(name);
+  ScrDyn *list = NULL;
+  if (ipc)
+    list = scr_process_ipc_listener_hooks != NULL
+               ? scr_process_ipc_listener_hooks->listeners(name)
+               : scr_dyn_new_arr();
+#ifdef SCR_NODE_ISLANDS
+  if (scr_pe_node && !scr_process_native_event(name)) {
+    if (!ipc) return scr_ni_process_listeners(name);
+    scr_process_island_append(name, list);
+    return list;
+  }
+#endif
+  if (ipc) return list;
+  if (scr_process_dyn_family(name)) return scr_process_dyn_listeners(name);
+  ScrDyn *events = scr_process_events_listeners(name);
+#ifdef SCR_NODE_ISLANDS
+  if (scr_pe_node) scr_process_fill_island_listeners(name, events);
+#endif
+  return events;
+}
+
+void scr_process_remove_all_listeners(ScrStr *name) {
+  if (name == NULL) return;
+  bool ipc = scr_process_ipc_event(name);
+#ifdef SCR_NODE_ISLANDS
+  if (scr_pe_node) {
+    // Node's side first: its removals drop the native ids island
+    // registrations hold. Every event Node owns is then cleared; the
+    // channel's two events also have listeners in the native registry (the
+    // compiled program's registrations stay there), so they fall through.
+    scr_ni_process_remove_all_listeners(name);
+    if (!ipc && !scr_process_native_event(name)) return;
+  }
+#endif
+  if (ipc) {
+    if (scr_process_ipc_listener_hooks != NULL)
+      scr_process_ipc_listener_hooks->remove_all(name);
+    return;
+  }
+  if (scr_process_dyn_family(name)) {
+    scr_process_dyn_remove_all(name);
+    return;
+  }
+  scr_process_events_remove_all(name);
+}
+
+void scr_process_remove_all_listener_events(void) {
+#ifdef SCR_NODE_ISLANDS
+  if (scr_pe_node) scr_ni_process_remove_all_listeners(NULL);
+#endif
+  // The IPC registries are native even when Node islands are loaded.
+  if (scr_process_ipc_listener_hooks != NULL)
+    scr_process_ipc_listener_hooks->remove_everything();
+  scr_process_events_remove_everything();
+  scr_process_dyn_remove_everything();
 }

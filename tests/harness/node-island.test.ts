@@ -667,7 +667,20 @@ describe.skipIf(skip)("Node islands in-process", () => {
     });
     expect(result.code).toBe(1);
     expect(result.stderr).toBe(
-      `scriptc: the libnode pack at ${dir} has an incompatible bridge (ABI 999; this program needs 21)\n`,
+      `scriptc: the libnode pack at ${dir} has an incompatible bridge (ABI 999; this program needs 22)\n`,
+    );
+  });
+
+  test("a bridge from the previous ABI revision fails the first call", async () => {
+    const dir = await fakePack("previous-abi", "21u", "24.22.0");
+    const result = await run(binary, [], {
+      ...process.env,
+      XDG_CACHE_HOME: cacheHome,
+      SCRIPTC_LIBNODE: dir,
+    });
+    expect(result.code).toBe(1);
+    expect(result.stderr).toBe(
+      `scriptc: the libnode pack at ${dir} has an incompatible bridge (ABI 21; this program needs 22)\n`,
     );
   });
 

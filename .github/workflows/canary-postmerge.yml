@@ -139,12 +139,45 @@ jobs:
       contents: read
       actions: read
     steps:
+      # The delta script lives in the repository; without a checkout its `node scripts/...` runs fail.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         # A passing run uploads no failure report. The step's failure in that case is not the run's result.
         continue-on-error: true
         with:
           pattern: canary-corpus-failure-*
           path: ${{ runner.temp }}/canary-failures
+      # The delta goes first in this job's summary, so a burst of merges cannot bury a new failure among the
+      # standing ones. It compares this run's failure reports with the canonical failing set the previous completed
+      # run with results uploaded (`canary-failing-set`): a cancelled or skipped run leaves no artifact, so the
+      # comparison always reaches the last result-bearing run. The artifacts list names the candidates, and the
+      # script reads each candidate's run for the event and conclusion the list omits; the download step then
+      # fetches the chosen run's artifact. Both steps are continue-on-error: a summary never fails the job.
+      - name: Find the previous completed result
+        id: previous
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/canary-failing-delta.mjs --find-previous
+      - if: ${{ steps.previous.outputs.previous_run_id != '' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        continue-on-error: true
+        with:
+          name: canary-failing-set
+          run-id: ${{ steps.previous.outputs.previous_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/previous-failing-set
+      - name: Write the failing-set delta
+        continue-on-error: true
+        run: >-
+          node scripts/canary-failing-delta.mjs --delta
+          --current "${{ runner.temp }}/canary-failures"
+          --previous "${{ runner.temp }}/previous-failing-set"
+          --previous-run-id "${{ steps.previous.outputs.previous_run_id }}"
+          --previous-sha "${{ steps.previous.outputs.previous_sha }}"
+          --previous-conclusion "${{ steps.previous.outputs.previous_conclusion }}"
+          --corpus-result "${{ needs.corpus.result }}"
+          --write-current "${{ runner.temp }}/canary-failing-set.json"
       - name: Write the run summary
         env:
           GH_TOKEN: ${{ github.token }}
@@ -243,3 +276,13 @@ jobs:
           appendFileSync(process.env.GITHUB_STEP_SUMMARY, text);
           console.log(text);
           NODE
+      # The canonical failing set the next completed run compares against. A run whose corpus shards did not finish
+      # uploads nothing, so the next run's search reaches the last result-bearing run instead of a cancelled one.
+      - name: Keep this run's failing set
+        if: ${{ always() && (needs.corpus.result == 'success' || needs.corpus.result == 'failure') }}
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: canary-failing-set
+          path: ${{ runner.temp }}/canary-failing-set.json
+          retention-days: 7

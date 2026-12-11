@@ -422,6 +422,11 @@ uint64_t scr_context_script_end_ns(void);
  * report. Zero (the default) disables the check on that stack. */
 extern SCR_TL uintptr_t scr_stack_guard;
 void scr_stack_guard_init(void);
+#if defined(_WIN32)
+/* Points the guard at the stack that is running now: a Windows fiber switches
+ * to a stack of its own, so the thread's first answer no longer describes it. */
+void scr_stack_guard_follow_current_stack(void);
+#endif
 SCR_COLD void scr_stack_overflow(void);
 /* The base of the allocator's window (scr_alloc.c), which holds the small
  * blocks and the program-lifetime region that compressed class fields refer

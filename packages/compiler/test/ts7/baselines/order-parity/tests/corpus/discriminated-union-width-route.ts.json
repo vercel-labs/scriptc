@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/discriminated-union-width-route.ts"
+ ],
+ "diags": []
+}

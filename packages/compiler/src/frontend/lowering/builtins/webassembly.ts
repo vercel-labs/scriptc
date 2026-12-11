@@ -52,10 +52,11 @@ function isGlobalThis(lowerer: Lowerer, expr: ts.Expression): boolean {
   );
 }
 
-/** THE WebAssembly namespace value: `WebAssembly` or `globalThis.WebAssembly`
- * (and the global object reached through a cast, as in
- * `(globalThis as any).WebAssembly`). */
-function isWebAssemblyGlobal(lowerer: Lowerer, expr: ts.Expression): boolean {
+/** THE WebAssembly namespace value: `WebAssembly`, `globalThis.WebAssembly`
+ * or `globalThis["WebAssembly"]` (and the global object reached through a
+ * cast, as in `(globalThis as any).WebAssembly`). The fact scan uses this
+ * too, so every spelling that lowers the API also arms the buffer registry. */
+export function isWebAssemblyGlobal(lowerer: Lowerer, expr: ts.Expression): boolean {
   expr = withoutParenthesesTypeWrappers(expr);
   if (ts.isIdentifier(expr)) {
     return expr.text === "WebAssembly" && stdlibGlobalNameOf(lowerer, expr) === "WebAssembly";

@@ -3,6 +3,7 @@ import {
   toolchainEnvironmentFingerprint,
 } from "../toolchain-environment.js";
 import { isMobileTarget } from "../target-platform.js";
+import { clangOptimizationFlag } from "../optimization.js";
 import { createHash } from "node:crypto";
 import { chmod, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { availableParallelism, tmpdir } from "node:os";
@@ -261,7 +262,8 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
       : [],
   ),
   unit((u) => u.opts.assert || u.regex || u.opts.symbol || u.opts.workers, "scr_assert.c"),
-  unit((u) => u.opts.inspect, "scr_inspect.c", "scr_console_native.c"),
+  unit((u) => u.opts.inspect || u.opts.assertIfErrorDyn === true, "scr_inspect.c"),
+  unit((u) => u.opts.inspect, "scr_console_native.c"),
   unit(
     (u) => u.opts.dynInvoke || u.opts.workers || u.nativeFetch || u.opts.nodeIsland === true,
     "scr_dyn_invoke.c",
@@ -439,8 +441,9 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unit((u) => u.opts.parseArgs && u.opts.symbol, "scr_util_compare.c"),
   // The inspect unit reads inspect.colors from the style unit's table, so
   // any program that renders a colored value links it; styleText itself
-  // sets the inspect fact too.
-  unit((u) => u.opts.inspect, "scr_util_style.c"),
+  // sets the inspect fact too. assert.ifError's assert-ops build of the
+  // inspect unit carries the same reference.
+  unit((u) => u.opts.inspect || u.opts.assertIfErrorDyn === true, "scr_util_style.c"),
   unit(
     (u) => u.opts.parseArgs && u.opts.inspect && u.opts.dynAsync && u.opts.dynInvoke && u.regex,
     "scr_util_callable.c",
@@ -608,6 +611,7 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unitArgs((u) => (u.tlsCa && targetPlatform(u.driver) === "win32" ? ["-lcrypt32"] : [])),
   // Fetch uses the native network, TLS, and HTTP runtime.
   unit((u) => u.nativeFetch, "scr_fetch.c"),
+  unit((u) => u.opts.urlPattern === true, "scr_urlpattern.c"),
   unit((u) => u.opts.webSocket === true, "scr_websocket.c"),
   unit(
     (u) => u.opts.nodeIsland === true,
@@ -710,9 +714,10 @@ const RUNTIME_DEFINES: readonly {
   // reaches the stream unit. The source build must name the build
   // runtime-pack-matrix.mjs selects for the same fact.
   { define: "SCR_HTTP_BODY_ITER", when: (opts) => opts.httpBodyIter },
-  // scr_inspect.c's constructor installs scr_insp_dyn for assert.ifError:
-  // only that feature keeps the dyn renderer (and the dyn tier) alive.
-  { define: "SCR_ASSERT_INSPECT_OPS", when: (opts) => opts.assertIfErrorDyn },
+  // scr_inspect.c's install table exists only in this build for
+  // assert.ifError: main() and the library initializer call
+  // scr_inspect_install() for it, and only this build links the dyn renderer.
+  { define: "SCR_ASSERT_INSPECT_OPS", when: (opts) => opts.assertIfErrorDyn === true },
   { define: "SCR_FS_FLAGS", when: (opts) => opts.fsFlags },
   // scr_map.c's checked-dynamic key of a boxed promise: the identity cell
   // its adapters share, in the programs that link the unit that makes them.
@@ -1222,7 +1227,7 @@ export async function compileCInternal(
     ...(opts.workers ? ["-DSCR_WORKERS"] : []),
     ...(sanitize
       ? ["-O1", SANITIZER_FLAG, "-DSCR_RC_AUDIT"]
-      : [optimization === "dev" ? "-O0" : "-O2"]),
+      : [clangOptimizationFlag(optimization)]),
     ...executableSectionFlags.compile,
     ...runtimeDefineArgs(opts),
     "-fno-math-errno",
@@ -1307,7 +1312,7 @@ export async function compileCInternal(
     ...(opts.workers ? ["-DSCR_WORKERS"] : []),
     ...(sanitize
       ? ["-O1", SANITIZER_FLAG, "-DSCR_RC_AUDIT"]
-      : [optimization === "dev" ? "-O0" : "-O2"]),
+      : [clangOptimizationFlag(optimization)]),
     ...executableSectionFlags.compile,
     ...runtimeDefineArgs(opts),
     "-fno-math-errno",
@@ -1955,8 +1960,14 @@ export async function compileCInternal(
         // failed shard stops the others from taking more work.
         let nextShard = 0;
         let failed = false;
+        // A sanitized shard is a debug-instrumented partition of a large
+        // module and peaks higher than a plain one; four at a time keeps a
+        // 16 GB runner out of swap. Plain shards keep one per core.
+        const shardLanes = sanitize
+          ? Math.min(entries.length, 4, availableParallelism())
+          : Math.min(entries.length, 8, availableParallelism());
         await Promise.all(
-          Array.from({ length: Math.min(entries.length, 8, availableParallelism()) }, async () => {
+          Array.from({ length: shardLanes }, async () => {
             while (!failed && nextShard < entries.length) {
               const entry = entries[nextShard++]!;
               await writeFile(entry.sourcePath, entry.source());

@@ -219,13 +219,37 @@ test("an empty locale tag is passed to the runtime, which raises Node's RangeErr
   );
 });
 
+test("formatToParts and formatRange lower to a checked-dynamic invoke", async () => {
+  // The formatter handle's own method table answers them at run time, so
+  // the IR carries a dynInvoke and the runtime needs no exported entry point.
+  for (const source of [
+    `new Intl.NumberFormat("en-US").formatToParts(1); export {};`,
+    `console.log(new Intl.NumberFormat("en-US").formatRange(1, 2)); export {};`,
+    `console.log(new Intl.DateTimeFormat("en-US").formatToParts(0)); export {};`,
+    `console.log(new Intl.DateTimeFormat("en-US").formatRange(0, 1)); export {};`,
+  ]) {
+    const result = await compileSource(source);
+    expect(result.ok).toBe(true);
+    if (!result.ok) continue;
+    const methods: string[] = [];
+    const walk = (value: unknown): void => {
+      if (Array.isArray(value)) {
+        value.forEach(walk);
+        return;
+      }
+      if (value === null || typeof value !== "object") return;
+      const node = value as { kind?: unknown; method?: unknown };
+      if (node.kind === "dynInvoke" && typeof node.method === "string") methods.push(node.method);
+      Object.values(value).forEach(walk);
+    };
+    walk(result.module.functions);
+    expect(methods.some((method) => method === "formatToParts" || method === "formatRange")).toBe(
+      true,
+    );
+  }
+});
+
 test("the members and inputs the formatters do not have are refused by name", async () => {
-  expect(
-    await refusalOf(`new Intl.NumberFormat("en-US").formatToParts(1); export {};`, "formatToParts"),
-  ).toMatch(/^SC2020: 'Intl\.NumberFormat\.prototype\.formatToParts'/);
-  expect(
-    await refusalOf(`console.log(new Intl.DateTimeFormat("en-US").formatRange(0, 1)); export {};`),
-  ).toMatch(/^SC2020: 'Intl\.DateTimeFormat\.prototype\.formatRange'/);
   expect(
     await refusalOf(`console.log(new Intl.NumberFormat("en-US", {}).format(12n)); export {};`),
   ).toMatch(/^SC2020: 'Intl\.NumberFormat\.prototype\.format over a '12n''/);

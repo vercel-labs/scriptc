@@ -7,6 +7,7 @@
  * encoding conversions (utf8 with WHATWG replacement, hex, base64) match
  * Node's output exactly — the differential corpus holds them to it. */
 #include "scr_runtime.h"
+#include "scr_dyn_ops.h"
 #include "scr_numeric.h"
 #include "scr_text_decoder_labels.h"
 #ifdef SCR_TEXT_DECODER_LEGACY
@@ -105,14 +106,14 @@ bool scr_text_decoder_flag(const ScrDyn *options, const ScrStr *name) {
       ScrDyn *view = scr_dyn_typed_ref_materialize(options);
       if (!view) return false;
       value = scr_dyn_obj_read(view, name->data, name->len);
-      scr_dyn_release(view);
+      scr_dyn_consumer_ops_acquire()->release(view);
     }
   } else {
     value = scr_dyn_obj_read(options, name->data, name->len);
   }
   if (!value) return false;
   bool truthy = scr_dyn_truthy(value);
-  scr_dyn_release(value);
+  scr_dyn_consumer_ops_acquire()->release(value);
   return truthy;
 }
 
@@ -167,15 +168,6 @@ long scr_bytes_live_count(void) { return scr_live_bytes; }
 
 static void scr_bytes_oom(void) {
   scr_trap("scriptc: out of memory\n");
-}
-
-/* Node's Buffer#toString refusal for a result past the maximum string
- * length: an Error stamped ERR_STRING_TOO_LONG, not a RangeError. The
- * caller returns the empty string; the pending check unwinds it. */
-static ScrStr *scr_bytes_too_long(void) {
-  static const char message[] = "Cannot create a string longer than 0x1fffffe8 characters";
-  scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "ERR_STRING_TOO_LONG");
-  return scr_str_empty_value();
 }
 
 uint16_t scr_f16_from_f64(double value) {
@@ -520,7 +512,7 @@ void scr_bytes_release(ScrBytes *b) {
   if (!b || b->rc == SIZE_MAX) return; /* NULL: an uninitialized `let` local */
   if (--b->rc == 0) {
     scr_weak_dispose_inline(b);
-    if (b->properties) scr_dyn_release(b->properties);
+    if (b->properties) scr_dyn_consumer_ops_acquire()->release(b->properties);
     if (b->backing) {
       scr_bytes_release(b->backing); /* a view: data points into the owner */
     } else if (b->shared) {
@@ -560,14 +552,12 @@ double scr_bytes_byte_len(const ScrBytes *b) {
   return (double)(b->len * scr_bytes_elem_size(b->elem));
 }
 
-#ifdef SCR_JS_OBJECT_MODEL
 /* The mutable-buffers registry's table (scr_js_buffers.c, the optional
  * unit a `mutableBuffers` program links). NULL until scr_js_buffers_arm
  * installs it, so a program without the fact pays one pointer test in front
- * of the view hooks below and links no registry at all. */
+ * of the view hooks below and links no registry at all. Defined in every
+ * build: scr_wasm.c is built once and asks the unit the program links. */
 SCR_TL const ScrJsBufferOps *scr_js_buffer_ops;
-
-#endif
 
 #ifdef SCR_JS_OBJECT_MODEL
 /* Records a view in the registry when the program may move buffers. */
@@ -1373,7 +1363,7 @@ static bool scr_bytes_source_length(const ScrDyn *value, double *length) {
     if (!v) return false;
     double n;
     bool ok = scr_dyn_number_coerce_js(v, &n);
-    scr_dyn_release(v);
+    scr_dyn_consumer_ops_acquire()->release(v);
     if (!ok) return false;
     *length = !(n > 0) ? 0 : fmin(floor(n), 9007199254740991.0);
     return true;
@@ -1411,14 +1401,14 @@ static bool scr_bytes_copy_array_like(ScrBytes *dst, const ScrDyn *src, size_t o
     /* A BigInt view's element store is ToBigInt, not ToNumber. */
     if (scr_bytes_elem_is_bigint(dst->elem)) {
       bool ok = scr_bytes_set_bigint(dst, (double)(offset + i), value);
-      scr_dyn_release(value);
+      scr_dyn_consumer_ops_acquire()->release(value);
       if (!ok) return false;
       continue;
     }
 #endif
     double number;
     bool ok = scr_dyn_number_coerce_js(value, &number);
-    scr_dyn_release(value);
+    scr_dyn_consumer_ops_acquire()->release(value);
     if (!ok) return false;
     scr_bytes_set(dst, (double)(offset + i), number);
   }
@@ -1439,7 +1429,7 @@ ScrBytes *scr_bytes_from_dyn(ScrBytesElem elem, const ScrDyn *value, bool from) 
     ScrBytes *out = NULL;
     if (view->kind == SCR_DYN_BYTES || view->kind == SCR_DYN_ARR) out = scr_bytes_from_dyn(elem, view, from);
     else scr_bytes_source_refusal();
-    scr_dyn_release(view);
+    scr_dyn_consumer_ops_acquire()->release(view);
     return out;
   }
   if (value->kind == SCR_DYN_BYTES) return scr_bytes_convert(elem, value->v.bytes);
@@ -1459,14 +1449,14 @@ ScrBytes *scr_bytes_from_dyn(ScrBytesElem elem, const ScrDyn *value, bool from) 
   ScrDyn *method = scr_dyn_iterator_method(value);
   if (method) {
     ScrDyn *items = scr_dyn_iterate_with(value, method);
-    scr_dyn_release(method);
+    scr_dyn_consumer_ops_acquire()->release(method);
     if (!items) return NULL;
     ScrBytes *out = scr_bytes_new(elem, (double)items->v.arr.len);
     if (out && !scr_bytes_copy_array_like(out, items, 0, out->len)) {
       scr_bytes_release(out);
       out = NULL;
     }
-    scr_dyn_release(items);
+    scr_dyn_consumer_ops_acquire()->release(items);
     return out;
   }
   if (scr_exc_pending()) return NULL;
@@ -1478,7 +1468,7 @@ ScrBytes *scr_bytes_from_dyn(ScrBytesElem elem, const ScrDyn *value, bool from) 
       scr_bytes_release(out);
       out = NULL;
     }
-    scr_dyn_release(items);
+    scr_dyn_consumer_ops_acquire()->release(items);
     return out;
   }
   double length;
@@ -1515,7 +1505,7 @@ void scr_bytes_set_from_dyn(ScrBytes *dst, const ScrDyn *src, double offset) {
     ScrDyn *view = scr_dyn_typed_ref_materialize(src);
     if (view->kind == SCR_DYN_BYTES || view->kind == SCR_DYN_ARR) scr_bytes_set_from_dyn(dst, view, t);
     else scr_bytes_source_refusal();
-    scr_dyn_release(view);
+    scr_dyn_consumer_ops_acquire()->release(view);
     return;
   }
   if (src->kind == SCR_DYN_BYTES) {
@@ -2020,7 +2010,7 @@ ScrBytes *scr_bytes_buffer_source(const ScrDyn *value) {
     ScrDyn *materialized = scr_dyn_typed_ref_materialize(value);
     if (!materialized) return NULL;
     ScrBytes *result = scr_bytes_buffer_source(materialized);
-    scr_dyn_release(materialized);
+    scr_dyn_consumer_ops_acquire()->release(materialized);
     return result;
   }
   if (value->kind == SCR_DYN_UNDEF) return scr_bytes_new(SCR_BYTES_U8, 0);
@@ -2048,7 +2038,7 @@ ScrBytes *scr_text_decoder_input(const ScrDyn *value, double encoding, const Scr
     ScrDyn *materialized = scr_dyn_typed_ref_materialize(value);
     if (!materialized) return NULL;
     ScrBytes *result = scr_text_decoder_input(materialized, encoding, state, stream);
-    scr_dyn_release(materialized);
+    scr_dyn_consumer_ops_acquire()->release(materialized);
     return result;
   }
   if (value->kind == SCR_DYN_UNDEF || value->kind == SCR_DYN_BYTES || scr_buffer_storage_is(value))
@@ -2057,7 +2047,7 @@ ScrBytes *scr_text_decoder_input(const ScrDyn *value, double encoding, const Scr
   if (!partial && encoding < 0 && state->kind == SCR_DYN_OBJ) {
     ScrDyn *saved = scr_dyn_obj_read(state, "pending", 7);
     partial = saved->kind == SCR_DYN_BYTES && saved->v.bytes->len > 0;
-    scr_dyn_release(saved);
+    scr_dyn_consumer_ops_acquire()->release(saved);
   }
   /* Ids below 28 (through x-user-defined) and 36 (iso-8859-8-i) are the
    * single-byte decoders. */
@@ -2949,10 +2939,10 @@ ScrStr *scr_text_decode_stream(ScrDyn *state, const ScrBytes *input,
   ScrBytes *combined = scr_bytes_new(SCR_BYTES_U8, (double)(pending + input->len));
   if (pending) memcpy(combined->data, saved->v.bytes->data, pending);
   if (input->len) memcpy(combined->data + pending, input->data, input->len);
-  scr_dyn_release(saved);
+  scr_dyn_consumer_ops_acquire()->release(saved);
   ScrDyn *bom = scr_dyn_obj_read(state, "bom", 3);
   bool seen_bom = scr_dyn_truthy(bom);
-  scr_dyn_release(bom);
+  scr_dyn_consumer_ops_acquire()->release(bom);
   size_t hold = stream && encoding < 0 ? scr_td_utf8_tail(combined->data, combined->len) : 0;
 #ifdef SCR_TEXT_DECODER_LEGACY
   if (stream && ((unsigned)encoding == SCR_TD_UTF16LE || (unsigned)encoding == SCR_TD_UTF16BE)) {
@@ -3417,30 +3407,14 @@ static ScrStr *scr_bytes_latin1_text(const uint8_t *in, size_t n) {
   return s;
 }
 
-/* The UTF-8 decoder with Node's Buffer#toString length rule: a result past
- * the maximum string length is the ERR_STRING_TOO_LONG Error. The byte
- * length bounds the unit count from above, so only a buffer past the limit
- * is decoded and then counted. */
-static ScrStr *scr_bytes_utf8_text(const uint8_t *in, size_t n) {
-  if (__builtin_expect(n > SCR_STR_MAX_UNITS * 3, 0)) return scr_bytes_too_long();
-  ScrStr *s = scr_bytes_decode_utf8(in, n);
-  if (__builtin_expect(n > SCR_STR_MAX_UNITS, 0) && !scr_str_units_fit(scr_str_units_count(s))) {
-    scr_str_release(s);
-    return scr_bytes_too_long();
-  }
-  return s;
-}
-
 ScrStr *scr_bytes_to_str(const ScrBytes *b, const ScrStr *enc) {
   SCR_BYTES_SNAPSHOT(b);
   const uint8_t *in = b->data;
   size_t n = b->len; /* u8: len == byte length */
   /* Implicit native string/number coercions have no encoding argument. */
-  if (!enc) return scr_bytes_utf8_text(in, n);
+  if (!enc) return scr_bytes_decode_utf8(in, n);
   if (scr_enc_is(enc, "hex")) {
     if (n > SIZE_MAX / 2) scr_bytes_oom();
-    /* Two ASCII characters per byte. */
-    if (!scr_str_units_fit(n * 2)) return scr_bytes_too_long();
     ScrStr *s = scr_str_alloc_raw(n * 2, n * 2);
     char *out = s->data;
     for (size_t i = 0; i < n; i++) {
@@ -3451,31 +3425,19 @@ ScrStr *scr_bytes_to_str(const ScrBytes *b, const ScrStr *enc) {
     scr_str_note_ascii(s);
     return s;
   }
-  if (scr_enc_is(enc, "base64") || scr_enc_is(enc, "base64url")) {
-    bool url = scr_enc_is(enc, "base64url");
-    /* Four characters per three bytes, less the padding base64url drops. */
-    size_t chars = (n + 2) / 3 * 4 - (url ? (3 - n % 3) % 3 : 0);
-    if (!scr_str_units_fit(chars)) return scr_bytes_too_long();
-    return scr_bytes_encode_b64(in, n, url);
-  }
-  if (scr_enc_is(enc, "latin1")) {
-    if (!scr_str_units_fit(n)) return scr_bytes_too_long();
-    return scr_bytes_latin1_text(in, n);
-  }
+  if (scr_enc_is(enc, "base64")) return scr_bytes_encode_b64(in, n, false);
+  if (scr_enc_is(enc, "base64url")) return scr_bytes_encode_b64(in, n, true);
+  if (scr_enc_is(enc, "latin1")) return scr_bytes_latin1_text(in, n);
   if (scr_enc_is(enc, "ascii")) {
     /* Node's ascii decode masks the high bit: byte & 0x7f. */
-    if (!scr_str_units_fit(n)) return scr_bytes_too_long();
     ScrStr *s = scr_str_alloc_raw(n, n);
     for (size_t i = 0; i < n; i++) s->data[i] = (char)(in[i] & 0x7f);
     s->data[n] = '\0';
     return s;
   }
-  if (scr_enc_is(enc, "utf16le")) {
-    if (!scr_str_units_fit(n / 2)) return scr_bytes_too_long();
-    return scr_bytes_decode_utf16le(in, n);
-  }
+  if (scr_enc_is(enc, "utf16le")) return scr_bytes_decode_utf16le(in, n);
   /* utf8 (the compiler completes an omitted encoding to "utf8") */
-  return scr_bytes_utf8_text(in, n);
+  return scr_bytes_decode_utf8(in, n);
 }
 
 /* Buffer.toString with a runtime-valued encoding. Literal call sites fold

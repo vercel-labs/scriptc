@@ -1,4 +1,4 @@
-/* White-box checks for the handle own-property table's two ownership rules
+/* White-box checks for the handle own-property table's three rules
  * (scr_dyn_handle_props.c):
  *
  * 1. A class whose native object adopts and traces the table (ScrDynHandleOps
@@ -8,6 +8,9 @@
  * 2. The serialization guard's visited set is an identity hash, so a wide
  *    JSON graph costs a lookup per object, not a scan over everything it has
  *    already visited.
+ * 3. A definition the table or the class's define_own hook refuses is a
+ *    rejected definition: Reflect.defineProperty answers false for it, and
+ *    Object.defineProperty keeps the TypeError.
  *
  * Built by scr_handle_props_cycle.test.ts with -DSCR_CYC_TESTING and the
  * core runtime plus scr_blob.c and scr_dyn_handle_props.c. */
@@ -46,9 +49,11 @@ typedef struct {
   size_t rc;
   ScrDyn *props; /* adopted from the table unit */
   int freed;
+  int releases;
 } FakeHandle;
 
 static int fake_freed;
+static int fake_release_total;
 
 static void fake_trace(void *ptr, ScrTraceVisit visit, void *ctx) {
   FakeHandle *h = ptr;
@@ -77,6 +82,8 @@ static void *fake_retain(void *ptr) {
 
 static void fake_release(void *ptr) {
   FakeHandle *h = ptr;
+  h->releases++;
+  fake_release_total++;
   if (--h->rc == 0) {
     scr_cyc_dead(h);
     scr_rc_destroy(h, fake_destroy);
@@ -98,6 +105,7 @@ static FakeHandle *fake_new(void) {
   h->rc = 1;
   h->props = NULL;
   h->freed = 0;
+  h->releases = 0;
   return h;
 }
 
@@ -175,13 +183,121 @@ static void check_wide_guard_is_linear(void) {
   scr_collect_cycles(); /* reclaims the handle and its table */
 }
 
+/* 3. A class that adopts its own-property table is held weakly there: the
+ * native object owns and releases the table, so the thread's cleanup must
+ * not release the handle again while something else still holds it. */
+void scr_dyn_handle_props_cleanup_for_test(void);
+
+static void check_cleanup_skips_adopted_handles(void) {
+  FakeHandle *h = fake_new();
+  ScrDyn *box = scr_dyn_new_handle(h, SCR_DYNH_DATE);
+  fake_release(h); /* the box holds the constructor's reference */
+  ScrStr *key = scr_str_new("x", 1);
+  ScrDyn *table = scr_dyn_handle_props_hooks->write_table(box, key);
+  scr_str_release(key);
+  assert(table != NULL);
+  assert(h->props == table);
+  int releases_before = fake_release_total;
+  scr_dyn_handle_props_cleanup_for_test();
+  /* The cleanup found the weak slot and released the handle: a certificate
+   * frozen and still held would be freed twice. */
+  if (fake_release_total != releases_before) {
+    fprintf(stderr, "cleanup released an adopted handle %d time(s)\n",
+            fake_release_total - releases_before);
+    assert(0);
+  }
+  scr_dyn_release(box); /* the box's own release frees it once */
+  assert(fake_release_total == releases_before + 1);
+}
+
+/* 4. A REJECTED definition reaches Reflect.defineProperty as false and
+ * Object.defineProperty as the throw, through both hooks that can decide it:
+ * the handle table's own definition (hp_define, which scr_json.c asks first)
+ * and the class's define_own hook (for a tag whose properties the table does
+ * not hold). The rejection result travels as an argument of the operation, so
+ * the callback's own failure is not turned into an answer. */
+
+/* The class's own-property definition for this check: it refuses every
+ * definition the way a non-configurable class accessor does. */
+static bool refuse_define_own(void *ptr, const char *key, size_t key_len, ScrDyn *descriptor,
+                              bool *rejected) {
+  (void)ptr;
+  (void)descriptor;
+  char message[160];
+  snprintf(message, sizeof message, "Cannot redefine property: %.*s", (int)key_len, key);
+  scr_throw_error_msg(SCR_ERR_TYPE, message, strlen(message));
+  if (rejected != NULL) *rejected = true;
+  return true;
+}
+
+static const ScrDynHandleOps fake_refuse_ops = {
+    "DatabaseSync", &fake_retain, &fake_release, NULL, NULL, NULL, NULL,
+    .define_own = &refuse_define_own};
+
+/* One operation, both callers: Reflect answers false with no exception, and
+ * Object.defineProperty keeps the TypeError. */
+static void check_reflect_define_rejection(ScrDyn *object, ScrDyn *key, ScrDyn *descriptor,
+                                           const char *what) {
+  bool answer = scr_dyn_reflect_define_property(object, key, descriptor);
+  if (answer || scr_exc_pending()) {
+    fprintf(stderr, "Reflect.defineProperty did not answer false for %s\n", what);
+    assert(0);
+  }
+  ScrDyn *thrown = scr_dyn_define_property(object, key, descriptor);
+  if (thrown != NULL || !scr_exc_pending()) {
+    fprintf(stderr, "Object.defineProperty did not throw for %s\n", what);
+    assert(0);
+  }
+  scr_dyn_release(thrown);
+  scr_exc_clear();
+}
+
+static void check_define_rejections(void) {
+  ScrStr *name = scr_str_new("locked", 6);
+  ScrDyn *key = scr_dyn_new_str(name);
+  scr_str_release(name);
+  ScrDyn *descriptor = scr_dyn_new_obj();
+  scr_dyn_obj_set(descriptor, "enumerable", 10, scr_dyn_new_bool(true));
+
+  /* The handle table's definition: a non-configurable expando refuses the
+   * redefinition, and the table is the record that knows it. */
+  FakeHandle *table_handle = fake_new();
+  ScrDyn *table_box = scr_dyn_new_handle(table_handle, SCR_DYNH_FETCH_RESPONSE);
+  fake_release(table_handle);
+  ScrDyn *first = scr_dyn_new_obj();
+  scr_dyn_obj_set(first, "value", 5, scr_dyn_new_num(1));
+  ScrDyn *defined = scr_dyn_define_property(table_box, key, first);
+  assert(defined != NULL && !scr_exc_pending());
+  scr_dyn_release(defined);
+  scr_dyn_release(first);
+  check_reflect_define_rejection(table_box, key, descriptor, "a locked table property");
+  scr_dyn_release(table_box);
+
+  /* The class hook: a tag the table does not hold reaches define_own, whose
+   * refusal is the same rejected definition. */
+  scr_dyn_handle_install(SCR_DYNH_SQLITE_DB, &fake_refuse_ops);
+  FakeHandle *class_handle = fake_new();
+  ScrDyn *class_box = scr_dyn_new_handle(class_handle, SCR_DYNH_SQLITE_DB);
+  fake_release(class_handle);
+  check_reflect_define_rejection(class_box, key, descriptor, "a refused class accessor");
+  scr_dyn_release(class_box);
+
+  scr_dyn_release(descriptor);
+  scr_dyn_release(key);
+}
+
 int main(void) {
   scr_init();
   scr_dyn_handle_install(SCR_DYNH_FETCH_RESPONSE, &fake_ops);
+  scr_dyn_handle_install(SCR_DYNH_DATE, &fake_ops);
   scr_dyn_handle_props_install(0.0);
   check_backreference_is_collected();
   check_reachable_backreference_survives();
   check_wide_guard_is_linear();
-  puts("handle property ownership and guard width ok");
+  /* Before the cleanup check, which runs the thread-exit hook and clears the
+   * installed hooks as a thread's exit does. */
+  check_define_rejections();
+  check_cleanup_skips_adopted_handles();
+  puts("handle property ownership, guard width and define rejections ok");
   return 0;
 }

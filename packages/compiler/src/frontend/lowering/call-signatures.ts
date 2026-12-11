@@ -275,13 +275,25 @@ export function prototypeAssignedFunction(fn: ts.Node | undefined): boolean {
 
 /** A parameter with a type annotation or a JSDoc `@param`/`@type` tag. */
 export function documentedParameter(param: ts.ParameterDeclaration): boolean {
-  return (
-    param.type !== undefined ||
-    /@(?:param|type)\b/.test(
-      ts
-        .getSourceFileOfNode(param)
-        .text.slice(param.parent?.pos ?? param.pos, ts.tokenStartOfNode(param)),
-    )
+  if (param.type !== undefined) return true;
+  // The doc block can sit above the declaration that holds the function
+  // (`/** @param ... */ export const open = config => ...`), not only
+  // above the arrow itself: start the span at the enclosing statement.
+  let owner: ts.Node | undefined = param.parent;
+  while (owner !== undefined && (ts.isArrowFunction(owner) || ts.isFunctionExpression(owner)))
+    owner = owner.parent;
+  if (owner !== undefined && ts.isVariableDeclaration(owner)) owner = owner.parent?.parent ?? owner;
+  // The doc block may be the leading trivia of the function/method or of
+  // the statement that initializes it; `pos` can start after that trivia.
+  for (const candidate of [param.parent, owner]) {
+    if (candidate === undefined) continue;
+    const doc = ownJsDocBlock(candidate);
+    if (doc !== null) return /@(?:param|type)\b/.test(doc);
+  }
+  return /@(?:param|type)\b/.test(
+    ts
+      .getSourceFileOfNode(param)
+      .text.slice(owner?.pos ?? param.parent?.pos ?? param.pos, ts.tokenStartOfNode(param)),
   );
 }
 
@@ -479,6 +491,19 @@ export function returnsCheckedDynamicParameter(
  *   one stranded case, unreachable from the else-branch by construction).
  * - `...xs: T[]`: the ABI type is the array; call sites pack the surplus.
  */
+/** Whether the parameter's module ships a companion declaration that names
+ * a shape for this position: then the declaration is the contract and the
+ * implementation's own documented record layout is the storage, not the
+ * checked-dynamic widening an inferred JavaScript binding would take. */
+function hasDeclaredPublicShape(lowerer: Lowerer, param: ts.ParameterDeclaration): boolean {
+  const fn = param.parent;
+  if (fn === undefined || !isJsSourceFile(ts.getSourceFileOfNode(param))) return false;
+  const declared = lowerer.facts.jsPublicParamShapes(fn);
+  if (declared === null) return false;
+  const index = ts.isFunctionLike(fn) ? fn.parameters.nodes.indexOf(param) : -1;
+  return index >= 0 && declared[index] !== undefined;
+}
+
 export function paramShape(lowerer: Lowerer, param: ts.ParameterDeclaration): ParamShape {
   const stage = lowerer.stageSourceType(param.name);
   if (stage) return { type: stage, mode: "required" };
@@ -497,7 +522,15 @@ export function paramShape(lowerer: Lowerer, param: ts.ParameterDeclaration): Pa
   ) {
     const symbol = lowerer.resolveValueSymbol(param.name);
     const widened = symbol === null ? undefined : lowerer.runtimeOptionalBindingTypes.get(symbol);
-    if (widened?.kind === "dyn")
+    // A companion declaration keeps the documented record shape, but a
+    // parameter the body writes keeps the checked-dynamic storage that
+    // write needs: a valid reassignment stores instead of throwing at the
+    // record slot.
+    if (
+      widened?.kind === "dyn" &&
+      (!hasDeclaredPublicShape(lowerer, param) ||
+        (symbol !== null && lowerer.jsWidenedBindings.has(symbol)))
+    )
       return param.initializer !== undefined
         ? { type: DYN, mode: "omittable", bodyType: DYN }
         : { type: DYN, mode: param.questionToken ? "omittable" : "required" };
@@ -565,11 +598,7 @@ export function paramShape(lowerer: Lowerer, param: ts.ParameterDeclaration): Pa
     !param.type &&
     !param.dotDotDotToken &&
     !ts.isSetAccessorDeclaration(param.parent) &&
-    !/@(?:param|type)\b/.test(
-      ts
-        .getSourceFileOfNode(param)
-        .text.slice(param.parent?.pos ?? param.pos, ts.tokenStartOfNode(param)),
-    )
+    !documentedParameter(param)
   ) {
     return param.initializer
       ? { type: DYN, mode: "omittable", bodyType: DYN }
@@ -579,11 +608,7 @@ export function paramShape(lowerer: Lowerer, param: ts.ParameterDeclaration): Pa
     param.initializer &&
     isJsSourceFile(ts.getSourceFileOfNode(param)) &&
     !param.type &&
-    !/@(?:param|type)\b/.test(
-      ts
-        .getSourceFileOfNode(param)
-        .text.slice(param.parent?.pos ?? param.pos, ts.tokenStartOfNode(param)),
-    )
+    !documentedParameter(param)
   ) {
     return { type: DYN, mode: "omittable", bodyType: DYN };
   }
@@ -593,11 +618,7 @@ export function paramShape(lowerer: Lowerer, param: ts.ParameterDeclaration): Pa
     ts.isArrayBindingPattern(param.name) &&
     isJsSourceFile(ts.getSourceFileOfNode(param)) &&
     !param.type &&
-    !/@(?:param|type)\b/.test(
-      ts
-        .getSourceFileOfNode(param)
-        .text.slice(param.parent?.pos ?? param.pos, ts.tokenStartOfNode(param)),
-    )
+    !documentedParameter(param)
   ) {
     if (param.dotDotDotToken) return { type: DYN, mode: "dynRest" };
     return param.initializer
@@ -676,7 +697,9 @@ export function paramShape(lowerer: Lowerer, param: ts.ParameterDeclaration): Pa
     if (type.kind === "dyn") return { type: DYN, mode: "dynRest" };
     // Tuple-typed rest params don't map to an array; generic rest is the
     // generic path's business. Anything non-array here is unmappable.
-    if (type.kind !== "array") lowerer.badType(param.name, restTs);
+    if (type.kind !== "array") {
+      lowerer.badType(param.name, restTs);
+    }
     return { type, mode: "rest" };
   }
   if (param.initializer) {
@@ -695,7 +718,34 @@ export function paramShape(lowerer: Lowerer, param: ts.ParameterDeclaration): Pa
     }
     return defaultParameterShape(lowerer, param, raw);
   }
-  let type = lowerer.runtimeOptionalBindingType(param.name, lowerer.irTypeOf(param.name));
+  // A parameter whose type NAMES one of the instantiation's type parameters
+  // maps under those bindings, so the same parameter symbol has a different
+  // type in each instantiation. Such a parameter takes its own mapped type
+  // (widened with undefined only where the promotion table says the slot was
+  // promoted), not the type the FIRST instantiation widened. Every other
+  // parameter keeps the table's answer — widening it would move a record slot
+  // to a union and hide the statements that take one layout out of a generic
+  // instance's binding (SC6015). A checked-dynamic storage the analyses
+  // registered is the same in every scope and still wins.
+  const boundScope = lowerer.typeParamBindings !== null || lowerer.typeParamTsBindings !== null;
+  const bindings = lowerer.typeParamBindings;
+  const instantiationMapped =
+    bindings !== null && namesBoundTypeParameter(lowerer, lowerer.typeOf(param.name), bindings);
+  const paramSymbol = boundScope ? lowerer.checker.getSymbolAtLocation(param.name) : undefined;
+  const cachedType =
+    paramSymbol === undefined ? undefined : lowerer.runtimeOptionalBindingTypes.get(paramSymbol);
+  const widenInScope = (t: IrType): IrType =>
+    cachedType?.kind === "dyn" ? cachedType : lowerer.runtimeOptionalType(t);
+  // The table entry records that an earlier shape of this parameter was
+  // promoted to a runtime-optional slot; a parameter the table never widened
+  // keeps this instance's mapped type as it is (a Promise executor's resolve
+  // and reject are such parameters).
+  const scopedType = (t: IrType): IrType => (cachedType === undefined ? t : widenInScope(t));
+  let type = instantiationMapped
+    ? scopedType(lowerer.irTypeOf(param.name))
+    : hasDeclaredPublicShape(lowerer, param)
+      ? lowerer.irTypeOf(param.name)
+      : lowerer.runtimeOptionalBindingType(param.name, lowerer.irTypeOf(param.name));
   const body = param.parent?.body;
   if (isJsSourceFile(ts.getSourceFileOfNode(param)) && body && type.kind !== "dyn") {
     const symbol = lowerer.checker.getSymbolAtLocation(param.name);
@@ -721,7 +771,10 @@ export function paramShape(lowerer: Lowerer, param: ts.ParameterDeclaration): Pa
     // A JavaScript body that handles an absent argument defines a wider
     // contract than its JSDoc's usual value. Checked callers must deliver
     // undefined to that branch rather than reject it at the ABI boundary.
-    if (acceptsUndefined) type = lowerer.promoteRuntimeOptionalParameter(param.name, type);
+    if (acceptsUndefined)
+      type = instantiationMapped
+        ? widenInScope(type)
+        : lowerer.promoteRuntimeOptionalParameter(param.name, type);
   }
   if (
     type.kind === "func" &&
@@ -734,7 +787,9 @@ export function paramShape(lowerer: Lowerer, param: ts.ParameterDeclaration): Pa
     // parameter's slot must be able to hold it, so the parameter takes the
     // undefined arm its JSDoc type otherwise lacks (a body that calls the
     // callback reaches the same "not a function" answer Node gives).
-    type = lowerer.promoteRuntimeOptionalParameter(param.name, type);
+    type = instantiationMapped
+      ? widenInScope(type)
+      : lowerer.promoteRuntimeOptionalParameter(param.name, type);
   }
   if (type.kind === "void") {
     return { type: DYN, mode: param.questionToken ? "omittable" : "required" };
@@ -803,6 +858,27 @@ export function paramShapes(
     const tsType = symbol
       ? lowerer.checker.getTypeOfSymbol(symbol)
       : lowerer.typeOf(declParam.name);
+    // An any[]/unknown[] parameter of a package instance maps as the
+    // checked-dynamic array, the JavaScript fallback's unknown[]: the value
+    // is whatever the caller passes, and its length/index still lower. A
+    // rest parameter takes the variadic dyn ABI instead — the instance
+    // receives its surplus arguments as one dyn array, as the declaration's
+    // own shape and the type mapper already do. Published JavaScript
+    // packages write both shapes (`...partialArgs: any[]`, `array: any[]`)
+    // and these instances are what their call sites reach.
+    if (
+      declParam.dotDotDotToken &&
+      lowerer.mapTypeOf(tsType) === null &&
+      (isAnyArrayType(tsType, lowerer.checker) ||
+        // A JavaScript rest parameter the checker typed bare `any` (a
+        // declaration without an element type) gathers its surplus
+        // arguments as one dyn array too; there is no element type to
+        // build a typed slot from.
+        ((tsType.flags & ts.TypeFlags.Any) !== 0 &&
+          isJsSourceFile(ts.getSourceFileOfNode(declParam))))
+    ) {
+      return { type: DYN, mode: "dynRest" };
+    }
     // A call-site instantiation whose concrete argument type does not map
     // is that argument's blocker: name it there, with its concrete type,
     // rather than as the declaration's unbound type parameter.
@@ -839,9 +915,18 @@ export function paramShapes(
     if (!mapped || mapped.kind === "void")
       lowerer.badType(blameOf?.(declParam, i) ?? declParam.name, tsType);
     if (declParam.dotDotDotToken) {
-      if (mapped.kind !== "array")
-        lowerer.badType(blameOf?.(declParam, i) ?? declParam.name, tsType);
-      return { type: mapped, mode: "rest" };
+      if (mapped.kind === "array") return { type: mapped, mode: "rest" };
+      // A JavaScript rest parameter, and an `any[]`/`unknown[]` rest, ride
+      // the checked-dynamic variadic ABI the declaration path gives them
+      // (paramShape's dynRest rule): the instance packs the whole argument
+      // list into one dyn array, as the implementation body reads it.
+      if (
+        isJsSourceFile(ts.getSourceFileOfNode(declParam)) ||
+        isAnyArrayType(tsType, lowerer.checker) ||
+        mapped.kind === "dyn"
+      )
+        return { type: DYN, mode: "dynRest" };
+      lowerer.badType(blameOf?.(declParam, i) ?? declParam.name, tsType);
     }
     if (declParam.initializer) return defaultParameterShape(lowerer, declParam, mapped);
     // A checked-value slot holds undefined directly, so an omitted
@@ -894,6 +979,45 @@ function mentionsTypeParameter(
     ((t as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference) !== 0 &&
     lowerer.checker.getTypeArguments(t as ts.TypeReference).some(mentions)
   );
+}
+
+/** Whether `t` names one of `bound`'s type parameters anywhere: as the type
+ * itself, a union or intersection arm, a type argument, a call or construct
+ * signature's parameter or return type, or a property's type. A parameter of
+ * a type that merely sits in a generic scope (`(item: Column) => void`)
+ * names none, and keeps the type it had outside that scope. */
+function namesBoundTypeParameter(
+  lowerer: Lowerer,
+  t: ts.Type,
+  bound: ReadonlyMap<ts.Symbol, IrType>,
+  seen: Set<ts.Type> = new Set(),
+): boolean {
+  if (t.flags & ts.TypeFlags.TypeParameter) {
+    const symbol = t.getSymbol();
+    return symbol !== undefined && bound.has(symbol);
+  }
+  if (seen.has(t)) return false;
+  seen.add(t);
+  const names = (part: ts.Type): boolean => namesBoundTypeParameter(lowerer, part, bound, seen);
+  if (t.isUnionType() || t.isIntersectionType()) return ts.constituentTypes(t).some(names);
+  if (t.getAliasTypeArguments().some(names)) return true;
+  if ((t.flags & ts.TypeFlags.Object) === 0) return false;
+  const object = t as ts.ObjectType;
+  if ((object.objectFlags & ts.ObjectFlags.Reference) !== 0)
+    return lowerer.checker.getTypeArguments(t as ts.TypeReference).some(names);
+  for (const signature of [
+    ...lowerer.checker.getCallSignatures(t),
+    ...lowerer.checker.getConstructSignatures(t),
+  ]) {
+    if (names(lowerer.checker.getReturnTypeOfSignature(signature))) return true;
+    for (const parameter of signature.getParameters()) {
+      if (names(lowerer.checker.getTypeOfSymbol(parameter))) return true;
+    }
+  }
+  for (const property of lowerer.checker.getPropertiesOfType(t)) {
+    if (names(lowerer.checker.getTypeOfSymbol(property))) return true;
+  }
+  return false;
 }
 
 /** A default expression may itself yield undefined. Keep that arm in the

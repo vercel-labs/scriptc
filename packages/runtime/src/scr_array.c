@@ -1,4 +1,5 @@
 #include "scr_runtime.h"
+#include "scr_dyn_ops.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -240,10 +241,28 @@ static bool scr_arr_has_ops(const ScrArr *a) {
   return a->elem == SCR_ELEM_REF || a->elem == SCR_ELEM_CREF;
 }
 
+/* The identity array conversion (scr_array.h): the array's elements are one
+ * arm of the union whose descriptor `ops` is, so from now on its element
+ * releases and traces dispatch over that union's arms. The element kind and
+ * the cycle header are the array's own and do not change; only the ops id
+ * does, once, at a source-level conversion. */
+void scr_arr_retype_ops(ScrArr *a, ScrArrOps *ops) {
+  if (!scr_arr_has_ops(a)) return;
+  uint32_t id = scr_arr_ops_id(ops);
+  // Allocate the ext (and move inline slots) BEFORE reading the flags:
+  // scr_arr_ext sets SCR_ARR_HAS_EXT and may move the dense storage, so
+  // writing stale flags back would drop the ext pointer and let the next
+  // operation treat the array as having no extended storage.
+  if (id == SCR_ARR_OPS_OVERFLOW) scr_arr_ext(a)->ops = ops;
+  uint16_t flags = (uint16_t)(a->spare & ((1u << SCR_ARR_OPS_SHIFT) - 1));
+  a->spare = (uint16_t)(flags | (id << SCR_ARR_OPS_SHIFT));
+}
+
 /* Releases an element slot of kind `elem`, with element ops `ops` for
- * SCR_ELEM_REF. An array's kind and ops never change, so loops look them up
- * once (element releases may run teardown, which reloads anything read
- * through the array). */
+ * SCR_ELEM_REF. An array's kind never changes, and its ops change only at
+ * an arrayRetype (never between a release loop's iterations), so loops look
+ * them up once (element releases may run teardown, which reloads anything
+ * read through the array). */
 static inline void scr_elem_release_with(uint8_t elem, const ScrArrOps *ops, uint64_t slot) {
   void *p = scr_slot_to_ptr(slot);
   if (!p) return;
@@ -270,6 +289,10 @@ static void scr_elem_release(const ScrArr *a, uint64_t slot) {
 
 static uint64_t scr_elem_retain_slot(const ScrArr *a, uint64_t slot) {
   return scr_elem_retain_with(a->elem, scr_arr_ops(a), slot);
+}
+
+void scr_arr_release_element(ScrArr *a, void *p) {
+  scr_elem_release(a, scr_slot_from_ptr(p));
 }
 
 /* ToNumber and ToString of a foreign element. Both can run user code and
@@ -319,7 +342,7 @@ static void scr_arr_release_state_slot(const ScrArr *a, uint64_t slot, uint8_t s
   if (state == SCR_ARR_VALUE) {
     if (scr_elem_is_ref(a->elem)) scr_elem_release(a, slot);
   } else if (state == SCR_ARR_FOREIGN) {
-    scr_dyn_release(scr_slot_to_ptr(slot));
+    scr_dyn_consumer_ops_acquire()->release(scr_slot_to_ptr(slot));
   }
 }
 
@@ -1917,7 +1940,7 @@ static void scr_arr_release_foreign(ScrArr *a) {
     uint64_t old = a->data[i];
     *scr_arr_state_in(states, i) = SCR_ARR_HOLE;
     a->data[i] = 0;
-    scr_dyn_release(scr_slot_to_ptr(old));
+    scr_dyn_consumer_ops_acquire()->release(scr_slot_to_ptr(old));
   }
   ScrArrExt *x = scr_arr_ext_of(a);
   for (size_t i = 0; i < x->sparse_len; i++) {
@@ -1925,7 +1948,7 @@ static void scr_arr_release_foreign(ScrArr *a) {
     uint64_t old = x->sparse[i].slot;
     x->sparse[i].state = SCR_ARR_HOLE;
     x->sparse[i].slot = 0;
-    scr_dyn_release(scr_slot_to_ptr(old));
+    scr_dyn_consumer_ops_acquire()->release(scr_slot_to_ptr(old));
   }
   x->foreign = false;
 }
@@ -1933,9 +1956,9 @@ static void scr_arr_release_foreign(ScrArr *a) {
 /* Releases an array's elements and ext contents (destroy's first half). */
 static void scr_arr_release_contents(ScrArr *a) {
   if (scr_arr_ext_of(a)) {
-    scr_dyn_release(scr_arr_ext_of(a)->metadata);
+    scr_dyn_consumer_ops_acquire()->release(scr_arr_ext_of(a)->metadata);
     scr_arr_ext_of(a)->metadata = NULL;
-    scr_dyn_release(scr_arr_ext_of(a)->prototype);
+    scr_dyn_consumer_ops_acquire()->release(scr_arr_ext_of(a)->prototype);
     scr_arr_ext_of(a)->prototype = NULL;
     if (scr_arr_ext_of(a)->foreign) scr_arr_release_foreign(a);
   }
@@ -2169,7 +2192,7 @@ static void scr_arr_retype_empty(ScrArr *a, uint8_t elem, const ScrArrOps *ops) 
       if (states[i] == SCR_ARR_VALUE)
         scr_elem_release_with(old_elem, old_ops, payloads[i]);
       else if (states[i] == SCR_ARR_FOREIGN)
-        scr_dyn_release(scr_slot_to_ptr(payloads[i]));
+        scr_dyn_consumer_ops_acquire()->release(scr_slot_to_ptr(payloads[i]));
     }
     for (size_t i = 0; i < x->prop_len; i++) free(x->props[i].key);
     scr_arr_sparse_free(x->sparse);
@@ -2231,10 +2254,10 @@ static bool scr_arr_species_is_class(ScrArr *recv, const ScrArrClass *cls) {
       break;
     }
     ScrDyn *next = scr_dyn_get_prototype(cur);
-    scr_dyn_release(cur);
+    scr_dyn_consumer_ops_acquire()->release(cur);
     cur = next;
   }
-  if (cur != NULL) scr_dyn_release(cur);
+  if (cur != NULL) scr_dyn_consumer_ops_acquire()->release(cur);
   /* A replaced prototype whose chain does not name this class as its
    * constructor makes Node's species the Array constructor; the result must
    * not inherit the replaced prototype. */
@@ -3008,7 +3031,7 @@ static double *scr_arr_coerced_numbers(const ScrArr *a, size_t *count) {
       out[i] = scr_arr_foreign_conversions()->to_number(held[i]);
       failed = scr_exc_pending();
     }
-    scr_dyn_release(held[i]);
+    scr_dyn_consumer_ops_acquire()->release(held[i]);
   }
   free(held);
   if (failed) {
@@ -3209,7 +3232,7 @@ double scr_arr_get_number(const ScrArr *a, double i) {
     /* The conversion can call user code that removes the element. */
     ScrDyn *value = scr_dyn_retain(scr_slot_to_ptr(slot));
     double number = scr_arr_foreign_conversions()->to_number(value);
-    scr_dyn_release(value);
+    scr_dyn_consumer_ops_acquire()->release(value);
     return number;
   }
   return state == SCR_ARR_VALUE ? scr_slot_to_f64(slot) : NAN;
@@ -3346,12 +3369,12 @@ ScrDyn *scr_arr_get_foreign(const ScrArr *a, double i) {
 void scr_arr_foreign_throw(const ScrArr *a, double i, const ScrStr *want) {
   ScrDyn *value = scr_arr_get_foreign(a, i);
   scr_dyn_check_fail(NULL, want->data, value ? value : scr_dyn_undefined());
-  scr_dyn_release(value);
+  scr_dyn_consumer_ops_acquire()->release(value);
 }
 
 void scr_dyn_foreign_throw(ScrDyn *value, const char *want) {
   scr_dyn_check_fail(NULL, want, value);
-  scr_dyn_release(value);
+  scr_dyn_consumer_ops_acquire()->release(value);
 }
 
 bool scr_arr_delete(ScrArr *a, double i) {
@@ -4067,7 +4090,8 @@ ScrArr *scr_arr_flat_copy(const ScrArr *a, ScrArr *out, bool flatten) {
 static bool scr_arr_ref_eq(const ScrArr *a, uint64_t slot, void *v) {
   void *p = scr_slot_to_ptr(slot);
   if (a->elem == SCR_ELEM_STR) return scr_str_eq((ScrStr *)p, (ScrStr *)v);
-  if (a->elem == SCR_ELEM_REF && scr_arr_ops(a)->retain == scr_dyn_retain_v) {
+  if (a->elem == SCR_ELEM_REF && scr_dyn_consumer_ops_acquire() != NULL &&
+      scr_arr_ops(a)->retain == scr_dyn_consumer_ops_acquire()->retain_v) {
     return scr_dyn_strict_eq((ScrDyn *)p, (ScrDyn *)v);
   }
   if (a->elem == SCR_ELEM_REF && scr_arr_ops(a)->retain == scr_closure_retain_v)
@@ -4130,7 +4154,8 @@ bool scr_arr_includes_bool(ScrArr *a, bool v) {
 }
 
 bool scr_arr_includes_ref(ScrArr *a, void *v) {
-  if (a->elem == SCR_ELEM_REF && scr_arr_ops(a)->retain == scr_dyn_retain_v) {
+  if (a->elem == SCR_ELEM_REF && scr_dyn_consumer_ops_acquire() != NULL &&
+      scr_arr_ops(a)->retain == scr_dyn_consumer_ops_acquire()->retain_v) {
     const ScrDyn *needle = (const ScrDyn *)v;
     if (needle->kind == SCR_DYN_NUM && needle->v.num != needle->v.num) {
       const uint8_t *states = scr_arr_scan_states(a);
@@ -5532,7 +5557,10 @@ void scr_bytes_sort_compare(ScrBytes *b, ScrClosure *f, uint32_t arity) {
   scr_dyn_this_push_dyn(NULL);
   bool sorted = scr_bytes_merge_sort(work2, 0, n, work1, &c);
   scr_dyn_this_pop();
-  if (sorted) {
+  /* A comparator can transfer the receiver's buffer. Node stops writing
+   * then (the detached view reports no elements), so a completed sort does
+   * not touch the storage once the view is no longer live. */
+  if (sorted && scr_bytes_view_usable(b)) {
     for (size_t i = 0; i < n; i++) scr_bytes_sort_store(b, i, scr_slot_to_f64(work1[i]));
   }
   free(work1);
@@ -6349,6 +6377,14 @@ bool scr_arr_sort_dense(ScrArr *a, ScrClosure *f, uint32_t arity, bool owned, in
 
 ScrStr *scr_arr_join(ScrArr *a, ScrStr *sep) {
   size_t cap = 64;
+  /* The separators alone can pass Node's maximum string length. A sparse
+   * array's result would be preallocated below first (its byte capacity can
+   * exceed the string cap and trap), so fail with Node's RangeError here. */
+  size_t sep_units = scr_str_units_count(sep);
+  if (a->len > 1 && sep_units > SCR_STR_MAX_UNITS / (a->len - 1)) {
+    scr_str_throw_too_long();
+    return scr_str_empty_value();
+  }
   /* String widths are already known. Size once to avoid growth and copying
    * even when the array holds holes, explicit undefined or sparse slots.
    * Numeric formatting stays single-pass rather than formatting twice. */
@@ -6356,11 +6392,24 @@ ScrStr *scr_arr_join(ScrArr *a, ScrStr *sep) {
     const size_t limit = SIZE_MAX - sizeof(ScrStr) - 1;
     if (a->len > 1 && sep->len > limit / (a->len - 1)) scr_arr_oom();
     cap = a->len > 1 ? (a->len - 1) * sep->len : 0;
+    /* The result's byte capacity is summed before anything is appended; the
+     * elements can size it past the string cap even when the separators fit
+     * (two near-maximum strings), and the allocation would trap before the
+     * append guard reported Node's RangeError. Count the pieces' UTF-16
+     * length here and fail with that RangeError first. */
+    size_t units = a->len > 1 ? (a->len - 1) * sep_units : 0;
     for (size_t i = 0; i < a->len; i++) {
       uint64_t slot;
       if (scr_arr_state_at(a, i, &slot) != SCR_ARR_VALUE) continue;
       const ScrStr *s = (const ScrStr *)scr_slot_to_ptr(slot);
-      if (s) cap = scr_join_size(cap, s->len);
+      if (!s) continue;
+      cap = scr_join_size(cap, s->len);
+      size_t piece = scr_str_units_count(s);
+      if (piece > SCR_STR_MAX_UNITS - units) {
+        scr_str_throw_too_long();
+        return scr_str_empty_value();
+      }
+      units += piece;
     }
   }
   ScrStr *out = scr_str_alloc_raw(0, cap);
@@ -6370,7 +6419,7 @@ ScrStr *scr_arr_join(ScrArr *a, ScrStr *sep) {
   bool lead_low = lone && a->len > 1 && scr_wtf8_low_at(sep->data);
   /* The result's UTF-16 length against Node's maximum, accumulated as the
    * pieces are appended (scr_join_append). */
-  size_t units = 0, sep_units = scr_str_units_count(sep);
+  size_t units = 0;
   /* The length is read once: a conversion that shortens the array leaves
    * the indices past its new end empty. */
   size_t length = a->len;
@@ -6388,8 +6437,15 @@ ScrStr *scr_arr_join(ScrArr *a, ScrStr *sep) {
       if (value->kind == SCR_DYN_UNDEF || value->kind == SCR_DYN_NULL) continue;
       scr_dyn_retain(value);
       ScrStr *text = scr_arr_foreign_conversions()->to_string(value);
-      scr_dyn_release(value);
-      if (!text) break;
+      scr_dyn_consumer_ops_acquire()->release(value);
+      if (!text) {
+        /* ToString threw: the exception is pending, and the partially built
+         * result must not escape. Compiled code polls the exception as the
+         * call returns, so hand back the empty sentinel (as the length guard
+         * does) instead of leaking the builder. */
+        scr_str_release(out);
+        return scr_str_empty_value();
+      }
       if (!scr_join_append(&out, &units, text->data, text->len, scr_str_units_count(text))) {
         scr_str_release(text);
         goto too_long;
@@ -6523,7 +6579,7 @@ void scr_arr_set_prototype_override(ScrArr *a, ScrDyn *prototype) {
   ScrDyn *held = prototype ? scr_dyn_retain(prototype) : scr_dyn_new_null();
   ScrDyn *old = x->prototype;
   x->prototype = held;
-  scr_dyn_release(old);
+  scr_dyn_consumer_ops_acquire()->release(old);
 }
 
 void scr_arr_copy_metadata(ScrArr *a, ScrDyn *target) {
@@ -6537,7 +6593,7 @@ void scr_arr_copy_metadata(ScrArr *a, ScrDyn *target) {
     if (fields) {
       for (size_t i = 0; i < scr_dyn_obj_count(fields); i++)
         scr_dyn_copy_prop_at(target, fields, i);
-      scr_dyn_release(fields);
+      scr_dyn_consumer_ops_acquire()->release(fields);
     }
     return;
   }
@@ -6565,7 +6621,7 @@ ScrArr *scr_arr_named_keys(ScrArr *a) {
       ScrDynProp entry = scr_dyn_obj_prop_at(fields, i);
       if (entry.enumerable) scr_arr_push_ref(keys, scr_str_new(entry.key, entry.key_len));
     }
-    scr_dyn_release(fields);
+    scr_dyn_consumer_ops_acquire()->release(fields);
     return keys;
   }
   const ScrDyn *metadata = x->metadata;
@@ -6584,12 +6640,25 @@ ScrArr *scr_arr_named_keys(ScrArr *a) {
 }
 
 bool scr_arr_has_named_key(ScrArr *a, ScrStr *key) {
+  ScrDyn *fields = scr_arr_class_fields(a);
+  if (fields != NULL) {
+    /* An Array subclass's declared fields are own properties of the
+     * instance, whether or not a view has copied them. */
+    bool found = scr_dyn_obj_get(fields, key->data, key->len) != NULL;
+    scr_dyn_consumer_ops_acquire()->release(fields);
+    if (found) return true;
+  }
   const ScrArrExt *x = scr_arr_ext_of(a);
   if (!x) return false;
   if (scr_arr_prop_index(a, key->data, key->len) != SIZE_MAX) return true;
   const ScrDyn *metadata = x->metadata;
   if (metadata && metadata->kind == SCR_DYN_HANDLE && metadata->v.handle.tag == SCR_DYNH_MATCH_SOURCE)
-    return true; /* index, input and groups, the only keys a pending result lists */
+    /* A pending match result's own named properties are index, input and
+     * groups (groups is own even when the pattern names no group); indices
+     * exists only with the `d` flag, which this engine refuses. */
+    return (key->len == 5 &&
+            (memcmp(key->data, "index", 5) == 0 || memcmp(key->data, "input", 5) == 0)) ||
+           (key->len == 6 && memcmp(key->data, "groups", 6) == 0);
   if (!metadata || metadata->kind != SCR_DYN_OBJ) return false;
   for (size_t i = 0; i < scr_dyn_obj_count(metadata); i++) {
     ScrDynProp entry = scr_dyn_obj_prop_at(metadata, i);
@@ -6608,7 +6677,7 @@ void scr_arr_adopt_view_properties(ScrArr *a, ScrDyn *view, ScrArr *target) {
     ScrDyn *old = x->prototype;
     x->prototype = from->prototype;
     from->prototype = NULL;
-    scr_dyn_release(old);
+    scr_dyn_consumer_ops_acquire()->release(old);
   }
   /* An Array subclass instance's class is in its out-of-line storage, which
    * the commit gives to `a`: the class moves to `a`'s, and so stays with the
@@ -6667,6 +6736,6 @@ void scr_arr_adopt_view_properties(ScrArr *a, ScrDyn *view, ScrArr *target) {
   ScrArrExt *x = scr_arr_ext(a);
   ScrDyn *old = x->metadata;
   x->metadata = scr_dyn_obj_count(named) ? named : NULL;
-  if (!x->metadata) scr_dyn_release(named);
-  scr_dyn_release(old);
+  if (!x->metadata) scr_dyn_consumer_ops_acquire()->release(named);
+  scr_dyn_consumer_ops_acquire()->release(old);
 }

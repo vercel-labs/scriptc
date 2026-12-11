@@ -1,4 +1,4 @@
-import { recordToEnvPairs } from "./environment.js";
+import { lowerOptionalEnvOption, recordToEnvPairs } from "./environment.js";
 import {
   boolLit,
   dynUndefinedExpr,
@@ -41,7 +41,7 @@ import {
 import { staticForkModulePath } from "../../fork-target.js";
 import { resolveWorkerEntrySource } from "../../resolve.js";
 import { tsgoPath } from "../../dts-paths.js";
-import { optionMember } from "./arguments.js";
+import { isPureReadShape, lowerBuiltinOptionalDefault, optionMember } from "./arguments.js";
 import { knownBufEncoding } from "../containers/bytes.js";
 
 /** The child-process args list: one string[] value. An omitted list
@@ -2074,18 +2074,33 @@ export function lowerSpawnCall(lowerer: Lowerer, expr: ts.CallExpression, loc: S
             // A runtime boolean — the portable daemon idiom `detached:
             // process.platform !== "win32"` — reaches the same
             // POSIX_SPAWN_SETSID flag through scr_spawn_opts's bool slot.
-            detached = bind("%spawnDetached", lowerer.lowerExprExpecting(m.value, BOOL));
+            detached = bind(
+              "%spawnDetached",
+              lowerBuiltinOptionalDefault(lowerer, m.value, BOOL, boolLit(false, loc)),
+            );
             plain = false;
           }
           break;
         }
-        case "env":
-          hasEnv = boolLit(true, loc);
-          envPairs = bind("%spawnEnv", recordToEnvPairs(lowerer, m.value));
+        case "env": {
+          const envOption = lowerOptionalEnvOption(lowerer, m.value, loc);
+          if (envOption === null) {
+            lowerer.noLowering(
+              "spawn with this env option",
+              m.value,
+              "pass a string-keyed object (spread process.env or build a Record<string, string>), or an optional parameter of one",
+            );
+          }
+          hasEnv = bind("%spawnHasEnv", envOption.hasEnv);
+          envPairs = bind("%spawnEnv", envOption.envPairs);
           plain = false;
           break;
+        }
         case "cwd":
-          cwd = bind("%spawnCwd", lowerer.lowerExprExpecting(m.value, STRING));
+          cwd = bind(
+            "%spawnCwd",
+            lowerBuiltinOptionalDefault(lowerer, m.value, STRING, strLit("", loc)),
+          );
           plain = false;
           break;
         case "windowsHide":
@@ -2303,12 +2318,16 @@ export function lowerForkCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Sr
     );
   }
 
-  let inMode = 1;
-  let outMode = 1;
-  let errMode = 1;
+  let inMode: IrExpr = numLit(1, loc);
+  let outMode: IrExpr = numLit(1, loc);
+  let errMode: IrExpr = numLit(1, loc);
   let sawStdio = false;
   let sawNullishScalar = false;
   let silent = false;
+  // A runtime `silent` value (an optional boolean parameter): Node's fork
+  // pipes every stdio slot when it is true and inherits when it is false.
+  // The final modes choose at run time.
+  let silentRuntime: IrExpr | null = null;
   let hasEnv: IrExpr = boolLit(false, loc);
   let envPairs: IrExpr = { kind: "arrayLit", elems: [], type: arrayOf(STRING), loc };
   let cwd: IrExpr = { kind: "strLit", value: "", type: STRING, loc };
@@ -2343,22 +2362,49 @@ export function lowerForkCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Sr
       }
       switch (member.name) {
         case "cwd":
-          cwd = lowerer.lowerExprExpecting(member.value, STRING);
+          cwd = lowerBuiltinOptionalDefault(lowerer, member.value, STRING, strLit("", loc));
           break;
-        case "env":
-          hasEnv = boolLit(true, loc);
-          envPairs = recordToEnvPairs(lowerer, member.value);
+        case "env": {
+          const envOption = lowerOptionalEnvOption(lowerer, member.value, loc);
+          if (envOption === null) {
+            lowerer.noLowering(
+              "fork with this env option",
+              member.value,
+              "pass a string-keyed object (spread process.env or build a Record<string, string>), or an optional parameter of one",
+            );
+          }
+          hasEnv = envOption.hasEnv;
+          envPairs = envOption.envPairs;
           break;
-        case "silent":
-          if (member.value.kind === ts.SyntaxKind.TrueKeyword) silent = true;
+        }
+        case "silent": {
+          const type = lowerer.typeOf(member.value);
+          const parts = type.isUnionType() ? ts.constituentTypes(type) : [type];
+          const present = parts.filter(
+            (part) =>
+              (part.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Void)) === 0,
+          );
+          if (
+            present.length < parts.length &&
+            present.every((part) => (part.flags & ts.TypeFlags.BooleanLike) !== 0) &&
+            isPureReadShape(member.value)
+          ) {
+            silentRuntime = lowerBuiltinOptionalDefault(
+              lowerer,
+              member.value,
+              BOOL,
+              boolLit(false, loc),
+            );
+          } else if (member.value.kind === ts.SyntaxKind.TrueKeyword) silent = true;
           else if (member.value.kind !== ts.SyntaxKind.FalseKeyword) {
             lowerer.noLowering(
               "fork with a non-literal silent option",
               member.value,
-              "silent must be a boolean literal",
+              "silent must be a boolean",
             );
           }
           break;
+        }
         case "stdio": {
           if (ts.isArrayLiteralExpression(member.value)) {
             if (member.value.elements.nodes.length !== 4) {
@@ -2381,13 +2427,13 @@ export function lowerForkCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Sr
             const inEntry = stdioMode(member.value.elements.nodes[0]!, "stdin");
             const outEntry = stdioMode(member.value.elements.nodes[1]!, "stdout");
             const errEntry = stdioMode(member.value.elements.nodes[2]!, "stderr");
-            inMode = inEntry === -1 ? 3 : inEntry;
-            outMode = outEntry === -1 ? 3 : outEntry;
-            errMode = errEntry === -1 ? 3 : errEntry;
+            inMode = numLit(inEntry === -1 ? 3 : inEntry, loc);
+            outMode = numLit(outEntry === -1 ? 3 : outEntry, loc);
+            errMode = numLit(errEntry === -1 ? 3 : errEntry, loc);
           } else {
             const mode = stdioMode(member.value, "scalar");
             sawNullishScalar = mode === -1;
-            if (mode !== -1) inMode = outMode = errMode = mode;
+            if (mode !== -1) inMode = outMode = errMode = numLit(mode, loc);
           }
           sawStdio = true;
           break;
@@ -2422,10 +2468,21 @@ export function lowerForkCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Sr
       }
     }
   }
-  if (sawNullishScalar) inMode = outMode = errMode = silent ? 3 : 1;
-  if (!sawStdio && silent) inMode = outMode = errMode = 3;
+  const silentModes = (): IrExpr =>
+    silentRuntime === null
+      ? numLit(silent ? 3 : 1, loc)
+      : {
+          kind: "ternary",
+          cond: silentRuntime,
+          then: numLit(3, loc),
+          else_: numLit(1, loc),
+          type: F64,
+          loc,
+        };
+  if (sawNullishScalar) inMode = outMode = errMode = silentModes();
+  if (!sawStdio) inMode = outMode = errMode = silentModes();
 
-  return withChildArgsCheck(
+  const call = withChildArgsCheck(
     lowerer,
     {
       kind: "libCall",
@@ -2433,9 +2490,9 @@ export function lowerForkCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Sr
       args: [
         numLit(targetId, loc),
         lowerChildArgsArg(lowerer, argsNode, loc),
-        numLit(inMode, loc),
-        numLit(outMode, loc),
-        numLit(errMode, loc),
+        inMode,
+        outMode,
+        errMode,
         hasEnv,
         envPairs,
         cwd,
@@ -2447,6 +2504,17 @@ export function lowerForkCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Sr
     (a) => ({ envPairs: a[6], cwd: a[7] }),
     loc,
   );
+  // A runtime silent value is evaluated where Node evaluates the option
+  // member even when explicit stdio modes leave it no work.
+  return silentRuntime !== null && !isSafeToDiscard(silentRuntime)
+    ? {
+        kind: "seqExpr",
+        stmts: [{ kind: "exprStmt", expr: silentRuntime, loc }],
+        result: call,
+        type: CHILD_T,
+        loc,
+      }
+    : call;
 }
 
 /** An exec/execFile callback whose parameters a JavaScript source or an
@@ -2574,6 +2642,7 @@ export function lowerExecFileCall(
   // `cwd`, `env`, `timeout` and `killSignal` (the SCR_CHILD_CP_OPTIONS
   // build): the launch members the callback slice lacked.
   let cwd: IrExpr | null = null;
+  let hasEnv: IrExpr = boolLit(false, loc);
   let envPairs: IrExpr | null = null;
   let timeout: IrExpr | null = null;
   let killSignal: IrExpr | null = null;
@@ -2615,25 +2684,49 @@ export function lowerExecFileCall(
           );
         }
       } else if (member.name === "maxBuffer") {
-        maxBuffer = lowerer.lowerExprExpecting(member.value, F64);
+        maxBuffer = lowerBuiltinOptionalDefault(
+          lowerer,
+          member.value,
+          F64,
+          numLit(1024 * 1024, loc),
+        );
         optionSteps.push("limit");
       } else if (member.name === "cwd") {
-        cwd = lowerer.lowerExprExpecting(member.value, STRING);
+        // Node's cwd is optional: an explicit undefined (an optional
+        // parameter passed through) is the absent option, not a missing
+        // string. The runtime reads "" as the inherited directory.
+        cwd = lowerBuiltinOptionalDefault(lowerer, member.value, STRING, strLit("", loc));
         optionSteps.push(4);
       } else if (member.name === "env") {
         // A REPLACEMENT environment, as for spawn and spawnSync; `env: {}`
-        // is an empty environment, not the inherited one.
-        envPairs = recordToEnvPairs(lowerer, member.value);
-        optionSteps.push(6);
+        // is an empty environment, not the inherited one, and an optional
+        // env parameter's undefined arm inherits (the has-env slot stays
+        // false).
+        const envOption = lowerOptionalEnvOption(lowerer, member.value, loc);
+        if (envOption === null) {
+          lowerer.noLowering(
+            `${what} with this env option`,
+            member.value,
+            "pass a string-keyed object (spread process.env or build a Record<string, string>), or an optional parameter of one",
+          );
+        }
+        envPairs = envOption.envPairs;
+        hasEnv = envOption.hasEnv;
+        // The presence flag and the pairs are two reads of the same
+        // optional value. Snapshot both here, at the env member's source
+        // position: a later option expression may clear or set the holder.
+        optionSteps.push(5, 6);
       } else if (member.name === "timeout") {
         // Node's validateTimeout (the runtime): an unsigned integer, or a
         // nullish value that means no deadline. The delay rides the
         // launch's eighth argument.
-        const t = lowerer.typeOf(member.value);
-        if (!(t.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined))) {
-          timeout = lowerer.lowerExprExpecting(member.value, F64);
-          optionSteps.push(7);
-        }
+        // An optional timeout (number | undefined) is Node's absent
+        // deadline; lower it as `value ?? 0` so its effects run where the
+        // member sits and a present value keeps its runtime validation.
+        // null is Node's absent deadline too (validateTimeout accepts a
+        // nullish value), so the slot's default covers both arms.
+        timeout = lowerBuiltinOptionalDefault(lowerer, member.value, F64, numLit(0, loc), true);
+        optionSteps.push(7);
       } else if (member.name === "killSignal") {
         // sanitizeKillSignal's name form: a literal from Node's table
         // (the runtime's twin resolves it; SIGTERM without one).
@@ -2813,7 +2906,7 @@ export function lowerExecFileCall(
       nativeCallback,
       boolLit(shellForm, loc),
       cwd ?? strLit("", loc),
-      boolLit(envPairs !== null, loc),
+      hasEnv,
       envPairs ?? { kind: "arrayLit", elems: [], type: arrayOf(STRING), loc },
       timeout ?? numLit(0, loc),
       killSignal ?? strLit("", loc),

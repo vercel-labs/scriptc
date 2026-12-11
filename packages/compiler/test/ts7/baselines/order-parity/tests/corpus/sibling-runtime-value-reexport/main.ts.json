@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/sibling-runtime-value-reexport/deps/d13-slider.d.ts",
+  "<repo>/tests/corpus/sibling-runtime-value-reexport/main.ts"
+ ],
+ "diags": []
+}

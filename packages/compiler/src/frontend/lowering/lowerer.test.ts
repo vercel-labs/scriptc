@@ -3,6 +3,7 @@ import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, test, vi } from "vitest";
 import {
+  BOOL,
   DYN,
   F64,
   NULL_T,
@@ -548,4 +549,173 @@ test("the lifted-function index answers what a scan of the list answers", () => 
   expect(lowerer.liftedFnNamed("%helper.a")).toBe(first);
   expect(lowerer.liftedFnNamed("%helper.b")).toBeUndefined();
   expect(lowerer.liftedFnNamed("%helper.c")).toBeUndefined();
+});
+
+test("widthLiftPlan routes a record matching a narrower arm of a recursive discriminated union", () => {
+  const lowerer = context();
+  const exprType = {} as Type;
+  const exprId = lowerer.unions.recursiveRef(exprType, () => "Expr");
+  const expr: IrType = { kind: "union", unionId: exprId };
+  const optExpr: IrType = {
+    kind: "union",
+    unionId: lowerer.unions.intern([expr, UNDEFINED_T]),
+  };
+  const optBool: IrType = {
+    kind: "union",
+    unionId: lowerer.unions.intern([BOOL, UNDEFINED_T]),
+  };
+  const lit = record(
+    lowerer.shapes.intern([
+      { name: "kind", type: STRING },
+      { name: "value", type: F64 },
+    ]),
+  );
+  const selfRef = record(lowerer.shapes.intern([{ name: "kind", type: STRING }]));
+  const callValue = record(
+    lowerer.shapes.intern([
+      { name: "args", type: { kind: "array", elem: expr } },
+      { name: "callee", type: expr },
+      { name: "kind", type: STRING },
+      { name: "receiver", type: optExpr },
+      { name: "untyped", type: optBool },
+    ]),
+  );
+  const newValue = record(
+    lowerer.shapes.intern([
+      { name: "args", type: { kind: "array", elem: expr } },
+      { name: "callee", type: expr },
+      { name: "kind", type: STRING },
+    ]),
+  );
+  lowerer.unions.finalizeRecursive(exprType, [lit, selfRef, callValue, newValue], {
+    field: "kind",
+    cases: [
+      { tag: 0, values: ["lit"] },
+      { tag: 1, values: ["selfRef"] },
+      { tag: 2, values: ["callValue"] },
+      { tag: 3, values: ["newValue"] },
+    ],
+  });
+
+  // Exact match for newValue (tag 3) must still route by kind because callValue
+  // keeps every field of newValue and adds optional receiver/untyped slots.
+  expect(lowerer.widthLiftPlan(newValue, expr)).toEqual({ how: "discriminantRoute" });
+  const routed = lowerer.applyWidthLift(
+    { how: "discriminantRoute" },
+    { kind: "varRef", localId: "v.0", type: newValue, loc },
+    expr,
+    loc,
+  );
+  expect(routed.kind).toBe("call");
+  const routeFn = lowerer.liftedFnNamed((routed as { callee: string }).callee);
+  expect(routeFn).toBeDefined();
+  const routeJson = JSON.stringify(routeFn!.body);
+  expect(routeJson).toContain('"callValue"');
+  expect(routeJson).toContain('"newValue"');
+  // The callValue branch widens into callValue's shape with absent optional fields.
+  const callBranch = routeFn!.body.find(
+    (stmt) => stmt.kind === "if" && JSON.stringify(stmt.cond).includes('"callValue"'),
+  );
+  expect(callBranch?.kind).toBe("if");
+  const widthCallee = /"%rec\.width\.[^"]+"/.exec(JSON.stringify(callBranch))?.[0]?.slice(1, -1);
+  expect(widthCallee).toBeDefined();
+  const widthFn = lowerer.liftedFnNamed(widthCallee!);
+  expect(widthFn?.returnType).toEqual(callValue);
+  expect(JSON.stringify(widthFn?.body)).toContain('"fieldAbsent"');
+
+  // Narrower field types (tag < 0) fit both callValue and newValue and must
+  // route by kind before absentOnly can collapse the selection to newValue.
+  const narrowCall = record(
+    lowerer.shapes.intern([
+      { name: "args", type: { kind: "array", elem: expr } },
+      { name: "callee", type: lit },
+      { name: "kind", type: STRING },
+    ]),
+  );
+  expect(lowerer.widthLiftPlan(narrowCall, expr)).toEqual({ how: "discriminantRoute" });
+
+  // callValue itself also routes because newValue drops only optional fields.
+  expect(lowerer.widthLiftPlan(callValue, expr)).toEqual({ how: "discriminantRoute" });
+
+  // lit keeps a direct wrap: selfRef drops lit's required `value` field.
+  expect(lowerer.widthLiftPlan(lit, expr)).toEqual({ how: "wrap", tag: 0 });
+});
+
+test("widthLiftPlan routes a record whose field type widens in a sibling discriminated arm", () => {
+  const lowerer = context();
+  const numOrStr: IrType = { kind: "union", unionId: lowerer.unions.intern([F64, STRING]) };
+  const armA = record(
+    lowerer.shapes.intern([
+      { name: "kind", type: STRING },
+      { name: "x", type: F64 },
+    ]),
+  );
+  const armB = record(
+    lowerer.shapes.intern([
+      { name: "kind", type: STRING },
+      { name: "x", type: numOrStr },
+    ]),
+  );
+  const union: IrType = {
+    kind: "union",
+    unionId: lowerer.unions.intern([armA, armB], {
+      field: "kind",
+      cases: [
+        { tag: 0, values: ["a"] },
+        { tag: 1, values: ["b"] },
+      ],
+    }),
+  };
+  expect(lowerer.widthLiftPlan(armA, union)).toEqual({ how: "discriminantRoute" });
+});
+
+test("reuses completed width plans within one conversion query", () => {
+  const lowerer = context();
+  // Each layer is a record of two fields of the previous layer; the empty
+  // base makes every layer lift into every shallower one, so both fields of
+  // each pair ask the same nested question. The union's two sibling arms
+  // ask it once more apiece.
+  const layers = 30;
+  let prev: IrType = record(lowerer.shapes.intern([]));
+  const levels: IrType[] = [prev];
+  for (let i = 1; i <= layers; i++) {
+    prev = record(
+      lowerer.shapes.intern([
+        { name: "a", type: prev },
+        { name: "b", type: prev },
+      ]),
+    );
+    levels.push(prev);
+  }
+  const union: IrType = {
+    kind: "union",
+    unionId: lowerer.unions.intern([levels[layers - 2]!, levels[layers - 3]!]),
+  };
+  expect(lowerer.widthLiftPlan(levels[layers]!, union)).toBeNull();
+});
+
+test("an overflow plan made under an in-progress assumption does not survive its failure", () => {
+  const lowerer = context();
+  // A source whose index value cannot enter the destination's: the completed
+  // plan is null, but while the pair is marked in progress the overflow
+  // planner answers optimistically. A plan made from that answer must not be
+  // reused by a sibling query after the assumption fails.
+  const sourceId = lowerer.shapes.intern([], false, STRING);
+  const destId = lowerer.shapes.intern([], false, F64);
+  const source = record(sourceId);
+  const dest = record(destId);
+  lowerer.coercions.widthPlanDepth = 1; // an outer conversion query is open
+  try {
+    const key = `ovfp:${sourceId}:${destId}`;
+    lowerer.coercions.planning.add(key);
+    try {
+      expect(lowerer.widthLiftPlan(source, dest)).toEqual({ how: "ovf" });
+    } finally {
+      lowerer.coercions.planning.delete(key);
+    }
+    expect(lowerer.widthLiftPlan(source, dest)).toBeNull();
+  } finally {
+    lowerer.coercions.widthPlanDepth = 0;
+    lowerer.coercions.widthPlans.clear();
+  }
 });

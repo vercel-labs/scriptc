@@ -556,8 +556,7 @@ export function emitFilesystemLibCall(host: LlvmEmitterContext, e: LibCallExpr):
     // The callback MOVES into the watcher's registry; the adapter is
     // runtime-provided per listener shape (zero-param, the eventType
     // string, or the compiler's (eventType, filename) adapter). May
-    // throw (ENOENT, or the macOS directory-names refusal) — the
-    // standard pending check.
+    // throw (ENOENT) — the standard pending check.
     host.usesTimers = true;
     const cbT = e.args[1]!.type;
     if (cbT.kind !== "func")
@@ -688,7 +687,7 @@ export function emitFilesystemLibCall(host: LlvmEmitterContext, e: LibCallExpr):
     // (recv, event, flags, listener) — flags: 1 once, 2 prepend. The
     // listener MOVES in; the adapter follows the event (0 change, 1
     // error, 2 close — CLOSE takes no adapter, a plain zero-arg call).
-    // Registration can throw (the macOS directory-names refusal).
+    // A closed watcher drops the listener at once instead of adding it.
     const flagsArg = e.args[2]!;
     if (flagsArg.kind !== "numLit")
       throw new InternalCompilerError("llvm emitter bug: watcher.on flags not a literal");

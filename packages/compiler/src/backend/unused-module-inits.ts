@@ -264,10 +264,22 @@ export function dropUnusedModuleInitializers(mod: IrModule): IrModule {
       const memo = ownedGlobalsMemo.get(view.file);
       if (memo !== undefined) return memo;
       const assigned = new Map<string, IrExpr[]>();
+      // Every write to one of these globals counts, wherever it is written:
+      // a plain assignment, an assignment in expression position, a read
+      // that can put a foreign value there, or an increment.
+      const tainted = new Set<string>();
       for (const fn of functions) {
-        if (fn.loc.file !== view.file) continue;
         everyStmtList(fn.body, {
-          expr: () => true,
+          expr: (node) => {
+            if (node.kind === "assignExpr" && view.globals.has(node.localId)) {
+              const list = assigned.get(node.localId);
+              if (list === undefined) assigned.set(node.localId, [node.value]);
+              else list.push(node.value);
+            } else if (node.kind === "incDec" && view.globals.has(node.localId)) {
+              tainted.add(node.localId);
+            }
+            return true;
+          },
           stmt: (stmt) => {
             if (stmt.kind === "assign" && view.globals.has(stmt.localId)) {
               const list = assigned.get(stmt.localId);
@@ -282,7 +294,7 @@ export function dropUnusedModuleInitializers(mod: IrModule): IrModule {
       for (;;) {
         let changed = false;
         for (const [id, values] of assigned) {
-          if (owned.has(id)) continue;
+          if (owned.has(id) || tainted.has(id)) continue;
           if (values.every((value) => isPrivateValue(value, (name) => owned.has(name)))) {
             owned.add(id);
             changed = true;
@@ -301,12 +313,20 @@ export function dropUnusedModuleInitializers(mod: IrModule): IrModule {
     const ownedLocals = (fn: IrFunction): Set<string> => {
       const assigned = new Map<string, IrExpr[]>();
       const note = (id: string, value: IrExpr): void => {
+        // A module global's ownership is the module-level proof's alone: a
+        // local proof of a global would skip what other functions store there.
+        if (globalsById.has(id)) return;
         const list = assigned.get(id);
         if (list === undefined) assigned.set(id, [value]);
         else list.push(value);
       };
+      const tainted = new Set<string>();
       everyStmtList(fn.body, {
-        expr: () => true,
+        expr: (node) => {
+          if (node.kind === "assignExpr") note(node.localId, node.value);
+          else if (node.kind === "incDec") tainted.add(node.localId);
+          return true;
+        },
         stmt: (stmt) => {
           if (stmt.kind === "varDecl" && stmt.init !== null) note(stmt.localId, stmt.init);
           else if (stmt.kind === "assign") note(stmt.localId, stmt.value);
@@ -318,7 +338,7 @@ export function dropUnusedModuleInitializers(mod: IrModule): IrModule {
       for (let round = 0; round < 4; round++) {
         let changed = false;
         for (const [id, values] of assigned) {
-          if (owned.has(id) || params.has(id) || values.length === 0) continue;
+          if (owned.has(id) || params.has(id) || tainted.has(id) || values.length === 0) continue;
           if (
             values.every((value) =>
               isPrivateValue(value, (name) => owned.has(name) || moduleOwned(name)),
@@ -603,6 +623,17 @@ export function dropUnusedModuleInitializers(mod: IrModule): IrModule {
           if (file !== view.file && !droppedFiles.has(file)) return true;
     return false;
   };
+  // A cycle drops as a unit: when anything still reads one member, the
+  // others stay so the cycle keeps its evaluation order. Restoring happens
+  // inside the fixed point, so a restored member's own dependencies are
+  // re-propagated: the modules it reads stay with it.
+  const byCycle = new Map<number, string[]>();
+  for (const name of cycleOf.keys()) {
+    const id = cycleOf.get(name)!;
+    const list = byCycle.get(id);
+    if (list === undefined) byCycle.set(id, [name]);
+    else list.push(name);
+  }
   for (let changed = true; changed;) {
     changed = false;
     const droppedFiles = new Set<string>();
@@ -615,19 +646,9 @@ export function dropUnusedModuleInitializers(mod: IrModule): IrModule {
       dropped.delete(name);
       changed = true;
     }
-  }
-  // A cycle drops as a unit: when anything still reads one member, the
-  // others stay so the cycle keeps its evaluation order.
-  {
-    const byCycle = new Map<number, string[]>();
-    for (const name of cycleOf.keys()) {
-      const id = cycleOf.get(name)!;
-      const list = byCycle.get(id);
-      if (list === undefined) byCycle.set(id, [name]);
-      else list.push(name);
-    }
     for (const list of byCycle.values())
-      if (list.some((name) => !dropped.has(name))) for (const name of list) dropped.delete(name);
+      if (list.some((name) => !dropped.has(name)))
+        for (const name of list) if (dropped.delete(name)) changed = true;
   }
   if (process.env["SCRIPTC_UNUSED_INITS_TRACE"] !== undefined)
     for (const name of dropped)

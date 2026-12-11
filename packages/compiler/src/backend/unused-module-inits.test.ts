@@ -2,6 +2,7 @@ import { expect, test } from "vitest";
 import {
   BOOL,
   F64,
+  STRING,
   VOID,
   type IrExpr,
   type IrFunction,
@@ -228,6 +229,7 @@ test("a mutation of a global aliased from another module stays", () => {
   );
   const out = dropUnusedModuleInitializers(mod);
   const initOut = out.functions.find((f) => f.name === "%init.2");
+  console.error("DBG init", JSON.stringify(initOut?.body.map((s) => s.kind)));
   expect(initOut).toBeDefined();
   expect(initOut!.body).toContainEqual(fill);
 });
@@ -347,6 +349,110 @@ test("an initializer that only loads an initialized module is dropped", () => {
   ]);
   const kept = dropUnusedModuleInitializers(ordered);
   expect(kept.functions.map((f) => f.name)).toContain("%init.2");
+});
+
+test("a dependency of a retained cycle member stays", () => {
+  const module = (): IrModule => ({
+    irVersion: 17,
+    sourceFile: "entry.ts",
+    entry: "%main",
+    functions: [
+      main([
+        run("%init.0", "entry.ts"),
+        { kind: "exprStmt", expr: call("%m.b.used", "entry.ts"), loc: at("entry.ts") },
+      ]),
+      // The entry loads a barrel, the barrel loads a; a and b import each
+      // other; a also reads d's global.
+      fn("%init.0", "entry.ts", [run("%init.4", "entry.ts")]),
+      init(4, "barrel.ts", [1], []),
+      init(1, "a.ts", [2, 3], [assign("%g.a.av", ref("%g.d.K", "a.ts"), "a.ts")]),
+      init(2, "b.ts", [1], []),
+      fn("%m.b.used", "b.ts", [{ kind: "return", value: num(7, "b.ts"), loc: at("b.ts") }], F64),
+      init(3, "d.ts", [], [assign("%g.d.K", num(3, "d.ts"), "d.ts")]),
+    ],
+    globals: [
+      global(loaded(1), null, BOOL),
+      global(loaded(2), null, BOOL),
+      global(loaded(3), null, BOOL),
+      global(loaded(4), null, BOOL),
+      global("%g.a.av", "a.ts"),
+      global("%g.d.K", "d.ts"),
+    ],
+  });
+  const out = dropUnusedModuleInitializers(module());
+  // b is used, so the cycle keeps a; a reads d, so d stays with it.
+  expect(out.functions.map((f) => f.name)).toContain("%init.1");
+  expect(out.functions.map((f) => f.name)).toContain("%init.2");
+  expect(out.functions.map((f) => f.name)).toContain("%init.3");
+  expect(out.globals?.map((g) => g.id)).toContain("%g.d.K");
+});
+
+test("an assignment in expression position breaks a global's privacy", () => {
+  const mod = unusedModule();
+  const bytes: IrType = { kind: "bytes", elem: "u8" };
+  const fill: IrStmt = {
+    kind: "exprStmt",
+    expr: {
+      kind: "bytesIntrinsic",
+      method: "fillElem",
+      receiver: ref("%g.m2.buf", "unused.ts", bytes),
+      args: [num(42, "unused.ts")],
+      type: bytes,
+      loc: at("unused.ts"),
+    },
+    loc: at("unused.ts"),
+  };
+  mod.functions[3] = init(
+    2,
+    "unused.ts",
+    [],
+    [
+      assign(
+        "%g.m2.buf",
+        {
+          kind: "bytesNew",
+          source: {
+            kind: "strIntrinsic",
+            method: "length",
+            receiver: ref("%g.m2.s", "unused.ts", STRING),
+            args: [],
+            type: F64,
+            loc: at("unused.ts"),
+          },
+          type: bytes,
+          loc: at("unused.ts"),
+        },
+        "unused.ts",
+      ),
+      fill,
+    ],
+  );
+  // A function swaps the buffer for another module's in expression position.
+  mod.functions.push(
+    fn("%m2.swap", "unused.ts", [
+      {
+        kind: "exprStmt",
+        expr: {
+          kind: "assignExpr",
+          localId: "%g.m2.buf",
+          value: ref("%g.m1.shared", "unused.ts", bytes),
+          type: bytes,
+          loc: at("unused.ts"),
+        },
+        loc: at("unused.ts"),
+      },
+    ]),
+  );
+  mod.globals?.push(
+    global("%g.m2.s", "unused.ts", STRING),
+    global("%g.m2.buf", "unused.ts", bytes),
+    global("%g.m1.shared", "barrel.ts", bytes),
+  );
+  const out = dropUnusedModuleInitializers(mod);
+  const initOut = out.functions.find((f) => f.name === "%init.2");
+  console.error("DBG init", JSON.stringify(initOut?.body.map((s) => s.kind)));
+  expect(initOut).toBeDefined();
+  expect(initOut!.body).toContainEqual(fill);
 });
 
 test("a kept reader blocks stripping an effectful initializer", () => {

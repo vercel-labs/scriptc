@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
 import type { CompileRequestOptions, CompileRequestResult } from "../compile-types.js";
+import { RESERVED_DIAGNOSTIC_CODES } from "../diagnostics/codes.js";
 import {
   IR_ENVELOPE_FORMAT,
   IR_ENVELOPE_VERSION,
@@ -13,6 +14,19 @@ import { F64, VOID, type IrModule } from "./ir.js";
 import { IR_VERSION, serializeModule } from "./serialize.js";
 
 const loc = { file: "external-build.test.ts", start: 0, end: 0 };
+
+// The reserved external-IR rows own these codes. Name the rows rather than the
+// numbers so this test never re-claims a code that other work has reserved.
+function reservedCode(summary: string): string {
+  const entry = Object.entries(RESERVED_DIAGNOSTIC_CODES).find(([, text]) => text === summary);
+  if (entry === undefined) throw new Error(`no reserved diagnostic: ${summary}`);
+  return entry[0];
+}
+const MALFORMED_ENVELOPE = reservedCode("malformed IR envelope, encoding, or schema violation");
+const SEMANTIC_FAILURE = reservedCode("IR semantic or safety validation failure");
+const PRIVILEGED_CONSTRUCT = reservedCode(
+  "privileged or internal-only IR construct disallowed on the external IR entry point",
+);
 
 function module(): IrModule {
   return {
@@ -123,7 +137,7 @@ test("a malformed envelope is refused before the pipeline runs", async () => {
   );
   expect(called).toBe(false);
   expect(result.ok).toBe(false);
-  if (!result.ok) expect(result.diagnostics[0]?.code).toBe("SC3010");
+  if (!result.ok) expect(result.diagnostics[0]?.code).toBe(MALFORMED_ENVELOPE);
 });
 
 test("a schema violation keeps its JSON path and never reaches the pipeline", async () => {
@@ -141,12 +155,12 @@ test("a schema violation keeps its JSON path and never reaches the pipeline", as
   expect(called).toBe(false);
   expect(result.ok).toBe(false);
   if (!result.ok) {
-    expect(result.diagnostics[0]?.code).toBe("SC3010");
+    expect(result.diagnostics[0]?.code).toBe(MALFORMED_ENVELOPE);
     expect(result.diagnostics[0]?.irPath).toBe("$.module.functions[0].body[0].opaque");
   }
 });
 
-test("the ffi capability without a manifest is refused with SC3014", async () => {
+test(`the ffi capability without a manifest is refused with ${PRIVILEGED_CONSTRUCT}`, async () => {
   const base = envelope();
   const value: IrInputEnvelope = {
     ...base,
@@ -168,7 +182,7 @@ test("the ffi capability without a manifest is refused with SC3014", async () =>
   expect(called).toBe(false);
   expect(result.ok).toBe(false);
   if (!result.ok)
-    expect(result.diagnostics.some((failure) => failure.code === "SC3014")).toBe(true);
+    expect(result.diagnostics.some((failure) => failure.code === PRIVILEGED_CONSTRUCT)).toBe(true);
 });
 
 test("a pipeline refusal is returned as a diagnostic, not thrown", async () => {
@@ -245,7 +259,7 @@ test("FFI imports must match the supplied manifest", async () => {
     });
     expect(refused.ok).toBe(false);
     if (!refused.ok) {
-      expect(refused.diagnostics[0]?.code).toBe("SC3012");
+      expect(refused.diagnostics[0]?.code).toBe(SEMANTIC_FAILURE);
       expect(refused.diagnostics[0]?.irPath).toBe("$.module.ffiImports[0].returns");
     }
     expect(called).toBe(1);

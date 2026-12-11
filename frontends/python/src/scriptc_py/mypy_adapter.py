@@ -7,6 +7,7 @@ refusal names the same Python span as the frontend's own checks.
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
@@ -19,21 +20,45 @@ _DIAGNOSTIC = re.compile(r"^(?P<path>.+?):(?P<line>\d+):(?P<column>\d+): error: 
 
 
 def check(path: str) -> None:
-    """Run the pinned mypy in strict mode over `path`, or refuse the program."""
+    """Run the pinned mypy in strict mode over `path`, or refuse the program.
 
-    with tempfile.TemporaryDirectory(prefix="scriptc-py-mypy-") as cache:
+    Building an untrusted project must not execute its code. mypy otherwise
+    reads the nearest mypy.ini/pyproject.toml (and imports its plugins), and
+    `python -m mypy` puts the current directory on sys.path, where a project
+    can shadow mypy itself. The check therefore uses a config we write, an
+    isolated interpreter started outside the project, and no inherited
+    PYTHONPATH."""
+
+    source = str(Path(path).resolve())
+    with tempfile.TemporaryDirectory(prefix="scriptc-py-mypy-") as directory:
+        config = Path(directory) / "mypy.ini"
+        config.write_text("[mypy]\nstrict = True\n", encoding="utf-8")
+        environment = {
+            key: value
+            for key, value in os.environ.items()
+            if key not in ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP")
+        }
+        environment["PYTHONPATH"] = ""
+        environment["PYTHONNOUSERSITE"] = "1"
+        environment["PYTHONSAFEPATH"] = "1"
         result = subprocess.run(
             [
                 sys.executable,
+                "-I",
+                "-P",
                 "-m",
                 "mypy",
+                "--config-file",
+                str(config),
                 "--strict",
                 "--no-error-summary",
                 "--show-column-numbers",
                 "--cache-dir",
-                cache,
-                path,
+                str(Path(directory) / "cache"),
+                source,
             ],
+            cwd=directory,
+            env=environment,
             capture_output=True,
             text=True,
             check=False,

@@ -27,9 +27,9 @@ def compile_source(source: str, path: str = "<memory>", *, type_check: bool = Fa
     tree = ast.parse(source, filename=path)
     if type_check and path != "<memory>":
         mypy_adapter.check(path)
-    functions, entry = lower.lower_source(path, source, tree)
+    functions, entry, capabilities = lower.lower_source(path, source, tree)
     module = ir.ir_module(path, functions, entry)
-    return ir.envelope(path, source, module, __version__)
+    return ir.envelope(path, source, module, __version__, capabilities)
 
 
 def compile_file(path: str | Path) -> Json:
@@ -39,9 +39,9 @@ def compile_file(path: str | Path) -> Json:
     source = resolved.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(resolved))
     mypy_adapter.check(str(resolved))
-    functions, entry = lower.lower_source(str(resolved), source, tree)
+    functions, entry, capabilities = lower.lower_source(str(resolved), source, tree)
     module = ir.ir_module(str(resolved), functions, entry)
-    return ir.envelope(str(resolved), source, module, __version__)
+    return ir.envelope(str(resolved), source, module, __version__, capabilities)
 
 
 def write_envelope(envelope: Json, path: str | Path) -> None:

@@ -37,6 +37,7 @@ INT = PyType("int", ir.t_bigint())
 STR = PyType("str", ir.t_string())
 BOOL = PyType("bool", ir.t_bool())
 NONE = PyType("none", None)
+BYTES = PyType("bytes", ir.t_bytes_u8())
 
 ANNOTATIONS: dict[str, PyType] = {"int": INT, "str": STR, "bool": BOOL}
 
@@ -103,6 +104,8 @@ class Lowering:
         self.line_starts = _line_starts(source)
         self.functions: dict[str, FunctionSig] = {}
         self.top_scope = Scope()
+        self.capabilities: set[str] = {"core-static"}
+        self.helpers: dict[str, Json] = {}
         self._collect_functions()
 
     # ── source locations ─────────────────────────────────────────────────
@@ -167,12 +170,13 @@ class Lowering:
 
     # ── module ───────────────────────────────────────────────────────────
 
-    def lower(self) -> tuple[list[Json], str]:
+    def lower(self) -> tuple[list[Json], str, list[str]]:
         body = self.lower_top_level(self.tree.body)
         entry_scope = self.top_scope
         functions: list[Json] = []
         for sig in self.functions.values():
             functions.append(self.lower_function(sig))
+        functions.extend(self.helpers.values())
         functions.append(
             ir.ir_function(
                 name="%entry",
@@ -183,7 +187,7 @@ class Lowering:
                 loc=ir.src_loc(self.path, 0, len(self.source.encode())),
             )
         )
-        return functions, "%entry"
+        return functions, "%entry", sorted(self.capabilities)
 
     def lower_top_level(self, nodes: list[ast.stmt]) -> list[Json]:
         body: list[Json] = []
@@ -264,7 +268,7 @@ class Lowering:
 
     def lower_expr_statement(self, node: ast.Expr, scope: Scope) -> Json:
         if isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name):
-            if node.value.func.id == "print":
+            if node.value.func.id == "print" and "print" not in self.functions:
                 return self.lower_print(node.value, scope)
         value = self.lower_expr(node.value, scope)
         return ir.expr_stmt(value, self.loc(node))
@@ -360,49 +364,68 @@ class Lowering:
         step = 1
         if len(node.iter.args) == 3:
             step_node = node.iter.args[2]
-            if (
-                not isinstance(step_node, ast.Constant)
-                or isinstance(step_node.value, bool)
-                or not isinstance(step_node.value, int)
-                or step_node.value == 0
-            ):
+            literal = _int_literal(step_node)
+            if literal is None or literal == 0:
                 raise self.error(step_node, "range step must be a nonzero integer literal")
-            step = step_node.value
-        args = [self.lower_expr(arg, scope) for arg in node.iter.args]
+            step = literal
         for arg in node.iter.args:
             if self.expr_type(arg, scope) is not INT:
                 raise self.error(arg, "range arguments must be int")
-        start: Json
-        if len(node.iter.args) == 1:
-            start = ir.lib_call("bigint.parse", [ir.str_lit("0", self.loc(node))], ir.t_bigint(), self.loc(node))
+        args = [self.lower_expr(arg, scope) for arg in node.iter.args]
+        loc = self.loc(node)
+        if len(args) == 1:
+            start = ir.lib_call(
+                "bigint.parse", [ir.str_lit("0", loc)], ir.t_bigint(), loc
+            )
+            stop = args[0]
         else:
             start = args[0]
-        stop = args[1] if len(args) >= 2 else args[0]
-        loc = self.loc(node)
+            stop = args[1]
+        start_temp = scope.temp(INT)
+        stop_temp = scope.temp(INT)
+        counter = scope.temp(INT)
+        zero = ir.lib_call("bigint.parse", [ir.str_lit("0", loc)], ir.t_bigint(), loc)
+        body: list[Json] = [
+            ir.var_decl(start_temp.local_id, start, loc),
+            ir.var_decl(stop_temp.local_id, stop, loc),
+            ir.var_decl(counter.local_id, ir.var_ref(start_temp.local_id, ir.t_bigint(), loc), loc),
+        ]
         var = scope.vars.get(node.target.id)
         if var is None:
             var = scope.add(node.target.id, INT, mutable=True)
-            body: list[Json] = [ir.var_decl(var.local_id, start, loc)]
+            body.append(ir.var_decl(var.local_id, zero, loc))
         else:
             if var.type is not INT:
                 raise self.error(node.target, "loop variable must be int")
             var.mutable = True
-            body = [ir.assign(var.local_id, start, loc)]
-        ref = ir.var_ref(var.local_id, ir.t_bigint(), loc)
         compare = "<" if step > 0 else ">"
-        cond = self.bigint_compare(compare, ref, stop, loc)
+        cond = self.bigint_compare(
+            compare,
+            ir.var_ref(counter.local_id, ir.t_bigint(), loc),
+            ir.var_ref(stop_temp.local_id, ir.t_bigint(), loc),
+            loc,
+        )
+        step_expr = ir.lib_call(
+            "bigint.parse", [ir.str_lit(str(abs(step)), loc)], ir.t_bigint(), loc
+        )
         increment = ir.assign(
-            var.local_id,
+            counter.local_id,
             ir.lib_call(
                 "bigint.add" if step > 0 else "bigint.sub",
-                [ir.var_ref(var.local_id, ir.t_bigint(), loc), ir.lib_call("bigint.parse", [ir.str_lit(str(abs(step)), loc)], ir.t_bigint(), loc)],
+                [ir.var_ref(counter.local_id, ir.t_bigint(), loc), step_expr],
                 ir.t_bigint(),
                 loc,
             ),
             loc,
         )
-        loop_body = self.lower_statements(node.body, scope) + [increment]
-        body.append(ir.while_stmt(cond, loop_body, loc))
+        # The target is assigned from a private counter at the top of every
+        # iteration, so rebinding it in the body cannot move the iteration.
+        # The increment lives in a finally body, so `continue` (and `break`)
+        # still advance the counter instead of spinning.
+        iteration = [ir.assign(var.local_id, ir.var_ref(counter.local_id, ir.t_bigint(), loc), loc)]
+        iteration.extend(self.lower_statements(node.body, scope))
+        self.capabilities.add("exceptions")
+        body.append(ir.while_stmt(cond, [ir.try_catch(iteration, [increment], loc)], loc))
         return body
 
     def lower_return(self, node: ast.Return, scope: Scope) -> Json:
@@ -509,6 +532,17 @@ class Lowering:
         name = node.func.id
         if node.keywords:
             raise self.error(node, "keyword arguments are not in the subset")
+        sig = self.functions.get(name)
+        if sig is not None:
+            if len(node.args) != len(sig.params):
+                raise self.error(node, f"'{name}' takes {len(sig.params)} arguments")
+            for arg, (_, param_type) in zip(node.args, sig.params, strict=True):
+                arg_type = self.expr_type(arg, scope)
+                if arg_type != param_type:
+                    raise self.error(
+                        arg, f"'{name}' expects {param_type.name}, not {arg_type.name}"
+                    )
+            return sig.return_type
         if name == "print":
             return NONE
         if name == "len":
@@ -525,19 +559,10 @@ class Lowering:
         if name == "bool":
             if len(node.args) != 1:
                 raise self.error(node, "bool takes one argument")
-            if self.expr_type(node.args[0], scope) not in (INT, STR, BOOL):
-                raise self.error(node, "bool is supported for int, str and bool")
+            if self.expr_type(node.args[0], scope) not in (INT, STR, BOOL, NONE):
+                raise self.error(node, "bool is supported for int, str, bool and None")
             return BOOL
-        sig = self.functions.get(name)
-        if sig is None:
-            raise self.error(node, f"call to '{name}' is not a function in this file")
-        if len(node.args) != len(sig.params):
-            raise self.error(node, f"'{name}' takes {len(sig.params)} arguments")
-        for arg, (_, param_type) in zip(node.args, sig.params, strict=True):
-            arg_type = self.expr_type(arg, scope)
-            if arg_type != param_type:
-                raise self.error(arg, f"'{name}' expects {param_type.name}, not {arg_type.name}")
-        return sig.return_type
+        raise self.error(node, f"call to '{name}' is not a function in this file")
 
     def lower_expr(self, node: ast.expr, scope: Scope) -> Json:
         loc = self.loc(node)
@@ -599,7 +624,13 @@ class Lowering:
         if self.expr_type(node.left, scope) is STR:
             if op in ("==", "!="):
                 return ir.str_eq(left, right, op == "!=", loc)
-            return ir.str_cmp(_STR_CMPOPS[op], left, right, loc)
+            return ir.bin_op(
+                op,
+                ir.call(self.str_compare_cp(), [left, right], ir.t_f64(), loc),
+                ir.f64_lit(0.0, loc),
+                ir.t_bool(),
+                loc,
+            )
         if op == "==":
             return ir.lib_call("bigint.eq", [left, right], ir.t_bool(), loc)
         if op == "!=":
@@ -615,15 +646,26 @@ class Lowering:
         if not isinstance(node.func, ast.Name):
             raise self.error(node, "only calls to a plain name are in the subset")
         name = node.func.id
+        sig = self.functions.get(name)
+        if sig is not None:
+            if len(node.args) != len(sig.params):
+                raise self.error(node, f"'{name}' takes {len(sig.params)} arguments")
+            for arg, (_, param_type) in zip(node.args, sig.params, strict=True):
+                arg_type = self.expr_type(arg, scope)
+                if arg_type != param_type:
+                    raise self.error(
+                        arg, f"'{name}' expects {param_type.name}, not {arg_type.name}"
+                    )
+            args = [self.lower_expr(arg, scope) for arg in node.args]
+            ir_type = sig.return_type.require_ir() if sig.return_type is not NONE else ir.t_void()
+            return ir.call(name, args, ir_type, loc)
         if name == "print":
             raise self.error(node, "print is a statement here, not a value")
         if name == "len":
-            return ir.lib_call(
-                "bigint.fromF64",
-                [ir.str_intrinsic("length", self.lower_expr(node.args[0], scope), [], ir.t_f64(), loc)],
-                ir.t_bigint(),
-                loc,
+            count = ir.lib_call(
+                "str.codePointCount", [self.lower_expr(node.args[0], scope)], ir.t_f64(), loc
             )
+            return ir.lib_call("bigint.fromF64", [count], ir.t_bigint(), loc)
         if name == "str":
             arg = node.args[0]
             if isinstance(arg, ast.Constant) and arg.value is None:
@@ -636,18 +678,103 @@ class Lowering:
                 return ir.bool_lit(False, loc)
             type_ = self.expr_type(arg, scope)
             return self.truthy(self.lower_expr(arg, scope), type_, loc)
-        sig = self.functions.get(name)
-        if sig is None:
-            raise self.error(node, f"call to '{name}' is not a function in this file")
-        if len(node.args) != len(sig.params):
-            raise self.error(node, f"'{name}' takes {len(sig.params)} arguments")
-        for arg, (_, param_type) in zip(node.args, sig.params, strict=True):
-            arg_type = self.expr_type(arg, scope)
-            if arg_type != param_type:
-                raise self.error(arg, f"'{name}' expects {param_type.name}, not {arg_type.name}")
-        args = [self.lower_expr(arg, scope) for arg in node.args]
-        ir_type = sig.return_type.require_ir() if sig.return_type is not NONE else ir.t_void()
-        return ir.call(name, args, ir_type, loc)
+        raise self.error(node, f"call to '{name}' is not a function in this file")
+
+    def str_compare_cp(self) -> str:
+        """A helper comparing two strings in UTF-8 byte order.
+
+        UTF-8 byte order preserves code-point order, which is Python's string
+        ordering; the IR's strCmp is UTF-16 order and differs for non-BMP
+        characters. The helper is emitted once per module."""
+        name = "%str_cmp_cp"
+        if name in self.helpers:
+            return name
+        loc = ir.src_loc(self.path, 0, 0)
+        helper = Scope()
+        a = helper.add("a", STR, False)
+        b = helper.add("b", STR, False)
+        ba = helper.add("ba", BYTES, False)
+        bb = helper.add("bb", BYTES, False)
+        la = helper.add("la", PyType("f64", ir.t_f64()), False)
+        lb = helper.add("lb", PyType("f64", ir.t_f64()), False)
+        i = helper.add("i", PyType("f64", ir.t_f64()), True)
+        x = helper.add("x", PyType("f64", ir.t_f64()), True)
+        y = helper.add("y", PyType("f64", ir.t_f64()), True)
+        zero = ir.f64_lit(0.0, loc)
+        one = ir.f64_lit(1.0, loc)
+        def ref(var: Var) -> Json:
+            return ir.var_ref(var.local_id, var.type.require_ir(), loc)
+
+        body: list[Json] = [
+            ir.var_decl(
+                ba.local_id,
+                ir.lib_call("buffer.fromStr", [ref(a), ir.str_lit("utf8", loc)], ir.t_bytes_u8(), loc),
+                loc,
+            ),
+            ir.var_decl(
+                bb.local_id,
+                ir.lib_call("buffer.fromStr", [ref(b), ir.str_lit("utf8", loc)], ir.t_bytes_u8(), loc),
+                loc,
+            ),
+            ir.var_decl(la.local_id, ir.bytes_intrinsic("length", ref(ba), [], ir.t_f64(), loc), loc),
+            ir.var_decl(lb.local_id, ir.bytes_intrinsic("length", ref(bb), [], ir.t_f64(), loc), loc),
+            ir.var_decl(i.local_id, zero, loc),
+            ir.var_decl(x.local_id, zero, loc),
+            ir.var_decl(y.local_id, zero, loc),
+            ir.while_stmt(
+                ir.bin_op(
+                    "<",
+                    ref(i),
+                    ir.ternary(
+                        ir.bin_op("<", ref(la), ref(lb), ir.t_bool(), loc),
+                        ref(la),
+                        ref(lb),
+                        ir.t_f64(),
+                        loc,
+                    ),
+                    ir.t_bool(),
+                    loc,
+                ),
+                [
+                    ir.assign(x.local_id, ir.bytes_intrinsic("get", ref(ba), [ref(i)], ir.t_f64(), loc), loc),
+                    ir.assign(y.local_id, ir.bytes_intrinsic("get", ref(bb), [ref(i)], ir.t_f64(), loc), loc),
+                    ir.if_stmt(
+                        ir.bin_op("!==", ref(x), ref(y), ir.t_bool(), loc),
+                        [ir.return_stmt(ir.bin_op("-", ref(x), ref(y), ir.t_f64(), loc), loc)],
+                        None,
+                        loc,
+                    ),
+                    ir.assign(i.local_id, ir.bin_op("+", ref(i), one, ir.t_f64(), loc), loc),
+                ],
+                loc,
+            ),
+            ir.if_stmt(
+                ir.bin_op("<", ref(la), ref(lb), ir.t_bool(), loc),
+                [ir.return_stmt(ir.f64_lit(-1.0, loc), loc)],
+                None,
+                loc,
+            ),
+            ir.if_stmt(
+                ir.bin_op(">", ref(la), ref(lb), ir.t_bool(), loc),
+                [ir.return_stmt(ir.f64_lit(1.0, loc), loc)],
+                None,
+                loc,
+            ),
+            ir.return_stmt(zero, loc),
+        ]
+        self.capabilities.add("core-static")
+        self.helpers[name] = ir.ir_function(
+            name=name,
+            params=[
+                ir.ir_param(a.local_id, a.name, ir.t_string()),
+                ir.ir_param(b.local_id, b.name, ir.t_string()),
+            ],
+            return_type=ir.t_f64(),
+            locals_=[ir.ir_local(v.local_id, v.name, v.type.require_ir(), v.mutable) for v in helper.locals],
+            body=body,
+            loc=loc,
+        )
+        return name
 
     def lower_print(self, node: ast.Call, scope: Scope) -> Json:
         loc = self.loc(node)
@@ -699,6 +826,19 @@ class Lowering:
 _BIGINT_NAMES = {"+": "add", "-": "sub", "*": "mul"}
 
 
+def _int_literal(node: ast.expr) -> int | None:
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, int) and not isinstance(node.value, bool):
+            return node.value
+        return None
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        inner = _int_literal(node.operand)
+        if inner is None:
+            return None
+        return -inner if isinstance(node.op, ast.USub) else inner
+    return None
+
+
 def _line_starts(source: str) -> list[int]:
     starts = [0]
     for line in source.splitlines(keepends=True):
@@ -714,5 +854,5 @@ def _expression_name(node: ast.expr) -> str:
     return type(node).__name__
 
 
-def lower_source(path: str, source: str, tree: ast.Module) -> tuple[list[Json], str]:
+def lower_source(path: str, source: str, tree: ast.Module) -> tuple[list[Json], str, list[str]]:
     return Lowering(path, source, tree).lower()

@@ -36,6 +36,10 @@ def t_string() -> Json:
     return {"kind": "string"}
 
 
+def t_bytes_u8() -> Json:
+    return {"kind": "bytes", "elem": "u8"}
+
+
 def t_void() -> Json:
     return {"kind": "void"}
 
@@ -149,6 +153,32 @@ def continue_stmt(loc: Json) -> Json:
     return {"kind": "continue", "loc": loc}
 
 
+def bytes_intrinsic(method: str, receiver: Json, args: list[Json], type_: Json, loc: Json) -> Json:
+    return {
+        "kind": "bytesIntrinsic",
+        "method": method,
+        "receiver": receiver,
+        "args": args,
+        "type": type_,
+        "loc": loc,
+    }
+
+
+def try_catch(
+    try_body: list[Json],
+    finally_body: list[Json] | None,
+    loc: Json,
+) -> Json:
+    return {
+        "kind": "tryCatch",
+        "tryBody": try_body,
+        "catchBody": None,
+        "catchLocalId": None,
+        "finallyBody": finally_body,
+        "loc": loc,
+    }
+
+
 def ir_param(local_id: str, name: str, type_: Json) -> Json:
     return {"localId": local_id, "name": name, "type": type_}
 
@@ -184,13 +214,19 @@ def ir_module(source_file: str, functions: list[Json], entry: str) -> Json:
     }
 
 
-def envelope(source_file: str, source_text: str, module: Json, producer_version: str) -> Json:
+def envelope(
+    source_file: str,
+    source_text: str,
+    module: Json,
+    producer_version: str,
+    capabilities: list[str] | None = None,
+) -> Json:
     return {
         "format": "scriptc-ir",
         "formatVersion": FORMAT_VERSION,
         "irVersion": IR_VERSION,
         "runtimeAbi": {"min": RUNTIME_ABI_MIN, "max": RUNTIME_ABI_MAX},
-        "capabilities": ["core-static"],
+        "capabilities": capabilities or ["core-static"],
         "producer": {"name": "scriptc-py", "version": producer_version},
         "sources": [{"file": source_file, "text": source_text}],
         "module": module,

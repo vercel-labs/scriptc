@@ -110,6 +110,12 @@ export function cpuDispatchKeyParts(cpuDispatch: boolean | undefined): string[] 
   return cpuDispatch === true ? ["cpu-dispatch-x86-64-v3"] : [];
 }
 
+/** Cache-key parts for a WASI build that turned SIMD128 off: the default
+ * module carries `+simd128`, so only the opt-out changes the emitted code. */
+export function wasmSimdKeyParts(wasmSimd: boolean | undefined): string[] {
+  return wasmSimd === false ? ["wasm-simd-off"] : [];
+}
+
 /** The error for a level on a target that is not x86-64, or null. */
 export function targetCpuTargetRefusal(
   cpu: TargetCpu | undefined,

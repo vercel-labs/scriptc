@@ -25,6 +25,7 @@ export const CLI_OPTIONS = {
   exceptions: { type: "string" },
   "target-cpu": { type: "string" },
   "cpu-dispatch": { type: "boolean" },
+  "wasm-simd": { type: "boolean", default: true },
   "profile-generate": { type: "string" },
   "profile-use": { type: "string" },
   sparse: { type: "boolean", default: false },
@@ -328,6 +329,18 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
           "--target-cpu above baseline. The SCRIPTC_CPU_LEVEL",
           "environment variable (0 to 4, or a level name) caps the",
           "level at run time (opt in; --emit=exe only)",
+        ],
+      },
+    ],
+  },
+  "wasm-simd": {
+    entries: [
+      {
+        term: "--no-wasm-simd",
+        help: [
+          "wasm32-wasi: emit the module without the SIMD128 target",
+          "feature. SIMD128 is on by default; turn it off only for a",
+          "runtime that predates WebAssembly SIMD (pre-2021)",
         ],
       },
     ],
@@ -750,6 +763,7 @@ const EXECUTABLE_OPTIONS: readonly CliOptionName[] = [
   "exceptions",
   "target-cpu",
   "cpu-dispatch",
+  "wasm-simd",
   "profile-generate",
   "profile-use",
   "keep-llvm",
@@ -874,7 +888,7 @@ export const CLI_COMMANDS: readonly CliCommand[] = [
       },
     ],
     positionals: [],
-    options: ["profile", "out", "emit-ir", "sanitize", "keep-llvm", "print"],
+    options: ["profile", "out", "emit-ir", "sanitize", "keep-llvm", "print", "wasm-simd"],
     toleratedOptions: [
       "libnode",
       "shape-overlay",
@@ -1088,6 +1102,7 @@ export const CLI_FAST_PATHS = {
       "libnode",
       "large-pages",
       "cpu-dispatch",
+      "wasm-simd",
       "keep-llvm",
       "sanitize",
       "ffi",

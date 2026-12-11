@@ -96,9 +96,10 @@ export function lanePlansEnabled(emitter: LlEmitter): boolean {
 
 /** Integers per vector for the target. The width is a property of the
  * target, not of a plan, so one plan lowers to every target's width. A
- * target without vector integers (wasm) gets width 1 and no plans. */
+ * WASI target carries SIMD128 (128-bit `v128`) unless the build turned it
+ * off, and a target without vector integers gets width 1 and no plans. */
 export function laneWidth(emitter: LlEmitter): number {
-  if (emitter.wasi) return 1;
+  if (emitter.wasi) return emitter.wasmSimd ? 4 : 1;
   const triple = emitter.targetTriple.toLowerCase();
   const host = triple || `${process.arch}-${process.platform}`;
   if (/^(aarch64|arm64)/.test(host)) return 4;

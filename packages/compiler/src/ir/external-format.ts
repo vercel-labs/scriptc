@@ -9,8 +9,8 @@
  * IR encoding.
  *
  * Nothing in the normal compile path imports this module. It parses and
- * reports; schema validation, capability enforcement, and normalization are
- * later stages. */
+ * reports; external-validate.ts owns schema validation, capability
+ * enforcement, and the semantic pass over the decoded module. */
 import { decodeModuleBinary, isIrEncoding } from "./codec.js";
 import { IR_CODEC_LAYOUT } from "./codec.generated.js";
 import type { IrModule } from "./ir.js";
@@ -27,7 +27,7 @@ export const MIN_SUPPORTED_IR_VERSION = 17 as const;
 export const MAX_JSON_DEPTH = 256;
 
 /** Bound on IR expression/statement/type nesting, enforced by the schema
- * validator that later stages add. */
+ * validator (external-validate.ts). */
 export const MAX_IR_NESTING_DEPTH = 128;
 
 /** The first bytes of the framed binary form. */
@@ -413,7 +413,9 @@ function parseHeader(
   if (!isJsonObject(parsed)) {
     return { ok: false, result: failure("SC3010", "the envelope must be a JSON object") };
   }
-  const raw = parsed as Partial<IrInputEnvelope>;
+  // The header slice deliberately spells `module: null`; the cast must not
+  // include it, or the compiled dyn-to-record check rejects that null.
+  const raw = parsed as Omit<Partial<IrInputEnvelope>, "module">;
   for (const key of Object.keys(raw)) {
     if (!ENVELOPE_FIELDS.includes(key)) {
       return {
@@ -644,27 +646,23 @@ function parseHeader(
   };
 }
 
-function assemble(header: ParsedEnvelopeHeader, module: IrModule): IrEnvelopeParseResult {
-  if (module.irVersion !== header.irVersion) {
+function assemble(header: ParsedEnvelopeHeader, irModule: IrModule): IrEnvelopeParseResult {
+  if (irModule.irVersion !== header.irVersion) {
     return failure(
       "SC3010",
-      `the envelope declares IR version ${header.irVersion} but module.irVersion is ${module.irVersion}`,
+      `the envelope declares IR version ${header.irVersion} but irModule.irVersion is ${irModule.irVersion}`,
     );
   }
-  return {
-    ok: true,
-    envelope: {
-      format: IR_ENVELOPE_FORMAT,
-      formatVersion: IR_ENVELOPE_VERSION,
-      irVersion: header.irVersion,
-      runtimeAbi: header.runtimeAbi,
-      capabilities: header.capabilities,
-      ...(header.producer === undefined ? {} : { producer: header.producer }),
-      ...(header.sources === undefined ? {} : { sources: header.sources }),
-      ...(header.extensions === undefined ? {} : { extensions: header.extensions }),
-      module,
-    },
-  };
+  // Build the envelope through Object.assign. The self-hosted compiler
+  // miscompiled the nested object literal forms (the module member reached
+  // validation as null), so the parsed header is copied at run time and the
+  // three envelope-owned fields are overlaid.
+  const envelope = Object.assign({}, header, {
+    format: IR_ENVELOPE_FORMAT,
+    formatVersion: IR_ENVELOPE_VERSION,
+    module: irModule,
+  }) as IrInputEnvelope;
+  return { ok: true, envelope: envelope } as IrEnvelopeParseResult;
 }
 
 function parseJsonEnvelope(bytes: Buffer): IrEnvelopeParseResult {

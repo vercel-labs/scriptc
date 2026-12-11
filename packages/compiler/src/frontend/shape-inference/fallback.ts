@@ -23,7 +23,7 @@ export interface OverlayAttribution {
   readonly annotations: Map<string, Set<number>>;
   /** Overlay files a refusal involves (where it sits, or what it names). */
   readonly files: Set<string>;
-  /** Refusals with no overlay annotation or file to blame. */
+  /** Refusals that blamed no overlay annotation. */
   readonly unattributed: number;
 }
 
@@ -44,20 +44,29 @@ export function attributeOverlayRefusals(
   const files = new Set<string>();
   let unattributed = 0;
   let checker: ts.TypeChecker | null = null;
-  // Blamed annotations and files so far (a refusal that adds none is
-  // unattributed).
+  // Annotation ids the refusal being attributed blames (a refusal that
+  // blames none is unattributed). `annotations` stays the batch's
+  // deduplicated union, so a hit is counted per refusal even when an earlier
+  // refusal already recorded that id: otherwise the refusal looks
+  // unattributed and the enclosing-function fallback drops unrelated
+  // annotations. A file only being involved — the refusal sits in it, or it
+  // declares something the refusal names — is not an attribution: counting
+  // it would blame the whole file (index.ts excludeRefusedOverlay) instead
+  // of the annotations the refusal depends on.
   let blamed = 0;
-  const addFile = (file: string): void => {
-    if (files.has(file)) return;
+  const blamedHere = new Set<string>();
+  const involveFile = (file: string): void => {
     files.add(file);
-    blamed++;
   };
   const add = (file: string, id: number): void => {
     let set = annotations.get(file);
     if (set === undefined) annotations.set(file, (set = new Set()));
-    if (!set.has(id)) blamed++;
     set.add(id);
-    addFile(file);
+    involveFile(file);
+    const hit = `${file}\u0000${id}`;
+    if (blamedHere.has(hit)) return;
+    blamedHere.add(hit);
+    blamed++;
   };
   // The ids in the trivia before a node (where the overlay writes them).
   const marksOf = (node: ts.Node): number[] => {
@@ -73,13 +82,16 @@ export function attributeOverlayRefusals(
   };
   // A declaration's annotation: on the declaration, or on the statement
   // holding it (`/** @type */ const x = …`, `/** @type */ this.f = …`).
+  // Scoped to the refusal being attributed: walking a declaration once stops
+  // cycles within a refusal, but a declaration an earlier refusal walked can
+  // still be evidence for this one.
   const visitedDecls = new Set<ts.Node>();
   const blameDeclaration = (decl: ts.Node, depth: number): void => {
     if (visitedDecls.has(decl)) return;
     visitedDecls.add(decl);
     const sf = decl.getSourceFile();
     if (!overlayFiles.has(sf.fileName)) return;
-    addFile(sf.fileName);
+    involveFile(sf.fileName);
     let marked = false;
     for (let n: ts.Node | undefined = decl, i = 0; n !== undefined && i < 4; n = n.parent, i++) {
       if (blameNode(n)) marked = true;
@@ -196,13 +208,17 @@ export function attributeOverlayRefusals(
   };
 
   for (const d of diagnostics) {
+    // Attribute this refusal on its own: the ids and declarations it finds
+    // must count even when an earlier refusal already recorded them.
+    blamed = 0;
+    blamedHere.clear();
+    visitedDecls.clear();
     const sf = program.getSourceFile(d.loc.file);
     if (sf === undefined) {
       unattributed++;
       continue;
     }
-    const before = blamed;
-    if (overlayFiles.has(sf.fileName)) addFile(sf.fileName);
+    if (overlayFiles.has(sf.fileName)) involveFile(sf.fileName);
     const node = innermostNodeAt(sf, d.loc.start, Math.max(d.loc.end, d.loc.start));
     // Enclosing annotated declarations, then the names of the refused
     // expression, or failing that of the statement around it.
@@ -226,7 +242,7 @@ export function attributeOverlayRefusals(
     }
     // Still nothing: the lowering of the enclosing function changed as a
     // whole (an instantiation the annotations inside it made possible).
-    if (blamed === before && wholeFunctions) {
+    if (blamed === 0 && wholeFunctions) {
       const fn = enclosingFunctionLike(node);
       if (fn !== undefined && overlayFiles.has(fn.getSourceFile().fileName)) {
         const visit = (n: ts.Node): void => {
@@ -239,7 +255,7 @@ export function attributeOverlayRefusals(
         visit(fn);
       }
     }
-    if (blamed === before) unattributed++;
+    if (blamed === 0) unattributed++;
   }
   return { annotations, files, unattributed };
 }

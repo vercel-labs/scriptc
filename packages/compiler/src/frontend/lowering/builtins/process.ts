@@ -30,6 +30,7 @@ import { resultIsDiscarded } from "../call-position.js";
 import { defaultAfterUndefined, lowerStaticallyUndefinedArgument } from "../optional-arguments.js";
 import { voidizedCallback } from "../lower-server.js";
 import {
+  BIGINT_T,
   BOOL,
   BYTES_U8,
   DYN,
@@ -300,6 +301,131 @@ export function programPatchesStdio(lowerer: Lowerer): boolean {
     if (found) break;
   }
   lowerer.patchesStdio = found;
+  return found;
+}
+
+/** Whether the program may write `process.hrtime` or its `bigint` member
+ * (fail closed). A direct `process.hrtime.bigint()` call site compiles to the
+ * runtime's clock, which is only Node's answer while nothing can replace
+ * the member. So the fact is set by any write that could reach it: an
+ * assignment (any operator), delete, or increment/decrement whose target is
+ * the hrtime object, the process global's `hrtime` member, or any value of a
+ * type that may hold the hrtime (untyped, or callable with a `bigint`
+ * member — an inferred alias keeps that shape), through dot or bracket
+ * access; and any `Object.assign`/`defineProperty`/`defineProperties` or
+ * `Reflect.set` on such a value. Such a program keeps the dynamic call,
+ * which reads the live member. Cached per program. */
+export function programPatchesHrtime(lowerer: Lowerer): boolean {
+  if (lowerer.patchesHrtime !== null) return lowerer.patchesHrtime;
+  let found = false;
+  /** Whether a value could be the hrtime object. */
+  const isHrtimeValue = (recv: ts.Expression): boolean => {
+    const bare = withoutParenthesesTypeWrappers(recv);
+    if (ts.isPropertyAccessExpression(bare)) {
+      if (lowerer.stdlibGlobalMember(bare, "process") === "hrtime") return true;
+    }
+    if (lowerer.isStdlibGlobal(bare, "process")) return true;
+    try {
+      const type = lowerer.typeOf(recv);
+      if ((type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) return true;
+      // process.hrtime's type is a callable with a `bigint` member; an
+      // inferred alias of it keeps that shape.
+      if (
+        lowerer.checker.getCallSignatures(type).length > 0 &&
+        lowerer.checker.getPropertyOfType(type, "bigint") !== undefined
+      )
+        return true;
+      return lowerer.mapTypeOf(type)?.kind === "dyn";
+    } catch (e) {
+      // A checker panic cannot prove the write absent: fail closed.
+      if (!isCheckerPanic(e)) throw e;
+      return true;
+    }
+  };
+  const isProcessGlobal = (expr: ts.Expression): boolean =>
+    lowerer.isStdlibGlobal(withoutParenthesesTypeWrappers(expr), "process");
+  /** Whether a write target can reach the hrtime member. */
+  const isTarget = (node: ts.Expression): boolean => {
+    if (ts.isPropertyAccessExpression(node)) {
+      if (node.name.text === "hrtime" && isProcessGlobal(node.expression)) return true;
+      // Any member of the hrtime object could be the one that matters
+      // (`bigint`), or change whether it is callable.
+      return !isProcessGlobal(node.expression) && isHrtimeValue(node.expression);
+    }
+    if (ts.isElementAccessExpression(node)) {
+      if (isProcessGlobal(node.expression)) {
+        const key = node.argumentExpression;
+        // A computed key cannot be proven not to be "hrtime".
+        return key === undefined || !ts.isStringLiteralLike(key) || key.text === "hrtime";
+      }
+      return isHrtimeValue(node.expression);
+    }
+    return false;
+  };
+  /** The name of a global constructor receiver (`Object`, `Reflect`,
+   * `globalThis.Object`, …), or null. */
+  const globalCtorName = (expr: ts.Expression): string | null => {
+    const bare = withoutParenthesesTypeWrappers(expr);
+    if (ts.isIdentifier(bare)) return lowerer.isStdlibGlobal(bare, bare.text) ? bare.text : null;
+    if (ts.isPropertyAccessExpression(bare) && ts.isIdentifier(bare.expression)) {
+      const root = bare.expression;
+      if (root.text === "globalThis" && lowerer.isStdlibGlobal(root, "globalThis")) {
+        return bare.name.text;
+      }
+    }
+    return null;
+  };
+  /** Object.assign/defineProperty/defineProperties and Reflect.set on a
+   * value that could hold the hrtime object install or replace the member. */
+  const isMemberInstall = (node: ts.CallExpression): boolean => {
+    const callee = withoutParenthesesTypeWrappers(node.expression);
+    if (!ts.isPropertyAccessExpression(callee)) return false;
+    const method = callee.name.text;
+    const base = globalCtorName(callee.expression);
+    const installs =
+      (base === "Object" &&
+        (method === "assign" || method === "defineProperty" || method === "defineProperties")) ||
+      (base === "Reflect" && method === "set");
+    if (!installs) return false;
+    const target = node.arguments.nodes[0];
+    return target !== undefined && isHrtimeValue(target);
+  };
+  const walk = (node: ts.Node): void => {
+    if (found) return;
+    if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+      node.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
+      isTarget(node.left)
+    ) {
+      found = true;
+      return;
+    }
+    if (ts.isDeleteExpression(node) && isTarget(node.expression)) {
+      found = true;
+      return;
+    }
+    if (
+      ts.isPrefixUnaryExpression(node) &&
+      (node.operator === ts.SyntaxKind.PlusPlusToken ||
+        node.operator === ts.SyntaxKind.MinusMinusToken) &&
+      isTarget(node.operand)
+    ) {
+      found = true;
+      return;
+    }
+    if (ts.isCallExpression(node) && isMemberInstall(node)) {
+      found = true;
+      return;
+    }
+    ts.forEachChild(node, walk);
+  };
+  for (const sf of lowerer.program.getImplementationSourceFiles()) {
+    if (sf.isDeclarationFile) continue;
+    walk(sf);
+    if (found) break;
+  }
+  lowerer.patchesHrtime = found;
   return found;
 }
 
@@ -2553,6 +2679,42 @@ export function lowerProcessMethodCall(
   access: ts.PropertyAccessExpression,
 ): IrExpr | null {
   if (call.questionDotToken) return null;
+  // process.hrtime.bigint(...) at a direct call site: read the monotonic
+  // clock into one bigint instead of going through the dynamic hrtime
+  // object's key lookup and closure call. The member answers the same
+  // function (scr_process_hrtime_value's bigint calls this one), so a
+  // stored value still takes the dynamic path; Node ignores the call's
+  // arguments, which are evaluated here for their side effects alone. A
+  // program that writes the property keeps the dynamic call, which reads
+  // whatever was installed there, as Node does.
+  if (
+    access.name.text === "bigint" &&
+    ts.isPropertyAccessExpression(access.expression) &&
+    lowerer.stdlibGlobalMember(access.expression, "process") === "hrtime" &&
+    !programPatchesHrtime(lowerer) &&
+    !call.arguments.nodes.some(ts.isSpreadElement)
+  ) {
+    const loc = locOf(call);
+    const callExpr: IrExpr = {
+      kind: "libCall",
+      fn: "process.hrtimeBigInt",
+      args: [],
+      type: BIGINT_T,
+      loc,
+    };
+    if (call.arguments.nodes.length === 0) return callExpr;
+    return {
+      kind: "seqExpr",
+      stmts: call.arguments.nodes.map((arg): IrStmt => ({
+        kind: "exprStmt",
+        expr: lowerer.lowerExpr(arg),
+        loc: locOf(arg),
+      })),
+      result: callExpr,
+      type: BIGINT_T,
+      loc,
+    };
+  }
   if (
     isJsSourceFile(ts.getSourceFileOfNode(call)) &&
     ts.isPropertyAccessExpression(access.expression)

@@ -587,7 +587,7 @@ static void scr_dgram_throw_received(int kind, const char *code, const char *hea
 }
 
 /* Forward declarations: the helpers below the socket surface. */
-static bool scr_dgram_ip6(const char *text, struct in6_addr *addr, unsigned *scope);
+static bool scr_dgram_ip6(const char *text, size_t len, struct in6_addr *addr, unsigned *scope);
 static bool scr_dgram_dyn_truthy(const ScrDyn *v);
 static void scr_dgram_throw_errno(int err, const char *syscall);
 static void scr_dgram_throw_exception_host_port(int err, const char *syscall, const char *ip,
@@ -661,7 +661,7 @@ static bool scr_dgram_host_addr(const ScrDgramSocket *s, const char *host, uint1
     if (strcmp(host, "localhost") == 0) host = "::1";
     unsigned scope = 0;
     struct in6_addr addr;
-    if (!scr_dgram_ip6(host, &addr, &scope)) return false;
+    if (!scr_dgram_ip6(host, strlen(host), &addr, &scope)) return false;
     a->sin6_addr = addr;
     a->sin6_scope_id = scope;
     *outlen = (socklen_t)sizeof *a;
@@ -685,7 +685,7 @@ static bool scr_dgram_numeric_host(const ScrDgramSocket *s, const char *text) {
   if (s->v6) {
     struct in6_addr addr;
     unsigned scope = 0;
-    return scr_dgram_ip6(text, &addr, &scope);
+    return scr_dgram_ip6(text, strlen(text), &addr, &scope);
   }
   struct in_addr addr;
   return inet_pton(AF_INET, text, &addr) == 1;
@@ -2340,21 +2340,27 @@ static const char *scr_dgram_cstr(const ScrStr *v, char *buf, size_t cap) {
 }
 
 /* uv_ip6_addr: an IPv6 literal with an optional %scope (an interface
- * name or number). */
-static bool scr_dgram_ip6(const char *text, struct in6_addr *addr, unsigned *scope) {
+ * name or number) in `len` bytes. */
+static bool scr_dgram_ip6(const char *text, size_t len, struct in6_addr *addr, unsigned *scope) {
+  const char *pct = memchr(text, '%', len);
+  size_t hostlen = pct != NULL ? (size_t)(pct - text) : len;
   char host[64];
-  const char *pct = strchr(text, '%');
-  size_t len = pct != NULL ? (size_t)(pct - text) : strlen(text);
-  if (len >= sizeof host) return false;
-  memcpy(host, text, len);
-  host[len] = '\0';
+  if (hostlen >= sizeof host) return false;
+  memcpy(host, text, hostlen);
+  host[hostlen] = '\0';
   if (inet_pton(AF_INET6, host, addr) != 1) return false;
   *scope = 0;
   if (pct != NULL) {
+    size_t n = len - hostlen - 1;
+    char name[64]; /* an interface name is short; a longer zone names none */
+    if (n < sizeof name) {
+      memcpy(name, pct + 1, n);
+      name[n] = '\0';
 #ifndef _WIN32
-    *scope = if_nametoindex(pct + 1);
+      *scope = if_nametoindex(name);
 #endif
-    if (*scope == 0) *scope = (unsigned)atoi(pct + 1);
+      if (*scope == 0) *scope = (unsigned)atoi(name);
+    }
   }
   return true;
 }
@@ -2369,7 +2375,7 @@ void scr_dgram_set_multicast_interface(ScrDgramSocket *s, ScrStr *iface /*borrow
   bool ok;
   if (text != NULL && inet_pton(AF_INET, text, &a4) == 1) {
     ok = s->fd >= 0 && setsockopt(s->fd, IPPROTO_IP, IP_MULTICAST_IF, (const void *)&a4, sizeof a4) == 0;
-  } else if (text != NULL && scr_dgram_ip6(text, &a6, &scope)) {
+  } else if (text != NULL && scr_dgram_ip6(text, strlen(text), &a6, &scope)) {
     ok = s->fd >= 0 &&
          setsockopt(s->fd, IPPROTO_IPV6, IPV6_MULTICAST_IF, (const void *)&scope, sizeof scope) == 0;
   } else {
@@ -2398,7 +2404,7 @@ static void scr_dgram_membership(ScrDgramSocket *s, ScrStr *group, ScrStr *iface
   struct in6_addr g6;
   unsigned gscope = 0;
   bool v4 = gtext != NULL && inet_pton(AF_INET, gtext, &g4) == 1;
-  if (!v4 && (gtext == NULL || !scr_dgram_ip6(gtext, &g6, &gscope))) {
+  if (!v4 && (gtext == NULL || !scr_dgram_ip6(gtext, strlen(gtext), &g6, &gscope))) {
     scr_dgram_throw_errno(EINVAL, syscall);
     return;
   }
@@ -2439,7 +2445,7 @@ static void scr_dgram_membership(ScrDgramSocket *s, ScrStr *group, ScrStr *iface
     if (iface != NULL) {
       struct in6_addr i6;
       unsigned iscope = 0;
-      if (itext == NULL || !scr_dgram_ip6(itext, &i6, &iscope)) {
+      if (itext == NULL || !scr_dgram_ip6(itext, strlen(itext), &i6, &iscope)) {
         scr_dgram_throw_errno(EINVAL, syscall);
         return;
       }
@@ -2477,7 +2483,7 @@ static void scr_dgram_source_membership(ScrDgramSocket *s, ScrStr *source, ScrSt
   struct in6_addr g6, s6;
   unsigned gscope = 0, sscope = 0;
   bool v4 = gtext != NULL && inet_pton(AF_INET, gtext, &g4) == 1;
-  bool v6 = !v4 && gtext != NULL && scr_dgram_ip6(gtext, &g6, &gscope);
+  bool v6 = !v4 && gtext != NULL && scr_dgram_ip6(gtext, strlen(gtext), &g6, &gscope);
   if (!v4 && !v6) {
     scr_dgram_throw_errno(EINVAL, syscall);
     return;
@@ -2521,7 +2527,7 @@ static void scr_dgram_source_membership(ScrDgramSocket *s, ScrStr *source, ScrSt
     }
     return;
   }
-  if (stext == NULL || !scr_dgram_ip6(stext, &s6, &sscope)) {
+  if (stext == NULL || !scr_dgram_ip6(stext, strlen(stext), &s6, &sscope)) {
     scr_dgram_throw_errno(EINVAL, syscall);
     return;
   }
@@ -2530,7 +2536,7 @@ static void scr_dgram_source_membership(ScrDgramSocket *s, ScrStr *source, ScrSt
   if (has_iface) {
     struct in6_addr i6;
     unsigned iscope = 0;
-    if (itext == NULL || !scr_dgram_ip6(itext, &i6, &iscope)) {
+    if (itext == NULL || !scr_dgram_ip6(itext, strlen(itext), &i6, &iscope)) {
       scr_dgram_throw_errno(EINVAL, syscall);
       return;
     }
@@ -2953,19 +2959,11 @@ static ScrDyn *scr_dns_exception(int rc, const char *syscall, const ScrStr *host
   return d;
 }
 
+/* 4 or 6 for an IP literal, 0 otherwise, by net.isIP's own tests: a scoped
+ * IPv6 literal is still a literal, and an empty or malformed zone makes the
+ * string a name for getaddrinfo, as in Node. */
 static double scr_dns_literal_family(const ScrStr *h) {
-  unsigned char buf[16];
-  char tmp[64];
-  if (h->len == 0 || h->len >= sizeof tmp) return 0;
-  memcpy(tmp, h->data, h->len);
-  tmp[h->len] = '\0';
-  if (inet_pton(AF_INET, tmp, buf) == 1) return 4;
-  if (strchr(tmp, ':') != NULL) {
-    char *pct = strchr(tmp, '%');
-    if (pct) *pct = '\0';
-    if (inet_pton(AF_INET6, tmp, buf) == 1) return 6;
-  }
-  return 0;
+  return scr_net_ip_text_family(h->data, h->len);
 }
 
 static SCR_TL bool scr_dns_hostname_warned = false;
@@ -3252,22 +3250,32 @@ void scr_dns_lookup_service(const ScrDyn *address, const ScrDyn *port, const Scr
   struct sockaddr_storage ss;
   memset(&ss, 0, sizeof ss);
   socklen_t len;
-  char tmp[64];
-  memcpy(tmp, address->v.str->data, address->v.str->len);
-  tmp[address->v.str->len] = '\0';
+  const ScrStr *text = address->v.str;
   if (fam == 4) {
+    char tmp[16]; /* a validated dotted decimal is at most 15 bytes */
+    if (text->len >= sizeof tmp) {
+      scr_dyn_arg_value_fail("address", "is invalid", address);
+      return;
+    }
+    memcpy(tmp, text->data, text->len);
+    tmp[text->len] = '\0';
     struct sockaddr_in *in = (struct sockaddr_in *)&ss;
     in->sin_family = AF_INET;
     in->sin_port = htons((unsigned short)p);
     inet_pton(AF_INET, tmp, &in->sin_addr);
     len = sizeof *in;
   } else {
-    char *pct = strchr(tmp, '%');
-    if (pct) *pct = '\0';
     struct sockaddr_in6 *in6 = (struct sockaddr_in6 *)&ss;
+    unsigned scope = 0;
     in6->sin6_family = AF_INET6;
     in6->sin6_port = htons((unsigned short)p);
-    inet_pton(AF_INET6, tmp, &in6->sin6_addr);
+    /* The zone is not part of the address: it names the interface the
+     * sockaddr refers to, which becomes its scope id. */
+    if (!scr_dgram_ip6(text->data, text->len, &in6->sin6_addr, &scope)) {
+      scr_dyn_arg_value_fail("address", "is invalid", address);
+      return;
+    }
+    in6->sin6_scope_id = scope;
     len = sizeof *in6;
   }
   char host[1025], serv[64];
@@ -3991,10 +3999,16 @@ double scr_dgram_unix_connect(double fd, ScrStr *path) {
   struct sockaddr_un addr;
   memset(&addr, 0, sizeof addr);
   addr.sun_family = AF_UNIX;
+  /* The addon's address is a strncpy of the name into sun_path: at most
+   * sizeof(sun_path) - 1 bytes, stopping at the first NUL. A name that fills
+   * sun_path or is longer therefore dials the shorter name its first bytes
+   * spell, and a NUL inside the name ends it there, which is the socket the
+   * addon reaches. Only the string's own bytes are read, so the conversion
+   * stops at path->len. */
   char *owned;
   const char *bytes = scr_str_utf8(path, &owned);
-  size_t n = strlen(bytes);
-  if (n > sizeof addr.sun_path - 1) n = sizeof addr.sun_path - 1;
+  size_t n = 0;
+  while (n < sizeof addr.sun_path - 1 && bytes[n] != '\0') n++;
   memcpy(addr.sun_path, bytes, n);
   scr_str_utf8_end(owned);
   if (connect((int)fd, (struct sockaddr *)&addr, sizeof addr) != 0) return -(double)errno;

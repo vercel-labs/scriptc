@@ -2,7 +2,7 @@
  * layer. Covers the ten v1 operations, async callback rejection, non-
  * blocking concurrency, executable parity, and zero cost when unused. */
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
@@ -61,14 +61,37 @@ describe("host-loop fs/promises (P2)", () => {
         "names:a.txt,c.txt,sub",
         "real:true",
         "removed",
+        "mkdir-symlink",
         "prepared",
         "timer",
         "big:67108864",
         "missing:true",
+        "missing-rm:lstat",
         "exclusive:true",
-        "eisdir:true",
+        "eisdir:SystemError:ERR_FS_EISDIR",
         "bad-retries:true",
+        "bad-retries-high:true",
+        "bad-delay:true",
+        "bad-delay-high:true",
         "untouched:true",
+        "bad-rm-path:true",
+        "write-mode:0",
+        "mkdir-mode:0",
+        "bad-write-mode--1:true",
+        "bad-write-mode-1.5:true",
+        "bad-write-mode-NaN:true",
+        "bad-write-mode-kept:true",
+        "surrogate:true",
+        "empty:true",
+        "copy-mode:true",
+        "copy-fresh-mode:true",
+        "bad-copy-mode:true",
+        "bad-copy-mode-kept:true",
+        "copy-frac75:true",
+        "copy-frac-neg05:true",
+        "copy-frac-neg09:true",
+        "copy-large:true",
+        existsSync("/dev/shm") ? "clone-force:true" : "clone-force:skip",
         "before",
         "timer",
         "fifo:1",
@@ -250,5 +273,36 @@ describe("host-loop fs/promises thread instances (P2)", () => {
     expect(run.stderr).toBe("");
     expect(run.status).toBe(0);
     expect(run.stdout).toBe("a:0\nb:0\ndone\n");
+  });
+
+  test("owner registration waits out a last-owner pool join", async () => {
+    const dir = join(fixtureRoot, "host-loop-io-threaded");
+    const outDir = mkdtempSync(join(tmpdir(), "scriptc-hio-race-"));
+    const profile = JSON.parse(readFileSync(join(dir, "profile.json"), "utf8")) as {
+      entry: string;
+    };
+    profile.entry = join(dir, profile.entry);
+    const profilePath = join(outDir, "profile.json");
+    writeFileSync(profilePath, JSON.stringify(profile, null, 2));
+    const result = await compileLibrary({ profilePath, outDir, sanitize: true });
+    if (!result.ok) {
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const bin = join(outDir, "probe-race");
+    execFileSync("clang", [
+      "-std=c11",
+      "-fsanitize=address",
+      "-g",
+      "-pthread",
+      join(dir, "probe-race.c"),
+      result.archivePath,
+      "-lm",
+      "-o",
+      bin,
+    ]);
+    const run = spawnSync(bin, [], { encoding: "utf8", timeout: 240_000 });
+    expect(run.stderr).toBe("");
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe("t0:0\nt1:0\nt2:0\nt3:0\nt4:0\nt5:0\ndone\n");
   });
 });

@@ -9,6 +9,7 @@ import {
   toolchainEnvironmentFingerprint,
 } from "../backend/toolchain-environment.js";
 import { runNativeTool } from "../backend/native-tools.js";
+import { nativeProgramOptimizationLevel } from "../backend/native-codegen.js";
 import type { NativeLinkFeatures } from "../backend/native-link-info.js";
 import type { NativeOptimization } from "../backend/optimization.js";
 import type { NativeRuntimeSelection } from "../backend/runtime-pack-native.js";
@@ -462,6 +463,9 @@ export function openNativeExecutableCache(
         llvm: llvmDigest(),
         partitions,
         options,
+        ...(options.optimization === "speed"
+          ? { optimizationLevel: nativeProgramOptimizationLevel(options.optimization) }
+          : {}),
         toolchain,
         runtimeIdentity: readFileSync(join(pack.root, "package.json"), "utf8"),
         // On Linux the manifest's identity names it: restore checks that

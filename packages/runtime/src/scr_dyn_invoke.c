@@ -2120,7 +2120,9 @@ static ScrDyn *scr_dyn_invoke_impl(
    * other Promise.prototype name is `then`-adjacent sugar JS doesn't
    * have, so the not-a-function answer IS the JS answer. */
   if (recv->kind == SCR_DYN_PROMISE) {
-#ifdef SCR_LIB
+#if defined(SCR_LIB) && !defined(SCR_HOST_LOOP)
+    /* The async_free library archive carries no promise unit; a host-loop
+     * library links it and answers then/catch/finally through it. */
     scr_trap("scriptc: promise dispatch is unavailable in library mode\n");
 #else
     if ((mid == DYN_M_then)) {

@@ -1,5 +1,8 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import ts5 from "typescript5";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it } from "vitest";
 import {
   jsxEmitPlan,
   decodeEntities,
@@ -8,10 +11,18 @@ import {
   jsxTextValue,
   lowerJsx,
 } from "./jsx-source.js";
+import { compile } from "../index.js";
 import * as ts from "./ts7/adapter.js";
 import { closeSourceParser, parseSourceFile } from "./ts7/source-parser-node.js";
 
 afterAll(() => closeSourceParser());
+
+const directories: string[] = [];
+
+afterEach(() => {
+  for (const directory of directories.splice(0))
+    rmSync(directory, { recursive: true, force: true });
+});
 
 /** Evaluates a program whose last statement is `result = ...`, with `h` and
  * `Fragment` recording the calls the JSX makes. */
@@ -219,11 +230,101 @@ describe("lowerJsx with the automatic runtime", () => {
     );
   });
 
+  it("passes the children of an empty spread with no stray separator", () => {
+    const source = `export {};\nresult = <div {...{}}>hi</div>;`;
+    const lowered = rewriteAutomatic(source, false);
+    expect(lowered).toContain(`_jsx("div", { children: "hi" })`);
+    expect(evaluateAutomatic(lowered)).toEqual({ kind: "jsx", args: ["div", { children: "hi" }] });
+    expect(rewriteAutomatic(source, true)).toContain(`_jsxDEV("div", { children: "hi" },`);
+  });
+
   it("reads @jsxImportSource and @jsxRuntime", () => {
     const pragma = `/** @jsxImportSource preact */\nexport const a = <b />;\n`;
     expect(rewriteAutomatic(pragma, false)).toContain(`from "preact/jsx-runtime"`);
     const classic = `/** @jsxRuntime classic */\n/** @jsx h */\nexport const a = <b />;\n`;
     expect(rewriteAutomatic(classic, false)).toContain(`h("b", null)`);
+  });
+});
+
+/** A project whose automatic runtime is an ES module served under `#jsx`,
+ * with the extension the test file uses for its entry. */
+function runtimeProject(packageType: "module" | undefined, file: string, source: string): string {
+  const directory = mkdtempSync(join(tmpdir(), "scriptc-jsx-source-"));
+  directories.push(directory);
+  writeFileSync(
+    join(directory, "package.json"),
+    JSON.stringify({
+      ...(packageType === undefined ? {} : { type: packageType }),
+      imports: { "#jsx": "./runtime/index.ts", "#jsx/jsx-runtime": "./runtime/jsx-runtime.ts" },
+    }),
+  );
+  writeFileSync(
+    join(directory, "tsconfig.json"),
+    JSON.stringify({
+      compilerOptions: {
+        strict: true,
+        module: "nodenext",
+        jsx: "react-jsx",
+        jsxImportSource: "#jsx",
+        noEmit: true,
+      },
+    }),
+  );
+  mkdirSync(join(directory, "runtime"), { recursive: true });
+  writeFileSync(join(directory, "runtime", "package.json"), JSON.stringify({ type: "module" }));
+  writeFileSync(join(directory, "runtime", "index.ts"), "export const name = '#jsx';\n");
+  writeFileSync(
+    join(directory, "runtime", "jsx-runtime.ts"),
+    [
+      "export interface Props { [name: string]: unknown }",
+      "export interface Element { type: string | ((props: any) => Element); props: Props }",
+      "export const Fragment = '#fragment';",
+      "export function jsx(type: string | ((props: any) => Element), props: Props): Element {",
+      "  return { type, props };",
+      "}",
+      "export const jsxs = jsx;",
+      "export namespace JSX {",
+      "  export type Element = import('./jsx-runtime.js').Element;",
+      "  export interface ElementChildrenAttribute { children: {} }",
+      "  export interface IntrinsicElements { div: { children?: unknown; key?: unknown } }",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  const entry = join(directory, file);
+  writeFileSync(entry, source);
+  return entry;
+}
+
+/** Compiles the entry to IR and returns the codes of the diagnostics that
+ * failed it (none when it compiles). */
+async function compileFailures(entry: string): Promise<string[]> {
+  const outDir = join(entry, "..");
+  const result = await compile(entry, {
+    outDir,
+    outPath: join(outDir, "app.ir.json"),
+    outputKind: "ir",
+  });
+  return result.ok ? [] : result.diagnostics.map((d) => d.code);
+}
+
+describe("lowerJsx in the compiler", () => {
+  it("compiles an empty spread followed by children", async () => {
+    const entry = runtimeProject(
+      "module",
+      "app.tsx",
+      "const a = <div {...{}}>hi</div>;\nconsole.log(a);\n",
+    );
+    expect(await compileFailures(entry)).toEqual([]);
+  });
+
+  it("compiles a script-mode .tsx in a package with no type field", async () => {
+    const entry = runtimeProject(
+      undefined,
+      "app.tsx",
+      "const a = <div>hi</div>;\nconsole.log(a);\n",
+    );
+    expect(await compileFailures(entry)).toEqual([]);
   });
 });
 

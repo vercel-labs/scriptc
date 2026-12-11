@@ -19,12 +19,19 @@ extern int32_t hio_loop_next_deadline(double *out_ms);
 extern int32_t hio_loop_poll_fds(int32_t *fds, size_t cap, size_t *out_count);
 extern int32_t hio_loop_shutdown(void);
 extern void hio_io(const char *path, size_t len);
+extern void hio_mkdir_symlink(const char *path, size_t len);
 extern void hio_big_read(const char *path, size_t len);
 extern void hio_read_fifo(const char *path, size_t len);
 extern void hio_errors(const char *path, size_t len);
 extern void hio_fire(const char *path, size_t len);
 extern void hio_rename_call(const char *path, size_t len);
 extern void hio_mutate_write(const char *path, size_t len);
+extern void hio_mode_zero(const char *path, size_t len);
+extern void hio_surrogate_write(const char *path, size_t len);
+extern void hio_empty_mkdir(void);
+extern void hio_copy_modes(const char *path, size_t len);
+extern void hio_copy_large(const char *path, size_t len);
+extern void hio_clone_force(const char *path, size_t len);
 extern void hio_drain(void);
 
 static void sink(void *ctx, const uint8_t *msg, size_t len, uint64_t addr) {
@@ -65,10 +72,42 @@ int main(void) {
   if (hio_loop_init() < 0) return 2;
   hio_io(dir, strlen(dir));
   if (drive() != 0) return 3;
+  char target[512];
+  char link[512];
+  snprintf(target, sizeof target, "%s/target", dir);
+  snprintf(link, sizeof link, "%s/link", dir);
+  if (mkdir(target, 0777) != 0) return 17;
+  if (symlink(target, link) != 0) return 18;
+  hio_mkdir_symlink(link, strlen(link));
+  if (drive() != 0) return 19;
+  if (unlink(link) != 0) return 20;
+  if (rmdir(target) != 0) return 21;
   hio_big_read(dir, strlen(dir));
   if (drive() != 0) return 4;
   hio_errors(dir, strlen(dir));
   if (drive() != 0) return 10;
+  hio_mode_zero(dir, strlen(dir));
+  if (drive() != 0) return 22;
+  hio_surrogate_write(dir, strlen(dir));
+  if (drive() != 0) return 29;
+  hio_empty_mkdir();
+  if (drive() != 0) return 23;
+  hio_copy_modes(dir, strlen(dir));
+  if (drive() != 0) return 24;
+  hio_copy_large(dir, strlen(dir));
+  if (drive() != 0) return 25;
+  /* FICLONE_FORCE needs a filesystem that refuses reflinks to observe the
+   * rejection. tmpfs serves that on Linux; hosts without /dev/shm (macOS)
+   * skip the case instead of failing the probe. */
+  char shm_template[] = "/dev/shm/scriptc-hio-clone-XXXXXX";
+  char *shm = mkdtemp(shm_template);
+  if (shm == NULL) {
+    printf("clone-force:skip\n");
+  } else {
+    hio_clone_force(shm, strlen(shm));
+    if (drive() != 0) return 27;
+    if (rmdir(shm) != 0) return 28;
+  }
   char fifo[512];
   snprintf(fifo, sizeof fifo, "%s/fifo", dir);
   if (mkfifo(fifo, 0666) != 0) return 6;

@@ -1650,16 +1650,21 @@ ScrStr *scr_bigint_inspect(ScrBigInt *v) {
 /* ---- BigInt.asIntN / asUintN ----------------------------------------- */
 
 static bool bi_index(double bits, size_t *out) {
+  /* Exact width 64 answers with a single comparison, ahead of the ToIndex
+   * work below; 64.9 still reaches the same width through that path. */
   if (bits == 64) {
     *out = 64;
     return true;
   }
-  if (!isfinite(bits) || trunc(bits) != bits || bits < 0 || bits > 9007199254740991.0 || bits > (double)SIZE_MAX) {
+  /* ToIndex: NaN is 0 and a finite value truncates toward zero before the
+   * range check (ECMA-262 7.1.22), so 8.9 is width 8 and -0.5 is width 0. */
+  double whole = isnan(bits) ? 0 : trunc(bits);
+  if (!isfinite(whole) || whole < 0 || whole > 9007199254740991.0 || whole > (double)SIZE_MAX) {
     static const char msg[] = "Invalid value: not (convertible to) a safe integer";
     scr_throw_error_msg(SCR_ERR_RANGE, msg, sizeof msg - 1);
     return false;
   }
-  *out = (size_t)bits;
+  *out = (size_t)whole;
   return true;
 }
 

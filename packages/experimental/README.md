@@ -288,6 +288,21 @@ if (!result.equal) throw new Error(result.diff);
 
 `dualRun(entry, { args, stdin, env, cwd, timeoutMs })` returns `{ node, native, equal, diff }`, where each run has `stdout`, `stderr` and `exitCode`. A program that does not compile rejects with a `DualRunBuildError` whose `stderr` holds the diagnostics.
 
+## External IR
+
+`@scriptc/experimental/ir` is the stable entry for another language's producer. It takes an IR envelope, validates it, and returns a native binary (or an object), with every refusal reported as a diagnostic instead of thrown:
+
+```ts
+import { buildFromIr } from "@scriptc/experimental/ir";
+
+const result = await buildFromIr(envelopeText, { outPath: "out/program" });
+if (!result.ok)
+  for (const d of result.diagnostics)
+    console.error(`${d.code}: ${d.message}${d.irPath ? ` (at ${d.irPath})` : ""}`);
+```
+
+The same entry is `scriptc build-ir envelope.json -o out/program`. `parseIrEnvelope`, `validateExternalEnvelope`, and `moduleCapabilities` expose the parsing and validation stages, and the IR types the envelope's module is made of are exported for producers. The format is documented in [IR Input Format](https://scriptc.dev/docs/ir-format); a worked producer is in `examples/external-ir`.
+
 The `@scriptc/experimental/dual-run/reporter` subpath is a Node.js test reporter that does the same for every file `node --test` runs:
 
 ```console

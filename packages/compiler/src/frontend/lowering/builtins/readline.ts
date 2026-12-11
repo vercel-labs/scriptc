@@ -25,7 +25,7 @@ import { stdioIntoGeneralStream } from "../general-streams.js";
 import type { IrLibFn } from "../../../ir/builtin-signatures.js";
 import { voidizedCallback } from "../lower-server.js";
 import { builtinImportOf } from "./module-bindings.js";
-import { processStreamMemberOf } from "./process.js";
+import { isStdinStreamValue, processStreamMemberOf } from "./process.js";
 
 /** The ambient module declaring `d`, or null. */
 function ambientModuleOf(d: ts.Node): string | null {
@@ -1270,11 +1270,20 @@ function streamFromDyn(lowerer: Lowerer, node: ts.Expression, output: boolean): 
 }
 
 /** The interface's input: process.stdin (null) or a readable stream. */
-function lowerInput(lowerer: Lowerer, node: ts.Expression): IrExpr | null {
+function lowerInput(lowerer: Lowerer, node: ts.Expression, pre: IrStmt[]): IrExpr | null {
   // The process stdin, spelled `process.stdin` or bound by an import from
   // node:process (`const { stdin } = require("node:process")`): the
   // interface reads the descriptor the runtime holds.
   if (processStreamMemberOf(lowerer, node) === "stdin") return null;
+  // An alias or parameter of process.stdin names the same descriptor, but
+  // the expression still evaluates: an authorizing helper's throw (or a
+  // getter's) happens before Node reads the descriptor.
+  if (isStdinStreamValue(lowerer, node)) {
+    const value = lowerer.lowerExpr(node);
+    const slot = lowerer.declareHiddenLocal("%rlInput", value.type);
+    pre.push({ kind: "varDecl", localId: slot.id, init: value, loc: locOf(node) });
+    return null;
+  }
   const v = streamFromDyn(lowerer, node, false);
   const info = v.type.kind === "object" ? lowerer.classes.get(v.type.className) : undefined;
   const sides = streamSidesOf(lowerer, info);
@@ -1285,7 +1294,11 @@ function lowerInput(lowerer: Lowerer, node: ts.Expression): IrExpr | null {
       "process.stdin and readable streams are the supported inputs",
     );
   }
-  return v;
+  // Hold the value where the option appears, so input and output helpers run
+  // in source order rather than input-before-output at the rl.create call.
+  const slot = lowerer.declareHiddenLocal("%rlInputStream", v.type);
+  pre.push({ kind: "varDecl", localId: slot.id, init: v, loc: locOf(node) });
+  return { kind: "varRef", localId: slot.id, type: v.type, loc: locOf(node) };
 }
 
 /** The interface's output: the direct process.stdout fast path, none, or
@@ -1391,6 +1404,51 @@ export function lowerReadlineCreateCall(
     undefinedTag: number;
   } | null;
   const pre: IrStmt[] = [];
+  // Node evaluates every option initializer (and every positional argument)
+  // in source order, before createInterface validates the options or opens
+  // the interface. A value that can change is held in a hidden local at the
+  // position its option appears: a later option's helper must not run first,
+  // and its side effects must not change what an earlier option read. A field
+  // read, a mutable binding, or a narrowing over either can change; only a
+  // literal or an immutable binding cannot, so only those ride through.
+  // Re-evaluating a read is unobservable in isolation but not after a later
+  // initializer has written the storage it reads.
+  const isImmutableOptionValue = (value: IrExpr): boolean => {
+    switch (value.kind) {
+      case "numLit":
+      case "strLit":
+      case "boolLit":
+      case "unitLit":
+        return true;
+      case "varRef": {
+        // A source binding that is never reassigned: a `const` (or a `let`
+        // no write reaches). A hidden temporary has no source binding and is
+        // held; its lifetime is the lowering's, not the source's.
+        const local = lowerer.ctx.locals.find((entry) => entry.id === value.localId);
+        return local !== undefined && local.source !== undefined && !local.mutable;
+      }
+      default:
+        return false;
+    }
+  };
+  const holdOption = (name: string, value: IrExpr): IrExpr => {
+    if (isImmutableOptionValue(value)) return value;
+    const slot = lowerer.declareHiddenLocal(name, value.type);
+    pre.push({ kind: "varDecl", localId: slot.id, init: value, loc: value.loc });
+    return { kind: "varRef", localId: slot.id, type: value.type, loc: value.loc };
+  };
+  // An output expression is evaluated where its option appears too: it used
+  // to ride into the rl.create argument list, which runs after every prelude
+  // statement and so after a later input helper.
+  const holdOutput = (value: LoweredOutput): LoweredOutput => {
+    if (value.kind !== "stream") return value;
+    const slot = lowerer.declareHiddenLocal("%rlOutput", value.value.type);
+    pre.push({ kind: "varDecl", localId: slot.id, init: value.value, loc: value.value.loc });
+    return {
+      ...value,
+      value: { kind: "varRef", localId: slot.id, type: value.value.type, loc: value.value.loc },
+    };
+  };
   // Only terminal interfaces call the completer. A checked-dynamic value
   // must be callable (Node's ERR_INVALID_ARG_VALUE, after the history
   // checks); a function is not checked. The slot in `pre` is filled once
@@ -1457,8 +1515,8 @@ export function lowerReadlineCreateCall(
         "pass createInterface(input, output, completer, terminal) or one options object",
       );
     }
-    input = lowerInput(lowerer, optsNode);
-    if (argNodes[1] !== undefined) output = lowerOutput(lowerer, argNodes[1]);
+    input = lowerInput(lowerer, optsNode, pre);
+    if (argNodes[1] !== undefined) output = holdOutput(lowerOutput(lowerer, argNodes[1]));
     const completerNode = argNodes[2];
     if (
       completerNode !== undefined &&
@@ -1497,13 +1555,13 @@ export function lowerReadlineCreateCall(
             value,
           );
         }
-        return lowerer.lowerExprExpecting(value, F64);
+        return holdOption("%rlNumberOption", lowerer.lowerExprExpecting(value, F64));
       };
       if (member === "input") {
-        input = lowerInput(lowerer, value);
+        input = lowerInput(lowerer, value, pre);
         sawInput = true;
       } else if (member === "output") {
-        output = lowerOutput(lowerer, value);
+        output = holdOutput(lowerOutput(lowerer, value));
       } else if (member === "tabSize") {
         tabSize = numeric();
       } else if (member === "escapeCodeTimeout") {
@@ -1519,7 +1577,7 @@ export function lowerReadlineCreateCall(
             "pass the history as a string[]",
           );
         }
-        history = h;
+        history = holdOption("%rlHistoryOption", h);
       } else if (member === "removeHistoryDuplicates") {
         if (!(lowerer.typeOf(value).flags & ts.TypeFlags.BooleanLike)) {
           lowerer.noLowering(
@@ -1527,17 +1585,17 @@ export function lowerReadlineCreateCall(
             value,
           );
         }
-        removeDups = lowerer.lowerExprExpecting(value, BOOL);
+        removeDups = holdOption("%rlRemoveDupsOption", lowerer.lowerExprExpecting(value, BOOL));
       } else if (member === "completer") {
         setCompleter(value);
       } else if (member === "terminal") {
         setTerminal(value);
       } else if (member === "crlfDelay") {
-        crlf = lowerer.lowerExprExpecting(value, F64);
+        crlf = holdOption("%rlCrlfOption", lowerer.lowerExprExpecting(value, F64));
       } else if (member === "prompt") {
-        prompt = lowerer.lowerExprExpecting(value, STRING);
+        prompt = holdOption("%rlPromptOption", lowerer.lowerExprExpecting(value, STRING));
       } else if (member === "signal") {
-        signal = lowerer.lowerExprExpecting(value, DYN);
+        signal = holdOption("%rlSignalOption", lowerer.lowerExprExpecting(value, DYN));
       } else {
         fenceOrDropOptionKey(
           lowerer,

@@ -12,6 +12,7 @@
  * always after scr_init registered the RC audit, so atexit's LIFO order
  * runs it before the audit and the audited string counts stay exact. */
 #include "scr_runtime.h"
+#include "scr_dyn_ops.h"
 #include "scr_dir_private.h"
 
 #include <stdio.h>
@@ -113,47 +114,47 @@ ScrSym *scr_sym_well_known(ScrStr *name) {
   {
     ScrDyn *key = scr_dyn_new_symbol(symbol);
     scr_dyn_install_well_known_symbol(key);
-    scr_dyn_release(key);
+    scr_dyn_consumer_ops_acquire()->release(key);
   }
   if (name->len == 8 && !memcmp(name->data, "iterator", 8)) {
     ScrDyn *key = scr_dyn_new_symbol(symbol);
     scr_dyn_install_iterator_symbol(key);
-    scr_dyn_release(key);
+    scr_dyn_consumer_ops_acquire()->release(key);
   }
   if (name->len == 11 && !memcmp(name->data, "hasInstance", 11)) {
     ScrDyn *key = scr_dyn_new_symbol(symbol);
     scr_dyn_install_has_instance_symbol(key);
-    scr_dyn_release(key);
+    scr_dyn_consumer_ops_acquire()->release(key);
   }
   if (name->len == 7 && !memcmp(name->data, "species", 7)) {
     ScrDyn *key = scr_dyn_new_symbol(symbol);
     scr_dyn_install_species_symbol(key);
-    scr_dyn_release(key);
+    scr_dyn_consumer_ops_acquire()->release(key);
   }
   if (name->len == 11 && !memcmp(name->data, "toStringTag", 11)) {
     ScrDyn *key = scr_dyn_new_symbol(symbol);
     scr_dyn_install_to_string_tag_symbol(key);
-    scr_dyn_release(key);
+    scr_dyn_consumer_ops_acquire()->release(key);
   }
   if (name->len == 13 && !memcmp(name->data, "asyncIterator", 13)) {
     ScrDyn *key = scr_dyn_new_symbol(symbol);
     scr_dyn_install_async_iterator_symbol(key);
-    scr_dyn_release(key);
+    scr_dyn_consumer_ops_acquire()->release(key);
   }
   if (name->len == 12 && !memcmp(name->data, "asyncDispose", 12)) {
     ScrDyn *key = scr_dyn_new_symbol(symbol);
     scr_dyn_install_async_dispose_symbol(key);
-    scr_dyn_release(key);
+    scr_dyn_consumer_ops_acquire()->release(key);
   }
   if (name->len == 7 && !memcmp(name->data, "dispose", 7)) {
     ScrDyn *key = scr_dyn_new_symbol(symbol);
     scr_dyn_install_dispose_symbol(key);
-    scr_dyn_release(key);
+    scr_dyn_consumer_ops_acquire()->release(key);
   }
   if (name->len == 11 && !memcmp(name->data, "toPrimitive", 11)) {
     ScrDyn *key = scr_dyn_new_symbol(symbol);
     scr_dyn_install_to_primitive_symbol(key);
-    scr_dyn_release(key);
+    scr_dyn_consumer_ops_acquire()->release(key);
   }
   return symbol;
 }
@@ -175,7 +176,7 @@ static void scr_sym_registry_cleanup(void) {
      * the box holds the symbol, so the symbol outlives this release. */
     ScrDyn *kept = s->reg_box;
     s->reg_box = NULL;
-    scr_dyn_release(kept);
+    scr_dyn_consumer_ops_acquire()->release(kept);
     scr_sym_release(s);
     s = next;
   }
@@ -198,7 +199,7 @@ ScrSym *scr_sym_for(ScrStr *key) {
   if (key->len == 26 && !memcmp(key->data, "nodejs.util.inspect.custom", 26)) {
     ScrDyn *custom = scr_dyn_new_symbol(s);
     scr_dyn_install_inspect_custom_symbol(custom);
-    scr_dyn_release(custom);
+    scr_dyn_consumer_ops_acquire()->release(custom);
   }
   return s;
 }
@@ -292,7 +293,7 @@ static ScrDyn *scr_global_symbol_holder(ScrDyn *key) {
     ScrStr *text = scr_str_new("global", 6);
     ScrDyn *value = scr_dyn_new_str(text);
     scr_dyn_symbol_key_set(global, key, value);
-    scr_dyn_release(value);
+    scr_dyn_consumer_ops_acquire()->release(value);
     scr_str_release(text);
   }
   return global;
@@ -301,27 +302,27 @@ static ScrDyn *scr_global_symbol_holder(ScrDyn *key) {
 ScrDyn *scr_dyn_global_symbol_get(ScrSym *key) {
   ScrDyn *k = scr_dyn_new_symbol(key);
   ScrDyn *value = scr_dyn_symbol_key_get(scr_global_symbol_holder(k), k, false);
-  scr_dyn_release(k);
+  scr_dyn_consumer_ops_acquire()->release(k);
   return value;
 }
 
 void scr_dyn_global_symbol_set(ScrSym *key, ScrDyn *value) {
   ScrDyn *k = scr_dyn_new_symbol(key);
   scr_dyn_symbol_key_set(scr_global_symbol_holder(k), k, value);
-  scr_dyn_release(k);
+  scr_dyn_consumer_ops_acquire()->release(k);
 }
 
 bool scr_dyn_global_symbol_has(ScrSym *key) {
   ScrDyn *k = scr_dyn_new_symbol(key);
   bool present = scr_dyn_has_own_computed(scr_global_symbol_holder(k), k);
-  scr_dyn_release(k);
+  scr_dyn_consumer_ops_acquire()->release(k);
   return present;
 }
 
 void scr_dyn_global_symbol_delete(ScrSym *key) {
   ScrDyn *k = scr_dyn_new_symbol(key);
   scr_dyn_key_delete_computed(scr_global_symbol_holder(k), k, false);
-  scr_dyn_release(k);
+  scr_dyn_consumer_ops_acquire()->release(k);
 }
 
 /* ── fs.Dirent as a dynamic value ────────────────────────────────────
@@ -340,22 +341,22 @@ static SCR_TL ScrStr *scr_dirent_type_storage;
 static ScrDyn *scr_dirent_probe(double code) {
   ScrDyn *self = scr_dyn_this_get();
   ScrDyn *view = self->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(self) : scr_dyn_retain(self);
-  scr_dyn_release(self);
+  scr_dyn_consumer_ops_acquire()->release(self);
   if (scr_exc_pending()) {
-    scr_dyn_release(view);
+    scr_dyn_consumer_ops_acquire()->release(view);
     return NULL;
   }
   if (view->kind == SCR_DYN_UNDEF || view->kind == SCR_DYN_NULL) {
     char message[64];
     int n = snprintf(message, sizeof message, "Cannot read properties of %s (reading 'Symbol(type)')",
                      view->kind == SCR_DYN_UNDEF ? "undefined" : "null");
-    scr_dyn_release(view);
+    scr_dyn_consumer_ops_acquire()->release(view);
     scr_throw_error_msg(SCR_ERR_TYPE, message, (size_t)n);
     return NULL;
   }
   const ScrDyn *kind = view->kind == SCR_DYN_OBJ ? scr_dyn_obj_get(view, "%dtype", 6) : NULL;
   bool match = kind && kind->kind == SCR_DYN_NUM && kind->v.num == code;
-  scr_dyn_release(view);
+  scr_dyn_consumer_ops_acquire()->release(view);
   return scr_dyn_new_bool(match);
 }
 
@@ -378,10 +379,10 @@ SCR_DIRENT_PROBE(isSocket, 5)
 static void scr_dirent_teardown(void) {
   if (scr_dirent_prototype) {
     scr_dirent_prototype->v.obj.class_name = NULL;
-    scr_dyn_release(scr_dirent_prototype);
+    scr_dyn_consumer_ops_acquire()->release(scr_dirent_prototype);
     scr_dirent_prototype = NULL;
   }
-  scr_dyn_release(scr_dirent_type_key);
+  scr_dyn_consumer_ops_acquire()->release(scr_dirent_type_key);
   scr_dirent_type_key = NULL;
   scr_str_release(scr_dirent_type_storage);
   scr_dirent_type_storage = NULL;
@@ -423,7 +424,7 @@ static void scr_dirent_init(void) {
 void scr_dyn_dirent_finish(ScrDyn *obj) {
   scr_dirent_init();
   scr_dyn_region_store(obj, NULL); /* a prototype store (ScrDynRegion) */
-  scr_dyn_release(obj->prototype);
+  scr_dyn_consumer_ops_acquire()->release(obj->prototype);
   obj->prototype = scr_dyn_retain(scr_dirent_prototype);
   size_t i = scr_dyn_obj_index_of(obj, "%dtype", 6);
   if (i != SIZE_MAX) {
@@ -500,16 +501,16 @@ static bool scr_using_typeof_is(const ScrDyn *value, const char *name, size_t le
 static ScrDyn *scr_using_get_method(const ScrDyn *value, const char *name, size_t len, bool *absent) {
   ScrDyn *key = scr_using_key(name, len);
   ScrDyn *method = scr_dyn_symbol_key_get(value, key, false);
-  scr_dyn_release(key);
+  scr_dyn_consumer_ops_acquire()->release(key);
   *absent = false;
   if (!method) return NULL;
   if (method->kind == SCR_DYN_UNDEF || method->kind == SCR_DYN_NULL) {
-    scr_dyn_release(method);
+    scr_dyn_consumer_ops_acquire()->release(method);
     *absent = true;
     return NULL;
   }
   if (!scr_using_typeof_is(method, "function", 8)) {
-    scr_dyn_release(method);
+    scr_dyn_consumer_ops_acquire()->release(method);
     ScrJsonBuf message;
     scr_jb_init(&message);
     scr_jb_puts(&message, "Symbol(Symbol.");
@@ -574,7 +575,7 @@ ScrDyn *scr_dyn_using_dispose(const ScrDyn *method, const ScrDyn *value) {
   ScrDyn *result = scr_dyn_call(callee, NULL, 0, "[Symbol.dispose]");
   scr_dyn_this_pop();
   if (!result || !sync_fallback) return result;
-  scr_dyn_release(result);
+  scr_dyn_consumer_ops_acquire()->release(result);
   return scr_dyn_retain(scr_dyn_undefined());
 }
 
@@ -623,8 +624,8 @@ static void scr_ds_trace(void *ptr, ScrTraceVisit visit, void *ctx) {
 static void scr_ds_gcfree(void *ptr) {
   ScrDisposableStack *s = ptr;
   for (size_t i = 0; i < s->len; i++) {
-    if (!s->items[i].value_traced) scr_dyn_release(s->items[i].value);
-    if (!s->items[i].method_traced) scr_dyn_release(s->items[i].method);
+    if (!s->items[i].value_traced) scr_dyn_consumer_ops_acquire()->release(s->items[i].value);
+    if (!s->items[i].method_traced) scr_dyn_consumer_ops_acquire()->release(s->items[i].method);
   }
   free(s->items);
   scr_obj_free_note();
@@ -634,8 +635,8 @@ static void scr_ds_gcfree(void *ptr) {
 static void scr_ds_destroy(void *ptr) {
   ScrDisposableStack *s = ptr;
   for (size_t i = 0; i < s->len; i++) {
-    scr_dyn_release(s->items[i].value);
-    scr_dyn_release(s->items[i].method);
+    scr_dyn_consumer_ops_acquire()->release(s->items[i].value);
+    scr_dyn_consumer_ops_acquire()->release(s->items[i].method);
   }
   s->len = 0;
   scr_ds_gcfree(ptr);
@@ -812,13 +813,13 @@ static ScrDyn *scr_ds_dispose(ScrDisposableStack *s) {
       scr_dyn_this_pop();
     }
     if (result) {
-      scr_dyn_release(result);
+      scr_dyn_consumer_ops_acquire()->release(result);
     } else {
       if (error) scr_exc_suppress(error);
       error = scr_exc_take();
     }
-    scr_dyn_release(r->value);
-    scr_dyn_release(r->method);
+    scr_dyn_consumer_ops_acquire()->release(r->value);
+    scr_dyn_consumer_ops_acquire()->release(r->method);
   }
   free(items);
   if (!error) return scr_dyn_retain(scr_dyn_undefined());
@@ -872,7 +873,7 @@ static ScrDyn *scr_ds_method_call(ScrClosure *clo, ScrDyn *const *args, size_t a
     break;
   }
   }
-  scr_dyn_release(self);
+  scr_dyn_consumer_ops_acquire()->release(self);
   return out;
 }
 
@@ -906,16 +907,22 @@ static bool scr_ds_set(void *ptr, const char *key, size_t len, const ScrDyn *val
   return false;
 }
 
-/* [Symbol.dispose] is the dispose method itself, as in Node. */
+/* [Symbol.dispose] is the dispose method itself, and [Symbol.toStringTag]
+ * the class name, as DisposableStack.prototype carries both in Node. */
 static ScrDyn *scr_ds_symbol_get(void *ptr, const ScrDyn *key) {
   (void)ptr;
   if (key->kind != SCR_DYN_SYMBOL) return NULL;
-  ScrStr *name = scr_str_new("dispose", 7);
-  ScrSym *dispose = scr_sym_well_known(name);
-  scr_str_release(name);
-  bool match = key->v.symbol.value == dispose;
-  scr_sym_release(dispose);
-  return match ? scr_ds_method_value(SCR_DS_M_DISPOSE) : NULL;
+  if (scr_dyn_is_dispose_symbol(key)) return scr_ds_method_value(SCR_DS_M_DISPOSE);
+  const ScrDyn *tag = scr_dyn_to_string_tag_symbol();
+  if (tag && key->v.symbol.value == tag->v.symbol.value) {
+    /* scr_dyn_new_str retains the string: the box owns the answer's only
+     * reference, so the read releases the one scr_str_new made here. */
+    ScrStr *text = scr_str_new("DisposableStack", 15);
+    ScrDyn *value = scr_dyn_new_str(text);
+    scr_str_release(text);
+    return value;
+  }
+  return NULL;
 }
 
 static ScrDyn *scr_ds_inspect_view(void *ptr) {
@@ -925,7 +932,7 @@ static ScrDyn *scr_ds_inspect_view(void *ptr) {
 
 static void scr_ds_teardown(void) {
   for (size_t i = 0; i < sizeof scr_ds_method_values / sizeof scr_ds_method_values[0]; i++) {
-    scr_dyn_release(scr_ds_method_values[i]);
+    scr_dyn_consumer_ops_acquire()->release(scr_ds_method_values[i]);
     scr_ds_method_values[i] = NULL;
   }
 }
@@ -937,6 +944,7 @@ static const ScrDynHandleOps scr_ds_ops = {
     .get = scr_ds_get,
     .set = scr_ds_set,
     .inspect_view = scr_ds_inspect_view,
+    .to_string_tag = "DisposableStack",
     .json_empty_object = true,
     .inspect_view_empty = true,
     .symbol_get = scr_ds_symbol_get,
@@ -992,17 +1000,17 @@ static void scr_process_ref_toggle(ScrDyn *maybe, const char *key_name, const ch
    * reference ends here (the global registry keeps its own). */
   scr_sym_release(sym);
   ScrDyn *fn = scr_dyn_symbol_key_get(target, sym_key, true);
-  scr_dyn_release(sym_key);
+  scr_dyn_consumer_ops_acquire()->release(sym_key);
   if (fn == NULL) {
     /* a throwing getter left its exception pending */
-    if (target != maybe) scr_dyn_release(target);
+    if (target != maybe) scr_dyn_consumer_ops_acquire()->release(target);
     return;
   }
   if (!scr_dyn_truthy(fn)) {
-    scr_dyn_release(fn);
+    scr_dyn_consumer_ops_acquire()->release(fn);
     fn = scr_dyn_obj_read(target, member, strlen(member));
     if (fn == NULL) {
-      if (target != maybe) scr_dyn_release(target);
+      if (target != maybe) scr_dyn_consumer_ops_acquire()->release(target);
       return;
     }
   }
@@ -1010,10 +1018,10 @@ static void scr_process_ref_toggle(ScrDyn *maybe, const char *key_name, const ch
     scr_dyn_this_push_dyn(target);
     ScrDyn *result = scr_dyn_call(fn, NULL, 0, member);
     scr_dyn_this_pop();
-    scr_dyn_release(result);
+    scr_dyn_consumer_ops_acquire()->release(result);
   }
-  scr_dyn_release(fn);
-  if (target != maybe) scr_dyn_release(target);
+  scr_dyn_consumer_ops_acquire()->release(fn);
+  if (target != maybe) scr_dyn_consumer_ops_acquire()->release(target);
 }
 
 void scr_process_ref(ScrDyn *maybe) { scr_process_ref_toggle(maybe, "nodejs.ref", "ref"); }

@@ -21,15 +21,19 @@
 // Not implemented, refused by name where it is asked for: `clientFactory`,
 // a proxy URL that is neither http: nor https:, a `host`,
 // `content-length` or `connection` header for the CONNECT request (undici
-// frames those itself), and the members of `requestTls` and `proxyTls`
-// that are not applied. Reading the proxy from the environment
+// frames those itself), and, of `requestTls` and `proxyTls`, the
+// connector's own dial settings and the tls.connect settings this runtime
+// refuses. Every other member of those records reaches its TLS dial, with
+// minVersion/maxVersion and ALPNProtocols normalized as the plain
+// connector normalizes them. Reading the proxy from the environment
 // (HTTP_PROXY and its relatives) is not part of ProxyAgent in undici
 // either: the program decides.
 import type { Socket } from "node:net";
 import * as tls from "node:tls";
-import { buildConnector, serverNameOf } from "./connector.ts";
+import { buildConnector, serverNameOf, tlsAlpnProtocols, tlsSecureVersion } from "./connector.ts";
 import { Dispatcher, DispatcherBase } from "./dispatcher.ts";
 import {
+  ConnectTimeoutError,
   InvalidArgumentError,
   NotSupportedError,
   RequestAbortedError,
@@ -64,6 +68,131 @@ export interface ProxyAgentOptions extends Omit<AgentOptions, "interceptors"> {
     Agent?: readonly DispatchInterceptor[] | undefined;
     Pool?: readonly DispatchInterceptor[] | undefined;
     Client?: readonly DispatchInterceptor[] | undefined;
+  };
+}
+
+/** The documented tls.connect client settings the scriptc TLS dial refuses
+ * by name instead of applying: a requestTls or proxyTls record that
+ * configures one fails before the proxy is dialed, rather than having the
+ * setting dropped. */
+const TLS_UNAPPLIED = [
+  "certificateCompression",
+  "clientCertEngine",
+  "dhparam",
+  "ecdhCurve",
+  "enableTrace",
+  "family",
+  "fd",
+  "hints",
+  "highWaterMark",
+  "honorCipherOrder",
+  "localAddress",
+  "localPort",
+  "minDHSize",
+  "onread",
+  "passphrase",
+  "pfx",
+  "privateKeyEngine",
+  "privateKeyIdentifier",
+  "pskCallback",
+  "readable",
+  "secureContext",
+  "secureOptions",
+  "secureProtocol",
+  "sessionIdContext",
+  "sigalgs",
+  "signal",
+  "ticketKeys",
+  "writable",
+] as const;
+
+/** The members of a requestTls record the origin tunnel does not apply:
+ * the connector's own dial settings (the tunnel hands them to no dial) and
+ * the tls.connect settings above. Every other member reaches the origin's
+ * tls.connect call. */
+const REQUEST_TLS_UNAPPLIED: readonly string[] = [
+  "maxCachedSessions",
+  "socketPath",
+  "lookup",
+  "port",
+  "noDelay",
+  "autoSelectFamily",
+  "autoSelectFamilyAttemptTimeout",
+  ...TLS_UNAPPLIED,
+];
+
+/** The same for the proxy's own dial, which the plain connector owns:
+ * there it applies timeout, maxCachedSessions, socketPath and lookup
+ * itself, so only the settings it swallows are refused. */
+const PROXY_TLS_UNAPPLIED: readonly string[] = [
+  "port",
+  "keepAlive",
+  "keepAliveInitialDelay",
+  "noDelay",
+  "autoSelectFamily",
+  "autoSelectFamilyAttemptTimeout",
+  ...TLS_UNAPPLIED,
+];
+
+const REQUEST_TLS_APPLIED =
+  "servername, rejectUnauthorized, ca, checkServerIdentity, ciphers, timeout, keepAlive and the tls.connect client options";
+const PROXY_TLS_APPLIED =
+  "servername, rejectUnauthorized, ca, checkServerIdentity, timeout, maxCachedSessions, socketPath, lookup and the tls.connect client options";
+
+/** A connector option record whose `unapplied` members are not acted on:
+ * every own member that is set and names one is refused by name, so no
+ * option is taken and then ignored. Every other member is part of the
+ * record the dial applies (the tls.connect client settings, after their
+ * minVersion/maxVersion and ALPNProtocols normalization). */
+function refuseUnapplied(
+  option: string,
+  record: ConnectorBuildOptions | undefined,
+  unapplied: readonly string[],
+  applied: string,
+): void {
+  if (record === undefined) return;
+  const keys = Object.keys(record);
+  for (const member of unapplied) {
+    if (!keys.includes(member)) continue;
+    if (record[member] === undefined) continue;
+    throw new NotSupportedError(
+      `scriptc's undici ProxyAgent does not apply '${member}' of ${option} yet (applied: ${applied})`,
+    );
+  }
+}
+
+/** The origin TLS client settings of a requestTls record: every member the
+ * tunnel's tls.connect call applies, with undici's minVersion/maxVersion
+ * and ALPNProtocols normalization. The connector's own settings and the
+ * refused lists stay out; the tunnel adds socket, host and the checked
+ * name itself. */
+function originTlsOptions(record: ConnectorBuildOptions | undefined): Record<string, unknown> {
+  if (record === undefined) return {};
+  const {
+    timeout: _timeout,
+    maxCachedSessions: _maxCachedSessions,
+    socketPath: _socketPath,
+    lookup: _lookup,
+    port: _port,
+    keepAlive: _keepAlive,
+    keepAliveInitialDelay: _keepAliveInitialDelay,
+    noDelay: _noDelay,
+    autoSelectFamily: _autoSelectFamily,
+    autoSelectFamilyAttemptTimeout: _autoSelectFamilyAttemptTimeout,
+    servername: _servername,
+    rejectUnauthorized: _rejectUnauthorized,
+    ca: _ca,
+    ALPNProtocols,
+    minVersion,
+    maxVersion,
+    ...rest
+  } = record;
+  const alpn = tlsAlpnProtocols(ALPNProtocols);
+  return {
+    ...rest,
+    ...(alpn !== undefined ? { ALPNProtocols: alpn } : {}),
+    ...(minVersion !== undefined ? { minVersion: tlsSecureVersion(minVersion, "minimum") } : {}),
+    ...(maxVersion !== undefined ? { maxVersion: tlsSecureVersion(maxVersion, "maximum") } : {}),
   };
 }
 
@@ -134,16 +263,8 @@ export class ProxyAgent extends DispatcherBase {
         `scriptc's undici ProxyAgent tunnels through http: and https: proxies, not '${proxy.protocol}'`,
       );
     }
-    appliedOnly("requestTls", opts.requestTls, ["servername", "rejectUnauthorized", "ca"]);
-    appliedOnly("proxyTls", opts.proxyTls, [
-      "servername",
-      "rejectUnauthorized",
-      "ca",
-      "timeout",
-      "maxCachedSessions",
-      "socketPath",
-      "lookup",
-    ]);
+    refuseUnapplied("requestTls", opts.requestTls, REQUEST_TLS_UNAPPLIED, REQUEST_TLS_APPLIED);
+    refuseUnapplied("proxyTls", opts.proxyTls, PROXY_TLS_UNAPPLIED, PROXY_TLS_APPLIED);
     const requestTls = opts.requestTls;
     this.__requestTls = requestTls;
     this.__proxyTls = opts.proxyTls;
@@ -217,38 +338,6 @@ function setHeader(headers: [string, string[]][], name: string, value: string): 
     }
   }
   headers.push([name, [value]]);
-}
-
-/** A connector option record of which only `applied` members are acted
- * on: any other member that is set is refused by name, so no option is
- * taken and then ignored. */
-function appliedOnly(
-  option: string,
-  record: ConnectorBuildOptions | undefined,
-  applied: readonly string[],
-): void {
-  if (record === undefined) return;
-  const set: string[] = [];
-  if (record.timeout !== undefined) set.push("timeout");
-  if (record.maxCachedSessions !== undefined) set.push("maxCachedSessions");
-  if (record.socketPath !== undefined) set.push("socketPath");
-  if (record.port !== undefined) set.push("port");
-  if (record.rejectUnauthorized !== undefined) set.push("rejectUnauthorized");
-  if (record.ca !== undefined) set.push("ca");
-  if (record.servername !== undefined) set.push("servername");
-  if (record.lookup !== undefined) set.push("lookup");
-  if (record.keepAlive !== undefined) set.push("keepAlive");
-  if (record.keepAliveInitialDelay !== undefined) set.push("keepAliveInitialDelay");
-  if (record.noDelay !== undefined) set.push("noDelay");
-  if (record.autoSelectFamily !== undefined) set.push("autoSelectFamily");
-  if (record.autoSelectFamilyAttemptTimeout !== undefined)
-    set.push("autoSelectFamilyAttemptTimeout");
-  for (const member of set) {
-    if (applied.includes(member)) continue;
-    throw new NotSupportedError(
-      `scriptc's undici ProxyAgent does not apply '${member}' of ${option} yet (applied: ${applied.join(", ")})`,
-    );
-  }
 }
 
 /** What undici's request checks of a header before it writes the CONNECT
@@ -359,20 +448,57 @@ function tunnelConnector(
             asked !== undefined && asked !== ""
               ? asked
               : serverNameOf(params.host ?? params.hostname);
-          const secure = tls.connect({
-            socket: tunnel,
-            host: params.hostname,
-            ...(servername !== undefined && servername !== "" ? { servername } : {}),
-            rejectUnauthorized:
-              requestTls !== undefined && requestTls.rejectUnauthorized !== undefined
-                ? requestTls.rejectUnauthorized
-                : true,
-            ...(requestTls !== undefined && requestTls.ca !== undefined
-              ? { ca: requestTls.ca }
-              : {}),
+          // tls.connect validates its options here (a cipher list that
+          // names no suite, an invalid version bound): Node's connector
+          // rejects the request with that error instead of letting the
+          // throw escape the tunnel listener.
+          let secure: tls.TLSSocket;
+          try {
+            secure = tls.connect({
+              ...originTlsOptions(requestTls),
+              socket: tunnel,
+              host: params.hostname,
+              ...(servername !== undefined && servername !== "" ? { servername } : {}),
+              rejectUnauthorized:
+                requestTls !== undefined && requestTls.rejectUnauthorized !== undefined
+                  ? requestTls.rejectUnauthorized
+                  : true,
+              ...(requestTls !== undefined && requestTls.ca !== undefined
+                ? { ca: requestTls.ca }
+                : {}),
+            });
+          } catch (error) {
+            tunnel.destroy();
+            settle(error as Error, null);
+            return;
+          }
+          // keepAlive is a socket setting: undici's connector applies
+          // requestTls's value to the socket it creates.
+          if (requestTls !== undefined && requestTls.keepAlive !== undefined) {
+            secure.setKeepAlive(requestTls.keepAlive !== false, requestTls.keepAliveInitialDelay);
+          }
+          // undici's connector timer covers connect and the TLS handshake;
+          // the proxy dial is already done, so it bounds this handshake
+          // (undici's default is 10 seconds, a falsy timeout disables it).
+          const connectTimeout =
+            requestTls !== undefined && requestTls.timeout != null ? requestTls.timeout : 10_000;
+          let cancelTimeout = (): void => {};
+          if (connectTimeout) {
+            const timer = setTimeout(() => {
+              if (pending === null) return;
+              secure.destroy();
+              settle(new ConnectTimeoutError(), null);
+            }, connectTimeout);
+            cancelTimeout = () => clearTimeout(timer);
+          }
+          secure.once("secureConnect", () => {
+            cancelTimeout();
+            settle(null, secure);
           });
-          secure.once("secureConnect", () => settle(null, secure));
-          secure.on("error", (error: Error) => settle(error, null));
+          secure.on("error", (error: Error) => {
+            cancelTimeout();
+            settle(error, null);
+          });
         };
         tunnel.on("data", onData);
         tunnel.on("error", (error: Error) => {

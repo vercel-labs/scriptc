@@ -174,7 +174,11 @@ static void scr_set_put_receiver(ScrJsonBuf *message, const ScrDyn *receiver) {
     scr_jb_puts(message, ">");
     return;
   }
-  ScrStr *shown = scr_dyn_string_coerce_js(receiver);
+  /* String() of a Symbol throws; V8 names it by its descriptive string
+   * (`Symbol(x)`). */
+  ScrStr *shown = receiver->kind == SCR_DYN_SYMBOL
+                      ? receiver->v.symbol.render(receiver->v.symbol.value)
+                      : scr_dyn_string_coerce_js(receiver);
   if (shown) {
     scr_jb_put_str(message, shown);
     scr_str_release(shown);

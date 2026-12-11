@@ -48,11 +48,12 @@ console.log("after");
         // toString, so both the Proxy and an array holding it answer the
         // object tag, as Node's do. The three conversions below therefore
         // print nothing.
-        "assignment without a set trap on a native Proxy is not supported yet",
+        // A trap-less assignment to an extensible target now succeeds
+        // (OrdinarySet through the Proxy), so it prints nothing either.
         "Object.assign on a native Proxy is not supported yet",
         "JSON.stringify on a native Proxy is not supported yet",
         "DataCloneError",
-        "falsish set traps on a native Proxy is not supported yet",
+        "'set' on proxy: trap returned falsish for property 'value'",
         "falsish deleteProperty traps on a native Proxy is not supported yet",
         "after",
         "",

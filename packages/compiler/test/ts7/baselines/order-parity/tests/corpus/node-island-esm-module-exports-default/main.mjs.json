@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/node-island-esm-module-exports-default/main.mjs"
+ ],
+ "diags": []
+}

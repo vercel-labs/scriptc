@@ -1,4 +1,4 @@
-import { arrayOf, BOOL, F64, STRING } from "../ir.js";
+import { arrayOf, BOOL, DYN, F64, STRING } from "../ir.js";
 import { defineLibFnSignatures } from "./shared.js";
 
 /** The string builtin call slots. */
@@ -29,4 +29,8 @@ export const stringSignatures = defineLibFnSignatures({
    * ones skip, the spec's loop exactly (scr_array.c). Borrowed args;
    * +1 string; never throws. */
   "string.raw": { argTypes: [arrayOf(STRING), arrayOf(STRING)], result: STRING },
+  /** JS String(x) over a checked-dynamic value: the runtime's ToString. A
+   * boundary (a non-dyn.* builtin taking dyn), for the call sites that
+   * have proven no Error instance can reach it. */
+  "string.constructor": { argTypes: [DYN], result: STRING },
 });

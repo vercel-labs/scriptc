@@ -2892,8 +2892,8 @@ export class LlEmitter {
       mod.lib === undefined &&
       options.debugSources === undefined &&
       (options.targetTriple
-        ? /-linux-(?:gnu|musl)/.test(options.targetTriple)
-        : process.platform === "linux")
+        ? /-linux-(?:gnu|musl)|-apple-macosx/.test(options.targetTriple)
+        : process.platform === "linux" || process.platform === "darwin")
         ? unwindAbiFunctions(
             mod,
             this.mayThrow,

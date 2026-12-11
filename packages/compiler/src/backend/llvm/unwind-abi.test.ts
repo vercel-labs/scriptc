@@ -175,9 +175,32 @@ for (let i = -1; i < 2; i++) {
   expect(body(rare, "one")).not.toMatch(/invoke double @sc_b?f_[^(]*leaf/);
 });
 
-test("without the option, and off Linux, emission keeps the pending-flag ABI", async () => {
+test("macOS executables use the unwinding ABI, including rareExceptions", async () => {
   const mod = await moduleFor(SOURCE);
-  for (const options of [{}, { targetTriple: "arm64-apple-macosx14.0.0", unwindAbi: true }]) {
+  for (const targetTriple of ["arm64-apple-macosx14.0.0", "x86_64-apple-macosx14.0.0"]) {
+    const ir = emitLlvmModule(mod, { targetTriple, unwindAbi: true });
+    expect(body(ir, "mid")).toContain("call void @scr_unwind_raise()");
+    expect(body(ir, "outer")).toMatch(/= invoke double @sc_b?f_[^(]*mid/);
+    expect(body(ir, "outer")).toContain("personality ptr @__gcc_personality_v0");
+    expect(ir).toContain("declare void @scr_unwind_raise() cold");
+  }
+  const rare = emitLlvmModule(mod, {
+    targetTriple: "arm64-apple-macosx14.0.0",
+    unwindAbi: true,
+    rareExceptions: true,
+  });
+  expect(body(rare, "first")).toContain("call void @scr_unwind_raise()");
+  expect(body(rare, "second")).toMatch(/= invoke double @sc_b?f_[^(]*first/);
+});
+
+test("without the option, and off Linux/macOS, emission keeps the pending-flag ABI", async () => {
+  const mod = await moduleFor(SOURCE);
+  for (const options of [
+    {},
+    { targetTriple: "x86_64-pc-windows-msvc", unwindAbi: true },
+    { targetTriple: "arm64-apple-ios15.0.0", unwindAbi: true },
+    { targetTriple: "aarch64-unknown-linux-android26", unwindAbi: true },
+  ]) {
     const ir = emitLlvmModule(mod, options);
     expect(ir).not.toContain("invoke ");
     expect(ir).not.toContain("@scr_unwind_raise");

@@ -294,7 +294,7 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
       {
         term: "--exceptions <common|rare>",
         help: [
-          "Linux: how often the program throws (default: common).",
+          "Linux and macOS: how often the program throws (default: common).",
           "rare lets recursive functions and functions near a",
           "throw propagate exceptions by unwinding: their calls",
           "need no exception check, and a throw that crosses them",

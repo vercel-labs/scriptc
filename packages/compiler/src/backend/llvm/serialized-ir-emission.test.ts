@@ -41,8 +41,8 @@ test("sort-heavy programs emit equal LLVM from memory and from serialized IR", a
           pointerBits: 64,
           wasi: false,
           runtimeAbiMarker: false,
-          // compile() emits Linux textual LLVM with the unwinding ABI.
-          unwindAbi: process.platform === "linux",
+          // compile() emits Linux and macOS textual LLVM with the unwinding ABI.
+          unwindAbi: process.platform === "linux" || process.platform === "darwin",
           // compile() places executables' objects below 32 GiB on Linux.
           lowRegion: lowRegionTarget(process.platform, sanitize),
           objectAudit: sanitize,

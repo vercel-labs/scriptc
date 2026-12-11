@@ -3621,8 +3621,8 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
       id: "stdlib.atomics",
       kind: "stdlib",
       name: "Atomics",
-      fns: ["atomics.op", "atomics.wait", "atomics.notify"],
-      note: "8-, 16- and 32-bit integer operations, plus Int32Array wait and notify",
+      fns: ["atomics.op", "atomics.wait", "atomics.waitAsync", "atomics.notify"],
+      note: "8-, 16- and 32-bit integer operations, plus Int32Array wait, waitAsync and notify",
     },
     {
       id: "node-builtin.fs.callbacks",

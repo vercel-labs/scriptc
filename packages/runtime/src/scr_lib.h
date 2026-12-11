@@ -751,6 +751,20 @@ double scr_atomics_op_dyn(const ScrDyn *, double, double, double, double);
 ScrStr *scr_atomics_wait_dyn(const ScrDyn *, double, double, double);
 double scr_atomics_notify_dyn(const ScrDyn *, double, double);
 
+/* Atomics.waitAsync over an Int32Array on shared storage. The first call
+ * registers the waiter and answers 2 (pending; the promise is handed over by
+ * scr_atomics_wait_async_promise), 1 (timed out immediately) or 0 (not
+ * equal); it answers -1 with an exception pending for a bad receiver or
+ * index. The event loop settles pending waiters one turn at a time. */
+double scr_atomics_wait_async(ScrBytes *, double, double, double);
+double scr_atomics_wait_async_dyn(const ScrDyn *, double, double, double);
+bool scr_atomics_waitasync_pending(void);
+double scr_atomics_waitasync_deadline(void);
+int scr_atomics_waitasync_pollfd(void);
+void scr_wait_async_wake(int wake_fd);
+void scr_atomics_waitasync_settle(void);
+void scr_atomics_waitasync_teardown(void);
+
 /* isatty(3) over an fd (0/1/2): a real boolean — false where Node's
  * non-TTY streams expose undefined (SEMANTICS.md). stdin_destroy is a
  * documented no-op. */

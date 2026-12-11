@@ -23,6 +23,9 @@ ScrPromise *scr_tp_set_immediate(void);
  * tiebreaks) drives everything after %main returns. See scr_async.c.
  */
 ScrPromise *scr_promise_new(void);
+/* The promise a pending Atomics.waitAsync registered (scr_shared.c);
+ * +1 moved into the result record's value field. */
+ScrPromise *scr_atomics_wait_async_promise(void);
 
 /* The rejectionHandled owed-queue hooks (scr_async.c): main(), and the
  * library initializer, call scr_rjh_owed_install() only in a program that

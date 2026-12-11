@@ -26362,16 +26362,28 @@ export class Lowerer {
       const name = (decl.name as ts.Identifier).text;
       if (shape.entryNarrow) {
         // A typed override parameter over an inherited checked-value slot:
-        // the body local narrows from the dyn argument at entry.
+        // the body local narrows from the dyn argument at entry. A slot the
+        // call site widened to admit a missing element (an array callback
+        // over holes) keeps that arm: narrowing it to the annotation would
+        // throw where Node passes undefined.
         const loc = locOf(decl);
         const slot = this.declareHiddenLocal(name, shape.type);
         params.push({ localId: slot.id, name, type: shape.type });
+        const entry =
+          shape.type.kind === "union" &&
+          this.armTag(shape.type.unionId, UNDEFINED_T) >= 0 &&
+          !(
+            shape.entryNarrow.kind === "union" &&
+            this.armTag(shape.entryNarrow.unionId, UNDEFINED_T) >= 0
+          )
+            ? (this.withUndefinedArmOf(shape.entryNarrow) ?? shape.entryNarrow)
+            : shape.entryNarrow;
         const narrowed = this.coerceInto(
           decl.name,
           { kind: "varRef", localId: slot.id, type: shape.type, loc },
-          shape.entryNarrow,
+          entry,
         );
-        const body = this.declareLocal(decl.name, name, shape.entryNarrow, true);
+        const body = this.declareLocal(decl.name, name, entry, true);
         prologue.push({ kind: "varDecl", localId: body.id, init: narrowed, loc });
         return;
       }
@@ -26512,7 +26524,23 @@ export class Lowerer {
       // value in a hidden ABI parameter and binds its own type from it:
       // the conversion the slot's adapter would have applied per call.
       const passed = shape.slotType ? this.declareHiddenLocal(name, shape.slotType) : null;
-      const local = this.declareLocal(decl.name, name, shape.type, true);
+      // A slot the call site widened to admit a missing element (an array
+      // callback over holes) keeps that arm in the body: binding the
+      // annotation's type alone would retag undefined into a union without
+      // it and throw where Node passes undefined. The slot's own parameter
+      // type is the type the body receives, so bind it there: rebuilding
+      // `shape.type | undefined` only matches when the slot passes exactly
+      // that type, while a checker-narrowed parameter beside the slot's
+      // whole value type has no such reconstruction (the conversion from the
+      // slot's union to the narrower shape is not a coercion) and would
+      // trip the probed-slot invariant below.
+      const widenedSlot =
+        passed !== null &&
+        passed.type.kind === "union" &&
+        this.armTag(passed.type.unionId, UNDEFINED_T) >= 0 &&
+        !(shape.type.kind === "union" && this.armTag(shape.type.unionId, UNDEFINED_T) >= 0);
+      const bodyType = widenedSlot ? passed!.type : shape.type;
+      const local = this.declareLocal(decl.name, name, bodyType, true);
       if (passed) {
         const loc = locOf(decl);
         params.push({ localId: passed.id, name, type: passed.type });
@@ -26530,12 +26558,16 @@ export class Lowerer {
       } else {
         params.push({ localId: local.id, name, type: local.type });
       }
+      // Register the local the body actually binds: a slot widened with
+      // undefined (an array element hole, or a bivariant optional function
+      // slot) must guard a narrowed undefined at the same type the body
+      // reads, not the parameter's original type.
       if (
         shape.mode === "required" &&
-        shape.type.kind === "union" &&
-        this.armTag(shape.type.unionId, UNDEFINED_T) >= 0 &&
+        local.type.kind === "union" &&
+        this.armTag(local.type.unionId, UNDEFINED_T) >= 0 &&
         typeEquals(
-          this.stripUndefinedArm(shape.type),
+          this.stripUndefinedArm(local.type),
           this.mapTypeOf(this.typeOf(decl.name)) ?? VOID,
         )
       ) {

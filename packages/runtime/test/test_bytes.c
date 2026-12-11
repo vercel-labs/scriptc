@@ -190,6 +190,35 @@ static void test_encodings(void) {
   scr_bytes_release(b);
   scr_str_release(spaced);
 
+  /* A UTF-16 unit above 0xFF is never a digit, and Node does not keep its
+   * low byte: "0İ0" (U+0130's low byte is '0') stops hex at the unit and
+   * leaves base64 with the two ASCII '0' digits. */
+  ScrStr *wide = S("0\xc4\xb0" "0");
+  b = scr_bytes_from_str(wide, hex);
+  check_f64(scr_bytes_len(b), 0, "hex stops at a unit above 0xFF");
+  scr_bytes_release(b);
+  b = scr_bytes_from_str(wide, b64);
+  check_f64(scr_bytes_len(b), 1, "base64 skips a unit above 0xFF");
+  check_f64(scr_bytes_get(b, 0), 0xd3, "base64 keeps the ASCII digits around it");
+  scr_bytes_release(b);
+  scr_str_release(wide);
+
+  /* Non-Latin1 text contributes no digits at all, and an astral pair is two
+   * units: "YQ😀Yg" decodes the 'Y' and 'Q' before it and "Yg" after. */
+  ScrStr *latin = S("\xc5\x81\xc5\x81"); /* "ŁŁ" */
+  b = scr_bytes_from_str(latin, b64);
+  check_f64(scr_bytes_len(b), 0, "base64 of two non-Latin1 units is empty");
+  scr_bytes_release(b);
+  b = scr_bytes_from_str(latin, hex);
+  check_f64(scr_bytes_len(b), 0, "hex of two non-Latin1 units is empty");
+  scr_bytes_release(b);
+  scr_str_release(latin);
+  ScrStr *astral = S("YQ\xf0\x9f\x98\x80Yg");
+  b = scr_bytes_from_str(astral, b64);
+  check_str(scr_bytes_to_str(b, hex), "610620", "base64 around an astral pair");
+  scr_bytes_release(b);
+  scr_str_release(astral);
+
   /* Invalid utf8 → U+FFFD per maximal subpart (Node/WHATWG-exact):
    * surrogate bytes decode to one replacement PER BYTE; a truncated
    * 4-byte lead is ONE replacement. */
@@ -264,7 +293,7 @@ static size_t ref_units(const uint8_t *in, size_t n, uint16_t *out) {
 
 /* Encodes storage that is not well-formed (raw header bytes become string
  * storage unchecked) and compares latin1, ascii and utf16le with the
- * reference; hex and base64 decode the latin1 bytes. ASan checks that no
+ * reference; hex and base64 decode the same units. ASan checks that no
  * path reads or writes outside either buffer. */
 /* encs: latin1, ascii, utf16le, hex, base64. */
 static void check_raw_encodings(ScrStr *const *encs, const uint8_t *in, size_t n, const char *what) {

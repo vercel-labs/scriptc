@@ -167,11 +167,16 @@ function wrapper(header: string, ret: string, canonical: string): string {
  * may be in any part. */
 export function canonicalizeShapeText(parts: readonly TextPart[]): TextPart[] {
   let text = parts.map((part) => textOfPart(part)).join("\n");
-  const retain = /define internal ptr @(sc_rretain_[.$A-Za-z0-9_-]+)\(ptr %o\)/g;
+  // Anchored at a line start: a string constant may hold any number of
+  // header-shaped spans on one line, and an unanchored scan would brace-match
+  // every one of them against the rest of the text.
+  const retain = /^define internal ptr @(sc_rretain_[.$A-Za-z0-9_-]+)\(ptr %o\)/gm;
   const found: { symbol: string; start: number; end: number; text: string }[] = [];
   for (const match of text.matchAll(retain)) {
+    const lineEnd = text.indexOf("\n", match.index);
     const bodyStart = text.indexOf("{", match.index);
-    if (bodyStart < 0) break;
+    // A definition's body opens on its own header line; anything else is data.
+    if (bodyStart < 0 || (lineEnd >= 0 && bodyStart > lineEnd)) continue;
     let depth = 0;
     let bodyEnd = -1;
     for (let i = bodyStart; i < text.length; i++) {
@@ -184,7 +189,7 @@ export function canonicalizeShapeText(parts: readonly TextPart[]): TextPart[] {
         }
       }
     }
-    if (bodyEnd < 0) break;
+    if (bodyEnd < 0) continue;
     found.push({
       symbol: match[1]!,
       start: match.index,

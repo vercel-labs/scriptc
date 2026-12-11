@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { expect, test } from "vitest";
 import { compile, deserializeModule } from "../src/index.js";
 import { emitLlvmModule } from "../src/backend/llvm/emitter.js";
-import { foldIdenticalBodies } from "../src/backend/llvm/function-dedupe.js";
+import { canonicalizeShapeText, foldIdenticalBodies } from "../src/backend/llvm/function-dedupe.js";
 import { textOfPart } from "../src/text-parts.js";
 
 /** One generic component whose `draw` closure is lifted once per call to
@@ -166,6 +166,25 @@ test("a wrapper keeps the header's return attributes off the ret", () => {
   expect(out[1]).toContain("%dedupe = call zeroext i1 @f(ptr %o)");
   expect(out[1]).toContain("ret i1 %dedupe");
   expect(out[1]).not.toContain("ret zeroext");
+});
+
+test("a string constant full of retain headers costs linear time", () => {
+  const header = "define internal ptr @sc_rretain_aaaa0000(ptr %o) { ";
+  const text = (count: number): string =>
+    `@s = private constant [1 x i8] c"${header.repeat(count)}"\n` +
+    "define internal ptr @sc_rretain_real0001(ptr %o) {\nentry:\n  ret ptr %o\n}\n";
+  const timed = (count: number): number => {
+    const input = text(count);
+    const started = performance.now();
+    canonicalizeShapeText([input]);
+    return performance.now() - started;
+  };
+  // An unanchored scan brace-matches every header-shaped span in the string
+  // against the rest of the text, which is quadratic in the literal's size.
+  const small = timed(4000);
+  const large = timed(8000);
+  expect(small).toBeLessThan(300);
+  expect(large).toBeLessThan(3 * small + 100);
 });
 
 test("recursive bodies and bodies that take a function's address do not fold", () => {

@@ -3652,7 +3652,17 @@ static ScrStr *scr_pad_impl(ScrStr *s, double maxLength, ScrStr *fill,
   size_t prefix_b = 0, prefix_units = 0;
   bool prefix_half = false;
   while (prefix_units < rem16) {
+    /* The fill can be a raw-byte string with a truncated sequence (Go
+     * string([]byte)); never step or read past its bytes. A short tail is
+     * one unit, as a lone invalid byte is to the UTF-16 walk. */
+    if (prefix_b >= fill->len) break;
     size_t seq = scr_utf8_seq_len((unsigned char)fill->data[prefix_b]);
+    if (seq > fill->len - prefix_b) {
+      prefix_half = true;
+      prefix_b = fill->len;
+      prefix_units += 1;
+      break;
+    }
     size_t w = seq == 4 ? 2 : 1;
     if (prefix_units + w > rem16) { /* astral char split by the truncation */
       prefix_half = true;
@@ -4270,12 +4280,22 @@ ScrStr *scr_str_cp_at_byte(ScrStr *s, uint64_t b) {
   return scr_str_char_of(s->data + b, adv);
 }
 
+/* The number of code points in s: every byte but a continuation byte starts
+ * one, and a lone surrogate's three bytes are one, so the count is a byte
+ * reduction. A proven-ASCII string needs no scan. */
+static size_t scr_str_cp_count(const ScrStr *s) {
+  if (s->ascii) return s->len;
+  size_t cont = 0;
+  for (size_t b = 0; b < s->len; b++) cont += ((unsigned char)s->data[b] & 0xC0) == 0x80;
+  return s->len - cont;
+}
+
+/* `Array.from(s).length` and `[...s].length`: the code-point count without
+ * the array of characters. Borrows s. */
+double scr_str_code_point_count(const ScrStr *s) { return (double)scr_str_cp_count(s); }
+
 ScrArr *scr_str_code_points(ScrStr *s) {
-  /* Every byte but a continuation byte starts one character; a lone
-   * surrogate's three bytes are one character. */
-  size_t count = s->len;
-  if (!s->ascii)
-    for (size_t b = 0; b < s->len; b++) count -= ((unsigned char)s->data[b] & 0xC0) == 0x80;
+  size_t count = scr_str_cp_count(s);
   ScrArr *out = scr_arr_new_inline(SCR_ELEM_STR, count, false);
   size_t k = 0;
   for (size_t b = 0; b < s->len;) {
@@ -4292,6 +4312,33 @@ ScrArr *scr_str_code_points(ScrStr *s) {
   }
   out->len = (uint32_t)count;
   out->filled = (uint32_t)count;
+  return out;
+}
+
+/* `[...s].reverse().join("")` and `Array.from(s).reverse().join("")`: the
+ * code points of s written back to front in one allocation. Reversing whole
+ * code points can put a lone high surrogate directly before a lone low one,
+ * which canonical storage keeps as the pair's four-byte sequence. Borrows s;
+ * returns +1. */
+ScrStr *scr_str_reverse_code_points(ScrStr *s) {
+  if (s->len <= 1) return scr_str_retain(s);
+  ScrStr *out = scr_str_alloc(s->len, s->len);
+  size_t dst = s->len;
+  if (s->ascii) {
+    for (size_t i = 0; i < s->len; i++) out->data[dst - 1 - i] = s->data[i];
+  } else {
+    for (size_t i = 0; i < s->len;) {
+      size_t adv = scr_utf8_seq_len((unsigned char)s->data[i]);
+      if (adv > s->len - i) adv = s->len - i;
+      dst -= adv;
+      if (adv == 1) out->data[dst] = s->data[i];
+      else scr_copy_bytes(out->data + dst, s->data + i, adv);
+      i += adv;
+    }
+  }
+  out->data[s->len] = '\0';
+  out->ascii = s->ascii;
+  if (!s->ascii && scr_wtf8_any()) scr_str_fuse_surrogates(out);
   return out;
 }
 

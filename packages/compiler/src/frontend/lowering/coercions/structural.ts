@@ -93,6 +93,25 @@ export function widthCoerce(lowerer: Lowerer, expr: IrExpr, expected: IrType): I
     const optional = optionalArrayHelper(lowerer, expr.type, expected, expr.loc);
     if (optional)
       return { kind: "call", callee: optional, args: [expr], type: expected, loc: expr.loc };
+    // The source element IS one arm of the destination's union element
+    // type: the array itself carries over where the union's values are the
+    // arm pointers (arrayRetype), as the erased cast does in Node.js.
+    if (expected.elem.kind === "union") {
+      const tag = lowerer.armTag(expected.elem.unionId, expr.type.elem);
+      if (tag >= 0) {
+        const fallback = lowerer.arrayWidthHelper(expr.type, expected, expr.loc);
+        if (fallback)
+          return {
+            kind: "arrayRetype",
+            unionId: expected.elem.unionId,
+            tag,
+            value: expr,
+            fallback,
+            type: expected,
+            loc: expr.loc,
+          };
+      }
+    }
     const helper = lowerer.arrayWidthHelper(expr.type, expected, expr.loc);
     if (helper)
       return { kind: "call", callee: helper, args: [expr], type: expected, loc: expr.loc };
@@ -319,6 +338,26 @@ export function applyWidthLift(
         throw new InternalCompilerError("lowerer bug: union array lift shape");
       const helper = lowerer.unionArrayWidthHelper(value.type.unionId, dst, loc);
       return { kind: "call", callee: helper, args: [value], type: dst, loc };
+    }
+    case "arrayRetype": {
+      if (dst.kind !== "array" || dst.elem.kind !== "union" || value.type.kind !== "array")
+        throw new InternalCompilerError("lowerer bug: arrayRetype lift shape");
+      // The copy the backend falls back to where it cannot share the array:
+      // the ordinary element-by-element conversion the `arr` lift interns.
+      const fallback = lowerer.arrayWidthHelper(value.type, dst, loc);
+      if (!fallback)
+        throw new InternalCompilerError(
+          "lowerer bug: planned arrayRetype fallback failed to intern",
+        );
+      return {
+        kind: "arrayRetype",
+        unionId: dst.elem.unionId,
+        tag: lift.tag,
+        value,
+        fallback,
+        type: dst,
+        loc,
+      };
     }
     case "arr": {
       if (dst.kind !== "array" || value.type.kind !== "array")

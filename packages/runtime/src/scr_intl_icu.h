@@ -1,26 +1,27 @@
-/* ICU entry points for the Intl unit, per platform.
+/* ICU entry points for the Intl unit.
 
- Linux and every other pack that builds ICU link the pack's own copy (built
- from the pinned release with symbol renaming ON, so every entry point is
- `unum_open_78`): the headers below, as before.
+ A pack that builds ICU links the pack's own copy (built from the pinned
+ release with symbol renaming ON, so every entry point is `unum_open_78`):
+ the headers below, as before. That includes the macOS packs.
 
- macOS ships no ICU objects. The system /usr/lib/libicucore.A.dylib is the
- same C API with renaming OFF, so the pack resolves the entry points it calls
- once per process (dlopen + dlsym, scr_intl_icu_system.c) and calls through
- the pointers. Types, constants and prototypes still come from the pinned
- ICU headers, so a call site reads exactly as on Linux. The function-like
- macros below are what send each call through its pointer; the list is the
- `nm -u` set of the compiled unit, so it is exactly what that unit uses.
+ A pack that defines SCR_INTL_ICU_SYSTEM_LIBRARY links no ICU objects and
+ calls the host's library instead: on macOS /usr/lib/libicucore.A.dylib is
+ that library, built with renaming OFF, so the pack resolves the entry
+ points it calls once per process (dlopen + dlsym, scr_intl_icu_system.c) and
+ calls through the pointers. Types, constants and prototypes still come from
+ the pinned ICU headers, so a call site reads exactly as in a linked pack.
+ The function-like macros below are what send each call through its pointer;
+ the list is the `nm -u` set of the compiled unit.
 
  Windows keeps its read: Intl there is a named refusal (its system icu.dll
  is ICU 72), so this header is unchanged there. */
 #ifndef SCR_INTL_ICU_H
 #define SCR_INTL_ICU_H
 
-#if defined(__APPLE__)
-/* libicucore is built with symbol renaming off, so its C API keeps the plain
- * names (`unum_open`, not `unum_open_78`) and the headers must declare plain
- * names to match. uconfig.h takes this before it sets a default. */
+#if defined(SCR_INTL_ICU_SYSTEM_LIBRARY)
+/* The host library is built with symbol renaming off, so its C API keeps the
+ * plain names (`unum_open`, not `unum_open_78`) and the headers must declare
+ * plain names to match. uconfig.h takes this before it sets a default. */
 #ifndef U_DISABLE_RENAMING
 #define U_DISABLE_RENAMING 1
 #endif
@@ -47,7 +48,7 @@
 #include <unicode/unumsys.h>
 #include <unicode/ustring.h>
 
-#if defined(__APPLE__)
+#if defined(SCR_INTL_ICU_SYSTEM_LIBRARY)
 
 #include <stdbool.h>
 
@@ -252,6 +253,6 @@ bool scr_intl_icu_data(const char *path);
 
 /** Why the last scr_intl_icu_* call failed. */
 const char *scr_intl_icu_detail(void);
-#endif /* __APPLE__ */
+#endif /* SCR_INTL_ICU_SYSTEM_LIBRARY */
 
 #endif /* SCR_INTL_ICU_H */

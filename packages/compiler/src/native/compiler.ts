@@ -45,6 +45,7 @@ import {
 } from "../backend/runtime-pack-native.js";
 import { RuntimePackError } from "../backend/runtime-pack-core.js";
 import { codegenServerName } from "../backend/codegen-server.js";
+import { nativeProgramOptimizationLevel } from "../backend/native-codegen.js";
 import {
   failureText,
   NativeCodegenError,
@@ -382,6 +383,9 @@ export class NativeCompiler {
             llvm: llvmDigest(),
             outputKind,
             optimization,
+            ...(optimization === "speed"
+              ? { optimizationLevel: nativeProgramOptimizationLevel(optimization) }
+              : {}),
             source,
             target: toolchain.target,
             helper: identity,

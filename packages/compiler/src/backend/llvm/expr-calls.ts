@@ -10,6 +10,7 @@ import {
   isFfiContextParam,
   isFfiReleaseParam,
   isRefCounted,
+  typeEquals,
   typeKey,
   type IrExpr,
   type IrFunction,
@@ -18,7 +19,7 @@ import {
 } from "../../ir/ir.js";
 import { DYN_KIND } from "./dyn.js";
 import { liveRefView } from "./expr-stream-bridges.js";
-import { typedRefConstructor, vAdapters } from "./shapes.js";
+import { arrElemInit, arrOps, typedRefConstructor, traceArg, vAdapters } from "./shapes.js";
 import { INT32_ABI_SUFFIX, SCALAR_UNION_RESULT } from "./int32-abi.js";
 import { dispatchesCall, INTEGER_DISPATCH_SUFFIX } from "./integer-clones.js";
 import {
@@ -90,6 +91,52 @@ function provenInt32Bits(host: LlvmEmitterContext, value: LlValue, expr: IrExpr)
   const bits = host.B.tmp();
   host.B.line(`${bits} = trunc i64 ${integer.name} to i32`);
   return bits;
+}
+
+/** An identity array conversion (IR arrayRetype): every element of the
+ * source array already is the arm `tag` of union `unionId`, so where the
+ * union's values are the arm pointers themselves and the two arrays keep
+ * identical element slots and cycle capability, the very same array is the
+ * result — the erased cast Node.js performs — and its element ops become
+ * the union's shape dispatch, so an arm written through that view releases
+ * correctly. Every other case calls the fallback helper and copies. */
+export function emitArrayRetype(
+  host: LlvmEmitterContext,
+  e: IrExpr & { kind: "arrayRetype" },
+): LlValue {
+  const src = e.value;
+  const to = e.type;
+  const arms = host.unionsById.get(e.unionId)?.arms;
+  const toElem = to.kind === "array" ? to.elem : null;
+  let share = false;
+  if (src.type.kind === "array" && toElem !== null && host.nullableUnions.get(e.unionId)) {
+    const from = src.type.elem;
+    const arm = arms?.[e.tag];
+    share =
+      arm !== undefined &&
+      typeEquals(arm, from) &&
+      // One reference storage kind: a compact class array is never a
+      // record union's array.
+      arrElemInit(host.shapeHost, from).kind === arrElemInit(host.shapeHost, toElem).kind &&
+      // The array's cycle capability is fixed at allocation, so the union
+      // and the element type must agree on whether elements carry a cycle
+      // header.
+      (traceArg(host.shapeHost, from) === null) === (traceArg(host.shapeHost, toElem) === null);
+  }
+  if (!share || toElem === null)
+    return emitCallExpr(host, {
+      kind: "call",
+      callee: e.fallback,
+      args: [src],
+      type: to,
+      loc: e.loc,
+    });
+  const value = host.emitExpr(src);
+  host.declare(`declare void @scr_arr_retype_ops(ptr, ptr)`);
+  host.B.line(
+    `call void @scr_arr_retype_ops(ptr ${value.name}, ptr ${arrOps(host.shapeHost, toElem)})`,
+  );
+  return host.own({ name: host.retainHeap(value.name, src.type), type: to });
 }
 
 export function emitCallExpr(

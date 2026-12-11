@@ -27,11 +27,13 @@
  * That is what lets the zero-cost gate assert that a non-Intl binary links
  * no ICU symbol at all.
  *
- * On macOS the pack links no ICU: the system libicucore is the same ICU 78
- * C API built with renaming off, so scr_intl_icu_system.c opens it once,
- * scr_intl_icu.h sends each call below through a resolved pointer, and the
- * pack's data file is installed over the library's own (older) release with
- * udata_setCommonData. A darwin binary links no ICU symbol either. */
+ * Every pack that answers Intl builds the pinned ICU itself (the macOS packs
+ * do too, so their output is Node's on any macOS release, not only one whose
+ * system ICU happens to be the same major). A pack that usually takes ICU
+ * from the host instead defines SCR_INTL_ICU_SYSTEM_LIBRARY: then
+ * scr_intl_icu_system.c opens it once, scr_intl_icu.h sends each call below
+ * through a resolved pointer, and the pack's data file is installed over the
+ * library's own release with udata_setCommonData. */
 #include "scr_runtime.h"
 #include "scr_intl_keyword.h"
 #include "scr_intl_utf16.h"
@@ -65,8 +67,8 @@
 
 static pthread_once_t scr_intl_data_once = PTHREAD_ONCE_INIT;
 static bool scr_intl_data_ready;
-#if defined(__APPLE__)
-/* Set when the system ICU could not be opened at all, so every caller
+#if defined(SCR_INTL_ICU_SYSTEM_LIBRARY)
+/* Set when the host's ICU could not be opened at all, so every caller
  * reports that (with the loader's reason) instead of the missing-data
  * message. */
 static bool scr_intl_library_failed;
@@ -134,10 +136,10 @@ static void scr_intl_default_locale(void) {
   snprintf(scr_intl_locale, sizeof scr_intl_locale, "%s", name);
 }
 
-/** The macOS refusal: that pack links no ICU, so a macOS whose library the
- * runtime cannot use is a named error, never a format from the library's
- * own, older data. */
-#if defined(__APPLE__)
+/** The system-ICU refusal: that pack links no ICU, so a host whose library
+ * the runtime cannot use is a named error, never a format from the library's
+ * own data. */
+#if defined(SCR_INTL_ICU_SYSTEM_LIBRARY)
 static void scr_intl_no_library(void) {
   ScrJsonBuf message;
   scr_jb_init(&message);
@@ -159,12 +161,12 @@ static void scr_intl_data_load(void) {
   if (scr_intl_exe_dir(dir, sizeof dir))
     found = snprintf(path, sizeof path, "%s/%s", dir, SCR_INTL_DATA_FILE) < (int)sizeof path &&
             scr_intl_file_exists(path);
-#if defined(__APPLE__)
-  /* macOS carries its own ICU (78.1, CLDR 48.0) and the pack carries the
-   * data the Linux pack ships (78.3, CLDR 48.2). Open the library, then put
-   * the pack's data in place of its own before any ICU call: a binary that
-   * formats prints what the Linux pack prints, and one that has no data file
-   * beside it refuses rather than print another release's formats. */
+#if defined(SCR_INTL_ICU_SYSTEM_LIBRARY)
+  /* A pack that takes ICU from the host carries its own data (the release
+   * the pinned archive was built from). Open the library, then put the pack's
+   * data in place of the host's before any ICU call, so the binary prints
+   * what a pack that builds ICU prints; one with no data file beside it
+   * refuses rather than print the host's release. */
   if (!scr_intl_icu_open()) {
     /* The once-initializer records the failure and the callers throw it, so
      * every thread's first Intl call reports the same reason. */
@@ -205,7 +207,7 @@ static bool scr_intl_data(void) {
 /** Throw the missing-data Error (Node cannot reach this: its ICU data is
  * inside the binary). Callers return NULL with the exception pending. */
 static void scr_intl_no_data(void) {
-#if defined(__APPLE__)
+#if defined(SCR_INTL_ICU_SYSTEM_LIBRARY)
   if (scr_intl_library_failed) {
     scr_intl_no_library();
     return;

@@ -2105,6 +2105,12 @@ const MAY_THROW_LIB_FNS_PART_6: readonly IrLibFn[] = [
   "str.replaceLiteral",
   "str.replaceChars",
   "str.growthCheck",
+  // Array.from and spread of a string build its code points; a length whose
+  // inline array block does not fit a 32-bit size_t raises Node's catchable
+  // RangeError "Invalid array length" (scr_str_code_points returns NULL with
+  // it pending), so the call site must run the pending check before using
+  // the array.
+  "str.codePoints",
   "string.raw",
   // The fs stat option ladders raise their catchable errors before the
   // promise is built, and the two destroy(error) entries deliver an 'error'

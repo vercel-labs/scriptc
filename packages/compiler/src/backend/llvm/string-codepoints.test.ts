@@ -4,6 +4,7 @@ import {
   F64,
   STRING,
   VOID,
+  arrayOf,
   type IrExpr,
   type IrModule,
   type IrType,
@@ -116,4 +117,35 @@ test("every code-point call validates and lowers to its runtime symbol", () => {
   expect(validateModule(module)).toEqual([]);
   const llvm = emitLlvmModule(module);
   for (const entry of CASES) expect(llvm).toContain(entry.declare);
+});
+
+/* A code-point array call can leave Node's RangeError pending (a length whose
+ * inline block does not fit a 32-bit size_t), so the emitted call site must
+ * test the pending exception before the array is used. Without the effect the
+ * caller reads ScrArr.len through a NULL result and the error cannot reach a
+ * catch. */
+test("a code-point array call tests the pending exception before returning it", () => {
+  const arrayType = arrayOf(STRING);
+  const module: IrModule = {
+    irVersion: 17,
+    sourceFile: loc.file,
+    entry: "__main",
+    globals: [],
+    functions: [
+      { name: "__main", params: [], returnType: VOID, locals: [], body: [], loc },
+      {
+        name: "points",
+        params: [],
+        returnType: arrayType,
+        locals: [],
+        body: [{ kind: "return", value: call("str.codePoints", [text()], arrayType), loc }],
+        loc,
+      },
+    ],
+  };
+  expect(validateModule(module)).toEqual([]);
+  const llvm = emitLlvmModule(module);
+  const body = llvm.match(/^define internal ptr @sc_f_points\(\)[^\n]*\n[\s\S]*?^}/m)?.[0] ?? "";
+  expect(body).toContain("@scr_str_code_points");
+  expect(body).toMatch(/@scr_exc_(?:active|pending)/);
 });

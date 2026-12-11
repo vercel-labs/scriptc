@@ -833,9 +833,7 @@ export async function compileCInternal(
   const executableLinkFlags = [
     ...executableSectionFlags.link,
     ...executableHardeningLinkerArgs(targetPlatform(driver), isMuslTarget(driver)),
-    ...(opts.napi === true
-      ? executableNapiLinkerArgs(targetPlatform(driver), true)
-      : []),
+    ...(opts.napi === true ? executableNapiLinkerArgs(targetPlatform(driver), true) : []),
     ...executableOptimizationLinkerArgs(targetPlatform(driver), optimization, isMuslTarget(driver)),
     ...executableStripLinkerArgs(targetPlatform(driver), opts.strip ?? false),
     ...windowsSubsystemArgs,

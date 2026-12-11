@@ -11,11 +11,26 @@
  */
 const addon = process.env["NAPI_ADDON"]!;
 const mode = process.env["NAPI_MODE"] ?? "load";
-const module = { exports: {} };
+// The module's exports inherit an array: a plain object whose prototype is
+// not an object-entry table. Property reflection must walk each level by its
+// own kind, so the inherited indices count and nothing reinterprets the
+// array's element storage as entries.
+const module: any = { exports: Object.create([1, 2]) };
+module.exports.own = 3;
 
 if (mode === "load") {
+  // The addon writes exports.acc during its init; the setter counts the
+  // call, and a host that frees the setter before calling it crashes here.
+  let accessorSets = 0;
+  Object.defineProperty(module.exports, "acc", {
+    configurable: true,
+    set(_value: unknown) {
+      accessorSets += 1;
+    },
+  });
   process.dlopen(module, addon);
   console.log("driver loaded");
+  console.log("driver accessor", accessorSets);
   console.log("driver node", process.version);
 } else if (mode === "twice") {
   process.dlopen(module, addon);

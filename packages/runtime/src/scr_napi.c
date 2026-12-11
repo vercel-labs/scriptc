@@ -191,6 +191,14 @@ static SCR_TL size_t scr_napi_scope_pool_len;
 static SCR_TL bool scr_napi_teardown_registered;
 static void scr_napi_teardown(void);
 static void *scr_napi_symbol(void *handle, const char *name);
+/* Declared later in this unit; the property surface above uses both. */
+static bool scr_napi_object_like(const ScrDyn *value);
+static void scr_napi_throw_to_object(void);
+/* Defined by scr_json.c's JavaScript object model build, which every addon
+ * program links: the `napi` feature selects jsObjectModel, and the pack's
+ * js-om variant of scr_json.c carries these. */
+bool scr_dyn_arr_index_key(const char *data, size_t len, size_t *out);
+bool scr_dyn_arr_sparse_put(ScrDyn *arr, size_t idx, ScrDyn *value);
 /* The module a constructor-registered addon leaves for the loader. dlopen
  * runs that constructor on the calling thread, so the pending list is
  * thread-local and needs no lock (Node's thread_local_modpending has the
@@ -1302,6 +1310,660 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_strict_equals(napi_env env, napi
   if (lhs == NULL || rhs == NULL || result == NULL)
     return scr_napi_set_last_error(env, napi_invalid_arg);
   *result = scr_dyn_strict_eq((ScrDyn *)lhs, (ScrDyn *)rhs);
+  return scr_napi_clear_last_error(env);
+}
+
+/* ── Objects, arrays and properties (PR 3) ────────────────────────────── */
+
+/** Whether `value` is a property key: a string or a symbol. */
+static bool scr_napi_is_key(const ScrDyn *value) {
+  return value->kind == SCR_DYN_STR || value->kind == SCR_DYN_SYMBOL;
+}
+
+/** ToPropertyKey for the generic property APIs: a string or symbol passes
+ * through (+1), and every other value converts as JavaScript does (a
+ * number's index becomes its string). NULL when the conversion left an
+ * exception pending. */
+static ScrDyn *scr_napi_property_key(ScrDyn *key) {
+  if (scr_napi_is_key(key)) return scr_dyn_retain(key);
+  return scr_dyn_property_key_value(key);
+}
+
+/** `target[key]` as an own/inherited read, +1 (undefined when absent). */
+static ScrDyn *scr_napi_get_keyed(ScrDyn *target, ScrDyn *key) {
+  if (key->kind == SCR_DYN_SYMBOL)
+    return scr_dyn_symbol_key_get(target, key, true);
+  ScrStr *name = key->v.str;
+  if (target->kind == SCR_DYN_ARR) {
+    size_t index = 0;
+    if (scr_dyn_arr_index_key(name->data, name->len, &index)) return scr_dyn_arr_at(target, (double)index);
+    /* Node reads an array's `length` as the live length, not a stored
+     * member the object model has no table for. */
+    if (name->len == 6 && memcmp(name->data, "length", 6) == 0)
+      return scr_dyn_new_num((double)scr_dyn_arr_length(target));
+    return scr_dyn_arr_named_get(target, name);
+  }
+  return scr_dyn_obj_read(target, name->data, name->len);
+}
+
+/** `target[key] = value` (the value is borrowed and retained by the
+ * store). */
+static void scr_napi_set_keyed(ScrDyn *target, ScrDyn *key, ScrDyn *value) {
+  if (key->kind == SCR_DYN_SYMBOL) {
+    scr_dyn_symbol_key_set(target, key, value);
+    return;
+  }
+  scr_dyn_key_set(target, key->v.str, value);
+}
+
+/** The sloppy-mode write Node's property setters perform: a read-only own
+ * property or a non-extensible target refuses with false and no exception
+ * (V8's Set answer), while a user setter's own error stays pending.
+ *
+ * scr_dyn_obj_get borrows, so nothing it answers may be released here. The
+ * descriptor is +1: it and a strong reference to an accessor's setter are
+ * held across the write, which can replace the accessor (and so drop the
+ * setter's last stored reference) before the call below runs. */
+static bool scr_napi_try_set(ScrDyn *target, ScrDyn *key, ScrDyn *value) {
+  ScrDyn *descriptor = NULL;
+  ScrDyn *setter = NULL;
+  if (scr_napi_object_like(target)) {
+    descriptor = scr_dyn_get_own_property_descriptor(target, key);
+    /* An absent property answers undefined, not NULL: adding a name to a
+     * non-extensible (frozen or sealed) object refuses the same way a
+     * read-only own property does. */
+    if (descriptor != NULL && descriptor->kind != SCR_DYN_UNDEF) {
+      ScrDyn *writable = scr_dyn_obj_get(descriptor, "writable", 8); /* borrowed */
+      ScrDyn *candidate = scr_dyn_obj_get(descriptor, "set", 3);     /* borrowed */
+      bool accessor = candidate != NULL && candidate->kind == SCR_DYN_FUNC;
+      bool ok = writable == NULL || accessor || scr_dyn_truthy(writable);
+      if (!ok) {
+        scr_dyn_release(descriptor);
+        return false;
+      }
+      if (accessor) setter = scr_dyn_retain(candidate);
+    } else if (!scr_dyn_is_extensible(target)) {
+      scr_dyn_release(descriptor);
+      return false;
+    }
+  }
+  scr_napi_set_keyed(target, key, value);
+  scr_dyn_release(setter);
+  scr_dyn_release(descriptor);
+  return !scr_exc_pending();
+}
+
+/** The object that stores `target`'s symbol properties, +1; arrays and byte
+ * views keep them on their named-property table and functions on their
+ * property table. NULL when there is no such table. */
+static ScrDyn *scr_napi_symbol_holder(ScrDyn *target) {
+  switch (target->kind) {
+  case SCR_DYN_ARR:
+    return target->v.arr.properties ? scr_dyn_retain(target->v.arr.properties) : NULL;
+  case SCR_DYN_BYTES:
+    return target->v.bytes->properties ? scr_dyn_retain(target->v.bytes->properties) : NULL;
+  case SCR_DYN_FUNC:
+  case SCR_DYN_OBJ:
+    return scr_dyn_retain(target);
+  default:
+    return NULL;
+  }
+}
+
+/** Whether `target` has the symbol at this level or (unless `own`) through
+ * its prototype chain. Entries are read directly: JavaScript's `in` never
+ * runs an accessor, and a present property whose value is undefined is
+ * still present. */
+static bool scr_napi_has_symbol(ScrDyn *target, ScrDyn *key, bool own) {
+  ScrDyn *level = scr_dyn_retain(target);
+  bool present = false;
+  while (level != NULL) {
+    ScrDyn *holder = scr_napi_symbol_holder(level);
+    bool found = holder != NULL && scr_dyn_own_symbol_entry(holder, key) != NULL;
+    scr_dyn_release(holder);
+    if (found) {
+      present = true;
+      break;
+    }
+    if (own) break;
+    ScrDyn *next = scr_dyn_get_prototype(level);
+    scr_dyn_release(level);
+    if (next != NULL && next->kind == SCR_DYN_NULL) {
+      scr_dyn_release(next);
+      next = NULL;
+    }
+    level = next;
+  }
+  scr_dyn_release(level);
+  return present;
+}
+
+/** `key in target` (own only when `own`). */
+static bool scr_napi_has_keyed(ScrDyn *target, ScrDyn *key, bool own) {
+  if (key->kind == SCR_DYN_SYMBOL) return scr_napi_has_symbol(target, key, own);
+  return own ? scr_dyn_has_own(target, key->v.str) : scr_dyn_in(target, key->v.str);
+}
+
+/** `delete target[key]` in sloppy mode; false when it refused. */
+static bool scr_napi_delete_keyed(ScrDyn *target, ScrDyn *key) {
+  if (key->kind == SCR_DYN_SYMBOL) {
+    /* The symbol store itself deletes unconditionally, so the sloppy
+     * refusal (a non-configurable property, or a frozen object whose
+     * properties all became non-configurable) is read off the descriptor
+     * first. The holder is where the symbol really lives: an array keeps
+     * its symbol table on v.arr.properties, so deleting through the array
+     * itself would leave the entry in place and report a refusal. */
+    ScrDyn *holder = scr_napi_symbol_holder(target); /* +1 or NULL */
+    if (holder == NULL) return true;
+    ScrDyn *descriptor = scr_dyn_get_own_property_descriptor(holder, key); /* +1 */
+    bool had = descriptor != NULL && descriptor->kind == SCR_DYN_OBJ;
+    bool configurable = false;
+    if (had) {
+      ScrDyn *flag = scr_dyn_obj_get(descriptor, "configurable", 12); /* borrowed */
+      configurable = flag != NULL && scr_dyn_truthy(flag);
+    }
+    scr_dyn_release(descriptor);
+    if (had && configurable) scr_dyn_obj_delete_symbol_field(holder, key);
+    bool gone = had && configurable && scr_dyn_own_symbol_entry(holder, key) == NULL;
+    scr_dyn_release(holder);
+    return had ? gone : true;
+  }
+  bool had = scr_dyn_has_own(target, key->v.str);
+  if (had) scr_dyn_key_delete(target, key->v.str, false);
+  return !scr_dyn_has_own(target, key->v.str);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_object(napi_env env, napi_value *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  *result = scr_napi_take(env, scr_dyn_new_obj());
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_array(napi_env env, napi_value *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  *result = scr_napi_take(env, scr_dyn_new_arr());
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_array_with_length(napi_env env,
+                                                                          size_t length,
+                                                                          napi_value *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrDyn *array = scr_dyn_new_arr();
+  for (size_t i = 0; i < length; i++) scr_dyn_arr_push_hole(array);
+  *result = scr_napi_take(env, array);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_is_array(napi_env env, napi_value value,
+                                                          bool *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (value == NULL || result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  *result = ((ScrDyn *)value)->kind == SCR_DYN_ARR;
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_array_length(napi_env env, napi_value value,
+                                                                  uint32_t *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (value == NULL || result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrDyn *array = (ScrDyn *)value;
+  if (array->kind != SCR_DYN_ARR) return scr_napi_set_last_error(env, napi_array_expected);
+  *result = (uint32_t)scr_dyn_arr_length(array);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_prototype(napi_env env, napi_value value,
+                                                               napi_value *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (value == NULL || result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrDyn *v = (ScrDyn *)value;
+  if (v->kind == SCR_DYN_UNDEF || v->kind == SCR_DYN_NULL)
+    return scr_napi_set_last_error(env, napi_object_expected);
+  /* A primitive boxes to its wrapper's prototype (String.prototype and
+   * friends), as V8's ToObject does. */
+  double kind = -1;
+  switch (v->kind) {
+  case SCR_DYN_STR: kind = 0; break;
+  case SCR_DYN_NUM: kind = 1; break;
+  case SCR_DYN_BOOL: kind = 2; break;
+  case SCR_DYN_BIGINT: kind = 3; break;
+  case SCR_DYN_SYMBOL: kind = 4; break;
+  default: break;
+  }
+  if (kind >= 0) {
+    ScrDyn *prototype = scr_js_wrapper_primitive_proto_hook ? scr_js_wrapper_primitive_proto_hook(kind)
+                                                            : NULL;
+    if (prototype == NULL) prototype = scr_dyn_object_prototype();
+    *result = scr_napi_take(env, prototype);
+    return scr_napi_clear_last_error(env);
+  }
+  if (!scr_napi_object_like(v)) return scr_napi_set_last_error(env, napi_object_expected);
+  ScrDyn *prototype = scr_dyn_get_prototype(v);
+  if (prototype == NULL) return scr_napi_set_last_error(env, napi_generic_failure);
+  *result = scr_napi_take(env, prototype);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_property_names(napi_env env, napi_value object,
+                                                                   napi_value *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (object == NULL || result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrDyn *target = (ScrDyn *)object;
+  if (!scr_napi_object_like(target)) return scr_napi_set_last_error(env, napi_object_expected);
+  /* Node's GetPropertyNames answers for-in's keys: own and inherited
+   * enumerable string keys in for-in order, always as strings. */
+  ScrDyn *names = scr_dyn_for_in_keys(target);
+  if (names == NULL) {
+    if (scr_exc_pending()) return scr_napi_set_last_error(env, napi_pending_exception);
+    return scr_napi_set_last_error(env, napi_generic_failure);
+  }
+  *result = scr_napi_take(env, names);
+  return scr_napi_clear_last_error(env);
+}
+
+/** Whether `object` already holds a string key equal to `name`. */
+static bool scr_napi_names_contain(ScrDyn *names, const ScrStr *name) {
+  for (size_t i = 0; i < scr_dyn_arr_length(names); i++) {
+    ScrDyn *item = scr_dyn_arr_at(names, (double)i);
+    bool same = item != NULL && item->kind == SCR_DYN_STR && item->v.str->len == name->len &&
+                memcmp(item->v.str->data, name->data, name->len) == 0;
+    scr_dyn_release(item);
+    if (same) return true;
+  }
+  return false;
+}
+
+/** Whether the own property `key` of `level` passes the napi_key_filter
+ * bits (writable/enumerable/configurable). */
+static bool scr_napi_key_passes_filter(ScrDyn *level, ScrDyn *key, int filter) {
+  if (filter == 0) return true;
+  ScrDyn *descriptor = scr_dyn_get_own_property_descriptor(level, key);
+  if (descriptor == NULL) return !scr_exc_pending();
+  bool passes = true;
+  if (filter & 1) {
+    ScrDyn *writable = scr_dyn_obj_get(descriptor, "writable", 8);
+    passes = passes && writable != NULL && scr_dyn_truthy(writable);
+    scr_dyn_release(writable);
+  }
+  if (passes && (filter & 2)) {
+    ScrDyn *enumerable = scr_dyn_obj_get(descriptor, "enumerable", 10);
+    passes = passes && enumerable != NULL && scr_dyn_truthy(enumerable);
+    scr_dyn_release(enumerable);
+  }
+  if (passes && (filter & 4)) {
+    ScrDyn *configurable = scr_dyn_obj_get(descriptor, "configurable", 12);
+    passes = passes && configurable != NULL && scr_dyn_truthy(configurable);
+    scr_dyn_release(configurable);
+  }
+  scr_dyn_release(descriptor);
+  return passes && !scr_exc_pending();
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_all_property_names(
+    napi_env env, napi_value object, int key_mode, int key_filter, int key_conversion,
+    napi_value *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (object == NULL || result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrDyn *target = (ScrDyn *)object;
+  if (!scr_napi_object_like(target)) return scr_napi_set_last_error(env, napi_object_expected);
+  ScrDyn *names = scr_dyn_new_arr();
+  ScrDyn *level = scr_dyn_retain(target);
+  while (level != NULL) {
+    /* A builtin prototype owns no enumerable name this runtime may reflect
+     * (Object.prototype's own-key read is fenced), so the walk ends there,
+     * as for-in's does. */
+    if (scr_dyn_is_object_prototype(level) || scr_dyn_is_array_prototype(level) ||
+        scr_dyn_is_error_prototype(level))
+      break;
+    /* String keys (and, unless skipped, symbols) of this level. */
+    if (!(key_filter & 8)) {
+      ScrDyn *strings = scr_dyn_get_own_property_names(level);
+      if (strings == NULL && scr_exc_pending()) {
+        scr_dyn_release(level);
+        scr_dyn_release(names);
+        return scr_napi_set_last_error(env, napi_pending_exception);
+      }
+      for (size_t i = 0; strings != NULL && i < scr_dyn_arr_length(strings); i++) {
+        ScrDyn *key = scr_dyn_arr_at(strings, (double)i);
+        if (key != NULL && key->kind == SCR_DYN_STR && !scr_napi_names_contain(names, key->v.str) &&
+            scr_napi_key_passes_filter(level, key, key_filter)) {
+          if (key_conversion == 0) {
+            size_t index = 0;
+            if (scr_dyn_arr_index_key(key->v.str->data, key->v.str->len, &index))
+              scr_dyn_arr_push(names, scr_dyn_new_num((double)index));
+            else
+              scr_dyn_arr_push(names, scr_dyn_retain(key));
+          } else {
+            scr_dyn_arr_push(names, scr_dyn_retain(key));
+          }
+        }
+        scr_dyn_release(key);
+      }
+      scr_dyn_release(strings);
+    }
+    if (!(key_filter & 16)) {
+      ScrDyn *symbols = scr_dyn_get_own_property_symbols(level);
+      for (size_t i = 0; symbols != NULL && i < scr_dyn_arr_length(symbols); i++) {
+        ScrDyn *key = scr_dyn_arr_at(symbols, (double)i);
+        if (key != NULL && scr_napi_key_passes_filter(level, key, key_filter))
+          scr_dyn_arr_push(names, scr_dyn_retain(key));
+        scr_dyn_release(key);
+      }
+      scr_dyn_release(symbols);
+    }
+    if (key_mode != 0) break; /* own only: `level` is released below */
+    ScrDyn *next = scr_dyn_get_prototype(level);
+    scr_dyn_release(level);
+    if (next != NULL && next->kind == SCR_DYN_NULL) {
+      scr_dyn_release(next);
+      next = NULL;
+    }
+    level = next;
+    if (scr_exc_pending()) {
+      scr_dyn_release(level);
+      scr_dyn_release(names);
+      return scr_napi_set_last_error(env, napi_pending_exception);
+    }
+  }
+  /* An own-only walk leaves the first level retained when it breaks. */
+  scr_dyn_release(level);
+  *result = scr_napi_take(env, names);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_set_property(napi_env env, napi_value object,
+                                                              napi_value key, napi_value value) {
+  if (env == NULL) return napi_invalid_arg;
+  if (object == NULL || key == NULL || value == NULL)
+    return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrDyn *target = (ScrDyn *)object;
+  if (!scr_napi_object_like(target)) return scr_napi_set_last_error(env, napi_object_expected);
+  ScrDyn *resolved = scr_napi_property_key((ScrDyn *)key);
+  if (resolved == NULL) return scr_napi_set_last_error(env, napi_pending_exception);
+  bool stored = scr_napi_try_set(target, resolved, (ScrDyn *)value);
+  scr_dyn_release(resolved);
+  /* A refused write (a frozen target, a read-only property) is a no-op
+   * that reports success, Node's answer; only a setter's own exception
+   * fails the call. */
+  if (!stored && scr_exc_pending()) return scr_napi_set_last_error(env, napi_pending_exception);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_has_property(napi_env env, napi_value object,
+                                                              napi_value key, bool *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (object == NULL || key == NULL || result == NULL)
+    return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrDyn *target = (ScrDyn *)object;
+  if (!scr_napi_object_like(target)) return scr_napi_set_last_error(env, napi_object_expected);
+  ScrDyn *resolved = scr_napi_property_key((ScrDyn *)key);
+  if (resolved == NULL) return scr_napi_set_last_error(env, napi_pending_exception);
+  *result = scr_napi_has_keyed(target, resolved, false);
+  scr_dyn_release(resolved);
+  if (scr_exc_pending()) return scr_napi_set_last_error(env, napi_pending_exception);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_property(napi_env env, napi_value object,
+                                                              napi_value key, napi_value *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (object == NULL || key == NULL || result == NULL)
+    return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrDyn *target = (ScrDyn *)object;
+  if (!scr_napi_object_like(target)) return scr_napi_set_last_error(env, napi_object_expected);
+  ScrDyn *resolved = scr_napi_property_key((ScrDyn *)key);
+  if (resolved == NULL) return scr_napi_set_last_error(env, napi_pending_exception);
+  ScrDyn *value = scr_napi_get_keyed(target, resolved);
+  scr_dyn_release(resolved);
+  if (value == NULL) return scr_napi_set_last_error(env, napi_pending_exception);
+  *result = scr_napi_take(env, value);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_delete_property(napi_env env, napi_value object,
+                                                                 napi_value key, bool *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (object == NULL || key == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrDyn *target = (ScrDyn *)object;
+  if (!scr_napi_object_like(target)) return scr_napi_set_last_error(env, napi_object_expected);
+  ScrDyn *resolved = scr_napi_property_key((ScrDyn *)key);
+  if (resolved == NULL) return scr_napi_set_last_error(env, napi_pending_exception);
+  bool deleted = scr_napi_delete_keyed(target, resolved);
+  scr_dyn_release(resolved);
+  if (result != NULL) *result = deleted;
+  /* A refused delete is false with no exception, which is success. */
+  if (scr_exc_pending()) return scr_napi_set_last_error(env, napi_pending_exception);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_has_own_property(napi_env env, napi_value object,
+                                                                  napi_value key, bool *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (object == NULL || key == NULL || result == NULL)
+    return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrDyn *target = (ScrDyn *)object;
+  if (!scr_napi_object_like(target)) return scr_napi_set_last_error(env, napi_object_expected);
+  ScrDyn *resolved = scr_napi_property_key((ScrDyn *)key);
+  if (resolved == NULL) return scr_napi_set_last_error(env, napi_pending_exception);
+  *result = scr_napi_has_keyed(target, resolved, true);
+  scr_dyn_release(resolved);
+  return scr_napi_clear_last_error(env);
+}
+
+/** A named/UTF-8 key as a fresh string value (+1), or NULL. */
+static ScrDyn *scr_napi_key_from_utf8(const char *name) {
+  if (name == NULL) return NULL;
+  ScrStr *text = scr_napi_str_from_utf8(name, strlen(name));
+  if (text == NULL) return NULL;
+  ScrDyn *key = scr_dyn_new_str(text);
+  scr_str_release(text);
+  return key;
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_set_named_property(napi_env env, napi_value object,
+                                                                    const char *utf8name,
+                                                                    napi_value value) {
+  if (env == NULL) return napi_invalid_arg;
+  if (object == NULL || utf8name == NULL || value == NULL)
+    return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrDyn *target = (ScrDyn *)object;
+  if (!scr_napi_object_like(target)) return scr_napi_set_last_error(env, napi_object_expected);
+  ScrDyn *key = scr_napi_key_from_utf8(utf8name);
+  if (key == NULL) return scr_napi_set_last_error(env, napi_generic_failure);
+  bool stored = scr_napi_try_set(target, key, (ScrDyn *)value);
+  scr_dyn_release(key);
+  /* A refused write is a successful no-op; a setter's exception is not. */
+  if (!stored && scr_exc_pending()) return scr_napi_set_last_error(env, napi_pending_exception);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_has_named_property(napi_env env, napi_value object,
+                                                                    const char *utf8name,
+                                                                    bool *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (object == NULL || utf8name == NULL || result == NULL)
+    return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrDyn *target = (ScrDyn *)object;
+  if (!scr_napi_object_like(target)) return scr_napi_set_last_error(env, napi_object_expected);
+  ScrDyn *key = scr_napi_key_from_utf8(utf8name);
+  if (key == NULL) return scr_napi_set_last_error(env, napi_generic_failure);
+  *result = scr_napi_has_keyed(target, key, false);
+  scr_dyn_release(key);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_named_property(napi_env env, napi_value object,
+                                                                    const char *utf8name,
+                                                                    napi_value *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (object == NULL || utf8name == NULL || result == NULL)
+    return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrDyn *target = (ScrDyn *)object;
+  if (!scr_napi_object_like(target)) return scr_napi_set_last_error(env, napi_object_expected);
+  ScrDyn *key = scr_napi_key_from_utf8(utf8name);
+  if (key == NULL) return scr_napi_set_last_error(env, napi_generic_failure);
+  ScrDyn *value = scr_napi_get_keyed(target, key);
+  scr_dyn_release(key);
+  if (value == NULL) return scr_napi_set_last_error(env, napi_pending_exception);
+  *result = scr_napi_take(env, value);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_set_element(napi_env env, napi_value object,
+                                                             uint32_t index, napi_value value) {
+  if (env == NULL) return napi_invalid_arg;
+  if (object == NULL || value == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrDyn *target = (ScrDyn *)object;
+  if (!scr_napi_object_like(target)) return scr_napi_set_last_error(env, napi_object_expected);
+  char key_text[16];
+  int length = snprintf(key_text, sizeof key_text, "%u", (unsigned)index);
+  ScrStr *key_name = scr_str_new(key_text, (size_t)length);
+  ScrDyn *key = scr_dyn_new_str(key_name);
+  scr_str_release(key_name);
+  bool stored = scr_napi_try_set(target, key, (ScrDyn *)value);
+  scr_dyn_release(key);
+  if (!stored && scr_exc_pending()) return scr_napi_set_last_error(env, napi_pending_exception);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_has_element(napi_env env, napi_value object,
+                                                             uint32_t index, bool *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (object == NULL || result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrDyn *target = (ScrDyn *)object;
+  if (!scr_napi_object_like(target)) return scr_napi_set_last_error(env, napi_object_expected);
+  if (target->kind == SCR_DYN_ARR) {
+    *result = scr_dyn_arr_has_index(target, index);
+  } else {
+    char key_text[16];
+    int length = snprintf(key_text, sizeof key_text, "%u", (unsigned)index);
+    ScrStr *key = scr_str_new(key_text, (size_t)length);
+    *result = scr_dyn_in(target, key);
+    scr_str_release(key);
+  }
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_element(napi_env env, napi_value object,
+                                                             uint32_t index, napi_value *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (object == NULL || result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrDyn *target = (ScrDyn *)object;
+  if (!scr_napi_object_like(target)) return scr_napi_set_last_error(env, napi_object_expected);
+  ScrDyn *value;
+  if (target->kind == SCR_DYN_ARR) {
+    value = scr_dyn_arr_at(target, (double)index);
+  } else {
+    char key_text[16];
+    int length = snprintf(key_text, sizeof key_text, "%u", (unsigned)index);
+    value = scr_dyn_obj_read(target, key_text, (size_t)length);
+  }
+  if (value == NULL) return scr_napi_set_last_error(env, napi_pending_exception);
+  *result = scr_napi_take(env, value);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_delete_element(napi_env env, napi_value object,
+                                                                uint32_t index, bool *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (object == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrDyn *target = (ScrDyn *)object;
+  if (!scr_napi_object_like(target)) return scr_napi_set_last_error(env, napi_object_expected);
+  char key_text[16];
+  int length = snprintf(key_text, sizeof key_text, "%u", (unsigned)index);
+  ScrStr *key = scr_str_new(key_text, (size_t)length);
+  bool deleted = true;
+  if (scr_dyn_has_own(target, key)) {
+    scr_dyn_key_delete(target, key, false);
+    deleted = !scr_dyn_has_own(target, key);
+  }
+  scr_str_release(key);
+  if (result != NULL) *result = deleted;
+  return scr_napi_clear_last_error(env);
+}
+
+/** The descriptor object for one napi_property_descriptor (+1). Returns
+ * NULL when the descriptor's method/getter/setter cannot be created yet (no
+ * function creation before the callbacks PR); the caller reports
+ * napi_generic_failure. */
+static ScrDyn *scr_napi_descriptor_from(napi_property_descriptor *property) {
+  if (property->method != NULL || property->getter != NULL || property->setter != NULL) return NULL;
+  ScrDyn *descriptor = scr_dyn_new_obj();
+  scr_dyn_obj_set(descriptor, "value", 5,
+                  property->value != NULL ? scr_dyn_retain((ScrDyn *)property->value)
+                                          : scr_dyn_retain(scr_dyn_undefined()));
+  scr_dyn_obj_set(descriptor, "writable", 8,
+                  scr_dyn_new_bool((property->attributes & 1) != 0));
+  scr_dyn_obj_set(descriptor, "enumerable", 10,
+                  scr_dyn_new_bool((property->attributes & 2) != 0));
+  scr_dyn_obj_set(descriptor, "configurable", 12,
+                  scr_dyn_new_bool((property->attributes & 4) != 0));
+  return descriptor;
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_define_properties(
+    napi_env env, napi_value object, size_t property_count,
+    const napi_property_descriptor *properties) {
+  if (env == NULL) return napi_invalid_arg;
+  if (object == NULL || (property_count != 0 && properties == NULL))
+    return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrDyn *target = (ScrDyn *)object;
+  if (!scr_napi_object_like(target)) return scr_napi_set_last_error(env, napi_object_expected);
+  for (size_t i = 0; i < property_count; i++) {
+    const napi_property_descriptor *property = &properties[i];
+    ScrDyn *key = NULL;
+    if (property->utf8name != NULL) {
+      key = scr_napi_key_from_utf8(property->utf8name);
+    } else if (property->name != NULL && scr_napi_is_key((ScrDyn *)property->name)) {
+      key = scr_dyn_retain((ScrDyn *)property->name);
+    }
+    if (key == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+    ScrDyn *descriptor = scr_napi_descriptor_from((napi_property_descriptor *)property);
+    if (descriptor == NULL) {
+      scr_dyn_release(key);
+      return scr_napi_set_last_error(env, napi_generic_failure);
+    }
+    ScrDyn *defined = scr_dyn_define_property(target, key, descriptor);
+    scr_dyn_release(key);
+    scr_dyn_release(descriptor);
+    if (defined == NULL) {
+      if (scr_exc_pending()) return scr_napi_set_last_error(env, napi_pending_exception);
+      return scr_napi_set_last_error(env, napi_generic_failure);
+    }
+    scr_dyn_release(defined);
+  }
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_object_freeze(napi_env env, napi_value object) {
+  if (env == NULL) return napi_invalid_arg;
+  if (object == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrDyn *target = (ScrDyn *)object;
+  if (!scr_napi_object_like(target)) return scr_napi_set_last_error(env, napi_object_expected);
+  ScrDyn *frozen = scr_dyn_freeze(target);
+  if (frozen == NULL) {
+    if (scr_exc_pending()) return scr_napi_set_last_error(env, napi_pending_exception);
+    return scr_napi_set_last_error(env, napi_generic_failure);
+  }
+  scr_dyn_release(frozen);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_object_seal(napi_env env, napi_value object) {
+  if (env == NULL) return napi_invalid_arg;
+  if (object == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrDyn *target = (ScrDyn *)object;
+  if (!scr_napi_object_like(target)) return scr_napi_set_last_error(env, napi_object_expected);
+  ScrDyn *sealed = scr_dyn_seal(target);
+  if (sealed == NULL) {
+    if (scr_exc_pending()) return scr_napi_set_last_error(env, napi_pending_exception);
+    return scr_napi_set_last_error(env, napi_generic_failure);
+  }
+  scr_dyn_release(sealed);
   return scr_napi_clear_last_error(env);
 }
 

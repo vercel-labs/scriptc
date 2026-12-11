@@ -31,6 +31,7 @@ import { arrayValueRead, arrayValueType } from "./array-values.js";
 import { buildArrayConversion } from "./coercions/builders.js";
 import { lowerArraySpreadItems, lowerArrayValueItems } from "./containers/array-construction.js";
 import { restTupleElementTypes, typeKey } from "../type-mapper.js";
+import { lowerScalarUnionNumber } from "./coercions/union-number.js";
 
 function fixedTupleSpreadInfo(
   lowerer: Lowerer,
@@ -445,6 +446,21 @@ export function completeArgs(
         const absent = omittedArgFor(lowerer, shape.type, loc);
         const effect = lowerStaticallyUndefinedArgument(lowerer, operand);
         if (absent && effect) return defaultAfterUndefined(effect, absent);
+      }
+      if (shape.type.kind === "f64") {
+        // A number parameter is a ToNumber sink in Node: a value the checker
+        // types number but whose runtime value may still be undefined — a
+        // non-null asserted dictionary read widened into an undefined-bearing
+        // union — computes NaN, as `undefined + n` does, instead of trapping
+        // at the parameter slot. 0.5.1 and pre-#4946 builds behaved this way.
+        // The argument lowers EXACTLY ONCE: the ToNumber treatment is decided
+        // from the lowered value's type, never by re-lowering through
+        // lowerExprExpecting (a second pass would duplicate side effects and
+        // hidden locals, doubling the work of nested numeric calls level by
+        // level).
+        const value = lowerer.lowerExprBeforeSlotCoercion(arg, shape.type);
+        const converted = lowerScalarUnionNumber(lowerer, value, arg, loc);
+        return converted ?? lowerer.coerceExistingInto(arg, value, shape.type);
       }
       return lowerer.lowerExprExpecting(arg, shape.type);
     }

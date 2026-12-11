@@ -38,6 +38,7 @@ import {
   type NativeTargetSpec,
 } from "./targets.js";
 import { compilerReleaseVersion } from "../library/sidecar.js";
+import type { NativeOptimization } from "./optimization.js";
 import {
   nativeProfileHelperArgs,
   nativeProfileKey,
@@ -139,6 +140,15 @@ export interface NativeCodegenOptions {
    * the build's posture by generatedDispatchOptFor and sent only when the
    * helper advertises `dispatch-opt`. */
   dispatchOpt?: NativeDispatchOpt | undefined;
+}
+
+/** The LLVM optimization level a program object compiles at: development
+ * builds are unoptimized, release is -O2, and speed is -O3. */
+export function nativeProgramOptimizationLevel(
+  optimization: NativeOptimization | undefined,
+): "0" | "2" | "3" {
+  if (optimization === "dev") return "0";
+  return optimization === "speed" ? "3" : "2";
 }
 
 /** Writes LLVM text in large batches; see `writeTextParts`. */
@@ -390,9 +400,9 @@ function cacheKey(
 
 /** The dispatch-helper level the caller chose, when this helper understands
  * `--dispatch-opt`. The level is the build posture's decision
- * (generatedDispatchOptFor), not the LLVM opt-level: a speed and a release
- * build both pass `--opt-level 2` but differ in how much of the pipeline the
- * large helpers get. */
+ * (generatedDispatchOptFor), not the LLVM opt-level: a speed build compiles
+ * at -O3 and a release build at -O2, and they differ again in how much of the
+ * pipeline the large helpers get. */
 function dispatchOptFor(
   options: NativeCodegenOptions,
   helper: HelperIdentity,

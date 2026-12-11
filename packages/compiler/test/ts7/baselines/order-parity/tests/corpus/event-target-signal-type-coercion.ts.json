@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/event-target-signal-type-coercion.ts"
+ ],
+ "diags": []
+}

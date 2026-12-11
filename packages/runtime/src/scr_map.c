@@ -365,7 +365,10 @@ static inline uint64_t scr_map_filter_bits(uint64_t hash) {
 }
 
 /* ── lookup ────────────────────────────────────────────────────────────
- * Returns the matching bucket, or the empty bucket where a new key belongs.
+ * Returns the matching bucket, or the bucket where a new key belongs: the
+ * empty bucket that ends the probe chain, or a deleted entry's bucket on it,
+ * whose slot the new entry reuses. (Callers tell the two apart by the
+ * entry's liveness, never by the bucket alone.)
  * A zero entry hash marks a tombstone; cached hashes reject unrelated keys
  * before equality and survive table growth without hashing the keys again.
  * Remap zero to one so every live entry has a nonzero hash. */
@@ -467,25 +470,51 @@ static void scr_map_bucket_set(ScrMap *m, size_t slot, size_t entry, uint64_t ha
   }
 }
 
+#ifdef SCR_MAP_WORK_AUDIT
+/* Counters and a bucket reader for test_map.c, whose map.test.ts build passes
+ * -DSCR_MAP_WORK_AUDIT: a full rebuild of the direct index rescans the whole
+ * entries array, which is the work the amortization test bounds, and the test
+ * checks which bucket a reinserted key reuses without decoding the table. */
+unsigned long scr_map_audit_dense_rebuilds;
+unsigned long scr_map_audit_dense_rescans;
+
+size_t scr_map_audit_bucket(const ScrMap *m, size_t slot) { return scr_map_bucket(m, slot); }
+#endif
+
 static inline __attribute__((always_inline)) size_t scr_map_probe_with(
     const ScrMap *m, uint64_t hash, uint64_t key, ScrMapLookup lookup) {
   if (m->nbuckets == 0) return SCR_MAP_EMPTY;
   size_t mask = m->nbuckets - 1;
+  /* A deleted entry keeps its bucket so probe chains stay intact. An absent
+   * key belongs in the first dead bucket its tag reaches on the chain, so
+   * deleting and re-adding a key reuses its slot instead of leaving another
+   * dead one behind for every cycle. The compact path tests the tag before
+   * the entry: an unrelated bucket is rejected without loading its ordered
+   * entry. */
+  size_t dead = SCR_MAP_EMPTY;
   if (scr_map_compact_buckets(m->nbuckets)) {
     const uint32_t *buckets = m->buckets;
     uint32_t tag = (uint32_t)(hash >> 32 & UINT32_C(0xff000000));
     for (size_t i = hash & mask;; i = (i + 1) & mask) {
       uint32_t bucket = buckets[i];
-      if (!bucket) return i;
+      if (!bucket) return dead == SCR_MAP_EMPTY ? i : dead;
       if ((bucket & ~SCR_MAP_INDEX_MASK) != tag) continue;
       size_t b = (bucket & SCR_MAP_INDEX_MASK) - 1;
+      if (!scr_map_live_at(m, b)) {
+        if (dead == SCR_MAP_EMPTY) dead = i;
+        continue;
+      }
       if (scr_map_match_at(m, b, hash, key, lookup)) return i;
     }
   }
   const size_t *buckets = m->buckets;
   for (size_t i = hash & mask;; i = (i + 1) & mask) {
     size_t b = buckets[i];
-    if (b == SCR_MAP_EMPTY) return i;
+    if (b == SCR_MAP_EMPTY) return dead == SCR_MAP_EMPTY ? i : dead;
+    if (!scr_map_live_at(m, b)) {
+      if (dead == SCR_MAP_EMPTY) dead = i;
+      continue;
+    }
     if (scr_map_match_at(m, b, hash, key, lookup)) return i;
   }
 }
@@ -557,7 +586,22 @@ static ScrMapLookup scr_map_lookup_kind(const ScrMap *m) {
  * index differs. -0 lands on the slot of 0 (SameValueZero); NaN and
  * fractions are absent by construction. A key that cannot be stored
  * densely converts the map to the bucket table; when that table must grow,
- * compact integer keys switch it back (scr_map_enter_dense). */
+ * compact integer keys switch it back (scr_map_enter_dense).
+ *
+ * A rebase rescans and refills the whole table, so it is charged to a budget
+ * of mutations: a uint32 in the header before the slots counts the inserts
+ * and deletes since the table was last built, and a rebase may run only once
+ * that count has paid for it. An alternating insert/delete of keys outside
+ * the window would otherwise rebase on every insertion and cost O(keys) per
+ * mutation. A sliding window keeps its direct index: it reaches the edge of
+ * its table only after about as many mutations as the budget needs.
+ *
+ * Only the rebase that spends the budget resets it. Realloc keeps the count
+ * (it changes the table's storage, not its history), a fresh table starts at
+ * zero, and clear and compaction keep it too: a cleared table has nothing to
+ * refill, and compaction is charged to the deletes that trigger it (three
+ * quarters of the entries are tombstones), so the count still stands for
+ * mutations since the last rebase. */
 
 #define SCR_MAP_DENSE_MIN 16
 /* Grow the table only while it stays within this factor of the live count
@@ -576,8 +620,19 @@ static ScrMapLookup scr_map_lookup_kind(const ScrMap *m) {
  * rebuild path (fill_dense) does. */
 #define SCR_MAP_DENSE_EXACT_INT ((int64_t)9007199254740992)
 
-/* The base key of the direct index: an int64 stored immediately before the
- * table's first slot. A table of n slots occupies n + 2 uint32_t slots. */
+/* The direct index's header, immediately before the table's first slot: the
+ * uint32 mutation budget (see the block comment above), a uint32 of padding,
+ * then the int64 base key. Generated code loads the base as one i64 at
+ * dense - 8 (emit-module.ts), so the header is 16 bytes: the base then sits
+ * 8 bytes into a block the allocator aligns to 8, and that load stays
+ * aligned. */
+#define SCR_MAP_DENSE_HEADER (4 * sizeof(uint32_t))
+
+/* The base sits in the header's last two words: distance from the block to it
+ * must be a multiple of its alignment. */
+_Static_assert((SCR_MAP_DENSE_HEADER - sizeof(int64_t)) % _Alignof(int64_t) == 0,
+               "the base at dense - 8 stays 8-byte aligned");
+
 static inline int64_t scr_map_dense_base(const ScrMap *m) {
   int64_t base;
   memcpy(&base, (const char *)m->dense - sizeof base, sizeof base);
@@ -586,6 +641,32 @@ static inline int64_t scr_map_dense_base(const ScrMap *m) {
 
 static inline void scr_map_dense_set_base(ScrMap *m, int64_t base) {
   memcpy((char *)m->dense - sizeof base, &base, sizeof base);
+}
+
+static inline uint32_t scr_map_dense_budget(const ScrMap *m) {
+  uint32_t budget;
+  memcpy(&budget, (const char *)m->dense - SCR_MAP_DENSE_HEADER, sizeof budget);
+  return budget;
+}
+
+static inline void scr_map_dense_set_budget(ScrMap *m, uint32_t budget) {
+  memcpy((char *)m->dense - SCR_MAP_DENSE_HEADER, &budget, sizeof budget);
+}
+
+/* One insert or delete of a directly indexed map pays for the table work a
+ * later rebase would do. Saturates: only the comparison matters. */
+static inline void scr_map_dense_charge(ScrMap *m) {
+  uint32_t budget = scr_map_dense_budget(m);
+  if (budget != UINT32_MAX) scr_map_dense_set_budget(m, budget + 1);
+}
+
+/* Whether the budget has paid for a rebase, which rescans every entry and
+ * refills every slot. Half the live count is the threshold: a window that
+ * slides along the key axis reaches the edge of its table after about that
+ * many mutations, while a key that is inserted and deleted again around a
+ * stable set would reach it on every insertion. */
+static inline bool scr_map_dense_may_rebase(const ScrMap *m) {
+  return scr_map_dense_budget(m) >= m->nlive / 2 + 1;
 }
 
 /* Whether a key is in the range the direct index can address. The
@@ -615,7 +696,7 @@ static inline bool scr_map_dense_slot(const ScrMap *m, double k, size_t limit, s
 }
 
 static inline void scr_map_dense_free(ScrMap *m) {
-  if (m->dense) scr_mem_free((char *)m->dense - (2 * sizeof(uint32_t)));
+  if (m->dense) scr_mem_free((char *)m->dense - SCR_MAP_DENSE_HEADER);
   m->dense = NULL;
   m->ndense = 0;
 }
@@ -730,6 +811,10 @@ static void scr_map_rebuild_buckets(ScrMap *m, size_t nbuckets) {
 
 /* Point every live entry's dense slot at it (the table is zeroed first). */
 static void scr_map_fill_dense(ScrMap *m) {
+#ifdef SCR_MAP_WORK_AUDIT
+  scr_map_audit_dense_rebuilds++;
+  scr_map_audit_dense_rescans += m->nentries;
+#endif
   int64_t base = scr_map_dense_base(m);
   memset(m->dense, 0, m->ndense * sizeof *m->dense);
   for (size_t e = 0; e < m->nentries; e++) {
@@ -817,12 +902,18 @@ static bool scr_map_dense_layout(int64_t spread, size_t limit, size_t previous, 
 }
 
 static void scr_map_dense_alloc(ScrMap *m, size_t n) {
-  /* One int64 of base before the slots keeps the ScrMap layout unchanged. */
-  void *block = m->dense ? (char *)m->dense - 2 * sizeof(uint32_t) : NULL;
-  uint32_t *slots = scr_mem_realloc(block, (n + 2) * sizeof *slots);
+  /* The header before the slots keeps the ScrMap layout unchanged: slots stay
+   * 4-byte aligned at block + 16, and the base the header ends with stays
+   * 8-byte aligned at block + 8. */
+  void *block = m->dense ? (char *)m->dense - SCR_MAP_DENSE_HEADER : NULL;
+  bool fresh = block == NULL;
+  uint32_t *slots = scr_mem_realloc(block, SCR_MAP_DENSE_HEADER + n * sizeof *slots);
   if (!slots) scr_map_oom();
-  m->dense = slots + 2;
+  m->dense = slots + SCR_MAP_DENSE_HEADER / sizeof *slots;
   m->ndense = (uint32_t)n;
+  /* The budget describes the table's history rather than its storage, so a
+   * realloc keeps it; a fresh table has paid for no rebase yet. */
+  if (fresh) scr_map_dense_set_budget(m, 0);
 }
 
 /* Called when a number-key map's linear scan or bucket table would grow to
@@ -864,6 +955,13 @@ static __attribute__((noinline)) bool scr_map_rebase_dense(ScrMap *m, double inc
    * direct index and the bucket table is amortized; iteration only reads the
    * entries array, which does not move. */
   if (m->iter_depth > 0 && m->nentries > m->nlive) return false;
+  /* A rebase rescans every entry (tombstones included) and refills every
+   * slot, so it may run only once the mutations since the last rebase have
+   * paid for it. Otherwise a pattern that alternately inserts and deletes
+   * keys outside the window rebases on every insertion, costing O(entries)
+   * per mutation; the map hashes instead, and the bucket table's growth
+   * admits the direct index again after enough appends. */
+  if (!scr_map_dense_may_rebase(m)) return false;
   size_t limit = scr_map_dense_limit(m->nlive + 1);
   if (!scr_map_dense_key_ok(incoming)) return false;
   double lo = incoming, hi = incoming;
@@ -881,6 +979,7 @@ static __attribute__((noinline)) bool scr_map_rebase_dense(ScrMap *m, double inc
   scr_map_dense_alloc(m, slots);
   scr_map_dense_set_base(m, (int64_t)lo - (int64_t)cushion);
   scr_map_fill_dense(m);
+  scr_map_dense_set_budget(m, 0); /* the rebuild spent the whole budget */
   *out = (size_t)((int64_t)incoming - (int64_t)lo + (int64_t)cushion);
   return true;
 }
@@ -1266,6 +1365,7 @@ static bool scr_map_delete_found(ScrMap *m, size_t e) {
   if (m->ndense) {
     size_t i;
     if (scr_map_dense_slot(m, scr_map_slot_to_f64(key), m->ndense, &i)) m->dense[i] = 0;
+    scr_map_dense_charge(m);
   }
   /* Each such compaction follows deletes of three quarters of the entries,
    * so it is amortized constant per delete. It runs before the releases:
@@ -1292,6 +1392,7 @@ static __attribute__((noinline)) bool scr_map_delete_dense_f64(ScrMap *m, double
   scr_map_kill_at(m, e);
   m->nlive--;
   m->dense[i] = 0;
+  scr_map_dense_charge(m);
   if (__builtin_expect(m->iter_depth == 0 && m->nentries >= SCR_MAP_SHRINK_MIN &&
                        m->nlive < m->nentries / 4, 0)) {
     scr_map_compact(m, true);
@@ -1389,6 +1490,9 @@ static inline __attribute__((always_inline)) void scr_map_set_with(
   } else {
     slot = scr_map_probe_with(m, hash, key, lookup);
     e = scr_map_bucket(m, slot);
+    /* The probe answers a deleted entry's bucket for a key that is absent;
+     * the entry belongs to the new key, so it is not an overwrite. */
+    if (e != SCR_MAP_EMPTY && !scr_map_live_at(m, e)) e = SCR_MAP_EMPTY;
   }
   if (e != SCR_MAP_EMPTY) {
     if (scr_map_lookup_c(lookup)) {
@@ -1478,6 +1582,7 @@ static inline bool scr_map_set_dense_slot(ScrMap *m, size_t i, uint64_t key, uin
   scr_map_put_at(m, idx, key, val, hash);
   m->filter |= scr_map_filter_bits(hash);
   m->nlive++;
+  scr_map_dense_charge(m); /* a new key pays toward the next rebase */
   m->dense[i] = (uint32_t)(idx + 1);
   return true;
 }

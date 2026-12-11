@@ -1,6 +1,8 @@
 import type { TypePatchCommandRequest } from "../frontend/type-patches/command.js";
-import type { CoverageMode } from "../compile-types.js";
-import { rmSync, statSync } from "node:fs";
+import type { CompileRequestOptions, CoverageMode } from "../compile-types.js";
+import { prepareIrBuild, type IrBuildOptions } from "../ir/external-build.js";
+import type { DiagnosticCode } from "../diagnostics/codes.js";
+import { rmSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { isExactExternalTypeSpecifier } from "../frontend/program.js";
@@ -248,6 +250,109 @@ async function main(args: string[], host: CliHost): Promise<number> {
     process.stderr.write(result.stderr);
     return result.exitCode;
   }
+  if (command === "build-ir") {
+    if (inputArg === undefined) fail(`scriptc build-ir needs an envelope file\n\n${USAGE}`);
+    if (firstUnacceptedOption("build-ir", values) !== undefined)
+      fail(
+        `scriptc build-ir takes only --out, --emit=exe|obj, --optimization, --strip, --static, --windows-subsystem, --target-cpu, --sanitize, --ffi and --keep-llvm\n\n${USAGE}`,
+      );
+    if (values.out === undefined) fail(`scriptc build-ir needs -o <out>\n\n${USAGE}`);
+    const emit = values.emit ?? "exe";
+    if (emit !== "exe" && emit !== "obj")
+      fail(`scriptc build-ir --emit takes exe or obj, not ${JSON.stringify(emit)}\n\n${USAGE}`);
+    const optimization = values.optimization;
+    if (optimization !== undefined && !isNativeOptimization(optimization))
+      fail(`unknown optimization "${optimization}" (supported: release, dev, speed)\n\n${USAGE}`);
+    const envelopePath = resolve(inputArg);
+    let input: Buffer;
+    try {
+      input = readFileSync(envelopePath);
+    } catch (error) {
+      fail(
+        `scriptc build-ir: cannot read ${envelopePath}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    const windowsSubsystem: "gui" | "console" | undefined =
+      values["windows-subsystem"] === undefined
+        ? undefined
+        : values["windows-subsystem"] === "gui"
+          ? "gui"
+          : "console";
+    let targetCpu: TargetCpu | undefined;
+    if (values["target-cpu"] !== undefined) {
+      if (!isTargetCpuOption(values["target-cpu"]))
+        fail(`unknown --target-cpu "${values["target-cpu"]}"\n\n${USAGE}`);
+      targetCpu =
+        values["target-cpu"] === "native"
+          ? (hostTargetCpu() ??
+            fail(`--target-cpu=native: this host's CPU level is not known\n\n${USAGE}`))
+          : values["target-cpu"];
+    }
+    const buildOptions: IrBuildOptions = {
+      outPath: resolve(values.out),
+      outDir: dirname(resolve(values.out)),
+      outputKind: emit,
+      entryPath: envelopePath,
+      ...(optimization === undefined ? {} : { optimization }),
+      sanitize: values.sanitize,
+      strip: values.strip,
+      staticLink: values.static,
+      ...(windowsSubsystem === undefined ? {} : { windowsSubsystem }),
+      ...(targetCpu === undefined ? {} : { targetCpu }),
+      ...(values.ffi === undefined ? {} : { ffiProfilePath: resolve(values.ffi) }),
+    };
+    const prepared = prepareIrBuild(input, buildOptions);
+    if (!prepared.ok) {
+      const color = process.stderr.isTTY ?? false;
+      const diagnostics = prepared.diagnostics.map((diagnostic) => ({
+        code: diagnostic.code as DiagnosticCode,
+        message:
+          diagnostic.irPath === undefined
+            ? diagnostic.message
+            : `${diagnostic.message} (at ${diagnostic.irPath})`,
+        loc: {
+          file: diagnostic.file ?? envelopePath,
+          start: diagnostic.start ?? 0,
+          end: diagnostic.end ?? 0,
+        },
+      }));
+      process.stderr.write(renderDiagnostics(diagnostics, new Map(), { color }) + "\n");
+      const n = diagnostics.length;
+      process.stderr.write(`\n${n} error${n === 1 ? "" : "s"}.\n`);
+      return 1;
+    }
+    const { module, sourceTexts, digest, entryPath, compileOptions } = prepared.prepared;
+    const request: CompileRequestOptions = {
+      ...compileOptions,
+      outPath: resolve(values.out),
+      outDir: dirname(resolve(values.out)),
+      outputKind: emit,
+      fromModule: { module, sourceTexts, digest },
+    };
+    let result;
+    try {
+      result = await host.compile(entryPath, request);
+    } catch (error) {
+      // The entry never prints a stack trace for a build that failed; a
+      // throw here is a compiler defect, reported as one line.
+      process.stderr.write(
+        `scriptc build-ir: internal error: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+      return 1;
+    }
+    if (!result.ok) {
+      const color = process.stderr.isTTY ?? false;
+      process.stderr.write(
+        renderDiagnostics(result.diagnostics, result.sourceTexts, { color }) + "\n",
+      );
+      const n = result.diagnostics.length;
+      process.stderr.write(`\n${n} error${n === 1 ? "" : "s"}.\n`);
+      return 1;
+    }
+    if (!values["keep-llvm"] && "llvmPath" in result) rmSync(result.llvmPath, { force: true });
+    process.stdout.write(`${result.artifact.path}\n`);
+    return 0;
+  }
   if (values.range !== undefined || values["dry-run"])
     fail(`--range and --dry-run are scriptc types patch options\n\n${USAGE}`);
   if (values.sparse) fail(`--sparse is a merge-profiles option\n\n${USAGE}`);
@@ -270,9 +375,15 @@ async function main(args: string[], host: CliHost): Promise<number> {
     }
     if (firstUnacceptedOption("build-lib", values) !== undefined) {
       fail(
-        "scriptc build --lib takes no --backend/--emit/--print/--optimization/--strip/--static/--windows-subsystem/--detached-exit/--large-pages/--stdout-buffering/--exceptions/--target-cpu/--cpu-dispatch/--profile-generate/--profile-use/--npm-static/--define/--ffi/--external-types/--tier/--explain-dynamic: the profile pins the emission and optimization, npm imports are judged automatically, --define and outbound FFI belong to executable builds, external type mappings belong to coverage, and library artifacts are static-tier only",
+        "scriptc build --lib takes no --backend/--emit/--optimization/--strip/--static/--windows-subsystem/--detached-exit/--large-pages/--stdout-buffering/--exceptions/--target-cpu/--cpu-dispatch/--profile-generate/--profile-use/--npm-static/--define/--ffi/--external-types/--tier/--explain-dynamic: the profile pins the emission and optimization, npm imports are judged automatically, --define and outbound FFI belong to executable builds, external type mappings belong to coverage, and library artifacts are static-tier only",
       );
     }
+    if (values.print !== undefined && values.print !== "diagnostics") {
+      fail(
+        `unknown print kind "${values.print}" for a library build (supported: diagnostics)\n\n${USAGE}`,
+      );
+    }
+    const printDiagnostics = values.print === "diagnostics";
     const profilePath = resolve(profileArg);
     const libOutDir = values.out
       ? dirname(resolve(values.out))
@@ -285,6 +396,20 @@ async function main(args: string[], host: CliHost): Promise<number> {
       sanitize: values.sanitize,
     });
     if (!result.ok) {
+      if (printDiagnostics) {
+        // Keep stdout pure JSON for tooling, as executable builds do. The
+        // profile names the invocation; every diagnostic keeps the span of
+        // the source file it reports.
+        const envelope = buildEnvelope({
+          compilerVersion: host.version(),
+          entry: profilePath,
+          ok: false,
+          diagnostics: result.diagnostics,
+          sourceTexts: result.sourceTexts,
+        });
+        process.stdout.write(`${JSON.stringify(envelope, null, 2)}\n`);
+        return 1;
+      }
       const color = process.stderr.isTTY ?? false;
       process.stderr.write(
         renderDiagnostics(result.diagnostics, result.sourceTexts, { color }) + "\n",
@@ -294,6 +419,18 @@ async function main(args: string[], host: CliHost): Promise<number> {
       return 1;
     }
     if (!values["keep-llvm"]) rmSync(result.llvmPath, { force: true });
+    if (printDiagnostics) {
+      const envelope = buildEnvelope({
+        compilerVersion: host.version(),
+        entry: profilePath,
+        ok: true,
+        artifact: result.archivePath,
+        ...(result.sidecarPath === undefined ? {} : { sidecar: result.sidecarPath }),
+        diagnostics: [],
+      });
+      process.stdout.write(`${JSON.stringify(envelope, null, 2)}\n`);
+      return 0;
+    }
     process.stdout.write(`${result.archivePath}\n`);
     // The contract sidecar rides the same invocation when the profile
     // declares one — name it so the embedder's tooling knows where to look.

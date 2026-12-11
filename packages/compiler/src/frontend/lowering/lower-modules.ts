@@ -1,4 +1,5 @@
 import { isIslandPromisifyCall, noteIslandSubclass } from "./lower-node-island.js";
+import { declInitializerIsReceiverFree, recordBindingIsRewritten } from "./receiver-reads.js";
 import { isIslandSubclassDecl } from "../../node-islands/boundary.js";
 import { globalValuesInstall, installsGlobalValues } from "./global-values.js";
 import type { TypeFailureSlot } from "../../diagnostics/diagnostic.js";
@@ -17,7 +18,11 @@ import { InternalCompilerError } from "../../errors.js";
  * seeds), npm/JSON import collection, per-file %init functions, %main, and
  * the module artifacts (globals, embedded npm tables) the IR module carries. */
 import * as ts from "../ts7/adapter.js";
-import { withoutParentheses, withoutParenthesesTypeWrappers } from "../outer-expressions.js";
+import {
+  withoutParentheses,
+  withoutParenthesesAsSatisfiesNonNull,
+  withoutParenthesesTypeWrappers,
+} from "../outer-expressions.js";
 import { isVoidLiteralCast } from "../js-void-initializers.js";
 import { collectRebindableFunctions, isRebindableFunction } from "./rebindable-functions.js";
 import { collectRebindableRequireDecls, isRebindableRequireDecl } from "./rebindable-requires.js";
@@ -165,6 +170,7 @@ import {
   rawCallAnswer,
   stdlibBufferVarAlias,
 } from "./lower-stmts.js";
+import { lenientDynCastBinding } from "./dyn-cast-bindings.js";
 import { objectFactoryGlobalType } from "./object-factory-new.js";
 import { streamClassAliasDecl } from "./lower-stream.js";
 import { isAssertClassNew } from "./assert-instances.js";
@@ -1381,6 +1387,9 @@ export function moduleArtifacts(
           break;
         case "unionRetype":
           visitUnion(node.fromId);
+          visitUnion(node.unionId);
+          break;
+        case "arrayRetype":
           visitUnion(node.unionId);
           break;
         case "yieldExpr":
@@ -2810,6 +2819,27 @@ function registerCjsNamespaceSnapshotGlobals(lowerer: Lowerer, parts: FileParts[
   }
 }
 
+/** The index value's undefined-bearing union for an unannotated binding of a
+ * directly asserted dictionary read (`const value = record[key]!`), or null
+ * for any other declaration. The assertion erases the type, not the value, so
+ * the binding's storage must admit the missing key as Node does. */
+function assertedDictionaryBindingType(
+  lowerer: Lowerer,
+  decl: ts.VariableDeclaration,
+): IrType | null {
+  if (decl.type !== undefined || decl.initializer === undefined) return null;
+  let asserted: ts.Expression = decl.initializer;
+  while (ts.isParenthesizedExpression(asserted)) asserted = asserted.expression;
+  if (!ts.isNonNullExpression(asserted)) return null;
+  let read: ts.Expression = asserted.expression;
+  while (ts.isParenthesizedExpression(read)) read = read.expression;
+  if (!ts.isElementAccessExpression(read)) return null;
+  const value = lowerer.dynIndexSignatureValueRead(read);
+  if (value === null) return null;
+  const withNull = lowerer.withNullArmOf(value) ?? value;
+  return lowerer.withUndefinedArmOf(withNull) ?? withNull;
+}
+
 export function collectGlobals(
   lowerer: Lowerer,
   sf: ts.SourceFile,
@@ -4171,6 +4201,17 @@ export function collectGlobals(
           let type = holdsCjsModuleValue
             ? DYN
             : (handleT ?? factoryType ?? (inferredJsCall ? DYN : lowerer.irTypeOf(nameNode)));
+          // A non-null asserted dictionary read may still hold undefined at
+          // run time (`const value = record[key]!`): an unannotated
+          // module-level binding keeps the index value's undefined arm, so
+          // `typeof`, string conversion and arithmetic observe the missing
+          // key as Node does. A number slot would trap on the undefined the
+          // assertion left.
+          const assertedDictionaryType = assertedDictionaryBindingType(lowerer, decl);
+          if (assertedDictionaryType !== null) type = assertedDictionaryType;
+          // `const x = dynValue as T` whose uses only read declared members:
+          // the assertion erases, so the binding holds the dynamic value.
+          if (lenientDynCastBinding(lowerer, decl)) type = DYN;
           // `const made = new V()` where V is a mixin RESULT binding: the
           // checker types the value by the class expression the mixin body
           // returns, but the binding holds the call site's INSTANTIATION
@@ -4528,6 +4569,37 @@ export function collectGlobals(
     registerCjsRuntimeWholeExportValueGlobals(lowerer, sf, tag);
     registerCjsConditionalAliasGlobals(lowerer, sf, tag);
     registerNestedCjsExportMembers(lowerer, sf, tag, topStmts);
+  }
+  // A use may lower before the declaration that binds it: record here, from
+  // the declaration's AST, which module bindings hold receiver-free function
+  // values, so a signature adapter of such a value keeps a static receiver.
+  for (const stmt of topStmts) {
+    if (!ts.isVariableStatement(stmt)) continue;
+    for (const decl of stmt.declarationList.declarations.nodes) {
+      if (!ts.isIdentifier(decl.name) || decl.initializer === undefined) continue;
+      const g = lowerer.globalOf(decl.name);
+      if (g === null) continue;
+      if (declInitializerIsReceiverFree(lowerer, decl.initializer)) {
+        lowerer.receiverFreeGlobalBindings.add(g.id);
+        continue;
+      }
+      const literal = withoutParenthesesAsSatisfiesNonNull(decl.initializer);
+      if (!ts.isObjectLiteralExpression(literal) || recordBindingIsRewritten(lowerer, decl))
+        continue;
+      const fields: string[] = [];
+      for (const property of literal.properties.nodes) {
+        if (!ts.isPropertyAssignment(property)) continue;
+        const name = ts.isIdentifier(property.name)
+          ? property.name.text
+          : ts.isStringLiteral(property.name)
+            ? property.name.text
+            : undefined;
+        if (name !== undefined && declInitializerIsReceiverFree(lowerer, property.initializer))
+          fields.push(name);
+      }
+      if (fields.length > 0)
+        lowerer.receiverFreeGlobalRecordFields.set(g.id, JSON.stringify(fields.sort()));
+    }
   }
 }
 

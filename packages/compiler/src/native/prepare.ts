@@ -4,6 +4,7 @@ import type { CompilationTiming } from "../timing.js";
 import { existsSync, readFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type {
   CompileFailure,
   CompileLibraryOptions,
@@ -46,7 +47,7 @@ import { ffiProfileDigest } from "../units/key.js";
 import { observeUnits } from "../units/observe.js";
 import { unitStoreRootOf } from "../units/store.js";
 import { provenanceSources } from "../frontend/provenance-registry.js";
-import { processFork } from "../frontend/process-fork.js";
+import { processFork, type ProcessFork } from "../frontend/process-fork.js";
 import { unitReuseEnabled, type UnitStore } from "../frontend/lowering/unit-reuse.js";
 import {
   sourceEditDifference,
@@ -59,6 +60,7 @@ import { libnodeCacheKeyFor } from "../node-islands/libnode.js";
 import type { LibraryProfile } from "../library/library-profile.js";
 import { serializeModuleParts } from "../ir/serialize.js";
 import { contentDigest, NATIVE_STRING_BYTES, type NativeCache } from "./cache.js";
+import { distContentIdentity } from "./compiler-identity.js";
 import { batchTextParts, joinedParts } from "./text-file.js";
 import type { NativeToolchain } from "./toolchain.js";
 import { nativeFileIdentity } from "./file-identity.js";
@@ -164,6 +166,39 @@ function publishFrontendCache(
     key,
     boundedParts(frontendCacheParts(probes, input, llvmDigest), NATIVE_STRING_BYTES),
   );
+}
+
+/** Starts `publish`, the write of a library build's frontend cache entry, in
+ * a forked process and returns a function that waits for it, so the caller
+ * can compile the build's objects meanwhile. The child exits without running
+ * the build's remaining steps, so only the parent touches its files. A host
+ * without fork primitives, or a worker process, writes the entry here
+ * instead, before returning. */
+export function deferredFrontendCacheWrite(
+  publish: (() => void) | null,
+  primitives: ProcessFork | null = processFork.primitives,
+): () => void {
+  if (publish === null) return () => {};
+  if (primitives === null || processFork.worker) {
+    publish();
+    return () => {};
+  }
+  const pid = primitives.fork();
+  if (pid === 0) {
+    try {
+      publish();
+    } finally {
+      primitives.exit(0);
+    }
+    return () => {};
+  }
+  if (pid < 0) {
+    publish();
+    return () => {};
+  }
+  return () => {
+    primitives.wait(pid);
+  };
 }
 
 /** The LLVM text of an entry, from its `frontend-llvm` entry; null when
@@ -328,11 +363,16 @@ function nativeUnitStore(cache: NativeCache, key: string): UnitStore {
 }
 
 function implementationIdentity(toolchain: NativeToolchain): string {
-  // Release versions alone cannot distinguish two development builds.
+  // Release versions alone cannot distinguish two development builds, and a
+  // development build shares its version with every other build of the
+  // package: the compiler's own modules are part of what a cached frontend
+  // result depends on, or an unchanged program would be answered with the
+  // earlier build's IR and LLVM after the compiler changed.
   return contentDigest(
     JSON.stringify({
       compiler: nativeFileIdentity(process.execPath),
       checker: nativeFileIdentity(toolchain.ts7Executable),
+      dist: distContentIdentity(resolve(dirname(fileURLToPath(import.meta.url)), "..")),
       // A helper package without the evaluator fails a `comptime` call, not
       // every build.
       evaluator:
@@ -548,15 +588,23 @@ export function prepareNativeExecutable(
   let missReason: string | null = null;
   // A toolchain input that cannot be read leaves the build to its cache misses.
   let inputs: Record<string, unknown> | null = null;
-  try {
-    inputs = nativeFrontendInputs(entry, options, ffi, toolchain);
-  } catch {
-    inputs = null;
-    keyless = "the compiler's toolchain could not be identified";
+  // A supplied module has no frontend inputs to key a cache entry by.
+  if (options.fromModule === undefined) {
+    try {
+      inputs = nativeFrontendInputs(entry, options, ffi, toolchain);
+    } catch {
+      inputs = null;
+      keyless = "the compiler's toolchain could not be identified";
+    }
   }
   // An observe build reports from its lowering, which a frontend cache hit
   // would skip; it takes the full path and computes its own store entries.
-  if (cache !== null && inputs !== null && !unitsObserveEnabled()) {
+  if (
+    options.fromModule === undefined &&
+    cache !== null &&
+    inputs !== null &&
+    !unitsObserveEnabled()
+  ) {
     try {
       key = contentDigest(JSON.stringify(inputs));
       if (unitReuseEnabled()) {
@@ -601,28 +649,37 @@ export function prepareNativeExecutable(
   // The island steps (executable/islands.ts) follow lowering inside the
   // tracker, so the project configuration they read is an input too.
   const lowered = tracker.runSynchronous(() => {
-    const prepared = prepareLoweredProgram(
-      entry,
-      options,
-      toolchain.target.platform,
-      timing,
-      {
-        compiler: () => implementationIdentity(toolchain),
-        outputs: exclusions.outputPaths ?? [],
-      },
-      () =>
-        prepareExecutableModule(
-          entry,
-          options,
-          ffi,
-          toolchain.target.platform,
-          frontend,
-          timing,
-          new Map(),
-          true,
-          cache !== null && unitKey !== null ? nativeUnitStore(cache, unitKey) : null,
-        ),
-    );
+    const prepared =
+      options.fromModule === undefined
+        ? prepareLoweredProgram(
+            entry,
+            options,
+            toolchain.target.platform,
+            timing,
+            {
+              compiler: () => implementationIdentity(toolchain),
+              outputs: exclusions.outputPaths ?? [],
+            },
+            () =>
+              prepareExecutableModule(
+                entry,
+                options,
+                ffi,
+                toolchain.target.platform,
+                frontend,
+                timing,
+                new Map(),
+                true,
+                cache !== null && unitKey !== null ? nativeUnitStore(cache, unitKey) : null,
+              ),
+          )
+        : {
+            ok: true as const,
+            mod: options.fromModule.module,
+            sourceTexts: new Map(options.fromModule.sourceTexts ?? []),
+            stats: { statementsTotal: 0, statementsFailed: 0, functionsSkipped: 0 },
+            warnings: [],
+          };
     if (!prepared.ok) return { prepared, islandModuleData: undefined };
     const islands = finishNodeIslands(prepared.mod, entry, {
       outputKind,
@@ -686,6 +743,7 @@ export function prepareNativeExecutable(
       : emitLlvmModuleParts(prepared.mod, {
           targetTriple: toolchain.target.llvmTriple,
           pointerBits: toolchain.target.pointerBits,
+          profileGuided: options.profileUse !== undefined,
           wasi: toolchain.target.platform === "wasi",
           runtimeAbiMarker: outputKind === "obj" || outputKind === "exe",
           // As for the Node-hosted build: executables and their textual
@@ -728,6 +786,7 @@ export function prepareNativeExecutable(
     prepared.mod,
     options.largePages === true && outputKind === "exe",
     conversionTrace,
+    false,
     emitted.runtimeFeatures,
   );
   const input: NativeExecutableInput = {
@@ -765,6 +824,18 @@ export function prepareNativeExecutable(
   return input;
 }
 
+/** A prepared library build: its input and the write of the frontend cache
+ * entry the preparation produced. The write is returned rather than
+ * performed so the caller can run it in a forked process while the objects
+ * compile (`deferredFrontendCacheWrite`). */
+export interface PreparedNativeLibrary {
+  ok: true;
+  input: NativeExecutableInput;
+  /** Writes the entry; null when the preparation produced none (a cache
+   * hit, or a build the cache cannot describe). */
+  publish: (() => void) | null;
+}
+
 /** Library preparation also ends before the native optimizer starts. The
  * cached form contains emitted artifacts, source frames, and the sidecar. */
 export function prepareNativeLibrary(
@@ -775,7 +846,7 @@ export function prepareNativeLibrary(
   frontend: FrontendFactory,
   cache: NativeCache | null,
   timing: CompilationTiming = () => {},
-): NativeExecutableInput | CompileFailure {
+): PreparedNativeLibrary | CompileFailure {
   const stem = basename(profile.entry).replace(/\.(ts|mts|cts|js|mjs|cjs)$/, "");
   const outputPaths = [
     archivePath,
@@ -815,7 +886,7 @@ export function prepareNativeLibrary(
       const cached = readFrontendCache(cache, key, exclusions);
       if (cached !== null && "input" in cached) {
         timing("frontend-cache-hit");
-        return cached.input;
+        return { ok: true, input: cached.input, publish: null };
       }
     } catch {
       key = null;
@@ -863,16 +934,24 @@ export function prepareNativeLibrary(
       ? batchTextParts(serializeModuleParts(prepared.mod, compilerOwnedFileRoots()))
       : null,
     sidecarJson: prepared.sidecarJson,
-    features: executableLinkFeatures(prepared.mod),
+    features: executableLinkFeatures(
+      prepared.mod,
+      false,
+      false,
+      toolchain.target.objectFormat === "coff",
+    ),
     sources: [...prepared.sourceTexts],
   };
   timing("link-features");
   const probes = tracker.snapshot();
   const unpublished = cache === null || key === null ? null : unpublishable(probes, exclusions);
-  if (cache !== null && key !== null && unpublished === null)
-    publishFrontendCache(cache, key, probes, input);
+  const cacheKey = key;
+  const publish =
+    cache !== null && cacheKey !== null && unpublished === null
+      ? () => publishFrontendCache(cache, cacheKey, probes, input)
+      : null;
   timing("frontend-cache-publish", unpublished === null ? undefined : { skipped: unpublished });
-  return input;
+  return { ok: true, input, publish };
 }
 
 /** Worker processes that emit function bodies at a time: up to eight, one

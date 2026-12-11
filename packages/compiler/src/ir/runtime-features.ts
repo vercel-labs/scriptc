@@ -581,6 +581,7 @@ const DYN_INVOKE_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "dyn.stdlibPrototype",
   "dyn.dataViewPrototype",
   "dyn.defineProperty",
+  "dyn.reflectDefineProperty",
   "dyn.definePropertyShapes",
   "handle.propsDefineProps",
   // The table's member test reads inherited prototype members through
@@ -1034,7 +1035,10 @@ const PROCESS_EVENT_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "process.prependSignal",
   "process.stdio",
   "process.stdioOf",
+  "process.stdioFdOf",
   "process.stdinIsRaw",
+  "stdin.setEncoding",
+  "stdio.onResize",
   "process.stdioSlot",
   "process.stdioWriteDyn",
   "process.stdioWriteStr",
@@ -1672,6 +1676,7 @@ const FN_OWN_MEMBER_NAMES: ReadonlySet<string> = new Set([
  * name is the second argument. */
 const FN_MEMBER_KEY_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   "dyn.defineProperty",
+  "dyn.reflectDefineProperty",
   "dyn.definePropertyShapes",
   "dyn.keyDelete",
   "dyn.keyDeleteComputed",
@@ -2369,7 +2374,7 @@ const RUNTIME_FEATURE_RULES = {
   /** An untyped path of a synchronous fs function in a JavaScript source
    * (scr_fs_path_value.c): a unit of its own, so no other executable
    * changes. */
-  fsPathValue: rule({ fns: ["dyn.validateFsPath"] }),
+  fsPathValue: rule({ fns: ["dyn.validateFsPath", "dyn.validateFsPathValue"] }),
   /** Builtin functions read as values (scr_builtin_values.c). */
   builtinValues: rule({
     fns: [
@@ -2900,7 +2905,10 @@ const RUNTIME_FEATURE_RULES = {
    * stream object has the two methods on a terminal. Every other program
    * keeps the default events unit, byte for byte, and its stream object
    * answers undefined for the two names. */
-  ttyColors: rule({ scan: terminalColorMethodScan }),
+  ttyColors: rule({
+    scan: terminalColorMethodScan,
+    fns: ["stdio.colorDepth", "stdio.hasColors"],
+  }),
 
   stream: rule({
     initial: (mod) => (mod.classes ?? []).some((c) => RUNTIME_STREAM_CLASSES.has(c.name)),

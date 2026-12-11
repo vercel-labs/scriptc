@@ -101,6 +101,36 @@ test("a promiseResolve hook may drop the settling promise's owner", async () => 
   expect(withoutContextWarning(result.stderr)).toBe("");
 });
 
+test("disabled async hooks release their callbacks", async () => {
+  const result = await execFileAsync(bin, ["hookreclaim"]);
+  expect(result.stdout).toBe("disabled async hooks release their callbacks\n");
+  expect(withoutContextWarning(result.stderr)).toBe("");
+});
+
+test("a re-enabled async hook fires again", async () => {
+  const result = await execFileAsync(bin, ["hookreenable"]);
+  expect(result.stdout).toBe("a re-enabled async hook fires again\n");
+  expect(withoutContextWarning(result.stderr)).toBe("");
+});
+
+test("a hook callback can disable and drop hooks", async () => {
+  const result = await execFileAsync(bin, ["hookdisable"]);
+  expect(result.stdout).toBe("a hook callback can disable and drop hooks\n");
+  expect(withoutContextWarning(result.stderr)).toBe("");
+});
+
+test("a nested dispatch runs the outermost committed hook list", async () => {
+  const result = await execFileAsync(bin, ["hooknested"]);
+  expect(result.stdout).toBe("a nested dispatch runs the outermost committed hook list\n");
+  expect(withoutContextWarning(result.stderr)).toBe("");
+});
+
+test("a checked-dynamic emitDestroy queues the manual destroy once", async () => {
+  const result = await execFileAsync(bin, ["dynamicemitdestroy"]);
+  expect(result.stdout).toBe("a checked-dynamic emitDestroy queues the manual destroy once\n");
+  expect(withoutContextWarning(result.stderr)).toBe("");
+});
+
 test("a store and a resource that hold each other are collected", async () => {
   const result = await execFileAsync(bin, ["cycle"]);
   expect(result.stdout).toBe("a store and a resource that hold each other are collected\n");
@@ -142,6 +172,36 @@ test("a bound function's resource queues its destroy when the binding drops", as
 test("a collected resource cycle queues its destroy", async () => {
   const result = await execFileAsync(bin, ["cycledestroy"]);
   expect(result.stdout).toBe("collected async resources queue their destroy\n");
+  expect(withoutContextWarning(result.stderr)).toBe("");
+});
+
+// A tracker that stores per-asyncId state in init and clears it in destroy is
+// the shape this pins: each tracked Promise closes its id exactly once, and the
+// destroy arrives from a later tick, never inside the release.
+test("dropping a tracked promise queues one destroy per init", async () => {
+  const result = await execFileAsync(bin, ["promdestroy"]);
+  expect(result.stdout).toBe("dropping a tracked promise queues one destroy per init\n");
+  expect(withoutContextWarning(result.stderr)).toBe("");
+});
+
+test("a collected promise cycle queues its destroy", async () => {
+  const result = await execFileAsync(bin, ["promcycledestroy"]);
+  expect(result.stdout).toBe("a collected promise cycle queues its destroy\n");
+  expect(withoutContextWarning(result.stderr)).toBe("");
+});
+
+test("queued promise destroys tear down with the marker", async () => {
+  const result = await execFileAsync(bin, ["promteardown"]);
+  expect(result.stdout).toBe("queued promise destroys tear down with the marker\n");
+  expect(withoutContextWarning(result.stderr)).toBe("");
+});
+
+// The tick teardown drops a release-queued destroy marker with the tick that
+// carried the last Promise reference: the queue is reset, not orphaned behind
+// the freed marker, and the next drop still schedules a drain.
+test("a discarded tick drops the promise destroy it queued", async () => {
+  const result = await execFileAsync(bin, ["promdiscard"]);
+  expect(result.stdout).toBe("a discarded tick drops the promise destroy it queued\n");
   expect(withoutContextWarning(result.stderr)).toBe("");
 });
 

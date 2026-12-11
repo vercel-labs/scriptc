@@ -518,6 +518,101 @@ test("`&&` and `||` over optional scalars join in a private stack box", () => {
   expect(ir).not.toMatch(/@scr_union_(?:new|retain|release)/);
 });
 
+test("an optional array read that may hold foreign elements keeps the stack box", () => {
+  const maybe: IrType = { kind: "union", unionId: "maybe" };
+  const numbers: IrType = { kind: "array", elem: F64 };
+  const stateIs = (index: IrExpr, state: number): IrExpr => ({
+    kind: "bin",
+    op: "===",
+    left: { kind: "arrayState", arr: ref("values", numbers), index, type: F64, loc },
+    right: { kind: "numLit", value: state, type: F64, loc },
+    type: BOOL,
+    loc,
+  });
+  const present = (index: IrExpr): IrExpr => ({
+    kind: "unionWrap",
+    value: { kind: "arrayGet", arr: ref("values", numbers), index, type: F64, loc },
+    tag: 0,
+    unionId: "maybe",
+    type: maybe,
+    loc,
+  });
+  const missing = (): IrExpr => ({
+    kind: "unionWrap",
+    value: { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc },
+    tag: 1,
+    unionId: "maybe",
+    type: maybe,
+    loc,
+  });
+  // `values[i]` in a program where a dynamic view can store a foreign
+  // element: the missing arm first throws the checked conversion's
+  // TypeError, then answers undefined.
+  const read = (index: IrExpr): IrExpr => ({
+    kind: "ternary",
+    cond: stateIs(index, 1),
+    then: present(index),
+    else_: {
+      kind: "ternary",
+      cond: stateIs(index, 3),
+      then: {
+        kind: "libCall",
+        fn: "array.foreignThrow",
+        args: [ref("values", numbers), index, text("number")],
+        type: maybe,
+        loc,
+      },
+      else_: missing(),
+      type: maybe,
+      loc,
+    },
+    type: maybe,
+    loc,
+  });
+  const mod: IrModule = {
+    irVersion: 17,
+    sourceFile: loc.file,
+    entry: "main",
+    unions: [{ id: "maybe", arms: [F64, UNDEFINED_T] }],
+    functions: [
+      { name: "main", params: [], locals: [], body: [], returnType: VOID, loc },
+      {
+        name: "work",
+        loc,
+        returnType: F64,
+        params: [
+          { localId: "values", name: "values", type: numbers },
+          { localId: "i", name: "i", type: F64 },
+        ],
+        locals: [
+          { id: "values", name: "values", type: numbers, mutable: true },
+          { id: "i", name: "i", type: F64, mutable: true },
+          { id: "value", name: "value", type: maybe, mutable: true },
+        ],
+        body: [
+          { kind: "varDecl", localId: "value", loc, init: read(ref("i", F64)) },
+          {
+            kind: "return",
+            loc,
+            value: {
+              kind: "nullish",
+              left: ref("value", maybe),
+              right: { kind: "numLit", value: 0, type: F64, loc },
+              type: F64,
+              loc,
+            },
+          },
+        ],
+      },
+    ],
+  };
+  const ir = body(mod, 64);
+  // The throwing arm never answers: the value stays a tag and payload pair
+  // in a private stack box, and no heap union is built for the read.
+  expect(ir).toContain("@scr_arr_foreign_throw");
+  expect(ir).not.toMatch(/@scr_union_(?:new|retain|release)/);
+});
+
 test("`&&` and `||` of a union with a reference arm keep the boxed path", () => {
   const mod = fixture();
   const fn = mod.functions[1]!;

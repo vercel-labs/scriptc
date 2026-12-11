@@ -514,6 +514,21 @@ export function emitGenericLibCall(host: LlvmEmitterContext, e: LibCallExpr): Ll
     );
     return { name: "", type: e.type };
   }
+  if (e.fn === "promise.identityEqual") {
+    const a = host.emitReadReceiver(e.args[0]!);
+    const b = host.emitReadReceiver(e.args[1]!);
+    host.declare(`declare zeroext i1 @scr_promise_identity_equal(ptr, ptr)`);
+    const out = B.tmp();
+    B.line(`${out} = call zeroext i1 @scr_promise_identity_equal(ptr ${a.name}, ptr ${b.name})`);
+    return { name: out, type: e.type };
+  }
+  if (e.fn === "promise.shareIdentity") {
+    const dst = host.emitReadReceiver(e.args[0]!);
+    const src = host.emitReadReceiver(e.args[1]!);
+    host.declare(`declare void @scr_promise_share_identity(ptr, ptr)`);
+    B.line(`call void @scr_promise_share_identity(ptr ${dst.name}, ptr ${src.name})`);
+    return { name: "", type: e.type };
+  }
   if (e.fn === "promise.adopt") {
     const resolve = host.emitReadReceiver(e.args[0]!);
     const source = host.emitReadReceiver(e.args[1]!);
@@ -1509,6 +1524,8 @@ function emitAssertFailing(
  * `a.name.localeCompare(b.name)` reads both fields without retaining). */
 const READ_ONLY_STRING_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   "str.localeCompare",
+  "str.codePointCount",
+  "str.reverseCodePoints",
   "num.parseIntSlice",
 ]);
 
@@ -1842,6 +1859,7 @@ export function emitLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
       return host.emitAsyncContextLibCall(e);
     case "process":
     case "stdin":
+    case "stdio":
       return host.emitProcessLibCall(e);
     case "module":
     case "worker":

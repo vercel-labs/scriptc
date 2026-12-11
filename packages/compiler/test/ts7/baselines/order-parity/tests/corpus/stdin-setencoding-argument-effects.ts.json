@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/stdin-setencoding-argument-effects.ts"
+ ],
+ "diags": []
+}

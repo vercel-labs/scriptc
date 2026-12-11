@@ -1941,8 +1941,11 @@ export function lowerPropertyAccessExpr(
     return iteratorResultValueRead(lowerer, handled, expr) ?? lowerer.maybeNarrow(handled, expr);
   }
   // `globalThis.crypto` is the WebCrypto object the bare `crypto` answers.
+  // An optional step off the global object (`globalThis?.crypto`) is the
+  // same read: the global object is never nullish, so the chain lowering
+  // admitted the guard (chainBlocked, not the raw token).
   if (
-    !expr.questionDotToken &&
+    !lowerer.chainBlocked(expr) &&
     stdlibGlobalNameOf(lowerer, expr.expression) === "globalThis" &&
     stdlibGlobalNameOf(lowerer, expr) === "crypto"
   ) {
@@ -1958,7 +1961,7 @@ export function lowerPropertyAccessExpr(
   // the global object (one the declarations type and Node 24 lacks, the
   // CommonJS module bindings) is not concerned: its member read answers
   // undefined where its bare name throws.
-  if (!expr.questionDotToken && !isJsSourceFile(ts.getSourceFileOfNode(expr))) {
+  if (!lowerer.chainBlocked(expr) && !isJsSourceFile(ts.getSourceFileOfNode(expr))) {
     const member = globalObjectMemberName(lowerer, expr);
     if (
       member !== null &&
@@ -1981,7 +1984,7 @@ export function lowerPropertyAccessExpr(
   // and one Node 24 does not define reads undefined. TypeScript sources
   // keep the SC2020 member fence below, like the bare form.
   if (
-    !expr.questionDotToken &&
+    !lowerer.chainBlocked(expr) &&
     stdlibGlobalNameOf(lowerer, expr.expression) === "globalThis" &&
     isJsSourceFile(ts.getSourceFileOfNode(expr))
   ) {
@@ -7478,6 +7481,52 @@ export function fieldGetExpr(
           loc,
         };
       }
+    }
+    // Node's [[Get]] starts at the receiver too: an own property the
+    // program defined on the instance (Object.defineProperty and friends)
+    // answers the read before the class's getter, whose result it replaces.
+    if (
+      !target.field.startsWith("#") &&
+      !isJsSourceFile(ts.getSourceFileOfNode(blame)) &&
+      lowerer.instanceDefinesAccessor(target.field) &&
+      lowerer.dynConvertible(target.obj.type) &&
+      lowerer.dynConvertible(getF.sig.ret)
+    ) {
+      const receiver = lowerer.declareHiddenLocal("%instanceReadReceiver", target.obj.type);
+      const receiverRef = (): IrExpr => varRef(receiver.id, receiver.type, loc);
+      const key: IrExpr = { kind: "strLit", value: target.field, type: STRING, loc };
+      const dynReceiver = (): IrExpr => lowerer.coerceToExpected(receiverRef(), DYN);
+      const read: IrExpr = {
+        kind: "ternary",
+        cond: {
+          kind: "libCall",
+          fn: "dyn.hasOwn",
+          args: [dynReceiver(), key],
+          type: BOOL,
+          loc,
+        },
+        then: lowerer.coerceToExpected(
+          { kind: "dynKeyGet", value: dynReceiver(), key, type: DYN, loc },
+          getF.sig.ret,
+        ),
+        else_: lowerer.accessorCall(
+          target.className,
+          `get:${target.field}`,
+          receiverRef(),
+          [],
+          getF.sig.ret,
+          loc,
+        ),
+        type: getF.sig.ret,
+        loc,
+      };
+      return {
+        kind: "seqExpr",
+        stmts: [{ kind: "varDecl", localId: receiver.id, init: target.obj, loc }],
+        result: read,
+        type: read.type,
+        loc,
+      };
     }
     if (
       !target.field.startsWith("#") &&

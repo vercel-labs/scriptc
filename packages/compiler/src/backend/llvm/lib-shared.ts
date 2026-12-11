@@ -2197,6 +2197,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "array.speciesFinish": "scr_arr_species_finish",
   "array.classConstructAdopt": "scr_arr_class_construct_adopt",
   "array.dynIsClass": "scr_dyn_is_array_class",
+  "array.dynIsClassValue": "scr_dyn_array_is_class_value",
   "http.reqDestroy": "scr_http_req_destroy",
   "http.reqSetEncoding": "scr_http_req_set_encoding",
   "http.resSetHeader": "scr_http_res_set_header",

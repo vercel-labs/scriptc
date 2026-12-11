@@ -1564,6 +1564,9 @@ export interface DegradedType {
 
 /** The Lowerer's pass configuration (see lowerToIr). */
 export interface LowererMode {
+  /** LoadResult.moduleEdges: every program file's module edges, require()
+   * edges included. Lowering reads it for the retryable-entry fact. */
+  moduleEdges?: ReadonlyMap<ts.SourceFile, readonly CycleEdge[]> | undefined;
   /** Unit shards reachable emit retains separately and merges in unit order
    * (LowerOptions.shards, shard-retention.ts). 1 is the single-pass path. */
   shards?: number;
@@ -2161,6 +2164,7 @@ function lowerToIrWithIslands(
       dynamicImportRejections: options.dynamicImportRejections,
       ffiImports,
       libraryCallbacks,
+      moduleEdges: options.moduleEdges,
       forkTargets,
       workerTargets,
       workerOnlyModules,
@@ -2206,6 +2210,7 @@ function lowerToIrWithIslands(
             dynamicImportRejections: options.dynamicImportRejections,
             ffiImports,
             libraryCallbacks,
+            moduleEdges: options.moduleEdges,
             forkTargets,
             workerTargets,
             workerOnlyModules,
@@ -2354,6 +2359,7 @@ function lowerToIrWithIslands(
         inlineRequireCycleCalls,
         ffiImports,
         libraryCallbacks,
+        moduleEdges: options.moduleEdges,
         forkTargets,
         workerTargets,
         workerOnlyModules,
@@ -2453,6 +2459,7 @@ function lowerToIrWithIslands(
       dynamicImportRejections: options.dynamicImportRejections,
       ffiImports,
       libraryCallbacks,
+      moduleEdges: options.moduleEdges,
       forkTargets,
       workerTargets,
       workerOnlyModules,
@@ -2559,6 +2566,7 @@ function lowerToIrWithIslands(
       dynamicImportRejections: options.dynamicImportRejections,
       ffiImports,
       libraryCallbacks,
+      moduleEdges: options.moduleEdges,
       forkTargets,
       workerTargets,
       workerOnlyModules,
@@ -2852,6 +2860,7 @@ function lowerToIrWithIslands(
       define: options.define,
       ffiImports,
       libraryCallbacks,
+      moduleEdges: options.moduleEdges,
       forkTargets,
       workerTargets,
       workerOnlyModules,
@@ -4281,6 +4290,11 @@ export class Lowerer {
    * setEncoding call whose receiver is a socket or an untyped value.
    * Computed once on first use (null until then). */
   socketEncodingReachable: boolean | null = null;
+  /** Whether some setEncoding call in this program targets process.stdin:
+   * after it Node passes strings to stdin 'data' listeners, so an
+   * unannotated chunk parameter holds a Buffer or a string. Computed
+   * once on first use (null until then). */
+  stdinEncodingReachable: boolean | null = null;
   /** Whether some program source can define a thenable
    * (programMayDefineThenables). Null until first asked. */
   thenablesMayBeDefined: boolean | null = null;
@@ -4369,6 +4383,33 @@ export class Lowerer {
   /** The files being lowered, for whole-program syntax scans. */
   programSourceFiles: readonly ts.SourceFile[] = [];
   private classHierarchyCache: ClassHierarchy | null = null;
+  private dynamicPrototypeReflectionCache: boolean | undefined;
+
+  /** Whether the program reflects the prototype of a class reached through an
+   * untyped value (`(window as any).constructor.prototype`, the shape an
+   * installer copies a host's members from). Such a view carries every
+   * declared member — its `constructor`, methods and accessors — because the
+   * reflection lists what the class declares, not what the program reads.
+   * Programs that never reflect pay for none of it: the view then keeps the
+   * observed slots only. */
+  reflectsDynamicPrototypes(): boolean {
+    if (this.dynamicPrototypeReflectionCache !== undefined)
+      return this.dynamicPrototypeReflectionCache;
+    let found = false;
+    for (const file of this.programSourceFiles) {
+      ts.walkPreorder(file, (node) => {
+        if (found) return "skip";
+        if (!ts.isPropertyAccessExpression(node) || node.name.text !== "prototype") return;
+        const type = this.checker.getTypeAtLocation(node.expression);
+        if ((type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) {
+          found = true;
+          return "skip";
+        }
+        return;
+      });
+    }
+    return (this.dynamicPrototypeReflectionCache = found);
+  }
 
   /** The program's classes by base class (construction-reads.ts). */
   classHierarchy(): ClassHierarchy {
@@ -6023,6 +6064,23 @@ export class Lowerer {
   /** Named method slots observed before class collection need a callable
    * ABI and shared prototype descriptors instead of call-site specialization. */
   readonly prototypeMethodAccesses = new Map<string, ts.Node>();
+  /** Accessor property names the program defines on class instances with a
+   * reflective definition (a literal or literal-typed key of
+   * Object.defineProperty/defineProperties or Reflect.defineProperty; a key
+   * it cannot name on such a receiver adds the "*" wildcard). An own
+   * property of one of these names shadows the class's prototype accessor,
+   * so a read or write first consults the instance's own descriptor through
+   * the checked-dynamic path, as Node's [[Get]] and [[Set]] do, instead of
+   * calling the class getter or setter directly. */
+  readonly instanceDefinedAccessors = new Set<string>();
+
+  /** Whether the program may define an own property of `name` on a class
+   * instance (a reflective definition named it, or one it could not name
+   * marked the wildcard). */
+  instanceDefinesAccessor(name: string): boolean {
+    return this.instanceDefinedAccessors.has(name) || this.instanceDefinedAccessors.has("*");
+  }
+
   /** The `Object.defineProperty` calls whose members registered as static
    * class methods (prototype-augmentation.ts). Their statements lower to
    * nothing: the class gains the method, not a runtime installation. */
@@ -6222,6 +6280,13 @@ export class Lowerer {
   /** Embedded fork roots and their private startup ids. */
   readonly forkTargets: readonly ts.SourceFile[];
   readonly workerTargets: readonly ts.SourceFile[];
+  /** Whether a program module's require()/import() names the entry module:
+   * the one way %main's single init call is not the entry's only one, so a
+   * failed entry evaluation must stay retryable. */
+  readonly entryReachedByProgram: boolean;
+  /** LIBRARY mode (LowerOptions.libRoots): the embedder calls the init entry
+   * once per instance, so a failed initializer is not retried here. */
+  libraryBuild = false;
   /** The modules only worker entries reach: their code never runs on the
    * main thread, so what a worker thread cannot do with a Node island is
    * known at build time there (lower-node-island.ts, SC8012). A module the
@@ -7254,6 +7319,7 @@ export class Lowerer {
       checkedTable("classes", () => this.classes.size),
       checkedTable("classBySymbol", () => this.classBySymbol.size),
       checkedTable("prototypeMethodAccesses", () => this.prototypeMethodAccesses.size),
+      checkedTable("instanceDefinedAccessors", () => this.instanceDefinedAccessors.size),
       checkedTable("installedPrototypeDefines", () => this.installedPrototypeDefines.size),
       checkedTable("observedInstalledMembers", () => this.observedInstalledMembers.size),
       checkedTable("replacedSymbolMethods", () => this.replacedSymbolMethods.size),
@@ -7498,6 +7564,11 @@ export class Lowerer {
     "legacyDecoratorFiles",
     "decoratorMetadataFiles",
     "libraryCallbacks",
+    // Whether %main's single init call is the entry's only one, from the
+    // load's module edges, and the library-mode setting that turns the retry
+    // wrapper off: both fixed before any unit lowers.
+    "entryReachedByProgram",
+    "libraryBuild",
     "ffiBindingSymbols",
     "ffiErrorSymbols",
     "priorRetriedSymbols",
@@ -7529,6 +7600,9 @@ export class Lowerer {
     // caches made when first needed
     "programSourceFiles",
     "classHierarchyCache",
+    // Whether the program reflects the prototype of an untyped value: a scan
+    // of the sources, computed again when needed.
+    "dynamicPrototypeReflectionCache",
     "nanCodedReads",
     // Which bindings a `new Proxy(binding, …)` uses as its target: a pure
     // scan of the program's modules, computed on first ask and recomputed
@@ -7576,6 +7650,7 @@ export class Lowerer {
     "declarationTwinSymbols",
     "declarationTwinRouted",
     "socketEncodingReachable",
+    "stdinEncodingReachable",
     "thenablesMayBeDefined",
     "unixListenReachable",
     "streamPropMutatedSyms",
@@ -8774,6 +8849,9 @@ export class Lowerer {
     this.ffiErrorSymbols = mode.ffiErrorSymbols ?? null;
     this.ffiImports = mode.ffiImports ?? [];
     this.forkTargets = mode.forkTargets ?? [];
+    this.entryReachedByProgram = [...(mode.moduleEdges?.values() ?? [])].some((edges) =>
+      edges.some((edge) => edge.dep.fileName === entry.fileName),
+    );
     this.frontendServices = mode.frontendServices;
     this.admittedOpinions = mode.admittedOpinions ?? [];
     this.inlineRequireCycleCalls = mode.inlineRequireCycleCalls ?? new Set();
@@ -15767,6 +15845,7 @@ export class Lowerer {
           ts.isArrayLiteralExpression(node) ||
           ts.isDeleteExpression(node) ||
           ts.isForOfStatement(node) ||
+          ts.isForInStatement(node) ||
           ts.isArrayBindingPattern(node) ||
           ts.isPrefixUnaryExpression(node) ||
           ts.isPostfixUnaryExpression(node)
@@ -17825,6 +17904,7 @@ export class Lowerer {
     // (caught-value and class dispatch); key-order notes follow the record
     // literals they rebuild until the witness pass has read them.
     observeRecordLiteralRebuilds((from, to) => this.keyOrder.follow(from, to));
+    this.libraryBuild = extraRoots !== undefined;
     this.deferredModuleInitializers = new DeferredModuleInitializers();
     const parts = this.splitFiles();
     this.narrowing.setFiles(parts.map((fp) => fp.sf));
@@ -18938,6 +19018,7 @@ export class Lowerer {
         "socket-encoding-reachable",
         JSON.stringify(describeFactValue(this.socketEncodingReachable)),
       ],
+      ["stdin-encoding-reachable", JSON.stringify(describeFactValue(this.stdinEncodingReachable))],
       ["unix-listen-reachable", JSON.stringify(describeFactValue(this.unixListenReachable))],
       ["patches-stdio", JSON.stringify(describeFactValue(this.patchesStdio))],
       ["patches-hrtime", JSON.stringify(describeFactValue(this.patchesHrtime))],

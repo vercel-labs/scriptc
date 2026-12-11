@@ -51,7 +51,7 @@ import {
 import { isJsSourceFile, locOf } from "../program.js";
 import { newFnCtx, own } from "./lowerer.js";
 import { appendImplicitUndefinedReturn } from "./function-returns.js";
-import { bufEncoding, knownBufEncoding } from "./containers/bytes.js";
+import { bufEncoding, knownBufEncoding, lowerEncodingArgument } from "./containers/bytes.js";
 import { tryLowerExpression } from "./expressions/try-lower-expression.js";
 import { sideEffectFreeOptionValue } from "./surfaces.js";
 import { lowerDynObjectLiteral } from "./expressions/object-literals.js";
@@ -9680,12 +9680,12 @@ export function lowerStreamMethodCall(
         "one literal encoding is the supported form",
       );
     }
-    const enc = bufEncoding(lowerer, "setEncoding", args[0]!);
+    const enc = lowerEncodingArgument(lowerer, args[0]!);
     const receiver = streamReceiverExpr(lowerer, access.expression);
     return {
       kind: "libCall",
       fn: "readable.setEncoding",
-      args: [receiver, strLit(enc, loc)],
+      args: [receiver, enc],
       type: receiver.type,
       loc,
     };

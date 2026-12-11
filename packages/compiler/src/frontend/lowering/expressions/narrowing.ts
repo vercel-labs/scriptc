@@ -72,7 +72,6 @@ import { nodeThrowExpr, strLit, varRef } from "../../../ir/build.js";
 import { throwTypeError } from "../primitive-throws.js";
 import { InternalCompilerError } from "../../../errors.js";
 import {
-  hasClassPayload,
   runtimeOptionalAssertionErases,
   runtimeOptionalLocalOf,
   runtimeOptionalUseOf,
@@ -2617,21 +2616,12 @@ export function lowerAsExpression(
       // undefined arm stays undefined, as in Node.
       if (classInstanceOrAbsent(lowerer, inner.type) && lowerer.classImplementedProtocol(targetTs0))
         return lowerer.coerceInto(expr, inner, DYN);
-      const sourceShape =
-        inner.type.kind === "record" ? lowerer.shapes.get(inner.type.shapeId) : undefined;
-      if (
-        hasClassPayload(lowerer, inner.type) ||
-        (sourceShape && shapeHasAccessorSlots(sourceShape))
-      ) {
-        lowerer.unsupported(
-          "SC1090",
-          expr,
-          "opaque structural views of classes or accessor records (name the property's concrete type to retain native accessor dispatch)",
-        );
-      }
       const boxed = lowerer.coerceInto(expr, inner, DYN);
       // Only references box live; a scalar or unit source (`value as
-      // unknown as View`) is an ordinary snapshot.
+      // unknown as View`) is an ordinary snapshot. A class instance boxes
+      // live too: the view denotes the instance, so its fields, accessors
+      // and methods answer through the class, and an assignment through the
+      // view runs the setter.
       const seen = new Set<string>();
       const live = (type: IrType): boolean => {
         if (

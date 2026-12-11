@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/for-of-index-signature-literal-target.ts"
+ ],
+ "diags": []
+}

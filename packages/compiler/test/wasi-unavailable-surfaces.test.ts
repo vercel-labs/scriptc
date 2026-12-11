@@ -35,6 +35,17 @@ test("a wasm32-wasi build refuses the WebSocket client", async () => {
   expect(diagnostics[0]).toMatch(/^SC3002: .*network sockets/);
 });
 
+test("a wasm32-wasi build refuses WebAssembly's stack switching", async () => {
+  const diagnostics = await wasiDiagnostics(`
+    const suspending = new WebAssembly.Suspending(() => Promise.resolve(1));
+    const promising = WebAssembly.promising(() => 1);
+    const value = WebAssembly.promising;
+    console.log(suspending, promising, value);
+  `);
+  expect(diagnostics.length).toBeGreaterThan(0);
+  for (const diagnostic of diagnostics) expect(diagnostic).toMatch(/^SC3002: .*WebAssembly API/);
+});
+
 test("a wasm32-wasi build refuses fsPromises.watch", async () => {
   const diagnostics = await wasiDiagnostics(`
     import { watch } from "node:fs/promises";

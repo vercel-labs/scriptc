@@ -1520,6 +1520,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "wasm.valueOf": "scr_wasm_value_of",
   "wasm.suspendingNew": "scr_wasm_suspending_new",
   "wasm.promising": "scr_wasm_promising",
+  "wasm.notConstructor": "scr_wasm_not_constructor",
   "wasm.function": "scr_wasm_function",
   "wasm.namespace": "scr_wasm_namespace",
   "wasm.globalView": "scr_wasm_global_view",

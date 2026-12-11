@@ -3066,12 +3066,16 @@ const RUNTIME_FEATURE_RULES = {
    * class (the lowering carries its index in `wasm.errorNew` and
    * `wasm.is`). Every other WebAssembly program keeps the default build. */
   wasmJspi: rule({
-    fns: ["wasm.promising", "wasm.suspendingNew"],
+    fns: ["wasm.promising", "wasm.suspendingNew", "wasm.notConstructor"],
     libCall: (node) =>
-      (node.fn === "wasm.errorNew" || node.fn === "wasm.is") &&
-      node.args.some(
-        (arg) => arg.kind === "numLit" && (arg.value === 8 || arg.value === 9),
-      ),
+      ((node.fn === "wasm.errorNew" || node.fn === "wasm.is") &&
+        node.args.some(
+          (arg) => arg.kind === "numLit" && (arg.value === 8 || arg.value === 9),
+        )) ||
+      // WebAssembly.promising read as a value (wasm.function's kind 3).
+      (node.fn === "wasm.function" &&
+        node.args[0]?.kind === "numLit" &&
+        node.args[0].value === 3),
   }),
   /** crypto.subtle importKey/sign/verify/digest and CryptoKey:
    * scr_webcrypto.c. A KeyObject's toCryptoKey on an untyped value

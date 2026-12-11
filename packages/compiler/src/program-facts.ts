@@ -269,6 +269,20 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     lowererFields: ["socketEncodingReachable"],
   },
   {
+    name: "stdin-encoding-reachable",
+    file: `${SRC}/frontend/lowering/builtins/process.ts`,
+    symbol: "stdinEncodingReachable",
+    source: "symbols",
+    scope: "program",
+    setBy:
+      "a `setEncoding` call whose receiver resolves to process.stdin (spelled, imported, or a const alias)",
+    gates:
+      "the chunk type of every inline, unannotated process.stdin `data` listener: `Buffer | string` checked-dynamic instead of Buffer",
+    narrower: "the listener's own stream, which is always the one process.stdin",
+    tracked: null,
+    lowererFields: ["stdinEncodingReachable"],
+  },
+  {
     name: "unix-listen-reachable",
     file: `${SRC}/frontend/lowering/lower-server.ts`,
     symbol: "unixListenReachable",
@@ -1083,6 +1097,11 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     "socket-encoding-reachable",
   ),
   decides("frontend/lowering/lower-server.ts#unixListenReachable", 2, "unix-listen-reachable"),
+  decides(
+    "frontend/lowering/builtins/process.ts#stdinEncodingReachable",
+    2,
+    "stdin-encoding-reachable",
+  ),
   scan(
     "frontend/lowering/lower-shared-modules.ts#sharedModulePlans",
     1,

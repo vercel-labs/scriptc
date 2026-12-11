@@ -405,6 +405,13 @@ export function effectiveRuntimeFeatures(
     // The JavaScript object model build's code is the dynamic tier's, so a
     // program with it links the dynamic-tier units too.
     dynTier: features.dynTier === true || jsObjectModel,
+    // scr_json.c's object model build (and scr_dyn_handle_props.c) reads a
+    // descriptor's inherited members through scr_dyn_inherited_read, which
+    // scr_dyn_invoke.c defines. A program can reach the object model through
+    // a JavaScript-only fact (a mutable buffer, a BigInt view, a handle's own
+    // properties) with no dyn feature of its own, so the object model links
+    // the dyn-invoke unit whichever fact named it.
+    dynInvoke: features.dynInvoke === true || jsObjectModel,
     streamDyn: features.streamDyn === true,
     handleProps: features.handleProps === true,
     childLifecycle: features.childLifecycle === true,

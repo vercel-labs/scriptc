@@ -198,9 +198,10 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   // word segmentation, over the packed ICU archive and its data file.
   // Every engine-free Intl form (the en-US fast paths, default grapheme
   // clusters) keeps its own unit and links none of this.
-  // scr_intl_icu_system.c is the same feature's other half on a host whose
-  // ICU is not in the pack: on macOS it opens the system libicucore and
-  // installs the packed data (it compiles to nothing elsewhere).
+  // scr_intl_icu_system.c is the same feature's other half for a pack that
+  // defines SCR_INTL_ICU_SYSTEM_LIBRARY (it takes ICU from the host): on
+  // macOS it opens the host libicucore and installs the packed data. It
+  // compiles to nothing in a pack that builds ICU, the macOS packs included.
   ["scr_intl.c", "intl"],
   ["scr_intl_icu_system.c", "intl"],
   ["scr_events.c", "events"],

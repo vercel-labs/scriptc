@@ -172,11 +172,7 @@ test("hashed number-key lookups probe inline and call the runtime only for wide 
     expect(helper).toContain("call ptr @sc_map_entry_f64_hashed(ptr %m, double %k)");
     // A key outside the direct index goes to the probe, whose small-map
     // branch tells a map with the index (field 16) from one without it.
-    expect(helper).toMatch(/br i1 %direct\.ok, label %slot, label %slow\n/);
-    // The direct index is keyed by the distance from a base kept before the
-    // table, and a map without one never loads it.
-    expect(helper).toContain("%off = fsub double %k, %bd");
-    expect(helper).toContain("%bi = load i64, ptr %bip");
+    expect(helper).toMatch(/br i1 %ix\d+, label %slot, label %slow\n/);
     expect(helper).not.toContain("dense.any");
     const hashed =
       /^define internal ptr @sc_map_entry_f64_hashed\(ptr %m, double %k\) align 64 noinline [^]*?^}/m.exec(
@@ -215,11 +211,9 @@ test("a key with an integer view tests the direct index on the integer", () => {
       /^define internal ptr @sc_map_entry_f64_int\(ptr %m, i64 %ki, double %k\)[^]*?^}/m.exec(
         integral.module,
       )![0];
-    // The offset from the table's base is compared unsigned, which also
-    // rejects keys below it; the hashed probe takes the integer and its
-    // double.
-    expect(helper).toContain("%offi = sub i64 %ki, %bi");
-    expect(helper).toContain("icmp ult i64 %offi, %nd");
+    // An unsigned compare also rejects negative keys; the hashed probe takes
+    // the integer and its double.
+    expect(helper).toContain("icmp ult i64 %ki, %nd");
     expect(helper).toContain(`getelementptr inbounds i32, ptr %dense, ${sz} %i`);
     expect(helper).toContain("call ptr @sc_map_entry_f64_hashed_int(ptr %m, i64 %ki, double %k)");
     expect(helper).toContain("br i1 %inside, label %slot, label %slow");

@@ -3,6 +3,7 @@ import { abortNeverThrow } from "./builtin-never-throw/abort.js";
 import { ahNeverThrow } from "./builtin-never-throw/ah.js";
 import { alsNeverThrow } from "./builtin-never-throw/als.js";
 import { arNeverThrow } from "./builtin-never-throw/ar.js";
+import { arrayNeverThrow } from "./builtin-never-throw/array.js";
 import { bytesNeverThrow } from "./builtin-never-throw/bytes.js";
 import { childNeverThrow } from "./builtin-never-throw/child.js";
 import { closureNeverThrow } from "./builtin-never-throw/closure.js";
@@ -70,6 +71,7 @@ export const NEVER_THROW_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   ...ahNeverThrow,
   ...alsNeverThrow,
   ...arNeverThrow,
+  ...arrayNeverThrow,
   ...bytesNeverThrow,
   ...childNeverThrow,
   ...closureNeverThrow,

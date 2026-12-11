@@ -29,6 +29,7 @@ import {
   arrayClassDeclaresMember,
   arrayClassMemberOwner,
   arrayClassReceiver,
+  lowerArrayClassConstructorNameRead,
   lowerArrayClassConstructorRead,
 } from "../builtins/array-classes.js";
 import { indexedUnionArms, lowerIndexedUnionMember } from "../indexed-unions.js";
@@ -879,6 +880,8 @@ export function lowerPropertyAccessExpr(
   }
   const heldLoaderMember = heldLoaderMemberThrow(lowerer, expr);
   if (heldLoaderMember !== null) return heldLoaderMember;
+  const arrayClassName = lowerArrayClassConstructorNameRead(lowerer, expr, loc);
+  if (arrayClassName !== null) return arrayClassName;
   const arrayClassConstructor = lowerArrayClassConstructorRead(lowerer, expr, loc);
   if (arrayClassConstructor !== null) return arrayClassConstructor;
   // `x.constructor`, `x.constructor.name` and a static read through
@@ -1941,8 +1944,11 @@ export function lowerPropertyAccessExpr(
     return iteratorResultValueRead(lowerer, handled, expr) ?? lowerer.maybeNarrow(handled, expr);
   }
   // `globalThis.crypto` is the WebCrypto object the bare `crypto` answers.
+  // An optional step off the global object (`globalThis?.crypto`) is the
+  // same read: the global object is never nullish, so the chain lowering
+  // admitted the guard (chainBlocked, not the raw token).
   if (
-    !expr.questionDotToken &&
+    !lowerer.chainBlocked(expr) &&
     stdlibGlobalNameOf(lowerer, expr.expression) === "globalThis" &&
     stdlibGlobalNameOf(lowerer, expr) === "crypto"
   ) {
@@ -1958,7 +1964,7 @@ export function lowerPropertyAccessExpr(
   // the global object (one the declarations type and Node 24 lacks, the
   // CommonJS module bindings) is not concerned: its member read answers
   // undefined where its bare name throws.
-  if (!expr.questionDotToken && !isJsSourceFile(ts.getSourceFileOfNode(expr))) {
+  if (!lowerer.chainBlocked(expr) && !isJsSourceFile(ts.getSourceFileOfNode(expr))) {
     const member = globalObjectMemberName(lowerer, expr);
     if (
       member !== null &&
@@ -1981,7 +1987,7 @@ export function lowerPropertyAccessExpr(
   // and one Node 24 does not define reads undefined. TypeScript sources
   // keep the SC2020 member fence below, like the bare form.
   if (
-    !expr.questionDotToken &&
+    !lowerer.chainBlocked(expr) &&
     stdlibGlobalNameOf(lowerer, expr.expression) === "globalThis" &&
     isJsSourceFile(ts.getSourceFileOfNode(expr))
   ) {

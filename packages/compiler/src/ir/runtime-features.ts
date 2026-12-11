@@ -1044,6 +1044,7 @@ const PROCESS_EVENT_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "process.stdioWriteStr",
   "stdin.nextChunk",
   "stdin.onData",
+  "stdin.onDataDyn",
   "stdin.onEnd",
   "stdin.onError",
   "stdin.onReadable",

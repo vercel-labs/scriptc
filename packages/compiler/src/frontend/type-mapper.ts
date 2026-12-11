@@ -11132,6 +11132,10 @@ export function withUnitArm(
   if (
     t.kind === "void" ||
     t.kind === "dyn" ||
+    // A generator takes a unit arm only in its iterable form: a synchronous
+    // generator over T that returns nothing and takes no .next() values.
+    // Any other generator has no union home beside a unit.
+    (t.kind === "generator" && iterableArmsElem([t, unit]) === null) ||
     // A bare unit field type cannot occur (units live only inside unions),
     // but guard against constructing a single-arm union from one.
     isUnitType(t)

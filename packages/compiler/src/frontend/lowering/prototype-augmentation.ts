@@ -28,7 +28,7 @@ import { isThisParameter, paramShapes, type ParamShape } from "./call-signatures
 import type { ClassInfo } from "./lower-classes.js";
 import type { Lowerer } from "./lowerer.js";
 import { constantStringKey } from "./constant-keys.js";
-import { DYN, type IrExpr, type IrType } from "../../ir/ir.js";
+import { DYN, type IrExpr, type IrType, typeEquals } from "../../ir/ir.js";
 import { PoisonError } from "./lowerer.js";
 import { locOf } from "../program.js";
 
@@ -49,11 +49,11 @@ export function registerPrototypeAugmentations(
       if (target === null) continue;
       const name = memberNameOf(lowerer, call.arguments.nodes[1]!);
       if (name === null) continue;
-      const fn = descriptorValueOf(call.arguments.nodes[2]!);
-      if (fn === null) continue;
+      const descriptor = descriptorValueOf(call.arguments.nodes[2]!);
+      if (descriptor === null) continue;
       const key = `${target.info.def.name}\0${name}`;
       seen.set(key, (seen.get(key) ?? 0) + 1);
-      if (!installs.has(key)) installs.set(key, { info: target.info, name, fn, call });
+      if (!installs.has(key)) installs.set(key, { info: target.info, name, ...descriptor, call });
     }
   }
   for (const [key, install] of installs) {
@@ -64,9 +64,50 @@ export function registerPrototypeAugmentations(
     const otherWrite = hasOtherWrite(lowerer, info, name, install.call, parts);
     const sig = memberSignature(lowerer, info, name, install.fn);
     if (sig === null) continue;
+    // Class collection checked every override against the methods known
+    // then; this member appeared after that. Every descendant that declares
+    // its own method keeps the vtable slot this promotion creates, so its
+    // ABI must be exactly the promoted one. A covariant return may be
+    // legal TypeScript (`unknown` narrowed to `number`) while its native
+    // ABI differs (dyn pointer vs double): a virtual call through the base
+    // type would pass the wrong representation. There is no adapter here,
+    // so such a program is refused rather than compiled unsafely.
+    for (const descendant of lowerer.classes.values()) {
+      if (descendant === info || !lowerer.isSubclassOf(descendant.def.name, info.def.name))
+        continue;
+      if (descendant.fields.has(name) || descendant.genericMethods?.has(name)) {
+        lowerer.unsupported(
+          "SC1090",
+          descendant.decl ?? install.call,
+          `installing '${name}' on '${info.def.name}' while '${descendant.def.name}' declares a conflicting field or generic method of that name`,
+        );
+      }
+      const own = descendant.methods.get(name);
+      if (own === undefined) continue;
+      const sameAbi =
+        !own.async &&
+        !sig.async &&
+        own.gen === undefined &&
+        own.abstract !== true &&
+        own.params.length === sig.params.length &&
+        own.params.every((param, index) => typeEquals(param.type, sig.params[index]!.type)) &&
+        typeEquals(own.ret, sig.ret);
+      if (!sameAbi) {
+        lowerer.unsupported(
+          "SC1090",
+          descendant.decl ?? install.call,
+          `installing '${name}' on '${info.def.name}' while '${descendant.def.name}' overrides it with a different native signature`,
+        );
+      }
+    }
     info.methods.set(name, sig);
     info.installedMethods ??= new Map();
     info.installedMethods.set(name, install.fn);
+    info.installedMethodAttributes ??= new Map();
+    info.installedMethodAttributes.set(name, {
+      writable: install.writable,
+      configurable: install.configurable,
+    });
     const def = info.def;
     if (!def.methods?.includes(name)) (def.methods ??= []).push(name);
     // The member's body lowers with the class: the reachability scan ran
@@ -101,6 +142,8 @@ interface Install {
   info: ClassInfo;
   name: string;
   fn: ts.FunctionExpression | ts.MethodDeclaration;
+  writable: boolean;
+  configurable: boolean;
   call: ts.CallExpression;
 }
 
@@ -153,38 +196,112 @@ function memberNameOf(lowerer: Lowerer, expr: ts.Expression): string | null {
   return constantStringKey(lowerer, e);
 }
 
+/** The ToBoolean value a descriptor flag expression has in every run of
+ * the program, or null when it is not a known constant. Parentheses,
+ * assertions, `satisfies`, `!`, and the short-circuit operators over
+ * constants keep their constant value; anything that can run code is
+ * unknown. */
+function constantBoolean(expr: ts.Expression): boolean | null {
+  let e = expr;
+  for (;;) {
+    if (
+      ts.isParenthesizedExpression(e) ||
+      ts.isAsExpression(e) ||
+      ts.isSatisfiesExpression(e) ||
+      ts.isNonNullExpression(e) ||
+      ts.isTypeAssertion(e)
+    ) {
+      e = e.expression;
+      continue;
+    }
+    break;
+  }
+  if (e.kind === ts.SyntaxKind.TrueKeyword) return true;
+  if (e.kind === ts.SyntaxKind.FalseKeyword || e.kind === ts.SyntaxKind.NullKeyword) return false;
+  if (ts.isNumericLiteral(e)) return Number(e.text) !== 0;
+  if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) return e.text.length > 0;
+  if (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.ExclamationToken) {
+    const operand = constantBoolean(e.operand);
+    return operand === null ? null : !operand;
+  }
+  if (ts.isBinaryExpression(e)) {
+    const op = e.operatorToken.kind;
+    if (op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.BarBarToken) {
+      const left = constantBoolean(e.left);
+      if (left === null) return null;
+      const isAnd = op === ts.SyntaxKind.AmpersandAmpersandToken;
+      if (left !== isAnd) return left;
+      return constantBoolean(e.right);
+    }
+  }
+  return null;
+}
+
+/** A literal that runs nothing when the descriptor is evaluated. */
+function sideEffectFreeLiteral(expr: ts.Expression): boolean {
+  const e = withoutParenthesesAsSatisfiesNonNull(expr);
+  switch (e.kind) {
+    case ts.SyntaxKind.TrueKeyword:
+    case ts.SyntaxKind.FalseKeyword:
+    case ts.SyntaxKind.NullKeyword:
+    case ts.SyntaxKind.NumericLiteral:
+    case ts.SyntaxKind.StringLiteral:
+      return true;
+    default:
+      return ts.isNoSubstitutionTemplateLiteral(e);
+  }
+}
+
 /** The installed function of a plain data descriptor, or null for
  * accessors, computed keys, enumerable members and non-function values. */
-function descriptorValueOf(
-  expr: ts.Expression,
-): ts.FunctionExpression | ts.MethodDeclaration | null {
+function descriptorValueOf(expr: ts.Expression): {
+  fn: ts.FunctionExpression | ts.MethodDeclaration;
+  writable: boolean;
+  configurable: boolean;
+} | null {
   const e = withoutParenthesesAsSatisfiesNonNull(expr);
   if (!ts.isObjectLiteralExpression(e)) return null;
   let value: ts.FunctionExpression | ts.MethodDeclaration | null = null;
+  let writable = false;
+  let configurable = false;
   for (const property of e.properties.nodes) {
     if (ts.isSpreadAssignment(property) || ts.isShorthandPropertyAssignment(property)) return null;
     if (ts.isAccessor(property)) return null;
     if (ts.isMethodDeclaration(property)) {
       if (property.asteriskToken !== undefined || property.name === undefined) return null;
       if (!ts.isIdentifier(property.name) && !ts.isStringLiteralLike(property.name)) return null;
-      if (property.name.text !== "value") continue;
+      if (property.name.text !== "value") return null;
       value = property;
       continue;
     }
     if (!ts.isPropertyAssignment(property) || ts.isComputedPropertyName(property.name)) return null;
     const name = property.name.text;
     if (name === "get" || name === "set") return null;
-    if (name === "enumerable") {
-      if (property.initializer.kind !== ts.SyntaxKind.FalseKeyword) return null;
+    if (name === "value") {
+      const fn = withoutParenthesesAsSatisfiesNonNull(property.initializer);
+      if (!ts.isFunctionExpression(fn) || fn.name !== undefined || fn.asteriskToken !== undefined)
+        return null;
+      value = fn;
       continue;
     }
-    if (name !== "value") continue;
-    const fn = withoutParenthesesAsSatisfiesNonNull(property.initializer);
-    if (!ts.isFunctionExpression(fn) || fn.name !== undefined || fn.asteriskToken !== undefined)
-      return null;
-    value = fn;
+    // The other descriptor fields are evaluated when the call runs. The
+    // promotion drops that evaluation, so an effectful expression keeps the
+    // ordinary defineProperty lowering.
+    if (name === "enumerable") {
+      // An enumerable member is not modeled: only false promotes.
+      if (constantBoolean(property.initializer) !== false) return null;
+      continue;
+    }
+    if (name !== "configurable" && name !== "writable") {
+      if (!sideEffectFreeLiteral(property.initializer)) return null;
+      continue;
+    }
+    const flag = constantBoolean(property.initializer);
+    if (flag === null) return null;
+    if (name === "configurable") configurable = flag;
+    else writable = flag;
   }
-  return value;
+  return value === null ? null : { fn: value, writable, configurable };
 }
 
 /** The merged interface's call signature as the method's ABI. */
@@ -235,9 +352,18 @@ export function lowerObservedInstalledMemberCall(
   const boxed = receiver.type.kind === "dyn" ? receiver : lowerer.coerceToExpected(receiver, DYN);
   if (boxed.type.kind !== "dyn") return null;
   const loc = locOf(call);
+  // The receiver expression evaluates once; the member read and the call
+  // both name the same value.
+  const receiverLocal = lowerer.declareHiddenLocal("%installedReceiver", DYN);
+  const receiverRef = (): IrExpr => ({
+    kind: "varRef",
+    localId: receiverLocal.id,
+    type: DYN,
+    loc,
+  });
   const callee: IrExpr = {
     kind: "dynKeyGet",
-    value: boxed,
+    value: receiverRef(),
     key: { kind: "strLit", value: access.name.text, type: { kind: "string" }, loc },
     type: DYN,
     loc,
@@ -245,14 +371,22 @@ export function lowerObservedInstalledMemberCall(
   const invoked: IrExpr = {
     kind: "dynCall",
     callee,
-    receiver: boxed,
+    receiver: receiverRef(),
     calleeName: ts.getTextOfNode(access),
     args: call.arguments.nodes.map((argument) => lowerer.lowerExprExpecting(argument, DYN)),
     type: DYN,
     loc,
   };
   const resultType = lowerer.irTypeOf(call);
-  return resultType.kind === "void" ? invoked : lowerer.coerceInto(call, invoked, resultType);
+  const result =
+    resultType.kind === "void" ? invoked : lowerer.coerceInto(call, invoked, resultType);
+  return {
+    kind: "seqExpr",
+    stmts: [{ kind: "varDecl", localId: receiverLocal.id, init: boxed, loc }],
+    result,
+    type: result.type,
+    loc,
+  };
 }
 
 /** Whether the program names the same prototype member anywhere but at

@@ -2192,8 +2192,21 @@ void scr_dyn_obj_set(ScrDyn *obj, const char *key, size_t key_len, ScrDyn *value
 void scr_dyn_fn_set_prop(ScrDyn *function, const char *key, size_t key_len, ScrDyn *value);
 void scr_dyn_obj_set_field(ScrDyn *obj, const char *key, size_t key_len, ScrDyn *value);
 ScrDyn *scr_dyn_define_property(ScrDyn *target, ScrDyn *key, ScrDyn *descriptor);
+/* The same operation for the internal callers that carry a
+ * Reflect.defineProperty result (scr_dyn_reflect_define_property and the
+ * handle hooks' table definition): a definition the target or a trap REFUSES
+ * sets `rejected` and keeps its TypeError pending, while every other failure
+ * (an invalid descriptor, an unsupported target, a user getter's or a trap's
+ * own error) does not. `rejected` is NULL when the caller reports every
+ * failure by throwing. */
+ScrDyn *scr_dyn_define_property_impl(ScrDyn *target, ScrDyn *key, ScrDyn *descriptor,
+                                     bool *rejected);
 /* The same, where the descriptor may be any object (scr_dyn_descriptor_snapshot). */
 ScrDyn *scr_dyn_define_property_shapes(ScrDyn *target, ScrDyn *key, ScrDyn *descriptor);
+/* Reflect.defineProperty: the Object.defineProperty operation, answering true
+ * or false, and throwing only the failures a rejected definition does not
+ * cover (an invalid descriptor, an unsupported target, a user getter). */
+bool scr_dyn_reflect_define_property(ScrDyn *target, ScrDyn *key, ScrDyn *descriptor);
 /* ToPropertyDescriptor of any object: a plain object holding the present
  * fields as own data properties (+1), or NULL with an exception pending. */
 ScrDyn *scr_dyn_descriptor_snapshot(const ScrDyn *descriptor);
@@ -3067,8 +3080,11 @@ typedef struct ScrDynHandleOps {
    * properties, `descriptor` read as any descriptor object: the class
    * applies the definition (an added property, or a class accessor's
    * identity rule) or raises Node's TypeError. True when handled (defined
-   * or threw); false to leave the definition to the ordinary path. */
-  bool (*define_own)(void *h, const char *key, size_t key_len, ScrDyn *descriptor);
+   * or threw); false to leave the definition to the ordinary path.
+   * `rejected` marks a TypeError that reports a REJECTED definition (one
+   * Reflect.defineProperty answers false for); NULL when the caller reports
+   * every failure by throwing. */
+  bool (*define_own)(void *h, const char *key, size_t key_len, ScrDyn *descriptor, bool *rejected);
   /* The properties a program set on the handle as a checked object
    * (Node's expando), borrowed; NULL when it has none. The WebIDL stream
    * classes keep their expando here; own-property reflection reads its
@@ -3105,7 +3121,11 @@ typedef struct ScrDynHandlePropsHooks {
   bool (*has_own)(const ScrDyn *handle, const ScrStr *key, bool enumerable_only, bool *out);
   bool (*delete_key)(ScrDyn *handle, const ScrStr *key, bool strict);
   bool (*own_descriptor)(ScrDyn *handle, ScrDyn *key, ScrDyn **out);
-  bool (*define)(ScrDyn *handle, ScrDyn *key, ScrDyn *descriptor, ScrDyn **out);
+  /* The same definition for a handle's table. `rejected` carries the
+   * Reflect.defineProperty result into the table's definition (see
+   * ScrDynHandleOps.define_own); NULL when the caller reports every failure
+   * by throwing. */
+  bool (*define)(ScrDyn *handle, ScrDyn *key, ScrDyn *descriptor, ScrDyn **out, bool *rejected);
   bool (*own_names)(const ScrDyn *handle, ScrDyn **out);
   /* The ScrObjWalk modes private to scr_json.c: keys 0, values 1, entries 2. */
   bool (*objwalk)(const ScrDyn *handle, int mode, ScrDyn **out);
@@ -3483,6 +3503,17 @@ const char *scr_dyn_inspect_lite(const ScrDyn *v, char *buf, size_t cap);
  * "Received" half of the empty-view ERR_INVALID_ARG_VALUE messages (+1). */
 ScrStr *scr_dyn_empty_view_inspect(const ScrDyn *value);
 ScrStr *scr_str_inspect_quoted(const ScrStr *s, bool truncate);
+/* The same rendering with util.inspect's default layout (10000-unit input
+ * cap before quote selection, ` +\n  ` joins for a multi-line value, the
+ * "N more characters" trailer, then the 128-unit cap) — the whole of
+ * ERR_INVALID_ARG_VALUE's "Received" tail for a string. */
+ScrStr *scr_str_inspect_value(ScrStr *s);
+/* util.inspect(s) over the program's util.inspect.defaultOptions, which
+ * scr_str_inspect_value uses in place of the built-in layout. The inspect
+ * unit stores it when the program first reads defaultOptions, the only way
+ * those options can differ, so a program that never did links no inspect
+ * code for it. NULL until then. */
+extern SCR_TL ScrStr *(*scr_str_inspect_value_hook)(ScrStr *s);
 /* A ladder's post-validation refuse: throws the compiler-rendered SC2020
  * statement-fence text verbatim (Node's validation errors run first). */
 SCR_COLD void scr_throw_lowering_fence(const ScrStr *msg);
@@ -3520,6 +3551,7 @@ void scr_dyn_trace_v(void *d, ScrTraceVisit visit, void *ctx);
 
 #ifdef SCR_RC_AUDIT
 long scr_dyn_live_count(void);
+long scr_dyn_alloc_count(void);
 #endif
 
 /* Checked-object primitives the dynamic tier's inline caches build on

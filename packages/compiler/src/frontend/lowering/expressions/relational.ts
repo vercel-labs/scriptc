@@ -1379,13 +1379,12 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
         loc,
       );
     }
-    // `this instanceof Glob` in a JavaScript constructor function: the
-    // function's prototype against the value's prototype chain.
-    if (
-      constructor?.type.kind === "func" &&
-      isJsSourceFile(ts.getSourceFileOfNode(expr)) &&
-      lowerer.dynConvertible(constructor.type)
-    ) {
+    // `value instanceof F` for a function value (a typed function
+    // declaration or expression included): Node's OrdinaryHasInstance over
+    // the function's CURRENT `prototype` — a writable slot a program may
+    // replace, so the answer comes from the value at run time, never from
+    // the static class graph.
+    if (constructor?.type.kind === "func" && lowerer.dynConvertible(constructor.type)) {
       const value = lowerer.coerceInto(expr.left, lowerer.lowerExpr(expr.left), DYN);
       return {
         kind: "libCall",

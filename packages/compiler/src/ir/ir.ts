@@ -4367,6 +4367,23 @@ export type IrExpr =
       type: IrType;
       loc: SrcLoc;
     }
+  /** Array conversion of `value` (an array of the record type at arm `tag`
+   * of union `unionId`) into an array of that union (`type`). Where the
+   * union's values are the arm pointers themselves (a shape, class or
+   * single-pointer union with no cycle-carrying arm) the result is the very
+   * same array, its elements already the union's values: array identity and
+   * element identity both hold, as the erased cast does in Node.js. Every
+   * other case calls `fallback` (a lifted `%arr.width` helper) and copies.
+   * Owned (+1). Never throws where it shares the array. */
+  | {
+      kind: "arrayRetype";
+      unionId: string;
+      tag: number;
+      value: IrExpr;
+      fallback: string;
+      type: IrType;
+      loc: SrcLoc;
+    }
   /** Strict identity comparison between a function arm of a union and a
    * function value with a potentially different static signature. This is
    * non-coercing: closures share one pointer representation, but the value

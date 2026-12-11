@@ -749,7 +749,16 @@ function reflectedMethodValue(
   if (!staticMethod) {
     const installed = info.installedMethods?.get(method);
     if (installed !== undefined) {
-      const cached = (info.prototypeMethodValues ??= new Map()).get(method);
+      // Written as its own statements rather than
+      // `(x ??= new Map()).get(...)`: the self-hosted frontend fences a Map
+      // method call on a receiver it cannot prove is a map, and this
+      // compiler compiles its own source.
+      let cachedValues = info.prototypeMethodValues;
+      if (cachedValues === undefined) {
+        cachedValues = new Map();
+        info.prototypeMethodValues = cachedValues;
+      }
+      const cached = cachedValues.get(method);
       if (cached !== undefined) return cached;
       const key = `${info.def.name}\0${method}`;
       if (!installedValuesInProgress.has(key)) {
@@ -757,7 +766,7 @@ function reflectedMethodValue(
         try {
           const value = classMethodValue(lowerer, installed, info, method, locOf(installed));
           if (value !== null) {
-            info.prototypeMethodValues.set(method, value);
+            cachedValues.set(method, value);
             return value;
           }
         } finally {

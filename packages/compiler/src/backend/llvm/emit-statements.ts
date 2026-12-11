@@ -799,7 +799,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
           if (acc === "ref" && isRefCounted(elem)) {
             const old = B.tmp();
             B.line(`${old} = inttoptr i64 ${raw} to ptr`);
-            emitter.releaseHeap(old, elem);
+            emitter.releaseArrayElem(arr.name, old, elem);
           }
         }
         B.br(done);

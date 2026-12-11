@@ -578,6 +578,7 @@ export class ReferenceWrites {
       case "unionIsTag":
       case "unionWrap":
       case "unionRetype":
+      case "arrayRetype":
       case "downcast":
       case "upcast":
       case "instanceOf":

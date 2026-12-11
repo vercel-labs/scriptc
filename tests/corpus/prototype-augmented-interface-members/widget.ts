@@ -7,3 +7,7 @@ export class Widget {
     return `widget ${this.value}`;
   }
 }
+
+export class Plain {
+  value = 2;
+}

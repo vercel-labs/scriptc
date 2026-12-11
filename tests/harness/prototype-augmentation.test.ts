@@ -153,3 +153,84 @@ console.log(proxied.boost(2));
       "a Proxy over a class instance",
     );
 });
+
+function countCalls(ir: string, callee: string): number {
+  let count = 0;
+  const walk = (node: unknown): void => {
+    if (Array.isArray(node)) {
+      for (const entry of node) walk(entry);
+      return;
+    }
+    if (node === null || typeof node !== "object") return;
+    const record = node as Record<string, unknown>;
+    if (record["kind"] === "call" && record["callee"] === callee) count += 1;
+    for (const value of Object.values(record)) walk(value);
+  };
+  walk(JSON.parse(ir));
+  return count;
+}
+
+test("a replaced installed member evaluates a side-effecting receiver once", async () => {
+  const ir = await emitIr({
+    "main.ts": `
+class W { v = 1; }
+interface W { hit(): number; }
+Object.defineProperty(W.prototype, "hit", {
+  value: function (this: W) { return this.v; },
+});
+const w = new W();
+(W.prototype as any).hit = function (this: W) { return this.v + 10; };
+function pick(): W { return w; }
+console.log(pick().hit());
+`,
+  });
+  expect(countCalls(ir, "pick")).toBe(1);
+});
+
+test("an effectful descriptor keeps its evaluation", async () => {
+  const ir = await emitIr({
+    "main.ts": `
+class W {}
+interface W { tagged(): void; }
+Object.defineProperty(W.prototype, "tagged", {
+  value: function (this: W): void {},
+  configurable: (console.log("descriptor effect"), true),
+});
+`,
+  });
+  expect(ir).toContain("descriptor effect");
+});
+
+test("a promoted member with a covariant override of a different native ABI is refused", async () => {
+  // Base returns unknown (checked-dynamic ABI), derived returns number
+  // (double ABI). A virtual call through Base would pass the wrong
+  // representation, so promotion is refused instead of compiling it.
+  const outDir = mkdtempSync(join(tmpdir(), "scriptc-prototype-augmentation-covariant-"));
+  const entry = join(outDir, "main.ts");
+  writeFileSync(
+    entry,
+    `
+class Base { tag = 1; }
+interface Base { value(): unknown; }
+Object.defineProperty(Base.prototype, "value", {
+  value: function (this: Base): unknown { return this.tag; },
+  configurable: true,
+});
+class Derived extends Base {
+  value(): number { return 2; }
+}
+const base: Base = new Derived();
+console.log(base.value());
+`,
+  );
+  const result = await compile(entry, {
+    outputKind: "ir",
+    outDir,
+    outPath: join(outDir, "main.ir"),
+  });
+  expect(result.ok).toBe(false);
+  if (!result.ok)
+    expect(result.diagnostics.map((d) => d.message).join("\n")).toContain(
+      "overrides it with a different native signature",
+    );
+});

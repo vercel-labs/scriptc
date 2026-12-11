@@ -34,12 +34,14 @@ function facts(module: IrModule): {
   dynIsClass: number;
   dynIsClassValue: number;
   classEnvironmentReads: number;
+  hasInstanceCalls: number;
 } {
   const out = {
     instanceOf: [] as string[],
     dynIsClass: 0,
     dynIsClassValue: 0,
     classEnvironmentReads: 0,
+    hasInstanceCalls: 0,
   };
   const walk = (value: unknown): void => {
     if (value === null || typeof value !== "object") return;
@@ -53,6 +55,7 @@ function facts(module: IrModule): {
     if (node["kind"] === "libCall" && node["fn"] === "array.dynIsClass") out.dynIsClass += 1;
     if (node["kind"] === "libCall" && node["fn"] === "array.dynIsClassValue")
       out.dynIsClassValue += 1;
+    if (node["kind"] === "libCall" && node["fn"] === "bytes.instanceOf") out.hasInstanceCalls += 1;
     if (node["kind"] === "fieldGet" && String(node["field"]).startsWith("%classEnvironment:"))
       out.classEnvironmentReads += 1;
     for (const child of Object.values(node)) walk(child);
@@ -192,4 +195,23 @@ console.log(rec.constructor.name);
 `);
   const seen = facts(module);
   expect(seen.classEnvironmentReads).toBeGreaterThan(0);
+});
+
+test("a static Symbol.hasInstance hook answers before the class test", async () => {
+  const module = await lower(`
+function make() {
+  class Rec extends Array<number> {
+    static [Symbol.hasInstance](value: unknown) {
+      return false;
+    }
+  }
+  return { rec: new Rec(), Rec };
+}
+const a = make();
+console.log(a.rec instanceof a.Rec, (a.rec as any) instanceof a.Rec);
+`);
+  const seen = facts(module);
+  // Node asks the constructor's hook first; the test goes through the
+  // checked-dynamic instance test that calls it.
+  expect(seen.hasInstanceCalls).toBeGreaterThan(0);
 });

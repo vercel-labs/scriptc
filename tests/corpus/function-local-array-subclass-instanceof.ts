@@ -68,6 +68,34 @@ const plainArray: number[] = [];
 console.log("order", plainArray instanceof classValue(), evaluations);
 console.log("order-own", a.rec instanceof classValue(), evaluations);
 
+// A static Symbol.hasInstance hook answers before the class test, as in Node.
+function hooked() {
+  class Reject extends Array<number> {
+    static [Symbol.hasInstance](value: unknown) {
+      return false;
+    }
+  }
+  class Accept extends Array<number> {
+    static [Symbol.hasInstance](value: unknown) {
+      return Array.isArray(value);
+    }
+  }
+  const reject = new Reject();
+  const list: Reject[] = [reject];
+  const first: Reject | undefined = list[0];
+  return {
+    reject,
+    Accept,
+    Reject,
+    // A union arm still asks the hook.
+    isFirst: (value: Reject | undefined) => value !== undefined && value instanceof Reject,
+  };
+}
+const h = hooked();
+console.log("hook-reject", h.reject instanceof h.Reject, (h.reject as any) instanceof h.Reject);
+console.log("hook-accept", ([] as any) instanceof h.Accept, h.reject instanceof h.Accept);
+console.log("hook-union", h.isFirst(h.reject));
+
 // `x.constructor` of an instance a factory returned.
 console.log("constructor", a.rec.constructor.name, a.rec.constructor === a.rec.constructor);
 console.log("constructor-other", a.rec.constructor === b.rec.constructor);

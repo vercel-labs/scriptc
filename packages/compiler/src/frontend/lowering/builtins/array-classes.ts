@@ -18,10 +18,13 @@ import { boundedArrayHofHelper } from "../containers/array-callbacks.js";
 import {
   findGenericMethodOn,
   lowerClassGenericMethodCall,
+  classDeclaresHasInstanceHook,
+  staticHasInstanceHookMembers,
   storedClassValueType,
   type ClassInfo,
 } from "../lower-classes.js";
 import { extendsElementOf } from "../../heritage-elements.js";
+import { checkedClassInstanceOf } from "../class-construction.js";
 import { isClassCallback } from "../class-callbacks.js";
 import { isSafeToRepeat } from "../expressions/evaluation-safety.js";
 import { mapExprChildren, mapStmtChildren } from "../../../ir/traverse.js";
@@ -544,6 +547,26 @@ export function lowerArrayClassInstanceOf(
     local = held.local;
   }
   const value = lowerer.lowerExpr(expr.left);
+  // Node asks the constructor's `Symbol.hasInstance` hook first and uses
+  // OrdinaryHasInstance only when there is none. A class that declares a
+  // static hook (its bases included) answers through the hook, whatever the
+  // operand is, so the hook runs before the class test below.
+  const hook =
+    info !== null
+      ? classDeclaresHasInstanceHook(info)
+      : decl !== undefined &&
+        ts.isClassLikeDeclaration(decl) &&
+        declaredHasInstanceHook(lowerer, decl);
+  if (hook) {
+    const classValue = hookClassValue(lowerer, className, expr.right);
+    return checkedClassInstanceOf(
+      lowerer,
+      lowerer.coerceInto(expr.left, value, DYN),
+      lowerer.coerceToExpected(classValue, DYN),
+      instanceOfRefusal(expr),
+      loc,
+    );
+  }
   // Every evaluation of a function-local class creates its own class, so the
   // declaration-wide class test alone accepts an instance another evaluation
   // built. The instance carries the class value of the evaluation that made
@@ -635,6 +658,39 @@ function heldArrayClass(
       ? uncollectedLocalArraySubclass(lowerer, decl)
       : null;
   return uncollected === null ? null : { className: uncollected, local: true, info: null };
+}
+
+/** Whether a class declaration or a base it names declares a static
+ * `Symbol.hasInstance` member. */
+function declaredHasInstanceHook(lowerer: Lowerer, decl: ts.ClassLikeDeclaration): boolean {
+  let current: ts.ClassLikeDeclaration | undefined = decl;
+  for (let depth = 0; current !== undefined && depth < 64; depth++) {
+    if (staticHasInstanceHookMembers(lowerer, current).length > 0) return true;
+    const heritage = extendsElementOf(current)?.expression;
+    if (heritage === undefined) return false;
+    let expression: ts.Expression = heritage;
+    while (ts.isParenthesizedExpression(expression)) expression = expression.expression;
+    if (!ts.isIdentifier(expression)) return false;
+    const base = lowerer.resolveValueSymbol(expression)?.valueDeclaration;
+    current = base !== undefined && ts.isClassLikeDeclaration(base) ? base : undefined;
+  }
+  return false;
+}
+
+/** The class value an `instanceof` against a hook-bearing class calls. */
+function hookClassValue(lowerer: Lowerer, className: string, right: ts.Expression): IrExpr {
+  const type: IrType = { kind: "classval", className };
+  const value = lowerer.lowerExpr(right);
+  return value.type.kind === "classval" ? value : lowerer.coerceToExpected(value, type);
+}
+
+/** Node's refusal when the right operand of `instanceof` is a native
+ * constructor the hook call cannot reach (the same text relational.ts
+ * builds for its hook paths). */
+function instanceOfRefusal(expr: ts.BinaryExpression): string {
+  const at = locOf(expr);
+  const line = ts.getLineAndCharacterOfPosition(ts.getSourceFileOfNode(expr), at.start).line + 1;
+  return `instanceof against this native constructor [SC1090 at ${at.file}:${line}]`;
 }
 
 /** The mangled name of a class declared inside a function that extends

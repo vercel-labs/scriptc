@@ -1,0 +1,17 @@
+{
+  "profile_format": 1,
+  "name": "util-compare",
+  "entry": "lib.ts",
+  "emission": "llvm",
+  "abi": {
+    "prefix": "uc_",
+    "init_symbol": "uc_init",
+    "sink_register_symbol": "uc_set_panic_sink",
+    "collect_symbol": "uc_collect",
+    "result_reset_symbol": null
+  },
+  "exports": [
+    { "export": "same", "symbol": "uc_same", "params": [], "returns": "bool" },
+    { "export": "different", "symbol": "uc_different", "params": [], "returns": "bool" }
+  ]
+}

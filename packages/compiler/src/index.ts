@@ -2848,6 +2848,10 @@ function libraryNativeFeatures(mod: IrModule, backend: "llvm"): EarlyLibraryNati
   // scr_dyn_inherited_read (scr_dyn_invoke.c), so a program that reaches the
   // object model through a JavaScript-only fact links that unit too.
   out.dynInvoke = features.dynInvoke || jsObjectModelFact(features);
+  // Native util parsing and comparison select scr_util.c and
+  // scr_util_compare.c; the archive must carry both or the embedder's link
+  // fails on scr_util_is_deep_strict_equal.
+  out.parseArgs = features.parseArgs;
   if (features.recordSourceGet) out.recordSourceGet = true;
   if (features.arrJoinStr) out.arrJoinStr = true;
   if (features.dynBuffer) out.dynBuffer = true;
@@ -2978,6 +2982,10 @@ async function compileLibraryNative(
   if (features.classTestPrototype === true) archiveOptions.classTestPrototype = true;
   if (features.mutableBuffers === true) archiveOptions.mutableBuffers = true;
   if (features.fnMemberProps === true) archiveOptions.fnMemberProps = true;
+  // A library whose program calls util.isDeepStrictEqual (or another util
+  // entry) names the comparison unit; the archive must carry it or the
+  // embedder's link fails on the symbol.
+  if (features.parseArgs === true) archiveOptions.parseArgs = true;
   if (packTarget !== null) await compilePackedLibrary(archiveOptions, packTarget);
   else await compileExternalCLibrary(archiveOptions);
 }

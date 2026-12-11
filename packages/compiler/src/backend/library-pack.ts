@@ -68,7 +68,11 @@ export function libraryArchiveFeatures(options: LibArchiveOptions): NativeLinkFe
     utilPromisify: false,
     dynBuiltinClass: false,
     dynBuiltinStream: false,
-    parseArgs: false,
+    // util.isDeepStrictEqual and the other util entries the program calls
+    // live in scr_util.c and, with the symbol unit, scr_util_compare.c;
+    // leaving the gate off drops both from the archive and the embedder's
+    // link fails on scr_util_is_deep_strict_equal.
+    parseArgs: options.parseArgs ?? false,
     stream: false,
     net: false,
     http: false,

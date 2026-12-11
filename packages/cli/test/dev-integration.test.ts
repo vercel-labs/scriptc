@@ -493,6 +493,26 @@ describe("scriptc dev", () => {
     expect(result.stdout).toBe("inherited\n");
   });
 
+  test("resolves inherited aliases at a baseUrl the child overrides", async () => {
+    const directory = project({
+      "package.json": JSON.stringify({ type: "module" }),
+      "config/base.json": JSON.stringify({
+        compilerOptions: { baseUrl: ".", paths: { "@lib/*": ["lib/*"] } },
+      }),
+      "config/lib/value.ts": 'export const value: string = "parent";\n',
+      "childbase/lib/value.ts": 'export const value: string = "child";\n',
+      "tsconfig.json": JSON.stringify({
+        extends: "./config/base.json",
+        compilerOptions: { baseUrl: "./childbase" },
+      }),
+      "src/app.ts": 'import { value } from "@lib/value.js";\nconsole.log(value);\n',
+    });
+    const result = await run(directory, [...BASE_ARGS, "src/app.ts"]);
+    expect(result.stderr).toBe("");
+    expect(result.code).toBe(0);
+    expect(result.stdout).toBe("child\n");
+  });
+
   test("uses the entry's nearest tsconfig when it is below the package root", async () => {
     const directory = project({
       "package.json": JSON.stringify({ type: "module" }),

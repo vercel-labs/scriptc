@@ -1,6 +1,7 @@
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, test } from "vitest";
 import {
   compareLanes,
@@ -8,7 +9,7 @@ import {
   normalizeNodeTestOutput,
   uncaughtHeadline,
 } from "../dev/compare.mjs";
-import { splitPassthrough } from "../dev/main.mjs";
+import { registerUrl, splitPassthrough } from "../dev/main.mjs";
 import { devCacheRoot, nodeCacheRoot } from "../dev/paths.mjs";
 import { discoverEntry, projectRootOf, watchedFile } from "../dev/project.mjs";
 import { matchPathMapping, resolvePackageExports } from "../dev/resolve.mjs";
@@ -50,6 +51,14 @@ describe("arguments", () => {
       passthrough: ["--port", "3000"],
     });
     expect(splitPassthrough(["app.ts"])).toEqual({ own: ["app.ts"], passthrough: [] });
+  });
+});
+
+describe("the loader import", () => {
+  test("is a file URL, so a Windows drive path is not read as a scheme", () => {
+    const path = join(dirname(new URL(import.meta.url).pathname), "a b", "register.mjs");
+    expect(registerUrl(path)).toBe(pathToFileURL(path).href);
+    expect(registerUrl(path).startsWith("file:")).toBe(true);
   });
 });
 
@@ -176,6 +185,51 @@ describe("tsconfig resolution", () => {
     const resolution = loadProjectResolution(join(directory, "src"));
     expect(resolution.paths?.["@lib/*"]).toEqual([join(directory, "config", "lib", "*")]);
     expect(resolution.baseDirectory).toBe(join(directory, "config"));
+  });
+
+  test("resolves inherited paths against a baseUrl the child overrides", () => {
+    const directory = project({
+      "config/base.json": JSON.stringify({
+        compilerOptions: { baseUrl: ".", paths: { "@lib/*": ["lib/*"] } },
+      }),
+      "config/lib/x.ts": "",
+      "childbase/lib/x.ts": "",
+      "tsconfig.json": JSON.stringify({
+        extends: "./config/base.json",
+        compilerOptions: { baseUrl: "./childbase" },
+      }),
+      "src/app.ts": "",
+    });
+    const resolution = loadProjectResolution(join(directory, "src"));
+    expect(resolution.paths?.["@lib/*"]).toEqual([join(directory, "childbase", "lib", "*")]);
+  });
+
+  test("resolves paths with no baseUrl against the config that declares them", () => {
+    const directory = project({
+      "config/base.json": JSON.stringify({
+        compilerOptions: { paths: { "@lib/*": ["lib/*"] } },
+      }),
+      "config/lib/x.ts": "",
+      "tsconfig.json": JSON.stringify({ extends: "./config/base.json" }),
+      "src/app.ts": "",
+    });
+    const resolution = loadProjectResolution(join(directory, "src"));
+    expect(resolution.paths?.["@lib/*"]).toEqual([join(directory, "config", "lib", "*")]);
+  });
+
+  test("resolves child paths against an inherited baseUrl", () => {
+    const directory = project({
+      "config/base.json": JSON.stringify({ compilerOptions: { baseUrl: "./base" } }),
+      "config/base/lib/x.ts": "",
+      "lib/x.ts": "",
+      "tsconfig.json": JSON.stringify({
+        extends: "./config/base.json",
+        compilerOptions: { paths: { "@x/*": ["lib/*"] } },
+      }),
+      "src/app.ts": "",
+    });
+    const resolution = loadProjectResolution(join(directory, "src"));
+    expect(resolution.paths?.["@x/*"]).toEqual([join(directory, "config", "base", "lib", "*")]);
   });
 
   test("matches exact keys before the longest wildcard key", () => {

@@ -75,7 +75,13 @@ function resolveExtends(specifier, fromDirectory) {
   }
 }
 
-/** The config's compiler options with its `extends` chain applied. */
+/** The config's compiler options with its `extends` chain applied.
+ *
+ * tsc resolves every `paths` target against the effective `baseUrl`, which
+ * the nearest config that declares one sets, resolved against that config's
+ * own directory. Without a `baseUrl`, targets belong to the nearest config
+ * that declares `paths`. Both declarations therefore travel up the chain
+ * with the directory that made them. */
 function mergedOptions(path, seen = new Set()) {
   if (seen.has(path)) throw new Error(`${path}: tsconfig extends cycle`);
   seen.add(path);
@@ -88,35 +94,51 @@ function mergedOptions(path, seen = new Set()) {
         ? document.extends
         : [document.extends];
   let options = {};
+  let baseUrl = null;
+  let paths = null;
   for (const parent of parents) {
     if (typeof parent !== "string") continue;
     const parentPath = resolveExtends(parent, directory);
     if (parentPath === null) continue;
     const inherited = mergedOptions(parentPath, seen);
     options = { ...options, ...inherited.options };
+    if (inherited.baseUrl !== null) baseUrl = inherited.baseUrl;
+    if (inherited.paths !== null) paths = inherited.paths;
   }
   const declared = document.compilerOptions ?? {};
-  // A relative baseUrl belongs to the config that declares it: resolve it
-  // there, not against the inheriting config. Paths targets are made
-  // absolute against the baseUrl in effect for this config, so inherited
-  // aliases keep the directory their own config meant.
-  const baseUrl =
-    typeof declared.baseUrl === "string"
-      ? resolve(directory, declared.baseUrl)
-      : (options.baseUrl ?? directory);
-  const paths =
-    declared.paths !== null && typeof declared.paths === "object"
-      ? Object.fromEntries(
-          Object.entries(declared.paths).map(([key, targets]) => [
+  options = { ...options, ...declared };
+  if (typeof declared.baseUrl === "string") baseUrl = { value: declared.baseUrl, directory };
+  if (declared.paths !== null && typeof declared.paths === "object")
+    paths = { value: declared.paths, directory };
+  const effectiveBaseUrl =
+    baseUrl !== null
+      ? resolve(baseUrl.directory, baseUrl.value)
+      : paths !== null
+        ? paths.directory
+        : directory;
+  const absolutePaths =
+    paths === null
+      ? null
+      : Object.fromEntries(
+          Object.entries(paths.value).map(([key, targets]) => [
             key,
             (Array.isArray(targets) ? targets : [targets]).map((target) =>
-              typeof target === "string" ? resolve(baseUrl, target) : target,
+              typeof target === "string" ? resolve(effectiveBaseUrl, target) : target,
             ),
           ]),
-        )
-      : null;
-  options = { ...options, ...declared, baseUrl, ...(paths === null ? {} : { paths }) };
-  return { options, directory };
+        );
+  delete options.baseUrl;
+  delete options.paths;
+  return {
+    options: {
+      ...options,
+      ...(baseUrl === null ? {} : { baseUrl: effectiveBaseUrl }),
+      ...(absolutePaths === null ? {} : { paths: absolutePaths }),
+    },
+    directory,
+    baseUrl,
+    paths,
+  };
 }
 
 /** The nearest tsconfig.json above `startDirectory`, or null. */

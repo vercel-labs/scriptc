@@ -9,7 +9,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, watch } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { compareLanes, describeDifferences } from "./compare.mjs";
 import { nodeCacheRoot, devCacheRoot } from "./paths.mjs";
@@ -89,6 +89,12 @@ function parseDefines(values) {
   return env;
 }
 
+/** The `--import` value. Node reads a bare Windows path as a URL scheme, so
+ * the child always receives a file URL. */
+export function registerUrl(registerPath) {
+  return pathToFileURL(registerPath).href;
+}
+
 /** The flags every child gets. */
 function nodeFlags(registerPath, options) {
   return [
@@ -100,7 +106,7 @@ function nodeFlags(registerPath, options) {
     "--disable-warning=MODULE_TYPELESS_PACKAGE_JSON",
     ...(options.testWatch ? ["--watch"] : []),
     "--import",
-    registerPath,
+    registerUrl(registerPath),
   ];
 }
 

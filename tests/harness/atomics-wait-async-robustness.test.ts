@@ -160,6 +160,39 @@ if (!isMainThread) {
     expect(r.stdout).toBe("caught boom\ndone\n");
   });
 
+  test("an init hook that frees an earlier argument's value keeps it owned", async () => {
+    const r = await compileAndRun(
+      "init-free-earlier-argument",
+      `import { createHook } from "node:async_hooks";
+
+const holder: { view: Int32Array | null } = {
+  view: new Int32Array(new SharedArrayBuffer(16)),
+};
+let dropped = false;
+const hook = createHook({
+  init(_id: number, type: string) {
+    if (type !== "PROMISE" || dropped) return;
+    dropped = true;
+    // The call borrows its earlier argument for the enclosing call. This
+    // drops the field's reference while the later argument, Atomics.waitAsync,
+    // runs the PROMISE init callback; the enclosing call then reads the view.
+    holder.view = null;
+  },
+});
+function combine(view: Int32Array, pending: boolean): number {
+  return Atomics.load(view, 0) + (pending ? 1 : 0);
+}
+hook.enable();
+const combined = combine(holder.view!, Atomics.waitAsync(holder.view!, 0, 0, 100).async);
+hook.disable();
+console.log("combined", combined);
+`,
+    );
+    expect(r.timedOut).toBe(false);
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout).toBe("combined 1\n");
+  });
+
   test("a notifier in the promise-creation window is not lost", async () => {
     const r = await compileAndRun(
       "registration-race",

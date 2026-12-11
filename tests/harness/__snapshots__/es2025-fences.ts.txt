@@ -1,12 +1,3 @@
-es2025-fences.ts:8:7 - error SC2009: values of type '{ async: false; value: "not-equal" | "timed-out"; } | { async: true; value: Promise<"ok" | "timed-out">; }' cannot be compiled: the union shape is supported, but its arm '{ async: false; value: "not-equal" | "timed-out"; }' does not compile
-
-  7 | const ia = new Int32Array(4);
-  8 | const waited = Atomics.waitAsync(ia, 0, 0, 1);
-    |       ^~~~~~
-  9 | 
-
-  hint: the outer shape is supported — the named component is the blocker; restate it inside the compilable set (number, string, boolean, arrays, Maps, Sets, RegExp, functions, classes, records, unions of those, and 'unknown')
-
 es2025-fences.ts:8:16 - error SC2020: 'Atomics.waitAsync' is part of the standard library types but has no scriptc lowering yet
 
   7 | const ia = new Int32Array(4);

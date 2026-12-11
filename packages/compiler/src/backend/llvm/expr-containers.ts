@@ -19,7 +19,7 @@ import {
   vAdapters,
 } from "./shapes.js";
 import type { LlvmEmitterContext, LlValue } from "./expr-context.js";
-import { F64_INF, f64Lit, loadArrCount, sizeToDouble } from "./common.js";
+import { llvmCommentText, F64_INF, f64Lit, loadArrCount, sizeToDouble } from "./common.js";
 import { MUTATING_COLLECTION_METHODS } from "../publication.js";
 import { borrowsStringInputs, emitStringInputs } from "./string-lifetimes.js";
 import { emitCursorStrIntrinsic } from "./string-cursor-loops.js";
@@ -94,7 +94,7 @@ export function resolveThunkFor(host: LlvmEmitterContext, inner: IrType): string
     const v = vAdapters(host.shapeHost, inner);
     host.declare(`declare void @scr_resolve_ref_impl(ptr, ptr, ptr, ptr, ptr)`);
     host.resolveThunkDefs.push(
-      `define internal void @${sym}(ptr %self, ptr %v) ${FN_ATTRS} { ; resolve<${key}>`,
+      `define internal void @${sym}(ptr %self, ptr %v) ${FN_ATTRS} { ; resolve<${llvmCommentText(key)}>`,
       `entry:`,
       `  call void @scr_resolve_ref_impl(ptr %self, ptr %v, ptr ${v.retain}, ptr ${v.release}, ptr ${traceArg(host.shapeHost, inner)})`,
       `  ret void`,
@@ -1028,6 +1028,10 @@ export function emitArrIntrinsic(
         const helper = host.walkers.unionJoinHelper(elem.unionId);
         const t = B.tmp();
         B.line(`${t} = call ptr @${helper}(ptr ${r.name}, ptr ${sep.name})`);
+        // A join past Node's maximum string length throws its catchable
+        // RangeError and answers the empty sentinel: poll it here so the
+        // caller's catch runs (as repeat, pad and normalize do).
+        host.emitPendingCheck();
         return host.own({ name: t, type: e.type });
       }
       if (elem.kind === "date") {
@@ -1043,6 +1047,10 @@ export function emitArrIntrinsic(
       host.declare(`declare ptr @${entry}(ptr, ptr)`);
       const t = B.tmp();
       B.line(`${t} = call ptr @${entry}(ptr ${r.name}, ptr ${sep.name})`);
+      // A join past Node's maximum string length throws its catchable
+      // RangeError and answers the empty sentinel: poll it here so compiled
+      // code enters the catch handler (repeat, pad and normalize do).
+      host.emitPendingCheck();
       return host.own({ name: t, type: e.type });
     }
     case "slice": {

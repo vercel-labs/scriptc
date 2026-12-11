@@ -1263,8 +1263,23 @@ export interface IrModule {
   unions?: IrUnionDef[];
   /** Name of the synthetic function holding top-level statements. */
   entry: string;
-  /** Executable roots run in isolated native worker contexts. */
+  /** The program links the worker-mode runtime units: it uses `Worker` or
+   * another thread API, or the web `MessageChannel`/`MessagePort` pair the
+   * worker unit serves. Selecting the units does not by itself mean compiled
+   * code runs on more than one thread (`workerThreads`). */
   workers?: boolean;
+  /** Compiled code can run on more than one thread: the program constructs a
+   * `Worker`, is a worker entry, or can obtain `worker_threads` at run time
+   * (`process.getBuiltinModule`). The emitter then puts the program's own
+   * mutable storage — module globals, closure globals, class objects, IC
+   * sites, the FFI callback table — in thread-local storage. A program that
+   * only uses `MessageChannel`, `MessagePort`, `BroadcastChannel` or the
+   * other port APIs links the worker runtime units (`workers`) but never runs
+   * compiled code on another thread, so it keeps ordinary storage.
+   *
+   * Absent on IR from before the fact existed, and then `workers === true`
+   * is the answer: those programs were compiled thread-local. */
+  workerThreads?: boolean;
   /** The program has declaration-typed boundary casts (decl-projection.ts):
    * closures boxed for package code return records and arrays as live
    * capsules, so a value that comes back keeps its identity. */
@@ -2886,6 +2901,10 @@ export const MAY_THROW_ARR_METHODS: ReadonlySet<IrArrIntrinsicMethod> = new Set(
   "withUndefined",
   "sortValues",
   "sortDense",
+  // A join past the maximum string length throws Node's RangeError, and an
+  // element's ToString can throw; callers of a helper that joins must keep
+  // their exception check.
+  "join",
 ]);
 
 /** Element types whose comparator sort can run in the runtime over raw
@@ -3826,7 +3845,10 @@ export type IrExpr =
    * adopts its settlement through a then job: one microtask turn before
    * the await proper. Any enclosing finally runs first, and a rejection
    * leaves the function without reaching its catch handlers. */
-  | { kind: "awaitExpr"; value: IrExpr; type: IrType; adopt?: true; loc: SrcLoc }
+  /** `unobserved` marks an internal await (the module-namespace mapper):
+   * it extracts the settlement without marking the promise handled, so the
+   * program still sees an unhandled rejection it never awaited. */
+  | { kind: "awaitExpr"; value: IrExpr; type: IrType; adopt?: true; unobserved?: true; loc: SrcLoc }
   /** Await of a promise-or-absent union (`Promise<T> | undefined`, the
    * mapped `Promise<T> | void`): `value` is a union whose arm `promiseTag`
    * is a promise and whose other arms are all units. The promise arm awaits
@@ -4250,8 +4272,10 @@ export type IrExpr =
    * a nullish value — the property form "Cannot destructure property
    * 'FIRSTPROP' of 'SPELLING' …" when `firstProp` is set (V8 names the
    * pattern's first property) — and yields the value unchanged otherwise.
-   * `spelling` is the RHS's compile-time source spelling. Value and type
-   * are dyn; the helper throws a catchable error. */
+   * `spelling` is the RHS's compile-time source spelling. `firstProp` is
+   * message text, so a quoted key's embedded NUL bytes belong to it and
+   * the backend passes it length-prefixed, never as a C string. Value and
+   * type are dyn; the helper throws a catchable error. */
   | {
       kind: "dynDestrCheck";
       value: IrExpr;
@@ -4340,6 +4364,23 @@ export type IrExpr =
       unionId: string;
       tags: number[];
       value: IrExpr;
+      type: IrType;
+      loc: SrcLoc;
+    }
+  /** Array conversion of `value` (an array of the record type at arm `tag`
+   * of union `unionId`) into an array of that union (`type`). Where the
+   * union's values are the arm pointers themselves (a shape, class or
+   * single-pointer union with no cycle-carrying arm) the result is the very
+   * same array, its elements already the union's values: array identity and
+   * element identity both hold, as the erased cast does in Node.js. Every
+   * other case calls `fallback` (a lifted `%arr.width` helper) and copies.
+   * Owned (+1). Never throws where it shares the array. */
+  | {
+      kind: "arrayRetype";
+      unionId: string;
+      tag: number;
+      value: IrExpr;
+      fallback: string;
       type: IrType;
       loc: SrcLoc;
     }
@@ -4521,7 +4562,9 @@ export type IrExpr =
         | "console.error"
         /* console.trace: the stderr line "Trace[: args]" and then the
          * captured frames, through the same ScrLogArg protocol as
-         * console.error. Never throws; a write failure is discarded. */
+         * console.error. Formatting the frames refuses a program's own
+         * Error.prepareStackTrace by name (the named Error SC2020 leaves
+         * pending); a write failure is discarded. */
         | "console.trace"
         | "promise.race"
         | "promise.all"

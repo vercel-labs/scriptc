@@ -5,10 +5,11 @@
 // its stream-to-Web-Stream bridge, so a Hono app sees the same status,
 // headers and body bytes.
 import { createReadStream, existsSync, statSync, type ReadStream } from "node:fs";
-import { join } from "node:path";
+import { join, resolve, sep } from "node:path";
 
 export type ServeStaticOptions<E = unknown> = {
-  /** Root path. A relative path is based on the current working directory. */
+  /** Root path. A relative path is based on the current working directory,
+   * which is also the default. */
   root?: string;
   path?: string;
   index?: string;
@@ -222,12 +223,35 @@ function tryDecode(str: string, decoder: (value: string) => string): string {
 
 const tryDecodeURI = (str: string): string => tryDecode(str, decodeURI);
 
+/** The rewritten request path without its leading separators: joining
+ * `"/etc/hosts"` with the root names a file under the root, not on the
+ * filesystem root, whatever the root is. */
+function withoutLeadingSeparators(path: string): string {
+  return path.replace(/^[/\\]+/, "");
+}
+
+/** Whether a path joined with `root` stays inside it. The check is lexical:
+ * both sides are resolved, so `.` and `..` segments are compared the way the
+ * path functions read them, and neither side follows a symbolic link: a root
+ * that is a link is compared by the path it spells, and a link inside the
+ * root that points elsewhere is served through the path that reaches it. The
+ * comparison ends at the platform separator, so a sibling directory such as
+ * `public-secret` is not inside `public`. */
+function isInsideRoot(root: string, path: string): boolean {
+  const rootPath = resolve(root);
+  const resolved = resolve(path);
+  if (resolved === rootPath) return true;
+  return resolved.startsWith(rootPath.endsWith(sep) ? rootPath : `${rootPath}${sep}`);
+}
+
 export const serveStatic = <E = unknown>(
-  options: ServeStaticOptions<E> = { root: "" },
+  options: ServeStaticOptions<E> = {},
 ): ServeStaticHandler<E> => {
-  const root = options.root ?? "";
+  // An omitted or empty root is the current working directory, never the
+  // filesystem root: `join("", "/index.html")` would answer `/index.html`.
+  const root = options.root === undefined || options.root === "" ? "./" : options.root;
   const optionPath = options.path;
-  if (root !== "" && !existsSync(root)) {
+  if (!existsSync(root)) {
     console.error(`serveStatic: root path '${root}' is not found, are you sure it's correct?`);
   }
   return async (c: ServeStaticContext<E>, next) => {
@@ -254,11 +278,23 @@ export const serveStatic = <E = unknown>(
           ? options.rewriteRequestPath(filename, c)
           : filename
         : filename;
-    let path = join(root, rewritten);
+    // `options.path` and a rewrite are not held to the request path's checks
+    // above, so a path that leaves the root is refused here.
+    let path = join(root, withoutLeadingSeparators(rewritten));
+    if (!isInsideRoot(root, path)) {
+      if (options.onNotFound !== undefined) await options.onNotFound(path, c);
+      return next();
+    }
     let stats = getStats(path);
     if (stats !== undefined && stats.isDirectory()) {
       const indexFile = options.index ?? "index.html";
       path = join(path, indexFile);
+      // The configured `index` is joined after the checks above, so it is held
+      // to the root here, before anything is read from it.
+      if (!isInsideRoot(root, path)) {
+        if (options.onNotFound !== undefined) await options.onNotFound(path, c);
+        return next();
+      }
       stats = getStats(path);
     }
     if (stats === undefined) {
@@ -277,12 +313,17 @@ export const serveStatic = <E = unknown>(
       const acceptEncodingSet = new Set(accepted.split(",").map((encoding) => encoding.trim()));
       for (const encoding of ENCODINGS_ORDERED_KEYS) {
         if (!acceptEncodingSet.has(encoding)) continue;
-        const precompressedStats = getStats(path + ENCODINGS[encoding]!);
+        // A path that is the root itself reaches this branch (`join(root, "")`
+        // names it), and the suffix makes its variant a sibling of the root:
+        // the variant is held to the root before it is read.
+        const variantPath = path + ENCODINGS[encoding]!;
+        if (!isInsideRoot(root, variantPath)) continue;
+        const precompressedStats = getStats(variantPath);
         if (precompressedStats !== undefined) {
           c.header("Content-Encoding", encoding);
           c.header("Vary", "Accept-Encoding", { append: true });
           stats = precompressedStats;
-          path = path + ENCODINGS[encoding]!;
+          path = variantPath;
           break;
         }
       }

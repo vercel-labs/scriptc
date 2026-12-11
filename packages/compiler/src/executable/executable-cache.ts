@@ -282,12 +282,18 @@ export interface EarlyExecutableCacheOptions {
   outDir: string;
   outPath: string;
   emitIr: boolean;
+  /** The digest of a module supplied without the frontend
+   * (CompileOptions.fromModule); omitted for every other build. */
+  moduleDigest?: string;
   sanitize: boolean;
   backend: "llvm";
   /** Omitted is the historical release posture and preserves v1 keys. */
   optimization?: "dev" | "speed";
   /** Omitted retains the unstripped executable's historical cache key. */
   strip?: true;
+  /** The dev build's debug info: line tables or locals too. Omitted is the
+   * default, line tables. */
+  debugInfo?: "full" | "line-tables";
   /** Omitted unless --static is set. */
   staticLink?: true;
   /** Omitted for the default Windows console subsystem. */
@@ -513,10 +519,12 @@ function cacheKey(options: EarlyExecutableCacheOptions): string {
     resolve(options.outDir),
     resolve(options.outPath),
     options.emitIr ? "emit-ir" : "no-ir",
+    ...(options.moduleDigest === undefined ? [] : [`module:${options.moduleDigest}`]),
     options.sanitize ? "sanitize" : "plain",
     "static",
     options.backend,
     ...optimizationKeyParts(options.optimization),
+    ...(options.debugInfo === undefined ? [] : [`debug-info:${options.debugInfo}`]),
     ...(options.strip ? ["strip"] : []),
     ...(options.staticLink ? ["static-link"] : []),
     ...(options.windowsSubsystem === "gui" ? ["windows-subsystem-gui"] : []),
@@ -568,7 +576,9 @@ function routeKey(options: Omit<EarlyExecutableRouteOptions, "nativeEnvironment"
     .update(resolve(options.outPath))
     .update("\0")
     .update(options.emitIr ? "emit-ir" : "no-ir")
-    .update("\0")
+    .update("\0");
+  if (options.moduleDigest !== undefined) hash.update(`module:${options.moduleDigest}\0`);
+  hash
     .update(options.sanitize ? "sanitize" : "plain")
     .update("\0")
     .update("static")
@@ -576,6 +586,7 @@ function routeKey(options: Omit<EarlyExecutableRouteOptions, "nativeEnvironment"
     .update(options.backend)
     .update("\0");
   for (const part of optimizationKeyParts(options.optimization)) hash.update(`${part}\0`);
+  if (options.debugInfo !== undefined) hash.update(`debug-info:${options.debugInfo}\0`);
   if (options.strip) hash.update("strip\0");
   if (options.staticLink) hash.update("static-link\0");
   if (options.windowsSubsystem === "gui") hash.update("windows-subsystem-gui\0");

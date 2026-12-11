@@ -257,6 +257,11 @@ static void weak_entries_held_by_their_values(ScrDyn *witness) {
 
 size_t scr_cyc_pass_at(unsigned gen);
 
+static void count_trace_visit(void *ptr, void *ctx) {
+  (void)ptr;
+  (*(size_t *)ctx)++;
+}
+
 /* Marks a weak collection (its handle and the collection itself) as having
  * survived earlier passes. A candidate is listed under its generation, so
  * each leaves its candidate list first. */
@@ -569,16 +574,79 @@ static void checked_storage(void) {
   }
   /* Cross index growth boundaries, invalidate moved entry positions, then
    * recreate the index from survivors. Repeat after pool reuse. */
+  /* Wide records parsed and released in a loop, with a traced child and a
+   * self-cycle: tracing >64 slots allocates the snapshot bitmap, and
+   * dictionary conversion, teardown and pooled reuse must free it with the
+   * allocator that made it and keep the slot buffer for the pool. LSan and
+   * the RC audit watch a mismatch, a leak, or a dropped buffer. */
+  for (int round = 0; round < 64; round++) {
+    ScrDyn *object = scr_dyn_new_obj();
+    for (int i = 0; i < 127; i++) {
+      char key[16];
+      int length = snprintf(key, sizeof key, "col-%d", i);
+      scr_dyn_obj_set(object, key, (size_t)length, scr_dyn_new_num(i));
+    }
+    scr_dyn_obj_set(object, "col-127", 7, scr_dyn_new_obj());
+    size_t visits = 0;
+    scr_dyn_trace_v(object, count_trace_visit, &visits);
+    assert(visits == 1);
+    if (round % 2 == 0) scr_dyn_to_dictionary(object);
+    scr_dyn_release(object);
+  }
+  /* The same shape closing a self-cycle reaches teardown through the
+   * collector, where the snapshot is read and released. */
+  for (int round = 0; round < 32; round++) {
+    ScrDyn *object = scr_dyn_new_obj();
+    for (int i = 0; i < 127; i++) {
+      char key[16];
+      int length = snprintf(key, sizeof key, "col-%d", i);
+      scr_dyn_obj_set(object, key, (size_t)length, scr_dyn_new_num(i));
+    }
+    scr_dyn_obj_set(object, "col-127", 7, scr_dyn_retain(object));
+    scr_dyn_release(object);
+    scr_cyc_pass_at(SCR_CYC_NURSERY);
+  }
+  /* Wide JSON text parsed and released in a loop: the parser builds the same
+   * 128-key layout-mode object, and repeated release exercises pooled slot
+   * buffers; LSan and the RC audit watch the snapshot and the pool. */
+  for (int round = 0; round < 32; round++) {
+    char text[4096];
+    size_t n = (size_t)snprintf(text, sizeof text, "{");
+    for (int i = 0; i < 128; i++)
+      n += (size_t)snprintf(text + n, sizeof text - n, "\"col-%d\":%d%s", i, i, i < 127 ? "," : "");
+    n += (size_t)snprintf(text + n, sizeof text - n, "}");
+    ScrStr *encoded = scr_str_new(text, n);
+    ScrDyn *parsed = scr_json_parse(encoded);
+    assert(parsed && parsed->kind == SCR_DYN_OBJ && parsed->v.obj.layout);
+    scr_dyn_release(parsed);
+    scr_str_release(encoded);
+  }
+  /* A 128-column CSV/JSON row stays in layout mode: one 8-byte slot per
+   * property, not a 48-byte dictionary entry. Before the wide cap it
+   * crossed at 64 keys and dominated heap on wide documents. */
+  {
+    ScrDyn *object = scr_dyn_new_obj();
+    for (int i = 0; i < 128; i++) {
+      char key[16];
+      int length = snprintf(key, sizeof key, "col-%d", i);
+      scr_dyn_obj_set(object, key, (size_t)length, scr_dyn_new_num(i));
+    }
+    assert(object->v.obj.layout != NULL);
+    assert(object->v.obj.index == NULL);
+    assert(object->v.obj.len == 128);
+    scr_dyn_release(object);
+  }
+  const int wide_keys = (int)SCR_LAYOUT_MAX_KEYS + 1;
   for (int round = 0; round < 4; round++) {
     ScrDyn *object = scr_dyn_new_obj();
     assert(!object->v.obj.index);
-    for (int i = 0; i < 129; i++) {
+    for (int i = 0; i < wide_keys; i++) {
       char key[16];
       int length = snprintf(key, sizeof key, "key-%d", i);
       scr_dyn_obj_set(object, key, (size_t)length, scr_dyn_new_num(i));
       assert((object->v.obj.index != NULL) == (i >= (int)SCR_LAYOUT_MAX_KEYS));
     }
-    for (int i = 0; i < 129; i++) {
+    for (int i = 0; i < wide_keys; i++) {
       char key[16];
       int length = snprintf(key, sizeof key, "key-%d", i);
       assert(scr_dyn_obj_get(object, key, (size_t)length)->v.num == i);
@@ -589,17 +657,20 @@ static void checked_storage(void) {
         assert(!scr_dyn_obj_get(object, key, (size_t)length));
       }
     }
-    scr_dyn_obj_set(object, "last", 4, scr_dyn_new_num(129));
+    const int survivors = wide_keys - (wide_keys + 2) / 3;
+    scr_dyn_obj_set(object, "last", 4, scr_dyn_new_num(wide_keys));
     assert(object->v.obj.index);
-    for (int i = 0; i < 129; i++) {
+    for (int i = 0; i < wide_keys; i++) {
       char key[16];
       int length = snprintf(key, sizeof key, "key-%d", i);
       ScrDyn *value = scr_dyn_obj_get(object, key, (size_t)length);
       assert(i % 3 == 0 ? value == NULL : value && value->v.num == i);
     }
-    scr_dyn_obj_set(object, "key-128", 7, scr_dyn_new_num(900));
-    assert(object->v.obj.len == 87);
-    assert(scr_dyn_obj_get(object, "key-128", 7)->v.num == 900);
+    char last_key[16];
+    int last_len = snprintf(last_key, sizeof last_key, "key-%d", wide_keys - 2);
+    scr_dyn_obj_set(object, last_key, (size_t)last_len, scr_dyn_new_num(900));
+    assert(object->v.obj.len == survivors + 1);
+    assert(scr_dyn_obj_get(object, last_key, (size_t)last_len)->v.num == 900);
     scr_dyn_release(object);
   }
   /* A direct step is authorized only by the captured builtin method. */
@@ -634,6 +705,76 @@ static void checked_storage(void) {
   scr_dyn_release(iterator);
   scr_dyn_release(source);
   assert(!scr_exc_pending());
+}
+
+/* A layout-mode object traced at 65–128 properties caches a two-word
+ * traced-slot bitmap. Adding properties past 128 must keep every bitmap
+ * read inside the allocation: dictionary conversion and teardown ask for
+ * one bit per current slot, so the snapshot records its capacity and a
+ * read past it stops. */
+static void wide_layout_snapshot_growth(void) {
+  static const size_t traced_at[] = {65, 96, 128};
+  static const size_t grown_to[] = {129, 200, 255};
+  for (size_t round = 0; round < sizeof traced_at / sizeof traced_at[0]; round++) {
+    ScrDyn *object = scr_dyn_new_obj();
+    for (size_t i = 0; i < traced_at[round]; i++) {
+      char key[24];
+      int length = snprintf(key, sizeof key, "col-%zu", i);
+      ScrDyn *value = i + 1 == traced_at[round] ? scr_dyn_new_obj() : scr_dyn_new_num((double)i);
+      scr_dyn_obj_set(object, key, (size_t)length, value);
+    }
+    assert(object->v.obj.layout != NULL && object->v.obj.len == traced_at[round]);
+    size_t visits = 0;
+    scr_dyn_trace_v(object, count_trace_visit, &visits);
+    assert(visits == 1);
+    assert(object->v.obj.index != NULL);
+    for (size_t i = traced_at[round]; i < grown_to[round]; i++) {
+      char key[24];
+      int length = snprintf(key, sizeof key, "col-%zu", i);
+      scr_dyn_obj_set(object, key, (size_t)length, scr_dyn_new_obj());
+    }
+    assert(object->v.obj.layout != NULL && object->v.obj.len == grown_to[round]);
+    scr_dyn_to_dictionary(object);
+    assert(object->v.obj.layout == NULL && object->v.obj.len == grown_to[round]);
+    for (size_t i = 0; i < grown_to[round]; i++) {
+      char key[24];
+      int length = snprintf(key, sizeof key, "col-%zu", i);
+      ScrDyn *value = scr_dyn_obj_get(object, key, (size_t)length);
+      assert(value != NULL);
+      if (i + 1 >= traced_at[round]) {
+        assert(value->kind == SCR_DYN_OBJ);
+      } else {
+        assert(value->kind == SCR_DYN_NUM && value->v.num == (double)i);
+      }
+    }
+    scr_dyn_release(object);
+  }
+  /* An append that exhausts the layout budget converts from the same
+   * snapshot: trace at 128 properties, append to 255, then let the 256th
+   * key move the object to dictionary mode through scr_dyn_obj_set. */
+  ScrDyn *object = scr_dyn_new_obj();
+  for (size_t i = 0; i < 128; i++) {
+    char key[24];
+    int length = snprintf(key, sizeof key, "col-%zu", i);
+    ScrDyn *value = i == 127 ? scr_dyn_new_obj() : scr_dyn_new_num((double)i);
+    scr_dyn_obj_set(object, key, (size_t)length, value);
+  }
+  size_t visits = 0;
+  scr_dyn_trace_v(object, count_trace_visit, &visits);
+  assert(visits == 1);
+  assert(object->v.obj.index != NULL);
+  for (size_t i = 128; i < SCR_LAYOUT_MAX_KEYS; i++) {
+    char key[24];
+    int length = snprintf(key, sizeof key, "col-%zu", i);
+    scr_dyn_obj_set(object, key, (size_t)length, scr_dyn_new_num((double)i));
+  }
+  assert(object->v.obj.layout != NULL && object->v.obj.len == SCR_LAYOUT_MAX_KEYS);
+  scr_dyn_obj_set(object, "col-last", 8, scr_dyn_new_num(255));
+  assert(object->v.obj.layout == NULL && object->v.obj.len == SCR_LAYOUT_MAX_KEYS + 1);
+  assert(scr_dyn_obj_get(object, "col-127", 7)->kind == SCR_DYN_OBJ);
+  assert(scr_dyn_obj_get(object, "col-254", 7)->v.num == 254);
+  assert(scr_dyn_obj_get(object, "col-last", 8)->v.num == 255);
+  scr_dyn_release(object);
 }
 
 /* An Error's payload edges — the shared layout's cause, an
@@ -862,6 +1003,64 @@ static void checked_number_storage(void) {
   assert(isinf(parsed->v.arr.items[7]->v.num));
   scr_dyn_release(parsed);
   scr_str_release(input);
+#ifdef SCR_RC_AUDIT
+  assert(scr_dyn_live_count() == before);
+#endif
+}
+
+/* A number box never carries a NaN payload from outside: a jsval word reads a
+ * bit pattern at or above the double limit as a tag, so a payload in the
+ * tagged range and a positive one are both stored as the canonical quiet NaN. */
+static void checked_number_nan_payload(void) {
+  const uint64_t payloads[] = {UINT64_C(0xfff9123456789abc), UINT64_C(0x7ff9000000000001)};
+  for (size_t i = 0; i < sizeof payloads / sizeof payloads[0]; i++) {
+    double n;
+    uint64_t bits;
+    memcpy(&n, &payloads[i], sizeof n);
+    assert(isnan(n));
+    ScrDyn *value = scr_dyn_new_num(n);
+    assert(value->rc != SIZE_MAX);
+    memcpy(&bits, &value->v.num, sizeof bits);
+    assert(bits == UINT64_C(0x7ff8000000000000));
+    scr_dyn_release(value);
+  }
+}
+
+/* `typeof` names come back as immortal statics a caller releases like any
+ * string it owns, in ScrStr's layout, and hash as Map keys without a write to
+ * their read-only storage. */
+static void dyn_typeof_name_strings(void) {
+#ifdef SCR_RC_AUDIT
+  long before = scr_dyn_live_count();
+#endif
+  ScrStr *text = scr_str_new("text", 4);
+  ScrDyn *values[] = {scr_dyn_new_num(1.5), scr_dyn_new_bool(true), scr_dyn_undefined(),
+                      scr_dyn_new_null(),   scr_dyn_new_obj(),      scr_dyn_new_str(text)};
+  const char *expected[] = {"number", "boolean", "undefined", "object", "object", "string"};
+  scr_str_release(text);
+  ScrMap *map = scr_map_new(SCR_MAP_KEY_STR, SCR_MAP_VAL_F64, NULL);
+  for (size_t i = 0; i < sizeof values / sizeof values[0]; i++) {
+    ScrStr *name = scr_dyn_typeof(values[i]);
+    assert(name->rc == SIZE_MAX);
+    assert(name->len == strlen(expected[i]));
+    assert(memcmp(name->data, expected[i], name->len) == 0);
+    assert(name->data[name->len] == '\0');
+    assert(scr_dyn_typeof(values[i]) == name);
+    scr_str_release(scr_str_retain(name));
+    scr_map_set_str_f64(map, name, (double)i);
+    scr_str_release(name);
+  }
+  for (size_t i = 0; i < sizeof values / sizeof values[0]; i++) {
+    ScrStr *name = scr_dyn_typeof(values[i]);
+    double found = -1;
+    double want = (i == 3) ? 4.0 : (double)i;
+    assert(scr_map_has_str(map, name));
+    assert(scr_map_get_str_f64(map, name, &found));
+    assert(found == want);
+    scr_str_release(name);
+  }
+  scr_map_release(map);
+  for (size_t i = 0; i < sizeof values / sizeof values[0]; i++) scr_dyn_release(values[i]);
 #ifdef SCR_RC_AUDIT
   assert(scr_dyn_live_count() == before);
 #endif
@@ -1948,6 +2147,176 @@ static void leak_scan_record_names_nodes(void) {
 #endif
 }
 
+/* ── @@toStringTag reentrancy in the argument-error tails ───────────────
+ * The "Received ..." tail of an argument-type error reads the offending
+ * value's Symbol.toStringTag. A getter that deletes the option-bag member
+ * holding the only reference to that value frees it while the tail still
+ * compares kinds: every one of these renders from a value the formatting
+ * held, so the message is built from live memory. */
+static ScrDyn *tag_bag;        /* borrowed: the bag the getter empties */
+static const char *tag_member; /* the bag's member holding the tagged value */
+enum { TAG_UNDEFINED, TAG_STRING, TAG_THROWS };
+static int tag_answer;
+
+static ScrDyn *tag_getter(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)closure;
+  (void)args;
+  (void)argc;
+  ScrStr *member = scr_str_new(tag_member, strlen(tag_member));
+  scr_dyn_key_delete(tag_bag, member, false);
+  scr_str_release(member);
+  if (tag_answer == TAG_THROWS) {
+    static const char message[] = "toStringTag getter failed";
+    scr_throw_error_msg(SCR_ERR_RANGE, message, sizeof message - 1);
+    return NULL;
+  }
+  if (tag_answer == TAG_STRING) {
+    ScrStr *text = scr_str_new("Level", 5);
+    ScrDyn *answer = scr_dyn_new_str(text);
+    scr_str_release(text);
+    return answer;
+  }
+  return scr_dyn_retain(scr_dyn_undefined());
+}
+
+/* The key's symbol identity. Property tables compare the identity
+ * pointer, so the test builds the box here instead of linking the symbol
+ * unit; the release is a no-op because the identity is static. */
+typedef struct {
+  size_t rc;
+} TestSym;
+
+static TestSym tag_symbol_identity = {SIZE_MAX};
+static void tag_symbol_release(ScrSym *symbol) { (void)symbol; }
+static ScrStr *tag_symbol_render(ScrSym *symbol) {
+  (void)symbol;
+  return scr_str_new("Symbol(Symbol.toStringTag)", 26);
+}
+static ScrStr *tag_symbol_description(ScrSym *symbol) {
+  (void)symbol;
+  return scr_str_new("Symbol.toStringTag", 18);
+}
+
+/* Symbol.toStringTag as the runtime installed it (borrowed): the install
+ * keeps the only reference, released by its atexit cleanup. */
+static ScrDyn *tag_symbol_key(void) {
+  const ScrDyn *installed = scr_dyn_to_string_tag_symbol();
+  if (installed == NULL) {
+    ScrDyn *key = scr_dyn_symbol_ref((ScrSym *)&tag_symbol_identity, tag_symbol_release,
+                                     tag_symbol_render, tag_symbol_description);
+    scr_dyn_install_to_string_tag_symbol(key);
+    scr_dyn_release(key);
+    installed = scr_dyn_to_string_tag_symbol();
+  }
+  return (ScrDyn *)installed;
+}
+
+/* Stores an object with `tag_getter` as its own @@toStringTag as
+ * bag[member], the bag's entry being the only reference to it. */
+static void tag_value_into(ScrDyn *bag, const char *member, int answer) {
+  ScrDyn *key = tag_symbol_key();
+  tag_bag = bag;
+  tag_member = member;
+  tag_answer = answer;
+  ScrDyn *value = scr_dyn_new_obj();
+  ScrDyn *descriptor = scr_dyn_new_obj();
+  scr_dyn_obj_set(descriptor, "get", 3,
+                  scr_dyn_new_func(scr_closure_new(NULL, 0), tag_getter, 0, "",
+                                   "get [Symbol.toStringTag]"));
+  scr_dyn_obj_set(descriptor, "configurable", 12, scr_dyn_new_bool(true));
+  ScrDyn *defined = scr_dyn_define_property(value, key, descriptor);
+  assert(defined != NULL && !scr_exc_pending());
+  scr_dyn_release(defined);
+  scr_dyn_release(descriptor);
+  scr_dyn_obj_set(bag, member, strlen(member), value); /* takes the reference */
+}
+
+/* The pending exception's text, consumed. */
+static void expect_type_error_text(const char *expected) {
+  assert(scr_exc_pending());
+  ScrCaught *caught = scr_exc_take();
+  ScrStr *text = scr_caught_to_string(caught);
+  assert(text->len == strlen(expected) && memcmp(text->data, expected, text->len) == 0);
+  scr_str_release(text);
+  scr_caught_release(caught);
+}
+
+static void argument_error_tag_reentrancy(void) {
+  (void)tag_symbol_key(); /* the installed key is one live value until exit */
+#ifdef SCR_RC_AUDIT
+  long dyns = scr_dyn_live_count();
+#endif
+  /* Undefined tag: the plain-object wording, from a value the getter
+   * already freed. */
+  ScrDyn *bag = scr_dyn_new_obj();
+  tag_value_into(bag, "level", TAG_UNDEFINED);
+  const ScrDyn *level = scr_dyn_obj_get(bag, "level", 5);
+  assert(level != NULL);
+  scr_dyn_prop_type_fail("options.level", "of type number", level);
+  assert(scr_dyn_obj_get(bag, "level", 5) == NULL); /* the getter ran */
+  expect_type_error_text("TypeError [ERR_INVALID_ARG_TYPE]: The \"options.level\" property must be of type number. Received an instance of Object");
+
+  /* A string tag names the instance. */
+  tag_value_into(bag, "level", TAG_STRING);
+  level = scr_dyn_obj_get(bag, "level", 5);
+  assert(level != NULL);
+  scr_dyn_prop_type_fail("options.level", "of type number", level);
+  expect_type_error_text("TypeError [ERR_INVALID_ARG_TYPE]: The \"options.level\" property must be of type number. Received an instance of Level");
+
+  /* A throwing getter leaves the argument-type error as the pending
+   * exception. */
+  tag_value_into(bag, "level", TAG_THROWS);
+  level = scr_dyn_obj_get(bag, "level", 5);
+  assert(level != NULL);
+  scr_dyn_arg_type_fail("level", "of type number", level);
+  expect_type_error_text("TypeError [ERR_INVALID_ARG_TYPE]: The \"level\" argument must be of type number. Received an instance of Object");
+  scr_dyn_release(bag);
+
+  /* The tag walk itself over a borrowed value its getter frees. */
+  bag = scr_dyn_new_obj();
+  tag_value_into(bag, "level", TAG_STRING);
+  level = scr_dyn_obj_get(bag, "level", 5);
+  assert(level != NULL);
+  ScrStr *tag = scr_dyn_object_tag(level);
+  assert(tag != NULL && tag->len == 14 && memcmp(tag->data, "[object Level]", 14) == 0);
+  scr_str_release(tag);
+  scr_dyn_release(bag);
+#ifdef SCR_RC_AUDIT
+  assert(scr_dyn_live_count() == dyns);
+#endif
+}
+
+/* ── a stack-built numeric renders without taking ownership ─────────────
+ * dns's invalid-port error renders the rejected port through a ScrDyn the
+ * caller builds on its own stack (scr_dnsq_port_fail). Numeric rendering
+ * reads the header alone, so the renderer must borrow that value: a retain
+ * of stack storage takes rc 0 → 1 and the matching release runs the cycle
+ * bookkeeping and the leaf free list over the stack address, which the next
+ * box allocation would then hand out as a node. */
+static void specific_type_stack_number(void) {
+#ifdef SCR_RC_AUDIT
+  long dyns = scr_dyn_live_count();
+#endif
+  char detail[256];
+  ScrDyn value;
+  memset(&value, 0, sizeof value);
+  value.kind = SCR_DYN_NUM;
+  value.v.num = 70000;
+  const char *text = scr_dyn_specific_type(&value, detail, sizeof detail);
+  assert(strcmp(text, "type number (70000)") == 0);
+  size_t len = 0;
+  const char *counted = scr_dyn_specific_type_len(&value, detail, sizeof detail, &len);
+  assert(strcmp(counted, "type number (70000)") == 0);
+  assert(len == strlen("type number (70000)"));
+  /* The leaf free list still serves fresh boxes: a render that pooled the
+   * stack header would answer that address here. */
+  ScrDyn *box = scr_dyn_new_num(70001);
+  assert(box != &value && box->kind == SCR_DYN_NUM && box->v.num == 70001);
+  scr_dyn_release(box);
+#ifdef SCR_RC_AUDIT
+  assert(scr_dyn_live_count() == dyns);
+#endif
+}
 
 /* determineSpecificType also serves error paths that describe a value with
  * a zero-initialised stack ScrDyn (net's port validators, dns setServers).
@@ -1969,15 +2338,20 @@ int main(void) {
   record_frozen_bit();
   json_indent_ownership();
   scr_init();
+  argument_error_tag_reentrancy();
+  specific_type_stack_number();
   stack_value_is_not_held_as_heap();
   class_value_slots();
   leak_scan_record_names_nodes();
   checked_storage();
+  wide_layout_snapshot_growth();
   shared_property_keys();
   named_record_assignment();
   checked_leaf_cycles();
   error_payload_cycles();
   checked_number_storage();
+  checked_number_nan_payload();
+  dyn_typeof_name_strings();
   buffered_leaf_release();
   json_intact_regions();
   parked_capsules();

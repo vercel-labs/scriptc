@@ -195,6 +195,17 @@ static ScrDyn *stw_on_error(ScrClosure *cl, ScrDyn *const *args, size_t argc) {
  * adapter enqueues each 'data' chunk), answered through the sink. */
 static bool stw_read_into(void *ctx, const ScrFetchReadSink *sink, void *sink_ctx) {
   StwCtx *c = ctx;
+  /* Node's toWeb ends the web readable when the native readable is already
+   * destroyed: the iterator's premature close is not the web stream's
+   * error. An errored readable still rejects through the read below. */
+  if (scr_stream_is_destroyed(c->readable)) {
+    ScrError *err = scr_stream_errored(c->readable);
+    if (err == NULL) {
+      sink->close(sink_ctx);
+      return true;
+    }
+    scr_error_release(err);
+  }
   if (c->byte_mode && c->remainder != NULL) {
     size_t left = (size_t)scr_bytes_byte_len(c->remainder) - c->remainder_off;
     size_t want = c->read_limit > 0 && c->read_limit < left ? c->read_limit : left;

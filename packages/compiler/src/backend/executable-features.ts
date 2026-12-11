@@ -1,6 +1,10 @@
 /** Runtime requirements derived from the lowered program, shared by compiler hosts. */
 import { type IrModule } from "../ir/ir.js";
-import { jsObjectModelFact, moduleRuntimeFeatures } from "../ir/runtime-features.js";
+import {
+  jsObjectModelFact,
+  moduleRuntimeFeatures,
+  type RuntimeFeatures,
+} from "../ir/runtime-features.js";
 import { hasForeignFfiCallback } from "./ffi-callbacks.js";
 import type { NativeLinkFeatures } from "./native-link-info.js";
 import { withRequiredLinkFeatures } from "./native-link-info-core.js";
@@ -23,8 +27,12 @@ export function executableLinkFeatures(
   mod: IrModule,
   largePages = false,
   debugSources = false,
+  coff = false,
+  /** The module's runtime features when the caller already computed them
+   * (the LLVM emitter does, in its one walk of the module). */
+  knownRuntimeFeatures?: RuntimeFeatures,
 ): NativeLinkFeatures {
-  const features = moduleRuntimeFeatures(mod);
+  const features = knownRuntimeFeatures ?? moduleRuntimeFeatures(mod);
   // A Node island can hand its own AbortSignal to any native receiver of one,
   // and a native signal then stands for it (scr_node_island_abort.c); a
   // FileHandle web stream reaches the stream machinery's signals too.
@@ -50,7 +58,7 @@ export function executableLinkFeatures(
     (features.nodeIsland && features.eventTarget);
   // A feature that calls into another feature's units links those too
   // (LINK_FEATURE_REQUIREMENTS), whichever fact selected it.
-  return withRequiredLinkFeatures({
+  const linked = withRequiredLinkFeatures({
     ...(mod.workers ? { workers: true } : {}),
     ...(largePages ? { largePages: true } : {}),
     ...(debugSources && mod.lib === undefined ? { conversionTrace: true } : {}),
@@ -203,4 +211,11 @@ export function executableLinkFeatures(
     ...(features.webSocket ? { webSocket: true } : {}),
     ...(features.icu ? { intl: true } : {}),
   });
+  // COFF keeps scr_event_target.c's scr_dyn_invoke reference from the
+  // retained events-helper functions (their COMDATs survive /OPT:REF), so a
+  // Windows program that links the event-target unit links the dyn-invoke
+  // unit too. ELF and Mach-O drop the unreachable caller and keep the
+  // pay-for-use floor. dynInvoke requires no other unit.
+  if (coff && linked.eventTarget) linked.dynInvoke = true;
+  return linked;
 }

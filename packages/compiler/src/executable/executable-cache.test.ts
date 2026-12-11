@@ -913,6 +913,7 @@ const OPTION_KEY_RULES: Record<string, KeyRule> = {
     unkeyed: "llvm is the only backend, and the key holds its name: another value is refused",
   },
   optimization: { keyed: (o) => ({ ...o, optimization: "dev" }) },
+  debug: { keyed: (o) => ({ ...o, debugInfo: "full" }) },
   strip: { keyed: (o) => ({ ...o, strip: true }) },
   static: { keyed: (o) => ({ ...o, staticLink: true }) },
   "windows-subsystem": { keyed: (o) => ({ ...o, windowsSubsystem: "gui" }) },

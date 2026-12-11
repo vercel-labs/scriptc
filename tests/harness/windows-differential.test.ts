@@ -108,6 +108,10 @@ const WINDOWS_SKIPS: Record<string, string> = {
   // spawns succeed, exposed here where every one fails.
   "process-named-signals.cjs":
     "POSIX signal delivery: Windows Node cannot send SIGWINCH or register SIGSTOP",
+  "net-listen-path-max-length.ts":
+    "POSIX Unix domain socket path limit and chmod: Windows listen(path) returns ENOTSUP",
+  "net-listen-trailing-slash.ts":
+    "POSIX Unix domain socket path lookup and chmod: Windows listen(path) returns ENOTSUP",
   "write-signals-ignored.ts":
     "POSIX signals: Windows has no SIGPIPE or SIGXFSZ, and the children are /bin/sh",
   "write-signals-listener.mjs": "POSIX signals: Windows has no SIGPIPE or SIGXFSZ",

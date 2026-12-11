@@ -1,0 +1,52 @@
+// `instanceof` against a class declared `extends Array` inside a function:
+// every evaluation of the class creates its own class, so an instance built
+// by one call of the factory is no instance of another call's class, while
+// the class value of its own evaluation answers true.
+function make(label: string) {
+  class Rec extends Array<number> {
+    tag = label;
+  }
+  const rec = new Rec();
+  rec.push(1);
+  const values: Rec[] = [rec];
+  const first: Rec | undefined = values[0];
+  return {
+    rec,
+    Rec,
+    isTyped: (value: Rec) => value instanceof Rec,
+    isAny: (value: any) => value instanceof Rec,
+    // An element read is `Rec | undefined`.
+    isFirst: (value: Rec | undefined) => value !== undefined && value instanceof Rec,
+    // A plain array is no instance of the class.
+    isPlain: (value: number[]) => value instanceof Rec,
+    // The class value crosses as a value to a callee that only holds it.
+    check: (cls: typeof Rec, value: any) => value instanceof cls,
+  };
+}
+
+const a = make("a");
+const b = make("b");
+
+// The class value of the test's evaluation, compared with the class value the
+// instance carries.
+console.log("typed", a.isTyped(a.rec), a.isTyped(b.rec), b.isTyped(b.rec), b.isTyped(a.rec));
+console.log("any", a.isAny(a.rec), a.isAny(b.rec), b.isAny(b.rec), b.isAny(a.rec));
+console.log("direct", a.rec instanceof a.Rec, a.rec instanceof b.Rec);
+console.log("boxed", (a.rec as any) instanceof a.Rec, (a.rec as any) instanceof b.Rec);
+
+// A method result built through the class's species is an instance of the
+// class that built it, and of no other evaluation's class.
+const mappedA = a.rec.map((x) => x + 1);
+const mappedB = b.rec.map((x) => x + 1);
+console.log("species", mappedA instanceof a.Rec, mappedA instanceof b.Rec);
+console.log("species", mappedB instanceof b.Rec, mappedB instanceof a.Rec);
+
+// A plain array is no instance of either class.
+const plain: number[] = [1, 2];
+console.log("plain", a.isPlain(plain), b.isPlain(plain));
+
+// A union arm (an element read is `Rec | undefined`).
+console.log("union", a.isFirst(a.rec), a.isFirst(b.rec));
+
+// The class value crosses as a value to a callee that only holds it.
+console.log("passed", a.check(a.Rec, a.rec), a.check(b.Rec, a.rec), a.check(b.Rec, b.rec));

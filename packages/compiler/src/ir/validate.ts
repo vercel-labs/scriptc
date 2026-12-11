@@ -4532,6 +4532,19 @@ function validateFunction(
         err("libCall array.dynIsClass must name a class that extends Array", e.loc);
       return false;
     }
+    if (e.fn === "array.dynIsClassValue") {
+      const name = e.args[1]?.kind === "strLit" ? e.args[1].value : undefined;
+      const cls = name === undefined ? undefined : classes.get(name);
+      if (cls?.arrayElem === undefined)
+        err("libCall array.dynIsClassValue must name a class that extends Array", e.loc);
+      const classValue = e.args[2];
+      if (
+        classValue?.type.kind !== "classval" ||
+        (name !== undefined && classValue.type.className !== name)
+      )
+        err("libCall array.dynIsClassValue must compare the class's own class value", e.loc);
+      return false;
+    }
     if (e.fn === "array.speciesCreate") {
       if (e.args[0]?.type.kind !== "array" || !typeEquals(e.type, e.args[0].type))
         err("libCall array.speciesCreate must have its receiver's array type", e.loc);

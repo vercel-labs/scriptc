@@ -601,6 +601,13 @@ ScrArr *scr_arr_class_construct_adopt(const ScrArrClass *cls, ScrArr *result, do
 /* `value instanceof C` for a dyn value and a class that extends Array: a
  * live view of an instance of C, or a snapshot of one. */
 bool scr_dyn_is_array_class(const struct ScrDyn *d, const ScrArrClass *cls);
+/* Whether a checked-dynamic value is a live instance of C and carries the
+ * class value `class_value` in its `%classEnvironment` field, at
+ * `class_offset` bytes from the instance: the per-evaluation test
+ * `instanceof` runs for a function-local class that extends Array
+ * (scr_array.c). */
+bool scr_dyn_array_is_class_value(const struct ScrDyn *d, const ScrArrClass *cls,
+                                  size_t class_offset, const void *class_value);
 /* The class of an Array subclass instance, or NULL for a plain array. */
 const ScrArrClass *scr_arr_class_of(const ScrArr *a);
 /* Releases the elements of an Array subclass instance and frees its

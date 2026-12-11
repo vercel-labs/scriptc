@@ -2339,6 +2339,24 @@ static ScrArr *scr_arr_species_move(ScrArr *species, ScrArr *result, bool set_le
   return species;
 }
 
+/* `x instanceof C` for a class declared `extends Array` inside a function:
+ * each evaluation of the class creates its own class value, which the
+ * instance carries in its `%classEnvironment` field (at `class_offset`), so
+ * the declaration's class descriptor alone cannot tell two evaluations
+ * apart. A checked-dynamic value that is a live instance of the class is
+ * compared through that field; snapshots and every other value answer false
+ * (a snapshot carries the class's name, not the class value). */
+bool scr_dyn_array_is_class_value(const ScrDyn *d, const ScrArrClass *cls, size_t class_offset,
+                                  const void *class_value) {
+  if (d == NULL) return false;
+  if (d->kind != SCR_DYN_TYPED_REF || d->v.typed_ref.array == NULL || d->v.typed_ref.record ||
+      d->v.typed_ref.klass || d->v.typed_ref.bag_class)
+    return false;
+  const ScrArr *a = d->v.typed_ref.ptr;
+  if (scr_arr_class_of(a) != cls) return false;
+  return *(const void *const *)((const char *)a + class_offset) == class_value;
+}
+
 bool scr_dyn_is_array_class(const ScrDyn *d, const ScrArrClass *cls) {
   if (d == NULL) return false;
   /* A live view of the native instance. */

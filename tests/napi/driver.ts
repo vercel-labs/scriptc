@@ -4,6 +4,7 @@
  *
  * NAPI_ADDON names the fixture shared object; NAPI_MODE picks the case:
  *   load   — a plain object module; the addon's init runs.
+ *   twice  — two loads of the same shared object, each with its own module.
  *   fail   — the same load, with the thrown error's code and message.
  *   flags  — the RTLD flags given as 0, which the platform loader refuses.
  *   module — a module object with no exports member (Node's TypeError).
@@ -16,6 +17,11 @@ if (mode === "load") {
   process.dlopen(module, addon);
   console.log("driver loaded");
   console.log("driver node", process.version);
+} else if (mode === "twice") {
+  process.dlopen(module, addon);
+  const again = { exports: {} };
+  process.dlopen(again, addon);
+  console.log("driver twice same_exports", module.exports === again.exports);
 } else if (mode === "fail") {
   try {
     process.dlopen(module, addon);

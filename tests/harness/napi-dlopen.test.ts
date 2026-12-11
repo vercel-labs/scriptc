@@ -166,6 +166,20 @@ describe.skipIf(!hasCompiler)("Node-API addon loading (process.dlopen)", () => {
     expect(compiled.stdout).toContain("legacy init status=0 api>0=1");
   });
 
+  test("a constructor-registered addon loads a second time", async () => {
+    const addon = buildShared("legacy.c", "legacy");
+    const { binary } = await compiledDriver();
+    const compiled = run(binary, [], { NAPI_MODE: "twice", NAPI_ADDON: addon });
+    const oracle = nodeRun("twice", addon);
+    expect(compiled.exitCode).toBe(0);
+    const shape = (text: string) => text.replace(/v[\d.]+/g, "v<node>");
+    // Node runs the registration's init again for the second load, with its
+    // own exports object; the constructor does not run twice.
+    expect(shape(compiled.stdout)).toBe(shape(oracle.stdout));
+    expect(compiled.stdout).toContain("driver twice same_exports false");
+    expect(compiled.stdout.match(/legacy init status=0 api>0=1/g)).toHaveLength(2);
+  });
+
   test("a shared object with no registration is refused like Node", async () => {
     const addon = buildShared("empty.c", "empty");
     const { binary } = await compiledDriver();

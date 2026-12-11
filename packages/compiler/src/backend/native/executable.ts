@@ -314,7 +314,7 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unit((u) => u.opts.moduleNamespaceDyn === true, "scr_module_namespace_dyn.c"),
   unit((u) => u.opts.moduleClass === true, "scr_module_class.c"),
   // Primitive wrapper objects (new String/Number/Boolean, Object(primitive)).
-  unit((u) => u.opts.primitiveWrapper === true, "scr_js_wrapper.c"),
+  unit((u) => u.opts.primitiveWrapper === true || u.opts.napi === true, "scr_js_wrapper.c"),
   // %Iterator% and %Iterator.prototype% as values (ES2025 iterator helpers).
   unit((u) => u.opts.iteratorProto === true, "scr_js_iterator.c"),
   unit((u) => linksDynPromiseUnit(u.opts), "scr_async_dyn.c"),
@@ -434,7 +434,7 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   // The worker unit compares the env option against SHARE_ENV, its symbol
   // (scr_worker_events.c), so a worker program links the symbol unit even
   // when nothing else in it uses symbols.
-  unit((u) => u.opts.symbol || u.opts.workers, "scr_symbol.c"),
+  unit((u) => u.opts.symbol || u.opts.workers || u.opts.napi === true, "scr_symbol.c"),
   unit((u) => u.opts.assert && u.opts.bigint, "scr_bigint_assert.c"),
   unit((u) => u.opts.qs, "scr_qs.c"),
   // The legacy url unit references the regex, querystring and dyn-async

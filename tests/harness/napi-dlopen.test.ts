@@ -135,6 +135,23 @@ describe.skipIf(!hasCompiler)("Node-API addon loading (process.dlopen)", () => {
       expect(text).toContain("handle_scope open=0 close=0");
       expect(text).toContain("escapable open=0 escape=0 twice=12 close=0");
       expect(text).toContain("last_error status=1/0 code=1 message=Invalid argument");
+      // PR 2: primitives, strings, symbols, BigInt and Dates round-trip.
+      expect(text).toContain("p2 types undef=0 null=1 bool=2/1 global=6/1");
+      expect(text).toContain("p2 numbers d=42.5 i32=-5 u32=4294967295 i64=-9007199254740991");
+      expect(text).toContain("p2 wrong_kinds num=6 bool=7");
+      expect(text).toContain("p2 utf8 bytes=6 text=héllo units=5 latin1bytes=5 trunc=3/hé");
+      expect(text).toContain("p2 utf16_pair bytes=4 value=😀");
+      expect(text).toContain("p2 latin1 bytes=5 value=café");
+      expect(text).toContain("p2 symbol type=5 distinct=0 interned=1");
+      expect(text).toContain(
+        "p2 bigint_i64 value=-42 lossless=1 u64=18446744073709551615 lossless=1 i64ofmax=-1 lossless=0",
+      );
+      expect(text).toContain(
+        "p2 bigint_words count=2 sign=0 w0=0123456789abcdef w1=fedcba9876543210",
+      );
+      expect(text).toContain("p2 bigint_negative sign=1 w0=0123456789abcdef w1=fedcba9876543210");
+      expect(text).toContain("p2 date is=1 ms=1700000000123 invalid_nan=1");
+      expect(text).toContain("p2 coerce zero_bool=0 str_num=42 num_str=42 num_obj=6");
     }
   });
 

@@ -53,6 +53,10 @@
 #define SCR_NAPI_CDECL
 #endif
 
+#if !defined(__cplusplus)
+typedef uint16_t char16_t;
+#endif
+
 typedef struct napi_env__ *napi_env;
 typedef struct napi_value__ *napi_value;
 typedef struct napi_ref__ *napi_ref;
@@ -444,6 +448,784 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_node_version(
     version.release = "node";
   }
   *result = &version;
+  return scr_napi_clear_last_error(env);
+}
+
+/* ── Primitive values, strings, symbols, BigInt, Dates (PR 2) ─────────
+ *
+ * Every creator returns a value owned by the active handle scope, exactly
+ * as Node hands the caller a handle; the caller never owns the reference.
+ * Readers accept only the exact kind and answer Node's *_expected status
+ * otherwise. */
+
+typedef uint16_t scr_napi_char16;
+
+/** Moves a fresh value's +1 reference into the active scope (the handle the
+ * caller sees). */
+static napi_value scr_napi_take(napi_env env, ScrDyn *value) {
+  if (value == NULL) return NULL;
+  if (env->scope_top != NULL) scr_napi_scope_push(env->scope_top, value);
+  return (napi_value)value;
+}
+
+/** NAPI_PREAMBLE: clear the last error, then refuse an entry that would run
+ * JavaScript while an exception is pending. */
+static napi_status scr_napi_preamble(napi_env env) {
+  if (scr_exc_pending()) {
+    scr_napi_set_last_error(env, napi_pending_exception);
+    return napi_pending_exception;
+  }
+  return scr_napi_clear_last_error(env);
+}
+
+/** One UTF-8 code point, replacing an invalid sequence with U+FFFD and
+ * consuming one byte so the caller always advances. */
+static uint32_t scr_napi_decode_utf8(const unsigned char *p, size_t len, size_t *adv) {
+  unsigned char b0 = p[0];
+  if (b0 < 0x80) {
+    *adv = 1;
+    return b0;
+  }
+  size_t need;
+  uint32_t cp, min;
+  if ((b0 & 0xE0) == 0xC0) {
+    need = 2;
+    cp = b0 & 0x1F;
+    min = 0x80;
+  } else if ((b0 & 0xF0) == 0xE0) {
+    need = 3;
+    cp = b0 & 0x0F;
+    min = 0x800;
+  } else if ((b0 & 0xF8) == 0xF0) {
+    need = 4;
+    cp = b0 & 0x07;
+    min = 0x10000;
+  } else {
+    *adv = 1;
+    return 0xFFFD;
+  }
+  if (len < need) {
+    *adv = 1;
+    return 0xFFFD;
+  }
+  for (size_t i = 1; i < need; i++) {
+    if ((p[i] & 0xC0) != 0x80) {
+      *adv = 1;
+      return 0xFFFD;
+    }
+    cp = (cp << 6) | (p[i] & 0x3F);
+  }
+  if (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+    *adv = 1;
+    return 0xFFFD;
+  }
+  *adv = need;
+  return cp;
+}
+
+/** One code point of the runtime's WTF-8 storage (a lone surrogate keeps
+ * its own value). */
+static uint32_t scr_napi_decode_wtf8(const unsigned char *p, size_t len, size_t *adv) {
+  unsigned char b0 = p[0];
+  if (b0 < 0x80) {
+    *adv = 1;
+    return b0;
+  }
+  size_t need;
+  uint32_t cp;
+  if ((b0 & 0xE0) == 0xC0) {
+    need = 2;
+    cp = b0 & 0x1F;
+  } else if ((b0 & 0xF0) == 0xE0) {
+    need = 3;
+    cp = b0 & 0x0F;
+  } else if ((b0 & 0xF8) == 0xF0) {
+    need = 4;
+    cp = b0 & 0x07;
+  } else {
+    *adv = 1;
+    return 0xFFFD;
+  }
+  if (len < need) {
+    *adv = 1;
+    return 0xFFFD;
+  }
+  for (size_t i = 1; i < need; i++) {
+    if ((p[i] & 0xC0) != 0x80) {
+      *adv = 1;
+      return 0xFFFD;
+    }
+    cp = (cp << 6) | (p[i] & 0x3F);
+  }
+  if (cp > 0x10FFFF) cp = 0xFFFD;
+  *adv = need;
+  return cp;
+}
+
+/** A normalized WTF-8 string of `len` UTF-8 bytes (invalid sequences become
+ * U+FFFD, as V8 does when it copies one). */
+static ScrStr *scr_napi_str_from_utf8(const char *data, size_t len) {
+  char *out = (char *)malloc(len * 3 + 1);
+  if (out == NULL) return NULL;
+  size_t w = 0, i = 0;
+  while (i < len) {
+    size_t adv = 0;
+    uint32_t cp = scr_napi_decode_utf8((const unsigned char *)data + i, len - i, &adv);
+    w += scr_wtf8_put(out + w, cp);
+    i += adv;
+  }
+  ScrStr *s = scr_str_new(out, w);
+  free(out);
+  return s;
+}
+
+/** A WTF-8 string of `units` UTF-16 code units (a pair combines; a lone
+ * surrogate keeps its own value). */
+static ScrStr *scr_napi_str_from_utf16(const scr_napi_char16 *units, size_t n) {
+  char *out = (char *)malloc(n * 3 + 1);
+  if (out == NULL) return NULL;
+  size_t w = 0, i = 0;
+  while (i < n) {
+    uint32_t cp = units[i];
+    if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < n && units[i + 1] >= 0xDC00 &&
+        units[i + 1] <= 0xDFFF) {
+      cp = 0x10000 + ((cp - 0xD800) << 10) + (units[i + 1] - 0xDC00);
+      i++;
+    }
+    w += scr_wtf8_put(out + w, cp);
+    i++;
+  }
+  ScrStr *s = scr_str_new(out, w);
+  free(out);
+  return s;
+}
+
+/** A WTF-8 string of `len` Latin-1 bytes. */
+static ScrStr *scr_napi_str_from_latin1(const char *data, size_t len) {
+  char *out = (char *)malloc(len * 2 + 1);
+  if (out == NULL) return NULL;
+  size_t w = 0;
+  for (size_t i = 0; i < len; i++) w += scr_wtf8_put(out + w, (unsigned char)data[i]);
+  ScrStr *s = scr_str_new(out, w);
+  free(out);
+  return s;
+}
+
+/** UTF-8 length of a string: the WTF-8 length (a lone surrogate occupies
+ * the same three bytes its U+FFFD replacement does). */
+static size_t scr_napi_utf8_len(const ScrStr *s) { return s->len; }
+
+/** Copies a string as UTF-8, truncated at a code-point boundary, and
+ * NUL-terminates. Returns the bytes copied. */
+static size_t scr_napi_copy_utf8(const ScrStr *s, char *buf, size_t bufsize) {
+  if (bufsize == 0) return 0;
+  char *owned = NULL;
+  const char *bytes = scr_str_utf8(s, &owned);
+  size_t len = s->len;
+  size_t limit = bufsize - 1;
+  size_t cut = len <= limit ? len : limit;
+  if (cut < len) {
+    while (cut > 0 && ((unsigned char)bytes[cut] & 0xC0) == 0x80) cut--;
+  }
+  memcpy(buf, bytes, cut);
+  buf[cut] = '\0';
+  scr_str_utf8_end(owned);
+  return cut;
+}
+
+/** Copies at most `units` UTF-16 code units; returns the units copied. */
+static size_t scr_napi_copy_utf16(const ScrStr *s, scr_napi_char16 *out, size_t units) {
+  size_t w = 0, i = 0;
+  while (i < s->len && w < units) {
+    size_t adv = 0;
+    uint32_t cp = scr_napi_decode_wtf8((const unsigned char *)s->data + i, s->len - i, &adv);
+    if (cp >= 0x10000) {
+      if (w + 2 > units) break;
+      out[w++] = (scr_napi_char16)(0xD800 + ((cp - 0x10000) >> 10));
+      out[w++] = (scr_napi_char16)(0xDC00 + ((cp - 0x10000) & 0x3FF));
+    } else {
+      out[w++] = (scr_napi_char16)cp;
+    }
+    i += adv;
+  }
+  return w;
+}
+
+/** Copies at most `bytes` Latin-1 bytes (each UTF-16 code unit > 0xFF is
+ * '?'); returns the bytes written. */
+static size_t scr_napi_copy_latin1(const ScrStr *s, char *out, size_t bytes) {
+  size_t w = 0, i = 0;
+  while (i < s->len && w < bytes) {
+    size_t adv = 0;
+    uint32_t cp = scr_napi_decode_wtf8((const unsigned char *)s->data + i, s->len - i, &adv);
+    if (cp >= 0x10000) {
+      if (w + 2 > bytes) break;
+      out[w++] = '?';
+      out[w++] = '?';
+    } else {
+      out[w++] = cp < 0x100 ? (char)cp : '?';
+    }
+    i += adv;
+  }
+  return w;
+}
+
+/** Node's ToInt32 over a double. */
+static int32_t scr_napi_double_to_int32(double number) {
+  if (number != number || number == 0.0 || number == 1.0 / 0.0 || number == -1.0 / 0.0) return 0;
+  double truncated = number < 0 ? -__builtin_floor(-number) : __builtin_floor(number);
+  double wrapped = __builtin_fmod(truncated, 4294967296.0);
+  if (wrapped < 0) wrapped += 4294967296.0;
+  if (wrapped >= 2147483648.0) wrapped -= 4294967296.0;
+  return (int32_t)wrapped;
+}
+
+static uint32_t scr_napi_double_to_uint32(double number) {
+  if (number != number || number == 0.0 || number == 1.0 / 0.0 || number == -1.0 / 0.0) return 0;
+  double truncated = number < 0 ? -__builtin_floor(-number) : __builtin_floor(number);
+  double wrapped = __builtin_fmod(truncated, 4294967296.0);
+  if (wrapped < 0) wrapped += 4294967296.0;
+  return (uint32_t)wrapped;
+}
+
+static int64_t scr_napi_double_to_int64(double number) {
+  if (number != number || number == 0.0) return 0;
+  if (number >= 9223372036854775808.0) return INT64_MAX;
+  if (number <= -9223372036854775809.0) return INT64_MIN;
+  return (int64_t)number;
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_undefined(napi_env env, napi_value *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  *result = scr_napi_take(env, scr_dyn_retain(scr_dyn_undefined()));
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_null(napi_env env, napi_value *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  *result = scr_napi_take(env, scr_dyn_new_null());
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_global(napi_env env, napi_value *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrDyn *global = scr_global_object();
+  *result = scr_napi_take(env, scr_dyn_retain(global));
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_boolean(napi_env env, bool value,
+                                                            napi_value *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  *result = scr_napi_take(env, scr_dyn_new_bool(value));
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_double(napi_env env, double value,
+                                                               napi_value *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  *result = scr_napi_take(env, scr_dyn_new_num(value));
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_int32(napi_env env, int32_t value,
+                                                              napi_value *result) {
+  return napi_create_double(env, (double)value, result);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_uint32(napi_env env, uint32_t value,
+                                                               napi_value *result) {
+  return napi_create_double(env, (double)value, result);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_int64(napi_env env, int64_t value,
+                                                              napi_value *result) {
+  return napi_create_double(env, (double)value, result);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_string_utf8(napi_env env, const char *str,
+                                                                   size_t length,
+                                                                   napi_value *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (result == NULL || str == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  if (length == SCR_NAPI_AUTO_LENGTH) length = strlen(str);
+  ScrStr *text = scr_napi_str_from_utf8(str, length);
+  if (text == NULL) return scr_napi_set_last_error(env, napi_generic_failure);
+  ScrDyn *value = scr_dyn_new_str(text);
+  scr_str_release(text);
+  *result = scr_napi_take(env, value);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_string_utf16(napi_env env,
+                                                                    const char16_t *str,
+                                                                    size_t length,
+                                                                    napi_value *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (result == NULL || str == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  if (length == SCR_NAPI_AUTO_LENGTH) {
+    length = 0;
+    while (str[length] != 0) length++;
+  }
+  ScrStr *text = scr_napi_str_from_utf16(str, length);
+  if (text == NULL) return scr_napi_set_last_error(env, napi_generic_failure);
+  ScrDyn *value = scr_dyn_new_str(text);
+  scr_str_release(text);
+  *result = scr_napi_take(env, value);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_string_latin1(napi_env env, const char *str,
+                                                                     size_t length,
+                                                                     napi_value *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (result == NULL || str == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  if (length == SCR_NAPI_AUTO_LENGTH) length = strlen(str);
+  ScrStr *text = scr_napi_str_from_latin1(str, length);
+  if (text == NULL) return scr_napi_set_last_error(env, napi_generic_failure);
+  ScrDyn *value = scr_dyn_new_str(text);
+  scr_str_release(text);
+  *result = scr_napi_take(env, value);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_symbol(napi_env env, napi_value description,
+                                                              napi_value *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrStr *desc = NULL;
+  if (description != NULL) {
+    ScrDyn *d = (ScrDyn *)description;
+    if (d->kind != SCR_DYN_STR) return scr_napi_set_last_error(env, napi_string_expected);
+    desc = d->v.str;
+  }
+  ScrSym *sym = scr_sym_new(desc);
+  if (sym == NULL) return scr_napi_set_last_error(env, napi_generic_failure);
+  ScrDyn *value = scr_dyn_new_symbol(sym);
+  scr_sym_release(sym);
+  *result = scr_napi_take(env, value);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL node_api_symbol_for(napi_env env,
+                                                               const char *utf8description,
+                                                               size_t length,
+                                                               napi_value *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (result == NULL || utf8description == NULL)
+    return scr_napi_set_last_error(env, napi_invalid_arg);
+  if (length == SCR_NAPI_AUTO_LENGTH) length = strlen(utf8description);
+  ScrStr *desc = scr_napi_str_from_utf8(utf8description, length);
+  if (desc == NULL) return scr_napi_set_last_error(env, napi_generic_failure);
+  ScrSym *sym = scr_sym_for(desc);
+  scr_str_release(desc);
+  if (sym == NULL) return scr_napi_set_last_error(env, napi_generic_failure);
+  ScrDyn *value = scr_dyn_new_symbol(sym);
+  scr_sym_release(sym);
+  *result = scr_napi_take(env, value);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_typeof(napi_env env, napi_value value,
+                                                        napi_valuetype *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (value == NULL || result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  switch (((ScrDyn *)value)->kind) {
+  case SCR_DYN_UNDEF:
+    *result = napi_undefined;
+    break;
+  case SCR_DYN_NULL:
+    *result = napi_null;
+    break;
+  case SCR_DYN_BOOL:
+    *result = napi_boolean;
+    break;
+  case SCR_DYN_NUM:
+    *result = napi_number;
+    break;
+  case SCR_DYN_STR:
+    *result = napi_string;
+    break;
+  case SCR_DYN_SYMBOL:
+    *result = napi_symbol;
+    break;
+  case SCR_DYN_FUNC:
+    *result = napi_function;
+    break;
+  case SCR_DYN_BIGINT:
+    *result = napi_bigint;
+    break;
+  default:
+    *result = napi_object;
+    break;
+  }
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_value_double(napi_env env, napi_value value,
+                                                                  double *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (value == NULL || result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrDyn *v = (ScrDyn *)value;
+  if (v->kind != SCR_DYN_NUM) return scr_napi_set_last_error(env, napi_number_expected);
+  *result = v->v.num;
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_value_int32(napi_env env, napi_value value,
+                                                                 int32_t *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (value == NULL || result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrDyn *v = (ScrDyn *)value;
+  if (v->kind != SCR_DYN_NUM) return scr_napi_set_last_error(env, napi_number_expected);
+  *result = scr_napi_double_to_int32(v->v.num);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_value_uint32(napi_env env, napi_value value,
+                                                                  uint32_t *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (value == NULL || result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrDyn *v = (ScrDyn *)value;
+  if (v->kind != SCR_DYN_NUM) return scr_napi_set_last_error(env, napi_number_expected);
+  *result = scr_napi_double_to_uint32(v->v.num);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_value_int64(napi_env env, napi_value value,
+                                                                 int64_t *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (value == NULL || result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrDyn *v = (ScrDyn *)value;
+  if (v->kind != SCR_DYN_NUM) return scr_napi_set_last_error(env, napi_number_expected);
+  *result = scr_napi_double_to_int64(v->v.num);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_value_bool(napi_env env, napi_value value,
+                                                                bool *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (value == NULL || result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrDyn *v = (ScrDyn *)value;
+  if (v->kind != SCR_DYN_BOOL) return scr_napi_set_last_error(env, napi_boolean_expected);
+  *result = v->v.b;
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_value_string_utf8(napi_env env,
+                                                                      napi_value value, char *buf,
+                                                                      size_t bufsize,
+                                                                      size_t *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (value == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrDyn *v = (ScrDyn *)value;
+  if (v->kind != SCR_DYN_STR) return scr_napi_set_last_error(env, napi_string_expected);
+  if (buf == NULL) {
+    if (result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+    *result = scr_napi_utf8_len(v->v.str);
+    return scr_napi_clear_last_error(env);
+  }
+  size_t copied = scr_napi_copy_utf8(v->v.str, buf, bufsize);
+  if (result != NULL) *result = copied;
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_value_string_utf16(napi_env env,
+                                                                       napi_value value,
+                                                                       char16_t *buf,
+                                                                       size_t bufsize,
+                                                                       size_t *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (value == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrDyn *v = (ScrDyn *)value;
+  if (v->kind != SCR_DYN_STR) return scr_napi_set_last_error(env, napi_string_expected);
+  if (buf == NULL) {
+    if (result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+    *result = (size_t)scr_str_utf16_len(v->v.str);
+    return scr_napi_clear_last_error(env);
+  }
+  size_t copied = bufsize == 0 ? 0 : scr_napi_copy_utf16(v->v.str, buf, bufsize - 1);
+  if (bufsize != 0) buf[copied] = 0;
+  if (result != NULL) *result = copied;
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_value_string_latin1(napi_env env,
+                                                                        napi_value value,
+                                                                        char *buf, size_t bufsize,
+                                                                        size_t *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (value == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrDyn *v = (ScrDyn *)value;
+  if (v->kind != SCR_DYN_STR) return scr_napi_set_last_error(env, napi_string_expected);
+  if (buf == NULL) {
+    if (result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+    *result = (size_t)scr_str_utf16_len(v->v.str);
+    return scr_napi_clear_last_error(env);
+  }
+  size_t copied = bufsize == 0 ? 0 : scr_napi_copy_latin1(v->v.str, buf, bufsize - 1);
+  if (bufsize != 0) buf[copied] = '\0';
+  if (result != NULL) *result = copied;
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_bigint_int64(napi_env env, int64_t value,
+                                                                    napi_value *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrBigInt *big = scr_bigint_from_i64(value);
+  ScrDyn *boxed = scr_dyn_new_bigint(big);
+  scr_bigint_release(big);
+  *result = scr_napi_take(env, boxed);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_bigint_uint64(napi_env env, uint64_t value,
+                                                                     napi_value *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrBigInt *big = scr_bigint_from_u64(value);
+  ScrDyn *boxed = scr_dyn_new_bigint(big);
+  scr_bigint_release(big);
+  *result = scr_napi_take(env, boxed);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_bigint_words(napi_env env, int sign_bit,
+                                                                    size_t word_count,
+                                                                    const uint64_t *words,
+                                                                    napi_value *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (words == NULL || result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  if (word_count > 1073741824) return scr_napi_set_last_error(env, napi_invalid_arg);
+  char *hex = (char *)malloc(word_count * 16 + 3);
+  if (hex == NULL) return scr_napi_set_last_error(env, napi_generic_failure);
+  size_t w = 0;
+  hex[w++] = '0';
+  hex[w++] = 'x';
+  for (size_t i = word_count; i > 0; i--) {
+    char part[17];
+    snprintf(part, sizeof part, "%016llx", (unsigned long long)words[i - 1]);
+    memcpy(hex + w, part, 16);
+    w += 16;
+  }
+  if (word_count == 0) hex[w++] = '0';
+  ScrStr *text = scr_str_new(hex, w);
+  free(hex);
+  ScrBigInt *big = scr_bigint_parse(text);
+  scr_str_release(text);
+  if (big == NULL) return scr_napi_set_last_error(env, napi_generic_failure);
+  /* A zero magnitude has no sign. */
+  uint64_t magnitude = 0;
+  uint32_t magnitude_words = 0;
+  bool nonzero = scr_bigint_mag64(big, &magnitude, &magnitude_words) != 0;
+  if (sign_bit && nonzero) {
+    ScrBigInt *negated = scr_bigint_neg(big);
+    scr_bigint_release(big);
+    big = negated;
+  }
+  ScrDyn *boxed = scr_dyn_new_bigint(big);
+  scr_bigint_release(big);
+  *result = scr_napi_take(env, boxed);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_value_bigint_int64(napi_env env,
+                                                                       napi_value value,
+                                                                       int64_t *result,
+                                                                       bool *lossless) {
+  if (env == NULL) return napi_invalid_arg;
+  if (value == NULL || result == NULL || lossless == NULL)
+    return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrDyn *v = (ScrDyn *)value;
+  if (v->kind != SCR_DYN_BIGINT) return scr_napi_set_last_error(env, napi_bigint_expected);
+  uint64_t mag = 0;
+  uint32_t words = 0;
+  int sign = scr_bigint_mag64(v->v.bigint, &mag, &words);
+  *lossless = sign == 0 || (words <= 1 && (sign > 0 ? mag <= 9223372036854775807ULL
+                                                    : mag <= 9223372036854775808ULL));
+  *result = sign < 0 ? (int64_t)(0 - mag) : (int64_t)mag;
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_value_bigint_uint64(napi_env env,
+                                                                        napi_value value,
+                                                                        uint64_t *result,
+                                                                        bool *lossless) {
+  if (env == NULL) return napi_invalid_arg;
+  if (value == NULL || result == NULL || lossless == NULL)
+    return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrDyn *v = (ScrDyn *)value;
+  if (v->kind != SCR_DYN_BIGINT) return scr_napi_set_last_error(env, napi_bigint_expected);
+  uint64_t mag = 0;
+  uint32_t words = 0;
+  int sign = scr_bigint_mag64(v->v.bigint, &mag, &words);
+  *lossless = sign >= 0 && words <= 1;
+  *result = sign < 0 ? (uint64_t)(0 - mag) : mag;
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_value_bigint_words(napi_env env,
+                                                                       napi_value value,
+                                                                       int *sign_bit,
+                                                                       size_t *word_count,
+                                                                       uint64_t *words) {
+  if (env == NULL) return napi_invalid_arg;
+  if (value == NULL || word_count == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrDyn *v = (ScrDyn *)value;
+  if (v->kind != SCR_DYN_BIGINT) return scr_napi_set_last_error(env, napi_bigint_expected);
+  ScrStr *text = scr_bigint_to_string(v->v.bigint, 16);
+  if (text == NULL) return scr_napi_set_last_error(env, napi_generic_failure);
+  size_t digits = 0;
+  int negative = 0;
+  if (text->len != 0 && text->data[0] == '-') {
+    negative = 1;
+    digits = text->len - 1;
+  } else {
+    digits = text->len;
+  }
+  const char *hex = text->data + (negative ? 1 : 0);
+  /* 0n has no words (V8's WordCount is zero), however its digits print. */
+  bool all_zero = true;
+  for (size_t i = 0; i < digits; i++) {
+    if (hex[i] != '0') {
+      all_zero = false;
+      break;
+    }
+  }
+  size_t needed = all_zero ? 0 : (digits + 15) / 16;
+  if (sign_bit == NULL && words == NULL) {
+    *word_count = needed;
+    scr_str_release(text);
+    return scr_napi_clear_last_error(env);
+  }
+  if (sign_bit == NULL || words == NULL) {
+    scr_str_release(text);
+    return scr_napi_set_last_error(env, napi_invalid_arg);
+  }
+  size_t capacity = *word_count;
+  size_t copy = needed < capacity ? needed : capacity;
+  for (size_t w = 0; w < copy; w++) {
+    uint64_t value64 = 0;
+    /* Digits come most-significant first: word w takes the 16 digits that
+     * end 16*w positions from the end. */
+    size_t end = digits > w * 16 ? digits - w * 16 : 0;
+    size_t start = end > 16 ? end - 16 : 0;
+    for (size_t i = start; i < end; i++) {
+      char c = hex[i];
+      uint64_t nibble = c >= '0' && c <= '9' ? (uint64_t)(c - '0')
+                        : c >= 'a' && c <= 'f' ? (uint64_t)(c - 'a' + 10)
+                                               : (uint64_t)(c - 'A' + 10);
+      value64 = (value64 << 4) | nibble;
+    }
+    words[w] = value64;
+  }
+  *word_count = needed;
+  *sign_bit = negative && needed != 0 ? 1 : 0;
+  scr_str_release(text);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_date(napi_env env, double time,
+                                                             napi_value *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  /* TimeClip: outside ±8.64e15 ms the date is invalid (NaN). */
+  double ms = time;
+  if (!(ms >= -8640000000000000.0 && ms <= 8640000000000000.0)) ms = 0.0 / 0.0;
+  else if (ms < 0) ms = -__builtin_floor(-ms);
+  else ms = __builtin_floor(ms);
+  ScrDyn *date = scr_dyn_native_date_from_ms(ms);
+  if (date == NULL) return scr_napi_set_last_error(env, napi_generic_failure);
+  *result = scr_napi_take(env, date);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_is_date(napi_env env, napi_value value,
+                                                         bool *is_date) {
+  if (env == NULL) return napi_invalid_arg;
+  if (value == NULL || is_date == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  *is_date = scr_dyn_native_date_is((ScrDyn *)value);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_date_value(napi_env env, napi_value value,
+                                                                double *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (value == NULL || result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  if (!scr_dyn_native_date_is((ScrDyn *)value))
+    return scr_napi_set_last_error(env, napi_date_expected);
+  *result = scr_dyn_native_date_value((ScrDyn *)value);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_coerce_to_bool(napi_env env, napi_value value,
+                                                                napi_value *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (value == NULL || result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  *result = scr_napi_take(env, scr_dyn_new_bool(scr_dyn_truthy((ScrDyn *)value)));
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_coerce_to_number(napi_env env, napi_value value,
+                                                                  napi_value *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (value == NULL || result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  napi_status status = scr_napi_preamble(env);
+  if (status != napi_ok) return status;
+  double number = 0;
+  if (!scr_dyn_number_coerce_js((ScrDyn *)value, &number)) {
+    if (scr_exc_pending()) return scr_napi_set_last_error(env, napi_pending_exception);
+    return scr_napi_set_last_error(env, napi_generic_failure);
+  }
+  *result = scr_napi_take(env, scr_dyn_new_num(number));
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_coerce_to_string(napi_env env, napi_value value,
+                                                                  napi_value *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (value == NULL || result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  napi_status status = scr_napi_preamble(env);
+  if (status != napi_ok) return status;
+  ScrStr *text = scr_dyn_string_coerce((ScrDyn *)value);
+  if (text == NULL) return scr_napi_set_last_error(env, napi_pending_exception);
+  ScrDyn *boxed = scr_dyn_new_str(text);
+  scr_str_release(text);
+  *result = scr_napi_take(env, boxed);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_coerce_to_object(napi_env env, napi_value value,
+                                                                  napi_value *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (value == NULL || result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  napi_status status = scr_napi_preamble(env);
+  if (status != napi_ok) return status;
+  ScrDyn *v = (ScrDyn *)value;
+  if (v->kind == SCR_DYN_OBJ || v->kind == SCR_DYN_ARR || v->kind == SCR_DYN_FUNC ||
+      v->kind == SCR_DYN_BYTES || v->kind == SCR_DYN_HANDLE || v->kind == SCR_DYN_PROMISE ||
+      v->kind == SCR_DYN_TYPED_REF || v->kind == SCR_DYN_PROXY) {
+    *result = scr_napi_take(env, scr_dyn_retain(v));
+    return scr_napi_clear_last_error(env);
+  }
+  ScrDyn *wrapper = scr_js_wrapper_to_object(v, NULL, NULL, NULL);
+  if (wrapper == NULL) return scr_napi_set_last_error(env, napi_pending_exception);
+  *result = scr_napi_take(env, wrapper);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_strict_equals(napi_env env, napi_value lhs,
+                                                               napi_value rhs, bool *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (lhs == NULL || rhs == NULL || result == NULL)
+    return scr_napi_set_last_error(env, napi_invalid_arg);
+  *result = scr_dyn_strict_eq((ScrDyn *)lhs, (ScrDyn *)rhs);
   return scr_napi_clear_last_error(env);
 }
 

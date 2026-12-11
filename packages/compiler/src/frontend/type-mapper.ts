@@ -13030,35 +13030,45 @@ function mapRecordTypeInner(
           .getPropertiesOfType(widened)
           .every((p) => fits(mapType(checker.getTypeOfSymbol(p), ctx)))
       ) {
-        /* The INCOMING-header record ({ [name]: string | string[] |
-         * undefined }) is the runtime IncomingMessage.headers object.
-         * Checking it into a struct/record copy would answer a new object
-         * on every read and lose writes made through an alias; it stays the
-         * checked-dynamic object itself, and per-name reads keep their
-         * specialized lowerings. The outgoing slot (which carries a number
-         * arm) still maps to the record the writeHead paths build.
+        /* The INCOMING-header VALUE ({ [name]: string | string[] |
+         * undefined }, no declared members) is the runtime
+         * IncomingMessage.headers object. It stays the checked-dynamic
+         * object through EVERY static type it is written under — the
+         * IncomingMessage property, a locally declared interface, a type
+         * alias, a Record<> instantiation, a typed parameter — because a
+         * copy would answer a fresh object: a sanitizer that deletes
+         * `authorization` through an interface-typed alias would edit only
+         * the copy and the live headers would keep the secret.
          *
-         * The SHAPE alone cannot say "incoming headers": ParsedUrlQuery and
-         * user Dicts are structurally identical, and mapping them to DYN
-         * would fence querystring.parse (its result must stay the record).
-         * The declaration decides: the type literal is written verbatim in a
-         * property named `headers` of an `IncomingMessage`. */
-        const incomingHeadersSlot = (() => {
+         * The shape alone cannot say "incoming header value": querystring's
+         * ParsedUrlQuery is structurally identical and its parse result must
+         * stay the record, and an object literal that spreads headers into
+         * a new record is a copy by construction. So the DECLARATION
+         * decides: querystring's own interface and object literals keep the
+         * record; every other declaration (or a mapped type such as
+         * Record<>) takes the live object. The outgoing slot (a number arm)
+         * and the tls attribute records (no undefined arm) keep the record. */
+        const incomingHeaderValue = (() => {
+          if (checker.getPropertiesOfType(widened).length !== 0) return false;
           if (slotDef.arms.some((arm) => arm.kind === "f64")) return false;
+          if (!slotDef.arms.some((arm) => arm.kind === "undefinedT")) return false;
           const decls = widened.getSymbol()?.declarations;
-          if (decls === undefined || decls.length !== 1 || !ts.isTypeLiteralNode(decls[0]))
-            return false;
-          const prop = decls[0].parent;
-          return (
-            ts.isPropertySignature(prop) &&
-            ts.isIdentifier(prop.name) &&
-            prop.name.text === "headers" &&
-            ts.isInterfaceDeclaration(prop.parent) &&
-            ts.isIdentifier(prop.parent.name) &&
-            prop.parent.name.text === "IncomingMessage"
-          );
+          if (decls !== undefined && decls.length > 0) {
+            if (decls.some((d) => ts.isObjectLiteralExpression(d))) return false;
+            for (const d of decls) {
+              for (let p: ts.Node | undefined = d; p !== undefined; p = p.parent) {
+                if (
+                  ts.isModuleDeclaration(p) &&
+                  ts.isStringLiteral(p.name) &&
+                  p.name.text === "querystring"
+                )
+                  return false;
+              }
+            }
+          }
+          return true;
         })();
-        if (incomingHeadersSlot) return DYN;
+        if (incomingHeaderValue) return DYN;
         return { kind: "record", shapeId: shapes.intern([], false, canonical, []) };
       }
     }

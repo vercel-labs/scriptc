@@ -1564,6 +1564,9 @@ export interface DegradedType {
 
 /** The Lowerer's pass configuration (see lowerToIr). */
 export interface LowererMode {
+  /** LoadResult.moduleEdges: every program file's module edges, require()
+   * edges included. Lowering reads it for the retryable-entry fact. */
+  moduleEdges?: ReadonlyMap<ts.SourceFile, readonly CycleEdge[]> | undefined;
   /** Unit shards reachable emit retains separately and merges in unit order
    * (LowerOptions.shards, shard-retention.ts). 1 is the single-pass path. */
   shards?: number;
@@ -2161,6 +2164,7 @@ function lowerToIrWithIslands(
       dynamicImportRejections: options.dynamicImportRejections,
       ffiImports,
       libraryCallbacks,
+      moduleEdges: options.moduleEdges,
       forkTargets,
       workerTargets,
       workerOnlyModules,
@@ -2206,6 +2210,7 @@ function lowerToIrWithIslands(
             dynamicImportRejections: options.dynamicImportRejections,
             ffiImports,
             libraryCallbacks,
+            moduleEdges: options.moduleEdges,
             forkTargets,
             workerTargets,
             workerOnlyModules,
@@ -2354,6 +2359,7 @@ function lowerToIrWithIslands(
         inlineRequireCycleCalls,
         ffiImports,
         libraryCallbacks,
+        moduleEdges: options.moduleEdges,
         forkTargets,
         workerTargets,
         workerOnlyModules,
@@ -2453,6 +2459,7 @@ function lowerToIrWithIslands(
       dynamicImportRejections: options.dynamicImportRejections,
       ffiImports,
       libraryCallbacks,
+      moduleEdges: options.moduleEdges,
       forkTargets,
       workerTargets,
       workerOnlyModules,
@@ -2559,6 +2566,7 @@ function lowerToIrWithIslands(
       dynamicImportRejections: options.dynamicImportRejections,
       ffiImports,
       libraryCallbacks,
+      moduleEdges: options.moduleEdges,
       forkTargets,
       workerTargets,
       workerOnlyModules,
@@ -2852,6 +2860,7 @@ function lowerToIrWithIslands(
       define: options.define,
       ffiImports,
       libraryCallbacks,
+      moduleEdges: options.moduleEdges,
       forkTargets,
       workerTargets,
       workerOnlyModules,
@@ -6271,6 +6280,13 @@ export class Lowerer {
   /** Embedded fork roots and their private startup ids. */
   readonly forkTargets: readonly ts.SourceFile[];
   readonly workerTargets: readonly ts.SourceFile[];
+  /** Whether a program module's require()/import() names the entry module:
+   * the one way %main's single init call is not the entry's only one, so a
+   * failed entry evaluation must stay retryable. */
+  readonly entryReachedByProgram: boolean;
+  /** LIBRARY mode (LowerOptions.libRoots): the embedder calls the init entry
+   * once per instance, so a failed initializer is not retried here. */
+  libraryBuild = false;
   /** The modules only worker entries reach: their code never runs on the
    * main thread, so what a worker thread cannot do with a Node island is
    * known at build time there (lower-node-island.ts, SC8012). A module the
@@ -7548,6 +7564,11 @@ export class Lowerer {
     "legacyDecoratorFiles",
     "decoratorMetadataFiles",
     "libraryCallbacks",
+    // Whether %main's single init call is the entry's only one, from the
+    // load's module edges, and the library-mode setting that turns the retry
+    // wrapper off: both fixed before any unit lowers.
+    "entryReachedByProgram",
+    "libraryBuild",
     "ffiBindingSymbols",
     "ffiErrorSymbols",
     "priorRetriedSymbols",
@@ -8828,6 +8849,9 @@ export class Lowerer {
     this.ffiErrorSymbols = mode.ffiErrorSymbols ?? null;
     this.ffiImports = mode.ffiImports ?? [];
     this.forkTargets = mode.forkTargets ?? [];
+    this.entryReachedByProgram = [...(mode.moduleEdges?.values() ?? [])].some((edges) =>
+      edges.some((edge) => edge.dep.fileName === entry.fileName),
+    );
     this.frontendServices = mode.frontendServices;
     this.admittedOpinions = mode.admittedOpinions ?? [];
     this.inlineRequireCycleCalls = mode.inlineRequireCycleCalls ?? new Set();
@@ -17879,6 +17903,7 @@ export class Lowerer {
     // (caught-value and class dispatch); key-order notes follow the record
     // literals they rebuild until the witness pass has read them.
     observeRecordLiteralRebuilds((from, to) => this.keyOrder.follow(from, to));
+    this.libraryBuild = extraRoots !== undefined;
     this.deferredModuleInitializers = new DeferredModuleInitializers();
     const parts = this.splitFiles();
     this.narrowing.setFiles(parts.map((fp) => fp.sf));

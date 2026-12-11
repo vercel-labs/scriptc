@@ -231,6 +231,8 @@ static pthread_mutex_t scr_napi_legacy_lock = PTHREAD_MUTEX_INITIALIZER;
 #define SCR_NAPI_LEGACY_UNLOCK() (void)pthread_mutex_unlock(&scr_napi_legacy_lock)
 #endif
 
+static void scr_napi_throw_to_object(void);
+
 /* The messages napi_get_last_error_info reports, indexed by napi_status:
  * Node's exact table (js_native_api_v8.cc). */
 static const char *const scr_napi_error_messages[] = {
@@ -514,8 +516,12 @@ static napi_status scr_napi_preamble(napi_env env) {
   return scr_napi_clear_last_error(env);
 }
 
-/** One UTF-8 code point, replacing an invalid sequence with U+FFFD and
- * consuming one byte so the caller always advances. */
+/** One UTF-8 code point, replacing an invalid sequence with U+FFFD. As
+ * V8's decoder does, an invalid sequence is consumed by its maximal
+ * subpart: a truncated lead-and-continuations run eats the bytes present,
+ * a bad continuation eats the valid prefix before it, and an out-of-range
+ * code point (an overlong form, a surrogate, or above U+10FFFF) eats only
+ * its lead byte. `adv` is always at least one. */
 static uint32_t scr_napi_decode_utf8(const unsigned char *p, size_t len, size_t *adv) {
   unsigned char b0 = p[0];
   if (b0 < 0x80) {
@@ -541,12 +547,12 @@ static uint32_t scr_napi_decode_utf8(const unsigned char *p, size_t len, size_t 
     return 0xFFFD;
   }
   if (len < need) {
-    *adv = 1;
+    *adv = len; /* the whole truncated run is one replacement */
     return 0xFFFD;
   }
   for (size_t i = 1; i < need; i++) {
     if ((p[i] & 0xC0) != 0x80) {
-      *adv = 1;
+      *adv = i; /* the valid prefix is one replacement */
       return 0xFFFD;
     }
     cp = (cp << 6) | (p[i] & 0x3F);
@@ -676,8 +682,10 @@ static size_t scr_napi_copy_utf16(const ScrStr *s, scr_napi_char16 *out, size_t 
     size_t adv = 0;
     uint32_t cp = scr_napi_decode_wtf8((const unsigned char *)s->data + i, s->len - i, &adv);
     if (cp >= 0x10000) {
-      if (w + 2 > units) break;
+      /* A buffer with room for one more unit takes the high surrogate and
+       * stops (a code-unit prefix, as V8 writes it). */
       out[w++] = (scr_napi_char16)(0xD800 + ((cp - 0x10000) >> 10));
+      if (w == units) break;
       out[w++] = (scr_napi_char16)(0xDC00 + ((cp - 0x10000) & 0x3FF));
     } else {
       out[w++] = (scr_napi_char16)cp;
@@ -687,19 +695,20 @@ static size_t scr_napi_copy_utf16(const ScrStr *s, scr_napi_char16 *out, size_t 
   return w;
 }
 
-/** Copies at most `bytes` Latin-1 bytes (each UTF-16 code unit > 0xFF is
- * '?'); returns the bytes written. */
+/** Copies at most `bytes` Latin-1 bytes: the low byte of each UTF-16 code
+ * unit, as V8's Write does (U+0100's units are 0x0100, so it writes 0x00).
+ * Returns the bytes written. */
 static size_t scr_napi_copy_latin1(const ScrStr *s, char *out, size_t bytes) {
   size_t w = 0, i = 0;
   while (i < s->len && w < bytes) {
     size_t adv = 0;
     uint32_t cp = scr_napi_decode_wtf8((const unsigned char *)s->data + i, s->len - i, &adv);
     if (cp >= 0x10000) {
-      if (w + 2 > bytes) break;
-      out[w++] = '?';
-      out[w++] = '?';
+      uint32_t v = cp - 0x10000;
+      out[w++] = (char)((0xD800 + (v >> 10)) & 0xFF);
+      if (w < bytes) out[w++] = (char)((0xDC00 + (v & 0x3FF)) & 0xFF);
     } else {
-      out[w++] = cp < 0x100 ? (char)cp : '?';
+      out[w++] = (char)(cp & 0xFF);
     }
     i += adv;
   }
@@ -725,7 +734,8 @@ static uint32_t scr_napi_double_to_uint32(double number) {
 }
 
 static int64_t scr_napi_double_to_int64(double number) {
-  if (number != number || number == 0.0) return 0;
+  /* Node's IntegerValue answers 0 for NaN and both infinities. */
+  if (number != number || number == 0.0 || number == 1.0 / 0.0 || number == -1.0 / 0.0) return 0;
   if (number >= 9223372036854775808.0) return INT64_MAX;
   if (number <= -9223372036854775809.0) return INT64_MIN;
   return (int64_t)number;
@@ -1216,7 +1226,9 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_coerce_to_number(napi_env env, n
   if (status != napi_ok) return status;
   double number = 0;
   if (!scr_dyn_number_coerce_js((ScrDyn *)value, &number)) {
-    if (scr_exc_pending()) return scr_napi_set_last_error(env, napi_pending_exception);
+    /* Node's ToNumber path answers napi_number_expected, leaving the
+     * user's own exception pending for the addon to observe. */
+    if (scr_exc_pending()) return scr_napi_set_last_error(env, napi_number_expected);
     return scr_napi_set_last_error(env, napi_generic_failure);
   }
   *result = scr_napi_take(env, scr_dyn_new_num(number));
@@ -1230,7 +1242,9 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_coerce_to_string(napi_env env, n
   napi_status status = scr_napi_preamble(env);
   if (status != napi_ok) return status;
   ScrStr *text = scr_dyn_string_coerce((ScrDyn *)value);
-  if (text == NULL) return scr_napi_set_last_error(env, napi_pending_exception);
+  /* A throwing toString keeps its exception pending and reports
+   * napi_string_expected, as Node's ToString path does. */
+  if (text == NULL) return scr_napi_set_last_error(env, napi_string_expected);
   ScrDyn *boxed = scr_dyn_new_str(text);
   scr_str_release(text);
   *result = scr_napi_take(env, boxed);
@@ -1244,10 +1258,11 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_coerce_to_object(napi_env env, n
   napi_status status = scr_napi_preamble(env);
   if (status != napi_ok) return status;
   ScrDyn *v = (ScrDyn *)value;
-  /* ToObject of null or undefined is Node's catchable TypeError. */
+  /* ToObject throws its TypeError for null and undefined; the member
+   * accessors' Object() path (which turns both into {}) is not this one. */
   if (v->kind == SCR_DYN_UNDEF || v->kind == SCR_DYN_NULL) {
     scr_napi_throw_to_object();
-    return scr_napi_set_last_error(env, napi_pending_exception);
+    return scr_napi_set_last_error(env, napi_object_expected);
   }
   if (v->kind == SCR_DYN_OBJ || v->kind == SCR_DYN_ARR || v->kind == SCR_DYN_FUNC ||
       v->kind == SCR_DYN_BYTES || v->kind == SCR_DYN_HANDLE || v->kind == SCR_DYN_PROMISE ||

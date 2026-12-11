@@ -2634,6 +2634,14 @@ ScrDyn *scr_dyn_prepare_method(ScrDyn *recv, const char *method);
  * THROW (NULL with the exception pending). */
 ScrDyn *scr_dyn_prepare_method_inherited(ScrDyn *recv, const char *method);
 ScrDyn *scr_dyn_invoke_prepared(ScrDyn *recv, ScrDyn *callee, const char *method, ScrDyn *const *args, size_t argc, const char *what);
+/* scr_dyn_invoke_prepared over a runtime-arity pack (`recv.m(...xs)`):
+ * `args` is the fresh dyn array of evaluated arguments. A NULL callee means
+ * the receiver takes full method dispatch (arrays and native handles answer
+ * NULL from scr_dyn_prepare_method), so the pack's elements go to
+ * scr_dyn_invoke; a prepared callee is applied with `this` = recv.
+ * Borrows receiver, callee and pack; result owned (+1). MAY THROW. */
+ScrDyn *scr_dyn_invoke_prepared_spread(ScrDyn *recv, ScrDyn *callee, const char *method,
+                                       const ScrDyn *args, const char *what);
 /* scr_dyn_invoke_prepared for a call site whose method name is a constant:
  * *mid_slot, the site's -1-initialized slot, caches the name's method id
  * after the first call, so later calls skip the name lookup. */

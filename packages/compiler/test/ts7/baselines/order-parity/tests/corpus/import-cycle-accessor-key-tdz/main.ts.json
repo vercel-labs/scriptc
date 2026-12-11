@@ -1,0 +1,8 @@
+{
+ "order": [
+  "<repo>/tests/corpus/import-cycle-accessor-key-tdz/b.ts",
+  "<repo>/tests/corpus/import-cycle-accessor-key-tdz/a.ts",
+  "<repo>/tests/corpus/import-cycle-accessor-key-tdz/main.ts"
+ ],
+ "diags": []
+}

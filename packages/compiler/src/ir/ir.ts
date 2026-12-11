@@ -4131,6 +4131,11 @@ export type IrExpr =
       calleeName: string;
       calleeNameValue?: IrExpr;
       args: IrExpr[];
+      /** Runtime-arity form (`recv.m(...xs)`): like dynCall's, the listed
+       * argument positions hold dyn arrays that flatten into the argument
+       * list left-to-right (`what` is the spread expression's spelling).
+       * The prepared method is applied through the packed array. */
+      spreads?: { arg: number; what: string }[];
       type: IrType;
       loc: SrcLoc;
     }

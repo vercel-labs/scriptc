@@ -1011,6 +1011,9 @@ function lowerExprInner(lowerer: Lowerer, expr: ts.Expression): IrExpr {
     // the read answers the strict-mode plain-call undefined, the old
     // constant. TypeScript keeps the fence (noImplicitThis makes it a
     // compile-time story there).
+    if (lowerer.inStaticHasInstanceHook) {
+      return { kind: "libCall", fn: "dyn.this", args: [], type: DYN, loc };
+    }
     if (isJsSourceFile(ts.getSourceFileOfNode(expr))) {
       // Module scope of a CommonJS file: `this` is module.exports.
       const exportsThis = lowerCjsTopLevelThis(lowerer, expr);

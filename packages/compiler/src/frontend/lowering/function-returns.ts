@@ -321,6 +321,14 @@ export function declaredReturnType(
     returnedSlotIsClass(lowerer, ret)
   )
     return ret.kind === "promise" ? { ...ret, inner: DYN } : DYN;
+  // A function that returns a module var directly can run before that var's
+  // declaration (a hoisted function called from a cycle): Node answers
+  // undefined there, so its result admits undefined
+  // (markCycleVarReturns).
+  if (lowerer.cycleVarReturnWidening.has(decl))
+    return ret.kind === "promise"
+      ? { ...ret, inner: lowerer.runtimeOptionalType(ret.inner) }
+      : lowerer.runtimeOptionalType(ret);
   return ret;
 }
 

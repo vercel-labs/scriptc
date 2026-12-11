@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/generic-spread-native-handle-receiver.ts"
+ ],
+ "diags": []
+}

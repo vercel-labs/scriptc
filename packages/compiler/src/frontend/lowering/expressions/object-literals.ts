@@ -53,6 +53,7 @@ import {
   fenceSymbolFieldCopy,
   symbolFieldDisplayName,
 } from "../symbol-fields.js";
+import { cycleBindingStorageRead } from "../cycle-initialization.js";
 import { planUnionRetag } from "../union-retag.js";
 import { literalValues } from "../../literal-values.js";
 import { jsHoldsDynObject, runtimeOptionalStorageOperand } from "../lower-exprs.js";
@@ -493,7 +494,17 @@ export function lowerDynObjectLiteral(
     if (ts.isComputedPropertyName(name)) {
       const folded = literalComputedKey(lowerer, name);
       if (folded !== null) {
-        key = { kind: "strLit", value: folded, type: STRING, loc: locOf(name) };
+        const literal: IrExpr = { kind: "strLit", value: folded, type: STRING, loc: locOf(name) };
+        const read = cycleBindingStorageRead(lowerer, name.expression, locOf(name));
+        key = read
+          ? {
+              kind: "seqExpr",
+              stmts: [{ kind: "exprStmt", expr: read, loc: locOf(name) }],
+              result: literal,
+              type: STRING,
+              loc: locOf(name),
+            }
+          : literal;
       } else {
         let k = lowerer.lowerExpr(name.expression);
         if (k.type.kind === "union" && lowerer.dynConvertible(k.type))
@@ -2055,6 +2066,11 @@ export function lowerObjectLiteral(
   };
 
   const fields: { name: string; value: IrExpr; overflow?: true }[] = [];
+  // Folded computed keys that name a cycle binding still READ the binding
+  // (Node evaluates the key), so the initialization check runs where the
+  // key evaluates: attached to the property's own value, after every
+  // earlier property's initializer, never hoisted above them.
+  const cycleKeyReads = new Map<ts.ObjectLiteralElementLike, IrExpr>();
   const spreadStmts: IrStmt[] = [];
   const hasSpread = expr.properties.nodes.some(ts.isSpreadAssignment);
   const captured = new Set<IrExpr>();
@@ -2164,7 +2180,29 @@ export function lowerObjectLiteral(
   // when the checker's shape fits the target, the copied object can hold
   // more (slice 3).
   let widthDynSource = false;
+  /** The property's value with its folded cyclic key read in front: the
+   * key evaluates immediately before the value, after earlier properties. */
+  const withCycleKeyRead = (prop: ts.ObjectLiteralElementLike, value: IrExpr): IrExpr => {
+    const read = cycleKeyReads.get(prop);
+    if (read === undefined) return value;
+    cycleKeyReads.delete(prop);
+    return {
+      kind: "seqExpr",
+      stmts: [{ kind: "exprStmt", expr: read, loc: read.loc }],
+      result: value,
+      type: value.type,
+      loc: value.loc,
+    };
+  };
   for (const prop of expr.properties.nodes) {
+    // A folded computed key that names a cycle binding registers its read
+    // before any member kind handles the property: accessors (get/set)
+    // evaluate their key too, and Node runs that read at the key's own
+    // position whether or not a data field follows.
+    if (prop.name && ts.isComputedPropertyName(prop.name)) {
+      const read = cycleBindingStorageRead(lowerer, prop.name.expression, locOf(prop.name));
+      if (read !== null) cycleKeyReads.set(prop, read);
+    }
     // A later contributor can mutate an earlier source or overwrite a
     // value with effects. Snapshot pending fields at their source position,
     // before evaluating the next contributor, even if they are overwritten.
@@ -2852,7 +2890,7 @@ export function lowerObjectLiteral(
       }
       const closure = lowerer.coerceInto(prop, lowerer.lowerLambda(prop), slotT);
       if (!typeEquals(closure.type, slotT)) lowerer.badType(prop, lowerer.typeOf(prop));
-      fields.push({ name: slotName, value: closure });
+      fields.push({ name: slotName, value: withCycleKeyRead(prop, closure) });
       continue;
     }
     const name = propNameText(lowerer, prop.name!); // key-form-checked above
@@ -2977,7 +3015,7 @@ export function lowerObjectLiteral(
       // are last-write-wins already; a duplicate literal key is a tsc
       // error anyway).
       const slotted = lowerer.intoIndexValueSlot(value, shape.indexValue!, valueNode);
-      fields.push({ name, value: slotted, overflow: true });
+      fields.push({ name, value: withCycleKeyRead(prop, slotted), overflow: true });
       continue;
     }
     // A nested literal whose own fields widened for missing-element reads
@@ -3020,7 +3058,7 @@ export function lowerObjectLiteral(
     }
     const at = fields.findIndex((x) => x.name === name);
     if (at >= 0) fields.splice(at, 1);
-    fields.push({ name, value });
+    fields.push({ name, value: withCycleKeyRead(prop, value) });
     orderSegments.push({ kind: "key", name, definite: true });
     widthSegments.push({ kind: "key", name });
   }
@@ -3062,9 +3100,15 @@ export function lowerObjectLiteral(
     recordMayKeepSource(lowerer, type)
   )
     lowerer.keyOrder.width(result, widthSegments, widthDrops || widthDynSource);
-  return spreadStmts.length === 0
-    ? result
-    : { kind: "seqExpr", stmts: spreadStmts, result, type, loc };
+  // A property that emitted no field (a generic callable member skipped at
+  // its declaration) still evaluates its key: keep the read first.
+  const leading: IrStmt[] = [...cycleKeyReads.values()].map((read) => ({
+    kind: "exprStmt",
+    expr: read,
+    loc: read.loc,
+  }));
+  const stmts = [...leading, ...spreadStmts];
+  return stmts.length === 0 ? result : { kind: "seqExpr", stmts, result, type, loc };
 }
 
 /** A spread source whose stored union holds several record arms while the

@@ -14824,7 +14824,6 @@ function lowerDynamicGenericMemberCall(
   access: ts.PropertyAccessExpression,
   name: string,
 ): IrExpr | null {
-  if (call.arguments.nodes.some(ts.isSpreadElement)) return null;
   const recvValue = tryLowerExpression(lowerer, access.expression);
   if (recvValue === null || recvValue.type.kind === "void") return null;
   let receiver: IrExpr;
@@ -14833,20 +14832,58 @@ function lowerDynamicGenericMemberCall(
     receiver = lowerer.coerceToExpected(recvValue, DYN);
   else return null;
   const loc = locOf(call);
-  const invoked: IrExpr = {
-    kind: "dynInvoke",
-    recv: receiver,
-    method: name,
-    calleeName: v8CalleeText(access),
-    args: call.arguments.nodes.map((arg) => lowerer.lowerExprExpecting(arg, DYN)),
-    type: DYN,
-    loc,
-  };
+  const invoked = lowerDynGenericInvoke(lowerer, call, access, name, receiver, loc, (arg) =>
+    lowerer.lowerExprExpecting(arg, DYN),
+  );
   const resultType = lowerer.irTypeOf(call);
   // A void method's result stays the runtime's untyped value (a class may
   // implement it with a method that returns one, which JavaScript passes on).
   if (resultType.kind === "void") return invoked;
   return lowerer.coerceInto(call, invoked, resultType);
+}
+
+/** Dispatch a signature-only generic member on a checked-dynamic receiver:
+ * by name through the runtime's method dispatch (dynInvoke), or — when the
+ * call spreads arguments — the member read followed by dynCall, whose
+ * spread positions drain their iterables exactly as an ordinary dynamic
+ * call does. The receiver is evaluated once either way. */
+function lowerDynGenericInvoke(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  access: ts.PropertyAccessExpression,
+  name: string,
+  receiver: IrExpr,
+  loc: SrcLoc,
+  lowerArg: (node: ts.Expression) => IrExpr,
+): IrExpr {
+  const calleeName = v8CalleeText(access);
+  if (!call.arguments.nodes.some(ts.isSpreadElement))
+    return {
+      kind: "dynInvoke",
+      recv: receiver,
+      method: name,
+      calleeName,
+      args: call.arguments.nodes.map(lowerArg),
+      type: DYN,
+      loc,
+    };
+  const spreads: { arg: number; what: string }[] = [];
+  const args = call.arguments.nodes.map((argument, index): IrExpr => {
+    if (!ts.isSpreadElement(argument)) return lowerArg(argument);
+    const spelling = ts.getTextOfNode(argument.expression);
+    spreads.push({ arg: index, what: spelling });
+    return checkedIterableSpread(lowerer, lowerer.lowerExpr(argument.expression), spelling, loc);
+  });
+  return {
+    kind: "dynInvoke",
+    recv: receiver,
+    method: name,
+    calleeName,
+    args,
+    spreads,
+    type: DYN,
+    loc,
+  };
 }
 
 function lowerSignatureOnlyGenericMemberCall(
@@ -15166,19 +15203,13 @@ function lowerObjLitGenericMethodCall(
     // dispatches by name to the runtime object's member, which a generic
     // method answers with its erased instance; the result converts to this
     // call's instantiated return type.
-    if (onInterface && !call.arguments.nodes.some(ts.isSpreadElement)) {
+    if (onInterface) {
       const receiver = lowerer.lowerExpr(access.expression);
       if (receiver.type.kind === "dyn") {
         const loc = locOf(call);
-        const invoked: IrExpr = {
-          kind: "dynInvoke",
-          recv: receiver,
-          method: name,
-          calleeName: v8CalleeText(access),
-          args: call.arguments.nodes.map((arg) => islandArgument(lowerer, arg)),
-          type: DYN,
-          loc,
-        };
+        const invoked = lowerDynGenericInvoke(lowerer, call, access, name, receiver, loc, (arg) =>
+          islandArgument(lowerer, arg),
+        );
         const resultType = lowerer.irTypeOf(call);
         // A void method's result stays the runtime's untyped value, as a
         // call through a non-generic void member's dispatch keeps it: a class

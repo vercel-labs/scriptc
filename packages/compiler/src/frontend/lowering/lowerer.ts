@@ -6169,6 +6169,12 @@ export class Lowerer {
   /** The class whose members are lowering — `super` binds lexically to it
    * (arrows inside methods lower within this window, so they see it too). */
   currentClass: ClassInfo | null = null;
+  /** True while lowering the body of a static `[Symbol.hasInstance]` hook:
+   * the runtime calls it with the tested constructor as `this` (a dynamic
+   * class value), so its `this.member` reads go through `dyn.this` and the
+   * receiver class's static chain instead of the declaring class's folded
+   * storage. */
+  inStaticHasInstanceHook = false;
   readonly globalsBySymbol = new Map<ts.Symbol, IrGlobal>();
   /** Expando function members (`foo.bar = 12` on a module-level function
    * or callable const): per function symbol, each written member's module
@@ -6867,6 +6873,16 @@ export class Lowerer {
    * storage and are only ever called (cycle-initialization.ts). */
   readonly calledBindingInitFlags: CycleInitFlag[] = [];
   readonly cycleInitDeclarations = new Map<ts.Statement, CycleInitFlag[]>();
+  /** Functions whose body returns a module `var` a cycle program widened
+   * to hold undefined: their result can be undefined before that var's
+   * declaration runs, so the return type admits it too
+   * (cycle-initialization.ts, declaredReturnType). */
+  readonly cycleVarReturnWidening = new Set<ts.SignatureDeclaration>();
+  /** `<IR class name>\0<symbol global id>` pairs whose class statement
+   * carries the initialization check for a cyclic symbol-keyed member
+   * (cycle-initialization.ts): the layout reads the module global that
+   * holds the symbol when the class statement evaluates. */
+  readonly cycleSymbolKeyChecks = new Set<string>();
   /** Each class's constructor return plan by class name
    * (constructor-returns.ts); null when no return can yield an object. */
   readonly constructorReturnPlans = new Map<string, ConstructorReturnPlan | null>();

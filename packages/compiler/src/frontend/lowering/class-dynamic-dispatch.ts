@@ -43,6 +43,7 @@ import {
   type IrClassDef,
   type IrExpr,
   type IrFunction,
+  type IrLocal,
   type IrParam,
   type IrStmt,
   type IrType,
@@ -5452,6 +5453,11 @@ export class ClassDynamicDispatch {
         const key = JSON.stringify([
           invoke.method,
           invoke.args.length,
+          // A spread call packs its arguments differently from a plain call
+          // of the same arity; the helper's parameter list and its static
+          // dispatch arm must not be shared between them (or between two
+          // spread sites with different positions/spellings).
+          ...(invoke.spreads ?? []).map((spread) => `${spread.arg}:${spread.what}`),
           iterator?.fn,
           ...(iterator?.args.slice(1).map((argument) => typeKey(argument.type)) ?? []),
         ]);
@@ -10417,34 +10423,250 @@ export class ClassDynamicDispatch {
       }
     } else return fence();
     const incoming = dispatch.source.args.map((_, i) => varRef(`p.${i + 1}`, DYN, loc));
+    // A spread call passes one packed array at each spread position; expand
+    // the full argument list left-to-right before binding any fixed, rest,
+    // or arguments parameter so a spread pack never binds whole to a fixed
+    // parameter and every spread iterable is drained in source order.
+    const spreadAt = new Map((dispatch.source.spreads ?? []).map((s) => [s.arg, s.what]));
     const args: IrExpr[] = [];
-    let index = 0;
-    for (const param of params) {
-      if ((param.mode === "dynRest" || param.mode === "arguments") && param.type.kind === "dyn") {
-        args.push({
-          kind: "dynArrLit",
-          elems: param.mode === "arguments" ? incoming : incoming.slice(index),
-          type: DYN,
+    const prepStmts: IrStmt[] = [];
+    const pendingLocals: IrLocal[] = [];
+    const nextLocalId = (prefix: string): string =>
+      `${prefix}.${dispatch.fn.locals.length + pendingLocals.length}`;
+    if (spreadAt.size > 0) {
+      const pack: IrLocal = {
+        id: nextLocalId("%spreadPack"),
+        name: "%spreadPack",
+        type: DYN,
+        mutable: true,
+      };
+      pendingLocals.push(pack);
+      const packRef = (): IrExpr => varRef(pack.id, DYN, loc);
+      prepStmts.push({
+        kind: "varDecl",
+        localId: pack.id,
+        init: { kind: "dynArrLit", elems: [], type: DYN, loc },
+        loc,
+      });
+      for (let i = 0; i < incoming.length; i++) {
+        const what = spreadAt.get(i);
+        prepStmts.push({
+          kind: "exprStmt",
+          expr:
+            what === undefined
+              ? {
+                  kind: "libCall",
+                  fn: "dyn.packPush",
+                  args: [packRef(), incoming[i]!],
+                  type: VOID,
+                  loc,
+                }
+              : {
+                  kind: "libCall",
+                  fn: "dyn.packPushSpread",
+                  args: [
+                    packRef(),
+                    incoming[i]!,
+                    { kind: "strLit", value: what, type: STRING, loc },
+                  ],
+                  type: VOID,
+                  loc,
+                },
           loc,
         });
-        index = incoming.length;
-        continue;
       }
-      if (param.mode === "rest" && param.type.kind === "array") {
-        const element = param.type.elem;
-        const elems = incoming
-          .slice(index)
-          .map((value) => lowerer.coerceToExpected(value, element));
-        if (elems.some((value) => !typeEquals(value.type, element))) return fence();
-        args.push({ kind: "arrayLit", elems, type: param.type, loc });
-        index = incoming.length;
-        continue;
+      const sliceFrom = (startIndex: number): IrExpr => {
+        if (startIndex === 0) return packRef();
+        const restPack: IrLocal = {
+          id: nextLocalId("%restPack"),
+          name: "%restPack",
+          type: DYN,
+          mutable: true,
+        };
+        const restLen: IrLocal = {
+          id: nextLocalId("%restLen"),
+          name: "%restLen",
+          type: F64,
+          mutable: false,
+        };
+        const restIdx: IrLocal = {
+          id: nextLocalId("%restIdx"),
+          name: "%restIdx",
+          type: F64,
+          mutable: true,
+        };
+        pendingLocals.push(restPack, restLen, restIdx);
+        prepStmts.push(
+          {
+            kind: "varDecl",
+            localId: restPack.id,
+            init: { kind: "dynArrLit", elems: [], type: DYN, loc },
+            loc,
+          },
+          {
+            kind: "varDecl",
+            localId: restLen.id,
+            init: { kind: "libCall", fn: "dyn.arrLen", args: [packRef()], type: F64, loc },
+            loc,
+          },
+          {
+            kind: "varDecl",
+            localId: restIdx.id,
+            init: { kind: "numLit", value: startIndex, type: F64, loc },
+            loc,
+          },
+          {
+            kind: "while",
+            cond: {
+              kind: "bin",
+              op: "<",
+              left: varRef(restIdx.id, F64, loc),
+              right: varRef(restLen.id, F64, loc),
+              type: BOOL,
+              loc,
+            },
+            body: [
+              {
+                kind: "exprStmt",
+                expr: {
+                  kind: "libCall",
+                  fn: "dyn.packPush",
+                  args: [
+                    varRef(restPack.id, DYN, loc),
+                    {
+                      kind: "libCall",
+                      fn: "dyn.arrAt",
+                      args: [packRef(), varRef(restIdx.id, F64, loc)],
+                      type: DYN,
+                      loc,
+                    },
+                  ],
+                  type: VOID,
+                  loc,
+                },
+                loc,
+              },
+              {
+                kind: "assign",
+                localId: restIdx.id,
+                value: {
+                  kind: "bin",
+                  op: "+",
+                  left: varRef(restIdx.id, F64, loc),
+                  right: { kind: "numLit", value: 1, type: F64, loc },
+                  type: F64,
+                  loc,
+                },
+                loc,
+              },
+            ],
+            loc,
+          },
+        );
+        return varRef(restPack.id, DYN, loc);
+      };
+      let index = 0;
+      for (const param of params) {
+        if (param.mode === "dynRest" && param.type.kind === "dyn") {
+          args.push(sliceFrom(index));
+          break;
+        }
+        if (param.mode === "arguments" && param.type.kind === "dyn") {
+          args.push(packRef());
+          continue;
+        }
+        if (param.mode === "rest" && param.type.kind === "array") {
+          const restDyn = sliceFrom(index);
+          const converted = lowerer.coerceToExpected(restDyn, param.type);
+          if (!typeEquals(converted.type, param.type)) return fence();
+          const argLocal: IrLocal = {
+            id: nextLocalId("%spreadArg"),
+            name: "%spreadArg",
+            type: param.type,
+            mutable: false,
+          };
+          pendingLocals.push(argLocal);
+          prepStmts.push({ kind: "varDecl", localId: argLocal.id, init: converted, loc });
+          args.push(varRef(argLocal.id, param.type, loc));
+          break;
+        }
+        if (param.mode !== "required" && param.mode !== "omittable") return fence();
+        const elemExpr: IrExpr = {
+          kind: "libCall",
+          fn: "dyn.arrAt",
+          args: [packRef(), { kind: "numLit", value: index++, type: F64, loc }],
+          type: DYN,
+          loc,
+        };
+        let bound: IrExpr;
+        if (param.callDefault !== undefined) {
+          const rawLocal: IrLocal = {
+            id: nextLocalId("%spreadRaw"),
+            name: "%spreadRaw",
+            type: DYN,
+            mutable: false,
+          };
+          pendingLocals.push(rawLocal);
+          prepStmts.push({ kind: "varDecl", localId: rawLocal.id, init: elemExpr, loc });
+          const converted = lowerer.coerceToExpected(varRef(rawLocal.id, DYN, loc), param.type);
+          if (!typeEquals(converted.type, param.type)) return fence();
+          bound = {
+            kind: "ternary",
+            cond: {
+              kind: "dynTest",
+              test: "undefined",
+              value: varRef(rawLocal.id, DYN, loc),
+              type: BOOL,
+              loc,
+            },
+            then: param.callDefault,
+            else_: converted,
+            type: param.type,
+            loc,
+          };
+        } else {
+          bound = lowerer.coerceToExpected(elemExpr, param.type);
+          if (!typeEquals(bound.type, param.type)) return fence();
+        }
+        const argLocal: IrLocal = {
+          id: nextLocalId("%spreadArg"),
+          name: "%spreadArg",
+          type: param.type,
+          mutable: false,
+        };
+        pendingLocals.push(argLocal);
+        prepStmts.push({ kind: "varDecl", localId: argLocal.id, init: bound, loc });
+        args.push(varRef(argLocal.id, param.type, loc));
       }
-      if (param.mode !== "required" && param.mode !== "omittable") return fence();
-      const value = incoming[index++] ?? param.callDefault ?? dynUndefinedExpr(loc);
-      const converted = lowerer.coerceToExpected(value, param.type);
-      if (!typeEquals(converted.type, param.type)) return fence();
-      args.push(converted);
+    } else {
+      let index = 0;
+      for (const param of params) {
+        if ((param.mode === "dynRest" || param.mode === "arguments") && param.type.kind === "dyn") {
+          args.push({
+            kind: "dynArrLit",
+            elems: param.mode === "arguments" ? incoming : incoming.slice(index),
+            type: DYN,
+            loc,
+          });
+          index = incoming.length;
+          continue;
+        }
+        if (param.mode === "rest" && param.type.kind === "array") {
+          const element = param.type.elem;
+          const elems = incoming
+            .slice(index)
+            .map((value) => lowerer.coerceToExpected(value, element));
+          if (elems.some((value) => !typeEquals(value.type, element))) return fence();
+          args.push({ kind: "arrayLit", elems, type: param.type, loc });
+          index = incoming.length;
+          continue;
+        }
+        if (param.mode !== "required" && param.mode !== "omittable") return fence();
+        const value = incoming[index++] ?? param.callDefault ?? dynUndefinedExpr(loc);
+        const converted = lowerer.coerceToExpected(value, param.type);
+        if (!typeEquals(converted.type, param.type)) return fence();
+        args.push(converted);
+      }
     }
     let call: IrExpr = virtual
       ? {
@@ -10504,12 +10726,13 @@ export class ClassDynamicDispatch {
     }
     let body: IrStmt[];
     if (result.kind === "void")
-      body = [...voidDispatch, { kind: "return", value: dynUndefinedExpr(loc), loc }];
+      body = [...prepStmts, ...voidDispatch, { kind: "return", value: dynUndefinedExpr(loc), loc }];
     else {
       const boxed = lowerer.coerceToExpected(call, DYN);
       if (boxed.type.kind !== "dyn") return fence();
-      body = [{ kind: "return", value: boxed, loc }];
+      body = [...prepStmts, { kind: "return", value: boxed, loc }];
     }
+    if (pendingLocals.length > 0) dispatch.fn.locals.push(...pendingLocals);
     if (methodInfo) {
       if (virtual) lowerer.noteVirtualEdge(owner, method);
       else lowerer.noteEdge(callee);

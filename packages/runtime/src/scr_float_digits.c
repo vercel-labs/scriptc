@@ -199,6 +199,28 @@ static void round_scaled(uint64_t m, int e, int p, Big *q) {
   round_division(&num, &den, q);
 }
 
+/* Compare the exact positive value m * 2^e with 10^k: -1, 0, or 1. */
+static int compare_value_pow10(uint64_t m, int e, int k) {
+  Big num;
+  Big den;
+  big_set(&num, m);
+  big_set(&den, 1);
+  if (e >= 0)
+    big_shl(&num, e);
+  else
+    big_shl(&den, -e);
+  if (k >= 0) {
+    Big right;
+    memcpy(&right, &den, sizeof right);
+    for (int i = 0; i < k; i++) big_mul_small(&right, 10);
+    return big_cmp(&num, &right);
+  }
+  Big left;
+  memcpy(&left, &num, sizeof left);
+  for (int i = 0; i < -k; i++) big_mul_small(&left, 10);
+  return big_cmp(&left, &den);
+}
+
 /* ── formatting ────────────────────────────────────────────────────── */
 
 /* The decimal digits of a (>= 0), most significant first. Returns the
@@ -311,25 +333,26 @@ static ScrStr *exp_even(double x, int digits) {
   uint64_t m;
   int e;
   decompose(a, &m, &e);
-  char shortest[18];
-  int n = 0;
-  (void)scr_f64_digits(a, shortest, &n);
-  int e10 = n - 1;
   char qdigits[800];
   size_t length = 0;
-  /* The shortest decimal is only the starting anchor: rounding to
-   * digits + 1 significant digits can cross a power of ten (9.9999e-5 to
-   * 1.00e-4), so the exponent is recomputed from the ROUNDED value
-   * (digits(q) - 1 + p) until the digit count settles. Deriving it from
-   * the shortest form alone could print a leading zero and drop a
-   * significant digit. */
+  /* The scientific exponent is floor(log10(a)) of the EXACT value: a
+   * shortest decimal can be one decade above it (9.88e-324 has the
+   * shortest form "1e-323"), and anchoring on that prints the wrong
+   * power. log10 gives the starting estimate; exact comparison against
+   * 10^e and 10^(e+1) corrects it at a power boundary. */
+  int e10 = (int)floor(log10(a));
+  while (e10 > -400 && compare_value_pow10(m, e, e10) < 0) e10--;
+  while (e10 < 400 && compare_value_pow10(m, e, e10 + 1) >= 0) e10++;
   int p = e10 - digits;
   for (int guard = 0; guard < 8; guard++) {
     Big q;
     round_scaled(m, e, p, &q);
     length = big_decimal(&q, qdigits);
-    e10 = (int)length - 1 + p;
-    if (length == (size_t)digits + 1) break;
+    int delta = (int)length - (digits + 1);
+    if (delta == 0) break;
+    /* The rounding carried into a new leading digit: move the exponent up
+     * and round again. */
+    e10 += delta;
     p = e10 - digits;
     if (guard == 7) {
       round_scaled(m, e, p, &q);

@@ -78,6 +78,13 @@ int main(void) {
   check("exp 1e38 .2", scr_f64_exp_even(1e38, 2), "1.00e+38");
   check("exp 1e-5 .3", scr_f64_exp_even(1e-5, 3), "1.000e-05");
   check("exp 1e-4 .0", scr_f64_exp_even(1e-4, 0), "1e-04");
+  /* Subnormals: the shortest decimal can sit a decade above the exact
+   * value's power of ten; the exponent comes from the exact value. */
+  check("exp 1e-323 .0", scr_f64_exp_even(1e-323, 0), "1e-323");
+  check("exp 1e-323 .1", scr_f64_exp_even(1e-323, 1), "9.9e-324");
+  check("exp 1e-323 .2", scr_f64_exp_even(1e-323, 2), "9.88e-324");
+  check("exp 5e-324 .1", scr_f64_exp_even(5e-324, 1), "4.9e-324");
+  check("exp 1e-320 .1", scr_f64_exp_even(1e-320, 1), "1.0e-320");
 
   printf(failures == 0 ? "float digits checks passed\n" : "float digits checks FAILED\n");
   return failures == 0 ? 0 : 1;

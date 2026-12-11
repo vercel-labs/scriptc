@@ -276,6 +276,65 @@ static void run_primitive_checks(napi_env env) {
   fflush(stdout);
 }
 
+/* The conversion edges Node's own APIs answer with exact values: int64 of
+ * infinities, the low byte of each UTF-16 unit in Latin-1, a code-unit
+ * prefix that ends on the high half of a surrogate pair, and an invalid
+ * UTF-8 sequence's maximal-subpart replacement. (The statuses a throwing
+ * coercion reports need the exception APIs and are covered with them.) */
+static void run_edge_checks(napi_env env) {
+  napi_value value = NULL;
+
+  {
+    const double numbers[5] = {1.0 / 0.0, -1.0 / 0.0, 0.0 / 0.0, 1e300, -1e300};
+    printf("p2b int64");
+    for (size_t i = 0; i < 5; i++) {
+      int64_t out = 12345;
+      napi_create_double(env, numbers[i], &value);
+      napi_get_value_int64(env, value, &out);
+      printf(" %lld", (long long)out);
+    }
+    printf("\n");
+  }
+
+  {
+    char16_t text[2] = {0x0100, 0x1234};
+    char buf[8];
+    size_t copied = 0;
+    napi_create_string_utf16(env, text, 2, &value);
+    napi_get_value_string_latin1(env, value, buf, sizeof buf, &copied);
+    printf("p2b latin1 copied=%zu bytes=", copied);
+    for (size_t i = 0; i < copied; i++) printf("%02x", (unsigned char)buf[i]);
+    printf("\n");
+  }
+
+  {
+    char16_t text[3] = {0x0061, 0xD83D, 0xDE00};
+    char16_t buf[3] = {0, 0, 0};
+    size_t copied = 0;
+    napi_create_string_utf16(env, text, 3, &value);
+    napi_get_value_string_utf16(env, value, buf, 3, &copied);
+    printf("p2b utf16 copied=%zu u0=%04x u1=%04x\n", copied, (unsigned)buf[0], (unsigned)buf[1]);
+  }
+
+  {
+    const struct {
+      const char *bytes;
+      size_t length;
+    } cases[] = {{"\xE2\x82", 2}, {"\xE2\x28\xA1", 3}, {"\xF0\x9F\x98", 3}};
+    for (size_t c = 0; c < 3; c++) {
+      char16_t units[8] = {0};
+      size_t copied = 0;
+      napi_create_string_utf8(env, cases[c].bytes, cases[c].length, &value);
+      napi_get_value_string_utf16(env, value, units, 8, &copied);
+      printf("p2b utf8[%zu] units=%zu", c, copied);
+      for (size_t i = 0; i < copied; i++) printf(" %04x", (unsigned)units[i]);
+      printf("\n");
+    }
+  }
+
+  fflush(stdout);
+}
+
 NAPI_FIXTURE_EXPORT int32_t node_api_module_get_api_version_v1(void);
 NAPI_FIXTURE_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports);
 
@@ -312,6 +371,7 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
          info && info->error_message ? info->error_message : "(null)");
 
   run_primitive_checks(env);
+  run_edge_checks(env);
 
   fflush(stdout);
   return exports;

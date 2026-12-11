@@ -152,6 +152,16 @@ describe.skipIf(!hasCompiler)("Node-API addon loading (process.dlopen)", () => {
       expect(text).toContain("p2 bigint_negative sign=1 w0=0123456789abcdef w1=fedcba9876543210");
       expect(text).toContain("p2 date is=1 ms=1700000000123 invalid_nan=1");
       expect(text).toContain("p2 coerce zero_bool=0 str_num=42 num_str=42 num_obj=6");
+      // Conversion edges, asserted against Node's own answers: infinities
+      // convert to 0, Latin-1 takes the low byte of each UTF-16 unit, a
+      // buffer that ends mid-pair takes the high surrogate, and invalid
+      // UTF-8 is replaced per maximal subpart.
+      expect(text).toContain("p2b int64 0 0 0 9223372036854775807 -9223372036854775808");
+      expect(text).toContain("p2b latin1 copied=2 bytes=0034");
+      expect(text).toContain("p2b utf16 copied=2 u0=0061 u1=d83d");
+      expect(text).toContain("p2b utf8[0] units=1 fffd");
+      expect(text).toContain("p2b utf8[1] units=3 fffd 0028 fffd");
+      expect(text).toContain("p2b utf8[2] units=1 fffd");
     }
   });
 

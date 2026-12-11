@@ -240,6 +240,8 @@ export interface DiagnosticsEnvelope {
   };
   /** build only: the produced artifact path. */
   artifact?: string;
+  /** Contract sidecar emitted by a library build whose profile requests one. */
+  sidecar?: string;
   /** coverage only, when there are any: the checked dynamic slots
    * (localized failure, SC6104). */
   dynamicSlots?: (SourcePosition & {
@@ -552,6 +554,7 @@ export function buildEnvelope(opts: {
   entry: string;
   ok: boolean;
   artifact?: string;
+  sidecar?: string;
   diagnostics: readonly ScrDiagnostic[];
   warnings?: readonly ScrDiagnostic[];
   sourceTexts?: ReadonlyMap<string, string>;
@@ -588,6 +591,7 @@ export function buildEnvelope(opts: {
           ? "native"
           : "compile",
     ...(opts.artifact === undefined ? {} : { artifact: opts.artifact }),
+    ...(opts.sidecar === undefined ? {} : { sidecar: opts.sidecar }),
     groups,
     diagnostics: located,
   };

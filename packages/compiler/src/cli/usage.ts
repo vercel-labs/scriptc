@@ -842,7 +842,7 @@ export const CLI_COMMANDS: readonly CliCommand[] = [
     argv: ["build", "--lib"],
     usage: [
       {
-        term: "scriptc build --lib --profile <p.json>",
+        term: "scriptc build --lib --profile <p.json> [--print=diagnostics]",
         help: [
           "library mode: compile the profile's entry",
           "module to a linkable static archive",
@@ -855,7 +855,7 @@ export const CLI_COMMANDS: readonly CliCommand[] = [
       },
     ],
     positionals: [],
-    options: ["profile", "out", "emit-ir", "sanitize", "keep-llvm"],
+    options: ["profile", "out", "emit-ir", "sanitize", "keep-llvm", "print"],
     toleratedOptions: [
       "libnode",
       "shape-overlay",

@@ -5,6 +5,7 @@ import { parseArgs } from "node:util";
 import { afterAll, beforeEach, expect, test, vi } from "vitest";
 import { runCli } from "./command.js";
 import type { CliHost } from "./host.js";
+import { libAsyncSurfaceDiag } from "../diagnostics/diagnostic.js";
 import {
   CLI_COMMANDS,
   CLI_FAST_PATHS,
@@ -25,13 +26,18 @@ afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 const OPTION_NAMES = Object.keys(CLI_OPTIONS) as CliOptionName[];
 
 let stderr = "";
+let stdout = "";
 beforeEach(() => {
   stderr = "";
+  stdout = "";
   vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
     stderr += String(chunk);
     return true;
   });
-  vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+  vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+    stdout += String(chunk);
+    return true;
+  });
   return () => vi.restoreAllMocks();
 });
 
@@ -39,14 +45,9 @@ beforeEach(() => {
  * usage error that refused it. */
 type Outcome = { reached: string } | { refused: string };
 
-async function dispatch(args: string[]): Promise<Outcome> {
-  let reached: string | null = null;
-  const reach = (operation: string) => (): never => {
-    reached ??= operation;
-    throw new Error(operation);
-  };
+function testHost(reach: (operation: string) => () => never): CliHost {
   // Windows is the one target that takes every executable option (--windows-subsystem).
-  const host: CliHost = {
+  return {
     version: () => "0.0.0-test",
     sourceTargetPlatform: () => "win32",
     analyze: reach("analyze"),
@@ -59,6 +60,14 @@ async function dispatch(args: string[]): Promise<Outcome> {
     run: reach("run"),
     reinvoke: reach("reinvoke"),
   };
+}
+
+async function dispatch(args: string[]): Promise<Outcome> {
+  let reached: string | null = null;
+  const host = testHost((operation) => () => {
+    reached ??= operation;
+    throw new Error(operation);
+  });
   stderr = "";
   const code = await runCli(args, host).catch(() => null);
   if (reached !== null) return { reached };
@@ -108,6 +117,59 @@ const COMMAND_LINES: Record<string, readonly [string[], string[]]> = {
     ["a.profraw"],
   ],
 };
+
+test("library builds use the diagnostics envelope for successes and refusals", async () => {
+  const [args] = COMMAND_LINES["build-lib"]!;
+  const profile = join(scratch, "profile.json");
+  const archive = join(scratch, "one.a");
+  const llvm = join(scratch, "one.ll");
+  const sidecar = join(scratch, "contract.json");
+  const build = (compileLibrary: CliHost["compileLibrary"]) => {
+    const host = testHost((operation) => () => {
+      throw new Error(`unexpected ${operation}`);
+    });
+    host.compileLibrary = compileLibrary;
+    return runCli([...args, "--print=diagnostics"], host);
+  };
+  const success = await build(async () => ({
+    ok: true,
+    backend: "llvm",
+    archivePath: archive,
+    llvmPath: llvm,
+    sidecarPath: sidecar,
+  }));
+  expect(success).toBe(0);
+  expect(stderr).toBe("");
+  expect(JSON.parse(stdout)).toMatchObject({
+    schema: "scriptc-diagnostics",
+    schemaVersion: 1,
+    command: "build",
+    entry: profile,
+    success: true,
+    phase: "complete",
+    artifact: archive,
+    sidecar,
+    diagnostics: [],
+  });
+  stdout = "";
+  const source = readFileSync(entry, "utf8");
+  const refusal = libAsyncSurfaceDiag("async function", { file: entry, start: 0, end: 7 });
+  const failed = await build(async () => ({
+    ok: false,
+    diagnostics: [refusal],
+    sourceTexts: new Map([[entry, source]]),
+  }));
+  expect(failed).toBe(1);
+  expect(stderr).toBe("");
+  expect(JSON.parse(stdout)).toMatchObject({
+    success: false,
+    phase: "compile",
+    diagnostics: [{ code: "SC4005", file: entry, line: 1, column: 1, hint: refusal.hint }],
+  });
+  await expect(dispatch([...args, "--print=native-link-info"])).resolves.toEqual({
+    refused: "scriptc build --lib supports only --print=diagnostics (received native-link-info)",
+  });
+});
 
 const NOT_EXECUTABLE = "is a build/run option";
 const TYPES_PATCH_ONLY = "--range and --dry-run are scriptc types patch options";
@@ -172,7 +234,7 @@ const REFUSALS: Record<string, { every?: string; by?: Partial<Record<CliOptionNa
   },
   "build-lib": {
     every:
-      "scriptc build --lib takes no --backend/--emit/--print/--optimization/--strip/--static/--windows-subsystem/--detached-exit/--large-pages/--stdout-buffering/--exceptions/--target-cpu/--cpu-dispatch/--profile-generate/--profile-use/--npm-static/--define/--ffi/--external-types/--tier/--explain-dynamic: the profile pins the emission and optimization, npm imports are judged automatically, --define and outbound FFI belong to executable builds, external type mappings belong to coverage, and library artifacts are static-tier only",
+      "scriptc build --lib takes no --backend/--emit/--optimization/--strip/--static/--windows-subsystem/--detached-exit/--large-pages/--stdout-buffering/--exceptions/--target-cpu/--cpu-dispatch/--profile-generate/--profile-use/--npm-static/--define/--ffi/--external-types/--tier/--explain-dynamic: the profile pins the emission and optimization, npm imports are judged automatically, --define and outbound FFI belong to executable builds, external type mappings belong to coverage, and library artifacts are static-tier only",
     by: { sparse: MERGE_ONLY, range: TYPES_PATCH_ONLY, "dry-run": TYPES_PATCH_ONLY, ...LOWERED },
   },
   "types-patch": { by: LOWERED },

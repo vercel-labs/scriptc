@@ -41,6 +41,9 @@ export const wasmSignatures = defineLibFnSignatures({
    * WebAssembly export. */
   "wasm.suspendingNew": { argTypes: [DYN], result: DYN },
   "wasm.promising": { argTypes: [DYN], result: DYN },
+  /** `new WebAssembly.promising(fn)`: its argument evaluates, then the call
+   * throws Node's "not a constructor" TypeError. */
+  "wasm.notConstructor": { argTypes: [DYN], result: DYN },
   /** WebAssembly.compile (0), instantiate (1) and validate (2) as function
    * values, and the namespace object holding them. */
   "wasm.function": { argTypes: [F64], result: DYN },

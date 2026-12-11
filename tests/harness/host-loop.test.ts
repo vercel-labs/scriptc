@@ -162,14 +162,14 @@ describe("host-loop profile and surface gates (P1)", () => {
     expect(result.diagnostics.map((d) => d.code)).toContain("SC4004");
   });
 
-  test("fs/promises stays refused in the P1 host-loop allowlist", async () => {
+  test("fs/promises readFile is admitted by the P2 host-loop allowlist", async () => {
     const result = await compileCase(
       'import { readFile } from "node:fs/promises";\n' +
         "export async function run(): Promise<void> { await readFile('x'); }\n",
       {},
     );
-    expect(result.ok).toBe(false);
-    expect(result.diagnostics.map((d) => d.code)).toContain("SC4005");
+    expect(result.diagnostics).toEqual([]);
+    expect(result.ok).toBe(true);
   });
 
   test("a host-loop async void export and timers compile", async () => {

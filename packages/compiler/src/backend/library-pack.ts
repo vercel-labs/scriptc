@@ -62,6 +62,9 @@ export function libraryArchiveFeatures(options: LibArchiveOptions): NativeLinkFe
     // Promise.all) needs its own unit; a host-loop library admits it, but
     // only a program that actually reaches it links the unit.
     dynAsync: options.dynAsync === true,
+    // Off-thread fs/promises: the raw-syscall job layer and the
+    // SCR_FSP_ASYNC builds of scr_async.c/scr_bytes_io.c.
+    ...(options.fspAsync === true ? { fspAsync: true } : {}),
     events: false,
     emitter: options.emitter ?? false,
     symbol: options.symbol ?? false,

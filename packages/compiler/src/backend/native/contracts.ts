@@ -306,6 +306,8 @@ export interface CcOptions {
   /** The BYTE-data spellings of the options write and
    * fs.promises.writeFile: compiles scr_fs_bytes_write.c. */
   fsBytesWrites?: boolean;
+  /** Off-thread fs/promises (scr_fsp_async.c). */
+  fspAsync?: boolean;
   /** string_decoder's checked-dynamic chunk forms: compiles
    * scr_bytes_strdec_dyn.c. */
   strdecDyn?: boolean;
@@ -604,6 +606,8 @@ export interface LibArchiveOptions {
   hostLoop?: boolean;
   /** Checked-dynamic promise work (scr_async_dyn.c). */
   dynAsync?: boolean;
+  /** Off-thread fs/promises (scr_fsp_async.c and the SCR_FSP_ASYNC builds). */
+  fspAsync?: boolean;
   /** IR-detected link gates (the compileC precedent, refusal-narrowed). */
   dynInvoke?: boolean;
   /** Buffer.prototype methods on checked-dynamic values: scr_bytes_dyn.c,

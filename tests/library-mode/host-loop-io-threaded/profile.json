@@ -1,0 +1,48 @@
+{
+  "profile_format": 3,
+  "name": "host-loop-io-threaded",
+  "entry": "lib.ts",
+  "emission": "llvm",
+  "abi": {
+    "prefix": "hio_",
+    "init_symbol": "hio_init",
+    "sink_register_symbol": "hio_set_panic_sink",
+    "collect_symbol": null,
+    "result_reset_symbol": null,
+    "instance_per_thread": true
+  },
+  "host_loop": {
+    "init_symbol": "hio_loop_init",
+    "step_symbol": "hio_loop_step",
+    "next_deadline_symbol": "hio_loop_next_deadline",
+    "poll_fds_symbol": "hio_loop_poll_fds",
+    "wait_handles_symbol": null,
+    "shutdown_symbol": "hio_loop_shutdown"
+  },
+  "exports": [
+    {
+      "export": "io",
+      "symbol": "hio_io",
+      "params": [
+        "string"
+      ],
+      "returns": "void"
+    },
+    {
+      "export": "one",
+      "symbol": "hio_one",
+      "params": [
+        "string"
+      ],
+      "returns": "void"
+    },
+    {
+      "export": "bigRead",
+      "symbol": "hio_big_read",
+      "params": [
+        "string"
+      ],
+      "returns": "void"
+    }
+  ]
+}

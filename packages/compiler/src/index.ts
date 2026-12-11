@@ -986,6 +986,7 @@ async function compileExecutableNative(
     ...(features.sourceMap ? { sourceMap: true } : {}),
     ...(features.fnMemberProps ? { fnMemberProps: true } : {}),
     ...(features.fsBytesWrites ? { fsBytesWrites: true } : {}),
+    ...(features.fspAsync ? { fspAsync: true } : {}),
     ...(features.strdecDyn ? { strdecDyn: true } : {}),
     ...(features.processExtras ? { processExtras: true } : {}),
     ...(features.streamWriteErrors ? { streamWriteErrors: true } : {}),
@@ -2846,6 +2847,7 @@ function libraryNativeFeatures(mod: IrModule, backend: "llvm"): EarlyLibraryNati
   out.bigintBytes = features.bigintBytes;
   out.dynInvoke = features.dynInvoke;
   if (features.dynAsync) out.dynAsync = true;
+  if (features.fspAsync) out.fspAsync = true;
   if (features.recordSourceGet) out.recordSourceGet = true;
   if (features.arrJoinStr) out.arrJoinStr = true;
   if (features.dynBuffer) out.dynBuffer = true;
@@ -2961,6 +2963,7 @@ async function compileLibraryNative(
   archiveOptions.bigintBytes = features.bigintBytes;
   archiveOptions.dynInvoke = features.dynInvoke;
   if (features.dynAsync === true) archiveOptions.dynAsync = true;
+  if (features.fspAsync === true) archiveOptions.fspAsync = true;
   if (features.recordSourceGet === true) archiveOptions.recordSourceGet = true;
   if (features.arrJoinStr === true) archiveOptions.arrJoinStr = true;
   if (features.dynBuffer === true) archiveOptions.dynBuffer = true;

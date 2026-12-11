@@ -109,6 +109,8 @@ export async function compileLibArchive(opts: LibArchiveOptions): Promise<void> 
     ...(opts.hostLoop === true && (opts.dynAsync === true || opts.dynInvoke === true)
       ? ["scr_async_dyn.c"]
       : []),
+    // Off-thread fs/promises: the raw-syscall job layer (P2).
+    ...(opts.hostLoop === true && opts.fspAsync === true ? ["scr_fsp_async.c"] : []),
     // win32 targets compile the libc-shim TU into the archive (stpcpy,
     // arc4random_buf — scr_number.c/scr_lib.c/scr_bytes_io.c call them and
     // mingw's CRT has neither), exactly like compileC's unconditional win32

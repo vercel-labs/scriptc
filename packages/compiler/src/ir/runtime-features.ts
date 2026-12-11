@@ -3204,6 +3204,11 @@ const RUNTIME_FEATURE_RULES = {
   /** node:zlib's zstd forms: zlib.zstdInstall, which %main calls when the
    * program uses zstd (scr_zstd.c). */
   zstd: rule({ fns: ["zlib.zstdInstall"] }),
+  /** Off-thread fs/promises (scr_fsp_async.c): any fsp.* libCall selects the
+   * raw-syscall job layer. Deferred fsp spellings in an executable still
+   * link it (they keep their sync implementations); a host-loop library
+   * refuses deferred spellings at the allowlist. */
+  fspAsync: rule({ prefixes: ["fsp."] }),
 };
 
 type RuntimeFeatureName = keyof typeof RUNTIME_FEATURE_RULES;
@@ -3269,6 +3274,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     sourceMap: false,
     moduleClass: false,
     fsBytesWrites: false,
+    fspAsync: false,
     fsWatch: false,
     fsUtf8Stream: false,
     fsWatchFile: false,

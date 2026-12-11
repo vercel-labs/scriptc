@@ -11,10 +11,12 @@
  */
 const addon = process.env["NAPI_ADDON"]!;
 const mode = process.env["NAPI_MODE"] ?? "load";
-// The module's exports carry one own and one inherited enumerable key, so
-// napi_get_property_names must walk the prototype chain.
-const module: any = { exports: Object.create({ inherited: 1 }) };
-module.exports.own = 2;
+// The module's exports inherit an array: a plain object whose prototype is
+// not an object-entry table. Property reflection must walk each level by its
+// own kind, so the inherited indices count and nothing reinterprets the
+// array's element storage as entries.
+const module: any = { exports: Object.create([1, 2]) };
+module.exports.own = 3;
 
 if (mode === "load") {
   // The addon writes exports.acc during its init; the setter counts the

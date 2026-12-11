@@ -169,7 +169,13 @@ describe.skipIf(!hasCompiler)("Node-API addon loading (process.dlopen)", () => {
       expect(text).toContain("p3 numeric set=0 get=0 value=7 has=1 del=1");
       expect(text).toContain("p3 refused_write status=0 kept=1");
       expect(text).toContain("p3 symbol_delete status=0 deleted=0 present=1");
-      expect(text).toContain("p3 exports_names count=2");
+      // The driver's exports inherit an array, so the name walks must cross
+      // a non-object prototype without reinterpreting its element storage.
+      expect(text).toContain("p3 exports_names count=3");
+      expect(text).toContain("p3 all_names count=3");
+      expect(text).toContain("p3 frozen_add status=0 present=0");
+      expect(text).toContain("p3 symbol_array status=0 deleted=1 present=0");
+      expect(text).toContain("p3 symbol_undefined present=1");
       expect(text).toContain("p3 exports_accessor status=0");
       expect(text).toContain("driver accessor 1");
       expect(text).toContain("p3 names count=2");

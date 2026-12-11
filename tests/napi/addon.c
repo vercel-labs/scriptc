@@ -230,6 +230,65 @@ static void run_object_checks(napi_env env) {
   }
 
   {
+    /* An array's length through the generic property reads. */
+    napi_value length_key = NULL, length_value = NULL;
+    int32_t by_property = 0, by_name = 0;
+    napi_create_string_utf8(env, "length", 6, &length_key);
+    napi_get_property(env, array, length_key, &length_value);
+    napi_get_value_int32(env, length_value, &by_property);
+    napi_get_named_property(env, array, "length", &length_value);
+    napi_get_value_int32(env, length_value, &by_name);
+    printf("p3 length by_property=%d by_name=%d\n", (int)by_property, (int)by_name);
+  }
+
+  {
+    /* A numeric key converts through ToPropertyKey. */
+    napi_value numeric = NULL, key42 = NULL, value7 = NULL, got7 = NULL;
+    bool has = false, deleted = false;
+    double number = 0;
+    napi_create_object(env, &numeric);
+    napi_create_int32(env, 42, &key42);
+    napi_create_int32(env, 7, &value7);
+    napi_status ns = napi_set_property(env, numeric, key42, value7);
+    napi_status ng = napi_get_property(env, numeric, key42, &got7);
+    napi_get_value_double(env, got7, &number);
+    napi_has_property(env, numeric, key42, &has);
+    napi_delete_property(env, numeric, key42, &deleted);
+    printf("p3 numeric set=%d get=%d value=%.0f has=%d del=%d\n", (int)ns, (int)ng, number, (int)has,
+           (int)deleted);
+  }
+
+  {
+    /* A refused write is a successful no-op. */
+    napi_create_object(env, &object);
+    napi_create_int32(env, 1, &value);
+    napi_set_named_property(env, object, "k", value);
+    napi_object_freeze(env, object);
+    napi_create_int32(env, 2, &value);
+    napi_status refused = napi_set_named_property(env, object, "k", value);
+    napi_get_named_property(env, object, "k", &value);
+    got = 0;
+    napi_get_value_int32(env, value, &got);
+    printf("p3 refused_write status=%d kept=%d\n", (int)refused, (int)got);
+  }
+
+  {
+    /* A non-configurable symbol property refuses deletion; the refusal is
+     * status success with false. */
+    napi_value symbol = NULL, held = NULL;
+    napi_property_descriptor descriptor;
+    bool deleted = false, present = false;
+    napi_create_object(env, &object);
+    napi_create_symbol(env, NULL, &symbol);
+    napi_create_int32(env, 3, &held);
+    descriptor = (napi_property_descriptor){NULL, symbol, NULL, NULL, NULL, held, 0, NULL};
+    napi_define_properties(env, object, 1, &descriptor);
+    napi_status ds = napi_delete_property(env, object, symbol, &deleted);
+    napi_has_property(env, object, symbol, &present);
+    printf("p3 symbol_delete status=%d deleted=%d present=%d\n", (int)ds, (int)deleted, (int)present);
+  }
+
+  {
     napi_value names = NULL;
     napi_create_object(env, &object);
     napi_create_int32(env, 1, &value);
@@ -485,6 +544,26 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
 
   run_primitive_checks(env);
   run_object_checks(env);
+
+  {
+    /* The driver gives exports one own and one inherited enumerable key;
+     * property names are for-in's keys. */
+    napi_value names = NULL;
+    uint32_t count = 0;
+    napi_get_property_names(env, exports, &names);
+    napi_get_array_length(env, names, &count);
+    printf("p3 exports_names count=%u\n", count);
+  }
+
+  {
+    /* The driver defines an accessor on module.exports before dlopen; this
+     * write, during init, runs its setter. A write that releases the setter
+     * before invoking it crashes here under ASan. */
+    napi_value five = NULL;
+    napi_create_int32(env, 5, &five);
+    napi_status written = napi_set_named_property(env, exports, "acc", five);
+    printf("p3 exports_accessor status=%d\n", (int)written);
+  }
 
   fflush(stdout);
   return exports;

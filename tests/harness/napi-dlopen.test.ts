@@ -155,6 +155,13 @@ describe.skipIf(!hasCompiler)("Node-API addon loading (process.dlopen)", () => {
       // PR 3: objects, arrays, properties, prototypes, freeze and seal.
       expect(text).toContain("p3 object set=0 get=1 has=1 own=1 delete=1 after=0");
       expect(text).toContain("p3 array len=3 is=1 first=7 hole=0 had=1 del=1 gone=0");
+      expect(text).toContain("p3 length by_property=3 by_name=3");
+      expect(text).toContain("p3 numeric set=0 get=0 value=7 has=1 del=1");
+      expect(text).toContain("p3 refused_write status=0 kept=1");
+      expect(text).toContain("p3 symbol_delete status=0 deleted=0 present=1");
+      expect(text).toContain("p3 exports_names count=2");
+      expect(text).toContain("p3 exports_accessor status=0");
+      expect(text).toContain("driver accessor 1");
       expect(text).toContain("p3 names count=2");
       expect(text).toContain("p3 define status=0 enumerable=1 all=2");
       expect(text).toContain("p3 prototype array=6 object=6");

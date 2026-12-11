@@ -11,11 +11,24 @@
  */
 const addon = process.env["NAPI_ADDON"]!;
 const mode = process.env["NAPI_MODE"] ?? "load";
-const module = { exports: {} };
+// The module's exports carry one own and one inherited enumerable key, so
+// napi_get_property_names must walk the prototype chain.
+const module: any = { exports: Object.create({ inherited: 1 }) };
+module.exports.own = 2;
 
 if (mode === "load") {
+  // The addon writes exports.acc during its init; the setter counts the
+  // call, and a host that frees the setter before calling it crashes here.
+  let accessorSets = 0;
+  Object.defineProperty(module.exports, "acc", {
+    configurable: true,
+    set(_value: unknown) {
+      accessorSets += 1;
+    },
+  });
   process.dlopen(module, addon);
   console.log("driver loaded");
+  console.log("driver accessor", accessorSets);
   console.log("driver node", process.version);
 } else if (mode === "twice") {
   process.dlopen(module, addon);

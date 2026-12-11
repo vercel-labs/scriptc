@@ -33,6 +33,7 @@ import {
   packStripsUnwindTables,
 } from "../unwind-units.mjs";
 import { assertPackIcu } from "./pack-icu-check.mjs";
+import { buildLinuxSysroot } from "./sysroot.mjs";
 
 const run = promisify(execFile);
 
@@ -883,6 +884,25 @@ async function build() {
         });
       }
     }
+    // The startup files, libc stubs and static helpers a self-contained link
+    // needs. Zig builds them for the pack's own target and glibc floor, so
+    // the stubs carry no symbol newer than the floor the pack promises.
+    let sysroot;
+    // Android packs share the linux platform entry but link the NDK's C
+    // library, not a sysroot this script builds.
+    if (config.platform === "linux" && config.target.name.startsWith("linux-")) {
+      if (process.env.SCRIPTC_SYSROOT === "0") {
+        process.stdout.write(`skipping the ${packageManifest.name} sysroot (SCRIPTC_SYSROOT=0)\n`);
+      } else {
+        process.stdout.write(`building ${packageManifest.name} sysroot\n`);
+        sysroot = await buildLinuxSysroot({
+          zig: compiler,
+          target: config.target,
+          buildRoot,
+          outputRoot: stagedOutputRoot,
+        });
+      }
+    }
     await assertArtifactsExcludeStrings(
       stagedOutputRoot,
       runtimeForbiddenStrings(config.forbiddenArtifactStrings),
@@ -932,6 +952,25 @@ async function build() {
       "artifacts/licenses/unicode.txt",
       "Unicode-3.0",
     ]);
+    // The sysroot carries Zig-built C library files: glibc or musl, and the
+    // LLVM compiler-rt and libunwind archives every executable links.
+    if (sysroot !== undefined) {
+      const notices = join(repoRoot, "packages/runtime-pack-common/notices");
+      licensed.push(
+        sysroot.libc === "glibc"
+          ? [
+              join(notices, "sysroot-glibc.txt"),
+              "artifacts/licenses/sysroot-glibc.txt",
+              "LGPL-2.1-or-later",
+            ]
+          : [join(notices, "sysroot-musl.txt"), "artifacts/licenses/sysroot-musl.txt", "MIT"],
+        [
+          join(notices, "sysroot-llvm.txt"),
+          "artifacts/licenses/sysroot-llvm.txt",
+          "Apache-2.0 WITH LLVM-exception",
+        ],
+      );
+    }
     await Promise.all(
       licensed.map(async ([source, destination]) => {
         const output = join(buildRoot, destination);
@@ -978,6 +1017,7 @@ async function build() {
       })),
       ...(data.length === 0 ? {} : { data }),
       ...(headers.length === 0 ? {} : { headers }),
+      ...(sysroot === undefined ? {} : { sysroot }),
       system_libraries: matrix.system_libraries,
       licenses: licensed.map(([, path, license]) => ({ path, license })),
     };

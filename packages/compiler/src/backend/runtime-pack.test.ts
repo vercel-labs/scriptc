@@ -1186,6 +1186,56 @@ test("speed selects the pack's speed flavor and falls back to release objects wi
   );
 });
 
+describe("runtime pack sysroot", () => {
+  const artifact = (id: string, path: string) => ({
+    id,
+    path: `artifacts/sysroot/${path}`,
+    sha256: "a".repeat(64),
+    size: 1,
+  });
+
+  test("a pack's sysroot is parsed and selected with the link", async () => {
+    const { manifest } = await fixture(LINUX_X64_GNU_TARGET);
+    const sysroot = {
+      libc: "glibc" as const,
+      version: "2.34",
+      interpreter: "/lib64/ld-linux-x86-64.so.2",
+      files: [artifact("Scrt1.o", "Scrt1.o"), artifact("libc.so.6", "libc.so.6")],
+    };
+    const parsed = parseRuntimePackManifest({ ...manifest, sysroot });
+    expect(parsed.sysroot).toEqual(sysroot);
+    const selected = selectRuntimePackArtifacts(parsed, BASE, "release");
+    expect(selected.sysroot).toEqual(sysroot);
+    // A pack built without Zig carries no sysroot and selects none.
+    expect(selectRuntimePackArtifacts(manifest, BASE, "release").sysroot).toBeUndefined();
+  });
+
+  test("a malformed sysroot is refused", async () => {
+    const { manifest } = await fixture(LINUX_X64_GNU_TARGET);
+    const files = [artifact("Scrt1.o", "Scrt1.o"), artifact("libc.so.6", "libc.so.6")];
+    const valid = { libc: "glibc", version: "2.34", files };
+    expect(() => parseRuntimePackManifest({ ...manifest, sysroot: valid })).not.toThrow();
+    expect(() =>
+      parseRuntimePackManifest({ ...manifest, sysroot: { ...valid, libc: "uclibc" } }),
+    ).toThrow("malformed");
+    expect(() =>
+      parseRuntimePackManifest({ ...manifest, sysroot: { ...valid, version: "" } }),
+    ).toThrow("malformed");
+    expect(() =>
+      parseRuntimePackManifest({
+        ...manifest,
+        sysroot: { ...valid, files: [artifact("Scrt1.o", "Scrt1.o"), artifact("Scrt1.o", "x.o")] },
+      }),
+    ).toThrow("malformed");
+    expect(() =>
+      parseRuntimePackManifest({
+        ...manifest,
+        sysroot: { ...valid, files: [{ ...files[0], sha256: "not-a-digest" }] },
+      }),
+    ).toThrow("malformed");
+  });
+});
+
 describe("runtime pack Intl capability", () => {
   test("the pack that carries scr_intl.c links it for a program that needs Intl", async () => {
     const { manifest } = await fixture(LINUX_X64_GNU_TARGET, { icu: true });

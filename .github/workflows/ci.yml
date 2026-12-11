@@ -1014,6 +1014,9 @@ jobs:
           node-version-file: .node-version
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      # The darwin runtime pack builds with the pinned Zig (ICU included), so
+      # the job needs it on PATH exactly as native_macos does.
+      - uses: ./.github/actions/zig
       - uses: ./.github/actions/native-packages
         with:
           target: darwin-arm64

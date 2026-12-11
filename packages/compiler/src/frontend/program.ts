@@ -43,6 +43,7 @@ import { builtinModules } from "node:module";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import * as ts from "./ts7/adapter.js";
+import { opensWithUseStrict } from "./directive-prologue.js";
 import { withoutParenthesesTypeWrappers } from "./outer-expressions.js";
 import { padded } from "./define-branches.js";
 import { InternalCompilerError } from "../errors.js";
@@ -5166,13 +5167,21 @@ export function isCjsJsFile(sf: ts.SourceFile, program?: ts.Program): boolean {
   return isCjsJsFile7(sf, program);
 }
 
+/** Prologue answers per statement list, read once per list: answering walks
+ * the comments in front of the directive (getText()), and one file-level
+ * prologue is asked about for every unresolved write in its scope. Keys are
+ * per-parse statement lists, so an entry dies with its AST. */
+const strictPrologueAnswers = new WeakMap<readonly ts.Statement[], boolean>();
+
+/** Whether a statement list opens with a "use strict" directive, from the
+ * literal's source text — the same rule the early-error pass applies, so the
+ * lowering and the preflight agree on a scope's strictness. */
 function hasUseStrictDirective(statements: readonly ts.Statement[]): boolean {
-  for (const statement of statements) {
-    if (!ts.isExpressionStatement(statement) || !ts.isStringLiteral(statement.expression))
-      return false;
-    if (statement.expression.text === "use strict") return true;
-  }
-  return false;
+  const known = strictPrologueAnswers.get(statements);
+  if (known !== undefined) return known;
+  const answer = opensWithUseStrict(statements);
+  strictPrologueAnswers.set(statements, answer);
+  return answer;
 }
 
 /** Whether `node` runs in strict mode code: inside a class body, a function

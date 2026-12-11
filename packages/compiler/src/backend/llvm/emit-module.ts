@@ -60,7 +60,7 @@ import {
 import { RUNTIME_ABI_MARKER } from "../runtime-abi.js";
 import { bytesOfText, type TextPart, textOfPart } from "../../text-parts.js";
 import { FunctionTexts } from "./function-texts.js";
-import { threadSlotsBlockDefinitions } from "./thread-slots.js";
+import { threadLocalGlobals, threadSlotsBlockDefinitions } from "./thread-slots.js";
 import {
   llvmCommentText,
   ABSENT_FIELD_PAYLOAD,
@@ -1373,10 +1373,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   // objects compiled with -DSCR_THREAD_INSTANCES. Immutable interned
   // data (string literals, unit arms, template arrays, vtables) stays
   // shared.
-  const tl =
-    emitter.mod.workers === true || emitter.mod.lib?.threadInstances === true
-      ? "thread_local "
-      : "";
+  const tl = threadLocalGlobals(emitter.mod) ? "thread_local " : "";
   // The program's own mutable storage follows threadLocalCode: a program
   // that links the worker units for MessageChannel but starts no Worker runs
   // compiled code on one thread only.

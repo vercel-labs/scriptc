@@ -148,6 +148,26 @@ static bool al_length(ScrDyn *recv, size_t *out) {
   return true;
 }
 
+/* push and unshift write `len + count` to the receiver's length; a total
+ * past 2^53-1 is a TypeError before any element is read or written. V8
+ * spells push's with both counts and unshift's "Invalid array length". */
+static bool al_length_fits(size_t len, size_t count, const ScrStr *method) {
+  if (len <= 9007199254740991ull - count) return true;
+  if (al_is(method, "push")) {
+    char text[160];
+    int n = snprintf(text, sizeof text,
+                     "Pushing %zu elements on an array-like of length %zu is disallowed, as the "
+                     "total surpasses 2**53-1",
+                     count, len);
+    size_t message_len = n > 0 && (size_t)n < sizeof text ? (size_t)n : sizeof text - 1;
+    scr_throw_error_msg(SCR_ERR_TYPE, text, message_len);
+  } else {
+    static const char msg[] = "Invalid array length";
+    scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
+  }
+  return false;
+}
+
 /* ToIntegerOrInfinity of an argument, truncated. */
 static bool al_number(const ScrDyn *value, double *out) {
   if (!scr_dyn_number_coerce_js(value, out)) return false;
@@ -325,16 +345,23 @@ static size_t al_rel_index(double rel, size_t len) {
   return rel > (double)len ? len : (size_t)rel;
 }
 
-/* The callable-callback gate: JS's "<String(cb)> is not a function". */
+/* The callable-callback gate: JS's "<String(cb)> is not a function". A
+ * Symbol has no string conversion, and V8's message names its type instead
+ * ("symbol is not a function"); coercing it would leave a pending TypeError
+ * of its own that this one replaces. */
 static bool al_cb_check(ScrDyn *const *args, size_t argc) {
   ScrDyn *cb = argc > 0 ? args[0] : scr_dyn_undefined();
   if (scr_dyn_is_callable(cb)) return true;
   ScrJsonBuf b;
   scr_jb_init(&b);
-  ScrStr *text = scr_dyn_string_coerce_js(cb);
-  if (text) {
-    scr_jb_write(&b, text->data, text->len);
-    scr_str_release(text);
+  if (cb->kind == SCR_DYN_SYMBOL) {
+    scr_jb_puts(&b, "symbol");
+  } else {
+    ScrStr *text = scr_dyn_string_coerce_js(cb);
+    if (text) {
+      scr_jb_write(&b, text->data, text->len);
+      scr_str_release(text);
+    }
   }
   scr_jb_puts(&b, " is not a function");
   scr_throw_error(SCR_ERR_TYPE, scr_jb_finish(&b));
@@ -421,6 +448,7 @@ ScrDyn *scr_dyn_array_like_call(ScrDyn *recv, ScrStr *method, ScrDyn *args) {
     return item;
   }
   if (al_is(method, "push") || al_is(method, "unshift")) {
+    if (!al_length_fits(len, argc, method)) return NULL;
     if (al_is(method, "push")) {
       for (size_t i = 0; i < argc; i++) {
         if (len > 1000000 && !al_iteration(i)) return NULL;
@@ -617,6 +645,13 @@ ScrDyn *scr_dyn_array_like_call(ScrDyn *recv, ScrStr *method, ScrDyn *args) {
     if (removed > 4294967295u) {
       static const char msg[] = "Invalid array length";
       scr_throw_error_msg(SCR_ERR_RANGE, msg, sizeof msg - 1);
+      return NULL;
+    }
+    /* Set(O, "length", len - actualDeleteCount + itemCount) past 2^53-1 is
+     * a TypeError, thrown before any index is read. */
+    if (len - removed + items > 9007199254740991ull) {
+      static const char msg[] = "Invalid array length";
+      scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
       return NULL;
     }
     ScrDyn *out = scr_dyn_new_arr();

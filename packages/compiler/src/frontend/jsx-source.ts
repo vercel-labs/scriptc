@@ -882,7 +882,7 @@ class JsxRewriter {
       this.sync(attribute.end);
     }
     if (children !== null) {
-      this.emit(", ");
+      separate();
       children();
     }
     this.emit(" }");

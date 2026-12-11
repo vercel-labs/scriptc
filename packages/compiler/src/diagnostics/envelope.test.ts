@@ -1,7 +1,14 @@
 import type { DiagnosticCode } from "./codes.js";
 import { expect, test } from "vitest";
-import type { ScrDiagnostic } from "./diagnostic.js";
-import { SourceLocator, buildEnvelope, categoryOf, groupDiagnostics, hintOf } from "./envelope.js";
+import { ffiUnusedBindingDiag, type ScrDiagnostic } from "./diagnostic.js";
+import {
+  SourceLocator,
+  buildEnvelope,
+  categoryOf,
+  groupDiagnostics,
+  hintOf,
+  locateDiagnostic,
+} from "./envelope.js";
 
 const diag = (
   code: DiagnosticCode,
@@ -66,6 +73,61 @@ test("every diagnostic carries a category and a hint", () => {
   ] as const)
     expect(hintOf(diag(code, "m", 0)).length).toBeGreaterThan(0);
   expect(hintOf(diag("SC1090", "m", 0, { hint: "specific" }))).toBe("specific");
+});
+
+test("early syntax errors are invalid source, not unsupported constructs", () => {
+  for (const code of [
+    "SC0005",
+    "SC0006",
+    "SC0007",
+    "SC0008",
+    "SC0009",
+    "SC0010",
+    "SC0011",
+    "SC0012",
+    "SC0013",
+    "SC0014",
+    "SC0015",
+  ] as const)
+    expect(categoryOf(diag(code, "syntax error", 0))).toBe("invalid-source");
+});
+
+test("deferred build warnings keep their deferred scope and startup flag", () => {
+  const sources = new Map([["/src/main.ts", "let x = 1;\nlet y = 2;\n"]]);
+  const envelope = buildEnvelope({
+    compilerVersion: "0.0.0",
+    entry: "/src/main.ts",
+    ok: true,
+    artifact: "/out/main",
+    diagnostics: [],
+    warnings: [
+      diag("SC6015", "this statement throws when it runs", 0, { startup: true }),
+      diag("SC6002", "order", 13),
+    ],
+    sourceTexts: sources,
+  });
+  expect(envelope.diagnostics.map((d) => [d.code, d.scope, d.startup])).toEqual([
+    ["SC6002", "reached", undefined],
+    ["SC6015", "deferred", true],
+  ]);
+});
+
+test("every inserted span on a line shifts both ends of the diagnostic", () => {
+  const locator = new SourceLocator(new Map([["/src/main.ts", "const value = call(a, b);\n"]]));
+  const located = locateDiagnostic(
+    {
+      code: "SC1090",
+      message: "form",
+      loc: { file: "/src/main.ts", start: 18, end: 21 },
+      inserted: [
+        [10, 6],
+        [2, 3],
+      ],
+    },
+    "reached",
+    locator,
+  );
+  expect([located.column, located.endColumn]).toEqual([10, 13]);
 });
 
 test("an untyped-code hint keeps every named function in the structured envelope", () => {
@@ -160,4 +222,28 @@ test("the build envelope reports the phase that stopped the build", () => {
   });
   expect(ok).toMatchObject({ success: true, phase: "complete", artifact: "/out/main" });
   expect(ok.diagnostics[0]).toMatchObject({ category: "divergence", severity: "warning" });
+});
+
+test("an unused FFI binding is a warning in the build envelope", () => {
+  const envelope = buildEnvelope({
+    compilerVersion: "0.0.0",
+    entry: "/src/main.ts",
+    ok: true,
+    artifact: "/out/main",
+    diagnostics: [],
+    warnings: [ffiUnusedBindingDiag("foo", { file: "/src/main.ts", start: 0, end: 3 })],
+    sourceTexts: new Map([["/src/main.ts", "let x = 1;\n"]]),
+  });
+  expect(envelope.diagnostics[0]).toMatchObject({
+    code: "SC5005",
+    category: "environment",
+    severity: "warning",
+  });
+  expect(envelope.groups[0]).toMatchObject({ code: "SC5005", severity: "warning", count: 1 });
+  const json = JSON.parse(JSON.stringify(envelope)) as {
+    diagnostics: { severity: string }[];
+    groups: { severity: string }[];
+  };
+  expect(json.diagnostics[0]!.severity).toBe("warning");
+  expect(json.groups[0]!.severity).toBe("warning");
 });

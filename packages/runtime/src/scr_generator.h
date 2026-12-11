@@ -227,6 +227,14 @@ ScrDyn *scr_fetch_response_clone(ScrDyn *response); /* +1 Response handle or NUL
 ScrDyn *scr_fetch_headers_get(ScrDyn *headers, ScrDyn *name); /* +1 string or null */
 bool scr_fetch_headers_has(ScrDyn *headers, ScrDyn *name);
 void scr_fetch_headers_for_each(ScrDyn *headers, ScrDyn *callback, ScrDyn *this_arg);
+/* The same methods with the argument at its static string type: a typed
+ * call does not box the name/value into a checked-dynamic value. */
+ScrDyn *scr_fetch_headers_get_str(ScrDyn *headers, ScrStr *name); /* +1 string or null */
+bool scr_fetch_headers_has_str(ScrDyn *headers, ScrStr *name);
+void scr_fetch_headers_set_str(ScrDyn *headers, ScrStr *name, ScrStr *value);
+void scr_fetch_headers_append_str(ScrDyn *headers, ScrStr *name, ScrStr *value);
+void scr_fetch_headers_delete_str(ScrDyn *headers, ScrStr *name);
+void scr_fetch_headers_for_each_typed(ScrDyn *headers, ScrDyn *callback, ScrDyn *this_arg);
 /* The typed RequestInit literal (lowerStaticRequestInit): the fields a
  * static literal names at their static types; absent fields carry a false
  * flag. +1 dictionary for the existing constructor. */

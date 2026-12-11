@@ -607,6 +607,18 @@ double scr_atomics_wait_async(ScrBytes *bytes, double index, double expected, do
     return -1;
   }
   ScrWaitBucket *bucket = scr_wait_lock(bytes->shared, offset);
+  /* The promise's creation ran program code (the init hooks) above, and a
+   * notifier may have stored the cell and called Atomics.notify in that
+   * window; that notify found no waiter and is gone. Re-read the cell under
+   * the same lock notify takes: a changed value answers not-equal (Node's
+   * check at registration), while a notify from here on finds the waiter we
+   * append below. Pure code under the lock — the promise is released after
+   * unlocking because its destroy hooks are program code too. */
+  if (__atomic_load_n(cell, __ATOMIC_SEQ_CST) != compare) {
+    scr_wait_unlock(bucket);
+    scr_promise_release(promise);
+    return SCR_WAIT_ASYNC_NOT_EQUAL;
+  }
   scr_wait_async_wake_open();
   ScrAtomicWaiter *waiter = scr_mem_calloc(sizeof *waiter);
   if (!waiter) scr_trap("scriptc: out of memory\n");

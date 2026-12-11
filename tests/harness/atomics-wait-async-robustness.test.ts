@@ -160,6 +160,69 @@ if (!isMainThread) {
     expect(r.stdout).toBe("caught boom\ndone\n");
   });
 
+  test("a notifier in the promise-creation window is not lost", async () => {
+    const r = await compileAndRun(
+      "registration-race",
+      `import { createHook } from "node:async_hooks";
+import { Worker, isMainThread, workerData } from "node:worker_threads";
+
+interface Shared {
+  cells: SharedArrayBuffer;
+  sync: SharedArrayBuffer;
+}
+
+const ITERATIONS = 256;
+
+if (!isMainThread) {
+  const target = new Int32Array((workerData as Shared).cells);
+  const sync = new Int32Array((workerData as Shared).sync);
+  for (;;) {
+    Atomics.wait(sync, 0, 0, 2000);
+    if (Atomics.load(sync, 0) !== 1) continue;
+    Atomics.store(target, 0, 1);
+    Atomics.notify(target, 0, 1);
+    Atomics.store(sync, 0, 0);
+    Atomics.store(sync, 1, 1);
+    Atomics.notify(sync, 1, 1);
+  }
+} else {
+  const cells = new Int32Array(new SharedArrayBuffer(4));
+  const sync = new Int32Array(new SharedArrayBuffer(8));
+  const worker = new Worker(new URL(import.meta.url), {
+    workerData: { cells: cells.buffer, sync: sync.buffer },
+  });
+  let outcomes = "";
+  for (let i = 0; i < ITERATIONS; i++) {
+    Atomics.store(cells, 0, 0);
+    Atomics.store(sync, 0, 0);
+    Atomics.store(sync, 1, 0);
+    let fired = false;
+    const hook = createHook({
+      init(_id: number, type: string) {
+        if (type !== "PROMISE" || fired) return;
+        fired = true;
+        Atomics.store(sync, 0, 1);
+        Atomics.notify(sync, 0, 1);
+        if (Atomics.wait(sync, 1, 0, 5000) !== "ok") outcomes += "!";
+      },
+    });
+    hook.enable();
+    const waited = Atomics.waitAsync(cells, 0, 0, 100);
+    hook.disable();
+    outcomes += waited.async ? "a" : waited.value === "not-equal" ? "n" : "t";
+  }
+  console.log("outcomes", outcomes);
+  await worker.terminate();
+  console.log("done");
+}
+`,
+      120_000,
+    );
+    expect(r.timedOut).toBe(false);
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout).toBe(`outcomes ${"n".repeat(256)}\ndone\n`);
+  });
+
   test.skipIf(process.platform !== "linux")(
     "short-lived workers leave the descriptor count unchanged",
     async () => {

@@ -802,7 +802,7 @@ function executableNativeFeatures(
       mod,
       largePages,
       carriesDebugSources(optimization, strip),
-      false,
+      nativeCodegenTarget()?.objectFormat === "coff",
       knownRuntimeFeatures,
     ),
   };

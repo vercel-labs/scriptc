@@ -1,7 +1,9 @@
 // A response captured by a promise callback's closure: the lifted callback
 // keeps the ServerResponse in its environment-value table, which names the
 // HTTP trace stub. The module must define that stub (the worker-emission path
-// of scriptc 0.5.1 lost it and the backend rejected the IR).
+// of scriptc 0.5.1 lost it and the backend rejected the IR). This program runs
+// serial here; emit-module.test.ts pins the worker-range merge itself
+// ("a worker range's http trace stubs are defined by the merging emitter").
 
 import { createServer, request } from "node:http";
 

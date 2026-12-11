@@ -4374,6 +4374,33 @@ export class Lowerer {
   /** The files being lowered, for whole-program syntax scans. */
   programSourceFiles: readonly ts.SourceFile[] = [];
   private classHierarchyCache: ClassHierarchy | null = null;
+  private dynamicPrototypeReflectionCache: boolean | undefined;
+
+  /** Whether the program reflects the prototype of a class reached through an
+   * untyped value (`(window as any).constructor.prototype`, the shape an
+   * installer copies a host's members from). Such a view carries every
+   * declared member — its `constructor`, methods and accessors — because the
+   * reflection lists what the class declares, not what the program reads.
+   * Programs that never reflect pay for none of it: the view then keeps the
+   * observed slots only. */
+  reflectsDynamicPrototypes(): boolean {
+    if (this.dynamicPrototypeReflectionCache !== undefined)
+      return this.dynamicPrototypeReflectionCache;
+    let found = false;
+    for (const file of this.programSourceFiles) {
+      ts.walkPreorder(file, (node) => {
+        if (found) return "skip";
+        if (!ts.isPropertyAccessExpression(node) || node.name.text !== "prototype") return;
+        const type = this.checker.getTypeAtLocation(node.expression);
+        if ((type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) {
+          found = true;
+          return "skip";
+        }
+        return;
+      });
+    }
+    return (this.dynamicPrototypeReflectionCache = found);
+  }
 
   /** The program's classes by base class (construction-reads.ts). */
   classHierarchy(): ClassHierarchy {
@@ -7534,6 +7561,9 @@ export class Lowerer {
     // caches made when first needed
     "programSourceFiles",
     "classHierarchyCache",
+    // Whether the program reflects the prototype of an untyped value: a scan
+    // of the sources, computed again when needed.
+    "dynamicPrototypeReflectionCache",
     "nanCodedReads",
     // Which bindings a `new Proxy(binding, …)` uses as its target: a pure
     // scan of the program's modules, computed on first ask and recomputed

@@ -5915,6 +5915,31 @@ function membersWithReceiverReadingValues(lowerer: Lowerer): ReadonlySet<string>
     // A reference to a function, or any value the scan cannot name.
     return true;
   };
+  /** The member names an element-access key can spell, or null when the
+   * checker cannot name it. A literal spells itself; a constant binding
+   * (`const key = "run"`, also through an alias) carries the literal in its
+   * TYPE, not its syntax; a union of literals names each one. */
+  const constantKeyNames = (expression: ts.Expression): readonly string[] | null => {
+    let node = expression;
+    while (
+      ts.isParenthesizedExpression(node) ||
+      ts.isAsExpression(node) ||
+      ts.isTypeAssertion(node) ||
+      ts.isNonNullExpression(node)
+    )
+      node = node.expression;
+    if (ts.isStringLiteralLike(node) || ts.isNumericLiteral(node)) return [node.text];
+    const type = lowerer.checker.getTypeAtLocation(node);
+    if (type === undefined) return null;
+    const parts = type.isUnionType() ? ts.constituentTypes(type) : [type];
+    const names: string[] = [];
+    for (const part of parts) {
+      if (part.isStringLiteralType()) names.push(part.value);
+      else if (part.isNumberLiteralType()) names.push(String(part.value));
+      else return null;
+    }
+    return names.length > 0 ? names : null;
+  };
   /** The names a computed member key declares, by the property node the
    * checker's object type lists. A constant key spelled by an identifier
    * (`const key = "run"; { [key]: … }`) has no literal in its expression,
@@ -5973,9 +5998,9 @@ function membersWithReceiverReadingValues(lowerer: Lowerer): ReadonlySet<string>
         if (ts.isPropertyAccessExpression(left)) {
           if (readsReceiver(node.right)) members.add(left.name.text);
         } else if (ts.isElementAccessExpression(left)) {
-          const name = nameOf(left.argumentExpression);
-          if (name === null) open = true;
-          else if (readsReceiver(node.right)) members.add(name);
+          const names = constantKeyNames(left.argumentExpression);
+          if (names === null) open = true;
+          else if (readsReceiver(node.right)) for (const name of names) members.add(name);
         }
       }
       return undefined;

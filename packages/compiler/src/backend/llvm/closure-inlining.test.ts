@@ -161,3 +161,52 @@ console.log(fact(5));
   const ir = emitLlvmModule(mod);
   expect(hinted(ir, closureName(mod, "%g.e.fact"))).toBe(false);
 });
+
+/** Whether the definition whose comment names `part` (e.g. `_bump`) carries
+ * the alwaysinline hint. */
+function hintedByPart(ir: string, part: string): boolean {
+  const definition = ir
+    .split("\n")
+    .find((line) => line.startsWith("define ") && line.includes(part));
+  if (definition === undefined) throw new Error(`no definition for ${part}`);
+  return definition.includes("alwaysinline");
+}
+
+test("a small closure called from a small caller keeps the forced inline", async () => {
+  const ir = await llvmFor(`
+function make() {
+  let n = 0
+  function bump() {
+    n = n + 1
+  }
+  function once() {
+    bump()
+  }
+  once()
+  return once
+}
+make()()
+`);
+  expect(hintedByPart(ir, "_bump")).toBe(true);
+});
+
+test("a caller that would copy a closure dozens of times drops the forced inline", async () => {
+  // setThumb's shape: one function calls a tiny helper 15 times, so the
+  // per-body budget passes while the caller would grow by the sum.
+  const calls = Array.from({ length: 40 }, () => "    bump()").join("\n");
+  const ir = await llvmFor(`
+function make() {
+  let n = 0
+  function bump() {
+    n = n + 1
+  }
+  function many() {
+${calls}
+  }
+  many()
+  return many
+}
+make()()
+`);
+  expect(hintedByPart(ir, "_bump")).toBe(false);
+});

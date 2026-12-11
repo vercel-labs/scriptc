@@ -761,7 +761,7 @@ export function prepareNativeExecutable(
     prepared.mod,
     options.largePages === true && outputKind === "exe",
     conversionTrace,
-    false,
+    toolchain.target.objectFormat === "coff",
     emitted.runtimeFeatures,
   );
   const input: NativeExecutableInput = {

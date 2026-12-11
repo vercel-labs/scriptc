@@ -522,6 +522,25 @@ export function collectClassMethodMutations(
         markTarget(node.initializer, node);
       if (ts.isPropertyAccessExpression(node) && isErrorPrototypeValue(lowerer, node))
         lowerer.errorPrototypeValues = true;
+      // `C.prototype.m = <non-async function>` replaces an async method with
+      // a synchronous one: a call through the slot answers the replacement's
+      // value, not a promise.
+      if (
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isPropertyAccessExpression(node.left) &&
+        ts.isPropertyAccessExpression(node.left.expression) &&
+        node.left.expression.name.text === "prototype"
+      ) {
+        const rhs = withoutParenthesesAssertionsNonNull(node.right);
+        const asynchronous =
+          (ts.isFunctionExpression(rhs) ||
+            ts.isArrowFunction(rhs) ||
+            ts.isMethodDeclaration(rhs)) &&
+          rhs.modifiers?.nodes.some((modifier) => modifier.kind === ts.SyntaxKind.AsyncKeyword) ===
+            true;
+        if (!asynchronous) lowerer.prototypeMethodSyncReplaced.add(node.left.name.text);
+      }
       // A heritage evaluated at run time may be Error, which links the
       // class's instances to Error.prototype.
       if (

@@ -207,6 +207,18 @@
       "signature": "SC8006"
     }
   },
+  "npm/chalk6": {
+    "island:chalk": {
+      "category": "build",
+      "signature": "SC8006"
+    }
+  },
+  "npm/chalk6-builder": {
+    "island:chalk": {
+      "category": "build",
+      "signature": "SC8006"
+    }
+  },
   "npm/cjs-exports-accessor-twice": {
     "island:marker": {
       "category": "stdout",
@@ -402,6 +414,12 @@
       "signature": "class-instance ok {\"x\":1}"
     }
   },
+  "packages/chalk": {
+    "island:chalk": {
+      "category": "build",
+      "signature": "SC8006"
+    }
+  },
   "packages/date-fns": {
     "island:date-fns": {
       "category": "exit",
@@ -418,6 +436,24 @@
     "island:sibling-types-pkg": {
       "category": "build",
       "signature": "SC0001"
+    }
+  },
+  "corpus/chalk5-computed-styles": {
+    "island:chalk": {
+      "category": "build",
+      "signature": "SC8006"
+    }
+  },
+  "corpus/chalk6-computed-styles": {
+    "island:chalk": {
+      "category": "build",
+      "signature": "SC8006"
+    }
+  },
+  "corpus/chalk6-single-object-argument": {
+    "island:chalk": {
+      "category": "build",
+      "signature": "SC8006"
     }
   }
 }

@@ -57,4 +57,31 @@ describe("the link features of a program", () => {
     // X509Certificate's members: the tls unit now links the x509 unit.
     expect(on(holding({ kind: "secureCtx" }))).toEqual(["net", "http", "tls", "x509"]);
   });
+
+  test("a Windows async program links the events unit its process listeners call", () => {
+    // A held http2 session type links the checked-dynamic async unit, and a
+    // program's dynamic values (util.parseArgs) link the dyn-invoke unit,
+    // with no events fact of their own. scr_async_dyn.c, which both select,
+    // has process-listener functions that call the scr_events.c registries,
+    // and COFF keeps those functions in a selected object, so the pack link
+    // needs the unit. ELF and Mach-O drop the unreachable callers and keep
+    // the pay-for-use floor.
+    const async = executableLinkFeatures(holding({ kind: "http2Session" }));
+    expect(async).toMatchObject({ dynAsync: true, events: false });
+    expect(
+      executableLinkFeatures(holding({ kind: "http2Session" }), false, false, true),
+    ).toMatchObject({
+      dynAsync: true,
+      events: true,
+    });
+    const dynamic = { ...moduleRuntimeFeatures(holding(null)), dynInvoke: true };
+    expect(executableLinkFeatures(holding(null), false, false, false, dynamic)).toMatchObject({
+      dynInvoke: true,
+      events: false,
+    });
+    expect(executableLinkFeatures(holding(null), false, false, true, dynamic)).toMatchObject({
+      dynInvoke: true,
+      events: true,
+    });
+  });
 });

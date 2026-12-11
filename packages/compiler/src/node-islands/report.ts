@@ -147,10 +147,10 @@ export function buildNodeIslandReport(input: NodeIslandReportInput): NodeIslandR
     if (ignored(m.packageName)) continue;
     const s = state(m.packageName, m.packageDir);
     for (const marker of m.markers) {
-      // Code generation from strings in a package compiles natively and
-      // throws EvalError where it runs; the build warns per site (SC6010)
-      // and does not island the package for it.
-      if (marker.reason === "code-from-string") continue;
+      // Code generation from strings in a package compiles natively, but it
+      // throws EvalError where it runs (SC6010) while Node compiles the code
+      // there: the package diverges from Node, so it is a would-be runtime
+      // island even though the build does not refuse it.
       addReason(s, classifyMarker(marker));
     }
   }

@@ -203,7 +203,10 @@ if (!isMainThread) {
         fired = true;
         Atomics.store(sync, 0, 1);
         Atomics.notify(sync, 0, 1);
-        if (Atomics.wait(sync, 1, 0, 5000) !== "ok") outcomes += "!";
+        // The worker may have stored its acknowledgement before this wait
+        // begins, which makes Atomics.wait answer "not-equal" — the same
+        // completed handshake, not a failure. Only a timeout is anomalous.
+        if (Atomics.wait(sync, 1, 0, 5000) === "timed-out") outcomes += "!";
       },
     });
     hook.enable();

@@ -184,3 +184,29 @@ export class ThreadSlots {
     return this.#values.delete(key);
   }
 }
+
+/** Node.js host-operation handlers, by name. */
+const hostOperationHandlers = new Map();
+
+export function setHostOperationHandler(name, handler) {
+  if (handler === null) {
+    hostOperationHandlers.delete(name);
+    return;
+  }
+  if (typeof handler !== "function") {
+    throw new TypeError("A host operation handler must be a function or null");
+  }
+  hostOperationHandlers.set(name, handler);
+}
+
+export function hostOperation(name, payload) {
+  const handler = hostOperationHandlers.get(name);
+  if (handler === undefined) {
+    return Promise.reject(new Error(`No host operation handler registered for '${name}'`));
+  }
+  try {
+    return Promise.resolve(handler(payload === undefined ? new Uint8Array(0) : payload));
+  } catch (error) {
+    return Promise.reject(error);
+  }
+}

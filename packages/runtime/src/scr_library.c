@@ -339,8 +339,19 @@ static const char *scr_library_trap_code(const char *msg, size_t len) {
   return "SC4019"; /* other detected trap */
 }
 
+#ifdef SCR_HOST_LOOP
+void scr_host_loop_ops_shutdown_owner(void);
+#endif
+
 static _Noreturn void scr_library_trap_deliver(const char *msg, size_t len, uint64_t addr) {
   scr_library_poisoned = true;
+#ifdef SCR_HOST_LOOP
+  /* A poisoned instance keeps no reserved host-operation capacity: the
+   * host may abandon it without a loop_shutdown, and a few failures must
+   * not exhaust the process-wide registry for healthy instances. The
+   * teardown call is idempotent, so a later shutdown finds nothing left. */
+  scr_host_loop_ops_shutdown_owner();
+#endif
 #ifdef SCR_RC_AUDIT
   /* Before delivery: the sink may longjmp out of the entry, leaving the
    * heap it held live abandoned for good. Register those blocks as

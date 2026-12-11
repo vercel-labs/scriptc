@@ -1,0 +1,30 @@
+{
+  "profile_format": 3,
+  "name": "host-loop-ops",
+  "entry": "lib.ts",
+  "emission": "llvm",
+  "abi": {
+    "prefix": "hlo_",
+    "init_symbol": "hlo_init",
+    "sink_register_symbol": "hlo_set_panic_sink",
+    "collect_symbol": null,
+    "result_reset_symbol": null,
+    "callback_register_symbol": "hlo_set_callback"
+  },
+  "host_loop": {
+    "init_symbol": "hlo_loop_init",
+    "step_symbol": "hlo_loop_step",
+    "next_deadline_symbol": "hlo_loop_next_deadline",
+    "poll_fds_symbol": "hlo_loop_poll_fds",
+    "shutdown_symbol": "hlo_loop_shutdown",
+    "op_resolve_symbol": "hlo_loop_op_resolve",
+    "op_reject_symbol": "hlo_loop_op_reject",
+    "op_cancel_symbol": "hlo_loop_op_cancel"
+  },
+  "host_operations": [{ "name": "clipboard.read" }, { "name": "http.request" }],
+  "exports": [
+    { "export": "run", "symbol": "hlo_run", "params": [], "returns": "void" },
+    { "export": "startOne", "symbol": "hlo_start_one", "params": [], "returns": "void" },
+    { "export": "drain", "symbol": "hlo_drain", "params": [], "returns": "void" }
+  ]
+}

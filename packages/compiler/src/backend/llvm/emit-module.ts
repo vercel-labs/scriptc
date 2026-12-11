@@ -3099,6 +3099,9 @@ export function emitLibDefs(
       `declare i32 @scr_host_loop_poll_fds(ptr, ${emitter.sizeType}, ptr)`,
       `declare i32 @scr_host_loop_wait_handles(ptr, ${emitter.sizeType}, ptr)`,
       `declare i32 @scr_host_loop_shutdown(ptr)`,
+      `declare i32 @scr_host_loop_op_resolve(i64, ptr, ${emitter.sizeType})`,
+      `declare i32 @scr_host_loop_op_reject(i64, ptr, ${emitter.sizeType})`,
+      `declare i32 @scr_host_loop_op_cancel(i64)`,
       `declare void @scr_host_loop_export_checkpoint()`,
       `declare void @scr_host_loop_entry_begin()`,
       `declare void @scr_host_loop_entry_end()`,
@@ -3154,6 +3157,28 @@ export function emitLibDefs(
       `  ret i32 %st`,
       `}`,
       ``,
+      ...(hostLoop.opResolveSymbol !== undefined
+        ? [
+            `define i32 @${hostLoop.opResolveSymbol}(i64 %handle, ptr %data, ${emitter.sizeType} %len) ${FN_ATTRS} {`,
+            `entry:`,
+            `  %st = call i32 @scr_host_loop_op_resolve(i64 %handle, ptr %data, ${emitter.sizeType} %len)`,
+            `  ret i32 %st`,
+            `}`,
+            ``,
+            `define i32 @${hostLoop.opRejectSymbol}(i64 %handle, ptr %data, ${emitter.sizeType} %len) ${FN_ATTRS} {`,
+            `entry:`,
+            `  %st = call i32 @scr_host_loop_op_reject(i64 %handle, ptr %data, ${emitter.sizeType} %len)`,
+            `  ret i32 %st`,
+            `}`,
+            ``,
+            `define i32 @${hostLoop.opCancelSymbol}(i64 %handle) ${FN_ATTRS} {`,
+            `entry:`,
+            `  %st = call i32 @scr_host_loop_op_cancel(i64 %handle)`,
+            `  ret i32 %st`,
+            `}`,
+            ``,
+          ]
+        : []),
     );
   }
   out.push(
@@ -3165,40 +3190,70 @@ export function emitLibDefs(
     `}`,
     ``,
   );
-  if (lib.callbacks !== undefined && lib.callbacks.length > 0) {
-    // Host-callback channels: the per-channel name constants (the
-    // registration dispatch's strcmp operands), the per-channel
-    // unregistered-call trap constants (the ffiCall sites'
-    // scr_library_cb_require operands), and the registration function:
-    // a pure store dispatch
-    // (the sink registration's rule — no entry prologue, no poison
-    // guard) whose first operation rejects callback-time re-entry
-    // (SC4026). An unknown or NULL name is a defined -1, never a store.
-    for (const cb of lib.callbacks) {
+  const libCallbacks = lib.callbacks ?? [];
+  const libHostOps = lib.hostOperations ?? [];
+  if (
+    lib.callbackRegisterSymbol !== undefined &&
+    (libCallbacks.length > 0 || libHostOps.length > 0)
+  ) {
+    // Host-callback channels and host-operation dispatch share one
+    // registration symbol. Callback channels store into the library's
+    // channel slots; operation names store the dispatch function the pump
+    // calls when compiled code starts a hostOperation. Registration is a
+    // pure store (legal before init) whose first operation rejects
+    // callback-time re-entry; an unknown or NULL name is -1.
+    for (const cb of libCallbacks) {
       out.push(
         `@sc_lib_cb_name_${cb.slot} = internal constant [${Buffer.byteLength(cb.name, "utf8") + 1} x i8] c"${llStrBytes(cb.name)}"`,
         `@sc_lib_cb_trap_${cb.slot} = internal constant [${Buffer.byteLength(cb.unregisteredTrap, "utf8") + 1} x i8] c"${llStrBytes(cb.unregisteredTrap)}"`,
       );
     }
+    libHostOps.forEach((name, slot) => {
+      out.push(
+        `@sc_lib_op_name_${slot} = internal constant [${Buffer.byteLength(name, "utf8") + 1} x i8] c"${llStrBytes(name)}"`,
+      );
+    });
+    if (libHostOps.length > 0) {
+      out.push(`declare i32 @scr_host_loop_register_op(i32, ptr, ptr)`);
+    }
     out.push(
       ``,
+      ...(emitter.decls.has(`declare i32 @strcmp(ptr, ptr)`)
+        ? []
+        : [`declare i32 @strcmp(ptr, ptr)`]),
       `define i32 @${lib.callbackRegisterSymbol}(ptr %name, ptr %fn, ptr %ctx) ${FN_ATTRS} {`,
       `entry:`,
-      `  call void @scr_library_callback_entry_guard(ptr ${symConst(lib.callbackRegisterSymbol!)})`,
+      `  call void @scr_library_callback_entry_guard(ptr ${symConst(lib.callbackRegisterSymbol)})`,
       `  %isnull = icmp eq ptr %name, null`,
       `  br i1 %isnull, label %miss, label %try0`,
     );
-    lib.callbacks.forEach((cb, i) => {
-      const next = i + 1 < lib.callbacks!.length ? `try${i + 1}` : "miss";
+    const total = libCallbacks.length + libHostOps.length;
+    let arm = 0;
+    for (const cb of libCallbacks) {
+      const next = arm + 1 < total ? `try${arm + 1}` : "miss";
       out.push(
-        `try${i}: ; channel '${llvmCommentText(cb.name)}'`,
-        `  %cmp${i} = call i32 @strcmp(ptr %name, ptr @sc_lib_cb_name_${cb.slot})`,
-        `  %eq${i} = icmp eq i32 %cmp${i}, 0`,
-        `  br i1 %eq${i}, label %set${i}, label %${next}`,
-        `set${i}:`,
+        `try${arm}: ; channel '${llvmCommentText(cb.name)}'`,
+        `  %cmp${arm} = call i32 @strcmp(ptr %name, ptr @sc_lib_cb_name_${cb.slot})`,
+        `  %eq${arm} = icmp eq i32 %cmp${arm}, 0`,
+        `  br i1 %eq${arm}, label %set${arm}, label %${next}`,
+        `set${arm}:`,
         `  call void @scr_library_cb_set(${emitter.sizeType} ${cb.slot}, ptr %fn, ptr %ctx)`,
         `  ret i32 0`,
       );
+      arm++;
+    }
+    libHostOps.forEach((name, slot) => {
+      const next = arm + 1 < total ? `try${arm + 1}` : "miss";
+      out.push(
+        `try${arm}: ; host operation '${name}'`,
+        `  %cmp${arm} = call i32 @strcmp(ptr %name, ptr @sc_lib_op_name_${slot})`,
+        `  %eq${arm} = icmp eq i32 %cmp${arm}, 0`,
+        `  br i1 %eq${arm}, label %set${arm}, label %${next}`,
+        `set${arm}:`,
+        `  %ok${slot} = call i32 @scr_host_loop_register_op(i32 ${slot}, ptr %fn, ptr %ctx)`,
+        `  ret i32 %ok${slot}`,
+      );
+      arm++;
     });
     out.push(`miss:`, `  ret i32 -1`, `}`, ``);
   }

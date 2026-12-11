@@ -215,6 +215,7 @@ const MODULE_FIELDS: Record<StringFields<Omit<IrModule, "functions">>, Role> = {
   "lib.callbackRegisterSymbol": "other",
   "lib.callbacks[].name": "other",
   "lib.callbacks[].unregisteredTrap": "other",
+  "lib.hostOperations[]": "other",
   "lib.hostLoop.initSymbol": "other",
   "lib.hostLoop.stepSymbol": "other",
   "lib.hostLoop.nextDeadlineSymbol": "other",

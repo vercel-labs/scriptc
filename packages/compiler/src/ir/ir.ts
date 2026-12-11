@@ -1756,6 +1756,8 @@ export interface IrLibSection {
   /** The opt-in host-loop pump (profile_format 3). Absent keeps every
    * async_free library's serialized IR and emitted TU identical. */
   hostLoop?: IrLibHostLoop;
+  /** Declared host operations, in profile order (the runtime slot order). */
+  hostOperations?: string[];
   exports: IrLibExport[];
   /** Profile-declared teaching/remediation overlays for the runtime
    * detected-trap code family (SC4013–SC4019, diagnostics registry): both

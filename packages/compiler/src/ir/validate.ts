@@ -415,9 +415,11 @@ export function validateModule(mod: IrModule): IrValidationError[] {
     // compiler bug), slots are the declaration order, and every channel
     // has its matching ffiImport (the lowering recognizes calls by it).
     const cbs = mod.lib.callbacks ?? [];
-    if (cbs.length > 0 !== (mod.lib.callbackRegisterSymbol !== undefined)) {
+    // The registration symbol also carries host-operation dispatch (P3), so
+    // it may be present with no callback channels.
+    if (cbs.length > 0 && mod.lib.callbackRegisterSymbol === undefined) {
       errors.push({
-        message: "library callbacks and callbackRegisterSymbol must be present together",
+        message: "library callbacks require callbackRegisterSymbol",
         loc: entryLoc,
       });
     }
@@ -4382,6 +4384,22 @@ function validateFunction(
     }
     if (e.fn === "worker.new" && !workers)
       errors.push({ message: "Worker construction requires worker execution mode", loc: e.loc });
+    if (e.fn === "hostOperation") {
+      // (name: string literal, payload?: bytes) -> Promise<bytes>. The
+      // library prepare pass checks the declared operation list (SC4027).
+      if (e.args.length !== 1 && e.args.length !== 2)
+        err("hostOperation takes a name and an optional payload", e.loc);
+      if (e.args[0]?.type.kind !== "string") err("hostOperation's name must be a string", e.loc);
+      if (
+        e.args[1] !== undefined &&
+        e.args[1].kind !== "unitLit" &&
+        e.args[1].type.kind !== "bytes"
+      )
+        err("hostOperation's payload must be a Uint8Array", e.loc);
+      if (e.type.kind !== "promise" || e.type.inner.kind !== "bytes")
+        err("hostOperation must be promise<Uint8Array>-typed", e.loc);
+      return;
+    }
     const sig = libFnSignature(e.fn);
     if (sig === undefined) {
       err(`libCall of unknown library function "${e.fn as string}"`, e.loc);

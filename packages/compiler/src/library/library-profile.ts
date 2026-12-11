@@ -469,6 +469,10 @@ export interface LibraryProfile {
   /** The opt-in host-loop pump (profile_format 3): null keeps the
    * async_free artifact of formats 1/2 byte for byte. */
   hostLoop: LibraryHostLoopConfig | null;
+  /** The profile-declared host operations (profile_format 3). Their
+   * declaration order is the runtime slot order; `hostOperation` calls must
+   * name one of these literals. Empty when the profile declares none. */
+  hostOperations: string[];
   exports: LibraryExportEntry[];
   /** The ask-2 contract-sidecar section; null = the profile declares no
    * sidecar and the invocation emits none. */
@@ -632,6 +636,7 @@ export function loadLibraryProfile(
           "npm_static",
           "abi",
           "host_loop",
+          "host_operations",
           "exports",
           "callbacks",
           "sidecar",
@@ -842,11 +847,6 @@ export function loadLibraryProfile(
         "'callbacks' declares channels but 'abi.callback_register_symbol' is missing — the host registers channel implementations through that symbol",
       );
     }
-    if (callbacks.length === 0 && callbackRegisterSymbol !== null) {
-      throw new ProfileError(
-        "'abi.callback_register_symbol' is declared but 'callbacks' declares no channels — remove the symbol or declare the channels it registers",
-      );
-    }
     {
       const seen = new Set<string>();
       for (const cb of callbacks) {
@@ -918,10 +918,73 @@ export function loadLibraryProfile(
           "'host_loop.op_resolve_symbol', 'op_reject_symbol', and 'op_cancel_symbol' are declared together or not at all",
         );
       }
-      if (opSymbols.some((s) => s !== null)) {
+    }
+
+    // Host operations (P3): the settlement symbols are required exactly
+    // when the profile declares operations, and the callback registration
+    // symbol carries their dispatch.
+    const hostOperations: string[] = [];
+    const opsRaw = p["host_operations"];
+    if (opsRaw !== undefined && opsRaw !== null) {
+      if (format < 3)
+        throw new ProfileCodeError("SC4027", "'host_operations' requires profile_format 3");
+      if (!Array.isArray(opsRaw)) throw new ProfileError("'host_operations' must be an array");
+      opsRaw.forEach((entry, i) => {
+        const path = `host_operations[${i}]`;
+        if (entry === null || typeof entry !== "object" || Array.isArray(entry))
+          throw new ProfileError(`'${path}' must be an object`);
+        rejectUnknownKeys(entry, path, ["name"]);
+        const name = req<string>(
+          (entry as Record<string, unknown>)["name"],
+          `${path}.name`,
+          "string",
+        );
+        if (name === "")
+          throw new ProfileError(`'${path}.name' must be a non-empty operation name`);
+        if (name.includes("\u0000"))
+          throw new ProfileError(`'${path}.name' contains a NUL, which an operation name cannot`);
+        if (hostOperations.includes(name))
+          throw new ProfileError(`host operation '${name}' is declared twice`);
+        if (callbacks.some((cb) => cb.name === name)) {
+          throw new ProfileError(
+            `host operation '${name}' is also a callback channel name — registration installs only the callback, so the operation would have no dispatch`,
+          );
+        }
+        hostOperations.push(name);
+      });
+      if (hostOperations.length > 0 && hostLoop === null) {
         throw new ProfileCodeError(
           "SC4027",
-          "host-loop operation settlement symbols require 'host_operations' (P3); this profile declares no host operations",
+          "'host_operations' requires a 'host_loop' pump in the same profile",
+        );
+      }
+    }
+    if (callbacks.length === 0 && hostOperations.length === 0 && callbackRegisterSymbol !== null) {
+      throw new ProfileError(
+        "'abi.callback_register_symbol' is declared but neither 'callbacks' nor 'host_operations' registers anything — remove the symbol or declare what it registers",
+      );
+    }
+    if (hostLoop !== null) {
+      const opSymbols = [
+        hostLoop.opResolveSymbol,
+        hostLoop.opRejectSymbol,
+        hostLoop.opCancelSymbol,
+      ];
+      if (hostOperations.length > 0) {
+        if (opSymbols.some((s) => s === null)) {
+          throw new ProfileError(
+            "'host_operations' requires 'host_loop.op_resolve_symbol', 'op_reject_symbol', and 'op_cancel_symbol'",
+          );
+        }
+        if (callbackRegisterSymbol === null) {
+          throw new ProfileError(
+            "'host_operations' requires 'abi.callback_register_symbol' — the host registers operation dispatch through it",
+          );
+        }
+      } else if (opSymbols.some((s) => s !== null)) {
+        throw new ProfileCodeError(
+          "SC4027",
+          "host-loop operation settlement symbols are declared but 'host_operations' is empty",
         );
       }
     }
@@ -1205,6 +1268,7 @@ export function loadLibraryProfile(
         callbackRegisterSymbol,
         callbacks,
         hostLoop,
+        hostOperations,
         exports: entries,
         sidecar,
         profileBytes: bytes,

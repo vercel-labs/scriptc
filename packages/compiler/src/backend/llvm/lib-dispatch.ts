@@ -1629,6 +1629,29 @@ export function emitLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
     if (typed) return typed;
   }
   if (e.fn === "process.nextTick") return host.emitAsyncContextLibCall(e);
+  if (e.fn === "hostOperation") {
+    // Host operations (P3): the profile's declaration order is the slot
+    // index; the literal name was validated against it in library/prepare.
+    const nameArg = e.args[0];
+    if (nameArg === undefined || nameArg.kind !== "strLit")
+      throw new InternalCompilerError("hostOperation without a literal operation name");
+    const slot = host.mod.lib?.hostOperations?.indexOf(nameArg.value) ?? -1;
+    if (slot < 0)
+      throw new InternalCompilerError(
+        `hostOperation names undeclared operation '${nameArg.value}'`,
+      );
+    const payloadArg = e.args[1];
+    const payload =
+      payloadArg === undefined || payloadArg.kind === "unitLit"
+        ? "null"
+        : host.emitExpr(payloadArg).name;
+    host.declare(`declare ptr @scr_host_operation(i32, ptr, ptr)`);
+    const out = host.B.tmp();
+    host.B.line(
+      `${out} = call ptr @scr_host_operation(i32 ${slot}, ptr @sc_lib_op_name_${slot}, ptr ${payload})`,
+    );
+    return host.own({ name: out, type: e.type });
+  }
   if (
     e.fn === "sp.pipeline" ||
     e.fn.startsWith("sp.pipelineStages") ||

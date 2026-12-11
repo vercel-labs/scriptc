@@ -58,6 +58,7 @@ import {
   type IrType,
 } from "../ir/ir.js";
 import { moduleLibAsyncSurface, moduleLibNondeterministicSurface } from "./ir-policy.js";
+import { everyModuleNode } from "../ir/traverse.js";
 import { validateModule } from "../ir/validate.js";
 import { checkContracts } from "../contracts/check.js";
 
@@ -284,7 +285,7 @@ function resolveLibrarySection(
     exports,
     trapOverlays,
   };
-  if (profile.callbacks.length > 0) {
+  if (profile.callbacks.length > 0 || profile.hostOperations.length > 0) {
     lib.callbackRegisterSymbol = profile.callbackRegisterSymbol!;
     lib.callbacks = profile.callbacks.map((cb, slot) => ({
       name: cb.name,
@@ -294,6 +295,7 @@ function resolveLibrarySection(
       unregisteredTrap: `scriptc: library callback '${cb.name}' invoked before registration\n`,
     }));
   }
+  if (profile.hostOperations.length > 0) lib.hostOperations = [...profile.hostOperations];
   if (profile.hostLoop !== null) {
     lib.hostLoop = {
       initSymbol: profile.hostLoop.initSymbol,
@@ -736,6 +738,43 @@ export function prepareLibrary(
       ]);
     }
   }
+  // Host operations (P3): every hostOperation call names a declared
+  // operation with a string literal, and the call exists only in a
+  // host-loop profile. Validation here keeps the lowering generic and the
+  // diagnostic (SC4027) in the profile/API family.
+  let hostOpFault: ScrDiagnostic | null = null;
+  everyModuleNode(mod, {
+    type: () => true,
+    stmt: () => true,
+    expr: (node) => {
+      if (hostOpFault !== null || node.kind !== "libCall" || node.fn !== "hostOperation")
+        return true;
+      if (profile.hostLoop === null) {
+        hostOpFault = libHostLoopDiag(
+          "hostOperation requires a host-loop library (profile_format 3 with a host_loop)",
+          node.loc,
+        );
+        return false;
+      }
+      const name = node.args[0];
+      if (name === undefined || name.kind !== "strLit") {
+        hostOpFault = libHostLoopDiag(
+          "hostOperation's operation name must be a string literal declared in the profile's host_operations",
+          node.loc,
+        );
+        return false;
+      }
+      if (!profile.hostOperations.includes(name.value)) {
+        hostOpFault = libHostLoopDiag(
+          `hostOperation names '${name.value}', which the profile's host_operations does not declare`,
+          node.loc,
+        );
+        return false;
+      }
+      return true;
+    },
+  });
+  if (hostOpFault !== null) return fail([hostOpFault]);
   const asyncSurface = moduleLibAsyncSurface(mod, { hostLoop: profile.hostLoop !== null });
   if (asyncSurface !== null) {
     return fail([libAsyncSurfaceDiag(asyncSurface.surface, asyncSurface.loc)]);

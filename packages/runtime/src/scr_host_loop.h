@@ -49,4 +49,13 @@ void scr_host_loop_entry_begin(void);
 void scr_host_loop_entry_end(void);
 void scr_host_loop_export_checkpoint(void);
 
+/* Host operations (P3): registration (from the generated callback
+ * register symbol) and the thread-safe settlement entries. */
+int32_t scr_host_loop_register_op(int32_t slot, void (*fn)(void), void *ctx);
+int32_t scr_host_loop_op_resolve(uint64_t handle, const uint8_t *data, size_t len);
+int32_t scr_host_loop_op_reject(uint64_t handle, const uint8_t *message, size_t len);
+int32_t scr_host_loop_op_cancel(uint64_t handle);
+/* Called by the generated hostOperation start; payload is borrowed. */
+struct ScrPromise *scr_host_operation(int32_t slot, const char *name, struct ScrBytes *payload);
+
 #endif /* SCR_HOST_LOOP_H */

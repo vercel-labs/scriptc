@@ -14,22 +14,49 @@ export function isArgumentsRead(id: ts.Identifier): boolean {
   return true;
 }
 
-/** Does this function's own body read `arguments`? Nested plain functions and
- * methods own theirs; arrows inherit the enclosing one. */
+/** Walks the parts of one function's scope that can see that function's
+ * `arguments`: the given roots in order, minus the scope a nested plain
+ * function or method owns. A nested non-arrow function-like keeps only its
+ * computed property name, which is evaluated where the function-like is
+ * created rather than inside it. `read` answers true to end the walk. */
+function walkArgumentsScope(roots: readonly ts.Node[], read: (node: ts.Node) => boolean): void {
+  const pending = [...roots];
+  // Iterative walking, with one explicit stack instead of recursion, preserves
+  // the frontend's nesting fence on deep trees.
+  while (pending.length > 0) {
+    let stopped = false;
+    ts.walkPreorder(pending.shift()!, (node) => {
+      if (read(node)) {
+        stopped = true;
+        return "stop";
+      }
+      if (ts.isTypeNode(node)) return "skip";
+      if (ts.isFunctionLike(node) && !ts.isArrowFunction(node)) {
+        const name = node.name;
+        if (name !== undefined && ts.isComputedPropertyName(name)) pending.push(name);
+        return "skip";
+      }
+      return undefined;
+    });
+    if (stopped) return;
+  }
+}
+
+/** Does this function read its own `arguments`? That includes the parameter
+ * default initializers, which run in the function's scope before its body, and
+ * the computed property names of nested plain functions and methods, which are
+ * evaluated in this function's scope. Nested plain functions and methods own
+ * theirs; arrows inherit the enclosing one. */
 export function bodyReadsArguments(fn: ts.Node): boolean {
   if (fn.body === undefined) return false;
+  const parameters = fn.parameters?.nodes ?? [];
   let found = false;
-  // Iterative walking preserves the frontend's nesting fence on deep trees.
-  ts.walkPreorder(fn.body, (node) => {
-    if (ts.isTypeNode(node)) return "skip";
+  walkArgumentsScope([...parameters, fn.body], (node) => {
     if (ts.isIdentifier(node) && node.text === "arguments" && isArgumentsRead(node)) {
       found = true;
-      return "stop";
+      return true;
     }
-    if (ts.isFunctionLike(node) && !ts.isArrowFunction(node) && node !== fn) {
-      return "skip";
-    }
-    return undefined;
+    return false;
   });
   return found;
 }
@@ -98,11 +125,8 @@ export function argumentsAliasingUnobservable(
   if (fn.body === undefined) return false;
   let elementReads = false;
   let escapes = false;
-  ts.walkPreorder(fn.body, (node) => {
-    if (ts.isTypeNode(node)) return "skip";
-    if (ts.isFunctionLike(node) && !ts.isArrowFunction(node) && node !== fn) return "skip";
-    if (!ts.isIdentifier(node) || node.text !== "arguments" || !isArgumentsRead(node))
-      return undefined;
+  walkArgumentsScope([fn.body], (node) => {
+    if (!ts.isIdentifier(node) || node.text !== "arguments" || !isArgumentsRead(node)) return false;
     const parent = node.parent;
     if (
       ts.isPropertyAccessExpression(parent) &&
@@ -110,10 +134,10 @@ export function argumentsAliasingUnobservable(
       parent.name.text === "length" &&
       !isWritten(parent)
     )
-      return undefined;
+      return false;
     if (ts.isElementAccessExpression(parent) && parent.expression === node && !isWritten(parent)) {
       elementReads = true;
-      return undefined;
+      return false;
     }
     if (isReadOnlyUse?.(node)) {
       // A forwarding use reads every element (apply walks the list), so it
@@ -121,10 +145,10 @@ export function argumentsAliasingUnobservable(
       // still run, because a mapped arguments object would carry a written
       // parameter's new value into the callee and the copy would not.
       elementReads = true;
-      return undefined;
+      return false;
     }
     escapes = true;
-    return "stop";
+    return true;
   });
   if (escapes) return false;
   if (!elementReads) return true;

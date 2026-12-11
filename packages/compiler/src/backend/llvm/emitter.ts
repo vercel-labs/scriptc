@@ -193,6 +193,7 @@ import {
 } from "../ffi-callbacks.js";
 import { computeMayThrow } from "../may-throw.js";
 import { deferClosedInitializers, initializerTrace } from "../lazy-initializers.js";
+import { dropUnusedModuleInitializers } from "../unused-module-inits.js";
 import {
   UNWIND_PERSONALITY,
   UNWIND_RAISE,
@@ -931,12 +932,18 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
   // they make; every pass after this one sees their guards as ordinary
   // statements.
   const rolledNodes = new IrNodeIndex(rolled);
-  const mod = deferClosedInitializers(rolled, rolledNodes, initializerTrace(rolled));
+  // A module whose exports nothing reads and whose top-level code only
+  // computes on its own state costs nothing: its initializer (and with it
+  // its loads, spliced into its callers) is dropped before the initializer
+  // passes see it.
+  const pruned = dropUnusedModuleInitializers(rolled);
+  const prunedNodes = pruned === rolled ? rolledNodes : new IrNodeIndex(pruned, rolledNodes);
+  const mod = deferClosedInitializers(pruned, prunedNodes, initializerTrace(pruned));
   // One index of the module the passes start from. Each pass skips the
   // functions the index records without the node kinds it rewrites, and
   // reads its scans of whole bodies from the index; it walks the functions
   // an earlier pass rewrote, which the index does not record.
-  const nodes = mod === rolled ? rolledNodes : new IrNodeIndex(mod, rolledNodes);
+  const nodes = mod === pruned ? prunedNodes : new IrNodeIndex(mod, prunedNodes);
   rounds.nodes = nodes;
   const passed = versionUnionArmLoops(
     versionParameters(

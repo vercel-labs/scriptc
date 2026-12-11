@@ -14,3 +14,17 @@ const options: Options = {
 };
 
 globSync("*", options);
+
+// The pattern-array arm of that union is lowerable, so a pattern array typed
+// through a declared union is not refused.
+interface UnionOptions {
+  withFileTypes: true;
+  exclude?: ((entry: Dirent) => boolean) | readonly string[];
+}
+
+const unionOptions: UnionOptions = {
+  withFileTypes: true,
+  exclude: ["**/*.md"],
+};
+
+console.log(globSync("**", unionOptions).length);

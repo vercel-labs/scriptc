@@ -41,12 +41,17 @@ function direntArray(lowerer: Lowerer, type: IrType | null | undefined): boolean
   );
 }
 
-/** Whether `type`, or any constituent of a union such as an optional
- * property's `function | undefined`, is callable. */
+/** Whether every arm of `type` other than the nullish ones is callable, so a
+ * value of it is always a function: an optional property's
+ * `function | undefined`, but not `function | string[]`, whose pattern-array
+ * arm compiles and matches Node. */
 function isCallableType(lowerer: Lowerer, type: ts.Type): boolean {
-  return type.isUnionType()
-    ? ts.constituentTypes(type).some((part) => lowerer.checker.getCallSignatures(part).length > 0)
-    : lowerer.checker.getCallSignatures(type).length > 0;
+  const arms = (type.isUnionType() ? ts.constituentTypes(type) : [type]).filter(
+    (part) => (part.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Void)) === 0,
+  );
+  return (
+    arms.length > 0 && arms.every((part) => lowerer.checker.getCallSignatures(part).length > 0)
+  );
 }
 
 /** An exclude function receives Node's Dirent objects when withFileTypes is

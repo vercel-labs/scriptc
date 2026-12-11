@@ -3,6 +3,7 @@
 
 #ifdef SCR_WORKERS
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #ifdef _WIN32
@@ -2506,7 +2507,7 @@ static ScrArr *scr_worker_arguments(ScrStr *filename, ScrDyn *argv) {
     return result;
   }
   if (argv->kind != SCR_DYN_UNDEF && argv->kind != SCR_DYN_ARR) {
-    scr_dyn_arg_type_fail("options.argv", "an instance of Array", argv);
+    scr_dyn_prop_type_fail("options.argv", "an instance of Array", argv);
     return NULL;
   }
   ScrArr *arguments = scr_arr_new(SCR_ELEM_STR, 0);
@@ -2551,13 +2552,43 @@ fail:
   return NULL;
 }
 
+/* One member of the limits object as Node's parseResourceLimits reads it: the
+ * first get answers the typeof question and a numeric answer is read again
+ * for the value, converted as Node's Float64Array assignment converts it
+ * (NaN for a value that is not a number). Answers false with the exception
+ * pending when either get throws or the second answer cannot convert. */
+static bool scr_worker_limit_read(ScrDyn *limits, const char *key, size_t key_len, bool *numeric,
+                                  double *value) {
+  ScrDyn *first = scr_dyn_option_read(limits, key, key_len);
+  if (!first) return false;
+  *numeric = first->kind == SCR_DYN_NUM;
+  scr_dyn_release(first);
+  *value = NAN;
+  if (!*numeric) return true;
+  ScrDyn *second = scr_dyn_option_read(limits, key, key_len);
+  if (!second) return false;
+  bool ok = scr_dyn_number_coerce_js(second, value);
+  scr_dyn_release(second);
+  return ok;
+}
+
 /* The resourceLimits option: the thread's stack size in bytes (0 = the
  * default stack) and, always, the limits the Worker reports back in Node's
  * key order (young, old, codeRange, stack). Node reports -1 for an unset
  * V8 heap limit and 4 for an unset stack, and the option's own value
  * otherwise; a non-positive stack size is the default. A compiled program
  * has one heap for every thread, so the heap limits are answered and not
- * enforced. */
+ * enforced.
+ *
+ * Each member is read as Node reads it: ordinary property gets in Node's own
+ * order (old generation first), so an accessor runs with the limits object as
+ * receiver, an inherited member is found on the prototype chain and a Proxy
+ * answers through its trap. Node's parseResourceLimits reads a member twice,
+ * once for the typeof test and again for the value it uses, so a getter or
+ * trap runs twice and its second answer is the one applied; either get may
+ * throw, leaving its exception pending for the constructor. Limits are read
+ * only from a value typeof reports as an object; any other kind keeps the
+ * defaults. */
 static bool scr_worker_limits(ScrDyn *limits, size_t *stack_size, double out[4]) {
   out[0] = -1;
   out[1] = -1;
@@ -2569,11 +2600,21 @@ static bool scr_worker_limits(ScrDyn *limits, size_t *stack_size, double out[4])
     scr_dyn_release(view);
     return ok;
   }
-  if (limits->kind != SCR_DYN_OBJ) return true;
-  static const char *const heap[] = {"maxYoungGenerationSizeMb", "maxOldGenerationSizeMb", "codeRangeSizeMb"};
+  if (!scr_dyn_is_object(limits)) return true;
+  static const char *const heap[] = {"maxOldGenerationSizeMb", "maxYoungGenerationSizeMb", "codeRangeSizeMb"};
+  /* Every member is read, in order, before a heap limit is refused: a later
+   * member's getter still runs and its exception is the one reported. */
+  const char *refused = NULL;
   for (size_t i = 0; i < sizeof heap / sizeof heap[0]; i++) {
-    const ScrDyn *value = scr_dyn_obj_get(limits, heap[i], strlen(heap[i]));
-    if (!value || value->kind != SCR_DYN_NUM) continue;
+    bool numeric;
+    double applied;
+    if (!scr_worker_limit_read(limits, heap[i], strlen(heap[i]), &numeric, &applied)) return false;
+    if (numeric && !refused) refused = heap[i];
+  }
+  bool stack_numeric;
+  double stack_mb;
+  if (!scr_worker_limit_read(limits, "stackSizeMb", 11, &stack_numeric, &stack_mb)) return false;
+  if (refused) {
     /* A compiled program has one heap for every thread, so a heap limit
      * cannot be enforced. Requesting one is refused rather than accepted
      * and ignored: a caller that asked for a memory bound must not get a
@@ -2583,14 +2624,15 @@ static bool scr_worker_limits(ScrDyn *limits, size_t *stack_size, double out[4])
     char msg[192];
     int len = snprintf(msg, sizeof msg,
                        "worker threads share the process heap, so resourceLimits.%s cannot be enforced",
-                       heap[i]);
+                       refused);
     scr_throw_error_msg_code(SCR_ERR_ERROR, msg, (size_t)len, "ERR_SCRIPTC_WORKER_HEAP_LIMITS");
     return false;
   }
-  const ScrDyn *megabytes = scr_dyn_obj_get(limits, "stackSizeMb", 11);
-  if (megabytes && megabytes->kind == SCR_DYN_NUM && megabytes->v.num > 0) {
-    out[3] = megabytes->v.num;
-    double bytes = megabytes->v.num * 1048576.0;
+  /* Node applies a positive stack size and keeps the default otherwise; a
+   * second answer that is not a number is NaN here, which is not positive. */
+  if (stack_numeric && stack_mb > 0) {
+    out[3] = stack_mb;
+    double bytes = stack_mb * 1048576.0;
     if (bytes < 192.0 * 1024) bytes = 192.0 * 1024;
     *stack_size = bytes >= (double)(SIZE_MAX / 2) ? SIZE_MAX / 2 : (size_t)bytes;
   }
@@ -2652,16 +2694,16 @@ static bool scr_worker_env_entries(ScrContextEnv *environment, ScrDyn *value) {
 /* Node's env option (lib/internal/worker.js): an object's own enumerable
  * entries become the thread's process.env, null and undefined copy the
  * creating thread's environment, SHARE_ENV shares that environment, and
- * every other value is ERR_INVALID_ARG_TYPE. */
+ * every other value is ERR_INVALID_ARG_TYPE. For null and undefined the
+ * environment is left NULL: Node copies the creating thread's environment
+ * only after resourceLimits is parsed, so the constructor takes that copy
+ * there and a limit getter's change to process.env reaches the worker. */
 static bool scr_worker_env_option(ScrDyn *value, ScrContextEnv **environment, bool *share) {
   static const char expected[] =
       "of type object or one of undefined, null, or worker_threads.SHARE_ENV";
   *environment = NULL;
   *share = false;
-  if (value->kind == SCR_DYN_UNDEF || value->kind == SCR_DYN_NULL) {
-    *environment = scr_context_env_capture();
-    return true;
-  }
+  if (value->kind == SCR_DYN_UNDEF || value->kind == SCR_DYN_NULL) return true;
   if (value->kind == SCR_DYN_SYMBOL) {
     ScrSym *shared = scr_worker_share_env();
     bool is_shared = value->v.symbol.value == shared;
@@ -2758,9 +2800,10 @@ static bool scr_worker_options_supported(ScrDyn *options) {
 
 static ScrDyn *scr_worker_new_options(double root, ScrStr *filename, ScrDyn *options) {
   if (!scr_worker_events_install()) return NULL;
-  /* Node's constructor converts options.argv with String() first and reads
-   * the other options from the object afterwards, in the order env, name,
-   * resourceLimits, stdin, stdout, stderr, transferList, workerData. Each
+  /* Node's constructor converts options.argv with String() first and then
+   * reads and handles the other options from the object in the order env,
+   * name, resourceLimits, stdin, stdout, stderr, transferList, workerData,
+   * parsing resourceLimits where it is read. Each
    * entry's toString is user code that can replace, delete or add any
    * property of the same object, so the constructor looks up argv alone,
    * converts it, and only then looks up each other option by name: a
@@ -2779,48 +2822,57 @@ static ScrDyn *scr_worker_new_options(double root, ScrStr *filename, ScrDyn *opt
   arguments = scr_worker_arguments(filename, read.argv);
   if (!arguments) goto done;
   if (!scr_worker_options_supported(options)) goto done;
-  if (!scr_worker_option_read(options, "env", 3, &read.env) ||
-      !scr_worker_option_read(options, "name", 4, &read.name) ||
-      !scr_worker_option_read(options, "resourceLimits", 14, &read.limits) ||
-      !scr_worker_option_read(options, "stdin", 5, &read.option_stdin) ||
+  if (!scr_worker_option_read(options, "env", 3, &read.env)) goto done;
+  ScrContextEnv *environment;
+  bool share_environment;
+  if (!scr_worker_env_option(read.env, &environment, &share_environment)) goto done;
+  /* Node: a truthy name must be a string, trimmed; otherwise WorkerThread */
+  if (!scr_worker_option_read(options, "name", 4, &read.name)) {
+    scr_context_env_release(environment);
+    goto done;
+  }
+  ScrStr *thread_name;
+  if (scr_dyn_truthy(read.name)) {
+    if (read.name->kind != SCR_DYN_STR) {
+      scr_context_env_release(environment);
+      scr_dyn_prop_type_fail("options.name", "of type string", read.name);
+      goto done;
+    }
+    thread_name = scr_str_trim(read.name->v.str);
+  } else {
+    thread_name = scr_str_new("WorkerThread", 12);
+  }
+  /* Node reads resourceLimits and parses it before it reads stdin, stdout,
+   * stderr, transferList and workerData, so a limit getter's exception is the
+   * one the constructor reports when a later option's getter throws too. */
+  size_t stack_size = 0;
+  double limits_out[4];
+  if (!scr_worker_option_read(options, "resourceLimits", 14, &read.limits) ||
+      !scr_worker_limits(read.limits, &stack_size, limits_out)) {
+    scr_str_release(thread_name);
+    scr_context_env_release(environment);
+    goto done;
+  }
+  /* An omitted or null env copies the creating thread's environment now,
+   * after the limit getters ran, as Node copies it. */
+  if (!environment && !share_environment) environment = scr_context_env_capture();
+  if (!scr_worker_option_read(options, "stdin", 5, &read.option_stdin) ||
       !scr_worker_option_read(options, "stdout", 6, &read.option_stdout) ||
       !scr_worker_option_read(options, "stderr", 6, &read.option_stderr) ||
       !scr_worker_option_read(options, "transferList", 12, &read.transfer_list) ||
-      !scr_worker_option_read(options, "workerData", 10, &read.data))
+      !scr_worker_option_read(options, "workerData", 10, &read.data)) {
+    scr_str_release(thread_name);
+    scr_context_env_release(environment);
     goto done;
+  }
   ScrDyn *data = read.data;
   ScrDyn *transfer_list = read.transfer_list;
-  ScrDyn *limits = read.limits;
-  ScrDyn *name = read.name;
-  ScrDyn *env = read.env;
   bool option_stdout = scr_dyn_truthy(read.option_stdout);
   bool option_stderr = scr_dyn_truthy(read.option_stderr);
   unsigned capture = scr_dyn_truthy(read.option_stdin) ? 4 : 0;
   /* Both streams are captured: one the options did not ask for is piped to
    * the process's own output by the dispatcher, as Node pipes it. */
   capture |= 3;
-  ScrContextEnv *environment;
-  bool share_environment;
-  if (!scr_worker_env_option(env, &environment, &share_environment)) goto done;
-  /* Node: a truthy name must be a string, trimmed; otherwise WorkerThread */
-  ScrStr *thread_name;
-  if (scr_dyn_truthy(name)) {
-    if (name->kind != SCR_DYN_STR) {
-      scr_context_env_release(environment);
-      scr_dyn_prop_type_fail("options.name", "of type string", name);
-      goto done;
-    }
-    thread_name = scr_str_trim(name->v.str);
-  } else {
-    thread_name = scr_str_new("WorkerThread", 12);
-  }
-  size_t stack_size = 0;
-  double limits_out[4];
-  if (!scr_worker_limits(limits, &stack_size, limits_out)) {
-    scr_str_release(thread_name);
-    scr_context_env_release(environment);
-    goto done;
-  }
   ScrDyn *transfer = scr_worker_transfer_list_form(transfer_list, SCR_TRANSFER_WORKER);
   if (scr_exc_pending()) {
     scr_str_release(thread_name);

@@ -184,6 +184,7 @@ import {
   findStaticArrayTables,
   type ConstantNumericTable,
 } from "../../ir/constant-tables.js";
+import { findRetargetedElementKeys } from "../../ir/retargeted-arrays.js";
 import {
   allocateFfiCallbackAdapters,
   hasForeignFfiCallback,
@@ -192,6 +193,7 @@ import {
 } from "../ffi-callbacks.js";
 import { computeMayThrow } from "../may-throw.js";
 import { deferClosedInitializers, initializerTrace } from "../lazy-initializers.js";
+import { dropUnusedModuleInitializers } from "../unused-module-inits.js";
 import {
   UNWIND_PERSONALITY,
   UNWIND_RAISE,
@@ -522,6 +524,7 @@ import {
   workerMinFunctions,
 } from "./emit-module.js";
 import { forkedAnalysis } from "./forked-analysis.js";
+import { foldSymbolIdenticalBodyParts } from "./symbol-fold.js";
 import {
   emitLoopCopies,
   emitSpeculativeWrite,
@@ -643,6 +646,10 @@ export interface LlvmTargetOptions {
    * function's text is kept as UTF-8 bytes, off the V8 heap (emit-module.ts).
    * Tests use 0 to exercise the byte path on small modules. */
   offHeapTextChars?: number;
+  /** A `--profile-use` build: the code generation helper runs the LLVM PGO
+   * pipeline and inlines by it, so a closure body otherwise forced inline is
+   * left to the profile's inliner instead. */
+  profileGuided?: boolean;
   /** The host's process primitives, where it can fork (the native
    * compiler's). */
   forkPrimitives?: ForkPrimitives | undefined;
@@ -926,12 +933,18 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
   // they make; every pass after this one sees their guards as ordinary
   // statements.
   const rolledNodes = new IrNodeIndex(rolled);
-  const mod = deferClosedInitializers(rolled, rolledNodes, initializerTrace(rolled));
+  // A module whose exports nothing reads and whose top-level code only
+  // computes on its own state costs nothing: its initializer (and with it
+  // its loads, spliced into its callers) is dropped before the initializer
+  // passes see it.
+  const pruned = dropUnusedModuleInitializers(rolled);
+  const prunedNodes = pruned === rolled ? rolledNodes : new IrNodeIndex(pruned, rolledNodes);
+  const mod = deferClosedInitializers(pruned, prunedNodes, initializerTrace(pruned));
   // One index of the module the passes start from. Each pass skips the
   // functions the index records without the node kinds it rewrites, and
   // reads its scans of whole bodies from the index; it walks the functions
   // an earlier pass rewrote, which the index does not record.
-  const nodes = mod === rolled ? rolledNodes : new IrNodeIndex(mod, rolledNodes);
+  const nodes = mod === pruned ? prunedNodes : new IrNodeIndex(mod, prunedNodes);
   rounds.nodes = nodes;
   const passed = versionUnionArmLoops(
     versionParameters(
@@ -1232,6 +1245,7 @@ const POLL_EVERY_ITERATION = "%worker.poll.every";
 const LIB_CALL_KINDS: readonly IrNodeKind[] = ["libCall"];
 const DYN_CHECK_KINDS: readonly IrNodeKind[] = ["dynCheck"];
 const CLOSURE_KINDS: readonly IrNodeKind[] = ["closure"];
+const VIEW_OF_KINDS: readonly IrNodeKind[] = ["viewOf"];
 
 /** [A-Za-z0-9_] */
 function isIdentifierByte(code: number): boolean {
@@ -2318,6 +2332,11 @@ export class LlEmitter {
   /** IrModule.foreignElementKeys: element keys whose arrays can hold
    * SCR_ARR_FOREIGN elements. */
   readonly foreignElementKeys: ReadonlySet<string>;
+  /** Element keys whose arrays a shared array conversion can retype to a
+   * union's element ops (the module's arrayRetype nodes). An element a
+   * narrow view releases may then be another union arm, so the release goes
+   * through the array's own element ops. */
+  readonly retargetedElementKeys: ReadonlySet<string>;
   /** The program freezes, seals or prevents extensions of untyped values
    * (IrModule.untypedIntegrity): the commits of class views store the
    * view's integrity state in the instance's integrity word. */
@@ -2752,6 +2771,7 @@ export class LlEmitter {
       !dynamicStores.all &&
       dynamicStores.names.size === 0;
     this.foreignElementKeys = new Set(mod.foreignElementKeys ?? []);
+    this.retargetedElementKeys = findRetargetedElementKeys(mod);
     this.int32Abis = this.debug === null ? findInt32Abis(mod, this.int32Slots) : new Map();
     this.immortalGlobals = new Set(mod.contracts?.immortalGlobals ?? []);
     this.programLifetime = new Set(mod.contracts?.programLifetime ?? []);
@@ -2866,14 +2886,22 @@ export class LlEmitter {
       nodes: this.nodeIndex,
     });
     this.mayThrow = mt.fns;
+    const linuxUnwind = options.targetTriple
+      ? /-linux-(?:gnu|musl)/.test(options.targetTriple)
+      : process.platform === "linux";
+    // macOS uses libSystem's forced unwinder without cached unwind plans, so
+    // native unwinding is enabled there only under --exceptions=rare.
+    const darwinRareUnwind =
+      options.rareExceptions === true &&
+      (options.targetTriple
+        ? /-apple-macosx/.test(options.targetTriple)
+        : process.platform === "darwin");
     this.unwindAbi =
       options.unwindAbi === true &&
       !this.wasi &&
       mod.lib === undefined &&
       options.debugSources === undefined &&
-      (options.targetTriple
-        ? /-linux-(?:gnu|musl)/.test(options.targetTriple)
-        : process.platform === "linux")
+      (linuxUnwind || darwinRareUnwind)
         ? unwindAbiFunctions(
             mod,
             this.mayThrow,
@@ -3690,7 +3718,53 @@ export class LlEmitter {
           );
     const all: TextPart[] =
       this.heapCensus === null ? out : [...out, this.heapCensus.definitions().join("\n")];
-    return alignFunctionEntries(all);
+    // Symbol-only fold: generic instances (and their lifted closures) whose
+    // bodies are instruction-identical apart from the symbols they name become
+    // one body. A closure's JavaScript name and toString text are looked up by
+    // its entry address, so entries with different identities must not share
+    // one. Debug builds keep every body: their per-function metadata is not
+    // part of the proof.
+    const closureIdentity = new Map<string, { names: string[]; texts: string[] }>();
+    const identityOf = (entry: string): { names: string[]; texts: string[] } => {
+      const key = `@${entry}`;
+      let found = closureIdentity.get(key);
+      if (found === undefined) {
+        found = { names: [], texts: [] };
+        closureIdentity.set(key, found);
+      }
+      return found;
+    };
+    for (const { entry, name } of this.closureNames()) identityOf(entry).names.push(name);
+    for (const { entry, text } of this.closureSources()) identityOf(entry).texts.push(text);
+    const serializedIdentity = new Map<string, string>();
+    for (const [key, value] of closureIdentity)
+      serializedIdentity.set(key, JSON.stringify([value.names.sort(), value.texts.sort()]));
+    // Symbols whose entry address the program compares are never folded:
+    // the function-view widening adapters (`viewOf` compares a closure's
+    // code against the adapter's body), and the box builders' jsval-entry
+    // and boxed-view tests.
+    const addressObserved = new Set<string>();
+    const viewScan = this.nodeIndex.scan(VIEW_OF_KINDS);
+    for (const fn of this.mod.functions)
+      eachNodeOfKinds(fn, viewScan, (node) => {
+        if (node.kind === "viewOf" && node.adapter !== null)
+          addressObserved.add(`@${this.callTarget(node.adapter)}`);
+        return true;
+      });
+    for (const entry of this.jsEntryClosures()) addressObserved.add(`@${entry.closure}`);
+    for (const view of this.boxedViews()) addressObserved.add(`@${view.closure}`);
+    // Weak-only descriptors name no trace; the weak analysis reads the real
+    // one from scr_weak_traces, so the proof compares it by descriptor.
+    const descriptorTraces = new Map<string, string>();
+    for (const trace of this.weakTraces) descriptorTraces.set(trace.type, trace.trace);
+    const folded = foldSymbolIdenticalBodyParts(
+      all,
+      this.debug !== null,
+      serializedIdentity,
+      addressObserved,
+      descriptorTraces,
+    );
+    return alignFunctionEntries(folded);
   }
 
   /** The entry point and JavaScript name of each named function the
@@ -9397,6 +9471,25 @@ export class LlEmitter {
   mayHoldForeign(elem: IrType): boolean {
     if (this.foreignElementKeys.size === 0) return false;
     return this.foreignElementKeys.has("*") || this.foreignElementKeys.has(typeKey(elem));
+  }
+
+  /** A shared array conversion can retype an array of this element type, so
+   * the slot a narrow view reads may hold another union arm. */
+  retargetedElem(elem: IrType): boolean {
+    return this.retargetedElementKeys.size > 0 && this.retargetedElementKeys.has(typeKey(elem));
+  }
+
+  /** Releases an element that a view read from an array slot. When a shared
+   * conversion can retype the array, the array's own element ops choose the
+   * release: the slot may hold another union arm, which the static element
+   * type would free with the wrong layout. */
+  releaseArrayElem(array: string, slot: string, elem: IrType): void {
+    if (this.retargetedElem(elem)) {
+      this.declare(`declare void @scr_arr_release_element(ptr, ptr)`);
+      this.B.line(`call void @scr_arr_release_element(ptr ${array}, ptr ${slot})`);
+      return;
+    }
+    this.releaseHeap(slot, elem);
   }
 
   /** Lifetime regions in modules with lifetimeRegions (llvm/regions.ts).

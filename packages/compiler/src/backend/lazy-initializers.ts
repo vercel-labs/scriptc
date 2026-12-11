@@ -121,7 +121,7 @@ const CLOSED_STMTS: ReadonlySet<IrStmt["kind"]> = new Set<IrStmt["kind"]>([
  * callee set is the whole hierarchy), and the handle kinds (files, sockets,
  * processes). `libCall` and `intrinsic` are closed by name, `strIntrinsic`
  * by method (below). */
-const CLOSED_EXPRS: ReadonlySet<IrExpr["kind"]> = new Set<IrExpr["kind"]>([
+export const CLOSED_EXPRS: ReadonlySet<IrExpr["kind"]> = new Set<IrExpr["kind"]>([
   "numLit",
   "strLit",
   "boolLit",
@@ -191,7 +191,7 @@ const CLOSED_EXPRS: ReadonlySet<IrExpr["kind"]> = new Set<IrExpr["kind"]>([
  * arguments: no clock, no random numbers, no locale, no environment, no
  * file, no output. `math.random`, the locale-sensitive string forms and
  * everything that touches the process stay out. */
-const CLOSED_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
+export const CLOSED_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   "math.floor",
   "math.abs",
   "math.round",
@@ -252,7 +252,7 @@ const CLOSED_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
 
 /** String methods that read the process's locale or can throw stay out
  * (`normalize`, `repeat`); the rest are functions of their operands. */
-const OPEN_STR_METHODS: ReadonlySet<string> = new Set(["normalize", "repeat"]);
+export const OPEN_STR_METHODS: ReadonlySet<string> = new Set(["normalize", "repeat"]);
 
 /** A deferred group needs this many nodes in its initializers' own
  * statements, or a call or a loop among them. An initializer of a few
@@ -284,7 +284,7 @@ interface InitShape {
  *
  * Null for every other function: the entry's initializer (no guard), one
  * that awaits, a CommonJS module's (its body registers the module). */
-function initializerShape(
+export function initializerShape(
   fn: IrFunction,
   globals: ReadonlyMap<string, IrGlobal>,
 ): InitShape | null {
@@ -349,7 +349,7 @@ function initializerShape(
 }
 
 /** `%init.N();` as a statement, or null. */
-function initCall(stmt: IrStmt): string | null {
+export function initCall(stmt: IrStmt): string | null {
   return stmt.kind === "exprStmt" &&
     stmt.expr.kind === "call" &&
     stmt.expr.callee.startsWith(INIT) &&
@@ -361,7 +361,7 @@ function initCall(stmt: IrStmt): string | null {
 /** Whether every module load of an initializer precedes its own statements:
  * the shape of a module whose imports are all `import` declarations. Its
  * imports then run, in order, before anything of its own does. */
-function loadsFirst(inner: readonly IrStmt[]): boolean {
+export function loadsFirst(inner: readonly IrStmt[]): boolean {
   let own = false;
   for (const stmt of inner) {
     if (initCall(stmt) === null) own = true;

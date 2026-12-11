@@ -10,7 +10,7 @@ import { lowerStaticPrivateRead } from "../private-statics.js";
 import { lowerModuleNamespaceProperty } from "../module-namespace-elements.js";
 import { missingNamespaceMemberValue } from "../missing-namespace-member.js";
 import { widthNarrowHelper } from "../coercions/unions.js";
-import { erasedCastBindingReceiver } from "../dyn-cast-bindings.js";
+import { boxesLive, lenientCastStorageOf } from "../dyn-cast-bindings.js";
 /* Property reads (`a.b`): lowerExprInner's property-access branch, intrinsic and union properties, field reads and targets, and match-group reads. */
 import { jsSpecialGlobalValue } from "../global-values.js";
 import {
@@ -737,15 +737,56 @@ export function lowerPropertyAccessExpr(
     refuseOnOverrideMethodValue(lowerer, expr, expr.expression, expr.name.text);
   }
   // A member read through a binding a cast-erased dynamic value initialized
-  // answers the member the value actually stores: the cast validated
-  // nothing, so the read does not either (dyn-cast-bindings.ts).
-  if (expr.questionDotToken === undefined && erasedCastBindingReceiver(lowerer, expr.expression)) {
-    const recv = lowerer.lowerExpr(expr.expression);
-    if (recv.type.kind === "dyn")
+  // reads the typed record when the fit probe built it, and the dynamic
+  // value's own member otherwise (dyn-cast-bindings.ts).
+  if (expr.questionDotToken === undefined) {
+    const storage = lenientCastStorageOf(lowerer, expr.expression);
+    const target = storage?.record?.type;
+    const field =
+      target?.kind === "record"
+        ? lowerer.shapes.get(target.shapeId)?.fields.find((f) => f.name === expr.name.text)
+        : undefined;
+    if (
+      storage !== null &&
+      storage.record !== null &&
+      storage.fits !== null &&
+      target?.kind === "record" &&
+      field !== undefined
+    ) {
+      const typed: IrExpr = {
+        kind: "recordGet",
+        obj: { kind: "varRef", localId: storage.record.id, type: target, loc },
+        shapeId: target.shapeId,
+        field: expr.name.text,
+        type: field.type,
+        loc,
+      };
+      return {
+        kind: "ternary",
+        cond: { kind: "varRef", localId: storage.fits.id, type: BOOL, loc },
+        then: {
+          kind: "dynFrom",
+          value: typed,
+          ...(boxesLive(field.type) ? { liveRef: true as const } : {}),
+          type: DYN,
+          loc,
+        },
+        else_: {
+          kind: "dynKeyGet",
+          key: { kind: "strLit", value: expr.name.text, type: STRING, loc: locOf(expr.name) },
+          value: { kind: "varRef", localId: storage.source.id, type: DYN, loc },
+          type: DYN,
+          loc,
+        },
+        type: DYN,
+        loc,
+      };
+    }
+    if (storage !== null)
       return {
         kind: "dynKeyGet",
         key: { kind: "strLit", value: expr.name.text, type: STRING, loc: locOf(expr.name) },
-        value: recv,
+        value: { kind: "varRef", localId: storage.source.id, type: DYN, loc },
         type: DYN,
         loc,
       };
@@ -1969,8 +2010,11 @@ export function lowerPropertyAccessExpr(
     return iteratorResultValueRead(lowerer, handled, expr) ?? lowerer.maybeNarrow(handled, expr);
   }
   // `globalThis.crypto` is the WebCrypto object the bare `crypto` answers.
+  // An optional step off the global object (`globalThis?.crypto`) is the
+  // same read: the global object is never nullish, so the chain lowering
+  // admitted the guard (chainBlocked, not the raw token).
   if (
-    !expr.questionDotToken &&
+    !lowerer.chainBlocked(expr) &&
     stdlibGlobalNameOf(lowerer, expr.expression) === "globalThis" &&
     stdlibGlobalNameOf(lowerer, expr) === "crypto"
   ) {
@@ -1986,7 +2030,7 @@ export function lowerPropertyAccessExpr(
   // the global object (one the declarations type and Node 24 lacks, the
   // CommonJS module bindings) is not concerned: its member read answers
   // undefined where its bare name throws.
-  if (!expr.questionDotToken && !isJsSourceFile(ts.getSourceFileOfNode(expr))) {
+  if (!lowerer.chainBlocked(expr) && !isJsSourceFile(ts.getSourceFileOfNode(expr))) {
     const member = globalObjectMemberName(lowerer, expr);
     if (
       member !== null &&
@@ -2009,7 +2053,7 @@ export function lowerPropertyAccessExpr(
   // and one Node 24 does not define reads undefined. TypeScript sources
   // keep the SC2020 member fence below, like the bare form.
   if (
-    !expr.questionDotToken &&
+    !lowerer.chainBlocked(expr) &&
     stdlibGlobalNameOf(lowerer, expr.expression) === "globalThis" &&
     isJsSourceFile(ts.getSourceFileOfNode(expr))
   ) {
@@ -7506,6 +7550,52 @@ export function fieldGetExpr(
           loc,
         };
       }
+    }
+    // Node's [[Get]] starts at the receiver too: an own property the
+    // program defined on the instance (Object.defineProperty and friends)
+    // answers the read before the class's getter, whose result it replaces.
+    if (
+      !target.field.startsWith("#") &&
+      !isJsSourceFile(ts.getSourceFileOfNode(blame)) &&
+      lowerer.instanceDefinesAccessor(target.field) &&
+      lowerer.dynConvertible(target.obj.type) &&
+      lowerer.dynConvertible(getF.sig.ret)
+    ) {
+      const receiver = lowerer.declareHiddenLocal("%instanceReadReceiver", target.obj.type);
+      const receiverRef = (): IrExpr => varRef(receiver.id, receiver.type, loc);
+      const key: IrExpr = { kind: "strLit", value: target.field, type: STRING, loc };
+      const dynReceiver = (): IrExpr => lowerer.coerceToExpected(receiverRef(), DYN);
+      const read: IrExpr = {
+        kind: "ternary",
+        cond: {
+          kind: "libCall",
+          fn: "dyn.hasOwn",
+          args: [dynReceiver(), key],
+          type: BOOL,
+          loc,
+        },
+        then: lowerer.coerceToExpected(
+          { kind: "dynKeyGet", value: dynReceiver(), key, type: DYN, loc },
+          getF.sig.ret,
+        ),
+        else_: lowerer.accessorCall(
+          target.className,
+          `get:${target.field}`,
+          receiverRef(),
+          [],
+          getF.sig.ret,
+          loc,
+        ),
+        type: getF.sig.ret,
+        loc,
+      };
+      return {
+        kind: "seqExpr",
+        stmts: [{ kind: "varDecl", localId: receiver.id, init: target.obj, loc }],
+        result: read,
+        type: read.type,
+        loc,
+      };
     }
     if (
       !target.field.startsWith("#") &&

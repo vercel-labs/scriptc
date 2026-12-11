@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/10027-http-res-captured-promise.ts"
+ ],
+ "diags": []
+}

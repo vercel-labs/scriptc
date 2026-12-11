@@ -14,7 +14,7 @@
  gets a named refusal, never a format from another release's data. */
 #include "scr_intl_icu.h"
 
-#if defined(__APPLE__)
+#if defined(SCR_INTL_ICU_SYSTEM_LIBRARY)
 
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -311,4 +311,4 @@ bool scr_intl_icu_data(const char *path) {
  * Intl instead of reaching for its system icu.dll. */
 typedef int scr_intl_icu_system_unused;
 
-#endif /* __APPLE__ */
+#endif /* SCR_INTL_ICU_SYSTEM_LIBRARY */

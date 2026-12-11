@@ -211,9 +211,12 @@ typedef struct ScrArrClass {
   struct ScrDyn *(*fields)(ScrArr *a);
   /* `new C(length)` (`new C()` without `with_length`): the instance
    * ArraySpeciesCreate makes for map, filter, slice, splice, concat, flat
-   * and flatMap, and Array.of / Array.from called on the class. NULL when
-   * the class's constructor cannot take that argument. */
-  ScrArr *(*species)(double length, bool with_length);
+   * and flatMap, and Array.of / Array.from called on the class. `self` is
+   * the receiver the species is built from (NULL for a class-only
+   * construction), which a function-local class's constructor reads its
+   * class value from. NULL when the class's constructor cannot take that
+   * argument. */
+  ScrArr *(*species)(ScrArr *self, double length, bool with_length);
   /* The names of the methods and accessors the class declares (immortal
    * strings), which `in` answers on an instance as its prototype's. */
   size_t member_count;
@@ -332,6 +335,22 @@ extern uint8_t scr_arr_ops_release_nothing[SCR_ARR_OPS_OVERFLOW + 1];
 /* Assigns the id on a descriptor's first array; out of line, so the id
  * load in scr_arr_ops_id stays the only cost on later arrays. */
 __attribute__((cold, noinline)) uint32_t scr_arr_ops_register(ScrArrOps *ops);
+
+/* Gives an existing array the element ops `ops` (an identity array
+ * conversion, llvm/expr-calls.ts emitArrayRetype): the compiler proved its
+ * elements are one arm of the union `ops` dispatches over, so the array may
+ * later hold another arm through that view. Called only where the element
+ * kind and cycle capability already match, outside any loop that releases
+ * elements; an array's kind still never changes, and its ops change only
+ * here. */
+void scr_arr_retype_ops(ScrArr *a, ScrArrOps *ops);
+
+/* Releases the element in `p` through the array's own element ops. A shared
+ * array conversion (scr_arr_retype_ops) may have replaced the narrow view's
+ * static descriptor with the union's dispatch, and the slot can then hold
+ * another arm; a release with the static type would free it with the wrong
+ * layout. */
+void scr_arr_release_element(ScrArr *a, void *p);
 
 /* The registry id an array of element ops `ops` stores (0 for NULL). */
 static inline uint32_t scr_arr_ops_id(const ScrArrOps *ops) {
@@ -598,6 +617,13 @@ ScrArr *scr_arr_class_construct_adopt(const ScrArrClass *cls, ScrArr *result, do
 /* `value instanceof C` for a dyn value and a class that extends Array: a
  * live view of an instance of C, or a snapshot of one. */
 bool scr_dyn_is_array_class(const struct ScrDyn *d, const ScrArrClass *cls);
+/* Whether a checked-dynamic value is a live instance of C and carries the
+ * class value `class_value` in its `%classEnvironment` field, at
+ * `class_offset` bytes from the instance: the per-evaluation test
+ * `instanceof` runs for a function-local class that extends Array
+ * (scr_array.c). */
+bool scr_dyn_array_is_class_value(const struct ScrDyn *d, const ScrArrClass *cls,
+                                  size_t class_offset, const void *class_value);
 /* The class of an Array subclass instance, or NULL for a plain array. */
 const ScrArrClass *scr_arr_class_of(const ScrArr *a);
 /* Releases the elements of an Array subclass instance and frees its

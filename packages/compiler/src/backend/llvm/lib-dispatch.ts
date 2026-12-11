@@ -1,4 +1,5 @@
-import { arrayClassDescriptor } from "./classes.js";
+import { arrayClassDescriptor, classEnvironmentIndex } from "./classes.js";
+import { mangleClassStruct } from "../mangle.js";
 import { mangleRecordNew } from "../mangle.js";
 import { emitBigIntWrap } from "./bigint-wrap.js";
 import { emitBorrowedInput, emitBorrowedInputs } from "./borrowed-inputs.js";
@@ -636,6 +637,38 @@ export function emitGenericLibCall(host: LlvmEmitterContext, e: LibCallExpr): Ll
     const out = B.tmp();
     B.line(
       `${out} = call zeroext i1 @scr_dyn_is_array_class(ptr ${value.name}, ptr ${arrayClassDescriptor(className)})`,
+    );
+    return { name: out, type: e.type };
+  }
+  if (e.fn === "array.dynIsClassValue") {
+    // `value instanceof C` for a function-local class declared `extends
+    // Array`: the instance carries the class value of its evaluation
+    // (`%classEnvironment`), and the class value of the test's evaluation
+    // is the third argument. The class test comes first, so the field read
+    // only runs on an instance of the class.
+    const className = e.args[1]!.kind === "strLit" ? e.args[1]!.value : null;
+    if (className === null)
+      throw new InternalCompilerError("llvm emitter bug: array.dynIsClassValue needs a class name");
+    const meta = host.classMeta.get(className);
+    if (meta === undefined)
+      throw new InternalCompilerError(
+        `llvm emitter bug: array.dynIsClassValue for an unknown class ${className}`,
+      );
+    const value = emitBorrowedInput(host, e.args[0]!);
+    const classValue = host.emitExpr(e.args[2]!);
+    // The class environment field's byte offset, as the class struct lays
+    // it out (the instance begins with the class struct; the class value is
+    // the field itself, compared by the runtime).
+    const offsetp = B.tmp();
+    B.line(
+      `${offsetp} = getelementptr inbounds %${mangleClassStruct(className)}, ptr null, i64 0, i32 ${classEnvironmentIndex(meta)}`,
+    );
+    const offset = B.tmp();
+    B.line(`${offset} = ptrtoint ptr ${offsetp} to i64`);
+    host.declare(`declare zeroext i1 @scr_dyn_array_is_class_value(ptr, ptr, i64, ptr)`);
+    const out = B.tmp();
+    B.line(
+      `${out} = call zeroext i1 @scr_dyn_array_is_class_value(ptr ${value.name}, ptr ${arrayClassDescriptor(className)}, i64 ${offset}, ptr ${classValue.name})`,
     );
     return { name: out, type: e.type };
   }

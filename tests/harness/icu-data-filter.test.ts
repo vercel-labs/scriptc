@@ -148,7 +148,12 @@ async function pool<T>(tasks: (() => Promise<T>)[], limit: number): Promise<T[]>
   return results;
 }
 
-const skip = process.platform !== "linux" || process.arch !== "x64";
+/** The packs that ship ICU-backed Intl (linux-x64-gnu and both macOS packs)
+ * all build the pinned release and ship this same data file, so the sweep
+ * runs wherever one of them can answer Intl. */
+const skip =
+  !(process.platform === "linux" && process.arch === "x64") &&
+  !(process.platform === "darwin" && (process.arch === "arm64" || process.arch === "x64"));
 
 describe.skipIf(skip)("the runtime pack's filtered ICU data", () => {
   afterAll(() => rmSync(workDir, { recursive: true, force: true }));

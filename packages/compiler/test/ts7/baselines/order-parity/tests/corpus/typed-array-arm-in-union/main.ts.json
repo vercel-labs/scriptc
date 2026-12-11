@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/typed-array-arm-in-union/main.ts"
+ ],
+ "diags": []
+}

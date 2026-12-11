@@ -626,6 +626,7 @@ export function validateModule(mod: IrModule): IrValidationError[] {
   // Hierarchy invariants: bases exist, the graph is acyclic, and every
   // derived class's field list starts with its base's EXACTLY (the prefix
   // layout that makes upcasts pointer reinterprets).
+  let classGraphCyclic = false;
   for (const cls of mod.classes ?? []) {
     if (cls.base === undefined) continue;
     const base = classesByName.get(cls.base);
@@ -651,6 +652,7 @@ export function validateModule(mod: IrModule): IrValidationError[] {
     ) {
       if (seen.has(c.name)) {
         errors.push({ message: `class ${cls.name}: cyclic extends chain`, loc: cls.loc });
+        classGraphCyclic = true;
         break;
       }
       seen.add(c.name);
@@ -667,6 +669,10 @@ export function validateModule(mod: IrModule): IrValidationError[] {
       });
     }
   }
+  // A cyclic base chain has already been diagnosed. Every later walk that
+  // follows bases would loop forever (error.stack's receiver is one), so
+  // stop here: the module is invalid and no further check can be trusted.
+  if (classGraphCyclic) return errors;
   // Family membership is nominal; an instance may have a separately
   // specialized base. The family's inherited prefix must remain valid.
   const physicalRoot = (cls: IrClassDef): IrClassDef | undefined => {
@@ -1456,6 +1462,8 @@ function validateFunction(
         return checkUnionExpr(e);
       case "unionRetype":
         return checkUnionRetype(e);
+      case "arrayRetype":
+        return checkArrayRetype(e);
       case "intrinsic":
         return checkIntrinsicExpr(e);
       case "libCall":
@@ -3849,6 +3857,24 @@ function validateFunction(
     }
   }
 
+  function checkArrayRetype(e: IrExpr & { kind: "arrayRetype" }): void {
+    checkExpr(e.value);
+    const def = unions.get(e.unionId);
+    if (!def) {
+      err(`arrayRetype of undeclared union "${e.unionId}"`, e.loc);
+      return;
+    }
+    if (e.value.type.kind !== "array")
+      err(`arrayRetype operand is ${e.value.type.kind}, not an array`, e.loc);
+    if (e.type.kind !== "array" || !typeEquals(e.type.elem, { kind: "union", unionId: e.unionId }))
+      err(`arrayRetype type is not an array of union ${e.unionId}`, e.loc);
+    const arm = def.arms[e.tag];
+    if (!Number.isInteger(e.tag) || !arm)
+      err(`arrayRetype tag ${e.tag} is not an arm of ${e.unionId}`, e.loc);
+    else if (e.value.type.kind === "array" && !typeEquals(arm, e.value.type.elem))
+      err(`arrayRetype element is not arm ${e.tag} of ${e.unionId}`, e.loc);
+  }
+
   function checkUnionExpr(
     e: IrExpr & { kind: "unionNarrow" | "unionDisc" | "unionKeyGet" | "unionIsTag" },
   ): void {
@@ -4447,7 +4473,13 @@ function validateFunction(
     ) {
       const recv = e.args[0];
       let cls = recv?.type.kind === "object" ? classes.get(recv.type.className) : undefined;
-      while (cls?.base) cls = classes.get(cls.base);
+      // Guard the walk itself: a caller that ignored the cycle diagnostic
+      // must not hang here. A cycle cannot reach %Error, so the check fails.
+      const seen = new Set<string>();
+      while (cls?.base !== undefined && !seen.has(cls.name)) {
+        seen.add(cls.name);
+        cls = classes.get(cls.base);
+      }
       if (cls?.name !== "%Error") err(`libCall ${e.fn} receiver must be an error object`, e.loc);
     }
     if (e.fn === "error.ctor" || e.fn === "error.ctorOptions" || e.fn === "error.toString") {
@@ -4530,6 +4562,19 @@ function validateFunction(
       const cls = e.args[1]?.kind === "strLit" ? classes.get(e.args[1].value) : undefined;
       if (cls?.arrayElem === undefined)
         err("libCall array.dynIsClass must name a class that extends Array", e.loc);
+      return false;
+    }
+    if (e.fn === "array.dynIsClassValue") {
+      const name = e.args[1]?.kind === "strLit" ? e.args[1].value : undefined;
+      const cls = name === undefined ? undefined : classes.get(name);
+      if (cls?.arrayElem === undefined)
+        err("libCall array.dynIsClassValue must name a class that extends Array", e.loc);
+      const classValue = e.args[2];
+      if (
+        classValue?.type.kind !== "classval" ||
+        (name !== undefined && classValue.type.className !== name)
+      )
+        err("libCall array.dynIsClassValue must compare the class's own class value", e.loc);
       return false;
     }
     if (e.fn === "array.speciesCreate") {
@@ -5813,18 +5858,20 @@ function validateFunction(
       e.fn === "process.onBeforeExit" ||
       e.fn === "process.offBeforeExit" ||
       e.fn === "stdin.onData" ||
+      e.fn === "stdin.onDataDyn" ||
       e.fn === "stdin.onError" ||
       e.fn === "stdin.onReadable"
     ) {
       // The listener: a void closure with no params, or exactly the
       // one supported parameter shape per event (code number / data
-      // chunk bytes / error %Error).
+      // chunk bytes or checked-dynamic / error %Error).
       const cbT = e.args[0]?.type;
       let ok = cbT?.kind === "func" && cbT.ret.kind === "void" && cbT.params.length <= 1;
       if (ok && cbT?.kind === "func" && cbT.params.length === 1) {
         const p = cbT.params[0]!;
         if (e.fn === "stdin.onData")
           ok = (p.kind === "bytes" && p.elem === "u8") || p.kind === "string";
+        else if (e.fn === "stdin.onDataDyn") ok = p.kind === "dyn";
         else if (e.fn === "stdin.onError") ok = p.kind === "object" && p.className === "%Error";
         else ok = e.fn !== "stdin.onReadable" && p.kind === "f64";
       }
@@ -6419,7 +6466,7 @@ function validateFunction(
         // (count, s1..sn) → a Duplex (n >= 2), or the lone stream.
         const count = e.args[0];
         const n = count?.kind === "numLit" ? count.value : -1;
-        if (n < 1 || e.args.length !== n + 1) {
+        if (!Number.isSafeInteger(n) || n < 1 || e.args.length !== n + 1) {
           err(`libCall ${e.fn} count/arity mismatch`, e.loc);
           return true;
         }
@@ -6446,6 +6493,25 @@ function validateFunction(
         const [n, k, positions, flags] = e.args
           .slice(0, 4)
           .map((a) => (a?.kind === "numLit" ? a.value : -1));
+        // Every count is producer-controlled. Validate all four before any
+        // loop, shift or exponentiation consumes them: a huge, infinite or
+        // NaN count must fail here, not drive an unbounded stage loop.
+        if (
+          !Number.isSafeInteger(n) ||
+          !Number.isSafeInteger(k) ||
+          !Number.isSafeInteger(positions) ||
+          !Number.isSafeInteger(flags) ||
+          n! < 0 ||
+          k! < 1 ||
+          flags! < 0 ||
+          positions! < 1 ||
+          n! + k! < 2 ||
+          n! + k! > 52 ||
+          positions! >= 2 ** (n! + k!)
+        ) {
+          err(`libCall ${e.fn} count/arity mismatch`, e.loc);
+          return true;
+        }
         const total = n! + k!;
         const destKind = (flags! >> 1) & 3;
         let functions = 0;
@@ -6520,7 +6586,7 @@ function validateFunction(
         // (count, s1..sn, cb) → the destination's type.
         const count = e.args[0];
         const n = count?.kind === "numLit" ? count.value : -1;
-        if (n < 2 || e.args.length !== n + 2) {
+        if (!Number.isSafeInteger(n) || n < 2 || e.args.length !== n + 2) {
           err(`libCall ${e.fn} count/arity mismatch`, e.loc);
           return true;
         }
@@ -6814,7 +6880,7 @@ function validateFunction(
       if (e.fn === "emitter.emitMixed") {
         const count = e.args[2];
         const k = count?.kind === "numLit" ? count.value : -1;
-        if (!Number.isInteger(k) || k < 0 || e.args.length < 3 + k) {
+        if (!Number.isSafeInteger(k) || k < 0 || e.args.length < 3 + k) {
           err("libCall emitter.emitMixed needs a literal argument count", e.loc);
         } else if (e.args.slice(3, 3 + k).some((arg) => arg.type.kind !== "dyn")) {
           err("libCall emitter.emitMixed untyped arguments must be checked-dynamic", e.loc);

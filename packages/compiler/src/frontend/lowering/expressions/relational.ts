@@ -1379,13 +1379,12 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
         loc,
       );
     }
-    // `this instanceof Glob` in a JavaScript constructor function: the
-    // function's prototype against the value's prototype chain.
-    if (
-      constructor?.type.kind === "func" &&
-      isJsSourceFile(ts.getSourceFileOfNode(expr)) &&
-      lowerer.dynConvertible(constructor.type)
-    ) {
+    // `value instanceof F` for a function value (a typed function
+    // declaration or expression included): Node's OrdinaryHasInstance over
+    // the function's CURRENT `prototype` — a writable slot a program may
+    // replace, so the answer comes from the value at run time, never from
+    // the static class graph.
+    if (constructor?.type.kind === "func" && lowerer.dynConvertible(constructor.type)) {
       const value = lowerer.coerceInto(expr.left, lowerer.lowerExpr(expr.left), DYN);
       return {
         kind: "libCall",
@@ -3741,6 +3740,24 @@ export function lowerInExpression(
         continue;
       }
       const shape = arm.kind === "record" ? lowerer.shapes.get(arm.shapeId) : undefined;
+      // A typed array arm (`Uint8Array | undefined`, `Uint8Array |
+      // Float64Array`): a literal member name answers Node's prototype
+      // chain for the arm's kind, exactly the lone-receiver path below.
+      // An element index and a Buffer-only name depend on the value and
+      // keep the fence.
+      if (arm.kind === "bytes") {
+        if (key === "-0" || String(Number(key)) === key) {
+          staticAnswers = false;
+          break;
+        }
+        const has = typedArrayHasMember(key, arm.elem === "u8");
+        if (has === null) {
+          staticAnswers = false;
+          break;
+        }
+        answers.push({ tag, has, arm });
+        continue;
+      }
       if (!shape || shape.tuple) {
         staticAnswers = false;
         break;

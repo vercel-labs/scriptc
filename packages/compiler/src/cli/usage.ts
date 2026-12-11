@@ -294,11 +294,11 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
       {
         term: "--exceptions <common|rare>",
         help: [
-          "Linux: how often the program throws (default: common).",
-          "rare lets recursive functions and functions near a",
-          "throw propagate exceptions by unwinding: their calls",
-          "need no exception check, and a throw that crosses them",
-          "costs a native unwind of several microseconds",
+          "Linux and macOS: how often the program throws (default: common).",
+          "rare lets non-throwing and recursive functions propagate",
+          "exceptions by unwinding: their calls need no exception",
+          "check, and a throw that crosses them costs a native unwind",
+          "of several microseconds. On macOS, common keeps status checks",
         ],
       },
     ],
@@ -884,6 +884,43 @@ export const CLI_COMMANDS: readonly CliCommand[] = [
     ],
     requiredOptions: ["profile"],
     diagnostics: true,
+    effect: "write",
+  },
+  {
+    name: "build-ir",
+    argv: ["build-ir"],
+    usage: [
+      {
+        term: "scriptc build-ir <envelope.json> -o <out> [options]",
+        help: [
+          "build a native binary or object from an",
+          "external IR envelope, validating it first",
+        ],
+      },
+    ],
+    positionals: [
+      {
+        name: "envelope",
+        summary: "the external IR envelope (UTF-8 JSON, or the framed binary form)",
+        required: true,
+        variadic: false,
+      },
+    ],
+    options: [
+      "out",
+      "emit",
+      "optimization",
+      "strip",
+      "static",
+      "windows-subsystem",
+      "target-cpu",
+      "sanitize",
+      "ffi",
+      "keep-llvm",
+    ],
+    toleratedOptions: [],
+    requiredOptions: ["out"],
+    diagnostics: false,
     effect: "write",
   },
   {

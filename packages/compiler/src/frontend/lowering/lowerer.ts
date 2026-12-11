@@ -5203,7 +5203,17 @@ export class Lowerer {
     );
     if (signature === undefined) return null;
     const value = panicSafe(() => this.mapTypeOf(signature.type), null);
-    if (!value || value.kind === "dyn" || value.kind === "void" || isUnitType(value)) return null;
+    // A generator has no union home beside undefined (its own union form is
+    // the iterable union), so an element read that keeps the missing-key arm
+    // stays the checked-dynamic read below instead of arming it here.
+    if (
+      !value ||
+      value.kind === "dyn" ||
+      value.kind === "void" ||
+      value.kind === "generator" ||
+      isUnitType(value)
+    )
+      return null;
     if (value.kind === "union" && this.armTag(value.unionId, UNDEFINED_T) >= 0) return null;
     return value;
   }

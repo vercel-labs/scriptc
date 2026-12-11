@@ -527,6 +527,83 @@ function unionHoldsEveryArm(lowerer: Lowerer, unionId: string, type: IrType): bo
   return arms.length > 0 && arms.every((arm) => lowerer.armTag(unionId, arm) >= 0);
 }
 
+/** The Map slots a JavaScript seed array literal cannot prove, or null.
+ * A pair literal's positions are typed by the checker, and a spread's
+ * entry type is evidence too when it is a two-position tuple. An entry
+ * spread typed as an ordinary array — an untyped callback's `[key, value]`
+ * result, or a checked-dynamic iterable — says nothing about either
+ * position: Node reads whatever index 0 and index 1 hold, so the checker's
+ * inferred Map slot types are a guess taken from the other entries and
+ * validating against them throws on the values the spread really
+ * contributes (`new Map([...dynEntries, ...typedEntries])`). The slots
+ * such a spread leaves open are the checked-dynamic ones. */
+function jsSpreadSeedSlots(
+  lowerer: Lowerer,
+  seed: ts.Expression,
+  mapped: IrType & { kind: "map" },
+): { key: IrType; value: IrType } | null {
+  if (!ts.isArrayLiteralExpression(seed)) return null;
+  // A slot holds what the map's entries store: a position type the slot
+  // (or one of its union arms) already admits needs no widening.
+  const admits = (slot: IrType, position: IrType): boolean =>
+    typeEquals(slot, position) ||
+    (slot.kind === "union" &&
+      (lowerer.unions.get(slot.unionId)?.arms.some((arm) => typeEquals(arm, position)) ?? false));
+  let key = mapped.key;
+  let value = mapped.value;
+  let changed = false;
+  for (const element of seed.elements.nodes) {
+    if (!ts.isSpreadElement(element)) continue;
+    const spread = lowerer.typeOf(element.expression);
+    const entry =
+      lowerer.checker.isArrayType(spread) || lowerer.checker.isTupleType(spread)
+        ? lowerer.checker.getTypeArguments(spread as ts.TypeReference)[0]
+        : undefined;
+    const mappedEntry = entry === undefined ? null : lowerer.mapTypeOf(entry);
+    const arms =
+      mappedEntry?.kind === "union"
+        ? (lowerer.unions.get(mappedEntry.unionId)?.arms ?? [])
+        : mappedEntry === null
+          ? []
+          : [mappedEntry];
+    const positions = arms.map((arm) => {
+      const shape = arm.kind === "record" ? lowerer.shapes.get(arm.shapeId) : undefined;
+      const keyField = shape?.tuple ? shape.fields.find((field) => field.name === "0") : undefined;
+      const valueField = shape?.tuple
+        ? shape.fields.find((field) => field.name === "1")
+        : undefined;
+      return keyField !== undefined && valueField !== undefined
+        ? { key: keyField.type, value: valueField.type }
+        : null;
+    });
+    // An entry this spread yields is an array Node reads by index (an
+    // untyped callback's `[k, v]`, a checked-dynamic iterable): its static
+    // type proves neither slot.
+    if (positions.length === 0 || positions.some((position) => position === null)) {
+      if (key.kind !== "dyn") {
+        key = DYN;
+        changed = true;
+      }
+      if (value.kind !== "dyn") {
+        value = DYN;
+        changed = true;
+      }
+      continue;
+    }
+    for (const position of positions as { key: IrType; value: IrType }[]) {
+      if (key.kind !== "dyn" && !admits(key, position.key)) {
+        key = DYN;
+        changed = true;
+      }
+      if (value.kind !== "dyn" && !admits(value, position.value)) {
+        value = DYN;
+        changed = true;
+      }
+    }
+  }
+  return changed ? { key, value } : null;
+}
+
 function indexSignatureLowers(lowerer: Lowerer, member: ts.IndexSignatureDeclaration): boolean {
   if (!isInstanceIndexSignature(member)) return false;
   const parameter = member.parameters.nodes.length === 1 ? member.parameters.nodes[0] : undefined;
@@ -15807,6 +15884,27 @@ export function lowerNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr {
           expr,
           "a source whose map layouts differ (give the empty `new Map()` its type arguments)",
         );
+      }
+      // A JavaScript seed literal whose spreads the checker cannot type per
+      // entry (see jsSpreadSeedSlots): the inferred Map slots are a guess,
+      // and Node stores every entry's own key and value. Only an
+      // ANNOTATED map keeps its declared layout — explicit type arguments,
+      // a JSDoc collection type, or a contextual map type.
+      if (
+        seedArg &&
+        !entriesLit &&
+        mapped?.kind === "map" &&
+        (expr.typeArguments?.nodes.length ?? 0) === 0 &&
+        isJsSourceFile(ts.getSourceFileOfNode(expr))
+      ) {
+        const contextual = lowerer.checker.getContextualType(expr);
+        const declared =
+          inferred !== null ||
+          (contextual !== undefined && contextualMapLayout(lowerer, contextual) !== null);
+        if (!declared) {
+          const slots = jsSpreadSeedSlots(lowerer, seedArg, mapped);
+          if (slots) mapped = { kind: "map", key: slots.key, value: slots.value };
+        }
       }
       // A JavaScript source that patches Map.prototype makes the
       // constructor's `set` lookup observable, for a pair-literal seed too

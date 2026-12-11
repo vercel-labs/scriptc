@@ -7619,10 +7619,25 @@ export function bindPatternTarget(
         return mapped === null || jsBindingKeepsCheckedObject(lowerer, name, mapped);
       })() ||
         readsHeldEvolvingArray(lowerer, name));
-    let type = dynStays
-      ? DYN
-      : (lowerer.runtimeOptionalBindingType(name, lowerer.irTypeOf(name)) ??
-        lowerer.irTypeOf(name));
+    // A pattern binding the checker types `never` has no value of its own
+    // to represent: `never` is the uninhabited placeholder the checker
+    // leaves where it cannot say what the read holds (a JavaScript pattern
+    // over an untyped source is the common case), and never's f64 spelling
+    // is the cheapest dead slot, not a conversion. The read IS a runtime
+    // value, so bind it at its own type — the declarator's exhaustiveness-
+    // witness rule, one target at a time. Without this, destructuring a
+    // checked-dynamic member lowers every bound name through `js.toF64`
+    // and throws "expected number" for the string the object holds.
+    const neverBinding =
+      lowerer.checker.isNeverType(lowerer.typeOf(name)) &&
+      value.type.kind !== "void" &&
+      !isUnitType(value.type);
+    let type = neverBinding
+      ? value.type
+      : dynStays
+        ? DYN
+        : (lowerer.runtimeOptionalBindingType(name, lowerer.irTypeOf(name)) ??
+          lowerer.irTypeOf(name));
     if (type.kind === "void") lowerer.badType(name, lowerer.typeOf(name));
     // Inside a generic instance the checker types a pattern's names from
     // the DECLARED source type, which still mentions the type parameters,
@@ -9539,6 +9554,25 @@ export function lowerVarDecl(
     if (js) type = js;
   }
   if (!type) lowerer.badType(decl.name, lowerer.typeOf(decl.name));
+  // A JavaScript `const m = new Map(seed)` the lowering built at the
+  // checked-dynamic slots its seed could prove: an entry spread the
+  // checker types as an ordinary array (an untyped `map(function () {
+  // return [k, v]; })` result) makes the inferred Map slot types a guess,
+  // and Node stores every entry's own key and value. The binding takes the
+  // layout its initializer actually has, like a checker-`any` const; an
+  // annotation, JSDoc or explicit type arguments keep their declared
+  // layout (lower-classes widens only the unannotated forms).
+  if (
+    type !== null &&
+    type.kind === "map" &&
+    init.type.kind === "map" &&
+    !typeEquals(type, init.type) &&
+    !isLet &&
+    isJsSourceFile(ts.getSourceFileOfNode(decl)) &&
+    !decl.type &&
+    !hasJsTypeAnnotation(decl)
+  )
+    type = init.type;
   let settledType: IrType = type;
   if (
     !isLet &&

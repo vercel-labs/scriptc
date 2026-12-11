@@ -7181,6 +7181,19 @@ export class LlDyn {
     return r;
   }
 
+  /** One argument of the checked-dynamic function adapter below, as the
+   * dyn value the boxed callee receives. A record or array (or a union
+   * holding one) crosses as a LIVE capsule of the argument, the way
+   * `dynFrom liveRef` boxes it and as every other typed-to-dynamic
+   * crossing in Node does: the callee's write through the untyped
+   * argument reaches the caller's object, and the two are one object to
+   * `===`. A snapshot here would make an array method's callback mutate a
+   * copy of an element (`users.forEach((u) => u.age++)`). Every other
+   * type keeps the to-dyn spelling. */
+  private argumentToDyn(B: BlockBuilder, t: IrType, expr: string): string {
+    return this.liveToDyn(B, t, expr) ?? this.toDynExpr(B, t, expr);
+  }
+
   /** The call thunk for one closure signature: validate each dyn arg
    * into the declared param type, call through the closure, convert the
    * result back to a dyn value (+1). */
@@ -8110,7 +8123,7 @@ export class LlDyn {
       if (!t.argumentsAll) B.line(`${packed} = call ptr @scr_dyn_new_arr()`);
       t.params.forEach((p, i) => {
         if (!t.argumentsAll) {
-          const v = this.toDynExpr(B, p, `%a${i}`);
+          const v = this.argumentToDyn(B, p, `%a${i}`);
           B.line(`call void @scr_dyn_arr_push(ptr ${packed}, ptr ${v})`);
         }
         if (isRefCounted(p)) B.line(`call void ${releaseSym(host, p)}(ptr %a${i})`);
@@ -8130,7 +8143,7 @@ export class LlDyn {
       B.line(`${packed} = call ptr @scr_dyn_new_arr()`);
       const restT = t.params.at(-1)!;
       t.params.slice(0, -1).forEach((p, i) => {
-        const v = this.toDynExpr(B, p, `%a${i}`);
+        const v = this.argumentToDyn(B, p, `%a${i}`);
         B.line(`call void @scr_dyn_arr_push(ptr ${packed}, ptr ${v})`);
         if (isRefCounted(p)) B.line(`call void ${releaseSym(host, p)}(ptr %a${i})`);
       });
@@ -8145,7 +8158,7 @@ export class LlDyn {
       const arr = B.slot();
       B.entryAllocas.push(`${arr} = alloca [${t.params.length} x ptr]`);
       t.params.forEach((p, i) => {
-        const v = this.toDynExpr(B, p, `%a${i}`);
+        const v = this.argumentToDyn(B, p, `%a${i}`);
         argVals.push(v);
         const slotp = B.tmp();
         B.line(

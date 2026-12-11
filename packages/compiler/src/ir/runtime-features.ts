@@ -3069,13 +3069,16 @@ const RUNTIME_FEATURE_RULES = {
     fns: ["wasm.promising", "wasm.suspendingNew", "wasm.notConstructor"],
     libCall: (node) =>
       ((node.fn === "wasm.errorNew" || node.fn === "wasm.is") &&
-        node.args.some(
-          (arg) => arg.kind === "numLit" && (arg.value === 8 || arg.value === 9),
-        )) ||
-      // WebAssembly.promising read as a value (wasm.function's kind 3).
+        node.args.some((arg) => arg.kind === "numLit" && (arg.value === 8 || arg.value === 9))) ||
+      // WebAssembly.promising read as a value (wasm.function's kind 3), and
+      // WebAssembly.Suspending called without new (wasm.withoutNew's kind 5):
+      // both name members the default build does not carry.
       (node.fn === "wasm.function" &&
         node.args[0]?.kind === "numLit" &&
-        node.args[0].value === 3),
+        node.args[0].value === 3) ||
+      (node.fn === "wasm.withoutNew" &&
+        node.args[0]?.kind === "numLit" &&
+        node.args[0].value === 5),
   }),
   /** crypto.subtle importKey/sign/verify/digest and CryptoKey:
    * scr_webcrypto.c. A KeyObject's toCryptoKey on an untyped value

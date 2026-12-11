@@ -475,6 +475,8 @@ _Thread_local uint64_t scr_wasm_stack_limit;
  * Wasm and freed with the fiber. A fiber parked inside an import therefore
  * keeps its trap stack and stack limit while another fiber or the main
  * stack runs Wasm. */
+typedef struct ScrWasmCall ScrWasmCall;
+
 typedef struct ScrWasmFiberState {
   ScrWasmEntry *top;
   bool running; /* translated code (not an import) is on top */
@@ -486,19 +488,32 @@ typedef struct ScrWasmFiberState {
    * promising entry. */
   bool suspendable;
   uint32_t non_wasm_depth;
+  /* The innermost live call on this stack. The chain follows the fiber (a
+   * parked call's frames are on its stack), so two suspended promising calls
+   * keep their own records while the other resumes. */
+  ScrWasmCall *call_top;
 } ScrWasmFiberState;
 
-/* Externref values a Wasm call dropped or an import returned: translated
- * code holds them without a reference, so they stay alive until no Wasm call
- * is live on the thread. The list belongs to the thread rather than to one
- * stack (scr_wasm_enter_ref counts the live calls across every stack): a
- * store on one stack can replace a value whose only other holder is a frame
- * on another stack that parked inside an import, so releasing a stack's
- * entries when that stack's call returns would free a value still in use. */
-static _Thread_local ScrDyn **scr_wasm_kept;
-static _Thread_local size_t scr_wasm_kept_count, scr_wasm_kept_cap;
-/* Live scr_wasm_enter_ref calls on this thread, across every stack. */
-static _Thread_local size_t scr_wasm_live_calls;
+/* One live Wasm call's retained externrefs. Translated code holds references
+ * without a count, so a value an import returned, or a store replaced, stays
+ * retained until the call that can still use it returns. The innermost call
+ * owns the values its imports returned (its frames receive them), and a
+ * store's old value goes to every live call, because a frame on any of them
+ * may hold it, one parked on another stack included. Each call releases its
+ * own set when it returns, so a call stalled inside an import does not keep
+ * the values of every call that finished after it. */
+struct ScrWasmCall {
+  ScrWasmCall *prev; /* the caller's call on this stack */
+  /* Every live call record of the thread, so a store can retain its old value
+   * for the frames of any stack (the caller's fiber and other fibers alike). */
+  ScrWasmCall *thread_prev, *thread_next;
+  ScrDyn **kept;
+  size_t kept_count, kept_cap;
+};
+/* Every live call record on this thread, across fibers and stacks. */
+static _Thread_local ScrWasmCall *scr_wasm_calls;
+/* Returned records are reused, so an export called in a loop allocates none. */
+static _Thread_local ScrWasmCall *scr_wasm_call_spare;
 
 /* Thread-local in every build: each thread runs its own instances, and
  * the fault handler reads them. */
@@ -550,19 +565,34 @@ void scr_wasm_fiber_state_free(void *state) {
   free(state);
 }
 
-static void scr_wasm_keep(ScrDyn *d) {
-  if (scr_wasm_kept_count == scr_wasm_kept_cap) {
-    size_t cap = scr_wasm_kept_cap ? scr_wasm_kept_cap * 2 : 16;
-    ScrDyn **grown = realloc(scr_wasm_kept, cap * sizeof *grown);
+static void scr_wasm_keep_in(ScrWasmCall *call, ScrDyn *d) {
+  if (call->kept_count == call->kept_cap) {
+    size_t cap = call->kept_cap ? call->kept_cap * 2 : 16;
+    ScrDyn **grown = realloc(call->kept, cap * sizeof *grown);
     if (!grown) scr_trap("scriptc: out of memory\n");
-    scr_wasm_kept = grown;
-    scr_wasm_kept_cap = cap;
+    call->kept = grown;
+    call->kept_cap = cap;
   }
-  scr_wasm_kept[scr_wasm_kept_count++] = scr_dyn_retain(d);
+  call->kept[call->kept_count++] = scr_dyn_retain(d);
 }
 
-static void scr_wasm_release_kept(void) {
-  while (scr_wasm_kept_count) scr_dyn_release(scr_wasm_kept[--scr_wasm_kept_count]);
+/* An import's externref result: only the innermost call's frames hold it. */
+static void scr_wasm_keep(ScrDyn *d) {
+  ScrWasmCall *call = scr_wasm_live()->call_top;
+  if (call) scr_wasm_keep_in(call, d);
+  else scr_dyn_retain(d); /* no guest frame: unreachable from import calls */
+}
+
+/* A store's old value: any live call's frames may still hold it, on this
+ * stack or on another fiber's. */
+static void scr_wasm_keep_all(ScrDyn *d) {
+  if (!scr_wasm_calls) return; /* a JavaScript store outside translated code */
+  for (ScrWasmCall *call = scr_wasm_calls; call; call = call->thread_next)
+    scr_wasm_keep_in(call, d);
+}
+
+static void scr_wasm_release_kept(ScrWasmCall *call) {
+  while (call->kept_count) scr_dyn_release(call->kept[--call->kept_count]);
 }
 
 #ifdef SCR_WASM_ASAN
@@ -626,8 +656,22 @@ static __attribute__((noinline)) int scr_wasm_enter_ref(ScrWasmThunk fn, ScrWasm
   scr_wasm_thread_init();
 #endif
   ScrWasmFiberState *state = scr_wasm_live();
+  ScrWasmCall *frame = scr_wasm_call_spare;
+  if (frame != NULL) scr_wasm_call_spare = frame->prev;
+  else {
+    frame = malloc(sizeof *frame);
+    if (!frame) scr_trap("scriptc: out of memory\n");
+    frame->kept = NULL;
+    frame->kept_cap = 0;
+  }
+  frame->prev = state->call_top;
+  frame->kept_count = 0;
+  state->call_top = frame;
+  frame->thread_prev = NULL;
+  frame->thread_next = scr_wasm_calls;
+  if (scr_wasm_calls) scr_wasm_calls->thread_prev = frame;
+  scr_wasm_calls = frame;
   ScrWasmEntry entry;
-  scr_wasm_live_calls++;
   entry.prev = state->top;
   entry.frame = (uintptr_t)__builtin_frame_address(0);
   if (!entry.prev) {
@@ -648,7 +692,6 @@ static __attribute__((noinline)) int scr_wasm_enter_ref(ScrWasmThunk fn, ScrWasm
   }
   state->running = was_running;
   state->top = entry.prev;
-  scr_wasm_live_calls--;
   return code;
 }
 
@@ -662,9 +705,18 @@ static int scr_wasm_enter(ScrWasmThunk fn, void *inst, const uint64_t *args, uin
  * guest could still hold them) are released. The results' externrefs are
  * borrowed from that list until then. */
 static void scr_wasm_leave(void) {
-  /* The last live call on the thread: no translated frame anywhere can
-   * still hold a kept reference. */
-  if (scr_wasm_live_calls == 0 && scr_wasm_kept_count) scr_wasm_release_kept();
+  /* The call that entered has returned: no frame of it can still hold a
+   * reference it kept, and the caller's call (if any) keeps its own copies. */
+  ScrWasmFiberState *state = scr_wasm_live();
+  ScrWasmCall *call = state->call_top;
+  if (call == NULL) return;
+  scr_wasm_release_kept(call);
+  state->call_top = call->prev;
+  if (call->thread_prev) call->thread_prev->thread_next = call->thread_next;
+  else scr_wasm_calls = call->thread_next;
+  if (call->thread_next) call->thread_next->thread_prev = call->thread_prev;
+  call->prev = scr_wasm_call_spare;
+  scr_wasm_call_spare = call;
 }
 
 static void scr_wasm_init_thunk(void *inst, const uint64_t *args, uint64_t *results) {
@@ -1219,7 +1271,7 @@ static void *scr_wasm_ref_retain(char elem, void *v) {
  * before the store), so it stays alive until the outermost call returns. */
 static void scr_wasm_drop_ref(ScrDyn *old) {
   if (!old) return;
-  if (scr_wasm_live_calls > 0) scr_wasm_keep(old);
+  scr_wasm_keep_all(old);
   scr_dyn_release(old);
 }
 
@@ -1706,9 +1758,19 @@ static void scr_wasm_jspi_entry(ScrFiber *self, void *argpack) {
         break;
       }
     }
-    int trap = thunk ? scr_wasm_enter(thunk, host->inst, a, r)
-                     : scr_wasm_enter_ref(NULL, host->desc->func_call_thunks[call->func],
-                                          host->funcrefs[call->func].code, host->inst, a, r);
+    int trap;
+    if (thunk == NULL &&
+        (host->desc->func_call_thunks[call->func] == NULL || host->funcrefs[call->func].code == NULL)) {
+      /* No call path exists for this signature (a v128 signature reaches
+       * here only through a stale wrapper): refuse it instead of calling a
+       * null pointer. */
+      scr_wasm_type_error("type incompatibility when transforming from/to JS");
+      trap = SCR_WASM_TRAP_HOST;
+    } else {
+      trap = thunk ? scr_wasm_enter(thunk, host->inst, a, r)
+                   : scr_wasm_enter_ref(NULL, host->desc->func_call_thunks[call->func],
+                                        host->funcrefs[call->func].code, host->inst, a, r);
+    }
     if (trap) {
       scr_wasm_throw_trap(trap);
     } else if (nr == 0) {
@@ -1738,6 +1800,14 @@ static void scr_wasm_jspi_entry(ScrFiber *self, void *argpack) {
 static ScrDyn *scr_wasm_promising_call(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
   ScrWasmInst *host = scr_box_get_ref(clo->caps[0]);
   uint32_t func = (uint32_t)scr_box_get_f64(clo->caps[1]);
+  /* A v128 signature has no JavaScript representation and no call thunk, so
+   * the export call refuses it; a promised call refuses it the same way,
+   * synchronously, as Node does. */
+  if (strchr(host->desc->func_sigs[func], 'V') != NULL) {
+    scr_wasm_inst_release(host);
+    scr_wasm_type_error("type incompatibility when transforming from/to JS");
+    return NULL;
+  }
   ScrWasmJspiCall *call = calloc(1, sizeof *call);
   if (!call) scr_trap("scriptc: out of memory\n");
   call->host = host;
@@ -1823,37 +1893,44 @@ void scr_wasm_import_call(void *hostp, int32_t index, const uint64_t *args, uint
   }
 #ifdef SCR_WASM_JSPI
   bool suspending = host->func_suspending != NULL && host->func_suspending[index];
-  /* A suspending import needs a stack that WebAssembly.promising made
-   * suspendable, with no JavaScript frame between it and that entry. */
-  if (ok && suspending && !state->suspendable) {
-    scr_wasm_throw_kind(SCR_WASM_SUSPEND_ERROR, "trying to suspend without WebAssembly.promising");
-    ok = false;
-  } else if (ok && suspending && state->non_wasm_depth > 0) {
-    scr_wasm_throw_kind(SCR_WASM_SUSPEND_ERROR, "trying to suspend JS frames");
-    ok = false;
-  }
+  /* The JavaScript frames between this import and the promising entry, not
+   * counting the call below: an import reached from inside another import's
+   * callback, a suspending one included, cannot suspend past it. */
+  uint32_t depth = state->non_wasm_depth;
 #endif
   state->running = false;
   ScrDyn *res = NULL;
   if (ok) {
 #ifdef SCR_WASM_JSPI
-    /* A plain import's call is a JavaScript frame the guest cannot suspend
-     * past; a suspending import's answer is awaited instead. */
-    if (!suspending) state->non_wasm_depth++;
+    /* Every import's callback is a JavaScript frame (a suspending import's
+     * may re-enter Wasm), and the callback runs before the stack is checked:
+     * an exception it throws wins over the SuspendError a suspension would
+     * raise, as in Node. */
+    state->non_wasm_depth++;
 #endif
     scr_dyn_this_push_dyn(scr_dyn_undefined());
     res = scr_dyn_call(host->funcs[index], argv, np, "WebAssembly import");
     scr_dyn_this_pop();
 #ifdef SCR_WASM_JSPI
-    if (!suspending) {
-      state->non_wasm_depth--;
-    } else if (res != NULL) {
-      /* The suspending import's promise: parks the fiber until it settles,
-       * or takes the one microtask turn a plain value's await takes. A
-       * rejection is left pending for the trap below to carry out. */
-      ScrDyn *fulfilled = scr_await_dyn_value(res);
-      scr_dyn_release(res);
-      res = fulfilled;
+    state->non_wasm_depth--;
+    if (res != NULL && suspending) {
+      if (!state->suspendable) {
+        scr_wasm_throw_kind(SCR_WASM_SUSPEND_ERROR,
+                            "trying to suspend without WebAssembly.promising");
+        scr_dyn_release(res);
+        res = NULL;
+      } else if (depth > 0) {
+        scr_wasm_throw_kind(SCR_WASM_SUSPEND_ERROR, "trying to suspend JS frames");
+        scr_dyn_release(res);
+        res = NULL;
+      } else {
+        /* The suspending import's promise: parks the fiber until it settles,
+         * or takes the one microtask turn a plain value's await takes. A
+         * rejection is left pending for the trap below to carry out. */
+        ScrDyn *fulfilled = scr_await_dyn_value(res);
+        scr_dyn_release(res);
+        res = fulfilled;
+      }
     }
 #endif
   }
@@ -2783,6 +2860,12 @@ ScrDyn *scr_wasm_construct_without_new(double kind, ScrDyn *arg0, ScrDyn *arg1) 
                                       "Suspending"
 #endif
   };
+  if ((int)kind < 0 || (size_t)(int)kind >= sizeof names / sizeof names[0]) {
+    /* Unreachable once the lowering selects the build that names every kind
+     * it can emit; refuse rather than read past the table. */
+    scr_wasm_type_error("WebAssembly function must be invoked with 'new'");
+    return NULL;
+  }
   const char *name = names[(int)kind];
   char msg[160];
   snprintf(msg, sizeof msg, "WebAssembly.%s(): WebAssembly.%s must be invoked with 'new'", name, name);

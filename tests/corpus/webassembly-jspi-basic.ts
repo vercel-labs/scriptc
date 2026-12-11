@@ -96,6 +96,93 @@ console.log(
   (run as unknown) === (again as unknown),
 );
 
+// A suspending import's callback runs before the stack checks: an exception
+// it throws wins over the SuspendError a suspension would raise, both outside
+// promising and across a JavaScript frame.
+{
+  const seen: string[] = [];
+  const thrown = new WebAssembly.Suspending((): number => {
+    seen.push("fetch");
+    throw new RangeError("boom");
+  });
+  const direct = new WebAssembly.Instance(new WebAssembly.Module(moduleBytes), {
+    js: { fetch: thrown, plain: (v: number): number => v, value: () => 1, reject: () => 1 },
+  } as unknown as WebAssembly.Imports);
+  try {
+    (direct.exports.run as WasmCall)(1);
+  } catch (e) {
+    const error = e as Error;
+    console.log(
+      "throw direct:",
+      error.name,
+      error.message,
+      seen.join(","),
+      e instanceof WebAssembly.SuspendError,
+    );
+  }
+}
+{
+  const seen: string[] = [];
+  const thrown = new WebAssembly.Suspending((): number => {
+    seen.push("fetch");
+    throw new RangeError("boom2");
+  });
+  let nested!: WebAssembly.Instance;
+  nested = new WebAssembly.Instance(new WebAssembly.Module(moduleBytes), {
+    js: {
+      fetch: thrown,
+      plain: (v: number): number => {
+        seen.push("plain");
+        return (nested.exports.inner as WasmCall)(v);
+      },
+      value: () => 1,
+      reject: () => 1,
+    },
+  } as unknown as WebAssembly.Imports);
+  const via = WebAssembly.promising(nested.exports.viaJs as WasmCall) as (
+    value: number,
+  ) => Promise<number>;
+  try {
+    await via(1);
+  } catch (e) {
+    const error = e as Error;
+    console.log(
+      "throw frames:",
+      error.name,
+      error.message,
+      seen.join(","),
+      e instanceof WebAssembly.SuspendError,
+    );
+  }
+}
+
+// A suspending callback that synchronously re-enters Wasm cannot suspend
+// through its own JavaScript frame: the re-entered import throws
+// SuspendError for JS frames, and that is what the outer call reports.
+{
+  const seen: string[] = [];
+  let self!: WebAssembly.Instance;
+  const reenter = new WebAssembly.Suspending((v: number): Promise<number> => {
+    seen.push(`fetch ${v}`);
+    if (v === 5) return Promise.resolve(50);
+    const inner = (self.exports.run as WasmCall)(5);
+    seen.push(`reentered ${inner}`);
+    return Promise.resolve(inner);
+  });
+  self = new WebAssembly.Instance(new WebAssembly.Module(moduleBytes), {
+    js: { fetch: reenter, plain: (v: number): number => v, value: () => 1, reject: () => 1 },
+  } as unknown as WebAssembly.Imports);
+  const runSelf = WebAssembly.promising(self.exports.run as WasmCall) as (
+    value: number,
+  ) => Promise<number>;
+  try {
+    console.log("reenter", await runSelf(1));
+  } catch (e) {
+    const error = e as Error;
+    console.log("reenter:", error.name, error.message, seen.join(","));
+  }
+}
+
 // The constructors' class strings and argument errors.
 const suspending = new WebAssembly.Suspending(() => 1);
 console.log(String(suspending), suspending instanceof WebAssembly.Suspending);

@@ -161,18 +161,11 @@ typedef struct ScrMap {
    * or the entries. Deletions leave their bits; compaction recomputes it. */
   uint64_t filter;
   /* Direct index for number keys (SCR_MAP_KEY_F64 only). While ndense is
-   * nonzero every live key is an integer in [base, base + ndense) and
-   * dense[k - base] holds its entry index + 1 (0 = absent); the map then
-   * keeps no bucket table. A 16-byte header precedes the table: the int64
-   * base ends it, in the eight bytes just before the first slot, so a window
-   * of keys that slides upward rebases in place (scr_map_rebase_dense)
-   * instead of falling back to hashing, and generated code's i64 load of it
-   * stays 8-byte aligned. The header's first word is the rebase budget:
-   * mutations since the table was last built, which a rebase must have paid
-   * for (scr_map.c, direct-indexed number keys). A key outside that shape
-   * moves the map to hashing; whenever the bucket table would grow, compact
-   * integer keys move it back. Iteration order is always the entries
-   * array's. */
+   * nonzero every live key is an integer in [0, ndense) and dense[k] holds
+   * its entry index + 1 (0 = absent); the map then keeps no bucket table.
+   * A key outside that shape moves the map to hashing; whenever the bucket
+   * table would grow, compact integer keys move it back. Iteration order is
+   * always the entries array's. */
   uint32_t *dense;
   uint32_t ndense;
   uint32_t ecap; /* entries capacity */
@@ -210,8 +203,7 @@ static inline uint64_t scr_map_entry_val(const ScrMap *m, const ScrMapEntry *e) 
  * inline retain/release test the traced byte as %ScrMapRc field 3, as
  * scr_map_retain and scr_map_release do. The inline number-key lookup
  * (sc_map_entry_f64) reads entries, dense and ndense as %ScrMapIx fields
- * 8, 11 and 12, the int64 base immediately before dense's slots, and
- * entries as %ScrMapNumEntry { key, val }; its hashed
+ * 8, 11 and 12, and entries as %ScrMapNumEntry { key, val }; its hashed
  * probe (sc_map_entry_f64_hashed) also reads the entry count, the bucket
  * count, the i64 filter and the buckets as fields 5, 7, 10 and 9, and the
  * inline iteration steps read the entry count and test each entry: its

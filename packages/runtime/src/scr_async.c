@@ -506,7 +506,10 @@ static void scr_promise_gcfree(void *o) {
 #ifdef SCR_RC_AUDIT
 /* Runtime-test hook: make the next promise allocation take the OOM trap,
  * so tests can check that callers' locks are not held across the sink. */
-static _Atomic int scr_test_promise_alloc_fail = 0;
+/* Per-thread: a test that arms the hook wants the next allocation on ITS
+ * thread to trap. A process-wide flag would let a concurrent instance
+ * consume it and trap before that instance armed its own recovery frame. */
+static SCR_TL _Atomic int scr_test_promise_alloc_fail = 0;
 void scr_test_fail_next_promise_alloc(void) {
   atomic_store_explicit(&scr_test_promise_alloc_fail, 1, memory_order_release);
 }

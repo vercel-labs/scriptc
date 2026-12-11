@@ -292,6 +292,37 @@ describe("host operations thread-instance isolation (P3 security)", () => {
     expect(run.stdout).toBe("lockfree:1\n");
   });
 
+  test("the allocation-failure hook is per-thread", async () => {
+    const dir = join(fixtureRoot, "host-loop-ops-threaded");
+    const outDir = mkdtempSync(join(tmpdir(), "scriptc-hlo-hook-"));
+    const profile = JSON.parse(readFileSync(join(dir, "profile.json"), "utf8")) as {
+      entry: string;
+    };
+    profile.entry = join(dir, profile.entry);
+    const profilePath = join(outDir, "profile.json");
+    writeFileSync(profilePath, JSON.stringify(profile, null, 2));
+    const result = await compileLibrary({ profilePath, outDir, sanitize: true });
+    if (!result.ok) {
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const bin = join(outDir, "probe-hook-thread");
+    execFileSync("clang", [
+      "-std=c11",
+      "-fsanitize=address",
+      "-g",
+      "-pthread",
+      join(dir, "probe-hook-thread.c"),
+      result.archivePath,
+      "-lm",
+      "-o",
+      bin,
+    ]);
+    const run = spawnSync(bin, [], { encoding: "utf8", timeout: 60_000 });
+    expect(run.stderr).toBe("");
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe("hook:1\n");
+  });
+
   test("the completion wake is drained so a poll host blocks again", async () => {
     const dir = join(fixtureRoot, "host-loop-ops");
     const outDir = mkdtempSync(join(tmpdir(), "scriptc-hlo-wake-"));

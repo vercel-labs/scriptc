@@ -215,3 +215,37 @@ console.log(a.rec instanceof a.Rec, (a.rec as any) instanceof a.Rec);
   // checked-dynamic instance test that calls it.
   expect(seen.hasInstanceCalls).toBeGreaterThan(0);
 });
+
+test("a plain array typed as the subclass answers Array for its constructor", async () => {
+  const module = await lower(`
+function make() {
+  class Rec extends Array<number> {
+    tag = "r";
+  }
+  const parsed = JSON.parse("[1,2,3]") as Rec;
+  const real = new Rec();
+  return { parsed, real };
+}
+const a = make();
+console.log(a.parsed.constructor === a.real.constructor);
+`);
+  const text = JSON.stringify(module.functions);
+  // The subclass layout read is guarded by the runtime class test, and a
+  // plain array answers the global Array constructor.
+  expect(text).toContain("dyn.arrayConstructor");
+  expect(text).toContain('"kind":"ternary"');
+});
+
+test("a module-level class test evaluates the right operand", async () => {
+  const module = await lower(`
+class Mod extends Array<number> {}
+function pick() {
+  return Mod;
+}
+const plain: number[] = [];
+console.log(plain instanceof pick());
+`);
+  // The class value lowers into a local ahead of the test, so its side
+  // effects happen for a module-level class too.
+  expect(JSON.stringify(module.functions)).toContain('"localId":"%instanceofClass');
+});

@@ -572,65 +572,85 @@ export function lowerArrayClassInstanceOf(
   // built. The instance carries the class value of the evaluation that made
   // it (`%classEnvironment`), which is what Node's `instanceof` compares
   // against the class value in scope.
-  const classValue = local ? classValueOperandForTest(lowerer, info, className, expr.right) : null;
+  // Node evaluates the right operand before the test, so the class value
+  // is evaluated for a module-level class too: its side effects and
+  // exceptions happen even when the class test alone decides.
+  const classValue = classValueOperandForTest(lowerer, info, className, expr.right);
   if (value.type.kind === "array") {
     const held = lowerer.declareHiddenLocal("%instanceofValue", value.type);
     const ref = (): IrExpr => ({ kind: "varRef", localId: held.id, type: value.type, loc });
     const stmts: IrStmt[] = [{ kind: "varDecl", localId: held.id, init: value, loc }];
     const descriptorTest: IrExpr = { kind: "instanceOf", value: ref(), className, type: BOOL, loc };
-    if (classValue === null)
-      return { kind: "seqExpr", stmts, result: descriptorTest, type: BOOL, loc };
-    // Node evaluates the right operand before the test, so its side effects
-    // and exceptions happen even when the instance's class already answers
-    // false.
     const evaluation = lowerer.declareHiddenLocal("%instanceofClass", classValue.type);
     stmts.push({ kind: "varDecl", localId: evaluation.id, init: classValue, loc });
     return {
       kind: "seqExpr",
       stmts,
-      result: {
-        kind: "logical",
-        op: "&&",
-        left: descriptorTest,
-        right: sameEvaluationInstance(
-          ref(),
-          className,
-          { kind: "varRef", localId: evaluation.id, type: classValue.type, loc },
-          loc,
-        ),
-        type: BOOL,
-        loc,
-      },
+      result: local
+        ? {
+            kind: "logical",
+            op: "&&",
+            left: descriptorTest,
+            right: sameEvaluationInstance(
+              ref(),
+              className,
+              { kind: "varRef", localId: evaluation.id, type: classValue.type, loc },
+              loc,
+            ),
+            type: BOOL,
+            loc,
+          }
+        : descriptorTest,
       type: BOOL,
       loc,
     };
   }
   if (value.type.kind === "union")
-    return arrayClassUnionInstanceOf(lowerer, value, className, loc, classValue);
-  if (value.type.kind === "dyn")
-    return classValue === null
-      ? {
-          kind: "libCall",
-          fn: "array.dynIsClass",
-          args: [value, { kind: "strLit", value: className, type: STRING, loc }],
-          type: BOOL,
-          loc,
-        }
-      : {
-          kind: "libCall",
-          fn: "array.dynIsClassValue",
-          args: [value, { kind: "strLit", value: className, type: STRING, loc }, classValue],
-          type: BOOL,
-          loc,
-        };
-  if (value.type.kind === "object" && value.type.className === className)
+    return arrayClassUnionInstanceOf(lowerer, value, className, loc, classValue, local);
+  if (value.type.kind === "dyn") {
+    const held = lowerer.declareHiddenLocal("%instanceofValue", value.type);
+    const ref = (): IrExpr => ({ kind: "varRef", localId: held.id, type: value.type, loc });
+    const stmts: IrStmt[] = [{ kind: "varDecl", localId: held.id, init: value, loc }];
+    const evaluation = lowerer.declareHiddenLocal("%instanceofClass", classValue.type);
+    stmts.push({ kind: "varDecl", localId: evaluation.id, init: classValue, loc });
     return {
       kind: "seqExpr",
-      stmts: [{ kind: "exprStmt", expr: value, loc }],
+      stmts,
+      result: local
+        ? {
+            kind: "libCall",
+            fn: "array.dynIsClassValue",
+            args: [
+              ref(),
+              { kind: "strLit", value: className, type: STRING, loc },
+              { kind: "varRef", localId: evaluation.id, type: classValue.type, loc },
+            ],
+            type: BOOL,
+            loc,
+          }
+        : {
+            kind: "libCall",
+            fn: "array.dynIsClass",
+            args: [ref(), { kind: "strLit", value: className, type: STRING, loc }],
+            type: BOOL,
+            loc,
+          },
+      type: BOOL,
+      loc,
+    };
+  }
+  if (value.type.kind === "object" && value.type.className === className) {
+    return {
+      kind: "seqExpr",
+      stmts: [
+        { kind: "exprStmt", expr: value, loc },
+        { kind: "exprStmt", expr: classValue, loc },
+      ],
       result: { kind: "boolLit", value: true, type: BOOL, loc },
       type: BOOL,
       loc,
     };
+  }
   return null;
 }
 
@@ -785,7 +805,8 @@ function arrayClassUnionInstanceOf(
   value: IrExpr,
   className: string,
   loc: SrcLoc,
-  classValue: IrExpr | null,
+  classValue: IrExpr,
+  local: boolean,
 ): IrExpr | null {
   if (value.type.kind !== "union") return null;
   const unionId = value.type.unionId;
@@ -797,7 +818,7 @@ function arrayClassUnionInstanceOf(
     helper = keyedHelperName(lowerer, "%instanceof.arrayClass", key);
     lowerer.valueHelpers.set(key, helper);
     const param: IrExpr = { kind: "varRef", localId: "value.0", type: value.type, loc };
-    const evaluation = classValue
+    const evaluation = local
       ? { kind: "varRef" as const, localId: "class.0", type: classValue.type, loc }
       : null;
     const body: IrStmt[] = [];
@@ -856,26 +877,18 @@ function arrayClassUnionInstanceOf(
       name: helper,
       params: [
         { localId: "value.0", name: "value", type: value.type },
-        ...(classValue ? [{ localId: "class.0", name: "class", type: classValue.type }] : []),
+        { localId: "class.0", name: "class", type: classValue.type },
       ],
       returnType: BOOL,
       locals: [
         { id: "value.0", name: "value", type: value.type, mutable: false },
-        ...(classValue
-          ? [{ id: "class.0", name: "class", type: classValue.type, mutable: false }]
-          : []),
+        { id: "class.0", name: "class", type: classValue.type, mutable: false },
       ],
       body,
       loc,
     });
   }
-  return {
-    kind: "call",
-    callee: helper,
-    args: classValue ? [value, classValue] : [value],
-    type: BOOL,
-    loc,
-  };
+  return { kind: "call", callee: helper, args: [value, classValue], type: BOOL, loc };
 }
 
 /** The class declared `extends Array` that a value of `type` is an instance
@@ -943,49 +956,80 @@ export function lowerArrayClassConstructorNameRead(
   const info = arrayClassOfType(lowerer, receiverType);
   if (info !== null && info.localClass === undefined) return null;
   const decl = receiverType.getSymbol()?.valueDeclaration;
-  const className =
+  const mangled =
+    info !== null
+      ? info.def.name
+      : decl !== undefined && ts.isClassLikeDeclaration(decl)
+        ? uncollectedLocalArraySubclass(lowerer, decl)
+        : null;
+  if (mangled === null) return null;
+  const display =
     info !== null
       ? (info.def.jsName ?? info.def.name)
-      : decl !== undefined && ts.isClassLikeDeclaration(decl) && declaredInsideFunction(decl)
+      : decl !== undefined && ts.isClassLikeDeclaration(decl)
         ? (decl.name?.text ?? "")
-        : null;
-  if (className === null) return null;
+        : mangled;
+  const value = lowerer.lowerExpr(constructorRead.expression);
+  const held = lowerer.declareHiddenLocal("%constructorReceiver", value.type);
+  const ref: IrExpr = { kind: "varRef", localId: held.id, type: value.type, loc };
   return {
     kind: "seqExpr",
-    stmts: [{ kind: "exprStmt", expr: lowerer.lowerExpr(constructorRead.expression), loc }],
-    result: { kind: "strLit", value: className, type: STRING, loc },
+    stmts: [{ kind: "varDecl", localId: held.id, init: value, loc }],
+    result: {
+      kind: "ternary",
+      // A plain array statically typed as the class answers `Array`.
+      cond: { kind: "instanceOf", value: ref, className: mangled, type: BOOL, loc },
+      then: { kind: "strLit", value: display, type: STRING, loc },
+      else_: { kind: "strLit", value: "Array", type: STRING, loc },
+      type: STRING,
+      loc,
+    },
     type: STRING,
     loc,
   };
 }
 
 /** The class value a function-local class's instance carries, read from its
- * `%classEnvironment` field. */
+ * `%classEnvironment` field. The field is part of the subclass layout, so a
+ * plain array statically typed as the class (a checked conversion from
+ * untyped data checks only the element type) must not reach it: the runtime
+ * class test guards the read, and a plain array answers Node's Array
+ * constructor. */
 function arrayClassEnvironmentValue(
   lowerer: Lowerer,
   value: IrExpr,
   className: string,
   loc: SrcLoc,
 ): IrExpr {
-  const type: IrType = { kind: "classval", className };
   const held = lowerer.declareHiddenLocal("%constructorReceiver", value.type);
+  const ref: IrExpr = { kind: "varRef", localId: held.id, type: value.type, loc };
   return {
     kind: "seqExpr",
     stmts: [{ kind: "varDecl", localId: held.id, init: value, loc }],
     result: {
-      kind: "fieldGet",
-      obj: {
-        kind: "downcast",
-        value: { kind: "varRef", localId: held.id, type: value.type, loc },
-        type: { kind: "object", className },
-        loc,
-      },
-      className,
-      field: `%classEnvironment:${className}`,
-      type,
+      kind: "ternary",
+      cond: { kind: "instanceOf", value: ref, className, type: BOOL, loc },
+      then: lowerer.coerceToExpected(
+        {
+          kind: "fieldGet",
+          obj: {
+            kind: "downcast",
+            value: ref,
+            type: { kind: "object", className },
+            loc,
+          },
+          className,
+          field: `%classEnvironment:${className}`,
+          type: { kind: "classval", className },
+          loc,
+        },
+        DYN,
+      ),
+      else_: { kind: "libCall", fn: "dyn.arrayConstructor", args: [], type: DYN, loc },
+      type: DYN,
       loc,
     },
-    type,
+    type: DYN,
     loc,
   };
 }

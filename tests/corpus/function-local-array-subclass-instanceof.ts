@@ -99,3 +99,30 @@ console.log("hook-union", h.isFirst(h.reject));
 // `x.constructor` of an instance a factory returned.
 console.log("constructor", a.rec.constructor.name, a.rec.constructor === a.rec.constructor);
 console.log("constructor-other", a.rec.constructor === b.rec.constructor);
+
+// A plain array reaches a subclass-typed slot through a checked conversion
+// that checks only the element type: its `constructor` is Array, the read
+// must not touch the subclass layout, and a real instance keeps the class.
+function parse(label: string) {
+  class Rec extends Array<number> {
+    tag = label;
+  }
+  const parsed = JSON.parse("[1,2,3]") as Rec;
+  const real = new Rec();
+  return { parsed, real };
+}
+const p = parse("p");
+console.log("parsed", p.parsed.constructor.name, p.real.constructor.name);
+console.log("parsed-identity", p.parsed.constructor === p.real.constructor);
+
+// The right operand of a module-level class test is evaluated too.
+class ModuleRec extends Array<number> {}
+let picks = 0;
+function pickModule() {
+  picks += 1;
+  console.log("pick", picks);
+  return ModuleRec;
+}
+const plainModule: number[] = [];
+console.log("module-order", plainModule instanceof pickModule(), picks);
+console.log("module-order-own", new ModuleRec() instanceof pickModule(), picks);

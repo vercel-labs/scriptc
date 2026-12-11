@@ -64,7 +64,7 @@ export function libraryArchiveFeatures(options: LibArchiveOptions): NativeLinkFe
     dynAsync: options.dynAsync === true,
     // Off-thread fs/promises: the raw-syscall job layer and the
     // SCR_FSP_ASYNC builds of scr_async.c/scr_bytes_io.c.
-    fspAsync: options.fspAsync === true,
+    ...(options.fspAsync === true ? { fspAsync: true } : {}),
     events: false,
     emitter: options.emitter ?? false,
     symbol: options.symbol ?? false,

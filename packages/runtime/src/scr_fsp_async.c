@@ -1010,9 +1010,12 @@ static void scr_fsp_job_work(void *payload) {
       if (from == NULL || to == NULL) {
         job->err = errno == 0 ? EIO : errno;
       } else {
-        int rc = _wrename(from, to);
-        int rename_error = errno;
-        job->err = rc == 0 ? 0 : (rename_error == 0 ? EIO : rename_error);
+        /* Node/libuv's win32 rename is MoveFileExW(REPLACE_EXISTING): the
+         * CRT's _wrename refuses an existing destination and cannot move
+         * directories between parents. Translate Win32 errors the same way
+         * the sync lane's scr_fs_rename_raw does. */
+        BOOL ok = MoveFileExW(from, to, MOVEFILE_REPLACE_EXISTING);
+        job->err = ok ? 0 : scr_fsp_win_errno(GetLastError());
       }
       free(from);
       free(to);

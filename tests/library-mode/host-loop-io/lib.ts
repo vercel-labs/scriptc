@@ -30,6 +30,22 @@ export async function io(dir: string): Promise<void> {
   await rm(sub, { recursive: true, force: true });
   await rm(`${dir}/c.txt`);
   log.push("removed");
+  // Node's rename replaces an existing destination and moves a directory
+  // to a new parent; on Windows the CRT's _wrename refuses both.
+  const over = `${dir}/over.txt`;
+  await writeFile(over, "old");
+  await writeFile(a, "new");
+  await rename(a, over);
+  log.push(`rename-over:${(await readFile(over, "utf8")) === "new"}`);
+  const from = `${dir}/from`;
+  const to = `${dir}/to`;
+  await mkdir(`${from}/inner`, { recursive: true });
+  await mkdir(to);
+  await rename(`${from}/inner`, `${to}/moved`);
+  log.push(`rename-dir:${(await readdir(`${to}/moved`)).length === 0}`);
+  await rm(over);
+  await rm(from, { recursive: true });
+  await rm(to, { recursive: true });
 }
 
 export async function mkdirSymlink(link: string): Promise<void> {

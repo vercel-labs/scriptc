@@ -397,7 +397,7 @@ test("a worker program links the symbol and assert units its env option needs", 
   // when it never uses a symbol itself; scr_symbol.c assembles symbol
   // equality messages through scr_assert.c, which travels with it.
   const symbol = matrix.runtime_units.find((u: { source: string }) => u.source === "scr_symbol.c");
-  expect(symbol.predicate).toEqual({ any: ["symbol", "workers"] });
+  expect(symbol.predicate).toEqual({ any: ["symbol", "workers", "napi"] });
   const assert = matrix.runtime_units.find((u: { source: string }) => u.source === "scr_assert.c");
   expect(assert.predicate).toEqual({ any: ["assert", "regex", "symbol", "workers"] });
 });

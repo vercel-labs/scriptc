@@ -6775,9 +6775,7 @@ export function lowerServerProperty(
         type: DYN,
         loc,
       };
-      const overrideRead: IrExpr = headerListLive
-        ? sharedDynConversion(lowerer, overrideValue, type, loc)
-        : { kind: "dynCheck", value: overrideValue, type, loc };
+      const overrideRead: IrExpr = sharedDynConversion(lowerer, overrideValue, type, loc);
       return {
         kind: "seqExpr",
         stmts: [{ kind: "varDecl", localId: recvLocal.id, init: receiver, loc }],
@@ -6805,12 +6803,12 @@ export function lowerServerProperty(
                 loc,
               )
             : headerLive
-              ? {
-                  kind: "dynCheck",
-                  value: { kind: "libCall", fn, args: [recv(), key], type: DYN, loc },
+              ? sharedDynConversion(
+                  lowerer,
+                  { kind: "libCall", fn, args: [recv(), key], type: DYN, loc },
                   type,
                   loc,
-                }
+                )
               : { kind: "libCall", fn, args: [recv(), key], type, loc },
           type,
           loc,
@@ -11938,9 +11936,7 @@ export function lowerHttpHeadersElement(
     };
     /* The set-cookie array a program assigned is the live member: the
      * dynamic view adopts it, so in-place edits are visible. */
-    const overrideRead: IrExpr = headerListLive
-      ? sharedDynConversion(lowerer, overrideValue, type, loc)
-      : { kind: "dynCheck", value: overrideValue, type, loc };
+    const overrideRead: IrExpr = sharedDynConversion(lowerer, overrideValue, type, loc);
     return {
       kind: "seqExpr",
       stmts: [
@@ -11971,9 +11967,9 @@ export function lowerHttpHeadersElement(
               loc,
             )
           : headerLive
-            ? {
-                kind: "dynCheck",
-                value: {
+            ? sharedDynConversion(
+                lowerer,
+                {
                   kind: "libCall",
                   fn: "http.reqHeaderValue",
                   args: [recvRef(), keyRef()],
@@ -11982,7 +11978,7 @@ export function lowerHttpHeadersElement(
                 },
                 type,
                 loc,
-              }
+              )
             : {
                 kind: "libCall",
                 fn: list ? "http.reqHeaderValues" : "http.reqHeader",

@@ -215,6 +215,10 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   ["scr_mime.c", "mime"],
   // node:sqlite over the vendored SQLite archive (see vendorArchives).
   ["scr_sqlite.c", "sqlite"],
+  // The Node-API addon host (scr_napi.c): process.dlopen's loader and the
+  // napi_* C ABI an addon resolves against. Linked only by a program that
+  // loads an addon, and the only unit whose symbols the executable exports.
+  ["scr_napi.c", "napi"],
   // `scriptc build --large-pages`: executable code on transparent huge pages (Linux).
   ["scr_text_pages.c", "largePages"],
   ["scr_webstreams.c", "webStreams"],

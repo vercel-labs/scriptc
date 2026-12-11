@@ -650,6 +650,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "date.toISOStringValue": "scr_date_to_iso",
   "process.chdir": "scr_process_chdir",
   "process.chdirDyn": "scr_process_chdir_dyn",
+  "process.dlopen": "scr_process_dlopen",
   "process.loadEnvFile": "scr_process_load_env_file",
   "fs.writeFileSync": "scr_fs_write_file",
   "fs.appendFileSync": "scr_fs_append_file",

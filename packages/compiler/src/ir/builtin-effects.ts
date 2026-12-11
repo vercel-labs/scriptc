@@ -1444,6 +1444,9 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   "dyn.arrayLikeProtoCall",
   "process.chdir",
   "process.chdirDyn",
+  // Loading an addon throws Node's TypeErrors for a bad argument, and
+  // ERR_DLOPEN_FAILED for a file the platform loader cannot use.
+  "process.dlopen",
   // A worker's scr_process_abort raises Node's catchable
   // ERR_WORKER_UNSUPPORTED_OPERATION, which the program may catch; the main
   // thread settles stdout and raises SIGABRT, so the check after the call

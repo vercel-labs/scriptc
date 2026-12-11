@@ -41,7 +41,9 @@ describe("R1 runtime markers", () => {
   test("R1.3 native addons", () => {
     expect(markers("require('./build/addon.node');")).toEqual(["R1.3 native-addon"]);
     expect(markers("const b = require('bindings')('addon');")).toEqual(["R1.3 native-addon"]);
-    expect(markers("process.dlopen(module, path);")).toEqual(["R1.3 native-addon"]);
+    // process.dlopen lowers to the runtime's Node-API loader, so it is not
+    // a marker; a static .node require still is.
+    expect(markers("process.dlopen(module, path);")).toEqual([]);
   });
 
   test("R1.4 loader and require hooks", () => {

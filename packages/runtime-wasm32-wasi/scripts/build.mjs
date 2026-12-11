@@ -38,6 +38,9 @@ process.env.SCRIPTC_RUNTIME_PACK_CONFIG = JSON.stringify({
     "scr_webcrypto_aes.c",
     "scr_wasm.c",
     "scr_fetch.c",
+    // A .node addon is a host shared object; wasm32-wasi has no dynamic
+    // loader. The compiler refuses process.dlopen for this target.
+    "scr_napi.c",
   ],
   omitArchives: ["mbedtls"],
   compiler: "zig",

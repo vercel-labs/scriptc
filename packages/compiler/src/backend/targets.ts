@@ -127,6 +127,33 @@ export function executableStripLinkerArgs(platform: string, strip: boolean): str
   }
 }
 
+/** Export exactly the Node-API ABI from the executable's dynamic symbol
+ * table: a `.node` addon leaves napi_* undefined and the loader resolves
+ * them against the host process, so they must be visible to the dynamic
+ * linker even though no program object references them. `--gc-sections`
+ * alone would otherwise drop every one. The patterns cover the napi_* and
+ * node_api_* families only: an unrelated scr_* symbol stays private, unlike
+ * `-rdynamic`, which would export the whole runtime and widen every
+ * program's symbol table.
+ *
+ * ELF (lld and GNU ld) and Mach-O (ld64) accept glob patterns on their
+ * export flags. Windows needs no flag: the unit marks every definition
+ * `__declspec(dllexport)`, which the MinGW driver-as-linker honors for an
+ * executable's export directory. */
+export function executableNapiLinkerArgs(platform: string, napi: boolean): string[] {
+  if (!napi) return [];
+  switch (platform) {
+    case "linux":
+      return ["-Wl,--export-dynamic-symbol=napi_*", "-Wl,--export-dynamic-symbol=node_api_*"];
+    case "darwin":
+      return ["-Wl,-exported_symbol,_napi_*", "-Wl,-exported_symbol,_node_api_*"];
+    case "win32":
+      return [];
+    default:
+      throw new Error(`Node-API addon loading is not supported for the ${platform} platform`);
+  }
+}
+
 /** Why a `--static` request cannot be linked, or null when it can. A glibc
  * executable links statically only through the host's clang driver: zig,
  * which links cross-compiled glibc targets, links glibc dynamically. */

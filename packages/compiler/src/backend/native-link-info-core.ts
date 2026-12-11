@@ -42,6 +42,11 @@ export interface NativeLinkFeatures {
   /** The WebAssembly API (scr_wasm.c). Absent when unused, so programs
    * without it keep their link identity. */
   wasm?: boolean;
+  /** The program loads a Node-API addon (process.dlopen): links scr_napi.c
+   * and makes the executable export the napi_* / node_api_* symbols an
+   * addon resolves at dlopen time. Absent for every other program, so their
+   * link identity and dynamic symbol table stay unchanged. */
+  napi?: boolean;
   /** The program assigns process.emitWarning: links the
    * SCR_WARNING_REPLACE variant of the dyn-async unit. */
   warningReplace?: boolean;
@@ -687,6 +692,7 @@ export function formatNativeLinkInfo(
     runtimeArchives: pack.selected.archives.map((artifact) => join(pack.root, artifact.path)),
     runtimeSystemLibraries: pack.selected.systemLibraries,
     optimization: pack.flavor,
+    ...(pack.selected.features.napi === true ? { napi: true } : {}),
   });
   return {
     schema: "scriptc.native-link-info.v1",

@@ -10,6 +10,7 @@ import { availableParallelism, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
   executableHardeningLinkerArgs,
+  executableNapiLinkerArgs,
   executableOptimizationLinkerArgs,
   executableStripLinkerArgs,
   windowsSubsystemLinkerArgs,
@@ -305,6 +306,8 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
     "scr_event_target.c",
   ),
   unit((u) => u.opts.wasm, "scr_wasm.c"),
+  // Node-API addon loading: the napi_* host ABI an addon resolves against.
+  unit((u) => u.opts.napi === true, "scr_napi.c"),
   // Module namespace objects as checked-dynamic values.
   unit((u) => u.opts.moduleNamespace === true, "scr_module_namespace.c"),
   // A module namespace as the frozen null-prototype object typed code sees.
@@ -830,6 +833,9 @@ export async function compileCInternal(
   const executableLinkFlags = [
     ...executableSectionFlags.link,
     ...executableHardeningLinkerArgs(targetPlatform(driver), isMuslTarget(driver)),
+    ...(opts.napi === true
+      ? executableNapiLinkerArgs(targetPlatform(driver), true)
+      : []),
     ...executableOptimizationLinkerArgs(targetPlatform(driver), optimization, isMuslTarget(driver)),
     ...executableStripLinkerArgs(targetPlatform(driver), opts.strip ?? false),
     ...windowsSubsystemArgs,

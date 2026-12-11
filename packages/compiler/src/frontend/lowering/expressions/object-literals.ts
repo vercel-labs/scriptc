@@ -24,7 +24,15 @@ import {
   sortArms,
   typeEquals,
 } from "../../../ir/ir.js";
-import type { IrExpr, IrLocal, IrRecordShape, IrStmt, IrType, SrcLoc } from "../../../ir/ir.js";
+import type {
+  IrExpr,
+  IrLocal,
+  IrRecordShape,
+  IrStmt,
+  IrType,
+  IrUnionDef,
+  SrcLoc,
+} from "../../../ir/ir.js";
 import { isCjsExportTableLiteral, isJsSourceFile, locOf } from "../../program.js";
 import { NARROW_FIRST } from "../surfaces.js";
 import {
@@ -875,6 +883,89 @@ function literalUnionArmOf(
   return recordArms.find((a) => a.shapeId === only) ?? null;
 }
 
+/** Scalar kinds: a value of one of these is a primitive (or a unit), so it
+ * carries no properties and cannot hold a key a literal writes. */
+const SCALAR_ARM_KINDS: ReadonlySet<IrType["kind"]> = new Set([
+  "string",
+  "f64",
+  "bool",
+  "bigint",
+  "symbol",
+  "nullT",
+  "undefinedT",
+  "void",
+]);
+
+/** The keys a fresh object literal writes, or null when the literal is not
+ * a plain property list (a spread, method, accessor or computed name) or a
+ * written value may be undefined, any or unknown: the union reads those as
+ * the key left out (the `7034-optional-field-union-routes` case). */
+export function literalWrittenKeys(
+  lowerer: Lowerer,
+  literal: ts.ObjectLiteralExpression,
+): Set<string> | null {
+  const keys = new Set<string>();
+  const mayBeAbsent = (value: ts.Expression): boolean => {
+    const t = lowerer.typeOf(value);
+    if ((t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) return true;
+    if ((t.flags & ts.TypeFlags.Undefined) !== 0) return true;
+    return (
+      t.isUnionType() &&
+      ts
+        .constituentTypes(t)
+        .some(
+          (part) =>
+            (part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0,
+        )
+    );
+  };
+  for (const prop of literal.properties.nodes) {
+    if (!ts.isPropertyAssignment(prop) && !ts.isShorthandPropertyAssignment(prop)) return null;
+    if (ts.isComputedPropertyName(prop.name)) return null;
+    const name = propNameText(lowerer, prop.name);
+    // `__proto__: v` sets the prototype, not an own key.
+    if (name === "__proto__") return null;
+    const value = ts.isPropertyAssignment(prop) ? prop.initializer : prop.name;
+    if (mayBeAbsent(value)) return null;
+    keys.add(name);
+  }
+  return keys.size > 0 ? keys : null;
+}
+
+/** The record arm of `def` whose field names are exactly the keys a fresh
+ * literal writes, when no other arm may hold those keys. Another record arm
+ * that names one of them (or carries an index signature), or an arm of a
+ * kind that could hold them, makes the value ambiguous. Only scalars and
+ * records missing every written key are ruled out. Null when no single arm
+ * is the literal's. */
+export function writtenKeysArm(
+  lowerer: Lowerer,
+  def: IrUnionDef,
+  keys: ReadonlySet<string> | null,
+): (IrType & { kind: "record" }) | null {
+  if (keys === null || keys.size === 0) return null;
+  let chosen: (IrType & { kind: "record" }) | null = null;
+  for (const arm of def.arms) {
+    if (arm.kind === "record") {
+      const shape = lowerer.shapes.get(arm.shapeId);
+      if (!shape || shape.tuple || shapeHasAccessorSlots(shape) || shape.indexValue) return null;
+      const names = shape.fields.map((f) => f.name);
+      const exact = names.length === keys.size && [...keys].every((k) => names.includes(k));
+      if (!exact) {
+        // A record that declares a written key may hold the literal; one
+        // that declares none of them cannot.
+        if ([...keys].some((k) => names.includes(k))) return null;
+        continue;
+      }
+      if (chosen !== null) return null; // several arms name exactly these keys
+      chosen = arm;
+      continue;
+    }
+    if (!SCALAR_ARM_KINDS.has(arm.kind)) return null;
+  }
+  return chosen;
+}
+
 /** Object spread treats nullish sources as empty. Preserve evaluation once,
  * then turn `Record<K, V> | undefined` into either that record or a fresh
  * empty record of the same represented shape. */
@@ -1447,7 +1538,9 @@ export function lowerObjectLiteral(
           !recordArms.some((a) => a.shapeId === ownShapeId) ||
           expr.properties.nodes.some(ts.isSpreadAssignment)
         ) {
-          const arm = literalUnionArmOf(lowerer, expr, tsType, recordArms);
+          const arm =
+            literalUnionArmOf(lowerer, expr, tsType, recordArms) ??
+            (def ? writtenKeysArm(lowerer, def, literalWrittenKeys(lowerer, expr)) : null);
           if (arm) mapped = arm;
         }
       }

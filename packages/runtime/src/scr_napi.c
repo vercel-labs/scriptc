@@ -1959,8 +1959,24 @@ struct napi_callback_info__ {
 
 /** Closes the scopes the callback left open down to the loader's scope. */
 static void scr_napi_close_to(ScrNapiEnv *env, ScrNapiHandleScope *outer) {
-  while (env->scope_top != NULL && env->scope_top != outer->prev)
+  /* Closing a nested callback's scopes can close `outer` itself, returning
+   * it to the scope pool where the next callback reuses it; its prev is
+   * read once, before any close can recycle the storage. */
+  ScrNapiHandleScope *stop = outer->prev;
+  while (env->scope_top != NULL && env->scope_top != stop)
     scr_napi_close_scope(env, env->scope_top);
+}
+
+/** The `this` an addon callback observes: JavaScript's sloppy receiver
+ * conversion, which V8 applies before a non-strict function (every addon
+ * callback) runs. undefined and null become the global object and a
+ * primitive is boxed. +1, or NULL with a pending exception. */
+static ScrDyn *scr_napi_sloppy_this(ScrDyn *receiver) {
+  if (receiver == NULL) return scr_dyn_retain(scr_dyn_undefined());
+  if (receiver->kind == SCR_DYN_UNDEF || receiver->kind == SCR_DYN_NULL)
+    return scr_dyn_retain(scr_global_object());
+  if (scr_napi_object_like(receiver)) return scr_dyn_retain(receiver);
+  return scr_js_wrapper_to_object(receiver, NULL, NULL, NULL); /* +1 */
 }
 
 /** The dyn-tier thunk behind every napi function value: opens a scope,
@@ -1982,7 +1998,15 @@ static ScrDyn *scr_napi_function_thunk(ScrClosure *clo, ScrDyn *const *args, siz
   info.argv = argc == 0 ? NULL : (ScrDyn **)malloc(argc * sizeof *info.argv);
   info.data = fn->data;
   info.new_target = scr_dyn_undefined();
-  info.this_arg = scr_dyn_this_get(); /* +1 */
+  ScrDyn *raw_this = scr_dyn_this_get(); /* +1 */
+  info.this_arg = scr_napi_sloppy_this(raw_this);
+  scr_dyn_release(raw_this);
+  if (info.this_arg == NULL) {
+    free(info.argv);
+    scr_napi_function_release(fn);
+    scr_napi_close_to(env, outer);
+    return NULL;
+  }
   scr_napi_take((napi_env)env, info.this_arg);
   for (size_t i = 0; i < argc; i++) {
     if (info.argv != NULL)
@@ -2049,8 +2073,13 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_cb_info(napi_env env,
   struct napi_callback_info__ *info = (struct napi_callback_info__ *)cbinfo;
   if (argv != NULL) {
     if (argc == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
-    size_t copy = *argc < info->argc ? *argc : info->argc;
+    size_t requested = *argc;
+    size_t copy = requested < info->argc ? requested : info->argc;
     for (size_t i = 0; i < copy; i++) argv[i] = (napi_value)info->argv[i];
+    /* A caller that offers more slots than the call supplied sees undefined
+     * in the rest, never a stale handle from an earlier call. */
+    for (size_t i = copy; i < requested; i++)
+      argv[i] = scr_napi_take((napi_env)env, scr_dyn_retain(scr_dyn_undefined()));
   }
   if (argc != NULL) *argc = info->argc;
   if (this_arg != NULL) *this_arg = (napi_value)info->this_arg;
@@ -2246,6 +2275,13 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_fatal_exception(napi_env env, na
   napi_status status = scr_napi_preamble(env);
   if (status != napi_ok) return status;
   scr_dyn_throw(scr_dyn_retain((ScrDyn *)err));
+  /* Node's fatal path is never interceptable by a JavaScript catch: the
+   * uncaughtException listeners run, otherwise the exception is reported
+   * and the process exits with Node's uncaught code. */
+  if (!scr_exc_handle_uncaught(false)) {
+    scr_exc_print_uncaught();
+    scr_process_exit(1);
+  }
   return scr_napi_clear_last_error(env);
 }
 
@@ -2445,8 +2481,10 @@ static void scr_napi_call_init(ScrNapiEnv *env, ScrDyn *exports, ScrDyn *module,
    * napi_throw; nothing in PR 1 can leave one. */
   /* Close the scopes the call left open down to the one we opened. An
    * addon that balanced its scopes takes this once; one that did not has
-   * its values released here instead of at thread teardown. */
-  while (env->scope_top != NULL && env->scope_top != outer->prev)
+   * its values released here instead of at thread teardown. Closing may
+   * recycle `outer` through the scope pool, so its prev is read first. */
+  ScrNapiHandleScope *stop = outer->prev;
+  while (env->scope_top != NULL && env->scope_top != stop)
     scr_napi_close_scope(env, env->scope_top);
 }
 

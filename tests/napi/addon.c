@@ -190,6 +190,9 @@ extern napi_status napi_create_function(napi_env env, const char *utf8name, size
                                         napi_callback cb, void *data, napi_value *result);
 extern napi_status napi_get_cb_info(napi_env env, napi_callback_info cbinfo, size_t *argc,
                                     napi_value *argv, napi_value *this_arg, void **data);
+extern napi_status napi_create_error(napi_env env, napi_value code, napi_value msg,
+                                     napi_value *result);
+extern napi_status napi_fatal_exception(napi_env env, napi_value err);
 extern napi_status napi_call_function(napi_env env, napi_value recv, napi_value func, size_t argc,
                                       const napi_value *argv, napi_value *result);
 extern napi_status napi_throw_error(napi_env env, const char *code, const char *msg);
@@ -250,6 +253,63 @@ static napi_value cb_catch(napi_env env, napi_callback_info info) {
   return error;
 }
 
+/* Requests more argument slots than the call supplies: the spare slots must
+ * read undefined, never a stale handle. */
+static napi_value cb_pad(napi_env env, napi_callback_info info) {
+  size_t argc = 4;
+  napi_value argv[4] = {NULL, NULL, NULL, NULL};
+  napi_valuetype t2 = napi_undefined, t3 = napi_undefined;
+  napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+  napi_typeof(env, argv[2], &t2);
+  napi_typeof(env, argv[3], &t3);
+  printf("p4 pad argc=%zu types=%d/%d\n", argc, (int)t2, (int)t3);
+  return NULL;
+}
+
+/* The receiver a callback sees after JavaScript's sloppy this conversion. */
+static napi_value cb_this_kind(napi_env env, napi_callback_info info) {
+  napi_value self = NULL;
+  napi_valuetype type = napi_undefined;
+  napi_value out = NULL;
+  napi_get_cb_info(env, info, NULL, NULL, &self, NULL);
+  napi_typeof(env, self, &type);
+  napi_create_int32(env, (int32_t)type, &out);
+  return out;
+}
+
+/* Synchronous recursion deep enough to exhaust the 16-entry scope pool while
+ * every parent callback is still active. */
+static napi_value cb_nest(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value argv[2] = {NULL, NULL};
+  int32_t depth = 0;
+  napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+  napi_get_value_int32(env, argv[0], &depth);
+  if (depth <= 0) {
+    napi_value zero = NULL;
+    napi_create_int32(env, 0, &zero);
+    return zero;
+  }
+  napi_value next = NULL, receiver = NULL, args[2], out = NULL;
+  napi_create_int32(env, depth - 1, &next);
+  napi_get_undefined(env, &receiver);
+  args[0] = next;
+  args[1] = argv[1];
+  napi_call_function(env, receiver, argv[1], 2, args, &out);
+  return out;
+}
+
+/* A fatal exception: not catchable by the JavaScript caller. */
+static napi_value cb_fatal(napi_env env, napi_callback_info info) {
+  (void)info;
+  napi_value code = NULL, message = NULL, error = NULL;
+  napi_create_string_utf8(env, "E_FATAL", 7, &code);
+  napi_create_string_utf8(env, "fatal boom", 10, &message);
+  napi_create_error(env, code, message, &error);
+  napi_fatal_exception(env, error);
+  return NULL;
+}
+
 static void install_callbacks(napi_env env, napi_value exports) {
   napi_value function = NULL;
   napi_create_function(env, "add", 3, cb_add, NULL, &function);
@@ -260,6 +320,14 @@ static void install_callbacks(napi_env env, napi_value exports) {
   napi_set_named_property(env, exports, "boom", function);
   napi_create_function(env, "catchIt", 7, cb_catch, NULL, &function);
   napi_set_named_property(env, exports, "catchIt", function);
+  napi_create_function(env, "pad", 3, cb_pad, NULL, &function);
+  napi_set_named_property(env, exports, "pad", function);
+  napi_create_function(env, "thisKind", 8, cb_this_kind, NULL, &function);
+  napi_set_named_property(env, exports, "thisKind", function);
+  napi_create_function(env, "nest", 4, cb_nest, NULL, &function);
+  napi_set_named_property(env, exports, "nest", function);
+  napi_create_function(env, "fatal", 5, cb_fatal, NULL, &function);
+  napi_set_named_property(env, exports, "fatal", function);
   napi_property_descriptor descriptor = {"mul", NULL, cb_mul, NULL, NULL, NULL, 6, NULL};
   napi_define_properties(env, exports, 1, &descriptor);
 }

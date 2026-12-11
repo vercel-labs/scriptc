@@ -50,6 +50,25 @@ if (mode === "load") {
       ),
     );
   }
+  if (typeof api.pad === "function") {
+    api.pad(1, 2);
+    console.log(
+      "p4 thiskind",
+      api.thisKind.call(5),
+      api.thisKind.call(null),
+      api.thisKind.call(undefined),
+      api.thisKind.call("s"),
+    );
+    console.log("p4 nest", api.nest(18, api.nest));
+  }
+} else if (mode === "fatal") {
+  process.dlopen(module, addon);
+  try {
+    (module.exports as any).fatal();
+    console.log("driver caught");
+  } catch {
+    console.log("driver caught");
+  }
 } else if (mode === "twice") {
   process.dlopen(module, addon);
   const again = { exports: {} };

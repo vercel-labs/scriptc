@@ -281,20 +281,25 @@ describe("host-loop fs/promises thread instances (P2)", () => {
       "-o",
       bin,
     ]);
-    // A fixed /tmp directory name lets another local user plant a symlink
-    // that the probe's writes would follow. The probe must create a private
-    // mkdtemp directory instead, leaving this planted path untouched.
-    const planted = "/tmp/scriptc-ht-a";
+    // A fixed name under the temporary directory lets another local user
+    // plant a symlink that the probe's writes would follow. Each run gets a
+    // private TMPDIR, so the planted link and the probe's directories live
+    // in one unique directory this test created and can remove whole.
+    const sandbox = mkdtempSync(join(tmpdir(), "scriptc-hio-tmp-"));
+    const planted = join(sandbox, "scriptc-ht-a");
     const victimDir = mkdtempSync(join(tmpdir(), "scriptc-hio-victim-"));
     const victim = join(victimDir, "a.txt");
     writeFileSync(victim, "victim");
-    rmSync(planted, { recursive: true, force: true });
     symlinkSync(victimDir, planted);
     let run;
     try {
-      run = spawnSync(bin, [], { encoding: "utf8", timeout: 180_000 });
+      run = spawnSync(bin, [], {
+        encoding: "utf8",
+        timeout: 180_000,
+        env: { ...process.env, TMPDIR: sandbox },
+      });
     } finally {
-      rmSync(planted, { recursive: true, force: true });
+      rmSync(sandbox, { recursive: true, force: true });
     }
     expect(readFileSync(victim, "utf8")).toBe("victim");
     rmSync(victimDir, { recursive: true, force: true });
@@ -328,18 +333,23 @@ describe("host-loop fs/promises thread instances (P2)", () => {
       "-o",
       bin,
     ]);
-    // Same predictable-/tmp hazard for the race probe's per-thread dirs.
-    const planted = "/tmp/scriptc-race-0";
+    // Same predictable-name hazard for the race probe's per-thread dirs,
+    // contained in this run's private TMPDIR.
+    const sandbox = mkdtempSync(join(tmpdir(), "scriptc-hio-race-tmp-"));
+    const planted = join(sandbox, "scriptc-race-0");
     const victimDir = mkdtempSync(join(tmpdir(), "scriptc-hio-race-victim-"));
     const victim = join(victimDir, "one.txt");
     writeFileSync(victim, "victim");
-    rmSync(planted, { recursive: true, force: true });
     symlinkSync(victimDir, planted);
     let run;
     try {
-      run = spawnSync(bin, [], { encoding: "utf8", timeout: 240_000 });
+      run = spawnSync(bin, [], {
+        encoding: "utf8",
+        timeout: 240_000,
+        env: { ...process.env, TMPDIR: sandbox },
+      });
     } finally {
-      rmSync(planted, { recursive: true, force: true });
+      rmSync(sandbox, { recursive: true, force: true });
     }
     expect(readFileSync(victim, "utf8")).toBe("victim");
     rmSync(victimDir, { recursive: true, force: true });

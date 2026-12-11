@@ -69,15 +69,24 @@ static void *worker(void *payload) {
   return NULL;
 }
 
+/* The test gives each run a private TMPDIR so a planted path and the
+ * probe's own directories stay inside one directory the test owns. */
+static const char *probe_tmpdir(void) {
+  const char *tmp = getenv("TMPDIR");
+  return tmp != NULL && tmp[0] != '\0' ? tmp : "/tmp";
+}
+
 int main(void) {
   Ctx a, b;
   memset(&a, 0, sizeof a);
   memset(&b, 0, sizeof b);
   /* mkdtemp creates a private 0700 directory per run: a fixed name under
-   * /tmp lets another local user plant a symlink that this probe's writes
-   * would follow. */
-  char a_template[] = "/tmp/scriptc-ht-a-XXXXXX";
-  char b_template[] = "/tmp/scriptc-ht-b-XXXXXX";
+   * the temporary directory lets another local user plant a symlink that
+   * this probe's writes would follow. */
+  char a_template[512];
+  char b_template[512];
+  snprintf(a_template, sizeof a_template, "%s/scriptc-ht-a-XXXXXX", probe_tmpdir());
+  snprintf(b_template, sizeof b_template, "%s/scriptc-ht-b-XXXXXX", probe_tmpdir());
   char *a_dir = mkdtemp(a_template);
   char *b_dir = mkdtemp(b_template);
   if (a_dir == NULL || b_dir == NULL) return 1;

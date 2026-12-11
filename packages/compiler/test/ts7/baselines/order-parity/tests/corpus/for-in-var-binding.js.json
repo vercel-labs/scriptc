@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/for-in-var-binding.js"
+ ],
+ "diags": []
+}

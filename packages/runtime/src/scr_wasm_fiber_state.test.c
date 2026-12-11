@@ -154,8 +154,9 @@ int main(void) {
   scr_dyn_release(shared_ref);
   scr_wasm_fiber_enter(NULL);
 
-  /* A record with nothing kept frees cleanly (the sanitized build's leak
-   * check reports the record or its keep array if either stays). */
+  /* Each fiber's record frees cleanly once its calls have returned (the
+   * sanitized build's leak check reports a record or keep array that stays). */
+  scr_wasm_fiber_state_free(fiber_a);
   scr_wasm_fiber_state_free(fiber_b);
 
   puts("wasm state stays per stack, each call frees its keeps, and each fiber keeps its own call chain");

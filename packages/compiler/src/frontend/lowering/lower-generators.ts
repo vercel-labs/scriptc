@@ -781,8 +781,13 @@ export function lowerForAwaitGenerator(
         else_: null,
         loc,
       },
-      ...generatorLoopBinding(lowerer, stmt, extracted, genT.yieldT),
+      // Mark the generator open before the loop head's own write: a store
+      // that throws (a setter, a coercion) still leaves the generator
+      // suspended at its yield, so AsyncIteratorClose must run its
+      // return() in the finally — marking it after the write leaks the
+      // suspended generator's frames.
       setActive(true),
+      ...generatorLoopBinding(lowerer, stmt, extracted, genT.yieldT),
     ];
     const body = lowerer.inCtl("loop", () => lowerer.lowerScopedBlock(stmt.statement), labels);
     const closePromise: IrExpr = {

@@ -7,6 +7,10 @@ All notable changes to scriptc will be documented in this file.
 - **TypeScript parity:**
   - An enum declared in the `.d.mts`, `.d.ts` or `.d.cts` beside the JavaScript module that implements it is typed from its declaration and read from that module at run time: `proto.History.Kind.FULL` through an exported `declare namespace` answers the value the module exports instead of compiling to `ReferenceError: Kind is not defined`, and the enum object reads as a value (`Object.values`, a parameter, a binding), as it does under Node. The enum must be declared in that companion itself and reachable through a binding the module exports as a value, whether the declaration carries `export` or the name reaches an export list (`export { listed }`); a namespace the module names `global` is an ordinary export, while a `declare global` augmentation is not part of the module's exports, and a companion that only re-exports the declaration from a types-only file does not route the read.
 
+- **Node.js parity:**
+  - `Error.isError` recognizes Errors returned by a Node island, including Errors with a detached prototype. Checked casts, callbacks and promise rejections preserve the original object. Brand checks and callbacks taking `unknown` leave its property getters untouched.
+  - An unhandled `error` event carrying a typed Node island Error follows the object's prototype after the `errorMonitor` callbacks run. When a monitor detaches the prototype, the emitter throws `ERR_UNHANDLED_ERROR` with the original object as its context.
+
 <!-- release:start -->
 
 ## 0.5.2

@@ -1924,53 +1924,51 @@ static void scr_ee_unhandled_error(const ScrDyn *er) {
   scr_str_release(message);
 }
 
+/* Decide what to throw only after errorMonitor has run and the listener
+ * snapshot was empty. A throwing monitor already owns the exception. */
+static void scr_ee_unheard_value(const ScrDyn *er, ScrStr *(*render)(ScrDyn *, double, double)) {
+  if (scr_dyn_err_instanceof(er, SCR_ERR_ERROR)) {
+    scr_dyn_throw(scr_dyn_retain((ScrDyn *)er));
+  } else if (render) {
+    ScrStr *shown = render((ScrDyn *)er, 0, 2);
+    if (scr_exc_pending()) {
+      /* A throwing inspect: Node quotes the payload's string conversion
+       * instead, whose own throw propagates. */
+      if (shown) scr_str_release(shown);
+      scr_exc_clear();
+      shown = scr_dyn_string_coerce_js(er);
+    }
+    if (shown) {
+      scr_ee_throw_unhandled(shown->data, shown->len, er);
+      scr_str_release(shown);
+    }
+  } else {
+    scr_ee_unhandled_error(er);
+  }
+}
+
 /* emit('error', ...) through an untyped value: errorMonitor first; with no
  * 'error' listener an Error payload throws itself and anything else throws
  * ERR_UNHANDLED_ERROR, Node's contract; otherwise listeners receive the
  * arguments as given, and typed listeners the payload as an Error. `render`
  * (util.inspect, when the call site links it) quotes the payload in the
  * ERR_UNHANDLED_ERROR message; without it only primitive payloads render. */
-/* The untyped 'error' emit's decision, made after the errorMonitor
- * listeners ran (monitor_done false runs them here and now): the listeners
- * that remain decide, and a monitor that throws keeps its own exception. */
-static bool scr_ee_emit_error_dyn_impl(ScrEmitter *em, ScrStr *name, ScrDyn *const *args,
-                                       size_t argc, ScrStr *(*render)(ScrDyn *, double, double),
-                                       bool monitor_done) {
+static bool scr_ee_emit_error_dyn(ScrEmitter *em, ScrStr *name, ScrDyn *const *args, size_t argc,
+                                  ScrStr *(*render)(ScrDyn *, double, double)) {
   const ScrDyn *er = argc ? args[0] : scr_dyn_undefined();
-  ScrError *err = scr_dyn_err_instanceof(er, SCR_ERR_ERROR) ? scr_errdyn_err_of(er) : NULL;
+  /* Already-boxed native Errors can use the typed tuple. Island handles
+   * reach typed listeners through their checked thunk, after dispatch. */
+  ScrError *err = scr_dyn_error_value(er);
+  scr_ee_emit_mixed_va(em, SCR_EE_ERROR_MONITOR, args, argc, err != NULL, err);
   bool had = false;
-  if (!monitor_done) scr_ee_emit_mixed_va(em, SCR_EE_ERROR_MONITOR, args, argc, err != NULL, err);
   if (!scr_exc_pending()) {
-    if (!scr_ee_has(em->reg, "error")) {
-      if (err) {
-        scr_dyn_throw(scr_dyn_retain((ScrDyn *)er));
-      } else if (render) {
-        ScrStr *shown = render((ScrDyn *)er, 0, 2);
-        if (scr_exc_pending()) {
-          /* A throwing inspect: Node quotes the payload's string conversion
-           * instead, whose own throw propagates. */
-          if (shown) scr_str_release(shown);
-          scr_exc_clear();
-          shown = scr_dyn_string_coerce_js(er);
-        }
-        if (shown) {
-          scr_ee_throw_unhandled(shown->data, shown->len, er);
-          scr_str_release(shown);
-        }
-      } else {
-        scr_ee_unhandled_error(er);
-      }
-    } else {
+    if (scr_ee_has(em->reg, "error"))
       had = scr_ee_emit_mixed_va_quiet(em, name, args, argc, err != NULL, err);
-    }
+    else
+      scr_ee_unheard_value(er, render);
   }
   scr_error_release(err);
   return had;
-}
-
-static bool scr_ee_emit_error_dyn(ScrEmitter *em, ScrStr *name, ScrDyn *const *args, size_t argc,
-                                  ScrStr *(*render)(ScrDyn *, double, double)) {
-  return scr_ee_emit_error_dyn_impl(em, name, args, argc, render, false);
 }
 
 /* emit('error', ...args) from typed code whose payload is not statically
@@ -2049,12 +2047,28 @@ static void scr_ee_emit_error_monitor_va(ScrEmitter *em, ...) {
   va_end(ap);
 }
 
+static ScrStr *scr_ee_inspect_island_error(ScrDyn *value, double recurse, double depth) {
+  return scr_ni_dyn_ops->inspect(value, recurse, depth);
+}
+
+static void scr_ee_unheard_typed_error(ScrError *err) {
+  /* A monitor can change an island Error's prototype. Its type admitted
+   * it at the boundary; the original value decides what Node throws now. */
+  ScrDyn *value = scr_ni_dyn_ops ? scr_ni_dyn_ops->error_value(err) : NULL;
+  if (value) {
+    scr_ee_unheard_value(value, &scr_ee_inspect_island_error);
+    scr_dyn_release(value);
+    return;
+  }
+  scr_throw_obj(scr_error_retain(err), &scr_error_retain_v, &scr_error_release_v,
+                scr_error_trace_arg());
+}
+
 bool scr_emitter_emit_error(ScrEmitter *em, ScrStr *name, ScrError *err) {
   scr_ee_emit_error_monitor_va(em, err);
   if (scr_exc_pending()) return false;
   if (!scr_ee_has(em->reg, "error")) {
-    scr_throw_obj(scr_error_retain(err), &scr_error_retain_v, &scr_error_release_v,
-                  scr_error_trace_arg());
+    scr_ee_unheard_typed_error(err);
     return false;
   }
   return scr_ee_emit_va_quiet(em, name, err);
@@ -2065,8 +2079,7 @@ bool scr_emitter_emit_error_mixed(ScrEmitter *em, ScrStr *name, ScrError *err,
   scr_ee_emit_mixed_va(em, SCR_EE_ERROR_MONITOR, args, argc, 1, err);
   if (scr_exc_pending()) return false;
   if (!scr_ee_has(em->reg, "error")) {
-    scr_throw_obj(scr_error_retain(err), &scr_error_retain_v, &scr_error_release_v,
-                  scr_error_trace_arg());
+    scr_ee_unheard_typed_error(err);
     return false;
   }
   return scr_ee_emit_mixed_va_quiet(em, name, args, argc, 1, err);
@@ -2109,8 +2122,10 @@ bool scr_emitter_emit_error_carried(ScrEmitter *em, ScrStr *name, ScrError *err,
                                     ScrDyn *const *args, size_t argc) {
   scr_ee_emit_error_monitor_carried(em, args, argc, err);
   if (scr_exc_pending()) return false;
-  if (!scr_ee_has(em->reg, "error"))
-    return scr_ee_emit_error_dyn_impl(em, name, args, argc, NULL, true);
+  if (!scr_ee_has(em->reg, "error")) {
+    scr_ee_unheard_value(argc ? args[0] : scr_dyn_undefined(), NULL);
+    return false;
+  }
   return scr_ee_emit_carried_va_quiet(em, name, args, argc, err);
 }
 

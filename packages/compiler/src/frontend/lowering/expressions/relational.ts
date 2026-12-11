@@ -1,4 +1,5 @@
 /* instanceof and in, including private-name and runtime-key in. */
+import { lowerIslandErrorInstanceOf } from "../lower-node-island.js";
 import { withoutParentheses } from "../../outer-expressions.js";
 import { processStreamHasMethod, processStreamMemberOf } from "../builtins/process.js";
 import { classSymbolKeyOf } from "../symbol-fields.js";
@@ -535,6 +536,8 @@ function lowerX509InstanceOf(
  * Folding is limited to side-effect-free operands — dropping a computed
  * operand would skip its effects, so those are rejected instead. */
 export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc: SrcLoc): IrExpr {
+  const islandError = lowerIslandErrorInstanceOf(lowerer, expr, loc);
+  if (islandError !== null) return islandError;
   const iteratorTest = lowerIteratorInstanceOf(lowerer, expr, loc);
   if (iteratorTest !== null) return iteratorTest;
   // `value instanceof AbortSignal`: the runtime's signal handles are the

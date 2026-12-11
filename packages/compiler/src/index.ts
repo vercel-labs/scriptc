@@ -1459,6 +1459,7 @@ async function prepareExecutableInput(
     try {
       llvm = emitLlvmModuleSource(mod, {
         targetTriple: process.env["SCRIPTC_TARGET"] ?? "",
+        profileGuided: opts.profileUse !== undefined,
         ...debugOptions,
         positionSources: sourceTexts,
         ...(opts.fromLowered === undefined ? {} : { positionSourceLoader: sourceTextLoader() }),
@@ -1560,6 +1561,7 @@ async function prepareExecutableInput(
   try {
     llvmSource = emitLlvmModuleSource(mod, {
       targetTriple: process.env["SCRIPTC_TARGET"] ?? "",
+      profileGuided: opts.profileUse !== undefined,
       ...debugOptions,
       positionSources: sourceTexts,
       ...(opts.fromLowered === undefined ? {} : { positionSourceLoader: sourceTextLoader() }),

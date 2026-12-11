@@ -726,6 +726,7 @@ export function prepareNativeExecutable(
       : emitLlvmModuleParts(prepared.mod, {
           targetTriple: toolchain.target.llvmTriple,
           pointerBits: toolchain.target.pointerBits,
+          profileGuided: options.profileUse !== undefined,
           wasi: toolchain.target.platform === "wasi",
           runtimeAbiMarker: outputKind === "obj" || outputKind === "exe",
           // As for the Node-hosted build: executables and their textual

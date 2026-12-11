@@ -7423,6 +7423,52 @@ export function fieldGetExpr(
         };
       }
     }
+    // Node's [[Get]] starts at the receiver too: an own property the
+    // program defined on the instance (Object.defineProperty and friends)
+    // answers the read before the class's getter, whose result it replaces.
+    if (
+      !target.field.startsWith("#") &&
+      !isJsSourceFile(ts.getSourceFileOfNode(blame)) &&
+      lowerer.instanceDefinesAccessor(target.field) &&
+      lowerer.dynConvertible(target.obj.type) &&
+      lowerer.dynConvertible(getF.sig.ret)
+    ) {
+      const receiver = lowerer.declareHiddenLocal("%instanceReadReceiver", target.obj.type);
+      const receiverRef = (): IrExpr => varRef(receiver.id, receiver.type, loc);
+      const key: IrExpr = { kind: "strLit", value: target.field, type: STRING, loc };
+      const dynReceiver = (): IrExpr => lowerer.coerceToExpected(receiverRef(), DYN);
+      const read: IrExpr = {
+        kind: "ternary",
+        cond: {
+          kind: "libCall",
+          fn: "dyn.hasOwn",
+          args: [dynReceiver(), key],
+          type: BOOL,
+          loc,
+        },
+        then: lowerer.coerceToExpected(
+          { kind: "dynKeyGet", value: dynReceiver(), key, type: DYN, loc },
+          getF.sig.ret,
+        ),
+        else_: lowerer.accessorCall(
+          target.className,
+          `get:${target.field}`,
+          receiverRef(),
+          [],
+          getF.sig.ret,
+          loc,
+        ),
+        type: getF.sig.ret,
+        loc,
+      };
+      return {
+        kind: "seqExpr",
+        stmts: [{ kind: "varDecl", localId: receiver.id, init: target.obj, loc }],
+        result: read,
+        type: read.type,
+        loc,
+      };
+    }
     if (
       !target.field.startsWith("#") &&
       isJsSourceFile(ts.getSourceFileOfNode(blame)) &&

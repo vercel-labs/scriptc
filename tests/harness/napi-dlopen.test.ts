@@ -183,6 +183,25 @@ describe.skipIf(!hasCompiler)("Node-API addon loading (process.dlopen)", () => {
       expect(text).toContain("p3 prototype array=6 object=6");
       expect(text).toContain("p3 freeze kept=1 seal_del=0 still=1");
       expect(text).toContain("p3 boxed bigint=6 symbol=6");
+      // PR 4: functions, callbacks, this binding, errors and pending
+      // exceptions handled inside a callback and across the boundary.
+      expect(text).toContain("p4 add 5");
+      expect(text).toContain("p4 mul 42");
+      expect(text).toContain("p4 this true");
+      expect(text).toContain("p4 throw E_BOOM boom message true Error");
+      expect(text).toContain("p4 catch Error: kaboom");
+      // Requested-but-absent argument slots read undefined; the callback's
+      // this is converted as JavaScript's sloppy call does; eighteen nested
+      // callbacks unwind without recycling a live parent's scope.
+      expect(text).toContain("p4 pad argc=2 types=0/0");
+      expect(text).toContain("p4 thiskind 6 6 6 6");
+      expect(text).toContain("p4 nest 0");
+      // A coercion that throws reports its type status with the user's
+      // exception left pending, as Node does.
+      expect(text).toContain("p4 coerce_null status=2 pending=1");
+      expect(text).toContain("p4 coerce_undefined status=2 pending=1");
+      expect(text).toContain("p4 coerce_number status=6 pending=1");
+      expect(text).toContain("p4 coerce_string status=3 pending=1");
     }
   });
 
@@ -221,6 +240,21 @@ describe.skipIf(!hasCompiler)("Node-API addon loading (process.dlopen)", () => {
     expect(compiled.stdout).toBe(
       "driver error ERR_DLOPEN_FAILED Module did not self-register: '<addon>'.\n",
     );
+  });
+
+  test("a fatal exception is not catchable by the JavaScript caller", async () => {
+    const addon = buildShared("addon.c", "addon");
+    const { binary } = await compiledDriver();
+    const compiled = run(binary, [], { NAPI_MODE: "fatal", NAPI_ADDON: addon });
+    const oracle = nodeRun("fatal", addon);
+    // Node's fatal path escapes a surrounding try/catch, reports the error
+    // and exits with its uncaught code; the compiled program does the same.
+    expect(compiled.exitCode).toBe(1);
+    expect(oracle.exitCode).toBe(1);
+    expect(compiled.stdout).not.toContain("driver caught");
+    expect(oracle.stdout).not.toContain("driver caught");
+    expect(compiled.stderr).toContain("fatal boom");
+    expect(oracle.stderr).toContain("fatal boom");
   });
 
   test("flags 0 is the platform loader's error, as in Node", async () => {

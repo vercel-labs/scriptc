@@ -32,6 +32,45 @@ if (mode === "load") {
   console.log("driver loaded");
   console.log("driver accessor", accessorSets);
   console.log("driver node", process.version);
+  const api: any = module.exports;
+  if (typeof api.add === "function") {
+    console.log("p4 add", api.add(2, 3));
+    console.log("p4 mul", api.mul(6, 7));
+    const receiver = { tag: "r" };
+    console.log("p4 this", api.self.call(receiver) === receiver);
+    try {
+      api.boom();
+    } catch (error: any) {
+      console.log("p4 throw", error.code, error.message, error instanceof Error, error.name);
+    }
+    console.log(
+      "p4 catch",
+      String(
+        api.catchIt(() => {
+          throw new Error("kaboom");
+        }),
+      ),
+    );
+  }
+  if (typeof api.pad === "function") {
+    api.pad(1, 2);
+    console.log(
+      "p4 thiskind",
+      api.thisKind.call(5),
+      api.thisKind.call(null),
+      api.thisKind.call(undefined),
+      api.thisKind.call("s"),
+    );
+    console.log("p4 nest", api.nest(18, api.nest));
+  }
+} else if (mode === "fatal") {
+  process.dlopen(module, addon);
+  try {
+    (module.exports as any).fatal();
+    console.log("driver caught");
+  } catch {
+    console.log("driver caught");
+  }
 } else if (mode === "twice") {
   process.dlopen(module, addon);
   const again = { exports: {} };

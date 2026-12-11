@@ -779,8 +779,17 @@ function prepareRound(
       if (opts.sanitize) {
         return fail([targetRefusalDiag("wasm32-wasi", "--sanitize", entryLoc)]);
       }
-      if (ffi !== null) {
-        return fail([targetRefusalDiag("wasm32-wasi", "native FFI manifests", entryLoc)]);
+      if (ffi !== null && (ffi.systemLibraries.length > 0 || (ffi.frameworks?.length ?? 0) > 0)) {
+        // A wasm32-wasi module links its C dependencies as wasm objects and
+        // archives; there is no system library directory to resolve -l
+        // names against and no Darwin framework loader.
+        return fail([
+          targetRefusalDiag(
+            "wasm32-wasi",
+            "system libraries or frameworks in an FFI manifest (link the code into a wasm archive under 'libraries' instead)",
+            entryLoc,
+          ),
+        ]);
       }
       fenceSpeculativeWasiFunctions(lowered.module);
       const unavailable = moduleWasiUnavailableSurface(lowered.module);

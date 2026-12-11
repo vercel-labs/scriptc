@@ -57,4 +57,19 @@ describe("the link features of a program", () => {
     // X509Certificate's members: the tls unit now links the x509 unit.
     expect(on(holding({ kind: "secureCtx" }))).toEqual(["net", "http", "tls", "x509"]);
   });
+
+  test("an object model program links the dyn-invoke unit its json build calls", () => {
+    // A mutable buffer is an object model fact: the program names
+    // WebAssembly.Memory or resizes an ArrayBuffer. scr_json.c's object
+    // model build reads inherited descriptor members through
+    // scr_dyn_inherited_read (scr_dyn_invoke.c), and the program has no dyn
+    // feature of its own, so the object model links the unit itself.
+    const mod = holding(null);
+    const facts = { ...moduleRuntimeFeatures(mod), mutableBuffers: true };
+    const linked = executableLinkFeatures(mod, false, false, false, facts);
+    expect(linked).toMatchObject({ jsObjectModel: true, dynInvoke: true });
+    // A program without the fact links neither.
+    expect(executableLinkFeatures(mod)).toMatchObject({ dynInvoke: false });
+    expect(executableLinkFeatures(mod).jsObjectModel).toBeUndefined();
+  });
 });

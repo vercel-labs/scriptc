@@ -51,7 +51,7 @@ import {
 import { isJsSourceFile, locOf } from "../program.js";
 import { newFnCtx, own } from "./lowerer.js";
 import { appendImplicitUndefinedReturn } from "./function-returns.js";
-import { bufEncoding, knownBufEncoding } from "./containers/bytes.js";
+import { bufEncoding, knownBufEncoding, lowerEncodingArgument } from "./containers/bytes.js";
 import { tryLowerExpression } from "./expressions/try-lower-expression.js";
 import { sideEffectFreeOptionValue } from "./surfaces.js";
 import { lowerDynObjectLiteral } from "./expressions/object-literals.js";
@@ -718,6 +718,245 @@ function propMutatedSymbols(lowerer: Lowerer): Set<ts.Symbol> {
   return set;
 }
 
+/** Whether some module can read one of the five underscore stream hooks as
+ * an ordinary property: by name (`w._write`) or through a run-time key
+ * (`w[k]`), with a stream-rooted (or checked-dynamic, which could hold one)
+ * receiver. Only then does a reader observe the shadow value, so only then
+ * is an inline option callback lowered a second time as that shadow. Pure
+ * whole-program scan, computed on first ask — the propMutatedSymbols
+ * precedent. */
+function programReadsStreamHooksDynamically(lowerer: Lowerer): boolean {
+  if (lowerer.streamHookShadowsNeeded !== null) return lowerer.streamHookShadowsNeeded;
+  const hookNames = new Set(STREAM_HOOK_OPTION_KEYS.values());
+  let needed = false;
+  const streamish = (expr: ts.Expression): boolean => {
+    try {
+      const mapped = lowerer.mapTypeOf(lowerer.typeOf(expr));
+      // A slot with no static mapping (an `any` value, a type this pass does
+      // not map) could hold a stream at run time: count it so a probe of it
+      // still gets the readable shadow.
+      if (mapped === null || mapped === undefined) return true;
+      if (mapped.kind === "dyn") return true;
+      if (mapped.kind === "object")
+        return streamSidesOf(lowerer, lowerer.classes.get(mapped.className)) !== null;
+      if (mapped.kind === "union") {
+        const def = lowerer.unions.get(mapped.unionId);
+        return (
+          def?.arms.some(
+            (arm) =>
+              arm.kind === "dyn" ||
+              (arm.kind === "object" &&
+                streamSidesOf(lowerer, lowerer.classes.get(arm.className)) !== null),
+          ) ?? false
+        );
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  };
+  // Only a plain `=`, a destructuring target or `delete` consumes the
+  // member without reading its value; a compound assignment, `++` and every
+  // other use read it, and a read is what observes the shadow.
+  const isRead = (node: ts.Node): boolean => {
+    const parent = node.parent;
+    if (
+      ts.isBinaryExpression(parent) &&
+      parent.left === node &&
+      parent.operatorToken.kind === ts.SyntaxKind.EqualsToken
+    )
+      return false;
+    if (ts.isDeleteExpression(parent)) return false;
+    return true;
+  };
+  const keyOf = (node: ts.PropertyAccessExpression | ts.ElementAccessExpression): string | null => {
+    if (ts.isPropertyAccessExpression(node)) return node.name.text;
+    try {
+      return lowerer.foldedStringKeyOf(node.argumentExpression);
+    } catch {
+      return null;
+    }
+  };
+  // Reflective APIs read the same own properties as a member access. A
+  // keyed lookup observes the hook only for a hook name or a key the
+  // compiler cannot fold; the enumerating forms read every own property, so
+  // any stream-ish receiver reaches the hook. The spellings cover the
+  // `Object.prototype.hasOwnProperty.call(w, k)` shape too.
+  const KEYED_REFLECTIVE = new Set([
+    "Reflect.get",
+    "Reflect.has",
+    "Reflect.getOwnPropertyDescriptor",
+    "Object.hasOwn",
+    "Object.getOwnPropertyDescriptor",
+  ]);
+  const ENUMERATING_REFLECTIVE = new Set([
+    "Reflect.ownKeys",
+    "Object.keys",
+    "Object.values",
+    "Object.entries",
+    "Object.getOwnPropertyNames",
+  ]);
+  const keyReadsHook = (key: ts.Expression | undefined): boolean => {
+    if (key === undefined) return false;
+    try {
+      const folded = lowerer.foldedStringKeyOf(key);
+      if (folded !== null) return hookNames.has(folded);
+    } catch {
+      /* not a folded string: it may name a hook at run time */
+    }
+    return true;
+  };
+  /** The property path a binding element extracts, outermost first:
+   * `const { get: g }` is ["get"], `const { prototype: { get: g } }` is
+   * ["prototype", "get"]. A default (`= Reflect.get`) changes no path. */
+  const bindingProbePath = (element: ts.BindingElement): string[] | null => {
+    const name = element.propertyName ?? element.name;
+    if (!ts.isIdentifier(name)) return null;
+    const pattern = element.parent;
+    const parent = pattern?.parent;
+    if (parent !== undefined && ts.isBindingElement(parent)) {
+      const outer = bindingProbePath(parent);
+      return outer === null ? null : [...outer, name.text];
+    }
+    return [name.text];
+  };
+  /** The variable declaration a (possibly nested) binding element hangs
+   * from, whose initializer names the object being destructured. */
+  const bindingVariableOf = (element: ts.BindingElement): ts.VariableDeclaration | null => {
+    let pattern = element.parent;
+    for (;;) {
+      const parent = pattern?.parent;
+      if (parent !== undefined && ts.isBindingElement(parent)) {
+        pattern = parent.parent;
+        continue;
+      }
+      return parent !== undefined && ts.isVariableDeclaration(parent) ? parent : null;
+    }
+  };
+  /** The reflective global a callee names, following local aliases and
+   * destructuring (`const get = Reflect.get`, `const { get: g } = Reflect`,
+   * `const R = Reflect; R.get(...)`), or null for any other callee. */
+  const canonicalCallee = (expr: ts.Expression, depth = 0): string | null => {
+    if (depth > 6) return null;
+    if (ts.isIdentifier(expr)) {
+      if (expr.text === "Reflect" || expr.text === "Object") return expr.text;
+      try {
+        const declaration = lowerer.checker.getSymbolAtLocation(expr)?.valueDeclaration;
+        if (
+          declaration !== undefined &&
+          ts.isVariableDeclaration(declaration) &&
+          declaration.initializer !== undefined
+        )
+          return canonicalCallee(declaration.initializer, depth + 1);
+        if (declaration !== undefined && ts.isBindingElement(declaration)) {
+          const fromProperty = ((): string | null => {
+            const path = bindingProbePath(declaration);
+            const variable = bindingVariableOf(declaration);
+            if (path === null || variable === null || variable.initializer === undefined)
+              return null;
+            const base = canonicalCallee(variable.initializer, depth + 1);
+            return base === null ? null : [base, ...path].join(".");
+          })();
+          // A default (`const { hasOwn: owns = Reflect.hasOwn } = ...`) is
+          // the value the call takes when the property read is undefined.
+          const fromDefault =
+            declaration.initializer === undefined
+              ? null
+              : canonicalCallee(declaration.initializer, depth + 1);
+          if (fromProperty !== null || fromDefault !== null) return fromProperty ?? fromDefault;
+        }
+      } catch {
+        return null;
+      }
+      return null;
+    }
+    if (ts.isPropertyAccessExpression(expr)) {
+      const base = canonicalCallee(expr.expression, depth + 1);
+      return base === null ? null : `${base}.${expr.name.text}`;
+    }
+    return null;
+  };
+  const callReadsHooks = (call: ts.CallExpression): boolean => {
+    const args = call.arguments.nodes;
+    // `w.hasOwnProperty("_write")` (and propertyIsEnumerable): the receiver
+    // owns the method, so no global spelling is involved.
+    if (
+      ts.isPropertyAccessExpression(call.expression) &&
+      (call.expression.name.text === "hasOwnProperty" ||
+        call.expression.name.text === "propertyIsEnumerable")
+    ) {
+      return streamish(call.expression.expression) && keyReadsHook(args[0]);
+    }
+    const callee = canonicalCallee(call.expression) ?? ts.getTextOfNode(call.expression);
+    // `Object.assign({}, w)` copies every own enumerable property of each
+    // source; the target is not the receiver that matters.
+    if (callee === "Object.assign") return args.slice(1).some((arg) => streamish(arg));
+    const receiver = args[0];
+    if (receiver === undefined || !streamish(receiver)) return false;
+    if (KEYED_REFLECTIVE.has(callee)) return keyReadsHook(args[1]);
+    if (callee.endsWith(".hasOwnProperty.call") || callee.endsWith(".propertyIsEnumerable.call"))
+      return keyReadsHook(args[1]);
+    if (ENUMERATING_REFLECTIVE.has(callee)) return true;
+    return false;
+  };
+  for (const sf of lowerer.program.getImplementationSourceFiles()) {
+    if (sf.isDeclarationFile) continue;
+    const walk = (node: ts.Node): void => {
+      if (needed) return;
+      if (
+        (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) &&
+        isRead(node)
+      ) {
+        const key = keyOf(node);
+        if ((key === null || hookNames.has(key)) && streamish(node.expression)) {
+          needed = true;
+          return;
+        }
+      } else if (ts.isBindingElement(node)) {
+        // `const { _write } = stream` reads the member too, without a
+        // member-access node; the receiver's type is not worth resolving —
+        // a binding named a hook is rare enough to count conservatively.
+        const name = node.propertyName ?? node.name;
+        if ((ts.isIdentifier(name) || ts.isStringLiteral(name)) && hookNames.has(name.text)) {
+          needed = true;
+          return;
+        }
+      } else if (ts.isCallExpression(node)) {
+        if (callReadsHooks(node)) {
+          needed = true;
+          return;
+        }
+      } else if (
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind === ts.SyntaxKind.InKeyword
+      ) {
+        // `"key" in w` asks whether the property is present; a stream's
+        // hooks live in its state, so the shadow is what makes them answer.
+        if (streamish(node.right) && keyReadsHook(node.left)) {
+          needed = true;
+          return;
+        }
+      } else if (ts.isForInStatement(node)) {
+        // `for (const k in w)` enumerates the own enumerable properties.
+        if (streamish(node.expression)) {
+          needed = true;
+          return;
+        }
+      } else if (ts.isSpreadAssignment(node)) {
+        // `{ ...w }` copies every own enumerable property.
+        if (streamish(node.expression)) {
+          needed = true;
+          return;
+        }
+      }
+      ts.forEachChild(node, walk);
+    };
+    walk(sf);
+  }
+  lowerer.streamHookShadowsNeeded = needed;
+  return needed;
+}
+
 /** Follows a non-literal options argument to its compile-time object
  * literal: a chain of const-declared, initialized variables ending at an
  * object literal (`const opts = { read() {} }; new Readable(opts)`).
@@ -1217,10 +1456,14 @@ function parseStreamOptions(
           name,
           lowerStreamCallback(lowerer, name, fnNode, thisType, tuple, writesValues),
         );
-        if (STREAM_HOOK_OPTION_KEYS.has(name)) {
+        if (STREAM_HOOK_OPTION_KEYS.has(name) && programReadsStreamHooksDynamically(lowerer)) {
           // The method is an own function value in Node. Lower it once more
           // as an ordinary function (its call-site receiver is `this`) for
           // the read; the machinery keeps the stream-bound callback above.
+          // Nothing can observe that value unless some module reads the
+          // hook, and lowering it unconditionally charged every nested
+          // stream-constructor body twice per level (exponential frontend
+          // work): the whole-program read scan decides.
           const value = lowerer.coerceToExpected(lowerer.lowerLambda(fnNode, true), DYN);
           const local = lowerer.declareHiddenLocal("%hookShadow", DYN);
           out.valueDecls.push({ kind: "varDecl", localId: local.id, init: value, loc });
@@ -9437,12 +9680,12 @@ export function lowerStreamMethodCall(
         "one literal encoding is the supported form",
       );
     }
-    const enc = bufEncoding(lowerer, "setEncoding", args[0]!);
+    const enc = lowerEncodingArgument(lowerer, args[0]!);
     const receiver = streamReceiverExpr(lowerer, access.expression);
     return {
       kind: "libCall",
       fn: "readable.setEncoding",
-      args: [receiver, strLit(enc, loc)],
+      args: [receiver, enc],
       type: receiver.type,
       loc,
     };

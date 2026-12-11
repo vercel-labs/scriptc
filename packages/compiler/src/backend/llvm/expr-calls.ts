@@ -10,6 +10,7 @@ import {
   isFfiContextParam,
   isFfiReleaseParam,
   isRefCounted,
+  typeEquals,
   typeKey,
   type IrExpr,
   type IrFunction,
@@ -18,7 +19,7 @@ import {
 } from "../../ir/ir.js";
 import { DYN_KIND } from "./dyn.js";
 import { liveRefView } from "./expr-stream-bridges.js";
-import { typedRefConstructor, vAdapters } from "./shapes.js";
+import { arrElemInit, arrOps, typedRefConstructor, traceArg, vAdapters } from "./shapes.js";
 import { INT32_ABI_SUFFIX, SCALAR_UNION_RESULT } from "./int32-abi.js";
 import { dispatchesCall, INTEGER_DISPATCH_SUFFIX } from "./integer-clones.js";
 import {
@@ -52,6 +53,7 @@ import {
 import { LlvmUnsupportedError } from "./unsupported.js";
 import type { LlvmEmitterContext, ExprOf, LlValue } from "./expr-context.js";
 import {
+  llvmCommentText,
   CLOSURE_KIND,
   f64Lit,
   ffiNativeTypeLl,
@@ -89,6 +91,52 @@ function provenInt32Bits(host: LlvmEmitterContext, value: LlValue, expr: IrExpr)
   const bits = host.B.tmp();
   host.B.line(`${bits} = trunc i64 ${integer.name} to i32`);
   return bits;
+}
+
+/** An identity array conversion (IR arrayRetype): every element of the
+ * source array already is the arm `tag` of union `unionId`, so where the
+ * union's values are the arm pointers themselves and the two arrays keep
+ * identical element slots and cycle capability, the very same array is the
+ * result — the erased cast Node.js performs — and its element ops become
+ * the union's shape dispatch, so an arm written through that view releases
+ * correctly. Every other case calls the fallback helper and copies. */
+export function emitArrayRetype(
+  host: LlvmEmitterContext,
+  e: IrExpr & { kind: "arrayRetype" },
+): LlValue {
+  const src = e.value;
+  const to = e.type;
+  const arms = host.unionsById.get(e.unionId)?.arms;
+  const toElem = to.kind === "array" ? to.elem : null;
+  let share = false;
+  if (src.type.kind === "array" && toElem !== null && host.nullableUnions.get(e.unionId)) {
+    const from = src.type.elem;
+    const arm = arms?.[e.tag];
+    share =
+      arm !== undefined &&
+      typeEquals(arm, from) &&
+      // One reference storage kind: a compact class array is never a
+      // record union's array.
+      arrElemInit(host.shapeHost, from).kind === arrElemInit(host.shapeHost, toElem).kind &&
+      // The array's cycle capability is fixed at allocation, so the union
+      // and the element type must agree on whether elements carry a cycle
+      // header.
+      (traceArg(host.shapeHost, from) === null) === (traceArg(host.shapeHost, toElem) === null);
+  }
+  if (!share || toElem === null)
+    return emitCallExpr(host, {
+      kind: "call",
+      callee: e.fallback,
+      args: [src],
+      type: to,
+      loc: e.loc,
+    });
+  const value = host.emitExpr(src);
+  host.declare(`declare void @scr_arr_retype_ops(ptr, ptr)`);
+  host.B.line(
+    `call void @scr_arr_retype_ops(ptr ${value.name}, ptr ${arrOps(host.shapeHost, toElem)})`,
+  );
+  return host.own({ name: host.retainHeap(value.name, src.type), type: to });
 }
 
 export function emitCallExpr(
@@ -747,10 +795,12 @@ export function emitCallExpr(
             const len = B.tmp();
             const data = B.tmp();
             B.line(`${lenPtr} = getelementptr inbounds %ScrStr, ptr ${arg.name}, i64 0, i32 1`);
-            B.line(`${len} = load i64, ptr ${lenPtr}`);
-            B.line(`${data} = getelementptr inbounds i8, ptr ${arg.name}, i64 24`);
-            nativeParamTypes.push("ptr", "i64");
-            nativeArgs.push(`ptr ${data}`, `i64 ${len}`);
+            B.line(`${len} = load ${host.sizeType}, ptr ${lenPtr}`);
+            B.line(
+              `${data} = getelementptr inbounds i8, ptr ${arg.name}, i64 ${host.abiOffset(24, 12)}`,
+            );
+            nativeParamTypes.push("ptr", host.sizeType);
+            nativeArgs.push(`ptr ${data}`, `${host.sizeType} ${len}`);
             break;
           }
           case "bytes":
@@ -764,12 +814,16 @@ export function emitCallExpr(
             const len = B.tmp();
             const dataPtr = B.tmp();
             const data = B.tmp();
-            B.line(`${lenPtr} = getelementptr inbounds i8, ptr ${arg.name}, i64 8`);
-            B.line(`${len} = load i64, ptr ${lenPtr}`);
-            B.line(`${dataPtr} = getelementptr inbounds i8, ptr ${arg.name}, i64 24`);
+            B.line(
+              `${lenPtr} = getelementptr inbounds i8, ptr ${arg.name}, i64 ${host.abiOffset(8, 4)}`,
+            );
+            B.line(`${len} = load ${host.sizeType}, ptr ${lenPtr}`);
+            B.line(
+              `${dataPtr} = getelementptr inbounds i8, ptr ${arg.name}, i64 ${host.abiOffset(24, 12)}`,
+            );
             B.line(`${data} = load ptr, ptr ${dataPtr}`);
-            nativeParamTypes.push("ptr", "i64");
-            nativeArgs.push(`ptr ${data}`, `i64 ${len}`);
+            nativeParamTypes.push("ptr", host.sizeType);
+            nativeArgs.push(`ptr ${data}`, `${host.sizeType} ${len}`);
             break;
           }
         }
@@ -940,7 +994,7 @@ export function emitCallExpr(
         const capp = B.tmp();
         B.line(`${caps} = getelementptr inbounds %ScrClosure, ptr ${c}, i64 1 ; caps`);
         B.line(
-          `${capp} = getelementptr inbounds ptr, ptr ${caps}, ${host.sizeType} ${index} ; caps[${index}]`,
+          `${capp} = getelementptr inbounds ptr, ptr ${caps}, ${host.sizeType} ${index} ; caps[${llvmCommentText(index)}]`,
         );
         B.line(`store ptr ${retained}, ptr ${capp}`);
         if (i === 0 && e.adapts === true && target.captures?.[0]?.type.kind === "dyn") {
@@ -1602,7 +1656,7 @@ export function emitCallExpr(
       B.line(
         `${fnp} = getelementptr inbounds %${mangleVtStruct(meta.root.def.name)}, ptr ${vt}, i64 0, i32 ${slotIdx + 1}`,
       );
-      B.line(`${fn} = load ptr, ptr ${fnp} ; ${e.method}`);
+      B.line(`${fn} = load ptr, ptr ${fnp} ; ${llvmCommentText(e.method)}`);
       const argList = args
         .map((a, i) => `${host.llType(slot.fn.params[i]!.type)} ${a.name}`)
         .join(", ");

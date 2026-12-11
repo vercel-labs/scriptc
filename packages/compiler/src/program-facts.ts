@@ -269,6 +269,20 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     lowererFields: ["socketEncodingReachable"],
   },
   {
+    name: "stdin-encoding-reachable",
+    file: `${SRC}/frontend/lowering/builtins/process.ts`,
+    symbol: "stdinEncodingReachable",
+    source: "symbols",
+    scope: "program",
+    setBy:
+      "a `setEncoding` call whose receiver resolves to process.stdin (spelled, imported, or a const alias)",
+    gates:
+      "the chunk type of every inline, unannotated process.stdin `data` listener: `Buffer | string` checked-dynamic instead of Buffer",
+    narrower: "the listener's own stream, which is always the one process.stdin",
+    tracked: null,
+    lowererFields: ["stdinEncodingReachable"],
+  },
+  {
     name: "unix-listen-reachable",
     file: `${SRC}/frontend/lowering/lower-server.ts`,
     symbol: "unixListenReachable",
@@ -293,6 +307,19 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     narrower: "none wanted: a closed-world fact about two host members",
     tracked: "designs/host-patching",
     lowererFields: ["patchesStdio"],
+  },
+  {
+    name: "patches-hrtime",
+    file: `${SRC}/frontend/lowering/builtins/process.ts`,
+    symbol: "programPatchesHrtime",
+    source: "symbols",
+    scope: "program",
+    setBy: "an assignment to or delete of `process.hrtime` or `process.hrtime.bigint`",
+    gates:
+      "a direct `process.hrtime.bigint()` call site lowers to the typed builtin; when set, every such site takes the dynamic call so a replacement is honoured",
+    narrower: "none wanted: a closed-world fact about two host members",
+    tracked: "designs/host-patching",
+    lowererFields: ["patchesHrtime"],
   },
   {
     name: "reads-exit-code",
@@ -747,6 +774,21 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     tracked: "pi-decisions DECISIONS.md 2026-11-09, the integrity flag rulings",
     lowererFields: ["computedEnvironmentWrite"],
   },
+  {
+    name: "stream-hook-shadows",
+    file: `${SRC}/frontend/lowering/lower-stream.ts`,
+    symbol: "programReadsStreamHooksDynamically",
+    source: "types",
+    scope: "program",
+    setBy:
+      "a read of one of the five underscore stream hooks on a stream-rooted or checked-dynamic receiver, by name or through a run-time key, or through a keyed or enumerating reflective probe (`Reflect.get`, `Object.keys`, `hasOwnProperty.call`, ...)",
+    gates:
+      "an inline stream-constructor option callback for that hook is lowered a second time as the readable hook shadow, so an `in` or a property read on the instance observes it",
+    narrower:
+      "the hook name and the receiver whose value the callback reaches, by escape analysis of the callback value; today any hook read anywhere in the program arms every inline option callback",
+    tracked: null,
+    lowererFields: ["streamHookShadowsNeeded"],
+  },
 ];
 
 /** Why a whole-program scan decides no registered fact.
@@ -791,6 +833,12 @@ const decides = (site: string, count: number, fact: string): ProgramScan =>
   scan(site, count, "fact", "", fact);
 
 export const PROGRAM_SCANS: readonly ProgramScan[] = [
+  scan(
+    "frontend/lowering/lower-calls.ts#membersWithReceiverReadingValues",
+    1,
+    "discovery",
+    "every member name whose stored function values can read their call receiver (a method, a non-arrow function spelling `this`, a reference, including one assigned after construction through a property or a const-keyed element access, under a plain, literal or constant-computed key the checker can name), which decides whether a call through that field name keeps the checked union dispatch; a computed key the checker cannot name can carry any member, and keeps the checked dispatch for every name; one pass, cached per lowering pass",
+  ),
   scan(
     "frontend/program.ts#voidCallResultReadDiags7",
     1,
@@ -852,8 +900,14 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     "closed-world",
     "whether one binding is never read",
   ),
+  decides(
+    "frontend/lowering/lower-stream.ts#programReadsStreamHooksDynamically",
+    1,
+    "stream-hook-shadows",
+  ),
   decides("frontend/lowering/builtins/process.ts#programReadsExitCode", 1, "reads-exit-code"),
   decides("frontend/lowering/builtins/process.ts#programPatchesStdio", 1, "patches-stdio"),
+  decides("frontend/lowering/builtins/process.ts#programPatchesHrtime", 1, "patches-hrtime"),
   scan(
     "frontend/lowering/builtins/process.ts#programMentionsVersions",
     2,
@@ -1043,6 +1097,11 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     "socket-encoding-reachable",
   ),
   decides("frontend/lowering/lower-server.ts#unixListenReachable", 2, "unix-listen-reachable"),
+  decides(
+    "frontend/lowering/builtins/process.ts#stdinEncodingReachable",
+    2,
+    "stdin-encoding-reachable",
+  ),
   scan(
     "frontend/lowering/lower-shared-modules.ts#sharedModulePlans",
     1,

@@ -12,7 +12,7 @@ import {
 } from "../../ir/ir.js";
 import type { IrLibFn } from "../../ir/ir.js";
 import type { LlvmEmitterContext, LibCallExpr, LlValue } from "./expr-context.js";
-import { f64Lit } from "./common.js";
+import { llvmCommentText, f64Lit } from "./common.js";
 import { mockTimerSym } from "./lib-shared.js";
 import { FN_ATTRS } from "./shapes.js";
 import { registerReplay } from "./emit-journal.js";
@@ -657,7 +657,7 @@ function boundCallbackThunk(host: LlvmEmitterContext, cbT: IrType & { kind: "fun
   const params = cbT.params.map((p, i) => `${host.llType(p)} %a${i}`);
   const call = `call ${ret} %fn(${["ptr %cb", ...params].join(", ")})`;
   host.resolveThunkDefs.push(
-    `define internal ${ret} @${sym}(${["ptr %self", ...params].join(", ")}) ${FN_ATTRS} { ; AsyncLocalStorage-bound callback ${typeKey(cbT)}`,
+    `define internal ${ret} @${sym}(${["ptr %self", ...params].join(", ")}) ${FN_ATTRS} { ; AsyncLocalStorage-bound callback ${llvmCommentText(typeKey(cbT))}`,
     `entry:`,
     `  %cb = call ptr @scr_als_bound_target(ptr %self)`,
     `  %prev = call ptr @scr_als_bound_enter(ptr %self)`,
@@ -797,7 +797,12 @@ export function emitProcessLibCall(host: LlvmEmitterContext, e: LibCallExpr): Ll
     B.line(`${t} = call ptr @scr_stdin_next_chunk()`);
     return host.own({ name: t, type: e.type });
   }
-  if (e.fn === "stdin.onData" || e.fn === "stdin.onEnd" || e.fn === "stdin.onError") {
+  if (
+    e.fn === "stdin.onData" ||
+    e.fn === "stdin.onDataDyn" ||
+    e.fn === "stdin.onEnd" ||
+    e.fn === "stdin.onError"
+  ) {
     // A stdin listener is a consumer: the loop watches fd 0 and stays
     // alive until EOF, so main must run it. The callback MOVES in.
     host.usesTimers = true;
@@ -810,6 +815,18 @@ export function emitProcessLibCall(host: LlvmEmitterContext, e: LibCallExpr): Ll
     if (e.fn === "stdin.onEnd") {
       host.declare(`declare void @scr_stdin_on_end(ptr, i1 zeroext)`);
       B.line(`call void @scr_stdin_on_end(ptr ${cb.name}, i1 ${once.name})`);
+      return { name: "", type: e.type };
+    }
+    if (e.fn === "stdin.onDataDyn") {
+      // The chunk is a checked-dynamic value either way: bytes box as the
+      // Buffer the stream carries before setEncoding, the decoded text as
+      // a string after it (the two delivery slots the runtime fills).
+      host.declare(`declare void @scr_stdin_on_data_dyn(ptr, ptr, ptr, i1 zeroext)`);
+      const bytesThunk = host.childDataDynThunkFor("bytes");
+      const strThunk = host.childDataDynThunkFor("str");
+      B.line(
+        `call void @scr_stdin_on_data_dyn(ptr ${cb.name}, ptr @${bytesThunk}, ptr @${strThunk}, i1 ${once.name})`,
+      );
       return { name: "", type: e.type };
     }
     // A string listener takes the setEncoding-decoded chunk.

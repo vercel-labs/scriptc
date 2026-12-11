@@ -37,6 +37,11 @@ export const arraySignatures = defineLibFnSignatures({
   /** `value instanceof C` for a dyn value and a class that extends Array
    * (its name, a literal). */
   "array.dynIsClass": { argTypes: [DYN, STRING], result: BOOL },
+  /** `value instanceof C` for a dyn value and a function-local class that
+   * extends Array, whose evaluations create distinct classes: the class's
+   * name (a literal) and the class value of the test's evaluation, compared
+   * with the class value the instance carries. */
+  "array.dynIsClassValue": { argTypes: [DYN, STRING, null], result: BOOL },
   // The value of the foreign element (SCR_ARR_FOREIGN) at args[1] of an
   // array (args[0], any element type); callers test the element state
   // first. Borrowed; never throws.

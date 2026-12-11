@@ -737,6 +737,11 @@ void scr_stdin_on_data_str(ScrClosure *cb /*moves*/, void (*fn)(ScrClosure *, Sc
   scr_stdin_add_data(cb, NULL, fn, SCR_STDIN_DATA_STRING, once);
 }
 
+void scr_stdin_on_data_dyn(ScrClosure *cb /*moves*/, void (*fn)(ScrClosure *, ScrBytes *),
+                           void (*str_fn)(ScrClosure *, ScrStr *), bool once) {
+  scr_stdin_add_data(cb, fn, str_fn, SCR_STDIN_DATA_DYN, once);
+}
+
 static void scr_stdin_encoding_teardown(void) {
   scr_str_release(scr_stdin_encoding);
   scr_stdin_encoding = NULL;
@@ -1091,7 +1096,15 @@ static void scr_stdin_service(void) {
 #else
   struct pollfd pfd = {0 /* stdin */, POLLIN, 0};
   int rc = poll(&pfd, 1, 0);
-  if (rc <= 0 || !(pfd.revents & (POLLIN | POLLHUP | POLLERR))) return;
+  if (rc <= 0 || !(pfd.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) return;
+  if (pfd.revents & POLLNVAL) {
+    /* The descriptor is closed — a daemon or wrapper launched the program
+     * with `<&-`. poll answers POLLNVAL immediately on every call, so the
+     * stream must end here: Node's stdin emits 'end' and lets the loop
+     * exit instead of spinning at 100% CPU. */
+    scr_stdin_reached_eof();
+    return;
+  }
 #endif
   char buf[65536];
   ssize_t n = read(0, buf, sizeof buf);

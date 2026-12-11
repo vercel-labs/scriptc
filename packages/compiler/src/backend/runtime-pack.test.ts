@@ -340,6 +340,65 @@ describe("runtime pack manifests", () => {
     expect(plain).toMatchObject({ jsObjectModel: false, dynTier: false, bigintBytes: false });
   });
 
+  test("an object model program links the dyn-invoke unit its json build calls", async () => {
+    // scr_json.c's SCR_JS_OBJECT_MODEL build reads a descriptor handle's
+    // inherited members through scr_dyn_inherited_read, which scr_dyn_invoke.c
+    // defines. That unit's predicate is dynInvoke, nativeFetch or nodeIsland,
+    // and a program can reach the object model with none of them: every
+    // program that names the WebAssembly global arms the mutable-buffer
+    // registry, and the object model build follows from that fact. Without
+    // the unit the link fails with an undefined reference to
+    // scr_dyn_inherited_read.
+    const { manifest } = await fixture();
+    const release = manifest.flavors.release;
+    if (release === undefined) throw new Error("fixture has no release flavor");
+    const pack: RuntimePackManifest = {
+      ...manifest,
+      flavors: {
+        ...manifest.flavors,
+        release: {
+          ...release,
+          runtime_units: [
+            ...release.runtime_units,
+            {
+              source: "scr_dyn_invoke.c",
+              predicate: { any: ["dynInvoke", "nativeFetch", "nodeIsland"] },
+              variants: [
+                {
+                  id: "default",
+                  when: {},
+                  defines: [],
+                  path: "artifacts/dynInvoke.o",
+                  sha256: "dynInvoke",
+                  size: 1,
+                },
+                {
+                  id: "js-om",
+                  when: { jsObjectModel: true },
+                  defines: ["SCR_JS_OBJECT_MODEL"],
+                  path: "artifacts/dynInvoke-jsom.o",
+                  sha256: "dynInvokeJsom",
+                  size: 1,
+                },
+              ],
+            },
+          ],
+        },
+      },
+    };
+    const objectModel = selectRuntimePackArtifacts(
+      pack,
+      { ...BASE, mutableBuffers: true },
+      "release",
+    );
+    expect(objectModel.runtime.map((variant) => variant.path)).toContain(
+      "artifacts/dynInvoke-jsom.o",
+    );
+    // A program without the object model links neither variant.
+    const plain = selectRuntimePackArtifacts(pack, BASE, "release");
+    expect(plain.runtime.map((variant) => variant.path)).not.toContain("artifacts/dynInvoke.o");
+  });
+
   test("the tty color tables serve the stream methods and the console unit", () => {
     // scr_tty_colors.c is one unit with three callers: the stream object's
     // getColorDepth/hasColors (events + ttyColors), a Console built with
@@ -1196,7 +1255,7 @@ describe("runtime pack Intl capability", () => {
   test("a pack without ICU refuses Intl by target and names the packs that provide it", async () => {
     const { manifest } = await fixture(MACOS_ARM64_TARGET);
     expect(() => selectRuntimePackArtifacts(manifest, { ...BASE, intl: true }, "release")).toThrow(
-      /the macos-arm64 runtime pack has no Intl support: it carries no ICU, and only the linux-x64-gnu and macos-arm64 packs \(@scriptc\/runtime-linux-x64-gnu, @scriptc\/runtime-darwin-arm64\) provide Intl/,
+      /the macos-arm64 runtime pack has no Intl support: it carries no ICU, and only the linux-x64-gnu, macos-arm64 and macos-x64 runtime packs \(@scriptc\/runtime-linux-x64-gnu, @scriptc\/runtime-darwin-arm64, @scriptc\/runtime-darwin-x64\) provide Intl/,
     );
   });
 

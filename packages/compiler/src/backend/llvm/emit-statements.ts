@@ -369,7 +369,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
             ? (emitter.declare(`declare ptr @scr_box_new(i32)`), `call ptr @scr_box_new(i32 3)`)
             : boxNewCall(emitter.shapeHost, b.type);
         const box = B.tmp();
-        B.line(`${box} = ${boxNew} ; let ${b.local!.name} (boxed)`);
+        B.line(`${box} = ${boxNew} ; let ${llvmCommentText(b.local!.name)} (boxed)`);
         B.line(`store ptr ${box}, ptr ${b.slot}`);
         emitter.scopes[emitter.scopes.length - 1]!.push({
           slot: b.slot,
@@ -799,7 +799,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
           if (acc === "ref" && isRefCounted(elem)) {
             const old = B.tmp();
             B.line(`${old} = inttoptr i64 ${raw} to ptr`);
-            emitter.releaseHeap(old, elem);
+            emitter.releaseArrayElem(arr.name, old, elem);
           }
         }
         B.br(done);
@@ -1533,7 +1533,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       if (integerLoop) {
         integerSlot = B.slot();
         B.entryAllocas.push(
-          `${integerSlot} = alloca ${emitter.sizeType} ; integer induction ${emitter.currentLocals.get(integerLoop.localId)!.name}`,
+          `${integerSlot} = alloca ${emitter.sizeType} ; integer induction ${llvmCommentText(emitter.currentLocals.get(integerLoop.localId)!.name)}`,
         );
         let start = "0";
         if (integerArrayLoop && s.init?.kind === "varDecl" && s.init.init) {
@@ -1558,7 +1558,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       } else if (countedLoop) {
         integerSlot = B.slot();
         B.entryAllocas.push(
-          `${integerSlot} = alloca i64 ; integer induction ${emitter.currentLocals.get(countedLoop.localId)!.name}`,
+          `${integerSlot} = alloca i64 ; integer induction ${llvmCommentText(emitter.currentLocals.get(countedLoop.localId)!.name)}`,
         );
         const start = emitCountedStart(emitter, countedLoop.start);
         B.line(`store i64 ${start}, ptr ${integerSlot}`);
@@ -1574,7 +1574,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         for (const follower of countedLoop.followers) {
           const slot = B.slot();
           B.entryAllocas.push(
-            `${slot} = alloca i64 ; integer induction ${emitter.currentLocals.get(follower.localId)!.name}`,
+            `${slot} = alloca i64 ; integer induction ${llvmCommentText(emitter.currentLocals.get(follower.localId)!.name)}`,
           );
           const followerStart = emitCountedStart(emitter, follower.start);
           B.line(`store i64 ${followerStart}, ptr ${slot}`);
@@ -1591,7 +1591,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         for (const counter of [pairedLoop.low, pairedLoop.high]) {
           const slot = B.slot();
           B.entryAllocas.push(
-            `${slot} = alloca i64 ; integer induction ${emitter.currentLocals.get(counter.localId)!.name}`,
+            `${slot} = alloca i64 ; integer induction ${llvmCommentText(emitter.currentLocals.get(counter.localId)!.name)}`,
           );
           const start = emitCountedStart(emitter, counter.start);
           B.line(`store i64 ${start}, ptr ${slot}`);
@@ -1631,7 +1631,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
           const fresh = B.tmp();
           const old = B.tmp();
           B.line(
-            `${fresh} = ${boxNewCall(emitter.shapeHost, local.type)} ; per-iteration ${local.name}`,
+            `${fresh} = ${boxNewCall(emitter.shapeHost, local.type)} ; per-iteration ${llvmCommentText(local.name)}`,
           );
           B.line(`${old} = load ptr, ptr ${slot}`);
           const val = emitter.boxGet(old, local.type);
@@ -2073,7 +2073,9 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         // fresh const binding. The box takes ownership of a ref element's
         // +1 and is released with the iteration's scope.
         const box = B.tmp();
-        B.line(`${box} = ${boxNewCall(emitter.shapeHost, elem)} ; per-iteration ${localInfo.name}`);
+        B.line(
+          `${box} = ${boxNewCall(emitter.shapeHost, elem)} ; per-iteration ${llvmCommentText(localInfo.name)}`,
+        );
         emitter.boxSet(box, elem, cur);
         B.line(`store ptr ${box}, ptr ${slot}`);
         emitter.scopes[emitter.scopes.length - 1]!.push({ slot, type: elem, boxed: true });
@@ -2424,7 +2426,7 @@ function storeIntegerTemp(
   let slot = emitter.integerTemps.get(localId)?.slot;
   if (slot === undefined) {
     slot = B.slot();
-    B.entryAllocas.push(`${slot} = alloca i64 ; integer ${local.name}`);
+    B.entryAllocas.push(`${slot} = alloca i64 ; integer ${llvmCommentText(local.name)}`);
   }
   B.line(`store i64 ${widenInteger(emitter, v.integer)}, ptr ${slot}`);
   emitter.integerTemps.set(localId, {
@@ -2596,7 +2598,9 @@ export function emitSwitch(emitter: LlEmitter, s: IrStmt & { kind: "switch" }): 
       if (stmt.kind !== "varDecl") continue;
       const local = emitter.currentLocals.get(stmt.localId)!;
       if (local.boxed || isRefCounted(local.type)) {
-        B.line(`store ptr null, ptr %${mangleLocal(local.id)} ; case-scoped ${local.name}`);
+        B.line(
+          `store ptr null, ptr %${mangleLocal(local.id)} ; case-scoped ${llvmCommentText(local.name)}`,
+        );
       }
     }
   }
@@ -3109,7 +3113,7 @@ function emitSpeculativeLoop(
   for (const id of plan.locals.keys()) {
     const shadow = B.slot();
     B.entryAllocas.push(
-      `${shadow} = alloca i64 ; speculative integer ${emitter.currentLocals.get(id)?.name ?? id}`,
+      `${shadow} = alloca i64 ; speculative integer ${llvmCommentText(emitter.currentLocals.get(id)?.name ?? id)}`,
     );
     const entry = entries.get(id);
     if (entry !== undefined) {
@@ -3594,7 +3598,7 @@ function emitProvenLoop(
   for (const [id, range] of plan.locals) {
     const shadow = B.slot();
     B.entryAllocas.push(
-      `${shadow} = alloca i64 ; integer ${emitter.currentLocals.get(id)?.name ?? id}`,
+      `${shadow} = alloca i64 ; integer ${llvmCommentText(emitter.currentLocals.get(id)?.name ?? id)}`,
     );
     const value = B.tmp(),
       integer = B.tmp();

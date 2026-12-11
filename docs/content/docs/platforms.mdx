@@ -104,7 +104,7 @@ hello, world
 
 Without `-o`, the module is written to `.scriptc/hello.wasm`. `scriptc run` runs it with Node.js's WASI implementation, so it needs Node.js 24 or later on your `PATH`. It passes through stdio and environment variables, makes the current directory available as `/`, and maps the host's temporary directory to `/tmp`. You can run a built module in any other WASI Preview 1 runtime too.
 
-WASI modules support the same language features as native executables, including async functions, promises, generators, timers, stdin and readline, and filesystem callbacks and promises. WASI Preview 1 has no sockets, process spawning, signals, network interfaces, or file watching, so networking and `fetch`, child processes, signal APIs, `os.networkInterfaces()`, the `os` host facts without a WASI equivalent (`cpus()`, `hostname()`, `freemem()`, `loadavg()`, `uptime()`, `getPriority()`), and `fs.watch` fail the build with `SC3002`. `--sanitize` and native FFI aren't available for WASI.
+WASI modules support the same language features as native executables, including async functions, promises, generators, timers, stdin and readline, and filesystem callbacks and promises. WASI Preview 1 has no sockets, process spawning, signals, network interfaces, or file watching, so networking and `fetch`, child processes, signal APIs, `os.networkInterfaces()`, the `os` host facts without a WASI equivalent (`cpus()`, `hostname()`, `freemem()`, `loadavg()`, `uptime()`, `getPriority()`), and `fs.watch` fail the build with `SC3002`. `--sanitize` isn't available for WASI. A [Native FFI](/docs/ffi) manifest links wasm32 objects and archives from its `libraries` into the module; `system_libraries` and `frameworks` are rejected with `SC3002`.
 
 To build a module that a web or native application calls into, see [WebAssembly Modules](/docs/wasm).
 
@@ -141,7 +141,7 @@ The library profile declares the exported functions, the host callbacks the libr
 
 Runtime packs differ in the native code they carry, and a program that needs a capability its pack omits fails the build with `SC3002`. The one difference in the supported targets is `Intl`.
 
-`Intl` is implemented over ICU. The `linux-x64-gnu` pack builds ICU into the pack. The arm64 macOS pack links no ICU at all: macOS ships libicucore, the same ICU 78 C API under plain names, so the runtime opens it and calls through resolved entry points. Both packs install `icudt78l.dat` beside an executable that uses `Intl`: on Linux the pack's ICU reads it, and on macOS the runtime installs it over the library's own data (macOS carries an older data release), so a macOS binary prints what the Linux one prints. A macOS whose library is a different ICU major version, or an executable whose data file is missing, gets a named error instead of another release's formats. The `intl.` fast paths that need no ICU — `NumberFormat` for `en-US` without options and the grapheme segmenter that string width and length use — work in every pack. Everything else under `Intl` is ICU-backed.
+`Intl` is implemented over ICU. The `linux-x64-gnu` and macOS packs build the pinned ICU 78.3 release into the pack. The macOS packs link that copy rather than calling the macOS library, so an Intl format prints what Node prints on every macOS release, including releases whose system ICU is an older major; a pack that took ICU from the host instead would refuse a host whose major differs, by name. Every pack that answers `Intl` installs `icudt78l.dat` beside an executable that uses it, the same 18.7 MiB copy on every target, and one with no data file refuses rather than print another release's formats. The `intl.` fast paths that need no ICU — `NumberFormat` for `en-US` without options and the grapheme segmenter that string width and length use — work in every pack. Everything else under `Intl` is ICU-backed.
 
 | `SCRIPTC_TARGET` | Runtime pack | ICU-backed `Intl` |
 | --- | --- | --- |
@@ -150,13 +150,13 @@ Runtime packs differ in the native code they carry, and a program that needs a c
 | `x86_64-linux-musl` | `@scriptc/runtime-linux-x64-musl` | No |
 | `aarch64-linux-musl` | `@scriptc/runtime-linux-arm64-musl` | No |
 | `arm64-apple-macosx14.0.0` | `@scriptc/runtime-darwin-arm64` | Yes |
-| `x86_64-apple-macosx14.0.0` | `@scriptc/runtime-darwin-x64` | No |
+| `x86_64-apple-macosx14.0.0` | `@scriptc/runtime-darwin-x64` | Yes |
 | `x86_64-windows-gnu` | `@scriptc/runtime-win32-x64-msvc` | No |
 | `wasm32-wasi` | `@scriptc/runtime-wasm32-wasi` | No |
 | `aarch64-apple-ios`, `aarch64-apple-ios-simulator` | `@scriptc/runtime-ios-arm64`, `@scriptc/runtime-ios-simulator-arm64` | No (library mode) |
 | `aarch64-linux-android` | `@scriptc/runtime-android-arm64` | No (library mode) |
 
-A program for a target without ICU-backed `Intl` — every pack but `linux-x64-gnu` and `darwin-arm64` — that reaches it, directly or through a dependency's own import graph, fails with an `SC3002` that names the target and says which packs provide `Intl`. Windows keeps that refusal on purpose: its system `icu.dll` is ICU 72, several releases behind the ICU that Node bundles, so a binary there would print different output rather than Node's. The error points at the import whose path reached the call, which is not necessarily where the call itself sits; `scriptc coverage` lists the `Intl` members the program reaches when you need to find it. Removing the `Intl` use from the program's graph (or the dependency that reaches it) is the only way to build it for those targets today.
+A program for a target without ICU-backed `Intl` — every pack but `linux-x64-gnu`, `darwin-arm64` and `darwin-x64` — that reaches it, directly or through a dependency's own import graph, fails with an `SC3002` that names the target and says which packs provide `Intl`. Windows keeps that refusal on purpose: its system `icu.dll` is ICU 72, several releases behind the ICU that Node bundles, so a binary there would print different output rather than Node's. The error points at the import whose path reached the call, which is not necessarily where the call itself sits; `scriptc coverage` lists the `Intl` members the program reaches when you need to find it. Removing the `Intl` use from the program's graph (or the dependency that reaches it) is the only way to build it for those targets today.
 
 ## Summary
 

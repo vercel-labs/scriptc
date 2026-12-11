@@ -8,6 +8,7 @@ import {
   VOID,
   arrayOf,
   type IrExpr,
+  type IrLibFn,
   type IrStmt,
   type IrType,
   type SrcLoc,
@@ -40,6 +41,14 @@ function direntArray(lowerer: Lowerer, type: IrType | null | undefined): boolean
   );
 }
 
+/** Whether `type`, or any constituent of a union such as an optional
+ * property's `function | undefined`, is callable. */
+function isCallableType(lowerer: Lowerer, type: ts.Type): boolean {
+  return type.isUnionType()
+    ? ts.constituentTypes(type).some((part) => lowerer.checker.getCallSignatures(part).length > 0)
+    : lowerer.checker.getCallSignatures(type).length > 0;
+}
+
 /** An exclude function receives Node's Dirent objects when withFileTypes is
  * set, which have no native representation here. */
 function fenceDirentExclude(lowerer: Lowerer, call: ts.CallExpression, what: string): void {
@@ -48,7 +57,7 @@ function fenceDirentExclude(lowerer: Lowerer, call: ts.CallExpression, what: str
   const exclude = lowerer.checker.getPropertyOfType(lowerer.typeOf(options), "exclude");
   if (!exclude) return;
   const type = lowerer.checker.getTypeOfSymbolAtLocation(exclude, options);
-  if (lowerer.checker.getCallSignatures(type).length === 0) return;
+  if (!isCallableType(lowerer, type)) return;
   lowerer.noLowering(
     `${what} with an exclude function and withFileTypes`,
     options,
@@ -61,6 +70,46 @@ function globArgs(lowerer: Lowerer, call: ts.CallExpression, what: string): IrEx
     lowerer.noLowering(`${what} with spread arguments`, call, "write the arguments positionally");
   }
   return call.arguments.nodes.map((arg) => lowerer.lowerExprExpecting(arg, DYN));
+}
+
+/** The runtime call over the first two arguments (missing ones as
+ * undefined). Every argument evaluates left to right, so surplus ones run,
+ * in order, before the call that ignores them. */
+function globLibCall(
+  lowerer: Lowerer,
+  args: IrExpr[],
+  fn: IrLibFn,
+  type: IrType,
+  loc: SrcLoc,
+): IrExpr {
+  const pattern = args[0] ?? dynUndefinedExpr(loc);
+  const options = args[1] ?? dynUndefinedExpr(loc);
+  const surplus = args.slice(2);
+  if (surplus.length === 0) {
+    return { kind: "libCall", fn, args: [pattern, options], type, loc };
+  }
+  const patternLocal = lowerer.declareHiddenLocal("%globPattern", DYN);
+  const optionsLocal = lowerer.declareHiddenLocal("%globOptions", DYN);
+  return {
+    kind: "seqExpr",
+    stmts: [
+      { kind: "varDecl", localId: patternLocal.id, init: pattern, loc },
+      { kind: "varDecl", localId: optionsLocal.id, init: options, loc },
+      ...surplus.map((expr) => ({ kind: "exprStmt" as const, expr, loc: expr.loc })),
+    ],
+    result: {
+      kind: "libCall",
+      fn,
+      args: [
+        { kind: "varRef", localId: patternLocal.id, type: DYN, loc },
+        { kind: "varRef", localId: optionsLocal.id, type: DYN, loc },
+      ],
+      type,
+      loc,
+    },
+    type,
+    loc,
+  };
 }
 
 /** `globSync(pattern, options?)`: string[] or Dirent[]. */
@@ -80,13 +129,13 @@ export function lowerFsGlobSyncCall(
       "pass withFileTypes as a literal true or false so the result type is known",
     );
   }
-  return {
-    kind: "libCall",
-    fn: types ? "fs.globTypesSync" : "fs.globSync",
-    args: [args[0] ?? dynUndefinedExpr(loc), args[1] ?? dynUndefinedExpr(loc)],
-    type: types ? callType! : arrayOf(STRING),
+  return globLibCall(
+    lowerer,
+    args,
+    types ? "fs.globTypesSync" : "fs.globSync",
+    types ? callType! : arrayOf(STRING),
     loc,
-  };
+  );
 }
 
 /** `fs.glob(pattern[, options], callback)`: the argument vector goes to the
@@ -149,13 +198,13 @@ export function lowerFspGlobCall(lowerer: Lowerer, call: ts.CallExpression, loc:
       "pass withFileTypes as a literal true or false so the yielded type is known",
     );
   }
-  return {
-    kind: "libCall",
-    fn: types ? "fsp.globTypes" : "fsp.globStrings",
-    args: [args[0] ?? dynUndefinedExpr(loc), args[1] ?? dynUndefinedExpr(loc)],
-    type: types ? rows! : arrayOf(STRING),
+  return globLibCall(
+    lowerer,
+    args,
+    types ? "fsp.globTypes" : "fsp.globStrings",
+    types ? rows! : arrayOf(STRING),
     loc,
-  };
+  );
 }
 
 /** `for await (const path of glob(pattern, options))`: the walk runs when

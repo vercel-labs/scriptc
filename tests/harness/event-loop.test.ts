@@ -45,6 +45,32 @@ function runWithStdin(cmd: string, args: string[], script: StdinScript): Promise
   });
 }
 
+/** Runs the program with fd 0 CLOSED (`<&-`) — the daemon and wrapper
+ * launch shape. A stream that spins on the invalid descriptor is killed at
+ * the deadline instead of hanging the suite; its exit code is then -1,
+ * which no oracle run matches. */
+function runWithClosedStdin(cmd: string, args: string[]): Promise<RunResult> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      "/bin/sh",
+      ["-c", 'exec "$@" <&-', "_", cmd, ...args],
+      { encoding: "utf8", timeout: 5000, killSignal: "SIGKILL" },
+      (err, stdout) => {
+        const e = err as { code?: unknown; killed?: boolean; signal?: string } | null;
+        if (e && typeof e.code !== "number") {
+          if (e.killed === true || e.signal !== undefined) {
+            resolve({ stdout, exitCode: -1 });
+            return;
+          }
+          reject(err);
+          return;
+        }
+        resolve({ stdout, exitCode: e ? (e.code as number) : 0 });
+      },
+    );
+  });
+}
+
 async function compileFixture(name: string): Promise<string> {
   const file = join(fixtureDir, name);
   const key = createHash("sha256")
@@ -89,4 +115,20 @@ describe("event loop: piped stdin (differential)", () => {
   test.for(eventLoopCases.map((c) => [c.title, c] as const))("%s", async ([, c]) => {
     await differential(c.fixture, c.script);
   });
+});
+
+describe("event loop: closed stdin descriptor (differential)", () => {
+  test.skipIf(process.platform === "win32")(
+    "a 'data' listener on a closed fd 0 sees 'end' and the process exits",
+    async () => {
+      const fixture = "stdin-closed-fd.ts";
+      const binary = await compileFixture(fixture);
+      const [nodeRes, nativeRes] = await Promise.all([
+        runWithClosedStdin("node", [join(fixtureDir, fixture)]),
+        runWithClosedStdin(binary, []),
+      ]);
+      expect(nativeRes.stdout).toBe(nodeRes.stdout);
+      expect(nativeRes.exitCode).toBe(nodeRes.exitCode);
+    },
+  );
 });

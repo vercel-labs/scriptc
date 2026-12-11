@@ -4281,6 +4281,11 @@ export class Lowerer {
    * setEncoding call whose receiver is a socket or an untyped value.
    * Computed once on first use (null until then). */
   socketEncodingReachable: boolean | null = null;
+  /** Whether some setEncoding call in this program targets process.stdin:
+   * after it Node passes strings to stdin 'data' listeners, so an
+   * unannotated chunk parameter holds a Buffer or a string. Computed
+   * once on first use (null until then). */
+  stdinEncodingReachable: boolean | null = null;
   /** Whether some program source can define a thenable
    * (programMayDefineThenables). Null until first asked. */
   thenablesMayBeDefined: boolean | null = null;
@@ -7576,6 +7581,7 @@ export class Lowerer {
     "declarationTwinSymbols",
     "declarationTwinRouted",
     "socketEncodingReachable",
+    "stdinEncodingReachable",
     "thenablesMayBeDefined",
     "unixListenReachable",
     "streamPropMutatedSyms",
@@ -18938,6 +18944,7 @@ export class Lowerer {
         "socket-encoding-reachable",
         JSON.stringify(describeFactValue(this.socketEncodingReachable)),
       ],
+      ["stdin-encoding-reachable", JSON.stringify(describeFactValue(this.stdinEncodingReachable))],
       ["unix-listen-reachable", JSON.stringify(describeFactValue(this.unixListenReachable))],
       ["patches-stdio", JSON.stringify(describeFactValue(this.patchesStdio))],
       ["patches-hrtime", JSON.stringify(describeFactValue(this.patchesHrtime))],

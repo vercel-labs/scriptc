@@ -40,6 +40,10 @@ const WASM_CLASSES = [
   "CompileError",
   "LinkError",
   "RuntimeError",
+  "SuspendError",
+  // Last, so the kinds of the classes before it do not move for existing
+  // programs (`wasm.is` and `wasm.errorNew` carry the index).
+  "Suspending",
 ] as const;
 
 /** The global object itself, as `globalThis` or `global` spells it. */
@@ -220,7 +224,7 @@ function errorNew(member: string, args: IrExpr[], loc: IrExpr["loc"]): IrExpr {
 }
 
 /** The classes that require `new`, in wasm.withoutNew's numbering. */
-const NEW_ONLY = ["Module", "Instance", "Memory", "Table", "Global"];
+const NEW_ONLY = ["Module", "Instance", "Memory", "Table", "Global", "Suspending"];
 
 /** `WebAssembly.Module.imports(module)`, `exports(module)` and
  * `customSections(module, name)`. Their results are arrays of descriptors
@@ -248,9 +252,10 @@ function lowerModuleStatic(lowerer: Lowerer, call: ts.CallExpression): IrExpr | 
 }
 
 /** `WebAssembly.compile(bytes)`, `WebAssembly.instantiate(source,
- * imports?)`, `WebAssembly.validate(bytes)`, the error classes called
- * without `new`, the other classes called without `new` (a TypeError), and
- * Module's static functions. Null for anything else. */
+ * imports?)`, `WebAssembly.validate(bytes)`, `WebAssembly.promising(fn)`,
+ * the error classes called without `new`, the other classes called without
+ * `new` (a TypeError), and Module's static functions. Null for anything
+ * else. */
 export function lowerWebAssemblyCall(lowerer: Lowerer, call: ts.CallExpression): IrExpr | null {
   if (call.questionDotToken) return null;
   const member = webAssemblyMember(lowerer, call.expression);
@@ -270,7 +275,17 @@ export function lowerWebAssemblyCall(lowerer: Lowerer, call: ts.CallExpression):
       loc,
     };
   }
-  const isError = member === "CompileError" || member === "LinkError" || member === "RuntimeError";
+  if (member === "promising") {
+    const args = lowerArgs(lowerer, call.arguments.nodes, 1, loc);
+    if (args === null) return null;
+    lowerer.usesWebAssembly = true;
+    return { kind: "libCall", fn: "wasm.promising", args: [args[0]!], type: DYN, loc };
+  }
+  const isError =
+    member === "CompileError" ||
+    member === "LinkError" ||
+    member === "RuntimeError" ||
+    member === "SuspendError";
   if (member !== "compile" && member !== "instantiate" && member !== "validate" && !isError)
     return null;
   const used = member === "instantiate" || isError ? 2 : 1;
@@ -303,20 +318,27 @@ export function lowerWebAssemblyCall(lowerer: Lowerer, call: ts.CallExpression):
 /** `new WebAssembly.Module(bytes)`, `new WebAssembly.Instance(module,
  * imports?)`, `new WebAssembly.Memory(descriptor)`, `new
  * WebAssembly.Table(descriptor, value?)`, `new
- * WebAssembly.Global(descriptor, value?)` and the error classes. Null for
- * anything else. */
+ * WebAssembly.Global(descriptor, value?)`, `new
+ * WebAssembly.Suspending(fn)` and the error classes. Null for anything
+ * else. */
 export function lowerWebAssemblyNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr | null {
   const member = webAssemblyMember(lowerer, expr.expression);
   if (member === null) return null;
-  const isError = member === "CompileError" || member === "LinkError" || member === "RuntimeError";
+  const isError =
+    member === "CompileError" ||
+    member === "LinkError" ||
+    member === "RuntimeError" ||
+    member === "SuspendError";
   if (!NEW_ONLY.includes(member) && !isError) return null;
   const loc = locOf(expr);
-  const used = member === "Module" || member === "Memory" ? 1 : 2;
+  const used = member === "Module" || member === "Memory" || member === "Suspending" ? 1 : 2;
   const args = lowerArgs(lowerer, expr.arguments?.nodes ?? [], used, loc);
   if (args === null) return null;
   lowerer.usesWebAssembly = true;
   let result: IrExpr;
   if (isError) result = errorNew(member, args, loc);
+  else if (member === "Suspending")
+    result = { kind: "libCall", fn: "wasm.suspendingNew", args: [args[0]!], type: DYN, loc };
   else if (member === "Module")
     result = { kind: "libCall", fn: "wasm.moduleNew", args: [args[0]!], type: DYN, loc };
   else if (member === "Memory")

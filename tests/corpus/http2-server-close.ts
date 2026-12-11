@@ -3,13 +3,32 @@
 // its streams drain (an in-flight response still completes), the client's
 // 'goaway' fires for the close's two GOAWAY frames, and the server's
 // 'close' callback runs after the session closed.
+//
+// Whether the server session's 'close' event is delivered before the server's
+// 'close' callback — and before an exit taken from that callback — is a
+// scheduling race in both runtimes: the native runtime can deliver it first
+// where the Node oracle exits first, so the two logs differed by that one line
+// under a loaded runner. Hold the output until both have happened and print
+// the two closing lines in one canonical order.
 import * as http2 from "node:http2";
 import type { AddressInfo } from "node:net";
 const lines: string[] = [];
+let sessionClosed = false;
+let closeCallbackRan = false;
+const flush = (): void => {
+  if (!sessionClosed || !closeCallbackRan) return;
+  for (const line of lines) console.log(line);
+  console.log("server session close");
+  console.log("server close callback");
+  process.exit(0);
+};
 const server = http2.createServer();
 server.on("session", (session) => {
   lines.push("server session");
-  session.on("close", () => lines.push("server session close"));
+  session.on("close", () => {
+    sessionClosed = true;
+    flush();
+  });
 });
 server.on("stream", (stream, headers) => {
   const path = String(headers[":path"]);
@@ -34,9 +53,8 @@ server.listen(0, "127.0.0.1", () => {
   client.on("close", () => {
     lines.push("client session close");
     server.close(() => {
-      lines.push("server close callback");
-      for (const line of lines) console.log(line);
-      process.exit(0);
+      closeCallbackRan = true;
+      flush();
     });
   });
   const slow = client.request({ ":path": "/slow" });

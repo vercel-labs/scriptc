@@ -8,7 +8,6 @@ import {
   budgetVerdict,
   dynamicClassesEnv,
   dynamicClassReport,
-  heapLimitMb,
   heapLimitMbFor,
   HEAP_LIMIT_SHARE,
   HEAP_PROBE_FLAGS,

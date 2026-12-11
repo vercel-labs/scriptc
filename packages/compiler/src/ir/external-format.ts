@@ -45,6 +45,10 @@ export const IR_CAPABILITIES = [
   "async",
   "generators",
   "dynamic-tier",
+  /** Native i64/u64 scalars and their int.* conversion calls (external
+   * producers only; TypeScript never emits them). Within the current
+   * runtime ABI: the unit is optional and links only when used. */
+  "ints",
   "key-order-variants",
   "workers",
   "ffi",

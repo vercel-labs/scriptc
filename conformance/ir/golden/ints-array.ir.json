@@ -1,0 +1,117 @@
+{
+  "format": "scriptc-ir",
+  "formatVersion": 1,
+  "irVersion": 17,
+  "runtimeAbi": {
+    "min": 54,
+    "max": 54
+  },
+  "capabilities": [
+    "core-static",
+    "ints"
+  ],
+  "producer": {
+    "name": "scriptc-conformance",
+    "version": "1"
+  },
+  "sources": [
+    {
+      "file": "conformance/ints.ir.json"
+    }
+  ],
+  "module": {
+    "irVersion": 17,
+    "sourceFile": "conformance/ints.ir.json",
+    "entry": "main",
+    "functions": [
+      {
+        "name": "main",
+        "params": [],
+        "returnType": {
+          "kind": "void"
+        },
+        "locals": [],
+        "body": [
+          {
+            "kind": "exprStmt",
+            "expr": {
+              "kind": "arrayGet",
+              "arr": {
+                "kind": "arrayLit",
+                "elems": [
+                  {
+                    "kind": "numLit",
+                    "value": 7,
+                    "spelling": "7",
+                    "type": {
+                      "kind": "i64"
+                    },
+                    "loc": {
+                      "file": "conformance/ints.ir.json",
+                      "start": 0,
+                      "end": 0
+                    }
+                  },
+                  {
+                    "kind": "numLit",
+                    "value": 8,
+                    "spelling": "8",
+                    "type": {
+                      "kind": "i64"
+                    },
+                    "loc": {
+                      "file": "conformance/ints.ir.json",
+                      "start": 0,
+                      "end": 0
+                    }
+                  }
+                ],
+                "type": {
+                  "kind": "array",
+                  "elem": {
+                    "kind": "i64"
+                  }
+                },
+                "loc": {
+                  "file": "conformance/ints.ir.json",
+                  "start": 0,
+                  "end": 0
+                }
+              },
+              "index": {
+                "kind": "numLit",
+                "value": 1,
+                "type": {
+                  "kind": "f64"
+                },
+                "loc": {
+                  "file": "conformance/ints.ir.json",
+                  "start": 0,
+                  "end": 0
+                }
+              },
+              "type": {
+                "kind": "i64"
+              },
+              "loc": {
+                "file": "conformance/ints.ir.json",
+                "start": 0,
+                "end": 0
+              }
+            },
+            "loc": {
+              "file": "conformance/ints.ir.json",
+              "start": 0,
+              "end": 0
+            }
+          }
+        ],
+        "loc": {
+          "file": "conformance/ints.ir.json",
+          "start": 0,
+          "end": 0
+        }
+      }
+    ]
+  }
+}

@@ -38,6 +38,7 @@ import { emitInlineAtomicsOp } from "./expr-bytes.js";
 import { regexLiteralCaptures } from "./regex-matchers.js";
 import { registerReplay } from "./emit-journal.js";
 import { RECORD_SOURCES_GATE } from "./alloc.js";
+import { emitNativeIntLibCall } from "./native-ints.js";
 
 /** ScrDyn.v.typed_ref.type_key_len: the low 27 bits of its bit-field word. */
 const TYPE_KEY_LEN_MASK = (1 << 27) - 1;
@@ -233,6 +234,9 @@ export function emitIoLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue
 
 export function emitGenericLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
   const B = host.B;
+  // Native integer conversions are register operations, not runtime calls.
+  const nativeInt = emitNativeIntLibCall(host, e);
+  if (nativeInt !== null) return nativeInt;
   // The generic emitter registrations queue the maxListeners leak warning
   // for the next tick like emitter.on (lib-process.ts).
   if (e.fn === "emitter.onFlex" || e.fn === "emitter.onAny") host.usesTimers = true;
@@ -1952,6 +1956,10 @@ export function emitLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
       return host.emitGenericLibCall(e);
     case "sea":
       return emitSeaLibCall(host, e);
+    case "int":
+      // Native integer conversions: the register operations emit inline and
+      // the BigInt/text ones through their symbols (emitGenericLibCall).
+      return host.emitGenericLibCall(e);
     case "collection":
     case "record":
     case "closure":

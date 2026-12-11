@@ -38,6 +38,9 @@
 #include "scr_closure.h"
 #include "scr_ffi.h"
 #include "scr_union.h"
+/* Native i64/u64 payload accessors and formatting, linked only by a module
+ * that declares the `ints` capability (scr_ints.c). */
+#include "scr_ints.h"
 #include "scr_events_emitter.h"
 #include "scr_stream.h"
 #include "scr_exception.h"

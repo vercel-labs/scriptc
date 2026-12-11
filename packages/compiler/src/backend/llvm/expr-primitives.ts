@@ -76,6 +76,7 @@ import {
   markWrappingOperands,
 } from "./wrapping-sums.js";
 import { emitPowF64, emitPowerOfTwoQuotient, isPowerOfTwoCall } from "./lib-filesystem.js";
+import { emitNativeIntBinary, emitNativeIntUnary } from "./native-ints.js";
 
 /** The signed integer predicates of the number compares. */
 const INTEGER_COMPARES: Record<string, string> = {
@@ -161,6 +162,16 @@ export function emitLiteralExpr(
   const B = host.B;
   switch (e.kind) {
     case "numLit":
+      if (e.type.kind === "i64" || e.type.kind === "u64") {
+        // Native integers are emitted from their exact decimal spelling,
+        // never from the lossy `value` double. LLVM accepts a full-width
+        // u64 decimal (it wraps to the same two's-complement pattern).
+        if (e.spelling === undefined)
+          throw new InternalCompilerError(
+            `llvm emitter bug: ${e.type.kind} literal without a spelling`,
+          );
+        return { name: BigInt(e.spelling).toString(), type: e.type };
+      }
       return { name: f64Lit(e.value), type: e.type, uint32: String(e.value >>> 0) };
     case "boolLit":
       return { name: e.value ? "true" : "false", type: e.type };
@@ -367,6 +378,8 @@ export function emitOperatorExpr(
   const B = host.B;
   switch (e.kind) {
     case "bin": {
+      if (e.left.type.kind === "i64" || e.left.type.kind === "u64")
+        return emitNativeIntBinary(host, e);
       // UTF-8 and UTF-16 disagree on length, but agree exactly on zero.
       // A literal comparison has no second operand effects; evaluate the
       // receiver once and keep its normal ownership through the load.
@@ -664,6 +677,7 @@ export function emitOperatorExpr(
       return { name: t, type: e.type };
     }
     case "unary": {
+      if (e.type.kind === "i64" || e.type.kind === "u64") return emitNativeIntUnary(host, e);
       if (e.op === "~") markWrappingOperands(host, e.operand);
       const v = host.emitExpr(e.operand);
       const t = B.tmp();
@@ -1328,7 +1342,16 @@ function emitLiteralStore(
   const data = B.tmp();
   B.line(`${data} = load ptr, ptr ${dataPtr}${host.fieldAliasAttachment(dataPtr)}`);
   const wideRef = acc === "ref" && size === "i32";
-  const ty = acc === "f64" ? "double" : acc === "bool" ? "i8" : wideRef ? "i64" : "ptr";
+  const ty =
+    acc === "f64"
+      ? "double"
+      : acc === "bool"
+        ? "i8"
+        : acc === "i64"
+          ? "i64"
+          : wideRef
+            ? "i64"
+            : "ptr";
   for (let i = 0; i < values.length; i++) {
     const value = values[i]!.name;
     let stored = value;
@@ -1612,7 +1635,8 @@ export function emitContainerExpr(
       B.line(`call void @scr_arr_reserve_len(ptr ${arr}, double ${n.name})`);
       const out = host.own({ name: arr, type: e.type });
       const acc = elemAccess(elem);
-      let fill = acc === "f64" ? f64Lit(0) : acc === "bool" ? "false" : "null";
+      let fill =
+        acc === "f64" ? f64Lit(0) : acc === "bool" ? "false" : acc === "i64" ? "0" : "null";
       if (elem.kind === "union") {
         const tag = undefinedArmTag(elem, host.unionsById);
         if (tag >= 0) fill = host.unitInstanceRef(elem.unionId, tag);

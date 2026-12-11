@@ -229,6 +229,9 @@ export interface NativeLinkFeatures {
   /** A generator function that reads `this`: scr_gen_receiver.c. Absent
    * (false) for programs without one. */
   genReceiver?: boolean;
+  /** Native i64/u64 payload accessors and formatting: scr_ints.c. Absent
+   * (false) for every TypeScript program, which never emits the kinds. */
+  ints?: boolean;
   /** A record-to-record conversion reads a field the source type does not
    * declare through the kept-source table (frontend/lowering/
    * record-sources.ts): scr_record_source_get.c. Absent (false) for every

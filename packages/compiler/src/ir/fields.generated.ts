@@ -2058,6 +2058,10 @@ export function walkTypeFields(node: IrType, walker: IrFieldWalker, skipType: bo
       walker.string(node.kind);
       return;
     }
+    case "i64": {
+      walker.string(node.kind);
+      return;
+    }
     case "jsval": {
       walker.string(node.kind);
       return;
@@ -2146,6 +2150,10 @@ export function walkTypeFields(node: IrType, walker: IrFieldWalker, skipType: bo
       return;
     }
     case "testCtx": {
+      walker.string(node.kind);
+      return;
+    }
+    case "u64": {
       walker.string(node.kind);
       return;
     }
@@ -3467,6 +3475,7 @@ export type IrFieldsCurrent = [
   Unread<FieldsNotRead<Extract<IrType, { kind: "httpClientReq" }>, "kind">>,
   Unread<FieldsNotRead<Extract<IrType, { kind: "httpReq" }>, "kind">>,
   Unread<FieldsNotRead<Extract<IrType, { kind: "httpRes" }>, "kind">>,
+  Unread<FieldsNotRead<Extract<IrType, { kind: "i64" }>, "kind">>,
   Unread<FieldsNotRead<Extract<IrType, { kind: "jsval" }>, "kind">>,
   Unread<FieldsNotRead<Extract<IrType, { kind: "map" }>, "kind" | "key" | "value">>,
   Unread<FieldsNotRead<Extract<IrType, { kind: "mkdtempResult" }>, "kind">>,
@@ -3488,6 +3497,7 @@ export type IrFieldsCurrent = [
   Unread<FieldsNotRead<Extract<IrType, { kind: "string" }>, "kind">>,
   Unread<FieldsNotRead<Extract<IrType, { kind: "symbol" }>, "kind">>,
   Unread<FieldsNotRead<Extract<IrType, { kind: "testCtx" }>, "kind">>,
+  Unread<FieldsNotRead<Extract<IrType, { kind: "u64" }>, "kind">>,
   Unread<FieldsNotRead<Extract<IrType, { kind: "undefinedT" }>, "kind">>,
   Unread<FieldsNotRead<Extract<IrType, { kind: "union" }>, "kind" | "unionId">>,
   Unread<FieldsNotRead<Extract<IrType, { kind: "url" }>, "kind">>,

@@ -204,6 +204,9 @@ export interface CcOptions {
   /** A generator function that reads `this` (dyn.generatorThis): compiles
    * scr_gen_receiver.c. */
   genReceiver?: boolean;
+  /** Native i64/u64 accessors and formatting (scr_ints.c). External IR
+   * only. */
+  ints?: boolean;
   /** A kept-source read of a record-to-record conversion: compiles
    * scr_record_source_get.c. */
   recordSourceGet?: boolean;
@@ -607,6 +610,8 @@ export interface LibArchiveOptions {
   /** See CcOptions.hostAbsentGlobals: scr_global_host_absent.c and the
    * SCR_GLOBAL_HOST_ABSENT build of the builtin lookup unit. */
   hostAbsentGlobals?: boolean;
+  /** See CcOptions.ints: native i64/u64 accessors (scr_ints.c). */
+  ints?: boolean;
   /** See CcOptions.recordSourceGet: the kept-source read of a
    * record-to-record conversion (scr_record_source_get.c). */
   recordSourceGet?: boolean;

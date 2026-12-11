@@ -1039,6 +1039,7 @@ async function compileExecutableNative(
     ...(features.recordViewFrozen ? { recordViewFrozen: true } : {}),
     ...(features.genBind ? { genBind: true } : {}),
     ...(features.genReceiver ? { genReceiver: true } : {}),
+    ...(features.ints ? { ints: true } : {}),
     ...(features.recordSourceGet ? { recordSourceGet: true } : {}),
     ...(features.arrJoinStr ? { arrJoinStr: true } : {}),
     ...(features.eventsOnceSignal ? { eventsOnceSignal: true } : {}),
@@ -2848,6 +2849,7 @@ function libraryNativeFeatures(mod: IrModule, backend: "llvm"): EarlyLibraryNati
   // scr_dyn_inherited_read (scr_dyn_invoke.c), so a program that reaches the
   // object model through a JavaScript-only fact links that unit too.
   out.dynInvoke = features.dynInvoke || jsObjectModelFact(features);
+  if (features.ints) out.ints = true;
   if (features.recordSourceGet) out.recordSourceGet = true;
   if (features.arrJoinStr) out.arrJoinStr = true;
   if (features.dynBuffer) out.dynBuffer = true;

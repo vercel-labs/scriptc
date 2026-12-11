@@ -138,7 +138,7 @@ Before code generation and again before linking, a build checks three things:
 
 A failure in checks 1 or 2 is `SC3013`. Its message states the declared range, the IR version, the active capability floors when there are any, and the compiler's runtime ABI and marker. A runtime pack that does not match the compiler is `SC3003`, because the installed runtime is the problem rather than the input.
 
-The IR input format adds no runtime functions or exported symbols. The runtime ABI stays at `54` until a capability needs a change to the runtime's symbols or data layout.
+The IR input format adds no runtime functions or exported symbols to a default build. A capability that needs an optional runtime unit links it only for modules that use the capability; the runtime ABI stays at `54` until a capability needs a change to an existing symbol or data layout.
 
 ## Capabilities
 
@@ -155,6 +155,7 @@ Each capability is a feature group. A module declares the groups it uses, and th
 | `async` | Async functions and promises. |
 | `generators` | Generator functions and iteration. |
 | `dynamic-tier` | Checked dynamic values for operations the static tier cannot type. |
+| `ints` | Native 64-bit signed and unsigned integers (`i64`, `u64`) and the `int.*` conversions. |
 | `key-order-variants` | Objects that keep several key orders. |
 | `workers` | Worker threads. |
 | `ffi` | Calls to native functions declared in an FFI manifest. Also requires the build's explicit FFI option. |
@@ -162,6 +163,38 @@ Each capability is a feature group. A module declares the groups it uses, and th
 | `library-mode` | Library output instead of an executable. |
 
 The format declares `workers` and `library-mode`, but the first external format version refuses both with `SC3014` until their surfaces are audited for input that did not come from the compiler's own frontend.
+
+## Native integers
+
+A module that declares `ints` may use the scalar types `{ "kind": "i64" }` and `{ "kind": "u64" }`. Both lower to LLVM `i64`; the kind decides signedness. TypeScript source never produces them.
+
+A native integer literal states its exact value:
+
+```json
+{ "kind": "numLit", "type": { "kind": "i64" }, "spelling": "-9223372036854775808", "value": -9223372036854775808, "loc": { "file": "a.py", "start": 0, "end": 0 } }
+```
+
+`spelling` is required and is the value: `value` is informational only. `i64` accepts `-?(0|[1-9][0-9]*)` in `[-2^63, 2^63-1]`; `u64` accepts `(0|[1-9][0-9]*)` in `[0, 2^64-1]`. `-0` and out-of-range spellings are `SC3012`; a missing spelling is `SC3010`.
+
+Both operands of a binary operation have the same kind; mixed kinds are `SC3012`. These operations are defined for every input, so a backend never relies on undefined behavior:
+
+| Operator | `i64` | `u64` |
+| --- | --- | --- |
+| `+`, `-`, `*` | wrapping modulo 2^64 | wrapping modulo 2^64 |
+| `/`, `%` | trap on a zero divisor; `INT64_MIN / -1` is `INT64_MIN`, `INT64_MIN % -1` is `0`; otherwise truncating `sdiv`/`srem` | trap on a zero divisor; otherwise `udiv`/`urem` |
+| `&`, `\|`, `^` | 64-bit bitwise | 64-bit bitwise |
+| `<<` | 0 when the count is 64 or more; otherwise `shl` | same |
+| `>>` | sign fill when the count is 64 or more; otherwise arithmetic | 0 when the count is 64 or more; otherwise logical |
+| `<`, `<=`, `>`, `>=` | signed compare | unsigned compare |
+| `===`, `!==` | `eq`/`ne` | `eq`/`ne` |
+| unary `-`, `~` | wrapping negation, 64-bit complement | same |
+| `>>>`, `**`, unary `!` | refused (`SC3012`) | refused (`SC3012`) |
+
+`int.*` `libCall`s convert between the integer kinds, `f64`, `bigint` and decimal text. Float-to-integer conversion truncates toward zero and saturates (`NaN` answers 0), never producing an undefined value. Integer-to-string takes a radix from 2 to 36 and answers lowercase digits.
+
+Native integers are allowed in locals, parameters, returns, globals, record and class fields, array elements, non-dynamic union arms, and closure captures. They are refused (`SC3012`) in checked-dynamic values, JSON, `toString`, console formatting, and the numeric array methods that reinterpret slots as doubles. Maps and sets are part of the `value-keys` capability (ABI 55).
+
+The runtime unit is optional: a module that uses no integer kind links none of `scr_ints.c`.
 
 ## Fail closed
 

@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/mixed-null-proto-record-lookup.ts"
+ ],
+ "diags": []
+}

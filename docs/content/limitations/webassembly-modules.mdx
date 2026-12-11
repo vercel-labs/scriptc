@@ -11,14 +11,18 @@ A v128 import backed by another instance's WebAssembly function is called native
 Modules that use threads, exception handling, tail calls, typed function references or GC, memory64, or multiple memories are not translated, so loading them rejects with a `CompileError` that names the proposal the module uses, and `WebAssembly.validate` answers `false` for them; packages that fall back to a scalar build when that happens take their fallback.
 Invalid modules the build finds reject with a `CompileError` that includes the validation error.
 
-Supported: `WebAssembly.compile`, `instantiate` (with bytes or a `Module`), `validate`, `new WebAssembly.Module`, `new WebAssembly.Instance`, `new WebAssembly.Memory`, `new WebAssembly.Table`, `new WebAssembly.Global`, `WebAssembly.Module.imports`, `exports` and `customSections`, and `instanceof` for every class; the error classes `CompileError`, `LinkError` and `RuntimeError`, constructed with or without `new`; `globalThis.WebAssembly` and its `compile`, `instantiate` and `validate` functions as values.
+Supported: `WebAssembly.compile`, `instantiate` (with bytes or a `Module`), `validate`, `new WebAssembly.Module`, `new WebAssembly.Instance`, `new WebAssembly.Memory`, `new WebAssembly.Table`, `new WebAssembly.Global`, `WebAssembly.Module.imports`, `exports` and `customSections`, and `instanceof` for every class; the error classes `CompileError`, `LinkError`, `RuntimeError` and `SuspendError`, constructed with or without `new`; `globalThis.WebAssembly` and its `compile`, `instantiate`, `validate` and `promising` functions as values.
+The stack-switching API (JSPI) is supported: `new WebAssembly.Suspending(fn)` marks an import as suspending, and calling that import suspends the module's stack until the promise that `fn` returns settles.
+`WebAssembly.promising(export)` returns a function that runs the export on a stack of its own and answers a promise with its result.
+Each stack keeps its own trap entry and stack limit, and a kept externref stays alive until the thread's last WebAssembly call returns.
+A suspending import reached outside a promising call, or with a JavaScript frame between it and the promising entry, throws `WebAssembly.SuspendError`.
 Instances expose exported functions, memories (`buffer`, `grow`), tables (`get`, `set`, `grow`, `length`) and globals (`value`, `valueOf`).
 Imports can be functions, numbers or BigInts for immutable globals, and memories, tables and globals that the program constructs or other instances export; their limits, types and mutability are checked with Node.js's `LinkError` messages.
 Function references from a table or global reach JavaScript as callable functions, and exported functions can be stored in tables and globals, which is what dynamic linkers such as quickjs-wasi's extension loader do.
 Traps throw `WebAssembly.RuntimeError` with Node.js's messages, unbounded recursion throws `RangeError`, and an exception thrown by an imported function propagates through the WebAssembly frames unchanged.
 A `WebAssembly.Module` can be sent to a worker through `workerData` or `postMessage`.
 
-Not supported yet: the `Tag` and `Exception` constructors, shared memories (`new WebAssembly.Memory({ shared: true, ... })` throws a `TypeError`), `compileStreaming` and `instantiateStreaming`, the classes used as values other than with `new`, `instanceof` and `WebAssembly.Module`'s static functions, and reading a method off a WebAssembly class's prototype (`WebAssembly.Global.prototype.valueOf`; call `global.valueOf()` on the value instead).
+Not supported yet: the `Tag` and `Exception` constructors, shared memories (`new WebAssembly.Memory({ shared: true, ... })` throws a `TypeError`), `compileStreaming` and `instantiateStreaming`, the classes used as values other than with `new` and `instanceof` (the `promising` function is available as a value), and reading a method off a WebAssembly class's prototype (`WebAssembly.Global.prototype.valueOf`; call `global.valueOf()` on the value instead).
 TypeScript sources fail to build with SC2020 at each such use, and JavaScript sources throw that diagnostic when the statement runs.
 Programs built for `wasm32-wasi` can't use the WebAssembly API.
 
@@ -32,4 +36,6 @@ Differences from Node.js:
   Loads whose result is dropped explicitly still trap, and SIMD loads and stores always check their full encoded width, so an out-of-bounds SIMD access traps exactly as in Node.js even when part of it is inside the memory.
 - NaN payloads may differ, for example when a signaling NaN passes through arithmetic or a JavaScript number.
 - `WebAssembly.compile` and `instantiate` with bytes settle after the current microtasks, as in Node.js, but can settle after `setImmediate` callbacks that Node.js would run later.
+- A suspending import whose function answers a plain thenable rather than a promise is awaited as a plain value; Node adopts the thenable.
+- An error class's `name` read through an untyped value answers `Error`; a typed catch reads `CompileError`, `LinkError`, `RuntimeError` or `SuspendError`.
 - The executable reads `.wasm` files at run time from the paths they had when it was built.

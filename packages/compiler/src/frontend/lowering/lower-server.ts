@@ -6736,6 +6736,7 @@ export function lowerServerProperty(
     /* A headers read answers the live member: the string it holds or the
      * string[] a repeated name (or a program's write) stores. */
     const headerLive = collection === "headers" && !list;
+    const headerListLive = collection === "headers" && list;
     const fn: IrLibFn = headerLive
       ? "http.reqHeaderValue"
       : collection === "trailers"
@@ -6761,6 +6762,22 @@ export function lowerServerProperty(
       // through too: Node's property read sees what was assigned.
       const recvLocal = lowerer.declareHiddenLocal("%req", HTTPREQ_T);
       const recv = (): IrExpr => varRef(recvLocal.id, HTTPREQ_T, loc);
+      const overrideValue: IrExpr = {
+        kind: "dynKeyGet",
+        key: { kind: "strLit", value: expr.name.text, type: STRING, loc },
+        value: {
+          kind: "libCall",
+          fn: "http.reqHeadersOverride",
+          args: [recv()],
+          type: DYN,
+          loc,
+        },
+        type: DYN,
+        loc,
+      };
+      const overrideRead: IrExpr = headerListLive
+        ? sharedDynConversion(lowerer, overrideValue, type, loc)
+        : { kind: "dynCheck", value: overrideValue, type, loc };
       return {
         kind: "seqExpr",
         stmts: [{ kind: "varDecl", localId: recvLocal.id, init: receiver, loc }],
@@ -6773,32 +6790,28 @@ export function lowerServerProperty(
             type: BOOL,
             loc,
           },
-          then: {
-            kind: "dynCheck",
-            value: {
-              kind: "dynKeyGet",
-              key: { kind: "strLit", value: expr.name.text, type: STRING, loc },
-              value: {
-                kind: "libCall",
-                fn: "http.reqHeadersOverride",
-                args: [recv()],
-                type: DYN,
-                loc,
-              },
-              type: DYN,
-              loc,
-            },
-            type,
-            loc,
-          },
-          else_: headerLive
-            ? {
-                kind: "dynCheck",
-                value: { kind: "libCall", fn, args: [recv(), key], type: DYN, loc },
+          then: overrideRead,
+          else_: headerListLive
+            ? sharedDynConversion(
+                lowerer,
+                {
+                  kind: "libCall",
+                  fn: "http.reqHeaderListValue",
+                  args: [recv(), key],
+                  type: DYN,
+                  loc,
+                },
                 type,
                 loc,
-              }
-            : { kind: "libCall", fn, args: [recv(), key], type, loc },
+              )
+            : headerLive
+              ? {
+                  kind: "dynCheck",
+                  value: { kind: "libCall", fn, args: [recv(), key], type: DYN, loc },
+                  type,
+                  loc,
+                }
+              : { kind: "libCall", fn, args: [recv(), key], type, loc },
           type,
           loc,
         },
@@ -11888,6 +11901,7 @@ export function lowerHttpHeadersElement(
   /* A headers read answers the live member: the string it holds or the
    * string[] a repeated name (or a program's write) stores. */
   const headerLive = collection === "headers" && !list;
+  const headerListLive = collection === "headers" && list;
   const type =
     collection.endsWith("Distinct") || list
       ? lowerer.withUndefinedArm(arrayOf(STRING))
@@ -11909,6 +11923,24 @@ export function lowerHttpHeadersElement(
     const keyLocal = lowerer.declareHiddenLocal("%reqName", STRING);
     const recvRef = (): IrExpr => varRef(recvLocal.id, HTTPREQ_T, loc);
     const keyRef = (): IrExpr => varRef(keyLocal.id, STRING, loc);
+    const overrideValue: IrExpr = {
+      kind: "dynKeyGet",
+      key: keyRef(),
+      value: {
+        kind: "libCall",
+        fn: "http.reqHeadersOverride",
+        args: [recvRef()],
+        type: DYN,
+        loc,
+      },
+      type: DYN,
+      loc,
+    };
+    /* The set-cookie array a program assigned is the live member: the
+     * dynamic view adopts it, so in-place edits are visible. */
+    const overrideRead: IrExpr = headerListLive
+      ? sharedDynConversion(lowerer, overrideValue, type, loc)
+      : { kind: "dynCheck", value: overrideValue, type, loc };
     return {
       kind: "seqExpr",
       stmts: [
@@ -11924,44 +11956,40 @@ export function lowerHttpHeadersElement(
           type: BOOL,
           loc,
         },
-        then: {
-          kind: "dynCheck",
-          value: {
-            kind: "dynKeyGet",
-            key: keyRef(),
-            value: {
-              kind: "libCall",
-              fn: "http.reqHeadersOverride",
-              args: [recvRef()],
-              type: DYN,
-              loc,
-            },
-            type: DYN,
-            loc,
-          },
-          type,
-          loc,
-        },
-        else_: headerLive
-          ? {
-              kind: "dynCheck",
-              value: {
+        then: overrideRead,
+        else_: headerListLive
+          ? sharedDynConversion(
+              lowerer,
+              {
                 kind: "libCall",
-                fn: "http.reqHeaderValue",
+                fn: "http.reqHeaderListValue",
                 args: [recvRef(), keyRef()],
                 type: DYN,
                 loc,
               },
               type,
               loc,
-            }
-          : {
-              kind: "libCall",
-              fn: list ? "http.reqHeaderValues" : "http.reqHeader",
-              args: [recvRef(), keyRef()],
-              type,
-              loc,
-            },
+            )
+          : headerLive
+            ? {
+                kind: "dynCheck",
+                value: {
+                  kind: "libCall",
+                  fn: "http.reqHeaderValue",
+                  args: [recvRef(), keyRef()],
+                  type: DYN,
+                  loc,
+                },
+                type,
+                loc,
+              }
+            : {
+                kind: "libCall",
+                fn: list ? "http.reqHeaderValues" : "http.reqHeader",
+                args: [recvRef(), keyRef()],
+                type,
+                loc,
+              },
         type,
         loc,
       },
@@ -11998,6 +12026,15 @@ function isSetCookieRead(
   const array = lowerer.withUndefinedArm(arrayOf(STRING));
   if (type?.kind === "union" && array.kind === "union" && type.unionId === array.unionId)
     return true;
+  // The widened IncomingHttpHeaders index signature types this read as
+  // `string | string[] | undefined`; @types/node's own set-cookie member is
+  // `string[] | undefined`. The string[] arm is what Node stores and what the
+  // read answers.
+  if (type?.kind === "array" && type.elem.kind === "string") return true;
+  if (type?.kind === "union") {
+    const def = lowerer.unions.get(type.unionId);
+    if (def?.arms.some((a) => a.kind === "array" && a.elem.kind === "string")) return true;
+  }
   lowerer.noLowering(
     "reading set-cookie through string-typed headers",
     expr,

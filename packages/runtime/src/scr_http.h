@@ -207,6 +207,7 @@ ScrDyn *scr_http_req_headers_override(ScrHttpReq *r); /* +1 (immortal undefined 
 ScrDyn *scr_http_req_headers_view(ScrHttpReq *r); /* +1 — cached parsed headers object or the assigned one */
 ScrStr *scr_http_req_header(ScrHttpReq *r, ScrStr *name /*borrowed*/); /* +1 or NULL (undefined arm) */
 ScrDyn *scr_http_req_header_value(ScrHttpReq *r, ScrStr *name /*borrowed*/); /* +1 or NULL (undefined arm) */
+ScrDyn *scr_http_req_header_list_value(ScrHttpReq *r, ScrStr *name /*borrowed*/); /* +1 */
 ScrStr *scr_http_req_trailer(ScrHttpReq *r, ScrStr *name /*borrowed*/); /* +1 or NULL */
 ScrArr *scr_http_req_header_values(ScrHttpReq *r, ScrStr *name /*borrowed*/); /* +1 or NULL */
 ScrArr *scr_http_req_header_list(ScrHttpReq *r, ScrStr *name /*borrowed*/); /* +1, empty when absent */

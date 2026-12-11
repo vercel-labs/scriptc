@@ -2181,6 +2181,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "http.reqHeaderPairs": "scr_http_req_header_pairs",
   "http.reqHeaderList": "scr_http_req_header_list",
   "http.reqHeaderValue": "scr_http_req_header_value",
+  "http.reqHeaderListValue": "scr_http_req_header_list_value",
   "http.reqTrailerPairs": "scr_http_req_trailer_pairs",
   "http.reqPipeRes": "scr_http_req_pipe_res",
   "http.reqPipeClient": "scr_http_req_pipe_client",

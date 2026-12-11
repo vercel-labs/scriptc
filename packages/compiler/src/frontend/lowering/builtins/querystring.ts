@@ -108,7 +108,10 @@ export function lowerQuerystringParseCall(
   const dynResult = result?.kind === "dyn";
   if (!dynResult && result?.kind !== "record") fence();
   const dictShape = dynResult ? null : lowerer.shapes.get((result as { shapeId: string }).shapeId);
-  if (!dynResult && (!dictShape || dictShape.tuple || dictShape.fields.length > 0 || !dictShape.indexValue))
+  if (
+    !dynResult &&
+    (!dictShape || dictShape.tuple || dictShape.fields.length > 0 || !dictShape.indexValue)
+  )
     fence();
   const iv = dynResult ? undefined : dictShape!.indexValue;
   if (!dynResult && (iv === undefined || iv.kind !== "union")) fence();

@@ -13054,7 +13054,8 @@ function mapRecordTypeInner(
           if (slotDef.arms.some((arm) => arm.kind === "f64")) return false;
           if (!slotDef.arms.some((arm) => arm.kind === "undefinedT")) return false;
           const decls = widened.getSymbol()?.declarations;
-          if (decls !== undefined && decls.some((d) => ts.isObjectLiteralExpression(d))) return false;
+          if (decls !== undefined && decls.some((d) => ts.isObjectLiteralExpression(d)))
+            return false;
           return true;
         })();
         if (incomingHeaderValue) return DYN;

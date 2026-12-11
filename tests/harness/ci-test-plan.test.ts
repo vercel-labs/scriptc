@@ -22,7 +22,7 @@ import {
   sidePlan,
   testCosts,
 } from "../../scripts/ci-test-plan.mjs";
-import { runCiTestPlan } from "../../scripts/ci-test.mjs";
+import { isWorkerRpcTimeout, runCiTestPlan } from "../../scripts/ci-test.mjs";
 import { parseShardLoads, parseShardSpec, skipUnownedTest } from "./shard.js";
 
 test.for([1, 3, 5, 10, 20, 30])(
@@ -419,6 +419,39 @@ test.for([2, 4, 8])(
   },
 );
 
+test("only a worker's RPC deadline with every test green retries a task", () => {
+  const deadline = {
+    tests: [],
+    other: ['unhandled error: [vitest-worker]: Timeout calling "onTaskUpdate"'],
+  };
+  expect(isWorkerRpcTimeout({ code: 1, signal: null, report: deadline })).toBe(true);
+  // A killed process, a missing report, a failed test, or any other unhandled error still fails the task.
+  expect(isWorkerRpcTimeout({ code: null, signal: "SIGKILL", report: deadline })).toBe(false);
+  expect(isWorkerRpcTimeout({ code: 1, signal: null, report: undefined })).toBe(false);
+  expect(
+    isWorkerRpcTimeout({
+      code: 1,
+      signal: null,
+      report: { tests: [{ file: "a.test.ts", name: "x" }], other: [] },
+    }),
+  ).toBe(false);
+  expect(
+    isWorkerRpcTimeout({
+      code: 1,
+      signal: null,
+      report: { tests: [], other: ["unhandled error: boom"] },
+    }),
+  ).toBe(false);
+  // A run with the deadline and another error is not the known flake either.
+  expect(
+    isWorkerRpcTimeout({
+      code: 1,
+      signal: null,
+      report: { tests: [], other: [...deadline.other, "unhandled error: boom"] },
+    }),
+  ).toBe(false);
+});
+
 test("CI reports failures after running every scheduled suite", async () => {
   const plan = ciTestPlan({ shard: "1/10", flavor: "plain" });
   const seen: string[] = [];
@@ -436,7 +469,7 @@ test("CI reports failures after running every scheduled suite", async () => {
   expect(seen.sort()).toEqual([plan.corpus, ...plan.side].map((task) => task.name).sort());
 });
 
-test.for([1, 2, 3])("the darwin suite retains every darwin file with %i shards", (count) => {
+test.for([1, 2, 3, 6])("the darwin suite retains every darwin file with %i shards", (count) => {
   for (const flavor of ["plain", "san"]) {
     const plans = Array.from({ length: count }, (_, index) =>
       ciTestPlan({ shard: `${index + 1}/${count}`, flavor, suite: "darwin" }),
@@ -591,7 +624,7 @@ test("pull requests run the full suite on Linux and the darwin suite on macOS", 
   expect(macos["runs-on"]).toBe("macos-15");
   expect(macos.needs).toContain("native_macos");
   // Pull requests and manual runs with macos_suite set to darwin run the darwin
-  // suite in three slices; the nightly sweep and other manual runs run the
+  // suite in six slices; the nightly sweep and other manual runs run the
   // complete suite in ten.
   for (const [event, macosSuite, full] of [
     ["pull_request", null, false],
@@ -602,10 +635,10 @@ test("pull requests run the full suite on Linux and the darwin suite on macOS", 
     const context = { event, macosSuite };
     const label = `${event} ${macosSuite}`;
     expect(expand(String(macos.strategy.matrix.shard), context), label).toEqual(
-      full ? [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] : [1, 2, 3],
+      full ? [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] : [1, 2, 3, 4, 5, 6],
     );
     expect(expand(macos.env["SCRIPTC_TEST_SHARD"]!, context), label).toBe(
-      full ? "{shard}/10" : "{shard}/3",
+      full ? "{shard}/10" : "{shard}/6",
     );
     expect(expand(macos.env["SCRIPTC_CI_SUITE"]!, context), label).toBe(full ? "full" : "darwin");
   }

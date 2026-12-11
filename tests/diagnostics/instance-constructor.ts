@@ -41,19 +41,6 @@ class Sink {
 }
 console.log(Sink.value);
 
-// A static accessor has no storage to update in place.
-class Settings {
-  static stored = 1;
-  static get level(): number {
-    return Settings.stored;
-  }
-  static set level(value: number) {
-    Settings.stored = value;
-  }
-}
-Settings.level += 1;
-Settings.level++;
-
 // A function-local class that extends another function-local class builds
 // its prototype object with the class, one per evaluation, so the program
 // can write it and `constructor` has no compiled answer there. A

@@ -137,6 +137,15 @@ import {
 } from "./lower-stream.js";
 import { deletedPropertyNames, fixedFieldFamily } from "./js-class-fields.js";
 
+/** A receiver for a `%dyn.class.property` helper, whose parameter is DYN. A
+ * process stream's fd scalar boxes to the stream object Node hands the
+ * dynamic operation; every other value already has the representation the
+ * helper takes, and boxing it would mark class instances and records as
+ * crossing into untyped code. */
+function dynamicReceiver(value: IrExpr, loc: SrcLoc): IrExpr {
+  return value.type.kind === "procStream" ? { kind: "dynFrom", value, type: DYN, loc } : value;
+}
+
 /** The receiver local of a call rewritten for a getter-only name. */
 const GETTER_RECEIVER = "%dispatch.getter.receiver.";
 
@@ -182,6 +191,15 @@ function streamRooted(info: ClassInfo): boolean {
   }
   return false;
 }
+/** The five instance hooks Node's stream machinery reads as ordinary own
+ * properties when it calls them. */
+const STREAM_HOOK_NAMES: ReadonlySet<string> = new Set([
+  "_flush",
+  "_final",
+  "_transform",
+  "_write",
+  "_writev",
+]);
 const STREAM_BOOL_PROPERTIES = new Set([
   "readable",
   "readableEnded",
@@ -222,6 +240,35 @@ const streamClassHasProperty = (sides: "r" | "w" | "rw", name: string): boolean 
         : name.startsWith("writable")
           ? sides !== "r"
           : true;
+
+/** SCRIPTC_CHECK_VIEW_ACCESSORS=1 checks every checked-view accessor table the
+ * pass installs: the class is boxed, each entry is a `get:` member with a
+ * distinct name, and its helper is rooted. The tables are ignored by programs
+ * today; the check keeps a later pruning pass from mistaking a malformed table
+ * for a reachable one. */
+const CHECK_VIEW_ACCESSORS = process.env["SCRIPTC_CHECK_VIEW_ACCESSORS"] === "1";
+
+export function checkViewAccessorTable(
+  className: string,
+  boxed: boolean,
+  entries: readonly { member: string; helper: string }[],
+  helperExists: (name: string) => boolean,
+): void {
+  if (!boxed)
+    throw new InternalCompilerError(`checked-view accessors for unboxed class ${className}`);
+  const seen = new Set<string>();
+  for (const { member, helper } of entries) {
+    if (!member.startsWith("get:"))
+      throw new InternalCompilerError(
+        `checked-view accessor ${className}.${member} is not a getter`,
+      );
+    if (seen.has(member))
+      throw new InternalCompilerError(`duplicate checked-view accessor ${className}.${member}`);
+    seen.add(member);
+    if (!helperExists(helper))
+      throw new InternalCompilerError(`checked-view accessor ${helper} is not a lifted function`);
+  }
+}
 
 /** `(instance) => string`, the string a class's inherited
  * Symbol.toStringTag getter answers, which the runtime reads for
@@ -3599,6 +3646,13 @@ export class ClassDynamicDispatch {
           changed = true;
         }
         if (entries.length > 0) current.def.viewAccessors = entries;
+        if (CHECK_VIEW_ACCESSORS)
+          checkViewAccessorTable(
+            current.def.name,
+            this.boxed.has(className),
+            entries,
+            (name) => lowerer.liftedFnNamed(name) !== undefined,
+          );
       }
       if (this.prototypeHelper && !this.prototypeClasses.has(className)) {
         this.prototypeClasses.add(className);
@@ -3942,16 +3996,23 @@ export class ClassDynamicDispatch {
           }
         }
       }
+      let root = info;
+      while (root.base && !root.base.def.runtime) root = root.base;
+      const track = (current: ClassInfo): void => {
+        current.def.tracksOwnFields = true;
+        current.subclasses.forEach(track);
+      };
+      // A statically typed read of one of the family's fields consults the
+      // bag (Lowerer.ownFieldBagReadable): the bag must record field
+      // presence whatever class this plan names, or the read would answer
+      // the prototype for a field that is still there. Asked before the
+      // bagClasses early return, since the read may lower in a later round.
+      if (!root.def.runtime && !root.base?.def.runtime && lowerer.ownFieldBagFamilies.has(root))
+        track(root);
       if (this.bagClasses.has(plan.key)) continue;
       this.bagClasses.add(plan.key);
       this.ensurePropertyBag(info);
       if (info.decl && isJsSourceFile(ts.getSourceFileOfNode(info.decl))) {
-        let root = info;
-        while (root.base && !root.base.def.runtime) root = root.base;
-        const track = (current: ClassInfo): void => {
-          current.def.tracksOwnFields = true;
-          current.subclasses.forEach(track);
-        };
         // Runtime-owned roots keep their dedicated property contracts. A
         // family whose fields all exist from construction and are never
         // deleted keeps a fixed layout, as TypeScript classes do.
@@ -5110,7 +5171,10 @@ export class ClassDynamicDispatch {
             args: reflect
               ? (reflectRead ?? reflectWrite)!.args
               : computedRead
-                ? [computedRead.value, indexKey ? indexKey.operand : computedRead.key]
+                ? [
+                    dynamicReceiver(computedRead.value, expr.loc),
+                    indexKey ? indexKey.operand : computedRead.key,
+                  ]
                 : (computedWrite ?? computedProbe)!.args,
             type: dispatch.fn.returnType,
             loc: expr.loc,
@@ -6202,6 +6266,74 @@ export class ClassDynamicDispatch {
         }
         const memberBody = (name: string): IrStmt[] => {
           if (
+            streamRooted(info) &&
+            STREAM_HOOK_NAMES.has(name) &&
+            !dispatch.write &&
+            !dispatch.reflect &&
+            !info.fields.has(name) &&
+            lowerer.findMethodOn(info, `get:${name}`) === null
+          ) {
+            // Node reads the five hooks from the instance's own property;
+            // answer from the stream state rather than the class-view copy.
+            const hasOwn: IrExpr = {
+              kind: "libCall",
+              fn: "stream.hookHas",
+              args: [receiver, { kind: "strLit", value: name, type: STRING, loc }],
+              type: BOOL,
+              loc,
+            };
+            if (dispatch.probe === "own") return [{ kind: "return", value: hasOwn, loc }];
+            if (dispatch.probe === "enumerable")
+              // The descriptor's enumerable flag the define or assignment
+              // gave the own hook, not merely the hook's presence.
+              return [
+                {
+                  kind: "return",
+                  value: {
+                    kind: "libCall",
+                    fn: "stream.hookEnumerable",
+                    args: [receiver, { kind: "strLit", value: name, type: STRING, loc }],
+                    type: BOOL,
+                    loc,
+                  },
+                  loc,
+                },
+              ];
+            if (dispatch.probe === "in") {
+              if (findMethodOn(lowerer, info, name) !== null)
+                return [
+                  {
+                    kind: "return",
+                    value: { kind: "boolLit", value: true, type: BOOL, loc },
+                    loc,
+                  },
+                ];
+              return [{ kind: "return", value: hasOwn, loc }];
+            }
+            const method = findMethodOn(lowerer, info, name);
+            const methodValue =
+              method !== null && info.decl !== null
+                ? classMethodValue(lowerer, info.decl, info, name, loc)
+                : null;
+            return [
+              {
+                kind: "return",
+                value: {
+                  kind: "libCall",
+                  fn: "stream.hookGetOr",
+                  args: [
+                    receiver,
+                    { kind: "strLit", value: name, type: STRING, loc },
+                    lowerer.coerceToExpected(methodValue ?? dynUndefinedExpr(loc), DYN),
+                  ],
+                  type: DYN,
+                  loc,
+                },
+                loc,
+              },
+            ];
+          }
+          if (
             dispatch.probe &&
             (name === "message" || name === "name") &&
             lowerer.isSubclassOf(info.def.name, "%Error") &&
@@ -6601,6 +6733,10 @@ export class ClassDynamicDispatch {
             for (const name of DATE_PROTOTYPE_METHOD_NAMES)
               if (dateInheritedMember(lowerer, info, name)) names.add(name);
         }
+        // The five hook names answer from the stream state on a
+        // stream-rooted class, so their branches must exist even when the
+        // class declares no method of that name.
+        if (streamRooted(info)) for (const hook of STREAM_HOOK_NAMES) names.add(hook);
         const delegateTo = (table: string): IrStmt[] => {
           const call: IrExpr = {
             kind: "call",
@@ -9700,7 +9836,54 @@ export class ClassDynamicDispatch {
         type: DYN,
         loc,
       };
-      return [
+      const statements: IrStmt[] = [];
+      if (streamRooted(info)) {
+        /* A stream-rooted class instance's own underscore hook is what
+         * Node's machinery reads when it calls the hook: define the value
+         * on the stream's hook state (and the class view its reads use),
+         * exactly as an own property. A non-function value shadows a
+         * prototype hook without being called, and a later delete restores
+         * the prototype. */
+        const hookNames = STREAM_HOOK_NAMES;
+        if (hookNames.has(name)) {
+          const descriptor: IrExpr = {
+            kind: "dynObjLit",
+            type: DYN,
+            loc,
+            fields: [
+              {
+                key: { kind: "strLit", value: "value", type: STRING, loc },
+                value: varRef("p.1", DYN, loc),
+              },
+              ...["writable", "enumerable", "configurable"].map((flag) => ({
+                key: { kind: "strLit" as const, value: flag, type: STRING, loc },
+                value: {
+                  kind: "dynFrom" as const,
+                  value: { kind: "boolLit" as const, value: true, type: BOOL, loc },
+                  type: DYN,
+                  loc,
+                },
+              })),
+            ],
+          };
+          statements.push({
+            kind: "exprStmt",
+            expr: {
+              kind: "libCall",
+              fn: "dyn.defineProperty",
+              args: [
+                lowerer.coerceToExpected(receiver, DYN),
+                lowerer.coerceToExpected({ kind: "strLit", value: name, type: STRING, loc }, DYN),
+                descriptor,
+              ],
+              type: DYN,
+              loc,
+            },
+            loc,
+          });
+        }
+      }
+      statements.push(
         {
           kind: "exprStmt",
           expr: {
@@ -9718,7 +9901,8 @@ export class ClassDynamicDispatch {
           loc,
         },
         { kind: "return", value: null, loc },
-      ];
+      );
+      return statements;
     }
     if (!field && !accessor)
       return [

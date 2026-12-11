@@ -20,7 +20,9 @@ import {
   preflight,
   publishedNames,
   publishedPackages,
+  releaseNoteHeadings,
   releaseNotes,
+  releaseNotesProblem,
 } from "../../scripts/release-preflight.mjs";
 import { hostPackages, versionMismatches } from "../../scripts/release-registry-smoke.mjs";
 import { decide, eligibleRuns, gateBranch } from "../../scripts/release-ci-gate.mjs";
@@ -96,6 +98,35 @@ test("preflight passes on the tree and names each problem it finds", () => {
   expect(releaseNotes("a\n<!-- release:start -->\n## 1.0.0\n\n- x\n<!-- release:end -->\n")).toBe(
     "## 1.0.0\n\n- x",
   );
+});
+
+test("the marked release range holds exactly the release's version heading", () => {
+  const ok =
+    "# Changelog\n\n## Unreleased\n\n<!-- release:start -->\n\n## 1.2.3\n\n- x\n\n<!-- release:end -->\n\n## 1.2.2\n\n- y\n";
+  expect(releaseNoteHeadings(releaseNotes(ok))).toEqual(["1.2.3"]);
+  expect(releaseNotesProblem(ok, "1.2.3")).toBeNull();
+
+  // The v0.5.1 release shipped 0.5.0's notes too: a marker pair spanning two
+  // entries must fail instead of extracting both.
+  const spanning =
+    "# Changelog\n\n## Unreleased\n\n<!-- release:start -->\n\n## 1.2.3\n\n- x\n\n## 1.2.2\n\n- y\n\n<!-- release:end -->\n";
+  expect(releaseNotesProblem(spanning, "1.2.3")).toContain("2 version headings (1.2.3, 1.2.2)");
+  expect(releaseNotesProblem(spanning, "1.2.3")).toContain("exactly the 1.2.3 entry");
+
+  expect(releaseNotesProblem(ok, "1.2.4")).toContain("marked release heading is 1.2.3");
+  expect(releaseNotesProblem("# Changelog\n\n## Unreleased\n", "1.2.3")).toContain(
+    "<!-- release:start -->",
+  );
+  expect(
+    releaseNotesProblem(
+      "<!-- release:start -->\n\n- no heading\n\n- more text\n\n<!-- release:end -->\n",
+      "1.2.3",
+    ),
+  ).toContain("no '## <version>' heading");
+
+  // The release workflow extracts through the checked script, not its own awk.
+  const workflow = readFileSync(join(repoRoot, ".github/workflows/release.yml"), "utf8");
+  expect(workflow).toContain("node scripts/release-notes.mjs > /tmp/release-notes.md");
 });
 
 test("the release CI gate waits for, accepts, rejects or dispatches CI on the release commit", () => {

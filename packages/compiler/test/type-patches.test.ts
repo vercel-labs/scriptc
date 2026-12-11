@@ -40,6 +40,14 @@ test("commander's HelpContext.helpWidth typedef property reads as number | undef
       pkg: "commander",
       version: "15.0.0",
     },
+    {
+      file: command,
+      line: 2482,
+      before: "boolean",
+      after: "boolean | undefined",
+      pkg: "commander",
+      version: "15.0.0",
+    },
   ]);
   const [span] = typePatchedSpans(command);
   expect(text!.slice(span!.start, span!.end)).toBe(" | undefined");

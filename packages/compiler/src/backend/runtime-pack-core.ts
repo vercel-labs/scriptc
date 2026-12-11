@@ -685,9 +685,9 @@ export function selectRuntimePackArtifacts(
           ? `built from ${provenance.commit} on ${provenance.date}${provenance.dirty ? " (with uncommitted changes)" : ""}`
           : `built from ${provenance.commit}${provenance.dirty ? " (with uncommitted changes)" : ""}`;
     throw new RuntimePackError(
-      `the ${manifest.target.name} runtime pack ${built} has no Intl units: this compiler expects a pack built from a tree with the system-ICU Intl support, and only the linux-x64-gnu and macos-arm64 packs (@scriptc/runtime-linux-x64-gnu, @scriptc/runtime-darwin-arm64) provide Intl`,
+      `the ${manifest.target.name} runtime pack ${built} has no Intl support: it carries no ICU, and only the linux-x64-gnu, macos-arm64 and macos-x64 runtime packs (@scriptc/runtime-linux-x64-gnu, @scriptc/runtime-darwin-arm64, @scriptc/runtime-darwin-x64) provide Intl`,
       "unsupported",
-      `Intl needs an ICU the pack can reach: linux-x64-gnu builds it into the pack, macos-arm64 uses the one macOS ships with the pack's own data file. A pack built before that wiring (an older release's pack, or a toolchain pack from an older commit) cannot serve Intl even on macOS: reinstall ${manifest.package}@${manifest.version} built from this compiler's tree, or rebuild the pack from the current tree. Intl is reached here through the import graph (possibly a dependency's), not necessarily at this site: remove the Intl use from the program's graph instead, or use the matching pack. scriptc coverage lists the Intl members a program reaches.`,
+      `Intl needs an ICU the pack can reach: linux-x64-gnu builds it into the pack, and the macOS packs use the one macOS ships with the pack's own data file. Windows' system ICU is an older release than Node's, so Intl there stays a refusal. Intl is reached here through the import graph (possibly a dependency's), not necessarily at this site: build for x86_64-linux-gnu, arm64-apple-macos or x86_64-apple-macos with the matching runtime package, or remove the Intl use from the program's graph. scriptc coverage lists the Intl members a program reaches.`,
     );
   }
   return {

@@ -75,7 +75,10 @@ const KNOWN_REFERENCES: Readonly<Record<string, readonly string[]>> = {
     "scr_dyn_define_props_pending",
     "scr_dyn_inherited_read",
   ],
-  "scr_ecdh.c -> scr_async_dyn.c": ["scr_emit_warning"],
+  // DEP0182 is queued from setAuthTag; crypto.cipherNew and
+  // crypto.cipherSetAuthTag select dynAsync with it, and no other cipher
+  // call reaches the deferred tick's section.
+  "scr_cipher.c -> scr_async_dyn.c": ["scr_emit_warning"],
   "scr_event_target.c -> scr_async_dyn.c": ["scr_dyn_new_promise", "scr_promise_resolve_dyn"],
   // events.on reads a receiver's pause()/resume() through scr_dyn_invoke:
   // that is reached only from its libCalls, which the dynInvoke feature

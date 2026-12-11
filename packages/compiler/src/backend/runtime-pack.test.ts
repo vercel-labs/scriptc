@@ -1196,7 +1196,7 @@ describe("runtime pack Intl capability", () => {
   test("a pack without ICU refuses Intl by target and names the packs that provide it", async () => {
     const { manifest } = await fixture(MACOS_ARM64_TARGET);
     expect(() => selectRuntimePackArtifacts(manifest, { ...BASE, intl: true }, "release")).toThrow(
-      /the macos-arm64 runtime pack built from an unrecorded revision has no Intl units: this compiler expects a pack built from a tree with the system-ICU Intl support, and only the linux-x64-gnu and macos-arm64 packs \(@scriptc\/runtime-linux-x64-gnu, @scriptc\/runtime-darwin-arm64\) provide Intl/,
+      /the macos-arm64 runtime pack built from an unrecorded revision has no Intl support: it carries no ICU, and only the linux-x64-gnu, macos-arm64 and macos-x64 runtime packs \(@scriptc\/runtime-linux-x64-gnu, @scriptc\/runtime-darwin-arm64, @scriptc\/runtime-darwin-x64\) provide Intl/,
     );
   });
 
@@ -1216,7 +1216,7 @@ describe("runtime pack Intl capability", () => {
       throw new Error("the pack without Intl units was accepted");
     };
     expect(message(manifest)).toContain("built from an unrecorded revision");
-    expect(message(manifest)).toContain("no Intl units");
+    expect(message(manifest)).toContain("no Intl support");
     expect(message({ ...manifest, built_from })).toContain(
       "built from 3714e06125f7d559847a020608308dbe675307af on 2026-12-01T00:00:00Z",
     );

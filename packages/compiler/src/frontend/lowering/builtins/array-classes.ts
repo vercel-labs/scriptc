@@ -21,6 +21,7 @@ import {
   storedClassValueType,
   type ClassInfo,
 } from "../lower-classes.js";
+import { extendsElementOf } from "../../heritage-elements.js";
 import { isClassCallback } from "../class-callbacks.js";
 import { isSafeToRepeat } from "../expressions/evaluation-safety.js";
 import { mapExprChildren, mapStmtChildren } from "../../../ir/traverse.js";
@@ -503,62 +504,77 @@ export function lowerArrayClassInstanceOf(
       loc,
     };
   }
-  // An identifier names the class; another expression (a property holding
-  // the class value) answers only for a function-local class, whose
-  // evaluations create distinct classes: its class value is what
+  // An identifier names the class; another expression (a property or a
+  // binding holding the class value) answers for a function-local class,
+  // whose evaluations create distinct classes: its class value is what
   // `instanceof` compares.
   const symbol = ts.isIdentifier(expr.right) ? lowerer.resolveValueSymbol(expr.right) : null;
   const decl = symbol?.valueDeclaration;
   let info: ClassInfo | null = null;
+  let className: string;
+  let local: boolean;
   if (decl !== undefined && ts.isClassLikeDeclaration(decl)) {
-    info = arrayClassOfDecl(lowerer, decl);
-  } else if (!ts.isIdentifier(expr.right)) {
-    const stored = storedClassValueType(lowerer, expr.right);
-    const mapped = lowerer.mapTypeOf(lowerer.typeOf(expr.right));
-    const held =
-      stored?.kind === "classval"
-        ? lowerer.classes.get(stored.className)
-        : mapped?.kind === "classval"
-          ? lowerer.classes.get(mapped.className)
-          : undefined;
-    if (held?.localClass === undefined || arrayRootOf(held) === null) return null;
-    info = held;
+    const resolved = arrayClassOfDecl(lowerer, decl);
+    if (resolved !== null) {
+      info = resolved;
+      className = resolved.def.name;
+      local = resolved.localClass !== undefined;
+    } else {
+      // The declaration is not collected yet (the read lowers before the
+      // function body): its heritage and name still answer, and its
+      // instances carry the class value, so no ClassInfo is needed.
+      const named = uncollectedLocalArraySubclass(lowerer, decl);
+      if (named === null) return null;
+      className = named;
+      local = true;
+    }
   } else {
-    // A binding that holds a class value (`const C = class extends Array
-    // {}`): its static class, the only class it can hold while nothing
-    // extends that class.
-    const stored = storedClassValueType(lowerer, expr.right);
-    const held = stored?.kind === "classval" ? lowerer.classes.get(stored.className) : undefined;
-    if (held === undefined || arrayRootOf(held) === null) return null;
-    if (held.subclasses.length > 0)
+    // A binding or property that holds a class value: its static class, the
+    // only class it can hold while nothing extends that class.
+    const held = heldArrayClass(lowerer, expr.right);
+    if (held === null) return null;
+    if (held.info !== null && held.info.subclasses.length > 0)
       lowerer.unsupported(
         "SC1090",
         expr,
         "'instanceof' against a binding holding a class that extends Array and has subclasses",
       );
-    info = held;
+    info = held.info;
+    className = held.className;
+    local = held.local;
   }
-  if (info === null) return null;
   const value = lowerer.lowerExpr(expr.left);
   // Every evaluation of a function-local class creates its own class, so the
   // declaration-wide class test alone accepts an instance another evaluation
   // built. The instance carries the class value of the evaluation that made
   // it (`%classEnvironment`), which is what Node's `instanceof` compares
   // against the class value in scope.
-  const classValue = info.localClass ? classValueOperandForTest(lowerer, info, expr.right) : null;
+  const classValue = local ? classValueOperandForTest(lowerer, info, className, expr.right) : null;
   if (value.type.kind === "array") {
-    if (classValue === null)
-      return { kind: "instanceOf", value, className: info.def.name, type: BOOL, loc };
     const held = lowerer.declareHiddenLocal("%instanceofValue", value.type);
     const ref = (): IrExpr => ({ kind: "varRef", localId: held.id, type: value.type, loc });
+    const stmts: IrStmt[] = [{ kind: "varDecl", localId: held.id, init: value, loc }];
+    const descriptorTest: IrExpr = { kind: "instanceOf", value: ref(), className, type: BOOL, loc };
+    if (classValue === null)
+      return { kind: "seqExpr", stmts, result: descriptorTest, type: BOOL, loc };
+    // Node evaluates the right operand before the test, so its side effects
+    // and exceptions happen even when the instance's class already answers
+    // false.
+    const evaluation = lowerer.declareHiddenLocal("%instanceofClass", classValue.type);
+    stmts.push({ kind: "varDecl", localId: evaluation.id, init: classValue, loc });
     return {
       kind: "seqExpr",
-      stmts: [{ kind: "varDecl", localId: held.id, init: value, loc }],
+      stmts,
       result: {
         kind: "logical",
         op: "&&",
-        left: { kind: "instanceOf", value: ref(), className: info.def.name, type: BOOL, loc },
-        right: sameEvaluationInstance(ref(), info, classValue, loc),
+        left: descriptorTest,
+        right: sameEvaluationInstance(
+          ref(),
+          className,
+          { kind: "varRef", localId: evaluation.id, type: classValue.type, loc },
+          loc,
+        ),
         type: BOOL,
         loc,
       },
@@ -567,24 +583,24 @@ export function lowerArrayClassInstanceOf(
     };
   }
   if (value.type.kind === "union")
-    return arrayClassUnionInstanceOf(lowerer, value, info, loc, classValue);
+    return arrayClassUnionInstanceOf(lowerer, value, className, loc, classValue);
   if (value.type.kind === "dyn")
     return classValue === null
       ? {
           kind: "libCall",
           fn: "array.dynIsClass",
-          args: [value, { kind: "strLit", value: info.def.name, type: STRING, loc }],
+          args: [value, { kind: "strLit", value: className, type: STRING, loc }],
           type: BOOL,
           loc,
         }
       : {
           kind: "libCall",
           fn: "array.dynIsClassValue",
-          args: [value, { kind: "strLit", value: info.def.name, type: STRING, loc }, classValue],
+          args: [value, { kind: "strLit", value: className, type: STRING, loc }, classValue],
           type: BOOL,
           loc,
         };
-  if (value.type.kind === "object" && value.type.className === info.def.name)
+  if (value.type.kind === "object" && value.type.className === className)
     return {
       kind: "seqExpr",
       stmts: [{ kind: "exprStmt", expr: value, loc }],
@@ -595,16 +611,84 @@ export function lowerArrayClassInstanceOf(
   return null;
 }
 
-/** `x instanceof X` for a class X declared `extends Array` on a union (an
- * element read of an array of X instances is `X | undefined`): an array arm
- * tests the array's class at run time, a checked-dynamic arm asks the
- * runtime, and every other arm is no instance. */
+/** The class a binding or property holding a class value names: its
+ * ClassInfo when collected, or the name of a function-local class that is
+ * not collected yet (its class value is then read from the operand). */
+function heldArrayClass(
+  lowerer: Lowerer,
+  right: ts.Expression,
+): { className: string; local: boolean; info: ClassInfo | null } | null {
+  const stored = storedClassValueType(lowerer, right);
+  const mapped = lowerer.mapTypeOf(lowerer.typeOf(right));
+  const name =
+    stored?.kind === "classval"
+      ? stored.className
+      : mapped?.kind === "classval"
+        ? mapped.className
+        : null;
+  const held = name === null ? undefined : lowerer.classes.get(name);
+  if (held !== undefined && arrayRootOf(held) !== null)
+    return { className: held.def.name, local: held.localClass !== undefined, info: held };
+  const decl = lowerer.typeOf(right).getSymbol()?.valueDeclaration;
+  const uncollected =
+    decl !== undefined && ts.isClassLikeDeclaration(decl)
+      ? uncollectedLocalArraySubclass(lowerer, decl)
+      : null;
+  return uncollected === null ? null : { className: uncollected, local: true, info: null };
+}
+
+/** The mangled name of a class declared inside a function that extends
+ * `Array`, or null. Its instances carry the class value in
+ * `%classEnvironment`, so a test that runs before the class is collected
+ * still answers. */
+function uncollectedLocalArraySubclass(
+  lowerer: Lowerer,
+  decl: ts.ClassLikeDeclaration,
+): string | null {
+  if (!declaredInsideFunction(decl)) return null;
+  return extendsArrayDeclaration(lowerer, decl) ? lowerer.classNamer(decl) : null;
+}
+
+function declaredInsideFunction(decl: ts.Node): boolean {
+  for (let parent: ts.Node | undefined = decl.parent; parent; parent = parent.parent) {
+    if (ts.isSourceFile(parent)) return false;
+    if (ts.isFunctionLike(parent)) return true;
+  }
+  return false;
+}
+
+/** Whether a class declaration's `extends` chain reaches the global
+ * `Array`. */
+function extendsArrayDeclaration(lowerer: Lowerer, decl: ts.ClassLikeDeclaration): boolean {
+  let current: ts.ClassLikeDeclaration | undefined = decl;
+  for (let depth = 0; current !== undefined && depth < 64; depth++) {
+    const heritage = extendsElementOf(current)?.expression;
+    if (heritage === undefined) return false;
+    let expression: ts.Expression = heritage;
+    while (ts.isParenthesizedExpression(expression)) expression = expression.expression;
+    if (!ts.isIdentifier(expression)) return false;
+    if (lowerer.isStdlibGlobal(expression, "Array")) return true;
+    const base = lowerer.resolveValueSymbol(expression)?.valueDeclaration;
+    current = base !== undefined && ts.isClassLikeDeclaration(base) ? base : undefined;
+  }
+  return false;
+}
+
 /** The class value `instanceof` compares for a function-local class: the
- * binding itself, or a checked-dynamic read of the class value (a property
- * holding the class) validated back to the class value it denotes. */
-function classValueOperandForTest(lowerer: Lowerer, info: ClassInfo, right: ts.Expression): IrExpr {
-  const type: IrType = { kind: "classval", className: info.def.name };
-  if (ts.isIdentifier(right)) return lowerer.classValueRef(info, right);
+ * class's own binding, or the value a binding or property holds, validated
+ * back to the class value it denotes. */
+function classValueOperandForTest(
+  lowerer: Lowerer,
+  info: ClassInfo | null,
+  className: string,
+  right: ts.Expression,
+): IrExpr {
+  const type: IrType = { kind: "classval", className };
+  if (info !== null && ts.isIdentifier(right)) {
+    const decl = lowerer.resolveValueSymbol(right)?.valueDeclaration;
+    if (decl !== undefined && ts.isClassLikeDeclaration(decl))
+      return lowerer.classValueRef(info, right);
+  }
   const value = lowerer.lowerExpr(right);
   return value.type.kind === "classval" ? value : lowerer.coerceToExpected(value, type);
 }
@@ -614,7 +698,7 @@ function classValueOperandForTest(lowerer: Lowerer, info: ClassInfo, right: ts.E
  * test alone cannot tell two evaluations apart. */
 function sameEvaluationInstance(
   value: IrExpr,
-  info: ClassInfo,
+  className: string,
   classValue: IrExpr,
   loc: SrcLoc,
 ): IrExpr {
@@ -623,10 +707,15 @@ function sameEvaluationInstance(
     op: "===",
     left: {
       kind: "fieldGet",
-      obj: arrayClassView(info, value, loc),
-      className: info.def.name,
-      field: `%classEnvironment:${info.def.name}`,
-      type: { kind: "classval", className: info.def.name },
+      obj: {
+        kind: "downcast",
+        value,
+        type: { kind: "object", className },
+        loc,
+      },
+      className,
+      field: `%classEnvironment:${className}`,
+      type: { kind: "classval", className },
       loc,
     },
     right: classValue,
@@ -638,7 +727,7 @@ function sameEvaluationInstance(
 function arrayClassUnionInstanceOf(
   lowerer: Lowerer,
   value: IrExpr,
-  info: ClassInfo,
+  className: string,
   loc: SrcLoc,
   classValue: IrExpr | null,
 ): IrExpr | null {
@@ -646,7 +735,6 @@ function arrayClassUnionInstanceOf(
   const unionId = value.type.unionId;
   const arms = lowerer.unions.get(unionId)?.arms;
   if (arms === undefined) return null;
-  const className = info.def.name;
   const key = `instanceof.arrayClass:${unionId}:${className}`;
   let helper = lowerer.valueHelpers.get(key);
   if (!helper) {
@@ -676,7 +764,7 @@ function arrayClassUnionInstanceOf(
         evaluation === null
           ? null
           : arm.kind === "array"
-            ? sameEvaluationInstance(narrowed, info, evaluation, loc)
+            ? sameEvaluationInstance(narrowed, className, evaluation, loc)
             : {
                 kind: "libCall",
                 fn: "array.dynIsClassValue",
@@ -744,22 +832,104 @@ export function arrayClassOfType(lowerer: Lowerer, type: ts.Type): ClassInfo | n
 }
 
 /** `x.constructor` on an instance of a class declared `extends Array`: the
- * class (the class has no subclasses, so the static type names it). */
+ * class. A class declared inside a function has one class value per
+ * evaluation, and the instance carries it (`%classEnvironment`), so the read
+ * answers without resolving the declaration from outside the evaluation. */
 export function lowerArrayClassConstructorRead(
   lowerer: Lowerer,
   access: ts.PropertyAccessExpression,
   loc: SrcLoc,
 ): IrExpr | null {
   if (access.name.text !== "constructor") return null;
-  const info = arrayClassOfType(lowerer, lowerer.typeOf(access.expression));
-  if (info === null) return null;
+  const receiverType = lowerer.typeOf(access.expression);
+  const info = arrayClassOfType(lowerer, receiverType);
   const value = lowerer.lowerExpr(access.expression);
-  const cls = lowerer.classValueRef(info, access);
+  if (info !== null) {
+    if (info.localClass !== undefined)
+      return arrayClassEnvironmentValue(lowerer, value, info.def.name, loc);
+    const cls = lowerer.classValueRef(info, access);
+    return {
+      kind: "seqExpr",
+      stmts: [{ kind: "exprStmt", expr: value, loc }],
+      result: cls,
+      type: cls.type,
+      loc,
+    };
+  }
+  // The declaration may not be collected yet when this read lowers before
+  // the function body: its class value is still on the instance.
+  const decl = receiverType.getSymbol()?.valueDeclaration;
+  const className =
+    decl !== undefined && ts.isClassLikeDeclaration(decl)
+      ? uncollectedLocalArraySubclass(lowerer, decl)
+      : null;
+  return className === null ? null : arrayClassEnvironmentValue(lowerer, value, className, loc);
+}
+
+/** `x.constructor.name` on an instance of a class declared `extends
+ * Array`: the class's own name. A class declared inside a function answers
+ * from the declaration the instance's type names, without collecting it.
+ * Null for a module-level class (its name folds elsewhere) and for every
+ * other read. */
+export function lowerArrayClassConstructorNameRead(
+  lowerer: Lowerer,
+  access: ts.PropertyAccessExpression,
+  loc: SrcLoc,
+): IrExpr | null {
+  if (access.name.text !== "name") return null;
+  const constructorRead = access.expression;
+  if (
+    !ts.isPropertyAccessExpression(constructorRead) ||
+    constructorRead.name.text !== "constructor"
+  )
+    return null;
+  const receiverType = lowerer.typeOf(constructorRead.expression);
+  const info = arrayClassOfType(lowerer, receiverType);
+  if (info !== null && info.localClass === undefined) return null;
+  const decl = receiverType.getSymbol()?.valueDeclaration;
+  const className =
+    info !== null
+      ? (info.def.jsName ?? info.def.name)
+      : decl !== undefined && ts.isClassLikeDeclaration(decl) && declaredInsideFunction(decl)
+        ? (decl.name?.text ?? "")
+        : null;
+  if (className === null) return null;
   return {
     kind: "seqExpr",
-    stmts: [{ kind: "exprStmt", expr: value, loc }],
-    result: cls,
-    type: cls.type,
+    stmts: [{ kind: "exprStmt", expr: lowerer.lowerExpr(constructorRead.expression), loc }],
+    result: { kind: "strLit", value: className, type: STRING, loc },
+    type: STRING,
+    loc,
+  };
+}
+
+/** The class value a function-local class's instance carries, read from its
+ * `%classEnvironment` field. */
+function arrayClassEnvironmentValue(
+  lowerer: Lowerer,
+  value: IrExpr,
+  className: string,
+  loc: SrcLoc,
+): IrExpr {
+  const type: IrType = { kind: "classval", className };
+  const held = lowerer.declareHiddenLocal("%constructorReceiver", value.type);
+  return {
+    kind: "seqExpr",
+    stmts: [{ kind: "varDecl", localId: held.id, init: value, loc }],
+    result: {
+      kind: "fieldGet",
+      obj: {
+        kind: "downcast",
+        value: { kind: "varRef", localId: held.id, type: value.type, loc },
+        type: { kind: "object", className },
+        loc,
+      },
+      className,
+      field: `%classEnvironment:${className}`,
+      type,
+      loc,
+    },
+    type,
     loc,
   };
 }

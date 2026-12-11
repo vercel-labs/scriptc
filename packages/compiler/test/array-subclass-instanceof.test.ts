@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
 import { compile, deserializeModule, validateModule } from "../src/index.js";
-import type { IrExpr, IrModule } from "../src/ir/ir.js";
+import type { IrModule } from "../src/ir/ir.js";
 
 async function lower(source: string): Promise<IrModule> {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-array-instanceof-"));
@@ -123,4 +123,73 @@ console.log(numbers instanceof Numbers, any instanceof Numbers);
   expect(seen.classEnvironmentReads).toBe(0);
   expect(seen.dynIsClassValue).toBe(0);
   expect(seen.dynIsClass).toBeGreaterThan(0);
+});
+
+test("the right operand is evaluated before the class test", async () => {
+  const module = await lower(`
+function make() {
+  class Rec extends Array<number> {}
+  return { rec: new Rec(), Rec };
+}
+const a = make();
+function classValue() {
+  return a.Rec;
+}
+const plain: number[] = [];
+console.log(plain instanceof classValue());
+`);
+  // The class value lowers into a local declared ahead of the test, so its
+  // side effects and exceptions happen even when the instance is not of the
+  // class.
+  const text = JSON.stringify(module.functions);
+  expect(text).toContain('"localId":"%instanceofClass');
+  const order = module.functions.flatMap((fn) => {
+    const ids: string[] = [];
+    const walk = (value: unknown): void => {
+      if (value === null || typeof value !== "object") return;
+      if (Array.isArray(value)) {
+        for (const item of value) walk(item);
+        return;
+      }
+      const node = value as Record<string, unknown>;
+      if (node["kind"] === "varDecl" && typeof node["localId"] === "string")
+        ids.push(node["localId"]);
+      for (const child of Object.values(node)) walk(child);
+    };
+    walk(fn.body);
+    return ids;
+  });
+  const valueIndex = order.findIndex((id) => id.startsWith("%instanceofValue"));
+  const classIndex = order.findIndex((id) => id.startsWith("%instanceofClass"));
+  expect(valueIndex).toBeGreaterThanOrEqual(0);
+  expect(classIndex).toBeGreaterThan(valueIndex);
+});
+
+test("a constructor stored in a binding compares the carried class value", async () => {
+  const module = await lower(`
+function make() {
+  class Rec extends Array<number> {}
+  return { rec: new Rec(), Rec };
+}
+const K = make().Rec;
+const value: any = make().rec;
+console.log(value instanceof K);
+`);
+  const seen = facts(module);
+  expect(seen.dynIsClassValue).toBeGreaterThan(0);
+});
+
+test("reading .constructor on a factory-returned instance reads the carried class value", async () => {
+  const module = await lower(`
+function make() {
+  class Rec extends Array<number> {
+    tag = "r";
+  }
+  return new Rec();
+}
+const rec = make();
+console.log(rec.constructor.name);
+`);
+  const seen = facts(module);
+  expect(seen.classEnvironmentReads).toBeGreaterThan(0);
 });

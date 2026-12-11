@@ -50,3 +50,24 @@ console.log("union", a.isFirst(a.rec), a.isFirst(b.rec));
 
 // The class value crosses as a value to a callee that only holds it.
 console.log("passed", a.check(a.Rec, a.rec), a.check(b.Rec, a.rec), a.check(b.Rec, b.rec));
+
+// A factory-returned constructor stored in a module-level identifier.
+const Stored = make("stored").Rec;
+const stamped = make("stamped").rec;
+console.log("stored", stamped instanceof Stored, (stamped as any) instanceof Stored);
+console.log("stored-own", a.rec instanceof Stored);
+
+// The right operand is evaluated before the test, so its side effects and
+// exceptions happen even when the instance's class already answers false.
+let evaluations = 0;
+function classValue() {
+  evaluations += 1;
+  return a.Rec;
+}
+const plainArray: number[] = [];
+console.log("order", plainArray instanceof classValue(), evaluations);
+console.log("order-own", a.rec instanceof classValue(), evaluations);
+
+// `x.constructor` of an instance a factory returned.
+console.log("constructor", a.rec.constructor.name, a.rec.constructor === a.rec.constructor);
+console.log("constructor-other", a.rec.constructor === b.rec.constructor);

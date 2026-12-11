@@ -29,6 +29,7 @@ import {
   arrayClassDeclaresMember,
   arrayClassMemberOwner,
   arrayClassReceiver,
+  lowerArrayClassConstructorNameRead,
   lowerArrayClassConstructorRead,
 } from "../builtins/array-classes.js";
 import { indexedUnionArms, lowerIndexedUnionMember } from "../indexed-unions.js";
@@ -879,6 +880,8 @@ export function lowerPropertyAccessExpr(
   }
   const heldLoaderMember = heldLoaderMemberThrow(lowerer, expr);
   if (heldLoaderMember !== null) return heldLoaderMember;
+  const arrayClassName = lowerArrayClassConstructorNameRead(lowerer, expr, loc);
+  if (arrayClassName !== null) return arrayClassName;
   const arrayClassConstructor = lowerArrayClassConstructorRead(lowerer, expr, loc);
   if (arrayClassConstructor !== null) return arrayClassConstructor;
   // `x.constructor`, `x.constructor.name` and a static read through

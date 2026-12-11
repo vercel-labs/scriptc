@@ -58,3 +58,24 @@ proto.method = () => "replaced";
 console.log("replaced", loose.method(), proto.method === original);
 delete proto.method;
 console.log("deleted", Object.hasOwn(proto, "method"), typeof proto.method);
+
+// Symbol-keyed members reflect under their symbols, not internal names.
+class Tagged {
+  [Symbol.iterator](): string {
+    return "it";
+  }
+  get [Symbol.toStringTag](): string {
+    return "Tagged";
+  }
+  plain(): number {
+    return 1;
+  }
+}
+const tagged = new Tagged();
+const taggedProto: any = (tagged as any).constructor.prototype;
+console.log(JSON.stringify(Object.getOwnPropertyNames(taggedProto)));
+console.log(
+  Reflect.ownKeys(taggedProto)
+    .map((key) => (typeof key === "symbol" ? key.toString() : key))
+    .join(","),
+);

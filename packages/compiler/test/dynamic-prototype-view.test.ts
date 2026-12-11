@@ -8,14 +8,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
 import { compile, deserializeModule, validateModule } from "../src/index.js";
-import type { IrModule } from "../src/ir/ir.js";
+import type { IrExpr, IrModule } from "../src/ir/ir.js";
 
-async function lower(source: string): Promise<IrModule> {
+async function lower(source: string, project?: string): Promise<IrModule> {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-dynamic-prototype-view-"));
   try {
     const entry = join(dir, "main.ts");
     const output = join(dir, "main.ir.json");
     await writeFile(entry, source);
+    if (project !== undefined) await writeFile(join(dir, "tsconfig.json"), project);
     const result = await compile(entry, { outDir: dir, outPath: output, outputKind: "ir" });
     if (!result.ok)
       throw new Error(result.diagnostics.map((item) => `${item.code}: ${item.message}`).join("\n"));
@@ -165,4 +166,106 @@ console.log(
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("a reflected prototype keeps legacy method decorators compiling", async () => {
+  // A decorated method's slot keeps its original-value registration: the
+  // decorator lowering requires it, and the full view defines the slots
+  // itself.
+  const module = await lower(
+    `
+function plusOne(target: object, key: string, descriptor: PropertyDescriptor) {
+  const original = descriptor.value as (this: object) => number;
+  descriptor.value = function (this: object) {
+    return original.call(this) + 1;
+  };
+}
+class C {
+  @plusOne
+  m() {
+    return 1;
+  }
+}
+const c: any = new C();
+const proto: any = (c as any).constructor.prototype;
+console.log((c as any).m(), Object.getOwnPropertyNames(proto).length);
+`,
+    JSON.stringify({
+      compilerOptions: { target: "ES2022", strict: true, experimentalDecorators: true },
+    }),
+  );
+  expect(module.globals.some((global) => String(global.id).includes(".original.m"))).toBe(true);
+});
+
+test("a reflected prototype defines symbol-keyed members under their symbols", async () => {
+  const module = await lower(`
+class Coll {
+  [Symbol.iterator](): string {
+    return "it";
+  }
+  plain(): number {
+    return 1;
+  }
+}
+const c: any = new Coll();
+const proto: any = (c as any).constructor.prototype;
+console.log(Reflect.ownKeys(proto).length);
+`);
+  const keys: string[] = [];
+  for (const fn of module.functions) {
+    const walk = (value: unknown): void => {
+      if (value === null || typeof value !== "object") return;
+      if (Array.isArray(value)) {
+        for (const item of value) walk(item);
+        return;
+      }
+      const node = value as Record<string, unknown>;
+      const isDefine =
+        (node["kind"] === "libCall" && node["fn"] === "dyn.defineProperty") ||
+        (node["kind"] === "call" && node["callee"] === "%dyn.class.defineProperty");
+      if (isDefine) {
+        const key = (node["args"] as IrExpr[])[1];
+        if (key?.kind === "dynFrom") keys.push(JSON.stringify(key.value));
+        else if (key !== undefined) keys.push(JSON.stringify(key));
+      }
+      for (const child of Object.values(node)) walk(child);
+    };
+    walk(fn.body);
+  }
+  expect(keys.some((key) => key.includes("sym.wellKnown") && key.includes("iterator"))).toBe(true);
+  expect(keys.some((key) => key.includes("sym:iterator"))).toBe(false);
+});
+
+test("a reflected prototype marks itself reflected", async () => {
+  const module = await lower(`
+class A {
+  m(): number {
+    return 1;
+  }
+}
+const a: any = new A();
+const proto: any = (a as any).constructor.prototype;
+console.log(Object.getOwnPropertyNames(proto).join(","));
+`);
+  const assigned = module.functions.some((fn) => {
+    let found = false;
+    const walk = (value: unknown): void => {
+      if (found || value === null || typeof value !== "object") return;
+      if (Array.isArray(value)) {
+        for (const item of value) walk(item);
+        return;
+      }
+      const node = value as Record<string, unknown>;
+      if (
+        node["kind"] === "assign" &&
+        typeof node["localId"] === "string" &&
+        node["localId"].endsWith(".reflected")
+      )
+        found = true;
+      for (const child of Object.values(node)) walk(child);
+    };
+    walk(fn.body);
+    return found;
+  });
+  expect(assigned).toBe(true);
 });

@@ -30,3 +30,22 @@ export function summary(): number {
 export function overflowResult(): number {
   return overflowed;
 }
+
+export function holdAll(): void {
+  for (let i = 0; i < 16; i++) void hostOperation("echo");
+}
+
+let capacity = 0;
+
+export async function takeCapacity(): Promise<void> {
+  try {
+    await hostOperation("echo");
+    capacity = 1;
+  } catch {
+    capacity = 0;
+  }
+}
+
+export function capacityResult(): number {
+  return capacity;
+}

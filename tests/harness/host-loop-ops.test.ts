@@ -264,6 +264,37 @@ describe("host operations thread-instance isolation (P3 security)", () => {
     expect(run.stdout).toBe("overflow:1\n");
   });
 
+  test("a poisoned instance releases its reserved host-operation capacity", async () => {
+    const dir = join(fixtureRoot, "host-loop-ops-threaded");
+    const outDir = mkdtempSync(join(tmpdir(), "scriptc-hlo-poison-"));
+    const profile = JSON.parse(readFileSync(join(dir, "profile.json"), "utf8")) as {
+      entry: string;
+    };
+    profile.entry = join(dir, profile.entry);
+    const profilePath = join(outDir, "profile.json");
+    writeFileSync(profilePath, JSON.stringify(profile, null, 2));
+    const result = await compileLibrary({ profilePath, outDir, sanitize: true });
+    if (!result.ok) {
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const bin = join(outDir, "probe-poison-budget");
+    execFileSync("clang", [
+      "-std=c11",
+      "-fsanitize=address",
+      "-g",
+      "-pthread",
+      join(dir, "probe-poison-budget.c"),
+      result.archivePath,
+      "-lm",
+      "-o",
+      bin,
+    ]);
+    const run = spawnSync(bin, [], { encoding: "utf8", timeout: 120_000 });
+    expect(run.stderr).toBe("");
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe("capacity:1\n");
+  });
+
   test("a promise-allocation trap does not leave the registry lock held", async () => {
     const dir = join(fixtureRoot, "host-loop-ops-threaded");
     const outDir = mkdtempSync(join(tmpdir(), "scriptc-hlo-oom-"));

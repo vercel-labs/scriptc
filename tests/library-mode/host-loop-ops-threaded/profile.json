@@ -33,6 +33,14 @@
       "symbol": "hlt_overflow_result",
       "params": [],
       "returns": "f64"
+    },
+    { "export": "holdAll", "symbol": "hlt_hold_all", "params": [], "returns": "void" },
+    { "export": "takeCapacity", "symbol": "hlt_take_capacity", "params": [], "returns": "void" },
+    {
+      "export": "capacityResult",
+      "symbol": "hlt_capacity_result",
+      "params": [],
+      "returns": "f64"
     }
   ]
 }

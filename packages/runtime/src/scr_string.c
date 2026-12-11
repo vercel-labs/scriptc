@@ -1390,9 +1390,17 @@ static inline uint32_t scr_utf8_decode(const char *p, size_t *adv) {
     *adv = 1;
     return c;
   }
+  uint32_t cp = ((uint32_t)(c & 0x07u) << 18) | ((uint32_t)((unsigned char)p[1] & 0x3Fu) << 12) |
+                ((uint32_t)((unsigned char)p[2] & 0x3Fu) << 6) | ((unsigned char)p[3] & 0x3Fu);
+  if (cp > 0x10FFFFu) {
+    /* Not a scalar: a raw byte string can encode it. Treat the lead as a
+     * lone byte rather than handing consumers a value past the Unicode
+     * tables. */
+    *adv = 1;
+    return c;
+  }
   *adv = 4;
-  return ((uint32_t)(c & 0x07u) << 18) | ((uint32_t)((unsigned char)p[1] & 0x3Fu) << 12) |
-         ((uint32_t)((unsigned char)p[2] & 0x3Fu) << 6) | ((unsigned char)p[3] & 0x3Fu);
+  return cp;
 }
 
 /* ── WTF-8 lone surrogates (scr_runtime.h) ────────────────────────── */
@@ -2874,9 +2882,21 @@ static ScrStr *scr_str_slice_units(ScrStr *s, ScrSidx *e,
   bool from_mid, to_mid;
   size_t from_b = scr_u16_to_byte_c(s, e, from, &from_mid);
   size_t to_b = scr_u16_to_byte_c(s, e, to, &to_mid);
+  /* A raw byte string can end in a truncated sequence the UTF-16 walk
+   * treats as an astral char. Never extend or subtract past the buffer. */
+  if (from_mid && (from_b > s->len || from_b + 4 > s->len)) {
+    from_mid = false;
+    from_b = s->len;
+  }
+  if (to_mid && (to_b > s->len || to_b + 4 > s->len)) {
+    to_mid = false;
+    to_b = s->len;
+  }
+  if (from_b > s->len || to_b > s->len || from_b > to_b) return scr_str_empty();
   /* Both *_mid offsets point at the start of the split astral char; the
    * kept content is the whole chars strictly inside the boundaries. */
   size_t content_b = from_mid ? from_b + 4 : from_b;
+  if (content_b > to_b) content_b = to_b;
   size_t content_len = to_b - content_b;
 
   if (!from_mid && !to_mid) {
@@ -4299,8 +4319,11 @@ static size_t scr_str_cp_count(const ScrStr *s) {
 double scr_str_code_point_count(const ScrStr *s) { return (double)scr_str_cp_count(s); }
 
 ScrArr *scr_str_code_points(ScrStr *s) {
-  size_t count = scr_str_cp_count(s);
-  ScrArr *out = scr_arr_new_inline(SCR_ELEM_STR, count, false);
+  /* A raw byte string can hold stray continuation or truncated lead bytes;
+   * the decode walk then yields more pieces than the byte-reduction count
+   * scr_str_cp_count gives. Allocate the byte length (the true upper bound)
+   * and set the exact length from the walk. */
+  ScrArr *out = scr_arr_new_inline(SCR_ELEM_STR, s->len, false);
   size_t k = 0;
   for (size_t b = 0; b < s->len;) {
     unsigned char c = (unsigned char)s->data[b];
@@ -4314,8 +4337,8 @@ ScrArr *scr_str_code_points(ScrStr *s) {
     out->data[k++] = (uint64_t)(uintptr_t)scr_str_char_of(s->data + b, adv);
     b += adv;
   }
-  out->len = (uint32_t)count;
-  out->filled = (uint32_t)count;
+  out->len = (uint32_t)k;
+  out->filled = (uint32_t)k;
   return out;
 }
 

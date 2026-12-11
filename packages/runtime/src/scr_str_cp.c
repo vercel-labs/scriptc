@@ -8,6 +8,7 @@
 #include "scr_str_cp.h"
 
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 static size_t as_size(double index) {
@@ -181,10 +182,38 @@ double scr_str_cp_index_of(const ScrStr *s, const ScrStr *needle, double from) {
     if (from > (double)cp_len) return -1;
     return start_cp;
   }
-  for (size_t i = start; i + m <= s->len; i++) {
-    if (memcmp(p + i, needle->data, m) == 0) return cp_index_of_byte(p, i);
+  if (m > s->len - start) return -1;
+  /* KMP over the raw bytes: linear in the haystack and needle, where the
+   * byte-by-byte rescan was quadratic (a long prefix that almost matches
+   * at every position). A match must start at a code-point boundary —
+   * never at a continuation byte — which is the only difference from a
+   * byte search, and checking it costs one byte test per match. */
+  const uint8_t *n = (const uint8_t *)needle->data;
+  size_t *prefix = malloc(m * sizeof *prefix);
+  if (prefix == NULL) scr_trap("scriptc: out of memory\n");
+  prefix[0] = 0;
+  size_t k = 0;
+  for (size_t i = 1; i < m; i++) {
+    while (k > 0 && n[i] != n[k]) k = prefix[k - 1];
+    if (n[i] == n[k]) k++;
+    prefix[i] = k;
   }
-  return -1;
+  k = 0;
+  double found = -1;
+  for (size_t i = start; i < s->len; i++) {
+    while (k > 0 && p[i] != n[k]) k = prefix[k - 1];
+    if (p[i] == n[k]) k++;
+    if (k == m) {
+      size_t at = i + 1 - m;
+      if (at == start || (p[at] & 0xC0u) != 0x80u) {
+        found = cp_index_of_byte(p, at);
+        break;
+      }
+      k = prefix[k - 1];
+    }
+  }
+  free(prefix);
+  return found;
 }
 
 ScrStr *scr_str_from_code_point_one(double code) {

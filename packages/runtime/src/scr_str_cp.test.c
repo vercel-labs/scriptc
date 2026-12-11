@@ -6,7 +6,9 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static int failures;
 
@@ -117,6 +119,104 @@ int main(void) {
       "AB\xF0\xF0\xF0\xF0",
       6);
   scr_str_release(truncated_fill);
+
+  /* Audit: every UTF-8 consumer named by the review on a raw string with
+   * truncated sequences — slice, search, compare, case mapping, code
+   * points. Sanitizer builds make any read past the buffer fail here. */
+  uint8_t bad_bytes[6] = {0xF0, 0x9F, 0x61, 0xE2, 0x82, 0xFF};
+  ScrBytes *bad_data = scr_bytes_from_data(bad_bytes, 6);
+  ScrStr *bad = scr_str_from_bytes_raw(bad_data);
+  ScrStr *piece = scr_str_slice(bad, 0, 2);
+  scr_str_release(piece);
+  piece = scr_str_slice(bad, 1, 5);
+  scr_str_release(piece);
+  piece = scr_str_substring(bad, 0, 3);
+  scr_str_release(piece);
+  check_num("indexOf on truncated raw", scr_str_index_of(bad, str("a"), 0), 2);
+  check_num("lastIndexOf on truncated raw", scr_str_last_index_of(bad, str("\xE2")), 3);
+  (void)scr_str_cmp(bad, bad);
+  /* toUpperCase/toLowerCase decode in scr_regex.c and are covered by
+     scr_regex.test.c's sanitizer lane. */
+  ScrArr *points = scr_str_code_points(bad);
+  check_num("code points of truncated raw", (double)points->len, 6);
+  scr_arr_release(points);
+  scr_str_release(bad);
+  scr_bytes_release(bad_data);
+
+  /* The same consumers where the string ends mid-sequence: the last byte is
+     a lead whose continuations lie past the allocation. */
+  uint8_t tail_bytes[4] = {0x61, 0xF0, 0x9F, 0xE2};
+  ScrBytes *tail_data = scr_bytes_from_data(tail_bytes, 4);
+  ScrStr *tail = scr_str_from_bytes_raw(tail_data);
+  piece = scr_str_slice(tail, 0, 1);
+  scr_str_release(piece);
+  piece = scr_str_slice(tail, 1, 3);
+  scr_str_release(piece);
+  piece = scr_str_substring(tail, 0, 2);
+  scr_str_release(piece);
+  check_num("indexOf on tail-truncated raw", scr_str_index_of(tail, str("\xF0"), 0), 1);
+  check_num("lastIndexOf on tail-truncated raw", scr_str_last_index_of(tail, str("\x9F")), 2);
+  (void)scr_str_cmp(tail, tail);
+  ScrStr *other = scr_str_new("b", 1);
+  (void)scr_str_cmp(tail, other);
+  scr_str_release(other);
+  points = scr_str_code_points(tail);
+  check_num("code points of tail-truncated raw", (double)points->len, 4);
+  scr_arr_release(points);
+  scr_str_release(tail);
+  scr_bytes_release(tail_data);
+
+  /* A 4-byte lead followed by two continuation bytes: the old decoder
+     consumed four bytes regardless, and the code-point writer then wrote
+     more entries than the counter reserved. */
+  uint8_t mid_bytes[3] = {0xF0, 0x9F, 0xE2};
+  ScrBytes *mid_data = scr_bytes_from_data(mid_bytes, 3);
+  ScrStr *mid = scr_str_from_bytes_raw(mid_data);
+  points = scr_str_code_points(mid);
+  check_num("code points of swallowed lead", (double)points->len, 3);
+  scr_arr_release(points);
+  piece = scr_str_slice(mid, 0, 2);
+  scr_str_release(piece);
+  (void)scr_str_index_of(mid, str("\x9F"), 0);
+  scr_str_release(mid);
+  scr_bytes_release(mid_data);
+
+  /* A two-byte lead as the final byte: its continuation read the NUL
+     terminator and one byte past the allocation. */
+  uint8_t lead_bytes[1] = {0xE2};
+  ScrBytes *lead_data = scr_bytes_from_data(lead_bytes, 1);
+  ScrStr *lead = scr_str_from_bytes_raw(lead_data);
+  points = scr_str_code_points(lead);
+  check_num("code points of a final lead", (double)points->len, 1);
+  scr_arr_release(points);
+  piece = scr_str_slice(lead, 0, 1);
+  scr_str_release(piece);
+  (void)scr_str_last_index_of(lead, str("\xE2"));
+  scr_str_release(lead);
+  scr_bytes_release(lead_data);
+
+  /* A quadratic code-point search would take minutes on this almost-match
+   * haystack; the KMP search is linear. */
+  {
+    size_t n = 2000000, m = 1000000;
+    char *hay = malloc(n);
+    char *nd = malloc(m);
+    if (!hay || !nd) scr_trap("scriptc: out of memory\n");
+    memset(hay, 'a', n);
+    memset(nd, 'a', m);
+    nd[m - 1] = 'b';
+    ScrStr *h = scr_str_new(hay, n);
+    ScrStr *needle_big = scr_str_new(nd, m);
+    clock_t started = clock();
+    double found = scr_str_cp_index_of(h, needle_big, 0);
+    double seconds = (double)(clock() - started) / CLOCKS_PER_SEC;
+    check_num("linear search finds nothing", found, -1);
+    check_num("linear search within 2s", seconds < 2.0, 1);
+    scr_str_release(h);
+    scr_str_release(needle_big);
+    free(hay);
+    free(nd);
+  }
 
   uint8_t raw[3] = {0x61, 0xFF, 0x62};
   ScrBytes *bytes = scr_bytes_from_data(raw, 3);

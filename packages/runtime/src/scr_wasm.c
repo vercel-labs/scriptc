@@ -387,24 +387,18 @@ typedef struct ScrWasmEntry {
 _Thread_local uint64_t scr_wasm_stack_limit;
 
 /* One stack's WebAssembly execution state: the trap entry stack, whether
- * translated code is on top, the trap code of the call being unwound, the
- * externrefs an import returned, and the stack limit translated code
- * checks. A thread's main stack uses scr_wasm_main_state. An async fiber
- * carries a record of its own in a slot scr_async.c's SCR_WASM_FIBER_STATE
- * build hands to scr_wasm_fiber_enter on every fiber switch; the record is
- * created on the fiber's first entry into Wasm and freed with the fiber.
- * A fiber parked inside an import therefore keeps its trap stack,
- * keep-list and stack limit while another fiber or the main stack runs
- * Wasm. */
+ * translated code is on top, the trap code of the call being unwound, and
+ * the stack limit translated code checks. A thread's main stack uses
+ * scr_wasm_main_state. An async fiber carries a record of its own in a slot
+ * scr_async.c's SCR_WASM_FIBER_STATE build hands to scr_wasm_fiber_enter on
+ * every fiber switch; the record is created on the fiber's first entry into
+ * Wasm and freed with the fiber. A fiber parked inside an import therefore
+ * keeps its trap stack and stack limit while another fiber or the main
+ * stack runs Wasm. */
 typedef struct ScrWasmFiberState {
   ScrWasmEntry *top;
   bool running; /* translated code (not an import) is on top */
   int trap_code;
-  /* Externref values an import returned: translated code holds them
-   * without a reference, so they stay alive until the outermost export call
-   * returns. */
-  ScrDyn **kept;
-  size_t kept_count, kept_cap;
   /* scr_wasm_stack_limit's value for this stack (see above). */
   uint64_t stack_limit;
   /* WebAssembly.Suspending (stack switching): whether translated code on
@@ -413,6 +407,18 @@ typedef struct ScrWasmFiberState {
   bool suspendable;
   uint32_t non_wasm_depth;
 } ScrWasmFiberState;
+
+/* Externref values a Wasm call dropped or an import returned: translated
+ * code holds them without a reference, so they stay alive until no Wasm call
+ * is live on the thread. The list belongs to the thread rather than to one
+ * stack (scr_wasm_enter_ref counts the live calls across every stack): a
+ * store on one stack can replace a value whose only other holder is a frame
+ * on another stack that parked inside an import, so releasing a stack's
+ * entries when that stack's call returns would free a value still in use. */
+static _Thread_local ScrDyn **scr_wasm_kept;
+static _Thread_local size_t scr_wasm_kept_count, scr_wasm_kept_cap;
+/* Live scr_wasm_enter_ref calls on this thread, across every stack. */
+static _Thread_local size_t scr_wasm_live_calls;
 
 /* Thread-local in every build: each thread runs its own instances, and
  * the fault handler reads them. */
@@ -456,30 +462,27 @@ void scr_wasm_fiber_enter(void **slot) {
   scr_wasm_stack_limit = scr_wasm_state != NULL ? scr_wasm_state->stack_limit : 0;
 }
 
-/* Releases a finished fiber's record and the references it kept
- * (scr_async.c; the slot dies with the fiber). */
+/* Releases a finished fiber's record (scr_async.c; the slot dies with the
+ * fiber). The references the fiber kept are on the thread's list and are
+ * released when the last live Wasm call on the thread returns. */
 void scr_wasm_fiber_state_free(void *state) {
-  ScrWasmFiberState *s = state;
-  if (s == NULL) return;
-  while (s->kept_count) scr_dyn_release(s->kept[--s->kept_count]);
-  free(s->kept);
-  free(s);
+  if (state == NULL) return;
+  free(state);
 }
 
 static void scr_wasm_keep(ScrDyn *d) {
-  ScrWasmFiberState *state = scr_wasm_live();
-  if (state->kept_count == state->kept_cap) {
-    size_t cap = state->kept_cap ? state->kept_cap * 2 : 16;
-    ScrDyn **grown = realloc(state->kept, cap * sizeof *grown);
+  if (scr_wasm_kept_count == scr_wasm_kept_cap) {
+    size_t cap = scr_wasm_kept_cap ? scr_wasm_kept_cap * 2 : 16;
+    ScrDyn **grown = realloc(scr_wasm_kept, cap * sizeof *grown);
     if (!grown) scr_trap("scriptc: out of memory\n");
-    state->kept = grown;
-    state->kept_cap = cap;
+    scr_wasm_kept = grown;
+    scr_wasm_kept_cap = cap;
   }
-  state->kept[state->kept_count++] = scr_dyn_retain(d);
+  scr_wasm_kept[scr_wasm_kept_count++] = scr_dyn_retain(d);
 }
 
-static void scr_wasm_release_kept(ScrWasmFiberState *state) {
-  while (state->kept_count) scr_dyn_release(state->kept[--state->kept_count]);
+static void scr_wasm_release_kept(void) {
+  while (scr_wasm_kept_count) scr_dyn_release(scr_wasm_kept[--scr_wasm_kept_count]);
 }
 
 #ifdef SCR_WASM_ASAN
@@ -544,6 +547,7 @@ static __attribute__((noinline)) int scr_wasm_enter_ref(ScrWasmThunk fn, ScrWasm
 #endif
   ScrWasmFiberState *state = scr_wasm_live();
   ScrWasmEntry entry;
+  scr_wasm_live_calls++;
   entry.prev = state->top;
   entry.frame = (uintptr_t)__builtin_frame_address(0);
   if (!entry.prev) {
@@ -564,6 +568,7 @@ static __attribute__((noinline)) int scr_wasm_enter_ref(ScrWasmThunk fn, ScrWasm
   }
   state->running = was_running;
   state->top = entry.prev;
+  scr_wasm_live_calls--;
   return code;
 }
 
@@ -577,8 +582,9 @@ static int scr_wasm_enter(ScrWasmThunk fn, void *inst, const uint64_t *args, uin
  * guest could still hold them) are released. The results' externrefs are
  * borrowed from that list until then. */
 static void scr_wasm_leave(void) {
-  ScrWasmFiberState *state = scr_wasm_live();
-  if (!state->top && state->kept_count) scr_wasm_release_kept(state);
+  /* The last live call on the thread: no translated frame anywhere can
+   * still hold a kept reference. */
+  if (scr_wasm_live_calls == 0 && scr_wasm_kept_count) scr_wasm_release_kept();
 }
 
 static void scr_wasm_init_thunk(void *inst, const uint64_t *args, uint64_t *results) {
@@ -1133,7 +1139,7 @@ static void *scr_wasm_ref_retain(char elem, void *v) {
  * before the store), so it stays alive until the outermost call returns. */
 static void scr_wasm_drop_ref(ScrDyn *old) {
   if (!old) return;
-  if (scr_wasm_live()->top) scr_wasm_keep(old);
+  if (scr_wasm_live_calls > 0) scr_wasm_keep(old);
   scr_dyn_release(old);
 }
 

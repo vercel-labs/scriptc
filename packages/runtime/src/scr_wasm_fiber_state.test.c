@@ -1,11 +1,12 @@
 /* White-box checks for the WebAssembly runtime's per-stack execution state
- * (scr_wasm.c): the trap entry stack, the externref keeps and the stack limit
- * translated code checks belong to the stack that is running. Two fibers'
- * records stay separate across switches, the main stack keeps its own, a
- * fiber that never runs Wasm allocates none, and freeing a record releases
- * the references it kept. Built by scr_wasm_fiber_state.test.ts; the unit is
- * included so the records and the binding are reachable without exporting
- * them. */
+ * (scr_wasm.c): the trap entry stack and the stack limit translated code
+ * checks belong to the stack that is running. Two fibers' records stay
+ * separate across switches, the main stack keeps its own, a fiber that never
+ * runs Wasm allocates none, and the externref keeps belong to the thread and
+ * outlive the record of the stack that kept them, released only when the
+ * thread's last live Wasm call ends. Built by scr_wasm_fiber_state.test.ts;
+ * the unit is included so the records and the binding are reachable without
+ * exporting them. */
 #include "scr_runtime.h"
 #include <assert.h>
 #include <stdio.h>
@@ -63,14 +64,21 @@ int main(void) {
   assert(scr_wasm_stack_limit == 0);
   scr_wasm_fiber_enter(NULL);
 
-  /* Freeing a record releases exactly the reference it kept. */
+  /* A kept reference belongs to the thread's list, not to the stack that
+   * kept it: freeing that stack's record leaves it retained, and only the
+   * last live Wasm call's leave releases it. */
   scr_wasm_fiber_enter(&fiber_a);
   ScrDyn *value = scr_dyn_new_obj(); /* the test's reference */
-  scr_wasm_keep(value);               /* the record's reference */
+  scr_wasm_keep(value);               /* the thread's list */
   assert(value->rc == 2);
   scr_wasm_fiber_enter(NULL);
   scr_wasm_fiber_state_free(fiber_a);
-  /* The record's reference is gone; the test's keeps the value alive. */
+  assert(value->rc == 2); /* the record owned no reference */
+  scr_wasm_live_calls = 1; /* a Wasm call on another stack is still live */
+  scr_wasm_leave();
+  assert(value->rc == 2);
+  scr_wasm_live_calls = 0;
+  scr_wasm_leave();
   assert(value->rc == 1);
   scr_dyn_release(value);
 

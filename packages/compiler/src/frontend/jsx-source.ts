@@ -75,7 +75,9 @@ export function jsxPragmas(text: string): JsxPragmas {
   return pragmas;
 }
 
-/** The `/* ... *\/` comments before a file's first token (after a shebang). */
+/** The text of the multi-line comments before a file's first token (after a
+ * shebang), without the `/*` and `*\/` delimiters: a pragma value ends where
+ * the comment does, not at its closing `*\/`. */
 function leadingMultiLineComments(text: string): string[] {
   const comments: string[] = [];
   let i = text.startsWith("#!") ? text.indexOf("\n") : 0;
@@ -88,9 +90,8 @@ function leadingMultiLineComments(text: string): string[] {
       while (i < text.length && !isLineBreak(text.charCodeAt(i))) i++;
     } else if (text.startsWith("/*", i)) {
       const end = text.indexOf("*/", i + 2);
-      const close = end < 0 ? text.length : end + 2;
-      comments.push(text.slice(i, close));
-      i = close;
+      comments.push(text.slice(i + 2, end < 0 ? text.length : end));
+      i = end < 0 ? text.length : end + 2;
     } else {
       break;
     }

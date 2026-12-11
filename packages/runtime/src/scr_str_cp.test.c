@@ -104,12 +104,18 @@ int main(void) {
   /* A padded fill that is a raw-byte string can end in a truncated
    * sequence; padding must stay inside its bytes. */
   ScrStr *truncated_fill = str("\xF0\xF0");
-  ScrStr *padded = scr_str_pad_start(str(""), 7, truncated_fill);
-  check_num("pad with truncated fill stays bounded", padded != NULL && padded->len <= 16, 1);
-  scr_str_release(padded);
-  padded = scr_str_pad_end(str(""), 7, truncated_fill);
-  check_num("padEnd with truncated fill stays bounded", padded != NULL && padded->len <= 16, 1);
-  scr_str_release(padded);
+  /* A truncated tail is raw bytes, not an astral char split by the
+   * truncation: no synthesized surrogate, and the receiver stays whole. */
+  check_str(
+      "padStart with truncated fill",
+      scr_str_pad_start(str("AB"), 7, truncated_fill),
+      "\xF0\xF0\xF0\xF0" "AB",
+      6);
+  check_str(
+      "padEnd with truncated fill",
+      scr_str_pad_end(str("AB"), 7, truncated_fill),
+      "AB\xF0\xF0\xF0\xF0",
+      6);
   scr_str_release(truncated_fill);
 
   uint8_t raw[3] = {0x61, 0xFF, 0x62};

@@ -3658,7 +3658,11 @@ static ScrStr *scr_pad_impl(ScrStr *s, double maxLength, ScrStr *fill,
     if (prefix_b >= fill->len) break;
     size_t seq = scr_utf8_seq_len((unsigned char)fill->data[prefix_b]);
     if (seq > fill->len - prefix_b) {
-      prefix_half = true;
+      /* A truncated tail is one unit of raw bytes. It is NOT an astral
+       * char split by the truncation: prefix_half would decode the byte
+       * after the buffer (the NUL) and synthesize a bogus high surrogate,
+       * shortening the receiver. */
+      prefix_half = false;
       prefix_b = fill->len;
       prefix_units += 1;
       break;

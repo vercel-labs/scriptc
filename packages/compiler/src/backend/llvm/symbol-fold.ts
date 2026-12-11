@@ -37,7 +37,7 @@
  * shapes are not special-cased: their bodies fold only when they are
  * instruction-identical, which is exactly when sharing is sound.
  */
-import { type TextPart, isFileTextPart, textOfPart } from "../../text-parts.js";
+import { type TextPart, isFileTextPart, releaseTextParts, textOfPart } from "../../text-parts.js";
 
 type EntityKind = "function" | "global" | "type";
 
@@ -393,6 +393,16 @@ interface Proof {
    * the runtime looks a closure's name (and `toString` text) up by its entry
    * address, so merging entries with different names would rename values. */
   readonly identity: ReadonlyMap<string, string> | undefined;
+  /** Function symbols whose entry address the program compares (function-view
+   * adapters in `viewOf`, the jsval-entry and boxed-view box builders): their
+   * identity is the address, so they never fold. */
+  readonly addressObserved: ReadonlySet<string> | undefined;
+  /** Each weak-only descriptor's weak-analysis trace, by `@descriptor`. The
+   * descriptor does not reference it (the runtime's scr_weak_traces table
+   * does), so the proof must compare it explicitly: two layouts may share a
+   * descriptor — and with it one collector registry id, whose weak trace the
+   * analysis caches — only when their weak traces are bisimilar. */
+  readonly descriptorTraces: ReadonlyMap<string, string> | undefined;
 }
 
 /** A struct type's fields, or null when the text is not a literal struct.
@@ -475,6 +485,7 @@ function compareTexts(
     const eb = proof.table.get(keyB);
     if (ea === undefined || eb === undefined || ea.kind !== eb.kind) return false;
     if (!ea.foldable || !eb.foldable) return false;
+    if (proof.addressObserved?.has(keyA) || proof.addressObserved?.has(keyB)) return false;
     if (x.sigil === "@") {
       const identityA = proof.identity?.get(keyA);
       const identityB = proof.identity?.get(keyB);
@@ -544,6 +555,12 @@ function compareDefinitions(
     // text the runtime reports; its own name is not part of the compared text.
     if (proof.identity.get(keyOf(ea)) !== proof.identity.get(keyOf(eb))) return false;
   }
+  if (
+    ea.kind === "function" &&
+    proof.addressObserved !== undefined &&
+    (proof.addressObserved.has(keyOf(ea)) || proof.addressObserved.has(keyOf(eb)))
+  )
+    return false;
   const textA = proof.definition(ea);
   const textB = proof.definition(eb);
   if (textA === null || textB === null) return false;
@@ -564,6 +581,16 @@ function compareDefinitions(
       // The kind word (index 2) is the per-shape statistics index.
       if (i === 2) continue;
       if (!compareTexts(fieldsA[i]!, fieldsB[i]!, proof, map, work)) return false;
+    }
+    // The weak analysis follows a per-descriptor trace the descriptor itself
+    // does not name; a shared descriptor shares its collector registry id, so
+    // both layouts must agree on that trace.
+    const weakA = proof.descriptorTraces?.get(keyOf(ea));
+    const weakB = proof.descriptorTraces?.get(keyOf(eb));
+    if (weakA !== weakB) {
+      if (weakA === undefined || weakB === undefined) return false;
+      if (!map.add(weakA, weakB)) return false;
+      work.push([weakA, weakB, false]);
     }
     return true;
   }
@@ -718,6 +745,8 @@ export function foldSymbolIdenticalBodies(
   source: string,
   debug = false,
   identity?: ReadonlyMap<string, string>,
+  addressObserved?: ReadonlySet<string>,
+  descriptorTraces?: ReadonlyMap<string, string>,
 ): string {
   if (debug) return source;
   const entities = scanDefinitions(source);
@@ -735,6 +764,7 @@ export function foldSymbolIdenticalBodies(
   const groups = new Map<number, Entity[]>();
   for (const entity of entities) {
     if (entity.kind !== "function" || !entity.foldable) continue;
+    if (addressObserved?.has(keyOf(entity))) continue;
     const list = groups.get(entity.key);
     if (list === undefined) groups.set(entity.key, [entity]);
     else list.push(entity);
@@ -743,6 +773,8 @@ export function foldSymbolIdenticalBodies(
     table,
     definition: (entry) => definitionText(source, entry),
     identity,
+    addressObserved,
+    descriptorTraces,
   };
   // Two struct types may prove a body pair equal while differing in length:
   // the shorter one's body cannot reach the longer one's trailing fields. They
@@ -793,10 +825,28 @@ export function foldSymbolIdenticalBodies(
       }
     }
   }
+  // A named type must be defined before its first use in the module text, and
+  // a class's members are declared at different places. Rename to the member
+  // declared earliest, not the smallest name: the earliest definition then
+  // precedes every use (each member's own uses follow its definition, which
+  // follows the earliest one). Functions and globals may be referenced before
+  // their definition, so their classes keep the sorted minimum.
+  const earliest = (members: readonly string[]): string => {
+    let keep = members[0]!;
+    let declared = table.get(keep)?.start ?? Number.POSITIVE_INFINITY;
+    for (const member of members.slice(1)) {
+      const start = table.get(member)?.start ?? Number.POSITIVE_INFINITY;
+      if (start < declared) {
+        keep = member;
+        declared = start;
+      }
+    }
+    return keep;
+  };
   const renamed = new Map<string, string>();
   for (const members of classes.groups()) {
-    const keep = members[0]!;
-    for (const member of members.slice(1)) renamed.set(member, keep);
+    const keep = members[0]!.startsWith("%") ? earliest(members) : members[0]!;
+    for (const member of members) if (member !== keep) renamed.set(member, keep);
   }
   if (renamed.size === 0) return source;
   // Each renamed symbol's definitions are redundant; the kept name is the
@@ -822,6 +872,8 @@ export function foldSymbolIdenticalBodyParts(
   parts: readonly TextPart[],
   debug = false,
   identity?: ReadonlyMap<string, string>,
+  addressObserved?: ReadonlySet<string>,
+  descriptorTraces?: ReadonlyMap<string, string>,
 ): TextPart[] {
   if (debug) return [...parts];
   // Measure without decoding: a spilled build's parts are file ranges.
@@ -835,6 +887,17 @@ export function foldSymbolIdenticalBodyParts(
           : part.byteLength) + 1;
   if (length > MAX_FOLD_CHARS) return [...parts];
   const source = parts.map(textOfPart).join("\n");
-  const folded = foldSymbolIdenticalBodies(source, false, identity);
-  return folded === source ? [...parts] : [folded];
+  const folded = foldSymbolIdenticalBodies(
+    source,
+    false,
+    identity,
+    addressObserved,
+    descriptorTraces,
+  );
+  if (folded === source) return [...parts];
+  // The folded text replaces the parts, so no later step names their temporary
+  // files: release them now (a long-lived API worker would otherwise keep one
+  // spilled directory per folded build until the process exits).
+  releaseTextParts(parts);
+  return [folded];
 }

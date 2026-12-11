@@ -1,9 +1,15 @@
+import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { expect, test } from "vitest";
 import { compile } from "../../index.js";
-import { foldSymbolIdenticalBodies, renameSymbols } from "./symbol-fold.js";
+import { FunctionTexts } from "./function-texts.js";
+import {
+  foldSymbolIdenticalBodies,
+  foldSymbolIdenticalBodyParts,
+  renameSymbols,
+} from "./symbol-fold.js";
 
 /** The whole `.ll` text a source compiles to. */
 async function llvmFor(files: Record<string, string>): Promise<string> {
@@ -324,8 +330,8 @@ entry:
 }
 `;
   const identity = new Map([
-    ["@sc_f__x25_fn_a", '[[\"alphaNamed\"],[]]'],
-    ["@sc_f__x25_fn_b", '[[\"betaNamed\"],[]]'],
+    ["@sc_f__x25_fn_a", '[["alphaNamed"],[]]'],
+    ["@sc_f__x25_fn_b", '[["betaNamed"],[]]'],
   ]);
   const folded = foldSymbolIdenticalBodies(source, false, identity);
   expect(folded).toContain("@sc_f__x25_fn_a(");
@@ -378,6 +384,132 @@ test("string literals holding symbol-like bytes are not rewritten", () => {
   );
   expect(renamed).toContain("ptr @new");
   expect(renamed).toContain('c"@old"');
+});
+
+test("an entry the program compares by address never folds", () => {
+  const source = `define internal i32 @sc_f__x25_fn_a(ptr %env) {
+entry:
+  %r = call i32 @sc_bf__x25_fn_a(ptr %env)
+  ret i32 %r
+}
+define internal i32 @sc_f__x25_fn_b(ptr %env) {
+entry:
+  %r = call i32 @sc_bf__x25_fn_b(ptr %env)
+  ret i32 %r
+}
+define internal i32 @sc_bf__x25_fn_a(ptr %env) {
+entry:
+  ret i32 1
+}
+define internal i32 @sc_bf__x25_fn_b(ptr %env) {
+entry:
+  ret i32 1
+}
+`;
+  // `viewOf` compares a closure's code against the adapter body, so the body
+  // is the symbol's identity: folding it would make two views compare equal.
+  const observed = new Set(["@sc_bf__x25_fn_a"]);
+  const guarded = foldSymbolIdenticalBodies(source, false, undefined, observed);
+  expect([...guarded.matchAll(/^define [^\n]*@sc_bf__x25_fn_[ab]\(/gm)]).toHaveLength(2);
+  // Nothing observes the addresses: the two bodies are one.
+  const plain = foldSymbolIdenticalBodies(source);
+  expect([...plain.matchAll(/^define [^\n]*@sc_bf__x25_fn_[ab]\(/gm)]).toHaveLength(1);
+});
+
+test("weak-only descriptors with different weak traces never share one", () => {
+  const trace = (
+    index: number,
+  ): string => `%p = getelementptr inbounds %S, ptr %o, i64 0, i32 ${index}
+  call void %visit(ptr %p, ptr %ctx)
+  ret void`;
+  const source = (visit: number): string => `%S = type { i64, ptr, ptr }
+@sc_rtrace_rA.cyctype = internal global { ptr, ptr, i32, i32 } { ptr @scr_cyc_no_children, ptr @sc_rgcfree, i32 4, i32 0 }
+@sc_rtrace_rB.cyctype = internal global { ptr, ptr, i32, i32 } { ptr @scr_cyc_no_children, ptr @sc_rgcfree, i32 9, i32 0 }
+define internal void @sc_rgcfree(ptr %o) {
+entry:
+  ret void
+}
+define internal void @sc_rtrace_rA(ptr %o, ptr %visit, ptr %ctx) {
+entry:
+  ${trace(1)}
+}
+define internal void @sc_rtrace_rB(ptr %o, ptr %visit, ptr %ctx) {
+entry:
+  ${trace(visit)}
+}
+define internal ptr @sc_rnew_rA() {
+entry:
+  %p = call ptr @scr_cyc_alloc(i64 24, ptr @sc_rtrace_rA.cyctype)
+  ret ptr %p
+}
+define internal ptr @sc_rnew_rB() {
+entry:
+  %p = call ptr @scr_cyc_alloc(i64 24, ptr @sc_rtrace_rB.cyctype)
+  ret ptr %p
+}
+declare ptr @scr_cyc_alloc(i64, ptr)
+declare void @scr_cyc_no_children(ptr, ptr, ptr)
+`;
+  const traces = new Map([
+    ["@sc_rtrace_rA.cyctype", "@sc_rtrace_rA"],
+    ["@sc_rtrace_rB.cyctype", "@sc_rtrace_rB"],
+  ]);
+  // The descriptors differ only in their statistics kind, but their weak
+  // traces visit different offsets: one registry id would run one layout's
+  // trace over the other, so neither the descriptors nor the rnews fold.
+  const differing = foldSymbolIdenticalBodies(source(2), false, undefined, undefined, traces);
+  expect(differing).toContain("@sc_rtrace_rA.cyctype");
+  expect(differing).toContain("@sc_rtrace_rB.cyctype");
+  expect(differing).toContain("@sc_rnew_rB(");
+  // Bisimilar weak traces may share one descriptor and one rnew.
+  const equal = foldSymbolIdenticalBodies(source(1), false, undefined, undefined, traces);
+  expect(equal).toContain("@sc_rtrace_rA.cyctype");
+  expect(equal).not.toContain("@sc_rtrace_rB.cyctype");
+  expect(equal).not.toContain("@sc_rnew_rB(");
+});
+
+test("folding spilled parts releases their temporary file", () => {
+  const texts = new FunctionTexts();
+  try {
+    const part = texts.add(`define internal i32 @sc_bf__x25_fn_a(ptr %p) {
+entry:
+  ret i32 1
+}
+define internal i32 @sc_bf__x25_fn_b(ptr %p) {
+entry:
+  ret i32 1
+}
+`);
+    const dir = dirname(part.file);
+    const out = foldSymbolIdenticalBodyParts([part]);
+    expect(typeof out[0]).toBe("string");
+    expect(existsSync(dir)).toBe(false);
+  } finally {
+    texts.dispose();
+  }
+});
+
+test("a folded type keeps the declaration that comes first in the module", () => {
+  // The lexicographically smaller name is declared after a use of the other;
+  // LLVM requires a named type to be defined before its first use, so the
+  // class must keep the earlier declaration, not the smaller name.
+  const source = `%ZT = type { i64, ptr }
+define internal ptr @sc_bf__x25_fn_a(ptr %p) {
+entry:
+  %v = getelementptr inbounds %ZT, ptr %p, i64 0, i32 1
+  ret ptr %v
+}
+%AT = type { i64, ptr }
+define internal ptr @sc_bf__x25_fn_b(ptr %p) {
+entry:
+  %v = getelementptr inbounds %AT, ptr %p, i64 0, i32 1
+  ret ptr %v
+}
+`;
+  const folded = foldSymbolIdenticalBodies(source);
+  expect(folded).not.toContain("%AT");
+  expect(folded.indexOf("%ZT = type")).toBeLessThan(folded.indexOf("%ZT, ptr %p"));
+  expect([...folded.matchAll(/^define [^\n]*@sc_bf__x25_fn_[ab]\(/gm)]).toHaveLength(1);
 });
 
 test("debug builds are left as emitted", () => {

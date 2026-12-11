@@ -1233,6 +1233,7 @@ const POLL_EVERY_ITERATION = "%worker.poll.every";
 const LIB_CALL_KINDS: readonly IrNodeKind[] = ["libCall"];
 const DYN_CHECK_KINDS: readonly IrNodeKind[] = ["dynCheck"];
 const CLOSURE_KINDS: readonly IrNodeKind[] = ["closure"];
+const VIEW_OF_KINDS: readonly IrNodeKind[] = ["viewOf"];
 
 /** [A-Za-z0-9_] */
 function isIdentifierByte(code: number): boolean {
@@ -3712,7 +3713,31 @@ export class LlEmitter {
     const serializedIdentity = new Map<string, string>();
     for (const [key, value] of closureIdentity)
       serializedIdentity.set(key, JSON.stringify([value.names.sort(), value.texts.sort()]));
-    const folded = foldSymbolIdenticalBodyParts(all, this.debug !== null, serializedIdentity);
+    // Symbols whose entry address the program compares are never folded:
+    // the function-view widening adapters (`viewOf` compares a closure's
+    // code against the adapter's body), and the box builders' jsval-entry
+    // and boxed-view tests.
+    const addressObserved = new Set<string>();
+    const viewScan = this.nodeIndex.scan(VIEW_OF_KINDS);
+    for (const fn of this.mod.functions)
+      eachNodeOfKinds(fn, viewScan, (node) => {
+        if (node.kind === "viewOf" && node.adapter !== null)
+          addressObserved.add(`@${this.callTarget(node.adapter)}`);
+        return true;
+      });
+    for (const entry of this.jsEntryClosures()) addressObserved.add(`@${entry.closure}`);
+    for (const view of this.boxedViews()) addressObserved.add(`@${view.closure}`);
+    // Weak-only descriptors name no trace; the weak analysis reads the real
+    // one from scr_weak_traces, so the proof compares it by descriptor.
+    const descriptorTraces = new Map<string, string>();
+    for (const trace of this.weakTraces) descriptorTraces.set(trace.type, trace.trace);
+    const folded = foldSymbolIdenticalBodyParts(
+      all,
+      this.debug !== null,
+      serializedIdentity,
+      addressObserved,
+      descriptorTraces,
+    );
     return alignFunctionEntries(folded);
   }
 

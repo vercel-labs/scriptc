@@ -13661,6 +13661,14 @@ export function lowerExprStatement(
           if (
             recv &&
             (recv.type.kind === "dyn" ||
+              // A class constructor's `prototype` is non-writable: Node
+              // evaluates the receiver and the value, then throws a TypeError
+              // from the store. The runtime's class function table keeps the
+              // slot non-writable, so the checked store produces exactly that
+              // throw (and a plain function held by the slot keeps JS's
+              // writable behavior). Compile it instead of refusing the build:
+              // the throw happens only where Node's does.
+              (expr.left.name.text === "prototype" && recv.type.kind === "classval") ||
               (isJsSourceFile(ts.getSourceFileOfNode(expr)) &&
                 recv.type.kind === "union" &&
                 lowerer.dynConvertible(recv.type)))

@@ -5932,8 +5932,11 @@ static int scr_net_unix_bind_staged(int fd, int stage_dirfd) {
 /* Applies the mode to the staged socket without following a link at its name:
  * the staging directory is created private and verified, so no other user can
  * add one, and this keeps a same-user replacement of that directory from
- * redirecting the mode change. Linux has fchmodat2 with AT_SYMLINK_NOFOLLOW;
- * an older kernel falls back to checking the name is a socket first. */
+ * redirecting the mode change. Linux tries fchmodat2 with AT_SYMLINK_NOFOLLOW
+ * (older kernels fall back to verifying the entry is a socket first); macOS
+ * and FreeBSD pass AT_SYMLINK_NOFOLLOW to fchmodat directly after verifying the
+ * entry is a socket, and fail closed without falling back to a link-following
+ * chmod. Unsupported platforms fail closed with ENOTSUP. */
 static int scr_net_unix_chmod_staged(int stage_dirfd, mode_t mode) {
 #if defined(__linux__)
 #ifndef __NR_fchmodat2
@@ -5949,8 +5952,21 @@ static int scr_net_unix_chmod_staged(int stage_dirfd, mode_t mode) {
     errno = EINVAL;
     return -1;
   }
-#endif
   return fchmodat(stage_dirfd, SCR_NET_UNIX_STAGE_SOCK, mode, 0);
+#elif defined(__APPLE__) || defined(__FreeBSD__)
+  struct stat st;
+  if (fstatat(stage_dirfd, SCR_NET_UNIX_STAGE_SOCK, &st, AT_SYMLINK_NOFOLLOW) != 0) return -1;
+  if (!S_ISSOCK(st.st_mode)) {
+    errno = EINVAL;
+    return -1;
+  }
+  return fchmodat(stage_dirfd, SCR_NET_UNIX_STAGE_SOCK, mode, AT_SYMLINK_NOFOLLOW);
+#else
+  (void)stage_dirfd;
+  (void)mode;
+  errno = ENOTSUP;
+  return -1;
+#endif
 }
 
 /* Binds, listens, and gives `mode` to the Unix socket at `path`.
@@ -9522,76 +9538,8 @@ void scr_net_sock_set_timeout_cb(ScrNetSocket *s, double ms, ScrClosure *cb /*mo
   scr_net_sock_on_timeout(s, cb, true);
 }
 
-/* net.isIP / isIPv4 / isIPv6, as Node's IPv4Reg and IPv6Reg match: dotted
- * decimal without leading zeros, and the RFC 4291 text forms (one "::"
- * standing for at least one group, an IPv4 tail as two groups) with an
- * optional %zone. */
-static bool scr_net_ipv4_text(const char *p, size_t n) {
-  size_t i = 0;
-  for (int part = 0; part < 4; part++) {
-    if (part > 0) {
-      if (i >= n || p[i] != '.') return false;
-      i++;
-    }
-    size_t start = i;
-    int value = 0;
-    while (i < n && p[i] >= '0' && p[i] <= '9' && i - start < 3) value = value * 10 + (p[i++] - '0');
-    size_t digits = i - start;
-    if (digits == 0 || (digits > 1 && p[start] == '0') || value > 255) return false;
-  }
-  return i == n;
-}
-
-static bool scr_net_ipv6_text(const char *p, size_t n) {
-  /* an optional zone: '%' and at least one of [0-9a-zA-Z-.:] */
-  for (size_t i = 0; i < n; i++) {
-    if (p[i] != '%') continue;
-    if (i + 1 == n) return false;
-    for (size_t j = i + 1; j < n; j++) {
-      char c = p[j];
-      if (!(isalnum((unsigned char)c) || c == '-' || c == '.' || c == ':')) return false;
-    }
-    n = i;
-    break;
-  }
-  int groups = 0;
-  bool compressed = false;
-  size_t i = 0;
-  if (n >= 2 && p[0] == ':' && p[1] == ':') {
-    compressed = true;
-    i = 2;
-    if (i == n) return true;
-  } else if (n >= 1 && p[0] == ':') {
-    return false;
-  }
-  while (i < n) {
-    size_t start = i;
-    while (i < n && isxdigit((unsigned char)p[i]) && i - start < 5) i++;
-    size_t digits = i - start;
-    if (i < n && p[i] == '.') {
-      /* the IPv4 tail ends the address */
-      if (!scr_net_ipv4_text(p + start, n - start)) return false;
-      groups += 2;
-      i = n;
-      break;
-    }
-    if (digits == 0 || digits > 4) return false;
-    groups++;
-    if (i == n) break;
-    if (p[i] != ':') return false;
-    i++;
-    if (i < n && p[i] == ':') {
-      if (compressed) return false;
-      compressed = true;
-      i++;
-      if (i == n) break;
-    } else if (i == n) {
-      return false; /* a single trailing ':' */
-    }
-  }
-  return compressed ? groups <= 7 : groups == 8;
-}
-
+/* The literal tests themselves are inline in scr_net.h, so the dgram unit's
+ * dns literal checks share them without linking this unit. */
 static ScrStr *scr_net_ip_input(const ScrDyn *input) {
   return input->kind == SCR_DYN_STR ? scr_str_retain(input->v.str) : scr_dyn_string_coerce_js(input);
 }
@@ -9599,7 +9547,7 @@ static ScrStr *scr_net_ip_input(const ScrDyn *input) {
 double scr_net_is_ip(const ScrDyn *input) {
   ScrStr *t = scr_net_ip_input(input);
   if (!t) return 0;
-  double r = scr_net_ipv4_text(t->data, t->len) ? 4 : scr_net_ipv6_text(t->data, t->len) ? 6 : 0;
+  double r = scr_net_ip_text_family(t->data, t->len);
   scr_str_release(t);
   return r;
 }

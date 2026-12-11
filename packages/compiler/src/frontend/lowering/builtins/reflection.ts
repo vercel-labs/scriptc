@@ -163,17 +163,9 @@ function reflectMemberFunction(
   };
 }
 
-/** The runtime TypeErrors that mean the operation was REJECTED, where
- * Reflect answers false but Object throws. Every other failure (an invalid
- * descriptor, an unsupported target, a user getter's own error) keeps its
- * throw. */
-const DEFINE_REJECTIONS: readonly string[] = [
-  "Cannot redefine property: ",
-  "Cannot define property ",
-  // A typed array's element rejects an invalid index (out of range,
-  // fractional, negative) with this TypeError; Reflect answers false.
-  "Invalid typed array index",
-];
+/** The runtime TypeErrors that mean setPrototypeOf was REJECTED, where
+ * Reflect answers false but Object throws. Every other failure (a primitive
+ * target, a user trap's own error) keeps its throw. */
 const SET_PROTOTYPE_REJECTIONS: readonly string[] = [
   "Cyclic __proto__ value",
   "Cannot set prototype of a non-extensible object",
@@ -633,33 +625,27 @@ export function reflectMemberValue(lowerer: Lowerer, member: string, loc: SrcLoc
     case "defineProperty":
       // Reflect.defineProperty is Object.defineProperty that answers false
       // where the Object operation throws for a REJECTED definition (a
-      // non-extensible target, or a non-configurable property's incompatible
-      // descriptor) and still throws for an invalid descriptor or an
-      // unsupported target, Node's split too.
+      // non-extensible target, a non-configurable property's incompatible
+      // descriptor, a falsish Proxy trap) and still throws for an invalid
+      // descriptor or an unsupported target, Node's split too. The runtime
+      // records which TypeErrors its throwing form raises for a rejection,
+      // so a user error with similar text propagates unchanged.
       return reflectMemberFunction(lowerer, member, BOOL, 3, loc, (args, locals): IrStmt[] => {
         const target = memberLocal(locals, "t.0", "target");
         return [
           { kind: "varDecl", localId: "t.0", init: actualArgument(args, 0, loc), loc },
           guard(target),
-          answerFalseOnRejection(
-            locals,
+          {
+            kind: "return",
+            value: {
+              kind: "libCall",
+              fn: "dyn.reflectDefineProperty",
+              args: [target, actualArgument(args, 1, loc), actualArgument(args, 2, loc)],
+              type: BOOL,
+              loc,
+            },
             loc,
-            [
-              {
-                kind: "exprStmt",
-                expr: {
-                  kind: "libCall",
-                  fn: "dyn.defineProperty",
-                  args: [target, actualArgument(args, 1, loc), actualArgument(args, 2, loc)],
-                  type: DYN,
-                  loc,
-                },
-                loc,
-              },
-              { kind: "return", value: { kind: "boolLit", value: true, type: BOOL, loc }, loc },
-            ],
-            DEFINE_REJECTIONS,
-          ),
+          },
         ];
       });
     case "setPrototypeOf":

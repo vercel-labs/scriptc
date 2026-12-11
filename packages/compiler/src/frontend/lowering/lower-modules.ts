@@ -1378,6 +1378,9 @@ export function moduleArtifacts(
           visitUnion(node.fromId);
           visitUnion(node.unionId);
           break;
+        case "arrayRetype":
+          visitUnion(node.unionId);
+          break;
         case "yieldExpr":
           if (node.captureCompletion !== undefined) visitType(node.captureCompletion.returnType);
           break;

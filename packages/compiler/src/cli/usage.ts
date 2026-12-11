@@ -887,6 +887,43 @@ export const CLI_COMMANDS: readonly CliCommand[] = [
     effect: "write",
   },
   {
+    name: "build-ir",
+    argv: ["build-ir"],
+    usage: [
+      {
+        term: "scriptc build-ir <envelope.json> -o <out> [options]",
+        help: [
+          "build a native binary or object from an",
+          "external IR envelope, validating it first",
+        ],
+      },
+    ],
+    positionals: [
+      {
+        name: "envelope",
+        summary: "the external IR envelope (UTF-8 JSON, or the framed binary form)",
+        required: true,
+        variadic: false,
+      },
+    ],
+    options: [
+      "out",
+      "emit",
+      "optimization",
+      "strip",
+      "static",
+      "windows-subsystem",
+      "target-cpu",
+      "sanitize",
+      "ffi",
+      "keep-llvm",
+    ],
+    toleratedOptions: [],
+    requiredOptions: ["out"],
+    diagnostics: false,
+    effect: "write",
+  },
+  {
     name: "types-patch",
     argv: ["types", "patch"],
     usage: [

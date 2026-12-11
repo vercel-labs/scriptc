@@ -1425,6 +1425,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "bigint.dataViewGet": "scr_bigint_dataview_get",
   "bigint.dataViewSet": "scr_bigint_dataview_set",
   "dyn.sameValue": "scr_dyn_same_value",
+  "dyn.reflectDefineProperty": "scr_dyn_reflect_define_property",
   "error.toString": "scr_error_to_string",
   "error.stack": "scr_error_stack",
   "error.setStack": "scr_error_set_stack",

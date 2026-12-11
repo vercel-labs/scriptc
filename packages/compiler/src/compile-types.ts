@@ -4,6 +4,7 @@ import type { NativeLinkInfo } from "./backend/native-link-info.js";
 import type { NativeOptimization } from "./backend/optimization.js";
 import type { NativeProfileMatch } from "./backend/native-profile.js";
 import type { ScrDiagnostic } from "./diagnostics/diagnostic.js";
+import type { IrModule } from "./ir/ir.js";
 import type { CoverageInput } from "./coverage/report.js";
 import type { LowerStats } from "./frontend/lowering/lowerer.js";
 import type { WidthCopyFact } from "./frontend/lowering/width-copies.js";
@@ -110,6 +111,15 @@ export interface CompileBaseOptions {
    * instead of running the frontend. The build refuses a file whose
    * compiler, options or inputs differ from its own. */
   fromLowered?: string;
+  /** Internal: build from a validated module that did not come from this
+   * build's frontend (ir/external-build.ts). The digest keys the executable
+   * cache, so two modules with one entry and output path never share an
+   * entry. */
+  fromModule?: {
+    readonly module: IrModule;
+    readonly sourceTexts?: ReadonlyMap<string, string>;
+    readonly digest: string;
+  };
   /** The differences a `fromLowered` build accepts: "compiler", "options",
    * "inputs". */
   fromLoweredAccept?: readonly string[];

@@ -1,7 +1,8 @@
 /* The text Function.prototype.toString prints for a function value.
  *
  * Node strips a function's TypeScript syntax and prints what is left, with
- * every erased character standing as a space and newlines kept:
+ * every erased character standing as whitespace of its UTF-8 length (a space
+ * for ASCII; whitespace inside an erased range keeps its own character):
  * `function f(a: number): number { return a + 1; }` prints as
  * "function f(a        )         { return a + 1; }". A module that converts
  * dynamic values to text and boxes a function of its own hands the backend
@@ -15,10 +16,10 @@
  * of the source, so a blank is a range: a type annotation from its colon, a
  * type parameter or argument list including its angle brackets, a `?` or
  * `!`, the `as`/`satisfies`/`!` tail of an expression, a `this` parameter
- * and the comma that follows it, a type-only declaration or class member
- * whole, and a type-only modifier's keyword. The printed text starts at the
- * first surviving token: the erased prefix of a private method is not part
- * of it. */
+ * and the comma that follows it, a type-only declaration, class member or
+ * `implements` clause whole, and a type-only modifier's keyword. The printed
+ * text starts at the first surviving token: the erased prefix of a private
+ * method is not part of it. */
 import * as ts from "../ts7/adapter.js";
 import { sourceTextRange, tokenStartOfNode } from "../ts7/node-functions.js";
 import { isThisParameter } from "./call-signatures.js";
@@ -198,9 +199,16 @@ function erasedFunctionText(node: ts.Node): string {
   return blanked(source, start, blanks);
 }
 
-/** Blanks `source` over every blank range, keeping line breaks, and drops
- * the blank prefix: Node's printed text starts at the first surviving
- * token. */
+/** ECMAScript's whitespace and line terminators. Node blanks an erased range
+ * character by character: whitespace inside it, such as the tab that indents
+ * a clause's line or the line separator after `implements`, prints as it is,
+ * and only a non-whitespace character is padded (erasedPadding). The blank
+ * prefix drops them all. */
+const WHITESPACE = /\s/;
+
+/** Blanks `source` over every blank range, keeping the whitespace inside each
+ * range, and drops the blank prefix: Node's printed text starts at the first
+ * surviving token. */
 function blanked(source: string, start: number, blanks: readonly Blank[]): string {
   const chars = source.split("");
   for (const blank of blanks) {
@@ -208,13 +216,50 @@ function blanked(source: string, start: number, blanks: readonly Blank[]): strin
     const to = Math.min(blank.end, start + chars.length) - start;
     for (let i = from; i < to; i++) {
       const c = chars[i];
-      if (c !== "\n" && c !== "\r") chars[i] = " ";
+      // Whitespace inside the range stays: Node prints the source's own tab
+      // or line separator there, and pads every other erased character.
+      if (c === undefined || WHITESPACE.test(c)) continue;
+      const next = chars[i + 1];
+      if (isHighSurrogate(c) && i + 1 < to && next !== undefined && isLowSurrogate(next)) {
+        // A 4-byte code point is two UTF-16 units: a space and a U+FEFF.
+        chars[i] = " ";
+        chars[i + 1] = "\uFEFF";
+        i++;
+      } else {
+        chars[i] = erasedPadding(c.charCodeAt(0));
+      }
     }
   }
+  // The blank prefix goes whole: an erased modifier's keyword, and the line
+  // break or indentation the source keeps between it and the first surviving
+  // token, are all whitespace once the keyword is blanked.
   let first = 0;
-  while (first < chars.length && chars[first] === " ") first++;
+  for (const c of chars) {
+    if (c === undefined || !WHITESPACE.test(c)) break;
+    first++;
+  }
   // Node prints the last surviving token and no blank after it.
   return chars.slice(first).join("").trimEnd();
+}
+
+/** The whitespace Node prints for an erased code unit: one as long in UTF-8
+ * as the character it replaces, and one UTF-16 unit, so the text keeps its
+ * offsets. A 1-byte character pads to U+0020, a 2-byte one to U+00A0, and a
+ * 3-byte one (or a lone surrogate) to U+2002. */
+function erasedPadding(code: number): string {
+  if (code < 0x80) return " ";
+  if (code < 0x800) return "\u00A0";
+  return "\u2002";
+}
+
+function isHighSurrogate(c: string): boolean {
+  const code = c.charCodeAt(0);
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(c: string): boolean {
+  const code = c.charCodeAt(0);
+  return code >= 0xdc00 && code <= 0xdfff;
 }
 
 /** The ':' that opens the annotation on `type`, or -1. The parsed node's
@@ -296,8 +341,9 @@ function isSpace(code: number): boolean {
   return code === 32 || code === 9 || code === 10 || code === 13;
 }
 
-/** Whether `node` is syntax Node does not print at all: a type-only
- * declaration, or a class member or class that only a type declares. */
+/** Whether `node` is syntax Node does not print at all: an `implements`
+ * clause, a type-only declaration, or a class member or class that only a
+ * type declares. */
 function isTypeOnlyWhole(node: ts.Node): boolean {
   if (
     ts.isInterfaceDeclaration(node) ||
@@ -321,10 +367,15 @@ function isTypeOnlyWhole(node: ts.Node): boolean {
     (ts.getModifiers(node) ?? []).some((modifier) => WHOLE_MODIFIERS.has(modifier.kind))
   )
     return true;
-  // A function or accessor with no body: an overload's signature.
+  // An `implements` clause is a type contract: Node prints the class and its
+  // members, not the clause. An `extends` clause is runtime code and stays.
+  if (ts.isHeritageClause(node) && node.token === ts.SyntaxKind.ImplementsKeyword) return true;
+  // A function, constructor, method or accessor with no body: an overload's
+  // signature.
   if (
     (ts.isFunctionDeclaration(node) ||
       ts.isMethodDeclaration(node) ||
+      ts.isConstructorDeclaration(node) ||
       ts.isGetAccessorDeclaration(node) ||
       ts.isSetAccessorDeclaration(node)) &&
     node.body === undefined

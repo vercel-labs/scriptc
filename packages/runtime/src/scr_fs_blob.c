@@ -28,7 +28,13 @@ typedef struct ScrFsBlob {
   /* First: the Blob unit shares this struct as the Blob's source (rc, the
    * hooks and this pointer are what it reads), and frees the allocation. */
   ScrBlobSource source;
-  ScrStr *path;
+  /* The resolved path's bytes, NUL-terminated and malloc-owned. A message
+   * payload carries the source to another thread, which may drop the last
+   * reference, so the record holds no ScrStr: a string's release updates the
+   * releasing thread's audit count and weak caches. Each read builds its own
+   * string on the reading thread. */
+  char *path;
+  size_t path_len;
   size_t size;
   uint64_t mtime_ns;
   uint64_t ctime_ns;
@@ -182,7 +188,9 @@ static bool scr_fs_blob_read(void *ctx, size_t off, size_t len, uint8_t *dst) {
     /* The path must still name the file the descriptor holds: a symlink
      * swapped to another file, or one removed, is not this Blob's file. */
     int path_error = 0;
-    ScrStats *path_st = scr_stats_poll_path(b->path, &path_error);
+    ScrStr *path = scr_str_new(b->path, b->path_len);
+    ScrStats *path_st = scr_stats_poll_path(path, &path_error);
+    scr_str_release(path);
     if (path_st == NULL || scr_stats_dev(path_st) != b->dev || scr_stats_ino(path_st) != b->ino) {
       ok = false;
     }
@@ -217,7 +225,7 @@ static void scr_fs_blob_source_release(void *ctx) {
     if (scr_exc_pending()) scr_exc_clear();
     scr_file_handle_release(b->handle);
   }
-  scr_str_release(b->path);
+  free(b->path);
   if (pending != NULL) {
     scr_rethrow(pending);
     scr_caught_release(pending);
@@ -268,11 +276,16 @@ ScrDyn *scr_fs_open_as_blob(ScrDyn *path, ScrDyn *options) {
   }
   ScrFsBlob *file = calloc(1, sizeof *file);
   if (file == NULL) scr_trap("scriptc: out of memory\n");
-  file->source.rc = 1;
+  atomic_init(&file->source.rc, 1);
   file->source.ctx = file;
   file->source.read = scr_fs_blob_read;
   file->source.release = scr_fs_blob_source_release;
-  file->path = resolved; /* moves the reference */
+  file->path = malloc(resolved->len + 1);
+  if (file->path == NULL) scr_trap("scriptc: out of memory\n");
+  memcpy(file->path, resolved->data, resolved->len);
+  file->path[resolved->len] = '\0';
+  file->path_len = resolved->len;
+  scr_str_release(resolved); /* on the creating thread */
   file->size = (size_t)scr_stats_size(st);
   file->mtime_ns = scr_fs_blob_mtime_ns(st);
   file->ctime_ns = scr_fs_blob_ctime_ns(st);

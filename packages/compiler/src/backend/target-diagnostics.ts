@@ -11,6 +11,14 @@ import {
   moduleUsesWebCryptoAsymmetric,
 } from "../ir/runtime-features.js";
 
+/** The WASI target this build selected, for diagnostics that name it. Both
+ * spellings link the same runtime pack, so only the reported name differs. */
+export function wasiTargetName(
+  env: NodeJS.ProcessEnv = process.env,
+): "wasm32-wasi" | "wasm32-wasip2" {
+  return env["SCRIPTC_TARGET"] === "wasm32-wasip2" ? "wasm32-wasip2" : "wasm32-wasi";
+}
+
 /** Reflection tables expose methods that the program never calls. On WASI,
  * keep their host-only implementations as explicit runtime refusals. Typed
  * calls, escaped callables, constructors, and exported roots still retain
@@ -73,7 +81,7 @@ export function fenceSpeculativeWasiFunctions(mod: IrModule): void {
       {
         kind: "runtimeFence",
         code: "SC3002",
-        message: `wasm32-wasi target does not support ${unavailable.surface}`,
+        message: `${wasiTargetName()} target does not support ${unavailable.surface}`,
         loc: unavailable.loc,
       },
     ];

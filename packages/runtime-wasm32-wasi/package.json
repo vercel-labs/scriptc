@@ -11,7 +11,8 @@
   },
   "files": [
     "artifacts",
-    "runtime-pack.json"
+    "runtime-pack.json",
+    "wasi-adapters"
   ],
   "scripts": {
     "build": "true",

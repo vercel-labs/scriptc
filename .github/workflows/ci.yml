@@ -1876,6 +1876,24 @@ jobs:
       - uses: ./.github/actions/llvm-linux
       - run: pnpm install --frozen-lockfile
       - uses: ./.github/actions/zig
+      # wasm32-wasip2 composes the linked preview1 module with the vendored
+      # WASI adapter (wasm-tools) and the wasip2 differential lane runs the
+      # result (wasmtime). Both archives are pinned by SHA-256.
+      - name: Install pinned wasm-tools and wasmtime
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TOOL_CACHE/wasip2-tools"
+          mkdir -p "$tools"
+          curl --fail --silent --show-error --location -o /tmp/wasm-tools.tar.gz \
+            https://github.com/bytecodealliance/wasm-tools/releases/download/v1.264.0/wasm-tools-1.264.0-x86_64-linux.tar.gz
+          echo "cd8f0476b2cf39b5ea938b1617cfd26b288323049ba623db111b49da718fd4a1  /tmp/wasm-tools.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/wasm-tools.tar.gz -C "$tools"
+          curl --fail --silent --show-error --location -o /tmp/wasmtime.tar.xz \
+            https://github.com/bytecodealliance/wasmtime/releases/download/v50.0.0/wasmtime-v50.0.0-x86_64-linux.tar.xz
+          echo "77c19ee0437991f9ac7837b9c269d9c7076744f85dad263fea5214cc2723c7ff  /tmp/wasmtime.tar.xz" | sha256sum -c -
+          tar -xJf /tmp/wasmtime.tar.xz -C "$tools"
+          echo "$tools/wasm-tools-1.264.0-x86_64-linux" >> "$GITHUB_PATH"
+          echo "$tools/wasmtime-v50.0.0-x86_64-linux" >> "$GITHUB_PATH"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: ci-native-linux-x64-gnu

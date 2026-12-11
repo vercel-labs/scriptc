@@ -15,6 +15,7 @@ import { loadRuntimePack, type RuntimePackSelection } from "./runtime-pack.js";
 import { executableLinkInputs } from "./link-plan-core.js";
 import { hugeTextProgram } from "./huge-text.js";
 import type { NativeTargetSpec, WindowsSubsystem } from "./targets.js";
+import type { WasiComponentKind } from "./wasi-component.js";
 
 export interface NativeLinkPlan {
   target: NativeTargetSpec;
@@ -36,6 +37,9 @@ export interface NativeLinkPlan {
   /** The program's start-up functions by symbol, first-reach order: the linker
    * places their code first (function-layout.ts). */
   startupSymbols?: readonly string[];
+  /** Wrap the linked core module into a WASI 0.2 component after linking
+   * (wasm32-wasip2 executables use the command adapter). */
+  wasiComponent?: WasiComponentKind;
 }
 
 export async function createNativeLinkPlan(options: {
@@ -108,5 +112,6 @@ export async function createNativeLinkPlan(options: {
     ...(options.startupSymbols === undefined || options.startupSymbols.length === 0
       ? {}
       : { startupSymbols: [...options.startupSymbols] }),
+    ...(options.target.wasmComponent === true ? { wasiComponent: "command" as const } : {}),
   };
 }

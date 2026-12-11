@@ -13,6 +13,11 @@ import {
   typePatches,
   warmNativeCaches,
 } from "@scriptc/compiler";
+import {
+  wasmtimeCommand,
+  wasmtimeComponentRunArgs,
+  wasmtimeMissingMessage,
+} from "@scriptc/compiler/cli/wasmtime-run";
 import { runCli } from "./command.js";
 
 /** The version of the installed package. Read from the manifest rather than
@@ -49,13 +54,25 @@ process.exitCode = await runCli(process.argv.slice(2), {
     new Promise<number>((resolveExit) => {
       let child;
       if (sourceTargetPlatform() === "wasi") {
-        const builtRunner = fileURLToPath(new URL("./wasi-runner.js", import.meta.url));
-        const runner = existsSync(builtRunner)
-          ? builtRunner
-          : fileURLToPath(new URL("./wasi-runner.ts", import.meta.url));
-        child = spawn(process.execPath, [...process.execArgv, "--no-warnings", runner, binary], {
-          stdio: "inherit",
-        });
+        const wasmtime =
+          process.env["SCRIPTC_TARGET"] === "wasm32-wasip2" ? wasmtimeCommand() : null;
+        if (wasmtime !== null) {
+          child = spawn(wasmtime, wasmtimeComponentRunArgs(binary), { stdio: "inherit" });
+          child.on("error", (error) => {
+            process.stderr.write(
+              `scriptc: ${wasmtimeMissingMessage(wasmtime)}\n${error.message}\n`,
+            );
+            resolveExit(1);
+          });
+        } else {
+          const builtRunner = fileURLToPath(new URL("./wasi-runner.js", import.meta.url));
+          const runner = existsSync(builtRunner)
+            ? builtRunner
+            : fileURLToPath(new URL("./wasi-runner.ts", import.meta.url));
+          child = spawn(process.execPath, [...process.execArgv, "--no-warnings", runner, binary], {
+            stdio: "inherit",
+          });
+        }
       } else child = spawn(binary, [], { stdio: "inherit" });
       child.on("exit", (code, signal) => {
         if (signal) {

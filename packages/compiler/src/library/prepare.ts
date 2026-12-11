@@ -5,6 +5,7 @@ import {
   fenceSpeculativeWasiFunctions,
   moduleWasiUnavailableSurface,
   targetRefusalDiag,
+  wasiTargetName,
 } from "../backend/target-diagnostics.js";
 import {
   libAsyncExportDiag,
@@ -700,10 +701,23 @@ export function prepareLibrary(
     if (checked.contracts) mod.contracts = checked.contracts;
   }
   if (buildPlatform === "wasi") {
+    // A library has host-callback imports and named exports, and the
+    // preview1 adapter only describes the CLI world. Encoding those into a
+    // component needs a WIT world for the profile, which this target does
+    // not emit; the preview1 reactor remains the library output.
+    if (wasiTargetName() === "wasm32-wasip2") {
+      return fail([
+        targetRefusalDiag("wasm32-wasip2", "library mode (build the wasm32-wasi reactor instead)", {
+          file: profile.entry,
+          start: 0,
+          end: 0,
+        }),
+      ]);
+    }
     fenceSpeculativeWasiFunctions(mod);
     const unavailable = moduleWasiUnavailableSurface(mod);
     if (unavailable !== null)
-      return fail([targetRefusalDiag("wasm32-wasi", unavailable.surface, unavailable.loc)]);
+      return fail([targetRefusalDiag(wasiTargetName(), unavailable.surface, unavailable.loc)]);
   }
 
   // Ask 4's declared integer slots: the export map's i64/u64 classes
@@ -849,5 +863,5 @@ export function libraryWasmRefusal(
             : null;
   return surface === null
     ? null
-    : targetRefusalDiag("wasm32-wasi", surface, { file: profile.entry, start: 0, end: 0 });
+    : targetRefusalDiag(wasiTargetName(), surface, { file: profile.entry, start: 0, end: 0 });
 }

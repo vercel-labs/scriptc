@@ -30,6 +30,22 @@ for (const artifact of artifacts) {
   )
     throw new Error(`runtime pack hash mismatch: ${artifact.path}`);
 }
+// The wasm32-wasi pack also vendors the WASI Preview 1 adapters that the
+// wasm32-wasip2 component wrap composes with. They are committed artifacts,
+// not built ones, and the compiler verifies them again before every use.
+const adaptersPath = join(root, "wasi-adapters", "adapters.json");
+const adaptersText = await readFile(adaptersPath, "utf8").catch(() => null);
+if (adaptersText !== null) {
+  const adapters = JSON.parse(adaptersText);
+  for (const [kind, adapter] of Object.entries(adapters.adapters ?? {})) {
+    const bytes = await readFile(join(root, adapter.path));
+    if (
+      bytes.length !== adapter.size ||
+      createHash("sha256").update(bytes).digest("hex") !== adapter.sha256
+    )
+      throw new Error(`WASI component adapter hash mismatch: ${kind} (${adapter.path})`);
+  }
+}
 for (const license of manifest.licenses) await access(join(root, license.path));
 process.stdout.write(
   `verified ${manifest.package}@${manifest.version}: ${artifacts.length} artifacts\n`,

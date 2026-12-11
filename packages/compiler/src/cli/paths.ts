@@ -42,7 +42,7 @@ export function selectOutputPaths(
     explicitOut === undefined
       ? join(dirname(absoluteInput), ".scriptc")
       : dirname(resolve(explicitOut));
-  const stem = basename(absoluteInput).replace(/\.(ts|mts|cts|js|mjs|cjs|c|ll)$/, "");
+  const stem = basename(absoluteInput).replace(/\.(tsx|jsx|ts|mts|cts|js|mjs|cjs|c|ll)$/, "");
   return {
     outDir,
     outPath:

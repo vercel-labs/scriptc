@@ -10774,10 +10774,9 @@ void scr_loop_host_export_checkpoint(void) { scr_loop_host_checkpoint(); }
 extern void scr_context_reset_stop(void); /* scr_context.c */
 void scr_loop_host_runtime_shutdown(void) {
   /* Settle nothing for this owner: invalidate handles and drop queued
-   * completions before the instance tears down. WASI has the same host
-   * operation table as the threaded lanes, so it must clear it too;
-   * otherwise a reinitialized instance keeps stale handles and leaks
-   * pending slots. */
+   * completions before the instance tears down. The operation registry is
+   * host-driven on every target, wasm included, so this runs before the
+   * native-only pool teardown below. */
   scr_host_loop_ops_shutdown_owner();
 #if !defined(__wasi__)
   /* Join and reset the worker pool before unwinding fibers: a completion

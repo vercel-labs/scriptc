@@ -11,7 +11,12 @@ import { compileLibrary } from "@scriptc/compiler";
 const repoRoot = join(import.meta.dirname, "../..");
 const fixtureRoot = join(repoRoot, "tests/library-mode");
 
-async function compileCase(source: string, withHostLoop = true) {
+async function compileCase(
+  source: string,
+  withHostLoop = true,
+  callbacks?: { name: string; params: string[]; returns: string }[],
+  operation = "clipboard.read",
+) {
   const dir = mkdtempSync(join(repoRoot, "node_modules/.cache/scriptc-tests", "hlo-case-"));
   writeFileSync(join(dir, "lib.ts"), source);
   const profile = {
@@ -41,7 +46,8 @@ async function compileCase(source: string, withHostLoop = true) {
           },
         }
       : {}),
-    host_operations: [{ name: "clipboard.read" }],
+    ...(callbacks === undefined ? {} : { callbacks }),
+    host_operations: [{ name: operation }],
     exports: [{ export: "run", symbol: "hlo_run", params: [], returns: "void" }],
   };
   const profilePath = join(dir, "profile.json");
@@ -75,6 +81,19 @@ describe("host operations (P3) gating", () => {
     );
     expect(harnessHook.ok).toBe(false);
     if (!harnessHook.ok) expect(harnessHook.diagnostics.map((d) => d.code)).toContain("SC4027");
+
+    // One registration symbol carries both kinds; the callback would win
+    // the name and the operation would have no dispatch installed.
+    const collision = await compileCase(
+      "export function run(): void {}\n",
+      true,
+      [{ name: "emitChunk", params: [], returns: "void" }],
+      "emitChunk",
+    );
+    expect(collision.ok).toBe(false);
+    if (!collision.ok) {
+      expect(collision.diagnostics[0]?.message).toContain("also a callback channel name");
+    }
   });
 });
 

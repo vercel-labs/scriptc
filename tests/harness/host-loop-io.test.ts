@@ -2,7 +2,15 @@
  * layer. Covers the ten v1 operations, async callback rejection, non-
  * blocking concurrency, executable parity, and zero cost when unused. */
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync, mkdtempSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+  mkdtempSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
@@ -61,6 +69,8 @@ describe("host-loop fs/promises (P2)", () => {
         "names:a.txt,c.txt,sub",
         "real:true",
         "removed",
+        "rename-over:true",
+        "rename-dir:true",
         "mkdir-symlink",
         "prepared",
         "timer",
@@ -103,6 +113,8 @@ describe("host-loop fs/promises (P2)", () => {
         "names:a.txt,c.txt,sub",
         "real:true",
         "removed",
+        "rename-over:true",
+        "rename-dir:true",
         "renamed",
         "copy:true",
         "done",
@@ -269,7 +281,23 @@ describe("host-loop fs/promises thread instances (P2)", () => {
       "-o",
       bin,
     ]);
-    const run = spawnSync(bin, [], { encoding: "utf8", timeout: 180_000 });
+    // A fixed /tmp directory name lets another local user plant a symlink
+    // that the probe's writes would follow. The probe must create a private
+    // mkdtemp directory instead, leaving this planted path untouched.
+    const planted = "/tmp/scriptc-ht-a";
+    const victimDir = mkdtempSync(join(tmpdir(), "scriptc-hio-victim-"));
+    const victim = join(victimDir, "a.txt");
+    writeFileSync(victim, "victim");
+    rmSync(planted, { recursive: true, force: true });
+    symlinkSync(victimDir, planted);
+    let run;
+    try {
+      run = spawnSync(bin, [], { encoding: "utf8", timeout: 180_000 });
+    } finally {
+      rmSync(planted, { recursive: true, force: true });
+    }
+    expect(readFileSync(victim, "utf8")).toBe("victim");
+    rmSync(victimDir, { recursive: true, force: true });
     expect(run.stderr).toBe("");
     expect(run.status).toBe(0);
     expect(run.stdout).toBe("a:0\nb:0\ndone\n");
@@ -300,7 +328,21 @@ describe("host-loop fs/promises thread instances (P2)", () => {
       "-o",
       bin,
     ]);
-    const run = spawnSync(bin, [], { encoding: "utf8", timeout: 240_000 });
+    // Same predictable-/tmp hazard for the race probe's per-thread dirs.
+    const planted = "/tmp/scriptc-race-0";
+    const victimDir = mkdtempSync(join(tmpdir(), "scriptc-hio-race-victim-"));
+    const victim = join(victimDir, "one.txt");
+    writeFileSync(victim, "victim");
+    rmSync(planted, { recursive: true, force: true });
+    symlinkSync(victimDir, planted);
+    let run;
+    try {
+      run = spawnSync(bin, [], { encoding: "utf8", timeout: 240_000 });
+    } finally {
+      rmSync(planted, { recursive: true, force: true });
+    }
+    expect(readFileSync(victim, "utf8")).toBe("victim");
+    rmSync(victimDir, { recursive: true, force: true });
     expect(run.stderr).toBe("");
     expect(run.status).toBe(0);
     expect(run.stdout).toBe("t0:0\nt1:0\nt2:0\nt3:0\nt4:0\nt5:0\ndone\n");

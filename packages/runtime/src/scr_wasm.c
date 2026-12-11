@@ -1716,21 +1716,24 @@ typedef struct ScrWasmJspiCall {
   ScrWasmInst *host; /* borrowed: instances are never freed */
   uint32_t func;
   size_t argc;
-  ScrDyn **args; /* owned */
+  ScrDyn **args; /* owned: they stay alive for the whole call */
+  /* The arguments converted to Wasm slots before the call starts, as V8
+   * converts them synchronously at the call and throws there on failure. */
+  uint64_t *slots;
 } ScrWasmJspiCall;
 
 static void scr_wasm_jspi_call_free(ScrWasmJspiCall *call) {
   if (!call) return;
   for (size_t i = 0; i < call->argc; i++) scr_dyn_release(call->args[i]);
   free(call->args);
+  free(call->slots);
   free(call);
 }
 
-/* The fiber body: converts the arguments, runs the export under the trap
- * guard, and settles the fiber's promise with the converted result. A
- * conversion error, a trap or a rejected suspending import stays pending,
- * so the fiber's completion rejects the promise as an async function's
- * throw does. */
+/* The fiber body: runs the export under the trap guard on the slots its call
+ * converted, and settles the fiber's promise with the converted result. A
+ * trap or a rejected suspending import stays pending, so the fiber's
+ * completion rejects the promise as an async function's throw does. */
 static void scr_wasm_jspi_entry(ScrFiber *self, void *argpack) {
   ScrWasmJspiCall *call = argpack;
   ScrWasmFiberState *state = scr_wasm_live();
@@ -1741,57 +1744,51 @@ static void scr_wasm_jspi_entry(ScrFiber *self, void *argpack) {
   size_t np = scr_wasm_params(sig);
   const char *res = sig[np] == ':' ? sig + np + 1 : "";
   size_t nr = strlen(res);
-  uint64_t stack_args[16], stack_res[8] = {0};
-  uint64_t *a = np <= 16 ? stack_args : malloc(np * sizeof *a);
+  uint64_t *a = call->slots;
+  uint64_t stack_res[8] = {0};
   uint64_t *r = nr <= 8 ? stack_res : calloc(nr, sizeof *r);
-  if (!a || !r) scr_trap("scriptc: out of memory\n");
-  bool ok = true;
-  for (size_t i = 0; ok && i < np; i++)
-    ok = scr_wasm_from_js(sig[i], i < call->argc ? call->args[i] : NULL, &a[i]);
+  if (!r) scr_trap("scriptc: out of memory\n");
   ScrDyn *value = NULL;
-  if (ok) {
-    ScrWasmThunk thunk = NULL;
-    for (uint64_t i = 0; i < host->desc->export_count; i++) {
-      const ScrWasmExportDesc *ex = &host->desc->exports[i];
-      if (ex->kind == SCR_WASM_FUNC && ex->index == call->func) {
-        thunk = ex->call;
+  ScrWasmThunk thunk = NULL;
+  for (uint64_t i = 0; i < host->desc->export_count; i++) {
+    const ScrWasmExportDesc *ex = &host->desc->exports[i];
+    if (ex->kind == SCR_WASM_FUNC && ex->index == call->func) {
+      thunk = ex->call;
+      break;
+    }
+  }
+  int trap;
+  if (thunk == NULL &&
+      (host->desc->func_call_thunks[call->func] == NULL || host->funcrefs[call->func].code == NULL)) {
+    /* No call path exists for this signature (a v128 signature reaches here
+     * only through a stale wrapper): refuse it instead of calling a null
+     * pointer. */
+    scr_wasm_type_error("type incompatibility when transforming from/to JS");
+    trap = SCR_WASM_TRAP_HOST;
+  } else {
+    trap = thunk ? scr_wasm_enter(thunk, host->inst, a, r)
+                 : scr_wasm_enter_ref(NULL, host->desc->func_call_thunks[call->func],
+                                      host->funcrefs[call->func].code, host->inst, a, r);
+  }
+  if (trap) {
+    scr_wasm_throw_trap(trap);
+  } else if (nr == 0) {
+    value = scr_dyn_retain(scr_dyn_undefined());
+  } else if (nr == 1) {
+    value = scr_wasm_to_js(res[0], r[0]);
+  } else {
+    value = scr_dyn_new_arr();
+    for (size_t i = 0; i < nr; i++) {
+      ScrDyn *item = scr_wasm_to_js(res[i], r[i]);
+      if (!item) {
+        scr_dyn_release(value);
+        value = NULL;
         break;
       }
+      scr_dyn_arr_push(value, item);
     }
-    int trap;
-    if (thunk == NULL &&
-        (host->desc->func_call_thunks[call->func] == NULL || host->funcrefs[call->func].code == NULL)) {
-      /* No call path exists for this signature (a v128 signature reaches
-       * here only through a stale wrapper): refuse it instead of calling a
-       * null pointer. */
-      scr_wasm_type_error("type incompatibility when transforming from/to JS");
-      trap = SCR_WASM_TRAP_HOST;
-    } else {
-      trap = thunk ? scr_wasm_enter(thunk, host->inst, a, r)
-                   : scr_wasm_enter_ref(NULL, host->desc->func_call_thunks[call->func],
-                                        host->funcrefs[call->func].code, host->inst, a, r);
-    }
-    if (trap) {
-      scr_wasm_throw_trap(trap);
-    } else if (nr == 0) {
-      value = scr_dyn_retain(scr_dyn_undefined());
-    } else if (nr == 1) {
-      value = scr_wasm_to_js(res[0], r[0]);
-    } else {
-      value = scr_dyn_new_arr();
-      for (size_t i = 0; i < nr; i++) {
-        ScrDyn *item = scr_wasm_to_js(res[i], r[i]);
-        if (!item) {
-          scr_dyn_release(value);
-          value = NULL;
-          break;
-        }
-        scr_dyn_arr_push(value, item);
-      }
-    }
-    scr_wasm_leave();
   }
-  if (a != stack_args) free(a);
+  scr_wasm_leave();
   if (r != stack_res) free(r);
   scr_wasm_jspi_call_free(call);
   if (value) scr_promise_resolve_dyn(scr_fiber_promise(self), value);
@@ -1803,7 +1800,8 @@ static ScrDyn *scr_wasm_promising_call(ScrClosure *clo, ScrDyn *const *args, siz
   /* A v128 signature has no JavaScript representation and no call thunk, so
    * the export call refuses it; a promised call refuses it the same way,
    * synchronously, as Node does. */
-  if (strchr(host->desc->func_sigs[func], 'V') != NULL) {
+  const char *sig = host->desc->func_sigs[func];
+  if (strchr(sig, 'V') != NULL) {
     scr_wasm_inst_release(host);
     scr_wasm_type_error("type incompatibility when transforming from/to JS");
     return NULL;
@@ -1816,6 +1814,18 @@ static ScrDyn *scr_wasm_promising_call(ScrClosure *clo, ScrDyn *const *args, siz
   call->args = calloc(argc ? argc : 1, sizeof *call->args);
   if (!call->args) scr_trap("scriptc: out of memory\n");
   for (size_t i = 0; i < argc; i++) call->args[i] = scr_dyn_retain(args[i]);
+  /* Convert the arguments now, on the caller's stack: V8 throws a conversion
+   * error synchronously from the promising call, before any suspension. */
+  size_t np = scr_wasm_params(sig);
+  call->slots = calloc(np ? np : 1, sizeof *call->slots);
+  if (!call->slots) scr_trap("scriptc: out of memory\n");
+  for (size_t i = 0; i < np; i++) {
+    if (!scr_wasm_from_js(sig[i], i < argc ? args[i] : NULL, &call->slots[i])) {
+      scr_wasm_jspi_call_free(call);
+      scr_wasm_inst_release(host);
+      return NULL; /* the conversion's exception is pending */
+    }
+  }
   scr_wasm_inst_release(host);
   ScrPromise *p = scr_async_spawn(scr_wasm_jspi_entry, call);
   ScrDyn *boxed = scr_dyn_new_promise(p);

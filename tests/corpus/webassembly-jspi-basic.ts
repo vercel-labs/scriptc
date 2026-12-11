@@ -183,6 +183,31 @@ console.log(
   }
 }
 
+// Arguments are converted synchronously at the promised call: a conversion
+// error throws there, as V8 does, instead of rejecting the returned promise.
+{
+  const boom = {
+    valueOf(): number {
+      throw new RangeError("boom-arg");
+    },
+  };
+  const call = run as unknown as (value: unknown) => Promise<number>;
+  const cases: Array<[string, unknown]> = [
+    ["symbol", Symbol("s")],
+    ["valueOf", boom],
+    ["bigint", 5n],
+  ];
+  for (const [label, value] of cases) {
+    try {
+      call(value);
+      console.log("arg", label, "returned");
+    } catch (e) {
+      const error = e as Error;
+      console.log("arg", label, "threw", error.name, error.message);
+    }
+  }
+}
+
 // The constructors' class strings and argument errors.
 const suspending = new WebAssembly.Suspending(() => 1);
 console.log(String(suspending), suspending instanceof WebAssembly.Suspending);

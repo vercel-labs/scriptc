@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import {
   F64,
@@ -14,10 +17,19 @@ import {
 import {
   formatIrType,
   genResultRecord,
+  isDynHostObjectType,
   ShapeRegistry,
   UnionRegistry,
   withUndefinedArm,
 } from "./type-mapper.js";
+import {
+  ambientDtsPath,
+  isFallbackDtsPath,
+  isNodeTypesPath,
+  overridesDtsPath,
+} from "./dts-paths.js";
+import { loadProgram } from "./program-node.js";
+import * as ts from "./ts7/adapter.js";
 import type { Type } from "./ts7/adapter.js";
 
 describe("union arm lookup", () => {
@@ -498,5 +510,107 @@ describe("the shape journal", () => {
     // rank would keep the recorded one instead.
     expect(writing.get(id)!.declaredOrder).toEqual(["a", "b"]);
     expect(reading.get(id)!.declaredOrder).toEqual(["a", "b"]);
+  });
+});
+
+describe("isDynHostObjectType", () => {
+  test("distinguishes live dyn-backed host objects from option bags, constructors, and user types", () => {
+    const dir = mkdtempSync(join(tmpdir(), "scriptc-host-types-"));
+    const entry = join(dir, "entry.ts");
+    writeFileSync(
+      entry,
+      [
+        'import type * as crypto from "node:crypto";',
+        'import type * as dns from "node:dns";',
+        'import type * as workerThreads from "node:worker_threads";',
+        "interface UserReader { read(): Promise<{ done: boolean }> }",
+        "class UserClass { read() { return 1; } }",
+        "declare const reader: ReadableStreamDefaultReader<Uint8Array>;",
+        "declare const stream: ReadableStream<Uint8Array>;",
+        "declare const writer: WritableStreamDefaultWriter<Uint8Array>;",
+        "declare const headers: Headers;",
+        "declare const response: Response;",
+        "declare const controller: AbortController;",
+        "declare const signal: AbortSignal;",
+        "declare const blob: Blob;",
+        "declare const target: EventTarget;",
+        "declare const keyObj: crypto.KeyObject;",
+        "declare const cipher: crypto.Cipheriv;",
+        "declare const weakMap: WeakMap<object, number>;",
+        "declare const resolver: dns.Resolver;",
+        "declare const port: workerThreads.MessagePort;",
+        "declare const wasmMem: WebAssembly.Memory;",
+        "declare const reqInit: RequestInit;",
+        "declare const resInit: ResponseInit;",
+        "declare const readResult: ReadableStreamReadResult<Uint8Array>;",
+        "declare const eventInit: EventInit;",
+        "declare const readerCtor: typeof ReadableStreamDefaultReader;",
+        "declare const headersCtor: typeof Headers;",
+        "declare const userReader: UserReader;",
+        "declare const userClass: UserClass;",
+        "export {",
+        "  reader, stream, writer, headers, response, controller, signal, blob, target,",
+        "  keyObj, cipher, weakMap, resolver, port, wasmMem,",
+        "  reqInit, resInit, readResult, eventInit, readerCtor, headersCtor, userReader, userClass,",
+        "};",
+      ].join("\n"),
+    );
+    const load = loadProgram(entry);
+    try {
+      const checker = load.program.getTypeChecker();
+      const ambient = ambientDtsPath();
+      const overrides = overridesDtsPath();
+      const isStdlibFile = (sf: ts.SourceFile): boolean =>
+        sf.fileName === ambient ||
+        sf.fileName === overrides ||
+        isFallbackDtsPath(sf.fileName) ||
+        load.program.isSourceFileDefaultLibrary(sf) ||
+        (sf.isDeclarationFile && isNodeTypesPath(sf.fileName));
+      const ctx = { checker, isStdlibFile };
+      const sf = load.program.getSourceFile(entry)!;
+      const types = new Map<string, ts.Type>();
+      for (const stmt of sf.statements.nodes) {
+        if (!ts.isVariableStatement(stmt)) continue;
+        for (const decl of stmt.declarationList.declarations.nodes) {
+          if (ts.isIdentifier(decl.name)) {
+            types.set(decl.name.text, checker.getTypeAtLocation(decl.name));
+          }
+        }
+      }
+      for (const host of [
+        "reader",
+        "stream",
+        "writer",
+        "headers",
+        "response",
+        "controller",
+        "signal",
+        "blob",
+        "target",
+        "keyObj",
+        "cipher",
+        "weakMap",
+        "resolver",
+        "port",
+        "wasmMem",
+      ]) {
+        expect(isDynHostObjectType(types.get(host)!, ctx), host).toBe(true);
+      }
+      for (const nonHost of [
+        "reqInit",
+        "resInit",
+        "readResult",
+        "eventInit",
+        "readerCtor",
+        "headersCtor",
+        "userReader",
+        "userClass",
+      ]) {
+        expect(isDynHostObjectType(types.get(nonHost)!, ctx), nonHost).toBe(false);
+      }
+    } finally {
+      load.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

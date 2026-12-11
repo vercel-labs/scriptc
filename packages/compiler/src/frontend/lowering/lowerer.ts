@@ -26418,14 +26418,19 @@ export class Lowerer {
       // A slot the call site widened to admit a missing element (an array
       // callback over holes) keeps that arm in the body: binding the
       // annotation's type alone would retag undefined into a union without
-      // it and throw where Node passes undefined.
-      const bodyType =
+      // it and throw where Node passes undefined. The slot's own parameter
+      // type is the type the body receives, so bind it there: rebuilding
+      // `shape.type | undefined` only matches when the slot passes exactly
+      // that type, while a checker-narrowed parameter beside the slot's
+      // whole value type has no such reconstruction (the conversion from the
+      // slot's union to the narrower shape is not a coercion) and would
+      // trip the probed-slot invariant below.
+      const widenedSlot =
         passed !== null &&
         passed.type.kind === "union" &&
         this.armTag(passed.type.unionId, UNDEFINED_T) >= 0 &&
-        !(shape.type.kind === "union" && this.armTag(shape.type.unionId, UNDEFINED_T) >= 0)
-          ? (this.withUndefinedArmOf(shape.type) ?? shape.type)
-          : shape.type;
+        !(shape.type.kind === "union" && this.armTag(shape.type.unionId, UNDEFINED_T) >= 0);
+      const bodyType = widenedSlot ? passed!.type : shape.type;
       const local = this.declareLocal(decl.name, name, bodyType, true);
       if (passed) {
         const loc = locOf(decl);

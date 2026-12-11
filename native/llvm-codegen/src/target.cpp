@@ -91,7 +91,10 @@ bool supportsTarget(StringRef TripleName) {
 #if defined(SCRIPTC_ENABLE_AARCH64)
   case Triple::aarch64:
   case Triple::aarch64_be:
-    return Triple.isOSBinFormatMachO() || Triple.isOSBinFormatELF();
+    // Windows on ARM64 is a COFF target, like x86_64 Windows below: the
+    // runtime pack's objects and the program object share that ABI.
+    return Triple.isOSBinFormatMachO() || Triple.isOSBinFormatELF() ||
+           Triple.isOSBinFormatCOFF();
 #endif
 #if defined(SCRIPTC_ENABLE_X86)
   case Triple::x86_64:

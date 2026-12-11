@@ -7,7 +7,15 @@ import {
   boxSlotCount,
   mentionsSuspension,
 } from "./emitter.js";
-import { type IrFunction, type IrModule, type IrType, isRefCounted, typeKey } from "../../ir/ir.js";
+import {
+  type IrExpr,
+  type IrFunction,
+  type IrModule,
+  type IrStmt,
+  type IrType,
+  isRefCounted,
+  typeKey,
+} from "../../ir/ir.js";
 import { INT32_FALLBACK_SUFFIX } from "../../ir/parameter-versions.js";
 import { planJsGroups } from "../../ir/js-groups.js";
 import { jsImmediates } from "./jsval.js";
@@ -39,7 +47,7 @@ import { findLocalStackObjects, findReassignedStackObjects } from "./stack-objec
 import { findLocalUnionStorage } from "./local-union-storage.js";
 import { INT32_RANGE, analyzeIntegerRangeFacts } from "../../ir/integer-ranges.js";
 import { beginLoopEntryVersions } from "./loop-entry-versions.js";
-import { findBytesBounds } from "./bytes-bounds.js";
+import { findBytesBounds, hasInvalidNaNGet } from "./bytes-bounds.js";
 import { findInt32Locals } from "./int32-locals.js";
 import { findIntegerViews } from "./integer-views.js";
 import {
@@ -357,16 +365,22 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
         })
       : new Map();
   const slotFacts = emitter.int32Slots.facts(fn.name);
-  const rangeFacts = analyzeIntegerRangeFacts(numericFn, slotFacts);
+  let rangeFacts = analyzeIntegerRangeFacts(numericFn, slotFacts);
+  const bytesBounds =
+    emitter.mod.bytesHeadersMutable === true
+      ? new Set<IrExpr | IrStmt>()
+      : findBytesBounds(numericFn, rangeFacts.ranges);
+  // A read the static proofs cover cannot answer NaN, so its value has the
+  // element's range. The bounds proof reads only index facts, so one more
+  // round feeds those element ranges back in, and two settle it.
+  if (hasInvalidNaNGet(bytesBounds))
+    rangeFacts = analyzeIntegerRangeFacts(numericFn, slotFacts, undefined, bytesBounds);
   emitter.integerRanges = rangeFacts.ranges;
   emitter.integerLoopRanges = rangeFacts.loopRanges;
   beginLoopEntryVersions(emitter, numericFn, slotFacts, rangeFacts);
   emitter.int32Elements = slotFacts.elements ?? null;
   emitter.integerOrNaNLocals = findIntegerOrNaNLocals(emitter, numericFn);
-  emitter.bytesBounds =
-    emitter.mod.bytesHeadersMutable === true
-      ? new Set()
-      : findBytesBounds(numericFn, emitter.integerRanges);
+  emitter.bytesBounds = bytesBounds;
   emitter.bytesOwned = new Set();
   // Debug builds keep every number local a double for the debugger's
   // variable view. Lazily boxed captured parameters keep their double,

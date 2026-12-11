@@ -13030,14 +13030,35 @@ function mapRecordTypeInner(
           .getPropertiesOfType(widened)
           .every((p) => fits(mapType(checker.getTypeOfSymbol(p), ctx)))
       ) {
-        /* An INCOMING-header record ({ [name]: string | string[] |
+        /* The INCOMING-header record ({ [name]: string | string[] |
          * undefined }) is the runtime IncomingMessage.headers object.
          * Checking it into a struct/record copy would answer a new object
          * on every read and lose writes made through an alias; it stays the
          * checked-dynamic object itself, and per-name reads keep their
          * specialized lowerings. The outgoing slot (which carries a number
-         * arm) still maps to the record the writeHead paths build. */
-        if (!slotDef.arms.some((arm) => arm.kind === "f64")) return DYN;
+         * arm) still maps to the record the writeHead paths build.
+         *
+         * The SHAPE alone cannot say "incoming headers": ParsedUrlQuery and
+         * user Dicts are structurally identical, and mapping them to DYN
+         * would fence querystring.parse (its result must stay the record).
+         * The declaration decides: the type literal is written verbatim in a
+         * property named `headers` of an `IncomingMessage`. */
+        const incomingHeadersSlot = (() => {
+          if (slotDef.arms.some((arm) => arm.kind === "f64")) return false;
+          const decls = widened.getSymbol()?.declarations;
+          if (decls === undefined || decls.length !== 1 || !ts.isTypeLiteralNode(decls[0]))
+            return false;
+          const prop = decls[0].parent;
+          return (
+            ts.isPropertySignature(prop) &&
+            ts.isIdentifier(prop.name) &&
+            prop.name.text === "headers" &&
+            ts.isInterfaceDeclaration(prop.parent) &&
+            ts.isIdentifier(prop.parent.name) &&
+            prop.parent.name.text === "IncomingMessage"
+          );
+        })();
+        if (incomingHeadersSlot) return DYN;
         return { kind: "record", shapeId: shapes.intern([], false, canonical, []) };
       }
     }

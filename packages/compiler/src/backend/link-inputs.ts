@@ -204,7 +204,11 @@ function thinArchiveMembers(bytes: Buffer, archiveDir: string, cwd: string): str
     if (rawName === "/" || rawName === "//") {
       if (!Number.isFinite(size) || size < 0 || offset + size > bytes.length) break;
       if (rawName === "//") longNames = bytes.subarray(offset, offset + size);
-      offset += size;
+      // ar pads a section's data with one byte when its size is odd, so the
+      // next header starts on an even offset. The symbol table and the
+      // long-name table hold data, and an odd size in either would otherwise
+      // leave every later header one byte early.
+      offset += size + (size & 1);
       continue;
     }
     // A member name is the bytes the file system held when the member was

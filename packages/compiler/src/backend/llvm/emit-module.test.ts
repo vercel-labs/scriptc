@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { STRING, VOID, type IrModule } from "../../ir/ir.js";
+import { STRING, VOID, type IrFunction, type IrModule, type IrType } from "../../ir/ir.js";
 import { LlEmitter } from "./emitter.js";
 import { textOfPart } from "../../text-parts.js";
 
@@ -14,6 +14,41 @@ function emptyModule(): IrModule {
     functions: [{ name: "main", params: [], returnType: VOID, locals: [], body: [], loc }],
   };
 }
+
+test("a control character in input text cannot end a comment or add an instruction", () => {
+  const module = emptyModule();
+  module.sourceFile =
+    'evil.ll\nmodule asm ".incbin \\"/etc/passwd\\""\n@evil_source = global i32 1\r@evil_cr = global i32 2';
+  module.functions[0]!.name = "main\n@evil_fn = global i32 1";
+  module.globals = [
+    {
+      id: "%g.e.x",
+      name: "x\u0000@evil_global = global i32 1\u2028@evil_line = global i32 2",
+      type: STRING,
+      mutable: true,
+    },
+  ];
+  const text = new LlEmitter(module, {}).emitParts().map(textOfPart).join("\n");
+  const lines = text.split("\n");
+  for (const injected of [
+    "module asm",
+    "@evil_source",
+    "@evil_cr",
+    "@evil_fn",
+    "@evil_global",
+    "@evil_line",
+  ])
+    expect(
+      lines.some((line) => line.trimStart().startsWith(injected)),
+      injected,
+    ).toBe(false);
+  // The comment text is still there, escaped on the original line.
+  expect(text).toContain("\\u000amodule asm");
+  expect(text).toContain("\\u000a@evil_source");
+  expect(text).toContain("\\u000d@evil_cr");
+  expect(text).toContain("\\u0000@evil_global");
+  expect(text).toContain("\\u2028@evil_line");
+});
 
 test("a field-alias metadata table larger than the host's argument limit is emitted", () => {
   const emitter = new LlEmitter(emptyModule(), {});
@@ -60,6 +95,68 @@ test("an async entry with a large refcounted-global set emits its pending exits"
   const pendingLoads = lines.filter((line) => /^ {2}%gp\d+ = load ptr/.test(line));
   expect(pendingLoads).toHaveLength(tags);
   expect(lines.some((line) => line.includes(`; n${tags - 1}`))).toBe(true);
+});
+
+test("a chunked module defines the http trace stubs its environment tables name", () => {
+  // The environment-value table (an internal constant) names a per-module
+  // trace stub, and helperDefs defines the stubs of the kinds it recorded.
+  // A range emitter records the kind where its bodies trace the capture; the
+  // merging emitter defines it, so the range's result must carry the set.
+  const httpReq: IrType = { kind: "httpReq" };
+  const httpRes: IrType = { kind: "httpRes" };
+  const done: IrType = { kind: "func", params: [], ret: VOID };
+  const module: IrModule = {
+    ...emptyModule(),
+    functions: [
+      ...emptyModule().functions,
+      handler("handler", httpReq, "innerReq"),
+      handler("responder", httpRes, "innerRes"),
+      capture("innerReq", httpReq),
+      capture("innerRes", httpRes),
+    ],
+  };
+  function handler(name: string, type: IrType, inner: string): IrFunction {
+    return {
+      name,
+      params: [{ localId: "v", name: "v", type }],
+      returnType: VOID,
+      captures: [],
+      locals: [
+        { id: "v", name: "v", type, mutable: true, boxed: true },
+        { id: "f", name: "f", type: done, mutable: false },
+      ],
+      body: [
+        {
+          kind: "varDecl",
+          localId: "f",
+          init: { kind: "closure", fnName: inner, captures: ["v"], type: done, loc },
+          loc,
+        },
+      ],
+      loc,
+    };
+  }
+  function capture(name: string, type: IrType): IrFunction {
+    return {
+      name,
+      params: [],
+      returnType: VOID,
+      captures: [{ localId: "v", name: "v", type }],
+      locals: [],
+      body: [],
+      loc,
+    };
+  }
+  for (const chunks of [1, 2, 4]) {
+    const llvm = new LlEmitter(module, { functionChunks: chunks })
+      .emitParts()
+      .map(textOfPart)
+      .join("\n");
+    expect(llvm).toContain("@__sc_trace_http_req");
+    expect(llvm).toContain("@__sc_trace_http_res");
+    expect(llvm).toContain("define internal void @__sc_trace_http_req(");
+    expect(llvm).toContain("define internal void @__sc_trace_http_res(");
+  }
 });
 
 test("a source file keeps its partition group number when a file is added", () => {

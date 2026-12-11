@@ -2,7 +2,8 @@
 // namespace, and CommonJS reads share identity; values flow through
 // parameters, returns, arrays, and records without bypassing the direct
 // calls' filesystem behavior. APIs with behavior-bearing trailing options
-// remain call-only (diagnostics/stdlib.ts).
+// validate those options at the checked-dynamic call too (the promise
+// writer is the fence the diagnostics fixture keeps).
 import {
   chmodSync,
   chownSync,

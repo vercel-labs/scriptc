@@ -375,19 +375,21 @@ static ScrStream *sfww_build(ScrDyn *web, double flags, double hwm, ScrDyn *sign
    * identity TransformStream's writable side) — Node accepts either. */
   if (web->kind != SCR_DYN_HANDLE || (web->v.handle.tag != SCR_DYNH_WS_WRITABLE &&
                                       web->v.handle.tag != SCR_DYNH_WEB_WRITABLE)) {
-    static const char message[] = "The \"writableStream\" argument must be a WritableStream";
-    scr_throw_error_msg_code(SCR_ERR_TYPE, message, sizeof message - 1, "ERR_INVALID_ARG_TYPE");
+    scr_dyn_arg_type_fail("writableStream", "an instance of WritableStream", web);
     return NULL;
   }
   bool object_mode = ((int)flags & 2) != 0;
   bool decode_strings_off = ((int)flags & 4) != 0;
   if (object_mode && hwm < 0) hwm = 16;
   /* Node's validateAbortSignal, before anything is built: a value that is
-   * not an AbortSignal throws (null and undefined are ignored). */
+   * not an AbortSignal throws (null and undefined are ignored). The read of
+   * `aborted` runs a getter, whose throw is the caller's error: it stays
+   * pending instead of being replaced by the argument-type error. */
   if (signal && signal->kind != SCR_DYN_UNDEF && signal->kind != SCR_DYN_NULL) {
     ScrDyn *aborted = scr_dyn_obj_read(signal, "aborted", 7);
     if (aborted == NULL || aborted->kind == SCR_DYN_UNDEF) {
       if (aborted) scr_dyn_release(aborted);
+      if (scr_exc_pending()) return NULL;
       scr_dyn_arg_type_fail("signal", "an instance of AbortSignal", signal);
       return NULL;
     }

@@ -37,7 +37,7 @@
  * the build emits from the module the frontend made. */
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { dirname, resolve, sep } from "node:path";
 import type { CompileFailure, CompileRequestOptions } from "../compile-types.js";
 import { iceDiag, nativeCodegenDiag, type ScrDiagnostic } from "../diagnostics/diagnostic.js";
 import { frontendEnvironment } from "../frontend/environment.js";
@@ -62,6 +62,7 @@ import {
   deserializeModuleBytes,
   encodeFunction,
   serializeModuleParts,
+  type SerializedFileRoot,
 } from "../ir/serialize.js";
 import { validateModule } from "../ir/validate.js";
 import type { CompilationTiming } from "../timing.js";
@@ -82,7 +83,7 @@ export function loweringOptions(
   options: CompileRequestOptions,
 ): Omit<
   CompileRequestOptions,
-  "outPath" | "outDir" | "emitLowered" | "fromLowered" | "fromLoweredAccept"
+  "outPath" | "outDir" | "emitLowered" | "fromLowered" | "fromLoweredAccept" | "fromModule"
 > {
   const {
     outPath: _outPath,
@@ -90,6 +91,7 @@ export function loweringOptions(
     emitLowered: _emitLowered,
     fromLowered: _fromLowered,
     fromLoweredAccept: _fromLoweredAccept,
+    fromModule: _fromModule,
     ...lowering
   } = options;
   return lowering;
@@ -110,6 +112,105 @@ const MAGIC = [0x53, 0x43, 0x4c, 0x50];
 const FORMAT = 1;
 /** Input probes per JSON array: each stays far below one native string. */
 const PROBES_PER_PART = 2048;
+
+/** The placeholder that stands for the project root in a lowered program: a
+ * file lowered from two checkout paths of one tree holds the same bytes, and
+ * a build on another host respells it with its own root before emitting. */
+const LOWERED_ROOT = "scriptc:root/";
+
+/** The common directory of the entry and every source the lowering read, so
+ * a file lowered from two checkout paths of one tree spells its paths the
+ * same way. The reader recovers its own root from the entry, so the exact
+ * ancestor does not matter. */
+function loweredRoot(entry: string, paths: Iterable<string>): string {
+  const absolute = [resolve(entry)];
+  for (const path of paths) if (path !== "" && resolve(path) === path) absolute.push(resolve(path));
+  const delimiter = absolute[0]!.includes("\\") ? "\\" : "/";
+  const directoryParts = (path: string): string[] => path.split(delimiter).slice(0, -1);
+  let parts = directoryParts(absolute[0]!);
+  for (const path of absolute.slice(1)) {
+    const other = directoryParts(path);
+    let same = 0;
+    while (same < parts.length && same < other.length && parts[same] === other[same]) same++;
+    parts = parts.slice(0, same);
+  }
+  return parts.length === 0 ? delimiter : parts.join(delimiter);
+}
+
+function writeFileRoots(root: string): SerializedFileRoot[] {
+  const base = root.endsWith("/") || root.endsWith("\\") ? root.slice(0, -1) : root;
+  const roots: SerializedFileRoot[] = [{ from: base + "/", to: LOWERED_ROOT }];
+  if (base !== "") roots.push({ from: base + "\\", to: LOWERED_ROOT });
+  return roots;
+}
+
+function readFileRoots(root: string): SerializedFileRoot[] {
+  return [{ from: LOWERED_ROOT, to: root.endsWith(sep) ? root : root + sep }];
+}
+
+function mapFileRoot(value: string, roots: readonly SerializedFileRoot[]): string {
+  for (const { from, to } of roots)
+    if (value.startsWith(from)) return to + value.slice(from.length);
+  return value;
+}
+
+/** The checkout root a file lowered at `manifestEntry` names, seen from this
+ * build's entry, or null for a file that does not spell one. */
+function consumerRoot(manifestEntry: string, entryPath: string): string | null {
+  if (!manifestEntry.startsWith(LOWERED_ROOT)) return null;
+  const suffix = manifestEntry.slice(LOWERED_ROOT.length);
+  const absolute = resolve(entryPath);
+  const normalized = absolute.split("\\").join("/");
+  const tail = "/" + suffix.split("\\").join("/");
+  if (!normalized.endsWith(tail)) return null;
+  return absolute.slice(0, absolute.length - tail.length);
+}
+
+/** Respells `"file"` and `"sourceFile"` values in serialized IR text. */
+function relocateSerializedFiles(text: string, roots: readonly SerializedFileRoot[]): string {
+  return roots.reduce((mapped, { from, to }) => {
+    const prefix = JSON.stringify(from).slice(0, -1);
+    const replacement = JSON.stringify(to).slice(0, -1);
+    return mapped
+      .split(`"file":${prefix}`)
+      .join(`"file":${replacement}`)
+      .split(`"sourceFile":${prefix}`)
+      .join(`"sourceFile":${replacement}`);
+  }, text);
+}
+
+/** Respells the paths one input probe names. */
+function mapProbeRoots(
+  probe: FrontendInputProbe,
+  roots: readonly SerializedFileRoot[],
+): FrontendInputProbe {
+  const mapped = { ...probe } as FrontendInputProbe;
+  if (typeof mapped.path === "string") mapped.path = mapFileRoot(mapped.path, roots);
+  if (mapped.op === "realpath" && typeof mapped.target === "string")
+    mapped.target = mapFileRoot(mapped.target, roots);
+  return mapped;
+}
+
+/** Respells the `file` fields of one decoded function. */
+function relocateFunctionFiles(fn: IrFunction, roots: readonly SerializedFileRoot[]): void {
+  if (roots.length === 0) return;
+  const pending: unknown[] = [fn];
+  while (pending.length > 0) {
+    const value = pending.pop();
+    if (Array.isArray(value)) {
+      for (const item of value) if (item !== null && typeof item === "object") pending.push(item);
+      continue;
+    }
+    if (value === null || typeof value !== "object") continue;
+    const record = value as Record<string, unknown>;
+    const file = record["file"];
+    if (typeof file === "string") record["file"] = mapFileRoot(file, roots);
+    for (const key in record) {
+      const child = record[key];
+      if (child !== null && typeof child === "object") pending.push(child);
+    }
+  }
+}
 /** How a function is stored. */
 const FUNCTION_BINARY = 0;
 const FUNCTION_JSON = 1;
@@ -237,30 +338,36 @@ export function encodeLoweredProgram(
   >,
   inputs: FrontendInputSnapshot,
 ): Buffer {
+  const roots = writeFileRoots(loweredRoot(dependencies.entry, prepared.sourceTexts.keys()));
   const manifest: LoweredManifest = {
     schema: "scriptc.lowered.v1",
     ...dependencies,
+    entry: mapFileRoot(dependencies.entry, roots),
+    outputs: dependencies.outputs.map((path) => mapFileRoot(path, roots)),
     stable: inputs.stable,
     stats: prepared.stats,
     islands: prepared.islands ?? null,
     warnings: prepared.warnings,
   };
-  const w = new IrWriter();
+  const probes = inputs.probes.map((probe) => mapProbeRoots(probe, roots));
+  const w = new IrWriter(roots);
   for (const byte of MAGIC) w.byte(byte);
   w.byte(FORMAT);
   w.str(IR_CODEC_LAYOUT);
   w.length(IR_VERSION);
   w.str(JSON.stringify(manifest));
-  w.length(Math.ceil(inputs.probes.length / PROBES_PER_PART));
-  for (let start = 0; start < inputs.probes.length; start += PROBES_PER_PART)
-    w.str(JSON.stringify(inputs.probes.slice(start, start + PROBES_PER_PART)));
+  w.length(Math.ceil(probes.length / PROBES_PER_PART));
+  for (let start = 0; start < probes.length; start += PROBES_PER_PART)
+    w.str(JSON.stringify(probes.slice(start, start + PROBES_PER_PART)));
   w.length(prepared.sourceTexts.size);
   for (const [path, text] of prepared.sourceTexts) {
-    w.str(path);
+    w.str(mapFileRoot(path, roots));
     w.str(text);
   }
   const mod = prepared.mod;
-  w.str(serializeModuleParts({ ...mod, functions: [] }).join(""));
+  w.str(
+    relocateSerializedFiles(serializeModuleParts({ ...mod, functions: [] }, roots).join(""), roots),
+  );
   w.length(mod.functions.length);
   for (const fn of mod.functions) {
     // The binary decoder builds every object with its declared fields in
@@ -271,7 +378,7 @@ export function encodeLoweredProgram(
       encodeIrFunction(w, fn);
     } else {
       w.byte(FUNCTION_JSON);
-      w.str(encodeFunction(fn) ?? "null");
+      w.str(relocateSerializedFiles(encodeFunction(fn) ?? "null", roots));
     }
   }
   return w.finish();
@@ -293,7 +400,10 @@ export function isLoweredProgram(bytes: Uint8Array): boolean {
 
 /** Reads a lowered program, or an IR artifact. Throws an Error that says
  * why the bytes cannot be read. */
-export function decodeLoweredProgram(bytes: Buffer): LoweredProgram {
+export function decodeLoweredProgram(
+  bytes: Buffer,
+  options: { entryPath?: string } = {},
+): LoweredProgram {
   if (!isLoweredProgram(bytes)) {
     return {
       manifest: null,
@@ -314,12 +424,21 @@ export function decodeLoweredProgram(bytes: Buffer): LoweredProgram {
     );
   const manifest: unknown = JSON.parse(r.str());
   if (!validManifest(manifest)) throw new Error("its manifest is malformed");
+  // A file lowered in another checkout spells its project as a placeholder;
+  // this build respells it with the directory its own entry lives in.
+  const root =
+    options.entryPath === undefined ? null : consumerRoot(manifest.entry, options.entryPath);
+  const roots = root === null ? [] : readFileRoots(root);
+  if (root !== null) {
+    manifest.entry = mapFileRoot(manifest.entry, roots);
+    manifest.outputs = manifest.outputs.map((path) => mapFileRoot(path, roots));
+  }
   const probes: FrontendInputProbe[] = [];
   const parts = r.length();
   for (let part = 0; part < parts; part++) {
     const parsed: unknown = JSON.parse(r.str());
     if (!Array.isArray(parsed)) throw new Error("its input probes are malformed");
-    for (const probe of parsed as FrontendInputProbe[]) probes.push(probe);
+    for (const probe of parsed as FrontendInputProbe[]) probes.push(mapProbeRoots(probe, roots));
   }
   // The shape check reads `stable` as the caches do; the manifest keeps the
   // recorded answer.
@@ -333,17 +452,24 @@ export function decodeLoweredProgram(bytes: Buffer): LoweredProgram {
       const sourceTexts = new Map<string, string>();
       const count = r.length();
       for (let index = 0; index < count; index++) {
-        const path = r.str();
+        const path = mapFileRoot(r.str(), roots);
         sourceTexts.set(path, r.str());
       }
-      const mod = deserializeModuleBytes(Buffer.from(r.str(), "utf8"));
+      const mod = deserializeModuleBytes(
+        Buffer.from(relocateSerializedFiles(r.str(), roots), "utf8"),
+      );
+      mod.sourceFile = mapFileRoot(mod.sourceFile, roots);
       const functions: IrFunction[] = [];
       const total = r.length();
       for (let index = 0; index < total; index++) {
         const stored = r.byte();
-        if (stored === FUNCTION_BINARY) functions.push(decodeIrFunction(r));
-        else if (stored === FUNCTION_JSON) functions.push(deserializeFunction(r.str()));
+        let fn: IrFunction;
+        if (stored === FUNCTION_BINARY) fn = decodeIrFunction(r);
+        else if (stored === FUNCTION_JSON)
+          fn = deserializeFunction(relocateSerializedFiles(r.str(), roots));
         else throw new Error("a function is stored in a form this compiler does not read");
+        relocateFunctionFiles(fn, roots);
+        functions.push(fn);
       }
       if (!r.done()) throw new Error("it has bytes after the module");
       mod.functions = functions;
@@ -486,7 +612,9 @@ export function usesLoweredProgram(options: CompileRequestOptions): boolean {
   return (
     options.emitLowered !== undefined ||
     options.fromLowered !== undefined ||
-    options.fromLoweredAccept !== undefined
+    options.fromLoweredAccept !== undefined ||
+    // A supplied module has no frontend inputs, so it takes no cache entry.
+    options.fromModule !== undefined
   );
 }
 
@@ -510,7 +638,7 @@ function fromLoweredProgram(
   let program: LoweredProgram;
   try {
     bytes = readFileSync(path);
-    program = decodeLoweredProgram(bytes);
+    program = decodeLoweredProgram(bytes, { entryPath });
   } catch (error) {
     return refusal(
       entryPath,

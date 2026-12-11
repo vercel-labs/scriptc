@@ -2,8 +2,10 @@
 // parameter doing anything else names the rule; the other EventEmitter
 // members keep the surface fence; and meta-event registration fences
 // while any comparable class overrides emit (the runtime fires meta
-// events internally, past the override).
-import { EventEmitter } from "node:events";
+// events internally, past the override). An `on` override compiles as an
+// ordinary method, but once() (Node registers through this.on) and on()
+// calls on a base-typed receiver (virtual dispatch) still fence.
+import { EventEmitter, on, once } from "node:events";
 
 class Peeker extends EventEmitter {
   emit(event: string, ...args: unknown[]): boolean {
@@ -13,8 +15,8 @@ class Peeker extends EventEmitter {
 }
 
 class Wrapped extends EventEmitter {
-  on(event: string, listener: (...a: unknown[]) => void): this {
-    return super.on(event, listener);
+  addListener(event: string, listener: (...a: unknown[]) => void): this {
+    return super.addListener(event, listener);
   }
 }
 
@@ -24,8 +26,29 @@ class Fine extends EventEmitter {
   }
 }
 
+class Forwards extends EventEmitter {
+  on(event: string, listener: (...a: unknown[]) => void): this {
+    return super.on(event, listener);
+  }
+}
+
+class GenericOn extends EventEmitter {
+  on<T>(event: string, listener: (...a: unknown[]) => void): this {
+    return super.on(event, listener);
+  }
+}
+
 const f = new Fine();
 f.on("newListener", (name: string) => console.log("meta", name));
 f.emit("x");
+const w = new Forwards();
+w.once("x", () => {});
+const base: EventEmitter = w;
+base.on("x", () => {});
+const holder: EventEmitter = w;
+holder.on.call(w, "x", () => {});
+EventEmitter.prototype.once.call(w, "x", () => {});
+on(w, "x");
+once(w, "x");
 console.log(new Peeker());
 console.log(new Wrapped());

@@ -165,6 +165,12 @@ ScrStr *scr_str_cp_at_byte(ScrStr *s, uint64_t b);
 /* [...s] and Array.from(s): the code-point characters of s in order, as a
  * fresh string array of exactly that length. Returns +1. */
 struct ScrArr *scr_str_code_points(ScrStr *s);
+/* `Array.from(s).length` / `[...s].length`: the code-point count, without
+ * building the array. Borrows s. */
+double scr_str_code_point_count(const ScrStr *s);
+/* `[...s].reverse().join("")`: the code points of s in reverse order, in one
+ * allocation (+1), canonically stored. Borrows s. */
+ScrStr *scr_str_reverse_code_points(ScrStr *s);
 
 /* trimStart()/trimEnd(): the one-sided halves of trim. Returns +1. */
 ScrStr *scr_str_trim_start(ScrStr *s);
@@ -194,6 +200,9 @@ const char *scr_str_find_bytes(const char *hay, size_t hay_len, const char *need
                                size_t needle_len);
 struct ScrArr *scr_str_split(ScrStr *s, ScrStr *sep);
 struct ScrArr *scr_str_split_limit(ScrStr *s, ScrStr *sep, double limit);
+/* The piece count scr_str_split_limit would produce, without building the
+ * array: the length of a split whose result never escapes. */
+double scr_str_split_count(ScrStr *s, ScrStr *sep, uint32_t limit);
 /* Internal dense split traversal. The cursor borrows input strings, returns
  * one owned piece per step, and uses NULL only for exhaustion. Its layout
  * is shared with generated stack storage, including wasm32. */
@@ -250,6 +259,10 @@ ScrStr *scr_regexp_escape(ScrStr *s);
  * longest digit prefix, exact value correctly rounded (overflow →
  * ±Infinity). The frontend completes an omitted radix to 0. Borrows s. */
 double scr_parse_int(ScrStr *s, double radix);
+/* parseInt over a slice range, read from the receiver without copying it:
+ * the parseInt(slice(...)) form (bounds and the substring flag as the
+ * string method takes them). */
+double scr_parse_int_slice(ScrStr *s, double start, double end, bool substring, double radix);
 /* parseInt over a borrowed UTF-8 byte span. */
 double scr_parse_int_bytes(const char *p, size_t n, double radix);
 /* parseInt(p, 10) when p is 1..15 ASCII digits and nothing else: exact in

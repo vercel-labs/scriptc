@@ -12,7 +12,7 @@ import {
 } from "../../ir/ir.js";
 import type { IrLibFn } from "../../ir/ir.js";
 import type { LlvmEmitterContext, LibCallExpr, LlValue } from "./expr-context.js";
-import { f64Lit } from "./common.js";
+import { llvmCommentText, f64Lit } from "./common.js";
 import { mockTimerSym } from "./lib-shared.js";
 import { FN_ATTRS } from "./shapes.js";
 import { registerReplay } from "./emit-journal.js";
@@ -657,7 +657,7 @@ function boundCallbackThunk(host: LlvmEmitterContext, cbT: IrType & { kind: "fun
   const params = cbT.params.map((p, i) => `${host.llType(p)} %a${i}`);
   const call = `call ${ret} %fn(${["ptr %cb", ...params].join(", ")})`;
   host.resolveThunkDefs.push(
-    `define internal ${ret} @${sym}(${["ptr %self", ...params].join(", ")}) ${FN_ATTRS} { ; AsyncLocalStorage-bound callback ${typeKey(cbT)}`,
+    `define internal ${ret} @${sym}(${["ptr %self", ...params].join(", ")}) ${FN_ATTRS} { ; AsyncLocalStorage-bound callback ${llvmCommentText(typeKey(cbT))}`,
     `entry:`,
     `  %cb = call ptr @scr_als_bound_target(ptr %self)`,
     `  %prev = call ptr @scr_als_bound_enter(ptr %self)`,
@@ -679,6 +679,35 @@ registerReplay("boundCallbackThunk", (host, args) =>
 
 export function emitProcessLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
   const B = host.B;
+  if (e.fn === "stdio.onResize") {
+    // A resize listener on a process stream value: the compiled closure
+    // MOVES into the stream's listener list (the runtime boxes it as a
+    // zero-argument function value so a later removeListener matches the
+    // program's own function).
+    const fd = host.emitExpr(e.args[0]!);
+    const cbT = e.args[1]!.type;
+    if (cbT.kind !== "func" || cbT.params.length !== 0)
+      throw new InternalCompilerError(
+        "llvm emitter bug: stdio.onResize callback is not () => void",
+      );
+    const cb = host.emitExpr(e.args[1]!);
+    const once = host.emitExpr(e.args[2]!);
+    host.toHeap(cb);
+    host.declare(`declare void @scr_stdio_on_resize_static(double, ptr, i1 zeroext)`);
+    B.line(
+      `call void @scr_stdio_on_resize_static(double ${fd.name}, ptr ${cb.name}, i1 ${once.name})`,
+    );
+    return { name: "", type: e.type };
+  }
+  if (e.fn === "process.stdioFdOf") {
+    // The descriptor a stream value names: the runtime's handle read, with
+    // no path (this call cannot fail — the value was boxed from a stream).
+    const v = host.emitExpr(e.args[0]!);
+    host.declare(`declare double @scr_dyn_process_stdio_fd(ptr, ptr)`);
+    const out = B.tmp();
+    B.line(`${out} = call double @scr_dyn_process_stdio_fd(ptr ${v.name}, ptr null)`);
+    return { name: out, type: e.type };
+  }
   if (e.fn === "process.forkTarget") {
     const count = host.emitExpr(e.args[0]!);
     host.declare(`declare double @scr_process_fork_target(double)`);
@@ -900,6 +929,8 @@ export function emitProcessLibCall(host: LlvmEmitterContext, e: LibCallExpr): Ll
     e.fn === "process.envGetDyn" ||
     e.fn === "process.columns" ||
     e.fn === "process.rows" ||
+    e.fn === "process.columnsOf" ||
+    e.fn === "process.rowsOf" ||
     e.fn === "process.stdinIsRaw"
   ) {
     // getenv(3) / ioctl(TIOCGWINSZ) / termios: the runtime answers a +1
@@ -933,14 +964,17 @@ export function emitProcessLibCall(host: LlvmEmitterContext, e: LibCallExpr): Ll
       B.line(`${raw} = call ptr @${getter}(ptr ${args[0]!.name})`);
       // The dynamic key's ToString (or a key object's toString) can throw;
       // the generic path's post-call check cannot see this hand-emitted call.
-      if (isEnvDyn) host.emitPendingCheck();
+      if (e.fn === "process.envGetDyn") host.emitPendingCheck();
       B.line(`${present} = icmp ne ptr ${raw}, null`);
     } else if (isRaw) {
       host.declare(`declare double @scr_process_stdin_is_raw()`);
       B.line(`${raw} = call double @scr_process_stdin_is_raw()`);
       B.line(`${present} = fcmp oge double ${raw}, ${f64Lit(0)}`);
     } else {
-      const runtimeFn = e.fn === "process.rows" ? "scr_process_rows" : "scr_process_columns";
+      const runtimeFn =
+        e.fn === "process.rows" || e.fn === "process.rowsOf"
+          ? "scr_process_rows"
+          : "scr_process_columns";
       host.declare(`declare double @${runtimeFn}(double)`);
       B.line(`${raw} = call double @${runtimeFn}(double ${args[0]!.name})`);
       B.line(`${present} = fcmp oge double ${raw}, ${f64Lit(0)}`);

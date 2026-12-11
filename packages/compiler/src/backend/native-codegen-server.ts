@@ -1,3 +1,4 @@
+import { ensureExecutable } from "../executable-mode.js";
 import {
   CODEGEN_SERVER_IDLE_EXIT,
   useNativeCodegenServer,
@@ -136,6 +137,9 @@ class NativeCodegenServer implements CodegenServerConnection {
 }
 
 useNativeCodegenServer((name, executable) => {
+  // The native server spawns the helper with execve, outside the Node host's
+  // spawn boundary that repairs a payload's mode.
+  ensureExecutable(executable);
   const handle = codegenNativeAttach(name, executable, CODEGEN_SERVER_IDLE_EXIT);
   return handle === 0 ? null : new NativeCodegenServer(handle);
 });

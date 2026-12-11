@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/set-import-promise-key/main.ts"
+ ],
+ "diags": []
+}

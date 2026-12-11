@@ -116,7 +116,7 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   // (scr_dyn_array_like.c); it calls the invoke unit's dispatch.
   ["scr_dyn_array_like.c", all("arrayLikeDispatch", "dynInvoke")],
   // A builtin prototype method read as a value in JavaScript (String trim,
-  // RegExp exec/test/toString).
+  // RegExp exec/test/toString, Function call/apply/bind/toString).
   ["scr_dyn_builtin_methods.c", all("builtinMethodValue", "dynInvoke")],
   // Buffer.prototype methods called on checked-dynamic values.
   ["scr_bytes_dyn.c", all("dynBuffer", "dynInvoke")],
@@ -172,6 +172,8 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   ["scr_perf.c", "dynAsync"],
   // perf_hooks event-loop metrics, only for programs that read them.
   ["scr_perf_loop.c", "perfLoop"],
+  // The URLPattern global.
+  ["scr_urlpattern.c", "urlPattern"],
   // Module namespace objects as checked-dynamic values.
   ["scr_module_class.c", "moduleClass"],
   ["scr_module_namespace.c", "moduleNamespace"],
@@ -522,6 +524,13 @@ export function variantsFor(source) {
   // exceed the dense prefix. A program with both features links this twin;
   // every other program keeps the default object.
   if (source === "scr_stream_pair.c") withJsObjectModel(variants);
+  // A dynamic X509 certificate's handle reports its release to the handle
+  // own-property table (scr_dyn_handle_props.c), whose hook slot only the
+  // object model build of scr_json.c defines. The reference is a weak TLS
+  // one, which ELF resolves to NULL without that build but Mach-O rejects as
+  // an undefined symbol, so the reference is compiled only into the object
+  // model twin, beside the build that defines it.
+  if (source === "scr_x509.c") withJsObjectModel(variants);
   // util.inspect prints a BigInt typed array by reading its elements as
   // BigInts, whichever build of the unit the program selects.
   // A method call on an island promise reaches the island object for the

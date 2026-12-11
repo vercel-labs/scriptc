@@ -37,6 +37,21 @@ export function applyNpmStaticFindReturnWidening(
   );
 }
 
+export function applyNpmStaticDeclaredReturns(
+  path: string,
+  source: string,
+  declarationPath: string,
+  declarationText: string,
+  moduleSpecifier: string,
+): NpmStaticOverloadRewrite | null {
+  return syntax.applyNpmStaticDeclaredReturns(
+    nodeFrontendServices().parse(path, source, "js"),
+    source,
+    nodeFrontendServices().parse(declarationPath, declarationText, "ts"),
+    moduleSpecifier,
+  );
+}
+
 export function applyNpmStaticJsDocNamepaths(path: string, source: string): string | null {
   return syntax.applyNpmStaticJsDocNamepaths(
     nodeFrontendServices().parse(path, source, "js"),

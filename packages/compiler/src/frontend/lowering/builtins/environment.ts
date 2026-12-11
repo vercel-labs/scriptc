@@ -14,6 +14,7 @@ import { builtinImportOf } from "./module-bindings.js";
 import { constituentTypes } from "../../ts7/checker.js";
 import { pairsSnapshotHelper } from "../pairs-snapshot.js";
 import { definedEnvValue } from "../../defines.js";
+import { constantStringKey } from "../constant-keys.js";
 import { defaultAfterUndefined, lowerStaticallyUndefinedArgument } from "../optional-arguments.js";
 import { isPureReadShape } from "./arguments.js";
 import {
@@ -433,13 +434,30 @@ export function lowerProcessEnvGet(
  * conditions its value decides were resolved at build time (the `if`
  * statements of JavaScript text, define-branches.ts, and the constant
  * conditions of TypeScript, constant-conditions.ts), so they could not
- * follow the change. */
+ * follow the change. A bracket key that reads a `const` string binding
+ * names the same variable as the literal it holds (constant-keys.ts). */
 export function refuseDefinedEnvWrite(lowerer: Lowerer, key: IrExpr, node: ts.Node): void {
-  if (key.kind === "strLit" && definedEnvValue(lowerer.define, key.value) !== undefined) {
+  const fromIr =
+    key.kind === "strLit"
+      ? key.value
+      : ts.isElementAccessExpression(node)
+        ? constantStringKey(lowerer, node.argumentExpression)
+        : null;
+  refuseDefinedEnvName(lowerer, fromIr, node);
+}
+
+/** The same refusal for a computed key read from source: its value decides
+ * the variable however its static type maps (`any` and `unknown` included). */
+export function refuseDefinedEnvKey(lowerer: Lowerer, key: ts.Expression, node: ts.Node): void {
+  refuseDefinedEnvName(lowerer, constantStringKey(lowerer, key), node);
+}
+
+function refuseDefinedEnvName(lowerer: Lowerer, name: string | null, node: ts.Node): void {
+  if (name !== null && definedEnvValue(lowerer.define, name) !== undefined) {
     lowerer.unsupported(
       "SC1090",
       node,
-      `changing process.env.${key.value} when --define fixes its value`,
+      `changing process.env.${name} when --define fixes its value`,
       "the conditions it decides were resolved at build time, so they would not follow the change",
     );
   }

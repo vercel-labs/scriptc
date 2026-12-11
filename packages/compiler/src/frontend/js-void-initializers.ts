@@ -93,19 +93,17 @@ export function castVoidInitializers(sf: ts.SourceFile): VoidInitializerCasts | 
     if ((list.flags & (ts.NodeFlags.Const | ts.NodeFlags.Using | ts.NodeFlags.AwaitUsing)) !== 0)
       return;
     // An annotation types the binding, and the declarator stays as written.
-    // The lowering's hasJsTypeAnnotation reads the same text: the
-    // statement's, up to the declarator, without the written casts of
-    // earlier declarators.
-    let annotatedBefore = false;
+    // The checker applies a statement-leading JSDoc to the first declarator
+    // alone, and a tag written between declarators types the one that
+    // follows it. The text of an earlier declarator's own initializer types
+    // none of the later ones: an inline `@type` there, or a written cast of
+    // `void 0`, is a cast of that initializer, as in
+    // `var a = /** @type {number} *\/ (1), b = void 0;`.
     let unread = from;
     for (const decl of list.declarations.nodes) {
-      const annotated: boolean =
-        annotatedBefore || /@type\b/.test(source.slice(unread, tokenStartOfNode(decl)));
+      const annotated: boolean = /@type\b/.test(source.slice(unread, tokenStartOfNode(decl)));
       const init = decl.initializer;
-      if (isVoidLiteralCast(init)) {
-        annotatedBefore = annotated;
-        unread = decl.end;
-      }
+      unread = decl.end;
       if (annotated || init === undefined || !ts.isIdentifier(decl.name)) continue;
       if (!isVoidOfLiteral(init)) continue;
       const start = tokenStartOfNode(init);

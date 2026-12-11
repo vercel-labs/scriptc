@@ -1,5 +1,6 @@
 #include "diagnostics.h"
 #include "emit.h"
+#include "partition.h"
 #include "profile.h"
 #include "runtime-unit.h"
 #include "server.h"
@@ -57,7 +58,7 @@ int version(int Argc, char **Argv) {
   }
   json::Array Features{"runtime-unit-profile", "profile-functions",
                         "runtime-unit-optional-bitcode", "partition-jobs",
-                        "dispatch-opt"};
+                        "dispatch-opt", "partition"};
 #ifdef SCRIPTC_EMBED_LLD
   Features.push_back("link-elf");
 #endif
@@ -101,6 +102,8 @@ int scriptc::runCommand(int Argc, char **Argv) {
     return scriptc::mergeProfiles(Argc, Argv);
   if (Argc >= 2 && StringRef(Argv[1]) == "profile-functions")
     return scriptc::profileFunctions(Argc, Argv);
+  if (Argc >= 2 && StringRef(Argv[1]) == "partition")
+    return scriptc::partitionOnly(Argc, Argv);
   if (Argc >= 2 && StringRef(Argv[1]) == "emit") {
     std::optional<scriptc::EmitOptions> Options =
         scriptc::parseEmitOptions(Argc, Argv);
@@ -115,9 +118,9 @@ int scriptc::runCommand(int Argc, char **Argv) {
     return scriptc::emit(*Options);
   }
   return scriptc::reportError("usage",
-                              "expected 'version --format=json', 'emit', 'runtime-unit', "
-                              "'prune-import', 'merge-profiles', 'profile-functions', "
-                              "or 'serve --socket <path>'");
+                              "expected 'version --format=json', 'emit', 'partition', "
+                              "'runtime-unit', 'prune-import', 'merge-profiles', "
+                              "'profile-functions', or 'serve --socket <path>'");
 }
 
 int main(int Argc, char **Argv) {

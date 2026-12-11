@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/stream-hook-define-plain-data-flush/main.cjs"
+ ],
+ "diags": []
+}

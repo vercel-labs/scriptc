@@ -160,60 +160,33 @@ static ScrDcChannel *dc_of(double handle) {
 }
 
 /* Node's ERR_INVALID_ARG_TYPE: the argument's name, the expectation
- * phrase (`of type function`, `one of type string or symbol`, ...) and the
- * "Received ..." tail this unit can render (determineSpecificType lite;
- * scr_dyn_handle.c's full renderer is not linked here). */
+ * phrase (`of type function`, `one of type string or symbol`, ...) and
+ * errors.js's determineSpecificType tail, which the dyn core renders into
+ * a message it grows to fit: a bigint's decimal form and a quoted string
+ * can both outgrow any fixed buffer, and the string keeps the NUL bytes a
+ * %s copy would stop at. There the string is cut to 25 UTF-16 units plus
+ * "...", so a cut inside an astral character keeps the half it selected
+ * (canonical WTF-8), as JavaScript's slice does. */
 static void dc_throw_arg_type(const char *expected, const char *arg_name, const ScrDyn *cb) {
-  const char *received = "an instance of Object";
-  char detail[64];
-  if (cb == NULL) {
-    received = "undefined";
-    char buf[192];
-    int n = snprintf(buf, sizeof buf, "The \"%s\" %s must be %s. Received %s", arg_name,
-                     strchr(arg_name, '.') ? "property" : "argument", expected, received);
-    scr_throw_error_msg_code(SCR_ERR_TYPE, buf, (size_t)n, "ERR_INVALID_ARG_TYPE");
+  /* A plain object is named from its prototype chain alone: Node reads
+   * value.constructor.name and never Symbol.toStringTag, so the shared
+   * renderer's tag lookup (a program getter) must not run here. */
+  if (cb != NULL && cb->kind == SCR_DYN_OBJ && !cb->null_proto && scr_dyn_class_name(cb) == NULL) {
+    ScrJsonBuf b;
+    scr_jb_init(&b);
+    scr_jb_puts(&b, "The \"");
+    scr_jb_puts(&b, arg_name);
+    scr_jb_puts(&b, strchr(arg_name, '.') ? "\" property must be " : "\" argument must be ");
+    scr_jb_puts(&b, expected);
+    scr_jb_puts(&b, ". Received an instance of Object");
+    ScrStr *msg = scr_jb_finish(&b);
+    scr_throw_error_msg_code(SCR_ERR_TYPE, msg->data, msg->len, "ERR_INVALID_ARG_TYPE");
+    scr_str_release(msg);
     return;
   }
-  switch (cb->kind) {
-  case SCR_DYN_NULL: received = "null"; break;
-  case SCR_DYN_UNDEF: received = "undefined"; break;
-  case SCR_DYN_ARR: received = "an instance of Array"; break;
-  case SCR_DYN_BYTES:
-    snprintf(detail, sizeof detail, "an instance of %s", scr_bytes_elem_name(cb->v.bytes->elem));
-    received = detail;
-    break;
-  case SCR_DYN_BOOL:
-    snprintf(detail, sizeof detail, "type boolean (%s)", cb->v.b ? "true" : "false");
-    received = detail;
-    break;
-  case SCR_DYN_NUM: {
-    char num[32];
-    size_t n = scr_f64_to_str(cb->v.num, num);
-    snprintf(detail, sizeof detail, "type number (%.*s)", (int)n, num);
-    received = detail;
-    break;
-  }
-  case SCR_DYN_STR:
-    snprintf(detail, sizeof detail, "type string ('%.*s')",
-             (int)(cb->v.str->len < 28 ? cb->v.str->len : 28), cb->v.str->data);
-    received = detail;
-    break;
-  case SCR_DYN_SYMBOL: {
-    ScrStr *text = cb->v.symbol.render(cb->v.symbol.value); /* "Symbol(desc)" */
-    if (text != NULL) {
-      snprintf(detail, sizeof detail, "type symbol (%.*s)", (int)text->len, text->data);
-      scr_str_release(text);
-      received = detail;
-    }
-    break;
-  }
-
-  default: break;
-  }
-  char buf[192];
-  int n = snprintf(buf, sizeof buf, "The \"%s\" %s must be %s. Received %s", arg_name,
-                   strchr(arg_name, '.') ? "property" : "argument", expected, received);
-  scr_throw_error_msg_code(SCR_ERR_TYPE, buf, (size_t)n, "ERR_INVALID_ARG_TYPE");
+  /* A lookup that missed has no value to describe: Node's tail reads
+   * "Received undefined". */
+  scr_dyn_arg_type_fail(arg_name, expected, cb != NULL ? cb : scr_dyn_undefined());
 }
 
 static void dc_throw_bad_subscriber(const ScrDyn *cb) {
@@ -1003,10 +976,14 @@ ScrDyn *scr_dc_tc_trace_callback(double h, ScrDyn *fn, double position, ScrDyn *
   if (!scr_dc_tc_has_subscribers(h)) {
     return dc_tc_apply(fn, this_arg, items, argc, "traceCallback");
   }
-  /* args.at(position), JS-style negative indexing */
-  double pos = position < 0 ? (double)argc + position : position;
-  size_t idx = (size_t)pos;
-  ScrDyn *cb = (pos >= 0 && idx < argc) ? items[idx] : NULL;
+  /* args.at(position): ToIntegerOrInfinity (NaN -> 0, truncation toward
+   * zero, infinities kept), then a negative index counts from the end. The
+   * cast to size_t is only reached once the index is finite and in range. */
+  double rel = isnan(position) ? 0 : trunc(position);
+  double at = rel >= 0 ? rel : (double)argc + rel;
+  bool found = isfinite(at) && at >= 0 && at < (double)argc;
+  size_t idx = found ? (size_t)at : 0;
+  ScrDyn *cb = found ? items[idx] : NULL;
   if (cb == NULL || cb->kind != SCR_DYN_FUNC) {
     dc_throw_arg_type("of type function", "callback", cb);
     return NULL;

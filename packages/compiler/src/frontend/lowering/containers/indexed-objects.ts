@@ -925,7 +925,11 @@ export function recordOvfCapturePlan(
   // Recursive shapes re-enter their own pair through a field: assume the
   // pair is coercible while the outer plan checks its other fields (the
   // same rule recordWidthPlan applies).
-  if (lowerer.coercions.planning.has(planningKey))
+  if (lowerer.coercions.planning.has(planningKey)) {
+    // A result computed from this optimistic "assume the pair coerces"
+    // answer is only valid while that assumption holds; taint the memo so a
+    // failed trial's overflow plan is not reused across sibling union arms.
+    lowerer.coercions.planningHits++;
     return {
       inits: [],
       fieldLifts: new Map(),
@@ -933,6 +937,7 @@ export function recordOvfCapturePlan(
       consumed: new Set(),
       ovfLift: null,
     };
+  }
   lowerer.coercions.planning.add(planningKey);
   try {
     const fIv = from.indexValue ?? null;

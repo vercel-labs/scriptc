@@ -128,3 +128,42 @@ test("a call outside a loop, a third call site, an own call or a large body keep
   expect(findLoopCallees(lib).callees.size).toBe(0);
   expect(findLoopCallees(lib).bodyCalls.size).toBe(0);
 });
+
+/** `count` copies of a call of `callee`, one statement each. */
+const callStatements = (callee: string, count: number): IrStmt[] =>
+  Array.from({ length: count }, () => run(call(callee)));
+
+test("a chain whose copies stay within the budget inlines as one", () => {
+  const c1 = fn("c1", [ret(ref("x"))]);
+  const c2 = fn("c2", [...callStatements("c1", 2), ret(ref("x"))]);
+  const c3 = fn("c3", [...callStatements("c2", 2), ret(ref("x"))]);
+  const c4 = fn("c4", [...callStatements("c3", 2), ret(ref("x"))]);
+  const caller = fn("caller", [loop([run(call("c4"))]), ret(num(0))]);
+  expect(callees([c1, c2, c3, c4, caller])).toEqual(["c4"]);
+  expect(bodyCalls([c1, c2, c3, c4, caller])).toEqual([
+    ["c4", ["c3"]],
+    ["c3", ["c2"]],
+    ["c2", ["c1"]],
+  ]);
+});
+
+test("a chain whose copies multiply past the budget keeps the cost model", () => {
+  const c1 = fn("c1", [ret(ref("x"))]);
+  const c2 = fn("c2", [...callStatements("c1", 4), ret(ref("x"))]);
+  const c3 = fn("c3", [...callStatements("c2", 4), ret(ref("x"))]);
+  const c4 = fn("c4", [...callStatements("c3", 4), ret(ref("x"))]);
+  const caller = fn("caller", [loop([run(call("c4"))]), ret(num(0))]);
+  // Four calls at every layer expand the leaf to 64 copies, past
+  // MAX_EXPANDED_NODES: no call in the chain is marked.
+  expect(callees([c1, c2, c3, c4, caller])).toEqual([]);
+  expect(bodyCalls([c1, c2, c3, c4, caller])).toEqual([]);
+});
+
+test("a twenty-layer chain that calls its predecessor twice stays out of line", () => {
+  const chain = [fn("c1", [ret(ref("x"))])];
+  for (let layer = 2; layer <= 20; layer++)
+    chain.push(fn(`c${layer}`, [...callStatements(`c${layer - 1}`, 2), ret(ref("x"))]));
+  const caller = fn("caller", [loop([run(call("c20"))]), ret(num(0))]);
+  expect(callees([...chain, caller])).toEqual([]);
+  expect(bodyCalls([...chain, caller])).toEqual([]);
+});

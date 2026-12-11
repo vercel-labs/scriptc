@@ -717,6 +717,47 @@ export function lowerStaticHeadersInit(
   return { kind: "seqExpr", stmts, result: builderRef, type: DYN, loc };
 }
 
+/** Whether `lowerStaticHeadersInit` can carry this literal, decided WITHOUT
+ * lowering any name or value: the whole-literal check lets a failed fast
+ * path cost nothing (otherwise earlier fields were lowered before a later
+ * unsupported one made the RequestInit fall back, and the dynamic literal
+ * then lowered them again). Mirrors that helper's null conditions
+ * exactly. */
+function staticHeadersInitSupported(
+  lowerer: Lowerer,
+  literal: ts.ObjectLiteralExpression | ts.ArrayLiteralExpression,
+): boolean {
+  if (ts.isObjectLiteralExpression(literal)) {
+    const seen = new Set<string>();
+    for (const property of literal.properties.nodes) {
+      if (!ts.isPropertyAssignment(property) && !ts.isShorthandPropertyAssignment(property))
+        return false;
+      const key = requestInitLiteralKey(lowerer, property);
+      if (key === null || seen.has(key)) return false;
+      seen.add(key);
+      const valueNode = (
+        ts.isPropertyAssignment(property) ? property.initializer : property.name
+      ) as ts.Expression;
+      if (lowerer.irTypeOf(valueNode).kind !== "string") return false;
+    }
+    return true;
+  }
+  for (const element of literal.elements.nodes) {
+    if (!ts.isArrayLiteralExpression(element) || element.elements.nodes.length !== 2) return false;
+    const nameNode = element.elements.nodes[0];
+    const valueNode = element.elements.nodes[1];
+    if (nameNode === undefined || valueNode === undefined) return false;
+    if (ts.isOmittedExpression(nameNode) || ts.isOmittedExpression(valueNode)) return false;
+    if (
+      lowerer.irTypeOf(nameNode).kind !== "string" ||
+      lowerer.irTypeOf(valueNode).kind !== "string"
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /** A static RequestInit literal: the fields it names evaluate in source
  * order into hidden locals, then a typed native entry builds the same
  * dictionary the checked-dynamic literal would, so the fetch/Request call
@@ -737,27 +778,41 @@ export function lowerStaticRequestInit(
     if (key === null || !REQUEST_INIT_MEMBERS.has(key) || seen.has(key)) return null;
     seen.add(key);
   }
+  // Validate every field's lowering eligibility before lowering ANY value.
+  // A later unsupported field (`cache: undefined`, a non-string method, an
+  // uncarried headers literal) makes the caller lower this literal through
+  // the checked-dynamic path; lowering the earlier fields first only to
+  // discard them charged nested constructor expressions twice per level.
+  for (const property of literal.properties.nodes) {
+    const key = requestInitLiteralKey(lowerer, property)!;
+    const valueNode = (
+      ts.isPropertyAssignment(property) ? property.initializer : property.name
+    ) as ts.Expression;
+    if (REQUEST_INIT_STRING_FIELDS.has(key)) {
+      if (lowerer.irTypeOf(valueNode).kind !== "string") return null;
+    } else if (key === "headers") {
+      if (ts.isObjectLiteralExpression(valueNode) || ts.isArrayLiteralExpression(valueNode)) {
+        if (!staticHeadersInitSupported(lowerer, valueNode)) return null;
+      } else if (lowerer.irTypeOf(valueNode).kind !== "dyn") {
+        return null;
+      }
+    }
+  }
   const stmts: IrStmt[] = [];
   const values = new Map<string, IrExpr>();
   for (const property of literal.properties.nodes) {
-    if (!ts.isPropertyAssignment(property) && !ts.isShorthandPropertyAssignment(property)) {
-      return null;
-    }
     const key = requestInitLiteralKey(lowerer, property)!;
     const valueNode = (
       ts.isPropertyAssignment(property) ? property.initializer : property.name
     ) as ts.Expression;
     let value: IrExpr | null;
     if (REQUEST_INIT_STRING_FIELDS.has(key)) {
-      if (lowerer.irTypeOf(valueNode).kind !== "string") return null;
       value = lowerer.lowerExprExpecting(valueNode, STRING);
     } else if (key === "headers") {
       value =
         ts.isObjectLiteralExpression(valueNode) || ts.isArrayLiteralExpression(valueNode)
           ? lowerStaticHeadersInit(lowerer, valueNode)
-          : lowerer.irTypeOf(valueNode).kind === "dyn"
-            ? lowerer.lowerExprExpecting(valueNode, DYN)
-            : null;
+          : lowerer.lowerExprExpecting(valueNode, DYN);
       if (value === null) return null;
     } else {
       value = lowerer.lowerExprExpecting(valueNode, DYN);
@@ -1027,12 +1082,20 @@ export function lowerStaticResponseRead(
   };
 }
 
-/** A `Headers.get/has/forEach` call on a typed Headers: call the handle's
- * own implementation at a fixed method name through a typed native entry,
- * so the call stays in the static tier instead of lowering to dynInvoke.
+const HEADERS_STRING_MEMBERS = new Set(["get", "has", "set", "append", "delete"]);
+
+/** A `Headers` method call on a typed Headers: call the handle's own
+ * implementation at a fixed method name through a typed native entry, so
+ * the call stays in the static tier instead of lowering to dynInvoke.
  * `get` answers `string | null`; the checked-dynamic result converts to the
- * declared union at the boundary. A bracket call is lowered only for a
- * string-literal key. */
+ * declared union at the boundary.
+ *
+ * The entries that take a name (and, for a mutation, a value) are used only
+ * when every argument is already statically a string: then lowering adds no
+ * conversion, and Node's argument-evaluation order is unchanged. Any other
+ * argument type keeps the checked-dynamic call, whose WebIDL conversion and
+ * error messages are the existing path. A bracket call is lowered only for
+ * a string-literal key. */
 export function lowerStaticHeadersCall(lowerer: Lowerer, call: ts.CallExpression): IrExpr | null {
   if (
     call.questionDotToken ||
@@ -1046,12 +1109,26 @@ export function lowerStaticHeadersCall(lowerer: Lowerer, call: ts.CallExpression
   if (ts.isElementAccessExpression(access) && !ts.isStringLiteralLike(access.argumentExpression))
     return null;
   const member = staticResponseMemberName(lowerer, access);
-  if (member !== "get" && member !== "has" && member !== "forEach") return null;
+  if (
+    member !== "get" &&
+    member !== "has" &&
+    member !== "set" &&
+    member !== "append" &&
+    member !== "delete" &&
+    member !== "forEach"
+  )
+    return null;
   const args = call.arguments.nodes;
   if (args.some(ts.isSpreadElement)) return null;
-  if ((member === "get" || member === "has") && args.length !== 1) return null;
+  if (HEADERS_STRING_MEMBERS.has(member) && !headersStringArgs(lowerer, member, args)) return null;
+  if ((member === "get" || member === "has" || member === "delete") && args.length !== 1)
+    return null;
+  if ((member === "set" || member === "append") && args.length !== 2) return null;
   if (member === "forEach" && (args.length < 1 || args.length > 2)) return null;
-  if (fetchMemberMayBeOwn(lowerer, member)) return null;
+  /* An own property or an overridden method is answered at the call by the
+   * native entry itself (sf_headers_member_overridden), which falls back to
+   * the checked-dynamic dispatch; the program-wide "may be own" census is
+   * too broad here because unrelated record writes name these members too. */
   const recvType = lowerer.checker.getBaseTypeOfLiteralType(lowerer.typeOf(access.expression));
   const sym = recvType.getAliasSymbol() ?? recvType.getSymbol();
   if (!sym || ts.symbolName(sym) !== "Headers" || !lowerer.isStdlibSymbol(sym)) return null;
@@ -1061,8 +1138,8 @@ export function lowerStaticHeadersCall(lowerer: Lowerer, call: ts.CallExpression
   if (member === "get") {
     const raw: IrExpr = {
       kind: "libCall",
-      fn: "fetch.headersGet",
-      args: [recv, lowerer.lowerExprExpecting(args[0]!, DYN)],
+      fn: "fetch.headersGetStr",
+      args: [recv, lowerer.lowerExprExpecting(args[0]!, STRING)],
       type: DYN,
       loc,
     };
@@ -1071,9 +1148,31 @@ export function lowerStaticHeadersCall(lowerer: Lowerer, call: ts.CallExpression
   if (member === "has") {
     return {
       kind: "libCall",
-      fn: "fetch.headersHas",
-      args: [recv, lowerer.lowerExprExpecting(args[0]!, DYN)],
+      fn: "fetch.headersHasStr",
+      args: [recv, lowerer.lowerExprExpecting(args[0]!, STRING)],
       type: BOOL,
+      loc,
+    };
+  }
+  if (member === "delete") {
+    return {
+      kind: "libCall",
+      fn: "fetch.headersDeleteStr",
+      args: [recv, lowerer.lowerExprExpecting(args[0]!, STRING)],
+      type: VOID,
+      loc,
+    };
+  }
+  if (member === "set" || member === "append") {
+    return {
+      kind: "libCall",
+      fn: member === "set" ? "fetch.headersSetStr" : "fetch.headersAppendStr",
+      args: [
+        recv,
+        lowerer.lowerExprExpecting(args[0]!, STRING),
+        lowerer.lowerExprExpecting(args[1]!, STRING),
+      ],
+      type: VOID,
       loc,
     };
   }
@@ -1082,11 +1181,23 @@ export function lowerStaticHeadersCall(lowerer: Lowerer, call: ts.CallExpression
     args[1] === undefined ? dynUndefinedExpr(loc) : lowerer.lowerExprExpecting(args[1], DYN);
   return {
     kind: "libCall",
-    fn: "fetch.headersForEach",
+    fn: "fetch.headersForEachTyped",
     args: [recv, callback, thisArg],
     type: VOID,
     loc,
   };
+}
+
+/** Whether every name/value argument of a typed Headers call is already a
+ * string, so the typed entry performs Node's conversion itself and the
+ * lowering inserts none. */
+function headersStringArgs(
+  lowerer: Lowerer,
+  member: string,
+  args: readonly ts.Expression[],
+): boolean {
+  const values = member === "set" || member === "append" ? args.slice(0, 2) : args.slice(0, 1);
+  return values.every((argument) => lowerer.irTypeOf(argument).kind === "string");
 }
 
 function staticResponseMemberName(lowerer: Lowerer, access: StaticResponseAccess): string | null {
@@ -1137,49 +1248,76 @@ function lowerStaticFixedFetchMethodCall(
     loc,
   }));
   const answer = invoke(receiverRef, argumentRefs);
-  const result: IrExpr = {
-    kind: "ternary",
-    cond: {
-      kind: "strEq",
-      negated: false,
-      left: keyRef,
-      right: { kind: "strLit", value: member, type: STRING, loc },
-      type: BOOL,
-      loc,
-    },
-    then: answer,
-    else_: nodeThrowExpr(1, "", `${ts.getTextOfNode(access)} is not a function`, answer.type, loc),
-    type: answer.type,
+  const throwMismatch = nodeThrowExpr(
+    1,
+    "",
+    `${ts.getTextOfNode(access)} is not a function`,
+    answer.type,
     loc,
-  };
-  return {
-    kind: "seqExpr",
-    stmts: [
-      { kind: "varDecl", localId: receiverLocal.id, init: receiver, loc },
-      { kind: "varDecl", localId: keyLocal.id, init: key, loc },
-      // A computed call resolves the property before evaluating arguments.
-      // Native Web handles dispatch methods by name rather than storing
-      // callable properties, so perform the keyed read for its ordering and
-      // nullish-receiver check, then use the fixed native invocation below.
-      {
-        kind: "exprStmt",
-        expr: {
-          kind: "dynKeyGet",
-          value: receiverRef,
-          key: keyRef,
-          type: DYN,
-          loc,
-        },
+  );
+  const stmts: IrStmt[] = [
+    { kind: "varDecl", localId: receiverLocal.id, init: receiver, loc },
+    { kind: "varDecl", localId: keyLocal.id, init: key, loc },
+    // A computed call resolves the property before evaluating arguments.
+    // Native Web handles dispatch methods by name rather than storing
+    // callable properties, so perform the keyed read for its ordering and
+    // nullish-receiver check, then use the fixed native invocation below.
+    {
+      kind: "exprStmt",
+      expr: {
+        kind: "dynKeyGet",
+        value: receiverRef,
+        key: keyRef,
+        type: DYN,
         loc,
       },
-      ...argumentValues.map((argument, index): IrStmt => ({
-        kind: "varDecl",
-        localId: argumentLocals[index]!.id,
-        init: argument,
-        loc: argument.loc,
-      })),
-    ],
-    result,
+      loc,
+    },
+    ...argumentValues.map((argument, index): IrStmt => ({
+      kind: "varDecl",
+      localId: argumentLocals[index]!.id,
+      init: argument,
+      loc: argument.loc,
+    })),
+  ];
+  // A void call (`controller["abort"]()`) cannot be a ternary arm. Its
+  // result is discarded, so the key check throws before the call as a
+  // statement instead.
+  if (answer.type.kind === "void") {
+    stmts.push({
+      kind: "if",
+      cond: {
+        kind: "strEq",
+        negated: true,
+        left: keyRef,
+        right: { kind: "strLit", value: member, type: STRING, loc },
+        type: BOOL,
+        loc,
+      },
+      then: [{ kind: "exprStmt", expr: throwMismatch, loc }],
+      else_: null,
+      loc,
+    });
+    return { kind: "seqExpr", stmts, result: answer, type: answer.type, loc };
+  }
+  return {
+    kind: "seqExpr",
+    stmts,
+    result: {
+      kind: "ternary",
+      cond: {
+        kind: "strEq",
+        negated: false,
+        left: keyRef,
+        right: { kind: "strLit", value: member, type: STRING, loc },
+        type: BOOL,
+        loc,
+      },
+      then: answer,
+      else_: throwMismatch,
+      type: answer.type,
+      loc,
+    },
     type: answer.type,
     loc,
   };

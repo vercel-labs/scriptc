@@ -38,6 +38,7 @@
  * faults. SCRIPTC_REGION_STATS=1 reports every release attempt on stderr. */
 
 #include "scr_runtime.h"
+#include "scr_dyn_ops.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -772,7 +773,8 @@ static ScrRgnSlotKind scr_rgn_slot_kind(void (*release)(void *)) {
   if (release == scr_map_release_v) return (ScrRgnSlotKind){SCR_RGN_W_MAP, NULL};
   if (release == scr_union_release_v) return (ScrRgnSlotKind){SCR_RGN_W_UNION, NULL};
   if (release == scr_closure_release_v) return (ScrRgnSlotKind){SCR_RGN_W_CLOSURE, NULL};
-  if (release == scr_dyn_release_v) return (ScrRgnSlotKind){SCR_RGN_W_DYN, NULL};
+  if (scr_dyn_consumer_ops_acquire() != NULL && release == scr_dyn_consumer_ops_acquire()->release_v)
+    return (ScrRgnSlotKind){SCR_RGN_W_DYN, NULL};
   const ScrRgnType *ty = scr_rgn_type_of(release);
   if (!ty) return (ScrRgnSlotKind){SCR_RGN_S_NONE, NULL};
   if (!ty->walk) return (ScrRgnSlotKind){SCR_RGN_S_REF, NULL};

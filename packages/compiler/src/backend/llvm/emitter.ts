@@ -524,6 +524,7 @@ import {
   workerMinFunctions,
 } from "./emit-module.js";
 import { forkedAnalysis } from "./forked-analysis.js";
+import { foldSymbolIdenticalBodyParts } from "./symbol-fold.js";
 import {
   emitLoopCopies,
   emitSpeculativeWrite,
@@ -1244,6 +1245,7 @@ const POLL_EVERY_ITERATION = "%worker.poll.every";
 const LIB_CALL_KINDS: readonly IrNodeKind[] = ["libCall"];
 const DYN_CHECK_KINDS: readonly IrNodeKind[] = ["dynCheck"];
 const CLOSURE_KINDS: readonly IrNodeKind[] = ["closure"];
+const VIEW_OF_KINDS: readonly IrNodeKind[] = ["viewOf"];
 
 /** [A-Za-z0-9_] */
 function isIdentifierByte(code: number): boolean {
@@ -3708,7 +3710,53 @@ export class LlEmitter {
           );
     const all: TextPart[] =
       this.heapCensus === null ? out : [...out, this.heapCensus.definitions().join("\n")];
-    return alignFunctionEntries(all);
+    // Symbol-only fold: generic instances (and their lifted closures) whose
+    // bodies are instruction-identical apart from the symbols they name become
+    // one body. A closure's JavaScript name and toString text are looked up by
+    // its entry address, so entries with different identities must not share
+    // one. Debug builds keep every body: their per-function metadata is not
+    // part of the proof.
+    const closureIdentity = new Map<string, { names: string[]; texts: string[] }>();
+    const identityOf = (entry: string): { names: string[]; texts: string[] } => {
+      const key = `@${entry}`;
+      let found = closureIdentity.get(key);
+      if (found === undefined) {
+        found = { names: [], texts: [] };
+        closureIdentity.set(key, found);
+      }
+      return found;
+    };
+    for (const { entry, name } of this.closureNames()) identityOf(entry).names.push(name);
+    for (const { entry, text } of this.closureSources()) identityOf(entry).texts.push(text);
+    const serializedIdentity = new Map<string, string>();
+    for (const [key, value] of closureIdentity)
+      serializedIdentity.set(key, JSON.stringify([value.names.sort(), value.texts.sort()]));
+    // Symbols whose entry address the program compares are never folded:
+    // the function-view widening adapters (`viewOf` compares a closure's
+    // code against the adapter's body), and the box builders' jsval-entry
+    // and boxed-view tests.
+    const addressObserved = new Set<string>();
+    const viewScan = this.nodeIndex.scan(VIEW_OF_KINDS);
+    for (const fn of this.mod.functions)
+      eachNodeOfKinds(fn, viewScan, (node) => {
+        if (node.kind === "viewOf" && node.adapter !== null)
+          addressObserved.add(`@${this.callTarget(node.adapter)}`);
+        return true;
+      });
+    for (const entry of this.jsEntryClosures()) addressObserved.add(`@${entry.closure}`);
+    for (const view of this.boxedViews()) addressObserved.add(`@${view.closure}`);
+    // Weak-only descriptors name no trace; the weak analysis reads the real
+    // one from scr_weak_traces, so the proof compares it by descriptor.
+    const descriptorTraces = new Map<string, string>();
+    for (const trace of this.weakTraces) descriptorTraces.set(trace.type, trace.trace);
+    const folded = foldSymbolIdenticalBodyParts(
+      all,
+      this.debug !== null,
+      serializedIdentity,
+      addressObserved,
+      descriptorTraces,
+    );
+    return alignFunctionEntries(folded);
   }
 
   /** The entry point and JavaScript name of each named function the

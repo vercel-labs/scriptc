@@ -1,0 +1,116 @@
+---
+title: "Host-Driven Libraries"
+---
+
+A host-driven library lets your application own the thread while scriptc code uses ordinary promises, `await`, timers, and `fs/promises`. Library mode normally requires an async-free graph because the archive has no event loop. A profile with `"profile_format": 3` and a `"host_loop"` section opts into a non-blocking pump: the archive links the runtime scheduler and exposes functions that run one loop turn at a time. Your application calls them from its own frame loop, message pump, or game loop.
+
+Default libraries, executables, and the runtime packs they use are unchanged. Only a library built with a host-loop profile links the pump.
+
+## Profile
+
+```json
+{
+  "profile_format": 3,
+  "name": "game-ui",
+  "entry": "src/lib.ts",
+  "emission": "llvm",
+  "abi": {
+    "prefix": "game_",
+    "init_symbol": "game_init",
+    "sink_register_symbol": "game_set_panic_sink",
+    "callback_register_symbol": "game_set_callback"
+  },
+  "host_loop": {
+    "init_symbol": "game_loop_init",
+    "step_symbol": "game_loop_step",
+    "next_deadline_symbol": "game_loop_next_deadline",
+    "poll_fds_symbol": "game_loop_poll_fds",
+    "wait_handles_symbol": "game_loop_wait_handles",
+    "shutdown_symbol": "game_loop_shutdown"
+  },
+  "exports": [
+    { "export": "update", "symbol": "game_update", "params": ["f64"], "returns": "void" }
+  ]
+}
+```
+
+`init_symbol`, `step_symbol`, `next_deadline_symbol`, `poll_fds_symbol`, and `shutdown_symbol` are required. `wait_handles_symbol` is optional and used on Windows. Every symbol must start with `abi.prefix`.
+
+An exported `async function` that returns `Promise<void>` may be mapped to a `void` export. The wrapper starts the function, runs its synchronous prefix, and drains the microtask checkpoint before returning. A top-level `await` is refused: `init` returns only after the module body has finished.
+
+## Pump contract
+
+```c
+if (game_loop_init() < 0) return fail();
+for (;;) {
+  int32_t status = game_loop_step(2.0); /* run turns for at most ~2 ms */
+  if (status < 0) break;
+
+  double deadline_ms = -1.0;
+  if (game_loop_next_deadline(&deadline_ms) < 0) break;
+
+  int32_t fds[16];
+  size_t nfds = 0;
+  if (game_loop_poll_fds(fds, 16, &nfds) < 0) break;
+
+  /* Poll your own fds plus the runtime's, with this timeout.
+     deadline_ms == -1 means "wait until an fd or host event arrives". */
+}
+game_loop_shutdown();
+```
+
+- `loop_init` initializes the instance, evaluates the module, and runs the first checkpoint. It returns `SCRIPTC_LOOP_WORK` if work is already runnable, otherwise `SCRIPTC_LOOP_IDLE`.
+- `loop_step(budget_ms)` never sleeps and never polls. `0` runs at most one complete turn; a positive value runs turns until the budget is spent; a negative value runs until nothing can run without waiting. It returns `WORK` or `IDLE`.
+- `loop_next_deadline` writes `0` when work is runnable now, a non-negative millisecond delay for the earliest timer, or `-1` when there is no timer deadline.
+- `loop_poll_fds` (POSIX) and `loop_wait_handles` (Windows) return the runtime's wake descriptors while off-thread work (worker jobs or host operations) is in flight. The descriptors are borrowed; do not close or read them. `loop_step` drains their wakeups.
+- `loop_shutdown` unwinds suspended fibers without running JavaScript `catch` or `finally`, joins workers, and releases the instance. It is idempotent, and `loop_init` may be called again on the same thread.
+
+Every other entry returns a negative `SCRIPTC_LOOP_E_*` code for host misuse: `NOT_INITIALIZED`, `SHUTDOWN`, `WRONG_THREAD`, `REENTRANT`, `POISONED`, `INVALID`, `NOT_FOUND`, or `NO_MEM`. A script fault (an uncaught throw in a timer, microtask, or asynchronous callback, an unhandled rejection, or a runtime trap) goes to the registered panic sink and poisons the instance; recovery is discarding the instance.
+
+On Windows the exported `wait_handles_symbol` returns auto-reset event handles and the worker wake handle for `WaitForMultipleObjects` or `MsgWaitForMultipleObjectsEx`.
+
+## Allowed surface
+
+Host-loop libraries link promises, `await`, async functions and generators, `timers` (including `timers/promises`), `process.nextTick`, `queueMicrotask`, and checked-dynamic promise operations. `fs/promises` supports `readFile`, `writeFile`/`appendFile`, `stat`/`lstat`, `readdir`, `mkdir`, `unlink`/`rmdir`/`rm`, `rename`, `copyFile`, `access`, and `realpath`; the operations run on the worker pool and settle on the host thread's turns.
+
+Stateful or ambient surfaces remain refused with `SC4005`: `FileHandle`, `opendir`, `cp`, `glob`, `watch`, rare metadata and link operations, async `fs`/`crypto` callbacks, `net`/`http`/`dgram`/`tls`/streams, child processes, worker threads, `AsyncLocalStorage`, and `@scriptc/node` islands. Use an executable when the program needs one of these.
+
+## Host operations
+
+A profile may declare operations that the embedder performs:
+
+```json
+{
+  "host_operations": [{ "name": "clipboard.read" }, { "name": "http.request" }],
+  "host_loop": {
+    "...": "...",
+    "op_resolve_symbol": "game_loop_op_resolve",
+    "op_reject_symbol": "game_loop_op_reject",
+    "op_cancel_symbol": "game_loop_op_cancel"
+  }
+}
+```
+
+```ts
+import { hostOperation } from "@scriptc/experimental";
+
+export async function refresh(): Promise<void> {
+  const body = await hostOperation("clipboard.read");
+  render(body);
+}
+```
+
+The operation name must be a string literal declared in `host_operations`. The generated callback registration symbol receives a name and a dispatch function:
+
+```c
+void on_host_op(void *ctx, uint64_t handle, const uint8_t *payload, size_t len);
+game_set_callback("clipboard.read", (void (*)(void))on_host_op, ctx);
+```
+
+Call `game_loop_op_resolve(handle, data, len)` to fulfill the promise with a `Uint8Array`, `game_loop_op_reject(handle, message, len)` to reject it with an `Error`, or `game_loop_op_cancel(handle)` to reject it with an `AbortError`. Settling is thread-safe, works from another thread, and may happen synchronously inside the dispatch callback; the owner thread applies it at its next step or checkpoint. A handle is valid once.
+
+Under Node.js, `@scriptc/experimental` implements `hostOperation` through `setHostOperationHandler(name, handler)`. `setHostOperationHandler` is a test-harness hook and is refused in compiled code with `SC4027`.
+
+## WebAssembly
+
+A WASI reactor built from a host-loop profile exports the same pump and settlement symbols. Each declared host operation becomes an import named `scriptc.<operation>(handle: i64, payload_ptr: i32, payload_len: i32)`. The host calls back through the exported `op_resolve`/`op_reject`/`op_cancel` with memory allocated by `scriptc_alloc`. A browser host drives the pump with `step` and schedules the next call with `setTimeout` or `requestAnimationFrame` using `next_deadline`; WASI has no worker threads, so `poll_fds` and `wait_handles` report no descriptors.

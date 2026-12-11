@@ -2,5 +2,6 @@ Wasm reactors require a host-provided WASI Preview 1 adapter.
 A reactor can run supported three.js CPU operations and send animated geometry, material state, and resource lifecycle notifications to an external web application through declared imports.
 The application supplies DOM, graphics, media, audio, and decoder bindings, including the renderer.
 
-Library mode excludes promises, async functions, timers.
+Library mode excludes promises, async functions, and timers by default.
+A profile with `"profile_format": 3` and a `host_loop` section opts into a host-driven pump with promises, timers, and off-thread `fs/promises`; see [Host-Driven Libraries](/docs/host-loop).
 See [WebAssembly Modules](/docs/wasm) for the embedding contract.

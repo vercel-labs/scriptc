@@ -23,6 +23,15 @@ export async function run(): Promise<void> {
   }
 }
 
+export function startOrder(): void {
+  void hostOperation("clipboard.read").then((value) => {
+    log.push(`a:${value[0]}`);
+  });
+  void hostOperation("http.request").then((value) => {
+    log.push(`b:${value[0]}`);
+  });
+}
+
 export function startOne(): void {
   void hostOperation("clipboard.read");
 }

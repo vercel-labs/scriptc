@@ -2545,6 +2545,12 @@
  },
  {
   "file": "scr_shared.c",
+  "function": "scr_wait_async_wake",
+  "message": "Atomics.waitAsync with a pending wait is not supported by this library target",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_shared.c",
   "function": "scr_bytes_require_unshared",
   "message": "Shared byte storage cannot expose an unmanaged native pointer",
   "code": "SC2020"

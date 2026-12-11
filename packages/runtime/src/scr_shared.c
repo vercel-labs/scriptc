@@ -311,6 +311,7 @@ typedef struct ScrWaitBucket {
 } ScrWaitBucket;
 
 static ScrWaitBucket scr_wait_buckets[SCR_WAIT_BUCKETS];
+#if !defined(SCR_LIB)
 /* Async waiters the current thread's event loop has left to settle. The
  * bucket list is shared (worker threads notify through the same buckets),
  * so each entry names its owner thread and only that thread's loop settles
@@ -324,6 +325,7 @@ static SCR_TL size_t scr_wait_async_owned;
 static uint64_t scr_wait_async_owner(void) {
   return (uint64_t)(uintptr_t)&scr_wait_async_owned;
 }
+#endif
 #if defined(SCR_WAIT_THREADS) && !defined(_WIN32)
 static pthread_once_t scr_wait_once = PTHREAD_ONCE_INIT;
 static void scr_wait_init(void) {
@@ -477,6 +479,7 @@ double scr_atomics_notify(ScrBytes *bytes, double index, double count) {
 #define SCR_WAIT_ASYNC_TIMED_OUT 1
 #define SCR_WAIT_ASYNC_NOT_EQUAL 0
 
+#if !defined(SCR_LIB)
 static SCR_TL ScrPromise *scr_wait_async_promise_slot;
 
 /* Each thread with async waiters owns one wake pipe; a notify writes to the
@@ -556,13 +559,24 @@ double scr_atomics_waitasync_deadline(void) {
   return earliest;
 }
 
+#else
+/* A library target links no promise unit and no event loop, so no
+ * asynchronous waiter can exist here. */
+void scr_wait_async_wake(int wake_fd) { (void)wake_fd; }
+int scr_atomics_waitasync_pollfd(void) { return -1; }
+bool scr_atomics_waitasync_pending(void) { return false; }
+double scr_atomics_waitasync_deadline(void) { return INFINITY; }
+#endif
+
 double scr_atomics_wait_async(ScrBytes *bytes, double index, double expected, double timeout) {
+#if !defined(SCR_LIB)
   /* A handoff the lowering never took (a build without the second call)
    * would otherwise keep its reference for the life of the program. */
   if (scr_wait_async_promise_slot) {
     scr_promise_release(scr_wait_async_promise_slot);
     scr_wait_async_promise_slot = NULL;
   }
+#endif
   /* Node's order: the typed array kind, then shared storage, then the
    * index (V8 checks the receiver and its buffer before the index). */
   if (bytes->is_data_view || bytes->elem != SCR_BYTES_I32) {
@@ -587,12 +601,20 @@ double scr_atomics_wait_async(ScrBytes *bytes, double index, double expected, do
   int32_t compare;
   memcpy(&compare, &bits, sizeof compare);
   double duration = isnan(timeout) ? INFINITY : fmax(timeout, 0);
-  size_t offset = (size_t)(bytes->data - bytes->shared->data) + i * 4;
   int32_t *cell = (int32_t *)(bytes->data + i * 4);
   if (__atomic_load_n(cell, __ATOMIC_SEQ_CST) != compare) return SCR_WAIT_ASYNC_NOT_EQUAL;
   /* Node answers a zero timeout without a promise. Node's ToNumber on an
    * omitted timeout is undefined, which is NaN: an unbounded wait. */
   if (!(duration > 0)) return SCR_WAIT_ASYNC_TIMED_OUT;
+#if defined(SCR_LIB)
+  /* The pending arm needs the promise unit and the event loop the settle
+   * hook runs from; a library target links neither. */
+  static const char message[] =
+    "Atomics.waitAsync with a pending wait is not supported by this library target";
+  scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
+  return -1;
+#else
+  size_t offset = (size_t)(bytes->data - bytes->shared->data) + i * 4;
   /* Node creates the result promise before it registers the waiter, and
    * creation runs the async_hooks PROMISE init callbacks, which are program
    * code. Two consequences this ordering preserves: no lock is held while a
@@ -643,8 +665,10 @@ double scr_atomics_wait_async(ScrBytes *bytes, double index, double expected, do
    * pending. */
   scr_wait_async_promise_slot = scr_promise_retain(promise);
   return SCR_WAIT_ASYNC_PENDING;
+#endif
 }
 
+#if !defined(SCR_LIB)
 /* The promise the pending scr_atomics_wait_async registered (+1 moved into
  * the caller's record). */
 ScrPromise *scr_atomics_wait_async_promise(void) {
@@ -752,6 +776,11 @@ void scr_atomics_waitasync_teardown(void) {
   }
   scr_wait_async_wake_close();
 }
+#else
+ScrPromise *scr_atomics_wait_async_promise(void) { return NULL; }
+void scr_atomics_waitasync_settle(void) {}
+void scr_atomics_waitasync_teardown(void) {}
+#endif
 
 /* V8's text for a value in the TypeErrors below: a typed array as
  * [object Int8Array] and so on, an array as [object Array], an ArrayBuffer

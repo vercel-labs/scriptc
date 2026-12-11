@@ -19,6 +19,7 @@ import { type LibArchiveOptions } from "./contracts.js";
 import { clearCcCaches, ensureRuntimeObjects, stageRuntimeObjects } from "./runtime-objects.js";
 import { runtimeSrcDir, LIB_RUNTIME_SOURCES, runtimeFingerprint } from "./runtime-inputs.js";
 import { SANITIZER_FLAG } from "../sanitizer-checks.js";
+import { clangOptimizationFlag } from "../optimization.js";
 import {
   resolveCc,
   targetPlatform,
@@ -100,7 +101,14 @@ export async function compileLibArchive(opts: LibArchiveOptions): Promise<void> 
     ...(opts.hostLoop === true ? ["scr_async.c", "scr_host_loop.c"] : []),
     // Checked-dynamic promise work (promise reactions over dynamic values,
     // dynamic combinators): the unit the executable lane links too.
-    ...(opts.dynAsync === true && opts.hostLoop === true ? ["scr_async_dyn.c"] : []),
+    // scr_dyn_invoke.c's host-loop promise arm calls scr_dyn_promise_then
+    // even when the program never touches a dynamic promise, so selecting
+    // the invoke unit (Object.defineProperty, Object.create, prototype
+    // reads, ...) pulls this one too. Programs that select neither unit
+    // keep the same archive.
+    ...(opts.hostLoop === true && (opts.dynAsync === true || opts.dynInvoke === true)
+      ? ["scr_async_dyn.c"]
+      : []),
     // Off-thread fs/promises: the raw-syscall job layer (P2).
     ...(opts.hostLoop === true && opts.fspAsync === true ? ["scr_fsp_async.c"] : []),
     // win32 targets compile the libc-shim TU into the archive (stpcpy,
@@ -151,7 +159,7 @@ export async function compileLibArchive(opts: LibArchiveOptions): Promise<void> 
     ...driver.targetArgs,
     ...(sanitize
       ? ["-O1", SANITIZER_FLAG, "-DSCR_RC_AUDIT"]
-      : [optimization === "dev" ? "-O0" : "-O2"]),
+      : [clangOptimizationFlag(optimization)]),
     ...executableSectionEliminationFlags(targetPlatform(driver)).compile,
     "-fno-math-errno",
     "-fno-strict-aliasing", // the emitted object model type-puns — see compileC's buildArgs

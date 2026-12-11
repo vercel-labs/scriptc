@@ -332,9 +332,12 @@ export function moduleLibAsyncSurface(
     [features.fetch, "fetch"],
     [features.eventTarget, "the EventTarget surface"],
     [features.nodeTest, "the node:test surface"],
-    // The host-loop pump carries the checked-dynamic promise machinery: the
-    // gate admits it there (the runtime's promise unit is linked).
-    [!hostLoop && features.dynAsync, "the checked-dynamic async surface"],
+    // Checked-dynamic promise reactions build native reaction contexts that
+    // the cycle collector does not trace. A pending promise whose handler
+    // captures that promise therefore survives every application reference
+    // drop, shutdown and re-init. Keep the surface refused until reaction
+    // contexts take part in collection (follow-up: reaction-context tracing).
+    [features.dynAsync, "the checked-dynamic async surface"],
     [features.dc, "the diagnostics_channel surface"],
     [features.perfLoop, "the perf_hooks event-loop metrics"],
     [features.nodeIsland, "calls into Node.js (@scriptc/node)"],

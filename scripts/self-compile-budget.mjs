@@ -665,6 +665,23 @@ Exit status: 0 within the budget, 1 over it, the build's own status when it fail
     console.error(`self-compile budget: the build failed (${result.status ?? result.signal})`);
     process.exit(result.status ?? 1);
   }
+  if (!values.check) {
+    // A native build must also compile and run a program: the compiler's own
+    // lowered code is what executes there, and a miscompile in it shows up
+    // only when it compiles something (native-selfhost-probe.mjs).
+    const outDir =
+      typeof positionals[0] === "string" ? positionals[0] : join(root, ".scriptc/native-cli");
+    const probe = await run(
+      process.execPath,
+      [join(root, "scripts/native-selfhost-probe.mjs"), join(outDir, "bin", "scriptc")],
+      { cwd: root, env },
+    );
+    if (probe.status !== 0) {
+      console.error("self-compile budget: the native compiler failed its self-host probe");
+      console.error(probe.stderr ?? probe.stdout ?? "");
+      process.exit(probe.status ?? 1);
+    }
+  }
   const trace = selfCompileTrace(result.stderr);
   const dynamicClasses = dynamicClassReport(result.stderr);
   const verdict = budgetVerdict({

@@ -37,6 +37,7 @@ typedef struct ScrZlibStream {
   uint32_t chunk_size;
   int default_flush, finish_flush, full_flush, flush_max;
   double level, strategy; /* Node's _level/_strategy (params() compares them) */
+  double max_output;
   bool reject_garbage;
   double bytes_written;
   /* _outBuffer/_outOffset: steps write at out_offset, pushes copy slices */
@@ -458,18 +459,12 @@ static const ScrStreamNativeOps scr_zs_native_ops = {
 };
 
 ScrStream *scr_zlib_stream_new(double mode_d, ScrDyn *opts) {
-  /* A typed options object is read through its materialized view. */
-  if (opts != NULL && opts->kind == SCR_DYN_TYPED_REF) {
-    ScrDyn *view = scr_dyn_typed_ref_materialize(opts);
-    ScrStream *stream = scr_exc_pending() ? NULL : scr_zlib_stream_new(mode_d, view);
-    scr_dyn_release(view);
-    return stream;
-  }
   int mode = (int)mode_d;
-  const ScrDyn *o = opts != NULL && scr_dyn_truthy(opts) ? opts : NULL;
   ScrZlibOptions zo;
   if (!scr_zlib_options_parse(mode, opts, &zo)) return NULL;
-  /* Transform(): the high-water marks, then the unlowered options. */
+  /* Transform(): the high-water marks and unlowered options come from the
+   * `{ autoDestroy: true, ...opts }` snapshot produced by ZlibBase(). */
+  const ScrDyn *o = zo.transform_opts;
   double rhwm = -1, whwm = -1;
   bool hwm_ok = scr_zs_hwm(o, "readableHighWaterMark", "options.readableHighWaterMark", &rhwm);
   if (hwm_ok && rhwm == 0) {
@@ -492,7 +487,6 @@ ScrStream *scr_zlib_stream_new(double mode_d, ScrDyn *opts) {
   zs->als = scr_als_capture();
   zs->mode = mode;
   zs->eng = scr_zlib_engine_from_options(mode, &zo);
-  scr_zlib_options_drop(&zo);
   /* Node's binding takes the out length as a uint32, so a larger chunkSize
    * truncates here exactly as it does there (2^32 asks for a 0-byte step and
    * stalls, as it does in Node); keep the allocation non-empty regardless. */
@@ -501,6 +495,7 @@ ScrStream *scr_zlib_stream_new(double mode_d, ScrDyn *opts) {
   if (!zs->out_buf) scr_zlib_stream_oom();
   zs->default_flush = (int)zo.flush;
   zs->finish_flush = (int)zo.finish_flush;
+  zs->max_output = zo.max_output;
   /* ZlibBase's flush bound and full flush per codec: zlib takes 0..5 with
    * Z_FULL_FLUSH, Brotli 0..3 with BROTLI_OPERATION_FLUSH, zstd 0..2 with
    * ZSTD_e_flush (each codec's own defaults). */
@@ -522,6 +517,7 @@ ScrStream *scr_zlib_stream_new(double mode_d, ScrDyn *opts) {
   bool allow_half_open = !scr_zs_false(scr_zs_opt(o, "allowHalfOpen"));
   bool readable_side = !scr_zs_false(scr_zs_opt(o, "readable"));
   bool writable_side = !scr_zs_false(scr_zs_opt(o, "writable"));
+  scr_zlib_options_drop(&zo);
   ScrStream *s = scr_stream_new_transform(rhwm, whwm, auto_destroy, emit_close, allow_half_open,
       readable_side, writable_side,
       scr_zs_hook(zs, (void *)&scr_zs_transform_inv), &scr_zs_transform_inv,
@@ -588,17 +584,29 @@ static ScrDyn *scr_zs_info_build(void *engine, double bytes_written, ScrBytes *b
   return scr_zs_info_result(buffer, scr_zlib_info_engine((ScrStream *)engine, bytes_written, true));
 }
 
+/* Moves the native engine handle and parsed one-shot options out of a freshly
+ * built stream so the `info: true` paths share the single parse. */
+static ScrZlibEngine *scr_zs_take_info_run(ScrStream *s, ScrZlibOptions *o) {
+  ScrZlibStream *zs = scr_stream_native(s, &scr_zs_release_v);
+  ScrZlibEngine *eng = zs->eng;
+  zs->eng = NULL;
+  zs->closed = true;
+  memset(o, 0, sizeof *o);
+  o->chunk_size = (double)zs->chunk_size;
+  o->flush = (double)zs->default_flush;
+  o->finish_flush = (double)zs->finish_flush;
+  o->max_output = zs->max_output;
+  o->reject_garbage = zs->reject_garbage;
+  return eng;
+}
+
 ScrDyn *scr_zlib_sync_opts_info(double mode_d, const ScrBytes *data, ScrDyn *opts) {
-  int mode = (int)mode_d;
   ScrStream *engine = scr_zlib_stream_new(mode_d, opts);
   if (engine == NULL) return NULL;
   ScrZlibOptions o;
-  if (!scr_zlib_options_parse(mode, opts, &o)) {
-    scr_stream_release(engine);
-    return NULL;
-  }
+  ScrZlibEngine *eng = scr_zs_take_info_run(engine, &o);
   size_t consumed = 0;
-  ScrBytes *out = scr_zlib_run_opts(mode, data, &o, &consumed);
+  ScrBytes *out = scr_zlib_run_engine(eng, data, &o, &consumed);
   if (out == NULL) {
     scr_stream_release(engine);
     return NULL;
@@ -607,7 +615,6 @@ ScrDyn *scr_zlib_sync_opts_info(double mode_d, const ScrBytes *data, ScrDyn *opt
 }
 
 ScrDyn *scr_zlib_sync_opts_info_dyn(double mode_d, ScrDyn *data, ScrDyn *opts) {
-  int mode = (int)mode_d;
   ScrStream *engine = scr_zlib_stream_new(mode_d, opts);
   if (engine == NULL) return NULL;
   ScrBytes *input = scr_zlib_input_dyn(data, false);
@@ -615,11 +622,10 @@ ScrDyn *scr_zlib_sync_opts_info_dyn(double mode_d, ScrDyn *data, ScrDyn *opts) {
     scr_stream_release(engine);
     return NULL;
   }
-  size_t consumed = 0;
   ScrZlibOptions o;
-  ScrBytes *out = scr_zlib_options_parse(mode, opts, &o)
-                      ? scr_zlib_run_opts(mode, input, &o, &consumed)
-                      : NULL;
+  ScrZlibEngine *eng = scr_zs_take_info_run(engine, &o);
+  size_t consumed = 0;
+  ScrBytes *out = scr_zlib_run_engine(eng, input, &o, &consumed);
   scr_bytes_release(input);
   if (out == NULL) {
     scr_stream_release(engine);
@@ -635,7 +641,9 @@ void scr_zlib_codec_async_opts_info(const ScrBytes *data, double mode_d, ScrDyn 
     scr_closure_release(cb);
     return;
   }
-  scr_zlib_info_async_submit(data, mode_d, opts, cb, fn, engine, &scr_zs_info_build);
+  ScrZlibOptions o;
+  ScrZlibEngine *eng = scr_zs_take_info_run(engine, &o);
+  scr_zlib_info_async_submit(data, eng, &o, cb, fn, engine, &scr_zs_info_build);
 }
 
 void scr_zlib_codec_async_opts_info_dyn(ScrDyn *data, double mode_d, ScrDyn *opts, ScrClosure *cb,
@@ -645,7 +653,9 @@ void scr_zlib_codec_async_opts_info_dyn(ScrDyn *data, double mode_d, ScrDyn *opt
     scr_closure_release(cb);
     return;
   }
-  scr_zlib_info_async_submit_dyn(data, mode_d, opts, cb, fn, engine, &scr_zs_info_build);
+  ScrZlibOptions o;
+  ScrZlibEngine *eng = scr_zs_take_info_run(engine, &o);
+  scr_zlib_info_async_submit_dyn(data, eng, &o, cb, fn, engine, &scr_zs_info_build);
 }
 
 ScrPromise *scr_zlib_codec_promise_info(const ScrBytes *data, double mode_d, ScrDyn *opts) {
@@ -655,7 +665,9 @@ ScrPromise *scr_zlib_codec_promise_info(const ScrBytes *data, double mode_d, Scr
     scr_promise_reject_pending(promise);
     return promise;
   }
-  return scr_zlib_info_promise_submit(data, mode_d, opts, engine, &scr_zs_info_build);
+  ScrZlibOptions o;
+  ScrZlibEngine *eng = scr_zs_take_info_run(engine, &o);
+  return scr_zlib_info_promise_submit(data, eng, &o, engine, &scr_zs_info_build);
 }
 
 ScrPromise *scr_zlib_codec_promise_info_dyn(ScrDyn *data, double mode_d, ScrDyn *opts) {
@@ -665,7 +677,9 @@ ScrPromise *scr_zlib_codec_promise_info_dyn(ScrDyn *data, double mode_d, ScrDyn 
     scr_promise_reject_pending(promise);
     return promise;
   }
-  return scr_zlib_info_promise_submit_dyn(data, mode_d, opts, engine, &scr_zs_info_build);
+  ScrZlibOptions o;
+  ScrZlibEngine *eng = scr_zs_take_info_run(engine, &o);
+  return scr_zlib_info_promise_submit_dyn(data, eng, &o, engine, &scr_zs_info_build);
 }
 
 /* ── the instance surface ─────────────────────────────────────────────── */

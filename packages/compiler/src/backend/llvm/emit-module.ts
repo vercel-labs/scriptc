@@ -60,6 +60,7 @@ import {
 import { RUNTIME_ABI_MARKER } from "../runtime-abi.js";
 import { bytesOfText, type TextPart, textOfPart } from "../../text-parts.js";
 import { FunctionTexts } from "./function-texts.js";
+import { foldIdenticalBodies } from "./function-dedupe.js";
 import { threadLocalGlobals, threadSlotsBlockDefinitions } from "./thread-slots.js";
 import {
   llvmCommentText,
@@ -3657,7 +3658,10 @@ export function emitFfiCallbackDefs(emitter: LlEmitter): { globals: string[]; de
 
 export function emitParts(emitter: LlEmitter): TextPart[] {
   const parts: TextPart[] = [
-    ...limitInlineReleases(emitter.emitModuleParts(), emitter.shapeHost.rcMode),
+    ...limitInlineReleases(
+      foldIdenticalBodies(emitter.emitModuleParts()),
+      emitter.shapeHost.rcMode,
+    ),
     ...emitter.disposeObserverGates(),
   ];
   if (!emitter.executableTls) return parts;

@@ -1,0 +1,194 @@
+/* Monomorphized instances lift one copy of a generic's body per instantiation.
+ * When two instances' bodies are equal up to the names of record types with
+ * identical layouts (and the RC helpers they use), the second copy is folded
+ * into a thin wrapper of the first. The folded function keeps its own symbol,
+ * attributes and address, so function identity stays per instance; only the
+ * body moves. The canonical body must stay a single copy, so its alwaysinline
+ * attribute is dropped while the wrapper keeps its own. */
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, test } from "vitest";
+import { compile, deserializeModule } from "../src/index.js";
+import { emitLlvmModule } from "../src/backend/llvm/emitter.js";
+import { foldIdenticalBodies } from "../src/backend/llvm/function-dedupe.js";
+import { textOfPart } from "../src/text-parts.js";
+
+/** One generic component whose `draw` closure is lifted once per call to
+ * `define`; structurally identical State/Api/Props triples give the lifted
+ * bodies the same machine code over differently named record types. */
+function program(instances: number): string {
+  const fields = [
+    ["count", "name"],
+    ["open", "title"],
+    ["depth", "key"],
+  ];
+  let source = `interface Props { id?: string; label?: string }
+interface Box<State, Api, P extends Props> { draw: (props: P, state: State, api: Api) => number }
+function define<State, Api, P extends Props>(input: {
+  state: () => State
+  api: (state: State) => Api
+  draw: (props: P, state: State, api: Api) => number
+}): Box<State, Api, P> {
+  return {
+    draw: (props, state, api) => {
+      let total = props.id ? props.id.length : 0
+      for (let round = 0; round < 4; round++) {
+        total += input.draw(props, state, api)
+        if (props.label) total += props.label.length
+      }
+      return total
+    },
+  }
+}
+`;
+  for (let i = 0; i < instances; i++) {
+    const [first, second] = fields[i % fields.length]!;
+    source += `const state${i} = { ${first}: 1, ${second}: "x" }
+const api${i} = { bump: () => { state${i}.${first} += 1 } }
+const box${i} = define({
+  state: () => state${i},
+  api: () => api${i},
+  draw: (props, state, api) => { api.bump(); return state.${first} + (props.id?.length ?? 0) },
+})
+console.log(box${i}.draw({ id: "a", label: "b" }, state${i}, api${i}))
+`;
+  }
+  return source;
+}
+
+async function emit(source: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-dedupe-"));
+  try {
+    const entry = join(dir, "main.ts");
+    await writeFile(entry, source);
+    const outPath = join(dir, "main.ir.json");
+    const result = await compile(entry, { outPath, outDir: dir, outputKind: "ir" });
+    if (!result.ok) throw new Error(result.diagnostics.map((d) => d.message).join("\n"));
+    return emitLlvmModule(deserializeModule(await readFile(outPath, "utf8")), { pointerBits: 64 });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+interface Fn {
+  header: string;
+  symbol: string;
+  body: string;
+}
+
+/** The module's define texts, each with its header, symbol and body. */
+function functions(ll: string): Fn[] {
+  const out: Fn[] = [];
+  const starts = [...ll.matchAll(/^define internal /gm)].map((m) => m.index!);
+  for (let i = 0; i < starts.length; i++) {
+    const text = ll.slice(starts[i]!, starts[i + 1] ?? ll.length);
+    const nl = text.indexOf("\n");
+    const header = text.slice(0, nl);
+    const at = header.indexOf(" @");
+    const open = header.indexOf("(", at);
+    out.push({
+      header,
+      symbol: header.slice(at + 2, open),
+      body: text.slice(nl + 1),
+    });
+  }
+  return out;
+}
+
+test("equal monomorphized bodies become wrappers of one canonical body", async () => {
+  const ll = await emit(program(2));
+  const fns = functions(ll);
+  const wrappers = fns.filter((fn) => fn.body.includes("%dedupe = call"));
+  expect(wrappers.length).toBeGreaterThan(0);
+  let lifted = 0;
+  for (const wrapper of wrappers) {
+    const target = /call [^@]*@(sc_[.$A-Za-z0-9_-]+)\(/.exec(wrapper.body)![1]!;
+    const canonical = fns.find((fn) => fn.symbol === target);
+    expect(canonical).toBeDefined();
+    // The canonical body must stay one copy; an alwaysinline header would
+    // let the inliner put it back into every wrapper.
+    expect(canonical!.header).not.toMatch(/alwaysinline/);
+    if (wrapper.header.includes("alwaysinline")) lifted++;
+    // Identity: the folded instance keeps its own definition and symbol.
+    expect(wrapper.symbol).not.toBe(target);
+  }
+  // The lifted closure body was alwaysinline at emission; its wrapper keeps
+  // that attribute so call sites still inline the call, and its canonical was
+  // unpinned so the body is not inlined back.
+  expect(lifted).toBeGreaterThan(0);
+});
+
+test("one instance produces no wrappers", async () => {
+  const ll = await emit(program(1));
+  expect(ll).not.toContain("%dedupe = call");
+});
+
+test("structurally identical record layouts keep one type definition", async () => {
+  // Two records that differ only in field names lower to the same layout.
+  const ll = await emit(`interface A { x: number }
+interface B { y: number }
+function fa(a: A): number { return a.x }
+function fb(b: B): number { return b.y }
+console.log(fa({ x: 1 }) + fb({ y: 2 }))
+`);
+  const definitions = ll
+    .split("\n")
+    .filter((line) => /^%sc_rs_[.$A-Za-z0-9_-]+ = type /.test(line));
+  expect(definitions.length).toBe(1);
+  expect(definitions[0]).toMatch(/\{ i64, double \}/);
+  // Every reference names the one surviving type.
+  const ids = new Set([...ll.matchAll(/%sc_rs_([.$A-Za-z0-9_-]+)/g)].map((m) => m[1]));
+  expect(ids.size).toBe(1);
+});
+
+test("a folded body keeps the lines that followed its definition", () => {
+  const parts = [
+    "define internal void @f(ptr %o) alwaysinline #0 {\nentry:\n  ret void\n}\n\n@tail = global i32 7\n",
+    "define internal void @g(ptr %o) alwaysinline #0 {\nentry:\n  ret void\n}\n",
+  ];
+  const out = foldIdenticalBodies(parts).map((part) => textOfPart(part));
+  // The canonical is g's target and keeps its body; the tail after it stays.
+  expect(out[0]).toContain("define internal void @f(ptr %o) #0");
+  expect(out[0]).toContain("  ret void\n}");
+  expect(out[0]).toContain("@tail = global i32 7");
+  // The duplicate keeps its header and symbol around a call to f.
+  expect(out[1]).toContain("define internal void @g(ptr %o) alwaysinline #0");
+  expect(out[1]).toContain("call void @f(ptr %o)");
+});
+
+test("a wrapper keeps the header's return attributes off the ret", () => {
+  const parts = [
+    "define internal zeroext i1 @f(ptr %o) alwaysinline #0 {\nentry:\n  ret i1 true\n}\n",
+    "define internal zeroext i1 @g(ptr %o) alwaysinline #0 {\nentry:\n  ret i1 true\n}\n",
+  ];
+  const out = foldIdenticalBodies(parts).map((part) => textOfPart(part));
+  expect(out[1]).toContain("%dedupe = call zeroext i1 @f(ptr %o)");
+  expect(out[1]).toContain("ret i1 %dedupe");
+  expect(out[1]).not.toContain("ret zeroext");
+});
+
+test("recursive bodies and bodies that take a function's address do not fold", () => {
+  const recursive = [
+    "define internal void @a() alwaysinline #0 {\nentry:\n  call void @a()\n  ret void\n}\n",
+    "define internal void @b() alwaysinline #0 {\nentry:\n  call void @b()\n  ret void\n}\n",
+  ];
+  expect(
+    foldIdenticalBodies(recursive)
+      .map((part) => textOfPart(part))
+      .join(""),
+  ).not.toContain("%dedupe");
+  const values = [
+    "define internal void @h1() alwaysinline #0 {\nentry:\n  ret void\n}\n",
+    "define internal void @h2() alwaysinline #0 {\nentry:\n  ret void\n}\n",
+    "define internal void @a(ptr %o) alwaysinline #0 {\nentry:\n  store ptr @h1, ptr %o\n  ret void\n}\n",
+    "define internal void @b(ptr %o) alwaysinline #0 {\nentry:\n  store ptr @h2, ptr %o\n  ret void\n}\n",
+  ];
+  const text = foldIdenticalBodies(values)
+    .map((part) => textOfPart(part))
+    .join("");
+  // h1 and h2 fold (their bodies are equal); a and b must not, because each
+  // stores a different function's address and the wrapper would change it.
+  expect(text).toMatch(/define internal void @a\(ptr %o\)[^}]*store ptr @h1/);
+  expect(text).toMatch(/define internal void @b\(ptr %o\)[^}]*store ptr @h2/);
+});

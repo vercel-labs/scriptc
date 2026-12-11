@@ -1,0 +1,6 @@
+prototype-installed-covariant-override.ts:21:1 - error SC1090: installing 'value' on 'Base' while 'Derived' overrides it with a different native signature is not supported yet
+
+  20 | 
+  21 | class Derived extends Base {
+     | ^~~~~~~~~~~~~~~~~~~~~~~~~~~~
+  22 |   value(): number {

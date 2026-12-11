@@ -152,6 +152,7 @@ import {
 } from "../../ir/int32-slots.js";
 import { analyzeFinalFields, type FinalFields } from "../../ir/final-fields.js";
 import { foldConstantGlobals } from "../../ir/constant-globals.js";
+import { dropUnusedConstantGlobals } from "../../ir/unused-constants.js";
 import { dropUnwrittenPropertyBags } from "../../ir/property-bags.js";
 import { freezeInitOnlyGlobals } from "../../ir/init-only-globals.js";
 import { hoistFinalFieldReads } from "../../ir/field-values.js";
@@ -183,6 +184,7 @@ import {
   findStaticArrayTables,
   type ConstantNumericTable,
 } from "../../ir/constant-tables.js";
+import { findRetargetedElementKeys } from "../../ir/retargeted-arrays.js";
 import {
   allocateFfiCallbackAdapters,
   hasForeignFfiCallback,
@@ -191,6 +193,7 @@ import {
 } from "../ffi-callbacks.js";
 import { computeMayThrow } from "../may-throw.js";
 import { deferClosedInitializers, initializerTrace } from "../lazy-initializers.js";
+import { dropUnusedModuleInitializers } from "../unused-module-inits.js";
 import {
   UNWIND_PERSONALITY,
   UNWIND_RAISE,
@@ -642,6 +645,10 @@ export interface LlvmTargetOptions {
    * function's text is kept as UTF-8 bytes, off the V8 heap (emit-module.ts).
    * Tests use 0 to exercise the byte path on small modules. */
   offHeapTextChars?: number;
+  /** A `--profile-use` build: the code generation helper runs the LLVM PGO
+   * pipeline and inlines by it, so a closure body otherwise forced inline is
+   * left to the profile's inliner instead. */
+  profileGuided?: boolean;
   /** The host's process primitives, where it can fork (the native
    * compiler's). */
   forkPrimitives?: ForkPrimitives | undefined;
@@ -925,12 +932,18 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
   // they make; every pass after this one sees their guards as ordinary
   // statements.
   const rolledNodes = new IrNodeIndex(rolled);
-  const mod = deferClosedInitializers(rolled, rolledNodes, initializerTrace(rolled));
+  // A module whose exports nothing reads and whose top-level code only
+  // computes on its own state costs nothing: its initializer (and with it
+  // its loads, spliced into its callers) is dropped before the initializer
+  // passes see it.
+  const pruned = dropUnusedModuleInitializers(rolled);
+  const prunedNodes = pruned === rolled ? rolledNodes : new IrNodeIndex(pruned, rolledNodes);
+  const mod = deferClosedInitializers(pruned, prunedNodes, initializerTrace(pruned));
   // One index of the module the passes start from. Each pass skips the
   // functions the index records without the node kinds it rewrites, and
   // reads its scans of whole bodies from the index; it walks the functions
   // an earlier pass rewrote, which the index does not record.
-  const nodes = mod === rolled ? rolledNodes : new IrNodeIndex(mod, rolledNodes);
+  const nodes = mod === pruned ? prunedNodes : new IrNodeIndex(mod, prunedNodes);
   rounds.nodes = nodes;
   const passed = versionUnionArmLoops(
     versionParameters(
@@ -947,14 +960,17 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
                           inlineArraysPass(
                             options,
                             inlineExpressionFunctions(
-                              foldConstantGlobals(
-                                copyStableCaptures(
-                                  resolveSelfCaptures(
-                                    hoistFinalFieldReads(
-                                      freezeInitOnlyGlobals(
-                                        holdCharLocalsAsUnits(
-                                          dropUnwrittenPropertyBags(
-                                            runPairedWhileLoopsAsFor(mod, nodes),
+                              dropUnusedConstantGlobals(
+                                foldConstantGlobals(
+                                  copyStableCaptures(
+                                    resolveSelfCaptures(
+                                      hoistFinalFieldReads(
+                                        freezeInitOnlyGlobals(
+                                          holdCharLocalsAsUnits(
+                                            dropUnwrittenPropertyBags(
+                                              runPairedWhileLoopsAsFor(mod, nodes),
+                                              nodes,
+                                            ),
                                             nodes,
                                           ),
                                           nodes,
@@ -2314,6 +2330,11 @@ export class LlEmitter {
   /** IrModule.foreignElementKeys: element keys whose arrays can hold
    * SCR_ARR_FOREIGN elements. */
   readonly foreignElementKeys: ReadonlySet<string>;
+  /** Element keys whose arrays a shared array conversion can retype to a
+   * union's element ops (the module's arrayRetype nodes). An element a
+   * narrow view releases may then be another union arm, so the release goes
+   * through the array's own element ops. */
+  readonly retargetedElementKeys: ReadonlySet<string>;
   /** The program freezes, seals or prevents extensions of untyped values
    * (IrModule.untypedIntegrity): the commits of class views store the
    * view's integrity state in the instance's integrity word. */
@@ -2748,6 +2769,7 @@ export class LlEmitter {
       !dynamicStores.all &&
       dynamicStores.names.size === 0;
     this.foreignElementKeys = new Set(mod.foreignElementKeys ?? []);
+    this.retargetedElementKeys = findRetargetedElementKeys(mod);
     this.int32Abis = this.debug === null ? findInt32Abis(mod, this.int32Slots) : new Map();
     this.immortalGlobals = new Set(mod.contracts?.immortalGlobals ?? []);
     this.programLifetime = new Set(mod.contracts?.programLifetime ?? []);
@@ -9393,6 +9415,25 @@ export class LlEmitter {
   mayHoldForeign(elem: IrType): boolean {
     if (this.foreignElementKeys.size === 0) return false;
     return this.foreignElementKeys.has("*") || this.foreignElementKeys.has(typeKey(elem));
+  }
+
+  /** A shared array conversion can retype an array of this element type, so
+   * the slot a narrow view reads may hold another union arm. */
+  retargetedElem(elem: IrType): boolean {
+    return this.retargetedElementKeys.size > 0 && this.retargetedElementKeys.has(typeKey(elem));
+  }
+
+  /** Releases an element that a view read from an array slot. When a shared
+   * conversion can retype the array, the array's own element ops choose the
+   * release: the slot may hold another union arm, which the static element
+   * type would free with the wrong layout. */
+  releaseArrayElem(array: string, slot: string, elem: IrType): void {
+    if (this.retargetedElem(elem)) {
+      this.declare(`declare void @scr_arr_release_element(ptr, ptr)`);
+      this.B.line(`call void @scr_arr_release_element(ptr ${array}, ptr ${slot})`);
+      return;
+    }
+    this.releaseHeap(slot, elem);
   }
 
   /** Lifetime regions in modules with lifetimeRegions (llvm/regions.ts).

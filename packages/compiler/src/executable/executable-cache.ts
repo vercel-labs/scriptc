@@ -282,6 +282,9 @@ export interface EarlyExecutableCacheOptions {
   outDir: string;
   outPath: string;
   emitIr: boolean;
+  /** The digest of a module supplied without the frontend
+   * (CompileOptions.fromModule); omitted for every other build. */
+  moduleDigest?: string;
   sanitize: boolean;
   backend: "llvm";
   /** Omitted is the historical release posture and preserves v1 keys. */
@@ -516,6 +519,7 @@ function cacheKey(options: EarlyExecutableCacheOptions): string {
     resolve(options.outDir),
     resolve(options.outPath),
     options.emitIr ? "emit-ir" : "no-ir",
+    ...(options.moduleDigest === undefined ? [] : [`module:${options.moduleDigest}`]),
     options.sanitize ? "sanitize" : "plain",
     "static",
     options.backend,
@@ -572,7 +576,9 @@ function routeKey(options: Omit<EarlyExecutableRouteOptions, "nativeEnvironment"
     .update(resolve(options.outPath))
     .update("\0")
     .update(options.emitIr ? "emit-ir" : "no-ir")
-    .update("\0")
+    .update("\0");
+  if (options.moduleDigest !== undefined) hash.update(`module:${options.moduleDigest}\0`);
+  hash
     .update(options.sanitize ? "sanitize" : "plain")
     .update("\0")
     .update("static")

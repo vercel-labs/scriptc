@@ -243,7 +243,22 @@ export function classPrototypeData(
     // abstract declaration emits no prototype member in JavaScript, so it
     // gets no slot: lookup continues to the ancestors, and the concrete
     // descendants' prototypes carry the implementations.
-    for (const [method, access] of lowerer.prototypeMethodAccesses) {
+    // Members a linked module installed on the prototype are part of the
+    // prototype object even though no source read or write named them
+    // (prototype-augmentation.ts): their slots make reflection and
+    // checked-dynamic reads answer them.
+    const slots = new Map(lowerer.prototypeMethodAccesses);
+    for (const [method, fn] of info.installedMethods ?? [])
+      if (!slots.has(method)) slots.set(method, fn);
+    for (const [method, access] of slots) {
+      // A retained installation defines its own property when the module
+      // evaluates; synthesizing the slot too would make that defineProperty
+      // a redefinition of a non-configurable property.
+      if (
+        info.installedMethods?.has(method) &&
+        lowerer.observedInstalledMembers.has(`${info.def.name}\0${method}`)
+      )
+        continue;
       const declared = info.methods.get(method);
       // A generic method has no vtable slot; its erased dynamic wrapper is
       // the prototype value a checked-dynamic call dispatches to.
@@ -279,7 +294,17 @@ export function classPrototypeData(
           },
           {
             key: { kind: "strLit", value: "writable", type: STRING, loc },
-            value: lowerer.coerceToExpected({ kind: "boolLit", value: true, type: BOOL, loc }, DYN),
+            value: lowerer.coerceToExpected(
+              {
+                kind: "boolLit",
+                value:
+                  info.installedMethodAttributes?.get(method)?.writable ??
+                  !info.installedMethods?.has(method),
+                type: BOOL,
+                loc,
+              },
+              DYN,
+            ),
           },
           {
             key: { kind: "strLit", value: "enumerable", type: STRING, loc },
@@ -290,7 +315,17 @@ export function classPrototypeData(
           },
           {
             key: { kind: "strLit", value: "configurable", type: STRING, loc },
-            value: lowerer.coerceToExpected({ kind: "boolLit", value: true, type: BOOL, loc }, DYN),
+            value: lowerer.coerceToExpected(
+              {
+                kind: "boolLit",
+                value:
+                  info.installedMethodAttributes?.get(method)?.configurable ??
+                  !info.installedMethods?.has(method),
+                type: BOOL,
+                loc,
+              },
+              DYN,
+            ),
           },
         ],
         type: DYN,
@@ -735,7 +770,11 @@ export function reflectClassPrototype(
           (statement.expr.kind === "call" && statement.expr.callee === "%dyn.class.defineProperty"))
       ),
   );
-  const define = (key: IrExpr, fields: { key: string; value: IrExpr }[]): IrStmt => ({
+  const define = (
+    key: IrExpr,
+    fields: { key: string; value: IrExpr }[],
+    configurable = true,
+  ): IrStmt => ({
     kind: "exprStmt",
     expr: {
       kind: "libCall",
@@ -749,7 +788,7 @@ export function reflectClassPrototype(
             ...fields,
             {
               key: "configurable",
-              value: { kind: "boolLit" as const, value: true, type: BOOL, loc },
+              value: { kind: "boolLit" as const, value: configurable, type: BOOL, loc },
             },
           ].map((field) => ({
             key: { kind: "strLit", value: field.key, type: STRING, loc },
@@ -848,6 +887,26 @@ export function reflectClassPrototype(
           ts.isMethodDeclaration(member)
             ? [{ key: "value", value }, writable]
             : [{ key: ts.isGetAccessor(member) ? "get" : "set", value }],
+        ),
+      );
+    }
+    // Members a linked module installed on the prototype are not class
+    // declarations; the rebuild above removed their slots with every other
+    // defineProperty statement, so restore them with their own descriptor
+    // attributes.
+    for (const [name, fn] of info.installedMethods ?? []) {
+      if (lowerer.observedInstalledMembers.has(`${info.def.name}\0${name}`)) continue;
+      const value = classMethodValue(lowerer, fn, info, name, locOf(fn));
+      if (value === null || !lowerer.dynConvertible(value.type))
+        return refuse(
+          "prototype reflection with an installed member that cannot cross a checked value boundary is not supported yet",
+        );
+      const attributes = info.installedMethodAttributes?.get(name);
+      initialization.then.push(
+        define(
+          { kind: "strLit", value: name, type: STRING, loc },
+          [{ key: "value", value }, ...(attributes?.writable ? [writable] : [])],
+          attributes?.configurable ?? false,
         ),
       );
     }
@@ -1097,6 +1156,19 @@ function readOnlyPrototypeUse(lowerer: Lowerer, node: ts.Expression, depth: numb
     (parent.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
       parent.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
       (parent.operatorToken.kind === ts.SyntaxKind.InKeyword && parent.right === child))
+  )
+    return true;
+  // The value side of `fn.prototype = C.prototype` (WebIDL's legacy factory
+  // idiom: the function's prototype IS the class's): the read only hands
+  // the shared prototype object to the function's own writable slot, never
+  // writes through it.
+  if (
+    ts.isBinaryExpression(parent) &&
+    parent.right === child &&
+    parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+    parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
+    ts.isPropertyAccessExpression(parent.left) &&
+    parent.left.name.text === "prototype"
   )
     return true;
   // A member read or call through a binding of the prototype; the direct

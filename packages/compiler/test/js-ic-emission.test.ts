@@ -533,3 +533,42 @@ console.log(bump(doc), put(doc, 5), JSON.stringify(doc));
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("stores of null and undefined join the guard and skip the parse-region test", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-js-store-region-unit-"));
+  try {
+    const entry = join(dir, "main.js");
+    const outPath = join(dir, "main.ir.json");
+    await writeFile(
+      entry,
+      `
+function dyn(v) { return v; }
+function reset(node) {
+  node.kind = 0;
+  node.dirty = false;
+  node.left = null;
+  node.right = undefined;
+  return node.kind;
+}
+var node = dyn(JSON.parse('{"kind":1,"dirty":true,"left":{},"right":{}}'));
+console.log(reset(node), JSON.stringify(node));
+`,
+    );
+    const result = await compile(entry, { outDir: dir, outPath, outputKind: "ir" });
+    if (!result.ok)
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    const mod = deserializeModule(await readFile(outPath, "utf8"));
+    expect(validateModule(mod)).toEqual([]);
+    const llvm = emitLlvmModule(mod);
+    // The unit stores are inert, so none of the site's stores tests the
+    // parse region, and the run of accesses shares one guard.
+    const regionTest = /getelementptr inbounds i8, ptr %\w+, i64 72$/m;
+    const reset = body(llvm, "reset");
+    expect(reset).not.toMatch(regionTest);
+    expect(reset.match(/@scr_js_group_probe\(/g)).toHaveLength(1);
+    expect(reset).not.toContain("@scr_js_store_probe(");
+    expect(reset).not.toContain("@scr_js_get_probe(");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

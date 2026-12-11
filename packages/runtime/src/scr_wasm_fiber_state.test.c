@@ -29,6 +29,22 @@ static void inner_call(void *inst, const uint64_t *args, uint64_t *results) {
   scr_wasm_keep_all(keep_probe); /* as a replaced table slot would */
 }
 
+/* A store that replaces a reference while calls are live on two fibers. */
+static ScrDyn *shared_ref;
+
+static void keep_all_call(void *inst, const uint64_t *args, uint64_t *results) {
+  (void)inst;
+  (void)args;
+  (void)results;
+  scr_wasm_keep_all(shared_ref);
+}
+
+static void noop_call(void *inst, const uint64_t *args, uint64_t *results) {
+  (void)inst;
+  (void)args;
+  (void)results;
+}
+
 static void outer_call(void *inst, const uint64_t *args, uint64_t *results) {
   (void)inst;
   (void)args;
@@ -38,7 +54,7 @@ static void outer_call(void *inst, const uint64_t *args, uint64_t *results) {
   /* The inner call's own two keeps are gone; the outer call's set keeps the
    * store's copy, and the test holds the other reference. */
   assert(keep_probe->rc == 2);
-  assert(scr_wasm_call_top != NULL);
+  assert(scr_wasm_live()->call_top != NULL);
   inner_released = true;
 }
 
@@ -104,10 +120,44 @@ int main(void) {
   scr_dyn_release(keep_probe);
   scr_wasm_fiber_enter(NULL);
 
+  /* A call chain follows its fiber: a call ending on one fiber does not pop
+   * the other fiber's chain. */
+  scr_wasm_fiber_enter(&fiber_a);
+  assert(a->call_top == NULL);
+  assert(scr_wasm_enter_ref(noop_call, NULL, NULL, NULL, NULL, NULL) == 0);
+  ScrWasmCall *held = a->call_top;
+  assert(held != NULL);
+  scr_wasm_fiber_enter(&fiber_b);
+  assert(b->call_top == NULL);
+  assert(scr_wasm_enter_ref(noop_call, NULL, NULL, NULL, NULL, NULL) == 0);
+  scr_wasm_leave();
+  assert(b->call_top == NULL);
+  scr_wasm_fiber_enter(&fiber_a);
+  assert(a->call_top == held);
+  scr_wasm_leave();
+  assert(a->call_top == NULL);
+  scr_wasm_fiber_enter(NULL);
+
+  /* A store's old value is retained for the live calls of every fiber: while
+   * a call on one fiber ends, a call on another fiber still holds it. */
+  scr_wasm_fiber_enter(&fiber_a);
+  assert(scr_wasm_enter_ref(noop_call, NULL, NULL, NULL, NULL, NULL) == 0);
+  scr_wasm_fiber_enter(&fiber_b);
+  shared_ref = scr_dyn_new_obj(); /* the test's reference */
+  assert(scr_wasm_enter_ref(keep_all_call, NULL, NULL, NULL, NULL, NULL) == 0);
+  assert(shared_ref->rc == 3); /* this fiber's call and the other fiber's */
+  scr_wasm_leave();
+  assert(shared_ref->rc == 2);
+  scr_wasm_fiber_enter(&fiber_a);
+  scr_wasm_leave();
+  assert(shared_ref->rc == 1);
+  scr_dyn_release(shared_ref);
+  scr_wasm_fiber_enter(NULL);
+
   /* A record with nothing kept frees cleanly (the sanitized build's leak
    * check reports the record or its keep array if either stays). */
   scr_wasm_fiber_state_free(fiber_b);
 
-  puts("wasm state stays per stack, a fiber's record follows it, and each call frees its keeps");
+  puts("wasm state stays per stack, each call frees its keeps, and each fiber keeps its own call chain");
   return 0;
 }

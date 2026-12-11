@@ -475,6 +475,8 @@ _Thread_local uint64_t scr_wasm_stack_limit;
  * Wasm and freed with the fiber. A fiber parked inside an import therefore
  * keeps its trap stack and stack limit while another fiber or the main
  * stack runs Wasm. */
+typedef struct ScrWasmCall ScrWasmCall;
+
 typedef struct ScrWasmFiberState {
   ScrWasmEntry *top;
   bool running; /* translated code (not an import) is on top */
@@ -486,6 +488,10 @@ typedef struct ScrWasmFiberState {
    * promising entry. */
   bool suspendable;
   uint32_t non_wasm_depth;
+  /* The innermost live call on this stack. The chain follows the fiber (a
+   * parked call's frames are on its stack), so two suspended promising calls
+   * keep their own records while the other resumes. */
+  ScrWasmCall *call_top;
 } ScrWasmFiberState;
 
 /* One live Wasm call's retained externrefs. Translated code holds references
@@ -496,13 +502,16 @@ typedef struct ScrWasmFiberState {
  * may hold it, one parked on another stack included. Each call releases its
  * own set when it returns, so a call stalled inside an import does not keep
  * the values of every call that finished after it. */
-typedef struct ScrWasmCall {
-  struct ScrWasmCall *prev; /* the caller's call on this thread */
+struct ScrWasmCall {
+  ScrWasmCall *prev; /* the caller's call on this stack */
+  /* Every live call record of the thread, so a store can retain its old value
+   * for the frames of any stack (the caller's fiber and other fibers alike). */
+  ScrWasmCall *thread_prev, *thread_next;
   ScrDyn **kept;
   size_t kept_count, kept_cap;
-} ScrWasmCall;
-/* The innermost live call on this thread (NULL outside translated code). */
-static _Thread_local ScrWasmCall *scr_wasm_call_top;
+};
+/* Every live call record on this thread, across fibers and stacks. */
+static _Thread_local ScrWasmCall *scr_wasm_calls;
 /* Returned records are reused, so an export called in a loop allocates none. */
 static _Thread_local ScrWasmCall *scr_wasm_call_spare;
 
@@ -569,14 +578,16 @@ static void scr_wasm_keep_in(ScrWasmCall *call, ScrDyn *d) {
 
 /* An import's externref result: only the innermost call's frames hold it. */
 static void scr_wasm_keep(ScrDyn *d) {
-  if (scr_wasm_call_top) scr_wasm_keep_in(scr_wasm_call_top, d);
+  ScrWasmCall *call = scr_wasm_live()->call_top;
+  if (call) scr_wasm_keep_in(call, d);
   else scr_dyn_retain(d); /* no guest frame: unreachable from import calls */
 }
 
-/* A store's old value: any live call's frames may still hold it. */
+/* A store's old value: any live call's frames may still hold it, on this
+ * stack or on another fiber's. */
 static void scr_wasm_keep_all(ScrDyn *d) {
-  if (!scr_wasm_call_top) return; /* a JavaScript store outside translated code */
-  for (ScrWasmCall *call = scr_wasm_call_top; call; call = call->prev)
+  if (!scr_wasm_calls) return; /* a JavaScript store outside translated code */
+  for (ScrWasmCall *call = scr_wasm_calls; call; call = call->thread_next)
     scr_wasm_keep_in(call, d);
 }
 
@@ -653,9 +664,13 @@ static __attribute__((noinline)) int scr_wasm_enter_ref(ScrWasmThunk fn, ScrWasm
     frame->kept = NULL;
     frame->kept_cap = 0;
   }
-  frame->prev = scr_wasm_call_top;
+  frame->prev = state->call_top;
   frame->kept_count = 0;
-  scr_wasm_call_top = frame;
+  state->call_top = frame;
+  frame->thread_prev = NULL;
+  frame->thread_next = scr_wasm_calls;
+  if (scr_wasm_calls) scr_wasm_calls->thread_prev = frame;
+  scr_wasm_calls = frame;
   ScrWasmEntry entry;
   entry.prev = state->top;
   entry.frame = (uintptr_t)__builtin_frame_address(0);
@@ -692,10 +707,14 @@ static int scr_wasm_enter(ScrWasmThunk fn, void *inst, const uint64_t *args, uin
 static void scr_wasm_leave(void) {
   /* The call that entered has returned: no frame of it can still hold a
    * reference it kept, and the caller's call (if any) keeps its own copies. */
-  ScrWasmCall *call = scr_wasm_call_top;
+  ScrWasmFiberState *state = scr_wasm_live();
+  ScrWasmCall *call = state->call_top;
   if (call == NULL) return;
   scr_wasm_release_kept(call);
-  scr_wasm_call_top = call->prev;
+  state->call_top = call->prev;
+  if (call->thread_prev) call->thread_prev->thread_next = call->thread_next;
+  else scr_wasm_calls = call->thread_next;
+  if (call->thread_next) call->thread_next->thread_prev = call->thread_prev;
   call->prev = scr_wasm_call_spare;
   scr_wasm_call_spare = call;
 }

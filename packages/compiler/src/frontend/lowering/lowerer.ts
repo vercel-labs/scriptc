@@ -7514,6 +7514,11 @@ export class Lowerer {
     "legacyDecoratorFiles",
     "decoratorMetadataFiles",
     "libraryCallbacks",
+    // Whether %main's single init call is the entry's only one, from the
+    // load's module edges, and the library-mode setting that turns the retry
+    // wrapper off: both fixed before any unit lowers.
+    "entryReachedByProgram",
+    "libraryBuild",
     "ffiBindingSymbols",
     "ffiErrorSymbols",
     "priorRetriedSymbols",

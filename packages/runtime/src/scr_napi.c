@@ -37,6 +37,7 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <pthread.h>
 #endif
 
 /* ── The Node-API ABI (js_native_api_types.h / node_api_types.h) ─────── */
@@ -187,9 +188,36 @@ static SCR_TL bool scr_napi_teardown_registered;
 static void scr_napi_teardown(void);
 static void *scr_napi_symbol(void *handle, const char *name);
 /* The module a constructor-registered addon leaves for the loader. dlopen
- * runs that constructor on the calling thread, so a thread-local slot needs
- * no lock (Node's thread_local_modpending has the same shape). */
-static SCR_TL napi_module *scr_napi_pending_module;
+ * runs that constructor on the calling thread, so the pending list is
+ * thread-local and needs no lock (Node's thread_local_modpending has the
+ * same shape). */
+typedef struct ScrNapiPendingModule {
+  napi_module *module;
+  struct ScrNapiPendingModule *next;
+} ScrNapiPendingModule;
+static SCR_TL ScrNapiPendingModule *scr_napi_pending_modules;
+/* A constructor-registered addon's init, kept with the handle dlopen gave
+ * it. A second load of the same shared object (through another path, or on
+ * another worker) gets the same handle without running the constructor
+ * again, so the init must stay reachable: Node keeps the loaded module in
+ * its addon list and re-runs init for every load. The registry is
+ * process-wide because dlopen handles are, and locked because workers load
+ * addons too. */
+typedef struct ScrNapiLegacyModule {
+  void *handle;
+  napi_addon_register_func init;
+  struct ScrNapiLegacyModule *next;
+} ScrNapiLegacyModule;
+static ScrNapiLegacyModule *scr_napi_legacy_modules;
+#if defined(_WIN32)
+static SRWLOCK scr_napi_legacy_lock = SRWLOCK_INIT;
+#define SCR_NAPI_LEGACY_LOCK() AcquireSRWLockExclusive(&scr_napi_legacy_lock)
+#define SCR_NAPI_LEGACY_UNLOCK() ReleaseSRWLockExclusive(&scr_napi_legacy_lock)
+#else
+static pthread_mutex_t scr_napi_legacy_lock = PTHREAD_MUTEX_INITIALIZER;
+#define SCR_NAPI_LEGACY_LOCK() (void)pthread_mutex_lock(&scr_napi_legacy_lock)
+#define SCR_NAPI_LEGACY_UNLOCK() (void)pthread_mutex_unlock(&scr_napi_legacy_lock)
+#endif
 
 /* The messages napi_get_last_error_info reports, indexed by napi_status:
  * Node's exact table (js_native_api_v8.cc). */
@@ -471,10 +499,15 @@ SCR_NAPI_EXPORT void SCR_NAPI_CDECL napi_fatal_error(const char *location, size_
 /* ── Module registration ─────────────────────────────────────────────── */
 
 /* The deprecated constructor path: an addon's shared-object constructor
- * calls this while dlopen runs. The loader picks the struct up right after
- * dlopen returns. */
+ * calls this while dlopen runs. The loader takes the registration right
+ * after dlopen returns. */
 SCR_NAPI_EXPORT void SCR_NAPI_CDECL napi_module_register(napi_module *mod) {
-  if (mod != NULL) scr_napi_pending_module = mod;
+  if (mod == NULL) return;
+  ScrNapiPendingModule *pending = (ScrNapiPendingModule *)malloc(sizeof *pending);
+  if (pending == NULL) return;
+  pending->module = mod;
+  pending->next = scr_napi_pending_modules;
+  scr_napi_pending_modules = pending;
 }
 
 /* ── process.dlopen ─────────────────────────────────────────────────── */
@@ -634,19 +667,77 @@ static void scr_napi_call_init(ScrNapiEnv *env, ScrDyn *exports, ScrDyn *module,
     scr_napi_close_scope(env, env->scope_top);
 }
 
+/** The init of a constructor-registered addon already loaded at `handle`,
+ * or NULL when this process never saw a registration for it. */
+static napi_addon_register_func scr_napi_legacy_lookup(void *handle) {
+  napi_addon_register_func init = NULL;
+  SCR_NAPI_LEGACY_LOCK();
+  for (const ScrNapiLegacyModule *module = scr_napi_legacy_modules; module != NULL;
+       module = module->next) {
+    if (module->handle == handle) {
+      init = module->init;
+      break;
+    }
+  }
+  SCR_NAPI_LEGACY_UNLOCK();
+  return init;
+}
+
+/** Keeps a constructor-registered addon's init reachable for the next load
+ * of the same handle. */
+static void scr_napi_legacy_remember(void *handle, napi_addon_register_func init) {
+  ScrNapiLegacyModule *module = (ScrNapiLegacyModule *)malloc(sizeof *module);
+  if (module == NULL) return;
+  module->handle = handle;
+  module->init = init;
+  SCR_NAPI_LEGACY_LOCK();
+  module->next = scr_napi_legacy_modules;
+  scr_napi_legacy_modules = module;
+  SCR_NAPI_LEGACY_UNLOCK();
+}
+
+/** Forgets the registrations made by an earlier dlopen that never consumed
+ * them, so a load only sees its own constructors' registrations. */
+static void scr_napi_legacy_drop_pending(void) {
+  while (scr_napi_pending_modules != NULL) {
+    ScrNapiPendingModule *pending = scr_napi_pending_modules;
+    scr_napi_pending_modules = pending->next;
+    free(pending);
+  }
+}
+
 /** The addon's registration entry: the symbol form first (NAPI_MODULE in the
- * Node 24 headers), the deprecated constructor form second. */
-static napi_addon_register_func scr_napi_find_init(void *handle, napi_module **pending_out) {
+ * Node 24 headers), then the constructor registered against this handle by
+ * an earlier load, then the deprecated form the constructor that just ran
+ * left behind. `pending_out` distinguishes "nothing registered" from "a
+ * registration names no entry point". */
+static napi_addon_register_func scr_napi_find_init(void *handle, bool *pending_out) {
   napi_addon_register_func init =
       (napi_addon_register_func)(void (*)(void))scr_napi_symbol(handle, "napi_register_module_v1");
-  if (init != NULL) return init;
-  napi_module *pending = scr_napi_pending_module;
-  scr_napi_pending_module = NULL;
-  *pending_out = pending;
+  if (init != NULL) {
+    *pending_out = false;
+    return init;
+  }
+  init = scr_napi_legacy_lookup(handle);
+  if (init != NULL) {
+    *pending_out = false;
+    return init;
+  }
+  /* The last registration wins, as with Node's single thread_local_modpending
+   * slot; a shared object registers once. */
+  napi_module *pending = NULL;
+  while (scr_napi_pending_modules != NULL) {
+    ScrNapiPendingModule *node = scr_napi_pending_modules;
+    scr_napi_pending_modules = node->next;
+    if (pending == NULL) pending = node->module;
+    free(node);
+  }
+  *pending_out = pending != NULL;
   if (pending == NULL || pending->nm_register_func == NULL) return NULL;
   /* Node ignores nm_version here (napi_module_to_node_module stamps -1 on
    * the node_module it builds), so the registration's own version number
    * never refuses the addon. */
+  scr_napi_legacy_remember(handle, pending->nm_register_func);
   return pending->nm_register_func;
 }
 
@@ -750,7 +841,7 @@ void scr_process_dlopen(ScrDyn *module, ScrDyn *filename, ScrDyn *flags, double 
    * runs, and every env starts at least at the default (8). */
   uint32_t module_api_version = SCR_NAPI_DEFAULT_MODULE_API_VERSION;
 
-  scr_napi_pending_module = NULL;
+  scr_napi_legacy_drop_pending();
   void *handle = scr_napi_dlopen_platform(path, (int)dlopen_flags);
   if (handle == NULL) {
     const char *error = scr_napi_dlerror();
@@ -765,10 +856,10 @@ void scr_process_dlopen(ScrDyn *module, ScrDyn *filename, ScrDyn *flags, double 
     scr_dyn_release(exports);
     return;
   }
-  napi_module *pending = NULL;
-  napi_addon_register_func init = scr_napi_find_init(handle, &pending);
+  bool registered = false;
+  napi_addon_register_func init = scr_napi_find_init(handle, &registered);
   if (init == NULL) {
-    if (pending == NULL) {
+    if (!registered) {
       /* No Node-API registration at all: a raw V8/NAN addon, or a shared
        * object that is not an addon. Node's message names the path. */
       char message[1024];

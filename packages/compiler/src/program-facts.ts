@@ -820,6 +820,12 @@ const decides = (site: string, count: number, fact: string): ProgramScan =>
 
 export const PROGRAM_SCANS: readonly ProgramScan[] = [
   scan(
+    "frontend/lowering/lower-calls.ts#membersWithReceiverReadingValues",
+    1,
+    "discovery",
+    "every member name whose stored function values can read their call receiver (a method, a non-arrow function spelling `this`, a reference, including one assigned after construction through a property or a const-keyed element access, under a plain, literal or constant-computed key the checker can name), which decides whether a call through that field name keeps the checked union dispatch; a computed key the checker cannot name can carry any member, and keeps the checked dispatch for every name; one pass, cached per lowering pass",
+  ),
+  scan(
     "frontend/program.ts#voidCallResultReadDiags7",
     1,
     "discovery",

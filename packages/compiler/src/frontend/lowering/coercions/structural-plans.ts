@@ -485,6 +485,14 @@ function widthLiftPlanUncached(lowerer: Lowerer, src: IrType, dst: IrType): Widt
       : null;
   }
   if (dst.kind === "array" && src.kind === "array") {
+    // The source element IS one arm of the destination's union element
+    // type: every element already is a value of the union (the erased cast
+    // Node.js performs), so the array itself carries over where the union's
+    // values are the arm pointers (arrayRetype).
+    if (dst.elem.kind === "union") {
+      const tag = lowerer.armTag(dst.elem.unionId, src.elem);
+      if (tag >= 0) return { how: "arrayRetype", tag };
+    }
     if (lowerer.widthLiftPlan(src.elem, dst.elem) !== null) return { how: "arr" };
     // A unit-only element array (`never[]`, `readonly []`) into a data
     // element array has no plan: an empty array is one array under every

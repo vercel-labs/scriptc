@@ -184,6 +184,7 @@ import {
   findStaticArrayTables,
   type ConstantNumericTable,
 } from "../../ir/constant-tables.js";
+import { findRetargetedElementKeys } from "../../ir/retargeted-arrays.js";
 import {
   allocateFfiCallbackAdapters,
   hasForeignFfiCallback,
@@ -2318,6 +2319,11 @@ export class LlEmitter {
   /** IrModule.foreignElementKeys: element keys whose arrays can hold
    * SCR_ARR_FOREIGN elements. */
   readonly foreignElementKeys: ReadonlySet<string>;
+  /** Element keys whose arrays a shared array conversion can retype to a
+   * union's element ops (the module's arrayRetype nodes). An element a
+   * narrow view releases may then be another union arm, so the release goes
+   * through the array's own element ops. */
+  readonly retargetedElementKeys: ReadonlySet<string>;
   /** The program freezes, seals or prevents extensions of untyped values
    * (IrModule.untypedIntegrity): the commits of class views store the
    * view's integrity state in the instance's integrity word. */
@@ -2752,6 +2758,7 @@ export class LlEmitter {
       !dynamicStores.all &&
       dynamicStores.names.size === 0;
     this.foreignElementKeys = new Set(mod.foreignElementKeys ?? []);
+    this.retargetedElementKeys = findRetargetedElementKeys(mod);
     this.int32Abis = this.debug === null ? findInt32Abis(mod, this.int32Slots) : new Map();
     this.immortalGlobals = new Set(mod.contracts?.immortalGlobals ?? []);
     this.programLifetime = new Set(mod.contracts?.programLifetime ?? []);
@@ -9397,6 +9404,25 @@ export class LlEmitter {
   mayHoldForeign(elem: IrType): boolean {
     if (this.foreignElementKeys.size === 0) return false;
     return this.foreignElementKeys.has("*") || this.foreignElementKeys.has(typeKey(elem));
+  }
+
+  /** A shared array conversion can retype an array of this element type, so
+   * the slot a narrow view reads may hold another union arm. */
+  retargetedElem(elem: IrType): boolean {
+    return this.retargetedElementKeys.size > 0 && this.retargetedElementKeys.has(typeKey(elem));
+  }
+
+  /** Releases an element that a view read from an array slot. When a shared
+   * conversion can retype the array, the array's own element ops choose the
+   * release: the slot may hold another union arm, which the static element
+   * type would free with the wrong layout. */
+  releaseArrayElem(array: string, slot: string, elem: IrType): void {
+    if (this.retargetedElem(elem)) {
+      this.declare(`declare void @scr_arr_release_element(ptr, ptr)`);
+      this.B.line(`call void @scr_arr_release_element(ptr ${array}, ptr ${slot})`);
+      return;
+    }
+    this.releaseHeap(slot, elem);
   }
 
   /** Lifetime regions in modules with lifetimeRegions (llvm/regions.ts).

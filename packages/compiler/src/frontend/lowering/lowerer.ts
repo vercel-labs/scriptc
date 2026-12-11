@@ -129,6 +129,7 @@ import {
   widthCopyDivergences,
   type WidthCopyFact,
 } from "./width-copies.js";
+import { planArrayRetypeViews } from "./array-retype-views.js";
 import { guardedDeferredFences, type GuardedDeferredFence } from "../../ir/deferred-fence.js";
 import {
   absentDefaultStopDiag,
@@ -7427,6 +7428,11 @@ export class Lowerer {
    * unwinds before the unit ends, and state that applying the unit's events
    * rebuilds. */
   static readonly unjournaled: readonly string[] = [
+    // A memo of the one program scan behind union field-call receiver
+    // classification: the same answer on every build, read only while
+    // lowering call sites.
+    "memberReceiverReads",
+    "memberReceiverReadsOpen",
     // The classes whose instances the program makes dynamic, settled by the
     // final class-dynamic-dispatch pass, and the String(instance) helper
     // names it generated: final-assembly state, not a unit's lowering.
@@ -9224,6 +9230,18 @@ export class Lowerer {
       this.closedProtocolInProgress.delete(type);
     }
   }
+
+  /** Every member name whose stored function values can read their call
+   * receiver, scanned once per lowering pass (lower-calls.ts union field
+   * calls); null until the scan runs. A class instance must not reach a
+   * dynamic boundary, so the memo lives here rather than in a map keyed by
+   * the Lowerer (self-compile budget: neverDynamicClasses). */
+  memberReceiverReads: ReadonlySet<string> | null = null;
+  /** Whether the program stores a receiver-reading value under a computed
+   * member name the checker cannot resolve: such an object can carry any
+   * member, so no union field call may take the static path. Set by the
+   * same scan. */
+  memberReceiverReadsOpen = false;
 
   /** The untyped island values the program stores where their origin is no
    * longer followed (class-protocols.ts, noteIslandEscapes). */
@@ -17336,6 +17354,11 @@ export class Lowerer {
     // copies stay native. After guardFrozenWrites, which decides which
     // shapes may be frozen: a freezable type keeps its copies, and the
     // backend declines to view it.
+    // One shared array carries one element-ops descriptor: an element type
+    // retyped to two different union arm sets keeps its copies instead.
+    this.timedPass("planArrayRetypeViews", () => {
+      planArrayRetypeViews(this, functions);
+    });
     this.timedPass("viewObservedRecordCopies", () => viewObservedRecordCopies(this, functions));
     this.timedPass("applyHandleProperties", () => applyHandleProperties(this, functions, census));
     this.timedPass("adoptIslandThenables", () => adoptIslandThenables(this, functions, census));

@@ -1456,6 +1456,8 @@ function validateFunction(
         return checkUnionExpr(e);
       case "unionRetype":
         return checkUnionRetype(e);
+      case "arrayRetype":
+        return checkArrayRetype(e);
       case "intrinsic":
         return checkIntrinsicExpr(e);
       case "libCall":
@@ -3847,6 +3849,24 @@ function validateFunction(
       if (!Number.isInteger(tag) || !arm || !target || !typeEquals(arm, target))
         err(`unionRetype tag ${tag} is not the same arm in ${e.fromId} and ${e.unionId}`, e.loc);
     }
+  }
+
+  function checkArrayRetype(e: IrExpr & { kind: "arrayRetype" }): void {
+    checkExpr(e.value);
+    const def = unions.get(e.unionId);
+    if (!def) {
+      err(`arrayRetype of undeclared union "${e.unionId}"`, e.loc);
+      return;
+    }
+    if (e.value.type.kind !== "array")
+      err(`arrayRetype operand is ${e.value.type.kind}, not an array`, e.loc);
+    if (e.type.kind !== "array" || !typeEquals(e.type.elem, { kind: "union", unionId: e.unionId }))
+      err(`arrayRetype type is not an array of union ${e.unionId}`, e.loc);
+    const arm = def.arms[e.tag];
+    if (!Number.isInteger(e.tag) || !arm)
+      err(`arrayRetype tag ${e.tag} is not an arm of ${e.unionId}`, e.loc);
+    else if (e.value.type.kind === "array" && !typeEquals(arm, e.value.type.elem))
+      err(`arrayRetype element is not arm ${e.tag} of ${e.unionId}`, e.loc);
   }
 
   function checkUnionExpr(

@@ -10773,10 +10773,12 @@ void scr_loop_host_export_checkpoint(void) { scr_loop_host_checkpoint(); }
  * and leave the instance ready for a fresh loop_init. */
 extern void scr_context_reset_stop(void); /* scr_context.c */
 void scr_loop_host_runtime_shutdown(void) {
-#if !defined(__wasi__)
   /* Settle nothing for this owner: invalidate handles and drop queued
-   * completions before the instance tears down. */
+   * completions before the instance tears down. The operation registry is
+   * host-driven on every target, wasm included, so this runs before the
+   * native-only pool teardown below. */
   scr_host_loop_ops_shutdown_owner();
+#if !defined(__wasi__)
   /* Join and reset the worker pool before unwinding fibers: a completion
    * landing now would otherwise be dropped into a torn-down loop. A
    * thread-instanced instance drains only its own work and joins the shared

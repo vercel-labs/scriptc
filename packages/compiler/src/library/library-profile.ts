@@ -945,6 +945,11 @@ export function loadLibraryProfile(
           throw new ProfileError(`'${path}.name' contains a NUL, which an operation name cannot`);
         if (hostOperations.includes(name))
           throw new ProfileError(`host operation '${name}' is declared twice`);
+        if (callbacks.some((cb) => cb.name === name)) {
+          throw new ProfileError(
+            `host operation '${name}' is also a callback channel name — registration installs only the callback, so the operation would have no dispatch`,
+          );
+        }
         hostOperations.push(name);
       });
       if (hostOperations.length > 0 && hostLoop === null) {

@@ -16191,6 +16191,34 @@ export class Lowerer {
             }
           }
         }
+        // A constructor whose parameter is a callback the class body hands
+        // to a hole-visiting array method takes a widened callback: pass
+        // that widening to the inline callback written at the `new` site.
+        // The constructor's parameter symbol carries the promoted function
+        // type (promoteHofCallback, from the class body).
+        if (ts.isNewExpression(node) && node.arguments !== undefined) {
+          const construct = panicSafe(() => this.checker.getResolvedSignature(node), null);
+          const declaration = construct?.declaration;
+          if (declaration !== undefined && ts.isConstructorDeclaration(declaration)) {
+            node.arguments.nodes.forEach((arg, index) => {
+              if (ts.isSpreadElement(arg)) return;
+              const parameter = declaration.parameters.nodes[index];
+              if (parameter === undefined || !ts.isIdentifier(parameter.name)) return;
+              const parameterSymbol = symbolOf(parameter.name);
+              const slot =
+                parameterSymbol != null
+                  ? this.runtimeOptionalBindingTypes.get(parameterSymbol)
+                  : undefined;
+              const slotType = slot ?? mappedOrNull(parameter.name);
+              if (slotType?.kind !== "func") return;
+              const optionalParams = slotType.params.flatMap((type, i) =>
+                type.kind === "union" && this.armTag(type.unionId, UNDEFINED_T) >= 0 ? [i] : [],
+              );
+              if (optionalParams.length > 0 && promoteHofCallback(arg, optionalParams))
+                changed = true;
+            });
+          }
+        }
         if (
           ts.isCallExpression(node) &&
           (ts.isIdentifier(node.expression) || ts.isPropertyAccessExpression(node.expression))

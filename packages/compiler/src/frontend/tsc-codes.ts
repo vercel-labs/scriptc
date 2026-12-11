@@ -2025,6 +2025,20 @@ const OPINION_ROWS: readonly (readonly [number, Opinion])[] = [
   [1533, LEGACY_REGEX_ESCAPE],
   [1534, LEGACY_REGEX_ESCAPE],
   [1536, LEGACY_REGEX_ESCAPE],
+  // A bigint literal property name (`{ 0n: v }`). TypeScript's grammar
+  // rejects it, but it is ordinary JavaScript: Node evaluates the key with
+  // ToPropertyKey, so a BigInt names its decimal text (`{ 0x10n: v }` stores
+  // "16"). The lowering spells that key (propertyKeyText in
+  // expressions/object-literals.ts); a checked project keeps the diagnostic.
+  [
+    1539,
+    inCheckedJs(
+      CHECKER(
+        "a bigint literal property name is legal JavaScript; Node stores the key's decimal text",
+        ["tests/corpus/js-bigint-property-keys.js"],
+      ),
+    ),
+  ],
   // implicit any (params, variables, elements, this, returns, rest,
   // construct signatures, index reads over shapes with no index signature —
   // typeof globalThis)
@@ -3267,7 +3281,6 @@ const TRIAGE_ROWS: readonly (readonly [number, JsTscCodeTriage])[] = [
   [1533, KEEP(KEEP_GRAMMAR)],
   [1534, KEEP(KEEP_GRAMMAR)],
   [1536, KEEP(KEEP_GRAMMAR)],
-  [1539, KEEP(KEEP_GRAMMAR)],
   [2300, KEEP(KEEP_EARLY_ERROR)],
   [2335, KEEP(KEEP_GRAMMAR)],
   [2337, KEEP(KEEP_GRAMMAR)],

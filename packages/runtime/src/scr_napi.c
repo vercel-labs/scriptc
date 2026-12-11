@@ -225,11 +225,23 @@ static ScrNapiLegacyModule *scr_napi_legacy_modules;
 static SRWLOCK scr_napi_legacy_lock = SRWLOCK_INIT;
 #define SCR_NAPI_LEGACY_LOCK() AcquireSRWLockExclusive(&scr_napi_legacy_lock)
 #define SCR_NAPI_LEGACY_UNLOCK() ReleaseSRWLockExclusive(&scr_napi_legacy_lock)
+static SRWLOCK scr_napi_load_lock = SRWLOCK_INIT;
+#define SCR_NAPI_LOAD_LOCK() AcquireSRWLockExclusive(&scr_napi_load_lock)
+#define SCR_NAPI_LOAD_UNLOCK() ReleaseSRWLockExclusive(&scr_napi_load_lock)
 #else
 static pthread_mutex_t scr_napi_legacy_lock = PTHREAD_MUTEX_INITIALIZER;
 #define SCR_NAPI_LEGACY_LOCK() (void)pthread_mutex_lock(&scr_napi_legacy_lock)
 #define SCR_NAPI_LEGACY_UNLOCK() (void)pthread_mutex_unlock(&scr_napi_legacy_lock)
+static pthread_mutex_t scr_napi_load_lock = PTHREAD_MUTEX_INITIALIZER;
+#define SCR_NAPI_LOAD_LOCK() (void)pthread_mutex_lock(&scr_napi_load_lock)
+#define SCR_NAPI_LOAD_UNLOCK() (void)pthread_mutex_unlock(&scr_napi_load_lock)
 #endif
+/* One load at a time, from dlopen through the registration it runs: a
+ * worker that dlopens the same shared object while another thread's dlopen
+ * is still running its constructor gets the handle without a constructor of
+ * its own, and must not look the handle up before the first thread has
+ * recorded the registration. The load lock makes that whole step atomic;
+ * the registry lock below stays the short critical section for lookups. */
 
 static void scr_napi_throw_to_object(void);
 
@@ -545,6 +557,22 @@ static uint32_t scr_napi_decode_utf8(const unsigned char *p, size_t len, size_t 
   } else {
     *adv = 1;
     return 0xFFFD;
+  }
+  /* V8 narrows the second byte by the lead: U+0800..U+0FFF (E0) takes
+   * A0..BF, the surrogate range's lead ED takes 80..9F, and the highest
+   * planes' F0/F4 take 90..BF / 80..8F. A byte outside that range makes the
+   * lead alone the invalid subpart, so a following continuation byte starts
+   * its own replacement. */
+  if (len >= 2) {
+    unsigned char lo = 0x80, hi = 0xBF;
+    if (b0 == 0xE0) lo = 0xA0;
+    else if (b0 == 0xED) hi = 0x9F;
+    else if (b0 == 0xF0) lo = 0x90;
+    else if (b0 == 0xF4) hi = 0x8F;
+    if (p[1] < lo || p[1] > hi) {
+      *adv = 1;
+      return 0xFFFD;
+    }
   }
   if (len < need) {
     *adv = len; /* the whole truncated run is one replacement */
@@ -2305,8 +2333,16 @@ void scr_process_dlopen(ScrDyn *module, ScrDyn *filename, ScrDyn *flags, double 
    * runs, and every env starts at least at the default (8). */
   uint32_t module_api_version = SCR_NAPI_DEFAULT_MODULE_API_VERSION;
 
+  /* dlopen and the registration its constructor leaves are one atomic step
+   * per process: another worker loading the same shared object waits here
+   * instead of looking up the handle before this thread has recorded it. */
+  bool registered = false;
+  napi_addon_register_func init = NULL;
+  SCR_NAPI_LOAD_LOCK();
   scr_napi_legacy_drop_pending();
   void *handle = scr_napi_dlopen_platform(path, (int)dlopen_flags);
+  if (handle != NULL) init = scr_napi_find_init(handle, &registered);
+  SCR_NAPI_LOAD_UNLOCK();
   if (handle == NULL) {
     const char *error = scr_napi_dlerror();
     size_t len = error == NULL ? 0 : strlen(error);
@@ -2320,8 +2356,6 @@ void scr_process_dlopen(ScrDyn *module, ScrDyn *filename, ScrDyn *flags, double 
     scr_dyn_release(exports);
     return;
   }
-  bool registered = false;
-  napi_addon_register_func init = scr_napi_find_init(handle, &registered);
   if (init == NULL) {
     if (!registered) {
       /* No Node-API registration at all: a raw V8/NAN addon, or a shared

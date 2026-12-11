@@ -183,6 +183,10 @@ describe.skipIf(!hasCompiler)("Node-API addon loading (process.dlopen)", () => {
       expect(text).toContain("p3 prototype array=6 object=6");
       expect(text).toContain("p3 freeze kept=1 seal_del=0 still=1");
       expect(text).toContain("p3 boxed bigint=6 symbol=6");
+      // A second byte outside the lead's range invalidates the lead alone.
+      expect(text).toContain("p2b utf8[3] units=3 fffd fffd 0041");
+      expect(text).toContain("p2b utf8[4] units=3 fffd fffd 0041");
+      expect(text).toContain("p2b utf8[5] units=3 fffd fffd 0041");
     }
   });
 
@@ -242,6 +246,28 @@ describe.skipIf(!hasCompiler)("Node-API addon loading (process.dlopen)", () => {
     expect(compiled.stdout).toBe(
       "driver error TypeError Cannot convert undefined or null to object\n",
     );
+  });
+
+  test("concurrent first loads from several workers register once", async () => {
+    const addon = buildShared("silent.c", "silent");
+    const outDir = join(cacheRoot, "workers");
+    mkdirSync(outDir, { recursive: true });
+    const binary = join(outDir, "workers");
+    const result = await compile(join(fixtureDir, "workers-main.ts"), {
+      outPath: binary,
+      outDir,
+      sanitize,
+      backend: "llvm",
+    });
+    expect(result.ok, JSON.stringify(result.diagnostics ?? [])).toBe(true);
+    if (!result.ok) return;
+    const compiled = run(binary, [], { NAPI_ADDON: addon });
+    const oracle = run(process.execPath, [join(fixtureDir, "workers-main.ts")], {
+      NAPI_ADDON: addon,
+    });
+    expect(compiled.exitCode).toBe(0);
+    expect(compiled.stdout).toBe(oracle.stdout);
+    expect(compiled.stdout).toContain("workers loaded 4");
   });
 
   test("the addon unit is linked and exported only for addon programs", async () => {

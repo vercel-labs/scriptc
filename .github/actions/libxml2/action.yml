@@ -3,7 +3,10 @@ description: >-
   Build the pinned libxml2 the Windows LLVM package's LLVMWindowsManifest
   target links. The package exports that target with libxml2 in its link
   interface but does not ship libxml2 itself, and lld's COFF driver, which the
-  helper links, depends on it. Exports CMAKE_PREFIX_PATH for the helper build.
+  helper links, depends on it. The install tree is written to
+  $RUNNER_TEMP\libxml2 for the caller to upload as an artifact. Every phase is
+  bounded and logged, so a wedged download, extraction or CMake step fails in
+  minutes instead of spending the calling job's minutes.
 runs:
   using: composite
   steps:
@@ -11,47 +14,89 @@ runs:
       shell: pwsh
       run: |
         $ErrorActionPreference = "Stop"
-        $archive = "$env:RUNNER_TEMP\libxml2-2.9.12.tar.xz"
+
+        # Runs one phase with its own deadline. A phase that overruns is killed
+        # with its children (CMake's MSBuild), so the caller learns which phase
+        # stalled instead of watching a silent step until the job's timeout.
+        function Invoke-Capped {
+          param(
+            [Parameter(Mandatory)][string] $Phase,
+            [Parameter(Mandatory)][string] $File,
+            [string[]] $Arguments = @(),
+            [Parameter(Mandatory)][int] $TimeoutSeconds
+          )
+          Write-Host "libxml2: $Phase"
+          $started = [Diagnostics.Stopwatch]::StartNew()
+          $info = New-Object System.Diagnostics.ProcessStartInfo
+          $info.FileName = $File
+          $info.Arguments = (($Arguments | ForEach-Object {
+            if ($_ -match '[\s"]') { '"' + $_ + '"' } else { $_ }
+          }) -join ' ')
+          $info.UseShellExecute = $false
+          $process = [System.Diagnostics.Process]::Start($info)
+          if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
+            Write-Host "libxml2: $Phase did not finish within $TimeoutSeconds seconds; stopping it"
+            & taskkill.exe /PID $process.Id /T /F | Out-Null
+            throw "libxml2: $Phase timed out after $TimeoutSeconds seconds"
+          }
+          if ($process.ExitCode -ne 0) {
+            throw "libxml2: $Phase exited $($process.ExitCode)"
+          }
+          Write-Host "libxml2: $Phase done in $([int]$started.Elapsed.TotalSeconds)s"
+        }
+
+        # 2.9.14 rather than 2.9.12: 2.9.12's CMakeLists writes
+        # xmlwin32version.h from a template the release tarball does not ship,
+        # so its CMake build cannot configure with MSVC at all.
+        $name = "libxml2-2.9.14.tar.xz"
+        $archive = "$env:RUNNER_TEMP\$name"
         if (-not (Test-Path $archive)) {
-          curl.exe -fL --retry 4 --retry-delay 30 -o $archive https://download.gnome.org/sources/libxml2/2.9/libxml2-2.9.12.tar.xz
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Invoke-Capped -Phase "download $name" -File "curl.exe" -TimeoutSeconds 300 `
+            -Arguments @("-fL", "--retry", "4", "--retry-delay", "30", "-o", $archive,
+              "https://download.gnome.org/sources/libxml2/2.9/$name")
         }
         # Checked against scripts/toolchain.sha256 before anything unpacks it.
-        bash scripts/verify-toolchain.sh $archive libxml2-2.9.12.tar.xz
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        tar.exe -xJf $archive -C $env:RUNNER_TEMP
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        $source = "$env:RUNNER_TEMP\libxml2-2.9.12"
+        Invoke-Capped -Phase "verify $name" -File (Get-Command bash).Source -TimeoutSeconds 120 `
+          -Arguments @("scripts/verify-toolchain.sh", $archive, $name)
+        Invoke-Capped -Phase "extract $name" -File (Get-Command tar.exe).Source -TimeoutSeconds 120 `
+          -Arguments @("-xJf", $archive, "-C", $env:RUNNER_TEMP)
+
+        $source = "$env:RUNNER_TEMP\libxml2-2.9.14"
         $build = "$env:RUNNER_TEMP\libxml2-build"
         $prefix = "$env:RUNNER_TEMP\libxml2"
         # The same options the LLVM release build uses, so the headers and
         # symbols LLVMWindowsManifest was compiled against are all present.
-        cmake -S $source -B $build -A x64 `
-          -DBUILD_SHARED_LIBS=OFF `
-          -DLIBXML2_WITH_C14N=OFF -DLIBXML2_WITH_CATALOG=OFF `
-          -DLIBXML2_WITH_DEBUG=OFF -DLIBXML2_WITH_DOCB=OFF `
-          -DLIBXML2_WITH_FTP=OFF -DLIBXML2_WITH_HTML=OFF `
-          -DLIBXML2_WITH_HTTP=OFF -DLIBXML2_WITH_ICONV=OFF `
-          -DLIBXML2_WITH_ICU=OFF -DLIBXML2_WITH_ISO8859X=OFF `
-          -DLIBXML2_WITH_LEGACY=OFF -DLIBXML2_WITH_LZMA=OFF `
-          -DLIBXML2_WITH_MEM_DEBUG=OFF -DLIBXML2_WITH_MODULES=OFF `
-          -DLIBXML2_WITH_OUTPUT=ON -DLIBXML2_WITH_PATTERN=OFF `
-          -DLIBXML2_WITH_PROGRAMS=OFF -DLIBXML2_WITH_PUSH=OFF `
-          -DLIBXML2_WITH_PYTHON=OFF -DLIBXML2_WITH_READER=OFF `
-          -DLIBXML2_WITH_REGEXPS=OFF -DLIBXML2_WITH_RUN_DEBUG=OFF `
-          -DLIBXML2_WITH_SAX1=ON -DLIBXML2_WITH_SCHEMAS=OFF `
-          -DLIBXML2_WITH_SCHEMATRON=OFF -DLIBXML2_WITH_TESTS=OFF `
-          -DLIBXML2_WITH_THREADS=ON -DLIBXML2_WITH_THREAD_ALLOC=OFF `
-          -DLIBXML2_WITH_TREE=ON -DLIBXML2_WITH_VALID=OFF `
-          -DLIBXML2_WITH_WRITER=OFF -DLIBXML2_WITH_XINCLUDE=OFF `
-          -DLIBXML2_WITH_XPATH=OFF -DLIBXML2_WITH_XPTR=OFF `
-          -DLIBXML2_WITH_ZLIB=OFF `
-          -DCMAKE_INSTALL_PREFIX=$prefix
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        cmake --build $build --config Release --target install
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $configure = @(
+          "-S", $source, "-B", $build, "-A", "x64",
+          "-DBUILD_SHARED_LIBS=OFF",
+          "-DLIBXML2_WITH_C14N=OFF", "-DLIBXML2_WITH_CATALOG=OFF",
+          "-DLIBXML2_WITH_DEBUG=OFF", "-DLIBXML2_WITH_DOCB=OFF",
+          "-DLIBXML2_WITH_FTP=OFF", "-DLIBXML2_WITH_HTML=OFF",
+          "-DLIBXML2_WITH_HTTP=OFF", "-DLIBXML2_WITH_ICONV=OFF",
+          "-DLIBXML2_WITH_ICU=OFF", "-DLIBXML2_WITH_ISO8859X=OFF",
+          "-DLIBXML2_WITH_LEGACY=OFF", "-DLIBXML2_WITH_LZMA=OFF",
+          "-DLIBXML2_WITH_MEM_DEBUG=OFF", "-DLIBXML2_WITH_MODULES=OFF",
+          "-DLIBXML2_WITH_OUTPUT=ON", "-DLIBXML2_WITH_PATTERN=OFF",
+          "-DLIBXML2_WITH_PROGRAMS=OFF", "-DLIBXML2_WITH_PUSH=OFF",
+          "-DLIBXML2_WITH_PYTHON=OFF", "-DLIBXML2_WITH_READER=OFF",
+          "-DLIBXML2_WITH_REGEXPS=OFF", "-DLIBXML2_WITH_RUN_DEBUG=OFF",
+          "-DLIBXML2_WITH_SAX1=ON", "-DLIBXML2_WITH_SCHEMAS=OFF",
+          "-DLIBXML2_WITH_SCHEMATRON=OFF", "-DLIBXML2_WITH_TESTS=OFF",
+          "-DLIBXML2_WITH_THREADS=ON", "-DLIBXML2_WITH_THREAD_ALLOC=OFF",
+          "-DLIBXML2_WITH_TREE=ON", "-DLIBXML2_WITH_VALID=OFF",
+          "-DLIBXML2_WITH_WRITER=OFF", "-DLIBXML2_WITH_XINCLUDE=OFF",
+          "-DLIBXML2_WITH_XPATH=OFF", "-DLIBXML2_WITH_XPTR=OFF",
+          "-DLIBXML2_WITH_ZLIB=OFF",
+          "-DCMAKE_INSTALL_PREFIX=$prefix"
+        )
+        $cmake = (Get-Command cmake).Source
+        Invoke-Capped -Phase "configure" -File $cmake -Arguments $configure -TimeoutSeconds 600
+        Invoke-Capped -Phase "build" -File $cmake -TimeoutSeconds 1200 `
+          -Arguments @("--build", $build, "--config", "Release", "--target", "install")
+
         $config = Get-ChildItem (Join-Path $prefix "lib\cmake") -Recurse -Filter libxml2-config.cmake |
           Select-Object -First 1
-        if (-not $config) { throw "libxml2 did not install its CMake package" }
+        if (-not $config) { throw "libxml2: the install tree has no libxml2-config.cmake" }
+        Write-Host "libxml2: installed $prefix"
         "CMAKE_PREFIX_PATH=$($prefix -replace '\\', '/')" |
           Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8

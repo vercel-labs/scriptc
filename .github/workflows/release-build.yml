@@ -46,12 +46,15 @@ jobs:
     timeout-minutes: 5
     outputs:
       platforms: ${{ steps.platforms.outputs.platforms }}
+      windows: ${{ steps.platforms.outputs.windows }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.ref }}
       - id: platforms
-        run: echo "platforms=$(jq -c . .github/release-platforms.json)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "platforms=$(jq -c . .github/release-platforms.json)" >> "$GITHUB_OUTPUT"
+          echo "windows=$(jq -r 'any(.[]; .platform == "windows-x64")' .github/release-platforms.json)" >> "$GITHUB_OUTPUT"
 
   # Collects the native compiler's function layout on this commit
   # (scripts/refresh-cli-layout.mjs), then its profile with that layout
@@ -176,12 +179,39 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+  # The Windows LLVM package exports LLVMWindowsManifest with a libxml2
+  # dependency it does not ship, and lld's COFF driver links it. This job
+  # builds that static libxml2 on its own, so a slow configure spends its own
+  # minutes and not the Windows pack's; the pack job takes the install tree
+  # from the libxml2-windows-x64 artifact.
+  libxml2:
+    name: Build static libxml2 (Windows)
+    needs: plan
+    if: needs.plan.outputs.windows == 'true'
+    runs-on: windows-2022
+    # The action bounds each phase; this bounds the job as a whole.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: ./.github/actions/libxml2
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: libxml2-windows-x64
+          path: ${{ runner.temp }}/libxml2
+          retention-days: 7
+          if-no-files-found: error
+
   # Each platform's LLVM helper and runtime pack, which do not use the
   # compiler profile. They upload as packs-<platform> (a tarball, which keeps
   # the executables' modes) for that platform's cli job.
   packs:
     name: Build helper and runtime pack (${{ matrix.platform }})
-    needs: plan
+    needs: [plan, libxml2]
+    # Runs after the libxml2 job completes, including when it failed or was
+    # skipped: only the Windows leg then fails, on the artifact it needs.
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
@@ -245,10 +275,19 @@ jobs:
         run: |
           printf 'supportedArchitectures:\n  libc: [current, musl]\n' >> pnpm-workspace.yaml
       - run: pnpm install --frozen-lockfile
-      # The Windows LLVM package exports LLVMWindowsManifest with a libxml2
-      # dependency it does not ship, and lld's COFF driver links it.
-      - uses: ./.github/actions/libxml2
+      # The Windows helper links lld's COFF driver, which pulls in
+      # LLVMWindowsManifest and the static libxml2 the job above builds.
+      - name: Download static libxml2 (Windows)
         if: matrix.platform == 'windows-x64'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: libxml2-windows-x64
+          path: ${{ runner.temp }}/libxml2
+      - name: Point the Windows helper at the static libxml2
+        if: matrix.platform == 'windows-x64'
+        shell: pwsh
+        run: |
+          "CMAKE_PREFIX_PATH=$($env:RUNNER_TEMP -replace '\\', '/')/libxml2" >> $env:GITHUB_ENV
       - name: Build native packages (POSIX)
         if: matrix.platform != 'windows-x64'
         run: |

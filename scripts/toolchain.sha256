@@ -29,4 +29,4 @@ aba9ced2dee8d27fecca3dc7feb1a7f9a52caefa1eb46f3271ea66b6e0e6953f  actionlint_1.7
 5b44c3bc2255115c9b69e30efc0fecdf498fdb63c5d58e17084fd5f16324c644  actionlint_1.7.12_darwin_amd64.tar.gz
 
 # https://download.gnome.org/sources/libxml2/2.9/ (the release tarball's published .sha256sum)
-28a92f6ab1f311acf5e478564c49088ef0ac77090d9c719bbc5d518f1fe62eb9  libxml2-2.9.12.tar.xz
+60d74a257d1ccec0475e749cba2f21559e48139efba6ff28224357c7c798dfee  libxml2-2.9.14.tar.xz

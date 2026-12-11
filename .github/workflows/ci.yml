@@ -2303,6 +2303,9 @@ jobs:
       - run: pnpm install --frozen-lockfile --package-import-method=copy
       # Zig builds the helper package's comptime evaluator and the runtime pack.
       - uses: ./.github/actions/zig
+      # The helper links lld's COFF driver, which pulls in LLVMWindowsManifest
+      # and the static libxml2 the LLVM package does not ship.
+      - uses: ./.github/actions/libxml2
       - name: Build Windows helper
         run: pnpm --filter @scriptc/llvm-win32-x64-msvc build:native
       - uses: ./.github/actions/icu-downloads

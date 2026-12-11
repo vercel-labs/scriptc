@@ -275,13 +275,16 @@ describe("reachability", () => {
     ]);
   });
 
-  test("code generation from strings does not island a package", () => {
+  test("code generation from strings is a would-be runtime island", () => {
+    // The build compiles the package and warns per site (SC6010: it throws
+    // EvalError where it runs), but Node compiles the code there, so the
+    // package still needs to run in an island to match Node.
     const r = build({
       modules: [mod(null, "/app/main.ts"), codeFromString("g")],
       edges: [edge(null, "g")],
     });
-    expect(r.islands).toEqual([]);
-    expect(r.packages.map((p) => [p.package, p.status])).toEqual([["g", "native"]]);
+    expect(r.islands.map((i) => [i.package, i.class])).toEqual([["g", "runtime"]]);
+    expect(r.packages).toEqual([]);
   });
 
   test("with islands off, a marked user module is SC8002 and keeps the user JavaScript rules", () => {

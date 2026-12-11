@@ -1,0 +1,8 @@
+timers-promises-interval-shorthand-ref.ts:9:54 - error SC2020: 'timers/promises setInterval shorthand ref option' is part of the standard library types but has no scriptc lowering yet
+
+   8 |   const ref = false;
+   9 |   for await (const value of setInterval(1, "tick", { ref })) {
+     |                                                      ^~~
+  10 |     console.log(value);
+
+  hint: write the option as { ref: value }

@@ -89,6 +89,14 @@ static void scr_host_loop_init_misuse(int32_t status) {
   scr_trap_fmt("scriptc: host-loop init misuse (status %d)\n", (int)status);
 }
 
+/* Pump entry: the host calls this once per session on the thread that will
+ * own the instance. It records that thread as the sole caller for every
+ * later entry, tears down any previous session (including a shutdown), runs
+ * the module's reset/init body, and answers SCRIPTC_LOOP_WORK when the pump
+ * already has runnable work (timers, ticks, or microtasks) or
+ * SCRIPTC_LOOP_IDLE when the host may sleep until its next deadline/wakeup.
+ * Negative SCRIPTC_LOOP_E_* answers are misuse and leave the instance
+ * untouched. */
 int32_t scr_host_loop_init(void (*init)(void), const char *symbol) {
   if (scr_library_poisoned_check()) return SCRIPTC_LOOP_E_POISONED;
   uint32_t state = scr_host_loop_load_state();
@@ -152,6 +160,10 @@ int32_t scr_host_loop_step(const char *symbol, double budget_ms) {
   return scr_loop_host_has_runnable() ? SCRIPTC_LOOP_WORK : SCRIPTC_LOOP_IDLE;
 }
 
+/* Sleep hint for a host that has just seen IDLE from step: answers WORK
+ * with out_ms=0 when something is already runnable, otherwise IDLE with
+ * the earliest timer deadline in milliseconds (>= 0), or -1 when no timer
+ * exists and the host should block on poll_fds/wait_handles until woken. */
 int32_t scr_host_loop_next_deadline(const char *symbol, double *out_ms) {
   if (out_ms == NULL) return SCRIPTC_LOOP_E_INVALID;
   int32_t status = scr_host_loop_lifecycle();
@@ -202,6 +214,13 @@ int32_t scr_host_loop_wait_handles(void **handles, size_t cap, size_t *out_count
   return SCRIPTC_LOOP_IDLE;
 }
 
+/* Stops the current session from its owner thread. The state is published
+ * SHUTDOWN before teardown so a concurrent cross-thread settlement is
+ * dropped instead of enqueued; the pump then unwinds suspended fibers,
+ * drops timers/queues, and clears the owner so a later loop_init opens a
+ * fresh instance. Shutdown is idempotent and returns IDLE; uninitialized
+ * loops, reentrant calls, and foreign threads get the usual negative
+ * SCRIPTC_LOOP_E_* answers. */
 int32_t scr_host_loop_shutdown(const char *symbol) {
   if (scr_library_poisoned_check()) return 0;
   uint32_t state = scr_host_loop_load_state();

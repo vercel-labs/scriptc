@@ -581,6 +581,7 @@ const DYN_INVOKE_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "dyn.stdlibPrototype",
   "dyn.dataViewPrototype",
   "dyn.defineProperty",
+  "dyn.reflectDefineProperty",
   "dyn.definePropertyShapes",
   "handle.propsDefineProps",
   // The table's member test reads inherited prototype members through
@@ -1675,6 +1676,7 @@ const FN_OWN_MEMBER_NAMES: ReadonlySet<string> = new Set([
  * name is the second argument. */
 const FN_MEMBER_KEY_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   "dyn.defineProperty",
+  "dyn.reflectDefineProperty",
   "dyn.definePropertyShapes",
   "dyn.keyDelete",
   "dyn.keyDeleteComputed",

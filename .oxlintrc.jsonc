@@ -18,6 +18,8 @@
     "tests/test262/**",
     "benchmarks/**",
     "examples/**",
+    "frontends/**",
+    "conformance/**",
   ],
   "rules": {
     // Sparse capacity and snapshot iteration are intentional; review these rewrites manually.
@@ -391,6 +393,7 @@
         "packages/compiler/src/backend/may-throw.test.ts",
         "packages/compiler/src/backend/stack-observations.test.ts",
         "packages/compiler/src/backend/tree-classes.test.ts",
+        "packages/compiler/src/backend/unused-module-inits.test.ts",
         "packages/compiler/src/ir/**",
         "packages/compiler/src/library/*.test.ts",
         "packages/compiler/test/**",

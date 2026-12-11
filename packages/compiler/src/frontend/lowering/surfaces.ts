@@ -4098,7 +4098,7 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
       id: "node-builtin.process.hrtime",
       kind: "node-builtin",
       name: "process.hrtime",
-      fns: ["process.hrtimeValue"],
+      fns: ["process.hrtimeValue", "process.hrtimeBigInt"],
       note: "native monotonic tuple clock and bigint member; direct calls and stored JavaScript callable values",
     },
     {

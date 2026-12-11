@@ -62,8 +62,11 @@ export function programMentionsMutableBuffers(lowerer: Lowerer): boolean {
     const text = ts.carriedSourceText(sf);
     if (
       !text.includes("WebAssembly") &&
-      (!jsSource ||
-        (!text.includes("transfer") && !text.includes("resize") && !text.includes("grow")))
+      !(
+        jsSource &&
+        (text.includes("transfer") || text.includes("resize") || text.includes("grow"))
+      ) &&
+      !text.includes("postMessage")
     )
       continue;
     let found = false;
@@ -96,8 +99,55 @@ export function programMentionsMutableBuffers(lowerer: Lowerer): boolean {
         return false;
       }
     };
+    /* A worker/port postMessage with a transfer list can detach an
+     * ArrayBuffer the program hands it. The call's own lowering arms the
+     * fact, but that runs in source order: a typed array callback lowered
+     * earlier (it is asked for its element reads when its call is lowered)
+     * keeps the non-mutable form. The transfer list is visible in the
+     * syntax, so settle the fact here, before any body lowers. A list of
+     * only MessagePorts, an empty list or no list leaves the unit out; a
+     * form this scan cannot prove empty is armed, which costs only this
+     * program's invariant metadata. */
+    const mayTransfer = (call: ts.CallExpression): boolean => {
+      if (call.arguments.nodes.length < 2) return false;
+      const list = call.arguments.nodes[1];
+      if (list === undefined) return false;
+      if (list.kind === ts.SyntaxKind.NullKeyword) return false;
+      if (ts.isIdentifier(list) && list.text === "undefined") return false;
+      return !(ts.isArrayLiteralExpression(list) && list.elements.nodes.length === 0);
+    };
+    const callsPostMessage = (callee: ts.Expression): boolean => {
+      const skip = (node: ts.Expression): ts.Expression => {
+        let current = node;
+        while (
+          ts.isParenthesizedExpression(current) ||
+          ts.isAsExpression(current) ||
+          ts.isNonNullExpression(current)
+        )
+          current = current.expression;
+        return current;
+      };
+      const target = skip(callee);
+      if (ts.isPropertyAccessExpression(target)) return target.name.text === "postMessage";
+      return (
+        ts.isElementAccessExpression(target) &&
+        ts.isStringLiteralLike(target.argumentExpression) &&
+        target.argumentExpression.text === "postMessage"
+      );
+    };
     const visit = (node: ts.Node): void => {
       if (found) return;
+      /* A bound postMessage carries its transfer list to the later call, so
+       * any `x.postMessage.bind(...)` also links the buffer unit. */
+      if (ts.isCallExpression(node)) {
+        if (callsPostMessage(node.expression) && mayTransfer(node)) found = true;
+        else if (
+          ts.isPropertyAccessExpression(node.expression) &&
+          node.expression.name.text === "bind" &&
+          callsPostMessage(node.expression.expression)
+        )
+          found = true;
+      }
       if (jsSource) {
         if (ts.isPropertyAccessExpression(node)) {
           // A WRITE to the member (`exports.grow = ...`) is not a buffer

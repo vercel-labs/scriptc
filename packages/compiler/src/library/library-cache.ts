@@ -176,15 +176,19 @@ const BOOLEAN_NATIVE_KEYS = [
   "bigintBytes",
   "mutableBuffers",
   "fnMemberProps",
-  "dynAsync",
-  "fspAsync",
 ] as const satisfies readonly (keyof EarlyLibraryNativeFeatures)[];
 
 function validNativeFeatures(value: unknown): value is EarlyLibraryNativeFeatures {
   return validSharedNativeFeatures<EarlyLibraryNativeFeatures>(
     value,
     BOOLEAN_NATIVE_KEYS,
-    (native) => native.buildId === undefined || /^[0-9a-f]{16}$/.test(native.buildId),
+    (native) =>
+      (native.buildId === undefined || /^[0-9a-f]{16}$/.test(native.buildId)) &&
+      // Absent is the async_free formats' stamp (and every stamp written
+      // before the host-loop flavor): no library that reaches the unit was
+      // built, which is the same as false.
+      (native.dynAsync === undefined || typeof native.dynAsync === "boolean") &&
+      (native.fspAsync === undefined || typeof native.fspAsync === "boolean"),
   );
 }
 

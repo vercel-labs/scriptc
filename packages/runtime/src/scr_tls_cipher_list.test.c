@@ -1,8 +1,11 @@
 /* The TLS cipher-string parser against OpenSSL's own rules. Prints the
- * parsed TLS 1.2 suite order (OpenSSL's spellings) and the @SECLEVEL the
- * string carries, or "error <code>" for a refused string. The runner
+ * parsed TLS 1.2 suite order (OpenSSL's spellings), the @SECLEVEL the string
+ * carries, and how many of OpenSSL's table suites that level leaves active, or
+ * "error <code>" for a refused string. The runner
  * compares the order with `openssl ciphers -v` and the refusal with
- * OpenSSL's invalid-command error.
+ * OpenSSL's invalid-command error. A rule with a '+' is compared the same
+ * way, so the suites the intersection selects -- and the rules that follow
+ * it -- have to match OpenSSL's.
  *
  * Only the parser is linked: function sections drop the rest of the TLS
  * unit, and the mbedTLS suite lookup (which the parser falls back to its own
@@ -32,9 +35,11 @@ const mbedtls_x509_crt_profile mbedtls_x509_crt_profile_default = {
   0,
 };
 
-bool scr_tls_cipher_list_test(const char *text, size_t len, int **ids, size_t *n, int *level);
+bool scr_tls_cipher_list_test(const char *text, size_t len, int **ids, size_t *n, int *level,
+                              size_t *open_suites);
 void scr_tls_level_policy_test(int level, mbedtls_x509_crt_profile *profile,
                                const uint16_t **groups, const uint16_t **sig_algs);
+const char *scr_tls_negotiated_cipher_test(int id, const char **version);
 
 static const struct {
   int id;
@@ -72,8 +77,42 @@ static bool has_sig(const uint16_t *sig_algs, uint16_t id) {
   return false;
 }
 
+/* The suites getCipher() must name: the cipher-suite table's rows the engine
+ * offers (their mbedTLS ids), then the TLS 1.2 CBC suites mbedTLS negotiates
+ * while the parser table keeps them id-less, then an id no suite has.
+ * Prints "<OpenSSL name> <OpenSSL version>" per id. */
+static const int GET_CIPHER_IDS[] = {
+  MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+  MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+  MBEDTLS_TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+  MBEDTLS_TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+  MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+  MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+  MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA,
+  MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
+  MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA,
+  MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+  MBEDTLS_TLS_RSA_WITH_AES_256_GCM_SHA384,
+  MBEDTLS_TLS_RSA_WITH_AES_128_GCM_SHA256,
+  MBEDTLS_TLS_RSA_WITH_AES_256_CBC_SHA,
+  MBEDTLS_TLS_RSA_WITH_AES_128_CBC_SHA,
+  MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256,
+  MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384,
+  MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256,
+  MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384,
+  0,
+};
+
 int main(int argc, char **argv) {
   if (argc < 2) return 2;
+  if (strcmp(argv[1], "--get-cipher") == 0) {
+    for (size_t i = 0; i < sizeof GET_CIPHER_IDS / sizeof *GET_CIPHER_IDS; i++) {
+      const char *version = NULL;
+      const char *name = scr_tls_negotiated_cipher_test(GET_CIPHER_IDS[i], &version);
+      printf("%s %s\n", name != NULL ? name : "unmapped", version != NULL ? version : "-");
+    }
+    return 0;
+  }
   if (strcmp(argv[1], "--policy") == 0 && argc >= 3) {
     mbedtls_x509_crt_profile profile;
     const uint16_t *groups = NULL;
@@ -111,9 +150,9 @@ int main(int argc, char **argv) {
     return 0;
   }
   int *ids = NULL;
-  size_t n = 0;
+  size_t n = 0, open_suites = 0;
   int level = -1;
-  if (!scr_tls_cipher_list_test(argv[1], strlen(argv[1]), &ids, &n, &level)) {
+  if (!scr_tls_cipher_list_test(argv[1], strlen(argv[1]), &ids, &n, &level, &open_suites)) {
     ScrExcCell *cell = scr_exc_current_cell();
     printf("error");
     if (cell != NULL && cell->kind == SCR_EXC_OBJ) {
@@ -123,7 +162,7 @@ int main(int argc, char **argv) {
     printf("\n");
     return 0;
   }
-  printf("level %d\n", level);
+  printf("level %d open %zu\n", level, open_suites);
   for (size_t i = 0; i < n; i++) {
     const char *name = NULL;
     for (size_t k = 0; k < sizeof NAMES / sizeof *NAMES; k++)

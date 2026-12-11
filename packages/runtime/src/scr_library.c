@@ -548,6 +548,20 @@ void scr_library_bytes_out(ScrBytes *b, const uint8_t **out, size_t *out_len) {
   *out_len = b->len;
 }
 
+#if defined(SCR_LIB) && defined(SCR_HOST_LOOP)
+/* The host-loop export epilogue copies a returned bytes value before the
+ * return checkpoint runs. The checkpoint's microtasks can transfer or
+ * resize the returned view's ArrayBuffer, moving the storage out from
+ * under the pointer the host is about to receive; this snapshot owns
+ * plain storage the object-model registry cannot move. A view already
+ * detached when it reaches the boundary is a host-contract fault. */
+ScrBytes *scr_library_bytes_snapshot(ScrBytes *b) {
+  if (!scr_bytes_view_usable(b))
+    scr_trap("scriptc: library export returned a detached bytes view\n");
+  return scr_bytes_copy(b);
+}
+#endif
+
 ScrStr *scr_library_cstr_in(const char *p, const char *trap_msg) {
   if (p == NULL) scr_trap(trap_msg);
   return scr_str_from_utf8_lossy((const uint8_t *)p, strlen(p));

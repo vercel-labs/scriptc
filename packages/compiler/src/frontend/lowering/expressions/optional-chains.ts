@@ -595,10 +595,10 @@ export function lowerOptionalChain(
   const def =
     receiver.type.kind === "union" ? lowerer.unions.get(receiver.type.unionId) : undefined;
   if (!def || !def.arms.some(isUnitType)) {
-    // Never nullish: `?.` IS `.` — re-dispatch the plain lowering. The
-    // receiver subtree above is discarded (lowering is pure IR
-    // construction); the fresh dispatch lowers it again in place. The
-    // checker may still SPELL the receiver nullable while the lowering
+    // Never nullish: `?.` IS `.` — re-dispatch the plain lowering, handing
+    // it the receiver lowered above (registered below) instead of lowering
+    // that subtree a second time. The checker may still SPELL the receiver
+    // nullable while the lowering
     // answers the plain value (`process.getuid?.()` is the POSIX
     // number), so narrow the node too — downstream receiver-typed
     // dispatch must agree with the lowered value, not the spelling.
@@ -634,9 +634,22 @@ export function lowerOptionalChain(
       )
         break;
     }
+    // Reuse the receiver already lowered above instead of lowering its
+    // subtree a second time: `lowerExprInner` answers `chainRecvByNode` for
+    // the guarded node before any other dispatch. Without this, a nested
+    // shape (`f(f(0)?.g())?.g()`) lowered every inner subtree twice per
+    // level — exponential frontend work that only the per-statement budget
+    // bounded. The plain dispatch consumes the same IR value the optional
+    // receiver path held (the unboxed one, exactly as a plain `?.`-as-`.`
+    // lowering builds it); the substituted value appears in the result tree
+    // once, since the speculative receiver result is discarded here.
+    const previousReceiver = lowerer.chainRecvByNode.get(recvNode);
+    lowerer.chainRecvByNode.set(recvNode, loweredReceiver);
     try {
       return lowerer.lowerExpr(expr);
     } finally {
+      if (previousReceiver) lowerer.chainRecvByNode.set(recvNode, previousReceiver);
+      else lowerer.chainRecvByNode.delete(recvNode);
       lowerer.chainHandled.delete(dotNode);
       for (const node of narrowedNodes) lowerer.chainNarrowedType.delete(node);
     }

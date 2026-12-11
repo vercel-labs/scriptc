@@ -3,6 +3,7 @@ import {
   toolchainEnvironmentFingerprint,
 } from "../toolchain-environment.js";
 import { isMobileTarget } from "../target-platform.js";
+import { clangOptimizationFlag } from "../optimization.js";
 import { createHash } from "node:crypto";
 import { chmod, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { availableParallelism, tmpdir } from "node:os";
@@ -1227,7 +1228,7 @@ export async function compileCInternal(
     ...(opts.workers ? ["-DSCR_WORKERS"] : []),
     ...(sanitize
       ? ["-O1", SANITIZER_FLAG, "-DSCR_RC_AUDIT"]
-      : [optimization === "dev" ? "-O0" : "-O2"]),
+      : [clangOptimizationFlag(optimization)]),
     ...executableSectionFlags.compile,
     ...runtimeDefineArgs(opts),
     "-fno-math-errno",
@@ -1312,7 +1313,7 @@ export async function compileCInternal(
     ...(opts.workers ? ["-DSCR_WORKERS"] : []),
     ...(sanitize
       ? ["-O1", SANITIZER_FLAG, "-DSCR_RC_AUDIT"]
-      : [optimization === "dev" ? "-O0" : "-O2"]),
+      : [clangOptimizationFlag(optimization)]),
     ...executableSectionFlags.compile,
     ...runtimeDefineArgs(opts),
     "-fno-math-errno",

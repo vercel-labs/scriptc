@@ -291,10 +291,31 @@ describe("host-loop work readiness (P1 fix)", () => {
   });
 });
 
-describe("host-loop dynamic promises (P1 review fix)", () => {
-  test("then/catch/finally on a checked-dynamic promise run on the pump", async () => {
+describe("host-loop dynamic promises (security hold)", () => {
+  test("checked-dynamic promise reactions stay refused until reaction contexts are traced", async () => {
     const dir = join(fixtureRoot, "host-loop-dyn-promise");
     const outDir = mkdtempSync(join(tmpdir(), "scriptc-hdp-"));
+    const profile = JSON.parse(readFileSync(join(dir, "profile.json"), "utf8")) as {
+      entry: string;
+    };
+    profile.entry = join(dir, profile.entry);
+    const profilePath = join(outDir, "profile.json");
+    writeFileSync(profilePath, JSON.stringify(profile, null, 2));
+    const result = await compileLibrary({ profilePath, outDir, sanitize: true });
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.diagnostics.map((d) => d.code)).toContain("SC4005");
+      expect(result.diagnostics.map((d) => d.message).join("\n")).toContain(
+        "checked-dynamic async surface",
+      );
+    }
+  });
+});
+
+describe("host-loop generator teardown (security fix)", () => {
+  test("shutdown unwinds an abandoned suspended generator instead of resuming it as a fiber", async () => {
+    const dir = join(fixtureRoot, "host-loop-generator-abandon");
+    const outDir = mkdtempSync(join(tmpdir(), "scriptc-hga-"));
     const profile = JSON.parse(readFileSync(join(dir, "profile.json"), "utf8")) as {
       entry: string;
     };
@@ -319,20 +340,54 @@ describe("host-loop dynamic promises (P1 review fix)", () => {
     const run = spawnSync(bin, [], { encoding: "utf8", timeout: 60_000 });
     expect(run.stderr).toBe("");
     expect(run.status).toBe(0);
-    expect(run.stdout).toBe("then:7\ncaught:Error: boom\nrecovered:bad\ndone\n");
+    expect(run.stdout).toBe("done\n");
   });
 });
 
-describe("host-loop generator teardown (security fix)", () => {
-  test("shutdown unwinds an abandoned suspended generator instead of resuming it as a fiber", async () => {
-    const dir = join(fixtureRoot, "host-loop-generator-abandon");
-    const outDir = mkdtempSync(join(tmpdir(), "scriptc-hga-"));
+describe("host-loop bytes return (security fix)", () => {
+  test("a checkpoint transfer of the returned buffer cannot free the host's bytes", async () => {
+    const dir = join(fixtureRoot, "host-loop-export-transfer");
+    const outDir = mkdtempSync(join(tmpdir(), "scriptc-het-"));
     const profile = JSON.parse(readFileSync(join(dir, "profile.json"), "utf8")) as {
       entry: string;
     };
     profile.entry = join(dir, profile.entry);
     const profilePath = join(outDir, "profile.json");
     writeFileSync(profilePath, JSON.stringify(profile, null, 2));
+    const result = await compileLibrary({ profilePath, outDir, sanitize: false });
+    if (!result.ok) {
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const bin = join(outDir, "probe");
+    execFileSync("clang", [
+      "-std=c11",
+      "-fsanitize=address",
+      "-g",
+      join(dir, "probe.c"),
+      result.archivePath,
+      "-lm",
+      "-o",
+      bin,
+    ]);
+    const run = spawnSync(bin, [], { encoding: "utf8", timeout: 60_000 });
+    expect(run.stderr).toBe("");
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe("len:8 first:42 last:7\n");
+  });
+});
+
+describe("host-loop sanitized archive dependencies", () => {
+  test("the dynamic invoke unit links without a dynamic promise", async () => {
+    const dir = join(fixtureRoot, "host-loop-dyn-invoke");
+    const outDir = mkdtempSync(join(tmpdir(), "scriptc-hdi-"));
+    const profile = JSON.parse(readFileSync(join(dir, "profile.json"), "utf8")) as {
+      entry: string;
+    };
+    profile.entry = join(dir, profile.entry);
+    const profilePath = join(outDir, "profile.json");
+    writeFileSync(profilePath, JSON.stringify(profile, null, 2));
+    // The sanitized source lane is the archive shape that used to pull
+    // scr_dyn_invoke.o without scr_async_dyn.o.
     const result = await compileLibrary({ profilePath, outDir, sanitize: true });
     if (!result.ok) {
       throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));

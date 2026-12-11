@@ -125,10 +125,13 @@ static void frame_fields(const ScrStackFrame *frame, const char **name, size_t *
     *name = rest;
     *name_len = name_end;
   } else {
-    /* A bare positioned text frame: the whole text names the script. */
+    /* A bare text frame (top-level code): it has no function name — the
+     * whole text names the script (with its position when one is present).
+     * Answering the text as the name would report `app.py` as the
+     * function. */
     call_site_where(rest, rest_len, &script_part_len, &parsed_line, &parsed_column);
-    *name = rest;
-    *name_len = (size_t)(rest + script_part_len - rest);
+    *name = "";
+    *name_len = 0;
   }
   *script = inner;
   *script_len = script_part_len;

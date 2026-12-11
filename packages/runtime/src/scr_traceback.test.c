@@ -34,6 +34,16 @@ int main(void) {
   scr_stack_leave(&inner);
   scr_stack_leave(&outer);
 
+  /* A top-level bare frame names the script, never the function. */
+  ScrStackFrame top;
+  scr_stack_enter(&top, "at app.py:12:5");
+  const char *top_frame[] = {"", "app.py", "12", "5"};
+  check("top-level positioned frame", scr_traceback_capture(), top_frame, 1);
+  top.text = "plain text";
+  const char *plain[] = {"", "plain text", "0", "0"};
+  check("top-level unpositioned frame", scr_traceback_capture(), plain, 1);
+  scr_stack_leave(&top);
+
   ScrStackFrame structured;
   scr_stack_enter(&structured, "");
   structured.fn = "pkg.helper";

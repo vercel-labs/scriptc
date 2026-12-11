@@ -291,52 +291,53 @@ export function classPrototypeData(
       info.prototypeOriginals ??= new Map();
       info.prototypeOriginals.set(method, originalId);
       const definesSlot = !fullView || installed;
-      const descriptor: IrExpr | null = definesSlot ? {
-        kind: "dynObjLit",
-        fields: [
-          {
-            key: { kind: "strLit", value: "value", type: STRING, loc },
-            value: varRef(originalId, DYN, loc),
-          },
-          {
-            key: { kind: "strLit", value: "writable", type: STRING, loc },
-            value: lowerer.coerceToExpected(
+      const descriptor: IrExpr | null = definesSlot
+        ? {
+            kind: "dynObjLit",
+            fields: [
               {
-                kind: "boolLit",
-                value:
-                  info.installedMethodAttributes?.get(method)?.writable ??
-                  !info.installedMethods?.has(method),
-                type: BOOL,
-                loc,
+                key: { kind: "strLit", value: "value", type: STRING, loc },
+                value: varRef(originalId, DYN, loc),
               },
-              DYN,
-            ),
-          },
-          {
-            key: { kind: "strLit", value: "enumerable", type: STRING, loc },
-            value: lowerer.coerceToExpected(
-              { kind: "boolLit", value: false, type: BOOL, loc },
-              DYN,
-            ),
-          },
-          {
-            key: { kind: "strLit", value: "configurable", type: STRING, loc },
-            value: lowerer.coerceToExpected(
               {
-                kind: "boolLit",
-                value:
-                  info.installedMethodAttributes?.get(method)?.configurable ??
-                  !info.installedMethods?.has(method),
-                type: BOOL,
-                loc,
+                key: { kind: "strLit", value: "writable", type: STRING, loc },
+                value: lowerer.coerceToExpected(
+                  {
+                    kind: "boolLit",
+                    value:
+                      info.installedMethodAttributes?.get(method)?.writable ??
+                      !info.installedMethods?.has(method),
+                    type: BOOL,
+                    loc,
+                  },
+                  DYN,
+                ),
               },
-              DYN,
-            ),
-          },
-        ],
-        type: DYN,
-        loc,
-      }
+              {
+                key: { kind: "strLit", value: "enumerable", type: STRING, loc },
+                value: lowerer.coerceToExpected(
+                  { kind: "boolLit", value: false, type: BOOL, loc },
+                  DYN,
+                ),
+              },
+              {
+                key: { kind: "strLit", value: "configurable", type: STRING, loc },
+                value: lowerer.coerceToExpected(
+                  {
+                    kind: "boolLit",
+                    value:
+                      info.installedMethodAttributes?.get(method)?.configurable ??
+                      !info.installedMethods?.has(method),
+                    type: BOOL,
+                    loc,
+                  },
+                  DYN,
+                ),
+              },
+            ],
+            type: DYN,
+            loc,
+          }
         : null;
       const init = helper.body[0]!;
       if (init.kind === "if") {
@@ -361,10 +362,7 @@ export function classPrototypeData(
               fn: "dyn.defineProperty",
               args: [
                 value,
-                lowerer.coerceToExpected(
-                  { kind: "strLit", value: method, type: STRING, loc },
-                  DYN,
-                ),
+                lowerer.coerceToExpected({ kind: "strLit", value: method, type: STRING, loc }, DYN),
                 descriptor,
               ],
               type: DYN,

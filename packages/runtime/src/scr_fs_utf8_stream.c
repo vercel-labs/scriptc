@@ -1055,11 +1055,25 @@ static bool scr_u8_option_uint32(const ScrDyn *value, const char *name, double *
 
 /* options.minLength, whose derived #hwm Node validates first: #hwm is
  * Math.max(minLength || 0, 16387), so a minLength above uint32's range is
- * reported under "options.hwm". A truthy non-number is refused here as a
- * property type error rather than handed to Math.max's conversion. */
+ * reported under "options.hwm". Math.max converts its arguments with
+ * ToNumber, so a truthy non-number whose conversion is not a number makes
+ * #hwm NaN and that same "options.hwm" check reports it before
+ * options.minLength's own number check runs. */
 static bool scr_u8_option_min_length(const ScrDyn *value, double *out) {
   if (scr_dyn_truthy(value)) {
     if (value->kind != SCR_DYN_NUM) {
+      /* Math.max's ToNumber of the answer, run once as Math.max runs it: a
+       * string like "abc" answers NaN, an object converts through its
+       * valueOf/toString, and a conversion that throws keeps its exception. */
+      double coerced = scr_dyn_number_coerce(value);
+      if (scr_exc_pending()) return false;
+      double derived = 16387;
+      if (isnan(coerced)) {
+        derived = NAN;
+      } else if (coerced > derived) {
+        derived = coerced;
+      }
+      if (!scr_u8_uint32(derived, "options.hwm")) return false;
       scr_dyn_prop_type_fail("options.minLength", "of type number", value);
       return false;
     }
@@ -1072,6 +1086,32 @@ static bool scr_u8_option_min_length(const ScrDyn *value, double *out) {
  * runs once); +1, or NULL with the getter's exception pending. */
 static ScrDyn *scr_u8_option(const ScrDyn *options, const char *key, size_t key_len) {
   return scr_dyn_option_read(options, key, key_len);
+}
+
+/* One member Node's destructuring reads but this constructor does not apply:
+ * read it so an accessor runs once in its place, then drop the answer. False
+ * with the getter's exception pending. */
+static bool scr_u8_option_skip(const ScrDyn *options, const char *key, size_t key_len) {
+  ScrDyn *v = scr_u8_option(options, key, key_len);
+  if (v == NULL) return false;
+  scr_dyn_release(v);
+  return true;
+}
+
+/* options.fs, as Node's validateObject(fs, 'options.fs') sees it after the
+ * destructuring default: undefined passes, and otherwise only a non-null,
+ * non-array object does. False with the type error pending. */
+static bool scr_u8_option_fs_ok(const ScrDyn *value) {
+  if (value->kind == SCR_DYN_UNDEF) return true;
+  ScrStr *type = scr_dyn_typeof(value);
+  bool is_object = type->len == 6 && memcmp(type->data, "object", 6) == 0;
+  scr_str_release(type);
+  if (!is_object || value->kind == SCR_DYN_NULL || value->kind == SCR_DYN_ARR ||
+      scr_dyn_ref_is_array(value)) {
+    scr_dyn_prop_type_fail("options.fs", "of type object", value);
+    return false;
+  }
+  return true;
 }
 
 static void scr_u8_option_bool(const ScrDyn *options, const char *key, size_t key_len, bool *out) {
@@ -1101,8 +1141,10 @@ ScrDyn *scr_fs_utf8_stream_new(ScrDyn *options) {
     }
     /* Node reads the options in its destructuring order and stops at the
      * first getter that throws: fd, dest, minLength, maxLength, maxWrite,
-     * periodicFlush, sync, append, mkdir, retryEAGAIN, fsync, contentMode,
-     * mode, fs. This reader covers that subset in the same order. A getter's
+     * periodicFlush, sync, append, mkdir, retryEAGAIN, maxWriteRetries,
+     * fsync, contentMode, mode, fs. This reader reads that whole order and
+     * applies the subset it supports, so a skipped member's getter still
+     * runs in its place, before #hwm's Math.max coerces minLength. A getter's
      * exception propagates unchanged, and nothing the constructor has not
      * opened is closed (the user's fd is only recorded after every read). */
     /* Node destructures every member before it validates one, so a getter
@@ -1140,6 +1182,9 @@ ScrDyn *scr_fs_utf8_stream_new(ScrDyn *options) {
     v = scr_u8_option(options, "maxLength", 9);
     if (v == NULL) goto fail_options;
     max_length_dyn = v;
+    /* maxWrite is destructured between maxLength and periodicFlush. Its value
+     * is not applied here, but an accessor still runs in Node's place. */
+    if (!scr_u8_option_skip(options, "maxWrite", 8)) goto fail_options;
     v = scr_u8_option(options, "periodicFlush", 13);
     if (v == NULL) goto fail_options;
     periodic_flush_dyn = v;
@@ -1155,6 +1200,11 @@ ScrDyn *scr_fs_utf8_stream_new(ScrDyn *options) {
     if (v == NULL) goto fail_options;
     if (v->kind != SCR_DYN_UNDEF) s->mkdir = scr_dyn_truthy(v);
     scr_dyn_release(v);
+    /* retryEAGAIN and maxWriteRetries are destructured here, between mkdir
+     * and fsync; neither value is applied, but both reads still happen in
+     * Node's order. */
+    if (!scr_u8_option_skip(options, "retryEAGAIN", 11)) goto fail_options;
+    if (!scr_u8_option_skip(options, "maxWriteRetries", 15)) goto fail_options;
     v = scr_u8_option(options, "fsync", 5);
     if (v == NULL) goto fail_options;
     if (v->kind != SCR_DYN_UNDEF) s->fsync = scr_dyn_truthy(v);
@@ -1169,6 +1219,15 @@ ScrDyn *scr_fs_utf8_stream_new(ScrDyn *options) {
     if (v == NULL) goto fail_options;
     if (v->kind != SCR_DYN_UNDEF) s->mode_value = scr_dyn_retain(v);
     scr_dyn_release(v);
+    /* fs is destructured last, after every member above. A custom
+     * implementation is not applied here, but Node validates the answer as an
+     * object (undefined defaults to an empty one) before #hwm's Math.max
+     * coerces minLength, so a rejected fs throws first. */
+    v = scr_u8_option(options, "fs", 2);
+    if (v == NULL) goto fail_options;
+    bool fs_ok = scr_u8_option_fs_ok(v);
+    scr_dyn_release(v);
+    if (!fs_ok) goto fail_options;
     /* Every getter this reader supports has answered, so the three numeric
      * answers are validated now, in Node's order, before either size_t cast.
      * A rejected answer leaves by fail_options, which releases all three. */

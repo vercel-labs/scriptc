@@ -777,17 +777,13 @@ ScrDyn *scr_http_req_header_list_value(ScrHttpReq *r, ScrStr *name /*borrowed*/)
     ScrDyn *value = scr_dyn_obj_get(r->headers_view, name->data, name->len);
     return value != NULL ? scr_dyn_retain(value) : scr_dyn_retain(scr_dyn_undefined());
   }
-  ScrArr *values = scr_http_req_header_values(r, name);
-  ScrDyn *out = scr_dyn_new_arr();
-  if (values != NULL) {
-    size_t n = (size_t)scr_arr_len(values);
-    for (size_t i = 0; i < n; i++) {
-      ScrStr *s = (ScrStr *)scr_arr_get_ref(values, (double)i);
-      scr_dyn_arr_push(out, scr_dyn_new_str(s));
-      scr_str_release(s);
-    }
-    scr_arr_release(values);
-  }
+  /* The first set-cookie read promotes the parsed lines into the live
+   * headers object, so every later read answers that one array (Node keeps
+   * it on the object); an absent header stays the undefined value. */
+  ScrDyn *view = scr_http_req_headers_view_build(r); /* +1 */
+  ScrDyn *value = scr_dyn_obj_get(view, name->data, name->len);
+  ScrDyn *out = value != NULL ? scr_dyn_retain(value) : scr_dyn_retain(scr_dyn_undefined());
+  scr_dyn_release(view);
   return out;
 }
 

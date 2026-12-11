@@ -2,6 +2,7 @@ import { keyedHelperName } from "./stable-names.js";
 import {
   arrayOf,
   BOOL,
+  DYN,
   F64,
   type IrExpr,
   type IrLibFn,
@@ -165,9 +166,15 @@ export function pairsSnapshotHelper(
                         unionId: indexValue.unionId,
                         tag: listTag,
                         value: {
-                          kind: "libCall" as const,
-                          fn: options.listKey!.libCall,
-                          args: [...(options.callArgs ?? []), pairAt(0)],
+                          kind: "dynCheck" as const,
+                          value: {
+                            kind: "libCall" as const,
+                            fn: options.listKey!.libCall,
+                            args: [...(options.callArgs ?? []), pairAt(0)],
+                            type: DYN,
+                            loc,
+                          },
+                          shared: true,
                           type: arrayOf(STRING),
                           loc,
                         },

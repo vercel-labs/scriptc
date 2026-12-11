@@ -177,6 +177,19 @@ describe.skipIf(!hasCompiler)("Node-API addon loading (process.dlopen)", () => {
       expect(text).toContain("p3 prototype array=6 object=6");
       expect(text).toContain("p3 freeze kept=1 seal_del=0 still=1");
       expect(text).toContain("p3 boxed bigint=6 symbol=6");
+      // PR 4: functions, callbacks, this binding, errors and pending
+      // exceptions handled inside a callback and across the boundary.
+      expect(text).toContain("p4 add 5");
+      expect(text).toContain("p4 mul 42");
+      expect(text).toContain("p4 this true");
+      expect(text).toContain("p4 throw E_BOOM boom message true Error");
+      expect(text).toContain("p4 catch Error: kaboom");
+      // A coercion that throws reports its type status with the user's
+      // exception left pending, as Node does.
+      expect(text).toContain("p4 coerce_null status=2 pending=1");
+      expect(text).toContain("p4 coerce_undefined status=2 pending=1");
+      expect(text).toContain("p4 coerce_number status=6 pending=1");
+      expect(text).toContain("p4 coerce_string status=3 pending=1");
     }
   });
 

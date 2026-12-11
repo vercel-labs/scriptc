@@ -1287,6 +1287,11 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_strict_equals(napi_env env, napi
 
 /* ── Objects, arrays and properties (PR 3) ────────────────────────────── */
 
+/* Defined with the callback surface below; property methods and accessors
+ * are napi functions made here. */
+static ScrDyn *scr_napi_new_function(ScrNapiEnv *env, const char *utf8name, size_t length,
+                                     napi_callback cb, void *data);
+
 /** Whether `value` is a property key: a string or a symbol. */
 static bool scr_napi_is_key(const ScrDyn *value) {
   return value->kind == SCR_DYN_STR || value->kind == SCR_DYN_SYMBOL;
@@ -1811,14 +1816,43 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_delete_element(napi_env env, nap
  * NULL when the descriptor's method/getter/setter cannot be created yet (no
  * function creation before the callbacks PR); the caller reports
  * napi_generic_failure. */
-static ScrDyn *scr_napi_descriptor_from(napi_property_descriptor *property) {
-  if (property->method != NULL || property->getter != NULL || property->setter != NULL) return NULL;
+static ScrDyn *scr_napi_descriptor_from(ScrNapiEnv *env, napi_property_descriptor *property) {
   ScrDyn *descriptor = scr_dyn_new_obj();
-  scr_dyn_obj_set(descriptor, "value", 5,
-                  property->value != NULL ? scr_dyn_retain((ScrDyn *)property->value)
-                                          : scr_dyn_retain(scr_dyn_undefined()));
-  scr_dyn_obj_set(descriptor, "writable", 8,
-                  scr_dyn_new_bool((property->attributes & 1) != 0));
+  if (property->method != NULL) {
+    ScrDyn *method = scr_napi_new_function(env, property->utf8name, SCR_NAPI_AUTO_LENGTH,
+                                          property->method, property->data);
+    if (method == NULL) {
+      scr_dyn_release(descriptor);
+      return NULL;
+    }
+    scr_dyn_obj_set(descriptor, "value", 5, method);
+    scr_dyn_obj_set(descriptor, "writable", 8,
+                    scr_dyn_new_bool((property->attributes & 1) != 0));
+  } else if (property->getter != NULL || property->setter != NULL) {
+    ScrDyn *getter = NULL, *setter = NULL;
+    if (property->getter != NULL) {
+      getter = scr_napi_new_function(env, NULL, 0, property->getter, property->data);
+      if (getter == NULL) {
+        scr_dyn_release(descriptor);
+        return NULL;
+      }
+      scr_dyn_obj_set(descriptor, "get", 3, getter);
+    }
+    if (property->setter != NULL) {
+      setter = scr_napi_new_function(env, NULL, 0, property->setter, property->data);
+      if (setter == NULL) {
+        scr_dyn_release(descriptor);
+        return NULL;
+      }
+      scr_dyn_obj_set(descriptor, "set", 3, setter);
+    }
+  } else {
+    scr_dyn_obj_set(descriptor, "value", 5,
+                    property->value != NULL ? scr_dyn_retain((ScrDyn *)property->value)
+                                            : scr_dyn_retain(scr_dyn_undefined()));
+    scr_dyn_obj_set(descriptor, "writable", 8,
+                    scr_dyn_new_bool((property->attributes & 1) != 0));
+  }
   scr_dyn_obj_set(descriptor, "enumerable", 10,
                   scr_dyn_new_bool((property->attributes & 2) != 0));
   scr_dyn_obj_set(descriptor, "configurable", 12,
@@ -1843,7 +1877,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_define_properties(
       key = scr_dyn_retain((ScrDyn *)property->name);
     }
     if (key == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
-    ScrDyn *descriptor = scr_napi_descriptor_from((napi_property_descriptor *)property);
+    ScrDyn *descriptor = scr_napi_descriptor_from(env, (napi_property_descriptor *)property);
     if (descriptor == NULL) {
       scr_dyn_release(key);
       return scr_napi_set_last_error(env, napi_generic_failure);
@@ -1887,6 +1921,342 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_object_seal(napi_env env, napi_v
   scr_dyn_release(sealed);
   return scr_napi_clear_last_error(env);
 }
+
+/* ── Functions, callbacks and errors (PR 4) ───────────────────────────── */
+
+/* The C callback one napi function value runs: its env, the callback and
+ * the callback's data, carried in a closure box so the dyn function value
+ * owns it. */
+typedef struct ScrNapiFunction {
+  size_t rc;
+  ScrNapiEnv *env;
+  napi_callback cb;
+  void *data;
+  uint32_t arity;
+  char name[];
+} ScrNapiFunction;
+
+static void *scr_napi_function_retain(void *p) {
+  ((ScrNapiFunction *)p)->rc++;
+  return p;
+}
+
+static void scr_napi_function_release(void *p) {
+  ScrNapiFunction *fn = p;
+  if (--fn->rc == 0) free(fn);
+}
+
+/* One JS call's arguments: `napi_get_cb_info` reads them, and every value
+ * is owned by the callback's scope. */
+struct napi_callback_info__ {
+  ScrNapiEnv *env;
+  ScrDyn *this_arg;
+  ScrDyn *new_target;
+  size_t argc;
+  ScrDyn **argv;
+  void *data;
+};
+
+/** Closes the scopes the callback left open down to the loader's scope. */
+static void scr_napi_close_to(ScrNapiEnv *env, ScrNapiHandleScope *outer) {
+  while (env->scope_top != NULL && env->scope_top != outer->prev)
+    scr_napi_close_scope(env, env->scope_top);
+}
+
+/** The dyn-tier thunk behind every napi function value: opens a scope,
+ * builds the callback info, runs the addon's callback and hands its answer
+ * (or pending exception) back to the JS caller. */
+static ScrDyn *scr_napi_function_thunk(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
+  ScrBox *box = clo->caps[0];
+  ScrNapiFunction *fn = scr_box_get_ref(box); /* +1 */
+  if (fn == NULL) return NULL;
+  ScrNapiEnv *env = fn->env;
+  ScrNapiHandleScope *outer = scr_napi_open_outer_scope((napi_env)env);
+  if (outer == NULL) {
+    scr_napi_function_release(fn);
+    return NULL;
+  }
+  struct napi_callback_info__ info;
+  info.env = env;
+  info.argc = argc;
+  info.argv = argc == 0 ? NULL : (ScrDyn **)malloc(argc * sizeof *info.argv);
+  info.data = fn->data;
+  info.new_target = scr_dyn_undefined();
+  info.this_arg = scr_dyn_this_get(); /* +1 */
+  scr_napi_take((napi_env)env, info.this_arg);
+  for (size_t i = 0; i < argc; i++) {
+    if (info.argv != NULL)
+      info.argv[i] = (ScrDyn *)scr_napi_take((napi_env)env, scr_dyn_retain(args[i]));
+  }
+  napi_value result = fn->cb((napi_env)env, (napi_callback_info)&info);
+  ScrDyn *out = NULL;
+  if (scr_exc_pending()) {
+    out = NULL;
+  } else if (result == NULL) {
+    out = scr_dyn_retain(scr_dyn_undefined());
+  } else {
+    out = scr_dyn_retain((ScrDyn *)result);
+  }
+  free(info.argv);
+  scr_napi_close_to(env, outer);
+  scr_napi_function_release(fn);
+  return out;
+}
+
+/** The dyn function value for one napi callback (+1): the closure carries
+ * the callback's bundle, and the thunk is the JS-callable entry. */
+static ScrDyn *scr_napi_new_function(ScrNapiEnv *env, const char *utf8name, size_t length,
+                                     napi_callback cb, void *data) {
+  if (length == SCR_NAPI_AUTO_LENGTH) length = utf8name == NULL ? 0 : strlen(utf8name);
+  ScrNapiFunction *fn = (ScrNapiFunction *)calloc(1, sizeof *fn + length + 1);
+  if (fn == NULL) return NULL;
+  fn->rc = 1;
+  fn->env = env;
+  fn->cb = cb;
+  fn->data = data;
+  if (utf8name != NULL && length != 0) memcpy(fn->name, utf8name, length);
+  fn->name[length] = '\0';
+  ScrClosure *closure = scr_closure_new((void *)scr_napi_function_thunk, 1);
+  if (closure == NULL) {
+    scr_napi_function_release(fn);
+    return NULL;
+  }
+  ScrBox *box = scr_box_new_obj(scr_napi_function_retain, scr_napi_function_release, NULL);
+  scr_box_set_ref(box, fn);
+  closure->caps[0] = box;
+  /* scr_dyn_new_func moves the closure in; the name points into the
+   * closure's box payload, which outlives the function value. */
+  return scr_dyn_new_func(closure, scr_napi_function_thunk, 0, "()", fn->name);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_function(napi_env env, const char *utf8name,
+                                                                 size_t length, napi_callback cb,
+                                                                 void *data, napi_value *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (cb == NULL || result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrDyn *value = scr_napi_new_function(env, utf8name, length, cb, data);
+  if (value == NULL) return scr_napi_set_last_error(env, napi_generic_failure);
+  *result = scr_napi_take(env, value);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_cb_info(napi_env env,
+                                                             napi_callback_info cbinfo,
+                                                             size_t *argc, napi_value *argv,
+                                                             napi_value *this_arg, void **data) {
+  if (env == NULL) return napi_invalid_arg;
+  if (cbinfo == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  struct napi_callback_info__ *info = (struct napi_callback_info__ *)cbinfo;
+  if (argv != NULL) {
+    if (argc == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+    size_t copy = *argc < info->argc ? *argc : info->argc;
+    for (size_t i = 0; i < copy; i++) argv[i] = (napi_value)info->argv[i];
+  }
+  if (argc != NULL) *argc = info->argc;
+  if (this_arg != NULL) *this_arg = (napi_value)info->this_arg;
+  if (data != NULL) *data = info->data;
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_call_function(napi_env env, napi_value recv,
+                                                               napi_value func, size_t argc,
+                                                               const napi_value *argv,
+                                                               napi_value *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (recv == NULL || func == NULL || (argc != 0 && argv == NULL))
+    return scr_napi_set_last_error(env, napi_invalid_arg);
+  napi_status status = scr_napi_preamble(env);
+  if (status != napi_ok) return status;
+  ScrDyn *callee = (ScrDyn *)func;
+  if (!scr_dyn_is_callable(callee)) return scr_napi_set_last_error(env, napi_function_expected);
+  ScrDyn *receiver = recv != NULL ? (ScrDyn *)recv : scr_dyn_undefined();
+  scr_dyn_this_push_dyn(receiver);
+  ScrDyn *value = scr_dyn_call(callee, (ScrDyn *const *)argv, argc, "napi_call_function");
+  scr_dyn_this_pop();
+  if (value == NULL) {
+    if (scr_exc_pending()) return scr_napi_set_last_error(env, napi_pending_exception);
+    return scr_napi_set_last_error(env, napi_generic_failure);
+  }
+  if (result != NULL) *result = scr_napi_take(env, value);
+  else scr_dyn_release(value);
+  return scr_napi_clear_last_error(env);
+}
+
+/** A fresh builtin error with `message` (a string value) and an optional
+ * string `code`, +1. Built through the runtime's own error objects, the
+ * same ones a compiled `throw new Error(msg)` makes. */
+static ScrDyn *scr_napi_make_error(ScrDyn *message, ScrDyn *code, const char *constructor) {
+  int kind = SCR_ERR_ERROR;
+  if (strcmp(constructor, "TypeError") == 0) kind = SCR_ERR_TYPE;
+  else if (strcmp(constructor, "RangeError") == 0) kind = SCR_ERR_RANGE;
+  else if (strcmp(constructor, "SyntaxError") == 0) kind = SCR_ERR_SYNTAX;
+  ScrError *error = scr_error_new(kind, message->kind == SCR_DYN_STR ? message->v.str : NULL);
+  if (error == NULL) return NULL;
+  ScrDyn *boxed = scr_dyn_from_error(error); /* +1 */
+  scr_error_release(error);
+  if (boxed == NULL) return NULL;
+  if (code != NULL && code->kind == SCR_DYN_STR) {
+    ScrStr *key = scr_str_new("code", 4);
+    scr_dyn_key_set(boxed, key, code);
+    scr_str_release(key);
+  }
+  return boxed;
+}
+
+/** napi_create_error and friends: `msg` must be a string. */
+static napi_status scr_napi_create_error(napi_env env, napi_value code, napi_value msg,
+                                         napi_value *result, const char *constructor) {
+  if (env == NULL) return napi_invalid_arg;
+  if (msg == NULL || result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrDyn *message = (ScrDyn *)msg;
+  if (message->kind != SCR_DYN_STR) return scr_napi_set_last_error(env, napi_string_expected);
+  ScrDyn *code_value = (ScrDyn *)code;
+  if (code_value != NULL && code_value->kind != SCR_DYN_STR)
+    return scr_napi_set_last_error(env, napi_string_expected);
+  ScrDyn *error = scr_napi_make_error(message, code_value, constructor);
+  if (error == NULL) {
+    if (scr_exc_pending()) return scr_napi_set_last_error(env, napi_pending_exception);
+    return scr_napi_set_last_error(env, napi_generic_failure);
+  }
+  *result = scr_napi_take(env, error);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_error(napi_env env, napi_value code,
+                                                              napi_value msg, napi_value *result) {
+  return scr_napi_create_error(env, code, msg, result, "Error");
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_type_error(napi_env env, napi_value code,
+                                                                  napi_value msg,
+                                                                  napi_value *result) {
+  return scr_napi_create_error(env, code, msg, result, "TypeError");
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_create_range_error(napi_env env, napi_value code,
+                                                                   napi_value msg,
+                                                                   napi_value *result) {
+  return scr_napi_create_error(env, code, msg, result, "RangeError");
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL node_api_create_syntax_error(napi_env env,
+                                                                        napi_value code,
+                                                                        napi_value msg,
+                                                                        napi_value *result) {
+  return scr_napi_create_error(env, code, msg, result, "SyntaxError");
+}
+
+/** napi_throw_error and friends: a C message and optional C code. */
+static napi_status scr_napi_throw_coded(napi_env env, const char *code, const char *msg,
+                                        const char *constructor) {
+  if (env == NULL) return napi_invalid_arg;
+  if (msg == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  napi_status status = scr_napi_preamble(env);
+  if (status != napi_ok) return status;
+  ScrStr *message_text = scr_napi_str_from_utf8(msg, strlen(msg));
+  if (message_text == NULL) return scr_napi_set_last_error(env, napi_generic_failure);
+  ScrDyn *message = scr_dyn_new_str(message_text);
+  scr_str_release(message_text);
+  ScrDyn *code_value = NULL;
+  if (code != NULL) {
+    ScrStr *code_text = scr_napi_str_from_utf8(code, strlen(code));
+    if (code_text == NULL) {
+      scr_dyn_release(message);
+      return scr_napi_set_last_error(env, napi_generic_failure);
+    }
+    code_value = scr_dyn_new_str(code_text);
+    scr_str_release(code_text);
+  }
+  ScrDyn *error = scr_napi_make_error(message, code_value, constructor);
+  scr_dyn_release(message);
+  scr_dyn_release(code_value);
+  if (error == NULL) {
+    if (scr_exc_pending()) return scr_napi_set_last_error(env, napi_pending_exception);
+    return scr_napi_set_last_error(env, napi_generic_failure);
+  }
+  scr_dyn_throw(error);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_throw(napi_env env, napi_value error) {
+  if (env == NULL) return napi_invalid_arg;
+  if (error == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  scr_dyn_throw(scr_dyn_retain((ScrDyn *)error));
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_throw_error(napi_env env, const char *code,
+                                                             const char *msg) {
+  return scr_napi_throw_coded(env, code, msg, "Error");
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_throw_type_error(napi_env env, const char *code,
+                                                                  const char *msg) {
+  return scr_napi_throw_coded(env, code, msg, "TypeError");
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_throw_range_error(napi_env env, const char *code,
+                                                                   const char *msg) {
+  return scr_napi_throw_coded(env, code, msg, "RangeError");
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL node_api_throw_syntax_error(napi_env env,
+                                                                       const char *code,
+                                                                       const char *msg) {
+  return scr_napi_throw_coded(env, code, msg, "SyntaxError");
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_is_error(napi_env env, napi_value value,
+                                                          bool *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (value == NULL || result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  ScrError *error = scr_dyn_error_value((ScrDyn *)value);
+  *result = error != NULL;
+  scr_error_release(error);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_is_exception_pending(napi_env env, bool *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  *result = scr_exc_pending();
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_and_clear_last_exception(napi_env env,
+                                                                             napi_value *result) {
+  if (env == NULL) return napi_invalid_arg;
+  if (result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  if (!scr_exc_pending()) {
+    *result = scr_napi_take(env, scr_dyn_retain(scr_dyn_undefined()));
+    return scr_napi_clear_last_error(env);
+  }
+  ScrCaught *caught = scr_exc_take();
+  if (caught == NULL) return scr_napi_set_last_error(env, napi_generic_failure);
+  ScrDyn *value = scr_caught_to_dyn(caught);
+  scr_caught_release(caught);
+  if (value == NULL) return scr_napi_set_last_error(env, napi_pending_exception);
+  *result = scr_napi_take(env, value);
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_fatal_exception(napi_env env, napi_value err) {
+  if (env == NULL) return napi_invalid_arg;
+  if (err == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  napi_status status = scr_napi_preamble(env);
+  if (status != napi_ok) return status;
+  scr_dyn_throw(scr_dyn_retain((ScrDyn *)err));
+  return scr_napi_clear_last_error(env);
+}
+
+SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_run_script(napi_env env, napi_value script,
+                                                           napi_value *result) {
+  /* There is no embedded JavaScript engine in a compiled program. */
+  if (env == NULL) return napi_invalid_arg;
+  if (script == NULL || result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
+  return scr_napi_set_last_error(env, napi_generic_failure);
+}
+
 
 SCR_NAPI_EXPORT void SCR_NAPI_CDECL napi_fatal_error(const char *location, size_t location_len,
                                                       const char *message, size_t message_len) {

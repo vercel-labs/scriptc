@@ -186,6 +186,83 @@ extern napi_status napi_delete_element(napi_env env, napi_value object, uint32_t
 extern napi_status napi_define_properties(napi_env env, napi_value object, size_t property_count,
                                           const napi_property_descriptor *properties);
 extern napi_status napi_object_freeze(napi_env env, napi_value object);
+extern napi_status napi_create_function(napi_env env, const char *utf8name, size_t length,
+                                        napi_callback cb, void *data, napi_value *result);
+extern napi_status napi_get_cb_info(napi_env env, napi_callback_info cbinfo, size_t *argc,
+                                    napi_value *argv, napi_value *this_arg, void **data);
+extern napi_status napi_call_function(napi_env env, napi_value recv, napi_value func, size_t argc,
+                                      const napi_value *argv, napi_value *result);
+extern napi_status napi_throw_error(napi_env env, const char *code, const char *msg);
+extern napi_status napi_is_exception_pending(napi_env env, bool *result);
+extern napi_status napi_get_and_clear_last_exception(napi_env env, napi_value *result);
+
+/* ── PR 4: callbacks and errors ────────────────────────────────────── */
+
+static napi_value cb_add(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value argv[2] = {NULL, NULL};
+  napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+  double a = 0, b = 0;
+  napi_get_value_double(env, argv[0], &a);
+  napi_get_value_double(env, argv[1], &b);
+  napi_value out = NULL;
+  napi_create_double(env, a + b, &out);
+  return out;
+}
+
+static napi_value cb_mul(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value argv[2] = {NULL, NULL};
+  napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+  double a = 0, b = 0;
+  napi_get_value_double(env, argv[0], &a);
+  napi_get_value_double(env, argv[1], &b);
+  napi_value out = NULL;
+  napi_create_double(env, a * b, &out);
+  return out;
+}
+
+static napi_value cb_self(napi_env env, napi_callback_info info) {
+  napi_value self = NULL;
+  napi_get_cb_info(env, info, NULL, NULL, &self, NULL);
+  return self;
+}
+
+static napi_value cb_boom(napi_env env, napi_callback_info info) {
+  (void)info;
+  napi_throw_error(env, "E_BOOM", "boom message");
+  return NULL;
+}
+
+static napi_value cb_catch(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1] = {NULL};
+  napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+  napi_value receiver = NULL;
+  napi_get_undefined(env, &receiver);
+  napi_value out = NULL;
+  napi_call_function(env, receiver, argv[0], 0, NULL, &out);
+  bool pending = false;
+  napi_is_exception_pending(env, &pending);
+  if (!pending) return out;
+  napi_value error = NULL;
+  napi_get_and_clear_last_exception(env, &error);
+  return error;
+}
+
+static void install_callbacks(napi_env env, napi_value exports) {
+  napi_value function = NULL;
+  napi_create_function(env, "add", 3, cb_add, NULL, &function);
+  napi_set_named_property(env, exports, "add", function);
+  napi_create_function(env, "self", 4, cb_self, NULL, &function);
+  napi_set_named_property(env, exports, "self", function);
+  napi_create_function(env, "boom", 4, cb_boom, NULL, &function);
+  napi_set_named_property(env, exports, "boom", function);
+  napi_create_function(env, "catchIt", 7, cb_catch, NULL, &function);
+  napi_set_named_property(env, exports, "catchIt", function);
+  napi_property_descriptor descriptor = {"mul", NULL, cb_mul, NULL, NULL, NULL, 6, NULL};
+  napi_define_properties(env, exports, 1, &descriptor);
+}
 extern napi_status napi_object_seal(napi_env env, napi_value object);
 
 static void run_object_checks(napi_env env) {
@@ -566,6 +643,33 @@ static void run_edge_checks(napi_env env) {
   fflush(stdout);
 }
 
+/* The statuses a coercion that throws reports: Node answers the type's
+ * own status with the user's exception left pending. */
+static void run_exception_checks(napi_env env) {
+  napi_value value = NULL, other = NULL, ignored = NULL;
+  bool pending = false;
+  napi_get_null(env, &value);
+  napi_status null_status = napi_coerce_to_object(env, value, &other);
+  napi_is_exception_pending(env, &pending);
+  printf("p4 coerce_null status=%d pending=%d\n", (int)null_status, (int)pending);
+  if (pending) napi_get_and_clear_last_exception(env, &ignored);
+  napi_get_undefined(env, &value);
+  napi_status undef_status = napi_coerce_to_object(env, value, &other);
+  napi_is_exception_pending(env, &pending);
+  printf("p4 coerce_undefined status=%d pending=%d\n", (int)undef_status, (int)pending);
+  if (pending) napi_get_and_clear_last_exception(env, &ignored);
+  napi_create_symbol(env, NULL, &value);
+  napi_status number_status = napi_coerce_to_number(env, value, &other);
+  napi_is_exception_pending(env, &pending);
+  printf("p4 coerce_number status=%d pending=%d\n", (int)number_status, (int)pending);
+  if (pending) napi_get_and_clear_last_exception(env, &ignored);
+  napi_status string_status = napi_coerce_to_string(env, value, &other);
+  napi_is_exception_pending(env, &pending);
+  printf("p4 coerce_string status=%d pending=%d\n", (int)string_status, (int)pending);
+  if (pending) napi_get_and_clear_last_exception(env, &ignored);
+  fflush(stdout);
+}
+
 NAPI_FIXTURE_EXPORT int32_t node_api_module_get_api_version_v1(void);
 NAPI_FIXTURE_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports);
 
@@ -624,6 +728,9 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
     napi_status written = napi_set_named_property(env, exports, "acc", five);
     printf("p3 exports_accessor status=%d\n", (int)written);
   }
+
+  run_exception_checks(env);
+  install_callbacks(env, exports);
 
   fflush(stdout);
   return exports;

@@ -7745,6 +7745,18 @@ bool scr_loop_drain_checkpoint(void) {
  * branch re-tests it after listeners ran). */
 static bool scr_loop_has_reffed_work(void);
 
+/* Resolve the Atomics.waitAsync waiters a callback notified since the turn
+ * began, and report whether the settlement queued reaction work (a promise
+ * job or a nextTick) that must drain before the turn goes on. Node resolves
+ * the waiter's promise as a promise job at the checkpoint that notified it;
+ * the loop's own settle runs only at a turn's top, which a notify from the
+ * last microtask of an exhausted turn never reaches — without this the
+ * promise would stay pending even though notify answered 1. */
+static bool scr_loop_settle_wait_async(void) {
+  scr_atomics_waitasync_settle();
+  return scr_ready_len > 0 || scr_nt_head != NULL;
+}
+
 static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
   /* The FIRST checkpoint after the synchronous main body runs promise
    * jobs BEFORE the first tick drain: Node's main-module evaluation is
@@ -7820,6 +7832,10 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
       break;
     }
     if (SCR_PASS_HANDED_OVER()) return rejection_failed; /* in a rejection listener */
+    /* This checkpoint's last microtask may have notified a waitAsync waiter:
+     * resolve it here so its reaction is a promise job of this checkpoint
+     * (Node's order), before the turn advances to timers and I/O. */
+    scr_atomics_waitasync_settle();
     if (scr_ready_len > 0 || scr_nt_head != NULL || scr_nunhandled > 0 || scr_rjh_pending())
       continue;
     /* This turn's startup checkpoint is drained: its ticks and microtasks
@@ -7979,6 +7995,10 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
     if (scr_stream_pending_fn != NULL && scr_stream_pending_fn()) continue;
     if (scr_nt_head != NULL) continue;
     if (SCR_PASS_HANDED_OVER()) return rejection_failed; /* never wait once Node's loop does */
+    /* A station callback in this turn may have notified a waitAsync waiter
+     * with no ref'd work left behind: resolve it and drain its reaction
+     * rather than ending the loop with the promise pending. */
+    if (scr_loop_settle_wait_async()) continue;
     bool kids = scr_loop_children != NULL && scr_loop_children->pending();
     bool kids_reffed = scr_loop_children != NULL && scr_loop_children->reffed_pending();
     /* exec/execFile's timeout: the deadline keeps the loop alive and wakes
@@ -8028,6 +8048,9 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
       if (!scr_process_before_exit_hook((double)scr_exit_code_hint_get())) break;
       if (!scr_loop_run_checkpoint()) return false;
       if (SCR_PASS_HANDED_OVER()) return rejection_failed;
+      /* A beforeExit listener (or its microtasks) may have notified a
+       * waitAsync waiter: give the reaction its turn before re-testing. */
+      if (scr_loop_settle_wait_async()) continue;
       if (!scr_loop_has_reffed_work()) break;
       continue;
     }

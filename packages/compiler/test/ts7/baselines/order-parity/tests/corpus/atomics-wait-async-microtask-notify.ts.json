@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/atomics-wait-async-microtask-notify.ts"
+ ],
+ "diags": []
+}

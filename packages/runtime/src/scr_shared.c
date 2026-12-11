@@ -593,19 +593,27 @@ double scr_atomics_wait_async(ScrBytes *bytes, double index, double expected, do
   /* Node answers a zero timeout without a promise. Node's ToNumber on an
    * omitted timeout is undefined, which is NaN: an unbounded wait. */
   if (!(duration > 0)) return SCR_WAIT_ASYNC_TIMED_OUT;
-  ScrWaitBucket *bucket = scr_wait_lock(bytes->shared, offset);
-  /* The value may have changed between the check above and the lock; the
-   * waiter must register only on the value it compared. */
-  if (__atomic_load_n(cell, __ATOMIC_SEQ_CST) != compare) {
-    scr_wait_unlock(bucket);
-    return SCR_WAIT_ASYNC_NOT_EQUAL;
+  /* Node creates the result promise before it registers the waiter, and
+   * creation runs the async_hooks PROMISE init callbacks, which are program
+   * code. Two consequences this ordering preserves: no lock is held while a
+   * hook runs (a hook may use Atomics on this very location, or block), and
+   * a hook's Atomics.notify finds no waiter yet — it returns 0 and the wait
+   * still expires, exactly as in Node. */
+  ScrPromise *promise = scr_promise_new();
+  if (scr_exc_pending()) {
+    /* An init hook threw: the caller never receives the promise, so nothing
+     * registers and the exception surfaces through the call's pending check. */
+    scr_promise_release(promise);
+    return -1;
   }
+  ScrWaitBucket *bucket = scr_wait_lock(bytes->shared, offset);
   scr_wait_async_wake_open();
   ScrAtomicWaiter *waiter = scr_mem_calloc(sizeof *waiter);
   if (!waiter) scr_trap("scriptc: out of memory\n");
   waiter->storage = scr_shared_retain(bytes->shared);
   waiter->offset = offset;
   waiter->async = true;
+  waiter->promise = promise;
   waiter->deadline = duration == INFINITY ? INFINITY : scr_now_ms() + duration;
   waiter->owner = scr_wait_async_owner();
 #if defined(SCR_WAIT_THREADS) && !defined(_WIN32) && !defined(__wasi__)
@@ -618,34 +626,9 @@ double scr_atomics_wait_async(ScrBytes *bytes, double index, double expected, do
   *tail = waiter;
   scr_wait_async_owned++;
   scr_wait_unlock(bucket);
-  /* Create the promise OUTSIDE the bucket lock: scr_promise_new runs the
-   * async_hooks PROMISE init callbacks, which are program code and may use
-   * Atomics on this very location (or block). A hook that notifies here only
-   * marks the waiter this thread registered above; settlement runs from the
-   * event loop after the call returns, so `promise` is set before any thread
-   * can settle it. The waiter keeps its own reference and the result record
-   * takes a second one, because the program may discard the record while the
-   * wait is still pending. */
-  ScrPromise *promise = scr_promise_new();
-  if (scr_exc_pending()) {
-    /* An init hook threw: the caller never receives the promise, so drop the
-     * registration and let the exception surface through the call's pending
-     * check instead of leaving a waiter nobody can settle. */
-    scr_wait_bucket_lock(bucket);
-    ScrAtomicWaiter **slot = &bucket->waiters;
-    while (*slot != waiter) slot = &(*slot)->next;
-    *slot = waiter->next;
-    scr_wait_async_owned--;
-    scr_wait_bucket_unlock(bucket);
-    if (scr_wait_async_owned == 0) scr_wait_async_wake_close();
-    scr_promise_release(promise);
-    scr_shared_release(waiter->storage);
-    scr_mem_free(waiter);
-    return -1;
-  }
-  waiter->promise = promise;
-  /* The promise handoff to the lowering's second call. Nothing runs between
-   * the two, so a thread-local slot is the whole protocol. */
+  /* The waiter keeps its own reference and the result record takes a second
+   * one, because the program may discard the record while the wait is still
+   * pending. */
   scr_wait_async_promise_slot = scr_promise_retain(promise);
   return SCR_WAIT_ASYNC_PENDING;
 }
@@ -688,21 +671,27 @@ void scr_atomics_waitasync_settle(void) {
   double now = scr_now_ms();
   for (size_t b = 0; b < SCR_WAIT_BUCKETS; b++) {
     ScrWaitBucket *bucket = &scr_wait_buckets[b];
+    /* Finished waiters settle in WaiterList order, the order notify woke
+     * them (and Node resolves their promises): append, never prepend, or
+     * several waiters on one cell resolve their reactions in reverse. */
     ScrAtomicWaiter *finished = NULL;
+    ScrAtomicWaiter **finishedTail = &finished;
     scr_wait_bucket_lock(bucket);
     ScrAtomicWaiter **slot = &bucket->waiters;
     while (*slot) {
       ScrAtomicWaiter *waiter = *slot;
       if (waiter->async && waiter->owner == owner &&
           (waiter->notified || waiter->deadline <= now)) {
-        *slot = waiter->next;
-        waiter->next = finished;
-        finished = waiter;
+        ScrAtomicWaiter *next = waiter->next;
+        *slot = next;
+        *finishedTail = waiter;
+        finishedTail = &waiter->next;
         scr_wait_async_owned--;
       } else {
         slot = &waiter->next;
       }
     }
+    *finishedTail = NULL;
     scr_wait_bucket_unlock(bucket);
     while (finished) {
       ScrAtomicWaiter *next = finished->next;

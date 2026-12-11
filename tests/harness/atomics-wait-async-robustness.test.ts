@@ -97,19 +97,17 @@ if (!isMainThread) {
     init(_id: number, type: string) {
       if (type !== "PROMISE" || ran) return;
       ran = true;
-      // The same wait bucket the waitAsync registration takes: notifying it
-      // from here deadlocks if promise creation still holds the lock.
-      Atomics.notify(cells, 0, 1);
+      // Node creates the result promise before it registers the waiter, so
+      // this finds nothing to wake and returns 0; the wait then expires.
+      // Notifying here must not deadlock on the wait bucket's lock either.
+      console.log("notify", Atomics.notify(cells, 0, 1));
     },
   });
   hook.enable();
   const waited = Atomics.waitAsync(cells, 0, 0, 100);
   hook.disable();
   const keepAlive = setTimeout(() => {}, 200);
-  if (waited.async) {
-    const value = await waited.value;
-    console.log("resolved", value === "ok" || value === "timed-out");
-  }
+  if (waited.async) console.log("resolved", await waited.value);
   clearTimeout(keepAlive);
   const worker = new Worker(new URL(import.meta.url));
   await new Promise<void>((resolve) => worker.once("exit", () => resolve()));
@@ -119,7 +117,7 @@ if (!isMainThread) {
     );
     expect(r.timedOut).toBe(false);
     expect(r.exitCode).toBe(0);
-    expect(r.stdout).toMatch(/^resolved true\ndone\n$/);
+    expect(r.stdout).toBe("notify 0\nresolved timed-out\ndone\n");
   });
 
   test("a throwing PROMISE init hook leaves no waiter behind", async () => {

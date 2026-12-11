@@ -538,6 +538,22 @@ static uint32_t scr_napi_decode_utf8(const unsigned char *p, size_t len, size_t 
     *adv = 1;
     return 0xFFFD;
   }
+  /* V8 narrows the second byte by the lead: U+0800..U+0FFF (E0) takes
+   * A0..BF, the surrogate range's lead ED takes 80..9F, and the highest
+   * planes' F0/F4 take 90..BF / 80..8F. A byte outside that range makes the
+   * lead alone the invalid subpart, so a following continuation byte starts
+   * its own replacement. */
+  if (len >= 2) {
+    unsigned char lo = 0x80, hi = 0xBF;
+    if (b0 == 0xE0) lo = 0xA0;
+    else if (b0 == 0xED) hi = 0x9F;
+    else if (b0 == 0xF0) lo = 0x90;
+    else if (b0 == 0xF4) hi = 0x8F;
+    if (p[1] < lo || p[1] > hi) {
+      *adv = 1;
+      return 0xFFFD;
+    }
+  }
   if (len < need) {
     *adv = len; /* the whole truncated run is one replacement */
     return 0xFFFD;

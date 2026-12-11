@@ -162,6 +162,10 @@ describe.skipIf(!hasCompiler)("Node-API addon loading (process.dlopen)", () => {
       expect(text).toContain("p2b utf8[0] units=1 fffd");
       expect(text).toContain("p2b utf8[1] units=3 fffd 0028 fffd");
       expect(text).toContain("p2b utf8[2] units=1 fffd");
+      // A second byte outside the lead's range invalidates the lead alone.
+      expect(text).toContain("p2b utf8[3] units=3 fffd fffd 0041");
+      expect(text).toContain("p2b utf8[4] units=3 fffd fffd 0041");
+      expect(text).toContain("p2b utf8[5] units=3 fffd fffd 0041");
     }
   });
 

@@ -320,8 +320,13 @@ static void run_edge_checks(napi_env env) {
     const struct {
       const char *bytes;
       size_t length;
-    } cases[] = {{"\xE2\x82", 2}, {"\xE2\x28\xA1", 3}, {"\xF0\x9F\x98", 3}};
-    for (size_t c = 0; c < 3; c++) {
+    } cases[] = {{"\xE2\x82", 2},
+                 {"\xE2\x28\xA1", 3},
+                 {"\xF0\x9F\x98", 3},
+                 {"\xED\xA0\x41", 3},
+                 {"\xE0\x80\x41", 3},
+                 {"\xF4\x90\x41", 3}};
+    for (size_t c = 0; c < 6; c++) {
       char16_t units[8] = {0};
       size_t copied = 0;
       napi_create_string_utf8(env, cases[c].bytes, cases[c].length, &value);

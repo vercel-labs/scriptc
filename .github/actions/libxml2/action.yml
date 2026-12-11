@@ -58,8 +58,20 @@ runs:
         # Checked against scripts/toolchain.sha256 before anything unpacks it.
         Invoke-Capped -Phase "verify $name" -File (Get-Command bash).Source -TimeoutSeconds 120 `
           -Arguments @("scripts/verify-toolchain.sh", $archive, $name)
-        Invoke-Capped -Phase "extract $name" -File (Get-Command tar.exe).Source -TimeoutSeconds 120 `
-          -Arguments @("-xJf", $archive, "-C", $env:RUNNER_TEMP)
+        # tar.exe stalls on xz archives on the runner image (ci.yml's LLVM
+        # install unpacks its archive with 7-Zip for the same reason); 7-Zip
+        # unpacks the xz stage and then the tar in seconds.
+        $sevenZip = "$env:ProgramFiles\7-Zip\7z.exe"
+        if (-not (Test-Path $sevenZip)) {
+          choco install 7zip --no-progress -y
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $sevenZip)) {
+            throw "libxml2: 7-Zip is unavailable"
+          }
+        }
+        Invoke-Capped -Phase "unpack $name" -File $sevenZip -TimeoutSeconds 120 `
+          -Arguments @("x", "-y", "-o$env:RUNNER_TEMP", $archive)
+        Invoke-Capped -Phase "extract the source" -File $sevenZip -TimeoutSeconds 120 `
+          -Arguments @("x", "-y", "-o$env:RUNNER_TEMP", "$env:RUNNER_TEMP\libxml2-2.9.14.tar")
 
         $source = "$env:RUNNER_TEMP\libxml2-2.9.14"
         $build = "$env:RUNNER_TEMP\libxml2-build"

@@ -70,5 +70,7 @@ test.skipIf(skip)("WebAssembly execution state stays per stack", async () => {
     timeout: 120_000,
   });
   expect(stderr).toBe("");
-  expect(stdout.trim()).toBe("wasm state stays per stack and a fiber's record follows it");
+  expect(stdout.trim()).toBe(
+    "wasm state stays per stack, a fiber's record follows it, and each call frees its keeps",
+  );
 });

@@ -1,10 +1,11 @@
 /* White-box checks for the WebAssembly runtime's per-stack execution state
- * (scr_wasm.c): the trap entry stack and the stack limit translated code
- * checks belong to the stack that is running. Two fibers' records stay
- * separate across switches, the main stack keeps its own, a fiber that never
- * runs Wasm allocates none, and the externref keeps belong to the thread and
- * outlive the record of the stack that kept them, released only when the
- * thread's last live Wasm call ends. Built by scr_wasm_fiber_state.test.ts;
+ * and per-call externref keeps (scr_wasm.c): the trap entry stack and the
+ * stack limit translated code checks belong to the stack that is running,
+ * and each live call releases its own kept references when it returns.
+ * Two fibers' records stay separate across switches, the main stack keeps
+ * its own, a fiber that never runs Wasm allocates none, and a call inside a
+ * call releases the values its import returned while the outer call still
+ * keeps the value a store replaced. Built by scr_wasm_fiber_state.test.ts;
  * the unit is included so the records and the binding are reachable without
  * exporting them. */
 #include "scr_runtime.h"
@@ -14,6 +15,32 @@
 #include <string.h>
 
 #include "scr_wasm.c"
+
+/* The two calls below stand for an export call (outer) whose import starts a
+ * nested export call (inner) on the same thread. */
+static ScrDyn *keep_probe;
+static bool inner_released;
+
+static void inner_call(void *inst, const uint64_t *args, uint64_t *results) {
+  (void)inst;
+  (void)args;
+  (void)results;
+  scr_wasm_keep(keep_probe);     /* as an import's externref result would */
+  scr_wasm_keep_all(keep_probe); /* as a replaced table slot would */
+}
+
+static void outer_call(void *inst, const uint64_t *args, uint64_t *results) {
+  (void)inst;
+  (void)args;
+  (void)results;
+  assert(scr_wasm_enter_ref(inner_call, NULL, NULL, NULL, NULL, NULL) == 0);
+  scr_wasm_leave();
+  /* The inner call's own two keeps are gone; the outer call's set keeps the
+   * store's copy, and the test holds the other reference. */
+  assert(keep_probe->rc == 2);
+  assert(scr_wasm_call_top != NULL);
+  inner_released = true;
+}
 
 int main(void) {
   /* The main stack starts on the static record, with no limit yet. */
@@ -64,28 +91,23 @@ int main(void) {
   assert(scr_wasm_stack_limit == 0);
   scr_wasm_fiber_enter(NULL);
 
-  /* A kept reference belongs to the thread's list, not to the stack that
-   * kept it: freeing that stack's record leaves it retained, and only the
-   * last live Wasm call's leave releases it. */
+  /* Keeps belong to the running call. An inner call's import result is
+   * released when that call returns, even though the outer call is still
+   * live; the copy a store's old value gets in every live call's set stays
+   * with the outer call until it returns. */
   scr_wasm_fiber_enter(&fiber_a);
-  ScrDyn *value = scr_dyn_new_obj(); /* the test's reference */
-  scr_wasm_keep(value);               /* the thread's list */
-  assert(value->rc == 2);
+  keep_probe = scr_dyn_new_obj(); /* the test's reference */
+  assert(scr_wasm_enter_ref(outer_call, NULL, NULL, NULL, NULL, NULL) == 0);
+  scr_wasm_leave();
+  assert(inner_released);      /* the inner call released its own keeps */
+  assert(keep_probe->rc == 1); /* the outer call released its set too */
+  scr_dyn_release(keep_probe);
   scr_wasm_fiber_enter(NULL);
-  scr_wasm_fiber_state_free(fiber_a);
-  assert(value->rc == 2); /* the record owned no reference */
-  scr_wasm_live_calls = 1; /* a Wasm call on another stack is still live */
-  scr_wasm_leave();
-  assert(value->rc == 2);
-  scr_wasm_live_calls = 0;
-  scr_wasm_leave();
-  assert(value->rc == 1);
-  scr_dyn_release(value);
 
   /* A record with nothing kept frees cleanly (the sanitized build's leak
    * check reports the record or its keep array if either stays). */
   scr_wasm_fiber_state_free(fiber_b);
 
-  puts("wasm state stays per stack and a fiber's record follows it");
+  puts("wasm state stays per stack, a fiber's record follows it, and each call frees its keeps");
   return 0;
 }

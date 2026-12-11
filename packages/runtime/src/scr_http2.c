@@ -7418,6 +7418,27 @@ ScrH2Session *scr_http2_perform_server_handshake_opts(ScrNetSocket *sock /*borro
   return sess;
 }
 
+/* ASCII case-insensitive compare of `n` bytes against a lowercase literal:
+ * the URL parser lowercases the scheme before Node compares it, so
+ * "HTTP://h" is an http authority. */
+static bool scr_h2_scheme_is(const char *s, size_t n, const char *lit) {
+  for (size_t i = 0; i < n; i++) {
+    char ch = s[i];
+    if (ch >= 'A' && ch <= 'Z') ch = (char)(ch + 32);
+    if (ch != lit[i]) return false;
+  }
+  return lit[n] == '\0';
+}
+
+/* The URL parser's refusal for an authority it cannot hold: Node's bare
+ * "Invalid URL" TypeError, thrown before any socket exists. */
+static ScrH2Session *scr_h2_connect_invalid_url(ScrClosure *cb /*moves, nullable*/) {
+  if (cb) scr_closure_release(cb);
+  static const char text[] = "Invalid URL";
+  scr_throw_error_msg_code(SCR_ERR_TYPE, text, sizeof text - 1, "ERR_INVALID_URL");
+  return NULL;
+}
+
 /* http2.connect(authority[, listener]): an http authority dials h2c
  * prior knowledge — the preface and SETTINGS go out immediately (the
  * socket buffers until the dial lands). An httpS authority dials the
@@ -7431,63 +7452,128 @@ ScrH2Session *scr_http2_connect(ScrStr *url /*borrowed*/, bool reject_unauthoriz
                                  const char *ca /*borrowed, NULL = none*/, size_t ca_len,
                                  ScrClosure *cb /*moves, nullable*/, ScrH2ConnectFn fn) {
   const char *p = url->data;
-  const char *sep = strstr(p, "://");
-  if (sep == NULL || url->len == 0 || sep == p) {
-    /* Node parses the authority with WHATWG URL rules: an unparsable or
-     * empty one is a bare "Invalid URL" TypeError. */
-    if (cb) scr_closure_release(cb);
-    static const char text[] = "Invalid URL";
-    scr_throw_error_msg_code(SCR_ERR_TYPE, text, sizeof text - 1, "ERR_INVALID_URL");
-    return NULL;
-  }
-  size_t scheme_len = (size_t)(sep - p);
-  bool secure = scheme_len == 5 && memcmp(p, "https", 5) == 0;
-  if (!secure && !(scheme_len == 4 && memcmp(p, "http", 4) == 0)) {
-    if (cb) scr_closure_release(cb);
-    /* Node's ERR_HTTP2_UNSUPPORTED_PROTOCOL: `protocol "ftp:" is
-     * unsupported.` */
-    char msg[96];
-    int n = snprintf(msg, sizeof msg, "protocol \"%.*s:\" is unsupported.",
-                     (int)(scheme_len > 40 ? 40 : scheme_len), p);
-    scr_throw_error_msg_code(SCR_ERR_ERROR, msg, (size_t)n, "ERR_HTTP2_UNSUPPORTED_PROTOCOL");
-    return NULL;
-  }
-  const char *host = sep + 3;
   const char *end = p + url->len;
+  /* Node hands the authority to `new URL()` and dials what it parsed, so
+   * WHATWG URL parsing decides what is a URL at all: leading and trailing C0
+   * control or space are trimmed, the scheme is read and compared
+   * lowercased, slashes and userinfo the authority carries are skipped, and
+   * a port that is not digits below 65536 or a host the grammar cannot hold
+   * is a bare "Invalid URL" TypeError before any socket exists. The dial's
+   * own validation never decides for an unparsable authority. */
+  while (p < end && (unsigned char)*p <= 0x20) p++;
+  while (end > p && (unsigned char)end[-1] <= 0x20) end--;
+  if (p == end) {
+    return scr_h2_connect_invalid_url(cb);
+  }
+  const char *sep = NULL;
+  for (const char *s = p; s + 2 < end; s++) {
+    if (s[0] == ':' && s[1] == '/' && s[2] == '/') {
+      sep = s;
+      break;
+    }
+  }
+  size_t scheme_len;
+  const char *host;
+  if (sep != NULL) {
+    scheme_len = (size_t)(sep - p);
+    host = sep + 3;
+  } else {
+    /* a scheme spelled without "//": "http:host" is the form the parser
+     * completes to an authority, and "name:rest" under any other scheme is
+     * Node's unsupported-protocol answer. */
+    const char *colon = NULL;
+    for (const char *s = p; s < end; s++) {
+      if (*s == ':') {
+        colon = s;
+        break;
+      }
+    }
+    if (colon == NULL) {
+      return scr_h2_connect_invalid_url(cb);
+    }
+    scheme_len = (size_t)(colon - p);
+    host = colon + 1;
+  }
+  /* the scheme grammar: a letter, then letters, digits, "+", "-" and "." */
+  bool scheme_ok = scheme_len > 0;
+  for (size_t i = 0; scheme_ok && i < scheme_len; i++) {
+    char ch = p[i];
+    bool alpha = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+    scheme_ok = alpha || (i > 0 && ((ch >= '0' && ch <= '9') || ch == '+' || ch == '-' ||
+                                    ch == '.'));
+  }
+  if (!scheme_ok) {
+    return scr_h2_connect_invalid_url(cb);
+  }
+  bool secure = scheme_len == 5 && scr_h2_scheme_is(p, scheme_len, "https");
+  if (!secure && !(scheme_len == 4 && scr_h2_scheme_is(p, scheme_len, "http"))) {
+    /* Node's ERR_HTTP2_UNSUPPORTED_PROTOCOL, the scheme as the parser
+     * lowercases it: `protocol "ftp:" is unsupported.` */
+    char lowered[41];
+    size_t n = scheme_len > 40 ? 40 : scheme_len;
+    for (size_t i = 0; i < n; i++) {
+      char ch = p[i];
+      lowered[i] = (ch >= 'A' && ch <= 'Z') ? (char)(ch + 32) : ch;
+    }
+    if (cb) scr_closure_release(cb);
+    char msg[96];
+    int m = snprintf(msg, sizeof msg, "protocol \"%.*s:\" is unsupported.", (int)n, lowered);
+    scr_throw_error_msg_code(SCR_ERR_ERROR, msg, (size_t)m, "ERR_HTTP2_UNSUPPORTED_PROTOCOL");
+    return NULL;
+  }
+  /* WHATWG runs over any "/" and "\" between the scheme and the authority:
+   * "http:///h" names h. */
+  while (host < end && (*host == '/' || *host == '\\')) host++;
+  /* the authority ends at the path, query or fragment */
+  const char *auth_end = host;
+  while (auth_end < end && *auth_end != '/' && *auth_end != '\\' && *auth_end != '?' &&
+         *auth_end != '#') {
+    auth_end++;
+  }
+  /* userinfo ends at the authority's last "@" and is not dialed */
+  const char *at = NULL;
+  for (const char *s = host; s < auth_end; s++) {
+    if (*s == '@') at = s;
+  }
+  if (at != NULL) host = at + 1;
   const char *host_end = host;
-  while (host_end < end && *host_end != ':' && *host_end != '/' && *host_end != '?' &&
-         *host_end != '#') {
-    host_end++;
+  while (host_end < auth_end && *host_end != ':') host_end++;
+  size_t hlen = (size_t)(host_end - host);
+  /* an empty host, or one carrying a character the URL host grammar cannot
+   * hold (a space, a control character, or "#/?:<>@\^|"), is Invalid URL */
+  bool host_ok = hlen > 0;
+  for (size_t i = 0; host_ok && i < hlen; i++) {
+    unsigned char ch = (unsigned char)host[i];
+    if (ch <= 0x20 || ch == 0x7f) {
+      host_ok = false;
+    } else if (ch == '#' || ch == '/' || ch == ':' || ch == '<' || ch == '>' || ch == '?' ||
+               ch == '@' || ch == '\\' || ch == '^' || ch == '|') {
+      host_ok = false;
+    }
+  }
+  if (!host_ok) {
+    return scr_h2_connect_invalid_url(cb);
   }
   double default_port = secure ? 443 : 80;
   double port = default_port;
-  if (host_end < end && *host_end == ':') {
+  if (host_end < auth_end && *host_end == ':') {
+    /* a port is present: WHATWG URL rules — digits only, below 65536 */
     const char *q = host_end + 1;
-    if (q < end && *q != '/' && *q != '?' && *q != '#') {
-      /* a port is present: WHATWG URL rules — digits only, below 65536
-       * (Node rejects anything else as an invalid URL before dialing) */
-      if (*q < '0' || *q > '9') {
-        if (cb) scr_closure_release(cb);
-        static const char text[] = "Invalid URL";
-        scr_throw_error_msg_code(SCR_ERR_TYPE, text, sizeof text - 1, "ERR_INVALID_URL");
-        return NULL;
-      }
+    if (q < auth_end && *q >= '0' && *q <= '9') {
       double parsed = 0;
-      while (q < end && *q >= '0' && *q <= '9') {
+      while (q < auth_end && *q >= '0' && *q <= '9') {
         parsed = parsed * 10 + (*q - '0');
         q++;
       }
-      if ((q < end && *q != '/' && *q != '?' && *q != '#') || parsed > 65535) {
-        if (cb) scr_closure_release(cb);
-        static const char text[] = "Invalid URL";
-        scr_throw_error_msg_code(SCR_ERR_TYPE, text, sizeof text - 1, "ERR_INVALID_URL");
-        return NULL;
+      if (parsed > 65535 || q != auth_end) {
+        return scr_h2_connect_invalid_url(cb);
       }
       port = parsed;
+    } else if (q != auth_end) {
+      return scr_h2_connect_invalid_url(cb);
     }
   }
   ScrH2Session *s = scr_h2_session_new(true);
-  size_t hlen = (size_t)(host_end - host);
   ScrStr *host_str = scr_str_new(host, hlen);
   /* Resolve for the dial only (the http client's rule): the TLS wrap below
    * takes host_str, the NAME, because that is what SNI and verification
@@ -7496,18 +7582,18 @@ ScrH2Session *scr_http2_connect(ScrStr *url /*borrowed*/, bool reject_unauthoriz
   ScrNetSocket *sock = scr_net_connect(port, dial_addr, NULL);
   scr_str_release(dial_addr);
   if (sock == NULL) {
-    /* An out-of-range port fails the dial's validation, which leaves its
-     * exception pending: there is no socket to install the reader on, so
-     * the half-built session is released and the throw reaches the caller
-     * like every other connect argument error. */
+    /* The dial failed with its own exception pending (a host that does not
+     * resolve, a port the net layer refuses): there is no socket to install
+     * the reader on, so the half-built session is released and the throw
+     * reaches the caller like every other connect argument error. */
     scr_str_release(host_str);
     if (cb) scr_closure_release(cb);
     scr_http2_session_release(s);
     return NULL;
   }
   /* :authority — host[:port], the port elided when it is the default. The
-   * port text is built only after the dial validated the range, so the
-   * cast to int never sees an out-of-range value. */
+   * port was range-checked by the parse above, so the cast to int never
+   * sees an out-of-range value. */
   ScrH2Buf auth = {0};
   scr_h2_buf_put(&auth, host, hlen);
   if (port != default_port) {

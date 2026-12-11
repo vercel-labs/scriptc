@@ -457,6 +457,8 @@ typedef struct ScrAsyncHookOps {
   void (*init)(double id, const char *type, size_t type_len, double trigger, ScrDyn *resource);
   void (*before)(double id); /* about to run this resource's callback */
   void (*after)(double id);  /* the callback returned or threw */
+  /* The resource's lifetime ended. A promise reports it at a later runtime
+   * checkpoint, never inside the release or collector pass that ended it. */
   void (*destroy)(double id);
   void (*promise_resolve)(double id); /* a tracked promise settled */
 } ScrAsyncHookOps;

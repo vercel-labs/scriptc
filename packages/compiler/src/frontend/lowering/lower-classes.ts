@@ -960,6 +960,13 @@ export interface ClassInfo {
    * no-dynamic-dispatch semantics by construction). A `gen` entry has a
    * generator body whose direct calls enter through its spawn wrapper. */
   methods: Map<string, ClassMethodSignature>;
+  /** Members a linked module installed on this class's prototype once at
+   * its top level (prototype-augmentation.ts): the function expression the
+   * method body lowers from. Absent for a class nothing augments. */
+  installedMethods?: Map<string, ts.FunctionExpression | ts.MethodDeclaration>;
+  /** The descriptor flags an installed member was defined with; omitted
+   * fields default to false, as Object.defineProperty's do. */
+  installedMethodAttributes?: Map<string, { writable: boolean; configurable: boolean }>;
   /** Own JS overrides whose signature cannot use the inherited ABI. The slot
    * retains that ABI, but its implementation throws before executing. */
   methodEntryFences?: Map<string, ScrDiagnostic>;
@@ -1853,6 +1860,13 @@ function inheritedJsFieldType(
   type: IrType,
 ): IrType {
   for (const expression of lowerer.inheritedJsFieldWrites.get(decl)?.get(name) ?? []) {
+    if (expression === null) {
+      // A bare redeclaration in a descendant defines `undefined` at that
+      // class's field position, so the shared slot must hold undefined.
+      const widened = lowerer.withUndefinedArmOf(type) ?? DYN;
+      if (!typeEquals(type, widened)) type = widened;
+      continue;
+    }
     // Keep one shared layout, including sibling subclasses. A descendant
     // initializer that exceeds the base slot needs checked JS storage.
     if (!typeEquals(type, jsFieldInitializerType(lowerer, type, expression))) return DYN;
@@ -4411,8 +4425,20 @@ export function collectClassShapeInner(
             `${dynFieldTypeSpelling(lowerer, member.name)}-typed class fields`,
           );
         }
+        // A JavaScript class field without an initializer is [[Define]]d as
+        // `undefined` at its declaration position, before the constructor
+        // body runs. The widened type (`T | undefined`, or the checked-
+        // dynamic type) stores that value; the field-order statement below
+        // records the own property at the same position Node defines it.
         const undefinedInitializer =
-          type.kind === "dyn" && !member.initializer ? locOf(member) : undefined;
+          isJsSourceFile(ts.getSourceFileOfNode(member)) &&
+          !member.initializer &&
+          (type.kind === "dyn" ||
+            (type.kind === "union" && lowerer.armTag(type.unionId, UNDEFINED_T) >= 0))
+            ? locOf(member)
+            : type.kind === "dyn" && !member.initializer
+              ? locOf(member)
+              : undefined;
         if (fields.has(member.name.text)) {
           // REDECLARING an inherited field: Node [[Define]]s the OWN
           // property again when THIS class's field initializers run
@@ -4426,7 +4452,23 @@ export function collectClassShapeInner(
           // JS dyn redeclaration resets the existing slot to undefined.
           // Other bare or type-changing redeclarations keep the fence.
           const baseType = fields.get(member.name.text)!;
-          if ((member.initializer || type.kind === "dyn") && typeEquals(type, baseType)) {
+          // A JavaScript bare redeclaration defines `undefined` at this
+          // class's field position over a base slot that may already hold a
+          // value; the slot was widened with it before collection.
+          const jsBareRedeclare =
+            isJsSourceFile(ts.getSourceFileOfNode(member)) &&
+            !member.initializer &&
+            !ts.isPrivateIdentifier(member.name);
+          if (
+            jsBareRedeclare &&
+            (baseType.kind === "dyn" ||
+              (baseType.kind === "union" && lowerer.armTag(baseType.unionId, UNDEFINED_T) >= 0))
+          )
+            type = baseType;
+          if (
+            (member.initializer || type.kind === "dyn" || jsBareRedeclare) &&
+            typeEquals(type, baseType)
+          ) {
             fieldOrder.push({
               name: member.name.text,
               type,
@@ -6103,6 +6145,16 @@ export function collectClassShapeInner(
 
     if (isJsSourceFile(ts.getSourceFileOfNode(decl))) {
       widenJsFieldsForUndefinedWrites(lowerer, decl, fields, fieldOrder, runtimeOptionalFields);
+      // A slot an inherited bare redeclaration widened (a descendant
+      // defines the field as undefined at its own position) holds undefined
+      // at run time; this class's own reads of it must keep the stored
+      // union, like the local widenings above. A method returning the field
+      // then crosses as a checked value instead of converting the slot's
+      // undefined to its inferred stem and aborting.
+      for (const [name, t] of fields) {
+        if (t.kind === "union" && lowerer.armTag(t.unionId, UNDEFINED_T) >= 0)
+          runtimeOptionalFields.add(name);
+      }
       // The member loop above ran before the constructor scan settled the
       // field slots, so a method returning a runtime-optional field (`return
       // this.ready` after `this.ready = void 0`) still carries the checker's
@@ -9404,24 +9456,10 @@ export function lowerClassExpressionInfo(
   // An Array subclass's methods build their results through the class's
   // species helper, which constructs the class by name; a function-local
   // class is constructed from the class value of its evaluation.
-  if (
-    local &&
-    expr.heritageClauses?.nodes.some(
-      (clause) =>
-        clause.token === ts.SyntaxKind.ExtendsKeyword &&
-        clause.types.nodes.some(
-          (base) =>
-            ts.isIdentifier(base.expression) && lowerer.isStdlibGlobal(base.expression, "Array"),
-        ),
-    )
-  ) {
-    lowerer.unsupported(
-      "SC1090",
-      expr,
-      "Array subclasses declared inside functions",
-      "declare the class at module level",
-    );
-  }
+  // An Array subclass declared inside a function is constructed from the
+  // class value its evaluation stored on the receiver the species is built
+  // from (array-classes.ts), so its methods and constructor work like a
+  // module-level class's.
   lowerer.collectingExprClasses.add(expr);
   try {
     // Heritage the class statement evaluates itself: a base chosen at run
@@ -11134,8 +11172,8 @@ export function collectInheritedJsFieldWrites(
         !node.heritageClauses?.nodes.length
       )
         return;
-      const writes = new Map<string, ts.Expression[]>();
-      const addWrite = (name: string, expression: ts.Expression): void => {
+      const writes = new Map<string, (ts.Expression | null)[]>();
+      const addWrite = (name: string, expression: ts.Expression | null): void => {
         const existing = writes.get(name);
         if (existing) existing.push(expression);
         else writes.set(name, [expression]);
@@ -11169,12 +11207,12 @@ export function collectInheritedJsFieldWrites(
           member.modifiers?.nodes.some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword)
         )
           continue;
-        if (ts.isPropertyDeclaration(member) && member.initializer) {
+        if (ts.isPropertyDeclaration(member)) {
           const name = ts.isPrivateIdentifier(member.name)
             ? null
             : classMemberNameOf(lowerer, member.name);
-          if (name !== null) addWrite(name, member.initializer);
-          scan(member.initializer);
+          if (name !== null) addWrite(name, member.initializer ?? null);
+          if (member.initializer) scan(member.initializer);
         }
         if (
           ts.isConstructorDeclaration(member) ||
@@ -11711,7 +11749,11 @@ export function lowerClassMembers(lowerer: Lowerer, info: ClassInfo): IrFunction
   for (const { mName, member } of lowerer.classMethodMembers(info)) {
     if (!always && !lowerer.wantBody(`%${className}.${mName}`)) continue;
     try {
-      const fn = lowerer.lowerClassMethodMember(info, member);
+      const fn = lowerer.lowerClassMethodMember(
+        info,
+        member,
+        info.installedMethods?.get(mName) === member ? mName : undefined,
+      );
       if (fn) out.push(fn);
     } catch (e) {
       if (!(e instanceof PoisonError)) throw e;
@@ -12528,9 +12570,14 @@ export function classIteratorRestDrainCall(
 export function lowerClassMethodMember(
   lowerer: Lowerer,
   info: ClassInfo,
-  fnLike: ts.MethodDeclaration | ts.AccessorDeclaration,
+  fnLike: ts.MethodDeclaration | ts.AccessorDeclaration | ts.FunctionExpression,
+  mName?: string,
 ): IrFunction | null {
   if (info.localClass?.ready) {
+    if (mName !== undefined)
+      return info.localClass.bodies.get(`%${info.def.name}.${mName}`) ?? null;
+    if (!ts.isMethodDeclaration(fnLike) && !ts.isGetAccessor(fnLike) && !ts.isSetAccessor(fnLike))
+      return null;
     const member = classMemberNameOf(lowerer, fnLike.name);
     const name = ts.isMethodDeclaration(fnLike)
       ? member
@@ -12538,28 +12585,37 @@ export function lowerClassMethodMember(
     return info.localClass.bodies.get(`%${info.def.name}.${name}`) ?? null;
   }
   return withInstanceBindings(lowerer, info, () =>
-    lowerClassMethodMemberInner(lowerer, info, fnLike),
+    lowerClassMethodMemberInner(lowerer, info, fnLike, mName),
   );
 }
 
 function lowerClassMethodMemberInner(
   lowerer: Lowerer,
   info: ClassInfo,
-  fnLike: ts.MethodDeclaration | ts.AccessorDeclaration,
+  fnLike: ts.MethodDeclaration | ts.AccessorDeclaration | ts.FunctionExpression,
+  nameOverride?: string,
 ): IrFunction | null {
   const className = info.def.name;
   const thisType: IrType = { kind: "object", className };
-  const memberName = classMemberNameOf(lowerer, fnLike.name);
+  const blameNode: ts.Node = fnLike.name ?? fnLike;
+  let memberName: string | null = nameOverride ?? null;
+  if (memberName === null) {
+    if (!ts.isMethodDeclaration(fnLike) && !ts.isGetAccessor(fnLike) && !ts.isSetAccessor(fnLike))
+      return null;
+    memberName = classMemberNameOf(lowerer, fnLike.name);
+  }
   if (memberName === null) return null;
-  const mName = ts.isMethodDeclaration(fnLike)
-    ? memberName
-    : `${ts.isGetAccessor(fnLike) ? "get" : "set"}:${memberName}`;
+  const mName = ts.isGetAccessor(fnLike)
+    ? `get:${memberName}`
+    : ts.isSetAccessor(fnLike)
+      ? `set:${memberName}`
+      : memberName;
   const sig = info.methods.get(mName);
   if (!sig || !fnLike.body) return null;
   const entryFence = info.methodEntryFences?.get(mName);
   if (entryFence) {
     lowerer.runtimeFences.push(entryFence);
-    return lowerer.deferToRuntimeFence(lowerer.diags.length, fnLike.name, {
+    return lowerer.deferToRuntimeFence(lowerer.diags.length, blameNode, {
       kind: "function",
       name: `%${className}.${mName}`,
       params: [
@@ -12606,14 +12662,14 @@ function lowerClassMethodMemberInner(
           return (
             narrowOverrideArgument(
               lowerer,
-              fnLike.name,
+              blameNode,
               ref,
               adapter.params[i - 1]!.type,
               `${info.def.jsName ?? className.replace(/^%/, "")}.${mName}`,
               declared !== undefined && ts.isIdentifier(declared.name)
                 ? declared.name.text
                 : `#${i}`,
-            ) ?? lowerer.coerceInto(fnLike.name, ref, adapter.params[i - 1]!.type)
+            ) ?? lowerer.coerceInto(blameNode, ref, adapter.params[i - 1]!.type)
           );
         }),
         type: adapter.ret,
@@ -12629,7 +12685,7 @@ function lowerClassMethodMemberInner(
         if (!absent)
           lowerer.unsupported(
             "SC1090",
-            fnLike.name,
+            blameNode,
             "an override's extra trailing parameter has no omitted value",
           );
         call.args.push(absent);
@@ -12643,8 +12699,8 @@ function lowerClassMethodMemberInner(
         mName === "toString" && sig.ret.kind === "string"
           ? call.type.kind === "dyn"
             ? { kind: "libCall", fn: "dyn.stringConstructor", args: [call], type: STRING, loc }
-            : lowerer.ensureString(call, fnLike.name)
-          : lowerer.coerceInto(fnLike.name, call, sig.ret);
+            : lowerer.ensureString(call, blameNode)
+          : lowerer.coerceInto(blameNode, call, sig.ret);
       const body: IrStmt[] =
         sig.ret.kind === "void"
           ? [
@@ -12673,7 +12729,7 @@ function lowerClassMethodMemberInner(
 function lowerClassMethodBody(
   lowerer: Lowerer,
   info: ClassInfo,
-  fnLike: ts.MethodDeclaration | ts.AccessorDeclaration,
+  fnLike: ts.MethodDeclaration | ts.AccessorDeclaration | ts.FunctionExpression,
   fnName: string,
   sig: ClassMethodSignature,
 ): IrFunction | null {
@@ -12930,12 +12986,18 @@ export function fieldInitStmts(lowerer: Lowerer, info: ClassInfo, thisLocal: IrL
     }
     if (f.undefinedInitializer) {
       const loc = f.undefinedInitializer;
+      // The slot's own let-undefined spelling: the checked-dynamic undefined
+      // for a dyn slot, the interned undefined arm for `T | undefined`.
+      const value =
+        f.type.kind === "dyn"
+          ? dynUndefinedExpr(loc)
+          : (lowerer.wrappedUndefined(f.type, loc) ?? dynUndefinedExpr(loc));
       out.push({
         kind: "fieldSet",
         obj: { kind: "varRef", localId: thisLocal.id, type: thisType, loc },
         className: info.def.name,
         field: f.name,
-        value: dynUndefinedExpr(loc),
+        value,
         define: true,
         loc,
       });

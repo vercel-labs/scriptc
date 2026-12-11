@@ -1,10 +1,11 @@
 // node:querystring.parse — separators and maxKeys (Node is the oracle).
 // Custom sep/eq including multi-character and multi-byte sequences (the
 // scan's naive partial-match resets are quirk-faithful: an overlapping
-// partial match is NOT re-examined, Node's own behavior), the falsy rule
-// (null/undefined/'' all mean the defaults), and maxKeys' pair budget —
-// which empty skipped segments consume too, and which 0 and negatives
-// remove entirely (Node's `maxKeys > 0 ? maxKeys : -1`).
+// partial match is NOT re-examined, Node's own behavior), non-ASCII
+// sequences that share a UTF-8 lead byte but stay distinct UTF-16 code
+// units, the falsy rule (null/undefined/'' all mean the defaults), and
+// maxKeys' pair budget — which empty skipped segments consume too, and
+// which 0 and negatives remove entirely (Node's `maxKeys > 0 ? maxKeys : -1`).
 import { parse } from "node:querystring";
 
 // Custom separators.
@@ -17,6 +18,14 @@ console.log("S6", JSON.stringify(parse("a☃1;b☃2", ";", "☃")));
 console.log("S7", JSON.stringify(parse("aabX=1", "ab")));
 console.log("S8", JSON.stringify(parse("a=1&b=2", null, null)));
 console.log("S9", JSON.stringify(parse("x🌍y=1&z=2", null, "🌍")));
+// Non-ASCII sep and eq sharing a UTF-8 lead byte ('é' C3 A9 / 'è' C3 A8,
+// '₫' E2 82 AB / '€' E2 82 AC): Node compares UTF-16 code units, so
+// neither sequence may consume the other's prefix.
+console.log("S10", JSON.stringify(parse("aè1", "é", "è")));
+console.log("S11", JSON.stringify(parse("a€1", "₫", "€")));
+console.log("S12", JSON.stringify(parse("a🎉1", "😀", "🎉")));
+// 😁 and 😀 share a high surrogate (D83D), so the eq still never matches.
+console.log("S13", JSON.stringify(parse("a😀1", "😁", "😀")));
 
 // maxKeys: the pair budget.
 console.log("M1", JSON.stringify(parse("a=1&b=2&c=3", null, null, { maxKeys: 2 })));

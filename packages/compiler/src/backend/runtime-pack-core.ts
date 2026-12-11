@@ -404,6 +404,13 @@ export function effectiveRuntimeFeatures(
     // The JavaScript object model build's code is the dynamic tier's, so a
     // program with it links the dynamic-tier units too.
     dynTier: features.dynTier === true || jsObjectModel,
+    // scr_json.c's object model build (and scr_dyn_handle_props.c) reads a
+    // descriptor's inherited members through scr_dyn_inherited_read, which
+    // scr_dyn_invoke.c defines. A program can reach the object model through
+    // a JavaScript-only fact (a mutable buffer, a BigInt view, a handle's own
+    // properties) with no dyn feature of its own, so the object model links
+    // the dyn-invoke unit whichever fact named it.
+    dynInvoke: features.dynInvoke === true || jsObjectModel,
     streamDyn: features.streamDyn === true,
     handleProps: features.handleProps === true,
     childLifecycle: features.childLifecycle === true,
@@ -662,9 +669,9 @@ export function selectRuntimePackArtifacts(
     !selectedFlavor.runtime_units.some((unit) => unit.source === "scr_intl.c")
   )
     throw new RuntimePackError(
-      `the ${manifest.target.name} runtime pack has no Intl support: it carries no ICU, and only the linux-x64-gnu and macos-arm64 packs (@scriptc/runtime-linux-x64-gnu, @scriptc/runtime-darwin-arm64) provide Intl`,
+      `the ${manifest.target.name} runtime pack has no Intl support: it carries no ICU, and only the linux-x64-gnu, macos-arm64 and macos-x64 runtime packs (@scriptc/runtime-linux-x64-gnu, @scriptc/runtime-darwin-arm64, @scriptc/runtime-darwin-x64) provide Intl`,
       "unsupported",
-      `Intl needs an ICU the pack can reach: linux-x64-gnu builds it into the pack, macos-arm64 uses the one macOS ships with the pack's own data file. Windows' system ICU is an older release than Node's, so Intl there stays a refusal. Intl is reached here through the import graph (possibly a dependency's), not necessarily at this site: build for x86_64-linux-gnu or arm64-macos with the matching runtime package, or remove the Intl use from the program's graph. scriptc coverage lists the Intl members a program reaches.`,
+      `Intl needs an ICU the pack can reach: linux-x64-gnu builds it into the pack, and the macOS packs use the one macOS ships with the pack's own data file. Windows' system ICU is an older release than Node's, so Intl there stays a refusal. Intl is reached here through the import graph (possibly a dependency's), not necessarily at this site: build for x86_64-linux-gnu, arm64-apple-macos or x86_64-apple-macos with the matching runtime package, or remove the Intl use from the program's graph. scriptc coverage lists the Intl members a program reaches.`,
     );
   return {
     features,

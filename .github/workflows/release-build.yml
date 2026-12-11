@@ -196,9 +196,11 @@ jobs:
         with:
           platform: ${{ matrix.platform }}
           llvm-asset: ${{ matrix.llvm_asset }}
-      # Platforms whose runtime pack builds with Zig install it from the pinned archive (see the action).
+      # Platforms whose runtime pack builds with Zig install it from the
+      # pinned archive (see the action); the darwin packs keep Apple clang for
+      # the C units and use Zig's C++ driver only for their ICU archive.
       - uses: ./.github/actions/zig
-        if: matrix.use_zig
+        if: matrix.use_zig || startsWith(matrix.platform, 'darwin')
       # The Linux helpers link LLVM built with ThinLTO and a profile of the
       # helper's code generation (native/llvm-codegen/llvm-dist.mjs), from a
       # release of this repository. Without that archive they link LLVM's
@@ -307,9 +309,11 @@ jobs:
         with:
           platform: ${{ matrix.platform }}
           llvm-asset: ${{ matrix.llvm_asset }}
-      # Platforms whose runtime pack builds with Zig install it from the pinned archive (see the action).
+      # Platforms whose runtime pack builds with Zig install it from the
+      # pinned archive (see the action); the darwin packs keep Apple clang for
+      # the C units and use Zig's C++ driver only for their ICU archive.
       - uses: ./.github/actions/zig
-        if: matrix.use_zig
+        if: matrix.use_zig || startsWith(matrix.platform, 'darwin')
       # A musl CLI ships tsc-ts's musl executable, and these jobs run on glibc
       # runners, where pnpm installs only the glibc platform packages.
       - name: Let pnpm install musl platform packages

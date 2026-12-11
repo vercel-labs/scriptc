@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/bigint-wrap-eval-order.ts"
+ ],
+ "diags": []
+}

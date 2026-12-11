@@ -923,6 +923,7 @@ const BOUNDED_KINDS: ReadonlySet<string> = new Set([
   "selfRef",
   "unionWrap",
   "unionRetype",
+  "arrayRetype",
   "unionNarrow",
   "unionDisc",
   "unionIsTag",

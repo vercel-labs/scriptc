@@ -1042,6 +1042,13 @@ jobs:
         env:
           SCRIPTC_NATIVE_CLI: ${{ github.workspace }}/.scriptc/native-cli/bin/scriptc
         run: pnpm exec vitest run tests/harness/native-compiler-view-cast.test.ts
+      # The distributed binary must take the IR envelope path itself: the
+      # JavaScript CLI builds it, and the native compiler runs the same
+      # fromModule pipeline only if this build is from the current source.
+      - name: Build an IR envelope with the native compiler
+        env:
+          SCRIPTC_NATIVE_CLI: ${{ github.workspace }}/.scriptc/native-cli/bin/scriptc
+        run: pnpm exec vitest run tests/harness/native-compiler-build-ir.test.ts
 
   effects:
     needs: [validation_scope, lanes, native_linux]

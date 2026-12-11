@@ -3791,6 +3791,11 @@ uint64_t scr_hrtime_ns(void) {
 #endif
 }
 
+/* process.hrtime.bigint() at a direct call site: the reading the dynamic
+ * hrtime value's bigint member answers (scr_node_builtin.c), boxed as a
+ * typed bigint with no dynamic object, key lookup or closure call. */
+ScrBigInt *scr_process_hrtime_bigint(void) { return scr_bigint_from_u64(scr_hrtime_ns()); }
+
 #ifdef _WIN32
 /* GetProcessTimes/GetThreadTimes answer 100ns units; Node reports µs. */
 static double scr_filetime_us(FILETIME ft) {
@@ -7641,6 +7646,8 @@ bool scr_fs_rm_retry_options_ok(double max_retries, double retry_delay) {
  * with the failing path, exactly like the plain options form. rmSync
  * validates the options before the path. */
 void scr_fs_rm_opts_retry(ScrStr *path, bool recursive, bool force, double max_retries, double retry_delay) {
+  /* A pending exception (a failed option read) never reaches a removal. */
+  if (scr_exc_pending()) return;
   if (!scr_fs_rm_retry_options_ok(max_retries, retry_delay)) return;
   if (!scr_fs_path_ok(path, "path")) return;
   long tries = max_retries > 0 ? (long)max_retries : 0;
@@ -10817,10 +10824,194 @@ static void scr_sha1_blocks_ni(uint32_t h[5], const unsigned char *p, size_t blo
 }
 #endif
 
+/* ── SHA-2 kernels (arm64) ────────────────────────────────────────────
+ * On CPUs with the ARMv8 SHA-2 extension (FEAT_SHA1 and FEAT_SHA256:
+ * SHA256H, SHA256H2, SHA256SU0, SHA256SU1 for SHA-256, and SHA1C, SHA1P,
+ * SHA1M, SHA1SU0, SHA1SU1 for SHA-1), both process their blocks in
+ * vector registers; other CPUs use the portable blocks above. The CPU
+ * check runs once and is cached. */
+#if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__)) && !defined(_WIN32)
+#include <arm_neon.h>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#else
+#include <sys/auxv.h>
+#endif
+#define SCR_SHA_ARM 1
+#if defined(__clang__)
+#define SCR_SHA_ARM_TARGET __attribute__((target("sha2")))
+#else
+#define SCR_SHA_ARM_TARGET __attribute__((target("+sha2")))
+#endif
+
+static int scr_sha_arm_state; /* 0 unknown, 1 available, 2 absent */
+
+static bool scr_sha_arm(void) {
+  if (scr_sha_arm_state == 0) {
+    bool ok;
+#if defined(__APPLE__)
+    int sha1 = 0, sha256 = 0;
+    size_t size = sizeof sha1;
+    ok = sysctlbyname("hw.optional.arm.FEAT_SHA1", &sha1, &size, NULL, 0) == 0 && sha1 != 0;
+    if (ok) {
+      size = sizeof sha256;
+      ok = sysctlbyname("hw.optional.arm.FEAT_SHA256", &sha256, &size, NULL, 0) == 0 &&
+           sha256 != 0;
+    }
+#else
+    unsigned long hwcap = getauxval(AT_HWCAP);
+    ok = (hwcap & ((1ul << 5) | (1ul << 6))) == ((1ul << 5) | (1ul << 6)); /* SHA1, SHA2 */
+#endif
+    scr_sha_arm_state = ok ? 1 : 2;
+  }
+  return scr_sha_arm_state == 1;
+}
+
+/* One group of four rounds. Both instructions read the four values the
+ * other one updates, so the old ABCD is kept for SHA256H2. */
+#define SCR_SHA256_ARM_GROUP(w, k)                    \
+  do {                                                \
+    uint32x4_t wk = vaddq_u32((w), vld1q_u32(k));     \
+    uint32x4_t old = abcd;                            \
+    abcd = vsha256hq_u32(old, efgh, wk);              \
+    efgh = vsha256h2q_u32(efgh, old, wk);             \
+  } while (0)
+
+/* The next four schedule words from the four groups before them. */
+#define SCR_SHA256_ARM_SCHEDULE(w0, w1, w2, w3) \
+  ((w0) = vsha256su1q_u32(vsha256su0q_u32((w0), (w1)), (w2), (w3)))
+
+SCR_SHA_ARM_TARGET static void scr_sha256_blocks_arm(uint32_t h[8], const unsigned char *p,
+                                                     size_t blocks) {
+  uint32x4_t abcd = vld1q_u32(&h[0]);
+  uint32x4_t efgh = vld1q_u32(&h[4]);
+  for (; blocks != 0; blocks--, p += 64) {
+    uint32x4_t abcd_orig = abcd, efgh_orig = efgh;
+    uint32x4_t w0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 0)));
+    uint32x4_t w1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 16)));
+    uint32x4_t w2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 32)));
+    uint32x4_t w3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 48)));
+    SCR_SHA256_ARM_GROUP(w0, &scr_sha256_k[0]);
+    SCR_SHA256_ARM_GROUP(w1, &scr_sha256_k[4]);
+    SCR_SHA256_ARM_GROUP(w2, &scr_sha256_k[8]);
+    SCR_SHA256_ARM_GROUP(w3, &scr_sha256_k[12]);
+    for (int i = 16; i < 64; i += 16) {
+      SCR_SHA256_ARM_SCHEDULE(w0, w1, w2, w3);
+      SCR_SHA256_ARM_GROUP(w0, &scr_sha256_k[i + 0]);
+      SCR_SHA256_ARM_SCHEDULE(w1, w2, w3, w0);
+      SCR_SHA256_ARM_GROUP(w1, &scr_sha256_k[i + 4]);
+      SCR_SHA256_ARM_SCHEDULE(w2, w3, w0, w1);
+      SCR_SHA256_ARM_GROUP(w2, &scr_sha256_k[i + 8]);
+      SCR_SHA256_ARM_SCHEDULE(w3, w0, w1, w2);
+      SCR_SHA256_ARM_GROUP(w3, &scr_sha256_k[i + 12]);
+    }
+    abcd = vaddq_u32(abcd, abcd_orig);
+    efgh = vaddq_u32(efgh, efgh_orig);
+  }
+  vst1q_u32(&h[0], abcd);
+  vst1q_u32(&h[4], efgh);
+}
+
+/* SHA-1's round constants, four bands of twenty, so a group loads its
+ * four with one vector read. */
+static const uint32_t scr_sha1_k[80] = {
+    0x5a827999, 0x5a827999, 0x5a827999, 0x5a827999, 0x5a827999, 0x5a827999, 0x5a827999,
+    0x5a827999, 0x5a827999, 0x5a827999, 0x5a827999, 0x5a827999, 0x5a827999, 0x5a827999,
+    0x5a827999, 0x5a827999, 0x5a827999, 0x5a827999, 0x5a827999, 0x5a827999, 0x6ed9eba1,
+    0x6ed9eba1, 0x6ed9eba1, 0x6ed9eba1, 0x6ed9eba1, 0x6ed9eba1, 0x6ed9eba1, 0x6ed9eba1,
+    0x6ed9eba1, 0x6ed9eba1, 0x6ed9eba1, 0x6ed9eba1, 0x6ed9eba1, 0x6ed9eba1, 0x6ed9eba1,
+    0x6ed9eba1, 0x6ed9eba1, 0x6ed9eba1, 0x6ed9eba1, 0x6ed9eba1, 0x8f1bbcdc, 0x8f1bbcdc,
+    0x8f1bbcdc, 0x8f1bbcdc, 0x8f1bbcdc, 0x8f1bbcdc, 0x8f1bbcdc, 0x8f1bbcdc, 0x8f1bbcdc,
+    0x8f1bbcdc, 0x8f1bbcdc, 0x8f1bbcdc, 0x8f1bbcdc, 0x8f1bbcdc, 0x8f1bbcdc, 0x8f1bbcdc,
+    0x8f1bbcdc, 0x8f1bbcdc, 0x8f1bbcdc, 0x8f1bbcdc, 0xca62c1d6, 0xca62c1d6, 0xca62c1d6,
+    0xca62c1d6, 0xca62c1d6, 0xca62c1d6, 0xca62c1d6, 0xca62c1d6, 0xca62c1d6, 0xca62c1d6,
+    0xca62c1d6, 0xca62c1d6, 0xca62c1d6, 0xca62c1d6, 0xca62c1d6, 0xca62c1d6, 0xca62c1d6,
+    0xca62c1d6, 0xca62c1d6, 0xca62c1d6};
+
+/* One group of four rounds with the choose (SHA1C), parity (SHA1P) or
+ * majority (SHA1M) function. The vector holds A, B, C, D in its lanes in
+ * that order, and E is a scalar. The group's E is ROL30 of the A it
+ * starts from (E after four rounds is D, which the round chain unrolls to
+ * ROL30 of that A), so the next group's E comes from the vector's A lane
+ * read BEFORE the group, not from the D lane it computes. */
+#define SCR_SHA1_ARM_GROUP(w, k, fn)                            \
+  do {                                                          \
+    uint32_t a = vgetq_lane_u32(abcd, 0);                       \
+    abcd = fn(abcd, e, vaddq_u32((w), vld1q_u32(k)));           \
+    e = vsha1h_u32(a);                                          \
+  } while (0)
+
+/* The next four schedule words from the four groups before them. */
+#define SCR_SHA1_ARM_SCHEDULE(w0, w1, w2, w3) \
+  ((w0) = vsha1su1q_u32(vsha1su0q_u32((w0), (w1), (w2)), (w3)))
+
+SCR_SHA_ARM_TARGET static void scr_sha1_blocks_arm(uint32_t h[5], const unsigned char *p,
+                                                   size_t blocks) {
+  uint32x4_t abcd = vld1q_u32(&h[0]);
+  uint32_t e = h[4];
+  for (; blocks != 0; blocks--, p += 64) {
+    uint32x4_t abcd_orig = abcd;
+    uint32_t e_orig = e;
+    uint32x4_t w0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 0)));
+    uint32x4_t w1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 16)));
+    uint32x4_t w2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 32)));
+    uint32x4_t w3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 48)));
+    /* Rounds 0-19 use Choose, 20-39 parity, 40-59 Majority, 60-79 parity;
+     * the constant changes with the function, every twenty rounds. */
+    SCR_SHA1_ARM_GROUP(w0, &scr_sha1_k[0], vsha1cq_u32);
+    SCR_SHA1_ARM_GROUP(w1, &scr_sha1_k[4], vsha1cq_u32);
+    SCR_SHA1_ARM_GROUP(w2, &scr_sha1_k[8], vsha1cq_u32);
+    SCR_SHA1_ARM_GROUP(w3, &scr_sha1_k[12], vsha1cq_u32);
+    SCR_SHA1_ARM_SCHEDULE(w0, w1, w2, w3);
+    SCR_SHA1_ARM_GROUP(w0, &scr_sha1_k[16], vsha1cq_u32);
+    SCR_SHA1_ARM_SCHEDULE(w1, w2, w3, w0);
+    SCR_SHA1_ARM_GROUP(w1, &scr_sha1_k[20], vsha1pq_u32);
+    SCR_SHA1_ARM_SCHEDULE(w2, w3, w0, w1);
+    SCR_SHA1_ARM_GROUP(w2, &scr_sha1_k[24], vsha1pq_u32);
+    SCR_SHA1_ARM_SCHEDULE(w3, w0, w1, w2);
+    SCR_SHA1_ARM_GROUP(w3, &scr_sha1_k[28], vsha1pq_u32);
+    SCR_SHA1_ARM_SCHEDULE(w0, w1, w2, w3);
+    SCR_SHA1_ARM_GROUP(w0, &scr_sha1_k[32], vsha1pq_u32);
+    SCR_SHA1_ARM_SCHEDULE(w1, w2, w3, w0);
+    SCR_SHA1_ARM_GROUP(w1, &scr_sha1_k[36], vsha1pq_u32);
+    SCR_SHA1_ARM_SCHEDULE(w2, w3, w0, w1);
+    SCR_SHA1_ARM_GROUP(w2, &scr_sha1_k[40], vsha1mq_u32);
+    SCR_SHA1_ARM_SCHEDULE(w3, w0, w1, w2);
+    SCR_SHA1_ARM_GROUP(w3, &scr_sha1_k[44], vsha1mq_u32);
+    SCR_SHA1_ARM_SCHEDULE(w0, w1, w2, w3);
+    SCR_SHA1_ARM_GROUP(w0, &scr_sha1_k[48], vsha1mq_u32);
+    SCR_SHA1_ARM_SCHEDULE(w1, w2, w3, w0);
+    SCR_SHA1_ARM_GROUP(w1, &scr_sha1_k[52], vsha1mq_u32);
+    SCR_SHA1_ARM_SCHEDULE(w2, w3, w0, w1);
+    SCR_SHA1_ARM_GROUP(w2, &scr_sha1_k[56], vsha1mq_u32);
+    SCR_SHA1_ARM_SCHEDULE(w3, w0, w1, w2);
+    SCR_SHA1_ARM_GROUP(w3, &scr_sha1_k[60], vsha1pq_u32);
+    SCR_SHA1_ARM_SCHEDULE(w0, w1, w2, w3);
+    SCR_SHA1_ARM_GROUP(w0, &scr_sha1_k[64], vsha1pq_u32);
+    SCR_SHA1_ARM_SCHEDULE(w1, w2, w3, w0);
+    SCR_SHA1_ARM_GROUP(w1, &scr_sha1_k[68], vsha1pq_u32);
+    SCR_SHA1_ARM_SCHEDULE(w2, w3, w0, w1);
+    SCR_SHA1_ARM_GROUP(w2, &scr_sha1_k[72], vsha1pq_u32);
+    SCR_SHA1_ARM_SCHEDULE(w3, w0, w1, w2);
+    SCR_SHA1_ARM_GROUP(w3, &scr_sha1_k[76], vsha1pq_u32);
+    abcd = vaddq_u32(abcd, abcd_orig);
+    e += e_orig;
+  }
+  vst1q_u32(&h[0], abcd);
+  h[4] = e;
+}
+#endif
+
 static void scr_sha256_blocks(uint32_t h[8], const unsigned char *p, size_t blocks) {
 #ifdef SCR_SHA_NI
   if (scr_sha_ni()) {
     scr_sha256_blocks_ni(h, p, blocks);
+    return;
+  }
+#endif
+#ifdef SCR_SHA_ARM
+  if (scr_sha_arm()) {
+    scr_sha256_blocks_arm(h, p, blocks);
     return;
   }
 #endif
@@ -10831,6 +11022,12 @@ static void scr_sha1_blocks(uint32_t h[5], const unsigned char *p, size_t blocks
 #ifdef SCR_SHA_NI
   if (scr_sha_ni()) {
     scr_sha1_blocks_ni(h, p, blocks);
+    return;
+  }
+#endif
+#ifdef SCR_SHA_ARM
+  if (scr_sha_arm()) {
+    scr_sha1_blocks_arm(h, p, blocks);
     return;
   }
 #endif

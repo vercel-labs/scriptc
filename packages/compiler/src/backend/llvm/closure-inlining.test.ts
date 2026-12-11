@@ -6,6 +6,7 @@ import { compile, deserializeModule } from "../../index.js";
 import type { IrModule } from "../../ir/ir.js";
 import { everyStmtList } from "../../ir/traverse.js";
 import { emitLlvmModule } from "./emitter.js";
+import { closureInlineHint } from "./emit-function.js";
 
 async function moduleFor(source: string): Promise<IrModule> {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-closure-inlining-"));
@@ -74,6 +75,36 @@ function make() {
 make()()
 `);
   expect(ir).toMatch(/define internal \S+ @sc_\S+\(ptr %sc_env[^\n]*alwaysinline #0 \{/);
+});
+
+test("a profile-guided build leaves a small closure's inline to the profile", async () => {
+  const source = `
+function make() {
+  let n = 0
+  function inc() {
+    n = n + 1
+  }
+  inc()
+  return inc
+}
+make()()
+`;
+  const mod = await moduleFor(source);
+  expect(emitLlvmModule(mod)).toMatch(
+    /define internal \S+ @sc_\S+\(ptr %sc_env[^\n]*alwaysinline #0 \{/,
+  );
+  // A small body keeps the forced inline even under a profile: the call is
+  // cheap, and its indirect call sites would not be profile-attributed.
+  const guided = emitLlvmModule(mod, { profileGuided: true });
+  expect(guided).toMatch(/define internal \S+ @sc_\S+\(ptr %sc_env[^\n]*alwaysinline #0 \{/);
+});
+
+test("the profile-guided hint leaves larger bodies to the profile", () => {
+  expect(closureInlineHint(true, 64)).toBe(true);
+  expect(closureInlineHint(true, 200)).toBe(true);
+  expect(closureInlineHint(true, undefined)).toBe(true);
+  expect(closureInlineHint(true, 63)).toBe(false);
+  expect(closureInlineHint(false, 10_000)).toBe(false);
 });
 
 test("a lifted closure body above the inline size keeps the cost model's decision", async () => {

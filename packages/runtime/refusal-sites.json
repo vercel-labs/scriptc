@@ -1243,13 +1243,13 @@
  },
  {
   "file": "scr_json.c",
-  "function": "scr_dyn_define_property",
+  "function": "scr_dyn_define_property_impl",
   "message": "Object.defineProperty on a numeric property of a native array is not supported yet",
   "code": "SC2020"
  },
  {
   "file": "scr_json.c",
-  "function": "scr_dyn_define_property",
+  "function": "scr_dyn_define_property_impl",
   "message": "Object.defineProperty on an array index or length is not supported yet",
   "code": "SC2020"
  },
@@ -2227,13 +2227,13 @@
  },
  {
   "file": "scr_worker_events.c",
-  "function": "scr_worker_new_options",
+  "function": "scr_worker_option_read",
   "message": "Worker option accessors are not supported yet",
   "code": "SC2020"
  },
  {
   "file": "scr_worker_events.c",
-  "function": "scr_worker_new_options",
+  "function": "scr_worker_options_supported",
   "message": "This Worker constructor option is not supported yet",
   "code": "SC2020"
  },

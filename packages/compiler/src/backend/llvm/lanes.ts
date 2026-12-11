@@ -565,30 +565,25 @@ function emitVectorToUint32(emitter: LlEmitter, value: string, width: number): s
   return low;
 }
 
-/** ToUint8Clamp as one lane of a vector, the same branch-free form the
- * scalar store uses: NaN and values at most 0 store 0, values at least 255
- * store 255, and the others round to nearest with ties to even. */
+/** ToUint8Clamp as one lane of a vector, the same form the scalar store uses:
+ * NaN and values at most 0 store 0, values at least 255 store 255, and the
+ * others round to nearest with ties to even. */
 function emitVectorClamp(emitter: LlEmitter, value: string, width: number): string {
   const B = emitter.B;
   const v = `<${width} x double>`;
-  const positive = B.tmp(),
+  emitter.declare(`declare ${v} @llvm.maximumnum.v${width}f64(${v}, ${v})`);
+  emitter.declare(`declare ${v} @llvm.minnum.v${width}f64(${v}, ${v})`);
+  emitter.declare(`declare ${v} @llvm.roundeven.v${width}f64(${v})`);
+  const low = B.tmp(),
     high = B.tmp(),
-    shifted = B.tmp(),
-    rounded = B.tmp(),
-    upper = B.tmp(),
-    clamped = B.tmp();
-  B.line(`${positive} = fcmp ogt ${v} ${value}, ${vectorSplatLiteral("double", "0.0")}`);
-  B.line(`${high} = fcmp oge ${v} ${value}, ${vectorSplatLiteral("double", "255.0")}`);
-  B.line(`${shifted} = fadd ${v} ${value}, ${vectorSplatLiteral("double", "4503599627370496.0")}`);
-  B.line(
-    `${rounded} = fsub ${v} ${shifted}, ${vectorSplatLiteral("double", "4503599627370496.0")}`,
-  );
-  B.line(
-    `${upper} = select <${width} x i1> ${high}, ${v} ${vectorSplatLiteral("double", "255.0")}, ${v} ${rounded}`,
-  );
-  B.line(`${clamped} = select <${width} x i1> ${positive}, ${v} ${upper}, ${v} zeroinitializer`);
+    rounded = B.tmp();
+  const zero = splatValue(emitter, "double", "0.0", width);
+  const ceiling = splatValue(emitter, "double", "255.0", width);
+  B.line(`${low} = call ${v} @llvm.maximumnum.v${width}f64(${v} ${value}, ${v} ${zero})`);
+  B.line(`${high} = call ${v} @llvm.minnum.v${width}f64(${v} ${low}, ${v} ${ceiling})`);
+  B.line(`${rounded} = call ${v} @llvm.roundeven.v${width}f64(${v} ${high})`);
   const out = B.tmp();
-  B.line(`${out} = fptoui ${v} ${clamped} to <${width} x i32>`);
+  B.line(`${out} = fptoui ${v} ${rounded} to <${width} x i32>`);
   return out;
 }
 

@@ -1528,6 +1528,8 @@ function emitAssertFailing(
  * `a.name.localeCompare(b.name)` reads both fields without retaining). */
 const READ_ONLY_STRING_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   "str.localeCompare",
+  "str.codePointCount",
+  "str.reverseCodePoints",
   "num.parseIntSlice",
 ]);
 

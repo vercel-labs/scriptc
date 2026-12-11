@@ -47,6 +47,10 @@ test("a poll key no registered socket owns is not read as one", async () => {
   const result = await execFileAsync(bin);
   expect(result.stdout).toBe(
     "the wake predicate covers deliverable work only\n" +
+      // The fixture's unix-socket case is compiled only off Windows.
+      (process.platform === "win32"
+        ? ""
+        : "the unix datagram dial truncates and NUL-stops the name as the addon does\n") +
       "a key no socket owns is not read as a socket\n" +
       "bind({ fd }) adopts the descriptor with the poller up\n",
   );

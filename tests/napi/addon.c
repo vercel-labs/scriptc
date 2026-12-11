@@ -788,6 +788,53 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
   }
 
   {
+    /* All property names with prototypes on: the inherited array's indices
+     * count, and reaching Object.prototype ends the walk without throwing. */
+    napi_value names = NULL;
+    uint32_t count = 0;
+    napi_get_all_property_names(env, exports, 0, 2, 1, &names);
+    napi_get_array_length(env, names, &count);
+    printf("p3 all_names count=%u\n", count);
+  }
+
+  {
+    /* Adding a name to a frozen object is a successful no-op. */
+    napi_value object = NULL, value = NULL;
+    bool present = false;
+    napi_create_object(env, &object);
+    napi_object_freeze(env, object);
+    napi_create_int32(env, 1, &value);
+    napi_status added = napi_set_named_property(env, object, "fresh", value);
+    napi_has_named_property(env, object, "fresh", &present);
+    printf("p3 frozen_add status=%d present=%d\n", (int)added, (int)present);
+  }
+
+  {
+    /* A configurable symbol property on an array deletes. */
+    napi_value array = NULL, symbol = NULL, held = NULL;
+    bool deleted = false, present = false;
+    napi_create_array(env, &array);
+    napi_create_symbol(env, NULL, &symbol);
+    napi_create_int32(env, 1, &held);
+    napi_set_property(env, array, symbol, held);
+    napi_status ds = napi_delete_property(env, array, symbol, &deleted);
+    napi_has_property(env, array, symbol, &present);
+    printf("p3 symbol_array status=%d deleted=%d present=%d\n", (int)ds, (int)deleted, (int)present);
+  }
+
+  {
+    /* A symbol property whose value is undefined is still present. */
+    napi_value object = NULL, symbol = NULL, undef = NULL;
+    bool present = false;
+    napi_create_object(env, &object);
+    napi_create_symbol(env, NULL, &symbol);
+    napi_get_undefined(env, &undef);
+    napi_set_property(env, object, symbol, undef);
+    napi_has_property(env, object, symbol, &present);
+    printf("p3 symbol_undefined present=%d\n", (int)present);
+  }
+
+  {
     /* The driver defines an accessor on module.exports before dlopen; this
      * write, during init, runs its setter. A write that releases the setter
      * before invoking it crashes here under ASan. */

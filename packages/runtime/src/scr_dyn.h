@@ -2257,6 +2257,8 @@ bool scr_dyn_array_prototype_element_fence(const ScrDyn *recv);
 bool scr_dyn_is_array_prototype(const ScrDyn *d);
 /* The builtin Object.prototype and Error.prototype singletons. */
 bool scr_dyn_is_object_prototype(const ScrDyn *d);
+bool scr_dyn_is_array_prototype(const ScrDyn *d);
+bool scr_dyn_is_error_prototype(const ScrDyn *d);
 bool scr_dyn_is_error_prototype(const ScrDyn *d);
 /* The checked-dynamic keyed WRITE (`h.k = v` on a dyn receiver): OBJ sets
  * the member (JS: later writes win, insertion order); undefined/null and

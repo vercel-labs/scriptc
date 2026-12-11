@@ -1346,7 +1346,10 @@ static bool scr_napi_try_set(ScrDyn *target, ScrDyn *key, ScrDyn *value) {
   ScrDyn *setter = NULL;
   if (scr_napi_object_like(target)) {
     descriptor = scr_dyn_get_own_property_descriptor(target, key);
-    if (descriptor != NULL) {
+    /* An absent property answers undefined, not NULL: adding a name to a
+     * non-extensible (frozen or sealed) object refuses the same way a
+     * read-only own property does. */
+    if (descriptor != NULL && descriptor->kind != SCR_DYN_UNDEF) {
       ScrDyn *writable = scr_dyn_obj_get(descriptor, "writable", 8); /* borrowed */
       ScrDyn *candidate = scr_dyn_obj_get(descriptor, "set", 3);     /* borrowed */
       bool accessor = candidate != NULL && candidate->kind == SCR_DYN_FUNC;
@@ -1357,6 +1360,7 @@ static bool scr_napi_try_set(ScrDyn *target, ScrDyn *key, ScrDyn *value) {
       }
       if (accessor) setter = scr_dyn_retain(candidate);
     } else if (!scr_dyn_is_extensible(target)) {
+      scr_dyn_release(descriptor);
       return false;
     }
   }
@@ -1366,17 +1370,54 @@ static bool scr_napi_try_set(ScrDyn *target, ScrDyn *key, ScrDyn *value) {
   return !scr_exc_pending();
 }
 
+/** The object that stores `target`'s symbol properties, +1; arrays and byte
+ * views keep them on their named-property table and functions on their
+ * property table. NULL when there is no such table. */
+static ScrDyn *scr_napi_symbol_holder(ScrDyn *target) {
+  switch (target->kind) {
+  case SCR_DYN_ARR:
+    return target->v.arr.properties ? scr_dyn_retain(target->v.arr.properties) : NULL;
+  case SCR_DYN_BYTES:
+    return target->v.bytes->properties ? scr_dyn_retain(target->v.bytes->properties) : NULL;
+  case SCR_DYN_FUNC:
+  case SCR_DYN_OBJ:
+    return scr_dyn_retain(target);
+  default:
+    return NULL;
+  }
+}
+
+/** Whether `target` has the symbol at this level or (unless `own`) through
+ * its prototype chain. Entries are read directly: JavaScript's `in` never
+ * runs an accessor, and a present property whose value is undefined is
+ * still present. */
+static bool scr_napi_has_symbol(ScrDyn *target, ScrDyn *key, bool own) {
+  ScrDyn *level = scr_dyn_retain(target);
+  bool present = false;
+  while (level != NULL) {
+    ScrDyn *holder = scr_napi_symbol_holder(level);
+    bool found = holder != NULL && scr_dyn_own_symbol_entry(holder, key) != NULL;
+    scr_dyn_release(holder);
+    if (found) {
+      present = true;
+      break;
+    }
+    if (own) break;
+    ScrDyn *next = scr_dyn_get_prototype(level);
+    scr_dyn_release(level);
+    if (next != NULL && next->kind == SCR_DYN_NULL) {
+      scr_dyn_release(next);
+      next = NULL;
+    }
+    level = next;
+  }
+  scr_dyn_release(level);
+  return present;
+}
+
 /** `key in target` (own only when `own`). */
 static bool scr_napi_has_keyed(ScrDyn *target, ScrDyn *key, bool own) {
-  if (key->kind == SCR_DYN_SYMBOL) {
-    /* An own symbol property, or one inherited from a builtin prototype. */
-    if (scr_dyn_own_symbol_entry(target, key) != NULL) return true;
-    if (own) return false;
-    ScrDyn *value = scr_dyn_symbol_key_get(target, key, true);
-    bool present = value != NULL && value->kind != SCR_DYN_UNDEF;
-    scr_dyn_release(value);
-    return present;
-  }
+  if (key->kind == SCR_DYN_SYMBOL) return scr_napi_has_symbol(target, key, own);
   return own ? scr_dyn_has_own(target, key->v.str) : scr_dyn_in(target, key->v.str);
 }
 
@@ -1386,8 +1427,12 @@ static bool scr_napi_delete_keyed(ScrDyn *target, ScrDyn *key) {
     /* The symbol store itself deletes unconditionally, so the sloppy
      * refusal (a non-configurable property, or a frozen object whose
      * properties all became non-configurable) is read off the descriptor
-     * first. */
-    ScrDyn *descriptor = scr_dyn_get_own_property_descriptor(target, key); /* +1 */
+     * first. The holder is where the symbol really lives: an array keeps
+     * its symbol table on v.arr.properties, so deleting through the array
+     * itself would leave the entry in place and report a refusal. */
+    ScrDyn *holder = scr_napi_symbol_holder(target); /* +1 or NULL */
+    if (holder == NULL) return true;
+    ScrDyn *descriptor = scr_dyn_get_own_property_descriptor(holder, key); /* +1 */
     bool had = descriptor != NULL && descriptor->kind == SCR_DYN_OBJ;
     bool configurable = false;
     if (had) {
@@ -1395,10 +1440,10 @@ static bool scr_napi_delete_keyed(ScrDyn *target, ScrDyn *key) {
       configurable = flag != NULL && scr_dyn_truthy(flag);
     }
     scr_dyn_release(descriptor);
-    if (!had) return true;
-    if (!configurable) return false;
-    scr_dyn_obj_delete_symbol_field(target, key);
-    return scr_dyn_own_symbol_entry(target, key) == NULL;
+    if (had && configurable) scr_dyn_obj_delete_symbol_field(holder, key);
+    bool gone = had && configurable && scr_dyn_own_symbol_entry(holder, key) == NULL;
+    scr_dyn_release(holder);
+    return had ? gone : true;
   }
   bool had = scr_dyn_has_own(target, key->v.str);
   if (had) scr_dyn_key_delete(target, key->v.str, false);
@@ -1545,6 +1590,12 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_all_property_names(
   ScrDyn *names = scr_dyn_new_arr();
   ScrDyn *level = scr_dyn_retain(target);
   while (level != NULL) {
+    /* A builtin prototype owns no enumerable name this runtime may reflect
+     * (Object.prototype's own-key read is fenced), so the walk ends there,
+     * as for-in's does. */
+    if (scr_dyn_is_object_prototype(level) || scr_dyn_is_array_prototype(level) ||
+        scr_dyn_is_error_prototype(level))
+      break;
     /* String keys (and, unless skipped, symbols) of this level. */
     if (!(key_filter & 8)) {
       ScrDyn *strings = scr_dyn_get_own_property_names(level);

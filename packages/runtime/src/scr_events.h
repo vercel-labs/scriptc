@@ -81,6 +81,11 @@ void scr_stdin_on_data(ScrClosure *cb, void (*fn)(ScrClosure *, ScrBytes *), boo
  * stdin's setEncoding decoder; with no encoding set, a delivery throws
  * the setEncoding-state TypeError instead (Node would pass a Buffer). */
 void scr_stdin_on_data_str(ScrClosure *cb, void (*fn)(ScrClosure *, ScrStr *), bool once);
+/* A 'data' listener whose chunk is a checked-dynamic value (moves cb):
+ * bytes arrive through fn and, once setEncoding ran, decoded strings
+ * through str_fn; each adapter boxes what it receives. */
+void scr_stdin_on_data_dyn(ScrClosure *cb, void (*fn)(ScrClosure *, ScrBytes *),
+                           void (*str_fn)(ScrClosure *, ScrStr *), bool once);
 /* process.stdin.setEncoding: the canonical encoding (borrowed). */
 void scr_stdin_set_encoding(ScrStr *enc);
 void scr_stdin_data_thunk_str(ScrClosure *cb, ScrStr *text);

@@ -5845,18 +5845,20 @@ function validateFunction(
       e.fn === "process.onBeforeExit" ||
       e.fn === "process.offBeforeExit" ||
       e.fn === "stdin.onData" ||
+      e.fn === "stdin.onDataDyn" ||
       e.fn === "stdin.onError" ||
       e.fn === "stdin.onReadable"
     ) {
       // The listener: a void closure with no params, or exactly the
       // one supported parameter shape per event (code number / data
-      // chunk bytes / error %Error).
+      // chunk bytes or checked-dynamic / error %Error).
       const cbT = e.args[0]?.type;
       let ok = cbT?.kind === "func" && cbT.ret.kind === "void" && cbT.params.length <= 1;
       if (ok && cbT?.kind === "func" && cbT.params.length === 1) {
         const p = cbT.params[0]!;
         if (e.fn === "stdin.onData")
           ok = (p.kind === "bytes" && p.elem === "u8") || p.kind === "string";
+        else if (e.fn === "stdin.onDataDyn") ok = p.kind === "dyn";
         else if (e.fn === "stdin.onError") ok = p.kind === "object" && p.className === "%Error";
         else ok = e.fn !== "stdin.onReadable" && p.kind === "f64";
       }

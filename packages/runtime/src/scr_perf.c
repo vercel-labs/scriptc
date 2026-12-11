@@ -265,6 +265,53 @@ static bool scr_perf_nullish(const ScrDyn *v) {
   return v->kind == SCR_DYN_UNDEF || v->kind == SCR_DYN_NULL;
 }
 
+/* validateObject's view of an options value: Node rejects null and every
+ * array, and a boxed typed ref that answers an array is still an array. A
+ * Proxy is judged by its target, which scr_dyn_proxy_new limits to a plain
+ * object, a function or a plain native record, so an unwrapped Proxy is
+ * never an array here. The shape decides the rejection; the message still
+ * names a callable through the original value (scr_perf_options_type_fail),
+ * because a Proxy's `name` trap is observably part of the Received tail. */
+static const ScrDyn *scr_perf_options_shape(const ScrDyn *options) {
+  while (options->kind == SCR_DYN_PROXY) options = options->v.proxy.target;
+  return options;
+}
+
+static bool scr_perf_options_bad(const ScrDyn *options) {
+  const ScrDyn *shape = scr_perf_options_shape(options);
+  return shape->kind == SCR_DYN_NULL || shape->kind == SCR_DYN_ARR ||
+         scr_dyn_ref_is_array(shape) || !scr_dyn_is_object(shape);
+}
+
+/* Raises the rejected options argument's ERR_INVALID_ARG_TYPE. A callable
+ * (an ordinary function or a Proxy over one) is named as Node's
+ * determineSpecificType does, `function ${value.name}`: `name` is read
+ * through the value itself, so a Proxy's get trap runs, and the result is
+ * interpolated with ToString, so a throwing trap or a symbol name surfaces
+ * in place of the argument error and this returns. Every other rejected
+ * shape (null, an array, a typed ref answering an array) is named directly
+ * on the unwrapped shape, which is also what the Received tail shows. */
+static void scr_perf_options_type_fail(const ScrDyn *options) {
+  const ScrDyn *shape = scr_perf_options_shape(options);
+  if (shape->kind != SCR_DYN_FUNC) {
+    scr_dyn_arg_type_fail("options", "of type object", shape);
+    return;
+  }
+  ScrDyn *name = scr_dyn_option_read(options, "name", sizeof "name" - 1);
+  if (name == NULL) return;                   /* the getter or trap threw */
+  ScrStr *text = scr_dyn_string_coerce(name); /* +1 */
+  scr_dyn_release(name);
+  if (text == NULL) return; /* ToString threw */
+  ScrJsonBuf b;
+  scr_jb_init(&b);
+  scr_jb_puts(&b, "The \"options\" argument must be of type object. Received function ");
+  scr_jb_put_str(&b, text);
+  scr_str_release(text);
+  ScrStr *msg = scr_jb_finish(&b);
+  scr_throw_error_msg_code(SCR_ERR_TYPE, msg->data, msg->len, "ERR_INVALID_ARG_TYPE");
+  scr_str_release(msg);
+}
+
 /* The template-literal ToString Node applies to names and types; NULL
  * with the exception pending (a Symbol). */
 static ScrStr *scr_perf_string(const ScrDyn *v) { return scr_dyn_string_coerce_js(v); }
@@ -390,8 +437,8 @@ static double scr_perf_mark_impl(ScrDyn *args, bool buffer) {
   }
   ScrDyn *options = scr_perf_arg(args, 1);
   bool has_options = !scr_perf_nullish(options);
-  if (has_options && (options->kind == SCR_DYN_ARR || !scr_dyn_is_object(options))) {
-    scr_dyn_arg_type_fail("options", "of type object", options);
+  if (has_options && scr_perf_options_bad(options)) {
+    scr_perf_options_type_fail(options);
     scr_str_release(name);
     return 0;
   }
@@ -1479,12 +1526,12 @@ void scr_perf_observer_observe(ScrDyn *observer, ScrDyn *args) {
   }
   ScrPerfObserver *o = observer->v.handle.ptr;
   ScrDyn *options = scr_perf_arg(args, 0);
-  /* observe() and observe(undefined) are the missing-options form; null
-   * is a present value of the wrong type (Node validates null as
-   * `object`). */
+  /* observe() and observe(undefined) are the missing-options form. null is a
+   * present value of the wrong kind: validateObject rejects it before the
+   * missing-members check. */
   bool empty = options->kind == SCR_DYN_UNDEF;
-  if (!empty && (options->kind == SCR_DYN_ARR || !scr_dyn_is_object(options))) {
-    scr_dyn_arg_type_fail("options", "of type object", options);
+  if (!empty && scr_perf_options_bad(options)) {
+    scr_perf_options_type_fail(options);
     return;
   }
   ScrDyn *entry_types = empty ? NULL : scr_perf_array_member(options, "entryTypes");

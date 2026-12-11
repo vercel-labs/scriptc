@@ -5,9 +5,12 @@ import {
   NODE_GLOBALS_WITHOUT_NATIVE,
   hostGlobalCallTarget,
   hostGlobalNameOfIdentifier,
+  hostGlobalNewTarget,
 } from "../host-globals.js";
 import { hostGlobalValue } from "../host-global-values.js";
 import { predeclareForwardClass } from "../lower-stmts.js";
+import { bindingNeverReassigned } from "../binding-analysis.js";
+import { presentAtUse } from "../runtime-optional-guards.js";
 import { cjsMemberAliasValueOf, cjsPartialCaptureVar } from "../cjs-exports-object.js";
 import { builtinClassValue, builtinMemberClassKind } from "../builtins/builtin-class-dyn.js";
 import {
@@ -22,6 +25,7 @@ import * as ts from "../../ts7/adapter.js";
 import { globalFunctionValue } from "../global-function-values.js";
 import * as posix from "node:path/posix";
 import { type Lowerer, PoisonError } from "../lowerer.js";
+import { functionReadsOwnReceiver as declReadsOwnReceiver } from "../receiver-reads.js";
 import {
   BIGINT_BYTES_NAMES,
   BOOL,
@@ -176,6 +180,26 @@ function isJsWidenedBinding(lowerer: Lowerer, expr: ts.Identifier): boolean {
   if (lowerer.jsWidenedBindings.size === 0) return false;
   const symbol = lowerer.resolveValueSymbol(expr);
   return symbol !== null && symbol !== undefined && lowerer.jsWidenedBindings.has(symbol);
+}
+
+/** Whether the binding's declaration is a `const` (directly or through a
+ * destructuring pattern): a const cannot be written after its declaration,
+ * though a declaration inside a loop body runs once per iteration. */
+function constDeclared(declaration: ts.Node): boolean {
+  let root: ts.Node = declaration;
+  while (
+    ts.isBindingElement(root) ||
+    ts.isObjectBindingPattern(root) ||
+    ts.isArrayBindingPattern(root)
+  ) {
+    if (root.parent === undefined) return false;
+    root = root.parent;
+  }
+  return (
+    ts.isVariableDeclaration(root) &&
+    ts.isVariableDeclarationList(root.parent) &&
+    (root.parent.flags & ts.NodeFlags.Const) !== 0
+  );
 }
 
 export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: SrcLoc): IrExpr {
@@ -351,7 +375,11 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
   {
     const hostGlobal = hostGlobalNameOfIdentifier(lowerer, expr);
     if (hostGlobal !== null) {
-      if (hostGlobalCallTarget(expr)) lowerer.hostGlobalFence(hostGlobal, expr);
+      /* `new WebSocket(url)` is the native client's: its lowering runs on
+       * the new-expression before this fence (a plain call stays a fence,
+       * Node throws for one). Every other use of a listed global refuses. */
+      const nativeNew = hostGlobal === "WebSocket" && hostGlobalNewTarget(expr);
+      if (hostGlobalCallTarget(expr) && !nativeNew) lowerer.hostGlobalFence(hostGlobal, expr);
       return hostGlobalValue(lowerer, hostGlobal, expr);
     }
   }
@@ -579,9 +607,101 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
       }
       const callback = requiredLibraryCallbackRead(lowerer, expr, local, loc);
       if (callback) return callback;
+      // Control flow can prove a hidden absent arm gone before a plain
+      // read (`const size = item.size; if (typeof size !== "number") throw
+      // ...; sum += size`). The checker's narrowed type at this use is the
+      // arm to extract, as for a declared-union binding.
+      {
+        const narrowed = lowerer.mapTypeOf(lowerer.typeOf(expr));
+        const declaration = symbol?.valueDeclaration;
+        const declared =
+          declaration !== undefined &&
+          (ts.isVariableDeclaration(declaration) ||
+            ts.isBindingElement(declaration) ||
+            ts.isParameter(declaration))
+            ? declaration.name === undefined
+              ? null
+              : lowerer.mapTypeOf(lowerer.typeOf(declaration.name))
+            : null;
+        // Only a USE the checker narrowed below the binding's declaration
+        // type is flow-proven. The checker's declared type can itself omit a
+        // hidden absent arm the storage keeps (`const later = await pick(8)`
+        // types string while a missing element reads undefined): narrowing to
+        // it would throw at that use.
+        const primitive =
+          narrowed !== null &&
+          (narrowed.kind === "f64" ||
+            narrowed.kind === "string" ||
+            narrowed.kind === "bool" ||
+            narrowed.kind === "bigint");
+        // A storage that is exactly this arm beside undefined is the
+        // ordinary runtime-optional union: its absent arm is consumed by the
+        // existing arithmetic/narrowing lowerings, and extracting here would
+        // trap on an undefined Node accepts.
+        const presentArms =
+          local.type.kind === "union"
+            ? (lowerer.unions.get(local.type.unionId)?.arms ?? []).filter((arm) => !isUnitType(arm))
+            : [];
+        const storageIsArmOnly =
+          narrowed !== null && presentArms.length === 1 && typeEquals(presentArms[0]!, narrowed);
+        // A storage whose undefined arm the declared type omits holds a
+        // hidden absence (a missing element read): every use must be
+        // preceded by control flow that rejects the absent value, or
+        // extracting the narrowed arm would abort where Node reads
+        // undefined (`const x = xs[0]; if (typeof x !== "number")
+        // use(x)` enters with undefined). The declaration's own type
+        // proves nothing about what the initializer stored.
+        const storageHoldsAbsence =
+          local.type.kind === "union" && lowerer.armTag(local.type.unionId, UNDEFINED_T) >= 0;
+        const absenceProvenGone =
+          !storageHoldsAbsence ||
+          (declared !== null &&
+            declared.kind === "union" &&
+            lowerer.armTag(declared.unionId, UNDEFINED_T) >= 0) ||
+          (symbol !== null &&
+            declaration !== undefined &&
+            (constDeclared(declaration) ||
+              bindingNeverReassigned(lowerer.bindingScope(), symbol, declaration)) &&
+            presentAtUse(expr, {
+              sameBinding: (node) => lowerer.resolveValueSymbol(node) === symbol,
+              isUndefined: (node) =>
+                node.text === "undefined" &&
+                (lowerer.typeOf(node).flags & ts.TypeFlags.Undefined) !== 0,
+              neverReturns: (call) => (lowerer.typeOf(call).flags & ts.TypeFlags.Never) !== 0,
+            }));
+        if (
+          local.type.kind === "union" &&
+          narrowed &&
+          declared !== null &&
+          !typeEquals(narrowed, declared) &&
+          !(declared.kind === "union" && lowerer.armTag(declared.unionId, UNDEFINED_T) >= 0) &&
+          primitive &&
+          !storageIsArmOnly &&
+          absenceProvenGone &&
+          !lowerer.narrowing.untrusted(expr, narrowed)
+        ) {
+          const helper = lowerer.narrowedArmHelper(local.type.unionId, narrowed, loc);
+          if (helper)
+            return lowerer.checkedNarrowCall(
+              helper,
+              { kind: "varRef", localId: local.id, type: local.type, loc },
+              narrowed,
+              loc,
+            );
+        }
+      }
       if (runtimeOptionalObjectWalkerArg(lowerer, expr)) {
         const narrowed = lowerer.mapTypeOf(lowerer.typeOf(expr));
-        if (local.type.kind === "union" && narrowed) {
+        // A storage that is exactly this arm beside undefined already
+        // carries the arm the walker consumes; extracting it would trap on
+        // the absent value Node spreads/copies as nothing.
+        const present =
+          local.type.kind === "union"
+            ? (lowerer.unions.get(local.type.unionId)?.arms ?? []).filter((arm) => !isUnitType(arm))
+            : [];
+        const armOnly =
+          narrowed !== null && present.length === 1 && typeEquals(present[0]!, narrowed);
+        if (local.type.kind === "union" && narrowed && !armOnly) {
           const helper =
             narrowed.kind === "union"
               ? lowerer.narrowedRetagHelper(expr, local.type.unionId, narrowed.unionId, loc)
@@ -743,10 +863,18 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
       return ref;
     return lowerer.maybeNarrow(ref, expr);
   }
-  // `undefined` — tsc's intrinsic global (a local shadowing the name
-  // resolved above): a unit literal, exactly like the `null` keyword.
-  if (expr.text === "undefined" && lowerer.typeOf(expr).flags & ts.TypeFlags.Undefined) {
-    return { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc };
+  // `undefined` — tsc's intrinsic global (a local, import or module-level
+  // function shadowing the name resolves above or falls through to the
+  // closure read below): a unit literal, exactly like the `null` keyword.
+  // The checker types the intrinsic global without a declaration, and a
+  // program binding of the same name is a declaration in this program, so
+  // the symbol's declarations tell the intrinsic apart from a shadow. Its
+  // checker type is not reliable in every position this read can take (an
+  // optional chain receiver, an argument coercion), so the symbol decides.
+  if (expr.text === "undefined") {
+    const symbol = lowerer.resolveValueSymbol(expr);
+    if (symbol === null || symbol.declarations.length === 0 || lowerer.isStdlibSymbol(symbol))
+      return { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc };
   }
   // `__dirname` / `__filename` — the CommonJS module globals: per-
   // MODULE compile-time constants, the containing file's location
@@ -804,6 +932,18 @@ export function lowerIdentifierExpr(lowerer: Lowerer, expr: ts.Identifier, loc: 
       loc,
     };
     const decl = lowerer.resolveValueSymbol(expr)?.valueDeclaration;
+    // A declared function whose source never reads `this` observes no
+    // receiver: a signature adapter may call the value without a dynamic
+    // receiver, keeping the adapter static under --strict. Known from the
+    // declaration here, so the answer does not depend on whether another
+    // reference has already lowered the body.
+    if (
+      decl !== undefined &&
+      ts.isFunctionDeclaration(decl) &&
+      !isJsSourceFile(ts.getSourceFileOfNode(decl)) &&
+      !declReadsOwnReceiver(decl)
+    )
+      lowerer.callReceiverFreeFunctions.add(sig.name);
     return decl && ts.isFunctionDeclaration(decl) && funcType.kind === "func"
       ? argumentCountValue(lowerer, decl, expr, { ...closure, type: funcType })
       : closure;

@@ -1,6 +1,6 @@
 import { keyedHelperName } from "../stable-names.js";
 import { knownBufEncoding } from "../containers/bytes.js";
-import { recordToEnvPairs } from "./environment.js";
+import { lowerOptionalEnvOption, recordToEnvPairs } from "./environment.js";
 import {
   armedMaxBuffer,
   type ChildEvalStep,
@@ -32,7 +32,7 @@ import {
   VOID,
   arrayOf,
 } from "../../../ir/ir.js";
-import { isPureReadShape, optionMember } from "./arguments.js";
+import { isPureReadShape, lowerBuiltinOptionalDefault, optionMember } from "./arguments.js";
 
 /** `execFileSync(file, args?, options?)` / `execSync(command, options?)`
  * → the ONE cp.execSync libCall. execSync wraps the command in
@@ -330,7 +330,7 @@ export function lowerExecSyncCall(
           break;
         }
         case "cwd":
-          cwd = lowerer.lowerExprExpecting(m.value, STRING);
+          cwd = lowerBuiltinOptionalDefault(lowerer, m.value, STRING, strLit("", loc));
           optionSteps.push(5);
           break;
         case "input": {
@@ -427,8 +427,16 @@ export function lowerExecSyncCall(
           break;
         }
         case "env": {
-          hasEnv = boolLit(true, loc);
-          envPairs = recordToEnvPairs(lowerer, m.value);
+          const envOption = lowerOptionalEnvOption(lowerer, m.value, loc);
+          if (envOption === null) {
+            lowerer.noLowering(
+              `${shell ? "execSync" : "execFileSync"} with this env option`,
+              m.value,
+              "pass a string-keyed object (spread process.env or build a Record<string, string>), or an optional parameter of one",
+            );
+          }
+          hasEnv = envOption.hasEnv;
+          envPairs = envOption.envPairs;
           optionSteps.push(6, 7);
           // A later inline env member overrides an earlier conditional
           // spread (JS object-literal order); an earlier member stays
@@ -437,14 +445,14 @@ export function lowerExecSyncCall(
           break;
         }
         case "timeout":
-          timeout = lowerer.lowerExprExpecting(m.value, F64);
+          timeout = lowerBuiltinOptionalDefault(lowerer, m.value, F64, numLit(0, loc));
           optionSteps.push(8);
           break;
         case "stdio":
           applyStdio(m.value);
           break;
         case "maxBuffer":
-          maxBuffer = lowerer.lowerExprExpecting(m.value, F64);
+          maxBuffer = lowerBuiltinOptionalDefault(lowerer, m.value, F64, numLit(1024 * 1024, loc));
           optionSteps.push("limit");
           break;
         case "killSignal": {

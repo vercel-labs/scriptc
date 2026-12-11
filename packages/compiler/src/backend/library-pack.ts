@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { installBytes } from "../library/cache-primitives.js";
-import { emitNativeArtifact } from "./native-codegen.js";
+import { emitNativeArtifact, nativeProgramOptimizationLevel } from "./native-codegen.js";
 import { linkNativeExecutable } from "./linker.js";
 import type { NativeLinkFeatures } from "./native-link-info.js";
 import { isZigDriver, type CcDriver } from "./native/driver.js";
@@ -30,6 +30,10 @@ export function libraryArchiveFeatures(options: LibArchiveOptions): NativeLinkFe
     zlib: options.zlib ?? false,
     assert: options.assert ?? false,
     inspect: options.inspect ?? false,
+    // assert.ifError's inspect table: the archive must carry the
+    // SCR_ASSERT_INSPECT_OPS build of scr_inspect.c, whose installer the
+    // library initializer calls.
+    ...(options.assertIfErrorDyn === true ? { assertIfErrorDyn: true } : {}),
     dynInvoke: options.dynInvoke ?? false,
     ...(options.dynBuffer === true ? { dynBuffer: true } : {}),
     ...(options.dynTier === true ? { dynTier: true } : {}),
@@ -38,6 +42,13 @@ export function libraryArchiveFeatures(options: LibArchiveOptions): NativeLinkFe
     ...(options.hostAbsentGlobals === true ? { hostAbsentGlobals: true } : {}),
     ...(options.recordSourceGet === true ? { recordSourceGet: true } : {}),
     ...(options.arrJoinStr === true ? { arrJoinStr: true } : {}),
+    // A checked cast of a dynamic value adopts the object through
+    // scr_decl_adopt.c, and an instanceof on one walks the prototype through
+    // scr_dyn_class_test.c. Leaving either off drops the unit from the
+    // archive and the embedder's link fails on the entry point the program
+    // calls.
+    ...(options.declAdopt === true ? { declAdopt: true } : {}),
+    ...(options.classTestPrototype === true ? { classTestPrototype: true } : {}),
     // A program that resizes, grows or detaches a buffer names the views
     // registry's arming entry point, so the archive must carry the unit and
     // the JavaScript object model build it belongs to.
@@ -113,7 +124,7 @@ export async function compilePackedLibrary(
         llvm: await readFile(options.cPath, "utf8"),
         sourcePath: options.cPath,
         outputKind: "obj",
-        optimization: optimization === "dev" ? "0" : "2",
+        optimization: nativeProgramOptimizationLevel(optimization),
         target,
       });
       await mkdir(dirname(options.outPath), { recursive: true });
@@ -164,7 +175,7 @@ export async function compilePackedLibrary(
           llvm: source,
           sourcePath: options.cPath,
           outputKind: "obj",
-          optimization: optimization === "dev" ? "0" : "2",
+          optimization: nativeProgramOptimizationLevel(optimization),
           target,
         });
         return outputPath;

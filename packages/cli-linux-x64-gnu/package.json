@@ -1,6 +1,6 @@
 {
   "name": "@scriptc/cli-linux-x64-gnu",
-  "version": "0.4.17",
+  "version": "0.5.2",
   "description": "Native scriptc compiler for linux-x64-gnu",
   "license": "Apache-2.0",
   "homepage": "https://scriptc.dev",
@@ -18,6 +18,11 @@
   "files": [
     "dist"
   ],
+  "bin": {
+    "scriptc-linux-x64-gnu": "dist/bin/scriptc",
+    "scriptc-tsc-linux-x64-gnu": "dist/lib/typescript/lib/tsc",
+    "scriptc-tsc-ts-linux-x64-gnu": "dist/lib/tsc-ts/lib/tsc-ts"
+  },
   "dependencies": {
     "@scriptc/llvm-linux-x64-gnu": "workspace:*",
     "@scriptc/runtime-linux-x64-gnu": "workspace:*"

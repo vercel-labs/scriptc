@@ -733,6 +733,21 @@ int RunLoop(int continue_turn) {
   return code;
 }
 
+// Strings of out-values: valid until the next outermost entry.
+std::deque<std::string> g_scratch;
+int g_entry_depth = 0;
+
+// Out-value scratch of host calls made from outside any runtime entry (a
+// listener Node's loop dispatches) is reset when the outermost call
+// starts. A call that puts its own inputs in the scratch (a property
+// name) opens its scope before converting them.
+struct HostCall {
+  HostCall() {
+    if (g_entry_depth++ == 0) g_scratch.clear();
+  }
+  ~HostCall() { g_entry_depth--; }
+};
+
 // An island listener of a process event. A signal listener runs through
 // MakeCallback: ticks and microtasks drain after it, and a throw is an
 // uncaught exception, as in Node's own emit. An 'exit' listener is a plain
@@ -757,6 +772,10 @@ void Emit(uint32_t event, uint32_t listener, const char *name, int arg) {
     // synchronously and a throw propagates to the emitting caller. A plain
     // call in a TryCatch hands the exception back to the runtime as its
     // pending exception; MakeCallback would take Node's uncaught path.
+    // The caught value is converted into the scratch, so the emit owns a
+    // scope for it: a listener that keeps throwing strings releases the
+    // previous value instead of growing the scratch without bound.
+    HostCall scope;
     TryCatch try_catch(e.isolate);
     Local<Value> result;
     if (!g_emit.Get(e.isolate)->Call(e.context, e.context->Global(), 4, argv).ToLocal(&result) &&
@@ -844,9 +863,6 @@ std::vector<std::unique_ptr<Slot>> g_slots(1); // index = id; id 0 is never used
 std::vector<uint32_t> g_free_ids;
 std::unordered_multimap<int, uint32_t> g_ids;
 uint32_t g_live_handles = 0;
-// Strings of out-values: valid until the next outermost entry.
-std::deque<std::string> g_scratch;
-int g_entry_depth = 0;
 void NoteFresh(uint32_t entry);
 
 int IdentityHash(Local<Value> v) {
@@ -1637,17 +1653,6 @@ uint32_t ExportIdArg(Local<Value> data) {
   if (id != 0) Touch(id);
   return id;
 }
-
-// Out-value scratch of host calls made from outside any runtime entry (a
-// listener Node's loop dispatches) is reset when the outermost call
-// starts. A call that puts its own inputs in the scratch (a property
-// name) opens its scope before converting them.
-struct HostCall {
-  HostCall() {
-    if (g_entry_depth++ == 0) g_scratch.clear();
-  }
-  ~HostCall() { g_entry_depth--; }
-};
 
 void ThrowOrReturn(Isolate *isolate, Local<Context> context, int status, const ScrNodeValue *out,
                    Local<Value> *result) {

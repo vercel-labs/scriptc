@@ -28,6 +28,7 @@ const IDENTITY_KINDS: ReadonlySet<IrType["kind"]> = new Set([
   "func",
   "classval",
   "moduleNs",
+  "date",
 ]);
 
 /** Whether two namespace references are the same module object: the bare

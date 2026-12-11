@@ -1,8 +1,8 @@
 // The agent pools sockets by getName's key, so two requests through one
-// https.Agent that differ in any TLS option never share a connection. Node
-// serializes a ca given as a string and the same bytes as a Buffer
-// differently, so those are different pools; a servername equal to the host
-// keys like none, so it reuses the plain connection.
+// https.Agent that differ in a keyed TLS option never share a connection.
+// Node appends a ca given as a string and the same bytes as a Buffer with the
+// same text, so those share a pool; a servername equal to the host keys like
+// none, so it reuses the plain connection.
 import * as https from "node:https";
 import { readFileSync } from "node:fs";
 

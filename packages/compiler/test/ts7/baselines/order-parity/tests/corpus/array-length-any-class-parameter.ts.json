@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/array-length-any-class-parameter.ts"
+ ],
+ "diags": []
+}

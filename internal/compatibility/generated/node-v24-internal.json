@@ -30657,12 +30657,17 @@
           "tests/corpus/2160-dc-tracing-channel.cjs",
           "tests/corpus/2211-dc-trace-promise.cjs",
           "tests/corpus/2214-dc-bind-store.cjs",
+          "tests/corpus/child-process-diagnostics-channel.cjs",
           "tests/corpus/diagnostics-channel-audit.cjs",
           "tests/corpus/diagnostics-channel-console-instance.cjs",
           "tests/corpus/diagnostics-channel-console.cjs",
           "tests/corpus/diagnostics-channel-store-mutation.cjs",
           "tests/corpus/diagnostics-channel-store-order.cjs",
-          "tests/corpus/http-server-diagnostics-channels.ts"
+          "tests/corpus/http-server-diagnostics-channels.ts",
+          "tests/corpus/http2-server-file-error-channel.ts",
+          "tests/corpus/http2-stream-channel-reentrancy.ts",
+          "tests/corpus/http2-stream-diagnostics-channels.ts",
+          "tests/corpus/http2-stream-start-reentry.ts"
         ]
       },
       "anchorSource": "chapter"
@@ -31477,8 +31482,14 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http2.client.stream.created'",
+        "tests": [
+          "tests/corpus/http2-stream-diagnostics-channels.ts",
+          "tests/corpus/http2-stream-channel-reentrancy.ts",
+          "tests/corpus/http2-server-file-error-channel.ts",
+          "tests/corpus/http2-stream-start-reentry.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -31500,8 +31511,14 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http2.client.stream.start'",
+        "tests": [
+          "tests/corpus/http2-stream-diagnostics-channels.ts",
+          "tests/corpus/http2-stream-channel-reentrancy.ts",
+          "tests/corpus/http2-server-file-error-channel.ts",
+          "tests/corpus/http2-stream-start-reentry.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -31523,8 +31540,14 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http2.client.stream.error'",
+        "tests": [
+          "tests/corpus/http2-stream-diagnostics-channels.ts",
+          "tests/corpus/http2-stream-channel-reentrancy.ts",
+          "tests/corpus/http2-server-file-error-channel.ts",
+          "tests/corpus/http2-stream-start-reentry.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -31546,8 +31569,14 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http2.client.stream.finish'",
+        "tests": [
+          "tests/corpus/http2-stream-diagnostics-channels.ts",
+          "tests/corpus/http2-stream-channel-reentrancy.ts",
+          "tests/corpus/http2-server-file-error-channel.ts",
+          "tests/corpus/http2-stream-start-reentry.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -31569,8 +31598,14 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http2.client.stream.bodyChunkSent'",
+        "tests": [
+          "tests/corpus/http2-stream-diagnostics-channels.ts",
+          "tests/corpus/http2-stream-channel-reentrancy.ts",
+          "tests/corpus/http2-server-file-error-channel.ts",
+          "tests/corpus/http2-stream-start-reentry.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -31592,8 +31627,14 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http2.client.stream.bodySent'",
+        "tests": [
+          "tests/corpus/http2-stream-diagnostics-channels.ts",
+          "tests/corpus/http2-stream-channel-reentrancy.ts",
+          "tests/corpus/http2-server-file-error-channel.ts",
+          "tests/corpus/http2-stream-start-reentry.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -31615,8 +31656,14 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http2.client.stream.close'",
+        "tests": [
+          "tests/corpus/http2-stream-diagnostics-channels.ts",
+          "tests/corpus/http2-stream-channel-reentrancy.ts",
+          "tests/corpus/http2-server-file-error-channel.ts",
+          "tests/corpus/http2-stream-start-reentry.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -31638,8 +31685,14 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http2.server.stream.created'",
+        "tests": [
+          "tests/corpus/http2-stream-diagnostics-channels.ts",
+          "tests/corpus/http2-stream-channel-reentrancy.ts",
+          "tests/corpus/http2-server-file-error-channel.ts",
+          "tests/corpus/http2-stream-start-reentry.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -31661,8 +31714,14 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http2.server.stream.start'",
+        "tests": [
+          "tests/corpus/http2-stream-diagnostics-channels.ts",
+          "tests/corpus/http2-stream-channel-reentrancy.ts",
+          "tests/corpus/http2-server-file-error-channel.ts",
+          "tests/corpus/http2-stream-start-reentry.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -31684,8 +31743,14 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http2.server.stream.error'",
+        "tests": [
+          "tests/corpus/http2-stream-diagnostics-channels.ts",
+          "tests/corpus/http2-stream-channel-reentrancy.ts",
+          "tests/corpus/http2-server-file-error-channel.ts",
+          "tests/corpus/http2-stream-start-reentry.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -31707,8 +31772,14 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http2.server.stream.finish'",
+        "tests": [
+          "tests/corpus/http2-stream-diagnostics-channels.ts",
+          "tests/corpus/http2-stream-channel-reentrancy.ts",
+          "tests/corpus/http2-server-file-error-channel.ts",
+          "tests/corpus/http2-stream-start-reentry.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -31730,8 +31801,14 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'http2.server.stream.close'",
+        "tests": [
+          "tests/corpus/http2-stream-diagnostics-channels.ts",
+          "tests/corpus/http2-stream-channel-reentrancy.ts",
+          "tests/corpus/http2-server-file-error-channel.ts",
+          "tests/corpus/http2-stream-start-reentry.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -32121,8 +32198,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "partial",
+        "evidence": "compiler-feature:diagnostics_channel.'child_process'",
+        "tests": [
+          "tests/corpus/child-process-diagnostics-channel.cjs"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -56299,6 +56379,7 @@
           "tests/corpus/9991-global-channels.ts",
           "tests/corpus/9993-resource-timing-buffered.ts",
           "tests/corpus/9996-resource-timing.ts",
+          "tests/corpus/abort-signal-static-handles.ts",
           "tests/corpus/buffer-atob-btoa.js",
           "tests/corpus/cjs-exports-binding/main.cjs",
           "tests/corpus/compat-cjs-module-globals/main.cjs",
@@ -56328,6 +56409,8 @@
           "tests/corpus/timers-untyped-delays.cjs",
           "tests/corpus/url-search-params-record-init-order.cjs",
           "tests/corpus/url-search-params-record-init-order.ts",
+          "tests/corpus/urlpattern-core.mjs",
+          "tests/corpus/urlpattern-syntax.mjs",
           "tests/corpus/web-stream-transform-pipes-untyped.mjs",
           "tests/corpus/webassembly-api.mjs",
           "tests/corpus/webassembly-dylink/main.mjs",
@@ -56381,7 +56464,8 @@
           "tests/corpus/js-abort-portable.js",
           "tests/corpus/5133-abort-signal-event-target.ts",
           "tests/corpus/5245-event-target-subclass-signals.ts",
-          "tests/corpus/5830-timers-promises-signal.ts"
+          "tests/corpus/5830-timers-promises-signal.ts",
+          "tests/corpus/abort-signal-static-handles.ts"
         ]
       },
       "anchorSource": "exact"
@@ -56410,7 +56494,8 @@
           "tests/corpus/js-abort-portable.js",
           "tests/corpus/5133-abort-signal-event-target.ts",
           "tests/corpus/5245-event-target-subclass-signals.ts",
-          "tests/corpus/5830-timers-promises-signal.ts"
+          "tests/corpus/5830-timers-promises-signal.ts",
+          "tests/corpus/abort-signal-static-handles.ts"
         ]
       },
       "anchorSource": "exact"
@@ -56439,7 +56524,8 @@
           "tests/corpus/js-abort-portable.js",
           "tests/corpus/5133-abort-signal-event-target.ts",
           "tests/corpus/5245-event-target-subclass-signals.ts",
-          "tests/corpus/5830-timers-promises-signal.ts"
+          "tests/corpus/5830-timers-promises-signal.ts",
+          "tests/corpus/abort-signal-static-handles.ts"
         ]
       },
       "anchorSource": "ancestor"
@@ -56467,7 +56553,8 @@
         "tests": [
           "tests/corpus/js-abort-portable.js",
           "tests/corpus/5133-abort-signal-event-target.ts",
-          "tests/corpus/6210-typeof-global-static-members.js"
+          "tests/corpus/6210-typeof-global-static-members.js",
+          "tests/corpus/abort-signal-static-handles.ts"
         ]
       },
       "anchorSource": "exact"
@@ -56496,7 +56583,8 @@
           "tests/corpus/js-abort-portable.js",
           "tests/corpus/5133-abort-signal-event-target.ts",
           "tests/corpus/5245-event-target-subclass-signals.ts",
-          "tests/corpus/5830-timers-promises-signal.ts"
+          "tests/corpus/5830-timers-promises-signal.ts",
+          "tests/corpus/abort-signal-static-handles.ts"
         ]
       },
       "anchorSource": "exact"
@@ -56525,7 +56613,8 @@
           "tests/corpus/js-abort-portable.js",
           "tests/corpus/5133-abort-signal-event-target.ts",
           "tests/corpus/5245-event-target-subclass-signals.ts",
-          "tests/corpus/5830-timers-promises-signal.ts"
+          "tests/corpus/5830-timers-promises-signal.ts",
+          "tests/corpus/abort-signal-static-handles.ts"
         ]
       },
       "anchorSource": "ancestor"
@@ -56554,7 +56643,8 @@
           "tests/corpus/js-abort-portable.js",
           "tests/corpus/5133-abort-signal-event-target.ts",
           "tests/corpus/5245-event-target-subclass-signals.ts",
-          "tests/corpus/5830-timers-promises-signal.ts"
+          "tests/corpus/5830-timers-promises-signal.ts",
+          "tests/corpus/abort-signal-static-handles.ts"
         ]
       },
       "anchorSource": "ancestor"
@@ -56583,7 +56673,8 @@
           "tests/corpus/js-abort-portable.js",
           "tests/corpus/5133-abort-signal-event-target.ts",
           "tests/corpus/5245-event-target-subclass-signals.ts",
-          "tests/corpus/5830-timers-promises-signal.ts"
+          "tests/corpus/5830-timers-promises-signal.ts",
+          "tests/corpus/abort-signal-static-handles.ts"
         ]
       },
       "anchorSource": "ancestor"
@@ -56612,7 +56703,8 @@
           "tests/corpus/js-abort-portable.js",
           "tests/corpus/5133-abort-signal-event-target.ts",
           "tests/corpus/5245-event-target-subclass-signals.ts",
-          "tests/corpus/5830-timers-promises-signal.ts"
+          "tests/corpus/5830-timers-promises-signal.ts",
+          "tests/corpus/abort-signal-static-handles.ts"
         ]
       },
       "anchorSource": "exact"
@@ -57068,7 +57160,10 @@
       },
       "static": {
         "status": "not-implemented",
-        "evidence": "compiler-unmatched:globals"
+        "evidence": "compiler-feature:globals.FormData",
+        "tests": [
+          "tests/diagnostics/compat-absent-web-globals.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -57859,10 +57954,11 @@
         "inherited": false
       },
       "static": {
-        "status": "not-implemented",
+        "status": "partial",
         "evidence": "compiler-feature:globals.URLPattern",
         "tests": [
-          "tests/diagnostics/compat-absent-web-globals.ts"
+          "tests/corpus/urlpattern-core.mjs",
+          "tests/corpus/urlpattern-syntax.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -59002,6 +59098,8 @@
           "tests/corpus/http-global-proxy-auth-port.ts",
           "tests/corpus/http-global-proxy-bypass.ts",
           "tests/corpus/http-global-proxy-plain.ts",
+          "tests/corpus/http-headers-assigned-cycle.ts",
+          "tests/corpus/http-listener-captures-request.ts",
           "tests/corpus/http-max-requests-per-socket.ts",
           "tests/corpus/http-outgoing-pipe.ts",
           "tests/corpus/http-response-cork.ts",
@@ -62303,6 +62401,8 @@
         "status": "supported",
         "evidence": "compiler-feature:http.aborted",
         "tests": [
+          "tests/corpus/http-headers-assigned-cycle.ts",
+          "tests/corpus/http-listener-captures-request.ts",
           "tests/corpus/http-server-incoming-message.ts",
           "tests/corpus/2972-http-static-distinct-snapshots.ts",
           "tests/corpus/2976-http-static-incoming-state.ts",
@@ -62332,6 +62432,8 @@
         "status": "supported",
         "evidence": "compiler-feature:http.complete",
         "tests": [
+          "tests/corpus/http-headers-assigned-cycle.ts",
+          "tests/corpus/http-listener-captures-request.ts",
           "tests/corpus/http-server-incoming-message.ts",
           "tests/corpus/2972-http-static-distinct-snapshots.ts",
           "tests/corpus/2976-http-static-incoming-state.ts",
@@ -62387,6 +62489,8 @@
         "status": "supported",
         "evidence": "compiler-feature:http.headers",
         "tests": [
+          "tests/corpus/http-headers-assigned-cycle.ts",
+          "tests/corpus/http-listener-captures-request.ts",
           "tests/corpus/http-server-incoming-message.ts",
           "tests/corpus/2972-http-static-distinct-snapshots.ts",
           "tests/corpus/2976-http-static-incoming-state.ts",
@@ -62416,6 +62520,8 @@
         "status": "supported",
         "evidence": "compiler-feature:http.headersDistinct",
         "tests": [
+          "tests/corpus/http-headers-assigned-cycle.ts",
+          "tests/corpus/http-listener-captures-request.ts",
           "tests/corpus/http-server-incoming-message.ts",
           "tests/corpus/2972-http-static-distinct-snapshots.ts",
           "tests/corpus/2976-http-static-incoming-state.ts",
@@ -62445,6 +62551,8 @@
         "status": "supported",
         "evidence": "compiler-feature:http.httpVersion",
         "tests": [
+          "tests/corpus/http-headers-assigned-cycle.ts",
+          "tests/corpus/http-listener-captures-request.ts",
           "tests/corpus/http-server-incoming-message.ts",
           "tests/corpus/2972-http-static-distinct-snapshots.ts",
           "tests/corpus/2976-http-static-incoming-state.ts",
@@ -62474,6 +62582,8 @@
         "status": "supported",
         "evidence": "compiler-feature:http.method",
         "tests": [
+          "tests/corpus/http-headers-assigned-cycle.ts",
+          "tests/corpus/http-listener-captures-request.ts",
           "tests/corpus/http-server-incoming-message.ts",
           "tests/corpus/2972-http-static-distinct-snapshots.ts",
           "tests/corpus/2976-http-static-incoming-state.ts",
@@ -62503,6 +62613,8 @@
         "status": "supported",
         "evidence": "compiler-feature:http.rawHeaders",
         "tests": [
+          "tests/corpus/http-headers-assigned-cycle.ts",
+          "tests/corpus/http-listener-captures-request.ts",
           "tests/corpus/http-server-incoming-message.ts",
           "tests/corpus/2972-http-static-distinct-snapshots.ts",
           "tests/corpus/2976-http-static-incoming-state.ts",
@@ -62532,6 +62644,8 @@
         "status": "supported",
         "evidence": "compiler-feature:http.rawTrailers",
         "tests": [
+          "tests/corpus/http-headers-assigned-cycle.ts",
+          "tests/corpus/http-listener-captures-request.ts",
           "tests/corpus/http-server-incoming-message.ts",
           "tests/corpus/2972-http-static-distinct-snapshots.ts",
           "tests/corpus/2976-http-static-incoming-state.ts",
@@ -62587,6 +62701,8 @@
         "status": "supported",
         "evidence": "compiler-feature:http.socket",
         "tests": [
+          "tests/corpus/http-headers-assigned-cycle.ts",
+          "tests/corpus/http-listener-captures-request.ts",
           "tests/corpus/http-server-incoming-message.ts",
           "tests/corpus/2972-http-static-distinct-snapshots.ts",
           "tests/corpus/2976-http-static-incoming-state.ts",
@@ -62668,6 +62784,8 @@
         "status": "supported",
         "evidence": "compiler-feature:http.trailers",
         "tests": [
+          "tests/corpus/http-headers-assigned-cycle.ts",
+          "tests/corpus/http-listener-captures-request.ts",
           "tests/corpus/http-server-incoming-message.ts",
           "tests/corpus/2972-http-static-distinct-snapshots.ts",
           "tests/corpus/2976-http-static-incoming-state.ts",
@@ -62697,6 +62815,8 @@
         "status": "supported",
         "evidence": "compiler-feature:http.trailersDistinct",
         "tests": [
+          "tests/corpus/http-headers-assigned-cycle.ts",
+          "tests/corpus/http-listener-captures-request.ts",
           "tests/corpus/http-server-incoming-message.ts",
           "tests/corpus/2972-http-static-distinct-snapshots.ts",
           "tests/corpus/2976-http-static-incoming-state.ts",
@@ -62726,6 +62846,8 @@
         "status": "supported",
         "evidence": "compiler-feature:http.url",
         "tests": [
+          "tests/corpus/http-headers-assigned-cycle.ts",
+          "tests/corpus/http-listener-captures-request.ts",
           "tests/corpus/http-server-incoming-message.ts",
           "tests/corpus/2972-http-static-distinct-snapshots.ts",
           "tests/corpus/2976-http-static-incoming-state.ts",
@@ -109399,7 +109521,8 @@
           "tests/corpus/url-search-params-class.ts",
           "tests/corpus/url-search-params-js.js",
           "tests/corpus/url-whatwg-properties.ts",
-          "tests/diagnostics/compat-absent-web-globals.ts",
+          "tests/corpus/urlpattern-core.mjs",
+          "tests/corpus/urlpattern-syntax.mjs",
           "tests/fixtures/node-types/file-url-conversion.ts",
           "tests/fixtures/node-types/url-factories.ts",
           "tests/fixtures/node-types/url-legacy.ts",
@@ -110073,10 +110196,11 @@
         "inherited": false
       },
       "static": {
-        "status": "not-implemented",
+        "status": "partial",
         "evidence": "compiler-feature:url.URLPattern",
         "tests": [
-          "tests/diagnostics/compat-absent-web-globals.ts"
+          "tests/corpus/urlpattern-core.mjs",
+          "tests/corpus/urlpattern-syntax.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -110099,10 +110223,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
+        "status": "partial",
         "evidence": "compiler-feature:url.urlPattern.exec",
         "tests": [
-          "tests/diagnostics/compat-absent-web-globals.ts"
+          "tests/corpus/urlpattern-core.mjs",
+          "tests/corpus/urlpattern-syntax.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -110125,10 +110250,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
+        "status": "partial",
         "evidence": "compiler-feature:url.urlPattern.test",
         "tests": [
-          "tests/diagnostics/compat-absent-web-globals.ts"
+          "tests/corpus/urlpattern-core.mjs",
+          "tests/corpus/urlpattern-syntax.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -125901,6 +126027,7 @@
           "tests/corpus/5991-worker-async-dispose.mjs",
           "tests/corpus/broadcast-channel-messageerror.ts",
           "tests/corpus/broadcast-channel-receive-message.mjs",
+          "tests/corpus/message-transfer-arraybuffer.mjs",
           "tests/corpus/native-worker-clone-errors.ts",
           "tests/corpus/native-worker-commonjs.cjs",
           "tests/corpus/native-worker-delayed-messages.ts",
@@ -126345,7 +126472,8 @@
           "tests/corpus/port-post-message-void-result.ts",
           "tests/corpus/port-post-message-void-value.mjs",
           "tests/corpus/port-post-closed-queue-bound.mjs",
-          "tests/corpus/port-post-closed-cross-thread-bound.mjs"
+          "tests/corpus/port-post-closed-cross-thread-bound.mjs",
+          "tests/corpus/message-transfer-arraybuffer.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -126728,7 +126856,8 @@
           "tests/corpus/port-post-message-void-result.ts",
           "tests/corpus/port-post-message-void-value.mjs",
           "tests/corpus/port-post-closed-queue-bound.mjs",
-          "tests/corpus/port-post-closed-cross-thread-bound.mjs"
+          "tests/corpus/port-post-closed-cross-thread-bound.mjs",
+          "tests/corpus/message-transfer-arraybuffer.mjs"
         ]
       },
       "anchorSource": "exact"

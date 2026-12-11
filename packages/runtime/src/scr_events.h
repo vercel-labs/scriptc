@@ -34,6 +34,15 @@
  * loop alive, like Node's flowing stdin. */
 typedef struct ScrBytes ScrBytes; /* full definition below (C11 repeat) */
 void scr_events_install(void);
+/* process.listeners/listenerCount/removeAllListeners for the signal, 'exit'
+ * and 'beforeExit' registries. scr_async_dyn.c's dispatcher composes these
+ * with the rejection, exception and warning families; every introspection
+ * program links both units. The no-argument removal form clears every
+ * family. */
+ScrDyn *scr_process_events_listeners(ScrStr *name);
+double scr_process_events_listener_count(ScrStr *name);
+void scr_process_events_remove_all(ScrStr *name);
+void scr_process_events_remove_everything(void);
 void scr_signal_on(ScrStr *name, ScrDyn *cb, bool once);
 void scr_signal_prepend(ScrStr *name, ScrDyn *cb);
 void scr_signal_off(ScrStr *name, ScrDyn *cb);
@@ -64,6 +73,9 @@ void scr_exit_thunk_code(ScrClosure *cb, double code);
  * object (+1). Its callbacks run from process listeners this unit installs
  * on the first registration for each event. */
 ScrDyn *scr_process_finalization(void);
+/* Registers a resize (SIGWINCH) listener for process stdio fd 1 or 2; the
+ * emitter's static onResize call (lib-process.ts), which moves the closure. */
+void scr_stdio_on_resize_static(double fd, ScrClosure *cb, bool once);
 void scr_stdin_on_data(ScrClosure *cb, void (*fn)(ScrClosure *, ScrBytes *), bool once);
 /* A string 'data' listener (moves cb): receives each chunk decoded by the
  * stdin's setEncoding decoder; with no encoding set, a delivery throws

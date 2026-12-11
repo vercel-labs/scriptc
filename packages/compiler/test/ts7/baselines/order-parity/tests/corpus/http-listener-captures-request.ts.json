@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/http-listener-captures-request.ts"
+ ],
+ "diags": []
+}

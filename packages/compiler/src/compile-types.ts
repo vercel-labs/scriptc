@@ -4,6 +4,7 @@ import type { NativeLinkInfo } from "./backend/native-link-info.js";
 import type { NativeOptimization } from "./backend/optimization.js";
 import type { NativeProfileMatch } from "./backend/native-profile.js";
 import type { ScrDiagnostic } from "./diagnostics/diagnostic.js";
+import type { IrModule } from "./ir/ir.js";
 import type { CoverageInput } from "./coverage/report.js";
 import type { LowerStats } from "./frontend/lowering/lowerer.js";
 import type { WidthCopyFact } from "./frontend/lowering/width-copies.js";
@@ -37,6 +38,10 @@ export interface CompileBaseOptions {
   optimization?: NativeOptimization;
   /** Remove symbol/debug payload from an executable at link time. */
   strip?: boolean;
+  /** How much debug info a dev build carries: "line-tables" (the default)
+   * keeps source lines for breakpoints and steps, "full" adds local
+   * variables and types for debugger inspection. Other profiles ignore it. */
+  debugInfo?: "full" | "line-tables";
   /** Link the C library and the other system libraries into the executable
    * (`--static`). glibc executables link as static PIE and need the C
    * library's static archives on the build host; musl executables are always
@@ -106,6 +111,15 @@ export interface CompileBaseOptions {
    * instead of running the frontend. The build refuses a file whose
    * compiler, options or inputs differ from its own. */
   fromLowered?: string;
+  /** Internal: build from a validated module that did not come from this
+   * build's frontend (ir/external-build.ts). The digest keys the executable
+   * cache, so two modules with one entry and output path never share an
+   * entry. */
+  fromModule?: {
+    readonly module: IrModule;
+    readonly sourceTexts?: ReadonlyMap<string, string>;
+    readonly digest: string;
+  };
   /** The differences a `fromLowered` build accepts: "compiler", "options",
    * "inputs". */
   fromLoweredAccept?: readonly string[];

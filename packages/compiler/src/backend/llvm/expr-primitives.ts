@@ -20,7 +20,13 @@ import { LlvmUnsupportedError } from "./unsupported.js";
 import { offsetIndex } from "./expr-bytes.js";
 import type { LlvmEmitterContext, ExprOf, LlValue } from "./expr-context.js";
 
-import { BYTES_ELEM_NUM, closureIdentityEqual, f64Lit } from "./common.js";
+import {
+  BYTES_ELEM_NUM,
+  closureIdentityEqual,
+  f64Lit,
+  SCR_ARR_FIELD,
+  storeArrCount,
+} from "./common.js";
 import { llvmBytes, wtf8Bytes } from "../literals.js";
 import { literalCapWord, literalCapWord32 } from "./string-key-hash.js";
 import { CHECKED_INT32_MIN_LENGTH } from "../../ir/int32-arrays.js";
@@ -930,19 +936,13 @@ export function emitStringExpr(
         host.declare(`declare ptr @scr_str_concat_f64(ptr, double)`);
         const t = B.tmp();
         B.line(`${t} = call ptr @scr_str_concat_f64(ptr ${l.name}, double ${x.name})`);
-        // A result past Node's maximum length throws its catchable RangeError:
-        // the frame owns the result before the poll runs.
-        const owned = host.own({ name: t, type: e.type });
-        host.emitPendingCheck();
-        return owned;
+        return host.own({ name: t, type: e.type });
       }
       const [r] = emitStringInputs(host, [e.right]);
       host.declare(`declare ptr @scr_str_concat(ptr, ptr)`);
       const t = B.tmp();
       B.line(`${t} = call ptr @scr_str_concat(ptr ${l.name}, ptr ${r!.name})`);
-      const owned = host.own({ name: t, type: e.type });
-      host.emitPendingCheck();
-      return owned;
+      return host.own({ name: t, type: e.type });
     }
     case "strEq": {
       // `s.charAt(i) === "c"` (and `s[i]`, which lowers to charAt) for a
@@ -1066,8 +1066,6 @@ export function emitStringExpr(
               const r = B.tmp();
               host.declare(`declare ptr @scr_bytes_to_str(ptr, ptr)`);
               B.line(`${r} = call ptr @scr_bytes_to_str(ptr ${p}, ptr ${enc})`);
-              // ERR_STRING_TOO_LONG past the maximum string length.
-              host.emitPendingCheck();
               B.line(`store ptr ${r}, ptr ${slot}`);
               break;
             }
@@ -1307,6 +1305,52 @@ function constantElementData(e: ExprOf<"arrayLit">, acc: ArrayAccess): number[] 
   return values;
 }
 
+/** Fills the slots of an array this expression just constructed, with the
+ * length and hole-free bound the runtime's own fill of a fresh array sets:
+ * scr_arr_push_many without its stack buffer, call, and checks. A reference
+ * slot is 8 bytes wide on every target, so a 32-bit one stores the address
+ * zero-extended. */
+function emitLiteralStore(
+  host: LlvmEmitterContext,
+  arr: string,
+  acc: ArrayAccess,
+  values: readonly LlValue[],
+): void {
+  const B = host.B;
+  const size = host.sizeType;
+  const header = (field: number): string => {
+    const ptr = B.tmp();
+    B.line(`${ptr} = getelementptr inbounds %ScrArr, ptr ${arr}, i32 0, i32 ${field}`);
+    host.markMemoryPointer(ptr, "array:header");
+    return ptr;
+  };
+  const dataPtr = header(SCR_ARR_FIELD.data);
+  const data = B.tmp();
+  B.line(`${data} = load ptr, ptr ${dataPtr}${host.fieldAliasAttachment(dataPtr)}`);
+  const wideRef = acc === "ref" && size === "i32";
+  const ty = acc === "f64" ? "double" : acc === "bool" ? "i8" : wideRef ? "i64" : "ptr";
+  for (let i = 0; i < values.length; i++) {
+    const value = values[i]!.name;
+    let stored = value;
+    if (acc === "bool") {
+      stored = B.tmp();
+      B.line(`${stored} = zext i1 ${value} to i8`);
+    } else if (wideRef) {
+      stored = B.tmp();
+      B.line(`${stored} = ptrtoint ptr ${value} to i64`);
+    }
+    const ptr = B.tmp();
+    B.line(`${ptr} = getelementptr inbounds ${ty}, ptr ${data}, ${size} ${i}`);
+    host.markMemoryPointer(ptr, "array:elements");
+    B.line(`store ${ty} ${stored}, ptr ${ptr}${host.fieldAliasAttachment(ptr)}`);
+  }
+  const len = String(values.length);
+  for (const field of [SCR_ARR_FIELD.len, SCR_ARR_FIELD.filled]) {
+    const ptr = header(field);
+    storeArrCount(host, len, ptr, host.fieldAliasAttachment(ptr));
+  }
+}
+
 export function emitContainerExpr(
   host: LlvmEmitterContext,
   e: ExprOf<
@@ -1485,6 +1529,24 @@ export function emitContainerExpr(
       }
       const out = host.own({ name: arr, type: e.type });
       const acc: ArrayAccess = int32 ? "i32" : elemAccess(elem);
+      // A literal whose slots the construction already reserved (no spreads,
+      // and a capacity that covers every element) is filled in place: the
+      // array is fresh, so it has no states, and scr_arr_new* keeps a known
+      // count of slots inline or sizes for it.
+      if (
+        !small &&
+        firstSpread < 0 &&
+        e.elems.length > 0 &&
+        e.elems.length <= LITERAL_BATCH &&
+        acc !== "i32" &&
+        (e.capacity === undefined || e.capacity >= e.elems.length) &&
+        (acc !== "ref" || host.compactArrayElem?.(elem) !== true)
+      ) {
+        const values = e.elems.map((el) => host.emitExpr(el));
+        if (acc === "ref") values.forEach((value) => host.toHeap(value));
+        emitLiteralStore(host, arr, acc, values);
+        return out;
+      }
       let pending: LlValue[] = [];
       let buffer: string | undefined;
       const flush = (): void => {

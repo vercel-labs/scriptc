@@ -1,0 +1,8 @@
+partial-assertion-independent-source-orders.ts:25:19 - error SC3001: the LLVM backend does not support this construct yet (partialRecordAssertion:layout)
+
+  24 | function filled(): Triple {
+  25 |   const partial = { c: 8, a: 7 } as Triple;
+     |                   ^~~~~~~~~~~~~~~~~~~~~~~~
+  26 |   partial.b = 9;
+
+  hint: this object literal leaves required properties of the asserted type unwritten, and the asserted type is a tuple, has an index signature or accessors, or its values keep more than one property order, so the object cannot be completed in place: write every required property in the literal, or collect the properties in a Record<string, T> or Partial<T> value and assert that once it is complete

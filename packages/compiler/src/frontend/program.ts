@@ -41,7 +41,9 @@
 import { isFrontendIsland } from "../node-islands/boundary.js";
 import { builtinModules } from "node:module";
 import { dirname, isAbsolute, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import * as ts from "./ts7/adapter.js";
+import { opensWithUseStrict } from "./directive-prologue.js";
 import { withoutParenthesesTypeWrappers } from "./outer-expressions.js";
 import { padded } from "./define-branches.js";
 import { InternalCompilerError } from "../errors.js";
@@ -879,18 +881,35 @@ export interface LoadResult {
   libraryWorld?: () => ts.Program;
 }
 
+/** The companion declarations TypeScript pairs with a runtime JavaScript
+ * file (`x.d.mts` with `x.mjs`, `x.d.cts` with `x.cjs`, `x.d.ts` with
+ * `x.js`), in the order its resolver tries them. */
+function declarationCandidatesForRuntimeFile(file: string): string[] {
+  const extension = /\.(mjs|cjs|js)$/.exec(file)?.[1];
+  if (extension === undefined) return [];
+  const stem = file.slice(0, -(extension.length + 1));
+  if (extension === "mjs") return [`${stem}.d.mts`, `${stem}.d.ts`];
+  if (extension === "cjs") return [`${stem}.d.cts`, `${stem}.d.ts`];
+  return [`${stem}.d.ts`, `${stem}.d.mts`, `${stem}.d.cts`];
+}
+
+/** The companion declaration file of a JavaScript module: the file
+ * TypeScript resolves an import of the module to, so every caller types the
+ * module's exports by it. Null when the module ships no declaration beside
+ * it. The pairing is the one declarationReexportTarget and
+ * declarationHasRuntimeFile use. */
+export function companionDeclarationFile(file: string): string | null {
+  for (const candidate of declarationCandidatesForRuntimeFile(file))
+    if (trackedFileExists(candidate)) return candidate;
+  return null;
+}
+
 function declarationReexportTarget(fromFile: string, specifier: string): string | null {
   const base = resolve(dirname(fromFile), specifier);
   const candidates: string[] = [];
-  const extension = /\.(mjs|cjs|js)$/.exec(base)?.[1];
-  if (extension !== undefined) {
-    const stem = base.slice(0, -(extension.length + 1));
-    if (extension === "mjs") candidates.push(`${stem}.d.mts`, `${stem}.d.ts`);
-    else if (extension === "cjs") candidates.push(`${stem}.d.cts`, `${stem}.d.ts`);
-    else candidates.push(`${stem}.d.ts`, `${stem}.d.mts`, `${stem}.d.cts`);
-  } else {
-    candidates.push(base, `${base}.d.ts`, `${base}.d.mts`, `${base}.d.cts`);
-  }
+  const paired = declarationCandidatesForRuntimeFile(base);
+  if (paired.length > 0) candidates.push(...paired);
+  else candidates.push(base, `${base}.d.ts`, `${base}.d.mts`, `${base}.d.cts`);
   candidates.push(
     resolve(base, "index.d.ts"),
     resolve(base, "index.d.mts"),
@@ -3404,7 +3423,7 @@ function pureCjsExport7(program: ts.Program, stmt: ts.Statement): boolean {
     if (!ts.isPropertyAccessExpression(left) || left.questionDotToken) return false;
     // A replacement export can have setters or non-writable function
     // properties. Only the wrapper's original object gets this exception.
-    if (sf.statements.nodes.some((s) => cjsExportAssignmentOf(s)?.kind === "table")) return false;
+    if (cjsExportTableFactsOf(sf).replacesExports) return false;
     if (left.name.text === "__proto__" || left.name.text === "__esModule") return false;
     let receiver = left.expression;
     if (isModuleExportsAccess(receiver)) {
@@ -3775,7 +3794,7 @@ export function requireBindingEarlyUse7(
     isWrapperName(e, "exports") ||
     isModuleThis(e) ||
     (isModuleExportsAccess(e) && isWrapperName(e.expression, "module"));
-  const replacesExports = stmts.some((st) => cjsExportAssignmentOf(st)?.kind === "table");
+  const replacesExports = cjsExportTableFactsOf(sf).replacesExports;
   // Published values: by export name ("*" for a whole replacement), and by
   // the stored callable whose properties hold them.
   const exportLinks = new Map<string, ts.Node[]>();
@@ -4452,6 +4471,59 @@ function voidCallResultReadDiags7(
       parent.arguments.nodes.includes(consumed as ts.Expression)
     );
   };
+  // A function declaration no source references cannot run: a refusal
+  // inside its body would refuse a program that never reaches the read (a
+  // polyfill installed only when a host API is missing, a dead helper). This
+  // narrows only where the refusal fires; lowering is unchanged.
+  // EVERY identifier that spells a name counts as a reference: a shorthand
+  // property (`{ f }`), an export specifier, `typeof f`, a computed key, a
+  // class field initializer, a destructured default — any binding use. A
+  // function is dead only when its name appears nowhere else, so no use can
+  // be missed (a spelling that names an unrelated value only keeps the
+  // refusal, which is the safe direction).
+  let referencedNames: Set<string> | undefined;
+  const references = (): Set<string> => {
+    if (referencedNames !== undefined) return referencedNames;
+    const seen = new Set<string>();
+    for (const sf of program.getSourceFiles()) {
+      if (sf.isDeclarationFile) continue;
+      const stack: ts.Node[] = [sf];
+      while (stack.length > 0) {
+        const node = stack.pop()!;
+        if (ts.isIdentifier(node)) {
+          const ownName = ts.isFunctionDeclaration(node.parent) && node.parent.name === node;
+          if (!ownName) seen.add(node.text);
+        }
+        ts.forEachChild(node, (child) => {
+          stack.push(child);
+          return undefined;
+        });
+      }
+    }
+    referencedNames = seen;
+    return seen;
+  };
+  const unreachableFunctionBody = (node: ts.Node): boolean => {
+    for (
+      let current: ts.Node | undefined = node.parent;
+      current !== undefined;
+      current = current.parent
+    ) {
+      if (!ts.isFunctionDeclaration(current)) continue;
+      if (
+        current.modifiers?.nodes.some(
+          (modifier) =>
+            modifier.kind === ts.SyntaxKind.ExportKeyword ||
+            modifier.kind === ts.SyntaxKind.DefaultKeyword,
+        )
+      )
+        continue;
+      const name = current.name;
+      if (name === undefined) continue;
+      if (!references().has(name.text)) return true;
+    }
+    return false;
+  };
   // A void return, or a union of void and undefined (an optional call
   // through a void-typed callee, `cb?.(req)`).
   const voidType = (type: ts.Type | undefined): boolean => {
@@ -4529,15 +4601,15 @@ function voidCallResultReadDiags7(
       while (fn !== undefined && !ts.isFunctionLike(fn)) fn = fn.parent;
       if (fn === undefined || !ts.isFunctionLikeDeclaration(fn)) return false;
       const signature = checker.getSignatureFromDeclaration(fn);
-      return voidType(
-        signature === undefined ? undefined : checker.getReturnTypeOfSignature(signature),
-      );
+      const returns =
+        signature === undefined ? undefined : checker.getReturnTypeOfSignature(signature);
+      return voidType(returns);
     }
     if ((ts.isArrowFunction(parent) || ts.isFunctionExpression(parent)) && parent.body === node) {
       const signature = checker.getSignatureFromDeclaration(parent);
-      return voidType(
-        signature === undefined ? undefined : checker.getReturnTypeOfSignature(signature),
-      );
+      const returns =
+        signature === undefined ? undefined : checker.getReturnTypeOfSignature(signature);
+      return voidType(returns);
     }
     return false;
   };
@@ -4576,7 +4648,8 @@ function voidCallResultReadDiags7(
         // alias are unproven, while a function declaration keeps the value
         // its body answers and a host function answers undefined by its
         // contract.
-        voidCalleeDropsItsAnswer(node, program, booleanConsumer(node))
+        voidCalleeDropsItsAnswer(node, program, booleanConsumer(node)) &&
+        !unreachableFunctionBody(node)
       ) {
         // An awaited result is read where the await is: walk out of it, then
         // judge that node's position.
@@ -5094,13 +5167,21 @@ export function isCjsJsFile(sf: ts.SourceFile, program?: ts.Program): boolean {
   return isCjsJsFile7(sf, program);
 }
 
+/** Prologue answers per statement list, read once per list: answering walks
+ * the comments in front of the directive (getText()), and one file-level
+ * prologue is asked about for every unresolved write in its scope. Keys are
+ * per-parse statement lists, so an entry dies with its AST. */
+const strictPrologueAnswers = new WeakMap<readonly ts.Statement[], boolean>();
+
+/** Whether a statement list opens with a "use strict" directive, from the
+ * literal's source text — the same rule the early-error pass applies, so the
+ * lowering and the preflight agree on a scope's strictness. */
 function hasUseStrictDirective(statements: readonly ts.Statement[]): boolean {
-  for (const statement of statements) {
-    if (!ts.isExpressionStatement(statement) || !ts.isStringLiteral(statement.expression))
-      return false;
-    if (statement.expression.text === "use strict") return true;
-  }
-  return false;
+  const known = strictPrologueAnswers.get(statements);
+  if (known !== undefined) return known;
+  const answer = opensWithUseStrict(statements);
+  strictPrologueAnswers.set(statements, answer);
+  return answer;
 }
 
 /** Whether `node` runs in strict mode code: inside a class body, a function
@@ -5222,6 +5303,14 @@ function selfImportTdzFences7(
   }
 }
 
+/** A namespace-import binding's use that neither materializes the
+ * namespace object nor reads it: a bare expression statement's expression,
+ * or a use whose only question is whether the object exists. */
+function nsUseIsBare7(node: ts.Identifier): boolean {
+  const parent = node.parent;
+  return parent !== undefined && ts.isExpressionStatement(parent) && parent.expression === node;
+}
+
 /** True when every reference to the namespace-import binding `nsName`
  * (outside its own declaration) is exactly a bare expression statement's
  * expression — the shape whose lowering is Node's no-op. A self-import's
@@ -5243,23 +5332,57 @@ function nsBindingUsesAreBareStatements7(
       ts.isIdentifier(node) &&
       node !== nsName &&
       node.text === nsName.text &&
+      checker.getSymbolAtLocation(node) === bindingSym &&
+      !nsUseIsBare7(node)
+    ) {
+      bareOnly = false;
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return bareOnly;
+}
+
+/** True when every reference to the namespace-import binding `nsName`
+ * (outside its own declaration) is a static member read `ns.name` or a
+ * bare use. The lowering answers a member read from the exporter's own
+ * live binding (nsMemberIdentOf), so the namespace object itself is never
+ * materialized; a cycle's initialization checks cover the member exactly
+ * as they cover a named import. */
+function nsBindingUsesAreMemberReads7(
+  program: ts.Program,
+  sf: ts.SourceFile,
+  nsName: ts.Identifier,
+): boolean {
+  const checker = program.getTypeChecker();
+  const bindingSym = checker.getSymbolAtLocation(nsName);
+  if (bindingSym === undefined) return false;
+  checker.prefetchSymbolNodesExact(identifierOccurrences7(sf, nsName.text));
+  let memberReads = true;
+  const visit = (node: ts.Node): void => {
+    if (!memberReads) return;
+    if (
+      ts.isIdentifier(node) &&
+      node !== nsName &&
+      node.text === nsName.text &&
       checker.getSymbolAtLocation(node) === bindingSym
     ) {
-      if (
-        !(
-          node.parent !== undefined &&
-          ts.isExpressionStatement(node.parent) &&
-          node.parent.expression === node
-        )
-      ) {
-        bareOnly = false;
+      const parent = node.parent;
+      const memberRead =
+        parent !== undefined &&
+        ts.isPropertyAccessExpression(parent) &&
+        parent.expression === node &&
+        ts.isIdentifier(parent.name);
+      if (!memberRead && !nsUseIsBare7(node)) {
+        memberReads = false;
         return;
       }
     }
     ts.forEachChild(node, visit);
   };
   visit(sf);
-  return bareOnly;
+  return memberReads;
 }
 
 /* ── benign-cycle admission ──────────────────────────────────────────────
@@ -6790,7 +6913,8 @@ function exactCycleRefusal7(
         if (
           dep !== null &&
           members.has(dep) &&
-          !nsBindingUsesAreBareStatements7(program, m, nsName)
+          !nsBindingUsesAreBareStatements7(program, m, nsName) &&
+          !nsBindingUsesAreMemberReads7(program, m, nsName)
         ) {
           return `the namespace import '${nsName.text}' at ${lineOf(stmt)} names a module of the cycle`;
         }
@@ -9353,12 +9477,21 @@ function preflightDiagnostics7(
     startupCrash = null;
     for (const d of structure.fallbacks) diags.push(d);
   }
+  // Node validates import attributes while the graph loads, before it
+  // instantiates any module, so a missing or unsupported attribute (or
+  // `type: "json"` on a module that is not JSON) precedes every link error.
+  const attributeCrash =
+    startupCrash !== null || diags.length > 0 ? null : jsonAttributeCrash7(program, entry);
   const linkCrash =
     startupCrash !== null
       ? null
       : earlierLinkCrash(
           order,
-          cjsNamedImportLinkCheck(program, entry, order, diags),
+          earlierLinkCrash(
+            order,
+            cjsNamedImportLinkCheck(program, entry, order, diags),
+            jsonNamedImportLinkCrash7(program, entry),
+          ),
           esmNamedImportLinkCheck(program, entry, order, diags),
         );
   // ECMAScript early errors the TypeScript checker does not model (plan
@@ -9368,7 +9501,7 @@ function preflightDiagnostics7(
   // A void-typed call's result read as a value: Node answers the callee's
   // value where the call carries none (the denylist-predicate class).
   diags.push(...voidCallResultReadDiags7(program, order));
-  return { diags, startupCrash: startupCrash ?? linkCrash };
+  return { diags, startupCrash: startupCrash ?? attributeCrash ?? linkCrash };
 }
 
 /** The block-comment spans of one source file, in order. Every block comment
@@ -9451,13 +9584,18 @@ function preflightGate7(load: LoadResult): PreflightGate {
   const { program, entry } = load;
   const diags: ScrDiagnostic[] = [];
   const unselectedPackageJsFile = unselectedPackageJsFilePredicate(entry.fileName);
-  const toPassthrough = (d: ts.Diagnostic): ScrDiagnostic => {
+  const toPassthrough = (d: ts.Diagnostic): ScrDiagnostic | null => {
     const message = ts.flattenDiagnosticMessageText(d, "\n");
     // File-less (global/options) diagnostics anchor at the entry with a
     // zero span, exactly like the 5.9.3 lane's `d.start ?? 0` fallback.
     const file = d.fileName ?? entry.fileName;
     const start = d.fileName !== undefined ? d.pos : 0;
     const end = d.fileName !== undefined ? d.end : 0;
+    // A JavaScript class may redeclare an inherited field without an
+    // initializer: Node defines the own property again as undefined at this
+    // class's field position. TypeScript's TS2612 asks for an initializer;
+    // the lowering resets the shared slot instead.
+    if (d.code === 2612 && d.fileName !== undefined && isJsSourceFileName(d.fileName)) return null;
     // A JavaScript source's `refuse`/`rewrite` code names the construct
     // scriptc does not lower (tsc-codes.ts): the user sees what is missing
     // instead of TypeScript's opinion about legal JavaScript.
@@ -9916,6 +10054,7 @@ function preflightGate7(load: LoadResult): PreflightGate {
     const moduleFormat: ScrDiagnostic[] = [];
     for (const d of errorsOf(world)) {
       const diag = toPassthrough(d);
+      if (diag === null) continue;
       if (projectModule !== null && (d.code === 1202 || d.code === 1203)) {
         moduleFormat.push(diag);
         continue;
@@ -9948,6 +10087,7 @@ function preflightGate7(load: LoadResult): PreflightGate {
       const own = [...program.getSyntacticDiagnostics(sf), ...program.getSemanticDiagnostics(sf)];
       for (const d of keptErrors(program, own)) {
         const diag = toPassthrough(d);
+        if (diag === null) continue;
         diag.message = `${diag.message} (in the call this JSX lowers to)`;
         diags.push(diag);
       }
@@ -10904,6 +11044,261 @@ export function esmNamedImportLinkCrash(
   return analyzeEsmNamedImportLinks(program, entry).crash;
 }
 
+/** A target Node loads through its type-stripping or CommonJS loader, whose
+ * module format ignores import attributes (a `.json` target never is). */
+function isTypeScriptTarget7(fileName: string): boolean {
+  return (
+    fileName.endsWith(".ts") ||
+    fileName.endsWith(".tsx") ||
+    fileName.endsWith(".mts") ||
+    fileName.endsWith(".cts")
+  );
+}
+
+/** One static import/re-export request of a module: the statement, the
+ * specifier text, and the specifier node Node quotes in its message. */
+interface StaticRequest7 {
+  stmt: ts.ImportDeclaration | ts.ExportDeclaration;
+  spec: string;
+}
+
+/** The module's static requests that carry a runtime edge. A TypeScript
+ * import with only type bindings is erased before Node sees the file, so it
+ * asks the loader nothing (and its attributes are never validated). */
+function staticRequests7(sf: ts.SourceFile): StaticRequest7[] {
+  const out: StaticRequest7[] = [];
+  for (const stmt of sf.statements.nodes) {
+    if (ts.isImportDeclaration(stmt)) {
+      if (!ts.isStringLiteral(stmt.moduleSpecifier)) continue;
+      const clause = stmt.importClause;
+      // Node's TypeScript strip mode erases a whole-statement `import type`
+      // and nothing else: an empty clause (`import {}`), a clause whose
+      // specifiers are all inline type-only (`import { type T }`), and a
+      // namespace import each leave a real `import ... from` that the
+      // loader still fetches and validates.
+      if (
+        clause !== undefined &&
+        (clause.isTypeOnly || clause.phaseModifier === ts.SyntaxKind.TypeKeyword)
+      )
+        continue;
+      out.push({ stmt, spec: stmt.moduleSpecifier.text });
+    } else if (ts.isExportDeclaration(stmt)) {
+      // `export type { T } from` is erased; `export { type T } from`
+      // leaves `export {} from`, which loads the target.
+      if (stmt.isTypeOnly) continue;
+      if (stmt.moduleSpecifier === undefined || !ts.isStringLiteral(stmt.moduleSpecifier)) continue;
+      out.push({ stmt, spec: stmt.moduleSpecifier.text });
+    }
+  }
+  return out;
+}
+
+/** The target a static request names in Node's error messages: the resolved
+ * file as a file URL, a builtin by its canonical `node:` name, or null when
+ * scriptc cannot name it (an unresolved or non-file dependency). */
+function requestTargetUrl7(program: ts.Program, from: ts.SourceFile, spec: string): string | null {
+  const dep = resolveImport7(program, from, spec) ?? npmStaticDepSf7(program, from, spec);
+  if (dep !== null) return pathToFileURL(dep.fileName).href;
+  const builtin = canonicalBuiltinModule(spec);
+  if (builtin === null) return null;
+  // Node names a builtin by its `node:` spelling in these messages.
+  return builtin.startsWith("node:") ? builtin : `node:${builtin}`;
+}
+
+function requestTargetFile7(
+  program: ts.Program,
+  from: ts.SourceFile,
+  spec: string,
+): ts.SourceFile | null {
+  return resolveImport7(program, from, spec) ?? npmStaticDepSf7(program, from, spec);
+}
+
+/** The entry's static module graph, in the order Node's loader walks it:
+ * each request in source order, before the module that request names. */
+function forEachEntryGraph7(
+  program: ts.Program,
+  entry: ts.SourceFile,
+  visit: (sf: ts.SourceFile, request: StaticRequest7) => StartupCrash | null,
+): StartupCrash | null {
+  const seen = new Set<ts.SourceFile>();
+  const walk = (sf: ts.SourceFile): StartupCrash | null => {
+    if (seen.has(sf)) return null;
+    seen.add(sf);
+    for (const request of staticRequests7(sf)) {
+      const crash = visit(sf, request);
+      if (crash !== null) return crash;
+      const dep = requestTargetFile7(program, sf, request.spec);
+      if (dep === null || dep.fileName.endsWith(".json")) continue;
+      if (!isNodeEsmFile7(dep, program)) continue;
+      const child = walk(dep);
+      if (child !== null) return child;
+    }
+    return null;
+  };
+  return walk(entry);
+}
+
+/** Node's import-attribute rules, validated as the load fetches each
+ * request: a JSON module loads only with exactly `with { type: "json" }`
+ * (ERR_IMPORT_ATTRIBUTE_MISSING without it, ERR_IMPORT_ATTRIBUTE_UNSUPPORTED
+ * for any other attribute it names), and `type: "json"` on a module that is
+ * not JSON is ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE. Every one of these is
+ * a TypeError the loader raises before any module body runs. TypeScript
+ * targets (.ts/.mts/.tsx, and .cts through the CommonJS loader) take no
+ * part: Node's type-stripping loader ignores their import attributes. */
+function jsonAttributeCrash7(program: ts.Program, entry: ts.SourceFile): StartupCrash | null {
+  if (!isNodeEsmFile7(entry, program)) return null;
+  return forEachEntryGraph7(program, entry, (sf, request) => {
+    const dep = requestTargetFile7(program, sf, request.spec);
+    const json = dep !== null && dep.fileName.endsWith(".json");
+    const url = requestTargetUrl7(program, sf, request.spec);
+    if (url === null) return null;
+    const loc = locOf7(request.stmt);
+    const attributes = request.stmt.attributes;
+    const list = attributes === undefined ? [] : attributes.attributes.nodes;
+    // A repeated attribute key is a SyntaxError of the import-attributes
+    // grammar itself, raised before any module loads.
+    {
+      const seen = new Set<string>();
+      for (const attribute of list) {
+        const key = attribute.name.text;
+        if (!seen.has(key)) {
+          seen.add(key);
+          continue;
+        }
+        return {
+          message: `Import attribute has duplicate key '${key}'`,
+          className: "%SyntaxError",
+          loc: locOf7(attribute),
+        };
+      }
+    }
+    if (dep !== null && isTypeScriptTarget7(dep.fileName)) {
+      // Node's type-stripping loader ignores an attribute VALUE on a
+      // TypeScript target (`type: "css"` still loads), but it still
+      // refuses an attribute it does not know the name of.
+      for (const attribute of list) {
+        if (attribute.name.text === "type") continue;
+        const value = ts.isStringLiteralLike(attribute.value)
+          ? attribute.value.text
+          : attribute.value.getText();
+        return {
+          message: `Import attribute "${attribute.name.text}" with value "${value}" is not supported in ${url}`,
+          className: "%TypeError",
+          code: "ERR_IMPORT_ATTRIBUTE_UNSUPPORTED",
+          url,
+          loc: locOf7(attribute),
+          hint: "Node's TypeScript loader ignores attribute values but not unknown attribute names",
+        };
+      }
+      return null;
+    }
+    if (list.length === 0) {
+      if (!json) return null;
+      return {
+        message: `Module "${url}" needs an import attribute of "type: json"`,
+        className: "%TypeError",
+        code: "ERR_IMPORT_ATTRIBUTE_MISSING",
+        url,
+        loc,
+        hint: 'import the module with `with { type: "json" }`',
+      };
+    }
+    for (const attribute of list) {
+      const name = attribute.name.text;
+      const value = ts.isStringLiteralLike(attribute.value)
+        ? attribute.value.text
+        : attribute.value.getText();
+      if (name === "type" && value === "json") continue;
+      return {
+        message: `Import attribute "${name}" with value "${value}" is not supported in ${url}`,
+        className: "%TypeError",
+        code: "ERR_IMPORT_ATTRIBUTE_UNSUPPORTED",
+        url,
+        loc: locOf7(attribute),
+        hint: 'Node supports only `with { type: "json" }`, on a JSON module',
+      };
+    }
+    if (json) return null;
+    return {
+      message: `Module "${url}" is not of type "json"`,
+      className: "%TypeError",
+      code: "ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE",
+      url,
+      loc,
+      hint: "drop the import attributes: the module is not JSON",
+    };
+  });
+}
+
+/** The named requests one module makes of JSON dependencies, checked the way
+ * V8 resolves them: a JSON module's export table holds `default` only, and
+ * the first missing name fails instantiation with the generic missing-export
+ * SyntaxError. Regular named imports are checked in local-binding-name
+ * order, then `export { x } from` elements in source order. */
+function jsonNamedImportCrashOf7(program: ts.Program, sf: ts.SourceFile): StartupCrash | null {
+  const missing = (spec: string, exportName: string, nameNode: ts.Node): StartupCrash => ({
+    message: `The requested module '${spec}' does not provide an export named '${exportName}'`,
+    className: "%SyntaxError",
+    loc: locOf7(nameNode),
+    hint: 'read the document\'s default export: `import doc from "./doc.json" with { type: "json" }`',
+  });
+  const imports: { local: string; exportName: string; nameNode: ts.Node; spec: string }[] = [];
+  for (const stmt of sf.statements.nodes) {
+    if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier)) continue;
+    const clause = stmt.importClause;
+    if (!clause || clause.isTypeOnly || clause.phaseModifier === ts.SyntaxKind.TypeKeyword)
+      continue;
+    if (!clause.namedBindings || !ts.isNamedImports(clause.namedBindings)) continue;
+    const spec = stmt.moduleSpecifier.text;
+    const dep = requestTargetFile7(program, sf, spec);
+    if (dep === null || !dep.fileName.endsWith(".json")) continue;
+    for (const e of clause.namedBindings.elements.nodes) {
+      if (e.isTypeOnly) continue;
+      const nameNode = e.propertyName ?? e.name;
+      imports.push({ local: e.name.text, exportName: nameNode.text, nameNode, spec });
+    }
+  }
+  imports.sort((a, b) => (a.local < b.local ? -1 : a.local > b.local ? 1 : 0));
+  for (const e of imports) {
+    if (e.exportName !== "default") return missing(e.spec, e.exportName, e.nameNode);
+  }
+  for (const stmt of sf.statements.nodes) {
+    if (!ts.isExportDeclaration(stmt) || stmt.isTypeOnly) continue;
+    if (stmt.moduleSpecifier === undefined || !ts.isStringLiteral(stmt.moduleSpecifier)) continue;
+    if (!stmt.exportClause || !ts.isNamedExports(stmt.exportClause)) continue;
+    const spec = stmt.moduleSpecifier.text;
+    const dep = requestTargetFile7(program, sf, spec);
+    if (dep === null || !dep.fileName.endsWith(".json")) continue;
+    for (const e of stmt.exportClause.elements.nodes) {
+      if (e.isTypeOnly) continue;
+      const nameNode = e.propertyName ?? e.name;
+      if (nameNode.text !== "default") return missing(spec, nameNode.text, nameNode);
+    }
+  }
+  return null;
+}
+
+/** The JSON link failure of the entry's static graph, in instantiation order:
+ * a dependency's own graph links before the module that requests it. */
+function jsonNamedImportLinkCrash7(program: ts.Program, entry: ts.SourceFile): StartupCrash | null {
+  if (!isNodeEsmFile7(entry, program)) return null;
+  const seen = new Set<ts.SourceFile>();
+  const walk = (sf: ts.SourceFile): StartupCrash | null => {
+    if (seen.has(sf)) return null;
+    seen.add(sf);
+    for (const request of staticRequests7(sf)) {
+      const dep = requestTargetFile7(program, sf, request.spec);
+      if (dep === null || dep.fileName.endsWith(".json")) continue;
+      if (!isNodeEsmFile7(dep, program)) continue;
+      const child = walk(dep);
+      if (child !== null) return child;
+    }
+    return jsonNamedImportCrashOf7(program, sf);
+  };
+  return walk(entry);
+}
+
 function esmNamedImportLinkCheck(
   program: ts.Program,
   entry: ts.SourceFile,
@@ -11182,7 +11577,7 @@ export function isModuleExportsAccess(expr: ts.Expression): expr is ts.PropertyA
  *   - member: `exports.f = <expr>` / `module.exports.f = <expr>`.
  * Null for everything else. Callers gate on top-level position in a JS
  * module file — these forms anywhere else keep their generic fences. */
-export function cjsExportAssignmentOf(stmt: ts.Statement):
+export type CjsExportAssignment =
   | {
       kind: "table";
       obj: ts.ObjectLiteralExpression | null;
@@ -11191,8 +11586,23 @@ export function cjsExportAssignmentOf(stmt: ts.Statement):
        * the new value too, so later `exports.f =` members attach to it. */
       rebindsExports?: true;
     }
-  | { kind: "member"; name: ts.MemberName; value: ts.Expression; expr: ts.BinaryExpression }
-  | null {
+  | { kind: "member"; name: ts.MemberName; value: ts.Expression; expr: ts.BinaryExpression };
+
+/** The immutable classification of every statement, memoized: the prologue
+ * walk asks about one statement from many earlier positions, and each
+ * question walks the statement's own syntax. A statement node never changes
+ * after parsing, so one answer per node serves every caller. */
+const cjsExportAssignments = new WeakMap<ts.Statement, CjsExportAssignment | null>();
+
+export function cjsExportAssignmentOf(stmt: ts.Statement): CjsExportAssignment | null {
+  const cached = cjsExportAssignments.get(stmt);
+  if (cached !== undefined) return cached;
+  const classified = classifyCjsExportAssignment(stmt);
+  cjsExportAssignments.set(stmt, classified);
+  return classified;
+}
+
+function classifyCjsExportAssignment(stmt: ts.Statement): CjsExportAssignment | null {
   if (ts.isVariableStatement(stmt)) {
     // `var x = module.exports = <value>` / `var x = (module.exports = <value>)`:
     // Node's whole-export replacement spelled as a declaration initializer
@@ -11246,6 +11656,49 @@ export function cjsExportAssignmentOf(stmt: ts.Statement):
     }
   }
   return null;
+}
+
+/** Per-file export-table positions: the first and last statement that
+ * replaces the export table, each statement's index, and whether any
+ * statement does. The prologue walk asks "does any statement replace the
+ * table" and "did a replacement precede this one" once per statement; both
+ * answers come from this one pass over the file. */
+interface CjsExportTableFacts {
+  readonly firstTable: number;
+  readonly lastTable: number;
+  readonly indexes: ReadonlyMap<ts.Statement, number>;
+  readonly replacesExports: boolean;
+}
+
+const cjsExportTableFacts = new WeakMap<ts.SourceFile, CjsExportTableFacts>();
+
+function cjsExportTableFactsOf(sf: ts.SourceFile): CjsExportTableFacts {
+  const cached = cjsExportTableFacts.get(sf);
+  if (cached !== undefined) return cached;
+  const stmts = sf.statements.nodes;
+  const indexes = new Map<ts.Statement, number>();
+  let firstTable = -1;
+  let lastTable = -1;
+  for (let i = 0; i < stmts.length; i++) {
+    const stmt = stmts[i]!;
+    indexes.set(stmt, i);
+    if (cjsExportAssignmentOf(stmt)?.kind === "table") {
+      if (firstTable < 0) firstTable = i;
+      lastTable = i;
+    }
+  }
+  const facts = { firstTable, lastTable, indexes, replacesExports: lastTable >= 0 };
+  cjsExportTableFacts.set(sf, facts);
+  return facts;
+}
+
+/** Whether a whole-export assignment precedes `stmt` in its file. */
+export function cjsWholeExportReplacedBefore(stmt: ts.Statement): boolean {
+  const sf = stmt.parent;
+  if (!ts.isSourceFile(sf)) return false;
+  const facts = cjsExportTableFactsOf(sf);
+  const index = facts.indexes.get(stmt);
+  return index !== undefined && facts.firstTable >= 0 && index > facts.firstTable;
 }
 
 /** The declarator of a chained whole-export declaration (`var x =
@@ -11654,12 +12107,11 @@ export function cjsExportDiscardReason(stmt: ts.Statement): string | null {
   const mine = cjsExportAssignmentOf(stmt);
   if (!mine) return null;
   const stmts = sf.statements.nodes;
-  let lastTable = -1;
-  for (let i = 0; i < stmts.length; i++) {
-    if (cjsExportAssignmentOf(stmts[i]!)?.kind === "table") lastTable = i;
-  }
+  const facts = cjsExportTableFactsOf(sf);
+  const lastTable = facts.lastTable;
   if (lastTable < 0) return null;
-  const myIdx = stmts.indexOf(stmt as never);
+  const myIdx = facts.indexes.get(stmt);
+  if (myIdx === undefined) return null;
   if (mine.kind === "table") {
     return myIdx < lastTable
       ? "multiple 'module.exports =' assignments (Node keeps only the last one — this table is discarded)"

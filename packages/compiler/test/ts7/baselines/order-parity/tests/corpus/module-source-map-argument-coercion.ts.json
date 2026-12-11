@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/module-source-map-argument-coercion.ts"
+ ],
+ "diags": []
+}

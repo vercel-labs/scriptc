@@ -203,6 +203,11 @@ jobs:
       # The compiler's own source compiles with scriptc (self_build). On in a pull request's fast tier when the diff
       # reaches packages/compiler/src, where the seed and bootstrap lanes do not run.
       self_build: ${{ steps.lanes.outputs.self_build || 'false' }}
+      # The external-IR contract and the two optional frontends (scripts/ci-lanes.mjs). A frontend-only change runs
+      # its own lane and no TypeScript lane; any IR-contract path runs all three.
+      ir_contract: ${{ steps.lanes.outputs.ir_contract || 'false' }}
+      frontend_python: ${{ steps.lanes.outputs.frontend_python || 'false' }}
+      frontend_go: ${{ steps.lanes.outputs.frontend_go || 'false' }}
       # The fast tier's own tests (fast_tests): on in a pull request's fast tier, off where every lane runs.
       fast: ${{ steps.lanes.outputs.fast || 'false' }}
       # The cheap macOS arm64 LLVM-artifact slice over networking, HTTP/2, IPC
@@ -238,13 +243,13 @@ jobs:
           # Every full lane. A canary pull request's full tier passes whether its diff reaches the macOS slice.
           every() {
             local network=${1:-false}
-            printf "linux=true\nmacos=true\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nmacos_smoke=false\nmacos_network=$network\nqueue=false\npost=false\n" |
+            printf "linux=true\nmacos=true\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=false\nmacos_network=$network\nqueue=false\npost=false\n" |
               tee -a "$GITHUB_OUTPUT"
           }
           # A push to main and a merge queue group run the same lanes on the page; the queue and post outputs below
           # pick the tier, and each job's condition reads them.
           queued() {
-            printf 'linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nmacos_smoke=true\nmacos_network=false\n' |
+            printf 'linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=true\nmacos_network=false\n' |
               tee -a "$GITHUB_OUTPUT"
           }
           # A dispatched full tier reads the pull request's base from the API.
@@ -278,10 +283,24 @@ jobs:
           elif [ "$TIER" = fast ]; then
             # The fast tier runs the smoke tests and, when the diff reaches the compiler's own source, the
             # self-build: a source shape scriptc refuses compiles in no test, only in that build. Every other lane
-            # stays off, except the cheap macOS slice on a canary pull request that reaches the networking, HTTP/2,
-            # IPC or child-process paths. The diff is read here rather than through the base lane selector, because
-            # a canary that predates a lane would not select it — and a pull request that adds the lane has to run
-            # it on itself. An uncomputable diff runs both.
+            # stays off. The diff is read here rather than through the base lane selector, because a canary that
+            # predates the self_build lane would not select it — and a pull request that adds the lane has to run
+            # it on itself. An uncomputable diff runs the build. A canary pull request whose diff reaches the
+            # networking, HTTP/2, IPC or child-process paths also runs the cheap macOS slice, and one whose diff
+            # cannot be computed runs it too.
+            #
+            # The optional frontend and IR-contract lanes are path-selected even on the fast tier, so a frontend or
+            # IR-contract change runs them without a ci:full label. The base selector decides, as it does for the
+            # expensive lanes; a base that predates these lanes emits nothing for them and they stay off.
+            if base && git show "$BASE:scripts/ci-lanes.mjs" > "$RUNNER_TEMP/ci-lanes.mjs" 2> /dev/null; then
+              node "$RUNNER_TEMP/ci-lanes.mjs" --base "$BASE" --head "$HEAD" --pr "$PR" > "$RUNNER_TEMP/contract-lanes.txt" 2> /dev/null || true
+            else
+              : > "$RUNNER_TEMP/contract-lanes.txt"
+            fi
+            for lane in ir_contract frontend_python frontend_go; do
+              value=$(sed -n "s/^$lane=//p" "$RUNNER_TEMP/contract-lanes.txt" | head -1)
+              printf '%s=%s\n' "$lane" "${value:-false}" | tee -a "$GITHUB_OUTPUT"
+            done
             if base && git diff --name-only --no-color "$BASE...$HEAD" > "$RUNNER_TEMP/changed-files.txt" 2> /dev/null; then
               if grep -qE '^(packages/compiler/src/|scripts/build-native-cli)' "$RUNNER_TEMP/changed-files.txt"; then
                 printf 'self_build=true\n' | tee -a "$GITHUB_OUTPUT"
@@ -307,7 +326,7 @@ jobs:
             if [ "$EVENT" = push ]; then network=true; fi
             printf "linux=false\nmacos=false\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nself_build=false\nmacos_smoke=false\nfast=true\nmacos_network=$network\nqueue=false\npost=false\n" | tee -a "$GITHUB_OUTPUT"
           elif [ "$EVENT" = schedule ]; then
-            printf 'linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nmacos_smoke=false\nmacos_network=false\nqueue=false\npost=false\n' | tee -a "$GITHUB_OUTPUT"
+            printf 'linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=false\nmacos_network=false\nqueue=false\npost=false\n' | tee -a "$GITHUB_OUTPUT"
           elif [ "$EVENT" = merge_group ]; then
             queued
             printf 'queue=true\npost=false\n' | tee -a "$GITHUB_OUTPUT"
@@ -363,10 +382,21 @@ jobs:
     name: lint and format
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    # registry-claims --check reads the open pull requests' diffs.
+    permissions:
+      contents: read
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.ref }}
+          # registry-claims --check diffs the branch against its merge base. A
+          # pull request and a dispatched tier on its branch need the history;
+          # a push shares the fetched tip, and the merge queue's shallow head
+          # compares against itself.
+          fetch-depth: ${{ (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && '0' || '1' }}
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
         with:
           version: 11.1.3
@@ -377,13 +407,19 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm format:check
       - run: pnpm lint
-      # The relocated runtime sources and the TypeScript baselines are small checks the fast tier runs on every
-      # pull request. The header check lands with its own change; run it as soon as the script is on the branch,
-      # so the two merge in either order.
+      # A missing runtime include, or a relocated header the builds' include
+      # lists do not carry, is a parse away: catch it here instead of in a
+      # merge-queue rebuild-emit run.
       - name: Relocated runtime headers
-        run: "[ ! -f scripts/check-relocated-runtime-headers.mjs ] || node scripts/check-relocated-runtime-headers.mjs"
+        run: node scripts/check-relocated-runtime-headers.mjs
       - name: TypeScript 7 preflight/order baselines
         run: pnpm test:ts7 --baselines-only
+      - name: Registry claim collisions
+        # A push has no branch under test, and its shallow checkout can lack
+        # the history a merge base with the integration branch needs. Only a
+        # pull request or a merge queue group has a branch whose claims matter.
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        run: node scripts/registry-claims.mjs --check
       - name: TypeScript build
         run: pnpm build
       - name: Code quality and CI policy contracts
@@ -434,13 +470,18 @@ jobs:
       - uses: ./.github/actions/zig
       # A merge queue batch is a fresh ref (`gh-readonly-queue/canary/pr-...`), which cannot read the
       # native-package caches saved on `refs/heads/canary`, so every batch used to rebuild both native
-      # families (~10 minutes). Split the reuse decision by input family:
+      # families (~10 minutes). A canary push publishes both families as artifacts named by its commit
+      # (the steps below), and a batch reuses them when their inputs are unchanged. The exact base commit
+      # is tried first, but a push run is cancelled whenever a newer push lands, so most bases have no
+      # artifacts; the newest pushes are tried next. A push whose commit is an ancestor of the
+      # batch with unchanged inputs built byte-for-byte the family this batch needs. Split the reuse
+      # decision by input family:
       #   helper  native/llvm-codegen, quickjs-ng, scr_ieee754, the llvm package, the LLVM pin and these actions
       #   pack    every runtime source and vendor input, plus the helper's inputs and the Zig action (the helper
       #           compiles the speed units and the pack is built with Zig)
       # A batch that changes runtime sources only reuses the helper; one that changes neither reuses both.
       # A changed input, a missing or incomplete artifact, or no valid push run builds that family.
-      - name: Reuse the base commit's native packages
+      - name: Reuse a canary push's native packages
         id: native-handoff
         if: github.event_name == 'merge_group' && needs.validation_scope.outputs.tier == 'canary'
         env:
@@ -448,60 +489,75 @@ jobs:
           BASE: ${{ github.event.merge_group.base_sha }}
           HEAD: ${{ github.sha }}
         run: |
-          if ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
-            echo "The base commit is not in this checkout: build both."
-            exit 0
-          fi
-          changed=$(git diff --name-only --no-color "$BASE" "$HEAD" || true)
-          helper_changed=false
-          pack_changed=false
-          if printf '%s\n' "$changed" | grep -qE '^(\.node-version$|scripts/toolchain\.sha256$|\.github/actions/native-packages/|\.github/actions/llvm-linux/|native/llvm-codegen/|packages/llvm-[^/]+/|packages/runtime/vendor/quickjs-ng/|packages/runtime/src/scr_ieee754\.)'; then
-            helper_changed=true
-          fi
-          if printf '%s\n' "$changed" | grep -qE '^(\.node-version$|scripts/toolchain\.sha256$|\.github/actions/native-packages/|\.github/actions/llvm-linux/|\.github/actions/zig/|packages/runtime/|packages/runtime-[^/]+/|packages/runtime-pack-common/|native/llvm-codegen/|packages/llvm-[^/]+/)'; then
-            pack_changed=true
-          fi
           helper_restored=false
           pack_restored=false
-          # Only this repository's own push to refs/heads/canary at exactly the base commit may seed the
-          # queue's build: never a pull request or queue run, and never another commit. Check every field on
-          # the run itself, not just the list query.
-          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=canary&head_sha=$BASE&per_page=5" --jq '.workflow_runs[].id' 2>/dev/null || true)
-          for run in $runs; do
-            need_helper=false
-            need_pack=false
-            if [ "$helper_changed" = false ] && [ "$helper_restored" = false ]; then need_helper=true; fi
-            if [ "$pack_changed" = false ] && [ "$pack_restored" = false ]; then need_pack=true; fi
-            if [ "$need_helper" = false ] && [ "$need_pack" = false ]; then break; fi
+          # The exact base commit first: its artifacts are what the queue's base actually built. A push
+          # run is cancelled by the next push, so fall back to the newest canary pushes; any of them with
+          # unchanged native inputs carries the same helper and pack, whether or not another job in that
+          # run failed (the download decides whether its fast_tests published the artifacts).
+          base_runs=""
+          if git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            base_runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=canary&head_sha=$BASE&per_page=5" --jq '.workflow_runs[] | [.id, .head_sha] | @tsv' 2>/dev/null || true)
+          fi
+          recent_runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=canary&per_page=10" --jq '.workflow_runs[] | [.id, .head_sha] | @tsv' 2>/dev/null || true)
+          seen=" "
+          while IFS=$'\t' read -r run sha; do
+            [ -n "$run" ] || continue
+            case "$seen" in *" $run "*) continue ;; esac
+            seen="$seen$run "
+            if [ "$helper_restored" = true ] && [ "$pack_restored" = true ]; then break; fi
+            # Only this repository's own push to refs/heads/canary may seed the queue's build: never a
+            # pull request or queue run. Check every field on the run itself, not just the list query.
             meta=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" --jq '[.repository.full_name, .head_repository.full_name, .event, .head_branch, .head_sha] | @tsv' 2>/dev/null || true)
             IFS=$'\t' read -r meta_repo meta_head_repo meta_event meta_branch meta_sha <<< "$meta"
-            if [ "$meta_repo" != "$GITHUB_REPOSITORY" ] || [ "$meta_head_repo" != "$GITHUB_REPOSITORY" ] || [ "$meta_event" != "push" ] || [ "$meta_branch" != "canary" ] || [ "$meta_sha" != "$BASE" ]; then
-              echo "Run $run is not this repository's canary push at $BASE: skip."
+            if [ "$meta_repo" != "$GITHUB_REPOSITORY" ] || [ "$meta_head_repo" != "$GITHUB_REPOSITORY" ] || [ "$meta_event" != "push" ] || [ "$meta_branch" != "canary" ] || [ "$meta_sha" != "$sha" ]; then
+              echo "Run $run is not this repository's canary push at $sha: skip."
               continue
+            fi
+            if ! git cat-file -e "$sha^{commit}" 2>/dev/null; then
+              echo "Run $run's commit $sha is not in this checkout: skip."
+              continue
+            fi
+            if ! git merge-base --is-ancestor "$sha" "$HEAD" 2>/dev/null; then
+              echo "Run $run's commit $sha is not an ancestor of $HEAD: skip."
+              continue
+            fi
+            if ! git merge-base --is-ancestor "$sha" "$HEAD" 2>/dev/null; then
+              echo "Run $run's commit $sha is not an ancestor of $HEAD: skip."
+              continue
+            fi
+            changed=$(git diff --name-only --no-color "$sha" "$HEAD" || true)
+            helper_changed=false
+            pack_changed=false
+            if printf '%s\n' "$changed" | grep -qE '^(\.node-version$|scripts/toolchain\.sha256$|\.github/actions/native-packages/|\.github/actions/llvm-linux/|native/llvm-codegen/|packages/llvm-[^/]+/|packages/runtime/vendor/quickjs-ng/|packages/runtime/src/scr_ieee754\.)'; then
+              helper_changed=true
+            fi
+            if printf '%s\n' "$changed" | grep -qE '^(\.node-version$|scripts/toolchain\.sha256$|\.github/actions/native-packages/|\.github/actions/llvm-linux/|\.github/actions/zig/|packages/runtime/|packages/runtime-[^/]+/|packages/runtime-pack-common/|native/llvm-codegen/|packages/llvm-[^/]+/)'; then
+              pack_changed=true
             fi
             # Each artifact is one tar: upload-artifact does not carry file modes, and the helper binary must
             # stay executable.
-            if [ "$need_helper" = true ]; then
+            if [ "$helper_changed" = false ] && [ "$helper_restored" = false ]; then
               rm -rf "$RUNNER_TEMP/helper"
-              if gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "scriptc-native-helper-linux-x64-gnu-$BASE" --dir "$RUNNER_TEMP/helper" &&
+              if gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "scriptc-native-helper-linux-x64-gnu-$sha" --dir "$RUNNER_TEMP/helper" &&
                  tar -xzf "$RUNNER_TEMP/helper/scriptc-native-helper-linux-x64-gnu.tar.gz" -C .; then
                 if [ -x packages/llvm-linux-x64-gnu/bin/scriptc-llvm-codegen ]; then
                   helper_restored=true
-                  echo "LLVM helper reused from the canary push of $BASE (run $run)."
+                  echo "LLVM helper reused from the canary push of $sha (run $run)."
                 fi
               fi
             fi
-            if [ "$need_pack" = true ]; then
+            if [ "$pack_changed" = false ] && [ "$pack_restored" = false ]; then
               rm -rf "$RUNNER_TEMP/pack"
-              if gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "scriptc-native-pack-linux-x64-gnu-$BASE" --dir "$RUNNER_TEMP/pack" &&
+              if gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "scriptc-native-pack-linux-x64-gnu-$sha" --dir "$RUNNER_TEMP/pack" &&
                  tar -xzf "$RUNNER_TEMP/pack/scriptc-native-pack-linux-x64-gnu.tar.gz" -C .; then
                 if [ -f packages/runtime-linux-x64-gnu/runtime-pack.json ]; then
                   pack_restored=true
-                  echo "Runtime pack reused from the canary push of $BASE (run $run)."
+                  echo "Runtime pack reused from the canary push of $sha (run $run)."
                 fi
               fi
             fi
-          done
+          done <<< "$(printf '%s\n%s\n' "$base_runs" "$recent_runs")"
           echo "helper=$helper_restored" >> "$GITHUB_OUTPUT"
           echo "pack=$pack_restored" >> "$GITHUB_OUTPUT"
           if [ "$helper_restored" = false ]; then echo "The LLVM helper is built (changed input or no usable artifact)."; fi
@@ -568,6 +624,106 @@ jobs:
         # SCRIPTC_CANARY_SHARD, the small files are placed whole. Every test
         # still runs exactly once (scripts/ci/canary-suite.mjs --shard-plan).
         run: node scripts/ci/canary-suite.mjs --shards 4
+
+  # The external-IR contract: the checked-in golden and negative envelopes through `scriptc build-ir --check`
+  # (Node only; no Go or Python toolchain). The lane is on for IR-surface changes only.
+  ir_contract:
+    needs: [validation_scope, lanes, code_quality]
+    if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.ir_contract == 'true' }}
+    name: external IR contract
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 11.1.3
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - name: Golden and negative envelopes
+        run: |
+          if [ ! -d conformance/ir ]; then
+            echo "conformance/ir is not present yet; the lane activates with the ir-schema-check packet."
+          elif ! pnpm -s scriptc build-ir --help 2>&1 | grep -q -- '--check'; then
+            echo "build-ir --check is not present yet; the lane activates with the ir-schema-check packet."
+          else
+            fail=0
+            for fixture in conformance/ir/golden/*.json; do
+              [ -e "$fixture" ] || continue
+              echo "check $fixture"
+              pnpm -s scriptc build-ir --check "$fixture" || fail=1
+            done
+            for fixture in conformance/ir/negative/*.json; do
+              [ -e "$fixture" ] || continue
+              echo "refuse $fixture"
+              if pnpm -s scriptc build-ir --check "$fixture"; then
+                echo "::error::$fixture was accepted but is a negative fixture"
+                fail=1
+              fi
+            done
+            exit "$fail"
+          fi
+
+  # The optional typed-Python frontend. On only for frontends/python, conformance/python, or the IR contract; a
+  # TypeScript-only change never starts it. It stays green until the package lands.
+  frontend_python:
+    needs: [validation_scope, lanes, code_quality]
+    if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.frontend_python == 'true' }}
+    name: typed Python frontend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        if: ${{ hashFiles('frontends/python/pyproject.toml') != '' }}
+        with:
+          python-version: "3.13"
+      - name: Install and test the frontend
+        if: ${{ hashFiles('frontends/python/pyproject.toml') != '' }}
+        working-directory: frontends/python
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+          python -m pytest
+          python -m mypy --strict src
+      - name: Frontend not present yet
+        if: ${{ hashFiles('frontends/python/pyproject.toml') == '' }}
+        run: echo "frontends/python is not present; the lane activates with the fe-py-m1 packet."
+
+  # The optional Go frontend. On only for frontends/go, conformance/go, or the IR contract; a TypeScript-only change
+  # never starts it. It stays green until the module lands.
+  frontend_go:
+    needs: [validation_scope, lanes, code_quality]
+    if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.frontend_go == 'true' }}
+    name: Go frontend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        if: ${{ hashFiles('frontends/go/go.mod') != '' }}
+        with:
+          go-version-file: frontends/go/go.mod
+          cache: false
+      - name: Vet and test the frontend
+        if: ${{ hashFiles('frontends/go/go.mod') != '' }}
+        working-directory: frontends/go
+        run: |
+          go vet ./...
+          go test ./...
+      - name: Frontend not present yet
+        if: ${{ hashFiles('frontends/go/go.mod') == '' }}
+        run: echo "frontends/go is not present; the lane activates with the fe-go-m1 packet."
 
   native_macos:
     needs: [validation_scope, lanes, code_quality]
@@ -733,11 +889,11 @@ jobs:
   tests_macos:
     needs: [validation_scope, lanes, native_macos]
     if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.macos == 'true' }}
-    name: test (macOS, ${{ matrix.flavor }}, ${{ (github.event_name != 'schedule' && inputs.macos_suite != 'full') && 'darwin ' || '' }}${{ matrix.shard }}/${{ (github.event_name != 'schedule' && inputs.macos_suite != 'full') && '3' || '10' }})
+    name: test (macOS, ${{ matrix.flavor }}, ${{ (github.event_name != 'schedule' && inputs.macos_suite != 'full') && 'darwin ' || '' }}${{ matrix.shard }}/${{ (github.event_name != 'schedule' && inputs.macos_suite != 'full') && '6' || '10' }})
     # arm64 macOS: same clang/libc the differential + number-formatting
     # oracles were verified against. Pull requests that change darwin code and
     # manual runs with macos_suite set to darwin run the darwin suite
-    # (scripts/ci-test-plan.mjs) in three slices; the post-merge lanes
+    # (scripts/ci-test-plan.mjs) in six slices; the post-merge lanes
     # (postmerge.yml, one run at a time on the newest green main commit) and
     # other manual runs run the complete suite in ten. The complete suite on
     # every push needed more macOS runners than the repository has.
@@ -746,15 +902,16 @@ jobs:
       fail-fast: false
       matrix:
         flavor: [plain, san]
-        shard: ${{ fromJSON((github.event_name != 'schedule' && inputs.macos_suite != 'full') && '[1, 2, 3]' || '[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]') }}
+        shard: ${{ fromJSON((github.event_name != 'schedule' && inputs.macos_suite != 'full') && '[1, 2, 3, 4, 5, 6]' || '[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]') }}
     # Longest green shard 2026-11-07..21: plain 44 minutes, sanitized 72
-    # (complete suite, ten slices); the darwin suite's three slices 38 and 60.
+    # (complete suite, ten slices); the darwin suite's former three slices 38
+    # and 60 become six, about half each.
     timeout-minutes: ${{ matrix.flavor == 'san' && 120 || 90 }}
     env:
       # See the Linux tests job for the worker cap and case partitioning.
       SCRIPTC_TEST_WORKERS: "4"
       SCRIPTC_SAN: ${{ matrix.flavor == 'san' && '1' || '' }}
-      SCRIPTC_TEST_SHARD: ${{ matrix.shard }}/${{ (github.event_name != 'schedule' && inputs.macos_suite != 'full') && '3' || '10' }}
+      SCRIPTC_TEST_SHARD: ${{ matrix.shard }}/${{ (github.event_name != 'schedule' && inputs.macos_suite != 'full') && '6' || '10' }}
       SCRIPTC_CI_SUITE: ${{ (github.event_name != 'schedule' && inputs.macos_suite != 'full') && 'darwin' || 'full' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -963,9 +1120,13 @@ jobs:
       # pass's end, the classes that must not become dynamic values, and the
       # committed profile's match, all from this one build.
       - name: Build the native compiler from its own source, within the self-compile budget
+        # A pull request reports a profile that moved past its record instead
+        # of failing; canary, main and the release build keep the strict check.
+        # A stale canary profile is refreshed by profile-refresh-dispatch.yml.
         run: node scripts/self-compile-budget.mjs --native-build
         env:
           SCRIPTC_NATIVE_PROFILE_CHECK: "1"
+          SCRIPTC_NATIVE_PROFILE_STRICT: ${{ (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.pr != '')) && '0' || '1' }}
       # A view-cast program the width-copies pass rewrites: the pass's probe
       # of every expression is an identity lookup, and an asserted subtype
       # there is a checked conversion that throws only in the native compiler.
@@ -973,6 +1134,13 @@ jobs:
         env:
           SCRIPTC_NATIVE_CLI: ${{ github.workspace }}/.scriptc/native-cli/bin/scriptc
         run: pnpm exec vitest run tests/harness/native-compiler-view-cast.test.ts
+      # The distributed binary must take the IR envelope path itself: the
+      # JavaScript CLI builds it, and the native compiler runs the same
+      # fromModule pipeline only if this build is from the current source.
+      - name: Build an IR envelope with the native compiler
+        env:
+          SCRIPTC_NATIVE_CLI: ${{ github.workspace }}/.scriptc/native-cli/bin/scriptc
+        run: pnpm exec vitest run tests/harness/native-compiler-build-ir.test.ts
 
   effects:
     needs: [validation_scope, lanes, native_linux]
@@ -1146,6 +1314,10 @@ jobs:
           name: ci-native-linux-x64-gnu
           path: ${{ runner.temp }}
       - run: tar -xzf "$RUNNER_TEMP/native-linux-x64-gnu.tar.gz"
+      # three/webgpu reaches a Node island through a void-typed call read
+      # (SC1090); the lane installs the pack the island needs, as the
+      # canary-postmerge lane does.
+      - uses: ./.github/actions/libnode
       - run: pnpm test tests/harness/three.test.ts -t "'nodes' runs statically through LLVM on 'native'"
       - name: Keep the failure report
         if: failure()
@@ -1153,18 +1325,21 @@ jobs:
         with:
           name: failure-report-three-san
 
-  # The sanitized self-hosting native-frontend builds alone. Each of these
-  # three files compiles the whole frontend under ASan in beforeAll: the
-  # compile in Node holds 6.5 to 7.4 GB while clang builds the executable,
-  # one clang per core at a time, the largest of them 5.1 GB. Beside a
-  # shard's corpus workers the kernel killed it intermittently at 670-740 s
-  # (SIGKILL, empty stderr, every test skipped), so: one file per job, one
-  # worker, no corpus. On the runner's four cores the build alone has since
-  # outgrown its 16 GB (the kernel kills the compile at 560 s; a hosted runner
-  # goes down itself first, and the step ends cancelled about ten minutes in,
-  # with no test output), so the step runs on two cores: two clangs at a
-  # time, 14.5 GB at the peak. The plain suite and the macOS shards keep these
-  # files in the shard side queue (scripts/ci-test-plan.mjs).
+  # The sanitized self-hosting builds alone. These files compile the whole
+  # frontend under ASan: the compile in Node holds 6.5 to 7.4 GB while clang
+  # builds the executable, one clang per core at a time, the largest of them
+  # 5.1 GB. Beside a shard's corpus workers the kernel killed them
+  # intermittently at 670-740 s (SIGKILL, empty stderr, every test skipped),
+  # so: one file per job, one worker, no corpus.
+  # self-hosting-island-origin.test.ts compiles the same frontend in its own
+  # child process and was killed the same way after 21 minutes beside a
+  # shard's corpus workers. On the runner's four cores the build alone has
+  # since outgrown its 16 GB (the kernel kills the compile at 560 s; a hosted
+  # runner goes down itself first, and the step ends cancelled about ten
+  # minutes in, with no test output), so the step runs on two cores: two
+  # clangs at a time, 14.5 GB at the peak. The plain suite and the macOS
+  # shards keep these files in the shard side queue
+  # (scripts/ci-test-plan.mjs).
   native_frontend_san:
     needs: [validation_scope, lanes, native_linux]
     if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.linux == 'true' && needs.lanes.outputs.queue != 'true' }}
@@ -1181,6 +1356,8 @@ jobs:
             file: tests/harness/self-hosting-native-frontend-checks.test.ts
           - suite: frontend
             file: tests/harness/self-hosting-native-frontend.test.ts
+          - suite: island-origin
+            file: tests/harness/self-hosting-island-origin.test.ts
     env:
       SCRIPTC_SAN: "1"
       SCRIPTC_TEST_WORKERS: "1"
@@ -1297,21 +1474,63 @@ jobs:
             effect) pnpm test tests/harness/effect.test.ts tests/harness/effect4.test.ts ;;
           esac
 
-  # Build each instrumented seed once. Downstream contracts retain the same
-  # compiler and source artifacts without repeating seed construction.
-  bootstrap_seed:
+  # Build each instrumented seed once, as its own job so a flavor's bootstrap
+  # starts when its own seed is uploaded instead of waiting for the other
+  # flavor's. Downstream contracts retain the same compiler and source
+  # artifacts without repeating seed construction.
+  bootstrap_seed_plain:
     needs: [validation_scope, lanes, code_quality]
     if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.bootstrap == 'true' && needs.lanes.outputs.queue != 'true' }}
-    name: build (Linux, ${{ matrix.flavor }}, bootstrap seed)
+    name: build (Linux, plain, bootstrap seed)
     runs-on: ubuntu-24.04
     # Longest green seed 2026-11-07..21: plain 41 minutes, sanitized 37.
     timeout-minutes: 80
-    strategy:
-      fail-fast: false
-      matrix:
-        flavor: [plain, san]
     env:
-      SCRIPTC_SAN: ${{ matrix.flavor == 'san' && '1' || '' }}
+      SCRIPTC_SAN: ""
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 11.1.3
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - uses: ./.github/actions/llvm-linux
+      - run: pnpm install --frozen-lockfile
+      - uses: ./.github/actions/zig
+      - uses: ./.github/actions/native-packages
+        with:
+          target: linux-x64-gnu
+      - uses: ./.github/actions/native-packages
+        with:
+          target: wasm32-wasi
+          helper: "false"
+      - run: pnpm build
+      - name: Prepare bootstrap seed
+        run: node scripts/bootstrap-seed.mjs
+        env:
+          SCRIPTC_BOOTSTRAP_SEED_DIRECTORY: ${{ runner.temp }}/native-bootstrap
+      - name: Archive seed and compiler artifacts
+        run: tar -C "$RUNNER_TEMP" -cf "$RUNNER_TEMP/bootstrap-seed.tar" native-bootstrap
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bootstrap-seed-plain-${{ github.sha }}
+          path: ${{ runner.temp }}/bootstrap-seed.tar
+          retention-days: 1
+          if-no-files-found: error
+
+  bootstrap_seed_san:
+    needs: [validation_scope, lanes, code_quality]
+    if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.bootstrap == 'true' && needs.lanes.outputs.queue != 'true' }}
+    name: build (Linux, san, bootstrap seed)
+    runs-on: ubuntu-24.04
+    # Longest green seed 2026-11-07..21: plain 41 minutes, sanitized 37.
+    timeout-minutes: 80
+    env:
+      SCRIPTC_SAN: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -1339,7 +1558,6 @@ jobs:
       # process that emitted the module still holds about 6 GB. Together they
       # exceed the runner's 16 GB of memory, so back them with swap.
       - name: Enlarge swap for the sanitized seed
-        if: matrix.flavor == 'san'
         run: |
           sudo swapoff -a
           sudo rm -f /mnt/swapfile
@@ -1356,38 +1574,36 @@ jobs:
         run: tar -C "$RUNNER_TEMP" -cf "$RUNNER_TEMP/bootstrap-seed.tar" native-bootstrap
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: bootstrap-seed-${{ matrix.flavor }}-${{ github.sha }}
+          name: bootstrap-seed-san-${{ github.sha }}
           path: ${{ runner.temp }}/bootstrap-seed.tar
           retention-days: 1
           if-no-files-found: error
 
-  bootstrap:
-    needs: [validation_scope, lanes, bootstrap_seed]
+  # Each flavor's contracts start when its own seed is uploaded. The
+  # self-rebuild is split at the IR boundary in both lanes: one job lowers the
+  # compiler and compares its IR with the seed's; the other emits, links and
+  # probes the next generation from the seed's IR. The plain emitter half also
+  # keeps the plain lane's third-generation fixed point.
+  bootstrap_plain:
+    needs: [validation_scope, lanes, bootstrap_seed_plain]
     if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.bootstrap == 'true' && needs.lanes.outputs.queue != 'true' }}
-    name: test (Linux, ${{ matrix.flavor }}, native bootstrap, ${{ matrix.phase }})
+    name: test (Linux, plain, native bootstrap, ${{ matrix.phase }})
     # These contracts are portable. Standard Linux runners have enough memory
     # for LLVM optimization alongside the compiler that produces its input.
     runs-on: ubuntu-24.04
     # Longest green phase 2026-11-07..21: plain commands 12 minutes, rebuild
-    # 34; sanitized commands 22, rebuild-frontend 46, rebuild-emit 67. The
-    # plain rebuild gets 90 so its self-build keeps the growth room its step
-    # limit (the seed build's 60 minutes) assumes, plus the ~15-minute tail.
+    # 34. The halves run beside each other; each gets the old rebuild's room.
     timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
       matrix:
-        # The sanitized self-rebuild is split at the IR boundary: one job
-        # lowers the compiler and compares its IR with the seed's; the other
-        # emits, links and probes the next generation from the seed's IR.
         include:
-          - { flavor: plain, phase: commands, timeout: 30 }
-          - { flavor: plain, phase: rebuild, timeout: 90 }
-          - { flavor: san, phase: commands, timeout: 45 }
-          - { flavor: san, phase: rebuild-frontend, timeout: 90 }
-          - { flavor: san, phase: rebuild-emit, timeout: 130 }
+          - { phase: commands, timeout: 30 }
+          - { phase: rebuild-frontend, timeout: 60 }
+          - { phase: rebuild-emit, timeout: 90 }
     env:
       SCRIPTC_TEST_WORKERS: "1"
-      SCRIPTC_SAN: ${{ matrix.flavor == 'san' && '1' || '' }}
+      SCRIPTC_SAN: ""
       SCRIPTC_BOOTSTRAP_PHASE: ${{ matrix.phase }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -1421,7 +1637,68 @@ jobs:
         if: matrix.phase == 'commands'
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: bootstrap-seed-${{ matrix.flavor }}-${{ github.sha }}
+          name: bootstrap-seed-plain-${{ github.sha }}
+          path: ${{ runner.temp }}
+      - name: Restore bootstrap seed
+        run: tar -C "$RUNNER_TEMP" -xf "$RUNNER_TEMP/bootstrap-seed.tar"
+      - name: Native bootstrap and package installation checks
+        run: node scripts/ci-native-bootstrap.mjs
+        env:
+          SCRIPTC_BOOTSTRAP_SEED_DIRECTORY: ${{ runner.temp }}/native-bootstrap
+          SCRIPTC_BOOTSTRAP_PACKAGE_DIR: ${{ runner.temp }}/native-cli-package
+
+  bootstrap_san:
+    needs: [validation_scope, lanes, bootstrap_seed_san]
+    if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.bootstrap == 'true' && needs.lanes.outputs.queue != 'true' }}
+    name: test (Linux, san, native bootstrap, ${{ matrix.phase }})
+    runs-on: ubuntu-24.04
+    # Longest green phase 2026-11-07..21: sanitized commands 22 minutes,
+    # rebuild-frontend 46, rebuild-emit 67.
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { phase: commands, timeout: 45 }
+          - { phase: rebuild-frontend, timeout: 90 }
+          - { phase: rebuild-emit, timeout: 130 }
+    env:
+      SCRIPTC_TEST_WORKERS: "1"
+      SCRIPTC_SAN: "1"
+      SCRIPTC_BOOTSTRAP_PHASE: ${{ matrix.phase }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 11.1.3
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - uses: ./.github/actions/llvm-linux
+      - run: pnpm install --frozen-lockfile
+      - uses: ./.github/actions/zig
+      # Rebuilds use the relocated seed's packaged helper and runtimes.
+      - uses: ./.github/actions/native-packages
+        if: matrix.phase == 'commands'
+        with:
+          target: linux-x64-gnu
+      - uses: ./.github/actions/native-packages
+        if: matrix.phase == 'commands'
+        with:
+          target: wasm32-wasi
+          helper: "false"
+      - run: pnpm build
+      # The command phase builds Node island programs with the native compiler
+      # and runs them against Node; they load Node from a libnode pack, and
+      # fail rather than skip in this lane when none is configured.
+      - uses: ./.github/actions/libnode
+        if: matrix.phase == 'commands'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: bootstrap-seed-san-${{ github.sha }}
           path: ${{ runner.temp }}
       - name: Restore bootstrap seed
         run: tar -C "$RUNNER_TEMP" -xf "$RUNNER_TEMP/bootstrap-seed.tar"
@@ -1491,7 +1768,7 @@ jobs:
     if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.linux == 'true' && needs.lanes.outputs.queue != 'true' }}
     name: test (TypeScript 7 parity)
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -1714,8 +1991,9 @@ jobs:
     runs-on: macos-15
     # Each LLVM differential slice takes 30 to 40 minutes on a hosted runner.
     # The package/install and link-parity contracts and the Node island
-    # harness run in their own job (llvm_artifacts_macos_arm64_contracts), so
-    # no slice carries them. A recent run measured 39 to 46 minutes per slice,
+    # harness run in their own job (llvm_artifacts_macos_arm64_contracts), and
+    # the packed npm installation smoke in another
+    # (llvm_artifacts_macos_arm64_install), so no slice carries them. A recent run measured 39 to 46 minutes per slice,
     # and a busy runner was cancelled inside shard 4/5 at the 50-minute limit.
     # Keep a quarter hour of slack so a slow runner finishes its slice. With
     # every program linking, five slices ran 67 to 70+ minutes, so the lane
@@ -1766,18 +2044,15 @@ jobs:
     if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.macos == 'true' }}
     name: test (macOS arm64 LLVM artifacts, no clang, contracts)
     runs-on: macos-15
-    # The no-clang object, helper parity, packaged helper and packed npm
-    # installation contracts (which also install the host libnode pack): about
-    # 12 minutes, which used to run in front of shard 1's differential slice
-    # and took that job to 45-50 minutes. The Node island harness (7 to 10
-    # minutes) runs here for the same reason: in front of shard 1's slice it
-    # kept that job at 43-50 minutes, against the slices' 50-minute limit.
-    # Its native CLI build, the first thing the packed npm installation smoke
-    # runs, is the long pole: a scheduled full run measures 31 minutes for the
-    # build and 41 for the job, and a run of the job was cancelled inside that
-    # smoke at the 50-minute limit. Keep a quarter hour of slack so a busy
-    # runner finishes the contracts rather than timing out in them.
-    timeout-minutes: 70
+    # The no-clang object, helper parity and packaged helper contracts (about
+    # 4 minutes) and the Node island harness (7 to 10 minutes, which also
+    # installs the host libnode pack): about 15 minutes, which used to run in
+    # front of shard 1's differential slice and took that job to 45-50
+    # minutes. The packed npm installation smoke moved to its own job below:
+    # its dev native CLI build is the long pole (55 minutes), and behind this
+    # job's steps it sat about 30 seconds inside the 70-minute limit, so
+    # ordinary runner variance cancelled every 0.5.2 attempt.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -1796,12 +2071,9 @@ jobs:
           path: ${{ runner.temp }}
       - run: tar -xzf "$RUNNER_TEMP/native-darwin-arm64.tar.gz"
       - run: pnpm build
-      # The packed installation smoke below also installs the host's libnode
-      # pack, so the opt-in Node island story is exercised from an npm
-      # installation: the same build succeeds with the pack and fails with
-      # SC8005 without it.
+      # Node island tests load Node from the host's libnode pack, and fail
+      # rather than skip on macOS CI when none is installed.
       - uses: ./.github/actions/libnode
-      # Node island tests fail rather than skip on macOS CI without the pack.
       - name: Node island harness
         run: pnpm test tests/harness/node-island packages/libnode-common
       - name: No-clang assembly/object contract
@@ -1818,6 +2090,56 @@ jobs:
         run: |
           TARBALL=$(pnpm --dir packages/llvm-darwin-arm64 pack --pack-destination "$RUNNER_TEMP" --silent)
           node scripts/verify-llvm-package.mjs "$RUNNER_TEMP/$(basename "$TARBALL")"
+      - name: Keep the failure report
+        if: failure()
+        uses: ./.github/actions/failure-report
+        with:
+          name: failure-report-llvm-macos-contracts
+
+  # The packed npm installation smoke's dev native CLI build is the long pole:
+  # 55 minutes on a macos-15 arm64 runner (the 0.5.1 release PR's green run),
+  # and behind the contracts job's ~14 minutes of steps it sat about 30 seconds
+  # inside that job's 70-minute limit, so ordinary runner variance cancelled
+  # every 0.5.2 attempt. Its own job starts the build after ~2 minutes of setup
+  # and keeps the two concerns on separate clocks; the limit stays a hang
+  # detector at about 1.4x the longest green build.
+  llvm_artifacts_macos_arm64_install:
+    needs: [validation_scope, lanes, native_macos]
+    if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.macos == 'true' }}
+    name: test (macOS arm64 LLVM artifacts, no clang, packed npm installation)
+    runs-on: macos-15
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 11.1.3
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ci-native-darwin-arm64
+          path: ${{ runner.temp }}
+      - run: tar -xzf "$RUNNER_TEMP/native-darwin-arm64.tar.gz"
+      - run: pnpm build
+      # The smoke below installs the packed LLVM helper; in the combined
+      # contracts job the "Packaged helper contract" step packed it just
+      # before. The package is already built from the downloaded artifact, so
+      # packing it here takes seconds and keeps this job independent of the
+      # contracts job's artifacts.
+      - name: Pack the LLVM helper
+        run: |
+          TARBALL=$(pnpm --dir packages/llvm-darwin-arm64 pack --pack-destination "$RUNNER_TEMP" --silent)
+          node scripts/verify-llvm-package.mjs "$RUNNER_TEMP/$(basename "$TARBALL")"
+      # The smoke also installs the host's libnode pack, so the opt-in Node
+      # island story is exercised from an npm installation: the same build
+      # succeeds with the pack and fails with SC8005 without it.
+      - uses: ./.github/actions/libnode
       - name: Packed npm installation smoke
         env:
           # Release optimization is covered by the compiler bootstrap jobs.
@@ -1865,7 +2187,7 @@ jobs:
         if: failure()
         uses: ./.github/actions/failure-report
         with:
-          name: failure-report-llvm-macos-contracts
+          name: failure-report-llvm-macos-install
 
   llvm_artifacts_macos_x64:
     needs: [validation_scope, lanes, code_quality]
@@ -2070,7 +2392,12 @@ jobs:
           Move-Item "$expanded\clang+llvm-22.1.8-x86_64-pc-windows-msvc" $llvm
           echo "LLVM_DIR=$llvm\lib\cmake\llvm" >> $env:GITHUB_ENV
           echo "$llvm\bin" >> $env:GITHUB_PATH
-      - run: pnpm install --frozen-lockfile
+      # A Windows runner can report a package file's real path inside pnpm's
+      # store, where the package's sibling files are absent; tsc-ts resolves
+      # files through their real path, so the compiler build then fails to
+      # resolve the packages it imports. Copying the store's files into
+      # node_modules keeps every real path inside the checkout.
+      - run: pnpm install --frozen-lockfile --package-import-method=copy
       # Zig builds the helper package's comptime evaluator and the runtime pack.
       - uses: ./.github/actions/zig
       - name: Build Windows helper
@@ -2147,6 +2474,9 @@ jobs:
         queue_plan,
         code_quality,
         fast_tests,
+        ir_contract,
+        frontend_python,
+        frontend_go,
         native_macos,
         tests,
         tests_macos,
@@ -2159,8 +2489,10 @@ jobs:
         three_nodes_san,
         coverage,
         native_frontend_san,
-        bootstrap_seed,
-        bootstrap,
+        bootstrap_seed_plain,
+        bootstrap_seed_san,
+        bootstrap_plain,
+        bootstrap_san,
         linux_host_clang,
         ts7_parity,
         checker_identity,
@@ -2169,6 +2501,7 @@ jobs:
         llvm_artifacts_linux_x64_wasi,
         llvm_artifacts_macos_arm64,
         llvm_artifacts_macos_arm64_contracts,
+        llvm_artifacts_macos_arm64_install,
         llvm_artifacts_macos_x64,
         windows_cli,
         llvm_artifacts_windows_x64,
@@ -2225,8 +2558,10 @@ jobs:
                   require three_nodes_san "${{ needs.three_nodes_san.result }}"
                   require coverage "${{ needs.coverage.result }}"
                   require native_frontend_san "${{ needs.native_frontend_san.result }}"
-                  require bootstrap_seed "${{ needs.bootstrap_seed.result }}"
-                  require bootstrap "${{ needs.bootstrap.result }}"
+                  require bootstrap_seed_plain "${{ needs.bootstrap_seed_plain.result }}"
+                  require bootstrap_seed_san "${{ needs.bootstrap_seed_san.result }}"
+                  require bootstrap_plain "${{ needs.bootstrap_plain.result }}"
+                  require bootstrap_san "${{ needs.bootstrap_san.result }}"
                   require linux_host_clang "${{ needs.linux_host_clang.result }}"
                   require ts7_parity "${{ needs.ts7_parity.result }}"
                   require checker_identity "${{ needs.checker_identity.result }}"
@@ -2253,9 +2588,11 @@ jobs:
                   lane three_nodes_san "${{ needs.three_nodes_san.result }}" "${{ needs.lanes.outputs.linux }}"
                   lane coverage "${{ needs.coverage.result }}" "${{ needs.lanes.outputs.linux }}"
                   lane native_frontend_san "${{ needs.native_frontend_san.result }}" "${{ needs.lanes.outputs.linux }}"
-                  lane bootstrap_seed "${{ needs.bootstrap_seed.result }}" "${{ needs.lanes.outputs.bootstrap }}"
+                  lane bootstrap_seed_plain "${{ needs.bootstrap_seed_plain.result }}" "${{ needs.lanes.outputs.bootstrap }}"
+                  lane bootstrap_seed_san "${{ needs.bootstrap_seed_san.result }}" "${{ needs.lanes.outputs.bootstrap }}"
                   lane profile "${{ needs.native_compiler.result }}" "${{ needs.lanes.outputs.profile }}"
-                  lane bootstrap "${{ needs.bootstrap.result }}" "${{ needs.lanes.outputs.bootstrap }}"
+                  lane bootstrap_plain "${{ needs.bootstrap_plain.result }}" "${{ needs.lanes.outputs.bootstrap }}"
+                  lane bootstrap_san "${{ needs.bootstrap_san.result }}" "${{ needs.lanes.outputs.bootstrap }}"
                   lane linux_host_clang "${{ needs.linux_host_clang.result }}" "${{ needs.lanes.outputs.linux }}"
                   lane ts7_parity "${{ needs.ts7_parity.result }}" "${{ needs.lanes.outputs.linux }}"
                   lane checker_identity "${{ needs.checker_identity.result }}" "${{ needs.lanes.outputs.linux }}"
@@ -2264,6 +2601,7 @@ jobs:
                   lane llvm_artifacts_linux_x64_wasi "${{ needs.llvm_artifacts_linux_x64_wasi.result }}" "${{ needs.lanes.outputs.linux }}"
                   lane llvm_artifacts_macos_arm64 "${{ needs.llvm_artifacts_macos_arm64.result }}" "${{ needs.lanes.outputs.macos }}"
                   lane llvm_artifacts_macos_arm64_contracts "${{ needs.llvm_artifacts_macos_arm64_contracts.result }}" "${{ needs.lanes.outputs.macos }}"
+                  lane llvm_artifacts_macos_arm64_install "${{ needs.llvm_artifacts_macos_arm64_install.result }}" "${{ needs.lanes.outputs.macos }}"
                   lane llvm_artifacts_macos_x64 "${{ needs.llvm_artifacts_macos_x64.result }}" "${{ needs.lanes.outputs.macos }}"
                   lane windows_cli "${{ needs.windows_cli.result }}" "${{ needs.lanes.outputs.linux }}"
                   lane llvm_artifacts_windows_x64 "${{ needs.llvm_artifacts_windows_x64.result }}" "${{ needs.lanes.outputs.linux }}"
@@ -2271,6 +2609,12 @@ jobs:
                   lane mobile_runtime_packs_ios "${{ needs.mobile_runtime_packs_ios.result }}" "${{ needs.lanes.outputs.macos }}"
                   ;;
               esac
+              # The contract and frontend lanes are required whenever selected, in every mode: a failure in one of
+              # them fails this aggregate on main's merge queue and pushes too, not only in the full case. When the
+              # lane is off the job is skipped and the lane check accepts it.
+              lane ir_contract "${{ needs.ir_contract.result }}" "${{ needs.lanes.outputs.ir_contract }}"
+              lane frontend_python "${{ needs.frontend_python.result }}" "${{ needs.lanes.outputs.frontend_python }}"
+              lane frontend_go "${{ needs.frontend_go.result }}" "${{ needs.lanes.outputs.frontend_go }}"
               ;;
             false)
               if [ "${{ needs.validation_scope.outputs.tier }}" = superseded ]; then

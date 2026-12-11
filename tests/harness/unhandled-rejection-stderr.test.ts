@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -58,31 +58,43 @@ interface Run {
   stderr: string;
 }
 
-function runIn(program: string, args: string[], env: NodeJS.ProcessEnv): Run {
+/** Runs the program without blocking the worker thread: a synchronous child wait for a ~45 s case starves
+ * vitest's worker RPC (its onTaskUpdate deadline) even though every test passes. */
+async function runIn(program: string, args: string[], env: NodeJS.ProcessEnv): Promise<Run> {
   const directory = mkdtempSync(join(tmpdir(), "scriptc-urj-stderr-"));
   try {
     const entry = join(directory, "main.mjs");
     writeFileSync(entry, program);
-    const result = spawnSync(
-      process.execPath,
-      args.map((a) => (a === "<entry>" ? entry : a)),
-      {
-        encoding: "utf8",
-        env: { ...env, SCRIPTC_NO_CACHE: "1" },
-        cwd: directory,
-      },
-    );
-    return { status: result.status, stderr: result.stderr ?? "" };
+    return await new Promise<Run>((resolve, reject) => {
+      execFile(
+        process.execPath,
+        args.map((a) => (a === "<entry>" ? entry : a)),
+        {
+          encoding: "utf8",
+          env: { ...env, SCRIPTC_NO_CACHE: "1" },
+          cwd: directory,
+          maxBuffer: 16 * 1024 * 1024,
+        },
+        (error, _stdout, stderr) => {
+          // execFile reports a non-zero exit through `error.code`; anything else (a spawn failure) is a real error.
+          if (error !== null && typeof error.code === "string") reject(error);
+          else
+            resolve({ status: error === null ? 0 : (error.code as number), stderr: stderr ?? "" });
+        },
+      );
+    });
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
 }
 
-test.for(CASES)("unhandled rejection %s matches Node's report", ([, source]) => {
-  const node = runIn(source, ["<entry>"], process.env);
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  if (sanitize) env["SCRIPTC_SAN"] = "1";
-  const native = runIn(source, [cli, "run", "--cpu-dispatch", "<entry>"], env);
+test.for(CASES)("unhandled rejection %s matches Node's report", async ([, source]) => {
+  const node = await runIn(source, ["<entry>"], process.env);
+  const native = await runIn(
+    source,
+    [cli, "run", "--cpu-dispatch", ...(sanitize ? ["--sanitize"] : []), "<entry>"],
+    process.env,
+  );
   expect(native.status, `${source}: exit code`).toBe(node.status);
   expect(observable(native.stderr), `${source}: report`).toEqual(observable(node.stderr));
 });

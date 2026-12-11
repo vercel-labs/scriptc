@@ -162,6 +162,11 @@ declare module "http" {
     readonly connection: Socket | null;
     sendDate: boolean;
     strictContentLength: boolean;
+    /* Whether the connection persists after this response: the request's
+     * verdict, replaced as-is by an assignment, and read when the head is
+     * written (an assignment after the head changes neither the header nor
+     * the close). */
+    shouldKeepAlive: boolean;
     /* Node's writable head properties: the implicit head reads them. */
     statusCode: number;
     statusMessage: string | undefined;

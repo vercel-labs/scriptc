@@ -204,6 +204,12 @@ void scr_process_events_to_node(void);
 /* process.on (0), once (1), prependListener (2), removeListener (3),
  * prependOnceListener (4). */
 void scr_ni_process_listen(int mode, const char *event, ScrDyn *listener);
+/* process.listeners/listenerCount/removeAllListeners once Node's `process`
+ * is the registry: Node's answers, in Node's order. A NULL event to
+ * remove_all clears every event. */
+ScrDyn *scr_ni_process_listeners(ScrStr *event);
+double scr_ni_process_listener_count(ScrStr *event);
+void scr_ni_process_remove_all_listeners(ScrStr *event);
 int scr_ni_uncaught(bool from_promise);          /* scr_uncaught_exception_hook */
 void scr_ni_promise_unhandled(ScrPromise *p);    /* scr_urj_node_fn */
 void scr_ni_promise_handled(ScrPromise *p);      /* scr_rjh_notify_fn */
@@ -407,6 +413,14 @@ void scr_ni_host_export_release(uint32_t id);
 void scr_node_island_share(ScrStr *path, ScrStr *exports, ScrDyn *accessor);
 ScrDyn *scr_node_island_shared_tdz(void);
 ScrDyn *scr_node_island_class_methods_of(ScrDyn *cls, ScrDyn *builder, ScrDyn *ctor);
+/* Whether the class value `cls` registered with the island runtime (it has
+ * crossed into island code, or is about to): a Symbol.hasInstance hook
+ * added to such a class afterwards would be replaced by the island
+ * representative's own hierarchy check. */
+bool scr_ni_class_crossed(const ScrDyn *cls);
+/* The same check for the units every program links (scr_json.c reads it;
+ * NULL when no island unit is linked). */
+extern bool (*scr_ni_class_crossed_hook)(const ScrDyn *cls);
 void scr_ni_shared_refresh(void);
 void scr_ni_exports_release_all(void); /* at exit, after Node stopped */
 void *scr_ni_value_out_begin(ScrDyn *v, struct ScrNodeValue *out, bool *ok);

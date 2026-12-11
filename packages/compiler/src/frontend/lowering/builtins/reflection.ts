@@ -163,17 +163,9 @@ function reflectMemberFunction(
   };
 }
 
-/** The runtime TypeErrors that mean the operation was REJECTED, where
- * Reflect answers false but Object throws. Every other failure (an invalid
- * descriptor, an unsupported target, a user getter's own error) keeps its
- * throw. */
-const DEFINE_REJECTIONS: readonly string[] = [
-  "Cannot redefine property: ",
-  "Cannot define property ",
-  // A typed array's element rejects an invalid index (out of range,
-  // fractional, negative) with this TypeError; Reflect answers false.
-  "Invalid typed array index",
-];
+/** The runtime TypeErrors that mean setPrototypeOf was REJECTED, where
+ * Reflect answers false but Object throws. Every other failure (a primitive
+ * target, a user trap's own error) keeps its throw. */
 const SET_PROTOTYPE_REJECTIONS: readonly string[] = [
   "Cyclic __proto__ value",
   "Cannot set prototype of a non-extensible object",
@@ -633,33 +625,27 @@ export function reflectMemberValue(lowerer: Lowerer, member: string, loc: SrcLoc
     case "defineProperty":
       // Reflect.defineProperty is Object.defineProperty that answers false
       // where the Object operation throws for a REJECTED definition (a
-      // non-extensible target, or a non-configurable property's incompatible
-      // descriptor) and still throws for an invalid descriptor or an
-      // unsupported target, Node's split too.
+      // non-extensible target, a non-configurable property's incompatible
+      // descriptor, a falsish Proxy trap) and still throws for an invalid
+      // descriptor or an unsupported target, Node's split too. The runtime
+      // records which TypeErrors its throwing form raises for a rejection,
+      // so a user error with similar text propagates unchanged.
       return reflectMemberFunction(lowerer, member, BOOL, 3, loc, (args, locals): IrStmt[] => {
         const target = memberLocal(locals, "t.0", "target");
         return [
           { kind: "varDecl", localId: "t.0", init: actualArgument(args, 0, loc), loc },
           guard(target),
-          answerFalseOnRejection(
-            locals,
+          {
+            kind: "return",
+            value: {
+              kind: "libCall",
+              fn: "dyn.reflectDefineProperty",
+              args: [target, actualArgument(args, 1, loc), actualArgument(args, 2, loc)],
+              type: BOOL,
+              loc,
+            },
             loc,
-            [
-              {
-                kind: "exprStmt",
-                expr: {
-                  kind: "libCall",
-                  fn: "dyn.defineProperty",
-                  args: [target, actualArgument(args, 1, loc), actualArgument(args, 2, loc)],
-                  type: DYN,
-                  loc,
-                },
-                loc,
-              },
-              { kind: "return", value: { kind: "boolLit", value: true, type: BOOL, loc }, loc },
-            ],
-            DEFINE_REJECTIONS,
-          ),
+          },
         ];
       });
     case "setPrototypeOf":
@@ -903,6 +889,35 @@ export function lowerPrototypeReflectionCall(
   rejectPrimitiveTarget = false,
 ): IrExpr | null {
   let object = lowerer.lowerExpr(call.arguments.nodes[0]!);
+  // A generator object's prototype has no value here; the runtime refuses the
+  // edge by name, as it did before the checked-dynamic generator capsule
+  // existed (which would otherwise answer a null prototype or a wrapper).
+  if (member === "getPrototypeOf" && object.type.kind === "generator") {
+    const name = "%getPrototypeOf.generatorFence";
+    if (lowerer.liftedFnNamed(name) === undefined)
+      lowerer.liftedFns.push({
+        name,
+        params: [],
+        returnType: DYN,
+        locals: [],
+        loc,
+        body: [
+          {
+            kind: "runtimeFence",
+            code: "SC2020",
+            message: "Object.getPrototypeOf on this value is not supported yet",
+            loc,
+          },
+        ],
+      });
+    return {
+      kind: "seqExpr",
+      stmts: [{ kind: "exprStmt", expr: object, loc }],
+      result: { kind: "call", callee: name, args: [], type: DYN, loc },
+      type: DYN,
+      loc,
+    };
+  }
   // The runtime's getPrototypeOf refuses a built-in constructor's function
   // value when it runs (another function answers once the program has set
   // its prototype): the build names the statement (SC6015).

@@ -35,6 +35,12 @@ export function eachStringField(
       visit(node.kind, "kind");
       return;
     }
+    case "arrayRetype": {
+      visit(node.kind, "kind");
+      visit(node.unionId, "unionId");
+      visit(node.fallback, "fallback");
+      return;
+    }
     case "arraySet": {
       visit(node.kind, "kind");
       return;
@@ -671,6 +677,16 @@ export function walkExprFields(node: IrExpr, walker: IrFieldWalker, skipType: bo
     case "arrayNewLen": {
       walker.string(node.kind);
       walkExprFields(node.length, walker, skipType);
+      if (!skipType) {
+        walkTypeFields(node.type, walker, skipType);
+      }
+      return;
+    }
+    case "arrayRetype": {
+      walker.string(node.kind);
+      walker.string(node.unionId);
+      walkExprFields(node.value, walker, skipType);
+      walker.string(node.fallback);
       if (!skipType) {
         walkTypeFields(node.type, walker, skipType);
       }
@@ -2226,6 +2242,13 @@ export function replaceChildExpr(node: IrExpr | IrStmt, from: IrExpr, to: IrExpr
       }
       return false;
     }
+    case "arrayRetype": {
+      if (node.value === from) {
+        node.value = to;
+        return true;
+      }
+      return false;
+    }
     case "arraySet": {
       if (node.arr === from) {
         node.arr = to;
@@ -3215,10 +3238,13 @@ export type IrFieldsCurrent = [
   Unread<FieldsNotRead<Extract<IrExpr, { kind: "arrayLit" }>, "kind" | "elems" | "spreads" | "capacity" | "type" | "loc">>,
   Unread<ValuesNotRead<Extract<IrExpr, { kind: "arrayLit" }>["capacity"]>>,
   Unread<FieldsNotRead<Extract<IrExpr, { kind: "arrayNewLen" }>, "kind" | "length" | "type" | "loc">>,
+  Unread<FieldsNotRead<Extract<IrExpr, { kind: "arrayRetype" }>, "kind" | "unionId" | "tag" | "value" | "fallback" | "type" | "loc">>,
+  Unread<ValuesNotRead<Extract<IrExpr, { kind: "arrayRetype" }>["tag"]>>,
   Unread<FieldsNotRead<Extract<IrExpr, { kind: "arrayState" }>, "kind" | "arr" | "index" | "type" | "loc">>,
   Unread<FieldsNotRead<Extract<IrExpr, { kind: "assignExpr" }>, "kind" | "localId" | "value" | "type" | "loc">>,
-  Unread<FieldsNotRead<Extract<IrExpr, { kind: "awaitExpr" }>, "kind" | "value" | "type" | "adopt" | "loc">>,
+  Unread<FieldsNotRead<Extract<IrExpr, { kind: "awaitExpr" }>, "kind" | "value" | "type" | "adopt" | "unobserved" | "loc">>,
   Unread<ValuesNotRead<Extract<IrExpr, { kind: "awaitExpr" }>["adopt"]>>,
+  Unread<ValuesNotRead<Extract<IrExpr, { kind: "awaitExpr" }>["unobserved"]>>,
   Unread<FieldsNotRead<Extract<IrExpr, { kind: "awaitUnionExpr" }>, "kind" | "value" | "promiseTag" | "type" | "loc">>,
   Unread<ValuesNotRead<Extract<IrExpr, { kind: "awaitUnionExpr" }>["promiseTag"]>>,
   Unread<FieldsNotRead<Extract<IrExpr, { kind: "bin" }>, "kind" | "op" | "left" | "right" | "type" | "loc">>,

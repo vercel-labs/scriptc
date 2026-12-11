@@ -30,6 +30,11 @@ typedef struct ScrBlob {
   /* Set instead of store when the bytes are produced on demand
    * (fs.openAsBlob's file); off is then the byte offset in the source. */
   ScrBlobSource *source;
+  /* Node's kNotCloneable: only the Blob fs.openAsBlob answers itself is
+   * refused by structuredClone and postMessage. Every Blob derived from it
+   * (slice, a Blob built from it, an object URL's resolved copy, a clone,
+   * a message's received handle) is cloneable and keeps the source. */
+  bool cloneable;
   size_t off, len; /* this Blob's window into store */
   size_t nparts;
   size_t *parts; /* byte length of each part, in order; they sum to len */
@@ -47,6 +52,17 @@ static ScrBlobStore *scr_blob_store_retain(ScrBlobStore *s) {
   return s;
 }
 
+/* The source's reference count is atomic: a message payload carries the
+ * source to another thread, whose clone and read share it. */
+static void scr_blob_source_retain(ScrBlobSource *s) {
+  atomic_fetch_add_explicit(&s->rc, 1, memory_order_relaxed);
+}
+
+/* True when that was the last reference, so the caller frees the record. */
+static bool scr_blob_source_drop(ScrBlobSource *s) {
+  return atomic_fetch_sub_explicit(&s->rc, 1, memory_order_acq_rel) == 1;
+}
+
 static void *scr_blob_retain_v(void *h) {
   ((ScrBlob *)h)->rc++;
   return h;
@@ -57,7 +73,7 @@ static void scr_blob_release_v(void *h) {
   if (--b->rc) return;
   scr_weak_dispose_inline(b);
   scr_blob_store_release(b->store);
-  if (b->source && --b->source->rc == 0) {
+  if (b->source && scr_blob_source_drop(b->source)) {
     if (b->source->release) b->source->release(b->source->ctx);
     free(b->source);
   }
@@ -71,6 +87,7 @@ static ScrBlob *scr_blob_alloc(void) {
   ScrBlob *b = calloc(1, sizeof *b);
   if (!b) scr_trap("scriptc: out of memory\n");
   b->rc = 1;
+  b->cloneable = true;
   return b;
 }
 
@@ -593,7 +610,7 @@ static void scr_blob_chain_release(void *ctx) {
   free(chain);
   while (work.n > 0) {
     ScrBlobSource *source = work.items[--work.n];
-    if (--source->rc != 0) continue;
+    if (!scr_blob_source_drop(source)) continue;
     if (scr_blob_source_is_chain(source)) {
       ScrBlobChain *inner = source->ctx;
       for (size_t i = 0; i < inner->nsegs; i++) {
@@ -660,7 +677,7 @@ static ScrBlob *scr_blob_construct(const ScrDyn *sources, const ScrDyn *options)
     ScrBlob *only = scr_blob_of(only_value);
     if (only != NULL && only->source != NULL) {
       ScrBlob *out = scr_blob_alloc();
-      only->source->rc++;
+      scr_blob_source_retain(only->source);
       out->source = only->source;
       out->off = only->off;
       out->len = only->len;
@@ -698,7 +715,7 @@ static ScrBlob *scr_blob_construct(const ScrDyn *sources, const ScrDyn *options)
       lazy = true;
       segs[nsegs].len = inner->len;
       segs[nsegs].source = inner->source;
-      inner->source->rc++;
+      scr_blob_source_retain(inner->source);
       segs[nsegs].source_off = inner->off;
       segs[nsegs].store_off = 0;
       nsegs++;
@@ -709,7 +726,7 @@ static ScrBlob *scr_blob_construct(const ScrDyn *sources, const ScrDyn *options)
       scr_blob_build_free(&bb);
       for (size_t k = 0; k < nsegs; k++) {
         ScrBlobSource *source = segs[k].source;
-        if (source != NULL && --source->rc == 0) {
+        if (source != NULL && scr_blob_source_drop(source)) {
           if (source->release) source->release(source->ctx);
           free(source);
         }
@@ -767,7 +784,7 @@ static ScrBlob *scr_blob_construct(const ScrDyn *sources, const ScrDyn *options)
   chain->len = total;
   ScrBlobSource *source = malloc(sizeof *source);
   if (!source) scr_trap("scriptc: out of memory\n");
-  source->rc = 1;
+  atomic_init(&source->rc, 1);
   source->ctx = chain;
   source->read = scr_blob_chain_read;
   source->release = scr_blob_chain_release;
@@ -861,7 +878,7 @@ static ScrBlob *scr_blob_slice_of(ScrBlob *b, ScrDyn *const *args, size_t argc) 
     out->store = empty;
     out->off = 0;
   } else if (b->source) {
-    b->source->rc++;
+    scr_blob_source_retain(b->source);
     out->source = b->source;
     out->off = b->off + from;
   } else {
@@ -892,17 +909,37 @@ static ScrBlob *scr_blob_slice_of(ScrBlob *b, ScrDyn *const *args, size_t argc) 
 
 /* A fresh Blob handle over the same bytes and type, as
  * buffer.resolveObjectURL rebuilds one from its registration: each call
- * answers a new object, not the registered handle itself. */
+ * answers a new object, not the registered handle itself. The window and the
+ * type come across unchanged — a registered fs.openAsBlob keeps the type
+ * string as the caller gave it (only a lone surrogate becomes U+FFFD), and
+ * a zero-byte file-backed Blob keeps its source so a read after the file is
+ * gone reports NotReadableError, as Node's does. The fresh handle is cloneable even when
+ * the registered openAsBlob handle was not: Node rebuilds it from the stored
+ * native handle without the not-cloneable marker. */
 static ScrDyn *scr_blob_fresh_copy(const ScrDyn *blob) {
   ScrBlob *b = scr_blob_of(blob);
   if (b == NULL) return scr_dyn_undefined();
-  ScrStr *type = scr_str_retain(b->type);
-  ScrDyn *type_value = scr_dyn_new_str(type);
-  scr_str_release(type);
-  ScrDyn *args[3] = { scr_dyn_undefined(), scr_dyn_undefined(), type_value };
-  ScrBlob *out = scr_blob_slice_of(b, args, 3);
-  scr_dyn_release(type_value);
-  return out ? scr_blob_box(out) : NULL;
+  ScrBlob *out = scr_blob_alloc();
+  if (b->source) {
+    scr_blob_source_retain(b->source);
+    out->source = b->source;
+  } else if (b->store) {
+    scr_blob_store_retain(b->store);
+    out->store = b->store;
+  }
+  out->off = b->off;
+  out->len = b->len;
+  out->nparts = b->nparts;
+  if (b->nparts > 0) {
+    out->parts = malloc(b->nparts * sizeof *out->parts);
+    if (!out->parts) scr_trap("scriptc: out of memory\n");
+    memcpy(out->parts, b->parts, b->nparts * sizeof *out->parts);
+  }
+  /* Node hands the type to the native handle as a UTF-8 string and reads it
+   * back, so a lone surrogate comes back as U+FFFD; case, tabs and NUL are
+   * kept. */
+  out->type = b->type ? scr_str_to_well_formed(b->type) : scr_str_new("", 0);
+  return scr_blob_box(out);
 }
 
 /* buffer.resolveObjectURL(id): Node coerces the argument to a string
@@ -979,6 +1016,7 @@ ScrDyn *scr_blob_from_source(ScrBlobSource *source, double size, ScrStr *type) {
   scr_blob_install();
   ScrBlob *b = scr_blob_alloc();
   b->source = source; /* moves the source's reference */
+  b->cloneable = false; /* Node marks the openAsBlob handle itself not cloneable */
   b->len = size > 0 ? (size_t)size : 0;
   if (b->len) {
     b->nparts = 1;
@@ -1123,9 +1161,13 @@ static ScrDyn *scr_blob_inspect_view(void *ptr) {
   return view;
 }
 
-/* structuredClone: a new Blob (or File) over the same immutable store. */
-/* Node's structured clone and postMessage both refuse a Blob backed by a
- * file: "Invalid state: File-backed Blobs are not cloneable". */
+/* structuredClone: a new Blob (or File) over the same immutable store or
+ * file source. */
+/* Node refuses only the handle fs.openAsBlob answers itself: it sets
+ * kNotCloneable on that Blob, and every Blob rebuilt from its native handle
+ * (slice, constructor copy, resolveObjectURL, a clone) lacks the marker. A
+ * clone keeps a file source, so reading it after the file is gone still
+ * reports NotReadableError. */
 static void scr_blob_not_cloneable(void) {
   static const char message[] = "Invalid state: File-backed Blobs are not cloneable";
   scr_throw_error_msg_code(SCR_ERR_TYPE, message, sizeof message - 1, "ERR_INVALID_STATE");
@@ -1133,13 +1175,18 @@ static void scr_blob_not_cloneable(void) {
 
 static ScrDyn *scr_blob_clone(void *ptr) {
   ScrBlob *b = ptr;
-  if (b->source) {
+  if (!b->cloneable) {
     scr_blob_not_cloneable();
     return NULL;
   }
   ScrBlob *out = scr_blob_alloc();
-  b->store->rc++;
-  out->store = b->store;
+  if (b->source) {
+    scr_blob_source_retain(b->source);
+    out->source = b->source;
+  } else if (b->store) {
+    scr_blob_store_retain(b->store);
+    out->store = b->store;
+  }
   out->off = b->off;
   out->len = b->len;
   out->nparts = b->nparts;
@@ -1156,10 +1203,13 @@ static ScrDyn *scr_blob_clone(void *ptr) {
 
 /* ── Blob and File in a message ───────────────────────────────────────
  * A message shares a Blob with another thread: the payload is self-contained
- * (the immutable store by reference, the rest copied) so the receiving thread
- * builds its own Blob over the same bytes, as Node's serializer does. */
+ * (the immutable store or file source by reference, the rest copied) so the
+ * receiving thread builds its own Blob over the same bytes, as Node's
+ * serializer does. A file source's reference count is atomic, so the
+ * receiver's Blob and its clones can read and release it from their thread. */
 typedef struct {
   ScrBlobStore *store;
+  ScrBlobSource *source;
   size_t off, len;
   size_t nparts;
   size_t *parts;
@@ -1180,26 +1230,28 @@ static char *scr_blob_payload_text(const ScrStr *text, size_t *length) {
 
 static void *scr_blob_share(void *h) {
   ScrBlob *b = h;
-  ScrBlobPayload *payload = calloc(1, sizeof *payload);
-  if (!payload) scr_trap("scriptc: out of memory\n");
-  if (b->store) {
-    payload->store = scr_blob_store_retain(b->store);
-    payload->off = b->off;
-    payload->len = b->len;
-    payload->last_modified = b->last_modified;
-    payload->nparts = b->nparts;
-    if (b->nparts && b->parts) {
-      payload->parts = malloc(b->nparts * sizeof *payload->parts);
-      if (!payload->parts) scr_trap("scriptc: out of memory\n");
-      memcpy(payload->parts, b->parts, b->nparts * sizeof *payload->parts);
-    }
-  } else {
-    /* A file-backed Blob cannot cross a message: its bytes live in the
-     * file, which the receiving thread would have to re-open and re-check.
-     * The encoder reads a NULL with the exception pending (scr_message.c). */
-    free(payload);
+  if (!b->cloneable) {
+    /* Node's postMessage refuses the openAsBlob handle itself with the same
+     * error as structuredClone, and accepts a resolved or derived Blob. */
     scr_blob_not_cloneable();
     return NULL;
+  }
+  ScrBlobPayload *payload = calloc(1, sizeof *payload);
+  if (!payload) scr_trap("scriptc: out of memory\n");
+  if (b->source) {
+    scr_blob_source_retain(b->source);
+    payload->source = b->source;
+  } else if (b->store) {
+    payload->store = scr_blob_store_retain(b->store);
+  }
+  payload->off = b->off;
+  payload->len = b->len;
+  payload->last_modified = b->last_modified;
+  payload->nparts = b->nparts;
+  if (b->nparts && b->parts) {
+    payload->parts = malloc(b->nparts * sizeof *payload->parts);
+    if (!payload->parts) scr_trap("scriptc: out of memory\n");
+    memcpy(payload->parts, b->parts, b->nparts * sizeof *payload->parts);
   }
   payload->type = scr_blob_payload_text(b->type, &payload->type_len);
   payload->name = scr_blob_payload_text(b->name, &payload->name_len);
@@ -1210,8 +1262,13 @@ static ScrDyn *scr_blob_adopt(void *payload) {
   ScrBlobPayload *p = payload;
   scr_blob_install();
   ScrBlob *b = scr_blob_alloc();
-  b->store = p->store; /* moves the share's reference */
-  p->store = NULL;
+  if (p->source) {
+    b->source = p->source; /* moves the share's reference */
+    p->source = NULL;
+  } else {
+    b->store = p->store; /* moves the share's reference */
+    p->store = NULL;
+  }
   b->off = p->off;
   b->len = p->len;
   b->last_modified = p->last_modified;
@@ -1229,6 +1286,10 @@ static void scr_blob_transfer_drop(void *payload) {
   ScrBlobPayload *p = payload;
   if (!p) return;
   scr_blob_store_release(p->store);
+  if (p->source && scr_blob_source_drop(p->source)) {
+    if (p->source->release) p->source->release(p->source->ctx);
+    free(p->source);
+  }
   free(p->parts);
   free(p->type);
   free(p->name);

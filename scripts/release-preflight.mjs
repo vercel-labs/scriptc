@@ -45,6 +45,45 @@ export function releaseNotes(changelog) {
     .trim();
 }
 
+/** The `## <version>` headings inside a release-note block, in order. */
+export function releaseNoteHeadings(notes) {
+  return notes
+    .split("\n")
+    .filter((line) => line.startsWith("## "))
+    .map((line) => line.slice(3).trim());
+}
+
+/**
+ * Why a marked release range cannot be the body of release `version`, or
+ * null. The range must hold exactly that one version heading: a stray
+ * marker pair around the previous entry would put two releases in one
+ * GitHub release, and a heading for another version would publish the
+ * wrong notes.
+ */
+export function releaseNotesProblem(changelog, version) {
+  const notes = releaseNotes(changelog);
+  if (notes.split("\n").length < 2)
+    return "CHANGELOG.md has no release entry between <!-- release:start --> and <!-- release:end -->; the GitHub release needs it as its body (RELEASING.md, steps 3 to 5).";
+  const headings = releaseNoteHeadings(notes);
+  if (headings.length === 0)
+    return (
+      "CHANGELOG.md's marked release range has no '## <version>' heading; it must hold exactly the " +
+      `${version} entry (RELEASING.md, steps 3 to 5).`
+    );
+  if (headings.length > 1)
+    return (
+      `CHANGELOG.md's marked release range has ${headings.length} version headings (${headings.join(", ")}); ` +
+      `it must hold exactly the ${version} entry and nothing else. Move the older entries below ` +
+      "<!-- release:end --> (RELEASING.md, steps 3 to 5)."
+    );
+  if (headings[0] !== version)
+    return (
+      `CHANGELOG.md's marked release heading is ${headings[0]}, but packages/cli is at ${version}; ` +
+      "write the marked range for the version being released (RELEASING.md, steps 3 to 5)."
+    );
+  return null;
+}
+
 /** The next patch version: 0.4.15 -> 0.4.16 (a prerelease suffix is dropped). */
 export function nextPatch(version) {
   const match = /^(\d+)\.(\d+)\.(\d+)/.exec(version);
@@ -113,11 +152,11 @@ export function preflight(root) {
         `${dir} is at ${found}, but packages/cli is at ${version}. Run 'node scripts/sync-versions.mjs' and commit.`,
       );
   }
-  const notes = releaseNotes(readFileSync(join(root, "CHANGELOG.md"), "utf8"));
-  if (notes.split("\n").length < 2)
-    problems.push(
-      "CHANGELOG.md has no release entry between <!-- release:start --> and <!-- release:end -->; the GitHub release needs it as its body (RELEASING.md, steps 3 to 5).",
-    );
+  const notesProblem = releaseNotesProblem(
+    readFileSync(join(root, "CHANGELOG.md"), "utf8"),
+    version,
+  );
+  if (notesProblem !== null) problems.push(notesProblem);
   return { version, problems };
 }
 

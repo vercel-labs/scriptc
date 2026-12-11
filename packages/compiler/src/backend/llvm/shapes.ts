@@ -114,6 +114,9 @@ export interface ShapeHost {
   /** Byte offset from an object pointer back to ScrCycHdr.buf. */
   readonly cycleBufOffset: number;
   declare(decl: string): void;
+  /** The kinds whose per-module trace stubs this module must define
+   * (traceAdapter records a kind the first time it is named). */
+  readonly traceStubs: Set<string>;
   /** The module constant for a string (LlEmitter.cstr), for a trap message
    * an emitted accessor passes to the runtime. */
   cstr(text: string): string;
@@ -174,6 +177,9 @@ export interface ShapeHost {
   readonly sizeType: "i32" | "i64";
   /** Worker executables: the inline allocator state is thread-local. */
   readonly threadLocalAlloc?: boolean;
+  /** Compiled code can run on more than one thread: the program's own
+   * mutable storage is thread-local (LlEmitter.threadLocalCode). */
+  readonly threadLocalCode?: boolean;
   /** The inline frees read the chunk map (alloc.ts AllocHost.windowMap). */
   readonly windowMap?: boolean;
   readonly tracedShapes: Set<string>;
@@ -590,6 +596,33 @@ function nullableRetainSym(host: ShapeHost, arm: IrType): string {
   return sym;
 }
 
+/** A `void *`-shaped release wrapper around `arm`'s typed release, for a
+ * store site whose pointer type is `void (*)(void *)` (a box). Objects and
+ * records use their emitted helpers, which already have that shape. */
+function nullableReleaseSym(host: ShapeHost, arm: IrType): string {
+  if (arm.kind === "object" || arm.kind === "record") return releaseSym(host, arm);
+  const sym = `@sc_nrelease_${arm.kind}`;
+  if (!host.nullableUnions.releaseWrappers.has(sym))
+    host.nullableUnions.releaseWrappers.set(sym, releaseSym(host, arm));
+  host.journalEntry?.("releaseWrapper", sym, host.nullableUnions.releaseWrappers.get(sym));
+  return sym;
+}
+
+/** Definitions of the requested `void *`-shaped release wrappers. */
+export function emitNullableReleaseWrappers(host: ShapeHost): string[] {
+  const out: string[] = [];
+  for (const [sym, inner] of host.nullableUnions.releaseWrappers)
+    out.push(
+      `define internal void ${sym}(ptr %o) ${FN_ATTRS} { ; void *-shaped release`,
+      `entry:`,
+      `  call void ${inner}(ptr %o)`,
+      `  ret void`,
+      `}`,
+      ``,
+    );
+  return out;
+}
+
 /** Definitions of the requested NULL-skipping retain wrappers. */
 export function emitNullableRetainWrappers(host: ShapeHost): string[] {
   const out: string[] = [];
@@ -674,7 +707,7 @@ function jsvalRcHelper(host: ShapeHost, op: RcOp, attrs: string): string[] {
   // line. dyn's release tolerates NULL; its retain does not.
   const inline = host.rcHelpersNoinline === true ? attrs : `alwaysinline ${attrs}`;
   return [
-    `define internal ${op === "retain" ? "ptr" : "void"} @sc_rc_${op}_js(ptr %o) ${inline} { ; jsval ${op}: cells, strings and BigInts`,
+    `define internal ${op === "retain" ? "ptr" : "void"} @sc_rc_${op}_js(ptr %o) ${inline} { ; jsval ${llvmCommentText(op)}: cells, strings and BigInts`,
     `entry:`,
     `  %b = ptrtoint ptr %o to i64`,
     `  %tag = lshr i64 %b, 48`,
@@ -1039,7 +1072,7 @@ function rcHeaderTest(cycle: "arr" | "map", yes: string, no: string): string[] {
 function retainHelper(host: ShapeHost, family: string, row: InlineRcFamily): string[] {
   const S = host.sizeType;
   return [
-    `define internal ptr @${inlineRcName(family, "retain")}(ptr %o) ${rcHelperAttrs(host)} { ; scr_${family}_retain fast path`,
+    `define internal ptr @${inlineRcName(family, "retain")}(ptr %o) ${rcHelperAttrs(host)} { ; scr_${llvmCommentText(family)}_retain fast path`,
     `entry:`,
     ...(row.retainNull
       ? [`  %isnull = icmp eq ptr %o, null`, `  br i1 %isnull, label %done, label %check`, `check:`]
@@ -1062,7 +1095,7 @@ function releaseHelper(host: ShapeHost, family: string, row: InlineRcFamily): st
   const S = host.sizeType;
   const cycle = row.cycle;
   return [
-    `define internal void @${inlineRcName(family, "release")}(ptr %o) ${rcHelperAttrs(host)} { ; ${row.release} fast path`,
+    `define internal void @${inlineRcName(family, "release")}(ptr %o) ${rcHelperAttrs(host)} { ; ${llvmCommentText(row.release ?? "")} fast path`,
     `entry:`,
     `  %isnull = icmp eq ptr %o, null`,
     `  br i1 %isnull, label %done, label %check`,
@@ -1273,6 +1306,17 @@ export function traceAdapter(host: ShapeHost, t: IrType, inside?: Set<string>): 
       if (traceAdapter(host, t.elem, inside) === null) return null;
       host.declare(`declare void @scr_map_trace_v(ptr, ptr, ptr)`);
       return "@scr_map_trace_v";
+    case "httpReq":
+    case "httpRes": {
+      // The http messages are collector nodes (scr_http.c): a value a
+      // program hangs off one — an assigned headers object above all — can
+      // point back at it, so a capture must keep that edge visible. The
+      // trace only hands the referent to the visit callback; the collector
+      // reads the referent's own registered descriptor. A per-module stub
+      // keeps the call local, so the runtime exports nothing for it.
+      host.traceStubs.add(t.kind);
+      return t.kind === "httpReq" ? "@__sc_trace_http_req" : "@__sc_trace_http_res";
+    }
     case "array":
       // An array the program gives a prototype carries the collector header
       // even when its elements are acyclic (forcedCyclicArrayKinds): the
@@ -1512,6 +1556,16 @@ export function boxNewCall(host: ShapeHost, t: IrType): string {
     host.declare(`declare ptr @scr_box_new(i32)`);
     return `call ptr @scr_box_new(i32 3)`; // SCR_BOX_ARR
   }
+  if (t.kind === "caught") {
+    // A captured exception's typed entry points (ScrCaught *) are not the
+    // box's `void *`-shaped RC adapters; the sanitized lane's function-type
+    // check traps that indirect call. Emitted thunks wrap the typed entry
+    // points, so nothing new is exported by the runtime.
+    host.declare(`declare ptr @scr_box_new_obj(ptr, ptr, ptr)`);
+    const retain = nullableRetainSym(host, t);
+    const release = nullableReleaseSym(host, t);
+    return `call ptr @scr_box_new_obj(ptr ${retain}, ptr ${release}, ptr ${traceArg(host, t)})`;
+  }
   if (isRefCounted(t)) {
     const v = vAdapters(host, t);
     host.declare(`declare ptr @scr_box_new_obj(ptr, ptr, ptr)`);
@@ -1694,7 +1748,7 @@ export function retainBody(
   const S = count;
   if (immortal) return immortalRcBody(host, fnName, "ptr", comment, nullSentinel);
   return [
-    `define internal ptr @${fnName}(ptr %o) ${FN_ATTRS} {${comment ? ` ; ${comment}` : ""}`,
+    `define internal ptr @${fnName}(ptr %o) ${FN_ATTRS} {${comment ? ` ; ${llvmCommentText(comment)}` : ""}`,
     `entry:`,
     `  %isnull = icmp eq ptr %o, null`,
     `  br i1 %isnull, label %done, label %check`,
@@ -1727,7 +1781,7 @@ function immortalRcBody(
   const regions: RegionHooks | null = host.regions ?? null;
   if (regions !== null) return regions.rcBody(fnName, ret, comment, nullSentinel);
   return [
-    `define internal ${ret} @${fnName}(ptr %o) ${FN_ATTRS} {${comment ? ` ; ${comment} (immortal)` : ""}`,
+    `define internal ${ret} @${fnName}(ptr %o) ${FN_ATTRS} {${comment ? ` ; ${llvmCommentText(comment)} (immortal)` : ""}`,
     `entry:`,
     ret === "ptr" ? `  ret ptr %o` : `  ret void`,
     `}`,
@@ -1791,9 +1845,9 @@ export function directChildReleaseLines(
     `  %${tag}.last = icmp eq ${C} %${tag}.rc, 1`,
     `  br i1 %${tag}.last, label %${tag}.dead, label %${tag}.shared`,
     `${tag}.shared:`,
-    `  call void ${target.release}(ptr ${value}) ; ${comment}`,
+    `  call void ${target.release}(ptr ${value}) ; ${llvmCommentText(comment)}`,
     `  br label %${tag}.next`,
-    `${tag}.dead: ; ${comment}: the last reference`,
+    `${tag}.dead: ; ${llvmCommentText(comment)}: the last reference`,
     `  store ${C} 0, ptr ${value}`,
   ];
   if (target.traced) {
@@ -2411,7 +2465,7 @@ export function releaseBody(
       frozen,
       nullSentinel,
     ),
-    `define internal void @${fnName}_slow(ptr %o) noinline ${FN_ATTRS} {${comment ? ` ; ${comment}` : ""}`,
+    `define internal void @${fnName}_slow(ptr %o) noinline ${FN_ATTRS} {${comment ? ` ; ${llvmCommentText(comment)}` : ""}`,
     `entry:`,
     `  %isnull = icmp eq ptr %o, null`,
     `  br i1 %isnull, label %done, label %check`,
@@ -2464,7 +2518,7 @@ export function releaseFastPath(
   // `slow`.
   const notFrozen = ~recordFrozenBit(S);
   return [
-    `define internal void @${fnName}(ptr %o) ${FN_ATTRS} {${comment ? ` ; ${comment} (fast path)` : ""}`,
+    `define internal void @${fnName}(ptr %o) ${FN_ATTRS} {${comment ? ` ; ${llvmCommentText(comment)} (fast path)` : ""}`,
     `entry:`,
     `  %isnull = icmp eq ptr %o, null`,
     `  br i1 %isnull, label %done, label %check`,
@@ -2514,7 +2568,7 @@ export function traceFieldVisitLines(
     `  %z${i} = icmp eq ptr %v${i}, null`,
     `  br i1 %z${i}, label %tv${i}.next, label %tv${i}.visit`,
     `tv${i}.visit:`,
-    `  call void %visit(ptr %v${i}, ptr %ctx) ; ${comment}`,
+    `  call void %visit(ptr %v${i}, ptr %ctx) ; ${llvmCommentText(comment)}`,
     `  br label %tv${i}.next`,
     `tv${i}.next:`,
   ];
@@ -2609,7 +2663,7 @@ export function emitRecordShapes(
     if (host.nullableUnions.shapeNumber(shape.id) !== 0) fieldTys.unshift("i32");
     typeDefs.push(
       `%${struct} = type { ${host.sizeType}${fieldTys.length ? ", " + fieldTys.join(", ") : ""} } ` +
-        `; record ${shape.id} { ${shape.fields.map((f) => llvmCommentText(f.name)).join("; ")}${shape.indexValue ? "; [key: string]" : ""} }`,
+        `; record ${llvmCommentText(shape.id)} { ${llvmCommentText(shape.fields.map((f) => llvmCommentText(f.name)).join("; "))}${llvmCommentText(shape.indexValue ? "; [key: string]" : "")} }`,
     );
   }
 
@@ -2993,7 +3047,7 @@ export function emitRecordShapes(
 
     if (proto >= 0)
       defs.push(
-        `define internal ptr @${mangleRecordProtoGet(shape.id)}(ptr %o) ${FN_ATTRS} { ; [Prototype] of ${shape.id}`,
+        `define internal ptr @${mangleRecordProtoGet(shape.id)}(ptr %o) ${FN_ATTRS} { ; [Prototype] of ${llvmCommentText(shape.id)}`,
         `entry:`,
         `  %gf = getelementptr inbounds %${struct}, ptr %o, i64 0, i32 ${proto}`,
         `  %gv = load ptr, ptr %gf`,
@@ -3006,7 +3060,7 @@ export function emitRecordShapes(
         `  ret ptr null`,
         `}`,
         ``,
-        `define internal void @${mangleRecordProtoSet(shape.id)}(ptr %o, ptr %prototype) ${FN_ATTRS} { ; [Prototype] of ${shape.id}`,
+        `define internal void @${mangleRecordProtoSet(shape.id)}(ptr %o, ptr %prototype) ${FN_ATTRS} { ; [Prototype] of ${llvmCommentText(shape.id)}`,
         `entry:`,
         `  %sf = getelementptr inbounds %${struct}, ptr %o, i64 0, i32 ${proto}`,
         `  %sv = load ptr, ptr %sf`,

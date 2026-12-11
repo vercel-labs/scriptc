@@ -1,6 +1,6 @@
 {
   "schemaVersion": 2,
-  "compilerVersion": "0.4.17",
+  "compilerVersion": "0.5.2",
   "coverage": [
     "Entries are projected mechanically from the compiler's own decision tables: the diagnostics registry, the unsupported-syntax dispatch tables, the stdlib and node-builtin lowering tables, and the supported-builtin-module list. Nothing is hand-maintained; the manifest regenerates byte-identically from the source tree at this version.",
     "Absence from this manifest means 'not projected', never 'unsupported'. Surfaces lowered through dedicated code paths rather than tables are not yet projected: console, JSON, Promise/async and the timer surface, the net/http/tls/https/dgram/dns/assert/test/stream/readline module member surfaces, template literals, the regex slice, global functions (parseInt, parseFloat, isNaN, isFinite), and the process surface outside its ambient slice.",
@@ -95,7 +95,7 @@
       "name": "logical operators on mixed operand types",
       "status": "unsupported",
       "code": "SC1042",
-      "note": "give both operands the same type (number, string, or boolean)"
+      "note": "a left operand the checker proves truthy or falsy compiles (the pair answers the operand JS picks); a result with no representable type — a `never` operand or an unmappable union — still stops here"
     },
     {
       "id": "diagnostic.sc1043",
@@ -1311,9 +1311,9 @@
     {
       "id": "node-builtin.fs.callbacks",
       "kind": "node-builtin",
-      "name": "fs error-first callbacks",
+      "name": "fs callbacks and function values",
       "status": "static",
-      "note": "native filesystem callbacks, including stored platform adapter functions"
+      "note": "native filesystem callbacks and stored function values (statSync, lstatSync, readFileSync, writeFileSync, readdirSync, openSync, existsSync, rmSync, mkdirSync and mkdtempSync), including stored platform adapter functions"
     },
     {
       "id": "node-builtin.fs.chmodSync",

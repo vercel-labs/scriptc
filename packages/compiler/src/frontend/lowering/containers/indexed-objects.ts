@@ -19,6 +19,7 @@ import {
   type IrRecordShape,
   type IrStmt,
   type IrType,
+  KEY_ORDER_FIELD,
   STRING,
   type SrcLoc,
   UNDEFINED_T,
@@ -924,7 +925,11 @@ export function recordOvfCapturePlan(
   // Recursive shapes re-enter their own pair through a field: assume the
   // pair is coercible while the outer plan checks its other fields (the
   // same rule recordWidthPlan applies).
-  if (lowerer.coercions.planning.has(planningKey))
+  if (lowerer.coercions.planning.has(planningKey)) {
+    // A result computed from this optimistic "assume the pair coerces"
+    // answer is only valid while that assumption holds; taint the memo so a
+    // failed trial's overflow plan is not reused across sibling union arms.
+    lowerer.coercions.planningHits++;
     return {
       inits: [],
       fieldLifts: new Map(),
@@ -932,6 +937,7 @@ export function recordOvfCapturePlan(
       consumed: new Set(),
       ovfLift: null,
     };
+  }
   lowerer.coercions.planning.add(planningKey);
   try {
     const fIv = from.indexValue ?? null;
@@ -962,6 +968,10 @@ export function recordOvfCapturePlan(
     const inits: RecordOvfFieldInit[] = [];
     const consumed = new Set<string>();
     for (const tf of to.fields) {
+      // The hidden key-order slot is the witness pass's: a copy literal
+      // records its source's order, so the plan neither requires nor
+      // writes it.
+      if (tf.name === KEY_ORDER_FIELD) continue;
       const sf = from.fields.find((f) => f.name === tf.name);
       const directLift = sf ? lowerer.widthLiftPlan(sf.type, tf.type) : null;
       if (sf && directLift) {

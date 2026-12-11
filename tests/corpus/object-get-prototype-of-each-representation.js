@@ -1,7 +1,9 @@
-// Object.getPrototypeOf answers the real prototype for every value a
-// program can hold: a primitive is boxed (String.prototype and friends), a
-// function and a class answer Function.prototype, a handle its class
-// prototype, and a null-prototype object null.
+// Object.getPrototypeOf answers the real prototype for the values whose
+// prototype the program models: a primitive is boxed (String.prototype and
+// friends), a function and a class answer Function.prototype, a collection
+// reached through its prototype object answers it, and a null-prototype
+// object null. The built-in kinds with no modeled prototype answer the named
+// SC2020 refusal (getprototypeof-builtin-kinds.test.ts).
 const nullPrototype = Object.create(null);
 // String.prototype as a value does not compile yet (a separate bug), so a
 // string's prototype is pinned by its own identity and by not being
@@ -24,8 +26,6 @@ console.log("function-prototype", Object.getPrototypeOf(Function.prototype) === 
 console.log("date", Object.getPrototypeOf(new Date(0)) === Date.prototype);
 console.log("map", Object.getPrototypeOf(new Map()) === Map.prototype);
 console.log("set", Object.getPrototypeOf(new Set()) === Set.prototype);
-console.log("regexp", typeof Object.getPrototypeOf(/x/) === "object");
-console.log("promise", typeof Object.getPrototypeOf(Promise.resolve(1)) === "object");
 console.log("error", Object.getPrototypeOf(new Error("e")) === Error.prototype);
 class Instance {
   constructor() {

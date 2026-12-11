@@ -115,6 +115,7 @@ export const DIAGNOSTIC_CODES = {
   SC6004: "divergence: cast to an unrelated class",
   SC6007: "divergence: island value crosses as a copy",
   SC6008: "divergence: import kept that tsc's output drops",
+  SC6010: "divergence: package code generation from strings throws at run time",
   SC6011: "divergence: one Node island module instance for all threads",
   SC6012: "divergence: refused statement inside its own try",
   SC6013: "divergence: member written on a promise",
@@ -188,8 +189,14 @@ export const RETIRED_DIAGNOSTIC_CODES = {
 
 /** Codes that open work already uses, so no other change claims them. When
  * that work lands it moves its codes into DIAGNOSTIC_CODES; when it is
- * abandoned, delete them here. Empty today: the last reserved code (SC8012)
- * shipped with the worker-thread island refusal. */
-export const RESERVED_DIAGNOSTIC_CODES = {} as const satisfies Record<`SC${number}`, string>;
+ * abandoned, delete them here. The serialized IR input format holds
+ * SC3010–SC3014 until its validator and entry point produce them. */
+export const RESERVED_DIAGNOSTIC_CODES = {
+  SC3010: "malformed IR envelope, encoding, or schema violation",
+  SC3011: "unsupported IR format version, IR version, codec layout, or capability",
+  SC3012: "IR semantic or safety validation failure",
+  SC3013: "IR runtime-ABI requirement incompatible with compiler or runtime pack",
+  SC3014: "privileged or internal-only IR construct disallowed on the external IR entry point",
+} as const satisfies Record<`SC${number}`, string>;
 
 export type DiagnosticCode = keyof typeof DIAGNOSTIC_CODES;

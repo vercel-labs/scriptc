@@ -659,7 +659,12 @@ inspectTlsTest("M6: util.inspect circular-reference state is thread-local", () =
     "-ffunction-sections",
     "-fdata-sections",
     "-Wno-comment",
-    ...(sanitize ? ["-fsanitize=address"] : []),
+    // ASan registers every global, and a registered global roots its section:
+    // with that metadata the GC keeps scr_inspect.c's unused renderers and
+    // their deliberately unresolved runtime references. The probe reads the
+    // thread-local inspect state, not globals, so the sanitized build keeps
+    // stack and heap instrumentation and drops only global instrumentation.
+    ...(sanitize ? ["-fsanitize=address", "-mllvm", "-asan-globals=0"] : []),
     "-I",
     join(repoRoot, "packages/runtime/src"),
     join(threadFixtureDir, "probe_inspect.c"),

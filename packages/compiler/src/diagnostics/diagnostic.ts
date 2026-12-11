@@ -28,7 +28,10 @@
  *            alternate backend or execution target does not include it
  *            (SC3001 — LLVM IR tier refusal; SC3002 — target/capability
  *            refusal; SC3003 — helper installation/version failure; SC3004
- *            — helper code-generation failure)
+ *            — helper code-generation failure; SC3010–SC3014, reserved for
+ *            the serialized IR input format — malformed envelope or schema,
+ *            unsupported version/capability, semantic validation failure,
+ *            runtime-ABI mismatch, and privileged construct refusal)
  *   SC4xxx  library-mode/profile refusals (the library-emission mode): profile
  *            malformed (SC4001), export unresolved (SC4002), unmappable
  *            signature (SC4003), async/generator export (SC4004), the
@@ -304,6 +307,28 @@ export function nodeIslandDataFileDiag(message: string, loc: SrcLoc): ScrDiagnos
 }
 
 /* ── SC6xxx: divergences from Node (warnings) ─────────────────────────── */
+
+/** SC6010 — code generation from strings (`new Function`, `Function(...)`,
+ * `eval` with a non-literal) inside an npm package. A compiled program
+ * cannot compile code at run time, so the site throws the catchable EvalError
+ * Node raises under --disallow-code-generation-from-strings. The package
+ * still compiles natively (it is not a Node island); this warning names the
+ * package, file and line so a program that reaches the site knows. */
+export function packageCodeGenerationDiag(
+  pkg: string,
+  file: string,
+  line: number,
+  loc: SrcLoc,
+): ScrDiagnostic {
+  const at = `${file.split("\\").join("/")}:${line}`;
+  return {
+    code: "SC6010",
+    severity: "warning",
+    message: `code generation from strings in npm package '${pkg}' (${at}) throws EvalError at run time in the compiled program; Node compiles it there. Rerun Node with --disallow-code-generation-from-strings to match`,
+    loc,
+    hint: "keep the generated-code path out of the program's reachable paths, or move it to project code the compiler refuses at build time",
+  };
+}
 
 /** SC6008 — tsc drops an import whose only uses it resolves at compile time
  * (const enum members, which it inlines; an import alias of the binding
@@ -1200,6 +1225,7 @@ export function ffiBindingDiag(name: string, detail: string, loc: SrcLoc): ScrDi
 export function ffiUnusedBindingDiag(name: string, loc: SrcLoc): ScrDiagnostic {
   return {
     code: "SC5005",
+    severity: "warning",
     message: `FFI manifest binding '${name}' is not declared in this program, so it is not bound`,
     loc,
     hint:
@@ -1339,7 +1365,7 @@ export const UNSUPPORTED: Record<string, UnsupportedEntry> = {
   SC1042: {
     feature: "logical operators on mixed operand types",
     milestone: "later",
-    hint: "give both operands the same type (number, string, or boolean)",
+    hint: "a left operand the checker proves truthy or falsy compiles (the pair answers the operand JS picks); a result with no representable type — a `never` operand or an unmappable union — still stops here",
   },
   SC1043: { feature: "comparing non-number, non-string values", milestone: "M1" },
   SC1045: {

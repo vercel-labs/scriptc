@@ -31,6 +31,8 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
+#include <stdio.h>
 
 /* Windows has no FIFOs and its CRT has no O_NONBLOCK; the flag is a no-op
  * there (the open of a regular file behaves the same). */
@@ -111,7 +113,9 @@ typedef struct ScrUtf8Stream {
   size_t release_units; /* the accounting units that flush carried */
   ScrU8FlushCb *flush_cbs;
   ScrU8Listener *listeners;
-  struct ScrUtf8Stream *next_live; /* the exit hook's live-stream list */
+  /* The exit hook's live-stream list: doubly linked so a stream frees in
+   * constant time however many are live. */
+  struct ScrUtf8Stream *prev_live, *next_live;
 } ScrUtf8Stream;
 
 static void scr_u8_oom(void) { scr_trap("scriptc: out of memory\n"); }
@@ -169,14 +173,17 @@ static void scr_u8_live_add(ScrUtf8Stream *s) {
     scr_atexit(scr_u8_live_shutdown);
     scr_u8_live_cleanup = true;
   }
+  s->prev_live = NULL;
   s->next_live = scr_u8_live_head;
+  if (scr_u8_live_head != NULL) scr_u8_live_head->prev_live = s;
   scr_u8_live_head = s;
 }
 
 static void scr_u8_live_remove(ScrUtf8Stream *s) {
-  ScrUtf8Stream **link = &scr_u8_live_head;
-  while (*link != NULL && *link != s) link = &(*link)->next_live;
-  if (*link == s) *link = s->next_live;
+  if (s->prev_live != NULL) s->prev_live->next_live = s->next_live;
+  else scr_u8_live_head = s->next_live;
+  if (s->next_live != NULL) s->next_live->prev_live = s->prev_live;
+  s->prev_live = NULL;
   s->next_live = NULL;
 }
 
@@ -1001,18 +1008,64 @@ static bool scr_u8_parse_mode(const ScrDyn *value, double *out) {
   return false;
 }
 
-/* One of the constructor's numeric options, validated as Node's
- * validateUint32 does: the value must BE a number. Nothing is coerced, so no
- * valueOf or toString the conversion would call can run — Node refuses the
- * object with ERR_INVALID_ARG_TYPE before any conversion. False with the
- * error thrown. */
-static bool scr_u8_option_number(const ScrDyn *value, const char *name, double *out) {
-  if (value->kind != SCR_DYN_NUM) {
-    scr_dyn_arg_type_fail(name, "of type number", value);
+/* Node's validateUint32 over a member of this constructor's options: an
+ * answer that is not a number is ERR_INVALID_ARG_TYPE with the property
+ * wording, a number that is not an integer or misses uint32's range is
+ * ERR_OUT_OF_RANGE. Numbers only: nothing is coerced, so no valueOf or
+ * toString a conversion would call can run. False with the error thrown. */
+static bool scr_u8_uint32(double value, const char *name) {
+  char recv[48], msg[224];
+  scr_num_received(value, recv);
+  if (!(isfinite(value) && trunc(value) == value)) {
+    int len = snprintf(msg, sizeof msg,
+                       "The value of \"%s\" is out of range. It must be an integer. Received %s",
+                       name, recv);
+    scr_throw_error_msg_code(SCR_ERR_RANGE, msg, (size_t)len, "ERR_OUT_OF_RANGE");
     return false;
   }
+  if (value < 0 || value > 4294967295.0) {
+    int len = snprintf(msg, sizeof msg,
+                       "The value of \"%s\" is out of range. It must be >= 0 && <= 4294967295. "
+                       "Received %s",
+                       name, recv);
+    scr_throw_error_msg_code(SCR_ERR_RANGE, msg, (size_t)len, "ERR_OUT_OF_RANGE");
+    return false;
+  }
+  return true;
+}
+
+/* One of the constructor's numeric options as Node reads it: `value || 0`
+ * answers the default on a falsy value (undefined, null, false, "", 0, NaN)
+ * instead of that value being cast to size_t, and a truthy answer must be a
+ * uint32. False with the error thrown. The constructor calls this only after
+ * every getter has answered, as Node validates after its destructuring. */
+static bool scr_u8_option_uint32(const ScrDyn *value, const char *name, double *out) {
+  if (!scr_dyn_truthy(value)) {
+    *out = 0;
+    return true;
+  }
+  if (value->kind != SCR_DYN_NUM) {
+    scr_dyn_prop_type_fail(name, "of type number", value);
+    return false;
+  }
+  if (!scr_u8_uint32(value->v.num, name)) return false;
   *out = value->v.num;
   return true;
+}
+
+/* options.minLength, whose derived #hwm Node validates first: #hwm is
+ * Math.max(minLength || 0, 16387), so a minLength above uint32's range is
+ * reported under "options.hwm". A truthy non-number is refused here as a
+ * property type error rather than handed to Math.max's conversion. */
+static bool scr_u8_option_min_length(const ScrDyn *value, double *out) {
+  if (scr_dyn_truthy(value)) {
+    if (value->kind != SCR_DYN_NUM) {
+      scr_dyn_prop_type_fail("options.minLength", "of type number", value);
+      return false;
+    }
+    if (value->v.num > 16387 && !scr_u8_uint32(value->v.num, "options.hwm")) return false;
+  }
+  return scr_u8_option_uint32(value, "options.minLength", out);
 }
 
 /* One option member as Node's Get reads it (own or inherited, an accessor
@@ -1053,8 +1106,9 @@ ScrDyn *scr_fs_utf8_stream_new(ScrDyn *options) {
      * exception propagates unchanged, and nothing the constructor has not
      * opened is closed (the user's fd is only recorded after every read). */
     /* Node destructures every member before it validates one, so a getter
-     * that throws later in the list wins over a bad fd value. The fd and
-     * dest answers are held as values and applied after the reads. */
+     * that throws later in the list wins over a bad fd value or an invalid
+     * numeric answer. The fd and dest answers, and the three numeric ones
+     * below, are held as values and applied after the reads. */
     ScrDyn *fd_dyn = scr_u8_option(options, "fd", 2);
     if (fd_dyn == NULL) {
       scr_u8_release(s);
@@ -1071,37 +1125,24 @@ ScrDyn *scr_fs_utf8_stream_new(ScrDyn *options) {
     bool fd_number = false;
     double fd_value = -1;
     ScrStr *fd_text = NULL;
-    double option = 0;
+    /* The numeric answers stay held until every getter has answered: Node
+     * destructures the whole options object before it validates a member, so
+     * a getter that throws later in this list wins over a rejected number. */
+    ScrDyn *min_length_dyn = NULL;
+    ScrDyn *max_length_dyn = NULL;
+    ScrDyn *periodic_flush_dyn = NULL;
+    double min_length_value = 0;
+    double max_length_value = 0;
+    double periodic_flush_value = 0;
     v = scr_u8_option(options, "minLength", 9);
     if (v == NULL) goto fail_options;
-    if (v->kind != SCR_DYN_UNDEF) {
-      if (!scr_u8_option_number(v, "options.minLength", &option)) {
-        scr_dyn_release(v);
-        goto fail_options;
-      }
-      s->min_length = (size_t)option;
-    }
-    scr_dyn_release(v);
+    min_length_dyn = v;
     v = scr_u8_option(options, "maxLength", 9);
     if (v == NULL) goto fail_options;
-    if (v->kind != SCR_DYN_UNDEF) {
-      if (!scr_u8_option_number(v, "options.maxLength", &option)) {
-        scr_dyn_release(v);
-        goto fail_options;
-      }
-      s->max_length = (size_t)option;
-    }
-    scr_dyn_release(v);
+    max_length_dyn = v;
     v = scr_u8_option(options, "periodicFlush", 13);
     if (v == NULL) goto fail_options;
-    if (v->kind != SCR_DYN_UNDEF) {
-      if (!scr_u8_option_number(v, "options.periodicFlush", &option)) {
-        scr_dyn_release(v);
-        goto fail_options;
-      }
-      s->periodic_flush = option;
-    }
-    scr_dyn_release(v);
+    periodic_flush_dyn = v;
     v = scr_u8_option(options, "sync", 4);
     if (v == NULL) goto fail_options;
     if (v->kind != SCR_DYN_UNDEF) s->sync = scr_dyn_truthy(v);
@@ -1128,7 +1169,27 @@ ScrDyn *scr_fs_utf8_stream_new(ScrDyn *options) {
     if (v == NULL) goto fail_options;
     if (v->kind != SCR_DYN_UNDEF) s->mode_value = scr_dyn_retain(v);
     scr_dyn_release(v);
+    /* Every getter this reader supports has answered, so the three numeric
+     * answers are validated now, in Node's order, before either size_t cast.
+     * A rejected answer leaves by fail_options, which releases all three. */
+    if (!scr_u8_option_min_length(min_length_dyn, &min_length_value)) goto fail_options;
+    if (!scr_u8_option_uint32(max_length_dyn, "options.maxLength", &max_length_value)) {
+      goto fail_options;
+    }
+    if (!scr_u8_option_uint32(periodic_flush_dyn, "options.periodicFlush",
+                              &periodic_flush_value)) {
+      goto fail_options;
+    }
+    s->min_length = (size_t)min_length_value;
+    s->max_length = (size_t)max_length_value;
+    s->periodic_flush = periodic_flush_value;
     if (s->min_length > s->hwm) s->hwm = s->min_length;
+    scr_dyn_release(min_length_dyn);
+    scr_dyn_release(max_length_dyn);
+    scr_dyn_release(periodic_flush_dyn);
+    min_length_dyn = NULL;
+    max_length_dyn = NULL;
+    periodic_flush_dyn = NULL;
     /* fd ??= dest, then the fd contract: a number or a path string. */
     if (fd_dyn->kind == SCR_DYN_NUM) {
       fd_number = true;
@@ -1157,6 +1218,9 @@ ScrDyn *scr_fs_utf8_stream_new(ScrDyn *options) {
     }
     goto options_done;
   fail_options:
+    scr_dyn_release(min_length_dyn);
+    scr_dyn_release(max_length_dyn);
+    scr_dyn_release(periodic_flush_dyn);
     scr_dyn_release(fd_dyn);
     scr_str_release(dest_text);
     scr_str_release(fd_text);

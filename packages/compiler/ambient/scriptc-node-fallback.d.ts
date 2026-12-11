@@ -28,6 +28,48 @@ declare namespace NodeJS {
    * @types/node gives it. */
   type TtyWriteStream = import("tty").WriteStream;
   interface WriteStream extends TtyWriteStream {}
+  /* The signal names Node's process event surface accepts, spelled as
+   * @types/node spells them. The runtime resolves each name through its
+   * POSIX table; a name the host lacks registers as an inert event, and
+   * an uncatchable one (SIGKILL, SIGSTOP) throws Node's EINVAL. */
+  type Signals =
+    | "SIGABRT"
+    | "SIGALRM"
+    | "SIGBUS"
+    | "SIGCHLD"
+    | "SIGCONT"
+    | "SIGFPE"
+    | "SIGHUP"
+    | "SIGILL"
+    | "SIGINT"
+    | "SIGIO"
+    | "SIGIOT"
+    | "SIGKILL"
+    | "SIGPIPE"
+    | "SIGPOLL"
+    | "SIGPROF"
+    | "SIGPWR"
+    | "SIGQUIT"
+    | "SIGSEGV"
+    | "SIGSTKFLT"
+    | "SIGSTOP"
+    | "SIGSYS"
+    | "SIGTERM"
+    | "SIGTRAP"
+    | "SIGTSTP"
+    | "SIGTTIN"
+    | "SIGTTOU"
+    | "SIGUNUSED"
+    | "SIGURG"
+    | "SIGUSR1"
+    | "SIGUSR2"
+    | "SIGVTALRM"
+    | "SIGWINCH"
+    | "SIGXCPU"
+    | "SIGXFSZ"
+    | "SIGBREAK"
+    | "SIGLOST"
+    | "SIGINFO";
   interface ProcessVersions {
     readonly node: string;
     readonly openssl?: string;
@@ -308,6 +350,82 @@ interface ProcessPermission {
   drop(scope: string, reference?: string): void;
 }
 
+/* The stdin stream as a value: what `const input = process.stdin` stores. */
+interface StdinStream {
+  readonly isTTY: boolean;
+  /* The descriptor the stream is built over (Node reports 0 here and
+   * 1/2 on stdout/stderr, whatever the underlying file is). */
+  readonly fd: 0;
+  /* True while a TTY stdin runs in raw mode; Node's own property is
+   * undefined on a non-TTY stdin (the `x || false` idiom). */
+  readonly isRaw: boolean;
+  on(event: "data", listener: (chunk: Uint8Array) => void): void;
+  /* After setEncoding("utf8"), 'data' delivers strings. */
+  on(event: "data", listener: (chunk: string) => void): void;
+  on(event: "end", listener: () => void): void;
+  on(event: "error", listener: (err: Error) => void): void;
+  /* Paused mode, as in Node: input stays buffered for read(), and the
+   * listener runs when input arrives while a read wanted more, and once
+   * at EOF. A 'readable' listener keeps the loop alive until EOF. */
+  on(event: "readable", listener: () => void): void;
+  /* readline.emitKeypressEvents(process.stdin)'s keys */
+  on(
+    event: "keypress",
+    listener: (str: string | undefined, key: import("readline").Key) => void,
+  ): void;
+  once(event: "data", listener: (chunk: Uint8Array) => void): void;
+  once(event: "data", listener: (chunk: string) => void): void;
+  once(event: "end", listener: () => void): void;
+  once(event: "error", listener: (err: Error) => void): void;
+  once(event: "readable", listener: () => void): void;
+  once(
+    event: "keypress",
+    listener: (str: string | undefined, key: import("readline").Key) => void,
+  ): void;
+  off(event: "data", listener: (chunk: Uint8Array) => void): void;
+  off(event: "data", listener: (chunk: string) => void): void;
+  off(event: "end", listener: () => void): void;
+  off(event: "error", listener: (err: Error) => void): void;
+  off(event: "readable", listener: () => void): void;
+  removeListener(event: "data", listener: (chunk: Uint8Array) => void): void;
+  removeListener(event: "data", listener: (chunk: string) => void): void;
+  removeListener(event: "end", listener: () => void): void;
+  removeListener(event: "error", listener: (err: Error) => void): void;
+  removeListener(event: "readable", listener: () => void): void;
+  /* The readable half of the stream. pause()/resume() set Node's flowing
+   * flag (input buffers instead of reaching 'data' listeners while
+   * paused, and flows again on resume); Node answers `this` and this
+   * call is statement-position only. read([size]) takes held input with
+   * Node's size coercion: a fractional size truncates, NaN (or no size)
+   * reads everything held, a size of zero or less reads nothing, and a
+   * size above 1 GiB throws Node's ERR_OUT_OF_RANGE. Null answers
+   * "nothing yet", and the answer is a Buffer, both exactly Node's.
+   * readableLength is what waits.
+   * isPaused() answers Node's paused mode: true after pause() or once a
+   * 'readable' listener is attached, and resume() with such a listener
+   * (or 'end') does not clear it. */
+  pause(): void;
+  resume(): void;
+  isPaused(): boolean;
+  /* Node's handle refcount: unref() lets the process exit with a
+   * consumer still registered, and ref() (the default) makes a consumer
+   * keep it alive again. Data still arrives while other work holds the
+   * loop, as in Node. Node returns `this` for chaining; this call is
+   * statement-position only. */
+  ref(): void;
+  unref(): void;
+  read(size?: number): Buffer | null;
+  readonly readableLength: number;
+  destroy(): void;
+  setEncoding(encoding: "utf8"): void;
+  /* Termios raw mode on a TTY stdin (libuv's UV_TTY_MODE_RAW, the mode
+   * Node applies); on a NON-TTY stdin the member does not exist in Node
+   * and the call throws Node's exact catchable TypeError. Node returns
+   * `this` for chaining; here the call is statement-position only. */
+  setRawMode(mode: boolean): void;
+  [Symbol.asyncIterator](): AsyncIterableIterator<Uint8Array>;
+}
+
 declare var process: {
   getBuiltinModule(id: string): unknown;
   hrtime: {
@@ -472,8 +590,9 @@ declare var process: {
    * resume, isPaused, read, readableLength), destroy() (full teardown:
    * nothing fires after, the loop stops waiting), and async iteration
    * (`for await (const chunk of process.stdin)` — chunks are Uint8Array
-   * values, ending at EOF). setEncoding has no lowering (chunks stay
-   * bytes; decode with TextDecoder). */
+   * values, ending at EOF). setEncoding("utf8") makes later 'data' chunks
+   * strings, split multibyte sequences included. off()/removeListener()
+   * remove a listener by function identity, as Node does. */
   stdin: {
     readonly isTTY: boolean;
     /* The descriptor the stream is built over (Node reports 0 here and
@@ -483,6 +602,8 @@ declare var process: {
      * undefined on a non-TTY stdin (the `x || false` idiom). */
     readonly isRaw: boolean;
     on(event: "data", listener: (chunk: Uint8Array) => void): void;
+    /* After setEncoding("utf8"), 'data' delivers strings. */
+    on(event: "data", listener: (chunk: string) => void): void;
     on(event: "end", listener: () => void): void;
     on(event: "error", listener: (err: Error) => void): void;
     /* Paused mode, as in Node: input stays buffered for read(), and the
@@ -495,6 +616,7 @@ declare var process: {
       listener: (str: string | undefined, key: import("readline").Key) => void,
     ): void;
     once(event: "data", listener: (chunk: Uint8Array) => void): void;
+    once(event: "data", listener: (chunk: string) => void): void;
     once(event: "end", listener: () => void): void;
     once(event: "error", listener: (err: Error) => void): void;
     once(event: "readable", listener: () => void): void;
@@ -502,6 +624,16 @@ declare var process: {
       event: "keypress",
       listener: (str: string | undefined, key: import("readline").Key) => void,
     ): void;
+    off(event: "data", listener: (chunk: Uint8Array) => void): void;
+    off(event: "data", listener: (chunk: string) => void): void;
+    off(event: "end", listener: () => void): void;
+    off(event: "error", listener: (err: Error) => void): void;
+    off(event: "readable", listener: () => void): void;
+    removeListener(event: "data", listener: (chunk: Uint8Array) => void): void;
+    removeListener(event: "data", listener: (chunk: string) => void): void;
+    removeListener(event: "end", listener: () => void): void;
+    removeListener(event: "error", listener: (err: Error) => void): void;
+    removeListener(event: "readable", listener: () => void): void;
     /* The readable half of the stream. pause()/resume() set Node's flowing
      * flag (input buffers instead of reaching 'data' listeners while
      * paused, and flows again on resume); Node answers `this` and this
@@ -535,7 +667,7 @@ declare var process: {
     setRawMode(mode: boolean): void;
     [Symbol.asyncIterator](): AsyncIterableIterator<Uint8Array>;
   };
-  /* Process events, the CLI slice: SIGINT/SIGTERM handlers (watching a
+  /* Process events, the CLI slice: the named POSIX signals (watching a
    * signal replaces its default disposition; removing the last listener
    * restores it; signal listeners never keep the loop alive — all Node's
    * rules), the 'exit' hook (runs synchronously at termination with the
@@ -547,19 +679,27 @@ declare var process: {
    * after the first delivery; `off` removes by listener identity — bind
    * the listener to a const so registration and removal see the same
    * value. */
-  on(event: "SIGINT" | "SIGTERM", listener: () => void): void;
+  on(event: NodeJS.Signals, listener: (signal: NodeJS.Signals, number: number) => void): void;
   on(event: "exit", listener: (code: number) => void): void;
   on(event: "beforeExit", listener: (code: number) => void): void;
   /* prependListener — the same registration at the FRONT of the event's
    * listener list (Node's EventEmitter order), for the registries that
    * own a prepend entry ('exit' and the signal family). prependOnceListener
    * has no lowering. */
-  prependListener(event: "SIGINT" | "SIGTERM", listener: () => void): void;
+  prependListener(
+    event: NodeJS.Signals,
+    listener: (signal: NodeJS.Signals, number: number) => void,
+  ): void;
   prependListener(event: "exit", listener: (code: number) => void): void;
   prependListener(event: "beforeExit", listener: (code: number) => void): void;
   prependListener(
     event: "uncaughtException" | "uncaughtExceptionMonitor",
     listener: (err: unknown, origin: "uncaughtException" | "unhandledRejection") => void,
+  ): void;
+  /* @types/node types the first parameter Error; accept that spelling too. */
+  prependListener(
+    event: "uncaughtException" | "uncaughtExceptionMonitor",
+    listener: (err: Error, origin: "uncaughtException" | "unhandledRejection") => void,
   ): void;
   /* 'warning' — Node's process-warning channel: listeners receive the
    * warning Error (as a dyn value); emitWarning and the runtime's
@@ -590,7 +730,11 @@ declare var process: {
     event: "uncaughtException" | "uncaughtExceptionMonitor",
     listener: (err: unknown, origin: "uncaughtException" | "unhandledRejection") => void,
   ): void;
-  once(event: "SIGINT" | "SIGTERM", listener: () => void): void;
+  on(
+    event: "uncaughtException" | "uncaughtExceptionMonitor",
+    listener: (err: Error, origin: "uncaughtException" | "unhandledRejection") => void,
+  ): void;
+  once(event: NodeJS.Signals, listener: (signal: NodeJS.Signals, number: number) => void): void;
   once(event: "exit", listener: (code: number) => void): void;
   once(event: "beforeExit", listener: (code: number) => void): void;
   once(
@@ -606,7 +750,11 @@ declare var process: {
     event: "uncaughtException" | "uncaughtExceptionMonitor",
     listener: (err: unknown, origin: "uncaughtException" | "unhandledRejection") => void,
   ): void;
-  off(event: "SIGINT" | "SIGTERM", listener: () => void): void;
+  once(
+    event: "uncaughtException" | "uncaughtExceptionMonitor",
+    listener: (err: Error, origin: "uncaughtException" | "unhandledRejection") => void,
+  ): void;
+  off(event: NodeJS.Signals, listener: (signal: NodeJS.Signals, number: number) => void): void;
   off(event: "exit", listener: (code: number) => void): void;
   off(event: "beforeExit", listener: (code: number) => void): void;
   off(event: "warning", listener: (warning: Error & { code?: string }) => void): void;
@@ -623,8 +771,15 @@ declare var process: {
     event: "uncaughtException" | "uncaughtExceptionMonitor",
     listener: (err: unknown, origin: "uncaughtException" | "unhandledRejection") => void,
   ): void;
+  off(
+    event: "uncaughtException" | "uncaughtExceptionMonitor",
+    listener: (err: Error, origin: "uncaughtException" | "unhandledRejection") => void,
+  ): void;
   /* removeListener IS off — Node aliases them; both lower identically. */
-  removeListener(event: "SIGINT" | "SIGTERM", listener: () => void): void;
+  removeListener(
+    event: NodeJS.Signals,
+    listener: (signal: NodeJS.Signals, number: number) => void,
+  ): void;
   removeListener(event: "exit", listener: (code: number) => void): void;
   removeListener(event: "beforeExit", listener: (code: number) => void): void;
   removeListener(event: "warning", listener: (warning: Error & { code?: string }) => void): void;
@@ -641,6 +796,20 @@ declare var process: {
     event: "uncaughtException" | "uncaughtExceptionMonitor",
     listener: (err: unknown, origin: "uncaughtException" | "unhandledRejection") => void,
   ): void;
+  removeListener(
+    event: "uncaughtException" | "uncaughtExceptionMonitor",
+    listener: (err: Error, origin: "uncaughtException" | "unhandledRejection") => void,
+  ): void;
+  /* Event-listener introspection over the process events this runtime
+   * registers: the signal family, 'exit', 'beforeExit',
+   * 'uncaughtException'/'uncaughtExceptionMonitor', 'unhandledRejection',
+   * 'rejectionHandled', 'multipleResolves' and 'warning'. A once
+   * registration answers its original listener (Node unwraps the once
+   * wrapper), an unknown event name answers [] / 0, and removing a
+   * signal's last listener restores its default disposition. */
+  listeners(event: string | symbol): Function[];
+  listenerCount(event: string | symbol): number;
+  removeAllListeners(event?: string | symbol): this;
   /* emitWarning — Node's full grammar (string or Error warning; type/
    * ctor/options second; code/ctor third). */
   emitWarning(warning: string | Error, ...args: any[]): void;
@@ -1466,6 +1635,60 @@ interface EventTarget {
 declare var EventTarget: {
   new (): EventTarget;
   readonly prototype: EventTarget;
+};
+
+/* The global URLPattern class (scr_urlpattern.c). Node's component
+ * properties are the compiled pattern strings; exec/test answer matched
+ * components and their groups. */
+interface URLPatternComponentResult {
+  input: string;
+  groups: Record<string, string | undefined>;
+}
+interface URLPatternInit {
+  protocol?: string;
+  username?: string;
+  password?: string;
+  hostname?: string;
+  port?: string;
+  pathname?: string;
+  search?: string;
+  hash?: string;
+  baseURL?: string;
+}
+interface URLPatternOptions {
+  ignoreCase?: boolean;
+}
+interface URLPatternResult {
+  inputs: (string | URLPatternInit)[];
+  protocol: URLPatternComponentResult;
+  username: URLPatternComponentResult;
+  password: URLPatternComponentResult;
+  hostname: URLPatternComponentResult;
+  port: URLPatternComponentResult;
+  pathname: URLPatternComponentResult;
+  search: URLPatternComponentResult;
+  hash: URLPatternComponentResult;
+}
+interface URLPattern {
+  exec(input?: string | URLPatternInit, baseURL?: string): URLPatternResult | null;
+  test(input?: string | URLPatternInit, baseURL?: string): boolean;
+  readonly hasRegExpGroups: boolean;
+  readonly protocol: string;
+  readonly username: string;
+  readonly password: string;
+  readonly hostname: string;
+  readonly port: string;
+  readonly pathname: string;
+  readonly search: string;
+  readonly hash: string;
+}
+declare var URLPattern: {
+  new (
+    input?: string | URLPatternInit,
+    options?: URLPatternOptions | string,
+    options2?: URLPatternOptions,
+  ): URLPattern;
+  readonly prototype: URLPattern;
 };
 
 /* Node's BroadcastChannel global is the worker_threads class itself: the

@@ -10,7 +10,8 @@
  */
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, test } from "vitest";
@@ -56,6 +57,51 @@ async function build(
     );
   }
   return { binaryPath: result.binaryPath, llvmPath: result.llvmPath };
+}
+
+/** The diagnostic codes of compiling `source` as `name` to IR (empty when
+ * it compiles). */
+async function diagnosticCodes(name: string, source: string): Promise<string[]> {
+  const outDir = mkdtempSync(join(tmpdir(), "scriptc-regex-codes-"));
+  const entry = join(outDir, name);
+  writeFileSync(entry, source);
+  const result = await compile(entry, {
+    outDir,
+    outPath: join(outDir, "program.ir.json"),
+    outputKind: "ir",
+  });
+  return result.ok ? [] : result.diagnostics.map((d) => d.code);
+}
+
+/** Compiles and runs `source` as `name` (a `.js` entry goes through checkJs
+ * inference) and answers its stdio and exit code. */
+async function runProgram(
+  name: string,
+  source: string,
+): Promise<{ stdout: string; stderr: string; code: number }> {
+  const outDir = mkdtempSync(join(tmpdir(), "scriptc-regex-run-"));
+  const entry = join(outDir, name);
+  writeFileSync(entry, source);
+  const result = await compile(entry, {
+    outPath: join(outDir, "program"),
+    outDir,
+    sanitize,
+    backend: "llvm",
+  });
+  if (!result.ok) {
+    throw new Error(
+      "regex program failed to compile:\n" +
+        result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"),
+    );
+  }
+  return execFileAsync(result.binaryPath, [], { encoding: "utf8" }).then(
+    ({ stdout, stderr }) => ({ stdout, stderr, code: 0 }),
+    (error: Error & { stdout?: string; stderr?: string; code?: number }) => ({
+      stdout: error.stdout ?? "",
+      stderr: error.stderr ?? "",
+      code: error.code ?? -1,
+    }),
+  );
 }
 
 describe("regex (scriptc-only behavior)", () => {
@@ -135,4 +181,109 @@ console.log(/${"(a)".repeat(300)}/.test("a"));
       );
     },
   );
+
+  test("a reassigned JavaScript helper's match is not traced through its old body", async () => {
+    // The call runs the replacement, so the original declaration's regex
+    // says nothing about the returned match. Without the trace the groups
+    // read either answers the runtime match's own groups (Node's "ABC") or
+    // is refused; it never projects the old body's `first` key, which would
+    // print `undefined`.
+    const run = await runProgram(
+      "reassigned-helper.js",
+      [
+        "function pick(text) {",
+        "  return /(?<first>[a-z]+)/.exec(text);",
+        "}",
+        "pick = (text) => /(?<second>[A-Z]+)/.exec(text);",
+        "const m = pick('ABC');",
+        "if (m !== null && m.groups !== undefined) console.log(m.groups.second);",
+        "",
+      ].join("\n"),
+    );
+    expect(run.stdout).not.toBe("undefined\n");
+    if (run.code === 0) {
+      expect(run.stdout).toBe("ABC\n");
+    } else {
+      expect(run.stdout).toBe("");
+      expect(run.stderr).toContain(
+        "'RegExpExecArray.groups' is part of the standard library types but has no scriptc lowering yet",
+      );
+    }
+  });
+
+  test("a locally shadowed String.raw tag is not folded as the built-in tag", async () => {
+    // Folding the shadowed tag would build the built-in raw text into the
+    // group table at compile time, but the shadowed function returns a
+    // different pattern at run time. With the tag unread the groups read has
+    // no lowering, so the program is refused instead of projecting keys the
+    // built regex does not have.
+    const codes = await diagnosticCodes(
+      "shadowed-raw.ts",
+      [
+        "const String: any = { raw: (..._args: any[]): string => '(?<local>[0-9]+)' };",
+        "const RE = new RegExp(String.raw`(?<builtin>[a-z]+)`);",
+        "const m = RE.exec('42');",
+        "if (m !== null && m.groups !== undefined) console.log(m.groups['local']);",
+        "",
+      ].join("\n"),
+    );
+    expect(codes).toContain("SC2020");
+  });
+
+  test("a conditional helper's match is not traced through one of its returns", async () => {
+    // The early return sits inside an `if`; tracing only the body's top-level
+    // return would trust the other regex's group names on a match the early
+    // return produced. Without a trace the read answers the runtime match's
+    // own groups (Node's "undefined 123") or is refused — it never projects
+    // the top-level return's `a` key onto the `b` match.
+    const run = await runProgram(
+      "conditional-helper.js",
+      [
+        "const A = new RegExp('(?<a>[a-z]+)');",
+        "const B = new RegExp('(?<b>[0-9]+)');",
+        "function pick(text, useB) {",
+        "  if (useB) return B.exec(text);",
+        "  return A.exec(text);",
+        "}",
+        "const m = pick('123', true);",
+        "if (m !== null && m.groups !== undefined) console.log(m.groups['a'], m.groups['b']);",
+        "",
+      ].join("\n"),
+    );
+    expect(run.stdout).not.toBe("123 undefined\n");
+    if (run.code === 0) {
+      expect(run.stdout).toBe("undefined 123\n");
+    } else {
+      expect(run.stdout).toBe("");
+      expect(run.stderr).toContain(
+        "'RegExpExecArray.groups' is part of the standard library types but has no scriptc lowering yet",
+      );
+    }
+  });
+
+  test("repeated const references do not make the pattern fold exponential", async () => {
+    // Every level references the previous one 1000 times, annotated `string`
+    // so the checker does no literal-type work: without a memo each
+    // reference re-expands the whole prefix, and without a length cap the
+    // fold would build a 10^9-character pattern. Past the cap the pattern is
+    // left to run time (the honest refusal), and the memo keeps the work
+    // linear.
+    const spans = (name: string): string =>
+      Array.from({ length: 1000 }, () => `\${${name}}`).join("");
+    const source = [
+      "const a: string = 'x';",
+      `const b: string = \`${spans("a")}\`;`,
+      `const c: string = \`${spans("b")}\`;`,
+      `const d: string = \`${spans("c")}\`;`,
+      "const re = new RegExp(`(?<w>${d})`);",
+      "const m = re.exec('x');",
+      "if (m !== null && m.groups !== undefined) console.log(m.groups['w'].length);",
+      "",
+    ].join("\n");
+    const started = performance.now();
+    const codes = await diagnosticCodes("repeated-const-pattern.ts", source);
+    const elapsed = performance.now() - started;
+    expect(codes).toContain("SC2020");
+    expect(elapsed).toBeLessThan(10_000);
+  });
 });

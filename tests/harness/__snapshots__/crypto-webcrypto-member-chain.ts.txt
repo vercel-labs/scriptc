@@ -1,0 +1,24 @@
+crypto-webcrypto-member-chain.ts:15:19 - error SC1090: element access on non-array values are not supported yet
+
+  14 |   let m: any = crypto;
+  15 |   const d = await m[keyName()].subtle.digest("SHA-256", new Uint8Array([1]));
+     |                   ^~~~~~~~~~~~
+  16 |   console.log("computed key digest", d.byteLength, "key calls", keyCalls);
+
+crypto-webcrypto-member-chain.ts:16:38 - error SC2004: uses of 'd' inherit the blocker on its declaration
+
+  15 |   const d = await m[keyName()].subtle.digest("SHA-256", new Uint8Array([1]));
+  16 |   console.log("computed key digest", d.byteLength, "key calls", keyCalls);
+     |                                      ^~~~~~~~~~~~
+  17 | }
+
+  hint: the declaration of 'd' did not compile — fix the diagnostic reported there and these sites clear with it
+
+crypto-webcrypto-member-chain.ts:22:11 - error SC2020: 'crypto.a' is not an export of node:crypto: read through an ES module namespace (import * as) it is undefined in Node, which its declared type does not allow
+
+  21 |   try {
+  22 |     await m.a.b.subtle.digest("SHA-256", new Uint8Array([2]));
+     |           ^~~
+  23 |     console.log("intermediate ok");
+
+  hint: the declaration describes the CommonJS exports object, which owns this name without enumerating it; read the value where Node exports it (crypto.constants.a for one of the module's constants)

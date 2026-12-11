@@ -1,6 +1,9 @@
 /* instanceof and in, including private-name and runtime-key in. */
 import { lowerIslandErrorInstanceOf } from "../lower-node-island.js";
 import { withoutParentheses } from "../../outer-expressions.js";
+import { processStreamHasMethod, processStreamMemberOf } from "../builtins/process.js";
+import { classSymbolKeyOf } from "../symbol-fields.js";
+import { literalRegistrySlot } from "../symbol-methods.js";
 import { reprototypedGuard, reprototypedReceiver } from "../reprototyped-reads.js";
 import { mayReplacePrototype } from "../class-method-mutations.js";
 import { consoleHasKey, isConsoleExpression } from "../coercions/console-records.js";
@@ -98,6 +101,7 @@ import { foldedStringKeyOf } from "./object-literals.js";
 import { NARROW_FIRST, sideEffectFreeOptionValue, stdlibGlobalNameOf } from "../surfaces.js";
 import { isExecExceptionType, refuseExecExceptionCode } from "../builtins/errors.js";
 import { isX509Type } from "../builtins/x509.js";
+import { checkedArmExtraction } from "../coercions/unions.js";
 import { hasRuntimeStatics } from "../class-runtime-statics.js";
 import { nullProtoRecordShape, recordNullProtoTest } from "../null-prototype.js";
 import { recordMayKeepSource } from "../record-sources.js";
@@ -447,6 +451,81 @@ function hostGlobalInstanceOfAnswer(
   };
 }
 
+/** `x instanceof crypto.X509Certificate`: a statically typed certificate
+ * is one, a dynamic value answers from its handle's tag, and any other
+ * value is not one. */
+function lowerX509InstanceOf(
+  lowerer: Lowerer,
+  expr: ts.BinaryExpression,
+  loc: SrcLoc,
+): IrExpr | null {
+  const right = expr.right;
+  const isX509 =
+    (ts.isPropertyAccessExpression(right) &&
+      right.name.text === "X509Certificate" &&
+      lowerer.builtinNamespaceModuleOf(right.expression) === "crypto") ||
+    (ts.isIdentifier(right) &&
+      (() => {
+        const bi = lowerer.builtinImportOf(right);
+        return bi?.module === "crypto" && bi.member === "X509Certificate";
+      })());
+  if (!isX509) return null;
+  const value = lowerer.lowerExpr(expr.left);
+  if (isX509Type(lowerer, value.type)) return staticAnswerAfter(value, true, loc);
+  if (value.type.kind === "dyn")
+    return { kind: "libCall", fn: "crypto.x509IsDyn", args: [value], type: BOOL, loc };
+  /* A union holding a certificate (a populated certificate lookup, say):
+   * the answer reads which arm the value carries, and a dynamic arm asks
+   * its handle. */
+  if (value.type.kind === "union") {
+    const union = lowerer.unions.get(value.type.unionId);
+    if (!union) return staticAnswerAfter(value, false, loc);
+    const local = lowerer.declareHiddenLocal("%x509Test", value.type);
+    const reference = varRef(local.id, value.type, loc);
+    const tagTest = (tag: number): IrExpr => ({
+      kind: "unionIsTag",
+      unionId: union.id,
+      value: reference,
+      tag,
+      negated: false,
+      type: BOOL,
+      loc,
+    });
+    let result: IrExpr | null = null;
+    union.arms.forEach((arm, tag) => {
+      let answer: IrExpr | null = null;
+      if (isX509Type(lowerer, arm)) {
+        answer = tagTest(tag);
+      } else if (arm.kind === "dyn") {
+        const extracted = checkedArmExtraction(lowerer, reference, tag, arm, () => null);
+        if (extracted)
+          answer = {
+            kind: "logical",
+            op: "&&",
+            left: tagTest(tag),
+            right: { kind: "libCall", fn: "crypto.x509IsDyn", args: [extracted], type: BOOL, loc },
+            type: BOOL,
+            loc,
+          };
+      }
+      if (!answer) return;
+      result =
+        result === null
+          ? answer
+          : { kind: "logical", op: "||", left: result, right: answer, type: BOOL, loc };
+    });
+    if (result === null) return staticAnswerAfter(value, false, loc);
+    return {
+      kind: "seqExpr",
+      stmts: [{ kind: "varDecl", localId: local.id, init: value, loc }],
+      result,
+      type: BOOL,
+      loc,
+    };
+  }
+  return staticAnswerAfter(value, false, loc);
+}
+
 /** `x instanceof C` for a program-declared class C. When x's static
  * class and C are both in extends-hierarchies the test is dynamic — the
  * O(1) preorder-interval check against the vtable (`instanceOf` node).
@@ -500,6 +579,8 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
   }
   const arrayClassTest = lowerArrayClassInstanceOf(lowerer, expr, loc);
   if (arrayClassTest !== null) return arrayClassTest;
+  const x509Test = lowerX509InstanceOf(lowerer, expr, loc);
+  if (x509Test !== null) return x509Test;
   const webAssembly = lowerWebAssemblyInstanceof(lowerer, expr);
   if (webAssembly !== null) return webAssembly;
   refuseWebAssemblyUse(lowerer, expr.right);
@@ -2749,6 +2830,42 @@ export function lowerInGlobalObject(
  * idiom over multiple shapes), index-signature keys, class instances,
  * and dyn/unknown stay fenced. Keys are literal strings — a computed key
  * over a shape would need the runtime key table. */
+/** The statement that runs what Node evaluates for a FOLDED `in` key: the
+ * receiver of a key written as a property access and an element key's
+ * argument may run code (a call that can throw, an authorization check), and
+ * the member read itself is alias plumbing. Null when every part is a plain
+ * name, a literal or `this`. */
+function foldKeyEvaluation(lowerer: Lowerer, key: ts.Expression, loc: SrcLoc): IrStmt | null {
+  let e = key;
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  const parts: ts.Expression[] = [];
+  if (ts.isPropertyAccessExpression(e) && !e.questionDotToken) parts.push(e.expression);
+  else if (ts.isElementAccessExpression(e)) parts.push(e.expression, e.argumentExpression);
+  else parts.push(e);
+  const effectful = parts.filter((part) => !provablyEffectFree(part));
+  if (effectful.length === 0) return null;
+  const stmts: IrStmt[] = effectful.map((part) => ({
+    kind: "exprStmt" as const,
+    expr: lowerer.lowerExpr(part),
+    loc,
+  }));
+  return stmts.length === 1 ? stmts[0]! : { kind: "block", body: stmts, loc };
+}
+
+/** `expr` cannot run code: a name, a literal, `this`, or a property read off
+ * one of those. */
+function provablyEffectFree(expr: ts.Expression): boolean {
+  let e = expr;
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  if (ts.isIdentifier(e) || ts.isStringLiteralLike(e) || ts.isNumericLiteral(e)) return true;
+  if (e.kind === ts.SyntaxKind.ThisKeyword || e.kind === ts.SyntaxKind.SuperKeyword) return true;
+  if (ts.isPropertyAccessExpression(e) && !e.questionDotToken)
+    return provablyEffectFree(e.expression);
+  if (ts.isElementAccessExpression(e) && ts.isStringLiteralLike(e.argumentExpression))
+    return provablyEffectFree(e.expression);
+  return false;
+}
+
 export function lowerInExpression(
   lowerer: Lowerer,
   expr: ts.BinaryExpression,
@@ -2768,6 +2885,15 @@ export function lowerInExpression(
   if (isConsoleExpression(lowerer, expr.right)) {
     const has = consoleHasKey(lowerer, expr.left, loc);
     if (has) return has;
+  }
+  // `'ref' in stream` for a process stream value (a `const` alias included,
+  // however its annotation widens it): the stream model always answers its
+  // unconditional methods, so the check is a static true.
+  {
+    const member = processStreamMemberOf(lowerer, expr.right);
+    const key = lowerer.foldedStringKeyOf(expr.left);
+    if (member !== null && key !== null && processStreamHasMethod(member, key))
+      return { kind: "boolLit", value: true, type: BOOL, loc };
   }
   // `#name in obj` — the ergonomic brand check (ES2022) — resolves
   // before any string-key machinery: the left operand is a private
@@ -2791,6 +2917,62 @@ export function lowerInExpression(
   // instance; a literal or a name is read where the guard needs it.
   const keyNode = withoutParentheses(expr.left);
   const keyType = lowerer.mapTypeOf(lowerer.typeOf(expr.left))?.kind;
+  // `Symbol.for(<name>) in instance` where the class declares that
+  // symbol-keyed member: its prototype carries the member, so the answer is
+  // true (the receiver still evaluates first).
+  if (keyType === "symbol") {
+    const receiverIr = lowerer.mapTypeOf(lowerer.typeOf(expr.right));
+    if (receiverIr?.kind === "object") {
+      const info = lowerer.classes.get(receiverIr.className);
+      const key = classSymbolKeyOf(lowerer, expr.left);
+      const slot = key?.fieldName ?? literalRegistrySlot(lowerer, expr.left);
+      const instanceField = info !== undefined && slot !== null && info.fields.has(slot);
+      const declared =
+        info !== undefined &&
+        slot !== null &&
+        (lowerer.findMethodOn(info, slot) !== null ||
+          instanceField ||
+          (key !== null && info.symbolFields?.has(key.identity) === true));
+      if (declared) {
+        // A method lives on the class prototype, which a replaced prototype
+        // takes away (`Object.setPrototypeOf(instance, null)`), and no
+        // runtime helper answers a symbol-keyed `in`: the answer is a
+        // run-time fact, so the check refuses instead of folding a wrong
+        // true. A call or property-access receiver can hold the replaced
+        // instance too, which the name guard cannot judge, so the class-level
+        // fact decides. An instance field is an own property and survives.
+        if (!instanceField && mayReplacePrototype(lowerer, info)) {
+          // A JavaScript source defers an ordinary fence to run time, which
+          // would throw where the check runs: this one is a compile fence.
+          for (let p: ts.Node | undefined = expr.parent; p !== undefined; p = p.parent) {
+            if (!ts.isStatement(p)) continue;
+            lowerer.refuseFenceDeferral(p);
+            break;
+          }
+          lowerer.unsupported(
+            "SC1090",
+            expr,
+            "a symbol-keyed 'in' check on an instance with a replaced class prototype (for a prototype member the answer is a run-time fact)",
+          );
+        }
+        // Node evaluates the key before the receiver. The symbol and the
+        // member answer the fold, but the key expression's own effects (the
+        // receiver of a key written as a property access, an element key's
+        // argument) still run, and a call that throws there throws first.
+        const keyEffect = foldKeyEvaluation(lowerer, expr.left, loc);
+        return {
+          kind: "seqExpr",
+          stmts: [
+            ...(keyEffect === null ? [] : [keyEffect]),
+            { kind: "exprStmt", expr: lowerer.lowerExpr(expr.right), loc },
+          ],
+          result: { kind: "boolLit", value: true, type: BOOL, loc },
+          type: BOOL,
+          loc,
+        };
+      }
+    }
+  }
   if (keyType === "string" && !ts.isStringLiteralLike(keyNode) && !ts.isIdentifier(keyNode)) {
     const receiver = reprototypedReceiver(lowerer, expr.right);
     if (receiver !== null) {

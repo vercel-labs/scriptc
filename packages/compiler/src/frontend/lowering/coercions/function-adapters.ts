@@ -883,6 +883,10 @@ export function funcCoerceAdapter(
   fromT: IrType & { kind: "func" },
   toT: IrType & { kind: "func" },
   loc: SrcLoc,
+  /** The stored value never reads its call receiver (a closure whose body
+   * has no `this` lookup): the adapter may call it without a dynamic
+   * receiver, keeping the adapter static. */
+  receiverless = false,
 ): string | null {
   if (restPackingAdapterFits(lowerer, fromT, toT))
     return restPackingAdapter(lowerer, fromT, toT, loc);
@@ -1009,7 +1013,9 @@ export function funcCoerceAdapter(
   // A record result the slot's result is a structural width of.
   if (strandRet && lowerer.widthLiftPlan(fromT.ret, toT.ret)) strandRet = false;
   const checked = lowerer.coercions.checkedRetags > 0;
-  const key = `fnadapt:${typeKey(fromT)}:${typeKey(toT)}${checked ? ":checked" : ""}`;
+  const key = `fnadapt:${typeKey(fromT)}:${typeKey(toT)}${checked ? ":checked" : ""}${
+    receiverless ? ":nothis" : ""
+  }`;
   const existing = lowerer.coercions.retags.get(key);
   if (existing) return existing;
   const name = keyedHelperName(lowerer, "%fn.adapt", key);
@@ -1089,7 +1095,9 @@ export function funcCoerceAdapter(
       const call: IrExpr = {
         kind: "callValue",
         callee: { kind: "varRef", localId: "f.0", type: fromT, loc },
-        receiver: { kind: "libCall", fn: "dyn.this", args: [], type: DYN, loc },
+        ...(receiverless
+          ? {}
+          : { receiver: { kind: "libCall", fn: "dyn.this", args: [], type: DYN, loc } }),
         args,
         type: fromT.ret,
         loc,

@@ -143,6 +143,44 @@ export function jsHoldsDynObject(lowerer: Lowerer, expr: ts.Expression): boolean
   return false;
 }
 
+/** JavaScript: whether `expr` reads a RAW JavaScript value — a binding whose
+ * STORAGE is a jsval (a dynamic-tier local) or a checked-dynamic value the
+ * checker still types narrowly. Array literals and spreads answer through
+ * their elements (`[...[lane]]` has a spread element, not a binding). */
+export function jsValueStorageIsRaw(lowerer: Lowerer, expr: ts.Expression): boolean {
+  let value: ts.Expression = expr;
+  while (ts.isParenthesizedExpression(value)) value = value.expression;
+  if (ts.isIdentifier(value)) {
+    const stored = lowerer.peekLocal(value)?.type ?? lowerer.globalOf(value)?.type;
+    return stored?.kind === "jsval" || stored?.kind === "dyn";
+  }
+  if (ts.isArrayLiteralExpression(value))
+    return value.elements.nodes.some(
+      (element) =>
+        !ts.isOmittedExpression(element) &&
+        jsValueStorageIsRaw(lowerer, ts.isSpreadElement(element) ? element.expression : element),
+    );
+  if (ts.isObjectLiteralExpression(value))
+    return value.properties.nodes.some(
+      (property) =>
+        ts.isPropertyAssignment(property) && jsValueStorageIsRaw(lowerer, property.initializer),
+    );
+  const lowered = tryLowerExpression(lowerer, value);
+  return lowered?.type.kind === "jsval" || lowered?.type.kind === "dyn";
+}
+
+/** An UNCHECKED JavaScript array literal holding a raw JS value. */
+export function jsArrayHoldsRawValue(lowerer: Lowerer, expr: ts.Expression): boolean {
+  let literal: ts.Expression = expr;
+  while (ts.isParenthesizedExpression(literal)) literal = literal.expression;
+  if (!ts.isArrayLiteralExpression(literal)) return false;
+  return literal.elements.nodes.some(
+    (element) =>
+      !ts.isOmittedExpression(element) &&
+      jsValueStorageIsRaw(lowerer, ts.isSpreadElement(element) ? element.expression : element),
+  );
+}
+
 /** `derived` is `base` or extends it (`class Dog extends Animal`). */
 function classIsOrExtends(lowerer: Lowerer, derived: string, base: string): boolean {
   for (let info = lowerer.classes.get(derived) ?? null; info; info = info.base) {
@@ -261,6 +299,26 @@ export function lowerArrayLiteral(
     ? lowerer.typeOf(expr)
     : (ctxType ?? lowerer.typeOf(expr));
   let mapped = expected ?? lowerer.mapTypeOf(tsType);
+  // An UNCHECKED JavaScript array literal holding a raw JS value builds
+  // checked-dynamic REGARDLESS of the destination: an expected type here is
+  // the checker's inference for an unannotated binding (`var lane = u.lane
+  // & -1; lane = u.cb; var arr = [lane]` keeps `lane` a number), and
+  // honoring it converts the element on the way in — throwing where Node
+  // stores it. This is the ONE element rule not gated on `expected`; the
+  // rules below keep their gates for TypeScript and checked JavaScript.
+  // A literal already building AT a checked-dynamic element destination
+  // (the spread builder's `arrayOf(DYN)` call below) coerces every element
+  // at that boundary; re-applying the rule to it would re-enter this
+  // function forever for a spread of a raw value.
+  const buildingDynElements = expected?.kind === "array" && expected.elem.kind === "dyn";
+  if (
+    !buildingDynElements &&
+    isJsSourceFile(ts.getSourceFileOfNode(expr)) &&
+    !lowerer.checkedJsFile(ts.getSourceFileOfNode(expr)) &&
+    mapped?.kind !== "dyn" &&
+    jsArrayHoldsRawValue(lowerer, expr)
+  )
+    mapped = DYN;
   if (expected === undefined && ctxType === undefined && emptyNeverLiteral(lowerer, expr))
     mapped = arrayOf(unitOnlyUnion(lowerer.unions));
   // The empty array of a property (`content: []`) is built as the array

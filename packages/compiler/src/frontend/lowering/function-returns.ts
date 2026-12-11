@@ -249,11 +249,23 @@ export function producesConstructor(lowerer: Lowerer, type: ts.Type): boolean {
 /** Whether a return of `decl` itself (not of a nested function) is a bare
  * read of a JavaScript variable whose writes the checker does not
  * constrain. A string that is only appended to stays a string. */
-function returnsOpenJsBinding(lowerer: Lowerer, decl: ts.SignatureDeclaration): boolean {
+export function returnsOpenJsBinding(lowerer: Lowerer, decl: ts.SignatureDeclaration): boolean {
   let open = false;
   const opens = (value: ts.Expression | undefined): boolean => {
     while (value && ts.isParenthesizedExpression(value)) value = value.expression;
-    if (!value || !ts.isIdentifier(value)) return false;
+    if (!value) return false;
+    // A literal answers what it holds: an array or object literal whose
+    // element is such a binding (`return [lane]`) answers that value too.
+    if (ts.isArrayLiteralExpression(value))
+      return value.elements.nodes.some(
+        (element) =>
+          !ts.isSpreadElement(element) && !ts.isOmittedExpression(element) && opens(element),
+      );
+    if (ts.isObjectLiteralExpression(value))
+      return value.properties.nodes.some(
+        (property) => ts.isPropertyAssignment(property) && opens(property.initializer),
+      );
+    if (!ts.isIdentifier(value)) return false;
     const binding = lowerer.resolveValueSymbol(value)?.valueDeclaration;
     return (
       binding !== undefined &&

@@ -11,6 +11,7 @@ import {
   planRecordUnionWrap,
   buildRecordUnionWrap,
   type UnionClassRoute,
+  type UnionRetagArm,
 } from "../union-retag.js";
 import { InternalCompilerError } from "../../../errors.js";
 import * as ts from "../../ts7/adapter.js";
@@ -376,6 +377,53 @@ export function recordUnionRouteHelper(
       lowerer.applyWidthLift(lift, value, dst, loc),
     ),
   );
+  return name;
+}
+
+/** Retags a union with one record arm (plus units) whose site checker type
+ * proves the record arm belongs to `ownerTag` of the discriminated destination
+ * union rather than the structurally identical arm `identity`. */
+export function discriminatedSingleArmRetagHelper(
+  lowerer: Lowerer,
+  fromId: string,
+  toId: string,
+  recTag: number,
+  ownerTag: number,
+  loc: SrcLoc,
+): string | null {
+  const from = lowerer.unions.get(fromId);
+  const to = lowerer.unions.get(toId);
+  if (!from || !to) return null;
+  const source = from.arms[recTag];
+  const target = to.arms[ownerTag];
+  if (!source || !target) return null;
+  const lift = armWidthLift(lowerer, source, target);
+  if (!lift) return null;
+  const plan: UnionRetagArm[] = from.arms.map((arm, tag) => {
+    if (tag === recTag) return { kind: "direct", route: { tag: ownerTag, lift, values: [] } };
+    if (!isUnitType(arm)) return { kind: "trap" };
+    const id = to.arms.findIndex((candidate) => typeEquals(candidate, arm));
+    return id < 0
+      ? { kind: "trap" }
+      : { kind: "direct", route: { tag: id, lift: { how: "copy" }, values: [] } };
+  });
+  const key = `${fromId}:${toId}:arm:${recTag}>${ownerTag}`;
+  const existing = lowerer.coercions.retags.get(key);
+  const name = existing ?? keyedHelperName(lowerer, ROUTING_HELPERS.retag, key);
+  if (!existing) {
+    lowerer.coercions.retags.set(key, name);
+    lowerer.liftedFns.push(
+      buildUnionRetag(
+        name,
+        from,
+        to,
+        plan,
+        loc,
+        (armLift, value, dst) => lowerer.applyWidthLift(armLift, value, dst, loc),
+        (type) => lowerer.fmt(type),
+      ),
+    );
+  }
   return name;
 }
 

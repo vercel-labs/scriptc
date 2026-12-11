@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/bound-function-own-has-instance.js"
+ ],
+ "diags": []
+}

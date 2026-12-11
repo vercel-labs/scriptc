@@ -1,0 +1,17 @@
+symbol-accessor-record.ts:11:22 - error SC2009: values of type 'Boxed' cannot be compiled: the record shape is supported, but its member '[brand]' has no record slot (an accessor or a symbol key)
+
+  10 | }
+  11 | export function read(box: Boxed): number {
+     |                      ^~~
+  12 |   return box.value + box[brand];
+
+  hint: the outer shape is supported — the named component is the blocker; restate it inside the compilable set (number, string, boolean, arrays, Maps, Sets, RegExp, functions, classes, records, unions of those, and 'unknown')
+
+symbol-accessor-record.ts:14:13 - error SC2004: uses of 'read' inherit the blocker on its declaration
+
+  13 | }
+  14 | console.log(read({ value: 1 } as Boxed));
+     |             ^~~~
+  15 | 
+
+  hint: the declaration of 'read' did not compile — fix the diagnostic reported there and these sites clear with it

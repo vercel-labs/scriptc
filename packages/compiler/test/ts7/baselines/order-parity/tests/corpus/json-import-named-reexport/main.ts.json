@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/json-import-named-reexport/main.ts"
+ ],
+ "diags": []
+}

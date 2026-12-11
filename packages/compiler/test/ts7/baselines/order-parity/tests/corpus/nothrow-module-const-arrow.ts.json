@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/nothrow-module-const-arrow.ts"
+ ],
+ "diags": []
+}

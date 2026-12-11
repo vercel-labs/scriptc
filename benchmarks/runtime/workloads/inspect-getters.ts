@@ -1,9 +1,10 @@
 // util.inspect over records that carry accessor properties, with the
 // getters option running them: renders of a fixed table of rows whose
 // getters answer a number, a string and a small record, accumulating the
-// rendered length. A throwing getter is left out: the thrown value renders
-// through the checked-dynamic walk, whose symbols would move the workload
-// off the static tier.
+// rendered length. Invoking a getter stays inside the inspect unit, which
+// links no dynamic-tier symbol, so the zero-cost gate does not list this
+// workload as dynamic; a throwing getter is left out because its thrown
+// value would add rendering the workload does not measure.
 import { inspect } from "node:util";
 
 interface Row {

@@ -5,7 +5,7 @@ import type { IrReader, IrWriter } from "./codec.js";
 
 /** A digest of the coders below: an encoding written with other coders is
  * refused instead of misread, also after a change that keeps IR_VERSION. */
-export const IR_CODEC_LAYOUT = "2e82635a4a0f1071";
+export const IR_CODEC_LAYOUT = "a9c58ffc08eb3a7d";
 
 /** Writes `mod` field by field (codec.ts describes the bytes). */
 export function encodeIrModule(w: IrWriter, mod: IrModule): void {
@@ -118,7 +118,7 @@ const KEYS90: readonly string[] = ["kind","obj","shapeId","key","value","overflo
 const KEYS91: readonly string[] = ["kind","obj","shapeId","field","value","loc"];
 const KEYS92: readonly string[] = ["kind","localId","loc"];
 const KEYS93: readonly string[] = ["kind","value","awaited","loc"];
-const KEYS94: readonly string[] = ["kind","code","message","guarded","loc"];
+const KEYS94: readonly string[] = ["kind","code","message","guarded","errorClass","loc"];
 const KEYS95: readonly string[] = ["kind","disc","cases","labels","loc"];
 const KEYS96: readonly string[] = ["kind","value","loc"];
 const KEYS97: readonly string[] = ["kind","tryBody","catchBody","catchLocalId","dropFinallyErrors","finallyBody","suppressFinallyErrors","loc"];
@@ -239,17 +239,18 @@ const KEYS211: readonly string[] = ["returnType"];
 const KEYS212: readonly string[] = ["test","body"];
 const KEYS213: readonly string[] = ["field","globalId"];
 const KEYS214: readonly string[] = ["field","wellKnown"];
-const KEYS215: readonly string[] = ["tag","values"];
-const KEYS216: readonly string[] = ["context"];
-const KEYS217: readonly string[] = ["callback"];
+const KEYS215: readonly string[] = ["field","registry"];
+const KEYS216: readonly string[] = ["tag","values"];
+const KEYS217: readonly string[] = ["context"];
 const KEYS218: readonly string[] = ["callback"];
-const KEYS219: readonly string[] = ["arg","what"];
-const KEYS220: readonly string[] = ["key","value"];
+const KEYS219: readonly string[] = ["callback"];
+const KEYS220: readonly string[] = ["arg","what"];
 const KEYS221: readonly string[] = ["key","value"];
-const KEYS222: readonly string[] = ["name","value"];
-const KEYS223: readonly string[] = ["name","value","overflow"];
-const KEYS224: readonly string[] = ["id","params","returns","lifetime","invoke"];
-const KEYS225: readonly string[] = ["release","params","returns"];
+const KEYS222: readonly string[] = ["key","value"];
+const KEYS223: readonly string[] = ["name","value"];
+const KEYS224: readonly string[] = ["name","value","overflow"];
+const KEYS225: readonly string[] = ["id","params","returns","lifetime","invoke"];
+const KEYS226: readonly string[] = ["release","params","returns"];
 
 function encIrModule(w: IrWriter, v: IrModule): void {
   w.keys(Object.keys(v), KEYS0);
@@ -2304,6 +2305,11 @@ function encIrStmt(w: IrWriter, v: IrStmt): void {
         w.byte(1);
         w.bool(v.guarded);
       }
+      if (v.errorClass === undefined) w.byte(0);
+      else {
+        w.byte(1);
+        w.str(v.errorClass);
+      }
       encSrcLoc(w, v.loc);
       return;
     }
@@ -2557,8 +2563,9 @@ function decIrStmt(r: IrReader): IrStmt {
       const f0 = r.str();
       const f1 = r.str();
       const f2 = r.tag(2, "IrFunction.body[]<runtimeFence>.guarded") === 0 ? undefined : (r.bool() as NonNullable<Extract<IrStmt, { kind: "runtimeFence" }>["guarded"]>);
-      const f3 = decSrcLoc(r);
-      const o: Extract<IrStmt, { kind: "runtimeFence" }> = { kind: "runtimeFence", code: f0, message: f1, ...(f2 !== undefined ? { guarded: f2 } : {}), loc: f3 };
+      const f3 = r.tag(2, "IrFunction.body[]<runtimeFence>.errorClass") === 0 ? undefined : (r.str() as NonNullable<Extract<IrStmt, { kind: "runtimeFence" }>["errorClass"]>);
+      const f4 = decSrcLoc(r);
+      const o: Extract<IrStmt, { kind: "runtimeFence" }> = { kind: "runtimeFence", code: f0, message: f1, ...(f2 !== undefined ? { guarded: f2 } : {}), ...(f3 !== undefined ? { errorClass: f3 } : {}), loc: f4 };
       return o;
     }
     case 22: {
@@ -4951,6 +4958,11 @@ function encT60(w: IrWriter, v: NonNullable<NonNullable<IrClassDef["symbolFields
     encT79(w, v as Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { wellKnown: unknown }>);
     return;
   }
+  if (typeof v === "object" && "registry" in v) {
+    w.length(2);
+    encT80(w, v as Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { registry: unknown }>);
+    return;
+  }
   throw new Error("IR codec: no arm of T60 matches");
 }
 function decT60(r: IrReader): NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]> {
@@ -4959,6 +4971,8 @@ function decT60(r: IrReader): NonNullable<NonNullable<IrClassDef["symbolFields"]
       return decT78(r) as NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>;
     case 1:
       return decT79(r) as NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>;
+    case 2:
+      return decT80(r) as NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>;
   }
   throw new Error("IR codec: invalid T60 arm");
 }
@@ -4996,13 +5010,13 @@ function decIrRecordField(r: IrReader): IrRecordField {
 function encT63(w: IrWriter, v: NonNullable<IrUnionDiscriminant["cases"]>): void {
   w.length(v.length);
   for (const item of v) {
-    encT80(w, item);
+    encT81(w, item);
   }
 }
 function decT63(r: IrReader): NonNullable<IrUnionDiscriminant["cases"]> {
   const length = r.length();
   const out: NonNullable<IrUnionDiscriminant["cases"]>[number][] = [];
-  for (let i = 0; i < length; i++) out.push(decT80(r));
+  for (let i = 0; i < length; i++) out.push(decT81(r));
   return out;
 }
 
@@ -5123,26 +5137,26 @@ function decT69(r: IrReader): NonNullable<Extract<IrExpr, { kind: "arrIntrinsic"
 function encT70(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "dynCall" }>["spreads"]>): void {
   w.length(v.length);
   for (const item of v) {
-    encT84(w, item);
+    encT85(w, item);
   }
 }
 function decT70(r: IrReader): NonNullable<Extract<IrExpr, { kind: "dynCall" }>["spreads"]> {
   const length = r.length();
   const out: NonNullable<Extract<IrExpr, { kind: "dynCall" }>["spreads"]>[number][] = [];
-  for (let i = 0; i < length; i++) out.push(decT84(r));
+  for (let i = 0; i < length; i++) out.push(decT85(r));
   return out;
 }
 
 function encT71(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "dynObjLit" }>["fields"]>): void {
   w.length(v.length);
   for (const item of v) {
-    encT85(w, item);
+    encT86(w, item);
   }
 }
 function decT71(r: IrReader): NonNullable<Extract<IrExpr, { kind: "dynObjLit" }>["fields"]> {
   const length = r.length();
   const out: NonNullable<Extract<IrExpr, { kind: "dynObjLit" }>["fields"]>[number][] = [];
-  for (let i = 0; i < length; i++) out.push(decT85(r));
+  for (let i = 0; i < length; i++) out.push(decT86(r));
   return out;
 }
 
@@ -5169,39 +5183,39 @@ function decT72(r: IrReader): NonNullable<Extract<IrExpr, { kind: "libCall" }>["
 function encT73(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "mapNew" }>["seed"]>): void {
   w.length(v.length);
   for (const item of v) {
-    encT86(w, item);
+    encT87(w, item);
   }
 }
 function decT73(r: IrReader): NonNullable<Extract<IrExpr, { kind: "mapNew" }>["seed"]> {
   const length = r.length();
   const out: NonNullable<Extract<IrExpr, { kind: "mapNew" }>["seed"]>[number][] = [];
-  for (let i = 0; i < length; i++) out.push(decT86(r));
+  for (let i = 0; i < length; i++) out.push(decT87(r));
   return out;
 }
 
 function encT74(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "recordClone" }>["overrides"]>): void {
   w.length(v.length);
   for (const item of v) {
-    encT87(w, item);
+    encT88(w, item);
   }
 }
 function decT74(r: IrReader): NonNullable<Extract<IrExpr, { kind: "recordClone" }>["overrides"]> {
   const length = r.length();
   const out: NonNullable<Extract<IrExpr, { kind: "recordClone" }>["overrides"]>[number][] = [];
-  for (let i = 0; i < length; i++) out.push(decT87(r));
+  for (let i = 0; i < length; i++) out.push(decT88(r));
   return out;
 }
 
 function encT75(w: IrWriter, v: NonNullable<Extract<IrExpr, { kind: "recordLit" }>["fields"]>): void {
   w.length(v.length);
   for (const item of v) {
-    encT88(w, item);
+    encT89(w, item);
   }
 }
 function decT75(r: IrReader): NonNullable<Extract<IrExpr, { kind: "recordLit" }>["fields"]> {
   const length = r.length();
   const out: NonNullable<Extract<IrExpr, { kind: "recordLit" }>["fields"]>[number][] = [];
-  for (let i = 0; i < length; i++) out.push(decT88(r));
+  for (let i = 0; i < length; i++) out.push(decT89(r));
   return out;
 }
 
@@ -5255,20 +5269,32 @@ function decT79(r: IrReader): Extract<NonNullable<NonNullable<IrClassDef["symbol
   return o;
 }
 
-function encT80(w: IrWriter, v: NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>): void {
+function encT80(w: IrWriter, v: Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { registry: unknown }>): void {
   w.keys(Object.keys(v), KEYS215);
-  w.num(v.tag);
-  encT89(w, v.values);
+  w.str(v.field);
+  w.str(v.registry);
 }
-function decT80(r: IrReader): NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]> {
+function decT80(r: IrReader): Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { registry: unknown }> {
+  const f0 = r.str();
+  const f1 = r.str();
+  const o: Extract<NonNullable<NonNullable<IrClassDef["symbolFields"]>[number]>, { registry: unknown }> = { field: f0, registry: f1 };
+  return o;
+}
+
+function encT81(w: IrWriter, v: NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>): void {
+  w.keys(Object.keys(v), KEYS216);
+  w.num(v.tag);
+  encT90(w, v.values);
+}
+function decT81(r: IrReader): NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]> {
   const f0 = r.num();
-  const f1 = decT89(r);
+  const f1 = decT90(r);
   const o: NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]> = { tag: f0, values: f1 };
   return o;
 }
 
 function encIrFfiContextParam(w: IrWriter, v: IrFfiContextParam): void {
-  w.keys(Object.keys(v), KEYS216);
+  w.keys(Object.keys(v), KEYS217);
   w.str(v.context);
 }
 function decIrFfiContextParam(r: IrReader): IrFfiContextParam {
@@ -5278,75 +5304,75 @@ function decIrFfiContextParam(r: IrReader): IrFfiContextParam {
 }
 
 function encIrFfiCallbackParam(w: IrWriter, v: IrFfiCallbackParam): void {
-  w.keys(Object.keys(v), KEYS217);
-  encT90(w, v.callback);
+  w.keys(Object.keys(v), KEYS218);
+  encT91(w, v.callback);
 }
 function decIrFfiCallbackParam(r: IrReader): IrFfiCallbackParam {
-  const f0 = decT90(r);
+  const f0 = decT91(r);
   const o: IrFfiCallbackParam = { callback: f0 };
   return o;
 }
 
 function encIrFfiReleaseParam(w: IrWriter, v: IrFfiReleaseParam): void {
-  w.keys(Object.keys(v), KEYS218);
-  encT91(w, v.callback);
+  w.keys(Object.keys(v), KEYS219);
+  encT92(w, v.callback);
 }
 function decIrFfiReleaseParam(r: IrReader): IrFfiReleaseParam {
-  const f0 = decT91(r);
+  const f0 = decT92(r);
   const o: IrFfiReleaseParam = { callback: f0 };
   return o;
 }
 
-function encT84(w: IrWriter, v: NonNullable<NonNullable<Extract<IrExpr, { kind: "dynCall" }>["spreads"]>[number]>): void {
-  w.keys(Object.keys(v), KEYS219);
+function encT85(w: IrWriter, v: NonNullable<NonNullable<Extract<IrExpr, { kind: "dynCall" }>["spreads"]>[number]>): void {
+  w.keys(Object.keys(v), KEYS220);
   w.num(v.arg);
   w.str(v.what);
 }
-function decT84(r: IrReader): NonNullable<NonNullable<Extract<IrExpr, { kind: "dynCall" }>["spreads"]>[number]> {
+function decT85(r: IrReader): NonNullable<NonNullable<Extract<IrExpr, { kind: "dynCall" }>["spreads"]>[number]> {
   const f0 = r.num();
   const f1 = r.str();
   const o: NonNullable<NonNullable<Extract<IrExpr, { kind: "dynCall" }>["spreads"]>[number]> = { arg: f0, what: f1 };
   return o;
 }
 
-function encT85(w: IrWriter, v: NonNullable<NonNullable<Extract<IrExpr, { kind: "dynObjLit" }>["fields"]>[number]>): void {
-  w.keys(Object.keys(v), KEYS220);
+function encT86(w: IrWriter, v: NonNullable<NonNullable<Extract<IrExpr, { kind: "dynObjLit" }>["fields"]>[number]>): void {
+  w.keys(Object.keys(v), KEYS221);
   encIrExpr(w, v.key);
   encIrExpr(w, v.value);
 }
-function decT85(r: IrReader): NonNullable<NonNullable<Extract<IrExpr, { kind: "dynObjLit" }>["fields"]>[number]> {
+function decT86(r: IrReader): NonNullable<NonNullable<Extract<IrExpr, { kind: "dynObjLit" }>["fields"]>[number]> {
   const f0 = decIrExpr(r);
   const f1 = decIrExpr(r);
   const o: NonNullable<NonNullable<Extract<IrExpr, { kind: "dynObjLit" }>["fields"]>[number]> = { key: f0, value: f1 };
   return o;
 }
 
-function encT86(w: IrWriter, v: NonNullable<NonNullable<Extract<IrExpr, { kind: "mapNew" }>["seed"]>[number]>): void {
-  w.keys(Object.keys(v), KEYS221);
+function encT87(w: IrWriter, v: NonNullable<NonNullable<Extract<IrExpr, { kind: "mapNew" }>["seed"]>[number]>): void {
+  w.keys(Object.keys(v), KEYS222);
   encIrExpr(w, v.key);
   encIrExpr(w, v.value);
 }
-function decT86(r: IrReader): NonNullable<NonNullable<Extract<IrExpr, { kind: "mapNew" }>["seed"]>[number]> {
+function decT87(r: IrReader): NonNullable<NonNullable<Extract<IrExpr, { kind: "mapNew" }>["seed"]>[number]> {
   const f0 = decIrExpr(r);
   const f1 = decIrExpr(r);
   const o: NonNullable<NonNullable<Extract<IrExpr, { kind: "mapNew" }>["seed"]>[number]> = { key: f0, value: f1 };
   return o;
 }
 
-function encT87(w: IrWriter, v: NonNullable<NonNullable<Extract<IrExpr, { kind: "recordClone" }>["overrides"]>[number]>): void {
-  w.keys(Object.keys(v), KEYS222);
+function encT88(w: IrWriter, v: NonNullable<NonNullable<Extract<IrExpr, { kind: "recordClone" }>["overrides"]>[number]>): void {
+  w.keys(Object.keys(v), KEYS223);
   w.str(v.name);
   encIrExpr(w, v.value);
 }
-function decT87(r: IrReader): NonNullable<NonNullable<Extract<IrExpr, { kind: "recordClone" }>["overrides"]>[number]> {
+function decT88(r: IrReader): NonNullable<NonNullable<Extract<IrExpr, { kind: "recordClone" }>["overrides"]>[number]> {
   const f0 = r.str();
   const f1 = decIrExpr(r);
   const o: NonNullable<NonNullable<Extract<IrExpr, { kind: "recordClone" }>["overrides"]>[number]> = { name: f0, value: f1 };
   return o;
 }
 
-function encT88(w: IrWriter, v: NonNullable<NonNullable<Extract<IrExpr, { kind: "recordLit" }>["fields"]>[number]>): void {
-  w.keys(Object.keys(v), KEYS223);
+function encT89(w: IrWriter, v: NonNullable<NonNullable<Extract<IrExpr, { kind: "recordLit" }>["fields"]>[number]>): void {
+  w.keys(Object.keys(v), KEYS224);
   w.str(v.name);
   encIrExpr(w, v.value);
   if (v.overflow === undefined) w.byte(0);
@@ -5355,7 +5381,7 @@ function encT88(w: IrWriter, v: NonNullable<NonNullable<Extract<IrExpr, { kind: 
     w.bool(v.overflow);
   }
 }
-function decT88(r: IrReader): NonNullable<NonNullable<Extract<IrExpr, { kind: "recordLit" }>["fields"]>[number]> {
+function decT89(r: IrReader): NonNullable<NonNullable<Extract<IrExpr, { kind: "recordLit" }>["fields"]>[number]> {
   const f0 = r.str();
   const f1 = decIrExpr(r);
   const f2 = r.tag(2, "IrFunction.body[]<arrayDelete>.arr<recordLit>.fields[].overflow") === 0 ? undefined : (r.bool() as NonNullable<NonNullable<NonNullable<Extract<IrExpr, { kind: "recordLit" }>["fields"]>[number]>["overflow"]>);
@@ -5363,30 +5389,30 @@ function decT88(r: IrReader): NonNullable<NonNullable<Extract<IrExpr, { kind: "r
   return o;
 }
 
-function encT89(w: IrWriter, v: NonNullable<NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>["values"]>): void {
+function encT90(w: IrWriter, v: NonNullable<NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>["values"]>): void {
   w.length(v.length);
   for (const item of v) {
-    encT92(w, item);
+    encT93(w, item);
   }
 }
-function decT89(r: IrReader): NonNullable<NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>["values"]> {
+function decT90(r: IrReader): NonNullable<NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>["values"]> {
   const length = r.length();
   const out: NonNullable<NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>["values"]>[number][] = [];
-  for (let i = 0; i < length; i++) out.push(decT92(r));
+  for (let i = 0; i < length; i++) out.push(decT93(r));
   return out;
 }
 
-function encT90(w: IrWriter, v: NonNullable<IrFfiCallbackParam["callback"]>): void {
-  w.keys(Object.keys(v), KEYS224);
+function encT91(w: IrWriter, v: NonNullable<IrFfiCallbackParam["callback"]>): void {
+  w.keys(Object.keys(v), KEYS225);
   w.str(v.id);
-  encT93(w, v.params);
+  encT94(w, v.params);
   w.str(v.returns);
   w.str(v.lifetime);
   w.str(v.invoke);
 }
-function decT90(r: IrReader): NonNullable<IrFfiCallbackParam["callback"]> {
+function decT91(r: IrReader): NonNullable<IrFfiCallbackParam["callback"]> {
   const f0 = r.str();
-  const f1 = decT93(r);
+  const f1 = decT94(r);
   const f2 = (r.str() as NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["returns"]>);
   const f3 = (r.str() as NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["lifetime"]>);
   const f4 = (r.str() as NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["invoke"]>);
@@ -5394,21 +5420,21 @@ function decT90(r: IrReader): NonNullable<IrFfiCallbackParam["callback"]> {
   return o;
 }
 
-function encT91(w: IrWriter, v: NonNullable<IrFfiReleaseParam["callback"]>): void {
-  w.keys(Object.keys(v), KEYS225);
+function encT92(w: IrWriter, v: NonNullable<IrFfiReleaseParam["callback"]>): void {
+  w.keys(Object.keys(v), KEYS226);
   w.str(v.release);
-  encT93(w, v.params);
+  encT94(w, v.params);
   w.str(v.returns);
 }
-function decT91(r: IrReader): NonNullable<IrFfiReleaseParam["callback"]> {
+function decT92(r: IrReader): NonNullable<IrFfiReleaseParam["callback"]> {
   const f0 = r.str();
-  const f1 = decT93(r);
+  const f1 = decT94(r);
   const f2 = (r.str() as NonNullable<NonNullable<IrFfiReleaseParam["callback"]>["returns"]>);
   const o: NonNullable<IrFfiReleaseParam["callback"]> = { release: f0, params: f1, returns: f2 };
   return o;
 }
 
-function encT92(w: IrWriter, v: NonNullable<NonNullable<NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>["values"]>[number]>): void {
+function encT93(w: IrWriter, v: NonNullable<NonNullable<NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>["values"]>[number]>): void {
   if (typeof v === "string") {
     w.length(0);
     w.str(v);
@@ -5424,9 +5450,9 @@ function encT92(w: IrWriter, v: NonNullable<NonNullable<NonNullable<NonNullable<
     w.bool(v);
     return;
   }
-  throw new Error("IR codec: no arm of T92 matches");
+  throw new Error("IR codec: no arm of T93 matches");
 }
-function decT92(r: IrReader): NonNullable<NonNullable<NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>["values"]>[number]> {
+function decT93(r: IrReader): NonNullable<NonNullable<NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>["values"]>[number]> {
   switch (r.length()) {
     case 0:
       return r.str() as NonNullable<NonNullable<NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>["values"]>[number]>;
@@ -5435,23 +5461,23 @@ function decT92(r: IrReader): NonNullable<NonNullable<NonNullable<NonNullable<Ir
     case 2:
       return r.bool() as NonNullable<NonNullable<NonNullable<NonNullable<IrUnionDiscriminant["cases"]>[number]>["values"]>[number]>;
   }
-  throw new Error("IR codec: invalid T92 arm");
+  throw new Error("IR codec: invalid T93 arm");
 }
 
-function encT93(w: IrWriter, v: NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["params"]>): void {
+function encT94(w: IrWriter, v: NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["params"]>): void {
   w.length(v.length);
   for (const item of v) {
-    encT94(w, item);
+    encT95(w, item);
   }
 }
-function decT93(r: IrReader): NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["params"]> {
+function decT94(r: IrReader): NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["params"]> {
   const length = r.length();
   const out: NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["params"]>[number][] = [];
-  for (let i = 0; i < length; i++) out.push(decT94(r));
+  for (let i = 0; i < length; i++) out.push(decT95(r));
   return out;
 }
 
-function encT94(w: IrWriter, v: NonNullable<NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["params"]>[number]>): void {
+function encT95(w: IrWriter, v: NonNullable<NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["params"]>[number]>): void {
   if (typeof v === "string") {
     w.length(0);
     w.str(v);
@@ -5462,14 +5488,14 @@ function encT94(w: IrWriter, v: NonNullable<NonNullable<NonNullable<IrFfiCallbac
     encIrFfiContextParam(w, v as Exclude<NonNullable<NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["params"]>[number]>, string | number | boolean | readonly unknown[]>);
     return;
   }
-  throw new Error("IR codec: no arm of T94 matches");
+  throw new Error("IR codec: no arm of T95 matches");
 }
-function decT94(r: IrReader): NonNullable<NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["params"]>[number]> {
+function decT95(r: IrReader): NonNullable<NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["params"]>[number]> {
   switch (r.length()) {
     case 0:
       return r.str() as NonNullable<NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["params"]>[number]>;
     case 1:
       return decIrFfiContextParam(r) as NonNullable<NonNullable<NonNullable<IrFfiCallbackParam["callback"]>["params"]>[number]>;
   }
-  throw new Error("IR codec: invalid T94 arm");
+  throw new Error("IR codec: invalid T95 arm");
 }

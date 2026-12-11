@@ -2,6 +2,8 @@ import * as ts from "../../ts7/adapter.js";
 import { type Lowerer } from "../lowerer.js";
 import { locOf } from "../../program.js";
 import { BOOL, DYN, F64, type IrExpr, STRING, type SrcLoc } from "../../../ir/ir.js";
+import { dynArgumentPack } from "../call-arguments.js";
+import { dynUndefinedExpr } from "../../../ir/build.js";
 import { lowerOptionalArgument } from "../optional-arguments.js";
 
 const OPERATIONS = [
@@ -26,6 +28,68 @@ export function lowerAtomicsCall(
   const member = lowerer.stdlibGlobalMember(access, "Atomics");
   if (member === null) return null;
   const loc = locOf(call);
+  if (member === "isLockFree") {
+    /* Node applies ToNumber to the first argument — a missing argument is
+     * undefined — and ignores the rest. Every argument still evaluates once,
+     * in source order, and a spread contributes its elements. ToNumber is
+     * the checked-dynamic conversion the function-value form uses, so a
+     * numeric string, a boolean, null and a valueOf object answer as they do
+     * there, and a BigInt throws Node's TypeError. */
+    const { stmts, pack } = dynArgumentPack(lowerer, call.arguments.nodes, loc, {});
+    const sizeArg = lowerer.declareHiddenLocal("%atomicsSizeArg", DYN);
+    stmts.push({
+      kind: "varDecl",
+      localId: sizeArg.id,
+      init: {
+        kind: "ternary",
+        cond: {
+          kind: "bin",
+          op: ">",
+          left: { kind: "libCall", fn: "dyn.arrLen", args: [pack()], type: F64, loc },
+          right: { kind: "numLit", value: 0, type: F64, loc },
+          type: BOOL,
+          loc,
+        },
+        then: {
+          kind: "libCall",
+          fn: "dyn.arrAt",
+          args: [pack(), { kind: "numLit", value: 0, type: F64, loc }],
+          type: DYN,
+          loc,
+        },
+        else_: dynUndefinedExpr(loc),
+        type: DYN,
+        loc,
+      },
+      loc,
+    });
+    const local = lowerer.declareHiddenLocal("%atomicsSize", F64);
+    stmts.push({
+      kind: "varDecl",
+      localId: local.id,
+      init: {
+        kind: "libCall",
+        fn: "dyn.toNumberCoerce",
+        args: [{ kind: "varRef", localId: sizeArg.id, type: DYN, loc }],
+        type: F64,
+        loc,
+      },
+      loc,
+    });
+    const size = (): IrExpr => ({ kind: "varRef", localId: local.id, type: F64, loc });
+    const eq = (value: number): IrExpr => ({
+      kind: "bin",
+      op: "===",
+      left: size(),
+      right: { kind: "numLit", value, type: F64, loc },
+      type: BOOL,
+      loc,
+    });
+    let answer = eq(1);
+    for (const value of [2, 4, 8])
+      answer = { kind: "logical", op: "||", left: answer, right: eq(value), type: BOOL, loc };
+    return { kind: "seqExpr", stmts, result: answer, type: BOOL, loc };
+  }
   const operation = OPERATIONS.indexOf(member);
   if (operation < 0 && member !== "wait" && member !== "notify") {
     lowerer.noLowering(
@@ -110,9 +174,59 @@ export function lowerAtomicsCall(
 
 /** The Atomics members with untyped forms, as function values: each
  * argument converts with ToNumber, and a missing notify count or wait
- * timeout is Infinity, as in the call form. Null for isLockFree, waitAsync
- * and pause, which have no lowering. */
+ * timeout is Infinity, as in the call form. Null for waitAsync and pause,
+ * which have no lowering. */
 export function atomicsMemberValue(lowerer: Lowerer, member: string, loc: SrcLoc): IrExpr | null {
+  if (member === "isLockFree") {
+    const name = "%builtin.Atomics.isLockFree";
+    if (lowerer.liftedFnNamed(name) === undefined) {
+      /* ToNumber runs once: the argument's valueOf is observable, and the
+       * comparisons below test the converted value, not a fresh conversion
+       * of the argument each time. */
+      const sizeLocal = { id: "size.0", name: "size", type: F64, mutable: false };
+      const size = (): IrExpr => ({ kind: "varRef", localId: sizeLocal.id, type: F64, loc });
+      const eq = (value: number): IrExpr => ({
+        kind: "bin",
+        op: "===",
+        left: size(),
+        right: { kind: "numLit", value, type: F64, loc },
+        type: BOOL,
+        loc,
+      });
+      let answer = eq(1);
+      for (const value of [2, 4, 8])
+        answer = { kind: "logical", op: "||", left: answer, right: eq(value), type: BOOL, loc };
+      lowerer.liftedFns.push({
+        name,
+        params: [{ localId: "p.0", name: "p0", type: DYN }],
+        returnType: BOOL,
+        locals: [{ id: "p.0", name: "p0", type: DYN, mutable: false }, sizeLocal],
+        body: [
+          {
+            kind: "varDecl",
+            localId: sizeLocal.id,
+            init: {
+              kind: "libCall",
+              fn: "dyn.toNumberCoerce",
+              args: [{ kind: "varRef", localId: "p.0", type: DYN, loc }],
+              type: F64,
+              loc,
+            },
+            loc,
+          },
+          { kind: "return", value: answer, loc },
+        ],
+        loc,
+      });
+    }
+    return {
+      kind: "closure",
+      fnName: name,
+      captures: [],
+      type: { kind: "func", params: [DYN], ret: BOOL },
+      loc,
+    };
+  }
   const operation = OPERATIONS.indexOf(member);
   if (operation < 0 && member !== "wait" && member !== "notify") return null;
   // Node's length: the parameters each member declares.

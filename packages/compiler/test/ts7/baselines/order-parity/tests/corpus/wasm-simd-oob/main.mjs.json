@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/wasm-simd-oob/main.mjs"
+ ],
+ "diags": []
+}

@@ -25,47 +25,60 @@ const recordingChecks = (completed: string[]) =>
     ]),
   );
 
-test("CI partitions both bootstrap lanes without dropping or duplicating phase contracts", async () => {
+test("CI partitions each bootstrap lane into one phase per job without dropping or duplicating", async () => {
   const workflow = load(
     readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8"),
   ) as {
-    jobs: {
-      bootstrap: {
-        strategy: { matrix: { include: { flavor: string; phase: string }[] } };
+    jobs: Record<
+      string,
+      {
+        needs: string[];
+        strategy: { matrix: { include: { phase: string }[] } };
         env: Record<string, string>;
-      };
+      }
+    > & {
       test: { needs: string[]; steps: { run: string }[] };
     };
   };
-  const bootstrap = workflow.jobs.bootstrap;
-  expect(bootstrap.env.SCRIPTC_BOOTSTRAP_PHASE).toBe("${{ matrix.phase }}");
-  expect(bootstrap.env.SCRIPTC_SAN).toBe("${{ matrix.flavor == 'san' && '1' || '' }}");
-  const jobs = bootstrap.strategy.matrix.include;
-  expect([...new Set(jobs.map((job) => job.flavor))].toSorted()).toEqual(["plain", "san"]);
-  for (const flavor of ["plain", "san"]) {
+  for (const flavor of ["plain", "san"] as const) {
     const sanitize = flavor === "san";
+    const job = workflow.jobs[`bootstrap_${flavor}`]!;
+    expect(job.env.SCRIPTC_BOOTSTRAP_PHASE).toBe("${{ matrix.phase }}");
+    expect(job.env.SCRIPTC_SAN).toBe(sanitize ? "1" : "");
+    expect(job.needs).toContain(`bootstrap_seed_${flavor}`);
+    const phases = job.strategy.matrix.include.map((entry) => entry.phase);
     const completed: string[] = [];
     let packageOwners = 0;
-    for (const { phase } of jobs.filter((job) => job.flavor === flavor)) {
+    for (const phase of phases) {
       const plan = nativeBootstrapPlan({ phase, sanitize });
       // Each CI job must own one expensive phase on its own runner.
       expect(plan.phases).toHaveLength(1);
       if (plan.packageChecks) packageOwners++;
       await runNativeBootstrapChecks(plan, recordingChecks(completed));
     }
-    // Together the jobs run exactly the phases of a direct invocation.
-    expect(completed.toSorted()).toEqual(nativeBootstrapPlan({ sanitize }).phases.toSorted());
+    // Together the jobs run the phase set the direct invocation would run.
+    expect(completed.toSorted()).toEqual(
+      ["commands", "rebuild-frontend", "rebuild-emit"].toSorted(),
+    );
     expect(packageOwners).toBe(sanitize ? 0 : 1);
   }
-  expect(workflow.jobs.test.needs).toContain("bootstrap");
-  // The required check holds the bootstrap jobs to their lane (ci-stack-scope.test.ts runs the gate).
-  expect(
-    workflow.jobs.test.steps.some((step) =>
-      step.run?.includes(
-        'lane bootstrap "${{ needs.bootstrap.result }}" "${{ needs.lanes.outputs.bootstrap }}"',
-      ),
-    ),
-  ).toBe(true);
+  for (const name of [
+    "bootstrap_seed_plain",
+    "bootstrap_seed_san",
+    "bootstrap_plain",
+    "bootstrap_san",
+  ])
+    expect(workflow.jobs.test.needs).toContain(name);
+  // The required check holds every bootstrap job to its lane (ci-stack-scope.test.ts runs the gate).
+  const gate = workflow.jobs.test.steps.find((step) =>
+    step.run?.includes('lane bootstrap_plain "${{ needs.bootstrap_plain.result }}"'),
+  );
+  expect(gate?.run).toContain(
+    'lane bootstrap_seed_san "${{ needs.bootstrap_seed_san.result }}" "${{ needs.lanes.outputs.bootstrap }}"',
+  );
+  expect(gate?.run).toContain(
+    'lane bootstrap_san "${{ needs.bootstrap_san.result }}" "${{ needs.lanes.outputs.bootstrap }}"',
+  );
 });
 
 test("the sanitizer lane splits its self-rebuild at the IR boundary", () => {
@@ -78,10 +91,13 @@ test("the sanitizer lane splits its self-rebuild at the IR boundary", () => {
     "rebuild-frontend",
     "rebuild-emit",
   ]);
+  // A direct plain invocation keeps the single chained rebuild; CI asks for
+  // the two halves explicitly so they run in parallel.
   expect(nativeBootstrapPlan({ phase: "rebuild" }).phases).toEqual(["rebuild"]);
+  expect(nativeBootstrapPlan({ phase: "all" }).phases).toEqual(["commands", "rebuild"]);
   for (const phase of ["rebuild-frontend", "rebuild-emit"]) {
     expect(nativeBootstrapPlan({ phase, sanitize: true }).phases).toEqual([phase]);
-    expect(() => nativeBootstrapPlan({ phase })).toThrow("is a sanitizer bootstrap phase");
+    expect(nativeBootstrapPlan({ phase }).phases).toEqual([phase]);
   }
 });
 

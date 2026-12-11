@@ -418,6 +418,24 @@ export function unloweredModuleMemberValue(
   loc: SrcLoc,
   esmNamed: boolean,
 ): IrExpr {
+  // node:crypto's subtle export: the Crypto object's own SubtleCrypto,
+  // read through the same object the direct path initializes. A direct
+  // property read evaluates its receiver exactly once, as Node does: a
+  // factory call typed as the module must run, and may throw.
+  if (bi.module === "crypto" && bi.member === "subtle") {
+    const value = lowerer.webcryptoSubtleValue(loc);
+    if (ts.isPropertyAccessExpression(node) && !node.questionDotToken) {
+      const receiver = lowerer.lowerExpr(node.expression);
+      return {
+        kind: "seqExpr",
+        stmts: [{ kind: "exprStmt", expr: receiver, loc }],
+        result: value,
+        type: DYN,
+        loc,
+      };
+    }
+    return value;
+  }
   // async_hooks.asyncWrapProviders: Node's published provider table, which
   // the runtime builds exactly (scr_ah_providers).
   if (bi.module === "async_hooks" && bi.member === "asyncWrapProviders")

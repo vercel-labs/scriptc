@@ -1,0 +1,4 @@
+{
+  "order": ["<repo>/tests/corpus/9008-regex-capture-untyped-let.ts"],
+  "diags": []
+}

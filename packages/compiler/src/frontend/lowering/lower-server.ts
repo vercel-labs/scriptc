@@ -1078,6 +1078,21 @@ export function lowerNetConnectCall(
         });
       if (typedLookup) return lowerNetConnectOptions(lowerer, expr, member, loc);
     }
+    // A first argument the checker calls a string is Node's path-or-port
+    // form even in a JavaScript source: the runtime decides which one the
+    // string is (isPipeName), exactly like the typed lane.
+    // Only a lone string, or a string followed by the connect listener,
+    // is the path-or-port form of the typed lane; a host (or any other
+    // second argument) is Node's (port, host[, listener]) shape, which the
+    // checked-dynamic ladder reads — including a numeric-string port.
+    if (
+      args.length >= 1 &&
+      args.length <= 2 &&
+      lowerer.mapTypeOf(lowerer.typeOf(args[0]!))?.kind === "string" &&
+      (args.length === 1 || lowerer.mapTypeOf(lowerer.typeOf(args[1]!))?.kind === "func")
+    ) {
+      return lowerNetConnectPath(lowerer, expr, member, lowerer.lowerExpr(args[0]!), true, args[1]);
+    }
     return lowerNetConnectDyn(lowerer, expr, member, args, loc);
   }
   // The options-object form — connect({ port, host?, autoSelectFamily?,
@@ -1815,11 +1830,47 @@ export function lowerHttpResPropertyAssignment(
     name !== "statusCode" &&
     name !== "statusMessage" &&
     name !== "sendDate" &&
-    name !== "strictContentLength"
+    name !== "strictContentLength" &&
+    name !== "shouldKeepAlive"
   )
     return null;
   if (lowerer.mapTypeOf(lowerer.typeOf(left.expression))?.kind !== "httpRes") return null;
   if (!lowerer.isStdlibMember(left)) return null;
+  if (name === "shouldKeepAlive") {
+    // Node's plain property: the value is stored as-is (0 reads back 0) and
+    // the head writer reads its truthiness when it decides Connection and
+    // the close (the read twin lives in the member-read lowering).
+    const recvLocal = lowerer.declareHiddenLocal("%res", HTTPRES_T);
+    const recv = (): IrExpr => varRef(recvLocal.id, HTTPRES_T, loc);
+    return {
+      kind: "exprStmt",
+      expr: {
+        kind: "seqExpr",
+        stmts: [
+          {
+            kind: "varDecl",
+            localId: recvLocal.id,
+            init: coerceToHandle(lowerer, left.expression, HTTPRES_T),
+            loc,
+          },
+        ],
+        result: {
+          kind: "libCall",
+          fn: "dyn.keySet",
+          args: [
+            lowerer.coerceToExpected(recv(), DYN),
+            { kind: "strLit", value: "shouldKeepAlive", type: STRING, loc },
+            lowerer.coerceToExpected(lowerer.lowerExpr(right), DYN),
+          ],
+          type: VOID,
+          loc,
+        },
+        type: VOID,
+        loc,
+      },
+      loc,
+    };
+  }
   if (
     name === "statusMessage" &&
     ts.symbolNameOf(lowerer.typeOf(left.expression).getSymbol()) === "Http2ServerResponse"
@@ -6708,6 +6759,42 @@ export function lowerServerProperty(
   if (
     recvKind === "httpRes" &&
     lowerer.isStdlibMember(expr) &&
+    expr.name.text === "shouldKeepAlive"
+  ) {
+    // Node's plain property: the handle answers what an assignment stored
+    // (the request's verdict by default), coerced to the declared boolean.
+    // The receiver is evaluated once; the assignment twin lives in
+    // lowerHttpResPropertyAssignment.
+    const recvLocal = lowerer.declareHiddenLocal("%res", HTTPRES_T);
+    const recv = (): IrExpr => varRef(recvLocal.id, HTTPRES_T, loc);
+    const raw: IrExpr = {
+      kind: "dynKeyGet",
+      value: lowerer.coerceToExpected(recv(), DYN),
+      key: { kind: "strLit", value: "shouldKeepAlive", type: STRING, loc },
+      type: DYN,
+      loc,
+    };
+    // A JavaScript source sees the value as stored (0 reads back 0); a
+    // typed read is the declared boolean.
+    const isJs = isJsSourceFile(ts.getSourceFileOfNode(expr));
+    return {
+      kind: "seqExpr",
+      stmts: [
+        {
+          kind: "varDecl",
+          localId: recvLocal.id,
+          init: coerceToHandle(lowerer, expr.expression, HTTPRES_T),
+          loc,
+        },
+      ],
+      result: isJs ? raw : lowerer.coerceToExpected(raw, BOOL),
+      type: isJs ? DYN : BOOL,
+      loc,
+    };
+  }
+  if (
+    recvKind === "httpRes" &&
+    lowerer.isStdlibMember(expr) &&
     expr.name.text === "statusMessage"
   ) {
     // HTTP/2 has no reason phrase: the compat response answers "", and the
@@ -9271,8 +9358,7 @@ function lowerHttp2ModuleCall(
   }
   if (bi.member === "performServerHandshake") {
     // http2.performServerHandshake(socket[, options]): a server session
-    // over an existing connected socket. The tuning options are accepted
-    // as an object literal and inert in this unit.
+    // over an existing connected socket.
     if (args.length < 1 || args.length > 2) {
       lowerer.noLowering(
         `http2.performServerHandshake with ${args.length} arguments`,
@@ -9296,9 +9382,11 @@ function lowerHttp2ModuleCall(
       );
     }
     if (args.length === 2) {
-      // The options are inert here, but the literal is still EVALUATED: calls
-      // and spreads inside it run (an authorization helper must not be
-      // erased), then the value is handed to the runtime and ignored.
+      // The runtime applies the options' maxSessionMemory budget and its
+      // settings.maxConcurrentStreams limit, so the literal is EVALUATED
+      // rather than erased: calls and spreads inside it run (an
+      // authorization helper must not be dropped), then the record reaches
+      // the runtime as a dynamic value.
       const optsV = lowerer.lowerExpr(args[1]!);
       const dynOpts: IrExpr =
         optsV.type.kind === "dyn" ? optsV : { kind: "dynFrom", value: optsV, type: DYN, loc };

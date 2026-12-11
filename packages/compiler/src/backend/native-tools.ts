@@ -136,7 +136,14 @@ export function emitNativeObject(options: {
     ...(options.partitionCache === undefined || outputs.length < 2
       ? []
       : ["--cache-dir", options.partitionCache]),
-    ...(options.dispatchOpt === undefined || !helperHasFeature(options, "dispatch-opt")
+    // The light dispatch pipeline is a native release build-time saving; on
+    // wasm it leaves the large helpers' edges unpruned, and the checked-dynamic
+    // units they reach stay linked (001-hello: 80 KiB at full -O2, 290 KiB
+    // light — past the compact-release-wasm ceiling). The wasm object is small,
+    // so it keeps the full pipeline.
+    ...(options.dispatchOpt === undefined ||
+    options.target.platform === "wasi" ||
+    !helperHasFeature(options, "dispatch-opt")
       ? []
       : ["--dispatch-opt", options.dispatchOpt]),
     ...nativeProfileHelperArgs(options.profile),

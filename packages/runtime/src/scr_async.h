@@ -6,6 +6,8 @@
 
 #include "scr_dyn.h"
 
+#include <stdatomic.h>
+
 /* ── node:timers/promises (scr_async.c) ──────────────────────────────
  * The promisified pair: a PENDING void promise a one-shot heap timer /
  * the immediate queue fulfills (the armed entry keeps the loop alive
@@ -21,6 +23,16 @@ ScrPromise *scr_tp_set_immediate(void);
  * tiebreaks) drives everything after %main returns. See scr_async.c.
  */
 ScrPromise *scr_promise_new(void);
+
+/* The rejectionHandled owed-queue hooks (scr_async.c): main(), and the
+ * library initializer, call scr_rjh_owed_install() only in a program that
+ * can register a rejection listener (process.onRejectionHandled /
+ * process.onUnhandledRejection, any process-event registration, or a Node
+ * island); the queue's code is otherwise unreachable and dropped. */
+typedef struct ScrRjhOwedOps ScrRjhOwedOps;
+/* Written by every thread's entry and read by any thread, so an atomic. */
+extern _Atomic(const ScrRjhOwedOps *) scr_rjh_owed_ops;
+void scr_rjh_owed_install(void);
 /* The identity cell of a promise: what a promise adopted across inner types
  * shares with its source (scr_promise_share_identity) and what a Set or a
  * Map keys a promise by (scr_promise_map_identity). Each promise that points
@@ -718,6 +730,7 @@ int scr_promise_payload_kind(const ScrPromise *p);   /* ScrExcKind */
 bool scr_promise_is_rejected(const ScrPromise *p);
 bool scr_promise_is_pending(const ScrPromise *p);
 bool scr_promise_payload_is_dyn(const ScrPromise *p);
+
 double scr_promise_payload_num(const ScrPromise *p);
 bool scr_promise_payload_flag(const ScrPromise *p);
 bool scr_promise_await_settled(ScrPromise *p); /* park/hop; false = rethrown */

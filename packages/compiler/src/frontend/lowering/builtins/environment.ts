@@ -14,6 +14,8 @@ import { builtinImportOf } from "./module-bindings.js";
 import { constituentTypes } from "../../ts7/checker.js";
 import { pairsSnapshotHelper } from "../pairs-snapshot.js";
 import { definedEnvValue } from "../../defines.js";
+import { defaultAfterUndefined, lowerStaticallyUndefinedArgument } from "../optional-arguments.js";
+import { isPureReadShape } from "./arguments.js";
 import {
   BOOL,
   DYN,
@@ -22,6 +24,7 @@ import {
   STRING,
   type SrcLoc,
   VOID,
+  UNDEFINED_T,
   arrayOf,
   typeEquals,
 } from "../../../ir/ir.js";
@@ -65,6 +68,89 @@ export function recordToEnvPairs(lowerer: Lowerer, node: ts.Expression): IrExpr 
     );
   }
   return { kind: "call", callee: helper, args: [v], type: arrayOf(STRING), loc: locOf(node) };
+}
+
+/** An options `env` member that may be absent: a record, or an optional
+ * (`Record | undefined`) read. The presence bit and the replacement pairs
+ * are separate at the runtime slots, so an absent value must not convert to
+ * an empty environment. Pure reads only, because both the presence test and
+ * the pair conversion read the same expression. */
+export function lowerOptionalEnvOption(
+  lowerer: Lowerer,
+  node: ts.Expression,
+  loc: SrcLoc,
+): { hasEnv: IrExpr; envPairs: IrExpr } | null {
+  const absentType = lowerer.mapTypeOf(lowerer.typeOf(node));
+  const empty: IrExpr = { kind: "arrayLit", elems: [], type: arrayOf(STRING), loc };
+  if (absentType?.kind === "undefinedT" || absentType?.kind === "void") {
+    const undefinedArg = lowerStaticallyUndefinedArgument(lowerer, node);
+    return {
+      hasEnv: { kind: "boolLit", value: false, type: BOOL, loc },
+      envPairs: undefinedArg === null ? empty : defaultAfterUndefined(undefinedArg, empty),
+    };
+  }
+  if (absentType?.kind === "record") {
+    return {
+      hasEnv: { kind: "boolLit", value: true, type: BOOL, loc },
+      envPairs: recordToEnvPairs(lowerer, node),
+    };
+  }
+  // An `any` / untyped env keeps the checked record conversion: the value
+  // arrives as a checked-dynamic record and the runtime validates it. An
+  // explicit undefined still takes the absent branch above.
+  if (absentType === null || absentType.kind === "dyn") {
+    return {
+      hasEnv: { kind: "boolLit", value: true, type: BOOL, loc },
+      envPairs: recordToEnvPairs(lowerer, node),
+    };
+  }
+  if (absentType?.kind !== "union" || !isPureReadShape(node)) return null;
+  const def = lowerer.unions.get(absentType.unionId);
+  if (!def) return null;
+  const undefinedTag = lowerer.armTag(absentType.unionId, UNDEFINED_T);
+  if (undefinedTag < 0) return null;
+  const records = def.arms.filter((arm) => arm.kind === "record");
+  if (records.length !== 1 || def.arms.some((arm) => arm.kind === "nullT")) return null;
+  const record = records[0]!;
+  const helper = lowerer.envToPairsHelper(record.shapeId, loc);
+  if (helper === null) return null;
+  const value = lowerer.lowerExpr(node);
+  if (value.type.kind !== "union" || value.type.unionId !== absentType.unionId) return null;
+  const hasEnv: IrExpr = {
+    kind: "unionIsTag",
+    unionId: absentType.unionId,
+    tag: undefinedTag,
+    negated: true,
+    value,
+    type: BOOL,
+    loc,
+  };
+  return {
+    hasEnv,
+    envPairs: {
+      kind: "ternary",
+      cond: hasEnv,
+      then: {
+        kind: "call",
+        callee: helper,
+        args: [
+          {
+            kind: "unionNarrow",
+            unionId: absentType.unionId,
+            tag: lowerer.armTag(absentType.unionId, record),
+            value,
+            type: record,
+            loc,
+          },
+        ],
+        type: arrayOf(STRING),
+        loc,
+      },
+      else_: empty,
+      type: arrayOf(STRING),
+      loc,
+    },
+  };
 }
 
 /** True iff `node` is THE ambient `process.env` object itself (the

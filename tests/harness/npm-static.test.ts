@@ -25,11 +25,13 @@ const pilotRoot = join(fixturesRoot, "npm-static");
 const cacheDir = join(repoRoot, "node_modules/.cache/scriptc-tests");
 const sanitize = process.env["SCRIPTC_SAN"] === "1";
 /* Sanitized builds of the published Effect pilots alone take 290 to 330 s on a 16-vCPU host, most of it in
- * the sanitized native link: near or past the suite's 300 s default. */
+ * the sanitized native link: near or past the suite's 300 s default. A plain
+ * build measured 213 s on a green runner, which leaves too little margin
+ * under that default when the shard is loaded. */
 // The shape overlay (SCRIPTC_SHAPE_OVERLAY=1, validation runs) analyzes the
 // program and may lower it a second time without the overlay.
 const effectBuildTimeout =
-  sanitize || process.env["SCRIPTC_SHAPE_OVERLAY"] === "1" ? 900_000 : undefined;
+  sanitize || process.env["SCRIPTC_SHAPE_OVERLAY"] === "1" ? 900_000 : 600_000;
 // Measured milliseconds per test on a CI runner (scripts/ci-test-costs.mjs).
 const testCosts = suiteCosts(import.meta.filename);
 
@@ -1668,7 +1670,10 @@ describe(`npm-static pilots${sanitize ? " (sanitized)" : ""}`, () => {
       refused,
       { package: "escape-string-regexp", status: "static" },
     ]);
-    expect(alone.diagnostics.map(([code]) => code)).toEqual(["SC0001", "SC2013"]);
+    // The refused package would run in a Node island (the auto policy islands
+    // it), so coverage reports it in the island section instead of keeping the
+    // fatal SC2013 diagnostic.
+    expect(alone.diagnostics.map(([code]) => code)).toEqual(["SC0001"]);
     expect(alone.diagnostics[0]?.[1]).toContain("implicitly has an 'any' type");
     expect(beside.diagnostics).toEqual(alone.diagnostics);
     expect(beside.preflightFailed).toBe(alone.preflightFailed);
@@ -2519,12 +2524,14 @@ describe(`npm-static pilots${sanitize ? " (sanitized)" : ""}`, () => {
   // workspace installers copy members into node_modules), so detection
   // reads the workspace ROOT's "workspaces" globs instead. The member is
   // UNTYPED: its implicit-any module error (the import-site 7016) must
-  // never gate. Package-specific diagnostics retain the workspace attribution.
+  // never gate. The auto policy islands the member, so coverage reports it
+  // in npmStatic (refused, with the workspace attribution) instead of the
+  // fatal SC2013 diagnostic.
   test("a copied workspace member classifies identically to a symlinked one", () => {
     const { coverage } = analyze(join(fixturesRoot, "npm/cases/workspace-copied/main.ts"));
     expect(coverage.preflightFailed).toBe(false);
     const all = JSON.stringify(coverage.diagnostics);
-    expect(all).toContain("wscopied");
+    expect(JSON.stringify(coverage.npmStatic)).toContain("wscopied");
     expect(all).not.toContain("nothing installed resolves");
     expect(all).not.toContain("implicitly has an 'any' type");
   }, 120_000);

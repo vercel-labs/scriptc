@@ -4,6 +4,7 @@ import {
   F64,
   STRING,
   VOID,
+  isDynTypedRefType,
   type IrExpr,
   type IrFunction,
   type IrModule,
@@ -13,6 +14,7 @@ import {
   assignCompactLayouts,
   buildClassGraph,
   classFieldIndex,
+  classHolderNames,
   classIdLoadLines,
   classMembershipIntervals,
   emitClassMembershipHelper,
@@ -948,4 +950,82 @@ test("the young-in nursery flag adds the nursery entry to traced constructors on
     if (saved === undefined) delete process.env["SCRIPTC_YOUNG_NURSERY"];
     else process.env["SCRIPTC_YOUNG_NURSERY"] = saved;
   }
+});
+
+/** The scan classHolderNames replaced: every class against every class. */
+function bruteHolderNames(classes: ReadonlyMap<string, LlClassMeta>, name: string): string[] {
+  const target = classes.get(name)!;
+  const own = target.membership;
+  return [...classes.values()]
+    .filter(
+      (meta) =>
+        meta.root.def.name !== "%Error" &&
+        isDynTypedRefType({ kind: "object", className: meta.def.name }) &&
+        !own.some((range) => range.pre <= meta.pre && meta.pre <= range.post) &&
+        meta.membership.some((held) =>
+          own.some((range) => held.pre <= range.post && range.pre <= held.post),
+        ),
+    )
+    .sort((a, b) => b.pre - a.pre)
+    .map((meta) => meta.def.name);
+}
+
+function graphOf(
+  defs: { name: string; base?: string; genericOf?: string }[],
+): Map<string, LlClassMeta> {
+  const mod: IrModule = {
+    irVersion: 17,
+    sourceFile: loc.file,
+    entry: "main",
+    functions: [{ name: "main", params: [], returnType: VOID, locals: [], body: [], loc }],
+    classes: defs.map((def) => ({
+      name: def.name,
+      ...(def.base === undefined ? {} : { base: def.base }),
+      ...(def.genericOf === undefined ? {} : { genericOf: def.genericOf }),
+      fields: [],
+      methods: [],
+      loc,
+    })),
+  };
+  return buildClassGraph(mod, new Map());
+}
+
+test("classHolderNames names the classes a capsule of the type may hold", () => {
+  // A value statically typed `A` may have been boxed as `F` — a family
+  // whose instantiation `CF` sits in A's subtree (CF extends A and is
+  // erased into F). `B`, a subtype of A, is inside A's own membership and
+  // needs no holder test; CF's own holders are its family and its base.
+  // A class under the Error root never forms a typed capsule.
+  const classes = graphOf([
+    { name: "%Error" },
+    { name: "ErrChild", base: "%Error" },
+    { name: "A" },
+    { name: "B", base: "A" },
+    { name: "CF", base: "A", genericOf: "F" },
+    { name: "F" },
+    { name: "G" },
+  ]);
+  expect(classHolderNames(classes, "A")).toEqual(["F"]);
+  expect(classHolderNames(classes, "CF")).toEqual(["F", "A"]);
+  expect(classHolderNames(classes, "F")).toEqual(["A"]);
+  expect(classHolderNames(classes, "ErrChild")).toEqual([]);
+});
+
+test("classHolderNames walks a deep chain and retains nothing", () => {
+  const count = 2000;
+  const defs = Array.from({ length: count }, (_, i) => ({
+    name: `D${i}`,
+    ...(i === 0 ? {} : { base: `D${i - 1}` }),
+  }));
+  const classes = graphOf(defs);
+  const deepest = classHolderNames(classes, `D${count - 1}`);
+  expect(deepest.length).toBeGreaterThan(0);
+  expect(deepest[0]).toBe(`D${count - 2}`);
+  expect(deepest).toEqual(bruteHolderNames(classes, `D${count - 1}`));
+  const middle = classHolderNames(classes, `D${count / 2}`);
+  expect(middle[0]).toBe(`D${count / 2 - 1}`);
+  expect(middle).toEqual(bruteHolderNames(classes, `D${count / 2}`));
+  // Each call answers fresh: the emitter consumes the list when it builds
+  // one test per class, so nothing is cached per class.
+  expect(classHolderNames(classes, `D1`)).not.toBe(classHolderNames(classes, `D1`));
 });

@@ -181,6 +181,7 @@ const MODULE_FIELDS: Record<StringFields<Omit<IrModule, "functions">>, Role> = {
   "classes[].symbolFields[].field": "other",
   "classes[].symbolFields[].globalId": "other",
   "classes[].symbolFields[].wellKnown": "other",
+  "classes[].symbolFields[].registry": "other",
   "classes[].fields[].name": "other",
   "classes[].methods[]": "method",
   "classes[].prototypeNames[]": "other",

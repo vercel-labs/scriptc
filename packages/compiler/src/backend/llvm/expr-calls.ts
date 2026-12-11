@@ -994,6 +994,21 @@ export function emitCallExpr(
             B.line(`${kind} = or i32 ${to}, ${bit}`);
             B.line(`store i32 ${kind}, ptr ${toPtr}`);
           }
+        } else if (i === 0 && target.sourceName === "<void thunk>") {
+          // A void thunk adapts only the listener's return value: it stands
+          // for the listener itself, so a later off()/removeListener() by
+          // the function's identity finds the registration.
+          const slot = B.tmp();
+          const original = B.tmp();
+          B.line(`${slot} = getelementptr inbounds %ScrBox, ptr ${box}, i64 0, i32 5`);
+          B.line(`${original} = load ptr, ptr ${slot}`);
+          const source = target.captures?.[0]?.type;
+          const length =
+            source?.kind === "func"
+              ? source.params.length - (source.restAbi === "typed" ? 1 : 0)
+              : 0;
+          host.declare(`declare void @scr_closure_adopt_identity(ptr, ptr, i32)`);
+          B.line(`call void @scr_closure_adopt_identity(ptr ${c}, ptr ${original}, i32 ${length})`);
         }
       });
       return out;

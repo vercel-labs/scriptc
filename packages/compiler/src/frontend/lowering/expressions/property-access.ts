@@ -2,10 +2,12 @@ import { callableMemberFieldTarget } from "../callable-properties.js";
 import { reboundRequireBindingOf } from "../rebindable-requires.js";
 import { reprototypedGuard } from "../reprototyped-reads.js";
 import { lowerIteratorMemberValue } from "../iterator-prototype.js";
+import { lowerCollectionIteratorFirstValue } from "../collection-ingestion.js";
 import { widensReducedRecords } from "../function-returns.js";
 import { nullishReadTypeError, throwAfterEach } from "../primitive-throws.js";
 import { lowerStaticPrivateRead } from "../private-statics.js";
 import { lowerModuleNamespaceProperty } from "../module-namespace-elements.js";
+import { missingNamespaceMemberValue } from "../missing-namespace-member.js";
 import { widthNarrowHelper } from "../coercions/unions.js";
 /* Property reads (`a.b`): lowerExprInner's property-access branch, intrinsic and union properties, field reads and targets, and match-group reads. */
 import { jsSpecialGlobalValue } from "../global-values.js";
@@ -30,8 +32,13 @@ import {
 } from "../builtins/array-classes.js";
 import { indexedUnionArms, lowerIndexedUnionMember } from "../indexed-unions.js";
 import { keyedHelperName } from "../stable-names.js";
-import { builtinNamespaceValue, wellKnownSymbolValue } from "../builtin-namespaces.js";
+import {
+  builtinNamespaceMemberValue,
+  builtinNamespaceValue,
+  wellKnownSymbolValue,
+} from "../builtin-namespaces.js";
 import { staticallySelected } from "../static-typeof.js";
+import { builtinMemberMayBeWritten, builtinObjectOf } from "../builtin-member-writes.js";
 import { lowerWebStreamClassRead } from "../builtins/web-streams-dyn.js";
 import * as ts from "../../ts7/adapter.js";
 import {
@@ -82,10 +89,11 @@ import {
   type DynCollectionClass,
   globalObjectMemberName,
   isChildSurfaceMember,
+  isWebcryptoObject,
   stdlibGlobalNameOf,
 } from "../surfaces.js";
 import { lowerIdentifierExpr } from "./identifiers.js";
-import { globalObjectWrites } from "../global-object-writes.js";
+import { globalObjectWrites, programMayWriteGlobalName } from "../global-object-writes.js";
 import {
   isGenericCallableMemberType,
   isLegacyUrlSymbol,
@@ -153,6 +161,7 @@ import {
   recordKeyResultOk,
   representedClassFieldTarget,
   staticRegexPatternOf,
+  staticStringOf,
 } from "../lower-exprs.js";
 import {
   cjsInFileExportGlobalOf,
@@ -190,6 +199,7 @@ import {
   hasOptionalChainGuard,
   isOptionalChainTail,
   isRequireMainFilename,
+  lowerChainTailRead,
 } from "./optional-chains.js";
 import {
   isCjsModuleGlobal,
@@ -257,6 +267,7 @@ import { lowerWebSocketStaticProperty } from "../builtins/websocket.js";
 import { lowerStreamProperty, lowerStreamStateProperty, streamSidesOf } from "../lower-stream.js";
 import { lowerValueStreamProperty } from "../builtins/hash-stream.js";
 import { lowerEventObjectProperty } from "../lower-event-target.js";
+import { lowerAbortHandleProperty, lowerOptionalAbortProperty } from "../builtins/abort-signal.js";
 import { iteratorResultValueRead } from "../lower-generators.js";
 import { lowerGlobalObjectValue, lowerGlobalValue } from "../lower-global-value.js";
 import {
@@ -264,7 +275,7 @@ import {
   globalObjectInherits,
   globalObjectMember,
 } from "../global-object-names.js";
-import { nullishGenericBindingUnitOf } from "../binding-analysis.js";
+import { bindingNeverReassigned, nullishGenericBindingUnitOf } from "../binding-analysis.js";
 import { blockedBindingUseDiag } from "../../../diagnostics/diagnostic.js";
 import { npmStaticPackageOfPath } from "../../npm-static.js";
 import { packageBuiltWithoutMember } from "../package-built-values.js";
@@ -563,11 +574,51 @@ function namesStdlibGlobal(lowerer: Lowerer, node: ts.Expression): boolean {
   return sym !== undefined && lowerer.isStdlibSymbol(sym);
 }
 
+/** A JavaScript source's read of one member of a standard namespace object
+ * (`Intl.ListFormat`): the member's own value, WITHOUT materializing the
+ * whole namespace object — which would make every other member a fenced
+ * function value and report a fence for each. The typed path resolves the
+ * same single member. Left to the generic read when the program may replace
+ * the namespace or the member, when the access is a call/new callee (those
+ * lowerings claim it), and for a name the namespace does not have. */
+function lowerBuiltinNamespaceMemberRead(
+  lowerer: Lowerer,
+  expr: ts.PropertyAccessExpression,
+  loc: SrcLoc,
+): IrExpr | null {
+  if (expr.questionDotToken !== undefined) return null;
+  if (!isJsSourceFile(ts.getSourceFileOfNode(expr))) return null;
+  if (ts.isPrivateIdentifier(expr.name)) return null;
+  // Only the operand of `typeof` takes this path: that is the typed path's
+  // static answer (a feature probe), and it observes neither the member's
+  // `length` nor its name. Every other read keeps the namespace object,
+  // whose members carry Node's arity and attributes.
+  let outer: ts.Node = expr;
+  while (outer.parent !== undefined && ts.isParenthesizedExpression(outer.parent))
+    outer = outer.parent;
+  if (outer.parent === undefined || !ts.isTypeOfExpression(outer.parent)) return null;
+  const owner = builtinObjectOf(lowerer, expr.expression);
+  if (owner === null || owner.includes(".")) return null;
+  if (programMayWriteGlobalName(lowerer, owner, expr)) return null;
+  if (builtinMemberMayBeWritten(lowerer, owner, expr.name.text)) return null;
+  return builtinNamespaceMemberValue(lowerer, owner, expr.name.text, loc);
+}
+
 export function lowerPropertyAccessExpr(
   lowerer: Lowerer,
   expr: ts.PropertyAccessExpression,
   loc: SrcLoc,
 ): IrExpr {
+  // `map.keys().next().value` on a fresh iterator: the first key (or value),
+  // read through the native iteration primitives (no boxed iterator).
+  {
+    const first = lowerCollectionIteratorFirstValue(lowerer, expr, loc);
+    if (first !== null) return first;
+  }
+  // A name the JavaScript module does not export, read through its
+  // namespace object: undefined (only a named import is a link error).
+  const missingNamespaceMember = missingNamespaceMemberValue(lowerer, expr);
+  if (missingNamespaceMember !== null) return missingNamespaceMember;
   // `(await import("./m.mjs")).member`: a dynamic namespace value's dotted
   // read takes the export dispatch a computed read takes (the receiver
   // evaluates first). Bound namespaces keep their identifier paths.
@@ -578,6 +629,11 @@ export function lowerPropertyAccessExpr(
   // module's own object, so `exports` is the module's exports object.
   const moduleViewMember = lowerModuleViewMember(lowerer, expr);
   if (moduleViewMember) return moduleViewMember;
+  // A JavaScript source reads one member of a standard namespace object
+  // (`Intl.ListFormat`): resolve that member alone instead of building the
+  // whole namespace object.
+  const namespaceMember = lowerBuiltinNamespaceMemberRead(lowerer, expr, loc);
+  if (namespaceMember !== null) return namespaceMember;
   // worker.performance: the Worker's event-loop utilization object. It is a
   // runtime call rather than a plain handle read so a program that reads it
   // links the loop metrics and marks the loop's start, which is what the
@@ -1204,7 +1260,17 @@ export function lowerPropertyAccessExpr(
   // the plain property lowering below); the handled marker keeps this
   // re-entrant dispatch from looping.
   if (expr.questionDotToken && !lowerer.chainHandled.has(expr)) {
+    const optionalAbort = lowerOptionalAbortProperty(lowerer, expr);
+    if (optionalAbort !== null) return optionalAbort;
     return lowerer.lowerOptionalChain(expr);
+  }
+  // A member read on the tail of a chain guarded by an optional call
+  // (`f?.().x`, `a?.m().x`): the read runs on the call's result inside the
+  // callee guard, so an absent callee short-circuits and a present callee's
+  // undefined result reaches the required member.
+  if (!expr.questionDotToken) {
+    const chainRead = lowerChainTailRead(lowerer, expr);
+    if (chainRead) return chainRead;
   }
   // `a?.b.c` — the tail of a chain whose token sits deeper: the whole
   // tail short-circuits with the guard.
@@ -1217,6 +1283,13 @@ export function lowerPropertyAccessExpr(
   lowerer.fenceStaticResponseMember(expr, "read");
   lowerer.fenceStaticHeadersMember(expr, "read");
   lowerer.fenceStaticReadableStreamMember(expr, "read");
+  // A typed Response property read stays in the static tier: read the
+  // modeled property through the native handle and convert its box at the
+  // boundary, rather than the class-dispatch helper's dynamic operation.
+  {
+    const staticResponse = lowerer.lowerStaticResponseRead(expr);
+    if (staticResponse !== null) return staticResponse;
+  }
 
   // — reading off null/undefined — bridged catchably like everything
   // at the boundary). `o?.x` arrives here too, through the chain
@@ -1668,6 +1741,7 @@ export function lowerPropertyAccessExpr(
     // the inner access maps no type of its own.
     lowerStreamStateProperty(lowerer, expr) ??
     lowerStreamObjectProperty(lowerer, expr) ??
+    lowerAbortHandleProperty(lowerer, expr) ??
     lowerEventObjectProperty(lowerer, expr) ??
     lowerer.lowerUnionProperty(expr) ??
     // A builtin constructor reached through another binding (`const D =
@@ -1780,15 +1854,42 @@ export function lowerPropertyAccessExpr(
   if (!expr.questionDotToken && isJsSourceFile(ts.getSourceFileOfNode(expr))) {
     const object = nodeGlobalObjectOf(lowerer, expr.expression);
     if (object !== null) {
-      const value = unloweredGlobalObjectMember(
-        lowerer,
-        object,
-        expr.name.text,
-        expr,
-        loc,
-        lowerer.isStdlibMember(expr),
-      );
-      if (value !== null) return value;
+      // The Crypto object's subtle member is the module's SubtleCrypto
+      // instance, read through the object the direct path initializes. Only
+      // a receiver PROVEN to hold that object at this use can skip the
+      // property read: an unproven binding (a var initialized in dead code,
+      // a let without a dominating initializer) may be undefined or hold
+      // another value, and Node evaluates the read, throwing.
+      if (object === "crypto" && expr.name.text === "subtle") {
+        let receiverExpr: ts.Expression = expr.expression;
+        while (ts.isParenthesizedExpression(receiverExpr)) receiverExpr = receiverExpr.expression;
+        const proven =
+          stdlibGlobalNameOf(lowerer, receiverExpr) === "crypto" ||
+          (!ts.isIdentifier(receiverExpr) &&
+            nodeGlobalObjectOf(lowerer, receiverExpr) === "crypto") ||
+          isWebcryptoObject(lowerer, receiverExpr, new Set(), expr);
+        if (proven) {
+          const value = lowerer.webcryptoSubtleValue(loc);
+          const receiver = lowerer.lowerExpr(expr.expression);
+          return {
+            kind: "seqExpr",
+            stmts: [{ kind: "exprStmt", expr: receiver, loc }],
+            result: value,
+            type: DYN,
+            loc,
+          };
+        }
+      } else {
+        const value = unloweredGlobalObjectMember(
+          lowerer,
+          object,
+          expr.name.text,
+          expr,
+          loc,
+          lowerer.isStdlibMember(expr),
+        );
+        if (value !== null) return value;
+      }
     }
   }
   // A JS receiver whose CHECKER type has no mapping (`mustCallChecks
@@ -3387,6 +3488,26 @@ export function lowerIntrinsicProperty(
       loc: locOf(expr),
     };
   }
+  // The standard error subclasses' prototype objects as values: ordinary
+  // objects whose parent is Error.prototype (Error.prototype itself has its
+  // own lowering above).
+  for (const errorClass of [
+    "TypeError",
+    "RangeError",
+    "SyntaxError",
+    "ReferenceError",
+    "EvalError",
+    "URIError",
+  ]) {
+    if (lowerer.stdlibGlobalMember(expr, errorClass) !== "prototype") continue;
+    return {
+      kind: "libCall",
+      fn: "dyn.stdlibPrototype",
+      args: [{ kind: "strLit", value: errorClass, type: STRING, loc: locOf(expr) }],
+      type: DYN,
+      loc: locOf(expr),
+    };
+  }
   if (
     ts.isPropertyAccessExpression(expr.expression) &&
     lowerer.stdlibGlobalMember(expr.expression, "Date") === "prototype"
@@ -4454,27 +4575,22 @@ export function matchResultNamedGroupsOf(
   lowerer: Lowerer,
   e: ts.Expression,
 ): { name: string; index: number }[] | null {
-  let producer = e;
-  while (ts.isParenthesizedExpression(producer) || ts.isNonNullExpression(producer))
-    producer = producer.expression;
-  if (ts.isIdentifier(producer)) {
-    const init = constInitializerOf(lowerer, producer);
+  let expr = e;
+  while (ts.isParenthesizedExpression(expr) || ts.isNonNullExpression(expr)) expr = expr.expression;
+  if (ts.isIdentifier(expr)) {
+    const init = constInitializerOf(lowerer, expr);
     if (init !== null) return matchResultNamedGroupsOf(lowerer, init);
   }
-  const reExpr = matchProducerRegexOf(lowerer, e);
-  if (reExpr === null) return null;
-  if (
-    ts.isCallExpression(producer) &&
-    ts.isPropertyAccessExpression(producer.expression) &&
-    producer.expression.name.text === "match"
-  ) {
-    const flags = staticRegexFlagsOf(lowerer, reExpr);
+  const producer = matchProducerRegexOf(lowerer, e);
+  if (producer === null) return null;
+  // Global String.match returns whole matches without a groups property,
+  // even when the pattern contains named captures.
+  if (producer.matchCall) {
+    const flags = staticRegexFlagsOf(lowerer, producer.regex);
     if (flags === null) return null;
-    // Global String.match returns whole matches without a groups
-    // property, even when the pattern contains named captures.
     if (flags.includes("g")) return [];
   }
-  const pattern = staticRegexPatternOf(lowerer, reExpr);
+  const pattern = staticRegexPatternOf(lowerer, producer.regex);
   if (pattern === null) return null;
   return namedCaptureGroupsOfPattern(pattern);
 }
@@ -4494,14 +4610,89 @@ function staticRegexFlagsOf(lowerer: Lowerer, node: ts.Expression): string | nul
   ) {
     const flags = expr.arguments?.nodes[1];
     if (!flags) return "";
-    if (ts.isStringLiteral(flags) || ts.isNoSubstitutionTemplateLiteral(flags)) return flags.text;
+    return staticStringOf(lowerer, flags);
   }
   return null;
 }
 
+/** The ONE expression a helper returns when that is all it can return: an
+ * arrow's expression body, or a block body whose returns carry an expression
+ * at exactly one place (other returns answer undefined and give no match).
+ * EVERY return in the body counts, nested in an `if` or a loop as much as at
+ * the top: a nested return runs on its own path, and trusting the top-level
+ * return alone would name the other pattern's groups on a match the nested
+ * one produced. `X ?? undefined` and `X || undefined` unwrap to X. */
+function returnedMatchExpression(body: ts.ConciseBody): ts.Expression | null {
+  if (!ts.isBlock(body)) return unwrapUndefinedDefault(body);
+  let found: ts.Expression | null = null;
+  let ambiguous = false;
+  const visit = (node: ts.Node): void => {
+    if (ambiguous) return;
+    if (ts.isReturnStatement(node)) {
+      if (node.expression !== undefined) {
+        if (found !== null) ambiguous = true;
+        else found = node.expression;
+      }
+      return;
+    }
+    // A nested function runs later (or not at all) and a class body is its
+    // own scope: their returns are not this body's.
+    if (ts.isFunctionLike(node) || ts.isClassDeclaration(node) || ts.isClassExpression(node))
+      return;
+    ts.forEachChild(node, visit);
+  };
+  for (const stmt of body.statements.nodes) visit(stmt);
+  return ambiguous || found === null ? null : unwrapUndefinedDefault(found);
+}
+
+function unwrapUndefinedDefault(expr: ts.Expression): ts.Expression | null {
+  if (
+    ts.isBinaryExpression(expr) &&
+    (expr.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken ||
+      expr.operatorToken.kind === ts.SyntaxKind.BarBarToken) &&
+    ts.isIdentifier(expr.right) &&
+    expr.right.text === "undefined"
+  ) {
+    return expr.left;
+  }
+  return expr;
+}
+
+/** The function a local binding names: its const initializer when that is a
+ * function expression or an arrow, else the function declaration behind the
+ * symbol. Null for anything else, including a binding the file reassigns:
+ * a call then runs the replacement, whose returned expression is not this
+ * declaration's body. */
+function functionExpressionOf(
+  lowerer: Lowerer,
+  ident: ts.Identifier,
+): ts.Expression | ts.FunctionDeclaration | null {
+  const sym = lowerer.resolveValueSymbol(ident);
+  const decl = sym ? sym.valueDeclaration : undefined;
+  if (decl !== undefined && (ts.isFunctionDeclaration(decl) || ts.isFunctionExpression(decl))) {
+    if (sym && !bindingNeverReassigned(lowerer.bindingScope(), sym, decl)) return null;
+    return decl;
+  }
+  return constInitializerOf(lowerer, ident);
+}
+
+/** A traced match producer: the regex expression, and whether a
+ * `String.prototype.match` call is the one that produced the result. That
+ * call's global form answers whole matches without a groups property, so
+ * the caller needs the call's identity, not just the regex behind it. */
+interface MatchProducer {
+  regex: ts.Expression;
+  matchCall: boolean;
+}
+
+function producerOf(regex: ts.Expression | null, matchCall: boolean): MatchProducer | null {
+  return regex === null ? null : { regex, matchCall };
+}
+
 /** The regex EXPRESSION whose match produced `e` (see
- * matchResultNamedGroupsOf for the traced shapes). */
-function matchProducerRegexOf(lowerer: Lowerer, e: ts.Expression): ts.Expression | null {
+ * matchResultNamedGroupsOf for the traced shapes), with whether the traced
+ * call is String.prototype.match. */
+function matchProducerRegexOf(lowerer: Lowerer, e: ts.Expression, depth = 0): MatchProducer | null {
   let expr = e;
   for (;;) {
     if (ts.isParenthesizedExpression(expr) || ts.isNonNullExpression(expr)) {
@@ -4509,6 +4700,24 @@ function matchProducerRegexOf(lowerer: Lowerer, e: ts.Expression): ts.Expression
       continue;
     }
     break;
+  }
+  // A match a local helper returns: `const matchEscape = (s, i) =>
+  // RE.exec(s.slice(i))`, then `matchEscape(s, i).groups`. The helper's one
+  // returned expression carries the producer; a body with any other shape
+  // keeps the fence.
+  if (ts.isCallExpression(expr) && ts.isIdentifier(expr.expression) && depth < 8) {
+    const init = constInitializerOf(lowerer, expr.expression);
+    const fn = init ?? functionExpressionOf(lowerer, expr.expression);
+    if (
+      fn !== null &&
+      (ts.isArrowFunction(fn) || ts.isFunctionExpression(fn) || ts.isFunctionDeclaration(fn))
+    ) {
+      const body = fn.body;
+      if (body !== undefined) {
+        const returned = returnedMatchExpression(body);
+        if (returned !== null) return matchProducerRegexOf(lowerer, returned, depth + 1);
+      }
+    }
   }
   // The direct producers: re.exec(s) / s.match(re) — the receiver's
   // mapped type pins the STDLIB operation (a regex for exec, a string
@@ -4519,7 +4728,7 @@ function matchProducerRegexOf(lowerer: Lowerer, e: ts.Expression): ts.Expression
     const name = expr.expression.name.text;
     const recvT = lowerer.mapTypeOf(lowerer.typeOf(expr.expression.expression));
     if (name === "exec" && expr.arguments.nodes.length === 1 && recvT?.kind === "regex") {
-      return expr.expression.expression;
+      return { regex: expr.expression.expression, matchCall: false };
     }
     if (
       name === "match" &&
@@ -4528,13 +4737,13 @@ function matchProducerRegexOf(lowerer: Lowerer, e: ts.Expression): ts.Expression
         (recvT !== null && recvT !== undefined && nullableStringType(lowerer, recvT))) &&
       lowerer.mapTypeOf(lowerer.typeOf(expr.arguments.nodes[0]!))?.kind === "regex"
     ) {
-      return expr.arguments.nodes[0]!;
+      return { regex: expr.arguments.nodes[0]!, matchCall: true };
     }
   }
   // A matchAll ROW by element access: rows[i] with rows tracing to the
   // drain call — or the direct s.matchAll(re)[i] spelling.
   if (ts.isElementAccessExpression(expr)) {
-    return matchAllRegexOf(lowerer, expr.expression);
+    return producerOf(matchAllRegexOf(lowerer, expr.expression), false);
   }
   // A row picked by `rows.find(cb)`, `rows.findLast(cb)` or `rows.at(i)`.
   if (
@@ -4543,7 +4752,7 @@ function matchProducerRegexOf(lowerer: Lowerer, e: ts.Expression): ts.Expression
     MATCH_ROW_PICK_METHODS.has(expr.expression.name.text) &&
     lowerer.isStdlibMember(expr.expression)
   ) {
-    return matchAllRegexOf(lowerer, expr.expression.expression);
+    return producerOf(matchAllRegexOf(lowerer, expr.expression.expression), false);
   }
   if (ts.isIdentifier(expr)) {
     // The for-of binding over a matchAll drain: `for (const m of
@@ -4556,7 +4765,7 @@ function matchProducerRegexOf(lowerer: Lowerer, e: ts.Expression): ts.Expression
       ts.isVariableDeclarationList(decl.parent) &&
       ts.isForOfStatement(decl.parent.parent)
     ) {
-      return matchAllRegexOf(lowerer, decl.parent.parent.expression);
+      return producerOf(matchAllRegexOf(lowerer, decl.parent.parent.expression), false);
     }
     // A stored const match result: `const m = re.exec(s)`.
     const init = constInitializerOf(lowerer, expr);
@@ -4564,7 +4773,8 @@ function matchProducerRegexOf(lowerer: Lowerer, e: ts.Expression): ts.Expression
     // The element parameter of an array callback over matchAll rows:
     // `[...s.matchAll(re)].map((m) => m.groups)`, and Array.from's
     // mapping function over `s.matchAll(re)`.
-    if (decl !== undefined && ts.isParameter(decl)) return matchAllCallbackRegexOf(lowerer, decl);
+    if (decl !== undefined && ts.isParameter(decl))
+      return producerOf(matchAllCallbackRegexOf(lowerer, decl), false);
   }
   return null;
 }
@@ -7382,6 +7592,9 @@ export function builtinGlobalValueAt(
   loc: SrcLoc,
   js: boolean,
 ): IrExpr | null {
+  // node:crypto's subtle export bound to a name: the Crypto object's own
+  // SubtleCrypto, through the object the direct path initializes.
+  if (canonical === "crypto.subtle") return lowerer.webcryptoSubtleValue(loc);
   // A namespace object models its own properties, so member reads and
   // reflection read it like any object.
   const namespace = js ? builtinNamespaceValue(lowerer, canonical, loc) : null;

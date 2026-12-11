@@ -2171,6 +2171,19 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       // tells its host goes through the host's sink, not the process's
       // stderr.
       const bytes = Buffer.byteLength(s.message, "utf8");
+      // A parameter boundary (`values where … is expected`): the guard is
+      // the compiler's, not a deferred gap, and Node throws a TypeError for
+      // a value outside a declared parameter type. SCR_ERR_TYPE = 1.
+      if (s.errorClass === "type") {
+        emitter.declare(
+          `declare void @scr_throw_error_msg_code(i32, ptr, ${emitter.sizeType}, ptr)`,
+        );
+        B.line(
+          `call void @scr_throw_error_msg_code(i32 1, ptr ${emitter.cstr(s.message)}, ${emitter.sizeType} ${bytes}, ptr ${emitter.cstr(s.code)})`,
+        );
+        emitter.emitUnwind();
+        break;
+      }
       if (
         emitter.mod.lib === undefined &&
         isDeferredDiagnosticFence(s.code, s.message, s.loc.file)

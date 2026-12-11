@@ -646,3 +646,133 @@ static bool se_set(void *h, const char *key, size_t key_len, const ScrDyn *value
 }
 
 static ScrDynHandleOps se_ops = {"ECDH", se_retain, se_release, se_invoke, se_get, se_set, NULL, NULL, NULL};
+
+/* ── the typed ECDH methods ─────────────────────────────────────────── */
+
+/* lowerEcdhCall's entries: the handle's own method implementation called
+ * at a fixed method name. A receiver that is not an ECDH handle answers
+ * Node's "Illegal invocation" TypeError. All arguments are borrowed; a
+ * result is +1. `argc` is the number of arguments the call spelled. */
+static bool se_typed_native(ScrDyn *handle) {
+  return handle && handle->kind == SCR_DYN_HANDLE &&
+         handle->v.handle.tag == SCR_DYNH_ECDH;
+}
+
+/* An ECDH-typed value that is not the native handle (a Node island's
+ * ECDH) runs the island's own method through the checked dispatch; the
+ * result is the same checked value the native path returns. */
+static ScrDyn *se_typed_island_call(ScrDyn *handle, const char *method,
+                                    ScrDyn *const *args, size_t argc,
+                                    const char *what) {
+  return scr_dyn_invoke(handle, method, args, argc, what);
+}
+
+static size_t se_typed_argc(double argc, size_t max) {
+  return argc < 0 ? 0 : argc > (double)max ? max : (size_t)argc;
+}
+
+static ScrDyn *se_typed_unbox(ScrDyn *const *raw, size_t count, ScrDyn **unboxed) {
+  for (size_t i = 0; i < count; i++)
+    if (!(unboxed[i] = ca_unbox(raw[i]))) {
+      for (size_t j = 0; j < i; j++) scr_dyn_release(unboxed[j]);
+      return NULL;
+    }
+  return (ScrDyn *)raw;
+}
+
+ScrDyn *scr_crypto_ecdh_generate_keys(ScrDyn *handle, ScrDyn *encoding, ScrDyn *format,
+                                       double argc) {
+  ScrDyn *args[2] = {encoding, format};
+  if (!se_typed_native(handle))
+    return se_typed_island_call(handle, "generateKeys", args,
+                                se_typed_argc(argc, 2), "ECDH.generateKeys");
+  ScEcdh *e = handle->v.handle.ptr;
+  ScrDyn *raw[2] = {encoding, format};
+  ScrDyn *u[2] = {NULL, NULL};
+  ScrDyn *result = NULL;
+  if (!se_typed_unbox(raw, 2, u)) return NULL;
+  result = se_generate_keys(e, argc > 0 ? u[0] : scr_dyn_undefined(),
+                            argc > 1 ? u[1] : scr_dyn_undefined());
+  for (size_t i = 0; i < 2; i++) scr_dyn_release(u[i]);
+  return result;
+}
+
+ScrDyn *scr_crypto_ecdh_compute_secret(ScrDyn *handle, ScrDyn *key, ScrDyn *input_encoding,
+                                       ScrDyn *output_encoding) {
+  ScrDyn *args[3] = {key, input_encoding, output_encoding};
+  if (!se_typed_native(handle))
+    return se_typed_island_call(handle, "computeSecret", args, 3,
+                                "ECDH.computeSecret");
+  ScEcdh *e = handle->v.handle.ptr;
+  ScrDyn *raw[3] = {key, input_encoding, output_encoding};
+  ScrDyn *u[3] = {NULL, NULL, NULL};
+  ScrDyn *result = NULL;
+  if (!se_typed_unbox(raw, 3, u)) return NULL;
+  result = se_compute_secret(e, u[0], u[1], u[2]);
+  for (size_t i = 0; i < 3; i++) scr_dyn_release(u[i]);
+  return result;
+}
+
+ScrDyn *scr_crypto_ecdh_get_public_key(ScrDyn *handle, ScrDyn *encoding, ScrDyn *format,
+                                       double argc) {
+  ScrDyn *args[2] = {encoding, format};
+  if (!se_typed_native(handle))
+    return se_typed_island_call(handle, "getPublicKey", args,
+                                se_typed_argc(argc, 2), "ECDH.getPublicKey");
+  ScEcdh *e = handle->v.handle.ptr;
+  ScrDyn *raw[2] = {encoding, format};
+  ScrDyn *u[2] = {NULL, NULL};
+  ScrDyn *result = NULL;
+  if (!se_typed_unbox(raw, 2, u)) return NULL;
+  result = se_get_public_key(e, argc > 0 ? u[0] : scr_dyn_undefined(),
+                             argc > 1 ? u[1] : scr_dyn_undefined());
+  for (size_t i = 0; i < 2; i++) scr_dyn_release(u[i]);
+  return result;
+}
+
+ScrDyn *scr_crypto_ecdh_get_private_key(ScrDyn *handle, ScrDyn *encoding, double argc) {
+  ScrDyn *args[1] = {encoding};
+  if (!se_typed_native(handle))
+    return se_typed_island_call(handle, "getPrivateKey", args,
+                                se_typed_argc(argc, 1), "ECDH.getPrivateKey");
+  ScEcdh *e = handle->v.handle.ptr;
+  ScrDyn *raw[1] = {encoding};
+  ScrDyn *u[1] = {NULL};
+  ScrDyn *result = NULL;
+  if (!se_typed_unbox(raw, 1, u)) return NULL;
+  result = se_get_private_key(e, argc > 0 ? u[0] : scr_dyn_undefined());
+  scr_dyn_release(u[0]);
+  return result;
+}
+
+ScrDyn *scr_crypto_ecdh_set_private_key(ScrDyn *handle, ScrDyn *key, ScrDyn *encoding,
+                                        double argc) {
+  ScrDyn *args[2] = {key, encoding};
+  if (!se_typed_native(handle))
+    return se_typed_island_call(handle, "setPrivateKey", args,
+                                se_typed_argc(argc, 2), "ECDH.setPrivateKey");
+  ScEcdh *e = handle->v.handle.ptr;
+  ScrDyn *raw[2] = {key, encoding};
+  ScrDyn *u[2] = {NULL, NULL};
+  ScrDyn *result = NULL;
+  if (!se_typed_unbox(raw, 2, u)) return NULL;
+  result = se_set_private_key(e, handle, u[0], argc > 1 ? u[1] : scr_dyn_undefined());
+  for (size_t i = 0; i < 2; i++) scr_dyn_release(u[i]);
+  return result;
+}
+
+ScrDyn *scr_crypto_ecdh_set_public_key(ScrDyn *handle, ScrDyn *key, ScrDyn *encoding,
+                                       double argc) {
+  ScrDyn *args[2] = {key, encoding};
+  if (!se_typed_native(handle))
+    return se_typed_island_call(handle, "setPublicKey", args,
+                                se_typed_argc(argc, 2), "ECDH.setPublicKey");
+  ScEcdh *e = handle->v.handle.ptr;
+  ScrDyn *raw[2] = {key, encoding};
+  ScrDyn *u[2] = {NULL, NULL};
+  ScrDyn *result = NULL;
+  if (!se_typed_unbox(raw, 2, u)) return NULL;
+  result = se_set_public_key(e, handle, u[0], argc > 1 ? u[1] : scr_dyn_undefined());
+  for (size_t i = 0; i < 2; i++) scr_dyn_release(u[i]);
+  return result;
+}

@@ -43,7 +43,7 @@ const BASE: NativeLinkFeatures = noLinkFeatures();
 
 async function fixture(
   target: NativeTargetSpec = MACOS_ARM64_TARGET,
-  options: { icu?: boolean } = {},
+  options: { icu?: boolean; systemIcu?: boolean } = {},
 ) {
   const root = await mkdtemp(join(tmpdir(), "scriptc-runtime-pack-unit-"));
   const packagePath = join(root, "package.json");
@@ -70,7 +70,16 @@ async function fixture(
   const staticPasswd = await artifact("artifacts/static.o", "static");
   const regex = await artifact("artifacts/regex.a", "regex");
   const zlib = await artifact("artifacts/zlib.a", "zlib");
-  const intl = options.icu === true ? await artifact("artifacts/intl.o", "intl") : null;
+  const intl =
+    options.icu === true || options.systemIcu === true
+      ? await artifact("artifacts/intl.o", "intl")
+      : null;
+  // A pack that takes ICU from the host links no ICU object and no archive,
+  // but still installs the data file every Intl build needs.
+  const intlSystem =
+    options.systemIcu === true ? await artifact("artifacts/intlSystem.o", "intlSystem") : null;
+  const icuData =
+    options.systemIcu === true ? await artifact("artifacts/icu/icudt78l.dat", "icudt78l") : null;
   await writeFile(join(root, "license.txt"), "license");
   const units = [
     {
@@ -103,8 +112,17 @@ async function fixture(
       : [
           {
             source: "scr_intl.c",
-            predicate: true,
+            predicate: "intl",
             variants: [{ id: "default", when: {}, defines: [], ...intl }],
+          },
+        ]),
+    ...(intlSystem === null
+      ? []
+      : [
+          {
+            source: "scr_intl_icu_system.c",
+            predicate: "intl",
+            variants: [{ id: "default", when: {}, defines: [], ...intlSystem }],
           },
         ]),
   ];
@@ -139,6 +157,7 @@ async function fixture(
       { id: "libregexp", predicate: { all: ["regex"], not: ["fileHandle"] }, ...regex },
       { id: "zlib", predicate: "fileHandle", ...zlib },
     ],
+    ...(icuData === null ? {} : { data: [icuData] }),
     system_libraries: [{ name: "System", predicate: true }],
     licenses: [{ path: "license.txt", license: "fixture" }],
   };
@@ -1174,10 +1193,27 @@ describe("runtime pack Intl capability", () => {
     expect(selected.runtime.map((variant) => variant.path)).toContain("artifacts/intl.o");
   });
 
-  test("a pack without ICU refuses Intl by target and names the pack that provides it", async () => {
+  test("a pack without ICU refuses Intl by target and names the packs that provide it", async () => {
     const { manifest } = await fixture(MACOS_ARM64_TARGET);
     expect(() => selectRuntimePackArtifacts(manifest, { ...BASE, intl: true }, "release")).toThrow(
-      /the macos-arm64 runtime pack has no Intl support: it ships no ICU objects, and only the linux-x64-gnu runtime pack \(@scriptc\/runtime-linux-x64-gnu\) provides Intl/,
+      /the macos-arm64 runtime pack has no Intl support: it carries no ICU, and only the linux-x64-gnu and macos-arm64 packs \(@scriptc\/runtime-linux-x64-gnu, @scriptc\/runtime-darwin-arm64\) provide Intl/,
     );
+  });
+
+  test("a pack that takes ICU from the system links both Intl units and installs their data", async () => {
+    const { manifest } = await fixture(MACOS_ARM64_TARGET, { systemIcu: true });
+    const selected = selectRuntimePackArtifacts(manifest, { ...BASE, intl: true }, "release");
+    expect(selected.runtime.map((variant) => variant.path)).toEqual([
+      "artifacts/base.o",
+      "artifacts/intl.o",
+      "artifacts/intlSystem.o",
+    ]);
+    // No ICU archive is linked: the loader opens the system library instead.
+    expect(selected.archives).toEqual([]);
+    expect(selected.data.map((entry) => entry.path)).toEqual(["artifacts/icu/icudt78l.dat"]);
+    // A program without Intl installs neither unit nor data.
+    const plain = selectRuntimePackArtifacts(manifest, BASE, "release");
+    expect(plain.runtime.map((variant) => variant.path)).toEqual(["artifacts/base.o"]);
+    expect(plain.data).toEqual([]);
   });
 });

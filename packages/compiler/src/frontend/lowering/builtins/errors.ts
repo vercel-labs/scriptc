@@ -1,9 +1,10 @@
 import * as ts from "../../ts7/adapter.js";
 import { type Lowerer } from "../lowerer.js";
 import { isJsSourceFile, locOf } from "../../program.js";
+import { withoutParenthesesTypeWrappers } from "../../outer-expressions.js";
 import { dynUndefinedExpr } from "../../../ir/build.js";
 import { isSafeToDiscard } from "../expressions/evaluation-safety.js";
-import { builtinErrorNew, classHasIndexSignature } from "../lower-classes.js";
+import { builtinErrorNew, classHasIndexSignature, type ClassInfo } from "../lower-classes.js";
 import {
   BOOL,
   CAUGHT,
@@ -201,6 +202,7 @@ export function lowerErrorCodeProperty(
   const systemField =
     ["errno", "syscall", "path", "dest"].includes(expr.name.text) ||
     (expr.name.text === "code" && programClassMayOwnCode(lowerer, recvT.className));
+
   if (
     !systemField &&
     expr.name.text !== "code" &&
@@ -221,7 +223,13 @@ export function lowerErrorCodeProperty(
   if (expr.name.text === "code" && isExecExceptionType(lowerer, lowerer.typeOf(expr.expression))) {
     refuseExecExceptionCode(lowerer, expr);
   }
-  const rawReceiver = lowerer.lowerExpr(expr.expression);
+  // A read through an `Error & { … }` assertion keeps the value's own class
+  // fields: lowering the asserted type would answer the shared Error view and
+  // lose a program subclass's field (Node reads the field).
+  const receiverNode = systemField
+    ? withoutParenthesesTypeWrappers(expr.expression)
+    : expr.expression;
+  const rawReceiver = lowerer.lowerExpr(receiverNode);
   // A checked-dynamic value narrowed to a standard Error subclass (`err
   // instanceof TypeError` on an unknown): these members are slots of the
   // Error root every error class shares, so the value enters through the
@@ -230,7 +238,7 @@ export function lowerErrorCodeProperty(
   const receiver =
     rawReceiver.type.kind === "dyn"
       ? lowerer.coerceInto(
-          expr.expression,
+          receiverNode,
           rawReceiver,
           STANDARD_ERROR_SUBCLASSES.has(recvT.className)
             ? { kind: "object", className: "%Error" }
@@ -278,12 +286,22 @@ export function lowerErrorCodeProperty(
  * exists). The runtime error classes keep `code` in the errno slot. */
 function programClassMayOwnCode(lowerer: Lowerer, className: string): boolean {
   for (const [name, info] of lowerer.classes) {
-    if (name.startsWith("%")) continue;
+    if (info.def.runtime) continue;
     if (name !== className && !lowerer.isSubclassOf(name, className)) continue;
     if (info.def.fields.some((f) => f.name === "code" || f.name === DYN_CLASS_PROPERTIES))
       return true;
     if (classHasIndexSignature(info) || info.erasedFields?.has("code") === true) return true;
+    if (classChainHasCodeAccessor(info)) return true;
   }
+  return false;
+}
+
+/** Whether the class or an ancestor declares a `code` accessor: its getter
+ * or setter is an own property of the instance in Node, so the read must go
+ * through the value's dynamic view rather than the runtime errno slot. */
+function classChainHasCodeAccessor(info: ClassInfo): boolean {
+  for (let c: ClassInfo | null = info; c; c = c.base)
+    if (c.methods.has("get:code") || c.methods.has("set:code")) return true;
   return false;
 }
 
@@ -292,9 +310,10 @@ function programClassMayOwnCode(lowerer: Lowerer, className: string): boolean {
  * `code` declared without storage (an index signature, a `declare` field),
  * which is an own property of the instance. */
 export function classHoldsOwnCode(lowerer: Lowerer, className: string): boolean {
-  const info = className.startsWith("%") ? undefined : lowerer.classes.get(className);
-  if (!info) return false;
+  const info = lowerer.classes.get(className);
+  if (!info || info.def.runtime) return false;
   if (info.def.fields.some((f) => f.name === "code") || classHasIndexSignature(info)) return true;
+  if (classChainHasCodeAccessor(info)) return true;
   for (let c: typeof info | null = info; c; c = c.base)
     if (c.erasedFields?.has("code") === true) return true;
   return false;

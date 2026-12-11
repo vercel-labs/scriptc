@@ -27,6 +27,19 @@ export type UntypedCause =
   | { kind: "json-binding"; name: string }
   | { kind: "json" }
   | { kind: "javascript" }
+  /** A class instance the program makes a dynamic value. `where` is the
+   * crossing source site (`file:line`); `parameter` is the call parameter
+   * that received it, when the crossing is a call argument. */
+  | {
+      kind: "class-crossing";
+      name: string;
+      className: string;
+      where: string;
+      /** An untyped callback checked into a signature that accepts the
+       * class, rather than an instance handed to untyped code. */
+      callback?: boolean;
+      parameter?: { name: string; type: string };
+    }
   | {
       kind: "slot";
       name: string;
@@ -45,11 +58,81 @@ export function causePhrase(cause: UntypedCause): string {
       return "untyped `JSON.parse` result";
     case "javascript":
       return "untyped JavaScript file";
+    case "class-crossing": {
+      if (cause.callback === true)
+        return `an untyped callback receiving \`${cause.className}\` values is checked at ${cause.where}`;
+      if (cause.parameter === undefined)
+        return `an instance of \`${cause.className}\` flows into untyped code at ${cause.where}`;
+      const { type, name } = cause.parameter;
+      const article = /^(any|unknown)$/.test(type) ? "an" : "a";
+      const parameter = name === "" ? `\`${type}\` parameter` : `\`${type}\` parameter \`${name}\``;
+      return `an instance of \`${cause.className}\` flows into ${article} ${parameter} at ${cause.where}`;
+    }
     case "slot":
       return cause.owner === undefined
         ? `\`${cause.name}\` is a dynamic slot (declared \`${cause.declaredType}\`, which does not compile)`
         : `\`${cause.name}\` is a dynamic piece of \`${cause.owner}\` (declared \`${cause.declaredType}\`, which does not compile)`;
   }
+}
+
+/** The untyped source construct a dynamic operation came from, as the
+ * warning names it (`for…of over unknown[]`, a property read, a call). */
+export type UntypedConstruct =
+  | { kind: "for-of"; type: string }
+  | { kind: "for"; type: string }
+  | { kind: "while"; type: string }
+  | { kind: "property"; type: string }
+  | { kind: "call"; type: string }
+  | { kind: "object-literal" }
+  | { kind: "array-literal" }
+  | { kind: "operation"; type: string };
+
+export function constructPhrase(construct: UntypedConstruct): string {
+  const spelling = "type" in construct ? construct.type : "";
+  const type = spelling === "" ? null : `\`${spelling}\``;
+  switch (construct.kind) {
+    case "for-of":
+      return type === null ? "a for…of loop" : `a for…of loop over ${type}`;
+    case "for":
+      return type === null ? "a `for` loop" : `a \`for\` loop over ${type}`;
+    case "while":
+      return type === null ? "a `while` loop" : `a \`while\` loop over ${type}`;
+    case "property":
+      return type === null ? "a property read" : `a property read on ${type}`;
+    case "call":
+      return type === null ? "a call of an untyped value" : `a call of ${type}`;
+    case "object-literal":
+      return "an object literal with untyped values";
+    case "array-literal":
+      return "an array literal with untyped values";
+    case "operation":
+      return type === null ? "an operation on untyped values" : `an operation on ${type}`;
+  }
+}
+
+/** The cause as a clause after "because"; an untyped JavaScript file reads
+ * as a sentence there rather than as a noun phrase. */
+function causeClause(cause: UntypedCause): string {
+  return cause.kind === "javascript" ? "the file is untyped JavaScript" : causePhrase(cause);
+}
+
+/** One named function in the warning: its construct, its untyped value and
+ * why it likely runs often (the construct already says "loop" when it is
+ * one). */
+function entryDetail(entry: DynamicTierEntry): string {
+  const parts: string[] = [];
+  if (entry.construct !== undefined) parts.push(constructPhrase(entry.construct));
+  if (entry.cause === null) {
+    if (entry.construct === undefined) parts.push("compiles to the dynamic tier");
+  } else if (entry.construct === undefined) {
+    parts.push(causePhrase(entry.cause));
+  } else {
+    parts.push(`because ${causeClause(entry.cause)}`);
+  }
+  let text = parts.join(", ");
+  if (entry.hot !== null && !(entry.construct !== undefined && entry.hot === "loop"))
+    text += `, ${HOT_PHRASE[entry.hot]}`;
+  return text;
 }
 
 export interface DynamicTierEntry {
@@ -63,6 +146,9 @@ export interface DynamicTierEntry {
   /** Why the function likely runs often; null for a cold function or one
    * found only for strict mode. */
   hot: HotReason | null;
+  /** The untyped construct the dynamic operation came from, when the
+   * function was ranked likely hot. */
+  construct?: UntypedConstruct;
 }
 
 export interface DynamicTierPackageCount {
@@ -82,10 +168,7 @@ export function dynamicTierDiag(
   const shown = entries.slice(0, DYNAMIC_TIER_SHOWN);
   const lines = [
     `${n} function${n === 1 ? "" : "s"} that likely run${n === 1 ? "s" : ""} often use${n === 1 ? "s" : ""} untyped values, which runs slower than typed code:`,
-    ...shown.map(
-      (e) =>
-        `  ${e.name} (${e.where}): ${e.cause === null ? "compiles to the dynamic tier" : causePhrase(e.cause)}${e.hot === null ? "" : `, ${HOT_PHRASE[e.hot]}`}`,
-    ),
+    ...shown.map((e) => `  ${e.name} (${e.where}): ${entryDetail(e)}`),
     ...(n > shown.length ? [`  and ${n - shown.length} more`] : []),
     ...(packages.length === 0
       ? []
@@ -148,12 +231,10 @@ export function isPerformanceCode(code: string): boolean {
   return /^SC61\d{2}$/.test(code);
 }
 
-/** The one-line form a build and the coverage report print for a
- * performance warning: the count and what it means, without the list of
- * functions. The list stays in the diagnostic's message, which
- * `--print=diagnostics` writes and `coverage --explain-dynamic` reports.
- * A performance hint names work that runs slower, not a difference in
- * behavior, so it earns one line beside the program's real warnings. */
+/** The one-line form of a performance warning: the count and what it
+ * means, without the list of functions. The coverage report's default view
+ * prints this; `coverage --explain-dynamic` prints the diagnostic's full
+ * message. */
 export function performanceSummary(diag: ScrDiagnostic): string {
   if (diag.code !== DYNAMIC_TIER_CODE && diag.code !== STRICT_DYNAMIC_TIER_CODE)
     return diag.message;
@@ -162,7 +243,9 @@ export function performanceSummary(diag: ScrDiagnostic): string {
 }
 
 /** The warning as a build prints it: no source excerpt (it names several
- * functions), then its closing line. */
+ * functions), one summary line, then its closing line. The named functions
+ * and their untyped constructs stay in the diagnostic's message, which
+ * `--print=diagnostics` writes and coverage `--explain-dynamic` reports. */
 export function renderPerformanceWarnings(diags: readonly ScrDiagnostic[]): string {
   const blocks = diags.map(
     (d) =>

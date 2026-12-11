@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/regex-match-own-keys/main.ts"
+ ],
+ "diags": []
+}

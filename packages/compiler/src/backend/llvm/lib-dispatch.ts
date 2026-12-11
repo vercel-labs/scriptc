@@ -1839,6 +1839,7 @@ export function emitLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
       return host.emitAsyncContextLibCall(e);
     case "process":
     case "stdin":
+    case "stdio":
       return host.emitProcessLibCall(e);
     case "module":
     case "worker":

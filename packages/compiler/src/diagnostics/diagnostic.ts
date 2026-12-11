@@ -28,7 +28,10 @@
  *            alternate backend or execution target does not include it
  *            (SC3001 — LLVM IR tier refusal; SC3002 — target/capability
  *            refusal; SC3003 — helper installation/version failure; SC3004
- *            — helper code-generation failure)
+ *            — helper code-generation failure; SC3010–SC3014, reserved for
+ *            the serialized IR input format — malformed envelope or schema,
+ *            unsupported version/capability, semantic validation failure,
+ *            runtime-ABI mismatch, and privileged construct refusal)
  *   SC4xxx  library-mode/profile refusals (the library-emission mode): profile
  *            malformed (SC4001), export unresolved (SC4002), unmappable
  *            signature (SC4003), async/generator export (SC4004), the

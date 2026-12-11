@@ -331,6 +331,22 @@ export const processSignatures = defineLibFnSignatures({
   /** The same stream object for a procStream VALUE (the cursor methods'
    * receiver): its scalar representation IS the descriptor. */
   "process.stdioOf": { argTypes: [PROCSTREAM_T], result: DYN },
+  /** The descriptor a process-stream value names, read from the stream
+   * object it boxes to (scr_dyn_process_stdio_fd). */
+  "process.stdioFdOf": { argTypes: [DYN], result: F64 },
+  /** tty.WriteStream#getColorDepth(env?) on a stream value: Node's color
+   * rules over the environment value (undefined reads process.env). */
+  "stdio.colorDepth": { argTypes: [DYN], result: F64 },
+  /** tty.WriteStream#hasColors(...) with the original argument count and
+   * both argument slots, reproducing Node's overload reading and count
+   * validation. */
+  "stdio.hasColors": { argTypes: [DYN, DYN, F64], result: BOOL },
+  /** A compiled 'resize' listener on a process stream value: the listener
+   * (moved in) joins the stream's resize list, on or once. */
+  "stdio.onResize": {
+    argTypes: [PROCSTREAM_T, { kind: "func", params: [], ret: VOID }, BOOL],
+    result: VOID,
+  },
   /** The same stream object, reached by the typed write-slot lowering
    * (the write method as a value, its replacement, a patched program's
    * typed writes): identical at run time. */
@@ -404,6 +420,8 @@ export const processSignatures = defineLibFnSignatures({
   /** Validated isatty(3) probe. Stream property lowering maps false to
    * undefined; tty.isatty exposes the boolean result directly. */
   "process.isTTY": { argTypes: [F64], result: BOOL },
+  /** The isatty(3) probe over a process-stream VALUE. */
+  "process.isTTYOf": { argTypes: [PROCSTREAM_T], result: BOOL },
   "process.isTTYValue": { argTypes: [DYN], result: BOOL },
   // Like process.envGet: the result is the module's interned
   // `number | undefined` union — checked by arms in the libCall case.
@@ -413,6 +431,10 @@ export const processSignatures = defineLibFnSignatures({
    * yields the undefined arm, exactly Node's missing `.columns`. Never
    * throws. */
   "process.columns": { argTypes: [F64], result: VOID },
+  /** The same geometry over a process-stream VALUE (its fd is the scalar
+   * the type carries). */
+  "process.columnsOf": { argTypes: [PROCSTREAM_T], result: VOID },
+  "process.rowsOf": { argTypes: [PROCSTREAM_T], result: VOID },
   /** Terminal height, with the same fd and optional-number contract. */
   "process.rows": { argTypes: [F64], result: VOID },
   /** process.stdin.isRaw: the raw-mode flag of a TTY stdin as the

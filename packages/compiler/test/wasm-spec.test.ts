@@ -56,15 +56,9 @@ describe("WebAssembly spec test suite", () => {
       const v8 = v8Validate(c.bytes);
       if ((v8 ? "valid" : "invalid") !== c.v8) wrong.push(`${c.where}: V8 changed its verdict`);
       // Multiple memories are the one proposal outside the translatable set
-      // that 2.0 tests exercise (as invalid; V8 accepts them). SIMD is typed
-      // but still outside the set until its translation lands, so a valid
-      // SIMD module is reported unsupported rather than invalid.
+      // that 2.0 tests exercise (as invalid; V8 accepts them).
       const allowed =
-        s.status !== "unsupported" ||
-        s.unsupported.every(
-          (feature) =>
-            feature === "multi-memory" || feature === "simd" || feature === "relaxed-simd",
-        );
+        s.status !== "unsupported" || s.unsupported.every((feature) => feature === "multi-memory");
       if (accepted(s.status) !== v8 || !allowed) {
         wrong.push(`${c.where}: ${s.status} ${s.error ?? ""} (V8 ${v8 ? "accepts" : "rejects"})`);
       }
@@ -145,7 +139,7 @@ describe("modules inlined by packages in this workspace", () => {
         ),
       );
 
-  test("undici's llhttp: the scalar module translates, the SIMD one needs SIMD", () => {
+  test("undici's llhttp: both the scalar and SIMD modules translate", () => {
     const scalar = inline(
       "node_modules/.pnpm/undici@7.*/node_modules/undici/lib/llhttp/llhttp-wasm.js",
     );
@@ -159,7 +153,11 @@ describe("modules inlined by packages in this workspace", () => {
       expect(v8Validate(bytes)).toBe(true);
     }
     for (const bytes of simd) {
-      expect(analyzeWasm(bytes)).toMatchObject({ status: "unsupported", unsupported: ["simd"] });
+      expect(analyzeWasm(bytes)).toMatchObject({
+        status: "valid",
+        features: ["simd"],
+        unsupported: [],
+      });
       expect(v8Validate(bytes)).toBe(true);
     }
   });

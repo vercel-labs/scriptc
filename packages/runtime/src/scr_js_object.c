@@ -185,7 +185,11 @@ static ScrDyn *scr_js_load_hit(ScrDyn *receiver, const ScrJsIcEntry *entry) {
         holder->v.obj.layout != entry->target)
       return NULL;
   }
-  return scr_dyn_slot_take(holder->v.obj.slots[entry->slot]);
+  /* A slot read finds as a cell answers it with the retain it needed
+   * anyway; only an immediate pays the runtime call that boxes it. */
+  void *word = holder->v.obj.slots[entry->slot];
+  if (scr_jsval_is_cell(word)) return scr_dyn_retain((ScrDyn *)scr_jsval_cell(word));
+  return scr_dyn_slot_take(word);
 }
 
 /* An absent entry: its target is this tag and its holder is a placeholder
@@ -467,6 +471,15 @@ ScrDyn *scr_js_index_probe(ScrDyn *receiver, double index) {
   return scr_dyn_retain(receiver->v.arr.items[i]);
 }
 
+/* A layout slot's value for a probe (+1). A cell answers with the retain the
+ * caller needs anyway; an immediate is boxed once and left in the slot, so a
+ * property read more than once allocates only on the first read. */
+static inline ScrDyn *scr_js_slot_value(ScrDyn *object, size_t slot) {
+  void *word = object->v.obj.slots[slot];
+  if (scr_jsval_is_cell(word)) return scr_dyn_retain((ScrDyn *)scr_jsval_cell(word));
+  return scr_dyn_retain(scr_dyn_slot_borrow(object, slot));
+}
+
 ScrDyn *scr_js_keyed_probe(ScrDyn *receiver, const ScrDyn *key, ScrJsIc *ic) {
   if (key->kind == SCR_DYN_NUM) return scr_js_index_probe(receiver, key->v.num);
   if (key->kind != SCR_DYN_STR || receiver->kind != SCR_DYN_OBJ) return NULL;
@@ -479,10 +492,10 @@ ScrDyn *scr_js_keyed_probe(ScrDyn *receiver, const ScrDyn *key, ScrJsIc *ic) {
     if (slot >= len) continue;
     const ScrLayoutKey *found = &shape->keys[slot];
     if (found->len == name->len && scr_key_equal(found->key, name->data, name->len))
-      return scr_dyn_slot_take(receiver->v.obj.slots[slot]);
+      return scr_js_slot_value(receiver, slot);
   }
   size_t slot = scr_js_layout_find(shape, name->data, name->len);
   if (slot == SIZE_MAX) return NULL;
   scr_js_ic_add(ic, UINT32_MAX, (ScrJsIcEntry){NULL, NULL, NULL, NULL, slot});
-  return scr_dyn_slot_take(receiver->v.obj.slots[slot]);
+  return scr_js_slot_value(receiver, slot);
 }

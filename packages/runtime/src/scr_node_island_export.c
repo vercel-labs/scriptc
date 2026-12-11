@@ -657,7 +657,13 @@ const void *scr_ni_export_identity(uint32_t id) {
   return identity;
 }
 
+static void ni_exit_cleanup_ensure(void);
+
 uint32_t scr_ni_live_exports(void) {
+  /* The island start reads this count to register the exit pass before its
+   * stop handler; the stack runs newest first, so the pass runs after
+   * Node's shutdown work. */
+  ni_exit_cleanup_ensure();
   uint32_t n = 0;
   bool held = ni_exports_take();
   for (uint32_t i = 1; i < ni_exports_len; i++) n += ni_exports[i].value != NULL;
@@ -966,6 +972,80 @@ typedef struct {
 } NiMethods;
 static NiMethods *ni_methods = NULL;
 static size_t ni_nmethods = 0, ni_methods_cap = 0;
+/* The class tables, the export table and the shared modules all release in
+ * one pass at exit. The first registration from either side registers it:
+ * a program whose islands never share a module still leaves class tables,
+ * and the RC audit counts whatever they hold.
+ *
+ * The pass runs AFTER Node's own shutdown work. The exit stack runs newest
+ * first, so it must be registered before the island's stop handler
+ * (scr_node_island.c ni_start registers this first, then ni_stop_atexit,
+ * whose exit listeners, shutdown microtasks and Node stop therefore run
+ * before it). A class table registered lazily while Node is already running
+ * finds the pass already registered and does not re-register it ahead of
+ * the stop handler. */
+static bool ni_exit_cleanup_registered = false;
+static void ni_exit_cleanup_ensure(void) {
+  if (ni_exit_cleanup_registered) return;
+  if (scr_atexit(scr_ni_exports_release_all) == 0) ni_exit_cleanup_registered = true;
+}
+
+#include <stdatomic.h>
+/* The classes whose value crossed, by class-object address: a lock-free set
+ * the main thread appends to at registration (release stores) and a worker
+ * thread reads when it defines a fenced symbol on a class value it holds.
+ * The registry itself is main-thread state and may be reallocated by a
+ * crossing, so it is never read off that thread. Compiler-emitted class
+ * objects are static binaries, which is why the set is keyed by address
+ * rather than carried in the object. */
+#define NI_CROSSED_CAP 4096
+static _Atomic(uintptr_t) ni_crossed_ptrs[NI_CROSSED_CAP];
+static _Atomic(size_t) ni_crossed_len;
+static _Atomic(int) ni_crossed_overflow;
+
+static void ni_crossed_mark_one(const ScrClassObj *obj) {
+  if (obj == NULL) return;
+  uintptr_t p = (uintptr_t)obj;
+  size_t n = atomic_load_explicit(&ni_crossed_len, memory_order_relaxed);
+  for (size_t i = 0; i < n; i++)
+    if (atomic_load_explicit(&ni_crossed_ptrs[i], memory_order_acquire) == p) return;
+  if (n == NI_CROSSED_CAP) {
+    /* More crossed classes than the set holds: a worker's answer then errs
+     * toward the refusal. */
+    atomic_store_explicit(&ni_crossed_overflow, 1, memory_order_release);
+    return;
+  }
+  atomic_store_explicit(&ni_crossed_ptrs[n], p, memory_order_release);
+  atomic_store_explicit(&ni_crossed_len, n + 1, memory_order_release);
+}
+
+/* Marks the class and every ancestor of it: the island answers instanceof
+ * for a subclass instance by the hierarchy interval, so a hook on an
+ * ancestor is replaced exactly like one on the class itself, and a worker
+ * defining it must be refused too. Runs on the main thread at registration;
+ * the walk reads the class value's [[Prototype]] chain (B extends A links
+ * B's table to A's) without creating anything. */
+static void ni_crossed_mark(const ScrDyn *cls) {
+  if (cls == NULL || cls->kind != SCR_DYN_FUNC || cls->v.fn.class_obj == NULL) return;
+  ni_crossed_mark_one(cls->v.fn.class_obj);
+  ScrDyn *base = scr_dyn_function_prototype_override(cls);
+  while (base != NULL) {
+    if (base->kind == SCR_DYN_FUNC && base->v.fn.class_obj != NULL)
+      ni_crossed_mark_one(base->v.fn.class_obj);
+    ScrDyn *next = base->kind == SCR_DYN_FUNC ? scr_dyn_function_prototype_override(base) : NULL;
+    scr_dyn_release(base);
+    base = next;
+  }
+}
+
+static bool ni_crossed_marked(const ScrClassObj *obj) {
+  if (atomic_load_explicit(&ni_crossed_overflow, memory_order_acquire) != 0) return true;
+  uintptr_t p = (uintptr_t)obj;
+  size_t n = atomic_load_explicit(&ni_crossed_len, memory_order_acquire);
+  for (size_t i = 0; i < n; i++)
+    if (atomic_load_explicit(&ni_crossed_ptrs[i], memory_order_acquire) == p) return true;
+  return false;
+}
 
 static ScrDyn *ni_methods_of(const ScrDyn *v) {
   if (v->kind != SCR_DYN_TYPED_REF || v->v.typed_ref.type_key == NULL) return NULL;
@@ -991,6 +1071,7 @@ ScrDyn *scr_node_island_class_methods(ScrDyn *value, ScrDyn *builder) {
       ni_methods_of(value) == NULL) {
     ScrDyn *table = scr_dyn_call(builder, NULL, 0, "class methods");
     if (table == NULL) return NULL;
+    ni_exit_cleanup_ensure();
     if (ni_nmethods == ni_methods_cap) {
       ni_methods_cap = ni_methods_cap ? ni_methods_cap * 2 : 8;
       NiMethods *grown = realloc(ni_methods, ni_methods_cap * sizeof *grown);
@@ -1003,6 +1084,7 @@ ScrDyn *scr_node_island_class_methods(ScrDyn *value, ScrDyn *builder) {
     ni_methods[ni_nmethods].ctor = NULL;
     ni_methods[ni_nmethods].ranged = false;
     ni_nmethods++;
+    ni_crossed_mark(value);
   }
   return scr_dyn_retain(value);
 }
@@ -1026,13 +1108,53 @@ static NiMethods *ni_methods_of_class(const ScrDyn *cls) {
   return NULL;
 }
 
+bool scr_ni_class_crossed(const ScrDyn *cls) {
+  if (cls == NULL || cls->kind != SCR_DYN_FUNC || cls->v.fn.class_obj == NULL) return false;
+  /* The registry is main-thread state: off that thread a class value's
+   * crossing is answered by the lock-free set the crossing recorded in. */
+  if (!scr_ni_main_thread()) return ni_crossed_marked(cls->v.fn.class_obj);
+  if (ni_methods_of_class(cls) != NULL) return true;
+  /* An ancestor of a class the island holds answers instanceof there by the
+   * hierarchy interval: a hook on it now would be replaced by that answer
+   * for every registered subclass instance, so it counts as crossing
+   * too. */
+  const ScrClassObj *own = cls->v.fn.class_obj;
+  for (size_t i = 0; i < ni_nmethods; i++) {
+    const NiMethods *m = &ni_methods[i];
+    if (m->ranged && own->pre <= m->pre && m->pre <= own->post) return true;
+  }
+  return false;
+}
+
+
 ScrDyn *scr_node_island_class_methods_of(ScrDyn *cls, ScrDyn *builder, ScrDyn *ctor) {
+  /* The units every program links ask through this hook whether a class
+   * value has crossed (scr_json.c's symbol-keyed define). Installed here,
+   * on the registration path a class crosses through, before any hook can
+   * be defined on it: never from a constructor. */
+  scr_ni_class_crossed_hook = scr_ni_class_crossed;
   /* The island's thread only, as above (a shared module's accessor runs
    * there; nothing else calls this). */
   if (!scr_ni_main_thread()) return scr_dyn_retain(cls);
   if (cls->kind != SCR_DYN_FUNC || cls->v.fn.class_obj == NULL || cls->v.fn.sig == NULL ||
       strncmp(cls->v.fn.sig, "classval:", 9) != 0)
     return scr_dyn_retain(cls);
+  /* A class that defines Symbol.hasInstance (as a member or added to its
+   * value later) cannot cross: island code's `instanceof` asks the
+   * representative, which carries the bridge's hierarchy check, so the hook
+   * would be silently replaced where it would deny or throw. */
+  /* The mark is published before the hook is looked for: a worker defining
+   * Symbol.hasInstance while this registration runs reads it from its own
+   * thread and is refused, and this check catches a hook that completed
+   * before the mark (the define re-checks after installing one too, so
+   * neither order admits it). */
+  ni_crossed_mark(cls);
+  if (scr_dyn_has_instance_property(cls)) {
+    static const char message[] =
+        "scriptc: a class with a Symbol.hasInstance hook cannot cross into a Node island";
+    scr_throw_error_msg_code(SCR_ERR_TYPE, message, sizeof message - 1, "SC2020");
+    return NULL;
+  }
   NiMethods *known = ni_methods_of_class(cls);
   if (known != NULL) {
     if (known->ctor == NULL && ctor->kind == SCR_DYN_FUNC) known->ctor = scr_dyn_retain(ctor);
@@ -1055,6 +1177,16 @@ ScrDyn *scr_node_island_class_methods_of(ScrDyn *cls, ScrDyn *builder, ScrDyn *c
   ScrDyn *table = builder->kind == SCR_DYN_FUNC ? scr_dyn_call(builder, NULL, 0, "class methods")
                                                 : scr_dyn_new_obj();
   if (table == NULL) return NULL;
+  ni_exit_cleanup_ensure();
+  /* The builder ran JavaScript: a hook defined while it ran is refused
+   * before the class is recorded. */
+  if (scr_dyn_has_instance_property(cls)) {
+    scr_dyn_release(table);
+    static const char message[] =
+        "scriptc: a class with a Symbol.hasInstance hook cannot cross into a Node island";
+    scr_throw_error_msg_code(SCR_ERR_TYPE, message, sizeof message - 1, "SC2020");
+    return NULL;
+  }
   if (ni_nmethods == ni_methods_cap) {
     ni_methods_cap = ni_methods_cap ? ni_methods_cap * 2 : 8;
     NiMethods *grown = realloc(ni_methods, ni_methods_cap * sizeof *grown);
@@ -1074,6 +1206,7 @@ ScrDyn *scr_node_island_class_methods_of(ScrDyn *cls, ScrDyn *builder, ScrDyn *c
   ni_methods[ni_nmethods].pre = cls->v.fn.class_obj->pre;
   ni_methods[ni_nmethods].post = cls->v.fn.class_obj->post;
   ni_nmethods++;
+  ni_crossed_mark(cls);
   return scr_dyn_retain(cls);
 }
 
@@ -1819,7 +1952,7 @@ void scr_node_island_share(ScrStr *path, ScrStr *exports, ScrDyn *accessor) {
         memcmp(ni_shared[i].path->data, path->data, path->len) == 0)
       return;
   /* Released at exit (after Node stopped, when it started: atexit order). */
-  if (ni_nshared == 0 && ni_shared_cap == 0) scr_atexit(scr_ni_exports_release_all);
+  ni_exit_cleanup_ensure();
   if (ni_nshared == ni_shared_cap) {
     ni_shared_cap = ni_shared_cap ? ni_shared_cap * 2 : 8;
     NiShared *grown = realloc(ni_shared, ni_shared_cap * sizeof *grown);

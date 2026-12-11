@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/interface-extends-class-tostringtag.ts"
+ ],
+ "diags": []
+}

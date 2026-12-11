@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/js-union-all-optional-record-arms-nested-array.js"
+ ],
+ "diags": []
+}

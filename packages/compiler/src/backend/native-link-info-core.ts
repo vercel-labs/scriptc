@@ -113,10 +113,11 @@ export interface NativeLinkFeatures {
    * message keeps the default scr_http.o and does not link the stream. */
   httpBodyIter?: boolean;
   /** assert.ifError needs the inspect unit's scr_insp_dyn entry: links the
-   * SCR_ASSERT_INSPECT_OPS build of scr_inspect.c, whose constructor
-   * installs it. Absent for every other program, so a program that only
-   * logs records keeps the default inspect object, whose constructor-free
-   * build drops the dyn renderer and the dyn tier with it. */
+   * SCR_ASSERT_INSPECT_OPS build of scr_inspect.c, which main() installs by
+   * calling scr_inspect_install(). Absent for every other program, so a
+   * program that only logs records keeps the default inspect object, whose
+   * build without the table drops the dyn renderer and the dyn tier with
+   * it. */
   assertIfErrorDyn?: boolean;
   /** An fs.ReadStream or fs.WriteStream whose options can hold a `signal`:
    * links the SCR_FS_STREAM_SIGNAL build of the fs stream unit, and the
@@ -125,11 +126,6 @@ export interface NativeLinkFeatures {
   /** Calls into Node.js (@scriptc/node): scr_node_island.c and the
    * SCR_NODE_ISLANDS variant of the event loop unit. */
   nodeIsland?: boolean;
-  /** A program that can render a non-Error value through assert.ifError:
-   * the compiler emits scr_inspect_install() from main() and the library
-   * initializer, so the unit's optional table is installed without a
-   * constructor (a constructor is a linker GC root). */
-  assertInspect?: boolean;
   /** Module namespace objects as checked-dynamic values link
    * scr_module_namespace.c; absent (false) otherwise. */
   moduleNamespace?: boolean;
@@ -221,6 +217,10 @@ export interface NativeLinkFeatures {
   /** A partial record assertion to a type whose values may be frozen
    * compiles scr_record_view_frozen.c; absent (false) otherwise. */
   recordViewFrozen?: boolean;
+  /** A program that can register a rejection listener: the compiler emits
+   * scr_rjh_owed_install() so the owed queue is linked. Absent (false)
+   * otherwise. */
+  rejectionEvents?: boolean;
   /** A generator that binds its parameters at the call: scr_gen_bind.c.
    * Absent (false) for programs without one. */
   genBind?: boolean;
@@ -581,6 +581,13 @@ export const LINK_FEATURE_REQUIREMENTS: readonly LinkFeatureRequirement[] = [
   // would select them, so the requirement is stated here.
   { feature: "webStreams", requires: ["dynAsync", "dynInvoke"] },
   { feature: "fsOpenAsBlob", requires: ["fileHandle", "dynAsync"] },
+  // scr_cipher.c and scr_ecdh.c format their argument and encoding errors
+  // through scr_crypto_args.h's ca_throw_formatted, which renders numbers and
+  // values with the inspect unit. The typed ECDH methods also fall back to
+  // the checked dispatch for an island-backed value, which lives in the
+  // dyn-invoke unit.
+  { feature: "cipher", requires: ["inspect"] },
+  { feature: "ecdh", requires: ["inspect", "dynInvoke"] },
 ];
 
 /** Turns on, in `features`, every feature that one of its features

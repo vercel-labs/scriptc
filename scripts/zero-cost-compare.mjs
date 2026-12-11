@@ -515,7 +515,10 @@ export function symbolCheck({ typed, allowed, island = false, baseline, candidat
  * does (regex exec metadata). bench/untyped-handoff, also added later, keeps
  * typed records in `unknown` slots and calls their handlers through
  * `(order: any) => number`: untyped slots are its subject. Every other bench
- * workload is fully typed and must link none. The gate and
+ * bench/inspect-getters renders accessor properties under util.inspect's
+ * getters option; the checked-dynamic walk invokes those getters, so the
+ * workload links the descriptor and call units by design.
+ * Every other bench workload is fully typed and must link none. The gate and
  * tests/harness/bench-dynamic-tier.test.ts enforce that, and the test also
  * fails when a listed workload stops linking them, so remove a workload here
  * when a leak fix makes its binary clean. */
@@ -536,8 +539,6 @@ export const DYNAMIC_WORKLOADS = new Set([
   "bench/untyped-record-probes",
   "bench/worker-messages",
   "bench/typed-array-scan-workers",
-  "bench/log-summary",
-  "bench/inventory-report",
   "bench/line-reader",
   "bench/json-unions",
   "bench/throw-chains",
@@ -550,6 +551,9 @@ export const DYNAMIC_WORKLOADS = new Set([
   "bench/regex-tokenizer",
   "bench/untyped-handoff",
   "bench/request-context",
+  // Promise.all over a typed promise array routes through the checked
+  // combinator, which links the dynamic tier.
+  "bench/async-pipeline",
 ]);
 
 /** Names of the functions (text and weak symbols) in `nm` output. Mach-O

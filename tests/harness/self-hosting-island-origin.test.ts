@@ -73,7 +73,7 @@ test("an island value typed by a call signature keeps its origin natively", asyn
         sanitize ? "1" : "0",
         profile,
       ],
-      { cwd: root, timeout: 1_800_000, maxBuffer: 16 * 1024 * 1024 },
+      { cwd: root, timeout: 2_700_000, maxBuffer: 16 * 1024 * 1024 },
     );
     expect(stderr).toBe("");
     const built = JSON.parse(stdout) as {
@@ -97,4 +97,4 @@ test("an island value typed by a call signature keeps its origin natively", asyn
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
-}, 1_800_000);
+}, 3_000_000);

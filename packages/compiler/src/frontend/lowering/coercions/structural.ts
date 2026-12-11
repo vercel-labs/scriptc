@@ -35,8 +35,12 @@ export function widthCoerce(lowerer: Lowerer, expr: IrExpr, expected: IrType): I
     // collisions validate at runtime); plain shapes keep the field-copy
     // width helper. Each declines the other's shapes.
     const helper =
-      lowerer.recordWidthHelper(expr.type.shapeId, expected.shapeId, expr.loc) ??
-      lowerRecordOvfCaptureHelper(lowerer, expr.type.shapeId, expected.shapeId, expr.loc);
+      lowerer.recordWidthHelper(
+        expr.type.shapeId,
+        expected.shapeId,
+        expr.loc,
+        lowerer.receiverFreeRecordFields(expr),
+      ) ?? lowerRecordOvfCaptureHelper(lowerer, expr.type.shapeId, expected.shapeId, expr.loc);
     if (!helper) return null;
     return { kind: "call", callee: helper, args: [expr], type: expected, loc: expr.loc };
   }
@@ -286,7 +290,12 @@ export function applyWidthLift(
     case "width": {
       if (dst.kind !== "record" || value.type.kind !== "record")
         throw new InternalCompilerError("lowerer bug: width lift shape");
-      const helper = lowerer.recordWidthHelper(value.type.shapeId, dst.shapeId, loc);
+      const helper = lowerer.recordWidthHelper(
+        value.type.shapeId,
+        dst.shapeId,
+        loc,
+        lowerer.receiverFreeRecordFields(value),
+      );
       if (!helper)
         throw new InternalCompilerError("lowerer bug: planned width lift failed to intern");
       return { kind: "call", callee: helper, args: [value], type: dst, loc };
@@ -583,6 +592,10 @@ export function recordWidthHelper(
   fromId: string,
   toId: string,
   loc: SrcLoc,
+  /** Source fields known to hold receiver-free functions (the conversion
+   * site's object literal): their signature adapters call without a dynamic
+   * receiver and stay static under --strict. */
+  receiverFree?: ReadonlySet<string>,
 ): string | null {
   const from = lowerer.shapes.get(fromId);
   const to = lowerer.shapes.get(toId);
@@ -599,8 +612,13 @@ export function recordWidthHelper(
   // records of the same name and shape). Every other projection is shared
   // as before.
   const declared = lowerer.coercionRecordOrigin();
-  const key =
-    declared === null ? `rec:${fromId}:${toId}` : `rec:${fromId}:${toId}:origin:${declared.key}`;
+  const receiverFreeKey =
+    receiverFree === undefined || receiverFree.size === 0
+      ? ""
+      : `:rf:${[...receiverFree].sort().join(",")}`;
+  const key = `${
+    declared === null ? `rec:${fromId}:${toId}` : `rec:${fromId}:${toId}:origin:${declared.key}`
+  }${receiverFreeKey}`;
   const existing = lowerer.valueHelpers.get(key);
   if (existing) return existing;
   const name = keyedHelperName(lowerer, COPY_HELPERS.width, key);
@@ -616,8 +634,15 @@ export function recordWidthHelper(
   try {
     lowerer.coercions.methodFieldDepth++;
     try {
-      const projection = buildRecordProjection(lowerer, name, fromT, to, plan, loc, (field) =>
-        declared === null ? null : fieldOrigin(lowerer.checker, declared, field),
+      const projection = buildRecordProjection(
+        lowerer,
+        name,
+        fromT,
+        to,
+        plan,
+        loc,
+        (field) => (declared === null ? null : fieldOrigin(lowerer.checker, declared, field)),
+        receiverFree,
       );
       lowerer.liftedFns.push(projection);
       // A target field the source type does not declare can still be a kept
@@ -1122,6 +1147,7 @@ function buildRecordProjection(
   plan: Map<string, FieldLift>,
   loc: SrcLoc,
   originOf: (field: string) => string | null = () => null,
+  receiverFree?: ReadonlySet<string>,
 ): IrFunction {
   const parameter = source.kind === "record" ? "r" : "o";
   const localId = parameter + ".0";
@@ -1243,7 +1269,25 @@ function buildRecordProjection(
             // declared field's origin; nested conversions are shared.
             lowerer.coercionFieldOrigin =
               conversion.lift.how === "narrow" ? originOf(field.name) : null;
-            const lifted = lowerer.applyWidthLift(conversion.lift, read, field.type, loc);
+            // A field the conversion site proved holds a receiver-free
+            // function adapts without a dynamic call receiver, so the
+            // adapter stays static under --strict.
+            let lifted: IrExpr;
+            if (
+              conversion.lift.how === "funcAdapt" &&
+              receiverFree?.has(field.name) === true &&
+              conversion.src.kind === "func" &&
+              field.type.kind === "func"
+            ) {
+              const adapter = lowerer.funcCoerceAdapter(conversion.src, field.type, loc, true);
+              if (!adapter)
+                throw new InternalCompilerError(
+                  "lowerer bug: planned receiver-free funcAdapt lift failed to intern",
+                );
+              lifted = adaptedFunction(adapter, read, field.type, loc);
+            } else {
+              lifted = lowerer.applyWidthLift(conversion.lift, read, field.type, loc);
+            }
             lowerer.coercionFieldOrigin = null;
             return {
               name: field.name,

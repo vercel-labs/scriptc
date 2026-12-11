@@ -65,6 +65,9 @@ function sourceFingerprint(root: string): string {
   return hash.digest("hex");
 }
 
+/** The runtime units that include ICU's headers. */
+const SCR_IN_INTL_UNITS = new Set(["scr_intl.c", "scr_intl_icu_system.c"]);
+
 /** The include root of the ICU C API headers the pack ships for
  * scr_intl.c (manifest `headers`, all under `<root>/unicode/`), after each
  * header matches its recorded size and sha256. @scriptc/runtime's sources
@@ -194,13 +197,13 @@ export function buildSanitizedRuntime(
   ];
   // The units and variants the pack selection chose, compiled from source.
   const units = selectedRuntimeUnits(flavor, selection.selected.features);
-  const icuInclude = units.some(({ source }) => source === "scr_intl.c")
+  const icuInclude = units.some(({ source }) => SCR_IN_INTL_UNITS.has(source))
     ? ["-I", icuIncludeRoot(selection, manifest)]
     : [];
   const runtimeObjects = units.map(({ source, variant }) =>
     compile(join(src, source), source.replace(/\.c$/, ".o"), [
       ...common,
-      ...(source === "scr_intl.c" ? icuInclude : []),
+      ...(SCR_IN_INTL_UNITS.has(source) ? icuInclude : []),
       ...variant.defines.map((define) => "-D" + define),
     ]),
   );

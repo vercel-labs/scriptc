@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/json-import-attributes-ignored-for-ts/other.ts",
+  "<repo>/tests/corpus/json-import-attributes-ignored-for-ts/main.ts"
+ ],
+ "diags": []
+}

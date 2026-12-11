@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/function-interface-cast/main.ts"
+ ],
+ "diags": []
+}

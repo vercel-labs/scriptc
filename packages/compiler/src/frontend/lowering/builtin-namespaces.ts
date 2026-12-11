@@ -294,6 +294,26 @@ export function wellKnownSymbolValue(name: string, loc: SrcLoc): IrExpr {
   };
 }
 
+/** One member of a standard namespace object, read on its own (`Intl.ListFormat`
+ * in a JavaScript source): the same value the namespace object holds, without
+ * building the whole object — whose other members would each report their
+ * fence. Null when `owner` is not a namespace or the member is not one of its
+ * own, leaving the generic read in place. */
+export function builtinNamespaceMemberValue(
+  lowerer: Lowerer,
+  owner: string,
+  member: string,
+  loc: SrcLoc,
+): IrExpr | null {
+  const members = namespaceMembers(owner);
+  if (members === null) return null;
+  const entry = members.find((each) => each.key === member);
+  if (entry === undefined) return null;
+  return entry.length < 0
+    ? constantValue(lowerer, owner, member, loc)
+    : functionValue(lowerer, owner, member, loc);
+}
+
 /** A Math constant, boxed. */
 function constantValue(lowerer: Lowerer, canonical: string, key: string, loc: SrcLoc): IrExpr {
   const value = canonical === "Math" ? mathMemberValue(lowerer, key, loc) : null;

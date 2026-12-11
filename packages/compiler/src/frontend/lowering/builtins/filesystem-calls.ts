@@ -1986,6 +1986,7 @@ export function lowerFsSyncWriteOptionsCall(
     kind: "mode" | "encoding" | "flag";
     node?: ts.Expression;
     ir?: IrExpr;
+    optionalDefault?: IrExpr;
   }[] = [];
   const optsType = lowerer.typeOf(optsNode);
   // A stored options record (a const, an argument, a call's result) whose
@@ -2027,10 +2028,16 @@ export function lowerFsSyncWriteOptionsCall(
       } else if (m.name === "encoding") {
         // The runtime validates and decodes the name (Node's order:
         // encoding, then flag, then mode, then the path), so a value
-        // computed at the call site works like a literal one.
+        // computed at the call site works like a literal one. An optional
+        // encoding parameter (BufferEncoding | undefined) is Node's utf8
+        // default on its undefined arm.
         const t = lowerer.typeOf(m.value);
         if (!t.isStringLiteralType() || (t.value !== "utf8" && t.value !== "utf-8")) plain = false;
-        optionValues.push({ kind: "encoding", node: m.value });
+        optionValues.push({
+          kind: "encoding",
+          node: m.value,
+          optionalDefault: strLit("utf8", loc),
+        });
       } else if (m.name === "flag") {
         // A flag name the call site spelled is parsed by the flag table at
         // the call; a number is open(2) bits and anything else unpinned
@@ -2148,7 +2155,11 @@ export function lowerFsSyncWriteOptionsCall(
     stmts.push({
       kind: "varDecl",
       localId: slot.id,
-      init: option.ir ?? lowerer.lowerExprExpecting(option.node!, type),
+      init:
+        option.ir ??
+        (option.optionalDefault !== undefined
+          ? lowerBuiltinOptionalDefault(lowerer, option.node!, type, option.optionalDefault)
+          : lowerer.lowerExprExpecting(option.node!, type)),
       loc: option.ir?.loc ?? locOf(option.node!),
     });
     const ref = varRef(slot.id, slot.type, loc);

@@ -98,8 +98,6 @@ struct SfCollector {
    * none). The type is read from it when the read settles, as the body
    * readers do: a Content-Type set after the call applies. */
   SfHeaders *blob_headers;
-  /* The body already held every byte it will have when the read began. */
-  bool buffered;
 };
 
 static SfHeaders *sf_headers_retain(SfHeaders *h);
@@ -146,11 +144,6 @@ struct SfStream {
   /* A zero high-water mark (a TransformStream's readable side): pull only
    * while a read is pending. */
   bool hwm_zero;
-  /* Built from bytes the constructor already held (a string, Blob,
-   * ArrayBuffer or JSON body) rather than produced over time by a source:
-   * Node's buffered read path settles such a body a job after the chunks
-   * are handed over. */
-  bool buffered_body;
   ScrDyn *error;
   SfReader *reader;       /* owned while locked */
   SfCollector *collector; /* owned while a body reader is active */
@@ -979,6 +972,127 @@ static bool sf_signal_set(void *ptr, const char *key, size_t len,
   if (!sf_name(key, len, "onabort")) return false;
   scr_et_handler_set(&s->core, "abort", value);
   return true;
+}
+
+/* ── Typed AbortSignal / AbortController members ───────────────────────
+ * The compiler lowers the fixed members of a typed signal or controller to
+ * these entries instead of a checked-dynamic property read or method
+ * invoke. A receiver that is not the interface's handle gets Node's
+ * "Illegal invocation" TypeError, exactly as the prototype getters and
+ * methods do; the values are otherwise the same ones the handle's dynamic
+ * surface answers. */
+bool scr_abort_signal_aborted(ScrDyn *signal) {
+  SfSignal *s = sf_signal_of(signal, "Illegal invocation");
+  return s != NULL && s->aborted;
+}
+
+ScrDyn *scr_abort_signal_reason(ScrDyn *signal) {
+  SfSignal *s = sf_signal_of(signal, "Illegal invocation");
+  if (!s) return NULL;
+  return s->aborted ? sf_signal_reason_ref(s)
+                    : scr_dyn_retain(scr_dyn_undefined());
+}
+
+ScrDyn *scr_abort_signal_onabort(ScrDyn *signal) {
+  SfSignal *s = sf_signal_of(signal, "Illegal invocation");
+  if (!s) return NULL;
+  return scr_et_handler_get(&s->core, "abort");
+}
+
+void scr_abort_signal_set_onabort(ScrDyn *signal, const ScrDyn *value) {
+  SfSignal *s = sf_signal_of(signal, "Illegal invocation");
+  if (!s) return;
+  scr_et_handler_set(&s->core, "abort", value);
+}
+
+void scr_abort_signal_throw_if_aborted(ScrDyn *signal) {
+  SfSignal *s = sf_signal_of(signal, "Illegal invocation");
+  if (!s || !s->aborted) return;
+  ScrDyn *reason = sf_signal_reason_ref(s);
+  sf_throw_dyn_reason(reason);
+  scr_dyn_release(reason);
+}
+
+/* The EventTarget methods over the signal's core. `type`, `listener` and
+ * `options` are borrowed dyn values; `options` is dyn undefined when the
+ * caller omitted it. */
+static ScrDyn *sf_signal_target_call(ScrDyn *signal, const char *method,
+                                     ScrDyn *type, ScrDyn *listener,
+                                     ScrDyn *options) {
+  SfSignal *s = sf_signal_of(signal, "Illegal invocation");
+  if (!s) return NULL;
+  ScrDyn *args[3] = {type, listener, options};
+  size_t argc = options && options->kind != SCR_DYN_UNDEF ? 3 : 2;
+  if (strcmp(method, "addEventListener") == 0)
+    return scr_et_add_listener(&s->core, args, argc);
+  return scr_et_remove_listener(&s->core, args, argc);
+}
+
+void scr_abort_signal_add_listener(ScrDyn *signal, ScrDyn *type,
+                                   ScrDyn *listener, ScrDyn *options) {
+  scr_dyn_release(
+      sf_signal_target_call(signal, "addEventListener", type, listener, options));
+}
+
+void scr_abort_signal_remove_listener(ScrDyn *signal, ScrDyn *type,
+                                      ScrDyn *listener, ScrDyn *options) {
+  scr_dyn_release(sf_signal_target_call(signal, "removeEventListener", type,
+                                        listener, options));
+}
+
+bool scr_abort_signal_dispatch(ScrDyn *signal, ScrDyn *event) {
+  SfSignal *s = sf_signal_of(signal, "Illegal invocation");
+  if (!s) return false;
+  ScrDyn *self = scr_dyn_new_handle(s, SCR_DYNH_ABORT_SIGNAL);
+  ScrDyn *args[1] = {event};
+  ScrDyn *result = scr_et_dispatch_event(&s->core, self, args, 1);
+  scr_dyn_release(self);
+  if (!result) return false;
+  bool dispatched = result->kind == SCR_DYN_BOOL && result->v.b;
+  scr_dyn_release(result);
+  return dispatched;
+}
+
+/* AbortSignal.any over a compiler-built array of signal handles (borrowed
+ * elements): the runtime's checked-dynamic sequence, built without the
+ * caller entering the dynamic tier. */
+ScrDyn *scr_abort_signal_any_array(ScrArr *signals) {
+  ScrDyn *array = scr_dyn_new_arr();
+  if (signals) {
+    for (uint32_t i = 0; i < signals->len; i++) {
+      ScrDyn *value = scr_arr_borrow_ref(signals, (double)i);
+      scr_dyn_arr_push(array, scr_dyn_retain(value));
+    }
+  }
+  ScrDyn *out = scr_fetch_abort_any(array);
+  scr_dyn_release(array);
+  return out;
+}
+
+ScrDyn *scr_abort_controller_signal(ScrDyn *controller) {
+  if (!controller || controller->kind != SCR_DYN_HANDLE ||
+      controller->v.handle.tag != SCR_DYNH_ABORT_CONTROLLER) {
+    sf_type_error("Illegal invocation");
+    return NULL;
+  }
+  return scr_dyn_new_handle(controller->v.handle.ptr, SCR_DYNH_ABORT_SIGNAL);
+}
+
+void scr_abort_controller_abort(ScrDyn *controller, ScrDyn *reason) {
+  if (!controller || controller->kind != SCR_DYN_HANDLE ||
+      controller->v.handle.tag != SCR_DYNH_ABORT_CONTROLLER) {
+    sf_type_error("Illegal invocation");
+    return;
+  }
+  SfSignal *s = controller->v.handle.ptr;
+  if (s->aborted) return;
+  if (!reason || reason->kind == SCR_DYN_UNDEF) {
+    sf_signal_abort_default(s, false);
+    return;
+  }
+  ScrError *e = sf_is_error_dyn(reason) ? scr_error_from_dyn(reason) : NULL;
+  sf_signal_abort_full(s, reason, e);
+  scr_error_release(e);
 }
 
 /* ── ReadableStream ──────────────────────────────────────────────── */
@@ -1891,22 +2005,14 @@ static void sf_collector_settle_drop(void *ctx) {
 static const ScrPromiseReaction sf_collector_settle = {
     sf_collector_settle_react, sf_collector_settle_drop};
 
-/* A buffered body (one the constructor already held the bytes of) keeps
- * Node's buffered ordering: its read settles a job after the chunks are
- * handed over. A body produced over time settles where its last chunk is
- * processed, as Node's reader does — an extra job there would put
- * `new Response(stream).text()` behind the writer's own close
- * continuation, which Node settles it ahead of. The queue is FIFO either
- * way, so reads keep the order their bodies completed in. */
+/* A body reader awaits the body's stream before it builds its value, so a
+ * read settles one microtask after the body's last chunk, and a blob()
+ * reads the Content-Type at that settle. The completion job runs there;
+ * the queue is FIFO, so reads keep the order their bodies completed in. */
 static void sf_collector_finish(SfStream *s) {
   SfCollector *c = s->collector;
   if (!c) return;
   s->collector = NULL;
-  if (!c->buffered) {
-    sf_collector_settle_react(c, NULL);
-    sf_collector_free(c);
-    return;
-  }
   ScrPromise *hop = scr_promise_new();
   scr_promise_fulfill_void(hop);
   scr_promise_react(hop, &sf_collector_settle, c);
@@ -2953,12 +3059,6 @@ static ScrPromise *sf_stream_collect(SfStream *s, int mode, SfHeaders *blob_head
   c->held_stream = sf_stream_retain(s);
   c->mode = mode;
   c->blob_headers = blob_headers ? sf_headers_retain(blob_headers) : NULL;
-  /* Node's buffered path answers a read whose body already holds its
-   * bytes: one the constructor kept (a string, Blob, ArrayBuffer or JSON
-   * body), or one whose first chunk is already queued or which has already
-   * ended. A body still being produced settles where its last chunk is
-   * processed instead. */
-  c->buffered = s->buffered_body || s->queued > 0 || s->closed;
   s->collector = c;
   sf_stream_drain(s);
   /* The collector reads to the end: a queue it emptied asks the source
@@ -4167,6 +4267,9 @@ struct SfTransform {
   /* The abort request's outcome between SFT_ABORT_DONE and
    * SFT_ABORT_SETTLE: a rejection reason (+1), or NULL to fulfill. */
   ScrDyn *abort_settle_error;
+  /* The close's readable-side error (+1) carried from SFT_CLOSE_DONE to
+   * SFT_CLOSE_SETTLE, where the sink's finish settles. */
+  ScrDyn *close_settle_error;
   ScrDyn *pending_abort_reason;
   bool pending_abort_was_erroring;
   bool backpressure;
@@ -4217,6 +4320,7 @@ static void sf_transform_release(SfTransform *t) {
   scr_promise_release(t->pending_abort);
   scr_dyn_release(t->pending_abort_reason);
   scr_dyn_release(t->abort_settle_error);
+  scr_dyn_release(t->close_settle_error);
   scr_promise_release(t->bp_change);
   scr_promise_release(t->finish);
   scr_dyn_release(t->write_error);
@@ -4284,6 +4388,7 @@ enum {
   SFT_WRITE_DONE,
   SFT_WRITE_CONTINUE,
   SFT_CLOSE_DONE,
+  SFT_CLOSE_SETTLE,
   SFT_ABORT_DONE,
   SFT_START,
   SFT_CANCEL_DONE,
@@ -4769,8 +4874,22 @@ static void sf_transform_step(SfTransform *t, int op) {
         sf_stream_close(r);
       }
       sft_finish_pull(t);
-      if (error) sf_reject_promise_reason(t->finish, error);
-      else scr_promise_fulfill_void(t->finish);
+      /* Node resolves the sink's finish — and with it the writer's close
+       * promise — after the readable side's pending body reads settle. The
+       * close above queues a body read's settle job, so the finish takes
+       * the next microtask: the read's continuation keeps its place ahead
+       * of the writer's. */
+      t->close_settle_error = error; /* the field owns the reference */
+      sf_transform_defer(t, SFT_CLOSE_SETTLE, 1);
+      return;
+    }
+    case SFT_CLOSE_SETTLE: {
+      ScrDyn *error = t->close_settle_error;
+      t->close_settle_error = NULL;
+      if (t->finish && scr_promise_is_pending(t->finish)) {
+        if (error) sf_reject_promise_reason(t->finish, error);
+        else scr_promise_fulfill_void(t->finish);
+      }
       if (t->in_flight_close) sfw_finish_close(t, error);
       scr_dyn_release(error);
       return;
@@ -5655,16 +5774,27 @@ static ScrStr *sf_proxy_authorization(const ScrStr *userinfo) {
   return result;
 }
 
+/* undici 7's EnvHttpProxyAgent NO_PROXY matching (Node's bundled undici
+ * under NODE_USE_ENV_PROXY): entries split on commas and any whitespace, a
+ * leading `.` or `*.` is stripped, and `*` exempts every host only when it
+ * is the whole value — an entry `*` beside other entries names a host that
+ * matches nothing. A bare hostname exempts its apex and its subdomains
+ * alike. */
+static bool sf_no_proxy_space(char c) {
+  return c == ',' || c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+         c == '\f' || c == '\v';
+}
+
 static bool sf_no_proxy_match(const char *list, const ScrStr *host,
                               int port) {
+  if (strcmp(list, "*") == 0) return true;
   const char *p = list;
   while (*p) {
-    while (*p == ',' || *p == ' ' || *p == '\t') p++;
+    while (*p != '\0' && sf_no_proxy_space(*p)) p++;
     const char *start = p;
-    while (*p && *p != ',' && *p != ' ' && *p != '\t') p++;
+    while (*p != '\0' && !sf_no_proxy_space(*p)) p++;
     size_t len = (size_t)(p - start);
     if (len == 0) continue;
-    if (len == 1 && start[0] == '*') return true;
     size_t host_len = len;
     long entry_port = -1;
     if (start[0] == '[') {
@@ -7853,7 +7983,6 @@ static ScrDyn *sf_response_construct(ScrDyn *body, ScrDyn *init,
     scr_str_release(encoding);
     scr_dyn_release(serialized);
     stream = sf_stream_new_native();
-    stream->buffered_body = true;
     light_length_bytes = body_bytes->len;
     sf_stream_enqueue_bytes(stream, body_bytes);
     sf_stream_close(stream);
@@ -7861,7 +7990,6 @@ static ScrDyn *sf_response_construct(ScrDyn *body, ScrDyn *init,
     body_bytes = NULL;
   } else if (null_body) {
     stream = sf_stream_new_native();
-    stream->buffered_body = true;
     sf_stream_close(stream);
   } else if (body->kind == SCR_DYN_HANDLE &&
              body->v.handle.tag == SCR_DYNH_WEB_STREAM) {
@@ -7886,7 +8014,6 @@ static ScrDyn *sf_response_construct(ScrDyn *body, ScrDyn *init,
 #endif
   } else {
     stream = sf_stream_new_native();
-    stream->buffered_body = true;
     light_length_bytes = body_bytes->len;
     sf_stream_enqueue_bytes(stream, body_bytes);
     sf_stream_close(stream);
@@ -8009,6 +8136,346 @@ ScrArr *scr_fetch_response_light(ScrDyn *response) {
       scr_arr_push_ref(out, scr_arr_get_ref(r->light_record, (double)i));
   }
   return out;
+}
+
+/* ── the typed Response property reads ────────────────────────────── */
+
+/* lowerStaticResponseRead's entries: the same values sf_response_get
+ * models for a Response handle, without boxing them, so a typed read is
+ * one call at its declared static type. A receiver that is not a Response
+ * handle answers Node's "Illegal invocation" TypeError (the body readers
+ * behave the same). */
+static SfResponse *sf_response_receiver(ScrDyn *response) {
+  return response && response->kind == SCR_DYN_HANDLE &&
+                 response->v.handle.tag == SCR_DYNH_FETCH_RESPONSE
+             ? response->v.handle.ptr
+             : NULL;
+}
+
+/* A Response-typed value that is not the native fetch handle (a Node
+ * island's Response, or a value the type checker was told is one) reads
+ * through the ordinary checked-dynamic property path: it routes island
+ * handles to their Node implementation and plain objects to their own
+ * properties, exactly as the checked-dynamic lowering did. +1. */
+static ScrDyn *sf_response_generic_read(ScrDyn *response, const char *key,
+                                        size_t len) {
+  if (!response) {
+    sf_type_error("Illegal invocation");
+    return NULL;
+  }
+  /* A record the program asserted to Response is a typed-ref capsule, not
+   * a checked-dynamic object: its own fields answer through the capsule's
+   * keyed read, and a read the capsule cannot answer materializes it. */
+  if (response->kind == SCR_DYN_TYPED_REF) {
+    ScrStr *name = scr_str_new(key, len);
+    ScrDyn *value = scr_dyn_typed_ref_key_get(response, name);
+    scr_str_release(name);
+    if (value != NULL || scr_exc_pending()) return value;
+    ScrDyn *materialized = scr_dyn_typed_ref_materialize(response);
+    if (materialized == NULL) return NULL;
+    value = scr_dyn_obj_read(materialized, key, len);
+    scr_dyn_release(materialized);
+    return value;
+  }
+  return scr_dyn_obj_read(response, key, len);
+}
+
+static double sf_response_generic_number(ScrDyn *response, const char *key,
+                                         size_t len) {
+  ScrDyn *value = sf_response_generic_read(response, key, len);
+  if (!value) return 0;
+  double number = scr_dyn_number_coerce(value);
+  scr_dyn_release(value);
+  return number;
+}
+
+static bool sf_response_generic_bool(ScrDyn *response, const char *key,
+                                     size_t len) {
+  ScrDyn *value = sf_response_generic_read(response, key, len);
+  if (!value) return false;
+  bool truthy = scr_dyn_truthy(value);
+  scr_dyn_release(value);
+  return truthy;
+}
+
+static ScrStr *sf_response_generic_string(ScrDyn *response, const char *key,
+                                          size_t len) {
+  ScrDyn *value = sf_response_generic_read(response, key, len);
+  if (!value) return NULL;
+  ScrStr *text = scr_dyn_to_string(value, NULL);
+  scr_dyn_release(value);
+  return text;
+}
+
+/* A property the program installed on a native Response (a data property or
+ * an accessor's getter, run on the handle), or NULL when the table does not
+ * own the key. +1, or NULL with the exception pending. */
+static ScrDyn *sf_response_override(SfResponse *r, ScrDyn *response,
+                                    const char *key, size_t len) {
+  if (!r->props) return NULL;
+  size_t index = scr_dyn_obj_index_of(r->props, key, len);
+  if (index == SIZE_MAX) return NULL;
+  ScrDynProp prop = scr_dyn_obj_prop_at(r->props, index);
+  if (!prop.accessor) return scr_dyn_retain(prop.value);
+  if (!prop.getter) return scr_dyn_retain(scr_dyn_undefined());
+  ScrDyn *getter = scr_dyn_retain(prop.getter);
+  scr_dyn_this_push_dyn(response);
+  ScrDyn *result = scr_dyn_call(getter, NULL, 0, "getter");
+  scr_dyn_this_pop();
+  scr_dyn_release(getter);
+  return result;
+}
+
+static double sf_dyn_number(ScrDyn *value) {
+  double number = scr_dyn_number_coerce(value);
+  scr_dyn_release(value);
+  return number;
+}
+
+static bool sf_dyn_bool(ScrDyn *value) {
+  bool truthy = scr_dyn_truthy(value);
+  scr_dyn_release(value);
+  return truthy;
+}
+
+static ScrStr *sf_dyn_string(ScrDyn *value) {
+  ScrStr *text = scr_dyn_to_string(value, NULL);
+  scr_dyn_release(value);
+  return text;
+}
+
+double scr_fetch_response_status(ScrDyn *response) {
+  SfResponse *r = sf_response_receiver(response);
+  if (!r) return sf_response_generic_number(response, "status", 6);
+  ScrDyn *override = sf_response_override(r, response, "status", 6);
+  if (override) return sf_dyn_number(override);
+  if (scr_exc_pending()) return 0;
+  return (double)r->status;
+}
+
+bool scr_fetch_response_ok(ScrDyn *response) {
+  SfResponse *r = sf_response_receiver(response);
+  if (!r) return sf_response_generic_bool(response, "ok", 2);
+  ScrDyn *override = sf_response_override(r, response, "ok", 2);
+  if (override) return sf_dyn_bool(override);
+  if (scr_exc_pending()) return false;
+  return r->status >= 200 && r->status <= 299;
+}
+
+ScrStr *scr_fetch_response_status_text(ScrDyn *response) {
+  SfResponse *r = sf_response_receiver(response);
+  if (!r) return sf_response_generic_string(response, "statusText", 10);
+  ScrDyn *override = sf_response_override(r, response, "statusText", 10);
+  if (override) return sf_dyn_string(override);
+  if (scr_exc_pending()) return NULL;
+  sf_response_materialize(r);
+  return scr_str_retain(r->status_text);
+}
+
+ScrStr *scr_fetch_response_url(ScrDyn *response) {
+  SfResponse *r = sf_response_receiver(response);
+  if (!r) return sf_response_generic_string(response, "url", 3);
+  ScrDyn *override = sf_response_override(r, response, "url", 3);
+  if (override) return sf_dyn_string(override);
+  if (scr_exc_pending()) return NULL;
+  sf_response_materialize(r);
+  return scr_str_retain(r->url);
+}
+
+bool scr_fetch_response_redirected(ScrDyn *response) {
+  SfResponse *r = sf_response_receiver(response);
+  if (!r) return sf_response_generic_bool(response, "redirected", 10);
+  ScrDyn *override = sf_response_override(r, response, "redirected", 10);
+  if (override) return sf_dyn_bool(override);
+  if (scr_exc_pending()) return false;
+  sf_response_materialize(r);
+  return r->redirected;
+}
+
+ScrStr *scr_fetch_response_type(ScrDyn *response) {
+  SfResponse *r = sf_response_receiver(response);
+  if (!r) return sf_response_generic_string(response, "type", 4);
+  ScrDyn *override = sf_response_override(r, response, "type", 4);
+  if (override) return sf_dyn_string(override);
+  if (scr_exc_pending()) return NULL;
+  const char *type =
+      r->response_type == 2 ? "error" : r->response_type == 1 ? "basic" : "default";
+  return scr_str_new(type, strlen(type));
+}
+
+bool scr_fetch_response_body_used(ScrDyn *response) {
+  SfResponse *r = sf_response_receiver(response);
+  if (!r) return sf_response_generic_bool(response, "bodyUsed", 8);
+  ScrDyn *override = sf_response_override(r, response, "bodyUsed", 8);
+  if (override) return sf_dyn_bool(override);
+  if (scr_exc_pending()) return false;
+  sf_response_materialize(r);
+#ifdef SCR_HANDLE_CLASSES
+  /* A read, cancel or pipe started on the web view disturbs it at once,
+   * before its pull reaches this stream (sf_response_get). */
+  if (!r->null_body && r->body->web_view &&
+      scr_web_stream_bridge->disturbed(r->body->web_view))
+    return true;
+#endif
+  return !r->null_body && r->body->disturbed;
+}
+
+ScrDyn *scr_fetch_response_headers(ScrDyn *response) {
+  SfResponse *r = sf_response_receiver(response);
+  if (!r) return sf_response_generic_read(response, "headers", 7);
+  ScrDyn *override = sf_response_override(r, response, "headers", 7);
+  if (override) return override;
+  if (scr_exc_pending()) return NULL;
+  if (r->light == 1) {
+    r->light = 2;
+    r->light_default_ct = !r->null_body;
+  } else if (r->light == 3) {
+    r->light = 2;
+  }
+  return scr_dyn_new_handle(r->headers, SCR_DYNH_FETCH_HEADERS);
+}
+
+ScrDyn *scr_fetch_response_body(ScrDyn *response) {
+  SfResponse *r = sf_response_receiver(response);
+  if (!r) return sf_response_generic_read(response, "body", 4);
+  ScrDyn *override = sf_response_override(r, response, "body", 4);
+  if (override) return override;
+  if (scr_exc_pending()) return NULL;
+  sf_response_materialize(r);
+  return r->null_body ? scr_dyn_new_null()
+                      : scr_dyn_new_handle(r->body, SCR_DYNH_WEB_STREAM);
+}
+
+ScrDyn *scr_fetch_response_clone(ScrDyn *response) {
+  SfResponse *r = sf_response_receiver(response);
+  if (!r) return scr_dyn_invoke(response, "clone", NULL, 0, "Response.clone");
+  if (r->props && scr_dyn_obj_index_of(r->props, "clone", 5) != SIZE_MAX)
+    return scr_dyn_invoke(response, "clone", NULL, 0, "Response.clone");
+  sf_response_materialize(r);
+  SfResponse *c = sf_response_clone(
+      r, "Response.clone: Body has already been consumed.");
+  if (!c) return NULL;
+  ScrDyn *out = scr_dyn_new_handle(c, SCR_DYNH_FETCH_RESPONSE);
+  sf_response_release(c);
+  return out;
+}
+
+/* ── the typed Headers methods ────────────────────────────────────── */
+
+static SfHeaders *sf_headers_receiver(ScrDyn *headers) {
+  return headers && headers->kind == SCR_DYN_HANDLE &&
+                 headers->v.handle.tag == SCR_DYNH_FETCH_HEADERS
+             ? headers->v.handle.ptr
+             : NULL;
+}
+
+/* Whether the program installed the member on this native Headers: its
+ * own-property table answers before the class's method, so the typed
+ * entry defers to the checked dispatch for it. */
+static bool sf_headers_member_overridden(SfHeaders *h, const char *key,
+                                         size_t len) {
+  return h->props && scr_dyn_obj_index_of(h->props, key, len) != SIZE_MAX;
+}
+
+/* lowerStaticHeadersCall's entries: the handle's own get/has/forEach
+ * implementations, called at a fixed method name so the typed call stays
+ * in the static tier. A Headers-typed value that is not the native fetch
+ * handle (a Node island's Headers) takes the ordinary checked-dynamic
+ * dispatch, which runs the island's own method; native values keep the
+ * direct call. Arguments are borrowed; a result is +1. */
+ScrDyn *scr_fetch_headers_get(ScrDyn *headers, ScrDyn *name) {
+  ScrDyn *args[1] = {name};
+  if (!headers) {
+    sf_type_error("Illegal invocation");
+    return NULL;
+  }
+  SfHeaders *h = sf_headers_receiver(headers);
+  if (!h || sf_headers_member_overridden(h, "get", 3))
+    return scr_dyn_invoke(headers, "get", args, 1, "Headers.get");
+  return sf_headers_invoke(h, headers, "get", args, 1, "Headers.get");
+}
+
+bool scr_fetch_headers_has(ScrDyn *headers, ScrDyn *name) {
+  ScrDyn *args[1] = {name};
+  if (!headers) {
+    sf_type_error("Illegal invocation");
+    return false;
+  }
+  SfHeaders *h = sf_headers_receiver(headers);
+  ScrDyn *result =
+      h && !sf_headers_member_overridden(h, "has", 3)
+          ? sf_headers_invoke(h, headers, "has", args, 1, "Headers.has")
+          : scr_dyn_invoke(headers, "has", args, 1, "Headers.has");
+  if (!result) return false;
+  bool present = scr_dyn_truthy(result);
+  scr_dyn_release(result);
+  return present;
+}
+
+void scr_fetch_headers_for_each(ScrDyn *headers, ScrDyn *callback,
+                                ScrDyn *this_arg) {
+  ScrDyn *args[2] = {callback, this_arg};
+  if (!headers) {
+    sf_type_error("Illegal invocation");
+    return;
+  }
+  SfHeaders *h = sf_headers_receiver(headers);
+  ScrDyn *result =
+      h && !sf_headers_member_overridden(h, "forEach", 7)
+          ? sf_headers_invoke(h, headers, "forEach", args, 2, "Headers.forEach")
+          : scr_dyn_invoke(headers, "forEach", args, 2, "Headers.forEach");
+  scr_dyn_release(result);
+}
+
+/* ── the typed RequestInit and HeadersInit literals ───────────────── */
+
+/* lowerStaticRequestInit's entry: the fields a static RequestInit literal
+ * names, passed at their static types. The dictionary is built here and
+ * handed to the existing constructor, which performs the same WebIDL
+ * conversions the checked-dynamic literal path did. Absent fields are
+ * named by their flag and their value is ignored. */
+ScrDyn *scr_fetch_request_init(
+    bool has_method, ScrStr *method,
+    bool has_headers, ScrDyn *headers,
+    bool has_body, ScrDyn *body,
+    bool has_signal, ScrDyn *signal,
+    bool has_redirect, ScrStr *redirect,
+    bool has_cache, ScrStr *cache,
+    bool has_credentials, ScrStr *credentials,
+    bool has_duplex, ScrStr *duplex) {
+  ScrDyn *init = scr_dyn_new_obj();
+  if (has_method) scr_dyn_obj_set(init, "method", 6, scr_dyn_new_str(method));
+  if (has_headers) scr_dyn_obj_set(init, "headers", 7, scr_dyn_retain(headers));
+  if (has_body) scr_dyn_obj_set(init, "body", 4, scr_dyn_retain(body));
+  if (has_signal) scr_dyn_obj_set(init, "signal", 6, scr_dyn_retain(signal));
+  if (has_redirect) scr_dyn_obj_set(init, "redirect", 8, scr_dyn_new_str(redirect));
+  if (has_cache) scr_dyn_obj_set(init, "cache", 5, scr_dyn_new_str(cache));
+  if (has_credentials) scr_dyn_obj_set(init, "credentials", 11, scr_dyn_new_str(credentials));
+  if (has_duplex) scr_dyn_obj_set(init, "duplex", 6, scr_dyn_new_str(duplex));
+  return init;
+}
+
+/* lowerStaticHeadersInit's builder: an empty mutable Headers handle the
+ * compiler appends the literal's pairs to, so a headers object/array
+ * literal becomes the same native Headers the constructor would build
+ * without a checked-dynamic object. Each pair goes through the handle's
+ * own name/value conversion (append), so validation and lowercasing are
+ * Node's. */
+/* The literal's pairs as a checked array of two-element arrays, without
+ * converting them: Node evaluates every property initializer of the
+ * RequestInit object before the constructor validates the headers, so the
+ * validation must wait for the construction. The constructor's sequence
+ * branch converts and checks each pair in order. */
+ScrDyn *scr_fetch_headers_builder_new(void) {
+  return scr_dyn_new_arr();
+}
+
+void scr_fetch_headers_builder_add(ScrDyn *builder, ScrDyn *name, ScrDyn *value) {
+  if (!builder || builder->kind != SCR_DYN_ARR) return;
+  ScrDyn *pair = scr_dyn_new_arr();
+  scr_dyn_arr_push(pair, scr_dyn_retain(name));
+  scr_dyn_arr_push(pair, scr_dyn_retain(value));
+  scr_dyn_arr_push(builder, pair);
 }
 
 ScrDyn *scr_fetch_response_new(ScrDyn *body, ScrDyn *init) {

@@ -114,6 +114,9 @@ export interface ChunkResult {
     readonly needsBadKey: boolean;
     readonly needsRetainBox: boolean;
   };
+  /** The per-module trace stubs the range's bodies named (shapes.ts
+   * traceAdapter); the merging emitter defines them in helperDefs. */
+  readonly traceStubs: readonly string[];
   readonly publishedNamesSym: string | null;
   readonly rcHelpers: readonly string[];
   readonly immortalValues: readonly string[];

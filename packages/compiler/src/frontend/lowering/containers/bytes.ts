@@ -2825,6 +2825,60 @@ function knownBufferProducer(
   return type?.kind === "cryptoHash" || type?.kind === "cryptoHmac";
 }
 
+/** Whether `type` is `void` or a union with a `void` constituent. The union
+ * mapper rewrites a `void` constituent into the `undefined` arm
+ * (frontend/type-mapper.ts), so only the source type still reports it. */
+function mentionsVoid(type: ts.Type): boolean {
+  if ((type.flags & ts.TypeFlags.Void) !== 0) return true;
+  if ((type.flags & ts.TypeFlags.Union) === 0) return false;
+  return ts.constituentTypes(type).some(mentionsVoid);
+}
+
+/** Whether every value `type` describes is an ES primitive. `Buffer.isBuffer`
+ * runs an `instanceof Buffer` test, which walks the value's prototype chain,
+ * and `Object.setPrototypeOf` rewrites that chain for any object — under Node,
+ * `Object.setPrototypeOf({ length: 0 }, Buffer.from("x"))` passes the test — so
+ * only a primitive, which carries no prototype, makes the answer static. The
+ * unit type is the `undefined` primitive: a call declared `(): undefined`
+ * lowers to it. */
+function isPrimitiveStorage(type: IrType): boolean {
+  switch (type.kind) {
+    case "string":
+    case "f64":
+    case "bool":
+    case "symbol":
+    case "bigint":
+    case "nullT":
+    case "undefinedT":
+    case "void":
+      return true;
+    default:
+      return false;
+  }
+}
+
+/** Whether `Buffer.isBuffer` of a value of this type is statically false:
+ * every value is a primitive (above), and a union qualifies only when every arm
+ * is. A bytes value needs its brand read, a checked-dynamic value needs its
+ * runtime test, and every object-, collection- and handle-shaped type keeps its
+ * refusal, since a prototype rewrite could make it pass at run time. */
+function cannotBeBuffer(lowerer: Lowerer, type: IrType, sourceType: ts.Type): boolean {
+  // The function adapter that fills a `void` slot discards the source return
+  // (frontend/lowering/coercions/function-adapters.ts) while Node hands the
+  // caller the function's real result, so a `() => void` slot can hold a
+  // function returning a Buffer and folding false would lose parity. The
+  // union mapper rewrites a `void` constituent into the `undefined` arm
+  // (frontend/type-mapper.ts), so only the source type still reports it.
+  if (mentionsVoid(sourceType)) return false;
+  if (isPrimitiveStorage(type)) return true;
+  if (type.kind !== "union") return false;
+  const def = lowerer.unions.get(type.unionId);
+  // An unresolved union keeps the refusal rather than folding an answer
+  // over arms the lowering cannot see.
+  if (!def) return false;
+  return def.arms.every(isPrimitiveStorage);
+}
+
 /** Buffer.from over a checked-dynamic source and encoding, both already in
  * repeatable locals: Node's fromString takes utf8 for an absent, non-string
  * or empty encoding and throws ERR_UNKNOWN_ENCODING for an unknown name; an
@@ -3692,10 +3746,11 @@ function lowerBufferStaticValue(
     // The type-predicate narrowing test. Lowered where it DECIDES
     // something: a union-typed argument with a Buffer arm becomes a
     // runtime tag test (tsc's narrowing then types the branches, the
-    // discriminated-union machinery). Statically-decided arguments stay
-    // fenced except for standard-library calls (and const aliases of
-    // them) proven to return a real Buffer; those preserve evaluation and
-    // fold true even though Buffer and Uint8Array share one IR storage.
+    // discriminated-union machinery). An argument every value of which is a
+    // primitive folds to false while its evaluation stays, since any object
+    // could be reprototyped onto Buffer.prototype at run time; standard-library
+    // calls (and const aliases of them) proven to return a real Buffer fold
+    // true even though Buffer and Uint8Array share one IR storage.
     if (args.length === 1 && !ts.isSpreadElement(args[0]!)) {
       const source = args[0]!;
       const v = lowerer.lowerExpr(args[0]!);
@@ -3723,17 +3778,10 @@ function lowerBufferStaticValue(
       if (checked.type.kind === "dyn") {
         return { kind: "dynTest", test: "buffer", value: checked, type: BOOL, loc };
       }
-      // Primitive storage cannot carry a Buffer. Keep argument effects
-      // even when its representation makes the answer constant.
-      if (
-        v.type.kind === "string" ||
-        v.type.kind === "f64" ||
-        v.type.kind === "bool" ||
-        v.type.kind === "symbol" ||
-        v.type.kind === "bigint" ||
-        v.type.kind === "nullT" ||
-        v.type.kind === "undefinedT"
-      ) {
+      // Storage no object can inhabit — the primitives, which carry no
+      // prototype, and a union of nothing else — answers false. Keep argument
+      // effects even when the representation makes the answer constant.
+      if (cannotBeBuffer(lowerer, v.type, lowerer.typeOf(source))) {
         if (isSafeToDiscard(v)) return { kind: "boolLit", value: false, type: BOOL, loc };
         return {
           kind: "seqExpr",
@@ -3767,7 +3815,7 @@ function lowerBufferStaticValue(
       lowerer.noLowering(
         `Buffer.isBuffer of '${lowerer.fmt(v.type)}' values`,
         args[0]!,
-        "the check lowers as a runtime tag test on unions with a Buffer arm — here the answer is static",
+        "only primitive values fold (narrow a union with a Buffer arm first)",
       );
     }
     lowerer.noLowering("Buffer.isBuffer with this argument shape", call);

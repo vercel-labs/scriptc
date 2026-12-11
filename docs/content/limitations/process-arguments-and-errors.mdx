@@ -6,6 +6,10 @@ The `process.features` object cannot be changed: under Node nine of its flags ar
 Uncaught exceptions print `Uncaught <value>` to stderr instead of Node.js's source excerpt and stack-trace block; thrown strings and numbers print their value.
 An uncaught Error and an unhandled rejection with an Error reason also print the stack frames the Error carries, one `at` line each under that first line.
 An unhandled rejection keeps Node.js's default throw-mode behaviour: the process reports the reason on stderr and exits with code 1 at the end of the current turn, so a timer, immediate, or I/O callback queued for a later turn never runs.
+The report matches Node.js's observable format.
+A reason that is not an Error prints the `UnhandledPromiseRejection` line with Node.js's sentence and the reason rendered the way Node.js renders it without running user code (`undefined`, `null`, a string's text, a number, `10` for a bigint, `Symbol(s)`, `#<Object>` for a plain object, `#<Map>` or `#<ClassName>` for a class instance, `[object Array]` for an array), followed by the `code: 'ERR_UNHANDLED_REJECTION'` property.
+An Error reason prints its `name: message`, the frames it carries, and a `[cause]` line when it has one.
+The frames are scriptc's own: Node.js's `node:internal` frames, its source excerpt and the surrounding braces of its error block are not reproduced.
 A program that registers a `process.on("unhandledRejection")` listener handles the event instead: each rejection reaches the listener, the default report is suppressed, and the loop continues.
 A release build keeps stack frames only in programs that read an error's `stack`; in every other program its report is the first line alone.
 A build with `--optimization dev` and without `--strip` keeps a frame in every function that can raise an error, and each frame names the file, line, and column of the statement that was running: `at decode (/app/src/user.ts:8:3)`.

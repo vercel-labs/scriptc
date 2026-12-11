@@ -1,3 +1,4 @@
+// @requires-icu
 const c = process.config;
 console.log("shape", typeof c, Object.isFrozen(c), Object.isFrozen(c.variables), Object.isFrozen(c.target_defaults));
 console.log("keys", Object.keys(c).join(","));

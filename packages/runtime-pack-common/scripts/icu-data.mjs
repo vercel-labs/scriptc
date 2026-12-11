@@ -39,6 +39,9 @@ import {
   ICU_DATA_ZIP_SHA256,
   ICU_DATA_ZIP_SIZE,
   ICU_DATA_DROPPED,
+  DARWIN_ICU_DATA_DROPPED,
+  DARWIN_PACK_DATA_SHA256,
+  DARWIN_PACK_DATA_SIZE,
   ICU_PACK_DATA_SHA256,
   ICU_PACK_DATA_SIZE,
   ICU_SOURCE_SHA256,
@@ -56,6 +59,38 @@ export const ICU_DATA_VERSION = ICU_VERSION;
 
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
+/** Writes `bytes` to `path` atomically: a concurrent reader sees the previous
+ * file or the complete new one, never a partial write. The bytes go to a
+ * temporary name in the same directory first, then a rename publishes them —
+ * two builds sharing one cache must never hand a half-written archive to the
+ * other, or to this process's own `tar`. */
+export async function publishBytes(path, bytes) {
+  await mkdir(dirname(path), { recursive: true });
+  const temporary = `${path}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+  try {
+    await writeFile(temporary, bytes);
+    await rename(temporary, path);
+  } catch (error) {
+    await rm(temporary, { force: true }).catch(() => {});
+    throw error;
+  }
+}
+
+/** The verified bytes of a pinned archive in the cache. Every use of a
+ * cached archive re-reads and re-verifies it: a crashed or concurrent writer
+ * may have left a partial file, and such a file must fail here with its
+ * sizes and hashes rather than reach `tar` or the zip reader. */
+export async function readVerifiedArchive(path, { url, size, expectedSha256, label }) {
+  const bytes = await readFile(path);
+  if (bytes.length !== size || sha256(bytes) !== expectedSha256)
+    throw new Error(
+      `${label} at ${path} is ${bytes.length} bytes with sha256 ${sha256(bytes)}, ` +
+        `expected ${size} bytes with sha256 ${expectedSha256} from ${url} ` +
+        "(remove the file to fetch it again)",
+    );
+  return bytes;
+}
+
 /** The ICU source tree, fetched once into `cacheDir` and reused after that.
  * Returns the release root (`icu/`, holding `source/` and LICENSE); the
  * cached tarball is re-verified on every call, so a corrupted cache is
@@ -67,9 +102,12 @@ export async function ensureIcuSources(cacheDir) {
   const tarball = join(cacheDir, `icu4c-${ICU_VERSION}-sources.tgz`);
   let archive;
   try {
-    archive = await readFile(tarball);
-    if (archive.length !== ICU_SOURCE_SIZE || sha256(archive) !== ICU_SOURCE_SHA256)
-      throw new Error("cached ICU source tarball does not match its pin");
+    archive = await readVerifiedArchive(tarball, {
+      url: ICU_SOURCE_URL,
+      size: ICU_SOURCE_SIZE,
+      expectedSha256: ICU_SOURCE_SHA256,
+      label: "ICU source tarball",
+    });
   } catch {
     archive = await download(ICU_SOURCE_URL, "ICU's sources", {
       hint: `populate ${tarball} or allow network access`,
@@ -79,17 +117,51 @@ export async function ensureIcuSources(cacheDir) {
         `ICU source tarball from ${ICU_SOURCE_URL} is ${archive.length} bytes with sha256 ` +
           `${sha256(archive)}, expected ${ICU_SOURCE_SIZE} bytes with sha256 ${ICU_SOURCE_SHA256}`,
       );
-    await mkdir(cacheDir, { recursive: true });
-    await writeFile(tarball, archive);
+    await publishBytes(tarball, archive);
   }
-  await mkdir(cacheDir, { recursive: true });
   const stage = await mkdtemp(join(cacheDir, ".icu-sources-"));
   try {
-    await run("tar", ["-xzf", tarball, "-C", stage]);
+    // Extract a private copy of the verified bytes: another build may
+    // republish the cached tarball while this one runs, and tar must never
+    // read a file that is being written.
+    const owned = join(stage, "sources.tgz");
+    await writeFile(owned, archive);
+    await run("tar", ["-xzf", owned, "-C", stage]);
     if (!(await present(join(stage, "icu", "source", "common", "sources.txt"))))
       throw new Error(`ICU source tarball ${ICU_SOURCE_URL} does not hold icu/source`);
-    await rm(tree, { recursive: true, force: true });
-    await rename(join(stage, "icu"), tree);
+    // Two builds sharing one cache may extract the same verified archive at
+    // once; publish the tree under a lock so only one rename happens, and a
+    // waiter that finds the tree already installed is done.
+    const lock = join(cacheDir, ".icu-sources.lock");
+    const started = Date.now();
+    for (;;) {
+      try {
+        await mkdir(lock);
+        break;
+      } catch (error) {
+        if (!error || error.code !== "EEXIST") throw error;
+        if (await present(marker())) return tree;
+        try {
+          const info = await stat(lock);
+          if (Date.now() - info.mtimeMs > 300_000) await rm(lock, { recursive: true, force: true });
+        } catch {
+          // The lock vanished between the attempt and the stat: retry.
+        }
+        if (Date.now() - started > 120_000)
+          throw new Error(
+            `ICU sources cache lock ${lock} was held for over two minutes; ` +
+              "remove it if no pack build is running",
+          );
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+    }
+    try {
+      if (await present(marker())) return tree;
+      await rm(tree, { recursive: true, force: true });
+      await rename(join(stage, "icu"), tree);
+    } finally {
+      await rm(lock, { recursive: true, force: true });
+    }
   } finally {
     await rm(stage, { recursive: true, force: true });
   }
@@ -181,9 +253,12 @@ export async function ensureIcuData(cacheDir) {
   if (await validFile(dataPath, ICU_DATA_SHA256, ICU_DATA_SIZE)) return dataPath;
   let zip;
   try {
-    zip = await readFile(zipPath);
-    if (zip.length !== ICU_DATA_ZIP_SIZE || sha256(zip) !== ICU_DATA_ZIP_SHA256)
-      throw new Error("cached ICU data zip does not match its pin");
+    zip = await readVerifiedArchive(zipPath, {
+      url: ICU_DATA_URL,
+      size: ICU_DATA_ZIP_SIZE,
+      expectedSha256: ICU_DATA_ZIP_SHA256,
+      label: "ICU data zip",
+    });
   } catch {
     zip = await download(ICU_DATA_URL, "ICU's data", {
       hint: `populate ${zipPath} or allow network access`,
@@ -193,16 +268,12 @@ export async function ensureIcuData(cacheDir) {
         `ICU data zip from ${ICU_DATA_URL} is ${zip.length} bytes with sha256 ${sha256(zip)}, ` +
           `expected ${ICU_DATA_ZIP_SIZE} bytes with sha256 ${ICU_DATA_ZIP_SHA256}`,
       );
-    await mkdir(cacheDir, { recursive: true });
-    await writeFile(zipPath, zip);
+    await publishBytes(zipPath, zip);
   }
   const bytes = unzipMember(zip, ICU_DATA_FILE);
   if (bytes.length !== ICU_DATA_SIZE || sha256(bytes) !== ICU_DATA_SHA256)
     throw new Error(`ICU data file ${ICU_DATA_FILE} does not match its pin`);
-  await mkdir(join(cacheDir, ICU_DATA_VERSION), { recursive: true });
-  const temporary = `${dataPath}.${process.pid}.tmp`;
-  await writeFile(temporary, bytes);
-  await rename(temporary, dataPath);
+  await publishBytes(dataPath, bytes);
   return dataPath;
 }
 
@@ -281,6 +352,13 @@ export function filterIcuData(bytes, keep) {
   return out;
 }
 
+/** Whether `bytes` is the file `size` and `sha256` describe: the filter's
+ * output is reproducible byte for byte from the pinned inputs, so a build
+ * that produces anything else refuses it here, by name. */
+export function icuDataMatchesPin(bytes, size, expectedSha256) {
+  return bytes.length === size && sha256(bytes) === expectedSha256;
+}
+
 /** The runtime pack's data file: the pinned icudt78l.dat without the
  * ICU_DATA_DROPPED items, written into `cacheDir` once and verified against
  * its own pin on every call. Returns its path. */
@@ -295,9 +373,26 @@ export async function ensurePackIcuData(cacheDir) {
         `expected ${ICU_PACK_DATA_SIZE} bytes with sha256 ${ICU_PACK_DATA_SHA256} ` +
         "(update ICU_PACK_DATA_SHA256 and ICU_PACK_DATA_SIZE in icu-inputs.mjs with ICU_DATA_DROPPED)",
     );
-  await mkdir(dirname(dataPath), { recursive: true });
-  const temporary = `${dataPath}.${process.pid}.tmp`;
-  await writeFile(temporary, bytes);
-  await rename(temporary, dataPath);
+  await publishBytes(dataPath, bytes);
+  return dataPath;
+}
+
+/** Darwin's data file for a system-ICU pack: the pinned icudt78l.dat filtered
+ * by DARWIN_ICU_DATA_DROPPED (every locale kept, the resource trees Apple's
+ * library serves left out), written into `cacheDir` once and verified against
+ * DARWIN_PACK_DATA_SHA256/SIZE on every call: the pack's data file is the R
+ * artifact byte for byte or the build fails here. */
+export async function ensureDarwinPackIcuData(cacheDir) {
+  const dataPath = join(cacheDir, `${ICU_DATA_VERSION}-pack-darwin`, ICU_DATA_FILE);
+  if (await validFile(dataPath, DARWIN_PACK_DATA_SHA256, DARWIN_PACK_DATA_SIZE)) return dataPath;
+  const full = await readFile(await ensureIcuData(cacheDir));
+  const bytes = filterIcuData(full, (name) => !icuDataItemDropped(name, DARWIN_ICU_DATA_DROPPED));
+  if (!icuDataMatchesPin(bytes, DARWIN_PACK_DATA_SIZE, DARWIN_PACK_DATA_SHA256))
+    throw new Error(
+      `darwin filtered ICU data is ${bytes.length} bytes with sha256 ${sha256(bytes)}, ` +
+        `expected ${DARWIN_PACK_DATA_SIZE} bytes with sha256 ${DARWIN_PACK_DATA_SHA256} ` +
+        "(update DARWIN_PACK_DATA_SHA256 and DARWIN_PACK_DATA_SIZE in icu-inputs.mjs with DARWIN_ICU_DATA_DROPPED)",
+    );
+  await publishBytes(dataPath, bytes);
   return dataPath;
 }

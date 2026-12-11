@@ -471,16 +471,37 @@ test("every file of the darwin suite runs the macOS lane", () => {
 
 test("a script only a macOS job runs turns the macOS lane on", () => {
   // The packed installation check with the opt-in libnode pack runs in the
-  // macOS contracts job and nowhere else.
-  const contracts = workflow.jobs["llvm_artifacts_macos_arm64_contracts"]!;
+  // macOS packed npm installation job and nowhere else.
+  const install = workflow.jobs["llvm_artifacts_macos_arm64_install"]!;
   const script = "scripts/smoke-libnode-opt-in.mjs";
-  expect(contracts.steps.some((step) => step.run?.includes(`node ${script}`))).toBe(true);
+  expect(install.steps.some((step) => step.run?.includes(`node ${script}`))).toBe(true);
   expect(
     Object.entries(workflow.jobs)
       .filter(([, job]) => job.steps?.some((step) => step.run?.includes(script)))
       .map(([name]) => name),
-  ).toEqual(["llvm_artifacts_macos_arm64_contracts"]);
+  ).toEqual(["llvm_artifacts_macos_arm64_install"]);
   expect(lanesOf([script]).macos).toBe(true);
+});
+
+test("the packed npm installation smoke packs every tarball it installs", () => {
+  // Each "$RUNNER_TEMP/scriptc-…-$(node -p …version).tgz" the smoke installs
+  // must be produced by a pack step in the same job: a job cannot see another
+  // job's $RUNNER_TEMP, and the helper tarball used to come from a step in
+  // the contracts job.
+  const install = workflow.jobs["llvm_artifacts_macos_arm64_install"]!;
+  const runs = install.steps
+    .flatMap((step) => (step.run === undefined ? [] : [step.run]))
+    .join("\n");
+  const packs = [...runs.matchAll(/pnpm --dir packages\/([A-Za-z0-9-]+) pack/g)].map(
+    (match) => match[1]!,
+  );
+  const installed = [
+    ...runs.matchAll(
+      /\$RUNNER_TEMP\/scriptc-(?:[A-Za-z0-9-]+-)?\$\(node -p "require\('\.\/packages\/([^']+)\/package\.json'\)\.version"\)\.tgz/g,
+    ),
+  ].map((match) => match[1]!);
+  expect(installed.length).toBeGreaterThan(0);
+  for (const pkg of installed) expect(packs, pkg).toContain(pkg);
 });
 
 test("CI runs the base commit's lane selection against the pull request's diff", () => {
@@ -579,6 +600,7 @@ test("every job on a macOS runner is in the macos lane, but the main push smoke 
   expect(macosJobs.map(([name]) => name).sort()).toEqual([
     "llvm_artifacts_macos_arm64",
     "llvm_artifacts_macos_arm64_contracts",
+    "llvm_artifacts_macos_arm64_install",
     "llvm_artifacts_macos_x64",
     "mobile_runtime_packs_ios",
     "native_macos",

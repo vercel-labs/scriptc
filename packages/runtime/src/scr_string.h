@@ -44,6 +44,19 @@
 #define SCR_STR_HASH_CACHE 0
 #endif
 #define SCR_STR_MAX_CAP ((size_t)0x7fffffff)
+
+/* Node 24's maximum string length in UTF-16 code units: V8's
+ * String::kMaxLength and buffer.constants.MAX_STRING_LENGTH (2^29 - 24).
+ * A result past it throws Node's catchable RangeError "Invalid string
+ * length" instead of trapping. SCR_STR_MAX_CAP sits above the longest UTF-8
+ * encoding of a string at this limit (at most three bytes per unit), so the
+ * capacity field's 31 bits stay out of reach of any string a program can
+ * legally build. The macro is overridable so the runtime checks can force
+ * the limit with a small value. */
+#ifndef SCR_STR_MAX_UNITS
+#define SCR_STR_MAX_UNITS ((size_t)UINT32_C(0x1fffffe8))
+#endif
+
 typedef struct ScrStr {
   size_t rc;
   size_t len;
@@ -196,22 +209,6 @@ bool scr_bytes_encoding_is_utf8(const ScrStr *enc);
  * audit's live count exact. */
 ScrStr *scr_str_alloc_raw(size_t len, size_t cap);
 ScrStr *scr_str_regrow(ScrStr *s, size_t newcap);
-
-/* Node 24's maximum string length in UTF-16 code units: V8's
- * String::kMaxLength and buffer.constants.MAX_STRING_LENGTH (2^29 - 24).
- * A result past it throws Node's catchable RangeError "Invalid string
- * length" instead of trapping the process. SCR_STR_MAX_CAP (2^31 - 1
- * bytes) sits above the longest UTF-8 encoding of a string at this limit
- * (three bytes per BMP unit, four per astral pair: under 1.7 GiB). The
- * macro is overridable so runtime tests can force the limit with a small
- * value. */
-#ifndef SCR_STR_MAX_UNITS
-#define SCR_STR_MAX_UNITS ((size_t)UINT32_C(0x1fffffe8))
-#endif
-
-/* Whether a string holding `units` UTF-16 code units fits the maximum
- * length. */
-static inline bool scr_str_units_fit(size_t units) { return units <= SCR_STR_MAX_UNITS; }
 
 static inline ScrStr *scr_str_retain(ScrStr *s) {
   if (s->rc != SIZE_MAX) s->rc++;

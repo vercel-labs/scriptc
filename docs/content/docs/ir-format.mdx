@@ -1,0 +1,127 @@
+---
+title: "IR Input Format"
+---
+
+A build can receive a serialized IR module from an external frontend instead of source code. The module travels in an envelope that states which format and IR version it uses, the runtime ABI range it targets, and the capabilities it uses. This page defines the envelope, the encoding, and the compatibility rules a build applies before it emits code.
+
+## Envelope
+
+The envelope is a JSON object with these fields:
+
+```json:envelope.json
+{
+  "format": "scriptc-ir",
+  "formatVersion": 1,
+  "irVersion": 17,
+  "runtimeAbi": { "min": 54, "max": 54 },
+  "capabilities": ["core-static"],
+  "producer": { "name": "example", "version": "1.0.0" },
+  "sources": [{ "file": "program.src", "text": "" }],
+  "extensions": {},
+  "module": { "irVersion": 17, "functions": [] }
+}
+```
+
+The `module` value above is abridged. It carries every field the IR module defines.
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `format` | Yes | Exactly `"scriptc-ir"`. |
+| `formatVersion` | Yes | `1`. The version of this envelope shape. |
+| `irVersion` | Yes | The IR version of `module`. It must equal `module.irVersion`. |
+| `runtimeAbi` | Yes | The runtime ABI range the output must run on, as `{ min, max? }`. |
+| `capabilities` | Yes | Every feature group the module uses. An unknown name is rejected. |
+| `producer` | No | The producer's name and version. Informational only; it never affects code generation. |
+| `sources` | No | Source texts and source maps keyed by the file names the module's locations use, for diagnostics and debug information. Each entry has `file`, and optional `text` and `sourceMap`. |
+| `extensions` | No | A forward-compatible object. A reader that does not know a key ignores it. |
+| `module` | Yes | The serialized IR module. |
+
+The envelope keeps the module's own shape unchanged. The producer states compatibility in the envelope, and the module describes only the program.
+
+## Encoding
+
+UTF-8 JSON is the canonical encoding. It carries the module's field names, so a reader can accept additive changes across compiler releases.
+
+JSON cannot spell every number the IR holds. A number that JSON would lose is written as an object with a `$nonfinite` key: `{"$nonfinite": "nan"}`, `{"$nonfinite": "inf"}`, `{"$nonfinite": "-inf"}`, and `{"$nonfinite": "-0"}`. These values preserve NaN, the infinities, and the sign of negative zero. All other numbers use JSON's own number syntax.
+
+A reader parses the envelope and the module header separately from the `module.functions` array, then decodes the functions in ranges of about 2 MiB. A compiler-scale module therefore never has to exist as one host string.
+
+JSON nesting is bounded while the envelope is read: more than 256 levels is rejected with `SC3010` before parsing can exhaust the call stack. The schema validator applies a separate bound of 128 levels to expressions, statements, and types.
+
+A producer that targets the exact codec layout of one compiler release can send the binary form instead. It starts with the bytes `SCEI` (`0x53 0x43 0x45 0x49`), followed by the format version as a base-128 varint, the codec layout as a varint byte length and its UTF-8 bytes, the JSON envelope header without `module` as a varint byte length and its UTF-8 bytes, and then the `SCIR` payload. A different codec layout is rejected immediately with `SC3011`; use JSON when the producer and the compiler are not the same release.
+
+A bare IR module without an envelope is not accepted as input. It states no runtime ABI range and no capabilities.
+
+## Versioning
+
+Every version and extension field fails closed.
+
+| Input | Behavior | Code |
+| --- | --- | --- |
+| `format` is not `"scriptc-ir"`, the JSON does not parse, or a binary input is truncated | Reject and report the byte offset, or the JSON path when one is available. | `SC3010` |
+| `formatVersion` is not `1` | Reject and state the found version and the supported range, which is `1..1`. | `SC3011` |
+| JSON nesting exceeds 256 levels while the envelope is read | Reject with the byte offset. | `SC3010` |
+| `irVersion` differs from `module.irVersion` | Reject. | `SC3010` |
+| `irVersion` is newer than the compiler's IR version | Reject. The compiler never parses a newer IR on a best-effort basis. | `SC3011` |
+| `irVersion` is older than the oldest accepted version | Reject and state the accepted range, which is `17..17`. | `SC3011` |
+| `irVersion` is older but inside the migration window | Upcast the module step by step to the current version, then validate it in full. | None when the result is valid. |
+| `capabilities` names an unknown capability | Reject and list the unsupported names. | `SC3011` |
+| The module uses a feature whose capability `capabilities` omits | Reject during validation. | `SC3012` |
+| The module declares `workers` or `library-mode` | Reject in the first external format version, until those surfaces are audited for external input. | `SC3014` |
+| A field inside `extensions` is unknown | Ignore the field. | None |
+| A field outside `extensions` is unknown, on the envelope or on any node | Reject with the exact IR path, so a misspelled or unimplemented field never becomes a default. | `SC3010` |
+| A `kind` discriminant, intrinsic method, intrinsic name, or library call name is unknown | Reject with the exact IR path. | `SC3010` for a shape the schema does not have, `SC3012` for a value the validator does not accept. |
+| A construct the compiler reserves for its own lowering is present, or a construct reads a path on the build host | Reject. | `SC3014` |
+
+The IR version starts at `17`. A newer compiler accepts an older module only after the module has been upcast to the compiler's version.
+
+## Runtime ABI compatibility
+
+Every envelope declares `runtimeAbi` as `{ min, max? }`. Both bounds must be positive safe integers, and `min` must not be larger than `max`. When `max` is omitted it equals `min`.
+
+Each IR version maps to the range of runtime ABIs that can run its output. The table has one row:
+
+| IR version | Runtime ABI range | Capability floors |
+| --- | --- | --- |
+| `17` | `54..54` | None |
+
+A capability floor raises the minimum for a module that declares that capability. The effective minimum is the row's minimum or the highest floor among the module's declared capabilities, whichever is larger. A future capability that needs a newer runtime adds a floor to the row instead of moving the whole range.
+
+Before code generation and again before linking, a build checks three things:
+
+1. The declared range intersects the effective supported range for the IR version.
+2. This compiler's runtime ABI, which is `54` with the marker `scr_runtime_abi_v54`, lies inside both the declared range and the effective supported range.
+3. When an executable will link a runtime pack, the pack's manifest declares the compiler's runtime ABI and marker, and that version lies inside the declared range.
+
+A failure in checks 1 or 2 is `SC3013`. Its message states the declared range, the IR version, the active capability floors when there are any, and the compiler's runtime ABI and marker. A runtime pack that does not match the compiler is `SC3003`, because the installed runtime is the problem rather than the input.
+
+The IR input format adds no runtime functions or exported symbols. The runtime ABI stays at `54` until a capability needs a change to the runtime's symbols or data layout.
+
+## Capabilities
+
+Each capability is a feature group. A module declares the groups it uses, and the group is enabled for the whole module.
+
+| Capability | Feature group |
+| --- | --- |
+| `core-static` | The typed static core: functions, locals, control flow, numbers, strings, arrays, and collections. |
+| `classes` | Classes, inheritance, and instances. |
+| `records` | Object types with fixed fields and key order. |
+| `unions` | Tagged unions and their conversions. |
+| `closures` | Function values and captured variables. |
+| `exceptions` | Thrown values and try statements. |
+| `async` | Async functions and promises. |
+| `generators` | Generator functions and iteration. |
+| `dynamic-tier` | Checked dynamic values for operations the static tier cannot type. |
+| `key-order-variants` | Objects that keep several key orders. |
+| `workers` | Worker threads. |
+| `ffi` | Calls to native functions declared in an FFI manifest. Also requires the build's explicit FFI option. |
+| `wasm` | Embedded WebAssembly modules. |
+| `library-mode` | Library output instead of an executable. |
+
+The format declares `workers` and `library-mode`, but the first external format version refuses both with `SC3014` until their surfaces are audited for input that did not come from the compiler's own frontend.
+
+## Fail closed
+
+Validation rejects what it cannot prove safe rather than guessing. Unknown fields, unknown discriminants, and unknown names are errors with an IR path. A feature that is not declared in `capabilities` is an error. Constructs that only the compiler's own lowering may produce, and constructs that would read files or bind symbols on the build host, are refused with `SC3014`.
+
+The diagnostic codes `SC3010` through `SC3014` are reserved for this format: malformed envelope, encoding, or schema (`SC3010`), unsupported version or capability (`SC3011`), semantic or safety validation (`SC3012`), runtime ABI mismatch (`SC3013`), and a privileged or internal-only construct (`SC3014`).

@@ -877,6 +877,10 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
   /** Partial record assertions: the literal a partial view keeps, and the
    * asserted shape whose key-order table the literal's own order indexes. */
   const viewPairs: { literal: IrExpr & { kind: "recordLit" }; target: string; loc: SrcLoc }[] = [];
+  /** Partial-view target shapes: their runtime values may enumerate keys
+   * in the order writes added them, so a spread copies the value's own
+   * source rather than reading the shape's table. */
+  const viewTargets = new Set<string>();
   /** Record literals built at each shape, whether or not the pass notes an
    * order for them: a shape a partial view adds a hidden slot to must be
    * built by nothing but those partial literals. */
@@ -1202,6 +1206,7 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
                   .map((field) => ({ kind: "key" as const, name: field.name, definite: true })),
               );
               factsOf(targetId).site ??= literal.loc;
+              viewTargets.add(targetId);
               viewPairs.push({ literal, target: targetId, loc: e.loc });
             }
             return;
@@ -1735,7 +1740,10 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
     const first = segments[0];
     if (first?.kind !== "spread" || first.maybeAbsent || first.value === undefined) return false;
     const sourceId = first.shapeId;
-    if (facts.get(sourceId)?.runtime !== true || sites.length !== literalSites.get(segments))
+    if (
+      (facts.get(sourceId)?.runtime !== true && !viewTargets.has(sourceId)) ||
+      sites.length !== literalSites.get(segments)
+    )
       return false;
     const target = sites[0]!.literal.type;
     if (target.kind !== "record" || !keepsSource(sourceId) || !keepsSource(target.shapeId))
@@ -1916,7 +1924,8 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
   ): boolean => {
     const first = segments[0];
     if (first === undefined || first.kind !== "spread" || first.shapeId !== id) return false;
-    if (first.maybeAbsent || (f.runtime && !orderedSpreads.has(segments))) return false;
+    if (first.maybeAbsent || ((f.runtime || viewTargets.has(id)) && !orderedSpreads.has(segments)))
+      return false;
     if (segments.length === 1) return true;
     return segments.every((s) => s.kind !== "opaque") && table.every((k) => !maybeAbsent(id, k));
   };
@@ -1969,7 +1978,7 @@ export function applyKeyOrderWitnesses(lowerer: Lowerer, fns: readonly IrFunctio
   /** A source's order as its copies see it: values of a shape built by a
    * checked conversion keep their source's own order. */
   const asSource = (id: string, resolved: Resolved): Resolved =>
-    facts.get(id)?.runtime === true ? "unknown" : resolved;
+    facts.get(id)?.runtime === true || viewTargets.has(id) ? "unknown" : resolved;
 
   // Tarjan's SCCs over "depends on" edges: sources finish first.
   const index = new Map<string, number>();

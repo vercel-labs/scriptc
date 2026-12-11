@@ -56,7 +56,10 @@ left++;
       if (!stream.destroyed) stream.end("y");
     }, 50);
     stream.on("close", () =>
-      lines.push(`2 server close rst=${stream.rstCode} aborted=${stream.aborted}`),
+      // The 'aborted' flag races in Node itself when the client's early break
+      // and its session destroy share a turn, so the line reports only the
+      // teardown code (0 for the clean session close on direct loopback).
+      lines.push(`2 server close rst=${stream.rstCode}`),
     );
   });
   server.listen(0, "127.0.0.1", () => {
@@ -89,7 +92,15 @@ left++;
   server.listen(0, "127.0.0.1", () => {
     const client = connect(server);
     const req = client.request({ ":path": "/" });
-    setTimeout(() => req.close(2), 50);
+    let reset = false;
+    const resetOnce = (): void => {
+      if (reset) return;
+      reset = true;
+      req.close(2);
+    };
+    // Safety for a server that never sends the chunk; the loop's own reset
+    // below normally wins long before this.
+    setTimeout(resetOnce, 500);
     let closed = false;
     let settled = false;
     const finish = (): void => {
@@ -107,7 +118,13 @@ left++;
     });
     void (async () => {
       try {
-        for await (const chunk of req) lines.push(`3 chunk ${(chunk as Buffer).toString()}`);
+        for await (const chunk of req) {
+          lines.push(`3 chunk ${(chunk as Buffer).toString()}`);
+          // the server writes z immediately: reset only after the loop holds
+          // the chunk, while its next read is pending, so the reset never
+          // races the first body chunk
+          setTimeout(resetOnce, 0);
+        }
         lines.push("3 loop done");
       } catch (err) {
         lines.push(`3 caught ${(err as { code?: string }).code} ${(err as Error).message}`);

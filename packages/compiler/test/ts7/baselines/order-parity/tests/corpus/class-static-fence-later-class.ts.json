@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/class-static-fence-later-class.ts"
+ ],
+ "diags": []
+}

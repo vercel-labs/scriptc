@@ -1,0 +1,4 @@
+{
+ "order": ["<repo>/tests/diagnostics/symbol-in-reprototyped/main.js"],
+ "diags": []
+}

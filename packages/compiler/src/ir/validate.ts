@@ -563,7 +563,11 @@ export function validateModule(mod: IrModule): IrValidationError[] {
       const global =
         "globalId" in symbol ? mod.globals?.find((global) => global.id === symbol.globalId) : null;
       if (
-        ("globalId" in symbol ? global?.type.kind !== "symbol" : symbol.wellKnown === "") ||
+        ("globalId" in symbol
+          ? global?.type.kind !== "symbol"
+          : "registry" in symbol
+            ? symbol.registry === ""
+            : symbol.wellKnown === "") ||
         !cls.fields.some((field) => field.name === symbol.field)
       ) {
         errors.push({ message: `class ${cls.name}: invalid symbol field metadata`, loc: cls.loc });
@@ -1496,12 +1500,12 @@ function validateFunction(
         // ±Infinity and NaN are real literals (the globals
         // `Infinity`/`NaN`, Number constants) — the backend spells them
         // (bit-encoded f64 in LLVM).
-        // procStream is the ONE non-f64 numLit: process.stdout/stderr as
-        // first-class values mint the stream's fd (1/2) as the scalar —
+        // procStream is the ONE non-f64 numLit: process.stdin/stdout/stderr
+        // as first-class values mint the stream's fd (0/1/2) as the scalar —
         // the prefixStream idiom.
         if (
           e.type.kind !== "f64" &&
-          !(e.type.kind === "procStream" && (e.value === 1 || e.value === 2))
+          !(e.type.kind === "procStream" && (e.value === 0 || e.value === 1 || e.value === 2))
         ) {
           err("numLit must be f64", e.loc);
         }
@@ -4888,7 +4892,12 @@ function validateFunction(
       }
       return true;
     }
-    if (e.fn === "process.columns" || e.fn === "process.rows") {
+    if (
+      e.fn === "process.columns" ||
+      e.fn === "process.rows" ||
+      e.fn === "process.columnsOf" ||
+      e.fn === "process.rowsOf"
+    ) {
       // Result is the module's interned `number | undefined` union.
       const def = e.type.kind === "union" ? unions.get(e.type.unionId) : undefined;
       const ok =

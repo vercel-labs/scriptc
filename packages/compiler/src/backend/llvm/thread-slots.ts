@@ -19,7 +19,7 @@ import { isUnitType, typeKey, type IrType } from "../../ir/ir.js";
 import { classSlotWordIndex, classStructSym } from "./classes.js";
 import { llvmCommentText } from "./common.js";
 import type { ExprOf, LlValue, LlvmEmitterContext } from "./expr-context.js";
-import { releaseSym } from "./shapes.js";
+import { vAdapters } from "./shapes.js";
 
 const BLOCK = "{ ptr, i32, i32, ptr, ptr }";
 
@@ -69,8 +69,11 @@ export function emitThreadSlotsIntrinsic(
       // The value moves into the block.
       host.toHeap(value);
       host.declare(`declare void @scr_slots_set(ptr, ptr, ptr, ptr, ptr)`);
+      // The table stores one `void (*)(void *)` per block: hand it the
+      // erased `_v` adapter, never a typed `scr_arr_release`/`scr_map_release`
+      // (the sanitized lane's function-type check traps that indirect call).
       B.line(
-        `call void @scr_slots_set(ptr ${block}, ptr ${key.name}, ptr ${word}, ptr ${value.name}, ptr ${releaseSym(host.shapeHost, value.type)})`,
+        `call void @scr_slots_set(ptr ${block}, ptr ${key.name}, ptr ${word}, ptr ${value.name}, ptr ${vAdapters(host.shapeHost, value.type).release})`,
       );
       if (e.type.kind === "void") return { name: "", type: e.type };
       return host.own({ name: host.retainFrame(slots.name, e.type), type: e.type });

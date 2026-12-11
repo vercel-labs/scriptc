@@ -390,8 +390,8 @@ export function computeMayThrow(
           break;
         case "strIntrinsic":
           // normalize and repeat validate their form/count; padStart and
-          // padEnd can pass the maximum string length (a target past it),
-          // and the runtime throws Node's catchable RangeError there.
+          // padEnd throw Node's RangeError for a target past the maximum
+          // string length.
           if (
             rec.method === "normalize" ||
             rec.method === "repeat" ||

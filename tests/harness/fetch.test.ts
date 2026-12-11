@@ -368,6 +368,50 @@ describe(`static fetch differential${sanitize ? " (sanitized)" : ""}`, () => {
     120_000,
   );
 
+  test("native fetch reads NO_PROXY as undici does: whitespace splits entries, `*` is a wildcard only alone", async () => {
+    const entry = join(fixturesRoot, "env-proxy-route/main.mts");
+    const binary = await build(entry, "env-proxy-route");
+    const port = new URL(baseUrl).port;
+    const target = `http://localhost:${port}/text`;
+    // undici 7 is what Node's fetch takes: a bare or `.`/`*.`-prefixed entry
+    // exempts the apex, `*` exempts everything only as the whole value, and
+    // any whitespace splits entries. `proxied` is the proxy's request count.
+    const cases: Array<[string, number]> = [
+      ["", 1],
+      ["localhost", 0],
+      [".localhost", 0],
+      ["*.localhost", 0],
+      ["other.test,*", 1],
+      ["other.test\nlocalhost", 0],
+      ["*", 0],
+      [`localhost:${port}`, 0],
+      ["localhost:1", 1],
+    ];
+    for (const [noProxy, proxied] of cases) {
+      const env = {
+        ...process.env,
+        NODE_USE_ENV_PROXY: "1",
+        http_proxy: proxyUrl,
+        HTTP_PROXY: proxyUrl,
+        no_proxy: noProxy,
+        NO_PROXY: noProxy,
+      };
+      const beforeNode = servers.proxiedRequests();
+      const nodeRes = await runBinary("node", [entry, target], env);
+      const nodeProxied = servers.proxiedRequests() - beforeNode;
+      const beforeNative = servers.proxiedRequests();
+      const nativeRes = await runBinary(binary, [target], env);
+      const nativeProxied = servers.proxiedRequests() - beforeNative;
+      expect(nodeProxied, JSON.stringify(noProxy)).toBe(proxied);
+      expect(nativeProxied, JSON.stringify(noProxy)).toBe(proxied);
+      expect(nativeRes.stdout.toString("utf8"), JSON.stringify(noProxy)).toBe(
+        nodeRes.stdout.toString("utf8"),
+      );
+      expect(nativeRes.exitCode, nativeRes.stderr.toString("utf8")).toBe(nodeRes.exitCode);
+      expectCleanStderr(nativeRes, nodeRes);
+    }
+  }, 300_000);
+
   test("native fetch blocks bad ports on initial and redirect hops", async () => {
     let blockedRequests = 0;
     let redirectRequests = 0;

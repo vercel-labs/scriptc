@@ -1,4 +1,5 @@
 import {
+  chmodSync,
   cpSync,
   mkdirSync,
   mkdtempSync,
@@ -21,7 +22,7 @@ import { loadProgram, loadProgramWithServices } from "../frontend/program-node.j
 import { FrontendServices } from "../frontend/services.js";
 import { Ts7Api, ts7Executable } from "../frontend/ts7/rpc-api.js";
 import { deserializeModule } from "../ir/serialize.js";
-import { libnodePackPackage } from "../node-islands/libnode-pack.js";
+import { publishedLibnodePackPackage } from "../node-islands/libnode-pack.js";
 import { NativeCache, partsDigest } from "./cache.js";
 import { prepareNativeExecutable } from "./prepare.js";
 import type { NativeToolchain } from "./toolchain.js";
@@ -84,7 +85,17 @@ function fixture() {
   };
   const prepare = (extra: { emitIr?: boolean; optimization?: "release" | "dev" } = {}) =>
     prepareNativeExecutable(entry, { ...options, ...extra }, null, toolchain, frontend, cache);
-  return { root, entry, dependency, cache, options, prepare, loads: () => loads };
+  return {
+    root,
+    entry,
+    dependency,
+    cache,
+    options,
+    prepare,
+    frontend,
+    toolchain,
+    loads: () => loads,
+  };
 }
 
 test("warm frontend reuse survives output creation and invalidates imported source edits", () => {
@@ -537,7 +548,7 @@ test("an executable with a Node island needs a libnode pack", () => {
   const target = fixtureToolchain().target.name;
   const hint = result.diagnostics[0]!.hint ?? "";
   expect(hint).toContain(`${basename(f.entry)} uses `);
-  const pack = libnodePackPackage(target);
+  const pack = publishedLibnodePackPackage(target);
   expect(hint).toContain(
     pack === null ? "packages/libnode-common/build-pack.mjs" : `npm i ${pack}@`,
   );
@@ -1169,4 +1180,32 @@ test("a comment that names an exported enum in a file that did not runs the fron
     frontendRuns: 1,
     changed: false,
   });
+});
+
+test("an observation whose cache root failed admission reports without storing", () => {
+  const f = fixture();
+  const shared = join(f.root, "shared-cache");
+  mkdirSync(shared, { recursive: true, mode: 0o777 });
+  // A root another local user can write must never hold unit-store entries.
+  chmodSync(shared, 0o777);
+  vi.stubEnv("SCRIPTC_CACHE_DIR", shared);
+  vi.stubEnv("SCRIPTC_UNITS", "observe");
+  const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+  try {
+    const prepared = prepareNativeExecutable(
+      f.entry,
+      { ...f.options, optimization: "dev" },
+      null,
+      f.toolchain,
+      f.frontend,
+      null, // the native cache admission rejected the shared root
+    );
+    expect(prepared.ok, JSON.stringify(prepared)).toBe(true);
+    expect(readdirSync(shared)).toEqual([]);
+    expect(stderr.mock.calls.some(([chunk]) => String(chunk).startsWith("scriptc units "))).toBe(
+      true,
+    );
+  } finally {
+    stderr.mockRestore();
+  }
 });

@@ -771,6 +771,14 @@ function symbolKeyLines(
 ): { load: string[]; release: string[] } {
   if ("globalId" in symbol)
     return { load: [`  %${name} = load ptr, ptr @${mangleGlobal(symbol.globalId)}`], release: [] };
+  if ("registry" in symbol) {
+    host.declare("declare ptr @scr_sym_for(ptr)");
+    host.declare("declare void @scr_sym_release(ptr)");
+    return {
+      load: [`  %${name} = call ptr @scr_sym_for(ptr ${host.internLiteral(symbol.registry)})`],
+      release: [`  call void @scr_sym_release(ptr %${name})`],
+    };
+  }
   host.declare("declare ptr @scr_sym_well_known(ptr)");
   host.declare("declare void @scr_sym_release(ptr)");
   return {

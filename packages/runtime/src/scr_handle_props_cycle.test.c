@@ -46,9 +46,11 @@ typedef struct {
   size_t rc;
   ScrDyn *props; /* adopted from the table unit */
   int freed;
+  int releases;
 } FakeHandle;
 
 static int fake_freed;
+static int fake_release_total;
 
 static void fake_trace(void *ptr, ScrTraceVisit visit, void *ctx) {
   FakeHandle *h = ptr;
@@ -77,6 +79,8 @@ static void *fake_retain(void *ptr) {
 
 static void fake_release(void *ptr) {
   FakeHandle *h = ptr;
+  h->releases++;
+  fake_release_total++;
   if (--h->rc == 0) {
     scr_cyc_dead(h);
     scr_rc_destroy(h, fake_destroy);
@@ -98,6 +102,7 @@ static FakeHandle *fake_new(void) {
   h->rc = 1;
   h->props = NULL;
   h->freed = 0;
+  h->releases = 0;
   return h;
 }
 
@@ -175,13 +180,42 @@ static void check_wide_guard_is_linear(void) {
   scr_collect_cycles(); /* reclaims the handle and its table */
 }
 
+/* 3. A class that adopts its own-property table is held weakly there: the
+ * native object owns and releases the table, so the thread's cleanup must
+ * not release the handle again while something else still holds it. */
+void scr_dyn_handle_props_cleanup_for_test(void);
+
+static void check_cleanup_skips_adopted_handles(void) {
+  FakeHandle *h = fake_new();
+  ScrDyn *box = scr_dyn_new_handle(h, SCR_DYNH_DATE);
+  fake_release(h); /* the box holds the constructor's reference */
+  ScrStr *key = scr_str_new("x", 1);
+  ScrDyn *table = scr_dyn_handle_props_hooks->write_table(box, key);
+  scr_str_release(key);
+  assert(table != NULL);
+  assert(h->props == table);
+  int releases_before = fake_release_total;
+  scr_dyn_handle_props_cleanup_for_test();
+  /* The cleanup found the weak slot and released the handle: a certificate
+   * frozen and still held would be freed twice. */
+  if (fake_release_total != releases_before) {
+    fprintf(stderr, "cleanup released an adopted handle %d time(s)\n",
+            fake_release_total - releases_before);
+    assert(0);
+  }
+  scr_dyn_release(box); /* the box's own release frees it once */
+  assert(fake_release_total == releases_before + 1);
+}
+
 int main(void) {
   scr_init();
   scr_dyn_handle_install(SCR_DYNH_FETCH_RESPONSE, &fake_ops);
+  scr_dyn_handle_install(SCR_DYNH_DATE, &fake_ops);
   scr_dyn_handle_props_install(0.0);
   check_backreference_is_collected();
   check_reachable_backreference_survives();
   check_wide_guard_is_linear();
+  check_cleanup_skips_adopted_handles();
   puts("handle property ownership and guard width ok");
   return 0;
 }

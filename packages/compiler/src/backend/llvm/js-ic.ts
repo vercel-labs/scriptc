@@ -266,9 +266,39 @@ export function slotStore(host: Host, address: string, word: string): void {
   const heap = B.newLabel("sst.h");
   B.condBr(immediate, write, heap);
   B.startBlock(heap);
-  host.declare(`declare void @scr_js_slot_put(ptr, ptr)`);
-  B.line(`call void @scr_js_slot_put(ptr ${address}, ptr ${word})`);
-  B.br(done);
+  {
+    // A cell word (a string or object the program read) is the common heap
+    // store: retain it and store the word, as the runtime would, without the
+    // call. Only a string or bigint *word* still needs the runtime's boxing.
+    const heapTag = B.tmp();
+    const heapCell = B.tmp();
+    B.line(`${heapTag} = lshr i64 ${bits}, 48`);
+    B.line(`${heapCell} = icmp eq i64 ${heapTag}, ${JS_TAGS.cell}`);
+    const cellStore = B.newLabel("sst.c");
+    const boxed = B.newLabel("sst.b");
+    B.condBr(heapCell, cellStore, boxed);
+    B.startBlock(cellStore);
+    host.declare(`declare ptr @scr_dyn_retain_v(ptr)`);
+    B.line(`call ptr @scr_dyn_retain_v(ptr ${cellOf(host, word)})`);
+    const held = B.tmp();
+    B.line(`${held} = load ptr, ptr ${address}`);
+    B.line(`store ptr ${word}, ptr ${address}`);
+    const heldBits = B.tmp();
+    const heldTag = B.tmp();
+    const heldCell = B.tmp();
+    B.line(`${heldBits} = ptrtoint ptr ${held} to i64`);
+    B.line(`${heldTag} = lshr i64 ${heldBits}, 48`);
+    B.line(`${heldCell} = icmp eq i64 ${heldTag}, ${JS_TAGS.cell}`);
+    const heldRelease = B.newLabel("sst.cr");
+    B.condBr(heldCell, heldRelease, done);
+    B.startBlock(heldRelease);
+    B.line(`call void @scr_dyn_release_v(ptr ${cellOf(host, held)})`);
+    B.br(done);
+    B.startBlock(boxed);
+    host.declare(`declare void @scr_js_slot_put(ptr, ptr)`);
+    B.line(`call void @scr_js_slot_put(ptr ${address}, ptr ${word})`);
+    B.br(done);
+  }
   B.startBlock(write);
   // Write first and release after: a release can run a cycle collection,
   // and a slot that still referenced the value being released would be a

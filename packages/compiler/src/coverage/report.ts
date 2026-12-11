@@ -23,7 +23,11 @@ import {
   type TypeClaimEnvelope,
 } from "../diagnostics/envelope.js";
 import { renderDiagnostics } from "../diagnostics/render.js";
-import { performanceSummary } from "../diagnostics/dynamic-tier.js";
+import {
+  DYNAMIC_TIER_CODE,
+  STRICT_DYNAMIC_TIER_CODE,
+  performanceSummary,
+} from "../diagnostics/dynamic-tier.js";
 import {
   dynamicSlotLabel,
   isDynamicSlotCode,
@@ -163,7 +167,12 @@ export function renderCoverage(input: CoverageInput, opts: CoverageRenderOptions
   // (first sites in source order) and what to do about it.
   const renderRows = (group: Blocker[], tone: string, dim = false) => {
     for (const b of group) {
-      const what = capMessage(b.what);
+      // --explain-dynamic prints the per-function lines in full: a class
+      // crossing's site is at the end of a line a fixed cap would cut.
+      const explained =
+        input.tiers !== undefined &&
+        (b.code === DYNAMIC_TIER_CODE || b.code === STRICT_DYNAMIC_TIER_CODE);
+      const what = explained ? b.what : capMessage(b.what);
       out.push(
         `    ${c(dim ? DIM : tone, `×${b.count}`.padStart(4))}  ${c(DIM, b.code)}  ${dim ? c(DIM, what) : what}`,
       );
@@ -432,14 +441,21 @@ export function renderCoverage(input: CoverageInput, opts: CoverageRenderOptions
     );
     renderRows(groupBlockers(divergences), YELLOW);
   };
-  // The performance warning: one line. Its function list stays in the
-  // diagnostic for --print=diagnostics, and --explain-dynamic names the
-  // functions and their causes, so the report does not repeat them.
+  // The performance warning: one line by default. --explain-dynamic also
+  // names each likely-hot function, the untyped construct it runs, and the
+  // value that has no static type.
   const performance = (input.performance ?? []).filter((d) => !isDynamicSlotCode(d.code));
   const renderPerformance = () => {
     for (const d of performance) {
       out.push("");
-      out.push(`  ${c(YELLOW, "untyped and likely hot")}   ${performanceSummary(d)}`);
+      const explain =
+        input.tiers !== undefined &&
+        (d.code === DYNAMIC_TIER_CODE || d.code === STRICT_DYNAMIC_TIER_CODE);
+      const lines = d.message.split("\n");
+      out.push(
+        `  ${c(YELLOW, "untyped and likely hot")}   ${explain ? lines[0] : performanceSummary(d)}`,
+      );
+      if (explain) for (const line of lines.slice(1)) out.push(`    ${line.trim()}`);
       if (d.hint !== undefined) out.push(`    ${c(DIM, `hint: ${d.hint}`)}`);
     }
   };

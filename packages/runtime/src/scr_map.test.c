@@ -218,12 +218,11 @@ static void modes(void) {
   assert(!map->ndense);
   scr_map_release(map);
 
-  /* Keys that start far from zero index from a window-sized table: the base
-   * moves with the keys, so the table follows their spread rather than their
-   * absolute value and a few far keys never allocate a table reaching zero. */
+  /* Keys that start far from zero hash until the live count makes a table
+   * covering them compact, then switch to it. */
   map = scr_map_new(SCR_MAP_KEY_F64, SCR_MAP_VAL_F64, NULL);
   for (int i = 0; i < 9; i++) scr_map_set_f64_f64(map, 5000 + i, i);
-  assert(map->ndense && !map->nbuckets && map->ndense <= 8 * 9 + 64);
+  assert(!map->ndense && map->nbuckets);
   for (int i = 9; i < 2000; i++) scr_map_set_f64_f64(map, 5000 + i, i);
   assert(map->ndense && !map->nbuckets);
   for (int i = 0; i < 2000; i++) assert(scr_map_get_f64_f64(map, 5000 + i, &out) && out == i);
@@ -387,8 +386,8 @@ static void iterate_round(ScrMap *map, size_t round, void *ctx) {
 }
 
 /* Deleting almost everything compacts the entries and index tables, so
- * iteration costs O(live), and the direct index left behind is window-sized
- * rather than as wide as the keys that once filled it. */
+ * iteration costs O(live), and keys left far apart move back to hashing
+ * instead of keeping a huge direct index. */
 static void delete_shrinks(void) {
   ScrMap *map = scr_map_new(SCR_MAP_KEY_F64, SCR_MAP_VAL_F64, NULL);
   ScrMap *fresh = scr_map_new(SCR_MAP_KEY_F64, SCR_MAP_VAL_F64, NULL);
@@ -399,34 +398,29 @@ static void delete_shrinks(void) {
   size_t live = 10;
   expect_proportional("iteration after deletes", fresh, map, iterate_round, &live);
   assert(scr_map_iter_count(map) <= 4 * 10 + 64);
-  /* Ten keys near 2^20 keep a small window of their own, not a table reaching
-   * from zero to their values. */
-  assert(map->ndense && map->ndense < BIG_KEYS / 256);
+  assert(!map->ndense); /* ten keys near 2^20: hashed */
   for (size_t i = BIG_KEYS - 10; i < BIG_KEYS; i++) assert(scr_map_has_f64(map, (double)i));
   assert(!scr_map_has_f64(map, 0) && !scr_map_has_f64(map, BIG_KEYS - 11));
   scr_map_release(fresh);
   scr_map_release(map);
 
-  /* Small survivors keep a direct index of their own: compaction shrinks the
-   * table geometrically rather than leaving it as wide as the drained key
-   * range, so a few hundred slots cover the twenty keys left near zero. */
+  /* Small survivors keep a direct index sized for them. */
   map = scr_map_new(SCR_MAP_KEY_F64, SCR_MAP_VAL_F64, NULL);
   for (size_t i = 0; i < BIG_KEYS; i++) scr_map_set_f64_f64(map, (double)i, (double)i);
   for (size_t i = BIG_KEYS; i-- > 20;) assert(scr_map_delete_f64(map, (double)i));
-  assert(scr_map_size(map) == 20 && map->ndense && map->ndense < BIG_KEYS / 256);
+  assert(scr_map_size(map) == 20 && map->ndense && map->ndense <= 64);
   for (size_t i = 0; i < 40; i++) assert(scr_map_has_f64(map, (double)i) == (i < 20));
   scr_map_release(map);
 
-  /* A copy indexes its own keys under the source's base, not the source's
-   * peak (here a quarter of the entries survive, too many to compact the
-   * source yet). */
+  /* A copy indexes its own keys, not the source's peak (here a quarter of
+   * the entries survive, too many to compact the source yet). */
   map = scr_map_new(SCR_MAP_KEY_F64, SCR_MAP_VAL_F64, NULL);
   for (size_t i = 0; i < 4096; i++) scr_map_set_f64_f64(map, (double)i, (double)i);
   for (size_t i = 1024; i < 4096; i++) assert(scr_map_delete_f64(map, (double)i));
   assert(map->ndense >= 4096 && map->ndense <= 4096 + 4096 / 4 + 64);
   assert(scr_map_iter_count(map) == 4096);
   ScrMap *copy = scr_map_clone(map, false, NULL);
-  assert(copy->ndense > 0 && copy->ndense < 4096 && scr_map_size(copy) == 1024);
+  assert(copy->ndense == 1024 && scr_map_size(copy) == 1024);
   double out;
   for (size_t i = 0; i < 1100; i++) {
     assert(scr_map_get_f64_f64(copy, (double)i, &out) == (i < 1024));

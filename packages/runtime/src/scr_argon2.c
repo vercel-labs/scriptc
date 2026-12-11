@@ -209,11 +209,21 @@ static void argon2_hprime(unsigned char *out, size_t outlen, const unsigned char
   free(buf);
 }
 
+#ifdef SCR_ARGON2_TEST_HOOKS
+/* Counts the entries into the derivation below, so a test can assert that a
+ * refused argument never reaches the hash work. Defined here and read by
+ * the test through its extern declaration. */
+long scr_argon2_derive_hook;
+#endif
+
 ScrBytes *scr_argon2_hash(const char *algorithm, const unsigned char *pwd, size_t pwd_len,
                           const unsigned char *salt, size_t salt_len,
                           const unsigned char *secret, size_t secret_len,
                           const unsigned char *ad, size_t ad_len, uint32_t passes,
                           uint32_t memory, uint32_t parallelism, uint32_t tag_len) {
+#ifdef SCR_ARGON2_TEST_HOOKS
+  scr_argon2_derive_hook++;
+#endif
   uint32_t type = strcmp(algorithm, "argon2d") == 0 ? 0
                   : strcmp(algorithm, "argon2i") == 0 ? 1
                                                       : 2;
@@ -434,19 +444,22 @@ static bool argon2_integer(const char *name, const ScrDyn *value, double min, do
   }
   double x = value->v.num;
   if (!(x == x) || x == 1.0 / 0.0 || x == -1.0 / 0.0 || trunc(x) != x) {
-    char message[160], label[96];
+    char message[160], label[96], received[48];
     snprintf(label, sizeof label, "parameters.%s", name);
+    scr_num_received(x, received);
     snprintf(message, sizeof message,
-             "The value of \"%s\" is out of range. It must be an integer. Received %g", label, x);
+             "The value of \"%s\" is out of range. It must be an integer. Received %s", label,
+             received);
     scr_throw_error_msg_code(SCR_ERR_RANGE, message, strlen(message), "ERR_OUT_OF_RANGE");
     return false;
   }
   if (x < min || x > max) {
-    char message[192], label[96];
+    char message[192], label[96], received[48];
     snprintf(label, sizeof label, "parameters.%s", name);
+    scr_num_received(x, received);
     snprintf(message, sizeof message,
-             "The value of \"%s\" is out of range. It must be >= %.0f && <= %.0f. Received %.0f",
-             label, min, max, x);
+             "The value of \"%s\" is out of range. It must be >= %.0f && <= %.0f. Received %s",
+             label, min, max, received);
     scr_throw_error_msg_code(SCR_ERR_RANGE, message, strlen(message), "ERR_OUT_OF_RANGE");
     return false;
   }
@@ -493,49 +506,80 @@ static bool argon2_plain(ScrDyn **value) {
   return true;
 }
 
-/* The Buffer for a completed derivation (+1), or NULL with the error
- * pending. */
-static ScrDyn *scr_argon2_run(ScrDyn *algorithm, ScrDyn *parameters) {
+/* The validated inputs of one derivation; the byte buffers are owned. */
+typedef struct {
+  const char *algorithm;
+  ScrBytes *message;
+  ScrBytes *nonce;
+  ScrBytes *secret;
+  ScrBytes *ad;
+  uint32_t passes;
+  uint32_t memory;
+  uint32_t parallelism;
+  uint32_t tag_length;
+} ScrArgon2Plan;
+
+static void argon2_plan_clear(ScrArgon2Plan *plan) {
+  scr_bytes_release(plan->message);
+  scr_bytes_release(plan->nonce);
+  if (plan->secret) scr_bytes_release(plan->secret);
+  if (plan->ad) scr_bytes_release(plan->ad);
+  memset(plan, 0, sizeof *plan);
+}
+
+/* Validates algorithm and parameters in Node's order and fills plan:
+ * false with the error pending, with nothing left for the caller to
+ * release. The hash itself is scr_argon2_finish, so the callback form can
+ * reject a non-function callback before paying for the derivation. */
+static bool scr_argon2_prepare(ScrDyn *algorithm, ScrDyn *parameters, ScrArgon2Plan *plan) {
+  memset(plan, 0, sizeof *plan);
   if (algorithm->kind != SCR_DYN_STR) {
     scr_dyn_arg_type_fail("algorithm", "of type string", algorithm);
-    return NULL;
+    return false;
   }
-  const ScrStr *name = algorithm->v.str;
+  ScrStr *name = algorithm->v.str;
   const char *alg = NULL;
   if (name->len == 7 && memcmp(name->data, "argon2d", 7) == 0) alg = "argon2d";
   else if (name->len == 7 && memcmp(name->data, "argon2i", 7) == 0) alg = "argon2i";
   else if (name->len == 8 && memcmp(name->data, "argon2id", 8) == 0) alg = "argon2id";
   if (!alg) {
-    char message[128];
-    snprintf(message, sizeof message,
-             "The argument 'algorithm' must be one of: 'argon2d', 'argon2i', 'argon2id'. "
-             "Received '%.*s'",
-             (int)(name->len > 40 ? 40 : name->len), name->data);
-    scr_throw_error_msg_code(SCR_ERR_TYPE, message, strlen(message), "ERR_INVALID_ARG_VALUE");
-    return NULL;
+    /* errors.js renders the value with util.inspect's default layout: the
+     * quote style follows the string's own quotes, a multi-line name is
+     * split per line, and the result ends at 128 units plus "...". */
+    ScrStr *shown = scr_str_inspect_value(name);
+    ScrJsonBuf text;
+    scr_jb_init(&text);
+    scr_jb_puts(&text,
+                "The argument 'algorithm' must be one of: 'argon2d', 'argon2i', 'argon2id'. "
+                "Received ");
+    scr_jb_put_str(&text, shown);
+    scr_str_release(shown);
+    ScrStr *message = scr_jb_finish(&text);
+    scr_throw_error_msg_code(SCR_ERR_TYPE, message->data, message->len, "ERR_INVALID_ARG_VALUE");
+    scr_str_release(message);
+    return false;
   }
   if (!scr_dyn_is_object(parameters) || parameters->kind == SCR_DYN_ARR) {
     scr_dyn_arg_type_fail("parameters", "of type object", parameters);
-    return NULL;
+    return false;
   }
-  ScrBytes *message = argon2_required_bytes(parameters, "message");
-  if (!message) return NULL;
-  ScrBytes *nonce = argon2_required_bytes(parameters, "nonce");
-  if (!nonce) {
-    scr_bytes_release(message);
-    return NULL;
+  plan->algorithm = alg;
+  plan->message = argon2_required_bytes(parameters, "message");
+  if (!plan->message) return false;
+  plan->nonce = argon2_required_bytes(parameters, "nonce");
+  if (!plan->nonce) {
+    argon2_plan_clear(plan);
+    return false;
   }
-  if (scr_bytes_byte_len(nonce) < 8 ||
-      scr_bytes_byte_len(nonce) > 4294967295.0) {
-    char msg[160];
-    snprintf(msg, sizeof msg,
+  if (scr_bytes_byte_len(plan->nonce) < 8 || scr_bytes_byte_len(plan->nonce) > 4294967295.0) {
+    char message[160];
+    snprintf(message, sizeof message,
              "The value of \"parameters.nonce.byteLength\" is out of range. It must be >= 8 && <= "
              "4294967295. Received %.0f",
-             scr_bytes_byte_len(nonce));
-    scr_bytes_release(message);
-    scr_bytes_release(nonce);
-    scr_throw_error_msg_code(SCR_ERR_RANGE, msg, strlen(msg), "ERR_OUT_OF_RANGE");
-    return NULL;
+             scr_bytes_byte_len(plan->nonce));
+    scr_throw_error_msg_code(SCR_ERR_RANGE, message, strlen(message), "ERR_OUT_OF_RANGE");
+    argon2_plan_clear(plan);
+    return false;
   }
   ScrDyn *parallelism_value = scr_dyn_obj_read(parameters, "parallelism", 11);
   uint32_t parallelism = 0;
@@ -555,29 +599,43 @@ static ScrDyn *scr_argon2_run(ScrDyn *algorithm, ScrDyn *parameters) {
   uint32_t passes = 0;
   ok = ok && passes_value && argon2_integer("passes", passes_value, 1, 4294967295.0, &passes);
   if (passes_value) scr_dyn_release(passes_value);
-  ScrBytes *secret = NULL;
-  ScrBytes *ad = NULL;
-  if (ok) ok = argon2_optional_bytes(parameters, "secret", &secret);
-  if (ok) ok = argon2_optional_bytes(parameters, "associatedData", &ad);
+  if (ok) ok = argon2_optional_bytes(parameters, "secret", &plan->secret);
+  if (ok) ok = argon2_optional_bytes(parameters, "associatedData", &plan->ad);
   if (!ok) {
-    scr_bytes_release(message);
-    scr_bytes_release(nonce);
-    if (secret) scr_bytes_release(secret);
-    if (ad) scr_bytes_release(ad);
-    return NULL;
+    argon2_plan_clear(plan);
+    return false;
   }
+  plan->passes = passes;
+  plan->memory = memory;
+  plan->parallelism = parallelism;
+  plan->tag_length = tag_length;
+  return true;
+}
+
+/* The Buffer for a prepared derivation (+1), or NULL with the error
+ * pending. */
+static ScrDyn *scr_argon2_finish(const ScrArgon2Plan *plan) {
   ScrBytes *out = scr_argon2_hash(
-      alg, message->data, (size_t)scr_bytes_byte_len(message), nonce->data,
-      (size_t)scr_bytes_byte_len(nonce), secret ? secret->data : NULL,
-      secret ? (size_t)scr_bytes_byte_len(secret) : 0, ad ? ad->data : NULL,
-      ad ? (size_t)scr_bytes_byte_len(ad) : 0, passes, memory, parallelism, tag_length);
-  scr_bytes_release(message);
-  scr_bytes_release(nonce);
-  if (secret) scr_bytes_release(secret);
-  if (ad) scr_bytes_release(ad);
+      plan->algorithm, plan->message->data, (size_t)scr_bytes_byte_len(plan->message),
+      plan->nonce->data, (size_t)scr_bytes_byte_len(plan->nonce),
+      plan->secret ? plan->secret->data : NULL,
+      plan->secret ? (size_t)scr_bytes_byte_len(plan->secret) : 0,
+      plan->ad ? plan->ad->data : NULL,
+      plan->ad ? (size_t)scr_bytes_byte_len(plan->ad) : 0, plan->passes, plan->memory,
+      plan->parallelism, plan->tag_length);
   if (!out) return NULL;
   ScrDyn *result = scr_dyn_new_buffer(out);
   scr_bytes_release(out);
+  return result;
+}
+
+/* The Buffer for a completed derivation (+1), or NULL with the error
+ * pending. */
+static ScrDyn *scr_argon2_run(ScrDyn *algorithm, ScrDyn *parameters) {
+  ScrArgon2Plan plan;
+  if (!scr_argon2_prepare(algorithm, parameters, &plan)) return NULL;
+  ScrDyn *result = scr_argon2_finish(&plan);
+  argon2_plan_clear(&plan);
   return result;
 }
 
@@ -627,16 +685,25 @@ ScrDyn *scr_crypto_argon2_cb(ScrDyn *args) {
     scr_dyn_release(callback);
     return NULL;
   }
-  ScrDyn *out = scr_argon2_run(algorithm, parameters);
+  ScrArgon2Plan plan;
+  bool prepared = scr_argon2_prepare(algorithm, parameters, &plan);
   scr_dyn_release(algorithm);
   scr_dyn_release(parameters);
-  if (!out) {
+  if (!prepared) {
     scr_dyn_release(callback);
     return NULL;
   }
+  /* Node rejects a callback that is not a function before it runs the
+   * derivation, after the argument checks above. */
   if (!scr_dyn_is_callable(callback)) {
-    scr_dyn_release(out);
     scr_dyn_arg_type_fail("callback", "of type function", callback);
+    scr_dyn_release(callback);
+    argon2_plan_clear(&plan);
+    return NULL;
+  }
+  ScrDyn *out = scr_argon2_finish(&plan);
+  argon2_plan_clear(&plan);
+  if (!out) {
     scr_dyn_release(callback);
     return NULL;
   }

@@ -295,6 +295,19 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     lowererFields: ["patchesStdio"],
   },
   {
+    name: "patches-hrtime",
+    file: `${SRC}/frontend/lowering/builtins/process.ts`,
+    symbol: "programPatchesHrtime",
+    source: "symbols",
+    scope: "program",
+    setBy: "an assignment to or delete of `process.hrtime` or `process.hrtime.bigint`",
+    gates:
+      "a direct `process.hrtime.bigint()` call site lowers to the typed builtin; when set, every such site takes the dynamic call so a replacement is honoured",
+    narrower: "none wanted: a closed-world fact about two host members",
+    tracked: "designs/host-patching",
+    lowererFields: ["patchesHrtime"],
+  },
+  {
     name: "reads-exit-code",
     file: `${SRC}/frontend/lowering/builtins/process.ts`,
     symbol: "programReadsExitCode",
@@ -807,6 +820,12 @@ const decides = (site: string, count: number, fact: string): ProgramScan =>
 
 export const PROGRAM_SCANS: readonly ProgramScan[] = [
   scan(
+    "frontend/lowering/lower-calls.ts#membersWithReceiverReadingValues",
+    1,
+    "discovery",
+    "every member name whose stored function values can read their call receiver (a method, a non-arrow function spelling `this`, a reference, including one assigned after construction through a property or a const-keyed element access, under a plain, literal or constant-computed key the checker can name), which decides whether a call through that field name keeps the checked union dispatch; a computed key the checker cannot name can carry any member, and keeps the checked dispatch for every name; one pass, cached per lowering pass",
+  ),
+  scan(
     "frontend/program.ts#voidCallResultReadDiags7",
     1,
     "discovery",
@@ -874,6 +893,7 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
   ),
   decides("frontend/lowering/builtins/process.ts#programReadsExitCode", 1, "reads-exit-code"),
   decides("frontend/lowering/builtins/process.ts#programPatchesStdio", 1, "patches-stdio"),
+  decides("frontend/lowering/builtins/process.ts#programPatchesHrtime", 1, "patches-hrtime"),
   scan(
     "frontend/lowering/builtins/process.ts#programMentionsVersions",
     2,

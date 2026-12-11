@@ -64,19 +64,25 @@ ScrZlibEngine *scr_zlib_engine_codec(int mode, const ScrZlibCodec *codec, void *
                                      bool reject_garbage);
 /* Node's Zlib() and ZlibBase() option ladder, shared by the stream classes
  * and the one-shot forms with options: false with Node's error pending.
- * `dict` is a +1 view (or NULL) that scr_zlib_options_drop releases.
+ * `dict` is a +1 copy (or NULL) that scr_zlib_options_drop releases.
  * scr_zlib_check_range is checkRangesOrGetDefault (`prop` picks the
  * "property" message flavor over "argument"). */
 typedef struct {
   double window_bits, level, mem_level, strategy;
   ScrBytes *dict;
   bool reject_garbage, info;
+  /* The rejectGarbageAfterEnd that Zlib() hands the native init, read
+   * before ZlibBase()'s own reads; reject_garbage is ZlibBase()'s. */
+  bool init_reject_garbage;
   double chunk_size, flush, finish_flush, max_output;
   /* Another codec's prepared state (a Brotli instance with its parameters
    * set), which scr_zlib_engine_from_options moves into the engine and
    * scr_zlib_options_drop frees otherwise. */
   void *codec_state;
   void (*codec_state_free)(void *state);
+  /* Transform's `{ autoDestroy: true, ...opts }` snapshot (+1 or NULL),
+   * released by scr_zlib_options_drop. */
+  ScrDyn *transform_opts;
 } ScrZlibOptions;
 bool scr_zlib_options_parse(int mode, const ScrDyn *opts, ScrZlibOptions *out);
 void scr_zlib_options_drop(ScrZlibOptions *o);
@@ -138,29 +144,33 @@ ScrPromise *scr_zlib_codec_promise_dyn(ScrDyn *data, double mode, ScrDyn *opts);
  * Exported for the stream unit's `info` forms, which pair the run with the
  * engine object they answer. */
 ScrBytes *scr_zlib_run_opts(int mode, const ScrBytes *data, ScrZlibOptions *o, size_t *consumed);
+ScrBytes *scr_zlib_run_engine(ScrZlibEngine *e /* moves */, const ScrBytes *data,
+                              const ScrZlibOptions *o, size_t *consumed);
 /* Node's `info: true` convenience methods answer the +1 { buffer, engine }
  * checked object in place of the Buffer. The engine object is a runtime
  * Transform of the mode, so scr_zlib_stream.c owns it and hands it over
- * here as an opaque state with the builder that pairs it with the run:
- * `engine` moves in, and the builder consumes it together with the Buffer
- * (or with a NULL Buffer, when the call ends in an error and the engine is
- * only released). The callback forms move cb; an options or input error
- * throws (callback form) or rejects (promise form), as the Buffer forms
- * do. */
+ * here along with the engine handle and already-parsed options from its
+ * single parse: `eng` and `engine` move in, and the builder consumes
+ * `engine` together with the Buffer (or with a NULL Buffer, when the call
+ * ends in an error and the engine is only released). */
 typedef void (*ScrZlibDynFn)(ScrClosure *cb, ScrError *err,
                              ScrDyn *value /* moves, NULL on error */);
 typedef ScrDyn *(*ScrZlibInfoBuildFn)(void *engine /* moves */, double bytes_written,
                                       ScrBytes *buffer /* moves, NULL to discard */);
-void scr_zlib_info_async_submit(const ScrBytes *data, double mode, ScrDyn *opts,
-                                ScrClosure *cb /* moves */, ScrZlibDynFn fn,
-                                void *engine /* moves */, ScrZlibInfoBuildFn build);
-void scr_zlib_info_async_submit_dyn(ScrDyn *data, double mode, ScrDyn *opts,
-                                    ScrClosure *cb /* moves */, ScrZlibDynFn fn,
-                                    void *engine /* moves */, ScrZlibInfoBuildFn build);
-ScrPromise *scr_zlib_info_promise_submit(const ScrBytes *data, double mode, ScrDyn *opts,
-                                         void *engine /* moves */, ScrZlibInfoBuildFn build);
-ScrPromise *scr_zlib_info_promise_submit_dyn(ScrDyn *data, double mode, ScrDyn *opts,
-                                             void *engine /* moves */, ScrZlibInfoBuildFn build);
+void scr_zlib_info_async_submit(const ScrBytes *data, ScrZlibEngine *eng /* moves */,
+                                const ScrZlibOptions *o, ScrClosure *cb /* moves */,
+                                ScrZlibDynFn fn, void *engine /* moves */,
+                                ScrZlibInfoBuildFn build);
+void scr_zlib_info_async_submit_dyn(ScrDyn *data, ScrZlibEngine *eng /* moves */,
+                                    const ScrZlibOptions *o, ScrClosure *cb /* moves */,
+                                    ScrZlibDynFn fn, void *engine /* moves */,
+                                    ScrZlibInfoBuildFn build);
+ScrPromise *scr_zlib_info_promise_submit(const ScrBytes *data, ScrZlibEngine *eng /* moves */,
+                                         const ScrZlibOptions *o, void *engine /* moves */,
+                                         ScrZlibInfoBuildFn build);
+ScrPromise *scr_zlib_info_promise_submit_dyn(ScrDyn *data, ScrZlibEngine *eng /* moves */,
+                                             const ScrZlibOptions *o, void *engine /* moves */,
+                                             ScrZlibInfoBuildFn build);
 /* The entry points the compiler emits (scr_zlib_stream.c): they build the
  * engine object, then run the one-shot as the Buffer forms do. */
 ScrDyn *scr_zlib_sync_opts_info(double mode, const ScrBytes *data, ScrDyn *opts);

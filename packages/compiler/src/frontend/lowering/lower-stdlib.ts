@@ -1082,12 +1082,20 @@ export function lowerStaticResponseRead(
   };
 }
 
-/** A `Headers.get/has/forEach` call on a typed Headers: call the handle's
- * own implementation at a fixed method name through a typed native entry,
- * so the call stays in the static tier instead of lowering to dynInvoke.
+const HEADERS_STRING_MEMBERS = new Set(["get", "has", "set", "append", "delete"]);
+
+/** A `Headers` method call on a typed Headers: call the handle's own
+ * implementation at a fixed method name through a typed native entry, so
+ * the call stays in the static tier instead of lowering to dynInvoke.
  * `get` answers `string | null`; the checked-dynamic result converts to the
- * declared union at the boundary. A bracket call is lowered only for a
- * string-literal key. */
+ * declared union at the boundary.
+ *
+ * The entries that take a name (and, for a mutation, a value) are used only
+ * when every argument is already statically a string: then lowering adds no
+ * conversion, and Node's argument-evaluation order is unchanged. Any other
+ * argument type keeps the checked-dynamic call, whose WebIDL conversion and
+ * error messages are the existing path. A bracket call is lowered only for
+ * a string-literal key. */
 export function lowerStaticHeadersCall(lowerer: Lowerer, call: ts.CallExpression): IrExpr | null {
   if (
     call.questionDotToken ||
@@ -1101,12 +1109,26 @@ export function lowerStaticHeadersCall(lowerer: Lowerer, call: ts.CallExpression
   if (ts.isElementAccessExpression(access) && !ts.isStringLiteralLike(access.argumentExpression))
     return null;
   const member = staticResponseMemberName(lowerer, access);
-  if (member !== "get" && member !== "has" && member !== "forEach") return null;
+  if (
+    member !== "get" &&
+    member !== "has" &&
+    member !== "set" &&
+    member !== "append" &&
+    member !== "delete" &&
+    member !== "forEach"
+  )
+    return null;
   const args = call.arguments.nodes;
   if (args.some(ts.isSpreadElement)) return null;
-  if ((member === "get" || member === "has") && args.length !== 1) return null;
+  if (HEADERS_STRING_MEMBERS.has(member) && !headersStringArgs(lowerer, member, args)) return null;
+  if ((member === "get" || member === "has" || member === "delete") && args.length !== 1)
+    return null;
+  if ((member === "set" || member === "append") && args.length !== 2) return null;
   if (member === "forEach" && (args.length < 1 || args.length > 2)) return null;
-  if (fetchMemberMayBeOwn(lowerer, member)) return null;
+  /* An own property or an overridden method is answered at the call by the
+   * native entry itself (sf_headers_member_overridden), which falls back to
+   * the checked-dynamic dispatch; the program-wide "may be own" census is
+   * too broad here because unrelated record writes name these members too. */
   const recvType = lowerer.checker.getBaseTypeOfLiteralType(lowerer.typeOf(access.expression));
   const sym = recvType.getAliasSymbol() ?? recvType.getSymbol();
   if (!sym || ts.symbolName(sym) !== "Headers" || !lowerer.isStdlibSymbol(sym)) return null;
@@ -1116,8 +1138,8 @@ export function lowerStaticHeadersCall(lowerer: Lowerer, call: ts.CallExpression
   if (member === "get") {
     const raw: IrExpr = {
       kind: "libCall",
-      fn: "fetch.headersGet",
-      args: [recv, lowerer.lowerExprExpecting(args[0]!, DYN)],
+      fn: "fetch.headersGetStr",
+      args: [recv, lowerer.lowerExprExpecting(args[0]!, STRING)],
       type: DYN,
       loc,
     };
@@ -1126,9 +1148,31 @@ export function lowerStaticHeadersCall(lowerer: Lowerer, call: ts.CallExpression
   if (member === "has") {
     return {
       kind: "libCall",
-      fn: "fetch.headersHas",
-      args: [recv, lowerer.lowerExprExpecting(args[0]!, DYN)],
+      fn: "fetch.headersHasStr",
+      args: [recv, lowerer.lowerExprExpecting(args[0]!, STRING)],
       type: BOOL,
+      loc,
+    };
+  }
+  if (member === "delete") {
+    return {
+      kind: "libCall",
+      fn: "fetch.headersDeleteStr",
+      args: [recv, lowerer.lowerExprExpecting(args[0]!, STRING)],
+      type: VOID,
+      loc,
+    };
+  }
+  if (member === "set" || member === "append") {
+    return {
+      kind: "libCall",
+      fn: member === "set" ? "fetch.headersSetStr" : "fetch.headersAppendStr",
+      args: [
+        recv,
+        lowerer.lowerExprExpecting(args[0]!, STRING),
+        lowerer.lowerExprExpecting(args[1]!, STRING),
+      ],
+      type: VOID,
       loc,
     };
   }
@@ -1137,11 +1181,23 @@ export function lowerStaticHeadersCall(lowerer: Lowerer, call: ts.CallExpression
     args[1] === undefined ? dynUndefinedExpr(loc) : lowerer.lowerExprExpecting(args[1], DYN);
   return {
     kind: "libCall",
-    fn: "fetch.headersForEach",
+    fn: "fetch.headersForEachTyped",
     args: [recv, callback, thisArg],
     type: VOID,
     loc,
   };
+}
+
+/** Whether every name/value argument of a typed Headers call is already a
+ * string, so the typed entry performs Node's conversion itself and the
+ * lowering inserts none. */
+function headersStringArgs(
+  lowerer: Lowerer,
+  member: string,
+  args: readonly ts.Expression[],
+): boolean {
+  const values = member === "set" || member === "append" ? args.slice(0, 2) : args.slice(0, 1);
+  return values.every((argument) => lowerer.irTypeOf(argument).kind === "string");
 }
 
 function staticResponseMemberName(lowerer: Lowerer, access: StaticResponseAccess): string | null {

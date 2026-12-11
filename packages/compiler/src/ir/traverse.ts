@@ -511,6 +511,8 @@ export function everyExprChild(
       return expr(node.value);
     case "unionRetype":
       return expr(node.value);
+    case "arrayRetype":
+      return expr(node.value);
     case "unionFuncEq":
       return expr(node.union) && expr(node.func);
     case "caughtTest":
@@ -1115,6 +1117,11 @@ export function mapExprChildren(
       return { ...node, value: a };
     }
     case "unionRetype": {
+      a = expr(node.value);
+      if (kept(a, node.value)) return node;
+      return { ...node, value: a };
+    }
+    case "arrayRetype": {
       a = expr(node.value);
       if (kept(a, node.value)) return node;
       return { ...node, value: a };

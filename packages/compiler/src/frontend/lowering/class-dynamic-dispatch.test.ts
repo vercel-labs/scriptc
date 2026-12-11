@@ -12,6 +12,7 @@ import {
 import {
   ClassDynamicDispatch,
   caseBranchRuns,
+  checkViewAccessorTable,
   classPropertiesHelper,
   groupStaticFieldBranches,
   type StaticFieldBranch,
@@ -1203,4 +1204,42 @@ test("ends a run before a repeated key whose earlier branch can complete", () =>
   expect(
     lines?.kind === "strLit" ? lines.value.split("\n").map((line) => line.split(" ")[1]) : null,
   ).toEqual(keys.slice(2).map((key) => key));
+});
+
+test("the checked-view accessor check accepts a well-formed table", () => {
+  expect(() =>
+    checkViewAccessorTable(
+      "StyleView",
+      true,
+      [
+        { member: "get:color", helper: "%class.view:StyleView:get:color" },
+        { member: "get:width", helper: "%class.view:StyleView:get:width" },
+      ],
+      () => true,
+    ),
+  ).not.toThrow();
+});
+
+test("the checked-view accessor check rejects malformed tables", () => {
+  const entries = [{ member: "get:color", helper: "%class.view:StyleView:get:color" }];
+  expect(() => checkViewAccessorTable("StyleView", false, entries, () => true)).toThrow(
+    /unboxed class/,
+  );
+  expect(() => checkViewAccessorTable("StyleView", true, entries, () => false)).toThrow(
+    /not a lifted function/,
+  );
+  expect(() =>
+    checkViewAccessorTable(
+      "StyleView",
+      true,
+      [
+        { member: "get:color", helper: "a" },
+        { member: "get:color", helper: "b" },
+      ],
+      () => true,
+    ),
+  ).toThrow(/duplicate/);
+  expect(() =>
+    checkViewAccessorTable("StyleView", true, [{ member: "set:color", helper: "a" }], () => true),
+  ).toThrow(/not a getter/);
 });

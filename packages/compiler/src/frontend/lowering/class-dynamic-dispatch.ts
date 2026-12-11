@@ -241,6 +241,35 @@ const streamClassHasProperty = (sides: "r" | "w" | "rw", name: string): boolean 
           ? sides !== "r"
           : true;
 
+/** SCRIPTC_CHECK_VIEW_ACCESSORS=1 checks every checked-view accessor table the
+ * pass installs: the class is boxed, each entry is a `get:` member with a
+ * distinct name, and its helper is rooted. The tables are ignored by programs
+ * today; the check keeps a later pruning pass from mistaking a malformed table
+ * for a reachable one. */
+const CHECK_VIEW_ACCESSORS = process.env["SCRIPTC_CHECK_VIEW_ACCESSORS"] === "1";
+
+export function checkViewAccessorTable(
+  className: string,
+  boxed: boolean,
+  entries: readonly { member: string; helper: string }[],
+  helperExists: (name: string) => boolean,
+): void {
+  if (!boxed)
+    throw new InternalCompilerError(`checked-view accessors for unboxed class ${className}`);
+  const seen = new Set<string>();
+  for (const { member, helper } of entries) {
+    if (!member.startsWith("get:"))
+      throw new InternalCompilerError(
+        `checked-view accessor ${className}.${member} is not a getter`,
+      );
+    if (seen.has(member))
+      throw new InternalCompilerError(`duplicate checked-view accessor ${className}.${member}`);
+    seen.add(member);
+    if (!helperExists(helper))
+      throw new InternalCompilerError(`checked-view accessor ${helper} is not a lifted function`);
+  }
+}
+
 /** `(instance) => string`, the string a class's inherited
  * Symbol.toStringTag getter answers, which the runtime reads for
  * Object.prototype.toString and util.inspect of an instance seen as
@@ -3617,6 +3646,13 @@ export class ClassDynamicDispatch {
           changed = true;
         }
         if (entries.length > 0) current.def.viewAccessors = entries;
+        if (CHECK_VIEW_ACCESSORS)
+          checkViewAccessorTable(
+            current.def.name,
+            this.boxed.has(className),
+            entries,
+            (name) => lowerer.liftedFnNamed(name) !== undefined,
+          );
       }
       if (this.prototypeHelper && !this.prototypeClasses.has(className)) {
         this.prototypeClasses.add(className);

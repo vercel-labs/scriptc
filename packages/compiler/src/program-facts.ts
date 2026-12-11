@@ -178,6 +178,21 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     lowererFields: ["compressionStreams"],
   },
   {
+    name: "dynamic-prototype-reflection",
+    file: `${SRC}/frontend/lowering/lowerer.ts`,
+    symbol: "reflectsDynamicPrototypes",
+    source: "types",
+    scope: "program",
+    setBy:
+      "a `.prototype` member access whose receiver's type is `any` or `unknown` in a program source",
+    gates:
+      "every materialized class prototype view: it holds the class's constructor, declared methods and accessors instead of only the methods the program was seen to access",
+    narrower:
+      "the class the dynamic constructor value denotes: the view materializes on the reflection, but lowering does not know which class a boxed constructor holds, so the switch is program-wide; a class-value tag carried to the reflection would narrow it to the classes it can reach",
+    tracked: null,
+    lowererFields: ["dynamicPrototypeReflectionCache"],
+  },
+  {
     name: "reads-node-object-value",
     file: `${SRC}/frontend/lowering/node-value-reads.ts`,
     symbol: "programReadsGlobalValue",

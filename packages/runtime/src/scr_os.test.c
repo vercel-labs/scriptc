@@ -3,28 +3,50 @@
 #include <assert.h>
 #include <string.h>
 
-/* os.cpus() model table: distinct models take distinct slots, a repeated
- * model keeps its slot, and a full table drops a new model instead of
- * matching past the last slot. */
+/* os.cpus() model table: libuv records a name in the slot after the one that
+ * matched and reports that slot, so a mixed-model host reads one model back
+ * for every CPU, as Node does; a scan that matched the last slot has no slot
+ * to step to, and a full table drops a new model. */
 void scr_os_test_cpu_models(void) {
-  static const char *const names[] = {
-      "Cortex-A53",  "Cortex-A72",  "Cortex-A76", "Neoverse-N1",
-      "Cortex-A55",  "Cortex-A78",  "Cortex-M33", "Cortex-R52",
-  };
   char models[SCR_OS_CPU_MODEL_SLOTS][SCR_OS_CPU_MODEL_SIZE];
   memset(models, 0, sizeof models);
   snprintf(models[0], SCR_OS_CPU_MODEL_SIZE, "unknown");
 
-  for (unsigned i = 0; i < 7; i++) {
-    unsigned slot = scr_os_cpu_model_slot(models, names[i], (int)strlen(names[i]));
-    assert(slot == i + 1);
-    assert(strcmp(models[slot], names[i]) == 0);
-  }
-  /* A repeated name keeps the slot and text it already has. */
-  assert(scr_os_cpu_model_slot(models, names[0], (int)strlen(names[0])) == 1);
-  /* Every slot is taken: the eighth distinct model is dropped, and the seven
-   * stored names stay intact. */
-  assert(scr_os_cpu_model_slot(models, names[7], (int)strlen(names[7])) == SCR_OS_CPU_MODEL_SLOTS);
-  for (unsigned i = 0; i < 7; i++) assert(strcmp(models[i + 1], names[i]) == 0);
-  assert(strcmp(models[0], "unknown") == 0);
+  /* "unknown" cannot match, so the first name claims the empty slot 1 and is
+   * recorded in slot 2, the slot every CPU then reports. */
+  assert(scr_os_cpu_model_slot(models, "Cortex-A53", 10) == 2);
+  assert(strcmp(models[2], "Cortex-A53") == 0);
+  assert(models[1][0] == '\0');
+
+  /* The same name again matches that still-empty slot 1 and keeps the text. */
+  assert(scr_os_cpu_model_slot(models, "Cortex-A53", 10) == 2);
+  assert(strcmp(models[2], "Cortex-A53") == 0);
+
+  /* A second model matches the same empty slot 1 and reports the first
+   * model's text instead of its own, which is what Node prints on a
+   * mixed-model host: one name for all cores. */
+  assert(scr_os_cpu_model_slot(models, "Cortex-A72", 10) == 2);
+  assert(strcmp(models[2], "Cortex-A53") == 0);
+
+  /* A name that starts with a filled slot's text matches that slot, and the
+   * step records it in the slot after. */
+  assert(scr_os_cpu_model_slot(models, "unknownx", 8) == 1);
+  assert(strcmp(models[1], "unknownx") == 0);
+  assert(scr_os_cpu_model_slot(models, "Cortex-A53x", 11) == 3);
+  assert(strcmp(models[3], "Cortex-A53x") == 0);
+  assert(strcmp(models[2], "Cortex-A53") == 0);
+
+  /* A full table with no matching slot keeps every name and asks the caller
+   * to fall back to slot 0. */
+  for (unsigned i = 0; i < SCR_OS_CPU_MODEL_SLOTS; i++)
+    snprintf(models[i], SCR_OS_CPU_MODEL_SIZE, "filler");
+  assert(scr_os_cpu_model_slot(models, "Cortex-A53", 10) == SCR_OS_CPU_MODEL_SLOTS);
+  for (unsigned i = 0; i < SCR_OS_CPU_MODEL_SLOTS; i++) assert(strcmp(models[i], "filler") == 0);
+
+  /* Matching the last slot leaves no slot to step to: the table is
+   * unchanged and the model falls back to slot 0, where libuv would read
+   * past its array. */
+  memset(models[SCR_OS_CPU_MODEL_SLOTS - 1], 0, SCR_OS_CPU_MODEL_SIZE);
+  assert(scr_os_cpu_model_slot(models, "Cortex-A53", 10) == SCR_OS_CPU_MODEL_SLOTS);
+  assert(models[SCR_OS_CPU_MODEL_SLOTS - 1][0] == '\0');
 }

@@ -8,8 +8,9 @@ const execFileAsync = promisify(execFile);
 const testDir = import.meta.dirname;
 const bin = join(testDir, "build", "test_os_cpu_models");
 
-// The os.cpus() model table keeps each distinct model in its own slot and
-// never indexes past the last one; ASan catches a scan that steps out.
+// The os.cpus() model table follows libuv's scan, including the step to the
+// slot after the match, and never indexes past the last one; ASan catches a
+// scan that steps out.
 beforeAll(async () => {
   await mkdir(join(testDir, "build"), { recursive: true });
   await execFileAsync("clang", [
@@ -27,7 +28,7 @@ beforeAll(async () => {
   ]);
 });
 
-test("os.cpus model slots stay distinct and inside the table", async () => {
+test("os.cpus model slots follow libuv's scan and stay inside the table", async () => {
   const { stdout } = await execFileAsync(bin, [], {
     env: { ...process.env, UBSAN_OPTIONS: "halt_on_error=1" },
   });

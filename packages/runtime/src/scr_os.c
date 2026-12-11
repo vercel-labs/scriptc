@@ -558,9 +558,9 @@ static size_t scr_os_cpus_read(ScrOsCpu **out) {
     if (cpu >= maxcpu) maxcpu = cpu + 1;
   }
   fclose(fp);
-  /* Model names: libuv's scan, including its matching rule (a model slot
-   * matches when the name starts with its text; the first empty slot
-   * matches anything and keeps the new name). */
+  /* Model names: libuv's scan, including its rules that a model slot matches
+   * when the name starts with its text, the first empty slot matches
+   * anything, and the name lands in the slot after the match. */
   fp = fopen("/proc/cpuinfo", "re");
   if (fp != NULL) {
     for (;;) {

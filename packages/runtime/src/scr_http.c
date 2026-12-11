@@ -641,11 +641,22 @@ ScrDyn *scr_http_req_headers_override(ScrHttpReq *r) {
 
 /* Case-insensitive equality of HTTP field names. Incoming names happen to
  * be lowercased already; outgoing names retain the spelling of the setter. */
-/* The parsed names are stored lowercased, and Node's headers object is a
- * plain object: a lookup finds a member only under the exact (lowercase)
- * key, so `req.headers["Host"]` is undefined there and here. */
-static bool scr_http_name_eq(const ScrStr *lower, const ScrStr *name) {
+/* Incoming reads: the parsed names are stored lowercased, and Node's headers
+ * object is a plain object, so a lookup finds a member only under the exact
+ * (lowercase) key — `req.headers["Host"]` is undefined there and here. */
+static bool scr_http_name_eq_exact(const ScrStr *lower, const ScrStr *name) {
   return lower->len == name->len && memcmp(lower->data, name->data, name->len) == 0;
+}
+
+/* Outgoing operations (getHeader/hasHeader/removeHeader and setHeader's
+ * override) are case-insensitive in Node, whatever the stored casing. */
+static bool scr_http_name_eq(const ScrStr *stored, const ScrStr *name) {
+  if (stored->len != name->len) return false;
+  for (size_t j = 0; j < name->len; j++) {
+    if (tolower((unsigned char)stored->data[j]) != tolower((unsigned char)name->data[j]))
+      return false;
+  }
+  return true;
 }
 
 static bool scr_http_trailer_single_value(const ScrStr *name);
@@ -662,7 +673,7 @@ static ScrStr *scr_http_field_value(ScrStr *const *names, ScrStr *const *values,
   if (!join_dup && scr_http_trailer_single_value(name)) return scr_str_retain(values[index]);
   size_t total = 0, n = 0;
   for (size_t i = 0; i < count; i++) {
-    if (!scr_http_name_eq(names[i], name)) continue;
+    if (!scr_http_name_eq_exact(names[i], name)) continue;
     total += values[i]->len;
     n++;
   }
@@ -673,7 +684,7 @@ static ScrStr *scr_http_field_value(ScrStr *const *names, ScrStr *const *values,
   if (!buf) scr_http_oom();
   size_t off = 0;
   for (size_t i = 0; i < count; i++) {
-    if (!scr_http_name_eq(names[i], name)) continue;
+    if (!scr_http_name_eq_exact(names[i], name)) continue;
     if (off) {
       memcpy(buf + off, sep, 2);
       off += 2;
@@ -703,7 +714,7 @@ ScrArr *scr_http_req_header_pairs(ScrHttpReq *r) {
   ScrArr *out = scr_arr_new(SCR_ELEM_STR, visible * 2);
   for (size_t i = 0; i < visible; i++) {
     bool seen = false;
-    for (size_t k = 0; k < i && !seen; k++) seen = scr_http_name_eq(r->hnames[k], r->hnames[i]);
+    for (size_t k = 0; k < i && !seen; k++) seen = scr_http_name_eq_exact(r->hnames[k], r->hnames[i]);
     if (seen) continue;
     scr_arr_push_ref(out, scr_str_retain(r->hnames[i]));
     scr_arr_push_ref(out, scr_http_field_value(r->hnames, r->hvalues, visible, i, r->join_dup));
@@ -739,7 +750,7 @@ static ScrArr *scr_http_req_distinct_values(ScrStr *const *names, ScrStr *const 
                                             size_t count, ScrStr *name) {
   ScrArr *out = NULL;
   for (size_t i = 0; i < count; i++) {
-    if (!scr_http_name_eq(names[i], name)) continue;
+    if (!scr_http_name_eq_exact(names[i], name)) continue;
     if (!out) out = scr_arr_new(SCR_ELEM_STR, count);
     scr_arr_push_ref(out, scr_str_retain(values[i]));
   }
@@ -813,7 +824,7 @@ static ScrStr *scr_http_req_trailer_at(ScrHttpReq *r, size_t index) {
 ScrStr *scr_http_req_trailer(ScrHttpReq *r, ScrStr *name /*borrowed*/) {
   if (!r->ended) return NULL;
   for (size_t i = 0; i < r->ntrailers; i++) {
-    if (scr_http_name_eq(r->tnames[i], name)) return scr_http_req_trailer_at(r, i);
+    if (scr_http_name_eq_exact(r->tnames[i], name)) return scr_http_req_trailer_at(r, i);
   }
   return NULL;
 }
@@ -823,7 +834,7 @@ ScrArr *scr_http_req_trailer_pairs(ScrHttpReq *r) {
   if (!r->ended) return out;
   for (size_t i = 0; i < r->ntrailers; i++) {
     bool seen = false;
-    for (size_t j = 0; j < i && !seen; j++) seen = scr_http_name_eq(r->tnames[j], r->tnames[i]);
+    for (size_t j = 0; j < i && !seen; j++) seen = scr_http_name_eq_exact(r->tnames[j], r->tnames[i]);
     if (seen) continue;
     scr_arr_push_ref(out, scr_str_retain(r->tnames[i]));
     scr_arr_push_ref(out, scr_http_req_trailer_at(r, i));
@@ -877,7 +888,7 @@ ScrStr *scr_http_req_header(ScrHttpReq *r, ScrStr *name) {
   }
   size_t visible = scr_http_req_visible(r);
   for (size_t i = 0; i < visible; i++) {
-    if (scr_http_name_eq(r->hnames[i], name))
+    if (scr_http_name_eq_exact(r->hnames[i], name))
       return scr_http_field_value(r->hnames, r->hvalues, visible, i, r->join_dup);
   }
   return NULL;

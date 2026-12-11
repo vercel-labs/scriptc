@@ -152,6 +152,14 @@ describe.skipIf(!hasCompiler)("Node-API addon loading (process.dlopen)", () => {
       expect(text).toContain("p2 bigint_negative sign=1 w0=0123456789abcdef w1=fedcba9876543210");
       expect(text).toContain("p2 date is=1 ms=1700000000123 invalid_nan=1");
       expect(text).toContain("p2 coerce zero_bool=0 str_num=42 num_str=42 num_obj=6");
+      // PR 3: objects, arrays, properties, prototypes, freeze and seal.
+      expect(text).toContain("p3 object set=0 get=1 has=1 own=1 delete=1 after=0");
+      expect(text).toContain("p3 array len=3 is=1 first=7 hole=0 had=1 del=1 gone=0");
+      expect(text).toContain("p3 names count=2");
+      expect(text).toContain("p3 define status=0 enumerable=1 all=2");
+      expect(text).toContain("p3 prototype array=6 object=6");
+      expect(text).toContain("p3 freeze kept=1 seal_del=0 still=1");
+      expect(text).toContain("p3 boxed bigint=6 symbol=6");
     }
   });
 

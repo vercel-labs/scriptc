@@ -134,6 +134,178 @@ extern napi_status napi_coerce_to_object(napi_env env, napi_value value, napi_va
 extern napi_status napi_coerce_to_string(napi_env env, napi_value value, napi_value *result);
 extern napi_status napi_strict_equals(napi_env env, napi_value lhs, napi_value rhs, bool *result);
 
+/* ── PR 3: objects, arrays and properties ──────────────────────────── */
+
+typedef struct napi_value__ *napi_value;
+typedef struct napi_callback_info__ *napi_callback_info;
+typedef napi_value (*napi_callback)(napi_env env, napi_callback_info info);
+
+typedef struct napi_property_descriptor {
+  const char *utf8name;
+  napi_value name;
+  napi_callback method;
+  napi_callback getter;
+  napi_callback setter;
+  napi_value value;
+  int attributes;
+  void *data;
+} napi_property_descriptor;
+
+extern napi_status napi_create_object(napi_env env, napi_value *result);
+extern napi_status napi_create_array(napi_env env, napi_value *result);
+extern napi_status napi_create_array_with_length(napi_env env, size_t length, napi_value *result);
+extern napi_status napi_is_array(napi_env env, napi_value value, bool *result);
+extern napi_status napi_get_array_length(napi_env env, napi_value value, uint32_t *result);
+extern napi_status napi_get_prototype(napi_env env, napi_value value, napi_value *result);
+extern napi_status napi_get_property_names(napi_env env, napi_value object, napi_value *result);
+extern napi_status napi_get_all_property_names(napi_env env, napi_value object, int key_mode,
+                                               int key_filter, int key_conversion,
+                                               napi_value *result);
+extern napi_status napi_set_property(napi_env env, napi_value object, napi_value key,
+                                     napi_value value);
+extern napi_status napi_has_property(napi_env env, napi_value object, napi_value key, bool *result);
+extern napi_status napi_get_property(napi_env env, napi_value object, napi_value key,
+                                     napi_value *result);
+extern napi_status napi_delete_property(napi_env env, napi_value object, napi_value key,
+                                        bool *result);
+extern napi_status napi_has_own_property(napi_env env, napi_value object, napi_value key,
+                                         bool *result);
+extern napi_status napi_set_named_property(napi_env env, napi_value object, const char *utf8name,
+                                           napi_value value);
+extern napi_status napi_has_named_property(napi_env env, napi_value object, const char *utf8name,
+                                           bool *result);
+extern napi_status napi_get_named_property(napi_env env, napi_value object, const char *utf8name,
+                                           napi_value *result);
+extern napi_status napi_set_element(napi_env env, napi_value object, uint32_t index,
+                                    napi_value value);
+extern napi_status napi_has_element(napi_env env, napi_value object, uint32_t index, bool *result);
+extern napi_status napi_get_element(napi_env env, napi_value object, uint32_t index,
+                                    napi_value *result);
+extern napi_status napi_delete_element(napi_env env, napi_value object, uint32_t index,
+                                       bool *result);
+extern napi_status napi_define_properties(napi_env env, napi_value object, size_t property_count,
+                                          const napi_property_descriptor *properties);
+extern napi_status napi_object_freeze(napi_env env, napi_value object);
+extern napi_status napi_object_seal(napi_env env, napi_value object);
+
+static void run_object_checks(napi_env env) {
+  napi_value object = NULL, array = NULL, value = NULL, key = NULL;
+  napi_valuetype type = napi_undefined;
+  bool b = false, b2 = false;
+  uint32_t length = 0;
+
+  napi_create_object(env, &object);
+  int32_t got = 0;
+  napi_create_int32(env, 1, &value);
+  napi_status set = napi_set_named_property(env, object, "a", value);
+  napi_get_named_property(env, object, "a", &value);
+  napi_get_value_int32(env, value, &got);
+  napi_has_named_property(env, object, "a", &b);
+  napi_create_string_utf8(env, "a", 1, &key);
+  napi_has_own_property(env, object, key, &b2);
+  printf("p3 object set=%d get=%d has=%d own=%d", (int)set, (int)got, (int)b, (int)b2);
+  {
+    bool deleted = false;
+    napi_delete_property(env, object, key, &deleted);
+    napi_has_own_property(env, object, key, &b);
+    printf(" delete=%d after=%d\n", (int)deleted, (int)b);
+  }
+
+  napi_create_array_with_length(env, 3, &array);
+  napi_get_array_length(env, array, &length);
+  napi_is_array(env, array, &b);
+  napi_create_int32(env, 7, &value);
+  napi_set_element(env, array, 0, value);
+  napi_get_element(env, array, 0, &value);
+  got = 0;
+  napi_get_value_int32(env, value, &got);
+  napi_has_element(env, array, 2, &b2);
+  printf("p3 array len=%u is=%d first=%d hole=%d", length, (int)b, (int)got, (int)b2);
+  {
+    bool deleted = false;
+    napi_has_element(env, array, 0, &b);
+    napi_delete_element(env, array, 0, &deleted);
+    napi_has_element(env, array, 0, &b2);
+    printf(" had=%d del=%d gone=%d\n", (int)b, (int)deleted, (int)b2);
+  }
+
+  {
+    napi_value names = NULL;
+    napi_create_object(env, &object);
+    napi_create_int32(env, 1, &value);
+    napi_set_named_property(env, object, "x", value);
+    napi_create_int32(env, 2, &value);
+    napi_set_named_property(env, object, "y", value);
+    napi_get_property_names(env, object, &names);
+    napi_get_array_length(env, names, &length);
+    printf("p3 names count=%u\n", length);
+  }
+
+  {
+    napi_property_descriptor descriptors[2];
+    napi_value names = NULL;
+    napi_create_object(env, &object);
+    napi_create_int32(env, 5, &value);
+    descriptors[0] = (napi_property_descriptor){ "visible", NULL, NULL, NULL, NULL, value, 6, NULL };
+    napi_create_int32(env, 6, &value);
+    descriptors[1] = (napi_property_descriptor){ "hidden", NULL, NULL, NULL, NULL, value, 0, NULL };
+    napi_status defined = napi_define_properties(env, object, 2, descriptors);
+    napi_get_all_property_names(env, object, 1, 2, 1, &names);
+    napi_get_array_length(env, names, &length);
+    napi_get_all_property_names(env, object, 1, 0, 1, &names);
+    uint32_t all = 0;
+    napi_get_array_length(env, names, &all);
+    printf("p3 define status=%d enumerable=%u all=%u\n", (int)defined, length, all);
+  }
+
+  {
+    napi_value prototype = NULL;
+    napi_create_array(env, &array);
+    napi_get_prototype(env, array, &prototype);
+    napi_typeof(env, prototype, &type);
+    napi_get_prototype(env, object, &prototype);
+    napi_valuetype object_type = napi_undefined;
+    napi_typeof(env, prototype, &object_type);
+    printf("p3 prototype array=%d object=%d\n", (int)type, (int)object_type);
+  }
+
+  {
+    napi_create_object(env, &object);
+    napi_create_int32(env, 1, &value);
+    napi_set_named_property(env, object, "k", value);
+    napi_object_freeze(env, object);
+    napi_create_int32(env, 2, &value);
+    napi_set_named_property(env, object, "k", value);
+    napi_get_named_property(env, object, "k", &value);
+    got = 0;
+    napi_get_value_int32(env, value, &got);
+    printf("p3 freeze kept=%d", (int)got);
+    napi_create_object(env, &object);
+    napi_create_int32(env, 1, &value);
+    napi_set_named_property(env, object, "k", value);
+    napi_object_seal(env, object);
+    napi_create_string_utf8(env, "k", 1, &key);
+    {
+      bool deleted = false;
+      napi_delete_property(env, object, key, &deleted);
+      napi_has_own_property(env, object, key, &b);
+      printf(" seal_del=%d still=%d\n", (int)deleted, (int)b);
+    }
+  }
+
+  {
+    napi_create_bigint_int64(env, 7, &value);
+    napi_coerce_to_object(env, value, &object);
+    napi_typeof(env, object, &type);
+    napi_create_symbol(env, NULL, &value);
+    napi_coerce_to_object(env, value, &object);
+    napi_valuetype symbol_type = napi_undefined;
+    napi_typeof(env, object, &symbol_type);
+    printf("p3 boxed bigint=%d symbol=%d\n", (int)type, (int)symbol_type);
+  }
+  fflush(stdout);
+}
+
 static void run_primitive_checks(napi_env env) {
   napi_value value = NULL, other = NULL;
   napi_valuetype type = napi_undefined;
@@ -312,6 +484,7 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
          info && info->error_message ? info->error_message : "(null)");
 
   run_primitive_checks(env);
+  run_object_checks(env);
 
   fflush(stdout);
   return exports;

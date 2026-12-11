@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { expect, test } from "vitest";
 import { compile, deserializeModule } from "../src/index.js";
 import type { IrModule } from "../src/ir/ir.js";
-import { moduleRuntimeFeatures } from "../src/ir/runtime-features.js";
+import { jsObjectModelFact, moduleRuntimeFeatures } from "../src/ir/runtime-features.js";
 
 async function compileToIr(body: string): Promise<{
   ok: boolean;
@@ -52,7 +52,12 @@ test("process.dlopen lowers to scr_process_dlopen and selects the napi feature",
   // runtime can tell a missing argument from an explicit undefined.
   expect(text).toContain('"fn":"process.dlopen"');
   expect(text).toContain('"kind":"numLit","value":2');
-  expect(moduleRuntimeFeatures(compiled.module!).napi).toBe(true);
+  const features = moduleRuntimeFeatures(compiled.module!);
+  expect(features.napi).toBe(true);
+  // An addon program links the JavaScript object model build: the property
+  // and dense-array surface napi_set/get_element and define_properties
+  // drive lives there.
+  expect(jsObjectModelFact(features)).toBe(true);
 });
 
 test("a program without process.dlopen selects no napi runtime", async () => {

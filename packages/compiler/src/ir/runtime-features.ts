@@ -1645,9 +1645,13 @@ export function jsObjectModelFact(features: {
   mutableBuffers?: boolean;
   protoAccessor?: boolean;
   sparseArrays?: boolean;
+  /** Node-API addon programs: the property and array surface an addon
+   * drives (dense array writes, descriptors) needs the object model build. */
+  napi?: boolean;
 }): boolean {
   return (
     features.jsObjectModel === true ||
+    features.napi === true ||
     features.bigintBytes === true ||
     features.handleProps === true ||
     features.mutableBuffers === true ||

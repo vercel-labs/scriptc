@@ -6733,18 +6733,22 @@ export function lowerServerProperty(
     );
     const key: IrExpr = { kind: "strLit", value: expr.name.text, type: STRING, loc };
     const list = isSetCookieRead(lowerer, expr, collection, key);
-    const fn: IrLibFn =
-      collection === "headers" && !list
-        ? "http.reqHeader"
-        : collection === "trailers"
-          ? "http.reqTrailer"
-          : collection === "headersDistinct" || list
-            ? "http.reqHeaderValues"
-            : "http.reqTrailerValues";
+    /* A headers read answers the live member: the string it holds or the
+     * string[] a repeated name (or a program's write) stores. */
+    const headerLive = collection === "headers" && !list;
+    const fn: IrLibFn = headerLive
+      ? "http.reqHeaderValue"
+      : collection === "trailers"
+        ? "http.reqTrailer"
+        : collection === "headersDistinct" || list
+          ? "http.reqHeaderValues"
+          : "http.reqTrailerValues";
     const type =
       collection.endsWith("Distinct") || list
         ? lowerer.withUndefinedArm(arrayOf(STRING))
-        : lowerer.envValueType();
+        : headerLive
+          ? (lowerer.mapTypeOf(lowerer.typeOf(expr)) ?? lowerer.envValueType())
+          : lowerer.envValueType();
     if (collection === "headers") {
       if (isJsSourceFile(ts.getSourceFileOfNode(expr))) return null;
       if (receiver.type.kind !== "httpReq")
@@ -6769,9 +6773,9 @@ export function lowerServerProperty(
             type: BOOL,
             loc,
           },
-          then: lowerer.coerceInto(
-            expr,
-            {
+          then: {
+            kind: "dynCheck",
+            value: {
               kind: "dynKeyGet",
               key: { kind: "strLit", value: expr.name.text, type: STRING, loc },
               value: {
@@ -6785,8 +6789,16 @@ export function lowerServerProperty(
               loc,
             },
             type,
-          ),
-          else_: { kind: "libCall", fn, args: [recv(), key], type, loc },
+            loc,
+          },
+          else_: headerLive
+            ? {
+                kind: "dynCheck",
+                value: { kind: "libCall", fn, args: [recv(), key], type: DYN, loc },
+                type,
+                loc,
+              }
+            : { kind: "libCall", fn, args: [recv(), key], type, loc },
           type,
           loc,
         },
@@ -11873,10 +11885,15 @@ export function lowerHttpHeadersElement(
   }
   const receiver = lowerer.lowerExpr(recv);
   const list = isSetCookieRead(lowerer, expr, collection, key);
+  /* A headers read answers the live member: the string it holds or the
+   * string[] a repeated name (or a program's write) stores. */
+  const headerLive = collection === "headers" && !list;
   const type =
     collection.endsWith("Distinct") || list
       ? lowerer.withUndefinedArm(arrayOf(STRING))
-      : lowerer.envValueType();
+      : headerLive
+        ? (lowerer.mapTypeOf(lowerer.typeOf(expr)) ?? lowerer.envValueType())
+        : lowerer.envValueType();
   if (collection === "headers") {
     if (isJsSourceFile(ts.getSourceFileOfNode(expr))) return null;
     if (receiver.type.kind !== "httpReq")
@@ -11907,9 +11924,9 @@ export function lowerHttpHeadersElement(
           type: BOOL,
           loc,
         },
-        then: lowerer.coerceInto(
-          expr,
-          {
+        then: {
+          kind: "dynCheck",
+          value: {
             kind: "dynKeyGet",
             key: keyRef(),
             value: {
@@ -11923,14 +11940,28 @@ export function lowerHttpHeadersElement(
             loc,
           },
           type,
-        ),
-        else_: {
-          kind: "libCall",
-          fn: list ? "http.reqHeaderValues" : "http.reqHeader",
-          args: [recvRef(), keyRef()],
-          type,
           loc,
         },
+        else_: headerLive
+          ? {
+              kind: "dynCheck",
+              value: {
+                kind: "libCall",
+                fn: "http.reqHeaderValue",
+                args: [recvRef(), keyRef()],
+                type: DYN,
+                loc,
+              },
+              type,
+              loc,
+            }
+          : {
+              kind: "libCall",
+              fn: list ? "http.reqHeaderValues" : "http.reqHeader",
+              args: [recvRef(), keyRef()],
+              type,
+              loc,
+            },
         type,
         loc,
       },

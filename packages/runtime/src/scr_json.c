@@ -8837,6 +8837,27 @@ ScrDyn *scr_dyn_typed_ref_key_get(const ScrDyn *d, const ScrStr *key) {
   return scr_typed_ref_unowned_get(d, key);
 }
 
+/* \`receiver.hasOwnProperty(k)\` and \`receiver.propertyIsEnumerable(k)\` lower
+ * to the direct own-key probes; JavaScript first reads the member on the
+ * receiver. A null-prototype dictionary (querystring.parse, url.parse with
+ * parseQueryString) has no Object.prototype method at all, and an own member
+ * that is not callable is no function either: both are Node's TypeError
+ * "<access text> is not a function", before any key is looked at. */
+void scr_dyn_require_own_method(ScrDyn *receiver, const ScrStr *name, const ScrStr *text) {
+  if (receiver == NULL || receiver->kind != SCR_DYN_OBJ) return;
+  bool own = scr_dyn_has_own(receiver, name);
+  if (!own && !receiver->null_proto) return;
+  if (own) {
+    ScrDyn *member = scr_dyn_obj_get(receiver, name->data, name->len);
+    if (member == NULL || member->kind == SCR_DYN_FUNC) return;
+  }
+  ScrJsonBuf b;
+  scr_jb_init(&b);
+  scr_jb_write(&b, text->data, text->len);
+  scr_jb_puts(&b, " is not a function");
+  scr_throw_error(SCR_ERR_TYPE, scr_jb_finish(&b));
+}
+
 ScrDyn *scr_dyn_typed_ref_own_get(const ScrDyn *d, const ScrStr *key) {
   if (d->v.typed_ref.record) return scr_typed_ref_record_get(d, key);
   if (scr_event_ref_hooks) {

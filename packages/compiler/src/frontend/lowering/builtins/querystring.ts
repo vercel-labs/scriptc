@@ -102,17 +102,21 @@ export function lowerQuerystringParseCall(
       "the `{ [key: string]: string | string[] }` shape is the supported result",
     );
   const result = lowerer.mapTypeOf(lowerer.typeOf(call));
-  if (result?.kind !== "record") fence();
-  const dictShape = lowerer.shapes.get(result.shapeId);
-  if (!dictShape || dictShape.tuple || dictShape.fields.length > 0 || !dictShape.indexValue)
+  /* The dictionary maps to the checked-dynamic object (one live object the
+   * program can alias and edit); the runtime then builds that object. A
+   * record mapping still takes the map-filling parse. */
+  const dynResult = result?.kind === "dyn";
+  if (!dynResult && result?.kind !== "record") fence();
+  const dictShape = dynResult ? null : lowerer.shapes.get((result as { shapeId: string }).shapeId);
+  if (!dynResult && (!dictShape || dictShape.tuple || dictShape.fields.length > 0 || !dictShape.indexValue))
     fence();
-  const iv = dictShape.indexValue;
-  if (iv.kind !== "union") fence();
-  const ivDef = lowerer.unions.get(iv.unionId);
-  if (!ivDef) fence();
-  let sawStr = false;
-  let sawArr = false;
-  for (const arm of ivDef.arms) {
+  const iv = dynResult ? undefined : dictShape!.indexValue;
+  if (!dynResult && (iv === undefined || iv.kind !== "union")) fence();
+  const ivDef = dynResult ? undefined : lowerer.unions.get((iv as { unionId: string }).unionId);
+  if (!dynResult && !ivDef) fence();
+  let sawStr = dynResult;
+  let sawArr = dynResult;
+  for (const arm of dynResult ? [] : ivDef!.arms) {
     if (arm.kind === "string") sawStr = true;
     else if (arm.kind === "array" && arm.elem.kind === "string") sawArr = true;
     // undefined rides @types/node's Dict; the f64 arm is the
@@ -202,6 +206,16 @@ export function lowerQuerystringParseCall(
       }
     }
   }
+  if (dynResult)
+    return decoder
+      ? {
+          kind: "libCall",
+          fn: "qs.parseDynCustom",
+          args: [str, sep, eq, maxKeys, decoder],
+          type: DYN,
+          loc,
+        }
+      : { kind: "libCall", fn: "qs.parseDyn", args: [str, sep, eq, maxKeys], type: DYN, loc };
   if (decoder)
     return {
       kind: "libCall",

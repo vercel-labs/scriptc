@@ -850,6 +850,41 @@ ScrStr *scr_http_req_status_message(ScrHttpReq *r) {
 
 /* Header lookup by (case-insensitively matched) name: +1 value, or NULL —
  * the compiler's undefined arm, exactly process.envGet's contract. */
+/* `req.headers[name]` answering the live member itself: the string a
+ * program stored, the string[] of a repeated name or a program's array
+ * write, or NULL for an absent member. The parsed path answers the same
+ * joined string the string read does. */
+ScrDyn *scr_http_req_header_value(ScrHttpReq *r, ScrStr *name /*borrowed*/) {
+  if (r->headers_view != NULL) {
+    char lower[128];
+    const char *key = name->data;
+    size_t key_len = name->len;
+    bool upper = false;
+    for (size_t i = 0; i < name->len; i++) {
+      if (name->data[i] >= 'A' && name->data[i] <= 'Z') {
+        upper = true;
+        break;
+      }
+    }
+    if (upper && name->len <= sizeof lower) {
+      for (size_t i = 0; i < name->len; i++) {
+        char c = name->data[i];
+        lower[i] = c >= 'A' && c <= 'Z' ? (char)(c - 'A' + 'a') : c;
+      }
+      key = lower;
+    } else if (upper) {
+      return NULL;
+    }
+    ScrDyn *value = scr_dyn_obj_get(r->headers_view, key, key_len);
+    return value != NULL ? scr_dyn_retain(value) : scr_dyn_retain(scr_dyn_undefined());
+  }
+  ScrStr *s = scr_http_req_header(r, name); /* +1 or NULL */
+  if (s == NULL) return scr_dyn_retain(scr_dyn_undefined());
+  ScrDyn *out = scr_dyn_new_str(s);
+  scr_str_release(s);
+  return out;
+}
+
 ScrStr *scr_http_req_header(ScrHttpReq *r, ScrStr *name) {
   /* Once the program holds the headers OBJECT (req.headers, or a write
    * through it), the object is Node's source of truth: reads answer its

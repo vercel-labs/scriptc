@@ -13031,41 +13031,30 @@ function mapRecordTypeInner(
           .every((p) => fits(mapType(checker.getTypeOfSymbol(p), ctx)))
       ) {
         /* The INCOMING-header VALUE ({ [name]: string | string[] |
-         * undefined }, no declared members) is the runtime
-         * IncomingMessage.headers object. It stays the checked-dynamic
-         * object through EVERY static type it is written under — the
-         * IncomingMessage property, a locally declared interface, a type
-         * alias, a Record<> instantiation, a typed parameter — because a
-         * copy would answer a fresh object: a sanitizer that deletes
-         * `authorization` through an interface-typed alias would edit only
-         * the copy and the live headers would keep the secret.
+         * undefined }, with or without declared optional members such as
+         * `host?: string`) is the runtime IncomingMessage.headers object. It
+         * stays the checked-dynamic object through EVERY static type it is
+         * written under — the IncomingMessage property, a locally declared
+         * interface, a type alias, a Record<> instantiation, a typed
+         * parameter — because a copy would answer a fresh object: a
+         * sanitizer that deletes `authorization` through an interface-typed
+         * alias would edit only the copy and the live headers would keep the
+         * secret.
          *
-         * The shape alone cannot say "incoming header value": querystring's
-         * ParsedUrlQuery is structurally identical and its parse result must
-         * stay the record, and an object literal that spreads headers into
-         * a new record is a copy by construction. So the DECLARATION
-         * decides: querystring's own interface and object literals keep the
-         * record; every other declaration (or a mapped type such as
-         * Record<>) takes the live object. The outgoing slot (a number arm)
-         * and the tls attribute records (no undefined arm) keep the record. */
+         * The same shape is a query dictionary (querystring's ParsedUrlQuery,
+         * url.parse's parsed query): it too is one live object whose
+         * repeated-key string[] values a program edits in place through an
+         * alias, so it takes the checked-dynamic object as well; the
+         * querystring.parse lowering builds that object (qs.parseDyn). The
+         * one shape that stays a record is an object literal: a spread such
+         * as { ...req.headers, host } builds a new record by construction.
+         * The outgoing slot (a number arm) and the tls attribute records (no
+         * undefined arm) keep the record too. */
         const incomingHeaderValue = (() => {
-          if (checker.getPropertiesOfType(widened).length !== 0) return false;
           if (slotDef.arms.some((arm) => arm.kind === "f64")) return false;
           if (!slotDef.arms.some((arm) => arm.kind === "undefinedT")) return false;
           const decls = widened.getSymbol()?.declarations;
-          if (decls !== undefined && decls.length > 0) {
-            if (decls.some((d) => ts.isObjectLiteralExpression(d))) return false;
-            for (const d of decls) {
-              for (let p: ts.Node | undefined = d; p !== undefined; p = p.parent) {
-                if (
-                  ts.isModuleDeclaration(p) &&
-                  ts.isStringLiteral(p.name) &&
-                  p.name.text === "querystring"
-                )
-                  return false;
-              }
-            }
-          }
+          if (decls !== undefined && decls.some((d) => ts.isObjectLiteralExpression(d))) return false;
           return true;
         })();
         if (incomingHeaderValue) return DYN;

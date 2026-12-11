@@ -1225,6 +1225,10 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "qs.stringifyCustom": "scr_qs_stringify_custom",
   "qs.separator": "scr_qs_separator",
   "qs.unescapeBuffer": "scr_qs_unescape_buffer",
+  // The query dictionary the mapping keeps as a checked-dynamic object: the
+  // runtime builds it directly (generic calls; the result is +1).
+  "qs.parseDyn": "scr_qs_parse_dyn",
+  "qs.parseDynCustom": "scr_qs_parse_dyn_custom",
   // Timer handle bookkeeping (never throws; the comma-shaped chaining
   // forms are special-cased in emitLibCall).
   "timers.hasRef": "scr_timer_has_ref",
@@ -1425,6 +1429,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "bigint.dataViewGet": "scr_bigint_dataview_get",
   "bigint.dataViewSet": "scr_bigint_dataview_set",
   "dyn.sameValue": "scr_dyn_same_value",
+  "dyn.requireOwnMethod": "scr_dyn_require_own_method",
   "dyn.reflectDefineProperty": "scr_dyn_reflect_define_property",
   "error.toString": "scr_error_to_string",
   "error.stack": "scr_error_stack",
@@ -2175,6 +2180,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "http.reqRawTrailers": "scr_http_req_raw_trailers",
   "http.reqHeaderPairs": "scr_http_req_header_pairs",
   "http.reqHeaderList": "scr_http_req_header_list",
+  "http.reqHeaderValue": "scr_http_req_header_value",
   "http.reqTrailerPairs": "scr_http_req_trailer_pairs",
   "http.reqPipeRes": "scr_http_req_pipe_res",
   "http.reqPipeClient": "scr_http_req_pipe_client",

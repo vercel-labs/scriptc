@@ -480,7 +480,10 @@ double scr_atomics_notify(ScrBytes *bytes, double index, double count) {
 static SCR_TL ScrPromise *scr_wait_async_promise_slot;
 
 /* Each thread with async waiters owns one wake pipe; a notify writes to the
- * waiting thread's write end. */
+ * waiting thread's write end. The pipe exists only while the thread has a
+ * waiter: it is closed when the last one settles and when the thread's loop
+ * tears down, so a process that runs many short-lived workers does not leak
+ * a pair of descriptors per worker. */
 #if defined(SCR_WAIT_THREADS) && !defined(_WIN32) && !defined(__wasi__)
 static SCR_TL int scr_wait_async_wake_fds[2] = {-1, -1};
 #endif
@@ -496,6 +499,19 @@ static void scr_wait_async_wake_open(void) {
   }
   scr_wait_async_wake_fds[0] = fds[0];
   scr_wait_async_wake_fds[1] = fds[1];
+#endif
+}
+
+/* Close this thread's wake pipe. Safe once the thread has no waiter left:
+ * every notify reaches the pipe through a waiter it found in a bucket list
+ * under that bucket's lock, and settlement removes this thread's waiters
+ * under the same locks before closing. */
+static void scr_wait_async_wake_close(void) {
+#if defined(SCR_WAIT_THREADS) && !defined(_WIN32) && !defined(__wasi__)
+  if (scr_wait_async_wake_fds[0] >= 0) (void)close(scr_wait_async_wake_fds[0]);
+  if (scr_wait_async_wake_fds[1] >= 0) (void)close(scr_wait_async_wake_fds[1]);
+  scr_wait_async_wake_fds[0] = -1;
+  scr_wait_async_wake_fds[1] = -1;
 #endif
 }
 
@@ -591,24 +607,46 @@ double scr_atomics_wait_async(ScrBytes *bytes, double index, double expected, do
   waiter->offset = offset;
   waiter->async = true;
   waiter->deadline = duration == INFINITY ? INFINITY : scr_now_ms() + duration;
-  /* The waiter keeps its own reference; the result record takes a second
-   * one, because the program may discard the record while the wait is
-   * still pending. */
-  waiter->promise = scr_promise_new();
   waiter->owner = scr_wait_async_owner();
 #if defined(SCR_WAIT_THREADS) && !defined(_WIN32) && !defined(__wasi__)
   waiter->wake_fd = scr_wait_async_wake_fds[1];
 #else
   waiter->wake_fd = -1;
 #endif
-  /* The promise handoff to the lowering's second call. Nothing runs between
-   * the two, so a thread-local slot is the whole protocol. */
-  scr_wait_async_promise_slot = scr_promise_retain(waiter->promise);
   ScrAtomicWaiter **tail = &bucket->waiters;
   while (*tail) tail = &(*tail)->next;
   *tail = waiter;
   scr_wait_async_owned++;
   scr_wait_unlock(bucket);
+  /* Create the promise OUTSIDE the bucket lock: scr_promise_new runs the
+   * async_hooks PROMISE init callbacks, which are program code and may use
+   * Atomics on this very location (or block). A hook that notifies here only
+   * marks the waiter this thread registered above; settlement runs from the
+   * event loop after the call returns, so `promise` is set before any thread
+   * can settle it. The waiter keeps its own reference and the result record
+   * takes a second one, because the program may discard the record while the
+   * wait is still pending. */
+  ScrPromise *promise = scr_promise_new();
+  if (scr_exc_pending()) {
+    /* An init hook threw: the caller never receives the promise, so drop the
+     * registration and let the exception surface through the call's pending
+     * check instead of leaving a waiter nobody can settle. */
+    scr_wait_bucket_lock(bucket);
+    ScrAtomicWaiter **slot = &bucket->waiters;
+    while (*slot != waiter) slot = &(*slot)->next;
+    *slot = waiter->next;
+    scr_wait_async_owned--;
+    scr_wait_bucket_unlock(bucket);
+    if (scr_wait_async_owned == 0) scr_wait_async_wake_close();
+    scr_promise_release(promise);
+    scr_shared_release(waiter->storage);
+    scr_mem_free(waiter);
+    return -1;
+  }
+  waiter->promise = promise;
+  /* The promise handoff to the lowering's second call. Nothing runs between
+   * the two, so a thread-local slot is the whole protocol. */
+  scr_wait_async_promise_slot = scr_promise_retain(promise);
   return SCR_WAIT_ASYNC_PENDING;
 }
 
@@ -672,12 +710,19 @@ void scr_atomics_waitasync_settle(void) {
       finished = next;
     }
   }
+  /* No waiter of this thread is left in any bucket: the next notify can no
+   * longer reach this pipe, so it can close (and the next waitAsync opens a
+   * fresh one). */
+  if (scr_wait_async_owned == 0) scr_wait_async_wake_close();
 }
 
 /* Drop this thread's pending async waiters without settling their promises
  * (Node lets a process exit with a pending Atomics.waitAsync promise). */
 void scr_atomics_waitasync_teardown(void) {
-  if (scr_wait_async_owned == 0) return;
+  if (scr_wait_async_owned == 0) {
+    scr_wait_async_wake_close();
+    return;
+  }
   uint64_t owner = scr_wait_async_owner();
   for (size_t b = 0; b < SCR_WAIT_BUCKETS; b++) {
     ScrWaitBucket *bucket = &scr_wait_buckets[b];
@@ -704,6 +749,7 @@ void scr_atomics_waitasync_teardown(void) {
       dropped = next;
     }
   }
+  scr_wait_async_wake_close();
 }
 
 /* V8's text for a value in the TypeErrors below: a typed array as

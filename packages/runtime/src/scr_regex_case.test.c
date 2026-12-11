@@ -32,6 +32,8 @@ static void check(const char *what, const ScrStr *got, const uint8_t *want, size
   }
 }
 
+static ScrStr *str(const char *text) { return scr_str_new(text, strlen(text)); }
+
 int main(void) {
   /* Plain ASCII, valid UTF-8, and truncated sequences at and before the end
      (latine-1 letters, so the mapping is visible). */
@@ -82,6 +84,33 @@ int main(void) {
     scr_str_release(s);
     scr_bytes_release(data);
   }
+  /* RegExp.escape's decoder must stop at the string's end: a raw-byte
+     string can end in a truncated lead. A non-scalar decodes as its lead
+     byte and passes through, exactly like the shared string decoder. */
+  ScrStr *escaped = scr_regexp_escape(str("a.b"));
+  static const uint8_t esc_plain[] = {'\\', 'x', '6', '1', '\\', '.', 'b'};
+  check("RegExp.escape keeps its escapes", escaped, esc_plain, sizeof esc_plain);
+  scr_str_release(escaped);
+
+  static const uint8_t esc_tail_bytes[2] = {0x61, 0xE2};
+  ScrBytes *esc_tail_data = scr_bytes_from_data(esc_tail_bytes, 2);
+  ScrStr *esc_tail = scr_str_from_bytes_raw(esc_tail_data);
+  escaped = scr_regexp_escape(esc_tail);
+  static const uint8_t esc_tail_want[] = {'\\', 'x', '6', '1', 0xE2};
+  check("RegExp.escape on a final lead", escaped, esc_tail_want, sizeof esc_tail_want);
+  scr_str_release(escaped);
+  scr_str_release(esc_tail);
+  scr_bytes_release(esc_tail_data);
+
+  static const uint8_t esc_four[2] = {0xF0, 0x9F};
+  ScrBytes *esc_four_data = scr_bytes_from_data(esc_four, 2);
+  ScrStr *esc_four_str = scr_str_from_bytes_raw(esc_four_data);
+  escaped = scr_regexp_escape(esc_four_str);
+  check("RegExp.escape on a truncated four-byte lead", escaped, esc_four, sizeof esc_four);
+  scr_str_release(escaped);
+  scr_str_release(esc_four_str);
+  scr_bytes_release(esc_four_data);
+
   if (failures) {
     printf("case mapping checks FAILED (%d)\n", failures);
     return 1;

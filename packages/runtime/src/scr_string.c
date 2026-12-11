@@ -3652,7 +3652,13 @@ static ScrStr *scr_pad_impl(ScrStr *s, double maxLength, ScrStr *fill,
                              bool at_start) {
   double target = scr_to_integer_or_infinity(maxLength);
   size_t len16 = scr_str_len16(s);
-  if (!(target > (double)len16) || fill->len == 0) return scr_str_retain(s);
+  if (!(target > (double)len16)) return scr_str_retain(s);
+  /* An empty fill returns the receiver unchanged before the target check
+   * (StringPad's order). A raw-byte fill can be nonempty and still count
+   * zero UTF-16 units (continuation bytes only): treat it like the empty
+   * fill, or the repetitions below divide by zero. */
+  size_t fill16 = scr_str_len16(fill);
+  if (fill->len == 0 || fill16 == 0) return scr_str_retain(s);
   /* The target length IS the result's UTF-16 length: past Node's maximum
    * it throws its RangeError, and a target it admits keeps every size below
    * exact (target is an integer double at most SCR_STR_MAX_UNITS, so the
@@ -3662,7 +3668,6 @@ static ScrStr *scr_pad_impl(ScrStr *s, double maxLength, ScrStr *fill,
     return scr_str_empty();
   }
   size_t pad16 = (size_t)target - len16;
-  size_t fill16 = scr_str_len16(fill);
   /* A one-unit fill, the common case, needs no division. */
   size_t reps = fill16 == 1 ? pad16 : pad16 / fill16;
   size_t rem16 = fill16 == 1 ? 0 : pad16 % fill16;

@@ -141,6 +141,20 @@ test("a code-point array call tests the pending exception before returning it", 
         body: [{ kind: "return", value: call("str.codePoints", [text()], arrayType), loc }],
         loc,
       },
+      {
+        name: "index",
+        params: [],
+        returnType: F64,
+        locals: [],
+        body: [
+          {
+            kind: "return",
+            value: call("str.cpIndexOf", [text(), text(), number(0)], F64),
+            loc,
+          },
+        ],
+        loc,
+      },
     ],
   };
   expect(validateModule(module)).toEqual([]);
@@ -148,4 +162,10 @@ test("a code-point array call tests the pending exception before returning it", 
   const body = llvm.match(/^define internal ptr @sc_f_points\(\)[^\n]*\n[\s\S]*?^}/m)?.[0] ?? "";
   expect(body).toContain("@scr_str_code_points");
   expect(body).toMatch(/@scr_exc_(?:active|pending)/);
+  // The code-point search's prefix table can fail to fit the address space
+  // too; its call site checks the same RangeError.
+  const search =
+    llvm.match(/^define internal double @sc_f_index\(\)[^\n]*\n[\s\S]*?^}/m)?.[0] ?? "";
+  expect(search).toContain("@scr_str_cp_index_of");
+  expect(search).toMatch(/@scr_exc_(?:active|pending)/);
 });

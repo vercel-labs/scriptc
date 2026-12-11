@@ -11,6 +11,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* The largest KMP prefix table a search builds. The default is the whole
+ * address space; a test build lowers it so a modest needle reaches the
+ * checked multiplication a 32-bit size_t would overflow near 4 GiB. */
+#ifndef SCR_STR_SEARCH_SCRATCH_MAX
+#define SCR_STR_SEARCH_SCRATCH_MAX ((size_t)SIZE_MAX)
+#endif
+
 static size_t as_size(double index) {
   if (!(index >= 0)) return (size_t)-1;
   if (index != trunc(index)) return (size_t)-1;
@@ -189,6 +196,16 @@ double scr_str_cp_index_of(const ScrStr *s, const ScrStr *needle, double from) {
    * never at a continuation byte — which is the only difference from a
    * byte search, and checking it costs one byte test per match. */
   const uint8_t *n = (const uint8_t *)needle->data;
+  /* m * sizeof(size_t) must fit the address space: on a 32-bit target a
+   * needle past 1 GiB wraps the product, and the prefix build below then
+   * writes past the tiny block. Node searches without a table this size;
+   * where one cannot be represented, raise its catchable string RangeError
+   * instead. */
+  if (m > SCR_STR_SEARCH_SCRATCH_MAX / sizeof(size_t)) {
+    static const char message[] = "Invalid string length";
+    scr_throw_error_msg(SCR_ERR_RANGE, message, sizeof message - 1);
+    return -1;
+  }
   size_t *prefix = malloc(m * sizeof *prefix);
   if (prefix == NULL) scr_trap("scriptc: out of memory\n");
   prefix[0] = 0;

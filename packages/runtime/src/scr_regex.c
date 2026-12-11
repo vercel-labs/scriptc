@@ -3432,21 +3432,6 @@ ScrRegex *scr_regex_new(ScrStr *pattern, ScrStr *flags) {
   return re;
 }
 
-/* Decode the code point or lone surrogate at p (canonical WTF-8 by the
- * string invariant); *adv gets the byte length of the sequence. */
-static uint32_t scr_re_utf8_decode(const char *p, size_t *adv) {
-  unsigned char c = (unsigned char)p[0];
-  if (c < 0x80) { *adv = 1; return c; }
-  if (c < 0xE0) { *adv = 2; return ((uint32_t)(c & 0x1F) << 6) | ((unsigned char)p[1] & 0x3F); }
-  if (c < 0xF0) {
-    *adv = 3;
-    return ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)((unsigned char)p[1] & 0x3F) << 6) | ((unsigned char)p[2] & 0x3F);
-  }
-  *adv = 4;
-  return ((uint32_t)(c & 0x07) << 18) | ((uint32_t)((unsigned char)p[1] & 0x3F) << 12) |
-         ((uint32_t)((unsigned char)p[2] & 0x3F) << 6) | ((unsigned char)p[3] & 0x3F);
-}
-
 /* ── RegExp.escape ────────────────────────────────────────────────────
  * ECMA-262 (ES2025) RegExp.escape over the UTF-8 storage. Per-code-point
  * EncodeForRegExpEscape: a LEADING ASCII letter/digit hex-escapes (so a
@@ -3511,7 +3496,9 @@ ScrStr *scr_regexp_escape(ScrStr *s) {
   bool first = true;
   for (size_t i = 0; i < s->len;) {
     size_t adv;
-    uint32_t cp = scr_re_utf8_decode(s->data + i, &adv);
+    /* Bound the decode by the remaining bytes: a raw byte string can end
+     * in a truncated sequence, which decodes as its lead byte alone. */
+    uint32_t cp = scr_case_decode(s->data + i, s->len - i, &adv);
     out_len += scr_regexp_escape_len(cp, first, adv);
     first = false;
     i += adv;
@@ -3522,7 +3509,7 @@ ScrStr *scr_regexp_escape(ScrStr *s) {
   first = true;
   for (size_t i = 0; i < s->len;) {
     size_t adv;
-    uint32_t cp = scr_re_utf8_decode(s->data + i, &adv);
+    uint32_t cp = scr_case_decode(s->data + i, s->len - i, &adv);
     size_t enc = scr_regexp_escape_len(cp, first, adv);
     if (enc == adv) { /* pass-through: an escape's length never matches raw */
       memcpy(w, s->data + i, adv);

@@ -33,6 +33,22 @@ static void check_num(const char *what, double got, double want) {
 
 static ScrStr *str(const char *bytes) { return scr_str_new(bytes, strlen(bytes)); }
 
+#if defined(SCR_TEST_INLINE_ARRAY_LIMIT) || defined(SCR_TEST_SEARCH_SCRATCH_LIMIT)
+/* Whether the pending exception is the runtime's catchable string
+ * RangeError, then clear it. */
+static bool invalid_string_length(void) {
+  ScrExcCell *cell = scr_exc_current_cell();
+  bool ok = scr_exc_pending() && cell->kind == SCR_EXC_OBJ;
+  if (ok) {
+    ScrError *e = (ScrError *)cell->payload;
+    ok = e->name != NULL && strcmp(e->name->data, "RangeError") == 0 && e->message != NULL &&
+         strcmp(e->message->data, "Invalid string length") == 0;
+  }
+  if (scr_exc_pending()) scr_exc_clear();
+  return ok;
+}
+#endif
+
 #ifdef SCR_TEST_INLINE_ARRAY_LIMIT
 /* With a small SCR_ARR_INLINE_MAX_BYTES (scr_array.c), a modest astral
  * string reaches the block-size check that a 32-bit size_t hits only near
@@ -226,7 +242,7 @@ int main(void) {
   /* A quadratic code-point search would take minutes on this almost-match
    * haystack; the KMP search is linear. wasm32-wasi has no clock(); the
    * timing bound runs on the native lanes. */
-#ifndef __wasi__
+#if !defined(__wasi__) && !defined(SCR_TEST_SEARCH_SCRATCH_LIMIT)
   {
     size_t n = 2000000, m = 1000000;
     char *hay = malloc(n);
@@ -279,6 +295,44 @@ int main(void) {
     printf("code points over the inline budget: %s\n", range ? "RangeError" : "FAILED");
     if (!range) failures++;
     scr_str_release(large);
+  }
+#endif
+  /* A raw-byte fill can be nonempty and still count zero UTF-16 units
+     (continuation bytes only). StringPad treats it like an empty fill and
+     returns the receiver unchanged; the old path divided by zero. */
+  uint8_t cont_bytes[2] = {0x80, 0x80};
+  ScrBytes *cont_data = scr_bytes_from_data(cont_bytes, 2);
+  ScrStr *cont_fill = scr_str_from_bytes_raw(cont_data);
+  check_str("padStart zero-unit fill", scr_str_pad_start(str("AB"), 5, cont_fill), "AB", 2);
+  check_str("padEnd zero-unit fill", scr_str_pad_end(str("AB"), 5, cont_fill), "AB", 2);
+  scr_str_release(cont_fill);
+  scr_bytes_release(cont_data);
+
+#ifdef SCR_TEST_SEARCH_SCRATCH_LIMIT
+  {
+    /* A needle whose KMP prefix table would not fit the scratch budget
+       raises the catchable RangeError instead of allocating a short block
+       (on wasm32 the real product wraps past size_t near 4 GiB). */
+    char *hay = malloc(20001);
+    char *needle_bytes = malloc(20000);
+    if (hay == NULL || needle_bytes == NULL) scr_trap("scriptc: out of memory\n");
+    memset(hay, 'a', 20001);
+    memset(needle_bytes, 'a', 20000);
+    needle_bytes[19999] = 'b';
+    ScrStr *haystack = scr_str_new(hay, 20001);
+    ScrStr *needle_big = scr_str_new(needle_bytes, 20000);
+    (void)scr_str_cp_index_of(haystack, needle_big, 0);
+    bool range = invalid_string_length();
+    printf("cpIndexOf past the scratch budget: %s\n", range ? "RangeError" : "FAILED");
+    if (!range) failures++;
+    scr_str_release(haystack);
+    scr_str_release(needle_big);
+    free(hay);
+    free(needle_bytes);
+
+    /* A short needle stays under the budget and searches normally. */
+    check_num("cpIndexOf under the scratch budget",
+              scr_str_cp_index_of(str("abcabc"), str("cab"), 0), 2);
   }
 #endif
   ScrStr *releases[] = {mixed, e_acute, emoji, almost, repeated, str("z")};

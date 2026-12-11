@@ -2111,6 +2111,10 @@ const MAY_THROW_LIB_FNS_PART_6: readonly IrLibFn[] = [
   // it pending), so the call site must run the pending check before using
   // the array.
   "str.codePoints",
+  // The code-point search builds a KMP prefix table over the needle; a
+  // needle whose table cannot fit the address space raises the runtime's
+  // catchable RangeError "Invalid string length".
+  "str.cpIndexOf",
   "string.raw",
   // The fs stat option ladders raise their catchable errors before the
   // promise is built, and the two destroy(error) entries deliver an 'error'

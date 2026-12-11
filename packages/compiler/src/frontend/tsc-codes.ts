@@ -1314,6 +1314,19 @@ const jsStorageWriteTarget = (node: ts.Node, d: ts.Diagnostic, program: ts.Progr
 const jsWidenedValueSite = (node: ts.Node, d: ts.Diagnostic, program: ts.Program): boolean =>
   jsStorageWriteTarget(node, d, program) || jsCallArgumentReachesJavaScript(node, program);
 
+/** TS1539 at a BigInt property name the program writes in an object
+ * literal. JavaScript reads the name as its decimal string key (Node
+ * stores `{ 0x10n: v }` under "16"); the literal's inferred type omits the
+ * key, so the lowering builds the object as a checked-dynamic object. A
+ * class field or method keeps a named refusal (TRIAGE_ROWS). */
+const jsBigIntPropertyNameSite = (node: ts.Node): boolean =>
+  ts.isBigIntLiteral(node) &&
+  node.parent !== undefined &&
+  ts.isPropertyAssignment(node.parent) &&
+  node.parent.name === node &&
+  node.parent.parent !== undefined &&
+  ts.isObjectLiteralExpression(node.parent.parent);
+
 /** Whether a JavaScript method joins its override family's checked-dynamic
  * slot: an ordinary method with a body, no type parameters, rest parameter
  * or `arguments` read, and neither a generator nor async. These are the
@@ -2025,6 +2038,21 @@ const OPINION_ROWS: readonly (readonly [number, Opinion])[] = [
   [1533, LEGACY_REGEX_ESCAPE],
   [1534, LEGACY_REGEX_ESCAPE],
   [1536, LEGACY_REGEX_ESCAPE],
+  // A BigInt property name in an object literal (`{ 0n: "NONE" }`): Node
+  // stores the decimal spelling as the key. TypeScript's inferred literal
+  // type omits it, so the literal builds as a checked-dynamic object.
+  [
+    1539,
+    at(
+      jsBigIntPropertyNameSite,
+      inCheckedJs(
+        CHECKER(
+          "Node stores a BigInt property name as its decimal string key; the object literal builds as a checked-dynamic object holding it",
+          ["tests/corpus/bigint-object-keys/main.js"],
+        ),
+      ),
+    ),
+  ],
   // implicit any (params, variables, elements, this, returns, rest,
   // construct signatures, index reads over shapes with no index signature —
   // typeof globalThis)
@@ -3267,7 +3295,17 @@ const TRIAGE_ROWS: readonly (readonly [number, JsTscCodeTriage])[] = [
   [1533, KEEP(KEEP_GRAMMAR)],
   [1534, KEEP(KEEP_GRAMMAR)],
   [1536, KEEP(KEEP_GRAMMAR)],
-  [1539, KEEP(KEEP_GRAMMAR)],
+  // A BigInt name the opinion row does not admit: an unchecked object
+  // literal's property assignment is stored by its decimal string key, and
+  // every other site (a checked file, a class field or method) keeps a
+  // named refusal.
+  [
+    1539,
+    REFUSE(
+      "a BigInt property name a checked file or a non-literal position uses",
+      "unchecked JavaScript object literals store the decimal string key; a checked file keeps the type check, and a class field or method with a BigInt name has no lowering yet",
+    ),
+  ],
   [2300, KEEP(KEEP_EARLY_ERROR)],
   [2335, KEEP(KEEP_GRAMMAR)],
   [2337, KEEP(KEEP_GRAMMAR)],

@@ -517,6 +517,15 @@ export function lowerDynObjectLiteral(
       key = { kind: "strLit", value: name.text, type: STRING, loc: locOf(name) };
     } else if (ts.isNumericLiteral(name)) {
       key = { kind: "strLit", value: String(Number(name.text)), type: STRING, loc: locOf(name) };
+    } else if (ts.isBigIntLiteral(name)) {
+      // JS's ToPropertyKey of a BigInt is its decimal spelling, exact at any
+      // width (`0x10n` is "16", `1_000n` is "1000").
+      key = {
+        kind: "strLit",
+        value: BigInt(name.text.replace(/_/g, "").replace(/n$/, "")).toString(),
+        type: STRING,
+        loc: locOf(name),
+      };
     } else {
       lowerer.unsupported("SC1090", prop, "non-identifier property names");
     }
@@ -1052,6 +1061,18 @@ export function lowerObjectLiteral(
         !ts.isComputedPropertyName(prop.name) &&
         prop.name.text === "__proto__" &&
         prop.initializer.kind !== ts.SyntaxKind.NullKeyword,
+    )
+  ) {
+    return lowerDynObjectLiteral(lowerer, expr);
+  }
+  // A BigInt property name (`{ 0n: "NONE" }`) stores its decimal string key
+  // in Node. The checker's inferred literal type omits the key (TS1539 is
+  // admitted only in unchecked JavaScript), so the literal builds as a
+  // checked-dynamic object that keeps it.
+  if (
+    isJsSourceFile(ts.getSourceFileOfNode(expr)) &&
+    expr.properties.nodes.some(
+      (prop) => ts.isPropertyAssignment(prop) && lowerer.opinionAtNode(prop.name, 1539),
     )
   ) {
     return lowerDynObjectLiteral(lowerer, expr);

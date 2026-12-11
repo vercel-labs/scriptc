@@ -213,11 +213,23 @@ static ScrNapiLegacyModule *scr_napi_legacy_modules;
 static SRWLOCK scr_napi_legacy_lock = SRWLOCK_INIT;
 #define SCR_NAPI_LEGACY_LOCK() AcquireSRWLockExclusive(&scr_napi_legacy_lock)
 #define SCR_NAPI_LEGACY_UNLOCK() ReleaseSRWLockExclusive(&scr_napi_legacy_lock)
+static SRWLOCK scr_napi_load_lock = SRWLOCK_INIT;
+#define SCR_NAPI_LOAD_LOCK() AcquireSRWLockExclusive(&scr_napi_load_lock)
+#define SCR_NAPI_LOAD_UNLOCK() ReleaseSRWLockExclusive(&scr_napi_load_lock)
 #else
 static pthread_mutex_t scr_napi_legacy_lock = PTHREAD_MUTEX_INITIALIZER;
 #define SCR_NAPI_LEGACY_LOCK() (void)pthread_mutex_lock(&scr_napi_legacy_lock)
 #define SCR_NAPI_LEGACY_UNLOCK() (void)pthread_mutex_unlock(&scr_napi_legacy_lock)
+static pthread_mutex_t scr_napi_load_lock = PTHREAD_MUTEX_INITIALIZER;
+#define SCR_NAPI_LOAD_LOCK() (void)pthread_mutex_lock(&scr_napi_load_lock)
+#define SCR_NAPI_LOAD_UNLOCK() (void)pthread_mutex_unlock(&scr_napi_load_lock)
 #endif
+/* One load at a time, from dlopen through the registration it runs: a
+ * worker that dlopens the same shared object while another thread's dlopen
+ * is still running its constructor gets the handle without a constructor of
+ * its own, and must not look the handle up before the first thread has
+ * recorded the registration. The load lock makes that whole step atomic;
+ * the registry lock below stays the short critical section for lookups. */
 
 /* The messages napi_get_last_error_info reports, indexed by napi_status:
  * Node's exact table (js_native_api_v8.cc). */
@@ -841,8 +853,16 @@ void scr_process_dlopen(ScrDyn *module, ScrDyn *filename, ScrDyn *flags, double 
    * runs, and every env starts at least at the default (8). */
   uint32_t module_api_version = SCR_NAPI_DEFAULT_MODULE_API_VERSION;
 
+  /* dlopen and the registration its constructor leaves are one atomic step
+   * per process: another worker loading the same shared object waits here
+   * instead of looking up the handle before this thread has recorded it. */
+  bool registered = false;
+  napi_addon_register_func init = NULL;
+  SCR_NAPI_LOAD_LOCK();
   scr_napi_legacy_drop_pending();
   void *handle = scr_napi_dlopen_platform(path, (int)dlopen_flags);
+  if (handle != NULL) init = scr_napi_find_init(handle, &registered);
+  SCR_NAPI_LOAD_UNLOCK();
   if (handle == NULL) {
     const char *error = scr_napi_dlerror();
     size_t len = error == NULL ? 0 : strlen(error);
@@ -856,8 +876,6 @@ void scr_process_dlopen(ScrDyn *module, ScrDyn *filename, ScrDyn *flags, double 
     scr_dyn_release(exports);
     return;
   }
-  bool registered = false;
-  napi_addon_register_func init = scr_napi_find_init(handle, &registered);
   if (init == NULL) {
     if (!registered) {
       /* No Node-API registration at all: a raw V8/NAN addon, or a shared

@@ -94,6 +94,21 @@ describe("host operations (P3) gating", () => {
     if (!collision.ok) {
       expect(collision.diagnostics[0]?.message).toContain("also a callback channel name");
     }
+
+    // Operation names reach generated LLVM (a comment and a private
+    // constant), so the profile keeps them to dot-separated identifiers.
+    for (const badName of ['bad"name', "bad\nname", "bad@name", "bad name"]) {
+      const invalid = await compileCase(
+        "export function run(): void {}\n",
+        true,
+        undefined,
+        badName,
+      );
+      expect(invalid.ok, badName).toBe(false);
+      if (!invalid.ok) {
+        expect(invalid.diagnostics[0]?.message).toContain("not a valid operation name");
+      }
+    }
   });
 });
 

@@ -3245,7 +3245,7 @@ export function emitLibDefs(
     libHostOps.forEach((name, slot) => {
       const next = arm + 1 < total ? `try${arm + 1}` : "miss";
       out.push(
-        `try${arm}: ; host operation '${name}'`,
+        `try${arm}: ; host operation '${llvmCommentText(name)}'`,
         `  %cmp${arm} = call i32 @strcmp(ptr %name, ptr @sc_lib_op_name_${slot})`,
         `  %eq${arm} = icmp eq i32 %cmp${arm}, 0`,
         `  br i1 %eq${arm}, label %set${arm}, label %${next}`,
@@ -3414,7 +3414,7 @@ export function emitLibDefs(
         `  ret void`,
       );
       out.push(
-        `define void @${e.symbol}(${params.join(", ")}) ${FN_ATTRS} { ; library export ${e.fnName} (async)`,
+        `define void @${e.symbol}(${params.join(", ")}) ${FN_ATTRS} { ; library export ${llvmCommentText(e.fnName)} (async)`,
         `entry:`,
         ...body,
         `}`,

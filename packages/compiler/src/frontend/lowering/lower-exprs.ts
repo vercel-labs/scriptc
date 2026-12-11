@@ -3502,7 +3502,6 @@ export function lowerDynMemberAssignment(
 ): IrExpr {
   const loc = locOf(expr);
   const target = expr.left as ts.ElementAccessExpression | ts.PropertyAccessExpression;
-  const reference = dynMemberReference(lowerer, target, recv, loc);
   // In UNCHECKED JavaScript the stored value is whatever the program
   // computed, and a checked-dynamic member slot holds it unconverted: build
   // it AT that destination. Lowering it without one takes the checker's
@@ -3514,9 +3513,25 @@ export function lowerDynMemberAssignment(
   const uncheckedJs =
     isJsSourceFile(ts.getSourceFileOfNode(expr)) &&
     !lowerer.checkedJsFile(ts.getSourceFileOfNode(expr));
-  const raw = uncheckedJs
-    ? lowerer.lowerExprExpecting(expr.right, DYN)
-    : lowerer.lowerExpr(expr.right);
+  return lowerDynMemberStore(lowerer, target, expr.right, loc, recv, () =>
+    uncheckedJs ? lowerer.lowerExprExpecting(expr.right, DYN) : lowerer.lowerExpr(expr.right),
+  );
+}
+
+/** The checked-dynamic member store: the reference (receiver and key) is
+ * built before its value is lowered, and the assigned value is yielded.
+ * `lowerRaw` supplies the already-lowered RHS; a caller that lowered it
+ * ahead of the reference reuses that value instead of lowering it twice. */
+export function lowerDynMemberStore(
+  lowerer: Lowerer,
+  target: ts.ElementAccessExpression | ts.PropertyAccessExpression,
+  valueNode: ts.Expression,
+  loc: SrcLoc,
+  recv: IrExpr,
+  lowerRaw: () => IrExpr,
+): IrExpr {
+  const reference = dynMemberReference(lowerer, target, recv, loc);
+  const raw = lowerRaw();
   const value: IrExpr =
     raw.type.kind === "void"
       ? {
@@ -3527,11 +3542,11 @@ export function lowerDynMemberAssignment(
           loc,
         }
       : isUnitType(raw.type)
-        ? lowerer.coerceInto(expr.right, raw, DYN)
+        ? lowerer.coerceInto(valueNode, raw, DYN)
         : raw;
   const assigned = lowerer.declareHiddenLocal("%setValue", value.type);
   const result = varRef(assigned.id, value.type, loc);
-  const stored = lowerer.coerceInto(expr.right, result, DYN);
+  const stored = lowerer.coerceInto(valueNode, result, DYN);
   // Evaluate the reference before the RHS, but defer key coercion until
   // PutValue. Yield the RHS without rereading a setter-backed property.
   return {

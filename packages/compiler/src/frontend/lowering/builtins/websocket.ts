@@ -1,8 +1,8 @@
 import * as ts from "../../ts7/adapter.js";
-import { type Lowerer } from "../lowerer.js";
+import { type Lowerer, own } from "../lowerer.js";
 import { locOf } from "../../program.js";
 import { BOOL, DYN, F64, type IrExpr } from "../../../ir/ir.js";
-import { dynUndefinedExpr } from "../../../ir/build.js";
+import { dynUndefinedExpr, varRef } from "../../../ir/build.js";
 
 /* The global WebSocket client. Node 24's global is WHATWG's WebSocket over
  * a native connect: the constructor validates its URL and subprotocols, the
@@ -37,7 +37,10 @@ export function lowerWebSocketStaticProperty(
 ): IrExpr | null {
   const member = lowerer.stdlibGlobalMember(expr, "WebSocket");
   if (member === null) return null;
-  const value = READY_STATES[member];
+  // The table is a plain object literal, so a bare index would also find
+  // Object.prototype members ("toString", "valueOf", "hasOwnProperty",
+  // "constructor") and bake an inherited function as a number.
+  const value = own(READY_STATES, member);
   if (value === undefined) return null;
   return { kind: "numLit", value, type: F64, loc: locOf(expr) };
 }
@@ -61,25 +64,53 @@ export function lowerWebSocketInstanceOf(
   };
 }
 
-/** `new WebSocket(url[, protocols])`: both arguments evaluate in source
- * order and reach the runtime as checked-dynamic values, which coerce and
- * validate them as Node does (a bad URL, scheme, fragment or subprotocol
- * value throws a catchable SyntaxError DOMException; the handshake itself is
- * asynchronous and reports through the object's events). */
+/** `new WebSocket(url[, protocols])`: the two arguments the constructor reads
+ * evaluate in source order and reach the runtime as checked-dynamic values,
+ * which coerce and validate them as Node does (a bad URL, scheme, fragment or
+ * subprotocol value throws a catchable SyntaxError DOMException; the
+ * handshake itself is asynchronous and reports through the object's events).
+ * Surplus arguments exist only for their effects, so they are lowered as
+ * discarded expression statements and evaluated after the two the
+ * constructor reads, in source order; a value that cannot become a
+ * checked-dynamic value still runs for its effect. */
 export function lowerWebSocketNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr | null {
   if (!isWebSocketGlobal(lowerer, expr.expression)) return null;
-  const args = expr.arguments?.nodes ?? [];
-  if (args.length > 2 || args.some(ts.isSpreadElement)) {
+  const nodes = expr.arguments?.nodes ?? [];
+  if (nodes.some(ts.isSpreadElement)) {
     lowerer.noLowering(
-      `WebSocket constructor with ${args.length} arguments`,
+      "WebSocket constructor with spread arguments",
       expr,
       "use new WebSocket(url[, protocols])",
     );
   }
   const loc = locOf(expr);
-  const url =
-    args[0] === undefined ? dynUndefinedExpr(loc) : lowerer.lowerExprExpecting(args[0], DYN);
-  const protocols =
-    args[1] === undefined ? dynUndefinedExpr(loc) : lowerer.lowerExprExpecting(args[1], DYN);
-  return { kind: "libCall", fn: "websocket.new", args: [url, protocols], type: DYN, loc };
+  const used = nodes.slice(0, 2).map((arg) => lowerer.lowerExprExpecting(arg, DYN));
+  while (used.length < 2) used.push(dynUndefinedExpr(loc));
+  // Only url and protocols reach the runtime, so the rest are lowered as
+  // discarded expression statements (as a standalone statement would be): a
+  // surplus value that cannot become a checked-dynamic value must still run,
+  // and a conditional whose arms are void calls still selects its branch.
+  const surplus = nodes.slice(2);
+  if (surplus.length === 0) {
+    return { kind: "libCall", fn: "websocket.new", args: used, type: DYN, loc };
+  }
+  const url = lowerer.declareHiddenLocal("%webSocketUrl", DYN);
+  const protocols = lowerer.declareHiddenLocal("%webSocketProtocols", DYN);
+  return {
+    kind: "seqExpr",
+    stmts: [
+      { kind: "varDecl", localId: url.id, init: used[0]!, loc },
+      { kind: "varDecl", localId: protocols.id, init: used[1]!, loc },
+      ...surplus.map((arg) => lowerer.lowerExprStatement(arg)),
+    ],
+    result: {
+      kind: "libCall",
+      fn: "websocket.new",
+      args: [varRef(url.id, DYN, loc), varRef(protocols.id, DYN, loc)],
+      type: DYN,
+      loc,
+    },
+    type: DYN,
+    loc,
+  };
 }

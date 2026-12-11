@@ -98,6 +98,14 @@
       "returns": "void"
     },
     {
+      "export": "surrogateWrite",
+      "symbol": "hio_surrogate_write",
+      "params": [
+        "string"
+      ],
+      "returns": "void"
+    },
+    {
       "export": "emptyMkdir",
       "symbol": "hio_empty_mkdir",
       "params": [],

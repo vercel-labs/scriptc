@@ -10588,7 +10588,14 @@ int scr_loop_host_pollfd(void) {
 
 void *scr_loop_host_wait_handle(void) {
 #if defined(_WIN32) && !defined(__wasi__)
+#ifdef SCR_ISOLATED_TLS
+  /* Thread-instanced host loops own their wake event. */
+  return (scr_work_has_in_flight() && scr_fs_rename_owner != NULL)
+           ? (void *)scr_fs_rename_owner->wake.event
+           : NULL;
+#else
   return scr_work_has_in_flight() ? (void *)scr_fs_rename_wake_global.event : NULL;
+#endif
 #else
   return NULL;
 #endif

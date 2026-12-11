@@ -69,6 +69,13 @@ export async function errors(dir: string): Promise<void> {
   } catch (error) {
     log.push(`missing:${String(error).startsWith("Error: ENOENT")}`);
   }
+  try {
+    await rm(`${dir}/missing-rm.txt`);
+    log.push("missing-rm:no");
+  } catch (error) {
+    // Node's rm reports the missing entry as an lstat failure.
+    log.push(`missing-rm:${(error as { syscall?: string }).syscall}`);
+  }
   const exclusive = `${dir}/exclusive.txt`;
   await writeFile(exclusive, "one");
   try {
@@ -82,7 +89,10 @@ export async function errors(dir: string): Promise<void> {
     await rm(dir);
     log.push("eisdir:no");
   } catch (error) {
-    log.push(`eisdir:${String(error).startsWith("Error: EISDIR")}`);
+    // Node rejects rm on a directory without `recursive` with the
+    // ERR_FS_EISDIR SystemError, not the plain libuv Error shape.
+    const shape = error as { name?: string; code?: string };
+    log.push(`eisdir:${shape.name}:${shape.code}`);
   }
   const untouched = `${dir}/untouched.txt`;
   await writeFile(untouched, "keep");
@@ -123,6 +133,12 @@ export async function errors(dir: string): Promise<void> {
     );
   }
   log.push(`untouched:${(await readFile(untouched, "utf8")) === "keep"}`);
+  try {
+    await rm("a\0b", { recursive: true, force: true, maxRetries: -1 });
+    log.push("bad-rm-path:no");
+  } catch (error) {
+    log.push(`bad-rm-path:${String(error).startsWith("TypeError")}`);
+  }
   await rm(untouched);
 }
 
@@ -133,10 +149,39 @@ export async function modeZero(dir: string): Promise<void> {
   const folder = `${dir}/mode0dir`;
   await mkdir(folder, { mode: 0 });
   log.push(`mkdir-mode:${(await stat(folder)).mode & 0o777}`);
+  const badMode = `${dir}/bad-mode.txt`;
+  await writeFile(badMode, "keep");
+  for (const mode of [-1, 1.5, NaN]) {
+    try {
+      await writeFile(badMode, "x", { mode });
+      log.push(`bad-write-mode-${String(mode)}:no`);
+    } catch (error) {
+      const code = (error as { code?: string }).code;
+      log.push(
+        `bad-write-mode-${String(mode)}:${
+          String(error).startsWith("RangeError") && code === "ERR_OUT_OF_RANGE"
+        }`,
+      );
+    }
+  }
+  log.push(`bad-write-mode-kept:${(await readFile(badMode, "utf8")) === "keep"}`);
+  await rm(badMode);
   await rm(file);
   // Mode 0 also removes directory search permission; rmdir an empty entry
   // does not need to open it.
   await rmdir(folder);
+}
+
+export async function surrogateWrite(dir: string): Promise<void> {
+  const path = `${dir}/surrogate.txt`;
+  await writeFile(path, "\uD800");
+  const bytes = await readFile(path);
+  log.push(
+    `surrogate:${
+      bytes.length === 3 && bytes[0] === 0xef && bytes[1] === 0xbf && bytes[2] === 0xbd
+    }`,
+  );
+  await rm(path);
 }
 
 export async function emptyMkdir(): Promise<void> {
@@ -171,6 +216,20 @@ export async function copyModes(dir: string): Promise<void> {
     );
   }
   log.push(`bad-copy-mode-kept:${(await readFile(invalid, "utf8")) === "keep"}`);
+  const frac = async (label: string, mode: number): Promise<void> => {
+    const dest = `${dir}/copy-${label}.txt`;
+    try {
+      await copyFile(src, dest, mode);
+      log.push(`copy-${label}:${(await readFile(dest, "utf8")) === "abc"}`);
+    } catch (error) {
+      const code = (error as { code?: string }).code;
+      log.push(`copy-${label}:${code !== "ERR_OUT_OF_RANGE"}`);
+    }
+    await rm(dest, { force: true });
+  };
+  await frac("frac75", 7.5);
+  await frac("frac-neg05", -0.5);
+  await frac("frac-neg09", -0.9);
   await rm(src);
   await rm(existing);
   await rm(fresh);

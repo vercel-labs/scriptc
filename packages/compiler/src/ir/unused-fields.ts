@@ -35,6 +35,111 @@ export function dropUnusedClassFields(mod: IrModule): IrModule {
       else list.push(cls.name);
     }
 
+  // A class no function touches is dead layout: keeping it costs an
+  // executable nothing (the linker drops it) and keeps emitter-level
+  // modules (IR contracts, tests) describing the layouts they declare.
+  const referenced = new Set<string>();
+  for (const fn of mod.functions)
+    everyStmtList(fn.body as IrStmt[], {
+      stmt: (stmt) => {
+        if (stmt.kind === "fieldSet") referenced.add(stmt.className);
+        return true;
+      },
+      expr: (expr) => {
+        if ("className" in expr && typeof expr.className === "string")
+          referenced.add(expr.className);
+        if (expr.kind === "virtualCall")
+          for (const target of expr.targets ?? []) referenced.add(target);
+        return true;
+      },
+    });
+
+  // An instance whose own properties serialize observes every field:
+  // JSON.stringify and the enumeration consumers walk them, and a toJSON -
+  // own or inherited - may redact or rewrite them. Keep those layouts whole,
+  // and keep a toJSON field itself (the runtime finds it by name).
+  const observing = new Set<string>();
+  const mark = (className: string): void => {
+    for (const member of subtreeOf(className, children)) observing.add(member);
+  };
+  const toJson = new Set<string>();
+  for (const cls of mod.classes)
+    if ((cls.methods ?? []).includes("toJSON") || cls.fields.some((f) => f.name === "toJSON"))
+      toJson.add(cls.name);
+  for (const cls of mod.classes) {
+    for (let base = cls.base; base !== undefined; base = classes.get(base)?.base)
+      if (toJson.has(base)) {
+        toJson.add(cls.name);
+        break;
+      }
+  }
+  for (const name of toJson) mark(name);
+  const allClasses = (): void => {
+    for (const cls of mod.classes ?? []) observing.add(cls.name);
+  };
+  // A program-lifetime hierarchy and a region module are walked by the
+  // runtime's publish/visit helpers, which read every field.
+  for (const name of mod.contracts?.programLifetime ?? []) if (classes.has(name)) mark(name);
+  if (mod.lifetimeRegions === true) allClasses();
+  const seenClasses = new Set<string>();
+  const observeClass = (className: string, seen: Set<IrType>): void => {
+    mark(className);
+    if (seenClasses.has(className)) return;
+    seenClasses.add(className);
+    const cls = classes.get(className);
+    for (const field of cls?.fields ?? []) observeType(field.type, seen);
+    if (cls?.base !== undefined) observeClass(cls.base, seen);
+  };
+  const observeType = (type: IrType | undefined, seen: Set<IrType>): void => {
+    if (type === undefined || seen.has(type)) return;
+    seen.add(type);
+    switch (type.kind) {
+      case "object":
+        observeClass(type.className, seen);
+        break;
+      case "array":
+      case "set":
+        observeType(type.elem, seen);
+        break;
+      case "map":
+        observeType(type.key, seen);
+        observeType(type.value, seen);
+        break;
+      case "record": {
+        const shape = mod.records?.find((entry) => entry.id === type.shapeId);
+        for (const field of shape?.fields ?? []) observeType(field.type, seen);
+        break;
+      }
+      case "union": {
+        const union = mod.unions?.find((entry) => entry.id === type.unionId);
+        for (const arm of union?.arms ?? []) observeType(arm, seen);
+        break;
+      }
+      case "func":
+        for (const param of type.params) observeType(param, seen);
+        observeType(type.ret, seen);
+        break;
+      case "classval":
+        mark(type.className);
+        break;
+      case "dyn":
+        allClasses();
+        break;
+      default:
+        break;
+    }
+  };
+  for (const fn of mod.functions)
+    everyStmtList(fn.body as IrStmt[], {
+      stmt: () => true,
+      expr: (expr) => {
+        if (expr.kind === "jsonStringify") observeType(expr.value.type, new Set());
+        else if (isEnumerationConsumer(expr))
+          for (const arg of enumerationArgs(expr)) observeType(arg.type, new Set());
+        return true;
+      },
+    });
+
   const dropped = new Map<string, Set<string>>();
   const fieldSets = new Set<string>();
   const fieldGets = new Map<string, number>();
@@ -76,11 +181,15 @@ export function dropUnusedClassFields(mod: IrModule): IrModule {
     // Runtime-provided classes (the built-in Error hierarchy) keep their
     // layout: the runtime allocates and reads it.
     if (runtimeProvided(cls.name, classes) || arraySubclass(cls.name, classes)) continue;
+    if (observing.has(cls.name)) continue;
     const baseCount = cls.base === undefined ? 0 : (classes.get(cls.base)?.fields.length ?? 0);
     const subtree = subtreeOf(cls.name, children);
+    if (!subtree.some((name) => referenced.has(name))) continue;
     const subtreeSet = new Set(subtree);
     for (let i = baseCount; i < cls.fields.length; i++) {
       const field = cls.fields[i]!;
+      // The runtime finds a toJSON by name.
+      if (field.name === "toJSON") continue;
       // A symbol-keyed or error-named field is part of a runtime surface.
       if (
         cls.symbolFields?.some((entry) => entry.field === field.name) ||
@@ -286,6 +395,8 @@ function isEnumerationConsumer(expr: IrExpr): boolean {
     const fn = expr.fn;
     return (
       fn === "json.stringify" ||
+      fn === "json.stringifyValue" ||
+      fn === "json.stringifyReplacer" ||
       fn === "dyn.stringify" ||
       fn === "object.keys" ||
       fn === "object.values" ||

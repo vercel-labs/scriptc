@@ -103,6 +103,39 @@ test("Object.keys over the hierarchy keeps a public field", () => {
   expect(dropUnusedClassFields(input)).toBe(input);
 });
 
+test("a class with a toJSON keeps every field", () => {
+  const input = mod({ ...cls(["secret", "shown"]), methods: ["toJSON"] }, [
+    set("secret", num(1)),
+    set("shown", num(2)),
+  ]);
+  expect(dropUnusedClassFields(input)).toBe(input);
+});
+
+test("a stringify replacer observes every class", () => {
+  const stringify: IrStmt = {
+    loc,
+    kind: "exprStmt",
+    expr: {
+      loc,
+      kind: "libCall",
+      fn: "json.stringifyReplacer",
+      args: [{ loc, kind: "varRef", localId: "o", type: { kind: "dyn" } }],
+      type: VOID,
+    },
+  };
+  const input = mod(cls(["secret", "shown"]), [
+    set("secret", num(1)),
+    set("shown", num(2)),
+    stringify,
+  ]);
+  expect(dropUnusedClassFields(input)).toBe(input);
+});
+
+test("a class no function references keeps its layout", () => {
+  const out = dropUnusedClassFields(mod(cls(["x", "y"]), []));
+  expect(out.classes?.[0]?.fields.map((field) => field.name)).toEqual(["x", "y"]);
+});
+
 test("an orphaned record type is pruned", () => {
   const input: IrModule = {
     ...mod({ ...cls(["x"]), fields: [{ name: "x", type: { kind: "record", shapeId: "r0" } }] }, [

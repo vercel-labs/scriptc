@@ -73,10 +73,16 @@ int main(void) {
   Ctx a, b;
   memset(&a, 0, sizeof a);
   memset(&b, 0, sizeof b);
-  strcpy(a.dir, "/tmp/scriptc-ht-a");
-  strcpy(b.dir, "/tmp/scriptc-ht-b");
-  mkdir(a.dir, 0777);
-  mkdir(b.dir, 0777);
+  /* mkdtemp creates a private 0700 directory per run: a fixed name under
+   * /tmp lets another local user plant a symlink that this probe's writes
+   * would follow. */
+  char a_template[] = "/tmp/scriptc-ht-a-XXXXXX";
+  char b_template[] = "/tmp/scriptc-ht-b-XXXXXX";
+  char *a_dir = mkdtemp(a_template);
+  char *b_dir = mkdtemp(b_template);
+  if (a_dir == NULL || b_dir == NULL) return 1;
+  snprintf(a.dir, sizeof a.dir, "%s", a_dir);
+  snprintf(b.dir, sizeof b.dir, "%s", b_dir);
   a.shutdown_early = 1; /* A finishes early and shuts its instance down */
   pthread_t ta, tb;
   pthread_create(&tb, NULL, worker, &b); /* B starts first and stays busy */

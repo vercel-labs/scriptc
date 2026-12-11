@@ -74,8 +74,13 @@ int main(void) {
   pthread_t threads[RACE_THREADS];
   for (int i = 0; i < RACE_THREADS; i++) {
     memset(&ctx[i], 0, sizeof ctx[i]);
-    snprintf(ctx[i].dir, sizeof ctx[i].dir, "/tmp/scriptc-race-%d", i);
-    mkdir(ctx[i].dir, 0777);
+    /* A private 0700 directory per thread: a fixed /tmp name would let
+     * another local user plant a symlink the worker's write follows. */
+    char template[64];
+    snprintf(template, sizeof template, "/tmp/scriptc-race-%d-XXXXXX", i);
+    char *dir = mkdtemp(template);
+    if (dir == NULL) return 1;
+    snprintf(ctx[i].dir, sizeof ctx[i].dir, "%s", dir);
     if (pthread_create(&threads[i], NULL, worker, &ctx[i]) != 0) return 1;
   }
   int ok = 1;

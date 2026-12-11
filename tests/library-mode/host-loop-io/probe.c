@@ -116,7 +116,7 @@ int main(void) {
   usleep(10000);
   (void)hio_loop_step(-1);
   hio_drain();
-  int wfd = open(fifo, O_WRONLY);
+  int wfd = open(fifo, O_WRONLY | O_NOFOLLOW);
   if (wfd < 0) return 7;
   if (write(wfd, "x", 1) != 1) return 8;
   close(wfd);

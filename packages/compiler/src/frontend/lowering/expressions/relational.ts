@@ -3740,6 +3740,24 @@ export function lowerInExpression(
         continue;
       }
       const shape = arm.kind === "record" ? lowerer.shapes.get(arm.shapeId) : undefined;
+      // A typed array arm (`Uint8Array | undefined`, `Uint8Array |
+      // Float64Array`): a literal member name answers Node's prototype
+      // chain for the arm's kind, exactly the lone-receiver path below.
+      // An element index and a Buffer-only name depend on the value and
+      // keep the fence.
+      if (arm.kind === "bytes") {
+        if (key === "-0" || String(Number(key)) === key) {
+          staticAnswers = false;
+          break;
+        }
+        const has = typedArrayHasMember(key, arm.elem === "u8");
+        if (has === null) {
+          staticAnswers = false;
+          break;
+        }
+        answers.push({ tag, has, arm });
+        continue;
+      }
       if (!shape || shape.tuple) {
         staticAnswers = false;
         break;

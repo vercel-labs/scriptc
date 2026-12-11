@@ -795,10 +795,12 @@ export function emitCallExpr(
             const len = B.tmp();
             const data = B.tmp();
             B.line(`${lenPtr} = getelementptr inbounds %ScrStr, ptr ${arg.name}, i64 0, i32 1`);
-            B.line(`${len} = load i64, ptr ${lenPtr}`);
-            B.line(`${data} = getelementptr inbounds i8, ptr ${arg.name}, i64 24`);
-            nativeParamTypes.push("ptr", "i64");
-            nativeArgs.push(`ptr ${data}`, `i64 ${len}`);
+            B.line(`${len} = load ${host.sizeType}, ptr ${lenPtr}`);
+            B.line(
+              `${data} = getelementptr inbounds i8, ptr ${arg.name}, i64 ${host.abiOffset(24, 12)}`,
+            );
+            nativeParamTypes.push("ptr", host.sizeType);
+            nativeArgs.push(`ptr ${data}`, `${host.sizeType} ${len}`);
             break;
           }
           case "bytes":
@@ -812,12 +814,16 @@ export function emitCallExpr(
             const len = B.tmp();
             const dataPtr = B.tmp();
             const data = B.tmp();
-            B.line(`${lenPtr} = getelementptr inbounds i8, ptr ${arg.name}, i64 8`);
-            B.line(`${len} = load i64, ptr ${lenPtr}`);
-            B.line(`${dataPtr} = getelementptr inbounds i8, ptr ${arg.name}, i64 24`);
+            B.line(
+              `${lenPtr} = getelementptr inbounds i8, ptr ${arg.name}, i64 ${host.abiOffset(8, 4)}`,
+            );
+            B.line(`${len} = load ${host.sizeType}, ptr ${lenPtr}`);
+            B.line(
+              `${dataPtr} = getelementptr inbounds i8, ptr ${arg.name}, i64 ${host.abiOffset(24, 12)}`,
+            );
             B.line(`${data} = load ptr, ptr ${dataPtr}`);
-            nativeParamTypes.push("ptr", "i64");
-            nativeArgs.push(`ptr ${data}`, `i64 ${len}`);
+            nativeParamTypes.push("ptr", host.sizeType);
+            nativeArgs.push(`ptr ${data}`, `${host.sizeType} ${len}`);
             break;
           }
         }

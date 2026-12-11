@@ -1,18 +1,15 @@
-// A class that extends Array, declared inside a function: its methods build
-// their results through a helper that constructs the class by name, and a
-// function-local class is constructed from the class value of its
-// evaluation, so the class is refused where it is declared.
-function total(values: number[]): number {
-  class Row extends Array<number> {
-    sum(): number {
-      let s = 0;
-      for (const v of this) s += v;
-      return s;
-    }
-  }
-  const row = new Row();
-  for (const v of values) row.push(v);
-  return row.sum();
+// Array.of and Array.from on an Array subclass declared inside a function:
+// the species result is built from the class alone, and a function-local
+// class is constructed from the class value of its evaluation, which these
+// calls do not carry.
+function build(): number[] {
+  class Row extends Array<number> {}
+  return Row.of(1, 2, 3);
 }
 
-console.log(total([1, 2, 3]));
+function copy(values: number[]): number[] {
+  class Row extends Array<number> {}
+  return Row.from(values);
+}
+
+console.log(build().length, copy([1, 2]).length);

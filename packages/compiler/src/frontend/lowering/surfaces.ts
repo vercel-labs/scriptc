@@ -5144,8 +5144,10 @@ export function isStdlibSymbol(lowerer: Lowerer, symbol: ts.Symbol | undefined):
  *   - the `global` identifier — Node's alias of globalThis — and
  *     `globalThis` itself both canonicalize to "globalThis";
  *   - a property read off globalThis (`globalThis.process`,
- *     `global.process`) — `declare var` globals ARE properties of
- *     `typeof globalThis`, same symbol either way;
+ *     `global.process`), optional or not (`globalThis?.process`): the
+ *     global object is never nullish, so the guard cannot short-circuit
+ *     and the read is the plain one — `declare var` globals ARE
+ *     properties of `typeof globalThis`, same symbol either way;
  *   - a local alias binding (`const process = globalThis.process`, the
  *     tamper-guard prologue) registered in stdlibGlobalAliases;
  *   - a const binding of the Map or Set constructor (`const M = Map`,
@@ -5219,7 +5221,7 @@ export function stdlibGlobalNameOf(lowerer: Lowerer, expr: ts.Expression): strin
     }
     return ts.symbolName(resolved) === "global" ? "globalThis" : ts.symbolName(resolved);
   }
-  if (ts.isPropertyAccessExpression(expr) && !expr.questionDotToken) {
+  if (ts.isPropertyAccessExpression(expr)) {
     // The buffer module's Buffer (`require("buffer").Buffer`, `buffer_1.Buffer`)
     // is the global constructor.
     if (bufferNamespaceMember(lowerer, expr)) return "Buffer";
@@ -5259,14 +5261,16 @@ export function stdlibGlobalNameOf(lowerer: Lowerer, expr: ts.Expression): strin
  * is the global's own, so everything that recognizes the bare name by text
  * and provenance recognizes this node as well. `globalThis.fetch(…)` is
  * then the call `fetch(…)` is, and `new globalThis.URL(…)` already takes
- * its class this way. Null for an optional read, for a member that is no
+ * its class this way. An optional step off the global object
+ * (`globalThis?.fetch`) is the same read once the chain lowering admitted
+ * the guard. Null for an un-admitted optional read, for a member that is no
  * standard-library global (a script's own `var`), and for the global
  * object's names for itself. */
 export function globalObjectMemberName(
   lowerer: Lowerer,
   expr: ts.Expression,
 ): ts.Identifier | null {
-  if (!ts.isPropertyAccessExpression(expr) || expr.questionDotToken) return null;
+  if (!ts.isPropertyAccessExpression(expr) || lowerer.chainBlocked(expr)) return null;
   if (!ts.isIdentifier(expr.name)) return null;
   // Most member reads have another receiver: decide those by spelling
   // before asking the checker.

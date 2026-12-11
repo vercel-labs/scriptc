@@ -146,7 +146,13 @@ export function buildNodeIslandReport(input: NodeIslandReportInput): NodeIslandR
     if (m.origin !== "npm" || m.packageName === null) continue;
     if (ignored(m.packageName)) continue;
     const s = state(m.packageName, m.packageDir);
-    for (const marker of m.markers) addReason(s, classifyMarker(marker));
+    for (const marker of m.markers) {
+      // Code generation from strings in a package compiles natively and
+      // throws EvalError where it runs; the build warns per site (SC6010)
+      // and does not island the package for it.
+      if (marker.reason === "code-from-string") continue;
+      addReason(s, classifyMarker(marker));
+    }
   }
   // Import edges. A marked user module is an island owner of its own
   // (unless islands are off, where it is a violation and stays native).

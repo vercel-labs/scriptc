@@ -80,6 +80,15 @@ static void scr_dyn_display_buf(ScrJsonBuf *b, const ScrDyn *d, bool to_string) 
     scr_jb_write(b, d->v.str->data, d->v.str->len);
     return;
   case SCR_DYN_ARR: {
+    if (to_string) {
+      /* ToString of an array can run a Symbol.toPrimitive member before the
+       * join; the shared protocol applies it once and renders the answer. */
+      ScrStr *text = scr_dyn_string_coerce_js(d);
+      if (!text) return;
+      scr_jb_write(b, text->data, text->len);
+      scr_str_release(text);
+      return;
+    }
     /* The length is read once, as join reads it; an element's toString can
      * append to or shrink the array (scr_dyn_arr_at answers undefined past
      * its current end). */
@@ -114,6 +123,15 @@ static void scr_dyn_display_buf(ScrJsonBuf *b, const ScrDyn *d, bool to_string) 
     return;
   }
   case SCR_DYN_BYTES:
+    if (to_string) {
+      /* A byte view's Symbol.toPrimitive member answers before its decode or
+       * join, as it does for every object-like kind. */
+      ScrStr *text = scr_dyn_string_coerce_js(d);
+      if (!text) return;
+      scr_jb_write(b, text->data, text->len);
+      scr_str_release(text);
+      return;
+    }
     if (d->buffer) {
       /* Buffer-flavored values (stream chunks) coerce utf8 (Node's
        * Buffer.toString); plain Uint8Array joins its elements. */
@@ -142,6 +160,15 @@ static void scr_dyn_display_buf(ScrJsonBuf *b, const ScrDyn *d, bool to_string) 
     }
     return;
   case SCR_DYN_FUNC: {
+    if (to_string) {
+      /* A function's Symbol.toPrimitive member answers before its source
+       * text, as it does for every object-like kind. */
+      ScrStr *text = scr_dyn_string_coerce_js(d);
+      if (!text) return;
+      scr_jb_write(b, text->data, text->len);
+      scr_str_release(text);
+      return;
+    }
     /* A program function's printed text where the module keeps it, else the
      * native-code form (scr_json.c's scr_dyn_fn_source_text). */
     const char *source = scr_dyn_fn_source_text(d);
@@ -155,7 +182,10 @@ static void scr_dyn_display_buf(ScrJsonBuf *b, const ScrDyn *d, bool to_string) 
     return;
   }
   case SCR_DYN_HANDLE: {
-    ScrStr *s = scr_dyn_to_string(d, NULL);
+    /* ToString runs the handle's Symbol.toPrimitive member; a message form
+     * answers the class's own text without reading it. */
+    ScrStr *s = to_string ? scr_dyn_string_coerce_js(d) : scr_dyn_to_string(d, NULL);
+    if (!s) return;
     scr_jb_write(b, s->data, s->len);
     scr_str_release(s);
     return;
@@ -206,6 +236,18 @@ ScrStr *scr_dyn_display(const ScrDyn *d) {
   scr_jb_init(&b);
   scr_dyn_display_buf(&b, d, false);
   return scr_jb_finish(&b);
+}
+
+/* Whether `fn` is one of the Function.prototype call/apply values this
+ * runtime interns (their signature tag is "native:Function.prototype" and
+ * their name is the member). Invoking one of them with a non-callable
+ * `this` is V8's "<callee> is not a function" TypeError, whose text is the
+ * call site's callee spelling the compiler passes as `what`; bind and
+ * toString keep their own exact messages. */
+static bool dyn_function_proto_call_apply(const ScrDyn *fn) {
+  return fn->kind == SCR_DYN_FUNC && fn->v.fn.sig != NULL &&
+         strcmp(fn->v.fn.sig, "native:Function.prototype") == 0 && fn->v.fn.name != NULL &&
+         (strcmp(fn->v.fn.name, "call") == 0 || strcmp(fn->v.fn.name, "apply") == 0);
 }
 
 static void dyn_throw_not_fn(const char *what) {
@@ -1425,11 +1467,21 @@ static ScrDyn *scr_dyn_invoke_impl(
      * scr_dyn_prepare_method for a call site and by scr_dyn_invoke for a
      * caller that has none, so what follows is the inherited builtin. */
     if ((mid == DYN_M_apply)) {
-      return scr_dyn_apply_array_like(recv, argc ? args[0] : scr_dyn_undefined(),
-        argc > 1 ? args[1] : scr_dyn_undefined(), what);
+      ScrDyn *this_arg = argc ? args[0] : scr_dyn_undefined();
+      if (dyn_function_proto_call_apply(recv) && !scr_dyn_is_callable(this_arg)) {
+        dyn_throw_not_fn(what);
+        return NULL;
+      }
+      return scr_dyn_apply_array_like(recv, this_arg, argc > 1 ? args[1] : scr_dyn_undefined(),
+        what);
     }
     if ((mid == DYN_M_call)) {
-      scr_dyn_this_push_dyn(argc >= 1 ? args[0] : scr_dyn_undefined());
+      ScrDyn *this_arg = argc >= 1 ? args[0] : scr_dyn_undefined();
+      if (dyn_function_proto_call_apply(recv) && !scr_dyn_is_callable(this_arg)) {
+        dyn_throw_not_fn(what);
+        return NULL;
+      }
+      scr_dyn_this_push_dyn(this_arg);
       ScrDyn *r = scr_dyn_call(recv, argc > 1 ? args + 1 : NULL, argc > 1 ? argc - 1 : 0, what);
       scr_dyn_this_pop();
       return r;
@@ -1822,9 +1874,31 @@ static ScrDyn *scr_dyn_invoke_impl(
     if ((mid == DYN_M_join)) {
       ScrJsonBuf b;
       scr_jb_init(&b);
+      /* The result is a JS string: count its UTF-16 units against Node's
+       * maximum and fail with its catchable RangeError instead of growing
+       * past the string capacity. */
+      scr_jb_limit_units(&b);
       ScrStr *separator = argc > 0 && args[0]->kind != SCR_DYN_UNDEF
         ? scr_dyn_string_coerce_js(args[0]) : scr_str_new(",", 1);
-      if (!separator) return NULL; /* nothing written yet */
+      if (!separator) {
+        /* The separator's coercion threw: release the builder and its unit
+         * state, or repeated caught failures would exhaust the state stack
+         * and disable later joins' length checks. */
+        scr_jb_abandon(&b);
+        return NULL;
+      }
+      size_t sep_units = scr_jb_utf16_units(separator->data, separator->len);
+      /* An array with no elements at all evaluates no element coercion, so
+       * the separators can be refused before the loop (a sparse array's
+       * length can be enormous). When elements exist, the loop converts them
+       * in order and an element's exception must win, as Node's does. */
+      if (recv->v.arr.len == 0 && recv->v.arr.properties == NULL && len > 1 &&
+          sep_units > SCR_STR_MAX_UNITS / (len - 1)) {
+        scr_str_release(separator);
+        scr_jb_abandon(&b);
+        scr_jb_string_too_long();
+        return NULL;
+      }
       for (size_t i = 0; i < len; i++) {
         if (i > 0) scr_jb_write(&b, separator->data, separator->len);
         ScrDyn *e = scr_dyn_arr_at(recv, (double)i);
@@ -2235,7 +2309,12 @@ __attribute__((constructor)) static void scr_dyn_install_function_proto_hook(voi
 
 ScrDyn *scr_dyn_function_prototype(void) {
   if (!dyn_function_prototype_value) {
-    ScrClosure *closure = scr_closure_new(NULL, 0);
+    /* caps[0] is an internal side slot: scr_dyn_builtin_methods.c keeps
+     * Function.prototype's call/apply/bind/toString values there, where no
+     * property reflection reaches them. The prototype's thunk reads no
+     * captures. */
+    ScrClosure *closure = scr_closure_new(NULL, 1);
+    closure->caps[0] = NULL;
     dyn_function_prototype_value =
         scr_dyn_new_func(closure, dyn_function_prototype_call, 0, "()", "");
     scr_atexit(dyn_function_prototype_cleanup);

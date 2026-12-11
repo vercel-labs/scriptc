@@ -33,6 +33,119 @@ export type NpmStaticDeclarationProperties = ReadonlyMap<string, ReadonlyMap<str
 const SCALAR_METHOD_RETURNS = new Set(["string", "number", "boolean"]);
 const NULLABLE_VOID_CALLBACK = "(() => void) | null";
 
+/** Projects an exported function's declared return type onto its JavaScript
+ * implementation as a `@returns` tag, when the declaration names a type
+ * exported by the same declaration file. A package's JavaScript object
+ * literal then meets the author's typed context instead of inference's
+ * untyped members (`seen: new Map()` infers `Map<any, any>`); the tag only
+ * adds the type the package already declares, so it cannot narrow the
+ * implementation's behavior. `moduleSpecifier` names the runtime module
+ * from inside itself (`./file.js`), which resolves to its declaration for
+ * the type. */
+const CONTAINER_TYPES = new Set(["Map", "Set", "WeakMap", "WeakSet"]);
+
+/** Whether the interface declares a property typed as one of the generic
+ * containers `new Map()`/`new Set()` infers as `any`-typed. */
+function declaresTypedContainer(statement: ts.InterfaceDeclaration): boolean {
+  for (const member of statement.members.nodes) {
+    if (!ts.isPropertySignature(member)) continue;
+    const type = member.type;
+    if (
+      type !== undefined &&
+      ts.isTypeReferenceNode(type) &&
+      ts.isIdentifier(type.typeName) &&
+      CONTAINER_TYPES.has(type.typeName.text) &&
+      (type.typeArguments?.nodes.length ?? 0) > 0
+    )
+      return true;
+  }
+  return false;
+}
+
+/** Whether the function's own body builds a container whose entries
+ * inference leaves untyped. */
+function buildsContainer(statement: ts.FunctionDeclaration): boolean {
+  const text = getTextOfNode(statement);
+  return (
+    text.includes("new Map(") ||
+    text.includes("new Set(") ||
+    text.includes("new WeakMap(") ||
+    text.includes("new WeakSet(")
+  );
+}
+
+export function applyNpmStaticDeclaredReturns(
+  sourceFile: ts.SourceFile,
+  source: string,
+  declarationFile: ts.SourceFile,
+  moduleSpecifier: string,
+): NpmStaticOverloadRewrite | null {
+  // Only an interface that states a typed container is projected: its
+  // properties are the ones a JavaScript object literal leaves untyped.
+  const containerInterfaces = new Set<string>();
+  for (const statement of declarationFile.statements.nodes) {
+    if (
+      ts.isInterfaceDeclaration(statement) &&
+      statement.name !== undefined &&
+      ts.isIdentifier(statement.name) &&
+      hasModifier(statement, ts.SyntaxKind.ExportKeyword) &&
+      declaresTypedContainer(statement)
+    )
+      containerInterfaces.add(statement.name.text);
+  }
+  if (containerInterfaces.size === 0) return null;
+  const declared = new Map<string, string>();
+  for (const statement of declarationFile.statements.nodes) {
+    if (
+      !ts.isFunctionDeclaration(statement) ||
+      statement.name === undefined ||
+      statement.body !== undefined ||
+      !hasModifier(statement, ts.SyntaxKind.ExportKeyword)
+    )
+      continue;
+    const returned = statement.type;
+    if (
+      returned === undefined ||
+      !ts.isTypeReferenceNode(returned) ||
+      !ts.isIdentifier(returned.typeName) ||
+      (returned.typeArguments?.nodes.length ?? 0) !== 0 ||
+      !containerInterfaces.has(returned.typeName.text)
+    )
+      continue;
+    declared.set(statement.name.text, returned.typeName.text);
+  }
+  if (declared.size === 0) return null;
+  const inserted: { offset: number; text: string }[] = [];
+  for (const statement of sourceFile.statements.nodes) {
+    if (
+      !ts.isFunctionDeclaration(statement) ||
+      statement.name === undefined ||
+      statement.body === undefined
+    )
+      continue;
+    const returned = declared.get(statement.name.text);
+    if (returned === undefined) continue;
+    // Only the function whose own body builds the container: the others
+    // keep their inference untouched.
+    if (!buildsContainer(statement)) continue;
+    // The implementation's own JSDoc wins: a new tag above it would take the
+    // function away from the tags that comment declares.
+    if (statement.jsDoc !== undefined && statement.jsDoc.length > 0) continue;
+    inserted.push({
+      offset: tokenStartOfNode(statement),
+      text: `/** @returns {import(${JSON.stringify(moduleSpecifier)}).${returned}} */\n`,
+    });
+  }
+  if (inserted.length === 0) return null;
+  let text = source;
+  const insertions: { offset: number; length: number }[] = [];
+  for (const insertion of [...inserted].sort((a, b) => b.offset - a.offset)) {
+    text = text.slice(0, insertion.offset) + insertion.text + text.slice(insertion.offset);
+    insertions.push({ offset: insertion.offset, length: insertion.text.length });
+  }
+  return { text, insertions };
+}
+
 export interface NpmStaticRuntimeClassTarget {
   specifier: string | null;
   localName: string;

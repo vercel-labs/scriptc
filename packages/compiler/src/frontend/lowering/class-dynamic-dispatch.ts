@@ -137,6 +137,15 @@ import {
 } from "./lower-stream.js";
 import { deletedPropertyNames, fixedFieldFamily } from "./js-class-fields.js";
 
+/** A receiver for a `%dyn.class.property` helper, whose parameter is DYN. A
+ * process stream's fd scalar boxes to the stream object Node hands the
+ * dynamic operation; every other value already has the representation the
+ * helper takes, and boxing it would mark class instances and records as
+ * crossing into untyped code. */
+function dynamicReceiver(value: IrExpr, loc: SrcLoc): IrExpr {
+  return value.type.kind === "procStream" ? { kind: "dynFrom", value, type: DYN, loc } : value;
+}
+
 /** The receiver local of a call rewritten for a getter-only name. */
 const GETTER_RECEIVER = "%dispatch.getter.receiver.";
 
@@ -231,6 +240,35 @@ const streamClassHasProperty = (sides: "r" | "w" | "rw", name: string): boolean 
         : name.startsWith("writable")
           ? sides !== "r"
           : true;
+
+/** SCRIPTC_CHECK_VIEW_ACCESSORS=1 checks every checked-view accessor table the
+ * pass installs: the class is boxed, each entry is a `get:` member with a
+ * distinct name, and its helper is rooted. The tables are ignored by programs
+ * today; the check keeps a later pruning pass from mistaking a malformed table
+ * for a reachable one. */
+const CHECK_VIEW_ACCESSORS = process.env["SCRIPTC_CHECK_VIEW_ACCESSORS"] === "1";
+
+export function checkViewAccessorTable(
+  className: string,
+  boxed: boolean,
+  entries: readonly { member: string; helper: string }[],
+  helperExists: (name: string) => boolean,
+): void {
+  if (!boxed)
+    throw new InternalCompilerError(`checked-view accessors for unboxed class ${className}`);
+  const seen = new Set<string>();
+  for (const { member, helper } of entries) {
+    if (!member.startsWith("get:"))
+      throw new InternalCompilerError(
+        `checked-view accessor ${className}.${member} is not a getter`,
+      );
+    if (seen.has(member))
+      throw new InternalCompilerError(`duplicate checked-view accessor ${className}.${member}`);
+    seen.add(member);
+    if (!helperExists(helper))
+      throw new InternalCompilerError(`checked-view accessor ${helper} is not a lifted function`);
+  }
+}
 
 /** `(instance) => string`, the string a class's inherited
  * Symbol.toStringTag getter answers, which the runtime reads for
@@ -3608,6 +3646,13 @@ export class ClassDynamicDispatch {
           changed = true;
         }
         if (entries.length > 0) current.def.viewAccessors = entries;
+        if (CHECK_VIEW_ACCESSORS)
+          checkViewAccessorTable(
+            current.def.name,
+            this.boxed.has(className),
+            entries,
+            (name) => lowerer.liftedFnNamed(name) !== undefined,
+          );
       }
       if (this.prototypeHelper && !this.prototypeClasses.has(className)) {
         this.prototypeClasses.add(className);
@@ -3951,16 +3996,23 @@ export class ClassDynamicDispatch {
           }
         }
       }
+      let root = info;
+      while (root.base && !root.base.def.runtime) root = root.base;
+      const track = (current: ClassInfo): void => {
+        current.def.tracksOwnFields = true;
+        current.subclasses.forEach(track);
+      };
+      // A statically typed read of one of the family's fields consults the
+      // bag (Lowerer.ownFieldBagReadable): the bag must record field
+      // presence whatever class this plan names, or the read would answer
+      // the prototype for a field that is still there. Asked before the
+      // bagClasses early return, since the read may lower in a later round.
+      if (!root.def.runtime && !root.base?.def.runtime && lowerer.ownFieldBagFamilies.has(root))
+        track(root);
       if (this.bagClasses.has(plan.key)) continue;
       this.bagClasses.add(plan.key);
       this.ensurePropertyBag(info);
       if (info.decl && isJsSourceFile(ts.getSourceFileOfNode(info.decl))) {
-        let root = info;
-        while (root.base && !root.base.def.runtime) root = root.base;
-        const track = (current: ClassInfo): void => {
-          current.def.tracksOwnFields = true;
-          current.subclasses.forEach(track);
-        };
         // Runtime-owned roots keep their dedicated property contracts. A
         // family whose fields all exist from construction and are never
         // deleted keeps a fixed layout, as TypeScript classes do.
@@ -5119,7 +5171,10 @@ export class ClassDynamicDispatch {
             args: reflect
               ? (reflectRead ?? reflectWrite)!.args
               : computedRead
-                ? [computedRead.value, indexKey ? indexKey.operand : computedRead.key]
+                ? [
+                    dynamicReceiver(computedRead.value, expr.loc),
+                    indexKey ? indexKey.operand : computedRead.key,
+                  ]
                 : (computedWrite ?? computedProbe)!.args,
             type: dispatch.fn.returnType,
             loc: expr.loc,

@@ -1606,25 +1606,149 @@ bool scr_dyn_builtin_instanceof(ScrDyn *value, double kind) {
   return found;
 }
 
+/* Every checked-dynamic kind whose value is a JavaScript object. Only the
+ * primitive and unit kinds (null, undefined, booleans, numbers, strings,
+ * bigints, symbols) are not. */
+static bool fn_object_kind(const ScrDyn *value) {
+  switch (value->kind) {
+  case SCR_DYN_OBJ:
+  case SCR_DYN_ARR:
+  case SCR_DYN_BYTES:
+  case SCR_DYN_FUNC:
+  case SCR_DYN_HANDLE:
+  case SCR_DYN_PROMISE:
+  case SCR_DYN_TYPED_REF:
+  case SCR_DYN_PROXY:
+    return true;
+
+  default:
+    return false;
+  }
+}
+
+/* Whether `value` is an object for OrdinaryHasInstance's non-object
+ * prototype check, and for a prototype slot (any object is a valid
+ * prototype). A typed reference of an absent slot is undefined to
+ * JavaScript, so it counts only when its view is an object. */
+static bool fn_value_is_object(ScrDyn *value) {
+  if (value->kind == SCR_DYN_TYPED_REF) {
+    ScrDyn *view = scr_dyn_typed_ref_materialize(value);
+    if (!view) return false; /* the materialization threw */
+    bool object = fn_object_kind(view);
+    scr_dyn_release(view);
+    return object;
+  }
+  return fn_object_kind(value);
+}
+
+/* The [[Prototype]] of a checked-dynamic object, +1, or NULL. `modelled`
+ * is false when the runtime has no prototype lowering for the native kind:
+ * the walk then knows only that every such object inherits Object.prototype.
+ * A genuine exception — a Proxy getPrototypeOf trap, the proxy invariant
+ * check, an island's V8 getter — stays pending; the caller propagates it.
+ * Nothing in this walk clears a pending exception. */
+static ScrDyn *fn_value_prototype(ScrDyn *value, bool *modelled) {
+  *modelled = true;
+  if (value->kind == SCR_DYN_BYTES) {
+    const char *name = scr_bytes_elem_name(value->v.bytes->elem);
+    ScrStr *text = scr_str_new(name, strlen(name));
+    ScrDyn *constructor = scr_bytes_constructor(text);
+    scr_str_release(text);
+    ScrDyn *prototype = constructor ? scr_dyn_fn_get(constructor, "prototype", 9) : NULL;
+    if (constructor) scr_dyn_release(constructor);
+    if (prototype) return prototype;
+    *modelled = false;
+    return NULL;
+  }
+  if (value->kind == SCR_DYN_PROMISE) return scr_dyn_object_prototype();
+  if (value->kind == SCR_DYN_HANDLE && !scr_ni_dyn_handle(value)) {
+    /* The handle classes the runtime models answer here; a tag without one
+     * has no dyn prototype lowering. No user code runs on this path, so an
+     * unmodelled tag is a walk boundary rather than a program error. */
+    ScrDyn *prototype = scr_dyn_handle_class_ops ? scr_dyn_handle_class_ops->prototype_of(value) : NULL;
+    if (prototype) return prototype;
+    if (value->v.handle.tag == SCR_DYNH_DATE && scr_dyn_date_proto_hook) {
+      prototype = scr_dyn_date_proto_hook();
+      if (prototype) return prototype;
+    }
+    if (value->v.handle.tag == SCR_DYNH_ARRAY_BUFFER && scr_dyn_array_buffer_proto_hook) {
+      prototype = scr_dyn_array_buffer_proto_hook();
+      if (prototype) return prototype;
+    }
+    if (scr_dyn_collection_proto_hook) {
+      prototype = scr_dyn_collection_proto_hook(value);
+      if (prototype) return prototype;
+    }
+    *modelled = false;
+    return NULL;
+  }
+  ScrDyn *prototype = scr_dyn_get_prototype(value);
+  if (!prototype && !scr_exc_pending()) *modelled = false;
+  return prototype;
+}
+
+/* OrdinaryHasInstance over a value that may be any object kind. The chain
+ * starts at the value's [[Prototype]] and ends at null. A typed reference
+ * answers through the view it materializes, which keeps the class's
+ * prototype identity on its chain. */
+static bool fn_chain_has(ScrDyn *value, ScrDyn *prototype) {
+  if (value->kind == SCR_DYN_TYPED_REF) {
+    ScrDyn *view = scr_dyn_typed_ref_materialize(value);
+    if (!view) return false; /* the materialization threw */
+    bool found = false;
+    if (fn_object_kind(view)) found = fn_chain_has(view, prototype);
+    scr_dyn_release(view);
+    return found;
+  }
+  if (!fn_object_kind(value)) return false;
+  bool modelled = true;
+  ScrDyn *current = fn_value_prototype(value, &modelled);
+  for (;;) {
+    if (!modelled) {
+      /* The chain cannot be followed past a native prototype the runtime
+       * does not model. Every object except a null-prototype one inherits
+       * Object.prototype, which is the one target still answerable. */
+      if (current) scr_dyn_release(current);
+      return scr_dyn_is_object_prototype(prototype);
+    }
+    /* A pending exception (a Proxy trap or its invariant check) is the
+     * test's own failure: it stays pending and reaches the caller. */
+    if (!current) return false;
+    if (current->kind == SCR_DYN_NULL || current->kind == SCR_DYN_UNDEF) {
+      scr_dyn_release(current);
+      return false;
+    }
+    if (scr_dyn_strict_eq(current, prototype)) {
+      scr_dyn_release(current);
+      return true;
+    }
+    ScrDyn *next = fn_object_kind(current) ? fn_value_prototype(current, &modelled) : NULL;
+    scr_dyn_release(current);
+    current = next;
+    if (!next && modelled) return false;
+  }
+}
+
 /* `value instanceof callee` for an untyped constructor function. */
 bool scr_dyn_function_instanceof(ScrDyn *value, ScrDyn *callee) {
   /* An island constructor answers through V8; only a program that links
    * the island units, which install the table, can hold one. */
   if (scr_ni_dyn_handle(callee)) return scr_ni_dyn_ops->instance_of(value, callee) == 1;
+  /* @@hasInstance wins over the callable check: an object can define the
+   * hook without being callable. */
+  int hooked = scr_dyn_has_instance_hook(value, callee);
+  if (hooked >= 0) return hooked == 1;
   if (!scr_dyn_is_callable(callee)) {
     static const char message[] = "Right-hand side of 'instanceof' is not callable";
     scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
     return false;
   }
-  int hooked = scr_dyn_has_instance_hook(value, callee);
-  if (hooked >= 0) return hooked == 1;
   ScrDyn *prototype = bc_get(callee, "prototype");
   if (!prototype) return false;
   bool found = false;
-  if (prototype->kind == SCR_DYN_OBJ || prototype->kind == SCR_DYN_ARR || prototype->kind == SCR_DYN_FUNC ||
-      prototype->kind == SCR_DYN_PROXY) {
-    found = bc_chain_has(value, prototype);
-  } else if (value->kind == SCR_DYN_OBJ || value->kind == SCR_DYN_ARR || value->kind == SCR_DYN_FUNC) {
+  if (fn_object_kind(prototype)) {
+    found = fn_chain_has(value, prototype);
+  } else if (fn_value_is_object(value)) {
     static const char message[] = "Function has non-object prototype 'undefined' in instanceof check";
     scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
   }

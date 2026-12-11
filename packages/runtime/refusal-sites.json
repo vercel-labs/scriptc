@@ -618,8 +618,8 @@
   "code": "SC2020"
  },
  {
-  "file": "scr_error.c",
-  "function": "scr_error_stack",
+  "file": "scr_exception.c",
+  "function": "scr_error_prepare_stack_trace_refuse",
   "message": "Error.prepareStackTrace as a formatter is not supported yet (native stacks are formatted without calling the program's function)",
   "code": "SC2020"
  },
@@ -853,7 +853,13 @@
  },
  {
   "file": "scr_http2.c",
-  "function": "scr_h2_settings_validate",
+  "function": "scr_h2_settings_custom_settings",
+  "message": "HTTP/2 customSettings are not supported yet",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_http2.c",
+  "function": "scr_h2_settings_guard_snapshot",
   "message": "HTTP/2 customSettings are not supported yet",
   "code": "SC2020"
  },
@@ -1081,6 +1087,12 @@
  },
  {
   "file": "scr_json.c",
+  "function": "scr_dyn_get_prototype_unsupported",
+  "message": "Object.getPrototypeOf on this value is not supported yet",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_json.c",
   "function": "scr_dyn_class_integrity_fence",
   "message": " of an object held in an untyped value is not supported yet",
   "code": "SC2020"
@@ -1231,13 +1243,13 @@
  },
  {
   "file": "scr_json.c",
-  "function": "scr_dyn_define_property",
+  "function": "scr_dyn_define_property_impl",
   "message": "Object.defineProperty on a numeric property of a native array is not supported yet",
   "code": "SC2020"
  },
  {
   "file": "scr_json.c",
-  "function": "scr_dyn_define_property",
+  "function": "scr_dyn_define_property_impl",
   "message": "Object.defineProperty on an array index or length is not supported yet",
   "code": "SC2020"
  },
@@ -1249,13 +1261,13 @@
  },
  {
   "file": "scr_json.c",
-  "function": "scr_dyn_object_tag",
+  "function": "scr_dyn_object_tag_body",
   "message": "Object.prototype.toString of this iterator is not supported yet",
   "code": "SC2020"
  },
  {
   "file": "scr_json.c",
-  "function": "scr_dyn_object_tag",
+  "function": "scr_dyn_object_tag_body",
   "message": "Object.prototype.toString.call on this checked-dynamic kind is not supported yet",
   "code": "SC2020"
  },
@@ -2088,6 +2100,12 @@
   "code": "SC2020"
  },
  {
+  "file": "scr_urlpattern.c",
+  "function": "ws_invoke",
+  "message": "This URLPattern method is not implemented",
+  "code": "SC2020"
+ },
+ {
   "file": "scr_util_callable.c",
   "function": "scr_util_inherits",
   "message": "util.inherits over class constructors has no lowering; declare the subclass with extends",
@@ -2209,13 +2227,13 @@
  },
  {
   "file": "scr_worker_events.c",
-  "function": "scr_worker_new_options",
+  "function": "scr_worker_option_read",
   "message": "Worker option accessors are not supported yet",
   "code": "SC2020"
  },
  {
   "file": "scr_worker_events.c",
-  "function": "scr_worker_new_options",
+  "function": "scr_worker_options_supported",
   "message": "This Worker constructor option is not supported yet",
   "code": "SC2020"
  },

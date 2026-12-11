@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/fixtures/npm/cases/zod4-to-json-schema/main.ts"
+ ],
+ "diags": []
+}

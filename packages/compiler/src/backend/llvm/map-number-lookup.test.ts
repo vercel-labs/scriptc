@@ -357,7 +357,22 @@ function sizeFixture(): IrModule {
         returnType: map,
         loc,
         locals,
-        body: [{ kind: "return", value: ref("map", map), loc }],
+        // Two arms read the parameter, so neither is its last use and the
+        // result owns a retained copy (the inline retain path).
+        body: [
+          {
+            kind: "return",
+            value: {
+              kind: "ternary",
+              cond: { kind: "boolLit", value: true, type: BOOL, loc },
+              then: ref("map", map),
+              else_: ref("map", map),
+              type: map,
+              loc,
+            },
+            loc,
+          },
+        ],
       },
     ],
   };

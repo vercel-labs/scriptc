@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/set-child-process-als-store-cycle/main.ts"
+ ],
+ "diags": []
+}

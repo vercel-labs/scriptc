@@ -1,4 +1,4 @@
-import type { IrExpr, IrStmt } from "../../ir/ir.js";
+import { isRefCounted, type IrExpr, type IrStmt } from "../../ir/ir.js";
 import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
 
 /** The only read of an owned binding in the last statement of its extent,
@@ -24,6 +24,31 @@ export function lastUseRead(
   return lastUse(stmts, index, localId, rebound)?.read ?? null;
 }
 
+/** The read that moves a binding out, either into a store or through a
+ * return (see storedLastUseRead and movedReturnRead). */
+export function movedLastUseRead(
+  stmts: readonly IrStmt[],
+  index: number,
+  localId: string,
+  rebound = false,
+): IrExpr | null {
+  const use = lastUse(stmts, index, localId, rebound);
+  return use !== null && (use.stored || use.returned) ? use.read : null;
+}
+
+/** The read that moves a binding out through a return: the value is the
+ * binding itself, or an ownership-passing conversion of it. Its owner hands
+ * the reference to the callee, which hands it back as the result. */
+export function movedReturnRead(
+  stmts: readonly IrStmt[],
+  index: number,
+  localId: string,
+  rebound = false,
+): IrExpr | null {
+  const use = lastUse(stmts, index, localId, rebound);
+  return use !== null && use.returned ? use.read : null;
+}
+
 /** Stores that keep a moved value: the read is the stored value of a field,
  * record or element store, a record literal field, or a pushed element. */
 export function storedLastUseRead(
@@ -41,11 +66,56 @@ function lastUse(
   index: number,
   localId: string,
   rebound: boolean,
-): { read: IrExpr; stored: boolean } | null {
+): { read: IrExpr; stored: boolean; returned: boolean } | null {
   const { extent, derived } = extentOf(stmts, index, localId, rebound);
   const last = extent[extent.length - 1];
   if (last === undefined) return null;
   return lastUseIn(last, localId, derived);
+}
+
+/** The value a move passes through without copying a reference: a union
+ * wrap (for a nullable-pointer union the payload pointer IS the union
+ * value), an identity union retype, or an up/down cast of a reference. */
+function movedValue(v: IrExpr): IrExpr {
+  let at = v;
+  for (;;) {
+    if (at.kind === "unionWrap") {
+      at = at.value;
+      continue;
+    }
+    if (at.kind === "unionRetype" && isRefCounted(at.value.type)) {
+      at = at.value;
+      continue;
+    }
+    if ((at.kind === "upcast" || at.kind === "downcast") && isRefCounted(at.value.type)) {
+      at = at.value;
+      continue;
+    }
+    return at;
+  }
+}
+
+/** Every `return` of the binding itself, through the ownership-passing
+ * conversions above. A return moves the reference on its branch; other
+ * branches still own their own. */
+export function returnMoveReads(stmts: readonly IrStmt[], localId: string): IrExpr[] {
+  const reads: IrExpr[] = [];
+  const visit = (s: IrStmt): boolean => {
+    // A return's value is evaluated before a pending finally runs, and the
+    // finally can read the binding after the move cleared its slot. Keep
+    // every binding a try statement mentions.
+    if (s.kind === "tryCatch") return true;
+    if (s.kind === "return" && s.value !== null) {
+      const value = movedValue(s.value);
+      if (value.kind === "varRef" && value.localId === localId) {
+        reads.push(value);
+        return true;
+      }
+    }
+    return everyStmtChild(s, () => true, visit);
+  };
+  for (const s of stmts) visit(s);
+  return reads;
 }
 
 /** The binding's read in `last`, the last statement of its extent, whose derived bindings are `derived`. */
@@ -53,13 +123,21 @@ function lastUseIn(
   last: IrStmt,
   localId: string,
   derived: ReadonlySet<string>,
-): { read: IrExpr; stored: boolean } | null {
-  const state: { read: IrExpr | null; stored: boolean; ok: boolean } = {
+): { read: IrExpr; stored: boolean; returned: boolean } | null {
+  const state: { read: IrExpr | null; stored: boolean; returned: boolean; ok: boolean } = {
     read: null,
     stored: false,
+    returned: false,
     ok: true,
   };
   const isRead = (e: IrExpr): boolean => e.kind === "varRef" && e.localId === localId;
+  /** The value a store keeps, through casts and conversions that pass a
+   * reference along instead of copying it: a union wrap moves a refcounted
+   * payload into the union (for a nullable-pointer union the payload
+   * pointer IS the union value), an up/down cast retypes it in place, and
+   * a union retype hands the operand's reference to the result. A read the
+   * store makes through one of these is still a stored read, so the
+   * binding can move its reference into the destination. */
   const stmt = (s: IrStmt): boolean => {
     if (!state.ok) return false;
     if ((s.kind === "varDecl" || s.kind === "assign") && derived.has(s.localId)) {
@@ -78,13 +156,17 @@ function lastUseIn(
     }
     if (
       (s.kind === "fieldSet" || s.kind === "recordSet" || s.kind === "arraySet") &&
-      isRead(s.value)
+      isRead(movedValue(s.value))
     )
       state.stored = true;
     return everyStmtChild(s, expr, stmt);
   };
   const expr = (e: IrExpr): boolean => {
     if (!state.ok) return false;
+    // Every read counts, tests included: a move clears the binding's slot,
+    // and a later tag or identity test in the same statement would reload
+    // the cleared slot (evaluating record fields in order, for example).
+    // The consuming read must be the binding's last read on every path.
     if (isRead(e)) {
       if (state.read !== null) state.ok = false;
       else state.read = e;
@@ -95,15 +177,19 @@ function lastUseIn(
     } else if (e.kind === "closure" || e.kind === "classRef") {
       for (const id of e.captures ?? []) if (derived.has(id)) state.ok = false;
     } else if (e.kind === "recordLit") {
-      if (e.fields.some((f) => isRead(f.value))) state.stored = true;
+      if (e.fields.some((f) => isRead(movedValue(f.value)))) state.stored = true;
     } else if (e.kind === "arrIntrinsic" && e.method === "push") {
-      if (e.args.some(isRead)) state.stored = true;
+      if (e.args.some((a) => isRead(movedValue(a)))) state.stored = true;
     }
     if (!state.ok) return false;
     return everyExprChild(e, expr, stmt);
   };
   stmt(last);
-  return state.ok && state.read !== null ? { read: state.read, stored: state.stored } : null;
+  if (state.ok && last.kind === "return" && last.value !== null && isRead(movedValue(last.value)))
+    state.returned = true;
+  return state.ok && state.read !== null
+    ? { read: state.read, stored: state.stored, returned: state.returned }
+    : null;
 }
 
 /** The statements of a block during which a binding declared at
@@ -236,6 +322,33 @@ export class BodyLastUses {
     if (last < 0) return null;
     const use = lastUseIn(this.stmts[last]!, localId, derived);
     return use !== null && use.stored ? use.read : null;
+  }
+
+  /** What `movedLastUseRead(stmts, -1, localId, true)` answers: a stored
+   * read or one the last statement returns. */
+  movedRead(localId: string): IrExpr | null {
+    const use = this.lastUse(localId);
+    return use !== null && (use.stored || use.returned) ? use.read : null;
+  }
+
+  private lastUse(localId: string): { read: IrExpr; stored: boolean; returned: boolean } | null {
+    const derived = new Set<string>([localId]);
+    const queue = [localId];
+    while (queue.length > 0) {
+      for (const target of this.definedFrom.get(queue.pop()!) ?? [])
+        if (!derived.has(target)) {
+          derived.add(target);
+          queue.push(target);
+        }
+    }
+    let last = -1;
+    for (let i = this.mentions.length - 1; i >= 0 && last < 0; i--)
+      for (const id of derived)
+        if (this.mentions[i]!.has(id)) {
+          last = i;
+          break;
+        }
+    return last < 0 ? null : lastUseIn(this.stmts[last]!, localId, derived);
   }
 
   /** Adds the bindings `s` mentions to `into`, and records the definitions in it. */

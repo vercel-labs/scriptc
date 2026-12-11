@@ -1,0 +1,8 @@
+{
+ "order": [
+  "<repo>/tests/corpus/prototype-augmented-interface-members/widget.ts",
+  "<repo>/tests/corpus/prototype-augmented-interface-members/augmentation.ts",
+  "<repo>/tests/corpus/prototype-augmented-interface-members/main.ts"
+ ],
+ "diags": []
+}

@@ -709,7 +709,7 @@ describe("package shims", () => {
     // reaches the proxy, a line break in a token or a header fails the
     // request before the proxy is dialed, and an https origin's certificate
     // is checked against the origin's name.
-    expect(cellsAgainst(undici, expected)).toEqual({ same: 43, refused: 13, different: [] });
+    expect(cellsAgainst(undici, expected)).toEqual({ same: 46, refused: 11, different: [] });
     expect(expected).toContain(
       "uri with an IPv6 literal: 200 origin GET /p | proxy saw CONNECT 127.0.0.1:PORT HTTP/1.1 / host: [::1]:PORT / connection: close",
     );
@@ -719,6 +719,63 @@ describe("package shims", () => {
     expect(expected).toContain(
       "tls, certificate of the proxy's address: threw Error ERR_TLS_CERT_ALTNAME_INVALID",
     );
+  }, 180_000);
+
+  test("undici5: requestTls's TLS settings reach the origin dial through a proxy", async () => {
+    const { dir, binary } = await buildInCase("undici5", "undici5-proxy-agent-tls-options.ts");
+    cpSync(join(shimFixtures, "tls"), join(dir, "tls"), { recursive: true });
+    // The origin demands a client certificate, and the version bound must
+    // reach the dial: Node 24 with undici 5.29 answers both, and so does
+    // the built-in one.
+    const expected = await run(process.execPath, [join(dir, "main.ts")], dir);
+    expect(expected).toContain("client certificate: 200 mutual GET /m");
+    expect(expected).toContain("version bound: 200 version TLSv1.2");
+    expect(expected).toContain("version default: 200 version TLSv1.3");
+    // `ciphers` splits into a TLS 1.2 list and (for its TLS_ names) the TLS
+    // 1.3 suites, so a TLS 1.2-only name still negotiates TLS 1.3 and a
+    // TLS-1.3-only list narrows the TLS 1.3 suites. `ciphersuites` is not a
+    // tls.connect option and is ignored.
+    expect(expected).toContain("cipher TLS 1.2 only: 200 version TLSv1.3");
+    expect(expected).toContain("cipher empty: 200 version TLSv1.3");
+    expect(expected).toContain("cipher keyword: 200 version TLSv1.3");
+    expect(expected).toContain("cipher CBC name: 200 version TLSv1.2");
+    expect(expected).toContain("ciphersuites TLS 1.3: 200 version TLSv1.3");
+    // A list naming no suite rejects the request with Node's error rather
+    // than escaping the tunnel's socket handler.
+    expect(expected).toContain("cipher no match: threw Error ERR_SSL_NO_CIPHER_MATCH");
+    // Removing from an empty list, a whitespace-only list, and a control
+    // character are the dial's own rejections, each with Node's error text.
+    expect(expected).toContain(
+      "cipher removal only: threw Error ERR_SSL_NO_CIPHER_MATCH: error:0A0000B9:SSL routines::no cipher match",
+    );
+    expect(expected).toContain(
+      "cipher spaces: threw Error ERR_SSL_NO_CIPHER_MATCH: error:0A0000B9:SSL routines::no cipher match",
+    );
+    expect(expected).toContain(
+      "cipher tab: threw Error ERR_SSL_INVALID_COMMAND: error:0A000118:SSL routines::invalid command",
+    );
+    // `ciphersuites` is not a tls.connect option: Node ignores it entirely,
+    // whatever it names, so the dial still answers.
+    expect(expected).toContain("ciphersuites unknown: 200 version TLSv1.3");
+    expect(expected).toContain("ciphersuites TLS 1.2 name: 200 version TLSv1.3");
+    expect(expected).toContain("ciphersuites removal: 200 version TLSv1.3");
+    // A separators-only string is Node's invalid-argument TypeError; a
+    // TLS-1.3-only list under a TLS 1.2 bound leaves nothing to negotiate.
+    expect(expected).toContain(
+      "cipher colon only: threw TypeError ERR_INVALID_ARG_VALUE: The property 'options.ciphers' is invalid. Received [ '', '' ]",
+    );
+    expect(expected).toContain(
+      "cipher TLS 1.3 only max 1.2: threw Error ERR_SSL_NO_CIPHERS_AVAILABLE",
+    );
+    expect(await run(binary, [], dir)).toBe(expected);
+  }, 180_000);
+
+  test("undici5: requestTls.checkServerIdentity pins the origin's certificate through a proxy", async () => {
+    const { dir, binary } = await buildInCase("undici5", "undici5-proxy-agent-pinning.ts");
+    cpSync(join(shimFixtures, "tls"), join(dir, "tls"), { recursive: true });
+    const expected = await run(process.execPath, [join(dir, "main.ts")], dir);
+    expect(expected).toContain("threw pin rejected");
+    expect(await run(binary, [], dir)).toBe(expected);
   }, 180_000);
 
   // The global RequestInit a program holds, spread whole into the package's

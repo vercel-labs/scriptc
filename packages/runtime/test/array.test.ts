@@ -24,6 +24,7 @@ beforeAll(async () => {
     bin,
     join(testDir, "test_array.c"),
     join(testDir, "../src/scr_array.c"),
+    join(testDir, "../src/scr_context.c"),
     // The typed join of an array of strings, an optional unit.
     join(testDir, "../src/scr_arr_join_str.c"),
     join(testDir, "../src/scr_arena.c"),

@@ -2361,6 +2361,11 @@ const RUNTIME_FEATURE_RULES = {
       "str.fromBytesRaw",
       "str.toBytesRaw",
     ],
+  /** Decimal digit forms for Go/Python float formatting
+   * (scr_float_digits.c): the four num.* digit calls. Absent for every
+   * TypeScript program, which formats through num.toFixed/toExponential. */
+  floatDigits: rule({
+    fns: ["num.f64ShortestDigits", "num.f32ShortestDigits", "num.f64FixedEven", "num.f64ExpEven"],
   }),
   /** Buffer.prototype methods called on checked-dynamic values
    * (scr_bytes_dyn.c). */
@@ -3372,6 +3377,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     dynBufferMembers: false,
     genReceiver: false,
     stringCodepoints: false,
+    floatDigits: false,
     bufferPrototypeObject: false,
     inspectFunctionValue: false,
     fsPathValue: false,

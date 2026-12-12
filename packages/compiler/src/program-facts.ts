@@ -135,7 +135,7 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
       "the mapping of the boxed interface types (`String`, `Number`, `Boolean`) to the checked-dynamic value",
     narrower: "a per-value wrapper tag; closed-world today",
     tracked: "designs/t262-primitive-wrappers",
-    lowererFields: ["createsWrappers"],
+    lowererFields: ["createsWrappers", "wrapperKinds"],
   },
   {
     name: "typed-web-streams",

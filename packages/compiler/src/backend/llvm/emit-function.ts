@@ -49,6 +49,7 @@ import { INT32_RANGE, analyzeIntegerRangeFacts } from "../../ir/integer-ranges.j
 import { beginLoopEntryVersions } from "./loop-entry-versions.js";
 import { findBytesBounds, hasInvalidNaNGet } from "./bytes-bounds.js";
 import { findInt32Locals } from "./int32-locals.js";
+import { findFloatLocals } from "./float-locals.js";
 import { findIntegerViews } from "./integer-views.js";
 import {
   mangleArgPack,
@@ -402,6 +403,19 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
       : null;
   emitter.int32Locals = int32Locals?.locals ?? new Map();
   emitter.int32LocalWrites = int32Locals?.values ?? new Set();
+  const floatLocals =
+    emitter.debug === null
+      ? findFloatLocals(
+          fn,
+          new Set([
+            ...emitter.lazyCaptureBoxes.keys(),
+            ...emitter.doubleCopies(fn),
+            ...emitter.int32Locals.keys(),
+          ]),
+        )
+      : null;
+  emitter.floatLocals = floatLocals?.locals ?? new Set();
+  emitter.floatLocalWrites = floatLocals?.values ?? new Set();
   const localizedGlobals = new Set<string>();
   for (const global of initializerLocals) {
     if (!emitter.int32Locals.has(global.id)) continue;
@@ -496,8 +510,8 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
   const paramIds = new Set(fn.params.map((p) => p.localId));
   if (emitter.debug === null) {
     for (const id of findIntegerViews(numericFn, emitter.nodeIndex)) {
-      // An i32 slot is its own view.
-      if (emitter.int32Locals.has(id)) continue;
+      // An i32 slot is its own view; a float slot keeps no integer.
+      if (emitter.int32Locals.has(id) || emitter.floatLocals.has(id)) continue;
       const slot = B.slot();
       B.entryAllocas.push(
         `${slot} = alloca i32 ; integer view ${llvmCommentText(emitter.numericLocals.get(id)!.name)}`,
@@ -558,7 +572,9 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
         ? "ptr"
         : emitter.int32Locals.has(local.id)
           ? "i32"
-          : emitter.llType(local.type);
+          : emitter.floatLocals.has(local.id)
+            ? "float"
+            : emitter.llType(local.type);
     B.entryAllocas.push(
       `%${mangleLocal(local.id)} = alloca ${slotTy} ; ${llvmCommentText(local.name)}`,
     );

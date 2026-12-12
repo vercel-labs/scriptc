@@ -39,6 +39,7 @@ const features = {
   genReceiver: false,
   recordSourceGet: false,
   stringCodepoints: false,
+  floatDigits: false,
   arrJoinStr: false,
   eventsOnceSignal: false,
   mime: false,

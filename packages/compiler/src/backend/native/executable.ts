@@ -206,6 +206,8 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unit((u) => u.opts.recordSourceGet === true, "scr_record_source_get.c"),
   // Code-point and raw-byte string operations (scr_str_cp.c).
   unit((u) => u.opts.stringCodepoints === true, "scr_str_cp.c"),
+  // Decimal digit forms for float formatting (scr_float_digits.c).
+  unit((u) => u.opts.floatDigits === true, "scr_float_digits.c"),
   // The join of an array of strings (scr_arr_join_str.c).
   unit((u) => u.opts.arrJoinStr === true, "scr_arr_join_str.c"),
   unit((u) => u.opts.copying, "scr_copying.c"),

@@ -183,6 +183,18 @@ Twelve additive `core-static` `libCall`s serve producers whose strings are UTF-8
 | `str.toBytesRaw(string)` | Raw byte copy into a fresh `bytes<u8>` (Go `[]byte(string)`). |
 
 The runtime unit is optional: a module that calls none of them links none of `scr_str_cp.c`.
+## Float digit helpers
+
+Four additive `libCall`s format floating-point values the way Go's `fmt` and Python's `format` do. They are part of `core-static`, and a compiler that lacks them refuses them with `SC3012`:
+
+| `libCall` | Result |
+| --- | --- |
+| `num.f64ShortestDigits(f64)` | The shortest decimal digits that round-trip, as `"[-]<digits>e<exp>"` (`"1e-1"`, `"1234e1"`, `"0"`, `"-0"`, `"Inf"`, `"NaN"`). |
+| `num.f32ShortestDigits(f64)` | The same form after rounding to IEEE-754 binary32 first. |
+| `num.f64FixedEven(f64, digits)` | `digits` (0..325) fraction digits, rounded half-to-even on the exact binary value. |
+| `num.f64ExpEven(f64, digits)` | Scientific form `"d.ddde+EE"` with at least two exponent digits, rounded half-to-even on the exact binary value. |
+
+The two half-to-even forms differ from the ECMAScript `toFixed`/`toExponential` calls, which round ties away from zero. The runtime unit is optional: a module that calls none of them links none of `scr_float_digits.c`.
 
 ## Fail closed
 

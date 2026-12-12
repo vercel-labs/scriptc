@@ -89,6 +89,8 @@ export interface EarlyLibraryNativeFeatures {
   recordSourceGet?: boolean;
   /** Code-point and raw-byte string operations (scr_str_cp.c). */
   stringCodepoints?: boolean;
+  /** Decimal digit forms for float formatting (scr_float_digits.c). */
+  floatDigits?: boolean;
   /** A join of an array of strings (scr_arr_join_str.c). Absent (false)
    * otherwise. */
   arrJoinStr?: boolean;

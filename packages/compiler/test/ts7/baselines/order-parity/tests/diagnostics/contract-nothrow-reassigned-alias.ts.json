@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/diagnostics/contract-nothrow-reassigned-alias.ts"
+ ],
+ "diags": []
+}

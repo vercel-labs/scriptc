@@ -77,6 +77,25 @@ import {
 import { planInlineArrays } from "../ir/inline-arrays.js";
 import { checkInlineArraySources } from "../ir/inline-array-sources.js";
 
+type FlowState = Set<IrExpr>;
+interface FlowExit {
+  label: string | undefined;
+  state: FlowState;
+}
+/** A statement's outgoing state and the break/continue edges it leaves for
+ * an enclosing construct to consume (or pass on). */
+interface FlowOut {
+  state: FlowState;
+  breaks: FlowExit[];
+  continues: FlowExit[];
+}
+
+function unionStates(...states: readonly FlowState[]): FlowState {
+  const out: FlowState = new Set();
+  for (const state of states) for (const value of state) out.add(value);
+  return out;
+}
+
 /** The largest array index: 2^32 - 2 (ECMA-262 array index). */
 const MAX_ARRAY_INDEX = 2 ** 32 - 2;
 
@@ -86,6 +105,8 @@ export interface ContractCheckResult {
    * (SC6105). */
   warnings: ScrDiagnostic[];
   contracts: IrContracts | null;
+  /** Statements visited by the reaching-write origin walk. */
+  flowVisits: number;
 }
 
 /** Walk every expression and statement of a function body, parents first. */
@@ -102,6 +123,23 @@ function walk(
     return everyStmtChild(s, expr, stmt);
   };
   for (const s of body) stmt(s);
+}
+
+/** One call the value crosses on its way to the widened parameter. */
+interface WideningHop {
+  /** The function called there, as the diagnostic displays it. */
+  name: string;
+  loc: SrcLoc;
+}
+
+/** Where a widened parameter's possibly-missing value comes from: the
+ * originating expression (or callback parameter), with the calls that
+ * carried it there, outermost last. */
+interface WideningOriginValue {
+  /** A plain-words phrase naming the origin, without its location. */
+  describe: string;
+  loc: SrcLoc;
+  hops: WideningHop[];
 }
 
 /** Whether two expressions name the same storage place (`xs`, `this.rows`,
@@ -190,6 +228,14 @@ function baseName(file: string): string {
   return slash >= 0 ? file.slice(slash + 1) : file;
 }
 
+let lastFlowVisitCount = 0;
+
+/** Statements visited by the most recent contract check's origin flow walk
+ * (a linearity assertion for the compiler tests). */
+export function lastContractFlowVisits(): number {
+  return lastFlowVisitCount;
+}
+
 export function checkContracts(
   mod: IrModule,
   annotations: ContractAnnotations,
@@ -197,7 +243,9 @@ export function checkContracts(
 ): ContractCheckResult {
   // Range proofs are keyed by node identity: check the module emission sees.
   const checker = new ContractChecker(unshareNodes(mod), annotations, sourceTexts);
-  return checker.run();
+  const result = checker.run();
+  lastFlowVisitCount = result.flowVisits;
+  return result;
 }
 
 class ContractChecker {
@@ -214,6 +262,8 @@ class ContractChecker {
   private readonly contracts: IrContracts = {};
   /** Whether any verified fact was recorded. */
   private recorded = false;
+  /** Statements visited by the reaching-write walk (tests bound it). */
+  private flowVisits = 0;
 
   constructor(
     readonly mod: IrModule,
@@ -262,6 +312,10 @@ class ContractChecker {
 
   displayName(fnName: string): string {
     const fn = this.functions.get(fnName);
+    // A function in another module is named `%m<id>.<source name>`: its name
+    // in the source is the readable one, never the module id.
+    if (/^%m\d+\./.test(fnName) && fn?.sourceName !== undefined && fn.sourceName !== "<anonymous>")
+      return fn.sourceName;
     const method = /^%(.*)\.([^.]+)$/.exec(fnName);
     if (method && !fnName.startsWith("%fn") && !fnName.startsWith("%init")) {
       const cls = this.classes.get(method[1]!);
@@ -300,35 +354,492 @@ class ContractChecker {
    * safe: the frontend compiles a parameter as `T | undefined` (or null)
    * when a caller can pass a missing value, typically a non-null asserted
    * element read `xs[i]!`, so the TypeError Node raises inside the callee
-   * happens there too. Names the parameter and the first such call. */
+   * happens there too. Names the originating site the value comes from,
+   * following the calls that pass it along (a value read in a callback
+   * reaches a helper, then the function being checked). */
   private widenedParams(fnName: string | undefined): string {
     const fn = fnName === undefined ? undefined : this.functions.get(fnName);
     if (fn === undefined) return "";
-    const nullable = (t: IrType): boolean =>
+    const params = fn.params.filter((p) => this.isNullableType(p.type));
+    if (params.length === 0) return "";
+    const p = params[0]!;
+    const index = fn.params.indexOf(p);
+    const origin = this.wideningOrigin(fn, index);
+    let because = "";
+    if (origin !== null) {
+      const through =
+        origin.hops.length > 0
+          ? `, through ${origin.hops.map((h) => `'${h.name}' at ${this.where(h.loc)}`).join(" and ")}`
+          : "";
+      because = `: a value that can be missing reaches it from ${origin.describe} at ${this.where(origin.loc)}${through}`;
+    } else {
+      let site: SrcLoc | null = null;
+      for (const caller of this.mod.functions) {
+        if (site !== null) break;
+        walk(caller.body, {
+          expr: (e) => {
+            if (site !== null || e.kind !== "call" || e.callee !== fn.name) return;
+            const arg = e.args[index];
+            if (arg !== undefined && this.isNullableType(arg.type)) site = arg.loc;
+          },
+        });
+      }
+      if (site !== null) because = `: the argument at ${this.where(site)} can be missing`;
+    }
+    return ` (parameter '${p.name}' is compiled as ${this.typeText(p.type)}${because})`;
+  }
+
+  private isNullableType(t: IrType): boolean {
+    return (
       t.kind === "undefinedT" ||
       t.kind === "nullT" ||
       (t.kind === "union" &&
         this.mod.unions
           ?.find((u) => u.id === t.unionId)
-          ?.arms.some((a) => a.kind === "undefinedT" || a.kind === "nullT") === true);
-    const params = fn.params.filter((p) => nullable(p.type));
-    if (params.length === 0) return "";
-    const p = params[0]!;
-    const index = fn.params.indexOf(p);
-    let site: SrcLoc | null = null;
+          ?.arms.some((a) => a.kind === "undefinedT" || a.kind === "nullT") === true)
+    );
+  }
+
+  /** A write of a non-nullish literal cannot be the value that is missing:
+   * `alias = "fallback"` in a guard arm only replaces the absent value. */
+  private isNonMissingLiteral(value: IrExpr): boolean {
+    const inner = value.kind === "unionWrap" ? value.value : value;
+    return inner.kind === "strLit" || inner.kind === "numLit" || inner.kind === "boolLit";
+  }
+
+  /** The value that made `fn`'s parameter `index` admit undefined, traced
+   * back through the calls that pass it along: the parameter's declaration
+   * when a callback supplies it, otherwise the expression or local write
+   * that reaches the originating site. */
+  private wideningOrigin(
+    fn: IrFunction,
+    index: number,
+    depth = 0,
+    visited = new Set<string>(),
+  ): WideningOriginValue | null {
+    if (depth > 6 || visited.has(fn.name)) return null;
+    visited.add(fn.name);
+    let origin: WideningOriginValue | null = null;
     for (const caller of this.mod.functions) {
-      if (site !== null) break;
+      if (origin !== null) break;
       walk(caller.body, {
         expr: (e) => {
-          if (site !== null || e.kind !== "call" || e.callee !== fn.name) return;
+          if (origin !== null || e.kind !== "call" || e.callee !== fn.name) return;
           const arg = e.args[index];
-          if (arg !== undefined && nullable(arg.type)) site = arg.loc;
+          if (arg === undefined || !this.isNullableType(arg.type)) return;
+          origin = this.originFromArgument(caller, e, arg, fn, index, depth, visited);
         },
       });
     }
-    const name = p.name;
-    const because = site !== null ? `: the argument at ${this.where(site)} can be missing` : "";
-    return ` (parameter '${name}' is compiled as ${this.typeText(p.type)}${because})`;
+    return origin;
+  }
+
+  private originFromArgument(
+    caller: IrFunction,
+    call: IrExpr & { kind: "call" },
+    arg: IrExpr,
+    fn: IrFunction,
+    index: number,
+    depth: number,
+    visited: Set<string>,
+  ): WideningOriginValue {
+    const hop: WideningHop = { name: this.displayName(fn.name), loc: call.loc };
+    if (arg.kind === "varRef") {
+      const parameterIndex = caller.params.findIndex((p) => p.localId === arg.localId);
+      if (parameterIndex >= 0) {
+        const parameter = caller.params[parameterIndex]!;
+        const parameterLoc = this.localSourceLoc(caller, parameter.localId) ?? caller.loc;
+        if (this.isCallbackFunction(caller)) {
+          const callback = this.callbackParameterOrigin(caller, parameter.localId, hop);
+          if (callback !== null) return callback;
+        }
+        if (depth < 6) {
+          const sub = this.wideningOrigin(caller, parameterIndex, depth + 1, new Set(visited));
+          if (sub !== null) {
+            sub.hops.push(hop);
+            return sub;
+          }
+        }
+        return {
+          describe: `the parameter '${parameter.name}' of '${this.displayName(caller.name)}'`,
+          loc: parameterLoc,
+          hops: [hop],
+        };
+      }
+      const reaching = this.reachingValues(caller, arg.localId, call.loc).filter(
+        (value) => !this.isNonMissingLiteral(value),
+      );
+      // One write that can be missing names the origin. None, or several,
+      // means the local alone does not prove where the value came from: name
+      // the argument at this call instead of guessing.
+      if (reaching.length !== 1)
+        return { describe: `the argument '${this.text(arg.loc)}'`, loc: arg.loc, hops: [] };
+      {
+        const value = reaching[0]!;
+        // A local copy of a callback parameter carries its value: name the
+        // callback parameter, not the copy. The copy may re-tag the value
+        // into the widened union first. A copy of an ordinary parameter
+        // carries the value that reached that parameter, so follow it on.
+        const carried = value.kind === "unionWrap" ? value.value : value;
+        if (carried.kind === "varRef") {
+          if (this.isCallbackFunction(caller)) {
+            const callback = this.callbackParameterOrigin(caller, carried.localId, hop);
+            if (callback !== null) return callback;
+          }
+          const parameterIndex = caller.params.findIndex((p) => p.localId === carried.localId);
+          if (parameterIndex >= 0 && depth < 6) {
+            const sub = this.wideningOrigin(caller, parameterIndex, depth + 1, new Set(visited));
+            if (sub !== null) {
+              sub.hops.push(hop);
+              return sub;
+            }
+          }
+        }
+        return { ...this.describeOriginExpression(value), hops: [hop] };
+      }
+    }
+    return { ...this.describeOriginExpression(arg), hops: [hop] };
+  }
+
+  /** How the message names an originating expression, in plain words. */
+  private describeOriginExpression(e: IrExpr): { describe: string; loc: SrcLoc } {
+    const text = this.text(e.loc);
+    switch (e.kind) {
+      case "arrayGet":
+      case "arrayState":
+        return { describe: `the element read '${text}'`, loc: e.loc };
+      case "fieldGet":
+      case "recordGet":
+        return { describe: `the property read '${text}'`, loc: e.loc };
+      case "call":
+        // An array's optional element read lowers to the interned helper
+        // (`%arr.idxOr...`); the source names the read.
+        if (e.callee.startsWith("%arr."))
+          return { describe: `the element read '${text}'`, loc: e.loc };
+        return { describe: `the result of the call '${text}'`, loc: e.loc };
+      case "callValue":
+      case "dynCall":
+      case "dynInvoke":
+        return { describe: `the result of the call '${text}'`, loc: e.loc };
+      default:
+        return { describe: `the value '${text}'`, loc: e.loc };
+    }
+  }
+
+  /** The source location of a parameter or local binding. */
+  private localSourceLoc(fn: IrFunction, localId: string): SrcLoc | null {
+    return fn.locals.find((l) => l.id === localId)?.source?.loc ?? null;
+  }
+
+  /** The writes to `localId` that can reach a use at `before` in `fn`. The
+   * walk follows the IR's control flow, so a write in a branch that cannot
+   * reach the use (one that returns, throws, or breaks past it) is not a
+   * candidate, and a branch that may not run keeps the earlier value. Every
+   * statement is visited once, so nested loops cannot multiply the work. */
+  private reachingValues(fn: IrFunction, localId: string, before: SrcLoc): IrExpr[] {
+    this.flowVisits = 0;
+    const result = this.flowBody(fn.body, new Set(), localId, before);
+    return result.hit === null ? [] : [...result.hit];
+  }
+
+  /** Whether `inner` lies inside `outer` in the same source file. */
+  private locWithin(inner: SrcLoc, outer: SrcLoc): boolean {
+    return inner.file === outer.file && inner.start >= outer.start && inner.end <= outer.end;
+  }
+
+  private flowBody(
+    stmts: readonly IrStmt[],
+    incoming: Set<IrExpr>,
+    localId: string,
+    use: SrcLoc | null,
+  ): { hit: Set<IrExpr> | null; out: FlowOut } {
+    let state = new Set(incoming);
+    const breaks: FlowExit[] = [];
+    const continues: FlowExit[] = [];
+    for (const stmt of stmts) {
+      this.flowVisits++;
+      if (use !== null && this.locWithin(use, stmt.loc)) {
+        const hit = this.flowContaining(stmt, state, localId, use);
+        if (hit !== null) return { hit, out: { state, breaks, continues } };
+      }
+      const out = this.flowOne(stmt, state, localId);
+      state = out.state;
+      breaks.push(...out.breaks);
+      continues.push(...out.continues);
+    }
+    return { hit: null, out: { state, breaks, continues } };
+  }
+
+  /** Split the exits of `kind` a construct consumes (`label` null means it
+   * takes the unlabeled exits; a defined label list takes those names too). */
+  private consumeExits(
+    exits: FlowExit[],
+    labels: readonly string[] | undefined,
+    consumeUnlabeled: boolean,
+  ): { consumed: Set<IrExpr>; rest: FlowExit[] } {
+    const consumed = new Set<IrExpr>();
+    const rest: FlowExit[] = [];
+    for (const exit of exits) {
+      const taken =
+        exit.label === undefined ? consumeUnlabeled : labels?.includes(exit.label) === true;
+      if (taken) for (const value of exit.state) consumed.add(value);
+      else rest.push(exit);
+    }
+    return { consumed, rest };
+  }
+
+  /** The reaching writes at a use inside `stmt`, or null when the use is not
+   * in a part this walker can place (the caller then keeps `state`). */
+  private flowContaining(
+    stmt: IrStmt,
+    state: Set<IrExpr>,
+    localId: string,
+    use: SrcLoc,
+  ): Set<IrExpr> | null {
+    switch (stmt.kind) {
+      case "block":
+        return this.flowBody(stmt.body, state, localId, use).hit;
+      case "if": {
+        if (this.locWithin(use, stmt.cond.loc)) return state;
+        if (stmt.then.some((s) => this.locWithin(use, s.loc)))
+          return this.flowBody(stmt.then, state, localId, use).hit;
+        if (stmt.else_ !== null && stmt.else_.some((s) => this.locWithin(use, s.loc)))
+          return this.flowBody(stmt.else_, state, localId, use).hit;
+        return state;
+      }
+      case "while": {
+        if (this.locWithin(use, stmt.cond.loc)) return state;
+        return this.flowBody(stmt.body, state, localId, use).hit;
+      }
+      case "doWhile": {
+        const body = this.flowBody(stmt.body, state, localId, use);
+        if (body.hit !== null) return body.hit;
+        if (this.locWithin(use, stmt.cond.loc)) return body.out.state;
+        return state;
+      }
+      case "for": {
+        if (stmt.init !== null && this.locWithin(use, stmt.init.loc)) return state;
+        if (stmt.cond !== null && this.locWithin(use, stmt.cond.loc)) return state;
+        const body = this.flowBody(stmt.body, state, localId, use);
+        if (body.hit !== null) return body.hit;
+        if (stmt.update !== null && this.locWithin(use, stmt.update.loc)) return body.out.state;
+        return state;
+      }
+      case "forOf": {
+        return this.flowBody(stmt.body, state, localId, use).hit;
+      }
+      case "switch": {
+        let fallthrough = state;
+        for (const c of stmt.cases) {
+          if (c.body.some((s) => this.locWithin(use, s.loc)))
+            return this.flowBody(c.body, unionStates(state, fallthrough), localId, use).hit;
+          fallthrough = this.flowBody(c.body, fallthrough, localId, null).out.state;
+        }
+        return state;
+      }
+      case "tryCatch": {
+        if (stmt.tryBody.some((s) => this.locWithin(use, s.loc)))
+          return this.flowBody(stmt.tryBody, state, localId, use).hit;
+        if (stmt.catchBody !== null && stmt.catchBody.some((s) => this.locWithin(use, s.loc)))
+          return this.flowBody(stmt.catchBody, state, localId, use).hit;
+        if (stmt.finallyBody !== null && stmt.finallyBody.some((s) => this.locWithin(use, s.loc)))
+          return this.flowBody(stmt.finallyBody, state, localId, use).hit;
+        return state;
+      }
+      default:
+        return state;
+    }
+  }
+
+  /** The outgoing state of one statement, with the break and continue edges
+   * it produces. A loop or switch consumes the edges that target it; the
+   * rest travel outward. */
+  private flowOne(stmt: IrStmt, entry: Set<IrExpr>, localId: string): FlowOut {
+    const empty = (): FlowOut => ({ state: new Set(), breaks: [], continues: [] });
+    switch (stmt.kind) {
+      case "varDecl":
+        return {
+          state:
+            stmt.localId === localId
+              ? stmt.init === null
+                ? new Set()
+                : new Set([stmt.init])
+              : entry,
+          breaks: [],
+          continues: [],
+        };
+      case "assign":
+        return {
+          state: stmt.localId === localId ? new Set([stmt.value]) : entry,
+          breaks: [],
+          continues: [],
+        };
+      case "exprStmt":
+        return {
+          state:
+            stmt.expr.kind === "assignExpr" && stmt.expr.localId === localId
+              ? new Set([stmt.expr.value])
+              : entry,
+          breaks: [],
+          continues: [],
+        };
+      case "block": {
+        const body = this.flowBody(stmt.body, entry, localId, null).out;
+        const breaks = this.consumeExits(body.breaks, stmt.labels, false);
+        return {
+          state: unionStates(body.state, breaks.consumed),
+          breaks: breaks.rest,
+          continues: body.continues,
+        };
+      }
+      case "if": {
+        const thenOut = this.flowBody(stmt.then, entry, localId, null).out;
+        const elseOut =
+          stmt.else_ === null
+            ? { state: entry, breaks: [], continues: [] }
+            : this.flowBody(stmt.else_, entry, localId, null).out;
+        return {
+          state: unionStates(thenOut.state, elseOut.state),
+          breaks: [...thenOut.breaks, ...elseOut.breaks],
+          continues: [...thenOut.continues, ...elseOut.continues],
+        };
+      }
+      case "while":
+      case "forOf": {
+        const body = this.flowBody(stmt.body, entry, localId, null).out;
+        return this.loopOut(stmt.labels, entry, body, false);
+      }
+      case "doWhile": {
+        const body = this.flowBody(stmt.body, entry, localId, null).out;
+        return this.loopOut(stmt.labels, entry, body, true);
+      }
+      case "for": {
+        const init = stmt.init === null ? entry : this.flowOne(stmt.init, entry, localId).state;
+        const body = this.flowBody(stmt.body, init, localId, null).out;
+        return this.loopOut(stmt.labels, init, body, false);
+      }
+      case "switch": {
+        const breaks: FlowExit[] = [];
+        const continues: FlowExit[] = [];
+        let fallthrough = entry;
+        for (const c of stmt.cases) {
+          const out = this.flowBody(c.body, unionStates(entry, fallthrough), localId, null).out;
+          fallthrough = out.state;
+          breaks.push(...out.breaks);
+          // `continue` inside a switch always targets an enclosing loop, so
+          // its writes travel outward with the switch, not into its output.
+          continues.push(...out.continues);
+        }
+        const taken = this.consumeExits(breaks, stmt.labels, true);
+        // A switch with no default falls through to the next statement
+        // when no test matches: the incoming writes survive that path.
+        const unmatched = stmt.cases.some((c) => c.test === null) ? undefined : entry;
+        return {
+          state: unionStates(unmatched ?? new Set(), fallthrough, taken.consumed),
+          breaks: taken.rest,
+          continues,
+        };
+      }
+      case "tryCatch": {
+        const tryOut = this.flowBody(stmt.tryBody, entry, localId, null).out;
+        const catchOut =
+          stmt.catchBody === null
+            ? { state: new Set<IrExpr>(), breaks: [], continues: [] }
+            : this.flowBody(stmt.catchBody, entry, localId, null).out;
+        const merged = unionStates(tryOut.state, catchOut.state);
+        const breaks = [...tryOut.breaks, ...catchOut.breaks];
+        const continues = [...tryOut.continues, ...catchOut.continues];
+        if (stmt.finallyBody === null) return { state: merged, breaks, continues };
+        const final = this.flowBody(stmt.finallyBody, merged, localId, null).out;
+        return { state: final.state, breaks: [...breaks, ...final.breaks], continues };
+      }
+      case "return":
+      case "throw":
+      case "rethrow":
+        return empty();
+      case "break":
+        return { state: new Set(), breaks: [{ label: stmt.label, state: entry }], continues: [] };
+      case "continue":
+        return {
+          state: new Set(),
+          breaks: [],
+          continues: [{ label: stmt.label, state: entry }],
+        };
+      default:
+        return { state: entry, breaks: [], continues: [] };
+    }
+  }
+
+  /** A loop's outgoing state: the entry, the body's fallthrough, and every
+   * break/continue edge that targets the loop. Other labeled edges pass on. */
+  private loopOut(
+    labels: readonly string[] | undefined,
+    entry: Set<IrExpr>,
+    body: FlowOut,
+    executesOnce: boolean,
+  ): FlowOut {
+    const breaks = this.consumeExits(body.breaks, labels, true);
+    const continues = this.consumeExits(body.continues, labels, true);
+    return {
+      state: unionStates(
+        executesOnce ? new Set() : entry,
+        body.state,
+        breaks.consumed,
+        continues.consumed,
+      ),
+      breaks: breaks.rest,
+      continues: continues.rest,
+    };
+  }
+
+  /** Whether `fn` is a lifted inline callback (an arrow or function
+   * expression lowered under a synthetic name). */
+  private isCallbackFunction(fn: IrFunction): boolean {
+    return /^%fn\.[0-9a-f]{12}$/.test(fn.name);
+  }
+
+  /** The parameter `localId` of the callback `caller`, named with the array
+   * method whose helper receives the callback when that helper is present
+   * (`the forEach callback parameter 'name'`). */
+  private callbackParameterOrigin(
+    caller: IrFunction,
+    localId: string,
+    hop: WideningHop,
+  ): WideningOriginValue | null {
+    const parameter = caller.params.find((p) => p.localId === localId);
+    if (parameter === undefined) return null;
+    const method = this.arrayCallbackMethod(caller.name);
+    return {
+      describe:
+        method === null
+          ? `the callback parameter '${parameter.name}'`
+          : `the ${method} callback parameter '${parameter.name}'`,
+      loc: this.localSourceLoc(caller, parameter.localId) ?? caller.loc,
+      hops: [hop],
+    };
+  }
+
+  /** The array method that receives the inline callback `fnName` (`forEach`,
+   * `map`, ...): the `%arr.<method>` helper call takes the closure as its
+   * callback argument. */
+  private arrayCallbackMethod(fnName: string): string | null {
+    for (const caller of this.mod.functions) {
+      let method: string | null = null;
+      walk(caller.body, {
+        expr: (e) => {
+          if (method !== null || e.kind !== "call") return;
+          const match =
+            /^%arr\.(forEach|map|filter|flatMap|find|findLast|some|every|reduce|reduceRight)(?:\.|$)/.exec(
+              e.callee,
+            );
+          if (match === null) return;
+          if (e.args.some((arg) => arg.kind === "closure" && arg.fnName === fnName))
+            method = match[1]!;
+        },
+      });
+      if (method !== null) return method;
+    }
+    return null;
   }
 
   /* ── binding annotations to IR ── */
@@ -360,9 +871,19 @@ class ContractChecker {
     const immutable = new ImmutableContracts(this);
     immutable.run();
     if (this.diagnostics.length > 0)
-      return { diagnostics: this.diagnostics, warnings: this.warnings, contracts: null };
+      return {
+        diagnostics: this.diagnostics,
+        warnings: this.warnings,
+        contracts: null,
+        flowVisits: this.flowVisits,
+      };
     const c = this.contracts;
-    return { diagnostics: [], warnings: this.warnings, contracts: this.recorded ? c : null };
+    return {
+      diagnostics: [],
+      warnings: this.warnings,
+      contracts: this.recorded ? c : null,
+      flowVisits: this.flowVisits,
+    };
   }
 
   record(field: keyof IrContracts, values: readonly string[]): void {

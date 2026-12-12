@@ -1,0 +1,8 @@
+contract-nothrow-call-chain.ts:6:33 - error SC7001: 'widthOf' is declared NoThrow but may throw: throws TypeError: Cannot read properties of undefined (reading 'length') at contract-nothrow-call-chain.ts:7:10 (parameter 'text' is compiled as string | undefined: a value that can be missing reaches it from the forEach callback parameter 'name' at contract-nothrow-call-chain.ts:15:16, through 'truncate' at contract-nothrow-call-chain.ts:17:15 and 'widthOf' at contract-nothrow-call-chain.ts:11:10)
+
+  5 | 
+  6 | function widthOf(text: string): NoThrow<number> {
+    |                                 ^~~~~~~~~~~~~~~
+  7 |   return text.length;
+
+  hint: remove the throwing operation from the path (or the recursion), catch it with try/catch, or remove NoThrow

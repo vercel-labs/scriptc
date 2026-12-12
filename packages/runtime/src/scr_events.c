@@ -2443,11 +2443,10 @@ static void scr_fin_warn(const char *feature, bool *shown) {
   scr_jb_init(&b);
   scr_jb_puts(&b, feature);
   scr_jb_puts(&b, " is an experimental feature and might change at any time");
-  ScrStr *message = scr_jb_finish(&b);
-  ScrDyn *warning = scr_warning_new(message, "ExperimentalWarning", NULL);
-  scr_str_release(message);
-  scr_warning_emit_deferred(warning);
-  scr_dyn_release(warning);
+  /* Node queues the report on the next tick. The events unit links without
+   * scr_async_dyn.c, so this goes through the base runtime's string form
+   * rather than a dyn Warning object. */
+  scr_warning_emit_string_next_tick("ExperimentalWarning", scr_jb_finish(&b));
 }
 
 /* Node's validateObject(obj, 'obj', kValidateObjectAllowFunction): any

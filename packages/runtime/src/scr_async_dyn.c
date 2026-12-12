@@ -2622,6 +2622,20 @@ static void scr_emit_warning_override_teardown(void) {
   scr_emit_warning_override = NULL;
 }
 
+/* A runtime-built warning while a replacement is installed: Node's modules
+ * call process.emitWarning itself, so the program's function runs now, in
+ * the caller's frame (a throw reaches the caller). Answers false when no
+ * replacement is installed, leaving the default next-tick emission. */
+static void scr_emit_warning_replaced(ScrStr *message, ScrStr *type, ScrStr *code, bool undefined_ctor);
+
+static bool scr_emit_warning_sync(const char *type, ScrStr *message) {
+  if (scr_emit_warning_override == NULL) return false;
+  ScrStr *type_text = scr_str_new(type, strlen(type));
+  scr_emit_warning_replaced(message, type_text, NULL, false);
+  scr_str_release(type_text);
+  return true;
+}
+
 void scr_process_set_emit_warning(ScrDyn *fn) {
   if (scr_emit_warning_override == NULL) scr_atexit(scr_emit_warning_override_teardown);
   ScrDyn *previous = scr_emit_warning_override;
@@ -2631,6 +2645,7 @@ void scr_process_set_emit_warning(ScrDyn *fn) {
    * here once a replacement exists. */
   scr_warning_emit_hook = scr_emit_warning;
   scr_warning_leak_hook = scr_emit_leak_warning;
+  scr_warning_emit_sync_hook = scr_emit_warning_sync;
 }
 
 /* A runtime-built warning while a replacement is installed: Node's modules

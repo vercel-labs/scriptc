@@ -1,6 +1,0 @@
-{
- "order": [
-  "<repo>/tests/corpus/async-hooks-next-tick-store-context.ts"
- ],
- "diags": []
-}

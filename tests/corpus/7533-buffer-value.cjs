@@ -99,3 +99,13 @@ console.log(small.buffer.byteLength, Buffer.allocUnsafe(400).buffer.byteLength);
 Stored.poolSize = 2048;
 console.log(Buffer.poolSize, Buffer.allocUnsafe(600).buffer.byteLength);
 Stored.poolSize = 65536;
+
+function isRuntimeBuffer(value) {
+  return globalThis.Buffer?.isBuffer(value) ?? false;
+}
+console.log(isRuntimeBuffer(Buffer.alloc(1)), isRuntimeBuffer(new Uint8Array(1)), isRuntimeBuffer(null));
+let reads = 0;
+function probe(globalThis) {
+  return globalThis.Buffer?.isBuffer(++reads) ?? false;
+}
+console.log(probe({}), reads, probe({ Buffer: { isBuffer: value => value === 1 } }), reads);

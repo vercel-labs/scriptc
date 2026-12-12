@@ -200,6 +200,33 @@ ScrJsVal scr_js_add(ScrJsVal left, ScrJsVal right) {
   return scr_js_adopt(out);
 }
 
+ScrJsVal scr_js_add_move(ScrJsVal left, ScrJsVal right) {
+#if SCR_JS_IMMEDIATES
+  /* A string head with a primitive suffix: ToPrimitive runs no user code,
+   * and the moved reference lets a head nobody else holds take the suffix
+   * in its own block (scr_str_concat_move), so an append loop is linear. */
+  if (scr_js_is_str(left)) {
+    ScrStr *head = scr_js_str(left);
+    double n;
+    if (scr_js_number(right, &n)) {
+      ScrStr *none = NULL;
+      return scr_js_of_str(scr_str_concat_mixed_move(head, &none, &n, 1));
+    }
+    ScrStr *rs = scr_js_primitive_string(right);
+    if (rs) {
+      ScrStr *joined = scr_str_concat_move(head, rs);
+      scr_str_release(rs);
+      return scr_js_of_str(joined);
+    }
+  }
+#endif
+  ScrJsVal out = scr_js_add(left, right);
+  /* A throw leaves the binding as it was: its reference comes back. */
+  if (scr_exc_pending()) return left;
+  scr_js_release(left);
+  return out;
+}
+
 /* The number case of scr_dyn_arithmetic: the compiler inlines - * / %, so
  * this mostly serves `**` (ECMAScript differs from libm for ±1 ** ±Infinity
  * and 1 ** NaN). */

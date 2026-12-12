@@ -7,7 +7,7 @@ import { bytesOfText, releaseTextParts, type TextPart, textOfPart } from "../../
 import { relieveHeapPressure } from "../../heap-pressure.js";
 import { analyzeFrameEscapes, type FrameEscapes } from "./frame-escapes.js";
 import { wasmBoundsChecks } from "./wasm-modules.js";
-import { jsImmediates, jsTruthy } from "./jsval.js";
+import { emitJsMovedSelfAdd, jsImmediates, jsTruthy } from "./jsval.js";
 import { JsIcSites } from "../../ir/js-ic.js";
 import type { JsGroup, JsGroupPlan } from "../../ir/js-groups.js";
 import { type ArraySearchKind } from "./array-search.js";
@@ -9244,6 +9244,31 @@ export class LlEmitter {
     }
     B.line(`store ptr ${raw}, ptr ${b.slot}`);
     return { name: raw, type: left.type }; // moved into the binding
+  }
+
+  /** `local = js.add(local, suffix)` (an untyped `local += suffix`) on a
+   * jsval local under emitMovedSelfConcat's conditions: the binding's
+   * reference moves into the add (emitJsMovedSelfAdd). False when the
+   * general path is needed. */
+  emitMovedJsSelfAdd(localId: string, value: IrExpr): boolean {
+    if (value.kind !== "libCall" || value.fn !== "js.add" || !jsImmediates(this)) return false;
+    const [left, suffix] = value.args;
+    const b = this.binding(localId);
+    if (
+      b.kind !== "local" ||
+      b.local === undefined ||
+      b.local.boxed ||
+      b.local.tdz ||
+      b.type.kind !== "jsval" ||
+      left?.kind !== "varRef" ||
+      left.localId !== localId ||
+      suffix === undefined ||
+      mentionsLocal(suffix, localId)
+    )
+      return false;
+    this.materializeSplitLocal(localId);
+    emitJsMovedSelfAdd(this, b.slot, suffix);
+    return true;
   }
 
   emitContainerExpr(

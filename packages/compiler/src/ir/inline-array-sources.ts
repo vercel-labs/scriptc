@@ -42,6 +42,10 @@ import { everyExprChild, everyStmtChild } from "./traverse.js";
 export interface InlineArraySourceIssue extends Issue {
   readonly declaringClass: string;
   readonly field: string;
+  /** The issue names the field whose array reaches it, not the first planned
+   * field because no read of any field was found. Inferred fields are only
+   * dropped for the former. */
+  readonly ownerKnown?: true;
 }
 
 interface Issue {
@@ -483,10 +487,13 @@ function writesInPlace(parent: IrExpr | IrStmt, ref: IrExpr): boolean {
 export function checkInlineArraySources(
   mod: IrModule,
   plan: InlineArrayPlan,
+  inferred: ReadonlySet<string> = NO_FIELDS,
 ): InlineArraySourceIssue[] {
   if (plan.classes.size === 0) return [];
-  return new SourceAnalysis(mod, plan).run();
+  return new SourceAnalysis(mod, plan, inferred).run();
 }
+
+const NO_FIELDS: ReadonlySet<string> = new Set();
 
 class SourceAnalysis {
   private readonly functions = new Map<string, IrFunction>();
@@ -505,6 +512,8 @@ class SourceAnalysis {
   private readonly globals = new Map<string, IrGlobal>();
   /** The slot graph (see "Arrays fields hold"). */
   private readonly edges = new Map<string, Set<string>>();
+  /** Slots whose arrays may have holes (computeSparse). */
+  private readonly sparse = new Set<string>();
   private readonly sites = new Map<IrExpr, string>();
   /** The slots of inline field reads, with the reads' locations. */
   private readonly seeds = new Map<string, SrcLoc>();
@@ -517,6 +526,8 @@ class SourceAnalysis {
   private readonly followedTypes = new Map<string, boolean>();
   /** Parameters (`fn\0index`) whose array moves into an inline field. */
   private readonly moved = new Set<string>();
+  /** The inline field each moved parameter moves into, when it is one field. */
+  private readonly movedOwners = new Map<string, { declaringClass: string; field: string }>();
   /** Functions whose every result is an array nothing else keeps, a
    * field's, or one of the `passed` parameters. */
   private readonly factories = new Set<string>();
@@ -541,6 +552,7 @@ class SourceAnalysis {
   constructor(
     private readonly mod: IrModule,
     private readonly plan: InlineArrayPlan,
+    private readonly inferred: ReadonlySet<string> = NO_FIELDS,
   ) {
     for (const fn of mod.functions) this.functions.set(fn.name, fn);
     for (const cls of mod.classes ?? [])
@@ -581,6 +593,7 @@ class SourceAnalysis {
     this.computeMoves();
     this.computeFactories();
     this.computePinned();
+    this.computeSparse();
     this.checkSources();
     this.checkWrites();
     return this.issues;
@@ -592,15 +605,18 @@ class SourceAnalysis {
     return { declaringClass: cls.declaringClass, field: cls.field };
   }
 
-  private report(
-    issue: Issue,
-    owner = (issue.origin && this.origins.get(issue.origin)) ?? this.anyField(),
-  ): void {
+  private report(issue: Issue, owner?: { declaringClass: string; field: string }): void {
     // One issue per site.
     const key = `${issue.loc.file}:${issue.loc.start}`;
     if (this.reported.has(key)) return;
     this.reported.add(key);
-    this.issues.push({ ...owner, ...issue });
+    const known =
+      owner ?? (issue.origin === undefined ? undefined : this.origins.get(issue.origin));
+    this.issues.push({
+      ...(known ?? this.anyField()),
+      ...issue,
+      ...(known === undefined ? {} : { ownerKnown: true as const }),
+    });
   }
 
   // ── Calls ──
@@ -765,8 +781,11 @@ class SourceAnalysis {
   private computeMoves(): void {
     // Subclass constructors forward their parameter to the base's: start
     // from the constructors' own length parameters.
-    for (const [name, cls] of this.plan.classes)
-      this.moved.add(`%${name}.constructor\0${cls.lengthArg + 1}`);
+    for (const [name, cls] of this.plan.classes) {
+      const key = `%${name}.constructor\0${cls.lengthArg + 1}`;
+      this.moved.add(key);
+      this.movedOwners.set(key, { declaringClass: cls.declaringClass, field: cls.field });
+    }
     // Grow: parameters whose last use moves them.
     for (let changed = true; changed;) {
       changed = false;
@@ -782,6 +801,48 @@ class SourceAnalysis {
         });
       }
     }
+    // Resolve owners once the moved set is complete: a caller marked before
+    // its callee found the callee's owner only in a later pass.
+    for (let changed = true; changed;) {
+      changed = false;
+      for (const fn of this.mod.functions)
+        fn.params.forEach((p, i) => {
+          const key = `${fn.name}\0${i}`;
+          if (!this.moved.has(key) || this.movedOwners.has(key)) return;
+          const owner = this.moveOwner(fn, p.localId);
+          if (owner !== undefined) {
+            this.movedOwners.set(key, owner);
+            changed = true;
+          }
+        });
+    }
+  }
+
+  /** The inline field a parameter that moves at its last use moves into,
+   * from its own move occurrences, or undefined when they name none. */
+  private moveOwner(
+    fn: IrFunction,
+    localId: string,
+  ): { declaringClass: string; field: string } | undefined {
+    for (const o of this.index(fn).occurrences.get(localId) ?? []) {
+      if (!this.isMove(o)) continue;
+      const { parent: p, child } = valueUse(o);
+      if (p === undefined) continue;
+      if (p.kind === "new") {
+        const cls = this.plan.classes.get(p.className);
+        if (cls !== undefined && p.args.indexOf(child) === cls.lengthArg)
+          return { declaringClass: cls.declaringClass, field: cls.field };
+        continue;
+      }
+      if (p.kind !== "call" && p.kind !== "virtualCall") continue;
+      const i = p.args.indexOf(child);
+      if (i < 0) continue;
+      for (const { callee, offset } of this.callees(p)) {
+        const owner = this.movedOwners.get(`${callee}\0${i + offset}`);
+        if (owner !== undefined) return owner;
+      }
+    }
+    return undefined;
   }
 
   /** Whether the parameter `localId` moves into an inline field: every use
@@ -1166,6 +1227,7 @@ class SourceAnalysis {
         if (ARR_COPIES.has(e.method) || e.method === "splice" || e.method === "spliceInsert")
           return [this.site(fn, e)];
         return [];
+      case "arrayNewLen":
       case "arrayLit":
       case "setNew":
       case "mapNew":
@@ -1809,12 +1871,313 @@ class SourceAnalysis {
     this.propagate(queue);
   }
 
+  /** Whether `owner` is one of the fields inference offered (not an
+   * annotation), so a density failure disqualifies it. */
+  private isInferred(owner: { declaringClass: string; field: string }): boolean {
+    return this.inferred.has(`${owner.declaringClass}\0${owner.field}`);
+  }
+
+  /** The inline field a call's argument at `index` moves into, when the
+   * callee's parameter names one. */
+  private consumedOwner(
+    call: IrExpr & { args: IrExpr[] },
+    index: number,
+  ): { declaringClass: string; field: string } | undefined {
+    for (const { callee, offset } of this.callees(call)) {
+      const owner = this.movedOwners.get(`${callee}\0${index + offset}`);
+      if (owner !== undefined) return owner;
+    }
+    return undefined;
+  }
+
+  /** Whether the array `e` may have holes: none of the slots its value may
+   * come from is tainted by a hole-producing operation or a copy of one. A
+   * planned field's read is dense: its constructor arguments were checked
+   * the same way. */
+  private dense(fn: IrFunction, e: IrExpr): boolean {
+    if (e.kind === "fieldGet" && this.isFieldRead(e))
+      return !this.sparse.has(this.fieldSlot(e.className, e.field));
+    return this.slotsOf(fn, e).every((slot) => !this.sparse.has(slot));
+  }
+
+  /** The arrays that may have holes: the result of `new Array(n)` and of a
+   * hole-saving literal, every receiver of a length write or delete, an
+   * element write outside the array's own append/rewrite loops, and copies
+   * of them. Taint follows the slot graph to every local, parameter, field
+   * and result that may hold the array. */
+  private computeSparse(): void {
+    const pending: string[] = [];
+    const seed = (slot: string): void => {
+      if (this.sparse.has(slot)) return;
+      this.sparse.add(slot);
+      pending.push(slot);
+    };
+    const propagate = (): void => {
+      while (pending.length > 0) {
+        const slot = pending.pop()!;
+        for (const to of this.edges.get(slot) ?? NO_SLOTS) seed(to);
+      }
+    };
+    // Aliases: two locals, parameters or results may name one array. A write
+    // through one makes the array of every alias sparse, so seeding a write
+    // also reaches the slots the receiver may come from.
+    const aliasSlot = (slot: string): boolean =>
+      slot.startsWith("l:") ||
+      slot.startsWith("r:") ||
+      slot.startsWith("g:") ||
+      slot.startsWith("f:") ||
+      slot.startsWith("s:") ||
+      slot.startsWith("v:");
+    const reverse = new Map<string, Set<string>>();
+    for (const [from, tos] of this.edges) {
+      if (!aliasSlot(from)) continue;
+      for (const to of tos) {
+        if (!aliasSlot(to)) continue;
+        let sources = reverse.get(to);
+        if (sources === undefined) reverse.set(to, (sources = new Set()));
+        sources.add(from);
+      }
+    }
+    const seedWrite = (slots: readonly string[]): void => {
+      const queue = [...slots];
+      const seen = new Set<string>();
+      while (queue.length > 0) {
+        const slot = queue.pop()!;
+        if (seen.has(slot)) continue;
+        seen.add(slot);
+        seed(slot);
+        if (slot.startsWith("v:")) {
+          const at = this.seeds.get(slot);
+          const owner = at === undefined ? undefined : this.origins.get(at);
+          if (owner !== undefined) queue.push(this.fieldSlot(owner.declaringClass, owner.field));
+        }
+        for (const from of reverse.get(slot) ?? NO_SLOTS) queue.push(from);
+      }
+    };
+    const copies: { sources: string[]; targets: string[]; loc: SrcLoc }[] = [];
+    const appendIndex = (e: IrExpr, array: string): boolean =>
+      e.kind === "arrIntrinsic" &&
+      e.method === "length" &&
+      e.receiver.kind === "varRef" &&
+      e.receiver.localId === array;
+    type Bound = { index: string; safe: boolean };
+    const boundOf = (cond: IrExpr | null): Map<string, Bound> => {
+      const out = new Map<string, Bound>();
+      const visit = (e: IrExpr | null): void => {
+        if (e === null) return;
+        if (e.kind === "toBool") return visit(e.operand);
+        if (e.kind === "logical") {
+          visit(e.left);
+          visit(e.right);
+          return;
+        }
+        if (e.kind !== "bin" || (e.op !== "<" && e.op !== "<=")) return;
+        let index: string | undefined;
+        let array: string | undefined;
+        if (e.left.kind === "varRef" && e.right.kind === "arrIntrinsic") {
+          if (e.right.method === "length" && e.right.receiver.kind === "varRef" && e.op === "<") {
+            index = e.left.localId;
+            array = e.right.receiver.localId;
+          }
+        } else if (
+          e.op === "<=" &&
+          e.right.kind === "bin" &&
+          e.right.op === "-" &&
+          e.right.left.kind === "arrIntrinsic" &&
+          e.right.left.method === "length" &&
+          e.right.left.receiver.kind === "varRef" &&
+          e.right.right.kind === "numLit" &&
+          e.right.right.value === 1 &&
+          e.left.kind === "varRef"
+        ) {
+          index = e.left.localId;
+          array = e.right.left.receiver.localId;
+        }
+        if (index !== undefined && array !== undefined) out.set(array, { index, safe: true });
+      };
+      visit(cond);
+      return out;
+    };
+    // Whether a loop body may shrink the array or move the index. Growth
+    // keeps `index < length` true.
+    const bodySafe = (body: readonly IrStmt[], array: string, index: string): boolean => {
+      let safe = true;
+      const expr = (e: IrExpr): boolean => {
+        if (
+          safe &&
+          e.kind === "arrIntrinsic" &&
+          e.receiver.kind === "varRef" &&
+          e.receiver.localId === array
+        ) {
+          if (
+            e.method === "pop" ||
+            e.method === "shift" ||
+            e.method === "splice" ||
+            e.method === "spliceInsert"
+          )
+            safe = false;
+        }
+        if (
+          safe &&
+          (e.kind === "call" || e.kind === "virtualCall" || e.kind === "new") &&
+          e.args.some((a) => a.kind === "varRef" && a.localId === array)
+        )
+          safe = false;
+        return safe;
+      };
+      const stmt = (s: IrStmt): boolean => {
+        if (!safe) return false;
+        if (s.kind === "arraySetLength" || s.kind === "arrayDelete") {
+          if (s.arr.kind === "varRef" && s.arr.localId === array) safe = false;
+        }
+        if (s.kind === "assign" && (s.localId === index || s.localId === array)) safe = false;
+        return everyStmtChild(s, expr, stmt) && safe;
+      };
+      for (const s of body) stmt(s);
+      return safe;
+    };
+    const scanStmts = (
+      fn: IrFunction,
+      stmts: readonly IrStmt[],
+      bounds: ReadonlyMap<string, Bound>,
+    ): void => {
+      for (const s of stmts) scanStmt(fn, s, bounds);
+    };
+    const scanExpr = (fn: IrFunction, e: IrExpr, bounds: ReadonlyMap<string, Bound>): void => {
+      if (e.kind === "arrayNewLen") seed(this.site(fn, e));
+      // A value that reaches dynamic or unknown code may be mutated there:
+      // its density cannot be proved.
+      if (e.kind === "dynFrom" || e.kind === "caughtToDyn") seedWrite(this.slotsOf(fn, e.value));
+      if (e.kind === "callValue") for (const arg of e.args) seedWrite(this.slotsOf(fn, arg));
+      else if (e.kind === "libCall" && !readsArguments(e))
+        for (const arg of e.args) seedWrite(this.slotsOf(fn, arg));
+      else if ((e.kind === "call" || e.kind === "virtualCall") && this.callees(e).length === 0)
+        for (const arg of e.args) seedWrite(this.slotsOf(fn, arg));
+      if (e.kind === "arrIntrinsic" && ARR_COPIES.has(e.method)) {
+        copies.push({
+          sources: this.slotsOf(fn, e.receiver),
+          targets: [this.site(fn, e)],
+          loc: e.loc,
+        });
+      }
+      if (e.kind === "arrayLit" && e.spreads !== undefined) {
+        const sources: string[] = [];
+        for (const i of e.spreads) {
+          const spread = e.elems[i];
+          if (spread !== undefined) sources.push(...this.slotsOf(fn, spread));
+        }
+        copies.push({ sources, targets: [this.site(fn, e)], loc: e.loc });
+      }
+      // Spreading another array's elements into one keeps its hole layout.
+      if (
+        e.kind === "arrIntrinsic" &&
+        (e.method === "pushSpread" || e.method === "unshiftSpread" || e.method === "concatSpread")
+      ) {
+        for (const arg of e.args)
+          if (arg.type.kind === "array" && typeKey(arg.type) === typeKey(e.receiver.type))
+            copies.push({
+              sources: this.slotsOf(fn, arg),
+              targets: this.slotsOf(fn, e.receiver),
+              loc: e.loc,
+            });
+      }
+      everyExprChild(
+        e,
+        (c) => {
+          scanExpr(fn, c, bounds);
+          return true;
+        },
+        (c) => {
+          scanStmt(fn, c, bounds);
+          return true;
+        },
+      );
+    };
+    const scanStmt = (fn: IrFunction, s: IrStmt, bounds: ReadonlyMap<string, Bound>): void => {
+      switch (s.kind) {
+        case "for": {
+          if (s.init !== null) scanStmt(fn, s.init, bounds);
+          if (s.cond !== null) scanExpr(fn, s.cond, bounds);
+          if (s.update !== null) scanStmt(fn, s.update, bounds);
+          const inner = new Map(bounds);
+          const pair = boundOf(s.cond);
+          for (const [array, bound] of pair) {
+            if (!bodySafe(s.body, array, bound.index)) continue;
+            inner.set(array, bound);
+          }
+          scanStmts(fn, s.body, inner);
+          return;
+        }
+        case "while": {
+          scanExpr(fn, s.cond, bounds);
+          const inner = new Map(bounds);
+          const pair = boundOf(s.cond);
+          for (const [array, bound] of pair) {
+            if (!bodySafe(s.body, array, bound.index)) continue;
+            inner.set(array, bound);
+          }
+          scanStmts(fn, s.body, inner);
+          return;
+        }
+        case "doWhile":
+          scanStmts(fn, s.body, bounds);
+          scanExpr(fn, s.cond, bounds);
+          return;
+        case "arraySet": {
+          const arr = s.arr;
+          const local = arr.kind === "varRef" ? arr.localId : undefined;
+          const bounded =
+            local !== undefined &&
+            ((s.index.kind === "varRef" && bounds.get(local)?.index === s.index.localId) ||
+              appendIndex(s.index, local));
+          if (!bounded) seedWrite(this.slotsOf(fn, arr));
+          break;
+        }
+        case "arraySetUndefined": {
+          const local = s.arr.kind === "varRef" ? s.arr.localId : undefined;
+          if (local === undefined || !appendIndex(s.index, local))
+            seedWrite(this.slotsOf(fn, s.arr));
+          break;
+        }
+        case "arraySetLength":
+        case "arrayDelete":
+          seedWrite(this.slotsOf(fn, s.arr));
+          break;
+      }
+      everyStmtChild(
+        s,
+        (c) => {
+          scanExpr(fn, c, bounds);
+          return true;
+        },
+        (c) => {
+          scanStmt(fn, c, bounds);
+          return true;
+        },
+      );
+    };
+    for (const fn of this.mod.functions) scanStmts(fn, fn.body, new Map());
+    propagate();
+    // A copy of a sparse array is sparse too.
+    for (let changed = true; changed;) {
+      changed = false;
+      for (const copy of copies) {
+        if (!copy.sources.some((slot) => this.sparse.has(slot))) continue;
+        const before = this.sparse.size;
+        for (const target of copy.targets) seed(target);
+        propagate();
+        if (this.sparse.size !== before) changed = true;
+      }
+    }
+  }
+
   private checkConstructions(): void {
     for (const fn of this.mod.functions)
       this.eachExpr(fn, (e) => {
         const inline = this.inlineNew(e);
         if (inline !== null && e.kind === "new") {
           const arg = e.args[inline.arg];
+          const owner = this.ownerOf(e.className);
           if (arg !== undefined && !this.fresh(fn, arg))
             this.report(
               {
@@ -1822,18 +2185,31 @@ class SourceAnalysis {
                 reason:
                   "the array passed to the constructor may be kept elsewhere (pass a new array, a copy, or a local array's last use)",
               },
-              this.ownerOf(e.className),
+              owner,
+            );
+          if (arg !== undefined && this.isInferred(owner) && !this.dense(fn, arg))
+            this.report(
+              {
+                loc: arg.loc,
+                reason:
+                  "the array passed to the constructor may contain holes (an inline array field copies its elements into the instance)",
+              },
+              owner,
             );
         }
         if (inline !== null || (e.kind !== "call" && e.kind !== "new" && e.kind !== "virtualCall"))
           return;
         e.args.forEach((arg, i) => {
           if (!this.consumes(e, i) || this.fresh(fn, arg)) return;
-          this.report({
-            loc: arg.loc,
-            reason:
-              "the array passed here moves into an InlineArray field but may be kept elsewhere (pass a new array, a copy, or a local array's last use)",
-          });
+          const owner = this.consumedOwner(e, i);
+          this.report(
+            {
+              loc: arg.loc,
+              reason:
+                "the array passed here moves into an InlineArray field but may be kept elsewhere (pass a new array, a copy, or a local array's last use)",
+            },
+            owner,
+          );
         });
       });
   }

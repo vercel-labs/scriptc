@@ -82,7 +82,12 @@ export declare class ThreadSlots<K extends object, V extends object> {
  * The constructor is passed an array nothing else keeps, and the arrays
  * fields hold are never written. Reading the field gives an array of its
  * elements, frozen in scriptc builds; two reads need not give the same
- * array. Under Node.js it is the array the constructor stored. */
+ * array. Under Node.js it is the array the constructor stored.
+ *
+ * A `ProgramLifetime` array field without this annotation keeps the same
+ * layout when the whole program shows that it keeps these rules; one that
+ * does not stays an ordinary array, with no diagnostic. Writing the
+ * annotation requires the layout and reports a field that breaks a rule. */
 export type InlineArray<T> = readonly T[];
 
 /** A class each of whose instances has one owner: the field or variable

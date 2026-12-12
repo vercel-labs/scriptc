@@ -78,6 +78,16 @@ function countStatements(value: unknown, kind: string): number {
   return here + Object.values(value).reduce((sum, child) => sum + countStatements(child, kind), 0);
 }
 
+/** How many capacity reservations (`arraySetLength` with `reserve`) the IR
+ * holds anywhere in `value`. */
+function countReserves(value: unknown): number {
+  if (Array.isArray(value)) return value.reduce((sum, item) => sum + countReserves(item), 0);
+  if (value === null || typeof value !== "object") return 0;
+  const node = value as { kind?: unknown; reserve?: unknown };
+  const here = node.kind === "arraySetLength" && node.reserve === true ? 1 : 0;
+  return here + Object.values(value).reduce((sum, child) => sum + countReserves(child), 0);
+}
+
 /** The `.flat` walk helpers a body lowers to, in store order: the element
  * kind each returns and how many values it appends to its result. */
 async function flatWalksOf(body: string): Promise<{ elem: string; stores: number }[]> {
@@ -226,12 +236,98 @@ test("the forms without an exact reading stay refused by name", async () => {
   ).toMatch(
     /^SC2020: '\.flat over tuple elements whose flattened element type is not the result type'/,
   );
-  // A depth the type does not reach on its own would look inside an
-  // `unknown` position, which may hold anything.
+});
+
+test("flat with a runtime depth over tuple rows picks its walk by the depth", async () => {
+  // Below one copies; each level up to the nesting has its own walk into
+  // the checker's result type (the union of what every depth leaves).
+  const body = `
+    const grid: [[number, number], [number, number]][] = [];
+    console.log(grid.flat(depth).length);
+  `;
+  expect(await flatWalksOf(body)).toEqual([
+    { elem: "union", stores: 1 },
+    { elem: "union", stores: 2 },
+    { elem: "union", stores: 4 },
+  ]);
+  // A string depth converts as flat converts it, and still dispatches.
   expect(
-    await refusalOf(`
-      const rec: Record<string, unknown> = { a: 1 };
-      console.log(Object.entries(rec).flat(2).length);
+    await flatWalksOf(`
+      const pairs: [number, number][] = [];
+      const text: string = String(depth);
+      console.log(pairs.flat(text as unknown as number).length);
     `),
-  ).toMatch(/^SC2020: '\.flat over tuple elements with a checked-dynamic position/);
+  ).toEqual([
+    { elem: "union", stores: 1 },
+    { elem: "union", stores: 2 },
+  ]);
+});
+
+test("flat over an unknown position past the nesting takes the runtime's flat", async () => {
+  // `unknown[]` is the checked-dynamic value itself: a depth that looks
+  // inside an `unknown` position, literal or not, flattens at run time.
+  for (const call of ["flat(2)", "flat(depth)"]) {
+    const families = await familiesOf(`
+      const rec: Record<string, unknown> = { a: 1 };
+      console.log(Object.entries(rec).${call});
+    `);
+    expect(families.has("dyn:flat"), call).toBe(true);
+  }
+});
+
+test("flat walks keep their temporaries in the walk and reserve fixed rows", async () => {
+  // A tuple holding an array of a union: the element read is held in the
+  // walk's own local before the store tests its undefined arm (a present
+  // undefined or the value: two stores).
+  expect(
+    await flatWalksOf(`
+      const mixed: [(number | string)[]][] = [[[1, "a"]]];
+      console.log(mixed.flat(2).length);
+    `),
+  ).toEqual([{ elem: "union", stores: 2 }]);
+  // A position that may be undefined stores a present undefined into the
+  // checker's \`(number | undefined)[]\`.
+  expect(
+    await flatWalksOf(`
+      const maybe: [number, number | undefined][] = [[1, undefined]];
+      console.log(maybe.flat().length);
+    `),
+  ).toEqual([{ elem: "f64", stores: 3 }]);
+  // Rows of fixed tuples reserve the result's storage up front; rows that
+  // hold an array do not know their count.
+  const reserves = async (body: string): Promise<number> => {
+    const result = await compileSource(body);
+    if (!result.ok) throw new Error(result.diagnostics.map((d) => d.message).join("\n"));
+    return result.module.functions
+      .filter((fn) => fn.name.startsWith("%arr.flatTuple"))
+      .reduce((sum, fn) => sum + countReserves(fn.body), 0);
+  };
+  expect(
+    await reserves(`
+      const pairs: [number, number][] = [[1, 2]];
+      console.log(pairs.flat().length);
+    `),
+  ).toBe(1);
+  expect(
+    await reserves(`
+      const wide: [string, number[]][] = [["a", [1]]];
+      console.log(wide.flat(2).length);
+    `),
+  ).toBe(0);
+});
+
+test("flat leaves a fresh empty array where every value sits in an empty tuple", async () => {
+  // `[[]][]` two levels down and `[][]` one level down have no values: no
+  // walk, and the receiver still evaluates.
+  for (const body of [
+    `const wrapped: [[]][] = [[[]]]; console.log(wrapped.flat(2).length);`,
+    `const empties: [][] = [[]]; console.log(empties.flat().length);`,
+  ]) {
+    expect(await flatWalksOf(body), body).toEqual([]);
+    const families = await familiesOf(body);
+    expect(
+      [...families].some((name) => name.startsWith("%arr.flat")),
+      body,
+    ).toBe(false);
+  }
 });

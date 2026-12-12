@@ -610,6 +610,10 @@ export interface LibArchiveOptions {
   /** See CcOptions.recordSourceGet: the kept-source read of a
    * record-to-record conversion (scr_record_source_get.c). */
   recordSourceGet?: boolean;
+  /** See CcOptions.processFeatures: the program reads process.features as a
+   * value or reads a flag, and the archive carries the flags object
+   * (scr_process_features.c). */
+  processFeatures?: boolean;
   /** See CcOptions.arrJoinStr: the join of an array of strings
    * (scr_arr_join_str.c). */
   arrJoinStr?: boolean;

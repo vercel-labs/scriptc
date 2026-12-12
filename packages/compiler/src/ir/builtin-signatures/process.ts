@@ -298,8 +298,8 @@ export const processSignatures = defineLibFnSignatures({
    * (name, lts, sourceUrl, headersUrl, and libUrl on Windows). +1. */
   "process.release": { argTypes: [], result: DYN },
   /** process.features: the stable object of Node's feature flags with a
-   * compiled binary's values (the lowering's PROCESS_FEATURES table, in
-   * Node's key order). +1. */
+   * compiled binary's values, in Node's key order (scr_process_features).
+   * +1. */
   "process.features": { argTypes: [], result: DYN },
   /** process.execPath: the compiled binary's own resolved absolute path
    * (one interned string, +1 per read) — the honest answer where Node's

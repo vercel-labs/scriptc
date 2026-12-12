@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/worker-entry-private-method/main.ts"
+ ],
+ "diags": []
+}

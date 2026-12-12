@@ -257,6 +257,153 @@ export const second = new Worker(grow("./worker.ts"));
   ).toBe(2);
 });
 
+test("a private method's returned values bound a computed Worker entry", () => {
+  expect(
+    workerRefusals(`
+import { Worker } from "node:worker_threads";
+
+// The issue's shape: a factory class whose entry path is a private method.
+class Pool {
+  private getWorkerPath(): URL {
+    return new URL(import.meta.url.endsWith(".ts") ? "./worker.ts" : "./worker.js", import.meta.url);
+  }
+
+  start(): Worker {
+    return new Worker(this.getWorkerPath(), { workerData: 1 });
+  }
+}
+
+// A private #name method, read through a binding of the instance.
+class Named {
+  #entry(): URL {
+    return new URL("./worker.ts", import.meta.url);
+  }
+
+  start(): Worker {
+    const pool = this;
+    return new Worker(pool.#entry());
+  }
+}
+
+// A private method whose return reads another one: each is bounded from its
+// own returns, and neither is a recursion.
+class Chain {
+  #file(): string {
+    return "./worker.ts";
+  }
+
+  #url(): URL {
+    return new URL(this.#file(), import.meta.url);
+  }
+
+  start(): Worker {
+    return new Worker(this.#url());
+  }
+}
+
+export const pooled = new Pool().start();
+export const named = new Named().start();
+export const chained = new Chain().start();
+`),
+  ).toEqual([]);
+});
+
+test("a private method's returned values bound a computed import() specifier", () => {
+  expect(
+    features(`
+class Loader {
+  private moduleName(): string {
+    return "node:path";
+  }
+
+  load(): Promise<unknown> {
+    return import(this.moduleName());
+  }
+}
+
+void new Loader().load();
+export {};
+`),
+  ).toEqual([]);
+});
+
+test("a method the bounder cannot vouch for keeps the refusal", () => {
+  expect(
+    workerRefusals(`
+import { Worker } from "node:worker_threads";
+
+// A public method: its callers may be in another file.
+class PublicMethod {
+  entry(): URL {
+    return new URL("./worker.ts", import.meta.url);
+  }
+
+  start(): Worker {
+    return new Worker(this.entry());
+  }
+}
+
+// A private method with a parameter: its value depends on the argument.
+class Parameterized {
+  private entry(name: string): URL {
+    return new URL(name, import.meta.url);
+  }
+
+  start(): Worker {
+    return new Worker(this.entry("./worker.ts"));
+  }
+}
+
+// A private method whose value escapes the class: the call below is direct,
+// but the method also leaves the class as a value, where another call this
+// scan cannot see may reach it.
+class Escaping {
+  private entry(): URL {
+    return new URL("./worker.ts", import.meta.url);
+  }
+
+  start(): Worker {
+    return new Worker(this.entry());
+  }
+
+  pick(): () => URL {
+    return this.entry;
+  }
+}
+
+// A private method that reads state the bounder does not bound.
+class Stateful {
+  #path: string = process.argv[2] ?? "./worker.ts";
+
+  #entry(): URL {
+    return new URL(this.#path, import.meta.url);
+  }
+
+  start(): Worker {
+    return new Worker(this.#entry());
+  }
+}
+
+// A private method that returns its own call.
+class Recursive {
+  #entry(): URL {
+    return this.#entry();
+  }
+
+  start(): Worker {
+    return new Worker(this.#entry());
+  }
+}
+
+export const publicMethod = new PublicMethod().start();
+export const parameterized = new Parameterized().start();
+export const escaping = new Escaping().start();
+export const stateful = new Stateful().start();
+export const recursive = new Recursive().start();
+`).length,
+  ).toBe(5);
+});
+
 test("a partial bound keeps the bounded arms and the Top residual", () => {
   expect(
     workerRefusals(`

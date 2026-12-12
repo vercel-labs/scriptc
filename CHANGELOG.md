@@ -11,6 +11,7 @@ All notable changes to scriptc will be documented in this file.
 - **Compiler:**
   - A JavaScript constructor that returns early from inside an `if`, a `try`, a loop or a `switch` creates only the fields it reached. The fields assigned after that return are no longer treated as created on every instance, so `Object.keys`, `in`, `JSON.stringify` and a field read report what Node reports for the instance that took the early return. A `return` inside a nested function or class returns from that function and leaves the constructor's sequence alone.
   - A JavaScript object literal that sets `__proto__` defines the data properties it names after it, as PropertyDefinitionEvaluation specifies, instead of assigning them. A setter, a getter, or a non-writable data property on the new prototype no longer intercepts a later field of that literal, and each field lands as an own property that is writable, enumerable, and configurable.
+  - A computed module load — a `new Worker(...)` entry or an `import()` specifier — is bounded through the value a TypeScript-private, zero-parameter method returns (`new Worker(this.#entry())`, `import(pool.entry())`) when every reference to the method in its declaring class is a direct call and every path through the method returns a bounded value. A public or protected method, a method with parameters, a method value that escapes its class, and an unbounded return keep the refusal.
 
 <!-- release:start -->
 

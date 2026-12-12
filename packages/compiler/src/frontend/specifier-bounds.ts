@@ -20,6 +20,9 @@
  *   - the RETURN VALUES of a module-local function every call of which is
  *     direct (`defaultWorkerUrl()`), under the same escape and recursion
  *     rules as a parameter;
+ *   - the RETURN VALUES of a TypeScript-private, zero-parameter class method
+ *     (`this.#entry()`), whose references a scan of its declaring class must
+ *     all find as direct calls;
  *   - a PARTIAL bound `{ values, top }`: `a ?? b` with a Top `a` keeps b's
  *     values and marks the residual a Worker entry can still be. `import()`
  *     has no residual arm, so it reads a partial bound as Top.
@@ -279,6 +282,8 @@ function bound(
     if (folded !== null) return folded;
     const returned = boundReturns(ctx, expr, inProgress);
     if (returned !== null) return returned;
+    const method = boundPrivateMethodReturns(ctx, expr, inProgress);
+    if (method !== null) return method;
   }
   return top(expr, describeUnbounded(expr));
 }
@@ -729,6 +734,113 @@ function boundReturns(
       `the function value '${binding.text}', which is used other than as a direct call`,
     );
   return returnedValues(ctx, fn, inProgress);
+}
+
+/** The values a call of a TypeScript-private, zero-parameter class method
+ * returns (`this.#entry()`, `this.entry()`): a private member's references are
+ * confined to its declaring class, so one scan of that class proves every
+ * reference is a direct call, and every path through the method must return a
+ * bounded value. A public or protected method, a method with parameters, a
+ * method value that escapes, and an unbounded return all stay Top, for a later
+ * increment. */
+function boundPrivateMethodReturns(
+  ctx: SpecifierBoundContext,
+  call: ts.CallExpression,
+  inProgress: InProgress,
+): SpecifierBound | null {
+  if (call.questionDotToken !== undefined || call.arguments.nodes.some(ts.isSpreadElement))
+    return null;
+  let callee: ts.Expression = call.expression;
+  while (ts.isParenthesizedExpression(callee)) callee = callee.expression;
+  if (!ts.isPropertyAccessExpression(callee) || callee.questionDotToken !== undefined) return null;
+  // The receiver names the instance the call reads (`this.#entry()`,
+  // `pool.entry()`); a method reached through a longer chain of property
+  // accesses is refused here.
+  if (!ts.isThisExpression(callee.expression) && !ts.isIdentifier(callee.expression)) return null;
+  const sym = ctx.checker.getSymbolAtLocation(callee);
+  if (sym === undefined) return null;
+  const method = privateMethodOf(sym);
+  if (method === null) return null;
+  const name = ts.getTextOfNode(method.name);
+  if (inProgress.has(method)) return top(callee, `'${name}', which is recursive`);
+  const escaped = escapedMethodReference(ctx, method, sym);
+  if (escaped !== null)
+    return top(escaped, `the method value '${name}', which is used other than as a direct call`);
+  return returnedValues(ctx, method, inProgress);
+}
+
+/** The declaration of a TypeScript-private, zero-parameter method `sym` names,
+ * or null. One declaration only: an overload set, or a property merged across
+ * a union of classes, has more than one body to follow. */
+function privateMethodOf(sym: ts.Symbol): ts.MethodDeclaration | null {
+  const declarations = sym.declarations ?? [];
+  if (declarations.length !== 1) return null;
+  const decl = declarations[0]!;
+  if (!ts.isMethodDeclaration(decl)) return null;
+  if (decl.parameters.nodes.length !== 0) return null;
+  if (!isPrivateMethod(decl)) return null;
+  const flags = ts.getCombinedModifierFlags(decl);
+  // A generator's call answers an iterator and an async method's a promise:
+  // neither is the value the method's `return` expressions produce.
+  if (decl.asteriskToken !== undefined || (flags & ts.ModifierFlags.Async) !== 0) return null;
+  // A decorator may replace the method, and so the values its calls answer.
+  if (decl.modifiers?.nodes.some((modifier) => modifier.kind === ts.SyntaxKind.Decorator) === true)
+    return null;
+  return decl;
+}
+
+/** Whether a method is TypeScript-private — a `#name`, or a `private`
+ * modifier. Only a private member's references are confined to its class, so
+ * only its returns can be bounded from that class alone. */
+function isPrivateMethod(method: ts.MethodDeclaration): boolean {
+  if (ts.isPrivateIdentifier(method.name)) return true;
+  return (ts.getCombinedModifierFlags(method) & ts.ModifierFlags.Private) !== 0;
+}
+
+/** The first reference to a private method inside its declaring class that is
+ * not a direct call (`this.#entry()`), or null when every reference is one. A
+ * method handed out as a value could be called from a place this scan cannot
+ * see. The class is the whole scope a private member's references can appear
+ * in, so the scan answers for the method without reading the rest of the
+ * file. */
+function escapedMethodReference(
+  ctx: SpecifierBoundContext,
+  method: ts.MethodDeclaration,
+  sym: ts.Symbol,
+): ts.Node | null {
+  const owner = method.parent;
+  if (owner === undefined) return method;
+  // A reference spells the member's name, so the spelling narrows the nodes
+  // the checker is asked about; the symbol decides.
+  const name = method.name.text;
+  let escaped: ts.Node | null = null;
+  ts.walkPreorder(owner, (node) => {
+    if (escaped !== null) return "stop";
+    if (node === method.name || ts.isTypeNode(node)) return;
+    if (!ts.isIdentifier(node) && !ts.isPrivateIdentifier(node)) return;
+    if (node.text !== name) return;
+    if (ctx.checker.getSymbolAtLocation(node) !== sym) return;
+    if (methodCallOf(node) === null) escaped = node;
+  });
+  return escaped;
+}
+
+/** The call a method reference is the callee of (`this.#entry(...)`),
+ * parentheses included, or null when the reference is used as a value. */
+function methodCallOf(node: ts.Node): ts.CallExpression | null {
+  let callee: ts.Node = node;
+  let parent = callee.parent;
+  // The reference is the name of a property access (`this.#entry`).
+  if (parent !== undefined && ts.isPropertyAccessExpression(parent) && parent.name === callee) {
+    callee = parent;
+    parent = callee.parent;
+  }
+  while (parent !== undefined && ts.isParenthesizedExpression(parent)) {
+    callee = parent;
+    parent = callee.parent;
+  }
+  if (parent === undefined || !ts.isCallExpression(parent)) return null;
+  return parent.expression === callee ? parent : null;
 }
 
 /** The function a `const` binding's symbol declares, or null for anything

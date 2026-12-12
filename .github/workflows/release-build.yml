@@ -468,7 +468,7 @@ jobs:
       - name: Build the ARM64 Windows runtime pack
         run: CC=zig AR=zig pnpm --filter @scriptc/runtime-win32-arm64-msvc build:native
       - name: Verify the ARM64 Windows runtime pack
-        run: node packages/runtime-win32-arm64-msvc/scripts/verify.mjs
+        run: node packages/runtime-win32-arm64-msvc/scripts/verify.mjs --require
       - name: Stage the ARM64 Windows runtime pack
         run: |
           mkdir -p "$RUNNER_TEMP/windows-arm64-pack/runtime-win32-arm64-msvc"

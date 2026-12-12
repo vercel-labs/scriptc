@@ -1563,11 +1563,9 @@ export class LlDyn {
     B.line(`${a} = call ptr @scr_closure_new(ptr @${adapter}, ${host.sizeType} 2)`);
     const functionKind = B.tmp();
     const targetKind = B.tmp();
-    const adapterKind = B.tmp();
     B.line(`${functionKind} = call i32 @scr_dyn_function_kind(ptr %d)`);
     B.line(`${targetKind} = getelementptr inbounds %ScrClosure, ptr ${a}, i64 0, i32 4`);
-    B.line(`${adapterKind} = or i32 ${functionKind}, ${CLOSURE_KIND.CHECKED_ADAPTER}`);
-    B.line(`store i32 ${adapterKind}, ptr ${targetKind}`);
+    B.line(`store i32 ${functionKind}, ptr ${targetKind}`);
     const box0 = B.tmp();
     B.line(
       `${box0} = call ptr @scr_box_new_obj(ptr @scr_dyn_retain_v, ptr @scr_dyn_release_v, ptr @scr_dyn_trace_v)`,

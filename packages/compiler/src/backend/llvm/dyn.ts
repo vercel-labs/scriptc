@@ -4004,6 +4004,16 @@ export class LlDyn {
         B.terminate(`ret ptr ${retained}`);
         break;
       }
+      case "jsval": {
+        // A jsval slot (ir/jsval-fields.ts) keeps the cell under the cell
+        // tag: scr_js_from_dyn consumes the retained cell.
+        const retained = this.retainDyn(B, "%d");
+        host.declare(`declare ptr @scr_js_from_dyn(ptr)`);
+        const r = B.tmp();
+        B.line(`${r} = call ptr @scr_js_from_dyn(ptr ${retained})`);
+        B.terminate(`ret ptr ${r}`);
+        break;
+      }
       case "procStream": {
         host.declare(`declare double @scr_dyn_process_stdio_fd(ptr, ptr)`);
         const r = B.tmp();
@@ -5228,6 +5238,14 @@ export class LlDyn {
       }
       case "dyn": {
         const r = this.retainDyn(B, "%v");
+        B.terminate(`ret ptr ${r}`);
+        break;
+      }
+      case "jsval": {
+        // A jsval slot's value as a cell: an immediate is boxed.
+        host.declare(`declare ptr @scr_js_to_dyn_borrow(ptr)`);
+        const r = B.tmp();
+        B.line(`${r} = call ptr @scr_js_to_dyn_borrow(ptr %v)`);
         B.terminate(`ret ptr ${r}`);
         break;
       }

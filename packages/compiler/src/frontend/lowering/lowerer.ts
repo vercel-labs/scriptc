@@ -370,6 +370,7 @@ import type {
 import { assignLegacyTiers, type DynamicFunction } from "../../ir/tiers.js";
 import { dynamicSlotOperationCounts, dynamicTierWarnings } from "./dynamic-tier.js";
 import { promoteJsvals } from "../../ir/jsval.js";
+import { promoteJsvalFields } from "../../ir/jsval-fields.js";
 import { returnDispatchReceivers } from "./receiver-returns.js";
 import {
   analyzeTiers,
@@ -17727,8 +17728,12 @@ export class Lowerer {
     // Dynamic-tier functions compute with jsval values (ir/jsval.ts). The
     // rewrite keeps every dynamic operation dynamic (each dyn operator
     // becomes its js twin), so coverage's dynamic statements are unchanged.
-    if (module && this.dynamicFunctions.length > 0)
+    if (module && this.dynamicFunctions.length > 0) {
       this.timedPass("promoteJsvals", () => promoteJsvals(module));
+      // Untyped class fields that dynamic-tier code updates hold jsvals
+      // too (ir/jsval-fields.ts).
+      this.timedPass("promoteJsvalFields", () => promoteJsvalFields(module));
+    }
     // Receiver proofs that took `call` and `apply` for the builtins, in a
     // program whose finished module gives a function its own.
     const ownCallRefusals = module ? refuseForwardsToOwnCall(this, module) : [];

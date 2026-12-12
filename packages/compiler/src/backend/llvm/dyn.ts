@@ -1549,7 +1549,6 @@ export class LlDyn {
     host.declare(`declare void @scr_dyn_trace_v(ptr, ptr, ptr)`);
     host.declare(`declare void @scr_dyn_release_v(ptr)`);
     host.declare(`declare i32 @scr_dyn_function_kind(ptr)`);
-    host.declare(`declare void @scr_dyn_adopt_identity(ptr, ptr)`);
     const callable = B.tmp();
     const valid = B.newLabel("dcbf.k");
     const invalid = B.newLabel("dcbf.f");
@@ -1584,7 +1583,6 @@ export class LlDyn {
     B.line(`store ptr ${box1}, ptr ${capp1}`);
     const rr = this.retainDyn(B, "%recv");
     B.line(`call void @scr_box_set_ref(ptr ${box1}, ptr ${rr})`);
-    B.line(`call void @scr_dyn_adopt_identity(ptr ${a}, ptr %d)`);
     B.terminate(`ret ptr ${a}`);
     this.defs.push(
       `define internal ptr @${name}(ptr %d, ptr %recv, ptr %path) noinline ${FN_ATTRS} {`,

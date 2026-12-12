@@ -25,6 +25,15 @@ const odd = grouped["odd"] ?? [];
 const even = grouped["even"] ?? [];
 console.log(odd.length, even.length);
 
+// Node's segment loop stops after its last raw segment, so a substitution it
+// never reaches is not converted at all: the groupBy record whose ToString
+// throws still answers the segments, whether the template is written inline or
+// read from a variable.
+const single = Object.groupBy([1], (): string => "k");
+console.log(String.raw({ raw: ["x"] }, single));
+const oneSegment = { raw: ["y"] };
+console.log(String.raw(oneSegment, single));
+
 // A record converted from Object.create(null) keeps its null prototype, so
 // the same ToString throws, while a plain object with the same shape prints
 // "[object Object]".

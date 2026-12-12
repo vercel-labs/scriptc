@@ -21,11 +21,12 @@ export function isArgumentsRead(id: ts.Identifier): boolean {
  * created rather than inside it. `read` answers true to end the walk. */
 function walkArgumentsScope(roots: readonly ts.Node[], read: (node: ts.Node) => boolean): void {
   const pending = [...roots];
-  // Iterative walking, with one explicit stack instead of recursion, preserves
-  // the frontend's nesting fence on deep trees.
-  while (pending.length > 0) {
+  // Iterative walking, with one explicit work list instead of recursion,
+  // preserves the frontend's nesting fence on deep trees. A read cursor keeps
+  // the list linear on wide literals, where shift() would be quadratic.
+  for (let next = 0; next < pending.length; next++) {
     let stopped = false;
-    ts.walkPreorder(pending.shift()!, (node) => {
+    ts.walkPreorder(pending[next]!, (node) => {
       if (read(node)) {
         stopped = true;
         return "stop";

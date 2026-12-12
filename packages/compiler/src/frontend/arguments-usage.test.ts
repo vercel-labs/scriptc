@@ -52,6 +52,14 @@ test("a computed property name of a nested function-like reads the enclosing arg
   expect(readsArguments("function f() { return { m() { return 1; } }; }")).toBe(false);
 });
 
+test("a wide literal of computed method names is scanned in order to its last name", () => {
+  const methods = (last: string): string =>
+    Array.from({ length: 5000 }, (_, i) => `[k${i}]() { return arguments.length; },`).join("") +
+    `[${last}]() { return 1; }`;
+  expect(readsArguments(`function f() { return { ${methods("arguments[0]")} }; }`)).toBe(true);
+  expect(readsArguments(`function f() { return { ${methods("k")} }; }`)).toBe(false);
+});
+
 test("element reads stay unobservable while nothing writes a parameter", () => {
   expect(unobservable("function f(a, b) { return arguments[0] + arguments.length; }")).toBe(true);
   expect(unobservable("function f(a) { var a; return arguments[0]; }")).toBe(true);

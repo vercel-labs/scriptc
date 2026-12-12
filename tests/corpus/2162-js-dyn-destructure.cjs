@@ -34,3 +34,20 @@ try {
 } catch (e) {
   console.log('threw', e.name);
 }
+
+// Assignments to an initially empty object need not run on every path.
+function aggregate(enabled) {
+  const bag = {};
+  if (enabled) {
+    bag.isInt = true;
+    bag.count = 2;
+    bag.label = "ready";
+  }
+  return bag;
+}
+function describe(enabled) {
+  const { isInt: flag, count, label } = aggregate(enabled);
+  console.log(flag ? "integer" : "number", count, label);
+  return () => flag;
+}
+console.log(describe(false)(), describe(true)());

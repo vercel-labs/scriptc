@@ -330,9 +330,9 @@ function declaredReturnTypeInner(
   blame: ts.Node,
 ): IrType {
   if (isJsSourceFile(ts.getSourceFileOfNode(decl)) && ts.isGetAccessorDeclaration(decl)) return DYN;
-  // A JavaScript function that returns a binding a for-in head writes a key
-  // into (analyzeJsForInKeyBindings) answers the key string Node stored;
-  // the checker typed the return from the binding's declaration, so
+  // A JavaScript function returning a widened binding (analyzeJsBindingFlows)
+  // answers the actual value, including a missing field or a for-in key.
+  // The checker typed the return from the binding's declaration, so
   // converting the returned value back to it would throw. An async function
   // resolves that value. (A generator's result channel keeps the checker's
   // generator shape, which its consumers are typed against; the prepass

@@ -4620,11 +4620,9 @@ export class Lowerer {
   /** Bindings a `new Proxy(binding, …)` names as its target (lazy, see
    * isNativeProxyTargetSymbol). */
   private nativeProxyTargetSymbolsCache: Set<ts.Symbol> | null = null;
-  /** JavaScript functions that return a binding a for-in head writes a key
-   * into (analyzeJsForInKeyBindings). The checker types the return from the
-   * binding's declaration, so the function's returned value would be
-   * converted back to that type; the return slot follows the value instead
-   * (declaredReturnType). */
+  /** JavaScript functions that return a widened binding (analyzeJsBindingFlows).
+   * The return slot follows the stored value, not the type inferred from the
+   * binding's declaration (declaredReturnType). */
   readonly jsWidenedReturnDecls = new Set<ts.SignatureDeclaration>();
   /** JavaScript class fields written values outside their JSDoc type
    * (analyzeJsWidenedFields), by declaring class and field name: checked-
@@ -7708,7 +7706,7 @@ export class Lowerer {
     // again when a unit replays (comptimeCallbacksOf in lower-comptime.ts).
     "comptimeCallbacks",
     // The whole-program prepasses analyzeJsWidenedFields,
-    // analyzeJsForInKeyBindings and analyzeJsWidenedBindings compute these
+    // analyzeJsBindingFlows and analyzeJsWidenedBindings compute these
     // sets before lowering begins: a pure function of the program's modules.
     "jsWidenedBindings",
     "jsWidenedFields",
@@ -12419,8 +12417,9 @@ export class Lowerer {
     return owner;
   }
 
-  /** A `for (k in obj)` head writes the key string into its binding. The
-   * binding's collected storage must admit a string before any signature
+  /** An inferred object field may be absent; a `for (k in obj)` head
+   * writes the key string into its binding. In either case the
+   * binding's storage must admit the runtime value before any signature
    * is built, so this runs ahead of collection: a JSDoc-typed parameter's
    * slot becomes checked-dynamic instead of keeping the annotation's type
    * (`@param {number} key` beside `for (key in obj)`), and a module binding
@@ -12428,12 +12427,48 @@ export class Lowerer {
    * later scan's job (analyzeJsWidenedBindings), which also re-asserts
    * these symbols after the runtime-optional array reads can overwrite a
    * local's promotion. */
-  analyzeJsForInKeyBindings(parts: FileParts[]): void {
+  analyzeJsBindingFlows(parts: FileParts[]): void {
     const widened = new Set<ts.Symbol>();
+    const widen = (symbol: ts.Symbol): void => {
+      this.runtimeOptionalBindingTypes.set(symbol, DYN);
+      this.jsWidenedBindings.add(symbol);
+      widened.add(symbol);
+    };
     for (const { sf } of parts) {
       if (!isJsSourceFileName(sf.fileName) || sf.isDeclarationFile) continue;
       if (this.checkedJsFile(sf)) continue;
       ts.walkPreorder(sf, (node) => {
+        // JavaScript infers the field type from assignments to an empty
+        // object, even if no assignment runs. Carry a missing property
+        // through the binding and functions returning it before signatures
+        // fix their result slots.
+        if (
+          ts.isVariableDeclaration(node) &&
+          ts.isObjectBindingPattern(node.name) &&
+          node.initializer &&
+          !node.type &&
+          !hasJsTypeAnnotation(node)
+        ) {
+          const source = this.typeOf(node.initializer);
+          for (const el of node.name.elements.nodes) {
+            if (el.initializer || el.dotDotDotToken || !ts.isIdentifier(el.name)) continue;
+            const key = el.propertyName ?? el.name;
+            if (!ts.isIdentifier(key) && !ts.isStringLiteral(key)) continue;
+            const field = this.checker.getPropertyOfType(source, key.text);
+            if (
+              !field?.declarations.some(
+                (d) =>
+                  ts.isBinaryExpression(d) && d.operatorToken.kind === ts.SyntaxKind.EqualsToken,
+              )
+            )
+              continue;
+            const binding = this.checker.getSymbolAtLocation(el.name);
+            if (!binding || !(this.checker.getTypeOfSymbol(binding).flags & ts.TypeFlags.Primitive))
+              continue;
+            widen(binding);
+          }
+          return undefined;
+        }
         if (!ts.isForInStatement(node) || ts.isVariableDeclarationList(node.initializer))
           return undefined;
         let target: ts.Node = node.initializer;
@@ -12453,9 +12488,7 @@ export class Lowerer {
           jsTypeIsTyped(declared) &&
           !this.checker.isTypeAssignableTo(declared, this.checker.getStringType())
         ) {
-          this.runtimeOptionalBindingTypes.set(symbol, DYN);
-          this.jsWidenedBindings.add(symbol);
-          widened.add(symbol);
+          widen(symbol);
         }
         return undefined;
       });
@@ -12954,7 +12987,7 @@ export class Lowerer {
    * would check the caller's value back into it and throw where Node stores
    * it as is. A JSDoc `@param` type keeps its declared storage, exactly like
    * a variable's `@type`; a for-in head's binding is the exception
-   * (analyzeJsForInKeyBindings). */
+   * (analyzeJsBindingFlows). */
   analyzeJsWidenedBindings(parts: FileParts[]): void {
     for (const { sf } of parts) {
       if (!isJsSourceFileName(sf.fileName) || sf.isDeclarationFile) continue;
@@ -13320,8 +13353,8 @@ export class Lowerer {
         return undefined;
       });
     }
-    // A module binding widened before collection (analyzeJsForInKeyBindings
-    // closes that set over the bindings that store a key) keeps its global
+    // A module binding widened before collection (analyzeJsBindingFlows
+    // follows the values into other bindings) keeps its global
     // storage dynamic for every read, including the exports that name it.
     for (const symbol of this.jsWidenedBindings) {
       const global = this.globalsBySymbol.get(symbol);
@@ -17150,7 +17183,7 @@ export class Lowerer {
       this.analyzeJsWidenedFields(parts);
       this.analyzeJsCallArgumentParameters(parts);
       this.analyzeDeclarationTwinCallArguments(parts);
-      this.analyzeJsForInKeyBindings(parts);
+      this.analyzeJsBindingFlows(parts);
     });
     this.collectProgram(parts);
     registerPrototypeAugmentations(this, parts);
@@ -18020,7 +18053,7 @@ export class Lowerer {
         this.analyzeJsWidenedFields(parts);
         this.analyzeJsCallArgumentParameters(parts);
         this.analyzeDeclarationTwinCallArguments(parts);
-        this.analyzeJsForInKeyBindings(parts);
+        this.analyzeJsBindingFlows(parts);
       });
       const collectStarted = performance.now();
       this.collectProgram(parts);

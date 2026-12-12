@@ -513,7 +513,7 @@ export function paramShape(lowerer: Lowerer, param: ts.ParameterDeclaration): Pa
       : { type: DYN, mode: "required" };
   // A JavaScript parameter among the bindings a for-in head writes keys into
   // (or that stores one) takes checked-dynamic storage in its slot too
-  // (analyzeJsForInKeyBindings, analyzeJsWidenedBindings): the loop writes the
+  // (analyzeJsBindingFlows, analyzeJsWidenedBindings): the loop writes the
   // key through the parameter, and a caller passes whatever Node passes.
   if (
     isJsSourceFile(ts.getSourceFileOfNode(param)) &&

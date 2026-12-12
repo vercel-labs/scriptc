@@ -44,6 +44,20 @@ try {
   const e = error as { message: string; code: string };
   console.log("dbname:", e.message, e.code);
 }
+// The same untyped member spelled in a fresh literal, by name and by a
+// statically known computed key, reaches the native validation as is.
+try {
+  copy.deserialize(bytes, { dbName: 1 as any });
+} catch (error) {
+  const e = error as { message: string; code: string };
+  console.log("dbname literal:", e.message, e.code);
+}
+try {
+  copy.deserialize(bytes, { ["dbName"]: 1 as any });
+} catch (error) {
+  const e = error as { message: string; code: string };
+  console.log("dbname computed:", e.message, e.code);
+}
 console.log(copy.prepare("SELECT a FROM t ORDER BY a").all());
 copy.close();
 source.close();

@@ -871,14 +871,17 @@ function bigintStep(op: "+" | "-", old: IrExpr, loc: SrcLoc): IrExpr {
   };
 }
 
-/** A JavaScript class instance keeps the own properties a program defines on
- * it in its property bag. An own property there shadows the class's accessor:
- * Node's [[Set]] stops at the receiver's first own descriptor and never walks
- * on to the prototype's setter. `write` lowers the declared-setter write used
- * only when the instance holds no own descriptor of the name. The receiver and
- * the right-hand side run first, as Node evaluates them before [[Set]], so the
- * bag and the descriptor are read only after a right-hand side has had its
- * chance to define the own property. Null for every other target. */
+/** A class instance keeps the own properties a program defines on it in its
+ * property bag. An own property there shadows the class's accessor: Node's
+ * [[Set]] stops at the receiver's first own descriptor and never walks on to
+ * the prototype's setter. `write` lowers the declared-setter write used only
+ * when the instance holds no own descriptor of the name. The receiver and the
+ * right-hand side run first, as Node evaluates them before [[Set]], so the bag
+ * and the descriptor are read only after a right-hand side has had its chance
+ * to define the own property. A JavaScript class pays for the test on every
+ * accessor write; a typed class only when the program defines an own property
+ * of the accessor's name on an instance somewhere (instanceDefinedAccessors).
+ * Null for every other target. */
 function ownAccessorWrite(
   lowerer: Lowerer,
   target: Extract<FieldTarget, { container: "accessor" }>,
@@ -897,8 +900,9 @@ function ownAccessorWrite(
   const info = lowerer.classes.get(target.className);
   if (!info || info.decl === null || runtimeRooted(info)) return null;
   if (
-    !isJsSourceFile(ts.getSourceFileOfNode(info.decl)) ||
-    !isJsSourceFile(ts.getSourceFileOfNode(blame))
+    !lowerer.instanceDefinesAccessor(target.field) &&
+    (!isJsSourceFile(ts.getSourceFileOfNode(info.decl)) ||
+      !isJsSourceFile(ts.getSourceFileOfNode(blame)))
   )
     return null;
   const receiverValue = target.obj;

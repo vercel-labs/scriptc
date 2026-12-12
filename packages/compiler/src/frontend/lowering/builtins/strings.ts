@@ -1,22 +1,86 @@
-import { numLit } from "../../../ir/build.js";
+import { numLit, strLit, varRef } from "../../../ir/build.js";
 import * as ts from "../../ts7/adapter.js";
 import { type Lowerer } from "../lowerer.js";
 import { locOf } from "../../program.js";
-import { lowerOptionalArgument, lowerStringSearchArgument } from "../optional-arguments.js";
-import { lowerToNumberArguments } from "../lower-exprs.js";
 import {
+  coerceStringSearchValue,
+  defaultAfterUndefined,
+  lowerPositionArgument,
+  lowerStaticallyUndefinedArgument,
+  lowerStringSearchArgument,
+  positionNumber,
+} from "../optional-arguments.js";
+import { lowerToNumberArguments } from "../lower-exprs.js";
+import { checkedIterableSpread } from "../checked-iterable-spread.js";
+import { lowerStringCodesValue } from "../lower-builtin-values.js";
+import {
+  BIGINT_BYTES_NAMES,
   BOOL,
   DYN,
   F64,
   type IrExpr,
   type IrStmt,
   NULL_T,
+  type SrcLoc,
   STRING,
   arrayOf,
   bytesOf,
   isUnitType,
   typeEquals,
 } from "../../../ir/ir.js";
+
+/** Whether the checker types a value as a BigInt typed array (or a union of
+ * them). Their elements are BigInts, which ToNumber rejects, so the packed
+ * number paths cannot read them. */
+function isBigIntTypedArray(type: ts.Type): boolean {
+  const arms = type.isUnionType() ? ts.constituentTypes(type) : [type];
+  return (
+    arms.length > 0 &&
+    arms.every((arm) => {
+      const symbol = arm.getSymbol();
+      return symbol !== undefined && BIGINT_BYTES_NAMES.has(ts.symbolName(symbol));
+    })
+  );
+}
+
+/** Whether a lowered value is a literal, which reads the same wherever in a
+ * call it is evaluated. A variable read is not one: a later argument may
+ * assign the variable. */
+function isLiteralValue(value: IrExpr): boolean {
+  return (
+    value.kind === "numLit" ||
+    value.kind === "strLit" ||
+    value.kind === "boolLit" ||
+    value.kind === "unitLit"
+  );
+}
+
+/** `String.fromCharCode/fromCodePoint(...source)` over a BigInt typed array
+ * or an untyped source spreads through the iterator protocol, as in Node: a
+ * detached view throws the values iterator's TypeError before any element is
+ * read, an overridden Symbol.iterator is honoured, and each element arrives
+ * as an argument converted with ToNumber, which throws Node's TypeError for
+ * a BigInt (an empty iterable contributes no argument). Sources proven to
+ * hold numbers keep the packed path. */
+function lowerIteratedCodesSpread(
+  lowerer: Lowerer,
+  node: ts.Expression,
+  member: "fromCharCode" | "fromCodePoint",
+  loc: SrcLoc,
+): IrExpr {
+  const source = lowerer.lowerExprExpecting(node, DYN);
+  const spelling = ts.getTextOfNode(node);
+  const called: IrExpr = {
+    kind: "dynCall",
+    callee: lowerStringCodesValue(lowerer, member, loc),
+    calleeName: `String.${member}`,
+    args: [checkedIterableSpread(lowerer, source, spelling, loc)],
+    spreads: [{ arg: 0, what: spelling }],
+    type: DYN,
+    loc,
+  };
+  return { kind: "dynCheck", value: called, type: STRING, loc };
+}
 
 /** `String.fromCharCode/fromCodePoint(...codes)` on THE String global: every argument
  * lowers as a number and packs into ONE f64[] array-literal argument
@@ -38,10 +102,10 @@ export function lowerStringStaticCall(
   // is a string[] read off any record that carries one (the lib's
   // parameter type — an object literal or a TemplateStringsArray-shaped
   // record); each substitution stringifies through the static ToString
-  // (numbers/booleans/strings — the toString node; records print
-  // "[object Object]" there like JS) and packs into ONE string[]
-  // literal, the fromCharCode convention. The runtime interleaves per
-  // the spec's loop.
+  // (numbers/booleans/strings/bigints — the toString node and the bigint
+  // helper; records print "[object Object]" there like JS) and packs into
+  // ONE string[] literal, the fromCharCode convention. The runtime
+  // interleaves per the spec's loop.
   if (member === "raw") {
     if (
       call.arguments.nodes.length < 1 ||
@@ -55,43 +119,72 @@ export function lowerStringStaticCall(
     const tmplNode = call.arguments.nodes[0]!;
     const tmpl = lowerer.lowerExpr(tmplNode);
     const rawT = arrayOf(STRING);
-    let raw: IrExpr | null = null;
-    if (tmpl.type.kind === "record") {
-      const shape = lowerer.shapes.get(tmpl.type.shapeId);
-      const rawField = shape?.fields.find((f) => f.name === "raw");
-      if (rawField && typeEquals(rawField.type, rawT)) {
-        raw = {
-          kind: "recordGet",
-          obj: tmpl,
-          shapeId: tmpl.type.shapeId,
-          field: "raw",
-          type: rawT,
-          loc,
-        };
-      }
-    }
-    if (raw === null) {
+    const tmplType = tmpl.type;
+    const shape = tmplType.kind === "record" ? lowerer.shapes.get(tmplType.shapeId) : undefined;
+    const rawField = shape?.fields.find((f) => f.name === "raw");
+    if (tmplType.kind !== "record" || !rawField || !typeEquals(rawField.type, rawT)) {
       lowerer.noLowering(
         "String.raw over this template shape",
         tmplNode,
         "the template must carry a string[] `raw` member: String.raw({ raw: [...] }, ...subs)",
       );
     }
+    // Node evaluates every call argument left to right before String.raw
+    // reads `template.raw`, so the template and each substitution land in a
+    // hidden local in source order first. A substitution that mutates the
+    // held template's `raw` member is then observed; reassigning the template
+    // variable itself is not, since the held local keeps the original object.
+    const stmts: IrStmt[] = [];
+    const hold = (value: IrExpr, always = false): IrExpr => {
+      if (!always && isLiteralValue(value)) return value;
+      const local = lowerer.declareHiddenLocal("%stringRawArg", value.type);
+      stmts.push({ kind: "varDecl", localId: local.id, init: value, loc: value.loc });
+      return varRef(local.id, value.type, value.loc);
+    };
+    const heldTmpl = hold(tmpl, true);
+    const raw: IrExpr = {
+      kind: "recordGet",
+      obj: heldTmpl,
+      shapeId: tmplType.shapeId,
+      field: "raw",
+      type: rawT,
+      loc,
+    };
     const subs = call.arguments.nodes.slice(1).map((a): IrExpr => {
       const v = lowerer.lowerExpr(a);
-      if (isUnitType(v.type)) return lowerer.ensureString(v, a);
-      if (v.type.kind === "string") return v;
-      if (v.type.kind === "f64" || v.type.kind === "bool" || v.type.kind === "record") {
-        return { kind: "toString", operand: v, type: STRING, loc };
+      const kind = v.type.kind;
+      if (
+        !isUnitType(v.type) &&
+        kind !== "string" &&
+        kind !== "bigint" &&
+        kind !== "f64" &&
+        kind !== "bool" &&
+        kind !== "record"
+      ) {
+        lowerer.noLowering(
+          `String.raw substitutions of type '${lowerer.fmt(v.type)}'`,
+          a,
+          "numbers, strings, booleans, bigints, and records stringify statically",
+        );
       }
-      lowerer.noLowering(
-        `String.raw substitutions of type '${lowerer.fmt(v.type)}'`,
-        a,
-        "numbers, strings, booleans, and records stringify statically",
-      );
+      // A unit-typed substitution keeps its own sequencing (an assignment or
+      // a call inside the expression still runs), but it is held as the text
+      // it spells, since a hidden local cannot carry a bare unit type.
+      if (isUnitType(v.type)) return hold(lowerer.ensureString(v, a));
+      const held = hold(v);
+      if (held.type.kind === "string") return held;
+      if (held.type.kind === "bigint") return lowerer.ensureString(held, a);
+      return { kind: "toString", operand: held, type: STRING, loc };
     });
     const packedSubs: IrExpr = { kind: "arrayLit", elems: subs, type: rawT, loc };
-    return { kind: "libCall", fn: "string.raw", args: [raw, packedSubs], type: STRING, loc };
+    const result: IrExpr = {
+      kind: "libCall",
+      fn: "string.raw",
+      args: [raw, packedSubs],
+      type: STRING,
+      loc,
+    };
+    return { kind: "seqExpr", stmts, result, type: STRING, loc };
   }
   const spread = call.arguments.nodes.find(ts.isSpreadElement);
   if (spread) {
@@ -105,7 +198,14 @@ export function lowerStringStaticCall(
     // A typed-array/Buffer spread (String.fromCharCode(...data.slice(4, 8))
     // — the magic-number ASCII probe) passes the bytes value through; the
     // runtime reads its elements like the packed-array form.
-    const spreadT = lowerer.mapTypeOf(lowerer.typeOf(spread.expression));
+    const spreadCheckerT = lowerer.typeOf(spread.expression);
+    const spreadUntyped = (spreadCheckerT.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
+    const spreadT = spreadUntyped ? DYN : lowerer.mapTypeOf(spreadCheckerT);
+    // An untyped source may hold anything at run time (a BigInt typed array
+    // among them), so it iterates and converts each element like Node; a
+    // checked number[] cast would read a typed array's elements as numbers.
+    if (spreadT?.kind === "dyn" || isBigIntTypedArray(spreadCheckerT))
+      return lowerIteratedCodesSpread(lowerer, spread.expression, member, loc);
     if (spreadT?.kind === "bytes") {
       const packed = lowerer.lowerExpr(spread.expression);
       if (packed.type.kind !== "bytes")
@@ -155,17 +255,51 @@ function lowerFromCharCodeApply(
   const checkerT = lowerer.typeOf(listNode);
   const untyped = (checkerT.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
   const listT = untyped ? DYN : lowerer.mapTypeOf(checkerT);
+  const bigIntCodes = !untyped && isBigIntTypedArray(checkerT);
   if (
-    listT === null ||
-    (listT.kind !== "bytes" && listT.kind !== "dyn" && !typeEquals(listT, arrayOf(F64)))
+    !bigIntCodes &&
+    (listT === null ||
+      (listT.kind !== "bytes" && listT.kind !== "dyn" && !typeEquals(listT, arrayOf(F64))))
   ) {
     return null;
   }
   const loc = locOf(call);
   const thisArg = lowerer.lowerExprExpecting(call.arguments.nodes[0]!, DYN);
   const stmts: IrStmt[] = [{ kind: "exprStmt", expr: thisArg, loc: thisArg.loc }];
-  if (listT.kind !== "dyn") {
-    const list = lowerer.lowerExprExpecting(listNode, listT);
+  // Function.prototype.apply's generic array-like call: CreateListFromArrayLike
+  // checks the native argument limit against the list's length, then reads
+  // each element as a JS value for the callee's ToNumber.
+  const genericApply = (list: IrExpr): IrExpr => ({
+    kind: "dynCheck",
+    value: {
+      kind: "dynInvoke",
+      recv: lowerer.lowerExprExpecting(target, DYN),
+      method: "apply",
+      calleeName: "String.fromCharCode.apply",
+      args: [
+        {
+          kind: "dynFrom",
+          value: { kind: "unitLit", unit: "null", type: NULL_T, loc },
+          type: DYN,
+          loc,
+        },
+        list,
+      ],
+      type: DYN,
+      loc,
+    },
+    type: STRING,
+    loc,
+  });
+  // A BigInt typed array's elements are BigInts, which no packed path reads:
+  // the list takes the generic call, whose argument-limit check precedes the
+  // first element's ToNumber TypeError.
+  if (bigIntCodes) {
+    const result = genericApply(lowerer.lowerExprExpecting(listNode, DYN));
+    return { kind: "seqExpr", stmts, result, type: STRING, loc };
+  }
+  if (listT!.kind !== "dyn") {
+    const list = lowerer.lowerExprExpecting(listNode, listT!);
     const result: IrExpr = {
       kind: "libCall",
       fn: "string.fromCharCode",
@@ -184,28 +318,7 @@ function lowerFromCharCodeApply(
   });
   const list = (): IrExpr => ({ kind: "varRef", localId: listLocal.id, type: DYN, loc });
   const bytes = bytesOf("u8");
-  const generic: IrExpr = {
-    kind: "dynCheck",
-    value: {
-      kind: "dynInvoke",
-      recv: lowerer.lowerExprExpecting(target, DYN),
-      method: "apply",
-      calleeName: "String.fromCharCode.apply",
-      args: [
-        {
-          kind: "dynFrom",
-          value: { kind: "unitLit", unit: "null", type: NULL_T, loc },
-          type: DYN,
-          loc,
-        },
-        list(),
-      ],
-      type: DYN,
-      loc,
-    },
-    type: STRING,
-    loc,
-  };
+  const generic = genericApply(list());
   const result: IrExpr = {
     kind: "ternary",
     cond: { kind: "dynTest", test: "bytes", bytesElem: "u8", value: list(), type: BOOL, loc },
@@ -247,20 +360,44 @@ export function lowerStringLastIndexOfCall(
   const receiver = lowerer.lowerExprExpecting(access.expression, STRING);
   const positionNode = call.arguments.nodes[1];
   if (!positionNode) return stringLastIndexOf(lowerer, call, receiver);
-  const needle = lowerer.lowerExprExpecting(call.arguments.nodes[0]!, STRING);
-  const position = lowerOptionalArgument(
-    lowerer,
-    positionNode,
-    F64,
-    numLit(Number.MAX_SAFE_INTEGER, loc),
+  // Node evaluates the receiver and BOTH raw arguments left to right before
+  // it converts the search value (whose ToString throws for a Symbol) and
+  // the position. Snapshot each value that is not a literal in a temporary,
+  // in source order: an effectful argument still runs when the search
+  // conversion throws, and a variable read keeps the value it had before a
+  // later argument assigned it.
+  const needleNode = call.arguments.nodes[0]!;
+  const stmts: IrStmt[] = [];
+  const hold = (value: IrExpr): IrExpr => {
+    if (isLiteralValue(value)) return value;
+    const local = lowerer.declareHiddenLocal("%stringSearchArg", value.type);
+    stmts.push({ kind: "varDecl", localId: local.id, init: value, loc: value.loc });
+    return varRef(local.id, value.type, value.loc);
+  };
+  const heldReceiver = hold(receiver);
+  // A statically undefined or void search value is ToString(undefined); a
+  // void position (a call that returns nothing) runs for its effects and
+  // then reads as the omitted position.
+  const undefinedNeedle = lowerStaticallyUndefinedArgument(lowerer, needleNode);
+  const heldNeedle = hold(
+    undefinedNeedle
+      ? defaultAfterUndefined(undefinedNeedle, strLit("undefined", loc))
+      : lowerer.lowerExpr(needleNode),
   );
-  return {
+  const maxPosition = (): IrExpr => numLit(Number.MAX_SAFE_INTEGER, loc);
+  const heldPosition = hold(lowerPositionArgument(lowerer, positionNode, maxPosition()));
+  const result: IrExpr = {
     kind: "libCall",
     fn: "string.lastIndexOfFrom",
-    args: [receiver, needle, position],
+    args: [
+      heldReceiver,
+      coerceStringSearchValue(lowerer, heldNeedle, needleNode, loc),
+      positionNumber(lowerer, heldPosition, maxPosition(), positionNode, "string position"),
+    ],
     type: F64,
     loc,
   };
+  return stmts.length === 0 ? result : { kind: "seqExpr", stmts, result, type: F64, loc };
 }
 
 /** `s.lastIndexOf(searchValue?)` where the checker types `s` as `any` and

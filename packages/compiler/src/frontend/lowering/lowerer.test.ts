@@ -267,7 +267,18 @@ test("optional union widening keeps refused and missing contracts current", () =
     unionId: lowerer.unions.recursiveRef(recursive, () => "Recursive"),
   };
   expect(lowerer.withUndefinedArmOf(pending)).not.toBeNull();
-  lowerer.unions.finalizeRecursive(recursive, [{ kind: "promise", inner: F64 }, STRING]);
+  const promiseArmed: IrType = {
+    kind: "union",
+    unionId: lowerer.unions.intern([{ kind: "promise", inner: F64 }, STRING]),
+  };
+  const widened = lowerer.withUndefinedArmOf(promiseArmed);
+  expect(widened?.kind).toBe("union");
+  if (widened?.kind !== "union") throw new Error("expected optional promise union");
+  expect(lowerer.unions.get(widened.unionId)?.arms).toHaveLength(3);
+  lowerer.unions.finalizeRecursive(recursive, [
+    { kind: "promise", inner: F64 },
+    { kind: "promise", inner: STRING },
+  ]);
   expect(lowerer.withUndefinedArmOf(pending)).toBeNull();
   expect(lowerer.withUndefinedArmOf(pending)).toBeNull();
 

@@ -16,6 +16,10 @@
 #include "scr_regex.h"
 #include "scr_url.h"
 
+#if defined(__APPLE__)
+int scr_dyn_urlpattern_unit_linked = 1;
+#endif
+
 /* The global URLPattern class: the standard's algorithms. A pattern is
  * tokenized (asterisks and other modifiers, escapes, `{...}` groups,
  * `:name` parts and `(regexp)` parts), parsed into parts, and compiled to
@@ -84,7 +88,25 @@ static void ws_type_error(const char *message) {
 static bool ws_is_name_cp(unsigned char c, bool first) {
   if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) return true;
   if (c >= '0' && c <= '9') return !first;
-  return c == '_' || (first && c == '$');
+  return c == '_' || c == '$';
+}
+
+/* Byte length of the code point starting at s[at], clamped to the input's
+ * remaining bytes. The tokenizer splits a pattern at code point boundaries,
+ * so this is a width calculation for the canonical UTF-8 a pattern string
+ * arrives as (WTF-8 for a lone surrogate), not a validator: the lead byte's
+ * range selects 1 to 4 bytes, and a canonical lead takes that width whatever
+ * trails it. A byte no canonical sequence starts with (a stray continuation
+ * byte, the overlong leads 0xC0 and 0xC1, a lead past 0xF4) stands for
+ * itself. */
+static size_t ws_utf8_seq_len(const unsigned char *s, size_t n, size_t at) {
+  unsigned char c = s[at];
+  size_t len = 1;
+  if (c >= 0xC2 && c <= 0xDF) len = 2;
+  else if (c >= 0xE0 && c <= 0xEF) len = 3;
+  else if (c >= 0xF0 && c <= 0xF4) len = 4;
+  if (len > n - at) len = n - at;
+  return len;
 }
 
 /* Tokenize `input`. `strict` throws the standard's TypeError on a
@@ -115,8 +137,9 @@ static bool ws_tokenize(ScrStr *input, bool strict, WsTokens *out) {
         i++;
         continue;
       }
-      ws_tokens_push(out, TK_ESCAPED_CHAR, scr_str_new((const char *)&s[i + 1], 1), i);
-      i += 2;
+      size_t escaped_len = ws_utf8_seq_len(s, n, i + 1);
+      ws_tokens_push(out, TK_ESCAPED_CHAR, scr_str_new((const char *)&s[i + 1], escaped_len), i);
+      i += 1 + escaped_len;
       continue;
     }
     if (c == '{') {
@@ -200,8 +223,9 @@ static bool ws_tokenize(ScrStr *input, bool strict, WsTokens *out) {
       i = at;
       continue;
     }
-    ws_tokens_push(out, TK_CHAR, scr_str_new((const char *)&s[i], 1), i);
-    i++;
+    size_t char_len = ws_utf8_seq_len(s, n, i);
+    ws_tokens_push(out, TK_CHAR, scr_str_new((const char *)&s[i], char_len), i);
+    i += char_len;
   }
   ws_tokens_push(out, TK_END, scr_str_new("", 0), n);
   if (failed && strict) {

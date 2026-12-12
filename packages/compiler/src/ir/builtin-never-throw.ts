@@ -3,6 +3,7 @@ import { abortNeverThrow } from "./builtin-never-throw/abort.js";
 import { ahNeverThrow } from "./builtin-never-throw/ah.js";
 import { alsNeverThrow } from "./builtin-never-throw/als.js";
 import { arNeverThrow } from "./builtin-never-throw/ar.js";
+import { arrayNeverThrow } from "./builtin-never-throw/array.js";
 import { bytesNeverThrow } from "./builtin-never-throw/bytes.js";
 import { childNeverThrow } from "./builtin-never-throw/child.js";
 import { closureNeverThrow } from "./builtin-never-throw/closure.js";
@@ -37,6 +38,7 @@ import { sourceMapNeverThrow } from "./builtin-never-throw/sourceMap.js";
 import { sqliteNeverThrow } from "./builtin-never-throw/sqlite.js";
 import { statWatcherNeverThrow } from "./builtin-never-throw/statWatcher.js";
 import { streamNeverThrow } from "./builtin-never-throw/stream.js";
+import { strNeverThrow } from "./builtin-never-throw/str.js";
 import { teNeverThrow } from "./builtin-never-throw/te.js";
 import { testNeverThrow } from "./builtin-never-throw/test.js";
 import { textNeverThrow } from "./builtin-never-throw/text.js";
@@ -69,6 +71,7 @@ export const NEVER_THROW_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   ...ahNeverThrow,
   ...alsNeverThrow,
   ...arNeverThrow,
+  ...arrayNeverThrow,
   ...bytesNeverThrow,
   ...childNeverThrow,
   ...closureNeverThrow,
@@ -103,6 +106,7 @@ export const NEVER_THROW_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   ...sqliteNeverThrow,
   ...statWatcherNeverThrow,
   ...streamNeverThrow,
+  ...strNeverThrow,
   ...teNeverThrow,
   ...testNeverThrow,
   ...textNeverThrow,

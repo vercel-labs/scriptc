@@ -165,6 +165,12 @@ ScrStr *scr_str_cp_at_byte(ScrStr *s, uint64_t b);
 /* [...s] and Array.from(s): the code-point characters of s in order, as a
  * fresh string array of exactly that length. Returns +1. */
 struct ScrArr *scr_str_code_points(ScrStr *s);
+/* `Array.from(s).length` / `[...s].length`: the code-point count, without
+ * building the array. Borrows s. */
+double scr_str_code_point_count(const ScrStr *s);
+/* `[...s].reverse().join("")`: the code points of s in reverse order, in one
+ * allocation (+1), canonically stored. Borrows s. */
+ScrStr *scr_str_reverse_code_points(ScrStr *s);
 
 /* trimStart()/trimEnd(): the one-sided halves of trim. Returns +1. */
 ScrStr *scr_str_trim_start(ScrStr *s);

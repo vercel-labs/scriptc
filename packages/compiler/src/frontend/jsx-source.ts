@@ -52,7 +52,10 @@ export interface JsxPragmas {
 export function jsxPragmas(text: string): JsxPragmas {
   const pragmas: JsxPragmas = {};
   for (const comment of leadingMultiLineComments(text)) {
-    const pattern = /@(\S+)(\s+(?:\S.*)?)?$/gm;
+    // A pragma's value is the rest of its own line: the whitespace separating a
+    // pragma from its value may not cross a line break, or the ` * ...` line
+    // under an empty `@jsx` becomes its value.
+    const pattern = /@(\S+)([^\S\r\n\u2028\u2029]+(?:\S.*)?)?$/gm;
     for (let match = pattern.exec(comment); match !== null; match = pattern.exec(comment)) {
       const argument = match[2]?.trim().split(/\s+/)[0];
       if (!argument) continue;
@@ -75,7 +78,9 @@ export function jsxPragmas(text: string): JsxPragmas {
   return pragmas;
 }
 
-/** The `/* ... *\/` comments before a file's first token (after a shebang). */
+/** The text of the multi-line comments before a file's first token (after a
+ * shebang), without the `/*` and `*\/` delimiters: a pragma value ends where
+ * the comment does, not at its closing `*\/`. */
 function leadingMultiLineComments(text: string): string[] {
   const comments: string[] = [];
   let i = text.startsWith("#!") ? text.indexOf("\n") : 0;
@@ -88,9 +93,8 @@ function leadingMultiLineComments(text: string): string[] {
       while (i < text.length && !isLineBreak(text.charCodeAt(i))) i++;
     } else if (text.startsWith("/*", i)) {
       const end = text.indexOf("*/", i + 2);
-      const close = end < 0 ? text.length : end + 2;
-      comments.push(text.slice(i, close));
-      i = close;
+      comments.push(text.slice(i + 2, end < 0 ? text.length : end));
+      i = end < 0 ? text.length : end + 2;
     } else {
       break;
     }
@@ -384,8 +388,8 @@ class JsxRewriter {
   file(): LoweredJsx {
     this.copy(0, this.text.length);
     const insertAt =
-      this.plan.runtime === "automatic" || this.helpersUsed.size > 0 ? this.prologueEnd() : -1;
-    if (insertAt >= 0) this.insertPrologue(insertAt);
+      this.plan.runtime === "automatic" || this.helpersUsed.size > 0 ? this.prologueEnd() : null;
+    if (insertAt !== null) this.insertPrologue(insertAt.at, insertAt.afterBareDirective);
     const segments = this.segments;
     const total = this.length;
     return {
@@ -504,25 +508,35 @@ class JsxRewriter {
   }
 
   /** Where the runtime imports go: after the leading "use strict"-style
-   * directives, else before the first statement, so the inserted text
-   * shares that statement's line. */
-  private prologueEnd(): number {
+   * directives, else before the first statement, so the inserted text shares
+   * that statement's line. A directive written without a semicolon ends its
+   * statement through the line break alone, so the insertion has to separate
+   * itself from the literal: `"use client"import { ... }` is no statement, and
+   * `"use client"` would stop being a directive. */
+  private prologueEnd(): { at: number; afterBareDirective: boolean } | null {
     const statements = this.sf.statements.nodes;
-    let end = -1;
+    let directive: ts.ExpressionStatement | undefined;
     for (const statement of statements) {
       if (!ts.isExpressionStatement(statement) || !ts.isStringLiteral(statement.expression)) break;
-      end = statement.end;
+      directive = statement;
     }
-    if (end >= 0) return end;
+    if (directive !== undefined) {
+      // The only text after an expression statement's expression is its
+      // semicolon, so equal ends mean the source left it out.
+      return { at: directive.end, afterBareDirective: directive.end === directive.expression.end };
+    }
     const first = statements[0];
-    return first === undefined ? this.text.length : first.getStart(this.sf);
+    return {
+      at: first === undefined ? this.text.length : first.getStart(this.sf),
+      afterBareDirective: false,
+    };
   }
 
   /** Inserts the type helpers and the imports (or, in a CommonJS file, the
    * requires) of the runtime functions the file's JSX used, and react-jsxdev's
    * file name constant, at `at`: imports in the reverse order of their
    * modules' first use, as TypeScript inserts each after the prologue. */
-  private insertPrologue(at: number): void {
+  private insertPrologue(at: number, afterBareDirective: boolean): void {
     const declarations = this.helperDeclarations();
     const esm = ts.isExternalModule(this.sf);
     const parts: string[] = [];
@@ -540,6 +554,9 @@ class JsxRewriter {
       parts.push(`const ${this.fileNameLocal} = ${JSON.stringify(this.sf.fileName)};`);
     const text = `${declarations}${parts.join(" ")}${parts.length === 0 ? "" : " "}`;
     if (text.length === 0) return;
+    // The semicolon is the whole statement the literal ended without, so it
+    // keeps the directive one statement and every line where it was.
+    const inserted = afterBareDirective ? `;${text}` : text;
     let index = 0;
     let rewritten = 0;
     for (; index < this.segments.length; index++) {
@@ -553,20 +570,20 @@ class JsxRewriter {
     const holder = this.segments[index];
     const joined = this.pieces.join("");
     this.pieces.length = 0;
-    this.pieces.push(joined.slice(0, rewritten), text, joined.slice(rewritten));
+    this.pieces.push(joined.slice(0, rewritten), inserted, joined.slice(rewritten));
     const following: Segment[] = [{ rewritten, original: at, copied: 0 }];
     if (holder !== undefined && holder.copied > 0) {
       const head = at - holder.original;
       const tail = holder.copied - head;
       holder.copied = head;
       if (tail > 0)
-        following.push({ rewritten: rewritten + text.length, original: at, copied: tail });
+        following.push({ rewritten: rewritten + inserted.length, original: at, copied: tail });
     }
     for (let i = index + 1; i < this.segments.length; i++)
-      this.segments[i]!.rewritten += text.length;
+      this.segments[i]!.rewritten += inserted.length;
     this.segments.splice(index + 1, 0, ...following);
     if (holder !== undefined && holder.copied === 0) this.segments.splice(index, 1);
-    this.length += text.length;
+    this.length += inserted.length;
   }
 
   /** Emits source text [start, end) unchanged. */
@@ -882,7 +899,7 @@ class JsxRewriter {
       this.sync(attribute.end);
     }
     if (children !== null) {
-      this.emit(", ");
+      separate();
       children();
     }
     this.emit(" }");

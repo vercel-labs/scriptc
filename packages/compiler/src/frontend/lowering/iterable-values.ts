@@ -15,16 +15,19 @@ import { locOf } from "../program.js";
 import { varRef, numLit } from "../../ir/build.js";
 import {
   BOOL,
+  DYN,
   F64,
   iterableArmsElem,
   typeEquals,
   type IrExpr,
   type IrStmt,
   type IrType,
+  type SrcLoc,
 } from "../../ir/ir.js";
 import { typeKey } from "../type-mapper.js";
 import { keyedHelperName } from "./stable-names.js";
 import { PoisonError, type Lowerer } from "./lowerer.js";
+import { collectionMemberGranted } from "./handle-properties.js";
 import { noLoweringDiag, unsupportedDiag } from "../../diagnostics/diagnostic.js";
 import { generatorLoopBinding, lowerForOfGenerator, type GenType } from "./lower-generators.js";
 import {
@@ -113,7 +116,9 @@ export function iterableSlotValue(lowerer: Lowerer, expr: IrExpr, expected: IrTy
 
 /** GetIterator on an iterable union value: an interned helper answering a
  * generator over the current arm — a fresh live walk of an array, Set, Map
- * or string, or the generator arm itself. */
+ * or string, or the generator arm itself. A Set or Map whose `values` member
+ * the program's JavaScript replaced walks its unchanged default iterator
+ * instead (iterableArmWalk). */
 export function iterableGenerator(lowerer: Lowerer, value: IrExpr, info: IterableUnion): IrExpr {
   const loc = value.loc;
   const key = `iterableOf:${typeKey(info.type)}`;
@@ -135,16 +140,7 @@ export function iterableGenerator(lowerer: Lowerer, value: IrExpr, info: Iterabl
         type: arm,
         loc,
       };
-      const walk =
-        arm.kind === "array"
-          ? lowerArrayIteratorValue(lowerer, narrowed, "values", info.gen, loc)
-          : arm.kind === "set"
-            ? lowerCollectionIteratorValue(lowerer, narrowed, "values", info.gen, loc)
-            : arm.kind === "map"
-              ? lowerCollectionIteratorValue(lowerer, narrowed, "entries", info.gen, loc)
-              : arm.kind === "string"
-                ? lowerStringIteratorValue(lowerer, narrowed, info.gen, loc)
-                : null;
+      const walk = iterableArmWalk(lowerer, arm, narrowed, info.gen, loc);
       if (walk === null || !typeEquals(walk.type, info.gen)) {
         lowerer.pushDiag(
           noLoweringDiag(
@@ -194,6 +190,40 @@ export function iterableGenerator(lowerer: Lowerer, value: IrExpr, info: Iterabl
     });
   }
   return { kind: "call", callee: name, args: [value], type: info.gen, loc };
+}
+
+/** GetIterator on one arm of an iterable union: a fresh live walk of an
+ * array, Set, Map or string, or the generator arm itself (which the caller
+ * answers without a walk). A Set or Map whose `values` member the program's
+ * JavaScript replaced keeps the iteration the language defines for it: the
+ * indexed walk opens that builtin `values` cursor, so the collection's
+ * default iterator takes its place. `Symbol.iterator` is resolved from the
+ * prototype and that write does not change it, so the boxed collection
+ * adapts into the generator arm like any checked-dynamic iterator. Null when
+ * the arm has no walk, which leaves the caller's no-lowering fence. */
+function iterableArmWalk(
+  lowerer: Lowerer,
+  arm: IrType,
+  value: IrExpr,
+  gen: GenType,
+  loc: SrcLoc,
+): IrExpr | null {
+  if (arm.kind === "array") return lowerArrayIteratorValue(lowerer, value, "values", gen, loc);
+  if (arm.kind === "string") return lowerStringIteratorValue(lowerer, value, gen, loc);
+  if (arm.kind !== "set" && arm.kind !== "map") return null;
+  const walk = lowerCollectionIteratorValue(
+    lowerer,
+    value,
+    arm.kind === "map" ? "entries" : "values",
+    gen,
+    loc,
+  );
+  if (walk !== null) return walk;
+  // Every other condition the indexed walk checks holds for the union's
+  // generator arm, so a null here is the own `values` member the cursor
+  // would open: the collection keeps its unchanged default iterator.
+  if (!collectionMemberGranted(lowerer, arm.kind === "map" ? "Map" : "Set", "values")) return null;
+  return iteratorSlotAdapter(lowerer, lowerer.coerceToExpected(value, DYN), gen);
 }
 
 /** Whether a loop body declares a class (a class has one lowering per

@@ -21,9 +21,9 @@
  *
  * Ownership: all ScrStr arguments are BORROWED; the throw helpers that
  * take ownership say so. Value inspection follows util.inspect's default
- * quoting (single quotes, then double, then backtick; C0 controls and
- * DEL escaped) — exotic C1/Unicode escapes are out of scope
- * (SEMANTICS.md 106). */
+ * quoting (single quotes, then double, then backtick — never a backtick
+ * over a backtick or a `${`; C0 controls and DEL escaped) — exotic
+ * C1/Unicode escapes are out of scope (SEMANTICS.md 106). */
 #include "scr_runtime.h"
 #include "scr_optional.h"
 
@@ -84,17 +84,24 @@ static size_t scr_assert_inspect_f64(double x, char *buf /* >= 33 */) {
 }
 
 /* String inspection: util.inspect's quoting — single quotes by default,
- * double quotes when the text contains ' but no ", backticks when it
- * contains both; backslash/quote/C0/DEL escaped (\b \t \n \f \r named,
- * \x0B and the rest as \xNN — inspect's own table). +1. */
+ * double quotes when the text contains ' but no ", backticks when it has
+ * both but neither ` nor ${, and single quotes (escaping each ') when it
+ * has all of them. strEscape's ladder in scr_inspect.c (insp_pick_quote)
+ * is the same rule over the same bytes; backslash/quote/C0/DEL escaped
+ * (\b \t \n \f \r named, \x0B and the rest as \xNN — inspect's own
+ * table). +1. */
 ScrStr *scr_assert_inspect_str(const ScrStr *s) {
   char quote = '\'';
-  bool hasSingle = false, hasDouble = false;
+  bool hasSingle = false, hasDouble = false, hasBacktick = false, hasInterp = false;
   for (size_t i = 0; i < s->len; i++) {
-    if (s->data[i] == '\'') hasSingle = true;
-    if (s->data[i] == '"') hasDouble = true;
+    char c = s->data[i];
+    if (c == '\'') hasSingle = true;
+    else if (c == '"') hasDouble = true;
+    else if (c == '`') hasBacktick = true;
+    else if (c == '$' && i + 1 < s->len && s->data[i + 1] == '{') hasInterp = true;
   }
-  if (hasSingle) quote = hasDouble ? '`' : '"';
+  if (hasSingle && !hasDouble) quote = '"';
+  else if (hasSingle && hasDouble && !hasBacktick && !hasInterp) quote = '`';
   ScrAssertBuf b = {0};
   ab_char(&b, quote);
   for (size_t i = 0; i < s->len; i++) {

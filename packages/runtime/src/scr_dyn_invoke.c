@@ -2629,15 +2629,16 @@ static const char dyn_s54[] SCR_DYN_COMPAT_STR = "CustomEvent";
 static const char dyn_s55[] SCR_DYN_COMPAT_STR = "EventTarget";
 static const char dyn_s56[] SCR_DYN_COMPAT_STR = "DOMException";
 static const char dyn_s57[] SCR_DYN_COMPAT_STR = "Class constructor %s cannot be invoked without 'new'";
+static const char dyn_s58[] SCR_DYN_COMPAT_STR = "URLPattern";
 
 static const char *const dyn_global_ctor_names[] = {
   dyn_s26, dyn_s29, dyn_s25, dyn_s30, dyn_s31, dyn_s21, dyn_s22, dyn_s24, dyn_s35,
   dyn_s42, dyn_s43, dyn_s44, dyn_s45, dyn_s46, dyn_s49, dyn_s50,
-  dyn_s52, dyn_s53, dyn_s54, dyn_s55, dyn_s56,
+  dyn_s52, dyn_s53, dyn_s54, dyn_s55, dyn_s56, dyn_s58,
 };
 #define DYN_GLOBAL_CTORS (sizeof dyn_global_ctor_names / sizeof dyn_global_ctor_names[0])
 /* Each constructor's own length, indexed like dyn_global_ctor_names. */
-static const uint8_t dyn_global_ctor_lengths[DYN_GLOBAL_CTORS] = {1, 7, 2, 0, 0, 1, 0, 0, 1, 1, 1, 3, 3, 2, 1, 0, 0, 1, 1, 0, 0};
+static const uint8_t dyn_global_ctor_lengths[DYN_GLOBAL_CTORS] = {1, 7, 2, 0, 0, 1, 0, 0, 1, 1, 1, 3, 3, 2, 1, 0, 0, 1, 1, 0, 0, 0};
 /* The first of the constructors that only `new` builds
  * (SharedArrayBuffer onward): calling one throws Node's TypeError. */
 #define DYN_GLOBAL_NEW_ONLY 9
@@ -2703,6 +2704,21 @@ static bool dyn_event_available(void) {
   return scr_event_new != NULL && scr_custom_event_new != NULL && scr_event_target_new != NULL;
 }
 #endif
+#if defined(__APPLE__)
+__attribute__((weak)) int scr_dyn_urlpattern_unit_linked = 0;
+__attribute__((weak)) ScrDyn *scr_urlpattern_new(ScrDyn *input, ScrDyn *base_url,
+                                                 ScrDyn *options) {
+  (void)input;
+  (void)base_url;
+  (void)options;
+  return NULL;
+}
+static bool dyn_urlpattern_available(void) { return scr_dyn_urlpattern_unit_linked != 0; }
+#else
+extern ScrDyn *scr_urlpattern_new(ScrDyn *input, ScrDyn *base_url, ScrDyn *options)
+    __attribute__((weak));
+static bool dyn_urlpattern_available(void) { return scr_urlpattern_new != NULL; }
+#endif
 /* Mach-O refuses an undefined weak *reference* in an executable, so the
  * regex entries get weak definitions there: a program that links no regex
  * unit still links, and the unit's strong definitions replace them. The
@@ -2766,7 +2782,7 @@ static ScrDyn *dyn_global_ctor_call(ScrClosure *closure, ScrDyn *const *args, si
   for (size_t i = DYN_GLOBAL_NEW_ONLY; i < DYN_GLOBAL_CTORS; i++) {
     if (name != dyn_global_ctor_names[i]) continue;
     /* Node's host classes say it in their own words. */
-    if (name == dyn_s50) {
+    if (name == dyn_s50 || name == dyn_s58) {
       scr_throw_error_msg(SCR_ERR_TYPE, dyn_s51, sizeof dyn_s51 - 1);
       return NULL;
     }
@@ -2883,6 +2899,11 @@ static bool dyn_global_construct(const ScrDyn *callee, const ScrDyn *args, ScrDy
       *result = scr_dyn_from_error(error);
       scr_error_release(error);
     }
+  } else if (strcmp(name, dyn_s58) == 0 && dyn_urlpattern_available()) {
+    ScrDyn *pattern = scr_urlpattern_new(argc > 0 ? items[0] : scr_dyn_undefined(),
+                                         argc > 1 ? items[1] : scr_dyn_undefined(),
+                                         argc > 2 ? items[2] : scr_dyn_undefined());
+    if (pattern) *result = pattern;
   } else {
     dyn_unsupported_constructor(name, result);
   }

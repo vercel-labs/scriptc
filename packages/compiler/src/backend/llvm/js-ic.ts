@@ -267,7 +267,7 @@ export function slotStore(host: Host, address: string, word: string): void {
   const bits = B.tmp();
   B.line(`${bits} = ptrtoint ptr ${word} to i64`);
   const immediate = B.tmp();
-  B.line(`${immediate} = icmp ult i64 ${bits}, ${JS_BITS.limit}`);
+  B.line(`${immediate} = icmp ult i64 ${bits}, ${JS_BITS.cellTag}`);
   const write = B.newLabel("sst.w");
   const heap = B.newLabel("sst.h");
   B.condBr(immediate, write, heap);

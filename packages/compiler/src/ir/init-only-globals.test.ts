@@ -114,6 +114,65 @@ test("source bindings stored once by the guarded initializer become immutable", 
   });
 });
 
+test("a guard another function writes does not make the initializer's binding immutable", () => {
+  const flag: IrGlobal = { id: "%g.flag", name: "%flag", type: BOOL, mutable: true };
+  const mod: IrModule = {
+    irVersion: 17,
+    sourceFile: "init-only-globals.ts",
+    entry: "%init",
+    globals: [flag, binding("%g.SIZE")],
+    functions: [
+      fn("%init", [
+        {
+          loc,
+          kind: "if",
+          cond: { loc, kind: "varRef", localId: flag.id, type: BOOL },
+          then: [{ loc, kind: "return", value: null }],
+          else_: null,
+        },
+        {
+          loc,
+          kind: "assign",
+          localId: flag.id,
+          value: { loc, kind: "boolLit", value: true, type: BOOL },
+        },
+        assign("%g.SIZE", num(24)),
+      ]),
+      fn("reset", [
+        {
+          loc,
+          kind: "assign",
+          localId: flag.id,
+          value: { loc, kind: "boolLit", value: false, type: BOOL },
+        },
+      ]),
+    ],
+  };
+  expect(mutability(freezeInitOnlyGlobals(mod))).toEqual({ "%flag": true, "%g.SIZE": true });
+});
+
+test("an initializer assignment that reads its own binding stays mutable", () => {
+  const mod = moduleOf(
+    [binding("%g.COUNT")],
+    [
+      fn(
+        "%init",
+        guarded([
+          assign("%g.COUNT", {
+            loc,
+            kind: "bin",
+            op: "+",
+            left: ref("%g.COUNT"),
+            right: num(1),
+            type: F64,
+          }),
+        ]),
+      ),
+    ],
+  );
+  expect(mutability(freezeInitOnlyGlobals(mod))).toEqual({ "%loaded": true, "%g.COUNT": true });
+});
+
 test("unguarded, asynchronous and library initializers keep their bindings mutable", () => {
   const globals = [binding("%g.SIZE")];
   const store = [assign("%g.SIZE", num(24))];

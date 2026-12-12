@@ -304,6 +304,9 @@ ScrBytes *scr_fs_read_file_bytes(ScrStr *path); /* +1 */
 ScrStr *scr_fs_read_file_str_opts(ScrStr *path, const ScrDyn *options);   /* +1 string */
 ScrBytes *scr_fs_read_file_bytes_opts(ScrStr *path, const ScrDyn *options); /* +1 Buffer */
 ScrDyn *scr_fs_read_file_sync_dyn(ScrStr *path, const ScrDyn *options);   /* +1 dyn */
+/* The same answer over a descriptor held at run time, which stays open: Node
+ * validates the options, then the descriptor. Borrows all three. */
+ScrDyn *scr_fs_read_fd_dyn(const ScrDyn *value, const ScrDyn *options, const ScrStr *name);
 /* statSync / lstatSync / fstatSync with the options held at run time: the
  * bigint member picks Stats or BigIntStats, throwIfNoEntry (stat and lstat)
  * the missing-entry answer. A +1 dynamic Stats object, or NULL with the

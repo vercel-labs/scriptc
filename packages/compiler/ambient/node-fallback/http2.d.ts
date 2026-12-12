@@ -63,6 +63,7 @@ declare module "http2" {
     once(event: "error", listener: (err: Error) => void): void;
   }
   export interface Http2ServerResponse {
+    readonly stream: ServerHttp2Stream;
     readonly headersSent: boolean;
     readonly writableEnded: boolean;
     readonly writableCorked: number;

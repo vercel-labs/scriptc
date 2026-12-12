@@ -212,6 +212,55 @@ export function completeArgs(
    * DYN conversion in a dyn rest, element coercion in a typed rest). */
   leading?: readonly IrExpr[],
 ): IrExpr[] {
+  return completeArgsInto(lowerer, argNodes, shapes, loc, blame, leading, null);
+}
+
+/** A completed argument list plus the surplus evaluation it owes past its
+ * last argument. `trailing` is non-empty only when the callee names no
+ * parameter at all, so no argument position exists to run a surplus
+ * operand's effects from: the call site runs them after the (empty) argument
+ * list and before the invocation (withTrailingEffects). */
+export interface CompletedCallArgs {
+  args: IrExpr[];
+  trailing: IrStmt[];
+}
+
+/** completeArgs for a call site that can run trailing surplus effects
+ * between argument evaluation and invocation: a callee with no evaluated
+ * receiver (a named function, a class constructor), so nothing is evaluated
+ * between the arguments and the call itself. */
+export function completeCallArgs(
+  lowerer: Lowerer,
+  argNodes: readonly ts.Expression[],
+  shapes: readonly ParamShape[],
+  loc: SrcLoc,
+  blame: ts.Node,
+  leading?: readonly IrExpr[],
+): CompletedCallArgs {
+  const trailing: IrStmt[] = [];
+  const args = completeArgsInto(lowerer, argNodes, shapes, loc, blame, leading, trailing);
+  return { args, trailing };
+}
+
+/** `call` preceded by the surplus effects its completion carried. Only
+ * sound when `call` evaluates nothing of its own before invoking, which
+ * completeCallArgs' callers guarantee. */
+export function withTrailingEffects(call: IrExpr, trailing: readonly IrStmt[]): IrExpr {
+  if (trailing.length === 0) return call;
+  return { kind: "seqExpr", stmts: [...trailing], result: call, type: call.type, loc: call.loc };
+}
+
+function completeArgsInto(
+  lowerer: Lowerer,
+  argNodes: readonly ts.Expression[],
+  shapes: readonly ParamShape[],
+  loc: SrcLoc,
+  blame: ts.Node,
+  leading: readonly IrExpr[] | undefined,
+  /** Where surplus effects go when no argument position can carry them;
+   * null makes that case fence. */
+  trailing: IrStmt[] | null,
+): IrExpr[] {
   // Conversion eligibility can traverse the whole recursive parameter
   // graph. Ordinary calls and fixed tuples never need that analysis.
   const runtimeSpreads = argNodes.filter(
@@ -686,9 +735,34 @@ export function completeArgs(
         );
       }
     }
-    if (effects.length > 0) runSurplusEffects(lowerer, out, effects, blame);
+    if (effects.length > 0) runSurplusEffects(lowerer, out, effects, blame, trailing);
   }
   return out;
+}
+
+/** Whether `value` is built only from literals, so evaluating it later yields
+ * the same value: no read of a variable, field or element that an
+ * intervening effect could write. */
+function isLiteralTree(value: IrExpr): boolean {
+  switch (value.kind) {
+    case "numLit":
+    case "strLit":
+    case "boolLit":
+    case "unitLit":
+    case "fieldAbsent":
+      return true;
+    case "unary":
+    case "toBool":
+      return isLiteralTree(value.operand);
+    case "bin":
+    case "strConcat":
+      return isLiteralTree(value.left) && isLiteralTree(value.right);
+    case "unionWrap":
+    case "dynFrom":
+      return isLiteralTree(value.value);
+    default:
+      return false;
+  }
 }
 
 /** The statements that evaluate `value` and discard it: the statement frame a
@@ -705,20 +779,31 @@ function discardedStatements(value: IrExpr): IrStmt[] {
 /** Runs surplus `effects` where a completed call has no slot for them: after
  * the last argument evaluates and before the call. The ABI has no slot past the
  * parameters it names, so a surplus value the call cannot pass runs from the
- * last argument's own position. A last value the completion may discard moves
- * behind them instead — reading it is unobservable — which also carries them
- * for a valueless (void or unit) slot. */
+ * last argument's own position. The last argument's value is the one JS read
+ * BEFORE the surplus ran: `one(x, ...set())` passes x's old value even when
+ * set() writes x, so a value that discarding would not observe may still change
+ * under the effects. It is snapshotted into a hidden local ahead of them; only
+ * a literal tree, whose value nothing can change, moves behind them (as does a
+ * read of a unit-typed slot, which holds its one value whatever runs). A
+ * callee with no parameter at all has no position: the effects go to
+ * `trailing` for a call site that runs them before invoking, or fence. */
 function runSurplusEffects(
   lowerer: Lowerer,
   out: IrExpr[],
   effects: readonly IrStmt[],
   blame: ts.Node,
+  trailing: IrStmt[] | null,
 ): void {
   const at = out.length - 1;
   const last = out[at];
   if (last === undefined) {
-    // The callee names no parameter at all, so the completed call has no
-    // position to run them from.
+    if (trailing) {
+      trailing.push(...effects);
+      return;
+    }
+    // The callee names no parameter at all, and this call site evaluates
+    // something between its arguments and the call (a receiver, a callee
+    // value), so the completed call has no position to run them from.
     lowerer.unsupported(
       "SC1090",
       blame,
@@ -731,7 +816,7 @@ function runSurplusEffects(
     stmts.push(...value.stmts);
     value = value.result;
   }
-  if (isSafeToDiscard(value)) {
+  if (isLiteralTree(value) || (isUnitType(value.type) && isSafeToDiscard(value))) {
     out[at] = {
       kind: "seqExpr",
       stmts: [...stmts, ...effects],

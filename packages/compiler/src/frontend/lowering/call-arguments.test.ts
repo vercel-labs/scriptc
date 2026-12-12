@@ -74,7 +74,7 @@ function statementKinds(arg: IrExpr): { stmt: string; init?: string; expr?: stri
   if (arg.kind !== "seqExpr") return [];
   return arg.stmts.map((s) =>
     s.kind === "varDecl"
-      ? { stmt: "varDecl", init: s.init.kind }
+      ? { stmt: "varDecl", init: s.init === null ? "none" : s.init.kind }
       : s.kind === "exprStmt"
         ? { stmt: "exprStmt", expr: s.expr.kind }
         : { stmt: s.kind },
@@ -100,17 +100,17 @@ console.log(one(7, ...pair("t")));
   // The operand's call survives: it is no longer dropped with the surplus field.
   const pairs = moduleCalls(mod, "pair");
   expect(pairs.length).toBe(1);
-  // One native slot: the value 7, staged, then the tuple the surplus spread
-  // reads. The call itself receives only the parameter the callee names.
+  // One native slot: the tuple the surplus spread reads, then the literal 7,
+  // which nothing the operand does can change, read behind it. The call
+  // itself receives only the parameter the callee names.
   const call = callsTo(
     mod.functions.find((f) => f.name === "%init.0")!,
     "one",
   )[0]!;
   expect(call.args.length).toBe(1);
-  expect(statementKinds(call.args[0]!)).toEqual([
-    { stmt: "varDecl", init: "dynFrom" },
-    { stmt: "varDecl", init: "call" },
-  ]);
+  expect(statementKinds(call.args[0]!)).toEqual([{ stmt: "varDecl", init: "call" }]);
+  const arg = call.args[0]!;
+  expect(arg.kind === "seqExpr" ? arg.result.kind : arg.kind).toBe("dynFrom");
 });
 
 test("a surplus fixed tuple spread into `new` still evaluates its operand", async () => {
@@ -128,10 +128,7 @@ console.log(new Box(7, ...pair("t")).a);
   expect(news.length).toBe(1);
   const args = news[0]!.kind === "new" ? news[0]!.args : [];
   expect(args.length).toBe(1);
-  expect(statementKinds(args[0]!)).toEqual([
-    { stmt: "varDecl", init: "dynFrom" },
-    { stmt: "varDecl", init: "call" },
-  ]);
+  expect(statementKinds(args[0]!)).toEqual([{ stmt: "varDecl", init: "call" }]);
 });
 
 test("a surplus tuple spread over a name leaves the parameter alone", async () => {
@@ -169,10 +166,91 @@ console.log(two(7, ...pair("t")));
   expect(call.args.length).toBe(2);
 });
 
-test("a callee that names no parameter has no slot, so the surplus fences", async () => {
-  // A constructor with no parameter at all: the completed `new` carries no
-  // argument to run the operand from. The build reports the named fence
-  // instead of dropping the operand's effect.
+test("a last argument a surplus operand may write is snapshotted ahead of it", async () => {
+  // Node reads x before the spread's operand runs, so one(x, ...set2())
+  // passes x's old value: the read is staged in a hidden local ahead of the
+  // operand instead of moving behind it.
+  const mod = await build({
+    "main.mjs": `'use strict';
+function one(a) { return a; }
+let x = 1;
+/** @returns {[number, number]} */
+function set2() { x = 2; return [3, 4]; }
+console.log(one(x, ...set2()));
+`,
+  });
+  const call = callsTo(
+    mod.functions.find((f) => f.name === "%init.0")!,
+    "one",
+  )[0]!;
+  expect(call.args.length).toBe(1);
+  const arg = call.args[0]!;
+  const kinds = statementKinds(arg);
+  expect(kinds.length).toBe(2);
+  expect(kinds[0]!.stmt).toBe("varDecl");
+  expect(kinds[0]!.init).not.toBe("call");
+  expect(kinds[1]).toEqual({ stmt: "varDecl", init: "call" });
+  expect(arg.kind === "seqExpr" ? arg.result.kind : arg.kind).toBe("varRef");
+  expect(fences(mod)).toEqual([]);
+});
+
+test("a plain local read the surplus operand writes is snapshotted, not moved", async () => {
+  // A typed parameter takes the local as a plain varRef, which discarding
+  // would not observe; the operand assigns it before yielding its tuple. Node
+  // passes the old value, so the read is staged ahead of the operand.
+  const mod = await build({
+    "main.mjs": `'use strict';
+/** @param {number} a */
+function num(a) { return a; }
+/** @returns {[number, number]} */
+function tuple() { return [7, 8]; }
+function local() {
+  let n = 10;
+  return num(n, ...(/** @type {[number, number]} */ ((n = 20), tuple())));
+}
+console.log(local());
+`,
+  });
+  const fn = mod.functions.find((f) => f.name === "local")!;
+  const call = callsTo(fn, "num")[0]!;
+  expect(call.args.length).toBe(1);
+  const arg = call.args[0]!;
+  expect(statementKinds(arg)).toEqual([
+    { stmt: "varDecl", init: "varRef" },
+    { stmt: "varDecl", init: "seqExpr" },
+  ]);
+  expect(arg.kind === "seqExpr" ? arg.result.kind : arg.kind).toBe("varRef");
+});
+
+/** The expression `e` holds as the result of a seqExpr whose statements
+ * run first, with those statements' kinds. */
+function trailingOf(e: IrExpr): { stmts: string[]; result: IrExpr } | null {
+  if (e.kind !== "seqExpr") return null;
+  return { stmts: statementKinds(e).map((k) => k.init ?? k.expr ?? k.stmt), result: e.result };
+}
+
+test("a surplus operand into a parameterless function runs before the call", async () => {
+  // The callee names no parameter, so no argument carries the operand: it
+  // runs between the (empty) argument list and the invocation.
+  const mod = await build({
+    "main.mjs": `'use strict';
+function none() { return 0; }
+${PAIR}
+console.log(none(...pair("t")));
+`,
+  });
+  expect(fences(mod)).toEqual([]);
+  expect(moduleCalls(mod, "pair").length).toBe(1);
+  const init = mod.functions.find((f) => f.name === "%init.0")!;
+  const call = callsTo(init, "none")[0]!;
+  expect(call.args.length).toBe(0);
+  const wrapped = expressionsOf(init)
+    .map(trailingOf)
+    .find((t) => t !== null && t.result === call);
+  expect(wrapped?.stmts).toEqual(["call"]);
+});
+
+test("a surplus operand into a parameterless constructor runs before `new`", async () => {
   const mod = await build({
     "main.mjs": `'use strict';
 class Empty { constructor() { this.n = 0; } }
@@ -180,7 +258,15 @@ ${PAIR}
 console.log(new Empty(...pair("t")).n);
 `,
   });
-  expect(fences(mod).join("\n")).toContain("surplus arguments with side effects");
+  expect(fences(mod)).toEqual([]);
+  expect(moduleCalls(mod, "pair").length).toBe(1);
+  const init = mod.functions.find((f) => f.name === "%init.0")!;
+  const constructed = expressionsOf(init).find((e) => e.kind === "new")!;
+  expect(constructed.kind === "new" ? constructed.args.length : -1).toBe(0);
+  const wrapped = expressionsOf(init)
+    .map(trailingOf)
+    .find((t) => t !== null && t.result === constructed);
+  expect(wrapped?.stmts).toEqual(["call"]);
 });
 
 test("an effectful surplus source argument still fences by name", async () => {

@@ -41,5 +41,69 @@ console.log(one(...pair("filling")));
 console.log(new Box(note("ctor"), ...pair("ctor surplus")).a);
 // A tuple spread that fills both parameters runs its operand exactly once.
 console.log(two(note("first"), ...pair("both")));
+
+// The last argument is read BEFORE the surplus operand runs: when the operand
+// writes the variable the argument reads, the call still sees the old value.
+let x = 1;
+/** @returns {[number, number]} */
+function set2() {
+  note("set2");
+  x = 2;
+  return [3, 4];
+}
+console.log(one(x, ...set2()));
+console.log(x);
+// The same for a constructor's last argument.
+let y = "before";
+/** @returns {[number, number]} */
+function setY() {
+  note("setY");
+  y = "after";
+  return [5, 6];
+}
+console.log(new Box(y, ...setY()).a);
+console.log(y);
+// The same for a function-local binding the operand's closure writes.
+function local() {
+  let n = 10;
+  /** @returns {[number, number]} */
+  const bump = () => {
+    note("bump");
+    n = 20;
+    return [7, 8];
+  };
+  console.log(one(n, ...bump()));
+  console.log(new Box(n, ...bump()).a);
+  console.log(n);
+}
+local();
+// A typed parameter reads a plain local the spread's operand assigns: the
+// call still passes the value from before the assignment.
+/** @param {number} a */
+function num(a) {
+  return a;
+}
+function plainLocal() {
+  let n = 10;
+  console.log(num(n, ...(/** @type {[number, number]} */ ((n = 20), pair("plain")))));
+  console.log(n);
+}
+plainLocal();
+
+// A callee with no parameter at all still runs the surplus operand, before
+// its own body.
+function none() {
+  note("none body");
+  return "none";
+}
+console.log(none(...pair("none surplus")));
+
+class Empty {
+  constructor() {
+    note("Empty ctor");
+    this.n = 0;
+  }
+}
+console.log(new Empty(...pair("Empty surplus")).n);
 // Every operand ran, in source order.
 console.log(log.join(" | "));

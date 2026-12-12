@@ -17,6 +17,21 @@ test("TSX and JSX entries leave their extension out of default output names", ()
   );
 });
 
+test("an entry named only by its extension keeps its name as the stem", () => {
+  expect(selectOutputPaths(resolve("work/.tsx"), "exe", undefined, "linux").outPath).toBe(
+    resolve("work/.scriptc/.tsx"),
+  );
+  expect(selectOutputPaths(resolve("work/.tsx"), "llvm", undefined, "linux").outPath).toBe(
+    resolve("work/.scriptc/.tsx.ll"),
+  );
+  expect(selectOutputPaths(resolve("work/.jsx"), "exe", undefined, "linux").outPath).toBe(
+    resolve("work/.scriptc/.jsx"),
+  );
+  expect(selectOutputPaths(resolve("work/.jsx"), "llvm", undefined, "linux").outPath).toBe(
+    resolve("work/.scriptc/.jsx.ll"),
+  );
+});
+
 test("every source extension is removed from the default stem", () => {
   const extensions = ["tsx", "jsx", "ts", "mts", "cts", "js", "mjs", "cjs", "c", "ll"];
   for (const extension of extensions) {

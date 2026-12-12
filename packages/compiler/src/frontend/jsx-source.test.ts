@@ -367,6 +367,30 @@ describe("jsxPragmas", () => {
     expect(jsxPragmas("/* @jsx */ /* @jsxRuntime *//* @jsxFrag */")).toEqual({});
   });
 
+  it("ends a pragma's value at its own line in a multi-line comment", () => {
+    const source = "/**\n * @jsx\n * @jsxImportSource preact\n */\nconst x = 1;";
+    expect(jsxPragmas(source)).toEqual({ jsxImportSource: "preact" });
+    expect(jsxEmitPlan({ jsx: "react-jsx" }, jsxPragmas(source))).toEqual({
+      runtime: "automatic",
+      importSource: "preact",
+      development: false,
+    });
+    expect(jsxPragmas("/**\n * @jsx h\n * @jsxFrag F\n */\nconst x = 1;")).toEqual({
+      jsx: "h",
+      jsxFrag: "F",
+    });
+    expect(jsxEmitPlan({ jsx: "react" }, jsxPragmas("/**\n * @jsx\n */"))).toEqual({
+      runtime: "classic",
+      factory: "React.createElement",
+      fragment: "React.Fragment",
+    });
+    const lowered = rewriteAutomatic(
+      "/**\n * @jsx\n * @jsxImportSource preact\n */\nexport const a = <p />;\n",
+      false,
+    );
+    expect(lowered).toContain(`from "preact/jsx-runtime"`);
+  });
+
   it("plans the automatic runtime's import source from a pragma that abuts the close", () => {
     expect(jsxEmitPlan({ jsx: "react-jsx" }, jsxPragmas("/* @jsxImportSource preact*/"))).toEqual({
       runtime: "automatic",

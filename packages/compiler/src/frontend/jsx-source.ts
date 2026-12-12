@@ -52,7 +52,10 @@ export interface JsxPragmas {
 export function jsxPragmas(text: string): JsxPragmas {
   const pragmas: JsxPragmas = {};
   for (const comment of leadingMultiLineComments(text)) {
-    const pattern = /@(\S+)(\s+(?:\S.*)?)?$/gm;
+    // A pragma's value is the rest of its own line: the whitespace separating a
+    // pragma from its value may not cross a line break, or the ` * ...` line
+    // under an empty `@jsx` becomes its value.
+    const pattern = /@(\S+)([^\S\r\n\u2028\u2029]+(?:\S.*)?)?$/gm;
     for (let match = pattern.exec(comment); match !== null; match = pattern.exec(comment)) {
       const argument = match[2]?.trim().split(/\s+/)[0];
       if (!argument) continue;

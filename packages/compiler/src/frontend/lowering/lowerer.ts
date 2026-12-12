@@ -7217,7 +7217,6 @@ export class Lowerer {
       checkedTable("genericAliasPresence", () => this.genericAliasPresence.size),
       checkedTable("bindingIdentifiers", () => this.bindingIdentifiers.size),
       checkedTable("ownToStringTargets", () => this.ownToStringTargets.size),
-      checkedTable("neverReassignedCache", () => this.neverReassignedCache.size),
       checkedTable("rewrittenBindingSymbolsByFile", () => this.rewrittenBindingSymbolsByFile.size),
       checkedTable("jsBindingWritesByOwner", () => this.jsBindingWritesByOwner.size),
       checkedTable("jsForOfHeadSourcesByOwner", () => this.jsForOfHeadSourcesByOwner.size),
@@ -7486,7 +7485,6 @@ export class Lowerer {
       // their undefined arm, and the mixed-family memo.
       checkedTable("ownFieldBagFamilies", () => this.ownFieldBagFamilies.size),
       checkedTable("bagCheckedFieldReads", () => this.bagCheckedFieldReads.size),
-      checkedTable("mixedFieldFamilies", () => this.mixedFieldFamilies.size),
       this.shapes.journalTable(),
       sizes("shapes.recIds", () => this.shapes.recursiveSizes()),
       sizes("shapes.derivedDeclaredOrderFinalizers", () => this.shapes.finalizerCount()),
@@ -8071,14 +8069,12 @@ export class Lowerer {
       fixed("errorPropertyDispatchRevision", () => this.errorPropertyDispatchRevision),
       fixed("childAdditions", () => this.childAdditions),
       fixed("handleAdditions", () => this.handleAdditions),
-      fixed("fetchAdditions", () => this.fetchAdditions),
       fixed("emitterEventTable", () => this.emitterEventTable),
       fixed("emitterAnyNameListener", () => this.emitterAnyNameListener),
       fixed("globalObjectWrites", () => this.globalObjectWrites),
       fixed("globalThisWrittenNames", () => this.globalThisWrittenNames),
       fixed("undiciPackageInProgram", () => this.undiciPackageInProgram),
       fixed("importRetryModules", () => this.importRetryModules),
-      fixed("localSubclassIndex", () => this.localSubclassIndex),
       // State of the lowering in progress, which a unit restores.
       fixed("genericInstantiationPath", () => this.genericInstantiationPath),
       fixed("genericDemandOwner", () => this.genericDemandOwner),
@@ -18691,7 +18687,14 @@ export class Lowerer {
         this.settleStreamRequest();
         const wave = queue.splice(0);
         shuffle?.(wave);
-        this.checker.prefetchRoots(wave.flatMap((name) => units.get(name)!.roots));
+        // A unit whose stored record applies is not lowered, so the checker
+        // work its roots would prefetch is not needed for it. The record is
+        // checked again at the unit's turn, where it must still hold.
+        this.checker.prefetchRoots(
+          wave
+            .filter((name) => unitReuseVerify() || storedRecord(name) === null)
+            .flatMap((name) => units.get(name)!.roots),
+        );
         if (host !== null && recorded !== null) {
           lowerWaveRecorded(
             host,

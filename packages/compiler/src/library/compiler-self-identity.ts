@@ -165,6 +165,29 @@ export async function compilerImplementationIdentity(
   implementationRoot = compilerImplementationRoot(),
   options: { ignoreInstalledPackages?: boolean } = {},
 ): Promise<CompilerImplementationIdentity> {
+  // A build asks for the identity more than once (the early cache's key and
+  // the unit store), and validating the recorded proof stats every compiler
+  // file. The compiler process serves one build, so its answer stands for
+  // the process.
+  const key = `${implementationRoot}\0${options.ignoreInstalledPackages === true ? "own" : "all"}`;
+  let memo = implementationIdentities.get(key);
+  if (memo === undefined) {
+    memo = compilerImplementationIdentityUncached(true, implementationRoot, options);
+    implementationIdentities.set(key, memo);
+    memo.catch(() => implementationIdentities.delete(key));
+  }
+  const identity = await memo;
+  return captureDependencies ? identity : { digest: identity.digest, dependencies: [] };
+}
+
+/** The per-process answers of compilerImplementationIdentity, by root and scope. */
+const implementationIdentities = new Map<string, Promise<CompilerImplementationIdentity>>();
+
+async function compilerImplementationIdentityUncached(
+  captureDependencies: boolean,
+  implementationRoot: string,
+  options: { ignoreInstalledPackages?: boolean },
+): Promise<CompilerImplementationIdentity> {
   // An installed package path can be a symlink to the package directory, so
   // the scan starts at what the link names: the walk classifies a directory
   // from its own type, and a symlink is not one of the kinds it records.

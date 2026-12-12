@@ -1329,8 +1329,10 @@ async function nodeUnitStore(
   const root = await prepareBuildCacheRoot(buildCacheRoot());
   if (root === null) return null;
   const directory = join(root, "units-v1");
-  const implementation = await coverageCompilerIdentity(directory);
-  if (implementation === null) return null;
+  // The early cache computed this build's compiler identity already, and the
+  // process keeps it: the unit store's key gets it without a second scan of
+  // the compiler's files.
+  const implementation = await compilerImplementationIdentity();
   const key = createHash("sha256")
     .update(
       JSON.stringify({

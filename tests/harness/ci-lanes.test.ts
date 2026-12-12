@@ -4,7 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { load } from "js-yaml";
 import { expect, test } from "vitest";
-import { effectShardCount, effectShardList, select } from "../../scripts/ci-lanes.mjs";
+import {
+  effectShardCount,
+  effectShardList,
+  effectShardTotal,
+  select,
+} from "../../scripts/ci-lanes.mjs";
 import { darwinCorpusFiles, darwinFiles } from "../../scripts/ci-test-plan.mjs";
 
 type Job = {
@@ -613,7 +618,11 @@ test("the Effect job runs the shards the lane selection names", () => {
   expect(effects.strategy!.matrix!.shard).toBe(
     "${{ fromJSON(needs.lanes.outputs.effect_shards) }}",
   );
-  expect(effects.env!["SCRIPTC_TEST_SHARD"]).toBe(`\${{ matrix.shard }}/${effectShardCount}`);
+  // An older base selector emits sixteen shards; they run with a /16 denominator, and a sampled shard with /32.
+  expect(effects.env!["SCRIPTC_TEST_SHARD"]).toBe(
+    "${{ matrix.shard }}/${{ needs.lanes.outputs.effect_shards_total }}",
+  );
+  expect(lanes.outputs!["effect_shards_total"]).toContain("steps.effects.outputs.total");
   // A pull request's expensive tier, dispatched on its branch (ci-review-gate.yml), samples as its pull request.
   expect(lanes.steps.find((step) => step.id === "lanes")!.env!["PR"]).toBe(
     "${{ github.event.pull_request.number || inputs.pr }}",
@@ -810,4 +819,14 @@ test("a post-merge call runs only the lane it names, whatever event started its 
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test("a shard list runs with its own count, a sample with the workflow's count", () => {
+  expect(effectShardTotal([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])).toBe(16);
+  expect(effectShardTotal(Array.from({ length: effectShardCount }, (_, index) => index + 1))).toBe(
+    effectShardCount,
+  );
+  expect(effectShardTotal([7])).toBe(effectShardCount);
+  expect(effectShardTotal(JSON.stringify([1, 2]))).toBe(2);
+  expect(() => effectShardTotal([])).toThrow("non-empty");
 });

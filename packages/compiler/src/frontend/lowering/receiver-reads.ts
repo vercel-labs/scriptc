@@ -182,21 +182,56 @@ export function recordBindingIsRewritten(lowerer: Lowerer, decl: ts.VariableDecl
   return rewrittenBindingSymbols(lowerer, ts.getSourceFileOfNode(decl)).has(symbol);
 }
 
-/** Whether a non-arrow function's own body (or a nested arrow's) reads
- * `this` or `super`. Nested plain functions and classes bind their own, so
- * their uses do not count. */
+/** Whether the function reads its own `this` (or `super`): in its parameter
+ * defaults, its body, or in an expression a nested scope evaluates in this
+ * function's scope (a computed member name, a heritage expression, a
+ * decorator, including parameter decorators). Everything else in a nested
+ * non-arrow function or class reads that scope's own receiver; a nested arrow
+ * captures this function's `this`, so it counts. */
 export function functionReadsOwnReceiver(node: ts.FunctionLikeDeclaration): boolean {
-  const reads = (child: ts.Node): boolean => {
-    if (child.kind === ts.SyntaxKind.ThisKeyword || child.kind === ts.SyntaxKind.SuperKeyword)
-      return true;
-    if (
-      (ts.isFunctionLike(child) && !ts.isArrowFunction(child)) ||
-      ts.isClassDeclaration(child) ||
-      ts.isClassExpression(child)
-    )
-      return false;
-    return ts.forEachChild(child, (next) => (reads(next) ? true : undefined)) === true;
+  let readsThis = false;
+  // Expressions of a nested function or class that are evaluated in this
+  // function's scope.
+  const visitNestedScopeOuterExpressions = (scope: ts.Node): void => {
+    const visitDecorators = (target: ts.Node): void => {
+      const decorators = (target as { decorators?: { nodes: readonly ts.Node[] } }).decorators;
+      for (const decorator of decorators?.nodes ?? [])
+        visit((decorator as { expression: ts.Node }).expression);
+    };
+    if (ts.isClassLikeDeclaration(scope)) {
+      for (const clause of scope.heritageClauses?.nodes ?? []) ts.forEachChild(clause, visit);
+      visitDecorators(scope);
+      for (const member of scope.members.nodes) {
+        const name = (member as { name?: ts.Node }).name;
+        if (name !== undefined && ts.isComputedPropertyName(name)) visit(name.expression);
+        visitDecorators(member);
+        const parameters = (member as { parameters?: { nodes: readonly ts.Node[] } }).parameters;
+        for (const parameter of parameters?.nodes ?? []) visitDecorators(parameter);
+      }
+      return;
+    }
+    if (ts.isFunctionLike(scope)) {
+      const name = (scope as { name?: ts.Node }).name;
+      if (name !== undefined && ts.isComputedPropertyName(name)) visit(name.expression);
+      visitDecorators(scope);
+      const parameters = (scope as { parameters?: { nodes: readonly ts.Node[] } }).parameters;
+      for (const parameter of parameters?.nodes ?? []) visitDecorators(parameter);
+    }
   };
-  for (const parameter of node.parameters.nodes) if (reads(parameter)) return true;
-  return node.body !== undefined && reads(node.body);
+  const visit = (child: ts.Node): void => {
+    if (readsThis) return;
+    if (child.kind === ts.SyntaxKind.ThisKeyword || child.kind === ts.SyntaxKind.SuperKeyword) {
+      readsThis = true;
+      return;
+    }
+    if (child !== node && (ts.isFunctionLike(child) || ts.isClassLikeDeclaration(child))) {
+      if (ts.isArrowFunction(child)) ts.forEachChild(child, visit);
+      else visitNestedScopeOuterExpressions(child);
+      return;
+    }
+    ts.forEachChild(child, visit);
+  };
+  for (const parameter of node.parameters.nodes) visit(parameter);
+  if (node.body !== undefined) visit(node.body);
+  return readsThis;
 }

@@ -164,6 +164,7 @@ import {
 } from "./builtins/process.js";
 import { isSettledIteratorValueRead } from "./lower-generators.js";
 import { isRebindableFunctionSymbol } from "./rebindable-functions.js";
+import { functionReadsOwnReceiver } from "./receiver-reads.js";
 import {
   isRebindableRequireDecl,
   readsReboundRequireValue,
@@ -22828,9 +22829,10 @@ export class Lowerer {
    * module bindings do. */
   callReceiverFreeValue(expr: IrExpr): boolean {
     const ctx = this.activeCtx;
+    let recorded = false;
     if (expr.kind === "varRef") {
-      if (this.receiverFreeGlobalBindings.has(expr.localId)) return true;
-      if (ctx?.receiverFreeLocals.has(expr.localId)) return true;
+      if (this.receiverFreeGlobalBindings.has(expr.localId)) recorded = true;
+      else if (ctx?.receiverFreeLocals.has(expr.localId)) recorded = true;
     }
     const fnName =
       expr.kind === "closure"
@@ -22838,7 +22840,62 @@ export class Lowerer {
         : expr.kind === "varRef"
           ? ctx?.localClosureFunctions.get(expr.localId)
           : undefined;
-    return fnName !== undefined && this.callReceiverFreeFunctions.has(fnName);
+    if (fnName !== undefined && this.callReceiverFreeFunctions.has(fnName)) recorded = true;
+    // The declaration behind the reference decides when it resolves: a set can
+    // record a binding from its initializer (before a mutable binding is
+    // reassigned to a function that reads `this`), and it can miss a receiver
+    // read inside a nested computed name. A declaration proven to read the
+    // receiver is not receiver-free whatever a set recorded, and one proven
+    // not to read it is receiver-free.
+    const declared = this.declaredReceiverFree(expr);
+    if (declared !== undefined) return declared;
+    return recorded;
+  }
+
+  /** Whether the declaration `expr` names proves the receiver is unused
+   * (`true`) or used (`false`); `undefined` when no function declaration is
+   * reachable (a parameter, a synthesized value, or a binding whose
+   * declaration is not a function expression this pass can read). An arrow
+   * captures a lexical `this`, so it never receives the call's. A member used
+   * as a method value keeps its receiver. */
+  private declaredReceiverFree(expr: IrExpr): boolean | undefined {
+    if (expr.kind !== "varRef") return undefined;
+    const node = this.nodeAtLoc(expr.loc);
+    if (node === null) return undefined;
+    let target: ts.Node = node;
+    while (ts.isParenthesizedExpression(target)) target = target.expression;
+    if (!ts.isIdentifier(target)) return undefined;
+    const symbol = this.resolveValueSymbol(target);
+    const declaration = symbol?.valueDeclaration;
+    // A reassigned function declaration can hold another function by the time the value is read.
+    if (isRebindableFunctionSymbol(this, symbol ?? undefined)) return false;
+    if (declaration === undefined) return undefined;
+    // A mutable binding can hold another function at the call: its initializer
+    // proves nothing, so the receiver is forwarded (and strict names a
+    // genuinely dynamic adapter) rather than guessed away.
+    if (ts.isVariableDeclaration(declaration) && ts.isVariableDeclarationList(declaration.parent)) {
+      if (
+        (declaration.parent.flags & ts.NodeFlags.Const) === 0 &&
+        declaration.initializer !== undefined &&
+        (ts.isFunctionExpression(declaration.initializer) ||
+          ts.isArrowFunction(declaration.initializer))
+      )
+        return false;
+    }
+    const fn = ts.isFunctionDeclaration(declaration)
+      ? declaration
+      : ts.isVariableDeclaration(declaration) &&
+          declaration.initializer !== undefined &&
+          ts.isVariableDeclarationList(declaration.parent) &&
+          (declaration.parent.flags & ts.NodeFlags.Const) !== 0
+        ? declaration.initializer
+        : undefined;
+    if (fn === undefined) return undefined;
+    if (!ts.isFunctionDeclaration(fn) && !ts.isFunctionExpression(fn) && !ts.isArrowFunction(fn))
+      return undefined;
+    if (ts.isArrowFunction(fn)) return true;
+    if (fn.body === undefined) return false;
+    return !functionReadsOwnReceiver(fn);
   }
 
   /** The fields of the record value `expr` that are known to hold a

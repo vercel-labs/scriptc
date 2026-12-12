@@ -495,9 +495,10 @@ function variadicBoundaryAdapter(
   fromT: IrType & { kind: "func" },
   toT: IrType & { kind: "func" },
   loc: SrcLoc,
+  receiverless = false,
 ): string {
   const exact = exactVariadicSlot(fromT, toT);
-  const key = `${exact ? "fnexact" : "fnvariadic"}:${typeKey(fromT)}:${typeKey(toT)}`;
+  const key = `${exact ? "fnexact" : "fnvariadic"}:${typeKey(fromT)}:${typeKey(toT)}${receiverless ? ":nothis" : ""}`;
   const existing = lowerer.coercions.retags.get(key);
   if (existing) return existing;
   const name = keyedHelperName(
@@ -536,7 +537,9 @@ function variadicBoundaryAdapter(
     const call: IrExpr = {
       kind: "dynCall",
       callee: { kind: "varRef", localId: "b.0", type: DYN, loc },
-      receiver: { kind: "libCall", fn: "dyn.this", args: [], type: DYN, loc },
+      ...(receiverless
+        ? {}
+        : { receiver: { kind: "libCall", fn: "dyn.this", args: [], type: DYN, loc } }),
       calleeName: "value",
       args,
       ...(toT.rest === true ? { spreads: [{ arg: args.length - 1, what: "arguments" }] } : {}),
@@ -634,8 +637,9 @@ function restPackingAdapter(
   fromT: IrType & { kind: "func" },
   toT: IrType & { kind: "func" },
   loc: SrcLoc,
+  receiverless = false,
 ): string {
-  const key = `fnrestadapt:${typeKey(fromT)}:${typeKey(toT)}`;
+  const key = `fnrestadapt:${typeKey(fromT)}:${typeKey(toT)}${receiverless ? ":nothis" : ""}`;
   const existing = lowerer.coercions.retags.get(key);
   if (existing) return existing;
   const name = keyedHelperName(lowerer, "%fn.adapt", key);
@@ -662,7 +666,9 @@ function restPackingAdapter(
   const call: IrExpr = {
     kind: "callValue",
     callee: { kind: "varRef", localId: "f.0", type: fromT, loc },
-    receiver: { kind: "libCall", fn: "dyn.this", args: [], type: DYN, loc },
+    ...(receiverless
+      ? {}
+      : { receiver: { kind: "libCall", fn: "dyn.this", args: [], type: DYN, loc } }),
     args,
     type: fromT.ret,
     loc,
@@ -767,10 +773,11 @@ function funcIntoDynRestAdapter(
   fromT: IrType & { kind: "func" },
   toT: IrType & { kind: "func" },
   loc: SrcLoc,
+  receiverless = false,
 ): string | null {
   if (fromT.rest === true) return null;
   if (toT.ret.kind !== "void" && !lowerer.coercibleValue(fromT.ret, toT.ret)) return null;
-  const key = `fnadapt:${typeKey(fromT)}:${typeKey(toT)}`;
+  const key = `fnadapt:${typeKey(fromT)}:${typeKey(toT)}${receiverless ? ":nothis" : ""}`;
   const existing = lowerer.coercions.retags.get(key);
   if (existing) return existing;
   const name = keyedHelperName(lowerer, "%fn.adapt", key);
@@ -780,7 +787,9 @@ function funcIntoDynRestAdapter(
   const call: IrExpr = {
     kind: "callValue",
     callee: { kind: "varRef", localId: "f.0", type: fromT, loc },
-    receiver: { kind: "libCall", fn: "dyn.this", args: [], type: DYN, loc },
+    ...(receiverless
+      ? {}
+      : { receiver: { kind: "libCall", fn: "dyn.this", args: [], type: DYN, loc } }),
     args: fromT.params.map((want, i): IrExpr => {
       const element: IrExpr = {
         kind: "dynKeyGet",
@@ -893,11 +902,11 @@ export function funcCoerceAdapter(
   receiverless = false,
 ): string | null {
   if (restPackingAdapterFits(lowerer, fromT, toT))
-    return restPackingAdapter(lowerer, fromT, toT, loc);
+    return restPackingAdapter(lowerer, fromT, toT, loc, receiverless);
   if (variadicBoundaryFits(lowerer, fromT, toT))
-    return variadicBoundaryAdapter(lowerer, fromT, toT, loc);
+    return variadicBoundaryAdapter(lowerer, fromT, toT, loc, receiverless);
   if (toT.rest === true && toT.restAbi === undefined && toT.params.length === 0)
-    return funcIntoDynRestAdapter(lowerer, fromT, toT, loc);
+    return funcIntoDynRestAdapter(lowerer, fromT, toT, loc, receiverless);
   if (fromT.rest === true || toT.rest === true) return null;
   // A source with MORE parameters than the slot: the checker admits it only
   // when every extra trailing parameter is optional, so a call through the

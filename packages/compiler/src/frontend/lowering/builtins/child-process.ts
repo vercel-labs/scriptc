@@ -2362,6 +2362,10 @@ export function lowerForkCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Sr
   let hasEnv: IrExpr = boolLit(false, loc);
   let envPairs: IrExpr = { kind: "arrayLit", elems: [], type: arrayOf(STRING), loc };
   let cwd: IrExpr = { kind: "strLit", value: "", type: STRING, loc };
+  // The launch arguments the option members evaluate, in source order: cwd
+  // and env are the members whose values run code (silent is a pure read,
+  // stdio and the rest are literals), and Node evaluates them as written.
+  const optionSteps: ChildEvalStep[] = [];
 
   const stdioMode = (node: ts.Expression, label: string): number => {
     const type = lowerer.typeOf(node);
@@ -2394,6 +2398,7 @@ export function lowerForkCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Sr
       switch (member.name) {
         case "cwd":
           cwd = lowerBuiltinOptionalDefault(lowerer, member.value, STRING, strLit("", loc));
+          optionSteps.push(7);
           break;
         case "env": {
           const envOption = lowerOptionalEnvOption(lowerer, member.value, loc);
@@ -2406,6 +2411,7 @@ export function lowerForkCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Sr
           }
           hasEnv = envOption.hasEnv;
           envPairs = envOption.envPairs;
+          optionSteps.push(5, 6);
           break;
         }
         case "silent": {
@@ -2534,6 +2540,7 @@ export function lowerForkCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Sr
     3,
     (a) => ({ envPairs: a[6], cwd: a[7] }),
     loc,
+    [0, 1, ...optionSteps],
   );
   // A runtime silent value is evaluated where Node evaluates the option
   // member even when explicit stdio modes leave it no work.

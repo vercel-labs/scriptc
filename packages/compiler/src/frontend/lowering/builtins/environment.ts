@@ -105,12 +105,19 @@ export function lowerOptionalEnvOption(
 ): { hasEnv: IrExpr; envPairs: IrExpr } | null {
   const absentType = lowerer.mapTypeOf(lowerer.typeOf(node));
   const empty: IrExpr = { kind: "arrayLit", elems: [], type: arrayOf(STRING), loc };
+  const absent: IrExpr = { kind: "boolLit", value: false, type: BOOL, loc };
+  // A statically absent value inherits, but its expression (`void f()`, a
+  // call typed `undefined`, a ternary whose arms are both undefined) still
+  // runs exactly once at the member's position. Its effects ride `hasEnv`,
+  // which every caller evaluates unconditionally and before `envPairs`:
+  // `envPairs` is read only when `hasEnv` is true (spawnSync's entry-point
+  // ternary, the runtime's presence slot), so effects placed there never run.
+  const absentAfter = (value: IrExpr | null): { hasEnv: IrExpr; envPairs: IrExpr } => ({
+    hasEnv: value === null ? absent : defaultAfterUndefined(value, absent),
+    envPairs: empty,
+  });
   if (absentType?.kind === "undefinedT" || absentType?.kind === "void") {
-    const undefinedArg = lowerStaticallyUndefinedArgument(lowerer, node);
-    return {
-      hasEnv: { kind: "boolLit", value: false, type: BOOL, loc },
-      envPairs: undefinedArg === null ? empty : defaultAfterUndefined(undefinedArg, empty),
-    };
+    return absentAfter(lowerStaticallyUndefinedArgument(lowerer, node));
   }
   if (absentType?.kind === "record") {
     return {
@@ -138,20 +145,8 @@ export function lowerOptionalEnvOption(
   // it `Record | undefined` (#5422).
   if (isUnitType(read.type)) {
     // Statically absent — the option inherits, and the expression's own
-    // effects (none for a unit literal) still run.
-    return {
-      hasEnv: { kind: "boolLit", value: false, type: BOOL, loc },
-      envPairs:
-        read.kind === "unitLit"
-          ? empty
-          : {
-              kind: "seqExpr",
-              stmts: [{ kind: "exprStmt", expr: read, loc }],
-              result: empty,
-              type: arrayOf(STRING),
-              loc,
-            },
-    };
+    // effects (none for a unit literal) still run, through `hasEnv`.
+    return absentAfter(read.kind === "unitLit" ? null : read);
   }
   if (read.type.kind === "record") {
     return {

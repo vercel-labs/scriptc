@@ -750,6 +750,10 @@ const RUNTIME_DEFINES: readonly {
   // resume(), isPaused(), readableFlowing).
   { define: "SCR_CHILD_STREAM_FLOW", when: (opts) => opts.childStreamFlow },
   { define: "SCR_NODE_ISLANDS", when: (opts) => opts.nodeIsland },
+  // scr_async.c binds the wasm unit's per-stack execution state on every
+  // change of the current fiber; only a program that compiles WebAssembly
+  // has any such state to bind.
+  { define: "SCR_WASM_FIBER_STATE", when: (opts) => opts.wasm === true },
   // scr_node_island.c's bootstrap carries the stdio accessor and calls
   // scr_node_island_stdio.c when Node has started.
   { define: "SCR_NODE_ISLAND_STDIO", when: (opts) => opts.nodeIsland && opts.stdioObject },

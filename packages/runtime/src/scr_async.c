@@ -1112,6 +1112,12 @@ struct ScrFiber {
    * or its end), the AsyncLocalStorage slot of the execution that spawned
    * it; NULL afterwards (scr_als_prefix_end). */
   ScrAlsCtx **prefix_slot;
+#ifdef SCR_WASM_FIBER_STATE
+  /* The WebAssembly unit's record for Wasm this fiber runs (scr_wasm.c):
+   * its trap stack, externref keeps and stack limit. Created on the first
+   * entry into Wasm, released by scr_fiber_destroy. */
+  void *wasm_state;
+#endif
 #ifdef SCR_ASAN_FIBERS
   void *fake_stack;
   /* Live stackless async fibers (scr_async_spawn_stackless) form a list
@@ -1640,6 +1646,20 @@ ScrDyn *scr_als_peek(double id) {
 
 static SCR_TL ScrCtx scr_loop_ctx; /* the main stack (scheduler home) */
 static SCR_TL ScrFiber *scr_current = NULL;
+
+/* Makes `f` the current fiber and binds the state that follows it. Every
+ * change of scr_current goes through here, including the manual restores a
+ * spawner makes after a switch back (the switch targeted NULL, the main
+ * stack): the WebAssembly unit keeps each stack's trap entries, externref
+ * keeps and stack limit in a record of its own, created on that stack's
+ * first entry into Wasm. */
+static void scr_current_set(ScrFiber *f) {
+  scr_current = f;
+#ifdef SCR_WASM_FIBER_STATE
+  scr_wasm_fiber_enter(f != NULL ? &f->wasm_state : NULL);
+#endif
+}
+
 /* A finished fiber whose last switch went to the loop (scr_resume_fiber). */
 static SCR_TL ScrFiber *scr_loop_reap = NULL;
 static SCR_TL long scr_fibers_live = 0;
@@ -2967,7 +2987,7 @@ static void scr_switch(ScrCtx *from, ScrCtx *to, ScrFiber *to_fiber) {
     if (scr_node_stack_has(here)) scr_node_stack_low = here;
   }
 #endif
-  scr_current = to_fiber;
+  scr_current_set(to_fiber);
   scr_exc_swap_cell(to_fiber ? &to_fiber->exc : NULL);
   scr_als_active = to_fiber ? &to_fiber->als : &scr_als_main_slot;
 #if !defined(_WIN32) && !defined(__wasi__)
@@ -3056,7 +3076,7 @@ void *scr_loop_nested_enter(void) {
   s->main_fake = scr_main_fake_stack;
   scr_main_fake_stack = NULL;
 #endif
-  scr_current = NULL;
+  scr_current_set(NULL);
   scr_exc_swap_cell(NULL);
   scr_als_active = &scr_als_main_slot;
   return s;
@@ -3068,7 +3088,7 @@ void scr_loop_nested_leave(void *save) {
 #ifdef SCR_ASAN_FIBERS
   scr_main_fake_stack = s->main_fake;
 #endif
-  scr_current = s->current;
+  scr_current_set(s->current);
   scr_exc_swap_cell(s->current ? &s->current->exc : NULL);
   scr_als_active = s->als;
   free(s);
@@ -3781,6 +3801,12 @@ static void scr_fiber_destroy(ScrFiber *f) {
 #endif
   scr_als_ctx_release(f->als);
   if (f->region != NULL) atomic_load_explicit(&scr_region_fiber_hooks, memory_order_relaxed)->drop(f->region);
+#ifdef SCR_WASM_FIBER_STATE
+  /* The fiber can never run again: release the trap entries it kept and the
+   * references they held (an abandoned fiber's record goes with its stack
+   * and is never reached here). */
+  scr_wasm_fiber_state_free(f->wasm_state);
+#endif
 #if !defined(_WIN32) && !defined(__wasi__)
   scr_fiber_stack_free(f->stack, f->stack_size);
 #else
@@ -3830,12 +3856,12 @@ static ScrPromise *scr_async_spawn_impl(void (*entry)(ScrFiber *, void *), void 
   (void)awaiter;
   ScrFiber *spawner = scr_current;
   ScrAlsCtx **spawner_slot = scr_als_active;
-  scr_current = f;
+  scr_current_set(f);
   scr_exc_swap_cell(&f->exc);
   scr_als_active = &f->als;
   entry(f, argpack); /* eager prefix; returns at suspend/final suspend */
   scr_als_prefix_end(f);
-  scr_current = spawner;
+  scr_current_set(spawner);
   scr_exc_swap_cell(spawner ? &spawner->exc : NULL);
   scr_als_active = spawner_slot;
   ScrPromise *result = scr_promise_retain(f->promise);
@@ -3873,7 +3899,7 @@ static ScrPromise *scr_async_spawn_impl(void (*entry)(ScrFiber *, void *), void 
    * too, or a fiber that eagerly spawned another keeps throwing/catching
    * against main's cell and completes with its own cell empty (a phantom
    * `undefined` rejection while the real payload leaks). */
-  scr_current = spawner;
+  scr_current_set(spawner);
   scr_exc_swap_cell(spawner ? &spawner->exc : NULL);
   scr_als_active = spawner_slot;
   if (awaited != NULL) {
@@ -3934,11 +3960,11 @@ static void scr_prefix_trampoline(void) {
   ScrFiber *f = scr_prefix_call.body;
   void (*entry)(ScrFiber *, void *) = scr_prefix_call.entry;
   void *argpack = scr_prefix_call.argpack;
-  scr_current = f;
+  scr_current_set(f);
   scr_exc_swap_cell(&f->exc);
   scr_als_active = &f->als;
   entry(f, argpack);
-  scr_current = carrier;
+  scr_current_set(carrier);
   carrier->done = true; /* its stack is freed once the spawner is back */
   scr_switch(&carrier->ctx, carrier->return_to, NULL);
   /* unreachable */
@@ -4007,13 +4033,13 @@ static ScrFiber *scr_spawn_stackless_fiber(void (*entry)(ScrFiber *, void *), vo
   } else
 #endif
   {
-    scr_current = f;
+    scr_current_set(f);
     scr_exc_swap_cell(&f->exc);
     scr_als_active = &f->als;
     entry(f, argpack); /* the eager prefix: returns at a suspension or the end */
   }
   scr_als_prefix_end(f);
-  scr_current = spawner;
+  scr_current_set(spawner);
   scr_exc_swap_cell(spawner ? &spawner->exc : NULL);
   scr_als_active = spawner_slot;
   return f;
@@ -6567,7 +6593,7 @@ static void scr_resume_fiber(ScrFiber *f) {
   const ScrRgnFiberHooks *regions = atomic_load_explicit(&scr_region_fiber_hooks, memory_order_relaxed);
   void *region_before = regions != NULL ? regions->resume(f->region) : NULL;
 #ifdef __wasi__
-  scr_current = f;
+  scr_current_set(f);
   scr_exc_swap_cell(&f->exc);
   scr_als_active = &f->als;
   if (f->coro != NULL) {
@@ -6579,18 +6605,18 @@ static void scr_resume_fiber(ScrFiber *f) {
     f->entry(f, f->argpack);
     scr_fiber_finish(f);
   }
-  scr_current = NULL;
+  scr_current_set(NULL);
   scr_exc_swap_cell(NULL);
   scr_als_active = &scr_als_main_slot;
   if (regions != NULL) regions->suspend(region_before);
 #else
   if (f->stackless) {
     /* A stackless async body continues on the loop's stack. */
-    scr_current = f;
+    scr_current_set(f);
     scr_exc_swap_cell(&f->exc);
     scr_als_active = &f->als;
     scr_coro_resume(f->coro);
-    scr_current = NULL;
+    scr_current_set(NULL);
     scr_exc_swap_cell(NULL);
     scr_als_active = &scr_als_main_slot;
     if (regions != NULL) regions->suspend(region_before);
@@ -9699,7 +9725,7 @@ __attribute__((always_inline)) static inline void scr_gen_coro_hop(ScrGen *g, bo
   g->state = SCR_GEN_RUNNING;
   f->resumer = scr_current;
   ScrAlsCtx **resumer_slot = scr_als_active;
-  scr_current = f;
+  scr_current_set(f);
   scr_exc_swap_cell(&f->exc);
   if (g->is_async) scr_als_active = &f->als;
   if (f->coro == NULL) f->entry(f, f->argpack);
@@ -9708,7 +9734,7 @@ __attribute__((always_inline)) static inline void scr_gen_coro_hop(ScrGen *g, bo
    * the parked resumer changed while the body ran. */
   f = g->fiber;
   ScrFiber *me = f->resumer;
-  scr_current = me;
+  scr_current_set(me);
   scr_exc_swap_cell(me != NULL ? &me->exc : NULL);
   scr_als_active = resumer_slot;
   if (g->is_async) scr_async_gen_step_end(f);
@@ -9766,12 +9792,12 @@ static void scr_gen_switch_in(ScrGen *g) {
   ScrFiber *me = scr_current;
   ScrAlsCtx **resumer_slot = scr_als_active;
 #ifdef __wasi__
-  scr_current = f;
+  scr_current_set(f);
   scr_exc_swap_cell(&f->exc);
   scr_als_active = &f->als;
   if (f->coro == NULL) f->entry(f, f->argpack);
   else scr_wasi_coro_resume(f->coro);
-  scr_current = me;
+  scr_current_set(me);
   scr_exc_swap_cell(me != NULL ? &me->exc : NULL);
   scr_als_active = resumer_slot;
 #else
@@ -9779,7 +9805,7 @@ static void scr_gen_switch_in(ScrGen *g) {
   /* Back on the consumer: restore identity, the consumer's cell and its
    * AsyncLocalStorage slot (the yield/finish switch targeted NULL — main's
    * cell and slot). */
-  scr_current = me;
+  scr_current_set(me);
   scr_exc_swap_cell(me != NULL ? &me->exc : NULL);
   scr_als_active = resumer_slot;
 #endif

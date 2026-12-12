@@ -179,14 +179,9 @@ static bool util_style_env_nonempty(const char *name) {
   return value && *value;
 }
 
-/* One member read of a stream candidate, as Node's shape predicates read it. */
-static ScrDyn *util_style_stream_member(const ScrDyn *stream, const char *key) {
-  return util_style_member(stream, key);
-}
-
 /* `typeof stream[key] === 'function'`, or -1 with the exception pending. */
 static int util_style_stream_calls(const ScrDyn *stream, const char *key) {
-  ScrDyn *value = util_style_stream_member(stream, key);
+  ScrDyn *value = util_style_member(stream, key);
   if (!value) return -1;
   int result = value->kind == SCR_DYN_FUNC ? 1 : 0;
   scr_dyn_release(value);
@@ -198,7 +193,7 @@ static int util_style_stream_calls(const ScrDyn *stream, const char *key) {
 static int util_style_node_stream(const ScrDyn *stream) {
   static const char *const states[] = { "_readableState", "_writableState" };
   for (size_t i = 0; i < sizeof states / sizeof states[0]; i++) {
-    ScrDyn *state = util_style_stream_member(stream, states[i]);
+    ScrDyn *state = util_style_member(stream, states[i]);
     if (!state) return -1;
     bool present = scr_dyn_truthy(state);
     scr_dyn_release(state);
@@ -363,17 +358,17 @@ static bool util_style_above_two(const ScrDyn *value) {
  * answer, read in Node's order. */
 static bool util_style_should_colorize(const ScrDyn *stream) {
   if (scr_getenv("FORCE_COLOR")) return scr_util_terminal_colors();
-  ScrDyn *tty = util_style_stream_member(stream, "isTTY");
+  ScrDyn *tty = util_style_member(stream, "isTTY");
   if (!tty) return false;
   bool on = scr_dyn_truthy(tty);
   scr_dyn_release(tty);
   if (!on || scr_exc_pending()) return false;
-  ScrDyn *depth = util_style_stream_member(stream, "getColorDepth");
+  ScrDyn *depth = util_style_member(stream, "getColorDepth");
   if (!depth) return false;
   bool colorize = true;
   if (depth->kind == SCR_DYN_FUNC) {
     scr_dyn_release(depth);
-    depth = util_style_stream_member(stream, "getColorDepth");
+    depth = util_style_member(stream, "getColorDepth");
     if (!depth) return false;
     if (depth->kind != SCR_DYN_FUNC) {
       static const char message[] = "stream.getColorDepth is not a function";

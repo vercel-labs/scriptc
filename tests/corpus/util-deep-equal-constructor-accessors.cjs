@@ -42,6 +42,34 @@ attempt("constructor-throws-vs-array", () => equal(throwingConstructor(), []));
 attempt("constructor-throws-vs-array-reverse", () => equal([], throwingConstructor()));
 attempt("constructor-throws-vs-plain", () => equal(throwingConstructor(), {}));
 
+const NamedMap = class Map {};
+const NamedSet = class Set {};
+attempt("class-named-like-builtin", () => equal(constructorGetter(NamedMap), constructorGetter(NamedSet)));
+attempt("class-named-like-builtin-same", () =>
+  equal(constructorGetter(NamedMap), constructorGetter(NamedMap)),
+);
+attempt("function-named-like-builtin", () =>
+  equal(
+    constructorGetter(function Map() {}),
+    constructorGetter(function Set() {}),
+  ),
+);
+attempt("class-named-like-builtin-data", () => equal({ constructor: NamedMap }, { constructor: NamedMap }));
+attempt("class-instances-named-like-builtin", () => equal(new NamedMap(), new NamedMap()));
+
+attempt("array-buffer-constructor-own", () =>
+  equal(Object.defineProperty({}, "constructor", { value: ArrayBuffer }), {}),
+);
+attempt("shared-array-buffer-constructor-own", () =>
+  equal(Object.defineProperty({}, "constructor", { value: SharedArrayBuffer }), {}),
+);
+attempt("array-buffer-constructor-same", () =>
+  equal(
+    Object.defineProperty({}, "constructor", { value: ArrayBuffer }),
+    Object.defineProperty({}, "constructor", { value: ArrayBuffer }),
+  ),
+);
+
 attempt("own-weakmap", () => equal({ constructor: WeakMap }, { constructor: WeakMap }));
 attempt("own-weakset", () => equal({ constructor: WeakSet }, { constructor: WeakSet }));
 attempt("own-weakmap-vs-weakset", () => equal({ constructor: WeakMap }, { constructor: WeakSet }));

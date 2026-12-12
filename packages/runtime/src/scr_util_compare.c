@@ -113,20 +113,28 @@ static bool util_deep_constructor_same(const ScrDyn *x, const ScrDyn *y) {
 }
 
 /* Whether a `constructor` value is one of the well-known constructors Node's
- * gate compares by identity: a builtin carries its name and no source text. */
+ * gate compares by identity: the candidate's name picks one intrinsic getter,
+ * and the identity check decides. */
 static bool util_deep_well_known_constructor(const ScrDyn *value) {
-  static const char *const names[] = {
-    "Array", "ArrayBuffer", "BigInt", "BigInt64Array", "BigUint64Array", "Boolean", "Buffer",
-    "DataView", "Date", "Error", "Float16Array", "Float32Array", "Float64Array", "Function",
-    "Int16Array", "Int32Array", "Int8Array", "Map", "Number", "Object", "Promise", "RegExp",
-    "Set", "String", "Symbol", "Uint16Array", "Uint32Array", "Uint8Array", "Uint8ClampedArray",
-    "WeakMap", "WeakSet",
+  static const char *const resolvable[] = {
+    "Object", "Date", "RegExp", "Map", "Set", "Promise", "WeakMap", "WeakSet",
+    "Function", "DataView", "BigInt64Array", "BigUint64Array", "Array",
+    "ArrayBuffer", "Error",
   };
   if (value->kind != SCR_DYN_FUNC || value->v.fn.name == NULL) return false;
-  if (scr_dyn_fn_source_text(value) != NULL) return false;
-  for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
-    if (!strcmp(value->v.fn.name, names[i])) return true;
-  return false;
+  bool listed = false;
+  for (size_t i = 0; i < sizeof resolvable / sizeof resolvable[0] && !listed; i++)
+    listed = !strcmp(value->v.fn.name, resolvable[i]);
+  if (!listed) return false;
+  ScrDyn *intrinsic = NULL;
+  if (!strcmp(value->v.fn.name, "Array")) intrinsic = scr_dyn_array_constructor();
+  else if (!strcmp(value->v.fn.name, "ArrayBuffer")) intrinsic = scr_array_buffer_constructor();
+  else if (!strcmp(value->v.fn.name, "Error")) intrinsic = scr_dyn_error_constructor("Error");
+  else if (scr_dyn_global_constructor_opt_hook)
+    intrinsic = scr_dyn_global_constructor_opt_hook(value->v.fn.name);
+  bool same = intrinsic && scr_dyn_same_value(value, intrinsic);
+  scr_dyn_release(intrinsic);
+  return same;
 }
 
 /* Symbol.toStringTag through a Get, which runs an accessor's getter with the

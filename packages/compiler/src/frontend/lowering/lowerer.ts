@@ -5794,6 +5794,12 @@ export class Lowerer {
   /** Generated value helpers, keyed by operation and type. Callers own
    * their key prefixes; this includes more than structural conversions. */
   readonly valueHelpers = new Map<string, string>();
+  /** The `keys()`/`values()`/`entries()` invocations the typed collection
+   * lowering produced (collection-methods.ts). The iterator-slot adapter
+   * rewrites only these into a native walk: a member the program gave the
+   * collection lowers to the same `dynInvoke` shape, and its result is the
+   * program's own iterator, not a native cursor over the collection. */
+  readonly builtinCollectionIteratorCalls = new WeakSet<IrExpr>();
   /** Each name keyedHelperName made, with a second hash of its key. */
   readonly keyedNameKeys = new Map<string, number>();
   /** structuralNarrowing's assignable classes, keyed by static and

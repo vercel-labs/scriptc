@@ -22,6 +22,52 @@
 #define SCR_WASM_JUMP_WIN_H
 
 #if defined(_WIN32) && !defined(SCR_WASM_ASAN)
+#if defined(_M_ARM64) || defined(__aarch64__)
+/* Windows ARM64: x19-x28, the frame and link registers, sp and the low half
+ * of d8-d15 are the registers Windows ARM64 has a callee preserve, the same
+ * set AAPCS64 names. The buffer matches scr_wasm.c's AArch64 sanitizer pair,
+ * so the offsets are the ones that pair already documents. */
+typedef uint64_t ScrWasmJmp[21];
+
+_Static_assert(sizeof(ScrWasmJmp) == 21 * sizeof(uint64_t), "the buffer is every slot");
+
+__attribute__((naked)) static int scr_wasm_setjmp_win(void *buf) {
+  __asm__ volatile(
+      "stp x19, x20, [x0, #0]\n\t"
+      "stp x21, x22, [x0, #16]\n\t"
+      "stp x23, x24, [x0, #32]\n\t"
+      "stp x25, x26, [x0, #48]\n\t"
+      "stp x27, x28, [x0, #64]\n\t"
+      "stp x29, x30, [x0, #80]\n\t"
+      "mov x16, sp\n\t"
+      "str x16, [x0, #96]\n\t"
+      "stp d8, d9, [x0, #104]\n\t"
+      "stp d10, d11, [x0, #120]\n\t"
+      "stp d12, d13, [x0, #136]\n\t"
+      "stp d14, d15, [x0, #152]\n\t"
+      "mov w0, #0\n\t"
+      "ret\n\t");
+}
+
+/* Returns 1 from the scr_wasm_setjmp_win call that filled buf. */
+__attribute__((naked, noreturn)) static void scr_wasm_longjmp_win(void *buf) {
+  __asm__ volatile(
+      "ldp x19, x20, [x0, #0]\n\t"
+      "ldp x21, x22, [x0, #16]\n\t"
+      "ldp x23, x24, [x0, #32]\n\t"
+      "ldp x25, x26, [x0, #48]\n\t"
+      "ldp x27, x28, [x0, #64]\n\t"
+      "ldp x29, x30, [x0, #80]\n\t"
+      "ldr x16, [x0, #96]\n\t"
+      "mov sp, x16\n\t"
+      "ldp d8, d9, [x0, #104]\n\t"
+      "ldp d10, d11, [x0, #120]\n\t"
+      "ldp d12, d13, [x0, #136]\n\t"
+      "ldp d14, d15, [x0, #152]\n\t"
+      "mov w0, #1\n\t"
+      "ret\n\t");
+}
+#else
 #define SCR_WASM_JMP_RET 0
 #define SCR_WASM_JMP_RSP 8
 #define SCR_WASM_JMP_RBP 16
@@ -105,6 +151,8 @@ __attribute__((naked, noreturn)) static void scr_wasm_longjmp_win(void **buf) {
       "pushq %rax\n\t"
       "ret\n\t");
 }
+#endif /* _M_ARM64 || __aarch64__ */
+
 #endif
 
 #endif

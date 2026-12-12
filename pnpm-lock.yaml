@@ -235,6 +235,9 @@ importers:
       '@scriptc/runtime-wasm32-wasi':
         specifier: workspace:*
         version: link:../runtime-wasm32-wasi
+      '@scriptc/runtime-win32-arm64-msvc':
+        specifier: workspace:*
+        version: link:../runtime-win32-arm64-msvc
       '@scriptc/runtime-win32-x64-msvc':
         specifier: workspace:*
         version: link:../runtime-win32-x64-msvc
@@ -299,6 +302,8 @@ importers:
   packages/runtime-pack-common: {}
 
   packages/runtime-wasm32-wasi: {}
+
+  packages/runtime-win32-arm64-msvc: {}
 
   packages/runtime-win32-x64-msvc: {}
 

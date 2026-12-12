@@ -82,6 +82,30 @@ console.log(String.raw({ raw: ["n=", ""] }, big));
   expect(elems[0]!["fn"]).toBe("bigint.toString");
 });
 
+test("String.raw stringifies a record substitution through the ToString path", async () => {
+  const ir = await compileIr(`const plain = { a: 1 };
+console.log(String.raw({ raw: ["<", ">"] }, plain));
+const counts: Record<string, number> = { a: 1 };
+console.log(String.raw({ raw: ["{", "}"] }, counts));
+`);
+  const calls = stringRawCalls(ir);
+  expect(calls).toHaveLength(2);
+  // A plain data record answers Object.prototype.toString's constant.
+  const [, plainSubs] = calls[0]!["args"] as IrNode[];
+  const plainElems = plainSubs!["elems"] as IrNode[];
+  expect(plainElems[0]!["kind"]).toBe("toString");
+  // An index-signature record may have a null prototype (Object.groupBy
+  // answers one), so its conversion is the interned helper that throws
+  // ToPrimitive's TypeError for one and answers the constant otherwise.
+  const [, countsSubs] = calls[1]!["args"] as IrNode[];
+  const countsElems = countsSubs!["elems"] as IrNode[];
+  expect(countsElems[0]!["kind"]).toBe("call");
+  const helper = ir["functions"] as IrNode[];
+  const guard = helper.find((fn) => String(fn["name"]).startsWith("%rec.tostr"));
+  expect(guard).toBeDefined();
+  expect(JSON.stringify(guard)).toContain("Cannot convert object to primitive value");
+});
+
 test("String.raw holds a side-effecting undefined substitution in source order", async () => {
   const ir = await compileIr(`const template = { raw: ["a", "b"] };
 console.log(String.raw(template, (template.raw = ["X", "Y"], undefined)));

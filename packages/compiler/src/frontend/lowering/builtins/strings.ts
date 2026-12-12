@@ -101,11 +101,13 @@ export function lowerStringStaticCall(
   // String.raw(template, ...substitutions): the template's `raw` member
   // is a string[] read off any record that carries one (the lib's
   // parameter type — an object literal or a TemplateStringsArray-shaped
-  // record); each substitution stringifies through the static ToString
-  // (numbers/booleans/strings/bigints — the toString node and the bigint
-  // helper; records print "[object Object]" there like JS) and packs into
-  // ONE string[] literal, the fromCharCode convention. The runtime
-  // interleaves per the spec's loop.
+  // record); each substitution stringifies through the ToString path used
+  // by `String(x)` and `${x}` (numbers, booleans and strings as their text,
+  // bigints through the bigint helper, records through the record rules —
+  // Object.prototype.toString's constant, the source a linked copy keeps, a
+  // null-prototype record's TypeError) and packs into ONE string[] literal,
+  // the fromCharCode convention. The runtime interleaves per the spec's
+  // loop.
   if (member === "raw") {
     if (
       call.arguments.nodes.length < 1 ||
@@ -171,10 +173,14 @@ export function lowerStringStaticCall(
       // a call inside the expression still runs), but it is held as the text
       // it spells, since a hidden local cannot carry a bare unit type.
       if (isUnitType(v.type)) return hold(lowerer.ensureString(v, a));
-      const held = hold(v);
-      if (held.type.kind === "string") return held;
-      if (held.type.kind === "bigint") return lowerer.ensureString(held, a);
-      return { kind: "toString", operand: held, type: STRING, loc };
+      // Every other substitution goes through the ToString path `String(x)`
+      // and `${x}` take, over the value held above. A string passes through;
+      // a record answers Object.prototype.toString ("[object Object]"), the
+      // conversion of the source a linked copy keeps, or a null-prototype
+      // record's TypeError. A shape that path cannot convert (a tuple, a
+      // record carrying its own `toString`) is refused there instead of
+      // spelling "[object Object]" over a value Node prints differently.
+      return lowerer.ensureString(hold(v), a);
     });
     const packedSubs: IrExpr = { kind: "arrayLit", elems: subs, type: rawT, loc };
     const result: IrExpr = {

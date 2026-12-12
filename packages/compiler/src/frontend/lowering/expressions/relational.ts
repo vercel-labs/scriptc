@@ -745,8 +745,8 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
     const value = lowerer.lowerExpr(expr.left);
     // In a program that creates wrappers, a checked-dynamic value may be
     // one: the kind's prototype on its chain decides.
-    const wrapperKind = (["String", "Number", "Boolean"] as const).find((name) =>
-      lowerer.isStdlibGlobal(expr.right, name),
+    const wrapperKind = (["String", "Number", "Boolean", "BigInt", "Symbol"] as const).find(
+      (name) => lowerer.isStdlibGlobal(expr.right, name),
     );
     if (
       wrapperKind &&

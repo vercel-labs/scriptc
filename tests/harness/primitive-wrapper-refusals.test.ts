@@ -8,6 +8,41 @@ import { compile } from "@scriptc/compiler";
 
 const execFileAsync = promisify(execFile);
 
+// Object(1n).toLocaleString formats with the default locale's grouping in
+// Node, which scriptc has no lowering for: BigInt.prototype.toLocaleString
+// refuses with SC2020 through the wrapper's method as it does for the
+// primitive, instead of answering ungrouped text.
+test("BigInt.prototype.toLocaleString refuses with the SC2020 policy", async () => {
+  const outDir = mkdtempSync(join(tmpdir(), "scriptc-wrapper-locale-"));
+  const entry = join(outDir, "main.mjs");
+  writeFileSync(
+    entry,
+    `
+function attempt(label, run) {
+  try { process.stdout.write(label + " ok " + run() + "\\n"); }
+  catch (error) { process.stdout.write(label + " " + error.name + " " + error.message.split(" [SC2020")[0] + "\\n"); }
+}
+attempt("wrapper", () => Object(1234n).toLocaleString());
+attempt("primitive", () => (1234n).toLocaleString());
+`,
+  );
+  const result = await compile(entry, {
+    backend: "llvm",
+    sanitize: process.env["SCRIPTC_SAN"] === "1",
+    outDir,
+    outPath: join(outDir, "program"),
+  });
+  expect(result.ok, JSON.stringify(result.diagnostics)).toBe(true);
+  if (!result.ok) return;
+  const { stdout } = await execFileAsync(result.binaryPath, [], { encoding: "utf8" });
+  expect(stdout).toBe(
+    [
+      "wrapper Error BigInt.prototype.toLocaleString on a primitive wrapper object is not supported yet",
+      "primitive Error 'bigint.toLocaleString' is part of the standard library types but has no scriptc lowering yet",
+      "",
+    ].join("\n"),
+  );
+});
 // JSON, util.inspect and deep equality cannot read a wrapper's
 // [[PrimitiveValue]] slot yet, so a wrapper anywhere in their argument
 // refuses with a catchable error instead of a silently wrong answer,

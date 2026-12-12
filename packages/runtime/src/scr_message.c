@@ -559,14 +559,31 @@ static size_t scr_message_value(ScrMessageEncoder *encoder, const ScrDyn *input)
   }
   const ScrMessageWrapperOps *wrapper_ops =
       atomic_load_explicit(&scr_message_wrapper_ops, memory_order_relaxed);
-  if (wrapper_ops && wrapper_ops->is_wrapper(value)) {
-    /* Its [[PrimitiveValue]] rides an internal slot the message format does
-     * not carry; encoding the object would send a silently empty one. */
-    static const char message[] =
-        "carrying a primitive wrapper object (new String/Number/Boolean or Object(primitive)) "
-        "through a message is not supported yet";
-    scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
-    return SIZE_MAX;
+  if (wrapper_ops && wrapper_ops->primitive) {
+    ScrDyn *primitive = NULL;
+    if (wrapper_ops->primitive(value, &primitive)) {
+      if (!primitive) return SIZE_MAX;
+      node->kind = SCR_MESSAGE_WRAPPER;
+      node->element = (unsigned char)primitive->kind;
+      if (primitive->kind == SCR_DYN_STR) {
+        encoder->visits[id].text = scr_str_retain(primitive->v.str);
+        node->v.text.length = primitive->v.str->len;
+        scr_message_text(encoder, node->v.text.length);
+      } else if (primitive->kind == SCR_DYN_BIGINT) {
+        ScrStr *text = scr_bigint_to_string(primitive->v.bigint, 10);
+        if (!text) {
+          scr_dyn_release(primitive);
+          return SIZE_MAX;
+        }
+        encoder->visits[id].text = text;
+        node->v.text.length = text->len;
+        scr_message_text(encoder, node->v.text.length);
+      } else {
+        node->v.number = primitive->kind == SCR_DYN_NUM ? primitive->v.num : primitive->v.b;
+      }
+      scr_dyn_release(primitive);
+      return id;
+    }
   }
   switch (value->kind) {
   case SCR_DYN_UNDEF: node->kind = SCR_MESSAGE_UNDEFINED; break;
@@ -944,7 +961,9 @@ static ScrMessage *scr_message_pack(ScrMessageEncoder *encoder) {
     node->properties = slots + first;
     first += node->count;
     node->count = 0;
-    if (node->kind == SCR_MESSAGE_STRING || node->kind == SCR_MESSAGE_BIGINT) {
+    if (node->kind == SCR_MESSAGE_STRING || node->kind == SCR_MESSAGE_BIGINT ||
+        (node->kind == SCR_MESSAGE_WRAPPER &&
+         (node->element == SCR_DYN_STR || node->element == SCR_DYN_BIGINT))) {
       memcpy(text, encoder->visits[i].text->data, node->v.text.length);
       text[node->v.text.length] = 0;
       node->v.text.data = text;
@@ -1109,6 +1128,31 @@ ScrDyn *scr_message_decode(const ScrMessage *message) {
         if (integer) { values[i] = scr_dyn_new_bigint(integer); scr_bigint_release(integer); }
       }
       scr_str_release(text);
+      break;
+    }
+    case SCR_MESSAGE_WRAPPER: {
+      ScrDyn *primitive = NULL;
+      if (node->element == SCR_DYN_STR || node->element == SCR_DYN_BIGINT) {
+        ScrStr *text = scr_str_new(node->v.text.data, node->v.text.length);
+        if (node->element == SCR_DYN_STR) primitive = scr_dyn_new_str(text);
+        else {
+          ScrBigInt *integer = scr_bigint_parse(text);
+          if (integer) {
+            primitive = scr_dyn_new_bigint(integer);
+            scr_bigint_release(integer);
+          }
+        }
+        scr_str_release(text);
+      } else if (node->element == SCR_DYN_NUM) {
+        primitive = scr_dyn_new_num(node->v.number);
+      } else {
+        primitive = scr_dyn_new_bool(node->v.number != 0);
+      }
+      const ScrMessageWrapperOps *wrapper_ops =
+          atomic_load_explicit(&scr_message_wrapper_ops, memory_order_relaxed);
+      if (!wrapper_ops) scr_trap("scriptc: message carries a primitive wrapper but no wrapper unit\n");
+      if (primitive) values[i] = wrapper_ops->box(primitive);
+      scr_dyn_release(primitive);
       break;
     }
     case SCR_MESSAGE_ARRAY:

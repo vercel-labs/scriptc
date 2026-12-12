@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/dgram-bind-lookup-failure-queued-send.ts"
+ ],
+ "diags": []
+}

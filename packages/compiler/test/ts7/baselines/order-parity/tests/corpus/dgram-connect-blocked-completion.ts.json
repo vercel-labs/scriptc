@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/dgram-connect-blocked-completion.ts"
+ ],
+ "diags": []
+}

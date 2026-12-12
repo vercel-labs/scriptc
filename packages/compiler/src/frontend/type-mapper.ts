@@ -180,13 +180,17 @@ const HTTP_REQUEST_OPTION_MODULES: ReadonlySet<string> = new Set([
   "node:https",
 ]);
 
+const WEBCRYPTO_HOST_OBJECT_TYPES: ReadonlySet<string> = new Set([
+  "Crypto",
+  "SubtleCrypto",
+  "CryptoKey",
+]);
+
 /** The WebCrypto interfaces whose values are checked-dynamic: the crypto
  * global, SubtleCrypto, CryptoKey handles and the algorithm dictionaries
  * (scr_webcrypto.c). */
 export const WEBCRYPTO_DYN_TYPES: ReadonlySet<string> = new Set([
-  "Crypto",
-  "SubtleCrypto",
-  "CryptoKey",
+  ...WEBCRYPTO_HOST_OBJECT_TYPES,
   "Algorithm",
   "KeyAlgorithm",
   "HmacImportParams",
@@ -252,20 +256,14 @@ export const CRYPTO_KEY_OPTION_DYN_TYPES: ReadonlySet<string> = new Set([
   "X509CheckOptions",
 ]);
 
-export const FETCH_AMBIENT_TYPES = [
+const FETCH_HOST_OBJECT_TYPES = [
   "Response",
   "Request",
-  "ResponseInit",
-  "RequestInit",
   "Event",
   "CustomEvent",
   "MessageEvent",
   "CloseEvent",
   "EventTarget",
-  "AddEventListenerOptions",
-  "EventListenerOptions",
-  "EventInit",
-  "CustomEventInit",
   "AbortController",
   "AbortSignal",
   "URLPattern",
@@ -279,9 +277,6 @@ export const FETCH_AMBIENT_TYPES = [
   "ReadableByteStreamController",
   "ReadableStreamBYOBRequest",
   "ReadableStreamDefaultController",
-  "ReadableStreamReadResult",
-  "ReadableStreamReadValueResult",
-  "ReadableStreamReadDoneResult",
   "TransformStream",
   "TransformStreamDefaultController",
   "WritableStream",
@@ -293,14 +288,28 @@ export const FETCH_AMBIENT_TYPES = [
   "CompressionStream",
   "DecompressionStream",
   "TextDecoderStream",
-  "QueuingStrategy",
   "Blob",
   "File",
+] as const;
+
+const FETCH_OPTION_BAG_TYPES = [
+  "ResponseInit",
+  "RequestInit",
+  "AddEventListenerOptions",
+  "EventListenerOptions",
+  "EventInit",
+  "CustomEventInit",
+  "ReadableStreamReadResult",
+  "ReadableStreamReadValueResult",
+  "ReadableStreamReadDoneResult",
+  "QueuingStrategy",
   "BlobPropertyBag",
   "FilePropertyBag",
   "BlobOptions",
   "FileOptions",
 ] as const;
+
+export const FETCH_AMBIENT_TYPES = [...FETCH_HOST_OBJECT_TYPES, ...FETCH_OPTION_BAG_TYPES] as const;
 
 /** The DOM interfaces a page's runtime hands to a listener or callback: an
  * input, key or pointer event, or an element a callback parameter names,
@@ -3911,6 +3920,176 @@ export function isFetchHandleType(
     handle = true;
   }
   return handle;
+}
+
+const FETCH_HOST_OBJECT_TYPE_SET: ReadonlySet<string> = new Set(FETCH_HOST_OBJECT_TYPES);
+const DOM_CHECKED_DYN_TYPE_SET: ReadonlySet<string> = new Set(DOM_CHECKED_DYN_TYPES);
+const STDLIB_DYN_HOST_OBJECT_NAMES: ReadonlySet<string> = new Set([
+  "ArrayBuffer",
+  "BlockList",
+  "BoundSocket",
+  "Console",
+  "DatabaseSync",
+  "DatabaseSyncLimits",
+  "DateTimeFormat",
+  "DisposableStack",
+  "FinalizationRegistry",
+  "Histogram",
+  "IntervalHistogram",
+  "KeyObject",
+  "ListFormat",
+  "MapIterator",
+  "MIMEParams",
+  "MIMEType",
+  "NumberFormat",
+  "ReadableStreamAsyncIterator",
+  "RecordableHistogram",
+  "Segmenter",
+  "Segments",
+  "Session",
+  "SetIterator",
+  "SharedArrayBuffer",
+  "SlidingWindowHistogram",
+  "SocketAddress",
+  "SQLTagStore",
+  "StatementSync",
+  "StatementSyncIterator",
+  "WeakMap",
+  "WeakRef",
+  "WeakSet",
+]);
+const WEBASSEMBLY_HOST_OBJECT_TYPES: ReadonlySet<string> = new Set([
+  "Global",
+  "Instance",
+  "Memory",
+  "Module",
+  "Table",
+]);
+
+/** Whether `type` is a live stdlib or ambient native host object whose values lower to checked-dynamic handles rather than plain option dictionaries. */
+export function isDynHostObjectType(
+  type: ts.Type,
+  ctx: Pick<TypeMapperCtx, "checker" | "isStdlibFile">,
+): boolean {
+  if ((type.flags & ts.TypeFlags.Object) === 0) return false;
+  if (ctx.checker.getConstructSignatures(type).length > 0) return false;
+  const aliasSym = type.getAliasSymbol();
+  const sym = type.getSymbol();
+  const dhSym = aliasSym ?? sym;
+  if (dhSym !== undefined) {
+    const dhName = ts.symbolName(dhSym);
+    if (
+      (dhName === "DiffieHellman" || dhName === "DiffieHellmanGroup") &&
+      dhSym.declarations.some(
+        (d) =>
+          (ts.isClassDeclaration(d) || ts.isTypeAliasDeclaration(d)) &&
+          ctx.isStdlibFile(ts.getSourceFileOfNode(d)),
+      )
+    )
+      return true;
+  }
+  if (sym === undefined) return false;
+  const name = ts.symbolName(sym);
+  const decls = sym.declarations;
+  if (decls.some((d) => isFallbackConsoleType(d, ctx))) return true;
+  if (isWorkerHandleSymbol(sym, ctx) || isProcessChannelSymbol(sym, ctx)) return true;
+  if (CIPHER_TYPE_NAMES.has(name) && decls.some((d) => ctx.isStdlibFile(ts.getSourceFileOfNode(d))))
+    return true;
+  const hasStdlibTypeDecl = decls.some(
+    (d) =>
+      (ts.isInterfaceDeclaration(d) || ts.isClassDeclaration(d)) &&
+      ctx.isStdlibFile(ts.getSourceFileOfNode(d)),
+  );
+  if (!hasStdlibTypeDecl) return false;
+  if (FETCH_HOST_OBJECT_TYPE_SET.has(name) || DOM_CHECKED_DYN_TYPE_SET.has(name)) {
+    if (
+      (name === "ReadableStream" || name === "WritableStream") &&
+      decls.some((d) => ts.isInterfaceDeclaration(d) && isDeclaredInAmbientNamespace(d, "NodeJS"))
+    )
+      return false;
+    return true;
+  }
+  if (WEBCRYPTO_HOST_OBJECT_TYPES.has(name) || STDLIB_DYN_HOST_OBJECT_NAMES.has(name)) return true;
+  if (name === "ECDH")
+    return decls.some(
+      (d) => ts.isClassDeclaration(d) && ctx.isStdlibFile(ts.getSourceFileOfNode(d)),
+    );
+  if (
+    (name === "Sign" || name === "Verify" || name === "Mac") &&
+    decls.some(
+      (d) =>
+        (ts.isClassDeclaration(d) || ts.isInterfaceDeclaration(d)) &&
+        ctx.isStdlibFile(ts.getSourceFileOfNode(d)) &&
+        isDeclaredInAmbientModule(d, "crypto"),
+    )
+  )
+    return true;
+  if (
+    (name === "AsyncHook" || name === "AsyncResource" || name === "RunScope") &&
+    decls.some(
+      (d) =>
+        (ts.isInterfaceDeclaration(d) || ts.isClassDeclaration(d)) &&
+        ctx.isStdlibFile(ts.getSourceFileOfNode(d)) &&
+        isDeclaredInAmbientModule(d, "async_hooks"),
+    )
+  )
+    return true;
+  if (
+    name === "Tracing" &&
+    decls.some(
+      (d) =>
+        (ts.isInterfaceDeclaration(d) || ts.isClassDeclaration(d)) &&
+        ctx.isStdlibFile(ts.getSourceFileOfNode(d)) &&
+        isDeclaredInAmbientModule(d, "trace_events"),
+    )
+  )
+    return true;
+  if (
+    name === "Resolver" &&
+    decls.some(
+      (d) =>
+        (ts.isInterfaceDeclaration(d) || ts.isClassDeclaration(d)) &&
+        ctx.isStdlibFile(ts.getSourceFileOfNode(d)) &&
+        (isDeclaredInAmbientModule(d, "dns") || isDeclaredInAmbientModule(d, "dns/promises")),
+    )
+  )
+    return true;
+  if (
+    name === "Worker" &&
+    decls.some(
+      (d) =>
+        (ts.isInterfaceDeclaration(d) || ts.isClassDeclaration(d)) &&
+        ctx.isStdlibFile(ts.getSourceFileOfNode(d)) &&
+        isDeclaredInAmbientModule(d, "cluster"),
+    )
+  )
+    return true;
+  if (
+    name === "Control" &&
+    decls.some(
+      (d) =>
+        (ts.isInterfaceDeclaration(d) || ts.isClassDeclaration(d)) &&
+        ctx.isStdlibFile(ts.getSourceFileOfNode(d)) &&
+        isDeclaredInAmbientModule(d, "child_process"),
+    )
+  )
+    return true;
+  if (
+    name === "SourceMap" &&
+    decls.some(
+      (d) =>
+        (ts.isInterfaceDeclaration(d) || ts.isClassDeclaration(d)) &&
+        ctx.isStdlibFile(ts.getSourceFileOfNode(d)) &&
+        isDeclaredInAmbientModule(d, "module"),
+    )
+  )
+    return true;
+  if (
+    WEBASSEMBLY_HOST_OBJECT_TYPES.has(name) &&
+    declaresWebAssemblyNamespace(decls, ctx.isStdlibFile)
+  )
+    return true;
+  return false;
 }
 
 /** The array type a class declared `extends Array` maps to (its base type,

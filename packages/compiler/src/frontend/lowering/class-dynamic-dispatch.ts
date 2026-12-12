@@ -14,6 +14,7 @@ import { constructedDynValue } from "./constructor-returns.js";
 import { descendantClasses } from "./class-descendants.js";
 import { classConstructHelper, classMethodsBuilder } from "./lower-node-island.js";
 import { classDeclaresHasInstanceHook } from "./lower-classes.js";
+import { accessorConversionHook } from "./class-to-primitive.js";
 import { eventTargetApiMembers, eventTargetInheritedMember } from "./lower-event-target.js";
 import {
   DATE_PROTOTYPE_METHOD_NAMES,
@@ -7303,6 +7304,7 @@ export class ClassDynamicDispatch {
     for (const { info } of this.propertyReceivers(lowerer)) {
       if (
         conversionMethod(lowerer, info, "sym:toPrimitive") ||
+        accessorConversionHook(lowerer, info, "sym:toPrimitive") !== null ||
         conversionMethod(lowerer, info, "toString")
       ) {
         hints.add("string");
@@ -7635,6 +7637,50 @@ export class ClassDynamicDispatch {
     const { info } = plan;
     const loc = helper.loc;
     const { condition } = this.propertyReceiver(plan, loc);
+    // A getter named Symbol.toPrimitive answers the function that decides
+    // alone, called with the hint as the typed conversion calls it
+    // (class-to-primitive.ts). Its answer must be a primitive.
+    const hook = plan.array ? null : accessorConversionHook(lowerer, info, "sym:toPrimitive");
+    if (hook && lowerer.dynConvertible(hook.ret)) {
+      const result = `%toPrimitive.exotic.${helper.locals.length}`;
+      helper.locals.push({ id: result, name: "exotic", type: DYN, mutable: false });
+      const { receiver } = this.propertyReceiver(plan, loc);
+      const getter = accessorCall(
+        lowerer,
+        info.def.name,
+        "get:sym:toPrimitive",
+        receiver,
+        [],
+        hook,
+        loc,
+      );
+      const args =
+        hook.params.length === 1
+          ? [
+              lowerer.coerceToExpected(
+                { kind: "strLit", value: hint, type: STRING, loc },
+                hook.params[0]!,
+              ),
+            ]
+          : [];
+      const call: IrExpr = { kind: "callValue", callee: getter, args, type: hook.ret, loc };
+      const body: IrStmt[] = [
+        { kind: "varDecl", localId: result, init: lowerer.coerceToExpected(call, DYN), loc },
+        {
+          kind: "if",
+          cond: isPrimitive(varRef(result, DYN, loc), loc),
+          then: [{ kind: "return", value: varRef(result, DYN, loc), loc }],
+          else_: null,
+          loc,
+        },
+        {
+          kind: "return",
+          value: nodeThrowExpr(1, "", "Cannot convert object to primitive value", DYN, loc),
+          loc,
+        },
+      ];
+      return { kind: "if", cond: condition, then: body, else_: null, loc };
+    }
     if (conversionMethod(lowerer, info, "sym:toPrimitive")) {
       // A Symbol.toPrimitive method decides alone: its result must be a
       // primitive.

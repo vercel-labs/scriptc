@@ -8422,7 +8422,7 @@ export function lowerStaticSuperRead(
   }
   const found = accessor ? null : findStaticOn(lowerer, context.base, name);
   if (found?.field !== undefined)
-    return { kind: "varRef", localId: found.field.globalId, type: found.field.type, loc };
+    return staticFieldReadValue(lowerer, context.base, name, found, loc);
   lowerer.unsupported(
     "SC1090",
     expr,

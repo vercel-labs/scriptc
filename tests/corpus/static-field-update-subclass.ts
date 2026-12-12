@@ -37,3 +37,15 @@ class ChildHub extends Hub {}
 Hub.total++;
 const childHub = new ChildHub();
 console.log(Hub.total, (childHub.constructor as typeof Hub).total, Owner.total);
+
+class Top {
+  static total = 1;
+}
+class Middle extends Top {}
+class Bottom extends Middle {
+  static viaSuper(): number {
+    return super.total;
+  }
+}
+Middle.total++;
+console.log(Bottom.viaSuper(), Middle.total, Top.total);

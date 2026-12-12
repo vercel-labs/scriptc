@@ -109,6 +109,7 @@ export const dynSignatures = defineLibFnSignatures({
   "dyn.iteratorStep": { argTypes: [DYN], result: DYN },
   "dyn.iteratorStepDone": { argTypes: [DYN], result: BOOL },
   "dyn.setGeneratorMembers": { argTypes: [DYN, DYN, DYN], result: VOID },
+  "dyn.genSuspended": { argTypes: [DYN], result: BOOL },
   "dyn.iteratorHelperMethod": { argTypes: [STRING], result: DYN },
   "dyn.collectionIteratorIndex": { argTypes: [DYN], result: F64 },
   "dyn.mapSeedEntries": { argTypes: [DYN], result: DYN },

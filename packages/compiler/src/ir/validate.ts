@@ -7087,11 +7087,13 @@ function validateFunction(
           break;
         }
         if (e.mode === "next") {
-          if (e.arg === null) {
-            if (genT.nextT.kind !== "undefinedT" && genT.nextT.kind !== "dyn") {
-              err(`valueless next() on a ${typeKey(genT.nextT)} next-channel`, e.loc);
-            }
-          } else if (!typeEquals(e.arg.type, genT.nextT)) {
+          // A valueless next() on a typed channel is not a statically valid
+          // typed step — the typed lowering fences it (SC1071) rather than
+          // emitting it — but the dynamic dispatch emits one under its
+          // dyn.genSuspended guard: an unstarted generator drops the input
+          // and a done one has no yield left, so the empty IN slot is never
+          // read into the channel.
+          if (e.arg !== null && !typeEquals(e.arg.type, genT.nextT)) {
             err(
               `next argument ${typeKey(e.arg.type)} != next channel ${typeKey(genT.nextT)}`,
               e.loc,

@@ -21659,6 +21659,49 @@ export class Lowerer {
     return this.unions.armTag(unionId, arm);
   }
 
+  /** The record arm whose fields are exactly the keys an object literal
+   * writes, when no other arm holds them all. Null for spreads, methods and
+   * computed names, and for a value that may be undefined, which a union
+   * reads as the key left out. */
+  private writtenKeysArm(
+    node: ts.ObjectLiteralExpression,
+    def: IrUnionDef,
+  ): (IrType & { kind: "record" }) | null {
+    const absent =
+      ts.TypeFlags.Undefined | ts.TypeFlags.Void | ts.TypeFlags.Any | ts.TypeFlags.Unknown;
+    const keys = new Set<string>();
+    for (const property of node.properties.nodes) {
+      const written =
+        ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property);
+      if (!written || !(ts.isIdentifier(property.name) || ts.isStringLiteral(property.name)))
+        return null;
+      const value = this.typeOf(
+        ts.isPropertyAssignment(property) ? property.initializer : property.name,
+      );
+      const parts = value.isUnionType() ? ts.constituentTypes(value) : [value];
+      if (parts.some((part) => (part.flags & absent) !== 0)) return null;
+      keys.add(property.name.text);
+    }
+    const scalars = new Set(["f64", "string", "bool", "bigint", "undefinedT", "nullT"]);
+    const shapeOf = (arm: IrType) =>
+      arm.kind === "record" ? this.shapes.get(arm.shapeId) : undefined;
+    // An arm may hold the literal unless it is a scalar or a record with no
+    // index signature that lacks one of its keys.
+    const holding = def.arms.filter((arm) => {
+      const shape = shapeOf(arm);
+      if (!shape) return !scalars.has(arm.kind);
+      return (
+        shape.indexValue !== undefined ||
+        [...keys].every((key) => shape.fields.some((field) => field.name === key))
+      );
+    });
+    const arm = holding.length === 1 ? holding[0]! : undefined;
+    const shape = arm && shapeOf(arm);
+    return arm?.kind === "record" && shape && !shape.indexValue && shape.fields.length === keys.size
+      ? arm
+      : null;
+  }
+
   /** Literal ownership depends only on the union contract and record layouts.
    * Recheck it when recursive placeholders close, not for every literal. */
   literalUnionArm(
@@ -24017,6 +24060,15 @@ export class Lowerer {
           const values = literalValues(this.checker.getTypeOfSymbol(property));
           const arm = values && this.literalUnionArm(def.id, values);
           if (arm) return this.coerceInto(node, this.lowerObjectLiteral(node, arm), expected);
+        }
+      } else if (def) {
+        // No discriminant: `{ b: "y" }` into `{ a } | { b }` takes `{ b }`. It
+        // builds in its checker context's layout, which may fit both arms, so
+        // it narrows to its arm first.
+        const arm = this.writtenKeysArm(node, def);
+        if (arm) {
+          const value = this.coerceInto(node, this.lowerObjectLiteral(node, arm), arm);
+          return this.coerceInto(node, value, expected);
         }
       }
     }

@@ -340,6 +340,14 @@ static ScrClosure *scr_dgram_ls_take(ScrDgramLs *l, ScrClosure *cb) {
   return NULL;
 }
 
+/* Drops the 'listening' callback a failed bind registered. */
+static void scr_dgram_bind_listener_drop(ScrDgramSocket *s) {
+  if (s->bind_listener == NULL) return;
+  ScrClosure *taken = scr_dgram_ls_take(&s->listening_ls, s->bind_listener);
+  s->bind_listener = NULL;
+  scr_closure_release(taken);
+}
+
 /* 'error' with NO listener is fatal, like Node's unhandled EventEmitter
  * 'error' (the scr_net.c stance — _Exit skips atexit on purpose). */
 static void scr_dgram_fire_err(ScrDgramLs *l, ScrStr *msg, const char *code,
@@ -610,6 +618,8 @@ typedef struct ScrDgramSend {
   struct ScrDgramSend *next;
   ScrDgramSocket *s;
   ScrDyn *payload;
+  ScrDyn **parts;
+  size_t part_count;
   size_t offset;
   size_t length;
   bool sliced;
@@ -955,6 +965,7 @@ static ScrDyn *scr_dgram_lk_cb(ScrClosure *clo, ScrDyn *const *args, size_t argc
         snprintf(msg, sizeof msg, "getaddrinfo ENOTFOUND %s", job->address);
       }
       s->binding = false;
+      scr_dgram_bind_listener_drop(s);
       scr_dgram_wait_abort(s);
       scr_dgram_defer_lk_err(s, msg, err);
       scr_closure_release(job->cb);
@@ -1022,7 +1033,10 @@ void scr_dgram_bind(ScrDgramSocket *s, double port, ScrStr *host, ScrClosure *cb
     scr_dgram_throw("Socket is already bound");
     return;
   }
-  if (cb) scr_dgram_ls_add(&s->listening_ls, cb, NULL, true);
+  if (cb != NULL) {
+    scr_dgram_ls_add(&s->listening_ls, cb, NULL, true);
+    s->bind_listener = cb;
+  }
   if (s->lookup != NULL && !s->lookup_ready) {
     s->binding = true;
     ScrDgramLkJob *job = calloc(1, sizeof *job);
@@ -1039,6 +1053,7 @@ void scr_dgram_bind(ScrDgramSocket *s, double port, ScrStr *host, ScrClosure *cb
   if (!scr_dgram_host_addr(s, host->data, (uint16_t)(int)port, &sa, &salen)) {
     char msg[160];
     snprintf(msg, sizeof msg, "getaddrinfo ENOTFOUND %s", host->data);
+    scr_dgram_bind_listener_drop(s);
     scr_dgram_wait_abort(s);
     scr_dgram_defer_err(s, msg);
     return;
@@ -1053,10 +1068,12 @@ void scr_dgram_bind(ScrDgramSocket *s, double port, ScrStr *host, ScrClosure *cb
     snprintf(msg, sizeof msg, "bind %s %s:%d", scr_dgram_errname(err), ip, (int)port);
     close(s->fd); /* never watched: bind precedes any read arm */
     s->fd = -1;
+    scr_dgram_bind_listener_drop(s);
     scr_dgram_wait_abort(s);
     scr_dgram_defer_err(s, msg);
     return;
   }
+  s->bind_listener = NULL;
   s->bound = true;
   s->emit_listening = true;
   scr_dgram_apply_init_buffers(s);
@@ -1419,15 +1436,22 @@ static ScrDyn *scr_dgram_connect_lk_cb(ScrClosure *clo, ScrDyn *const *args, siz
   bool failed = err != NULL && err->kind != SCR_DYN_UNDEF && err->kind != SCR_DYN_NULL &&
                 !(err->kind == SCR_DYN_BOOL && !err->v.b);
   char msg[192];
-  if (failed) {
-    scr_dgram_lk_error_message(err, msg, sizeof msg);
+  bool absent = !failed && (ip == NULL || ip->kind != SCR_DYN_STR || ip->v.str->len == 0);
+  if (failed || absent) {
+    if (w->s->closing || w->s->close_emitted) {
+      scr_dgram_wait_release(w);
+      return scr_dyn_retain(scr_dyn_undefined());
+    }
+    if (failed) {
+      scr_dgram_lk_error_message(err, msg, sizeof msg);
+    } else {
+      snprintf(msg, sizeof msg, "getaddrinfo ENOTFOUND %s", w->host->data);
+    }
     scr_dgram_connect_failed(w->s, w->registered, w->dyn_cb, msg);
-  } else if (ip == NULL || ip->kind != SCR_DYN_STR || ip->v.str->len == 0) {
-    snprintf(msg, sizeof msg, "getaddrinfo ENOTFOUND %s", w->host->data);
-    scr_dgram_connect_failed(w->s, w->registered, w->dyn_cb, msg);
-  } else {
-    scr_dgram_connect_answer(w->s, w, ip->v.str->data);
+    scr_dgram_wait_release(w);
+    return scr_dyn_retain(scr_dyn_undefined());
   }
+  scr_dgram_connect_answer(w->s, w, ip->v.str->data);
   return scr_dyn_retain(scr_dyn_undefined());
 }
 
@@ -2304,6 +2328,7 @@ static void scr_dgram_close_now(ScrDgramSocket *s) {
   s->closing = true;
   s->binding = false;
   s->connecting = false;
+  scr_dgram_bind_listener_drop(s);
   scr_dgram_wait_abort(s);
   /* Move to the registry TAIL so 'close' emits in close() CALL order
    * (Node's per-close scheduled emit), not socket-creation order. The
@@ -3739,7 +3764,7 @@ static int scr_dgram_pollfd(void) {
 }
 
 static void scr_dgram_dispatch(void) {
-  if (!scr_dgram_socks && !scr_dns_pending &&
+  if (!scr_dgram_socks && !scr_dns_pending && scr_dgram_name_head == NULL &&
       (scr_dnsq_hooks == NULL || !scr_dnsq_hooks->pending()))
     return;
   /* One poller drain per call, like the net unit (the events stay queued in
@@ -3905,6 +3930,8 @@ static ScrDgramSend *scr_dgram_send_retain(ScrDgramSend *job) {
 static void scr_dgram_send_release(ScrDgramSend *job) {
   if (job == NULL || --job->rc != 0) return;
   scr_dgram_release(job->s);
+  for (size_t i = 0; i < job->part_count; i++) scr_dyn_release(job->parts[i]);
+  free(job->parts);
   scr_dyn_release(job->payload);
   scr_str_release(job->host);
   scr_dyn_release(job->callback);
@@ -3925,6 +3952,13 @@ static ScrDgramSend *scr_dgram_send_new(ScrDgramSocket *s, const ScrDyn *payload
   job->rc = 1;
   job->s = scr_dgram_retain(s);
   job->payload = scr_dyn_retain((ScrDyn *)payload);
+  if (payload->kind == SCR_DYN_ARR) {
+    job->part_count = payload->v.arr.len;
+    job->parts = calloc(job->part_count ? job->part_count : 1, sizeof *job->parts);
+    if (!job->parts) scr_dgram_oom();
+    for (size_t i = 0; i < job->part_count; i++)
+      job->parts[i] = scr_dyn_retain(payload->v.arr.items[i]);
+  }
   job->offset = offset;
   job->length = length;
   job->sliced = sliced;
@@ -4076,15 +4110,15 @@ static void scr_dgram_send_deliver(ScrDgramSend *job, const char *ip) {
   size_t len;
   if (payload->kind == SCR_DYN_ARR) {
     size_t total = 0;
-    for (size_t i = 0; i < payload->v.arr.len; i++) {
-      const ScrDyn *e = payload->v.arr.items[i];
+    for (size_t i = 0; i < job->part_count; i++) {
+      const ScrDyn *e = job->parts[i];
       total += e->kind == SCR_DYN_STR ? e->v.str->len : (size_t)scr_bytes_byte_len(e->v.bytes);
     }
     joined = malloc(total ? total : 1);
     if (!joined) scr_dgram_oom();
     size_t at = 0;
-    for (size_t i = 0; i < payload->v.arr.len; i++) {
-      const ScrDyn *e = payload->v.arr.items[i];
+    for (size_t i = 0; i < job->part_count; i++) {
+      const ScrDyn *e = job->parts[i];
       if (e->kind == SCR_DYN_STR) {
         char *part_owned;
         const char *part = scr_str_utf8(e->v.str, &part_owned);
@@ -4101,14 +4135,21 @@ static void scr_dgram_send_deliver(ScrDgramSend *job, const char *ip) {
     }
     data = joined;
     len = total;
-  } else {
-    data = payload->kind == SCR_DYN_STR ? scr_str_utf8(payload->v.str, &owned)
-                                       : (const char *)view->data;
-    len = payload->kind == SCR_DYN_STR ? payload->v.str->len : (size_t)scr_bytes_byte_len(view);
+  } else if (payload->kind == SCR_DYN_STR) {
+    data = scr_str_utf8(payload->v.str, &owned);
+    len = payload->v.str->len;
     if (job->sliced) {
       data += job->offset;
       len = job->length;
     }
+  } else {
+    size_t live = view == NULL ? 0 : (size_t)scr_bytes_byte_len(view);
+    size_t start = job->sliced ? job->offset : 0;
+    size_t want = job->sliced ? job->length : live;
+    if (start > live) start = live;
+    if (want > live - start) want = live - start;
+    data = view == NULL || view->data == NULL ? "" : (const char *)view->data + start;
+    len = want;
   }
   scr_dgram_register(s);
   ssize_t sent = ip != NULL ? sendto(s->fd, data, len, 0, (struct sockaddr *)&sa, salen)
@@ -4295,6 +4336,10 @@ static void scr_dgram_send_out(ScrDgramSocket *s, const ScrDyn *payload, size_t 
     memset(&job, 0, sizeof job);
     job.s = s;
     job.payload = (ScrDyn *)payload;
+    if (payload->kind == SCR_DYN_ARR) {
+      job.parts = (ScrDyn **)payload->v.arr.items;
+      job.part_count = payload->v.arr.len;
+    }
     job.sliced = sliced;
     job.offset = offset;
     job.length = length;

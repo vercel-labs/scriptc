@@ -1,6 +1,0 @@
-{
- "order": [
-  "<repo>/tests/corpus/dgram-send-callback-tick.ts"
- ],
- "diags": []
-}

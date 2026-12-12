@@ -1,6 +1,0 @@
-{
- "order": [
-  "<repo>/tests/corpus/dgram-send-close-before-bind.ts"
- ],
- "diags": []
-}

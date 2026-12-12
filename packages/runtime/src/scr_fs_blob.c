@@ -18,8 +18,6 @@
  * bytes and the loop keeps running. */
 #include "scr_runtime.h"
 
-#include <stdio.h>
-
 #ifndef _WIN32
 #include <fcntl.h>
 #endif
@@ -78,7 +76,11 @@ static ScrDyn *scr_fs_blob_type_value(const ScrDyn *options) {
 
 /* openAsBlob's options.type: Node's `options.type || ''` then
  * validateString, so a falsy member is the empty type and a truthy
- * non-string is the converter's TypeError. */
+ * non-string is validateString's TypeError. A rejected value is a property,
+ * which is how Node's ERR_INVALID_ARG_TYPE renders an option-bag member, and
+ * its "Received ..." tail is the value's own: the number, string, bigint or
+ * symbol form, or the class an object, array or function is an instance
+ * of. */
 static ScrStr *scr_fs_blob_type(const ScrDyn *options) {
   ScrDyn *value = scr_fs_blob_type_value(options); /* +1, or NULL */
   if (value == NULL) {
@@ -92,18 +94,9 @@ static ScrStr *scr_fs_blob_type(const ScrDyn *options) {
     return scr_str_new("", 0);
   }
   if (value->kind != SCR_DYN_STR) {
-    /* validateString: ERR_INVALID_ARG_TYPE naming the property. */
-    char message[160];
-    int n;
-    if (value->kind == SCR_DYN_NUM) {
-      n = snprintf(message, sizeof message,
-                   "The \"options.type\" property must be of type string. Received type number (%g)",
-                   value->v.num);
-    } else {
-      n = snprintf(message, sizeof message,
-                   "The \"options.type\" property must be of type string.");
-    }
-    scr_throw_error_msg_code(SCR_ERR_TYPE, message, (size_t)n, "ERR_INVALID_ARG_TYPE");
+    /* validateString(options.type, 'options.type'): ERR_INVALID_ARG_TYPE
+     * naming the property, with the rejected value's Received tail. */
+    scr_dyn_prop_type_fail("options.type", "of type string", value);
     scr_dyn_release(value);
     return NULL;
   }
@@ -115,18 +108,61 @@ static ScrStr *scr_fs_blob_type(const ScrDyn *options) {
   return out;
 }
 
-static bool scr_fs_blob_options_object(const ScrDyn *options) {
-  switch (options->kind) {
+/* Node's validateObject(options, "options"): options must have typeof
+ * "object" and Array.isArray(options) must be false, so null, a function, an
+ * array and the primitives are rejected. A proxy answers for its target (a
+ * proxy over an array or a callable is no options record), and a typed
+ * reference capsule answers for the value it holds. Classification only: the
+ * rejected value's Received tail is rendered from the value the call was
+ * given (scr_fs_blob_options_type_fail), not from the unwrapped target. The
+ * fs web-stream unit's validateObject pair is the same one: both guards
+ * classify a value the way Node's does at the call they protect. */
+static bool scr_fs_blob_options_is_object(const ScrDyn *options) {
+  const ScrDyn *value = options;
+  while (value->kind == SCR_DYN_PROXY) value = value->v.proxy.target;
+  switch (value->kind) {
     case SCR_DYN_OBJ:
-    case SCR_DYN_ARR:
-    case SCR_DYN_TYPED_REF:
+    case SCR_DYN_BYTES:
+    case SCR_DYN_PROMISE:
     case SCR_DYN_HANDLE:
-    case SCR_DYN_PROXY:
-    case SCR_DYN_FUNC:
       return true;
+    case SCR_DYN_TYPED_REF:
+      return scr_dyn_ref_typeof_is(value, "object") && !scr_dyn_ref_is_array(value);
     default:
+      /* null, undefined, arrays, functions, and the primitives. */
       return false;
   }
+}
+
+/* Raises the rejected options argument's ERR_INVALID_ARG_TYPE. A callable
+ * (an ordinary function or a proxy over one) is rendered as Node's
+ * determineSpecificType does, `function ${value.name}`: `name` is read
+ * through the value itself, so an accessor or a proxy's get trap runs, and
+ * the result is interpolated with ToString, so a symbol or a throwing
+ * coercion hook throws. Either exception surfaces in place of the argument
+ * error, and the exception is pending when this returns. Every other
+ * rejected value is named directly: an array and a primitive have no program
+ * code the Received tail could run. */
+static void scr_fs_blob_options_type_fail(const ScrDyn *options) {
+  const ScrDyn *target = options;
+  while (target->kind == SCR_DYN_PROXY) target = target->v.proxy.target;
+  if (target->kind != SCR_DYN_FUNC) {
+    scr_dyn_arg_type_fail("options", "of type object", target);
+    return;
+  }
+  ScrDyn *name = scr_dyn_option_read(options, "name", 4); /* +1, or NULL */
+  if (name == NULL) return;                              /* the getter or trap threw */
+  ScrStr *text = scr_dyn_string_coerce(name);             /* +1, or NULL */
+  scr_dyn_release(name);
+  if (text == NULL) return; /* ToString threw */
+  ScrJsonBuf b;
+  scr_jb_init(&b);
+  scr_jb_puts(&b, "The \"options\" argument must be of type object. Received function ");
+  scr_jb_put_str(&b, text);
+  scr_str_release(text);
+  ScrStr *msg = scr_jb_finish(&b);
+  scr_throw_error_msg_code(SCR_ERR_TYPE, msg->data, msg->len, "ERR_INVALID_ARG_TYPE");
+  scr_str_release(msg);
 }
 
 /* The stat's modification time in nanoseconds (the fraction Node's blob
@@ -237,8 +273,8 @@ static void scr_fs_blob_source_release(void *ctx) {
  * the call), and the bytes are read per read (scr_fs_blob_read). */
 ScrDyn *scr_fs_open_as_blob(ScrDyn *path, ScrDyn *options) {
   if (options != NULL && options->kind != SCR_DYN_UNDEF) {
-    if (!scr_fs_blob_options_object(options)) {
-      scr_dyn_arg_type_fail("options", "of type object", options);
+    if (!scr_fs_blob_options_is_object(options)) {
+      scr_fs_blob_options_type_fail(options);
       return NULL;
     }
   }

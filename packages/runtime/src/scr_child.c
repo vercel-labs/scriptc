@@ -3511,6 +3511,25 @@ ScrChild *scr_fork(double target, ScrArr *args, double in_mode,
   return child;
 }
 
+/* Windows: libuv answers a launch that asks for uid or gid with UV__ENOTSUP,
+ * and cp.spawn throws that instead of starting the child. */
+ScrChild *scr_fork_cred(ScrArr *args, double in_mode, double out_mode, double err_mode,
+                        bool has_env, ScrArr *env_pairs, ScrStr *cwd,
+                        const ScrCredentials *creds) {
+  if (creds != NULL && (creds->has_uid || creds->has_gid)) {
+    const char message[] = "spawn ENOTSUP";
+    ScrStr *text = scr_str_new(message, sizeof message - 1);
+    ScrError *error = scr_error_new(SCR_ERR_ERROR, text);
+    scr_str_release(text);
+    scr_error_set_code(error, "ENOTSUP");
+    error->system_errno = -4049;
+    error->system_call = scr_str_new("spawn", 5);
+    scr_throw_obj(error, &scr_error_retain_v, &scr_error_release_v, scr_error_trace_arg());
+    return NULL;
+  }
+  return scr_fork(-1, args, in_mode, out_mode, err_mode, has_env, env_pairs, cwd);
+}
+
 /* Node's properties on the callback form's error. Reached only through
  * the hook scr_exec_file installs, so programs without the callback form
  * link none of the property code (the settle path is shared by every
@@ -4424,7 +4443,10 @@ ScrChild *scr_exec_file_opts(ScrStr *cmd, ScrArr *args, ScrClosure *cb /*moves*/
 
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
+#include <limits.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -4433,6 +4455,19 @@ ScrChild *scr_exec_file_opts(ScrStr *cmd, ScrArr *args, ScrClosure *cb /*moves*/
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
+
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
+#define SCR_SPAWN_DROP_PIPE2 1
+#else
+/* Hosts without pipe2 create the report pipe and start the child under this
+ * lock, so a competing launch cannot inherit the fd before its close-on-exec
+ * flag lands. */
+static pthread_mutex_t scr_spawn_drop_lock = PTHREAD_MUTEX_INITIALIZER;
+#endif
 
 /* Child-exit wakeups without polling — the narrow seam scr_platform.h
  * points here for (this unit links into EVERY binary, so its plumbing
@@ -4701,11 +4736,27 @@ static void scr_exec_envp_free(char **envp);
  * a chdir file action is staged and the command is relative, even though
  * the child is spawned: resolving the command here and spawning the
  * candidate directly keeps a `cwd` with a relative command working. */
+/* posix_spawn under the launch lock on the hosts without pipe2, so a spawn
+ * started beside a credentialed launch never inherits its not-yet-close-on-exec
+ * report pipe. */
+static int scr_spawn_locked(pid_t *pid, const char *file, const posix_spawn_file_actions_t *fa,
+                            const posix_spawnattr_t *attr, char *const *argv,
+                            char *const *env) {
+#if defined(SCR_SPAWN_DROP_PIPE2)
+  return posix_spawn(pid, file, fa, attr, argv, env);
+#else
+  (void)pthread_mutex_lock(&scr_spawn_drop_lock);
+  int err = posix_spawn(pid, file, fa, attr, argv, env);
+  (void)pthread_mutex_unlock(&scr_spawn_drop_lock);
+  return err;
+#endif
+}
+
 static int scr_spawn_resolved(pid_t *pid, const char *file, const posix_spawn_file_actions_t *fa,
                               const posix_spawnattr_t *attr, char *const *argv,
                               char *const *envp) {
   char *const *env = envp != NULL ? envp : environ;
-  if (strchr(file, '/')) return posix_spawn(pid, file, fa, attr, argv, env);
+  if (strchr(file, '/')) return scr_spawn_locked(pid, file, fa, attr, argv, env);
   const char *path = "/usr/bin:/bin";
   for (char *const *e = env; *e; e++) {
     if (strncmp(*e, "PATH=", 5) == 0) {
@@ -4725,7 +4776,7 @@ static int scr_spawn_resolved(pid_t *pid, const char *file, const posix_spawn_fi
     memcpy(candidate, prefix, prefix_len);
     candidate[prefix_len] = '/';
     memcpy(candidate + prefix_len + 1, file, file_len + 1);
-    int err = posix_spawn(pid, candidate, fa, attr, argv, env);
+    int err = scr_spawn_locked(pid, candidate, fa, attr, argv, env);
     free(candidate);
     if (err == EACCES) denied = true;
     else if (err != ENOENT && err != ENOTDIR) return err;
@@ -4738,6 +4789,21 @@ static int scr_spawn_resolved(pid_t *pid, const char *file, const posix_spawn_fi
 /* The highest standard signal number. Linux and Darwin both number the
  * standard signals 1..31; Linux's real-time signals start above them. */
 #define SCR_CHILD_LAST_STANDARD_SIGNAL 31
+
+/* A process that ignores SIGCHLD keeps no exit status for its children: the
+ * kernel reaps them and waitpid answers ECHILD. The default action, which keeps
+ * the status, is restored before a child exists; a listener's handler is neither
+ * and stays. */
+static void scr_child_keep_exit_status(void) {
+  struct sigaction reaping;
+  if (sigaction(SIGCHLD, NULL, &reaping) == 0 && !(reaping.sa_flags & SA_SIGINFO) &&
+      reaping.sa_handler == SIG_IGN) {
+    memset(&reaping, 0, sizeof reaping);
+    reaping.sa_handler = SIG_DFL;
+    sigemptyset(&reaping.sa_mask);
+    (void)sigaction(SIGCHLD, &reaping, NULL);
+  }
+}
 
 /* scr_spawn_resolved with the signal state a child of Node starts with,
  * whatever state this process has: every standard signal at its default
@@ -4753,20 +4819,7 @@ static int scr_spawn_command(pid_t *pid, const char *file, const posix_spawn_fil
                              posix_spawnattr_t *attr, char *const *argv, char *const *envp,
                              const char *cwd) {
   (void)cwd; /* the file actions change into it before the exec */
-  /* A process that ignores SIGCHLD keeps no exit status for its children:
-   * the kernel reaps them and waitpid answers ECHILD. A program started
-   * that way (its parent ignored SIGCHLD and the exec kept it) would report
-   * a null exit code for every child, so the default action, which keeps
-   * the status, is restored before a child exists. A listener's handler is
-   * neither and stays. */
-  struct sigaction reaping;
-  if (sigaction(SIGCHLD, NULL, &reaping) == 0 && !(reaping.sa_flags & SA_SIGINFO) &&
-      reaping.sa_handler == SIG_IGN) {
-    memset(&reaping, 0, sizeof reaping);
-    reaping.sa_handler = SIG_DFL;
-    sigemptyset(&reaping.sa_mask);
-    (void)sigaction(SIGCHLD, &reaping, NULL);
-  }
+  scr_child_keep_exit_status();
   posix_spawnattr_t local;
   if (attr == NULL) {
     posix_spawnattr_init(&local);
@@ -6138,6 +6191,9 @@ static const char *scr_errname(int err) {
   case EAGAIN: return "EAGAIN";
   case EIO: return "EIO";
   case EINVAL: return "EINVAL";
+  case EMFILE: return "EMFILE";
+  case ENFILE: return "ENFILE";
+  case ENOTSUP: return "ENOTSUP";
   case ETIMEDOUT: return "ETIMEDOUT";
   default: return "EUNKNOWN";
   }
@@ -7526,6 +7582,271 @@ static void scr_child_record_spawn(ScrChild *c, ScrStr *cmd, ScrArr *args, bool 
   c->spawnargs = spawnargs;
 }
 
+/* The launch failures Node emits as the child's 'error'; every other errno
+ * it throws out of the spawn call (internal/child_process.js, ChildProcess's
+ * spawn). */
+static bool scr_child_spawn_emits(int err) {
+  return err == EACCES || err == EAGAIN || err == EMFILE || err == ENFILE || err == ENOENT;
+}
+
+/* Node's synchronous spawn failure: the ErrnoException cp.spawn throws for an
+ * errno it does not emit as 'error', with the message, errno, code and
+ * syscall uv_spawn reports. */
+static void scr_child_throw_spawn(int err) {
+  const char *name = scr_errname(err);
+  char text[32];
+  int len = snprintf(text, sizeof text, "spawn %s", name);
+  ScrStr *message = scr_str_new(text, (size_t)len);
+  ScrError *error = scr_error_new(SCR_ERR_ERROR, message);
+  scr_str_release(message);
+  scr_error_set_code(error, name);
+  error->system_errno = -(double)err;
+  error->system_call = scr_str_new("spawn", 5);
+  scr_throw_obj(error, &scr_error_retain_v, &scr_error_release_v, scr_error_trace_arg());
+}
+
+/* A pipe whose ends are close-on-exec: pipe2 creates it atomically where the
+ * host has it, and the fallback sets the flag on both ends while the launch
+ * holds scr_spawn_drop_lock. Returns the errno of a failed call. */
+static int scr_pipe_cloexec(int fds[2]) {
+#if defined(SCR_SPAWN_DROP_PIPE2)
+  if (pipe2(fds, O_CLOEXEC) != 0) return errno;
+  return 0;
+#else
+  if (pipe(fds) != 0) return errno;
+  if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) == -1 || fcntl(fds[1], F_SETFD, FD_CLOEXEC) == -1) {
+    int err = errno;
+    close(fds[0]);
+    close(fds[1]);
+    return err;
+  }
+  return 0;
+#endif
+}
+
+/* Releases the launch lock the hosts without pipe2 take across the report
+ * pipe's creation and the fork, so no competing launch inherits that fd. */
+static void scr_spawn_drop_unlock(void) {
+#if !defined(SCR_SPAWN_DROP_PIPE2)
+  (void)pthread_mutex_unlock(&scr_spawn_drop_lock);
+#endif
+}
+
+/* Closes every descriptor in [lo, hi], or up to the table's end when `to_end`:
+ * one close_range call on Linux and a close loop otherwise, which the launch's
+ * measured limit bounds. */
+static void scr_child_close_interval(unsigned int lo, unsigned int hi, bool to_end,
+                                     int fallback_hi) {
+  if (!to_end && lo > hi) return;
+#if defined(__linux__) && defined(SYS_close_range)
+  if (syscall(SYS_close_range, lo, to_end ? ~0U : hi, 0) == 0) return;
+#endif
+  int end = to_end ? fallback_hi : (int)hi;
+  if (end >= INT_MAX) end = INT_MAX - 1;
+  for (int fd = (int)lo; fd <= end; fd++) (void)close(fd);
+}
+
+/* uv_spawn's child for a launch that drops credentials: the fork, the stdio
+ * dups, the working directory, the credential drop and the exec happen in the
+ * child, in libuv's order, so the exec itself runs under uid/gid. An errno the
+ * child reports before its exec rides the pipe back and is the launch's
+ * error, as uv_spawn answers it. */
+static int scr_spawn_drop(pid_t *pid_out, const char *file, char *const *argv,
+                          char *const *envp, const int modes[3],
+                          const int in_pipe[2], const int out_pipe[2],
+                          const int err_pipe[2], const char *cwd, const int keep[2],
+                          const ScrCredentials *creds) {
+  int report[2] = {-1, -1};
+#if !defined(SCR_SPAWN_DROP_PIPE2)
+  (void)pthread_mutex_lock(&scr_spawn_drop_lock);
+#endif
+  int pipe_err = scr_pipe_cloexec(report);
+  if (pipe_err != 0) {
+    scr_spawn_drop_unlock();
+    return pipe_err;
+  }
+  sigset_t all, empty, previous;
+  sigfillset(&all);
+  sigemptyset(&empty);
+  long open_max = sysconf(_SC_OPEN_MAX);
+  int max_fd_err = errno;
+  int max_fd = 0;
+  if (open_max > 0) max_fd = open_max < (long)INT_MAX ? (int)open_max : INT_MAX - 1;
+  else if (max_fd_err == 0) max_fd_err = EMFILE;
+  scr_child_keep_exit_status();
+  int mask_err = pthread_sigmask(SIG_BLOCK, &all, &previous);
+  if (mask_err != 0) {
+    close(report[0]);
+    close(report[1]);
+    scr_spawn_drop_unlock();
+    return mask_err;
+  }
+  pid_t child = fork();
+  int fork_err = errno;
+  if (child != 0) {
+    int restore_err = pthread_sigmask(SIG_SETMASK, &previous, NULL);
+    scr_spawn_drop_unlock();
+    if (restore_err != 0) {
+      if (child > 0) {
+        (void)kill(child, SIGKILL);
+        int status;
+        while (waitpid(child, &status, 0) < 0 && errno == EINTR) {
+        }
+      }
+      close(report[0]);
+      close(report[1]);
+      return restore_err;
+    }
+  }
+  if (child < 0) {
+    close(report[0]);
+    close(report[1]);
+    return fork_err;
+  }
+  if (child == 0) {
+    int failed = 0;
+    close(report[0]);
+    struct sigaction dfl;
+    memset(&dfl, 0, sizeof dfl);
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    for (int number = 1; number <= SCR_CHILD_LAST_STANDARD_SIGNAL; number++) {
+      if (number == SIGKILL || number == SIGSTOP) continue;
+      if (sigaction(number, &dfl, NULL) != 0) { failed = errno; break; }
+    }
+    if (failed == 0 && cwd != NULL && chdir(cwd) != 0) failed = errno;
+    for (int slot = 0; failed == 0 && slot < 3; slot++) {
+      int source = -1;
+      int opened = -1;
+      if (modes[slot] == 0) {
+        opened = open("/dev/null", O_RDWR);
+        if (opened < 0) { failed = errno; break; }
+        source = opened;
+      } else if (modes[slot] == 1) {
+        continue;
+      } else {
+        source = slot == 0 ? in_pipe[0] : slot == 1 ? out_pipe[1] : err_pipe[1];
+      }
+      if (source != slot) {
+        if (dup2(source, slot) < 0) failed = errno;
+      } else if (fcntl(slot, F_SETFD, 0) == -1) {
+        failed = errno;
+      }
+      if (opened >= 0) close(opened);
+    }
+    if (failed == 0 && max_fd <= 0) failed = max_fd_err;
+    if (failed == 0) {
+      int kept[3];
+      size_t kept_n = 0;
+      kept[kept_n++] = report[1];
+      if (keep != NULL) {
+        kept[kept_n++] = keep[0];
+        kept[kept_n++] = keep[1];
+      }
+      for (size_t i = 1; i < kept_n; i++) {
+        int value = kept[i];
+        size_t j = i;
+        while (j > 0 && kept[j - 1] > value) {
+          kept[j] = kept[j - 1];
+          j--;
+        }
+        kept[j] = value;
+      }
+      unsigned int lo = 3;
+      for (size_t i = 0; i < kept_n; i++) {
+        unsigned int fd = (unsigned int)kept[i];
+        if (fd < lo) continue;
+        scr_child_close_interval(lo, fd - 1, false, max_fd);
+        lo = fd + 1;
+      }
+      scr_child_close_interval(lo, 0, true, max_fd);
+    }
+    if (failed == 0) {
+      (void)setgroups(0, NULL);
+      if (creds->has_gid && setgid((gid_t)creds->gid) != 0) failed = errno;
+      if (failed == 0 && creds->has_uid && setuid((uid_t)creds->uid) != 0) failed = errno;
+    }
+    if (failed == 0) {
+      if (envp != NULL) environ = (char **)envp;
+      int unmask_err = pthread_sigmask(SIG_SETMASK, &empty, NULL);
+      if (unmask_err != 0) failed = unmask_err;
+      else if (execv(file, argv) != 0) failed = errno;
+    }
+    if (failed != 0) {
+      ssize_t written;
+      do {
+        written = write(report[1], &failed, sizeof failed);
+      } while (written < 0 && errno == EINTR);
+    }
+    _exit(127);
+  }
+  close(report[1]);
+  int err = 0;
+  size_t got = 0;
+  int read_err = 0;
+  while (got < sizeof err) {
+    ssize_t n = read(report[0], (char *)&err + got, sizeof err - got);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      read_err = errno;
+      break;
+    }
+    if (n == 0) break;
+    got += (size_t)n;
+  }
+  close(report[0]);
+  if (got == sizeof err) {
+    int status;
+    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {
+    }
+    return err;
+  }
+  if (got != 0 || read_err != 0) {
+    (void)kill(child, SIGKILL);
+    int status;
+    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {
+    }
+    return read_err != 0 ? read_err : EIO;
+  }
+  *pid_out = child;
+  return 0;
+}
+
+/* Node's `Error: spawn <cmd> <ERRNAME>` on the child's "error" event, for a
+ * launch that never started. It settles at the next quiescent pass; no exit
+ * event will ever wake the loop for it, so it counts as unwatched until then. */
+static void scr_child_fail(ScrChild *c, ScrStr *cmd, int spawn_err) {
+  const char *name = scr_errname(spawn_err);
+  size_t len = 6 + cmd->len + 1 + strlen(name);
+  char *msg = malloc(len + 1);
+  if (!msg) scr_child_oom();
+  snprintf(msg, len + 1, "spawn %s %s", cmd->data, name);
+  c->state = SCR_CHILD_SPAWN_FAILED;
+  c->spawn_errno = spawn_err;
+  c->err_msg = scr_str_new(msg, len);
+  free(msg);
+  c->unwatched = true;
+  scr_children_unwatched++;
+}
+
+/* The registry's reference, dropped when the child settles. The registry is in
+ * spawn order: a pass fires 'spawn', and the 'exit' of children it reaps
+ * together, oldest child first, as Node does (libuv's exit pass walks its
+ * process queue in spawn order, uv__wait_children). The constructor's end
+ * follows, after the pid and the stdio slots are in place (Node's publish
+ * position, before the deferred 'spawn'). */
+static ScrChild *scr_child_publish_launch(ScrChild *c) {
+  bool before = scr_child_liveness(c);
+  c->reffed = true;
+  scr_child_liveness_apply(c, before);
+  ScrChild **tail = &scr_children;
+  while (*tail) tail = &(*tail)->next;
+  *tail = scr_child_retain(c);
+  scr_child_loop_install();
+  scr_child_dc_publish(c);
+  return c;
+}
+
 /* The options core behind cp.spawn/cp.spawnOpts. PER-SLOT stdio modes:
  * 0 = ignore (/dev/null), 1 = inherit (the parent's fd), 2 = fd (out/err
  * only — out_fd/err_fd dup2 into the child's slot, Node's stdio fd form:
@@ -7536,11 +7857,16 @@ static void scr_child_record_spawn(ScrChild *c, ScrStr *cmd, ScrArr *args, bool 
  * implementation of Node's flag). env_pairs, when has_env, REPLACES the
  * child environment ([k,v,...] like the exec core's); cwd (NULL/"" =
  * inherit) chdirs the child. Spawn failure stays an event, never a
- * throw. */
-ScrChild *scr_spawn_opts(ScrStr *cmd, ScrArr *args, double in_mode,
-                          double out_mode, double err_mode, double out_fd,
-                          double err_fd, bool detached, bool shell, bool has_env,
-                          ScrArr *env_pairs, ScrStr *cwd) {
+ * throw. creds are the credentials the child drops before its exec (NULL =
+ * inherit), `keep` the two inherited descriptors the launch leaves open beside
+ * stdio and the report pipe, and *spawn_err_out answers the errno of a launch
+ * Node reports by throwing instead of emitting. */
+static ScrChild *scr_spawn_opts_cred(ScrStr *cmd, ScrArr *args, double in_mode,
+                                     double out_mode, double err_mode, double out_fd,
+                                     double err_fd, bool detached, bool shell, bool has_env,
+                                     ScrArr *env_pairs, ScrStr *cwd,
+                                     const ScrCredentials *creds, const int keep[2],
+                                     int *spawn_err_out) {
   if ((int)out_mode == 1 || (int)err_mode == 1 || (int)out_mode == 2 || (int)err_mode == 2) {
     /* Inherited or fd-redirected stdio: flush the parent's buffered
      * output first so everything logged BEFORE the spawn lands before
@@ -7627,13 +7953,31 @@ ScrChild *scr_spawn_opts(ScrStr *cmd, ScrArr *args, double in_mode,
   char **envp = has_env && env_pairs != NULL ? scr_exec_envp(env_pairs) : NULL;
   pid_t pid = -1;
   const char *file = shell ? "/bin/sh" : cmd->data;
-  int spawn_err = scr_spawn_command(&pid, file, &fa, &at, argv, envp,
-                                    cwd != NULL && cwd->len > 0 ? cwd->data : NULL);
+  const char *dir = cwd != NULL && cwd->len > 0 ? cwd->data : NULL;
+  int spawn_err;
+  if (creds != NULL) {
+    const int modes[3] = {(int)in_mode, (int)out_mode, (int)err_mode};
+    spawn_err = scr_spawn_drop(&pid, file, argv, envp, modes, in_pipe, out_pipe, err_pipe,
+                               dir, keep, creds);
+  } else {
+    spawn_err = scr_spawn_command(&pid, file, &fa, &at, argv, envp, dir);
+  }
   posix_spawnattr_destroy(&at);
   posix_spawn_file_actions_destroy(&fa);
   if (!shell) free(argv);
   scr_str_release(shell_line);
   scr_exec_envp_free(envp);
+
+  if (spawn_err != 0 && spawn_err_out != NULL && !scr_child_spawn_emits(spawn_err)) {
+    for (int i = 0; i < 2; i++) {
+      if (in_pipe[i] >= 0) close(in_pipe[i]);
+      if (out_pipe[i] >= 0) close(out_pipe[i]);
+      if (err_pipe[i] >= 0) close(err_pipe[i]);
+    }
+    scr_child_release(c);
+    *spawn_err_out = spawn_err;
+    return NULL;
+  }
 
   /* Parent keeps only its side of each pipe. A failed spawn still exposes
    * the stream husks until the deferred child error settles them. */
@@ -7646,22 +7990,8 @@ ScrChild *scr_spawn_opts(ScrStr *cmd, ScrArr *args, double in_mode,
   if (c->out_stream) c->out_stream->child = c;
   if (c->err_stream) c->err_stream->child = c;
 
-  if (spawn_err != 0) {
-    /* Node: `Error: spawn <cmd> <ERRNAME>` on the "error" event. */
-    const char *name = scr_errname(spawn_err);
-    size_t len = 6 + cmd->len + 1 + strlen(name);
-    char *msg = malloc(len + 1);
-    if (!msg) scr_child_oom();
-    snprintf(msg, len + 1, "spawn %s %s", cmd->data, name);
-    c->state = SCR_CHILD_SPAWN_FAILED;
-    c->spawn_errno = spawn_err;
-    c->err_msg = scr_str_new(msg, len);
-    free(msg);
-    /* Settles at the next quiescent pass; no exit event will ever wake the
-     * loop for it, so it counts as unwatched until then. */
-    c->unwatched = true;
-    scr_children_unwatched++;
-  } else {
+  if (spawn_err != 0) scr_child_fail(c, cmd, spawn_err);
+  else {
     c->state = SCR_CHILD_RUNNING;
     c->pid = pid;
 #if defined(SCR_HAVE_KQUEUE) || defined(SCR_CHILD_HAVE_PIDFD)
@@ -7671,36 +8001,43 @@ ScrChild *scr_spawn_opts(ScrStr *cmd, ScrArr *args, double in_mode,
 #endif
     if (c->unwatched) scr_children_unwatched++;
   }
-  /* The registry's reference: dropped when the child settles. The registry
-   * is in spawn order: a pass fires 'spawn', and the 'exit' of children it
-   * reaps together, oldest child first, as Node does (libuv's exit pass
-   * walks its process queue in spawn order, uv__wait_children). */
-  {
-    bool before = scr_child_liveness(c);
-    c->reffed = true;
-    scr_child_liveness_apply(c, before);
-  }
-  ScrChild **tail = &scr_children;
-  while (*tail) tail = &(*tail)->next;
-  *tail = scr_child_retain(c);
-  scr_child_loop_install();
-  /* The constructor's end, after the pid and the stdio slots are in place
-   * (Node's publish position, before the deferred 'spawn'). */
-  scr_child_dc_publish(c);
-  return c;
+  return scr_child_publish_launch(c);
 }
 
-ScrChild *scr_fork(double target, ScrArr *args, double in_mode,
-                   double out_mode, double err_mode, bool has_env,
-                   ScrArr *env_pairs, ScrStr *cwd) {
+ScrChild *scr_spawn_opts(ScrStr *cmd, ScrArr *args, double in_mode,
+                          double out_mode, double err_mode, double out_fd,
+                          double err_fd, bool detached, bool shell, bool has_env,
+                          ScrArr *env_pairs, ScrStr *cwd) {
+  return scr_spawn_opts_cred(cmd, args, in_mode, out_mode, err_mode, out_fd, err_fd,
+                             detached, shell, has_env, env_pairs, cwd, NULL, NULL, NULL);
+}
+
+/* The fork's launch itself: creds are the credentials the child drops before
+ * its exec (NULL = inherit) and *spawn_err answers the errno of a launch that
+ * Node reports by throwing instead of returning a child. */
+static ScrChild *scr_fork_impl(double target, ScrArr *args, double in_mode,
+                               double out_mode, double err_mode, bool has_env,
+                               ScrArr *env_pairs, ScrStr *cwd,
+                               const ScrCredentials *creds, int *spawn_err) {
   int parent_to_child[2] = {-1, -1};
   int child_to_parent[2] = {-1, -1};
   if (pipe(parent_to_child) != 0 || pipe(child_to_parent) != 0) {
+    int err = errno;
     if (parent_to_child[0] >= 0) close(parent_to_child[0]);
     if (parent_to_child[1] >= 0) close(parent_to_child[1]);
     if (child_to_parent[0] >= 0) close(child_to_parent[0]);
     if (child_to_parent[1] >= 0) close(child_to_parent[1]);
-    scr_trap("could not create fork IPC channel");
+    if (err != EMFILE && err != ENFILE) scr_trap("could not create fork IPC channel");
+    ScrStr *command = scr_process_exec_path();
+    ScrChild *failed = calloc(1, sizeof(ScrChild));
+    if (!failed) scr_child_oom();
+    failed->rc = 1;
+    failed->als = scr_als_capture();
+    scr_child_record_spawn(failed, command, args, false);
+    scr_str_release(command);
+    scr_child_fail(failed, failed->spawnfile, err);
+    failed->ipc_slot = true;
+    return scr_child_publish_launch(failed);
   }
   fcntl(parent_to_child[1], F_SETFD, FD_CLOEXEC);
   fcntl(child_to_parent[0], F_SETFD, FD_CLOEXEC);
@@ -7711,13 +8048,21 @@ ScrChild *scr_fork(double target, ScrArr *args, double in_mode,
       target, (uintptr_t)parent_to_child[0],
       (uintptr_t)child_to_parent[1], args);
   ScrStr *command = scr_process_exec_path();
+  const int keep[2] = {parent_to_child[0], child_to_parent[1]};
   scr_child_dc_defer++;
-  ScrChild *child = scr_spawn_opts(
+  ScrChild *child = scr_spawn_opts_cred(
       command, spawn_args, in_mode, out_mode, err_mode, 0, 0, false,
-      false, has_env, env_pairs, cwd);
+      false, has_env, env_pairs, cwd, creds, keep, spawn_err);
   scr_child_dc_defer--;
   scr_str_release(command);
   scr_arr_release(spawn_args);
+  if (child == NULL) {
+    close(parent_to_child[0]);
+    close(parent_to_child[1]);
+    close(child_to_parent[0]);
+    close(child_to_parent[1]);
+    return NULL;
+  }
   close(parent_to_child[0]);
   close(child_to_parent[1]);
   /* A fork always has the IPC slot, even when the launch failed: Node's
@@ -7744,6 +8089,23 @@ ScrChild *scr_fork(double target, ScrArr *args, double in_mode,
   /* The fork's own ends are closed: a subscriber's nested spawn now inherits
    * nothing from this channel. */
   scr_child_dc_publish(child);
+  return child;
+}
+
+ScrChild *scr_fork(double target, ScrArr *args, double in_mode,
+                   double out_mode, double err_mode, bool has_env,
+                   ScrArr *env_pairs, ScrStr *cwd) {
+  return scr_fork_impl(target, args, in_mode, out_mode, err_mode, has_env, env_pairs,
+                       cwd, NULL, NULL);
+}
+
+ScrChild *scr_fork_cred(ScrArr *args, double in_mode, double out_mode, double err_mode,
+                        bool has_env, ScrArr *env_pairs, ScrStr *cwd,
+                        const ScrCredentials *creds) {
+  int spawn_err = 0;
+  ScrChild *child = scr_fork_impl(-1, args, in_mode, out_mode, err_mode, has_env,
+                                  env_pairs, cwd, creds, &spawn_err);
+  if (child == NULL && spawn_err != 0) scr_child_throw_spawn(spawn_err);
   return child;
 }
 

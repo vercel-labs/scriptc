@@ -204,10 +204,26 @@ typedef void (*ScrExecFileFn)(ScrClosure *cb, ScrError *error,
 typedef void (*ScrIpcMessageFn)(ScrClosure *cb, ScrDyn *message);
 typedef void (*ScrIpcSendFn)(ScrClosure *cb, ScrError *error);
 
+/* The credentials a worker's exec drops to before it starts: the settings'
+ * int32 values, or absent when the program left them out. */
+typedef struct {
+  bool has_uid;
+  int uid;
+  bool has_gid;
+  int gid;
+} ScrCredentials;
+
 ScrChild *scr_spawn(ScrStr *cmd, ScrArr *args); /* +1, never throws */
 ScrChild *scr_fork(double target, ScrArr *args, double in_mode,
                    double out_mode, double err_mode, bool has_env,
                    ScrArr *env_pairs, ScrStr *cwd); /* +1 */
+/* cluster.fork's launch: scr_fork with the worker's credentials dropped
+ * before the exec, so the worker's first instruction runs as creds asks. A
+ * drop the child cannot make throws Node's spawn error (the errno uv_spawn
+ * answers with) and answers NULL; a started child is owned by the caller. */
+ScrChild *scr_fork_cred(ScrArr *args, double in_mode, double out_mode,
+                        double err_mode, bool has_env, ScrArr *env_pairs,
+                        ScrStr *cwd, const ScrCredentials *creds);
 /* The options form (cp.spawnOpts): PER-SLOT stdio modes — 0 = ignore
  * (/dev/null), 1 = inherit, 2 = fd (out/err only: out_fd/err_fd dup2
  * into the child's slot, the openSync daemon-log idiom), 3 = pipe

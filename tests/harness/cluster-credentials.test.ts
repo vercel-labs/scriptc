@@ -1,10 +1,7 @@
-/* A cluster worker's credentials cannot be dropped before exec on this
- * runtime: the launch re-executes the artifact, which runs the dynamic
- * loader with the primary's identity before any runtime code could drop
- * privileges. cluster.fork() therefore refuses a credentialed
- * setupPrimary instead of treating the drop as enforced. The program below
- * prints the refusal; before the refusal existed it printed "forked" and
- * left the credential drop to the worker. */
+/* A cluster worker's uid and gid are dropped before its exec, so a
+ * credentialed setupPrimary starts a worker and a settings value Node's spawn
+ * refuses is rejected with Node's error. The programs below print the launch's
+ * outcome, or the value the setupPrimary merge kept for the merge cases. */
 import { execFile } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -35,8 +32,10 @@ if (cluster.isPrimary) {
     cluster.fork();
     console.log("forked");
   } catch (error) {
-    console.log("refused", (error as { code?: string }).code);
+    console.log("rejected", (error as { code?: string }).code);
   }
+} else {
+  process.exit(0);
 }
 `;
 
@@ -47,7 +46,7 @@ cluster.setupPrimary(settings);
 console.log("merged", cluster.settings.uid);
 `;
 
-async function runSource(name: string, source: string): Promise<string> {
+async function buildSource(name: string, source: string): Promise<string> {
   const outDir = join(cacheDir, name);
   mkdirSync(outDir, { recursive: true });
   const sourcePath = join(outDir, "main.ts");
@@ -60,57 +59,120 @@ async function runSource(name: string, source: string): Promise<string> {
   });
   if (!result.ok)
     throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
-  const run = await execFileAsync(result.binaryPath, [], { timeout: 30_000 });
+  return result.binaryPath;
+}
+
+async function runSource(name: string, source: string): Promise<string> {
+  const run = await execFileAsync(await buildSource(name, source), [], { timeout: 30_000 });
+  return run.stdout.trim();
+}
+
+/* The binary under a shell that sets SIGCHLD to SIG_IGN before exec, which the
+ * exec keeps: the launch has to restore the default action to reap its worker. */
+async function runIgnoringSigchld(name: string, source: string): Promise<string> {
+  const binaryPath = await buildSource(name, source);
+  const run = await execFileAsync("/bin/sh", ["-c", `trap "" CHLD; exec "$0"`, binaryPath], {
+    timeout: 30_000,
+  });
   return run.stdout.trim();
 }
 
 test.skipIf(process.platform === "win32")(
-  "a credentialed cluster launch is refused before it runs the artifact",
+  "a credentialed cluster launch starts the worker",
   async () => {
-    expect(await runSource("refused", forkProgram("{ uid: 65534, gid: 65534 }"))).toBe(
-      "refused SC2020",
+    expect(
+      await runSource(
+        "forked",
+        forkProgram("{ uid: process.getuid?.(), gid: process.getgid?.() }"),
+      ),
+    ).toBe("forked");
+  },
+  120_000,
+);
+
+test.skipIf(process.platform === "win32")(
+  "a credentialed worker is reaped when the primary inherited SIGCHLD ignored",
+  async () => {
+    const source = `import * as cluster from "node:cluster";
+
+if (cluster.isPrimary) {
+  cluster.setupPrimary({ uid: process.getuid?.(), gid: process.getgid?.() });
+  const worker = cluster.fork();
+  worker.on("exit", (code) => console.log("worker exit", code));
+} else {
+  process.exit(0);
+}
+`;
+    expect(await runIgnoringSigchld("sigchld-ignored", source)).toBe("worker exit 0");
+  },
+  120_000,
+);
+
+test.skipIf(process.platform === "win32")(
+  "a credentialed worker does not inherit the primary's open descriptors",
+  async () => {
+    const source = `import * as fs from "node:fs";
+import * as cluster from "node:cluster";
+
+if (cluster.isPrimary) {
+  const fd = fs.openSync("/dev/null", "r");
+  cluster.setupPrimary({ uid: process.getuid?.(), gid: process.getgid?.() });
+  const env: any = {};
+  env.PROBE_FD = String(fd);
+  const worker = cluster.fork(env);
+  worker.on("exit", (code) => console.log("worker exit", code));
+} else {
+  try {
+    fs.fstatSync(Number(process.env.PROBE_FD));
+    console.log("reachable");
+  } catch (error) {
+    console.log("closed", (error as { code?: string }).code);
+  }
+  process.exit(0);
+}
+`;
+    expect(await runSource("open-descriptor", source)).toBe("closed EBADF\nworker exit 0");
+  },
+  120_000,
+);
+
+test.skipIf(process.platform === "win32")(
+  "a uid supplied by a getter is read by the merge and rejected",
+  async () => {
+    expect(await runSource("getter-uid", forkProgram("{ get uid() { return -1; } }"))).toBe(
+      "rejected EINVAL",
     );
   },
   120_000,
 );
 
 test.skipIf(process.platform === "win32")(
-  "a uid supplied by a getter is read by the merge and refused",
-  async () => {
-    expect(await runSource("getter-uid", forkProgram("{ get uid() { return 0; } }"))).toBe(
-      "refused SC2020",
-    );
-  },
-  120_000,
-);
-
-test.skipIf(process.platform === "win32")(
-  "a uid supplied by an own accessor property is read by the merge and refused",
+  "a uid supplied by an own accessor property is read by the merge and rejected",
   async () => {
     const source = forkProgram(`(() => {
   const options: any = {};
   Object.defineProperty(options, "uid", {
     get() {
-      return 0;
+      return -1;
     },
     enumerable: true,
     configurable: true,
   });
   return options;
 })()`);
-    expect(await runSource("own-accessor-uid", source)).toBe("refused SC2020");
+    expect(await runSource("own-accessor-uid", source)).toBe("rejected EINVAL");
   },
   120_000,
 );
 
 test.skipIf(process.platform === "win32")(
-  "a uid supplied through a Proxy trap is read by the merge and refused",
+  "a uid supplied through a Proxy trap is read by the merge and rejected",
   async () => {
     const source = forkProgram(`(() => {
   const target: any = {};
   Object.defineProperty(target, "uid", {
     get() {
-      return 0;
+      return -1;
     },
     enumerable: true,
     configurable: true,
@@ -121,45 +183,45 @@ test.skipIf(process.platform === "win32")(
     },
   });
 })()`);
-    expect(await runSource("proxy-uid", source)).toBe("refused SC2020");
+    expect(await runSource("proxy-uid", source)).toBe("rejected EINVAL");
   },
   120_000,
 );
 
 test.skipIf(process.platform === "win32")(
-  "a uid supplied by a getter on a function settings value is refused",
+  "a uid supplied by a getter on a function settings value is rejected",
   async () => {
     const source = forkProgram(`(() => {
   function settings() {}
   Object.defineProperty(settings, "uid", {
     get() {
-      return 0;
+      return -1;
     },
     enumerable: true,
     configurable: true,
   });
   return settings;
 })()`);
-    expect(await runSource("function-uid", source)).toBe("refused SC2020");
+    expect(await runSource("function-uid", source)).toBe("rejected EINVAL");
   },
   120_000,
 );
 
 test.skipIf(process.platform === "win32")(
-  "a uid supplied by a getter on an array settings value is refused",
+  "a uid supplied by a getter on an array settings value is rejected",
   async () => {
     const source = forkProgram(`(() => {
   const settings: any[] = [];
   Object.defineProperty(settings, "uid", {
     get() {
-      return 0;
+      return -1;
     },
     enumerable: true,
     configurable: true,
   });
   return settings;
 })()`);
-    expect(await runSource("array-uid", source)).toBe("refused SC2020");
+    expect(await runSource("array-uid", source)).toBe("rejected EINVAL");
   },
   120_000,
 );

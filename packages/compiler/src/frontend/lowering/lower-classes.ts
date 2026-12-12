@@ -17,7 +17,8 @@ import {
   lowerDateSuperMethodCall,
 } from "./builtins/date-classes.js";
 import type { FieldTarget } from "./lower-exprs.js";
-import { predeclareForwardClass } from "./lower-stmts.js";
+import { isVarDeclared, predeclareForwardClass } from "./lower-stmts.js";
+import { bindingNeverReassigned } from "./binding-analysis.js";
 import { classInitFlagStore } from "./cycle-initialization.js";
 import {
   arrayClassBase,
@@ -10055,12 +10056,27 @@ function countAssignmentsTo(assign: ts.BinaryExpression): number {
   return n;
 }
 
+/** A JavaScript var holds exactly its class expression if no read can
+ * precede initialization and no other write can replace the class. */
+function fixedClassExpressionVar(lowerer: Lowerer, symbol: ts.Symbol, info: ClassInfo): boolean {
+  const decl = symbol.valueDeclaration;
+  if (!decl || !ts.isVariableDeclaration(decl) || !isVarDeclared(decl)) return false;
+  return (
+    decl.initializer === info.decl &&
+    !info.localClass &&
+    !info.classDecorators &&
+    isJsSourceFile(ts.getSourceFileOfNode(decl)) &&
+    !lowerer.earlyReadVars.has(symbol) &&
+    bindingNeverReassigned(lowerer.bindingScope(), symbol, decl)
+  );
+}
+
 /** `C.m(args)` / `X.m(args)` — static method calls, on the class name
  * directly or through a class VALUE. Resolution walks the chain
  * (nearest declarer, the compile-time prototype chain); through a
- * VALUE the call devirtualizes exactly when no strict descendant
- * redeclares the member (values never leave the static class's
- * subtree). A func-typed static FIELD in call position reads the
+ * VALUE the call devirtualizes when the binding pins the class or
+ * no strict descendant redeclares the member. A func-typed static
+ * FIELD in call position reads the
  * global and calls through the value. Null when the receiver isn't a
  * class name/value or the member doesn't resolve (the fences name the
  * site downstream). */
@@ -10143,9 +10159,13 @@ export function lowerStaticMethodCall(
     const recvT = lowerer.mapTypeOf(lowerer.typeOf(access.expression));
     if (recvT?.kind !== "classval") return null;
     info = lowerer.classes.get(recvT.className) ?? null;
-    throughValue = true;
+    if (!info) return null;
+    throughValue = !(
+      staticShadowBelow(info, access.name.text) &&
+      symbol &&
+      fixedClassExpressionVar(lowerer, symbol, info)
+    );
   }
-  if (!info) return null;
   return staticCallOn(lowerer, call, access, info, throughValue);
 }
 

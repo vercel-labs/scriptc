@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/static-class-expression.mjs"
+ ],
+ "diags": []
+}

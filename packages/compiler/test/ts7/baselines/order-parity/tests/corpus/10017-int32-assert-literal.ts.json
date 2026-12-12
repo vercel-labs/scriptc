@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/10017-int32-assert-literal.ts"
+ ],
+ "diags": []
+}

@@ -374,7 +374,152 @@ export function lowerStringIndexCall(
   ) {
     index = lowerer.coerceInto(indexNode, index, DYN);
   }
+  // `s.codePointAt(i) ?? fallback` with `i` an existing unit (a
+  // non-negative integer counter bounded by a dominating `i < s.length`):
+  // the result is always a number, so it lowers to the unit read and the
+  // surrogate-pair check as a plain double, with no union and no bounds
+  // test.
+  if (
+    method === "codePointAt" &&
+    indexNode !== undefined &&
+    receiver.type.kind === "string" &&
+    index.type.kind === "f64" &&
+    coalescedWithNumber(lowerer, call) &&
+    ts.isPropertyAccessExpression(call.expression) &&
+    lowerer.nanCodedReads?.codePointIndexInBounds(call, call.expression.expression, indexNode) ===
+      true
+  )
+    return inlineCodePointAt(lowerer, receiver, index, loc);
   return stringIndexHelperCall(lowerer, call, method, receiver, receiverNode, index, indexNode);
+}
+
+/** The call's value flows into `left ?? <number>`, which observes the
+ * result as a number: with an index proven in bounds the coalescing is the
+ * left value itself. */
+function coalescedWithNumber(lowerer: Lowerer, call: ts.CallExpression): boolean {
+  let node: ts.Node = call;
+  for (;;) {
+    const parent = node.parent;
+    if (
+      parent !== undefined &&
+      (ts.isParenthesizedExpression(parent) ||
+        ts.isAsExpression(parent) ||
+        ts.isTypeAssertion(parent) ||
+        ts.isSatisfiesExpression(parent) ||
+        ts.isNonNullExpression(parent)) &&
+      parent.expression === node
+    ) {
+      node = parent;
+      continue;
+    }
+    if (
+      parent !== undefined &&
+      ts.isBinaryExpression(parent) &&
+      parent.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken &&
+      parent.left === node
+    )
+      return lowerer.mapTypeOf(lowerer.typeOf(parent.right))?.kind === "f64";
+    return false;
+  }
+}
+
+/** `s.codePointAt(i)` with `i` provably inside `s`: the UTF-16 unit at `i`,
+ * and for a high surrogate the next unit as its pair. The result is a plain
+ * double, always defined. */
+function inlineCodePointAt(lowerer: Lowerer, receiver: IrExpr, index: IrExpr, loc: SrcLoc): IrExpr {
+  const first = lowerer.declareHiddenLocal("%cpFirst", F64);
+  const second = lowerer.declareHiddenLocal("%cpSecond", F64);
+  const atRef = (): IrExpr => index;
+  const firstRef = (): IrExpr => varRef(first.id, F64, loc);
+  const secondRef = (): IrExpr => varRef(second.id, F64, loc);
+  const bin = (
+    op: "<" | ">" | ">=" | "<=" | "+" | "-" | "*",
+    left: IrExpr,
+    right: IrExpr,
+  ): IrExpr => ({
+    kind: "bin",
+    op,
+    left,
+    right,
+    type: op === "<" || op === ">" || op === ">=" || op === "<=" ? BOOL : F64,
+    loc,
+  });
+  const and = (left: IrExpr, right: IrExpr): IrExpr => ({
+    kind: "logical",
+    op: "&&",
+    left,
+    right,
+    type: BOOL,
+    loc,
+  });
+  const or = (left: IrExpr, right: IrExpr): IrExpr => ({
+    kind: "logical",
+    op: "||",
+    left,
+    right,
+    type: BOOL,
+    loc,
+  });
+  const charCode = (position: IrExpr): IrExpr => ({
+    kind: "strIntrinsic",
+    method: "charCodeAt",
+    receiver,
+    args: [position],
+    type: F64,
+    loc,
+  });
+  const pair: IrExpr = bin(
+    "+",
+    bin(
+      "+",
+      bin("*", bin("-", firstRef(), numLit(0xd800, loc)), numLit(1024, loc)),
+      bin("-", secondRef(), numLit(0xdc00, loc)),
+    ),
+    numLit(0x10000, loc),
+  );
+  const paired: IrExpr = {
+    kind: "seqExpr",
+    stmts: [
+      {
+        kind: "varDecl",
+        localId: second.id,
+        init: charCode(bin("+", atRef(), numLit(1, loc))),
+        loc,
+      },
+    ],
+    result: {
+      kind: "ternary",
+      cond: and(
+        bin(">=", secondRef(), numLit(0xdc00, loc)),
+        bin("<=", secondRef(), numLit(0xdfff, loc)),
+      ),
+      then: pair,
+      else_: firstRef(),
+      type: F64,
+      loc,
+    },
+    type: F64,
+    loc,
+  };
+  return {
+    kind: "seqExpr",
+    stmts: [{ kind: "varDecl", localId: first.id, init: charCode(atRef()), loc }],
+    result: {
+      kind: "ternary",
+      // A second unit past the end reads NaN, which the low-surrogate
+      // range below excludes, so no length test is needed.
+      cond: or(
+        bin("<", firstRef(), numLit(0xd800, loc)),
+        bin(">", firstRef(), numLit(0xdbff, loc)),
+      ),
+      then: firstRef(),
+      else_: paired,
+      type: F64,
+      loc,
+    },
+    type: F64,
+    loc,
+  };
 }
 
 /** The relative-index / code-point helper call over an already lowered

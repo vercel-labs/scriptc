@@ -8144,7 +8144,13 @@ export class LlEmitter {
       const type = this.llType(param.type);
       params.push(`${type} %p${index}`);
       if (abi.params[index]) {
-        lines.push(`  %a${index} = fptosi double %p${index} to i32`);
+        // The ordinary entry takes any number where the i32 entry takes an
+        // int32: convert with ToInt32, the boundary's contract.
+        lines.push(
+          `  %s${index} = call double @scr_bit_or(double %p${index}, double 0.000000e+00)`,
+          `  %a${index} = fptosi double %s${index} to i32`,
+        );
+        this.declare(`declare double @scr_bit_or(double, double)`);
         args.push(`i32 %a${index}`);
       } else args.push(`${type} %p${index}`);
     });
@@ -8269,8 +8275,14 @@ export class LlEmitter {
     const integer = exactInteger(this, value, expr);
     if (integer && /^-?\d+$/.test(integer.name)) return String(Number(integer.name) | 0);
     if (integer) return narrowInteger(this, integer);
+    // An Int32 contract accepts any number: the boundary converts with
+    // ToInt32 (`| 0`), so a fractional, NaN or out-of-range value wraps
+    // instead of reaching fptosi unproven.
+    this.declare(`declare double @scr_bit_or(double, double)`);
+    const asDouble = this.B.tmp();
     const bits = this.B.tmp();
-    this.B.line(`${bits} = fptosi double ${value.name} to i32`);
+    this.B.line(`${asDouble} = call double @scr_bit_or(double ${value.name}, double ${f64Lit(0)})`);
+    this.B.line(`${bits} = fptosi double ${asDouble} to i32`);
     return bits;
   }
 

@@ -3,7 +3,7 @@ import { withoutParenthesesTypeWrappers } from "../outer-expressions.js";
 import { isJsSourceFile } from "../program.js";
 import type { IrBytesElem } from "../../ir/ir.js";
 import { isIntegerBytesElem } from "../../ir/ir.js";
-import { indexReadInBounds } from "./runtime-optional-bounds.js";
+import { indexInBoundsAt, indexReadInBounds } from "./runtime-optional-bounds.js";
 
 /* NaN-coded typed-array reads.
  *
@@ -457,6 +457,37 @@ export class NanCodedReads {
   }
 
   // ---- present reads ------------------------------------------------------
+
+  /** `s.codePointAt(i)` whose index is a non-negative integer counter of
+   * the reading function and that a dominating `i < s.length` guard bounds
+   * by the length: the call names an existing unit, so its result is never
+   * undefined. */
+  codePointIndexInBounds(
+    call: ts.CallExpression,
+    receiver: ts.Expression,
+    index: ts.Expression,
+  ): boolean {
+    if (!this.nonNegativeIntegerIndex(call, index)) return false;
+    return indexInBoundsAt(call, receiver, index, { conditions: true });
+  }
+
+  /** The index is a numeric literal that is a non-negative integer, or a
+   * non-negative counter of the calling function. */
+  nonNegativeIntegerIndex(call: ts.CallExpression, index: ts.Expression): boolean {
+    const e = withoutParenthesesTypeWrappers(index);
+    if (ts.isNumericLiteral(e)) {
+      const value = Number(e.text);
+      return Number.isInteger(value) && value >= 0;
+    }
+    if (!ts.isIdentifier(e)) return false;
+    const symbol = this.symbolOf(e);
+    if (!symbol || !this.nonNegativeCounter(symbol)) return false;
+    const declaration = this.host.declarationOf(symbol);
+    return (
+      declaration !== undefined &&
+      this.containingFunction(declaration) === this.containingFunction(call)
+    );
+  }
 
   /** `xs[i]` whose index is a non-negative integer counter of the reading
    * function and that a dominating `i < xs.length` guard bounds by the

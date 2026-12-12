@@ -1505,3 +1505,29 @@ test("a cursor of a loop over a typed array keeps its writes within the largest 
   // write takes the loop range instead.
   expect(analyzeIntegerRanges(f).get(counted)).toEqual({ min: 1, max: 2 ** 48 });
 });
+
+test("a module const whose only write stores a literal is that literal", () => {
+  const space = ref("%g.m1.SPACE");
+  const ranges = analyzeIntegerRanges(fn([assign(space)]), {
+    globalLiteral: (id) => (id === "%g.m1.SPACE" ? { min: 0x20, max: 0x20 } : null),
+  });
+  expect(ranges.get(space)).toEqual({ min: 32, max: 32 });
+});
+
+test("Math.max/Math.min over an array of integer literals is that bound", () => {
+  const items = ref("%g.e.sizes");
+  const lib = (name: "math.maxArr" | "math.minArr"): IrExpr => ({
+    loc,
+    kind: "libCall",
+    fn: name,
+    args: [items],
+    type: F64,
+  });
+  const largest = lib("math.maxArr");
+  const smallest = lib("math.minArr");
+  const ranges = analyzeIntegerRanges(fn([assign(largest), assign(smallest)]), {
+    globalArray: (id) => (id === "%g.e.sizes" ? [1024, 4096, 256] : null),
+  });
+  expect(ranges.get(largest)).toEqual({ min: 4096, max: 4096 });
+  expect(ranges.get(smallest)).toEqual({ min: 256, max: 256 });
+});

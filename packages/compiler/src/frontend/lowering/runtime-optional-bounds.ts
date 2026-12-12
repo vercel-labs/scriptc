@@ -52,13 +52,26 @@ export function indexReadInBounds(
   facts: BoundsFacts = {},
 ): boolean {
   if (read.questionDotToken) return false;
-  const array = withoutParenthesesNonNull(read.expression);
-  const index = withoutParenthesesNonNull(read.argumentExpression);
+  return indexInBoundsAt(read, read.expression, read.argumentExpression, facts);
+}
+
+/** Proves that `node` reads an index below `array`'s length, with `array`
+ * and `index` given explicitly: a method call whose receiver and argument
+ * are a string and its index (`s.codePointAt(i)`) takes the same proof as
+ * `s[i]`. */
+export function indexInBoundsAt(
+  node: ts.Expression,
+  arrayNode: ts.Expression,
+  indexNode: ts.Expression,
+  facts: BoundsFacts = {},
+): boolean {
+  const array = withoutParenthesesNonNull(arrayNode);
+  const index = withoutParenthesesNonNull(indexNode);
   if (!isSimpleReference(array) || !(isSimpleReference(index) || ts.isNumericLiteral(index)))
     return false;
   const before: ts.Node[] = [];
-  let child: ts.Node = read;
-  let parent: ts.Node | undefined = read.parent;
+  let child: ts.Node = node;
+  let parent: ts.Node | undefined = node.parent;
   while (parent) {
     if (
       ts.isParenthesizedExpression(parent) ||

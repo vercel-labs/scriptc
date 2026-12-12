@@ -1,7 +1,11 @@
 import { afterAll, expect, test } from "vitest";
 import * as ts from "../ts7/adapter.js";
 import { closeSourceParser, parseSourceFile } from "../ts7/source-parser-node.js";
-import { indexReadInBounds, indexStoreInBounds } from "./runtime-optional-bounds.js";
+import {
+  indexInBoundsAt,
+  indexReadInBounds,
+  indexStoreInBounds,
+} from "./runtime-optional-bounds.js";
 
 afterAll(closeSourceParser);
 
@@ -142,4 +146,33 @@ test("a length-alias fact lets a cached length bound the read", () => {
     return undefined;
   });
   expect(plain).toEqual([false, false]);
+});
+
+test("a codePointAt index is bounded like an element read", () => {
+  const file = parseSourceFile(
+    "cp.ts",
+    `function f(text: string) {
+      let sum = 0;
+      for (let i = 0; i < text.length; i++) {
+        sum = (sum + (text.codePointAt(i) ?? 0)) | 0;
+      }
+      return sum;
+    }`,
+    "ts",
+  );
+  const results: boolean[] = [];
+  ts.walkPreorder(file, (node) => {
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      node.expression.name.text === "codePointAt"
+    )
+      results.push(
+        indexInBoundsAt(node, node.expression.expression, node.arguments.nodes[0]!, {
+          conditions: true,
+        }),
+      );
+    return undefined;
+  });
+  expect(results).toEqual([true]);
 });

@@ -25,6 +25,7 @@ import { compilerCrashDiag, isCompilerCrash } from "../diagnostics/crash-site.js
 import type { IrModule, SrcLoc } from "../ir/ir.js";
 import { validateModule } from "../ir/validate.js";
 import { checkContracts } from "../contracts/check.js";
+import { convertInt32MemberStores } from "../ir/int32-members.js";
 import {
   fenceSpeculativeWasiFunctions,
   moduleWasiUnavailableSurface,
@@ -799,6 +800,10 @@ function prepareRound(
     }
     sourceTexts = fe.sourceTexts();
     if (lowered.contracts) {
+      // Int32 object-type members: every store converts with ToInt32, so
+      // the member holds an int32 by construction.
+      if (lowered.contracts.int32Members.length > 0 && lowered.module !== null)
+        lowered.module = convertInt32MemberStores(lowered.module, lowered.contracts.int32Members);
       const checked = checkContracts(lowered.module, lowered.contracts, sourceTexts);
       timing("contracts");
       if (checked.diagnostics.length > 0) return fail(checked.diagnostics);

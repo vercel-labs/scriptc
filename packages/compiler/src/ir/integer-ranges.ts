@@ -236,6 +236,34 @@ export interface IntegerSlotFacts {
    * always throws yields no value. Only modules with int32 array candidates
    * (ir/int32-arrays.ts) set it, so no other program's ranges change. */
   narrowedReads?: boolean;
+  /** A module binding whose only write stores this literal number
+   * (`export const SPACE = 0x20`): a read is that value. */
+  globalLiteral?: (localId: string) => IntegerRange | null;
+  /** A module binding whose only write stores an array of integer literals
+   * (`const xs = [1, 2]`), for a spread `Math.max(...xs)`. */
+  globalArray?: (localId: string) => readonly number[] | null;
+}
+
+/** The integer literals of an array a spread `Math.max(...xs)` /
+ * `Math.min(...xs)` packs into `math.maxArr` / `math.minArr`, or null. */
+function integerArrayItems(
+  e: IrExpr | undefined,
+  slots: IntegerSlotFacts,
+): readonly number[] | null {
+  if (e === undefined) return null;
+  if (e.kind === "varRef") return slots.globalArray?.(e.localId) ?? null;
+  if (e.kind !== "arrayLit" || (e.spreads?.length ?? 0) > 0) return null;
+  const items: number[] = [];
+  for (const element of e.elems) {
+    if (
+      element.kind !== "numLit" ||
+      !Number.isSafeInteger(element.value) ||
+      Object.is(element.value, -0)
+    )
+      return null;
+    items.push(element.value);
+  }
+  return items;
 }
 
 /** A local read, or a numeric local plus or minus an integer literal
@@ -462,6 +490,13 @@ export function analyzeIntegerRangeFacts(
           case "libCall": {
             if (e.fn === "math.imul") return SIGNED;
             if (e.fn === "math.clz32") return { min: 0, max: 32 };
+            if (e.fn === "math.minArr" || e.fn === "math.maxArr") {
+              const items = integerArrayItems(e.args[0], slots);
+              if (items === null || items.length === 0) return null;
+              return e.fn === "math.minArr"
+                ? { min: Math.min(...items), max: Math.min(...items) }
+                : { min: Math.max(...items), max: Math.max(...items) };
+            }
             if ((e.fn === "math.min" || e.fn === "math.max") && e.args.length > 0) {
               const args = e.args.map(value);
               if (args.some((a) => a === null)) return null;
@@ -493,7 +528,7 @@ export function analyzeIntegerRangeFacts(
             if (known) return known;
             if (closed.has(e.localId)) return bound;
             if (!values.has(e.localId) && entry.has(e.localId)) return entry.get(e.localId)!;
-            return boxedRange(e.localId);
+            return boxedRange(e.localId) ?? slots.globalLiteral?.(e.localId) ?? null;
           }
           case "fieldGet":
           case "arrayGet":
@@ -746,7 +781,8 @@ export function analyzeIntegerRangeFacts(
           range = { min: e.value, max: e.value };
         break;
       case "varRef":
-        range = facts.get(e.localId) ?? boxedRange(e.localId);
+        range =
+          facts.get(e.localId) ?? boxedRange(e.localId) ?? slots.globalLiteral?.(e.localId) ?? null;
         break;
       case "assignExpr":
         range = boundedWrite(e.localId, e.value, facts);
@@ -819,7 +855,14 @@ export function analyzeIntegerRangeFacts(
         const args = e.args.map((a) => expr(a, facts));
         if (e.fn === "math.imul") range = SIGNED;
         else if (e.fn === "math.clz32") range = { min: 0, max: 32 };
-        else if (
+        else if (e.fn === "math.minArr" || e.fn === "math.maxArr") {
+          const items = integerArrayItems(e.args[0], slots);
+          if (items !== null && items.length > 0)
+            range =
+              e.fn === "math.minArr"
+                ? { min: Math.min(...items), max: Math.min(...items) }
+                : { min: Math.max(...items), max: Math.max(...items) };
+        } else if (
           (e.fn === "math.min" || e.fn === "math.max") &&
           args.length > 0 &&
           args.every((a) => a !== null)

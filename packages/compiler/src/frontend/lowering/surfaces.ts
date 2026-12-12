@@ -4132,7 +4132,7 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
       kind: "node-builtin",
       name: "process.features",
       fns: ["process.features"],
-      note: "Node's feature flags as booleans that describe the compiled binary: inspector, debug, uv, tls_ocsp, cached_builtins, quic and typescript are false, the others match Node",
+      note: "Node's feature flags as the mutable object Node exposes: inspector, debug, uv, tls_ocsp, cached_builtins, quic and typescript are false, the others match Node",
     },
     {
       id: "node-builtin.process.chdir",

@@ -87,6 +87,9 @@ export interface EarlyLibraryNativeFeatures {
   /** The kept-source read of a record-to-record conversion
    * (scr_record_source_get.c). Absent (false) otherwise. */
   recordSourceGet?: boolean;
+  /** The program reads process.features, so the archive carries the flags
+   * object (scr_process_features.c). Absent (false) otherwise. */
+  processFeatures?: boolean;
   /** A join of an array of strings (scr_arr_join_str.c). Absent (false)
    * otherwise. */
   arrJoinStr?: boolean;

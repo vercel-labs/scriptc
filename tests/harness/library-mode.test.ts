@@ -514,6 +514,25 @@ globals: undefined fenced
     expect(run.stdout).toBe("run: 40000\n".repeat(3));
   });
 
+  test("K4: process.features answers a flag, takes a write, and resets per session", async () => {
+    const { archive, outDir } = await buildLibrary("features", emission);
+    const probe = buildProbe("features", archive, outDir);
+    const run = runProbe(probe);
+    expect(run.signal).toBeNull();
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe(
+      `tls: 1
+quic: 0
+keys: 13
+write: 0
+after write: 0
+second tls: 1
+second quic: 0
+second keys: 13
+`,
+    );
+  });
+
   /* ── K5/K6/K7: the trap channel ──────────────────────────────────────── */
 
   test("K5: a trap delivers to the sink exactly once, host survives", async () => {
@@ -934,16 +953,19 @@ describe("K9: library-mode refusals", () => {
     );
   });
 
-  test("SC4005: process.features as a value", async () => {
-    // The flags object is a gated runtime unit no library archive carries,
-    // so the value form is refused by name instead of leaving the archive
-    // with an undefined symbol.
-    const diags = await refusal(
-      `export function f(): number { return "tls" in process.features ? 1 : 0; }\n`,
-      { exports: [{ export: "f", symbol: "kx_f", params: [], returns: "f64" }] },
+  test("process.features compiles: the archive carries the flags object", async () => {
+    // The flags object is a unit of its own, and the archive's gates now
+    // carry it, so both the value form and a flag read compile and link
+    // instead of refusing by name.
+    await acceptance(
+      `export function f(): number { return "tls" in process.features ? 1 : 0; }\nexport function tls(): boolean { return process.features.tls; }\n`,
+      {
+        exports: [
+          { export: "f", symbol: "kx_f", params: [], returns: "f64" },
+          { export: "tls", symbol: "kx_tls", params: [], returns: "bool" },
+        ],
+      },
     );
-    expect(diags[0]!.code).toBe("SC4005");
-    expect(diags[0]!.message).toContain("process.features as a value");
   });
 
   test("SC4005: process.nextTick refuses instead of leaving an undefined scr_next_tick", async () => {

@@ -63,6 +63,7 @@ export function withLibraryRuntimeFlavors(matrix) {
     // scr_js_wrapper.c, so the library flavors carry the wrapper unit the
     // executable flavors compile.
     "scr_js_wrapper.c",
+    "scr_process_features.c",
   ]);
   const libraryUnits = [
     ...matrix.runtime_units.filter(

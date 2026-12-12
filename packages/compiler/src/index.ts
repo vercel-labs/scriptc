@@ -2854,6 +2854,7 @@ function libraryNativeFeatures(mod: IrModule, backend: "llvm"): EarlyLibraryNati
   // scr_js_wrapper_to_object.
   out.primitiveWrapper = features.primitiveWrapper;
   if (features.recordSourceGet) out.recordSourceGet = true;
+  if (features.processFeatures) out.processFeatures = true;
   if (features.arrJoinStr) out.arrJoinStr = true;
   if (features.dynBuffer) out.dynBuffer = true;
   if (features.dynTier) out.dynTier = true;
@@ -2966,6 +2967,7 @@ async function compileLibraryNative(
   archiveOptions.bigintBytes = features.bigintBytes;
   archiveOptions.dynInvoke = features.dynInvoke;
   if (features.recordSourceGet === true) archiveOptions.recordSourceGet = true;
+  if (features.processFeatures === true) archiveOptions.processFeatures = true;
   if (features.arrJoinStr === true) archiveOptions.arrJoinStr = true;
   if (features.dynBuffer === true) archiveOptions.dynBuffer = true;
   if (features.dynTier === true) archiveOptions.dynTier = true;

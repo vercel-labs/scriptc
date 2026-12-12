@@ -86414,6 +86414,7 @@
           "tests/corpus/process-exit-event.mjs",
           "tests/corpus/process-exit-value-forms.cjs",
           "tests/corpus/process-feature-flags.mjs",
+          "tests/corpus/process-features-writable.mjs",
           "tests/corpus/process-finalization-errors.ts",
           "tests/corpus/process-finalization-order.ts",
           "tests/corpus/process-finalization.ts",
@@ -88387,7 +88388,8 @@
         "tests": [
           "tests/corpus/8856-process-features.ts",
           "tests/corpus/8856-process-features-typed/main.ts",
-          "tests/corpus/process-feature-flags.mjs"
+          "tests/corpus/process-feature-flags.mjs",
+          "tests/corpus/process-features-writable.mjs"
         ]
       },
       "anchorSource": "chapter"
@@ -88410,7 +88412,8 @@
         "tests": [
           "tests/corpus/8856-process-features.ts",
           "tests/corpus/8856-process-features-typed/main.ts",
-          "tests/corpus/process-feature-flags.mjs"
+          "tests/corpus/process-feature-flags.mjs",
+          "tests/corpus/process-features-writable.mjs"
         ]
       },
       "anchorSource": "chapter"
@@ -88433,7 +88436,8 @@
         "tests": [
           "tests/corpus/8856-process-features.ts",
           "tests/corpus/8856-process-features-typed/main.ts",
-          "tests/corpus/process-feature-flags.mjs"
+          "tests/corpus/process-feature-flags.mjs",
+          "tests/corpus/process-features-writable.mjs"
         ]
       },
       "anchorSource": "chapter"
@@ -88461,7 +88465,8 @@
         "tests": [
           "tests/corpus/8856-process-features.ts",
           "tests/corpus/8856-process-features-typed/main.ts",
-          "tests/corpus/process-feature-flags.mjs"
+          "tests/corpus/process-feature-flags.mjs",
+          "tests/corpus/process-features-writable.mjs"
         ]
       },
       "anchorSource": "chapter"
@@ -88484,7 +88489,8 @@
         "tests": [
           "tests/corpus/8856-process-features.ts",
           "tests/corpus/8856-process-features-typed/main.ts",
-          "tests/corpus/process-feature-flags.mjs"
+          "tests/corpus/process-feature-flags.mjs",
+          "tests/corpus/process-features-writable.mjs"
         ]
       },
       "anchorSource": "chapter"
@@ -88507,7 +88513,8 @@
         "tests": [
           "tests/corpus/8856-process-features.ts",
           "tests/corpus/8856-process-features-typed/main.ts",
-          "tests/corpus/process-feature-flags.mjs"
+          "tests/corpus/process-feature-flags.mjs",
+          "tests/corpus/process-features-writable.mjs"
         ]
       },
       "anchorSource": "chapter"
@@ -88535,7 +88542,8 @@
         "tests": [
           "tests/corpus/8856-process-features.ts",
           "tests/corpus/8856-process-features-typed/main.ts",
-          "tests/corpus/process-feature-flags.mjs"
+          "tests/corpus/process-feature-flags.mjs",
+          "tests/corpus/process-features-writable.mjs"
         ]
       },
       "anchorSource": "chapter"
@@ -88563,7 +88571,8 @@
         "tests": [
           "tests/corpus/8856-process-features.ts",
           "tests/corpus/8856-process-features-typed/main.ts",
-          "tests/corpus/process-feature-flags.mjs"
+          "tests/corpus/process-feature-flags.mjs",
+          "tests/corpus/process-features-writable.mjs"
         ]
       },
       "anchorSource": "chapter"
@@ -88591,7 +88600,8 @@
         "tests": [
           "tests/corpus/8856-process-features.ts",
           "tests/corpus/8856-process-features-typed/main.ts",
-          "tests/corpus/process-feature-flags.mjs"
+          "tests/corpus/process-feature-flags.mjs",
+          "tests/corpus/process-features-writable.mjs"
         ]
       },
       "anchorSource": "chapter"
@@ -88619,7 +88629,8 @@
         "tests": [
           "tests/corpus/8856-process-features.ts",
           "tests/corpus/8856-process-features-typed/main.ts",
-          "tests/corpus/process-feature-flags.mjs"
+          "tests/corpus/process-feature-flags.mjs",
+          "tests/corpus/process-features-writable.mjs"
         ]
       },
       "anchorSource": "chapter"
@@ -88647,7 +88658,8 @@
         "tests": [
           "tests/corpus/8856-process-features.ts",
           "tests/corpus/8856-process-features-typed/main.ts",
-          "tests/corpus/process-feature-flags.mjs"
+          "tests/corpus/process-feature-flags.mjs",
+          "tests/corpus/process-features-writable.mjs"
         ]
       },
       "anchorSource": "chapter"

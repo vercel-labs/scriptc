@@ -15,24 +15,36 @@ static void scr_features_object_cleanup(void) {
   scr_features_object = NULL;
 }
 
-/* Node's process.features keys in Node's order (lib/internal/bootstrap/
- * node.js) with the values that are true of a compiled binary; the
- * lowering's PROCESS_FEATURES table answers member reads from the same
- * values and says why each one holds.
- *
- * The object cannot be changed: every flag is a data property that is
- * neither writable nor configurable, and the object takes no new keys. A
- * member read (`process.features.tls`) is compiled as a constant, so a
- * write the object accepted would leave the read stale; under Node nine of
- * the flags are writable and a program may add keys of its own. A write
- * therefore throws the TypeError of a frozen object, and the constants
- * stay true of the object. */
+/* The four getter-backed flags answer Node's fixed values: there are no
+ * JavaScript builtins to code-cache, require() of an ES module compiles and
+ * runs, there is no QUIC implementation, and the binary cannot load
+ * TypeScript source at run time. Node defines these as getters too, so a
+ * write to one throws the TypeError it throws. */
+static ScrDyn *scr_features_getter_true(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
+  (void)clo;
+  (void)args;
+  (void)argc;
+  return scr_dyn_new_bool(true);
+}
+
+static ScrDyn *scr_features_getter_false(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
+  (void)clo;
+  (void)args;
+  (void)argc;
+  return scr_dyn_new_bool(false);
+}
+
+/* Node's process.features: its own keys in its order (lib/internal/bootstrap/
+ * node.js), nine of them writable data properties a program may overwrite or
+ * delete, the other four getters that describe the build. A flag that
+ * describes the build answers what is linked here, and one that describes a
+ * capability answers whether the runtime carries it. */
 ScrDyn *scr_process_features(void) {
   if (!scr_features_object) {
     static const struct {
       const char *name;
       bool value;
-    } flags[] = {
+    } writable[] = {
         {"inspector", false},
         {"debug", false},
         {"uv", false},
@@ -42,18 +54,28 @@ ScrDyn *scr_process_features(void) {
         {"tls_ocsp", false},
         {"tls", true},
         {"openssl_is_boringssl", false},
-        {"cached_builtins", false},
-        {"require_module", true},
-        {"quic", false},
-        {"typescript", false},
+    };
+    static const struct {
+      const char *name;
+      const char *getter_name;
+      bool value;
+    } getters[] = {
+        {"cached_builtins", "get cached_builtins", false},
+        {"require_module", "get require_module", true},
+        {"quic", "get quic", false},
+        {"typescript", "get", false},
     };
     scr_features_object = scr_dyn_new_obj();
-    for (size_t i = 0; i < sizeof flags / sizeof flags[0]; i++) {
-      scr_dyn_obj_set(scr_features_object, flags[i].name, strlen(flags[i].name),
-                      scr_dyn_new_bool(flags[i].value));
-      scr_dyn_obj_set_attrs_at(scr_features_object, i, false, true, false);
+    for (size_t i = 0; i < sizeof writable / sizeof writable[0]; i++)
+      scr_dyn_obj_set(scr_features_object, writable[i].name, strlen(writable[i].name),
+                      scr_dyn_new_bool(writable[i].value));
+    for (size_t i = 0; i < sizeof getters / sizeof getters[0]; i++) {
+      ScrDynThunk thunk =
+          getters[i].value ? &scr_features_getter_true : &scr_features_getter_false;
+      ScrDyn *getter =
+          scr_dyn_new_func(scr_closure_new(NULL, 0), thunk, 0, "native:function", getters[i].getter_name);
+      scr_dyn_obj_set_accessor(scr_features_object, getters[i].name, strlen(getters[i].name), getter, NULL);
     }
-    scr_features_object->non_extensible = true;
     scr_atexit(&scr_features_object_cleanup);
   }
   return scr_dyn_retain(scr_features_object);

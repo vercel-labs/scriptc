@@ -1,0 +1,19 @@
+{
+  "profile_format": 1,
+  "name": "conformance-features",
+  "entry": "lib.ts",
+  "emission": "llvm",
+  "abi": {
+    "prefix": "kf_",
+    "init_symbol": "kf_init",
+    "sink_register_symbol": "kf_set_panic_sink",
+    "collect_symbol": "kf_collect",
+    "result_reset_symbol": null
+  },
+  "exports": [
+    { "export": "tlsFlag", "symbol": "kf_tls_flag", "params": [], "returns": "bool" },
+    { "export": "quicFlag", "symbol": "kf_quic_flag", "params": [], "returns": "bool" },
+    { "export": "flagKeys", "symbol": "kf_flag_keys", "params": [], "returns": "f64" },
+    { "export": "clearTls", "symbol": "kf_clear_tls", "params": [], "returns": "bool" }
+  ]
+}

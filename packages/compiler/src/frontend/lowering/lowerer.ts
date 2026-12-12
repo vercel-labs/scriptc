@@ -9360,19 +9360,18 @@ export class Lowerer {
     return this.facts.classProtocols().islandOrigin(expr);
   }
 
-  /** A record view a Map or Set answers: it keeps protocol identity but
-   * calls the collection's own methods, never a stored member. */
-  classCollectionView(type: ts.Type): boolean {
-    return this.verifyProtocol("collectionView", type, (protocols) =>
-      protocols.collectionView(type),
-    );
+  /** A structural view backed by a runtime collection or checked-dynamic host
+   * object: it keeps checked identity and dispatches directly on the runtime
+   * object rather than through class-protocol wrappers. */
+  classRuntimeView(type: ts.Type): boolean {
+    return this.verifyProtocol("runtimeView", type, (protocols) => protocols.runtimeView(type));
   }
 
   /** The round's shared class protocol index (lowering-facts.ts): a pure
    * analysis of (checker, moduleOrder). With SCRIPTC_LOWERING_FACTS_VERIFY
    * this Lowerer builds its own index and every answer is compared. */
   private verifyProtocol(
-    query: "usesCheckedIdentity" | "collectionView",
+    query: "usesCheckedIdentity" | "runtimeView",
     type: ts.Type,
     ask: (protocols: ClassProtocols) => boolean,
   ): boolean {

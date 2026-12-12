@@ -22793,13 +22793,14 @@ static ScrDyn *scr_dyn_obj_read_receiver(const ScrDyn *d, const char *key, size_
        * mutation by the fences below, so its table never gains a property
        * this walk could miss. Reflection and writes stay fenced. */
       /* `__proto__` is an accessor on the prototype itself, not a member
-       * the chain tables carry: read on the prototype directly its getter
-       * answers the receiver's own prototype, which is null. Reads through
-       * any other receiver never reach this arm with a null answer — their
-       * getter answers the receiver's prototype through the inherited
-       * machinery below. */
-      if (key_len == 9 && memcmp(key, "__proto__", 9) == 0 && receiver == scr_builtin_object_prototype)
-        return scr_dyn_retain(scr_dyn_new_null());
+       * the chain tables carry: wherever the chain ends here — a direct
+       * read or Reflect.get with a receiver of its own — the getter
+       * answers the receiver's prototype, which for the prototype itself
+       * is null. */
+      if (key_len == 9 && memcmp(key, "__proto__", 9) == 0) {
+        const ScrDyn *proto = receiver == scr_builtin_object_prototype ? NULL : scr_dyn_proto_next(receiver);
+        return proto != NULL ? scr_dyn_retain((ScrDyn *)proto) : scr_dyn_retain(scr_dyn_new_null());
+      }
       ScrStr *name = scr_str_new(key, key_len);
       if (scr_dyn_object_proto_name(name)) {
         ScrDyn *member = scr_dyn_inherited_lookup(d, name);

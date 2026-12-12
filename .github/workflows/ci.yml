@@ -727,7 +727,7 @@ jobs:
   tests:
     needs: [validation_scope, lanes, queue_plan, native_linux]
     if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.linux == 'true' }}
-    name: test (Linux, ${{ matrix.flavor }}, ${{ matrix.shard }}/${{ matrix.flavor == 'san' && '30' || '20' }})
+    name: test (Linux, ${{ matrix.flavor }}, ${{ matrix.shard }}/${{ matrix.flavor == 'san' && '60' || '20' }})
     # The full suite runs on Linux x64, whose hosted runners start without the
     # macOS queue. tests_macos keeps the darwin clang/libc oracles.
     runs-on: ubuntu-24.04
@@ -738,17 +738,17 @@ jobs:
       fail-fast: false
       matrix:
         # The queue runs the plain flavor only; its shards come from queue_plan. A push to main runs the sanitized
-        # flavor only, which is what the queue leaves out. A full run runs both over all thirty slices, of which the
+        # flavor only, which is what the queue leaves out. A full run runs both over all sixty slices, of which the
         # plain flavor keeps twenty.
         flavor: ${{ needs.lanes.outputs.queue == 'true' && fromJSON('["plain"]') || needs.lanes.outputs.post == 'true' && fromJSON('["san"]') || fromJSON('["plain", "san"]') }}
-        # The sanitized shards are this lane's long pole: with twenty slices
-        # they run 33 to 43 minutes of tests each, against the plain lane's
-        # 20. Thirty slices cut each sanitized shard's share of the corpus to
-        # two thirds. The corpus programs and side-queue files are balanced by
-        # measured cost, and the case-split harnesses by their cost tables
-        # (tests/harness/shard.ts); every shard's union still runs every case
-        # exactly once.
-        shard: ${{ needs.lanes.outputs.queue == 'true' && fromJSON(needs.queue_plan.outputs.plain_shards) || fromJSON('[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]') }}
+        # The sanitized shards are this lane's long pole: with thirty slices
+        # each ran 44.5 minutes at the median and 62.1 at the longest on the
+        # 0.5.1 release run. Sixty slices halve each sanitized shard's share;
+        # the plain lane keeps twenty. The corpus programs and side-queue
+        # files are balanced by measured cost, and the case-split harnesses by
+        # their cost tables (tests/harness/shard.ts); every shard's union still
+        # runs every case exactly once.
+        shard: ${{ needs.lanes.outputs.queue == 'true' && fromJSON(needs.queue_plan.outputs.plain_shards) || fromJSON('[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60]') }}
         exclude:
           # Plain keeps twenty: only the sanitized flavor is sharded further.
           - { flavor: plain, shard: 21 }
@@ -761,12 +761,44 @@ jobs:
           - { flavor: plain, shard: 28 }
           - { flavor: plain, shard: 29 }
           - { flavor: plain, shard: 30 }
+          - { flavor: plain, shard: 31 }
+          - { flavor: plain, shard: 32 }
+          - { flavor: plain, shard: 33 }
+          - { flavor: plain, shard: 34 }
+          - { flavor: plain, shard: 35 }
+          - { flavor: plain, shard: 36 }
+          - { flavor: plain, shard: 37 }
+          - { flavor: plain, shard: 38 }
+          - { flavor: plain, shard: 39 }
+          - { flavor: plain, shard: 40 }
+          - { flavor: plain, shard: 41 }
+          - { flavor: plain, shard: 42 }
+          - { flavor: plain, shard: 43 }
+          - { flavor: plain, shard: 44 }
+          - { flavor: plain, shard: 45 }
+          - { flavor: plain, shard: 46 }
+          - { flavor: plain, shard: 47 }
+          - { flavor: plain, shard: 48 }
+          - { flavor: plain, shard: 49 }
+          - { flavor: plain, shard: 50 }
+          - { flavor: plain, shard: 51 }
+          - { flavor: plain, shard: 52 }
+          - { flavor: plain, shard: 53 }
+          - { flavor: plain, shard: 54 }
+          - { flavor: plain, shard: 55 }
+          - { flavor: plain, shard: 56 }
+          - { flavor: plain, shard: 57 }
+          - { flavor: plain, shard: 58 }
+          - { flavor: plain, shard: 59 }
+          - { flavor: plain, shard: 60 }
     env:
       # Capped workers: the shared runner's cores oversubscribe under the
       # corpus compile fan-out, and vitest's worker RPC times out ("Timeout
       # calling onTaskUpdate") with every test green — the same contention
-      # artifact the harness README documents for local parallel suites.
-      SCRIPTC_TEST_WORKERS: "4"
+      # artifact the harness README documents for local parallel suites. The
+      # sanitized lane runs sixty shards with two corpus workers and one side
+      # worker, so it no longer oversubscribes; the plain lane keeps four.
+      SCRIPTC_TEST_WORKERS: ${{ matrix.flavor == 'san' && '3' || '4' }}
       # san = ASan + RC audit over the same suite; anything but "1" is plain.
       SCRIPTC_SAN: ${{ matrix.flavor == 'san' && '1' || '' }}
       # Match macOS, where Apple ASan has no LeakSanitizer: the RC audit owns
@@ -783,7 +815,7 @@ jobs:
       # once. vitest's own --shard is FILE-granular and cannot split these
       # monster files (differential.test.ts alone is ~9 min sequential), hence
       # the case-sharded steps below.
-      SCRIPTC_TEST_SHARD: ${{ matrix.shard }}/${{ matrix.flavor == 'san' && '30' || '20' }}
+      SCRIPTC_TEST_SHARD: ${{ matrix.shard }}/${{ matrix.flavor == 'san' && '60' || '20' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:

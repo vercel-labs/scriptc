@@ -1,0 +1,75 @@
+// Array destructuring walks the array ITERATOR, which latches: a step that
+// finds its index past the end answers undefined for every later position,
+// however much an earlier default's side effects grew the source. A
+// positional read would see the grown array instead — a default that pushes
+// to the source must not surface at a later position.
+
+function push(xs: string[], v: string): string {
+  xs.push(v);
+  return v;
+}
+
+// The default grows an empty source: the position after it is undefined,
+// even though the source now holds one element.
+const grown: string[] = [];
+const [first = push(grown, "a"), second] = grown;
+console.log(first, second, grown.join(","), grown.length);
+
+// Growing past the next position's index does not feed that position
+// either, and a later DEFAULT still fires (JS binds undefined there).
+const twice: string[] = [];
+const [x = (twice.push("1"), twice.push("2"), "d"), y = "e"] = twice;
+console.log(x, y, twice.join(","), twice.length);
+
+// The rest tail drains what the iterator yielded — nothing, once done.
+const tailSource: string[] = [];
+const [head = push(tailSource, "h"), ...tail] = tailSource;
+console.log(head, JSON.stringify(tail), tailSource.length);
+
+// A source that already holds the position keeps the element and never
+// runs the default, so the positions after it read normally.
+const present: string[] = ["p"];
+const [p1 = push(present, "unused"), p2 = push(present, "p2")] = present;
+console.log(p1, p2, present.join(","), present.length);
+
+// Destructuring ASSIGNMENT reads the same way.
+let q1 = "";
+let q2: string | undefined = "kept";
+const assigned: string[] = [];
+[q1 = push(assigned, "q"), q2] = assigned;
+console.log(q1, q2, assigned.length);
+
+// A member target's default grows the source between the reads too.
+interface Box {
+  v: string;
+  w: string | undefined;
+}
+const box: Box = { v: "", w: "kept" };
+const memberSource: string[] = [];
+[box.v = push(memberSource, "m"), box.w] = memberSource;
+console.log(box.v, box.w, memberSource.length);
+
+// A nested pattern's default grows the source it is destructured from, and
+// the outer position after it stays undefined.
+const nestedSource: string[] = [];
+const [[n1 = push(nestedSource, "n"), n2] = []] = [nestedSource];
+console.log(n1, n2, nestedSource.length);
+
+// A loop head's pattern latches per iteration.
+const lists: string[][] = [[], ["l"]];
+for (const [m1 = push(lists[0]!, "z"), m2] of lists) console.log(m1, m2, lists[0]!.length);
+
+// Pure defaults cannot grow the source and keep reading positions as they
+// are.
+const pureSource: number[] = [7];
+const [n3 = 1, n4 = 2, n5] = pureSource;
+console.log(n3, n4, n5);
+
+// An explicitly undefined element shares the default's arm and the latch.
+const holes: (string | undefined)[] = [undefined];
+const [u1 = push2(holes), u2] = holes;
+function push2(xs: (string | undefined)[]): string {
+  xs.push("u");
+  return "u";
+}
+console.log(u1, u2, holes.length);

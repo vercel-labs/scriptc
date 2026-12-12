@@ -4,6 +4,7 @@ All notable changes to scriptc will be documented in this file.
 
 ## Unreleased
 
+- **Array destructuring:** a default that pushes to the source array no longer surfaces at a later position. Array destructuring walks the array iterator, which answers `undefined` for every later position once a step finds the index past the end, so `const [a = (xs.push("a"), "a"), b] = xs` binds `undefined` for `b` as Node.js does. A pattern whose earlier element cannot run program code keeps its plain reads.
 - **TypeScript parity:**
   - An enum declared in the `.d.mts`, `.d.ts` or `.d.cts` beside the JavaScript module that implements it is typed from its declaration and read from that module at run time: `proto.History.Kind.FULL` through an exported `declare namespace` answers the value the module exports instead of compiling to `ReferenceError: Kind is not defined`, and the enum object reads as a value (`Object.values`, a parameter, a binding), as it does under Node. The enum must be declared in that companion itself and reachable through a binding the module exports as a value, whether the declaration carries `export` or the name reaches an export list (`export { listed }`); a namespace the module names `global` is an ordinary export, while a `declare global` augmentation is not part of the module's exports, and a companion that only re-exports the declaration from a types-only file does not route the read.
 

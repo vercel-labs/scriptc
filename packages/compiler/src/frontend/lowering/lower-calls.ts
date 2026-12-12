@@ -1399,6 +1399,11 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
     ts.isPropertyAccessExpression(expr.expression) &&
     (expr.questionDotToken || expr.expression.questionDotToken)
   ) {
+    // The native clock has a call lowering, not a method value to guard.
+    if (expr.expression.name.text === "now") {
+      const clock = lowerPerfHooksCall(lowerer, expr, expr.expression);
+      if (clock) return clock;
+    }
     const captured = lowerErrorCaptureStackTraceCall(lowerer, expr, expr.expression);
     if (captured) return captured;
   }

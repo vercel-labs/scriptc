@@ -36,6 +36,7 @@ import {
   uvMetricsShape,
 } from "../../type-mapper.js";
 import { builtinImportOf } from "./module-bindings.js";
+import { programMayWriteGlobalName } from "../global-object-writes.js";
 import { nullishBranches } from "../lower-exprs.js";
 import { nullishReadTypeError } from "../primitive-throws.js";
 import { lowerOptionalArgument } from "../optional-arguments.js";
@@ -130,12 +131,18 @@ export function lowerPerfHooksCall(
   expr: ts.CallExpression,
   access: ts.PropertyAccessExpression,
 ): IrExpr | null {
-  if (access.questionDotToken) return null;
+  if (access.questionDotToken && access.name.text !== "now") return null;
   const loc = locOf(expr);
   if (access.name.text === "timerify" && isPerfHooksPerformanceExpr(lowerer, access.expression)) {
     return lowerTimerifyCall(lowerer, expr, loc);
   }
   if (access.name.text === "now" && isPerfHooksPerformanceExpr(lowerer, access.expression)) {
+    if (
+      (access.questionDotToken || expr.questionDotToken) &&
+      lowerer.isStdlibGlobal(access.expression, "performance") &&
+      programMayWriteGlobalName(lowerer, "performance", access)
+    )
+      return null;
     // performance.now takes no arguments and ignores what it is given, but
     // a call's arguments still evaluate, in source order, before the clock
     // reads (a JavaScript source can spell them; the declarations cannot).

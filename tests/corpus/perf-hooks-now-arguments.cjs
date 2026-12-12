@@ -31,3 +31,11 @@ console.log(typeof clock(), clock() >= 0);
 console.log(performance.now.name, performance.now.length, performance.now() >= t);
 console.log(performance.timeOrigin > 0, Number.isFinite(performance.timeOrigin));
 console.log(performance.timeOrigin === performance.timeOrigin);
+
+const optional = globalThis?.performance?.now(arg("six", 6)) ?? -1;
+const imported = performance?.now?.();
+console.log(optional >= t, imported >= optional, imported < 120000, order.join(","));
+function readClock(globalThis) {
+  return globalThis?.performance?.now() ?? "absent";
+}
+console.log(readClock({ performance: { now: () => 42 } }), readClock({}), readClock(null));

@@ -21,7 +21,7 @@ async function llvmOf(source: string): Promise<string> {
   }
 }
 
-test("dynCheck for a record with callable fields emits scr_dyn_bind on handle sources", async () => {
+test("dynCheck for a record with callable fields emits an inert bound adapter on handle sources", async () => {
   const ll = await llvmOf(`
 interface ErasedReader {
   read(): Promise<{ done: boolean }>;
@@ -32,10 +32,13 @@ export function convert(raw: unknown): ErasedReader {
 }
 console.log(typeof convert);
 `);
-  expect(ll).toContain("@scr_dyn_bind");
+  expect(ll).toContain("@sc_dcbf_");
+  expect(ll).toContain("@sc_dfab_");
+  expect(ll).toContain("@scr_dyn_this_push_dyn");
+  expect(ll).not.toContain("@scr_dyn_bind");
 });
 
-test("dynCheck for a data-only record emits no scr_dyn_bind", async () => {
+test("dynCheck for a data-only record emits no bound handle adapter", async () => {
   const ll = await llvmOf(`
 interface PlainData {
   name: string;
@@ -46,5 +49,6 @@ export function convert(raw: unknown): PlainData {
 }
 console.log(typeof convert);
 `);
-  expect(ll).not.toContain("@scr_dyn_bind");
+  expect(ll).not.toContain("@sc_dcbf_");
+  expect(ll).not.toContain("@sc_dfab_");
 });

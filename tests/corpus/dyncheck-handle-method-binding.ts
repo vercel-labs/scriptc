@@ -59,6 +59,23 @@ async function main() {
   await consumeErased(plain);
 
   readHeadersErased(new Headers({ "x-init": "yes" }));
+
+  const proxied = new Headers({ "x-init": "yes" }) as unknown as Record<string, unknown>;
+  proxied.has = new Proxy(
+    function hasProxy(_name: string): boolean {
+      return true;
+    },
+    {
+      get(target, prop, receiver) {
+        if (prop === "length" || prop === "name") {
+          throw new Error(`unexpected ${String(prop)} read`);
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    },
+  );
+  const proxiedView = proxied as unknown as ErasedHeaders;
+  console.log("proxied:", proxiedView.has("anything"), proxiedView.get("x-init"));
 }
 
 main();

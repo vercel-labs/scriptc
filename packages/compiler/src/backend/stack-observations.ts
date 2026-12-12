@@ -39,6 +39,30 @@ const STACK_READS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   // heading and then captures the frames, so its program keeps them too.
   "console.instTraceArgs",
   "util.getCallSites",
+  // util.inspect, util.format and the console channels render an error by
+  // its captured stack (Node's formatError); an error reaching any of them
+  // is a stack reader, a caught or dynamic value included.
+  "insp.error",
+  "insp.errorCause",
+  "insp.dyn",
+  "insp.dynS",
+  "insp.inspect",
+  "insp.inspectDir",
+  "insp.format",
+  "insp.formatSnapshot",
+  "insp.formatWithOptions",
+  // The remaining renderers that inspect an error: %o's showHidden walk,
+  // %s of a checked-dynamic value, and the runtime formatter a format
+  // string picked at run time takes.
+  "insp.dynHidden",
+  "insp.dynFormatS",
+  "insp.formatList",
+  // Renderers reached through a function value: util.inspect held in a
+  // variable or passed as a callback, and a Console's output method bound
+  // to an instance or to the global console.
+  "insp.inspectFunction",
+  "console.bind",
+  "console.native",
 ]);
 
 /** Intrinsics that read a captured stack trace: console.trace prints the

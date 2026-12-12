@@ -1008,6 +1008,11 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       emitter.declare(`declare zeroext i1 @scr_map_delete_str(ptr, ptr)`);
       const t = B.tmp();
       B.line(`${t} = call zeroext i1 @scr_map_delete_str(ptr ${ovf}, ptr ${key.name})`);
+      // A record that kept its checked source holds the same entries in
+      // its source view; drop the key there too or a later dynamic view
+      // restores it.
+      emitter.declare(`declare void @scr_record_source_forget(ptr, ptr)`);
+      B.line(`call void @scr_record_source_forget(ptr ${obj.name}, ptr ${key.name})`);
       break;
     }
     case "recordKeySet": {

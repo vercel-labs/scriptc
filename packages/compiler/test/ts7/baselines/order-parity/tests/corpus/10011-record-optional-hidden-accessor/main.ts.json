@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/10011-record-optional-hidden-accessor/hidden.mjs",
+  "<repo>/tests/corpus/10011-record-optional-hidden-accessor/main.ts"
+ ],
+ "diags": []
+}

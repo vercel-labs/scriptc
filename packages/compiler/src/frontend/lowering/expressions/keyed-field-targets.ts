@@ -407,6 +407,7 @@ export function runtimeKeyPatternRead(
   source: IrExpr,
   out: IrStmt[],
   loc: SrcLoc,
+  keySink?: IrExpr[],
 ): IrExpr | null {
   const save = (value: IrExpr, name: string): IrExpr => {
     const local = lowerer.declareHiddenLocal(name, value.type);
@@ -430,6 +431,7 @@ export function runtimeKeyPatternRead(
       },
       "%patternKey",
     );
+    keySink?.push(key);
     return { kind: "dynKeyGet", value: lowerer.coerceToExpected(source, DYN), key, type: DYN, loc };
   }
   if (source.type.kind !== "record") return null;
@@ -445,6 +447,7 @@ export function runtimeKeyPatternRead(
         : lowerer.withUndefinedArmOf(shape.indexValue);
     if (!type) return null;
     const key = save(raw, "%patternKey");
+    keySink?.push(key);
     return { kind: "recordKeyGet", obj: source, shapeId, key, type, loc };
   }
   const keys = literalFieldKeys(lowerer, keyNode);
@@ -453,13 +456,15 @@ export function runtimeKeyPatternRead(
   if (!keys || !first || fields!.some((f) => !f || !typeEquals(f.type, first.type))) return null;
   const raw = lowerer.lowerExpr(keyNode);
   if (raw.type.kind !== "string") return null;
+  const patternKey = save(raw, "%patternKey");
+  keySink?.push(patternKey);
   const target: KeyedFieldTarget = {
     container: "recordKeyed",
     obj: source,
     shapeId,
     field: keys[0]!,
     keys,
-    key: save(raw, "%patternKey"),
+    key: patternKey,
     fieldType: first.type,
   };
   return keyedFieldRead(lowerer, target, loc, true);

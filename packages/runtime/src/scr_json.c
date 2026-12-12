@@ -7127,6 +7127,8 @@ static ScrDyn *scr_dyn_own_descriptor_or_null(const ScrDyn *source, const ScrStr
  * of the record (a spread, a rest binding) copies the field as any other.
  * Out of line: the callers are linked by most programs and run this for
  * none of their records. */
+static void scr_json_delete_member(ScrDyn *object, const ScrStr *key);
+
 static __attribute__((noinline)) void scr_record_source_hide(ScrDyn *view, const char *key,
                                                             size_t key_len) {
   ScrDynEntry *entry = scr_dyn_find_entry(view, key, key_len);
@@ -7139,23 +7141,57 @@ static __attribute__((noinline)) void scr_record_source_hide(ScrDyn *view, const
  * the declared ones in another order than the record serializes them, or
  * holds a declared one as a non-enumerable data property: the record has
  * no place for that attribute, so the view's entry for the key keeps it
- * (scr_record_source_hide). Borrows both. */
-void scr_record_source_note(void *rec, const ScrDyn *src, const char *const *names,
-                            const size_t *lens, size_t count) {
+ * (scr_record_source_hide). A NULL table marks an index-signature shape,
+ * whose map already holds every own key: there the source is kept only for
+ * a member attribute the map cannot hold (non-enumerable or accessor).
+ * Borrows both. */
+static void scr_record_source_note_dyn(void *rec, const ScrDyn *src, const char *const *names,
+                                       const size_t *lens, size_t count) {
   if (!rec || !src || src->kind != SCR_DYN_OBJ || src->v.obj.source_identity) return;
   ScrRecordSource probe = { rec, NULL, (const char *)names, (const char *)lens,
                             sizeof *names, sizeof *lens, count };
+  /* A record's address may reuse one whose entry outlived it: a release
+   * that ran with an exception pending can skip the dispose observer, and
+   * the next record of the same size lands there. The entry then describes
+   * the old record's source (a symbol, a hidden key), not this one. */
+  ScrRecordSource *stale = scr_record_source_find(rec);
+  if (stale) scr_record_source_drop(stale);
   bool keep = false;
   size_t next = 0;
-  for (size_t i = 0; i < src->v.obj.len && !keep; i++) {
-    const ScrDynProp entry_prop = scr_dyn_obj_prop_at(src, i);
-    const ScrDynProp *entry = &entry_prop;
-    size_t index = scr_record_source_index(&probe, entry->key, entry->key_len);
-    /* A declared accessor has no native field form: the record keeps the
-     * source so the conversion can tell adoption to refuse it. */
-    keep = index == count || index < next || !entry->enumerable ||
-           (entry->accessor && index < count);
-    next = index + 1;
+  if (!names) {
+    /* An index-signature record (no declared-field table) captures every
+     * own string key in its overflow map, in the source's own order, so
+     * the source view is needed only for an attribute the map cannot
+     * hold: a non-enumerable or accessor member, which Object.keys,
+     * URLSearchParams and the serializer must still filter. */
+    for (size_t i = 0; i < src->v.obj.len && !keep; i++) {
+      const ScrDynProp entry_prop = scr_dyn_obj_prop_at(src, i);
+      const ScrDynProp *entry = &entry_prop;
+      keep = !entry->enumerable || entry->accessor;
+    }
+  } else {
+    for (size_t i = 0; i < src->v.obj.len && !keep; i++) {
+      const ScrDynProp entry_prop = scr_dyn_obj_prop_at(src, i);
+      const ScrDynProp *entry = &entry_prop;
+      size_t index = scr_record_source_index(&probe, entry->key, entry->key_len);
+      /* A declared accessor has no native field form: the record keeps the
+       * source so the conversion can tell adoption to refuse it. */
+      keep = index == count || index < next || !entry->enumerable ||
+             (entry->accessor && index < count);
+      next = index + 1;
+    }
+  }
+  /* An own ENUMERABLE symbol-keyed member is part of the object Node has:
+   * the record's view keeps it (and the URLSearchParams record branch
+   * rejects it, as Node does). A non-enumerable symbol key is invisible to
+   * every key walk and needs no view. */
+  if (!keep) {
+    ScrDyn *symbols = scr_dyn_get_own_property_symbols(src);
+    for (size_t i = 0; i < symbols->v.arr.len && !keep; i++) {
+      ScrDynProp prop;
+      keep = scr_dyn_own_symbol_prop(src, symbols->v.arr.items[i], &prop) && prop.enumerable;
+    }
+    scr_dyn_release(symbols);
   }
   if (!keep) return;
   ScrDyn *view = scr_dyn_new_obj();
@@ -7167,7 +7203,11 @@ void scr_record_source_note(void *rec, const ScrDyn *src, const char *const *nam
       /* The placeholder keeps the source member's enumerability: a
        * non-enumerable declared member, accessor or data, stays hidden. */
       if (!entry->enumerable) scr_record_source_hide(view, entry->key, entry->key_len);
-    } else if (!entry->accessor && entry->writable && entry->enumerable && entry->configurable) {
+    } else if (!entry->accessor && entry->enumerable) {
+      /* A plain enumerable member enters the private view by an ordinary
+       * store: the view is this record's own copy, and its entries stay
+       * removable even when the source was frozen (a frozen source's
+       * attributes describe the source, not this view). */
       scr_dyn_obj_set(view, entry->key, entry->key_len, scr_dyn_retain(entry->value));
     } else {
       ScrStr *name = scr_str_new(entry->key, entry->key_len);
@@ -7180,8 +7220,75 @@ void scr_record_source_note(void *rec, const ScrDyn *src, const char *const *nam
       scr_str_release(name);
     }
   }
+  /* The enumerable symbol-keyed members ride on the view: a dynamic copy
+   * of the record (spread, the URLSearchParams record branch) sees them as
+   * Node's own object answers them. */
+  ScrDyn *source_symbols = scr_dyn_get_own_property_symbols(src);
+  for (size_t i = 0; i < source_symbols->v.arr.len; i++) {
+    ScrDyn *symbol = source_symbols->v.arr.items[i];
+    ScrDynProp prop;
+    if (!scr_dyn_own_symbol_prop(src, symbol, &prop) || !prop.enumerable || prop.accessor) continue;
+    scr_dyn_symbol_key_set(view, symbol, scr_dyn_retain(prop.value));
+  }
+  scr_dyn_release(source_symbols);
   probe.view = view;
   scr_record_source_put(&probe);
+}
+
+/* A typed delete on a record that kept its source forgets the key in that
+ * source too: the next dynamic view is merged from the kept source and
+ * would otherwise restore a key the record no longer has. */
+void scr_record_source_forget(void *rec, const ScrStr *key) {
+  if (!rec || !key) return;
+  ScrRecordSource *source = scr_record_source_find(rec);
+  if (!source || !source->view) return;
+  scr_json_delete_member(source->view, key);
+}
+
+/* Records the source of a checked record. A TYPED REF source (a live
+ * record capsule) is materialized first: its view carries the record's own
+ * keys with the attributes the kept source holds (the first view merges
+ * it), and a record VIEW's view enumerates the viewed object's keys. */
+void scr_record_source_note(void *rec, const ScrDyn *src, const char *const *names,
+                            const size_t *lens, size_t count) {
+  ScrDyn *materialized = NULL;
+  const ScrDyn *view = src;
+  if (src && src->kind == SCR_DYN_PROXY) {
+    /* A proxy answers its own keys and attributes through its traps: the
+     * note reads a snapshot built from each declared property's descriptor
+     * (getOwnPropertyDescriptor is proxy-aware), so a member the proxy
+     * reports non-enumerable stays hidden in the copy. */
+    ScrDyn *snap = scr_dyn_new_obj();
+    if (names) {
+      for (size_t i = 0; i < count; i++) {
+        ScrStr *name = scr_str_new(names[i], lens[i]);
+        ScrDyn *key = scr_dyn_new_str(name);
+        ScrDyn *desc = scr_dyn_get_own_property_descriptor((ScrDyn *)src, key);
+        if (desc != NULL && desc->kind != SCR_DYN_UNDEF) {
+          ScrDyn *defined = scr_dyn_define_property(snap, key, desc);
+          scr_dyn_release(defined);
+        }
+        scr_dyn_release(desc);
+        scr_dyn_release(key);
+        scr_str_release(name);
+        if (scr_exc_pending()) {
+          scr_dyn_release(snap);
+          return;
+        }
+      }
+    }
+    materialized = snap;
+    view = snap;
+  } else if (src && src->kind == SCR_DYN_TYPED_REF) {
+    materialized = scr_dyn_typed_ref_materialize(src);
+    if (scr_exc_pending()) {
+      if (materialized) scr_dyn_release(materialized);
+      return;
+    }
+    view = materialized;
+  }
+  scr_record_source_note_dyn(rec, view, names, lens, count);
+  if (materialized) scr_dyn_release(materialized);
 }
 
 void scr_record_source_spread(void *dst, const void *src, const char *const *names,
@@ -7387,10 +7494,10 @@ static ScrDyn *scr_record_source_merge(const ScrRecordSource *source, const ScrD
     ScrDyn *value = scr_dyn_obj_get(fresh, entry->key, entry->key_len);
     if (value) {
       scr_dyn_obj_set(out, entry->key, entry->key_len, scr_dyn_retain(value));
-      /* A hidden declared key stays hidden across refreshes. (The fresh
-       * snapshot holds the record's fields, so a key it has is declared.) */
-      if (!entry->enumerable && !entry->accessor)
-        scr_record_source_hide(out, entry->key, entry->key_len);
+      /* A hidden source member stays hidden across refreshes, whether it
+       * was a data property or an accessor (the copy holds the getter's
+       * value, and Node's key walks never saw the key). */
+      if (!entry->enumerable) scr_record_source_hide(out, entry->key, entry->key_len);
       continue;
     }
     if (scr_record_source_declared(source, entry->key, entry->key_len)) continue;
@@ -7412,6 +7519,18 @@ static ScrDyn *scr_record_source_merge(const ScrRecordSource *source, const ScrD
     const ScrDynProp *entry = &entry_prop;
     if (scr_dyn_obj_get(out, entry->key, entry->key_len)) continue;
     scr_dyn_obj_set(out, entry->key, entry->key_len, scr_dyn_retain(entry->value));
+  }
+  /* Symbol-keyed members ride the source view (scr_record_source_note):
+   * Node keeps them on the object, so the record's dynamic copies — the
+   * URLSearchParams record branch, a spread — see the enumerable ones. */
+  if (cached->symbol_keys) {
+    for (size_t i = 0; i < cached->symbol_keys->v.arr.len; i++) {
+      ScrDyn *symbol = cached->symbol_keys->v.arr.items[i];
+      ScrDynProp prop;
+      if (!scr_dyn_own_symbol_prop(cached, symbol, &prop) || !prop.enumerable || prop.accessor)
+        continue;
+      scr_dyn_symbol_key_set(out, symbol, scr_dyn_retain(prop.value));
+    }
   }
   return out;
 }
@@ -8073,6 +8192,20 @@ ScrDyn *scr_dyn_typed_ref_materialize(const ScrDyn *d) {
    * copies; they follow its own fields. */
   scr_record_view_extras_apply(fresh, capsule->v.typed_ref.ptr);
   if (!capsule->v.typed_ref.materialized) {
+    /* A record's FIRST dynamic view carries its kept source too: a declared
+     * member the source held non-enumerable must not enter the view's
+     * enumerable set (every later refresh merges the same way), or the
+     * first spread of the record would copy it while a second would not. */
+    bool record_view = fresh->kind == SCR_DYN_OBJ &&
+                       capsule->v.typed_ref.type_key_len >= 7 &&
+                       memcmp(capsule->v.typed_ref.type_key, "record:", 7) == 0;
+    ScrRecordSource *source =
+        record_view ? scr_record_source_find(capsule->v.typed_ref.ptr) : NULL;
+    if (source && source->view) {
+      ScrDyn *ordered = scr_record_source_merge(source, source->view, fresh);
+      scr_dyn_release(fresh);
+      fresh = ordered;
+    }
     capsule->v.typed_ref.materialized = fresh;
   } else {
     /* Keep the stable dyn object identity while refreshing its contents
@@ -22044,6 +22177,7 @@ void scr_dyn_key_delete(ScrDyn *recv, const ScrStr *key, bool strict) {
         scr_dyn_typed_ref_commit(recv);
       }
       scr_error_sync_slots(recv, materialized, key);
+      scr_record_source_forget(recv->v.typed_ref.ptr, key);
     }
     scr_dyn_release(materialized);
     if (deleted && scr_exc_pending()) {
@@ -24703,6 +24837,29 @@ ScrDyn *scr_dyn_function_apply(void) {
   return scr_dyn_retain(scr_function_apply_value);
 }
 
+/* One key of an own-key snapshot, read from the live object. A dictionary
+ * conversion snapshots the source's keys first, because a getter may delete
+ * entries (its own or a later one's) and add new ones while the walk runs;
+ * it then reads each snapshot key afresh, skipping the ones gone by their
+ * turn, and never holds an entry pointer across program code. `found` is
+ * false when the property is gone. Returns the value owned (+1), or NULL
+ * with the exception pending when a getter threw. */
+ScrDyn *scr_dyn_obj_own_read(const ScrDyn *d, const ScrStr *key, bool *found) {
+  *found = false;
+  if (!d || !key || d->kind != SCR_DYN_OBJ) return NULL;
+  if (d->v.obj.layout) {
+    void **slot = scr_dyn_layout_slot(d, key->data, key->len);
+    if (!slot) return NULL;
+    *found = true;
+    return scr_dyn_slot_take(*slot);
+  }
+  const ScrDynEntry *entry = scr_dyn_find_entry(d, key->data, key->len);
+  if (!entry) return NULL;
+  *found = true;
+  if (!entry->accessor) return scr_dyn_retain(entry->value);
+  return scr_dyn_obj_read(d, key->data, key->len);
+}
+
 ScrDyn *scr_dyn_obj_read(const ScrDyn *d, const char *key, size_t key_len) {
   /* A native handle is a JavaScript object: its members are the class's
    * getters and methods, which the handle's ops answer. This is the read a
@@ -26672,8 +26829,17 @@ static void scr_dyn_assign_from(ScrDyn *target, const ScrDyn *src, bool define) 
   const ScrDynTypedRecordOps *record =
       src->kind == SCR_DYN_TYPED_REF ? scr_typed_ref_record_ops(src) : NULL;
   if (record) {
-    /* The record view has only enumerable string-keyed data fields. */
+    /* A record view has only enumerable string-keyed data fields — unless
+     * the record kept its checked source, which holds attributes the typed
+     * slots cannot: copy through the materialized view, whose entries carry
+     * them, so a non-enumerable member stays out of the copy. */
     void *rec = src->v.typed_ref.ptr;
+    if (scr_record_source_has(rec)) {
+      ScrDyn *view = scr_dyn_typed_ref_materialize(src);
+      if (view) scr_dyn_assign_from(target, view, define);
+      scr_dyn_release(view);
+      return;
+    }
     for (size_t i = 0; i < record->count && !scr_exc_pending(); i++) {
       if (!record->has(rec, i)) continue;
       ScrDyn *value = record->get(rec, i);

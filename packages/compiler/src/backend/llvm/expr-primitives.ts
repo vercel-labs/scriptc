@@ -2054,13 +2054,83 @@ export function emitRecordExpr(
     }
     case "recordOvfKeys": {
       // The overflow map's live keys in JS own-key order — a fresh
-      // string[] snapshot (+1); the record is borrowed.
+      // string[] snapshot (+1); the record is borrowed. A record that kept
+      // its checked source also knows which own keys the source held
+      // non-enumerable: Node's key walks never see those (while a keyed
+      // read of the record still answers them), so they leave the list.
       const obj = host.emitExpr(e.obj);
       const ovf = host.recordOvfPtr(obj.name, e.shapeId);
       host.declare(`declare ptr @scr_map_keys_js_order(ptr)`);
-      const t = B.tmp();
-      B.line(`${t} = call ptr @scr_map_keys_js_order(ptr ${ovf})`);
-      return host.own({ name: t, type: e.type });
+      const raw = B.tmp();
+      B.line(`${raw} = call ptr @scr_map_keys_js_order(ptr ${ovf})`);
+      host.declare(`declare ptr @scr_record_source_view(ptr)`);
+      const view = B.tmp();
+      B.line(`${view} = call ptr @scr_record_source_view(ptr ${obj.name})`);
+      const hasView = B.tmp();
+      B.line(`${hasView} = icmp ne ptr ${view}, null`);
+      const before = B.currentLabel();
+      const filter = B.newLabel("rovf.f");
+      const done = B.newLabel("rovf.d");
+      B.condBr(hasView, filter, done, `, !prof !{!"branch_weights", i32 1, i32 1000}`);
+      B.startBlock(filter);
+      host.declare(`declare double @scr_arr_len(ptr)`);
+      host.declare(`declare ptr @scr_arr_new_small(i32)`);
+      host.declare(`declare ptr @scr_arr_get_ref(ptr, double)`);
+      host.declare(`declare double @scr_arr_push_ref(ptr, ptr)`);
+      host.declare(`declare void @scr_str_release(ptr)`);
+      host.declare(`declare void @scr_arr_release(ptr)`);
+      host.declare(`declare ptr @scr_dyn_obj_get(ptr, ptr, ${host.sizeType})`);
+      host.declare(`declare i1 @scr_dyn_obj_enumerable(ptr, ptr, ${host.sizeType})`);
+      const len = B.tmp();
+      B.line(`${len} = call double @scr_arr_len(ptr ${raw})`);
+      const kept = B.tmp();
+      B.line(`${kept} = call ptr @scr_arr_new_small(i32 2)`); // SCR_ELEM_STR
+      B.countedLoop(len, (i, next) => {
+        const key = B.tmp();
+        B.line(`${key} = call ptr @scr_arr_get_ref(ptr ${raw}, double ${i}) ; key (+1)`);
+        const keyLenPtr = B.tmp();
+        B.line(`${keyLenPtr} = getelementptr inbounds %ScrStr, ptr ${key}, i64 0, i32 1`);
+        const keyLen = B.tmp();
+        B.line(`${keyLen} = load ${host.sizeType}, ptr ${keyLenPtr} ; ->len`);
+        const keyData = B.tmp();
+        B.line(
+          `${keyData} = getelementptr inbounds i8, ptr ${key}, i64 ${host.abiOffset(24, 12)} ; ->data`,
+        );
+        // Only a key the view HAS and reports non-enumerable leaves the
+        // list; a key added to the record after the conversion has no
+        // attribute entry and stays enumerable.
+        const found = B.tmp();
+        B.line(
+          `${found} = call ptr @scr_dyn_obj_get(ptr ${view}, ptr ${keyData}, ${host.sizeType} ${keyLen})`,
+        );
+        const present = B.tmp();
+        B.line(`${present} = icmp ne ptr ${found}, null`);
+        const enumerable = B.tmp();
+        B.line(
+          `${enumerable} = call i1 @scr_dyn_obj_enumerable(ptr ${view}, ptr ${keyData}, ${host.sizeType} ${keyLen})`,
+        );
+        const notEnumerable = B.tmp();
+        B.line(`${notEnumerable} = xor i1 ${enumerable}, true`);
+        const hidden = B.tmp();
+        B.line(`${hidden} = and i1 ${present}, ${notEnumerable}`);
+        const visible = B.tmp();
+        B.line(`${visible} = xor i1 ${hidden}, true`);
+        const lKeep = B.newLabel("rovf.k");
+        const lSkip = B.newLabel("rovf.s");
+        B.condBr(visible, lKeep, lSkip);
+        B.startBlock(lSkip);
+        B.line(`call void @scr_str_release(ptr ${key})`);
+        B.br(next);
+        B.startBlock(lKeep);
+        B.line(`call double @scr_arr_push_ref(ptr ${kept}, ptr ${key}) ; moves the key`);
+      });
+      B.line(`call void @scr_arr_release(ptr ${raw})`);
+      const filtered = B.currentLabel();
+      B.br(done);
+      B.startBlock(done);
+      const result = B.tmp();
+      B.line(`${result} = phi ptr [ ${raw}, %${before} ], [ ${kept}, %${filtered} ]`);
+      return host.own({ name: result, type: e.type });
     }
     default: {
       const _exhaustive: never = e;

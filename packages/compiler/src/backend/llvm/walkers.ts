@@ -354,7 +354,12 @@ export class LlWalkers {
     const fieldBase = this.host.nullableUnions.fieldBase(shapeId);
     const fieldIndex = new Map(shape.fields.map((f, i) => [f.name, i + fieldBase]));
     this.emitLinkedRecordWriter(B, shapeId);
-    if (recordMayKeepSource(shape)) this.emitRecordSourceWriter(B, shapeId);
+    // A pure index-signature record can keep a source too (its checked
+    // conversion notes one for the property attributes the overflow map
+    // cannot hold), so its serializer consults the kept source before the
+    // native overflow walk.
+    if (recordMayKeepSource(shape) || shape.indexValue !== undefined)
+      this.emitRecordSourceWriter(B, shapeId);
     // CYCLE-CAPABLE shapes bracket the walk with the circular-detection
     // stack; edge labels stamp before members whose walk can re-enter —
     // walkers.ts's contract, ported.
@@ -641,10 +646,10 @@ export class LlWalkers {
         const shape = this.host.recordsById.get(t.shapeId);
         if (!shape) return false;
         if (recordMayKeepSource(shape)) return true;
-        return (
-          shape.fields.some((f) => this.jsonWriteMayThrow(f.type, seen)) ||
-          (shape.indexValue !== undefined && this.jsonWriteMayThrow(shape.indexValue, seen))
-        );
+        // An index-signature record can keep a source, whose walk may read
+        // an accessor or call a member's toJSON.
+        if (shape.indexValue !== undefined) return true;
+        return shape.fields.some((f) => this.jsonWriteMayThrow(f.type, seen));
       }
       default:
         return false;

@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/10001-spread-set-or-array-union.ts"
+ ],
+ "diags": []
+}

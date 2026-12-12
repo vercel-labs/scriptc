@@ -1815,6 +1815,10 @@ void scr_dyn_typed_ref_bind_record(ScrDyn *d, const ScrDynTypedRecordOps *ops);
 void scr_record_source_note(void *rec, const ScrDyn *src, const char *const *names,
                             const size_t *lens, size_t count);
 bool scr_record_source_has(const void *rec);
+/* A typed delete of `key` from a record that kept its source: drop the key
+ * from the kept source as well, so a later dynamic view does not restore
+ * it. */
+void scr_record_source_forget(void *rec, const ScrStr *key);
 /* Whether the record answers reflection from its declared fields alone: no
  * kept source, no link to a wider source (looked for when `may_link`), and
  * no live capsule with a view, a prototype or symbol-keyed members of its
@@ -2478,6 +2482,11 @@ bool scr_dyn_err_instanceof_ordinary(const ScrDyn *d, double kind);
  * runtime Error instances inherit their exact builtin constructor token.
  * The result is owned. */
 ScrDyn *scr_dyn_obj_read(const ScrDyn *d, const char *key, size_t key_len);
+/* One key of an own-key snapshot read from the live object (the compiled
+ * dictionary conversion snapshots keys before running accessors): false in
+ * `found` when the property is gone; the value is owned (+1) or NULL with
+ * the getter's exception pending. */
+ScrDyn *scr_dyn_obj_own_read(const ScrDyn *d, const ScrStr *key, bool *found);
 /* The same read with an explicit receiver: an accessor found on `d` runs
  * with `receiver` as `this`. The keyed collection constructor reads the
  * class's adder off %<Class>.prototype% while the new collection is the

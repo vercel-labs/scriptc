@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/dictionary-conversion-self-removing-getter/hidden.mjs",
+  "<repo>/tests/corpus/dictionary-conversion-self-removing-getter/main.ts"
+ ],
+ "diags": []
+}

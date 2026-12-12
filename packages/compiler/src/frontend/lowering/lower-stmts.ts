@@ -34,7 +34,7 @@ import {
 } from "./structural-instances.js";
 import { partialFieldRead } from "./partial-assertions.js";
 import { answerLinkedCopies, registerLinkedHelper } from "./record-links.js";
-import { recordSourceTest } from "./record-sources.js";
+import { recordMayKeepSource, recordSourceTest } from "./record-sources.js";
 import { keyedHelperName } from "./stable-names.js";
 import { OBJECT_PROTOTYPE_KEYS } from "./expressions/relational.js";
 import { jsGlobalValueByName } from "./global-values.js";
@@ -5291,6 +5291,10 @@ export function lowerBindingPattern(
   const shape = lowerer.shapes.get(srcType.shapeId);
   if (!shape)
     throw new InternalCompilerError(`lowerer bug: destructuring unknown shape ${srcType.shapeId}`);
+  // Computed keys a runtime key read evaluated, in pattern order: a rest
+  // binding must exclude the evaluated names from its kept source, and
+  // only the runtime value says which name was consumed.
+  const runtimeExcluded: IrExpr[] = [];
   for (const el of pattern.elements.nodes) {
     if (el.name === undefined) continue; // 7 spells elisions as nameless elements
     // `{ a, ...rest }`: the rest binds a FRESH record of the unconsumed
@@ -5300,7 +5304,7 @@ export function lowerBindingPattern(
     if (el.dotDotDotToken) {
       lowerer.bindPatternTarget(
         el.name,
-        objectRestValue(lowerer, el, srcRef, srcType, shape),
+        objectRestValue(lowerer, el, srcRef, srcType, shape, runtimeExcluded),
         isLet,
         out,
       );
@@ -5323,7 +5327,7 @@ export function lowerBindingPattern(
       // index-signature entry, of the declared field a literal-union key
       // names, or of a JavaScript record's live property.
       const runtimeRead = ts.isComputedPropertyName(prop)
-        ? runtimeKeyPatternRead(lowerer, prop.expression, srcRef(), out, locOf(el))
+        ? runtimeKeyPatternRead(lowerer, prop.expression, srcRef(), out, locOf(el), runtimeExcluded)
         : null;
       if (runtimeRead === null) {
         lowerer.unsupported(
@@ -7439,6 +7443,7 @@ function objectRestValue(
     indexValue?: IrType;
     declaredOrder?: readonly string[];
   },
+  runtimeExcluded: readonly IrExpr[] = [],
 ): IrExpr {
   const loc = locOf(el);
   const restT = patternBindingType(lowerer, el.name!); // callers skip nameless elisions
@@ -7450,8 +7455,17 @@ function objectRestValue(
     for (const sib of el.parent.elements.nodes) {
       if (sib === el || sib.dotDotDotToken) continue;
       const key = sib.propertyName ?? sib.name;
-      if (key && ts.isComputedPropertyName(key)) computedSibling = true;
-      else if (key && (ts.isIdentifier(key) || ts.isStringLiteral(key) || ts.isNumericLiteral(key)))
+      if (key && ts.isComputedPropertyName(key)) {
+        // A computed key that folds to one name is consumed exactly like a
+        // literal key. A runtime-valued one is excluded below from the
+        // evaluated key, and makes the static set incomplete.
+        const folded = patternKeyNameOf(lowerer, key);
+        if (folded !== null) consumed.add(folded);
+        else computedSibling = true;
+      } else if (
+        key &&
+        (ts.isIdentifier(key) || ts.isStringLiteral(key) || ts.isNumericLiteral(key))
+      )
         consumed.add(key.text);
     }
   }
@@ -7627,7 +7641,78 @@ function objectRestValue(
       ),
     };
   });
-  return lowerer.keyOrder.copy({ kind: "recordLit", fields, type: restT, loc }, srcType.shapeId);
+  const packed = lowerer.keyOrder.copy(
+    { kind: "recordLit", fields, type: restT, loc },
+    srcType.shapeId,
+  );
+  // The rest record's own-key surfaces are the source's ENUMERABLE keys
+  // minus the consumed ones. Note the source value itself (the runtime
+  // materializes its view, whose entries carry the attributes), then drop
+  // the consumed keys from the rest record's own view so serialization,
+  // Object.keys and a later spread see exactly Node's key set.
+  if (!recordMayKeepSource(lowerer, srcType)) return packed;
+  const builtLocal = lowerer.declareHiddenLocal("%restBuilt", restT);
+  const viewLocal = lowerer.declareHiddenLocal("%restView", DYN);
+  const builtRef = varRef(builtLocal.id, restT, loc);
+  const viewRef = varRef(viewLocal.id, DYN, loc);
+  const stmts: IrStmt[] = [
+    { kind: "varDecl", localId: builtLocal.id, init: packed, loc },
+    {
+      kind: "exprStmt",
+      expr: {
+        kind: "libCall",
+        fn: "record.sourceNote",
+        args: [builtRef, { kind: "dynFrom", value: srcRef(), liveRef: true, type: DYN, loc }],
+        type: VOID,
+        loc,
+      },
+      loc,
+    },
+    {
+      kind: "varDecl",
+      localId: viewLocal.id,
+      init: { kind: "libCall", fn: "record.sourceView", args: [builtRef], type: DYN, loc },
+      loc,
+    },
+    {
+      // Only a rest record that kept a view has keys to drop; the common
+      // record keeps none and answers the dyn undefined here.
+      kind: "if",
+      cond: { kind: "libCall", fn: "record.sourceHas", args: [builtRef], type: BOOL, loc },
+      then: [
+        ...[...consumed].map((name): IrStmt => ({
+          kind: "exprStmt",
+          expr: {
+            kind: "libCall",
+            fn: "dyn.keyDelete",
+            args: [viewRef, strLit(name, loc), { kind: "boolLit", value: false, type: BOOL, loc }],
+            type: VOID,
+            loc,
+          },
+          loc,
+        })),
+        // A runtime computed sibling consumed the key it evaluated to.
+        ...runtimeExcluded.map((key): IrStmt => ({
+          kind: "exprStmt",
+          expr: {
+            kind: "libCall",
+            fn: "dyn.keyDeleteComputed",
+            args: [
+              viewRef,
+              lowerer.coerceInto(el, key, DYN),
+              { kind: "boolLit", value: false, type: BOOL, loc },
+            ],
+            type: VOID,
+            loc,
+          },
+          loc,
+        })),
+      ],
+      else_: null,
+      loc,
+    },
+  ];
+  return { kind: "seqExpr", stmts, result: builtRef, type: restT, loc };
 }
 
 /** The fresh record for `{ a, ...rest }` over a CLASS-INSTANCE source:

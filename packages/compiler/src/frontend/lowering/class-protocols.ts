@@ -6,6 +6,7 @@ import {
 } from "../../node-islands/boundary.js";
 import { extendsElementOf } from "../heritage-elements.js";
 import { isJsSourceFile } from "../program.js";
+import { isDynHostObjectType } from "../type-mapper.js";
 import { bindsIslandExport } from "./lower-node-island.js";
 
 /** Whether a literal method implements a protocol the ENGINE reaches by
@@ -60,11 +61,10 @@ export class ClassProtocols {
    * record layout a Proxy cannot enter (see markDictionaryViews). */
   private readonly indexedViews = new Set<ts.Type>();
   private readonly indexedViewSymbols = new Set<ts.Symbol>();
-  /** The structural types a lib Map or Set flows into while it answers one
-   * of their members (see markIdentityFlows). They keep checked identity
-   * without protocol dispatch: their members are invoked on the collection
-   * itself, not read from a property bag. */
-  private readonly collectionViews = new Set<ts.Symbol>();
+  /** Structural types backed by a runtime collection (Map/Set) or a live
+   * checked-dynamic host object. They keep checked identity without protocol
+   * dispatch so calls run directly on the runtime object. */
+  private readonly runtimeViews = new Set<ts.Symbol>();
   /** The mapped views a receiver-dependent literal is used as, whose source
    * cannot carry the marking (see index). */
   private readonly literalViews = new Set<ts.Type>();
@@ -106,6 +106,11 @@ export class ClassProtocols {
    * markIdentityFlows. */
   private readonly closedProtocols = new Map<ts.Symbol, readonly ts.ClassDeclaration[] | null>();
 
+  private readonly hostTypeCtx: {
+    checker: ts.TypeChecker;
+    isStdlibFile: (file: ts.SourceFile) => boolean;
+  };
+
   constructor(
     private readonly checker: ts.TypeChecker,
     private readonly sources: readonly ts.SourceFile[],
@@ -113,7 +118,9 @@ export class ClassProtocols {
      * declaration file declares is a data type the program takes from a
      * file with no implementation (markUnplacedConversions). */
     private readonly isStdlibFile: (file: ts.SourceFile) => boolean,
-  ) {}
+  ) {
+    this.hostTypeCtx = { checker: this.checker, isStdlibFile: this.isStdlibFile };
+  }
 
   private index(): Set<ts.Symbol> {
     if (this.implemented !== null) return this.implemented;
@@ -1815,7 +1822,7 @@ export class ClassProtocols {
     const kept = new Set(
       added.filter(
         (symbol) =>
-          !this.collectionViews.has(symbol) &&
+          !this.runtimeViews.has(symbol) &&
           (methodViews.has(symbol) || this.needsView(symbol, marked, facts)),
       ),
     );
@@ -3020,6 +3027,45 @@ export class ClassProtocols {
     );
   }
 
+  /** Whether `type` carries live runtime-handle or tracked-runtime-view provenance, looking through intersections and homomorphic mapped views. */
+  private isRuntimeBacked(type: ts.Type): boolean {
+    if (type.isIntersectionType())
+      return ts.constituentTypes(type).some((part) => this.isRuntimeBacked(part));
+    const mapped = this.mappedViewSource(type);
+    if (mapped !== null && this.isRuntimeBacked(mapped)) return true;
+    if (isDynHostObjectType(type, this.hostTypeCtx)) return true;
+    const symbol = type.getSymbol();
+    return symbol !== undefined && this.runtimeViews.has(symbol);
+  }
+
+  /** Whether `type` is a pure structural interface declared in a non-stdlib declaration file. */
+  private isExternalStructuralInterface(type: ts.Type): boolean {
+    if ((type.flags & ts.TypeFlags.Object) === 0) return false;
+    if (this.checker.isArrayType(type) || this.checker.isTupleType(type)) return false;
+    if (this.checker.getCallSignatures(type).length > 0) return false;
+    if (this.checker.getConstructSignatures(type).length > 0) return false;
+    const symbol = type.getSymbol();
+    if (symbol === undefined) return false;
+    if (
+      (symbol.flags &
+        (ts.SymbolFlags.Class |
+          ts.SymbolFlags.Variable |
+          ts.SymbolFlags.Function |
+          ts.SymbolFlags.Namespace |
+          ts.SymbolFlags.Module)) !==
+      0
+    )
+      return false;
+    const declarations = symbol.declarations;
+    return (
+      declarations.length > 0 &&
+      declarations.every((declaration) => {
+        const source = ts.getSourceFileOfNode(declaration);
+        return source.isDeclarationFile && !this.isStdlibFile(source);
+      })
+    );
+  }
+
   private carriesIdentity(type: ts.Type, marked: ReadonlySet<ts.Symbol>): boolean {
     if (type.isUnionType() || type.isIntersectionType())
       return ts.constituentTypes(type).some((part) => this.carriesIdentity(part, marked));
@@ -3029,6 +3075,7 @@ export class ClassProtocols {
       return element !== undefined && this.carriesIdentity(element, marked);
     }
     if (this.isProgramClassInstance(type)) return true;
+    if (this.isRuntimeBacked(type)) return true;
     // A Map or Set is a live collection: a record built from it answers the
     // members it copies once and misses every later write. An untyped
     // `new Map()` cannot back a narrower view (see isUntypedCollection), so
@@ -3092,21 +3139,38 @@ export class ClassProtocols {
           changed = true;
       return changed;
     }
+    const sourceSymbol = source.getSymbol();
+    const hostBacked = this.isRuntimeBacked(source);
     if (target.isUnionType()) {
-      // Only the arms that accept the value receive it. An accepting arm
-      // that holds it as itself (its own type, its class, or another
-      // representation with identity) needs no structural view.
+      const sourceIsArray = this.checker.isArrayType(source);
       const accepting: ts.Type[] = [];
       for (const part of ts.constituentTypes(target)) {
         if ((part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null)) !== 0) continue;
-        if (part === source || part.getSymbol() === source.getSymbol()) return false;
         if (!this.checker.isTypeAssignableTo(source, part)) continue;
-        if (!this.isStructuralTarget(part)) return false;
+        if (part === source || (sourceSymbol !== undefined && part.getSymbol() === sourceSymbol))
+          return false;
+        if (sourceIsArray && this.checker.isArrayType(part)) {
+          accepting.push(part);
+          continue;
+        }
+        if (
+          !this.isStructuralTarget(part) &&
+          !(hostBacked && this.isExternalStructuralInterface(part))
+        )
+          return false;
         accepting.push(part);
       }
       let changed = false;
       for (const part of accepting)
         if (this.markTarget(source, part, marked, site, false)) changed = true;
+      return changed;
+    }
+    if (target.isIntersectionType()) {
+      let changed = false;
+      for (const part of ts.constituentTypes(target)) {
+        if (!this.checker.isTypeAssignableTo(source, part)) continue;
+        if (this.markTarget(source, part, marked, site, false)) changed = true;
+      }
       return changed;
     }
     if (this.checker.isArrayType(source) && this.checker.isArrayType(target)) {
@@ -3116,32 +3180,31 @@ export class ClassProtocols {
         from !== undefined && to !== undefined && this.markTarget(from, to, marked, site, false)
       );
     }
-    if (!this.isStructuralTarget(target)) return false;
+    if (
+      !this.isStructuralTarget(target) &&
+      !(hostBacked && this.isExternalStructuralInterface(target))
+    )
+      return false;
     const symbol = target.getSymbol();
     if (symbol === undefined) return false;
-    const from = source.getSymbol();
+    const from = sourceSymbol;
     if (from === symbol) return false;
     const facts = this.facts;
-    let collectionGrew = false;
+    let runtimeGrew = false;
     if (facts !== null) {
-      // A Map or Set that reaches the view, which answers one of its
-      // members: a record copy has no live backing behind `has`, `get` or
-      // `size`, and Node's answer changes with every later write. The view
-      // keeps checked identity, but not protocol dispatch: its members are
-      // the collection's own methods. A collection view's value handed on
-      // to another structural type is the same collection, so that view
-      // answers through it too.
-      const collection = this.isBuiltinCollection(source)
-        ? this.exposesCollectionMember(
-            source,
-            new Set(
-              this.checker.getPropertiesOfType(target).map((property) => ts.symbolName(property)),
-            ),
-          )
-        : from !== undefined && this.collectionViews.has(from);
-      if (collection && !this.collectionViews.has(symbol)) {
-        this.collectionViews.add(symbol);
-        collectionGrew = true;
+      const runtime =
+        hostBacked ||
+        (this.isBuiltinCollection(source)
+          ? this.exposesCollectionMember(
+              source,
+              new Set(
+                this.checker.getPropertiesOfType(target).map((property) => ts.symbolName(property)),
+              ),
+            )
+          : false);
+      if (runtime && !this.runtimeViews.has(symbol)) {
+        this.runtimeViews.add(symbol);
+        runtimeGrew = true;
       }
       // The flow: the source's classes and marked type reach `symbol`.
       const origins = facts.origins.get(symbol) ?? new Set<ts.Symbol>();
@@ -3166,23 +3229,23 @@ export class ClassProtocols {
         facts.callSites.set(symbol, recorded);
       }
     }
-    // A view marked earlier that becomes a collection view still changes
-    // the fixpoint: the views its values flow into are asked again.
-    if (marked.has(symbol)) return collectionGrew;
+    if (marked.has(symbol)) return runtimeGrew;
     marked.add(symbol);
     return true;
   }
 
-  /** Whether `type` is a structural view that a Map or Set reaches and that
-   * answers through the collection's own methods (see markIdentityFlows).
-   * Such a view keeps checked identity but never protocol dispatch: there
-   * is no stored member to read, and the collection answers the call. */
-  collectionView(type: ts.Type): boolean {
+  /** Whether `type` is a structural view backed by a runtime collection or
+   * checked-dynamic native host object. Such views keep checked identity and
+   * dispatch directly on the runtime object rather than through class-protocol
+   * property-bag wrappers. */
+  runtimeView(type: ts.Type): boolean {
     this.index();
     if (type.isUnionType() || type.isIntersectionType())
-      return ts.constituentTypes(type).some((part) => this.collectionView(part));
+      return ts.constituentTypes(type).some((part) => this.runtimeView(part));
+    const mapped = this.mappedViewSource(type);
+    if (mapped !== null && this.runtimeView(mapped)) return true;
     const symbol = type.getSymbol();
-    return symbol !== undefined && this.collectionViews.has(symbol);
+    return symbol !== undefined && this.runtimeViews.has(symbol);
   }
 
   /** The program classes every value of a closed class protocol can be, or
@@ -3218,13 +3281,14 @@ export class ClassProtocols {
     // objects (markDictionaryViews).
     const dictionaryValue = this.dictionaryValueType(type);
     const view = type.getSymbol();
+    const mapped = this.mappedViewSource(type);
     const answer =
       this.protocol(type) ||
       this.indexedViews.has(type) ||
       (view !== undefined && this.indexedViewSymbols.has(view)) ||
       (dictionaryValue !== undefined && this.dictionaryViews.has(dictionaryValue)) ||
-      // A record view of a Map or Set answers through the collection itself.
-      (view !== undefined && this.collectionViews.has(view));
+      (view !== undefined && this.runtimeViews.has(view)) ||
+      (mapped !== null && this.runtimeView(mapped));
     this.answers.set(type, answer);
     return answer;
   }

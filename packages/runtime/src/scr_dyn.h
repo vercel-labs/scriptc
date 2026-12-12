@@ -1214,6 +1214,8 @@ void scr_dyn_symbol_init_own(ScrDyn *object, ScrDyn *key, const ScrStr *storage,
  * bounds ("length" included); nullish receivers throw Node's ToObject
  * TypeError; every other kind answers false. */
 bool scr_dyn_has_own(const ScrDyn *v, const ScrStr *key);
+/* The member-reachability guard of the direct own-key method calls. */
+void scr_dyn_require_own_method(ScrDyn *receiver, const ScrStr *name, const ScrStr *text);
 bool scr_dyn_property_is_enumerable(const ScrDyn *value, const ScrStr *key);
 /* Object.assign over dyn values (+1 target back; ToObject TypeError on a
  * nullish target). Sources visit own keys in order and copy entries that

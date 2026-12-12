@@ -28,7 +28,7 @@ declare module "http2" {
     readonly rawTrailers: string[];
     readonly statusCode: number | undefined;
     readonly socket: Socket;
-    readonly headers: { [name: string]: string | undefined };
+    readonly headers: { [name: string]: string | string[] | undefined };
     readonly stream: ServerHttp2Stream;
     /* The request's :authority and :scheme pseudo-headers. */
     readonly authority: string;

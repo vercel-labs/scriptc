@@ -13042,6 +13042,35 @@ function mapRecordTypeInner(
           .getPropertiesOfType(widened)
           .every((p) => fits(mapType(checker.getTypeOfSymbol(p), ctx)))
       ) {
+        /* The INCOMING-header VALUE ({ [name]: string | string[] |
+         * undefined }, with or without declared optional members such as
+         * `host?: string`) is the runtime IncomingMessage.headers object. It
+         * stays the checked-dynamic object through EVERY static type it is
+         * written under — the IncomingMessage property, a locally declared
+         * interface, a type alias, a Record<> instantiation, a typed
+         * parameter — because a copy would answer a fresh object: a
+         * sanitizer that deletes `authorization` through an interface-typed
+         * alias would edit only the copy and the live headers would keep the
+         * secret.
+         *
+         * The same shape is a query dictionary (querystring's ParsedUrlQuery,
+         * url.parse's parsed query): it too is one live object whose
+         * repeated-key string[] values a program edits in place through an
+         * alias, so it takes the checked-dynamic object as well; the
+         * querystring.parse lowering builds that object (qs.parseDyn). The
+         * one shape that stays a record is an object literal: a spread such
+         * as { ...req.headers, host } builds a new record by construction.
+         * The outgoing slot (a number arm) and the tls attribute records (no
+         * undefined arm) keep the record too. */
+        const incomingHeaderValue = (() => {
+          if (slotDef.arms.some((arm) => arm.kind === "f64")) return false;
+          if (!slotDef.arms.some((arm) => arm.kind === "undefinedT")) return false;
+          const decls = widened.getSymbol()?.declarations;
+          if (decls !== undefined && decls.some((d) => ts.isObjectLiteralExpression(d)))
+            return false;
+          return true;
+        })();
+        if (incomingHeaderValue) return DYN;
         return { kind: "record", shapeId: shapes.intern([], false, canonical, []) };
       }
     }

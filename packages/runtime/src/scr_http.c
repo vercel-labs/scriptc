@@ -641,10 +641,20 @@ ScrDyn *scr_http_req_headers_override(ScrHttpReq *r) {
 
 /* Case-insensitive equality of HTTP field names. Incoming names happen to
  * be lowercased already; outgoing names retain the spelling of the setter. */
-static bool scr_http_name_eq(const ScrStr *lower, const ScrStr *name) {
-  if (lower->len != name->len) return false;
+/* Incoming reads: the parsed names are stored lowercased, and Node's headers
+ * object is a plain object, so a lookup finds a member only under the exact
+ * (lowercase) key — `req.headers["Host"]` is undefined there and here. */
+static bool scr_http_name_eq_exact(const ScrStr *lower, const ScrStr *name) {
+  return lower->len == name->len && memcmp(lower->data, name->data, name->len) == 0;
+}
+
+/* Outgoing operations (getHeader/hasHeader/removeHeader and setHeader's
+ * override) are case-insensitive in Node, whatever the stored casing. */
+static bool scr_http_name_eq(const ScrStr *stored, const ScrStr *name) {
+  if (stored->len != name->len) return false;
   for (size_t j = 0; j < name->len; j++) {
-    if (tolower((unsigned char)lower->data[j]) != tolower((unsigned char)name->data[j])) return false;
+    if (tolower((unsigned char)stored->data[j]) != tolower((unsigned char)name->data[j]))
+      return false;
   }
   return true;
 }
@@ -663,7 +673,7 @@ static ScrStr *scr_http_field_value(ScrStr *const *names, ScrStr *const *values,
   if (!join_dup && scr_http_trailer_single_value(name)) return scr_str_retain(values[index]);
   size_t total = 0, n = 0;
   for (size_t i = 0; i < count; i++) {
-    if (!scr_http_name_eq(names[i], name)) continue;
+    if (!scr_http_name_eq_exact(names[i], name)) continue;
     total += values[i]->len;
     n++;
   }
@@ -674,7 +684,7 @@ static ScrStr *scr_http_field_value(ScrStr *const *names, ScrStr *const *values,
   if (!buf) scr_http_oom();
   size_t off = 0;
   for (size_t i = 0; i < count; i++) {
-    if (!scr_http_name_eq(names[i], name)) continue;
+    if (!scr_http_name_eq_exact(names[i], name)) continue;
     if (off) {
       memcpy(buf + off, sep, 2);
       off += 2;
@@ -704,7 +714,7 @@ ScrArr *scr_http_req_header_pairs(ScrHttpReq *r) {
   ScrArr *out = scr_arr_new(SCR_ELEM_STR, visible * 2);
   for (size_t i = 0; i < visible; i++) {
     bool seen = false;
-    for (size_t k = 0; k < i && !seen; k++) seen = scr_http_name_eq(r->hnames[k], r->hnames[i]);
+    for (size_t k = 0; k < i && !seen; k++) seen = scr_http_name_eq_exact(r->hnames[k], r->hnames[i]);
     if (seen) continue;
     scr_arr_push_ref(out, scr_str_retain(r->hnames[i]));
     scr_arr_push_ref(out, scr_http_field_value(r->hnames, r->hvalues, visible, i, r->join_dup));
@@ -740,7 +750,7 @@ static ScrArr *scr_http_req_distinct_values(ScrStr *const *names, ScrStr *const 
                                             size_t count, ScrStr *name) {
   ScrArr *out = NULL;
   for (size_t i = 0; i < count; i++) {
-    if (!scr_http_name_eq(names[i], name)) continue;
+    if (!scr_http_name_eq_exact(names[i], name)) continue;
     if (!out) out = scr_arr_new(SCR_ELEM_STR, count);
     scr_arr_push_ref(out, scr_str_retain(values[i]));
   }
@@ -754,8 +764,38 @@ ScrArr *scr_http_req_header_values(ScrHttpReq *r, ScrStr *name /*borrowed*/) {
 /* Every value of a header in arrival order, as Node stores set-cookie:
  * a fresh +1 array, empty when the header is absent. */
 ScrArr *scr_http_req_header_list(ScrHttpReq *r, ScrStr *name /*borrowed*/) {
+  if (r->headers_view != NULL) {
+    ScrDyn *value = scr_dyn_obj_get(r->headers_view, name->data, name->len);
+    ScrArr *out = scr_arr_new(SCR_ELEM_STR,
+                              value != NULL && value->kind == SCR_DYN_ARR ? value->v.arr.len : 0);
+    if (value != NULL && value->kind == SCR_DYN_ARR) {
+      for (size_t i = 0; i < value->v.arr.len; i++) {
+        ScrDyn *item = value->v.arr.items[i];
+        if (item->kind == SCR_DYN_STR) scr_arr_push_ref(out, scr_str_retain(item->v.str));
+      }
+    }
+    return out;
+  }
   ScrArr *out = scr_http_req_header_values(r, name);
   return out ? out : scr_arr_new(SCR_ELEM_STR, 0);
+}
+
+/* `req.headers["set-cookie"]` answering the live member: the array a program
+ * assigned (so in-place edits are visible), the parsed values as a fresh
+ * array, or undefined. */
+ScrDyn *scr_http_req_header_list_value(ScrHttpReq *r, ScrStr *name /*borrowed*/) {
+  if (r->headers_view != NULL) {
+    ScrDyn *value = scr_dyn_obj_get(r->headers_view, name->data, name->len);
+    return value != NULL ? scr_dyn_retain(value) : scr_dyn_retain(scr_dyn_undefined());
+  }
+  /* The first set-cookie read promotes the parsed lines into the live
+   * headers object, so every later read answers that one array (Node keeps
+   * it on the object); an absent header stays the undefined value. */
+  ScrDyn *view = scr_http_req_headers_view_build(r); /* +1 */
+  ScrDyn *value = scr_dyn_obj_get(view, name->data, name->len);
+  ScrDyn *out = value != NULL ? scr_dyn_retain(value) : scr_dyn_retain(scr_dyn_undefined());
+  scr_dyn_release(view);
+  return out;
 }
 
 ScrArr *scr_http_req_trailer_values(ScrHttpReq *r, ScrStr *name /*borrowed*/) {
@@ -784,7 +824,7 @@ static ScrStr *scr_http_req_trailer_at(ScrHttpReq *r, size_t index) {
 ScrStr *scr_http_req_trailer(ScrHttpReq *r, ScrStr *name /*borrowed*/) {
   if (!r->ended) return NULL;
   for (size_t i = 0; i < r->ntrailers; i++) {
-    if (scr_http_name_eq(r->tnames[i], name)) return scr_http_req_trailer_at(r, i);
+    if (scr_http_name_eq_exact(r->tnames[i], name)) return scr_http_req_trailer_at(r, i);
   }
   return NULL;
 }
@@ -794,7 +834,7 @@ ScrArr *scr_http_req_trailer_pairs(ScrHttpReq *r) {
   if (!r->ended) return out;
   for (size_t i = 0; i < r->ntrailers; i++) {
     bool seen = false;
-    for (size_t j = 0; j < i && !seen; j++) seen = scr_http_name_eq(r->tnames[j], r->tnames[i]);
+    for (size_t j = 0; j < i && !seen; j++) seen = scr_http_name_eq_exact(r->tnames[j], r->tnames[i]);
     if (seen) continue;
     scr_arr_push_ref(out, scr_str_retain(r->tnames[i]));
     scr_arr_push_ref(out, scr_http_req_trailer_at(r, i));
@@ -821,10 +861,40 @@ ScrStr *scr_http_req_status_message(ScrHttpReq *r) {
 
 /* Header lookup by (case-insensitively matched) name: +1 value, or NULL —
  * the compiler's undefined arm, exactly process.envGet's contract. */
+/* `req.headers[name]` answering the live member itself: the string a
+ * program stored, the string[] of a repeated name or a program's array
+ * write, or NULL for an absent member. The parsed path answers the same
+ * joined string the string read does. */
+ScrDyn *scr_http_req_header_value(ScrHttpReq *r, ScrStr *name /*borrowed*/) {
+  /* The headers object stores set-cookie as the array of every line, so a
+   * per-name read answers that array under any spelling; a computed key
+   * reaches this entry rather than the literal-key list lowering. */
+  if (name->len == sizeof "set-cookie" - 1 &&
+      memcmp(name->data, "set-cookie", sizeof "set-cookie" - 1) == 0)
+    return scr_http_req_header_list_value(r, name);
+  if (r->headers_view != NULL) {
+    ScrDyn *value = scr_dyn_obj_get(r->headers_view, name->data, name->len);
+    return value != NULL ? scr_dyn_retain(value) : scr_dyn_retain(scr_dyn_undefined());
+  }
+  ScrStr *s = scr_http_req_header(r, name); /* +1 or NULL */
+  if (s == NULL) return scr_dyn_retain(scr_dyn_undefined());
+  ScrDyn *out = scr_dyn_new_str(s);
+  scr_str_release(s);
+  return out;
+}
+
 ScrStr *scr_http_req_header(ScrHttpReq *r, ScrStr *name) {
+  /* Once the program holds the headers OBJECT (req.headers, or a write
+   * through it), the object is Node's source of truth: reads answer its
+   * members, including writes and deletes made through any alias. */
+  if (r->headers_view != NULL) {
+    ScrDyn *value = scr_dyn_obj_get(r->headers_view, name->data, name->len);
+    if (value != NULL && value->kind == SCR_DYN_STR) return scr_str_retain(value->v.str);
+    return NULL;
+  }
   size_t visible = scr_http_req_visible(r);
   for (size_t i = 0; i < visible; i++) {
-    if (scr_http_name_eq(r->hnames[i], name))
+    if (scr_http_name_eq_exact(r->hnames[i], name))
       return scr_http_field_value(r->hnames, r->hvalues, visible, i, r->join_dup);
   }
   return NULL;
@@ -13324,6 +13394,15 @@ static ScrDyn *scr_http_req_headers_view_build(ScrHttpReq *r) {
   }
   r->headers_view = scr_dyn_retain(obj);
   return obj;
+}
+
+/* The headers object a plain `req.headers` read answers: the assigned
+ * object when the program replaced it, otherwise the cached parsed view —
+ * the same instance every read (Node's identity), whose set-cookie member
+ * is an array and whose writes persist. +1. */
+ScrDyn *scr_http_req_headers_view(ScrHttpReq *r) {
+  if (scr_http_req_headers_assigned(r)) return scr_dyn_retain(r->headers_override);
+  return scr_http_req_headers_view_build(r);
 }
 
 static ScrDyn *scr_http_dynh_req_get(void *h, const char *key, size_t key_len) {

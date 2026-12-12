@@ -93,7 +93,7 @@ declare module "http" {
     readonly statusMessage: string | undefined;
     readonly socket: Socket;
     readonly connection: Socket;
-    headers: { [name: string]: string | undefined };
+    headers: { [name: string]: string | string[] | undefined };
     readonly headersDistinct: { [name: string]: string[] | undefined };
     readonly rawHeaders: string[];
     readonly trailers: { [name: string]: string | undefined };
@@ -357,7 +357,7 @@ declare module "http" {
     httpVersion: string;
     httpVersionMajor: number;
     httpVersionMinor: number;
-    headers: { [name: string]: string | undefined };
+    headers: { [name: string]: string | string[] | undefined };
     rawHeaders: string[];
   }
   export interface ClientRequest {

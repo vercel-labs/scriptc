@@ -1442,10 +1442,6 @@ jobs:
       - uses: ./.github/actions/native-packages
         with:
           target: linux-x64-gnu
-      - uses: ./.github/actions/native-packages
-        with:
-          target: wasm32-wasi
-          helper: "false"
       - run: pnpm build
       - name: Prepare bootstrap seed
         run: node scripts/bootstrap-seed.mjs
@@ -1486,10 +1482,6 @@ jobs:
       - uses: ./.github/actions/native-packages
         with:
           target: linux-x64-gnu
-      - uses: ./.github/actions/native-packages
-        with:
-          target: wasm32-wasi
-          helper: "false"
       - run: pnpm build
       # The sanitized seed compiles the compiler's 700 MB module with one clang
       # process under AddressSanitizer. It peaks near 14 GB while the Node

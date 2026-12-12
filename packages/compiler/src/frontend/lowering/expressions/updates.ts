@@ -52,7 +52,7 @@ import { callableBox, isCallableTableValue } from "../callable-properties.js";
 import { refuseShadowedImplicitReader } from "../handle-properties.js";
 import { classToNumberConversion } from "../class-to-primitive.js";
 import { lowerPrimitiveUnionNumber } from "../lower-calls.js";
-import { dynUndefinedExpr, nodeThrowExpr, numLit, varRef } from "../../../ir/build.js";
+import { boolLit, dynUndefinedExpr, nodeThrowExpr, numLit, varRef } from "../../../ir/build.js";
 import { classFieldTarget } from "./property-access.js";
 import { fenceNodeModuleMutation } from "../lower-node-module.js";
 import { fenceCopiedKeyedWrite } from "./asserted-receiver.js";
@@ -63,6 +63,7 @@ import {
   staticFieldWriteTarget,
 } from "../lower-classes.js";
 import { checkRefusedMemberUse } from "../class-member-refusals.js";
+import { staticFieldReadValue, staticOwnUpdateTarget } from "../static-own-properties.js";
 import { fenceReadonlyExpandoWrite } from "../lower-expando.js";
 import { nsWritableTarget } from "../lower-namespaces.js";
 import { arrayNumberRead, arrayValueRead, arrayValueStore } from "../array-values.js";
@@ -410,6 +411,8 @@ export function lowerIncDec(
         };
       }
       fenceReadonlyExpandoWrite(lowerer, access);
+      const ownStatic = staticOwnUpdateTarget(lowerer, access);
+      if (ownStatic) return lowerIncDecOwnStatic(lowerer, expr, access, ownStatic, prefix);
       const target = staticFieldWriteTarget(lowerer, access) ?? nsWritableTarget(lowerer, access);
       if (target) {
         return lowerIncDecTarget(lowerer, expr, target, prefix);
@@ -712,8 +715,7 @@ export function lowerIncDec(
 
 /** Numeric updates read the represented slot once and write the computed
  * value back in that same representation. In particular, an unchecked
- * indexed initializer can leave undefined in an otherwise numeric binding. */
-export function lowerIncDecTarget(
+ * indexed initializer can leave undefined in an otherwise numeric binding. */ export function lowerIncDecTarget(
   lowerer: Lowerer,
   expr: ts.PrefixUnaryExpression | ts.PostfixUnaryExpression,
   target: { id: string; type: IrType },
@@ -851,6 +853,51 @@ export function lowerIncDecTarget(
   if (target.type.kind !== "f64")
     operatorUnsupported(lowerer, expr, op === "+" ? "++" : "--", [target.type]);
   return { kind: "incDec", op, prefix, localId: target.id, type: F64, loc };
+}
+
+/** `Sub.count++` on a static field its class inherits: JavaScript creates an
+ * own property on the subclass, so the update reads the value the subclass
+ * answers now, computes on it, stores it in the subclass's own storage, and
+ * claims the property there. A read through a class below the declarer
+ * answers that storage first (staticFieldReadValue). */
+function lowerIncDecOwnStatic(
+  lowerer: Lowerer,
+  expr: ts.PrefixUnaryExpression | ts.PostfixUnaryExpression,
+  access: ts.PropertyAccessExpression,
+  ownStatic: NonNullable<ReturnType<typeof staticOwnUpdateTarget>>,
+  prefix: boolean,
+): IrExpr {
+  const loc = locOf(expr);
+  const { info, own, found } = ownStatic;
+  const type = found.field.type;
+  const name = access.name.text;
+  const slot = lowerer.declareHiddenLocal("%ownStaticValue", type, true);
+  const updated = lowerIncDecTarget(lowerer, expr, { id: slot.id, type }, prefix);
+  const result = lowerer.declareHiddenLocal("%ownStaticResult", updated.type);
+  const stmts: IrStmt[] = [
+    {
+      kind: "varDecl",
+      localId: slot.id,
+      init: staticFieldReadValue(lowerer, info, name, found, loc),
+      loc,
+    },
+    ...(updated.kind === "seqExpr" ? updated.stmts : []),
+    {
+      kind: "varDecl",
+      localId: result.id,
+      init: updated.kind === "seqExpr" ? updated.result : updated,
+      loc,
+    },
+    { kind: "assign", localId: own.value, value: varRef(slot.id, type, loc), loc },
+    { kind: "assign", localId: own.flag, value: boolLit(true, loc), loc },
+  ];
+  return {
+    kind: "seqExpr",
+    stmts,
+    result: varRef(result.id, updated.type, loc),
+    type: updated.type,
+    loc,
+  };
 }
 
 /** `++`/`--` on a bigint value: old ± 1n. */

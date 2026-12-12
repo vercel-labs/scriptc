@@ -762,32 +762,42 @@ bool scr_js_wrapper_instance_of(ScrDyn *value, double kind_number) {
 }
 
 /* Object.prototype.toString: a String, Number or Boolean wrapper without a
- * string Symbol.toStringTag answers its kind's tag, and a BigInt or Symbol
- * wrapper reaches "[object BigInt]" and "[object Symbol]" only through the
- * tag its prototype inherits; otherwise the ordinary answer. +1. */
+ * string Symbol.toStringTag answers its kind's tag; a BigInt or Symbol
+ * wrapper answers its kind when the program has no Symbol unit, which is the
+ * only way a tag could shadow it, and the tag its prototype inherits
+ * otherwise. +1. */
 ScrStr *scr_js_wrapper_object_tag(ScrDyn *value) {
   ScrJsWrapperSlot *slot = scr_js_wrapper_slot_of(value);
   if (!slot) return scr_dyn_object_tag_of(value);
   int kind = slot->kind;
   scr_js_wrapper_slot_drop(slot);
   const ScrDyn *key = scr_dyn_to_string_tag_symbol();
-  if (key) {
-    ScrDyn *held = scr_dyn_retain(value);
-    ScrDyn *tag = scr_dyn_symbol_key_get(value, key, true);
-    scr_dyn_release(held);
-    if (tag || scr_exc_pending()) {
-      ScrStr *custom = NULL;
-      if (tag && tag->kind == SCR_DYN_STR) {
-        ScrJsonBuf text;
-        scr_jb_init(&text);
-        scr_jb_puts(&text, "[object ");
-        scr_jb_write(&text, tag->v.str->data, tag->v.str->len);
-        scr_jb_putc(&text, ']');
-        custom = scr_jb_finish(&text);
-      }
-      scr_dyn_release(tag);
-      if (custom || scr_exc_pending()) return custom;
+  if (!key) {
+    static const char *const unshadowed[SCR_JS_WRAPPER_KINDS] = {
+      "[object String]", "[object Number]", "[object Boolean]", "[object BigInt]", "[object Symbol]" };
+    if (kind == SCR_JS_WRAPPER_BIGINT || kind == SCR_JS_WRAPPER_SYMBOL) {
+      const ScrDyn *default_prototype = scr_js_wrapper_prototypes[kind];
+      const ScrDyn *proto = value->prototype;
+      while (proto && proto != default_prototype) proto = proto->prototype;
+      if (!proto) return scr_str_new("[object Object]", 15);
     }
+    return scr_str_new(unshadowed[kind], strlen(unshadowed[kind]));
+  }
+  ScrDyn *held = scr_dyn_retain(value);
+  ScrDyn *tag = scr_dyn_symbol_key_get(value, key, true);
+  scr_dyn_release(held);
+  if (tag || scr_exc_pending()) {
+    ScrStr *custom = NULL;
+    if (tag && tag->kind == SCR_DYN_STR) {
+      ScrJsonBuf text;
+      scr_jb_init(&text);
+      scr_jb_puts(&text, "[object ");
+      scr_jb_write(&text, tag->v.str->data, tag->v.str->len);
+      scr_jb_putc(&text, ']');
+      custom = scr_jb_finish(&text);
+    }
+    scr_dyn_release(tag);
+    if (custom || scr_exc_pending()) return custom;
   }
   static const char *const tags[SCR_JS_WRAPPER_KINDS] = {
     "[object String]", "[object Number]", "[object Boolean]", "[object Object]", "[object Object]" };

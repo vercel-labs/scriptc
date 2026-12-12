@@ -42,7 +42,11 @@ export function selectOutputPaths(
     explicitOut === undefined
       ? join(dirname(absoluteInput), ".scriptc")
       : dirname(resolve(explicitOut));
-  const stem = basename(absoluteInput).replace(/\.(ts|mts|cts|js|mjs|cjs|c|ll)$/, "");
+  const name = basename(absoluteInput);
+  const stripped = name.replace(/\.(tsx|jsx|ts|mts|cts|js|mjs|cjs|c|ll)$/, "");
+  // A file named only by its extension (`.tsx`) keeps that name as its stem: an
+  // empty stem would make the default executable path the output directory.
+  const stem = stripped === "" ? name : stripped;
   return {
     outDir,
     outPath:

@@ -429,6 +429,8 @@ import {
   checkedRestCallArgs,
   lowerSpreadArgsCall,
   completeArgs,
+  completeCallArgs,
+  withTrailingEffects,
   spreadCompletedArgTypes,
   omittedArgFor,
 } from "./call-arguments.js";
@@ -2303,7 +2305,6 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
         const calleeDecl = calleeSymbol?.valueDeclaration;
         if (calleeDecl && ts.isFunctionDeclaration(calleeDecl))
           refuseWrittenParamCopy(lowerer, expr, calleeDecl, sig);
-        const args = lowerer.completeArgs(expr.arguments.nodes, sig.params, loc, expr);
         const declaration = calleeDecl;
         // A bare call supplies undefined as this, even inside a callback
         // currently carrying a receiver. The value-call ABI saves and
@@ -2313,6 +2314,7 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
           ts.isFunctionDeclaration(declaration) &&
           declaration.parameters.nodes.some(isThisParameter)
         ) {
+          const args = lowerer.completeArgs(expr.arguments.nodes, sig.params, loc, expr);
           const callee = lowerer.lowerExpr(expr.expression);
           return reconcileOverloadReturn(lowerer, expr, {
             kind: "callValue",
@@ -2322,13 +2324,26 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
             loc,
           });
         }
-        return reconcileOverloadReturn(lowerer, expr, {
-          kind: "call",
-          callee: sig.name,
-          args,
-          type: sig.returnType,
+        // The direct call names its callee statically, so surplus effects a
+        // parameterless callee has no argument slot for run between the
+        // (empty) argument list and the invocation.
+        const { args, trailing } = completeCallArgs(
+          lowerer,
+          expr.arguments.nodes,
+          sig.params,
           loc,
-        });
+          expr,
+        );
+        return withTrailingEffects(
+          reconcileOverloadReturn(lowerer, expr, {
+            kind: "call",
+            callee: sig.name,
+            args,
+            type: sig.returnType,
+            loc,
+          }),
+          trailing,
+        );
       }
       // An ambient `declare function` nothing defines: Node evaluates
       // the callee first and throws ReferenceError before any argument

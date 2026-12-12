@@ -425,6 +425,10 @@ void scr_dyn_install_to_string_tag_symbol(ScrDyn *key) {
 }
 const ScrDyn *scr_dyn_to_string_tag_symbol(void) { return scr_to_string_tag_symbol; }
 
+/* Symbol.toPrimitive (scr_dyn.h): the wrapper unit's Symbol.prototype
+ * member, NULL before the program first evaluates it. */
+const ScrDyn *scr_dyn_to_primitive_symbol(void) { return scr_to_primitive_symbol; }
+
 /* Set by scr_symbol.c's constructor (scr_dyn.h): makes the well-known
  * symbol `name`, which installs it like a program's own read does. */
 void (*scr_sym_well_known_make_hook)(const char *name, size_t len) = NULL;
@@ -4766,7 +4770,7 @@ static void scr_dyn_primitive_protos_cleanup(void) {
   }
 }
 ScrDyn *scr_dyn_primitive_prototype(double kind) {
-  if (kind >= 0 && kind <= 2 && scr_js_wrapper_primitive_proto_hook) {
+  if (kind >= 0 && kind <= 4 && scr_js_wrapper_primitive_proto_hook) {
     ScrDyn *wrapped = scr_js_wrapper_primitive_proto_hook(kind);
     if (wrapped) return wrapped;
   }
@@ -13220,7 +13224,10 @@ static ScrDyn *scr_native_iterator_value(ScrNativeIterator *iterator, bool *done
   ScrMap *map = source && (iterator->kind == 2 || iterator->kind == 3) ? source->v.handle.ptr : NULL;
   if (map) iterator->index = scr_map_iter_skip(map, iterator->index);
   double length = !items ? 0 : iterator->array_like ? iterator->limit : map ? scr_map_iter_count(map) : items->kind == SCR_DYN_ARR ? (double)scr_dyn_arr_length(items)
-    : items->kind == SCR_DYN_BYTES ? (double)items->v.bytes->len : scr_str_utf16_len(items->v.str);
+    : items->kind == SCR_DYN_BYTES ? (double)items->v.bytes->len
+    /* A source rebound in place to a non-array view (see
+     * scr_dyn_array_iterator_step_at) has no elements to read. */
+    : items->kind == SCR_DYN_STR ? scr_str_utf16_len(items->v.str) : 0;
   bool done = !source || iterator->index >= length;
   ScrDyn *value;
   if (done) {
@@ -13511,6 +13518,18 @@ ScrDyn *scr_dyn_array_iterator_resume(const ScrDyn *source, double index) {
   ScrDyn *result = scr_native_iterator_new((ScrDyn *)source);
   ((ScrNativeIterator *)result->v.handle.ptr)->index = index;
   return result;
+}
+
+/* One builtin values-iterator step of `source` at `index`, exactly as the
+ * native array iterator takes it: for a for-of whose fast-path admission no
+ * longer holds (loop-body code rebound the capsule), so the remaining steps
+ * follow the protocol from the right position. +1 with *done set, or NULL
+ * with the exception pending. */
+ScrDyn *scr_dyn_array_iterator_step_at(const ScrDyn *source, double index, bool *done) {
+  ScrDyn *iterator = scr_dyn_array_iterator_resume(source, index);
+  ScrDyn *value = scr_native_iterator_value(iterator->v.handle.ptr, done);
+  scr_dyn_release(iterator);
+  return value;
 }
 
 /* A read site's answer for a receiver without a layout whose property is

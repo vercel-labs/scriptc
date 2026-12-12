@@ -78,7 +78,9 @@ bool scr_dyn_array_iter_fast(const ScrDyn *value) {
 
 /* Step `index` of an array scr_dyn_array_iter_fast admitted, as the array
  * iterator's next() reads it: past the live length the loop is done;
- * otherwise the element, through the prototype chain for a hole. +1, or NULL
+ * otherwise the element, through the prototype chain for a hole. The
+ * admission is not trusted across steps: a capsule that is no longer a live
+ * native array steps through the native array iterator instead. +1, or NULL
  * with the exception pending (a throwing indexed getter). */
 ScrDyn *scr_dyn_array_iter_at(const ScrDyn *array, double index) {
   ScrDyn *value;
@@ -93,6 +95,20 @@ ScrDyn *scr_dyn_array_iter_at(const ScrDyn *array, double index) {
                                                          : scr_dyn_arr_at(array, index);
     if (!value) return NULL;
     scr_array_iter_done = false;
+    return value;
+  }
+  /* The admission held when the loop opened, but the body runs between
+   * steps and can change the source in place: a checked tuple conversion
+   * adopts an untyped array as a record-backed capsule, and boxing the same
+   * native value under another type rebinds an interned capsule to record or
+   * class hooks. Recheck that it is still a live native array before
+   * touching its ScrArr or element hooks, and otherwise take this and every
+   * later step as the builtin array iterator would, from this index. */
+  if (array->kind != SCR_DYN_TYPED_REF || !scr_dyn_typed_ref_array_ops(array)) {
+    bool done = false;
+    value = scr_dyn_array_iterator_step_at(array, index, &done);
+    if (!value) return NULL;
+    scr_array_iter_done = done;
     return value;
   }
   /* A live native array: an in-range element directly, completion by its

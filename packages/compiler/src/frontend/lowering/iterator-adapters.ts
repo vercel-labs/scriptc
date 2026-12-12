@@ -19,6 +19,7 @@ import {
 import { streamTypedRefEligible } from "../../ir/analysis.js";
 import { typeKey, genResultRecord } from "../type-mapper.js";
 import type { Lowerer } from "./lowerer.js";
+import { collectionMemberGranted } from "./handle-properties.js";
 import { extractIteratorValue, genStep, genValue, stepDrivable } from "./lower-generators.js";
 import { lowerSafeIndexRead } from "./array-values.js";
 import { requireLiveBytes } from "./buffers.js";
@@ -64,6 +65,15 @@ function collectionIteratorSlotValue(
   const receiver = expr.recv.value;
   const collT = receiver.type;
   if (collT.kind !== "map" && collT.kind !== "set") return null;
+  // Only the typed collection lowering's own call names the builtin
+  // iteration method: an own member the program gave the collection lowers
+  // to the same `dynInvoke` shape, and its result is the program's own
+  // iterator, not a native cursor over the collection.
+  if (!lowerer.builtinCollectionIteratorCalls.has(expr)) return null;
+  // The walk opens the collection's builtin `values` cursor and indexes it,
+  // so a program that gave the collection an own `values` member must keep
+  // the checked adapter over the invocation it wrote.
+  if (collectionMemberGranted(lowerer, collT.kind === "map" ? "Map" : "Set", "values")) return null;
   if (expected.async || expected.yieldT.kind === "void") return null;
   if (expected.retT.kind !== "void" && expected.retT.kind !== "dyn") return null;
   if (expected.nextT.kind !== "undefinedT" && expected.nextT.kind !== "dyn") return null;
@@ -565,6 +575,10 @@ export function lowerCollectionIteratorValue(
   const collT = receiver.type;
   if ((collT.kind !== "map" && collT.kind !== "set") || type.kind !== "generator") return null;
   if (type.retT.kind !== "void" || type.nextT.kind !== "undefinedT") return null;
+  // The walk opens the collection's builtin `values` cursor and indexes it:
+  // a program that gave the collection an own `values` member keeps the
+  // ordinary path over the member it wrote instead.
+  if (collectionMemberGranted(lowerer, collT.kind === "map" ? "Map" : "Set", "values")) return null;
   const keyT = collT.kind === "map" ? collT.key : collT.elem;
   const valueT = collT.kind === "map" ? collT.value : collT.elem;
   const resultType = genResultRecord(type.yieldT, type.retT, lowerer.shapes, lowerer.unions);

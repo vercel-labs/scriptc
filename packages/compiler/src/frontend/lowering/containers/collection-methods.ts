@@ -60,6 +60,7 @@ import { isMimeParamsIterable } from "../builtins/mime.js";
 import { isSearchParamsIterable } from "../builtins/url.js";
 import { classGeneratorIterable } from "../class-iterables.js";
 import { generatorDrain, lowerCollectionIteratorValue } from "../iterator-adapters.js";
+import { collectionMemberGranted, shadowedCollectionMember } from "../handle-properties.js";
 
 /** `<collection>.forEach(...)` in a JavaScript source whose call form the
  * typed desugar cannot express (a non-callable or differently shaped
@@ -151,6 +152,10 @@ export function lowerMapMethodCall(
   if (receiverIr?.kind !== "map") return null;
   // Collection views can refine has() while retaining its native ABI.
   if (!probedUntyped && !lowerer.isStdlibMember(access) && name !== "has") return null;
+  // An own member the program's JavaScript gave the collection (a grant) is
+  // not the builtin method: the call keeps the ordinary lowering, which
+  // dispatches through the handle's box.
+  if (shadowedCollectionMember(lowerer, access)) return null;
   const loc = locOf(call);
   const value = lowerer.lowerExpr(access.expression);
   // A receiver the checker types `Map<any, any>` (inference residue of an
@@ -300,6 +305,11 @@ function lowerCollectionIteratorCall(
   const boxed = lowerer.coerceInto(access.expression, receiver, DYN);
   const result = lowerDynDispatchMethodCall(lowerer, call, access, boxed, false);
   if (!result) throw new InternalCompilerError(`missing collection iterator dispatch: ${method}`);
+  // Only this call is the builtin method; the iterator-slot adapter may
+  // rewrite it into a native walk (iterator-adapters.ts). The same
+  // `dynInvoke` shape also comes from a member the program gave the
+  // collection, whose result must stay the program's own iterator.
+  lowerer.builtinCollectionIteratorCalls.add(result);
   return result;
 }
 
@@ -748,6 +758,10 @@ export function lowerSetMethodCall(
   // Type mapping checked that view's native ABI; the value check below
   // still rejects structural mocks and assertions over other objects.
   if (!probedUntyped && !lowerer.isStdlibMember(access) && name !== "has") return null;
+  // An own member the program's JavaScript gave the set (a grant) is not the
+  // builtin method: the call keeps the ordinary lowering, which dispatches
+  // through the handle's box.
+  if (shadowedCollectionMember(lowerer, access)) return null;
   const loc = locOf(call);
   const value = lowerer.lowerExpr(access.expression);
   let receiver =
@@ -1785,7 +1799,12 @@ export function mapFromSeedValue(
       { kind: "generator", yieldT: seed.type.elem, retT: VOID, nextT: UNDEFINED_T },
       loc,
     );
-    return walk ? mapFromSeedValue(lowerer, walk, mapT) : null;
+    if (walk) return mapFromSeedValue(lowerer, walk, mapT);
+    if (!collectionMemberGranted(lowerer, "Set", "values")) return null;
+    // An own `values` member keeps the indexed walk from opening its native
+    // cursor; the set's default iterator is still the builtin one, so the
+    // boxed set seeds the map through the iterator protocol.
+    return dynCollectionSeed(lowerer, lowerer.coerceToExpected(seed, DYN), mapT, loc);
   }
   if (seed.type.kind === "map") {
     if (!typeEquals(seed.type, mapT)) return null;

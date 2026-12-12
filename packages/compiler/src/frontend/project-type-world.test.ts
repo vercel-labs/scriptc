@@ -55,6 +55,30 @@ test("a project with an explicit lib keeps it", () => {
   }
 });
 
+test("customConditions select the same package imports target for checking and module order", () => {
+  const { directory, file } = project(
+    { strict: true, module: "nodenext", customConditions: ["source"] },
+    'import { value } from "#lib.js";\nconsole.log(value);\n',
+  );
+  writeFileSync(
+    join(directory, "package.json"),
+    JSON.stringify({
+      type: "module",
+      imports: { "#*.js": { source: "./*.ts", default: "./dist/*.js" } },
+    }),
+  );
+  const lib = join(directory, "lib.ts");
+  writeFileSync(lib, 'export const value = "hello";\n');
+  const load = loadProgram(file);
+  try {
+    expect(checkPreflight(load)).toEqual([]);
+    expect(load.moduleOrder.map((sf) => sf.fileName)).toEqual([lib, file]);
+  } finally {
+    load.dispose();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 // A type package the project names is resolved and joins the program, so
 // its globals are visible to the checker.
 test("a project's named types package is visible", () => {

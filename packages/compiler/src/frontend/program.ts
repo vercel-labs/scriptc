@@ -81,6 +81,7 @@ import {
   resolveTypeDirective,
   resolveTypesAsProject,
   type ProjectTypeResolution,
+  setProjectCustomConditions,
   setProjectPathMappings,
   setProjectRealm,
 } from "./resolve.js";
@@ -2020,6 +2021,7 @@ function loadProgram7(
   overlayer?: (program: ts.Program, round: number) => ReadonlyMap<string, string> | null,
 ): LoadResult & { disposeAll: () => void } {
   const config = adoptProjectConfig7(host, entryPath);
+  setProjectCustomConditions(config.options.customConditions);
   const configuredPaths = config.options["paths"];
   setProjectPathMappings(
     configuredPaths !== undefined && typeof configuredPaths === "object" && configuredPaths !== null

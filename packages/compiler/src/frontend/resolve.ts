@@ -4,8 +4,8 @@
  * TypeScript world cross this module, so both lanes may share it.
  *
  * The contract is PARITY with typescript@5.9.3's answers under scriptc's
- * fixed resolution options plus the active project's normalized `paths`
- * mappings (moduleResolution bundler, allowJs, checkJs, resolveJsonModule,
+ * fixed resolution options plus the project's `paths` and `customConditions`
+ * (moduleResolution bundler, allowJs, checkJs, resolveJsonModule,
  * allowImportingTsExtensions — program.ts's COMPILER_OPTIONS): candidate
  * lists below are transcribed from probed failedLookupLocations of
  * ts.resolveModuleName / the resolved answers on
@@ -504,7 +504,16 @@ function loadAsJsDirectory(base: string): string | null {
  * scriptc's own: the checker's host serves each manifest with the scriptc
  * branch under those keys (scriptc-condition.ts), so the declarations and
  * sources this world finds are the ones the checker types. */
-const EXPORT_CONDITIONS = new Set(["types", "import", "default", SCRIPTC_CONDITION]);
+const DEFAULT_EXPORT_CONDITIONS = ["types", "import", "default", SCRIPTC_CONDITION];
+const EXPORT_CONDITIONS = new Set(DEFAULT_EXPORT_CONDITIONS);
+
+/** Project conditions augment the checker's bundler conditions, not the
+ * separate runtime conditions for static npm packages or Node. */
+export function setProjectCustomConditions(conditions: readonly string[] | undefined): void {
+  EXPORT_CONDITIONS.clear();
+  for (const condition of DEFAULT_EXPORT_CONDITIONS) EXPORT_CONDITIONS.add(condition);
+  if (conditions) for (const condition of conditions) EXPORT_CONDITIONS.add(condition);
+}
 
 /** The bundler condition set minus "types" — what an opted-in --npm-static
  * package resolves with (its declarations are hidden from resolution; the
@@ -1395,6 +1404,7 @@ export function clearResolveCaches(): void {
   projectRealmPkgJson = null;
   projectRealmSet = false;
   projectPathMappings = null;
+  setProjectCustomConditions(undefined);
   answeredProjectTypes.clear();
 }
 

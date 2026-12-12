@@ -1862,7 +1862,25 @@ function lowerArrayFlatCall(
         .get(elem.unionId)
         ?.arms.some((arm) => arm.kind === "array" || arm.kind === "dyn") ??
         true));
-  if (!elemCouldNest(receiverType.elem) && call.arguments.nodes[0]) {
+  // Tuple rows (`[T, U][]`): every positive depth reaches the positions.
+  const tupleRows = !elemCouldNest(receiverType.elem) && flatTupleNests(lowerer, receiverType.elem);
+  if (tupleRows && call.arguments.nodes[0]) {
+    // The receiver evaluates before the depth, as Array.prototype.flat
+    // reads them. A literal depth picks its walk statically; any other
+    // depth picks it at run time.
+    const depthNode = call.arguments.nodes[0];
+    const receiver = lowerer.lowerExpr(access.expression);
+    const depthValue = lowerer.lowerExpr(depthNode);
+    const literal = literalFlatDepth(depthValue);
+    if (literal === null)
+      return flatTupleRuntimeDepth(lowerer, call, receiver, receiverType, depthValue, depthNode);
+    const remaining = Number.isNaN(literal) || literal <= 0 ? 0 : Math.trunc(literal);
+    if (remaining === 0) return flatCopyOf(receiver, receiverType, loc);
+    const tuples = flatTupleElements(lowerer, call, receiver, receiverType, remaining);
+    if ("expr" in tuples) return tuples.expr;
+    lowerer.noLowering(tuples.surface, call);
+  }
+  if (!elemCouldNest(receiverType.elem) && !tupleRows && call.arguments.nodes[0]) {
     const receiver = lowerer.lowerExpr(access.expression);
     const depth = lowerArrayPosition(
       lowerer,
@@ -1900,6 +1918,14 @@ function lowerArrayFlatCall(
   let flattened = false;
   while (remaining > 0) {
     const elem = currentType.elem;
+    if (elem.kind !== "array" && flatTupleNests(lowerer, elem)) {
+      // A tuple element is the array it spells: its positions append in
+      // order, at every level of the depth (Node's flat treats one as an
+      // array). One lifted loop walks the levels the depth reaches.
+      const tuples = flatTupleElements(lowerer, call, result, currentType, remaining);
+      if ("expr" in tuples) return tuples.expr;
+      lowerer.noLowering(tuples.surface, call);
+    }
     if (elem.kind !== "array" && elemCouldNest(elem)) {
       // `(T | T[])[]`: one level decides each element by its arm, and the
       // T[] it leaves has nothing further to flatten.
@@ -1908,6 +1934,12 @@ function lowerArrayFlatCall(
       lowerer.noLowering(".flat over elements with runtime-dependent array shape", call);
     }
     if (elem.kind !== "array") break;
+    if (flatEmptyTupleElem(lowerer, elem) && flatLeavesNothing(lowerer, call)) {
+      // `[][]`: each element is the empty tuple, so the result is a fresh
+      // empty array once the receiver has evaluated.
+      const empty = flatEmptyResult(result, lowerer.mapTypeOf(lowerer.typeOf(call)), loc);
+      if (empty !== null) return empty;
+    }
     result = {
       kind: "arrIntrinsic",
       method: "flatOne",
@@ -1920,17 +1952,28 @@ function lowerArrayFlatCall(
     remaining--;
     flattened = true;
   }
-  if (!flattened) {
-    result = {
-      kind: "arrIntrinsic",
-      method: "flatCopy",
-      receiver: result,
-      args: [{ kind: "arrayLit", elems: [], type: currentType, loc }],
-      type: currentType,
-      loc,
-    };
-  }
+  if (!flattened) result = flatCopyOf(result, currentType, loc);
   return result;
+}
+
+/** Whether `elem` is the representation of the empty tuple `[]`: an array
+ * of the unit-only element, which never holds one. */
+function flatEmptyTupleElem(lowerer: Lowerer, elem: IrType): boolean {
+  if (elem.kind !== "array" || elem.elem.kind !== "union") return false;
+  const arms = lowerer.unions.get(elem.elem.unionId)?.arms ?? [];
+  return arms.length > 0 && arms.every((arm) => isUnitType(arm));
+}
+
+/** `.flat(0)`: one dense copy pass of `receiver`, which skips its holes. */
+function flatCopyOf(receiver: IrExpr, arrT: IrType & { kind: "array" }, loc: SrcLoc): IrExpr {
+  return {
+    kind: "arrIntrinsic",
+    method: "flatCopy",
+    receiver,
+    args: [{ kind: "arrayLit", elems: [], type: arrT, loc }],
+    type: arrT,
+    loc,
+  };
 }
 
 /** `.flat()` over an array whose elements are each a T or a T[]
@@ -2127,6 +2170,636 @@ function flatValueOrArrayElements(
     });
   }
   return { kind: "call", callee: helper, args: [receiver], type: outT, loc };
+}
+
+/** Whether `elem` is one of the fixed tuples the checker spells positionally
+ * (a record shape flagged `tuple`). A tuple holds the same values the array
+ * it spells does, and `Array.prototype.flat` flattens it as that array. */
+function flatTupleElem(lowerer: Lowerer, elem: IrType): elem is IrType & { kind: "record" } {
+  return elem.kind === "record" && lowerer.shapes.get(elem.shapeId)?.tuple === true;
+}
+
+/** A tuple's positions in index order ("0", "1", "10", …). */
+function flatTuplePositions(
+  lowerer: Lowerer,
+  tuple: IrType & { kind: "record" },
+): readonly { name: string; type: IrType }[] {
+  return [...(lowerer.shapes.get(tuple.shapeId)?.fields ?? [])].sort(
+    (a, b) => Number(a.name) - Number(b.name),
+  );
+}
+
+/** Whether flattening `elem` reaches a tuple's positions: a tuple element
+ * itself, or a union with such an arm. An array element nests one level
+ * down and stays with the array intrinsics, so it does not count here. */
+function flatTupleNests(lowerer: Lowerer, elem: IrType, seen = new Set<string>()): boolean {
+  if (flatTupleElem(lowerer, elem)) return true;
+  if (elem.kind !== "union") return false;
+  // A recursive alias can name this union again below its own arms.
+  if (seen.has(elem.unionId)) return false;
+  seen.add(elem.unionId);
+  const arms = lowerer.unions.get(elem.unionId)?.arms ?? [];
+  return arms.some((arm) => flatTupleNests(lowerer, arm, seen));
+}
+
+/** How many types one lifted `.flat` walk may visit: `flat(Infinity)` over a
+ * recursive alias would otherwise walk for ever. */
+const FLAT_TUPLE_WALK_BUDGET = 256;
+
+/** The types a `.flat(depth)` walk over `elem` leaves, in order: an array or
+ * tuple contributes what its elements or positions hold a level down, a
+ * union what each of its arms holds, and any other value itself. Null when
+ * the walk visits more types than any flattening needs, or when it would
+ * look inside a checked-dynamic value (`budget.dynamic` then says so). */
+function flatLeafTypes(
+  lowerer: Lowerer,
+  elem: IrType,
+  depth: number,
+  budget: { left: number; dynamic?: boolean },
+): IrType[] | null {
+  if (budget.left-- <= 0) return null;
+  if (depth <= 0) return [elem];
+  // A checked-dynamic value may hold an array, and a depth it still has to
+  // flatten has no static answer for one: no typed walk leaves it.
+  if (elem.kind === "dyn") {
+    budget.dynamic = true;
+    return null;
+  }
+  if (elem.kind === "array") return flatLeafTypes(lowerer, elem.elem, depth - 1, budget);
+  if (flatTupleElem(lowerer, elem)) {
+    const leaves: IrType[] = [];
+    for (const position of flatTuplePositions(lowerer, elem)) {
+      const held = flatLeafTypes(lowerer, position.type, depth - 1, budget);
+      if (held === null) return null;
+      leaves.push(...held);
+    }
+    return leaves;
+  }
+  if (elem.kind === "union") {
+    const leaves: IrType[] = [];
+    for (const arm of lowerer.unions.get(elem.unionId)?.arms ?? []) {
+      const held = flatLeafTypes(lowerer, arm, depth, budget);
+      if (held === null) return null;
+      leaves.push(...held);
+    }
+    return leaves;
+  }
+  return [elem];
+}
+
+/** The locals and the visit budget of one lifted `.flat` walk. */
+interface FlatTupleWalk {
+  locals: { id: string; name: string; type: IrType; mutable: boolean }[];
+  next: number;
+  budget: { left: number };
+}
+
+function flatWalkerLength(arr: IrExpr, loc: SrcLoc): IrExpr {
+  return { kind: "arrIntrinsic", method: "length", receiver: arr, args: [], type: F64, loc };
+}
+
+/** `value` held in a local of the walk: a tuple's positions and a union's
+ * arms read it more than once. */
+function flatWalkerHold(
+  walk: FlatTupleWalk,
+  value: IrExpr,
+  loc: SrcLoc,
+): { decl: IrStmt; ref: IrExpr } {
+  const id = `held.${walk.next++}`;
+  walk.locals.push({ id, name: "held", type: value.type, mutable: false });
+  return {
+    decl: { kind: "varDecl", localId: id, init: value, loc },
+    ref: varRef(id, value.type, loc),
+  };
+}
+
+/** One array read as the slot's declared element: a read carries the hole's
+ * undefined arm, which the loop's presence test has already excluded. A
+ * union element keeps its arms in the read's union; any other element
+ * narrows to itself. Null when the read's arms do not name the element. */
+function flatSlotValue(lowerer: Lowerer, read: IrExpr, elem: IrType, loc: SrcLoc): IrExpr | null {
+  if (typeEquals(read.type, elem) || elem.kind === "union") return read;
+  if (read.type.kind !== "union") return null;
+  const tag = lowerer.armTag(read.type.unionId, elem);
+  if (tag < 0) return null;
+  return { kind: "unionNarrow", unionId: read.type.unionId, tag, value: read, type: elem, loc };
+}
+
+/** Statements appending what a `.flat()` walk over `value` (of `elem`)
+ * leaves at `depth`: a present element of an array or position of a tuple a
+ * level down, in order, and the value itself at the bottom. Holes are
+ * skipped, as Array.prototype.flat skips them. Null when the walk visits
+ * more types than any flattening needs. */
+function flatAppendStmts(
+  lowerer: Lowerer,
+  walk: FlatTupleWalk,
+  out: IrExpr,
+  outElem: IrType,
+  value: IrExpr,
+  elem: IrType,
+  depth: number,
+  loc: SrcLoc,
+): IrStmt[] | null {
+  if (walk.budget.left-- <= 0) return null;
+  const storeLeaf = (): IrStmt[] => {
+    // A union value (an element read, a position that may be undefined) is
+    // held in a local of the walk first: the store tests its arms, and a
+    // temporary it declared itself would belong to the enclosing function.
+    if (value.kind === "varRef" || value.type.kind !== "union")
+      return [arrayValueStore(lowerer, out, flatWalkerLength(out, loc), value, outElem, loc)];
+    const held = flatWalkerHold(walk, value, loc);
+    return [
+      held.decl,
+      arrayValueStore(lowerer, out, flatWalkerLength(out, loc), held.ref, outElem, loc),
+    ];
+  };
+  if (depth <= 0) return storeLeaf();
+  if (elem.kind === "dyn") return null;
+  if (elem.kind === "array") {
+    const indexId = `index.${walk.next++}`;
+    const listId = `list.${walk.next++}`;
+    walk.locals.push({ id: listId, name: "list", type: elem, mutable: false });
+    walk.locals.push({ id: indexId, name: "index", type: F64, mutable: true });
+    const list = varRef(listId, elem, loc);
+    const index = varRef(indexId, F64, loc);
+    const read = arrayValueRead(lowerer, list, index, elem.elem, loc);
+    const slot = flatSlotValue(lowerer, read, elem.elem, loc);
+    if (slot === null) return null;
+    const inner = flatAppendStmts(lowerer, walk, out, outElem, slot, elem.elem, depth - 1, loc);
+    if (inner === null) return null;
+    return [
+      { kind: "varDecl", localId: listId, init: value, loc },
+      {
+        kind: "for",
+        init: { kind: "varDecl", localId: indexId, init: numLit(0, loc), loc },
+        cond: {
+          kind: "bin",
+          op: "<",
+          left: index,
+          right: flatWalkerLength(list, loc),
+          type: BOOL,
+          loc,
+        },
+        update: {
+          kind: "assign",
+          localId: indexId,
+          value: { kind: "bin", op: "+", left: index, right: numLit(1, loc), type: F64, loc },
+          loc,
+        },
+        body: [
+          { kind: "if", cond: arrayIndexPresent(list, index, loc), then: inner, else_: null, loc },
+        ],
+        loc,
+      },
+    ];
+  }
+  if (flatTupleElem(lowerer, elem)) {
+    const held = flatWalkerHold(walk, value, loc);
+    const stmts: IrStmt[] = [held.decl];
+    for (const position of flatTuplePositions(lowerer, elem)) {
+      const field: IrExpr = {
+        kind: "recordGet",
+        obj: held.ref,
+        shapeId: elem.shapeId,
+        field: position.name,
+        type: position.type,
+        loc,
+      };
+      const inner = flatAppendStmts(
+        lowerer,
+        walk,
+        out,
+        outElem,
+        field,
+        position.type,
+        depth - 1,
+        loc,
+      );
+      if (inner === null) return null;
+      stmts.push(...inner);
+    }
+    return stmts;
+  }
+  if (elem.kind === "union") {
+    // The value's union carries the read's extra arms; the element's own
+    // arms are the ones a value can hold here.
+    const valueT = value.type;
+    if (valueT.kind !== "union") return null;
+    const held = flatWalkerHold(walk, value, loc);
+    const stmts: IrStmt[] = [held.decl];
+    for (const arm of lowerer.unions.get(elem.unionId)?.arms ?? []) {
+      const tag = lowerer.armTag(valueT.unionId, arm);
+      if (tag < 0) return null;
+      const narrowed: IrExpr = isUnitType(arm)
+        ? { kind: "unitLit", unit: arm.kind === "nullT" ? "null" : "undefined", type: arm, loc }
+        : { kind: "unionNarrow", unionId: valueT.unionId, tag, value: held.ref, type: arm, loc };
+      const inner = flatAppendStmts(lowerer, walk, out, outElem, narrowed, arm, depth, loc);
+      if (inner === null) return null;
+      stmts.push({
+        kind: "if",
+        cond: {
+          kind: "unionIsTag",
+          unionId: valueT.unionId,
+          tag,
+          negated: false,
+          value: held.ref,
+          type: BOOL,
+          loc,
+        },
+        then: inner,
+        else_: null,
+        loc,
+      });
+    }
+    return stmts;
+  }
+  return storeLeaf();
+}
+
+/** Whether a leaf is, or holds an arm that is, a checked-dynamic value. */
+function flatLeafDynamic(lowerer: Lowerer, leaf: IrType): boolean {
+  if (leaf.kind === "dyn") return true;
+  if (leaf.kind !== "union") return false;
+  return (lowerer.unions.get(leaf.unionId)?.arms ?? []).some((arm) =>
+    flatLeafDynamic(lowerer, arm),
+  );
+}
+
+/** Whether the flattened element type the walk leaves is the type the
+ * checker gives the call, or narrows into it: `flat(Infinity)` types as the
+ * union of every literal depth (`FlatArray<T, -1 | 0 | 1 | …>[]`), whose
+ * arms include the types every one of those depths leaves. */
+function flatFitsDeclared(lowerer: Lowerer, outElem: IrType, declared: IrType): boolean {
+  if (typeEquals(outElem, declared)) return true;
+  if (declared.kind !== "union") return false;
+  const arms =
+    outElem.kind === "union" ? (lowerer.unions.get(outElem.unionId)?.arms ?? []) : [outElem];
+  return arms.every((arm) => lowerer.armTag(declared.unionId, arm) >= 0);
+}
+
+/** How many levels `elem` nests: an array or tuple contributes one and
+ * continues into what it holds, a union what its deepest arm holds. Caps at
+ * 64 levels, far past any nesting a program spells. */
+function flatNestLevels(lowerer: Lowerer, elem: IrType, seen = new Set<string>()): number {
+  if (elem.kind === "array") return 1 + Math.min(64, flatNestLevels(lowerer, elem.elem, seen));
+  if (flatTupleElem(lowerer, elem)) {
+    let deepest = 0;
+    for (const position of flatTuplePositions(lowerer, elem))
+      deepest = Math.max(deepest, 1 + flatNestLevels(lowerer, position.type, seen));
+    return Math.min(64, deepest);
+  }
+  if (elem.kind !== "union") return 0;
+  // A recursive alias can name this union again below its own arms.
+  if (seen.has(elem.unionId)) return 0;
+  seen.add(elem.unionId);
+  let deepest = 0;
+  for (const arm of lowerer.unions.get(elem.unionId)?.arms ?? [])
+    deepest = Math.max(deepest, flatNestLevels(lowerer, arm, seen));
+  return deepest;
+}
+
+const FLAT_NOT_THE_RESULT =
+  ".flat over tuple elements whose flattened element type is not the result type";
+const FLAT_LOOKS_INSIDE_DYNAMIC =
+  ".flat over tuple elements with a checked-dynamic position the depth would look inside";
+
+/** How many levels below the receiver's elements a `.flat` walk over `arrT`
+ * can reach: a depth past it flattens every level there is, so it shares
+ * the walk of the depth that reaches the bottom. */
+function flatTupleNesting(lowerer: Lowerer, arrT: IrType & { kind: "array" }): number {
+  return Math.max(0, flatNestLevels(lowerer, arrT) - 1);
+}
+
+/** The distinct types the elements of `arrT` leave when they flatten at
+ * `depth`, in order. `dynamic` when the walk would look inside a
+ * checked-dynamic value; a walk past the visit budget has neither. */
+function flatTupleLeaves(
+  lowerer: Lowerer,
+  arrT: IrType & { kind: "array" },
+  depth: number,
+): { leaves: IrType[] } | { dynamic: boolean } {
+  const budget: { left: number; dynamic?: boolean } = { left: FLAT_TUPLE_WALK_BUDGET };
+  // The walk starts one level above the receiver's elements, so those
+  // elements flatten at `depth`.
+  const found = flatLeafTypes(lowerer, arrT, depth + 1, budget);
+  if (found === null) return { dynamic: budget.dynamic === true };
+  const leaves: IrType[] = [];
+  for (const leaf of found) if (!leaves.some((seen) => typeEquals(seen, leaf))) leaves.push(leaf);
+  return { leaves };
+}
+
+/** Whether a value of `leaf` stores into an element of `outT`: the same
+ * type, an arm of its union (every arm, for a union leaf), a value a
+ * checked-dynamic slot converts, or, in a `(T | undefined)[]` of a
+ * primitive T, a T or a present undefined. */
+function flatLeafStores(lowerer: Lowerer, leaf: IrType, outT: IrType & { kind: "array" }): boolean {
+  const outElem = outT.elem;
+  if (typeEquals(leaf, outElem)) return true;
+  if (outElem.kind === "dyn") return lowerer.dynConvertible(leaf);
+  const arms = leaf.kind === "union" ? (lowerer.unions.get(leaf.unionId)?.arms ?? []) : [leaf];
+  if (outElem.kind === "union")
+    return arms.every((arm) => lowerer.armTag(outElem.unionId, arm) >= 0);
+  if (outT.optionalElements !== true || !primitiveElement(outElem)) return false;
+  return arms.every((arm) => arm.kind === "undefinedT" || typeEquals(arm, outElem));
+}
+
+/** Whether the checker types the call's result `never[]`: every value the
+ * flattening reaches sits inside an empty tuple, so it leaves none. */
+function flatLeavesNothing(lowerer: Lowerer, call: ts.CallExpression): boolean {
+  const result = lowerer.typeOf(call);
+  if (!lowerer.checker.isArrayType(result)) return false;
+  const elem = lowerer.checker.getTypeArguments(result as ts.TypeReference)[0];
+  return elem !== undefined && (elem.flags & ts.TypeFlags.Never) !== 0;
+}
+
+/** `.flat` whose walk leaves no value at all (`([] as [][]).flat()`): the
+ * receiver still evaluates, and the result is a fresh empty array of the
+ * checker's result type. Null when that type has no representation. */
+function flatEmptyResult(receiver: IrExpr, declared: IrType | null, loc: SrcLoc): IrExpr | null {
+  if (declared === null) return null;
+  const empty: IrExpr | null =
+    declared.kind === "array"
+      ? { kind: "arrayLit", elems: [], type: declared, loc }
+      : declared.kind === "dyn"
+        ? { kind: "dynArrLit", elems: [], type: DYN, loc }
+        : null;
+  if (empty === null) return null;
+  return {
+    kind: "seqExpr",
+    stmts: [{ kind: "exprStmt", expr: receiver, loc }],
+    result: empty,
+    type: empty.type,
+    loc,
+  };
+}
+
+/** `.flat(depth)` through the runtime's checked-dynamic flat, for an
+ * `unknown[]` result (the checked-dynamic value itself) whose depth looks
+ * inside checked-dynamic positions: the receiver crosses into a dynamic
+ * array, each tuple as the array it spells, and the runtime flattens every
+ * level the depth reaches, a zero, negative or NaN depth as a copy. */
+function flatDynamic(receiver: IrExpr, depth: IrExpr, loc: SrcLoc): IrExpr {
+  return {
+    kind: "dynInvoke",
+    recv: { kind: "dynFrom", value: receiver, type: DYN, loc },
+    method: "flat",
+    calleeName: "flat",
+    args: [{ kind: "dynFrom", value: depth, type: DYN, loc }],
+    type: DYN,
+    loc,
+  };
+}
+
+/** How many values each element of an array of `elem` appends when it
+ * flattens at `depth`, when that is the same for every element: tuples all
+ * the way down, whose positions are fixed. Null for an array or union level
+ * the walk decides at run time, or a count no row needs. */
+function flatStaticLeafCount(lowerer: Lowerer, elem: IrType, depth: number): number | null {
+  if (depth <= 0) return 1;
+  if (!flatTupleElem(lowerer, elem)) return null;
+  let count = 0;
+  for (const position of flatTuplePositions(lowerer, elem)) {
+    const held = flatStaticLeafCount(lowerer, position.type, depth - 1);
+    if (held === null) return null;
+    count += held;
+    if (count > 1 << 16) return null;
+  }
+  return count;
+}
+
+/** A call of the lifted walk that flattens the elements of an `arrT`
+ * receiver at `depth`, appending each value it leaves to a fresh `outT`.
+ * Null when the walk visits more types than any flattening needs, or a
+ * read's arms do not name the element. */
+function flatTupleWalkCall(
+  lowerer: Lowerer,
+  receiver: IrExpr,
+  arrT: IrType & { kind: "array" },
+  depth: number,
+  outT: IrType & { kind: "array" },
+  loc: SrcLoc,
+): IrExpr | null {
+  const outElem = outT.elem;
+  const optional = outT.optionalElements === true ? ":optional" : "";
+  const key = `flatTuple:${typeKey(arrT)}:${depth}:${typeKey(outElem)}${optional}`;
+  let helper = lowerer.arrHofHelpers.get(key);
+  if (helper === undefined) {
+    const walk: FlatTupleWalk = {
+      locals: [],
+      next: 0,
+      budget: { left: FLAT_TUPLE_WALK_BUDGET },
+    };
+    const a = varRef("a.0", arrT, loc);
+    const out = varRef("out.0", outT, loc);
+    const body = flatAppendStmts(lowerer, walk, out, outElem, a, arrT, depth + 1, loc);
+    if (body === null) return null;
+    // Rows of fixed tuples append the same count each: the result's storage
+    // is reserved for every row up front, so a receiver without holes fills
+    // it by appends. A hole appends nothing, and the presence test stays.
+    const perRow = flatStaticLeafCount(lowerer, arrT.elem, depth);
+    const reserve: IrStmt[] =
+      perRow === null || perRow === 0
+        ? []
+        : [
+            {
+              kind: "arraySetLength",
+              arr: out,
+              length: {
+                kind: "bin",
+                op: "*",
+                left: flatWalkerLength(a, loc),
+                right: numLit(perRow, loc),
+                type: F64,
+                loc,
+              },
+              loc,
+              reserve: true,
+            },
+          ];
+    helper = keyedHelperName(lowerer, "%arr.flatTuple", key);
+    lowerer.arrHofHelpers.set(key, helper);
+    lowerer.liftedFns.push({
+      name: helper,
+      params: [{ localId: "a.0", name: "a", type: arrT }],
+      returnType: outT,
+      locals: [
+        { id: "a.0", name: "a", type: arrT, mutable: false },
+        { id: "out.0", name: "out", type: outT, mutable: false },
+        ...walk.locals,
+      ],
+      body: [
+        {
+          kind: "varDecl",
+          localId: "out.0",
+          init: { kind: "arrayLit", elems: [], type: outT, loc },
+          loc,
+        },
+        ...reserve,
+        ...body,
+        { kind: "return", value: out, loc },
+      ],
+      loc,
+    });
+  }
+  return { kind: "call", callee: helper, args: [receiver], type: outT, loc };
+}
+
+/** `.flat()` over elements the checker types as tuples (`[T, U][]`, a tuple
+ * of tuples, a union with a tuple arm), at a literal depth of one or more:
+ * Node flattens a tuple as the array it spells, so every position appends
+ * in order at every level of the depth. One lifted loop walks the levels a
+ * depth reaches. A surface when the flattened element type the positions
+ * and arms make is not the type the checker gives the call, so the call is
+ * refused by name instead of returning an array that is not flattened. */
+function flatTupleElements(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  receiver: IrExpr,
+  arrT: IrType & { kind: "array" },
+  remaining: number,
+): { expr: IrExpr } | { surface: string } {
+  const notTheResult = { surface: FLAT_NOT_THE_RESULT };
+  const loc = locOf(call);
+  const nesting = flatTupleNesting(lowerer, arrT);
+  const depth = Math.min(remaining, nesting);
+  // The checker's type for the call is the flattened element type: a shape
+  // whose leaves make anything else has no lowering.
+  const declared = lowerer.mapTypeOf(lowerer.typeOf(call));
+  // Rows whose every value sits inside an empty tuple (`[[]][]` two levels
+  // down) leave nothing.
+  if (flatLeavesNothing(lowerer, call)) {
+    const empty = flatEmptyResult(receiver, declared, loc);
+    return empty === null ? notTheResult : { expr: empty };
+  }
+  const found = flatTupleLeaves(lowerer, arrT, depth);
+  // A depth that looks inside a checked-dynamic value, which may hold
+  // anything, has no static answer: an `unknown[]` result takes the
+  // runtime's flat, any other is refused.
+  const dynamic =
+    "dynamic" in found
+      ? found.dynamic
+      : remaining > nesting && found.leaves.some((leaf) => flatLeafDynamic(lowerer, leaf));
+  if (dynamic) {
+    if (declared?.kind === "dyn" && lowerer.dynConvertible(arrT))
+      return { expr: flatDynamic(receiver, numLit(remaining, loc), loc) };
+    return { surface: FLAT_LOOKS_INSIDE_DYNAMIC };
+  }
+  if ("dynamic" in found) return notTheResult;
+  const arms = found.leaves;
+  if (arms.length === 0) {
+    const empty = flatEmptyResult(receiver, declared, loc);
+    return empty === null ? notTheResult : { expr: empty };
+  }
+  // `unknown[]` maps to the checked-dynamic value itself, and every leaf
+  // is one: `Object.entries(record as Record<string, unknown>).flat()`.
+  const dynResult = declared?.kind === "dyn" && arms.every((arm) => lowerer.dynConvertible(arm));
+  const declaredElem =
+    declared === null ? null : declared.kind === "array" ? declared.elem : dynResult ? DYN : null;
+  if (declaredElem === null) return notTheResult;
+  const outElem: IrType = dynResult
+    ? DYN
+    : arms.length === 1
+      ? arms[0]!
+      : { kind: "union", unionId: lowerer.unions.intern(sortArms(arms)) };
+  const converts = (arm: IrType): boolean =>
+    typeEquals(arm, outElem) ||
+    (outElem.kind === "union" && lowerer.armTag(outElem.unionId, arm) >= 0) ||
+    (outElem.kind === "dyn" && lowerer.dynConvertible(arm));
+  // The leaves' own element type when the checker's narrows into it (one
+  // walk serves every depth past the nesting); otherwise the checker's
+  // result type itself when every leaf stores into it (`(T | undefined)[]`
+  // of a primitive T holds a T or a present undefined).
+  let outT: (IrType & { kind: "array" }) | null =
+    arms.every(converts) && flatFitsDeclared(lowerer, outElem, declaredElem)
+      ? { kind: "array", elem: outElem }
+      : null;
+  if (
+    outT === null &&
+    declared?.kind === "array" &&
+    arms.every((arm) => flatLeafStores(lowerer, arm, declared))
+  )
+    outT = declared;
+  if (outT === null) return notTheResult;
+  const walk = flatTupleWalkCall(lowerer, receiver, arrT, depth, outT, loc);
+  return walk === null ? notTheResult : { expr: walk };
+}
+
+/** `.flat(depth)` over tuple rows (`[T, U][]`) with a depth only the run
+ * time knows. The receiver and then the depth evaluate once; the depth's
+ * ToIntegerOrInfinity picks the walk. Below one (zero, negative, NaN)
+ * copies the rows, skipping holes; a depth k up to the type's nesting walks
+ * k levels; one past it walks them all. Every walk appends into the
+ * checker's result type, the union of what each depth leaves; an `unknown[]`
+ * result takes the runtime's checked-dynamic flat for every depth. */
+function flatTupleRuntimeDepth(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  receiver: IrExpr,
+  arrT: IrType & { kind: "array" },
+  depthValue: IrExpr,
+  depthNode: ts.Expression,
+): IrExpr {
+  const loc = locOf(call);
+  const subject = "array flat depth";
+  if (!primitivePositionType(lowerer, depthValue.type))
+    lowerer.noLowering(`${subject} of '${lowerer.fmt(depthValue.type)}' values`, depthNode);
+  const recvLocal = lowerer.declareHiddenLocal("%flatReceiver", arrT);
+  const recv = varRef(recvLocal.id, arrT, loc);
+  const positionLocal = lowerer.declareHiddenLocal("%arrayPosition", depthValue.type);
+  const depthLocal = lowerer.declareHiddenLocal("%flatDepth", F64);
+  const depth = varRef(depthLocal.id, F64, loc);
+  const stmts: IrStmt[] = [
+    { kind: "varDecl", localId: recvLocal.id, init: receiver, loc },
+    { kind: "varDecl", localId: positionLocal.id, init: depthValue, loc },
+    {
+      kind: "varDecl",
+      localId: depthLocal.id,
+      init: positionNumber(
+        lowerer,
+        varRef(positionLocal.id, depthValue.type, loc),
+        numLit(1, loc),
+        depthNode,
+        subject,
+      ),
+      loc,
+    },
+  ];
+  const declared = lowerer.mapTypeOf(lowerer.typeOf(call));
+  if (declared?.kind === "dyn") {
+    if (!lowerer.dynConvertible(arrT)) lowerer.noLowering(FLAT_LOOKS_INSIDE_DYNAMIC, call);
+    const result = flatDynamic(recv, depth, loc);
+    return { kind: "seqExpr", stmts, result, type: result.type, loc };
+  }
+  if (declared?.kind !== "array") lowerer.noLowering(FLAT_NOT_THE_RESULT, call);
+  const outT = declared;
+  const level = (k: number): IrExpr => {
+    if (k === 0 && typeEquals(arrT, outT)) return flatCopyOf(recv, arrT, loc);
+    const found = flatTupleLeaves(lowerer, arrT, k);
+    if ("dynamic" in found)
+      lowerer.noLowering(found.dynamic ? FLAT_LOOKS_INSIDE_DYNAMIC : FLAT_NOT_THE_RESULT, call);
+    if (found.leaves.length === 0) return { kind: "arrayLit", elems: [], type: outT, loc };
+    if (!found.leaves.every((leaf) => flatLeafStores(lowerer, leaf, outT)))
+      lowerer.noLowering(FLAT_NOT_THE_RESULT, call);
+    const walk = flatTupleWalkCall(lowerer, recv, arrT, k, outT, loc);
+    if (walk === null) lowerer.noLowering(FLAT_NOT_THE_RESULT, call);
+    return walk;
+  };
+  // Comparing the number with each whole level is its ToIntegerOrInfinity's
+  // answer: NaN passes no comparison, a fraction compares as its integer
+  // part, and Infinity passes every one.
+  let result = level(0);
+  const nesting = flatTupleNesting(lowerer, arrT);
+  for (let k = 1; k <= nesting; k++) {
+    result = {
+      kind: "ternary",
+      cond: { kind: "bin", op: ">=", left: depth, right: numLit(k, loc), type: BOOL, loc },
+      then: level(k),
+      else_: result,
+      type: outT,
+      loc,
+    };
+  }
+  return { kind: "seqExpr", stmts, result, type: outT, loc };
 }
 
 /** `indexOf` and `includes` normally use the runtime's typed search helpers,

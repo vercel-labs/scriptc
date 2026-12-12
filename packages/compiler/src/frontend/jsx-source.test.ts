@@ -350,6 +350,78 @@ describe("jsxPragmas", () => {
       ),
     ).toEqual({ jsx: "h", jsxImportSource: "b" });
   });
+
+  it("ends a pragma value at the comment, not at its closing delimiter", () => {
+    expect(jsxPragmas("/** @jsxImportSource preact*/\nconst x = 1;")).toEqual({
+      jsxImportSource: "preact",
+    });
+    expect(jsxPragmas("/** @jsxRuntime automatic*/\nconst x = 1;")).toEqual({
+      jsxRuntime: "automatic",
+    });
+    expect(jsxPragmas("/* @jsx h*/\nconst x = 1;")).toEqual({ jsx: "h" });
+  });
+
+  it("treats an empty pragma value as absent", () => {
+    expect(jsxPragmas("/* @jsx */\nconst x = 1;")).toEqual({});
+    expect(jsxPragmas("/* @jsxImportSource */\nconst x = 1;")).toEqual({});
+    expect(jsxPragmas("/* @jsx */ /* @jsxRuntime *//* @jsxFrag */")).toEqual({});
+  });
+
+  it("ends a pragma's value at its own line in a multi-line comment", () => {
+    const source = "/**\n * @jsx\n * @jsxImportSource preact\n */\nconst x = 1;";
+    expect(jsxPragmas(source)).toEqual({ jsxImportSource: "preact" });
+    expect(jsxEmitPlan({ jsx: "react-jsx" }, jsxPragmas(source))).toEqual({
+      runtime: "automatic",
+      importSource: "preact",
+      development: false,
+    });
+    expect(jsxPragmas("/**\n * @jsx h\n * @jsxFrag F\n */\nconst x = 1;")).toEqual({
+      jsx: "h",
+      jsxFrag: "F",
+    });
+    expect(jsxEmitPlan({ jsx: "react" }, jsxPragmas("/**\n * @jsx\n */"))).toEqual({
+      runtime: "classic",
+      factory: "React.createElement",
+      fragment: "React.Fragment",
+    });
+    const lowered = rewriteAutomatic(
+      "/**\n * @jsx\n * @jsxImportSource preact\n */\nexport const a = <p />;\n",
+      false,
+    );
+    expect(lowered).toContain(`from "preact/jsx-runtime"`);
+  });
+
+  it("plans the automatic runtime's import source from a pragma that abuts the close", () => {
+    expect(jsxEmitPlan({ jsx: "react-jsx" }, jsxPragmas("/* @jsxImportSource preact*/"))).toEqual({
+      runtime: "automatic",
+      importSource: "preact",
+      development: false,
+    });
+    expect(jsxEmitPlan({ jsx: "react-jsx" }, jsxPragmas("/* @jsxRuntime automatic*/"))).toEqual({
+      runtime: "automatic",
+      importSource: "react",
+      development: false,
+    });
+    const classic = jsxEmitPlan({ jsx: "react-jsx" }, jsxPragmas("/* @jsxRuntime classic*/"));
+    expect(classic.runtime).toBe("classic");
+  });
+
+  it("keeps the default factory when a pragma value is empty", () => {
+    expect(jsxEmitPlan({ jsx: "react" }, jsxPragmas("/* @jsx */"))).toEqual({
+      runtime: "classic",
+      factory: "React.createElement",
+      fragment: "React.Fragment",
+    });
+  });
+
+  it("imports the runtime module a pragma names when its value abuts the close", () => {
+    const lowered = rewriteAutomatic(
+      "/* @jsxImportSource preact*/\nexport const a = <p />;\n",
+      false,
+    );
+    expect(lowered).toContain(`from "preact/jsx-runtime"`);
+    expect(lowered).not.toContain(`"react/jsx-runtime"`);
+  });
 });
 
 /** Rewrites with a contextual type for every slot whose functions need one:

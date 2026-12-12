@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/js-collection-iterator-readonly-views.js"
+ ],
+ "diags": []
+}

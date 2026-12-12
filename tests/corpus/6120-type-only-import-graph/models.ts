@@ -1,4 +1,6 @@
+import { Client } from "./client.js";
+
 export interface Model {
-  id: number;
+  id: Client["id"];
 }
 console.log("models evaluated");

@@ -8288,6 +8288,7 @@ function registerWorkspaceEdges(load: LoadResult): void {
  * graph facts derived with it, plus the fence diagnostics the walk itself
  * produces. */
 interface PreflightStructure {
+  typeOnlyFiles: ReadonlySet<ts.SourceFile>;
   order: ts.SourceFile[];
   moduleEdges: ReadonlyMap<ts.SourceFile, readonly CycleEdge[]>;
   dynamicImportRejections: ReadonlyMap<ts.SourceFile, StartupCrash>;
@@ -9402,6 +9403,7 @@ function preflightStructure7(load: LoadResult): PreflightStructure {
   }
 
   return {
+    typeOnlyFiles,
     order,
     moduleEdges: edges,
     dynamicImportRejections,
@@ -9452,7 +9454,20 @@ function preflightDiagnostics7(
   const { program, entry } = load;
   const order = structure.order;
   const diags: ScrDiagnostic[] = [...load.configDiags];
-  for (const d of gate) diags.push(d);
+  for (const d of gate) {
+    // Unchecked JavaScript reached only through erased imports supplies
+    // types, not code to lower. Keep the project's explicit type checks.
+    if (d.code === "SC1090" && structure.typeOnlyFiles.size > 0) {
+      const sf = program.getSourceFile(d.loc.file);
+      if (
+        sf &&
+        structure.typeOnlyFiles.has(sf) &&
+        !isCheckedJsSourceFile(sf, load.typeWorld?.projectCheckJs ?? false)
+      )
+        continue;
+    }
+    diags.push(d);
+  }
   for (const d of structure.diags) diags.push(d);
   // ECMAScript's sloppy-mode WRITE to an undeclared name, which the JS
   // relaxation above admits for READS (plan D-2): refused by name, with the

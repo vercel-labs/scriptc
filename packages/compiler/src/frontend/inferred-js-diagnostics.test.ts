@@ -32,6 +32,17 @@ function projectDiagnostics(files: Record<string, string>) {
   }
 }
 
+test("only erased edges spare unchecked JavaScript a lowering refusal", () => {
+  const source = "export class Client { field = 1; constructor() { return function () {}; } }";
+  const erased = 'import type { Client } from "./library.js"; export type Contract = Client;';
+  const evaluated = 'import { type Client } from "./library.js"; export type Contract = Client;';
+  expect(diagnostics(source, erased)).toEqual([]);
+  expect(diagnostics(source, evaluated).some((d) => d.code === "SC1090")).toBe(true);
+  expect(diagnostics(`// @ts-check\n${source}`, erased).some((d) => d.code === "SC1090")).toBe(
+    true,
+  );
+});
+
 test("TypeScript callers can pass arguments to inferred JavaScript functions that read arguments", () => {
   expect(
     diagnostics(

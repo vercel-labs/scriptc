@@ -1,3 +1,4 @@
+import type { IrLibFn } from "./builtin-signatures.js";
 /* Object guard groups (shape-tier design 3.3): runs of constant-key reads
  * and stores on one dynamic subject inside one straight-line piece of a
  * function.
@@ -401,7 +402,7 @@ const INERT_SOURCES: ReadonlySet<IrType["kind"]> = new Set<IrType["kind"]>([
 /** The jsval conversions of the inert sources: their boxes stay inert. A
  * `js.fromBigInt` box is not inert, since scr_dyn_region_inert does not
  * cover SCR_DYN_BIGINT. */
-const INERT_BOXINGS: ReadonlySet<string> = new Set<string>([
+const INERT_BOXINGS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   "js.fromF64",
   "js.fromBool",
   "js.fromStr",

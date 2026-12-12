@@ -34,6 +34,16 @@ const DISPATCH_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   "dyn.typedRefIs",
   "dyn.typeof",
   "dyn.instanceof",
+  // Conversions call Symbol.toPrimitive / toString / valueOf, never an
+  // accessor, and a property-bag read answers the expando bag, not a view.
+  "dyn.stringConstructor",
+  "dyn.toString",
+  "dyn.valueOf",
+  "dyn.bagGet",
+  // `this` for a dynamic method value is passed, not read.
+  "dyn.this",
+  // The runtime Error subclasses' own toString reads the message fields.
+  "error.toString",
 ]);
 
 /** Runtime builtins verified to inspect own properties only. Their C

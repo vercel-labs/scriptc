@@ -1,0 +1,4 @@
+{
+  "order": ["<repo>/tests/corpus/json-stringify-foreign-array-record-root.ts"],
+  "diags": []
+}

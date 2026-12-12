@@ -1560,6 +1560,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "json.parse": "scr_json_parse",
   "json.parseReviver": "scr_json_parse_reviver",
   "json.stringifyReplacer": "scr_json_stringify_replacer",
+  "json.stringifyArrayReplacer": "scr_json_stringify_replacer",
   "json.stringifyValue": "scr_json_stringify_value",
   "nodeIsland.callSync": "scr_node_island_call_sync",
   "nodeIsland.call": "scr_node_island_call",

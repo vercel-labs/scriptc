@@ -2246,6 +2246,22 @@ export class ClassDynamicDispatch {
    * creation tracking decision. */
   private deletedNames: Set<string> | null | undefined;
   private readonly boxed = new Set<string>();
+  /** The classes an open runtime consumer can observe as instances, with
+   * their descendants: only these need checked-view accessor tables. */
+  private readonly viewReadClasses = new Set<string>();
+  /** Some open consumer argument's static type cannot name the class it
+   * holds, so every boxed class keeps its accessor table. */
+  private viewReadAll = false;
+  /** The type keys the view-read demand walk already visited. */
+  private readonly viewReadTypesSeen = new Set<string>();
+  /** The classes a no-replacer JSON.stringify observes: only their `toJSON`
+   * accessor is demanded (the hook is looked up before any field read). */
+  private readonly toJsonClasses = new Set<string>();
+  private toJsonAll = false;
+  private readonly toJsonTypesSeen = new Set<string>();
+  /** Reverse subclass links for the view-read closure, built once. */
+  private viewReadChildren: Map<string, string[]> | null = null;
+  private readonly viewReadDescendants = new Map<string, string[]>();
   /** The element types (typeKey) of the arrays the program makes dynamic
    * values. An instance of a class declared `extends Array` is such an
    * array, so the classes over these elements answer dynamic member access
@@ -3519,6 +3535,15 @@ export class ClassDynamicDispatch {
     const boxedConstructorsBefore = this.boxedConstructors.size;
     for (const fn of functions) {
       const found = this.sites.of(fn);
+      for (const type of found.viewReadArgs) this.noteViewReadDemand(lowerer, type);
+      if (found.viewReadOpen) this.viewReadAll = true;
+      for (const type of found.toJsonArgs) this.noteToJsonDemand(lowerer, type);
+      // A replacer that may be a function can hand the serializer class
+      // instances the root's type never mentions: their `toJSON` hooks are
+      // the hooks Node applies when it reaches them, so every boxed class
+      // keeps one. The indicator is read from the module's current IR
+      // (dispatch-sites), so a reused unit still counts.
+      if (found.toJsonOpen || found.jsonReplacer) this.toJsonAll = true;
       // A class starts tracking its own fields during this pass.
       for (const { type, fieldClass } of found.boxing)
         if (fieldClass === undefined || lowerer.classes.get(fieldClass)?.def.tracksOwnFields)
@@ -3637,8 +3662,17 @@ export class ClassDynamicDispatch {
       }
       for (const current of tagged(info)) {
         if (current.def.viewAccessors !== undefined) continue;
+        // Emit accessors only when a consumer can materialize this class:
+        // with none that can hold the class no view reads them. A class only
+        // reached by a no-replacer JSON.stringify keeps its `toJSON` hook,
+        // which the runtime looks up on the view before reading fields.
+        const allAccessors = this.viewAccessorsNeeded(current.def.name);
+        const toJsonOnly =
+          !allAccessors && (this.toJsonAll || this.toJsonClasses.has(current.def.name));
+        if (!allAccessors && !toJsonOnly) continue;
         const entries: NonNullable<IrClassDef["viewAccessors"]> = [];
         for (const { member, ret } of viewAccessorsOf(lowerer, current)) {
+          if (toJsonOnly && member !== "get:toJSON") continue;
           const fn = viewAccessorHelper(lowerer, current, member, ret, functions[0]!.loc);
           entries.push({ member, helper: fn.name });
           this.generated.add(fn);
@@ -8846,6 +8880,193 @@ export class ClassDynamicDispatch {
       }
     };
     return holdsInstance(value.type);
+  }
+
+  /** Records the classes an open consumer's arguments can carry. A class is
+   * needed when an argument's static type can hold an instance of it (or of
+   * one of its subclasses, which share the view), directly or inside a
+   * record, array, union, or own field: an open consumer inspects nested
+   * values too. A dynamic or untyped argument keeps every table. */
+  private noteViewReadDemand(lowerer: Lowerer, type: IrType): void {
+    if (this.viewReadAll) return;
+    const key = typeKey(type);
+    if (this.viewReadTypesSeen.has(key)) return;
+    this.viewReadTypesSeen.add(key);
+    switch (type.kind) {
+      case "dyn":
+      case "jsval":
+        this.viewReadAll = true;
+        return;
+      case "object": {
+        this.addViewReadClass(lowerer, type.className);
+        const info = lowerer.classes.get(type.className);
+        if (info !== undefined) {
+          this.noteViewReadFields(lowerer, info);
+          // An accessor a consumer reads returns another value the same
+          // consumer inspects: follow the getter return types too (a
+          // property-list replacer recurses into what a getter answers).
+          this.noteGetterReturns(info, (ret) => this.noteViewReadDemand(lowerer, ret));
+        }
+        for (const name of this.viewReadDescendantNames(lowerer, type.className)) {
+          const sub = lowerer.classes.get(name);
+          if (sub !== undefined) {
+            this.noteViewReadFields(lowerer, sub);
+            this.noteGetterReturns(sub, (ret) => this.noteViewReadDemand(lowerer, ret));
+          }
+        }
+        return;
+      }
+      case "array":
+        // A dynamic alias can store any value into a native array whose
+        // element type cannot hold it (SCR_ARR_FOREIGN); a consumer that
+        // Gets named keys reads the stored value's getters, and one that
+        // serializes it reads its `toJSON`. The alias reaches the array
+        // with any class instance, so every materialized class keeps its
+        // accessors and its hook.
+        if (lowerer.elementsMayHoldForeign(type.elem)) {
+          this.viewReadAll = true;
+          this.toJsonAll = true;
+          return;
+        }
+        this.noteViewReadDemand(lowerer, type.elem);
+        return;
+      case "record": {
+        const shape = lowerer.shapes.get(type.shapeId);
+        for (const field of shape?.fields ?? []) this.noteViewReadDemand(lowerer, field.type);
+        if (shape?.indexValue) this.noteViewReadDemand(lowerer, shape.indexValue);
+        return;
+      }
+      case "union":
+        for (const arm of lowerer.unions.get(type.unionId)?.arms ?? [])
+          this.noteViewReadDemand(lowerer, arm);
+        return;
+      case "promise":
+        this.noteViewReadDemand(lowerer, type.inner);
+        return;
+      case "func":
+        // A getter (a `toJSON` hook among them) answers a function the
+        // consumer calls; the value it serializes or inspects is its
+        // return type.
+        this.noteViewReadDemand(lowerer, type.ret);
+        return;
+      default:
+        return;
+    }
+  }
+
+  /** The classes a no-replacer JSON.stringify can carry, through the same
+   * containers as the view-read walk: only `toJSON` is observed. */
+  private noteToJsonDemand(lowerer: Lowerer, type: IrType): void {
+    if (this.toJsonAll) return;
+    const key = typeKey(type);
+    if (this.toJsonTypesSeen.has(key)) return;
+    this.toJsonTypesSeen.add(key);
+    switch (type.kind) {
+      case "dyn":
+      case "jsval":
+        this.toJsonAll = true;
+        return;
+      case "object": {
+        this.toJsonClasses.add(type.className);
+        for (const name of this.viewReadDescendantNames(lowerer, type.className))
+          this.toJsonClasses.add(name);
+        const info = lowerer.classes.get(type.className);
+        if (info !== undefined) {
+          for (const field of info.fields.values()) this.noteToJsonDemand(lowerer, field);
+          // A getter's answer is serialized next: its classes need their
+          // own toJSON hook too.
+          this.noteGetterReturns(info, (ret) => this.noteToJsonDemand(lowerer, ret));
+        }
+        for (const name of this.viewReadDescendantNames(lowerer, type.className)) {
+          const sub = lowerer.classes.get(name);
+          if (sub !== undefined) {
+            for (const field of sub.fields.values()) this.noteToJsonDemand(lowerer, field);
+            this.noteGetterReturns(sub, (ret) => this.noteToJsonDemand(lowerer, ret));
+          }
+        }
+        return;
+      }
+      case "array":
+        // A dynamic alias can store any value into a native array whose
+        // element type cannot hold it (SCR_ARR_FOREIGN); serializing that
+        // array serializes the stored value, whose own `toJSON` the
+        // serializer reads. The alias reaches the array with any class
+        // instance, so every materialized class keeps its hook.
+        if (lowerer.elementsMayHoldForeign(type.elem)) {
+          this.toJsonAll = true;
+          return;
+        }
+        this.noteToJsonDemand(lowerer, type.elem);
+        return;
+      case "record": {
+        const shape = lowerer.shapes.get(type.shapeId);
+        for (const field of shape?.fields ?? []) this.noteToJsonDemand(lowerer, field.type);
+        if (shape?.indexValue) this.noteToJsonDemand(lowerer, shape.indexValue);
+        return;
+      }
+      case "union":
+        for (const arm of lowerer.unions.get(type.unionId)?.arms ?? [])
+          this.noteToJsonDemand(lowerer, arm);
+        return;
+      case "promise":
+        this.noteToJsonDemand(lowerer, type.inner);
+        return;
+      case "func":
+        // A toJSON hook is a function the runtime calls; the value it
+        // serializes is its return type.
+        this.noteToJsonDemand(lowerer, type.ret);
+        return;
+      default:
+        return;
+    }
+  }
+
+  /** The return type of every getter at or above `info`: a consumer that
+   * reads the accessor inspects what it answers next. */
+  private noteGetterReturns(info: ClassInfo, visit: (type: IrType) => void): void {
+    for (let current: ClassInfo | null = info; current !== null; current = current.base) {
+      for (const [name, signature] of current.methods) {
+        if (name.startsWith("get:")) visit(signature.ret);
+      }
+    }
+  }
+
+  /** A class and every subclass share one view: the table is emitted per
+   * class in `tagged(info)`, so a materializer typed with the base needs the
+   * base's and each descendant's table. */
+  private addViewReadClass(lowerer: Lowerer, className: string): void {
+    this.viewReadClasses.add(className);
+    for (const name of this.viewReadDescendantNames(lowerer, className))
+      this.viewReadClasses.add(name);
+  }
+
+  private viewReadDescendantNames(lowerer: Lowerer, className: string): readonly string[] {
+    const cached = this.viewReadDescendants.get(className);
+    if (cached !== undefined) return cached;
+    if (this.viewReadChildren === null) {
+      this.viewReadChildren = new Map();
+      for (const other of lowerer.classes.values()) {
+        for (const parent of superclassNames(other)) {
+          let list = this.viewReadChildren.get(parent);
+          if (list === undefined) this.viewReadChildren.set(parent, (list = []));
+          list.push(other.def.name);
+        }
+      }
+    }
+    const names = descendantClasses(this.viewReadChildren, className);
+    this.viewReadDescendants.set(className, names);
+    return names;
+  }
+
+  /** An instance's own and inherited field values are inside the view an
+   * open consumer inspects, so a class held there needs its table too. */
+  private noteViewReadFields(lowerer: Lowerer, info: ClassInfo): void {
+    for (const type of info.fields.values()) this.noteViewReadDemand(lowerer, type);
+  }
+
+  /** Whether a boxed class needs a checked-view accessor table. */
+  private viewAccessorsNeeded(className: string): boolean {
+    return this.viewReadAll || this.viewReadClasses.has(className);
   }
 
   /** propertyReceivers results by mode, with the class graph they were

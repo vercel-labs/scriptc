@@ -1276,44 +1276,11 @@ static void scr_stdio_data_text(ScrClosure *cb, ScrStr *text) {
 static void scr_stdio_end(ScrClosure *cb) { scr_stdio_fire(cb, NULL, 0); }
 static void scr_stdio_readable(ScrClosure *cb) { scr_stdio_fire(cb, NULL, 0); }
 static void scr_stdio_error(ScrClosure *cb, ScrStr *message) {
-  ScrError *error = scr_event_error_payload != NULL ? scr_error_retain(scr_event_error_payload)
-                                                    : scr_error_new(SCR_ERR_ERROR, message);
+  ScrError *error = scr_error_new(SCR_ERR_ERROR, message);
   ScrDyn *arg = scr_dyn_from_error(error);
   scr_error_release(error);
   scr_stdio_fire(cb, arg, 1);
   scr_dyn_release(arg);
-}
-
-/* scr_lib's failed setRawMode: each 'error' listener runs through its own
- * adapter with the ErrnoException as the payload, a `once` entry is gone
- * before it runs, and false answers with no listener to take the error. */
-static bool scr_stdin_error_event(ScrError *error) {
-  if (scr_stdin_nerr == 0) return false;
-  size_t nl = scr_stdin_nerr;
-  ScrStdinErrL *snap = malloc(nl * sizeof *snap);
-  if (!snap) scr_events_oom();
-  for (size_t i = 0; i < nl; i++) {
-    snap[i] = scr_stdin_err[i];
-    scr_closure_retain(snap[i].cb);
-  }
-  size_t kept = 0;
-  for (size_t i = 0; i < scr_stdin_nerr; i++) {
-    if (scr_stdin_err[i].once) {
-      scr_closure_release(scr_stdin_err[i].cb);
-      continue;
-    }
-    scr_stdin_err[kept++] = scr_stdin_err[i];
-  }
-  scr_stdin_nerr = kept;
-  ScrError *outer = scr_event_error_payload;
-  scr_event_error_payload = error;
-  for (size_t i = 0; i < nl; i++) {
-    if (!scr_exc_pending()) snap[i].fn(snap[i].cb, error->message);
-    scr_closure_release(snap[i].cb);
-  }
-  scr_event_error_payload = outer;
-  free(snap);
-  return true;
 }
 
 static ScrClosure *scr_stdio_callback(ScrDyn *fn, void *fire) {
@@ -1911,10 +1878,8 @@ done:
 static ScrDyn *scr_stdio_get(void *ptr, const char *key, size_t length) {
   ScrStdio *stream = ptr;
   if (length == 2 && memcmp(key, "fd", 2) == 0) return scr_dyn_new_num(stream->fd);
-  if (length == 5 && memcmp(key, "isTTY", 5) == 0) {
-    bool terminal = stream->fd == 0 ? scr_process_stdin_is_tty() : scr_process_is_tty(stream->fd);
-    return terminal ? scr_dyn_new_bool(true) : scr_dyn_retain(scr_dyn_undefined());
-  }
+  if (length == 5 && memcmp(key, "isTTY", 5) == 0)
+    return scr_process_is_tty(stream->fd) ? scr_dyn_new_bool(true) : scr_dyn_retain(scr_dyn_undefined());
   if ((length == 7 && memcmp(key, "columns", 7) == 0) || (length == 4 && memcmp(key, "rows", 4) == 0)) {
     double dimension = stream->fd == 0 ? -1 : length == 7 ? scr_process_columns(stream->fd) : scr_process_rows(stream->fd);
     return dimension < 0 ? scr_dyn_retain(scr_dyn_undefined()) : scr_dyn_new_num(dimension);
@@ -1922,7 +1887,7 @@ static ScrDyn *scr_stdio_get(void *ptr, const char *key, size_t length) {
   if (stream->fd == 0 && length == 14 && memcmp(key, "readableLength", 14) == 0)
     return scr_dyn_new_num(scr_stdin_readable_length());
   if (stream->fd == 0 && length == 5 && memcmp(key, "isRaw", 5) == 0)
-    return scr_process_stdin_is_tty() ? scr_dyn_new_bool(scr_process_stdin_raw()) : scr_dyn_retain(scr_dyn_undefined());
+    return scr_process_is_tty(0) ? scr_dyn_new_bool(scr_process_stdin_raw()) : scr_dyn_retain(scr_dyn_undefined());
   if (stream->fd == 0 && length == 7 && memcmp(key, "rawMode", 7) == 0) {
     double mode = scr_process_stdin_raw_mode();
     if (mode < 0) return scr_dyn_retain(scr_dyn_undefined());
@@ -1942,8 +1907,7 @@ static ScrDyn *scr_stdio_get(void *ptr, const char *key, size_t length) {
     if (strlen(scr_stdio_names[i]) != length || memcmp(key, scr_stdio_names[i], length) != 0) continue;
     if (i == STDIO_WINDOW_SIZE) return stream->fd != 0 && scr_process_is_tty(stream->fd) ? scr_dyn_retain(scr_stdio_methods[i]) : NULL;
     if (i == STDIO_WRITE) return stream->fd == 0 ? NULL : scr_dyn_retain(stream->write ? stream->write : scr_stdio_methods[i]);
-    if (i == STDIO_RAW && !(stream->fd == 0 ? scr_process_stdin_is_tty() : scr_process_is_tty(stream->fd)))
-      return NULL;
+    if (i == STDIO_RAW && !scr_process_is_tty(stream->fd)) return NULL;
     /* stdout/stderr serve destroy() too: Node's destroy tears the stream
      * down and emits 'close' on a later tick (the write path is unchanged,
      * as in Node 24). */
@@ -2263,7 +2227,7 @@ void scr_process_on_exit(ScrClosure *cb /*moves*/, void (*fn)(ScrClosure *, doub
  * the emitter's union construction spells -1. */
 double scr_process_stdin_is_raw(void) {
   if (!scr_context_is_main()) return -1;
-  if (!scr_process_stdin_is_tty()) return -1;
+  if (!scr_process_is_tty(0)) return -1;
   return scr_process_stdin_raw() ? 1.0 : 0.0;
 }
 
@@ -2828,7 +2792,6 @@ void scr_events_install(void) {
   scr_process_exit_hook = &scr_run_exit_listeners;
   scr_process_before_exit_hook = &scr_run_before_exit_listeners;
   scr_stdin_destroy_hook = &scr_stdin_destroy;
-  scr_stdin_error_hook = &scr_stdin_error_event;
 }
 
 /* ── process listener introspection: the signal, 'exit' and 'beforeExit'

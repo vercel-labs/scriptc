@@ -756,9 +756,6 @@ double scr_atomics_notify_dyn(const ScrDyn *, double, double);
  * documented no-op. */
 bool scr_process_is_tty(double fd);
 bool scr_process_is_tty_value(const ScrDyn *fd);
-/* Whether stdin is a terminal, decided once like Node's ReadStream: a
- * terminal that hangs up later keeps answering for process.stdin. */
-bool scr_process_stdin_is_tty(void);
 void scr_process_stdin_destroy(void);
 
 /* The three terminal states Node's setRawMode names, in libuv's
@@ -788,9 +785,6 @@ ScrStr *scr_process_stdin_raw_mode_name(void);
 /* Put the terminal back in the mode it had before the first raw entry
  * (libuv's uv_tty_reset_mode): at process exit and on process.exit(). */
 void scr_process_stdin_restore_mode(void);
-/* scr_events.c's dispatch of a stdin 'error' event, false with no listener
- * to take it. */
-extern SCR_TL bool (*scr_stdin_error_hook)(ScrError *error);
 
 /* Terminal width for process.stdout/stderr.columns (fd 1/2):
  * ioctl(TIOCGWINSZ), -1 when the fd is not a TTY or the ioctl refuses —

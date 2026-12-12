@@ -294,7 +294,6 @@ export const LIB_NONDETERMINISTIC_PREFIXES: readonly [string, string][] = [
   ["process.cpu", "the process CPU clock (process.cpuUsage)"],
   ["process.threadCpu", "the thread CPU clock (process.threadCpuUsage)"],
   ["process.isTTY", "terminal attachment (isTTY)"],
-  ["process.stdinIsTTY", "terminal attachment (isTTY)"],
   ["process.columns", "terminal geometry (columns)"],
   ["process.rows", "terminal geometry (rows)"],
   ["process.kill", "process authority (kill)"],

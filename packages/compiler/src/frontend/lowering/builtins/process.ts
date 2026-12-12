@@ -861,7 +861,7 @@ function lowerStdinSetRawMode(
     stmts: pre,
     result: {
       kind: "ternary",
-      cond: { kind: "libCall", fn: "process.stdinIsTTY", args: [], type: BOOL, loc },
+      cond: { kind: "libCall", fn: "process.isTTY", args: [numLit(0, loc)], type: BOOL, loc },
       then: {
         kind: "seqExpr",
         stmts: [{ kind: "exprStmt", expr: native, loc }],
@@ -1884,11 +1884,9 @@ export function processStreamValueMember(
   // in the static tier.
   if (member === "isTTY") {
     const type = lowerer.withUndefinedArm(BOOL);
-    const read: IrExpr = {
+    return {
       kind: "ternary",
-      cond: stdin
-        ? { kind: "libCall", fn: "process.stdinIsTTY", args: [], type: BOOL, loc }
-        : { kind: "libCall", fn: "process.isTTYOf", args: [receiver], type: BOOL, loc },
+      cond: { kind: "libCall", fn: "process.isTTYOf", args: [receiver], type: BOOL, loc },
       then: lowerer.coerceToExpected(boolLit(true, loc), type),
       else_: lowerer.coerceToExpected(
         { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc },
@@ -1897,7 +1895,6 @@ export function processStreamValueMember(
       type,
       loc,
     };
-    return stdin ? withEffect(read) : read;
   }
   if (member === "columns" || member === "rows") {
     return {
@@ -2026,16 +2023,25 @@ export function lowerProcessStreamProperty(
     (direct === "stdin" || isStdinStreamValue(lowerer, expr.expression))
   ) {
     const rawModeLoc = locOf(expr);
-    return {
+    const receiver = lowerer.lowerExpr(expr.expression);
+    const read: IrExpr = {
       kind: "dynKeyGet",
       value: {
         kind: "libCall",
         fn: "process.stdioOf",
-        args: [lowerer.lowerExpr(expr.expression)],
+        args: [{ kind: "numLit", value: 0, type: PROCSTREAM_T, loc: rawModeLoc }],
         type: DYN,
         loc: rawModeLoc,
       },
       key: strLit(member, locOf(expr.name)),
+      type: DYN,
+      loc: rawModeLoc,
+    };
+    if (isSafeToDiscard(receiver)) return read;
+    return {
+      kind: "seqExpr",
+      stmts: [{ kind: "exprStmt", expr: receiver, loc: receiver.loc }],
+      result: read,
       type: DYN,
       loc: rawModeLoc,
     };
@@ -2151,10 +2157,7 @@ export function lowerProcessStreamProperty(
     const type = lowerer.withUndefinedArm(BOOL);
     return {
       kind: "ternary",
-      cond:
-        stream === "stdin"
-          ? { kind: "libCall", fn: "process.stdinIsTTY", args: [], type: BOOL, loc }
-          : { kind: "libCall", fn: "process.isTTY", args: [fd], type: BOOL, loc },
+      cond: { kind: "libCall", fn: "process.isTTY", args: [fd], type: BOOL, loc },
       then: lowerer.coerceToExpected(boolLit(true, loc), type),
       else_: lowerer.coerceToExpected(
         { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc },

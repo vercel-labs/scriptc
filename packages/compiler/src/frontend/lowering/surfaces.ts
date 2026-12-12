@@ -4321,7 +4321,7 @@ function buildAmbientSurfaceFns(): readonly AmbientSurfaceRow[] {
       id: "node-builtin.process.isTTY",
       kind: "node-builtin",
       name: "process.isTTY",
-      fns: ["process.isTTY", "process.isTTYValue", "process.isTTYOf", "process.stdinIsTTY"],
+      fns: ["process.isTTY", "process.isTTYValue", "process.isTTYOf"],
       note: "the isTTY read on process.stdin/stdout/stderr — one surface across the three streams",
     },
     {

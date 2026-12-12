@@ -444,7 +444,6 @@ export const processSignatures = defineLibFnSignatures({
   /** Validated isatty(3) probe. Stream property lowering maps false to
    * undefined; tty.isatty exposes the boolean result directly. */
   "process.isTTY": { argTypes: [F64], result: BOOL },
-  "process.stdinIsTTY": { argTypes: [], result: BOOL },
   /** The isatty(3) probe over a process-stream VALUE. */
   "process.isTTYOf": { argTypes: [PROCSTREAM_T], result: BOOL },
   "process.isTTYValue": { argTypes: [DYN], result: BOOL },

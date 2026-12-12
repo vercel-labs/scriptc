@@ -600,7 +600,6 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "process.stdioWriteStr": "scr_stdio_write_str_dyn",
   "process.stderrWrite": "scr_process_stderr_write",
   "process.isTTY": "scr_process_is_tty",
-  "process.stdinIsTTY": "scr_process_stdin_is_tty",
   "process.isTTYValue": "scr_process_is_tty_value",
   // A promise that never settles (events.once of an event a synchronous
   // stream never emits); a fresh pending promise is its owned result.

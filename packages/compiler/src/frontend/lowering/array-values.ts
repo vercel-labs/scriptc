@@ -1119,7 +1119,16 @@ export function arrayValueStore(
   value: IrExpr,
   elem: IrType,
   loc: SrcLoc,
+  /** The locals array of a lifted helper that calls this: hidden temporaries
+   * are declared there instead of the enclosing function's scope, so a store
+   * built while a lifted body is assembled does not name undeclared locals. */
+  hiddenLocals?: IrLocal[],
 ): IrStmt {
+  const declareHidden = (name: string, type: IrType): IrLocal => {
+    const temp = lowerer.declareHiddenLocal(name, type);
+    hiddenLocals?.push(temp);
+    return temp;
+  };
   if (typeEquals(value.type, elem)) return { kind: "arraySet", arr, index, value, loc };
   // An undefined value of a `(T | undefined)[]` (primitiveElement).
   if (value.type.kind === "undefinedT" && primitiveElement(elem)) {
@@ -1143,7 +1152,7 @@ export function arrayValueStore(
       const hold = (e: IrExpr, name: string, effects: typeof valueFx): IrExpr => {
         if (unaffectedBy(e, effects) && !(effects.opaque && readsMutableLocal(lowerer, e)))
           return e;
-        const temp = lowerer.declareHiddenLocal(name, e.type);
+        const temp = declareHidden(name, e.type);
         prefix.push({ kind: "varDecl", localId: temp.id, init: e, loc });
         return varRef(temp.id, temp.type, loc);
       };
@@ -1157,7 +1166,7 @@ export function arrayValueStore(
       index = hold(index, "%arrayIndex", valueFx);
     }
     if (value.kind !== "varRef") {
-      const temp = lowerer.declareHiddenLocal("%arrayValue", value.type);
+      const temp = declareHidden("%arrayValue", value.type);
       prefix.push({ kind: "varDecl", localId: temp.id, init: value, loc });
       stable = varRef(temp.id, temp.type, loc);
     }

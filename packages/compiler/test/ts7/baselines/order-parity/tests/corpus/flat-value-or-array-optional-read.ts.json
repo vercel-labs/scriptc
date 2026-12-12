@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/flat-value-or-array-optional-read.ts"
+ ],
+ "diags": []
+}

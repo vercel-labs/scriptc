@@ -41,6 +41,7 @@ import { isSearchParamsIterable } from "../builtins/url.js";
 import { dynUndefinedExpr, varRef } from "../../../ir/build.js";
 import {
   arrayValueStore,
+  arrayValueType,
   optionalSlotValue,
   primitiveElement,
   unionReadAsArray,
@@ -987,8 +988,21 @@ export function lowerArrayLiteral(
         ts.isPropertyAccessExpression(el.expression) &&
         (el.expression.name.text === "pop" || el.expression.name.text === "shift"));
     if (directOptionalCandidate) {
-      const raw = optionalSlotValue(lowerer, lowerer.lowerExpr(el), type);
+      let raw = optionalSlotValue(lowerer, lowerer.lowerExpr(el), type);
       if (!typeEquals(raw.type, type.elem)) {
+        // A read that can answer a missing element is stored through the
+        // array's present-undefined state, so its value type is the slot's
+        // READ type (`elem | undefined`). An index-signature read can be
+        // wider still: the header-family canonical slot (type-mapper.ts)
+        // carries a type-level number arm. Normalize the value to the read
+        // type, stranding with a catchable TypeError the extra arms the
+        // element's own checker type proves away — the same site narrowing
+        // an ordinary assignment takes. Without it the store below receives
+        // a union the slot cannot hold (SC9001).
+        if (raw.type.kind === "union") {
+          const readT = arrayValueType(lowerer, type.elem);
+          if (!typeEquals(raw.type, readT)) raw = lowerer.coerceInto(el, raw, readT);
+        }
         needsStateBuild = true;
         return raw;
       }

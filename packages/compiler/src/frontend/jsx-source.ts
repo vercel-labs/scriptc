@@ -52,7 +52,10 @@ export interface JsxPragmas {
 export function jsxPragmas(text: string): JsxPragmas {
   const pragmas: JsxPragmas = {};
   for (const comment of leadingMultiLineComments(text)) {
-    const pattern = /@(\S+)(\s+(?:\S.*)?)?$/gm;
+    // A pragma's value is the rest of its own line: the whitespace separating a
+    // pragma from its value may not cross a line break, or the ` * ...` line
+    // under an empty `@jsx` becomes its value.
+    const pattern = /@(\S+)([^\S\r\n\u2028\u2029]+(?:\S.*)?)?$/gm;
     for (let match = pattern.exec(comment); match !== null; match = pattern.exec(comment)) {
       const argument = match[2]?.trim().split(/\s+/)[0];
       if (!argument) continue;
@@ -75,7 +78,9 @@ export function jsxPragmas(text: string): JsxPragmas {
   return pragmas;
 }
 
-/** The `/* ... *\/` comments before a file's first token (after a shebang). */
+/** The text of the multi-line comments before a file's first token (after a
+ * shebang), without the `/*` and `*\/` delimiters: a pragma value ends where
+ * the comment does, not at its closing `*\/`. */
 function leadingMultiLineComments(text: string): string[] {
   const comments: string[] = [];
   let i = text.startsWith("#!") ? text.indexOf("\n") : 0;
@@ -88,9 +93,8 @@ function leadingMultiLineComments(text: string): string[] {
       while (i < text.length && !isLineBreak(text.charCodeAt(i))) i++;
     } else if (text.startsWith("/*", i)) {
       const end = text.indexOf("*/", i + 2);
-      const close = end < 0 ? text.length : end + 2;
-      comments.push(text.slice(i, close));
-      i = close;
+      comments.push(text.slice(i + 2, end < 0 ? text.length : end));
+      i = end < 0 ? text.length : end + 2;
     } else {
       break;
     }

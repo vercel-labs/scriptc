@@ -119,7 +119,7 @@ export class ClassProtocols {
      * file with no implementation (markUnplacedConversions). */
     private readonly isStdlibFile: (file: ts.SourceFile) => boolean,
   ) {
-    this.hostTypeCtx = { checker, isStdlibFile };
+    this.hostTypeCtx = { checker: this.checker, isStdlibFile: this.isStdlibFile };
   }
 
   private index(): Set<ts.Symbol> {

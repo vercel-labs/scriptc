@@ -5270,10 +5270,8 @@ static const char *scr_fs_err_path(const ScrStr *path, char buf[PATH_MAX]) {
 }
 #endif
 
-/* A path's text as Node prints it: bytes that are not UTF-8 text decode one
- * replacement per byte, the way String(buffer) renders a Buffer path, and a
- * JS string path keeps its code points. +1, the path itself when it is well
- * formed (the retain is consumed). Borrows `path`. */
+/* Lossy UTF-8 text of a path for OS error messages, matching String(buffer).
+ * Borrows `path`; returns +1. */
 static ScrStr *scr_fs_err_utf8(const ScrStr *path) {
   return scr_str_adopt_utf8_lossy(scr_str_retain((ScrStr *)path), 0);
 }

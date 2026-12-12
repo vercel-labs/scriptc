@@ -520,20 +520,10 @@ export function jsFsPathValue(lowerer: Lowerer, node: ts.Expression, value: IrEx
   };
 }
 
-/** Whether `node` is an untyped path argument of a synchronous fs function
- * whose parameter Node also takes as a file descriptor (readFileSync,
- * writeFileSync, appendFileSync in a JavaScript source). */
-export function isJsDescriptorPath(lowerer: Lowerer, node: ts.Expression): boolean {
-  if (jsSyncPathParam(lowerer, node)?.descriptor !== true) return false;
-  const kind = lowerer.mapTypeOf(lowerer.typeOf(node))?.kind;
-  return kind !== "string" && kind !== "url";
-}
-
-/** The untyped path of a descriptor fs function, lowered for Node's
- * run-time question — the value is a file descriptor when it is a number and
- * a path otherwise — with both arms reading the argument's one evaluation
- * from a hidden local that `stage` fills with the later arguments' single
- * evaluation. Null when `node` is not such a path. */
+/** The untyped path of a synchronous fs function Node also takes as a
+ * descriptor, lowered for Node's run-time question: a number takes `descriptor`,
+ * any other value the path, both reading the argument's one evaluation from a
+ * hidden local that `stage` fills with the later arguments' one evaluation. */
 export function lowerFsDescriptorDispatch(
   lowerer: Lowerer,
   node: ts.Expression,
@@ -542,7 +532,9 @@ export function lowerFsDescriptorDispatch(
   descriptorBytes?: (value: IrExpr) => IrExpr,
   stage?: () => { statements: readonly IrStmt[]; restore: () => void },
 ): IrExpr | null {
-  if (!isJsDescriptorPath(lowerer, node)) return null;
+  if (jsSyncPathParam(lowerer, node)?.descriptor !== true) return null;
+  const kind = lowerer.mapTypeOf(lowerer.typeOf(node))?.kind;
+  if (kind === "string" || kind === "url") return null;
   const loc = locOf(node);
   const lowered = lowerer.lowerExpr(node);
   const boxable =
@@ -571,22 +563,18 @@ export function lowerFsDescriptorDispatch(
   const bytesArm = pathArm.type.kind === "bytes" && pathArm.type.elem === "u8";
   if (!bytesArm && pathArm.type.kind !== "dyn" && pathArm.type.kind !== "void") return null;
   if (bytesArm && descriptorBytes === undefined) return null;
-  const answered = bytesArm
-    ? descriptorBytes!(varRef(slot.id, DYN, loc))
-    : descriptor(varRef(slot.id, DYN, loc));
-  const cond: IrExpr = {
-    kind: "dynTest",
-    test: "number",
-    value: varRef(slot.id, DYN, loc),
-    type: BOOL,
-    loc,
-  };
-  if (pathArm.type.kind === "void") {
+  const read = varRef(slot.id, DYN, loc);
+  const answered = bytesArm ? descriptorBytes!(read) : descriptor(read);
+  const cond: IrExpr = { kind: "dynTest", test: "number", value: read, type: BOOL, loc };
+  const stmts: IrStmt[] = [
+    { kind: "varDecl", localId: slot.id, init: value, loc },
+    ...(staged?.statements ?? []),
+  ];
+  if (pathArm.type.kind === "void")
     return {
       kind: "seqExpr",
       stmts: [
-        { kind: "varDecl", localId: slot.id, init: value, loc },
-        ...(staged?.statements ?? []),
+        ...stmts,
         {
           kind: "if",
           cond,
@@ -599,18 +587,10 @@ export function lowerFsDescriptorDispatch(
       type: VOID,
       loc,
     };
-  }
   return {
     kind: "seqExpr",
-    stmts: [{ kind: "varDecl", localId: slot.id, init: value, loc }, ...(staged?.statements ?? [])],
-    result: {
-      kind: "ternary",
-      cond,
-      then: answered,
-      else_: pathArm,
-      type: pathArm.type,
-      loc,
-    },
+    stmts,
+    result: { kind: "ternary", cond, then: answered, else_: pathArm, type: pathArm.type, loc },
     type: pathArm.type,
     loc,
   };

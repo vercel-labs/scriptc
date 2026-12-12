@@ -46,10 +46,6 @@ ScrStr *scr_value_fs_path(const ScrDyn *value, ScrStr *name, bool descriptor) {
     return scr_fs_path_null_checked(scr_url_to_path(value->v.handle.ptr), value, name);
   if (value->kind == SCR_DYN_BYTES && value->v.bytes->elem == SCR_BYTES_U8 &&
       !value->v.bytes->is_data_view) {
-    /* A Uint8Array's bytes are the path (a DataView is not a Uint8Array to
-     * Node's check, so it takes the type error below). Node hands the bytes
-     * to the system as they are, and so does this conversion: the bytes
-     * name the file even when they are not UTF-8 text. */
     ScrStr *path = scr_bytes_string(value->v.bytes, 0, value->v.bytes->len);
     return scr_fs_path_null_checked(path, value, name);
   }
@@ -77,14 +73,6 @@ ScrBytes *scr_value_fs_read_fd_bytes(const ScrDyn *value, ScrStr *name) {
   return scr_fs_read_fd_bytes(fd);
 }
 
-/* Whether the write's data carries no bytes, which Node writes without
- * touching the descriptor. Borrows `data`. */
-static bool scr_fs_dyn_data_empty(const ScrDyn *data) {
-  if (data->kind == SCR_DYN_STR) return data->v.str->len == 0;
-  if (data->kind == SCR_DYN_BYTES) return data->v.bytes->len == 0;
-  return false;
-}
-
 /* writeFileSync and appendFileSync over an untyped descriptor: Node checks
  * the data before it looks at the descriptor, and neither opens the path nor
  * range-checks the descriptor, so the write reports the OS error ("EBADF:
@@ -100,7 +88,8 @@ void scr_value_fs_write_fd(const ScrDyn *value, const ScrDyn *data, ScrStr *name
   double fd;
   if (!scr_fs_dyn_descriptor(value, name, &fd)) return;
   if (fd < 0) {
-    if (!scr_fs_dyn_data_empty(data)) scr_fs_throw(EBADF, "write", NULL);
+    bool empty = data->kind == SCR_DYN_STR ? data->v.str->len == 0 : data->v.bytes->len == 0;
+    if (!empty) scr_fs_throw(EBADF, "write", NULL);
     return;
   }
   scr_fs_write_file_fd_data(fd, data);

@@ -498,17 +498,10 @@ ScrDyn *scr_fs_read_file_sync_dyn(ScrStr *path, const ScrDyn *options) {
   return value;
 }
 
-/* Whether a read's encoding takes Node's utf8 fast path, which reads straight
- * through: exactly the two lowercase spellings, where any other name (an
- * uppercase one included) takes the range check and the stat first. */
-static bool scr_fs_read_utf8_fast(const ScrFsReadOptions *read) {
-  return !read->buffer && read->encoding &&
-         (scr_fs_str_is(read->encoding->v.str, "utf8") || scr_fs_str_is(read->encoding->v.str, "utf-8"));
-}
-
 /* readFileSync over an untyped descriptor, in Node's order: the options
- * ladder, then isFd, with the utf8 answer skipping the range check and the
- * stat. The caller's descriptor stays open (+1 dyn value). */
+ * ladder, then isFd, where the utf8 fast path's two lowercase spellings skip
+ * the range check and the stat. The caller's descriptor stays open (+1 dyn
+ * value). */
 ScrDyn *scr_fs_read_fd_dyn(const ScrDyn *value, const ScrDyn *options, const ScrStr *name) {
   ScrFsReadOptions read;
   if (!scr_fs_read_options_read(options, &read)) return NULL;
@@ -517,7 +510,9 @@ ScrDyn *scr_fs_read_fd_dyn(const ScrDyn *value, const ScrDyn *options, const Scr
     scr_fs_read_options_release(&read);
     return NULL;
   }
-  bool utf8 = scr_fs_read_utf8_fast(&read);
+  bool utf8 = !read.buffer && read.encoding &&
+              (scr_fs_str_is(read.encoding->v.str, "utf8") ||
+               scr_fs_str_is(read.encoding->v.str, "utf-8"));
   if (!utf8 && (!scr_fs_fd_valid(fd) || !scr_fs_fd_readable(fd))) {
     scr_fs_read_options_release(&read);
     return NULL;

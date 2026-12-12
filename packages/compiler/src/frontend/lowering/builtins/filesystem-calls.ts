@@ -2232,69 +2232,48 @@ export function lowerFsDescriptorCall(
   if (member !== "readFileSync" && (args.length < 2 || args.length > 3)) return null;
   const statements: IrStmt[] = [];
   const saved = new Map<ts.Expression, { localId: string; type: IrType } | null | undefined>();
-  const asDyn = (value: IrExpr): IrExpr => {
-    if (value.type.kind === "dyn") return value;
-    if (
-      value.type.kind === "nullT" ||
-      value.type.kind === "undefinedT" ||
-      value.type.kind === "void"
-    ) {
-      const unit: IrExpr = {
-        kind: "unitLit",
-        unit: value.type.kind === "nullT" ? "null" : "undefined",
-        type: value.type,
-        loc,
-      };
-      const boxed: IrExpr = { kind: "dynFrom", value: unit, type: DYN, loc };
-      if (value.kind === "unitLit") return boxed;
-      const stmts: IrStmt[] =
-        value.kind === "seqExpr" ? [...value.stmts] : [{ kind: "exprStmt", expr: value, loc }];
-      return { kind: "seqExpr", stmts, result: boxed, type: DYN, loc };
-    }
-    return { kind: "dynFrom", value, type: DYN, loc };
-  };
+  const dyn = (value: IrExpr | null): IrExpr =>
+    value === null
+      ? dynUndefinedExpr(loc)
+      : value.type.kind === "dyn"
+        ? value
+        : { kind: "dynFrom", value, type: DYN, loc };
   let data: IrExpr | null = null;
   let options: IrExpr | null = null;
   const stage = (node: ts.Expression | undefined): IrExpr | null => {
     if (node === undefined) return null;
+    const at = locOf(node);
     const lowered = lowerer.lowerExpr(node);
-    if (
+    const unitType = lowered.type;
+    const unit =
       lowered.kind === "unitLit" ||
-      lowered.type.kind === "nullT" ||
-      lowered.type.kind === "undefinedT" ||
-      lowered.type.kind === "void"
-    ) {
-      const at = locOf(node);
-      let expr = lowered;
-      while (expr.kind === "seqExpr") {
-        statements.push(...expr.stmts);
-        expr = expr.result;
+      unitType.kind === "nullT" ||
+      unitType.kind === "undefinedT" ||
+      unitType.kind === "void";
+    let value = lowered;
+    if (unit) {
+      while (value.kind === "seqExpr") {
+        statements.push(...value.stmts);
+        value = value.result;
       }
-      if (expr.kind !== "unitLit") statements.push({ kind: "exprStmt", expr, loc: at });
-      const boxed: IrExpr =
-        lowered.type.kind === "nullT"
+      if (value.kind !== "unitLit") statements.push({ kind: "exprStmt", expr: value, loc: at });
+      value =
+        unitType.kind === "nullT"
           ? {
               kind: "dynFrom",
-              value: { kind: "unitLit", unit: "null", type: lowered.type, loc: at },
+              value: { kind: "unitLit", unit: "null", type: unitType, loc: at },
               type: DYN,
               loc: at,
             }
           : dynUndefinedExpr(at);
-      const unitSlot = lowerer.declareHiddenLocal("%fsArg", DYN);
-      statements.push({ kind: "varDecl", localId: unitSlot.id, init: boxed, loc: at });
-      for (const unitKey of [node, withoutParenthesesTypeWrappers(node)]) {
-        if (!saved.has(unitKey)) saved.set(unitKey, lowerer.stagedArguments.get(unitKey));
-        lowerer.stagedArguments.set(unitKey, { localId: unitSlot.id, type: DYN });
-      }
-      return varRef(unitSlot.id, DYN, at);
     }
-    const slot = lowerer.declareHiddenLocal("%fsArg", lowered.type);
-    statements.push({ kind: "varDecl", localId: slot.id, init: lowered, loc: locOf(node) });
-    for (const key of [node, withoutParenthesesTypeWrappers(node)]) {
+    const slot = lowerer.declareHiddenLocal("%fsArg", value.type);
+    statements.push({ kind: "varDecl", localId: slot.id, init: value, loc: at });
+    for (const key of new Set([node, withoutParenthesesTypeWrappers(node)])) {
       if (!saved.has(key)) saved.set(key, lowerer.stagedArguments.get(key));
-      lowerer.stagedArguments.set(key, { localId: slot.id, type: lowered.type });
+      lowerer.stagedArguments.set(key, { localId: slot.id, type: value.type });
     }
-    return varRef(slot.id, lowered.type, loc);
+    return varRef(slot.id, value.type, at);
   };
   const restore = (): void => {
     for (const [key, previous] of saved) {
@@ -2317,11 +2296,7 @@ export function lowerFsDescriptorCall(
       (value) => ({
         kind: "libCall",
         fn: "fs.readFdDyn",
-        args: [
-          value,
-          options === null ? dynUndefinedExpr(loc) : asDyn(options),
-          strLit("path", loc),
-        ],
+        args: [value, dyn(options), strLit("path", loc)],
         type: DYN,
         loc,
       }),
@@ -2369,8 +2344,7 @@ export function lowerFsDescriptorCall(
       };
     },
     (value) => {
-      const written = data === null ? dynUndefinedExpr(loc) : asDyn(data);
-      const writtenOptions = options !== null ? asDyn(options) : dynUndefinedExpr(loc);
+      const written = dyn(data);
       if (inertOptions)
         return {
           kind: "libCall",
@@ -2382,7 +2356,7 @@ export function lowerFsDescriptorCall(
       return {
         kind: "libCall",
         fn: "fs.writeFdOptionsDyn",
-        args: [value, written, writtenOptions, strLit(member, loc)],
+        args: [value, written, dyn(options), strLit(member, loc)],
         type: VOID,
         loc,
       };

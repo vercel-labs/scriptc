@@ -46,7 +46,7 @@ cluster.setupPrimary(settings);
 console.log("merged", cluster.settings.uid);
 `;
 
-async function runSource(name: string, source: string): Promise<string> {
+async function buildSource(name: string, source: string): Promise<string> {
   const outDir = join(cacheDir, name);
   mkdirSync(outDir, { recursive: true });
   const sourcePath = join(outDir, "main.ts");
@@ -59,7 +59,21 @@ async function runSource(name: string, source: string): Promise<string> {
   });
   if (!result.ok)
     throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
-  const run = await execFileAsync(result.binaryPath, [], { timeout: 30_000 });
+  return result.binaryPath;
+}
+
+async function runSource(name: string, source: string): Promise<string> {
+  const run = await execFileAsync(await buildSource(name, source), [], { timeout: 30_000 });
+  return run.stdout.trim();
+}
+
+/* The binary under a shell that sets SIGCHLD to SIG_IGN before exec, which the
+ * exec keeps: the launch has to restore the default action to reap its worker. */
+async function runIgnoringSigchld(name: string, source: string): Promise<string> {
+  const binaryPath = await buildSource(name, source);
+  const run = await execFileAsync("/bin/sh", ["-c", `trap "" CHLD; exec "$0"`, binaryPath], {
+    timeout: 30_000,
+  });
   return run.stdout.trim();
 }
 
@@ -72,6 +86,52 @@ test.skipIf(process.platform === "win32")(
         forkProgram("{ uid: process.getuid?.(), gid: process.getgid?.() }"),
       ),
     ).toBe("forked");
+  },
+  120_000,
+);
+
+test.skipIf(process.platform === "win32")(
+  "a credentialed worker is reaped when the primary inherited SIGCHLD ignored",
+  async () => {
+    const source = `import * as cluster from "node:cluster";
+
+if (cluster.isPrimary) {
+  cluster.setupPrimary({ uid: process.getuid?.(), gid: process.getgid?.() });
+  const worker = cluster.fork();
+  worker.on("exit", (code) => console.log("worker exit", code));
+} else {
+  process.exit(0);
+}
+`;
+    expect(await runIgnoringSigchld("sigchld-ignored", source)).toBe("worker exit 0");
+  },
+  120_000,
+);
+
+test.skipIf(process.platform === "win32")(
+  "a credentialed worker does not inherit the primary's open descriptors",
+  async () => {
+    const source = `import * as fs from "node:fs";
+import * as cluster from "node:cluster";
+
+if (cluster.isPrimary) {
+  const fd = fs.openSync("/dev/null", "r");
+  cluster.setupPrimary({ uid: process.getuid?.(), gid: process.getgid?.() });
+  const env: any = {};
+  env.PROBE_FD = String(fd);
+  const worker = cluster.fork(env);
+  worker.on("exit", (code) => console.log("worker exit", code));
+} else {
+  try {
+    fs.fstatSync(Number(process.env.PROBE_FD));
+    console.log("reachable");
+  } catch (error) {
+    console.log("closed", (error as { code?: string }).code);
+  }
+  process.exit(0);
+}
+`;
+    expect(await runSource("open-descriptor", source)).toBe("closed EBADF\nworker exit 0");
   },
   120_000,
 );

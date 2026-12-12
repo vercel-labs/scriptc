@@ -23,9 +23,61 @@
  * otherwise see a different function. When the refinement does not settle,
  * nothing folds. */
 import { createHash } from "node:crypto";
-import { bytesOfText, textOfPart, type TextPart } from "../../text-parts.js";
+import {
+  bytesOfText,
+  isFileTextPart,
+  releaseTextParts,
+  textOfPart,
+  type TextPart,
+} from "../../text-parts.js";
 
 const DEFINE = "define internal ";
+
+/** The RC helpers emitted per record shape. Their bodies are the evidence the
+ * emitter's symbol-only fold (symbol-fold.ts) uses to prove two equal-layout
+ * shapes interchangeable, and it rewrites the environment-value tables that
+ * name their release and trace entry points. A wrapper here would hide that
+ * evidence: the shape whose helper was folded no longer reads as equal, its
+ * table keeps its own helper, and an equal shape costs a second table. */
+const RECORD_HELPER = /^sc_r(?:new|clone|retain|release|trace|gcfree)_/;
+
+/** The longest module text the fold reads at once, the same bound the
+ * symbol-only fold uses. A build this large streams its parts to a file (and
+ * keeps them out of strings); folding it would hold the whole text and a
+ * masked copy of every body on the heap, which is what streaming avoids. */
+const MAX_FOLD_CHARS = 256 * 1024 * 1024;
+
+/** The index after the `}` matching the `{` at `open`. Comments and quoted
+ * strings are skipped: a name comment may hold a brace, and it is not part
+ * of the body’s structure. */
+function closingBrace(text: string, open: number): number {
+  let depth = 0;
+  for (let i = open; i < text.length; i++) {
+    const c = text[i];
+    if (c === ";") {
+      const nl = text.indexOf("\n", i);
+      if (nl < 0) return -1;
+      i = nl;
+      continue;
+    }
+    if (c === '"') {
+      for (i++; i < text.length; i++) {
+        if (text[i] === "\\") {
+          i++;
+          continue;
+        }
+        if (text[i] === '"') break;
+      }
+      continue;
+    }
+    if (c === "{") depth++;
+    else if (c === "}") {
+      depth--;
+      if (depth === 0) return i + 1;
+    }
+  }
+  return -1;
+}
 const TYPE = /^%([.$A-Za-z0-9_-]+) = type /;
 const SYMBOL = /@([.$A-Za-z0-9_-]+)/g;
 const TYPE_REF = /%([.$A-Za-z0-9_-]+)/g;
@@ -67,15 +119,8 @@ function defineEnd(text: string): number {
   }
   const start = close < 0 ? text.indexOf("{") : text.indexOf("{", close);
   if (start < 0) return text.length;
-  let depth = 0;
-  for (let i = start; i < text.length; i++) {
-    if (text[i] === "{") depth++;
-    else if (text[i] === "}") {
-      depth--;
-      if (depth === 0) return i + 1;
-    }
-  }
-  return text.length;
+  const end = closingBrace(text, start);
+  return end < 0 ? text.length : end;
 }
 
 /** `header` with the symbol and the trailing name comment masked. */
@@ -88,9 +133,47 @@ function maskedHeader(header: string): string {
   return masked;
 }
 
+/** Marks the string constants and comments of `text`. Both may contain a
+ * symbol or a type name as program data, and a rewrite must never change it;
+ * `null` when the text has neither. */
+function dataMask(text: string): Uint8Array | null {
+  if (!text.includes('"') && !text.includes(";")) return null;
+  const mask = new Uint8Array(text.length);
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === ";") {
+      const nl = text.indexOf("\n", i);
+      const end = nl < 0 ? text.length : nl;
+      mask.fill(1, i, end);
+      i = end - 1;
+    } else if (c === '"') {
+      let end = i + 1;
+      while (end < text.length && text[end] !== '"') end += text[end] === "\\" ? 2 : 1;
+      end = Math.min(end + 1, text.length);
+      mask.fill(1, i, end);
+      i = end - 1;
+    }
+  }
+  return mask;
+}
+
+/** `text` with `rewrite` applied to each match of `pattern` in code. A match
+ * inside a string constant or a comment stays as written: it is data. */
+function replaceInCode(
+  text: string,
+  pattern: RegExp,
+  rewrite: (whole: string, name: string) => string,
+): string {
+  const mask = dataMask(text);
+  if (mask === null) return text.replace(pattern, rewrite);
+  return text.replace(pattern, (whole: string, name: string, offset: number) =>
+    mask[offset] === 1 ? whole : rewrite(whole, name),
+  );
+}
+
 /** `text` with named types replaced by their canonical name. */
 function canonicalTypes(text: string, canonical: ReadonlyMap<string, string>): string {
-  return text.replace(TYPE_REF, (whole, name: string) => {
+  return replaceInCode(text, TYPE_REF, (whole, name: string) => {
     const target = canonical.get(name);
     return target === undefined ? whole : `%${target}`;
   });
@@ -162,45 +245,82 @@ function wrapper(header: string, ret: string, canonical: string): string {
  * monomorphized instances that differ only in shape names then share the same
  * text, which lets the wrapper fold see them as equal. A retain is shared only
  * when its definition is textually identical apart from its own name, so a
- * shape with a different header path keeps its own helper. Runs over the
- * module's text; definitions are found by their braces, so the helper sections
- * may be in any part. */
+ * shape with a different header path keeps its own helper. Works part by part:
+ * a spilled module's parts are file-backed, and joining them would both lose
+ * their release references and exceed the engine's string limit. */
 export function canonicalizeShapeText(parts: readonly TextPart[]): TextPart[] {
-  let text = parts.map((part) => textOfPart(part)).join("\n");
-  // Anchored at a line start: a string constant may hold any number of
-  // header-shaped spans on one line, and an unanchored scan would brace-match
-  // every one of them against the rest of the text.
-  const retain = /^define internal ptr @(sc_rretain_[.$A-Za-z0-9_-]+)\(ptr %o\)/gm;
-  const found: { symbol: string; start: number; end: number; text: string }[] = [];
-  for (const match of text.matchAll(retain)) {
-    const lineEnd = text.indexOf("\n", match.index);
-    const bodyStart = text.indexOf("{", match.index);
-    // A definition's body opens on its own header line; anything else is data.
-    if (bodyStart < 0 || (lineEnd >= 0 && bodyStart > lineEnd)) continue;
-    let depth = 0;
-    let bodyEnd = -1;
-    for (let i = bodyStart; i < text.length; i++) {
-      if (text[i] === "{") depth++;
-      else if (text[i] === "}") {
-        depth--;
-        if (depth === 0) {
-          bodyEnd = i + 1;
-          break;
-        }
-      }
+  // The emission's parts are arbitrary chunks: a function's text can span
+  // several. Reassemble one chunk per definition. A chunk stays a list of its
+  // parts and is joined once, when a boundary closes it: the emitter splits a
+  // metadata table over hundreds of thousands of parts, and copying a growing
+  // buffer for each would be quadratic. Release the chunks' temporary files
+  // once the text has been copied.
+  const texts: string[] = [];
+  let pieces: string[] = [];
+  const emitChunk = (): void => {
+    if (pieces.length === 0) return;
+    const text = pieces.join("\n");
+    if (text !== "") texts.push(text);
+    pieces = [];
+  };
+  for (let index = 0; index < parts.length; index++) {
+    let text = textOfPart(parts[index]!);
+    // Parts are joined with a newline, so a part that starts a definition
+    // closes the chunk the parts before it built.
+    if (pieces.length !== 0 && text.startsWith("define ")) emitChunk();
+    for (;;) {
+      const boundary = text.indexOf("\ndefine ");
+      if (boundary < 0) break;
+      pieces.push(text.slice(0, boundary));
+      // A boundary at the very start of a part leaves the leading newline
+      // alone: the chunk before it is empty.
+      emitChunk();
+      text = text.slice(boundary + 1);
     }
-    if (bodyEnd < 0) continue;
-    found.push({
-      symbol: match[1]!,
-      start: match.index,
-      end: bodyEnd,
-      text: text.slice(match.index, bodyEnd),
-    });
+    pieces.push(text);
+  }
+  emitChunk();
+  if (process.env["SCRIPTC_CANON_TRACE"] !== undefined) {
+    let before = 0;
+    for (const part of parts) before += textOfPart(part).length;
+    let after = 0;
+    for (const text of texts) after += text.length;
+    process.stderr.write(
+      `[canon] parts=${parts.length} chunks=${texts.length} before=${before} after=${after}\n`,
+    );
+  }
+  releaseTextParts(parts);
+  const retain = /^define internal ptr @(sc_rretain_[.$A-Za-z0-9_-]+)\(ptr %o\)/gm;
+  interface Def {
+    part: number;
+    symbol: string;
+    start: number;
+    end: number;
+    text: string;
+  }
+  const found: Def[] = [];
+  for (let index = 0; index < texts.length; index++) {
+    const text = texts[index]!;
+    for (const match of text.matchAll(retain)) {
+      const lineEnd = text.indexOf("\n", match.index);
+      const bodyStart = text.indexOf("{", match.index);
+      // A definition's body opens on its own header line; anything else is
+      // string data.
+      if (bodyStart < 0 || (lineEnd >= 0 && bodyStart > lineEnd)) continue;
+      const bodyEnd = closingBrace(text, bodyStart);
+      if (bodyEnd < 0) continue;
+      found.push({
+        part: index,
+        symbol: match[1]!,
+        start: match.index,
+        end: bodyEnd,
+        text: text.slice(match.index, bodyEnd),
+      });
+    }
   }
   const kept = new Map<string, string>();
   const renamed = new Map<string, string>();
-  let removed = "";
-  let last = 0;
+  const removals = new Map<number, { start: number; end: number }[]>();
   for (const def of found) {
     const shape = def.text.replace(def.symbol, "#");
     const first = kept.get(shape);
@@ -209,56 +329,93 @@ export function canonicalizeShapeText(parts: readonly TextPart[]): TextPart[] {
       continue;
     }
     renamed.set(def.symbol, first);
-    removed += text.slice(last, def.start);
-    last = def.end;
+    const list = removals.get(def.part);
+    if (list === undefined) removals.set(def.part, [{ start: def.start, end: def.end }]);
+    else list.push({ start: def.start, end: def.end });
   }
-  if (renamed.size !== 0) {
-    text = removed + text.slice(last);
-    text = text.replace(/@(sc_rretain_[.$A-Za-z0-9_-]+)/g, (whole, name: string) => {
-      const target = renamed.get(name);
-      return target === undefined ? whole : `@${target}`;
-    });
+  // One struct type per lowered layout. Only the module's type lines are
+  // examined; parts are never joined.
+  const typeLine = /^%sc_rs_([.$A-Za-z0-9_-]+) = type ([^\n]*)$/gm;
+  interface Entry {
+    id: string;
+    rest: string;
   }
-  // One struct type per lowered layout.
+  const entries: Entry[] = [];
+  for (const text of texts)
+    for (const match of text.matchAll(typeLine)) entries.push({ id: match[1]!, rest: match[2]! });
   const canonical = new Map<string, string>();
+  const droppedIds = new Set<string>();
+  const canonicalRest = (rest: string): string =>
+    rest.split(" ; ")[0]!.replace(/%sc_rs_([.$A-Za-z0-9_-]+)/g, (whole, name: string) => {
+      const target = canonical.get(name);
+      return target === undefined ? whole : `%sc_rs_${target}`;
+    });
   for (let round = 0; round < 4; round++) {
     let changed = false;
     const keyOf = new Map<string, string>();
-    text = text.replace(
-      /^%sc_rs_([.$A-Za-z0-9_-]+) = type ([^\n]*)$/gm,
-      (line, id: string, rest: string) => {
-        const rhs = rest
-          .split(" ; ")[0]!
-          .replace(/%sc_rs_([.$A-Za-z0-9_-]+)/g, (whole, name: string) => {
-            const target = canonical.get(name);
-            return target === undefined ? whole : `%sc_rs_${target}`;
-          });
-        const first = keyOf.get(rhs);
-        if (first === undefined) {
-          keyOf.set(rhs, id);
-          return line;
-        }
-        if (first !== id && canonical.get(id) !== first) {
-          canonical.set(id, first);
+    for (const entry of entries) {
+      if (droppedIds.has(entry.id)) continue;
+      const rhs = canonicalRest(entry.rest);
+      const first = keyOf.get(rhs);
+      if (first === undefined) {
+        keyOf.set(rhs, entry.id);
+        continue;
+      }
+      if (first !== entry.id) {
+        droppedIds.add(entry.id);
+        if (canonical.get(entry.id) !== first) {
+          canonical.set(entry.id, first);
           changed = true;
         }
-        return first === id ? line : "";
-      },
-    );
+      }
+    }
     if (!changed) break;
   }
-  if (canonical.size !== 0)
-    text = text.replace(/%sc_rs_([.$A-Za-z0-9_-]+)/g, (whole, id: string) => {
-      const target = canonical.get(id);
-      return target === undefined ? whole : `%sc_rs_${target}`;
-    });
-  text = text.replace(/\n{3,}/g, "\n\n");
-  // The wrapper fold reads one function per part.
-  return text.split(/\n(?=define )/);
+  const out: TextPart[] = [];
+  for (let index = 0; index < texts.length; index++) {
+    let text = texts[index]!;
+    const ranges = removals.get(index);
+    if (ranges !== undefined)
+      for (const range of [...ranges].sort((a, b) => b.start - a.start))
+        text = text.slice(0, range.start) + text.slice(range.end);
+    const renameRetains = renamed.size !== 0 && text.includes("@sc_rretain_");
+    const dropTypes = droppedIds.size !== 0 && text.includes("%sc_rs_");
+    const renameTypes = canonical.size !== 0 && text.includes("%sc_rs_");
+    if (!dropTypes && !renameRetains && !renameTypes) {
+      out.push(text);
+      continue;
+    }
+    let next = text;
+    if (dropTypes)
+      next = next.replace(typeLine, (line, id: string) => (droppedIds.has(id) ? "" : line));
+    if (renameRetains)
+      next = replaceInCode(next, /@(sc_rretain_[.$A-Za-z0-9_-]+)/g, (whole, name: string) => {
+        const target = renamed.get(name);
+        return target === undefined ? whole : `@${target}`;
+      });
+    if (renameTypes)
+      next = replaceInCode(next, /%sc_rs_([.$A-Za-z0-9_-]+)/g, (whole, id: string) => {
+        const target = canonical.get(id);
+        return target === undefined ? whole : `%sc_rs_${target}`;
+      });
+    out.push(next.replace(/\n{3,}/g, "\n\n"));
+  }
+  return out;
 }
 
 /** The parts with duplicate function bodies replaced by wrappers. */
 export function foldIdenticalBodies(rawParts: readonly TextPart[]): TextPart[] {
+  // Measure without decoding: above the bound the build streams its parts, and
+  // the fold would put the whole module back on the heap.
+  let length = 0;
+  for (const part of rawParts)
+    length +=
+      (typeof part === "string"
+        ? part.length
+        : isFileTextPart(part)
+          ? part.length
+          : part.byteLength) + 1;
+  if (length > MAX_FOLD_CHARS) return [...rawParts];
   // One shared retain and one struct type per lowered layout first, so the
   // bodies of monomorphized instances become textually equal.
   const parts = canonicalizeShapeText(rawParts);
@@ -302,6 +459,8 @@ export function foldIdenticalBodies(rawParts: readonly TextPart[]): TextPart[] {
     if (named === null) continue;
     // The entry module's initializer and the program's entry stay as they are.
     if (named.header.includes("; %init.") || named.header.includes("; %main")) continue;
+    // Keep the per-shape RC helper bodies as emitted; see RECORD_HELPER.
+    if (RECORD_HELPER.test(named.symbol)) continue;
     defs.push({
       index,
       text,
@@ -312,6 +471,13 @@ export function foldIdenticalBodies(rawParts: readonly TextPart[]): TextPart[] {
     });
   }
   const bySymbol = new Map(defs.map((def) => [def.symbol, def]));
+  if (process.env["SCRIPTC_FOLD_TRACE"] !== undefined)
+    process.stderr.write(
+      `[fold] parts=${parts.length} defs=${defs.length} first=${defs
+        .slice(0, 3)
+        .map((d) => JSON.stringify(d.text.slice(0, 40)))
+        .join("|")}\n`,
+    );
   // The step of a body before function references are substituted.
   const steps = new Map<string, string>();
   for (const def of defs) {
@@ -328,7 +494,9 @@ export function foldIdenticalBodies(rawParts: readonly TextPart[]): TextPart[] {
   // out of the partition, and references to it stay by name in other keys.
   const opaque = (symbol: string): boolean => {
     const step = steps.get(symbol)!;
+    const mask = dataMask(step);
     for (const match of step.matchAll(SYMBOL)) {
+      if (mask !== null && mask[match.index] === 1) continue;
       const name = match[1]!;
       if (!bySymbol.has(name)) continue;
       const called = step[match.index + match[0].length] === "(";
@@ -343,8 +511,10 @@ export function foldIdenticalBodies(rawParts: readonly TextPart[]): TextPart[] {
   const callers = new Map<string, string[]>();
   for (const def of partition) {
     const step = steps.get(def.symbol)!;
+    const mask = dataMask(step);
     const seen = new Set<string>();
     for (const match of step.matchAll(SYMBOL)) {
+      if (mask !== null && mask[match.index] === 1) continue;
       const name = match[1]!;
       if (!inPartition.has(name) || seen.has(name)) continue;
       seen.add(name);
@@ -354,11 +524,9 @@ export function foldIdenticalBodies(rawParts: readonly TextPart[]): TextPart[] {
     }
   }
   const keyOf = (symbol: string): string =>
-    steps
-      .get(symbol)!
-      .replace(SYMBOL, (whole, name: string) =>
-        inPartition.has(name) ? `@#${classOf.get(name) ?? "?"}` : whole,
-      );
+    replaceInCode(steps.get(symbol)!, SYMBOL, (whole, name: string) =>
+      inPartition.has(name) ? `@#${classOf.get(name) ?? "?"}` : whole,
+    );
   const queue = partition.map((def) => def.symbol);
   const queued = new Set(queue);
   let refinements = 0;

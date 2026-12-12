@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
 import { compile, deserializeModule } from "../src/index.js";
-import { emitLlvmModule } from "../src/backend/llvm/emitter.js";
+import { emitLlvmModuleSource } from "../src/backend/llvm/emitter.js";
 import { canonicalizeShapeText, foldIdenticalBodies } from "../src/backend/llvm/function-dedupe.js";
 import { textOfPart } from "../src/text-parts.js";
 
@@ -65,7 +65,12 @@ async function emit(source: string): Promise<string> {
     const outPath = join(dir, "main.ir.json");
     const result = await compile(entry, { outPath, outDir: dir, outputKind: "ir" });
     if (!result.ok) throw new Error(result.diagnostics.map((d) => d.message).join("\n"));
-    return emitLlvmModule(deserializeModule(await readFile(outPath, "utf8")), { pointerBits: 64 });
+    // The production text path: real builds fold equal bodies.
+    const emitted = emitLlvmModuleSource(deserializeModule(await readFile(outPath, "utf8")), {
+      pointerBits: 64,
+    });
+    if (typeof emitted === "string") return emitted;
+    return emitted.map((part) => (typeof part === "string" ? part : textOfPart(part))).join("\n");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -185,6 +190,106 @@ test("a string constant full of retain headers costs linear time", () => {
   const large = timed(8000);
   expect(small).toBeLessThan(300);
   expect(large).toBeLessThan(3 * small + 100);
+});
+
+test("a brace in a name comment does not end a definition", () => {
+  const withStore =
+    "define internal void @f(ptr %o) alwaysinline #0 { ; f}\nentry:\n  store ptr %o, ptr %o\n  ret void\n}\n";
+  const plain = "define internal void @g(ptr %o) alwaysinline #0 { ; g}\nentry:\n  ret void\n}\n";
+  // The bodies differ; the brace in each name comment must not truncate them
+  // to equal texts.
+  const out = foldIdenticalBodies([withStore, plain])
+    .map((part) => textOfPart(part))
+    .join("");
+  expect(out).not.toContain("%dedupe");
+});
+
+test("chunks are reassembled into one part per definition", () => {
+  const parts = ["%sc_rs_r0 = type { i64 }\n"];
+  for (let i = 0; i < 4000; i++)
+    parts.push(`define internal void @f${i}(ptr %o) alwaysinline #0 {\nentry:\n  ret void\n}\n`);
+  const out = canonicalizeShapeText(parts);
+  expect(out.length).toBe(4001);
+  expect(textOfPart(out[0]!)).toContain("%sc_rs_r0 = type { i64 }");
+  expect(textOfPart(out[4000]!)).toContain("@f3999(");
+});
+
+test("a module past the fold's size bound is emitted as it was", () => {
+  // A spilled build's part is a range of a temporary file. Folding it would
+  // put the text back on the heap, so the fold leaves it alone and never
+  // opens the file.
+  const part = { file: "/nonexistent/self.ll", offset: 0, length: 300 * 1024 * 1024 };
+  const out = foldIdenticalBodies([part]);
+  expect(out.length).toBe(1);
+  expect(out[0]).toBe(part);
+});
+
+test("a name inside a string constant is data, not a reference", () => {
+  const parts = [
+    "define internal ptr @sc_rretain_a(ptr %o) {\nentry:\n  ret ptr %o\n}\n",
+    "define internal ptr @sc_rretain_b(ptr %o) {\nentry:\n  ret ptr %o\n}\n",
+    '@data = private constant [14 x i8] c"@sc_rretain_b\\00", align 1\n',
+    "%sc_rs_1 = type { i64 }\n",
+    "%sc_rs_2 = type { i64 }\n",
+    '@types = private constant [9 x i8] c"%sc_rs_2\\00", align 1\n',
+  ];
+  const out = canonicalizeShapeText(parts)
+    .map((part) => textOfPart(part))
+    .join("");
+  // The duplicate helper and the duplicate layout are gone from the code...
+  expect(out).not.toContain("define internal ptr @sc_rretain_b");
+  expect(out).not.toContain("%sc_rs_2 = type");
+  // ...but the strings still hold exactly the bytes the program wrote.
+  expect(out).toContain('c"@sc_rretain_b\\00"');
+  expect(out).toContain('c"%sc_rs_2\\00"');
+});
+
+test("bodies that differ only inside a string constant do not fold", () => {
+  const parts = [
+    "define internal void @helper() alwaysinline #0 {\nentry:\n  ret void\n}\n",
+    "define internal void @other() alwaysinline #0 {\nentry:\n  ret void\n}\n",
+    'define internal void @f() alwaysinline #0 {\nentry:\n  call void asm sideeffect "@helper(", ""()\n  ret void\n}\n',
+    'define internal void @g() alwaysinline #0 {\nentry:\n  call void asm sideeffect "@other(", ""()\n  ret void\n}\n',
+  ];
+  const out = foldIdenticalBodies(parts)
+    .map((part) => textOfPart(part))
+    .join("");
+  // helper and other have equal bodies, but f and g name different symbols
+  // inside a string; that text is data, so their bodies differ.
+  expect(out).toMatch(/define internal void @f\(\)[^}]*asm sideeffect "@helper\("/);
+  expect(out).toMatch(/define internal void @g\(\)[^}]*asm sideeffect "@other\("/);
+  expect(out).not.toContain("call void @f()");
+});
+
+test("a type name inside a string constant is data, not a reference", () => {
+  const parts = [
+    "%t1 = type { i64 }\n",
+    "%t2 = type { i64 }\n",
+    'define internal void @f() alwaysinline #0 {\nentry:\n  call void asm sideeffect "%t1", ""()\n  ret void\n}\n',
+    'define internal void @g() alwaysinline #0 {\nentry:\n  call void asm sideeffect "%t2", ""()\n  ret void\n}\n',
+  ];
+  const out = foldIdenticalBodies(parts)
+    .map((part) => textOfPart(part))
+    .join("");
+  // The two layouts are interchangeable, but the two strings are not.
+  expect(out).toMatch(/define internal void @f\(\)[^}]*"%t1"/);
+  expect(out).toMatch(/define internal void @g\(\)[^}]*"%t2"/);
+  expect(out).not.toContain("call void @f()");
+});
+
+test("per-shape RC helper bodies stay as emitted", () => {
+  // The emitter's symbol-only fold proves two equal shapes interchangeable
+  // from these bodies, and rewrites the environment-value tables naming
+  // them; a wrapper would hide that proof and leave a second table.
+  const parts = [
+    "define internal void @sc_rrelease_rA(ptr %o) alwaysinline #0 {\nentry:\n  call void @sc_rrelease_shared_slow(ptr %o)\n  ret void\n}\n",
+    "define internal void @sc_rrelease_rB(ptr %o) alwaysinline #0 {\nentry:\n  call void @sc_rrelease_shared_slow(ptr %o)\n  ret void\n}\n",
+  ];
+  const out = foldIdenticalBodies(parts)
+    .map((part) => textOfPart(part))
+    .join("");
+  expect(out).not.toContain("%dedupe");
+  expect(out.match(/sc_rrelease_r[AB]\(ptr %o\) alwaysinline/g)?.length).toBe(2);
 });
 
 test("recursive bodies and bodies that take a function's address do not fold", () => {

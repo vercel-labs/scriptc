@@ -621,6 +621,10 @@ export interface ForkPrimitives {
 }
 
 export interface LlvmTargetOptions {
+  /** Disable the wrapper fold for a text-only emission. `emitLlvmModule`
+   * (what the emitter tests read bodies from) sets it so a test sees the body
+   * it asked for; every real build folds. */
+  noBodyFold?: boolean;
   /** C ABI target; omitted direct emission uses the host ABI. */
   targetTriple?: string;
   /** Linux (glibc and musl) executables: functions reached only by direct
@@ -1193,7 +1197,7 @@ function verifyRetriedEmission(
 }
 
 export function emitLlvmModule(input: IrModule, options: LlvmTargetOptions = {}): string {
-  const parts = emitModuleText(input, options);
+  const parts = emitModuleText(input, { ...options, noBodyFold: true });
   const text = parts.map(textOfPart).join("\n");
   releaseTextParts(parts);
   return text;

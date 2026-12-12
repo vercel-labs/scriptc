@@ -3659,7 +3659,9 @@ export function emitFfiCallbackDefs(emitter: LlEmitter): { globals: string[]; de
 export function emitParts(emitter: LlEmitter): TextPart[] {
   const parts: TextPart[] = [
     ...limitInlineReleases(
-      foldIdenticalBodies(emitter.emitModuleParts()),
+      emitter.targetOptions.noBodyFold
+        ? emitter.emitModuleParts()
+        : foldIdenticalBodies(emitter.emitModuleParts()),
       emitter.shapeHost.rcMode,
     ),
     ...emitter.disposeObserverGates(),

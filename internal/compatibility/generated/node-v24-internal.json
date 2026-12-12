@@ -46643,11 +46643,8 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
-        "evidence": "compiler-feature:events.emitter",
-        "tests": [
-          "tests/corpus/events-capture-rejection-symbol.ts"
-        ]
+        "status": "not-implemented",
+        "evidence": "compiler-unmatched:events"
       },
       "anchorSource": "exact"
     },

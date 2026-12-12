@@ -2,7 +2,7 @@ import { keyedHelperName } from "../stable-names.js";
 import { freshElementSpreadSource, liftedFreshSpread } from "../coercions/fresh-spread.js";
 import { lowerArrayIteratorValue } from "../iterator-adapters.js";
 import { identityPreservingWidening } from "../coercions/identity.js";
-import { arrayConcatHelper, type ConcatShapeEntry, type ConcatTuple } from "./array-concat.js";
+import { arrayConcatHelper } from "./array-concat.js";
 import {
   boolLit,
   countedFor,
@@ -19,8 +19,6 @@ import {
   DYN,
   F64,
   type IrExpr,
-  type IrLocal,
-  type IrParam,
   type IrStmt,
   type IrType,
   STRING,
@@ -544,7 +542,7 @@ const RECEIVER_WRITING_METHODS = new Set([
 function widenedConcatElement(
   lowerer: Lowerer,
   elem: IrType,
-  shape: ConcatShapeEntry[],
+  shape: (IrType | null | "dyn")[],
   elementCheckerTypes: (IrType | null)[],
 ): IrType {
   const arms = elem.kind === "union" ? [...lowerer.unions.get(elem.unionId)!.arms] : [elem];
@@ -570,14 +568,7 @@ function widenedConcatElement(
   for (let i = 0; i < shape.length; i++) {
     const entry = shape[i];
     if (entry === null) contribute(elementCheckerTypes[i] ?? null);
-    else if (entry === undefined || entry === "dyn") continue;
-    else if (typeof entry === "object" && "tuple" in entry) {
-      for (const field of entry.tuple.fields) contribute(field.type);
-      const unionType = entry.tuple.unionType;
-      if (unionType?.kind === "union")
-        for (const arm of lowerer.unions.get(unionType.unionId)?.arms ?? [])
-          if (arm.kind === "undefinedT" || arm.kind === "nullT") contribute(arm);
-    } else contribute(entry);
+    else if (entry !== undefined && entry !== "dyn") contribute(entry);
   }
   return changed ? widened : elem;
 }
@@ -1417,7 +1408,105 @@ export function lowerArrayMethodCall(
     return lowerArraySearchCall(lowerer, call, access, name, elem);
   }
   if (name === "concat") {
-    return lowerArrayConcatCall(lowerer, call, access, receiverIr, elem, probedUntyped);
+    // `a.concat(x, ys, ...)` — a fresh array of a's elements followed by
+    // each argument in order: JS spreads array arguments one level
+    // (IsArray, never deeper) and appends plain values. Each argument is
+    // either an ELEMENT (pushed) or a SAME-ELEMENT ARRAY (spread) —
+    // decided by its static type, which matches IsArray exactly here
+    // because the two kinds map differently. The one ambiguous corner —
+    // an array-of-arrays receiver given a bare inner array, where TS
+    // types it as an element but JS would SPREAD it — is fenced.
+    const receiver = lowerer.lowerExpr(access.expression);
+    const shape: (IrType | null | "dyn")[] = [];
+    // Lowered array arguments, in call order; an element argument is lowered
+    // once the result's element type is known.
+    const lowered: (IrExpr | null)[] = [];
+    const elementNodes: (ts.Expression | null)[] = [];
+    const elementCheckerTypes: (IrType | null)[] = [];
+    for (const argNode of call.arguments.nodes) {
+      if (ts.isSpreadElement(argNode)) {
+        lowerer.unsupported(
+          "SC1090",
+          argNode,
+          "spread arguments to concat (pass the array itself — concat already spreads array arguments)",
+        );
+      }
+      const argIr = lowerer.mapTypeOf(lowerer.typeOf(argNode));
+      const probedArg = probedUntyped ? tryLowerExpression(lowerer, argNode) : null;
+      const argArrayType =
+        probedArg?.type.kind === "array" ? probedArg.type : argIr?.kind === "array" ? argIr : null;
+      if (argArrayType !== null) {
+        if (elem.kind === "array" && typeEquals(argArrayType, elem)) {
+          // number[][].concat(inner: number[]) — TS says element, JS's
+          // IsArray says spread; no honest static answer exists.
+          lowerer.unsupported(
+            "SC1090",
+            argNode,
+            "concat of a bare inner array onto an array-of-arrays (JS would SPREAD it one level — wrap it: a.concat([inner]))",
+          );
+        }
+        // Declaration-backed JS methods can return checked values even
+        // when their public signature names a concrete array. Validate
+        // that boundary before spreading the represented elements.
+        let arg = lowerer.lowerExpr(argNode);
+        if (arg.type.kind === "dyn") arg = lowerer.coerceInto(argNode, arg, argArrayType);
+        // An argument the receiver's array cannot take as it is: an array
+        // whose elements are wider than the receiver's (`["a"].concat(row)`
+        // with `row` holding strings and numbers, which the checker types as
+        // the receiver's array), or a value that is an array or something
+        // else (a `var` that may still be undefined). JavaScript's concat
+        // builds a mixed array, or appends the non-array as one element; the
+        // checked-dynamic concat does exactly that.
+        if (
+          arg.type.kind !== "array" ||
+          !identityPreservingWidening(lowerer, arg.type.elem, elem, true)
+        )
+          return dynamicConcat(lowerer, call, access, receiver, loc);
+        shape.push(arg.type.elem);
+        lowered.push(arg);
+        elementNodes.push(null);
+        elementCheckerTypes.push(null);
+        continue;
+      }
+      // A checked-dynamic value: whether JS spreads it is decided at run
+      // time (an array spreads one level, anything else is one element).
+      if (
+        (argIr === null || argIr.kind === "dyn") &&
+        (probedArg ?? tryLowerExpression(lowerer, argNode))?.type.kind === "dyn"
+      ) {
+        shape.push("dyn");
+        lowered.push(lowerer.lowerExpr(argNode));
+        elementNodes.push(null);
+        elementCheckerTypes.push(null);
+        continue;
+      }
+      // An element value — union elements wrap exactly like a push.
+      shape.push(null);
+      lowered.push(null);
+      elementNodes.push(argNode);
+      elementCheckerTypes.push(argIr);
+    }
+    // JS concat copies references, so an argument whose element type the
+    // receiver's does not hold still lands in the result. Widen the result's
+    // element type to a union with every contribution the checker gave the
+    // arguments (a union wide enough to hold them without a structural
+    // copy); a contribution it cannot describe is left to the conversion the
+    // element itself needs.
+    const resultElem = widenedConcatElement(lowerer, elem, shape, elementCheckerTypes);
+    const args: IrExpr[] = lowered.map(
+      (arg, i) => arg ?? lowerer.lowerExprExpecting(elementNodes[i]!, resultElem),
+    );
+    const helper =
+      resultElem === elem
+        ? arrayConcatHelper(lowerer, elem, shape, call, loc)
+        : arrayConcatHelper(lowerer, resultElem, shape, call, loc, elem);
+    return {
+      kind: "call",
+      callee: helper,
+      args: [receiver, ...args],
+      type: resultElem === elem ? receiverIr : arrayOf(resultElem),
+      loc,
+    };
   }
   if (name === "slice") {
     const receiver = lowerer.lowerExpr(access.expression);
@@ -2704,10 +2793,7 @@ function lowerUnionArmsMethodCall(
  * Callback methods read each position only when it is visited, so writes to
  * later positions through a captured alias are visible. A tuple cannot be
  * passed as the callback's array parameter without changing its identity;
- * that parameter retains an explicit representation boundary. A receiver the
- * checker reads as a tuple that the value holds as an array (Promise.all over
- * one promise type) takes the array lowering; a checked-dynamic receiver takes
- * the tuple's checked extraction, as its own binding does. */
+ * that parameter retains an explicit representation boundary. */
 export function lowerTupleReadMethodCall(
   lowerer: Lowerer,
   call: ts.CallExpression,
@@ -2750,17 +2836,16 @@ export function lowerTupleReadMethodCall(
   const shape = lowerer.shapes.get(receiverIr.shapeId);
   if (!shape?.tuple) return null;
   receiver ??= lowerer.lowerExpr(access.expression);
-  if (receiver.type.kind === "array" && (method === "at" || method === "concat")) {
-    const arrayT = receiver.type;
-    const arrayElem = arrayT.elem;
-    return lowerer.withExpressionOverride(access.expression, receiver, () =>
-      method === "at"
-        ? lowerArrayAtCall(lowerer, call, access, arrayElem)
-        : lowerArrayConcatCall(lowerer, call, access, arrayT, arrayElem, false),
-    );
-  }
   if (receiver.type.kind === "dyn" && (method === "at" || method === "concat"))
     receiver = lowerer.coerceInto(access.expression, receiver, receiverIr);
+  if (receiver.type.kind === "array" && (method === "at" || method === "concat")) {
+    const arrayElem = receiver.type.elem;
+    if (method === "at")
+      return lowerer.withExpressionOverride(access.expression, receiver, () =>
+        lowerArrayAtCall(lowerer, call, access, arrayElem),
+      );
+    return lowerTupleConcat(lowerer, call, access, receiver, arrayElem, locOf(call));
+  }
   if (method === "join") {
     // Object.entries can retain its dynamic array representation behind a
     // checker tuple. Native tuples box as live references, so separator
@@ -2792,7 +2877,14 @@ export function lowerTupleReadMethodCall(
     if (call.arguments.nodes.length > 1 || call.arguments.nodes.some(ts.isSpreadElement))
       lowerer.noLowering(`.at with ${call.arguments.nodes.length} arguments`, call);
     const indexNode = call.arguments.nodes[0];
-    return lowerEmptyAt(lowerer, receiver, indexNode, call, emptyLoc);
+    return lowerEmptyAt(
+      lowerer,
+      receiver,
+      lowerPositionArgument(lowerer, indexNode, numLit(0, emptyLoc)),
+      indexNode,
+      call,
+      emptyLoc,
+    );
   }
   const elem: IrType =
     arms.length === 1 ? arms[0]! : { kind: "union", unionId: lowerer.unions.intern(arms) };
@@ -2811,69 +2903,9 @@ export function lowerTupleReadMethodCall(
       },
       elem,
     );
-  if (method === "concat") {
-    const arrayT: IrType & { kind: "array" } = { kind: "array", elem };
-    return lowerArrayConcatCall(lowerer, call, access, arrayT, elem, false, {
-      value: receiver,
-      type: receiver.type,
-      shapeId: receiverIr.shapeId,
-      fields,
-    });
-  }
-  if (method === "at") {
-    if (call.arguments.nodes.length > 1 || call.arguments.nodes.some(ts.isSpreadElement))
-      lowerer.noLowering(`.at with ${call.arguments.nodes.length} arguments`, call);
-    const resultT = lowerer.irTypeOf(call);
-    const indexNode = call.arguments.nodes[0];
-    const index = lowerPositionArgument(lowerer, indexNode, numLit(0, loc));
-    const key = `tuple.at:${typeKey(receiver.type)}:${typeKey(resultT)}:${typeKey(index.type)}`;
-    let helper = lowerer.arrHofHelpers.get(key);
-    if (!helper) {
-      helper = keyedHelperName(lowerer, "%tuple.at", key);
-      lowerer.arrHofHelpers.set(key, helper);
-      const miss = lowerer.coerceInto(
-        call,
-        { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc },
-        resultT,
-      );
-      let hit: IrExpr = miss;
-      for (let position = fields.length - 1; position >= 0; position--)
-        hit = {
-          kind: "ternary",
-          cond: {
-            kind: "bin",
-            op: "===",
-            left: varRef("t.0", F64, loc),
-            right: numLit(position, loc),
-            type: BOOL,
-            loc,
-          },
-          then: lowerer.coerceInto(call, read(fields[position]!), resultT),
-          else_: hit,
-          type: resultT,
-          loc,
-        };
-      const { params, locals } = atHelperSignature(receiver.type, index.type);
-      lowerer.liftedFns.push({
-        name: helper,
-        params,
-        returnType: resultT,
-        locals,
-        body: atLookupBody(
-          lowerer,
-          loc,
-          varRef("i.0", index.type, loc),
-          { kind: "varDecl", localId: "n.0", init: numLit(fields.length, loc), loc },
-          hit,
-          miss,
-          indexNode ?? call,
-          "tuple at position",
-        ),
-        loc,
-      });
-    }
-    return { kind: "call", callee: helper, args: [receiver, index], type: resultT, loc };
-  }
+  if (method === "concat") return lowerTupleConcat(lowerer, call, access, receiver, elem, loc);
+  if (method === "at")
+    return lowerTupleAt(lowerer, call, access, receiver, fields, read, elem, loc);
   if (search) {
     if (call.arguments.nodes.length > 2 || call.arguments.nodes.some(ts.isSpreadElement)) {
       return lowerer.noLowering(`tuple .${method} with spread or extra arguments`, call);
@@ -3226,172 +3258,6 @@ export function lowerTupleReadMethodCall(
   return { kind: "call", callee: helper, args: [receiver, fnArg], type: outType, loc };
 }
 
-/** `a.concat(...)` on a static array: a fresh array of the receiver's
- * elements followed by each argument in order. A tuple receiver contributes
- * its positions instead of reading an array, and a tuple argument spreads
- * its positions at the point the argument evaluates. */
-function lowerArrayConcatCall(
-  lowerer: Lowerer,
-  call: ts.CallExpression,
-  access: ts.PropertyAccessExpression,
-  receiverIr: IrType & { kind: "array" },
-  elem: IrType,
-  probedUntyped: boolean,
-  tupleReceiver?: ConcatTuple & { value: IrExpr },
-): IrExpr {
-  const loc = locOf(call);
-  // `a.concat(x, ys, ...)` — a fresh array of a's elements followed by
-  // each argument in order: JS spreads array arguments one level
-  // (IsArray, never deeper) and appends plain values. Each argument is
-  // either an ELEMENT (pushed) or a SAME-ELEMENT ARRAY (spread) —
-  // decided by its static type, which matches IsArray exactly here
-  // because the two kinds map differently. The one ambiguous corner —
-  // an array-of-arrays receiver given a bare inner array, where TS
-  // types it as an element but JS would SPREAD it — is fenced.
-  const receiver = tupleReceiver?.value ?? lowerer.lowerExpr(access.expression);
-  const shape: ConcatShapeEntry[] = [];
-  // Lowered array arguments, in call order; an element argument is lowered
-  // once the result's element type is known.
-  const lowered: (IrExpr | null)[] = [];
-  const elementNodes: (ts.Expression | null)[] = [];
-  const elementCheckerTypes: (IrType | null)[] = [];
-  for (const argNode of call.arguments.nodes) {
-    if (ts.isSpreadElement(argNode)) {
-      lowerer.unsupported(
-        "SC1090",
-        argNode,
-        "spread arguments to concat (pass the array itself — concat already spreads array arguments)",
-      );
-    }
-    const argIr = lowerer.mapTypeOf(lowerer.typeOf(argNode));
-    const probedArg = probedUntyped ? tryLowerExpression(lowerer, argNode) : null;
-    const argValue = probedArg === null ? lowerer.lowerExpr(argNode) : null;
-    const tupleArg =
-      argValue === null ? null : concatTupleArgument(lowerer, argNode, argIr, argValue);
-    if (tupleArg !== null) {
-      shape.push(tupleArg.entry);
-      lowered.push(tupleArg.value);
-      elementNodes.push(null);
-      elementCheckerTypes.push(null);
-      continue;
-    }
-    const argArrayType =
-      argValue?.type.kind === "array"
-        ? argValue.type
-        : probedArg?.type.kind === "array"
-          ? probedArg.type
-          : argIr?.kind === "array"
-            ? argIr
-            : null;
-    if (argArrayType !== null) {
-      if (elem.kind === "array" && typeEquals(argArrayType, elem)) {
-        // number[][].concat(inner: number[]) — TS says element, JS's
-        // IsArray says spread; no honest static answer exists.
-        lowerer.unsupported(
-          "SC1090",
-          argNode,
-          "concat of a bare inner array onto an array-of-arrays (JS would SPREAD it one level — wrap it: a.concat([inner]))",
-        );
-      }
-      // Declaration-backed JS methods can return checked values even
-      // when their public signature names a concrete array. Validate
-      // that boundary before spreading the represented elements.
-      let arg = argValue ?? lowerer.lowerExpr(argNode);
-      if (arg.type.kind === "dyn") arg = lowerer.coerceInto(argNode, arg, argArrayType);
-      // An argument the receiver's array cannot take as it is: an array
-      // whose elements are wider than the receiver's (`["a"].concat(row)`
-      // with `row` holding strings and numbers, which the checker types as
-      // the receiver's array), or a value that is an array or something
-      // else (a `var` that may still be undefined). JavaScript's concat
-      // builds a mixed array, or appends the non-array as one element; the
-      // checked-dynamic concat does exactly that.
-      if (
-        arg.type.kind !== "array" ||
-        !identityPreservingWidening(lowerer, arg.type.elem, elem, true)
-      ) {
-        if (tupleReceiver === undefined) return dynamicConcat(lowerer, call, access, receiver, loc);
-        if (arg.type.kind !== "array") {
-          shape.push("dyn");
-          lowered.push(arg);
-          elementNodes.push(null);
-          elementCheckerTypes.push(null);
-          continue;
-        }
-      }
-      shape.push(arg.type.elem);
-      lowered.push(arg);
-      elementNodes.push(null);
-      elementCheckerTypes.push(null);
-      continue;
-    }
-    // A checked-dynamic value: whether JS spreads it is decided at run
-    // time (an array spreads one level, anything else is one element).
-    if (
-      (argIr === null || argIr.kind === "dyn") &&
-      (probedArg ?? tryLowerExpression(lowerer, argNode))?.type.kind === "dyn"
-    ) {
-      shape.push("dyn");
-      lowered.push(argValue ?? lowerer.lowerExpr(argNode));
-      elementNodes.push(null);
-      elementCheckerTypes.push(null);
-      continue;
-    }
-    // An element value — union elements wrap exactly like a push.
-    shape.push(null);
-    lowered.push(null);
-    elementNodes.push(argNode);
-    elementCheckerTypes.push(argIr);
-  }
-  // JS concat copies references, so an argument whose element type the
-  // receiver's does not hold still lands in the result. Widen the result's
-  // element type to a union with every contribution the checker gave the
-  // arguments (a union wide enough to hold them without a structural
-  // copy); a contribution it cannot describe is left to the conversion the
-  // element itself needs.
-  const resultElem = widenedConcatElement(lowerer, elem, shape, elementCheckerTypes);
-  const args: IrExpr[] = lowered.map(
-    (arg, i) => arg ?? lowerer.lowerExprExpecting(elementNodes[i]!, resultElem),
-  );
-  const helper = arrayConcatHelper(lowerer, resultElem, shape, call, loc, elem, tupleReceiver);
-  return {
-    kind: "call",
-    callee: helper,
-    args: [receiver, ...args],
-    type: resultElem === elem ? receiverIr : arrayOf(resultElem),
-    loc,
-  };
-}
-
-/** A tuple argument's positions spread one level, as JS's IsArray sees them:
- * the helper reads the fields after every argument has evaluated. The
- * argument's own representation decides: a record passes as it is, a
- * checked-dynamic or union value is extracted to the checker's tuple, and a
- * value held as an array takes the array path instead. */
-function concatTupleArgument(
-  lowerer: Lowerer,
-  argNode: ts.Expression,
-  argIr: IrType | null,
-  value: IrExpr,
-): { entry: { tuple: ConcatTuple }; value: IrExpr } | null {
-  if (argIr?.kind !== "record") return null;
-  const shape = lowerer.shapes.get(argIr.shapeId);
-  if (!shape?.tuple || shape.fields.length === 0) return null;
-  const fields = [...shape.fields].sort((a, b) => Number(a.name) - Number(b.name));
-  const tuple: ConcatTuple = { type: argIr, shapeId: argIr.shapeId, fields };
-  if (value.type.kind === "record") {
-    const own = lowerer.shapes.get(value.type.shapeId);
-    if (!own?.tuple) return null;
-    return { entry: { tuple: { type: value.type, shapeId: value.type.shapeId, fields } }, value };
-  }
-  if (value.type.kind === "dyn")
-    return { entry: { tuple }, value: lowerer.coerceInto(argNode, value, argIr) };
-  if (value.type.kind === "union") {
-    const arms = lowerer.unions.get(value.type.unionId)?.arms ?? [];
-    const present = arms.some((arm) => arm.kind === "record" && arm.shapeId === argIr.shapeId);
-    return present ? { entry: { tuple: { ...tuple, unionType: value.type } }, value } : null;
-  }
-  return null;
-}
 /** `a.at(i)` — the es2022 relative-index read. Desugars to an interned
  * helper over existing IR nodes, ToIntegerOrInfinity-exact: the index
  * truncates toward zero (floor for non-negatives, mirrored floor for
@@ -3400,19 +3266,189 @@ function concatTupleArgument(
  * The result is the checker's own `T | undefined` union, the find
  * machinery's wrap rules (an undefined-armed element type passes
  * through). */
+function lowerArrayAtCall(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  access: ts.PropertyAccessExpression,
+  elem: IrType,
+): IrExpr {
+  const loc = locOf(call);
+  if (call.arguments.nodes.some(ts.isSpreadElement))
+    lowerer.noLowering(".at with spread arguments", call);
+  const receiver = lowerer.lowerExpr(access.expression);
+  const indexNode = call.arguments.nodes[0];
+  return arrayAtValue(
+    lowerer,
+    call,
+    elem,
+    receiver,
+    lowerPositionArgument(lowerer, indexNode, numLit(0, loc)),
+    indexNode,
+    loc,
+  );
+}
+
+/** `receiver.at(index)` with both sides already lowered: the shared
+ * `%arr.at` helper reads the one slot the index selects. */
+function arrayAtValue(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  elem: IrType,
+  receiver: IrExpr,
+  index: IrExpr,
+  indexNode: ts.Expression | undefined,
+  loc: SrcLoc,
+): IrExpr {
+  const resultT = lowerer.irTypeOf(call);
+  if (resultT.kind !== "union") return lowerEmptyAt(lowerer, receiver, index, indexNode, call, loc);
+  const undefTag = lowerer.armTag(resultT.unionId, UNDEFINED_T);
+  if (undefTag < 0) lowerer.badType(call, lowerer.typeOf(call));
+  const key = `at:${typeKey(elem)}:${typeKey(resultT)}:${typeKey(index.type)}`;
+  let name = lowerer.arrHofHelpers.get(key);
+  if (!name) {
+    name = keyedHelperName(lowerer, "%arr.at", key);
+    lowerer.arrHofHelpers.set(key, name);
+    const arrT = arrayOf(elem);
+
+    const t = varRef("t.0", F64, loc);
+    const i = varRef("i.0", index.type, loc);
+    const number = varRef("number.0", F64, loc);
+    const n = varRef("n.0", F64, loc);
+    const found = lowerer.coerceToExpected(
+      arrayValueRead(lowerer, varRef("a.0", arrT, loc), t, elem, loc),
+      resultT,
+    );
+    const miss: IrExpr = {
+      kind: "unionWrap",
+      unionId: resultT.unionId,
+      tag: undefTag,
+      value: { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc },
+      type: resultT,
+      loc,
+    };
+    const floorOf = (e: IrExpr): IrExpr => ({
+      kind: "libCall",
+      fn: "math.floor",
+      args: [e],
+      type: F64,
+      loc,
+    });
+    const lt = (l: IrExpr, r: IrExpr): IrExpr => ({
+      kind: "bin",
+      op: "<",
+      left: l,
+      right: r,
+      type: BOOL,
+      loc,
+    });
+    const body: IrStmt[] = [
+      arrayLengthDeclaration(arrT, loc),
+      {
+        kind: "varDecl",
+        localId: "number.0",
+        init: positionNumber(lowerer, i, numLit(0, loc), indexNode ?? call, "array at position"),
+        loc,
+      },
+      // ToIntegerOrInfinity: floor is trunc for i >= 0; negatives mirror
+      // (trunc(i) = -floor(-i)); NaN becomes 0. ±Infinity floors to
+      // itself and falls out of range below, exactly the spec.
+      { kind: "varDecl", localId: "t.0", init: floorOf(number), loc },
+      {
+        kind: "if",
+        cond: lt(number, numLit(0, loc)),
+        then: [
+          {
+            kind: "assign",
+            localId: "t.0",
+            value: {
+              kind: "bin",
+              op: "-",
+              left: numLit(0, loc),
+              right: floorOf({
+                kind: "bin",
+                op: "-",
+                left: numLit(0, loc),
+                right: number,
+                type: F64,
+                loc,
+              }),
+              type: F64,
+              loc,
+            },
+            loc,
+          },
+        ],
+        else_: null,
+        loc,
+      },
+      {
+        kind: "if",
+        cond: { kind: "libCall", fn: "num.isNaN", args: [number], type: BOOL, loc },
+        then: [{ kind: "assign", localId: "t.0", value: numLit(0, loc), loc }],
+        else_: null,
+        loc,
+      },
+      {
+        kind: "if",
+        cond: lt(t, numLit(0, loc)),
+        then: [
+          {
+            kind: "assign",
+            localId: "t.0",
+            value: { kind: "bin", op: "+", left: t, right: n, type: F64, loc },
+            loc,
+          },
+        ],
+        else_: null,
+        loc,
+      },
+      {
+        kind: "if",
+        cond: lt(t, numLit(0, loc)),
+        then: [{ kind: "return", value: miss, loc }],
+        else_: null,
+        loc,
+      },
+      {
+        kind: "if",
+        cond: { kind: "bin", op: ">=", left: t, right: n, type: BOOL, loc },
+        then: [{ kind: "return", value: miss, loc }],
+        else_: null,
+        loc,
+      },
+      { kind: "return", value: found, loc },
+    ];
+    lowerer.liftedFns.push({
+      name,
+      params: [
+        { localId: "a.0", name: "a", type: arrT },
+        { localId: "i.0", name: "i", type: index.type },
+      ],
+      returnType: resultT,
+      locals: [
+        { id: "a.0", name: "a", type: arrT, mutable: true },
+        { id: "i.0", name: "i", type: index.type, mutable: false },
+        { id: "n.0", name: "n", type: F64, mutable: false },
+        { id: "number.0", name: "number", type: F64, mutable: false },
+        { id: "t.0", name: "t", type: F64, mutable: true },
+      ],
+      body,
+      loc,
+    });
+  }
+  return { kind: "call", callee: name, args: [receiver, index], type: resultT, loc };
+}
 
 /** `.at()` on a receiver that can hold no element: the receiver and the
- * index still evaluate and convert, and the call answers undefined. A
- * standalone `undefined` has no static representation, so the answer is the
- * checked-dynamic undefined every consumer already handles. */
+ * index still evaluate and convert, and the call answers undefined. */
 function lowerEmptyAt(
   lowerer: Lowerer,
   receiver: IrExpr,
+  index: IrExpr,
   indexNode: ts.Expression | undefined,
   call: ts.CallExpression,
   loc: SrcLoc,
 ): IrExpr {
-  const index = lowerPositionArgument(lowerer, indexNode, numLit(0, loc));
   const held = lowerer.declareHiddenLocal("%emptyAtIndex", index.type);
   const number = positionNumber(
     lowerer,
@@ -3434,194 +3470,217 @@ function lowerEmptyAt(
   };
 }
 
-/** The position normalization `.at()` shares, ToIntegerOrInfinity-exact:
- * `n` holds the receiver's length, `number` the converted index and `t` the
- * resolved position (truncated toward zero, NaN → 0, a negative wrapped by
- * the length once), and anything still outside [0, n) answers `miss`. `hit`
- * names the position's value. */
-function atLookupBody(
+interface TupleFields {
+  shapeId: string;
+  fields: readonly { name: string; type: IrType }[];
+  elem: IrType;
+}
+
+/** A tuple record type's sorted positions and their union element type. */
+function tupleFields(lowerer: Lowerer, type: IrType): TupleFields | null {
+  if (type.kind !== "record") return null;
+  const shape = lowerer.shapes.get(type.shapeId);
+  if (!shape?.tuple || shape.fields.length === 0) return null;
+  const fields = [...shape.fields].sort((a, b) => Number(a.name) - Number(b.name));
+  const arms: IrType[] = [];
+  for (const field of fields) {
+    const types =
+      field.type.kind === "union" ? lowerer.unions.get(field.type.unionId)!.arms : [field.type];
+    for (const type of types) if (!arms.some((arm) => typeEquals(arm, type))) arms.push(type);
+  }
+  const elem: IrType =
+    arms.length === 1 ? arms[0]! : { kind: "union", unionId: lowerer.unions.intern(arms) };
+  return { shapeId: type.shapeId, fields, elem };
+}
+
+/** `t.at(i)` on a record tuple: the helper takes the tuple and the index, so
+ * the index evaluates before the helper reads the position it selects. */
+function lowerTupleAt(
   lowerer: Lowerer,
+  call: ts.CallExpression,
+  access: ts.PropertyAccessExpression,
+  receiver: IrExpr,
+  fields: readonly { name: string; type: IrType }[],
+  read: (field: { name: string; type: IrType }) => IrExpr,
+  elem: IrType,
   loc: SrcLoc,
-  index: IrExpr,
-  length: IrStmt,
-  hit: IrExpr,
-  miss: IrExpr,
-  site: ts.Expression,
-  subject: string,
-): IrStmt[] {
-  const t = varRef("t.0", F64, loc);
-  const number = varRef("number.0", F64, loc);
-  const n = varRef("n.0", F64, loc);
-  const floorOf = (e: IrExpr): IrExpr => ({
-    kind: "libCall",
-    fn: "math.floor",
-    args: [e],
-    type: F64,
-    loc,
-  });
-  const lt = (l: IrExpr, r: IrExpr): IrExpr => ({
-    kind: "bin",
-    op: "<",
-    left: l,
-    right: r,
-    type: BOOL,
-    loc,
-  });
-  return [
-    length,
-    {
-      kind: "varDecl",
-      localId: "number.0",
-      init: positionNumber(lowerer, index, numLit(0, loc), site, subject),
+): IrExpr {
+  if (call.arguments.nodes.length > 1 || call.arguments.nodes.some(ts.isSpreadElement))
+    lowerer.noLowering(`.at with ${call.arguments.nodes.length} arguments`, call);
+  const indexNode = call.arguments.nodes[0];
+  const index = lowerPositionArgument(lowerer, indexNode, numLit(0, loc));
+  const resultT = lowerer.irTypeOf(call);
+  const key = `tuple.at:${typeKey(receiver.type)}:${typeKey(index.type)}`;
+  let helper = lowerer.arrHofHelpers.get(key);
+  if (!helper) {
+    helper = keyedHelperName(lowerer, "%tuple.at", key);
+    lowerer.arrHofHelpers.set(key, helper);
+    const params = [
+      { localId: "a.0", name: "a", type: receiver.type },
+      { localId: "i.0", name: "i", type: index.type },
+    ];
+    const positions: IrExpr = {
+      kind: "arrayLit",
+      elems: fields.map(read),
+      type: arrayOf(elem),
       loc,
-    },
-    { kind: "varDecl", localId: "t.0", init: floorOf(number), loc },
-    {
-      kind: "if",
-      cond: lt(number, numLit(0, loc)),
-      then: [
+    };
+    lowerer.liftedFns.push({
+      name: helper,
+      params,
+      returnType: resultT,
+      locals: params.map((param) => ({
+        id: param.localId,
+        name: param.name,
+        type: param.type,
+        mutable: false,
+      })),
+      body: [
         {
-          kind: "assign",
-          localId: "t.0",
+          kind: "return",
+          value: arrayAtValue(
+            lowerer,
+            call,
+            elem,
+            positions,
+            varRef("i.0", index.type, loc),
+            indexNode,
+            loc,
+          ),
+          loc,
+        },
+      ],
+      loc,
+    });
+  }
+  return { kind: "call", callee: helper, args: [receiver, index], type: resultT, loc };
+}
+
+/** `t.concat(...)` on a tuple: the receiver's positions and every tuple
+ * argument's positions spread one level, read inside the helper after every
+ * argument has evaluated, as Array.prototype.concat copies them. */
+function lowerTupleConcat(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  access: ts.PropertyAccessExpression,
+  receiver: IrExpr,
+  receiverElem: IrType,
+  loc: SrcLoc,
+): IrExpr {
+  const nodes = call.arguments.nodes;
+  const args = nodes.map((argNode) => {
+    if (ts.isSpreadElement(argNode))
+      lowerer.unsupported(
+        "SC1090",
+        argNode,
+        "spread arguments to concat (pass the array itself — concat already spreads array arguments)",
+      );
+    const arg = lowerer.lowerExpr(argNode);
+    const checked = lowerer.mapTypeOf(lowerer.typeOf(argNode));
+    if (
+      checked?.kind === "record" &&
+      lowerer.shapes.get(checked.shapeId)?.tuple &&
+      tupleFields(lowerer, arg.type) === null &&
+      arg.type.kind !== "array" &&
+      arg.type.kind !== "dyn"
+    )
+      lowerer.unsupported(
+        "SC1090",
+        argNode,
+        "concat of a tuple argument the compiler holds as a union (narrow it to the tuple first)",
+      );
+    return arg;
+  });
+  const tuples = args.map((arg) => tupleFields(lowerer, arg.type));
+  const shape: (IrType | null | "dyn")[] = args.map((arg, i) => {
+    const tuple = tuples[i];
+    if (tuple != null) return tuple.elem;
+    if (arg.type.kind === "array") return arg.type.elem;
+    if (arg.type.kind === "dyn") return "dyn";
+    return null;
+  });
+  const resultElem = widenedConcatElement(
+    lowerer,
+    receiverElem,
+    shape,
+    nodes.map((node) => lowerer.mapTypeOf(lowerer.typeOf(node))),
+  );
+  const helper = arrayConcatHelper(lowerer, resultElem, shape, call, loc, receiverElem);
+  const type = resultElem === receiverElem ? arrayOf(receiverElem) : arrayOf(resultElem);
+  const receiverTuple = tupleFields(lowerer, receiver.type);
+  const spread = (value: IrExpr, tuple: TupleFields | null): IrExpr =>
+    tuple === null
+      ? value
+      : {
+          kind: "arrayLit",
+          elems: tuple.fields.map((field) =>
+            lowerer.coerceInto(
+              call,
+              {
+                kind: "recordGet",
+                obj: value,
+                shapeId: tuple.shapeId,
+                field: field.name,
+                type: field.type,
+                loc,
+              },
+              tuple.elem,
+            ),
+          ),
+          type: arrayOf(tuple.elem),
+          loc,
+        };
+  const element = (value: IrExpr, i: number): IrExpr =>
+    shape[i] === null ? lowerer.coerceInto(nodes[i]!, value, resultElem) : value;
+  if (receiverTuple === null && tuples.every((tuple) => tuple == null))
+    return {
+      kind: "call",
+      callee: helper,
+      args: [receiver, ...args.map((arg, i) => element(arg, i))],
+      type,
+      loc,
+    };
+  const key = `tuple.concat:${typeKey(receiver.type)}:${args.map((arg) => typeKey(arg.type)).join(":")}:${typeKey(resultElem)}`;
+  let wrapper = lowerer.arrHofHelpers.get(key);
+  if (!wrapper) {
+    wrapper = keyedHelperName(lowerer, "%tuple.concat", key);
+    lowerer.arrHofHelpers.set(key, wrapper);
+    const params = [
+      { localId: "a.0", name: "a", type: receiver.type },
+      ...args.map((arg, i) => ({ localId: `x.${i}`, name: `x${i}`, type: arg.type })),
+    ];
+    lowerer.liftedFns.push({
+      name: wrapper,
+      params,
+      returnType: type,
+      locals: params.map((param) => ({
+        id: param.localId,
+        name: param.name,
+        type: param.type,
+        mutable: false,
+      })),
+      body: [
+        {
+          kind: "return",
           value: {
-            kind: "bin",
-            op: "-",
-            left: numLit(0, loc),
-            right: floorOf({
-              kind: "bin",
-              op: "-",
-              left: numLit(0, loc),
-              right: number,
-              type: F64,
-              loc,
-            }),
-            type: F64,
+            kind: "call",
+            callee: helper,
+            args: [
+              spread(varRef("a.0", receiver.type, loc), receiverTuple),
+              ...args.map((arg, i) =>
+                element(spread(varRef(`x.${i}`, arg.type, loc), tuples[i] ?? null), i),
+              ),
+            ],
+            type,
             loc,
           },
           loc,
         },
       ],
-      else_: null,
-      loc,
-    },
-    {
-      kind: "if",
-      cond: { kind: "libCall", fn: "num.isNaN", args: [number], type: BOOL, loc },
-      then: [{ kind: "assign", localId: "t.0", value: numLit(0, loc), loc }],
-      else_: null,
-      loc,
-    },
-    {
-      kind: "if",
-      cond: lt(t, numLit(0, loc)),
-      then: [
-        {
-          kind: "assign",
-          localId: "t.0",
-          value: { kind: "bin", op: "+", left: t, right: n, type: F64, loc },
-          loc,
-        },
-      ],
-      else_: null,
-      loc,
-    },
-    {
-      kind: "if",
-      cond: lt(t, numLit(0, loc)),
-      then: [{ kind: "return", value: miss, loc }],
-      else_: null,
-      loc,
-    },
-    {
-      kind: "if",
-      cond: { kind: "bin", op: ">=", left: t, right: n, type: BOOL, loc },
-      then: [{ kind: "return", value: miss, loc }],
-      else_: null,
-      loc,
-    },
-    { kind: "return", value: hit, loc },
-  ];
-}
-
-/** The parameters and locals of the `.at()` helper both receiver kinds
- * share: the receiver, the index, the length, the converted index and the
- * resolved position. */
-function atHelperSignature(
-  receiverType: IrType,
-  indexType: IrType,
-): { params: IrParam[]; locals: IrLocal[] } {
-  const params: IrParam[] = [
-    { localId: "a.0", name: "a", type: receiverType },
-    { localId: "i.0", name: "i", type: indexType },
-  ];
-  return {
-    params,
-    locals: [
-      { id: "a.0", name: "a", type: receiverType, mutable: true },
-      { id: "i.0", name: "i", type: indexType, mutable: false },
-      { id: "n.0", name: "n", type: F64, mutable: false },
-      { id: "number.0", name: "number", type: F64, mutable: false },
-      { id: "t.0", name: "t", type: F64, mutable: true },
-    ],
-  };
-}
-
-function lowerArrayAtCall(
-  lowerer: Lowerer,
-  call: ts.CallExpression,
-  access: ts.PropertyAccessExpression,
-  elem: IrType,
-): IrExpr {
-  const loc = locOf(call);
-  if (call.arguments.nodes.some(ts.isSpreadElement))
-    lowerer.noLowering(".at with spread arguments", call);
-  const receiver = lowerer.lowerExpr(access.expression);
-  const indexNode = call.arguments.nodes[0];
-  const index = lowerPositionArgument(lowerer, indexNode, numLit(0, loc));
-  const resultT = lowerer.irTypeOf(call);
-  if (resultT.kind !== "union") {
-    return lowerEmptyAt(lowerer, receiver, indexNode, call, loc);
-  }
-  const undefTag = lowerer.armTag(resultT.unionId, UNDEFINED_T);
-  if (undefTag < 0) lowerer.badType(call, lowerer.typeOf(call));
-  const key = `at:${typeKey(elem)}:${typeKey(resultT)}:${typeKey(index.type)}`;
-  let name = lowerer.arrHofHelpers.get(key);
-  if (!name) {
-    name = keyedHelperName(lowerer, "%arr.at", key);
-    lowerer.arrHofHelpers.set(key, name);
-    const arrT = arrayOf(elem);
-    const found = lowerer.coerceToExpected(
-      arrayValueRead(lowerer, varRef("a.0", arrT, loc), varRef("t.0", F64, loc), elem, loc),
-      resultT,
-    );
-    const miss: IrExpr = {
-      kind: "unionWrap",
-      unionId: resultT.unionId,
-      tag: undefTag,
-      value: { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc },
-      type: resultT,
-      loc,
-    };
-    const { params, locals } = atHelperSignature(arrT, index.type);
-    lowerer.liftedFns.push({
-      name,
-      params,
-      returnType: resultT,
-      locals,
-      body: atLookupBody(
-        lowerer,
-        loc,
-        varRef("i.0", index.type, loc),
-        arrayLengthDeclaration(arrT, loc),
-        found,
-        miss,
-        indexNode ?? call,
-        "array at position",
-      ),
       loc,
     });
   }
-  return { kind: "call", callee: name, args: [receiver, index], type: resultT, loc };
+  return { kind: "call", callee: wrapper, args: [receiver, ...args], type, loc };
 }
 
 /** `a.concat(...)` as the checked-dynamic concat: the receiver (already

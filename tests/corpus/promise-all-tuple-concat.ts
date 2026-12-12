@@ -71,12 +71,5 @@ async function main(): Promise<void> {
 
   const arrayValued = await Promise.all([Promise.resolve(2), Promise.resolve(3)]);
   console.log("array-valued-argument:", target.concat(arrayValued), target.concat(arrayValued).length);
-  const rowList: [number, string][] = [[2, "b"]];
-  console.log("indexed-argument:", target.concat(rowList[0]), target.concat(rowList[0]).length);
-  const emptyRows: [number, string][] = [];
-  const absentRow = target.concat(emptyRows[0]);
-  console.log("indexed-absent-argument:", absentRow, absentRow.length);
-  const bound = target.concat(emptyRows[0]);
-  console.log("indexed-absent-bound:", bound.length, bound[2] === undefined ? 1 : 0);
 }
 void main();

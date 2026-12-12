@@ -9960,19 +9960,7 @@ function callResultKeepsLayout(
   let e = decl.initializer;
   while (ts.isParenthesizedExpression(e)) e = e.expression;
   if (!ts.isCallExpression(e)) return false;
-  return (
-    annotatedLayoutFits(lowerer, value, inferred) || widerArraySlotHolds(lowerer, value, inferred)
-  );
-}
-
-/** Whether the value's array element type stores every element the narrower
- * inferred type names: converting the value into that type would copy the
- * array and throw on an element only the value's type holds (a concat result
- * with an absent argument in it), though the binding names the same array. */
-function widerArraySlotHolds(lowerer: Lowerer, value: IrType, inferred: IrType): boolean {
-  if (value.kind !== "array" || inferred.kind !== "array") return false;
-  if (optionalElementMarksDiffer(value, inferred)) return false;
-  return slotHoldsDeclared(lowerer, value.elem, inferred.elem, new Set());
+  return annotatedLayoutFits(lowerer, value, inferred);
 }
 
 /** Whether the declaration sits in an exported variable statement: a

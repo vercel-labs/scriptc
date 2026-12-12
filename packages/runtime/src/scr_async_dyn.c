@@ -10,6 +10,7 @@
  * registration), and the process-warning channel (emitWarning + the
  * 'warning' listeners + Node's stderr report). */
 #include "scr_runtime.h"
+#include "scr_optional.h"
 #ifdef SCR_NODE_ISLANDS
 #include "scr_node_island.h"
 #endif
@@ -23,6 +24,8 @@
 #include <process.h>
 #define SCR_WARN_PID() ((long)_getpid())
 #else
+#include <errno.h>
+#include <fcntl.h>
 #include <unistd.h>
 #define SCR_WARN_PID() ((long)getpid())
 #endif
@@ -2763,6 +2766,412 @@ void scr_warning_emit_deferred(ScrDyn *w) { scr_warning_emit_deferred_impl(w, fa
  * undefined. */
 void scr_warning_emit_deferred_undefined_ctor(ScrDyn *w) {
   scr_warning_emit_deferred_impl(w, true);
+}
+
+static void scr_execve_warn(void) {
+  static SCR_TL bool emitted = false;
+  if (emitted) return;
+  emitted = true;
+  static const char text[] = "process.execve is an experimental feature and might change at any time";
+  ScrStr *message = scr_str_new(text, sizeof text - 1);
+  ScrDyn *warning = scr_warning_new(message, "ExperimentalWarning", NULL);
+  scr_str_release(message);
+  scr_warning_emit_deferred(warning);
+  scr_dyn_release(warning);
+}
+
+#if !defined(_WIN32) && !defined(__wasi__)
+/* Node's errors::errno_string: the errno name execve(2) and the earlier
+ * open/exec checks report. Anything else falls back to "E<number>". */
+static const char *scr_execve_errno_name(int e, char *fallback, size_t cap) {
+  switch (e) {
+  case ENOENT: return "ENOENT";
+  case EACCES: return "EACCES";
+  case EPERM: return "EPERM";
+  case ENOTDIR: return "ENOTDIR";
+  case ENOEXEC: return "ENOEXEC";
+  case ELOOP: return "ELOOP";
+  case ENAMETOOLONG: return "ENAMETOOLONG";
+  case E2BIG: return "E2BIG";
+  case ENOMEM: return "ENOMEM";
+  case ETXTBSY: return "ETXTBSY";
+  case EISDIR: return "EISDIR";
+  case EFAULT: return "EFAULT";
+  case EINVAL: return "EINVAL";
+  case EIO: return "EIO";
+  case EMFILE: return "EMFILE";
+  case ENFILE: return "ENFILE";
+#ifdef ELIBBAD
+  case ELIBBAD: return "ELIBBAD";
+#endif
+  default:
+    snprintf(fallback, cap, "E%d", e);
+    return fallback;
+  }
+}
+
+/* Whether a checked-dynamic value is the object Node's validateObject accepts
+ * as `env`: anything but null, an array and a primitive, so a Buffer, typed
+ * array, promise or class instance is an object too. */
+static bool scr_execve_env_is_object(const ScrDyn *value) {
+  switch (value->kind) {
+  case SCR_DYN_NULL:
+  case SCR_DYN_UNDEF:
+  case SCR_DYN_BOOL:
+  case SCR_DYN_NUM:
+  case SCR_DYN_STR:
+  case SCR_DYN_ARR:
+  case SCR_DYN_FUNC:
+  case SCR_DYN_BIGINT:
+  case SCR_DYN_SYMBOL:
+    return false;
+  case SCR_DYN_TYPED_REF:
+    return !scr_dyn_ref_is_array(value);
+  default:
+    return true;
+  }
+}
+
+/* Object.entries over `env`: Node reads any object's own enumerable string
+ * keys, and a promise owns none, which its boxed kind cannot enumerate. */
+static ScrDynEntryPairs *scr_execve_env_entries(const ScrDyn *env) {
+  if (env->kind == SCR_DYN_PROMISE) {
+    ScrDynEntryPairs *empty = malloc(sizeof *empty);
+    if (empty == NULL) scr_ad_oom();
+    empty->count = 0;
+    return empty;
+  }
+  return scr_dyn_obj_entry_pairs(env);
+}
+
+/* Drops the references an Object.entries snapshot owns: its container holds
+ * only the pairs. */
+static void scr_execve_env_entries_free(ScrDynEntryPairs *pairs) {
+  if (pairs == NULL) return;
+  for (size_t i = 0; i < pairs->count; i++) {
+    scr_str_release(pairs->pairs[i].key);
+    scr_dyn_release(pairs->pairs[i].value);
+  }
+  scr_dyn_entry_pairs_free(pairs);
+}
+
+/* The NUL-terminated copy of `s` for execve's argv and envp vectors. Node
+ * refuses a NUL byte inside an args or env string before it gets here, so
+ * the whole string is copied. */
+static char *scr_execve_arg_copy(const ScrStr *s) {
+  char *out = malloc(s->len + 1);
+  if (out == NULL) scr_ad_oom();
+  memcpy(out, s->data, s->len);
+  out[s->len] = 0;
+  return out;
+}
+
+/* The execPath copy: Node validates only the type, and Utf8Value hands
+ * execve the bytes up to the first NUL byte, so a path with one is
+ * truncated rather than refused. */
+static char *scr_execve_path_copy(const ScrStr *s) {
+  const char *nul = memchr(s->data, 0, s->len);
+  size_t len = nul != NULL ? (size_t)(nul - s->data) : s->len;
+  char *out = malloc(len + 1);
+  if (out == NULL) scr_ad_oom();
+  memcpy(out, s->data, len);
+  out[len] = 0;
+  return out;
+}
+
+/* One "key=value" entry of execve's envp. */
+static char *scr_execve_env_entry(const ScrStr *key, const ScrStr *value) {
+  size_t len = key->len + 1 + value->len;
+  char *entry = malloc(len + 1);
+  if (entry == NULL) scr_ad_oom();
+  memcpy(entry, key->data, key->len);
+  entry[key->len] = '=';
+  memcpy(entry + key->len + 1, value->data, value->len);
+  entry[len] = 0;
+  return entry;
+}
+
+/* Node's report for an array entry whose read or conversion threw while the
+ * swap marshaled its vectors: a TypeError the call throws instead of swapping. */
+static void scr_execve_deserialize_fail(bool env) {
+  static const char arg_text[] = "Failed to deserialize argument.";
+  static const char env_text[] = "Failed to deserialize environment variable.";
+  scr_throw_error_msg_code(SCR_ERR_TYPE, env ? env_text : arg_text,
+                           (env ? sizeof env_text : sizeof arg_text) - 1, "ERR_INVALID_ARG_VALUE");
+}
+
+/* One argv or envp entry from a value a subscriber left in the arrays: Node
+ * stringifies it, spelling null and undefined by name and a symbol empty.
+ * Reports false with the throw pending, which cancels the call. */
+static bool scr_execve_entry_copy(const ScrDyn *item, char **out) {
+  const char *literal = NULL;
+  size_t literal_len = 0;
+  if (item == NULL) {
+    if (scr_exc_pending()) return false;
+    literal = "undefined";
+    literal_len = sizeof "undefined" - 1;
+  } else if (item->kind == SCR_DYN_UNDEF) {
+    literal = "undefined";
+    literal_len = sizeof "undefined" - 1;
+  } else if (item->kind == SCR_DYN_NULL) {
+    literal = "null";
+    literal_len = sizeof "null" - 1;
+  } else if (item->kind == SCR_DYN_SYMBOL) {
+    literal = "";
+  }
+  if (literal != NULL) {
+    char *copy = malloc(literal_len + 1);
+    if (copy == NULL) scr_ad_oom();
+    memcpy(copy, literal, literal_len);
+    copy[literal_len] = 0;
+    *out = copy;
+    return true;
+  }
+  ScrStr *text = scr_dyn_to_string(item, NULL);
+  if (scr_exc_pending()) {
+    scr_exc_clear();
+    if (text != NULL) scr_str_release(text);
+    text = NULL;
+  }
+  if (text == NULL) {
+    char *empty = malloc(1);
+    if (empty == NULL) scr_ad_oom();
+    empty[0] = 0;
+    *out = empty;
+    return true;
+  }
+  *out = scr_execve_arg_copy(text);
+  scr_str_release(text);
+  return true;
+}
+
+/* execve's vectors taken from the published message: a process.execve
+ * subscriber may have added, removed or replaced entries in `args` and `env`,
+ * and Node passes the arrays as they stand after publication. Reports false
+ * with a throw pending, leaving the call to be cancelled. */
+static bool scr_execve_take_vectors(const ScrDyn *args, const ScrDyn *env, char ***argv,
+                                    size_t *argv_n, char ***envp, size_t *envp_n) {
+  for (size_t i = 0; i < *argv_n; i++) free((*argv)[i]);
+  free(*argv);
+  for (size_t i = 0; i < *envp_n; i++) free((*envp)[i]);
+  free(*envp);
+  *argv = NULL;
+  *argv_n = 0;
+  *envp = NULL;
+  *envp_n = 0;
+  size_t argc = args->kind == SCR_DYN_ARR ? (size_t)scr_dyn_arr_len(args) : 0;
+  char **built_argv = malloc((argc + 1) * sizeof *built_argv);
+  if (built_argv == NULL) scr_ad_oom();
+  size_t built_argv_n = 0;
+  for (size_t i = 0; i < argc; i++) {
+    ScrDyn *item = scr_dyn_arr_at(args, (double)i);
+    bool ok = scr_execve_entry_copy(item, &built_argv[built_argv_n]);
+    if (item != NULL) scr_dyn_release(item);
+    if (!ok) {
+      for (size_t j = 0; j < built_argv_n; j++) free(built_argv[j]);
+      free(built_argv);
+      scr_exc_clear();
+      scr_execve_deserialize_fail(false);
+      return false;
+    }
+    built_argv_n++;
+  }
+  built_argv[built_argv_n] = NULL;
+  size_t envc = env->kind == SCR_DYN_ARR ? (size_t)scr_dyn_arr_len(env) : 0;
+  char **built_envp = malloc((envc + 1) * sizeof *built_envp);
+  if (built_envp == NULL) {
+    for (size_t j = 0; j < built_argv_n; j++) free(built_argv[j]);
+    free(built_argv);
+    scr_ad_oom();
+  }
+  size_t built_envp_n = 0;
+  for (size_t i = 0; i < envc; i++) {
+    ScrDyn *item = scr_dyn_arr_at(env, (double)i);
+    bool ok = scr_execve_entry_copy(item, &built_envp[built_envp_n]);
+    if (item != NULL) scr_dyn_release(item);
+    if (!ok) {
+      for (size_t j = 0; j < built_envp_n; j++) free(built_envp[j]);
+      free(built_envp);
+      for (size_t j = 0; j < built_argv_n; j++) free(built_argv[j]);
+      free(built_argv);
+      scr_exc_clear();
+      scr_execve_deserialize_fail(true);
+      return false;
+    }
+    built_envp_n++;
+  }
+  built_envp[built_envp_n] = NULL;
+  *argv = built_argv;
+  *argv_n = built_argv_n;
+  *envp = built_envp;
+  *envp_n = built_envp_n;
+  return true;
+}
+
+#endif
+
+/* POSIX execve(2) behind Node's argument ladder, its default arguments, its
+ * deferred experimental warning and the process.execve diagnostic channel. A
+ * swap runs no exit listener and no cleanup handler, and a call the kernel
+ * refuses prints Node's one-line report and aborts by SIGABRT. */
+void scr_process_execve(const ScrDyn *file, const ScrDyn *args, const ScrDyn *env) {
+  scr_execve_warn();
+#if defined(_WIN32) || defined(__wasi__)
+  static const char unavailable[] =
+      "The feature process.execve is unavailable on the current platform, which is being used to run Node.js";
+  (void)file;
+  (void)args;
+  (void)env;
+  scr_throw_error_msg_code(SCR_ERR_TYPE, unavailable, sizeof unavailable - 1,
+                           "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM");
+#else
+#ifdef SCR_WORKERS
+  if (!scr_context_is_main()) {
+    static const char message[] = "Calling process.execve is not supported in workers";
+    scr_throw_error_msg_code(SCR_ERR_TYPE, message, sizeof message - 1,
+                             "ERR_WORKER_UNSUPPORTED_OPERATION");
+    return;
+  }
+#endif
+  if (file->kind != SCR_DYN_STR) {
+    scr_dyn_arg_type_fail("execPath", "of type string", file);
+    return;
+  }
+
+  ScrDyn *args_owned = NULL;
+  const ScrDyn *argv_value = args;
+  if (args->kind == SCR_DYN_UNDEF) {
+    args_owned = scr_dyn_new_arr();
+    argv_value = args_owned;
+  } else if (args->kind == SCR_DYN_TYPED_REF && scr_dyn_ref_is_array(args)) {
+    args_owned = scr_dyn_typed_ref_materialize(args);
+    if (args_owned == NULL) return;
+    argv_value = args_owned;
+  }
+
+  ScrDynEntryPairs *env_entries = NULL;
+  char **argv = NULL;
+  char **envp = NULL;
+  size_t argv_n = 0;
+  size_t envp_n = 0;
+
+  if (argv_value->kind != SCR_DYN_ARR) {
+    scr_dyn_arg_type_fail("args", "an instance of Array", args);
+    goto cleanup;
+  }
+  size_t argc = (size_t)scr_dyn_arr_len(argv_value);
+  argv = malloc((argc + 1) * sizeof *argv);
+  if (argv == NULL) scr_ad_oom();
+  memset(argv, 0, (argc + 1) * sizeof *argv);
+  for (size_t i = 0; i < argc; i++) {
+    ScrDyn *item = scr_dyn_arr_at(argv_value, (double)i);
+    if (item == NULL) goto cleanup;
+    if (item->kind != SCR_DYN_STR || memchr(item->v.str->data, 0, item->v.str->len) != NULL) {
+      char name[32];
+      snprintf(name, sizeof name, "args[%zu]", i);
+      scr_dyn_arg_value_fail(name, "must be a string without null bytes", item);
+      scr_dyn_release(item);
+      goto cleanup;
+    }
+    argv[argv_n++] = scr_execve_arg_copy(item->v.str);
+    scr_dyn_release(item);
+  }
+  argv[argv_n] = NULL;
+
+  if (env->kind == SCR_DYN_UNDEF) {
+    ScrArr *pairs = scr_env_pairs();
+    size_t count = pairs->len / 2;
+    envp = malloc((count + 1) * sizeof *envp);
+    if (envp == NULL) {
+      scr_arr_release(pairs);
+      scr_ad_oom();
+    }
+    memset(envp, 0, (count + 1) * sizeof *envp);
+    for (size_t i = 0; i < count; i++) {
+      ScrStr *key = scr_arr_get_ref(pairs, (double)(i * 2));
+      ScrStr *value = scr_arr_get_ref(pairs, (double)(i * 2 + 1));
+      envp[envp_n++] = scr_execve_env_entry(key, value);
+      scr_str_release(key);
+      scr_str_release(value);
+    }
+    envp[envp_n] = NULL;
+    scr_arr_release(pairs);
+  } else if (!scr_execve_env_is_object(env)) {
+    scr_dyn_arg_type_fail("env", "of type object", env);
+    goto cleanup;
+  } else {
+    env_entries = scr_execve_env_entries(env);
+    if (env_entries == NULL) goto cleanup;
+    envp = malloc((env_entries->count + 1) * sizeof *envp);
+    if (envp == NULL) scr_ad_oom();
+    memset(envp, 0, (env_entries->count + 1) * sizeof *envp);
+    for (size_t i = 0; i < env_entries->count; i++) {
+      ScrStr *key = env_entries->pairs[i].key;
+      ScrDyn *value = env_entries->pairs[i].value;
+      if (key->len != strlen(key->data) || value->kind != SCR_DYN_STR ||
+          memchr(value->v.str->data, 0, value->v.str->len) != NULL) {
+        scr_dyn_arg_value_fail("env",
+                               "must be an object with string keys and values without null bytes", env);
+        goto cleanup;
+      }
+      envp[envp_n++] = scr_execve_env_entry(key, value->v.str);
+    }
+    envp[envp_n] = NULL;
+  }
+
+  if (scr_optional_dc != NULL) {
+    ScrStr *channel_name = scr_str_new("process.execve", sizeof "process.execve" - 1);
+    ScrDyn *name = scr_dyn_new_str(channel_name);
+    scr_str_release(channel_name);
+    double handle = scr_optional_dc->channel(name);
+    scr_dyn_release(name);
+    if (handle == handle && scr_optional_dc->chan_has_subscribers(handle)) {
+      ScrDyn *shown_env = scr_dyn_new_arr();
+      for (size_t i = 0; i < envp_n; i++) {
+        ScrStr *text = scr_str_new(envp[i], strlen(envp[i]));
+        scr_dyn_arr_push(shown_env, scr_dyn_new_str(text));
+        scr_str_release(text);
+      }
+      ScrDyn *message = scr_dyn_new_obj();
+      scr_dyn_obj_set(message, "execPath", 8, scr_dyn_retain((ScrDyn *)file));
+      scr_dyn_obj_set(message, "args", 4, scr_dyn_retain((ScrDyn *)argv_value));
+      scr_dyn_obj_set(message, "env", 3, scr_dyn_retain(shown_env));
+      scr_optional_dc->publish(handle, message);
+      scr_dyn_release(message);
+      bool taken = scr_execve_take_vectors(argv_value, shown_env, &argv, &argv_n, &envp, &envp_n);
+      scr_dyn_release(shown_env);
+      if (!taken) goto cleanup;
+    }
+  }
+
+  for (int fd = 0; fd <= 2; fd++) {
+    int flags = fcntl(fd, F_GETFD, 0);
+    if (flags < 0) {
+      scr_fs_throw_errno_exception(errno, "fcntl", NULL);
+      goto cleanup;
+    }
+    (void)fcntl(fd, F_SETFD, flags & ~FD_CLOEXEC);
+  }
+  scr_stdout_settle();
+  fflush(stdout);
+  fflush(stderr);
+  char *path = scr_execve_path_copy(file->v.str);
+  execve(path, argv, envp);
+
+  char fallback[16];
+  fprintf(stderr, "process.execve failed with error code %s\n",
+          scr_execve_errno_name(errno, fallback, sizeof fallback));
+  fflush(stderr);
+  abort();
+
+cleanup:
+  for (size_t i = 0; i < argv_n; i++) free(argv[i]);
+  free(argv);
+  for (size_t i = 0; i < envp_n; i++) free(envp[i]);
+  free(envp);
+  scr_execve_env_entries_free(env_entries);
+  scr_dyn_release(args_owned);
+#endif
 }
 
 static SCR_TL bool scr_punycode_loaded = false;

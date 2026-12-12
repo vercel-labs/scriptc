@@ -2817,6 +2817,17 @@ function buildBuiltinModuleFns(): BuiltinModuleFnTable {
     },
     process: {
       loadEnvFile: { fn: "process.loadEnvFile", params: [DYN], result: VOID },
+      execve: {
+        fn: "process.execve",
+        params: [DYN, DYN, DYN],
+        result: VOID,
+        valueParams: [
+          { mode: "optional", type: DYN, defaultValue: undefined },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+          { mode: "optional", type: DYN, defaultValue: undefined },
+        ],
+        valueLength: 1,
+      },
       // Every spelling of process.cwd as a value is this one function, which
       // reads the directory when it is called. Node's main thread wraps it
       // under the name "wrappedCwd"; a worker sees the unwrapped function,

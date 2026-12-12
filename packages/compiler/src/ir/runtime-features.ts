@@ -131,6 +131,7 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   // process.finalization reports its ExperimentalWarnings through this
   // unit's deferred warning queue.
   "process.finalization",
+  "process.execve",
   "process.emit",
   "process.emitSignal",
   "process.emitError",

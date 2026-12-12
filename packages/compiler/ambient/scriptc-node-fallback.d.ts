@@ -539,6 +539,14 @@ declare var process: {
    * (Node's diagnostics dump names its own addresses and is not
    * reproduced; the signal and the flush are). */
   abort(): never;
+  /* Replace the process image with `file` through execve(2), which keeps the
+   * three standard streams: the call never returns, and a failed one reports
+   * and aborts. Absent on Windows, like Node's member. */
+  execve?(
+    file: string,
+    args?: readonly string[],
+    env?: { [name: string]: string | undefined },
+  ): never;
   /* signal admits null (Node treats it as the SIGTERM default) — real
    * callers forward a `string | null` result field. */
   kill(pid: number, signal?: string | number | null): true;

@@ -1,0 +1,7 @@
+- **`process.execve`:** The image swap, its argument validation, its default empty `args` and process-environment `env`, the object kinds `env` accepts, and its experimental warning match Node.
+  A failed call reports the error code the kernel answered (`process.execve failed with error code ENOENT`, or `EACCES` for a file it may not execute) and aborts the process by SIGABRT, but the native and JavaScript stack dumps Node prints around that line name Node's own frames and are not reproduced.
+  A call written with any spread argument is refused at compile time, including one past the third (write the arguments out positionally); positional arguments past the third are evaluated and ignored as in Node.
+  A `Received` report renders objects, arrays, buffers and typed arrays as `util.inspect` does on one line, and keeps that single-line form where Node would break the value over several lines with its column alignment.
+  It clips the text at 128 UTF-8 bytes where Node clips at 128 UTF-16 code units, so a value holding multi-byte characters can keep fewer of them, and it leaves the C1 control characters `U+0080`–`U+009F` unescaped where Node prints `\x80`–`\x9f`.
+  A `DataView` keeps a `DataView(n) [ ... ]` sketch, and an empty typed-array view that crosses as a reference reads `[]`.
+  A Windows build throws `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` exactly as Node does there.

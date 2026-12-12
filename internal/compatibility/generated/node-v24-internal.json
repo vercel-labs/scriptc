@@ -30671,7 +30671,8 @@
           "tests/corpus/http2-server-file-error-channel.ts",
           "tests/corpus/http2-stream-channel-reentrancy.ts",
           "tests/corpus/http2-stream-diagnostics-channels.ts",
-          "tests/corpus/http2-stream-start-reentry.ts"
+          "tests/corpus/http2-stream-start-reentry.ts",
+          "tests/corpus/process-execve-image-swap.ts"
         ]
       },
       "anchorSource": "chapter"
@@ -32228,8 +32229,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'process.execve'",
+        "tests": [
+          "tests/corpus/process-execve-image-swap.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -86461,6 +86465,9 @@
           "tests/corpus/process-deprecation-flags.cjs",
           "tests/corpus/process-env-computed-keys.js",
           "tests/corpus/process-env-dynamic-access.cjs",
+          "tests/corpus/process-execve-arguments.cjs",
+          "tests/corpus/process-execve-arguments.mjs",
+          "tests/corpus/process-execve-image-swap.ts",
           "tests/corpus/process-exit-argument.cjs",
           "tests/corpus/process-exit-event.mjs",
           "tests/corpus/process-exit-value-forms.cjs",
@@ -87201,10 +87208,12 @@
         "inherited": false
       },
       "static": {
-        "status": "not-implemented",
+        "status": "partial",
         "evidence": "compiler-feature:process.process.execve",
         "tests": [
-          "tests/diagnostics/compat-absent-node-apis.ts"
+          "tests/corpus/process-execve-image-swap.ts",
+          "tests/corpus/process-execve-arguments.cjs",
+          "tests/corpus/process-execve-arguments.mjs"
         ]
       },
       "anchorSource": "exact"

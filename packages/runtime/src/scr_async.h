@@ -634,6 +634,12 @@ bool scr_process_deprecation_flag_on(int which);
  * listeners run. scr_warning_new builds the string form's warning value
  * (borrows; +1). */
 void scr_warning_emit_deferred(ScrDyn *warning);
+/* process.execve: POSIX execve(2) over checked-dynamic arguments, with
+ * Node's validation ladder, its default arguments (an empty args and the
+ * process environment), the deferred experimental warning, and the
+ * diagnostic channel publish. Answers only on failure to validate or to
+ * replace the image; a replaced image never returns. */
+void scr_process_execve(const ScrDyn *file, const ScrDyn *args, const ScrDyn *env);
 /* The same tail for the deprecations Node emits through
  * getDeprecationWarningEmitter, whose fourth argument (the deprecation
  * constructor) is undefined (DEP0203). */

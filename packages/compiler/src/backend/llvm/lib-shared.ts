@@ -1647,6 +1647,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "dyn.getOwnPropertyDescriptor": "scr_dyn_get_own_property_descriptor",
   "dyn.arrayProtoCall": "scr_dyn_array_proto_call",
   "dyn.arrayLikeProtoCall": "scr_dyn_array_like_call",
+  "dyn.concatSpreadable": "scr_dyn_concat_spreadable",
+  "dyn.concatSpreadItems": "scr_dyn_concat_spread_items",
   "dyn.builtinPrototype": "scr_dyn_builtin_prototype",
   "dyn.promiseAll": "scr_dyn_promise_all",
   "dyn.promiseAllSettled": "scr_dyn_promise_all_settled",

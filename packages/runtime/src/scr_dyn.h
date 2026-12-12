@@ -2238,6 +2238,18 @@ ScrDyn *scr_dyn_array_proto_call(ScrDyn *target, ScrStr *method, ScrDyn *args);
  * (scr_dyn_array_like.c, linked only into programs that call them from a
  * JavaScript source): +1, or NULL with the exception pending. */
 ScrDyn *scr_dyn_array_like_call(ScrDyn *recv, ScrStr *method, ScrDyn *args);
+/* IsConcatSpreadable(value) for Array.prototype.concat (scr_dyn_array_like.c):
+ * an object reads @@isConcatSpreadable through [[Get]] and ToBoolean decides
+ * it, an array spreads when the symbol is undefined, and a value that is not
+ * an object never spreads. A getter that throws leaves the exception pending
+ * and answers false. */
+bool scr_dyn_concat_spreadable(const ScrDyn *value);
+/* The elements concat spreads for a value IsConcatSpreadable accepted: a
+ * native array answers itself (+1, no copy), any other spreadable value
+ * answers a fresh array of the indexes below ToLength(Get(value, "length")),
+ * with a hole where HasProperty fails (+1). NULL with the exception pending
+ * when a read throws. */
+ScrDyn *scr_dyn_concat_spread_items(ScrDyn *value);
 /* Number.prototype or Boolean.prototype as a value, from the primitive
  * wrapper unit that owns it (scr_js_wrapper.c): ONE object per kind, also
  * the compiled constructor's `prototype` member (linked only into programs

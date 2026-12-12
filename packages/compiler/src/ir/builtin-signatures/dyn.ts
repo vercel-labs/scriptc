@@ -194,6 +194,17 @@ export const dynSignatures = defineLibFnSignatures({
    * Array.prototype's generic algorithms over a receiver that is not a
    * native array, and the invoke unit's dispatch for everything else. */
   "dyn.arrayLikeProtoCall": { argTypes: [DYN, STRING, DYN], result: DYN },
+  /** Array.prototype.concat's IsConcatSpreadable argument test
+   * (scr_dyn_array_like.c): an object whose @@isConcatSpreadable is not
+   * undefined spreads when ToBoolean of it holds, an array spreads when the
+   * symbol is absent, and a value that is not an object never spreads. The
+   * argument is borrowed; a getter that throws answers false with the
+   * exception pending. */
+  "dyn.concatSpreadable": { argTypes: [DYN], result: BOOL },
+  /** The elements that spread contributes: a native array itself (+1, no
+   * copy), any other spreadable value a fresh array of the indexes below
+   * ToLength(Get(value, "length")) with holes where HasProperty fails. */
+  "dyn.concatSpreadItems": { argTypes: [DYN], result: DYN },
   /** Number.prototype / Boolean.prototype as JavaScript values: the
    * wrapper unit's prototype object, which is also the compiled
    * constructor's `prototype` member (one object per kind). */

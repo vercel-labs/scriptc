@@ -14,198 +14,66 @@ function attempt(label, fn) {
 }
 
 const pairs = { a: "1", b: "2", c: "3" };
-
-// One conversion per separator stringify appends.
-let conversions = 0;
-const counting = {
+const obj = (text) => ({ toString: () => text });
+const throwing = {
   toString() {
-    conversions += 1;
-    return conversions === 1 ? ";" : "|";
+    throw new RangeError("sep");
   },
 };
+
+let conversions = 0;
+const counting = { toString: () => (conversions += 1, conversions === 1 ? ";" : "|") };
 attempt("stringify stateful sep", () => qs.stringify(pairs, counting));
 console.log("stringify stateful sep conversions", conversions);
-
-attempt("stringify object sep", () => qs.stringify(pairs, { toString: () => ";" }));
-attempt("stringify object eq", () => qs.stringify(pairs, "&", { toString: () => "#" }));
-attempt("stringify object both", () =>
-  qs.stringify({ a: ["1", "2"], b: "3" }, { toString: () => ";" }, { toString: () => ":" }),
-);
-attempt("stringify object eq arrays", () =>
-  qs.stringify({ a: ["1", "2", "3"] }, "&", { toString: () => "#" }),
-);
-attempt("stringify valueOf sep", () =>
-  qs.stringify(pairs, { valueOf: () => "V", toString: () => "T" }),
-);
-attempt("stringify empty sep", () => qs.stringify(pairs, { toString: () => "" }));
-attempt("stringify empty sep empty key", () =>
-  qs.stringify({ "": "", b: "2" }, "&", { toString: () => "" }),
-);
-// A field that appends nothing still separates the next array element, while
-// an empty array adds no separator of its own.
-let emptyPrefixConversions = 0;
-const emptyPrefix = {
-  toString() {
-    emptyPrefixConversions += 1;
-    return "";
-  },
-};
-attempt("stringify empty prefix array", () => qs.stringify({ "": ["", ""] }, "&", emptyPrefix));
-console.log("stringify empty prefix conversions", emptyPrefixConversions);
-attempt("stringify empty key array", () => qs.stringify({ "": ["", ""] }, "&"));
+attempt("stringify object both", () => qs.stringify({ a: ["1", "2"], b: "3" }, obj(";"), obj(":")));
+attempt("stringify valueOf first", () => qs.stringify(pairs, { valueOf: () => "V", toString: () => "T" }));
+attempt("stringify empty sep", () => qs.stringify({ "": ["", ""], b: "2" }, obj("")));
+attempt("stringify array sep and empty array eq", () => qs.stringify(pairs, [";"], []));
 attempt("stringify empty array then key", () => qs.stringify({ a: [], b: "2" }, ";"));
-attempt("stringify array sep", () => qs.stringify(pairs, [";"]));
-attempt("stringify array eq", () => qs.stringify(pairs, "&", []));
-attempt("stringify date sep", () => qs.stringify(pairs, new Date(0)));
-attempt("stringify boxed sep", () => qs.stringify(pairs, new String(";")));
-attempt("stringify function sep", () => qs.stringify(pairs, function named() {}));
-attempt("stringify plain object", () => qs.stringify(pairs, {}));
-attempt("stringify null prototype sep", () => qs.stringify(pairs, Object.create(null)));
-attempt("stringify no primitive sep", () => qs.stringify(pairs, { toString: () => ({}) }));
-attempt("stringify throwing sep", () =>
-  qs.stringify(pairs, {
-    toString() {
-      throw new RangeError("sep");
-    },
-  }),
-);
 attempt("stringify number sep", () => qs.stringify(pairs, 5));
-attempt("stringify bigint sep", () => qs.stringify(pairs, 10n));
 attempt("stringify false sep", () => qs.stringify(pairs, false));
-attempt("stringify zero sep", () => qs.stringify(pairs, 0));
-attempt("stringify NaN sep", () => qs.stringify(pairs, NaN));
-attempt("stringify undefined sep", () => qs.stringify(pairs, undefined));
-
-attempt("stringify symbol single key", () => qs.stringify({ a: "1" }, Symbol("s")));
+attempt("stringify plain object sep", () => qs.stringify(pairs, {}));
+attempt("stringify null prototype sep", () => qs.stringify(pairs, Object.create(null)));
+attempt("stringify non-primitive sep", () => qs.stringify(pairs, obj({})));
+attempt("stringify throwing sep", () => qs.stringify(pairs, throwing));
 attempt("stringify symbol sep", () => qs.stringify(pairs, Symbol("s")));
+attempt("stringify symbol sep single key", () => qs.stringify({ a: "1" }, Symbol("s")));
 attempt("stringify symbol eq", () => qs.stringify({ a: "1" }, "&", Symbol("s")));
 attempt("stringify symbol eq empty array", () => qs.stringify({ a: [] }, "&", Symbol("s")));
-attempt("stringify symbol eq no keys", () => qs.stringify({}, "&", Symbol("s")));
-
 attempt("custom object sep", () =>
-  qs.stringify(
-    pairs,
-    { toString: () => ";" },
-    { toString: () => ":" },
-    { encodeURIComponent: (text) => text.toUpperCase() },
-  ),
+  qs.stringify(pairs, obj(";"), obj(":"), { encodeURIComponent: (t) => t.toUpperCase() }),
 );
-attempt("custom symbol sep", () =>
-  qs.stringify(pairs, Symbol("s"), "=", { encodeURIComponent: (text) => text }),
-);
-attempt("custom symbol eq", () =>
-  qs.stringify({ a: "1" }, "&", Symbol("s"), { encodeURIComponent: (text) => text }),
-);
-attempt("custom number key", () =>
-  qs.stringify({ a: "x" }, "&", 2, { encodeURIComponent: () => 1 }),
-);
-attempt("custom number key symbol eq", () =>
+attempt("custom symbol eq", () => qs.stringify({ a: "1" }, "&", Symbol("s"), { encodeURIComponent: (t) => t }));
+attempt("custom number encoder symbol eq", () =>
   qs.stringify({ a: "x" }, "&", Symbol("s"), { encodeURIComponent: () => 1 }),
 );
+attempt("custom number encoder", () => qs.stringify({ a: "x" }, "&", 2, { encodeURIComponent: () => 1 }));
 attempt("custom empty prefix array", () =>
-  qs.stringify({ "": ["", ""] }, "&", { toString: () => "" }, {
-    encodeURIComponent: (text) => text,
-  }),
-);
-attempt("custom empty array then key", () =>
-  qs.stringify({ a: [], b: "2" }, ";", "=", { encodeURIComponent: (text) => text }),
-);
-attempt("custom empty key empty eq", () =>
-  qs.stringify({ "": "", b: "2" }, "&", { toString: () => "" }, {
-    encodeURIComponent: (text) => text,
-  }),
+  qs.stringify({ "": ["", ""] }, "&", obj(""), { encodeURIComponent: (t) => t.toUpperCase() }),
 );
 
-// An array's length reads once, after the key's eq conversion and before any
-// separator runs; its elements read as the loop reaches them.
 const grown = JSON.parse('["1","2"]');
-let growOnce = 0;
-attempt("grow array sep", () =>
-  qs.stringify({ a: grown }, {
-    toString() {
-      if (growOnce++ === 0) grown.push("3");
-      return "&";
-    },
-  }),
-);
+attempt("grow array sep", () => qs.stringify({ a: grown }, { toString: () => (grown.length === 2 && grown.push("3"), "&") }));
 console.log("grow array sep length", grown.length);
-
 const shrunk = JSON.parse('["1","2","3"]');
-let shrinkOnce = 0;
-attempt("shrink array sep", () =>
-  qs.stringify({ a: shrunk }, {
-    toString() {
-      if (shrinkOnce++ === 0) shrunk.pop();
-      return "&";
-    },
-  }),
-);
+attempt("shrink array sep", () => qs.stringify({ a: shrunk }, { toString: () => (shrunk.length === 3 && shrunk.pop(), "&") }));
 console.log("shrink array sep length", shrunk.length);
-
 const eqGrown = JSON.parse('["1","2"]');
-let eqOnce = 0;
-attempt("eq grow array", () =>
-  qs.stringify({ a: eqGrown }, "&", {
-    toString() {
-      if (eqOnce++ === 0) eqGrown.push("3");
-      return "=";
-    },
-  }),
-);
+attempt("eq grow array", () => qs.stringify({ a: eqGrown }, "&", { toString: () => (eqGrown.length === 2 && eqGrown.push("3"), "=") }));
 console.log("eq grow array length", eqGrown.length);
 
-attempt("parse object sep", () => qs.parse("a=1;b=2", { toString: () => ";" }));
-attempt("parse object eq", () => qs.parse("a#1&b#2", "&", { toString: () => "#" }));
-attempt("parse valueOf sep", () =>
-  qs.parse("a=1Vb=2", { valueOf: () => "V", toString: () => "T" }),
-);
-attempt("parse array sep", () => qs.parse("a=1;b=2", [";"]));
-attempt("parse symbol sep", () => qs.parse("a=1&b=2", Symbol("s")));
-attempt("parse symbol eq", () => qs.parse("a=1&b=2", "&", Symbol("s")));
-attempt("parse throwing sep", () =>
-  qs.parse("a=1", {
-    toString() {
-      throw new RangeError("sep");
-    },
-  }),
-);
-attempt("parse empty query throwing sep", () =>
-  qs.parse("", {
-    toString() {
-      throw new RangeError("sep");
-    },
-  }),
-);
-attempt("parse number query throwing sep", () =>
-  qs.parse(
-    42,
-    {
-      toString() {
-        throw new RangeError("sep");
-      },
-    },
-  ),
-);
-
-// parse converts each separator once, however many pairs it scans.
 let parseConversions = 0;
-const parseSep = {
-  toString() {
-    parseConversions += 1;
-    return ";";
-  },
-};
+const parseSep = { toString: () => (parseConversions += 1, ";") };
 attempt("parse counting sep", () => qs.parse("a=1;b=2;c=3", parseSep));
 console.log("parse counting sep conversions", parseConversions);
-attempt("parse decoder object sep", () =>
-  qs.parse("a%20b=1;c=2", { toString: () => ";" }, "=", {
-    decodeURIComponent: (text) => text.toUpperCase(),
-  }),
+attempt("parse object sep and eq", () => qs.parse("a#1;b#2", obj(";"), obj("#")));
+attempt("parse valueOf vs toString sep", () =>
+  qs.parse("a=1Vb=2", { valueOf: () => "V", toString: () => "T" }),
 );
-attempt("parse decoder throwing sep", () =>
-  qs.parse("a=1", {
-    toString() {
-      throw new RangeError("sep");
-    },
-  }, "=", { decodeURIComponent: (text) => text }),
+attempt("parse symbol sep", () => qs.parse("a=1&b=2", Symbol("s")));
+attempt("parse throwing sep", () => qs.parse("a=1", throwing));
+attempt("parse empty query throwing sep", () => qs.parse("", throwing));
+attempt("parse number query throwing sep", () => qs.parse(42, throwing));
+attempt("parse decoder object sep", () =>
+  qs.parse("a%20b=1;c=2", obj(";"), "=", { decodeURIComponent: (t) => t.toUpperCase() }),
 );

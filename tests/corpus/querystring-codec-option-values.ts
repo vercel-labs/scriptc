@@ -13,29 +13,11 @@ function attempt(label: string, fn: () => unknown): void {
   }
 }
 
-function show(parsed: ReturnType<typeof qs.parse>): string {
-  return JSON.stringify(Object.entries(parsed));
-}
-
-const record: { list: string[]; n: number; flag: boolean; empty: string } = {
-  list: ["a b", "c"],
-  n: 1e21,
-  flag: true,
-  empty: "",
-};
-
+const entries = (p: ReturnType<typeof qs.parse>): string => JSON.stringify(Object.entries(p));
+const record: { list: string[]; n: number; flag: boolean; empty: string } = { list: ["a b", "c"], n: 1e21, flag: true, empty: "" };
 const calls: string[] = [];
-console.log(
-  "encode",
-  qs.stringify(record, undefined, undefined, {
-    encodeURIComponent: (text: string) => {
-      calls.push(text);
-      return text.toUpperCase();
-    },
-  }),
-  JSON.stringify(calls),
-);
-
+const encode = (text: string): string => (calls.push(text), text.toUpperCase());
+console.log("encode", qs.stringify(record, undefined, undefined, { encodeURIComponent: encode }), JSON.stringify(calls));
 attempt("encode throws", () =>
   qs.stringify({ a: "1", b: "2" }, undefined, undefined, {
     encodeURIComponent: (text: string) => {
@@ -45,71 +27,25 @@ attempt("encode throws", () =>
   }),
 );
 attempt("encode not a function", () =>
-  qs.stringify({ a: "x y" }, undefined, undefined, {
-    encodeURIComponent: 5 as unknown as (input: string) => string,
-  }),
+  qs.stringify({ a: "x y" }, undefined, undefined, { encodeURIComponent: 5 as unknown as (s: string) => string }),
 );
-
-const liveRecord: { a: string; b: string; c: string } = { a: "1", b: "2", c: "3" };
-const mutatingSep: any = {
-  toString: () => {
-    liveRecord.c = "4";
-    return "&";
-  },
-};
-console.log("record live sep", qs.stringify(liveRecord, mutatingSep), JSON.stringify(liveRecord));
-
+const live: { a: string; b: string; c: string } = { a: "1", b: "2", c: "3" };
+const mutatingSep: any = { toString: () => ((live.c = "4"), "&") };
+console.log("record live sep", qs.stringify(live, mutatingSep), JSON.stringify(live));
 const liveList: { list: string[]; tail: string } = { list: ["1", "2"], tail: "t" };
-let pushes = 0;
-const growingSep: any = {
-  toString: () => {
-    if (pushes++ === 0) liveList.list.push("3");
-    return "&";
-  },
-};
+const growingSep: any = { toString: () => (liveList.list.length === 2 && liveList.list.push("3"), "&") };
 console.log("record live array", qs.stringify(liveList, growingSep), JSON.stringify(liveList));
-
 const replaced: Record<string, string[]> = { a: ["x", "y"] };
-const replacingEq: any = {
-  toString: () => {
-    replaced.a = ["NEW"];
-    return "=";
-  },
-};
-console.log(
-  "dict eq replace",
-  qs.stringify(replaced, "&", replacingEq),
-  JSON.stringify(replaced),
-);
-
+const replacingEq: any = { toString: () => ((replaced.a = ["NEW"]), "=") };
+console.log("dict eq replace", qs.stringify(replaced, "&", replacingEq), JSON.stringify(replaced));
 const encoded: Record<string, string[]> = { a: ["1"], b: ["x", "y"] };
-console.log(
-  "dict encode shrink",
-  qs.stringify(encoded, "&", "=", {
-    encodeURIComponent: (text: string) => {
-      encoded.b!.pop();
-      return text;
-    },
-  }),
-  JSON.stringify(encoded),
-);
-
-
+const shrinker = (text: string): string => (encoded.b!.pop(), text);
+console.log("dict encode shrink", qs.stringify(encoded, "&", "=", { encodeURIComponent: shrinker }), JSON.stringify(encoded));
 const decoded: string[] = [];
-console.log(
-  "decode",
-  show(
-    qs.parse("a+b=c%20d&e=&=f", undefined, undefined, {
-      decodeURIComponent: (text: string) => {
-        decoded.push(text);
-        return text.toUpperCase();
-      },
-    }),
-  ),
-  JSON.stringify(decoded),
-);
+const upper = (text: string): string => (decoded.push(text), text.toUpperCase());
+console.log("decode", entries(qs.parse("a+b=c%20d&e=&=f", undefined, undefined, { decodeURIComponent: upper })), JSON.stringify(decoded));
 attempt("decode throws", () =>
-  show(
+  entries(
     qs.parse("a%20b=c%zz", undefined, undefined, {
       decodeURIComponent: () => {
         throw new RangeError("decoder");

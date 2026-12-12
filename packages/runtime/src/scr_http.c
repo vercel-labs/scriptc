@@ -5306,6 +5306,23 @@ static void scr_http_sock_count_release(ScrHttpSockCount *k) {
   if (k != NULL && --k->rc == 0) free(k);
 }
 
+/* One header line of a server request head, as the validating scan saw it:
+ * byte offsets from the line start (the buffer after the leading CRLF skip).
+ * The parse below consumes these spans, so a head the scan validated is never
+ * walked a second time looking for its colons and line ends. */
+typedef struct {
+  size_t name_off, name_len;
+  size_t value_off, value_end; /* untrimmed: the parse trims like it always did */
+} ScrHttpFieldSpan;
+
+/* The request line's parsed spans, recorded by the same scan. */
+typedef struct {
+  size_t method_off, method_len;
+  size_t target_off, target_len;
+  bool http10;
+  char version[2];
+} ScrHttpLineSpan;
+
 typedef struct ScrHttpConn {
   ScrNetSocket *sock;  /* BORROWED: the ctx lives and dies with the socket
                         * (a retained ref here would be a cycle the RC
@@ -5317,6 +5334,12 @@ typedef struct ScrHttpConn {
                               * accept but before the request still runs) */
   char *buf;
   size_t len, cap;
+  /* Server mode: the head scan's output, reused across heads and reads.
+   * nfield_spans is meaningful only when the scan reports DONE. */
+  ScrHttpFieldSpan *field_spans;
+  size_t field_spans_cap;
+  size_t nfield_spans;
+  ScrHttpLineSpan line_span;
   ScrHttpParseState state;
   size_t body_remaining;
   size_t head_bytes;
@@ -5479,8 +5502,10 @@ static bool scr_http_value_span(const char *p, size_t n) {
 /* The header lines at buf[i..] up to and including the blank line. On
  * DONE *end is the offset after the head. */
 static int scr_http_scan_fields(const char *buf, size_t len, size_t i, bool first_line_of_head,
-                                size_t *end, ScrHttpParseError *err) {
+                                size_t *end, ScrHttpParseError *err,
+                                ScrHttpFieldSpan **spans, size_t *nspans, size_t *span_cap) {
   bool first = first_line_of_head;
+  if (spans != NULL) *nspans = 0;
   for (;;) {
     if (i >= len) return SCR_HTTP_SCAN_MORE;
     char ch = buf[i];
@@ -5495,7 +5520,8 @@ static int scr_http_scan_fields(const char *buf, size_t len, size_t i, bool firs
                    : scr_http_scan_fail(err, "HPE_INVALID_HEADER_TOKEN", "Unexpected whitespace after header value");
     }
     first = false;
-    /* field-name ":" */
+    /* field-name ":" — i lands on the colon on both the span and the
+     * byte-loop path */
     size_t name = i;
     const char *colon = memchr(buf + i, ':', len - i);
     if (colon != NULL && scr_http_token_span(buf + i, (size_t)(colon - (buf + i)))) i = (size_t)(colon - buf);
@@ -5508,6 +5534,7 @@ static int scr_http_scan_fields(const char *buf, size_t len, size_t i, bool firs
                                 field ? "Invalid header field char" : "Invalid header token");
     }
     if (i == name) return scr_http_scan_fail(err, "HPE_INVALID_HEADER_TOKEN", "Invalid header token");
+    size_t colon_off = i;
     i++;
     /* field-value CRLF: a complete line is checked as one span; the
      * byte loop finds where a bad byte or the end of the input is */
@@ -5520,6 +5547,21 @@ static int scr_http_scan_fields(const char *buf, size_t len, size_t i, bool firs
     if (buf[i] != '\r') return scr_http_scan_fail(err, "HPE_INVALID_HEADER_TOKEN", "Invalid header value char");
     if (i + 1 >= len) return SCR_HTTP_SCAN_MORE;
     if (buf[i + 1] != '\n') return scr_http_scan_fail(err, "HPE_LF_EXPECTED", "Missing expected LF after header value");
+    /* hand the validated field to the parse that follows */
+    if (spans != NULL) {
+      if (*nspans == *span_cap) {
+        size_t next = *span_cap == 0 ? 16 : *span_cap * 2;
+        ScrHttpFieldSpan *grown = realloc(*spans, next * sizeof *grown);
+        if (!grown) scr_http_oom();
+        *spans = grown;
+        *span_cap = next;
+      }
+      (*spans)[*nspans].name_off = name;
+      (*spans)[*nspans].name_len = colon_off - name;
+      (*spans)[*nspans].value_off = colon_off + 1;
+      (*spans)[*nspans].value_end = i;
+      (*nspans)++;
+    }
     i += 2;
   }
 }
@@ -5527,7 +5569,7 @@ static int scr_http_scan_fields(const char *buf, size_t len, size_t i, bool firs
 /* The request line at buf[0..len): METHOD SP+ target SP HTTP/1.x CRLF. On
  * DONE *line_end is the offset after the CRLF. */
 static int scr_http_scan_request_line(const char *buf, size_t len, size_t *line_end, bool *http10,
-                                      ScrHttpParseError *err) {
+                                      ScrHttpLineSpan *line, ScrHttpParseError *err) {
   size_t i = 0;
   while (i < len && ((buf[i] >= 'A' && buf[i] <= 'Z') || buf[i] == '-')) i++;
   if (i >= len) {
@@ -5536,6 +5578,7 @@ static int scr_http_scan_request_line(const char *buf, size_t len, size_t *line_
   }
   if (buf[i] != ' ' || !scr_http_method_match(buf, i, true))
     return scr_http_scan_fail(err, "HPE_INVALID_METHOD", "Invalid method encountered");
+  size_t method_len = i;
   bool connect = i == 7 && memcmp(buf, "CONNECT", 7) == 0;
   while (i < len && buf[i] == ' ') i++;
   if (i >= len) return SCR_HTTP_SCAN_MORE;
@@ -5557,6 +5600,7 @@ static int scr_http_scan_request_line(const char *buf, size_t len, size_t *line_
   if (i >= len) return SCR_HTTP_SCAN_MORE;
   if (i == target || buf[i] != ' ')
     return scr_http_scan_fail(err, "HPE_INVALID_URL", "Invalid char in url path");
+  size_t target_len = i - target;
   i++;
   int r = scr_http_scan_version(buf, len, &i, http10, err);
   if (r != SCR_HTTP_SCAN_DONE) return r;
@@ -5565,6 +5609,15 @@ static int scr_http_scan_request_line(const char *buf, size_t len, size_t *line_
   if (i + 1 >= len) return SCR_HTTP_SCAN_MORE;
   if (buf[i + 1] != '\n') return scr_http_scan_fail(err, "HPE_INVALID_VERSION", "Expected CRLF after version");
   *line_end = i + 2;
+  if (line != NULL) {
+    line->method_off = 0;
+    line->method_len = method_len;
+    line->target_off = target;
+    line->target_len = target_len;
+    line->http10 = *http10;
+    line->version[0] = buf[i - 3];
+    line->version[1] = buf[i - 1];
+  }
   return SCR_HTTP_SCAN_DONE;
 }
 
@@ -5779,8 +5832,10 @@ static int scr_http_scan_chunk_size(const char *buf, size_t len, unsigned long l
 /* A message head at buf[0..len): the request or status line, the header
  * lines and the blank line, after the CR and LF bytes llhttp skips before
  * a start line. On DONE the head is buf[*skip .. *skip + *head_len). */
-static int scr_http_head_scan(const char *buf, size_t len, bool response, size_t *skip,
-                              size_t *head_len, ScrHttpParseError *err) {
+static int scr_http_head_scan(const char *buf, size_t len, bool response,
+                              ScrHttpFieldSpan **spans, size_t *nspans, size_t *span_cap,
+                              ScrHttpLineSpan *line, size_t *skip, size_t *head_len,
+                              ScrHttpParseError *err) {
   size_t s = 0;
   while (s < len && (buf[s] == '\r' || buf[s] == '\n')) s++;
   *skip = s;
@@ -5788,9 +5843,10 @@ static int scr_http_head_scan(const char *buf, size_t len, bool response, size_t
   size_t line_end = 0;
   bool http10 = false;
   int r = response ? scr_http_scan_status_line(buf + s, len - s, &line_end, &http10, err)
-                   : scr_http_scan_request_line(buf + s, len - s, &line_end, &http10, err);
+                   : scr_http_scan_request_line(buf + s, len - s, &line_end, &http10, line, err);
   if (r != SCR_HTTP_SCAN_DONE) return r;
-  return scr_http_scan_fields(buf + s, len - s, line_end, true, head_len, err);
+  return scr_http_scan_fields(buf + s, len - s, line_end, true, head_len, err, spans, nspans,
+                              span_cap);
 }
 
 /* Client-mode forward declarations (implementations live with the client
@@ -6512,19 +6568,11 @@ static bool scr_http_conn_parse_head(ScrHttpConn *conn, size_t head_len, bool *o
                                      ScrHttpParseError *err) {
   const char *buf = conn->buf;
   conn->late_error = false;
-  const char *line_end = memchr(buf, '\r', head_len);
-  if (!line_end || line_end + 1 >= buf + head_len || line_end[1] != '\n') return false;
-  /* METHOD SP+ request-target SP HTTP/1.x */
-  const char *sp1 = memchr(buf, ' ', (size_t)(line_end - buf));
-  if (!sp1) return false;
-  const char *target = sp1 + 1;
-  while (target < line_end && *target == ' ') target++;
-  const char *sp2 = memchr(target, ' ', (size_t)(line_end - target));
-  if (!sp2) return false;
-  const char *ver = sp2 + 1;
-  size_t verlen = (size_t)(line_end - ver);
-  if (verlen != 8 || memcmp(ver, "HTTP/", 5) != 0) return false;
-  bool http10 = !(ver[5] == '1' && ver[7] == '1');
+  /* The scan that just reported DONE recorded the request line and every
+   * field as spans over this same buffer, so the head is consumed here
+   * without a second search for line ends, colons or spaces. */
+  const ScrHttpLineSpan *line = &conn->line_span;
+  const ScrHttpFieldSpan *spans = conn->field_spans;
 
   ScrHttpReq *req = scr_cyc_alloc(sizeof *req, &scr_http_req_cyc_type);
   if (!req) scr_http_oom();
@@ -6538,43 +6586,26 @@ static bool scr_http_conn_parse_head(ScrHttpConn *conn, size_t head_len, bool *o
 #ifdef SCR_RC_AUDIT
   scr_http_live++;
 #endif
-  req->method = scr_str_new(buf, (size_t)(sp1 - buf));
-  req->url = scr_str_new(target, (size_t)(sp2 - target));
-  req->http10 = http10;
-  req->version[0] = ver[5];
-  req->version[1] = ver[7];
+  req->method = scr_str_new(buf + line->method_off, line->method_len);
+  req->url = scr_str_new(buf + line->target_off, line->target_len);
+  req->http10 = line->http10;
+  req->version[0] = line->version[0];
+  req->version[1] = line->version[1];
+  bool http10 = line->http10;
 
-  /* header lines until the blank line */
-  const char *p = line_end + 2;
-  const char *end = buf + head_len;
-  bool ok = true;
-  while (p < end) {
-    const char *eol = memchr(p, '\r', (size_t)(end - p));
-    if (!eol || eol + 1 >= end || eol[1] != '\n') {
-      ok = false;
-      break;
-    }
-    if (eol == p) {
-      p += 2; /* the blank line */
-      break;
-    }
-    const char *colon = memchr(p, ':', (size_t)(eol - p));
-    if (!colon || colon == p) {
-      ok = false;
-      break;
-    }
-    const char *v = colon + 1;
-    while (v < eol && (*v == ' ' || *v == '\t')) v++;
-    const char *ve = eol;
-    while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
-    scr_http_req_add_header(req, p, (size_t)(colon - p), v, (size_t)(ve - v));
-    p = eol + 2;
-  }
   size_t header_size = req->url->len;
-  for (size_t i = 0; i < req->nheaders; i++) header_size += req->hnames[i]->len + req->hvalues[i]->len;
-  if (!ok || (conn->max_header_pairs != 0 && req->nheaders > conn->max_header_pairs) ||
+  for (size_t i = 0; i < conn->nfield_spans; i++) {
+    const ScrHttpFieldSpan *s = &spans[i];
+    const char *v = buf + s->value_off;
+    const char *ve = buf + s->value_end;
+    while (v < ve && (*v == ' ' || *v == '\t')) v++;
+    while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
+    scr_http_req_add_header(req, buf + s->name_off, s->name_len, v, (size_t)(ve - v));
+    header_size += s->name_len + (size_t)(ve - v);
+  }
+  if ((conn->max_header_pairs != 0 && req->nheaders > conn->max_header_pairs) ||
       header_size >= scr_http_conn_header_limit(conn)) {
-    *overflow = ok;
+    *overflow = true; /* the only remaining refusal: the size/count bound */
     scr_http_req_release(req);
     return false;
   }
@@ -6889,7 +6920,16 @@ static void scr_http_conn_pump(ScrHttpConn *conn) {
         scr_http_conn_arm_request_timers(conn);
       ScrHttpParseError err = {NULL, NULL};
       size_t skip = 0, head_len = 0;
-      int scan = scr_http_head_scan(conn->buf, conn->len, conn->client_mode, &skip, &head_len, &err);
+      /* Server requests record the head's spans during the validating scan;
+       * client responses keep their path untouched (spans are a server-mode
+       * saving, and the client parse below is not span-driven). */
+      bool span_sink = !conn->client_mode;
+      int scan = scr_http_head_scan(
+          conn->buf, conn->len, conn->client_mode,
+          span_sink ? &conn->field_spans : NULL,
+          span_sink ? &conn->nfield_spans : NULL,
+          span_sink ? &conn->field_spans_cap : NULL,
+          span_sink ? &conn->line_span : NULL, &skip, &head_len, &err);
       if (skip > 0) {
         /* the CR/LF bytes before a start line */
         memmove(conn->buf, conn->buf + skip, conn->len - skip);
@@ -7018,7 +7058,8 @@ static void scr_http_conn_pump(ScrHttpConn *conn) {
       if (conn->len == 0) return;
       ScrHttpParseError err = {NULL, NULL};
       size_t section_end = 0;
-      if (scr_http_scan_fields(conn->buf, conn->len, 0, false, &section_end, &err) == SCR_HTTP_SCAN_ERROR) {
+      if (scr_http_scan_fields(conn->buf, conn->len, 0, false, &section_end, &err, NULL, NULL,
+                               NULL) == SCR_HTTP_SCAN_ERROR) {
         scr_http_conn_parse_failed(conn, &err);
         return;
       }
@@ -7278,6 +7319,7 @@ static void scr_http_conn_free(void *ctx) {
   scr_http_conn_drop_request(conn, false);
   if (conn->srv) scr_http_srv_ctx_release(conn->srv);
   free(conn->buf);
+  free(conn->field_spans);
   free(conn);
 }
 
@@ -10478,6 +10520,7 @@ static void scr_http_client_conn_free(ScrHttpConn *conn) {
     scr_http_client_release(c);
   }
   free(conn->buf);
+  free(conn->field_spans);
   free(conn);
 }
 

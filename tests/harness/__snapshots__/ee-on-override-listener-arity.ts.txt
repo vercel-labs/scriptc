@@ -1,0 +1,8 @@
+ee-on-override-listener-arity.ts:21:29 - error SC1090: registering a listener that the 'on' override of 'Base' cannot carry (a call through the override's listener slot supplies exactly its declared listener parameters) is not supported yet
+
+  20 | function attach(target: EventEmitter): EventEmitter {
+  21 |   return target.on("count", (n: number, label: string) => {
+     |                             ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+  22 |     console.log(n, label);
+
+  hint: declare the listener with parameters the override's listener type carries

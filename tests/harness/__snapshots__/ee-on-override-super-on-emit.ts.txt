@@ -1,0 +1,8 @@
+ee-on-override-super-on-emit.ts:9:12 - error SC2020: ''super.on' while 'Both' overrides emit' is part of the standard library types but has no scriptc lowering yet
+
+   8 |   on(event: string, listener: () => void): this {
+   9 |     return super.on(event, listener);
+     |            ^~~~~~~~~~~~~~~~~~~~~~~~~
+  10 |   }
+
+  hint: the runtime fires meta events internally, which cannot route through an emit override

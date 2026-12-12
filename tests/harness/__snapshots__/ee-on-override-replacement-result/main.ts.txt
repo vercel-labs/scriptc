@@ -1,0 +1,8 @@
+ee-on-override-replacement-result/main.ts:10:17 - error SC1090: using the result of 'on' as the derived 'Derived' where the 'on' override of 'PickingEmitter' may answer a replacement object (its JavaScript body can return a value other than the receiver) is not supported yet
+
+   9 | const derived = new Derived();
+  10 | const swapped = derived.on("swap", () => console.log("swap fired"));
+     |                 ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+  11 | console.log("swapped is derived", swapped instanceof Derived);
+
+  hint: discard the result, or declare the ancestor override's result as 'this'

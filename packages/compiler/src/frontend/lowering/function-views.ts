@@ -198,6 +198,21 @@ function byFactoryName(left: Adapter, right: Adapter): number {
       : 0;
 }
 
+/** Whether a view's target names a typed fixed parameter past the last one
+ * the source has. A caller passes a surplus argument there, which the
+ * adapter would check against the target's type before the function it
+ * forwards to drops it; the function itself never asks for that argument.
+ * Every surplus position counts, required or optional, since a supplied
+ * argument is checked either way. */
+function surplusTypedParam(view: Adapter): boolean {
+  const first = fixedCount(view.source);
+  const last = fixedCount(view.target);
+  for (let index = first; index < last; index++) {
+    if (view.target.params[index]!.kind !== "dyn") return true;
+  }
+  return false;
+}
+
 export class FunctionViews {
   /** How far liftedFns has been read. */
   private scanned = 0;
@@ -467,23 +482,60 @@ export class FunctionViews {
     // A dynamic caller passes more arguments than a view's type has, and
     // untyped ones where the type names one. The views it must see through
     // box as the function they forward to, in a program that boxes a
-    // function of the view's type.
+    // function of the view's type. A view that boxes its source also makes
+    // the views of that source reachable: the box builder hands the closure
+    // it unwraps to the source type's box helper, which must find the next
+    // view rather than a thunk that checks the adapter's own parameters.
+    const boxable = (view: Adapter): boolean =>
+      canBoxFuncIntoDyn(
+        view.source,
+        (id) => lowerer.shapes.get(id),
+        (id) => lowerer.unions.get(id),
+      );
+    // A target that names a parameter past the source's last one: the
+    // adapter would check a surplus argument there before the function
+    // that never named it drops it. Box the source instead, exactly as a
+    // converted parameter does; the source's own thunk then reads the
+    // arguments as a call to the function would.
+    const eligible = new Set(
+      this.adapters.filter(
+        (view) =>
+          [...view.converts].some((index) => view.target.params[index]!.kind !== "dyn") ||
+          surplusTypedParam(view) ||
+          this.holding.has(view),
+      ),
+    );
+    // A view whose source is the type an eligible view makes can forward
+    // to that view. Boxing it as its source hands the closure on to the
+    // inner view's box, so it is eligible too, even when it only forwards
+    // its parameters and adds untyped ones. Boxing a view that forwards to
+    // a plain function of its source type checks what the view would.
+    for (let grew = true; grew;) {
+      grew = false;
+      const made = new Set([...eligible].map((view) => typeKey(view.target)));
+      for (const view of this.adapters) {
+        if (eligible.has(view) || !made.has(typeKey(view.source)) || !boxable(view)) continue;
+        eligible.add(view);
+        grew = true;
+      }
+    }
     let boxed: Set<string> | null = null;
-    for (const view of this.adapters) {
-      const typed = [...view.converts].some((index) => view.target.params[index]!.kind !== "dyn");
-      if (!typed && !this.holding.has(view)) continue;
-      boxed ??= this.boxedTypes(lowerer, functions);
-      if (!boxed.has(typeKey(view.target))) continue;
-      if (
-        !canBoxFuncIntoDyn(
-          view.source,
-          (id) => lowerer.shapes.get(id),
-          (id) => lowerer.unions.get(id),
-        )
-      )
-        continue;
-      const body = lowerer.liftedFnNamed(view.body);
-      if (body !== undefined) body.boxesSource = true;
+    for (let changed = true; changed;) {
+      changed = false;
+      for (const view of this.adapters) {
+        if (!eligible.has(view)) continue;
+        boxed ??= this.boxedTypes(lowerer, functions);
+        if (!boxed.has(typeKey(view.target))) continue;
+        if (!boxable(view)) continue;
+        const body = lowerer.liftedFnNamed(view.body);
+        if (body === undefined) continue;
+        body.boxesSource = true;
+        const source = typeKey(view.source);
+        if (!boxed.has(source)) {
+          boxed.add(source);
+          changed = true;
+        }
+      }
     }
     if (this.converters.size > 0) this.untypedCalls(lowerer, functions);
     if (wideners.length === 0 && !boundaryHelpers) return;

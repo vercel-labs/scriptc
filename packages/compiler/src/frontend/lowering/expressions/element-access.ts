@@ -114,6 +114,7 @@ import {
   classFieldTarget,
   erasedDeclareField,
   lowerUnionKeyedRead,
+  refuseOnOverrideMethodValue,
 } from "./property-access.js";
 import {
   assertedOnlyMemberWrite,
@@ -448,6 +449,21 @@ function computedConstructorKeyedRead(
 }
 
 export function lowerElementAccess(lowerer: Lowerer, expr: ts.ElementAccessExpression): IrExpr {
+  // The bracket spelling of a method-value read on a class whose hierarchy
+  // overrides `on` (`emitter["on"]`): the dot spelling's refusal, so both
+  // spellings answer alike instead of the class-keyed value read. A CALL
+  // (`emitter["on"](...)`) takes its own dispatch path and is not refused.
+  if (!expr.questionDotToken) {
+    const parent = expr.parent;
+    const callee =
+      parent !== undefined && ts.isCallExpression(parent) && parent.expression === expr;
+    if (!callee) {
+      const key = lowerer.foldedStringKeyOf(expr.argumentExpression);
+      if (key === "on" || key === "once") {
+        refuseOnOverrideMethodValue(lowerer, expr, expr.expression, key);
+      }
+    }
+  }
   // A member read through a binding a cast-erased dynamic value initialized
   // reads the typed record when the fit probe built it, and the dynamic
   // value's own member otherwise (dyn-cast-bindings.ts).

@@ -170,6 +170,62 @@ console.log(held.show({}));
   expect(allViewTests(typed)).toEqual([]);
 });
 
+test("a view whose target names a surplus parameter boxes the function it forwards to", async () => {
+  const marked = (mod: IrModule): IrFunction[] =>
+    mod.functions.filter((fn) => fn.boxesSource === true);
+  // A required typed parameter past the source's last one.
+  const required = await compileToIr(
+    `function keep(f: () => void): (a: unknown, b: number) => void { return f; }
+const held: any = keep(() => console.log("zero"));
+console.log(typeof held);
+`,
+  );
+  expect(marked(required)).toHaveLength(1);
+  // An optional typed parameter is checked the same way when a caller
+  // supplies the surplus argument.
+  const optional = await compileToIr(
+    `function keep(f: () => void): (n?: number) => void { return f; }
+const held: any = keep(() => console.log("zero"));
+console.log(typeof held);
+`,
+  );
+  expect(marked(optional)).toHaveLength(1);
+});
+
+test("a chain of views boxes every function it forwards through", async () => {
+  const mod = await compileToIr(
+    `type Zero = () => void;
+type One = (n: number) => void;
+type Two = (n: number, s: string) => void;
+function widen1(f: Zero): One { return f; }
+function widen2(g: One): Two { return g; }
+const two = widen2(widen1(() => console.log("zero")));
+const held: any = two;
+console.log(typeof held);
+`,
+  );
+  // The outer view boxes the One it forwards to, which is the inner view:
+  // both marks are needed for a call that supplies no arguments.
+  expect(mod.functions.filter((fn) => fn.boxesSource === true)).toHaveLength(2);
+});
+
+test("a view that only adds an untyped parameter boxes the view it forwards to", async () => {
+  const mod = await compileToIr(
+    `type Zero = () => void;
+type One = (n: number) => void;
+type Relay = (n: number, extra: unknown) => void;
+function widen1(f: Zero): One { return f; }
+function widen2(g: One): Relay { return g; }
+const relay = widen2(widen1(() => console.log("zero")));
+const held: any = relay;
+console.log(typeof held);
+`,
+  );
+  // The outer view forwards n unchanged and adds only an untyped slot, but
+  // the One it forwards to can be the inner view, which drops n.
+  expect(mod.functions.filter((fn) => fn.boxesSource === true)).toHaveLength(2);
+});
+
 test("a call through the slot's type, or of a function the slot's type is the type of, has no test", async () => {
   // The slot's contract binds a call through its type.
   const typedCall = await compileToIr(

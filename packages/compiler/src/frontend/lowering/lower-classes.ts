@@ -238,7 +238,13 @@ import {
   emitSpecSuperForward,
   emitterRooted,
   lowerEmitterSuperCall,
+  ON_OVERRIDE_METHOD,
+  onOverrideAtOrAbove,
+  onOverrideRecOf,
+  onOverrideShapeReason,
+  onOverrideSuperForward,
   type EmitOverrideRec,
+  type OnOverrideRec,
 } from "./lower-event-emitter.js";
 import { declSymbolOf } from "./lower-modules.js";
 import {
@@ -1139,6 +1145,11 @@ export interface ClassInfo {
    * body once per event name as the specialization method `emit:<event>`
    * (lower-event-emitter.ts's emit-overrides block has the whole story). */
   emitOverride?: EmitOverrideRec;
+  /** This class's own `on` override in the FORWARDING SHAPE: it lowers as
+   * the class's real slot method `on:override(this, event, listener)`, which
+   * registration sites call (lower-event-emitter.ts's on-overrides block has
+   * the whole story). */
+  onOverride?: OnOverrideRec;
   ctor: ts.ConstructorDeclaration | null;
   /** PARAMETER PROPERTIES (`constructor(public x: number)`), in parameter
    * order: each declares a field (placed BEFORE the class's declared
@@ -3563,6 +3574,10 @@ export function collectClassShapeInner(
      * rooted classes only) — recorded here, NEVER in `methods`, so emit
      * calls keep routing through the emitter spoke's dispatch. */
     let emitOverride: EmitOverrideRec | undefined;
+    /** The class's own `on` override in the forwarding shape: never under
+     * 'on' in `methods` — it is the slot method `on:override` added at
+     * assembly, and `on` calls keep routing through the emitter spoke. */
+    let onOverride: OnOverrideRec | undefined;
     let ctor: ts.ConstructorDeclaration | null = null;
     /** Initializer-less fields whose type cannot hold undefined and whose
      * definite assignment tsc did NOT verify (a `!` assertion, or
@@ -4084,10 +4099,18 @@ export function collectClassShapeInner(
       // classes keep the fence for both: the runtime stream machinery emits
       // 'data'/'end'/... and adds listeners internally, which could never
       // route through an override.
+      // The member's statically known name: `on`, `"on"`, `'on'`, `["on"]`
+      // and `[K]` over a constant `K = "on"` all declare the same JS
+      // property, so each one is the override (or the fenced redeclaration)
+      // the identifier spelling is.
+      const emitterMemberName =
+        memberName && !ts.isPrivateIdentifier(memberName)
+          ? classMemberNameOf(lowerer, memberName)
+          : null;
       if (
         memberName &&
-        ts.isIdentifier(memberName) &&
-        EMITTER_API_MEMBERS.has(memberName.text) &&
+        emitterMemberName !== null &&
+        EMITTER_API_MEMBERS.has(emitterMemberName) &&
         (() => {
           for (let c = base; c; c = c.base) if (c.builtinEmitter) return true;
           return false;
@@ -4105,7 +4128,7 @@ export function collectClassShapeInner(
         // removes once wrappers and dispatches streams internally, past an
         // override.
         const instanceMethodOn =
-          memberName.text === "on" &&
+          emitterMemberName === "on" &&
           !streamRooted &&
           !inst &&
           !mixin &&
@@ -4121,7 +4144,7 @@ export function collectClassShapeInner(
         const overridableOn = instanceMethodOn;
         if (!overridableOn) {
           if (
-            memberName.text === "emit" &&
+            emitterMemberName === "emit" &&
             !streamRooted &&
             !inst &&
             !mixin &&
@@ -4148,9 +4171,58 @@ export function collectClassShapeInner(
           lowerer.unsupported(
             "SC1090",
             memberName,
-            `overriding the EventEmitter member '${memberName.text}' (the runtime owns the emitter surface)`,
+            `overriding the EventEmitter member '${emitterMemberName}' (the runtime owns the emitter surface)`,
           );
         }
+        // `on` in the forwarding shape is the other member a subclass may
+        // re-declare: it lowers as the class's own `on:override` slot method
+        // and every registration site dispatches through it (the
+        // on-overrides block in lower-event-emitter.ts). Streams stay fenced
+        // — their runtime events carry fixed ABIs the override could not
+        // see.
+        if (
+          emitterMemberName === "on" &&
+          !streamRooted &&
+          !inst &&
+          !mixin &&
+          ts.isMethodDeclaration(member) &&
+          !member.modifiers?.nodes.some((m) => m.kind === ts.SyntaxKind.StaticKeyword)
+        ) {
+          const reason = onOverrideShapeReason(lowerer, member);
+          if (reason === null) {
+            const rec = onOverrideRecOf(lowerer, member, base, className);
+            if (rec !== null) {
+              // One vtable slot serves the whole chain, so every override
+              // must declare the same listener representation: a base call
+              // passes the inherited listener ABI, and a body that expects a
+              // different function signature or checked-dynamic value would
+              // read it as the wrong type.
+              const ancestor = onOverrideAtOrAbove(base);
+              if (
+                ancestor?.onOverride !== undefined &&
+                !typeEquals(ancestor.onOverride.listenerType, rec.listenerType)
+              ) {
+                lowerer.unsupported(
+                  "SC1090",
+                  memberName,
+                  `overriding EventEmitter's 'on' with a listener type that differs from '${ancestor.def.jsName || ancestor.def.name}' (every override in a chain shares one slot signature; declare the inherited listener type)`,
+                );
+              }
+              onOverride = rec;
+              continue;
+            }
+          }
+          lowerer.unsupported(
+            "SC1090",
+            memberName,
+            `overriding EventEmitter's 'on' outside the forwarding shape (${reason ?? "its parameters do not resolve statically"}; the compiled form is \`on(event: string, listener: () => void): this\`)`,
+          );
+        }
+        lowerer.unsupported(
+          "SC1090",
+          memberName,
+          `overriding the EventEmitter member '${emitterMemberName}' (the runtime owns the emitter surface)`,
+        );
       }
       // The inherited EventTarget/Event members read the engine's own
       // state: dispatch never calls a subclass override, and the engine
@@ -6329,6 +6401,26 @@ export function collectClassShapeInner(
     for (const member of hasInstanceHooks) {
       if (!runtimeStatics.includes(member)) runtimeStatics.push(member);
     }
+    // The `on` override's slot method: a real vtable member, so registration
+    // sites dispatch through it and a deeper override intercepts it, with the
+    // override's declared listener type and the topmost override class's
+    // result ABI.
+    if (onOverride !== undefined) {
+      if (methods.has(ON_OVERRIDE_METHOD)) {
+        lowerer.unsupported(
+          "SC1090",
+          onOverride.decl.name,
+          `a member named '${ON_OVERRIDE_METHOD}' collides with the compiled on-override slot (rename it)`,
+        );
+      }
+      methods.set(ON_OVERRIDE_METHOD, {
+        params: [
+          { type: STRING, mode: "required" },
+          { type: onOverride.listenerType, mode: "required" },
+        ],
+        ret: onOverride.ret,
+      });
+    }
     const info: ClassInfo = {
       ...(hasInstanceHooks.length ? { hasInstanceHook: true as const } : {}),
       ...(runtimeStatics.length || checkedStatics ? { runtimeStatics } : {}),
@@ -6405,6 +6497,7 @@ export function collectClassShapeInner(
       ...(returnAdapters.size > 0 ? { returnAdapters } : {}),
       decl,
       ...(emitOverride !== undefined ? { emitOverride } : {}),
+      ...(onOverride !== undefined ? { onOverride } : {}),
       ctor,
       ctorParams,
       ...(paramProps.length > 0 ? { paramProps } : {}),
@@ -11121,14 +11214,24 @@ function extendedClassNode(lowerer: Lowerer, decl: ts.ClassLikeDeclaration): ts.
   return null;
 }
 
-/** The function-local classes that extend the class node `base`. Function
+/** The per-evaluation classes of the program, read from source. Function
  * bodies lower on demand, after code that may already call methods of a
- * class their local classes extend, so such a subclass is not yet in its
- * base's `subclasses` when those calls lower. */
-function localSubclassesOf(lowerer: Lowerer, base: ts.Node): readonly ts.ClassLikeDeclaration[] {
+ * class their local classes extend, so a local subclass is not yet in its
+ * base's `subclasses` when those calls lower; this source index answers the
+ * same questions without that timing. `byBase` keys the classes whose
+ * heritage names a class node by bare identifier; `withHeritage` holds every
+ * per-evaluation class with an `extends` clause, whatever spelling its
+ * heritage names, for the sites that resolve the heritage type themselves. */
+export interface LocalSubclassIndex {
+  readonly byBase: ReadonlyMap<ts.Node, readonly ts.ClassLikeDeclaration[]>;
+  readonly withHeritage: readonly ts.ClassLikeDeclaration[];
+}
+
+function localSubclassIndex(lowerer: Lowerer): LocalSubclassIndex {
   let index = lowerer.localSubclassIndex;
   if (index === null) {
-    index = new Map();
+    const byBase = new Map<ts.Node, ts.ClassLikeDeclaration[]>();
+    const withHeritage: ts.ClassLikeDeclaration[] = [];
     const files = lowerer.moduleOrder.length > 0 ? lowerer.moduleOrder : [lowerer.entry];
     for (const sf of files) {
       if (!ts.sourceTextIncludes(sf, "extends")) continue;
@@ -11138,19 +11241,84 @@ function localSubclassesOf(lowerer: Lowerer, base: ts.Node): readonly ts.ClassLi
           node.heritageClauses !== undefined &&
           perEvaluationClass(node)
         ) {
+          withHeritage.push(node);
           const extended = extendedClassNode(lowerer, node);
           if (extended) {
-            const list = index!.get(extended);
+            const list = byBase.get(extended);
             if (list) list.push(node);
-            else index!.set(extended, [node]);
+            else byBase.set(extended, [node]);
           }
         }
         return undefined;
       });
     }
+    index = { byBase, withHeritage };
     lowerer.localSubclassIndex = index;
   }
-  return index.get(base) ?? [];
+  return index;
+}
+
+/** The function-local classes that extend the class node `base`. Function
+ * bodies lower on demand, after code that may already call methods of a
+ * class their local classes extend, so such a subclass is not yet in its
+ * base's `subclasses` when those calls lower. */
+function localSubclassesOf(lowerer: Lowerer, base: ts.Node): readonly ts.ClassLikeDeclaration[] {
+  return localSubclassIndex(lowerer).byBase.get(base) ?? [];
+}
+
+/** Whether a per-evaluation class declaration declares an `on` method with a
+ * body (the instance member the forwarding shape replaces). The shape itself
+ * is judged where the class collects; a registration site above the class
+ * only needs to know the member exists. */
+function declaresOnOverride(lowerer: Lowerer, decl: ts.ClassLikeDeclaration): boolean {
+  return decl.members.nodes.some(
+    (member) =>
+      ts.isMethodDeclaration(member) &&
+      member.body !== undefined &&
+      member.name !== undefined &&
+      !ts.isPrivateIdentifier(member.name) &&
+      classMemberNameOf(lowerer, member.name) === "on" &&
+      !ts.getModifiers(member)?.some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword),
+  );
+}
+
+/** The function-local class a receiver typed `info` can hold that declares an
+ * `on` override its registration cannot reach yet: the class's own body has
+ * not lowered, so it is in no class table a registration site tests, and no
+ * later pass revisits a lowered site (a class that has lowered is in its
+ * base's `subclasses` and dispatches normally). The site asks by source (the
+ * localSubclassIndex), so it finds the class before that body lowers. */
+export function pendingLocalOnOverrideBelow(
+  lowerer: Lowerer,
+  info: ClassInfo,
+): ts.ClassLikeDeclaration | null {
+  const collected = new Set<ts.Node>();
+  for (const info of lowerer.classes.values()) if (info.decl !== null) collected.add(info.decl);
+  for (const decl of localSubclassIndex(lowerer).withHeritage) {
+    if (!declaresOnOverride(lowerer, decl)) continue;
+    if (collected.has(decl)) continue;
+    // The heritage TYPE is what names the base, so every spelling of the
+    // clause resolves here (`extends EventEmitter`, `extends
+    // events.EventEmitter`, an import alias); the class node it names need
+    // not resolve by bare identifier for this question.
+    const heritage = decl.heritageClauses?.nodes.find(
+      (clause) => clause.token === ts.SyntaxKind.ExtendsKeyword,
+    )?.types?.nodes[0];
+    if (heritage === undefined) continue;
+    let baseType: IrType | null;
+    try {
+      baseType = lowerer.mapTypeOf(lowerer.checker.getTypeAtLocation(heritage));
+    } catch {
+      continue;
+    }
+    if (baseType?.kind !== "object") continue;
+    if (
+      baseType.className === info.def.name ||
+      isSubclassOf(lowerer, baseType.className, info.def.name)
+    )
+      return decl;
+  }
+  return null;
 }
 
 /** True when a function-local class below the class node `base` declares
@@ -11182,8 +11350,8 @@ function localOverrideBelow(
               : ts.isSetAccessorDeclaration(m)) &&
           m.body !== undefined &&
           m.name !== undefined &&
-          (ts.isIdentifier(m.name) || ts.isStringLiteral(m.name)) &&
-          m.name.text === member &&
+          !ts.isPrivateIdentifier(m.name) &&
+          classMemberNameOf(lowerer, m.name as ts.PropertyName) === member &&
           !ts.getModifiers(m)?.some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword),
       ) || localOverrideBelow(lowerer, sub, name, visited),
   );
@@ -11831,6 +11999,18 @@ export function lowerClassMembers(lowerer: Lowerer, info: ClassInfo): IrFunction
         member,
         info.installedMethods?.get(mName) === member ? mName : undefined,
       );
+      if (fn) out.push(fn);
+    } catch (e) {
+      if (!(e instanceof PoisonError)) throw e;
+    }
+  }
+  // The `on` override's slot method (never a `methods` entry under 'on').
+  // Lowered unconditionally: registration sites can note their edge after
+  // this class's wave ran, and the body's own edges (its super-forward's
+  // helpers, closures) join the same fixpoint.
+  if (info.onOverride !== undefined) {
+    try {
+      const fn = lowerer.lowerOnOverrideMember(info);
       if (fn) out.push(fn);
     } catch (e) {
       if (!(e instanceof PoisonError)) throw e;
@@ -12803,6 +12983,49 @@ function lowerClassMethodMemberInner(
   return lowerClassMethodBody(lowerer, info, fnLike, `%${className}.${mName}`, sig);
 }
 
+/** The `on` override's body lowered as the class's slot method
+ * `%C.on:override(this, event, listener)` with the override's declared
+ * listener type and the topmost override class's result ABI (the
+ * on-overrides block in lower-event-emitter.ts). Its context answers the
+ * `super.on(event, listener)` forward. */
+export function lowerOnOverrideMember(lowerer: Lowerer, info: ClassInfo): IrFunction | null {
+  const ov = info.onOverride;
+  if (!ov?.decl.body) return null;
+  // A function-local class lowers every body once, inside its class value's
+  // evaluation (lowerClassValue), where the enclosing function's frame is the
+  // capture environment (classCaptureParams maps the body's captures into it).
+  // The unit drain reuses that body: relowering the slot here would run
+  // outside the environment, where no capture has a slot to map into.
+  if (info.localClass?.ready)
+    return info.localClass.bodies.get(`%${info.def.name}.${ON_OVERRIDE_METHOD}`) ?? null;
+  return withInstanceBindings(lowerer, info, () => {
+    const prevCtx = lowerer.onOverrideCtx;
+    lowerer.onOverrideCtx = {
+      info,
+      ret: ov.ret,
+      eventSym: ov.eventSym,
+      listenerSym: ov.listenerSym,
+    };
+    try {
+      return lowerClassMethodBody(
+        lowerer,
+        info,
+        ov.decl,
+        `%${info.def.name}.${ON_OVERRIDE_METHOD}`,
+        {
+          params: [
+            { type: STRING, mode: "required" },
+            { type: ov.listenerType, mode: "required" },
+          ],
+          ret: ov.ret,
+        },
+      );
+    } finally {
+      lowerer.onOverrideCtx = prevCtx;
+    }
+  });
+}
+
 function lowerClassMethodBody(
   lowerer: Lowerer,
   info: ClassInfo,
@@ -13646,6 +13869,25 @@ export function lowerSuperMethodCall(
   // resolves through the ordinary lowering).
   const forward = emitSpecSuperForward(lowerer, call, memberName);
   if (forward) return forward;
+  // An `on` override's `super.on(event, listener)` forward: both arguments
+  // are the override's own parameters, so the registration name and listener
+  // are the caller's values (the on-overrides block in
+  // lower-event-emitter.ts).
+  {
+    const thisLocal = lowerer.resolveThis();
+    if (thisLocal) {
+      const onForward = onOverrideSuperForward(
+        lowerer,
+        cls,
+        call,
+        { kind: "varRef", localId: thisLocal.id, type: thisLocal.type, loc: locOf(call) },
+        memberName,
+        call.arguments.nodes,
+        locOf(call),
+      );
+      if (onForward) return onForward;
+    }
+  }
   const found = lowerer.findMethodOn(cls.base, memberName);
   if (found) checkRefusedMemberUse(lowerer, found.declarer, memberName, memberNode);
   if (!found) {

@@ -127,6 +127,7 @@ import {
   emitterRooted,
   lowerDynamicEmitterEmit,
   lowerDynamicEmitterOn,
+  onOverrideComparable,
 } from "./lower-event-emitter.js";
 import { protocolArm, protocolFieldArm } from "./class-protocol-dispatch.js";
 import {
@@ -10097,6 +10098,27 @@ export class ClassDynamicDispatch {
         "prependListener",
         "prependOnceListener",
       ].includes(method);
+      // Node's `on` is the member an `on` override replaces, and `once`
+      // registers through `this.on`; the checked-dynamic any-name lane
+      // registers directly, so both would skip the override. Fence those
+      // registrations when the receiver's class chain declares one.
+      // `prependOnceListener` goes through the base `prependListener`
+      // instead, exactly as in Node, so it keeps the runtime lane.
+      if (
+        registering &&
+        !streamRooted(info) &&
+        (method === "on" || method === "once") &&
+        onOverrideComparable(info) !== null
+      ) {
+        return [
+          {
+            kind: "runtimeFence",
+            code: "SC2020",
+            message: `calling '${method}' on a value whose class overrides on through an untyped value is not supported yet`,
+            loc,
+          },
+        ];
+      }
       const removing = method === "off" || method === "removeListener";
       const ret = (value: IrExpr): IrStmt[] => [
         { kind: "return", value: lowerer.coerceToExpected(value, DYN), loc },

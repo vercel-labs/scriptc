@@ -1098,7 +1098,7 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
   ),
   decides("frontend/lowering/lower-classes.ts#memberAssigned", 2, "member-assigned"),
   scan(
-    "frontend/lowering/lower-classes.ts#localSubclassesOf",
+    "frontend/lowering/lower-classes.ts#localSubclassIndex",
     1,
     "closed-world",
     "the subclasses of one class; the text test skips files without `extends`",

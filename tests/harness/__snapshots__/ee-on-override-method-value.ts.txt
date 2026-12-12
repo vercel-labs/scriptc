@@ -1,0 +1,17 @@
+ee-on-override-method-value.ts:14:12 - error SC1090: reading 'on' as a value on a 'Base' receiver whose hierarchy overrides 'on' (the override replaces the member's function, which the compiled class keeps as a registration slot rather than a method value) is not supported yet
+
+  13 | const emitter = new Base();
+  14 | const on = emitter.on;
+     |            ^~~~~~~~~~
+  15 | on.call(emitter, "x", () => console.log("x"));
+
+  hint: call the method on the receiver (recv.on(event, listener)), or read it from a class that does not override 'on'
+
+ee-on-override-method-value.ts:20:21 - error SC1090: reading 'on' as a value on a 'Base' receiver whose hierarchy overrides 'on' (the override replaces the member's function, which the compiled class keeps as a registration slot rather than a method value) is not supported yet
+
+  19 | const keyed = new Base();
+  20 | const bracketRead = keyed["on"];
+     |                     ^~~~~~~~~~~
+  21 | bracketRead.call(keyed, "y", () => console.log("y"));
+
+  hint: call the method on the receiver (recv.on(event, listener)), or read it from a class that does not override 'on'

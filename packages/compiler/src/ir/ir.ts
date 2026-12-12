@@ -1850,6 +1850,13 @@ export interface IrClassDef {
    * RUNTIME_ERROR_CLASSES). User subclasses are ordinary emitted classes
    * whose layout prefix embeds ScrError's fields. */
   runtime?: true;
+  /** A constructor in this class's hierarchy can answer an instance of
+   * another class in it (a structural return the checker accepts), so a
+   * value statically typed as any class of the hierarchy may not hold that
+   * exact class. Teardown does not call a static class's direct destructor
+   * for such a type: the release dispatches through the instance's own
+   * class. */
+  nonExact?: true;
   /** A class declared `extends Array`: its instances are arrays of this
    * element type. The struct begins with the runtime's array header (the
    * reference count is the array's, field 0) and the class's fields follow
@@ -3933,7 +3940,21 @@ export type IrExpr =
    * like unionNarrow. Backends verify the class once and trap on a mismatch
    * (a compiler bug or a lying type predicate or assertion function), then
    * reinterpret the pointer with ownership transferring like upcast. */
-  | { kind: "downcast"; value: IrExpr; type: IrType; loc: SrcLoc }
+  | {
+      kind: "downcast";
+      value: IrExpr;
+      type: IrType;
+      /** The target adds nothing to the value's static class's runtime
+       * representation (no fields, no methods): the pointer reinterpret is
+       * valid whether the object's class is the target or an ancestor of
+       * it, so the class-membership guard is skipped. The one producer is a
+       * constructor answering an instance of a representation-transparent
+       * ancestor class (`class ErrorView extends Error {}` returning its
+       * Error argument); `instanceof` still reports the object's own class,
+       * as Node does. */
+      noGuard?: true;
+      loc: SrcLoc;
+    }
   /** `x instanceof C` where x's static class and C are both in extends-
    * hierarchies: an O(1) preorder-interval check against the vtable the
    * value carries (`C.pre <= vt(x)->pre <= C.post`). Statically-decided

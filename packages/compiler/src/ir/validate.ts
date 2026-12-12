@@ -3157,6 +3157,32 @@ function validateFunction(
           err(`${e.kind} between non-class types`, e.loc);
           break;
         }
+        // A noGuard downcast is a layout reinterpret: the target class adds
+        // nothing to its base, so its fields (the hidden property bag aside,
+        // which the target's own layout may append) are a prefix of the
+        // value's. A returned instance of a sibling or of the base then
+        // reads through the target's static type.
+        if (e.kind === "downcast" && e.noGuard === true) {
+          const target = classes.get(e.type.className);
+          const source = classes.get(e.value.type.className);
+          if (target !== undefined && source !== undefined) {
+            let end = target.fields.length;
+            while (end > 0 && target.fields[end - 1]!.name === DYN_CLASS_PROPERTIES) end--;
+            const prefix = target.fields
+              .slice(0, end)
+              .every(
+                (field, i) =>
+                  source.fields[i]?.name === field.name &&
+                  typeEquals(source.fields[i]!.type, field.type),
+              );
+            if (prefix) break;
+            err(
+              `downcast: "${e.type.className}" is not a layout prefix of "${e.value.type.className}"`,
+              e.loc,
+            );
+            break;
+          }
+        }
         const [sub, sup] =
           e.kind === "upcast"
             ? [e.value.type.className, e.type.className]

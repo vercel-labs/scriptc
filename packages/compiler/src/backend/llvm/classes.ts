@@ -1256,6 +1256,9 @@ export function emitClassShapes(
     for (const t of types) fieldTypes.push(t);
     if (programLifetimeClass(host, meta)) continue;
     if (cls.arrayElem !== undefined) continue;
+    // A non-exact type may hold another class's instance: the parent must
+    // release it through the object's own class, not this class's teardown.
+    if (cls.nonExact === true) continue;
     if (meta.hierarchy && (meta.children.length !== 0 || meta.root.def.runtime === true)) continue;
     if (!types.some((t) => isRefCounted(t) && needsBoundedRelease(t))) continue;
     const release = mangleClassRelease(cls.name);

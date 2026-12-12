@@ -53,7 +53,7 @@ import { isJsSourceFile, locOf } from "../program.js";
 import type { ClassInfo } from "./lower-classes.js";
 import type { Lowerer } from "./lowerer.js";
 
-type ReturnKind = "instance" | "object" | "mixed" | "primitive";
+type ReturnKind = "instance" | "downcast" | "object" | "mixed" | "primitive";
 
 /** Node's TypeError for a derived constructor that returns a primitive. */
 const DERIVED_PRIMITIVE_RETURN = "Derived constructors may only return object or undefined";
@@ -249,6 +249,47 @@ function ownReturns(body: ts.Node): ts.ReturnStatement[] {
   return out;
 }
 
+/** Whether `info` adds nothing to its base's runtime representation: no
+ * fields, methods, accessors, generic methods or refused member slots, and
+ * no array representation. A value of a class sharing the base then has
+ * `info`'s full layout as a prefix, so the construction can answer it
+ * through `info`'s static type. */
+function addsNoRepresentation(info: ClassInfo): boolean {
+  return (
+    info.fieldOrder.length === 0 &&
+    info.methods.size === 0 &&
+    (info.genericMethods?.size ?? 0) === 0 &&
+    (info.refusedMembers?.size ?? 0) === 0 &&
+    info.def.arrayElem === undefined
+  );
+}
+
+/** Whether a value of `mapped` can be read through `info`'s static type: it
+ * shares `info`'s base (an ancestor, a sibling, or a descendant through
+ * `info`) and `info` adds no layout of its own. */
+function layoutCompatibleReturn(lowerer: Lowerer, info: ClassInfo, mapped: IrType | null): boolean {
+  if (mapped?.kind !== "object" || mapped.className === info.def.name) return false;
+  if (info.base === null || !addsNoRepresentation(info)) return false;
+  for (let c = lowerer.classes.get(mapped.className) ?? null; c !== null; c = c.base) {
+    if (c.def.name === info.base.def.name) return true;
+  }
+  return false;
+}
+
+/** Marks every class of `info`'s hierarchy non-exact: a value typed as any
+ * of them may hold another class's instance, so teardown must dispatch
+ * through the object's own class instead of calling the static type's
+ * direct destructor. */
+function markHierarchyNonExact(info: ClassInfo): void {
+  let root = info;
+  while (root.base !== null) root = root.base;
+  const visit = (c: ClassInfo): void => {
+    c.def.nonExact = true;
+    for (const sub of c.subclasses) visit(sub);
+  };
+  visit(root);
+}
+
 export function constructorReturnPlan(
   lowerer: Lowerer,
   info: ClassInfo,
@@ -274,11 +315,28 @@ export function constructorReturnPlan(
       }
       // Local classes construct through their own environment, which has
       // no result slot.
+      const mapped = lowerer.mapTypeOf(type);
       const instance =
         info.localClass === undefined &&
         !insideFinallyTry(stmt, ctor) &&
-        isInstanceOf(lowerer, info, lowerer.mapTypeOf(type));
-      returns.set(stmt, instance ? "instance" : shape === "always" ? "object" : "mixed");
+        isInstanceOf(lowerer, info, mapped);
+      // A returned instance of an ancestor class whose representation the
+      // class chain does not extend (the structural `class ErrorView extends
+      // Error {}` returning an Error): the object the construction answers
+      // keeps its own class, and the descendant's static type reads the same
+      // layout. Node's identity, prototype and `instanceof` answer for the
+      // returned object, which is the ancestor's.
+      const downcast =
+        !instance &&
+        info.localClass === undefined &&
+        !isJsSourceFile(ts.getSourceFileOfNode(ctor)) &&
+        !insideFinallyTry(stmt, ctor) &&
+        layoutCompatibleReturn(lowerer, info, mapped);
+      if (downcast) markHierarchyNonExact(info);
+      returns.set(
+        stmt,
+        instance ? "instance" : downcast ? "downcast" : shape === "always" ? "object" : "mixed",
+      );
     }
     if (returns.size > 0) {
       let slot: IrGlobal | null = null;
@@ -288,7 +346,10 @@ export function constructorReturnPlan(
         info.localClass === undefined &&
         isJsSourceFile(ts.getSourceFileOfNode(ctor)) &&
         [...returns].some(([stmt, kind]) => kind === "mixed" && !insideFinallyTry(stmt, ctor));
-      if ([...returns.values()].includes("instance") || runtimeInstance) {
+      if (
+        [...returns.values()].some((kind) => kind === "instance" || kind === "downcast") ||
+        runtimeInstance
+      ) {
         slot = {
           id: `%g.${info.def.name}.%constructorResult`,
           name: `${info.def.name}.%constructorResult`,
@@ -435,12 +496,22 @@ export function lowerConstructorReturn(lowerer: Lowerer, stmt: ts.ReturnStatemen
   const kind = plan?.returns.get(stmt);
   if (plan === null || kind === undefined) return null;
   const loc = locOf(stmt);
-  if (kind === "instance") {
-    const value = lowerer.coerceInto(
-      stmt.expression,
-      lowerer.lowerExpr(stmt.expression),
-      plan.slot!.type,
-    );
+  if (kind === "instance" || kind === "downcast") {
+    // The layout-compatible reinterpret: the class chain adds nothing to the
+    // returned instance's ancestor representation, so the object's own class
+    // (the ancestor) is the right answer and the class-membership guard a
+    // downcast would apply does not hold for it.
+    const lowered: IrExpr =
+      kind === "downcast"
+        ? {
+            kind: "downcast",
+            value: lowerer.lowerExpr(stmt.expression),
+            type: { kind: "object", className: info.def.name },
+            noGuard: true,
+            loc: locOf(stmt.expression),
+          }
+        : lowerer.lowerExpr(stmt.expression);
+    const value = lowerer.coerceInto(stmt.expression, lowered, plan.slot!.type);
     return {
       kind: "block",
       body: [

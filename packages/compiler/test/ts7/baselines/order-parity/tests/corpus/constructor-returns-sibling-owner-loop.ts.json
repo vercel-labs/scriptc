@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/constructor-returns-sibling-owner-loop.ts"
+ ],
+ "diags": []
+}

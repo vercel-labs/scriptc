@@ -2508,36 +2508,37 @@ export function lowerEventTargetNew(lowerer: Lowerer, expr: ts.NewExpression): I
   if (args.some(ts.isSpreadElement)) return null;
   const loc = locOf(expr);
   if (name === "EventTarget") noteEventListeners(lowerer, loc);
+  const load = lowerer.builtinReceiverLoad(expr.expression, loc);
   const values = args.map((arg) =>
     ts.isObjectLiteralExpression(arg)
       ? lowerDynObjectLiteral(lowerer, arg)
       : lowerer.lowerExprExpecting(arg, DYN),
   );
-  if (name === "EventTarget") {
-    const result: IrExpr = { kind: "libCall", fn: "event.targetNew", args: [], type: DYN, loc };
-    if (values.length === 0) return result;
-    return {
-      kind: "seqExpr",
-      stmts: values.map((value): IrStmt => ({ kind: "exprStmt", expr: value, loc: value.loc })),
-      result,
-      type: DYN,
-      loc,
-    };
-  }
-  return {
-    kind: "libCall",
-    fn:
-      name === "Event"
-        ? "event.new"
-        : name === "CustomEvent"
-          ? "event.customNew"
-          : name === "MessageEvent"
-            ? "event.messageNew"
-            : "event.closeNew",
-    args: [{ kind: "dynArrLit", elems: values, type: DYN, loc }],
-    type: DYN,
-    loc,
-  };
+  const constructed: IrExpr =
+    name === "EventTarget"
+      ? { kind: "libCall", fn: "event.targetNew", args: [], type: DYN, loc }
+      : {
+          kind: "libCall",
+          fn:
+            name === "Event"
+              ? "event.new"
+              : name === "CustomEvent"
+                ? "event.customNew"
+                : name === "MessageEvent"
+                  ? "event.messageNew"
+                  : "event.closeNew",
+          args: [{ kind: "dynArrLit", elems: values, type: DYN, loc }],
+          type: DYN,
+          loc,
+        };
+  if (name === "EventTarget" && values.length === 0 && load === null) return constructed;
+  const stmts: IrStmt[] = [
+    ...(load === null ? [] : [load]),
+    ...(name === "EventTarget"
+      ? values.map((value): IrStmt => ({ kind: "exprStmt", expr: value, loc: value.loc }))
+      : []),
+  ];
+  return { kind: "seqExpr", stmts, result: constructed, type: DYN, loc };
 }
 
 export function lowerAbortControllerNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr | null {

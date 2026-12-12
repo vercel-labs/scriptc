@@ -29,8 +29,10 @@ const READY_STATES: Record<string, number | undefined> = {
 };
 
 /** Property READS on THE `WebSocket` global: the readyState constants bake
- * as number literals. Every other member read keeps its own lowering or its
- * fence. Null for non-WebSocket receivers. */
+ * as number literals, after the receiver's own evaluation when the read
+ * names the global through an awaited literal import. Every other member
+ * read keeps its own lowering or its fence. Null for non-WebSocket
+ * receivers. */
 export function lowerWebSocketStaticProperty(
   lowerer: Lowerer,
   expr: ts.PropertyAccessExpression,
@@ -42,23 +44,40 @@ export function lowerWebSocketStaticProperty(
   // "constructor") and bake an inherited function as a number.
   const value = own(READY_STATES, member);
   if (value === undefined) return null;
-  return { kind: "numLit", value, type: F64, loc: locOf(expr) };
+  const loc = locOf(expr);
+  const constant: IrExpr = { kind: "numLit", value, type: F64, loc };
+  const load = lowerer.builtinReceiverLoad(expr.expression, loc);
+  return load === null
+    ? constant
+    : { kind: "seqExpr", stmts: [load], result: constant, type: F64, loc };
 }
 
 /** `value instanceof WebSocket`, or null when the right side is something
  * else. Both operands evaluate left to right; the left value reaches the
  * runtime as a checked-dynamic value, and only a WebSocket handle answers
- * true — the prototype walk Node's interface instances take. */
+ * true — the prototype walk Node's interface instances take. A right side
+ * that names the global through an awaited literal import runs its await
+ * after the left operand, where the source evaluates it. */
 export function lowerWebSocketInstanceOf(
   lowerer: Lowerer,
   expr: ts.BinaryExpression,
 ): IrExpr | null {
   if (!isWebSocketGlobal(lowerer, expr.right)) return null;
   const loc = locOf(expr);
+  const load = lowerer.builtinReceiverLoad(expr.right, loc);
+  const left = lowerer.lowerExprExpecting(expr.left, DYN);
+  if (load === null) return { kind: "libCall", fn: "websocket.is", args: [left], type: BOOL, loc };
+  const held = lowerer.declareHiddenLocal("%webSocketTested", DYN);
   return {
-    kind: "libCall",
-    fn: "websocket.is",
-    args: [lowerer.lowerExprExpecting(expr.left, DYN)],
+    kind: "seqExpr",
+    stmts: [{ kind: "varDecl", localId: held.id, init: left, loc }, load],
+    result: {
+      kind: "libCall",
+      fn: "websocket.is",
+      args: [varRef(held.id, DYN, loc)],
+      type: BOOL,
+      loc,
+    },
     type: BOOL,
     loc,
   };
@@ -72,7 +91,8 @@ export function lowerWebSocketInstanceOf(
  * Surplus arguments exist only for their effects, so they are lowered as
  * discarded expression statements and evaluated after the two the
  * constructor reads, in source order; a value that cannot become a
- * checked-dynamic value still runs for its effect. */
+ * checked-dynamic value still runs for its effect. A callee that names the
+ * global through an awaited literal import runs its await before them. */
 export function lowerWebSocketNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr | null {
   if (!isWebSocketGlobal(lowerer, expr.expression)) return null;
   const nodes = expr.arguments?.nodes ?? [];
@@ -84,6 +104,7 @@ export function lowerWebSocketNew(lowerer: Lowerer, expr: ts.NewExpression): IrE
     );
   }
   const loc = locOf(expr);
+  const load = lowerer.builtinReceiverLoad(expr.expression, loc);
   const used = nodes.slice(0, 2).map((arg) => lowerer.lowerExprExpecting(arg, DYN));
   while (used.length < 2) used.push(dynUndefinedExpr(loc));
   // Only url and protocols reach the runtime, so the rest are lowered as
@@ -92,13 +113,15 @@ export function lowerWebSocketNew(lowerer: Lowerer, expr: ts.NewExpression): IrE
   // and a conditional whose arms are void calls still selects its branch.
   const surplus = nodes.slice(2);
   if (surplus.length === 0) {
-    return { kind: "libCall", fn: "websocket.new", args: used, type: DYN, loc };
+    const call: IrExpr = { kind: "libCall", fn: "websocket.new", args: used, type: DYN, loc };
+    return load === null ? call : { kind: "seqExpr", stmts: [load], result: call, type: DYN, loc };
   }
   const url = lowerer.declareHiddenLocal("%webSocketUrl", DYN);
   const protocols = lowerer.declareHiddenLocal("%webSocketProtocols", DYN);
   return {
     kind: "seqExpr",
     stmts: [
+      ...(load === null ? [] : [load]),
       { kind: "varDecl", localId: url.id, init: used[0]!, loc },
       { kind: "varDecl", localId: protocols.id, init: used[1]!, loc },
       ...surplus.map((arg) => lowerer.lowerExprStatement(arg)),

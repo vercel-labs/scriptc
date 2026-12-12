@@ -7,6 +7,7 @@ import type { DiagnosticCode } from "../../diagnostics/codes.js";
 import { markInferredFactChecks, shapeOverlayFileNames } from "../shape-inference/index.js";
 import { npmStaticPackageOfPath } from "../npm-static.js";
 import { globalMemberValue, jsGlobalValueByName } from "./global-values.js";
+import { hostGlobalHasValue } from "./host-globals.js";
 import { unionNarrowFailureMessage } from "./union-narrow.js";
 import {
   arrayClassFieldsFn,
@@ -572,6 +573,8 @@ import {
   stdlibGlobalNameOf,
   stdlibGlobalMember,
   isWebcryptoObject,
+  httpWebPlatformGlobalOf,
+  isHttpWebPlatformMember,
   nodeTypesOnlySymbol,
 } from "./surfaces.js";
 import {
@@ -27377,6 +27380,9 @@ export class Lowerer {
     return rejectThisInObjectMethod(this, node);
   }
 
+  /** `receiver[key]` as a value. A literal key on a builtin namespace is the
+   * member its dot spelling names, so `http["WebSocket"]` answers the global
+   * itself; every other access keeps its own lowering. */
   lowerElementAccess(expr: ts.ElementAccessExpression): IrExpr {
     if (
       ts.isPropertyAccessExpression(expr.expression) &&
@@ -27390,6 +27396,28 @@ export class Lowerer {
     // lowers this access again inside its guard.
     if (expr.questionDotToken && !this.chainHandled.has(expr))
       return lowerElementAccess(this, expr);
+    {
+      const httpGlobal = httpWebPlatformGlobalOf(this, expr);
+      if (httpGlobal !== null) {
+        if (!isJsSourceFile(ts.getSourceFileOfNode(expr)) && !hostGlobalHasValue(httpGlobal))
+          this.noLowering(
+            `http.${httpGlobal}`,
+            expr,
+            builtinFenceHintOf("http", httpGlobal),
+            ts.isStringLiteralLike(expr.argumentExpression)
+              ? this.checker.getSymbolAtLocation(expr.argumentExpression)
+              : null,
+          );
+        const loc = locOf(expr);
+        const value = globalMemberValue(this, { module: "http", member: httpGlobal }, expr, loc);
+        if (value !== null) {
+          const load = this.builtinReceiverLoad(expr.expression, loc);
+          return load === null
+            ? value
+            : { kind: "seqExpr", stmts: [load], result: value, type: value.type, loc };
+        }
+      }
+    }
     const receiver = this.runtimeOptionalIdentifierValue(expr.expression);
     const receiverValue: IrExpr | null =
       receiver && (receiver.present.kind === "array" || receiver.present.kind === "record")
@@ -28478,13 +28506,26 @@ export class Lowerer {
    * with it — where the member is used, ahead of the arguments and with
    * its microtask hop. A module-member step above the await (`fs.promises`
    * as a namespace, `path.win32`) reads an interned namespace and runs
-   * nothing. Null for every other receiver shape (a namespace binding,
+   * nothing, and a literal bracket key (`(await import("node:http"))
+   * ["WebSocket"]`) evaluates nothing of its own either, so both peel.
+   * Null for every other receiver shape (a namespace binding,
    * `require("node:path")`, a computed access), which evaluates nothing
    * of its own. */
   private awaitedReceiverLoad(receiver: ts.Expression, loc: SrcLoc): IrStmt | null {
     let base = withoutParenthesesAssertionsNonNull(receiver);
-    while (ts.isPropertyAccessExpression(base) && !base.questionDotToken) {
-      base = withoutParenthesesAssertionsNonNull(base.expression);
+    for (;;) {
+      if (ts.isPropertyAccessExpression(base) && !base.questionDotToken) {
+        base = withoutParenthesesAssertionsNonNull(base.expression);
+        continue;
+      }
+      if (ts.isElementAccessExpression(base) && !base.questionDotToken) {
+        const key: ts.Expression = base.argumentExpression;
+        if (ts.isStringLiteralLike(key)) {
+          base = withoutParenthesesAssertionsNonNull(base.expression);
+          continue;
+        }
+      }
+      break;
     }
     const awaited = awaitedBuiltinDynamicImportOf(this, base);
     return awaited === null
@@ -28684,7 +28725,8 @@ export class Lowerer {
     if (
       isJsSourceFile(ts.getSourceFileOfNode(expr)) ||
       bi.module === "timers" ||
-      (bi.module === "buffer" && (bi.member === "atob" || bi.member === "btoa"))
+      (bi.module === "buffer" && (bi.member === "atob" || bi.member === "btoa")) ||
+      (isHttpWebPlatformMember(bi.module, bi.member) && hostGlobalHasValue(bi.member))
     ) {
       const global = globalMemberValue(this, bi, expr, loc);
       if (global) return global;

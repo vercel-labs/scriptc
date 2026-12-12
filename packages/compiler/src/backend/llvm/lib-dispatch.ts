@@ -1983,6 +1983,9 @@ export function emitLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
       // node:module's SourceMap construction and instanceof (scr_source_map.c):
       // fixed-arity checked-dynamic entry points with no special emission.
       return host.emitGenericLibCall(e);
+    case "traceback":
+      // Captured stack frames: a plain runtime call with no special ABI.
+      return host.emitGenericLibCall(e);
     case "test":
       return emitTestLibCall(host, e);
     case "watchEvents":

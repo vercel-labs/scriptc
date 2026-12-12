@@ -77,11 +77,16 @@ class Scope:
     def __init__(self) -> None:
         self.vars: dict[str, Var] = {}
         self.locals: list[Var] = []
+        # How many locals each name has declared so far: the index its next
+        # declaration takes. `locals` keeps declaration order; this map keeps
+        # an insert O(1) instead of a scan over the locals already declared.
+        self._declarations: dict[str, int] = {}
         self.return_type: PyType | None = None
         self._temps = 0
 
     def add(self, name: str, type_: PyType, mutable: bool) -> Var:
-        index = sum(1 for var in self.locals if var.name == name)
+        index = self._declarations.get(name, 0)
+        self._declarations[name] = index + 1
         local_id = f"{name}.{index}"
         var = Var(local_id=local_id, name=name, type=type_, mutable=mutable)
         self.vars[name] = var

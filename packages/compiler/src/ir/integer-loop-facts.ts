@@ -156,6 +156,9 @@ export function boundedIntegerLoopFacts(
     // Every evaluation of an array length lies in its range, so the
     // condition bounds each pass even when the body resizes the array.
     if (isArrayLength(e)) return ARRAY_LENGTH_RANGE;
+    // Strings are immutable, so a string binding's length bounds the loop.
+    const text = stringLengthRange(e, stable);
+    if (text !== null) return text;
     return null;
   }
   let step: IntegerRange;
@@ -249,6 +252,22 @@ function isArrayLength(e: IrExpr): boolean {
  * (scr_runtime.h) caps a string's UTF-8 bytes, and a UTF-16 length never
  * exceeds the UTF-8 byte length. */
 export const STRING_MAX_UNITS = 0x7fffffff;
+
+/** The range of `s.length` when `s` is a string binding the loop never
+ * writes: strings are immutable, so the length is the same on every pass. */
+function stringLengthRange(e: IrExpr, stable: (id: string) => boolean): IntegerRange | null {
+  if (
+    e.kind === "strIntrinsic" &&
+    e.method === "length" &&
+    e.args.length === 0 &&
+    e.type.kind === "f64" &&
+    e.receiver.kind === "varRef" &&
+    e.receiver.type.kind === "string" &&
+    stable(e.receiver.localId)
+  )
+    return { min: 0, max: STRING_MAX_UNITS };
+  return null;
+}
 
 /** Bound counters of a while loop by its condition. A counter qualifies when
  * the loop (condition and body) changes it only by increments of positive
@@ -349,16 +368,8 @@ export function guardedLoopCounterFacts(
     if (e.kind === "varRef" && stable(e.localId)) return initial.get(e.localId) ?? null;
     // Strings are immutable: the length of a binding the loop never writes
     // is the same on every pass.
-    if (
-      e.kind === "strIntrinsic" &&
-      e.method === "length" &&
-      e.args.length === 0 &&
-      e.type.kind === "f64" &&
-      e.receiver.kind === "varRef" &&
-      e.receiver.type.kind === "string" &&
-      stable(e.receiver.localId)
-    )
-      return { min: 0, max: STRING_MAX_UNITS };
+    const text = stringLengthRange(e, stable);
+    if (text !== null) return text;
     if (
       e.kind === "bytesIntrinsic" &&
       (e.method === "length" || e.method === "byteLength") &&

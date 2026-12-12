@@ -70,6 +70,42 @@ attempt("array-buffer-constructor-same", () =>
   ),
 );
 
+attempt("uint8-array-constructor-own", () =>
+  equal(Object.defineProperty({}, "constructor", { value: Uint8Array }), {}),
+);
+attempt("float64-array-constructor-own", () =>
+  equal(Object.defineProperty({}, "constructor", { value: Float64Array }), {}),
+);
+attempt("buffer-constructor-own", () =>
+  equal(Object.defineProperty({}, "constructor", { value: Buffer }), {}),
+);
+attempt("data-view-constructor-own", () =>
+  equal(Object.defineProperty({}, "constructor", { value: DataView }), {}),
+);
+attempt("uint8-array-constructor-same", () =>
+  equal(
+    Object.defineProperty({}, "constructor", { value: Uint8Array }),
+    Object.defineProperty({}, "constructor", { value: Uint8Array }),
+  ),
+);
+const UserUint8Array = class Uint8Array {};
+const UserBuffer = class Buffer {};
+attempt("user-class-uint8-array", () =>
+  equal(Object.defineProperty({}, "constructor", { value: UserUint8Array }), {}),
+);
+attempt("user-class-buffer", () =>
+  equal(Object.defineProperty({}, "constructor", { value: UserBuffer }), {}),
+);
+
+const UserNumberFunction = function Number() {};
+const UserNumberClass = class Number {};
+attempt("user-function-named-number", () =>
+  equal(Object.defineProperty({}, "constructor", { value: UserNumberFunction }), {}),
+);
+attempt("user-class-named-number", () =>
+  equal(Object.defineProperty({}, "constructor", { value: UserNumberClass }), {}),
+);
+
 attempt("own-weakmap", () => equal({ constructor: WeakMap }, { constructor: WeakMap }));
 attempt("own-weakset", () => equal({ constructor: WeakSet }, { constructor: WeakSet }));
 attempt("own-weakmap-vs-weakset", () => equal({ constructor: WeakMap }, { constructor: WeakSet }));

@@ -116,22 +116,31 @@ static bool util_deep_constructor_same(const ScrDyn *x, const ScrDyn *y) {
  * gate compares by identity: the candidate's name picks one intrinsic getter,
  * and the identity check decides. */
 static bool util_deep_well_known_constructor(const ScrDyn *value) {
-  static const char *const resolvable[] = {
+  static const char *const interned[] = {
     "Object", "Date", "RegExp", "Map", "Set", "Promise", "WeakMap", "WeakSet",
-    "Function", "DataView", "BigInt64Array", "BigUint64Array", "Array",
-    "ArrayBuffer", "Error",
+    "Function", "DataView",
   };
   if (value->kind != SCR_DYN_FUNC || value->v.fn.name == NULL) return false;
-  bool listed = false;
-  for (size_t i = 0; i < sizeof resolvable / sizeof resolvable[0] && !listed; i++)
-    listed = !strcmp(value->v.fn.name, resolvable[i]);
-  if (!listed) return false;
+  const char *name = value->v.fn.name;
   ScrDyn *intrinsic = NULL;
-  if (!strcmp(value->v.fn.name, "Array")) intrinsic = scr_dyn_array_constructor();
-  else if (!strcmp(value->v.fn.name, "ArrayBuffer")) intrinsic = scr_array_buffer_constructor();
-  else if (!strcmp(value->v.fn.name, "Error")) intrinsic = scr_dyn_error_constructor("Error");
-  else if (scr_dyn_global_constructor_opt_hook)
-    intrinsic = scr_dyn_global_constructor_opt_hook(value->v.fn.name);
+  if (!strcmp(name, "Array")) intrinsic = scr_dyn_array_constructor();
+  else if (!strcmp(name, "ArrayBuffer")) intrinsic = scr_array_buffer_constructor();
+  else if (!strcmp(name, "Buffer")) {
+    if (scr_bytes_buffer_constructor_fn) intrinsic = scr_bytes_buffer_constructor_fn();
+  }
+  else if (!strcmp(name, "Error")) intrinsic = scr_dyn_error_constructor("Error");
+  else {
+    for (size_t i = 0; !intrinsic && i < SCR_BYTES_ELEM_COUNT; i++) {
+      if (strcmp(name, scr_bytes_elem_name((ScrBytesElem)i)) != 0) continue;
+      ScrStr *key = scr_str_new(name, strlen(name));
+      intrinsic = scr_bytes_constructor(key);
+      scr_str_release(key);
+    }
+    if (!intrinsic && scr_dyn_global_constructor_opt_hook) {
+      for (size_t i = 0; !intrinsic && i < sizeof interned / sizeof interned[0]; i++)
+        if (!strcmp(name, interned[i])) intrinsic = scr_dyn_global_constructor_opt_hook(name);
+    }
+  }
   bool same = intrinsic && scr_dyn_same_value(value, intrinsic);
   scr_dyn_release(intrinsic);
   return same;

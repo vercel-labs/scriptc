@@ -57,6 +57,33 @@ describe("runtime feature snapshots", () => {
     expect(moduleUsesRegex(regExp)).toBe(true);
   });
 
+  test("links RegExp method values only when a dynamic read can name one", () => {
+    const mod = module();
+    const body = mod.functions[0]!.body;
+    const read = (name: string): IrStmt => ({
+      kind: "exprStmt",
+      expr: {
+        kind: "dynKeyGet",
+        value: { kind: "varRef", localId: "value", type: DYN, loc },
+        key: { kind: "strLit", value: name, type: STRING, loc },
+        type: DYN,
+        loc,
+      },
+      loc,
+    });
+    body.push(read("test"));
+    expect(moduleRuntimeFeatures(mod).builtinMethodValue).toBe(false);
+    body[0] = read("lastIndex");
+    body.push({
+      kind: "exprStmt",
+      expr: { kind: "regexLit", pattern: "a", flags: "", type: { kind: "regex" }, loc },
+      loc,
+    });
+    expect(moduleRuntimeFeatures(mod).builtinMethodValue).toBe(false);
+    body[0] = read("test");
+    expect(moduleRuntimeFeatures(mod)).toMatchObject({ builtinMethodValue: true, dynInvoke: true });
+  });
+
   test("the compression classes' class-table entries link their unit's engines", () => {
     // Computed global reads emit webstream.compressClass/compressInstanceOf
     // without any zlib call of their own; the unit that answers them carries

@@ -2040,6 +2040,9 @@ extern ScrDyn *(*scr_dyn_function_proto_hook)(void);
  * first Function.prototype value read still answers the one interned object
  * the later read answers. */
 extern void (*scr_dyn_function_members_hook)(void);
+/* RegExp.prototype's interned method (+1), or NULL for an unmodeled name.
+ * Only programs that read method values link scr_dyn_builtin_methods.c. */
+extern ScrDyn *(*scr_dyn_regexp_method_hook)(const char *key, size_t len);
 /* Date.prototype as a value (+1), installed by scr_dyn_stdlib_prototype.c,
  * which owns it; NULL when the program links no standard-library prototype
  * unit (it cannot name Date.prototype then). */

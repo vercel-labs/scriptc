@@ -25,6 +25,10 @@ console.log("lengths", exec.length, test.length, toString.length);
 console.log("stable", exec === RegExp.prototype.exec, test === RegExp.prototype.test);
 console.log("stable-toString", toString === RegExp.prototype.toString);
 console.log("literal-values", /a/.exec === exec, /a/.test === test, /a/.toString === toString);
+function compareMethods(re) {
+  console.log("dynamic-values", re.exec === exec, re.test === test, re.toString === toString);
+}
+compareMethods(/a/);
 console.log("prototype-member", RegExp.prototype.exec.prototype, test.prototype === undefined);
 console.log("own-name", exec.hasOwnProperty("name"), exec.propertyIsEnumerable("name"));
 

@@ -3569,6 +3569,10 @@ static ScrDyn *scr_native_regex_get(void *ptr, const char *key, size_t len) {
   static const char *const methods[] = {"test", "exec", "toString", "compile"};
   for (size_t i = 0; i < sizeof methods / sizeof methods[0]; i++) {
     if (strlen(methods[i]) == len && memcmp(key, methods[i], len) == 0) {
+      if (scr_dyn_regexp_method_hook) {
+        ScrDyn *method = scr_dyn_regexp_method_hook(key, len);
+        if (method) return method;
+      }
       static const char message[] = "Native RegExp method values have no lowering";
       scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
       break;

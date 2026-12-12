@@ -427,11 +427,20 @@ static void bm_install_prototype_members(void) {
   bm_installing_prototype_members = false;
 }
 
+static ScrDyn *bm_regexp_member(const char *key, size_t len) {
+  for (size_t i = 0; i < BM_COUNT; i++) {
+    if (!strcmp(bm_methods[i].owner, "RegExp") && strlen(bm_methods[i].member) == len &&
+        !memcmp(bm_methods[i].member, key, len)) return bm_value_at(i);
+  }
+  return NULL;
+}
+
 /* The core function-member read calls this before it looks for one of the
  * four Function.prototype members, so a dynamic `fn.apply` read that
  * precedes the program's first static Function.prototype value still
  * answers the object that value read interns. */
-__attribute__((constructor)) static void bm_install_function_members_hook(void) {
+__attribute__((constructor)) static void bm_install_member_hooks(void) {
   scr_dyn_function_members_hook = bm_install_prototype_members;
+  scr_dyn_regexp_method_hook = bm_regexp_member;
 }
 

@@ -1388,6 +1388,28 @@ function computedBufferMemberScan(mod: IrModule): RuleScan {
   };
 }
 
+/** A dynamic property read can reach a native RegExp method through a
+ * literal or computed name. A direct call never needs the method value. */
+function regexpMethodValueScan(): RuleScan {
+  let regex = false;
+  let read = false;
+  return {
+    expr: (node) => {
+      if (
+        !regex &&
+        (node.type.kind === "regex" ||
+          (node.kind === "libCall" && readsGlobalConstructor(node, "RegExp")))
+      )
+        regex = true;
+      if (!read && node.kind === "dynKeyGet") {
+        const key = spelledReadKey(node.key);
+        read = key === undefined || key === "exec" || key === "test" || key === "toString";
+      }
+    },
+    result: () => regex && read,
+  };
+}
+
 /** A body read whose member name the compiler cannot see — a checked-dynamic
  * read with a key computed at run time, or the `blob` member read as a value
  * to invoke later — in a module that uses fetch. The fetch handle's dispatch
@@ -2195,7 +2217,7 @@ const RUNTIME_FEATURE_RULES = {
   arrayLikeDispatch: rule({ fns: ["dyn.arrayLikeProtoCall"] }),
   /** A builtin prototype method as a function value (String's trim family,
    * RegExp's exec/test/toString; scr_dyn_builtin_methods.c). */
-  builtinMethodValue: rule({ fns: ["dyn.builtinMethodValue"] }),
+  builtinMethodValue: rule({ fns: ["dyn.builtinMethodValue"], scan: regexpMethodValueScan }),
   dynInvoke: rule({
     initial: (mod) => mod.workers === true,
     scan: computedBufferMemberScan,
@@ -3467,6 +3489,9 @@ function scanRuntimeFeatures(
     for (const t of nodes.types) type(t);
   } else if (keepGoing()) everyModuleNode(mod, { expr, stmt: keepGoing, type });
   for (const { name, scan } of scans) if (scan.result()) features[name] = true;
+  // The interned methods dispatch through scr_dyn_invoke.c even when a
+  // dynamic read is the only operation that needs a method value.
+  if (features.builtinMethodValue) features.dynInvoke = true;
   // Inline-cache sites of dynamic-tier functions use the tier's caches
   // (scr_js_object.c).
   if (!features.dynTier && mod.functions.some((fn) => fn.tier === "dynamic")) {

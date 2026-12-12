@@ -4742,6 +4742,7 @@ ScrDyn *(*scr_dyn_function_proto_hook)(void) = NULL;
  * dynamic function-member read calls this first, so `fn.apply` read before
  * the first static Function.prototype value still answers the interned one. */
 void (*scr_dyn_function_members_hook)(void) = NULL;
+ScrDyn *(*scr_dyn_regexp_method_hook)(const char *key, size_t len) = NULL;
 ScrDyn *(*scr_dyn_date_proto_hook)(void) = NULL;
 ScrDyn *(*scr_dyn_array_buffer_proto_hook)(void) = NULL;
 /* The per-kind prototype of a primitive the program has no wrapper unit

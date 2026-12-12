@@ -1,9 +1,8 @@
-// A union of tuples read as one array is read in place (corpus 9403). A
+// A union of tuples read as one array is read in place (corpus 9401). A
 // tuple runs `.map()`, `.filter()`, the searches, `.join()`, `.slice()`,
-// `.reduce()` and, as a statement, `.forEach()` in place (corpus 9431); it
-// has no `.at()` or `.concat()` that does, and a copy of the tuple would
-// not show what the call's own code writes, so those are refused. A
-// `.forEach()` used as a value has nothing to choose by arm.
+// `.at()`, `.concat()`, `.reduce()` and, as a statement, `.forEach()` in
+// place (corpus 9431); a `.forEach()` used as a value has nothing an
+// expression could choose by arm.
 const LINES = {
   hill: ['mast'],
   loop: ['gate', 'park', 'mill', 'quay'],

@@ -2,9 +2,11 @@ import * as ts from "../ts7/adapter.js";
 import { withoutParenthesesTypeWrappers } from "../outer-expressions.js";
 
 /** Every binding written after its declaration: plain, compound and
- * destructuring assignments, `++`/`--`, for-in/for-of targets, a redeclared
- * `var` with a second initializer, and, in sloppy-mode JavaScript, the
- * parameters of a function that reads `arguments`, which aliases them. */
+ * destructuring assignments, `++`/`--`, for-in/for-of targets and a `var`
+ * the head declares (one function-scoped binding the head writes on every
+ * iteration), a redeclared `var` with a second initializer, and, in
+ * sloppy-mode JavaScript, the parameters of a function that reads
+ * `arguments`, which aliases them. */
 export function reassignedBindings(
   files: readonly ts.SourceFile[],
   symbolOf: (node: ts.Node) => ts.Symbol | null,
@@ -40,11 +42,18 @@ export function reassignedBindings(
           node.operator === ts.SyntaxKind.MinusMinusToken)
       ) {
         markTarget(node.operand as ts.Expression);
-      } else if (
-        (ts.isForOfStatement(node) || ts.isForInStatement(node)) &&
-        !ts.isVariableDeclarationList(node.initializer)
-      ) {
-        markTarget(node.initializer as ts.Expression);
+      } else if (ts.isForOfStatement(node) || ts.isForInStatement(node)) {
+        const head: ts.ForInitializer = node.initializer;
+        // `for (x of ...)` and `for ([a, b] of ...)` write the target.
+        if (!ts.isVariableDeclarationList(head)) markTarget(head as ts.Expression);
+        // `for (var x of ...)`: one function-scoped slot the head writes on
+        // every iteration, so a closure created in one iteration reads the
+        // last element, not the value the guard proved. A `let`/`const` head
+        // binds a fresh per-iteration binding that keeps its value for the
+        // closure's whole lifetime.
+        else if ((head.flags & ts.NodeFlags.BlockScoped) === 0)
+          for (const declaration of head.declarations.nodes)
+            for (const bound of boundNames(declaration.name)) mark(bound);
       } else if (ts.isVariableDeclaration(node) && node.initializer) {
         for (const bound of boundNames(node.name)) {
           const symbol = symbolOf(bound);

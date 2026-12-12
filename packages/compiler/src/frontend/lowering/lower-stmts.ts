@@ -4931,30 +4931,13 @@ export function lowerBindingPattern(
         });
       }
     }
+    const last = pattern.elements.nodes[pattern.elements.nodes.length - 1];
+    const restLoc = last?.dotDotDotToken ? locOf(last) : null;
+    const keys: IrExpr[] = [];
     for (const el of pattern.elements.nodes) {
       if (el.name === undefined) continue;
       const loc = locOf(el);
       if (el.dotDotDotToken) {
-        const keys: IrExpr[] = [];
-        for (const sibling of pattern.elements.nodes) {
-          if (sibling === el || sibling.dotDotDotToken) continue;
-          const key = sibling.propertyName ?? sibling.name;
-          const name =
-            ts.isIdentifier(key) ||
-            ts.isStringLiteralLike(key) ||
-            ts.isNumericLiteral(key) ||
-            ts.isComputedPropertyName(key)
-              ? patternKeyNameOf(lowerer, key as ts.PropertyName)
-              : null;
-          if (name === null)
-            lowerer.unsupported("SC1031", sibling, "rest bindings beside runtime computed keys");
-          keys.push({
-            kind: "dynFrom",
-            value: { kind: "strLit", value: name, type: STRING, loc },
-            type: DYN,
-            loc,
-          });
-        }
         lowerer.bindPatternTarget(
           el.name,
           {
@@ -4983,12 +4966,18 @@ export function lowerBindingPattern(
         propName === null && ts.isComputedPropertyName(prop)
           ? runtimeKeyPatternRead(lowerer, prop.expression, srcRef(), out, loc)
           : null;
-      if (propName === null && runtimeRead === null) {
-        lowerer.unsupported(
-          "SC1031",
-          el,
-          "destructuring with computed keys that do not fold to one property name",
-        );
+      if (propName === null) {
+        if (runtimeRead?.kind !== "dynKeyGet") {
+          lowerer.unsupported(
+            "SC1031",
+            el,
+            "destructuring with computed keys that do not fold to one property name",
+          );
+        }
+        // Reuse the saved ToPropertyKey result, including symbol identity.
+        if (restLoc) keys.push(runtimeRead.key);
+      } else if (restLoc) {
+        keys.push(lowerer.coerceToExpected(strLit(propName, restLoc), DYN));
       }
       let value: IrExpr = runtimeRead ?? {
         kind: "dynKeyGet",

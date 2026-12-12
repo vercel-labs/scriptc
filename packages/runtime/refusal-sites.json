@@ -2136,12 +2136,6 @@
   "code": "SC2020"
  },
  {
-  "file": "scr_util_style.c",
-  "function": "scr_util_style_text",
-  "message": "util.styleText over native custom streams is not supported yet",
-  "code": "SC2020"
- },
- {
   "file": "scr_util_timing.c",
   "function": "ut_set_ref",
   "message": "util.throttle ref() and unref() after the throttled function is unreachable have no lowering",

@@ -24,6 +24,8 @@ static bool util_deep_refused(const char *kind) {
 
 static bool util_deep_equal(const ScrDyn *, const ScrDyn *, bool, const ScrDeepFrame *);
 
+static ScrDyn *util_deep_property_value(const ScrDyn *owner, const ScrDynProp *prop);
+
 static size_t util_deep_key_count(const ScrDyn *table) {
   size_t count = 0;
   if (table) for (size_t i = 0; i < scr_dyn_obj_count(table); i++) count += scr_dyn_obj_prop_at(table, i).enumerable;
@@ -39,60 +41,159 @@ static bool util_deep_same_keys(const ScrDyn *a, const ScrDyn *b) {
   return true;
 }
 
+/* The constructor an ordinary object's chain implies: Node answers the
+ * intrinsic Object, which the runtime's interned value names when the program
+ * links the unit that interns it, and Object.prototype otherwise. */
+static ScrDyn *util_deep_object_constructor(void) {
+  if (scr_dyn_global_constructor_opt_hook) {
+    ScrDyn *interned = scr_dyn_global_constructor_opt_hook("Object");
+    if (interned) return interned;
+  }
+  return scr_dyn_object_prototype();
+}
+
+/* Node's constructor gate reads the first `constructor` member of the
+ * prototype chain with a Get, so an own accessor's getter runs with the value
+ * as `this`, and a chain that carries none answers its intrinsic. */
 static ScrDyn *util_deep_constructor(const ScrDyn *value) {
-  for (const ScrDyn *p = value; p; p = p->prototype) {
+  ScrDyn *held = NULL;
+  const ScrDyn *p = value, *last = value;
+  while (p) {
+    if (p->kind == SCR_DYN_TYPED_REF) {
+      ScrDyn *materialized = scr_dyn_typed_ref_materialize((ScrDyn *)p);
+      if (!materialized) { scr_dyn_release(held); return NULL; }
+      scr_dyn_release(held);
+      held = materialized;
+      p = materialized;
+    }
+    last = p;
     const ScrDyn *table = p->kind == SCR_DYN_OBJ ? p : p->kind == SCR_DYN_ARR ? p->v.arr.properties : NULL;
     if (table) for (size_t i = 0; i < scr_dyn_obj_count(table); i++) {
       ScrDynProp e = scr_dyn_obj_prop_at(table, i);
       if (e.key_len == 11 && !memcmp(e.key, "constructor", 11)) {
-        if (e.accessor) { util_deep_refused("an accessor constructor property"); return NULL; }
-        if (p == value && e.value->kind == SCR_DYN_FUNC) {
-          util_deep_refused("native own constructor functions"); return NULL;
-        }
-        return scr_dyn_retain(e.value);
+        ScrDyn *result = util_deep_property_value(value, &e);
+        scr_dyn_release(held);
+        return result;
       }
     }
-    if (!p->prototype) {
-      if (p->null_proto) return scr_dyn_retain(scr_dyn_undefined());
-      // Object.prototype is an internal identity token here; general
-      // Object.prototype reflection retains its existing native boundary.
-      return p->kind == SCR_DYN_ARR ? scr_dyn_array_constructor() : scr_dyn_object_prototype();
-    }
+    p = p->prototype;
   }
-  return scr_dyn_retain(scr_dyn_undefined());
+  ScrDyn *result = last->null_proto ? scr_dyn_retain(scr_dyn_undefined())
+    : last->kind == SCR_DYN_ARR ? scr_dyn_array_constructor() : util_deep_object_constructor();
+  scr_dyn_release(held);
+  return result;
 }
 
-static ScrDyn *util_deep_tag(const ScrDyn *value) {
-  bool has_symbols = false;
-  for (const ScrDyn *p = value; p; p = p->prototype) has_symbols |= p->symbol_properties != NULL;
-  if (!has_symbols) return scr_dyn_retain(scr_dyn_undefined());
-  ScrStr *name = scr_str_new("toStringTag", 11);
-  ScrSym *symbol = scr_sym_well_known(name);
-  ScrDyn *key = scr_dyn_new_symbol(symbol);
-  scr_str_release(name); scr_sym_release(symbol);
-  for (const ScrDyn *p = value; p; p = p->prototype) {
-    const ScrDyn *keys = p->symbol_keys;
-    if (!keys) continue;
-    for (size_t i = 0; i < keys->v.arr.len; i++) {
-      if (!scr_dyn_same_value(keys->v.arr.items[i], key)) continue;
-      // Node reads Symbol.toStringTag with a Get, so an accessor tag would
-      // run its getter, and its tag gates read it several times over, which
-      // this comparison does not reproduce. That one descriptor stays a
-      // refusal; an accessor for any other symbol takes part through the
-      // property check below.
-      const ScrDynEntry *tag = scr_dyn_own_symbol_entry(p, key);
-      if (tag && tag->accessor) {
-        scr_dyn_release(key);
-        util_deep_refused("a native accessor Symbol.toStringTag");
-        return NULL;
-      }
-      ScrDyn *result = scr_dyn_symbol_key_get(p, key, false);
-      scr_dyn_release(key);
-      return result;
-    }
+/* Whether the value owns a `constructor` property, which Node's gate reads
+ * with hasOwn: an accessor counts, and a data property answers without
+ * running code. */
+static bool util_deep_own_constructor(const ScrDyn *value) {
+  const ScrDyn *table = value->kind == SCR_DYN_OBJ ? value : value->kind == SCR_DYN_ARR ? value->v.arr.properties : NULL;
+  return table && scr_dyn_obj_get(table, "constructor", 11) != NULL;
+}
+
+/* Whether two constructor answers name the same constructor. Object.prototype
+ * is the identity token for the Object constructor, so a function whose own
+ * `prototype` is that token answers it too. */
+static bool util_deep_constructor_same(const ScrDyn *x, const ScrDyn *y) {
+  if (scr_dyn_strict_eq(x, y)) return true;
+  ScrDyn *token = scr_dyn_object_prototype();
+  const ScrDyn *other = NULL;
+  if (scr_dyn_strict_eq(x, token)) other = y;
+  else if (scr_dyn_strict_eq(y, token)) other = x;
+  bool same = false;
+  if (other && other->kind == SCR_DYN_FUNC && other->v.fn.name != NULL &&
+      !strcmp(other->v.fn.name, "Object")) {
+    ScrDyn *prototype = scr_dyn_obj_read(other, "prototype", 9);
+    same = prototype && !scr_exc_pending() && scr_dyn_strict_eq(prototype, token);
+    scr_dyn_release(prototype);
   }
-  scr_dyn_release(key);
-  return scr_dyn_retain(scr_dyn_undefined());
+  scr_dyn_release(token);
+  return same;
+}
+
+/* Whether a `constructor` value is one of the well-known constructors Node's
+ * gate compares by identity: a builtin carries its name and no source text. */
+static bool util_deep_well_known_constructor(const ScrDyn *value) {
+  static const char *const names[] = {
+    "Array", "ArrayBuffer", "BigInt", "BigInt64Array", "BigUint64Array", "Boolean", "Buffer",
+    "DataView", "Date", "Error", "Float16Array", "Float32Array", "Float64Array", "Function",
+    "Int16Array", "Int32Array", "Int8Array", "Map", "Number", "Object", "Promise", "RegExp",
+    "Set", "String", "Symbol", "Uint16Array", "Uint32Array", "Uint8Array", "Uint8ClampedArray",
+    "WeakMap", "WeakSet",
+  };
+  if (value->kind != SCR_DYN_FUNC || value->v.fn.name == NULL) return false;
+  if (scr_dyn_fn_source_text(value) != NULL) return false;
+  for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
+    if (!strcmp(value->v.fn.name, names[i])) return true;
+  return false;
+}
+
+/* Symbol.toStringTag through a Get, which runs an accessor's getter with the
+ * value as `this`. */
+static ScrDyn *util_deep_tag_get(const ScrDyn *value) {
+  const ScrDyn *key = scr_dyn_to_string_tag_symbol();
+  if (!key) return scr_dyn_retain(scr_dyn_undefined());
+  return scr_dyn_symbol_key_get(value, key, false);
+}
+
+/* The X in the "[object X]" string Object.prototype.toString answers: the tag
+ * when it is a string, and otherwise the value's built-in tag. */
+static ScrStr *util_deep_tag_string(const ScrDyn *value) {
+  ScrDyn *tag = util_deep_tag_get(value);
+  if (!tag) return NULL;
+  ScrStr *result = NULL;
+  if (tag->kind == SCR_DYN_STR) {
+    result = scr_str_retain(tag->v.str);
+  } else if (value->kind == SCR_DYN_ARR) {
+    result = scr_str_new("Array", 5);
+  } else {
+    ScrError *error = scr_errdyn_err_of(value);
+    if (error) scr_error_release(error);
+    const char *builtin = error ? "Error" : "Object";
+    result = scr_str_new(builtin, strlen(builtin));
+  }
+  scr_dyn_release(tag);
+  return result;
+}
+
+/* Node's tag gate for an ordinary object pair: the first side's tag is read
+ * three times, or four when both sides answer one, and the second side's once
+ * or twice. A pair of undefined tags compares the "[object X]" strings instead,
+ * and a getter that throws leaves the exception pending. */
+static bool util_deep_tag_gate(const ScrDyn *a, const ScrDyn *b, bool *same) {
+  ScrDyn *first = util_deep_tag_get(a);
+  if (!first) return false;
+  scr_dyn_release(first);
+  ScrStr *tag_a = util_deep_tag_string(a);
+  if (!tag_a) return false;
+  ScrDyn *third = util_deep_tag_get(a);
+  bool ok = third != NULL;
+  *same = false;
+  if (ok && third->kind != SCR_DYN_UNDEF) {
+    ScrDyn *tag_b = util_deep_tag_get(b);
+    ok = tag_b != NULL;
+    if (ok && tag_b->kind != SCR_DYN_UNDEF) {
+      ScrDyn *x = util_deep_tag_get(a);
+      ScrDyn *y = x ? util_deep_tag_get(b) : NULL;
+      ok = x && y && !scr_exc_pending();
+      *same = ok && scr_dyn_strict_eq(x, y);
+      scr_dyn_release(x);
+      scr_dyn_release(y);
+    } else if (ok) {
+      ScrStr *tag_b_string = util_deep_tag_string(b);
+      ok = tag_b_string != NULL;
+      if (ok) { *same = scr_str_eq(tag_a, tag_b_string); scr_str_release(tag_b_string); }
+    }
+    scr_dyn_release(tag_b);
+  } else if (ok) {
+    ScrStr *tag_b_string = util_deep_tag_string(b);
+    ok = tag_b_string != NULL;
+    if (ok) { *same = scr_str_eq(tag_a, tag_b_string); scr_str_release(tag_b_string); }
+  }
+  scr_dyn_release(third);
+  scr_str_release(tag_a);
+  return ok && !scr_exc_pending();
 }
 
 /* Node's keyCheck reads each corresponding property through a Get
@@ -235,36 +336,43 @@ static bool util_deep_handle_known(const ScrDyn *d) {
 static bool util_deep_same_constructor(const ScrDyn *a, const ScrDyn *b) {
   ScrDyn *x = util_deep_constructor(a);
   ScrDyn *y = !scr_exc_pending() ? util_deep_constructor(b) : NULL;
-  bool same = !scr_exc_pending() && scr_dyn_same_value(x, y);
+  bool same = x && y && !scr_exc_pending() && util_deep_constructor_same(x, y);
   scr_dyn_release(x);
   scr_dyn_release(y);
   return same;
 }
 
-/* Node's strict-mode gate for object values (objectComparisonStart): an
- * object whose `constructor` is inherited compares that value with the
- * other side's, and one that carries its own `constructor` compares the
- * two prototypes instead. Errors run through this gate before their
- * error-specific checks, so a TypeError renamed to "Error" still differs
- * from an Error, and an Error subclass instance from a plain Error. */
+/* Node's strict-mode gate for object values (objectComparisonStart): a
+ * well-known constructor, or a defined one the first side does not own, is
+ * compared with the other side's, and any other object compares its two
+ * prototypes instead. */
 static bool util_deep_strict_gate(const ScrDyn *a, const ScrDyn *b) {
   ScrDyn *x = util_deep_constructor(a);
-  ScrDyn *y = !scr_exc_pending() ? util_deep_constructor(b) : NULL;
-  const ScrDyn *table = a->kind == SCR_DYN_OBJ ? a : a->v.arr.properties;
-  bool inherited = !table || !scr_dyn_obj_get(table, "constructor", 11);
-  bool compare_constructor = !scr_exc_pending() && x->kind != SCR_DYN_UNDEF && inherited;
-  bool same = compare_constructor && scr_dyn_same_value(x, y);
-  scr_dyn_release(x);
-  scr_dyn_release(y);
-  if (scr_exc_pending()) return false;
-  if (!compare_constructor) {
-    x = scr_dyn_get_prototype((ScrDyn *)a);
-    y = !scr_exc_pending() ? scr_dyn_get_prototype((ScrDyn *)b) : NULL;
-    same = !scr_exc_pending() && scr_dyn_same_value(x, y);
+  bool compare_constructor = x && !scr_exc_pending() && util_deep_well_known_constructor(x);
+  if (x && !compare_constructor && !scr_exc_pending()) {
     scr_dyn_release(x);
-    scr_dyn_release(y);
+    x = util_deep_constructor(a);
+    compare_constructor = x && !scr_exc_pending() && x->kind != SCR_DYN_UNDEF &&
+      !util_deep_own_constructor(a);
   }
-  return same;
+  bool same = false;
+  if (x && !scr_exc_pending()) {
+    if (compare_constructor) {
+      scr_dyn_release(x);
+      x = util_deep_constructor(a);
+      ScrDyn *y = x && !scr_exc_pending() ? util_deep_constructor(b) : NULL;
+      same = x && y && !scr_exc_pending() && util_deep_constructor_same(x, y);
+      scr_dyn_release(y);
+    } else {
+      ScrDyn *pa = scr_dyn_get_prototype((ScrDyn *)a);
+      ScrDyn *pb = pa && !scr_exc_pending() ? scr_dyn_get_prototype((ScrDyn *)b) : NULL;
+      same = pa && pb && !scr_exc_pending() && scr_dyn_same_value(pa, pb);
+      scr_dyn_release(pa);
+      scr_dyn_release(pb);
+    }
+  }
+  scr_dyn_release(x);
+  return same && !scr_exc_pending();
 }
 
 static size_t util_deep_live_entries(const ScrMap *m) {
@@ -502,13 +610,9 @@ static bool util_deep_date_arm(const ScrDyn *a, const ScrDyn *b, bool skip,
 }
 
 /* Node's error arm: two errors match when their name and message match,
- * their `cause` presence and value match, AggregateError's `errors` lists
- * match, and their own enumerable properties match (the stack never takes
- * part). The strict constructor gate runs first, before any error slot is
- * read, as Node's objectComparisonStart orders it: an Error subclass
- * instance never matches a plain Error, and a renamed built-in keeps its
- * own constructor. `frame` carries the pair so a cause that points back
- * terminates. */
+ * their `cause` presence and value match, and AggregateError's `errors` lists
+ * match (the stack never takes part). `frame` carries the pair so a cause that
+ * points back terminates. */
 static bool util_deep_error_arm(const ScrDyn *a, const ScrDyn *b, bool skip,
                                 const ScrDeepFrame *parent) {
   if (a->kind != SCR_DYN_OBJ || b->kind != SCR_DYN_OBJ) return false;
@@ -517,11 +621,6 @@ static bool util_deep_error_arm(const ScrDyn *a, const ScrDyn *b, bool skip,
   if (!ea || !eb) {
     if (ea) scr_error_release(ea);
     if (eb) scr_error_release(eb);
-    return false;
-  }
-  if (!skip && !util_deep_strict_gate(a, b)) {
-    scr_error_release(ea);
-    scr_error_release(eb);
     return false;
   }
   if (scr_exc_pending()) {
@@ -591,6 +690,25 @@ static bool util_deep_equal(const ScrDyn *a, const ScrDyn *b, bool skip,
   if (scr_dyn_same_value(a, b)) return true;
   if (a->kind == SCR_DYN_PROXY || b->kind == SCR_DYN_PROXY)
     return util_deep_refused("native Proxy values");
+
+  /* Node's objectComparisonStart order: the constructor gate first, then an
+   * array's brand and length, then the Symbol.toStringTag gate. */
+  bool both_objects = (a->kind == SCR_DYN_OBJ || a->kind == SCR_DYN_ARR) &&
+    (b->kind == SCR_DYN_OBJ || b->kind == SCR_DYN_ARR);
+  if (both_objects) {
+    if (!skip && !util_deep_strict_gate(a, b)) return false;
+    bool same;
+    if (a->kind == SCR_DYN_ARR) {
+      if (b->kind != SCR_DYN_ARR || a->v.arr.len != b->v.arr.len) return false;
+      ScrDyn *x = util_deep_tag_get(a);
+      ScrDyn *y = x && !scr_exc_pending() ? util_deep_tag_get(b) : NULL;
+      same = x && y && !scr_exc_pending() && scr_dyn_strict_eq(x, y);
+      scr_dyn_release(x); scr_dyn_release(y);
+    } else if (!util_deep_tag_gate(a, b, &same)) {
+      return false;
+    }
+    if (!same) return false;
+  }
 
   if (a->kind == SCR_DYN_TYPED_REF || b->kind == SCR_DYN_TYPED_REF) {
     const ScrDyn *inputs[] = { a, b };
@@ -668,30 +786,13 @@ static bool util_deep_equal(const ScrDyn *a, const ScrDyn *b, bool skip,
   }
   if (a->kind != b->kind) return false;
   if (a->kind != SCR_DYN_OBJ && a->kind != SCR_DYN_ARR && a->kind != SCR_DYN_BYTES) return false;
-  if (!skip) {
-    if (a->kind == SCR_DYN_BYTES) {
-      if (a->buffer != b->buffer || a->prototype != b->prototype) return false;
-      /* Node's tag gate reads a typed array's Symbol.toStringTag, which a
-       * DataView does not have, so a DataView never matches a numeric typed
-       * array of the same width even when their bytes agree. */
-      if (a->v.bytes->is_data_view != b->v.bytes->is_data_view) return false;
-    } else if (!util_deep_strict_gate(a, b)) {
-      return false;
-    }
+  if (!skip && a->kind == SCR_DYN_BYTES) {
+    if (a->buffer != b->buffer || a->prototype != b->prototype) return false;
+    /* Node's tag gate reads a typed array's Symbol.toStringTag, which a
+     * DataView does not have, so a DataView never matches a numeric typed
+     * array of the same width even when their bytes agree. */
+    if (a->v.bytes->is_data_view != b->v.bytes->is_data_view) return false;
   }
-  if (a->kind != SCR_DYN_BYTES) {
-    ScrDyn *x = util_deep_tag(a);
-    ScrDyn *y = !scr_exc_pending() ? util_deep_tag(b) : NULL;
-    bool same = !scr_exc_pending() && scr_dyn_strict_eq(x, y);
-    if (!same && !scr_exc_pending() && a->kind == SCR_DYN_OBJ &&
-        (x->kind == SCR_DYN_UNDEF || y->kind == SCR_DYN_UNDEF)) {
-      const ScrDyn *tag = x->kind == SCR_DYN_UNDEF ? y : x;
-      same = tag->kind != SCR_DYN_STR || (tag->v.str->len == 6 && !memcmp(tag->v.str->data, "Object", 6));
-    }
-    scr_dyn_release(x); scr_dyn_release(y);
-    if (!same) return false;
-  }
-  if (a->kind == SCR_DYN_ARR && a->v.arr.len != b->v.arr.len) return false;
   if (a->kind == SCR_DYN_BYTES) {
     const ScrBytes *x = a->v.bytes, *y = b->v.bytes;
     if (x->elem != y->elem || x->len != y->len) return false;

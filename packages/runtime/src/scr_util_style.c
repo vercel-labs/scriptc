@@ -179,23 +179,83 @@ static bool util_style_env_nonempty(const char *name) {
   return value && *value;
 }
 
-/* Node recognizes structural stream implementations as well as branded
- * instances. Keep that valid shape outside the native stdio boundary. */
-static bool util_style_custom_stream(const ScrDyn *stream) {
-  static const char *const keys[] = { "_readableState", "_writableState", "write", "on", "pipe", "pipeThrough", "getReader", "cancel", "getWriter", "abort" };
-  ScrDyn *members[sizeof keys / sizeof keys[0]] = {0};
-  bool result = false;
-  for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++) {
-    members[i] = util_style_member(stream, keys[i]);
-    if (!members[i] || scr_exc_pending()) goto done;
-  }
-  result = scr_dyn_truthy(members[0]) || scr_dyn_truthy(members[1]) ||
-    (members[3]->kind == SCR_DYN_FUNC && (members[2]->kind == SCR_DYN_FUNC || members[4]->kind == SCR_DYN_FUNC)) ||
-    (members[5]->kind == SCR_DYN_FUNC && members[6]->kind == SCR_DYN_FUNC && members[7]->kind == SCR_DYN_FUNC) ||
-    (members[8]->kind == SCR_DYN_FUNC && members[9]->kind == SCR_DYN_FUNC);
-done:
-  for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++) scr_dyn_release(members[i]);
+/* One member read of a stream candidate, as Node's shape predicates read it. */
+static ScrDyn *util_style_stream_member(const ScrDyn *stream, const char *key) {
+  return util_style_member(stream, key);
+}
+
+/* `typeof stream[key] === 'function'`, or -1 with the exception pending. */
+static int util_style_stream_calls(const ScrDyn *stream, const char *key) {
+  ScrDyn *value = util_style_stream_member(stream, key);
+  if (!value) return -1;
+  int result = value->kind == SCR_DYN_FUNC ? 1 : 0;
+  scr_dyn_release(value);
   return result;
+}
+
+/* Node's isNodeStream: the two state members first, then write/on and
+ * pipe/on, stopping at the first answer. */
+static int util_style_node_stream(const ScrDyn *stream) {
+  static const char *const states[] = { "_readableState", "_writableState" };
+  for (size_t i = 0; i < sizeof states / sizeof states[0]; i++) {
+    ScrDyn *state = util_style_stream_member(stream, states[i]);
+    if (!state) return -1;
+    bool present = scr_dyn_truthy(state);
+    scr_dyn_release(state);
+    if (present) return 1;
+  }
+  static const char *const pairs[][2] = { { "write", "on" }, { "pipe", "on" } };
+  for (size_t i = 0; i < sizeof pairs / sizeof pairs[0]; i++) {
+    int first = util_style_stream_calls(stream, pairs[i][0]);
+    if (first < 0) return -1;
+    if (!first) continue;
+    int second = util_style_stream_calls(stream, pairs[i][1]);
+    if (second < 0) return -1;
+    if (second) return 1;
+  }
+  return 0;
+}
+
+/* Node's isReadableStream and isWritableStream: the Node-stream test first,
+ * then the interface's methods in order. */
+static int util_style_web_stream(const ScrDyn *stream, bool readable) {
+  int node = util_style_node_stream(stream);
+  if (node < 0) return -1;
+  if (node) return 0;
+  static const char *const readable_keys[] = { "pipeThrough", "getReader", "cancel" };
+  static const char *const writable_keys[] = { "getWriter", "abort" };
+  const char *const *keys = readable ? readable_keys : writable_keys;
+  size_t count = readable ? sizeof readable_keys / sizeof readable_keys[0]
+                          : sizeof writable_keys / sizeof writable_keys[0];
+  for (size_t i = 0; i < count; i++) {
+    int callable = util_style_stream_calls(stream, keys[i]);
+    if (callable < 0) return -1;
+    if (!callable) return 0;
+  }
+  return 1;
+}
+
+/* Whether a native handle is one of the runtime's streams. Node's shape test
+ * cannot read a handle's members, so a handle of any other kind is the
+ * ERR_INVALID_ARG_TYPE Node raises for a value that is not a stream. */
+static bool util_style_handle_stream(const ScrDyn *stream) {
+  if (stream->kind != SCR_DYN_HANDLE) return false;
+  switch (stream->v.handle.tag) {
+    case SCR_DYNH_STDIO:
+    case SCR_DYNH_NET_SOCKET:
+    case SCR_DYNH_NET_BOUND_SOCKET:
+    case SCR_DYNH_HTTP_REQ:
+    case SCR_DYNH_HTTP_RES:
+    case SCR_DYNH_HTTP_CLIENT:
+    case SCR_DYNH_H2_STREAM:
+    case SCR_DYNH_WEB_STREAM:
+    case SCR_DYNH_WEB_WRITABLE:
+    case SCR_DYNH_WS_READABLE:
+    case SCR_DYNH_WS_WRITABLE:
+      return true;
+    default:
+      return false;
+  }
 }
 
 /* styleText only needs the color/no-color distinction, rather than the
@@ -288,6 +348,50 @@ bool scr_util_terminal_colors(void) {
   return colorterm && *colorterm;
 }
 
+/* `value > 2` with the relational comparison's coercions, the test Node's
+ * shouldColorize applies to a stream's getColorDepth answer. */
+static bool util_style_above_two(const ScrDyn *value) {
+  ScrStr *operation = scr_str_new(">", 1);
+  ScrDyn *two = scr_dyn_new_num(2);
+  bool result = scr_dyn_compare(value, two, operation);
+  scr_dyn_release(two); scr_str_release(operation);
+  return result && !scr_exc_pending();
+}
+
+/* Node's internal/util/colors shouldColorize: FORCE_COLOR decides from the
+ * environment alone, and otherwise the stream's own isTTY and getColorDepth
+ * answer, read in Node's order. */
+static bool util_style_should_colorize(const ScrDyn *stream) {
+  if (scr_getenv("FORCE_COLOR")) return scr_util_terminal_colors();
+  ScrDyn *tty = util_style_stream_member(stream, "isTTY");
+  if (!tty) return false;
+  bool on = scr_dyn_truthy(tty);
+  scr_dyn_release(tty);
+  if (!on || scr_exc_pending()) return false;
+  ScrDyn *depth = util_style_stream_member(stream, "getColorDepth");
+  if (!depth) return false;
+  bool colorize = true;
+  if (depth->kind == SCR_DYN_FUNC) {
+    scr_dyn_release(depth);
+    depth = util_style_stream_member(stream, "getColorDepth");
+    if (!depth) return false;
+    if (depth->kind != SCR_DYN_FUNC) {
+      static const char message[] = "stream.getColorDepth is not a function";
+      scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
+      scr_dyn_release(depth);
+      return false;
+    }
+    ScrDyn *answer = NULL;
+    scr_dyn_this_push_dyn(stream);
+    answer = scr_dyn_call(depth, NULL, 0, "getColorDepth");
+    scr_dyn_this_pop();
+    colorize = answer && !scr_exc_pending() && util_style_above_two(answer);
+    scr_dyn_release(answer);
+  }
+  scr_dyn_release(depth);
+  return colorize && !scr_exc_pending();
+}
+
 ScrStr *scr_util_style_text(const ScrDyn *format, const ScrDyn *text, const ScrDyn *options) {
   ScrDyn *validate = util_style_member(options, "validateStream");
   if (!validate) return NULL;
@@ -328,12 +432,13 @@ ScrStr *scr_util_style_text(const ScrDyn *format, const ScrDyn *text, const ScrD
     if (validate->v.b) {
       stream = util_style_member(options, "stream");
       if (!stream) goto done;
-      if (stream->kind == SCR_DYN_TYPED_REF && !strncmp(stream->v.typed_ref.type_key, "record:", 7)) {
+      if (stream->kind == SCR_DYN_TYPED_REF) {
         ScrDyn *native = util_style_view(stream);
         scr_dyn_release(stream); stream = native;
         if (!stream) goto done;
       }
       double fd = 1;
+      bool stdio = true;
       if (stream->kind != SCR_DYN_UNDEF && stream->kind != SCR_DYN_NULL) {
         if (stream->kind == SCR_DYN_HANDLE && stream->v.handle.tag == SCR_DYNH_STDIO) {
           ScrStr *key = scr_str_new("fd", 2);
@@ -341,17 +446,32 @@ ScrStr *scr_util_style_text(const ScrDyn *format, const ScrDyn *text, const ScrD
           scr_str_release(key);
           if (!value) goto done;
           fd = value->v.num; scr_dyn_release(value);
-        } else if (stream->kind == SCR_DYN_HANDLE || stream->kind == SCR_DYN_TYPED_REF ||
-                   (stream->kind == SCR_DYN_OBJ && util_style_custom_stream(stream))) {
-          static const char message[] = "util.styleText over native custom streams is not supported yet";
-          scr_throw_error_msg_code(SCR_ERR_TYPE, message, sizeof message - 1, "SC2020"); goto done;
+        } else if (stream->kind == SCR_DYN_HANDLE) {
+          if (!util_style_handle_stream(stream)) {
+            scr_dyn_arg_type_fail("stream", "an instance of ReadableStream, WritableStream, or Stream", stream);
+            goto done;
+          }
+          stdio = false;
+          colorize = scr_getenv("FORCE_COLOR") ? scr_util_terminal_colors() : false;
+        } else if (stream->kind == SCR_DYN_OBJ) {
+          int readable = util_style_web_stream(stream, true);
+          int writable = readable == 0 ? util_style_web_stream(stream, false) : 0;
+          int node = readable == 0 && writable == 0 ? util_style_node_stream(stream) : 0;
+          if (readable < 0 || writable < 0 || node < 0) goto done;
+          if (!readable && !writable && !node) {
+            scr_dyn_arg_type_fail("stream", "an instance of ReadableStream, WritableStream, or Stream", stream);
+            goto done;
+          }
+          stdio = false;
+          colorize = util_style_should_colorize(stream);
         } else {
           if (scr_exc_pending()) goto done;
           scr_dyn_arg_type_fail("stream", "an instance of ReadableStream, WritableStream, or Stream", stream); goto done;
         }
       }
-      colorize = scr_getenv("FORCE_COLOR") ? scr_util_terminal_colors() :
+      if (stdio) colorize = scr_getenv("FORCE_COLOR") ? scr_util_terminal_colors() :
         scr_process_is_tty(fd) && scr_util_terminal_colors();
+      if (scr_exc_pending()) goto done;
     }
   }
   scr_dyn_release(view); view = util_style_view(format);

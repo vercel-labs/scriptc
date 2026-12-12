@@ -51,7 +51,8 @@ The same protocol runs for a function of a statically typed callback-last signat
 The wrapper does not report Node's DEP0174 warning when the original returns a promise.
 
 `util.styleText` supports standard formats and aliases, `#RGB` and `#RRGGBB` hex colors, arrays of formats, nested ANSI resets, and explicit color enabling with `{ validateStream: false }`.
-Native calls accept standard process streams; custom native streams and mutations to `util.inspect.colors` remain unsupported.
+Native calls colorize for a standard process stream by its file descriptor, and for a custom stream object by the stream's own `isTTY` and `getColorDepth`, or by `FORCE_COLOR` alone when it is set.
+Mutations to `util.inspect.colors` remain unsupported.
 
 `util.inherits` links the prototypes of constructor functions, and `util.deprecate`, `util.callbackify`, and `util.debuglog` return native function values that forward receivers and arguments.
 In JavaScript, a constructor function can inherit from `EventEmitter`, the legacy `Stream` constructor, or a stream class through `util.inherits` or `Object.setPrototypeOf`.
@@ -74,7 +75,9 @@ Its `%s` refuses functions and objects with symbol-keyed members, and object arg
 Its optional third argument skips prototype and constructor comparisons.
 An own enumerable accessor property takes part by the value its getter answers, run once with the object as `this`, and a throwing getter's error reaches the caller.
 A detached ArrayBuffer compared with a buffer that also reports length 0 throws a `TypeError`, as Node does.
-Opaque proxies, own enumerable `constructor` values, an accessor `constructor`, and an accessor `Symbol.toStringTag` remain refused.
+The constructor gate and the `Symbol.toStringTag` gate read those members through a Get, so an accessor runs its getter with the object as `this` and a throwing getter reaches the caller.
+A pair with a native built-in handle, a typed array or a class view on either side settles the value's kind first, so those members are read only when both sides are ordinary objects or arrays.
+Opaque proxies remain refused.
 
 Synchronous and promise filesystem APIs with trailing arguments that affect behavior remain call-only.
 This includes writers, open, directory creation/removal, metadata readers, and directory readers.

@@ -1316,20 +1316,12 @@ class Observations {
     return null;
   }
 
-  /** Record fields that `%builtin.members` snapshots as data values rather than
-   * live `dynInvoke` method closures. */
+  /** Record fields whose value or presence `%builtin.members` snapshots at
+   * projection time (everything except required live `dynInvoke` methods). */
   private snapshotDataFieldNames(type: IrType & { kind: "record" }): string[] {
     const names: string[] = [];
     for (const field of this.lowerer.shapes.get(type.shapeId)?.fields ?? []) {
       if (field.type.kind === "func") continue;
-      if (field.type.kind === "union") {
-        const arms = this.lowerer.unions.get(field.type.unionId)?.arms ?? [];
-        if (
-          arms.some((arm) => arm.kind === "func") &&
-          arms.every((arm) => arm.kind === "func" || arm.kind === "undefinedT")
-        )
-          continue;
-      }
       names.push(field.name);
     }
     return names;

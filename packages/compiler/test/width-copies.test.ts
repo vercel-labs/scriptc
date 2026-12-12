@@ -315,6 +315,14 @@ test("builtin handle projections report SC6001 when observed and stay silent whe
     { kind: "objWidth", depth: "value", aliasable: true, observed: null },
   ]);
   expect(methodOnlyHandle.warnings).toEqual([]);
+
+  const optionalMethodPresence = facts(
+    `const raw = process.stderr;\nconst view: { write?(chunk: string): void } = raw;\nconst t: any = raw;\nt.write = undefined;\nconsole.log(view.write === undefined);`,
+  );
+  expect(optionalMethodPresence.facts).toEqual([
+    { kind: "objWidth", depth: "value", aliasable: true, observed: "untyped" },
+  ]);
+  expect(optionalMethodPresence.warnings).toHaveLength(1);
 });
 
 test("native host object structural views keep one object with no width copy or SC6001", () => {

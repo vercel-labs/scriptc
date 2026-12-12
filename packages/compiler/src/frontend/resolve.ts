@@ -518,10 +518,12 @@ const JS_REQUIRE_CONDITIONS = new Set(["require", "default", SCRIPTC_CONDITION])
 const RUNTIME_IMPORT_CONDITIONS = new Set(["import", "node", "default", SCRIPTC_CONDITION]);
 
 /** package.json "exports" lookup: exact subpath keys, then '*' patterns
- * (longest literal prefix wins), condition objects matched against the
- * supplied set in object-key order (a scriptc entry first, behind a types
- * entry the set matches), arrays first-resolvable. Returns the
- * target path relative to the package directory, or null. */
+ * ranked by Node's PATTERN_KEY_COMPARE (longest literal prefix wins, an equal
+ * prefix breaks toward the longer key, and a key holding more than one '*'
+ * matches nothing), condition objects matched against the supplied set in
+ * object-key order (a scriptc entry first, behind a types entry the set
+ * matches), arrays first-resolvable. Returns the target path relative to the
+ * package directory, or null. */
 export function resolveExports(
   exports: unknown,
   subpath: string,
@@ -568,14 +570,18 @@ export function resolveExports(
     let best: { key: string; prefix: string; suffix: string } | null = null;
     for (const key of keys) {
       const star = key.indexOf("*");
-      if (star < 0) continue;
+      // Node's PACKAGE_EXPORTS_RESOLVE only treats a key with a single '*'
+      // as a pattern (PATTERN_KEY_COMPARE's lastIndexOf check).
+      if (star < 0 || key.lastIndexOf("*") !== star) continue;
       const prefix = key.slice(0, star);
       const suffix = key.slice(star + 1);
       if (
         subpath.startsWith(prefix) &&
         subpath.length >= prefix.length + suffix.length &&
         subpath.endsWith(suffix) &&
-        (!best || prefix.length > best.prefix.length)
+        (!best ||
+          prefix.length > best.prefix.length ||
+          (prefix.length === best.prefix.length && key.length > best.key.length))
       ) {
         best = { key, prefix, suffix };
       }

@@ -2282,16 +2282,18 @@ export function lowerFsDescriptorCall(
           : dynUndefinedExpr(at);
       const unitSlot = lowerer.declareHiddenLocal("%fsArg", DYN);
       statements.push({ kind: "varDecl", localId: unitSlot.id, init: boxed, loc: at });
-      const unitKey = withoutParenthesesTypeWrappers(node);
-      if (!saved.has(unitKey)) saved.set(unitKey, lowerer.stagedArguments.get(unitKey));
-      lowerer.stagedArguments.set(unitKey, { localId: unitSlot.id, type: DYN });
+      for (const unitKey of [node, withoutParenthesesTypeWrappers(node)]) {
+        if (!saved.has(unitKey)) saved.set(unitKey, lowerer.stagedArguments.get(unitKey));
+        lowerer.stagedArguments.set(unitKey, { localId: unitSlot.id, type: DYN });
+      }
       return varRef(unitSlot.id, DYN, at);
     }
     const slot = lowerer.declareHiddenLocal("%fsArg", lowered.type);
     statements.push({ kind: "varDecl", localId: slot.id, init: lowered, loc: locOf(node) });
-    const key = withoutParenthesesTypeWrappers(node);
-    if (!saved.has(key)) saved.set(key, lowerer.stagedArguments.get(key));
-    lowerer.stagedArguments.set(key, { localId: slot.id, type: lowered.type });
+    for (const key of [node, withoutParenthesesTypeWrappers(node)]) {
+      if (!saved.has(key)) saved.set(key, lowerer.stagedArguments.get(key));
+      lowerer.stagedArguments.set(key, { localId: slot.id, type: lowered.type });
+    }
     return varRef(slot.id, lowered.type, loc);
   };
   const restore = (): void => {
@@ -2347,10 +2349,12 @@ export function lowerFsDescriptorCall(
     first,
     () => {
       if (third !== undefined)
-        return member === "appendFileSync"
-          ? lowerFsAppendOptionsCall(lowerer, expr, loc)
-          : (lowerFsSyncWriteOptionsCall(lowerer, expr, loc, member) ??
-              lowerFsWriteOptionsCall(lowerer, expr, loc, false));
+        return (
+          lowerFsSyncWriteOptionsCall(lowerer, expr, loc, member) ??
+          (member === "appendFileSync"
+            ? lowerFsAppendOptionsCall(lowerer, expr, loc)
+            : lowerFsWriteOptionsCall(lowerer, expr, loc, false))
+        );
       const lowered = lowerFsWriteBytesCall(lowerer, expr, bi, loc);
       if (lowered) return lowered;
       const path = lowerFsPath(lowerer, first);
@@ -2366,6 +2370,7 @@ export function lowerFsDescriptorCall(
     },
     (value) => {
       const written = data === null ? dynUndefinedExpr(loc) : asDyn(data);
+      const writtenOptions = options !== null ? asDyn(options) : dynUndefinedExpr(loc);
       if (inertOptions)
         return {
           kind: "libCall",
@@ -2377,12 +2382,7 @@ export function lowerFsDescriptorCall(
       return {
         kind: "libCall",
         fn: "fs.writeFdOptionsDyn",
-        args: [
-          value,
-          written,
-          options === null ? dynUndefinedExpr(loc) : asDyn(options),
-          strLit(member, loc),
-        ],
+        args: [value, written, writtenOptions, strLit(member, loc)],
         type: VOID,
         loc,
       };
@@ -2390,7 +2390,7 @@ export function lowerFsDescriptorCall(
     undefined,
     () => {
       data = stage(args[1]);
-      options = stage(third);
+      options = inertOptions ? null : stageFsOptionsValue(lowerer, third, stage);
       return { statements, restore };
     },
   );
@@ -2550,6 +2550,27 @@ export function lowerFsAppendOptionsCall(
 /** ts.CheckFlags.Readonly — the property symbol's readonly bit, the same
  * test decl-projection.ts makes for a projected declaration. */
 const READONLY_CHECK_FLAG = 8;
+
+/** Stage an options value before the descriptor branch, and for an object
+ * literal its property values first, so the record is built from those locals
+ * and the path lowering reads the same single evaluation of each. */
+function stageFsOptionsValue(
+  lowerer: Lowerer,
+  node: ts.Expression | undefined,
+  stage: (value: ts.Expression) => IrExpr | null,
+): IrExpr | null {
+  if (node === undefined) return null;
+  const literal = optionsLiteralOf(lowerer, node);
+  if (literal !== null) {
+    for (const property of literal.properties.nodes) {
+      if (ts.isPropertyAssignment(property)) stage(property.initializer);
+      else if (ts.isShorthandPropertyAssignment(property) && ts.isIdentifier(property.name))
+        stage(property.name);
+      else if (ts.isSpreadAssignment(property)) stage(property.expression);
+    }
+  }
+  return stage(node);
+}
 
 /** The object literal behind a write options argument: the literal
  * itself, or the initializer of the const binding that holds it (through

@@ -430,7 +430,8 @@ bool scr_stream_readable_object_entries(ScrStream *s);
 /* The same step resolving with an iterator result ({ value, done }). */
 ScrPromise *scr_stream_next_result_dyn(ScrStream *s);
 /* readable.iterator([options]) (scr_stream_iterator.c): the async iterator
- * over the readable's chunks, +1. */
+ * over the readable's chunks, +1. destroyOnReturn is the frontend's literal
+ * answer; a checked-dynamic options object is read when iteration completes. */
 struct ScrDyn *scr_stream_iterator(ScrStream *s, bool destroy_on_return);
 /* The same for a checked-dynamic receiver, validating the options. */
 /* Installed by the iterator unit (scr_stream_iterator.c) so the stream unit's

@@ -1176,14 +1176,23 @@ class ModuleScanner {
       this.add("R1.4", "loader-hook", `'${resolved}()'`, call);
       return;
     }
-    // prototype mutation
+    // Prototype mutation through the call forms is not an island reason
+    // when the target is program data: the dynamic object model carries a
+    // replaced prototype on functions, plain objects, class instances and
+    // arrays (the transpiled-Error idiom included), and reads, writes,
+    // enumeration, accessors and instanceof observe it as Node does. A
+    // target rooted at a builtin mutates the runtime's own objects —
+    // Object.setPrototypeOf(Array.prototype, …) must behave the way the
+    // island answers — so that target stays an island reason, as do the
+    // `__proto__` write forms below.
     if (
       (text === "Object.setPrototypeOf" && this.isGlobal("Object")) ||
       (text === "Reflect.setPrototypeOf" && this.isGlobal("Reflect"))
     ) {
-      // The transpiled-Error idiom `Object.setPrototypeOf(this, …)` stays.
-      if (first !== undefined && first.kind !== ts.SyntaxKind.ThisKeyword)
-        this.add("R2.2", "prototype-write", `'${text}()'`, call);
+      const target = first === undefined ? undefined : stripWrappers(first);
+      if (target !== undefined && this.patchesBuiltinValue(target)) {
+        this.add("R2.2", "prototype-write", `'${text}()' on a builtin`, call);
+      }
       return;
     }
     // defineProperty outside the module object and interop helpers
@@ -1211,14 +1220,16 @@ class ModuleScanner {
       // property the compiler's object model holds: a literal passed here
       // becomes a checked-dynamic object, an instance keeps it in its
       // property bag, and a constructor function's prototype is a live
-      // object. Two targets stay outside that model: a class's own
-      // prototype, whose members are laid out at compile time, and a
+      // object. A class's own prototype is in the model too: this scan runs
+      // only on JavaScript modules, whose classes lower to dynamic objects
+      // with live prototypes, so a definition there lands like any other
+      // property write. The target that stays outside the model is a
       // builtin's, which every module sharing the builtin observes.
       if (
         target !== undefined &&
         !this.isModuleObject(target) &&
         !this.inInteropHelper(call) &&
-        (this.isClassPrototypeTarget(target) || this.patchesBuiltinValue(target))
+        this.patchesBuiltinValue(target)
       )
         this.add("R2.3", "define-property", `'${text}()'`, call);
       return;
@@ -1306,7 +1317,11 @@ class ModuleScanner {
     if (name === "Function" && this.isGlobal("Function")) {
       this.visitFunctionConstructor(node, node.arguments?.nodes ?? []);
     } else if (name === "Proxy" && !this.declared.has("Proxy")) {
-      this.add("R2.5", "proxy", "new Proxy()", node);
+      // Native proxies lower in the object model: the data traps (get,
+      // set, has, deleteProperty) and apply run as Node does, and the
+      // shapes the runtime cannot represent (the construct trap,
+      // non-plain descriptors) fence at the use site like any other
+      // unsupported feature rather than needing the island.
     }
     // `new F()` on a constructor function lowers to the object model the
     // function's prototype is part of; nothing here marks it.
@@ -1316,17 +1331,6 @@ class ModuleScanner {
    * itself, `C.prototype`, or a member reached through it. A class's
    * members are laid out at compile time, so a definition or write on its
    * prototype outside a declared member is outside the compiler's view. */
-  private isClassPrototypeTarget(node: ts.Node): boolean {
-    const text = chainText(node);
-    if (text === null) return false;
-    const parts = text.split(".");
-    if (parts.length >= 2 && parts[1] === "prototype") {
-      const name = parts[0]!;
-      return this.classes.has(name) && !this.functions.has(name);
-    }
-    return false;
-  }
-
   /** Whether `node` is a member of a builtin global (`Array.prototype`,
    * `Math`, `JSON`): a definition there patches the builtin every module
    * that shares it observes, which the program's own objects never are. */
@@ -1408,16 +1412,13 @@ class ModuleScanner {
       // F.prototype…: a constructor function's prototype is one object the
       // program builds and every instance inherits from, so a write reaches
       // its property table like any other object's. A class's prototype is
-      // laid out at compile time and keeps its refusal.
+      // in that model too: this scan runs only on JavaScript modules, whose
+      // classes lower to dynamic objects with live prototypes.
       const parts = text.split(".");
       if (parts.length >= 2 && parts[1] === "prototype") {
         const name = parts[0]!;
         if (this.isGlobal(name)) {
           this.add("R2.5", "builtin-write", `a ${what} of '${text}'`, node);
-          return;
-        }
-        if (binding === undefined && this.isClassPrototypeTarget(left)) {
-          this.add("R2.3", "define-property", `a ${what} of the class prototype '${text}'`, node);
           return;
         }
       }
@@ -1442,7 +1443,30 @@ class ModuleScanner {
     }
     if (this.isGlobal(root.text)) {
       const member = spelled;
-      if (!this.allowedWrite(member))
+      // A write rooted at the global object extends the program's own
+      // namespace, which the dynamic object model holds like any other
+      // object: modules compiled together share the one global object, so
+      // `globalThis[key] = value` reads back exactly what was written. The
+      // write is a patch only when it retargets a builtin the object is
+      // home to (`globalThis.Array = …`), which keeps its refusal.
+      let fences = true;
+      if (root.text === "globalThis" || root.text === "global") {
+        const rest = member
+          .slice(root.text.length)
+          .replace(/^\[(['"])([A-Za-z_$][A-Za-z0-9_$]*)\1\]/, ".$2");
+        // A literal key that names no builtin extends the namespace, and a
+        // computed key the compiler cannot spell is never provably a
+        // builtin's name: neither is a patch.
+        if (rest.startsWith(".")) {
+          const key = rest.slice(1).split(".")[0]!.split("[")[0]!;
+          // The root spelling decides, not the scope: globalThis.Array reads
+          // the real builtin even where a local declaration shadows the
+          // name, so the binding-aware isGlobal would misclassify the write
+          // as a namespaced application key.
+          fences = BUILTIN_GLOBALS.has(key);
+        } else fences = false;
+      }
+      if (fences && !this.allowedWrite(member))
         this.add("R2.5", "builtin-write", `a ${what} of the builtin '${member}'`, node);
     }
   }

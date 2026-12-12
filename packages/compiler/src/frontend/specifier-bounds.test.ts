@@ -312,6 +312,25 @@ test("a private method's returned values bound a computed import() specifier", (
   expect(
     features(`
 class Loader {
+  #moduleName(): string {
+    return "node:path";
+  }
+
+  load(): Promise<unknown> {
+    return import(this.#moduleName());
+  }
+}
+
+void new Loader().load();
+export {};
+`),
+  ).toEqual([]);
+  // A \`private\` modifier is only a check: a bracket access can replace the
+  // method, so its declared returns are a partial bound, which an import()
+  // reads as Top.
+  expect(
+    unboundedWhys(`
+class Loader {
   private moduleName(): string {
     return "node:path";
   }
@@ -321,10 +340,12 @@ class Loader {
   }
 }
 
-void new Loader().load();
+const loader = new Loader();
+(loader as unknown as Record<string, () => string>)["moduleName"] = () => "node:os";
+void loader.load();
 export {};
 `),
-  ).toEqual([]);
+  ).toEqual(["(the method 'moduleName', which a bracket access can replace)"]);
 });
 
 test("a method the bounder cannot vouch for keeps the refusal", () => {
@@ -474,4 +495,121 @@ void first("node:path", ...rest);
 export {};
 `),
   ).toEqual(["(a call of 'load' that spreads its arguments)"]);
+});
+
+/** A chain of `levels` links over `link(i)`, each reading the one before it
+ * twice: without a memo per binding, bounding the last link walks 2^levels
+ * paths. */
+function doublingChain(levels: number, link: (i: number) => string): string {
+  return Array.from({ length: levels }, (_, i) => link(i + 1)).join("\n");
+}
+
+test("a chain that reads its predecessor twice per level is bounded once per level", () => {
+  const levels = 30;
+  const started = performance.now();
+  // Private methods, the finding's shape.
+  expect(
+    workerRefusals(`
+import { Worker } from "node:worker_threads";
+
+const flag = process.argv.length > 2;
+
+class Pool {
+  #m0(): string {
+    return "./worker.ts";
+  }
+${doublingChain(levels, (i) => `  #m${i}(): string {\n    return flag ? this.#m${i - 1}() : this.#m${i - 1}();\n  }`)}
+
+  start(): Worker {
+    return new Worker(new URL(this.#m${levels}(), import.meta.url));
+  }
+}
+
+export const pool = new Pool().start();
+`),
+  ).toEqual([]);
+  // Module-local function returns, const bindings and parameters share the
+  // walk.
+  expect(
+    features(`
+const flag = process.argv.length > 2;
+function f0(): string {
+  return "node:path";
+}
+${doublingChain(levels, (i) => `function f${i}(): string {\n  return flag ? f${i - 1}() : f${i - 1}();\n}`)}
+const c0 = "node:path";
+${doublingChain(levels, (i) => `const c${i} = flag ? c${i - 1} : c${i - 1};`)}
+function p0(spec: string): Promise<unknown> {
+  return import(spec);
+}
+${doublingChain(levels, (i) => `function p${i}(spec: string): Promise<unknown> {\n  return flag ? p${i - 1}(spec) : p${i - 1}(spec);\n}`)}
+async function main(): Promise<void> {
+  await import(f${levels}());
+  await import(c${levels});
+  await p${levels}("node:path");
+}
+void main();
+export {};
+`),
+  ).toEqual([]);
+  // Unmemoized, the first chain alone is about a billion walks.
+  expect(performance.now() - started).toBeLessThan(20_000);
+});
+
+test("a cyclic tangle that cannot be memoized runs out of steps and is unbounded", () => {
+  // Each function reads the one before it twice, and the first reads the
+  // last: every answer depends on a recursion cut, so none is cached and
+  // the walk stops at its step budget instead of walking 2^30 paths.
+  const levels = 30;
+  const started = performance.now();
+  expect(
+    unboundedWhys(`
+const flag = process.argv.length > 2;
+function f0(): string {
+  return flag ? "node:path" : f${levels}();
+}
+${doublingChain(levels, (i) => `function f${i}(): string {\n  return flag ? f${i - 1}() : f${i - 1}();\n}`)}
+await import(f${levels}());
+export {};
+`),
+  ).toEqual(["(an expression with too many sources to bound)"]);
+  expect(performance.now() - started).toBeLessThan(20_000);
+});
+
+test("the memo tables leave every answer as an unmemoized walk gives it", () => {
+  // Reading a binding twice in one site answers what reading it once does,
+  // set or refusal: a cached answer never carries a recursion cut taken
+  // while something else was in progress.
+  const shapes: [string, string][] = [
+    // A bounded return, const, parameter and private method.
+    [`function f(): string { return flag ? "node:path" : "node:os"; }`, `f()`],
+    [`const c = flag ? "node:path" : "node:os";`, `c`],
+    [
+      `class K { #m(): string { return flag ? "node:path" : "node:os"; } get(): string { return this.#m(); } }`,
+      `new K().get()`,
+    ],
+    // Recursion: the answer depends on the cut, and stays a refusal.
+    [`function again(): string { return flag ? "node:path" : again(); }`, `again()`],
+    [
+      `function a(): string { return flag ? "node:path" : b(); }\nfunction b(): string { return flag ? "node:os" : a(); }`,
+      `a()`,
+    ],
+    // A partial bound reads as Top in an import(): its residual stays the reason.
+    [
+      `const maybe = process.argv[2];\nfunction x(): string { return maybe ?? y(); }\nfunction y(): string { return flag ? x() : "node:os"; }`,
+      `y()`,
+    ],
+  ];
+  for (const [decls, expr] of shapes) {
+    const program = (site: string): string =>
+      `const flag = process.argv.length > 2;\n${decls}\nawait import(${site});\nexport {};\n`;
+    const once = unboundedWhys(program(expr));
+    expect(unboundedWhys(program(`flag ? ${expr} : ${expr}`)), decls).toEqual(once);
+    expect(unboundedWhys(program(`(${expr}) || (${expr})`)), decls).toEqual(once);
+  }
+  expect(
+    unboundedWhys(
+      `const flag = process.argv.length > 2;\nfunction again(): string { return flag ? "node:path" : again(); }\nawait import(again());\nexport {};\n`,
+    ),
+  ).toEqual(["('again', which is recursive)"]);
 });

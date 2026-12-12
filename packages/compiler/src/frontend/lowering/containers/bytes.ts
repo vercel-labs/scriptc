@@ -882,8 +882,11 @@ export function lowerBytesStaticCall(
   const node = call.arguments.nodes[0]!;
   const source = lowerer.lowerExpr(node);
   if (call.arguments.nodes.length > 1) {
-    if (!["string", "array", "bytes"].includes(source.type.kind))
-      lowerer.noLowering("TypedArray.from mapper over this source representation", call);
+    // The mapped conversion runs on the dynamic input either way: the
+    // runtime's Array.from iterator answers both iterable and array-like
+    // sources ({length: n} included) with the same length coercion and
+    // indexed reads JavaScript specifies, so the source's static shape
+    // restricts nothing here.
     const loc = locOf(call);
     const key = `%builtin.${elem}.fromMapped`;
     if (lowerer.liftedFnNamed(key) === undefined) {

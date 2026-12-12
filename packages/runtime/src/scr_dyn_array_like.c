@@ -11,14 +11,18 @@
  * Get/HasProperty/Set/DeletePropertyOrThrow steps bounded by ToLength, and
  * hands every other name back to scr_dyn_array_proto_call so the two units
  * keep one implementation each. It links only into programs that use the
- * dynamic array-like path (the frontend marks dyn.arrayLikeProtoCall for
- * JavaScript sources), so typed programs keep their exact executables and
- * scr_dyn_invoke.c is not touched: a program that only uses the older
+ * dynamic array-like path: the frontend marks dyn.arrayLikeProtoCall for
+ * JavaScript sources, and dyn.concatSpreadable/dyn.concatSpreadItems for a
+ * compiled `concat` that takes a checked-dynamic argument, whose spread
+ * IsConcatSpreadable decides. Typed programs keep their exact executables
+ * and scr_dyn_invoke.c is not touched: a program that only uses the older
  * borrow methods links exactly what it linked before.
  *
  * The algorithms only use the checked-dynamic tree's public surface; the
  * few helpers they share (an index key, Get/Has/Set at an index, the
- * array-like length, a callback gate) are private to this unit. */
+ * array-like length, a callback gate) are private to this unit, and the
+ * two entry points compiled `concat` calls are scr_dyn_concat_spreadable
+ * and scr_dyn_concat_spread_items. */
 #include "scr_runtime.h"
 #include "scr_dyn_methods.h"
 
@@ -217,11 +221,25 @@ static void al_refuse_primitive(const ScrStr *method) {
   { ScrStr *refused = scr_jb_finish(&b); scr_throw_error_msg_code(SCR_ERR_ERROR, refused->data, refused->len, "SC2020"); scr_str_release(refused); }
 }
 
-/* IsConcatSpreadable(value) for concat's receiver: an array is spreadable;
- * anything else reads @@isConcatSpreadable and converts it with ToBoolean
- * (a getter that throws leaves the exception pending and answers false). */
-static bool al_concat_spreadable(const ScrDyn *value) {
-  if (value->kind == SCR_DYN_ARR) return true;
+/* IsConcatSpreadable(O) for concat's receiver and for every argument the
+ * compiled `concat` spreads: a value that is not an object never spreads,
+ * whatever its prototype carries. An object reads @@isConcatSpreadable
+ * through [[Get]], so a getter runs, and ToBoolean decides it; the symbol
+ * being undefined leaves the decision to IsArray, so an array spreads and
+ * every other object does not. A getter that throws leaves the exception
+ * pending and answers false. */
+bool scr_dyn_concat_spreadable(const ScrDyn *value) {
+  if (value->kind == SCR_DYN_TYPED_REF) {
+    /* A live record's snapshot carries the symbol properties a program
+     * installed, so the view decides like any other value. */
+    ScrDyn *view = scr_dyn_typed_ref_materialize(value);
+    if (!view) return false;
+    bool spreadable = scr_dyn_concat_spreadable(view);
+    scr_dyn_release(view);
+    return spreadable;
+  }
+  if (value->kind == SCR_DYN_NULL || value->kind == SCR_DYN_UNDEF || al_primitive(value))
+    return false;
   ScrStr *name = scr_str_new("isConcatSpreadable", 18);
   ScrSym *symbol = scr_sym_well_known(name);
   scr_str_release(name);
@@ -230,7 +248,9 @@ static bool al_concat_spreadable(const ScrDyn *value) {
   ScrDyn *flag = scr_dyn_symbol_key_get(value, key, true);
   scr_dyn_release(key);
   if (!flag) return false;
-  bool spreadable = scr_dyn_truthy(flag);
+  bool spreadable = flag->kind == SCR_DYN_UNDEF
+    ? value->kind == SCR_DYN_ARR
+    : scr_dyn_truthy(flag);
   scr_dyn_release(flag);
   return spreadable;
 }
@@ -336,6 +356,26 @@ static bool al_copy_item(ScrDyn *out, ScrDyn *recv, size_t index) {
   return true;
 }
 
+/* The elements IsConcatSpreadable spreads for a value a compiled `concat`
+ * takes as a checked-dynamic argument: a native array answers itself (+1,
+ * no copy); any other spreadable value answers a fresh array of the indexes
+ * below ToLength(Get(value, "length")), a hole where HasProperty fails —
+ * exactly the copy concat's spread step makes. NULL with the exception
+ * pending when a length or index read throws. */
+ScrDyn *scr_dyn_concat_spread_items(ScrDyn *value) {
+  if (value->kind == SCR_DYN_ARR ||
+      (value->kind == SCR_DYN_TYPED_REF && scr_dyn_typed_ref_array_ops(value)))
+    return scr_dyn_retain(value);
+  ScrDyn *items = scr_dyn_new_arr();
+  size_t len;
+  if (!al_length(value, &len)) { scr_dyn_release(items); return NULL; }
+  for (size_t i = 0; i < len; i++) {
+    if (len > 1000000 && !al_iteration(i)) { scr_dyn_release(items); return NULL; }
+    if (!al_copy_item(items, value, i)) { scr_dyn_release(items); return NULL; }
+  }
+  return items;
+}
+
 /* JS relative-index normalization (slice's rule). */
 static size_t al_rel_index(double rel, size_t len) {
   if (rel < 0) {
@@ -416,16 +456,13 @@ ScrDyn *scr_dyn_array_like_call(ScrDyn *recv, ScrStr *method, ScrDyn *args) {
      * does not spread is the result's first element (a primitive receiver's
      * would be its wrapper object). */
     if (al_primitive(recv)) { al_refuse_primitive(method); return NULL; }
-    ScrDyn *head = scr_dyn_new_arr();
-    if (al_concat_spreadable(recv)) {
-      size_t len;
-      if (!al_length(recv, &len)) { scr_dyn_release(head); return NULL; }
-      for (size_t i = 0; i < len; i++) {
-        if (len > 1000000 && !al_iteration(i)) { scr_dyn_release(head); return NULL; }
-        if (!al_copy_item(head, recv, i)) { scr_dyn_release(head); return NULL; }
-      }
+    ScrDyn *head;
+    if (scr_dyn_concat_spreadable(recv)) {
+      head = scr_dyn_concat_spread_items(recv);
+      if (!head) return NULL;
     } else {
-      if (scr_exc_pending()) { scr_dyn_release(head); return NULL; }
+      if (scr_exc_pending()) return NULL;
+      head = scr_dyn_new_arr();
       scr_dyn_arr_push(head, scr_dyn_retain(recv));
     }
     ScrDyn *out = scr_dyn_invoke(head, "concat", argv, argc, "concat");

@@ -573,6 +573,10 @@ const DYN_COLLECTION_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
 const DYN_INVOKE_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "dyn.arrayProtoCall",
   "dyn.arrayLikeProtoCall",
+  // A compiled `concat` spreads its checked-dynamic arguments through the
+  // array-like unit, which links this one for the methods it delegates.
+  "dyn.concatSpreadable",
+  "dyn.concatSpreadItems",
   "dyn.builtinPrototype",
   "dyn.arrayPrototype",
   "dyn.builtinFunction",
@@ -722,8 +726,10 @@ const SYMBOL_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "event.onEmitter",
   "events.onTyped",
   // The array-like unit reads a receiver's @@isConcatSpreadable through
-  // scr_sym_well_known before it spreads that receiver's elements.
+  // scr_sym_well_known before it spreads that receiver's elements, and so
+  // does a compiled concat's checked-dynamic argument.
   "dyn.arrayLikeProtoCall",
+  "dyn.concatSpreadable",
   // process.ref/unref read the nodejs.ref / nodejs.unref symbols.
   "process.ref",
   "process.unref",
@@ -2191,8 +2197,11 @@ const RUNTIME_FEATURE_RULES = {
   functionOwnWrite: rule({ fns: ["dyn.fnOwnSet"] }),
   /** Array.prototype's generic algorithms over array-like receivers
    * (scr_dyn_array_like.c), which delegates every other name to the
-   * dyn-invoke unit's array dispatch. */
-  arrayLikeDispatch: rule({ fns: ["dyn.arrayLikeProtoCall"] }),
+   * dyn-invoke unit's array dispatch, and the IsConcatSpreadable answer and
+   * elements copy a compiled concat gives its checked-dynamic arguments. */
+  arrayLikeDispatch: rule({
+    fns: ["dyn.arrayLikeProtoCall", "dyn.concatSpreadable", "dyn.concatSpreadItems"],
+  }),
   /** A builtin prototype method as a function value (String's trim family,
    * RegExp's exec/test/toString; scr_dyn_builtin_methods.c). */
   builtinMethodValue: rule({ fns: ["dyn.builtinMethodValue"] }),

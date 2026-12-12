@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/array-concat-any-argument-is-concat-spreadable.js"
+ ],
+ "diags": []
+}

@@ -1707,16 +1707,18 @@ jobs:
   checker_identity:
     needs: [validation_scope, lanes, code_quality]
     if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.linux == 'true' && needs.lanes.outputs.queue != 'true' }}
-    name: test (tsgo and tsc-ts give the same IR, ${{ matrix.optimization }})
+    name: test (tsgo and tsc-ts give the same IR, ${{ matrix.optimization }} ${{ matrix.shard }}/4)
     runs-on: ubuntu-24.04
     # The release and the dev corpus compiles do not depend on each other, so
-    # each has its own job: 15 minutes at the median and 20 on a slow hosted
-    # runner, where the two back to back took 31 and 41.
+    # each has its own job; each mode also splits its corpus into four stable
+    # shards (--shard i/4). The pair took 36.9 minutes unsplit on the 0.5.1
+    # release run; a quarter of the corpus is about a quarter of that.
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
         optimization: [release, dev]
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -1730,13 +1732,13 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
-      - name: Corpus LLVM IR with tsgo and with tsc-ts (${{ matrix.optimization }})
-        run: pnpm test:checker-identity --optimization ${{ matrix.optimization }}
+      - name: Corpus LLVM IR with tsgo and with tsc-ts (${{ matrix.optimization }} ${{ matrix.shard }}/4)
+        run: pnpm test:checker-identity --optimization ${{ matrix.optimization }} --shard ${{ matrix.shard }}/4
       - name: Keep the failure report
         if: failure()
         uses: ./.github/actions/failure-report
         with:
-          name: failure-report-checker-${{ matrix.optimization }}
+          name: failure-report-checker-${{ matrix.optimization }}-${{ matrix.shard }}
 
   llvm_artifacts_linux_x64:
     needs: [validation_scope, lanes, native_linux]

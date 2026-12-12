@@ -3300,9 +3300,11 @@ function arrayAtValue(
   loc: SrcLoc,
 ): IrExpr {
   const resultT = lowerer.irTypeOf(call);
-  if (resultT.kind !== "union") return lowerEmptyAt(lowerer, receiver, index, indexNode, call, loc);
-  const undefTag = lowerer.armTag(resultT.unionId, UNDEFINED_T);
-  if (undefTag < 0) lowerer.badType(call, lowerer.typeOf(call));
+  if (resultT.kind === "undefinedT" || resultT.kind === "void")
+    return lowerEmptyAt(lowerer, receiver, index, indexNode, call, loc);
+  const present = resultT.kind === "dyn" ? DYN : resultT;
+  const undefTag = resultT.kind === "union" ? lowerer.armTag(resultT.unionId, UNDEFINED_T) : -1;
+  if (resultT.kind === "union" && undefTag < 0) lowerer.badType(call, lowerer.typeOf(call));
   const key = `at:${typeKey(elem)}:${typeKey(resultT)}:${typeKey(index.type)}`;
   let name = lowerer.arrHofHelpers.get(key);
   if (!name) {
@@ -3316,16 +3318,19 @@ function arrayAtValue(
     const n = varRef("n.0", F64, loc);
     const found = lowerer.coerceToExpected(
       arrayValueRead(lowerer, varRef("a.0", arrT, loc), t, elem, loc),
-      resultT,
+      present,
     );
-    const miss: IrExpr = {
-      kind: "unionWrap",
-      unionId: resultT.unionId,
-      tag: undefTag,
-      value: { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc },
-      type: resultT,
-      loc,
-    };
+    const miss: IrExpr =
+      resultT.kind === "union"
+        ? {
+            kind: "unionWrap",
+            unionId: resultT.unionId,
+            tag: undefTag,
+            value: { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc },
+            type: resultT,
+            loc,
+          }
+        : dynUndefinedExpr(loc);
     const floorOf = (e: IrExpr): IrExpr => ({
       kind: "libCall",
       fn: "math.floor",
@@ -3529,13 +3534,28 @@ function lowerTupleAt(
       name: helper,
       params,
       returnType: resultT,
-      locals: params.map((param) => ({
-        id: param.localId,
-        name: param.name,
-        type: param.type,
-        mutable: false,
-      })),
+      locals: [
+        ...params.map((param) => ({
+          id: param.localId,
+          name: param.name,
+          type: param.type,
+          mutable: false,
+        })),
+        { id: "number.0", name: "number", type: F64, mutable: false },
+      ],
       body: [
+        {
+          kind: "varDecl",
+          localId: "number.0",
+          init: positionNumber(
+            lowerer,
+            varRef("i.0", index.type, loc),
+            numLit(0, loc),
+            indexNode ?? call,
+            "tuple at position",
+          ),
+          loc,
+        },
         {
           kind: "return",
           value: arrayAtValue(
@@ -3543,7 +3563,7 @@ function lowerTupleAt(
             call,
             elem,
             positions,
-            varRef("i.0", index.type, loc),
+            varRef("number.0", F64, loc),
             indexNode,
             loc,
           ),

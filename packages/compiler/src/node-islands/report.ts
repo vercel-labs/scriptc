@@ -208,23 +208,24 @@ export function buildNodeIslandReport(input: NodeIslandReportInput): NodeIslandR
     const forcedNode = policy.forcedNode.get(s.name);
     const forcedNative = policy.forcedNative.get(s.name);
     const outside = s.reasons.length > 0;
+    // A package whose only reasons compile natively is not outside the native
+    // subset: code generated from strings (R1.1) throws where Node compiles it,
+    // which the build reports once per site (SC6010). Islands off, a native
+    // mark, or explicit islands therefore still build such a package; every
+    // other reason (a refusal, a runtime fence, another pre-scan marker) means
+    // it cannot compile natively and keeps failing those builds.
+    const outsideSubset = s.reasons.some(
+      (r) => r.source !== "pre-scan" || r.reason !== "code-from-string",
+    );
     const loc = (s.sites.find((x) => x.from === "") ?? s.sites[0])?.loc ?? fallbackLoc;
     if (forcedNative !== undefined) {
-      if (outside) {
+      if (outsideSubset) {
         s.violation = true;
         violations.push(nativePackageDiag(s.name, describe(s.reasons[0]!), loc));
       }
       continue;
     }
     if (policy.mode === "off") {
-      // With islands off every package compiles natively, and a package whose
-      // only reason is code generated from strings compiles: it throws where
-      // Node compiles the string (SC6010's business), so the build does not
-      // fail it as outside the native subset (SC8002) the way it fails a
-      // package that cannot compile natively at all.
-      const outsideSubset = s.reasons.some(
-        (r) => r.source !== "pre-scan" || r.reason !== "code-from-string",
-      );
       if (outsideSubset || forcedNode !== undefined) {
         s.violation = true;
         violations.push(
@@ -244,6 +245,7 @@ export function buildNodeIslandReport(input: NodeIslandReportInput): NodeIslandR
     }
     if (!outside) continue;
     if (policy.mode === "explicit") {
+      if (!outsideSubset) continue;
       s.violation = true;
       violations.push(nodeIslandsOffDiag(s.name, describe(s.reasons[0]!), loc));
       continue;

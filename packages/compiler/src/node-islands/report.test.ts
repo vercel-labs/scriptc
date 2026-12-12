@@ -161,6 +161,31 @@ describe("decisions", () => {
     expect(r.packages.map((p) => [p.package, p.status])).toEqual([["e", "native"]]);
   });
 
+  test("a native mark does not fail a package that only generates code from strings", () => {
+    const codegen = "/app/node_modules/e";
+    const r = buildNodeIslandReport({
+      entry: "/app/main.ts",
+      scan: {
+        modules: [
+          mod(null, "/app/main.ts"),
+          mod("e", `${codegen}/index.js`, [
+            marker(`${codegen}/index.js`, "R1.1", "code-from-string"),
+          ]),
+        ],
+        edges: [edge(null, "e")],
+        refusals: [],
+      },
+      npm: [],
+      diagnostics: [],
+      fences: [],
+      policy: nodeIslandPolicy(emptyProjectConfig(), { native: ["e"] }, "/app/main.ts"),
+    });
+    // A native mark asks for native compilation, which the package gets; the
+    // code-from-strings divergence is the SC6010 warning's, not an SC8003.
+    expect(r.violations).toEqual([]);
+    expect(r.islands).toEqual([]);
+  });
+
   test('explicit (or "auto": false): only marked islands', () => {
     const config = parseProjectConfig(
       "/app/package.json",

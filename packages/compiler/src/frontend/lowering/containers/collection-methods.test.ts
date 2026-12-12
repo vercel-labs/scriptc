@@ -82,16 +82,26 @@ function expressions(module: IrModule): IrExpr[] {
   return found;
 }
 
+/** The expressions of `module` of one kind, narrowed to that kind. */
+type OfKind<K extends IrExpr["kind"]> = Extract<IrExpr, { kind: K }>;
+
+function ofKind<K extends IrExpr["kind"]>(module: IrModule, kind: K): OfKind<K>[] {
+  return expressions(module).filter((e): e is OfKind<K> => e.kind === kind);
+}
+
 /** Every collection lookup intrinsic of a module, in emission order. */
-function lookups(module: IrModule): IrExpr[] {
-  return expressions(module).filter((e) => e.kind === "setIntrinsic" || e.kind === "mapIntrinsic");
+function lookups(module: IrModule): (OfKind<"setIntrinsic"> | OfKind<"mapIntrinsic">)[] {
+  return expressions(module).filter(
+    (e): e is OfKind<"setIntrinsic"> | OfKind<"mapIntrinsic"> =>
+      e.kind === "setIntrinsic" || e.kind === "mapIntrinsic",
+  );
 }
 
 /** Every nullish guard lowerCollectionLookup emits: a test whose `then`
  * branch is the method's miss result and whose `else_` is the intrinsic. */
-function guards(module: IrModule): IrExpr[] {
+function guards(module: IrModule): OfKind<"ternary">[] {
   return expressions(module).filter(
-    (e) =>
+    (e): e is OfKind<"ternary"> =>
       e.kind === "ternary" &&
       e.cond.kind === "unionIsTag" &&
       (e.else_.kind === "setIntrinsic" || e.else_.kind === "mapIntrinsic"),
@@ -163,7 +173,7 @@ console.log(make().has(key()));`,
   expect(throwsOnNullishKey(module)).toBe(false);
   // No intrinsic at all: the call only evaluates its operands.
   expect(lookups(module)).toHaveLength(0);
-  const [seq] = expressions(module).filter((e) => e.kind === "seqExpr");
+  const [seq] = ofKind(module, "seqExpr");
   expect(seq).toBeDefined();
   expect(seq!.result).toMatchObject({ kind: "boolLit", value: false });
   // The receiver is read first, into a slot the skipped branch keeps alive,
@@ -191,4 +201,54 @@ console.log(nullable.has(key), keys.get(key));`,
   // narrowed key directly.
   for (const lookup of found) expect(lookup.args[0]!.kind).not.toBe("ternary");
   expect(guards(module)).toHaveLength(0);
+});
+
+test("a key that replaces the receiver looks in the Set the call started with", async () => {
+  const module = await moduleFor(
+    `let verbs = new Set(['add']);
+function key(hit) { verbs = new Set(['remove']); return hit ? 'add' : null; }
+console.log(verbs.has(key(true)));
+console.log(verbs.has(key(false)));`,
+    "js",
+  );
+  expect(throwsOnNullishKey(module)).toBe(false);
+  const branch = guards(module);
+  expect(branch).toHaveLength(2);
+  for (const guard of branch) {
+    // The miss arm answers false ...
+    expect(guard.then).toMatchObject({ kind: "boolLit", value: false });
+    // ... and the hit arm looks in the snapshot, not in the variable the key
+    // just reassigned.
+    expect(guard.else_.kind).toBe("setIntrinsic");
+    if (guard.else_.kind !== "setIntrinsic") continue;
+    expect(guard.else_.receiver.kind).toBe("varRef");
+    expect(JSON.stringify(guard.else_.receiver)).toContain('"localId":"%lookupReceiver');
+    // The snapshot is read first and the key second: the receiver is evaluated
+    // before the argument that may write it, as the call is.
+    const seq = ofKind(module, "seqExpr").find((e) => e.result === guard);
+    expect(seq).toBeDefined();
+    const stmts = seq?.stmts ?? [];
+    expect(stmts[0]?.kind).toBe("varDecl");
+    expect(JSON.stringify(stmts[0])).toContain('"localId":"%lookupReceiver');
+    expect(stmts.length).toBe(2);
+    expect(JSON.stringify(stmts[1])).toContain('"callee":"key"');
+  }
+});
+
+test("a read-only key keeps the direct receiver", async () => {
+  const module = await moduleFor(
+    `const verbs = new Set(['add']);
+function parseVerb(command) { return command.includes('-c') ? null : 'add'; }
+const verb = parseVerb('git -c x');
+console.log(verbs.has(verb));`,
+    "js",
+  );
+  const branch = guards(module);
+  expect(branch).toHaveLength(1);
+  const lookup = branch[0]!.else_;
+  expect(lookup.kind).toBe("setIntrinsic");
+  // The argument only reads, so it cannot change what the receiver read yields
+  // and no snapshot is taken.
+  if (lookup.kind === "setIntrinsic") expect(lookup.receiver.kind).toBe("varRef");
+  expect(JSON.stringify(module)).not.toContain("%lookupReceiver");
 });

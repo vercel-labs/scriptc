@@ -44,7 +44,11 @@ import {
   SET_METHODS,
 } from "../surfaces.js";
 import { tryLowerExpression } from "../expressions/try-lower-expression.js";
-import { isSafeToDiscard, isSafeToRepeat } from "../expressions/evaluation-safety.js";
+import {
+  isReadOnlyEvaluation,
+  isSafeToDiscard,
+  isSafeToRepeat,
+} from "../expressions/evaluation-safety.js";
 import { isJsSourceFile, locOf } from "../../program.js";
 import { lowerDynDispatchMethodCall } from "../lower-calls.js";
 import { typeKey } from "../../type-mapper.js";
@@ -207,15 +211,25 @@ function lowerCollectionLookup(
   if (nullish === 0) return plain();
   const value = lowerer.lowerExpr(node);
   const stmts: IrStmt[] = [];
-  // A receiver the tested branch skips must still be evaluated first, and an
-  // argument the branch tests must not be evaluated twice.
-  const bind = (name: string, expr: IrExpr): IrExpr => {
-    if (isSafeToRepeat(expr)) return expr;
+  const snapshot = (name: string, expr: IrExpr): IrExpr => {
     const slot = lowerer.declareHiddenLocal(name, expr.type);
     stmts.push({ kind: "varDecl", localId: slot.id, init: expr, loc });
     return varRef(slot.id, expr.type, loc);
   };
-  const boundReceiver = bind("%lookupReceiver", receiver);
+  // A receiver the tested branch skips must still be evaluated first, and an
+  // argument the branch tests must not be evaluated twice.
+  const bind = (name: string, expr: IrExpr): IrExpr =>
+    isSafeToRepeat(expr) ? expr : snapshot(name, expr);
+  // The branch reads the receiver after the argument has been evaluated, so a
+  // receiver the argument may write is read first and the branch uses that
+  // value: `s.has(key())` looks in the Set `s` held when the call started, even
+  // when `key` reassigns `s` or replaces the field it was read from. A
+  // read-only argument cannot change what a plain read yields, so it keeps the
+  // direct receiver.
+  const boundReceiver =
+    isSafeToRepeat(receiver) && isReadOnlyEvaluation(value)
+      ? receiver
+      : snapshot("%lookupReceiver", receiver);
   const result = miss(loc);
   const wrap = (expr: IrExpr): IrExpr =>
     stmts.length === 0 ? expr : { kind: "seqExpr", stmts, result: expr, type: expr.type, loc };

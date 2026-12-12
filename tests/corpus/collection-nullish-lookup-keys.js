@@ -83,4 +83,16 @@ report('set.has(pure)', collection('first').has(key('add')));
 report('set.has(nullish)', collection('second').has(key('missing')));
 report('set.has(call)', verbs.has(key('add')));
 
+// A key that replaces the receiver looks in the Set the call started with: the
+// receiver is read before the argument runs, so the hit arm still finds 'add'
+// and the miss arm answers false rather than throwing.
+let current = new Set(['add']);
+function replaceSet(hit) {
+  current = new Set(['remove']);
+  return hit ? 'add' : null;
+}
+report('set.has(key replaces receiver, hit)', current.has(replaceSet(true)));
+report('set.has(key replaces receiver, miss)', current.has(replaceSet(false)));
+report('set.has after replacement', current.has('add'));
+
 console.log(seen.join('\n'));

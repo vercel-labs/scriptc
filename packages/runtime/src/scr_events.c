@@ -1854,7 +1854,7 @@ static ScrDyn *scr_stdio_method(ScrClosure *cb, ScrDyn *const *args, size_t argc
   } else if (stream->fd == 0 && method == STDIO_READ) {
     result = scr_stdio_read(arg);
   } else if (stream->fd == 0 && method == STDIO_RAW) {
-    scr_process_stdin_set_raw_mode(scr_dyn_truthy(arg));
+    scr_process_stdin_set_raw_mode_value(arg);
     if (!scr_exc_pending()) result = scr_dyn_retain(self);
   } else if (stream->fd == 0 && method == STDIO_SET_ENCODING) {
     ScrStr *enc = scr_strdec_encoding(arg);
@@ -1888,6 +1888,15 @@ static ScrDyn *scr_stdio_get(void *ptr, const char *key, size_t length) {
     return scr_dyn_new_num(scr_stdin_readable_length());
   if (stream->fd == 0 && length == 5 && memcmp(key, "isRaw", 5) == 0)
     return scr_process_is_tty(0) ? scr_dyn_new_bool(scr_process_stdin_raw()) : scr_dyn_retain(scr_dyn_undefined());
+  if (stream->fd == 0 && length == 7 && memcmp(key, "rawMode", 7) == 0) {
+    double mode = scr_process_stdin_raw_mode();
+    if (mode < 0) return scr_dyn_retain(scr_dyn_undefined());
+    if (mode == SCR_STDIN_MODE_COOKED) return scr_dyn_new_bool(false);
+    ScrStr *name = scr_process_stdin_raw_mode_name();
+    ScrDyn *boxed = scr_dyn_new_str(name);
+    scr_str_release(name);
+    return boxed;
+  }
   /* Node's special stdout/stderr streams answer destroyed=false even after
    * destroy() (the stdin socket flips its own flag). */
   if (length == 9 && memcmp(key, "destroyed", 9) == 0)

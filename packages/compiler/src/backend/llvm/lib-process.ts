@@ -941,6 +941,57 @@ export function emitProcessLibCall(host: LlvmEmitterContext, e: LibCallExpr): Ll
     B.line(`call void @${fn}(ptr ${cb.name}, ptr @${adapter}, i1 ${once.name})`);
     return { name: "", type: e.type };
   }
+  if (e.fn === "process.stdinRawMode") {
+    if (e.type.kind !== "union")
+      throw new InternalCompilerError(
+        `llvm emitter bug: process.stdinRawMode result is not a union`,
+      );
+    const def = host.unionsById.get(e.type.unionId);
+    const undefTag = undefinedArmTag(e.type, host.unionsById);
+    const strTag = def ? def.arms.findIndex((a) => a.kind === "string") : -1;
+    const boolTag = def ? def.arms.findIndex((a) => a.kind === "bool") : -1;
+    if (strTag < 0 || boolTag < 0 || undefTag < 0)
+      throw new InternalCompilerError(
+        `llvm emitter bug: process.stdinRawMode union lacks its arms`,
+      );
+    const slot = B.slot();
+    B.entryAllocas.push(`${slot} = alloca ptr`);
+    const raw = B.tmp();
+    const ls = B.newLabel("rawmode.s");
+    const lb = B.newLabel("rawmode.b");
+    const la = B.newLabel("rawmode.a");
+    const lp = B.newLabel("rawmode.p");
+    const lj = B.newLabel("rawmode.j");
+    host.declare(`declare double @scr_process_stdin_raw_mode()`);
+    B.line(`${raw} = call double @scr_process_stdin_raw_mode()`);
+    const present = B.tmp();
+    B.line(`${present} = fcmp oge double ${raw}, ${f64Lit(0)}`);
+    B.condBr(present, lp, la);
+    B.startBlock(lp);
+    const named = B.tmp();
+    B.line(`${named} = fcmp one double ${raw}, ${f64Lit(0)}`);
+    B.condBr(named, ls, lb);
+    B.startBlock(ls);
+    host.declare(`declare ptr @scr_process_stdin_raw_mode_name()`);
+    const name = B.tmp();
+    B.line(`${name} = call ptr @scr_process_stdin_raw_mode_name()`);
+    B.line(
+      `store ptr ${host.unionNewOwned(e.type.unionId, strTag, { name, type: STRING })}, ptr ${slot}`,
+    );
+    B.br(lj);
+    B.startBlock(lb);
+    B.line(
+      `store ptr ${host.unionNewOwned(e.type.unionId, boolTag, { name: "false", type: BOOL })}, ptr ${slot}`,
+    );
+    B.br(lj);
+    B.startBlock(la);
+    B.line(`store ptr ${host.unitInstanceRef(e.type.unionId, undefTag)}, ptr ${slot}`);
+    B.br(lj);
+    B.startBlock(lj);
+    const mode = B.tmp();
+    B.line(`${mode} = load ptr, ptr ${slot}`);
+    return host.own({ name: mode, type: e.type });
+  }
   if (
     e.fn === "process.envGet" ||
     e.fn === "process.envGetDyn" ||

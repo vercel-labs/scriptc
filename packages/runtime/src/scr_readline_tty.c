@@ -1329,7 +1329,7 @@ static void tty_tab_complete(ScrRl *rl, bool last_tab) {
 /* ── kSetRawMode and Ctrl+Z ────────────────────────────────────────── */
 
 static void tty_set_raw(ScrRl *rl, bool mode) {
-  if (rl->tty->raw_stdin) scr_process_stdin_set_raw_mode(mode);
+  if (rl->tty->raw_stdin) scr_process_stdin_set_raw_mode_bool(mode);
 }
 
 #if !defined(_WIN32) && !defined(__wasi__)

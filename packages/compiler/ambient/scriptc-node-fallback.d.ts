@@ -418,11 +418,16 @@ interface StdinStream {
   readonly readableLength: number;
   destroy(): void;
   setEncoding(encoding: "utf8"): void;
-  /* Termios raw mode on a TTY stdin (libuv's UV_TTY_MODE_RAW, the mode
-   * Node applies); on a NON-TTY stdin the member does not exist in Node
-   * and the call throws Node's exact catchable TypeError. Node returns
-   * `this` for chaining; here the call is statement-position only. */
-  setRawMode(mode: boolean): void;
+  /* Termios raw mode on a TTY stdin: true and 'raw' apply libuv's
+   * UV_TTY_MODE_RAW, 'io' its UV_TTY_MODE_IO, and false restores the
+   * entry state; a string naming no mode throws ERR_INVALID_ARG_VALUE.
+   * On a NON-TTY stdin the member does not exist in Node and the call
+   * throws Node's exact catchable TypeError. Node returns `this` for
+   * chaining; here the call is statement-position only. */
+  setRawMode(mode: boolean | "raw" | "io"): void;
+  /* The mode the last call left: 'raw', 'io' or false, and undefined on a
+   * non-TTY stdin, where Node's own property is absent. */
+  readonly rawMode: "raw" | "io" | false;
   [Symbol.asyncIterator](): AsyncIterableIterator<Uint8Array>;
 }
 
@@ -660,11 +665,16 @@ declare var process: {
     readonly readableLength: number;
     destroy(): void;
     setEncoding(encoding: "utf8"): void;
-    /* Termios raw mode on a TTY stdin (libuv's UV_TTY_MODE_RAW, the mode
-     * Node applies); on a NON-TTY stdin the member does not exist in Node
-     * and the call throws Node's exact catchable TypeError. Node returns
-     * `this` for chaining; here the call is statement-position only. */
-    setRawMode(mode: boolean): void;
+    /* Termios raw mode on a TTY stdin: true and 'raw' apply libuv's
+     * UV_TTY_MODE_RAW, 'io' its UV_TTY_MODE_IO, and false restores the
+     * entry state; a string naming no mode throws ERR_INVALID_ARG_VALUE.
+     * On a NON-TTY stdin the member does not exist in Node and the call
+     * throws Node's exact catchable TypeError. Node returns `this` for
+     * chaining; here the call is statement-position only. */
+    setRawMode(mode: boolean | "raw" | "io"): void;
+    /* The mode the last call left: 'raw', 'io' or false, and undefined on a
+     * non-TTY stdin, where Node's own property is absent. */
+    readonly rawMode: "raw" | "io" | false;
     [Symbol.asyncIterator](): AsyncIterableIterator<Uint8Array>;
   };
   /* Process events, the CLI slice: the named POSIX signals (watching a

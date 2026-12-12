@@ -1,0 +1,3 @@
+[
+    {"chapter": "tty", "symbols": ["readStream.setRawMode", "rawMode"], "status": "partial", "evidence": ["tests/fixtures/stdin-raw-mode/main.ts", "tests/harness/stdin-raw-mode.test.ts", "tests/corpus/stdin-raw-mode-forms.ts", "tests/corpus/stdin-raw-mode-forms.mjs"]}
+]

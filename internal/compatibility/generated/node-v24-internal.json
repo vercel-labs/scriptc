@@ -107645,10 +107645,14 @@
         "tests": [
           "tests/corpus/1448-stream-columns.ts",
           "tests/corpus/2992-stream-rows.ts",
+          "tests/corpus/stdin-raw-mode-forms.mjs",
+          "tests/corpus/stdin-raw-mode-forms.ts",
           "tests/corpus/terminal-stream-properties.ts",
           "tests/corpus/tty-write-stream-color-methods.ts",
           "tests/corpus/tty-write-stream-cursor-methods.ts",
           "tests/fixtures/node-types/terminal-error-fields.ts",
+          "tests/fixtures/stdin-raw-mode/main.ts",
+          "tests/harness/stdin-raw-mode.test.ts",
           "tests/harness/terminal-geometry.test.ts",
           "tests/harness/tty-color-methods.test.ts",
           "tests/harness/tty-cursor-methods.test.ts"
@@ -107697,8 +107701,14 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:tty"
+        "status": "partial",
+        "evidence": "compiler-feature:tty.readStream.setRawMode",
+        "tests": [
+          "tests/fixtures/stdin-raw-mode/main.ts",
+          "tests/harness/stdin-raw-mode.test.ts",
+          "tests/corpus/stdin-raw-mode-forms.ts",
+          "tests/corpus/stdin-raw-mode-forms.mjs"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -107773,8 +107783,14 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:tty"
+        "status": "partial",
+        "evidence": "compiler-feature:tty.rawMode",
+        "tests": [
+          "tests/fixtures/stdin-raw-mode/main.ts",
+          "tests/harness/stdin-raw-mode.test.ts",
+          "tests/corpus/stdin-raw-mode-forms.ts",
+          "tests/corpus/stdin-raw-mode-forms.mjs"
+        ]
       },
       "anchorSource": "ancestor"
     },

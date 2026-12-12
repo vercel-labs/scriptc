@@ -440,6 +440,16 @@ export function emitSerializationExpr(
               named();
               trace();
             };
+      // A string its guarding test already proved (dynCheck.kindProven):
+      // the payload, retained for the owned result; nothing can fail.
+      if (host.dyn.provenCheck(e) !== null) {
+        host.declare(`declare ptr @scr_str_retain_v(ptr)`);
+        const d = host.emitReadReceiver(e.value);
+        const s = host.dyn.provenStringPayload(B, d.name);
+        const retained = B.tmp();
+        B.line(`${retained} = call ptr @scr_str_retain_v(ptr ${s})`);
+        return host.own({ name: retained, type: e.type });
+      }
       const parsed = e.value;
       if (!e.preserveRefs && parsed.kind === "libCall" && parsed.fn === "json.parse") {
         const fused = host.dyn.jsonParseHelper(e.type);

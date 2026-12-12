@@ -68,6 +68,35 @@ async function refusalOf(body: string): Promise<string> {
   return `${first.code}: ${first.message}`;
 }
 
+/** How many statements of `kind` the IR holds anywhere in `value`. */
+function countStatements(value: unknown, kind: string): number {
+  if (Array.isArray(value))
+    return value.reduce((sum, item) => sum + countStatements(item, kind), 0);
+  if (value === null || typeof value !== "object") return 0;
+  const node = value as { kind?: unknown };
+  const here = node.kind === kind ? 1 : 0;
+  return here + Object.values(value).reduce((sum, child) => sum + countStatements(child, kind), 0);
+}
+
+/** The `.flat` walk helpers a body lowers to, in store order: the element
+ * kind each returns and how many values it appends to its result. */
+async function flatWalksOf(body: string): Promise<{ elem: string; stores: number }[]> {
+  const result = await compileSource(body);
+  if (!result.ok)
+    throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+  return result.module.functions
+    .filter((fn) => fn.name.startsWith("%arr.flatTuple"))
+    .map((fn) => {
+      if (fn.returnType.kind !== "array") throw new Error("a walk must return an array");
+      return {
+        elem: fn.returnType.elem.kind,
+        stores:
+          countStatements(fn.body, "arraySet") + countStatements(fn.body, "arraySetUndefined"),
+      };
+    })
+    .sort((a, b) => a.stores - b.stores);
+}
+
 test("a tuple's reduce, reduceRight and forEach read its positions in a helper of their own", async () => {
   const families = await familiesOf(`
     console.log(fixed.reduce((a, b) => a + b, 0), sides.reduceRight((a, b) => a + b));
@@ -88,6 +117,63 @@ test("flat over value-or-array elements decides each element by its arm", async 
   // A tuple of arrays is one level of plain nesting: the array intrinsic.
   const nested = await familiesOf(`console.log(rows.flat().length);`);
   expect(nested.has("%arr.flatValueOrArray")).toBe(false);
+});
+
+test("flat over tuple elements appends each position in order, at every depth", async () => {
+  // A tuple occupies the storage an array does, and Node's flat flattens it
+  // as one: a two-position tuple contributes two values. A depth past the
+  // nesting the type has shares the walk of the depth that reaches the
+  // bottom, which one helper shows.
+  expect(
+    await flatWalksOf(`
+      const pairs: [number, number][] = [[1, 2], [3, 4]];
+      console.log(pairs.flat().length, pairs.flat(2).length, pairs.flat(Infinity).length);
+    `),
+  ).toEqual([{ elem: "f64", stores: 2 }]);
+  // Positions of different types join the result's element type.
+  expect(
+    await flatWalksOf(`
+      const rows: [string, number][] = [["a", 1]];
+      const held: (string | number)[] = rows.flat();
+      console.log(held.length);
+    `),
+  ).toEqual([{ elem: "union", stores: 2 }]);
+  // One level of a tuple of tuples leaves the inner tuples; two leave their
+  // positions, so the walk has four appends.
+  expect(
+    await flatWalksOf(`
+      const grid: [[number, number], [number, number]][] = [];
+      console.log(grid.flat().length, grid.flat(2).length);
+    `),
+  ).toEqual([
+    { elem: "record", stores: 2 },
+    { elem: "f64", stores: 4 },
+  ]);
+  // An `unknown` result element holds every position as a dynamic value.
+  expect(
+    await flatWalksOf(`
+      const rec: Record<string, unknown> = { a: 1 };
+      console.log(Object.entries(rec).flat().length);
+    `),
+  ).toEqual([{ elem: "dyn", stores: 2 }]);
+});
+
+test("flat(0) over tuple elements copies through the array intrinsic", async () => {
+  // Depth 0 leaves the elements as they are, so no walk is lowered: the
+  // array intrinsic's copy.
+  expect(
+    await flatWalksOf(`
+      const pairs: [number, number][] = [[1, 2]];
+      console.log(pairs.flat(0).length, pairs.flat(-1).length);
+    `),
+  ).toEqual([]);
+});
+
+test("flat keeps the value-or-array and dynamic paths it had", async () => {
+  // A tuple of arrays is one level of plain nesting: the array intrinsic.
+  expect(await flatWalksOf(`console.log(rows.flat().length);`)).toEqual([]);
+  const families = await familiesOf(`console.log(words.flat().length);`);
+  expect(families.has("%arr.flatValueOrArray")).toBe(true);
 });
 
 test("a union of array types runs some, every and findIndex on the arm it holds", async () => {
@@ -129,4 +215,23 @@ test("the forms without an exact reading stay refused by name", async () => {
     /^SC2020: '\.flat over elements with runtime-dependent array shape'/,
   );
   expect(await refusalOf(`console.log(words.flat(depth).length);`)).toMatch(/^SC2020: '\.flat /);
+  // A position the result cannot hold: `any` makes the flattened element
+  // type one the checker never names, so the call is refused rather than
+  // left unflattened.
+  expect(
+    await refusalOf(`
+      const loose: [string, any][] = [["a", 1]];
+      console.log(loose.flat().length);
+    `),
+  ).toMatch(
+    /^SC2020: '\.flat over tuple elements whose flattened element type is not the result type'/,
+  );
+  // A depth the type does not reach on its own would look inside an
+  // `unknown` position, which may hold anything.
+  expect(
+    await refusalOf(`
+      const rec: Record<string, unknown> = { a: 1 };
+      console.log(Object.entries(rec).flat(2).length);
+    `),
+  ).toMatch(/^SC2020: '\.flat over tuple elements with a checked-dynamic position/);
 });

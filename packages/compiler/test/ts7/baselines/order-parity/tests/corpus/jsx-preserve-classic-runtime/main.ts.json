@@ -1,0 +1,11 @@
+{
+ "order": [
+  "<repo>/tests/corpus/jsx-preserve-classic-runtime/html.ts",
+  "<repo>/tests/corpus/jsx-preserve-classic-runtime/page.tsx",
+  "<repo>/tests/corpus/jsx-preserve-classic-runtime/runtime/jsx-runtime.ts",
+  "<repo>/tests/corpus/jsx-preserve-classic-runtime/pragma.tsx",
+  "<repo>/tests/corpus/jsx-preserve-classic-runtime/tagged.jsx",
+  "<repo>/tests/corpus/jsx-preserve-classic-runtime/main.ts"
+ ],
+ "diags": []
+}

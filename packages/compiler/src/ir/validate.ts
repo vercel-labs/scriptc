@@ -5328,15 +5328,14 @@ function validateFunction(
       if (!ok) err(`libCall http.resSocket must return the 'Socket | null' union`, e.loc);
       return true;
     }
-    if (e.fn === "http.reqH2Stream") {
+    if (e.fn === "http.reqH2Stream" || e.fn === "http.resH2Stream") {
       const def = e.type.kind === "union" ? unions.get(e.type.unionId) : undefined;
       const ok =
         def &&
         def.arms.length === 2 &&
         def.arms.some((a) => a.kind === "http2Stream") &&
         def.arms.some((a) => a.kind === "undefinedT");
-      if (!ok)
-        err(`libCall http.reqH2Stream must return the 'Http2Stream | undefined' union`, e.loc);
+      if (!ok) err(`libCall ${e.fn} must return the 'Http2Stream | undefined' union`, e.loc);
       return true;
     }
     if (

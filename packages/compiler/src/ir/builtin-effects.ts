@@ -1041,6 +1041,7 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   // The unguarded h2-only stream call: always throws Node's TypeError.
   "http2.streamUndefCall",
   "http.reqH2StreamOrThrow",
+  "http.resH2StreamOrThrow",
   // A read of a declare-d const nothing defines: always throws Node's
   // catchable ReferenceError.
   "global.undefRead",

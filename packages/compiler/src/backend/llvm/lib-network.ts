@@ -35,9 +35,14 @@ export function emitNetworkHttpLibCall(host: LlvmEmitterContext, e: LibCallExpr)
     return emitTlsLibCall(host, e);
   if (e.fn === "net.connectLookup") return emitLookupConnect(host, e);
   if (e.fn === "http.serverOnConnect") return emitConnectListener(host, e);
-  if (e.fn === "http.reqH2Stream") {
+  if (e.fn === "http.reqH2Stream" || e.fn === "http.resH2Stream") {
     const args = e.args.map((arg) => abiValue(host, host.emitExpr(arg)));
-    const value = callRuntime(host, "scr_http_req_h2_stream", "ptr", args);
+    const value = callRuntime(
+      host,
+      e.fn === "http.reqH2Stream" ? "scr_http_req_h2_stream" : "scr_http_res_h2_stream",
+      "ptr",
+      args,
+    );
     return nullableReference(host, e.type, value, "http2Stream", "undefinedT");
   }
   if (e.fn === "http.requestConn" || e.fn === "http.requestConnCb") {

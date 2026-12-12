@@ -67,6 +67,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "insp.jsonDyn": "scr_util_format_j",
   "insp.jsonDynValue": "scr_util_format_j_value",
   "http.reqH2StreamOrThrow": "scr_http_req_h2_stream_or_throw",
+  "http.resH2StreamOrThrow": "scr_http_res_h2_stream_or_throw",
   "intl.segmenterNew": "scr_intl_segmenter_new",
   "intl.segmenterRefusing": "scr_intl_segmenter_refusing",
   "icu.segmenterWord": "scr_intl_segmenter_word_new",

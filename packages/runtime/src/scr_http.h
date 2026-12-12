@@ -80,6 +80,8 @@ ScrHttpReq *scr_http_h2_req_new(ScrNetSocket *sock /*borrowed, nullable*/,
                                  void *stream /*borrowed, nullable*/); /* +1 */
 void *scr_http_req_h2_stream(ScrHttpReq *r); /* +1 or NULL */
 void *scr_http_req_h2_stream_or_throw(ScrHttpReq *r, ScrStr *member /*borrowed*/); /* +1 */
+void *scr_http_res_h2_stream(ScrHttpRes *r);
+void *scr_http_res_h2_stream_or_throw(ScrHttpRes *r, ScrStr *member);
 void scr_http_h2_req_line(ScrHttpReq *r, ScrStr *method /*borrowed, nullable*/,
                            ScrStr *url /*borrowed, nullable*/);
 void scr_http_h2_req_header(ScrHttpReq *r, ScrStr *name /*borrowed*/, ScrStr *value /*borrowed*/);

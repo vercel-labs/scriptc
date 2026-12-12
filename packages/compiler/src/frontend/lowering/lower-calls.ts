@@ -327,7 +327,7 @@ import { narrowClassUnion, structuralReadType } from "./class-unions.js";
 import {
   httpClientFnBindingOf,
   httpClientFnRefOf,
-  lowerCompatReqStreamOptionalCall,
+  lowerCompatStreamOptionalCall,
   lowerHttpClientFnCall,
   lowerHttpClientFnRefCall,
   lowerNetConnectCall,
@@ -1384,8 +1384,8 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
   if (helperReturn) return helperReturn;
   const processOptional = lowerer.lowerProcessOptionalMethodCall(expr);
   if (processOptional) return processOptional;
-  const reqStreamOptional = lowerCompatReqStreamOptionalCall(lowerer, expr);
-  if (reqStreamOptional) return reqStreamOptional;
+  const compatStreamOptional = lowerCompatStreamOptionalCall(lowerer, expr);
+  if (compatStreamOptional) return compatStreamOptional;
   // `t.unref?.()` on a Timeout handle — same story: the method always
   // exists, so the optional call is the call.
   if (expr.questionDotToken && ts.isPropertyAccessExpression(expr.expression)) {

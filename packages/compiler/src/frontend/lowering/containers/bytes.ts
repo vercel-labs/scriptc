@@ -882,8 +882,11 @@ export function lowerBytesStaticCall(
   const node = call.arguments.nodes[0]!;
   const source = lowerer.lowerExpr(node);
   if (call.arguments.nodes.length > 1) {
-    if (!["string", "array", "bytes"].includes(source.type.kind))
-      lowerer.noLowering("TypedArray.from mapper over this source representation", call);
+    // The mapped conversion runs on the dynamic input either way: the
+    // runtime's Array.from iterator answers both iterable and array-like
+    // sources ({length: n} included) with the same length coercion and
+    // indexed reads JavaScript specifies, so the source's static shape
+    // restricts nothing here.
     const loc = locOf(call);
     const key = `%builtin.${elem}.fromMapped`;
     if (lowerer.liftedFnNamed(key) === undefined) {
@@ -894,16 +897,19 @@ export function lowerBytesStaticCall(
           lowerer.declareHiddenLocal(name, DYN),
         );
         const [input, mapper, receiver] = locals.map((local) => varRef(local.id, DYN, loc));
-        const collected = lowerCheckedArrayFrom(lowerer, input!, loc);
+        // One pass, exactly like Array.from: read the element, invoke the
+        // mapper, convert and store — so the indexed reads stay live (a
+        // mapper that writes the source changes what the later indices
+        // read) and indexed getters fire interleaved with the mapper, the
+        // ordering JavaScript specifies.
         const mapped = lowerCheckedArrayFrom(
           lowerer,
-          collected.result,
+          input!,
           loc,
           mapper!,
           receiver!,
           true,
         );
-        // Consume the iterable before mapping, but validate the mapper first.
         lowerer.liftedFns.push({
           name: key,
           params: locals.map((local) => ({ localId: local.id, name: local.name, type: DYN })),
@@ -911,9 +917,7 @@ export function lowerBytesStaticCall(
           locals: context.locals,
           loc,
           body: [
-            mapped.stmts[0]!,
-            ...collected.stmts,
-            ...mapped.stmts.slice(1),
+            ...mapped.stmts,
             {
               kind: "return",
               value: {

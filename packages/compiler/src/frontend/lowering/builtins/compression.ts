@@ -1,4 +1,5 @@
 import { refuseCallbackThis } from "../callback-arg.js";
+import { lowerOptionalArgument } from "../optional-arguments.js";
 import { lowerBuiltinByteInput, errorFirstBytesCallback } from "./arguments.js";
 import { dynUndefinedExpr, numLit, varRef } from "../../../ir/build.js";
 import { InternalCompilerError } from "../../../errors.js";
@@ -655,14 +656,19 @@ export function lowerZlibModuleCall(
         "crc32(data[, initialValue]) is supported",
       );
     }
+    const seed = expr.arguments.nodes[1];
     return {
       kind: "libCall",
       fn: "zlib.crc32",
       args: [
         lowerBuiltinByteInput(lowerer, expr.arguments.nodes[0]!, loc, "zlib"),
-        expr.arguments.nodes[1]
-          ? lowerer.lowerExprExpecting(expr.arguments.nodes[1]!, F64)
-          : { kind: "numLit", value: 0, type: F64, loc },
+        // Node's `crc32(data, value = 0)` reads an omitted seed and an
+        // explicitly undefined one (or a `number | undefined` seed's
+        // undefined arm) as 0. A supplied null is a value Node's own
+        // validation rejects, so it keeps the strict conversion.
+        seed
+          ? lowerOptionalArgument(lowerer, seed, F64, numLit(0, loc), { nullArm: "reject" })
+          : numLit(0, loc),
       ],
       type: F64,
       loc,

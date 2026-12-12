@@ -169,14 +169,11 @@ static void scr_zs_step_work(void *payload) {
                        zs->out_buf + zs->out_offset, zs->avail_out_before);
 }
 
-static ScrError *scr_zs_engine_error(const ScrZlibError *ze) {
-  ScrStr *message = scr_str_new(ze->message, strlen(ze->message));
-  ScrError *err = scr_error_new(SCR_ERR_ERROR, message);
-  scr_str_release(message);
-  err->system_errno = ze->err;
-  scr_error_set_code(err, ze->code);
-  return err;
-}
+/* The engine failed: Node's error for an engine failure — Error(message) with
+ * errno and code — except a codec's trailing-junk report, which Node raises
+ * as the ERR_TRAILING_JUNK_AFTER_STREAM_END TypeError carrying no errno.
+ * scr_zlib_error_new owns that split, shared with the one-shot runs. */
+static ScrError *scr_zs_engine_error(const ScrZlibError *ze) { return scr_zlib_error_new(ze); }
 
 static void scr_zs_destroy_with(ScrStream *s, ScrError *err /*moves*/) {
   scr_stream_release(scr_stream_destroy(s, err));

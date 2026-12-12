@@ -18301,18 +18301,22 @@ export class Lowerer {
         // untyped conversion runtime (classToStringRegistrations): the
         // nearest declaration at or above the constructed class, like the
         // custom inspect method. Its units exist only for classes whose
-        // plan the untyped conversion can run.
+        // plan the untyped conversion can run. A getter of the name defines
+        // the conversion the same way (`get toString() { return () => ""; }`):
+        // the registration reads it, then calls the function it answers.
         const converted = this.classes.get(name.slice(1, -".constructor".length)) ?? null;
         for (const conversion of ["sym:toPrimitive", "toString"] as const) {
-          let declaredAt: ClassInfo | null = null;
-          for (let c = converted; c; c = c.base) {
-            if (units.has(`%${c.def.name}.${conversion}`)) {
-              declaredAt = c;
-              break;
+          let declared: { at: ClassInfo; member: string } | null = null;
+          for (let c = converted; c && !declared; c = c.base) {
+            for (const member of [conversion, `get:${conversion}`]) {
+              if (units.has(`%${c.def.name}.${member}`)) {
+                declared = { at: c, member };
+                break;
+              }
             }
           }
-          if (declaredAt) {
-            this.noteVirtualEdge(declaredAt, conversion);
+          if (declared) {
+            this.noteVirtualEdge(declared.at, declared.member);
             break;
           }
         }

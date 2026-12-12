@@ -34,11 +34,25 @@ export type StringConversionHint = "string" | "default";
 type ConversionMethod = "sym:toPrimitive" | "valueOf" | "toString";
 
 /** How an instance of one class converts: through one of its methods,
- * through the Date.prototype method `date` of a class declared `extends
- * Date`, or through Object.prototype.toString ("[object Object]"). */
+ * through the function a getter of the method's name answers (`hook`, the
+ * getter's function type: `get toString() { return () => "x"; }`), through
+ * the Date.prototype method `date` of a class declared `extends Date`, or
+ * through Object.prototype.toString ("[object Object]"). */
 type Plan =
-  | { method: ConversionMethod; ret: IrType }
+  | { method: ConversionMethod; ret: IrType; hook?: FuncType }
   | { method: null; date?: "toString" | "valueOf"; tag?: ToStringTag };
+
+type FuncType = IrType & { kind: "func" };
+
+/** The member a conversion finds under one of its method names: the
+ * nearest class of the chain that declares the name, as a method, a getter,
+ * or a setter without a getter (whose read answers undefined). JavaScript's
+ * property lookup stops at the first prototype that holds the name, so an
+ * accessor shadows a method above it and a method an accessor. */
+type ConversionMember =
+  | { kind: "method"; ret: IrType }
+  | { kind: "getter"; ret: IrType }
+  | { kind: "setter" };
 
 /** Where Object.prototype.toString finds a class's Symbol.toStringTag: a
  * string field (`[Symbol.toStringTag] = "LRUCache"`) or a getter that
@@ -272,7 +286,10 @@ function plannedConversion(
   const loc = value.loc;
   const prefix: IrStmt[] = [];
   let receiver = value;
-  if (tops.length > 0 && !isSafeToRepeat(value)) {
+  // A getter-defined hook reads the instance twice: the getter runs on it,
+  // then the function it answers is called with it as `this`.
+  const readsTwice = [...plans.values()].some((p) => p.method !== null && p.hook !== undefined);
+  if ((tops.length > 0 || readsTwice) && !isSafeToRepeat(value)) {
     const local = lowerer.declareHiddenLocal("%converted", value.type);
     prefix.push({ kind: "varDecl", localId: local.id, init: value, loc });
     receiver = varRef(local.id, value.type, loc);
@@ -328,8 +345,28 @@ function plannedConversion(
     }
     if (plan.method === null)
       return finish({ kind: "strLit", value: "[object Object]", type: STRING, loc });
-    const args: IrExpr[] =
-      plan.method === "sym:toPrimitive" ? [{ kind: "strLit", value: hint, type: STRING, loc }] : [];
+    const hintArg: IrExpr = { kind: "strLit", value: hint, type: STRING, loc };
+    if (plan.hook) {
+      // GetMethod reads the property once, then Call(func, O) with the
+      // hint for Symbol.toPrimitive and no argument otherwise. A getter's
+      // function value is called as a direct `o.toString()` call of it is,
+      // with the instance as its `this`.
+      const fn = plan.hook;
+      const getter = accessorCall(lowerer, cls.def.name, `get:${plan.method}`, object, [], fn, loc);
+      const args =
+        plan.method === "sym:toPrimitive" && fn.params.length === 1
+          ? [lowerer.coerceToExpected(hintArg, fn.params[0]!)]
+          : [];
+      return finish({
+        kind: "callValue",
+        callee: getter,
+        receiver: lowerer.coerceToExpected(object, DYN),
+        args,
+        type: plan.ret,
+        loc,
+      });
+    }
+    const args: IrExpr[] = plan.method === "sym:toPrimitive" ? [hintArg] : [];
     return finish(accessorCall(lowerer, cls.def.name, plan.method, object, args, plan.ret, loc));
   };
   // "[object Object]" reads nothing of the instance, but the receiver
@@ -369,9 +406,11 @@ function plannedConversion(
  * instance field, a callback member or a prototype write), an abstract
  * method with no implementation below (the direct call refuses it), and a
  * conversion Node calls without arguments but the compiled method needs
- * them. Those keep the runtime's refusal by name. A declared answer that
- * is not a primitive registers too: the runtime throws Node's TypeError
- * when the conversion produces it. */
+ * them. Those keep the runtime's refusal by name. A getter of the name
+ * (`hook`) registers when it answers a function the conversion can call
+ * as Node does (hookCallable), and is called through that function. A
+ * declared answer that is not a primitive registers too: the runtime
+ * throws Node's TypeError when the conversion produces it. */
 export function classStringMethod(
   lowerer: Lowerer,
   info: ClassInfo,
@@ -380,6 +419,7 @@ export function classStringMethod(
   method: "sym:toPrimitive" | "toString";
   ret: IrType;
   params: ParamShape[];
+  hook?: FuncType;
 } | null {
   const exotic = declared(lowerer, info, "sym:toPrimitive");
   const to = exotic ?? declared(lowerer, info, "toString");
@@ -388,6 +428,13 @@ export function classStringMethod(
   if (!exotic) {
     if (info.fields.has("toString") || isClassCallback(lowerer, info, "toString")) return null;
     if (lowerer.prototypeMethodAccesses.has("toString")) return null;
+  }
+  // A setter without a getter reads undefined, which ToPrimitive skips:
+  // the runtime's own conversion answers that shape.
+  if (to.kind === "setter") return null;
+  if (to.kind === "getter") {
+    const hook = accessorConversionHook(lowerer, info, method);
+    return hook ? { method, ret: hook.ret, params: [], hook } : null;
   }
   const found = findMethodOn(lowerer, info, method)!;
   // A builtin base's conversion (Error.prototype.toString, Array's) is the
@@ -417,20 +464,37 @@ export function classStringMethod(
 function classToStringDynHelper(
   lowerer: Lowerer,
   t: IrType & { kind: "object" },
-  method: "sym:toPrimitive" | "toString",
-  ret: IrType,
-  params: ParamShape[],
+  plan: NonNullable<ReturnType<typeof classStringMethod>>,
   loc: SrcLoc,
 ): string {
+  const { method, ret, params, hook } = plan;
   const name = keyedHelperName(lowerer, "%util.clsString", typeKey(t));
-  const args: IrExpr[] = [];
-  if (method === "sym:toPrimitive" && params.length > 0) {
-    args.push(lowerer.coerceToExpected(strLit("string", loc), params[0]!.type));
+  const self = varRef("v.0", t, loc);
+  let call: IrExpr;
+  if (hook) {
+    const getter = accessorCall(lowerer, t.className, `get:${method}`, self, [], hook, loc);
+    const args =
+      method === "sym:toPrimitive" && hook.params.length === 1
+        ? [lowerer.coerceToExpected(strLit("string", loc), hook.params[0]!)]
+        : [];
+    call = {
+      kind: "callValue",
+      callee: getter,
+      receiver: lowerer.coerceToExpected(self, DYN),
+      args,
+      type: ret,
+      loc,
+    };
+  } else {
+    const args: IrExpr[] = [];
+    if (method === "sym:toPrimitive" && params.length > 0) {
+      args.push(lowerer.coerceToExpected(strLit("string", loc), params[0]!.type));
+    }
+    for (let i = args.length; i < params.length; i++) {
+      args.push(omittedArgFor(lowerer, params[i]!.type, loc)!);
+    }
+    call = accessorCall(lowerer, t.className, method, self, args, ret, loc);
   }
-  for (let i = args.length; i < params.length; i++) {
-    args.push(omittedArgFor(lowerer, params[i]!.type, loc)!);
-  }
-  const call = accessorCall(lowerer, t.className, method, varRef("v.0", t, loc), args, ret, loc);
   const body: IrStmt[] = [
     {
       kind: "varDecl",
@@ -475,7 +539,7 @@ export function classToStringRegistrations(lowerer: Lowerer, loc: SrcLoc): IrStm
     const plan = classStringMethod(lowerer, info, loc);
     if (!plan) continue;
     const t = { kind: "object" as const, className: info.def.name };
-    const fn = classToStringDynHelper(lowerer, t, plan.method, plan.ret, plan.params, loc);
+    const fn = classToStringDynHelper(lowerer, t, plan, loc);
     lowerer.classStringHelpers.set(info.def.name, fn);
     stmts.push({
       kind: "exprStmt",
@@ -562,7 +626,11 @@ function depth(info: ClassInfo): number {
 }
 
 function samePlan(a: Plan, b: Plan): boolean {
-  if (a.method !== null || b.method !== null) return a.method === b.method;
+  if (a.method !== null || b.method !== null)
+    return (
+      a.method === b.method &&
+      (a.method !== null && a.hook !== undefined) === (b.method !== null && b.hook !== undefined)
+    );
   return a.date === b.date && a.tag?.owner === b.tag?.owner && a.tag?.getter === b.tag?.getter;
 }
 
@@ -586,16 +654,89 @@ function toStringTagOf(lowerer: Lowerer, info: ClassInfo, node: ts.Node): ToStri
   return { owner: getter.declarer, getter: true };
 }
 
-/** A conversion method the class declares or inherits (a field of that
- * name is an instance property the program sets, refused separately). */
+/** The conversion member the class declares or inherits under `method`
+ * (a field of that name is an instance property the program sets, refused
+ * separately). */
 function declared(
   lowerer: Lowerer,
   info: ClassInfo,
   method: ConversionMethod,
-): { ret: IrType } | null {
+): ConversionMember | null {
   if (info.fields.has(method)) return null;
-  const found = findMethodOn(lowerer, info, method);
-  return found ? { ret: found.sig.ret } : null;
+  for (let cls: ClassInfo | null = info; cls; cls = cls.base) {
+    const sig = cls.methods.get(method);
+    if (sig) return { kind: "method", ret: sig.ret };
+    const getter = cls.methods.get(`get:${method}`);
+    if (getter) return { kind: "getter", ret: getter.ret };
+    if (cls.methods.has(`set:${method}`)) return { kind: "setter" };
+  }
+  return null;
+}
+
+/** The plan of a conversion through `member`, found under `method`. A
+ * method converts when its answer is a primitive. A getter converts when
+ * it answers a function the conversion can call as Node does (no argument,
+ * or the hint for Symbol.toPrimitive) whose answer is a primitive. The
+ * other accessor shapes would make ToPrimitive skip the member, try the
+ * next one, or throw, depending on values the types do not pin, and are
+ * refused by name. */
+function memberPlan(
+  lowerer: Lowerer,
+  node: ts.Node,
+  info: ClassInfo,
+  method: ConversionMethod,
+  member: ConversionMember,
+): Plan {
+  const name = method === "sym:toPrimitive" ? "[Symbol.toPrimitive]" : `'${method}'`;
+  if (member.kind === "method") {
+    if (!primitive(lowerer, member.ret))
+      refuse(lowerer, node, info, `a ${name} method that can return an object`);
+    return { method, ret: member.ret };
+  }
+  if (member.kind === "setter") refuse(lowerer, node, info, `a ${name} accessor without a getter`);
+  const fn = member.ret;
+  if (fn.kind !== "func")
+    refuse(lowerer, node, info, `a ${name} getter that does not always return a function`);
+  if (!hookCallable(fn, method))
+    refuse(
+      lowerer,
+      node,
+      info,
+      `a ${name} getter whose function takes parameters the conversion does not pass`,
+    );
+  if (!primitive(lowerer, fn.ret))
+    refuse(lowerer, node, info, `a ${name} getter whose function can return an object`);
+  return { method, ret: fn.ret, hook: fn };
+}
+
+/** The function type a getter answers when the getter defines the
+ * conversion `method` of `info`'s instances: the nearest member of that
+ * name is a getter with an implementation, compiled from the program, whose
+ * answer the conversion can call (hookCallable). The untyped conversions
+ * call it as the typed ones do. Null otherwise. */
+export function accessorConversionHook(
+  lowerer: Lowerer,
+  info: ClassInfo,
+  method: ConversionMethod,
+): FuncType | null {
+  const member = declared(lowerer, info, method);
+  if (member?.kind !== "getter" || !hookCallable(member.ret, method)) return null;
+  const getter = findMethodOn(lowerer, info, `get:${method}`)!;
+  if (getter.declarer.def.runtime) return null;
+  if (getter.sig.abstract === true && !lowerer.overrideBelow(info, `get:${method}`)) return null;
+  return member.ret;
+}
+
+/** Whether a getter's answer is a function the conversion can call as Node
+ * does: Symbol.toPrimitive with the hint, the others with no argument. The
+ * function may declare no parameter past those, and the hint's parameter
+ * takes a string. */
+function hookCallable(fn: IrType, method: ConversionMethod): fn is FuncType {
+  if (fn.kind !== "func") return false;
+  if (fn.rest === true || fn.restAbi !== undefined || fn.argumentsAll === true) return false;
+  const passed = method === "sym:toPrimitive" ? 1 : 0;
+  if (fn.params.length > passed) return false;
+  return fn.params.length === 0 || fn.params[0]!.kind === "string";
 }
 
 function planOf(
@@ -609,11 +750,7 @@ function planOf(
     return tag ? { method: null, tag } : { method: null };
   }
   const exotic = declared(lowerer, info, "sym:toPrimitive");
-  if (exotic) {
-    if (!primitive(lowerer, exotic.ret))
-      refuse(lowerer, node, info, "a [Symbol.toPrimitive] method that can return an object");
-    return { method: "sym:toPrimitive", ret: exotic.ret };
-  }
+  if (exotic) return memberPlan(lowerer, node, info, "sym:toPrimitive", exotic);
   // OrdinaryToPrimitive: "string" tries toString first, which every object
   // has (Object.prototype.toString answers a string); "default" and
   // "number" try valueOf first, whose Object.prototype version answers the
@@ -628,9 +765,7 @@ function planOf(
       if (date && method !== "sym:toPrimitive") return { method: null, date: method };
       continue;
     }
-    if (!primitive(lowerer, found.ret))
-      refuse(lowerer, node, info, `a '${method}' method that can return an object`);
-    return { method, ret: found.ret };
+    return memberPlan(lowerer, node, info, method, found);
   }
   const tag = toStringTagOf(lowerer, info, node);
   return tag ? { method: null, tag } : { method: null };

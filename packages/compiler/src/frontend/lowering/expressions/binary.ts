@@ -3140,8 +3140,24 @@ export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr
       op === ts.SyntaxKind.GreaterThanToken ||
       op === ts.SyntaxKind.GreaterThanEqualsToken
     ) {
-      const big = left.type.kind === "bigint" ? left : right;
-      const num = left.type.kind === "f64" ? left : right;
+      const leftBig = left.type.kind === "bigint";
+      const big = leftBig ? left : right;
+      // `bigint.cmpNumber` takes the bigint operand first, so the number
+      // operand of `number <op> bigint` would otherwise be evaluated after
+      // the right one. The left operand is held in a hidden local first when
+      // it cannot be repeated for free, or when it only reads and the right
+      // operand may write what it reads. A pure pair keeps its place and
+      // costs nothing.
+      const prefix: IrStmt[] = [];
+      const holdNumberOperand = (operand: IrExpr): IrExpr => {
+        const tmp = lowerer.declareHiddenLocal("%bignum", F64);
+        prefix.push({ kind: "varDecl", localId: tmp.id, init: operand, loc });
+        return { kind: "varRef", localId: tmp.id, type: F64, loc };
+      };
+      const leftReadsOnly = isSafeToRepeat(left);
+      const holdLeft =
+        !leftBig && (leftReadsOnly ? !isReadOnlyEvaluation(right) : !isSafeToDiscard(left));
+      const num = leftBig ? right : holdLeft ? holdNumberOperand(left) : left;
       const cmp: IrExpr = {
         kind: "libCall",
         fn: "bigint.cmpNumber",
@@ -3160,7 +3176,6 @@ export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr
         loc,
       };
       const zero: IrExpr = { kind: "numLit", value: 0, type: F64, loc };
-      const leftBig = left.type.kind === "bigint";
       const cmpOp = leftBig
         ? op === ts.SyntaxKind.LessThanToken
           ? "<"
@@ -3186,7 +3201,7 @@ export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr
       };
       return {
         kind: "seqExpr",
-        stmts: [{ kind: "varDecl", localId: cmpLocal.id, init: cmp, loc }],
+        stmts: [...prefix, { kind: "varDecl", localId: cmpLocal.id, init: cmp, loc }],
         result,
         type: BOOL,
         loc,

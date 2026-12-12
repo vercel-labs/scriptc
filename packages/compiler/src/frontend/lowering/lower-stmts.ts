@@ -124,7 +124,14 @@ import { lowerDeclaredMemberLiteral, viewTargetOf } from "./view-literals.js";
 import { importMetaBindingSource } from "./import-meta.js";
 import { lowerTupleOrEmptyPattern, nullishEmptyPatternSource } from "./nullish-empty-pattern.js";
 import { anyResidueReplacedBy } from "./any-collection-residue.js";
-import { iteratorCanStep, iteratorValue } from "./iterator-consumption.js";
+import {
+  arrayLoop,
+  iteratorCanStep,
+  iteratorForClose,
+  iteratorNext,
+  iteratorValue,
+  openIterator,
+} from "./iterator-consumption.js";
 import { notIterableSpelling } from "./iterable-spelling.js";
 import { isPrivateSplitConsumer } from "./split-consumers.js";
 import { InternalCompilerError } from "../../errors.js";
@@ -18188,6 +18195,7 @@ function lowerForOfDyn(
   needsClose.mutable = true;
   const error = lowerer.declareHiddenLocal("%dofError", CAUGHT);
   const syncIterator = asyncLoop ? lowerer.declareHiddenLocal("%dofSync", BOOL) : null;
+  const array = asyncLoop ? null : arrayLoop(lowerer);
   lowerer.untypedLoops.set(generator, {
     kind: generator.id,
     value: value.id,
@@ -18218,11 +18226,11 @@ function lowerForOfDyn(
     type: DYN,
     loc,
   });
-  const call = (callee: IrExpr): IrExpr =>
+  const call = (callee: IrExpr, receiver: IrExpr): IrExpr =>
     check({
       kind: "dynCall",
       callee,
-      receiver: varRef(iterator.id, DYN, loc),
+      receiver,
       calleeName: "iterator method",
       args: [],
       type: DYN,
@@ -18234,11 +18242,11 @@ function lowerForOfDyn(
     value: { kind: "boolLit", value, type: BOOL, loc },
     loc,
   });
-  const close = (): IrStmt[] => [
+  const closeWith = (target: IrExpr): IrStmt[] => [
     {
       kind: "varDecl",
       localId: returned.id,
-      init: get(varRef(iterator.id, DYN, loc), "return"),
+      init: get(target, "return"),
       loc,
     },
     {
@@ -18266,14 +18274,14 @@ function lowerForOfDyn(
                 awaitDyn({
                   kind: "dynCall",
                   callee: varRef(returned.id, DYN, loc),
-                  receiver: varRef(iterator.id, DYN, loc),
+                  receiver: target,
                   calleeName: "iterator method",
                   args: [],
                   type: DYN,
                   loc,
                 }),
               )
-            : call(varRef(returned.id, DYN, loc)),
+            : call(varRef(returned.id, DYN, loc), target),
           loc,
         },
         // A synchronous iterator's return() result is read as the
@@ -18302,6 +18310,20 @@ function lowerForOfDyn(
       loc,
     },
   ];
+  const close = (): IrStmt[] => {
+    const original = varRef(iterator.id, DYN, loc);
+    if (array === null) return closeWith(original);
+    const receiver = lowerer.declareHiddenLocal("%dofCloseIterator", DYN);
+    return [
+      {
+        kind: "varDecl",
+        localId: receiver.id,
+        init: iteratorForClose(array, original, loc),
+        loc,
+      },
+      ...closeWith(varRef(receiver.id, DYN, loc)),
+    ];
+  };
   const elemInit = (): IrExpr => varRef(value.id, DYN, loc);
   lowerer.scopes.push(new Map());
   try {
@@ -18395,6 +18417,7 @@ function lowerForOfDyn(
                 done,
                 loc,
                 "iterator method",
+                array,
               ),
           loc,
         },
@@ -18415,18 +18438,21 @@ function lowerForOfDyn(
     return {
       kind: "block",
       body: [
-        {
-          kind: "varDecl",
-          localId: iterator.id,
-          init: check({
-            kind: "libCall",
-            fn: asyncLoop && !syncOpen ? "dyn.asyncIteratorOpen" : "dyn.iterator",
-            args: [iterable, { kind: "strLit", value: spell, type: STRING, loc }],
-            type: DYN,
-            loc,
-          }),
+        ...openIterator(
+          lowerer,
+          array,
+          iterator,
+          iterable,
+          (source) =>
+            check({
+              kind: "libCall",
+              fn: asyncLoop && !syncOpen ? "dyn.asyncIteratorOpen" : "dyn.iterator",
+              args: [source, { kind: "strLit", value: spell, type: STRING, loc }],
+              type: DYN,
+              loc,
+            }),
           loc,
-        },
+        ),
         ...(syncIterator
           ? [
               {
@@ -18448,7 +18474,7 @@ function lowerForOfDyn(
         {
           kind: "varDecl",
           localId: next.id,
-          init: get(varRef(iterator.id, DYN, loc), "next"),
+          init: iteratorNext(array, get(varRef(iterator.id, DYN, loc), "next"), loc),
           loc,
         },
         {

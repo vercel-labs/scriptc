@@ -1388,6 +1388,8 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   "dyn.asyncIteratorOpen",
   "dyn.iteratorResult",
   "dyn.iteratorStep",
+  // An array hole reads through the prototype, whose getter can throw.
+  "dyn.arrayIterAt",
   "dyn.mapSeedEntries",
   "dyn.mapSeedEntry",
   "dyn.freeze",

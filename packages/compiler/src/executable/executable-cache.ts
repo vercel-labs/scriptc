@@ -141,6 +141,7 @@ export interface EarlyExecutableNativeFeatures {
   typeOrigins?: boolean;
   conversionTrace?: boolean;
   dynForAwait?: boolean;
+  dynArrayIter?: boolean;
   dynCollections?: boolean;
   dynIntegrityQueries?: boolean;
   reflectProtoTarget?: boolean;

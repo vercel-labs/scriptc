@@ -2290,6 +2290,9 @@ const RUNTIME_FEATURE_RULES = {
   typeOrigins: rule({ initial: (mod) => (mod.declOrigins?.length ?? 0) > 0 }),
   /** for await over checked-dynamic values (scr_dyn_for_await.c). */
   dynForAwait: rule({ fns: ["dyn.asyncIteratorOpen", "dyn.asyncIteratorWasSync"] }),
+  /** for-of over a checked-dynamic array stepped by index
+   * (scr_dyn_array_iter.c). */
+  dynArrayIter: rule({ fns: ["dyn.arrayIterFast", "dyn.arrayIterAt", "dyn.arrayIterDone"] }),
   /** A keyed collection's prototype as a value, Map.prototype's members,
    * the constructors' adder lookup and the ES2025 Set compositions over a
    * set-like (scr_dyn_collections.c). The unit calls into the dyn-invoke
@@ -3342,6 +3345,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     declAdopt: false,
     typeOrigins: false,
     dynForAwait: false,
+    dynArrayIter: false,
     dynCollections: false,
     dynIntegrityQueries: false,
     reflectProtoTarget: false,

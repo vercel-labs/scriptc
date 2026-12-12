@@ -111,6 +111,7 @@ export interface RuntimeFeatureSet extends NativeLinkFeatures {
   typeOrigins: boolean;
   conversionTrace: boolean;
   dynForAwait: boolean;
+  dynArrayIter: boolean;
   dynCollections: boolean;
   dynIntegrityQueries: boolean;
   reflectProtoTarget: boolean;
@@ -425,6 +426,7 @@ export function effectiveRuntimeFeatures(
     typeOrigins: features.typeOrigins === true,
     conversionTrace: features.conversionTrace === true,
     dynForAwait: features.dynForAwait === true,
+    dynArrayIter: features.dynArrayIter === true,
     dynCollections: features.dynCollections === true,
     dynIntegrityQueries: features.dynIntegrityQueries === true,
     reflectProtoTarget: features.reflectProtoTarget === true,

@@ -108,6 +108,9 @@ export interface EarlyLibraryNativeFeatures {
   /** An instanceof on an untyped value reads the class's prototype
    * (scr_dyn_class_test.c). Absent (false) otherwise. */
   classTestPrototype?: boolean;
+  /** Object(primitive) in a JavaScript source builds through
+   * scr_js_wrapper.c. Absent (false) otherwise. */
+  primitiveWrapper?: boolean;
   /** assert.ifError's inspection table: the SCR_ASSERT_INSPECT_OPS build of
    * scr_inspect.c, installed by scr_inspect_install() from the initializer. */
   assertIfErrorDyn?: boolean;

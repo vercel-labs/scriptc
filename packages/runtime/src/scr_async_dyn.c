@@ -2377,9 +2377,7 @@ static bool scr_warning_is_deprecation(const ScrDyn *w) {
 }
 
 /* NODE_NO_WARNINGS=1: Node reads it once at startup (exactly the value "1")
- * and leaves out its default report, while 'warning' listeners still run. The
- * process's own environment table is not the program's `process.env`, so an
- * assignment at run time changes nothing here, as in Node. */
+ * and leaves out its default report, while 'warning' listeners still run. */
 static bool scr_warnings_silenced(void) { return scr_env_no_warnings(); }
 
 /* The body of Node's startup 'warning' listener: "(node:pid) [CODE] Name:

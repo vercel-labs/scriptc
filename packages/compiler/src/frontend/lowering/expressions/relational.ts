@@ -828,7 +828,29 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
     if (eventKind >= 0) {
       const value = lowerer.coerceInto(expr.left, lowerer.lowerExpr(expr.left), DYN);
       const kind: IrExpr = { kind: "numLit", value: eventKind, type: F64, loc };
-      return { kind: "libCall", fn: "event.is", args: [value, kind], type: BOOL, loc };
+      const test: IrExpr = {
+        kind: "libCall",
+        fn: "event.is",
+        args: [value, kind],
+        type: BOOL,
+        loc,
+      };
+      const load = lowerer.httpMemberReceiverLoad(expr.right, loc);
+      if (load === null) return test;
+      const held = lowerer.declareHiddenLocal("%eventTested", DYN);
+      return {
+        kind: "seqExpr",
+        stmts: [{ kind: "varDecl", localId: held.id, init: value, loc }, load],
+        result: {
+          kind: "libCall",
+          fn: "event.is",
+          args: [varRef(held.id, DYN, loc), kind],
+          type: BOOL,
+          loc,
+        },
+        type: BOOL,
+        loc,
+      };
     }
   }
   {

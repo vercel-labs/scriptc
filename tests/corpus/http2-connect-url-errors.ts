@@ -19,6 +19,7 @@ const attempt = (label: string, authority: string) => {
 };
 
 attempt("port-99999", "http://127.0.0.1:99999");
+attempt("port-70000", "http://127.0.0.1:70000");
 attempt("port-neg", "http://127.0.0.1:-1");
 attempt("port-empty", "http://127.0.0.1:");
 attempt("port-abc", "http://127.0.0.1:abc");

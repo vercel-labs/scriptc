@@ -442,8 +442,16 @@ function lowerTypeofAnswer(
   ) {
     return { kind: "strLit", value: "undefined", type: STRING, loc };
   }
-  if (constructorGlobalTypeof(lowerer, tested) !== null)
-    return { kind: "strLit", value: "function", type: STRING, loc };
+  {
+    const callable = constructorGlobalTypeof(lowerer, tested);
+    if (callable !== null) {
+      const answer: IrExpr = { kind: "strLit", value: callable, type: STRING, loc };
+      const load = lowerer.httpMemberReceiverLoad(tested, loc);
+      return load === null
+        ? answer
+        : { kind: "seqExpr", stmts: [load], result: answer, type: STRING, loc };
+    }
+  }
   // `typeof global.setTimeout` / `typeof globalThis.queueMicrotask`: a
   // callable standard-library global read through the global object
   // answers like its bare spelling, without reading the value.

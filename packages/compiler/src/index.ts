@@ -802,7 +802,7 @@ function executableNativeFeatures(
       mod,
       largePages,
       carriesDebugSources(optimization, strip),
-      false,
+      nativeCodegenTarget()?.objectFormat === "coff",
       knownRuntimeFeatures,
     ),
   };
@@ -1521,7 +1521,8 @@ async function prepareExecutableInput(
         runtimeAbiMarker: outputKind === "obj",
         // Textual output shows the code an executable gets; objects keep
         // the pending flag, since their link may not add an unwinder.
-        unwindAbi: buildPlatform === "linux" && outputKind !== "obj",
+        unwindAbi:
+          (buildPlatform === "linux" || buildPlatform === "darwin") && outputKind !== "obj",
         startupSection: buildPlatform === "linux",
         timing,
         ...(opts.exceptions === "rare" ? { rareExceptions: true } : {}),
@@ -1621,7 +1622,7 @@ async function prepareExecutableInput(
       pointerBits: buildPlatform === "wasi" ? 32 : 64,
       wasi: buildPlatform === "wasi",
       runtimeAbiMarker: useRuntimePack,
-      unwindAbi: buildPlatform === "linux",
+      unwindAbi: buildPlatform === "linux" || buildPlatform === "darwin",
       startupSection: buildPlatform === "linux",
       objectAudit: opts.sanitize === true,
       sanitizeAttributes: opts.sanitize === true,
@@ -2850,6 +2851,10 @@ function libraryNativeFeatures(mod: IrModule, backend: "llvm"): EarlyLibraryNati
   // object model through a JavaScript-only fact links that unit too.
   out.dynInvoke = features.dynInvoke || jsObjectModelFact(features);
   if (features.ints) out.ints = true;
+  // A JavaScript source's Object(primitive) selects scr_js_wrapper.c; the
+  // archive must carry the unit or the embedder's link fails on
+  // scr_js_wrapper_to_object.
+  out.primitiveWrapper = features.primitiveWrapper;
   if (features.recordSourceGet) out.recordSourceGet = true;
   if (features.arrJoinStr) out.arrJoinStr = true;
   if (features.dynBuffer) out.dynBuffer = true;
@@ -2980,6 +2985,9 @@ async function compileLibraryNative(
   if (features.classTestPrototype === true) archiveOptions.classTestPrototype = true;
   if (features.mutableBuffers === true) archiveOptions.mutableBuffers = true;
   if (features.fnMemberProps === true) archiveOptions.fnMemberProps = true;
+  // A JavaScript source's Object(primitive) names the wrapper unit; the
+  // archive must carry it or the embedder's link fails on the symbol.
+  if (features.primitiveWrapper === true) archiveOptions.primitiveWrapper = true;
   if (packTarget !== null) await compilePackedLibrary(archiveOptions, packTarget);
   else await compileExternalCLibrary(archiveOptions);
 }

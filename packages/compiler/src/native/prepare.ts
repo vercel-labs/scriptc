@@ -750,7 +750,7 @@ export function prepareNativeExecutable(
           // LLVM and assembly, not objects.
           unwindAbi:
             (outputKind === "exe" || outputKind === "llvm" || outputKind === "asm") &&
-            toolchain.target.platform === "linux",
+            (toolchain.target.platform === "linux" || toolchain.target.platform === "darwin"),
           objectAudit: options.sanitize === true,
           sanitizeAttributes: options.sanitize === true,
           lowRegion: lowRegionTarget(toolchain.target.platform, options.sanitize === true),
@@ -786,7 +786,7 @@ export function prepareNativeExecutable(
     prepared.mod,
     options.largePages === true && outputKind === "exe",
     conversionTrace,
-    false,
+    toolchain.target.objectFormat === "coff",
     emitted.runtimeFeatures,
   );
   const input: NativeExecutableInput = {

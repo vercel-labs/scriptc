@@ -178,6 +178,21 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     lowererFields: ["compressionStreams"],
   },
   {
+    name: "dynamic-prototype-reflection",
+    file: `${SRC}/frontend/lowering/lowerer.ts`,
+    symbol: "reflectsDynamicPrototypes",
+    source: "types",
+    scope: "program",
+    setBy:
+      "a `.prototype` member access whose receiver's type is `any` or `unknown` in a program source",
+    gates:
+      "every materialized class prototype view: it holds the class's constructor, declared methods and accessors instead of only the methods the program was seen to access",
+    narrower:
+      "the class the dynamic constructor value denotes: the view materializes on the reflection, but lowering does not know which class a boxed constructor holds, so the switch is program-wide; a class-value tag carried to the reflection would narrow it to the classes it can reach",
+    tracked: null,
+    lowererFields: ["dynamicPrototypeReflectionCache"],
+  },
+  {
     name: "reads-node-object-value",
     file: `${SRC}/frontend/lowering/node-value-reads.ts`,
     symbol: "programReadsGlobalValue",
@@ -417,6 +432,21 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
       "method calls and instanceof on instances of those classes test at run time whether the instance's prototype was replaced (after one global test), and take the checked-dynamic call or prototype walk when it was",
     narrower:
       "the instances that reach the call, by value flow; what is left is the run-time test on the instance",
+    tracked: null,
+    lowererFields: [],
+  },
+  {
+    name: "instance-defined-accessors",
+    file: `${SRC}/frontend/lowering/class-method-mutations.ts`,
+    symbol: "collectClassMethodMutations",
+    source: "types",
+    scope: "program",
+    setBy:
+      "an Object.defineProperty, Object.defineProperties or Reflect.defineProperty call with a literal or literal-typed key naming an accessor of the receiver's class, or one whose receiver type or key bounds nothing (`any`, `unknown`, a type parameter, a plain `string`), which marks the name for every class",
+    gates:
+      "reads and writes of that accessor name on class instances consult the instance's own property first (a dyn.hasOwn read, and the property bag's own descriptor before the setter) instead of calling the class getter or setter directly, as Node's [[Get]] and [[Set]] do",
+    narrower:
+      "the receiver's class and the definition site's value flow; a definition through an untyped receiver or an unnameable key guards every class that declares an accessor",
     tracked: null,
     lowererFields: [],
   },

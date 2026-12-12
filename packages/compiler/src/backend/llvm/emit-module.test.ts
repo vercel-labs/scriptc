@@ -15,6 +15,45 @@ function emptyModule(): IrModule {
   };
 }
 
+/** A handler that boxes a captured message of `type` (a refcounted local)
+ * for a lifted closure to capture. */
+function capturingHandler(name: string, type: IrType, inner: string): IrFunction {
+  const done: IrType = { kind: "func", params: [], ret: VOID };
+  return {
+    name,
+    params: [{ localId: "v", name: "v", type }],
+    returnType: VOID,
+    captures: [],
+    locals: [
+      { id: "v", name: "v", type, mutable: true, boxed: true },
+      { id: "f", name: "f", type: done, mutable: false },
+    ],
+    body: [
+      {
+        kind: "varDecl",
+        localId: "f",
+        init: { kind: "closure", fnName: inner, captures: ["v"], type: done, loc },
+        loc,
+      },
+    ],
+    loc,
+  };
+}
+
+/** The closure that captures `type`: its environment-value table names the
+ * type's trace stub. */
+function captureFunction(name: string, type: IrType): IrFunction {
+  return {
+    name,
+    params: [],
+    returnType: VOID,
+    captures: [{ localId: "v", name: "v", type }],
+    locals: [],
+    body: [],
+    loc,
+  };
+}
+
 test("a control character in input text cannot end a comment or add an instruction", () => {
   const module = emptyModule();
   module.sourceFile =
@@ -104,49 +143,16 @@ test("a chunked module defines the http trace stubs its environment tables name"
   // merging emitter defines it, so the range's result must carry the set.
   const httpReq: IrType = { kind: "httpReq" };
   const httpRes: IrType = { kind: "httpRes" };
-  const done: IrType = { kind: "func", params: [], ret: VOID };
   const module: IrModule = {
     ...emptyModule(),
     functions: [
       ...emptyModule().functions,
-      handler("handler", httpReq, "innerReq"),
-      handler("responder", httpRes, "innerRes"),
-      capture("innerReq", httpReq),
-      capture("innerRes", httpRes),
+      capturingHandler("handler", httpReq, "innerReq"),
+      capturingHandler("responder", httpRes, "innerRes"),
+      captureFunction("innerReq", httpReq),
+      captureFunction("innerRes", httpRes),
     ],
   };
-  function handler(name: string, type: IrType, inner: string): IrFunction {
-    return {
-      name,
-      params: [{ localId: "v", name: "v", type }],
-      returnType: VOID,
-      captures: [],
-      locals: [
-        { id: "v", name: "v", type, mutable: true, boxed: true },
-        { id: "f", name: "f", type: done, mutable: false },
-      ],
-      body: [
-        {
-          kind: "varDecl",
-          localId: "f",
-          init: { kind: "closure", fnName: inner, captures: ["v"], type: done, loc },
-          loc,
-        },
-      ],
-      loc,
-    };
-  }
-  function capture(name: string, type: IrType): IrFunction {
-    return {
-      name,
-      params: [],
-      returnType: VOID,
-      captures: [{ localId: "v", name: "v", type }],
-      locals: [],
-      body: [],
-      loc,
-    };
-  }
   for (const chunks of [1, 2, 4]) {
     const llvm = new LlEmitter(module, { functionChunks: chunks })
       .emitParts()
@@ -157,6 +163,29 @@ test("a chunked module defines the http trace stubs its environment tables name"
     expect(llvm).toContain("define internal void @__sc_trace_http_req(");
     expect(llvm).toContain("define internal void @__sc_trace_http_res(");
   }
+});
+
+test("a worker range's http trace stubs are defined by the merging emitter", () => {
+  // #4986: a range emitted by a worker process records the trace stubs its
+  // bodies name in its journal result, and the merging emitter defines them.
+  // Without the set on ChunkResult, the environment-value table names a
+  // stub the module never defines (scriptc 0.5.1's invalid IR).
+  const httpRes: IrType = { kind: "httpRes" };
+  const module: IrModule = {
+    ...emptyModule(),
+    functions: [
+      ...emptyModule().functions,
+      capturingHandler("responder", httpRes, "innerRes"),
+      captureFunction("innerRes", httpRes),
+    ],
+  };
+  const parent = new LlEmitter(module, {});
+  const range = parent.chunkEmitter();
+  for (const fn of module.functions) range.emitFunction(fn);
+  // A worker hands its result over as plain JSON (emit-module.ts).
+  parent.mergeChunk(JSON.parse(JSON.stringify(range.chunkResult())));
+  expect(parent.traceStubs.has("httpRes")).toBe(true);
+  expect(parent.helperDefs().join("\n")).toContain("define internal void @__sc_trace_http_res(");
 });
 
 test("a source file keeps its partition group number when a file is added", () => {

@@ -9536,6 +9536,7 @@ static int scr_dyn_global_constructor_instanceof(const ScrDyn *value, const ScrD
     {"WeakRef", SCR_DYNH_WEAK_REF},
     {"ArrayBuffer", SCR_DYNH_ARRAY_BUFFER},
     {"SharedArrayBuffer", SCR_DYNH_SHARED_ARRAY_BUFFER},
+    {"URLPattern", SCR_DYNH_URL_PATTERN},
   };
   bool promise = strcmp(callee->v.fn.name, "Promise") == 0;
   int tag = -1;
@@ -26410,11 +26411,15 @@ ScrArr *scr_dyn_obj_value_list(const ScrDyn *v) {
   return scr_dyn_value_list_from(slots, count, stack);
 }
 
-/* One source's own enumerable members onto an OBJ target. OBJ sources
- * snapshot their keys, then check attributes and read values in order so
- * getters can affect later entries. Arrays, strings, and bytes use their
- * index-keyed entries walk. Nullish and scalar sources copy nothing;
- * non-OBJ targets have no property table. */
+/* One source's own enumerable members onto a target with a property
+ * table. OBJ sources snapshot their keys, then check attributes and read
+ * values in order so getters can affect later entries. Arrays, strings,
+ * and bytes use their index-keyed entries walk. Nullish and scalar
+ * sources copy nothing. ARR targets carry expando properties in their
+ * named-property table, and Object.assign writes them there like any
+ * other object (Node's `Object.assign([], { meta: [] })` keeps `meta`);
+ * a target without a table (a primitive, or a class value the backend
+ * fences) copies nothing. */
 static void scr_dyn_copy_property(ScrDyn *target, ScrStr *key, ScrDyn *value, bool define) {
   if (!define) { scr_dyn_key_set(target, key, value); return; }
   /* An object in layout mode holds only plain data members (writable,
@@ -26446,7 +26451,9 @@ static void scr_dyn_assign_strings_from(ScrDyn *target, const ScrDyn *src, bool 
     scr_dyn_proxy_unsupported("Object.assign");
     return;
   }
-  if (target->kind != SCR_DYN_OBJ && target->kind != SCR_DYN_FUNC && target->kind != SCR_DYN_BYTES) return;
+  if (target->kind != SCR_DYN_OBJ && target->kind != SCR_DYN_FUNC &&
+      target->kind != SCR_DYN_BYTES && target->kind != SCR_DYN_ARR)
+    return;
   if (src->kind == SCR_DYN_TYPED_REF) {
     ScrDyn *materialized = scr_dyn_typed_ref_materialize(src);
     if (materialized) scr_dyn_assign_strings_from(target, materialized, define);
@@ -26592,7 +26599,7 @@ static void scr_dyn_assign_linked_from(ScrDyn *target, const ScrDyn *src, bool d
     return;
   }
   if (target->kind != SCR_DYN_OBJ && target->kind != SCR_DYN_FUNC &&
-      target->kind != SCR_DYN_BYTES)
+      target->kind != SCR_DYN_BYTES && target->kind != SCR_DYN_ARR)
     return;
   ScrDyn *snapshot = scr_dyn_typed_ref_peek(src);
   if (scr_exc_pending() || !snapshot || snapshot->kind != SCR_DYN_OBJ) {

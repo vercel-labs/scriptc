@@ -1,0 +1,109 @@
+/* Object literal PropertyDefinitionEvaluation defines each data property
+ * (CreateDataPropertyOrThrow); it never assigns it ([[Set]]). A checked-dynamic
+ * literal that carries `__proto__` installs its own [[Prototype]] before its
+ * later fields are built, so assignment would hand those fields to a setter —
+ * or stop at a non-writable data property — on that prototype. The buffered
+ * fields are therefore defined once a prototype (or an accessor) is in play,
+ * and keep the cheaper chunk assignment when neither is. */
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, expect, test } from "vitest";
+import { compile, deserializeModule } from "../../../index.js";
+import type { IrExpr, IrModule } from "../../../ir/ir.js";
+import { everyStmtList } from "../../../ir/traverse.js";
+
+const dirs: string[] = [];
+
+afterAll(async () => {
+  await Promise.all(dirs.map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
+async function lowerProgram(source: string): Promise<IrModule> {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "scriptc-object-literals-")));
+  dirs.push(dir);
+  await writeFile(join(dir, "main.mjs"), source);
+  const outPath = join(dir, "main.ir.json");
+  const result = await compile(join(dir, "main.mjs"), { outDir: dir, outPath, outputKind: "ir" });
+  if (!result.ok)
+    throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+  return deserializeModule(await readFile(outPath, "utf8"));
+}
+
+/** The runtime helpers the module's expressions call, in traversal order. */
+function libCalls(mod: IrModule): string[] {
+  const found: string[] = [];
+  for (const fn of mod.functions ?? [])
+    everyStmtList(fn.body, {
+      stmt: () => true,
+      expr: (expr: IrExpr) => {
+        if (expr.kind === "libCall") found.push(expr.fn);
+        return true;
+      },
+    });
+  return found;
+}
+
+const PROTO = `const proto = {
+  get greet() {
+    return "greet";
+  },
+  set intercepted(value) {
+    seen.push(value);
+  },
+};
+const seen = [];
+`;
+
+test("a field after __proto__ is defined, so a prototype setter never sees it", async () => {
+  const calls = libCalls(
+    await lowerProgram(`${PROTO}
+function build(value, key) {
+  return { __proto__: proto, intercepted: value, [key]: 2 };
+}
+console.log(Object.keys(build(1, "b")).join(","), seen.length);
+`),
+  );
+  expect(calls).toContain("dyn.defineProperty");
+  expect(calls).not.toContain("dyn.assign");
+});
+
+test("a null __proto__ defines its later fields too", async () => {
+  const calls = libCalls(
+    await lowerProgram(`
+function build(value, key) {
+  return { __proto__: null, a: value, [key]: 2 };
+}
+console.log(Object.keys(build(1, "b")).join(","));
+`),
+  );
+  expect(calls).toContain("dyn.defineProperty");
+  expect(calls).not.toContain("dyn.assign");
+});
+
+test("a field before an accessor is defined once the accessor arrives", async () => {
+  const calls = libCalls(
+    await lowerProgram(`
+function build(value, key) {
+  const o = { a: value, [key]: 2, get g() { return "g"; } };
+  return o.g;
+}
+console.log(build(1, "b"));
+`),
+  );
+  expect(calls).toContain("dyn.defineProperty");
+  expect(calls).not.toContain("dyn.assign");
+});
+
+test("a literal with no prototype or accessor keeps the chunk assignment", async () => {
+  const calls = libCalls(
+    await lowerProgram(`
+function build(value, key, rest) {
+  return { a: value, [key]: 2, ...rest, y: 3 };
+}
+console.log(Object.keys(build(1, "b", { s: 1 })).join(","));
+`),
+  );
+  expect(calls).toContain("dyn.assign");
+  expect(calls).not.toContain("dyn.defineProperty");
+});

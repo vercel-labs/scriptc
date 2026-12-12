@@ -129,6 +129,9 @@ export async function compileLibArchive(opts: LibArchiveOptions): Promise<void> 
     ...(opts.x509 ? ["scr_x509.c"] : []),
     ...(opts.copying ? ["scr_copying.c"] : []),
     ...(opts.ints === true ? ["scr_ints.c"] : []),
+    // Object(primitive) in a JavaScript source builds the wrapper through
+    // scr_js_wrapper.c, which the archive must carry for the embedder's link.
+    ...(opts.primitiveWrapper === true ? ["scr_js_wrapper.c"] : []),
     ...(opts.recordSourceGet === true ? ["scr_record_source_get.c"] : []),
     ...(opts.arrJoinStr === true ? ["scr_arr_join_str.c"] : []),
     // A checked cast of a dynamic value adopts the object through

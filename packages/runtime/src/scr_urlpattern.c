@@ -16,6 +16,10 @@
 #include "scr_regex.h"
 #include "scr_url.h"
 
+#if defined(__APPLE__)
+int scr_dyn_urlpattern_unit_linked = 1;
+#endif
+
 /* The global URLPattern class: the standard's algorithms. A pattern is
  * tokenized (asterisks and other modifiers, escapes, `{...}` groups,
  * `:name` parts and `(regexp)` parts), parsed into parts, and compiled to

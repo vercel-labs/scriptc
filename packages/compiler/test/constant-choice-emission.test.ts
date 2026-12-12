@@ -48,9 +48,11 @@ console.log(sequence.join(","), wide(true), wide(false));
         ),
       )![0];
 
-    // The cases' span, 97 to 116, with the final else's 3 between the cases.
+    // An in-bounds byte read has the range 0 to 255, so the table covers
+    // every byte, with the final else's 3 outside the cases, and the index
+    // needs no range test.
     expect(ll).toMatch(
-      /@sc_choice_\w+ = private unnamed_addr constant \[20 x i32\] \[i32 0, i32 3, i32 2, (i32 3, ){16}i32 1\]/,
+      /@sc_choice_\w+ = private unnamed_addr constant \[256 x i32\] \[(i32 3, ){97}i32 0, i32 3, i32 2, (i32 3, ){16}i32 1, (i32 3, ){138}i32 3\]/,
     );
     expect(body("bases")).toMatch(/load i32, ptr %\S+\n/);
 

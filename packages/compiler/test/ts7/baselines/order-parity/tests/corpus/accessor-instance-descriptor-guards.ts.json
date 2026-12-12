@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/accessor-instance-descriptor-guards.ts"
+ ],
+ "diags": []
+}

@@ -660,6 +660,9 @@ declare module "crypto" {
     type JsonWebKey = globalThis.JsonWebKey;
     type CryptoKey = globalThis.CryptoKey;
     type CryptoKeyPair = globalThis.CryptoKeyPair;
+    type EncapsulatedBits = globalThis.EncapsulatedBits;
+    type EncapsulatedKey = globalThis.EncapsulatedKey;
+    type MlKemParams = globalThis.MlKemParams;
     type SubtleCrypto = globalThis.SubtleCrypto;
     type Crypto = globalThis.Crypto;
     type BufferSource = globalThis.BufferSource;

@@ -1842,22 +1842,6 @@
       "note": "recognized module (bare and node:-prefixed specifiers)"
     },
     {
-      "id": "node-builtin.http2.connect",
-      "kind": "node-builtin",
-      "name": "http2.connect",
-      "status": "unsupported",
-      "code": "SC2020",
-      "note": "HTTP/2 client sessions have no lowering — the lowered http2 surface is the SERVER side: createSecureServer({ allowHTTP1: true, cert, key }), which serves HTTP/1.1 only (ALPN never offers h2 — h2-capable clients negotiate down); an HTTP/1.1 client is https.request"
-    },
-    {
-      "id": "node-builtin.http2.createServer",
-      "kind": "node-builtin",
-      "name": "http2.createServer",
-      "status": "unsupported",
-      "code": "SC2020",
-      "note": "cleartext (h2c) servers have no lowering — the lowered http2 surface is createSecureServer({ allowHTTP1: true, cert, key }), which serves HTTP/1.1 over TLS (plain HTTP/1.1 is http.createServer)"
-    },
-    {
       "id": "node-builtin.https",
       "kind": "node-builtin",
       "name": "https",
@@ -3164,14 +3148,6 @@
       "name": "tls.DEFAULT_MIN_VERSION",
       "status": "static",
       "note": "constant value read"
-    },
-    {
-      "id": "node-builtin.tls.connect",
-      "kind": "node-builtin",
-      "name": "tls.connect",
-      "status": "unsupported",
-      "code": "SC2020",
-      "note": "the lowered TLS client is https.request({ hostname, port, path, method, ca?, rejectUnauthorized? }); raw tls.connect sockets have no lowering yet"
     },
     {
       "id": "node-builtin.tls.createSecureContext",

@@ -138,6 +138,7 @@ import {
 } from "./backend/native-codegen-core.js";
 import { privateSiblingPath } from "./backend/build-cache.js";
 import {
+  dataLayoutForTriple,
   nativeCodegenTarget,
   nativeCodegenTargetRefusal,
   staticLinkRefusal,
@@ -1040,6 +1041,7 @@ async function compileExecutableNative(
     ...(features.genBind ? { genBind: true } : {}),
     ...(features.genReceiver ? { genReceiver: true } : {}),
     ...(features.recordSourceGet ? { recordSourceGet: true } : {}),
+    ...(features.floatDigits ? { floatDigits: true } : {}),
     ...(features.arrJoinStr ? { arrJoinStr: true } : {}),
     ...(features.eventsOnceSignal ? { eventsOnceSignal: true } : {}),
     ...(features.mime ? { mime: true } : {}),
@@ -1302,6 +1304,18 @@ async function readFunctionLayout(
   };
 }
 
+/** The LLVM triple an emission names in its module header: the target spec's,
+ * or the requested SCRIPTC_TARGET when this host has no spec for it. */
+function emissionTriple(): string {
+  return nativeCodegenTarget()?.llvmTriple ?? process.env["SCRIPTC_TARGET"] ?? "";
+}
+
+/** The data layout an emission names: its target spec's, or the layout of the
+ * requested triple (targets.ts dataLayoutForTriple). */
+function emissionTargetLayout(): string | undefined {
+  return nativeCodegenTarget()?.dataLayout ?? dataLayoutForTriple(emissionTriple());
+}
+
 function usesPrecompiledRuntimePack(opts: CompileRequestOptions, backend: "llvm"): boolean {
   if (backend !== "llvm" || opts.sanitize === true) return false;
   return nativeCodegenTarget() !== null;
@@ -1508,7 +1522,8 @@ async function prepareExecutableInput(
     let llvm: string | readonly TextPart[];
     try {
       llvm = emitLlvmModuleSource(mod, {
-        targetTriple: process.env["SCRIPTC_TARGET"] ?? "",
+        targetTriple: emissionTriple(),
+        dataLayout: emissionTargetLayout(),
         profileGuided: opts.profileUse !== undefined,
         ...debugOptions,
         positionSources: sourceTexts,
@@ -1611,7 +1626,8 @@ async function prepareExecutableInput(
   let llvmSource: LlvmInput;
   try {
     llvmSource = emitLlvmModuleSource(mod, {
-      targetTriple: process.env["SCRIPTC_TARGET"] ?? "",
+      targetTriple: emissionTriple(),
+      dataLayout: emissionTargetLayout(),
       profileGuided: opts.profileUse !== undefined,
       ...debugOptions,
       positionSources: sourceTexts,
@@ -2854,6 +2870,7 @@ function libraryNativeFeatures(mod: IrModule, backend: "llvm"): EarlyLibraryNati
   // scr_js_wrapper_to_object.
   out.primitiveWrapper = features.primitiveWrapper;
   if (features.recordSourceGet) out.recordSourceGet = true;
+  if (features.floatDigits) out.floatDigits = true;
   if (features.arrJoinStr) out.arrJoinStr = true;
   if (features.dynBuffer) out.dynBuffer = true;
   if (features.dynTier) out.dynTier = true;
@@ -3304,7 +3321,8 @@ async function compileLibraryTracked(
   const llvmPath = join(opts.outDir, `${stem}.lib.ll`);
   try {
     const ll = emitLlvmModuleSource(mod, {
-      targetTriple: process.env["SCRIPTC_TARGET"] ?? "",
+      targetTriple: emissionTriple(),
+      dataLayout: emissionTargetLayout(),
       pointerBits: buildPlatform === "wasi" ? 32 : 64,
       wasi: buildPlatform === "wasi",
       objectAudit: opts.sanitize === true,

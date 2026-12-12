@@ -254,8 +254,7 @@ function lowerEnvironmentDeleteExpr(
   };
 }
 
-/** Expression-position `delete` (`const ok = delete x.y`). Every receiver but
- * a primitive keeps the statement-position-only fence. */
+/** Expression-position `delete` (`const ok = delete x.y`). */
 export function lowerDeleteExpression(lowerer: Lowerer, expr: ts.DeleteExpression): IrExpr {
   let target: ts.Expression = expr.expression;
   while (ts.isParenthesizedExpression(target)) target = target.expression;
@@ -282,6 +281,26 @@ export function lowerDeleteExpression(lowerer: Lowerer, expr: ts.DeleteExpressio
     if (obj.type.kind === "record") return lowerRecordDeleteExpr(lowerer, expr, target, obj);
     if (isPrimitiveValueType(obj.type))
       return lowerPrimitiveBaseDelete(lowerer, expr, target, obj, BOOL);
+    // Strict deletion throws on failure, so only a successful mutation
+    // reaches the true result. Sloppy code can observe false instead.
+    if (
+      obj.type.kind === "dyn" &&
+      isStrictCode(expr) &&
+      (target.flags & ts.NodeFlags.OptionalChain) === 0 &&
+      target.expression.kind !== ts.SyntaxKind.SuperKeyword
+    ) {
+      const loc = locOf(expr);
+      const deletion = lowerer.withExpressionOverride(target.expression, obj, () =>
+        lowerer.lowerExprStatement(expr),
+      );
+      return {
+        kind: "seqExpr",
+        stmts: [deletion],
+        result: { kind: "boolLit", value: true, type: BOOL, loc },
+        type: BOOL,
+        loc,
+      };
+    }
     // `const ok = delete fn.k` on a typed callable: the closure table entry's
     // removal, answering true like Node's configurable own property.
     if (obj.type.kind === "func" && callableDeleteKey(lowerer, target)) {

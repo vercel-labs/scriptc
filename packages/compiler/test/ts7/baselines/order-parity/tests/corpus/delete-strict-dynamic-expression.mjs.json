@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/delete-strict-dynamic-expression.mjs"
+ ],
+ "diags": []
+}

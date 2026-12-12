@@ -45,16 +45,23 @@ static void destroy_on_return_follows_node(void) {
 
 /* JSON can spell a property name with a trailing NUL, which the old 16-byte
  * lookup matched. Its value was released even though obj_get borrows it, so
- * dropping the options object freed the string a second time. */
+ * dropping the options object freed the string a second time. The read runs
+ * when the iteration completes, so this walks a real return(). */
 static void borrowed_value_is_not_released(void) {
   static const char nul_suffixed[] = "destroyOnReturn\0";
+  ScrStream *s = scr_stream_new_readable(1, true, true, NULL, NULL, NULL, NULL);
   ScrDyn *options = scr_dyn_new_obj();
   ScrDyn *value = scr_dyn_new_str(scr_str_new("yes", 3));
   scr_dyn_obj_set(options, nul_suffixed, sizeof nul_suffixed - 1, value);
   scr_dyn_release(value);
-  ScrDyn *iterator = scr_stream_dyn_iterator(NULL, &options, 1);
+  ScrDyn *iterator = scr_stream_dyn_iterator(s, &options, 1);
   assert(iterator != NULL);
   assert(!scr_exc_pending());
+  ScrDyn *return_fn = scr_dyn_obj_get(iterator, "return", 6);
+  assert(return_fn != NULL && return_fn->kind == SCR_DYN_FUNC);
+  (void)scr_dyn_call(return_fn, NULL, 0, "return");
+  assert(!scr_exc_pending());
+  assert(scr_stream_prop(s, "destroyed") != 0);
   scr_dyn_release(iterator);
   scr_dyn_release(options);
 }
@@ -193,7 +200,8 @@ static void deferred_return_carries_its_value(void) {
 }
 
 /* destroyOnReturn is an ordinary property read: a getter runs once with the
- * options object as receiver. */
+ * options object as receiver, when the iteration completes — never from
+ * iterator() itself, as Node's finalize reads it. */
 static unsigned destroy_option_reads;
 static ScrDyn *false_destroy_option(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
   (void)closure;
@@ -203,10 +211,21 @@ static ScrDyn *false_destroy_option(ScrClosure *closure, ScrDyn *const *args, si
   return scr_dyn_new_bool(false);
 }
 
-static void define_destroy_option_getter(ScrDyn *object) {
+/* The getter a completion either rejects with or, when the read happens
+ * before it, throws from iterator() itself. */
+static ScrDyn *throwing_destroy_option(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)closure;
+  (void)args;
+  (void)argc;
+  destroy_option_reads++;
+  scr_dyn_throw(scr_dyn_new_str(scr_str_new("option read", 11)));
+  return NULL;
+}
+
+static void define_destroy_option_getter(ScrDyn *object, ScrDynThunk thunk) {
   ScrDyn *descriptor = scr_dyn_new_obj();
   scr_dyn_obj_set(descriptor, "get", 3,
-                  scr_dyn_new_func(scr_closure_new(NULL, 0), false_destroy_option, 0, "()", "get"));
+                  scr_dyn_new_func(scr_closure_new(NULL, 0), thunk, 0, "()", "get"));
   scr_dyn_obj_set(descriptor, "enumerable", 10, scr_dyn_new_bool(true));
   scr_dyn_obj_set(descriptor, "configurable", 12, scr_dyn_new_bool(true));
   ScrDyn *key = scr_dyn_new_str(scr_str_new("destroyOnReturn", 15));
@@ -229,10 +248,11 @@ static bool return_destroys(ScrStream *s, ScrDyn *options) {
 }
 
 static void destroy_on_return_reads_the_prototype_chain(void) {
-  /* An own accessor answers false: the getter runs exactly once. */
+  /* An own accessor answers false: iterator() reads nothing, the completing
+   * return() runs the getter exactly once. */
   ScrStream *getter_stream = scr_stream_new_readable(1, true, true, NULL, NULL, NULL, NULL);
   ScrDyn *getter_options = scr_dyn_new_obj();
-  define_destroy_option_getter(getter_options);
+  define_destroy_option_getter(getter_options, &false_destroy_option);
   destroy_option_reads = 0;
   assert(!return_destroys(getter_stream, getter_options));
   assert(destroy_option_reads == 1);
@@ -258,6 +278,95 @@ static void destroy_on_return_reads_the_prototype_chain(void) {
   scr_dyn_release(own_options);
 }
 
+/* The reason a settled promise rejected with, compared against `expected`. */
+static void expect_rejected_with(ScrDyn *promise, const char *expected) {
+  ScrPromise *p = scr_dyn_promise_of(promise);
+  assert(p != NULL);
+  assert(scr_promise_settled_now(p)); /* observes; a rejection re-throws */
+  assert(scr_exc_pending());
+  ScrCaught *caught = scr_exc_take();
+  assert(caught != NULL && caught->kind == SCR_EXC_STR);
+  ScrStr *reason = caught->payload;
+  size_t len = strlen(expected);
+  assert(reason != NULL && reason->len == len && memcmp(reason->data, expected, len) == 0);
+  scr_caught_release(caught);
+}
+
+/* A throwing destroyOnReturn getter does not fail iterator(), which only
+ * validates the options object: the read happens when the iteration
+ * completes, so return() rejects with the getter's exception — Node's
+ * finalize throws inside return()'s promise executor — and the source stays
+ * alive because nothing destroyed it. */
+static void throwing_getter_rejects_return(void) {
+  ScrStream *s = scr_stream_new_readable(1, true, true, NULL, NULL, NULL, NULL);
+  ScrDyn *options = scr_dyn_new_obj();
+  define_destroy_option_getter(options, &throwing_destroy_option);
+  destroy_option_reads = 0;
+  ScrDyn *iterator = scr_stream_dyn_iterator(s, &options, 1);
+  assert(iterator != NULL && !scr_exc_pending());
+  assert(destroy_option_reads == 0);
+  ScrDyn *promise = scr_dyn_call(member(iterator, "return"), NULL, 0, "return");
+  assert(promise != NULL && !scr_exc_pending());
+  assert(destroy_option_reads == 1);
+  expect_rejected_with(promise, "option read");
+  assert(scr_stream_prop(s, "destroyed") == 0);
+  /* Node's finalize marks the iteration complete before it reads, so a later
+   * next() answers done. */
+  ScrDyn *after = scr_dyn_call(member(iterator, "next"), NULL, 0, "next");
+  assert(after != NULL && !scr_exc_pending());
+  ScrDyn *after_result = settled_result(after);
+  assert(member_is_bool(after_result, "done", true));
+  scr_dyn_release(after_result);
+  scr_dyn_release(after);
+  scr_dyn_release(promise);
+  scr_dyn_release(iterator);
+  scr_dyn_release(options);
+}
+
+/* The queued form: a return() behind an outstanding next() is finalized when
+ * that read settles, so a throwing getter rejects the queued return once the
+ * read lands. (Node's own queued finalize lets that exception escape the
+ * drain job; the rejection keeps it at the return() promise.) */
+static ScrDyn *ignore_reason(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)closure;
+  (void)args;
+  (void)argc;
+  return scr_dyn_retain(scr_dyn_undefined());
+}
+
+static void throwing_getter_rejects_deferred_return(void) {
+  ScrStream *s = scr_stream_new_readable(1, true, true, scr_closure_new(NULL, 0), stalled_read,
+                                         NULL, NULL);
+  ScrDyn *options = scr_dyn_new_obj();
+  define_destroy_option_getter(options, &throwing_destroy_option);
+  destroy_option_reads = 0;
+  ScrDyn *iterator = scr_stream_dyn_iterator(s, &options, 1);
+  assert(iterator != NULL && !scr_exc_pending());
+  ScrDyn *pending = scr_dyn_call(member(iterator, "next"), NULL, 0, "next");
+  assert(pending != NULL && !scr_exc_pending());
+  ScrDyn *promise = scr_dyn_call(member(iterator, "return"), NULL, 0, "return");
+  assert(promise != NULL && !scr_exc_pending());
+  /* A caller awaiting the queued return() handles its rejection; this keeps
+   * the run loop from reporting it as unhandled before the assertion. */
+  ScrDyn *handler = scr_dyn_new_func(scr_closure_new(NULL, 0), &ignore_reason, 1, "(err)",
+                                     "onRejected");
+  ScrDyn *guard = scr_dyn_promise_then(scr_dyn_promise_of(promise), NULL, handler, NULL);
+  scr_dyn_release(handler);
+  assert(destroy_option_reads == 0);
+  ScrStr *late = scr_str_new("late", 4);
+  (void)scr_stream_push_str(s, late);
+  scr_str_release(late);
+  assert(!scr_loop_run(NULL));
+  assert(destroy_option_reads == 1);
+  expect_rejected_with(promise, "option read");
+  assert(scr_stream_prop(s, "destroyed") == 0);
+  scr_dyn_release(guard);
+  scr_dyn_release(promise);
+  scr_dyn_release(pending);
+  scr_dyn_release(iterator);
+  scr_dyn_release(options);
+}
+
 int main(void) {
   scr_init();
   scr_lib_init(0, NULL);
@@ -269,6 +378,8 @@ int main(void) {
   return_carries_its_value();
   deferred_return_carries_its_value();
   destroy_on_return_reads_the_prototype_chain();
+  throwing_getter_rejects_return();
+  throwing_getter_rejects_deferred_return();
   puts("stream iterator options and return values follow Node");
   fflush(stdout);
   /* The fixture leaves the process-wide runtime's event loop and collector

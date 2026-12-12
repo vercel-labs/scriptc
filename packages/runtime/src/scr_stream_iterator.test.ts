@@ -9,12 +9,12 @@ import { EXECUTABLE_RUNTIME_SOURCES } from "../../compiler/src/backend/native-to
 const exec = promisify(execFile);
 
 /* The dynamic readable.iterator options parser reads a property from an
- * untrusted object: the read is an ordinary property Get (a getter runs, an
- * inherited member answers), a null options argument is rejected the way
- * Node's iterator() rejects it, and return(value) answers { value: value,
- * done: true }. The fixture builds the NUL-suffixed property JSON can spell;
- * a release of the borrowed value is a double free at options teardown,
- * which the sanitized run proves. */
+ * untrusted object: the read is an ordinary property Get made when the
+ * iteration completes (a getter runs then and an inherited member answers),
+ * a null options argument is rejected the way Node's iterator() rejects it,
+ * and return(value) answers { value: value, done: true }. The fixture builds
+ * the NUL-suffixed property JSON can spell; a release of the borrowed value
+ * is a double free at options teardown, which the sanitized run proves. */
 test.skipIf(process.platform === "win32")(
   "dynamic readable.iterator options and return values follow Node",
   async () => {

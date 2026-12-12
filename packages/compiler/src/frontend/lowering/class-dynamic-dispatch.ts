@@ -7663,7 +7663,15 @@ export class ClassDynamicDispatch {
               ),
             ]
           : [];
-      const call: IrExpr = { kind: "callValue", callee: getter, args, type: hook.ret, loc };
+      // Call(func, O): the boxed instance is the function's `this`.
+      const call: IrExpr = {
+        kind: "callValue",
+        callee: getter,
+        receiver: varRef("p.0", DYN, loc),
+        args,
+        type: hook.ret,
+        loc,
+      };
       const body: IrStmt[] = [
         { kind: "varDecl", localId: result, init: lowerer.coerceToExpected(call, DYN), loc },
         {

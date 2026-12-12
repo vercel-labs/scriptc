@@ -286,7 +286,10 @@ function plannedConversion(
   const loc = value.loc;
   const prefix: IrStmt[] = [];
   let receiver = value;
-  if (tops.length > 0 && !isSafeToRepeat(value)) {
+  // A getter-defined hook reads the instance twice: the getter runs on it,
+  // then the function it answers is called with it as `this`.
+  const readsTwice = [...plans.values()].some((p) => p.method !== null && p.hook !== undefined);
+  if ((tops.length > 0 || readsTwice) && !isSafeToRepeat(value)) {
     const local = lowerer.declareHiddenLocal("%converted", value.type);
     prefix.push({ kind: "varDecl", localId: local.id, init: value, loc });
     receiver = varRef(local.id, value.type, loc);
@@ -346,14 +349,22 @@ function plannedConversion(
     if (plan.hook) {
       // GetMethod reads the property once, then Call(func, O) with the
       // hint for Symbol.toPrimitive and no argument otherwise. A getter's
-      // function value is called as a direct `o.toString()` call of it is.
+      // function value is called as a direct `o.toString()` call of it is,
+      // with the instance as its `this`.
       const fn = plan.hook;
       const getter = accessorCall(lowerer, cls.def.name, `get:${plan.method}`, object, [], fn, loc);
       const args =
         plan.method === "sym:toPrimitive" && fn.params.length === 1
           ? [lowerer.coerceToExpected(hintArg, fn.params[0]!)]
           : [];
-      return finish({ kind: "callValue", callee: getter, args, type: plan.ret, loc });
+      return finish({
+        kind: "callValue",
+        callee: getter,
+        receiver: lowerer.coerceToExpected(object, DYN),
+        args,
+        type: plan.ret,
+        loc,
+      });
     }
     const args: IrExpr[] = plan.method === "sym:toPrimitive" ? [hintArg] : [];
     return finish(accessorCall(lowerer, cls.def.name, plan.method, object, args, plan.ret, loc));
@@ -466,7 +477,14 @@ function classToStringDynHelper(
       method === "sym:toPrimitive" && hook.params.length === 1
         ? [lowerer.coerceToExpected(strLit("string", loc), hook.params[0]!)]
         : [];
-    call = { kind: "callValue", callee: getter, args, type: ret, loc };
+    call = {
+      kind: "callValue",
+      callee: getter,
+      receiver: lowerer.coerceToExpected(self, DYN),
+      args,
+      type: ret,
+      loc,
+    };
   } else {
     const args: IrExpr[] = [];
     if (method === "sym:toPrimitive" && params.length > 0) {

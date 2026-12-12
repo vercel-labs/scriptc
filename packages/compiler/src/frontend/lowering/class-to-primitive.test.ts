@@ -44,12 +44,23 @@ function allExpressions(mod: IrModule): IrExpr[] {
   return mod.functions.flatMap(expressions);
 }
 
+/** The untyped conversion helpers a boxed instance registers: passing the
+ * instance as the hook's `this` boxes it, so its class gains them. */
+function isConversionHelper(fn: IrFunction): boolean {
+  return fn.name.startsWith("%util.clsString") || fn.name.startsWith("%dyn.class.toPrimitive.");
+}
+
+/** The expressions of the program's own functions, without the helpers. */
+function siteExpressions(mod: IrModule): IrExpr[] {
+  return mod.functions.filter((fn) => !isConversionHelper(fn)).flatMap(expressions);
+}
+
 /** The getters whose answers the program calls as a function value: a
  * direct call by the getter's function name (`%A.get:toString`), a
  * virtual one by its class and member (`virtual Base.get:toString`). */
 function calledGetters(mod: IrModule): string[] {
   const out: string[] = [];
-  for (const e of allExpressions(mod)) {
+  for (const e of siteExpressions(mod)) {
     if (e.kind !== "callValue") continue;
     if (e.callee.kind === "call") out.push(e.callee.callee);
     if (e.callee.kind === "virtualCall")
@@ -110,7 +121,7 @@ class Hinted {
 const hinted = new Hinted();
 console.log(String(hinted), hinted + "", +hinted);
 `);
-  const hints = allExpressions(mod)
+  const hints = siteExpressions(mod)
     .filter((e) => e.kind === "callValue")
     .map((e) => {
       const arg = e.kind === "callValue" ? e.args[0] : undefined;
@@ -220,4 +231,108 @@ console.log(String(new C()));`,
   expect(messages).toContainEqual(
     `conversions of 'C' instances to primitives (the class has ${reason}) are not supported yet`,
   );
+});
+
+/** The getter-answered function calls: each `callValue` whose callee
+ * reads a conversion getter, with the receiver it passes as `this`. */
+function hookCalls(fn: IrFunction): Extract<IrExpr, { kind: "callValue" }>[] {
+  return expressions(fn).flatMap((e) =>
+    e.kind === "callValue" &&
+    (e.callee.kind === "call" || e.callee.kind === "virtualCall") &&
+    /\.get:(toString|valueOf|sym:toPrimitive)$/.test(
+      e.callee.kind === "call" ? e.callee.callee : e.callee.method,
+    )
+      ? [e]
+      : [],
+  );
+}
+
+/** An expression with its source locations dropped, to compare shapes. */
+function shape(e: IrExpr | undefined): string {
+  return JSON.stringify(e, (key, value: unknown) => (key === "loc" ? undefined : value));
+}
+
+test("the function a getter answers is called with the instance as `this`", async () => {
+  const mod = await lowerOk(`
+class Named {
+  name = "a";
+  get toString(): (this: Named) => string {
+    return function (this: Named) {
+      return this.name;
+    };
+  }
+}
+class Valued {
+  v = 3;
+  get valueOf(): (this: Valued) => number {
+    return function (this: Valued) {
+      return this.v;
+    };
+  }
+}
+class Hinted {
+  tag = "h";
+  get [Symbol.toPrimitive](): (this: Hinted, hint: string) => string {
+    return function (this: Hinted, hint: string) {
+      return this.tag + hint;
+    };
+  }
+}
+const named = new Named(), valued = new Valued(), hinted = new Hinted();
+console.log(String(named), +valued, \`\${hinted}\`);
+const untyped: unknown[] = [named, hinted];
+for (const value of untyped) console.log(String(value));
+const loose: any[] = [valued, named, hinted];
+for (const value of loose) console.log(+value, value + "");
+`);
+  const typed: string[] = [];
+  const untyped: string[] = [];
+  for (const fn of mod.functions) {
+    for (const call of hookCalls(fn)) {
+      // Call(func, O): an omitted receiver would make `this` undefined.
+      expect(call.receiver, fn.name).toBeDefined();
+      const receiver = call.receiver!;
+      if (fn.name.startsWith("%dyn.class.toPrimitive.")) {
+        // The untyped arm passes the boxed value it checked.
+        expect(receiver).toMatchObject({ kind: "varRef", localId: "p.0" });
+        untyped.push(fn.name);
+        continue;
+      }
+      // Elsewhere the receiver is the instance the getter ran on, boxed.
+      expect(call.callee.kind).toBe("call");
+      const instance = call.callee.kind === "call" ? call.callee.args[0] : undefined;
+      expect(receiver.kind).toBe("dynFrom");
+      expect(shape(receiver.kind === "dynFrom" ? receiver.value : receiver)).toBe(shape(instance));
+      typed.push(fn.name);
+    }
+  }
+  expect(typed.length).toBeGreaterThanOrEqual(3);
+  expect(untyped.length).toBeGreaterThan(0);
+  expect(typed.some((name) => name.startsWith("%util.clsString"))).toBe(true);
+});
+
+test("a getter-defined conversion of a computed instance evaluates it once", async () => {
+  const mod = await lowerOk(`
+class Named {
+  name: string;
+  constructor(name: string) {
+    this.name = name;
+  }
+  get toString(): (this: Named) => string {
+    return function (this: Named) {
+      return this.name;
+    };
+  }
+}
+function make(name: string): Named {
+  return new Named(name);
+}
+console.log(String(make("b")));
+`);
+  const makes = allExpressions(mod).filter(
+    (e) => e.kind === "call" && /(^|[.%])make$/.test(e.callee),
+  );
+  expect(makes).toHaveLength(1);
+  const [call] = mod.functions.flatMap(hookCalls);
+  expect(call?.receiver).toBeDefined();
 });

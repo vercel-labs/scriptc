@@ -90,7 +90,64 @@ try {
   console.log("caught", (e as Error).message);
 }
 
-const untyped: unknown[] = [label, hinted, both];
+// ToPrimitive calls the function a getter answers with the object as
+// `this`, so an ordinary function (not an arrow) reads the instance.
+class Named {
+  name: string;
+  constructor(name: string) {
+    this.name = name;
+  }
+  get toString(): (this: Named) => string {
+    return function (this: Named) {
+      return `named:${this.name}`;
+    };
+  }
+}
+const named = new Named("n");
+console.log(String(named), `${named}`, named + "", "<" + named + ">");
+function makeNamed(name: string): Named {
+  calls++;
+  return new Named(name);
+}
+console.log(String(makeNamed("once")), calls);
+
+class Measured {
+  cents = 250;
+  get valueOf(): (this: Measured) => number {
+    return function (this: Measured) {
+      return this.cents / 100;
+    };
+  }
+}
+const measured = new Measured();
+console.log(+measured, Number(measured), measured + "", `${measured}`);
+
+class Tagged {
+  tag = "t";
+  get [Symbol.toPrimitive](): (this: Tagged, hint: string) => string | number {
+    return function (this: Tagged, hint: string) {
+      return hint === "number" ? this.tag.length : `${this.tag}:${hint}`;
+    };
+  }
+}
+const tagged = new Tagged();
+console.log(String(tagged), `${tagged}`, tagged + "", +tagged);
+
+class NamedBase {
+  name = "base";
+  get toString(): (this: NamedBase) => string {
+    return function (this: NamedBase) {
+      return `base:${this.name}`;
+    };
+  }
+}
+class NamedDerived extends NamedBase {
+  override name = "derived";
+}
+const namedItems: NamedBase[] = [new NamedBase(), new NamedDerived()];
+for (const item of namedItems) console.log(String(item), `${item}`);
+
+const untyped: unknown[] = [label, hinted, both, named, tagged];
 for (const value of untyped) console.log(String(value), `${value}`);
-const loose: any[] = [amount, label, hinted, both];
+const loose: any[] = [amount, label, hinted, both, named, measured, tagged];
 for (const value of loose) console.log(+value, value + "", `${value}`, value * 2, value == 7);

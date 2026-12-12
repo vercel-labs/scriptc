@@ -13,6 +13,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, expect, test } from "vitest";
 import { analyze } from "../index.js";
+import * as ts from "./ts7/adapter.js";
+import { fallbackDtsPath, fallbackModulePath } from "./dts-paths.js";
+import { boundLoadValues, specifierBoundContextOf } from "./specifier-bounds.js";
+import { Ts7Api } from "./ts7/rpc-api.js";
+import { Ts7Host } from "./ts7/program-host.js";
 
 const dir = mkdtempSync(join(tmpdir(), "scriptc-specifier-bounds-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -65,6 +70,52 @@ const WORKER_SOURCE = `import { parentPort } from "node:worker_threads";
 
 parentPort!.postMessage(1);
 `;
+
+/** The bound the entry of `source`'s first `new Worker(...)` reads: its kind,
+ * and the residual reason a partial or Top bound carries. `set` is a finite
+ * set of values with no residual; `partial` keeps those values and the Top
+ * the runtime selector's named-error arm answers. */
+function workerEntryBound(source: string): { kind: string; why?: string } {
+  const program = join(dir, `bound-${workerSeq++}`);
+  mkdirSync(program, { recursive: true });
+  const entry = join(program, "main.ts");
+  writeFileSync(entry, source);
+  const host = new Ts7Host((options) => new Ts7Api(options), { cwd: program });
+  const workerTypes = fallbackModulePath("node:worker_threads");
+  // The lib choice the compiler's own program uses (DEFAULT_OPTIONS in
+  // program.ts): ES2025 and nothing from the DOM, so `URL` resolves to the
+  // Node global the fallback declarations carry.
+  const tsProgram = host.createProgram(
+    [entry, fallbackDtsPath(), ...(workerTypes === null ? [] : [workerTypes])],
+    {
+      types: [],
+      lib: [
+        "lib.es2025.d.ts",
+        "lib.esnext.disposable.d.ts",
+        "lib.esnext.array.d.ts",
+        "lib.esnext.error.d.ts",
+      ],
+    },
+  );
+  try {
+    const file = tsProgram.getSourceFile(entry)!;
+    let argument: ts.Expression | null = null;
+    ts.walkPreorder(file, (node) => {
+      if (argument !== null) return "stop";
+      if (!ts.isNewExpression(node) || node.expression.getText() !== "Worker") return;
+      const args = node.arguments?.nodes ?? [];
+      if (args.length === 0) return;
+      argument = args[0]!;
+      return "stop";
+    });
+    expect(argument, "a new Worker(...) entry").not.toBeNull();
+    const bound = boundLoadValues(specifierBoundContextOf(tsProgram), argument!);
+    return bound.kind === "set" ? { kind: bound.kind } : { kind: bound.kind, why: bound.why };
+  } finally {
+    tsProgram.dispose();
+    host.close();
+  }
+}
 
 test("every §3.2 form B1 implements bounds to a finite set", () => {
   expect(
@@ -346,6 +397,70 @@ void loader.load();
 export {};
 `),
   ).toEqual(["(the method 'moduleName', which a bracket access can replace)"]);
+});
+
+test("a private method a bracket access can replace keeps the named-error residual", () => {
+  // A `private` modifier is only a check, so a write to the method can arrive
+  // from a place this analysis never reads: a bracket access on the instance
+  // or the prototype, a computed key, or `Object.defineProperty`. The bound is
+  // then a partial one — the declared values plus a Top residual — so the
+  // Worker still compiles its bounded arm and any other value it is handed is
+  // the named entry error, never a target the binary did not compile.
+  const replaced = (write: string): string => `
+import { Worker } from "node:worker_threads";
+
+class Pool {
+  private getWorkerPath(): URL {
+    return new URL("./worker.ts", import.meta.url);
+  }
+
+  start(): Worker {
+    return new Worker(this.getWorkerPath());
+  }
+}
+
+const pool = new Pool();
+${write}
+export const started = pool.start();
+`;
+  const writes = [
+    `(pool as unknown as Record<string, () => URL>)["getWorkerPath"] = () => new URL("./other.ts", import.meta.url);`,
+    `(pool as any).getWorkerPath = () => new URL("./other.ts", import.meta.url);`,
+    `(pool as any)[process.argv[2]!] = () => new URL("./other.ts", import.meta.url);`,
+    `Object.defineProperty(pool, "getWorkerPath", { value: () => new URL("./other.ts", import.meta.url) });`,
+    `(Pool.prototype as any)["getWorkerPath"] = () => new URL("./other.ts", import.meta.url);`,
+  ];
+  for (const write of writes) {
+    const source = replaced(write);
+    // The build still compiles: the bounded arm is the declared one.
+    expect(workerRefusals(source), write).toEqual([]);
+    expect(workerEntryBound(source), write).toEqual({
+      kind: "partial",
+      why: "the method 'getWorkerPath', which a bracket access can replace",
+    });
+  }
+  // A `#name` method is stored outside the property table, so a bracket access
+  // writes a different property and cannot replace it: its bound is the whole
+  // set, with no residual.
+  expect(
+    workerEntryBound(`
+import { Worker } from "node:worker_threads";
+
+class Pool {
+  #getWorkerPath(): URL {
+    return new URL("./worker.ts", import.meta.url);
+  }
+
+  start(): Worker {
+    return new Worker(this.#getWorkerPath());
+  }
+}
+
+const pool = new Pool();
+(pool as unknown as Record<string, () => URL>)["#getWorkerPath"] = () => new URL("./other.ts", import.meta.url);
+export const started = pool.start();
+`),
+  ).toEqual({ kind: "set" });
 });
 
 test("a method the bounder cannot vouch for keeps the refusal", () => {

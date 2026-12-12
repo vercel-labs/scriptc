@@ -1717,10 +1717,12 @@ function inspectExprBody(
       return { kind: "libCall", fn: "insp.str", args: [value], type: STRING, loc };
     case "bool":
       return { kind: "toString", operand: value, type: STRING, loc };
+    // The unit kinds print their own name; the operand still evaluates for
+    // its effects (a sequence expression or a call answers undefined).
     case "undefinedT":
-      return strLit("undefined", loc);
+      return discardAs(value, "undefined", loc);
     case "nullT":
-      return strLit("null", loc);
+      return discardAs(value, "null", loc);
     case "regex":
       return { kind: "libCall", fn: "insp.regex", args: [value], type: STRING, loc };
     case "symbol":
@@ -3771,10 +3773,12 @@ function formatValueExpr(
       return { kind: "libCall", fn: "insp.f64", args: [value], type: STRING, loc };
     case "bool":
       return { kind: "toString", operand: value, type: STRING, loc };
+    // The unit kinds print their own name; the operand still evaluates for
+    // its effects.
     case "undefinedT":
-      return strLit("undefined", loc);
+      return discardAs(value, "undefined", loc);
     case "nullT":
-      return strLit("null", loc);
+      return discardAs(value, "null", loc);
     case "symbol":
       return { kind: "libCall", fn: "sym.toString", args: [value], type: STRING, loc };
     case "bigint":
@@ -4863,17 +4867,29 @@ function stringForParse(lowerer: Lowerer, value: IrExpr, node: ts.Expression): I
 }
 
 /** A conversion's constant text for an argument Node reads without
- * converting it (a symbol in %d/%i/%f prints NaN): the argument still
- * evaluates for its effects unless the value is a discard-safe read. */
+ * converting it (a symbol in %d/%i/%f prints NaN, an undefined or null value
+ * prints its name): the argument still evaluates for its effects unless the
+ * value is a discard-safe read. */
 function discardAs(value: IrExpr, text: string, loc: SrcLoc): IrExpr {
-  if (isSafeToDiscard(value)) return strLit(text, loc);
+  const stmts = discardEffects(value, loc);
+  if (stmts.length === 0) return strLit(text, loc);
   return {
     kind: "seqExpr",
-    stmts: [{ kind: "exprStmt", expr: value, loc }],
+    stmts,
     result: strLit(text, loc),
     type: STRING,
     loc,
   };
+}
+
+/** The statements that keep `value`'s effects when its answer is dropped. A
+ * sequence expression hands over its own statements and its result's: its
+ * result is not a valid statement on its own (a unit-typed one is a bare
+ * unitLit, which lives only inside a unionWrap). */
+function discardEffects(value: IrExpr, loc: SrcLoc): IrStmt[] {
+  if (isSafeToDiscard(value)) return [];
+  if (value.kind === "seqExpr") return [...value.stmts, ...discardEffects(value.result, loc)];
+  return [{ kind: "exprStmt", expr: value, loc }];
 }
 
 /** formatSArg over the already-lowered value of `node`. */
@@ -4895,8 +4911,10 @@ function formatSValue(
   if (t.kind === "f64")
     return { kind: "libCall", fn: "insp.f64", args: [value], type: STRING, loc };
   if (t.kind === "bool") return { kind: "toString", operand: value, type: STRING, loc };
-  if (t.kind === "undefinedT") return strLit("undefined", loc);
-  if (t.kind === "nullT") return strLit("null", loc);
+  // The unit kinds print their own name; the operand still evaluates for its
+  // effects.
+  if (t.kind === "undefinedT") return discardAs(value, "undefined", loc);
+  if (t.kind === "nullT") return discardAs(value, "null", loc);
   // %s of a symbol prints inspect's text ("Symbol(foo)") — String(sym)'s
   // answer too, one runtime call either way.
   if (t.kind === "symbol")
@@ -5435,9 +5453,11 @@ export function lowerFormatCall(
       }
       case 106: {
         // %j — JSON.stringify; undefined-valued args print "undefined"
-        // (Node appends the non-string result of tryStringify).
+        // (Node appends the non-string result of tryStringify), and the
+        // argument still evaluates for its effects, as the cursor advances
+        // either way.
         const value = lowerer.lowerExpr(node);
-        if (value.type.kind === "undefinedT") return strLit("undefined", loc);
+        if (value.type.kind === "undefinedT") return discardAs(value, "undefined", loc);
         // JSON.stringify(sym) is undefined in Node — %j prints the
         // "undefined" text. Folding drops the operand, so only
         // side-effect-free reads compose (the typeof-fold stance).

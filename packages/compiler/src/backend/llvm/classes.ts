@@ -42,6 +42,7 @@ import {
 import { cycTypeDescriptor, emitObjectAlloc, emitObjectFree } from "./alloc.js";
 import { llvmCommentText } from "./common.js";
 import { INLINE_UNION_FIELD } from "./inline-unions.js";
+import { jsvalSlotGcFreeLines, jsvalSlotTraceLines, jsvalSlotUndefined } from "./jsval-slots.js";
 import { NullableRefFields } from "./nullable-fields.js";
 import { NULLABLE_NULL } from "./nullable-unions.js";
 import type { Int32Slots } from "../../ir/int32-slots.js";
@@ -1095,6 +1096,16 @@ export function classUndefinedFieldInits(
       );
       return;
     }
+    if (f.type.kind === "jsval") {
+      // A jsval slot (ir/jsval-fields.ts) starts at the undefined word;
+      // on 32-bit targets a jsval is a dyn cell.
+      const word = jsvalSlotUndefined(host, out, `${prefix}v${i}`);
+      out.push(
+        `  ${prefix}${i} = getelementptr inbounds %${mangleClassStruct(meta.def.name)}, ptr ${object}, i64 0, i32 ${index}`,
+        `  store ptr ${word}, ptr ${prefix}${i} ; ${llvmCommentText(f.name)} starts undefined`,
+      );
+      return;
+    }
     if (f.type.kind !== "union") return;
     const tag = undefinedArmTag(f.type, host.unionsById);
     if (tag < 0) return;
@@ -1317,7 +1328,7 @@ export function emitClassShapes(
     ];
     const refFields = indexedFields.filter((f) => isRefCounted(f.type));
     const tracedFields = traced
-      ? indexedFields.filter((f) => traceAdapter(host, f.type) !== null)
+      ? indexedFields.filter((f) => traceAdapter(host, f.type) !== null || f.type.kind === "jsval")
       : [];
     // A traced class whose trace visits nothing carries the collector header
     // only because its hierarchy is traced: it is never on a cycle. Its
@@ -1938,7 +1949,9 @@ export function emitClassShapes(
       // every reference is the teardown's.
       const indexed = indexedFields;
       const untracedRefFields = indexed.filter(
-        (f) => isRefCounted(f.type) && (acyclic || traceAdapter(host, f.type) === null),
+        (f) =>
+          isRefCounted(f.type) &&
+          (acyclic || (traceAdapter(host, f.type) === null && f.type.kind !== "jsval")),
       );
       if (acyclic && tracedFields.length > 0)
         host.weakOnly!.trace(cycType, `@${mangleClassTrace(cls.name)}`);
@@ -1950,7 +1963,9 @@ export function emitClassShapes(
       if (isStreamRooted)
         tr.push(...stCall("trs", "scr_stream_st_trace", ", ptr %visit, ptr %ctx"));
       tracedFields.forEach((f, i) => {
-        tr.push(...traceFieldVisitLines(struct, f.index, i, llvmCommentText(f.name)));
+        if (f.type.kind === "jsval")
+          tr.push(...jsvalSlotTraceLines(host, struct, f.index, i, f.name));
+        else tr.push(...traceFieldVisitLines(struct, f.index, i, llvmCommentText(f.name)));
       });
       // An Array subclass instance's elements, when its current element
       // storage is cycle-capable (a species result can retype it).
@@ -1974,6 +1989,13 @@ export function emitClassShapes(
           `  call void ${releaseSym(host, f.type)}(ptr %v${i}) ; ${llvmCommentText(f.name)} (acyclic)`,
         );
       });
+      // A traced jsval slot's cell is the collector's; the strings and
+      // BigInts it can hold are the teardown's.
+      if (!acyclic)
+        tracedFields.forEach((f, i) => {
+          if (f.type.kind === "jsval")
+            gf.push(...jsvalSlotGcFreeLines(host, struct, f.index, i, f.name));
+        });
       if (meta.threadSlot) gf.push(...slotForgetLines(host, struct, meta, "gfw"));
       if (cls.arrayElem !== undefined) {
         // The elements: traced ones are the collector's, the others are

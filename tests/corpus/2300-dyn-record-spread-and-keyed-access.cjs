@@ -27,3 +27,14 @@ mmap.ignoreMe = 'ok but just because of the index signature';
 mmap['hi'] = 'yes';
 const rk = 'hi';
 console.log(mmap.bye, mmap.ignoreMe, mmap[rk]);
+
+// A closure can set the flag even when the checker still sees false.
+let effects = 0;
+function result(cancel) {
+  let cancelled = false;
+  function finish() { if (cancel) cancelled = true; }
+  finish();
+  return { start: 1, ...(cancelled && { cancelled: ++effects }), end: 2 };
+}
+console.log(JSON.stringify(result(false)), effects);
+console.log(JSON.stringify(result(true)), effects);

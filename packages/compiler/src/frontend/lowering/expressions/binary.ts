@@ -4600,8 +4600,18 @@ function lowerLogicalPair(lowerer: Lowerer, expr: ts.BinaryExpression, left: IrE
     // A JavaScript default that tsc types `any` (`e.title || null` in an
     // instance of a function with untyped parameters, where `e.title` is a
     // string): the checked domain, as for union operands above.
+    // The checker can keep a closure-written flag narrowed to false. A spread
+    // still needs the actual value of `flag && record` when the flag changes.
+    let parent = expr.parent;
+    while (ts.isParenthesizedExpression(parent)) parent = parent.parent;
+    const guardedSpread =
+      target?.kind === "bool" &&
+      kind === "bool" &&
+      right.type.kind === "record" &&
+      op === ts.SyntaxKind.AmpersandAmpersandToken &&
+      ts.isSpreadAssignment(parent);
     if (
-      target === null &&
+      (target === null || guardedSpread) &&
       isJsSourceFile(ts.getSourceFileOfNode(expr)) &&
       lowerer.dynConvertible(left.type) &&
       lowerer.dynConvertible(right.type)

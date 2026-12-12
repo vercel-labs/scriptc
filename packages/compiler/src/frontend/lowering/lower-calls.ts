@@ -7267,10 +7267,23 @@ function lowerDynReceiverMethodCall(
   };
 }
 
+/** A literal argument (a string, number, bigint, regular expression,
+ * boolean or null literal, or a template without substitutions): its
+ * evaluation runs no program code and cannot throw. */
+function isLiteralArgument(node: ts.Expression): boolean {
+  return (
+    ts.isLiteralExpression(node) ||
+    node.kind === ts.SyntaxKind.TrueKeyword ||
+    node.kind === ts.SyntaxKind.FalseKeyword ||
+    node.kind === ts.SyntaxKind.NullKeyword
+  );
+}
+
 /** `value.name(...args)` on a dyn receiver that may be a string or an
  * object: a string runs the String.prototype lowering, any other value
  * calls its member. The member is read before the arguments are
- * evaluated, and the arguments are evaluated once for either branch. */
+ * evaluated (only by that branch when the arguments are all literals),
+ * and the arguments are evaluated once for either branch. */
 function lowerStringOrMemberCall(
   lowerer: Lowerer,
   call: ts.CallExpression,
@@ -7298,29 +7311,38 @@ function lowerStringOrMemberCall(
     ? { kind: "varRef", localId: builtinLocal.id, type: BOOL, loc }
     : receiverIsString;
   const stringLocal = wrappers ? lowerer.declareHiddenLocal("%dynCallString", DYN) : null;
-  const calleeLocal = lowerer.declareHiddenLocal("%dynCallCallee", DYN);
-  const callee = varRef(calleeLocal.id, DYN, loc);
+  const memberRead: IrExpr = {
+    kind: "dynKeyGet",
+    key: { kind: "strLit", value: access.name.text, type: STRING, loc: locOf(access) },
+    value: receiver,
+    type: DYN,
+    loc: locOf(access),
+  };
+  // When every argument is a literal, nothing can observe whether the
+  // member is read before or after them: only the other branch reads it,
+  // and the string branch holds no callee at all.
+  const lateMember = !wrappers && call.arguments.nodes.every(isLiteralArgument);
+  const calleeLocal = lateMember ? null : lowerer.declareHiddenLocal("%dynCallCallee", DYN);
+  const callee = calleeLocal ? varRef(calleeLocal.id, DYN, loc) : memberRead;
   const stmts: IrStmt[] = [
     { kind: "varDecl", localId: receiverLocal.id, init: recv, loc },
-    {
-      kind: "varDecl",
-      localId: calleeLocal.id,
-      init: {
-        kind: "ternary",
-        cond: receiverIsString,
-        then: dynUndefinedExpr(loc),
-        else_: {
-          kind: "dynKeyGet",
-          key: { kind: "strLit", value: access.name.text, type: STRING, loc: locOf(access) },
-          value: receiver,
-          type: DYN,
-          loc: locOf(access),
-        },
-        type: DYN,
-        loc,
-      },
-      loc,
-    },
+    ...(calleeLocal
+      ? [
+          {
+            kind: "varDecl" as const,
+            localId: calleeLocal.id,
+            init: {
+              kind: "ternary" as const,
+              cond: receiverIsString,
+              then: dynUndefinedExpr(loc),
+              else_: memberRead,
+              type: DYN,
+              loc,
+            },
+            loc,
+          },
+        ]
+      : []),
     ...(builtinLocal
       ? [
           {
@@ -7362,12 +7384,13 @@ function lowerStringOrMemberCall(
   });
   // String.prototype methods ignore arguments past the ones they read.
   const arity = DYN_STRING_ONLY_ARITY[access.name.text] ?? call.arguments.nodes.length;
-  const stringReceiver = (): IrExpr => ({
-    kind: "dynCheck",
-    value: stringLocal ? varRef(stringLocal.id, DYN, loc) : receiver,
-    type: STRING,
-    loc,
-  });
+  // Without wrapper objects the string branch runs only when the dynTest
+  // above found a string in the receiver local, which nothing rebinds:
+  // the conversion reads the string without checking it again.
+  const stringReceiver = (): IrExpr =>
+    stringLocal
+      ? { kind: "dynCheck", value: varRef(stringLocal.id, DYN, loc), type: STRING, loc }
+      : { kind: "dynCheck", value: receiver, kindProven: true, type: STRING, loc };
   const lowerString = (): IrExpr | null =>
     (call.arguments.nodes.length <= arity
       ? lowerRegexMethodCall(lowerer, call, access, stringReceiver)

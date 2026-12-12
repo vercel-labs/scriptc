@@ -2502,6 +2502,12 @@ const RUNTIME_FEATURE_RULES = {
    * vendored SQLite archive). A program that imports the module without
    * reaching a lowered member links neither. */
   sqlite: rule({ prefixes: ["sqlite."] }),
+  /** A program that calls process.dlopen loads a Node-API addon: links
+   * scr_napi.c, the runtime's napi_* C ABI and addon loader. The unit is
+   * the only code an addon resolves against, and the executable link
+   * exports its symbols for that reason alone. Every other program links
+   * neither the unit nor a single exported symbol. */
+  napi: rule({ fns: ["process.dlopen"] }),
   /** Web streams in checked-dynamic code (scr_webstreams.c). */
   webStreams: rule({ prefixes: ["webstream."] }),
   /** A program that builds a Blob or File can hand one to fetch: selects
@@ -3290,6 +3296,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     legacyTextDecoder: false,
     mime: false,
     sqlite: false,
+    napi: false,
     webBodies: false,
     webStreams: false,
     abortSignal: false,

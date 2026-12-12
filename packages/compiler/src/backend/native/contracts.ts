@@ -275,6 +275,9 @@ export interface CcOptions {
   eventTarget?: boolean;
   /** The WebAssembly API: compiles scr_wasm.c. */
   wasm?: boolean;
+  /** Node-API addon loading (process.dlopen): compiles scr_napi.c and
+   * exports the napi_* / node_api_* symbols from the executable. */
+  napi?: boolean;
   /** SCR_WARNING_REPLACE: process.emitWarning replacement support. */
   warningReplace?: boolean;
   /** SCR_PROMISE_REJECT_DYN: the scr_async.c build with the reject closure

@@ -1,0 +1,240 @@
+/* process.dlopen and the Node-API loading core (PR 1): symbol and
+ * constructor registration, napi_env and handle scopes, the error info and
+ * version queries, and the loader's Node-24-exact errors.
+ *
+ * The fixture addon is compiled here from a hand-written ABI declaration
+ * (tests/napi/addon.c), never from Node's headers: an N-API addon leaves its
+ * napi_* symbols undefined and the host resolves them, which is exactly what
+ * this lane proves — the compiled program's exported table is the host.
+ * Each compiled driver runs beside the Node oracle over the same driver
+ * source (driver.ts), and stdout is compared byte for byte. The one
+ * deliberate difference is the version line: the runtime reports the Node
+ * compatibility target it answers against (24.22.1) and Node-API version 9
+ * until the v10 wrappers ship, so those numbers are asserted per side and the
+ * addon's reported Node version is checked against the driver's own
+ * process.version.
+ *
+ * Windows is skipped: a real Windows .node links against node.lib's import
+ * library (or the win_delay_load_hook), which this header-free fixture does
+ * not reproduce; the real-addon conformance lane covers that platform. */
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, expect, test } from "vitest";
+import { compile } from "@scriptc/compiler";
+
+const repoRoot = join(import.meta.dirname, "../..");
+const fixtureDir = join(repoRoot, "tests/napi");
+const sanitize = process.env["SCRIPTC_SAN"] === "1";
+const flavor = sanitize ? "san" : "plain";
+const cacheRoot = join(repoRoot, "node_modules/.cache/scriptc-tests/napi", flavor);
+
+const hasCompiler =
+  process.platform !== "win32" &&
+  spawnSync(process.env["CC"] ?? "clang", ["--version"], { stdio: "ignore" }).status === 0;
+
+/** A shared object built from one fixture source. macOS addons leave the
+ * host symbols undefined (dynamic lookup), Linux allows that by default. */
+function buildShared(source: string, name: string): string {
+  const outDir = join(cacheRoot, "addons");
+  mkdirSync(outDir, { recursive: true });
+  const out = join(outDir, `${name}.node`);
+  const cc = process.env["CC"] ?? "clang";
+  execFileSync(cc, [
+    "-O2",
+    "-shared",
+    "-fPIC",
+    join(fixtureDir, source),
+    "-o",
+    out,
+    ...(process.platform === "darwin" ? ["-undefined", "dynamic_lookup"] : []),
+  ]);
+  return out;
+}
+
+interface Run {
+  stdout: string;
+  stderr: string;
+  exitCode: number | null;
+}
+
+async function compiledDriver(): Promise<{ binary: string; outDir: string }> {
+  const outDir = join(cacheRoot, "driver");
+  mkdirSync(outDir, { recursive: true });
+  const binary = join(outDir, process.platform === "win32" ? "driver.exe" : "driver");
+  const result = await compile(join(fixtureDir, "driver.ts"), {
+    outPath: binary,
+    outDir,
+    sanitize,
+    backend: "llvm",
+  });
+  if (!result.ok) {
+    throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+  }
+  return { binary, outDir };
+}
+
+function run(command: string, args: string[], env: Record<string, string>): Run {
+  const result = spawnSync(command, args, {
+    encoding: "utf8",
+    timeout: 120_000,
+    env: { ...process.env, ...env },
+  });
+  return {
+    stdout: result.stdout ?? "",
+    stderr: result.stderr ?? "",
+    exitCode: result.status,
+  };
+}
+
+function nodeRun(mode: string, addon: string): Run {
+  return run(process.execPath, [join(fixtureDir, "driver.ts")], {
+    NAPI_MODE: mode,
+    NAPI_ADDON: addon,
+  });
+}
+
+describe.skipIf(!hasCompiler)("Node-API addon loading (process.dlopen)", () => {
+  test("a symbol-registered addon loads and matches Node", async () => {
+    const addon = buildShared("addon.c", "addon");
+    const { binary } = await compiledDriver();
+    const compiled = run(binary, [], { NAPI_MODE: "load", NAPI_ADDON: addon });
+    const oracle = nodeRun("load", addon);
+    expect(compiled.exitCode).toBe(0);
+    expect(oracle.exitCode).toBe(0);
+
+    const lines = (text: string) => text.trimEnd().split("\n");
+    const nativeLines = lines(compiled.stdout);
+    const nodeLines = lines(oracle.stdout);
+    // Everything but the version numbers is byte-identical (the addon
+    // reports the host's Node-API and Node versions; the driver prints its
+    // own process.version).
+    const shape = (line: string) =>
+      line
+        .replace(/napi=\d+ node=\d+\.\d+\.\d+/, "napi=<api> node=<node>")
+        .replace(/^driver node v[\d.]+$/, "driver node v<node>");
+    expect(nativeLines.map(shape)).toEqual(nodeLines.map(shape));
+    expect(nativeLines).toContain("driver loaded");
+
+    // The addon's Node version is the runtime's own compatibility target.
+    const nativeDriverVersion = /^driver node v([\d.]+)$/m.exec(nativeLines.join("\n"))![1]!;
+    const nativeVersionLine = nativeLines.find((line) => line.startsWith("versions"))!;
+    expect(nativeVersionLine).toContain(`node=${nativeDriverVersion}`);
+    expect(nativeVersionLine).toContain("napi=9");
+    expect(nativeVersionLine).toContain("status=0/0");
+    expect(nativeVersionLine).toContain("release=node");
+
+    // Node reports its real version and Node-API 10.
+    const nodeDriverVersion = /^driver node v([\d.]+)$/m.exec(nodeLines.join("\n"))![1]!;
+    const nodeVersionLine = nodeLines.find((line) => line.startsWith("versions"))!;
+    expect(nodeVersionLine).toContain(`node=${nodeDriverVersion}`);
+    expect(nodeVersionLine).toContain("napi=10");
+
+    // Handle scopes, escaped handles and the last-error table.
+    for (const text of [compiled.stdout, oracle.stdout]) {
+      expect(text).toContain("handle_scope open=0 close=0");
+      expect(text).toContain("escapable open=0 escape=0 twice=12 close=0");
+      expect(text).toContain("last_error status=1/0 code=1 message=Invalid argument");
+    }
+  });
+
+  test("a constructor-registered addon loads", async () => {
+    const addon = buildShared("legacy.c", "legacy");
+    const { binary } = await compiledDriver();
+    const compiled = run(binary, [], { NAPI_MODE: "load", NAPI_ADDON: addon });
+    const oracle = nodeRun("load", addon);
+    expect(compiled.exitCode).toBe(0);
+    const shape = (text: string) => text.replace(/v[\d.]+/g, "v<node>");
+    expect(shape(compiled.stdout)).toBe(shape(oracle.stdout));
+    expect(compiled.stdout).toContain("legacy init status=0 api>0=1");
+  });
+
+  test("a constructor-registered addon loads a second time", async () => {
+    const addon = buildShared("legacy.c", "legacy");
+    const { binary } = await compiledDriver();
+    const compiled = run(binary, [], { NAPI_MODE: "twice", NAPI_ADDON: addon });
+    const oracle = nodeRun("twice", addon);
+    expect(compiled.exitCode).toBe(0);
+    const shape = (text: string) => text.replace(/v[\d.]+/g, "v<node>");
+    // Node runs the registration's init again for the second load, with its
+    // own exports object; the constructor does not run twice.
+    expect(shape(compiled.stdout)).toBe(shape(oracle.stdout));
+    expect(compiled.stdout).toContain("driver twice same_exports false");
+    expect(compiled.stdout.match(/legacy init status=0 api>0=1/g)).toHaveLength(2);
+  });
+
+  test("a shared object with no registration is refused like Node", async () => {
+    const addon = buildShared("empty.c", "empty");
+    const { binary } = await compiledDriver();
+    const compiled = run(binary, [], { NAPI_MODE: "fail", NAPI_ADDON: addon });
+    const oracle = nodeRun("fail", addon);
+    expect(compiled.exitCode).toBe(0);
+    expect(compiled.stdout).toBe(oracle.stdout);
+    expect(compiled.stdout).toBe(
+      "driver error ERR_DLOPEN_FAILED Module did not self-register: '<addon>'.\n",
+    );
+  });
+
+  test("flags 0 is the platform loader's error, as in Node", async () => {
+    const addon = buildShared("addon.c", "addon");
+    const { binary } = await compiledDriver();
+    const compiled = run(binary, [], { NAPI_MODE: "flags", NAPI_ADDON: addon });
+    const oracle = nodeRun("flags", addon);
+    expect(compiled.stdout).toBe(oracle.stdout);
+    expect(compiled.stdout).toContain("ERR_DLOPEN_FAILED");
+    expect(compiled.stdout).toContain("invalid mode for dlopen");
+  });
+
+  test("a module without exports throws Node's TypeError before loading", async () => {
+    const addon = buildShared("addon.c", "addon");
+    const { binary } = await compiledDriver();
+    const compiled = run(binary, [], { NAPI_MODE: "module", NAPI_ADDON: addon });
+    const oracle = nodeRun("module", addon);
+    expect(compiled.stdout).toBe(oracle.stdout);
+    expect(compiled.stdout).toBe(
+      "driver error TypeError Cannot convert undefined or null to object\n",
+    );
+  });
+
+  test("concurrent first loads from several workers register once", async () => {
+    const addon = buildShared("silent.c", "silent");
+    const outDir = join(cacheRoot, "workers");
+    mkdirSync(outDir, { recursive: true });
+    const binary = join(outDir, "workers");
+    const result = await compile(join(fixtureDir, "workers-main.ts"), {
+      outPath: binary,
+      outDir,
+      sanitize,
+      backend: "llvm",
+    });
+    expect(result.ok, JSON.stringify(result.diagnostics ?? [])).toBe(true);
+    if (!result.ok) return;
+    const compiled = run(binary, [], { NAPI_ADDON: addon });
+    const oracle = run(process.execPath, [join(fixtureDir, "workers-main.ts")], {
+      NAPI_ADDON: addon,
+    });
+    expect(compiled.exitCode).toBe(0);
+    expect(compiled.stdout).toBe(oracle.stdout);
+    expect(compiled.stdout).toContain("workers loaded 4");
+  });
+
+  test("the addon unit is linked and exported only for addon programs", async () => {
+    const { binary } = await compiledDriver();
+    // The literal lives in scr_napi.c: a program that never loads an addon
+    // links neither the unit nor its strings.
+    expect(readFileSync(binary).includes("Module did not self-register")).toBe(true);
+    const helloOut = join(cacheRoot, "hello");
+    mkdirSync(helloOut, { recursive: true });
+    const helloPath = join(helloOut, "hello.ts");
+    writeFileSync(helloPath, 'console.log("hi");\n');
+    const helloBinary = join(helloOut, "hello");
+    const hello = await compile(helloPath, {
+      outPath: helloBinary,
+      outDir: helloOut,
+      sanitize,
+      backend: "llvm",
+    });
+    expect(hello.ok).toBe(true);
+    expect(readFileSync(helloBinary).includes("Module did not self-register")).toBe(false);
+  });
+});

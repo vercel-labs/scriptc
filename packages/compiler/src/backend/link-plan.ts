@@ -11,7 +11,7 @@ import type { FfiProfile } from "../ffi/ffi-manifest.js";
 import type { NativeLinkFeatures } from "./native-link-info.js";
 import type { NativeArtifactDependency } from "./native/contracts.js";
 import { needsDarwinDebugSymbols } from "./debug-symbols.js";
-import { loadRuntimePack, type RuntimePackSelection } from "./runtime-pack.js";
+import { RuntimePackError, loadRuntimePack, type RuntimePackSelection } from "./runtime-pack.js";
 import { executableLinkInputs } from "./link-plan-core.js";
 import { hugeTextProgram } from "./huge-text.js";
 import type { NativeTargetSpec, WindowsSubsystem } from "./targets.js";
@@ -60,6 +60,31 @@ export async function createNativeLinkPlan(options: {
 }): Promise<NativeLinkPlan> {
   if (options.ffi?.frameworks?.length && options.target.platform !== "darwin")
     throw new Error("FFI frameworks require a Darwin target");
+  // An addon load needs the dynamic loader and an ABI-compatible libc: a
+  // static executable has no loader at all, and a .node prebuilt against
+  // glibc cannot be loaded into a musl process. Refuse at compile time
+  // rather than fail at the call site on the user's machine.
+  if (options.features.napi === true && options.staticLink === true) {
+    throw new RuntimePackError(
+      "--static cannot load Node-API addons: a static executable has no dynamic loader",
+      "unsupported",
+      "build without --static: addon loading needs a dynamically linked libc",
+    );
+  }
+  if (options.features.napi === true && options.target.name.endsWith("-musl")) {
+    throw new RuntimePackError(
+      `Node-API addon loading is not supported on ${options.target.name}: prebuilt .node files are linked against glibc`,
+      "unsupported",
+      "build for the host's glibc target (for example linux-x64-gnu) to load Node-API addons",
+    );
+  }
+  if (options.features.napi === true && options.target.objectFormat === "wasm") {
+    throw new RuntimePackError(
+      `Node-API addon loading is not supported on ${options.target.name}: a .node addon is a host shared object and wasm has no dynamic loader`,
+      "unsupported",
+      "build for the host's native target to load Node-API addons",
+    );
+  }
   // A static executable cannot load NSS modules, so the pack selects the
   // /etc/passwd build of the os unit for it (SCR_STATIC_PASSWD); every
   // dynamically linked build keeps the getpwuid_r build.
@@ -94,6 +119,7 @@ export async function createNativeLinkPlan(options: {
       optimization: options.optimization,
       ...(options.strip === undefined ? {} : { strip: options.strip }),
       ...(options.staticLink === true ? { staticLink: true } : {}),
+      ...(options.features.napi === true ? { napi: true } : {}),
       ...(options.windowsSubsystem === undefined
         ? {}
         : { windowsSubsystem: options.windowsSubsystem }),

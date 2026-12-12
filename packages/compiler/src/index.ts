@@ -976,6 +976,10 @@ async function compileExecutableNative(
     fetch: features.fetch,
     ...(features.eventTarget ? { eventTarget: true } : {}),
     ...(features.wasm ? { wasm: true } : {}),
+    // The Node-API addon host (scr_napi.c), and the executable's exported
+    // napi_* symbol table: the C-source path (sanitized builds) selects the
+    // same unit and link flags the precompiled pack does.
+    ...(features.napi ? { napi: true } : {}),
     ...(features.warningReplace ? { warningReplace: true } : {}),
     ...(features.promiseRejectDyn ? { promiseRejectDyn: true } : {}),
     ...(jsObjectModelFact(features) ? { jsObjectModel: true } : {}),

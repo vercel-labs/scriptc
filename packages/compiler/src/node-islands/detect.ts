@@ -1171,10 +1171,10 @@ class ModuleScanner {
       this.add("R1.5", "engine-internal", `'${text}()'`, call);
       return;
     }
-    if (text === "process.dlopen" && this.isGlobal("process")) {
-      this.add("R1.3", "native-addon", "'process.dlopen()'", call);
-      return;
-    }
+    // process.dlopen is not a marker: the compiler lowers it to the runtime's
+    // Node-API loader (scr_napi.c), so a dependency that loads an N-API
+    // addon runs natively instead of in an island. Static `.node` requires
+    // stay R1.3 until the require lowering ships.
     // loader hooks
     if (resolved === "module.register" || resolved === "module.registerHooks") {
       this.add("R1.4", "loader-hook", `'${resolved}()'`, call);

@@ -73,7 +73,9 @@ function usesReceiver(node: ts.Node): boolean {
 
 /** Whether a statement returns from the constructor it belongs to. A
  * `return` inside a nested function or class returns from that function, not
- * from the constructor, so its subtree is skipped. */
+ * from the constructor, so its subtree is skipped — including the statement
+ * itself when it is a `function` or `class` declaration, whose whole body
+ * belongs to that nested function. */
 function containsReturn(statement: ts.Statement): boolean {
   let found = false;
   ts.walkPreorder(statement, (part) => {
@@ -82,8 +84,7 @@ function containsReturn(statement: ts.Statement): boolean {
       found = true;
       return "stop";
     }
-    if (part !== statement && (ts.isFunctionLike(part) || ts.isClassLikeDeclaration(part)))
-      return "skip";
+    if (ts.isFunctionLike(part) || ts.isClassLikeDeclaration(part)) return "skip";
     return undefined;
   });
   return found;

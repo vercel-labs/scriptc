@@ -85,6 +85,26 @@ const filled = new Reporter([7]);
 console.log(Object.keys(empty).join(","), "|", Object.keys(filled).join(","));
 console.log(empty.first, filled.first);
 
+// A `function` declaration is a statement of its own: the returns inside it
+// belong to that function, so the fields assigned after it are created as
+// usual.
+class Picker {
+  constructor(values) {
+    this.values = values;
+    function firstOf(list) {
+      if (list.length === 0) return null;
+      return list[0];
+    }
+    this.first = firstOf(values);
+  }
+}
+
+const noValues = new Picker([]);
+const oneValue = new Picker([3]);
+console.log(Object.keys(noValues).join(","), "|", Object.keys(oneValue).join(","));
+console.log("first" in noValues, "first" in oneValue, noValues.first, oneValue.first);
+console.log(JSON.stringify(noValues), JSON.stringify(oneValue));
+
 // A derived constructor's own early return leaves the base fields it reached
 // and adds none of its later ones.
 class Base {

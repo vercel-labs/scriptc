@@ -282,4 +282,23 @@ class Job {
 console.log(new Job("run").report());
 `;
   expect(layout(await lower(nestedFunction), "Job").tracks).toBe(false);
+  // A `function` declaration is a statement of its own, and the returns in it
+  // belong to that function, not to the constructor that declares it.
+  const nestedDeclaration = `
+class Job {
+  constructor(kind) {
+    this.kind = kind;
+    function pick(value) {
+      if (!value) return 0;
+      return 1;
+    }
+    this.count = pick(kind);
+  }
+  report() {
+    return this.kind;
+  }
+}
+console.log(new Job("run").report());
+`;
+  expect(layout(await lower(nestedDeclaration), "Job").tracks).toBe(false);
 });

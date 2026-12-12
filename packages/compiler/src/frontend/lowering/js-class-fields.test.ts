@@ -82,6 +82,7 @@ test("a field a statement assigns before returning from inside it is not created
 test("a return inside a nested function or class does not end the prefix", () => {
   for (const nested of [
     `const stop = () => { return; }; stop();`,
+    `function helper() { return 1; } helper();`,
     `const stop = function () { return; }; stop();`,
     `const stop = { stop() { return; } }.stop; stop();`,
     `const stop = { get value() { return 1; } }; stop.value;`,

@@ -71,6 +71,25 @@ function usesReceiver(node: ts.Node): boolean {
   return found;
 }
 
+/** Whether a statement returns from the constructor it belongs to. A
+ * `return` inside a nested function or class returns from that function, not
+ * from the constructor, so its subtree is skipped — including the statement
+ * itself when it is a `function` or `class` declaration, whose whole body
+ * belongs to that nested function. */
+function containsReturn(statement: ts.Statement): boolean {
+  let found = false;
+  ts.walkPreorder(statement, (part) => {
+    if (found) return "stop";
+    if (ts.isReturnStatement(part)) {
+      found = true;
+      return "stop";
+    }
+    if (ts.isFunctionLike(part) || ts.isClassLikeDeclaration(part)) return "skip";
+    return undefined;
+  });
+  return found;
+}
+
 /** The field a statement `this.name = value` creates when `value` does not
  * use the receiver, or null for any other statement. */
 function receiverFreeFieldAssignment(statement: ts.Statement): string | null {
@@ -97,11 +116,11 @@ export interface Construction {
 /** The fields a class's construction creates before the instance can be
  * observed: field declarations and top-level `this.name = value`
  * statements whose values do not use the receiver, up to the first
- * statement that uses `this` or `super` in any other way. A subclass
- * continues its base's sequence (`base`) only when the whole base
- * construction kept the instance unobserved. `isField` tells fields from
- * names whose assignment runs a setter or adds a property. Null when the
- * constructor's shape is not analyzed. */
+ * statement that uses `this` or `super` in any other way or that returns
+ * from the constructor. A subclass continues its base's sequence (`base`)
+ * only when the whole base construction kept the instance unobserved.
+ * `isField` tells fields from names whose assignment runs a setter or adds
+ * a property. Null when the constructor's shape is not analyzed. */
 export function constructionPrefix(
   decl: ts.ClassDeclaration | ts.ClassExpression,
   base: Construction | null,
@@ -140,11 +159,13 @@ export function constructionPrefix(
   for (const statement of statements.slice(at)) {
     if (!sealed) break;
     // A name that is not a field runs a setter or adds a property bag
-    // entry, either of which can observe the instance.
+    // entry, either of which can observe the instance. A return that
+    // reaches the constructor, at its top level or inside a nested if,
+    // try, loop or switch, ends construction, so the statements after it
+    // may not run at all.
     const name = receiverFreeFieldAssignment(statement);
     if (name !== null && isField(name)) created.add(name);
-    else if (name !== null || usesReceiver(statement) || ts.isReturnStatement(statement))
-      sealed = false;
+    else if (name !== null || usesReceiver(statement) || containsReturn(statement)) sealed = false;
   }
   return { created, sealed };
 }

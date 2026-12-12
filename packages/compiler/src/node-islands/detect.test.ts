@@ -100,7 +100,9 @@ describe("R2 object-model markers", () => {
   });
 
   test("R2.2 prototype mutation", () => {
-    expect(markers("Object.setPrototypeOf(a, b);")).toEqual(["R2.2 prototype-write"]);
+    // The call forms lower in the dynamic object model; only the
+    // `__proto__` write forms island.
+    expect(markers("Object.setPrototypeOf(a, b);")).toEqual([]);
     expect(markers("o.__proto__ = p;")).toEqual(["R2.2 prototype-write"]);
     expect(markers("const o = { __proto__: base };")).toEqual(["R2.2 prototype-write"]);
     // The transpiled-Error idiom and null-prototype dictionaries stay.
@@ -119,13 +121,13 @@ describe("R2 object-model markers", () => {
     expect(markers("Object.defineProperty(o, 'k', { get() { return 1; } });")).toEqual([]);
     expect(markers("Object.defineProperties(o, { k: { get() { return 1; } } });")).toEqual([]);
     expect(markers("const o = {}; o.__defineGetter__('g', f);")).toEqual(["R2.3 define-property"]);
-    // A class's members are laid out at compile time: a write or a
-    // definition outside them still has no lowering.
-    expect(markers("class C {} C.prototype.extra = 1;")).toEqual(["R2.3 define-property"]);
+    // A class in a scanned module is a dynamic object with a live
+    // prototype: a write or a definition there lands in its property table.
+    expect(markers("class C {} C.prototype.extra = 1;")).toEqual([]);
     expect(
       markers("class C {} Object.defineProperty(C.prototype, k, { get() { return 1; } });"),
-    ).toEqual(["R2.3 define-property"]);
-    expect(markers("class C {} delete C.prototype.m;")).toEqual(["R2.3 define-property"]);
+    ).toEqual([]);
+    expect(markers("class C {} delete C.prototype.m;")).toEqual([]);
     // A definition on a builtin patches the builtin every module shares.
     expect(markers("Object.defineProperty(Array.prototype, 'last', { value: f });")).toEqual([
       "R2.3 define-property",
@@ -234,10 +236,17 @@ describe("R2 object-model markers", () => {
     expect(markers("Array.prototype.last = function () {};")).toEqual(["R2.5 builtin-write"]);
     expect(markers("Promise = Bluebird;")).toEqual(["R2.5 builtin-write"]);
     expect(markers("globalThis.fetch = f;")).toEqual(["R2.5 builtin-write"]);
+    // A write rooted at the global object that names no builtin extends the
+    // program's own namespace: modules compiled together share the one
+    // global object, so the write reads back exactly what was written.
+    expect(markers("globalThis.myNamespacedKey = v;")).toEqual([]);
+    expect(markers('globalThis["@effect/Fiber/current"] = v;')).toEqual([]);
+    expect(markers("globalThis[computedKey] = v;")).toEqual([]);
+    expect(markers('globalThis["Array"] = v;')).toEqual(["R2.5 builtin-write"]);
     expect(markers("const fs = require('fs'); fs.close = patched;")).toEqual([
       "R2.5 builtin-patch",
     ]);
-    expect(markers("const p = new Proxy(t, h);")).toEqual(["R2.5 proxy"]);
+    expect(markers("const p = new Proxy(t, h);")).toEqual([]);
     // Modeled process state and tuning knobs stay; so do redeclared names.
     expect(
       markers(
@@ -480,7 +489,6 @@ test("markers come back in source order with their locations", () => {
   const sf = parseSourceFile(`/virtual/order${serial++}.cjs`, source, "js");
   const found = scanModule(sf);
   expect(found.map((m) => [m.rule, source.slice(m.loc.start, m.loc.end)])).toEqual([
-    ["R2.2", "Object.setPrototypeOf(a, b)"],
     ["R1.1", "eval(x)"],
     ["R2.4", "eval(x)"],
   ]);

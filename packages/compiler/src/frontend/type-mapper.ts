@@ -180,8 +180,7 @@ const HTTP_REQUEST_OPTION_MODULES: ReadonlySet<string> = new Set([
   "node:https",
 ]);
 
-/** Live WebCrypto host objects backed by checked-dynamic runtime handles. */
-export const WEBCRYPTO_HOST_OBJECT_TYPES: ReadonlySet<string> = new Set([
+const WEBCRYPTO_HOST_OBJECT_TYPES: ReadonlySet<string> = new Set([
   "Crypto",
   "SubtleCrypto",
   "CryptoKey",
@@ -254,8 +253,7 @@ export const CRYPTO_KEY_OPTION_DYN_TYPES: ReadonlySet<string> = new Set([
   "X509CheckOptions",
 ]);
 
-/** Live ambient fetch, web-stream, event, and observer host objects backed by checked-dynamic handles. */
-export const FETCH_HOST_OBJECT_TYPES = [
+const FETCH_HOST_OBJECT_TYPES = [
   "Response",
   "Request",
   "Event",
@@ -3924,10 +3922,30 @@ export function isFetchHandleType(
 const FETCH_HOST_OBJECT_TYPE_SET: ReadonlySet<string> = new Set(FETCH_HOST_OBJECT_TYPES);
 const DOM_CHECKED_DYN_TYPE_SET: ReadonlySet<string> = new Set(DOM_CHECKED_DYN_TYPES);
 const STDLIB_DYN_HOST_OBJECT_NAMES: ReadonlySet<string> = new Set([
+  "BlockList",
+  "BoundSocket",
   "Console",
+  "DatabaseSync",
+  "DatabaseSyncLimits",
+  "DateTimeFormat",
   "DisposableStack",
   "FinalizationRegistry",
+  "Histogram",
+  "IntervalHistogram",
   "KeyObject",
+  "ListFormat",
+  "MIMEParams",
+  "MIMEType",
+  "NumberFormat",
+  "RecordableHistogram",
+  "Segmenter",
+  "Segments",
+  "Session",
+  "SlidingWindowHistogram",
+  "SocketAddress",
+  "SQLTagStore",
+  "StatementSync",
+  "StatementSyncIterator",
   "WeakMap",
   "WeakRef",
   "WeakSet",
@@ -4035,6 +4053,26 @@ export function isDynHostObjectType(
         (ts.isInterfaceDeclaration(d) || ts.isClassDeclaration(d)) &&
         ctx.isStdlibFile(ts.getSourceFileOfNode(d)) &&
         isDeclaredInAmbientModule(d, "cluster"),
+    )
+  )
+    return true;
+  if (
+    name === "Control" &&
+    decls.some(
+      (d) =>
+        (ts.isInterfaceDeclaration(d) || ts.isClassDeclaration(d)) &&
+        ctx.isStdlibFile(ts.getSourceFileOfNode(d)) &&
+        isDeclaredInAmbientModule(d, "child_process"),
+    )
+  )
+    return true;
+  if (
+    name === "SourceMap" &&
+    decls.some(
+      (d) =>
+        (ts.isInterfaceDeclaration(d) || ts.isClassDeclaration(d)) &&
+        ctx.isStdlibFile(ts.getSourceFileOfNode(d)) &&
+        isDeclaredInAmbientModule(d, "module"),
     )
   )
     return true;

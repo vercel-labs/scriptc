@@ -2,7 +2,7 @@ import { dynUndefinedExpr, boolLit, numLit, strLit, varRef } from "../../../ir/b
 import * as ts from "../../ts7/adapter.js";
 import { withoutParenthesesTypeWrappers } from "../../outer-expressions.js";
 import { type Lowerer } from "../lowerer.js";
-import { jsFsPathValue, lowerFsPath } from "./fs-paths.js";
+import { jsFsPathValue, lowerFsDescriptorDispatch, lowerFsPath } from "./fs-paths.js";
 import { isJsSourceFile, locOf } from "../../program.js";
 import {
   type BuiltinModuleFn,
@@ -2208,6 +2208,107 @@ export function lowerFsSyncWriteOptionsCall(
     type: VOID,
     loc,
   };
+}
+
+/** The synchronous fs calls whose untyped path Node also takes as a file
+ * descriptor (readFileSync, writeFileSync and appendFileSync in a JavaScript
+ * source): the value decides at run time, so the descriptor entry runs when
+ * it is a number and the path lowering otherwise. Null for every other
+ * call. */
+export function lowerFsDescriptorCall(
+  lowerer: Lowerer,
+  expr: ts.CallExpression,
+  bi: { module: string; member: string },
+  loc: SrcLoc,
+): IrExpr | null {
+  if (bi.module !== "fs") return null;
+  const member = bi.member;
+  if (member !== "readFileSync" && member !== "writeFileSync" && member !== "appendFileSync")
+    return null;
+  const args = expr.arguments.nodes;
+  const first = args[0];
+  if (first === undefined || args.some(ts.isSpreadElement)) return null;
+  const box = (node: ts.Expression): IrExpr => lowerer.lowerExprExpecting(node, DYN);
+  if (member === "readFileSync") {
+    if (args.length > 2) return null;
+    return lowerFsDescriptorDispatch(
+      lowerer,
+      first,
+      () => {
+        if (args[1] === undefined) {
+          const path = lowerFsPath(lowerer, first);
+          return { kind: "libCall", fn: "fs.readFileSyncBytes", args: [path], type: BYTES_U8, loc };
+        }
+        return lowerFsEncodedRead(lowerer, expr, false, loc);
+      },
+      (value) => ({
+        kind: "libCall",
+        fn: "fs.readFdDyn",
+        args: [
+          value,
+          args[1] === undefined ? dynUndefinedExpr(loc) : box(args[1]),
+          strLit("path", loc),
+        ],
+        type: DYN,
+        loc,
+      }),
+      (value) => ({
+        kind: "libCall",
+        fn: "fs.readFdBytesDyn",
+        args: [value, strLit("path", loc)],
+        type: BYTES_U8,
+        loc,
+      }),
+    );
+  }
+  if (args.length < 2 || args.length > 3) return null;
+  const third = args[2];
+  const inertOptions =
+    third === undefined ||
+    (ts.isStringLiteralLike(third) && (third.text === "utf8" || third.text === "utf-8")) ||
+    third.kind === ts.SyntaxKind.NullKeyword ||
+    (ts.isIdentifier(third) && third.text === "undefined");
+  return lowerFsDescriptorDispatch(
+    lowerer,
+    first,
+    () => {
+      if (third !== undefined)
+        return member === "appendFileSync"
+          ? lowerFsAppendOptionsCall(lowerer, expr, loc)
+          : (lowerFsSyncWriteOptionsCall(lowerer, expr, loc, member) ??
+              lowerFsWriteOptionsCall(lowerer, expr, loc, false));
+      const lowered = lowerFsWriteBytesCall(lowerer, expr, bi, loc);
+      if (lowered) return lowered;
+      const path = lowerFsPath(lowerer, first);
+      const dataType = lowerer.mapTypeOf(lowerer.typeOf(args[1]!));
+      if (dataType?.kind !== "string") return null;
+      return {
+        kind: "libCall",
+        fn: member === "appendFileSync" ? "fs.appendFileSync" : "fs.writeFileSync",
+        args: [path, lowerer.lowerExprExpecting(args[1]!, STRING)],
+        type: VOID,
+        loc,
+      };
+    },
+    (value) => {
+      const data = box(args[1]!);
+      if (inertOptions)
+        return {
+          kind: "libCall",
+          fn: "fs.writeFdDyn",
+          args: [value, data, strLit("path", loc)],
+          type: VOID,
+          loc,
+        };
+      return {
+        kind: "libCall",
+        fn: "fs.writeFdOptionsDyn",
+        args: [value, data, box(third), strLit(member, loc)],
+        type: VOID,
+        loc,
+      };
+    },
+  );
 }
 
 /** fs.appendFileSync(p, data, options): Node's append with an options

@@ -833,6 +833,10 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "fs.appendFileSyncBytes": "scr_fs_append_file_bytes",
   "fs.appendFileSyncData": "scr_fs_append_file_data",
   "fs.readFdSyncBytes": "scr_fs_read_fd_bytes",
+  "fs.readFdDyn": "scr_fs_read_fd_dyn",
+  "fs.readFdBytesDyn": "scr_value_fs_read_fd_bytes",
+  "fs.writeFdDyn": "scr_value_fs_write_fd",
+  "fs.writeFdOptionsDyn": "scr_value_fs_write_fd_options",
   // Stats snapshots (scr_lib.c): statSync/lstatSync throw like the other
   // sync fs calls; the getters are pure reads.
   "fs.statSync": "scr_fs_stat",

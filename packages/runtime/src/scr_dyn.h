@@ -3484,6 +3484,18 @@ ScrArr *scr_value_strings(const ScrDyn *args, ScrStr *name);
  * to a number as that test does (a symbol throws), and a number keeps a
  * named refusal. Borrows both. */
 ScrStr *scr_value_fs_path(const ScrDyn *value, ScrStr *name, bool descriptor);
+/* readFileSync over an untyped file descriptor with no options: Node's range
+ * check, the stat and the read of the caller's Buffer (+1), or NULL with the
+ * exception pending. Borrows both. */
+ScrBytes *scr_value_fs_read_fd_bytes(const ScrDyn *value, ScrStr *name);
+/* writeFileSync and appendFileSync over an untyped file descriptor: Node
+ * checks the data, then writes it at the descriptor's current offset and
+ * leaves the descriptor open. Empty data writes nothing. Borrows all. */
+void scr_value_fs_write_fd(const ScrDyn *value, const ScrDyn *data, ScrStr *name);
+/* writeFileSync and appendFileSync over an untyped descriptor with an options
+ * argument the descriptor lowering does not model yet. Always throws. */
+void scr_value_fs_write_fd_options(const ScrDyn *value, const ScrDyn *data,
+                                   const ScrDyn *options, ScrStr *member);
 /* getValidatedPath as a value for the fs.promises functions: the path
  * string, or the error the conversion would throw. Borrows both. */
 ScrDyn *scr_value_fs_path_value(const ScrDyn *value, ScrStr *name);

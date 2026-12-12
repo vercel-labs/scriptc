@@ -102,6 +102,13 @@ double scr_fs_read_sync(double fd, ScrBytes *buf, double offset, double length,
  * ERR_OUT_OF_RANGE pending otherwise. The checked-dynamic fd ladders reuse
  * it for the descriptor they read out of a dyn value. */
 bool scr_fs_fd_valid(double fd);
+/* Node's read ladder stats the descriptor before it reads: true when it is
+ * open, else false with the failed fstat thrown. */
+bool scr_fs_fd_readable(double fd);
+/* isFd over an untyped fs path (`value === (value | 0)`): the descriptor, or
+ * false with Node's getValidatedPath error thrown for a number that is not a
+ * 32-bit integer. Borrows both. */
+bool scr_fs_dyn_descriptor(const ScrDyn *value, const ScrStr *name, double *fd);
 /* fs.readSync's offset check; false with ERR_OUT_OF_RANGE pending. */
 bool scr_fs_read_offset_chk(double offset);
 /* scr_fs_read_sync after its offset and position checks, with an exact

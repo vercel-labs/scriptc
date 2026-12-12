@@ -709,14 +709,8 @@
  },
  {
   "file": "scr_fs_path_value.c",
-  "function": "scr_value_fs_path",
-  "message": "A path given as bytes that are not UTF-8 text is not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_fs_path_value.c",
-  "function": "scr_value_fs_path",
-  "message": "A file descriptor passed through an untyped value is not supported yet",
+  "function": "scr_value_fs_write_fd_options",
+  "message": "%.*s over a file descriptor passed through an untyped value with an options argument is not supported yet",
   "code": "SC2020"
  },
  {

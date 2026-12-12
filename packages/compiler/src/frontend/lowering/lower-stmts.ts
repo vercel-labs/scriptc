@@ -4733,17 +4733,55 @@ export function lowerBindingPattern(
         `array destructuring of non-array values (the source is ${srcType.kind}-typed)`,
       );
     }
+    // JS's array iterator latches: once a positional read finds the index
+    // past the end, every later position is undefined however much an
+    // earlier default's side effects grew the source. A pattern whose
+    // element can run program code carries a hidden `%destrDone` flag from
+    // that element on (arrayLatchStart): its own step latches before its
+    // default or nested pattern runs, so a later position never sees what
+    // that code appended. The pure positions before it keep their plain
+    // reads.
+    const latchStart = arrayLatchStart(
+      pattern.elements.nodes.map((el) => {
+        if (ts.isOmittedExpression(el) || el.name === undefined)
+          return { readable: false, runsUserCode: false };
+        return { readable: true, runsUserCode: bindingElementRunsUserCode(lowerer, el) };
+      }),
+    );
+    const done = latchStart < 0 ? null : declareDestructuringDoneFlag(lowerer, locOf(pattern), out);
     pattern.elements.nodes.forEach((el, i) => {
-      if (ts.isOmittedExpression(el) || el.name === undefined) return; // hole: position skipped, like JS over an array
       const loc = locOf(el);
+      const inRange =
+        done !== null && i >= latchStart
+          ? destructuringPositionInRange(
+              lowerer,
+              out,
+              done,
+              () => arrayLengthRead(srcRef(), loc),
+              i,
+              loc,
+            )
+          : null;
+      if (ts.isOmittedExpression(el) || el.name === undefined) return;
       // Array rest drains values from the iterator, so holes become
       // present undefined in the fresh tail. Nested rest patterns then
-      // destructure that materialized copy.
+      // destructure that materialized copy. A done iterator's tail is
+      // empty whatever the source grew to.
       if (el.dotDotDotToken) {
         if (el.initializer) {
           lowerer.unsupported("SC1031", el, "defaults on rest elements"); // tsc rejects; defensive
         }
-        const value = arrayRestValue(srcRef(), i, srcType, loc);
+        let value = arrayRestValue(srcRef(), i, srcType, loc);
+        if (inRange) {
+          value = {
+            kind: "ternary",
+            cond: inRange,
+            then: value,
+            else_: { kind: "arrayLit", elems: [], type: srcType, loc },
+            type: srcType,
+            loc,
+          };
+        }
         lowerer.bindPatternTarget(el.name, value, isLet, out);
         return;
       }
@@ -4760,11 +4798,21 @@ export function lowerBindingPattern(
         type: srcType.elem,
         loc,
       };
+      if (inRange) value = latchedArrayRead(lowerer, value, inRange) ?? value;
       // An array position may also sit PAST THE END — JS reads undefined
       // there and the default fires, where scriptc's plain array read
       // traps — so a defaulted position carries its own bounds test.
       if (el.initializer) {
-        value = arrayPositionDefault(lowerer, el, value, srcRef, i, srcType.elem, out);
+        value = arrayPositionDefault(
+          lowerer,
+          el,
+          value,
+          srcRef,
+          i,
+          srcType.elem,
+          out,
+          inRange ?? undefined,
+        );
       }
       lowerer.bindPatternTarget(el.name, value, isLet, out);
     });
@@ -6989,6 +7037,196 @@ function undefArmDefault(
   return { kind: "ternary", cond: isUndef, then: dflt, else_: present, type: bodyT, loc };
 }
 
+/** A default expression that runs no program code and cannot reach the
+ * destructuring source: a literal, `null`/`true`/`false`, `void 0`, or a
+ * plain binding read. Such a default cannot grow the source array, so the
+ * positions after it keep their plain reads (zero cost). */
+function patternDefaultIsPure(e: ts.Expression): boolean {
+  const node = withoutParentheses(e);
+  if (
+    ts.isLiteralExpression(node) ||
+    node.kind === ts.SyntaxKind.NullKeyword ||
+    node.kind === ts.SyntaxKind.TrueKeyword ||
+    node.kind === ts.SyntaxKind.FalseKeyword
+  )
+    return true;
+  if (ts.isIdentifier(node)) return true;
+  return ts.isVoidExpression(node) && patternDefaultIsPure(node.expression);
+}
+
+/** Whether one element of a BINDING pattern can run program code between
+ * the pattern's positional reads: an impure default, a nested pattern
+ * holding one or a checked-dynamic member read (a getter), or a computed
+ * key that is itself impure. */
+function bindingElementRunsUserCode(lowerer: Lowerer, el: ts.BindingElement): boolean {
+  if (el.name === undefined) return false;
+  if (el.initializer !== undefined && !patternDefaultIsPure(el.initializer)) return true;
+  return ts.isIdentifier(el.name) ? false : bindingPatternRunsUserCode(lowerer, el.name);
+}
+
+function bindingPatternRunsUserCode(
+  lowerer: Lowerer,
+  pattern: ts.ArrayBindingPattern | ts.ObjectBindingPattern,
+): boolean {
+  if (ts.isObjectBindingPattern(pattern)) {
+    // Each member of a checked-dynamic source is the runtime's keyed read,
+    // which can run a getter.
+    let dynamic = true;
+    try {
+      dynamic = lowerer.mapTypeOf(lowerer.typeOf(pattern))?.kind === "dyn";
+    } catch {
+      dynamic = true; // a type the checker cannot answer: assume a getter
+    }
+    if (dynamic) return true;
+  }
+  return pattern.elements.nodes.some((el) => {
+    if (ts.isOmittedExpression(el) || el.name === undefined) return false;
+    if (bindingElementRunsUserCode(lowerer, el)) return true;
+    const key = el.propertyName;
+    return (
+      key !== undefined && ts.isComputedPropertyName(key) && !patternDefaultIsPure(key.expression)
+    );
+  });
+}
+
+type ArrayPatternEffects = {
+  readable: boolean;
+  runsUserCode: boolean;
+  runsBeforeStep?: boolean;
+};
+
+/** Classify code that can run before the step (a member reference), or
+ * afterward (a default, a setter, or a nested pattern). */
+function assignmentElementEffects(el: ts.Expression): ArrayPatternEffects {
+  if (ts.isOmittedExpression(el)) return { readable: false, runsUserCode: false };
+  const node = withoutParentheses(el);
+  const defaulted =
+    ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken;
+  const target = withoutParentheses(
+    defaulted ? node.left : ts.isSpreadElement(node) ? node.expression : node,
+  );
+  return {
+    readable: true,
+    runsUserCode: !ts.isIdentifier(target) || (defaulted && !patternDefaultIsPure(node.right)),
+    runsBeforeStep: ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target),
+  };
+}
+
+/** Pick the first step that must track exhaustion, or -1 for plain reads.
+ * A target reference can grow the source before its own step, so start at
+ * the previous position. A default, setter, or nested pattern can grow it
+ * after the step, so start at its own position if a later read can observe
+ * the growth. With no effects before that first tracked step, checking
+ * the length there also detects any earlier exhaustion. */
+function arrayLatchStart(elements: readonly ArrayPatternEffects[]): number {
+  let laterRead = false;
+  let start = -1;
+  for (let i = elements.length - 1; i >= 0; i--) {
+    const element = elements[i]!;
+    if (element.runsBeforeStep && i > 0) start = i - 1;
+    else if (element.runsUserCode && laterRead) start = i;
+    laterRead ||= element.readable;
+  }
+  return start;
+}
+
+/** Declares an array pattern's hidden `%destrDone` latch, false. */
+function declareDestructuringDoneFlag(
+  lowerer: Lowerer,
+  loc: SrcLoc,
+  out: IrStmt[],
+): { id: string } {
+  const flag = lowerer.declareHiddenLocal("%destrDone", BOOL, true);
+  out.push({
+    kind: "varDecl",
+    localId: flag.id,
+    init: { kind: "boolLit", value: false, type: BOOL, loc },
+    loc,
+  });
+  return { id: flag.id };
+}
+
+/** One array pattern position's in-range test under the latch (the
+ * iterator step): false once an earlier position was past the end, and it
+ * latches that state here so a source grown afterwards never yields a later
+ * element. Call it at the step's turn: after an assignment target's
+ * reference is evaluated, before the position's default, nested pattern,
+ * or setter runs. */
+function destructuringPositionInRange(
+  lowerer: Lowerer,
+  out: IrStmt[],
+  done: { id: string },
+  lengthOf: () => IrExpr,
+  index: number,
+  loc: SrcLoc,
+): IrExpr {
+  const doneRef = (): IrExpr => varRef(done.id, BOOL, loc);
+  const inRange = lowerer.declareHiddenLocal("%dinRange", BOOL);
+  out.push({
+    kind: "varDecl",
+    localId: inRange.id,
+    init: {
+      kind: "logical",
+      op: "&&",
+      left: { kind: "unary", op: "!", operand: doneRef(), type: BOOL, loc },
+      right: {
+        kind: "bin",
+        op: "<",
+        left: numLit(index, loc),
+        right: lengthOf(),
+        type: BOOL,
+        loc,
+      },
+      type: BOOL,
+      loc,
+    },
+    loc,
+  });
+  // `inRange` is already false once done, so the step's result alone is
+  // the new latch.
+  out.push({
+    kind: "assign",
+    localId: done.id,
+    value: { kind: "unary", op: "!", operand: varRef(inRange.id, BOOL, loc), type: BOOL, loc },
+    loc,
+  });
+  return varRef(inRange.id, BOOL, loc);
+}
+
+/** A positional read guarded by the latch: undefined once the pattern's
+ * iterator is done, at the read's own type. Null when the read's type has
+ * no undefined to answer with (the default's own bounds test carries the
+ * latch instead). */
+function latchedArrayRead(lowerer: Lowerer, read: IrExpr, inRange: IrExpr): IrExpr | null {
+  const missing =
+    read.type.kind === "dyn"
+      ? dynUndefinedExpr(read.loc)
+      : lowerer.wrappedUndefined(read.type, read.loc);
+  if (!missing) return null;
+  return {
+    kind: "ternary",
+    cond: inRange,
+    then: read,
+    else_: missing,
+    type: read.type,
+    loc: read.loc,
+  };
+}
+
+/** An array source's `length`, read through the intrinsic its kind owns. */
+function arrayLengthRead(source: IrExpr, loc: SrcLoc): IrExpr {
+  return source.type.kind === "bytes"
+    ? {
+        kind: "bytesIntrinsic",
+        method: "length",
+        receiver: source,
+        args: [],
+        type: F64,
+        loc,
+      }
+    : { kind: "arrIntrinsic", method: "length", receiver: source, args: [], type: F64, loc };
+}
+
 /** An array binding default tests the value produced by the read. Holes,
  * out-of-range positions, and explicit undefined share the same arm.
  * Typed-array reads retain the separate bounds check below. */
@@ -7000,6 +7238,10 @@ function arrayPositionDefault(
   index: number,
   elemT: IrType,
   out: IrStmt[],
+  /** The latched in-range test (destructuringPositionInRange) of a pattern
+   * whose earlier element can grow the source; the bounds test below then
+   * carries the latch instead of reading the length again. */
+  inRangeOverride?: IrExpr,
 ): IrExpr {
   const name = el.name!; // callers skip nameless elisions
   const bodyT = patternBindingType(lowerer, name);
@@ -7014,6 +7256,7 @@ function arrayPositionDefault(
     elemT,
     bodyT,
     out,
+    inRangeOverride,
   );
 }
 
@@ -7030,6 +7273,8 @@ function arrayPositionDefaultValue(
   elemT: IrType,
   bodyT: IrType,
   out: IrStmt[],
+  /** The caller's latched in-range test, when the pattern needs one. */
+  inRangeOverride?: IrExpr,
 ): IrExpr {
   const loc = read.loc;
   if (read.type.kind === "union" && lowerer.armTag(read.type.unionId, UNDEFINED_T) >= 0) {
@@ -7043,33 +7288,17 @@ function arrayPositionDefaultValue(
   if (isUnitType(elemT)) {
     return lowerer.lowerExprExpecting(init, bodyT);
   }
-  const source = srcRef();
-  const length: IrExpr =
-    source.type.kind === "bytes"
+  const inRange: IrExpr =
+    inRangeOverride === undefined
       ? {
-          kind: "bytesIntrinsic",
-          method: "length",
-          receiver: source,
-          args: [],
-          type: F64,
+          kind: "bin",
+          op: "<",
+          left: { kind: "numLit", value: index, type: F64, loc },
+          right: arrayLengthRead(srcRef(), loc),
+          type: BOOL,
           loc,
         }
-      : {
-          kind: "arrIntrinsic",
-          method: "length",
-          receiver: source,
-          args: [],
-          type: F64,
-          loc,
-        };
-  const inRange: IrExpr = {
-    kind: "bin",
-    op: "<",
-    left: { kind: "numLit", value: index, type: F64, loc },
-    right: length,
-    type: BOOL,
-    loc,
-  };
+      : inRangeOverride;
   const undefTag = elemT.kind === "union" ? lowerer.armTag(elemT.unionId, UNDEFINED_T) : -1;
   if (elemT.kind === "union" && undefTag >= 0) {
     const wrapped = lowerer.wrappedUndefined(elemT, loc);
@@ -15631,6 +15860,9 @@ function lowerAssignTargetInto(
             if (key.type.kind !== "string") {
               lowerer.unsupported("SC1090", t.argumentExpression, "indexing with non-string keys");
             }
+            const idx = lowerer.declareHiddenLocal("%dtIdx", STRING);
+            out.push({ kind: "varDecl", localId: idx.id, init: key, loc });
+            key = varRef(idx.id, STRING, loc);
           }
           const value = lowerer.intoIndexValueSlot(
             valueOf(shape.indexValue),
@@ -15811,6 +16043,10 @@ function lowerArrayAssignInto(
   literalSource = false,
 ): void {
   let srcType = tmpRef().type;
+  // Only an array source can be grown by a target's or a default's side
+  // effects; a string splits into a fresh chars array below, and a tuple,
+  // bytes, or checked-dynamic source has its own read discipline.
+  const sourceCanGrow = srcType.kind === "array";
   // A STRING source (`[a, b] = s`): the declaration path's rule in
   // assignment position — the string iterator's code-point split
   // (str.codePoints, astral characters whole) into a hidden chars array,
@@ -15948,8 +16184,30 @@ function lowerArrayAssignInto(
     const elemType = (srcType as IrType & { kind: "array" }).elem;
     return arrayValueRead(lowerer, tmpRef(), numLit(i, locOf(at)), elemType, locOf(at));
   };
+  // Track exhaustion before a target reference, default, or setter can
+  // obscure it. A read steps after evaluating its receiver and key, and an
+  // elision steps without reading an element.
+  const latchStart =
+    sourceCanGrow && elemsRef === null && !isTuple
+      ? arrayLatchStart(elements.map(assignmentElementEffects))
+      : -1;
+  const done = latchStart < 0 ? null : declareDestructuringDoneFlag(lowerer, loc, out);
   elements.forEach((el, i) => {
-    if (ts.isOmittedExpression(el)) return; // elision: position consumed, nothing assigned
+    const stepInRange = (): IrExpr | null =>
+      done !== null && i >= latchStart
+        ? destructuringPositionInRange(
+            lowerer,
+            out,
+            done,
+            () => arrayLengthRead(tmpRef(), locOf(el)),
+            i,
+            locOf(el),
+          )
+        : null;
+    if (ts.isOmittedExpression(el)) {
+      stepInRange();
+      return;
+    }
     let targetNode: ts.Expression = el;
     let defaultNode: ts.Expression | null = null;
     let isRest = false;
@@ -15979,6 +16237,9 @@ function lowerArrayAssignInto(
     // latter receive null: no single binding type exists there, and
     // defaults on nested targets fence in the shared machinery).
     const readOf = (targetT: IrType | null): IrExpr => {
+      // The iterator step: lowerAssignTargetInto calls readOf once, after it
+      // emitted the target's reference.
+      const inRange = stepInRange();
       if (isRest) {
         if (srcType.kind === "bytes") {
           const all: IrExpr = {
@@ -15998,7 +16259,7 @@ function lowerArrayAssignInto(
             loc: locOf(el),
           };
         }
-        return isTuple
+        const tail = isTuple
           ? tupleTailValue(
               lowerer,
               el,
@@ -16009,6 +16270,17 @@ function lowerArrayAssignInto(
               targetT,
             )
           : arrayRestValue(tmpRef(), i, srcType, locOf(el));
+        // A done iterator's tail is empty, whatever the source grew to.
+        if (!inRange) return tail;
+        const freshTail: IrType = tail.type;
+        return {
+          kind: "ternary",
+          cond: inRange,
+          then: tail,
+          else_: { kind: "arrayLit", elems: [], type: freshTail, loc: locOf(el) },
+          type: freshTail,
+          loc: locOf(el),
+        };
       }
       if (
         isTuple &&
@@ -16027,6 +16299,7 @@ function lowerArrayAssignInto(
       // position carries the bounds test (past the end JS reads
       // undefined where the plain read would trap).
       let read = elemRead(i, el);
+      if (inRange) read = latchedArrayRead(lowerer, read, inRange) ?? read;
       if (defaultNode !== null) {
         if (read.type.kind === "dyn") {
           const boundary = read.type;
@@ -16067,6 +16340,7 @@ function lowerArrayAssignInto(
                 srcType.kind === "bytes" ? F64 : (srcType as IrType & { kind: "array" }).elem,
                 targetT,
                 out,
+                inRange ?? undefined,
               );
         }
       }

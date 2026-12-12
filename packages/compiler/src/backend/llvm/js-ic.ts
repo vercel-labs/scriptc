@@ -27,9 +27,9 @@
  * Layout facts (64-bit only; 32-bit targets keep the helper calls):
  *   ScrDyn       kind +8; v.obj {len +16, slots +32, region +72,
  *                layout +80}; v.arr {len +16, items +32, presence +56};
- *                v.num +16. Every property of an object with a layout is
- *                a writable data property (scr_dyn.h's layout mode);
- *                dictionary-mode objects have a null layout.
+ *                v.num +16; v.str +16. Every property of an object with
+ *                a layout is a writable data property (scr_dyn.h's layout
+ *                mode); dictionary-mode objects have a null layout.
  *                v.typed_ref {ptr +16, type_key +40}.
  *   ScrJsIc      entries of 40 bytes {layout, target, holder,
  *                holder_layout, slot}; 168 bytes in all */
@@ -57,6 +57,7 @@ import { dispatchesCall } from "./integer-clones.js";
 import type { ExprOf, LlValue, LlvmEmitterContext } from "./expr-context.js";
 import { JS_BITS, JS_TAGS } from "./jsval-encoding.js";
 import { emitGroupedGet, emitGroupedSet } from "./js-groups.js";
+import { STRING_UTF16_LEN_DECL } from "./string-reads.js";
 import { jsImmediates } from "./jsval.js";
 
 type Host = LlvmEmitterContext;
@@ -730,12 +731,13 @@ function normalizationTargets(host: Host): Map<string, string[]> | null {
 }
 
 /** A declared field of a compiled class that holds a plain dyn cell
- * pointer: not compact, compressed, int32 or an inline union. */
+ * pointer or a jsval word (ir/jsval-fields.ts): not compact, compressed,
+ * int32 or an inline union. */
 function plainField(host: Host, className: string, field: string): boolean {
   const meta = host.classMeta.get(className);
   if (meta === undefined || meta.compact) return false;
   const decl = meta.def.fields.find((f) => f.name === field);
-  if (decl === undefined || decl.type.kind !== "dyn") return false;
+  if (decl === undefined || (decl.type.kind !== "dyn" && decl.type.kind !== "jsval")) return false;
   if (classFieldIndex(meta, field, "compressed").compressed) return false;
   return (
     !host.int32Slots.isField(className, field) && !host.inlineUnions.classField(className, field)
@@ -765,12 +767,14 @@ function extendsLayout(host: Host, sub: string, base: string, field: string): bo
 /** The inline part of a read site for a capsule `d`: a capsule whose key
  * is one of `reads`' keys answers with the (borrowed) field cell, branching
  * to `join` and recording its phi input; anything else, including a field
- * not yet set, branches to `miss`. */
+ * not yet set, branches to `miss`. A jsval field's word, which is never
+ * unset, answers through `word` as a layout slot's does. */
 function inlineCapsuleLoad(
   host: Host,
   d: string,
   reads: readonly CapsuleRead[],
   result: (cell: string) => string,
+  word: (word: string) => string,
   incoming: string[],
   join: string,
   miss: string,
@@ -795,6 +799,14 @@ function inlineCapsuleLoad(
     const { ptr } = host.classFieldPtr(instance, read.className, read.field);
     const cell = B.tmp();
     B.line(`${cell} = load ptr, ptr ${ptr}`);
+    if (
+      host.classMeta.get(read.className)?.def.fields.find((f) => f.name === read.field)?.type
+        .kind === "jsval"
+    ) {
+      incoming.push(`[ ${word(cell)}, %${B.currentLabel()} ]`);
+      B.br(join);
+      return;
+    }
     const set = B.tmp();
     B.line(`${set} = icmp ne ptr ${cell}, null`);
     const hit = B.newLabel("icc.hit");
@@ -1176,6 +1188,20 @@ function emitGet(host: Host, e: ExprOf<"call">, callee: IrFunction, key: string)
     incoming.push(`[ ${numberResult(host, nativeCount, e)}, %${B.currentLabel()} ]`);
     B.br(join);
     B.startBlock(rest);
+    // A string's length is its UTF-16 unit count, which sc_str_utf16_len
+    // (string-reads.ts) answers inline for proven-ASCII strings; the helper
+    // would reach the same count through the property lookup.
+    const text = B.newLabel("icg.str");
+    const notText = B.newLabel("icg.nstr");
+    kindIs(host, receiver.name, DYN_KIND.STR, text, notText);
+    B.startBlock(text);
+    const str = load(host, "ptr", receiver.name, 16);
+    host.declare(STRING_UTF16_LEN_DECL);
+    const units = B.tmp();
+    B.line(`${units} = call double @sc_str_utf16_len(ptr ${str})`);
+    incoming.push(`[ ${numberResult(host, units, e)}, %${B.currentLabel()} ]`);
+    B.br(join);
+    B.startBlock(notText);
   }
   // Inline hits (borrowed values) and probe hits (owned ones) share one
   // conversion to the result type.
@@ -1203,6 +1229,7 @@ function emitGet(host: Host, e: ExprOf<"call">, callee: IrFunction, key: string)
       receiver.name,
       reads,
       (cell) => asResult(host, cell, e, false),
+      (word) => slotValue(host, word, e.type),
       hits,
       hit,
       probe,

@@ -133,6 +133,59 @@ describe("decisions", () => {
     ]);
   });
 
+  test("off: a package that only generates code from strings still builds natively", () => {
+    const codegen = "/app/node_modules/e";
+    const r = buildNodeIslandReport({
+      entry: "/app/main.ts",
+      scan: {
+        modules: [
+          mod(null, "/app/main.ts"),
+          mod("e", `${codegen}/index.js`, [
+            marker(`${codegen}/index.js`, "R1.1", "code-from-string"),
+          ]),
+        ],
+        edges: [edge(null, "e")],
+        refusals: [],
+      },
+      npm: [],
+      diagnostics: [],
+      fences: [],
+      policy: nodeIslandPolicy(emptyProjectConfig(), { mode: "off" }, "/app/main.ts"),
+    });
+    // The package compiles natively and throws where Node compiles the string
+    // (SC6010's business), so islands off must not fail it as a package outside
+    // the native subset (SC8002); a package that cannot compile natively still
+    // fails, which the off test above covers.
+    expect(r.violations).toEqual([]);
+    expect(r.islands).toEqual([]);
+    expect(r.packages.map((p) => [p.package, p.status])).toEqual([["e", "native"]]);
+  });
+
+  test("a native mark does not fail a package that only generates code from strings", () => {
+    const codegen = "/app/node_modules/e";
+    const r = buildNodeIslandReport({
+      entry: "/app/main.ts",
+      scan: {
+        modules: [
+          mod(null, "/app/main.ts"),
+          mod("e", `${codegen}/index.js`, [
+            marker(`${codegen}/index.js`, "R1.1", "code-from-string"),
+          ]),
+        ],
+        edges: [edge(null, "e")],
+        refusals: [],
+      },
+      npm: [],
+      diagnostics: [],
+      fences: [],
+      policy: nodeIslandPolicy(emptyProjectConfig(), { native: ["e"] }, "/app/main.ts"),
+    });
+    // A native mark asks for native compilation, which the package gets; the
+    // code-from-strings divergence is the SC6010 warning's, not an SC8003.
+    expect(r.violations).toEqual([]);
+    expect(r.islands).toEqual([]);
+  });
+
   test('explicit (or "auto": false): only marked islands', () => {
     const config = parseProjectConfig(
       "/app/package.json",
@@ -275,13 +328,16 @@ describe("reachability", () => {
     ]);
   });
 
-  test("code generation from strings does not island a package", () => {
+  test("code generation from strings is a would-be runtime island", () => {
+    // The build compiles the package and warns per site (SC6010: it throws
+    // EvalError where it runs), but Node compiles the code there, so the
+    // package still needs to run in an island to match Node.
     const r = build({
       modules: [mod(null, "/app/main.ts"), codeFromString("g")],
       edges: [edge(null, "g")],
     });
-    expect(r.islands).toEqual([]);
-    expect(r.packages.map((p) => [p.package, p.status])).toEqual([["g", "native"]]);
+    expect(r.islands.map((i) => [i.package, i.class])).toEqual([["g", "runtime"]]);
+    expect(r.packages).toEqual([]);
   });
 
   test("with islands off, a marked user module is SC8002 and keeps the user JavaScript rules", () => {

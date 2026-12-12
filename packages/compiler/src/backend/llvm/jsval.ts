@@ -700,6 +700,45 @@ export function emitJsLibCall(host: Host, e: LibCallExpr): LlValue {
   }
 }
 
+/** `local = js.add(local, suffix)` on an unboxed jsval local the suffix
+ * cannot read or write (the jsval twin of emitMovedSelfConcat): the
+ * suffix is evaluated first, which reads the local's value unchanged. Two
+ * doubles add inline; anything else moves the binding's reference into
+ * scr_js_add_move, so a string nobody else holds takes the suffix in its
+ * own block instead of being copied on every append. The result (on a
+ * throw, the old value) replaces the binding before the pending check. */
+export function emitJsMovedSelfAdd(host: Host, slot: string, suffix: IrExpr): void {
+  const B = host.B;
+  const right = operand(host, suffix);
+  const head = B.tmp();
+  B.line(`${head} = load ptr, ptr ${slot}`);
+  const bits = bitsOf(host, head);
+  const isDouble = B.tmp();
+  B.line(`${isDouble} = icmp ult i64 ${bits}, ${JS_BITS.limit}`);
+  const fast = B.newLabel("js.addm.n");
+  const slow = B.newLabel("js.addm.slow");
+  const done = B.newLabel("js.addm.done");
+  B.condBr(isDouble, fast, slow);
+  B.startBlock(fast);
+  // An immediate double owns nothing, so the binding drops no reference.
+  const x = B.tmp();
+  B.line(`${x} = bitcast i64 ${bits} to double`);
+  const y = right.number(slow);
+  const sum = B.tmp();
+  B.line(`${sum} = fadd double ${x}, ${y}`);
+  B.line(`store ptr ${boxDouble(host, sum)}, ptr ${slot}`);
+  B.br(done);
+  B.startBlock(slow);
+  const moved = call(host, "ptr", "scr_js_add_move", [
+    ["ptr", head],
+    ["ptr", right.word()],
+  ]);
+  B.line(`store ptr ${moved}, ptr ${slot}`);
+  host.emitPendingCheck();
+  B.br(done);
+  B.startBlock(done);
+}
+
 /** 32-bit targets: a jsval is a ScrDyn cell, so the conversions to and from
  * dyn are moves and every operator is a runtime call. */
 function emitBoxedJsLibCall(host: Host, e: LibCallExpr): LlValue {

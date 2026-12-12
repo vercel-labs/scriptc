@@ -1042,6 +1042,51 @@ test("an array length bounds while and for counters even when the body resizes t
   expect(analyzeIntegerRanges(g).get(cursor)).toEqual({ min: 0, max: 4294967295 });
 });
 
+test("a string length bounds for-loop cursors the loop increments", () => {
+  // for (let i = 0; i < s.length; i++) { observe(count); count++; } observe(count)
+  const text: IrExpr = { loc, kind: "varRef", localId: "s", type: STRING };
+  const length: IrExpr = {
+    loc,
+    kind: "strIntrinsic",
+    method: "length",
+    receiver: text,
+    args: [],
+    type: F64,
+  };
+  const cursor = ref("count");
+  const loop: IrStmt = {
+    loc,
+    kind: "for",
+    init: { loc, kind: "varDecl", localId: "i", init: num(0) },
+    cond: condition("<", ref("i"), length),
+    update: { loc, kind: "assign", localId: "i", value: bin("+", ref("i"), num(1)) },
+    body: [
+      observe(cursor),
+      { loc, kind: "assign", localId: "count", value: bin("+", ref("count"), num(1)) },
+    ],
+  };
+  const g = fn([{ loc, kind: "assign", localId: "count", value: num(0) }, loop]);
+  g.locals.push(
+    { id: "i", name: "i", type: F64, mutable: true },
+    { id: "count", name: "count", type: F64, mutable: true },
+    { id: "s", name: "s", type: STRING, mutable: false },
+  );
+  expect(analyzeIntegerRanges(g).get(cursor)).toEqual({ min: 0, max: 2147483647 });
+  // Rebinding the string in the body changes the length the condition reads,
+  // so the counter stays unbounded.
+  const rebinding: IrStmt = {
+    ...loop,
+    body: [...loop.body, { loc, kind: "assign", localId: "s", value: text } as IrStmt],
+  };
+  const h = fn([{ loc, kind: "assign", localId: "count", value: num(0) }, rebinding]);
+  h.locals.push(
+    { id: "i", name: "i", type: F64, mutable: true },
+    { id: "count", name: "count", type: F64, mutable: true },
+    { id: "s", name: "s", type: STRING, mutable: true },
+  );
+  expect(analyzeIntegerRanges(h).get(cursor)).toBeNull();
+});
+
 test("a counter plus or minus a literal compared with a bound narrows the counter", () => {
   // for (let i = 0; i + 1 < items.length; i++) { pair(items, i, i + 1); }
   const ARR = { kind: "array", elem: F64 } as const;

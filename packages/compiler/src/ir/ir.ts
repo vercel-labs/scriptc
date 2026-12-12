@@ -5228,6 +5228,8 @@ export function classDynViewSupported(
   return fields.every(
     (field) =>
       !isClassOwnEnumerableFieldName(field.name) ||
+      // A jsval slot (ir/jsval-fields.ts) boxes and takes any dynamic value.
+      field.type.kind === "jsval" ||
       (canConvertToDyn(field.type, getRecord, getUnion) && checkable(field.type)),
   );
 }

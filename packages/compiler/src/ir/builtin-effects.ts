@@ -265,6 +265,8 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "atomics.opDyn",
   "atomics.waitDyn",
   "atomics.notifyDyn",
+  "atomics.waitAsync",
+  "atomics.waitAsyncDyn",
   // The typed-array builtins' detached-receiver guard (t262-dc2): Node's
   // TypeError, raised at the entry of sort/toSorted and the iterator
   // factories. Emitted only under the mutableBuffers fact, but the check

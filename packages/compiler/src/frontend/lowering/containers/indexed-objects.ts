@@ -1,4 +1,8 @@
-import { lowerWrapperToObject, programCreatesWrappers } from "../primitive-wrappers.js";
+import {
+  lowerWrapperToObject,
+  programCreatesWrappers,
+  STATIC_WRAPPER_KIND,
+} from "../primitive-wrappers.js";
 import { keyedHelperName } from "../stable-names.js";
 import { COPY_HELPERS } from "../width-lift.js";
 import { nullProtoRecordShape, recordNullProtoTest } from "../null-prototype.js";
@@ -58,10 +62,15 @@ export function lowerObjectConstructor(
   // ToObject of a value that may be a primitive, once the program creates
   // wrapper objects (programCreatesWrappers counts this very call).
   if (
-    ["dyn", "string", "f64", "bool"].includes(value.type.kind) &&
+    ["dyn", "string", "f64", "bool", "bigint", "symbol"].includes(value.type.kind) &&
     (lowerer.createsWrappers ??= programCreatesWrappers(lowerer))
   )
-    return lowerWrapperToObject(lowerer, lowerer.coerceToExpected(value, DYN), loc);
+    return lowerWrapperToObject(
+      lowerer,
+      lowerer.coerceToExpected(value, DYN),
+      loc,
+      STATIC_WRAPPER_KIND[value.type.kind] ?? null,
+    );
   if (value.kind === "dynObjLit" || value.kind === "dynArrLit") return value;
   if (
     [

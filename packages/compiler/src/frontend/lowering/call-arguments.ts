@@ -210,6 +210,11 @@ export function completeArgs(
    * coercion an ordinary argument gets (coerceInto against its shape,
    * DYN conversion in a dyn rest, element coercion in a typed rest). */
   leading?: readonly IrExpr[],
+  /** Collects the evaluation of effectful surplus arguments (JS evaluates
+   * every argument in order and drops the ones past the declared
+   * parameters). A caller that supplies a list sequences them around the
+   * call it builds; a caller without one keeps the refusal below. */
+  surplusPrelude?: IrStmt[],
 ): IrExpr[] {
   // Conversion eligibility can traverse the whole recursive parameter
   // graph. Ordinary calls and fixed tuples never need that analysis.
@@ -652,13 +657,15 @@ export function completeArgs(
         );
       }
       const v = lowerer.lowerExpr(a);
-      if (!isSafeToDiscard(v)) {
+      if (isSafeToDiscard(v)) continue;
+      if (surplusPrelude === undefined) {
         lowerer.unsupported(
           "SC1090",
           a,
           "surplus arguments with side effects (JS evaluates surplus arguments to a function without a rest parameter, then drops them; only effect-free surplus arguments compile)",
         );
       }
+      surplusPrelude!.push({ kind: "exprStmt", expr: v, loc: v.loc });
     }
   }
   return out;

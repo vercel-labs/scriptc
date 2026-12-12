@@ -54,6 +54,7 @@ const cases = balancedShardSelect(
     "procedural-geometry",
     "render-data",
     "mesh-workflows",
+    "postfx-composer",
     "animation",
     "loaders",
     "gltf",

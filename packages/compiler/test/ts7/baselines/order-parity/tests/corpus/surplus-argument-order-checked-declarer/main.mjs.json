@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/surplus-argument-order-checked-declarer/box.mjs",
+  "<repo>/tests/corpus/surplus-argument-order-checked-declarer/main.mjs"
+ ],
+ "diags": []
+}

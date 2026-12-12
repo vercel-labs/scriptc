@@ -115,6 +115,7 @@ void scr_gen_bind(ScrGen *g);
 void scr_gen_close(ScrGen *g);
 void scr_gen_resume_throw(ScrGen *g);
 bool scr_gen_done(ScrGen *g);
+bool scr_dyn_gen_suspended(const ScrDyn *value);
 
 /* Async-generator resume methods. Reference arguments move into the
  * queued request; every function returns a +1 Promise<IteratorResult>. */

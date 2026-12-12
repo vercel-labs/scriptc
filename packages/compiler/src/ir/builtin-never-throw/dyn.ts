@@ -28,4 +28,7 @@ export const dynNeverThrow: readonly IrLibFn[] = [
   // A count and a table lookup by the wrapped instance's address.
   "dyn.prototypesReplaced",
   "dyn.prototypeReplaced",
+  // scr_dyn_gen_suspended reads the capsule payload's generator state; it
+  // allocates nothing and runs no program code.
+  "dyn.genSuspended",
 ];

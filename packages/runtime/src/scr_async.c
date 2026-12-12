@@ -9159,6 +9159,16 @@ void *scr_gen_retain_v(void *g) { return scr_gen_retain((ScrGen *)g); }
 void scr_gen_release_v(void *g) { scr_gen_release((ScrGen *)g); }
 
 bool scr_gen_done(ScrGen *g) { return g->state == SCR_GEN_DONE; }
+
+/* A dyn capsule's generator, for the dyn step dispatch: the value a
+ * next(v) carries reaches a typed yield only when the generator is
+ * suspended at it. An unstarted generator drops it (the first next()'s
+ * value never observes), a done one has no yield left, so the dispatch
+ * converts and feeds only when this answers true. */
+bool scr_dyn_gen_suspended(const ScrDyn *value) {
+  if (!value || value->kind != SCR_DYN_TYPED_REF) return false;
+  return ((ScrGen *)value->v.typed_ref.ptr)->state == SCR_GEN_SUSPENDED;
+}
 ScrGen *scr_gen_of_fiber(ScrFiber *f) { return f->gen; }
 ScrDyn *scr_gen_receiver(void) {
   ScrDyn *receiver = scr_current && scr_current->gen ? scr_current->gen->receiver : NULL;

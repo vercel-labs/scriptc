@@ -11,6 +11,7 @@ import {
 } from "../outer-expressions.js";
 import type { Lowerer } from "./lowerer.js";
 import { ladderFenceExpr } from "./lowerer.js";
+import { nullishExprUnitOf } from "./binding-analysis.js";
 import type { FnCtx } from "./function-context.js";
 import { isJsSourceFile, locOf } from "../program.js";
 import {
@@ -5705,8 +5706,13 @@ function lowerH2StreamMethodCall(
       args.length >= 2 && args[1] !== undefined
         ? lowerH2HeadersArg(lowerer, args[1]!)
         : ({ kind: "arrayLit", elems: [], type: arrayOf(STRING), loc } as IrExpr);
+    // Node tests offset/length for presence (`!== undefined`), so a
+    // non-regular source refuses { offset: -1 } as it does { offset: 0 }:
+    // the presence bits cross alongside the values.
     let offset = -1,
       length = -1,
+      hasOffset = false,
+      hasLength = false,
       wait = false;
     let check: IrExpr | null = null;
     let onError: IrExpr | null = null;
@@ -5725,12 +5731,25 @@ function lowerH2StreamMethodCall(
         }
         const key = (prop.name as ts.Identifier).text;
         const init = (prop as ts.PropertyAssignment).initializer;
+        if (
+          (key === "offset" || key === "length") &&
+          nullishExprUnitOf(lowerer, init) === "undefined"
+        ) {
+          // an explicit `offset: undefined` is absent to Node's
+          // `!== undefined` test: the option stays unset, its bit clear
+          continue;
+        }
         if (key === "offset" || key === "length") {
           const value = lowerer.lowerExprExpecting(init, F64);
           // keep the literal when the source spells one
           if (value.kind === "numLit") {
-            if (key === "offset") offset = value.value;
-            else length = value.value;
+            if (key === "offset") {
+              offset = value.value;
+              hasOffset = true;
+            } else {
+              length = value.value;
+              hasLength = true;
+            }
           } else {
             lowerer.noLowering(
               `a non-literal ${name} '${key}' option`,
@@ -5808,6 +5827,8 @@ function lowerH2StreamMethodCall(
           headersArg,
           num(offset),
           num(length),
+          boolLit(hasOffset, loc),
+          boolLit(hasLength, loc),
           boolLit(wait, loc),
           check ?? dynUndefinedExpr(loc),
           onError ?? dynUndefinedExpr(loc),
@@ -5826,6 +5847,8 @@ function lowerH2StreamMethodCall(
         headersArg,
         num(offset),
         num(length),
+        boolLit(hasOffset, loc),
+        boolLit(hasLength, loc),
         boolLit(wait, loc),
         check ?? dynUndefinedExpr(loc),
         onError ?? dynUndefinedExpr(loc),

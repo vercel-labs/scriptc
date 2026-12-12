@@ -1,5 +1,5 @@
 import { keyedHelperName } from "../stable-names.js";
-import { recordToEnvPairs } from "./environment.js";
+import { lowerOptionalEnvOption } from "./environment.js";
 import {
   type ChildEvalStep,
   lowerChildArgsArg,
@@ -80,10 +80,11 @@ export function lowerExecFileAsyncCall(
   const emptyStr: IrExpr = { kind: "strLit", value: "", type: STRING, loc };
   const helper = execFileAsyncHelper(lowerer, loc, shell);
   const envRecT: IrType = { kind: "record", shapeId: helper.envShapeId };
-  const envRec = (has: boolean, pairs: IrExpr): IrExpr => ({
+  const envRec = (has: IrExpr, pairs: IrExpr): IrExpr => ({
     kind: "recordLit",
     fields: [
-      { name: "has", value: boolLit(has, loc) },
+      // `has` comes first: the pairs read the value its presence test bound.
+      { name: "has", value: has },
       { name: "pairs", value: pairs },
     ],
     type: envRecT,
@@ -91,7 +92,7 @@ export function lowerExecFileAsyncCall(
   });
   const emptyPairs = (): IrExpr => ({ kind: "arrayLit", elems: [], type: arrayOf(STRING), loc });
   let cwd: IrExpr = emptyStr;
-  let env: IrExpr = envRec(false, emptyPairs());
+  let env: IrExpr = envRec(boolLit(false, loc), emptyPairs());
   let timeout: IrExpr = numLit(0, loc);
   // Node's default maxBuffer for exec and execFile.
   let maxBuffer: IrExpr = numLit(1024 * 1024, loc);
@@ -123,11 +124,22 @@ export function lowerExecFileAsyncCall(
           ts.isPropertyAssignment(cs.props[0]!)
         ) {
           const cond = lowerer.lowerCondition(cs.cond);
-          const carried = envRec(
-            true,
-            recordToEnvPairs(lowerer, (cs.props[0] as ts.PropertyAssignment).initializer),
+          // The carried arm's own value may be absent too: the spread then
+          // still sets `env`, so Node's `!options.env` reads the value.
+          const carriedOption = lowerOptionalEnvOption(
+            lowerer,
+            (cs.props[0] as ts.PropertyAssignment).initializer,
+            loc,
           );
-          const absent = envRec(false, emptyPairs());
+          if (carriedOption === null) {
+            lowerer.noLowering(
+              `${what} with this env option`,
+              (cs.props[0] as ts.PropertyAssignment).initializer,
+              "pass a string-keyed object (spread process.env or build a Record<string, string>), or an optional parameter of one",
+            );
+          }
+          const carried = envRec(carriedOption.hasEnv, carriedOption.envPairs);
+          const absent = envRec(boolLit(false, loc), emptyPairs());
           env = {
             kind: "ternary",
             cond,
@@ -169,10 +181,19 @@ export function lowerExecFileAsyncCall(
           cwd = lowerer.lowerExprExpecting(m.value, STRING);
           optionSteps.push(2);
           break;
-        case "env":
-          env = envRec(true, recordToEnvPairs(lowerer, m.value));
+        case "env": {
+          const envOption = lowerOptionalEnvOption(lowerer, m.value, loc);
+          if (envOption === null) {
+            lowerer.noLowering(
+              `${what} with this env option`,
+              m.value,
+              "pass a string-keyed object (spread process.env or build a Record<string, string>), or an optional parameter of one",
+            );
+          }
+          env = envRec(envOption.hasEnv, envOption.envPairs);
           optionSteps.push(3);
           break;
+        }
         case "timeout":
           timeout = lowerer.lowerExprExpecting(m.value, F64);
           optionSteps.push(4);

@@ -1,4 +1,4 @@
-import { lowerOptionalEnvOption, recordToEnvPairs } from "./environment.js";
+import { lowerOptionalEnvOption } from "./environment.js";
 import {
   boolLit,
   dynUndefinedExpr,
@@ -1004,12 +1004,43 @@ export function lowerSpawnSyncCall(lowerer: Lowerer, expr: ts.CallExpression, lo
             plain = false;
           });
           break;
-        case "env":
-          // A REPLACEMENT environment, as for spawn and execFileSync.
-          envPairs = recordToEnvPairs(lowerer, m.value);
+        case "env": {
+          // A REPLACEMENT environment, as for spawn and execFileSync, whose
+          // value may be absent at run time (an optional environment). This
+          // entry point takes the pairs ALONE — the runtime reads NULL as
+          // the inherited environment, which the frontend cannot spell — so
+          // the absent arm passes this process's own pairs, the environment
+          // Node's inherit hands the child.
+          const envOption = lowerOptionalEnvOption(lowerer, m.value, loc);
+          if (envOption === null) {
+            lowerer.noLowering(
+              "spawnSync with this env option",
+              m.value,
+              "pass a string-keyed object (spread process.env or build a Record<string, string>), or an optional parameter of one",
+            );
+          }
+          const pairs = envOption.envPairs;
+          envPairs =
+            envOption.hasEnv.kind === "boolLit" && envOption.hasEnv.value
+              ? pairs
+              : {
+                  kind: "ternary",
+                  cond: envOption.hasEnv,
+                  then: pairs,
+                  else_: {
+                    kind: "libCall",
+                    fn: "process.envPairs",
+                    args: [],
+                    type: arrayOf(STRING),
+                    loc,
+                  },
+                  type: arrayOf(STRING),
+                  loc,
+                };
           optionOrder.push("env");
           plain = false;
           break;
+        }
         case "cwd":
           cwd = lowerer.lowerExprExpecting(m.value, STRING);
           optionOrder.push("cwd");

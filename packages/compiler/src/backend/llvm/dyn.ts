@@ -409,6 +409,7 @@ export class LlDyn {
   private readonly dynFuncThunks = new Map<string, string>();
   private readonly dynFuncBoxes = new Map<string, string>();
   private readonly jsEntryThunks = new Map<string, string>();
+  private readonly dynCheckBoundFuncs = new Map<string, string>();
   private readonly dynFuncAdapters = new Map<string, string>();
   private readonly messageListeners = new Map<string, string | null>();
   private readonly messageReaders = new Map<string, string>();
@@ -464,7 +465,9 @@ export class LlDyn {
       case "dyn.unnamedFuncBoxHelper":
         return this.unnamedFuncBoxHelper(args[0] as IrType & { kind: "func" }) ?? "";
       case "dyn.dynFuncAdapterHelper":
-        return this.dynFuncAdapterHelper(args[0] as IrType & { kind: "func" });
+        return this.dynFuncAdapterHelper(args[0] as IrType & { kind: "func" }, args[1] === true);
+      case "dyn.dynCheckBoundFuncHelper":
+        return this.dynCheckBoundFuncHelper(args[0] as IrType & { kind: "func" });
       case "dyn.dynToStrHelper":
         return this.dynToStrHelper();
       case "dyn.dynIterNHelper":
@@ -1439,6 +1442,156 @@ export class LlDyn {
     const release = held ? "scr_dyn_release_held" : "scr_dyn_release";
     this.host.declare(`declare void @${release}(ptr)`);
     return { value: this.objReadLit(B, d, key, held), release };
+  }
+
+  /** Checks a record field value from `m`, binding `%d` as the receiver when
+   * converting a callable member off a native handle (`DYN_KIND.HANDLE`). */
+  private checkRecordFieldValue(
+    B: BlockBuilder,
+    isHandle: string | null,
+    m: string,
+    fieldType: IrType,
+    pathSlot: string,
+    preserveRefs: boolean,
+    sole: boolean,
+  ): string {
+    const host = this.host;
+    if (isHandle !== null && fieldType.kind === "func") {
+      const boundFn = this.dynCheckBoundFuncHelper(fieldType);
+      const plainFn = this.dynCheckHelper(fieldType, preserveRefs, sole);
+      const lBound = B.newLabel("dcr.hb");
+      const lPlain = B.newLabel("dcr.hp");
+      const lDone = B.newLabel("dcr.hd");
+      B.condBr(isHandle, lBound, lPlain);
+      B.startBlock(lBound);
+      const boundVal = B.tmp();
+      B.line(`${boundVal} = call ptr @${boundFn}(ptr ${m}, ptr %d, ptr ${pathSlot})`);
+      B.br(lDone);
+      B.startBlock(lPlain);
+      const plainVal = B.tmp();
+      B.line(`${plainVal} = call ptr @${plainFn}(ptr ${m}, ptr ${pathSlot})`);
+      B.br(lDone);
+      B.startBlock(lDone);
+      const merged = B.tmp();
+      B.line(`${merged} = phi ptr [ ${boundVal}, %${lBound} ], [ ${plainVal}, %${lPlain} ]`);
+      return merged;
+    }
+    if (isHandle !== null && fieldType.kind === "union") {
+      const def = host.unionsById.get(fieldType.unionId);
+      const funcIndices = def
+        ? def.arms.flatMap((arm, idx) => (arm.kind === "func" ? [idx] : []))
+        : [];
+      if (def !== undefined && funcIndices.length === 1) {
+        const funcIdx = funcIndices[0]!;
+        const funcArm = def.arms[funcIdx]! as IrType & { kind: "func" };
+        host.declare(`declare zeroext i1 @scr_dyn_is_callable(ptr)`);
+        const boundFn = this.dynCheckBoundFuncHelper(funcArm);
+        const plainFn = this.dynCheckHelper(fieldType, preserveRefs, sole);
+        const lCheck = B.newLabel("dcr.hc");
+        const lBound = B.newLabel("dcr.hb");
+        const lPlain = B.newLabel("dcr.hp");
+        const lDone = B.newLabel("dcr.hd");
+        B.condBr(isHandle, lCheck, lPlain);
+        B.startBlock(lCheck);
+        const callable = B.tmp();
+        B.line(`${callable} = call zeroext i1 @scr_dyn_is_callable(ptr ${m})`);
+        B.condBr(callable, lBound, lPlain);
+        B.startBlock(lBound);
+        const clo = B.tmp();
+        B.line(`${clo} = call ptr @${boundFn}(ptr ${m}, ptr %d, ptr ${pathSlot})`);
+        let boundVal = clo;
+        if (!host.nullableUnions.has(fieldType.unionId)) {
+          const rc = vAdapters(host, funcArm);
+          host.declare(`declare ptr @scr_union_new_ref(i32, ptr, ptr, ptr, ptr)`);
+          boundVal = B.tmp();
+          B.line(
+            `${boundVal} = call ptr @scr_union_new_ref(i32 ${funcIdx}, ptr ${clo}, ptr ${rc.retain}, ptr ${rc.release}, ptr ${traceArg(host, funcArm)})`,
+          );
+        }
+        B.br(lDone);
+        B.startBlock(lPlain);
+        const plainVal = B.tmp();
+        B.line(`${plainVal} = call ptr @${plainFn}(ptr ${m}, ptr ${pathSlot})`);
+        B.br(lDone);
+        B.startBlock(lDone);
+        const merged = B.tmp();
+        B.line(`${merged} = phi ptr [ ${boundVal}, %${lBound} ], [ ${plainVal}, %${lPlain} ]`);
+        return merged;
+      }
+    }
+    const value = B.tmp();
+    B.line(
+      `${value} = call ${this.valTy(fieldType)} @${this.dynCheckHelper(fieldType, preserveRefs, sole)}(ptr ${m}, ptr ${pathSlot})`,
+    );
+    return value;
+  }
+
+  /** Checks a dynamic callable and wraps it in an inert checked adapter that
+   * pushes `%recv` as ambient `this` on each call without inspecting `.length`
+   * or `.name`. */
+  dynCheckBoundFuncHelper(t: IrType & { kind: "func" }): string {
+    const key = typeKey(t);
+    const existing = this.dynCheckBoundFuncs.get(key);
+    if (existing) return existing;
+    const name = this.host.contentSymbol("sc_dcbf_", key);
+    this.dynCheckBoundFuncs.set(key, name);
+    this.host.journalAllocated?.(name, "dyn.dynCheckBoundFuncHelper", [t]);
+    const host = this.host;
+    const adapter = this.dynFuncAdapterHelper(t, true);
+    const want = host.cstr(dynDesc(t, host.recordsById, host.unionsById));
+    const B = new BlockBuilder();
+    host.declare(`declare zeroext i1 @scr_dyn_is_callable(ptr)`);
+    host.declare(`declare void @scr_dyn_check_fail(ptr, ptr, ptr)`);
+    host.declare(`declare ptr @scr_closure_new(ptr, ${host.sizeType})`);
+    host.declare(`declare ptr @scr_box_new_obj(ptr, ptr, ptr)`);
+    host.declare(`declare void @scr_box_set_ref(ptr, ptr)`);
+    host.declare(`declare ptr @scr_dyn_retain_v(ptr)`);
+    host.declare(`declare void @scr_dyn_trace_v(ptr, ptr, ptr)`);
+    host.declare(`declare void @scr_dyn_release_v(ptr)`);
+    host.declare(`declare i32 @scr_dyn_function_kind(ptr)`);
+    const callable = B.tmp();
+    const valid = B.newLabel("dcbf.k");
+    const invalid = B.newLabel("dcbf.f");
+    B.line(`${callable} = call zeroext i1 @scr_dyn_is_callable(ptr %d)`);
+    B.condBr(callable, valid, invalid);
+    B.startBlock(invalid);
+    B.line(`call void @scr_dyn_check_fail(ptr %path, ptr ${want}, ptr %d)`);
+    B.terminate(`ret ptr null`);
+    B.startBlock(valid);
+    const a = B.tmp();
+    B.line(`${a} = call ptr @scr_closure_new(ptr @${adapter}, ${host.sizeType} 2)`);
+    const functionKind = B.tmp();
+    const targetKind = B.tmp();
+    B.line(`${functionKind} = call i32 @scr_dyn_function_kind(ptr %d)`);
+    B.line(`${targetKind} = getelementptr inbounds %ScrClosure, ptr ${a}, i64 0, i32 4`);
+    B.line(`store i32 ${functionKind}, ptr ${targetKind}`);
+    const box0 = B.tmp();
+    B.line(
+      `${box0} = call ptr @scr_box_new_obj(ptr @scr_dyn_retain_v, ptr @scr_dyn_release_v, ptr @scr_dyn_trace_v)`,
+    );
+    const capp0 = B.tmp();
+    B.line(`${capp0} = getelementptr inbounds %ScrClosure, ptr ${a}, i64 1`);
+    B.line(`store ptr ${box0}, ptr ${capp0}`);
+    const rd = this.retainDyn(B, "%d");
+    B.line(`call void @scr_box_set_ref(ptr ${box0}, ptr ${rd})`);
+    const box1 = B.tmp();
+    B.line(
+      `${box1} = call ptr @scr_box_new_obj(ptr @scr_dyn_retain_v, ptr @scr_dyn_release_v, ptr @scr_dyn_trace_v)`,
+    );
+    const capp1 = B.tmp();
+    B.line(`${capp1} = getelementptr inbounds ptr, ptr ${capp0}, i64 1`);
+    B.line(`store ptr ${box1}, ptr ${capp1}`);
+    const rr = this.retainDyn(B, "%recv");
+    B.line(`call void @scr_box_set_ref(ptr ${box1}, ptr ${rr})`);
+    B.terminate(`ret ptr ${a}`);
+    this.defs.push(
+      `define internal ptr @${name}(ptr %d, ptr %recv, ptr %path) noinline ${FN_ATTRS} {`,
+      B.render(),
+      `}`,
+      ``,
+    );
+    host.journalBuilt?.();
+    return name;
   }
 
   /** Appends a borrowed string, preserving its full byte length. */
@@ -4220,6 +4373,7 @@ export class LlDyn {
         // inherits or defines as non-enumerable.
         let src = "%d";
         let srcOwned: string | null = null;
+        let isHandle: string | null = null;
         if (shape.indexValue) {
           const picked = this.objectSource(
             B,
@@ -4241,6 +4395,7 @@ export class LlDyn {
           // A native handle is a JavaScript object whose members its getters
           // answer, so a record shape checks it like a plain object.
           B.line(`${handle} = icmp eq i32 ${kind}, ${DYN_KIND.HANDLE}`);
+          isHandle = handle;
           B.line(`${readable} = or i1 ${object}, ${proxy}`);
           B.line(`${withHandle} = or i1 ${readable}, ${handle}`);
           let accepts = withHandle;
@@ -4306,9 +4461,14 @@ export class LlDyn {
                 this.releaseIslandSource(B, src, srcOwned);
               },
             );
-          const value = B.tmp();
-          B.line(
-            `${value} = call ${this.valTy(f.type)} @${this.dynCheckHelper(f.type, preserveRefs, sole)}(ptr ${m}, ptr ${pathSlot})`,
+          const value = this.checkRecordFieldValue(
+            B,
+            isHandle,
+            m,
+            f.type,
+            pathSlot,
+            preserveRefs,
+            sole,
           );
           B.line(`call void @${release}(ptr ${m})`);
           storeInto(f.name, f.type, value);
@@ -8093,14 +8253,16 @@ export class LlDyn {
   }
 
   /** The adapter closure body for one TARGET signature: caps[0] is an
-   * untraced obj-box owning the dyn function value. */
-  dynFuncAdapterHelper(t: IrType & { kind: "func" }): string {
+   * untraced obj-box owning the dyn function value, and when `boundReceiver`
+   * is true caps[1] owns the handle receiver pushed as ambient `this`. */
+  dynFuncAdapterHelper(t: IrType & { kind: "func" }, boundReceiver = false): string {
     const key = typeKey(t);
-    const existing = this.dynFuncAdapters.get(key);
+    const cacheKey = boundReceiver ? `bound:${key}` : key;
+    const existing = this.dynFuncAdapters.get(cacheKey);
     if (existing) return existing;
-    const name = this.host.contentSymbol("sc_dfa_", key);
-    this.dynFuncAdapters.set(key, name);
-    this.host.journalAllocated?.(name, "dyn.dynFuncAdapterHelper", [t]);
+    const name = this.host.contentSymbol(boundReceiver ? "sc_dfab_" : "sc_dfa_", key);
+    this.dynFuncAdapters.set(cacheKey, name);
+    this.host.journalAllocated?.(name, "dyn.dynFuncAdapterHelper", boundReceiver ? [t, true] : [t]);
     const host = this.host;
     const B = new BlockBuilder();
     host.declare(`declare ptr @scr_box_get_ref(ptr)`);
@@ -8189,6 +8351,18 @@ export class LlDyn {
     }
     // The kind is FUNC by construction; `what` is unreachable — spelled
     // anyway (the C's "value").
+    let recvVal: string | null = null;
+    if (boundReceiver) {
+      host.declare(`declare void @scr_dyn_this_push_dyn(ptr)`);
+      host.declare(`declare void @scr_dyn_this_pop()`);
+      const recvCapp = B.tmp();
+      const recvBox = B.tmp();
+      recvVal = B.tmp();
+      B.line(`${recvCapp} = getelementptr inbounds ptr, ptr ${capp}, i64 1`);
+      B.line(`${recvBox} = load ptr, ptr ${recvCapp}`);
+      B.line(`${recvVal} = call ptr @scr_box_get_ref(ptr ${recvBox})`);
+      B.line(`call void @scr_dyn_this_push_dyn(ptr ${recvVal})`);
+    }
     const r = B.tmp();
     if (packed) {
       B.line(
@@ -8199,6 +8373,10 @@ export class LlDyn {
       B.line(
         `${r} = call ptr @scr_dyn_call(ptr ${fnv}, ptr ${argsPtr}, ${host.sizeType} ${t.params.length}, ptr ${host.cstr("value")})`,
       );
+    if (recvVal !== null) {
+      B.line(`call void @scr_dyn_this_pop()`);
+      B.line(`call void @scr_dyn_release(ptr ${recvVal})`);
+    }
     B.line(`call void @scr_dyn_release(ptr ${fnv})`);
     for (const v of argVals) B.line(`call void @scr_dyn_release(ptr ${v})`);
     this.pendingBail(B, "dfa", () => {}, dummy === "void" ? "void" : dummy, DYN, r, true);

@@ -16,3 +16,16 @@ try {
 console.log(E.stackTraceLimit, Error.stackTraceLimit);
 Error.stackTraceLimit = 4;
 console.log(E.stackTraceLimit);
+
+function withLimitDisabled() {
+  const { stackTraceLimit } = Error;
+  try {
+    Error.stackTraceLimit = 0;
+    console.log(stackTraceLimit, Error.stackTraceLimit);
+  } finally {
+    Error.stackTraceLimit = stackTraceLimit;
+  }
+}
+const { stackTraceLimit: before } = Error;
+withLimitDisabled();
+console.log(before, Error.stackTraceLimit);

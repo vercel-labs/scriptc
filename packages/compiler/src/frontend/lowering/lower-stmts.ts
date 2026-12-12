@@ -6764,6 +6764,8 @@ function stdlibGlobalMemberDestructure(
           (absentByDefault
             ? dynUndefinedExpr(locOf(el))
             : unloweredGlobalValue(lowerer, canonical, el, locOf(el)));
+    } else if (globalName === "Error" && propName === "stackTraceLimit") {
+      value = { kind: "libCall", fn: "error.stackLimitGet", args: [], type: F64, loc: locOf(el) };
     } else if (globalName === "crypto" && propName === "subtle") {
       // `const { subtle } = crypto`: the SubtleCrypto object. The binding
       // names it for the member lowerings (`subtle.digest(...)` is

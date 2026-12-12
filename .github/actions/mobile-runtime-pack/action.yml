@@ -1,6 +1,9 @@
 name: Mobile runtime pack
 description: Build and verify a mobile runtime pack with the release toolchain
 inputs:
+  cache:
+    description: Restore toolchain caches. Publishing workflows must set false.
+    default: "true"
   runtime:
     description: Mobile runtime package directory name
     required: true
@@ -17,6 +20,8 @@ runs:
         "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
         echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
     - uses: ./.github/actions/icu-downloads
+      with:
+        cache: ${{ inputs.cache }}
     - name: Build and verify mobile runtime pack
       shell: bash
       env:

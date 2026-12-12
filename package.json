@@ -58,7 +58,8 @@
     "typescript": "7.1.0-beta",
     "typescript5": "npm:typescript@5.9.3",
     "vercel": "58.1.0",
-    "vitest": "^3.0.0"
+    "vitest": "^3.0.0",
+    "yaml": "2.8.1"
   },
   "packageManager": "pnpm@11.1.3"
 }

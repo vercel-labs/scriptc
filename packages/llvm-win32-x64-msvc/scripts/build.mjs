@@ -30,6 +30,7 @@ execFileSync(
     ...cmakeGeneratorArgs(),
     ...output.configureArgs,
     `-DLLVM_DIR=${process.env.LLVM_DIR ?? "C:/Program Files/LLVM/lib/cmake/llvm"}`,
+    ...(process.env.LLD_DIR === undefined ? [] : [`-DLLD_DIR=${process.env.LLD_DIR}`]),
     `-DSCRIPTC_PACKAGE_VERSION=${manifest.version}`,
     "-DSCRIPTC_DEFAULT_TARGET=x86_64-pc-windows-msvc",
     "-DSCRIPTC_DEFAULT_DATA_LAYOUT=e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",

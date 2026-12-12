@@ -46,12 +46,15 @@ jobs:
     timeout-minutes: 5
     outputs:
       platforms: ${{ steps.platforms.outputs.platforms }}
+      windows: ${{ steps.platforms.outputs.windows }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.ref }}
       - id: platforms
-        run: echo "platforms=$(jq -c . .github/release-platforms.json)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "platforms=$(jq -c . .github/release-platforms.json)" >> "$GITHUB_OUTPUT"
+          echo "windows=$(jq -r 'any(.[]; .platform == "windows-x64")' .github/release-platforms.json)" >> "$GITHUB_OUTPUT"
 
   # Collects the native compiler's function layout on this commit
   # (scripts/refresh-cli-layout.mjs), then its profile with that layout
@@ -80,12 +83,16 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
-          cache: pnpm
       - uses: ./.github/actions/llvm-linux
+        with:
+          cache: false
       - run: pnpm install --frozen-lockfile
       - uses: ./.github/actions/zig
+        with:
+          cache: false
       - uses: ./.github/actions/native-packages
         with:
+          cache: false
           target: linux-x64-gnu
       - run: pnpm --filter @scriptc/compiler --filter scriptc build
       - name: Check out tsc-ts
@@ -132,12 +139,16 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
-          cache: pnpm
       - uses: ./.github/actions/llvm-linux
+        with:
+          cache: false
       - run: pnpm install --frozen-lockfile
       - uses: ./.github/actions/zig
+        with:
+          cache: false
       - uses: ./.github/actions/native-packages
         with:
+          cache: false
           target: linux-x64-gnu
       - run: pnpm --filter @scriptc/compiler --filter scriptc build
       - name: Check out tsc-ts
@@ -168,19 +179,47 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+  # The Windows LLVM package exports LLVMWindowsManifest with a libxml2
+  # dependency it does not ship, and lld's COFF driver links it. This job
+  # builds that static libxml2 on its own, so a slow configure spends its own
+  # minutes and not the Windows pack's; the pack job takes the install tree
+  # from the libxml2-windows-x64 artifact.
+  libxml2:
+    name: Build static libxml2 (Windows)
+    needs: plan
+    if: needs.plan.outputs.windows == 'true'
+    runs-on: windows-2022
+    # The action bounds each phase; this bounds the job as a whole.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: ./.github/actions/libxml2
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: libxml2-windows-x64
+          path: ${{ runner.temp }}/libxml2
+          retention-days: 7
+          if-no-files-found: error
+
   # Each platform's LLVM helper and runtime pack, which do not use the
   # compiler profile. They upload as packs-<platform> (a tarball, which keeps
   # the executables' modes) for that platform's cli job.
   packs:
     name: Build helper and runtime pack (${{ matrix.platform }})
-    needs: plan
+    needs: [plan, libxml2]
+    # Runs after the libxml2 job completes, including when it failed or was
+    # skipped: only the Windows leg then fails, on the artifact it needs.
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.platforms) }}
     runs-on: ${{ matrix.runner }}
-    # The Intel macOS helper and pack take the longest.
-    timeout-minutes: 90
+    # The Intel macOS helper and pack take the longest: the static LLVM and
+    # lld build alone approaches an hour and a half there.
+    timeout-minutes: ${{ matrix.platform == 'darwin-x64' && 180 || 90 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -191,7 +230,6 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
-          cache: pnpm
       - uses: ./.github/actions/release-toolchain
         with:
           platform: ${{ matrix.platform }}
@@ -200,6 +238,8 @@ jobs:
       # pinned archive (see the action); the darwin packs keep Apple clang for
       # the C units and use Zig's C++ driver only for their ICU archive.
       - uses: ./.github/actions/zig
+        with:
+          cache: false
         if: matrix.use_zig || startsWith(matrix.platform, 'darwin')
       # The Linux helpers link LLVM built with ThinLTO and a profile of the
       # helper's code generation (native/llvm-codegen/llvm-dist.mjs), from a
@@ -223,6 +263,13 @@ jobs:
           else
             echo "::warning::$asset is not available from release $tag; the helper links LLVM's release archive"
           fi
+      # The macOS helpers link lld in process. Homebrew's lld keg is shared and
+      # a Homebrew-linked helper would need LLVM's dylib at run time, so the
+      # static LLVM and lld come from the pinned source build (cached).
+      - uses: ./.github/actions/macos-lld
+        with:
+          cache: false
+        if: matrix.lld_dist != ''
       # A musl CLI ships tsc-ts's musl executable, and these jobs run on glibc
       # runners, where pnpm installs only the glibc platform packages.
       - name: Let pnpm install musl platform packages
@@ -230,9 +277,25 @@ jobs:
         run: |
           printf 'supportedArchitectures:\n  libc: [current, musl]\n' >> pnpm-workspace.yaml
       - run: pnpm install --frozen-lockfile
+      # The Windows helper links lld's COFF driver, which pulls in
+      # LLVMWindowsManifest and the static libxml2 the job above builds.
+      - name: Download static libxml2 (Windows)
+        if: matrix.platform == 'windows-x64'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: libxml2-windows-x64
+          path: ${{ runner.temp }}/libxml2
+      - name: Point the Windows helper at the static libxml2
+        if: matrix.platform == 'windows-x64'
+        shell: pwsh
+        run: |
+          "CMAKE_PREFIX_PATH=$($env:RUNNER_TEMP -replace '\\', '/')/libxml2" >> $env:GITHUB_ENV
       - name: Build native packages (POSIX)
         if: matrix.platform != 'windows-x64'
         run: |
+          if [ -n "${SCRIPTC_HELPER_LLD_DIR:-}" ]; then
+            export LLD_DIR="$SCRIPTC_HELPER_LLD_DIR"
+          fi
           if [ -n "${SCRIPTC_HELPER_LLVM_DIR:-}" ]; then
             LLVM_DIR="$SCRIPTC_HELPER_LLVM_DIR" SCRIPTC_LLVM_THINLTO=1 pnpm --filter @scriptc/${{ matrix.helper }} build:native || {
               echo "::warning::the helper did not build against the profiled LLVM; it links LLVM's release archive"
@@ -252,6 +315,14 @@ jobs:
         run: |
           pnpm --filter @scriptc/${{ matrix.helper }} build:native
           pnpm --filter @scriptc/${{ matrix.runtime }} build:native
+      - name: Verify the macOS helper keeps no Homebrew runtime dependency
+        if: startsWith(matrix.platform, 'darwin')
+        run: |
+          helper="packages/${{ matrix.helper }}/bin/scriptc-llvm-codegen"
+          otool -L "$helper"
+          if otool -L "$helper" | grep -E '/(opt/homebrew|usr/local/opt)/'; then
+            echo "::error::$helper depends on a Homebrew library"; exit 1
+          fi
       - name: Build host helper for cross-libc bootstrap
         if: matrix.seed_helper != ''
         run: pnpm --filter @scriptc/${{ matrix.seed_helper }} build:native
@@ -304,7 +375,6 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
-          cache: pnpm
       - uses: ./.github/actions/release-toolchain
         with:
           platform: ${{ matrix.platform }}
@@ -313,6 +383,8 @@ jobs:
       # pinned archive (see the action); the darwin packs keep Apple clang for
       # the C units and use Zig's C++ driver only for their ICU archive.
       - uses: ./.github/actions/zig
+        with:
+          cache: false
         if: matrix.use_zig || startsWith(matrix.platform, 'darwin')
       # A musl CLI ships tsc-ts's musl executable, and these jobs run on glibc
       # runners, where pnpm installs only the glibc platform packages.
@@ -426,6 +498,7 @@ jobs:
           ref: ${{ inputs.ref }}
       - uses: ./.github/actions/mobile-runtime-pack
         with:
+          cache: false
           runtime: ${{ matrix.runtime }}
       - name: Stage mobile runtime pack
         run: |

@@ -4,8 +4,10 @@ import { join } from "node:path";
 import { afterEach, expect, test } from "vitest";
 import {
   LLVM_DIST_TAG,
+  LLVM_PROJECTS,
   LLVM_VERSION,
   helperLlvmDistArgs,
+  lldDistAsset,
   llvmDistAsset,
 } from "../../native/llvm-codegen/llvm-dist.mjs";
 
@@ -44,6 +46,11 @@ test("the distribution names its archives after the LLVM version", () => {
     new RegExp(`^llvm-${LLVM_VERSION.replaceAll(".", "\\.")}-pgo\\.\\d+$`),
   );
   expect(llvmDistAsset("x64")).toBe(`scriptc-llvm-${LLVM_VERSION}-linux-x64.tar.xz`);
+  expect(lldDistAsset("arm64")).toBe(`scriptc-lld-${LLVM_VERSION}-darwin-arm64.tar.xz`);
+});
+
+test("the distribution carries lld for the helper's in-process linker", () => {
+  expect(LLVM_PROJECTS).toBe("lld");
 });
 
 test("helper builds use ThinLTO and the profile only when asked", () => {

@@ -94,3 +94,20 @@ const terminalPrompt = readline.createInterface({
 });
 console.log('terminal option prompt', typeof terminalPrompt.getPrompt(), JSON.stringify(terminalPrompt.getCursorPos()));
 terminalPrompt.close();
+function stdinPrompt(json) {
+  const held = JSON.parse(json);
+  const iface = readline.createInterface({ input: process.stdin, prompt: held });
+  console.log('stdin prompt', json, typeof iface.getPrompt(), JSON.stringify(iface.getPrompt()));
+  iface.close();
+}
+stdinPrompt('42');
+stdinPrompt('null');
+stdinPrompt('"text"');
+
+function stdinAbsent() {
+  const held = undefined;
+  const iface = readline.createInterface({ input: process.stdin, prompt: held });
+  console.log('stdin absent prompt', JSON.stringify(iface.getPrompt()));
+  iface.close();
+}
+stdinAbsent();

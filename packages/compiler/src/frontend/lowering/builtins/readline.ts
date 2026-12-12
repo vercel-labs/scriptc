@@ -1728,6 +1728,7 @@ export function lowerReadlineCreateCall(
     !history &&
     !removeDups &&
     !completer &&
+    promptValue === null &&
     terminalMode === null
   ) {
     return create;

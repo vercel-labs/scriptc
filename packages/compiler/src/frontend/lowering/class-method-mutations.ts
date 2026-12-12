@@ -88,6 +88,8 @@ export function collectClassMethodMutations(
   const untypedClasses: (ts.ClassDeclaration | ts.ClassExpression)[] = [];
   const prototypeTargets: (ts.Expression | null)[] = [];
   const symbolMethods = new Set<string>();
+  /** The declared symbol-keyed names that are generator methods. */
+  const symbolGenerators = new Set<string>();
   let unknownKey: ts.Node | undefined;
   /** Every write with an unknown key: each may install a replacement of any
    * method name, and the key-order witness asks what each one installs. */
@@ -952,8 +954,11 @@ export function collectClassMethodMutations(
           ts.isGetAccessorDeclaration(site) ||
           ts.isSetAccessorDeclaration(site)) &&
         (ts.isClassDeclaration(site.parent) || ts.isClassExpression(site.parent));
-      if (declaration) symbolMethods.add(symbolName);
-      else lowerer.replacedSymbolMethods.add(symbolName);
+      if (declaration) {
+        symbolMethods.add(symbolName);
+        if (ts.isMethodDeclaration(site) && site.asteriskToken !== undefined)
+          symbolGenerators.add(symbolName);
+      } else lowerer.replacedSymbolMethods.add(symbolName);
       continue;
     }
     const type = key ? lowerer.typeOf(key) : undefined;
@@ -1017,7 +1022,19 @@ export function collectClassMethodMutations(
       lowerer.prototypeMethodAccesses.set(method, unknownKey);
       for (const site of unknownKeySites) lowerer.noteMethodSite(method, site);
     }
-    for (const method of symbolMethods) lowerer.replacedSymbolMethods.add(method);
+    for (const method of symbolMethods) {
+      // An `any`-typed key can be a symbol, so this census treats an
+      // unknown-key write as one that can replace any symbol slot. A
+      // symbol-keyed generator has no value a library artifact can carry
+      // (SC4005 refuses a generator in that graph), so the over-approximation
+      // must not pull one into a module that never observes it: an untyped
+      // package's `*[Symbol.iterator]` would otherwise become prototype data
+      // because an unrelated `Object.assign(obj, anyRecord)` ran somewhere.
+      // A real symbol-keyed write still marks the slot, and a read or call
+      // lowers the method itself and refuses.
+      if (lowerer.libraryBuild && symbolGenerators.has(method)) continue;
+      lowerer.replacedSymbolMethods.add(method);
+    }
   }
   if (!unknownKey && !unknownOwnField)
     for (const field of arrowFields) {

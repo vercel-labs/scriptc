@@ -1509,6 +1509,13 @@ bool scr_dyn_arr_has_index(const ScrDyn *arr, size_t index);
 void scr_dyn_arr_push_hole(ScrDyn *arr);
 ScrDyn *scr_dyn_new_obj(void);
 ScrDyn *scr_dyn_iterator(const ScrDyn *value, const ScrStr *spell);
+/* for-of over a checked-dynamic array without an iterator object
+ * (scr_dyn_array_iter.c): whether value's Symbol.iterator is the builtin
+ * values() without reading it, the element at index (+1, or NULL with the
+ * exception pending), and whether that step found the end. */
+bool scr_dyn_array_iter_fast(const ScrDyn *value);
+ScrDyn *scr_dyn_array_iter_at(const ScrDyn *array, double index);
+bool scr_dyn_array_iter_done(void);
 /* for await over a checked-dynamic value (scr_dyn_for_await.c). */
 ScrDyn *scr_dyn_async_iterator_open(ScrDyn *value, ScrStr *spell);
 bool scr_dyn_async_iterator_was_sync(void);

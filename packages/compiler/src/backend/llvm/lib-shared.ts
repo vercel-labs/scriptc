@@ -415,6 +415,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "iterator.from": "scr_js_iterator_from",
   "iterator.instanceOf": "scr_js_iterator_instance_of",
   "wrapper.toObject": "scr_js_wrapper_to_object",
+  "wrapper.installConstructors": "scr_js_wrapper_install_constructors",
   "wrapper.instanceOf": "scr_js_wrapper_instance_of",
   "wrapper.objectTag": "scr_js_wrapper_object_tag",
   "wrapper.typeIs": "scr_js_wrapper_type_is",

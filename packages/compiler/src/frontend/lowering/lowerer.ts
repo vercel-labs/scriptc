@@ -2,7 +2,11 @@ import { memberCallReceivers, type MemberCallReceivers } from "./member-call-rec
 import { writeFileSync } from "node:fs";
 import { unshareAcrossFunctions } from "../../ir/unshare.js";
 import { createHash } from "node:crypto";
-import { programCreatesWrappers, routeWrapperConsumers } from "./primitive-wrappers.js";
+import {
+  programCreatesWrappers,
+  routeWrapperConsumers,
+  type WrapperKind,
+} from "./primitive-wrappers.js";
 import type { DiagnosticCode } from "../../diagnostics/codes.js";
 import { markInferredFactChecks, shapeOverlayFileNames } from "../shape-inference/index.js";
 import { npmStaticPackageOfPath } from "../npm-static.js";
@@ -5961,8 +5965,10 @@ export class Lowerer {
    * zero-capture closure (see primitiveCtorClosure). */
   readonly primitiveCtorFns = new Map<string, string>();
   /** Whether a compiled source creates primitive wrapper objects
-   * (programCreatesWrappers), computed on first use. */
+   * (programCreatesWrappers), computed on first use; wrapperKinds rides
+   * along from the same scan. */
   createsWrappers: boolean | undefined = undefined;
+  wrapperKinds: WrapperKind[] | undefined = undefined;
   /** Which member calls on records pass the record as the receiver
    * (memberCallReceivers), computed on first use. */
   memberReceivers: MemberCallReceivers | undefined = undefined;
@@ -7519,6 +7525,7 @@ export class Lowerer {
     // lowering call sites.
     "memberReceiverReads",
     "memberReceiverReadsOpen",
+    "wrapperKinds",
     // The classes whose instances the program makes dynamic, settled by the
     // final class-dynamic-dispatch pass, and the String(instance) helper
     // names it generated: final-assembly state, not a unit's lowering.

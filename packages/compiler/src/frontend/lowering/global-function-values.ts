@@ -184,6 +184,13 @@ function symbolValue(lowerer: Lowerer, loc: SrcLoc): IrExpr {
   );
 }
 
+/** The Symbol constructor a source reads, for the wrapper prototypes'
+ * `constructor` property and the equality `Object(Symbol()).constructor ===
+ * Symbol`. */
+export function symbolCtorValue(lowerer: Lowerer, loc: SrcLoc): IrExpr {
+  return symbolValue(lowerer, loc);
+}
+
 /** eval: the EvalError every code-generation call throws. */
 function evalValue(lowerer: Lowerer, loc: SrcLoc): IrExpr {
   return oneArgumentValue(

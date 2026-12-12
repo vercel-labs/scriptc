@@ -323,13 +323,24 @@ export function lowerTernary(
         if (emptyUntypedArrayArm(e)) {
           return { kind: "arrayLit", elems: [], type: siblingType, loc: locOf(lit) };
         }
+        // When the checker preserves both arrays as separate union arms,
+        // build the literal in its own layout. The sibling's element type
+        // need not describe any of this literal's records.
+        const ownT = lowerer.mapTypeOf(lowerer.typeOf(lit));
+        if (
+          ownUnion &&
+          ownT?.kind === "array" &&
+          lowerer.armTag(ownUnion.unionId, ownT) >= 0 &&
+          lowerer.armTag(ownUnion.unionId, siblingType) >= 0
+        ) {
+          return lowerer.lowerExpr(e);
+        }
         // A FILLED literal arm whose own element type is a UNION
         // carrying the sibling's element as an arm (`Array.isArray(x) ?
         // x : [x]` — the false arm's x checker-types as the whole union
         // even though the runtime tag proved the non-array arm): build
         // as the sibling's array type — each element coerces into the
         // sibling element or fences on its own.
-        const ownT = lowerer.mapTypeOf(lowerer.typeOf(lit));
         if (
           ownT?.kind === "array" &&
           ownT.elem.kind === "union" &&

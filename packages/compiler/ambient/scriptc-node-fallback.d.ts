@@ -722,6 +722,10 @@ declare var process: {
     event: "multipleResolves",
     listener: (type: "resolve" | "reject", promise: Promise<unknown>, value: unknown) => void,
   ): void;
+  on(event: "worker", listener: (worker: any) => void): void;
+  once(event: "worker", listener: (worker: any) => void): void;
+  off(event: "worker", listener: (worker: any) => void): void;
+  removeListener(event: "worker", listener: (worker: any) => void): void;
   /* 'uncaughtException' and 'uncaughtExceptionMonitor' — Node's process
    * error channel: the monitor listener observes a thrown error before the
    * default report, the handler listener replaces it, and origin names the

@@ -398,6 +398,10 @@ export const processSignatures = defineLibFnSignatures({
   "process.offUncaughtException": { argTypes: [DYN, BOOL], result: VOID },
   "process.onUnhandledRejection": { argTypes: [DYN, BOOL], result: VOID },
   "process.offUnhandledRejection": { argTypes: [DYN], result: VOID },
+  /** process.on/once/off('worker', fn): the listeners each created Worker
+   * is delivered to, on the nextTick Node's constructor queues. */
+  "process.onWorker": { argTypes: [DYN, BOOL], result: VOID },
+  "process.offWorker": { argTypes: [DYN], result: VOID },
   /** process.on/once/off('rejectionHandled', fn): the sibling registry.
    * A handler attached after unhandledRejection delivery fires the event
    * once. Dispatch is synchronous at the attach, with the promise,

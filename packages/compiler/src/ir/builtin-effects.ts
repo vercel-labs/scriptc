@@ -507,6 +507,8 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   "process.onUncaughtException",
   "process.offUncaughtException",
   "process.prependUncaughtException",
+  "process.onWorker",
+  "process.offWorker",
   "process.onSignal",
   "process.offSignal",
   "process.prependSignal",

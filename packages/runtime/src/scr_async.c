@@ -2539,6 +2539,7 @@ typedef struct ScrNtick {
    * when the marker is dropped, so teardown releases it too. */
   void (*raw_cancel)(void);
   ScrAsyncIds *async_ids;     /* NULL unless async_hooks tracks */
+  ScrAlsCtx *als;
   struct ScrNtick *next;
 } ScrNtick;
 
@@ -2553,14 +2554,18 @@ static SCR_TL ScrNtick *scr_nt_tail = NULL;
 #ifdef SCR_NODE_ISLANDS
 static void scr_hosted_tick(ScrNtick *t);
 #endif
-static ScrClosure *scr_als_bind(ScrClosure *cb /*moves*/);
 
 /* A tick runs with the AsyncLocalStorage context active when it was
  * queued, as Node's process.nextTick does. */
 void scr_next_tick(ScrClosure *cb /*moves*/) {
+  if (scr_process_exiting()) {
+    scr_closure_release(cb);
+    return;
+  }
   ScrNtick *t = scr_mem_calloc(sizeof *t);
   if (!t) scr_oom();
-  t->cb = scr_als_bind(cb);
+  t->cb = cb;
+  t->als = scr_als_capture();
   t->async_ids = scr_async_track("TickObject", 10);
 #ifdef SCR_NODE_ISLANDS
   if (scr_loop_hosted != NULL) {
@@ -2675,6 +2680,32 @@ static void scr_next_tick_raw_first(void (*fn)(void)) {
  * teardown must not disarm another's registration. */
 SCR_TL void (*scr_raw_tick_teardown_hook)(void) = NULL;
 
+/* Runs one queued tick: the store it captured and the async_hooks ids it
+ * tracked wrap the callback, and every reference it held is released here. A
+ * raw entry is one stream tick, FIFO with the user ticks around it. */
+static void scr_ntick_run(ScrNtick *t) {
+  ScrClosure *cb = t->cb;
+  ScrFsRenameFn error_cb = t->error_cb;
+  void (*raw)(void) = t->raw;
+  ScrAsyncIds *async_ids = t->async_ids;
+  ScrAlsCtx *als = t->als;
+  scr_mem_free(t);
+  if (cb == NULL) {
+    raw();
+    scr_async_fire_cancel(async_ids);
+    return;
+  }
+  ScrAlsCtx *als_prev = scr_als_dispatch_enter(als);
+  ScrAsyncExecState async_prev = scr_async_fire_begin(async_ids);
+  if (error_cb) error_cb(cb, NULL);
+  else ((void (*)(ScrClosure *))cb->fn)(cb);
+  scr_async_fire_after(async_ids, async_prev);
+  scr_als_dispatch_leave(als_prev);
+  scr_async_fire_destroy(async_ids);
+  scr_als_ctx_release(als);
+  scr_closure_release(cb);
+}
+
 void scr_nticks_teardown(void) {
   while (scr_nt_head != NULL) {
     ScrNtick *t = scr_nt_head;
@@ -2690,6 +2721,7 @@ void scr_nticks_teardown(void) {
     } else if (t->raw_cancel != NULL) {
       t->raw_cancel();
     }
+    scr_als_ctx_release(t->als);
     scr_mem_free(t);
   }
   scr_nt_tail = NULL;
@@ -6969,8 +7001,10 @@ static void scr_hosted_tick(ScrNtick *t) {
   /* Node drops what process.nextTick is given once the exit sequence began
    * (an 'exit' listener's ticks never run), and so does the hosted queue. */
   if (scr_process_exiting()) {
+    scr_async_fire_cancel(t->async_ids);
     if (t->cb) scr_closure_release(t->cb);
     else if (t->raw_cancel != NULL) t->raw_cancel();
+    scr_als_ctx_release(t->als);
     scr_mem_free(t);
     return;
   }
@@ -7168,17 +7202,7 @@ void scr_loop_hosted_run(uint32_t kind, uint32_t token) {
     ScrNtick *t = (ScrNtick *)j->p;
     scr_hjob_free(token);
     scr_hosted_queued--;
-    ScrClosure *cb = t->cb;
-    ScrFsRenameFn error_cb = t->error_cb;
-    void (*raw)(void) = t->raw;
-    scr_mem_free(t);
-    if (cb) {
-      if (error_cb) error_cb(cb, NULL);
-      else ((void (*)(ScrClosure *))cb->fn)(cb);
-      scr_closure_release(cb);
-    } else {
-      raw();
-    }
+    scr_ntick_run(t);
     break;
   }
   case SCR_HJ_TIMER: {
@@ -7689,20 +7713,7 @@ static bool scr_loop_run_ticks(void) {
     ScrNtick *t = scr_nt_head;
     scr_nt_head = t->next;
     if (scr_nt_head == NULL) scr_nt_tail = NULL;
-    ScrClosure *cb = t->cb;
-    ScrFsRenameFn error_cb = t->error_cb;
-    void (*raw)(void) = t->raw;
-    ScrAsyncIds *async_ids = t->async_ids;
-    scr_mem_free(t);
-    if (cb) {
-      ScrAsyncExecState async_prev = scr_async_fire_begin(async_ids);
-      if (error_cb) error_cb(cb, NULL);
-      else ((void (*)(ScrClosure *))cb->fn)(cb);
-      scr_async_fire_end(async_ids, async_prev, true);
-      scr_closure_release(cb);
-    } else {
-      raw(); /* one stream tick, FIFO with the user ticks around it */
-    }
+    scr_ntick_run(t);
     if (scr_exc_pending()) return false;
   }
   return true;

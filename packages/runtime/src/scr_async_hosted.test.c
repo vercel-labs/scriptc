@@ -78,6 +78,10 @@ static size_t hosted_init_count, hosted_destroy_count;
 static uint32_t hosted_tick_tokens[16];
 static size_t hosted_tick_count, hosted_tick_run;
 static int hosted_host_loop_calls, hosted_checkpoints;
+static size_t hosted_before_count, hosted_after_count;
+static double hosted_hook_id, hosted_run_id;
+static char hosted_hook_order[8];
+static size_t hosted_hook_len;
 
 static void hosted_init_hook(double id, const char *type, size_t type_len, double trigger,
                              ScrDyn *resource) {
@@ -92,9 +96,32 @@ static void hosted_init_hook(double id, const char *type, size_t type_len, doubl
 static void hosted_destroy_hook(double id) {
   (void)id;
   hosted_destroy_count++;
+  hosted_hook_order[hosted_hook_len++] = 'd';
+}
+
+static void hosted_before_hook(double id) {
+  hosted_hook_id = id;
+  hosted_before_count++;
+  hosted_hook_order[hosted_hook_len++] = 'b';
+}
+
+static void hosted_after_hook(double id) {
+  assert(id == hosted_hook_id);
+  hosted_after_count++;
+  hosted_hook_order[hosted_hook_len++] = 'a';
 }
 
 static const ScrAsyncHookOps hosted_ops = {hosted_init_hook, NULL, NULL, hosted_destroy_hook, NULL};
+static const ScrAsyncHookOps hosted_tick_ops = {hosted_init_hook, hosted_before_hook,
+                                                hosted_after_hook, hosted_destroy_hook, NULL};
+
+/* A tick's callback records the execution id it runs under, between the
+ * before and after hooks. */
+static void hosted_tick_callback(ScrClosure *self) {
+  (void)self;
+  hosted_run_id = scr_async_execution_id();
+  hosted_hook_order[hosted_hook_len++] = 'c';
+}
 
 static void hosted_stub_host_loop(void) { hosted_host_loop_calls++; }
 
@@ -302,9 +329,161 @@ static void hosted_idle_handle_destroy_drains_without_timers(void) {
   printf("an idle handle's destroy drains without timers\n");
 }
 
+/* A hosted tick keeps the TickObject ids scr_next_tick tracked: it runs
+ * inside its own execution id with before and after around the callback, and
+ * destroys those ids. A tick scheduled during 'exit' is dropped before it is
+ * tracked, so it reports neither init nor destroy. */
+static void hosted_tick_fires_and_frees_its_ids(void) {
+  extern SCR_TL bool scr_process_in_exit;
+  const ScrAsyncHookOps *prev = scr_async_hook_ops;
+  scr_async_hook_ops = &hosted_tick_ops;
+  size_t init_before = hosted_init_count;
+  size_t destroy_before = hosted_destroy_count;
+  size_t ticks_before = hosted_tick_count;
+
+  hosted_hook_len = 0;
+  hosted_before_count = hosted_after_count = 0;
+  scr_next_tick(scr_closure_new((void *)&hosted_tick_callback, 0));
+  assert(hosted_init_count == init_before + 1);
+  assert(hosted_tick_count == ticks_before + 1);
+
+  scr_loop_hosted_run(SCR_HJ_TICK, hosted_tick_tokens[hosted_tick_run++]);
+  assert(hosted_hook_len == 4);
+  assert(hosted_hook_order[0] == 'b' && hosted_hook_order[1] == 'c');
+  assert(hosted_hook_order[2] == 'a' && hosted_hook_order[3] == 'd');
+  assert(hosted_before_count == 1 && hosted_after_count == 1);
+  assert(hosted_run_id == hosted_hook_id);
+  assert(hosted_destroy_count == destroy_before + 1);
+
+  init_before = hosted_init_count;
+  destroy_before = hosted_destroy_count;
+  ticks_before = hosted_tick_count;
+  scr_process_in_exit = true;
+  scr_next_tick(scr_closure_new((void *)&hosted_tick_callback, 0));
+  scr_process_in_exit = false;
+  assert(hosted_init_count == init_before);
+  assert(hosted_tick_count == ticks_before);
+  assert(hosted_destroy_count == destroy_before);
+
+  scr_async_hook_ops = prev;
+  printf("a hosted tick fires its hooks and frees its ids\n");
+}
+
+static double hosted_als_store_id;
+static char hosted_als_order[8][32];
+static size_t hosted_als_len;
+
+/* The store value's text, or "none" outside the store: the hook order below
+ * records which store each async_hooks stage ran in. */
+static const char *hosted_als_label(void) {
+  static char label[32];
+  ScrDyn *value = scr_als_peek(hosted_als_store_id);
+  if (value == NULL || value->kind != SCR_DYN_STR) return "none";
+  size_t n = value->v.str->len;
+  if (n > sizeof label - 1) n = sizeof label - 1;
+  memcpy(label, value->v.str->data, n);
+  label[n] = 0;
+  return label;
+}
+
+static void hosted_als_note(const char *stage) {
+  snprintf(hosted_als_order[hosted_als_len++], sizeof hosted_als_order[0], "%s:%s", stage,
+           hosted_als_label());
+}
+
+static void hosted_als_init_hook(double id, const char *type, size_t type_len, double trigger,
+                                 ScrDyn *resource) {
+  (void)id;
+  (void)type;
+  (void)type_len;
+  (void)trigger;
+  (void)resource;
+  hosted_als_note("init");
+}
+
+static void hosted_als_before_hook(double id) {
+  (void)id;
+  hosted_als_note("before");
+}
+
+static void hosted_als_after_hook(double id) {
+  (void)id;
+  hosted_als_note("after");
+}
+
+static void hosted_als_destroy_hook(double id) {
+  (void)id;
+  hosted_als_note("destroy");
+}
+
+static void hosted_als_tick_callback(ScrClosure *self) {
+  (void)self;
+  hosted_als_note("callback");
+}
+
+static const ScrAsyncHookOps hosted_als_ops = {hosted_als_init_hook, hosted_als_before_hook,
+                                               hosted_als_after_hook, hosted_als_destroy_hook,
+                                               NULL};
+
+/* Node runs a tick's init, before, callback and after inside the store the
+ * tick captured, and its destroy outside that store. */
+static void hosted_tick_keeps_its_captured_store_for_before_and_after(void) {
+  const ScrAsyncHookOps *prev = scr_async_hook_ops;
+  const long live_before = scr_als_live_contexts();
+  scr_async_hook_ops = &hosted_als_ops;
+  hosted_als_len = 0;
+  hosted_als_store_id = scr_als_new();
+  ScrStr *name = scr_str_new("creation", 8);
+  ScrDyn *value = scr_dyn_new_str(name);
+  scr_str_release(name);
+  ScrAlsCtx *prev_ctx = scr_als_enter(hosted_als_store_id, value);
+  scr_dyn_release(value);
+  scr_next_tick(scr_closure_new((void *)&hosted_als_tick_callback, 0));
+  scr_als_restore(prev_ctx);
+
+  scr_loop_hosted_run(SCR_HJ_TICK, hosted_tick_tokens[hosted_tick_run++]);
+  assert(hosted_als_len == 5);
+  assert(strcmp(hosted_als_order[0], "init:creation") == 0);
+  assert(strcmp(hosted_als_order[1], "before:creation") == 0);
+  assert(strcmp(hosted_als_order[2], "callback:creation") == 0);
+  assert(strcmp(hosted_als_order[3], "after:creation") == 0);
+  assert(strcmp(hosted_als_order[4], "destroy:none") == 0);
+  assert(scr_als_live_contexts() == live_before);
+
+  scr_async_hook_ops = prev;
+  printf("a hosted tick keeps its captured store through before and after\n");
+}
+
+/* A tick queued under a store before the runtime hosts Node's loop is
+ * migrated by scr_loop_host; dropped at exit it must release the store it
+ * captured. */
+static void hosted_migration_drops_a_queued_tick_store(void) {
+  extern SCR_TL bool scr_process_in_exit;
+  const long live_before = scr_als_live_contexts();
+  const double store_id = scr_als_new();
+  ScrStr *name = scr_str_new("creation", 8);
+  ScrDyn *value = scr_dyn_new_str(name);
+  scr_str_release(name);
+  ScrAlsCtx *prev_ctx = scr_als_enter(store_id, value);
+  scr_dyn_release(value);
+  scr_next_tick(scr_closure_new((void *)&hosted_tick_callback, 0));
+  scr_als_restore(prev_ctx);
+  assert(scr_als_live_contexts() == live_before + 1);
+
+  scr_process_in_exit = true;
+  scr_loop_host(&hosted_bridge, 0);
+  scr_process_in_exit = false;
+  assert(hosted_tick_count == 0);
+  assert(scr_als_live_contexts() == live_before);
+  printf("a tick migrated at exit releases its store\n");
+}
+
 int main(void) {
+  hosted_migration_drops_a_queued_tick_store();
   hosted_promise_destroy_waits_for_a_dispatch();
   hosted_promise_destroys_share_one_drain();
   hosted_idle_handle_destroy_drains_without_timers();
+  hosted_tick_fires_and_frees_its_ids();
+  hosted_tick_keeps_its_captured_store_for_before_and_after();
   return 0;
 }

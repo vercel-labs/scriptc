@@ -1353,6 +1353,40 @@ void scr_process_off_uncaught_exception(ScrDyn *fn, bool monitor) {
   scr_uncaught_sync_hook();
 }
 
+static SCR_TL ScrRejListener *scr_worker_ls = NULL;
+static SCR_TL size_t scr_nworker = 0, scr_worker_cap = 0;
+
+static void scr_worker_teardown(void) {
+  for (size_t i = 0; i < scr_nworker; i++) scr_rej_release(&scr_worker_ls[i]);
+  free(scr_worker_ls);
+  scr_worker_ls = NULL;
+  scr_nworker = scr_worker_cap = 0;
+}
+
+/* The listeners each created Worker is delivered to; the registry stays
+ * native under Node islands, where the Worker scriptc creates is not a Node
+ * Worker. */
+void scr_process_on_worker(ScrDyn *fn, bool once) {
+  if (!scr_rej_check_listener(fn)) return;
+  static SCR_TL bool armed = false;
+  if (!armed) {
+    armed = true;
+    scr_atexit(scr_worker_teardown);
+  }
+  scr_rej_push(&scr_worker_ls, &scr_nworker, &scr_worker_cap, fn, once);
+}
+
+void scr_process_off_worker(ScrDyn *fn) {
+  if (!scr_rej_check_listener(fn)) return;
+  scr_rej_remove(scr_worker_ls, &scr_nworker, fn);
+}
+
+void scr_process_emit_worker(ScrDyn *worker) {
+  if (scr_nworker == 0) return;
+  ScrDyn *args[1] = {worker};
+  (void)scr_rej_fire(&scr_worker_ls, &scr_nworker, args, 1);
+}
+
 /* V8's side-effect-free string of a value, which Node's
  * UnhandledPromiseRejection message quotes: primitives as String() gives
  * them, a symbol as Symbol(description), an array as [object Array], an
@@ -3013,13 +3047,13 @@ static bool scr_emit_name_is(const ScrStr *name, const char *lit, size_t len) {
 #define SCR_EMIT_IS(name, lit) scr_emit_name_is((name), (lit), sizeof(lit) - 1)
 
 /* process.emit(event, ...args): Node's EventEmitter emit on process for the
- * exception families, whose listeners this unit registers as checked-dynamic
- * callbacks. The compiler lowers only these two names here; a custom name
- * becomes the literal false and every other family is refused (its listeners
- * are typed closures, or its emit carries default handling of its own), so
- * an unknown name cannot reach this entry. Answers whether any listener
- * existed, Node's return value; a listener's throw stays pending for the
- * call's check. */
+ * exception families and the 'worker' family, whose listeners this unit
+ * registers as checked-dynamic callbacks. The compiler lowers only these
+ * names here; a custom name becomes the literal false and every other family
+ * is refused (its listeners are typed closures, or its emit carries default
+ * handling of its own), so an unknown name cannot reach this entry. Answers
+ * whether any listener existed, Node's return value; a listener's throw stays
+ * pending for the call's check. */
 bool scr_process_emit_named(ScrDyn *event, ScrDyn *args) {
 #ifdef SCR_NODE_ISLANDS
   /* Node's own `process` owns the listeners in an island program; the
@@ -3037,6 +3071,11 @@ bool scr_process_emit_named(ScrDyn *event, ScrDyn *args) {
     (void)scr_rej_fire(&scr_uncaught_ls[k], &scr_uncaught_n[k], items, argc);
     scr_uncaught_sync_hook();
     SCR_PE_LEAVE();
+    return true;
+  }
+  if (SCR_EMIT_IS(name, "worker")) {
+    if (scr_nworker == 0) return false;
+    (void)scr_rej_fire(&scr_worker_ls, &scr_nworker, items, argc);
     return true;
   }
   return false;
@@ -4580,7 +4619,7 @@ bool scr_process_dyn_family(ScrStr *name) {
   size_t registry;
   return scr_pd_uncaught(name, &registry) || scr_pd_name(name, "unhandledRejection") ||
          scr_pd_name(name, "rejectionHandled") || scr_pd_name(name, "multipleResolves") ||
-         scr_pd_name(name, "warning");
+         scr_pd_name(name, "warning") || scr_pd_name(name, "worker");
 }
 
 static void scr_pd_clear_rejections(ScrRejListener **list, size_t *n) {
@@ -4611,6 +4650,7 @@ ScrDyn *scr_process_dyn_listeners(ScrStr *name) {
     return scr_pd_rejection_array(scr_rjh_listeners, scr_nrjh);
   if (scr_pd_name(name, "multipleResolves"))
     return scr_pd_rejection_array(scr_mr_listeners, scr_nmr);
+  if (scr_pd_name(name, "worker")) return scr_pd_rejection_array(scr_worker_ls, scr_nworker);
   ScrDyn *out = scr_dyn_new_arr();
   if (scr_pd_name(name, "warning")) {
     // Node's startup listener is first, before the program's.
@@ -4626,6 +4666,7 @@ double scr_process_dyn_listener_count(ScrStr *name) {
   if (scr_pd_uncaught(name, &registry)) return (double)scr_uncaught_n[registry];
   if (scr_pd_name(name, "warning"))
     return (double)scr_nwarn + (scr_warning_default_present() ? 1 : 0);
+  if (scr_pd_name(name, "worker")) return (double)scr_nworker;
   return scr_pd_rejection_count(name);
 }
 
@@ -4656,6 +4697,11 @@ void scr_process_dyn_remove_all(ScrStr *name) {
     scr_nwarn = 0;
     // Removing every listener removes Node's startup one for good.
     scr_warn_default_removed = true;
+    return;
+  }
+  if (scr_pd_name(name, "worker")) {
+    for (size_t i = 0; i < scr_nworker; i++) scr_rej_release(&scr_worker_ls[i]);
+    scr_nworker = 0;
   }
 }
 
@@ -4670,6 +4716,8 @@ void scr_process_dyn_remove_everything(void) {
   scr_rjh_sync_hook();
   scr_pd_clear_rejections(&scr_mr_listeners, &scr_nmr);
   scr_multiple_resolves_fn = NULL;
+  for (size_t i = 0; i < scr_nworker; i++) scr_rej_release(&scr_worker_ls[i]);
+  scr_nworker = 0;
   for (size_t i = 0; i < scr_nwarn; i++) scr_dyn_release(scr_warn_listeners[i]);
   scr_nwarn = 0;
   scr_warn_default_removed = true;
@@ -4704,6 +4752,7 @@ static bool scr_process_ipc_event(const ScrStr *name) {
 static bool scr_process_native_event(const ScrStr *name) {
   if (name->len >= 3 && memcmp(name->data, "SIG", 3) == 0) return true;
   if (name->len == 4 && memcmp(name->data, "exit", 4) == 0) return true;
+  if (name->len == 6 && memcmp(name->data, "worker", 6) == 0) return true;
   return name->len == 10 && memcmp(name->data, "beforeExit", 10) == 0;
 }
 

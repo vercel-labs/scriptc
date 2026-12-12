@@ -3543,9 +3543,18 @@ export function bindingEarlyUse7(
   }
   if (bindings.size === 0) return null;
   const stmts = sf.statements.nodes;
+  // Only hoisted FUNCTIONS are followed transitively. A class statement's
+  // definition-time expressions (heritage, computed keys, static
+  // initializers) run at its own statement, not when the class is named: a
+  // class declared before this binding is a scan root already, and one
+  // declared after it cannot evaluate anything before the binding
+  // initializes. Following classes here also counted a field's computed key
+  // (`[key] = …`) as a read whenever a prefix arrow named the class
+  // (`u => u instanceof C`), which refused a module-level `const key =
+  // Symbol()` that a class defined later keys a field by.
   const hoisted = new Map<ts.Symbol, ts.Statement>();
   for (const s of stmts) {
-    if ((ts.isFunctionDeclaration(s) || ts.isClassDeclaration(s)) && s.name) {
+    if (ts.isFunctionDeclaration(s) && s.name) {
       const sym = checker.getSymbolAtLocation(s.name);
       if (sym) hoisted.set(sym, s);
     }

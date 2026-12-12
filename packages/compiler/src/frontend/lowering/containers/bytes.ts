@@ -13,6 +13,7 @@ import * as ts from "../../ts7/adapter.js";
 import { constituentTypes } from "../../ts7/checker.js";
 import {
   BIGINT_T,
+  BIGINT_BYTES_NAMES,
   BOOL,
   BYTES_ELEMENT_NAME,
   BYTES_U8,
@@ -723,6 +724,95 @@ const BYTES_CTORS: Record<string, IrBytesElem | undefined> = {
   Float32Array: "f32",
   Float64Array: "f64",
 };
+
+/** The shared %TypedArray%.prototype @@toStringTag getter reads the
+ * receiver's internal typed-array brand, never its own Symbol.toStringTag. */
+export function lowerTypedArrayTagDescriptor(
+  lowerer: Lowerer,
+  receiver: ts.Expression,
+  key: ts.Expression,
+  loc: SrcLoc,
+): IrExpr | null {
+  if (
+    !ts.isCallExpression(receiver) ||
+    receiver.arguments.nodes.length !== 1 ||
+    !ts.isPropertyAccessExpression(receiver.expression) ||
+    !ts.isIdentifier(receiver.expression.expression) ||
+    lowerer.stdlibGlobalMember(receiver.expression, "Object") !== "getPrototypeOf" ||
+    !ts.isPropertyAccessExpression(key) ||
+    !ts.isIdentifier(key.expression) ||
+    lowerer.stdlibGlobalMember(key, "Symbol") !== "toStringTag"
+  )
+    return null;
+  const prototype = receiver.arguments.nodes[0]!;
+  if (
+    !ts.isPropertyAccessExpression(prototype) ||
+    prototype.name.text !== "prototype" ||
+    !ts.isIdentifier(prototype.expression)
+  )
+    return null;
+  const brands = [...Object.values(BYTES_ELEMENT_NAME), ...BIGINT_BYTES_NAMES];
+  const ctor = prototype.expression;
+  if (!brands.includes(ctor.text) || !lowerer.isStdlibGlobal(ctor, ctor.text)) return null;
+  const name = "%builtin.TypedArray.toStringTag";
+  const displayName = "get [Symbol.toStringTag]";
+  if (!lowerer.liftedFnNamed(name)) {
+    const body: IrStmt[] = [
+      {
+        kind: "varDecl",
+        localId: "receiver",
+        init: { kind: "libCall", fn: "dyn.this", args: [], type: DYN, loc },
+        loc,
+      },
+    ];
+    for (const brand of brands) {
+      body.push({
+        kind: "if",
+        cond: {
+          kind: "libCall",
+          fn: "util.typeIs",
+          args: [varRef("receiver", DYN, loc), strLit("is" + brand, loc)],
+          type: BOOL,
+          loc,
+        },
+        then: [{ kind: "return", value: lowerer.coerceToExpected(strLit(brand, loc), DYN), loc }],
+        else_: null,
+        loc,
+      });
+    }
+    body.push({ kind: "return", value: dynUndefinedExpr(loc), loc });
+    lowerer.liftedFns.push({
+      name,
+      displayName,
+      params: [],
+      returnType: DYN,
+      locals: [{ id: "receiver", name: "receiver", type: DYN, mutable: false }],
+      body,
+      loc,
+    });
+  }
+  const getter: IrExpr = {
+    kind: "dynFrom",
+    value: { kind: "closure", fnName: name, captures: [], type: funcOf([], DYN), loc },
+    fnName: displayName,
+    type: DYN,
+    loc,
+  };
+  return {
+    kind: "dynObjLit",
+    fields: [
+      { key: strLit("get", loc), value: getter },
+      { key: strLit("set", loc), value: dynUndefinedExpr(loc) },
+      { key: strLit("enumerable", loc), value: lowerer.coerceToExpected(boolLit(false, loc), DYN) },
+      {
+        key: strLit("configurable", loc),
+        value: lowerer.coerceToExpected(boolLit(true, loc), DYN),
+      },
+    ],
+    type: DYN,
+    loc,
+  };
+}
 
 /** Numeric typed-array constructors
  * (stdlib provenance — a user's own class with the name resolves through

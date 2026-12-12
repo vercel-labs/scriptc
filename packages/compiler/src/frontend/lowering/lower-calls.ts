@@ -219,6 +219,7 @@ import {
   lowerBufferConstruct,
   lowerBytesPrototypeSetCall,
   lowerBytesStaticCall,
+  lowerTypedArrayTagDescriptor,
 } from "./containers/bytes.js";
 import {
   EXTRA_STRING_METHODS,
@@ -11831,6 +11832,10 @@ function lowerObjectStaticCall(
   }
   if (member === "getOwnPropertyDescriptor" && call.arguments.nodes.length === 2) {
     const [receiver, key] = call.arguments.nodes;
+    if (receiver && key) {
+      const descriptor = lowerTypedArrayTagDescriptor(lowerer, receiver, key, locOf(call));
+      if (descriptor) return descriptor;
+    }
     if (
       receiver &&
       key &&

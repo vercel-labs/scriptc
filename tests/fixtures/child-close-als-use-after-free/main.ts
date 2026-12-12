@@ -15,11 +15,18 @@ const als = new AsyncLocalStorage<Store>();
 const extension = import.meta.url.endsWith(".ts") ? "ts" : "js";
 const worker = fileURLToPath(new URL(`./worker.${extension}`, import.meta.url));
 
+// A timer keeps the event loop alive until close arrives, and the listener
+// clears it: the output order no longer depends on whether the child exits
+// before a fixed deadline, which is what made this check flaky on a loaded
+// runner while it only ever measured the ordering of two prints.
+const keepAlive = setTimeout(() => console.log("timeout"), 60_000);
+
 als.run({ tag: "close" }, () => {
   const child = fork(worker, [], { execArgv: [] });
-  child.on("close", (code) => console.log("close", code));
+  child.on("close", (code) => {
+    console.log("close", code);
+    clearTimeout(keepAlive);
+  });
   // Returning drops the application's reference: the runtime registry is
   // the child's only remaining owner until close fires.
 });
-
-setTimeout(() => console.log("done"), 200);

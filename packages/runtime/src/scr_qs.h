@@ -61,11 +61,20 @@ void scr_qs_parse_into(ScrMap *out, const ScrStr *qs, const ScrStr *sep,
 void scr_qs_parse_into_custom(ScrMap *out, const ScrStr *qs, const ScrStr *sep,
                               const ScrStr *eq, double max_keys, const struct ScrDyn *decoder,
                               uint32_t str_tag, uint32_t arr_tag);
+/* The same two scans with sep and eq as the arguments themselves: Node
+ * converts them with String(value) once, after the empty-query check, so a
+ * false value is the default and a symbol converts to its description
+ * rather than throwing. */
+void scr_qs_parse_into_live(ScrMap *out, const ScrStr *qs, const struct ScrDyn *sep,
+                            const struct ScrDyn *eq, double max_keys, uint32_t str_tag,
+                            uint32_t arr_tag);
+void scr_qs_parse_into_live_custom(ScrMap *out, const ScrStr *qs, const struct ScrDyn *sep,
+                                   const struct ScrDyn *eq, double max_keys,
+                                   const struct ScrDyn *decoder, uint32_t str_tag,
+                                   uint32_t arr_tag);
 /* querystring.unescapeBuffer(s, decodeSpaces): the bytes of Node's scan
  * ('+' is a space when decodeSpaces) as a new Buffer (+1). */
 struct ScrBytes *scr_qs_unescape_buffer(const ScrStr *s, bool decode_spaces);
-/* querystring's sep/eq arguments that may not be strings (scr_qs.c). */
-ScrStr *scr_qs_separator(const struct ScrDyn *value, const ScrStr *fallback, bool parse);
 /* querystring.parse(qs) with the default separators and maxKeys, as a
  * fresh checked-dynamic null-prototype object (url.parse's parsed query).
  * Borrows qs; +1; never throws. */
@@ -166,6 +175,14 @@ ScrStr *scr_qs_stringify(const struct ScrDyn *obj, const ScrStr *sep,
  * NULL with the encoder's exception pending. */
 ScrStr *scr_qs_stringify_custom(const struct ScrDyn *obj, const ScrStr *sep, const ScrStr *eq,
                                 const struct ScrDyn *encoder);
+/* The same two stringify loops with sep and eq as the arguments themselves:
+ * Node appends each with `+=`, so a false value is the default, an object
+ * converts again at every separator it joins, and a symbol throws the
+ * concatenation's TypeError. */
+ScrStr *scr_qs_stringify_live(const struct ScrDyn *obj, const struct ScrDyn *sep,
+                              const struct ScrDyn *eq);
+ScrStr *scr_qs_stringify_live_custom(const struct ScrDyn *obj, const struct ScrDyn *sep,
+                                     const struct ScrDyn *eq, const struct ScrDyn *encoder);
 
 /* encodeURI — the same ECMA-262 Encode() with the reserved set and '#'
  * kept unescaped (scr_encode_uri_impl's keep_reserved arm). Throws the same

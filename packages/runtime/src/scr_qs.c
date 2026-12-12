@@ -501,22 +501,70 @@ static bool qs_add_key_val(QsSink *out, ScrStr *key, ScrStr *value,
   return true;
 }
 
+/* A sep/eq argument: a string's fixed text, or the value Node converts —
+ * String(value) once for parse, `fields += sep` at each append for
+ * stringify — with the default text standing in for a false value. */
+typedef struct {
+  const ScrStr *fixed;
+  const ScrDyn *live;
+  const char *dflt;
+  size_t dflt_len;
+} QsSep;
+
+typedef enum { QS_TEXT_CONSTRUCTOR, QS_TEXT_CONCAT } QsTextForm;
+
+/* JS `'' + value`: the conversion `fields += sep` runs, its symbol TypeError
+ * and any object hook's throw propagating. +1, or NULL with the exception
+ * pending. */
+static ScrStr *qs_concat_text(const ScrDyn *value) {
+  ScrStr *empty = scr_str_empty_value();
+  ScrDyn *base = scr_dyn_new_str(empty);
+  scr_str_release(empty);
+  ScrDyn *text = base ? scr_dyn_add(base, value) : NULL;
+  scr_dyn_release(base);
+  if (!text) return NULL;
+  ScrStr *out = scr_str_retain(text->v.str);
+  scr_dyn_release(text);
+  return out;
+}
+
+/* The text one sep/eq conversion appends, *owned getting the conversion's
+ * string to release. */
+static bool qs_sep_text(const QsSep *s, QsTextForm form, const char **bytes, size_t *len,
+                        ScrStr **owned) {
+  *owned = NULL;
+  if (!s->live) {
+    *bytes = s->fixed ? s->fixed->data : s->dflt;
+    *len = s->fixed ? s->fixed->len : s->dflt_len;
+    return true;
+  }
+  if (!scr_dyn_truthy(s->live)) {
+    *bytes = s->dflt;
+    *len = s->dflt_len;
+    return true;
+  }
+  if (s->live->kind == SCR_DYN_STR) {
+    *bytes = s->live->v.str->data;
+    *len = s->live->v.str->len;
+    return true;
+  }
+  ScrStr *text = form == QS_TEXT_CONSTRUCTOR ? scr_dyn_string_constructor(s->live)
+                                             : qs_concat_text(s->live);
+  if (!text) return false;
+  *owned = text;
+  *bytes = text->data;
+  *len = text->len;
+  return true;
+}
+
 /* One query-string scan, instantiated once per symbol representation: with
  * `wide` false it reads UTF-8 bytes (Node's fast path), with `wide` true
  * the string's UTF-16 code units. Both call sites pass a literal and the
  * function is inlined, so each instantiation reads its symbols with no
  * branch of its own. */
 static inline __attribute__((always_inline)) void qs_parse_impl(
-    QsSink *out, const ScrStr *qs, const ScrStr *sep, const ScrStr *eq,
-    double max_keys, bool wide) {
-  /* NULL is the default; the frontend resolves Node's falsy rule, so an
-   * empty sequence here is an explicitly empty one (String([]) is ''),
-   * which never matches. */
-  const char *sep_b = sep ? sep->data : "&";
-  size_t sep_len = sep ? sep->len : 1;
-  const char *eq_b = eq ? eq->data : "=";
-  size_t eq_len = eq ? eq->len : 1;
-
+    QsSink *out, const ScrStr *qs, const char *sep_b, size_t sep_len,
+    const char *eq_b, size_t eq_len, double max_keys, bool wide) {
   /* pairs: Node's `maxKeys > 0 ? maxKeys : -1` as a double so Infinity
    * decrements forever, exactly like Node's -1 sentinel. */
   double pairs = max_keys > 0 ? max_keys : -1;
@@ -697,27 +745,42 @@ static bool qs_seq_wide(const char *seq, size_t len) {
   return false;
 }
 
-static void qs_parse(QsSink *out, const ScrStr *qs, const ScrStr *sep,
-                     const ScrStr *eq, double max_keys) {
+/* Node converts the separators with String(value) once, after the empty-query
+ * check, so a throw there leaves the empty result it already answered. */
+static void qs_parse(QsSink *out, const ScrStr *qs, const QsSep *sep, const QsSep *eq,
+                     double max_keys) {
   if (qs->len == 0) return;
+  const char *sep_b;
+  size_t sep_len;
+  const char *eq_b;
+  size_t eq_len;
+  ScrStr *sep_owned, *eq_owned;
+  if (!qs_sep_text(sep, QS_TEXT_CONSTRUCTOR, &sep_b, &sep_len, &sep_owned)) return;
+  if (!qs_sep_text(eq, QS_TEXT_CONSTRUCTOR, &eq_b, &eq_len, &eq_owned)) {
+    scr_str_release(sep_owned);
+    return;
+  }
   /* lib/querystring.js compares UTF-16 code units, and UTF-8 bytes agree
    * with them only for ASCII: 'é' (C3 A9) and 'è' (C3 A8) share their lead
    * byte, so a byte scan matching 'é' as the sep steps over the 'C3' of
    * 'è' and never lets 'è' match as the eq. An ASCII sep/eq keeps the byte
    * fast path, and a scan of either kind is one inlined instantiation. */
-  if (qs_seq_wide(sep ? sep->data : "&", sep ? sep->len : 1) ||
-      qs_seq_wide(eq ? eq->data : "=", eq ? eq->len : 1)) {
-    qs_parse_impl(out, qs, sep, eq, max_keys, true);
+  if (qs_seq_wide(sep_b, sep_len) || qs_seq_wide(eq_b, eq_len)) {
+    qs_parse_impl(out, qs, sep_b, sep_len, eq_b, eq_len, max_keys, true);
   } else {
-    qs_parse_impl(out, qs, sep, eq, max_keys, false);
+    qs_parse_impl(out, qs, sep_b, sep_len, eq_b, eq_len, max_keys, false);
   }
+  scr_str_release(sep_owned);
+  scr_str_release(eq_owned);
 }
 
 void scr_qs_parse_into(ScrMap *out, const ScrStr *qs, const ScrStr *sep,
                        const ScrStr *eq, double max_keys, uint32_t str_tag,
                        uint32_t arr_tag) {
   QsSink sink = {.map = out, .str_tag = str_tag, .arr_tag = arr_tag};
-  qs_parse(&sink, qs, sep, eq, max_keys);
+  const QsSep sep_arg = {.fixed = sep, .dflt = "&", .dflt_len = 1};
+  const QsSep eq_arg = {.fixed = eq, .dflt = "=", .dflt_len = 1};
+  qs_parse(&sink, qs, &sep_arg, &eq_arg, max_keys);
 }
 
 void scr_qs_parse_into_custom(ScrMap *out, const ScrStr *qs, const ScrStr *sep,
@@ -725,12 +788,35 @@ void scr_qs_parse_into_custom(ScrMap *out, const ScrStr *qs, const ScrStr *sep,
                               uint32_t str_tag, uint32_t arr_tag) {
   QsSink sink = {.map = out, .str_tag = str_tag, .arr_tag = arr_tag,
                  .decoder = decoder->kind == SCR_DYN_FUNC ? decoder : NULL};
-  qs_parse(&sink, qs, sep, eq, max_keys);
+  const QsSep sep_arg = {.fixed = sep, .dflt = "&", .dflt_len = 1};
+  const QsSep eq_arg = {.fixed = eq, .dflt = "=", .dflt_len = 1};
+  qs_parse(&sink, qs, &sep_arg, &eq_arg, max_keys);
+}
+
+void scr_qs_parse_into_live(ScrMap *out, const ScrStr *qs, const ScrDyn *sep,
+                            const ScrDyn *eq, double max_keys, uint32_t str_tag,
+                            uint32_t arr_tag) {
+  QsSink sink = {.map = out, .str_tag = str_tag, .arr_tag = arr_tag};
+  const QsSep sep_arg = {.live = sep, .dflt = "&", .dflt_len = 1};
+  const QsSep eq_arg = {.live = eq, .dflt = "=", .dflt_len = 1};
+  qs_parse(&sink, qs, &sep_arg, &eq_arg, max_keys);
+}
+
+void scr_qs_parse_into_live_custom(ScrMap *out, const ScrStr *qs, const ScrDyn *sep,
+                                   const ScrDyn *eq, double max_keys, const ScrDyn *decoder,
+                                   uint32_t str_tag, uint32_t arr_tag) {
+  QsSink sink = {.map = out, .str_tag = str_tag, .arr_tag = arr_tag,
+                 .decoder = decoder->kind == SCR_DYN_FUNC ? decoder : NULL};
+  const QsSep sep_arg = {.live = sep, .dflt = "&", .dflt_len = 1};
+  const QsSep eq_arg = {.live = eq, .dflt = "=", .dflt_len = 1};
+  qs_parse(&sink, qs, &sep_arg, &eq_arg, max_keys);
 }
 
 ScrDyn *scr_qs_parse_dyn(const ScrStr *qs) {
   QsSink sink = {.obj = scr_dyn_new_obj_null_proto()};
-  qs_parse(&sink, qs, NULL, NULL, 1000);
+  const QsSep sep_arg = {.dflt = "&", .dflt_len = 1};
+  const QsSep eq_arg = {.dflt = "=", .dflt_len = 1};
+  qs_parse(&sink, qs, &sep_arg, &eq_arg, 1000);
   /* Rebuild in JS own-key order (array-index keys ascending first), the
    * order Node's object holds them in. */
   ScrDyn *keys = scr_dyn_obj_keys(sink.obj);
@@ -812,98 +898,151 @@ static ScrDyn *qs_element(const ScrDyn *v, size_t index) {
   return item;
 }
 
-/* qs_read, with a capsule value answered by its materialized view. */
-static ScrDyn *qs_member(const ScrDyn *obj, const ScrStr *k) {
-  ScrDyn *v = qs_read(obj, k);
-  if (!v || v->kind != SCR_DYN_TYPED_REF) return v;
-  ScrDyn *view = scr_dyn_typed_ref_materialize(v);
-  scr_dyn_release(v);
-  if (view && scr_exc_pending()) {
-    scr_dyn_release(view);
-    return NULL;
-  }
-  return view;
+/* Appends one `sep` at the point Node's loop appends it. */
+static bool qs_append_sep(QsBuf *fields, const QsSep *sep) {
+  const char *sep_b;
+  size_t sep_len;
+  ScrStr *sep_owned;
+  if (!qs_sep_text(sep, QS_TEXT_CONCAT, &sep_b, &sep_len, &sep_owned)) return false;
+  qb_append(fields, sep_b, sep_len);
+  scr_str_release(sep_owned);
+  return true;
 }
 
-ScrStr *scr_qs_stringify(const ScrDyn *obj, const ScrStr *sep,
-                         const ScrStr *eq) {
+/* Appends this field's `ks + eq`, which Node's loop converts per key. */
+static void qs_append_field(QsBuf *fields, const ScrStr *ks, const char *eq_b, size_t eq_len) {
+  qb_append_str(fields, ks);
+  qb_append(fields, eq_b, eq_len);
+}
+
+/* Node's encodeStringified loop over one object: a capsule's keys come from
+ * a view and its values from the capsule as the loop reaches them, with an
+ * array's length read after the key's eq conversion and before the first
+ * separator that can change it. +1, or NULL with the exception pending. */
+static ScrStr *qs_stringify_run(const ScrDyn *obj, const QsSep *sep, const QsSep *eq) {
+  ScrDyn *view = NULL;
+  const ScrDyn *keys_from = obj;
   if (obj && obj->kind == SCR_DYN_TYPED_REF) {
-    ScrDyn *view = scr_dyn_typed_ref_materialize(obj);
-    ScrStr *result = view && !scr_exc_pending() ? scr_qs_stringify(view, sep, eq) : NULL;
-    scr_dyn_release(view);
-    return result;
+    view = scr_dyn_typed_ref_materialize(obj);
+    if (!view || scr_exc_pending()) {
+      scr_dyn_release(view);
+      return NULL;
+    }
+    if (view->kind != SCR_DYN_OBJ && view->kind != SCR_DYN_ARR) {
+      scr_dyn_release(view);
+      return scr_str_new("", 0);
+    }
+    keys_from = view;
+  } else if (!obj || (obj->kind != SCR_DYN_OBJ && obj->kind != SCR_DYN_ARR)) {
+    return scr_str_new("", 0);
   }
-  const char *sep_b = sep ? sep->data : "&";
-  size_t sep_len = sep ? sep->len : 1;
-  const char *eq_b = eq ? eq->data : "=";
-  size_t eq_len = eq ? eq->len : 1;
-  /* An object, an array among them; any other value is the empty string. */
-  if (!obj || (obj->kind != SCR_DYN_OBJ && obj->kind != SCR_DYN_ARR)) return scr_str_new("", 0);
 
   QsBuf fields;
   qb_init(&fields);
   /* JS own-key order (array-index keys ascending first) — ObjectKeys. An
    * array's keys are the indices of its present elements. */
-  ScrDyn *keys = scr_dyn_obj_keys((ScrDyn *)obj);
+  ScrDyn *keys = scr_dyn_obj_keys((ScrDyn *)keys_from);
   if (!keys) {
     free(fields.data);
+    scr_dyn_release(view);
     return NULL;
   }
-  for (size_t i = 0; i < keys->v.arr.len; i++) {
+  bool failed = false;
+  for (size_t i = 0; !failed && i < keys->v.arr.len; i++) {
     const ScrStr *k = keys->v.arr.items[i]->v.str;
-    ScrDyn *v = qs_member(obj, k);
-    if (!v) goto fail;
-    ScrStr *ks = scr_qs_escape((ScrStr *)k);
+    const char *eq_b = NULL;
+    size_t eq_len = 0;
+    bool array = false;
+    size_t vlen = 0;
+    ScrDyn *v = qs_read(obj, k);
+    ScrDyn *member_view = NULL;
+    ScrStr *ks = NULL, *eq_owned = NULL;
+    if (!v) {
+      failed = true;
+      goto key_done;
+    }
     /* A lone surrogate in the key raises URIError [ERR_INVALID_URI] here:
      * Node never reaches the next key's read, so stop before any getter
      * for a later key runs. */
-    if (scr_exc_pending()) {
-      scr_str_release(ks);
-      scr_dyn_release(v);
-      goto fail;
+    ks = scr_qs_escape((ScrStr *)k);
+    if (scr_exc_pending() || !qs_sep_text(eq, QS_TEXT_CONCAT, &eq_b, &eq_len, &eq_owned)) {
+      failed = true;
+      goto key_done;
     }
-    if (v->kind == SCR_DYN_ARR) {
-      for (size_t j = 0; j < v->v.arr.len; j++) {
-        if (fields.len) qb_append(&fields, sep_b, sep_len);
-        qb_append_str(&fields, ks);
-        qb_append(&fields, eq_b, eq_len);
-        ScrDyn *item = scr_dyn_arr_at(v, (double)j); /* a hole reads undefined */
-        qs_stringify_value(&fields, item);
-        scr_dyn_release(item);
-        /* A lone surrogate in an element raises URIError: Node stops
-         * before reading the next element. */
-        if (scr_exc_pending()) {
-          scr_str_release(ks);
-          scr_dyn_release(v);
-          goto fail;
+    if (v->kind == SCR_DYN_TYPED_REF) {
+      member_view = scr_dyn_typed_ref_materialize(v);
+      if (!member_view || scr_exc_pending()) {
+        failed = true;
+        goto key_done;
+      }
+      array = member_view->kind == SCR_DYN_ARR;
+      vlen = array ? member_view->v.arr.len : 0;
+    } else if (v->kind == SCR_DYN_ARR) {
+      array = true;
+      vlen = v->v.arr.len;
+    }
+    if (array) {
+      if (vlen != 0) {
+        if (fields.len && !qs_append_sep(&fields, sep)) {
+          failed = true;
+          goto key_done;
+        }
+        for (size_t j = 0; j < vlen; j++) {
+          if (j && !qs_append_sep(&fields, sep)) {
+            failed = true;
+            goto key_done;
+          }
+          qs_append_field(&fields, ks, eq_b, eq_len);
+          ScrDyn *item = member_view ? qs_element(v, j) : scr_dyn_arr_at(v, (double)j);
+          qs_stringify_value(&fields, item);
+          scr_dyn_release(item);
+          /* A lone surrogate in an element raises URIError: Node stops
+           * before reading the next element. */
+          if (scr_exc_pending()) {
+            failed = true;
+            goto key_done;
+          }
         }
       }
     } else {
-      if (fields.len) qb_append(&fields, sep_b, sep_len);
-      qb_append_str(&fields, ks);
-      qb_append(&fields, eq_b, eq_len);
+      if (fields.len && !qs_append_sep(&fields, sep)) {
+        failed = true;
+        goto key_done;
+      }
+      qs_append_field(&fields, ks, eq_b, eq_len);
       qs_stringify_value(&fields, v);
       /* A lone surrogate in the value raises URIError: Node stops before
        * reading the next key. */
       if (scr_exc_pending()) {
-        scr_str_release(ks);
-        scr_dyn_release(v);
-        goto fail;
+        failed = true;
+        goto key_done;
       }
     }
+  key_done:
+    scr_str_release(eq_owned);
     scr_str_release(ks);
+    scr_dyn_release(member_view);
     scr_dyn_release(v);
   }
   scr_dyn_release(keys);
-  if (scr_exc_pending()) { /* a lone surrogate: URIError [ERR_INVALID_URI] */
+  scr_dyn_release(view);
+  if (failed || scr_exc_pending()) {
     free(fields.data);
     return NULL;
   }
   return qb_take(&fields);
-fail:
-  scr_dyn_release(keys);
-  free(fields.data);
-  return NULL;
+}
+
+ScrStr *scr_qs_stringify(const ScrDyn *obj, const ScrStr *sep, const ScrStr *eq) {
+  const QsSep sep_arg = {.fixed = sep, .dflt = "&", .dflt_len = 1};
+  const QsSep eq_arg = {.fixed = eq, .dflt = "=", .dflt_len = 1};
+  return qs_stringify_run(obj, &sep_arg, &eq_arg);
+}
+
+ScrStr *scr_qs_stringify_live(const ScrDyn *obj, const ScrDyn *sep, const ScrDyn *eq) {
+  const QsSep sep_arg = {.live = sep, .dflt = "&", .dflt_len = 1};
+  const QsSep eq_arg = {.live = eq, .dflt = "=", .dflt_len = 1};
+  return qs_stringify_run(obj, &sep_arg, &eq_arg);
 }
 
 /* stringify with a custom encodeURIComponent: Node's
@@ -969,13 +1108,22 @@ static ScrDyn *qs_append_text(ScrDyn *fields, const char *bytes, size_t len) {
   return joined;
 }
 
-ScrStr *scr_qs_stringify_custom(const ScrDyn *obj, const ScrStr *sep, const ScrStr *eq,
-                                const ScrDyn *encoder) {
-  if (encoder->kind != SCR_DYN_FUNC) return scr_qs_stringify(obj, sep, eq);
-  const char *sep_b = sep ? sep->data : "&";
-  size_t sep_len = sep ? sep->len : 1;
-  const char *eq_b = eq ? eq->data : "=";
-  size_t eq_len = eq ? eq->len : 1;
+/* lhs + a separator argument (Node's `+=` over dyn values): the default for
+ * a false value, else the argument's own `+` conversion. Consumes lhs; +1,
+ * or NULL with the exception pending. */
+static ScrDyn *qs_concat_sep(ScrDyn *lhs, const QsSep *s) {
+  if (!s->live)
+    return qs_append_text(lhs, s->fixed ? s->fixed->data : s->dflt,
+                          s->fixed ? s->fixed->len : s->dflt_len);
+  if (!scr_dyn_truthy(s->live)) return qs_append_text(lhs, s->dflt, s->dflt_len);
+  ScrDyn *joined = scr_dyn_add(lhs, s->live);
+  scr_dyn_release(lhs);
+  return joined;
+}
+
+static ScrStr *qs_stringify_custom_run(const ScrDyn *obj, const QsSep *sep, const QsSep *eq,
+                                       const ScrDyn *encoder) {
+  if (encoder->kind != SCR_DYN_FUNC) return qs_stringify_run(obj, sep, eq);
   if (!obj) return scr_str_new("", 0);
   /* ObjectKeys once; the values are read from obj itself as the loop
    * reaches them, so a capsule answers what the encoder has changed. */
@@ -998,7 +1146,6 @@ ScrStr *scr_qs_stringify_custom(const ScrDyn *obj, const ScrStr *sep, const ScrS
   ScrStr *empty = scr_str_new("", 0);
   ScrDyn *fields = scr_dyn_new_str(empty);
   scr_str_release(empty);
-  bool any = false;
   for (size_t i = 0; fields && i < keys->v.arr.len; i++) {
     const ScrDyn *kd = keys->v.arr.items[i];
     /* v is held across the encoder calls below, which may replace or
@@ -1015,14 +1162,7 @@ ScrStr *scr_qs_stringify_custom(const ScrDyn *obj, const ScrStr *sep, const ScrS
       ScrDyn *text = qs_primitive_text(kd);
       ScrDyn *encoded = scr_dyn_call(encoder, &text, 1, "encodeURIComponent");
       scr_dyn_release(text);
-      if (encoded) {
-        ScrStr *eqs = scr_str_new(eq_b, eq_len);
-        ScrDyn *eqd = scr_dyn_new_str(eqs);
-        scr_str_release(eqs);
-        ks = scr_dyn_add(encoded, eqd);
-        scr_dyn_release(eqd);
-        scr_dyn_release(encoded);
-      }
+      if (encoded) ks = qs_concat_sep(encoded, eq);
     }
     if (!ks) {
       scr_dyn_release(v);
@@ -1051,33 +1191,34 @@ ScrStr *scr_qs_stringify_custom(const ScrDyn *obj, const ScrStr *sep, const ScrS
       /* Node reads the length once and each element as the loop reaches
        * it: an encoder that grows the array adds no values, and one that
        * shrinks it leaves empty values. */
-      for (size_t j = 0; fields && j < vlen; j++) {
-        if (any) fields = qs_append_text(fields, sep_b, sep_len);
-        if (fields) {
-          ScrDyn *joined = scr_dyn_add(fields, ks);
-          scr_dyn_release(fields);
-          fields = joined;
-        }
-        if (fields) {
-          ScrDyn *item = qs_element(v, j);
-          if (item) fields = qs_append_encoded(fields, encoder, item);
-          else {
+      if (vlen != 0) {
+        if (fields->v.str->len) fields = qs_concat_sep(fields, sep);
+        for (size_t j = 0; fields && j < vlen; j++) {
+          if (j) fields = qs_concat_sep(fields, sep);
+          if (fields) {
+            ScrDyn *joined = scr_dyn_add(fields, ks);
             scr_dyn_release(fields);
-            fields = NULL;
+            fields = joined;
           }
-          scr_dyn_release(item);
+          if (fields) {
+            ScrDyn *item = qs_element(v, j);
+            if (item) fields = qs_append_encoded(fields, encoder, item);
+            else {
+              scr_dyn_release(fields);
+              fields = NULL;
+            }
+            scr_dyn_release(item);
+          }
         }
-        any = true;
       }
     } else {
-      if (any) fields = qs_append_text(fields, sep_b, sep_len);
+      if (fields->v.str->len) fields = qs_concat_sep(fields, sep);
       if (fields) {
         ScrDyn *joined = scr_dyn_add(fields, ks);
         scr_dyn_release(fields);
         fields = joined;
       }
       if (fields) fields = qs_append_encoded(fields, encoder, v);
-      any = true;
     }
     scr_dyn_release(ks);
     scr_dyn_release(v);
@@ -1089,21 +1230,16 @@ ScrStr *scr_qs_stringify_custom(const ScrDyn *obj, const ScrStr *sep, const ScrS
   return out;
 }
 
-/* A sep or eq argument that may not be a string: a falsy value is the
- * default. parse converts any other value with String(value), once.
- * stringify appends the value with `+=` at each separator, which converts
- * an object again each time and throws for a symbol only once a separator
- * is appended: those have no lowering there (SC2020); other values convert
- * as String(value) does. +1, or NULL with the exception pending. */
-ScrStr *scr_qs_separator(const ScrDyn *value, const ScrStr *fallback, bool parse) {
-  if (!scr_dyn_truthy(value)) return scr_str_retain((ScrStr *)fallback);
-  if (!parse && (value->kind == SCR_DYN_SYMBOL || value->kind == SCR_DYN_OBJ || value->kind == SCR_DYN_ARR ||
-                 value->kind == SCR_DYN_FUNC || value->kind == SCR_DYN_TYPED_REF || value->kind == SCR_DYN_BYTES ||
-                 value->kind == SCR_DYN_HANDLE || value->kind == SCR_DYN_PROXY || value->kind == SCR_DYN_PROMISE)) {
-    static const char message[] =
-        "querystring.stringify with a separator that is an object or a symbol has no lowering; pass a string";
-    scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
-    return NULL;
-  }
-  return scr_dyn_string_constructor(value);
+ScrStr *scr_qs_stringify_custom(const ScrDyn *obj, const ScrStr *sep, const ScrStr *eq,
+                                const ScrDyn *encoder) {
+  const QsSep sep_arg = {.fixed = sep, .dflt = "&", .dflt_len = 1};
+  const QsSep eq_arg = {.fixed = eq, .dflt = "=", .dflt_len = 1};
+  return qs_stringify_custom_run(obj, &sep_arg, &eq_arg, encoder);
+}
+
+ScrStr *scr_qs_stringify_live_custom(const ScrDyn *obj, const ScrDyn *sep, const ScrDyn *eq,
+                                     const ScrDyn *encoder) {
+  const QsSep sep_arg = {.live = sep, .dflt = "&", .dflt_len = 1};
+  const QsSep eq_arg = {.live = eq, .dflt = "=", .dflt_len = 1};
+  return qs_stringify_custom_run(obj, &sep_arg, &eq_arg, encoder);
 }

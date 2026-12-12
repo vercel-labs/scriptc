@@ -1223,7 +1223,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "qs.unescape": "scr_qs_unescape",
   "qs.stringify": "scr_qs_stringify",
   "qs.stringifyCustom": "scr_qs_stringify_custom",
-  "qs.separator": "scr_qs_separator",
+  "qs.stringifyLive": "scr_qs_stringify_live",
+  "qs.stringifyLiveCustom": "scr_qs_stringify_live_custom",
   "qs.unescapeBuffer": "scr_qs_unescape_buffer",
   // Timer handle bookkeeping (never throws; the comma-shaped chaining
   // forms are special-cased in emitLibCall).

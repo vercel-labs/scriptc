@@ -107,6 +107,7 @@ static void *scr_pub_grow(void *p, size_t *cap, size_t size, void *inline_buf) {
 }
 
 void scr_pub_str_fn(void *v, ScrPub *ctx);
+void scr_pub_dyn_fn(void *v, ScrPub *ctx);
 
 void scr_pub_push(ScrPub *ctx, void *v, ScrPubFn fn) {
   if (!v || SCR_RC_PUBLISHED(v) || ctx->refusal) return;
@@ -207,11 +208,25 @@ static __attribute__((noinline)) void scr_pub_cref_elems(ScrArr *a, ScrPub *ctx,
   size_t dense = a->len < a->cap ? a->len : a->cap;
   const uint32_t *refs = (const uint32_t *)a->data;
   const uint8_t *states = scr_arr_has_states(a) ? scr_arr_states_end_w(a, sizeof(uint32_t)) : NULL;
-  for (size_t i = 0; i < dense; i++)
-    if (!states || *scr_arr_state_in(states, i)) scr_pub_slot(ctx, scr_cref_decode(refs[i]), fn);
+  /* Only present values are shared: holes and present undefined carry no
+   * element. A foreign payload is a dynamic value and is published as one. */
+  for (size_t i = 0; i < dense; i++) {
+    if (!states) {
+      scr_pub_slot(ctx, scr_cref_decode(refs[i]), fn);
+      continue;
+    }
+    uint8_t state = *scr_arr_state_in(states, i);
+    if (state == SCR_ARR_VALUE) scr_pub_slot(ctx, scr_cref_decode(refs[i]), fn);
+    else if (state == SCR_ARR_FOREIGN)
+      scr_pub_slot(ctx, scr_arr_foreign_token_value(a, refs[i]), scr_pub_dyn_fn);
+  }
   if (scr_arr_ext_of(a))
-    for (size_t i = 0; i < scr_arr_ext_of(a)->sparse_len; i++)
-      if (scr_arr_ext_of(a)->sparse[i].state) scr_pub_slot(ctx, scr_arr_ext_of(a)->sparse[i].slot, fn);
+    for (size_t i = 0; i < scr_arr_ext_of(a)->sparse_len; i++) {
+      uint8_t state = scr_arr_ext_of(a)->sparse[i].state;
+      if (state == SCR_ARR_VALUE) scr_pub_slot(ctx, scr_arr_ext_of(a)->sparse[i].slot, fn);
+      else if (state == SCR_ARR_FOREIGN)
+        scr_pub_slot(ctx, scr_arr_ext_of(a)->sparse[i].slot, scr_pub_dyn_fn);
+    }
 }
 
 void scr_pub_arr(void *v, ScrPub *ctx, ScrPubFn elem) {
@@ -242,11 +257,23 @@ void scr_pub_arr(void *v, ScrPub *ctx, ScrPubFn elem) {
   /* String and reference elements have 8-byte slots. */
   size_t dense = a->len < a->cap ? a->len : a->cap;
   const uint8_t *states = scr_arr_scan_states(a);
-  for (size_t i = 0; i < dense; i++)
-    if (!states || *scr_arr_state_in(states, i)) scr_pub_slot(ctx, a->data[i], fn);
+  for (size_t i = 0; i < dense; i++) {
+    if (!states) {
+      scr_pub_slot(ctx, a->data[i], fn);
+      continue;
+    }
+    uint8_t state = *scr_arr_state_in(states, i);
+    if (state == SCR_ARR_VALUE) scr_pub_slot(ctx, a->data[i], fn);
+    else if (state == SCR_ARR_FOREIGN)
+      scr_pub_slot(ctx, a->data[i], scr_pub_dyn_fn);
+  }
   if (scr_arr_ext_of(a))
-    for (size_t i = 0; i < scr_arr_ext_of(a)->sparse_len; i++)
-      if (scr_arr_ext_of(a)->sparse[i].state) scr_pub_slot(ctx, scr_arr_ext_of(a)->sparse[i].slot, fn);
+    for (size_t i = 0; i < scr_arr_ext_of(a)->sparse_len; i++) {
+      uint8_t state = scr_arr_ext_of(a)->sparse[i].state;
+      if (state == SCR_ARR_VALUE) scr_pub_slot(ctx, scr_arr_ext_of(a)->sparse[i].slot, fn);
+      else if (state == SCR_ARR_FOREIGN)
+        scr_pub_slot(ctx, scr_arr_ext_of(a)->sparse[i].slot, scr_pub_dyn_fn);
+    }
 }
 
 /* publish() of a scalar Node.js refuses (a Date): nothing to walk. */

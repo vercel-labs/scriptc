@@ -104,6 +104,27 @@ static inline bool scr_arr_ops_compact(const ScrArrOps *ops) {
  * its storage. */
 #define SCR_ARR_OPS_RELEASE_NOTHING 2u
 
+/* The element type is a single-unit nullable union whose NULL slot is the
+ * present `undefined` (`C | undefined`, `T[] | undefined`, `(A | B |
+ * undefined)` — never `C`, `C | null` or `C | null | undefined`): storing
+ * `undefined` writes the value slot 0 in place of a state byte, so the
+ * array keeps `filled == len` and its 4 bytes per slot. Without the flag a
+ * present `undefined` keeps SCR_ARR_UNDEFINED in the states, so a `C[]`
+ * element can never be a NULL `C` and `(C | null)[]` keeps null and
+ * undefined apart. */
+#define SCR_ARR_OPS_NULL_IS_UNDEF 4u
+
+/* Whether `ops` has SCR_ARR_OPS_NULL_IS_UNDEF. 32-bit descriptors end
+ * before the flags word, so they never have it. */
+static inline bool scr_arr_ops_null_is_undef_flag(const ScrArrOps *ops) {
+#if UINTPTR_MAX > 0xffffffffu
+  return (ops->flags & SCR_ARR_OPS_NULL_IS_UNDEF) != 0;
+#else
+  (void)ops;
+  return false;
+#endif
+}
+
 /* Whether `ops` has SCR_ARR_OPS_RELEASE_NOTHING. 32-bit descriptors end
  * before the flags word, so they never have it. */
 static inline bool scr_arr_ops_release_nothing_flag(const ScrArrOps *ops) {
@@ -163,6 +184,17 @@ typedef struct ScrArrExt {
   struct ScrArrSparseSlot *sparse;
   size_t sparse_len;
   size_t sparse_cap;
+  /* Out-of-line payloads of a narrow array's SCR_ARR_FOREIGN elements: the
+   * dense slot holds a 1-based token into this vector, freed slots NULL. */
+  ScrDyn **foreign_values;
+  size_t foreign_len;
+  size_t foreign_cap;
+  /* Freed tokens of foreign_values, so the vector stays bounded by the most
+   * foreign elements the array has held at once rather than by how many
+   * times they were written. */
+  uint32_t *foreign_free;
+  size_t foreign_free_len;
+  size_t foreign_free_cap;
   struct ScrArrProp *props; /* noncanonical numeric properties */
   size_t prop_len;
   size_t prop_cap;
@@ -259,6 +291,10 @@ _Static_assert(sizeof(ScrArr) == sizeof(size_t) + 16 + sizeof(void *),
  * before the writes of array types a program may freeze; the runtime's own
  * writes assume it is clear. */
 #define SCR_ARR_FROZEN 32u
+/* A view whose dense slots are another owner's (an inline array field,
+ * scr_arr_view_cref): destroying it frees this header only and releases no
+ * element, because it never owned them. */
+#define SCR_ARR_BORROWED 64u
 
 /* An array starts without state bytes. Without them, every index below
  * `len` is a present value in dense storage: len <= cap, there are no
@@ -326,12 +362,15 @@ static inline struct ScrArrExt *scr_arr_ext_of(const ScrArr *a) {
  * Id 0 is no ops; ids are assigned on each descriptor's first array, in
  * any thread. A program with more element types than the field holds keeps
  * the ops of the rest in the array's ext (SCR_ARR_OPS_OVERFLOW). */
-#define SCR_ARR_OPS_SHIFT 6
+#define SCR_ARR_OPS_SHIFT 7
 #define SCR_ARR_OPS_OVERFLOW (UINT16_MAX >> SCR_ARR_OPS_SHIFT)
 extern const ScrArrOps *scr_arr_ops_table[SCR_ARR_OPS_OVERFLOW];
 /* By registry id: 1 when the descriptor has SCR_ARR_OPS_RELEASE_NOTHING.
  * Written before the id is published; the overflow id stays 0. */
 extern uint8_t scr_arr_ops_release_nothing[SCR_ARR_OPS_OVERFLOW + 1];
+/* By registry id: 1 when the descriptor has SCR_ARR_OPS_NULL_IS_UNDEF,
+ * written the same way. */
+extern uint8_t scr_arr_ops_null_is_undef[SCR_ARR_OPS_OVERFLOW + 1];
 /* Assigns the id on a descriptor's first array; out of line, so the id
  * load in scr_arr_ops_id stays the only cost on later arrays. */
 __attribute__((cold, noinline)) uint32_t scr_arr_ops_register(ScrArrOps *ops);
@@ -368,6 +407,43 @@ static inline const ScrArrOps *scr_arr_ops(const ScrArr *a) {
   uint32_t id = (uint32_t)a->spare >> SCR_ARR_OPS_SHIFT;
   if (__builtin_expect(id == SCR_ARR_OPS_OVERFLOW, 0)) return scr_arr_ops_overflow(a);
   return scr_arr_ops_table[id];
+}
+
+/* Whether the array's element type runs reference counting: every 8-byte
+ * reference kind, and a compact reference array (SCR_ELEM_CREF) whose
+ * element type counts. Program-lifetime compact arrays keep
+ * SCR_ARR_OPS_RELEASE_NOTHING and so need none, exactly as before. */
+static inline bool scr_arr_needs_rc(const ScrArr *a) {
+  if (a->spare & SCR_ARR_BORROWED) return false;
+  switch (a->elem) {
+  case SCR_ELEM_STR:
+  case SCR_ELEM_ARR:
+  case SCR_ELEM_BYTES:
+  case SCR_ELEM_REF:
+    return true;
+  case SCR_ELEM_CREF: {
+    const ScrArrOps *ops = scr_arr_ops(a);
+    if (ops == NULL) return false;
+    uint32_t id = (uint32_t)a->spare >> SCR_ARR_OPS_SHIFT;
+    bool nothing = id == SCR_ARR_OPS_OVERFLOW ? scr_arr_ops_release_nothing_flag(ops)
+                                              : scr_arr_ops_release_nothing[id] != 0;
+    return !nothing;
+  }
+  default:
+    return false;
+  }
+}
+
+/* Whether the array stores a present `undefined` as the NULL slot
+ * (SCR_ARR_OPS_NULL_IS_UNDEF), keeping it state-free. */
+static inline bool scr_arr_null_is_undef(const ScrArr *a) {
+  if (a->elem != SCR_ELEM_CREF && a->elem != SCR_ELEM_REF) return false;
+  uint32_t id = (uint32_t)a->spare >> SCR_ARR_OPS_SHIFT;
+  if (id == SCR_ARR_OPS_OVERFLOW) {
+    const ScrArrOps *ops = scr_arr_ops(a);
+    return ops != NULL && scr_arr_ops_null_is_undef_flag(ops);
+  }
+  return scr_arr_ops_null_is_undef[id] != 0;
 }
 
 /* Bytes per dense value slot of element kind `elem`. */
@@ -463,11 +539,26 @@ static inline int32_t scr_arr_i32_of(uint64_t slot) {
   return (int32_t)d;
 }
 
-/* The dense value at `index` (< cap) as an 8-byte slot, and its store. */
+/* The dynamic value a narrow array's dense foreign slot token points at,
+ * or NULL (an unknown or freed token). */
+static inline uint64_t scr_arr_foreign_token_value(const ScrArr *a, uint32_t token) {
+  const ScrArrExt *x = scr_arr_ext_of(a);
+  if (x == NULL || token == 0 || token > x->foreign_len) return 0;
+  return (uint64_t)(uintptr_t)x->foreign_values[token - 1];
+}
+
+/* The dense value at `index` (< cap) as an 8-byte slot, and its store. A
+ * narrow array's foreign element resolves to its token's pointer. */
 static inline uint64_t scr_arr_dense_get(const ScrArr *a, size_t index) {
   if (a->elem == SCR_ELEM_BOOL) return ((const uint8_t *)a->data)[index];
-  if (__builtin_expect(a->elem == SCR_ELEM_CREF, 0))
-    return scr_cref_decode(((const uint32_t *)a->data)[index]);
+  if (__builtin_expect(a->elem == SCR_ELEM_CREF, 0)) {
+    uint32_t ref = ((const uint32_t *)a->data)[index];
+    if (__builtin_expect(scr_arr_has_states(a) && index < a->cap &&
+                             *scr_arr_state_ptr(a, index) == SCR_ARR_FOREIGN,
+                         0))
+      return scr_arr_foreign_token_value(a, ref);
+    return scr_cref_decode(ref);
+  }
   if (__builtin_expect(a->elem == SCR_ELEM_I32, 0))
     return scr_arr_f64_slot((double)((const int32_t *)a->data)[index]);
   return a->data[index];

@@ -1612,15 +1612,35 @@ void scr_cyc_on_release(void *obj) {
         visit((void *)(uintptr_t)arr->data[i], ctx);                      \
   }
 
+/* The same walk for a dense SCR_ELEM_CREF array (SCR_CYC_KIND_CREF_ARRAY):
+ * its slots are 4-byte references (address >> 3), decoded as visited. */
+#define SCR_CYC_CREF_ARRAY_WALK(name, visit)                                \
+  static __attribute__((noinline)) void name(const ScrArr *arr, void *ctx) { \
+    size_t end = arr->len < arr->cap ? arr->len : arr->cap;                  \
+    const uint8_t *states = scr_arr_scan_states(arr);                        \
+    size_t filled = !states || arr->filled > end ? end : arr->filled;        \
+    const uint32_t *refs = (const uint32_t *)arr->data;                      \
+    for (size_t i = 0; i < filled; i++)                                      \
+      visit((void *)(uintptr_t)scr_cref_decode(refs[i]), ctx);               \
+    for (size_t i = filled; i < end; i++)                                    \
+      if (*scr_arr_state_in(states, i) == SCR_ARR_VALUE)                     \
+        visit((void *)(uintptr_t)scr_cref_decode(refs[i]), ctx);             \
+  }
+
 /* Visit every child of `obj` with VISIT, through ARRAY_WALK for a dense
  * cycle-capable array and through the type's trace otherwise. An empty
  * dense array has no children to visit, and ARRAY_WALK is not called. */
-#define SCR_CYC_CHILDREN(obj, type, ARRAY_WALK, VISIT, depth)                         \
+#define SCR_CYC_CHILDREN(obj, type, ARRAY_WALK, CREF_ARRAY_WALK, VISIT, depth)        \
   do {                                                                                \
-    if ((type)->kind == SCR_CYC_KIND_ARRAY &&                                         \
+    if (((type)->kind == SCR_CYC_KIND_ARRAY ||                                        \
+         (type)->kind == SCR_CYC_KIND_CREF_ARRAY) &&                                  \
         !(((const ScrArr *)(obj))->spare & SCR_ARR_HAS_EXT)) {                        \
-      if (((const ScrArr *)(obj))->len != 0)                                          \
-        ARRAY_WALK((const ScrArr *)(obj), (void *)(depth));                           \
+      if (((const ScrArr *)(obj))->len != 0) {                                        \
+        if ((type)->kind == SCR_CYC_KIND_CREF_ARRAY)                                  \
+          CREF_ARRAY_WALK((const ScrArr *)(obj), (void *)(depth));                    \
+        else                                                                          \
+          ARRAY_WALK((const ScrArr *)(obj), (void *)(depth));                         \
+      }                                                                               \
     } else {                                                                          \
       (type)->trace((obj), (VISIT), (void *)(depth));                                 \
     }                                                                                 \
@@ -1632,6 +1652,9 @@ static void scr_scan_visit(void *child, void *ctx);
 SCR_CYC_ARRAY_WALK(scr_mg_array, scr_mg_visit)
 SCR_CYC_ARRAY_WALK(scr_sb_array, scr_sb_visit)
 SCR_CYC_ARRAY_WALK(scr_scan_array, scr_scan_visit)
+SCR_CYC_CREF_ARRAY_WALK(scr_mg_cref_array, scr_mg_visit)
+SCR_CYC_CREF_ARRAY_WALK(scr_sb_cref_array, scr_sb_visit)
+SCR_CYC_CREF_ARRAY_WALK(scr_scan_cref_array, scr_scan_visit)
 
 static inline __attribute__((always_inline)) void scr_mark_gray(void *obj, uintptr_t depth);
 /* An edge into a generation this pass does not walk, for settle, seen at
@@ -1693,7 +1716,7 @@ static inline __attribute__((always_inline)) void scr_mark_gray(void *obj, uintp
   }
   scr_gray_holders[depth] = obj;
   const ScrCycType *type = scr_cyc_type(h);
-  SCR_CYC_CHILDREN(obj, type, scr_mg_array, scr_mg_visit, depth + 1);
+  SCR_CYC_CHILDREN(obj, type, scr_mg_array, scr_mg_cref_array, scr_mg_visit, depth + 1);
 }
 /* markGray from one (black) candidate, through the queue. */
 static void scr_mark_gray_from(void *root) {
@@ -1702,7 +1725,7 @@ static void scr_mark_gray_from(void *root) {
     void *obj = scr_pending.v[--scr_pending.n];
     const ScrCycType *type = scr_cyc_type(scr_cyc_hdr(obj));
     scr_gray_holders[0] = obj;
-    SCR_CYC_CHILDREN(obj, type, scr_mg_array, scr_mg_visit, 1);
+    SCR_CYC_CHILDREN(obj, type, scr_mg_array, scr_mg_cref_array, scr_mg_visit, 1);
   }
 }
 
@@ -1734,14 +1757,14 @@ static void scr_scan_black(void *obj, uintptr_t depth) {
     scr_cyc_push_work(&scr_restore_pending, obj);
     return;
   }
-  SCR_CYC_CHILDREN(obj, type, scr_sb_array, scr_sb_visit, depth + 1);
+  SCR_CYC_CHILDREN(obj, type, scr_sb_array, scr_sb_cref_array, scr_sb_visit, depth + 1);
 }
 static void scr_restore_from(void *root) {
   scr_scan_black(root, 0);
   while (scr_restore_pending.n) {
     void *obj = scr_restore_pending.v[--scr_restore_pending.n];
     const ScrCycType *type = scr_cyc_type(scr_cyc_hdr(obj));
-    SCR_CYC_CHILDREN(obj, type, scr_sb_array, scr_sb_visit, 1);
+    SCR_CYC_CHILDREN(obj, type, scr_sb_array, scr_sb_cref_array, scr_sb_visit, 1);
   }
 }
 
@@ -1767,7 +1790,7 @@ static void scr_scan(void *obj, uintptr_t depth) {
     return;
   }
   const ScrCycType *type = scr_cyc_type(h);
-  SCR_CYC_CHILDREN(obj, type, scr_scan_array, scr_scan_visit, depth + 1);
+  SCR_CYC_CHILDREN(obj, type, scr_scan_array, scr_scan_cref_array, scr_scan_visit, depth + 1);
 }
 
 /* ── cross-generation edges ───────────────────────────────────────────── */
@@ -2574,7 +2597,7 @@ static size_t scr_cyc_pass(unsigned gen_limit, bool routed) {
     ScrCycHdr *h = scr_cyc_hdr(obj);
     if (scr_cyc_color(h) != SCR_CYC_WHITE) continue;
     const ScrCycType *type = scr_cyc_type(h);
-    SCR_CYC_CHILDREN(obj, type, scr_scan_array, scr_scan_visit, 1);
+    SCR_CYC_CHILDREN(obj, type, scr_scan_array, scr_scan_cref_array, scr_scan_visit, 1);
   }
 
   return scr_cyc_pass_done(scr_cyc_settle(gen_limit, false));

@@ -207,6 +207,12 @@ static ScrError *op_unsupported(const char *what) {
 
 /* ── options ───────────────────────────────────────────────────────── */
 
+/* One option member, read the way Node reads it: an ordinary property Get on
+ * the options value. An own data property answers directly; an own accessor
+ * runs its getter with the options value as receiver; a member inherited from
+ * the prototype chain answers; and a Proxy's get trap answers. A missing
+ * member reads undefined. +1, or NULL with the getter's exception pending,
+ * so every caller hands that exception on where Node's throw lands. */
 static ScrDyn *op_get(const ScrDyn *obj, const char *key) {
   if (!obj) return NULL;
   size_t n = strlen(key);
@@ -231,17 +237,13 @@ static ScrDyn *op_get(const ScrDyn *obj, const char *key) {
     }
     return v;
   }
-  if (obj->kind == SCR_DYN_OBJ) {
-    ScrDyn *v = scr_dyn_obj_get(obj, key, n);
-    return v ? scr_dyn_retain(v) : NULL;
-  }
   if (obj->kind == SCR_DYN_HANDLE) {
     ScrStr *k = scr_str_new(key, n);
     ScrDyn *v = scr_dyn_handle_key_get(obj, k);
     scr_str_release(k);
     return v;
   }
-  return NULL;
+  return scr_dyn_option_read(obj, key, n);
 }
 
 static bool op_nullish(const ScrDyn *v) {
@@ -276,29 +278,41 @@ static ScrDyn *op_signal(const ScrDyn *options, bool *ok) {
     if (s) scr_dyn_release(s);
     return NULL;
   }
-  ScrDyn *aborted = NULL;
-  if (s->kind == SCR_DYN_OBJ || s->kind == SCR_DYN_HANDLE) aborted = op_get(s, "aborted");
-  if (!aborted && scr_exc_pending()) {
-    scr_dyn_release(s);
-    *ok = false;
-    return NULL;
+  /* validateAbortSignal admits any object with an `aborted` member and tests
+   * its presence, never its value, so no getter runs here: the operators'
+   * own `aborted` reads are where a getter's throw lands. */
+  bool present = scr_dyn_is_object(s);
+  if (present) {
+    ScrStr *k = scr_str_new("aborted", 7);
+    present = scr_dyn_in(s, k);
+    scr_str_release(k);
+    if (!present && scr_exc_pending()) {
+      scr_dyn_release(s);
+      *ok = false;
+      return NULL;
+    }
   }
-  if (!aborted) {
+  if (!present) {
     scr_dyn_prop_type_fail("options.signal", "an instance of AbortSignal", s);
     scr_dyn_release(s);
     *ok = false;
     return NULL;
   }
-  scr_dyn_release(aborted);
   return s;
 }
 
-static bool op_aborted(const ScrDyn *signal) {
-  if (!signal) return false;
+/* The signal's `aborted` member, read as Node reads it. 1 when aborted, 0
+ * when not, and OP_ABORT_THREW when the read threw: the getter's exception
+ * is then pending and the caller hands it on as the operation's failure. */
+enum { OP_ABORT_THREW = -1 };
+
+static int op_aborted(const ScrDyn *signal) {
+  if (!signal) return 0;
   ScrDyn *a = op_get(signal, "aborted");
-  bool r = a && scr_dyn_truthy(a);
-  if (a) scr_dyn_release(a);
-  return r;
+  if (!a) return scr_exc_pending() ? OP_ABORT_THREW : 0;
+  bool r = scr_dyn_truthy(a);
+  scr_dyn_release(a);
+  return r ? 1 : 0;
 }
 
 /* The callback argument: validateFunction. False with the error pending.
@@ -901,7 +915,14 @@ static void map_pump_val_k(void *self, ScrDyn *v) {
     map_pump_close(m, NULL);
     return;
   }
-  if (op_aborted(m->signal)) {
+  int aborted = op_aborted(m->signal);
+  if (aborted == OP_ABORT_THREW) {
+    ScrCaught *c = scr_exc_take();
+    scr_dyn_release(v);
+    map_pump_close(m, c); /* closes the source, then rejects as the catch does */
+    return;
+  }
+  if (aborted) {
     scr_dyn_release(v);
     map_pump_close(m, op_take_error(op_abort_error(NULL)));
     return;
@@ -957,7 +978,16 @@ static void map_cons_val_k(void *self, ScrDyn *v) {
     gen_complete(g, NULL);
     return;
   }
-  if (op_aborted(m->signal)) {
+  int aborted = op_aborted(m->signal);
+  if (aborted == OP_ABORT_THREW) {
+    ScrCaught *c = scr_exc_take();
+    scr_dyn_release(v);
+    map_finally(m);
+    gen_complete(g, c);
+    scr_caught_release(c);
+    return;
+  }
+  if (aborted) {
     scr_dyn_release(v);
     ScrCaught *c = op_take_error(op_abort_error(NULL));
     map_finally(m);
@@ -1107,7 +1137,14 @@ static void slice_val_k(void *self, ScrDyn *v) {
     gen_complete(&t->g, NULL);
     return;
   }
-  if (op_aborted(t->signal)) {
+  int aborted = op_aborted(t->signal);
+  if (aborted == OP_ABORT_THREW) {
+    ScrCaught *c = scr_exc_take();
+    scr_dyn_release(v);
+    gen_close_source(&t->g, &t->src, c); /* the body's throw closes the source */
+    return;
+  }
+  if (aborted) {
     scr_dyn_release(v);
     gen_close_source(&t->g, &t->src, op_take_error(op_abort_error(NULL)));
     return;
@@ -1141,7 +1178,14 @@ static void slice_resume(OpGen *g) {
   OpSlice *t = (OpSlice *)g;
   if (!t->started) {
     t->started = true;
-    if (op_aborted(t->signal)) {
+    int aborted = op_aborted(t->signal);
+    if (aborted == OP_ABORT_THREW) {
+      ScrCaught *c = scr_exc_take();
+      gen_complete(g, c);
+      scr_caught_release(c);
+      return;
+    }
+    if (aborted) {
       ScrCaught *c = op_take_error(op_abort_error(NULL));
       gen_complete(g, c);
       scr_caught_release(c);
@@ -3118,9 +3162,22 @@ static void op_fn_val_k(void *self, ScrDyn *v) {
     }
   }
   switch (a->op) {
-  case FN_TO_ARRAY:
-    if (op_aborted(a->signal)) {
+  case FN_TO_ARRAY: {
+    int aborted = op_aborted(a->signal);
+    if (aborted == OP_ABORT_THREW) {
+      ScrCaught *c = scr_exc_take();
+      scr_dyn_release(v);
+      op_fn_close(a, c, NULL);
+      return;
+    }
+    if (aborted) {
       ScrDyn *reason = op_get(a->signal, "reason");
+      if (!reason && scr_exc_pending()) {
+        ScrCaught *c = scr_exc_take();
+        scr_dyn_release(v);
+        op_fn_close(a, c, NULL);
+        return;
+      }
       ScrError *e = op_abort_error(reason ? reason : scr_dyn_undefined());
       if (reason) scr_dyn_release(reason);
       scr_dyn_release(v);
@@ -3130,9 +3187,17 @@ static void op_fn_val_k(void *self, ScrDyn *v) {
     scr_dyn_arr_push(a->acc, v); /* moves v */
     op_fn_next(a);
     return;
+  }
   case FN_REDUCE: {
     a->got_any = true;
-    if (op_aborted(a->signal)) {
+    int aborted = op_aborted(a->signal);
+    if (aborted == OP_ABORT_THREW) {
+      ScrCaught *c = scr_exc_take();
+      scr_dyn_release(v);
+      op_fn_close(a, c, NULL);
+      return;
+    }
+    if (aborted) {
       scr_dyn_release(v);
       op_fn_close(a, op_take_error(op_abort_error(NULL)), NULL);
       return;
@@ -3394,8 +3459,11 @@ static ScrPromise *op_reduce(ScrStream *s, ScrDyn *fn, ScrDyn *init, bool has_in
   a->has_init = has_init;
   a->acc = scr_dyn_retain(init && has_init ? init : scr_dyn_undefined());
   a->src.s = scr_stream_retain(s);
-  if (op_aborted(a->signal)) {
+  int aborted = op_aborted(a->signal);
+  if (aborted == OP_ABORT_THREW) return op_fn_reject_now(a);
+  if (aborted) {
     ScrDyn *reason = op_get(a->signal, "reason");
+    if (!reason && scr_exc_pending()) return op_fn_reject_now(a);
     ScrError *e = op_abort_error(reason ? reason : scr_dyn_undefined());
     if (reason) scr_dyn_release(reason);
     /* (thrown before the controller exists) */

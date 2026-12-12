@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/dgram-send-timer-turn-tick.ts"
+ ],
+ "diags": []
+}

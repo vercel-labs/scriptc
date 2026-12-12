@@ -327,12 +327,17 @@ static void scr_dgram_fire0(ScrDgramLs *l) {
   free(snap);
 }
 
-/* Take the listener just added off a list without firing it (the caller
- * owns the reference): a connect callback Node removes from 'connect'
- * when the connect fails before it can emit. */
-static ScrClosure *scr_dgram_ls_pop_last(ScrDgramLs *l) {
-  if (l->n == 0) return NULL;
-  return l->ls[--l->n].cb;
+/* Take one exact entry off a list without firing it, as Node removes the
+ * completion a failed connect registered. */
+static ScrClosure *scr_dgram_ls_take(ScrDgramLs *l, ScrClosure *cb) {
+  for (size_t i = 0; i < l->n; i++) {
+    if (l->ls[i].cb != cb) continue;
+    ScrClosure *taken = l->ls[i].cb;
+    memmove(&l->ls[i], &l->ls[i + 1], (l->n - i - 1) * sizeof *l->ls);
+    l->n--;
+    return taken;
+  }
+  return NULL;
 }
 
 /* 'error' with NO listener is fatal, like Node's unhandled EventEmitter
@@ -596,7 +601,66 @@ static void scr_dgram_apply_init_buffers(ScrDgramSocket *s);
 static bool scr_dgram_send_blocked(ScrDgramSocket *s, const char *ip, int family);
 static ScrDyn *scr_dgram_blocked_error(const char *ip);
 static ScrDyn *scr_dgram_send_error(const char *msg);
+
+/* One send in flight, Node's SendWrap: the payload as it was given (a Buffer
+ * the program may still mutate), where it goes, and the completion callback.
+ * Refcounted because the address step may hold it. */
+typedef struct ScrDgramSend {
+  size_t rc;
+  struct ScrDgramSend *next;
+  ScrDgramSocket *s;
+  ScrDyn *payload;
+  size_t offset;
+  size_t length;
+  bool sliced;
+  double port;
+  ScrStr *host;
+  ScrDyn *callback;
+  bool settled;
+  ScrStr *resolved;
+  char *failed;
+} ScrDgramSend;
+
+/* One entry of the socket's bind queue (Node's state.queue): a send, a
+ * connect or a close the socket re-issues from 'listening'. */
+typedef enum {
+  SCR_DGRAM_WAIT_SEND,
+  SCR_DGRAM_WAIT_CONNECT,
+  SCR_DGRAM_WAIT_CLOSE
+} ScrDgramWaitKind;
+
+typedef struct ScrDgramWait {
+  size_t rc;
+  struct ScrDgramWait *next;
+  ScrDgramWaitKind kind;
+  ScrDgramSocket *s;
+  ScrDgramSend *send;
+  double port;
+  ScrStr *host;
+  ScrClosure *cb;
+  ScrDyn *dyn_cb;
+  ScrClosure *registered;
+  bool looked;
+} ScrDgramWait;
+
 static void scr_dns_call_later(const ScrDyn *callback, ScrDyn **args, size_t argc, bool tick);
+static void scr_dgram_bind_begin(ScrDgramSocket *s);
+static void scr_dgram_send_release(ScrDgramSend *job);
+static void scr_dgram_wait_release(ScrDgramWait *w);
+static void scr_dgram_wait_clear(ScrDgramSocket *s);
+static void scr_dgram_wait_abort(ScrDgramSocket *s);
+static void scr_dgram_close_now(ScrDgramSocket *s);
+static void scr_dgram_connect_lookup(ScrDgramSocket *s, ScrDgramWait *w);
+static void scr_dgram_wait_drain(ScrDgramSocket *s);
+static void scr_dgram_send_lookup(ScrDgramSocket *s, ScrDgramSend *job);
+static ScrDgramWait *scr_dgram_wait_new(ScrDgramSocket *s, ScrDgramWaitKind kind);
+static void scr_dgram_wait_push(ScrDgramSocket *s, ScrDgramWait *w);
+static void *scr_dgram_wait_retain_v(void *p);
+static void scr_dgram_wait_release_v(void *p);
+/* Answered name lookups (below), held for the dispatch after the send. */
+static SCR_TL ScrDgramSend *scr_dgram_name_head;
+static SCR_TL ScrDgramSend *scr_dgram_name_tail;
+static void scr_dgram_send_names(void);
 
 /* A JS number as V8 prints it in an error's Received tail ("70000",
  * "1.5", "NaN", "Infinity"). Integer-valued doubles print without a
@@ -797,50 +861,34 @@ static void scr_dgram_drop_lookup(ScrDgramSocket *s) {
  * ("0.0.0.0"/"::"), as Node's bind({ port: 0 }) does, then the target. */
 
 static void scr_dns_call_later(const ScrDyn *callback, ScrDyn **args, size_t argc, bool tick);
-static void scr_dgram_send_raw(ScrDgramSocket *s, const char *data, size_t len, double port,
-                               ScrStr *host);
-static void scr_dgram_send_out(ScrDgramSocket *s, const char *data, size_t len, double port,
-                               const ScrStr *host, const ScrDyn *callback);
+static void scr_dgram_send_raw(ScrDgramSocket *s, const ScrDyn *payload, double port, ScrStr *host);
+static void scr_dgram_send_out(ScrDgramSocket *s, const ScrDyn *payload, size_t offset,
+                               size_t length, bool sliced, double port, const ScrStr *host,
+                               const ScrDyn *callback);
 static ScrDyn *scr_dgram_send_error(const char *msg);
 static bool scr_dgram_connect_has_dyn(const ScrDyn *dyn_cb);
 static void scr_dgram_connect_fail_dyn(const ScrDyn *dyn_cb, ScrDyn *err);
 static void scr_dgram_connect_impl(ScrDgramSocket *s, double port, ScrStr *host, ScrClosure *cb,
                                    const ScrDyn *dyn_cb);
+static void scr_dgram_connect_to(ScrDgramSocket *s, double port, ScrStr *host, ScrClosure *cb,
+                                 const ScrDyn *dyn_cb, ScrClosure *registered);
 
-typedef enum {
-  SCR_DGRAM_LK_BIND,
-  SCR_DGRAM_LK_CONNECT,
-  SCR_DGRAM_LK_SEND_RAW,
-  SCR_DGRAM_LK_SEND_DYN
-} ScrDgramLkOp;
-
+/* A bind waiting for the program's resolver to answer its address. */
 typedef struct ScrDgramLkJob {
   size_t rc;          /* the callback box's reference */
   ScrDgramSocket *s;  /* +1 */
-  ScrDgramLkOp op;
-  char *address;      /* the text the current stage hands the resolver */
-  char *target;       /* the operation's own address, parked during the
-                       * implicit-bind stage (malloc) */
-  int stage;          /* 1 = the implicit bind's address, 0 = the target */
+  char *address;
   double port;
-  ScrClosure *cb;     /* +1: bind's listening / connect's connect callback */
-  char *data;         /* SEND_*: the payload */
-  size_t len;
-  ScrDyn *send_cb;    /* +1: the send completion (SEND_DYN) */
-  ScrDyn *dyn_cb;     /* +1: connect's checked-dynamic completion */
-  ScrDyn *fn;         /* +1: the resolver itself */
-  bool done;          /* the current stage's first answer wins */
+  ScrClosure *cb;
+  ScrDyn *fn;
+  bool done;
 } ScrDgramLkJob;
 
 static void scr_dgram_lk_job_destroy(ScrDgramLkJob *job) {
   scr_dgram_release(job->s);
   scr_closure_release(job->cb);
-  scr_dyn_release(job->send_cb);
-  scr_dyn_release(job->dyn_cb);
   scr_dyn_release(job->fn);
   free(job->address);
-  free(job->target);
-  free(job->data);
   free(job);
 }
 
@@ -878,35 +926,6 @@ static void scr_dgram_lk_error_message(const ScrDyn *err, char *out, size_t cap)
   snprintf(out, cap, "getaddrinfo failed");
 }
 
-/* The implicit bind a connect/send on an unbound socket performs, at the
- * address the resolver answered for Node's bind({ port: 0 }) call. Answers
- * false with the failure already reported. */
-static bool scr_dgram_lk_bind_implicit(ScrDgramSocket *s, ScrStr *host) {
-  struct sockaddr_storage sa;
-  socklen_t salen = sizeof sa;
-  if (!scr_dgram_host_addr(s, host->data, 0, &sa, &salen)) {
-    char msg[192];
-    snprintf(msg, sizeof msg, "getaddrinfo ENOTFOUND %s", host->data);
-    scr_dgram_defer_err(s, msg);
-    return false;
-  }
-  scr_dgram_ensure_fd(s);
-  if (bind(s->fd, (struct sockaddr *)&sa, salen) != 0) {
-    char ip[64] = "";
-    scr_dgram_sockaddr_ip(&sa, ip, sizeof ip);
-    char msg[128];
-    snprintf(msg, sizeof msg, "bind %s %s", scr_dgram_errname(errno), ip);
-    scr_dgram_defer_err(s, msg);
-    return false;
-  }
-  s->bound = true;
-  s->emit_listening = true;
-  scr_dgram_apply_init_buffers(s);
-  scr_dgram_register(s);
-  scr_dgram_update_read(s);
-  return true;
-}
-
 static void scr_dgram_lk_invoke(ScrDgramSocket *s, ScrDgramLkJob *job);
 
 /* The resolver's answer: continue the operation the job was started for. */
@@ -935,73 +954,19 @@ static ScrDyn *scr_dgram_lk_cb(ScrClosure *clo, ScrDyn *const *args, size_t argc
       } else {
         snprintf(msg, sizeof msg, "getaddrinfo ENOTFOUND %s", job->address);
       }
-      if (job->stage == 1) {
-        /* the implicit bind's own resolution failed: Node answers on the
-         * socket's 'error' event and abandons the operation — the send or
-         * connect completion never runs */
-        scr_dgram_defer_lk_err(s, msg, err);
-      } else if (job->op == SCR_DGRAM_LK_SEND_DYN && job->send_cb != NULL) {
-        ScrDyn *eargs[1] = { scr_dgram_send_error(msg) };
-        scr_dns_call_later(job->send_cb, eargs, 1, false);
-        scr_closure_release(job->cb);
-        job->cb = NULL;
-      } else if (job->op == SCR_DGRAM_LK_CONNECT && job->dyn_cb != NULL) {
-        /* a dynamic completion receives the error object, as the
-         * resolution-failure arm does; a typed one is answered on the next
-         * tick with no arguments */
-        scr_dgram_connect_fail_dyn(job->dyn_cb, scr_dgram_send_error(msg));
-      } else if (job->op == SCR_DGRAM_LK_CONNECT && job->cb != NULL) {
-        scr_next_tick(job->cb);
-        job->cb = NULL;
-      } else {
-        scr_dgram_defer_lk_err(s, msg, err);
-        scr_closure_release(job->cb);
-        job->cb = NULL;
-      }
+      s->binding = false;
+      scr_dgram_wait_abort(s);
+      scr_dgram_defer_lk_err(s, msg, err);
+      scr_closure_release(job->cb);
+      job->cb = NULL;
       scr_dgram_lk_job_release(job);
       return scr_dyn_retain(scr_dyn_undefined());
     }
     ScrStr *host = scr_str_new(ip->v.str->data, ip->v.str->len);
-    if (job->stage == 1) {
-      /* the implicit bind Node's connect/send performs first: bind at the
-       * answered address, then resolve the operation's own target. A send
-       * that raced an earlier implicit bind finds the socket bound. */
-      if (!s->bound && !scr_dgram_lk_bind_implicit(s, host)) {
-        scr_str_release(host);
-        scr_closure_release(job->cb);
-        job->cb = NULL;
-        scr_dgram_lk_job_release(job);
-        return scr_dyn_retain(scr_dyn_undefined());
-      }
-      free(job->address);
-      job->address = job->target;
-      job->target = NULL;
-      job->stage = 0;
-      job->done = false;
-      scr_str_release(host);
-      scr_dgram_lk_invoke(s, job);
-      scr_dgram_lk_job_release(job);
-      return scr_dyn_retain(scr_dyn_undefined());
-    }
     s->lookup_ready = true;
-    switch (job->op) {
-      case SCR_DGRAM_LK_BIND:
-        scr_dgram_bind(s, job->port, host, job->cb);
-        job->cb = NULL;
-        break;
-      case SCR_DGRAM_LK_CONNECT:
-        scr_dgram_connect_impl(s, job->port, host, job->cb, job->dyn_cb);
-        job->cb = NULL;
-        scr_dyn_release(job->dyn_cb);
-        job->dyn_cb = NULL;
-        break;
-      case SCR_DGRAM_LK_SEND_RAW:
-        scr_dgram_send_raw(s, job->data, job->len, job->port, host);
-        break;
-      case SCR_DGRAM_LK_SEND_DYN:
-        scr_dgram_send_out(s, job->data, job->len, job->port, host, job->send_cb);
-        break;
-    }
+    s->binding = false;
+    scr_dgram_bind(s, job->port, host, job->cb);
+    job->cb = NULL;
     s->lookup_ready = false;
     scr_str_release(host);
   }
@@ -1023,21 +988,12 @@ static void scr_dgram_lk_invoke(ScrDgramSocket *s, ScrDgramLkJob *job) {
   scr_str_release(text);
 }
 
-/* Start the resolution for a new operation: an unbound connect/send asks
- * for the implicit bind's address first (Node's bind({ port: 0 })). */
+/* Start the resolution a bind waits for. */
 static void scr_dgram_lk_start(ScrDgramSocket *s, ScrDgramLkJob *job) {
   job->rc = 1;
   job->s = scr_dgram_retain(s);
   job->fn = scr_dyn_retain(s->lookup);
-  job->stage = 0;
   scr_dgram_register(s); /* a pending lookup holds the loop, like Node */
-  if (!s->bound && (job->op == SCR_DGRAM_LK_CONNECT || job->op == SCR_DGRAM_LK_SEND_RAW ||
-                    job->op == SCR_DGRAM_LK_SEND_DYN)) {
-    job->stage = 1;
-    job->target = job->address;
-    job->address = strdup(s->v6 ? "::" : "0.0.0.0");
-    if (!job->address) scr_dgram_oom();
-  }
   scr_dgram_lk_invoke(s, job);
   /* the resolver callback's box owns the job from here: drop the starting
    * reference (a resolver that answered synchronously already released the
@@ -1061,30 +1017,29 @@ void scr_dgram_bind(ScrDgramSocket *s, double port, ScrStr *host, ScrClosure *cb
     scr_dgram_throw("Not running");
     return;
   }
-  if (s->bound) {
+  if (s->bound || s->binding) {
     scr_closure_release(cb);
     scr_dgram_throw("Socket is already bound");
     return;
   }
+  if (cb) scr_dgram_ls_add(&s->listening_ls, cb, NULL, true);
   if (s->lookup != NULL && !s->lookup_ready) {
-    /* Node resolves the bind address through its handle's lookup before
-     * binding; the answer continues this bind. */
+    s->binding = true;
     ScrDgramLkJob *job = calloc(1, sizeof *job);
     if (!job) scr_dgram_oom();
-    job->op = SCR_DGRAM_LK_BIND;
     job->address = strdup(scr_dgram_lk_address(s, host, true));
     if (!job->address) scr_dgram_oom();
     job->port = port;
-    job->cb = cb;
+    job->cb = NULL;
     scr_dgram_lk_start(s, job);
     return;
   }
-  if (cb) scr_dgram_ls_add(&s->listening_ls, cb, NULL, true);
   struct sockaddr_storage sa;
   socklen_t salen = sizeof sa;
   if (!scr_dgram_host_addr(s, host->data, (uint16_t)(int)port, &sa, &salen)) {
     char msg[160];
     snprintf(msg, sizeof msg, "getaddrinfo ENOTFOUND %s", host->data);
+    scr_dgram_wait_abort(s);
     scr_dgram_defer_err(s, msg);
     return;
   }
@@ -1098,6 +1053,7 @@ void scr_dgram_bind(ScrDgramSocket *s, double port, ScrStr *host, ScrClosure *cb
     snprintf(msg, sizeof msg, "bind %s %s:%d", scr_dgram_errname(err), ip, (int)port);
     close(s->fd); /* never watched: bind precedes any read arm */
     s->fd = -1;
+    scr_dgram_wait_abort(s);
     scr_dgram_defer_err(s, msg);
     return;
   }
@@ -1132,6 +1088,145 @@ static bool scr_dgram_bind_wildcard(ScrDgramSocket *s) {
   s->emit_listening = true; /* Node's implicit bind emits 'listening' */
   scr_dgram_apply_init_buffers(s);
   return true;
+}
+
+/* The wildcard a socket binds when its first send or connect runs. */
+static const char *scr_dgram_wildcard(const ScrDgramSocket *s) {
+  return s->v6 ? "::" : "0.0.0.0";
+}
+
+/* The bind a queued operation waits for failed: Node drops the queue and
+ * reports the failure on 'error'. */
+static void scr_dgram_bind_answer_fail(ScrDgramSocket *s, const char *msg, const ScrDyn *err) {
+  s->binding = false;
+  s->connecting = false;
+  scr_dgram_wait_abort(s);
+  if (err != NULL) scr_dgram_defer_lk_err(s, msg, err);
+  else scr_dgram_defer_err(s, msg);
+}
+
+/* The bind's answer: the kernel bind, then 'listening' and the queue, as
+ * Node's startListening does. */
+static void scr_dgram_bind_answer_apply(ScrDgramSocket *s, const char *ip) {
+  s->binding = false;
+  if (s->closing || s->close_emitted) {
+    scr_dgram_wait_clear(s);
+    return;
+  }
+  if (s->bound) {
+    if (s->emit_listening) {
+      s->emit_listening = false;
+      scr_dgram_fire0(&s->listening_ls);
+    }
+    return;
+  }
+  char msg[160];
+  struct sockaddr_storage bsa;
+  socklen_t blen = sizeof bsa;
+  if (!scr_dgram_host_addr(s, ip, 0, &bsa, &blen)) {
+    snprintf(msg, sizeof msg, "getaddrinfo ENOTFOUND %s", ip);
+    scr_dgram_bind_answer_fail(s, msg, NULL);
+    return;
+  }
+  scr_dgram_ensure_fd(s);
+  if (bind(s->fd, (struct sockaddr *)&bsa, blen) != 0) {
+    int err = errno;
+    char shown[64];
+    scr_dgram_sockaddr_ip(&bsa, shown, sizeof shown);
+    snprintf(msg, sizeof msg, "bind %s %s", scr_dgram_errname(err), shown);
+    close(s->fd);
+    s->fd = -1;
+    scr_dgram_bind_answer_fail(s, msg, NULL);
+    return;
+  }
+  s->bound = true;
+  scr_dgram_apply_init_buffers(s);
+  scr_dgram_register(s);
+  scr_dgram_update_read(s);
+  s->emit_listening = false;
+  scr_dgram_fire0(&s->listening_ls);
+  if (scr_exc_pending()) scr_dgram_wait_clear(s);
+}
+
+static void scr_dgram_bind_answer_tick(ScrClosure *self) {
+  ScrDgramSocket *s = (ScrDgramSocket *)scr_box_get_ref(self->caps[0]);
+  scr_dgram_bind_answer_apply(s, scr_dgram_wildcard(s));
+  scr_dgram_release(s);
+}
+
+static ScrDyn *scr_dgram_bind_answer_lk_cb(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
+  ScrDgramSocket *s = (ScrDgramSocket *)scr_box_get_ref(clo->caps[0]);
+  if (!s->binding) {
+    scr_dgram_release(s);
+    return scr_dyn_retain(scr_dyn_undefined());
+  }
+  const ScrDyn *err = argc > 0 ? args[0] : NULL;
+  const ScrDyn *ip = argc > 1 ? args[1] : NULL;
+  bool failed = err != NULL && err->kind != SCR_DYN_UNDEF && err->kind != SCR_DYN_NULL &&
+                !(err->kind == SCR_DYN_BOOL && !err->v.b);
+  char msg[192];
+  if (failed) {
+    scr_dgram_lk_error_message(err, msg, sizeof msg);
+    scr_dgram_bind_answer_fail(s, msg, err);
+  } else if (ip == NULL || ip->kind != SCR_DYN_STR || ip->v.str->len == 0) {
+    snprintf(msg, sizeof msg, "getaddrinfo ENOTFOUND %s", scr_dgram_wildcard(s));
+    scr_dgram_bind_answer_fail(s, msg, NULL);
+  } else {
+    scr_dgram_bind_answer_apply(s, ip->v.str->data);
+  }
+  scr_dgram_release(s);
+  return scr_dyn_retain(scr_dyn_undefined());
+}
+
+/* Runs the queue the bind held: Node re-issues each entry from 'listening'. */
+static void scr_dgram_wait_drain(ScrDgramSocket *s) {
+  ScrDgramWait *w = s->wait_head;
+  s->wait_head = s->wait_tail = NULL;
+  while (w != NULL) {
+    ScrDgramWait *next = w->next;
+    w->next = NULL;
+    if (scr_exc_pending()) {
+      scr_dgram_wait_release(w);
+    } else if (w->kind == SCR_DGRAM_WAIT_SEND) {
+      ScrDgramSend *job = w->send;
+      w->send = NULL;
+      scr_dgram_send_lookup(s, job);
+      scr_dgram_wait_release(w);
+    } else if (w->kind == SCR_DGRAM_WAIT_CONNECT) {
+      scr_dgram_connect_lookup(s, w);
+    } else {
+      scr_dgram_wait_release(w);
+      if (s->closing || s->close_emitted) scr_dgram_throw("Not running");
+      else scr_dgram_close_now(s);
+    }
+    w = next;
+  }
+}
+
+/* Starts Node's implicit bind({ port: 0 }) for the work a socket holds. */
+static void scr_dgram_bind_begin(ScrDgramSocket *s) {
+  if (s->bound || s->binding || s->closing || s->close_emitted) return;
+  s->binding = true;
+  scr_dgram_register(s);
+  if (s->lookup != NULL) {
+    ScrClosure *clo = scr_closure_new(NULL, 1);
+    ScrBox *box = scr_box_new_obj(&scr_dgram_retain_v, &scr_dgram_release_v, NULL);
+    scr_box_set_ref(box, scr_dgram_retain(s));
+    clo->caps[0] = box;
+    ScrDyn *cb = scr_dyn_new_func(clo, &scr_dgram_bind_answer_lk_cb, 2, "(err, ip)", "lookupCallback");
+    ScrStr *text = scr_str_new(scr_dgram_wildcard(s), strlen(scr_dgram_wildcard(s)));
+    ScrDyn *args[3] = { scr_dyn_new_str(text), scr_dyn_new_num(s->v6 ? 6 : 4), cb };
+    ScrDyn *r = scr_dyn_call(s->lookup, args, 3, "lookup");
+    scr_dyn_release(r);
+    for (size_t i = 0; i < 3; i++) scr_dyn_release(args[i]);
+    scr_str_release(text);
+    return;
+  }
+  ScrClosure *clo = scr_closure_new((void *)&scr_dgram_bind_answer_tick, 1);
+  ScrBox *box = scr_box_new_obj(&scr_dgram_retain_v, &scr_dgram_release_v, NULL);
+  scr_box_set_ref(box, scr_dgram_retain(s));
+  clo->caps[0] = box;
+  scr_next_tick(clo);
 }
 
 /* connect(port, host): implicit-binds (Node emits 'listening' for that,
@@ -1189,6 +1284,182 @@ static bool scr_dgram_connect_has_dyn(const ScrDyn *dyn_cb) {
   return dyn_cb != NULL && scr_dgram_dyn_truthy(dyn_cb);
 }
 
+/* Node's emitListeningNT: the 'listening' a bindSync() owes fires on the next
+ * tick. */
+static void scr_dgram_listening_emit_tick(ScrClosure *self) {
+  ScrDgramSocket *s = (ScrDgramSocket *)scr_box_get_ref(self->caps[0]);
+  if (s->emit_listening) {
+    s->emit_listening = false;
+    if (!s->closing && !s->close_emitted) scr_dgram_fire0(&s->listening_ls);
+  }
+  scr_dgram_release(s);
+}
+
+static void scr_dgram_emit_listening_later(ScrDgramSocket *s) {
+  ScrClosure *clo = scr_closure_new((void *)&scr_dgram_listening_emit_tick, 1);
+  ScrBox *box = scr_box_new_obj(&scr_dgram_retain_v, &scr_dgram_release_v, NULL);
+  scr_box_set_ref(box, scr_dgram_retain(s));
+  clo->caps[0] = box;
+  scr_next_tick(clo);
+}
+
+/* Node's emitConnectNT: the 'connect' a connect() owes fires on the next
+ * tick, behind the ticks the caller already queued. */
+static void scr_dgram_connect_emit_tick(ScrClosure *self) {
+  ScrDgramSocket *s = (ScrDgramSocket *)scr_box_get_ref(self->caps[0]);
+  if (s->emit_connect) {
+    s->emit_connect = false;
+    if (!s->closing && !s->close_emitted) scr_dgram_fire0(&s->conn_ls);
+  }
+  scr_dgram_release(s);
+}
+
+static void scr_dgram_emit_connect_later(ScrDgramSocket *s) {
+  ScrClosure *clo = scr_closure_new((void *)&scr_dgram_connect_emit_tick, 1);
+  ScrBox *box = scr_box_new_obj(&scr_dgram_retain_v, &scr_dgram_release_v, NULL);
+  scr_box_set_ref(box, scr_dgram_retain(s));
+  clo->caps[0] = box;
+  scr_next_tick(clo);
+}
+
+/* A connect that fails before it can emit: Node takes the completion it
+ * registered off 'connect' and answers it, or emits 'error' when none was. */
+static void scr_dgram_connect_failed(ScrDgramSocket *s, ScrClosure *registered, const ScrDyn *dyn_cb,
+                                    const char *msg) {
+  s->connecting = false;
+  ScrClosure *failed = registered != NULL ? scr_dgram_ls_take(&s->conn_ls, registered) : NULL;
+  if (scr_dgram_connect_has_dyn(dyn_cb)) {
+    scr_closure_release(failed);
+    scr_dgram_connect_fail_dyn(dyn_cb, scr_dgram_send_error(msg));
+  } else if (failed != NULL) {
+    scr_next_tick(failed);
+  } else {
+    scr_dgram_defer_err(s, msg);
+  }
+}
+
+/* The connect itself, on a socket whose bind and target lookup answered:
+ * Node's doConnect and its next-tick 'connect'. */
+static void scr_dgram_connect_to(ScrDgramSocket *s, double port, ScrStr *host, ScrClosure *cb,
+                                 const ScrDyn *dyn_cb, ScrClosure *registered) {
+  (void)cb;
+  if (s->closing || s->close_emitted) {
+    s->connecting = false;
+    return;
+  }
+  const char *h = host->len > 0 ? host->data : (s->v6 ? "::1" : "127.0.0.1");
+  struct sockaddr_storage sa;
+  socklen_t salen = sizeof sa;
+  if (!scr_dgram_host_addr(s, h, (uint16_t)(int)port, &sa, &salen)) {
+    char msg[160];
+    snprintf(msg, sizeof msg, "getaddrinfo ENOTFOUND %s", h);
+    scr_dgram_connect_failed(s, registered, dyn_cb, msg);
+    return;
+  }
+  scr_dgram_ensure_fd(s);
+  scr_dgram_register(s);
+  char peer_ip[64];
+  scr_dgram_sockaddr_ip(&sa, peer_ip, sizeof peer_ip);
+  if (scr_dgram_send_blocked(s, peer_ip, sa.ss_family == AF_INET6 ? 6 : 4)) {
+    char msg[160];
+    int n = snprintf(msg, sizeof msg, "IP(%s) is blocked by net.BlockList", peer_ip);
+    s->connecting = false;
+    ScrClosure *failed = registered != NULL ? scr_dgram_ls_take(&s->conn_ls, registered) : NULL;
+    if (scr_dgram_connect_has_dyn(dyn_cb)) {
+      scr_closure_release(failed);
+      scr_dgram_connect_fail_dyn(dyn_cb, scr_dgram_blocked_error(peer_ip));
+    } else if (failed != NULL) {
+      scr_next_tick(failed);
+    } else if (!s->pending_err) {
+      s->pending_err = scr_str_new(msg, (size_t)n);
+      s->pending_code = "ERR_IP_BLOCKED";
+    }
+    scr_dgram_update_read(s);
+    return;
+  }
+  if (connect(s->fd, (struct sockaddr *)&sa, salen) != 0) {
+    char msg[128];
+    char ip[64];
+    scr_dgram_sockaddr_ip(&sa, ip, sizeof ip);
+    snprintf(msg, sizeof msg, "connect %s %s:%d", scr_dgram_errname(errno), ip, (int)port);
+    scr_dgram_connect_failed(s, registered, dyn_cb, msg);
+    return;
+  }
+  s->connected = true;
+  s->connecting = false;
+  s->emit_connect = true;
+  scr_dgram_register(s);
+  scr_dgram_emit_connect_later(s);
+  scr_dgram_update_read(s);
+}
+
+/* The connect's address answer: connects to the answered address, and
+ * consumes the caller's reference. */
+static void scr_dgram_connect_answer(ScrDgramSocket *s, ScrDgramWait *w, const char *ip) {
+  ScrStr *addr = ip != NULL && strcmp(ip, w->host->data) != 0 ? scr_str_new(ip, strlen(ip)) : w->host;
+  scr_dgram_connect_to(s, w->port, addr, w->cb, w->dyn_cb, w->registered);
+  if (addr != w->host) scr_str_release(addr);
+  scr_dgram_wait_release(w);
+}
+
+static void scr_dgram_connect_answer_tick(ScrClosure *self) {
+  ScrDgramWait *w = (ScrDgramWait *)scr_box_get_ref(self->caps[0]);
+  scr_dgram_connect_answer(w->s, w, w->host->data);
+}
+
+static ScrDyn *scr_dgram_connect_lk_cb(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
+  ScrDgramWait *w = (ScrDgramWait *)scr_box_get_ref(clo->caps[0]);
+  if (w->looked) {
+    scr_dgram_wait_release(w);
+    return scr_dyn_retain(scr_dyn_undefined());
+  }
+  w->looked = true;
+  const ScrDyn *err = argc > 0 ? args[0] : NULL;
+  const ScrDyn *ip = argc > 1 ? args[1] : NULL;
+  bool failed = err != NULL && err->kind != SCR_DYN_UNDEF && err->kind != SCR_DYN_NULL &&
+                !(err->kind == SCR_DYN_BOOL && !err->v.b);
+  char msg[192];
+  if (failed) {
+    scr_dgram_lk_error_message(err, msg, sizeof msg);
+    scr_dgram_connect_failed(w->s, w->registered, w->dyn_cb, msg);
+  } else if (ip == NULL || ip->kind != SCR_DYN_STR || ip->v.str->len == 0) {
+    snprintf(msg, sizeof msg, "getaddrinfo ENOTFOUND %s", w->host->data);
+    scr_dgram_connect_failed(w->s, w->registered, w->dyn_cb, msg);
+  } else {
+    scr_dgram_connect_answer(w->s, w, ip->v.str->data);
+  }
+  return scr_dyn_retain(scr_dyn_undefined());
+}
+
+/* The connect's address stage: Node's `_connect` resolves the target through
+ * the handle's lookup before it connects. */
+static void scr_dgram_connect_lookup(ScrDgramSocket *s, ScrDgramWait *w) {
+  const char *h = w->host->len > 0 ? w->host->data : (s->v6 ? "::1" : "127.0.0.1");
+  if (s->lookup != NULL) {
+    ScrClosure *clo = scr_closure_new(NULL, 1);
+    ScrBox *box = scr_box_new_obj(&scr_dgram_wait_retain_v, &scr_dgram_wait_release_v, NULL);
+    scr_box_set_ref(box, w);
+    clo->caps[0] = box;
+    ScrDyn *cb = scr_dyn_new_func(clo, &scr_dgram_connect_lk_cb, 2, "(err, ip)", "lookupCallback");
+    ScrStr *text = w->host->len > 0 ? scr_str_retain(w->host) : scr_str_new(h, strlen(h));
+    ScrDyn *args[3] = { scr_dyn_new_str(text), scr_dyn_new_num(s->v6 ? 6 : 4), cb };
+    ScrDyn *r = scr_dyn_call(s->lookup, args, 3, "lookup");
+    scr_dyn_release(r);
+    for (size_t i = 0; i < 3; i++) scr_dyn_release(args[i]);
+    scr_str_release(text);
+    return;
+  }
+  if (scr_dgram_numeric_host(s, h)) {
+    ScrClosure *clo = scr_closure_new((void *)&scr_dgram_connect_answer_tick, 1);
+    ScrBox *box = scr_box_new_obj(&scr_dgram_wait_retain_v, &scr_dgram_wait_release_v, NULL);
+    scr_box_set_ref(box, w);
+    clo->caps[0] = box;
+    scr_next_tick(clo);
+    return;
+  }
+  scr_dgram_connect_answer(s, w, h);
+}
+
 static void scr_dgram_connect_impl(ScrDgramSocket *s, double port, ScrStr *host, ScrClosure *cb,
                                    const ScrDyn *dyn_cb) {
   if (s->closing || s->close_emitted) {
@@ -1196,7 +1467,7 @@ static void scr_dgram_connect_impl(ScrDgramSocket *s, double port, ScrStr *host,
     scr_dgram_throw("Not running");
     return;
   }
-  if (s->connected) {
+  if (s->connected || s->connecting) {
     scr_closure_release(cb);
     scr_dgram_throw("Already connected");
     return;
@@ -1212,102 +1483,27 @@ static void scr_dgram_connect_impl(ScrDgramSocket *s, double port, ScrStr *host,
     scr_dyn_arg_type_fail("listener", "of type function", dyn_cb);
     return;
   }
-  if (s->lookup != NULL && !s->lookup_ready) {
-    /* Node resolves the connect address through its handle's lookup (after
-     * the implicit bind's own lookup) and continues from the answer. */
-    ScrDgramLkJob *job = calloc(1, sizeof *job);
-    if (!job) scr_dgram_oom();
-    job->op = SCR_DGRAM_LK_CONNECT;
-    job->address = strdup(scr_dgram_lk_address(s, host, false));
-    if (!job->address) scr_dgram_oom();
-    job->port = port;
-    job->cb = cb;
-    if (scr_dgram_connect_has_dyn(dyn_cb)) job->dyn_cb = scr_dyn_retain((ScrDyn *)dyn_cb);
-    scr_dgram_lk_start(s, job);
+  ScrClosure *registered = NULL;
+  if (cb != NULL) {
+    scr_dgram_ls_add(&s->conn_ls, cb, NULL, true);
+    registered = cb;
+  } else if (scr_dgram_connect_has_dyn(dyn_cb)) {
+    registered = scr_dgram_dyn_connect_job(dyn_cb);
+    scr_dgram_ls_add(&s->conn_ls, registered, NULL, true);
+  }
+  s->connecting = true;
+  ScrDgramWait *w = scr_dgram_wait_new(s, SCR_DGRAM_WAIT_CONNECT);
+  w->port = port;
+  w->host = scr_str_retain(host);
+  w->cb = cb != NULL ? scr_closure_retain(cb) : NULL;
+  w->dyn_cb = scr_dgram_connect_has_dyn(dyn_cb) ? scr_dyn_retain((ScrDyn *)dyn_cb) : NULL;
+  w->registered = registered;
+  if (!s->bound) {
+    scr_dgram_wait_push(s, w);
+    scr_dgram_bind_begin(s);
     return;
   }
-  if (cb) scr_dgram_ls_add(&s->conn_ls, cb, NULL, true);
-  else if (scr_dgram_connect_has_dyn(dyn_cb))
-    scr_dgram_ls_add(&s->conn_ls, scr_dgram_dyn_connect_job(dyn_cb), NULL, true);
-  const char *h = host->len > 0 ? host->data : (s->v6 ? "::1" : "127.0.0.1");
-  struct sockaddr_storage sa;
-  socklen_t salen = sizeof sa;
-  if (!scr_dgram_host_addr(s, h, (uint16_t)(int)port, &sa, &salen)) {
-    char msg[160];
-    snprintf(msg, sizeof msg, "getaddrinfo ENOTFOUND %s", h);
-    /* Node answers the once('connect') completion and removes it; leaving it
-     * in the list would run it again on a later, successful connect. */
-    ScrClosure *failed = (cb != NULL || scr_dgram_connect_has_dyn(dyn_cb))
-                             ? scr_dgram_ls_pop_last(&s->conn_ls)
-                             : NULL;
-    if (scr_dgram_connect_has_dyn(dyn_cb)) {
-      scr_closure_release(failed);
-      scr_dgram_connect_fail_dyn(dyn_cb, scr_dgram_send_error(msg));
-    } else if (failed != NULL) {
-      scr_next_tick(failed);
-    } else {
-      scr_dgram_defer_err(s, msg);
-    }
-    return;
-  }
-  scr_dgram_ensure_fd(s);
-  /* Node's connect binds first (the wildcard, port 0), so the socket is
-   * really bound — address() answers an ephemeral port — even when the
-   * address is refused below. */
-  if (!scr_dgram_bind_wildcard(s)) return;
-  scr_dgram_register(s); /* the pending 'listening' (and a failure) defers */
-  char peer_ip[64];
-  scr_dgram_sockaddr_ip(&sa, peer_ip, sizeof peer_ip);
-  if (scr_dgram_send_blocked(s, peer_ip, sa.ss_family == AF_INET6 ? 6 : 4)) {
-    /* Node's doConnect failure: the callback (registered as once('connect'))
-     * is removed and answered with ERR_IP_BLOCKED — a dynamic callback
-     * receives the error object itself — otherwise the failure is the
-     * deferred 'error'; 'connect' never emits. The implicit bind above
-     * stands, as in Node, so the socket stays usable. */
-    /* Only a completion that was actually registered leaves the 'connect'
-     * list here: a falsy dynamic callback registered nothing (Node's
-     * `if (callback)`), so a user's own 'connect' listener stays put and the
-     * refusal is the deferred 'error'. */
-    bool registered = cb != NULL || scr_dgram_connect_has_dyn(dyn_cb);
-    ScrClosure *failed = registered ? scr_dgram_ls_pop_last(&s->conn_ls) : NULL;
-    if (scr_dgram_connect_has_dyn(dyn_cb)) {
-      scr_closure_release(failed);
-      scr_dgram_connect_fail_dyn(dyn_cb, scr_dgram_blocked_error(peer_ip));
-    } else if (failed != NULL) {
-      scr_next_tick(failed);
-    } else {
-      char msg[160];
-      int n = snprintf(msg, sizeof msg, "IP(%s) is blocked by net.BlockList", peer_ip);
-      if (!s->pending_err) s->pending_err = scr_str_new(msg, (size_t)n);
-      s->pending_code = "ERR_IP_BLOCKED";
-    }
-    /* The bind stands and, as in Node, the socket keeps receiving: its read
-     * watch goes on with the failure, and 'listening' still emits. */
-    scr_dgram_update_read(s);
-    return;
-  }
-  if (connect(s->fd, (struct sockaddr *)&sa, salen) != 0) {
-    char msg[128];
-    char ip[64];
-    scr_dgram_sockaddr_ip(&sa, ip, sizeof ip);
-    snprintf(msg, sizeof msg, "connect %s %s:%d", scr_dgram_errname(errno), ip, (int)port);
-    ScrClosure *failed = (cb != NULL || scr_dgram_connect_has_dyn(dyn_cb))
-                             ? scr_dgram_ls_pop_last(&s->conn_ls)
-                             : NULL;
-    if (scr_dgram_connect_has_dyn(dyn_cb)) {
-      scr_closure_release(failed);
-      scr_dgram_connect_fail_dyn(dyn_cb, scr_dgram_send_error(msg));
-    } else if (failed != NULL) {
-      scr_next_tick(failed);
-    } else {
-      scr_dgram_defer_err(s, msg);
-    }
-    return;
-  }
-  s->connected = true;
-  s->emit_connect = true;
-  scr_dgram_register(s);
-  scr_dgram_update_read(s);
+  scr_dgram_connect_lookup(s, w);
 }
 
 void scr_dgram_connect(ScrDgramSocket *s, double port, ScrStr *host, ScrClosure *cb) {
@@ -1331,7 +1527,7 @@ void scr_dgram_bind_sync(ScrDgramSocket *s, double port, ScrStr *host, bool has_
     scr_dgram_throw("Not running");
     return;
   }
-  if (s->bound) {
+  if (s->bound || s->binding) {
     scr_dgram_throw("Socket is already bound");
     return;
   }
@@ -1398,8 +1594,8 @@ void scr_dgram_connect_sync(ScrDgramSocket *s, double port, ScrStr *host, bool h
         "must be a numeric IP address; connectSync does not perform DNS resolution");
     return;
   }
-  /* Node's this.bindSync(): the wildcard, port 0, 'listening' pending */
   if (!scr_dgram_bind_wildcard(s)) return;
+  scr_dgram_emit_listening_later(s);
   char peer_ip[64];
   scr_dgram_sockaddr_ip(&sa, peer_ip, sizeof peer_ip);
   if (scr_dgram_send_blocked(s, peer_ip, sa.ss_family == AF_INET6 ? 6 : 4)) {
@@ -1422,6 +1618,7 @@ void scr_dgram_connect_sync(ScrDgramSocket *s, double port, ScrStr *host, bool h
   s->connected_sync = true;
   s->emit_connect = true;
   scr_dgram_register(s);
+  scr_dgram_emit_connect_later(s);
   scr_dgram_update_read(s);
 }
 
@@ -1998,8 +2195,7 @@ void scr_dgram_bind_sync_chk(ScrDgramSocket *s, const ScrDyn *options) {
   scr_dyn_release(p);
   scr_dyn_release(owned);
 }
-static void scr_dgram_send_raw(ScrDgramSocket *s, const char *data, size_t len, double port,
-                                ScrStr *host) {
+static void scr_dgram_send_raw(ScrDgramSocket *s, const ScrDyn *payload, double port, ScrStr *host) {
   if (s->closing || s->close_emitted) {
     scr_dgram_throw("Not running");
     return;
@@ -2008,67 +2204,19 @@ static void scr_dgram_send_raw(ScrDgramSocket *s, const char *data, size_t len, 
     scr_dgram_throw("Already connected");
     return;
   }
-  struct sockaddr_storage sa;
-  socklen_t salen = sizeof sa;
-  /* An empty host is the family's loopback, Node's lookup answer for "". */
-  const char *h = host->len > 0 ? host->data : (s->v6 ? "::1" : "127.0.0.1");
-  if (s->lookup != NULL && !s->lookup_ready) {
-    ScrDgramLkJob *job = calloc(1, sizeof *job);
-    if (!job) scr_dgram_oom();
-    job->op = SCR_DGRAM_LK_SEND_RAW;
-    job->address = strdup(h);
-    if (!job->address) scr_dgram_oom();
-    job->port = port;
-    job->data = malloc(len == 0 ? 1 : len);
-    if (!job->data) scr_dgram_oom();
-    if (len != 0) memcpy(job->data, data, len);
-    job->len = len;
-    scr_dgram_lk_start(s, job);
-    return;
-  }
-  if (!scr_dgram_host_addr(s, h, (uint16_t)(int)port, &sa, &salen)) {
-    char msg[160];
-    snprintf(msg, sizeof msg, "getaddrinfo ENOTFOUND %s", h);
-    scr_dgram_defer_err(s, msg);
-    return;
-  }
-  /* The kernel bind behind Node's send-before-bind (and 'listening' emits
-   * for it there too): the socket is really bound, and can receive, even
-   * when the destination is blocked below. */
-  if (!scr_dgram_bind_wildcard(s)) return;
-  scr_dgram_register(s); /* an open sender holds the loop, like Node */
-  {
-    char ip[64];
-    scr_dgram_sockaddr_ip(&sa, ip, sizeof ip);
-    if (scr_dgram_send_blocked(s, ip, sa.ss_family == AF_INET6 ? 6 : 4)) {
-      /* sendBlockList: the blocked datagram never reaches the wire, and a
-       * send with no completion callback answers nothing (Node's doSend
-       * drop). */
-      scr_dgram_update_read(s);
-      return;
-    }
-  }
-  if (sendto(s->fd, data, len, 0, (struct sockaddr *)&sa, salen) < 0 &&
-      errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-    char ip[64];
-    scr_dgram_sockaddr_ip(&sa, ip, sizeof ip);
-    char msg[128];
-    snprintf(msg, sizeof msg, "send %s %s:%d", scr_dgram_errname(errno), ip, (int)port);
-    scr_dgram_defer_err(s, msg);
-  }
-  scr_dgram_update_read(s);
+  scr_dgram_send_out(s, payload, 0, 0, false, port, host, NULL);
 }
 
 void scr_dgram_send_str(ScrDgramSocket *s, ScrStr *data, double port, ScrStr *host) {
-  char *owned;
-  const char *bytes = scr_str_utf8(data, &owned);
-  scr_dgram_send_raw(s, bytes, data->len, port, host);
-  scr_str_utf8_end(owned);
+  ScrDyn *payload = scr_dyn_new_str(data);
+  scr_dgram_send_raw(s, payload, port, host);
+  scr_dyn_release(payload);
 }
 
 void scr_dgram_send_bytes(ScrDgramSocket *s, ScrBytes *data, double port, ScrStr *host) {
-  SCR_BYTES_SNAPSHOT(data);
-  scr_dgram_send_raw(s, (const char *)data->data, data->len, port, host);
+  ScrDyn *payload = scr_dyn_new_bytes(data);
+  scr_dgram_send_raw(s, payload, port, host);
+  scr_dyn_release(payload);
 }
 
 /* address() parts. The ip read carries the state errors: "Not running"
@@ -2145,6 +2293,26 @@ double scr_dgram_remote_port(ScrDgramSocket *s) {
 /* close([cb]): the fd closes NOW; 'close' (and the callback, registered
  * as once('close')) fires at the next sweep. Node throws "Not running"
  * on a second close. */
+/* The close itself, once the queue it was waiting behind has run. */
+static void scr_dgram_close_now(ScrDgramSocket *s) {
+  if (s->closing || s->close_emitted) return;
+  if (s->fd >= 0) {
+    scr_dgram_close_fd_raw(s->fd); /* registrations dropped, then the fd */
+    s->fd = -1;
+    s->read_armed = false;
+  }
+  s->closing = true;
+  s->binding = false;
+  s->connecting = false;
+  scr_dgram_wait_abort(s);
+  /* Move to the registry TAIL so 'close' emits in close() CALL order
+   * (Node's per-close scheduled emit), not socket-creation order. The
+   * caller's borrowed reference keeps the handle alive across the
+   * unregister/register pair. */
+  scr_dgram_unregister(s);
+  scr_dgram_register(s); /* the sweep fires 'close' and settles */
+}
+
 void scr_dgram_close(ScrDgramSocket *s, ScrClosure *cb) {
   if (s->closing || s->close_emitted) {
     scr_closure_release(cb);
@@ -2152,18 +2320,11 @@ void scr_dgram_close(ScrDgramSocket *s, ScrClosure *cb) {
     return;
   }
   if (cb) scr_dgram_ls_add(&s->close_ls, cb, NULL, true);
-  if (s->fd >= 0) {
-    scr_dgram_close_fd_raw(s->fd); /* registrations dropped, then the fd */
-    s->fd = -1;
-    s->read_armed = false;
+  if (s->binding || s->wait_head != NULL) {
+    scr_dgram_wait_push(s, scr_dgram_wait_new(s, SCR_DGRAM_WAIT_CLOSE));
+    return;
   }
-  s->closing = true;
-  /* Move to the registry TAIL so 'close' emits in close() CALL order
-   * (Node's per-close scheduled emit), not socket-creation order. The
-   * caller's borrowed reference keeps the handle alive across the
-   * unregister/register pair. */
-  scr_dgram_unregister(s);
-  scr_dgram_register(s); /* the sweep fires 'close' and settles */
+  scr_dgram_close_now(s);
 }
 
 void scr_dgram_unref(ScrDgramSocket *s) { s->unrefed = true; }
@@ -2843,7 +3004,7 @@ static void scr_dns_tick_fire(ScrClosure *self) {
 }
 
 /* Queues callback(args...) (the args move): on the next tick, as Node's
- * process.nextTick answers for literal addresses, or with the lookup
+ * process.nextTick answers for a literal address's lookup, or with the lookup
  * deliveries. */
 static void scr_dns_call_later(const ScrDyn *callback, ScrDyn **args, size_t argc, bool tick) {
   ScrDyn *call = scr_dyn_new_arr();
@@ -3414,7 +3575,7 @@ static void scr_dgram_clear_abort(ScrDgramSocket *s) {
  * own keys and must not arm the wake timer, or the loop would spin for the
  * whole network wait. */
 static bool scr_dgram_wake_due(void) {
-  if (scr_dns_pending) return true;
+  if (scr_dns_pending || scr_dgram_name_head != NULL) return true;
   for (ScrDgramSocket *s = scr_dgram_socks; s; s = s->next) {
     if (s->pending_err || s->emit_listening || s->emit_connect) return true;
     if (s->closing && !s->close_emitted) return true;
@@ -3423,7 +3584,8 @@ static bool scr_dgram_wake_due(void) {
 }
 
 
-static void scr_dgram_sweep(void) {
+/* One pass over the registered sockets, firing the emits each holds. */
+static void scr_dgram_emit_sockets(void) {
   ScrDgramSocket *s = scr_dgram_socks;
   while (s) {
     ScrDgramSocket *next = s->next; /* may unregister below */
@@ -3435,16 +3597,6 @@ static void scr_dgram_sweep(void) {
       s->emit_listening = false;
       if (!s->closing) {
         scr_dgram_fire0(&s->listening_ls);
-        if (scr_exc_pending()) {
-          scr_dgram_release(s);
-          return;
-        }
-      }
-    }
-    if (s->emit_connect) {
-      s->emit_connect = false;
-      if (!s->closing) {
-        scr_dgram_fire0(&s->conn_ls);
         if (scr_exc_pending()) {
           scr_dgram_release(s);
           return;
@@ -3499,6 +3651,10 @@ static void scr_dgram_sweep(void) {
     }
     if (s->closing && !s->close_emitted) {
       s->close_emitted = true;
+      s->binding = false;
+      s->connecting = false;
+      s->emit_connect = false;
+      scr_dgram_wait_clear(s);
       scr_dgram_fire0(&s->close_ls);
       scr_dgram_clear_abort(s);
       scr_dgram_drop_lookup(s);
@@ -3517,6 +3673,29 @@ static void scr_dgram_sweep(void) {
     scr_dgram_release(s);
     s = next;
   }
+}
+
+/* A socket whose emit is still due after a pass was registered by one of the
+ * listeners that pass fired. */
+static bool scr_dgram_emit_due(void) {
+  for (ScrDgramSocket *s = scr_dgram_socks; s != NULL; s = s->next) {
+    if (s->pending_err || s->emit_listening || (s->closing && !s->close_emitted)) return true;
+  }
+  return false;
+}
+
+/* The turn's due emits and dns deliveries, then the turn's tick checkpoint.
+ * Node fires each emit as its own callback in the turn that queued it — a
+ * listener's implicit bind has that socket's 'listening' there too — and reads
+ * the datagrams a turn sent only after that turn's nextTick work, so the pass
+ * repeats while a socket holds a due emit and the checkpoint runs before the
+ * poll read. */
+static void scr_dgram_sweep(void) {
+  scr_dgram_send_names();
+  if (scr_exc_pending()) return;
+  do scr_dgram_emit_sockets();
+  while (!scr_exc_pending() && scr_dgram_emit_due());
+  if (scr_exc_pending()) return;
   /* dns deliveries AFTER the socket emits: Node's numeric/nextTick-ish
    * bind emits land before a threadpool lookup's completion — the
    * observed interleave the differential fixtures pin. */
@@ -3534,12 +3713,13 @@ static void scr_dgram_sweep(void) {
     free(p);
     if (scr_exc_pending()) return;
   }
+  (void)scr_loop_drain_checkpoint();
 }
 
 /* ── the loop hooks (scr_async.c) ────────────────────────────────────── */
 
 static bool scr_dgram_pending(void) {
-  if (scr_dns_pending) return true;
+  if (scr_dns_pending || scr_dgram_name_head != NULL) return true;
   if (scr_dnsq_hooks != NULL && scr_dnsq_hooks->pending()) return true;
   for (ScrDgramSocket *s = scr_dgram_socks; s; s = s->next) {
     /* Undelivered emits hold the loop even on an unref'd socket (they
@@ -3613,12 +3793,18 @@ static void scr_dgram_cleanup_atexit(void) {
   if (scr_dnsq_hooks != NULL) scr_dnsq_hooks->cleanup();
   while (scr_dgram_socks) {
     ScrDgramSocket *s = scr_dgram_socks;
+    scr_dgram_wait_clear(s);
     scr_dgram_ls_drop(&s->msg_ls);
     scr_dgram_ls_drop(&s->err_ls);
     scr_dgram_ls_drop(&s->listening_ls);
     scr_dgram_ls_drop(&s->close_ls);
     scr_dgram_ls_drop(&s->conn_ls);
     scr_dgram_unregister(s);
+  }
+  while (scr_dgram_name_head != NULL) {
+    ScrDgramSend *job = scr_dgram_name_head;
+    scr_dgram_name_head = job->next;
+    scr_dgram_send_release(job);
   }
   while (scr_dns_pending) {
     ScrDnsPending *p = scr_dns_pending;
@@ -3711,93 +3897,414 @@ static ScrDyn *scr_dgram_blocked_error(const char *ip) {
   return d;
 }
 
-/* The ladder's send: Node's healthCheck, then one datagram — to the
- * connected peer when host is NULL, else to host:port (an empty host is
- * Node's 127.0.0.1). With a completion callback the result defers to the
- * pending queue the dns deliveries share: (null, bytes) on success, the
- * failure (which has no 'error' event then) otherwise; without one a
- * failure is the deferred 'error', as scr_dgram_send_raw has it. */
-static void scr_dgram_send_out(ScrDgramSocket *s, const char *data, size_t len, double port,
-                               const ScrStr *host, const ScrDyn *callback) {
+static ScrDgramSend *scr_dgram_send_retain(ScrDgramSend *job) {
+  job->rc++;
+  return job;
+}
+
+static void scr_dgram_send_release(ScrDgramSend *job) {
+  if (job == NULL || --job->rc != 0) return;
+  scr_dgram_release(job->s);
+  scr_dyn_release(job->payload);
+  scr_str_release(job->host);
+  scr_dyn_release(job->callback);
+  scr_str_release(job->resolved);
+  free(job->failed);
+  free(job);
+}
+
+static void *scr_dgram_send_retain_v(void *p) { return scr_dgram_send_retain((ScrDgramSend *)p); }
+static void scr_dgram_send_release_v(void *p) { scr_dgram_send_release((ScrDgramSend *)p); }
+
+/* A send job for a socket, from the ladder's payload and slice. */
+static ScrDgramSend *scr_dgram_send_new(ScrDgramSocket *s, const ScrDyn *payload, size_t offset,
+                                        size_t length, bool sliced, double port,
+                                        const ScrStr *host, const ScrDyn *callback) {
+  ScrDgramSend *job = calloc(1, sizeof *job);
+  if (!job) scr_dgram_oom();
+  job->rc = 1;
+  job->s = scr_dgram_retain(s);
+  job->payload = scr_dyn_retain((ScrDyn *)payload);
+  job->offset = offset;
+  job->length = length;
+  job->sliced = sliced;
+  job->port = port;
+  job->host = host != NULL ? scr_str_retain((ScrStr *)host) : NULL;
+  if (callback != NULL && callback->kind == SCR_DYN_FUNC)
+    job->callback = scr_dyn_retain((ScrDyn *)callback);
+  return job;
+}
+
+static ScrDgramWait *scr_dgram_wait_new(ScrDgramSocket *s, ScrDgramWaitKind kind) {
+  ScrDgramWait *w = calloc(1, sizeof *w);
+  if (!w) scr_dgram_oom();
+  w->rc = 1;
+  w->kind = kind;
+  w->s = scr_dgram_retain(s);
+  return w;
+}
+
+static ScrDgramWait *scr_dgram_wait_retain(ScrDgramWait *w) {
+  w->rc++;
+  return w;
+}
+
+static void scr_dgram_wait_release(ScrDgramWait *w) {
+  if (w == NULL || --w->rc != 0) return;
+  scr_dgram_release(w->s);
+  scr_dgram_send_release(w->send);
+  scr_str_release(w->host);
+  scr_closure_release(w->cb);
+  scr_dyn_release(w->dyn_cb);
+  free(w);
+}
+
+static void *scr_dgram_wait_retain_v(void *p) { return scr_dgram_wait_retain((ScrDgramWait *)p); }
+static void scr_dgram_wait_release_v(void *p) { scr_dgram_wait_release((ScrDgramWait *)p); }
+
+static void scr_dgram_wait_drain(ScrDgramSocket *s);
+
+static void scr_dgram_wait_drain_listener(ScrClosure *self) {
+  ScrDgramSocket *s = (ScrDgramSocket *)scr_box_get_ref(self->caps[0]);
+  s->wait_listener = NULL;
+  scr_dgram_wait_drain(s);
+  scr_dgram_release(s);
+}
+
+static void scr_dgram_wait_push(ScrDgramSocket *s, ScrDgramWait *w) {
+  if (s->wait_head == NULL) {
+    ScrClosure *clo = scr_closure_new((void *)&scr_dgram_wait_drain_listener, 1);
+    ScrBox *box = scr_box_new_obj(&scr_dgram_retain_v, &scr_dgram_release_v, NULL);
+    scr_box_set_ref(box, scr_dgram_retain(s));
+    clo->caps[0] = box;
+    scr_dgram_ls_add(&s->listening_ls, clo, NULL, true);
+    s->wait_listener = clo;
+  }
+  w->next = NULL;
+  if (s->wait_tail != NULL) s->wait_tail->next = w;
+  else s->wait_head = w;
+  s->wait_tail = w;
+}
+
+/* Drops the work a socket will never start, as Node's queue does when the
+ * bind fails or the socket closes. */
+static void scr_dgram_wait_abort(ScrDgramSocket *s) {
+  if (s->wait_listener != NULL) {
+    ScrClosure *taken = scr_dgram_ls_take(&s->listening_ls, s->wait_listener);
+    s->wait_listener = NULL;
+    scr_closure_release(taken);
+  }
+  scr_dgram_wait_clear(s);
+}
+
+static void scr_dgram_wait_clear(ScrDgramSocket *s) {
+  ScrDgramWait *w = s->wait_head;
+  s->wait_head = s->wait_tail = NULL;
+  while (w != NULL) {
+    ScrDgramWait *next = w->next;
+    w->next = NULL;
+    scr_dgram_wait_release(w);
+    w = next;
+  }
+}
+
+/* The completion Node's doSend posts: (null, bytes) or the failure on a plain
+ * nextTick. A failure without a callback is the deferred 'error' only where
+ * Node raises one (a resolver's failure); a blocked destination and a failed
+ * send answer nothing then. */
+static void scr_dgram_send_complete(ScrDgramSend *job, ScrDyn *err, size_t bytes, bool announce) {
+  if (err != NULL) {
+    char msg[256];
+    scr_dgram_lk_error_message(err, msg, sizeof msg);
+    if (job->callback == NULL) {
+      if (announce) scr_dgram_defer_lk_err(job->s, msg, err);
+      scr_dyn_release(err);
+    } else {
+      ScrDyn *args[1] = { err };
+      scr_dns_call_later(job->callback, args, 1, true);
+    }
+    return;
+  }
+  if (job->callback != NULL) {
+    ScrDyn *args[2] = { scr_dyn_new_null(), scr_dyn_new_num((double)bytes) };
+    scr_dns_call_later(job->callback, args, 2, true);
+  }
+}
+
+/* A failed send: the callback gets Node's Error, or nothing when Node answers
+ * nothing. */
+static void scr_dgram_send_fail(ScrDgramSend *job, const char *msg, bool announce) {
+  if (job->callback == NULL && !announce) return;
+  scr_dgram_send_complete(job, scr_dgram_send_error(msg), 0, announce);
+}
+
+/* The send stage: Node's doSend. `ip` is the answer the address stage got,
+ * NULL for a connected socket's send. */
+static void scr_dgram_send_deliver(ScrDgramSend *job, const char *ip) {
+  ScrDgramSocket *s = job->s;
+  if (s->closing || s->close_emitted || s->fd < 0) return;
+  struct sockaddr_storage sa;
+  socklen_t salen = sizeof sa;
+  if (ip != NULL) {
+    if (!scr_dgram_host_addr(s, ip, (uint16_t)(int)job->port, &sa, &salen)) {
+      char msg[192];
+      snprintf(msg, sizeof msg, "getaddrinfo ENOTFOUND %s", ip);
+      scr_dgram_send_fail(job, msg, true);
+      return;
+    }
+    /* sendBlockList: Node checks the looked-up destination address of a
+     * non-connected send (a connected send carries no address and is never
+     * gated). A blocked datagram never reaches the wire: the completion
+     * callback gets ERR_IP_BLOCKED, no-callback sends answer nothing. */
+    if (s->send_block_list != NULL) {
+      char blocked_ip[64];
+      scr_dgram_sockaddr_ip(&sa, blocked_ip, sizeof blocked_ip);
+      if (scr_dgram_send_blocked(s, blocked_ip, sa.ss_family == AF_INET6 ? 6 : 4)) {
+        if (job->callback != NULL)
+          scr_dgram_send_complete(job, scr_dgram_blocked_error(blocked_ip), 0, false);
+        scr_dgram_update_read(s);
+        return;
+      }
+    }
+  }
+  const ScrDyn *payload = job->payload;
+  const ScrBytes *view = payload->kind == SCR_DYN_BYTES ? payload->v.bytes : NULL;
+  SCR_BYTES_SNAPSHOT(view);
+  char *joined = NULL;
+  char *owned = NULL;
+  const char *data;
+  size_t len;
+  if (payload->kind == SCR_DYN_ARR) {
+    size_t total = 0;
+    for (size_t i = 0; i < payload->v.arr.len; i++) {
+      const ScrDyn *e = payload->v.arr.items[i];
+      total += e->kind == SCR_DYN_STR ? e->v.str->len : (size_t)scr_bytes_byte_len(e->v.bytes);
+    }
+    joined = malloc(total ? total : 1);
+    if (!joined) scr_dgram_oom();
+    size_t at = 0;
+    for (size_t i = 0; i < payload->v.arr.len; i++) {
+      const ScrDyn *e = payload->v.arr.items[i];
+      if (e->kind == SCR_DYN_STR) {
+        char *part_owned;
+        const char *part = scr_str_utf8(e->v.str, &part_owned);
+        memcpy(joined + at, part, e->v.str->len);
+        at += e->v.str->len;
+        scr_str_utf8_end(part_owned);
+      } else {
+        const ScrBytes *b = e->v.bytes;
+        SCR_BYTES_SNAPSHOT(b);
+        size_t n = (size_t)scr_bytes_byte_len(b);
+        if (n) memcpy(joined + at, b->data, n);
+        at += n;
+      }
+    }
+    data = joined;
+    len = total;
+  } else {
+    data = payload->kind == SCR_DYN_STR ? scr_str_utf8(payload->v.str, &owned)
+                                       : (const char *)view->data;
+    len = payload->kind == SCR_DYN_STR ? payload->v.str->len : (size_t)scr_bytes_byte_len(view);
+    if (job->sliced) {
+      data += job->offset;
+      len = job->length;
+    }
+  }
+  scr_dgram_register(s);
+  ssize_t sent = ip != NULL ? sendto(s->fd, data, len, 0, (struct sockaddr *)&sa, salen)
+                            : send(s->fd, data, len, 0);
+  int failure = sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR ? errno : 0;
+  scr_str_utf8_end(owned);
+  free(joined);
+  if (failure != 0) {
+    const char *code = scr_dgram_errname(failure);
+    char msg[192];
+    char shown[64] = "";
+    if (ip != NULL) scr_dgram_sockaddr_ip(&sa, shown, sizeof shown);
+    snprintf(msg, sizeof msg, "send %s %s:%d", code, shown, (int)job->port);
+    /* A connected send names no address ("send ECONNREFUSED"): cut the
+     * message after the code (one format string keeps the unit's constant
+     * data unchanged). */
+    if (ip == NULL) msg[5 + strlen(code)] = '\0';
+    scr_dgram_update_read(s);
+    scr_dgram_send_fail(job, msg, false);
+    return;
+  }
+  scr_dgram_update_read(s);
+  scr_dgram_send_complete(job, NULL, len, true);
+}
+
+/* The answer of a literal address: Node's nextTick from the handle's
+ * lookup. */
+static void scr_dgram_send_ip_tick(ScrClosure *self) {
+  ScrDgramSend *job = (ScrDgramSend *)scr_box_get_ref(self->caps[0]);
+  scr_dgram_send_deliver(job, job->host->data);
+  scr_dgram_send_release(job);
+}
+
+/* The name's answer waits for the next dispatch: Node completes a
+ * dns.lookup from the threadpool, so the answer never lands in the turn the
+ * send ran in — that turn's microtasks come first. */
+static void scr_dgram_send_names(void) {
+  ScrDgramSend *job = scr_dgram_name_head;
+  scr_dgram_name_head = scr_dgram_name_tail = NULL;
+  while (job != NULL) {
+    ScrDgramSend *next = job->next;
+    job->next = NULL;
+    if (job->failed != NULL) {
+      scr_dgram_send_complete(job, scr_dgram_send_error(job->failed), 0, true);
+    } else {
+      scr_dgram_send_deliver(job, job->resolved->data);
+    }
+    scr_dgram_send_release(job);
+    job = next;
+  }
+}
+
+/* Resolves a name the way dns.lookup does — getaddrinfo now, the answer at a
+ * later dispatch — and parks the job until then. */
+static void scr_dgram_send_resolve_name(ScrDgramSocket *s, ScrDgramSend *job, const char *host) {
+  struct addrinfo hints;
+  memset(&hints, 0, sizeof hints);
+  hints.ai_family = s->v6 ? AF_INET6 : AF_INET;
+  hints.ai_socktype = SOCK_DGRAM;
+  struct addrinfo *res = NULL;
+  int rc = getaddrinfo(host, NULL, &hints, &res);
+  if (rc == 0 && res != NULL) {
+    char ip[64] = "";
+    void *addr = hints.ai_family == AF_INET6
+                     ? (void *)&((struct sockaddr_in6 *)res->ai_addr)->sin6_addr
+                     : (void *)&((struct sockaddr_in *)res->ai_addr)->sin_addr;
+    inet_ntop(hints.ai_family, addr, ip, sizeof ip);
+    job->resolved = scr_str_new(ip, strlen(ip));
+  } else {
+    const char *code =
+        (rc == EAI_NONAME
+#ifdef EAI_NODATA
+         || rc == EAI_NODATA
+#endif
+         )
+            ? "ENOTFOUND"
+        : rc == EAI_AGAIN ? "EAI_AGAIN"
+                          : "EAI_FAIL";
+    size_t cap = strlen(host) + 32;
+    job->failed = malloc(cap);
+    if (!job->failed) scr_dgram_oom();
+    snprintf(job->failed, cap, "getaddrinfo %s %s", code, host);
+  }
+  if (res != NULL) freeaddrinfo(res);
+  job->next = NULL;
+  if (scr_dgram_name_tail != NULL) scr_dgram_name_tail->next = job;
+  else scr_dgram_name_head = job;
+  scr_dgram_name_tail = job;
+}
+
+/* The program's own resolver answered: Node's afterDns. A failure keeps the
+ * program's error object — Node hands it to the callback unchanged, and does
+ * so even when the socket was closed meanwhile. */
+static ScrDyn *scr_dgram_send_lk_cb(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
+  ScrDgramSend *job = (ScrDgramSend *)scr_box_get_ref(clo->caps[0]);
+  if (job->settled) {
+    scr_dgram_send_release(job);
+    return scr_dyn_retain(scr_dyn_undefined());
+  }
+  job->settled = true;
+  const ScrDyn *err = argc > 0 ? args[0] : NULL;
+  const ScrDyn *ip = argc > 1 ? args[1] : NULL;
+  bool failed = err != NULL && err->kind != SCR_DYN_UNDEF && err->kind != SCR_DYN_NULL &&
+                !(err->kind == SCR_DYN_BOOL && !err->v.b);
+  if (failed) {
+    scr_dgram_send_complete(job, scr_dyn_retain((ScrDyn *)err), 0, true);
+  } else if (ip == NULL || ip->kind != SCR_DYN_STR || ip->v.str->len == 0) {
+    char msg[192];
+    snprintf(msg, sizeof msg, "getaddrinfo ENOTFOUND %s", job->host->data);
+    scr_dgram_send_fail(job, msg, true);
+  } else {
+    scr_dgram_send_deliver(job, ip->v.str->data);
+  }
+  scr_dgram_send_release(job);
+  return scr_dyn_retain(scr_dyn_undefined());
+}
+
+/* The address stage: Node's `state.handle.lookup(address, afterDns)`. A
+ * literal of the socket's family answers on the next tick; anything else,
+ * "localhost" included, goes where Node's dns.lookup would. */
+static void scr_dgram_send_lookup(ScrDgramSocket *s, ScrDgramSend *job) {
+  if (job->host == NULL) {
+    scr_dgram_send_deliver(job, NULL);
+    scr_dgram_send_release(job);
+    return;
+  }
+  if (s->lookup != NULL) {
+    ScrClosure *clo = scr_closure_new(NULL, 1);
+    ScrBox *box = scr_box_new_obj(&scr_dgram_send_retain_v, &scr_dgram_send_release_v, NULL);
+    scr_box_set_ref(box, job);
+    clo->caps[0] = box;
+    ScrDyn *cb = scr_dyn_new_func(clo, &scr_dgram_send_lk_cb, 2, "(err, ip)", "lookupCallback");
+    ScrStr *text = scr_str_retain(job->host);
+    ScrDyn *args[3] = { scr_dyn_new_str(text), scr_dyn_new_num(s->v6 ? 6 : 4), cb };
+    ScrDyn *r = scr_dyn_call(s->lookup, args, 3, "lookup");
+    scr_dyn_release(r);
+    for (size_t i = 0; i < 3; i++) scr_dyn_release(args[i]);
+    scr_str_release(text);
+    return;
+  }
+  if (scr_dgram_numeric_host(s, job->host->data)) {
+    ScrClosure *clo = scr_closure_new((void *)&scr_dgram_send_ip_tick, 1);
+    ScrBox *box = scr_box_new_obj(&scr_dgram_send_retain_v, &scr_dgram_send_release_v, NULL);
+    scr_box_set_ref(box, job);
+    clo->caps[0] = box;
+    scr_next_tick(clo);
+    return;
+  }
+  scr_dgram_send_resolve_name(s, job, job->host->data);
+}
+
+/* Node's send: a socket that has not finished binding holds the send until
+ * the bind's 'listening'. Consumes the job's reference. */
+static void scr_dgram_send_begin(ScrDgramSocket *s, ScrDgramSend *job) {
+  if (!s->bound) {
+    ScrDgramWait *w = scr_dgram_wait_new(s, SCR_DGRAM_WAIT_SEND);
+    w->send = job;
+    scr_dgram_wait_push(s, w);
+    scr_dgram_bind_begin(s);
+    return;
+  }
+  scr_dgram_send_lookup(s, job);
+}
+
+/* The ladder's send: Node's healthCheck, then one datagram — to the connected
+ * peer when host is NULL, else to host:port (an empty host is Node's
+ * 127.0.0.1). A completion callback gets (null, bytes) or the failure instead
+ * of an 'error' event; without one a failure is the deferred 'error'. */
+static void scr_dgram_send_out(ScrDgramSocket *s, const ScrDyn *payload, size_t offset,
+                               size_t length, bool sliced, double port, const ScrStr *host,
+                               const ScrDyn *callback) {
   if (s->closing || s->close_emitted) {
     scr_dgram_throw("Not running");
     return;
   }
-  bool has_cb = callback != NULL && callback->kind == SCR_DYN_FUNC;
-  char msg[192];
-  msg[0] = '\0';
-  struct sockaddr_storage sa;
-  socklen_t salen = sizeof sa;
-  const char *h =
-      host == NULL ? NULL : host->len > 0 ? host->data : (s->v6 ? "::1" : "127.0.0.1");
-  if (h != NULL && s->lookup != NULL && !s->lookup_ready) {
-    ScrDgramLkJob *job = calloc(1, sizeof *job);
-    if (!job) scr_dgram_oom();
-    job->op = SCR_DGRAM_LK_SEND_DYN;
-    job->address = strdup(h);
-    if (!job->address) scr_dgram_oom();
-    job->port = port;
-    job->data = malloc(len == 0 ? 1 : len);
-    if (!job->data) scr_dgram_oom();
-    if (len != 0) memcpy(job->data, data, len);
-    job->len = len;
-    if (has_cb) job->send_cb = scr_dyn_retain((ScrDyn *)callback);
-    scr_dgram_lk_start(s, job);
-    return;
+  ScrStr *target = NULL;
+  if (host != NULL && host->len == 0) {
+    const char *loopback = s->v6 ? "::1" : "127.0.0.1";
+    target = scr_str_new(loopback, strlen(loopback));
+    host = target;
   }
-  if (h != NULL && !scr_dgram_host_addr(s, h, (uint16_t)(int)port, &sa, &salen)) {
-    snprintf(msg, sizeof msg, "getaddrinfo ENOTFOUND %s", h);
+  if (s->connected) {
+    ScrDgramSend job;
+    memset(&job, 0, sizeof job);
+    job.s = s;
+    job.payload = (ScrDyn *)payload;
+    job.sliced = sliced;
+    job.offset = offset;
+    job.length = length;
+    if (callback != NULL && callback->kind == SCR_DYN_FUNC) job.callback = (ScrDyn *)callback;
+    scr_dgram_send_deliver(&job, NULL);
   } else {
-    /* The kernel bind behind Node's send-before-bind: a blocked send
-     * returns with the socket really bound (address(), 'listening' and
-     * receiving all hold). */
-    if (!scr_dgram_bind_wildcard(s)) return;
-    scr_dgram_register(s); /* an open sender holds the loop, like Node */
-    /* sendBlockList: Node checks the looked-up destination address of a
-     * non-connected send (a connected send carries no address and is
-     * never gated). A blocked datagram never reaches the wire: the
-     * completion callback gets ERR_IP_BLOCKED, no-callback sends answer
-     * nothing. */
-    char blocked_ip[64];
-    blocked_ip[0] = '\0';
-    bool blocked = false;
-    if (h != NULL && s->send_block_list != NULL) {
-      scr_dgram_sockaddr_ip(&sa, blocked_ip, sizeof blocked_ip);
-      blocked = scr_dgram_send_blocked(s, blocked_ip, sa.ss_family == AF_INET6 ? 6 : 4);
-    }
-    if (blocked) {
-      if (has_cb) {
-        ScrDyn *arg = scr_dgram_blocked_error(blocked_ip);
-        scr_dns_call_later(callback, &arg, 1, false);
-      }
-      scr_dgram_update_read(s);
-      return;
-    }
-    ssize_t sent = h != NULL ? sendto(s->fd, data, len, 0, (struct sockaddr *)&sa, salen)
-                             : send(s->fd, data, len, 0);
-    if (sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-      const char *code = scr_dgram_errname(errno);
-      char ip[64] = "";
-      if (h != NULL) scr_dgram_sockaddr_ip(&sa, ip, sizeof ip);
-      snprintf(msg, sizeof msg, "send %s %s:%d", code, ip, (int)port);
-      /* A connected send names no address ("send ECONNREFUSED"): cut the
-       * message after the code (one format string keeps the unit's
-       * constant data unchanged). */
-      if (h == NULL) msg[5 + strlen(code)] = '\0';
-    }
-    scr_dgram_update_read(s);
+    scr_dgram_send_begin(
+        s, scr_dgram_send_new(s, payload, offset, length, sliced, port, host, callback));
   }
-  if (!has_cb) {
-    if (msg[0] != '\0') scr_dgram_defer_err(s, msg);
-    return;
-  }
-  if (msg[0] != '\0') {
-    ScrDyn *args[1] = { scr_dgram_send_error(msg) };
-    scr_dns_call_later(callback, args, 1, false);
-  } else {
-    ScrDyn *args[2] = { scr_dyn_new_null(), scr_dyn_new_num((double)len) };
-    scr_dns_call_later(callback, args, 2, false);
-  }
+  scr_str_release(target);
 }
 
 void scr_dgram_send_chk(ScrDgramSocket *s, const ScrDyn *buffer, const ScrDyn *a1,
@@ -3904,61 +4411,14 @@ void scr_dgram_send_chk(ScrDgramSocket *s, const ScrDyn *buffer, const ScrDyn *a
     scr_dyn_arg_type_fail("address", "of type string", address);
     return;
   }
-  /* The payload: a list concatenates into one datagram (sendmsg's
-   * gather), a slice narrows the single payload. */
-  char *joined = NULL;
-  char *owned = NULL;
-  const char *data;
-  size_t datalen;
-  if (buffer->kind == SCR_DYN_ARR) {
-    size_t total = 0;
-    for (size_t i = 0; i < buffer->v.arr.len; i++) {
-      const ScrDyn *e = buffer->v.arr.items[i];
-      total += e->kind == SCR_DYN_STR ? e->v.str->len : (size_t)scr_bytes_byte_len(e->v.bytes);
-    }
-    joined = malloc(total ? total : 1);
-    if (!joined) scr_dgram_oom();
-    size_t at = 0;
-    for (size_t i = 0; i < buffer->v.arr.len; i++) {
-      const ScrDyn *e = buffer->v.arr.items[i];
-      if (e->kind == SCR_DYN_STR) {
-        char *part_owned;
-        const char *part = scr_str_utf8(e->v.str, &part_owned);
-        memcpy(joined + at, part, e->v.str->len);
-        at += e->v.str->len;
-        scr_str_utf8_end(part_owned);
-      } else {
-        const ScrBytes *b = e->v.bytes;
-        SCR_BYTES_SNAPSHOT(b);
-        size_t n = (size_t)scr_bytes_byte_len(b);
-        if (n) memcpy(joined + at, b->data, n);
-        at += n;
-      }
-    }
-    data = joined;
-    datalen = total;
-  } else {
-    const ScrBytes *byte_input = buffer->kind == SCR_DYN_BYTES ? buffer->v.bytes : NULL;
-    SCR_BYTES_SNAPSHOT(byte_input);
-    data = buffer->kind == SCR_DYN_STR ? scr_str_utf8(buffer->v.str, &owned)
-                                       : (const char *)byte_input->data;
-    datalen = buffer->kind == SCR_DYN_STR ? buffer->v.str->len
-                                          : (size_t)scr_bytes_byte_len(buffer->v.bytes);
-    if (sliced) {
-      data += slice_off;
-      datalen = slice_len;
-    }
-  }
-  if (connected) {
-    scr_dgram_send_out(s, data, datalen, 0, NULL, callback);
-  } else {
-    ScrStr *host = address->kind == SCR_DYN_STR ? scr_str_retain(address->v.str)
-                                                : scr_str_new("127.0.0.1", 9);
-    scr_dgram_send_out(s, data, datalen, portnum, host, callback);
+  if (!connected && address->kind != SCR_DYN_STR) {
+    ScrStr *host = scr_str_new(s->v6 ? "::1" : "127.0.0.1", s->v6 ? 3 : 9);
+    scr_dgram_send_out(s, buffer, slice_off, slice_len, sliced, portnum, host, callback);
     scr_str_release(host);
+    return;
   }
-  scr_str_utf8_end(owned);
-  free(joined);
+  scr_dgram_send_out(s, buffer, slice_off, slice_len, sliced, connected ? 0 : portnum,
+                     connected ? NULL : address->v.str, callback);
 }
 
 /* The read arming for the checked-dynamic unit (scr_dgram_dyn.c), after

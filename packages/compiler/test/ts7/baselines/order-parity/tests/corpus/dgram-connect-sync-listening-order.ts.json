@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/dgram-connect-sync-listening-order.ts"
+ ],
+ "diags": []
+}

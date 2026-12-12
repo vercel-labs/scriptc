@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/dgram-send-close-cancels-tick.ts"
+ ],
+ "diags": []
+}

@@ -2798,6 +2798,22 @@ static bool scr_worker_options_supported(ScrDyn *options) {
   return true;
 }
 
+/* The 'worker' process event: Node queues process.emit('worker', this) on
+ * the nextTick queue at the end of the constructor, so the delivery runs in
+ * the AsyncLocalStorage store active at construction. */
+static void scr_worker_notify_tick(ScrClosure *self) {
+  ScrDyn *handle = scr_box_get_ref(self->caps[0]);
+  scr_process_emit_worker(handle);
+  scr_dyn_release(handle);
+}
+
+static void scr_worker_notify_created(ScrDyn *handle) {
+  ScrClosure *tick = scr_closure_new((void *)&scr_worker_notify_tick, 1);
+  tick->caps[0] = scr_box_new_obj(scr_dyn_retain_v, scr_dyn_release_v, NULL);
+  scr_box_set_ref(tick->caps[0], scr_dyn_retain(handle));
+  scr_next_tick(tick);
+}
+
 static ScrDyn *scr_worker_new_options(double root, ScrStr *filename, ScrDyn *options) {
   if (!scr_worker_events_install()) return NULL;
   /* Node's constructor converts options.argv with String() first and then
@@ -2908,6 +2924,7 @@ static ScrDyn *scr_worker_new_options(double root, ScrStr *filename, ScrDyn *opt
   view->next = scr_worker_views;
   scr_worker_views = view;
   handle = scr_dyn_new_handle(view, SCR_DYNH_WORKER);
+  scr_worker_notify_created(handle);
 done:
   scr_arr_release(arguments);
   scr_worker_options_release(&read);

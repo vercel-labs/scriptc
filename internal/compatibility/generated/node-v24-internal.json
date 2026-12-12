@@ -86506,6 +86506,9 @@
           "tests/corpus/process-versions-storage.ts",
           "tests/corpus/process-warning-events.cjs",
           "tests/corpus/process-warning-trace-flags.ts",
+          "tests/corpus/process-worker-event-nested.ts",
+          "tests/corpus/process-worker-event-untyped.mjs",
+          "tests/corpus/process-worker-event.ts",
           "tests/corpus/process-write-dynamic-chunks.ts",
           "tests/corpus/stdio-values.mjs",
           "tests/corpus/stdio-write-errors.mjs",
@@ -86891,10 +86894,12 @@
       "anchor": "event-worker",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
+        "status": "supported",
         "evidence": "compiler-feature:process.'worker'",
         "tests": [
-          "tests/diagnostics/compat-absent-node-apis.ts"
+          "tests/corpus/process-worker-event.ts",
+          "tests/corpus/process-worker-event-untyped.mjs",
+          "tests/corpus/process-worker-event-nested.ts"
         ]
       },
       "anchorSource": "exact"

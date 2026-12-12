@@ -72,6 +72,7 @@ import { refuseCallbackThis } from "../callback-arg.js";
 const DISPATCHED_PROCESS_EVENTS: ReadonlySet<string> = new Set([
   "uncaughtException",
   "uncaughtExceptionMonitor",
+  "worker",
 ]);
 
 /** The process events whose emit a checked-dynamic dispatch cannot reproduce
@@ -3770,6 +3771,30 @@ export function lowerProcessMethodCall(
         kind: "libCall",
         fn: event === "message" ? "process.onMessage" : "process.onDisconnect",
         args: [callback, boolLit(member === "once", loc)],
+        type: VOID,
+        loc,
+      };
+    }
+    if (event === "worker") {
+      if (isPrepend) {
+        lowerer.noLowering(
+          'process.prependListener("worker", ...)',
+          call,
+          "prependListener is supported for signals, 'exit', and 'uncaughtException' (register 'worker' with on/once)",
+        );
+      }
+      if (!resultIsDiscarded(call)) {
+        lowerer.unsupported(
+          "SC1090",
+          call,
+          "chaining process worker listener registration (the result is void here — register each listener as its own statement)",
+        );
+      }
+      const cb = lowerDiagnosticsSubscriber(lowerer, call.arguments.nodes[1]!);
+      return {
+        kind: "libCall",
+        fn: isOff ? "process.offWorker" : "process.onWorker",
+        args: isOff ? [cb] : [cb, boolLit(member === "once", loc)],
         type: VOID,
         loc,
       };

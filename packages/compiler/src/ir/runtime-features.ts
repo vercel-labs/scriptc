@@ -146,6 +146,8 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "process.onUncaughtException",
   "process.prependUncaughtException",
   "process.onUnhandledRejection",
+  "process.onWorker",
+  "process.offWorker",
   // The process listener introspection entry points live in this unit (they
   // dispatch to scr_events.c's signal/exit registries and these families);
   // naming one links both units so the calls need no weak references.

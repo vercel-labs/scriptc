@@ -2442,6 +2442,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "process.offRejectionHandled": "scr_process_off_rejection_handled",
   "process.onMultipleResolves": "scr_process_on_multiple_resolves",
   "process.offMultipleResolves": "scr_process_off_multiple_resolves",
+  "process.onWorker": "scr_process_on_worker",
+  "process.offWorker": "scr_process_off_worker",
   // process listeners introspection: the entry points live in
   // scr_async_dyn.c and compose its families with scr_events.c's signal and
   // exit registries.

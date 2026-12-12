@@ -747,11 +747,13 @@ const DYN_READ_ONLY = new Set<IrLibFn>([
   "process.offUncaughtException",
   "process.offUnhandledRejection",
   "process.offWarning",
+  "process.offWorker",
   "process.onRejectionHandled",
   "process.onSignal",
   "process.onUncaughtException",
   "process.onUnhandledRejection",
   "process.onWarning",
+  "process.onWorker",
   // A record link keeps and answers native records (record-links.ts).
   "record.link",
   "record.linkIs",

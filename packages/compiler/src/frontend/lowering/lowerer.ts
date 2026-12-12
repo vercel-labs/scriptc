@@ -3821,6 +3821,9 @@ export class Lowerer {
    * (bigint selects the member table at run time), so a binding initialized
    * with one holds the box instead of the checker's static stats union. */
   readonly dynStatCalls = new Set<ts.Node>();
+  /** readline Interface `getPrompt()` calls: Node answers the stored prompt
+   * value itself, so a binding initialized with one holds that value. */
+  readonly dynPromptReads = new Set<ts.Node>();
   /** Object-literal GENERIC methods (`{ m<T>(x: T) {...} }`), interned by
    * their function-like node — instances ride the same monomorphization
    * queue (objLitGenericFnInfoOf). */
@@ -7453,6 +7456,7 @@ export class Lowerer {
       checkedTable("preservedLayoutTypes", () => this.preservedLayoutTypes.size),
       checkedTable("layoutKeptNodes", () => this.layoutKeptNodes.size),
       checkedTable("dynStatCalls", () => this.dynStatCalls.size),
+      checkedTable("dynPromptReads", () => this.dynPromptReads.size),
       checkedTable("boundAliasInstances", () => this.boundAliasInstances.size),
       checkedTable("pinnedTypeParams", () => this.pinnedTypeParams.length),
       checkedTable("castGlobalAliases", () => this.castGlobalAliases.size),

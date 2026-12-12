@@ -134,7 +134,11 @@ import { InternalCompilerError } from "../../errors.js";
  * explicit resource management, and blocked-binding poisoning. */
 import { isWebStreamValueInJavaScript, typeInvolvesWebStream } from "./builtins/web-streams-dyn.js";
 import * as ts from "../ts7/adapter.js";
-import { withoutParentheses, withoutParenthesesTypeWrappers } from "../outer-expressions.js";
+import {
+  withoutParentheses,
+  withoutParenthesesNonNull,
+  withoutParenthesesTypeWrappers,
+} from "../outer-expressions.js";
 import { isVoidLiteralCast } from "../js-void-initializers.js";
 import { lowerOptionalIndex } from "./undefined-index.js";
 import {
@@ -8790,6 +8794,15 @@ export function lowerVarDecl(
       lowerer.dynStatCalls.has(withoutParentheses(decl.initializer))
     )
       g.type = DYN;
+    if (
+      !decl.type &&
+      !hasJsTypeAnnotation(decl) &&
+      raw.type.kind === "dyn" &&
+      lowerer.dynPromptReads.has(withoutParenthesesNonNull(decl.initializer))
+    ) {
+      g.type = DYN;
+      if (declSymbol !== undefined) lowerer.jsWidenedBindings.add(declSymbol);
+    }
     g.type = inferredOptionalRecordType(lowerer, decl, g.type, raw.type);
     // A module const keeps its initializer's record or array layout, as a
     // function's const does (keepsInitializerLayout). An annotated module
@@ -9169,6 +9182,15 @@ export function lowerVarDecl(
     lowerer.dynStatCalls.has(withoutParentheses(decl.initializer))
   )
     type = DYN;
+  if (
+    !decl.type &&
+    !hasJsTypeAnnotation(decl) &&
+    init.type.kind === "dyn" &&
+    lowerer.dynPromptReads.has(withoutParenthesesNonNull(decl.initializer))
+  ) {
+    type = DYN;
+    if (declSymbol !== undefined) lowerer.jsWidenedBindings.add(declSymbol);
+  }
   if (
     isJsSourceFile(ts.getSourceFileOfNode(decl)) &&
     !decl.type &&

@@ -207,6 +207,8 @@ export interface CcOptions {
   /** A kept-source read of a record-to-record conversion: compiles
    * scr_record_source_get.c. */
   recordSourceGet?: boolean;
+  /** Code-point and raw-byte string operations (scr_str_cp.c). */
+  stringCodepoints?: boolean;
   /** A join of an array of strings: compiles scr_arr_join_str.c. */
   arrJoinStr?: boolean;
   /** events.once with options (events.onceSignal): compiles
@@ -610,6 +612,8 @@ export interface LibArchiveOptions {
   /** See CcOptions.recordSourceGet: the kept-source read of a
    * record-to-record conversion (scr_record_source_get.c). */
   recordSourceGet?: boolean;
+  /** Code-point and raw-byte string operations (scr_str_cp.c). */
+  stringCodepoints?: boolean;
   /** See CcOptions.arrJoinStr: the join of an array of strings
    * (scr_arr_join_str.c). */
   arrJoinStr?: boolean;

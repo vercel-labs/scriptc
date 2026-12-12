@@ -163,6 +163,27 @@ Each capability is a feature group. A module declares the groups it uses, and th
 
 The format declares `workers` and `library-mode`, but the first external format version refuses both with `SC3014` until their surfaces are audited for input that did not come from the compiler's own frontend.
 
+## Code-point and raw-byte string helpers
+
+Twelve additive `core-static` `libCall`s serve producers whose strings are UTF-8 code-point based rather than JavaScript's UTF-16 units. Out-of-range reads answer the documented sentinel and never trap.
+
+| `libCall` | Semantics |
+| --- | --- |
+| `str.cmpBytes(string, string)` | Unsigned byte lexicographic compare: `-1`, `0`, `1`. |
+| `str.cpLen(string)` | Unicode code-point count. |
+| `str.cpAtIndex(string, i)` | The one-code-point substring at code-point index `i`, or `""`. |
+| `str.cpCodeAtIndex(string, i)` | The scalar value at code-point index `i`, or `-1`. |
+| `str.cpSlice(string, start, end)` | Code-point slice clamped to `[0, cpLen]`. |
+| `str.cpIndexOf(string, needle, from)` | First code-point index of `needle` at or after `from`, or `-1`. |
+| `str.fromCodePoint(code)` | One scalar as UTF-8; `""` outside the range or in the surrogate block. |
+| `str.byteAt(string, i)` | Unsigned byte at offset `i`, or `-1`. |
+| `str.byteSlice(string, start, end)` | Raw byte slice, clamped; never substitutes `U+FFFD`. |
+| `str.runeAtByte(string, b)` | Go `utf8.DecodeRuneInString`: `(rune << 3) \| width`, `(0xFFFD << 3) \| 1` for invalid bytes, `0` out of range. |
+| `str.fromBytesRaw(bytes<u8>)` | Raw byte copy into a string (Go `string([]byte)`). |
+| `str.toBytesRaw(string)` | Raw byte copy into a fresh `bytes<u8>` (Go `[]byte(string)`). |
+
+The runtime unit is optional: a module that calls none of them links none of `scr_str_cp.c`.
+
 ## Fail closed
 
 Validation rejects what it cannot prove safe rather than guessing. Unknown fields, unknown discriminants, and unknown names are errors with an IR path. A feature that is not declared in `capabilities` is an error. Constructs that only the compiler's own lowering may produce, and constructs that would read files or bind symbols on the build host, are refused with `SC3014`.

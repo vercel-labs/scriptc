@@ -2398,27 +2398,40 @@ ScrArr *scr_regex_split(ScrStr *s, ScrRegex *re) {
  * receiver is BORROWED; the result is a fresh +1 string. */
 
 /* Decode the code point at p (well-formed UTF-8); *adv gets the length. */
-static uint32_t scr_case_decode(const char *p, size_t *adv) {
+/* Decode the code point at p within n bytes. A raw byte string can hold a
+ * truncated sequence; never read past it, and treat a non-scalar as its
+ * lead byte (matching scr_string.c's decoder). */
+static uint32_t scr_case_decode(const char *p, size_t n, size_t *adv) {
   unsigned char c = (unsigned char)p[0];
-  if (c < 0x80) {
+  if (c < 0xC2) {
     *adv = 1;
     return c;
   }
-  if (c < 0xE0) {
+  #define SCR_CASE_CONT(x) (((unsigned char)(x) & 0xC0u) == 0x80u)
+  if (c < 0xE0 && n >= 2 && SCR_CASE_CONT(p[1])) {
     *adv = 2;
     return ((uint32_t)(c & 0x1F) << 6) | ((unsigned char)p[1] & 0x3F);
   }
-  if (c < 0xF0) {
+  if (c < 0xF0 && n >= 3 && SCR_CASE_CONT(p[1]) && SCR_CASE_CONT(p[2])) {
     *adv = 3;
     return ((uint32_t)(c & 0x0F) << 12) |
            ((uint32_t)((unsigned char)p[1] & 0x3F) << 6) |
            ((unsigned char)p[2] & 0x3F);
   }
-  *adv = 4;
-  return ((uint32_t)(c & 0x07) << 18) |
-         ((uint32_t)((unsigned char)p[1] & 0x3F) << 12) |
-         ((uint32_t)((unsigned char)p[2] & 0x3F) << 6) |
-         ((unsigned char)p[3] & 0x3F);
+  if (c >= 0xF0 && n >= 4 && SCR_CASE_CONT(p[1]) && SCR_CASE_CONT(p[2]) &&
+      SCR_CASE_CONT(p[3])) {
+    uint32_t cp = ((uint32_t)(c & 0x07) << 18) |
+                  ((uint32_t)((unsigned char)p[1] & 0x3F) << 12) |
+                  ((uint32_t)((unsigned char)p[2] & 0x3F) << 6) |
+                  ((unsigned char)p[3] & 0x3F);
+    if (cp <= 0x10FFFFu) {
+      *adv = 4;
+      return cp;
+    }
+  }
+  #undef SCR_CASE_CONT
+  *adv = 1;
+  return c;
 }
 
 /* Step back one code point from *off (> 0) and decode it. */
@@ -2429,7 +2442,7 @@ static uint32_t scr_case_prev(const ScrStr *s, size_t *off) {
   } while (i > 0 && ((unsigned char)s->data[i] & 0xC0) == 0x80);
   *off = i;
   size_t adv;
-  return scr_case_decode(s->data + i, &adv);
+  return scr_case_decode(s->data + i, s->len - i, &adv);
 }
 
 /* Unicode Final_Sigma: Σ is preceded by a cased letter (after skipping
@@ -2449,7 +2462,7 @@ static bool scr_final_sigma(const ScrStr *s, size_t sigma_off, size_t next_off) 
   for (;;) {
     if (k >= s->len) return true;
     size_t adv;
-    c1 = scr_case_decode(s->data + k, &adv);
+    c1 = scr_case_decode(s->data + k, s->len - k, &adv);
     k += adv;
     if (!lre_is_case_ignorable(c1)) break;
   }
@@ -2542,7 +2555,7 @@ static ScrStr *scr_str_case_conv(const ScrStr *s, int to_lower) {
       continue;
     }
     size_t adv;
-    uint32_t c = scr_case_decode(s->data + i, &adv);
+    uint32_t c = scr_case_decode(s->data + i, s->len - i, &adv);
     int l;
     if (c == 0x3a3 && to_lower && scr_final_sigma(s, i, i + adv)) {
       res[0] = 0x3c2; /* final sigma */
@@ -2928,7 +2941,7 @@ static unsigned scr_nqc_class(uint32_t c, UnicodeNormalizationEnum mode) {
 static void scr_nqc_segment(ScrJsonBuf *b, const char *data, size_t from, size_t to,
                             UnicodeNormalizationEnum mode) {
   size_t first_step;
-  uint32_t first = scr_case_decode(data + from, &first_step);
+  uint32_t first = scr_case_decode(data + from, to - from, &first_step);
   if (first_step == to - from && scr_nqc) {
     /* One code point (a precomposed letter between inert ones): its
      * normalized bytes repeat, so they are kept per form. */
@@ -2961,7 +2974,7 @@ static void scr_nqc_segment(ScrJsonBuf *b, const char *data, size_t from, size_t
   int length = 0;
   for (size_t offset = from; offset < to;) {
     size_t step;
-    input[length++] = scr_case_decode(data + offset, &step);
+    input[length++] = scr_case_decode(data + offset, to - offset, &step);
     offset += step;
   }
   uint32_t *output = NULL;
@@ -2993,7 +3006,7 @@ ScrStr *scr_str_normalize(const ScrStr *s, const ScrStr *form) {
       continue;
     }
     size_t step;
-    uint32_t c = scr_case_decode(s->data + offset, &step);
+    uint32_t c = scr_case_decode(s->data + offset, s->len - offset, &step);
     offset += step;
     if (!(scr_nqc_class(c, mode) & 1)) {
       inert = false;
@@ -3015,7 +3028,10 @@ ScrStr *scr_str_normalize(const ScrStr *s, const ScrStr *form) {
     unsigned char lead = (unsigned char)s->data[offset];
     size_t step = 1;
     unsigned kind = 3;
-    if (lead >= 0x80) kind = scr_nqc_class(scr_case_decode(s->data + offset, &step), mode);
+    if (lead >= 0x80) {
+      uint32_t c = scr_case_decode(s->data + offset, s->len - offset, &step);
+      kind = scr_nqc_class(c, mode);
+    }
     if (kind & 1) {
       if (!plain) {
         scr_nqc_segment(&buffer, s->data, seg, offset, mode);
@@ -3416,21 +3432,6 @@ ScrRegex *scr_regex_new(ScrStr *pattern, ScrStr *flags) {
   return re;
 }
 
-/* Decode the code point or lone surrogate at p (canonical WTF-8 by the
- * string invariant); *adv gets the byte length of the sequence. */
-static uint32_t scr_re_utf8_decode(const char *p, size_t *adv) {
-  unsigned char c = (unsigned char)p[0];
-  if (c < 0x80) { *adv = 1; return c; }
-  if (c < 0xE0) { *adv = 2; return ((uint32_t)(c & 0x1F) << 6) | ((unsigned char)p[1] & 0x3F); }
-  if (c < 0xF0) {
-    *adv = 3;
-    return ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)((unsigned char)p[1] & 0x3F) << 6) | ((unsigned char)p[2] & 0x3F);
-  }
-  *adv = 4;
-  return ((uint32_t)(c & 0x07) << 18) | ((uint32_t)((unsigned char)p[1] & 0x3F) << 12) |
-         ((uint32_t)((unsigned char)p[2] & 0x3F) << 6) | ((unsigned char)p[3] & 0x3F);
-}
-
 /* ── RegExp.escape ────────────────────────────────────────────────────
  * ECMA-262 (ES2025) RegExp.escape over the UTF-8 storage. Per-code-point
  * EncodeForRegExpEscape: a LEADING ASCII letter/digit hex-escapes (so a
@@ -3495,7 +3496,9 @@ ScrStr *scr_regexp_escape(ScrStr *s) {
   bool first = true;
   for (size_t i = 0; i < s->len;) {
     size_t adv;
-    uint32_t cp = scr_re_utf8_decode(s->data + i, &adv);
+    /* Bound the decode by the remaining bytes: a raw byte string can end
+     * in a truncated sequence, which decodes as its lead byte alone. */
+    uint32_t cp = scr_case_decode(s->data + i, s->len - i, &adv);
     out_len += scr_regexp_escape_len(cp, first, adv);
     first = false;
     i += adv;
@@ -3506,7 +3509,7 @@ ScrStr *scr_regexp_escape(ScrStr *s) {
   first = true;
   for (size_t i = 0; i < s->len;) {
     size_t adv;
-    uint32_t cp = scr_re_utf8_decode(s->data + i, &adv);
+    uint32_t cp = scr_case_decode(s->data + i, s->len - i, &adv);
     size_t enc = scr_regexp_escape_len(cp, first, adv);
     if (enc == adv) { /* pass-through: an escape's length never matches raw */
       memcpy(w, s->data + i, adv);

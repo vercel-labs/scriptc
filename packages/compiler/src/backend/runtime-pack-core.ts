@@ -120,6 +120,7 @@ export interface RuntimeFeatureSet extends NativeLinkFeatures {
   genBind: boolean;
   genReceiver: boolean;
   recordSourceGet: boolean;
+  stringCodepoints: boolean;
   arrJoinStr: boolean;
   eventsOnceSignal: boolean;
   mime: boolean;
@@ -434,6 +435,7 @@ export function effectiveRuntimeFeatures(
     genBind: features.genBind === true,
     genReceiver: features.genReceiver === true,
     recordSourceGet: features.recordSourceGet === true,
+    stringCodepoints: features.stringCodepoints === true,
     arrJoinStr: features.arrJoinStr === true,
     eventsOnceSignal: features.eventsOnceSignal === true,
     mime: features.mime === true,

@@ -1349,27 +1349,58 @@ static inline size_t scr_utf8_seq_len(unsigned char c) {
 
 /* Decode the code point (or lone surrogate) at p (canonical WTF-8); *adv
  * gets the byte length of the sequence. */
+static inline bool scr_utf8_cont(unsigned char c) { return (c & 0xC0u) == 0x80u; }
+
+/* Decode the sequence at p. A truncated or invalid sequence — possible once
+ * a raw byte string enters the UTF-8 string surface (Go string([]byte),
+ * str.byteSlice) — must never read past the buffer: every continuation
+ * byte is checked before the next is read, and a sequence that stops short
+ * is decoded as its lead byte alone. ScrStr buffers are NUL-terminated, so
+ * the only byte ever read past the last character is that terminator. */
 static inline uint32_t scr_utf8_decode(const char *p, size_t *adv) {
   unsigned char c = (unsigned char)p[0];
-  if (c < 0x80) {
+  /* ASCII, a stray continuation byte, or an overlong two-byte lead. */
+  if (c < 0xC2u) {
     *adv = 1;
     return c;
   }
-  if (c < 0xE0) {
+  if (c < 0xE0u) {
+    if (!scr_utf8_cont((unsigned char)p[1])) {
+      *adv = 1;
+      return c;
+    }
     *adv = 2;
-    return ((uint32_t)(c & 0x1F) << 6) | ((unsigned char)p[1] & 0x3F);
+    return ((uint32_t)(c & 0x1Fu) << 6) | ((unsigned char)p[1] & 0x3Fu);
   }
-  if (c < 0xF0) {
+  if (c < 0xF0u) {
+    if (!scr_utf8_cont((unsigned char)p[1])) {
+      *adv = 1;
+      return c;
+    }
+    if (!scr_utf8_cont((unsigned char)p[2])) {
+      *adv = 1;
+      return c;
+    }
     *adv = 3;
-    return ((uint32_t)(c & 0x0F) << 12) |
-           ((uint32_t)((unsigned char)p[1] & 0x3F) << 6) |
-           ((unsigned char)p[2] & 0x3F);
+    return ((uint32_t)(c & 0x0Fu) << 12) | ((uint32_t)((unsigned char)p[1] & 0x3Fu) << 6) |
+           ((unsigned char)p[2] & 0x3Fu);
+  }
+  if (!scr_utf8_cont((unsigned char)p[1]) || !scr_utf8_cont((unsigned char)p[2]) ||
+      !scr_utf8_cont((unsigned char)p[3])) {
+    *adv = 1;
+    return c;
+  }
+  uint32_t cp = ((uint32_t)(c & 0x07u) << 18) | ((uint32_t)((unsigned char)p[1] & 0x3Fu) << 12) |
+                ((uint32_t)((unsigned char)p[2] & 0x3Fu) << 6) | ((unsigned char)p[3] & 0x3Fu);
+  if (cp > 0x10FFFFu) {
+    /* Not a scalar: a raw byte string can encode it. Treat the lead as a
+     * lone byte rather than handing consumers a value past the Unicode
+     * tables. */
+    *adv = 1;
+    return c;
   }
   *adv = 4;
-  return ((uint32_t)(c & 0x07) << 18) |
-         ((uint32_t)((unsigned char)p[1] & 0x3F) << 12) |
-         ((uint32_t)((unsigned char)p[2] & 0x3F) << 6) |
-         ((unsigned char)p[3] & 0x3F);
+  return cp;
 }
 
 /* ── WTF-8 lone surrogates (scr_runtime.h) ────────────────────────── */
@@ -2851,9 +2882,21 @@ static ScrStr *scr_str_slice_units(ScrStr *s, ScrSidx *e,
   bool from_mid, to_mid;
   size_t from_b = scr_u16_to_byte_c(s, e, from, &from_mid);
   size_t to_b = scr_u16_to_byte_c(s, e, to, &to_mid);
+  /* A raw byte string can end in a truncated sequence the UTF-16 walk
+   * treats as an astral char. Never extend or subtract past the buffer. */
+  if (from_mid && (from_b > s->len || from_b + 4 > s->len)) {
+    from_mid = false;
+    from_b = s->len;
+  }
+  if (to_mid && (to_b > s->len || to_b + 4 > s->len)) {
+    to_mid = false;
+    to_b = s->len;
+  }
+  if (from_b > s->len || to_b > s->len || from_b > to_b) return scr_str_empty();
   /* Both *_mid offsets point at the start of the split astral char; the
    * kept content is the whole chars strictly inside the boundaries. */
   size_t content_b = from_mid ? from_b + 4 : from_b;
+  if (content_b > to_b) content_b = to_b;
   size_t content_len = to_b - content_b;
 
   if (!from_mid && !to_mid) {
@@ -3609,7 +3652,13 @@ static ScrStr *scr_pad_impl(ScrStr *s, double maxLength, ScrStr *fill,
                              bool at_start) {
   double target = scr_to_integer_or_infinity(maxLength);
   size_t len16 = scr_str_len16(s);
-  if (!(target > (double)len16) || fill->len == 0) return scr_str_retain(s);
+  if (!(target > (double)len16)) return scr_str_retain(s);
+  /* An empty fill returns the receiver unchanged before the target check
+   * (StringPad's order). A raw-byte fill can be nonempty and still count
+   * zero UTF-16 units (continuation bytes only): treat it like the empty
+   * fill, or the repetitions below divide by zero. */
+  size_t fill16 = scr_str_len16(fill);
+  if (fill->len == 0 || fill16 == 0) return scr_str_retain(s);
   /* The target length IS the result's UTF-16 length: past Node's maximum
    * it throws its RangeError, and a target it admits keeps every size below
    * exact (target is an integer double at most SCR_STR_MAX_UNITS, so the
@@ -3619,7 +3668,6 @@ static ScrStr *scr_pad_impl(ScrStr *s, double maxLength, ScrStr *fill,
     return scr_str_empty();
   }
   size_t pad16 = (size_t)target - len16;
-  size_t fill16 = scr_str_len16(fill);
   /* A one-unit fill, the common case, needs no division. */
   size_t reps = fill16 == 1 ? pad16 : pad16 / fill16;
   size_t rem16 = fill16 == 1 ? 0 : pad16 % fill16;
@@ -3629,7 +3677,21 @@ static ScrStr *scr_pad_impl(ScrStr *s, double maxLength, ScrStr *fill,
   size_t prefix_b = 0, prefix_units = 0;
   bool prefix_half = false;
   while (prefix_units < rem16) {
+    /* The fill can be a raw-byte string with a truncated sequence (Go
+     * string([]byte)); never step or read past its bytes. A short tail is
+     * one unit, as a lone invalid byte is to the UTF-16 walk. */
+    if (prefix_b >= fill->len) break;
     size_t seq = scr_utf8_seq_len((unsigned char)fill->data[prefix_b]);
+    if (seq > fill->len - prefix_b) {
+      /* A truncated tail is one unit of raw bytes. It is NOT an astral
+       * char split by the truncation: prefix_half would decode the byte
+       * after the buffer (the NUL) and synthesize a bogus high surrogate,
+       * shortening the receiver. */
+      prefix_half = false;
+      prefix_b = fill->len;
+      prefix_units += 1;
+      break;
+    }
     size_t w = seq == 4 ? 2 : 1;
     if (prefix_units + w > rem16) { /* astral char split by the truncation */
       prefix_half = true;
@@ -4261,9 +4323,39 @@ static size_t scr_str_cp_count(const ScrStr *s) {
  * the array of characters. Borrows s. */
 double scr_str_code_point_count(const ScrStr *s) { return (double)scr_str_cp_count(s); }
 
+/* The exact number of pieces the decode walk below yields, one per code
+ * point or stray byte. It is at most the byte length, and unlike the
+ * byte-reduction count it never undercounts a raw byte string. */
+static size_t scr_str_decode_pieces(const ScrStr *s) {
+  size_t pieces = 0;
+  for (size_t b = 0; b < s->len;) {
+    if ((unsigned char)s->data[b] < 0x80) {
+      b++;
+    } else {
+      size_t adv;
+      (void)scr_utf8_decode(s->data + b, &adv);
+      b += adv;
+    }
+    pieces++;
+  }
+  return pieces;
+}
+
 ScrArr *scr_str_code_points(ScrStr *s) {
-  size_t count = scr_str_cp_count(s);
-  ScrArr *out = scr_arr_new_inline(SCR_ELEM_STR, count, false);
+  size_t pieces = scr_str_decode_pieces(s);
+  /* Size the array from the exact piece count. A raw byte string can hold
+   * stray continuation or truncated lead bytes, so the byte-reduction count
+   * scr_str_cp_count gives undercounts it, but its byte length would make a
+   * 32-bit target multiply past size_t: on wasm32 cap * 8 wraps and the
+   * header-only block was then written past. Node throws RangeError for an
+   * array length it cannot represent; throw the same instead of a short
+   * block. */
+  if (!scr_arr_inline_fits(SCR_ELEM_STR, pieces, false)) {
+    static const char message[] = "Invalid array length";
+    scr_throw_error_msg(SCR_ERR_RANGE, message, sizeof message - 1);
+    return NULL;
+  }
+  ScrArr *out = scr_arr_new_inline(SCR_ELEM_STR, pieces, false);
   size_t k = 0;
   for (size_t b = 0; b < s->len;) {
     unsigned char c = (unsigned char)s->data[b];
@@ -4277,8 +4369,8 @@ ScrArr *scr_str_code_points(ScrStr *s) {
     out->data[k++] = (uint64_t)(uintptr_t)scr_str_char_of(s->data + b, adv);
     b += adv;
   }
-  out->len = (uint32_t)count;
-  out->filled = (uint32_t)count;
+  out->len = (uint32_t)k;
+  out->filled = (uint32_t)k;
   return out;
 }
 

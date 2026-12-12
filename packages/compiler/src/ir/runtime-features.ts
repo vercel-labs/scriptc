@@ -2343,6 +2343,25 @@ const RUNTIME_FEATURE_RULES = {
    * A program without the read records none: its generators take no
    * dynamic value. */
   genReceiver: rule({ fns: ["dyn.generatorThis"] }),
+  /** Code-point and raw-byte string operations for external producers
+   * (scr_str_cp.c): the twelve str code-point and byte calls. Absent for
+   * every TypeScript program, which uses the UTF-16 string surface. */
+  stringCodepoints: rule({
+    fns: [
+      "str.cmpBytes",
+      "str.cpLen",
+      "str.cpAtIndex",
+      "str.cpCodeAtIndex",
+      "str.cpSlice",
+      "str.cpIndexOf",
+      "str.fromCodePoint",
+      "str.byteAt",
+      "str.byteSlice",
+      "str.runeAtByte",
+      "str.fromBytesRaw",
+      "str.toBytesRaw",
+    ],
+  }),
   /** Buffer.prototype methods called on checked-dynamic values
    * (scr_bytes_dyn.c). */
   dynBuffer: rule({
@@ -3352,6 +3371,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     dynBuffer: false,
     dynBufferMembers: false,
     genReceiver: false,
+    stringCodepoints: false,
     bufferPrototypeObject: false,
     inspectFunctionValue: false,
     fsPathValue: false,

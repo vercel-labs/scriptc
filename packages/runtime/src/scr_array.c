@@ -8,6 +8,12 @@
 
 #define SCR_ARR_MAX_LENGTH ((size_t)UINT32_MAX)
 #define SCR_ARR_MAX_INDEX (SCR_ARR_MAX_LENGTH - 1)
+/* The largest block one inline array may span. The default is the whole
+ * address space; a test build lowers it so a modest array reaches the check
+ * a 32-bit size_t would hit only near 4 GiB. */
+#ifndef SCR_ARR_INLINE_MAX_BYTES
+#define SCR_ARR_INLINE_MAX_BYTES ((size_t)SIZE_MAX)
+#endif
 /* A length as a JS number. Lengths never exceed 2^32 - 1, so the signed
  * conversion is exact; x86-64 has no single instruction for the unsigned
  * 64-bit one that a plain size_t cast compiles to. */
@@ -1564,13 +1570,27 @@ ScrArr *scr_arr_new_small_r(ScrElemKind elem) { return scr_arr_make(elem, 0, tru
  * construction and teardown cost one allocation. With `states`, the array
  * starts with states, whose bytes share the block as well. Growth past
  * `cap` moves the slots out like any inline array. */
+bool scr_arr_inline_fits(ScrElemKind elem, size_t cap, bool states) {
+  if (cap > SCR_ARR_MAX_LENGTH) return false;
+  size_t unit = scr_elem_slot_width(elem) + (states ? 1 : 0);
+  size_t budget = SCR_ARR_INLINE_MAX_BYTES;
+  if (budget < SCR_ARR_INLINE_OFFSET) return false;
+  return cap <= (budget - SCR_ARR_INLINE_OFFSET) / unit;
+}
+
 ScrArr *scr_arr_new_inline(ScrElemKind elem, size_t cap, bool states) {
   if (cap == 0) {
     ScrArr *a = scr_arr_make(elem, 0, false, false);
     if (states) a->spare |= SCR_ARR_STATES;
     return a;
   }
-  if (cap > SCR_ARR_MAX_LENGTH) scr_arr_oom();
+  /* The block offset plus cap * unit must fit the address space: on a
+   * 32-bit target the multiplication wraps for a large final length and
+   * used to hand back a header-only block whose slots were then written
+   * past. A caller with a user-visible length checks scr_arr_inline_fits
+   * first and throws Node's RangeError; here the size is simply too large
+   * to serve. */
+  if (!scr_arr_inline_fits(elem, cap, states)) scr_arr_oom();
   size_t unit = scr_elem_slot_width(elem) + (states ? 1 : 0);
   /* An element kind the program gives a prototype is born with the collector
    * header here too: split and match results are ordinary arrays to the

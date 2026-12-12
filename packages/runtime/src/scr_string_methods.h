@@ -163,7 +163,9 @@ ScrStr *scr_str_cp_at(ScrStr *s, double i);
  * Returns +1. */
 ScrStr *scr_str_cp_at_byte(ScrStr *s, uint64_t b);
 /* [...s] and Array.from(s): the code-point characters of s in order, as a
- * fresh string array of exactly that length. Returns +1. */
+ * fresh string array of exactly that length. Returns +1; NULL with Node's
+ * RangeError "Invalid array length" pending when the array block cannot fit
+ * the address space (a code-point count past a 32-bit size_t's slots). */
 struct ScrArr *scr_str_code_points(ScrStr *s);
 /* `Array.from(s).length` / `[...s].length`: the code-point count, without
  * building the array. Borrows s. */

@@ -23,6 +23,7 @@ import { globalNeverThrow } from "./builtin-never-throw/global.js";
 import { httpNeverThrow } from "./builtin-never-throw/http.js";
 import { http2NeverThrow } from "./builtin-never-throw/http2.js";
 import { inspNeverThrow } from "./builtin-never-throw/insp.js";
+import { strNeverThrow } from "./builtin-never-throw/str.js";
 import { mkdtempResultNeverThrow } from "./builtin-never-throw/mkdtempResult.js";
 import { moduleNeverThrow } from "./builtin-never-throw/module.js";
 import { netNeverThrow } from "./builtin-never-throw/net.js";
@@ -37,7 +38,6 @@ import { sourceMapNeverThrow } from "./builtin-never-throw/sourceMap.js";
 import { sqliteNeverThrow } from "./builtin-never-throw/sqlite.js";
 import { statWatcherNeverThrow } from "./builtin-never-throw/statWatcher.js";
 import { streamNeverThrow } from "./builtin-never-throw/stream.js";
-import { strNeverThrow } from "./builtin-never-throw/str.js";
 import { teNeverThrow } from "./builtin-never-throw/te.js";
 import { testNeverThrow } from "./builtin-never-throw/test.js";
 import { textNeverThrow } from "./builtin-never-throw/text.js";
@@ -90,6 +90,7 @@ export const NEVER_THROW_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   ...httpNeverThrow,
   ...http2NeverThrow,
   ...inspNeverThrow,
+  ...strNeverThrow,
   ...mkdtempResultNeverThrow,
   ...moduleNeverThrow,
   ...netNeverThrow,
@@ -104,7 +105,6 @@ export const NEVER_THROW_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   ...sqliteNeverThrow,
   ...statWatcherNeverThrow,
   ...streamNeverThrow,
-  ...strNeverThrow,
   ...teNeverThrow,
   ...testNeverThrow,
   ...textNeverThrow,

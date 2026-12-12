@@ -2333,11 +2333,29 @@ static void stack_value_is_not_held_as_heap(void) {
   assert(value.rc == 0);
 }
 
+/* JSON.stringify reads a string's bytes by length: a raw-byte string whose
+ * last byte is a truncated UTF-8 lead must be copied through unchanged,
+ * with no decode walking past the allocation (ASan lane). */
+static void raw_string_stringify(void) {
+  char bytes[4] = {'a', (char)0xF0, (char)0x9F, (char)0xE2};
+  ScrStr *raw = scr_str_new(bytes, 4);
+  ScrDyn *value = scr_dyn_new_str(raw);
+  scr_str_release(raw);
+  ScrDyn *text = scr_json_stringify_value(value, scr_dyn_undefined(), scr_dyn_undefined());
+  assert(text && text->kind == SCR_DYN_STR && !scr_exc_pending());
+  const ScrStr *out = text->v.str;
+  assert(out->len == 6 && out->data[0] == '"' && out->data[5] == '"');
+  assert(memcmp(out->data + 1, bytes, 4) == 0);
+  scr_dyn_release(text);
+  scr_dyn_release(value);
+}
+
 int main(void) {
   json_string_boundaries();
   record_frozen_bit();
   json_indent_ownership();
   scr_init();
+  raw_string_stringify();
   argument_error_tag_reentrancy();
   specific_type_stack_number();
   stack_value_is_not_held_as_heap();

@@ -119,7 +119,11 @@ import {
 import { lowerCollectionSpread } from "./containers/collection-methods.js";
 import { lowerEventObjectPropertyWrite } from "./lower-event-target.js";
 import { lowerAbortHandlePropertyWrite } from "./builtins/abort-signal.js";
-import { lowerDynObjectLiteral } from "./expressions/object-literals.js";
+import {
+  literalWrittenKeys,
+  lowerDynObjectLiteral,
+  writtenKeysArm,
+} from "./expressions/object-literals.js";
 import { lowerDeclaredMemberLiteral, viewTargetOf } from "./view-literals.js";
 import { importMetaBindingSource } from "./import-meta.js";
 import { lowerTupleOrEmptyPattern, nullishEmptyPatternSource } from "./nullish-empty-pattern.js";
@@ -10522,6 +10526,43 @@ function isJsPromiseStaticCall(value: IrExpr): boolean {
   return result.kind === "libCall" && result.fn === "promise.genericStatic";
 }
 
+/** The destination a fresh literal should build at when the declaration's
+ * slot supplies one and the checker's contextual type names a wider layout
+ * (an assertion or a satisfies target): the union slot whose arm the
+ * literal's written keys name, or the declared array layout. Undefined when
+ * the literal is not that shape or the contextual type already is the slot,
+ * so every other initializer keeps its current path. */
+function freshLiteralSlotTarget(
+  lowerer: Lowerer,
+  node: ts.Expression,
+  slot: IrType | undefined,
+): IrType | undefined {
+  if (slot === undefined) return undefined;
+  let literal: ts.Expression = node;
+  for (;;) {
+    if (
+      ts.isParenthesizedExpression(literal) ||
+      ts.isNonNullExpression(literal) ||
+      ts.isSatisfiesExpression(literal) ||
+      ts.isAsExpression(literal) ||
+      ts.isTypeAssertion(literal)
+    )
+      literal = literal.expression;
+    else break;
+  }
+  if (ts.isObjectLiteralExpression(literal) && slot.kind === "union") {
+    const def = lowerer.unions.get(slot.unionId);
+    const arm = def ? writtenKeysArm(lowerer, def, literalWrittenKeys(lowerer, literal)) : null;
+    return arm ? slot : undefined;
+  }
+  if (ts.isArrayLiteralExpression(literal) && slot.kind === "array") {
+    const contextual = lowerer.checker.getContextualType(literal);
+    const mapped = contextual === undefined ? null : lowerer.mapTypeOf(contextual);
+    return mapped && typeEquals(mapped, slot) ? undefined : slot;
+  }
+  return undefined;
+}
+
 function lowerVariableInitializer(
   lowerer: Lowerer,
   node: ts.Expression,
@@ -10549,7 +10590,7 @@ function lowerVariableInitializer(
     // (`slot`: the binding's type where that is known before the
     // initializer lowers), so the binding holds it without an adapter.
     return ts.isArrayLiteralExpression(value) || ts.isConditionalExpression(value)
-      ? lowerer.lowerExprExpecting(node, expected)
+      ? lowerer.lowerExprExpecting(node, expected ?? freshLiteralSlotTarget(lowerer, node, slot))
       : lowerer.lowerAtSlot(node, slot);
   }
 
@@ -10583,7 +10624,7 @@ function lowerVariableInitializer(
     lowerer.chainRecvByNode.set(keyNode, lowerer.ensureString(optional, keyNode));
   }
   try {
-    return lowerer.lowerExprExpecting(node, expected);
+    return lowerer.lowerExprExpecting(node, expected ?? freshLiteralSlotTarget(lowerer, node, slot));
   } finally {
     for (const [keyNode, prior] of previous) {
       if (prior) lowerer.chainRecvByNode.set(keyNode, prior);

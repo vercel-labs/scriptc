@@ -4750,7 +4750,6 @@ export function lowerBindingPattern(
     );
     const done = latchStart < 0 ? null : declareDestructuringDoneFlag(lowerer, locOf(pattern), out);
     pattern.elements.nodes.forEach((el, i) => {
-      if (ts.isOmittedExpression(el) || el.name === undefined) return; // hole: position skipped, like JS over an array
       const loc = locOf(el);
       const inRange =
         done !== null && i >= latchStart
@@ -4763,6 +4762,7 @@ export function lowerBindingPattern(
               loc,
             )
           : null;
+      if (ts.isOmittedExpression(el) || el.name === undefined) return;
       // Array rest drains values from the iterator, so holes become
       // present undefined in the fresh tail. Nested rest patterns then
       // destructure that materialized copy. A done iterator's tail is
@@ -7089,36 +7089,45 @@ function bindingPatternRunsUserCode(
   });
 }
 
-/** Whether one element of an array destructuring ASSIGNMENT can run program
- * code between the pattern's positional reads: an impure default, or a
- * target that is not a plain binding (its receiver, index, setter, or
- * nested pattern's own defaults can run). */
-function assignmentElementRunsUserCode(el: ts.Expression): boolean {
+type ArrayPatternEffects = {
+  readable: boolean;
+  runsUserCode: boolean;
+  runsBeforeStep?: boolean;
+};
+
+/** Classify code that can run before the step (a member reference), or
+ * afterward (a default, a setter, or a nested pattern). */
+function assignmentElementEffects(el: ts.Expression): ArrayPatternEffects {
+  if (ts.isOmittedExpression(el)) return { readable: false, runsUserCode: false };
   const node = withoutParentheses(el);
-  if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken)
-    return !patternDefaultIsPure(node.right) || !ts.isIdentifier(node.left);
-  return !ts.isIdentifier(node);
+  const defaulted =
+    ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken;
+  const target = withoutParentheses(
+    defaulted ? node.left : ts.isSpreadElement(node) ? node.expression : node,
+  );
+  return {
+    readable: true,
+    runsUserCode: !ts.isIdentifier(target) || (defaulted && !patternDefaultIsPure(node.right)),
+    runsBeforeStep: ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target),
+  };
 }
 
-/** JS's array iterator LATCHES: a step that finds its index past the end
- * answers undefined for every later position, however much an earlier
- * default's side effects grow the source (`const [a = (xs.push(1), 0), b] =
- * xs` binds undefined for `b` in Node). A positional read would see the
- * grown source, so a pattern whose element at the returned index can run
- * program code before a later position reads carries a hidden `%destrDone`
- * flag (declareDestructuringDoneFlag), and that element and every later
- * position read through destructuringPositionInRange: the element's own
- * step must latch before its code runs, or a later position would test the
- * length only after that code grew it. -1 when no element can run code
- * before a later read. */
-function arrayLatchStart(
-  elements: readonly { readable: boolean; runsUserCode: boolean }[],
-): number {
-  for (let i = 0; i < elements.length; i++) {
-    if (!elements[i]!.runsUserCode) continue;
-    if (elements.slice(i + 1).some((later) => later.readable)) return i;
+/** Pick the first step that must track exhaustion, or -1 for plain reads.
+ * A target reference can grow the source before its own step, so start at
+ * the previous position. A default, setter, or nested pattern can grow it
+ * after the step, so start at its own position if a later read can observe
+ * the growth. With no effects before that first tracked step, checking
+ * the length there also detects any earlier exhaustion. */
+function arrayLatchStart(elements: readonly ArrayPatternEffects[]): number {
+  let laterRead = false;
+  let start = -1;
+  for (let i = elements.length - 1; i >= 0; i--) {
+    const element = elements[i]!;
+    if (element.runsBeforeStep && i > 0) start = i - 1;
+    else if (element.runsUserCode && laterRead) start = i;
+    laterRead ||= element.readable;
   }
-  return -1;
+  return start;
 }
 
 /** Declares an array pattern's hidden `%destrDone` latch, false. */
@@ -15851,6 +15860,9 @@ function lowerAssignTargetInto(
             if (key.type.kind !== "string") {
               lowerer.unsupported("SC1090", t.argumentExpression, "indexing with non-string keys");
             }
+            const idx = lowerer.declareHiddenLocal("%dtIdx", STRING);
+            out.push({ kind: "varDecl", localId: idx.id, init: key, loc });
+            key = varRef(idx.id, STRING, loc);
           }
           const value = lowerer.intoIndexValueSlot(
             valueOf(shape.indexValue),
@@ -16172,26 +16184,15 @@ function lowerArrayAssignInto(
     const elemType = (srcType as IrType & { kind: "array" }).elem;
     return arrayValueRead(lowerer, tmpRef(), numLit(i, locOf(at)), elemType, locOf(at));
   };
-  // JS's array iterator latches: once a positional read finds the index
-  // past the end, every later position is undefined however much an
-  // earlier target's or default's side effects grew the source. A pattern
-  // whose element can run program code carries a hidden `%destrDone` flag
-  // from that element on (arrayLatchStart; the pure positions before it
-  // keep their plain reads). Each position's step runs in `readOf`, at the
-  // iterator step's own turn: after the target's reference (receiver,
-  // index) is evaluated and before its default, nested pattern, or setter.
+  // Track exhaustion before a target reference, default, or setter can
+  // obscure it. A read steps after evaluating its receiver and key, and an
+  // elision steps without reading an element.
   const latchStart =
     sourceCanGrow && elemsRef === null && !isTuple
-      ? arrayLatchStart(
-          elements.map((el) => ({
-            readable: !ts.isOmittedExpression(el),
-            runsUserCode: !ts.isOmittedExpression(el) && assignmentElementRunsUserCode(el),
-          })),
-        )
+      ? arrayLatchStart(elements.map(assignmentElementEffects))
       : -1;
   const done = latchStart < 0 ? null : declareDestructuringDoneFlag(lowerer, loc, out);
   elements.forEach((el, i) => {
-    if (ts.isOmittedExpression(el)) return; // elision: position consumed, nothing assigned
     const stepInRange = (): IrExpr | null =>
       done !== null && i >= latchStart
         ? destructuringPositionInRange(
@@ -16203,6 +16204,10 @@ function lowerArrayAssignInto(
             locOf(el),
           )
         : null;
+    if (ts.isOmittedExpression(el)) {
+      stepInRange();
+      return;
+    }
     let targetNode: ts.Expression = el;
     let defaultNode: ts.Expression | null = null;
     let isRest = false;

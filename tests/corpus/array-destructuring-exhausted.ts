@@ -112,3 +112,44 @@ function stepIndex(): number {
 }
 [sink[stepIndex()], afterStep] = stepSource;
 console.log(sink.join(","), afterStep, stepSource.length);
+
+// A computed index-signature key also runs once before its iterator step.
+const keySource: string[] = [];
+const dictionary: { [key: string]: string } = { slot: "" };
+let keyCalls = 0;
+function growingKey(): string {
+  keyCalls += 1;
+  keySource.push("key");
+  return "slot";
+}
+[dictionary[growingKey()], afterStep] = keySource;
+console.log(dictionary["slot"], afterStep, keySource.length, keyCalls);
+
+function appendBeforeStep(xs: number[]): number {
+  xs.push(10, 11, 12);
+  return 0;
+}
+
+// A later reference runs even when a preceding position already saw done,
+// but its appends cannot feed the final position.
+const exhausted: number[] = [];
+const numbers: number[] = [-1];
+let firstNumber = -1;
+[firstNumber = 0, numbers[appendBeforeStep(exhausted)] = 99] = exhausted;
+console.log(firstNumber, numbers[0], exhausted.length);
+
+// The same final target sees the append if the first position was in range.
+const stillLive: number[] = [7];
+[firstNumber = 0, numbers[appendBeforeStep(stillLive)] = 99] = stillLive;
+console.log(firstNumber, numbers[0], stillLive.length);
+
+// Elisions also step the iterator, including an elision before the latch's
+// first read and one after an in-range position with an effectful default.
+const leadingElision: number[] = [];
+[, numbers[appendBeforeStep(leadingElision)] = 99] = leadingElision;
+console.log(numbers[0], leadingElision.length);
+
+const laterElision: number[] = [7];
+[firstNumber = appendBeforeStep(laterElision), , numbers[appendBeforeStep(laterElision)] = 99] =
+  laterElision;
+console.log(firstNumber, numbers[0], laterElision.length);

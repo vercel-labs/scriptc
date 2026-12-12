@@ -354,26 +354,55 @@ run();
   expect(steps[1]!).toBeGreaterThan(assignA);
 });
 
-test("an assignment target's reference is evaluated before its iterator step", async () => {
-  const mod = await lowerProgram(`
-function run(xs: string[], sink: string[], at: () => number): void {
+test.each([
+  ["array", "string[]", "number", '[""]', "0"],
+  ["index signature", "{ [key: string]: string }", "string", '{ slot: "" }', '"slot"'],
+])(
+  "a computed %s target evaluates the key before its iterator step",
+  async (_, sink, key, init, at) => {
+    const mod = await lowerProgram(`
+function run(xs: string[], sink: ${sink}, at: () => ${key}): void {
   let b: string | undefined = "kept";
   [sink[at()], b] = xs;
-  console.log(sink.join(","), b);
+  console.log(b);
 }
-run([], [""], () => 0);
+run([], ${init}, () => ${at});
 `);
-  const index = firstStatementIndex(
-    mod,
-    (stmt) => stmt.kind === "varDecl" && stmt.localId.startsWith("%dtIdx"),
-  );
-  const step = firstStatementIndex(
-    mod,
-    (stmt) => stmt.kind === "varDecl" && stmt.localId.startsWith("%dinRange"),
-  );
-  expect(index).toBeGreaterThanOrEqual(0);
-  expect(step).toBeGreaterThan(index);
-});
+    const index = firstStatementIndex(
+      mod,
+      (stmt) => stmt.kind === "varDecl" && stmt.localId.startsWith("%dtIdx"),
+    );
+    expect(index).toBeGreaterThanOrEqual(0);
+    expect(latchSteps(mod)[0]!).toBeGreaterThan(index);
+  },
+);
+
+test.each([
+  ["a plain read", "a = 0, ", 1],
+  ["a leading elision", ", ", 1],
+  ["an elision after an effectful default", "a = grow(), , ", 2],
+])(
+  "assignment steps through %s before evaluating a later target reference",
+  async (_, prefix, stepsBeforeKey) => {
+    const mod = await lowerProgram(`
+function run(xs: number[], sink: number[], at: () => number, grow: () => number): void {
+  let a = -1;
+  [${prefix}sink[at()] = 99] = xs;
+  console.log(a, sink[0]);
+}
+run([], [-1], () => 0, () => 0);
+`);
+    const index = firstStatementIndex(
+      mod,
+      (stmt) => stmt.kind === "varDecl" && stmt.localId.startsWith("%dtIdx"),
+    );
+    const steps = latchSteps(mod);
+    expect(index).toBeGreaterThanOrEqual(0);
+    expect(steps).toHaveLength(stepsBeforeKey + 1);
+    expect(steps[stepsBeforeKey - 1]!).toBeLessThan(index);
+    expect(steps[stepsBeforeKey]!).toBeGreaterThan(index);
+  },
+);
 
 test("a rest element after a default that ran in range drains the grown source", async () => {
   // The default runs for an explicit undefined element, so the iterator is

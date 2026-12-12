@@ -618,12 +618,6 @@
   "code": "SC2020"
  },
  {
-  "file": "scr_exception.c",
-  "function": "scr_error_prepare_stack_trace_refuse",
-  "message": "Error.prepareStackTrace as a formatter is not supported yet (native stacks are formatted without calling the program's function)",
-  "code": "SC2020"
- },
- {
   "file": "scr_event_target.c",
   "function": "scr_event_ref_set",
   "message": "writing the inherited member '%.*s' through an untyped value is not supported",
@@ -669,6 +663,12 @@
   "file": "scr_events_emitter.c",
   "function": "scr_emitter_listeners_dyn",
   "message": "listeners() through an untyped value of an event with a typed listener is not supported yet",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_exception.c",
+  "function": "scr_error_prepare_stack_trace_refuse",
+  "message": "Error.prepareStackTrace as a formatter is not supported yet (native stacks are formatted without calling the program's function)",
   "code": "SC2020"
  },
  {
@@ -1016,13 +1016,7 @@
  {
   "file": "scr_js_wrapper.c",
   "function": "scr_js_wrapper_apply",
-  "message": " called through its function value is not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_js_wrapper.c",
-  "function": "scr_js_wrapper_to_object",
-  "message": "Object() of a bigint or symbol is not supported yet",
+  "message": " on a primitive wrapper object is not supported yet",
   "code": "SC2020"
  },
  {
@@ -1077,12 +1071,6 @@
   "file": "scr_json.c",
   "function": "scr_dyn_prototype_unsupported",
   "message": " with this value is not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_json.c",
-  "function": "scr_dyn_get_prototype_unsupported",
-  "message": "Object.getPrototypeOf on this value is not supported yet",
   "code": "SC2020"
  },
  {
@@ -1575,12 +1563,6 @@
   "file": "scr_lib.c",
   "function": "scr_native_date_invoke",
   "message": "Native Date method has no lowering",
-  "code": "SC2020"
- },
- {
-  "file": "scr_message.c",
-  "function": "scr_message_value",
-  "message": "carrying a primitive wrapper object (new String/Number/Boolean or Object(primitive)) through a message is not supported yet",
   "code": "SC2020"
  },
  {

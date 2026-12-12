@@ -209,6 +209,8 @@ export interface CcOptions {
   recordSourceGet?: boolean;
   /** Captured stack frames (scr_traceback.c). */
   tracebacks?: boolean;
+  /** Decimal digit forms for float formatting (scr_float_digits.c). */
+  floatDigits?: boolean;
   /** A join of an array of strings: compiles scr_arr_join_str.c. */
   arrJoinStr?: boolean;
   /** events.once with options (events.onceSignal): compiles
@@ -614,6 +616,8 @@ export interface LibArchiveOptions {
   recordSourceGet?: boolean;
   /** Captured stack frames (scr_traceback.c). */
   tracebacks?: boolean;
+  /** Decimal digit forms for float formatting (scr_float_digits.c). */
+  floatDigits?: boolean;
   /** See CcOptions.arrJoinStr: the join of an array of strings
    * (scr_arr_join_str.c). */
   arrJoinStr?: boolean;

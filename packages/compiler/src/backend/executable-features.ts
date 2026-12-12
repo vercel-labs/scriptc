@@ -141,6 +141,7 @@ export function executableLinkFeatures(
     ...(features.genReceiver ? { genReceiver: true } : {}),
     ...(features.recordSourceGet ? { recordSourceGet: true } : {}),
     ...(features.tracebacks ? { tracebacks: true } : {}),
+    ...(features.floatDigits ? { floatDigits: true } : {}),
     ...(features.arrJoinStr ? { arrJoinStr: true } : {}),
     ...(features.eventsOnceSignal ? { eventsOnceSignal: true } : {}),
     ...(features.mime ? { mime: true } : {}),

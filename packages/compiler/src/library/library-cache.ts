@@ -89,6 +89,8 @@ export interface EarlyLibraryNativeFeatures {
   recordSourceGet?: boolean;
   /** Captured stack frames (scr_traceback.c). */
   tracebacks?: boolean;
+  /** Decimal digit forms for float formatting (scr_float_digits.c). */
+  floatDigits?: boolean;
   /** A join of an array of strings (scr_arr_join_str.c). Absent (false)
    * otherwise. */
   arrJoinStr?: boolean;

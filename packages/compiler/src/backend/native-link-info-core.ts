@@ -237,6 +237,9 @@ export interface NativeLinkFeatures {
   recordSourceGet?: boolean;
   /** Captured stack frames (scr_traceback.c): external IR only. */
   tracebacks?: boolean;
+  /** Decimal digit forms for float formatting (scr_float_digits.c):
+   * external IR only. */
+  floatDigits?: boolean;
   /** A join of an array whose elements the compiler knows are strings:
    * scr_arr_join_str.c. Absent (false) for every other program, a join of
    * numbers among them, so they keep their runtime objects byte for byte. */

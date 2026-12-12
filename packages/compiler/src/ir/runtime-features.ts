@@ -2347,6 +2347,12 @@ const RUNTIME_FEATURE_RULES = {
    * the traceback.capture call. Absent for every TypeScript program, whose
    * stacks arrive through Error.stack and util.getCallSites. */
   tracebacks: rule({ prefixes: ["traceback."] }),
+  /** Decimal digit forms for Go/Python float formatting
+   * (scr_float_digits.c): the four num.* digit calls. Absent for every
+   * TypeScript program, which formats through num.toFixed/toExponential. */
+  floatDigits: rule({
+    fns: ["num.f64ShortestDigits", "num.f32ShortestDigits", "num.f64FixedEven", "num.f64ExpEven"],
+  }),
   /** Buffer.prototype methods called on checked-dynamic values
    * (scr_bytes_dyn.c). */
   dynBuffer: rule({
@@ -3357,6 +3363,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     dynBufferMembers: false,
     genReceiver: false,
     tracebacks: false,
+    floatDigits: false,
     bufferPrototypeObject: false,
     inspectFunctionValue: false,
     fsPathValue: false,

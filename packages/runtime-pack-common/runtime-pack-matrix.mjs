@@ -97,6 +97,9 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   ["scr_stats_bigint.c", "bigstats"],
   // Captured stack frames for producer entry wrappers (scr_traceback.c).
   ["scr_traceback.c", "tracebacks"],
+  // Decimal digit forms for Go/Python float formatting (scr_float_digits.c).
+  // External IR only; a TypeScript program links none of it.
+  ["scr_float_digits.c", "floatDigits"],
   ["scr_regex.c", "regex"],
   // path.win32.relative uses the regex unit's Unicode case mapping.
   ["scr_path_win32_relative.c", "regex"],

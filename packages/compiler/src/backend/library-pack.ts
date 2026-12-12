@@ -42,6 +42,7 @@ export function libraryArchiveFeatures(options: LibArchiveOptions): NativeLinkFe
     ...(options.hostAbsentGlobals === true ? { hostAbsentGlobals: true } : {}),
     ...(options.recordSourceGet === true ? { recordSourceGet: true } : {}),
     ...(options.tracebacks === true ? { tracebacks: true } : {}),
+    ...(options.floatDigits === true ? { floatDigits: true } : {}),
     ...(options.arrJoinStr === true ? { arrJoinStr: true } : {}),
     // A checked cast of a dynamic value adopts the object through
     // scr_decl_adopt.c, and an instanceof on one walks the prototype through

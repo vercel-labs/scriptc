@@ -2343,6 +2343,12 @@ const RUNTIME_FEATURE_RULES = {
    * A program without the read records none: its generators take no
    * dynamic value. */
   genReceiver: rule({ fns: ["dyn.generatorThis"] }),
+  /** Decimal digit forms for Go/Python float formatting
+   * (scr_float_digits.c): the four num.* digit calls. Absent for every
+   * TypeScript program, which formats through num.toFixed/toExponential. */
+  floatDigits: rule({
+    fns: ["num.f64ShortestDigits", "num.f32ShortestDigits", "num.f64FixedEven", "num.f64ExpEven"],
+  }),
   /** Buffer.prototype methods called on checked-dynamic values
    * (scr_bytes_dyn.c). */
   dynBuffer: rule({
@@ -2610,8 +2616,13 @@ const RUNTIME_FEATURE_RULES = {
    * program does not resolve to a typed tuple (scr_events_once_signal.c). */
   eventsOnceSignal: rule({ fns: ["events.onceSignal", "events.onceAny"] }),
   fetch: rule({ prefixes: ["fetch."] }),
-  /** The URLPattern global: scr_urlpattern.c. */
-  urlPattern: rule({ fns: ["urlpattern.new", "urlpattern.is"] }),
+  /** The URLPattern global: scr_urlpattern.c. A program that only reads the
+   * constructor as a value still builds patterns through it, so the read
+   * counts like a construction. */
+  urlPattern: rule({
+    fns: ["urlpattern.new", "urlpattern.is"],
+    libCall: (node) => readsGlobalConstructor(node, "URLPattern"),
+  }),
   /** The WebSocket client (the global WebSocket class): scr_websocket.c. */
   webSocket: rule({ fns: ["websocket.new", "websocket.is"] }),
   fileHandle: rule({ types: ["fileHandle"] }),
@@ -3347,6 +3358,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     dynBuffer: false,
     dynBufferMembers: false,
     genReceiver: false,
+    floatDigits: false,
     bufferPrototypeObject: false,
     inspectFunctionValue: false,
     fsPathValue: false,

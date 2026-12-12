@@ -200,11 +200,44 @@ test.for([
 
 test.for([
   // A module's top level is an [Await] context, but a destructuring rename's
-  // property name is an IdentifierName there, not a binding.
+  // property name is an IdentifierName there, not a binding, and so are a
+  // class element's name and an object literal's key.
   "const { await: renamed } = { await: 1 };\nconsole.log(renamed);",
   "function f({ await: renamed }) { return renamed; }\nconsole.log(f({ await: 2 }));",
+  "class C { await = 1; }\nconsole.log(new C().await);",
+  "class C { static { var o = { await: 1 }; console.log(o.await); } }\nnew C();",
 ])("Node accepts (await as an IdentifierName in a module): %s", (source) => {
   expect(moduleDiagnostics(source)).toEqual([]);
+});
+
+/* The Module goal symbol reserves `await` before any [Await] parameter is
+ * asked for (13.1.1), so the scopes that reset [Await] in a script do not
+ * make it an identifier here: the same `var await` inside a plain function,
+ * an arrow body or a class field initializer is a SyntaxError in a `.mjs`
+ * file Node accepts in a `.cjs` one. */
+test.for([
+  ["function f() { var await = 1; }\nf();", "SC0011"],
+  ["class C { m() { var await = 1; } }\nnew C();", "SC0011"],
+  ["function f() { function g(await) { return await; } }\nf();", "SC0011"],
+  ["const g = () => await;\ng;", "SC0011"],
+  ["class C { x = await }\nnew C();", "SC0011"],
+  ["class C { x = () => await }\nnew C();", "SC0011"],
+  ["function f() { await: for (;;) break await; }\nf();", "SC0011"],
+])("Node refuses (await in module code, where no scope resets it): %s", ([source, code]) => {
+  expect(moduleDiagnostics(source!)).toContain(code);
+});
+
+test.for([
+  // The script goal's answer to the same programs: the scopes reset [Await],
+  // so the word stays an identifier — the module rule must not reach here.
+  // The checker's own pass-through code (SC0001, see the accepts group above)
+  // may name the site; no early error may.
+  "function f() { var await = 1; return await; }\nconsole.log(f());",
+  "var await = 1;\nconst g = () => await;\nconsole.log(g());",
+  "var await = 1;\nclass C { x = await }\nnew C();",
+  "function f() { await: for (;;) break await; }\nf();",
+])("Node accepts (await in a script, where [Await] resets): %s", (source) => {
+  expect(diagnostics(source)).not.toContain("SC0011");
 });
 
 test.for([
@@ -225,6 +258,9 @@ test.for([
 test.for([
   ['import { x as await } from "./m.mjs";', "SC0011"],
   ['import { await } from "./m.mjs";', "SC0011"],
+  // A namespace IMPORT binds a local name (there is no exported-name side),
+  // so it stays a BindingIdentifier where `export * as` spells a name.
+  ['import * as await from "./m.mjs";', "SC0011"],
   ["const x = 1;\nexport { await as x };", "SC0011"],
   ["export { await };", "SC0011"],
 ])("Node refuses (await bound or referenced by a specifier): %s", ([source, code]) => {
@@ -236,6 +272,9 @@ test.for([
   ["const x = 1;\nexport { x as await };", ""],
   ['export { await } from "./m.mjs";', "export const x = 1;"],
   ['export { await as x } from "./m.mjs";', "export const x = 1;"],
+  // `export * as await` spells the re-exported namespace with a
+  // ModuleExportName, so the name binds nothing and stays open in a module.
+  ['export * as await from "./m.mjs";', "export const x = 1;"],
 ])("Node accepts (await as a specifier's exported name): %s", ([source, sibling]) => {
   expect(moduleDiagnostics(source!, { "m.mjs": sibling! })).not.toContain("SC0011");
 });

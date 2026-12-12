@@ -33,7 +33,7 @@ A port's `on`-family and `addEventListener` listeners count, list and remove tog
 A `messageerror` event is never dispatched: every message is produced by the same encoder that reads it, so one cannot arrive that the receiver fails to deserialize; a Worker accepts a `'messageerror'` listener, and a port or channel holds an `onmessageerror` handler, as in Node.
 The parent port supports message listeners, `postMessage`, `close`, `start`, `ref`, `unref`, and `hasRef`.
 Messages clone primitives, plain object graphs, arrays, errors, Maps, Sets, Blobs, Files, ArrayBuffers, typed arrays, and DataViews, preserving cycles and aliases.
-A primitive wrapper object (from `new String`, `new Number`, `new Boolean` or `Object(primitive)`) cannot cross a message yet: it throws a catchable error naming the limitation, where Node clones it; `structuredClone` copies one.
+A primitive wrapper object (from `new String`, `new Number`, `new Boolean` or `Object(primitive)`) arrives as the same kind of wrapper over its primitive, and a Symbol wrapper throws `DataCloneError`, as in Node.
 Program class instances arrive as plain objects with their own data properties, without their prototype, methods, accessors, or private fields, as in Node.
 `markAsUntransferable` marks objects for the current thread, and a marked ArrayBuffer or MessagePort in a transfer list throws `DataCloneError`, as does the ArrayBuffer of a pooled Buffer; marked objects other than ArrayBuffers stay alive until their thread exits.
 `markAsUncloneable` marks a plain object, an error, or a class instance, and `structuredClone` and `postMessage` then throw `DataCloneError` for it, also where it is nested; as in Node, the mark has no effect on primitives, arrays, typed arrays, and ArrayBuffers.
@@ -47,7 +47,8 @@ Graphs made immutable with `@scriptc/threads` are passed by reference instead of
 
 SharedArrayBuffer storage is fixed-length.
 Atomics supports integer `load`, `store`, `exchange`, `compareExchange`, `add`, `sub`, `and`, `or`, and `xor` over 8-, 16-, and 32-bit integer arrays.
-`wait` and `notify` use Int32Array views; BigInt atomics, `waitAsync`, and growable buffers are unsupported.
+`wait`, `waitAsync`, and `notify` use Int32Array views; BigInt atomics and growable buffers are unsupported.
+`waitAsync` returns Node's `{ async, value }` union; the event loop settles the promise when a notify wakes the waiter or its timeout passes, and a notify from a worker thread wakes the loop.
 Atomics operations run as sequentially consistent atomic instructions and take no lock.
 Other reads and writes of shared storage access each element atomically; a copy, fill, or conversion that runs while another thread writes the same storage can observe some of those writes, as in Node.
 `terminate` unwinds at runtime checkpoints, including loops and parked atomic waits, without running JavaScript catch or finally blocks.

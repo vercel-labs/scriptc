@@ -425,6 +425,10 @@ void scr_dyn_install_to_string_tag_symbol(ScrDyn *key) {
 }
 const ScrDyn *scr_dyn_to_string_tag_symbol(void) { return scr_to_string_tag_symbol; }
 
+/* Symbol.toPrimitive (scr_dyn.h): the wrapper unit's Symbol.prototype
+ * member, NULL before the program first evaluates it. */
+const ScrDyn *scr_dyn_to_primitive_symbol(void) { return scr_to_primitive_symbol; }
+
 /* Set by scr_symbol.c's constructor (scr_dyn.h): makes the well-known
  * symbol `name`, which installs it like a program's own read does. */
 void (*scr_sym_well_known_make_hook)(const char *name, size_t len) = NULL;
@@ -4762,7 +4766,7 @@ static void scr_dyn_primitive_protos_cleanup(void) {
   }
 }
 ScrDyn *scr_dyn_primitive_prototype(double kind) {
-  if (kind >= 0 && kind <= 2 && scr_js_wrapper_primitive_proto_hook) {
+  if (kind >= 0 && kind <= 4 && scr_js_wrapper_primitive_proto_hook) {
     ScrDyn *wrapped = scr_js_wrapper_primitive_proto_hook(kind);
     if (wrapped) return wrapped;
   }
@@ -9536,6 +9540,7 @@ static int scr_dyn_global_constructor_instanceof(const ScrDyn *value, const ScrD
     {"WeakRef", SCR_DYNH_WEAK_REF},
     {"ArrayBuffer", SCR_DYNH_ARRAY_BUFFER},
     {"SharedArrayBuffer", SCR_DYNH_SHARED_ARRAY_BUFFER},
+    {"URLPattern", SCR_DYNH_URL_PATTERN},
   };
   bool promise = strcmp(callee->v.fn.name, "Promise") == 0;
   int tag = -1;

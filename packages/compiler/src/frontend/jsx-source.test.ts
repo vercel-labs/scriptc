@@ -238,11 +238,79 @@ describe("lowerJsx with the automatic runtime", () => {
     expect(rewriteAutomatic(source, true)).toContain(`_jsxDEV("div", { children: "hi" },`);
   });
 
+  it("keeps a semicolon-less directive a directive", () => {
+    const lowered = rewriteAutomatic(`"use client"\nexport const a = <><b key="k" /></>;\n`, false);
+    expect(lowered).toBe(
+      `"use client";import { jsx as _jsx, Fragment as _Fragment } from "react/jsx-runtime"; \nexport const a = _jsx(_Fragment, { children: _jsx("b", {}, "k") });\n`,
+    );
+  });
+
   it("reads @jsxImportSource and @jsxRuntime", () => {
     const pragma = `/** @jsxImportSource preact */\nexport const a = <b />;\n`;
     expect(rewriteAutomatic(pragma, false)).toContain(`from "preact/jsx-runtime"`);
     const classic = `/** @jsxRuntime classic */\n/** @jsx h */\nexport const a = <b />;\n`;
     expect(rewriteAutomatic(classic, false)).toContain(`h("b", null)`);
+  });
+});
+
+describe("lowerJsx after a semicolon-less directive prologue", () => {
+  it("separates the import from a bare directive", () => {
+    const lowered = rewriteAutomatic(`"use strict"\nexport const a = <b />;\n`, false);
+    expect(lowered).toBe(
+      `"use strict";import { jsx as _jsx } from "react/jsx-runtime"; \nexport const a = _jsx("b", {});\n`,
+    );
+  });
+
+  it("separates the require from a bare directive in a CommonJS file", () => {
+    const source = `"use strict"\nexports.a = <b />;\n`;
+    const sf = parseSourceFile("/case.jsx", source, "jsx");
+    const plan = jsxEmitPlan({ jsx: "react-jsx" }, jsxPragmas(source));
+    expect(lowerJsx(sf, plan).text).toBe(
+      `"use strict";const { jsx: _jsx } = require("react/jsx-runtime"); \nexports.a = _jsx("b", {});\n`,
+    );
+  });
+
+  it("keeps every directive and every source line", () => {
+    const source = `"use strict"\n"use client"\nexport const a = <><b key="k" /></>;\n`;
+    const lowered = rewriteAutomatic(source, false);
+    expect(lowered).toBe(
+      `"use strict"\n"use client";import { jsx as _jsx, Fragment as _Fragment } from "react/jsx-runtime"; \nexport const a = _jsx(_Fragment, { children: _jsx("b", {}, "k") });\n`,
+    );
+    expect(lowered.split("\n").length).toBe(source.split("\n").length);
+  });
+
+  it("adds no separator to a directive that has its semicolon", () => {
+    const lowered = rewriteAutomatic(`"use client";\nexport const a = <b />;\n`, false);
+    expect(lowered).toBe(
+      `"use client";import { jsx as _jsx } from "react/jsx-runtime"; \nexport const a = _jsx("b", {});\n`,
+    );
+  });
+
+  it("makes both directives the file's first statements", () => {
+    for (const directive of [`"use client"`, `"use strict"`]) {
+      const lowered = rewriteAutomatic(`${directive}\nexport const a = <b />;\n`, false);
+      const sf = parseSourceFile("/case.tsx", lowered, "tsx");
+      const first = sf.statements.nodes[0];
+      expect(first !== undefined && ts.isExpressionStatement(first)).toBe(true);
+      expect(ts.isStringLiteral(first!.expression) && first!.expression.text).toBe(
+        directive.slice(1, -1),
+      );
+      // The inserted import is the second statement, on the directive's line.
+      const second = sf.statements.nodes[1];
+      expect(second !== undefined && ts.isImportDeclaration(second)).toBe(true);
+      expect(lowered.indexOf("import ")).toBeLessThan(lowered.indexOf("\n"));
+    }
+  });
+
+  it("separates the type helpers from a bare directive", () => {
+    const source = `"use client"\nexport const a = <button onClick={(e) => e} />;\n`;
+    const sf = parseSourceFile("/case.tsx", source, "tsx");
+    const plan = jsxEmitPlan({ jsx: "react-jsx" }, jsxPragmas(source));
+    const text = lowerJsx(sf, plan, (expression, helpers) =>
+      jsxSlotNeedsContext(expression) ? `${helpers.partial()}<Ctx>` : undefined,
+    ).text;
+    expect(text.startsWith(`"use client";type __jsx_partial<T> =`)).toBe(true);
+    expect(text.split("\n").length).toBe(source.split("\n").length);
   });
 });
 
@@ -323,6 +391,15 @@ describe("lowerJsx in the compiler", () => {
       undefined,
       "app.tsx",
       "const a = <div>hi</div>;\nconsole.log(a);\n",
+    );
+    expect(await compileFailures(entry)).toEqual([]);
+  });
+
+  it("compiles a .tsx whose directive prologue has no semicolons", async () => {
+    const entry = runtimeProject(
+      "module",
+      "app.tsx",
+      `"use client"\nconst a = <div>hi</div>;\nconsole.log(a);\n`,
     );
     expect(await compileFailures(entry)).toEqual([]);
   });

@@ -627,6 +627,11 @@ export interface LlvmTargetOptions {
   noBodyFold?: boolean;
   /** C ABI target; omitted direct emission uses the host ABI. */
   targetTriple?: string;
+  /** The target's LLVM data layout, which the module header names so a
+   * tool (opt, llc, a disassembler) reads the same integer and pointer
+   * alignments this emission used. Omitted: the header names none, as a
+   * module for the host ABI did before. */
+  dataLayout?: string | undefined;
   /** Linux (glibc and musl) executables: functions reached only by direct
    * calls propagate exceptions by unwinding the native stack (unwind-abi.ts). */
   unwindAbi?: boolean;

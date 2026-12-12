@@ -96,9 +96,10 @@ export function lanePlansEnabled(emitter: LlEmitter): boolean {
 
 /** Integers per vector for the target. The width is a property of the
  * target, not of a plan, so one plan lowers to every target's width. A
- * target without vector integers (wasm) gets width 1 and no plans. */
+ * WASI target carries SIMD128 (128-bit `v128`) unless the build turned it
+ * off, and a target without vector integers gets width 1 and no plans. */
 export function laneWidth(emitter: LlEmitter): number {
-  if (emitter.wasi) return 1;
+  if (emitter.wasi) return emitter.wasmSimd ? 4 : 1;
   const triple = emitter.targetTriple.toLowerCase();
   const host = triple || `${process.arch}-${process.platform}`;
   if (/^(aarch64|arm64)/.test(host)) return 4;
@@ -887,8 +888,15 @@ function emitLaneStore(
   B.line(`${more} = icmp ult ${size} ${index}, ${entry.limit}`);
   B.condBr(more, body, exit);
   B.startBlock(body);
+  // The lane indices are 64-bit on every target, so a 32-bit induction (a
+  // wasm32 build's index local) widens at its load: splatting the i32 value
+  // into an i64 vector would be invalid IR.
+  const wideIndex = size === "i64" ? index : B.tmp();
+  if (size !== "i64") B.line(`${wideIndex} = sext i32 ${index} to i64`);
   const indices = B.tmp();
-  B.line(`${indices} = add <${width} x i64> ${steps}, ${splatValue(emitter, "i64", index, width)}`);
+  B.line(
+    `${indices} = add <${width} x i64> ${steps}, ${splatValue(emitter, "i64", wideIndex, width)}`,
+  );
   const ctx: StoreContext = {
     width,
     data: entry.data,

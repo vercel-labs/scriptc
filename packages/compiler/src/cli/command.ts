@@ -394,6 +394,7 @@ async function main(args: string[], host: CliHost): Promise<number> {
       ...(values.out ? { outPath: resolve(values.out) } : {}),
       emitIr: values["emit-ir"],
       sanitize: values.sanitize,
+      wasmSimd: values["wasm-simd"],
     });
     if (!result.ok) {
       if (printDiagnostics) {
@@ -695,6 +696,7 @@ async function main(args: string[], host: CliHost): Promise<number> {
           stdoutBuffering: values["stdout-buffering"],
           largePages: values["large-pages"],
           ...(values["cpu-dispatch"] === undefined ? {} : { cpuDispatch: values["cpu-dispatch"] }),
+          wasmSimd: values["wasm-simd"],
           ...(values["profile-generate"] === undefined
             ? {}
             : { profileGenerate: values["profile-generate"] }),
@@ -891,6 +893,7 @@ async function main(args: string[], host: CliHost): Promise<number> {
       ...(exceptions === "rare" ? { exceptions: "rare" as const } : {}),
       ...targetCpuField(targetCpu),
       ...(values["cpu-dispatch"] === undefined ? {} : { cpuDispatch: values["cpu-dispatch"] }),
+      wasmSimd: values["wasm-simd"],
       // The instrumented program resolves a relative pattern against its own
       // working directory; resolve it here, where the user wrote it.
       ...(values["profile-generate"] === undefined

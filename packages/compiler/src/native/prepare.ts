@@ -765,6 +765,9 @@ export function prepareNativeExecutable(
           ...(options.exceptions === "rare" ? { rareExceptions: true } : {}),
           ...targetCpuField(options.targetCpu),
           ...(options.cpuDispatch === true && outputKind === "exe" ? { cpuDispatch: true } : {}),
+          ...(toolchain.target.platform === "wasi" && options.wasmSimd === false
+            ? { wasmSimd: false }
+            : {}),
           ...(carriesDebugSources(options.optimization, options.strip)
             ? {
                 debugSources: prepared.sourceTexts,
@@ -915,6 +918,9 @@ export function prepareNativeLibrary(
     targetTriple: toolchain.target.llvmTriple,
     pointerBits: toolchain.target.pointerBits,
     wasi: toolchain.target.platform === "wasi",
+    ...(toolchain.target.platform === "wasi" && options.wasmSimd === false
+      ? { wasmSimd: false }
+      : {}),
     objectAudit: options.sanitize === true,
     sanitizeAttributes: options.sanitize === true,
     timing,

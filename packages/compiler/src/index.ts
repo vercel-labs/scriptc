@@ -1249,6 +1249,13 @@ async function startupSymbolsOfModule(
   return [...startupSymbolsOf(parts), ...startupCalleesOf(parts)];
 }
 
+/** The wasmSimd emitter option: `false` only when `--no-wasm-simd` asked for
+ * a WASI module without SIMD128. Every other build leaves it unset, which
+ * emits the default `+simd128` feature. */
+function wasmSimdField(buildPlatform: string, wasmSimd: boolean | undefined): { wasmSimd?: false } {
+  return buildPlatform === "wasi" && wasmSimd === false ? { wasmSimd: false } : {};
+}
+
 /** The program functions a `--cpu-dispatch` build's profile names, when the
  * build uses one: emission copies only these, with the functions whose loop
  * x86-64-v3 widens. The profile names a function of a source file
@@ -1533,6 +1540,7 @@ async function prepareExecutableInput(
         ...inlineRcOption(opts.optimization, opts.sanitize === true),
         ...(nodeIslandModuleData === undefined ? {} : { nodeIslandModuleData }),
         ...targetCpuField(opts.targetCpu),
+        ...wasmSimdField(buildPlatform, opts.wasmSimd),
       });
     } catch (err) {
       if (!(err instanceof LlvmUnsupportedError)) throw err;
@@ -1636,6 +1644,7 @@ async function prepareExecutableInput(
       ...(opts.exceptions === "rare" ? { rareExceptions: true } : {}),
       ...targetCpuField(opts.targetCpu),
       ...(opts.cpuDispatch === true ? { cpuDispatch: true } : {}),
+      ...wasmSimdField(buildPlatform, opts.wasmSimd),
       ...(opts.profileGenerate === undefined ? {} : { profileGenerate: true }),
       ...(cpuCopyFunctionNames === undefined ? {} : { cpuCopyFunctions: cpuCopyFunctionNames }),
       runtimeFeaturesOut: emitted,
@@ -2385,6 +2394,7 @@ async function compileTracked(
       ...(opts.exceptions === "rare" ? { exceptions: "rare" as const } : {}),
       ...targetCpuField(opts.targetCpu),
       ...(opts.cpuDispatch === true ? { cpuDispatch: true as const } : {}),
+      ...(buildPlatform === "wasi" && opts.wasmSimd === false ? { wasmSimd: false as const } : {}),
       ...(profile === undefined ? {} : { profile: nativeProfileKey(profile) }),
       ...(functionLayoutDigest === undefined ? {} : { functionLayout: functionLayoutDigest }),
       ...checkerField(),
@@ -3231,6 +3241,7 @@ async function compileLibraryTracked(
     ...(opts.outPath !== undefined ? { outPath: opts.outPath } : {}),
     emitIr: opts.emitIr ?? false,
     sanitize: opts.sanitize ?? false,
+    ...(buildPlatform === "wasi" && opts.wasmSimd === false ? { wasmSimd: false as const } : {}),
     target: `${process.env["SCRIPTC_TARGET"] ?? "native"}:${buildPlatform}:${process.arch}`,
     compiler: [process.env["SCRIPTC_CC"] ?? "clang"],
     nodeVersion: process.version,
@@ -3317,6 +3328,7 @@ async function compileLibraryTracked(
       // debuggers and stack frames name the TypeScript lines.
       ...(carriesDebugSources(profile.optimization, false) ? { debugSources: sourceTexts } : {}),
       ...(profile.filePrefixMap.length === 0 ? {} : { sourcePathMap: profile }),
+      ...wasmSimdField(buildPlatform, opts.wasmSimd),
     });
     timing("llvm-emit", {
       output_bytes:

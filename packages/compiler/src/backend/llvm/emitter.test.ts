@@ -353,8 +353,17 @@ test("native functions get unwind tables and wasm32-wasi functions do not", () =
   expect(emitLlvmModule(module)).toMatch(/^attributes #0 = \{ sanitize_address uwtable \}$/m);
   const wasi = emitLlvmModule(module, { wasi: true, pointerBits: 32, sanitizeAttributes: false });
   expect(wasi).not.toContain("uwtable");
-  // A group needs an attribute: an ignored string attribute stands in.
-  expect(wasi).toMatch(/^attributes #0 = \{ "scriptc-function" \}$/m);
+  // A group needs an attribute: the module's SIMD128 target feature, which a
+  // WASI build carries by default, stands in.
+  expect(wasi).toMatch(/^attributes #0 = \{ "target-features"="\+simd128" \}$/m);
+  // Without the feature an ignored string attribute stands in.
+  const plain = emitLlvmModule(module, {
+    wasi: true,
+    pointerBits: 32,
+    sanitizeAttributes: false,
+    wasmSimd: false,
+  });
+  expect(plain).toMatch(/^attributes #0 = \{ "scriptc-function" \}$/m);
 });
 
 test("inline RC inlines every fast path at speed and keeps box releases as calls in release", () => {

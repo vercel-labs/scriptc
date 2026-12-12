@@ -676,7 +676,7 @@ test("CI runs the base commit's lane selection against the pull request's diff",
     'node "$RUNNER_TEMP/ci-lanes.mjs" --base "$BASE" --head "$HEAD" --pr "$PR" --github-output',
   );
   // The nightly sweep and manual runs, and a base without the script, run every lane.
-  expect(lanesScript.match(/every$/gm)).toHaveLength(2);
+  expect(lanesScript.match(/^\s*every(?: |$)/gm)).toHaveLength(2);
 });
 
 function runLanes(event: string, tier = "full", onlyLane = "") {
@@ -698,19 +698,19 @@ function runLanes(event: string, tier = "full", onlyLane = "") {
 test("pushes to main and merge queue groups run every lane except macos, and the macOS smoke job, and say which tier they run; the nightly sweep runs every lane but macos, and manual runs every lane", () => {
   // A push to main runs the global lanes the merge queue leaves out; a merge queue group runs the fast gate.
   expect(runLanes("push")).toBe(
-    "linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=true\nqueue=false\npost=true\n",
+    "linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=true\nmacos_network=false\nqueue=false\npost=true\n",
   );
   expect(runLanes("merge_group")).toBe(
-    "linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=true\nqueue=true\npost=false\n",
+    "linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=true\nmacos_network=false\nqueue=true\npost=false\n",
   );
   // The workflow starts on a merge queue group, which is what would become main.
   expect("merge_group" in workflow.on).toBe(true);
   // The complete macOS suite runs in the post-merge lanes (postmerge.yml), not in the nightly sweep.
   expect(runLanes("schedule")).toBe(
-    "linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=false\nqueue=false\npost=false\n",
+    "linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=false\nmacos_network=false\nqueue=false\npost=false\n",
   );
   expect(runLanes("workflow_dispatch")).toBe(
-    "linux=true\nmacos=true\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=false\nqueue=false\npost=false\n",
+    "linux=true\nmacos=true\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=false\nmacos_network=false\nqueue=false\npost=false\n",
   );
   expect(workflow.on.workflow_dispatch.inputs["macos_suite"]).toEqual({
     description: "The test suite to run on macOS",
@@ -721,9 +721,10 @@ test("pushes to main and merge queue groups run every lane except macos, and the
 });
 
 test("a pull request's fast tier turns every lane off and runs the fast tests", () => {
-  // The self-build is the one lane the fast tier may turn on: it follows the
-  // pull request's own diff, which this harness may or may not resolve
-  // (ci.yml reads it directly). Every other lane is off and the fast tests
+  // The self-build and the contract lanes follow the pull request's own diff:
+  // ci.yml reads the diff here, and the base commit's selector decides the
+  // contract lanes, so this harness may resolve them either way (in Actions it
+  // sees the real base and head). Every other lane is off and the fast tests
   // run either way.
   const outputs = Object.fromEntries(
     runLanes("pull_request", "fast")
@@ -738,15 +739,14 @@ test("a pull request's fast tier turns every lane off and runs the fast tests", 
     bootstrap: "false",
     profile: "false",
     islands: "false",
-    ir_contract: "false",
-    frontend_python: "false",
-    frontend_go: "false",
     macos_smoke: "false",
+    macos_network: "false",
     fast: "true",
     queue: "false",
     post: "false",
   });
-  expect(["true", "false"]).toContain(outputs.self_build);
+  for (const lane of ["self_build", "ir_contract", "frontend_python", "frontend_go"] as const)
+    expect(["true", "false"], lane).toContain(outputs[lane]);
   // Its expensive tier is a dispatch on the pull request's branch, which selects lanes as the pull request would.
   const step = workflow.jobs["lanes"]!.steps.find((candidate) => candidate.id === "lanes")!;
   expect(step.env!["EVENT"]).toBe("${{ inputs.pr != '' && 'pull_request' || github.event_name }}");
@@ -754,10 +754,11 @@ test("a pull request's fast tier turns every lane off and runs the fast tests", 
 });
 
 test("a canary merge queue or post-merge run takes the fast jobs, not the full lanes", () => {
-  for (const event of ["push", "merge_group"])
-    expect(runLanes(event, "canary"), event).toBe(
-      "linux=false\nmacos=false\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nself_build=false\nmacos_smoke=false\nfast=true\nqueue=false\npost=false\n",
-    );
+  const expected = (network: string) =>
+    `linux=false\nmacos=false\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nself_build=false\nmacos_smoke=false\nfast=true\nmacos_network=${network}\nqueue=false\npost=false\n`;
+  // A push runs the cheap macOS network slice; the merge queue leaves it to the pull request's own run.
+  expect(runLanes("push", "canary")).toBe(expected("true"));
+  expect(runLanes("merge_group", "canary")).toBe(expected("false"));
 });
 
 test("every job on a macOS runner is in the macos lane, but the main push smoke job", () => {
@@ -771,17 +772,19 @@ test("every job on a macOS runner is in the macos lane, but the main push smoke 
     "llvm_artifacts_macos_arm64_contracts",
     "llvm_artifacts_macos_arm64_install",
     "llvm_artifacts_macos_x64",
+    "macos_network_slice",
     "mobile_runtime_packs_ios",
     "native_macos",
     "tests_macos",
     "tests_macos_smoke",
   ]);
-  for (const [name, job] of macosJobs)
-    expect(job.if, name).toContain(
-      name === "tests_macos_smoke"
-        ? "needs.lanes.outputs.macos_smoke == 'true'"
-        : "needs.lanes.outputs.macos == 'true'",
-    );
+  const laneOf = (name: string) =>
+    name === "tests_macos_smoke"
+      ? "needs.lanes.outputs.macos_smoke == 'true'"
+      : name === "macos_network_slice"
+        ? "needs.lanes.outputs.macos_network == 'true'"
+        : "needs.lanes.outputs.macos == 'true'";
+  for (const [name, job] of macosJobs) expect(job.if, name).toContain(laneOf(name));
   // The smoke job runs the darwin smoke suite on one runner, building its own
   // native packages.
   const smoke = workflow.jobs["tests_macos_smoke"]!;
@@ -793,7 +796,7 @@ test("every job on a macOS runner is in the macos lane, but the main push smoke 
 test("a post-merge call runs only the lane it names, whatever event started its caller", () => {
   for (const event of ["workflow_run", "schedule", "workflow_dispatch", "push"])
     expect(runLanes(event, "full", "macos"), event).toBe(
-      "linux=false\nmacos=true\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nself_build=false\nmacos_smoke=false\n",
+      "linux=false\nmacos=true\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nself_build=false\nmacos_smoke=false\nmacos_network=false\n",
     );
   const directory = mkdtempSync(join(tmpdir(), "ci-lanes-"));
   try {

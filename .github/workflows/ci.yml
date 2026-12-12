@@ -210,6 +210,11 @@ jobs:
       frontend_go: ${{ steps.lanes.outputs.frontend_go || 'false' }}
       # The fast tier's own tests (fast_tests): on in a pull request's fast tier, off where every lane runs.
       fast: ${{ steps.lanes.outputs.fast || 'false' }}
+      # The cheap macOS arm64 LLVM-artifact slice over networking, HTTP/2, IPC
+      # and child-process programs: on every canary push and on a canary pull
+      # request whose diff reaches those paths. The complete macOS suite covers
+      # it on full runs.
+      macos_network: ${{ steps.lanes.outputs.macos_network || 'false' }}
       # The shards of the effects lane to run: all sixteen, or the one that a pull request changing compiler or
       # runtime sources samples (scripts/ci-lanes.mjs).
       effect_shards: ${{ steps.lanes.outputs.effect_shards || '[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]' }}
@@ -226,6 +231,8 @@ jobs:
       - id: lanes
         env:
           EVENT: ${{ inputs.pr != '' && 'pull_request' || github.event_name }}
+          # The branch a pull request targets: the macOS network slice is a canary-only lane.
+          BASE_REF: ${{ github.base_ref }}
           TIER: ${{ needs.validation_scope.outputs.tier }}
           ONLY_LANE: ${{ inputs.only_lane }}
           BASE: ${{ github.event.pull_request.base.sha }}
@@ -233,17 +240,43 @@ jobs:
           PR: ${{ github.event.pull_request.number || inputs.pr }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          every() { printf 'linux=true\nmacos=true\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=false\nqueue=false\npost=false\n' | tee -a "$GITHUB_OUTPUT"; }
+          # Every full lane. A canary pull request's full tier passes whether its diff reaches the macOS slice.
+          every() {
+            local network=${1:-false}
+            printf "linux=true\nmacos=true\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=false\nmacos_network=$network\nqueue=false\npost=false\n" |
+              tee -a "$GITHUB_OUTPUT"
+          }
           # A push to main and a merge queue group run the same lanes on the page; the queue and post outputs below
           # pick the tier, and each job's condition reads them.
           queued() {
-            printf 'linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=true\n' |
+            printf 'linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=true\nmacos_network=false\n' |
               tee -a "$GITHUB_OUTPUT"
           }
           # A dispatched full tier reads the pull request's base from the API.
           base() { [ -n "$BASE" ] || BASE=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq .base.sha); }
+          # The paths whose changes can move the networking, HTTP/2, IPC and child-process programs: runtime,
+          # compiler and CLI sources, the slice's corpus families (http/https/http2, net, dgram, tls, child, IPC,
+          # cluster, websocket and the compat-http fixtures), its harness and its list. The slice is a new lane read
+          # from the diff here, as self_build is, so a canary that predates it still runs it.
+          network_paths='^packages/(runtime|compiler|cli)/src/|^tests/corpus/([0-9]+-)?(compat-http|compat-errors-http2|als-http2|als-child-fork|http|https|http2|net-|dgram|tls|child|process-ipc|cluster-fork|websocket)|^tests/harness/(llvm-differential|macos-network-slice)|^scripts/ci/macos-network-cases\.mjs$'
+          # A pull request's diff against the slice paths. Only a canary pull request runs the lane; a base-less or
+          # uncomputable diff runs it (the same conservative stance as self_build). A dispatched full tier has no
+          # github.base_ref (EVENT is overridden to pull_request and inputs.pr is set), so read the base ref from the
+          # PR API.
+          network_from_diff() {
+            if [ -z "$BASE_REF" ] && [ -n "$PR" ]; then
+              BASE_REF=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq .base.ref 2> /dev/null || true)
+              if [ -z "$BASE_REF" ]; then echo true; return; fi
+            fi
+            [ "$BASE_REF" = canary ] || { echo false; return; }
+            if git diff --name-only --no-color "$BASE...$HEAD" > "$RUNNER_TEMP/changed-files.txt" 2> /dev/null; then
+              if grep -qE "$network_paths" "$RUNNER_TEMP/changed-files.txt"; then echo true; else echo false; fi
+            else
+              echo true
+            fi
+          }
           if [ "$ONLY_LANE" = macos ]; then
-            printf 'linux=false\nmacos=true\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nself_build=false\nmacos_smoke=false\n' | tee -a "$GITHUB_OUTPUT"
+            printf 'linux=false\nmacos=true\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nself_build=false\nmacos_smoke=false\nmacos_network=false\n' | tee -a "$GITHUB_OUTPUT"
           elif [ -n "$ONLY_LANE" ]; then
             echo "::error::unknown lane $ONLY_LANE"
             exit 1
@@ -252,7 +285,9 @@ jobs:
             # self-build: a source shape scriptc refuses compiles in no test, only in that build. Every other lane
             # stays off. The diff is read here rather than through the base lane selector, because a canary that
             # predates the self_build lane would not select it — and a pull request that adds the lane has to run
-            # it on itself. An uncomputable diff runs the build.
+            # it on itself. An uncomputable diff runs the build. A canary pull request whose diff reaches the
+            # networking, HTTP/2, IPC or child-process paths also runs the cheap macOS slice, and one whose diff
+            # cannot be computed runs it too.
             #
             # The optional frontend and IR-contract lanes are path-selected even on the fast tier, so a frontend or
             # IR-contract change runs them without a ci:full label. The base selector decides, as it does for the
@@ -272,16 +307,26 @@ jobs:
               else
                 printf 'self_build=false\n' | tee -a "$GITHUB_OUTPUT"
               fi
+              network=false
+              if [ "$BASE_REF" = canary ] && grep -qE "$network_paths" "$RUNNER_TEMP/changed-files.txt"; then
+                network=true
+              fi
+              printf "macos_network=$network\n" | tee -a "$GITHUB_OUTPUT"
               printf 'linux=false\nmacos=false\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nmacos_smoke=false\nfast=true\nqueue=false\npost=false\n' | tee -a "$GITHUB_OUTPUT"
             else
-              echo "The diff could not be computed: the self-build runs, every other lane stays off"
-              printf 'linux=false\nmacos=false\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nself_build=true\nmacos_smoke=false\nfast=true\nqueue=false\npost=false\n' | tee -a "$GITHUB_OUTPUT"
+              network=false
+              if [ "$BASE_REF" = canary ]; then network=true; fi
+              echo "The diff could not be computed: the self-build runs; the macOS network slice runs on a canary PR"
+              printf "linux=false\nmacos=false\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nself_build=true\nmacos_smoke=false\nmacos_network=$network\nfast=true\nqueue=false\npost=false\n" | tee -a "$GITHUB_OUTPUT"
             fi
           elif [ "$TIER" = canary ]; then
-            # Canary's merge queue and post-merge runs: the fast PR jobs and the canary tests, nothing else.
-            printf 'linux=false\nmacos=false\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nself_build=false\nmacos_smoke=false\nfast=true\nqueue=false\npost=false\n' | tee -a "$GITHUB_OUTPUT"
+            # Canary's merge queue and push runs: the fast PR jobs and the canary tests, nothing else. A push runs
+            # the cheap macOS network slice; the merge queue leaves it to the pull request's own run.
+            network=false
+            if [ "$EVENT" = push ]; then network=true; fi
+            printf "linux=false\nmacos=false\neffects=false\nbootstrap=false\nprofile=false\nislands=false\nself_build=false\nmacos_smoke=false\nfast=true\nmacos_network=$network\nqueue=false\npost=false\n" | tee -a "$GITHUB_OUTPUT"
           elif [ "$EVENT" = schedule ]; then
-            printf 'linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=false\nqueue=false\npost=false\n' | tee -a "$GITHUB_OUTPUT"
+            printf 'linux=true\nmacos=false\neffects=true\nbootstrap=true\nprofile=true\nislands=true\nself_build=true\nir_contract=true\nfrontend_python=true\nfrontend_go=true\nmacos_smoke=false\nmacos_network=false\nqueue=false\npost=false\n' | tee -a "$GITHUB_OUTPUT"
           elif [ "$EVENT" = merge_group ]; then
             queued
             printf 'queue=true\npost=false\n' | tee -a "$GITHUB_OUTPUT"
@@ -292,10 +337,10 @@ jobs:
             every
           elif base && git show "$BASE:scripts/ci-lanes.mjs" > "$RUNNER_TEMP/ci-lanes.mjs" 2> /dev/null; then
             node "$RUNNER_TEMP/ci-lanes.mjs" --base "$BASE" --head "$HEAD" --pr "$PR" --github-output
-            printf 'queue=false\npost=false\n' | tee -a "$GITHUB_OUTPUT"
+            printf "macos_network=$(network_from_diff)\nqueue=false\npost=false\n" | tee -a "$GITHUB_OUTPUT"
           else
             echo "The base commit has no scripts/ci-lanes.mjs: every lane"
-            every
+            every "$(network_from_diff)"
           fi
 
   # The tests a merge queue group runs, from scripts/ci/queue-tests.mjs. Today that is every plain shard, with no
@@ -968,6 +1013,56 @@ jobs:
         uses: ./.github/actions/failure-report
         with:
           name: failure-report-macos-smoke
+
+  # The full-tier-only macOS LLVM artifact lane caught HTTP/2 timeouts on
+  # Darwin, IPC disconnect ordering and an HTTP client early-response write
+  # only at release time. This is the cheap early copy: the same packaged
+  # helper and flags as llvm_artifacts_macos_arm64, over a fixed list of
+  # networking, HTTP/2, IPC and child-process programs (release and dev), on
+  # every canary push and on a canary pull request that reaches those paths.
+  # It runs beside the fast tier: the native packages restore from their cache
+  # when the runtime inputs are unchanged.
+  macos_network_slice:
+    needs: [validation_scope, lanes, code_quality]
+    if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.macos_network == 'true' && needs.lanes.outputs.queue != 'true' }}
+    name: test (macOS, plain, networking/HTTP2/IPC slice)
+    runs-on: macos-15
+    # The list is 164 programs, about eight minutes of llvm-differential in
+    # both modes on a hosted runner, plus the native package restore and build.
+    timeout-minutes: 40
+    env:
+      SCRIPTC_TEST_WORKERS: "4"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 11.1.3
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # The darwin runtime pack builds with the pinned Zig (ICU included), so
+      # the job needs it on PATH exactly as native_macos does.
+      - uses: ./.github/actions/zig
+      - uses: ./.github/actions/native-packages
+        with:
+          target: darwin-arm64
+      - run: pnpm build
+      # The slice's Node island programs load Node from a libnode pack, and
+      # fail rather than skip on macOS CI when none is configured.
+      - uses: ./.github/actions/libnode
+      - name: LLVM differential network, HTTP/2, IPC and child-process slice
+        run: |
+          SCRIPTC_LLVM_TEST_CASES=$(node scripts/ci/macos-network-cases.mjs) \
+            pnpm test tests/harness/llvm-differential.test.ts --reporter=verbose
+      - name: Keep the failure report
+        if: failure()
+        uses: ./.github/actions/failure-report
+        with:
+          name: failure-report-macos-network-slice
 
   # One build of the LLVM helper and runtime pack feeds every Linux job on the
   # run: the test shards, the seeds, and the native compiler build below. The
@@ -2421,6 +2516,7 @@ jobs:
         tests,
         tests_macos,
         tests_macos_smoke,
+        macos_network_slice,
         native_linux,
         native_compiler,
         effects,
@@ -2473,8 +2569,11 @@ jobs:
               case "$MODE" in
                 canary)
                   # Canary's lighter tier: the fast PR jobs plus the compiler source-rule and snapshot tests. The
-                  # heavy lanes run only on main.
+                  # heavy lanes run only on main; a push also runs the macOS network slice.
                   require fast_tests "${{ needs.fast_tests.result }}"
+                  if [ "${{ needs.lanes.outputs.macos_network }}" = true ]; then
+                    require macos_network_slice "${{ needs.macos_network_slice.result }}"
+                  fi
                   ;;
                 queue)
                   # The merge queue's fast gate: the plain shards and the checks above them. Everything the queue
@@ -2516,6 +2615,7 @@ jobs:
                   lane tests "${{ needs.tests.result }}" "${{ needs.lanes.outputs.linux }}"
                   lane tests_macos "${{ needs.tests_macos.result }}" "${{ needs.lanes.outputs.macos }}"
                   lane tests_macos_smoke "${{ needs.tests_macos_smoke.result }}" "${{ needs.lanes.outputs.macos_smoke }}"
+                  lane macos_network_slice "${{ needs.macos_network_slice.result }}" "${{ needs.lanes.outputs.macos_network }}"
                   lane native_linux "${{ needs.native_linux.result }}" "${{ needs.lanes.outputs.linux }}"
                   lane self_build "${{ needs.native_compiler.result }}" "${{ needs.lanes.outputs.self_build }}"
                   lane effects "${{ needs.effects.result }}" "${{ needs.lanes.outputs.effects }}"

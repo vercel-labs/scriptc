@@ -38,7 +38,7 @@ const cacheDir = join(repoRoot, "node_modules/.cache/scriptc-tests");
 // Same corpus, same SCRIPTC_TEST_SHARD slice as differential.test.ts (the
 // two files split identically, so a shard's compile cache serves both lanes).
 const ENTRY_EXTS = ["ts", "js", "mjs", "cjs"];
-const files = corpusSelect(
+let files = corpusSelect(
   ENTRY_EXTS.flatMap((ext) => [
     ...globSync(join(corpusDir, `*.${ext}`)),
     ...globSync(join(corpusDir, `*/main.${ext}`)),
@@ -46,6 +46,21 @@ const files = corpusSelect(
   (f) => f.slice(corpusDir.length + 1),
   process.env["SCRIPTC_SAN"] === "1",
 );
+// The canary macOS slice (scripts/ci/macos-network-cases.mjs) names its entry
+// programs instead of sharding the whole corpus. A name that no longer exists
+// fails the slice rather than silently narrowing it.
+const requestedCases = process.env["SCRIPTC_LLVM_TEST_CASES"];
+if (requestedCases !== undefined && requestedCases !== "") {
+  const wanted = requestedCases
+    .split(",")
+    .map((name) => name.trim())
+    .filter(Boolean);
+  const available = new Set(files.map((file) => file.slice(corpusDir.length + 1)));
+  const missing = wanted.filter((name) => !available.has(name));
+  if (missing.length > 0)
+    throw new Error(`SCRIPTC_LLVM_TEST_CASES names no corpus entry: ${missing.join(", ")}`);
+  files = files.filter((file) => wanted.includes(file.slice(corpusDir.length + 1)));
+}
 const sanitize = process.env["SCRIPTC_SAN"] === "1";
 const cpuDispatch = process.env["SCRIPTC_CPU_DISPATCH"] === "1";
 const targetCpu = process.env["SCRIPTC_TARGET_CPU"] as TargetCpu | undefined;

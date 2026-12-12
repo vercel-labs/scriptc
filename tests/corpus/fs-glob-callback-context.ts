@@ -133,6 +133,42 @@ const steps: (() => void)[] = [
       );
     });
   },
+  () => {
+    const seen: string[] = [];
+    glob(
+      "**/*.ts",
+      any({
+        cwd: "d",
+        withFileTypes: true,
+        exclude: (entry: any) => {
+          seen.push(`${entry.name}:${entry.isDirectory()}:${mask(entry.parentPath)}`);
+          return entry.name === "sub";
+        },
+      }),
+      (err: any, rows: any) => {
+        console.log("cwd option exclude", err, describe(rows), seen.join(" "));
+        steps.shift()?.();
+      },
+    );
+  },
+  () => {
+    const seen: string[] = [];
+    glob(
+      ["*.txt", "d/*.ts"],
+      any({
+        exclude: (p: any) => {
+          seen.push(p);
+          if (seen.length === 1) process.chdir(other);
+          return false;
+        },
+      }),
+      (err: any, files: any) => {
+        process.chdir(root);
+        console.log("exclude chdir", err, files.join(" "), seen.join(" "));
+        steps.shift()?.();
+      },
+    );
+  },
   () =>
     inDeletedCwd("deleted", () => {
       attempt("deleted sync empty", () => globSync([]).length);

@@ -11594,11 +11594,18 @@ function lowerObjectStaticCall(
       // untyped `options`), and the record's dyn conversion is a live
       // capsule whose field writes reach the record — a key the shape
       // does not name stays on the view, as the copy keeps it in Node.
+      // A record source joins on the same rule again: the options-merge
+      // idiom `Object.assign(defaults, opts)` over two object literals is
+      // how JavaScript libraries merge configuration, and the source's
+      // keys only partially overlap the target's — the strict per-field
+      // helper below cannot plan them, while the live capsule writes each
+      // key exactly where Node does.
       if (
         tProbe?.type.kind === "dyn" ||
         ((tProbe?.type.kind === "object" || tProbe?.type.kind === "record") &&
           lowerer.mapTypeOf(lowerer.typeOf(call))?.kind === "dyn") ||
-        (tProbe?.type.kind === "record" && sProbe?.type.kind === "dyn")
+        (tProbe?.type.kind === "record" &&
+          (sProbe?.type.kind === "dyn" || sProbe?.type.kind === "record"))
       ) {
         const loc = locOf(call);
         const target = lowerer.lowerExpr(call.arguments.nodes[0]!);

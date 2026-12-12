@@ -1176,15 +1176,23 @@ class ModuleScanner {
       this.add("R1.4", "loader-hook", `'${resolved}()'`, call);
       return;
     }
-    // Prototype mutation through the call forms is not an island reason:
-    // the dynamic object model carries a replaced prototype on functions,
-    // plain objects, class instances and arrays (the transpiled-Error idiom
-    // included), and reads, writes, enumeration, accessors and instanceof
-    // observe it as Node does. The `__proto__` write forms below still are.
+    // Prototype mutation through the call forms is not an island reason
+    // when the target is program data: the dynamic object model carries a
+    // replaced prototype on functions, plain objects, class instances and
+    // arrays (the transpiled-Error idiom included), and reads, writes,
+    // enumeration, accessors and instanceof observe it as Node does. A
+    // target rooted at a builtin mutates the runtime's own objects —
+    // Object.setPrototypeOf(Array.prototype, …) must behave the way the
+    // island answers — so that target stays an island reason, as do the
+    // `__proto__` write forms below.
     if (
       (text === "Object.setPrototypeOf" && this.isGlobal("Object")) ||
       (text === "Reflect.setPrototypeOf" && this.isGlobal("Reflect"))
     ) {
+      const target = first === undefined ? undefined : stripWrappers(first);
+      if (target !== undefined && this.patchesBuiltinValue(target)) {
+        this.add("R2.2", "prototype-write", `'${text}()' on a builtin`, call);
+      }
       return;
     }
     // defineProperty outside the module object and interop helpers
@@ -1451,7 +1459,11 @@ class ModuleScanner {
         // builtin's name: neither is a patch.
         if (rest.startsWith(".")) {
           const key = rest.slice(1).split(".")[0]!.split("[")[0]!;
-          fences = this.isGlobal(key);
+          // The root spelling decides, not the scope: globalThis.Array reads
+          // the real builtin even where a local declaration shadows the
+          // name, so the binding-aware isGlobal would misclassify the write
+          // as a namespaced application key.
+          fences = BUILTIN_GLOBALS.has(key);
         } else fences = false;
       }
       if (fences && !this.allowedWrite(member))

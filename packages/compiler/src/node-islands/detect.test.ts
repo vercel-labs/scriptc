@@ -112,6 +112,12 @@ describe("R2 object-model markers", () => {
       ),
     ).toEqual([]);
     expect(markers("const d = { __proto__: null };")).toEqual([]);
+    // A target rooted at a builtin mutates the runtime's own objects: that
+    // patch must behave the way the island answers.
+    expect(markers("Object.setPrototypeOf(Array.prototype, x);")).toEqual([
+      "R2.2 prototype-write",
+    ]);
+    expect(markers("Object.setPrototypeOf(Array, x);")).toEqual(["R2.2 prototype-write"]);
   });
 
   test("R2.3 shape mutation outside the checker's view", () => {
@@ -243,6 +249,9 @@ describe("R2 object-model markers", () => {
     expect(markers('globalThis["@effect/Fiber/current"] = v;')).toEqual([]);
     expect(markers("globalThis[computedKey] = v;")).toEqual([]);
     expect(markers('globalThis["Array"] = v;')).toEqual(["R2.5 builtin-write"]);
+    // The root spelling decides even where a local declaration shadows the
+    // builtin's name: globalThis.Array reads the real one.
+    expect(markers("const Array = X; globalThis.Array = v;")).toEqual(["R2.5 builtin-write"]);
     expect(markers("const fs = require('fs'); fs.close = patched;")).toEqual([
       "R2.5 builtin-patch",
     ]);

@@ -36,6 +36,8 @@ console.log(typeof convert);
   expect(ll).toContain("@sc_dfab_");
   expect(ll).toContain("@scr_dyn_this_push_dyn");
   expect(ll).not.toContain("@scr_dyn_bind");
+  const dcbfBody = ll.match(/define internal ptr @sc_dcbf_[^\n]+\{([\s\S]*?)\n\}/)?.[1] ?? "";
+  expect(dcbfBody).not.toContain("@scr_dyn_adopt_identity");
 });
 
 test("dynCheck for a data-only record emits no bound handle adapter", async () => {

@@ -4186,6 +4186,12 @@ export function lowerIntrinsicProperty(
       name === "hash"
     ) {
       const receiver = lowerer.lowerExpr(expr.expression);
+      // A JavaScript parameter can infer URL from a default while its slot
+      // holds a dynamic value. Read the actual argument, not the default.
+      if (receiver.type.kind === "dyn" && isJsSourceFile(ts.getSourceFileOfNode(expr))) {
+        const loc = locOf(expr);
+        return { kind: "dynKeyGet", value: receiver, key: strLit(name, loc), type: DYN, loc };
+      }
       const fn =
         name === "protocol"
           ? "url.protocol"

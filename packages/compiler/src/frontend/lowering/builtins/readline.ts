@@ -724,6 +724,7 @@ export function lowerReadlineMethodCall(
     // through an untyped setPrompt survives with its identity, so the
     // result is checked-dynamic. Typed code coerces it back to the
     // declared string at the use.
+    lowerer.dynPromptReads.add(call);
     return { kind: "libCall", fn: "rl.getPromptDyn", args: [receiver()], type: DYN, loc };
   }
   if (name === "getCursorPos" && args.length === 0) {
@@ -1380,6 +1381,7 @@ export function lowerReadlineCreateCall(
   let output: LoweredOutput = { kind: "none" };
   let crlf: IrExpr = numLit(0, loc);
   let prompt: IrExpr | null = null;
+  let promptValue: IrExpr | null = null;
   let signal: IrExpr | null = null;
   // the history and editing options (scr_rl_check_options' flags)
   let tabSize: IrExpr | null = null;
@@ -1593,7 +1595,10 @@ export function lowerReadlineCreateCall(
       } else if (member === "crlfDelay") {
         crlf = holdOption("%rlCrlfOption", lowerer.lowerExprExpecting(value, F64));
       } else if (member === "prompt") {
-        prompt = holdOption("%rlPromptOption", lowerer.lowerExprExpecting(value, STRING));
+        const lowered = lowerer.lowerExpr(value);
+        if (lowered.type.kind === "string") prompt = holdOption("%rlPromptOption", lowered);
+        else
+          promptValue = holdOption("%rlPromptOptionValue", lowerer.coerceInto(value, lowered, DYN));
       } else if (member === "signal") {
         signal = holdOption("%rlSignalOption", lowerer.lowerExprExpecting(value, DYN));
       } else {
@@ -1723,6 +1728,7 @@ export function lowerReadlineCreateCall(
     !history &&
     !removeDups &&
     !completer &&
+    promptValue === null &&
     terminalMode === null
   ) {
     return create;
@@ -1763,6 +1769,34 @@ export function lowerReadlineCreateCall(
   const id = lowerer.declareHiddenLocal("%rl", F64);
   const idRef: IrExpr = { kind: "varRef", localId: id.id, type: F64, loc };
   stmts.push({ kind: "varDecl", localId: id.id, init: create, loc });
+  if (promptValue !== null) {
+    stmts.push({
+      kind: "if",
+      cond: {
+        kind: "dynTest",
+        test: "undefined",
+        negated: true,
+        value: promptValue,
+        type: BOOL,
+        loc,
+      },
+      then: [
+        {
+          kind: "exprStmt",
+          expr: {
+            kind: "libCall",
+            fn: "rl.setPromptDyn",
+            args: [idRef, promptValue],
+            type: VOID,
+            loc,
+          },
+          loc,
+        },
+      ],
+      else_: null,
+      loc,
+    });
+  }
   stmts.push({
     kind: "exprStmt",
     expr: {

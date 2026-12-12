@@ -40,7 +40,7 @@ import { InternalCompilerError } from "../../errors.js";
  *               FUNC=8 HANDLE=9.
  *   ScrBytes { rc +0; len +8; elem +16; data +24 }.
  *   ScrDynPath { parent, key, index } — the %ScrDynPath type. */
-import type { IrRecordShape, IrType, IrUnionDef } from "../../ir/ir.js";
+import type { IrExpr, IrRecordShape, IrType, IrUnionDef } from "../../ir/ir.js";
 import {
   accessorSlotProp,
   adoptsAtTypedSlot,
@@ -1135,6 +1135,19 @@ export class LlDyn {
   }
 
   /* ── dyn node plumbing ─────────────────────────────────────────────── */
+
+  /** A `dynCheck` whose guarding test already proved the kind of its
+   * value (dynCheck.kindProven): the conversion is a read of the payload,
+   * with no check that could fail. Null for any other check. */
+  provenCheck(e: IrExpr): (IrExpr & { kind: "dynCheck" }) | null {
+    return e.kind === "dynCheck" && e.kindProven === true && e.type.kind === "string" ? e : null;
+  }
+
+  /** The string a dyn node `d` of kind string holds, borrowed from `d`
+   * (the payload slot at +16); a proven check's read. */
+  provenStringPayload(B: BlockBuilder, d: string): string {
+    return this.payloadOf(B, d, "ptr");
+  }
 
   /** Loads a dyn node's kind tag (after the size_t rc word). */
   /** i1: the checked-dynamic value `d` is undefined. */

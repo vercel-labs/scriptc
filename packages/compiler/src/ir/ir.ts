@@ -4785,6 +4785,12 @@ export type IrExpr =
        * in its path (`$.projectId`), where a standalone check names only
        * the root (`$`). */
       pathKey?: string;
+      /** A string target whose value a guarding `dynTest` string already
+       * proved holds a string (the string arm of a dyn receiver's method
+       * call): the conversion reads the string out of the value without
+       * the check, which cannot fail. `value` is a read of a local nothing
+       * rebinds between the test and the conversion. */
+      kindProven?: true;
       type: IrType;
       loc: SrcLoc;
     };

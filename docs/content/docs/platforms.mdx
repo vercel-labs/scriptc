@@ -16,7 +16,7 @@ The compiler runs on:
 
 It can build:
 
-- Executables for macOS (arm64, x64; macOS 14.0 minimum), Linux (arm64, x64; glibc or musl), and Windows (x64).
+- Executables for macOS (arm64, x64; macOS 14.0 minimum), Linux (arm64, x64; glibc or musl), and Windows (x64, and arm64 as a cross-compile target).
 - WebAssembly modules for WASI Preview 1.
 - Static libraries for iOS and Android apps, in [library mode](#ios-and-android-arm64-library-mode).
 
@@ -46,12 +46,13 @@ $ SCRIPTC_TARGET=aarch64-linux-gnu.2.36 scriptc build fib.ts -o fib-linux >/dev/
 | `x86_64-linux-musl` | `@scriptc/runtime-linux-x64-musl` |
 | `aarch64-linux-musl` | `@scriptc/runtime-linux-arm64-musl` |
 | `x86_64-windows-gnu` | `@scriptc/runtime-win32-x64-msvc` |
+| `aarch64-windows-gnu` | `@scriptc/runtime-win32-arm64-msvc` |
 | `wasm32-wasi` | `@scriptc/runtime-wasm32-wasi` |
 | `aarch64-apple-ios` (library mode) | `@scriptc/runtime-ios-arm64` |
 | `aarch64-apple-ios-simulator` (library mode) | `@scriptc/runtime-ios-simulator-arm64` |
 | `aarch64-linux-android` (library mode) | `@scriptc/runtime-android-arm64` |
 
-Windows is the target whose pack name differs most from its triple: `x86_64-windows-gnu` builds against `@scriptc/runtime-win32-x64-msvc`, the pack named for the `win32-x64` process it runs in. The mobile targets produce library-mode archives only.
+Windows is the target whose pack name differs most from its triple: `x86_64-windows-gnu` builds against `@scriptc/runtime-win32-x64-msvc`, the pack named for the `win32-x64` process it runs in, and `aarch64-windows-gnu` against `@scriptc/runtime-win32-arm64-msvc`. The mobile targets produce library-mode archives only.
 
 You can also point `SCRIPTC_RUNTIME_PACK` at a runtime pack directory, which is useful with the standalone compiler archives. Adding a pack doesn't require reinstalling the compiler.
 
@@ -86,6 +87,19 @@ fib.exe: PE32+ executable (console) x86-64, for MS Windows
 Windows executables support `child_process`, `net`, `http`, `https`, `tls`, `http2`, `dgram`, `dns`, and `fetch`, and they are tested against Node.js on Windows.
 
 Executables open a console window by default. For an application that shows its own window, build with `--windows-subsystem=gui` so Windows doesn't open an extra console.
+
+### Windows (arm64)
+
+Windows on arm64 is a cross-compile target: build from any supported host with zig and the `@scriptc/runtime-win32-arm64-msvc` runtime pack.
+
+```console
+$ npm install --save-dev @scriptc/runtime-win32-arm64-msvc@0.5.0
+$ SCRIPTC_TARGET=aarch64-windows-gnu scriptc build fib.ts -o fib.exe
+$ file fib.exe
+fib.exe: PE32+ executable (console) Aarch64, for MS Windows
+```
+
+These executables use the same Windows implementations as x86_64, but scriptc's tests don't run them on arm64 Windows yet. Calling into Node.js with `@scriptc/node` isn't available for this target and fails the build with `SC3002`.
 
 <span id="webassembly-wasi-preview-1" />
 
@@ -139,7 +153,7 @@ The library profile declares the exported functions, the host callbacks the libr
 
 ## Runtime pack capabilities
 
-Runtime packs differ in the native code they carry, and a program that needs a capability its pack omits fails the build with `SC3002`. The one difference in the supported targets is `Intl`.
+Runtime packs differ in the native code they carry, and a program that needs a capability its pack omits fails the build with `SC3002`. The differences in the supported targets are `Intl` and, for `aarch64-windows-gnu`, calls into Node.js.
 
 `Intl` is implemented over ICU. The `linux-x64-gnu` and macOS packs build the pinned ICU 78.3 release into the pack. The macOS packs link that copy rather than calling the macOS library, so an Intl format prints what Node prints on every macOS release, including releases whose system ICU is an older major; a pack that took ICU from the host instead would refuse a host whose major differs, by name. Every pack that answers `Intl` installs `icudt78l.dat` beside an executable that uses it, the same 18.7 MiB copy on every target, and one with no data file refuses rather than print another release's formats. The `intl.` fast paths that need no ICU — `NumberFormat` for `en-US` without options and the grapheme segmenter that string width and length use — work in every pack. Everything else under `Intl` is ICU-backed.
 
@@ -152,11 +166,14 @@ Runtime packs differ in the native code they carry, and a program that needs a c
 | `arm64-apple-macosx14.0.0` | `@scriptc/runtime-darwin-arm64` | Yes |
 | `x86_64-apple-macosx14.0.0` | `@scriptc/runtime-darwin-x64` | Yes |
 | `x86_64-windows-gnu` | `@scriptc/runtime-win32-x64-msvc` | No |
+| `aarch64-windows-gnu` | `@scriptc/runtime-win32-arm64-msvc` | No |
 | `wasm32-wasi` | `@scriptc/runtime-wasm32-wasi` | No |
 | `aarch64-apple-ios`, `aarch64-apple-ios-simulator` | `@scriptc/runtime-ios-arm64`, `@scriptc/runtime-ios-simulator-arm64` | No (library mode) |
 | `aarch64-linux-android` | `@scriptc/runtime-android-arm64` | No (library mode) |
 
 A program for a target without ICU-backed `Intl` — every pack but `linux-x64-gnu`, `darwin-arm64` and `darwin-x64` — that reaches it, directly or through a dependency's own import graph, fails with an `SC3002` that names the target and says which packs provide `Intl`. Windows keeps that refusal on purpose: its system `icu.dll` is ICU 72, several releases behind the ICU that Node bundles, so a binary there would print different output rather than Node's. The error points at the import whose path reached the call, which is not necessarily where the call itself sits; `scriptc coverage` lists the `Intl` members the program reaches when you need to find it. Removing the `Intl` use from the program's graph (or the dependency that reaches it) is the only way to build it for those targets today.
+
+The `@scriptc/runtime-win32-arm64-msvc` pack carries no Node islands: they switch to Node.js's stack with x86_64 code. A program that calls into Node.js with `@scriptc/node` fails to build for `aarch64-windows-gnu` with an `SC3002` that names the target; build it for `x86_64-windows-gnu` instead.
 
 ## Summary
 
@@ -183,6 +200,11 @@ A program for a target without ICU-backed `Intl` — every pack but `linux-x64-g
       <td>Windows x86_64</td>
       <td>Build on Windows, or <code>SCRIPTC_TARGET=x86_64-windows-gnu</code></td>
       <td>Servers, TLS, <code>fetch</code>, and <code>child_process</code>. Links with zig's Windows sysroot.</td>
+    </tr>
+    <tr>
+      <td>Windows arm64</td>
+      <td><code>SCRIPTC_TARGET=aarch64-windows-gnu</code> with zig</td>
+      <td>Cross-compile only. Same Windows support as x86_64, except calls into Node.js. Not yet tested on arm64 Windows.</td>
     </tr>
     <tr>
       <td>iOS arm64 (device and simulator)</td>

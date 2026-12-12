@@ -29,6 +29,7 @@ import {
 import {
   LINUX_X64_GNU_TARGET,
   MACOS_ARM64_TARGET,
+  WINDOWS_ARM64_MSVC_TARGET,
   WINDOWS_X64_MSVC_TARGET,
   type NativeTargetSpec,
 } from "./targets.js";
@@ -43,7 +44,7 @@ const BASE: NativeLinkFeatures = noLinkFeatures();
 
 async function fixture(
   target: NativeTargetSpec = MACOS_ARM64_TARGET,
-  options: { icu?: boolean; systemIcu?: boolean } = {},
+  options: { icu?: boolean; systemIcu?: boolean; island?: boolean } = {},
 ) {
   const root = await mkdtemp(join(tmpdir(), "scriptc-runtime-pack-unit-"));
   const packagePath = join(root, "package.json");
@@ -80,6 +81,7 @@ async function fixture(
     options.systemIcu === true ? await artifact("artifacts/intlSystem.o", "intlSystem") : null;
   const icuData =
     options.systemIcu === true ? await artifact("artifacts/icu/icudt78l.dat", "icudt78l") : null;
+  const island = options.island === true ? await artifact("artifacts/island.o", "island") : null;
   await writeFile(join(root, "license.txt"), "license");
   const units = [
     {
@@ -123,6 +125,15 @@ async function fixture(
             source: "scr_intl_icu_system.c",
             predicate: "intl",
             variants: [{ id: "default", when: {}, defines: [], ...intlSystem }],
+          },
+        ]),
+    ...(island === null
+      ? []
+      : [
+          {
+            source: "scr_node_island.c",
+            predicate: "nodeIsland" as const,
+            variants: [{ id: "default", when: {}, defines: [], ...island }],
           },
         ]),
   ];
@@ -1274,5 +1285,24 @@ describe("runtime pack Intl capability", () => {
     const plain = selectRuntimePackArtifacts(manifest, BASE, "release");
     expect(plain.runtime.map((variant) => variant.path)).toEqual(["artifacts/base.o"]);
     expect(plain.data).toEqual([]);
+  });
+});
+
+describe("runtime pack Node island capability", () => {
+  test("the pack that carries scr_node_island.c links it for a program that calls into Node", async () => {
+    const { manifest } = await fixture(WINDOWS_X64_MSVC_TARGET, { island: true });
+    const selected = selectRuntimePackArtifacts(manifest, { ...BASE, nodeIsland: true }, "release");
+    expect(selected.runtime.map((variant) => variant.path)).toContain("artifacts/island.o");
+  });
+
+  test("a pack without the island units refuses Node islands by target", async () => {
+    const { manifest } = await fixture(WINDOWS_ARM64_MSVC_TARGET);
+    expect(() =>
+      selectRuntimePackArtifacts(manifest, { ...BASE, nodeIsland: true }, "release"),
+    ).toThrow(
+      /the windows-arm64-msvc runtime pack has no Node island support: it ships no Node island objects/,
+    );
+    // A program that never calls into Node links as before.
+    expect(selectRuntimePackArtifacts(manifest, BASE, "release").runtime).toHaveLength(1);
   });
 });

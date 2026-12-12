@@ -1,5 +1,6 @@
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { release as osRelease, tmpdir } from "node:os";
@@ -16,6 +17,19 @@ const supported =
   process.platform === "darwin" &&
   process.arch === "arm64" &&
   Number.parseInt(osRelease().split(".", 1)[0] ?? "", 10) >= 24;
+// Windows on arm64 is a cross target only. Its runtime pack is built with
+// SCRIPTC_BUILD_CROSS=1, and the cross outputs are checked where it has been
+// and zig can link them.
+const windowsArm64 =
+  existsSync(join(repoRoot, "packages/runtime-win32-arm64-msvc/runtime-pack.json")) &&
+  (() => {
+    try {
+      execFileSync("zig", ["version"], { stdio: "ignore" });
+      return true;
+    } catch {
+      return false;
+    }
+  })();
 const dirs: string[] = [];
 
 afterEach(async () => {
@@ -118,4 +132,32 @@ describe.runIf(supported)("macOS arm64 native outputs", () => {
     });
     await expect(readFile(output)).rejects.toMatchObject({ code: "ENOENT" });
   });
+});
+
+describe.runIf(windowsArm64)("Windows arm64 cross outputs", () => {
+  const IMAGE_FILE_MACHINE_ARM64 = 0xaa64;
+
+  test("objects and executables are ARM64 COFF", async () => {
+    const { dir, entry } = await fixture();
+    const env = {
+      ...process.env,
+      SCRIPTC_TARGET: "aarch64-windows-gnu",
+      SCRIPTC_CACHE_DIR: join(dir, "cache"),
+    };
+    const object = join(dir, "hello.obj");
+    await cli(["build", entry, "--emit=obj", "-o", object], env);
+    // A COFF object starts with its machine field.
+    expect((await readFile(object)).readUInt16LE(0)).toBe(IMAGE_FILE_MACHINE_ARM64);
+
+    const executable = join(dir, "hello.exe");
+    await cli(["build", entry, "-o", executable], env);
+    const image = await readFile(executable);
+    expect(image.toString("ascii", 0, 2)).toBe("MZ");
+    const pe = image.readUInt32LE(0x3c);
+    expect(image.toString("ascii", pe, pe + 4)).toBe("PE\0\0");
+    expect(image.readUInt16LE(pe + 4)).toBe(IMAGE_FILE_MACHINE_ARM64);
+    // PE32+, console subsystem.
+    expect(image.readUInt16LE(pe + 24)).toBe(0x20b);
+    expect(image.readUInt16LE(pe + 24 + 68)).toBe(3);
+  }, 300_000);
 });

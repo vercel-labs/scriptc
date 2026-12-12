@@ -15,9 +15,16 @@
  *
  * A module that left lowering with an island record and no island call
  * loses the record. */
-import { basename, dirname } from "node:path";
+import { readFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
+import {
+  nodeIslandRefusal,
+  parseRuntimePackManifest,
+  type RuntimePackManifest,
+} from "../backend/runtime-pack-core.js";
 import type { CompileOutputKind } from "../compile-types.js";
 import {
+  nativeCodegenDiag,
   nodeIslandModuleDiag,
   nodeIslandNodeDiag,
   type ScrDiagnostic,
@@ -45,6 +52,31 @@ export interface IslandBuildRequest {
    * (PreparedExecutableModule.nodeIslandUse), which SC8005's hint names
    * when no pack can be recorded. */
   nodeIslandUse?: { file: string; api: string };
+  /** The directory of the target's runtime pack, or null when none is
+   * installed. A pack without the island units refuses the program before
+   * a libnode pack is looked for, so the build names the capability the
+   * target lacks rather than a libnode pack it could never use. */
+  runtimePack?: () => string | null;
+}
+
+/** The SC3002 of a runtime pack that ships no island units
+ * (nodeIslandRefusal), or null. An absent or unreadable pack is reported
+ * where the link loads it. */
+function runtimePackIslandRefusal(root: string | null, entryPath: string): ScrDiagnostic | null {
+  if (root === null) return null;
+  let manifest: RuntimePackManifest;
+  try {
+    manifest = parseRuntimePackManifest(
+      JSON.parse(readFileSync(join(root, "runtime-pack.json"), "utf8")),
+    );
+  } catch {
+    return null;
+  }
+  const release = manifest.flavors.release;
+  const refusal = release === undefined ? null : nodeIslandRefusal(manifest, release);
+  return refusal === null
+    ? null
+    : nativeCodegenDiag("SC3002", refusal.message, entryPath, refusal.hint);
 }
 
 export type FinishedIslands =
@@ -73,6 +105,8 @@ export function finishNodeIslands(
     return { ok: true };
   }
   if (outputKind === "exe") {
+    const refused = runtimePackIslandRefusal(request.runtimePack?.() ?? null, entryPath);
+    if (refused !== null) return { ok: false, diagnostic: refused };
     const target = request.target();
     const recorded = libnodeRecordFor(target, libnode, outPath, process.env, projectDir);
     if (typeof recorded === "string")

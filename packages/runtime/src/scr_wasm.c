@@ -313,8 +313,9 @@ static void scr_wasm_throw_trap(int code) {
  * extent of the running stack, as on the runtime's async fibers. Sanitized
  * builds therefore jump with a pair no runtime intercepts and unpoison the
  * abandoned frames themselves: the compiler's builtin pair, or on AArch64,
- * where the compiler has no builtin setjmp lowering, the pair below. */
-#if defined(SCR_WASM_ASAN) && defined(__aarch64__)
+ * where the compiler has no builtin setjmp lowering, the pair below. Windows
+ * on AArch64 uses that pair too: its nonvolatile registers are the same. */
+#if defined(__aarch64__) && (defined(SCR_WASM_ASAN) || defined(_WIN32))
 void __asan_unpoison_memory_region(void const volatile *addr, size_t size);
 /* x19-x28, the frame and link registers, sp and d8-d15: the registers the
  * AArch64 procedure call standard has a callee preserve. */

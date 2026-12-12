@@ -21,7 +21,7 @@
 #ifndef SCR_WASM_JUMP_WIN_H
 #define SCR_WASM_JUMP_WIN_H
 
-#if defined(_WIN32) && !defined(SCR_WASM_ASAN)
+#if defined(_WIN32) && !defined(SCR_WASM_ASAN) && !defined(__aarch64__)
 #define SCR_WASM_JMP_RET 0
 #define SCR_WASM_JMP_RSP 8
 #define SCR_WASM_JMP_RBP 16

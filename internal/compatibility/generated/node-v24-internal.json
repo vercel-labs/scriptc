@@ -56504,6 +56504,8 @@
           "tests/corpus/timers-untyped-delays.cjs",
           "tests/corpus/url-search-params-record-init-order.cjs",
           "tests/corpus/url-search-params-record-init-order.ts",
+          "tests/corpus/urlpattern-constructor-value.mjs",
+          "tests/corpus/urlpattern-constructor-value.ts",
           "tests/corpus/urlpattern-core.mjs",
           "tests/corpus/urlpattern-syntax.mjs",
           "tests/corpus/web-stream-class-reflection.mjs",
@@ -58070,7 +58072,9 @@
         "evidence": "compiler-feature:globals.URLPattern",
         "tests": [
           "tests/corpus/urlpattern-core.mjs",
-          "tests/corpus/urlpattern-syntax.mjs"
+          "tests/corpus/urlpattern-syntax.mjs",
+          "tests/corpus/urlpattern-constructor-value.ts",
+          "tests/corpus/urlpattern-constructor-value.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -109636,6 +109640,8 @@
           "tests/corpus/url-search-params-class.ts",
           "tests/corpus/url-search-params-js.js",
           "tests/corpus/url-whatwg-properties.ts",
+          "tests/corpus/urlpattern-constructor-value.mjs",
+          "tests/corpus/urlpattern-constructor-value.ts",
           "tests/corpus/urlpattern-core.mjs",
           "tests/corpus/urlpattern-syntax.mjs",
           "tests/fixtures/node-types/file-url-conversion.ts",
@@ -110315,7 +110321,9 @@
         "evidence": "compiler-feature:url.URLPattern",
         "tests": [
           "tests/corpus/urlpattern-core.mjs",
-          "tests/corpus/urlpattern-syntax.mjs"
+          "tests/corpus/urlpattern-syntax.mjs",
+          "tests/corpus/urlpattern-constructor-value.ts",
+          "tests/corpus/urlpattern-constructor-value.mjs"
         ]
       },
       "anchorSource": "exact"

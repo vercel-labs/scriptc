@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/module-strip-typescript-types-typed.ts"
+ ],
+ "diags": []
+}

@@ -84,6 +84,11 @@ typedef __int64 scr_h2_file_off;
 #define SCR_H2_LSEEK lseek
 #define SCR_H2_READ read
 typedef off_t scr_h2_file_off;
+/* No effect on a regular file or a directory; on a FIFO it keeps the open
+ * from waiting for a writer. A libc without the flag keeps the plain open. */
+#ifndef O_NONBLOCK
+#define O_NONBLOCK 0
+#endif
 #endif
 
 static void scr_h2_oom(void) {
@@ -4476,6 +4481,26 @@ static ScrStr *scr_h2_file_error_message(int err, const char *action, const char
   return m;
 }
 
+/* Node's respondWithFile refusal for a source it will not stream (the
+ * code's error on the stream, then the NGHTTP2_INTERNAL_ERROR reset): a
+ * directory is ERR_HTTP2_SEND_FILE, and any other non-regular source with
+ * an offset or length is ERR_HTTP2_SEND_FILE_NOSEEK, each with Node's own
+ * message. Every other type streams; a FIFO's non-blocking open and path
+ * watch keep the loop off the writer. */
+static void scr_h2_stream_fail_send_file(ScrH2Stream *st, const char *message, const char *code) {
+  ScrStr *m = scr_str_new(message, strlen(message));
+  ScrError *e = scr_error_new(SCR_ERR_ERROR, m);
+  scr_error_set_code(e, code);
+  scr_h2_dc_publish_error_value(st, e);
+  scr_h2_err_override = e;
+  scr_net_fire_err_this(&st->err_ls, m, st, SCR_DYNH_H2_STREAM);
+  scr_h2_err_override = NULL;
+  scr_error_release(e);
+  scr_str_release(m);
+  st->suppress_rst_error = true;
+  scr_h2_stream_reset(st, 2 /* NGHTTP2_INTERNAL_ERROR */);
+}
+
 static void scr_h2_stream_fail_file(ScrH2Stream *st, int err, const char *action,
                                     const char *path, size_t pathlen) {
   const char *name = NULL;
@@ -4901,6 +4926,9 @@ typedef struct ScrH2FileCall {
   ScrArr *pairs;      /* +1 */
   int fd;             /* the descriptor form's fd */
   double offset, length;
+  /* whether the options spelled offset/length at all: Node refuses a
+   * non-regular source on presence, whatever the value (-1 and NaN too) */
+  bool has_offset, has_length;
   bool wait_trailers;
   ScrDyn *check;      /* +1; the statCheck callable, nullable */
   ScrDyn *on_error;   /* +1; the onError callback, nullable */
@@ -4923,6 +4951,13 @@ static void scr_h2_file_call_release(void *p) {
   free(c);
 }
 
+/* The descriptor a runtime-owned response file keeps must not survive an
+ * exec: a child spawned between the open and a later fcntl would inherit
+ * it, so O_CLOEXEC (POSIX) / _O_NOINHERIT (Windows CRT) is part of the open
+ * itself. O_NONBLOCK keeps opening a FIFO from parking the event-loop
+ * thread until a writer appears; the path watch retries the open, and a
+ * regular file read is unaffected by the flag, so no later clearing is
+ * needed. */
 static int scr_h2_open_read(const char *path) {
 #ifdef _WIN32
   /* _O_NOINHERIT: Node's descriptors are not inherited by spawned children */
@@ -4932,7 +4967,18 @@ static int scr_h2_open_read(const char *path) {
    * O_CLOEXEC keeps the descriptor out of spawned children, and O_NONBLOCK
    * makes a FIFO with no writer answer EAGAIN instead of parking the event
    * loop inside open() (regular files ignore it; the caller retries). */
+#ifdef O_CLOEXEC
   return open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+#else
+  int fd = open(path, O_RDONLY | O_NONBLOCK);
+  /* The libc without O_CLOEXEC: set close-on-exec on the returned
+   * descriptor, the window until the fcntl being the best it allows. */
+  if (fd >= 0) {
+    int flags = fcntl(fd, F_GETFD);
+    if (flags >= 0) (void)fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+  }
+  return fd;
+#endif
 #endif
 }
 
@@ -4998,19 +5044,18 @@ static bool scr_h2_pairs_has(ScrArr *pairs, const char *name) {
   return false;
 }
 
-/* Node's onError: the program's callback answers a failed open/stat
- * instead of a stream 'error'. False when none is set. */
-static bool scr_h2_file_on_error(ScrH2FileCall *c, int err, const char *action, const char *path,
-                                  size_t pathlen) {
+/* Node's onError: the program's callback answers a failure the runtime
+ * reports instead of the stream 'error'. `message` and `code` are borrowed
+ * and reach the program as the Error Node hands it there. False when none
+ * is set. */
+static bool scr_h2_file_on_error_value(ScrH2FileCall *c, ScrStr *message /*borrowed*/,
+                                        const char *code /*borrowed*/) {
   if (c->on_error == NULL || c->on_error->kind == SCR_DYN_NULL ||
       c->on_error->kind == SCR_DYN_UNDEF) {
     return false;
   }
-  const char *code = NULL;
-  ScrStr *m = scr_h2_file_error_message(err, action, path, pathlen, &code);
-  ScrError *e = scr_error_from_event_message(m);
+  ScrError *e = scr_error_from_event_message(message);
   scr_error_set_code(e, code);
-  scr_str_release(m);
   ScrDyn *arg = scr_dyn_from_error(e);
   scr_error_release(e);
   ScrDyn *args[1] = { arg };
@@ -5020,6 +5065,21 @@ static bool scr_h2_file_on_error(ScrH2FileCall *c, int err, const char *action, 
   scr_dyn_release(c->on_error);
   c->on_error = NULL;
   return true;
+}
+
+/* The onError for a failed open/stat: Node's ErrnoException message with the
+ * errno name as the code. False when none is set. */
+static bool scr_h2_file_on_error(ScrH2FileCall *c, int err, const char *action, const char *path,
+                                  size_t pathlen) {
+  if (c->on_error == NULL || c->on_error->kind == SCR_DYN_NULL ||
+      c->on_error->kind == SCR_DYN_UNDEF) {
+    return false;
+  }
+  const char *code = NULL;
+  ScrStr *m = scr_h2_file_error_message(err, action, path, pathlen, &code);
+  bool fired = scr_h2_file_on_error_value(c, m, code);
+  scr_str_release(m);
+  return fired;
 }
 
 static void scr_h2_file_call_defer_ms(ScrH2FileCall *c, double ms);
@@ -5108,6 +5168,44 @@ static void scr_h2_file_call_fire(ScrClosure *cb) {
     return;
   }
   bool is_file = S_ISREG(info.st_mode);
+  /* Node's doSendFileFD refuses a non-regular source before statCheck when
+   * it is a directory (ERR_HTTP2_SEND_FILE) or when the options carry an
+   * offset or length (ERR_HTTP2_SEND_FILE_NOSEEK: a FIFO, socket or device
+   * cannot seek): the descriptor is closed, and when the options carry
+   * onError the callback answers the refusal, leaving the stream to the
+   * program; otherwise the stream is reset with NGHTTP2_INTERNAL_ERROR.
+   * Every other non-regular source streams, a FIFO included: the open above
+   * is non-blocking and the path watch retries it until a writer connects,
+   * so the event-loop thread never waits in open(). The refusal goes by
+   * the options' presence bits, not the values: Node tests `!== undefined`,
+   * so { offset: -1 } or { offset: NaN } refuses too (an absent offset or
+   * length arrives as -1 with its bit clear). The descriptor form's
+   * descriptor belongs to the caller: its type is not checked here, so
+   * statCheck runs as Node's doSendFD lets it. */
+  bool is_dir = S_ISDIR(info.st_mode);
+  if (owns && !is_file && (is_dir || c->has_offset || c->has_length)) {
+    const char *message = is_dir ? "Directories cannot be sent"
+                                 : "Offset or length can only be specified for regular files";
+    const char *code = is_dir ? "ERR_HTTP2_SEND_FILE" : "ERR_HTTP2_SEND_FILE_NOSEEK";
+    scr_h2_close_fd(fd);
+    /* The FIFO's path watch and cached path belong to this refused source:
+     * release them before onError runs, so a retry on the same stream
+     * (onError answering with another respondWithFile) installs a fresh
+     * watch on its own path instead of reusing this one. No wait job is
+     * outstanding before the source streams, so this only closes the
+     * watch descriptor. */
+    scr_h2_fifo_wait_cancel(st);
+    free(st->fifo_path);
+    st->fifo_path = NULL;
+    ScrStr *refusal = scr_str_new(message, strlen(message));
+    if (!scr_h2_file_on_error_value(c, refusal, code)) {
+      scr_h2_stream_fail_send_file(st, message, code);
+    }
+    scr_str_release(refusal);
+    scr_str_utf8_end(owned);
+    scr_h2_file_call_cleanup(c);
+    return;
+  }
   scr_h2_file_off size = (scr_h2_file_off)info.st_size;
   scr_h2_file_off start = c->offset > 0 ? (scr_h2_file_off)c->offset : 0;
   /* An explicit nonnegative length is the byte budget for every source; a
@@ -5265,8 +5363,8 @@ static void scr_h2_file_call_defer(ScrH2FileCall *c) { scr_h2_file_call_defer_ms
 
 void scr_http2_stream_respond_with_file(ScrH2Stream *st, ScrStr *path /*borrowed*/,
                                        ScrArr *pairs /*borrowed, nullable*/, double offset,
-                                       double length, bool wait_trailers,
-                                       ScrDyn *check /*borrowed, nullable*/,
+                                       double length, bool has_offset, bool has_length,
+                                       bool wait_trailers, ScrDyn *check /*borrowed, nullable*/,
                                        ScrDyn *on_error /*borrowed, nullable*/) {
   if (st->destroyed || st->respond_sent) {
     return;
@@ -5285,6 +5383,8 @@ void scr_http2_stream_respond_with_file(ScrH2Stream *st, ScrStr *path /*borrowed
   c->fd = -1;
   c->offset = offset;
   c->length = length;
+  c->has_offset = has_offset;
+  c->has_length = has_length;
   c->wait_trailers = wait_trailers;
   c->check = check != NULL ? scr_dyn_retain(check) : NULL;
   c->on_error = on_error != NULL ? scr_dyn_retain(on_error) : NULL;
@@ -5292,7 +5392,8 @@ void scr_http2_stream_respond_with_file(ScrH2Stream *st, ScrStr *path /*borrowed
 }
 
 void scr_http2_stream_respond_with_fd(ScrH2Stream *st, double fd, ScrArr *pairs /*borrowed, nullable*/,
-                                      double offset, double length, bool wait_trailers,
+                                      double offset, double length, bool has_offset,
+                                      bool has_length, bool wait_trailers,
                                       ScrDyn *check /*borrowed, nullable*/,
                                       ScrDyn *on_error /*borrowed, nullable*/) {
   if (st->destroyed || st->respond_sent) {
@@ -5307,6 +5408,8 @@ void scr_http2_stream_respond_with_fd(ScrH2Stream *st, double fd, ScrArr *pairs 
   c->fd = (int)fd;
   c->offset = offset;
   c->length = length;
+  c->has_offset = has_offset;
+  c->has_length = has_length;
   c->wait_trailers = wait_trailers;
   c->check = check != NULL ? scr_dyn_retain(check) : NULL;
   c->on_error = on_error != NULL ? scr_dyn_retain(on_error) : NULL;
@@ -7315,6 +7418,27 @@ ScrH2Session *scr_http2_perform_server_handshake_opts(ScrNetSocket *sock /*borro
   return sess;
 }
 
+/* ASCII case-insensitive compare of `n` bytes against a lowercase literal:
+ * the URL parser lowercases the scheme before Node compares it, so
+ * "HTTP://h" is an http authority. */
+static bool scr_h2_scheme_is(const char *s, size_t n, const char *lit) {
+  for (size_t i = 0; i < n; i++) {
+    char ch = s[i];
+    if (ch >= 'A' && ch <= 'Z') ch = (char)(ch + 32);
+    if (ch != lit[i]) return false;
+  }
+  return lit[n] == '\0';
+}
+
+/* The URL parser's refusal for an authority it cannot hold: Node's bare
+ * "Invalid URL" TypeError, thrown before any socket exists. */
+static ScrH2Session *scr_h2_connect_invalid_url(ScrClosure *cb /*moves, nullable*/) {
+  if (cb) scr_closure_release(cb);
+  static const char text[] = "Invalid URL";
+  scr_throw_error_msg_code(SCR_ERR_TYPE, text, sizeof text - 1, "ERR_INVALID_URL");
+  return NULL;
+}
+
 /* http2.connect(authority[, listener]): an http authority dials h2c
  * prior knowledge — the preface and SETTINGS go out immediately (the
  * socket buffers until the dial lands). An httpS authority dials the
@@ -7328,64 +7452,148 @@ ScrH2Session *scr_http2_connect(ScrStr *url /*borrowed*/, bool reject_unauthoriz
                                  const char *ca /*borrowed, NULL = none*/, size_t ca_len,
                                  ScrClosure *cb /*moves, nullable*/, ScrH2ConnectFn fn) {
   const char *p = url->data;
-  const char *sep = strstr(p, "://");
-  if (sep == NULL || url->len == 0 || sep == p) {
-    /* Node parses the authority with WHATWG URL rules: an unparsable or
-     * empty one is a bare "Invalid URL" TypeError. */
-    if (cb) scr_closure_release(cb);
-    static const char text[] = "Invalid URL";
-    scr_throw_error_msg_code(SCR_ERR_TYPE, text, sizeof text - 1, "ERR_INVALID_URL");
-    return NULL;
-  }
-  size_t scheme_len = (size_t)(sep - p);
-  bool secure = scheme_len == 5 && memcmp(p, "https", 5) == 0;
-  if (!secure && !(scheme_len == 4 && memcmp(p, "http", 4) == 0)) {
-    if (cb) scr_closure_release(cb);
-    /* Node's ERR_HTTP2_UNSUPPORTED_PROTOCOL: `protocol "ftp:" is
-     * unsupported.` */
-    char msg[96];
-    int n = snprintf(msg, sizeof msg, "protocol \"%.*s:\" is unsupported.",
-                     (int)(scheme_len > 40 ? 40 : scheme_len), p);
-    scr_throw_error_msg_code(SCR_ERR_ERROR, msg, (size_t)n, "ERR_HTTP2_UNSUPPORTED_PROTOCOL");
-    return NULL;
-  }
-  const char *host = sep + 3;
   const char *end = p + url->len;
+  /* Node hands the authority to `new URL()` and dials what it parsed, so
+   * WHATWG URL parsing decides what is a URL at all: leading and trailing C0
+   * control or space are trimmed, the scheme is read and compared
+   * lowercased, slashes and userinfo the authority carries are skipped, and
+   * a port that is not digits below 65536 or a host the grammar cannot hold
+   * is a bare "Invalid URL" TypeError before any socket exists. The dial's
+   * own validation never decides for an unparsable authority. */
+  while (p < end && (unsigned char)*p <= 0x20) p++;
+  while (end > p && (unsigned char)end[-1] <= 0x20) end--;
+  if (p == end) {
+    return scr_h2_connect_invalid_url(cb);
+  }
+  const char *sep = NULL;
+  for (const char *s = p; s + 2 < end; s++) {
+    if (s[0] == ':' && s[1] == '/' && s[2] == '/') {
+      sep = s;
+      break;
+    }
+  }
+  size_t scheme_len;
+  const char *host;
+  if (sep != NULL) {
+    scheme_len = (size_t)(sep - p);
+    host = sep + 3;
+  } else {
+    /* a scheme spelled without "//": "http:host" is the form the parser
+     * completes to an authority, and "name:rest" under any other scheme is
+     * Node's unsupported-protocol answer. */
+    const char *colon = NULL;
+    for (const char *s = p; s < end; s++) {
+      if (*s == ':') {
+        colon = s;
+        break;
+      }
+    }
+    if (colon == NULL) {
+      return scr_h2_connect_invalid_url(cb);
+    }
+    scheme_len = (size_t)(colon - p);
+    host = colon + 1;
+  }
+  /* the scheme grammar: a letter, then letters, digits, "+", "-" and "." */
+  bool scheme_ok = scheme_len > 0;
+  for (size_t i = 0; scheme_ok && i < scheme_len; i++) {
+    char ch = p[i];
+    bool alpha = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+    scheme_ok = alpha || (i > 0 && ((ch >= '0' && ch <= '9') || ch == '+' || ch == '-' ||
+                                    ch == '.'));
+  }
+  if (!scheme_ok) {
+    return scr_h2_connect_invalid_url(cb);
+  }
+  bool secure = scheme_len == 5 && scr_h2_scheme_is(p, scheme_len, "https");
+  if (!secure && !(scheme_len == 4 && scr_h2_scheme_is(p, scheme_len, "http"))) {
+    /* Node's ERR_HTTP2_UNSUPPORTED_PROTOCOL, the scheme as the parser
+     * lowercases it: `protocol "ftp:" is unsupported.` */
+    char lowered[41];
+    size_t n = scheme_len > 40 ? 40 : scheme_len;
+    for (size_t i = 0; i < n; i++) {
+      char ch = p[i];
+      lowered[i] = (ch >= 'A' && ch <= 'Z') ? (char)(ch + 32) : ch;
+    }
+    if (cb) scr_closure_release(cb);
+    char msg[96];
+    int m = snprintf(msg, sizeof msg, "protocol \"%.*s:\" is unsupported.", (int)n, lowered);
+    scr_throw_error_msg_code(SCR_ERR_ERROR, msg, (size_t)m, "ERR_HTTP2_UNSUPPORTED_PROTOCOL");
+    return NULL;
+  }
+  /* WHATWG runs over any "/" and "\" between the scheme and the authority:
+   * "http:///h" names h. */
+  while (host < end && (*host == '/' || *host == '\\')) host++;
+  /* the authority ends at the path, query or fragment */
+  const char *auth_end = host;
+  while (auth_end < end && *auth_end != '/' && *auth_end != '\\' && *auth_end != '?' &&
+         *auth_end != '#') {
+    auth_end++;
+  }
+  /* userinfo ends at the authority's last "@" and is not dialed */
+  const char *at = NULL;
+  for (const char *s = host; s < auth_end; s++) {
+    if (*s == '@') at = s;
+  }
+  if (at != NULL) host = at + 1;
   const char *host_end = host;
-  while (host_end < end && *host_end != ':' && *host_end != '/' && *host_end != '?' &&
-         *host_end != '#') {
-    host_end++;
+  while (host_end < auth_end && *host_end != ':') host_end++;
+  size_t hlen = (size_t)(host_end - host);
+  /* an empty host, or one carrying a character the URL host grammar cannot
+   * hold (a space, a control character, or "#/?:<>@\^|"), is Invalid URL */
+  bool host_ok = hlen > 0;
+  for (size_t i = 0; host_ok && i < hlen; i++) {
+    unsigned char ch = (unsigned char)host[i];
+    if (ch <= 0x20 || ch == 0x7f) {
+      host_ok = false;
+    } else if (ch == '#' || ch == '/' || ch == ':' || ch == '<' || ch == '>' || ch == '?' ||
+               ch == '@' || ch == '\\' || ch == '^' || ch == '|') {
+      host_ok = false;
+    }
+  }
+  if (!host_ok) {
+    return scr_h2_connect_invalid_url(cb);
   }
   double default_port = secure ? 443 : 80;
   double port = default_port;
-  if (host_end < end && *host_end == ':') {
+  if (host_end < auth_end && *host_end == ':') {
+    /* a port is present: WHATWG URL rules — digits only, below 65536 */
     const char *q = host_end + 1;
-    if (q < end && *q != '/' && *q != '?' && *q != '#') {
-      /* a port is present: WHATWG URL rules — digits only, below 65536
-       * (Node rejects anything else as an invalid URL before dialing) */
-      if (*q < '0' || *q > '9') {
-        if (cb) scr_closure_release(cb);
-        static const char text[] = "Invalid URL";
-        scr_throw_error_msg_code(SCR_ERR_TYPE, text, sizeof text - 1, "ERR_INVALID_URL");
-        return NULL;
-      }
+    if (q < auth_end && *q >= '0' && *q <= '9') {
       double parsed = 0;
-      while (q < end && *q >= '0' && *q <= '9') {
+      while (q < auth_end && *q >= '0' && *q <= '9') {
         parsed = parsed * 10 + (*q - '0');
         q++;
       }
-      if ((q < end && *q != '/' && *q != '?' && *q != '#') || parsed > 65535) {
-        if (cb) scr_closure_release(cb);
-        static const char text[] = "Invalid URL";
-        scr_throw_error_msg_code(SCR_ERR_TYPE, text, sizeof text - 1, "ERR_INVALID_URL");
-        return NULL;
+      if (parsed > 65535 || q != auth_end) {
+        return scr_h2_connect_invalid_url(cb);
       }
       port = parsed;
+    } else if (q != auth_end) {
+      return scr_h2_connect_invalid_url(cb);
     }
   }
   ScrH2Session *s = scr_h2_session_new(true);
-  /* :authority — host[:port], the port elided when it is the default */
-  size_t hlen = (size_t)(host_end - host);
+  ScrStr *host_str = scr_str_new(host, hlen);
+  /* Resolve for the dial only (the http client's rule): the TLS wrap below
+   * takes host_str, the NAME, because that is what SNI and verification
+   * must see. */
+  ScrStr *dial_addr = scr_net_blocking_lookup(host_str);
+  ScrNetSocket *sock = scr_net_connect(port, dial_addr, NULL);
+  scr_str_release(dial_addr);
+  if (sock == NULL) {
+    /* The dial failed with its own exception pending (a host that does not
+     * resolve, a port the net layer refuses): there is no socket to install
+     * the reader on, so the half-built session is released and the throw
+     * reaches the caller like every other connect argument error. */
+    scr_str_release(host_str);
+    if (cb) scr_closure_release(cb);
+    scr_http2_session_release(s);
+    return NULL;
+  }
+  /* :authority — host[:port], the port elided when it is the default. The
+   * port was range-checked by the parse above, so the cast to int never
+   * sees an out-of-range value. */
   ScrH2Buf auth = {0};
   scr_h2_buf_put(&auth, host, hlen);
   if (port != default_port) {
@@ -7395,27 +7603,11 @@ ScrH2Session *scr_http2_connect(ScrStr *url /*borrowed*/, bool reject_unauthoriz
   }
   scr_h2_buf_u8(&auth, 0); /* NUL-terminate; len tracks the text */
   auth.len--;
-  /* stash the authority in the session's hblock buf slot? No — its own
-   * field: reuse rbuf? Neither: a dedicated malloc. */
-  ScrStr *host_str = scr_str_new(host, hlen);
-  /* Resolve for the dial only (the http client's rule): the TLS wrap below
-   * takes host_str, the NAME, because that is what SNI and verification
-   * must see. */
-  ScrStr *dial_addr = scr_net_blocking_lookup(host_str);
-  ScrNetSocket *sock = scr_net_connect(port, dial_addr, NULL);
-  scr_str_release(dial_addr);
-  if (sock == NULL) {
-    /* the net layer refused the dial (its exception is pending): no socket
-     * to install, and the session goes with it */
-    scr_str_release(host_str);
-    free(auth.data);
-    scr_http2_session_release(s);
-    if (cb) scr_closure_release(cb);
-    return NULL;
-  }
   if (secure) scr_tls_h2_client_wrap(sock, host_str, reject_unauthorized, ca, ca_len);
   scr_str_release(host_str);
   s->sock = sock; /* scr_net_connect returned +1 — the session takes it */
+  /* stash the authority in the session's hblock buf slot? No — its own
+   * field: reuse rbuf? Neither: a dedicated malloc. */
   s->authority = auth.data;
   s->authority_len = auth.len;
   if (cb) scr_net_ls_add(&s->connect_ls, cb, (void *)fn, true);

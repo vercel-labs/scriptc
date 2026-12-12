@@ -1,0 +1,6 @@
+jsx-react-native-classic-factory/view.tsx:10:21 - error SC0001: Cannot find name 'React'. (in the call this JSX lowers to)
+
+   9 | 
+  10 | export const view = React.createElement("p", null, "kept as JSX");
+     |                     ^~~~~
+  11 | 

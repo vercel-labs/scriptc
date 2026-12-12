@@ -105,12 +105,17 @@ export function emitBytesIndex(
   expr?: IrExpr,
   skipInvalid?: string,
   inBounds = false,
+  wideExact?: string | null,
 ): string {
   const B = host.B;
   const index = value.name;
   // The exact integer, or a wide view that always equals the double (such
-  // as `i + 1` of a speculated counter).
-  const exact = alwaysExactInteger(host, value, exactInteger(host, value, expr));
+  // as `i + 1` of a speculated counter). A caller that already computed the
+  // wide form for the same value passes it instead of converting twice.
+  const exact =
+    wideExact !== undefined
+      ? wideExact
+      : alwaysExactInteger(host, value, exactInteger(host, value, expr));
   if (inBounds && exact !== null) {
     if (host.sizeType === "i64") return exact;
     const narrow = B.tmp();
@@ -345,14 +350,22 @@ function emitScopedBytesGet(
   owned: boolean,
 ): LlValue {
   const B = host.B;
-  // Any invalid index traps (the array runtime's discipline).
-  if (!invalidNaN)
-    return emitBytesLoad(host, elem, receiver, index, expr, inBounds, undefined, owned);
+  // Any invalid index traps (the array runtime's discipline). A read the
+  // bounds proof covers with an exact integer index takes no bounds branch
+  // either, so its NaN arm is unreachable: emit the plain load (whose
+  // integer view the NaN phi would hide) and skip the dead block. The wide
+  // index is computed once and handed to the load, so one conversion serves
+  // the decision and the access.
+  const wide = inBounds
+    ? alwaysExactInteger(host, index, exactInteger(host, index, expr))
+    : undefined;
+  if (!invalidNaN || wide != null)
+    return emitBytesLoad(host, elem, receiver, index, expr, inBounds, undefined, owned, wide);
   // The numeric view of an ordinary read: an invalid index never touches
   // storage and reads as NaN — ToNumber of Node's undefined.
   const invalid = B.newLabel("bytes.read.invalid");
   const done = B.newLabel("bytes.read.done");
-  const loaded = emitBytesLoad(host, elem, receiver, index, expr, inBounds, invalid, owned);
+  const loaded = emitBytesLoad(host, elem, receiver, index, expr, inBounds, invalid, owned, wide);
   const ok = B.newLabel("bytes.read.ok");
   B.br(ok);
   B.startBlock(ok);
@@ -398,16 +411,17 @@ function emitBytesLoad(
   inBounds: boolean,
   invalid: string | undefined,
   owned: boolean,
+  wideExact?: string | null,
 ): LlValue {
   // `owned`: an enclosing version guard proved the view thread-owned.
   if (host.mod.workers && !owned && !plainSharedElement(host, elem, expr)) {
-    const idx = emitBytesIndex(host, receiver, index, expr, invalid, inBounds);
+    const idx = emitBytesIndex(host, receiver, index, expr, invalid, inBounds, wideExact);
     return emitSharedOrLocalLoad(host, elem, receiver, idx);
   }
   // The header is immutable, so the data pointer loads beside the length,
   // ahead of the bounds branch: an unconditional load LICM can hoist.
   const data = host.emitBytesData(receiver);
-  const idx = emitBytesIndex(host, receiver, index, expr, invalid, inBounds);
+  const idx = emitBytesIndex(host, receiver, index, expr, invalid, inBounds, wideExact);
   return emitBytesLoadAt(host, elem, data, idx);
 }
 

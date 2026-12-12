@@ -53,6 +53,7 @@ import {
   INSPECT_CUSTOM_MEMBER,
   symbolFieldDisplayName,
   TO_STRING_TAG_FIELD,
+  wellKnownSymbolFieldName,
 } from "./symbol-fields.js";
 import { eventTargetRootOf } from "./lower-event-target.js";
 import { dateRootOf } from "./builtins/date-classes.js";
@@ -1289,6 +1290,61 @@ function isErrorClass(lowerer: Lowerer, className: string): boolean {
   return lowerer.isSubclassOf(className, "%Error");
 }
 
+/** The conversion a program class BELOW the builtin error hierarchy
+ * declares, if any: `toString` or `Symbol.toPrimitive`. Node's
+ * hasBuiltInToString walks the prototype chain and stops at the owner of
+ * `toString` (or Symbol.toPrimitive): an Error with no override reaches
+ * Error.prototype, a built-in owner, so `%s` inspects it, while an override
+ * a program class declares below it is the program's own conversion and
+ * String(arg) answers. The walk therefore STOPS at the first builtin error
+ * class — that chain hop is Error.prototype — instead of skipping every
+ * error subclass (`isErrorClass`), which dropped the overrides too. */
+function programClassConversion(
+  lowerer: Lowerer,
+  className: string,
+): "toString" | "sym:toPrimitive" | null {
+  for (
+    let info: ClassInfo | null = lowerer.classes.get(className) ?? null;
+    info;
+    info = info.base
+  ) {
+    if (info.builtinError) return null;
+    if (info.methods.has("toString")) return "toString";
+    if (info.methods.has("sym:toPrimitive")) return "sym:toPrimitive";
+  }
+  return null;
+}
+
+const TO_PRIMITIVE_FIELD = wellKnownSymbolFieldName("toPrimitive");
+
+/** The class itself declares a `Symbol.toPrimitive` member: a method, a
+ * getter, or a field holding the hook. */
+function declaresToPrimitive(info: ClassInfo): boolean {
+  return (
+    info.methods.has("sym:toPrimitive") ||
+    info.methods.has("get:sym:toPrimitive") ||
+    info.fields.has("sym:toPrimitive") ||
+    info.fields.has(TO_PRIMITIVE_FIELD)
+  );
+}
+
+/** An error value of static class `className` may reach a program-declared
+ * `Symbol.toPrimitive`. Node's hasBuiltInToString checks that hook FIRST,
+ * before it looks for the owner of `toString`, so an error that has it takes
+ * String(arg) — the hook, called with hint "string" — whatever toString the
+ * chain declares. The hook is detected independently of toString: on the
+ * class or a base below the builtin error classes, and on every subclass an
+ * instance of the static type can be (the value may be one at run time). */
+function errorMayReachToPrimitive(lowerer: Lowerer, className: string): boolean {
+  const start = lowerer.classes.get(className) ?? null;
+  for (let info = start; info && !info.builtinError; info = info.base)
+    if (declaresToPrimitive(info)) return true;
+  if (!start) return false;
+  const below = (info: ClassInfo): boolean =>
+    info.subclasses.some((child) => declaresToPrimitive(child) || below(child));
+  return below(start);
+}
+
 /** The class or a base declares a `toJSON` member (method, getter or
  * field): JSON.stringify calls it before walking the own properties. */
 function errorDeclaresToJson(info: ClassInfo): boolean {
@@ -1661,10 +1717,12 @@ function inspectExprBody(
       return { kind: "libCall", fn: "insp.str", args: [value], type: STRING, loc };
     case "bool":
       return { kind: "toString", operand: value, type: STRING, loc };
+    // The unit kinds print their own name; the operand still evaluates for
+    // its effects (a sequence expression or a call answers undefined).
     case "undefinedT":
-      return strLit("undefined", loc);
+      return discardAs(value, "undefined", loc);
     case "nullT":
-      return strLit("null", loc);
+      return discardAs(value, "null", loc);
     case "regex":
       return { kind: "libCall", fn: "insp.regex", args: [value], type: STRING, loc };
     case "symbol":
@@ -3715,10 +3773,12 @@ function formatValueExpr(
       return { kind: "libCall", fn: "insp.f64", args: [value], type: STRING, loc };
     case "bool":
       return { kind: "toString", operand: value, type: STRING, loc };
+    // The unit kinds print their own name; the operand still evaluates for
+    // its effects.
     case "undefinedT":
-      return strLit("undefined", loc);
+      return discardAs(value, "undefined", loc);
     case "nullT":
-      return strLit("null", loc);
+      return discardAs(value, "null", loc);
     case "symbol":
       return { kind: "libCall", fn: "sym.toString", args: [value], type: STRING, loc };
     case "bigint":
@@ -4807,17 +4867,29 @@ function stringForParse(lowerer: Lowerer, value: IrExpr, node: ts.Expression): I
 }
 
 /** A conversion's constant text for an argument Node reads without
- * converting it (a symbol in %d/%i/%f prints NaN): the argument still
- * evaluates for its effects unless the value is a discard-safe read. */
+ * converting it (a symbol in %d/%i/%f prints NaN, an undefined or null value
+ * prints its name): the argument still evaluates for its effects unless the
+ * value is a discard-safe read. */
 function discardAs(value: IrExpr, text: string, loc: SrcLoc): IrExpr {
-  if (isSafeToDiscard(value)) return strLit(text, loc);
+  const stmts = discardEffects(value, loc);
+  if (stmts.length === 0) return strLit(text, loc);
   return {
     kind: "seqExpr",
-    stmts: [{ kind: "exprStmt", expr: value, loc }],
+    stmts,
     result: strLit(text, loc),
     type: STRING,
     loc,
   };
+}
+
+/** The statements that keep `value`'s effects when its answer is dropped. A
+ * sequence expression hands over its own statements and its result's: its
+ * result is not a valid statement on its own (a unit-typed one is a bare
+ * unitLit, which lives only inside a unionWrap). */
+function discardEffects(value: IrExpr, loc: SrcLoc): IrStmt[] {
+  if (isSafeToDiscard(value)) return [];
+  if (value.kind === "seqExpr") return [...value.stmts, ...discardEffects(value.result, loc)];
+  return [{ kind: "exprStmt", expr: value, loc }];
 }
 
 /** formatSArg over the already-lowered value of `node`. */
@@ -4839,8 +4911,10 @@ function formatSValue(
   if (t.kind === "f64")
     return { kind: "libCall", fn: "insp.f64", args: [value], type: STRING, loc };
   if (t.kind === "bool") return { kind: "toString", operand: value, type: STRING, loc };
-  if (t.kind === "undefinedT") return strLit("undefined", loc);
-  if (t.kind === "nullT") return strLit("null", loc);
+  // The unit kinds print their own name; the operand still evaluates for its
+  // effects.
+  if (t.kind === "undefinedT") return discardAs(value, "undefined", loc);
+  if (t.kind === "nullT") return discardAs(value, "null", loc);
   // %s of a symbol prints inspect's text ("Symbol(foo)") — String(sym)'s
   // answer too, one runtime call either way.
   if (t.kind === "symbol")
@@ -4870,13 +4944,20 @@ function formatSValue(
   // VERBATIM (typeof arg === 'string' in Node's formatter — inspect's
   // quoting never applies at the top level), every other arm inspects.
   if (t.kind === "union") {
-    const declaresToString = (arm: IrType): boolean => {
-      if (arm.kind !== "object" || isErrorClass(lowerer, arm.className)) return false;
-      for (let info = lowerer.classes.get(arm.className) ?? null; info; info = info.base)
-        if (info.methods.has("toString") || info.methods.has("sym:toPrimitive")) return true;
-      return false;
-    };
-    if (lowerer.unions.get(t.unionId)?.arms.some(declaresToString)) {
+    const arms = lowerer.unions.get(t.unionId)?.arms ?? [];
+    const errorHook = (arm: IrType): boolean =>
+      arm.kind === "object" &&
+      isErrorClass(lowerer, arm.className) &&
+      errorMayReachToPrimitive(lowerer, arm.className);
+    if (arms.some(errorHook))
+      lowerer.noLowering(
+        `util.format %s of an Error subclass that declares Symbol.toPrimitive`,
+        node,
+        "Node calls that arm's hook with hint 'string' (String(arg)) while the other arms inspect — convert the arm where its class is known",
+      );
+    const declaresToString = (arm: IrType): boolean =>
+      arm.kind === "object" && programClassConversion(lowerer, arm.className) !== null;
+    if (arms.some(declaresToString)) {
       lowerer.noLowering(
         `util.format %s of a union with a class arm that declares toString`,
         node,
@@ -4895,16 +4976,27 @@ function formatSValue(
   // Symbol.toPrimitive takes String(arg) in Node, not inspect, so the
   // program's conversion is the answer. A program class that declares one
   // lowers through the same class-to-primitive path as any other String()
-  // conversion.
-  if (t.kind === "object" && !isErrorClass(lowerer, t.className)) {
-    for (
-      let info: ClassInfo | null = lowerer.classes.get(t.className) ?? null;
-      info;
-      info = info.base
-    ) {
-      if (info.methods.has("toString") || info.methods.has("sym:toPrimitive"))
-        return lowerer.ensureString(value, node);
-    }
+  // conversion. The walk stops at the builtin error classes rather than
+  // skipping their subclasses: `Error.prototype.toString` is that built-in
+  // owner (`class Quiet extends Error {}` inspects), while a `toString` a
+  // subclass declares above it converts, through the error dispatch
+  // String(err) already lowers to. An error that may reach a
+  // Symbol.toPrimitive the program declares is refused by name before that:
+  // Node calls the hook with hint "string" ahead of any toString (and
+  // instead of inspecting a hook-only subclass), but an error instance has
+  // no ToPrimitive dispatch to lower to — String(err) answers
+  // Error.prototype.toString or the override — so either form would print
+  // the wrong text.
+  if (t.kind === "object") {
+    if (isErrorClass(lowerer, t.className) && errorMayReachToPrimitive(lowerer, t.className))
+      lowerer.noLowering(
+        `util.format %s of an Error subclass that declares Symbol.toPrimitive`,
+        node,
+        "Node calls the hook with hint 'string' (String(arg)) ahead of toString; call it where the class is known, e.g. pass value[Symbol.toPrimitive](\"string\")",
+      );
+    // Past that refusal, an error class's conversion here is its toString.
+    if (programClassConversion(lowerer, t.className) !== null)
+      return lowerer.ensureString(value, node);
   }
   // A record with a `toString` member is a custom conversion too: a
   // no-argument member returning a string is the conversion's exact shape
@@ -5361,9 +5453,11 @@ export function lowerFormatCall(
       }
       case 106: {
         // %j — JSON.stringify; undefined-valued args print "undefined"
-        // (Node appends the non-string result of tryStringify).
+        // (Node appends the non-string result of tryStringify), and the
+        // argument still evaluates for its effects, as the cursor advances
+        // either way.
         const value = lowerer.lowerExpr(node);
-        if (value.type.kind === "undefinedT") return strLit("undefined", loc);
+        if (value.type.kind === "undefinedT") return discardAs(value, "undefined", loc);
         // JSON.stringify(sym) is undefined in Node — %j prints the
         // "undefined" text. Folding drops the operand, so only
         // side-effect-free reads compose (the typeof-fold stance).

@@ -294,11 +294,11 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
       {
         term: "--exceptions <common|rare>",
         help: [
-          "Linux: how often the program throws (default: common).",
-          "rare lets recursive functions and functions near a",
-          "throw propagate exceptions by unwinding: their calls",
-          "need no exception check, and a throw that crosses them",
-          "costs a native unwind of several microseconds",
+          "Linux and macOS: how often the program throws (default: common).",
+          "rare lets non-throwing and recursive functions propagate",
+          "exceptions by unwinding: their calls need no exception",
+          "check, and a throw that crosses them costs a native unwind",
+          "of several microseconds. On macOS, common keeps status checks",
         ],
       },
     ],

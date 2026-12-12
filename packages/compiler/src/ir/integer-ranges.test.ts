@@ -1389,6 +1389,86 @@ test("a for loop bounds cursors it resets and copies, and their writes keep the 
   }
 });
 
+test("an in-bounds integer element read carries the element's range", () => {
+  const bytes: IrExpr = {
+    loc,
+    kind: "varRef",
+    localId: "bytes",
+    type: { kind: "bytes", elem: "u8c" },
+  };
+  const read: IrExpr = {
+    loc,
+    kind: "bytesIntrinsic",
+    method: "get",
+    receiver: bytes,
+    args: [ref("x")],
+    invalidNaN: true,
+    type: F64,
+  };
+  const f = fn([
+    {
+      loc,
+      kind: "for",
+      init: { loc, kind: "varDecl", localId: "x", init: num(0) },
+      cond: {
+        loc,
+        kind: "bin",
+        op: "<",
+        left: ref("x"),
+        right: {
+          loc,
+          kind: "bytesIntrinsic",
+          method: "length",
+          receiver: bytes,
+          args: [],
+          type: F64,
+        },
+        type: BOOL,
+      },
+      update: assign(bin("+", ref("x"), num(1))),
+      body: [{ loc, kind: "varDecl", localId: "v", init: read }],
+    },
+  ]);
+  f.locals.push(
+    { id: "v", name: "v", type: F64, mutable: false },
+    { id: "bytes", name: "bytes", type: { kind: "bytes", elem: "u8c" }, mutable: false },
+  );
+  // Without a bounds proof the NaN-coded read carries no range.
+  expect(analyzeIntegerRangeFacts(f).ranges.get(read) ?? null).toBeNull();
+  expect(analyzeIntegerRangeFacts(f, {}, undefined, new Set([read])).ranges.get(read)).toEqual({
+    min: 0,
+    max: 255,
+  });
+});
+
+test("a float element read keeps no integer range", () => {
+  const floats: IrExpr = {
+    loc,
+    kind: "varRef",
+    localId: "floats",
+    type: { kind: "bytes", elem: "f64" },
+  };
+  const read: IrExpr = {
+    loc,
+    kind: "bytesIntrinsic",
+    method: "get",
+    receiver: floats,
+    args: [ref("x")],
+    invalidNaN: true,
+    type: F64,
+  };
+  const f = fn([{ loc, kind: "exprStmt", expr: read }]);
+  f.locals.push({
+    id: "floats",
+    name: "floats",
+    type: { kind: "bytes", elem: "f64" },
+    mutable: false,
+  });
+  expect(
+    analyzeIntegerRangeFacts(f, {}, undefined, new Set([read])).ranges.get(read) ?? null,
+  ).toBeNull();
+});
+
 test("a cursor of a loop over a typed array keeps its writes within the largest length", () => {
   // for (x = 0; x < bytes.length; x++) changes = changes + 1;
   const bytes: IrExpr = {

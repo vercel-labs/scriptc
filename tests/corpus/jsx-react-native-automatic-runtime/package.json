@@ -1,0 +1,6 @@
+{
+  "type": "module",
+  "imports": {
+    "#runtime/jsx-runtime": "./runtime/jsx-runtime.ts"
+  }
+}

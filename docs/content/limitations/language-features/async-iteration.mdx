@@ -4,4 +4,4 @@
   A class instance whose `[Symbol.asyncIterator]()` returns an object literal, or that has only `[Symbol.iterator]()`, iterates through the checked-dynamic async protocol, and an early exit awaits the iterator's `return()`.
   Abrupt completion runs cleanup, including literal `destroyOnReturn` and `preventCancel` options.
   The `node:timers/promises` `setInterval(delay, value)` iterator compiles without AbortSignal options.
-  `Array.fromAsync` accepts arrays of values or of promises and typed async generators, with an optional mapping function; a `thisArg` and arrays that mix values and promises are unsupported.
+  `Array.fromAsync` accepts arrays, Sets and strings of values or of promises, including sources that mix values and promises, and typed async generators, with an optional mapping function and a `thisArg`.

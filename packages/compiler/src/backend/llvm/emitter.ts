@@ -2886,14 +2886,22 @@ export class LlEmitter {
       nodes: this.nodeIndex,
     });
     this.mayThrow = mt.fns;
+    const linuxUnwind = options.targetTriple
+      ? /-linux-(?:gnu|musl)/.test(options.targetTriple)
+      : process.platform === "linux";
+    // macOS uses libSystem's forced unwinder without cached unwind plans, so
+    // native unwinding is enabled there only under --exceptions=rare.
+    const darwinRareUnwind =
+      options.rareExceptions === true &&
+      (options.targetTriple
+        ? /-apple-macosx/.test(options.targetTriple)
+        : process.platform === "darwin");
     this.unwindAbi =
       options.unwindAbi === true &&
       !this.wasi &&
       mod.lib === undefined &&
       options.debugSources === undefined &&
-      (options.targetTriple
-        ? /-linux-(?:gnu|musl)/.test(options.targetTriple)
-        : process.platform === "linux")
+      (linuxUnwind || darwinRareUnwind)
         ? unwindAbiFunctions(
             mod,
             this.mayThrow,

@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/event-emitter-remove-all-listeners-snapshot.ts"
+ ],
+ "diags": []
+}

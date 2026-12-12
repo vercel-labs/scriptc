@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/js-collection-iterator-shadowed-members.js"
+ ],
+ "diags": []
+}

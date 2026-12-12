@@ -1,0 +1,11 @@
+{
+ "order": [
+  "<repo>/tests/corpus/jsx-react-native-automatic-runtime/runtime/jsx-runtime.ts",
+  "<repo>/tests/corpus/jsx-react-native-automatic-runtime/page.tsx",
+  "<repo>/tests/corpus/jsx-react-native-automatic-runtime/tagged.ts",
+  "<repo>/tests/corpus/jsx-react-native-automatic-runtime/pragma.tsx",
+  "<repo>/tests/corpus/jsx-react-native-automatic-runtime/render.ts",
+  "<repo>/tests/corpus/jsx-react-native-automatic-runtime/main.ts"
+ ],
+ "diags": []
+}

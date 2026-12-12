@@ -1028,8 +1028,7 @@ void scr_module_strip_types_warning(void) {
   static SCR_TL bool emitted = false;
   if (emitted) return;
   /* NODE_NO_WARNINGS=1 silences warnings, as it does in Node (exactly the
-   * value "1", read through the environment accessor like every other read:
-   * a worker sees its own environment and the process read takes the lock). */
+   * value "1"). */
   if (scr_env_no_warnings()) {
     emitted = true;
     return;

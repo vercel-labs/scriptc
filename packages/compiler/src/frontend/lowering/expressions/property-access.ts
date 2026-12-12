@@ -1458,7 +1458,7 @@ export function lowerPropertyAccessExpr(
   if (expr.name.text === "index" && !expr.questionDotToken && ts.isIdentifier(expr.expression)) {
     const sym = lowerer.checker.getSymbolAtLocation(expr.expression);
     const companion = sym !== undefined ? lowerer.matchAllIndexBindings.get(sym) : undefined;
-    if (companion !== undefined) {
+    if (companion !== undefined && companion.ctx === lowerer.ctx) {
       return {
         kind: "arrayGet",
         arr: { kind: "varRef", localId: companion.idxsLocalId, type: arrayOf(F64), loc },
@@ -7990,6 +7990,7 @@ const GLOBAL_CONSTRUCTOR_VALUES: ReadonlySet<string> = new Set([
   "AbortController",
   "DOMException",
   "MessageChannel",
+  "URLPattern",
 ]);
 
 /** The builtin global functions JavaScript sources read as interned

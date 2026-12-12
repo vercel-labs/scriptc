@@ -802,7 +802,7 @@ function executableNativeFeatures(
       mod,
       largePages,
       carriesDebugSources(optimization, strip),
-      false,
+      nativeCodegenTarget()?.objectFormat === "coff",
       knownRuntimeFeatures,
     ),
   };
@@ -1521,7 +1521,8 @@ async function prepareExecutableInput(
         runtimeAbiMarker: outputKind === "obj",
         // Textual output shows the code an executable gets; objects keep
         // the pending flag, since their link may not add an unwinder.
-        unwindAbi: buildPlatform === "linux" && outputKind !== "obj",
+        unwindAbi:
+          (buildPlatform === "linux" || buildPlatform === "darwin") && outputKind !== "obj",
         startupSection: buildPlatform === "linux",
         timing,
         ...(opts.exceptions === "rare" ? { rareExceptions: true } : {}),
@@ -1621,7 +1622,7 @@ async function prepareExecutableInput(
       pointerBits: buildPlatform === "wasi" ? 32 : 64,
       wasi: buildPlatform === "wasi",
       runtimeAbiMarker: useRuntimePack,
-      unwindAbi: buildPlatform === "linux",
+      unwindAbi: buildPlatform === "linux" || buildPlatform === "darwin",
       startupSection: buildPlatform === "linux",
       objectAudit: opts.sanitize === true,
       sanitizeAttributes: opts.sanitize === true,

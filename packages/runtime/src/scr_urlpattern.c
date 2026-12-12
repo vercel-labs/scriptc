@@ -1976,8 +1976,28 @@ static void ws_apply_defaults(WsInit *init, bool from_string) {
   if (init->hash == NULL) init->hash = scr_str_new("*", 1);
 }
 
-static bool ws_init_from_dyn(ScrDyn *input, ScrStr *base_text, bool *from_string, WsInit *out) {
+/* A record input's conversion state: the +1 view a typed reference
+ * materializes to, and the record's own baseURL member, which the base stage
+ * applies once the second argument and the options dictionary are read. */
+typedef struct {
+  ScrDyn *snapshot;
+  ScrStr *base_field;
+} WsRecord;
+
+static void ws_record_free(WsRecord *record) {
+  scr_str_release(record->base_field);
+  scr_dyn_release(record->snapshot);
+  memset(record, 0, sizeof *record);
+}
+
+/* The input conversion's first stage: what the input itself spells. A
+ * constructor string contributes nothing yet, since parsing it needs the base
+ * URL; a record input's members are read here, in the order WebIDL converts
+ * them, so a throwing getter reaches the caller before the second argument's
+ * type check and before the options dictionary's gets, as it does in Node. */
+static bool ws_init_read_input(ScrDyn *input, bool *from_string, WsInit *out, WsRecord *record) {
   memset(out, 0, sizeof *out);
+  memset(record, 0, sizeof *record);
   *from_string = false;
   if (scr_urlpattern_is(input)) {
     ScrUrlPattern *other = input->v.handle.ptr;
@@ -1993,73 +2013,81 @@ static bool ws_init_from_dyn(ScrDyn *input, ScrStr *base_text, bool *from_string
   }
   if (input->kind == SCR_DYN_STR) {
     *from_string = true;
-    if (!ws_parse_ctor(input->v.str, out)) return false;
-    if (base_text != NULL && input->v.str->len == 0) {
-      /* The empty constructor string against a base resolves as ".": the
-       * base's own directory, with search and hash unset. */
-      scr_str_release(out->pathname);
-      out->pathname = scr_str_new(".", 1);
-    }
-    if (out->hostname != NULL && out->hostname->len > 0 && out->hostname->data[0] == '[') {
-      ws_type_error("Failed to construct URLPattern");
-      return false;
-    }
-    if (base_text != NULL && !ws_apply_base(out, base_text)) return false;
     return true;
   }
-  if (ws_is_record_input(input)) {
-    ScrDyn *snapshot = NULL;
-    ScrDyn *record = ws_object_view(input, &snapshot);
-    if (record == NULL) return false;
+  if (!ws_is_record_input(input)) return true; /* undefined/null: the empty pattern */
+  ScrDyn *view = ws_object_view(input, &record->snapshot);
+  if (view == NULL) return false;
+  /* WebIDL converts a dictionary's members in their lexicographic order,
+   * so a throwing getter stops the conversion at the member the standard
+   * would have read first. */
+  if (!ws_read_field(view, "baseURL", &record->base_field) ||
+      !ws_read_field(view, "hash", &out->hash) ||
+      !ws_read_field(view, "hostname", &out->hostname) ||
+      !ws_read_field(view, "password", &out->password) ||
+      !ws_read_field(view, "pathname", &out->pathname) ||
+      !ws_read_field(view, "port", &out->port) ||
+      !ws_read_field(view, "protocol", &out->protocol) ||
+      !ws_read_field(view, "search", &out->search) ||
+      !ws_read_field(view, "username", &out->username))
+    return false;
+  if (out->protocol != NULL) {
+    ScrStr *stripped = ws_strip_protocol(out->protocol);
+    scr_str_release(out->protocol);
+    out->protocol = stripped;
+  }
+  if (out->search != NULL) {
+    ScrStr *stripped = ws_strip_marker(out->search, '?');
+    scr_str_release(out->search);
+    out->search = stripped;
+  }
+  if (out->hash != NULL) {
+    ScrStr *stripped = ws_strip_marker(out->hash, '#');
+    scr_str_release(out->hash);
+    out->hash = stripped;
+  }
+  return true;
+}
+
+/* The input conversion's second stage, after the second argument is validated
+ * and the options dictionary is read: the constructor string's parse with its
+ * base URL, the record's own baseURL filling the components it omits, and the
+ * checks that need the finished init. `base_unusable` marks a base URL
+ * argument that can never resolve anything: Node converts a nullish one to
+ * "null"/"undefined", which is not an absolute URL, so that construction
+ * fails. */
+static bool ws_init_apply_base(ScrDyn *input, bool from_string, ScrStr *base_text,
+                               bool base_unusable, WsInit *out, WsRecord *record) {
+  if (base_unusable) {
+    ws_type_error("Failed to construct URLPattern");
+    return false;
+  }
+  if (!from_string) {
+    /* The standard takes a base URL only with a constructor string, so a
+     * record, another pattern or a nullish input beside one is the
+     * construction's TypeError rather than a base to ignore. */
     if (base_text != NULL) {
-      /* the standard takes a base URL only with a constructor string */
-      scr_dyn_release(snapshot);
       ws_type_error("Failed to construct URLPattern");
       return false;
     }
-    ScrStr *base_field = NULL;
-    /* WebIDL converts a dictionary's members in their lexicographic order,
-     * so a throwing getter stops the conversion at the member the standard
-     * would have read first. */
-    if (!ws_read_field(record, "baseURL", &base_field) ||
-        !ws_read_field(record, "hash", &out->hash) ||
-        !ws_read_field(record, "hostname", &out->hostname) ||
-        !ws_read_field(record, "password", &out->password) ||
-        !ws_read_field(record, "pathname", &out->pathname) ||
-        !ws_read_field(record, "port", &out->port) ||
-        !ws_read_field(record, "protocol", &out->protocol) ||
-        !ws_read_field(record, "search", &out->search) ||
-        !ws_read_field(record, "username", &out->username)) {
-      scr_str_release(base_field);
-      scr_dyn_release(snapshot);
-      return false;
-    }
-    if (out->protocol != NULL) {
-      ScrStr *stripped = ws_strip_protocol(out->protocol);
-      scr_str_release(out->protocol);
-      out->protocol = stripped;
-    }
-    if (out->search != NULL) {
-      ScrStr *stripped = ws_strip_marker(out->search, '?');
-      scr_str_release(out->search);
-      out->search = stripped;
-    }
-    if (out->hash != NULL) {
-      ScrStr *stripped = ws_strip_marker(out->hash, '#');
-      scr_str_release(out->hash);
-      out->hash = stripped;
-    }
-    ScrStr *effective_base = base_text != NULL ? base_text : base_field;
-    if (effective_base != NULL && !ws_apply_base(out, effective_base)) {
-      scr_str_release(base_field);
-      scr_dyn_release(snapshot);
-      return false;
-    }
-    scr_str_release(base_field);
-    scr_dyn_release(snapshot);
+    /* another pattern's components, or the empty pattern */
+    if (scr_urlpattern_is(input) || !ws_is_record_input(input)) return true;
+    if (record->base_field != NULL && !ws_apply_base(out, record->base_field)) return false;
     return true;
   }
-  return true; /* undefined/null: the empty pattern */
+  if (!ws_parse_ctor(input->v.str, out)) return false;
+  if (base_text != NULL && input->v.str->len == 0) {
+    /* The empty constructor string against a base resolves as ".": the
+     * base's own directory, with search and hash unset. */
+    scr_str_release(out->pathname);
+    out->pathname = scr_str_new(".", 1);
+  }
+  if (out->hostname != NULL && out->hostname->len > 0 && out->hostname->data[0] == '[') {
+    ws_type_error("Failed to construct URLPattern");
+    return false;
+  }
+  if (base_text != NULL && !ws_apply_base(out, base_text)) return false;
+  return true;
 }
 
 /* ── building and matching ─────────────────────────────────────────── */
@@ -2545,41 +2573,84 @@ static ScrDyn *ws_option_flag(const ScrDyn *options, const char *key, size_t key
 
 ScrDyn *scr_urlpattern_new(ScrDyn *input, ScrDyn *base_url, ScrDyn *options) {
   ScrDyn *actual_input = input != NULL ? input : scr_dyn_undefined();
+  /* Node checks the arguments in this order: the input's own conversion
+   * (which runs a record's getters), then the second argument as the overload
+   * chooses, then the options dictionary's gets, then the URL parse. A base
+   * URL that fails its check is an error, never ignored. */
   if (actual_input->kind != SCR_DYN_STR && !ws_is_nullish(actual_input) &&
       !ws_is_record_input(actual_input)) {
     ws_invalid_arg_type("Input must be an object or a string");
     return NULL;
   }
+  bool from_string = false;
+  WsInit init;
+  WsRecord record;
+  if (!ws_init_read_input(actual_input, &from_string, &init, &record)) {
+    ws_init_free(&init);
+    ws_record_free(&record);
+    if (!scr_exc_pending()) ws_type_error("Failed to construct URLPattern");
+    return NULL;
+  }
+  /* A third argument selects `new URLPattern(input, baseURL, options)`, whose
+   * second argument is only a base URL string. Without one, a string second
+   * argument is the base URL and any other value is the options dictionary.
+   * The lowering always passes three slots, `undefined` for an argument the
+   * source omits, so an explicitly nullish third argument reads as the
+   * two-argument form; Node's argc is not visible here. */
+  bool with_options = options != NULL && !ws_is_nullish(options);
+  ScrDyn *options_value = NULL;
   ScrStr *base_text = NULL;
-  ScrDyn *options_value = options;
-  if (base_url != NULL && base_url->kind == SCR_DYN_STR) {
+  bool base_unusable = false;
+  if (with_options) {
+    options_value = options;
+    if (base_url != NULL && base_url->kind == SCR_DYN_STR) {
+      base_text = base_url->v.str;
+    } else if (base_url != NULL && !ws_is_nullish(base_url)) {
+      ws_init_free(&init);
+      ws_record_free(&record);
+      ws_invalid_arg_type("second argument must be a string");
+      return NULL;
+    } else {
+      /* a nullish base URL beside options is "null"/"undefined" to Node */
+      base_unusable = true;
+    }
+  } else if (base_url != NULL && base_url->kind == SCR_DYN_STR) {
     base_text = base_url->v.str;
-  } else if (options == NULL || options->kind == SCR_DYN_UNDEF) {
+  } else {
     /* `new URLPattern(input, options)` */
     options_value = base_url;
   }
   bool ignore_case = false;
-  if (options_value != NULL && options_value->kind != SCR_DYN_UNDEF &&
-      options_value->kind != SCR_DYN_NULL) {
+  if (options_value != NULL && !ws_is_nullish(options_value)) {
     if (!ws_options_object(options_value)) {
-      ws_type_error("Failed to construct URLPattern");
+      ws_init_free(&init);
+      ws_record_free(&record);
+      if (with_options) {
+        ws_invalid_arg_type("options must be an object");
+      } else {
+        ws_invalid_arg_type("second argument must be a string or object");
+      }
       return NULL;
     }
     ScrDyn *flag = ws_option_flag(options_value, "ignoreCase", 10);
     if (flag == NULL) {
-      if (scr_exc_pending()) return NULL; /* the getter threw */
+      if (scr_exc_pending()) { /* the getter threw */
+        ws_init_free(&init);
+        ws_record_free(&record);
+        return NULL;
+      }
     } else {
       ignore_case = scr_dyn_truthy(flag);
       scr_dyn_release(flag);
     }
   }
-  bool from_string = false;
-  WsInit init;
-  if (!ws_init_from_dyn(actual_input, base_text, &from_string, &init)) {
+  if (!ws_init_apply_base(actual_input, from_string, base_text, base_unusable, &init, &record)) {
     ws_init_free(&init);
+    ws_record_free(&record);
     if (!scr_exc_pending()) ws_type_error("Failed to construct URLPattern");
     return NULL;
   }
+  ws_record_free(&record);
   if (from_string && init.protocol == NULL) {
     /* a relative constructor string needs a base URL */
     ws_init_free(&init);

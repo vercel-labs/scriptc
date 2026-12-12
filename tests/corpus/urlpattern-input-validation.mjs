@@ -41,3 +41,65 @@ report("exec-null", () => pattern.exec(null).inputs);
 report("exec-explicit-undefined-base", () => pattern.exec(url, undefined).inputs);
 report("exec-string-base", () => pattern.exec("/path", base).inputs);
 report("exec-record", () => pattern.exec({ pathname: "/path" }).inputs);
+
+const constructOrder = [];
+report("construct-number-base", () => new URLPattern(url, 2).pathname);
+report("construct-number-base-options", () => new URLPattern(url, 2, {}).pathname);
+report("construct-object-base-options", () => new URLPattern(url, {}, {}).pathname);
+report("construct-number-options", () => new URLPattern(url, base, 5).pathname);
+report("construct-string-base-options", () => new URLPattern("/path", url, {}).pathname);
+report("construct-record-number-base-options", () =>
+  new URLPattern({ pathname: "/path" }, 2, {}).pathname,
+);
+report("construct-getter-before-number-base", () =>
+  new URLPattern(
+    {
+      get pathname() {
+        throw new TypeError("input getter first");
+      },
+    },
+    2,
+  ).pathname,
+);
+report("construct-getter-before-number-base-options", () =>
+  new URLPattern(
+    {
+      get pathname() {
+        throw new TypeError("input getter first");
+      },
+    },
+    2,
+    {},
+  ).pathname,
+);
+report("construct-getter-before-options", () =>
+  new URLPattern(
+    {
+      get pathname() {
+        throw new TypeError("input getter first");
+      },
+    },
+    {
+      get ignoreCase() {
+        throw new RangeError("options getter");
+      },
+    },
+  ).pathname,
+);
+report("construct-getter-order", () => {
+  const ordered = new URLPattern(
+    {
+      get pathname() {
+        constructOrder.push("input.pathname");
+        return "/path";
+      },
+    },
+    {
+      get ignoreCase() {
+        constructOrder.push("options.ignoreCase");
+        return true;
+      },
+    },
+  );
+  return constructOrder.join(" ") + " " + ordered.pathname;
+});

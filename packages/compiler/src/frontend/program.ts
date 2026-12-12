@@ -4619,6 +4619,25 @@ function voidCallResultReadDiags7(
       return voidType(checker.getTypeAtLocation(parent.left));
     return truthinessPosition(node);
   };
+  // The scan asks the type of every call expression, and the callee checks
+  // ask the symbol and type of each callee — the same nodes the speculative
+  // whole-program analyses that follow ask about again. One batch answers
+  // them all.
+  const callNodes: ts.Node[] = [];
+  const calleeNodes: ts.Node[] = [];
+  for (const sf of files) {
+    if (sf.isDeclarationFile) continue;
+    ts.walkPreorder(sf, (node) => {
+      if (!ts.isCallExpression(node)) return undefined;
+      callNodes.push(node);
+      const callee = node.expression;
+      calleeNodes.push(callee);
+      if (ts.isPropertyAccessExpression(callee)) calleeNodes.push(callee.name);
+      return undefined;
+    });
+  }
+  checker.prefetchTypeQueries(callNodes.concat(calleeNodes));
+  checker.prefetchSymbolsAtExact(calleeNodes);
   for (const sf of files) {
     if (sf.isDeclarationFile) continue;
     const stack: ts.Node[] = [sf];

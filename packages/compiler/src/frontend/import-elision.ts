@@ -549,6 +549,17 @@ function elideCandidates(
     if (alias !== undefined) mark(alias, inExport);
   };
 
+  // Every alias name and every use's identifier is asked for its symbol
+  // below, and a property use also asks the member's; one batch answers
+  // them before the marking loops read the answers.
+  const asked: ts.Node[] = aliases.map((alias) => alias.name);
+  for (const use of uses) {
+    asked.push(use.id);
+    const parent = use.id.parent;
+    if (use.kind === "property" && parent !== undefined && ts.isPropertyAccessExpression(parent))
+      asked.push(parent.name);
+  }
+  checker.prefetchSymbolsAtExact(asked);
   for (const alias of aliases) alias.symbol = checker.getSymbolAtLocation(alias.name);
   for (const alias of aliases) {
     const node = alias.node;

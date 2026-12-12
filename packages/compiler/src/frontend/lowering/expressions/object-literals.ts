@@ -378,9 +378,19 @@ export function lowerDynObjectLiteral(
   let fields: { key: IrExpr; value: IrExpr }[] = [];
   let acc: IrExpr | null = null;
   let hasAccessors = false;
+  /** The literal carries a `__proto__` property, so its [[Prototype]] is the
+   * one the literal installs and may have a setter for a key a later field
+   * names. */
+  let hasPrototype = false;
   const flushFields = (): void => {
     if (fields.length === 0) return;
-    if (hasAccessors) {
+    // Object literal PropertyDefinitionEvaluation defines its data properties
+    // (CreateDataPropertyOrThrow), never assigns them ([[Set]]), so a setter
+    // or a non-writable inherited data property the literal's own prototype
+    // installs must not see these fields. Once a prototype or an accessor is
+    // in play, buffered fields are defined; without either, the plain chunk
+    // assignment is the same thing and one call cheaper.
+    if (hasAccessors || hasPrototype) {
       for (const field of fields) {
         const descriptor: IrExpr = {
           kind: "dynObjLit",
@@ -424,6 +434,7 @@ export function lowerDynObjectLiteral(
       prop.name.text === "__proto__"
     ) {
       flushFields();
+      hasPrototype = true;
       acc ??= { kind: "dynObjLit", fields: [], type: DYN, loc };
       const value = lowerer.lowerExprExpecting(prop.initializer, DYN);
       // B.3.1: a null value sets the prototype; an object or function does

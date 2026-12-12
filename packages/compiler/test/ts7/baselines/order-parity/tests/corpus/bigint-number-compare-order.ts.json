@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/bigint-number-compare-order.ts"
+ ],
+ "diags": []
+}

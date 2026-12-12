@@ -3417,8 +3417,14 @@ export function emitFfiCallbackDefs(emitter: LlEmitter): { globals: string[]; de
           }
         }
       }
+      // The dispatch is the staged callback's own boundary: native code
+      // queues the call and the runtime runs it as a loop job, so a throw
+      // here has no compiled frame above it (the loop settles it too; this
+      // keeps the callback boundary itself complete).
+      emitter.declare(`declare zeroext i1 @scr_ffi_callback_settle()`);
       dispatchBody.push(
         `  call void %fn(${[`ptr %cb`, ...scriptArgs].join(", ")})`,
+        `  call zeroext i1 @scr_ffi_callback_settle()`,
         `  ret void`,
         `}`,
         ``,
@@ -3596,12 +3602,22 @@ export function emitFfiCallbackDefs(emitter: LlEmitter): { globals: string[]; de
       emitter.declare(`declare void @scr_closure_release_v(ptr)`);
       defs.push(`  %invoke_pin = call ptr @scr_closure_retain_v(ptr %cb)`);
     }
+    // What the compiled callback left pending when it returned to native
+    // code: inside a script-initiated FFI call this is the import site's to
+    // raise (the pending check after that call), and scr_ffi_callback_settle
+    // leaves it; at a host-invoked callback no compiled frame is left, so it
+    // settles the exception as uncaught (report and exit, or the library's
+    // trap sink) and the adapter gives native code its own dummy instead of
+    // the callback's (null) result. See scr_ffi_queue.c.
+    emitter.declare(`declare zeroext i1 @scr_ffi_callback_settle()`);
+    const settle = `  %escaped = call zeroext i1 @scr_ffi_callback_settle()`;
     if (cb.returns === "void") {
       defs.push(
         `  call void %fn(${callArgs})`,
         ...(cb.lifetime === "retained"
           ? [`  call void @scr_closure_release_v(ptr %invoke_pin)`]
           : []),
+        settle,
         `  ret void`,
         `}`,
         ``,
@@ -3612,6 +3628,16 @@ export function emitFfiCallbackDefs(emitter: LlEmitter): { globals: string[]; de
     if (cb.lifetime === "retained") {
       defs.push(`  call void @scr_closure_release_v(ptr %invoke_pin)`);
     }
+    // The callback returned a dummy of the script ABI when it threw; that
+    // value is not the native result any conversion below could read, so a
+    // settled exception takes the native dummy instead.
+    defs.push(
+      settle,
+      `  br i1 %escaped, label %escaped_cb, label %sane_cb`,
+      `escaped_cb:`,
+      `  ret ${ffiCallbackDummyLl(cb)}`,
+      `sane_cb:`,
+    );
     switch (cb.returns) {
       case "i64":
       case "u64":

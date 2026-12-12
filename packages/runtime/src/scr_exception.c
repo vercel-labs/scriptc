@@ -1137,3 +1137,22 @@ void scr_exc_print_uncaught(void) {
   scr_exc_reset(); /* the payload counts as live until released */
   scr_exc_cell_changed();
 }
+
+#ifndef SCR_LIB
+/* The uncaught settlement of a hosted callback (scr_ffi_queue.c's
+ * scr_ffi_callback_settle): an escaped exception goes to the runtime's
+ * uncaught machinery; unhandled, it ends the process like main's uncaught
+ * path (report, exit listeners, the noted code). Returns whether an
+ * exception was pending (it is then reported, or was delivered to an
+ * uncaughtException handler). The async unit's loop callbacks call it too.
+ * It lives in this always-linked unit: an FFI program need not link the
+ * async/event units, and a library settle is the trap funnel's instead
+ * (scr_ffi_callback_settle's SCR_LIB arm). */
+bool scr_exc_settle_hosted(void) {
+  if (!scr_exc_pending()) return false;
+  if (scr_exc_handle_uncaught(false)) return true;
+  scr_exc_print_uncaught();
+  scr_process_exit((double)scr_exit_code_hint_get());
+  return true; /* scr_process_exit does not return */
+}
+#endif

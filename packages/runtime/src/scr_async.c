@@ -7153,23 +7153,19 @@ static void scr_hosted_teardown(void) {
 /* ── running jobs ── */
 
 /* After a runtime callback: an escaped throw goes to the runtime's
- * uncaught machinery; unhandled, it ends the process like main's
- * uncaught path (report, exit listeners, the noted code). */
-static void scr_hosted_settle_exception(void) {
-  if (!scr_exc_pending()) return;
-  if (scr_exc_handle_uncaught(false)) return;
-  scr_exc_print_uncaught();
-  scr_process_exit((double)scr_exit_code_hint_get());
-}
+ * uncaught machinery (scr_exception.c's scr_exc_settle_hosted), which an
+ * FFI program reaches without the loop units too. */
+
+
 
 /* The 'rejectionHandled' queue with Node's throw behaviour: a listener
  * throw is an uncaught exception, and the uncaught path decides whether the
  * program continues. A handler that recovers keeps the events the throw
  * had left queued, so delivery resumes with them (Node's own order);
- * without one scr_hosted_settle_exception prints and ends the process. */
+ * without one scr_exc_settle_hosted prints and ends the process. */
 static void scr_drain_rejection_handled_or_uncaught(void) {
   while (!scr_drain_rejection_handled()) {
-    scr_hosted_settle_exception();
+    scr_exc_settle_hosted();
     if (scr_exc_pending()) return; /* the fatal path left it pending */
   }
 }
@@ -7261,7 +7257,7 @@ void scr_loop_hosted_run(uint32_t kind, uint32_t token) {
     }
     return;
   }
-  scr_hosted_settle_exception();
+  scr_exc_settle_hosted();
 }
 
 /* A promise settled from inside one of V8's reaction jobs (the mirror of an
@@ -7285,7 +7281,7 @@ void scr_loop_hosted_settle_run(void) {
   scr_settle_jobs_len = scr_settle_jobs_cap = 0;
   for (size_t i = 0; i < n; i++) {
     scr_resume_fiber(jobs[i]);
-    scr_hosted_settle_exception();
+    scr_exc_settle_hosted();
   }
   if (scr_settle_jobs == NULL) {
     scr_settle_jobs = jobs;
@@ -7338,7 +7334,7 @@ static void scr_hosted_deciding_tick(void) {
       scr_discard_unhandled_rejections();
       scr_process_exit((double)scr_exit_code_hint_get());
     }
-    scr_hosted_settle_exception();
+    scr_exc_settle_hosted();
   }
   scr_hosted_deciding = false;
 }
@@ -7372,7 +7368,7 @@ void scr_loop_hosted_microtasks_done(void) {
       scr_discard_unhandled_rejections();
       scr_process_exit((double)scr_exit_code_hint_get());
     }
-    scr_hosted_settle_exception();
+    scr_exc_settle_hosted();
   }
   if (scr_urj_node_fn != NULL) {
     if (scr_nunhandled == 0) return; /* the main module's rejection was all there was */
@@ -7557,7 +7553,7 @@ void scr_loop_hosted_io_state(ScrNodeIoState *st) {
 /* The end of one runtime macrotask inside a dispatch station: the throw
  * it left, then Node's checkpoint (ticks and microtasks of both sides). */
 static void scr_hosted_macrotask_done(void) {
-  scr_hosted_settle_exception();
+  scr_exc_settle_hosted();
   scr_drain_rejection_handled_or_uncaught();
   scr_loop_hosted->checkpoint(0);
 }
@@ -8526,7 +8522,7 @@ bool scr_loop_run(ScrPromise *top_level) {
         scr_discard_unhandled_rejections();
         scr_process_exit((double)scr_exit_code_hint_get());
       }
-      scr_hosted_settle_exception();
+      scr_exc_settle_hosted();
       continue;
     }
 #endif

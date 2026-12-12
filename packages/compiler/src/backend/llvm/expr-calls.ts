@@ -861,16 +861,37 @@ export function emitCallExpr(
           );
         }
       };
+      // Bracket the native call: a compiled callback it invokes leaves its
+      // pending exception for the call site below (emitPendingCheck), and
+      // the callback boundary must tell that apart from a host callback
+      // invoked with no script FFI call on the stack (scr_ffi_queue.c's
+      // scr_ffi_callback_settle). Without an FFI callback in the module
+      // there is nothing to bracket.
+      const tracksCallbacks = host.ffiCallbackAdapters.size > 0;
+      const enterCall = (): void => {
+        if (!tracksCallbacks) return;
+        host.declare(`declare void @scr_ffi_call_enter()`);
+        B.line(`call void @scr_ffi_call_enter()`);
+      };
+      const leaveCall = (): void => {
+        if (!tracksCallbacks) return;
+        host.declare(`declare void @scr_ffi_call_leave()`);
+        B.line(`call void @scr_ffi_call_leave()`);
+      };
       const callbacksMayThrow = callbackArgs.size > 0 || host.ffiHasRetainedCallback;
       if (entry.returns === "void") {
+        enterCall();
         B.line(call);
+        leaveCall();
         restoreRawContexts();
         finishRetainedReleases();
         if (callbacksMayThrow) host.emitPendingCheck();
         return { name: "", type: e.type };
       }
       const raw = B.tmp();
+      enterCall();
       B.line(`${raw} = ${call}`);
+      leaveCall();
       restoreRawContexts();
       finishRetainedReleases();
       if (entry.returns === "i64" || entry.returns === "u64" || entry.returns === "pointer") {

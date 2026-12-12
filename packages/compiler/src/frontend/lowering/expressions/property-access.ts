@@ -7990,6 +7990,7 @@ const GLOBAL_CONSTRUCTOR_VALUES: ReadonlySet<string> = new Set([
   "AbortController",
   "DOMException",
   "MessageChannel",
+  "URLPattern",
 ]);
 
 /** The builtin global functions JavaScript sources read as interned

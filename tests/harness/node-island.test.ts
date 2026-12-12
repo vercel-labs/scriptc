@@ -1991,6 +1991,50 @@ test("recursive JSON types cross into Node", async () => {
   expect(ir).toContain("nodeIsland.callSync");
 }, 300_000);
 
+// A direct ESM import of a user island module binds the island's own export:
+// calls and constructions cross through the island handle, not a typed native
+// function or class. IR output needs no libnode pack.
+test("direct user-island calls and constructors cross through island handles", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-direct-user-island-"));
+  writeFileSync(
+    join(dir, "helper.mjs"),
+    [
+      "export function double(value) { return value * 2 }",
+      "export class Box { constructor(value) { this.value = value } }",
+      "",
+    ].join("\n"),
+  );
+  writeFileSync(
+    join(dir, "helper.d.mts"),
+    [
+      "export declare function double(value: number): number;",
+      "export declare class Box { constructor(value: number); value: number }",
+      "",
+    ].join("\n"),
+  );
+  writeFileSync(
+    join(dir, "main.ts"),
+    [
+      'import { Box, double } from "./helper.mjs";',
+      "const call = (value: number) => double(value);",
+      "console.log(call(21), new Box(3).value);",
+      "",
+    ].join("\n"),
+  );
+  const outPath = join(dir, "main.ir.json");
+  const result = await compile(join(dir, "main.ts"), {
+    outPath,
+    outDir: dir,
+    outputKind: "ir",
+    nodeIslands: { islands: [join(dir, "helper.mjs")] },
+  });
+  if (!result.ok)
+    throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+  const ir = JSON.stringify(deserializeModule(readFileSync(outPath, "utf8")));
+  expect(ir).toContain("nodeIsland.apply");
+  expect(ir).toContain("nodeIsland.construct");
+}, 300_000);
+
 // A view member declared with an instantiation that grows at every level
 // (`next: Chain<T[]>`) has no type that repeats, so only the depth bound ends
 // the walk over its members. IR output needs no libnode pack.

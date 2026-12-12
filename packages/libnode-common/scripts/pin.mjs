@@ -15,12 +15,13 @@ export const commonRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 export const repoRoot = dirname(dirname(commonRoot));
 export const bridgeSource = join(commonRoot, "bridge", "scr_node_bridge.cc");
 export const bridgeHeader = join(repoRoot, "packages", "runtime", "src", "scr_node_bridge.h");
+export const linuxVersionScript = join(commonRoot, "scripts", "libnode-linux.version");
 
 export { LIBNODE_PACK_SCHEMA, bridgeAbi } from "../build-pack.mjs";
 
 /** Bump to invalidate every cached libnode build (a change to how the
  * library is built or staged that the pin does not capture). */
-const BUILD_RECIPE = 1;
+const BUILD_RECIPE = 2;
 
 /**
  * @typedef {{
@@ -29,6 +30,10 @@ const BUILD_RECIPE = 1;
  *   moduleVersion: number,
  *   configureFlags: string[],
  *   linuxConfigureFlags?: string[],
+ *   linuxCompileFlags?: string[],
+ *   linuxLinkFlags?: string[],
+ *   darwinCompileFlags?: string[],
+ *   darwinLinkFlags?: string[],
  *   icu: "full" | "small",
  * }} LibnodePin
  */
@@ -55,6 +60,25 @@ export function readPin() {
 export function configureFlagsFor(platform, pin = readPin()) {
   const extra = platformInfo(platform).os === "linux" ? (pin.linuxConfigureFlags ?? []) : [];
   return [...pin.configureFlags, ...extra];
+}
+
+/** Additional compilation flags for libnode itself. ELF builds use these to
+ * avoid semantic interposition and hide implementation symbols; Mach-O builds
+ * use them to hide the same implementation surface. */
+export function compileFlagsFor(platform, pin = readPin()) {
+  const os = platformInfo(platform).os;
+  if (os === "linux") return pin.linuxCompileFlags ?? [];
+  if (os === "darwin") return pin.darwinCompileFlags ?? [];
+  return [];
+}
+
+/** Additional linker flags for libnode itself. Node's configure script has no
+ * general pass-through for shared-library link flags. */
+export function linkFlagsFor(platform, pin = readPin()) {
+  const os = platformInfo(platform).os;
+  if (os === "linux") return pin.linuxLinkFlags ?? [];
+  if (os === "darwin") return pin.darwinLinkFlags ?? [];
+  return [];
 }
 
 /** Pack platforms: the npm package suffix, the Node `os`/`arch`, and the
@@ -141,12 +165,19 @@ function sha256(text) {
 export function libnodeCacheKey(platform, toolchain = process.env.SCRIPTC_LIBNODE_TOOLCHAIN) {
   const pin = readPin();
   platformInfo(platform);
+  const compileFlags = compileFlagsFor(platform, pin);
   return sha256(
     JSON.stringify({
       recipe: BUILD_RECIPE,
       nodeVersion: pin.nodeVersion,
       tarballSha256: pin.tarballSha256,
       configureFlags: configureFlagsFor(platform, pin),
+      // An empty list is the historical default, not a distinct recipe.
+      ...(compileFlags.length > 0 ? { compileFlags } : {}),
+      linkFlags: linkFlagsFor(platform, pin),
+      ...(platformInfo(platform).os === "linux"
+        ? { versionScript: sha256(readFileSync(linuxVersionScript, "utf8")) }
+        : {}),
       icu: pin.icu,
       platform,
       toolchain: toolchain ?? "default",

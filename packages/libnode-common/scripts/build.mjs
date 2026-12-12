@@ -48,8 +48,11 @@ import { cxxRuntimeDependencies, elfRequirements } from "./elf.mjs";
 import {
   bridgeAbi,
   bridgeHash,
+  compileFlagsFor,
   configureFlagsFor,
   libnodeCacheKey,
+  linkFlagsFor,
+  linuxVersionScript,
   packFileNames,
   platformInfo,
   readPin,
@@ -105,25 +108,82 @@ function moduleVersionOf(headers) {
   return Number(/#define NODE_MODULE_VERSION (\d+)/.exec(text)?.[1]);
 }
 
+/** Adds pin-controlled link flags to the generated libnode link. Node's
+ * configure script has no general LDFLAGS pass-through for this target. */
+function applyLinkFlags(tree, platform, pin) {
+  const versionScript =
+    platformInfo(platform).os === "linux" ? `-Wl,--version-script=${linuxVersionScript}` : null;
+  const flags = [
+    ...linkFlagsFor(platform, pin),
+    ...(versionScript === null ? [] : [versionScript]),
+  ];
+  if (flags.length === 0) return;
+  const ninjaPath = join(tree, "out", "Release", "obj", "libnode.ninja");
+  const text = readFileSync(ninjaPath, "utf8");
+  const match = /^ldflags =[^\n]*$/m.exec(text);
+  if (match === null) throw new Error(`no ldflags line in ${ninjaPath}`);
+  const missing = flags.filter((flag) => !match[0].split(/\s+/).includes(flag));
+  if (missing.length === 0) return;
+  writeFileSync(
+    ninjaPath,
+    text.replace(match[0], match[0].replace(/^ldflags =/, `ldflags = ${missing.join(" ")} `)),
+  );
+}
+
+function compileEnvironment(platform, pin) {
+  const flags = compileFlagsFor(platform, pin);
+  if (flags.length === 0) return process.env;
+  const append = (name) => [process.env[name], ...flags].filter(Boolean).join(" ");
+  return { ...process.env, CFLAGS: append("CFLAGS"), CXXFLAGS: append("CXXFLAGS") };
+}
+
+/** node.h exposes the embedder snapshot API but does not mark the class for
+ * shared-library export; the bridge uses that API across the libnode boundary. */
+function patchEmbedderSnapshotDataVisibility(tree) {
+  const header = join(tree, "src", "node.h");
+  const text = readFileSync(header, "utf8");
+  if (text.includes("class NODE_EXTERN_PRIVATE EmbedderSnapshotData")) return;
+  if (!text.includes("class EmbedderSnapshotData {")) {
+    throw new Error(`EmbedderSnapshotData declaration not found in ${header}`);
+  }
+  writeFileSync(
+    header,
+    text.replace(
+      "class EmbedderSnapshotData {",
+      "class NODE_EXTERN_PRIVATE EmbedderSnapshotData {",
+    ),
+  );
+}
+
 /** Configures and builds libnode in `tree`, then stages it into `stage`. */
 function buildLibnode(tree, stage, platform, pin) {
   const { os } = platformInfo(platform);
   if (sourceVersion(tree) !== pin.nodeVersion) {
     throw new Error(`${tree} is Node ${sourceVersion(tree)}, the pin is ${pin.nodeVersion}`);
   }
+  patchEmbedderSnapshotDataVisibility(tree);
   const flags = configureFlagsFor(platform, pin);
   const python = process.env.PYTHON ?? "python3";
   // An earlier tree configured with exactly these flags is reused as is, so
   // a seeded build tree is a ninja no-op instead of a reconfigure.
   const status = join(tree, "config.status");
+  const compileStamp = join(tree, ".scriptc-compile-flags");
+  const compileFlags = compileFlagsFor(platform, pin);
+  const compileStampText = `${JSON.stringify(compileFlags)}\n`;
   const configured =
     existsSync(status) &&
     existsSync(join(tree, "out", "Release", "build.ninja")) &&
     readFileSync(status, "utf8")
       .trimEnd()
-      .endsWith(`configure ${flags.join(" ")}`);
+      .endsWith(`configure ${flags.join(" ")}`) &&
+    (compileFlags.length === 0 ||
+      (existsSync(compileStamp) && readFileSync(compileStamp, "utf8") === compileStampText));
   const started = Date.now();
-  if (!configured) run("./configure", flags, { cwd: tree });
+  if (!configured) {
+    run("./configure", flags, { cwd: tree, env: compileEnvironment(platform, pin) });
+    writeFileSync(compileStamp, compileStampText);
+  }
+  applyLinkFlags(tree, platform, pin);
   const gypi = readFileSync(join(tree, "config.gypi"), "utf8");
   for (const [setting, expected] of [
     ["node_shared", "true"],
@@ -215,6 +275,8 @@ function buildLibnode(tree, stage, platform, pin) {
         nodeVersion: pin.nodeVersion,
         moduleVersion,
         configureFlags: flags,
+        compileFlags: compileFlagsFor(platform, pin),
+        linkFlags: linkFlagsFor(platform, pin),
         icu: pin.icu,
         toolchain: process.env.SCRIPTC_LIBNODE_TOOLCHAIN ?? "default",
         buildSeconds,

@@ -200,6 +200,15 @@ describe("native code-generation targets", () => {
         defaultLinkerArgs: ["cc"],
         linkerTargetTriple: triple,
       });
+      const floorTriple = triple.replace(".2.34", ".2.31");
+      expect(
+        nativeCodegenTarget({ SCRIPTC_TARGET: floorTriple }, "linux", architecture, "6.8.0", "gnu"),
+      ).toMatchObject({
+        minimumOs: "glibc 2.31",
+        defaultLinker: "zig",
+        defaultLinkerArgs: ["cc"],
+        linkerTargetTriple: floorTriple,
+      });
       expect(
         nativeCodegenTarget(
           { SCRIPTC_TARGET: triple.replace(".2.34", "") },

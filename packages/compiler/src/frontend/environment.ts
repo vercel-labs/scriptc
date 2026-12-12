@@ -17,6 +17,8 @@ const FRONTEND_INDEPENDENT_VARIABLES = new Set([
   // leaves the conditions the define decides to the run
   // (constant-conditions.ts), so that variable is part of the key.
   "SCRIPTC_INCR_VERIFY",
+  // Recording first-build units changes cache population, never lowering output.
+  "SCRIPTC_INCR_LOWERING_FIRST",
   // The backend's report of which module initializers it defers.
   "SCRIPTC_INITIALIZERS_TRACE",
   // SCRIPTC_UNITS is NOT here. Its M0 mode, `observe`, changes no output, so

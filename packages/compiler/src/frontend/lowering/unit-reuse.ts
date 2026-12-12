@@ -41,8 +41,9 @@
  * the same declarations and the same facts. A unit's spelled names include
  * its strings, which can name members.
  *
- * The first build into a cache records nothing: it writes only the
- * declaration tables, and the build after it records its units.
+ * The first build into a cache records nothing by default: it writes only the
+ * declaration tables, and the build after it records its units. Set
+ * SCRIPTC_INCR_LOWERING_FIRST=1 for iterative development to record the first build too.
  *
  * Applying a record goes through applyRecord, which still lowers the unit
  * when the record disagrees with what this build holds by the unit's turn.
@@ -801,7 +802,7 @@ export class UnitReuse {
     aliases: readonly Alias[],
   ) {
     this.previous = previous !== null && previous.program === program ? previous.tables : null;
-    this.records = previous !== null;
+    this.records = previous !== null || process.env["SCRIPTC_INCR_LOWERING_FIRST"] === "1";
     this.changed =
       this.previous === null ? new Set() : changedNames(this.previous, tables, nodes, aliases);
     this.stats.changedNames = this.changed.size;

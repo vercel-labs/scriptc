@@ -227,6 +227,64 @@ const MAPS_ONLY_BLENDS = JSON.stringify({
   exports: { "./blends": { types: "./lib/blends.d.mts", default: "./lib/blends.mjs" } },
 });
 
+test("a missing types export target falls through to the runtime target's declaration twin", async () => {
+  const dir = await projectTree({
+    "node_modules/wildcard-kit/package.json": JSON.stringify({
+      name: "wildcard-kit",
+      version: "1.0.0",
+      type: "module",
+      exports: {
+        "./*": {
+          types: "./dist/esm/*.d.ts",
+          import: "./dist/esm/*",
+          require: "./dist/cjs/*",
+        },
+      },
+    }),
+    "node_modules/wildcard-kit/dist/esm/types.d.ts": "export declare const value: number;\n",
+    "node_modules/wildcard-kit/dist/esm/types.js": "export const value = 1;\n",
+  });
+  try {
+    clearResolveCaches();
+    const main = join(dir, "main.ts");
+    expect(resolveBareModule(main, "wildcard-kit/types.js")?.typesFile).toBe(
+      join(dir, "node_modules/wildcard-kit/dist/esm/types.d.ts"),
+    );
+    expect(resolveBareModule(main, "wildcard-kit/types.js", "runtime-js")?.typesFile).toBe(
+      join(dir, "node_modules/wildcard-kit/dist/esm/types.js"),
+    );
+  } finally {
+    clearResolveCaches();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a missing runtime export target does not fall through to another condition", async () => {
+  const dir = await projectTree({
+    "node_modules/fallback-kit/package.json": JSON.stringify({
+      name: "fallback-kit",
+      version: "1.0.0",
+      type: "module",
+      exports: {
+        ".": {
+          import: "./missing.js",
+          require: "./exists.cjs",
+          default: "./exists.js",
+        },
+      },
+    }),
+    "node_modules/fallback-kit/exists.js": "export const value = 1;\n",
+    "node_modules/fallback-kit/exists.cjs": "module.exports = { value: 1 };\n",
+  });
+  try {
+    clearResolveCaches();
+    expect(resolveBareModule(join(dir, "main.ts"), "fallback-kit", "runtime-js")).toBeNull();
+  } finally {
+    clearResolveCaches();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("a node10 project reads a file the exports map does not list, for types only", async () => {
   const dir = await projectTree({
     "node_modules/spice-rack/package.json": MAPS_ONLY_BLENDS,

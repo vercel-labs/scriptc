@@ -499,45 +499,37 @@ const RUNTIME_IMPORT_CONDITIONS = new Set(["import", "node", "default", SCRIPTC_
  * supplied set in object-key order (a scriptc entry first, behind a types
  * entry the set matches), arrays first-resolvable. Returns the
  * target path relative to the package directory, or null. */
-export function resolveExports(
+function resolveExportTargets(
   exports: unknown,
   subpath: string,
   conditions: ReadonlySet<string>,
-): string | null {
-  const resolveTarget = (target: unknown, wildcard: string | null): string | null => {
+): string[] {
+  const resolveTarget = (target: unknown, wildcard: string | null): string[] => {
     if (typeof target === "string") {
-      return wildcard === null ? target : target.split("*").join(wildcard);
+      return [wildcard === null ? target : target.split("*").join(wildcard)];
     }
     if (Array.isArray(target)) {
-      for (const t of target) {
-        const r = resolveTarget(t, wildcard);
-        if (r) return r;
-      }
-      return null;
+      return target.flatMap((entry) => resolveTarget(entry, wildcard));
     }
     if (target && typeof target === "object") {
       const entries = Object.entries(target);
       const ordered = conditions.has(SCRIPTC_CONDITION)
         ? scriptcConditionFirst(entries, conditions.has("types"))
         : entries;
-      for (const [key, value] of ordered) {
-        if (key.startsWith(".")) continue;
-        if (conditions.has(key)) {
-          const r = resolveTarget(value, wildcard);
-          if (r) return r;
-        }
-      }
+      return ordered.flatMap(([key, value]) =>
+        key.startsWith(".") || !conditions.has(key) ? [] : resolveTarget(value, wildcard),
+      );
     }
-    return null;
+    return [];
   };
   if (typeof exports === "string" || Array.isArray(exports)) {
-    return subpath === "." ? resolveTarget(exports, null) : null;
+    return subpath === "." ? resolveTarget(exports, null) : [];
   }
   if (exports && typeof exports === "object") {
     const map = exports as Record<string, unknown>;
     const keys = Object.keys(map);
     if (!keys.every((k) => k.startsWith("."))) {
-      return subpath === "." ? resolveTarget(exports, null) : null;
+      return subpath === "." ? resolveTarget(exports, null) : [];
     }
     if (Object.prototype.hasOwnProperty.call(map, subpath)) {
       return resolveTarget(map[subpath], null);
@@ -557,11 +549,19 @@ export function resolveExports(
         best = { key, prefix, suffix };
       }
     }
-    if (!best) return null;
+    if (!best) return [];
     const wildcard = subpath.slice(best.prefix.length, subpath.length - best.suffix.length);
     return resolveTarget(map[best.key], wildcard);
   }
-  return null;
+  return [];
+}
+
+export function resolveExports(
+  exports: unknown,
+  subpath: string,
+  conditions: ReadonlySet<string>,
+): string | null {
+  return resolveExportTargets(exports, subpath, conditions)[0] ?? null;
 }
 
 /* ── project imports (package.json "imports" / self-name "exports") ─────
@@ -1039,8 +1039,12 @@ export function resolveBareModule(
           })()
         : rawPkg;
     if (pkg?.exports !== undefined && !byPath) {
-      const target = resolveExports(pkg.exports, subpath, conditions);
-      if (target !== null) {
+      const targets = resolveExportTargets(pkg.exports, subpath, conditions);
+      // Node resolves one runtime target before any file-existence check. The
+      // declaration pass may fall through a missing types-only target to the
+      // runtime target's declaration twin, which is how TypeScript resolves
+      // wildcard export maps whose `types` pattern does not match `.js` specifiers.
+      for (const target of pass === "types" ? targets : targets.slice(0, 1)) {
         const file = loadTargetInPass(nmPkgDir, target, pass, runtimeOnly);
         if (file) return withWorkspace(packageAnswer(nmPkgDir, name, file));
       }

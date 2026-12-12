@@ -1981,8 +1981,9 @@ export function islandArgument(lowerer: Lowerer, node: ts.Expression): IrExpr {
   return lowerer.lowerExprExpecting(node, DYN);
 }
 
-function toIsland(lowerer: Lowerer, node: ts.Expression): IrExpr {
+function toIsland(lowerer: Lowerer, node: ts.Expression, prelowered?: IrExpr): IrExpr {
   const islands = lowerer.nodeIslands!;
+  const lowerNode = () => prelowered ?? lowerer.lowerExpr(node);
   const inner = withoutParenthesesTypeWrappers(node);
   if (ts.isObjectLiteralExpression(inner) || ts.isArrayLiteralExpression(inner)) {
     return freshLiteral(lowerer, inner);
@@ -2025,21 +2026,25 @@ function toIsland(lowerer: Lowerer, node: ts.Expression): IrExpr {
       );
     return value;
   };
+  if (ts.isIdentifier(inner)) {
+    const binding = islandBindingOf(lowerer, inner);
+    if (binding !== null) return islandBindingValue(lowerer, binding, node, locOf(node));
+  }
   if (
     (ts.isIdentifier(inner) && islandHandleBinding(lowerer, inner)) ||
     isIslandHandleExpr(lowerer, inner)
   )
-    return boxed(lowerer.lowerExpr(node));
+    return boxed(lowerNode());
   workerOnlyValueFence(lowerer, node, inner);
   const crossing = crossingOf(islands, lowerer.typeOf(node), lowerer.checker);
   switch (crossing) {
     case "copy":
     case "handle":
-      return boxed(lowerer.lowerExpr(node));
+      return boxed(lowerNode());
     case "dyn":
       // NI-5: the runtime exports dyn objects by reference and copies only
       // primitives, strings and (for now) arrays.
-      return boxed(lowerer.lowerExpr(node));
+      return boxed(lowerNode());
     case "refused": {
       const type = lowerer.typeOf(node);
       // A type parameter the instance binds to dyn (a generic function
@@ -2049,9 +2054,9 @@ function toIsland(lowerer: Lowerer, node: ts.Expression): IrExpr {
         (type.flags & ts.TypeFlags.TypeParameter) !== 0 &&
         lowerer.typeParamResolver(type)?.kind === "dyn"
       )
-        return boxed(lowerer.lowerExpr(node));
+        return boxed(lowerNode());
       const crossByReference = (): IrExpr => {
-        const lowered = lowerer.lowerExpr(node);
+        const lowered = lowerNode();
         const value = boxed(lowered);
         // A function the island calls: the call it is an argument of
         // declares the parameters its thunk checks.
@@ -2891,7 +2896,9 @@ export function lowerIslandExpr(lowerer: Lowerer, expr: ts.Expression): IrExpr |
     }
     if (!isForeignExpr(lowerer, callee)) return null;
     lowerer.usesNodeIsland = true;
-    const fn = lowerer.lowerExpr(callee);
+    const inner = withoutParenthesesTypeWrappers(callee);
+    const directBinding = ts.isIdentifier(inner) ? islandBindingOf(lowerer, inner) : null;
+    const lowered = directBinding === null ? lowerer.lowerExpr(callee) : undefined;
     // A callee the program compiles (a function of a package that is BOTH
     // statically compiled and named by an island's declarations, such as
     // the `ai` package's gateway() in ai-cli) lowers to a native function
@@ -2899,7 +2906,8 @@ export function lowerIslandExpr(lowerer: Lowerer, expr: ts.Expression): IrExpr |
     // call, and the IR validator refuses the call outright ("arg 0:
     // expected dyn, got func"); it is a native call, so decline here and
     // let the generic call lowering take it.
-    if ((fn.type.kind as string) === "func") return null;
+    if (lowered !== undefined && lowered.type.kind === "func") return null;
+    const fn = toIsland(lowerer, callee, lowered);
     return fromIsland(
       lowerer,
       {
@@ -2915,7 +2923,7 @@ export function lowerIslandExpr(lowerer: Lowerer, expr: ts.Expression): IrExpr |
   if (ts.isNewExpression(expr)) {
     if (!isForeignExpr(lowerer, expr.expression)) return null;
     lowerer.usesNodeIsland = true;
-    const ctor = lowerer.lowerExpr(expr.expression);
+    const ctor = toIsland(lowerer, expr.expression);
     return fromIsland(
       lowerer,
       {

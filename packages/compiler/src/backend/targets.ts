@@ -280,6 +280,20 @@ const X64_COFF_LAYOUT =
   "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128";
 const WASI_LAYOUT = "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20";
 
+/** The data layout of an LLVM target triple's target, for a build naming a
+ * triple this host has no NativeTargetSpec for: the module header must name
+ * the alignments its emission used. */
+export function dataLayoutForTriple(triple: string): string | undefined {
+  const value = triple.toLowerCase();
+  const arm = value.startsWith("aarch64") || value.startsWith("arm64");
+  if (value.includes("apple")) return arm ? ARM64_DARWIN_LAYOUT : X64_DARWIN_LAYOUT;
+  if (value.includes("windows")) return X64_COFF_LAYOUT;
+  if (value.includes("wasi")) return WASI_LAYOUT;
+  if (value.includes("linux"))
+    return arm ? ARM64_ELF_LAYOUT : value.includes("musl") ? X64_ELF_LAYOUT : X64_ELF_LAYOUT;
+  return undefined;
+}
+
 const DARWIN_ARM64_HELPER: NativeHelperSpec = {
   packageName: "@scriptc/llvm-darwin-arm64",
   defaultTarget: "arm64-apple-macosx14.0.0",

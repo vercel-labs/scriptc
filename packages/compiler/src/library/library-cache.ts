@@ -87,6 +87,8 @@ export interface EarlyLibraryNativeFeatures {
   /** The kept-source read of a record-to-record conversion
    * (scr_record_source_get.c). Absent (false) otherwise. */
   recordSourceGet?: boolean;
+  /** Decimal digit forms for float formatting (scr_float_digits.c). */
+  floatDigits?: boolean;
   /** The program reads process.features, so the archive carries the flags
    * object (scr_process_features.c). Absent (false) otherwise. */
   processFeatures?: boolean;

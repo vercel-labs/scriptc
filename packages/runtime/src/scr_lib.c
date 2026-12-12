@@ -13048,13 +13048,22 @@ static bool scr_crypto_is_object(const ScrDyn *value) {
   }
 }
 
-/* An own option, or NULL when absent or undefined. Options other than
- * plain objects carry none of the digest options; the entry points
- * materialize typed objects first. */
-static const ScrDyn *scr_crypto_option(const ScrDyn *options, const char *key) {
+/* An option read the way JavaScript reads it, for an options bag that is a
+ * plain checked-dynamic object: an own data property answers directly, an own
+ * accessor runs its getter with the bag as receiver, and an inherited member is
+ * found on the prototype chain. Bags of other kinds carry none of the digest
+ * options. Absent and `undefined` answer NULL, as does a read whose getter
+ * threw: that read leaves its exception pending, so the reader answers with it
+ * instead of throwing an error of its own. The result is owned (+1) and every
+ * reader releases it. */
+static ScrDyn *scr_crypto_option(const ScrDyn *options, const char *key) {
   if (options->kind != SCR_DYN_OBJ) return NULL;
-  const ScrDyn *value = scr_dyn_obj_get(options, key, strlen(key));
-  return value && value->kind != SCR_DYN_UNDEF ? value : NULL;
+  ScrDyn *value = scr_dyn_option_read(options, key, strlen(key));
+  if (value == NULL || value->kind == SCR_DYN_UNDEF) {
+    scr_dyn_release(value);
+    return NULL;
+  }
+  return value;
 }
 
 /* Node's normalizeCShakeParameter(): a string or ArrayBuffer/view without
@@ -13121,9 +13130,14 @@ static bool scr_crypto_cshake_options(const ScrDyn *options, bool *present) {
   static const char *const keys[2][2] = {{"functionName", "options.functionName"},
                                          {"customization", "options.customization"}};
   for (int i = 0; i < 2; i++) {
-    const ScrDyn *value = scr_crypto_option(options, keys[i][0]);
-    if (!value) continue;
-    if (!scr_crypto_cshake_param(value, keys[i][1])) return false;
+    ScrDyn *value = scr_crypto_option(options, keys[i][0]);
+    if (!value) {
+      if (scr_exc_pending()) return false;
+      continue;
+    }
+    bool ok = scr_crypto_cshake_param(value, keys[i][1]);
+    scr_dyn_release(value);
+    if (!ok) return false;
     *present = true;
   }
   return true;
@@ -13149,9 +13163,11 @@ static bool scr_crypto_output_length(const ScrDyn *options, const char *name, bo
                                      double *length) {
   *present = false;
   if (!scr_crypto_is_object(options)) return true;
-  const ScrDyn *value = scr_crypto_option(options, "outputLength");
-  if (!value) return true;
-  if (!scr_crypto_uint32(value, name, length)) return false;
+  ScrDyn *value = scr_crypto_option(options, "outputLength");
+  if (!value) return !scr_exc_pending();
+  bool ok = scr_crypto_uint32(value, name, length);
+  scr_dyn_release(value);
+  if (!ok) return false;
   *present = true;
   return true;
 }
@@ -13183,6 +13199,10 @@ ScrCryptoHash *scr_crypto_hash_new_opts(ScrStr *alg, ScrDyn *options) {
   return hash;
 }
 
+/* createHmac after the options.encoding read, whose name `encoding` borrows. */
+static ScrCryptoHash *scr_crypto_hmac_new_key(ScrStr *alg, ScrDyn *key, ScrDyn *options,
+                                              const ScrStr *encoding);
+
 /* createHmac(algorithm, key, options): Node's options.encoding and
  * prepareSecretKey checks (a KeyObject's bytes are the key), then the
  * digest lookup. */
@@ -13194,15 +13214,24 @@ ScrCryptoHash *scr_crypto_hmac_new_dyn(ScrStr *alg, ScrDyn *key, ScrDyn *options
     scr_dyn_release(value);
     return result;
   }
-  const ScrStr *encoding = NULL;
-  const ScrDyn *option = scr_crypto_option(options, "encoding");
-  if (option && option->kind != SCR_DYN_NULL) {
-    if (option->kind != SCR_DYN_STR) {
-      scr_dyn_prop_type_fail("options.encoding", "of type string", option);
-      return NULL;
-    }
-    encoding = option->v.str;
+  /* Node reads options.encoding first, so a getter runs, and may throw,
+   * before the key is looked at. */
+  ScrDyn *option = scr_crypto_option(options, "encoding");
+  if (!option && scr_exc_pending()) return NULL;
+  if (option && option->kind != SCR_DYN_NULL && option->kind != SCR_DYN_STR) {
+    scr_dyn_prop_type_fail("options.encoding", "of type string", option);
+    scr_dyn_release(option);
+    return NULL;
   }
+  const ScrStr *encoding = option && option->kind == SCR_DYN_STR ? option->v.str : NULL;
+  ScrCryptoHash *result = scr_crypto_hmac_new_key(alg, key, options, encoding);
+  scr_dyn_release(option);
+  return result;
+}
+
+/* createHmac after the options.encoding read, whose name `encoding` borrows. */
+static ScrCryptoHash *scr_crypto_hmac_new_key(ScrStr *alg, ScrDyn *key, ScrDyn *options,
+                                              const ScrStr *encoding) {
   if (key->kind == SCR_DYN_TYPED_REF) {
     ScrDyn *value = scr_dyn_typed_ref_materialize(key);
     if (!value) return NULL;
@@ -13635,7 +13664,98 @@ static void scr_crypto_mac_digest_required(void) {
   scr_throw_error_msg_code(SCR_ERR_TYPE, msg, sizeof msg - 1, "ERR_INVALID_ARG_VALUE");
 }
 
-/* createMac(algorithm, key[, options]). */
+/* createMac's extended options, read as Node's provider_mac createMac() reads
+ * them: digest first, then cipher, then iv, customization and salt, then
+ * outputLength. Each is an ordinary property get, so an accessor runs with the
+ * options bag as receiver, an inherited member answers from the prototype
+ * chain, and a throwing getter's exception is the one the caller reports. */
+typedef struct ScrCryptoMacOptions {
+  ScrDyn *digest; /* options.digest (+1); NULL when absent */
+  bool has_cipher;
+  bool has_iv;
+  bool has_customization;
+  bool has_salt;
+  bool has_output_length;
+  double output_length;
+} ScrCryptoMacOptions;
+
+static void scr_crypto_mac_options_drop(ScrCryptoMacOptions *read) {
+  scr_dyn_release(read->digest);
+  memset(read, 0, sizeof *read);
+}
+
+/* Reads every extended option, dropping the reads it made when one of them
+ * throws or fails its check. False with that error pending. */
+static bool scr_crypto_mac_options(const ScrDyn *options, ScrCryptoMacOptions *read) {
+  memset(read, 0, sizeof *read);
+  ScrDyn *option = scr_crypto_option(options, "digest");
+  if (!option && scr_exc_pending()) return false;
+  if (option) {
+    bool ok = scr_crypto_mac_name_ok(option, "options.digest");
+    if (ok) {
+      read->digest = option; /* the read's reference moves into `read` */
+    } else {
+      scr_dyn_release(option);
+      return false;
+    }
+  }
+  option = scr_crypto_option(options, "cipher");
+  if (!option && scr_exc_pending()) {
+    scr_crypto_mac_options_drop(read);
+    return false;
+  }
+  if (option) {
+    bool ok = scr_crypto_mac_name_ok(option, "options.cipher");
+    scr_dyn_release(option);
+    if (!ok) {
+      scr_crypto_mac_options_drop(read);
+      return false;
+    }
+    read->has_cipher = true;
+  }
+  static const char *const bytes_options[3] = {"iv", "customization", "salt"};
+  bool *const bytes_flags[3] = {&read->has_iv, &read->has_customization, &read->has_salt};
+  for (int i = 0; i < 3; i++) {
+    option = scr_crypto_option(options, bytes_options[i]);
+    if (!option) {
+      if (!scr_exc_pending()) continue;
+      scr_crypto_mac_options_drop(read);
+      return false;
+    }
+    bool ok = option->kind == SCR_DYN_BYTES || scr_buffer_storage_is(option);
+    if (!ok) {
+      char argname[32];
+      snprintf(argname, sizeof argname, "options.%s", bytes_options[i]);
+      scr_dyn_prop_type_fail(argname,
+                             "an instance of ArrayBuffer, Buffer, TypedArray, or DataView", option);
+    } else {
+      *bytes_flags[i] = true;
+    }
+    scr_dyn_release(option);
+    if (!ok) {
+      scr_crypto_mac_options_drop(read);
+      return false;
+    }
+  }
+  option = scr_crypto_option(options, "outputLength");
+  if (!option && scr_exc_pending()) {
+    scr_crypto_mac_options_drop(read);
+    return false;
+  }
+  if (option) {
+    bool ok = scr_crypto_uint32(option, "options.outputLength", &read->output_length);
+    scr_dyn_release(option);
+    if (!ok) {
+      scr_crypto_mac_options_drop(read);
+      return false;
+    }
+    read->has_output_length = true;
+  }
+  return true;
+}
+
+/* createMac(algorithm, key[, options]). The options' reads are dropped on
+ * every answer, and the key's bytes are released once the MAC holds them. */
 ScrDyn *scr_crypto_mac_new_dyn(ScrDyn *algorithm, ScrDyn *key, ScrDyn *options) {
   if (algorithm->kind == SCR_DYN_TYPED_REF) {
     ScrDyn *value = scr_dyn_typed_ref_materialize(algorithm);
@@ -13646,10 +13766,6 @@ ScrDyn *scr_crypto_mac_new_dyn(ScrDyn *algorithm, ScrDyn *key, ScrDyn *options) 
   }
   if (!scr_crypto_mac_name_ok(algorithm, "algorithm")) return NULL;
   const ScrStr *name = algorithm->v.str;
-  const ScrDyn *digest = NULL;
-  bool has_cipher = false, has_iv = false, has_customization = false, has_salt = false;
-  bool has_output_length = false;
-  double output_length = 0;
   if (options->kind == SCR_DYN_TYPED_REF) {
     ScrDyn *value = scr_dyn_typed_ref_materialize(options);
     if (!value) return NULL;
@@ -13657,6 +13773,7 @@ ScrDyn *scr_crypto_mac_new_dyn(ScrDyn *algorithm, ScrDyn *key, ScrDyn *options) 
     scr_dyn_release(value);
     return result;
   }
+  ScrCryptoMacOptions read = {0};
   if (options->kind != SCR_DYN_UNDEF) {
     /* Node's validateObject refuses arrays (allowArray defaults to false)
      * but accepts any other object, including a Buffer or a Date. */
@@ -13664,44 +13781,14 @@ ScrDyn *scr_crypto_mac_new_dyn(ScrDyn *algorithm, ScrDyn *key, ScrDyn *options) 
       scr_dyn_arg_type_fail("options", "of type object", options);
       return NULL;
     }
-    const ScrDyn *option = scr_crypto_option(options, "digest");
-    if (option) {
-      if (!scr_crypto_mac_name_ok(option, "options.digest")) return NULL;
-      digest = option;
-    }
-    option = scr_crypto_option(options, "cipher");
-    if (option) {
-      if (!scr_crypto_mac_name_ok(option, "options.cipher")) return NULL;
-      has_cipher = true;
-    }
-    static const char *const bytes_options[3] = {"iv", "customization", "salt"};
-    bool *const bytes_flags[3] = {&has_iv, &has_customization, &has_salt};
-    for (int i = 0; i < 3; i++) {
-      option = scr_crypto_option(options, bytes_options[i]);
-      if (!option) continue;
-      if (option->kind != SCR_DYN_BYTES && !scr_buffer_storage_is(option)) {
-        char argname[32];
-        snprintf(argname, sizeof argname, "options.%s", bytes_options[i]);
-        scr_dyn_prop_type_fail(
-            argname, "an instance of ArrayBuffer, Buffer, TypedArray, or DataView", option);
-        return NULL;
-      }
-      *bytes_flags[i] = true;
-    }
-    option = scr_crypto_option(options, "outputLength");
-    if (option) {
-      double length;
-      if (!scr_crypto_uint32(option, "options.outputLength", &length)) return NULL;
-      output_length = length;
-      has_output_length = true;
-    }
+    if (!scr_crypto_mac_options(options, &read)) return NULL;
   }
+  ScrDyn *box = NULL;
   ScrBytes *bytes = scr_crypto_mac_key(key);
-  if (!bytes) return NULL;
+  if (!bytes) goto done;
   if (!scr_crypto_mac_known(name)) {
     scr_crypto_invalid_mac(name);
-    scr_bytes_release(bytes);
-    return NULL;
+    goto done;
   }
   bool kmac256 = false;
   bool kmac = scr_digest_name_is(name->data, name->len, "kmac128") ||
@@ -13717,43 +13804,38 @@ ScrDyn *scr_crypto_mac_new_dyn(ScrDyn *algorithm, ScrDyn *key, ScrDyn *options) 
      * with the algorithm name as the caller wrote it. */
     static const char *const unsupported[4] = {"options.digest", "options.cipher", "options.iv",
                                                "options.salt"};
-    bool const present[4] = {digest != NULL, has_cipher, has_iv, has_salt};
+    bool const present[4] = {read.digest != NULL, read.has_cipher, read.has_iv, read.has_salt};
     for (int i = 0; i < 4; i++) {
       if (!present[i]) continue;
       scr_crypto_mac_option_unsupported(unsupported[i], name);
-      scr_bytes_release(bytes);
-      return NULL;
+      goto done;
     }
-    double out = has_output_length ? output_length : kmac256 ? 64 : 32;
+    double out = read.has_output_length ? read.output_length : kmac256 ? 64 : 32;
     /* OpenSSL's KMAC refuses output lengths above 2^21 - 1 bytes. */
     if (out > 2097151) {
       scr_crypto_mac_output_length();
-      scr_bytes_release(bytes);
-      return NULL;
+      goto done;
     }
     ScrBytes *custom = NULL;
-    if (has_customization) {
-      const ScrDyn *option = scr_crypto_option(options, "customization");
+    if (read.has_customization) {
+      ScrDyn *option = scr_crypto_option(options, "customization");
+      if (!option && scr_exc_pending()) goto done;
       custom = option ? scr_bytes_buffer_source(option) : NULL;
-      if (!custom) {
-        scr_bytes_release(bytes);
-        return NULL;
-      }
+      scr_dyn_release(option);
+      if (!custom) goto done;
       /* The provider sets the customization before the key, so a too-long
        * customization reports first. */
       if (scr_bytes_byte_len(custom) > 512) {
         scr_bytes_release(custom);
-        scr_bytes_release(bytes);
         scr_crypto_mac_custom_length();
-        return NULL;
+        goto done;
       }
     }
     size_t keylen = (size_t)scr_bytes_byte_len(bytes);
     if (keylen < 4 || keylen > 512) {
       scr_bytes_release(custom);
       scr_crypto_mac_key_length();
-      scr_bytes_release(bytes);
-      return NULL;
+      goto done;
     }
     ScrCryptoHash *mac = calloc(1, sizeof *mac);
     if (!mac) scr_trap("scriptc: out of memory\n");
@@ -13766,52 +13848,49 @@ ScrDyn *scr_crypto_mac_new_dyn(ScrDyn *algorithm, ScrDyn *key, ScrDyn *options) 
                   custom ? custom->data : NULL,
                   custom ? (size_t)scr_bytes_byte_len(custom) : 0);
     scr_bytes_release(custom);
-    scr_bytes_release(bytes);
     scr_crypto_mac_dyn_install();
-    ScrDyn *box = scr_dyn_new_handle(mac, SCR_DYNH_MAC);
+    box = scr_dyn_new_handle(mac, SCR_DYNH_MAC);
     scr_crypto_hash_release(mac);
-    return box;
+    goto done;
   }
   if (!scr_digest_name_is(name->data, name->len, "hmac")) {
     static const char msg[] =
         "createMac algorithms other than \"hmac\" have no native lowering; use createHmac()";
     scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "SC2020");
-    scr_bytes_release(bytes);
-    return NULL;
+    goto done;
   }
-  if (!digest) {
+  if (!read.digest) {
     scr_crypto_mac_digest_required();
-    scr_bytes_release(bytes);
-    return NULL;
+    goto done;
   }
   static const char *const extended[5] = {
       "options.cipher", "options.iv", "options.customization", "options.salt", "options.outputLength"};
-  bool const present[5] = {has_cipher, has_iv, has_customization, has_salt, has_output_length};
+  bool const present[5] = {read.has_cipher, read.has_iv, read.has_customization, read.has_salt,
+                           read.has_output_length};
   for (int i = 0; i < 5; i++) {
     if (!present[i]) continue;
     scr_crypto_mac_option_unsupported(extended[i], name);
-    scr_bytes_release(bytes);
-    return NULL;
+    goto done;
   }
   ScrDigestAlg kind;
-  if (!scr_digest_mac_alg(digest->v.str->data, digest->v.str->len, &kind)) {
+  if (!scr_digest_mac_alg(read.digest->v.str->data, read.digest->v.str->len, &kind)) {
     scr_crypto_mac_digest_unsupported();
-    scr_bytes_release(bytes);
-    return NULL;
+    goto done;
   }
   if (scr_digest_info[kind].xof) {
     static const char msg[] = "Failed to initialize MAC";
     scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "ERR_CRYPTO_OPERATION_FAILED");
-    scr_bytes_release(bytes);
-    return NULL;
+    goto done;
   }
   ScrCryptoHash *mac =
       scr_crypto_hash_alloc(kind, true, bytes->data, (size_t)scr_bytes_byte_len(bytes));
-  scr_bytes_release(bytes);
   mac->mac = true;
   scr_crypto_mac_dyn_install();
-  ScrDyn *box = scr_dyn_new_handle(mac, SCR_DYNH_MAC);
+  box = scr_dyn_new_handle(mac, SCR_DYNH_MAC);
   scr_crypto_hash_release(mac);
+done:
+  scr_bytes_release(bytes);
+  scr_crypto_mac_options_drop(&read);
   return box;
 }
 
@@ -13937,38 +14016,14 @@ static ScrDyn *scr_hash_oneshot_raw(const ScrStr *alg, const unsigned char *data
   return result;
 }
 
-/* crypto.hash(algorithm, input, options) over any input and options, in
- * Node's validation order. */
-ScrDyn *scr_crypto_hash_oneshot(ScrStr *alg, ScrDyn *input, ScrDyn *options) {
-  if (input->kind == SCR_DYN_TYPED_REF || options->kind == SCR_DYN_TYPED_REF) {
-    bool data = input->kind == SCR_DYN_TYPED_REF;
-    ScrDyn *value = scr_dyn_typed_ref_materialize(data ? input : options);
-    if (!value) return NULL;
-    ScrDyn *result = data ? scr_crypto_hash_oneshot(alg, value, options)
-                          : scr_crypto_hash_oneshot(alg, input, value);
-    scr_dyn_release(value);
-    return result;
-  }
-  if (input->kind != SCR_DYN_STR && input->kind != SCR_DYN_BYTES) {
-    scr_dyn_arg_type_fail("input", "of type string or an instance of Buffer, TypedArray, or DataView",
-                          input);
-    return NULL;
-  }
-  const ScrDyn *encoding = NULL;
-  bool has_length = false, cshake = false;
+/* crypto.hash after its options bag is read. `encoding` is the outputEncoding
+ * value (or the options string itself), `length_value` the outputLength value,
+ * both borrowed from the caller's reads; Node validates them in that order,
+ * after the cSHAKE options. */
+static ScrDyn *scr_crypto_hash_oneshot_values(ScrStr *alg, ScrDyn *input, const ScrDyn *encoding,
+                                              const ScrDyn *length_value, bool cshake) {
+  bool has_length = false;
   double length = 0;
-  const ScrDyn *length_value = NULL;
-  if (options->kind == SCR_DYN_STR) {
-    encoding = options;
-  } else if (options->kind != SCR_DYN_UNDEF) {
-    if (options->kind == SCR_DYN_ARR || !scr_crypto_is_object(options)) {
-      scr_dyn_arg_type_fail("options", "of type object", options);
-      return NULL;
-    }
-    length_value = scr_crypto_option(options, "outputLength");
-    encoding = scr_crypto_option(options, "outputEncoding");
-    if (!scr_crypto_cshake_options(options, &cshake)) return NULL;
-  }
   int name = SCR_CRYPTO_HEX;
   if (encoding && encoding->kind != SCR_DYN_NULL &&
       !(encoding->kind == SCR_DYN_STR && encoding->v.str->len == 3 &&
@@ -14001,6 +14056,54 @@ ScrDyn *scr_crypto_hash_oneshot(ScrStr *alg, ScrDyn *input, ScrDyn *options) {
   SCR_BYTES_SNAPSHOT(data);
   return scr_hash_oneshot_raw(alg, data->data, (size_t)scr_bytes_byte_len(data), name, cshake,
                               has_length, length);
+}
+
+/* crypto.hash(algorithm, input, options) over any input and options, in
+ * Node's validation order. */
+ScrDyn *scr_crypto_hash_oneshot(ScrStr *alg, ScrDyn *input, ScrDyn *options) {
+  if (input->kind == SCR_DYN_TYPED_REF || options->kind == SCR_DYN_TYPED_REF) {
+    bool data = input->kind == SCR_DYN_TYPED_REF;
+    ScrDyn *value = scr_dyn_typed_ref_materialize(data ? input : options);
+    if (!value) return NULL;
+    ScrDyn *result = data ? scr_crypto_hash_oneshot(alg, value, options)
+                          : scr_crypto_hash_oneshot(alg, input, value);
+    scr_dyn_release(value);
+    return result;
+  }
+  if (input->kind != SCR_DYN_STR && input->kind != SCR_DYN_BYTES) {
+    scr_dyn_arg_type_fail("input", "of type string or an instance of Buffer, TypedArray, or DataView",
+                          input);
+    return NULL;
+  }
+  /* A string options is the output encoding itself. */
+  if (options->kind == SCR_DYN_STR)
+    return scr_crypto_hash_oneshot_values(alg, input, options, NULL, false);
+  if (options->kind == SCR_DYN_UNDEF)
+    return scr_crypto_hash_oneshot_values(alg, input, NULL, NULL, false);
+  if (options->kind == SCR_DYN_ARR || !scr_crypto_is_object(options)) {
+    scr_dyn_arg_type_fail("options", "of type object", options);
+    return NULL;
+  }
+  /* Node reads outputLength, then outputEncoding, then the cSHAKE options,
+   * each an ordinary property get: a getter runs here, and its throw is the
+   * error the caller sees. */
+  ScrDyn *length_value = scr_crypto_option(options, "outputLength");
+  if (!length_value && scr_exc_pending()) return NULL;
+  ScrDyn *encoding = scr_crypto_option(options, "outputEncoding");
+  if (!encoding && scr_exc_pending()) {
+    scr_dyn_release(length_value);
+    return NULL;
+  }
+  bool cshake = false;
+  if (!scr_crypto_cshake_options(options, &cshake)) {
+    scr_dyn_release(encoding);
+    scr_dyn_release(length_value);
+    return NULL;
+  }
+  ScrDyn *result = scr_crypto_hash_oneshot_values(alg, input, encoding, length_value, cshake);
+  scr_dyn_release(encoding);
+  scr_dyn_release(length_value);
+  return result;
 }
 
 /* Each argument with a typed-ref box materialized (+1); plain values are

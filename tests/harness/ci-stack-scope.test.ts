@@ -20,8 +20,11 @@ const scopeScript = scopeJob.steps!.find((step) => step.id === "scope")!.run!;
 // Validation jobs that run only nightly and on manual runs, outside the
 // required check (the shape overlay over the real-package suites).
 const nightlyJobs = ["shape_overlay_native", "shape_overlay"];
+// Jobs that a full run may legitimately skip: E1's tree recorder (pull requests only).
+const optionalJobs = ["tested_tree"];
 const heavyJobs = Object.keys(workflow.jobs).filter(
-  (name) => !["validation_scope", "code_quality", "test", ...nightlyJobs].includes(name),
+  (name) =>
+    !["validation_scope", "code_quality", "test", ...nightlyJobs, ...optionalJobs].includes(name),
 );
 
 const repository = "vercel-labs/scriptc";
@@ -323,7 +326,9 @@ test("a lane the base revision's selector does not name leaves its job off", () 
   const { effect_shards: effectShards, ...outputs } = workflow.jobs.lanes!.outputs!;
   expect(effectShards).toBeDefined();
   expect(Object.keys(outputs).sort()).toEqual([
+    "attested",
     "bootstrap",
+    "complete",
     "effects",
     "fast",
     "frontend_go",
@@ -339,7 +344,9 @@ test("a lane the base revision's selector does not name leaves its job off", () 
     "self_build",
   ]);
   for (const [lane, output] of Object.entries(outputs))
-    expect(output, lane).toBe(`\${{ steps.lanes.outputs.${lane} || 'false' }}`);
+    // `complete` comes from the following step, not the selector.
+    if (lane !== "complete")
+      expect(output, lane).toBe(`\${{ steps.lanes.outputs.${lane} || 'false' }}`);
 });
 
 // The jobs each tier requires. Everything else is skipped there, and a skip is not a failure unless the job is

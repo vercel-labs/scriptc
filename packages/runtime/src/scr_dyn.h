@@ -1509,10 +1509,13 @@ bool scr_dyn_arr_has_index(const ScrDyn *arr, size_t index);
 void scr_dyn_arr_push_hole(ScrDyn *arr);
 ScrDyn *scr_dyn_new_obj(void);
 ScrDyn *scr_dyn_iterator(const ScrDyn *value, const ScrStr *spell);
+/* Shared prototype state for the native array iterator and the for-of guard. */
+bool scr_dyn_array_iterator_has_builtin_next(void);
+ScrDyn *scr_dyn_array_iterator_resume(const ScrDyn *source, double index);
+ScrDyn *scr_dyn_iterator_prototype_base(void);
 /* for-of over a checked-dynamic array without an iterator object
- * (scr_dyn_array_iter.c): whether value's Symbol.iterator is the builtin
- * values() without reading it, the element at index (+1, or NULL with the
- * exception pending), and whether that step found the end. */
+ * (scr_dyn_array_iter.c): guard the builtin iterator methods, read an element
+ * at index (+1, or NULL with an exception pending), then read completion. */
 bool scr_dyn_array_iter_fast(const ScrDyn *value);
 ScrDyn *scr_dyn_array_iter_at(const ScrDyn *array, double index);
 bool scr_dyn_array_iter_done(void);

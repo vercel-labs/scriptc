@@ -1627,6 +1627,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "dyn.iteratorStep": "scr_dyn_iterator_step",
   "dyn.iteratorStepDone": "scr_dyn_iterator_step_done",
   "dyn.arrayIterFast": "scr_dyn_array_iter_fast",
+  "dyn.arrayIterResume": "scr_dyn_array_iterator_resume",
   "dyn.arrayIterAt": "scr_dyn_array_iter_at",
   "dyn.arrayIterDone": "scr_dyn_array_iter_done",
   "dyn.setGeneratorMembers": "scr_dyn_set_generator_members",

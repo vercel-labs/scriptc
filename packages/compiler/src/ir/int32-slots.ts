@@ -653,6 +653,7 @@ const DYN_READ_ONLY = new Set<IrLibFn>([
   "dyn.iteratorStep",
   "dyn.iteratorStepDone",
   "dyn.arrayIterFast",
+  "dyn.arrayIterResume",
   "dyn.arrayIterAt",
   "dyn.arrayIterDone",
   "dyn.collectionIteratorIndex",

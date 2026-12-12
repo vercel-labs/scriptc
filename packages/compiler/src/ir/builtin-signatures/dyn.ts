@@ -120,6 +120,7 @@ export const dynSignatures = defineLibFnSignatures({
    * completion past the live length (a hole reads through the prototype,
    * which can throw); and that step's completion. */
   "dyn.arrayIterFast": { argTypes: [DYN], result: BOOL },
+  "dyn.arrayIterResume": { argTypes: [DYN, F64], result: DYN },
   "dyn.arrayIterAt": { argTypes: [DYN, F64], result: DYN },
   "dyn.arrayIterDone": { argTypes: [], result: BOOL },
   "dyn.setGeneratorMembers": { argTypes: [DYN, DYN, DYN], result: VOID },

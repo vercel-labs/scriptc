@@ -287,7 +287,7 @@ static void scr_js_iterator_build(void) {
     scr_js_iterator_cleanup_registered = true;
     scr_atexit(scr_js_iterator_cleanup);
   }
-  ScrDyn *proto = scr_dyn_new_obj();
+  ScrDyn *proto = scr_dyn_iterator_prototype_base();
   scr_js_iterator_proto = proto;
   ScrDyn *ctor = scr_js_iterator_function(scr_js_iterator_ctor_call, 0, "Iterator");
   scr_js_iterator_ctor = ctor;

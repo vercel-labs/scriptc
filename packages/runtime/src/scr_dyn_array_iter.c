@@ -1,6 +1,7 @@
 /* `for (const v of value)` over a checked-dynamic array without an iterator
  * object (the compiler's lowerForOfDyn). When the value is an array whose
- * Symbol.iterator is still the builtin values(), opening the loop through
+ * Symbol.iterator is still the builtin values() and whose iterator next is
+ * still the builtin, opening the loop through
  * scr_dyn_iterator would allocate the native array iterator only for the loop
  * to step it by index. The loop then steps the array itself, reading its
  * length at every step and each element as the array iterator's next() does.
@@ -72,7 +73,7 @@ bool scr_dyn_array_iter_fast(const ScrDyn *value) {
   ScrDyn *prototype = scr_dyn_array_prototype_base();
   bool fast = scr_array_iter_own_values(prototype, true);
   scr_dyn_release(prototype);
-  return fast;
+  return fast && scr_dyn_array_iterator_has_builtin_next();
 }
 
 /* Step `index` of an array scr_dyn_array_iter_fast admitted, as the array

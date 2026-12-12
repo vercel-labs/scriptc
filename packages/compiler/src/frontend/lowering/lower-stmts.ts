@@ -127,7 +127,8 @@ import { anyResidueReplacedBy } from "./any-collection-residue.js";
 import {
   arrayLoop,
   iteratorCanStep,
-  iteratorMember,
+  iteratorForClose,
+  iteratorNext,
   iteratorValue,
   openIterator,
 } from "./iterator-consumption.js";
@@ -17606,7 +17607,8 @@ function lowerForOfMatchAll(
       },
     ];
     const sym = lowerer.checker.getSymbolAtLocation(name);
-    if (sym) lowerer.matchAllIndexBindings.set(sym, { idxsLocalId, curLocalId: cur.id });
+    if (sym)
+      lowerer.matchAllIndexBindings.set(sym, { idxsLocalId, curLocalId: cur.id, ctx: lowerer.ctx });
     let body: IrStmt[];
     try {
       body = lowerer.inCtl("loop", () => lowerer.lowerScopedBlock(stmt.statement));
@@ -17950,11 +17952,11 @@ function lowerForOfDyn(
     type: DYN,
     loc,
   });
-  const call = (callee: IrExpr): IrExpr =>
+  const call = (callee: IrExpr, receiver: IrExpr): IrExpr =>
     check({
       kind: "dynCall",
       callee,
-      receiver: varRef(iterator.id, DYN, loc),
+      receiver,
       calleeName: "iterator method",
       args: [],
       type: DYN,
@@ -17966,11 +17968,11 @@ function lowerForOfDyn(
     value: { kind: "boolLit", value, type: BOOL, loc },
     loc,
   });
-  const close = (): IrStmt[] => [
+  const closeWith = (target: IrExpr): IrStmt[] => [
     {
       kind: "varDecl",
       localId: returned.id,
-      init: iteratorMember(array, get(varRef(iterator.id, DYN, loc), "return"), loc),
+      init: get(target, "return"),
       loc,
     },
     {
@@ -17998,14 +18000,14 @@ function lowerForOfDyn(
                 awaitDyn({
                   kind: "dynCall",
                   callee: varRef(returned.id, DYN, loc),
-                  receiver: varRef(iterator.id, DYN, loc),
+                  receiver: target,
                   calleeName: "iterator method",
                   args: [],
                   type: DYN,
                   loc,
                 }),
               )
-            : call(varRef(returned.id, DYN, loc)),
+            : call(varRef(returned.id, DYN, loc), target),
           loc,
         },
         // A synchronous iterator's return() result is read as the
@@ -18034,6 +18036,20 @@ function lowerForOfDyn(
       loc,
     },
   ];
+  const close = (): IrStmt[] => {
+    const original = varRef(iterator.id, DYN, loc);
+    if (array === null) return closeWith(original);
+    const receiver = lowerer.declareHiddenLocal("%dofCloseIterator", DYN);
+    return [
+      {
+        kind: "varDecl",
+        localId: receiver.id,
+        init: iteratorForClose(array, original, loc),
+        loc,
+      },
+      ...closeWith(varRef(receiver.id, DYN, loc)),
+    ];
+  };
   const elemInit = (): IrExpr => varRef(value.id, DYN, loc);
   lowerer.scopes.push(new Map());
   try {
@@ -18184,7 +18200,7 @@ function lowerForOfDyn(
         {
           kind: "varDecl",
           localId: next.id,
-          init: iteratorMember(array, get(varRef(iterator.id, DYN, loc), "next"), loc),
+          init: iteratorNext(array, get(varRef(iterator.id, DYN, loc), "next"), loc),
           loc,
         },
         {

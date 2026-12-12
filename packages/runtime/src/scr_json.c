@@ -3902,6 +3902,10 @@ ScrDyn *scr_dyn_array_prototype_base(void) {
  * constructor is the interned Error value `new Error().constructor` and the
  * global `Error` both answer, so the identity holds as in Node. */
 static const ScrDyn *scr_dyn_proto_next(const ScrDyn *object);
+static bool scr_native_iterator_over(const ScrDyn *value, unsigned kind);
+static ScrDyn *scr_native_array_iterator_prototype(void);
+static SCR_TL ScrDyn *scr_array_iterator_proto;
+static SCR_TL ScrDyn *scr_iterator_proto;
 static void scr_builtin_error_prototype_cleanup(void) {
   ScrDyn *prototype = scr_builtin_error_prototype;
   scr_builtin_error_prototype = NULL;
@@ -4955,6 +4959,7 @@ ScrDyn *scr_dyn_get_prototype(ScrDyn *object) {
     return proto;
   }
   if (object->kind == SCR_DYN_HANDLE) {
+    if (scr_native_iterator_over(object, 0)) return scr_native_array_iterator_prototype();
     ScrDyn *prototype = scr_dyn_handle_class_ops ? scr_dyn_handle_class_ops->prototype_of(object) : NULL;
     if (prototype) return prototype;
     if (object->v.handle.tag == SCR_DYNH_DATE && scr_dyn_date_proto_hook) {
@@ -12053,6 +12058,17 @@ static ScrDyn *scr_dynh_method_value(ScrDynHandleTag tag, const ScrDynHandleOps 
 
 ScrDyn *scr_dyn_handle_key_get(const ScrDyn *d, const ScrStr *k) {
   ScrDynHandleTag tag = d->v.handle.tag;
+  /* Read through the live prototype, with the iterator as receiver. The
+   * builtin next needs no lookup until the prototype can be observed. */
+  if (tag == SCR_DYNH_ITERATOR &&
+      ((k->len == 6 && !memcmp(k->data, "return", 6)) ||
+       (scr_array_iterator_proto && k->len == 4 && !memcmp(k->data, "next", 4))) &&
+      scr_native_iterator_over(d, 0)) {
+    ScrDyn *proto = scr_native_array_iterator_prototype();
+    ScrDyn *result = scr_dyn_obj_read_receiver(proto, k->data, k->len, d);
+    scr_dyn_release(proto);
+    return result;
+  }
   const ScrDynHandleOps *ops = scr_dyn_handle_ops(tag);
   /* A handle may model no properties at all (RunScope): there is no getter
    * to call, and its unmodeled names answer undefined like any other. */
@@ -13310,6 +13326,43 @@ static ScrDyn *scr_native_array_iterator_next_call(ScrClosure *closure, ScrDyn *
   return scr_native_iterator_next_checked(0);
 }
 
+static void scr_iterator_proto_cleanup(void) {
+  scr_dyn_release(scr_iterator_proto);
+  scr_iterator_proto = NULL;
+}
+
+/* The optional Iterator constructor unit populates this same object. */
+ScrDyn *scr_dyn_iterator_prototype_base(void) {
+  if (!scr_iterator_proto) {
+    scr_iterator_proto = scr_dyn_new_obj();
+    scr_atexit(scr_iterator_proto_cleanup);
+  }
+  return scr_dyn_retain(scr_iterator_proto);
+}
+
+static void scr_array_iterator_proto_cleanup(void) {
+  scr_dyn_release(scr_array_iterator_proto);
+  scr_array_iterator_proto = NULL;
+}
+
+static ScrDyn *scr_native_array_iterator_prototype(void) {
+  if (!scr_array_iterator_proto) {
+    ScrDyn *proto = scr_dyn_new_obj();
+    proto->prototype = scr_dyn_iterator_prototype_base();
+    scr_dyn_obj_set(proto, "next", 4, scr_iterator_function(0, &scr_native_array_iterator_next_call, "next"));
+    scr_dyn_obj_set_attrs_at(proto, scr_dyn_obj_index_of(proto, "next", 4), true, false, true);
+    scr_array_iterator_proto = proto;
+    scr_atexit(scr_array_iterator_proto_cleanup);
+  }
+  return scr_dyn_retain(scr_array_iterator_proto);
+}
+
+bool scr_dyn_array_iterator_has_builtin_next(void) {
+  if (!scr_array_iterator_proto) return true;
+  const ScrDynEntry *entry = scr_dyn_find_entry(scr_array_iterator_proto, "next", 4);
+  return entry && !entry->accessor && entry->value == scr_iterator_functions[0];
+}
+
 static ScrDyn *scr_native_string_iterator_next_call(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
   (void)closure; (void)args; (void)argc;
   return scr_native_iterator_next_checked(1);
@@ -13415,6 +13468,16 @@ static ScrDyn *scr_native_iterator_get(void *ptr, const char *key, size_t len) {
 
 static ScrDyn *scr_native_iterator_invoke(void *ptr, ScrDyn *self, const char *method,
                                          ScrDyn *const *args, size_t argc, const char *what) {
+  if (((ScrNativeIterator *)ptr)->kind == 0 &&
+      (!strcmp(method, "return") || (scr_array_iterator_proto && !strcmp(method, "next")))) {
+    ScrDyn *callee = scr_iterator_read(self, method, strlen(method));
+    if (!callee) return NULL;
+    scr_dyn_this_push_dyn(self);
+    ScrDyn *result = scr_dyn_call(callee, args, argc, what);
+    scr_dyn_this_pop();
+    scr_dyn_release(callee);
+    return result;
+  }
   if (!strcmp(method, "next")) return scr_native_iterator_next(ptr);
   int index = scr_ih_method_index(method, strlen(method));
   if (index >= 0) return scr_iterator_helper_method(self, index, args, argc);
@@ -13441,6 +13504,15 @@ static ScrDyn *scr_native_iterator_new(ScrDyn *source) {
   return result;
 }
 
+/* Reify an index-stepped values iterator only at abrupt close. Its source
+ * and next index were captured by the loop: do not read Symbol.iterator or
+ * next again, and let IteratorClose do the live return lookup. */
+ScrDyn *scr_dyn_array_iterator_resume(const ScrDyn *source, double index) {
+  ScrDyn *result = scr_native_iterator_new((ScrDyn *)source);
+  ((ScrNativeIterator *)result->v.handle.ptr)->index = index;
+  return result;
+}
+
 /* A read site's answer for a receiver without a layout whose property is
  * plain data the runtime holds directly: a native array's length (the
  * generic read would build its checked view first) and a native iterator's
@@ -13451,7 +13523,8 @@ ScrDyn *scr_dyn_tier_unshaped_get(const ScrDyn *receiver, const ScrStr *key) {
       scr_dyn_typed_ref_array_ops(receiver) && scr_dyn_ref_is_array(receiver))
     return scr_dyn_new_num((double)((ScrArr *)receiver->v.typed_ref.ptr)->len);
   if (key->len == 4 && receiver->kind == SCR_DYN_HANDLE &&
-      receiver->v.handle.tag == SCR_DYNH_ITERATOR && !memcmp(key->data, "next", 4))
+      receiver->v.handle.tag == SCR_DYNH_ITERATOR && !memcmp(key->data, "next", 4) &&
+      (!scr_array_iterator_proto || !scr_native_iterator_over(receiver, 0)))
     return scr_native_iterator_get(receiver->v.handle.ptr, key->data, key->len);
   return NULL;
 }

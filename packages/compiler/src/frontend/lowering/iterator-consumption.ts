@@ -12,7 +12,7 @@ import {
 import type { Lowerer } from "./lowerer.js";
 
 /** A for-of over a checked-dynamic value that is an array whose
- * Symbol.iterator is still the builtin values() steps the array itself by
+ * Symbol.iterator and iterator next are still builtin steps the array itself by
  * index, as the array iterator's next() would, instead of allocating that
  * iterator (scr_dyn_array_iter.c). `fast` says the loop took this path; the
  * iterator local then holds the array, and `index` is the next position. */
@@ -71,16 +71,33 @@ export function openIterator(
   return stmts;
 }
 
-/** A read of the iterator's next or return member. An array loop has no
- * iterator object: the array iterator's next is the builtin the step
- * performs, and it has no return method, so the read answers undefined. */
-export function iteratorMember(array: ArrayLoop | null, read: IrExpr, loc: SrcLoc): IrExpr {
+/** Skip the next read only after the guard proved the builtin is captured. */
+export function iteratorNext(array: ArrayLoop | null, read: IrExpr, loc: SrcLoc): IrExpr {
   if (array === null) return read;
   return {
     kind: "ternary",
     cond: varRef(array.fast.id, BOOL, loc),
     then: dynUndefinedExpr(loc),
     else_: read,
+    type: DYN,
+    loc,
+  };
+}
+
+/** On abrupt close, restore the iterator at its next position before the
+ * live return lookup, which may run an accessor with this iterator as this. */
+export function iteratorForClose(array: ArrayLoop, iterator: IrExpr, loc: SrcLoc): IrExpr {
+  return {
+    kind: "ternary",
+    cond: varRef(array.fast.id, BOOL, loc),
+    then: {
+      kind: "libCall",
+      fn: "dyn.arrayIterResume",
+      args: [iterator, varRef(array.index.id, F64, loc)],
+      type: DYN,
+      loc,
+    },
+    else_: iterator,
     type: DYN,
     loc,
   };

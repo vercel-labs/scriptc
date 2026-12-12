@@ -154,6 +154,7 @@ const ITERATES: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   "dyn.iteratorResult",
   "dyn.iteratorCanStep",
   "dyn.arrayIterFast",
+  "dyn.arrayIterResume",
   "dyn.arrayIterAt",
   "dyn.arrayIterDone",
 ]);

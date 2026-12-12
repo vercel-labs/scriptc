@@ -6026,10 +6026,11 @@ export class Lowerer {
    * the hidden cursor holding THIS iteration's position (registered while
    * the loop body lowers; the property path serves `m.index` as
    * idxs[cur] — computed only at an actual read, so a drain row is never
-   * touched for bodies that ignore it). */
+   * touched for bodies that ignore it). The context keeps these hidden
+   * locals out of nested functions. */
   readonly matchAllIndexBindings = new Map<
     ts.Symbol,
-    { idxsLocalId: string; curLocalId: string }
+    { idxsLocalId: string; curLocalId: string; ctx: FnCtx }
   >();
   /** STORED matchAll drains: `const rows = s.matchAll(re)` lowers through
    * matchAllInto with a hidden companion index array, registered here so a

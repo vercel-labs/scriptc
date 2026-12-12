@@ -17600,7 +17600,8 @@ function lowerForOfMatchAll(
       },
     ];
     const sym = lowerer.checker.getSymbolAtLocation(name);
-    if (sym) lowerer.matchAllIndexBindings.set(sym, { idxsLocalId, curLocalId: cur.id });
+    if (sym)
+      lowerer.matchAllIndexBindings.set(sym, { idxsLocalId, curLocalId: cur.id, ctx: lowerer.ctx });
     let body: IrStmt[];
     try {
       body = lowerer.inCtl("loop", () => lowerer.lowerScopedBlock(stmt.statement));

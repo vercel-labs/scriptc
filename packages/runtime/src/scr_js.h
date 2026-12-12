@@ -179,6 +179,11 @@ void scr_js_slot_put_dyn(ScrJsVal *slot, ScrDyn *value);
  * Each implements its dyn twin's JS semantics exactly, including
  * ToPrimitive order; the compiler inlines the number cases. */
 ScrJsVal scr_js_add(ScrJsVal left, ScrJsVal right);
+/* `local = local + right` when nothing else can reach the local: left is
+ * the binding's reference, moved in, and the result replaces it. When the
+ * add throws, left itself comes back (still owned) for the caller's
+ * pending check to unwind past. */
+ScrJsVal scr_js_add_move(ScrJsVal left, ScrJsVal right);
 ScrJsVal scr_js_arithmetic(ScrJsVal left, ScrJsVal right, const ScrStr *operation);
 ScrJsVal scr_js_bitwise(ScrJsVal left, ScrJsVal right, const ScrStr *operation);
 bool scr_js_compare(ScrJsVal left, ScrJsVal right, const ScrStr *operation);

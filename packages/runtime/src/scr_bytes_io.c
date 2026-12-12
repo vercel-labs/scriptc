@@ -2092,8 +2092,13 @@ static ScrDyn *scr_fs_cb_invoke(ScrStr *member, ScrDyn *const *args, size_t argc
   if ((timestamp_fd || !strcmp(op, "fchown")) && !scr_fs_int_range_chk(ARG(0), "fd", 0, 2147483647.0, ">= 0 && <= 2147483647")) return NULL;
   double chmod_mode = 0, open_mode = 0666;
   bool checked = true;
-  if (!strcmp(op, "copyFile")) checked = scr_fs_path_chk(ARG(1), "dest");
-  else if (!strcmp(op, "chmod")) checked = scr_fs_cb_file_mode(ARG(1), "mode", &chmod_mode);
+  if (!strcmp(op, "copyFile")) {
+    /* Node's getValidatedPath(dest) runs at the call and throws the type or
+     * null-byte error synchronously, before the request starts. */
+    ScrStr *destination = scr_fs_checked_path(ARG(1), "dest");
+    checked = destination != NULL;
+    scr_str_release(destination);
+  } else if (!strcmp(op, "chmod")) checked = scr_fs_cb_file_mode(ARG(1), "mode", &chmod_mode);
   else if (!strcmp(op, "open")) {
     /* parseFileMode's 0o666 default: Node's open passes it to the mode
      * position, so an omitted, null or undefined mode opens with it. */
@@ -2383,7 +2388,7 @@ static ScrDyn *scr_fs_cb_invoke(ScrStr *member, ScrDyn *const *args, size_t argc
       return scr_dyn_retain(scr_dyn_undefined());
     }
   } else if (!strcmp(op, "copyFile") || !strcmp(op, "rename")) {
-    ScrStr *destination = scr_fs_cb_path(ARG(1), !strcmp(op, "rename") ? "newPath" : "dest");
+    ScrStr *destination = scr_fs_checked_path(ARG(1), !strcmp(op, "rename") ? "newPath" : "dest");
     if (destination) {
       if (!strcmp(op, "rename")) scr_fs_rename(path, destination);
       else if (!strcmp(op, "copyFile")) {

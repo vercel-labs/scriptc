@@ -538,8 +538,8 @@ export function lowerFsRenameCallbackCall(
       "the supported form is rename(oldPath, newPath, callback)",
     );
   }
-  const oldPath = lowerer.lowerExprExpecting(expr.arguments.nodes[0]!, STRING);
-  const newPath = lowerer.lowerExprExpecting(expr.arguments.nodes[1]!, STRING);
+  const oldPath = lowerFsPath(lowerer, expr.arguments.nodes[0]!);
+  const newPath = lowerFsPath(lowerer, expr.arguments.nodes[1]!);
   let callback = lowerer.lowerExpr(expr.arguments.nodes[2]!);
   // JS/checkJs callback values may arrive as checked-dynamic callables.
   // Adapt them to the one error-first slot; the runtime passes a dyn

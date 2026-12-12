@@ -51,3 +51,51 @@ const byFilled: Partial<Record<string, string[]>> = Object.groupBy(filled, (s) =
 });
 console.log("fill", filled.join(","), Object.keys(byFilled).join(","));
 console.log((byFilled["head"] ?? []).join(","), (byFilled["tail"] ?? []).join(","));
+
+// A hole is visited as undefined, as Node's array iterator reads it: the
+// callback receives undefined and the group stores it as an element.
+const sparse: number[] = [];
+sparse[0] = 1;
+sparse[2] = 3;
+sparse[4] = 4;
+const seenSparse: string[] = [];
+const bySparse = Map.groupBy(sparse, (n) => {
+  seenSparse.push(String(n));
+  return n === undefined ? "hole" : n % 2 === 0 ? "even" : "odd";
+});
+console.log("sparse", sparse.length, seenSparse.join(","), [...bySparse.keys()].join(","));
+console.log(
+  "sparse groups",
+  (bySparse.get("hole") ?? []).map(String).join(","),
+  (bySparse.get("hole") ?? []).length,
+  (bySparse.get("odd") ?? []).map(String).join(","),
+);
+
+// A callback that punches a hole at a later position leaves the length
+// where it was, so the walk still reaches that index and visits the hole as
+// undefined. (Cutting the length and restoring it is the typed form of
+// `delete punched[2]`: both leave index 2 a hole at an unchanged length.)
+const punched: number[] = [1, 2, 3, 4];
+const seenPunched: string[] = [];
+const byPunched: Partial<Record<string, number[]>> = Object.groupBy(punched, (n, i) => {
+  seenPunched.push(`${i}:${String(n)}`);
+  if (i === 0) {
+    const kept = punched[3];
+    punched.length = 2;
+    punched[3] = kept;
+  }
+  return n === undefined ? "hole" : "value";
+});
+console.log("punched", punched.length, 2 in punched, seenPunched.join(","));
+console.log(
+  "punched groups",
+  Object.keys(byPunched).join(","),
+  (byPunched["value"] ?? []).join(","),
+  (byPunched["hole"] ?? []).map(String).join(","),
+  (byPunched["hole"] ?? []).length,
+);
+
+// A dense array keeps the element itself through the walk.
+const dense: number[] = [5, 6, 7];
+const byDense = Map.groupBy(dense, (n) => (n > 5 ? "big" : "small"));
+console.log("dense", (byDense.get("big") ?? []).join(","), (byDense.get("small") ?? []).join(","));

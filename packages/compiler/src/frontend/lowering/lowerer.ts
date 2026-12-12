@@ -16191,6 +16191,34 @@ export class Lowerer {
             }
           }
         }
+        // `Object.groupBy(items, f)` / `Map.groupBy(items, f)` over an array
+        // walk it with the array iterator, which visits a hole or a present
+        // undefined as undefined (the find family's visit): the callback's
+        // element parameter is widened unless the array is proven to hold
+        // neither, and only then does the grouping helper read the element
+        // without a state test (collection-grouping.ts).
+        if (
+          ts.isCallExpression(node) &&
+          ts.isPropertyAccessExpression(node.expression) &&
+          node.expression.name.text === "groupBy" &&
+          node.arguments.nodes.length === 2 &&
+          !node.arguments.nodes.some((a) => ts.isSpreadElement(a)) &&
+          (this.isStdlibGlobal(node.expression.expression, "Map") ||
+            this.isStdlibGlobal(node.expression.expression, "Object"))
+        ) {
+          const itemsNode = node.arguments.nodes[0]!;
+          let callback = node.arguments.nodes[1]!;
+          while (ts.isParenthesizedExpression(callback)) callback = callback.expression;
+          const items = this.mapTypeOf(this.typeOf(itemsNode));
+          if (items?.kind === "array" && items.elem.kind !== "dyn") {
+            provenanceSite = node;
+            const elementsPresent =
+              elementStates.elementsPresent(itemsNode, "find") &&
+              callbackTakesPresentElement(callback, items.elem, 0);
+            if (promoteHofCallback(callback, elementsPresent ? [] : [0])) changed = true;
+            presentSites.set(node, elementsPresent);
+          }
+        }
         // A constructor whose parameter is a callback the class body hands
         // to a hole-visiting array method takes a widened callback: pass
         // that widening to the inline callback written at the `new` site.

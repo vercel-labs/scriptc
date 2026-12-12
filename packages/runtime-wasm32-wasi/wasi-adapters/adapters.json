@@ -1,0 +1,18 @@
+{
+  "schema": "scriptc.wasi-adapters.v1",
+  "wasmtime": "50.0.0",
+  "adapters": {
+    "command": {
+      "path": "wasi-adapters/wasi_snapshot_preview1.command.wasm",
+      "size": 51854,
+      "sha256": "b3de00ac47528237211c6404b4a7e4235a67878665dc3e8853071908c3127a85",
+      "source": "https://github.com/bytecodealliance/wasmtime/releases/download/v50.0.0/wasi_snapshot_preview1.command.wasm"
+    },
+    "reactor": {
+      "path": "wasi-adapters/wasi_snapshot_preview1.reactor.wasm",
+      "size": 51660,
+      "sha256": "73b01f85e42e99c890efbbf619cd765e04e5809da36d976b87fc64abd87f5812",
+      "source": "https://github.com/bytecodealliance/wasmtime/releases/download/v50.0.0/wasi_snapshot_preview1.reactor.wasm"
+    }
+  }
+}

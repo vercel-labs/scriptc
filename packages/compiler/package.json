@@ -24,7 +24,8 @@
     "./cli/paths": "./dist/cli/paths.js",
     "./cli/output-options": "./dist/cli/output-options.js",
     "./cli/usage": "./dist/cli/usage.js",
-    "./cli/wasi-runner": "./dist/cli/wasi-runner.js"
+    "./cli/wasi-runner": "./dist/cli/wasi-runner.js",
+    "./cli/wasmtime-run": "./dist/cli/wasmtime-run.js"
   },
   "files": [
     "dist",

@@ -52,12 +52,11 @@ test("TypeScript module extensions do not become part of default stems", () => {
 });
 
 test("WASI cross-builds use the WebAssembly suffix", () => {
-  const platform = buildTargetPlatform({
-    SCRIPTC_CC: "zigcc",
-    SCRIPTC_TARGET: "wasm32-wasi",
-  });
-  expect(platform).toBe("wasi");
-  expect(defaultExecutableName("main", platform)).toBe("main.wasm");
+  for (const target of ["wasm32-wasi", "wasm32-wasip2"]) {
+    const platform = buildTargetPlatform({ SCRIPTC_CC: "zigcc", SCRIPTC_TARGET: target });
+    expect(platform).toBe("wasi");
+    expect(defaultExecutableName("main", platform)).toBe("main.wasm");
+  }
 });
 
 test("WASI preopens map guest /tmp to the host platform temp directory", () => {

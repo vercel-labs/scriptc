@@ -562,8 +562,11 @@ export function validateRuntimePackIdentity(
       "invalid",
     );
   }
+  // A component target links the core target's pack: its manifest names the
+  // core target (wasm32-wasip2 -> wasm32-wasi), and every other identity
+  // field comes from the same spec spread.
   if (
-    manifest.target.name !== target.name ||
+    manifest.target.name !== (target.runtimePackTargetName ?? target.name) ||
     manifest.target.llvm_triple !== target.llvmTriple ||
     manifest.target.architecture !== target.architecture ||
     manifest.target.object_format !== target.objectFormat ||

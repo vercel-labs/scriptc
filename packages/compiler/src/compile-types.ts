@@ -257,7 +257,7 @@ export interface CompileLibraryOptions {
   profilePath: string;
   /** Where the archive and the kept program TU land. */
   outDir: string;
-  /** Artifact path. Default: <stem>.lib.a, or <stem>.wasm for wasm32-wasi. */
+  /** Artifact path. Default: <stem>.lib.a, or <stem>.wasm for the WASI targets. */
   outPath?: string;
   emitIr?: boolean;
   sanitize?: boolean;

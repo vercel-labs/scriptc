@@ -17,7 +17,7 @@ The compiler runs on:
 It can build:
 
 - Executables for macOS (arm64, x64; macOS 14.0 minimum), Linux (arm64, x64; glibc or musl), and Windows (x64).
-- WebAssembly modules for WASI Preview 1.
+- WebAssembly modules for WASI Preview 1, and WASI 0.2 components for the component model.
 - Static libraries for iOS and Android apps, in [library mode](#ios-and-android-arm64-library-mode).
 
 Building an executable needs a linker and the platform's SDK or system libraries: clang from the Xcode Command Line Tools on macOS, clang on glibc-based Linux, and [zig](https://ziglang.org) on Windows, on musl-based Linux, and for WASI, Android, and cross-compiled targets. Set `SCRIPTC_LINKER` to use a different linker driver. Assembly and object output (`--emit=asm` or `--emit=obj`) need no external tools.
@@ -47,6 +47,7 @@ $ SCRIPTC_TARGET=aarch64-linux-gnu.2.36 scriptc build fib.ts -o fib-linux >/dev/
 | `aarch64-linux-musl` | `@scriptc/runtime-linux-arm64-musl` |
 | `x86_64-windows-gnu` | `@scriptc/runtime-win32-x64-msvc` |
 | `wasm32-wasi` | `@scriptc/runtime-wasm32-wasi` |
+| `wasm32-wasip2` | `@scriptc/runtime-wasm32-wasi` |
 | `aarch64-apple-ios` (library mode) | `@scriptc/runtime-ios-arm64` |
 | `aarch64-apple-ios-simulator` (library mode) | `@scriptc/runtime-ios-simulator-arm64` |
 | `aarch64-linux-android` (library mode) | `@scriptc/runtime-android-arm64` |
@@ -108,6 +109,29 @@ WASI modules support the same language features as native executables, including
 
 To build a module that a web or native application calls into, see [WebAssembly Modules](/docs/wasm).
 
+<span id="webassembly-wasi-0-2-components" />
+
+### WebAssembly (WASI 0.2 components)
+
+Set `SCRIPTC_TARGET=wasm32-wasip2` to build a WASI 0.2 component for component-model hosts such as wasmtime, Spin, and wasmCloud. The compiler links the same WASI Preview 1 core module as `wasm32-wasi`, then wraps it into a component with the Bytecode Alliance's preview1 adapter. The component imports `wasi:cli/*@0.2.12` and exports `wasi:cli/run@0.2.12`.
+
+```console
+$ npm install --save-dev @scriptc/runtime-wasm32-wasi@0.3.5
+$ SCRIPTC_TARGET=wasm32-wasip2 scriptc build hello.ts >/dev/null
+$ SCRIPTC_TARGET=wasm32-wasip2 scriptc run hello.ts
+hello, world
+$ wasmtime run .scriptc/hello.wasm
+hello, world
+```
+
+The wrap needs `wasm-tools` 1.264.0 or newer on your `PATH`, or its path in `SCRIPTC_WASM_TOOLS`. The command and reactor adapters ship in the runtime pack, with their size and SHA-256 pinned, so the build downloads nothing; a file that does not match the pin fails the build with `SC3003`. The pack is the same one `wasm32-wasi` uses, so no other download is needed.
+
+`scriptc run` starts the component with wasmtime 50.0.0 or newer on your `PATH` (set `SCRIPTC_WASMTIME` to use another path). It passes standard input and output through and maps the guest filesystem and environment the same way as the WASI Preview 1 runner. You can run the built component under any component-model host.
+
+Library mode is not available for this target. A library's host-callback imports and named exports would need a WIT world for the profile, which scriptc does not emit; build the `wasm32-wasi` reactor instead, and load it with a WASI Preview 1 host.
+
+The adapter bridge reaches WASI 0.2 only. `wasi:http` and WASI 0.3 need direct component emission, which this target does not do.
+
 <span id="ios-and-android-arm64-library-mode" />
 
 ### iOS and Android (arm64)
@@ -152,7 +176,7 @@ Runtime packs differ in the native code they carry, and a program that needs a c
 | `arm64-apple-macosx14.0.0` | `@scriptc/runtime-darwin-arm64` | Yes |
 | `x86_64-apple-macosx14.0.0` | `@scriptc/runtime-darwin-x64` | Yes |
 | `x86_64-windows-gnu` | `@scriptc/runtime-win32-x64-msvc` | No |
-| `wasm32-wasi` | `@scriptc/runtime-wasm32-wasi` | No |
+| `wasm32-wasi`, `wasm32-wasip2` | `@scriptc/runtime-wasm32-wasi` | No |
 | `aarch64-apple-ios`, `aarch64-apple-ios-simulator` | `@scriptc/runtime-ios-arm64`, `@scriptc/runtime-ios-simulator-arm64` | No (library mode) |
 | `aarch64-linux-android` | `@scriptc/runtime-android-arm64` | No (library mode) |
 
@@ -198,6 +222,11 @@ A program for a target without ICU-backed `Intl` — every pack but `linux-x64-g
       <td>WebAssembly (WASI Preview 1)</td>
       <td><code>SCRIPTC_TARGET=wasm32-wasi</code></td>
       <td>Full language support. APIs that need sockets, processes, signals, or file watching are unavailable.</td>
+    </tr>
+    <tr>
+      <td>WebAssembly (WASI 0.2 components)</td>
+      <td><code>SCRIPTC_TARGET=wasm32-wasip2</code> with wasm-tools</td>
+      <td>The peer target's limits apply. The output imports <code>wasi:cli/*@0.2.12</code> and runs on component-model hosts.</td>
     </tr>
   </tbody>
 </table>

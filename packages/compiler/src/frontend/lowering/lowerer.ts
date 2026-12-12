@@ -7516,6 +7516,19 @@ export class Lowerer {
     // classification: the same answer on every build, read only while
     // lowering call sites.
     "memberReceiverReads",
+    // Per-symbol answers of the never-reassigned file scan: a pure memo of
+    // the sources, recomputed when asked.
+    "neverReassignedCache",
+    // Family roots a JavaScript-subclass test answered false for: a negative
+    // cache that only grows, and an answer a later subclass cannot change.
+    "mixedFieldFamilies",
+    // The member names the program's own writes and definitions add (and
+    // whether one is computed): a program fact derived from the sources and
+    // recomputed when asked.
+    "fetchAdditions",
+    // Function-local classes by the class node they extend, built on first
+    // use from the class graph.
+    "localSubclassIndex",
     "memberReceiverReadsOpen",
     // The classes whose instances the program makes dynamic, settled by the
     // final class-dynamic-dispatch pass, and the String(instance) helper

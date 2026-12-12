@@ -17,6 +17,11 @@
 #include <sys/mman.h>
 #define SCR_SHARED_MMAP 1
 #endif
+#if !defined(_WIN32) && !defined(__wasi__) && !defined(__wasm__)
+/* The Atomics.waitAsync wake pipe. */
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #if defined(SCR_WORKERS) || (defined(SCR_LIB) && defined(SCR_THREAD_INSTANCES))
 #ifdef _WIN32
 #include <windows.h>
@@ -266,12 +271,25 @@ double scr_atomics_op(ScrBytes *bytes, double index, double value, double replac
 
 /* Waiters queue per bucket, chosen by storage and byte offset. A bucket's
  * lock orders a wait's value check and registration against notify for the
- * same location; other Atomics operations never take it. */
+ * same location; other Atomics operations never take it. Blocking waiters
+ * live on their waiting fiber's stack until they are released; an async
+ * waiter (`async`) is heap-owned by the bucket until the thread that
+ * registered it settles it from that thread's event loop. */
 typedef struct ScrAtomicWaiter {
   ScrSharedBytes *storage;
   size_t offset;
   bool notified;
   struct ScrAtomicWaiter *next;
+  /** Atomics.waitAsync: settles `promise` instead of parking a fiber. */
+  bool async;
+  /** scr_now_ms() deadline for an async waiter; INFINITY for none. */
+  double deadline;
+  ScrPromise *promise;
+  /** The thread whose event loop settles an async waiter; another
+   * thread's notify only wakes that loop. */
+  uint64_t owner;
+  /** That thread's wake-pipe write end, or -1. */
+  int wake_fd;
 } ScrAtomicWaiter;
 
 #define SCR_WAIT_BUCKETS 64
@@ -293,6 +311,21 @@ typedef struct ScrWaitBucket {
 } ScrWaitBucket;
 
 static ScrWaitBucket scr_wait_buckets[SCR_WAIT_BUCKETS];
+#if !defined(SCR_LIB)
+/* Async waiters the current thread's event loop has left to settle. The
+ * bucket list is shared (worker threads notify through the same buckets),
+ * so each entry names its owner thread and only that thread's loop settles
+ * it: scriptc's reference counts and exceptions are thread-confined. */
+static SCR_TL size_t scr_wait_async_owned;
+
+/* The thread that registered an async waiter. Its own thread-local counter
+ * is an identity that needs no runtime accessor: a plain executable has one
+ * thread, a worker thread has its own copy, and each library instance has
+ * its own block of them. */
+static uint64_t scr_wait_async_owner(void) {
+  return (uint64_t)(uintptr_t)&scr_wait_async_owned;
+}
+#endif
 #if defined(SCR_WAIT_THREADS) && !defined(_WIN32)
 static pthread_once_t scr_wait_once = PTHREAD_ONCE_INIT;
 static void scr_wait_init(void) {
@@ -303,11 +336,7 @@ static void scr_wait_init(void) {
 }
 #endif
 
-/* Locked bucket for a location (SRWLOCK and CONDITION_VARIABLE are valid
- * when zero-initialized). */
-static ScrWaitBucket *scr_wait_lock(ScrSharedBytes *storage, size_t offset) {
-  uintptr_t key = (uintptr_t)storage ^ (uintptr_t)(offset / 4) * 0x9E3779B1u;
-  ScrWaitBucket *bucket = &scr_wait_buckets[(key ^ (key >> 7)) % SCR_WAIT_BUCKETS];
+static void scr_wait_bucket_lock(ScrWaitBucket *bucket) {
 #ifdef SCR_WAIT_THREADS
 #ifdef _WIN32
   AcquireSRWLockExclusive(&bucket->lock);
@@ -315,11 +344,12 @@ static ScrWaitBucket *scr_wait_lock(ScrSharedBytes *storage, size_t offset) {
   pthread_once(&scr_wait_once, scr_wait_init);
   pthread_mutex_lock(&bucket->lock);
 #endif
+#else
+  (void)bucket;
 #endif
-  return bucket;
 }
 
-static void scr_wait_unlock(ScrWaitBucket *bucket) {
+static void scr_wait_bucket_unlock(ScrWaitBucket *bucket) {
 #ifdef SCR_WAIT_THREADS
 #ifdef _WIN32
   ReleaseSRWLockExclusive(&bucket->lock);
@@ -330,6 +360,17 @@ static void scr_wait_unlock(ScrWaitBucket *bucket) {
   (void)bucket;
 #endif
 }
+
+/* Locked bucket for a location (SRWLOCK and CONDITION_VARIABLE are valid
+ * when zero-initialized). */
+static ScrWaitBucket *scr_wait_lock(ScrSharedBytes *storage, size_t offset) {
+  uintptr_t key = (uintptr_t)storage ^ (uintptr_t)(offset / 4) * 0x9E3779B1u;
+  ScrWaitBucket *bucket = &scr_wait_buckets[(key ^ (key >> 7)) % SCR_WAIT_BUCKETS];
+  scr_wait_bucket_lock(bucket);
+  return bucket;
+}
+
+static void scr_wait_unlock(ScrWaitBucket *bucket) { scr_wait_bucket_unlock(bucket); }
 
 /* Sleep up to ms with the bucket locked; returns with it locked. */
 static void scr_atomics_pause(ScrWaitBucket *bucket, double ms) {
@@ -410,6 +451,9 @@ double scr_atomics_notify(ScrBytes *bytes, double index, double count) {
     if (waiter->storage == bytes->shared && waiter->offset == offset && !waiter->notified) {
       waiter->notified = true;
       notified++;
+      /* A blocking waiter is parked on this bucket's condition; an async
+       * one is settled by its owner thread's loop, which must be woken. */
+      if (waiter->async) scr_wait_async_wake(waiter->wake_fd);
     }
   }
 #ifdef SCR_WAIT_THREADS
@@ -422,6 +466,321 @@ double scr_atomics_notify(ScrBytes *bytes, double index, double count) {
   scr_wait_unlock(bucket);
   return notified;
 }
+
+/* ── Atomics.waitAsync ───────────────────────────────────────────────
+ * Lowered as two calls: scr_atomics_wait_async reports the outcome (2 =
+ * pending, 1 = timed-out immediately, 0 = not equal) and scr_atomics_wait_
+ * async_promise hands the waiting promise over. Nothing runs between them.
+ * The registered waiter is spliced into its bucket's WaiterList, so notify
+ * counts it in arrival order beside blocking waits on the same location.
+ * The script thread settles it from the event-loop turn (settle), and a
+ * notify from a worker thread wakes that loop through the wake pipe. */
+#define SCR_WAIT_ASYNC_PENDING 2
+#define SCR_WAIT_ASYNC_TIMED_OUT 1
+#define SCR_WAIT_ASYNC_NOT_EQUAL 0
+
+#if !defined(SCR_LIB)
+static SCR_TL ScrPromise *scr_wait_async_promise_slot;
+
+/* Each thread with async waiters owns one wake pipe; a notify writes to the
+ * waiting thread's write end. The pipe exists only while the thread has a
+ * waiter: it is closed when the last one settles and when the thread's loop
+ * tears down, so a process that runs many short-lived workers does not leak
+ * a pair of descriptors per worker. */
+#if defined(SCR_WAIT_THREADS) && !defined(_WIN32) && !defined(__wasi__)
+static SCR_TL int scr_wait_async_wake_fds[2] = {-1, -1};
+#endif
+
+static void scr_wait_async_wake_open(void) {
+#if defined(SCR_WAIT_THREADS) && !defined(_WIN32) && !defined(__wasi__)
+  if (scr_wait_async_wake_fds[0] >= 0) return;
+  int fds[2];
+  if (pipe(fds) != 0) return;
+  for (int i = 0; i < 2; i++) {
+    (void)fcntl(fds[i], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(fds[i], F_SETFL, fcntl(fds[i], F_GETFL) | O_NONBLOCK);
+  }
+  scr_wait_async_wake_fds[0] = fds[0];
+  scr_wait_async_wake_fds[1] = fds[1];
+#endif
+}
+
+/* Close this thread's wake pipe. Safe once the thread has no waiter left:
+ * every notify reaches the pipe through a waiter it found in a bucket list
+ * under that bucket's lock, and settlement removes this thread's waiters
+ * under the same locks before closing. */
+static void scr_wait_async_wake_close(void) {
+#if defined(SCR_WAIT_THREADS) && !defined(_WIN32) && !defined(__wasi__)
+  if (scr_wait_async_wake_fds[0] >= 0) (void)close(scr_wait_async_wake_fds[0]);
+  if (scr_wait_async_wake_fds[1] >= 0) (void)close(scr_wait_async_wake_fds[1]);
+  scr_wait_async_wake_fds[0] = -1;
+  scr_wait_async_wake_fds[1] = -1;
+#endif
+}
+
+/* Wake the loop that owns a waiter: a notify may have come from another
+ * thread. */
+void scr_wait_async_wake(int wake_fd) {
+#if defined(SCR_WAIT_THREADS) && !defined(_WIN32) && !defined(__wasi__)
+  if (wake_fd >= 0) {
+    char byte = 1;
+    (void)write(wake_fd, &byte, 1);
+  }
+#else
+  (void)wake_fd;
+#endif
+}
+
+int scr_atomics_waitasync_pollfd(void) {
+#if defined(SCR_WAIT_THREADS) && !defined(_WIN32) && !defined(__wasi__)
+  return scr_wait_async_owned == 0 ? -1 : scr_wait_async_wake_fds[0];
+#else
+  return -1;
+#endif
+}
+
+bool scr_atomics_waitasync_pending(void) { return scr_wait_async_owned != 0; }
+
+/* The earliest deadline among this thread's pending async waiters, or
+ * INFINITY when there is none. */
+double scr_atomics_waitasync_deadline(void) {
+  if (scr_wait_async_owned == 0) return INFINITY;
+  uint64_t owner = scr_wait_async_owner();
+  double earliest = INFINITY;
+  for (size_t b = 0; b < SCR_WAIT_BUCKETS; b++) {
+    ScrWaitBucket *bucket = &scr_wait_buckets[b];
+    scr_wait_bucket_lock(bucket);
+    for (ScrAtomicWaiter *waiter = bucket->waiters; waiter; waiter = waiter->next) {
+      if (waiter->async && waiter->owner == owner && waiter->deadline < earliest)
+        earliest = waiter->deadline;
+    }
+    scr_wait_bucket_unlock(bucket);
+  }
+  return earliest;
+}
+
+#else
+/* A library target links no promise unit and no event loop, so no
+ * asynchronous waiter can exist here. */
+void scr_wait_async_wake(int wake_fd) { (void)wake_fd; }
+int scr_atomics_waitasync_pollfd(void) { return -1; }
+bool scr_atomics_waitasync_pending(void) { return false; }
+double scr_atomics_waitasync_deadline(void) { return INFINITY; }
+#endif
+
+double scr_atomics_wait_async(ScrBytes *bytes, double index, double expected, double timeout) {
+#if !defined(SCR_LIB)
+  /* A handoff the lowering never took (a build without the second call)
+   * would otherwise keep its reference for the life of the program. */
+  if (scr_wait_async_promise_slot) {
+    scr_promise_release(scr_wait_async_promise_slot);
+    scr_wait_async_promise_slot = NULL;
+  }
+#endif
+  /* Node's order: the typed array kind, then shared storage, then the
+   * index (V8 checks the receiver and its buffer before the index). */
+  if (bytes->is_data_view || bytes->elem != SCR_BYTES_I32) {
+    static const char message[] = "The typed array is not an integer typed array of the required kind";
+    scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
+    return -1;
+  }
+  if (!bytes->shared) {
+    static const char message[] = "[object Int32Array] is not a shared typed array.";
+    scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
+    return -1;
+  }
+  double normalized = isnan(index) ? 0 : trunc(index);
+  size_t i;
+  if (!(normalized >= 0) || normalized >= (double)bytes->len) {
+    static const char message[] = "Invalid atomic access index";
+    scr_throw_error_msg(SCR_ERR_RANGE, message, sizeof message - 1);
+    return -1;
+  }
+  i = (size_t)normalized;
+  uint32_t bits = scr_numeric_to_u32(expected);
+  int32_t compare;
+  memcpy(&compare, &bits, sizeof compare);
+  double duration = isnan(timeout) ? INFINITY : fmax(timeout, 0);
+  int32_t *cell = (int32_t *)(bytes->data + i * 4);
+  if (__atomic_load_n(cell, __ATOMIC_SEQ_CST) != compare) return SCR_WAIT_ASYNC_NOT_EQUAL;
+  /* Node answers a zero timeout without a promise. Node's ToNumber on an
+   * omitted timeout is undefined, which is NaN: an unbounded wait. */
+  if (!(duration > 0)) return SCR_WAIT_ASYNC_TIMED_OUT;
+#if defined(SCR_LIB)
+  /* The pending arm needs the promise unit and the event loop the settle
+   * hook runs from; a library target links neither. */
+  static const char message[] =
+    "Atomics.waitAsync with a pending wait is not supported by this library target";
+  scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
+  return -1;
+#else
+  size_t offset = (size_t)(bytes->data - bytes->shared->data) + i * 4;
+  /* Node creates the result promise before it registers the waiter, and
+   * creation runs the async_hooks PROMISE init callbacks, which are program
+   * code. Two consequences this ordering preserves: no lock is held while a
+   * hook runs (a hook may use Atomics on this very location, or block), and
+   * a hook's Atomics.notify finds no waiter yet — it returns 0 and the wait
+   * still expires, exactly as in Node. */
+  ScrPromise *promise = scr_promise_new();
+  if (scr_exc_pending()) {
+    /* An init hook threw: the caller never receives the promise, so nothing
+     * registers and the exception surfaces through the call's pending check. */
+    scr_promise_release(promise);
+    return -1;
+  }
+  ScrWaitBucket *bucket = scr_wait_lock(bytes->shared, offset);
+  /* The promise's creation ran program code (the init hooks) above, and a
+   * notifier may have stored the cell and called Atomics.notify in that
+   * window; that notify found no waiter and is gone. Re-read the cell under
+   * the same lock notify takes: a changed value answers not-equal (Node's
+   * check at registration), while a notify from here on finds the waiter we
+   * append below. Pure code under the lock — the promise is released after
+   * unlocking because its destroy hooks are program code too. */
+  if (__atomic_load_n(cell, __ATOMIC_SEQ_CST) != compare) {
+    scr_wait_unlock(bucket);
+    scr_promise_release(promise);
+    return SCR_WAIT_ASYNC_NOT_EQUAL;
+  }
+  scr_wait_async_wake_open();
+  ScrAtomicWaiter *waiter = scr_mem_calloc(sizeof *waiter);
+  if (!waiter) scr_trap("scriptc: out of memory\n");
+  waiter->storage = scr_shared_retain(bytes->shared);
+  waiter->offset = offset;
+  waiter->async = true;
+  waiter->promise = promise;
+  waiter->deadline = duration == INFINITY ? INFINITY : scr_now_ms() + duration;
+  waiter->owner = scr_wait_async_owner();
+#if defined(SCR_WAIT_THREADS) && !defined(_WIN32) && !defined(__wasi__)
+  waiter->wake_fd = scr_wait_async_wake_fds[1];
+#else
+  waiter->wake_fd = -1;
+#endif
+  ScrAtomicWaiter **tail = &bucket->waiters;
+  while (*tail) tail = &(*tail)->next;
+  *tail = waiter;
+  scr_wait_async_owned++;
+  scr_wait_unlock(bucket);
+  /* The waiter keeps its own reference and the result record takes a second
+   * one, because the program may discard the record while the wait is still
+   * pending. */
+  scr_wait_async_promise_slot = scr_promise_retain(promise);
+  return SCR_WAIT_ASYNC_PENDING;
+#endif
+}
+
+#if !defined(SCR_LIB)
+/* The promise the pending scr_atomics_wait_async registered (+1 moved into
+ * the caller's record). */
+ScrPromise *scr_atomics_wait_async_promise(void) {
+  ScrPromise *promise = scr_wait_async_promise_slot;
+  scr_wait_async_promise_slot = NULL;
+  return promise;
+}
+
+/* Resolve one settled waiter on the script thread and release what it
+ * kept. The string is a fresh payload; the promise's own reference is
+ * dropped after the fulfillment queued its reactions. */
+static void scr_wait_async_finish(ScrAtomicWaiter *waiter, bool notified) {
+  scr_promise_fulfill_str(
+      waiter->promise,
+      scr_str_new(notified ? "ok" : "timed-out", notified ? 2 : 9));
+  scr_promise_release(waiter->promise);
+  scr_shared_release(waiter->storage);
+  scr_mem_free(waiter);
+}
+
+/* Settle the async waiters a notify woke or a deadline passed. Called by a
+ * thread's event loop each turn, before its microtask drain; only the
+ * waiters that thread registered are touched. */
+void scr_atomics_waitasync_settle(void) {
+  if (scr_wait_async_owned == 0) {
+    return;
+  }
+#if defined(SCR_WAIT_THREADS) && !defined(_WIN32) && !defined(__wasi__)
+  if (scr_wait_async_wake_fds[0] >= 0) {
+    char drained[64];
+    while (read(scr_wait_async_wake_fds[0], drained, sizeof drained) > 0) {
+    }
+  }
+#endif
+  uint64_t owner = scr_wait_async_owner();
+  double now = scr_now_ms();
+  for (size_t b = 0; b < SCR_WAIT_BUCKETS; b++) {
+    ScrWaitBucket *bucket = &scr_wait_buckets[b];
+    /* Finished waiters settle in WaiterList order, the order notify woke
+     * them (and Node resolves their promises): append, never prepend, or
+     * several waiters on one cell resolve their reactions in reverse. */
+    ScrAtomicWaiter *finished = NULL;
+    ScrAtomicWaiter **finishedTail = &finished;
+    scr_wait_bucket_lock(bucket);
+    ScrAtomicWaiter **slot = &bucket->waiters;
+    while (*slot) {
+      ScrAtomicWaiter *waiter = *slot;
+      if (waiter->async && waiter->owner == owner &&
+          (waiter->notified || waiter->deadline <= now)) {
+        ScrAtomicWaiter *next = waiter->next;
+        *slot = next;
+        *finishedTail = waiter;
+        finishedTail = &waiter->next;
+        scr_wait_async_owned--;
+      } else {
+        slot = &waiter->next;
+      }
+    }
+    *finishedTail = NULL;
+    scr_wait_bucket_unlock(bucket);
+    while (finished) {
+      ScrAtomicWaiter *next = finished->next;
+      scr_wait_async_finish(finished, finished->notified);
+      finished = next;
+    }
+  }
+  /* No waiter of this thread is left in any bucket: the next notify can no
+   * longer reach this pipe, so it can close (and the next waitAsync opens a
+   * fresh one). */
+  if (scr_wait_async_owned == 0) scr_wait_async_wake_close();
+}
+
+/* Drop this thread's pending async waiters without settling their promises
+ * (Node lets a process exit with a pending Atomics.waitAsync promise). */
+void scr_atomics_waitasync_teardown(void) {
+  if (scr_wait_async_owned == 0) {
+    scr_wait_async_wake_close();
+    return;
+  }
+  uint64_t owner = scr_wait_async_owner();
+  for (size_t b = 0; b < SCR_WAIT_BUCKETS; b++) {
+    ScrWaitBucket *bucket = &scr_wait_buckets[b];
+    ScrAtomicWaiter *dropped = NULL;
+    scr_wait_bucket_lock(bucket);
+    ScrAtomicWaiter **slot = &bucket->waiters;
+    while (*slot) {
+      ScrAtomicWaiter *waiter = *slot;
+      if (waiter->async && waiter->owner == owner) {
+        *slot = waiter->next;
+        waiter->next = dropped;
+        dropped = waiter;
+        scr_wait_async_owned--;
+      } else {
+        slot = &waiter->next;
+      }
+    }
+    scr_wait_bucket_unlock(bucket);
+    while (dropped) {
+      ScrAtomicWaiter *next = dropped->next;
+      scr_promise_release(dropped->promise);
+      scr_shared_release(dropped->storage);
+      scr_mem_free(dropped);
+      dropped = next;
+    }
+  }
+  scr_wait_async_wake_close();
+}
+#else
+ScrPromise *scr_atomics_wait_async_promise(void) { return NULL; }
+void scr_atomics_waitasync_settle(void) {}
+void scr_atomics_waitasync_teardown(void) {}
+#endif
 
 /* V8's text for a value in the TypeErrors below: a typed array as
  * [object Int8Array] and so on, an array as [object Array], an ArrayBuffer
@@ -482,6 +841,11 @@ double scr_atomics_op_dyn(const ScrDyn *array, double index, double value, doubl
 ScrStr *scr_atomics_wait_dyn(const ScrDyn *array, double index, double expected, double timeout) {
   ScrBytes *bytes = scr_atomics_dyn_array(array, true);
   return bytes ? scr_atomics_wait(bytes, index, expected, timeout) : NULL;
+}
+
+double scr_atomics_wait_async_dyn(const ScrDyn *array, double index, double expected, double timeout) {
+  ScrBytes *bytes = scr_atomics_dyn_array(array, true);
+  return bytes ? scr_atomics_wait_async(bytes, index, expected, timeout) : -1;
 }
 
 double scr_atomics_notify_dyn(const ScrDyn *array, double index, double count) {

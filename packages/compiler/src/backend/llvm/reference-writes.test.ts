@@ -7,6 +7,7 @@ import {
   type IrStmt,
   type IrType,
 } from "../../ir/ir.js";
+import type { IrLibFn } from "../../ir/builtin-signatures.js";
 import { ReferenceWrites } from "./reference-writes.js";
 
 const loc = { file: "writes.ts", start: 0, end: 0 };
@@ -139,4 +140,22 @@ test("a keyed record read depends on every field and keyed entry of records", ()
   expect(keys).toEqual(expect.arrayContaining(["r:*", "r:add"]));
   expect(rw.conflicts(keys!, rw.summary("quiet"))).toBe(false);
   expect(rw.conflicts(keys!, rw.summary("writer"))).toBe(true);
+});
+
+test("Atomics.waitAsync is not inert: its promise creation runs user code", () => {
+  const callOnly = (name: string, fn: IrLibFn): IrFunction => ({
+    name,
+    loc,
+    returnType: { kind: "void" },
+    params: [],
+    locals: [],
+    body: [{ kind: "exprStmt", expr: { kind: "libCall", fn, args: [], type: F64, loc }, loc }],
+  });
+  // The result promise's async_hooks init callbacks are program code, so a
+  // caller must not keep borrowing a value the hook can free.
+  for (const fn of ["atomics.waitAsync", "atomics.waitAsyncDyn"] as const)
+    expect(writes(callOnly("f", fn)).summary("f")).not.toBeNull();
+  // The integer operations and the blocking wait/notify pair stay inert.
+  for (const fn of ["atomics.op", "atomics.wait", "atomics.notify"] as const)
+    expect(writes(callOnly("f", fn)).summary("f")).toBeNull();
 });

@@ -5000,7 +5000,7 @@
       "kind": "stdlib",
       "name": "Atomics",
       "status": "static",
-      "note": "8-, 16- and 32-bit integer operations, plus Int32Array wait and notify"
+      "note": "8-, 16- and 32-bit integer operations, plus Int32Array wait, waitAsync and notify"
     },
     {
       "id": "stdlib.blob",

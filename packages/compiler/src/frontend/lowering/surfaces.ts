@@ -5150,6 +5150,46 @@ export function identifierReadSymbol(lowerer: Lowerer, expr: ts.Identifier): ts.
   return lowerer.checker.getSymbolAtLocation(expr);
 }
 
+const HTTP_WEB_PLATFORM_GLOBALS: ReadonlySet<string> = new Set([
+  "WebSocket",
+  "CloseEvent",
+  "MessageEvent",
+]);
+
+/** The static member name a dot or a literal-keyed bracket read names
+ * (`mod.member`, `mod["member"]`), or null for every other key. */
+function httpMemberNameOf(expr: ts.Expression): string | null {
+  if (ts.isPropertyAccessExpression(expr)) return expr.name.text;
+  if (!ts.isElementAccessExpression(expr) || expr.questionDotToken !== undefined) return null;
+  const key = expr.argumentExpression;
+  return ts.isStringLiteralLike(key) ? key.text : null;
+}
+
+/** Whether `module`'s member `member` is one of the web-platform globals
+ * `node:http` re-exports in Node 24 (HTTP_WEB_PLATFORM_GLOBALS). */
+export function isHttpWebPlatformMember(module: string | null, member: string): boolean {
+  return module === "http" && HTTP_WEB_PLATFORM_GLOBALS.has(member);
+}
+
+/** The web-platform global a `node:http` member read names, or null. The
+ * member is one of HTTP_WEB_PLATFORM_GLOBALS read through a binding of the
+ * module (a namespace or default import, an import-equals, a require result),
+ * by dot or by a literal bracket key, so every spelling the module offers
+ * answers the global's lowering and the same value at each. */
+export function httpWebPlatformGlobalOf(lowerer: Lowerer, expr: ts.Expression): string | null {
+  const access = withoutParenthesesTypeWrappers(expr);
+  const name = httpMemberNameOf(access);
+  if (name === null || !HTTP_WEB_PLATFORM_GLOBALS.has(name)) return null;
+  let module: string | null = null;
+  if (ts.isPropertyAccessExpression(access)) {
+    module = lowerer.builtinMemberOf(access)?.module ?? null;
+  } else if (ts.isElementAccessExpression(access)) {
+    const receiver: ts.Expression = access.expression;
+    module = lowerer.builtinNamespaceModuleOf(receiver);
+  }
+  return isHttpWebPlatformMember(module, name) ? name : null;
+}
+
 export function stdlibGlobalNameOf(lowerer: Lowerer, expr: ts.Expression): string | null {
   if (ts.isParenthesizedExpression(expr)) return stdlibGlobalNameOf(lowerer, expr.expression);
   // The global-object detection chain (`typeof global < "u" ? global :
@@ -5212,6 +5252,8 @@ export function stdlibGlobalNameOf(lowerer: Lowerer, expr: ts.Expression): strin
     // The buffer module's Buffer (`require("buffer").Buffer`, `buffer_1.Buffer`)
     // is the global constructor.
     if (bufferNamespaceMember(lowerer, expr)) return "Buffer";
+    const httpGlobal = httpWebPlatformGlobalOf(lowerer, expr);
+    if (httpGlobal !== null) return httpGlobal;
     // A cast of the global object (`(globalThis as { Buffer?: B }).Buffer`,
     // `(globalThis as any).Buffer`) changes only its static type: the
     // member is the global object's own.
@@ -5239,6 +5281,7 @@ export function stdlibGlobalNameOf(lowerer: Lowerer, expr: ts.Expression): strin
     if (!symbol || !lowerer.isStdlibSymbol(symbol)) return null;
     return ts.symbolName(symbol) === "global" ? "globalThis" : ts.symbolName(symbol);
   }
+  if (ts.isElementAccessExpression(expr)) return httpWebPlatformGlobalOf(lowerer, expr);
   return null;
 }
 

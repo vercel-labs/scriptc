@@ -785,6 +785,7 @@ export function globalValuesInstall(lowerer: Lowerer, loc: SrcLoc, at: ts.Node):
  * Node 24 (`require("buffer").atob === globalThis.atob`). */
 const GLOBAL_MEMBERS: Readonly<Record<string, ReadonlySet<string>>> = {
   buffer: new Set(["atob", "btoa", "Blob", "File", "Buffer"]),
+  http: new Set(["WebSocket", "CloseEvent", "MessageEvent"]),
   timers: new Set([
     "setTimeout",
     "setInterval",

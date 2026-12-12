@@ -1254,8 +1254,11 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "qs.escape",
   "qs.escapeValue",
   "qs.parseCustom",
+  "qs.parseLive",
+  "qs.parseLiveCustom",
   "qs.stringifyCustom",
-  "qs.separator",
+  "qs.stringifyLive",
+  "qs.stringifyLiveCustom",
   "qs.stringify",
   // node:punycode's RangeErrors (encode/toASCII only past 32-bit deltas)
   // and String.fromCodePoint's for ucs2.encode.

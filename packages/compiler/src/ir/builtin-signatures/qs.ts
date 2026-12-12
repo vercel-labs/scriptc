@@ -33,11 +33,20 @@ export const qsSignatures = defineLibFnSignatures({
    * the option's value (a function decodes; any other value means the
    * default decoder). The result is the same dictionary as qs.parse's. */
   "qs.parseCustom": { argTypes: [STRING, STRING, STRING, F64, DYN], result: VOID },
+  /** parse whose sep or eq is not a string: the argument itself, which
+   * the runtime converts once with String(value) after the empty-query
+   * check (a false value means the default). */
+  "qs.parseLive": { argTypes: [STRING, DYN, DYN, F64], result: VOID },
+  /** qs.parseLive with a decodeURIComponent option's value. */
+  "qs.parseLiveCustom": { argTypes: [STRING, DYN, DYN, F64, DYN], result: VOID },
   "qs.stringify": { argTypes: [DYN, STRING, STRING], result: STRING },
   /** stringify with an encodeURIComponent option's value. */
   "qs.stringifyCustom": { argTypes: [DYN, STRING, STRING, DYN], result: STRING },
-  /** A sep/eq argument that may not be a string: (value, default, parse). */
-  "qs.separator": { argTypes: [DYN, STRING, BOOL], result: STRING },
+  /** stringify whose sep or eq is not a string: the argument itself, which
+   * the runtime appends with `+=` at each separator it joins. */
+  "qs.stringifyLive": { argTypes: [DYN, DYN, DYN], result: STRING },
+  /** qs.stringifyLive with an encodeURIComponent option's value. */
+  "qs.stringifyLiveCustom": { argTypes: [DYN, DYN, DYN, DYN], result: STRING },
   /** unescapeBuffer(s, decodeSpaces) as a new Buffer. */
   "qs.unescapeBuffer": { argTypes: [STRING, BOOL], result: BYTES_U8 },
   "qs.escape": { argTypes: [STRING], result: STRING },

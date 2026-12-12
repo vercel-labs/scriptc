@@ -18,65 +18,82 @@ import {
 } from "../../../ir/ir.js";
 import { optionMember } from "./arguments.js";
 
+/** One sep/eq argument: its text when it is a string, or the argument
+ * itself for the runtime to convert. */
+type QsSepArg = { text: IrExpr; live: IrExpr | null };
+
 /** querystring's sep/eq arguments under Node's falsy rule: an omitted
  * argument, the literal null and the literal undefined mean the default
  * (parse(s, null, null, opts) is the canonical maxKeys spelling), and so
  * does an empty string; any other string is the separator. Any other value
- * converts at run time (qs.separator): a falsy value is the default, and a
- * truthy one is String(value), which can be explicitly empty
- * (String([]) is ''). */
+ * crosses in the live channel, because Node converts it where it uses it:
+ * parse with String(value) once, stringify with `+=` at each separator. */
 function qsSepEqArg(
   lowerer: Lowerer,
   node: ts.Expression | undefined,
   dflt: string,
-  what: string,
   loc: SrcLoc,
-): IrExpr {
+): QsSepArg {
   if (
     !node ||
     node.kind === ts.SyntaxKind.NullKeyword ||
     (ts.isIdentifier(node) && node.text === "undefined")
   ) {
-    return { kind: "strLit", value: dflt, type: STRING, loc };
+    return { text: { kind: "strLit", value: dflt, type: STRING, loc }, live: null };
   }
   const v = lowerer.lowerExpr(node);
   if (v.type.kind === "string") {
-    if (v.kind === "strLit") return v.value === "" ? { ...v, value: dflt } : v;
+    if (v.kind === "strLit") {
+      const text: IrExpr = v.value === "" ? { ...v, value: dflt } : v;
+      return { text, live: null };
+    }
     const local = lowerer.declareHiddenLocal("%qsSeparator", STRING);
     const read = (): IrExpr => ({ kind: "varRef", localId: local.id, type: STRING, loc });
     return {
-      kind: "seqExpr",
-      stmts: [{ kind: "varDecl", localId: local.id, init: v, loc }],
-      result: {
-        kind: "ternary",
-        cond: {
-          kind: "strEq",
-          negated: false,
-          left: read(),
-          right: { kind: "strLit", value: "", type: STRING, loc },
-          type: BOOL,
+      text: {
+        kind: "seqExpr",
+        stmts: [{ kind: "varDecl", localId: local.id, init: v, loc }],
+        result: {
+          kind: "ternary",
+          cond: {
+            kind: "strEq",
+            negated: false,
+            left: read(),
+            right: { kind: "strLit", value: "", type: STRING, loc },
+            type: BOOL,
+            loc,
+          },
+          then: { kind: "strLit", value: dflt, type: STRING, loc },
+          else_: read(),
+          type: STRING,
           loc,
         },
-        then: { kind: "strLit", value: dflt, type: STRING, loc },
-        else_: read(),
         type: STRING,
         loc,
       },
-      type: STRING,
-      loc,
+      live: null,
     };
   }
   return {
-    kind: "libCall",
-    fn: "qs.separator",
-    args: [
-      lowerer.coerceInto(node, v, DYN),
-      { kind: "strLit", value: dflt, type: STRING, loc },
-      { kind: "boolLit", value: what === "querystring.parse", type: BOOL, loc },
-    ],
-    type: STRING,
-    loc,
+    text: { kind: "strLit", value: dflt, type: STRING, loc },
+    live: lowerer.coerceInto(node, v, DYN),
   };
+}
+
+/** A call's sep and eq as one pair: both through the live channel when
+ * either argument is not a string. */
+function qsSepEqPair(
+  lowerer: Lowerer,
+  sepNode: ts.Expression | undefined,
+  eqNode: ts.Expression | undefined,
+  loc: SrcLoc,
+): { live: boolean; sep: IrExpr; eq: IrExpr } {
+  const sep = qsSepEqArg(lowerer, sepNode, "&", loc);
+  const eq = qsSepEqArg(lowerer, eqNode, "=", loc);
+  const live = sep.live !== null || eq.live !== null;
+  const asDyn = (a: QsSepArg): IrExpr =>
+    a.live ?? { kind: "dynFrom", value: a.text, type: DYN, loc };
+  return { live, sep: live ? asDyn(sep) : sep.text, eq: live ? asDyn(eq) : eq.text };
 }
 
 /** querystring.parse / querystring.decode: the scan runs in the runtime
@@ -156,8 +173,7 @@ export function lowerQuerystringParseCall(
       loc,
     };
   }
-  const sep = qsSepEqArg(lowerer, call.arguments.nodes[1], "&", "querystring.parse", loc);
-  const eq = qsSepEqArg(lowerer, call.arguments.nodes[2], "=", "querystring.parse", loc);
+  const sepEq = qsSepEqPair(lowerer, call.arguments.nodes[1], call.arguments.nodes[2], loc);
   // The options walk: maxKeys lowers (Node's rule — > 0 caps the pair
   // count, 0 and negatives mean unlimited — lives in the runtime, so
   // any number expression works, and a value that is not a number means
@@ -202,15 +218,10 @@ export function lowerQuerystringParseCall(
       }
     }
   }
-  if (decoder)
-    return {
-      kind: "libCall",
-      fn: "qs.parseCustom",
-      args: [str, sep, eq, maxKeys, decoder],
-      type: result,
-      loc,
-    };
-  return { kind: "libCall", fn: "qs.parse", args: [str, sep, eq, maxKeys], type: result, loc };
+  const fn = `qs.parse${sepEq.live ? "Live" : ""}${decoder ? "Custom" : ""}` as const;
+  const args: IrExpr[] = [str, sepEq.sep, sepEq.eq, maxKeys];
+  if (decoder) args.push(decoder);
+  return { kind: "libCall", fn, args, type: result, loc };
 }
 
 /** A value that is a number at run time, or `fallback` (Node's `typeof
@@ -296,8 +307,7 @@ export function lowerQuerystringStringifyCall(
       "pass a record of string/number/boolean values (arrays of those expand to repeated keys; null/undefined values serialize empty)",
     );
   }
-  const sep = qsSepEqArg(lowerer, call.arguments.nodes[1], "&", "querystring.stringify", loc);
-  const eq = qsSepEqArg(lowerer, call.arguments.nodes[2], "=", "querystring.stringify", loc);
+  const sepEq = qsSepEqPair(lowerer, call.arguments.nodes[1], call.arguments.nodes[2], loc);
   let encoder: IrExpr | null = null;
   const optsNode = call.arguments.nodes[3];
   if (optsNode) {
@@ -338,16 +348,12 @@ export function lowerQuerystringStringifyCall(
     t.kind === "record" ||
     t.kind === "array" ||
     (t.kind === "union" && (lowerer.unions.get(t.unionId)?.arms.some(mutable) ?? false));
-  if (encoder && obj.kind === "dynFrom" && mutable(objV.type)) obj = { ...obj, liveRef: true };
-  if (encoder)
-    return {
-      kind: "libCall",
-      fn: "qs.stringifyCustom",
-      args: [obj, sep, eq, encoder],
-      type: STRING,
-      loc,
-    };
-  return { kind: "libCall", fn: "qs.stringify", args: [obj, sep, eq], type: STRING, loc };
+  if ((encoder || sepEq.live) && obj.kind === "dynFrom" && mutable(objV.type))
+    obj = { ...obj, liveRef: true };
+  const fn = `qs.stringify${sepEq.live ? "Live" : ""}${encoder ? "Custom" : ""}` as const;
+  const args: IrExpr[] = [obj, sepEq.sep, sepEq.eq];
+  if (encoder) args.push(encoder);
+  return { kind: "libCall", fn, args, type: STRING, loc };
 }
 
 /** querystring.unescapeBuffer(s, decodeSpaces?): Node's scan of s into a

@@ -71,6 +71,7 @@ import {
   packageImportTarget,
   projectDeclarationSiblingOf,
   projectDtsRuntimeSibling,
+  registerPackageImportTwin,
   resolveBareModule,
   resolveNodeRuntimeModule,
   resolveProjectModule,
@@ -1531,6 +1532,14 @@ function entryPackageProgramRoots7(
     const target = resolveProjectModule(from, spec);
     if (
       target !== null &&
+      spec.startsWith("#") &&
+      program.getSourceFile(target)?.isDeclarationFile
+    ) {
+      const sibling = registerPackageImportTwin(from, spec, target);
+      if (sibling !== null) return program.getSourceFile(sibling) === undefined ? sibling : null;
+    }
+    if (
+      target !== null &&
       (belongsToEntry(target) ||
         npmStaticPackageOfPath(target) !== null ||
         isSourcePackagePath(target)) &&
@@ -1579,6 +1588,7 @@ function entryPackageProgramRoots7(
     if (sf.isDeclarationFile) continue;
     for (const specifier of sf.imports) {
       if (!ts.isStringLiteralLike(specifier)) continue;
+      if (specifier.text.startsWith("#") && erasedSpecifier(specifier)) continue;
       const root = rootOf(sf.fileName, specifier.text, moduleSpecifierKind7(specifier));
       if (root !== null) roots.add(root);
     }

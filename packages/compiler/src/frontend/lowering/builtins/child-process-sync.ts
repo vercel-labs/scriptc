@@ -1,6 +1,6 @@
 import { keyedHelperName } from "../stable-names.js";
 import { knownBufEncoding } from "../containers/bytes.js";
-import { lowerOptionalEnvOption, recordToEnvPairs } from "./environment.js";
+import { lowerOptionalEnvOption } from "./environment.js";
 import {
   armedMaxBuffer,
   type ChildEvalStep,
@@ -143,7 +143,7 @@ export function lowerExecSyncCall(
   let encoding: IrExpr | null = null;
   // A conditional env spread (`...(c ? { env: ... } : {})`): the call
   // itself splits into a ternary of the two env-nesses at the tail.
-  let condEnvSpread: { cond: IrExpr; pairs: IrExpr; whenTrue: boolean } | null = null;
+  let condEnvSpread: { cond: IrExpr; has: IrExpr; pairs: IrExpr; whenTrue: boolean } | null = null;
   // The value of a member the launch does not read (`windowsHide`,
   // execSync's `shell`) whose evaluation can be observed (a call, a
   // getter) is a step of its own: with one, the command, the arguments
@@ -277,9 +277,24 @@ export function lowerExecSyncCall(
           cs.props[0]!.name.text === "env" &&
           ts.isPropertyAssignment(cs.props[0]!)
         ) {
+          // The carried arm's value may be absent too: the spread still
+          // sets `env`, so Node's `!options.env` reads the value.
+          const carried = lowerOptionalEnvOption(
+            lowerer,
+            (cs.props[0] as ts.PropertyAssignment).initializer,
+            loc,
+          );
+          if (carried === null) {
+            lowerer.noLowering(
+              `${shell ? "execSync" : "execFileSync"} with this env option`,
+              (cs.props[0] as ts.PropertyAssignment).initializer,
+              "pass a string-keyed object (spread process.env or build a Record<string, string>), or an optional parameter of one",
+            );
+          }
           condEnvSpread = {
             cond: lowerer.lowerCondition(cs.cond),
-            pairs: recordToEnvPairs(lowerer, (cs.props[0] as ts.PropertyAssignment).initializer),
+            has: carried.hasEnv,
+            pairs: carried.envPairs,
             whenTrue: cs.whenTrue,
           };
           optionSteps.push(6, 7);
@@ -824,7 +839,7 @@ export function lowerExecSyncCall(
     // between the arms and only the taken arm evaluates, so each still
     // runs exactly once; the env pairs build only in their own arm
     // (where the condition's narrowing holds).
-    const withEnv = execCall(boolLit(true, loc), condEnvSpread.pairs);
+    const withEnv = execCall(condEnvSpread.has, condEnvSpread.pairs);
     const without = execCall(hasEnv, envPairs);
     return {
       kind: "ternary",

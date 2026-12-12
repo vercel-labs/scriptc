@@ -90,6 +90,7 @@ const COPY_PREFIXES: readonly (readonly [string, WidthCopyKind])[] = [
   [`${COPY_HELPERS.clsWidth}.`, "clsWidth"],
   [`${COPY_HELPERS.arr}.`, "arr"],
   [`${COPY_HELPERS.tupleArr}.`, "tupleArr"],
+  [`${COPY_HELPERS.builtinMembers}.`, "objWidth"],
 ];
 
 /** Helpers that only route their argument to copy helpers: the copies

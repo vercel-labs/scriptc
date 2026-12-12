@@ -3090,15 +3090,17 @@ export function lowerToNumberArguments(
 /** An argument a ToNumber site lowers: its evaluated value and the
  * conversion that makes it a number (null when the value already is one).
  * `runsCode`: the conversion can call program code. `spread`: the value is
- * a spread's array (lowerToNumberArguments' `lowerOther`). */
-interface NumberOperand {
+ * a spread's array (lowerToNumberArguments' `lowerOther`). A site that must
+ * convert after the other arguments have evaluated stages `value` and
+ * applies `convert` to the staged local's read. */
+export interface NumberOperand {
   value: IrExpr;
   convert: ((value: IrExpr) => IrExpr) | null;
   runsCode: boolean;
   spread?: boolean;
 }
 
-function numberOperand(lowerer: Lowerer, node: ts.Expression): NumberOperand {
+export function numberOperand(lowerer: Lowerer, node: ts.Expression): NumberOperand {
   let inner = node;
   while (ts.isParenthesizedExpression(inner)) inner = inner.expression;
   const loc = locOf(inner);

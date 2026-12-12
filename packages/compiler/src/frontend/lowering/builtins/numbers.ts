@@ -2,10 +2,19 @@ import * as ts from "../../ts7/adapter.js";
 import { type Lowerer, own } from "../lowerer.js";
 import { lowerCheckedPredicateValue } from "../lower-builtin-values.js";
 import { isJsSourceFile, locOf } from "../../program.js";
-import { BOOL, F64, STRING, type IrExpr, type IrLibFn, type SrcLoc } from "../../../ir/ir.js";
-import { boolLit } from "../../../ir/build.js";
+import {
+  BOOL,
+  F64,
+  STRING,
+  type IrExpr,
+  type IrLibFn,
+  type IrStmt,
+  type SrcLoc,
+} from "../../../ir/ir.js";
+import { boolLit, varRef } from "../../../ir/build.js";
 import { lowerBuiltinValuePreservingUndefined, lowerOptionalNumberPredicate } from "./arguments.js";
 import { tryLowerExpression } from "../expressions/try-lower-expression.js";
+import { numberOperand } from "../lower-exprs.js";
 import { lowerStaticNumberGlobal } from "../lower-calls.js";
 import { isUnitType, type IrType } from "../../../ir/ir.js";
 
@@ -135,20 +144,78 @@ export function lowerNumberStaticCall(
     // over a JavaScript dictionary read): the parsers' own ToString,
     // exactly the global parseFloat's dyn form.
     if (probed?.type.kind === "dyn") {
-      const text: IrExpr = {
+      const text = (value: IrExpr): IrExpr => ({
         kind: "libCall",
         fn: "dyn.toStringCoerce",
-        args: [probed],
+        args: [value],
         type: STRING,
         loc,
-      };
+      });
       if (member === "parseFloat")
-        return { kind: "libCall", fn: "num.parseFloat", args: [text], type: F64, loc };
+        return { kind: "libCall", fn: "num.parseFloat", args: [text(probed)], type: F64, loc };
       const radixNode = call.arguments.nodes[1];
-      const radix: IrExpr = radixNode
-        ? lowerer.lowerExprExpecting(radixNode, F64)
-        : { kind: "numLit", value: 0, type: F64, loc };
-      return { kind: "libCall", fn: "num.parseInt", args: [text, radix], type: F64, loc };
+      if (radixNode === undefined)
+        return {
+          kind: "libCall",
+          fn: "num.parseInt",
+          args: [text(probed), { kind: "numLit", value: 0, type: F64, loc }],
+          type: F64,
+          loc,
+        };
+      // parseInt converts the text with ToString and then the radix with
+      // ToNumber (the runtime's parse applies ToInt32 to that number), but
+      // Node evaluates BOTH arguments before either conversion: the radix
+      // expression's side effects run before the text's ToString, whose
+      // valueOf/toString hooks run program code. The radix converts with the
+      // same ToNumber a number argument takes, so a radix the call site did
+      // not pin down to a number (a dynamic value, a string, a boolean, a
+      // union) coerces as it does in Node instead of being refused.
+      const radix = numberOperand(lowerer, radixNode);
+      const toRadix = (value: IrExpr): IrExpr => radix.convert?.(value) ?? value;
+      // A literal rewrites to the same value however long the parse waits, so
+      // it needs no staging and the arguments keep the IR they always had.
+      if (
+        radix.value.kind === "numLit" ||
+        radix.value.kind === "strLit" ||
+        radix.value.kind === "boolLit" ||
+        radix.value.kind === "unitLit"
+      )
+        return {
+          kind: "libCall",
+          fn: "num.parseInt",
+          args: [text(probed), toRadix(radix.value)],
+          type: F64,
+          loc,
+        };
+      // Both arguments evaluate left to right into hidden locals, then the
+      // parser converts them in its own order.
+      const textSlot = lowerer.declareHiddenLocal("%parseIntText", probed.type);
+      const radixSlot = lowerer.declareHiddenLocal("%parseIntRadix", radix.value.type);
+      const stmts: IrStmt[] = [
+        {
+          kind: "varDecl",
+          localId: textSlot.id,
+          init: probed,
+          loc: locOf(call.arguments.nodes[0]!),
+        },
+        { kind: "varDecl", localId: radixSlot.id, init: radix.value, loc: locOf(radixNode) },
+      ];
+      return {
+        kind: "seqExpr",
+        stmts,
+        result: {
+          kind: "libCall",
+          fn: "num.parseInt",
+          args: [
+            text(varRef(textSlot.id, textSlot.type, loc)),
+            toRadix(varRef(radixSlot.id, radixSlot.type, loc)),
+          ],
+          type: F64,
+          loc,
+        },
+        type: F64,
+        loc,
+      };
     }
     // JavaScript whose argument does not lower on its own (zod's
     // `Number.parseInt(val.toFixed(n).replace(".", ""))` over an untyped

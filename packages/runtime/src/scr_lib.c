@@ -18,6 +18,7 @@
 #include "scr_runtime.h"
 #include "scr_system_errors.h"
 #include "scr_dir_private.h"
+#include "scr_stdin_mode_private.h"
 
 #include <ctype.h>
 #ifdef SCR_WORKERS
@@ -57,8 +58,7 @@ static void scr_process_mask_init(void);
  * throughout.
  * What has NO arm yet is stubbed honestly at its seam: process.kill and
  * getuid/getgid (needs-design: OpenProcess/TerminateProcess vs Node's
- * uv_kill; no uids exist on Windows — Node omits the members there),
- * setRawMode's raw arm (mechanical: SetConsoleMode).
+ * uv_kill; no uids exist on Windows — Node omits the members there).
  * os.networkInterfaces HAS its arm: GetAdaptersAddresses below, libuv's
  * exact row selection. */
 #include <direct.h>  /* _mkdir */
@@ -7961,6 +7961,27 @@ bool scr_process_stdin_raw(void) { return scr_stdin_raw; }
 static SCR_TL DWORD scr_stdin_cooked;
 static SCR_TL bool scr_stdin_cooked_saved = false;
 
+/* libuv defines these for SDKs that predate Windows 10; the mingw-w64
+ * headers this runtime builds against may or may not. */
+#ifndef ENABLE_VIRTUAL_TERMINAL_INPUT
+#define ENABLE_VIRTUAL_TERMINAL_INPUT 0x0200
+#endif
+
+/* scr_stdin_mode_private.h carries wincon.h's flag values so the mode
+ * decision can be checked on any host; the SDK's names must agree. */
+_Static_assert(SCR_STDIN_CONSOLE_PROCESSED_INPUT == ENABLE_PROCESSED_INPUT,
+               "ENABLE_PROCESSED_INPUT value");
+_Static_assert(SCR_STDIN_CONSOLE_LINE_INPUT == ENABLE_LINE_INPUT, "ENABLE_LINE_INPUT value");
+_Static_assert(SCR_STDIN_CONSOLE_ECHO_INPUT == ENABLE_ECHO_INPUT, "ENABLE_ECHO_INPUT value");
+_Static_assert(SCR_STDIN_CONSOLE_WINDOW_INPUT == ENABLE_WINDOW_INPUT, "ENABLE_WINDOW_INPUT value");
+_Static_assert(SCR_STDIN_CONSOLE_VIRTUAL_TERMINAL_INPUT == ENABLE_VIRTUAL_TERMINAL_INPUT,
+               "ENABLE_VIRTUAL_TERMINAL_INPUT value");
+
+/* SetConsoleMode with scr_stdin_console_apply's shape. */
+static bool scr_stdin_console_set(void *handle, unsigned mode) {
+  return SetConsoleMode((HANDLE)handle, (DWORD)mode) != 0;
+}
+
 /* The entry mode comes back when the process ends, not only when raw mode
  * is left explicitly: libuv's uv_tty_reset_mode, which Node runs from its
  * teardown, restores the mode a terminal was in when it first entered raw
@@ -7983,21 +8004,21 @@ void scr_process_stdin_set_raw_mode(bool raw) {
     return;
   }
   scr_stdin_raw = raw;
-  /* libuv's uv_tty_set_mode(UV_TTY_MODE_RAW) console half: drop line
-   * buffering, echo, and Ctrl-C cooking; restore the entry mode on the
-   * way back — the termios save/restore shape, translated. */
   HANDLE h = (HANDLE)_get_osfhandle(0);
   DWORD mode;
   if (h == INVALID_HANDLE_VALUE || !GetConsoleMode(h, &mode)) return;
+  /* libuv's uv_tty_set_mode: raw mode assigns ENABLE_WINDOW_INPUT and
+   * ENABLE_VIRTUAL_TERMINAL_INPUT (retried without the VT flag on consoles
+   * that reject it), and setRawMode(false) assigns the cooked trio. The
+   * mode read here only becomes the entry mode restored at exit. */
   if (raw) {
     if (!scr_stdin_cooked_saved) {
       scr_stdin_cooked = mode;
       scr_stdin_cooked_saved = true;
     }
-    mode &= ~(DWORD)(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT);
-    (void)SetConsoleMode(h, mode);
+    (void)scr_stdin_console_apply(scr_stdin_console_set, h, true);
   } else if (scr_stdin_cooked_saved) {
-    (void)SetConsoleMode(h, scr_stdin_cooked);
+    (void)scr_stdin_console_apply(scr_stdin_console_set, h, false);
   }
 }
 #elif defined(__wasi__)

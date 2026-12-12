@@ -6,6 +6,8 @@ All notable changes to scriptc will be documented in this file.
 
 - **TypeScript parity:**
   - An enum declared in the `.d.mts`, `.d.ts` or `.d.cts` beside the JavaScript module that implements it is typed from its declaration and read from that module at run time: `proto.History.Kind.FULL` through an exported `declare namespace` answers the value the module exports instead of compiling to `ReferenceError: Kind is not defined`, and the enum object reads as a value (`Object.values`, a parameter, a binding), as it does under Node. The enum must be declared in that companion itself and reachable through a binding the module exports as a value, whether the declaration carries `export` or the name reaches an export list (`export { listed }`); a namespace the module names `global` is an ordinary export, while a `declare global` augmentation is not part of the module's exports, and a companion that only re-exports the declaration from a types-only file does not route the read.
+- **Diagnostics:**
+  - A `null` or `undefined` placeholder asserted through `unknown` or `any` to a class, record or array type (`model: null as unknown as Model`) is refused at build time with `SC2017`, which names the cast, instead of building a program that throws `TypeError: null is not representable in a 'Model' slot` where it stores the value. A slot that holds the unit, such as a `Model | null` parameter or a value nothing stores, keeps the placeholder as Node does.
 
 <!-- release:start -->
 

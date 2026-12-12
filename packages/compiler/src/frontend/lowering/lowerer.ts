@@ -134,6 +134,7 @@ import { guardedDeferredFences, type GuardedDeferredFence } from "../../ir/defer
 import {
   absentDefaultStopDiag,
   castThroughUnknownDiag,
+  unitPlaceholderDiag,
   deferredRefusalDiag,
   strandedInstanceArmDiag,
   guardedDeferredFenceDiag,
@@ -4264,6 +4265,11 @@ export class Lowerer {
    * (`x as T` keeps x's representation): a slot that no ordinary
    * conversion reaches converts them as asserted (assertedConversion). */
   readonly assertedValues = new Map<IrExpr, IrType>();
+  /** `null` or `undefined` values a double assertion produced (`null as
+   * unknown as Model`), with that assertion: a class, record or array slot
+   * refuses the cast by name (SC2017) instead of trapping when the value is
+   * stored, which Node would not. */
+  readonly unitPlaceholders = new Map<IrExpr, ts.AsExpression | ts.TypeAssertion>();
   /** Non-null while an IMPLICIT-ANY instance body lowers (npm-static JS;
    * see generic-functions.ts): bound param symbol →
    * the call site's checker type, consulted by typeOf for identifier
@@ -6026,11 +6032,10 @@ export class Lowerer {
    * the hidden cursor holding THIS iteration's position (registered while
    * the loop body lowers; the property path serves `m.index` as
    * idxs[cur] — computed only at an actual read, so a drain row is never
-   * touched for bodies that ignore it). The context keeps these hidden
-   * locals out of nested functions. */
+   * touched for bodies that ignore it). */
   readonly matchAllIndexBindings = new Map<
     ts.Symbol,
-    { idxsLocalId: string; curLocalId: string; ctx: FnCtx }
+    { idxsLocalId: string; curLocalId: string }
   >();
   /** STORED matchAll drains: `const rows = s.matchAll(re)` lowers through
    * matchAllInto with a hidden companion index array, registered here so a
@@ -7819,6 +7824,7 @@ export class Lowerer {
     "structuredCloneReadCounts",
     // state of the unit being lowered
     "assertedValues",
+    "unitPlaceholders",
     "timeValueDateLocals",
     "speculatedClosures",
     "fsPathPlans",
@@ -22354,7 +22360,29 @@ export class Lowerer {
         // sight — the flow compiles to the catchable TypeError, where
         // Node lets the impossible value ride until (unless) it is used.
         const trap = this.strandedUnitTrap(expr, expected, expr.loc);
-        if (trap) return trap;
+        if (trap) {
+          // A placeholder the program wrote on purpose (`model: null as
+          // unknown as Model`, assigned before its first read) would trap
+          // where Node runs on: the build names the cast instead. Only the
+          // layout slots (a class, record or array) the placeholder idiom
+          // reserves; a primitive slot keeps the trap.
+          const placeholder = this.unitPlaceholders.get(expr);
+          if (
+            placeholder &&
+            (expected.kind === "object" || expected.kind === "record" || expected.kind === "array")
+          ) {
+            this.pushDiag(
+              unitPlaceholderDiag(
+                ts.getTextOfNode(placeholder),
+                expr.type.kind === "nullT" ? "null" : "undefined",
+                ts.getTextOfNode(placeholder.type),
+                locOf(placeholder),
+              ),
+            );
+            throw new PoisonError();
+          }
+          return trap;
+        }
       }
       return expr;
     }

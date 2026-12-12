@@ -489,6 +489,27 @@ export function castThroughUnknownDiag(
   };
 }
 
+/** SC2017 — `null` or `undefined` asserted through `unknown` or `any` to a
+ * type whose slot cannot hold it (`model: null as unknown as Model`, a
+ * placeholder the program assigns before its first read). Node erases both
+ * assertions and keeps the unit until a use fails on it; a compiled slot of
+ * a class, record or array type has no null or undefined to store, so the
+ * build refuses the cast by name instead of throwing where the value is
+ * stored. */
+export function unitPlaceholderDiag(
+  cast: string,
+  unit: "null" | "undefined",
+  to: string,
+  loc: SrcLoc,
+): ScrDiagnostic {
+  return {
+    code: "SC2017",
+    message: `'${cast}' puts ${unit} in a '${to}' slot, which cannot hold ${unit} in a compiled program: Node erases both assertions and keeps ${unit} until a use fails on it`,
+    loc,
+    hint: `type the slot as '${to} | ${unit}' and read it with a non-null assertion (\`slot!\`), or create the value where the slot is declared; a class field declared '${to}' with a definite assignment assertion (\`field!: ${to}\`) can also be assigned later`,
+  };
+}
+
 /** SC6013 — a statement writes a member that the program added to the
  * library Promise type (`Promise<T> & { status?: ... }`, an interface that
  * extends Promise). Node adds the member to the promise object. A compiled

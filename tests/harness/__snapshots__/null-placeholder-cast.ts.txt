@@ -1,0 +1,62 @@
+null-placeholder-cast.ts:17:10 - error SC2017: 'null as unknown as Model' puts null in a 'Model' slot, which cannot hold null in a compiled program: Node erases both assertions and keeps null until a use fails on it
+
+  16 | const player = {
+  17 |   model: null as unknown as Model,
+     |          ^~~~~~~~~~~~~~~~~~~~~~~~
+  18 |   health: 100,
+
+  hint: type the slot as 'Model | null' and read it with a non-null assertion (`slot!`), or create the value where the slot is declared; a class field declared 'Model' with a definite assignment assertion (`field!: Model`) can also be assigned later
+
+null-placeholder-cast.ts:28:24 - error SC2017: 'undefined as unknown as Model' puts undefined in a 'Model' slot, which cannot hold undefined in a compiled program: Node erases both assertions and keeps undefined until a use fails on it
+
+  27 | // assertion, a variable, a class field, a record and an array slot.
+  28 | const actor = { model: undefined as unknown as Model };
+     |                        ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+  29 | const other = { model: null as any as Model };
+
+  hint: type the slot as 'Model | undefined' and read it with a non-null assertion (`slot!`), or create the value where the slot is declared; a class field declared 'Model' with a definite assignment assertion (`field!: Model`) can also be assigned later
+
+null-placeholder-cast.ts:29:24 - error SC2017: 'null as any as Model' puts null in a 'Model' slot, which cannot hold null in a compiled program: Node erases both assertions and keeps null until a use fails on it
+
+  28 | const actor = { model: undefined as unknown as Model };
+  29 | const other = { model: null as any as Model };
+     |                        ^~~~~~~~~~~~~~~~~~~~
+  30 | let later: Model = <Model>(<unknown>null);
+
+  hint: type the slot as 'Model | null' and read it with a non-null assertion (`slot!`), or create the value where the slot is declared; a class field declared 'Model' with a definite assignment assertion (`field!: Model`) can also be assigned later
+
+null-placeholder-cast.ts:30:20 - error SC2017: '<Model>(<unknown>null)' puts null in a 'Model' slot, which cannot hold null in a compiled program: Node erases both assertions and keeps null until a use fails on it
+
+  29 | const other = { model: null as any as Model };
+  30 | let later: Model = <Model>(<unknown>null);
+     |                    ^~~~~~~~~~~~~~~~~~~~~~
+  31 | class Scene {
+
+  hint: type the slot as 'Model | null' and read it with a non-null assertion (`slot!`), or create the value where the slot is declared; a class field declared 'Model' with a definite assignment assertion (`field!: Model`) can also be assigned later
+
+null-placeholder-cast.ts:32:19 - error SC2017: 'null as unknown as Model' puts null in a 'Model' slot, which cannot hold null in a compiled program: Node erases both assertions and keeps null until a use fails on it
+
+  31 | class Scene {
+  32 |   camera: Model = null as unknown as Model;
+     |                   ^~~~~~~~~~~~~~~~~~~~~~~~
+  33 | }
+
+  hint: type the slot as 'Model | null' and read it with a non-null assertion (`slot!`), or create the value where the slot is declared; a class field declared 'Model' with a definite assignment assertion (`field!: Model`) can also be assigned later
+
+null-placeholder-cast.ts:34:22 - error SC2017: 'null as unknown as Point' puts null in a 'Point' slot, which cannot hold null in a compiled program: Node erases both assertions and keeps null until a use fails on it
+
+  33 | }
+  34 | const origin = { at: null as unknown as Point };
+     |                      ^~~~~~~~~~~~~~~~~~~~~~~~
+  35 | const points: Point[] = undefined as unknown as Point[];
+
+  hint: type the slot as 'Point | null' and read it with a non-null assertion (`slot!`), or create the value where the slot is declared; a class field declared 'Point' with a definite assignment assertion (`field!: Point`) can also be assigned later
+
+null-placeholder-cast.ts:35:25 - error SC2017: 'undefined as unknown as Point[]' puts undefined in a 'Point[]' slot, which cannot hold undefined in a compiled program: Node erases both assertions and keeps undefined until a use fails on it
+
+  34 | const origin = { at: null as unknown as Point };
+  35 | const points: Point[] = undefined as unknown as Point[];
+     |                         ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+  36 | console.log(actor, other, later, new Scene(), origin, points);
+
+  hint: type the slot as 'Point[] | undefined' and read it with a non-null assertion (`slot!`), or create the value where the slot is declared; a class field declared 'Point[]' with a definite assignment assertion (`field!: Point[]`) can also be assigned later

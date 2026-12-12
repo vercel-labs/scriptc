@@ -13,3 +13,6 @@
   A function that reads `arguments.length` can be stored where a variadic function type is expected: the count is the number of arguments each call passes.
   In a function expression written where a callback or listener is expected, `arguments.length` is the number of parameters that slot's function type declares.
   Handed where no function type is expected (an `any` or `unknown` slot, a JavaScript module's function, `Reflect.apply`), such a function expression is refused with `SC1090`.
+  A `null` or `undefined` asserted through `unknown` or `any` to a class, record, or array type, such as `model: null as unknown as Model` as a placeholder the program assigns before its first read, is refused with `SC2017`: the compiled slot cannot hold the unit that Node.js keeps until a use fails on it.
+  Type the slot with the unit (`Model | null`) and read it with a non-null assertion, or declare a class field with a definite assignment assertion (`camera!: Model`).
+  Where the slot already holds the unit, such as a `Model | null` parameter, the placeholder passes on as in Node.js.

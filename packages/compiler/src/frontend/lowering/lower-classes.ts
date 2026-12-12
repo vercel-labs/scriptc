@@ -316,6 +316,7 @@ import {
 } from "./class-method-values.js";
 import { identifierReadSymbol } from "./surfaces.js";
 import { classStaticsSubtreeReadable } from "./class-static-tables.js";
+import { staticFieldReadValue } from "./static-own-properties.js";
 
 export function returnsOnlyThis(member: ts.MethodDeclaration): boolean {
   const body = member.body;
@@ -8421,7 +8422,7 @@ export function lowerStaticSuperRead(
   }
   const found = accessor ? null : findStaticOn(lowerer, context.base, name);
   if (found?.field !== undefined)
-    return { kind: "varRef", localId: found.field.globalId, type: found.field.type, loc };
+    return staticFieldReadValue(lowerer, context.base, name, found, loc);
   lowerer.unsupported(
     "SC1090",
     expr,
@@ -8981,12 +8982,7 @@ export function lowerClassStaticRead(
     if (viaGetter) return viaGetter;
   }
   if (found?.field !== undefined) {
-    const value: IrExpr = {
-      kind: "varRef",
-      localId: found.field.globalId,
-      type: found.field.type,
-      loc,
-    };
+    const value = staticFieldReadValue(lowerer, info, name, found, loc);
     // A widened field holds the value the program wrote, which the
     // annotation does not describe; narrowing to the annotation would
     // convert it back.

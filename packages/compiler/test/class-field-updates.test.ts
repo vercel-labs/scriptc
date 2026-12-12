@@ -1,11 +1,12 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
-import { analyze } from "../src/index.js";
+import { analyze, compile, deserializeModule, validateModule } from "../src/index.js";
+import type { IrModule } from "../src/ir/ir.js";
 
 test.each(["Child.count++", "++Child.count", "Child.count--", "--Child.count"])(
-  "refuses inherited static updates: %s",
+  "updates an inherited static through a subclass name: %s",
   (update) => {
     const dir = mkdtempSync(join(tmpdir(), "scriptc-static-update-"));
     try {
@@ -16,11 +17,7 @@ test.each(["Child.count++", "++Child.count", "Child.count--", "--Child.count"])(
       );
       const { coverage } = analyze(entry);
       const diagnostics = [...coverage.diagnostics, ...(coverage.runtimeFences ?? [])];
-      expect(
-        diagnostics.filter(
-          (d) => d.code === "SC1090" && d.message.includes("assigning the inherited static"),
-        ).length,
-      ).toBe(2);
+      expect(diagnostics.filter((d) => d.code === "SC1090")).toEqual([]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -76,4 +73,77 @@ console.log(receiver.copy(new Item()).value);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+/** The validated IR module a TypeScript source lowers to. */
+async function compileIr(source: string): Promise<IrModule> {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-static-field-ir-"));
+  try {
+    const entry = join(dir, "main.ts");
+    const output = join(dir, "main.ir.json");
+    writeFileSync(entry, source);
+    const result = await compile(entry, { outDir: dir, outPath: output, outputKind: "ir" });
+    if (!result.ok)
+      throw new Error(result.diagnostics.map((item) => `${item.code}: ${item.message}`).join("\n"));
+    const module: IrModule = deserializeModule(readFileSync(output, "utf8"));
+    expect(validateModule(module)).toEqual([]);
+    return module;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** The instance-of tests the static-read helper emits. */
+async function staticFieldReadBranches(source: string): Promise<string[]> {
+  const module = await compileIr(source);
+  const helper = module.functions.find((fn) => fn.name.startsWith("%class.identity:field:"));
+  expect(helper).toBeDefined();
+  const branches: string[] = [];
+  const walk = (value: unknown): void => {
+    if (value === null || typeof value !== "object") return;
+    if (Array.isArray(value)) {
+      for (const item of value) walk(item);
+      return;
+    }
+    const node = value as Record<string, unknown>;
+    if (node["kind"] === "instanceOf" && typeof node["className"] === "string")
+      branches.push(node["className"]);
+    for (const child of Object.values(node)) walk(child);
+  };
+  for (const stmt of helper!.body) walk(stmt);
+  return branches;
+}
+
+test("a static read through a constructor with no own-property update has no branch", async () => {
+  const branches = await staticFieldReadBranches(`
+class Base { static table = "base"; }
+class Child extends Base {}
+class Leaf extends Child {}
+const leaf: Base = new Leaf();
+console.log((leaf.constructor as typeof Base).table);
+`);
+  expect(branches).toEqual([]);
+});
+
+test("a static read branches only where an own-property update changes the answer", async () => {
+  const branches = await staticFieldReadBranches(`
+class Base { static table = 1; }
+class Updated extends Base {}
+class Plain extends Base {}
+Updated.table++;
+const plain: Base = new Plain();
+const updated: Base = new Updated();
+console.log((plain.constructor as typeof Base).table, (updated.constructor as typeof Base).table);
+`);
+  expect(branches.map((name) => name.replace(/^%m\d+\./, ""))).toEqual(["Updated"]);
+});
+
+test("a unary minus read creates no static own-property storage", async () => {
+  const module = await compileIr(`
+class Base { static count = 1; }
+class Sub extends Base {}
+console.log(-Sub.count, Sub.count);
+`);
+  const own = (module.globals ?? []).filter((global) => global.id.includes("%own:"));
+  expect(own).toEqual([]);
 });

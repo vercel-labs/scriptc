@@ -64,6 +64,7 @@ import {
   staticMethodFunctionFor,
   type ClassInfo,
 } from "./lower-classes.js";
+import { staticFieldReadValue, staticOwnMayExist } from "./static-own-properties.js";
 
 const PREFIX = "%class.identity:";
 
@@ -352,6 +353,20 @@ function staticFieldPlan(
   return type === null ? null : { type };
 }
 
+/** The class whose own property a static read of `name` through `c` answers
+ * first: `c`, or the nearest class between it and the declarer that an
+ * update gave one, and the declarer when none has. */
+function staticReadOwner(
+  lowerer: Lowerer,
+  c: ClassInfo,
+  name: string,
+  declarer: ClassInfo,
+): ClassInfo {
+  for (let owner: ClassInfo | null = c; owner !== null && owner !== declarer; owner = owner.base)
+    if (staticOwnMayExist(lowerer, owner, name)) return owner;
+  return declarer;
+}
+
 /** The static method `member` as each class of `info`'s subtree resolves
  * it: one signature for all of them, or the reason there is none. */
 function staticCallPlan(
@@ -413,17 +428,21 @@ function staticCallPlan(
   return plan;
 }
 
+/** The class whose class object instances of `info`'s class have: every
+ * instantiation of a generic class is one class object with its family in
+ * JavaScript, so the instances of all of them answer the family. */
+function classObjectOf(info: ClassInfo): ClassInfo {
+  return info.genericInstance?.family ?? info;
+}
+
 /** The class object of `info` as a checked-dynamic value. */
 function classValueOf(lowerer: Lowerer, info: ClassInfo, refuse: Refuse): IrExpr {
-  if (info.genericInstance)
-    refuse(
-      `the constructor of an instance of the generic class '${displayName(info)}' as a value (its instantiations are one class in JavaScript; reading its '.name' compiles)`,
-    );
   if (info.localClass)
     refuse(
       `the constructor of an instance of the function-local class '${displayName(info)}' as a value (reading its '.name' compiles)`,
     );
-  return lowerer.coerceToExpected(lowerer.classValueRef(info, info.decl!), DYN);
+  const object = classObjectOf(info);
+  return lowerer.coerceToExpected(lowerer.classValueRef(object, object.decl!), DYN);
 }
 
 /** The body of the helper `fn` for `spec`, from the class graph as it
@@ -589,8 +608,8 @@ function helperBody(lowerer: Lowerer, fn: IrFunction, spec: HelperSpec, refuse: 
           loc,
         }),
         selectByClass(lowerer, info, self, type, loc, (c) => ({
-          key: c === target ? "1" : "0",
-          make: () => boolLit(c === target, loc),
+          key: classObjectOf(c) === target ? "1" : "0",
+          make: () => boolLit(classObjectOf(c) === target, loc),
         })),
       );
     }
@@ -610,20 +629,21 @@ function helperBody(lowerer: Lowerer, fn: IrFunction, spec: HelperSpec, refuse: 
         selectByClass(lowerer, info, self, type, loc, (c) => ({
           key: c.def.name,
           make: () => {
-            if (c.genericInstance || c.localClass || c.generic)
+            if (c.localClass)
               refuse(
-                `binding the constructor of a '${displayName(c)}' instance as a class value (generic and function-local classes have no single class object)`,
+                `binding the constructor of a '${displayName(c)}' instance as a class value (a function-local class has no single class object)`,
               );
-            if (c !== target && !lowerer.isSubclassOf(c.def.name, target.def.name))
+            const object = classObjectOf(c);
+            if (object !== target && !lowerer.isSubclassOf(object.def.name, target.def.name))
               refuse(
-                `asserting the constructor of a '${displayName(info)}' instance as 'typeof ${displayName(target)}' (the class '${displayName(c)}' does not extend it)`,
+                `asserting the constructor of a '${displayName(info)}' instance as 'typeof ${displayName(target)}' (the class '${displayName(object)}' does not extend it)`,
               );
-            if (c !== target && !lowerer.ctorAbiEquals(c, target))
+            if (object !== target && !lowerer.ctorAbiEquals(object, target))
               refuse(
-                `binding the constructor of a '${displayName(info)}' instance as 'typeof ${displayName(target)}' (the subclass '${displayName(c)}' takes different constructor arguments, so the bound value could not construct through that type; read the static through the assertion directly instead)`,
+                `binding the constructor of a '${displayName(info)}' instance as 'typeof ${displayName(target)}' (the subclass '${displayName(object)}' takes different constructor arguments, so the bound value could not construct through that type; read the static through the assertion directly instead)`,
               );
-            const ref = lowerer.classValueRef(c, c.decl!);
-            return c === target ? ref : { kind: "upcast", value: ref, type, loc };
+            const ref = lowerer.classValueRef(object, object.decl!);
+            return object === target ? ref : { kind: "upcast", value: ref, type, loc };
           },
         })),
       );
@@ -642,8 +662,15 @@ function helperBody(lowerer: Lowerer, fn: IrFunction, spec: HelperSpec, refuse: 
         selectByClass(lowerer, info, self, type, loc, (c) => {
           const found = findStaticOn(lowerer, c, member)!;
           return {
-            key: found.declarer.def.name,
-            make: () => varRef(found.field!.globalId, found.field!.type, loc),
+            key: staticReadOwner(lowerer, c, member, found.declarer).def.name,
+            make: () =>
+              staticFieldReadValue(
+                lowerer,
+                c,
+                member,
+                { declarer: found.declarer, field: found.field! },
+                loc,
+              ),
           };
         }),
       );
@@ -999,7 +1026,7 @@ export function lowerInstanceConstructorIs(
   const ctor = instanceConstructorOf(lowerer, side);
   if (!ctor) return null;
   const target = exactClassOfReceiver(lowerer, withoutParenthesesTypeWrappers(other));
-  if (!target || target.generic || !target.decl) return null;
+  if (!target || !target.decl) return null;
   // A function-local class is a new class object at each evaluation of its
   // enclosing body, but the compiled class identity is one declaration: the
   // selection would answer for the declaration and compare an instance of
@@ -1035,6 +1062,12 @@ export function lowerInstanceConstructorNew(
   const typed = instanceConstructorOf(lowerer, expr.expression);
   if (typed) {
     const recv = lowerReceiver(lowerer, typed);
+    if (recv.info.genericInstance)
+      lowerer.unsupported(
+        "SC1090",
+        expr,
+        `constructing through the constructor of a '${displayName(recv.info)}' instance (a generic class's instantiations share no single constructor to call)`,
+      );
     const fn = helperFor(lowerer, expr, { kind: "value", info: recv.info, extra: "" }, [], DYN);
     const local = lowerer.declareHiddenLocal("%constructorReceiver", DYN);
     const result = checkedClassConstruction(

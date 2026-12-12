@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/10014-readonly-tuple-nested.ts"
+ ],
+ "diags": []
+}

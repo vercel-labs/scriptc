@@ -571,6 +571,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         emitter.emitStringSelfConcatAssign(s.localId, self.left, self.suffix, false);
         break;
       }
+      if (emitter.emitMovedJsSelfAdd(s.localId, s.value)) break;
       const b = emitter.binding(s.localId);
       if (
         emitter.walkBorrows.has(s.localId) &&

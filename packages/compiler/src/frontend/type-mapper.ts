@@ -3922,6 +3922,7 @@ export function isFetchHandleType(
 const FETCH_HOST_OBJECT_TYPE_SET: ReadonlySet<string> = new Set(FETCH_HOST_OBJECT_TYPES);
 const DOM_CHECKED_DYN_TYPE_SET: ReadonlySet<string> = new Set(DOM_CHECKED_DYN_TYPES);
 const STDLIB_DYN_HOST_OBJECT_NAMES: ReadonlySet<string> = new Set([
+  "ArrayBuffer",
   "BlockList",
   "BoundSocket",
   "Console",
@@ -3944,6 +3945,7 @@ const STDLIB_DYN_HOST_OBJECT_NAMES: ReadonlySet<string> = new Set([
   "Segments",
   "Session",
   "SetIterator",
+  "SharedArrayBuffer",
   "SlidingWindowHistogram",
   "SocketAddress",
   "SQLTagStore",

@@ -556,6 +556,8 @@ describe("isDynHostObjectType", () => {
         "declare const histogram: perfHooks.RecordableHistogram;",
         "const mapIter = new Map<string, number>().values();",
         "const setIter = new Set<string>().values();",
+        "declare const arrayBuffer: ArrayBuffer;",
+        "declare const sharedArrayBuffer: SharedArrayBuffer;",
         "declare const reqInit: RequestInit;",
         "declare const resInit: ResponseInit;",
         "declare const readResult: ReadableStreamReadResult<Uint8Array>;",
@@ -571,7 +573,7 @@ describe("isDynHostObjectType", () => {
         "export {",
         "  reader, stream, writer, headers, response, controller, signal, blob, target,",
         "  keyObj, cipher, weakMap, resolver, port, wasmMem,",
-        "  numberFormat, segmenter, socketAddress, blockList, mimeType, db, stmt, sourceMap, histogram, mapIter, setIter,",
+        "  numberFormat, segmenter, socketAddress, blockList, mimeType, db, stmt, sourceMap, histogram, mapIter, setIter, arrayBuffer, sharedArrayBuffer,",
         "  reqInit, resInit, readResult, eventInit, numberFormatOpts, segmentData,",
         "  nodeReadable, nodeWritable, readerCtor, headersCtor, userReader, userClass,",
         "};",
@@ -626,6 +628,8 @@ describe("isDynHostObjectType", () => {
         "histogram",
         "mapIter",
         "setIter",
+        "arrayBuffer",
+        "sharedArrayBuffer",
       ]) {
         expect(isDynHostObjectType(types.get(host)!, ctx), host).toBe(true);
       }

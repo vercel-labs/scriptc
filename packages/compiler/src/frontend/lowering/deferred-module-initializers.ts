@@ -1,7 +1,9 @@
 import * as ts from "../ts7/adapter.js";
 import { everyStmtList } from "../../ir/traverse.js";
 import type { IrExpr, IrFunction, IrStmt, IrType } from "../../ir/ir.js";
-import { locOf } from "../program.js";
+import { isJsSourceFile, locOf } from "../program.js";
+import { extendsElementOf } from "../heritage-elements.js";
+import { programMayWriteGlobalName } from "./global-object-writes.js";
 import { npmStaticPackageOfPath } from "../npm-static.js";
 import type { Lowerer } from "./lowerer.js";
 import {
@@ -43,7 +45,11 @@ export class DeferredModuleInitializers {
       if (!ts.isIdentifier(declaration.name) || !declaration.initializer) return null;
       const symbol = lowerer.checker.getSymbolAtLocation(declaration.name);
       const global = symbol && lowerer.globalsBySymbol.get(symbol);
-      if (!global || !registryInitializer(lowerer, declaration.initializer, statement)) {
+      if (
+        !global ||
+        (!registryInitializer(lowerer, declaration.initializer, statement) &&
+          !inertStreamSubclass(lowerer, declaration.initializer))
+      ) {
         return null;
       }
       key = global.id;
@@ -430,6 +436,27 @@ function observesBinding(
   expr: IrExpr,
 ): expr is IrExpr & { kind: "varRef" | "incDec" | "assignExpr" } {
   return expr.kind === "varRef" || expr.kind === "incDec" || expr.kind === "assignExpr";
+}
+
+/** Defining the class reads the base, but does not run the constructor.
+ * Static blocks, fields, computed names and decorators stay eager. A read
+ * of the binding still lowers the original class at its source position. */
+function inertStreamSubclass(lowerer: Lowerer, expression: ts.Expression): boolean {
+  if (
+    !ts.isClassExpression(expression) ||
+    expression.name ||
+    expression.modifiers?.nodes.length ||
+    !isJsSourceFile(ts.getSourceFileOfNode(expression)) ||
+    !expression.members.nodes.every(ts.isConstructorDeclaration)
+  )
+    return false;
+  const base = extendsElementOf(expression)?.expression;
+  return (
+    base !== undefined &&
+    ts.isIdentifier(base) &&
+    lowerer.isStdlibGlobal(base, "TransformStream") &&
+    !programMayWriteGlobalName(lowerer, "TransformStream", base)
+  );
 }
 
 function registryInitializer(

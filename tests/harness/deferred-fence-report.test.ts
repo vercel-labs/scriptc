@@ -311,6 +311,32 @@ test("only a site in the try block of a try/catch of its own function is guarded
   ]);
 }, 300_000);
 
+test("an unobserved TransformStream subclass does not throw at module startup", async () => {
+  const source = `var Encode = class extends TransformStream {
+  constructor() {
+    super({ transform(value, controller) { controller.enqueue(String(value)); } });
+  }
+};
+function encode() { return new Encode(); }
+console.log("ready");
+`;
+  const cold = await build("stream-subclass-cold", "main.mjs", source);
+  expect(await run(cold)).toEqual(await node("main.mjs", source));
+
+  const reached = await build("stream-subclass-reached", "main.mjs", source + "encode();\n");
+  const eager = await build(
+    "stream-subclass-eager",
+    "main.mjs",
+    'var Encode = class extends TransformStream { static { console.log("effect"); } };\n',
+  );
+  for (const binary of [reached, eager]) {
+    const result = await run(binary);
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain("extending the built-in class 'TransformStream'");
+    expect(result.stderr).toContain("SC1090");
+  }
+}, 300_000);
+
 test("an uncaught deferred refusal is reported before the uncaught error", async () => {
   const binary = await build("uncaught", "main.js", `"use strict";\n/x/.compile("y");\n`);
   const result = await run(binary);

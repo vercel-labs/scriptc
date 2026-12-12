@@ -24,3 +24,13 @@ const fromArray = Uint8Array.from([1, 2, 3], (x: any) => x * 10);
 console.log("array", Array.from(fromArray).join(","));
 const fromString = Uint8Array.from("ab" as any, (c: any) => (c as string).charCodeAt(0));
 console.log("string", Array.from(fromString).join(","));
+
+// The indexed reads are LIVE: the mapper runs interleaved with the reads,
+// so a mapper that writes the source changes what the later indices read,
+// and indexed getters fire per read in order.
+const mutable: any = { length: 3, 0: 1, 1: 2, 2: 3 };
+const live = Uint8Array.from(mutable, (v: any, i: any) => {
+  if (i === 0) mutable[2] = 30;
+  return v;
+});
+console.log("live", Array.from(live).join(","));

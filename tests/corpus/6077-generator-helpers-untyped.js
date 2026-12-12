@@ -79,3 +79,15 @@ function first(it) { for (const x of it) return x; }
 console.log(first(count(3)), flush());
 function closeEarly(it) { it.next(); return it.return(); }
 console.log(closeEarly(count(3)), flush());
+
+function readMethods(it, missing) {
+  console.log(it.next === it?.next, typeof missing?.next !== "function", typeof missing?.map);
+  console.log(typeof missing?.return, it.return === it?.return);
+  try {
+    console.log(typeof missing.return);
+  } catch (error) {
+    console.log(error.name);
+  }
+}
+readMethods(count(1), undefined);
+readMethods(count(1), null);

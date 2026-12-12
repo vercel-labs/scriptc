@@ -52,7 +52,10 @@ export class GeneratorDynamicDispatch {
     { fn: IrFunction; source: Invoke; types: Set<string> }
   >();
   private readonly generated = new Set<IrFunction>();
-  private readonly properties = new Map<string, { fn: IrFunction; types: Set<string> }>();
+  private readonly properties = new Map<
+    string,
+    { method: string; fn: IrFunction; types: Set<string> }
+  >();
   /** Whether %main registers the next/return getters with the runtime. */
   private membersRegistered = false;
   /** The bodies still to rewrite; see FixpointWorklist. */
@@ -63,26 +66,29 @@ export class GeneratorDynamicDispatch {
    * that answers the method as a function value. `read` is the dyn read
    * whose fallback it keeps for other receivers. */
   private ensureProperty(lowerer: Lowerer, method: string, read: KeyGet): IrFunction {
-    const existing = this.properties.get(method);
+    const key = read.optional ? `${method}.optional` : method;
+    const existing = this.properties.get(key);
     if (existing) return existing.fn;
     const loc = read.loc;
     const fn: IrFunction = {
-      name: `%dyn.generator.get.${method}`,
+      name: `%dyn.generator.get.${key}`,
       params: [{ localId: "value", name: "value", type: DYN }],
       returnType: DYN,
       locals: [{ id: "value", name: "value", type: DYN, mutable: false }],
       body: [{ kind: "return", value: { ...read, value: varRef("value", DYN, loc) }, loc }],
       loc,
     };
-    this.properties.set(method, { fn, types: new Set() });
+    this.properties.set(key, { method, fn, types: new Set() });
     this.generated.add(fn);
     lowerer.liftedFns.push(fn);
     lowerer.shareHelper(fn);
     // The runtime's own helper functions answer the helper methods.
     if (HELPER_METHODS.has(method)) return fn;
-    lowerer.shareHelper(`%dyn.generator.method.${method}`);
+    const methodName = `%dyn.generator.method.${method}`;
+    if (lowerer.liftedFnNamed(methodName)) return fn;
+    lowerer.shareHelper(methodName);
     lowerer.liftedFns.push({
-      name: `%dyn.generator.method.${method}`,
+      name: methodName,
       params: [{ localId: "arg", name: "arg", type: DYN }],
       returnType: DYN,
       locals: [{ id: "arg", name: "arg", type: DYN, mutable: false }],
@@ -176,8 +182,9 @@ export class GeneratorDynamicDispatch {
               (HELPER_METHODS.has(expr.key.value) && this.generators.size > 0))
           ) {
             const method = expr.key.value;
-            if (!this.properties.has(method)) changed = true;
+            const before = this.properties.size;
             const getter = this.ensureProperty(lowerer, method, expr);
+            if (this.properties.size !== before) changed = true;
             touched = true;
             return {
               kind: "call",
@@ -299,8 +306,9 @@ export class GeneratorDynamicDispatch {
       this.membersRegistered = true;
       changed = true;
     }
-    for (const [method, property] of this.properties)
+    for (const property of this.properties.values())
       for (const [key] of this.generators) {
+        const method = property.method;
         if (property.types.has(key)) continue;
         property.types.add(key);
         const loc = property.fn.loc;

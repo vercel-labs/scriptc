@@ -1242,6 +1242,14 @@ static bool ws_is_record_input(const ScrDyn *value) {
   }
 }
 
+static bool ws_is_nullish(const ScrDyn *value) {
+  return value->kind == SCR_DYN_UNDEF || value->kind == SCR_DYN_NULL;
+}
+
+static void ws_invalid_arg_type(const char *message) {
+  scr_throw_error_msg_code(SCR_ERR_TYPE, message, strlen(message), "ERR_INVALID_ARG_TYPE");
+}
+
 /* The dictionary's view: a typed reference (a compiled record held in an
  * untyped array or slot) materializes to its own-field snapshot; every other
  * object answers the gets itself. NULL when the value is not an object;
@@ -2127,21 +2135,38 @@ static ScrStr **ws_init_field(WsInit *init, int field) {
   }
 }
 
+/* Match methods convert the input before validating the separate base URL.
+ * An explicit null base passes the type check, but cannot resolve a string
+ * input, and a separate base is never allowed beside an input record. */
+static bool ws_match_base_valid(const ScrDyn *base, bool from_string, const char *base_error,
+                                bool *fatal) {
+  if (base->kind == SCR_DYN_UNDEF) return true;
+  if (base->kind != SCR_DYN_STR && base->kind != SCR_DYN_NULL) {
+    ws_invalid_arg_type("baseURL must be a string");
+  } else if (!from_string) {
+    scr_throw_error_msg_code(SCR_ERR_TYPE, base_error, strlen(base_error), "ERR_OPERATION_FAILED");
+  } else {
+    return base->kind == SCR_DYN_STR;
+  }
+  *fatal = true;
+  return false;
+}
+
 /* Canonicalize a match input: a URL string through the WHATWG parser (a
  * relative string needs a base; without one the match fails), or a
  * component record through the standard's URLPatternInit processing: the
  * record's own baseURL fills the components it omits, by the standard's
  * specificity rules, and the explicit components are canonicalized as a
- * URL's. `fatal` marks the standard's TypeError for a base URL beside a
- * record, which reaches the caller; other invalid inputs just fail the
- * match. */
-static bool ws_input_from_dyn(ScrDyn *input, ScrStr *base_text, WsInput *out,
+ * URL's. `fatal` distinguishes exceptions that reach the caller from
+ * invalid URLs that just fail the match. */
+static bool ws_input_from_dyn(ScrDyn *input, const ScrDyn *base_arg, WsInput *out,
                               const char *base_error, bool *fatal, bool want_copy) {
   *fatal = false;
   memset(out, 0, sizeof *out);
   if (input->kind == SCR_DYN_STR) {
-    ScrUrl *url = base_text != NULL ? scr_url_new_base(input->v.str, base_text)
-                                    : scr_url_new(input->v.str);
+    if (!ws_match_base_valid(base_arg, true, base_error, fatal)) return false;
+    ScrUrl *url = base_arg->kind == SCR_DYN_STR ? scr_url_new_base(input->v.str, base_arg->v.str)
+                                              : scr_url_new(input->v.str);
     if (url == NULL) {
       scr_exc_clear();
       return false;
@@ -2168,7 +2193,10 @@ static bool ws_input_from_dyn(ScrDyn *input, ScrStr *base_text, WsInput *out,
     memset(&init, 0, sizeof init);
     ScrDyn *snapshot = NULL;
     ScrDyn *record = ws_object_view(input, &snapshot);
-    if (record == NULL) return false;
+    if (record == NULL) {
+      *fatal = scr_exc_pending();
+      return false;
+    }
     ScrStr *base_field = NULL;
     /* The members are read once, in the lexicographic order WebIDL converts
      * them in, so the copy exec hands back below is exactly the values this
@@ -2189,6 +2217,12 @@ static bool ws_input_from_dyn(ScrDyn *input, ScrStr *base_text, WsInput *out,
       *fatal = true;
       return false;
     }
+    if (!ws_match_base_valid(base_arg, false, base_error, fatal)) {
+      ws_init_free(&init);
+      scr_str_release(base_field);
+      scr_dyn_release(snapshot);
+      return false;
+    }
     if (want_copy) {
       /* Node's result carries the record's string members as spelled, keyed
        * in the same order. */
@@ -2203,15 +2237,6 @@ static bool ws_input_from_dyn(ScrDyn *input, ScrStr *base_text, WsInput *out,
         if (values[i] != NULL)
           scr_dyn_obj_set(copy, names[i], strlen(names[i]), scr_dyn_new_str(values[i]));
       out->copy = copy;
-    }
-    if (base_text != NULL) {
-      /* the standard takes a base URL only with a URL string */
-      ws_init_free(&init);
-      scr_str_release(base_field);
-      scr_dyn_release(snapshot);
-      ws_type_error(base_error);
-      *fatal = true;
-      return false;
     }
     bool has[8] = {
         init.protocol != NULL, init.username != NULL, init.password != NULL,
@@ -2289,7 +2314,14 @@ static bool ws_input_from_dyn(ScrDyn *input, ScrStr *base_text, WsInput *out,
     scr_dyn_release(snapshot);
     return true;
   }
-  return true;
+  if (ws_is_nullish(input)) {
+    if (!ws_match_base_valid(base_arg, false, base_error, fatal)) return false;
+    if (want_copy) out->copy = scr_dyn_new_obj();
+    return true;
+  }
+  ws_invalid_arg_type("URLPattern input needs to be a string or an object");
+  *fatal = true;
+  return false;
 }
 
 /* One component's match: the groups object (owned) and its input text. */
@@ -2331,12 +2363,10 @@ static ScrDyn *ws_component_result(ScrStr *input, ScrDyn *groups) {
 static ScrDyn *ws_exec(ScrUrlPattern *pattern, ScrDyn *input, ScrDyn *base, bool test_only,
                        bool *matched, bool *threw) {
   *threw = false;
-  ScrStr *base_text = NULL;
-  if (base != NULL && base->kind == SCR_DYN_STR) base_text = base->v.str;
   WsInput in;
   bool fatal = false;
   const char *base_error = test_only ? "Failed to test URLPattern" : "Failed to exec URLPattern";
-  if (!ws_input_from_dyn(input, base_text, &in, base_error, &fatal, !test_only)) {
+  if (!ws_input_from_dyn(input, base, &in, base_error, &fatal, !test_only)) {
     ws_input_free(&in);
     *matched = false;
     if (fatal) {
@@ -2380,7 +2410,7 @@ static ScrDyn *ws_exec(ScrUrlPattern *pattern, ScrDyn *input, ScrDyn *base, bool
      * (keys in alphabetical order), or the URL string itself. The record's
      * copy is the one the reader built from the values the match used. */
     scr_dyn_arr_push(inputs, in.copy != NULL ? scr_dyn_retain(in.copy) : scr_dyn_retain(input));
-    if (base_text != NULL) scr_dyn_arr_push(inputs, scr_dyn_new_str(base_text));
+    if (base->kind == SCR_DYN_STR) scr_dyn_arr_push(inputs, scr_dyn_retain(base));
     /* Node's result keys, in alphabetical order. */
     static const char *const order[9] = {"hash",   "hostname", "inputs", "password", "pathname",
                                          "port",   "protocol", "search", "username"};
@@ -2514,6 +2544,12 @@ static ScrDyn *ws_option_flag(const ScrDyn *options, const char *key, size_t key
 }
 
 ScrDyn *scr_urlpattern_new(ScrDyn *input, ScrDyn *base_url, ScrDyn *options) {
+  ScrDyn *actual_input = input != NULL ? input : scr_dyn_undefined();
+  if (actual_input->kind != SCR_DYN_STR && !ws_is_nullish(actual_input) &&
+      !ws_is_record_input(actual_input)) {
+    ws_invalid_arg_type("Input must be an object or a string");
+    return NULL;
+  }
   ScrStr *base_text = NULL;
   ScrDyn *options_value = options;
   if (base_url != NULL && base_url->kind == SCR_DYN_STR) {
@@ -2537,7 +2573,6 @@ ScrDyn *scr_urlpattern_new(ScrDyn *input, ScrDyn *base_url, ScrDyn *options) {
       scr_dyn_release(flag);
     }
   }
-  ScrDyn *actual_input = input != NULL ? input : scr_dyn_undefined();
   bool from_string = false;
   WsInit init;
   if (!ws_init_from_dyn(actual_input, base_text, &from_string, &init)) {

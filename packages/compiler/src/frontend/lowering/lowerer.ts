@@ -297,6 +297,8 @@ import {
 import { presentAtUse, reassignedBindings } from "./runtime-optional-guards.js";
 import { NarrowingStability, widenedReceiver } from "./narrowing-stability.js";
 import { ArrayElementStates } from "./runtime-optional-elements.js";
+import { createCaptureReturns } from "./call-returns.js";
+import { bindingSourceFacts } from "./binding-sources.js";
 import { indexReadInBounds } from "./runtime-optional-bounds.js";
 import { ArrayOwnership } from "./runtime-optional-ownership.js";
 import { RecordFlowClasses } from "./runtime-optional-records.js";
@@ -1007,6 +1009,7 @@ import {
   matchCallbackParamGroupsOf,
   isArrayIterationCallback,
   unitEffectStatements,
+  constInitializerOf,
 } from "./lower-exprs.js";
 import {
   finishOptionalChain,
@@ -15623,6 +15626,154 @@ export class Lowerer {
         !nanCoded.isNumericRead(read)
       );
     };
+    // One-hop value provenance for the element-state scan: the values a
+    // local binding can hold, and whether a value's declared type is a regex
+    // match array. Both are fixed facts of the program's syntax, so each is
+    // computed once.
+    const regexMatchArrays = new WeakMap<ts.Node, boolean>();
+    const parameterSymbols = new WeakMap<ts.Node, ts.Symbol | null>();
+    const callParameters = new WeakMap<
+      ts.CallExpression | ts.NewExpression,
+      readonly ts.Symbol[] | null
+    >();
+    // A value whose declared type is the standard library's regex match
+    // array can hold a non-participating capture group's undefined, whatever
+    // expression produced it (a parameter of that type too).
+    const regexMatchArrayOf = (node: ts.Expression): boolean => {
+      const cached = regexMatchArrays.get(node);
+      if (cached !== undefined) return cached;
+      const type = typeOrNull(node);
+      let match = false;
+      if (type !== null) {
+        const nonNull = this.checker.getNonNullableType(type);
+        const symbol = nonNull.getAliasSymbol() ?? nonNull.getSymbol();
+        match =
+          symbol !== undefined &&
+          (ts.symbolName(symbol) === "RegExpExecArray" ||
+            ts.symbolName(symbol) === "RegExpMatchArray") &&
+          this.isStdlibSymbol(symbol);
+      }
+      regexMatchArrays.set(node, match);
+      return match;
+    };
+    const isStringValue = (node: ts.Expression): boolean => {
+      const type = typeOrNull(node);
+      return type !== null && this.mapTypeOf(type)?.kind === "string";
+    };
+    // Whether a regex pattern has a capturing group. Only such a group can
+    // leave a split's element undefined when it does not participate; a
+    // split on a group-less pattern yields only strings.
+    const regexPatternHasCaptures = (pattern: string): boolean => {
+      let inClass = false;
+      for (let index = 0; index < pattern.length; index++) {
+        const ch = pattern[index];
+        if (ch === "\\") {
+          index++;
+          continue;
+        }
+        if (inClass) {
+          if (ch === "]") inClass = false;
+          continue;
+        }
+        if (ch === "[") {
+          inClass = true;
+          continue;
+        }
+        if (ch !== "(") continue;
+        if (pattern[index + 1] !== "?") return true;
+        // `(?<name>` captures; `(?:`, `(?=`, `(?!`, `(?<=` and `(?<!` do not.
+        if (pattern[index + 2] === "<" && pattern[index + 3] !== "=" && pattern[index + 3] !== "!")
+          return true;
+      }
+      return false;
+    };
+    // The pattern text of a regex literal, a `RegExp("...")` constructor or
+    // a const binding holding one; null when it is not statically known.
+    const regexPatternOf = (node: ts.Expression): string | null => {
+      let value = node;
+      while (ts.isParenthesizedExpression(value)) value = value.expression;
+      if (ts.isRegularExpressionLiteral(value)) {
+        const text = value.text;
+        const end = text.lastIndexOf("/");
+        return end > 0 ? text.slice(1, end) : null;
+      }
+      if (ts.isStringLiteral(value)) return value.text;
+      if (ts.isIdentifier(value)) {
+        const initializer = constInitializerOf(this, value);
+        return initializer === null ? null : regexPatternOf(initializer);
+      }
+      if (ts.isCallExpression(value) || ts.isNewExpression(value)) {
+        const callee = value.expression;
+        if (ts.isIdentifier(callee) && this.isStdlibGlobal(callee, "RegExp")) {
+          const first = value.arguments?.nodes[0];
+          if (first !== undefined && ts.isStringLiteral(first)) return first.text;
+        }
+      }
+      return null;
+    };
+    const separatorMayCapture = (node: ts.Expression): boolean => {
+      const pattern = regexPatternOf(node);
+      return pattern === null ? true : regexPatternHasCaptures(pattern);
+    };
+    // A call that itself builds a regex match array: `exec`/`match` (its
+    // declared type is a match array) or a split with a non-string separator.
+    const buildsCaptureArray = (node: ts.Expression): boolean => {
+      if (!ts.isCallExpression(node) && !ts.isNewExpression(node)) return false;
+      const callee = withoutParenthesesTypeWrappers(node.expression);
+      if (!ts.isPropertyAccessExpression(callee)) return false;
+      const method = callee.name.text;
+      if (method === "exec" || method === "match") return regexMatchArrayOf(node);
+      if (method !== "split" || !isStringValue(callee.expression)) return false;
+      const separator = node.arguments?.nodes[0];
+      return (
+        separator !== undefined &&
+        !ts.isSpreadElement(separator) &&
+        !isStringValue(separator) &&
+        separatorMayCapture(separator)
+      );
+    };
+    // One analysis for the program: a callee reached through many paths with
+    // the same argument shape is analysed once, and its work is capped.
+    const captureReturns = createCaptureReturns(
+      (ident) => this.resolveValueSymbol(ident),
+      (node) => this.checker.getSymbolAtLocation(node),
+      buildsCaptureArray,
+    );
+    // Whether a value's provenance is visible and free of regex capture
+    // arrays: array literals of proven elements, Array constructions, and
+    // bindings whose every source is proven. Parameters, fields, calls and
+    // unmodelled writes answer false, so their reads stay undefined-safe
+    // instead of trusting a lost provenance.
+    const provenanceSeen = new Set<ts.Node>();
+    const provenNonCapture = (value: ts.Expression): boolean => {
+      if (provenanceSeen.has(value)) return false;
+      provenanceSeen.add(value);
+      try {
+        const e = withoutParenthesesAssertionsNonNull(value);
+        if (ts.isArrayLiteralExpression(e))
+          return e.elements.nodes.every((element) =>
+            ts.isOmittedExpression(element)
+              ? true
+              : ts.isSpreadElement(element)
+                ? provenNonCapture(element.expression)
+                : provenNonCapture(element),
+          );
+        if (ts.isNewExpression(e))
+          return (
+            ts.isIdentifier(e.expression) &&
+            e.expression.text === "Array" &&
+            (e.arguments?.nodes ?? []).every(
+              (arg) => !ts.isSpreadElement(arg) && provenNonCapture(arg),
+            )
+          );
+        if (!ts.isIdentifier(e)) return false;
+        const sources = bindingSourceFacts((ident) => this.resolveValueSymbol(ident), e);
+        if (sources === null || sources.unknown) return false;
+        return sources.values.every((source) => provenNonCapture(source));
+      } finally {
+        provenanceSeen.delete(value);
+      }
+    };
     const elementStates = new ArrayElementStates({
       isDynamicArray: (node) => {
         const type = typeOrNull(node);
@@ -15635,6 +15786,79 @@ export class Lowerer {
       },
       ownerOf: (node) => ownership.ownerOf(node),
       allocationOwner: (node) => ownership.allocationOwner(node),
+      // A local binding that can hold a regex match array (its initializer
+      // or a later assignment) keeps the unmatched capture groups'
+      // possible-undefined elements; unrelated arrays do not.
+      bindingMayBeCapture: (node) =>
+        ts.isIdentifier(node) ? captureReturns.bindingMayBeCapture(node) : false,
+      // A function the program declares whose return expressions can carry
+      // a regex match array: its result keeps the unmatched capture groups'
+      // possible-undefined elements at the call site.
+      callReturnsCaptureArray: (call) => captureReturns.callReturnsCaptureArray(call),
+      regexMatchArray: regexMatchArrayOf,
+      regexSeparatorMayCapture: separatorMayCapture,
+      parameterOf: (node) => {
+        if (!ts.isIdentifier(node)) return null;
+        if (parameterSymbols.has(node)) return parameterSymbols.get(node) ?? null;
+        const symbol = panicSafe(() => this.checker.getSymbolAtLocation(node), undefined);
+        const declaration = symbol?.valueDeclaration;
+        const parameter =
+          symbol !== undefined && declaration !== undefined && ts.isParameter(declaration)
+            ? symbol
+            : null;
+        parameterSymbols.set(node, parameter);
+        return parameter;
+      },
+      provenNonCapture: (node) => ts.isIdentifier(node) && provenNonCapture(node),
+      aliasedParameter: (node) => {
+        if (!ts.isIdentifier(node)) return null;
+        const seen = new Set<ts.Symbol>();
+        let current: ts.Expression = node;
+        for (;;) {
+          const symbol = panicSafe(() => this.checker.getSymbolAtLocation(current), undefined);
+          if (symbol === undefined || seen.has(symbol)) return null;
+          seen.add(symbol);
+          const declaration = symbol.valueDeclaration;
+          if (declaration !== undefined && ts.isParameter(declaration)) return symbol;
+          if (
+            declaration === undefined ||
+            !ts.isVariableDeclaration(declaration) ||
+            declaration.initializer === undefined ||
+            !ts.isVariableDeclarationList(declaration.parent) ||
+            (declaration.parent.flags & ts.NodeFlags.Const) === 0
+          )
+            return null;
+          let value = declaration.initializer;
+          for (;;) {
+            if (
+              ts.isParenthesizedExpression(value) ||
+              ts.isAsExpression(value) ||
+              ts.isSatisfiesExpression(value) ||
+              ts.isNonNullExpression(value)
+            )
+              value = value.expression;
+            else break;
+          }
+          if (!ts.isIdentifier(value)) return null;
+          current = value;
+        }
+      },
+      parameterAt: (call, index) => {
+        let parameters = callParameters.get(call);
+        if (parameters === undefined) {
+          const signature = panicSafe(() => this.checker.getResolvedSignature(call), undefined);
+          parameters = signature === undefined ? null : signature.getParameters();
+          callParameters.set(call, parameters);
+        }
+        if (parameters === null || index >= parameters.length) return null;
+        const parameter = parameters[index]!;
+        const declaration = parameter.valueDeclaration;
+        return declaration !== undefined &&
+          ts.isParameter(declaration) &&
+          !declaration.dotDotDotToken
+          ? parameter
+          : null;
+      },
       arrayKeys: arrayKeysOf,
       instanceTyped: (node) => {
         const type = checkerTypes.get(node) ?? typeOrNull(node);
@@ -16444,6 +16668,14 @@ export class Lowerer {
             if (ts.isSpreadElement(arg) || !shape) return;
             const assertion = forwardedAssertion(arg) ?? forwardedElementAssertion(arg);
             if (!assertion && !mayBeOptional(arg)) return;
+            // An inline callback's parameter, and a loop variable over an
+            // array the element-state analysis could not prove free of
+            // holes, hold `T | undefined` as a precaution about the array,
+            // not because a read missed. Keep the callee's declared slot:
+            // the call's checked extraction handles the value at this call
+            // site, and the functions it reaches keep their layouts. A rest
+            // slot is different: its pack is a new array the callee reads,
+            // and Node puts the value in it, so it keeps the widened element.
             if (assertion) {
               if (i === restAt) return;
               // An omittable slot's ABI already holds undefined (an

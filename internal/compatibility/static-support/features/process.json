@@ -1,5 +1,6 @@
 [
     { "chapter": "process", "symbols": ["process.memoryUsage.rss"], "status": "supported", "evidence": ["tests/corpus/5210-process-memory-usage.ts", "tests/corpus/process-ignored-arguments.cjs"] },
+    { "chapter": "process", "symbols": ["process.execve"], "status": "partial", "evidence": ["tests/corpus/process-execve-image-swap.ts", "tests/corpus/process-execve-arguments.cjs", "tests/corpus/process-execve-arguments.mjs"], "reason": "A call written with any spread argument is refused at compile time; the positional forms, the default arguments, the env object kinds and the image swap match Node." },
     { "chapter": "process", "symbols": ["process.availableMemory"], "status": "supported", "evidence": ["tests/corpus/2314-process-introspection.ts", "tests/corpus/process-ignored-arguments.cjs"] },
     { "chapter": "process", "symbols": ["process.chdir"], "status": "supported", "evidence": ["tests/corpus/process-chdir-value-forms.cjs", "tests/corpus/process-ignored-arguments.cjs", "tests/corpus/process-kill-chdir-errors.cjs"] },
     { "chapter": "process", "symbols": ["process.constrainedMemory"], "status": "supported", "evidence": ["tests/corpus/process-constrained-memory.ts", "tests/corpus/process-ignored-arguments.cjs"] },

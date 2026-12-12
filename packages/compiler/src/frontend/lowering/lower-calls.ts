@@ -2549,6 +2549,17 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
       }
     }
   }
+  {
+    const wrapped = withoutParenthesesTypeWrappers(expr.expression);
+    if (
+      wrapped !== expr.expression &&
+      ts.isPropertyAccessExpression(wrapped) &&
+      !wrapped.questionDotToken
+    ) {
+      const viaProcess = lowerer.lowerProcessMethodCall(expr, wrapped);
+      if (viaProcess) return viaProcess;
+    }
+  }
   if (ts.isPropertyAccessExpression(expr.expression)) {
     // A method call on the TAIL of an optional chain whose guard sits
     // behind an optional call (`getDate?.().getTime()`): JavaScript

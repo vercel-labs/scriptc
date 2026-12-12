@@ -218,6 +218,11 @@ export const processSignatures = defineLibFnSignatures({
    * disposition (Node's dump names its own frames, so the compiled binary
    * raises the signal without it). Never returns. */
   "process.abort": { argTypes: [], result: VOID },
+  /** process.execve(file[, args[, env]]): POSIX execve(2) behind Node's
+   * validation ladder, with the three values crossing as checked-dynamic
+   * values. Never returns: the image is replaced, or a failed call reports
+   * and aborts. */
+  "process.execve": { argTypes: [DYN, DYN, DYN], result: VOID },
   /** process.finalization: the stable register/registerBeforeExit/
    * unregister object (fresh +1 reference to one cached value). */
   "process.finalization": { argTypes: [], result: DYN },

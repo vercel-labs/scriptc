@@ -1449,6 +1449,7 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   // thread settles stdout and raises SIGABRT, so the check after the call
   // never runs there.
   "process.abort",
+  "process.execve",
   // The umask argument validators: parseFileMode's ERR_INVALID_ARG_VALUE for
   // a non-octal string and the ERR_INVALID_ARG_TYPE for other types, then
   // validateUint32's integer/range RangeErrors.

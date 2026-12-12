@@ -2641,6 +2641,12 @@
       "status": "static"
     },
     {
+      "id": "node-builtin.process.execve",
+      "kind": "node-builtin",
+      "name": "process.execve",
+      "status": "static"
+    },
+    {
       "id": "node-builtin.process.exit",
       "kind": "node-builtin",
       "name": "process.exit",

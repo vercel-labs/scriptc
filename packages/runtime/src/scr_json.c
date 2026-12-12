@@ -11588,10 +11588,478 @@ void scr_throw_prop_type(const ScrStr *name, const ScrStr *expected, const ScrDy
   scr_dyn_prop_type_fail(name->data, expected->data, got);
 }
 
-/* ERR_INVALID_ARG_VALUE's "Received" tail — util.inspect where ARG_TYPE
- * renders determineSpecificType: strings quote, scalars print plain.
- * Deep shapes render their bracket sketch (enough for the validators'
- * ladders; nothing observable pins the deep forms). */
+static const char *const scr_inspect_c0[32] = {
+  "\\x00", "\\x01", "\\x02", "\\x03", "\\x04", "\\x05", "\\x06", "\\x07",
+  "\\b",   "\\t",   "\\n",   "\\x0B", "\\f",   "\\r",   "\\x0E", "\\x0F",
+  "\\x10", "\\x11", "\\x12", "\\x13", "\\x14", "\\x15", "\\x16", "\\x17",
+  "\\x18", "\\x19", "\\x1A", "\\x1B", "\\x1C", "\\x1D", "\\x1E", "\\x1F",
+};
+
+/* Whether `key` spells an identifier, which inspect prints bare. */
+static bool scr_inspect_bare_key(const char *key, size_t len) {
+  if (len == 0 || (key[0] >= '0' && key[0] <= '9')) return false;
+  for (size_t i = 0; i < len; i++) {
+    unsigned char c = (unsigned char)key[i];
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' ||
+        c == '$')
+      continue;
+    return false;
+  }
+  return true;
+}
+
+#define SCR_INSPECT_BRIEF_DEPTH 2
+#define SCR_INSPECT_BRIEF_MAX 128
+
+/* How many bytes one element of a typed array occupies. */
+static size_t scr_inspect_elem_width(ScrBytesElem elem) {
+  switch (elem) {
+  case SCR_BYTES_U8:
+  case SCR_BYTES_I8:
+  case SCR_BYTES_U8C: return 1;
+  case SCR_BYTES_U16:
+  case SCR_BYTES_I16:
+  case SCR_BYTES_F16: return 2;
+  case SCR_BYTES_U32:
+  case SCR_BYTES_I32:
+  case SCR_BYTES_F32: return 4;
+  default: return 8;
+  }
+}
+
+/* Appends `len` bytes at *n, clipping at cap - 1 characters and keeping buf
+ * NUL-terminated (cap counts the terminator). Reports whether it had to clip. */
+static bool scr_brief_put(char *buf, size_t cap, size_t *n, const char *text, size_t len) {
+  if (cap == 0) return true;
+  if (*n >= cap - 1) return true;
+  size_t room = cap - 1 - *n;
+  size_t take = len < room ? len : room;
+  memcpy(buf + *n, text, take);
+  *n += take;
+  buf[*n] = 0;
+  return take < len;
+}
+
+static bool scr_brief_char(char *buf, size_t cap, size_t *n, char c) {
+  return scr_brief_put(buf, cap, n, &c, 1);
+}
+
+/* One float element: scr_f64_to_str drops the sign of a negative zero, which
+ * the float views print as "-0". */
+static void scr_inspect_float_text(double value, char *out, size_t cap) {
+  if (value == 0 && signbit(value)) {
+    snprintf(out, cap, "-0");
+    return;
+  }
+  (void)scr_f64_to_str(value, out);
+}
+
+/* One element of a typed array the way inspect prints it: plain integers and
+ * floats, a `n` suffix for the BigInt views. */
+static void scr_inspect_elem_text(const ScrBytes *bytes, size_t index, char *out, size_t cap) {
+  const unsigned char *p = bytes->data + index * scr_inspect_elem_width(bytes->elem);
+  switch (bytes->elem) {
+  case SCR_BYTES_I8: {
+    int8_t v;
+    memcpy(&v, p, sizeof v);
+    snprintf(out, cap, "%d", (int)v);
+    return;
+  }
+  case SCR_BYTES_U8C:
+  case SCR_BYTES_U8:
+    snprintf(out, cap, "%u", (unsigned)*p);
+    return;
+  case SCR_BYTES_I16: {
+    int16_t v;
+    memcpy(&v, p, sizeof v);
+    snprintf(out, cap, "%d", (int)v);
+    return;
+  }
+  case SCR_BYTES_U16: {
+    uint16_t v;
+    memcpy(&v, p, sizeof v);
+    snprintf(out, cap, "%u", (unsigned)v);
+    return;
+  }
+  case SCR_BYTES_I32: {
+    int32_t v;
+    memcpy(&v, p, sizeof v);
+    snprintf(out, cap, "%d", (int)v);
+    return;
+  }
+  case SCR_BYTES_U32: {
+    uint32_t v;
+    memcpy(&v, p, sizeof v);
+    snprintf(out, cap, "%u", (unsigned)v);
+    return;
+  }
+  case SCR_BYTES_F32: {
+    float v;
+    memcpy(&v, p, sizeof v);
+    scr_inspect_float_text((double)v, out, cap);
+    return;
+  }
+  case SCR_BYTES_F16: {
+    uint16_t bits;
+    memcpy(&bits, p, sizeof bits);
+    scr_inspect_float_text(scr_f16_to_f64(bits), out, cap);
+    return;
+  }
+  case SCR_BYTES_F64: {
+    double v;
+    memcpy(&v, p, sizeof v);
+    scr_inspect_float_text(v, out, cap);
+    return;
+  }
+#ifdef SCR_JS_OBJECT_MODEL
+  case SCR_BYTES_I64: {
+    int64_t v;
+    memcpy(&v, p, sizeof v);
+    snprintf(out, cap, "%lldn", (long long)v);
+    return;
+  }
+  case SCR_BYTES_U64: {
+    uint64_t v;
+    memcpy(&v, p, sizeof v);
+    snprintf(out, cap, "%llun", (unsigned long long)v);
+    return;
+  }
+#endif
+  default:
+    out[0] = 0;
+  }
+}
+
+/* One rendered entry of a list: its text, its width and whether inspect lines
+ * it up as a number (right-aligned) rather than a value. */
+typedef struct {
+  char text[160];
+  size_t len;
+  bool numeric;
+} ScrBriefRow;
+
+#define SCR_BRIEF_ROWS 48
+#define SCR_BRIEF_ROW_WIDTH (sizeof ((ScrBriefRow *)0)->text - 1)
+
+static void scr_brief_row(ScrBriefRow *row, const char *text, bool numeric) {
+  size_t len = strlen(text);
+  if (len > SCR_BRIEF_ROW_WIDTH) len = SCR_BRIEF_ROW_WIDTH;
+  memcpy(row->text, text, len);
+  row->text[len] = 0;
+  row->len = len;
+  row->numeric = numeric;
+}
+
+/* inspect's reduceToSingleString over already-rendered entries: the entries
+ * are grouped into columns for a list, then laid out on one line when the
+ * whole text stays under the 80-character break length, one line per group
+ * otherwise. */
+static bool scr_brief_emit(char *buf, size_t cap, size_t *n, const char *base, bool is_list,
+                           ScrBriefRow *rows, size_t count, int indent, char open, char close) {
+  bool clipped = false;
+  bool grouped = false;
+  ScrBriefRow *lines = malloc(SCR_BRIEF_ROWS * sizeof *lines);
+  if (lines == NULL) scr_json_oom();
+  size_t line_count = count;
+  size_t columns = 1;
+  static const size_t BREAK_LENGTH = 80;
+  if (is_list && count > 6) {
+    size_t total_len = 0;
+    size_t max_len = 0;
+    for (size_t i = 0; i < count; i++) {
+      total_len += rows[i].len + 2;
+      if (rows[i].len > max_len) max_len = rows[i].len;
+    }
+    size_t actual_max = max_len + 2;
+    if ((double)actual_max * 3 + (double)indent < (double)BREAK_LENGTH &&
+        ((double)total_len / (double)actual_max > 5 || max_len <= 6)) {
+      double average_bias = sqrt((double)actual_max - (double)total_len / (double)count);
+      double biased_max = (double)actual_max - 3.0 - average_bias;
+      if (biased_max < 1.0) biased_max = 1.0;
+      double ideal = sqrt(2.5 * biased_max * (double)count) / biased_max;
+      size_t by_ideal = (size_t)llround(ideal);
+      size_t by_break = (size_t)((double)(BREAK_LENGTH - (size_t)indent) / (double)actual_max);
+      size_t cols = by_ideal < by_break ? by_ideal : by_break;
+      if (cols > 12) cols = 12;
+      if (cols > 15) cols = 15;
+      if (cols > 1) columns = cols;
+    }
+    if (columns > 1) {
+      size_t column_width[15];
+      for (size_t c = 0; c < columns; c++) {
+        size_t width = 0;
+        for (size_t j = c; j < count; j += columns)
+          if (rows[j].len > width) width = rows[j].len;
+        column_width[c] = width + 2;
+      }
+      size_t line = 0;
+      for (size_t i = 0; i < count; i += columns) {
+        size_t last = i + columns < count ? i + columns : count;
+        char *text = malloc(15 * sizeof ((ScrBriefRow *)0)->text);
+        if (text == NULL) scr_json_oom();
+        text[0] = 0;
+        size_t mark = 0;
+        for (size_t j = i; j < last; j++) {
+          char item[64];
+          bool right = rows[j].numeric;
+          size_t width = column_width[j - i];
+          if (j + 1 < last) {
+            size_t len = rows[j].len < sizeof item - 3 ? rows[j].len : sizeof item - 3;
+            memcpy(item, rows[j].text, len);
+            memcpy(item + len, ", ", 2);
+            item[len + 2] = 0;
+            width = column_width[j - i];
+          } else {
+            size_t len = rows[j].len < sizeof item - 1 ? rows[j].len : sizeof item - 1;
+            memcpy(item, rows[j].text, len);
+            item[len] = 0;
+            width = right ? (column_width[j - i] > 2 ? column_width[j - i] - 2 : 0) : 0;
+          }
+          size_t item_len = strlen(item);
+          size_t padding = width > item_len ? width - item_len : 0;
+          size_t text_cap = 15 * sizeof ((ScrBriefRow *)0)->text;
+          if (mark + padding + item_len >= text_cap) {
+            size_t room = text_cap - 1 - mark;
+            if (room > item_len) room = item_len;
+            memcpy(text + mark, item, room);
+            mark += room;
+            text[mark] = 0;
+            break;
+          }
+          if (right)
+            for (size_t p = 0; p < padding; p++) text[mark++] = ' ';
+          memcpy(text + mark, item, item_len);
+          mark += item_len;
+          if (!right)
+            for (size_t p = 0; p < padding; p++) text[mark++] = ' ';
+          text[mark] = 0;
+        }
+        scr_brief_row(&lines[line++], text, false);
+        free(text);
+      }
+      line_count = line;
+      grouped = true;
+    }
+  }
+  const ScrBriefRow *out = grouped ? lines : rows;
+  bool single = !(grouped && line_count != count);
+  if (single) {
+    size_t total = line_count + indent + 1 + strlen(base) + 10;
+    if (total + line_count > BREAK_LENGTH) {
+      single = false;
+    } else {
+      for (size_t i = 0; i < line_count; i++) {
+        total += out[i].len;
+        if (total > BREAK_LENGTH) {
+          single = false;
+          break;
+        }
+      }
+    }
+  }
+  if (base[0] != 0) {
+    clipped |= scr_brief_put(buf, cap, n, base, strlen(base));
+    clipped |= scr_brief_char(buf, cap, n, ' ');
+  }
+  clipped |= scr_brief_char(buf, cap, n, open);
+  if (single) {
+    clipped |= scr_brief_char(buf, cap, n, ' ');
+    for (size_t i = 0; i < line_count; i++) {
+      if (i > 0) clipped |= scr_brief_put(buf, cap, n, ", ", 2);
+      clipped |= scr_brief_put(buf, cap, n, out[i].text, out[i].len);
+    }
+    clipped |= scr_brief_char(buf, cap, n, ' ');
+  } else {
+    for (size_t i = 0; i < line_count; i++) {
+      if (i == 0) {
+        clipped |= scr_brief_char(buf, cap, n, '\n');
+        for (int s = 0; s < indent + 2; s++) clipped |= scr_brief_char(buf, cap, n, ' ');
+      } else {
+        clipped |= scr_brief_char(buf, cap, n, ',');
+        clipped |= scr_brief_char(buf, cap, n, '\n');
+        for (int s = 0; s < indent + 2; s++) clipped |= scr_brief_char(buf, cap, n, ' ');
+      }
+      clipped |= scr_brief_put(buf, cap, n, out[i].text, out[i].len);
+    }
+    clipped |= scr_brief_char(buf, cap, n, '\n');
+    for (int s = 0; s < indent; s++) clipped |= scr_brief_char(buf, cap, n, ' ');
+  }
+  clipped |= scr_brief_char(buf, cap, n, close);
+  free(lines);
+  return clipped;
+}
+
+/* The Received tail's rendering of one value at `depth`, laid out the way
+ * util.inspect lays it out and clipped at SCR_INSPECT_BRIEF_MAX characters
+ * (which *clipped reports) the way Node's message clips it. */
+static const char *scr_dyn_inspect_brief(const ScrDyn *v, char *buf, size_t cap, int depth,
+                                         bool *clipped) {
+  size_t n = 0;
+  if (cap == 0) return buf;
+  buf[0] = 0;
+  if (v->kind == SCR_DYN_TYPED_REF) {
+    ScrDyn *snapshot = scr_dyn_typed_ref_materialize(v);
+    if (snapshot == NULL) {
+      *clipped |= scr_brief_put(buf, cap, &n, "[object]", 8);
+    } else {
+      (void)scr_dyn_inspect_brief(snapshot, buf, cap, depth, clipped);
+      scr_dyn_release(snapshot);
+    }
+    return buf;
+  }
+  int indent = depth * 2;
+  if (v->kind == SCR_DYN_OBJ || v->kind == SCR_DYN_ARR) {
+    bool is_array = v->kind == SCR_DYN_ARR;
+    if (depth > SCR_INSPECT_BRIEF_DEPTH) {
+      *clipped |= scr_brief_put(buf, cap, &n, is_array ? "[Array]" : "[Object]", is_array ? 7 : 8);
+      return buf;
+    }
+    ScrBriefRow *rows = malloc(SCR_BRIEF_ROWS * sizeof *rows);
+    if (rows == NULL) scr_json_oom();
+    size_t count = 0;
+    if (!is_array) {
+      for (size_t i = 0; i < scr_dyn_obj_count(v) && count < SCR_BRIEF_ROWS; i++) {
+        ScrDynProp prop = scr_dyn_obj_prop_at(v, i);
+        if (!prop.enumerable) continue;
+        char scratch[160];
+        char entry[192];
+        size_t at = 0;
+        entry[0] = 0;
+        if (scr_inspect_bare_key(prop.key, prop.key_len)) {
+          if (prop.key_len < sizeof entry - 2) {
+            memcpy(entry, prop.key, prop.key_len);
+            at = prop.key_len;
+            entry[at] = 0;
+          }
+        } else {
+          ScrStr *key_text = scr_str_new(prop.key, prop.key_len);
+          ScrDyn *key_value = scr_dyn_new_str(key_text);
+          scr_str_release(key_text);
+          (void)scr_dyn_inspect_brief(key_value, scratch, sizeof scratch, depth + 1, clipped);
+          scr_dyn_release(key_value);
+          int written = snprintf(entry, sizeof entry, "%s", scratch);
+          at = written > 0 && (size_t)written < sizeof entry ? (size_t)written : 0;
+        }
+        if (at + 2 < sizeof entry) {
+          entry[at++] = ':';
+          entry[at++] = ' ';
+          entry[at] = 0;
+        }
+        if (prop.accessor) {
+          const char *accessor = prop.getter != NULL && prop.setter != NULL ? "[Getter/Setter]"
+                                 : prop.getter != NULL                        ? "[Getter]"
+                                                                              : "[Setter]";
+          if (at < sizeof entry - 1) snprintf(entry + at, sizeof entry - at, "%s", accessor);
+        } else {
+          (void)scr_dyn_inspect_brief(prop.value, scratch, sizeof scratch, depth + 1, clipped);
+          if (at < sizeof entry - 1) snprintf(entry + at, sizeof entry - at, "%s", scratch);
+        }
+        scr_brief_row(&rows[count++], entry, false);
+      }
+      if (count == 0) {
+        free(rows);
+        *clipped |= scr_brief_put(buf, cap, &n, "{}", 2);
+        return buf;
+      }
+    } else {
+      double length = scr_dyn_arr_len(v);
+      size_t present = 0;
+      for (double i = 0; i < length; i++)
+        if (scr_dyn_arr_has_index(v, (size_t)i)) present++;
+      if (length == 0) {
+        free(rows);
+        *clipped |= scr_brief_put(buf, cap, &n, "[]", 2);
+        return buf;
+      }
+      (void)present;
+      for (double i = 0; i < length && count < SCR_BRIEF_ROWS;) {
+        char scratch[160];
+        if (!scr_dyn_arr_has_index(v, (size_t)i)) {
+          double run = 1;
+          while (i + run < length && !scr_dyn_arr_has_index(v, (size_t)(i + run))) run++;
+          char holes[48];
+          snprintf(holes, sizeof holes, "<%d empty item%s>", (int)run, run == 1 ? "" : "s");
+          scr_brief_row(&rows[count++], holes, false);
+          i += run;
+        } else {
+          ScrDyn *item = scr_dyn_arr_at(v, i);
+          if (item == NULL) {
+            scr_brief_row(&rows[count++], "undefined", false);
+          } else {
+            (void)scr_dyn_inspect_brief(item, scratch, sizeof scratch, depth + 1, clipped);
+            scr_brief_row(&rows[count++], scratch, item->kind == SCR_DYN_NUM || item->kind == SCR_DYN_BIGINT);
+            scr_dyn_release(item);
+          }
+          i++;
+        }
+      }
+    }
+    *clipped |= scr_brief_emit(buf, cap, &n, "", is_array, rows, count, indent, is_array ? '[' : '{',
+                               is_array ? ']' : '}');
+    free(rows);
+    return buf;
+  }
+  if (v->kind == SCR_DYN_BYTES && v->v.bytes->is_data_view) {
+    char sketch[32];
+    snprintf(sketch, sizeof sketch, "DataView(%zu) [ ... ]", v->v.bytes->len);
+    *clipped |= scr_brief_put(buf, cap, &n, sketch, strlen(sketch));
+    return buf;
+  }
+  if (v->kind == SCR_DYN_BYTES && depth <= SCR_INSPECT_BRIEF_DEPTH) {
+    const ScrBytes *bytes = v->v.bytes;
+    SCR_BYTES_SNAPSHOT(bytes);
+    char base[40];
+    ScrBriefRow *rows = malloc(SCR_BRIEF_ROWS * sizeof *rows);
+    if (rows == NULL) scr_json_oom();
+    size_t count = 0;
+    if (v->buffer) {
+      snprintf(base, sizeof base, "<Buffer");
+    } else {
+      snprintf(base, sizeof base, "%s(%zu)", scr_bytes_elem_name(bytes->elem), bytes->len);
+    }
+    for (size_t i = 0; i < bytes->len && count < SCR_BRIEF_ROWS; i++) {
+      if (v->buffer) {
+        char hex[4];
+        snprintf(hex, sizeof hex, "%02x", bytes->data[i]);
+        scr_brief_row(&rows[count++], hex, i > 0);
+      } else {
+        char element[48];
+        scr_inspect_elem_text(bytes, i, element, sizeof element);
+        scr_brief_row(&rows[count++], element, true);
+      }
+    }
+    if (count == 0) {
+      free(rows);
+      snprintf(base, sizeof base, "%s", v->buffer ? "<Buffer " : base);
+      *clipped |= scr_brief_put(buf, cap, &n, base, strlen(base));
+      *clipped |= scr_brief_char(buf, cap, &n, v->buffer ? '>' : '[');
+      if (!v->buffer) *clipped |= scr_brief_char(buf, cap, &n, ']');
+      return buf;
+    }
+    if (v->buffer) {
+      *clipped |= scr_brief_put(buf, cap, &n, "<Buffer", 7);
+      for (size_t i = 0; i < count; i++) {
+        *clipped |= scr_brief_char(buf, cap, &n, ' ');
+        *clipped |= scr_brief_put(buf, cap, &n, rows[i].text, rows[i].len);
+      }
+      *clipped |= scr_brief_char(buf, cap, &n, '>');
+      free(rows);
+      return buf;
+    }
+    *clipped |= scr_brief_emit(buf, cap, &n, base, true, rows, count, indent, '[', ']');
+    free(rows);
+    return buf;
+  }
+  {
+    const char *text = scr_dyn_inspect_lite(v, buf + n, cap - n);
+    if (text != buf + n) *clipped |= scr_brief_put(buf, cap, &n, text, strlen(text));
+  }
+  return buf;
+}
+
+/* ERR_INVALID_ARG_VALUE's "Received" tail: util.inspect where ERR_INVALID_ARG_TYPE
+ * renders determineSpecificType, so strings quote and escape as inspect does and
+ * scalars print plain. A deep shape keeps a bracket sketch. */
 const char *scr_dyn_inspect_lite(const ScrDyn *v, char *buf, size_t cap) {
   switch (v->kind) {
   case SCR_DYN_NULL: return "null";
@@ -11603,31 +12071,62 @@ const char *scr_dyn_inspect_lite(const ScrDyn *v, char *buf, size_t cap) {
   }
   case SCR_DYN_STR: {
     const ScrStr *s = v->v.str;
-    size_t n = 0;
-    buf[n++] = '\'';
-    for (size_t i = 0; i < s->len && n + 5 < cap; i++) buf[n++] = s->data[i];
-    if (s->len + 2 + 5 > cap) {
-      memcpy(buf + n, "...", 3);
-      n += 3;
+    if (cap < 8) {
+      buf[0] = 0;
+      return buf;
     }
-    buf[n++] = '\'';
+    char quote = '\'';
+    if (memchr(s->data, '\'', s->len) != NULL) {
+      if (memchr(s->data, '"', s->len) == NULL) quote = '"';
+      else if (memchr(s->data, '`', s->len) == NULL) quote = '`';
+    }
+    size_t n = 0;
+    buf[n++] = quote;
+    for (size_t i = 0; i < s->len; i++) {
+      unsigned char c = (unsigned char)s->data[i];
+      const char *escape = NULL;
+      if (c < 0x20) escape = scr_inspect_c0[c];
+      else if (c == '\\') escape = "\\\\";
+      else if (c == (unsigned char)quote) escape = quote == '\'' ? "\\'" : quote == '"' ? "\\\"" : "\\`";
+      size_t width = escape != NULL ? strlen(escape) : 1;
+      if (n + width + 5 > cap) {
+        memcpy(buf + n, "...", 3);
+        n += 3;
+        break;
+      }
+      if (escape != NULL) memcpy(buf + n, escape, width);
+      else buf[n] = (char)c;
+      n += width;
+    }
+    buf[n++] = quote;
     buf[n] = 0;
     return buf;
   }
   case SCR_DYN_ARR: return "[ ... ]";
   case SCR_DYN_OBJ: return "{ ... }";
   case SCR_DYN_BYTES: return "<Buffer ...>";
+  case SCR_DYN_FUNC:
+    snprintf(buf, cap, v->v.fn.name != NULL ? "[Function: %s]" : "[Function (anonymous)]",
+             v->v.fn.name != NULL ? v->v.fn.name : "");
+    return buf;
+  case SCR_DYN_SYMBOL: {
+    ScrStr *text = scr_sym_event_ops != NULL ? scr_sym_event_ops->to_string(v->v.symbol.value)
+                                             : NULL;
+    if (text == NULL) return "Symbol()";
+    snprintf(buf, cap, "%s", text->data);
+    scr_str_release(text);
+    return buf;
+  }
+  case SCR_DYN_BIGINT: {
+    ScrStr *digits = scr_bigint_to_string(v->v.bigint, 10);
+    snprintf(buf, cap, "%sn", digits->data);
+    scr_str_release(digits);
+    return buf;
+  }
   default: return "[object]";
   }
 }
 
-/* C0 controls as inspect's strEscape spells them (the `meta` table). */
-static const char *const scr_inspect_c0[32] = {
-  "\\x00", "\\x01", "\\x02", "\\x03", "\\x04", "\\x05", "\\x06", "\\x07",
-  "\\b",   "\\t",   "\\n",   "\\x0B", "\\f",   "\\r",   "\\x0E", "\\x0F",
-  "\\x10", "\\x11", "\\x12", "\\x13", "\\x14", "\\x15", "\\x16", "\\x17",
-  "\\x18", "\\x19", "\\x1A", "\\x1B", "\\x1C", "\\x1D", "\\x1E", "\\x1F",
-};
 
 /* util.inspect's string rendering (inspect.js strEscape) for one run of a
  * string value: single quotes unless the run contains one, then double
@@ -11761,8 +12260,9 @@ ScrStr *scr_str_inspect_value(ScrStr *s) {
  * errors.js (a dotted name is a property path). `reason` defaults to
  * "is invalid" when NULL. TypeError, like Node's default. */
 void scr_dyn_arg_value_fail(const char *name, const char *reason, const ScrDyn *got) {
-  char insp[64];
-  const char *d = scr_dyn_inspect_lite(got, insp, sizeof insp);
+  char insp[SCR_INSPECT_BRIEF_MAX + 4];
+  bool clipped = false;
+  const char *d = scr_dyn_inspect_brief(got, insp, SCR_INSPECT_BRIEF_MAX + 1, 0, &clipped);
   ScrJsonBuf b;
   scr_jb_init(&b);
   scr_jb_puts(&b, "The ");
@@ -11772,6 +12272,7 @@ void scr_dyn_arg_value_fail(const char *name, const char *reason, const ScrDyn *
   scr_jb_puts(&b, reason != NULL ? reason : "is invalid");
   scr_jb_puts(&b, ". Received ");
   scr_jb_puts(&b, d);
+  if (clipped) scr_jb_puts(&b, "...");
   ScrStr *msg = scr_jb_finish(&b);
   scr_throw_error_msg_code(SCR_ERR_TYPE, msg->data, msg->len,
                            "ERR_INVALID_ARG_VALUE");

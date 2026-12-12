@@ -13387,6 +13387,7 @@
         "evidence": "derived:descendants",
         "tests": [
           "tests/corpus/cluster-disconnect-primary.cjs",
+          "tests/corpus/cluster-fork-credentials.cjs",
           "tests/corpus/cluster-fork-lifecycle.cjs",
           "tests/corpus/cluster-settings-policy.cjs",
           "tests/corpus/cluster-worker-marker/main.ts"
@@ -13870,7 +13871,8 @@
           "tests/corpus/cluster-fork-lifecycle.cjs",
           "tests/corpus/cluster-settings-policy.cjs",
           "tests/corpus/cluster-worker-marker/main.ts",
-          "tests/corpus/cluster-disconnect-primary.cjs"
+          "tests/corpus/cluster-disconnect-primary.cjs",
+          "tests/corpus/cluster-fork-credentials.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -13899,7 +13901,8 @@
           "tests/corpus/cluster-fork-lifecycle.cjs",
           "tests/corpus/cluster-settings-policy.cjs",
           "tests/corpus/cluster-worker-marker/main.ts",
-          "tests/corpus/cluster-disconnect-primary.cjs"
+          "tests/corpus/cluster-disconnect-primary.cjs",
+          "tests/corpus/cluster-fork-credentials.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -13928,7 +13931,8 @@
           "tests/corpus/cluster-fork-lifecycle.cjs",
           "tests/corpus/cluster-settings-policy.cjs",
           "tests/corpus/cluster-worker-marker/main.ts",
-          "tests/corpus/cluster-disconnect-primary.cjs"
+          "tests/corpus/cluster-disconnect-primary.cjs",
+          "tests/corpus/cluster-fork-credentials.cjs"
         ]
       },
       "anchorSource": "exact"

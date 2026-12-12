@@ -312,10 +312,11 @@ static ScrArr *scr_cl_env_merge(ScrArr *base, ScrStr *const *keys, ScrStr *const
   return out;
 }
 
-/* The env option's entries: Node's spawn coerces every value with ToString
- * and drops an undefined one. */
-static bool scr_cl_env_entries(const ScrDyn *env, ScrStr ***keys_out, ScrStr ***values_out,
-                               size_t *count_out) {
+/* The env option's own enumerable entries, read the way Node's object spread
+ * reads them into the worker's environment: an own accessor runs its getter
+ * here, and each value is retained uncoerced for scr_cl_env_strings. */
+static bool scr_cl_env_read(const ScrDyn *env, ScrStr ***keys_out, ScrDyn ***values_out,
+                            size_t *count_out) {
   *keys_out = NULL;
   *values_out = NULL;
   *count_out = 0;
@@ -328,35 +329,26 @@ static bool scr_cl_env_entries(const ScrDyn *env, ScrStr ***keys_out, ScrStr ***
   ScrArr *names = scr_dyn_obj_key_strs(env); /* +1 */
   size_t n = (size_t)scr_arr_len(names);
   ScrStr **keys = n ? calloc(n, sizeof *keys) : NULL;
-  ScrStr **values = n ? calloc(n, sizeof *values) : NULL;
+  ScrDyn **values = n ? calloc(n, sizeof *values) : NULL;
   if (n && (!keys || !values)) scr_trap("out of memory");
   size_t count = 0;
   for (size_t i = 0; i < n; i++) {
     ScrStr *key = scr_arr_get_ref(names, (double)i); /* +1 */
-    ScrDyn *value = scr_dyn_obj_get(env, key->data, key->len); /* borrowed */
-    if (value != NULL && value->kind != SCR_DYN_UNDEF) {
-      /* The conversion runs code that may drop the entry holding this
-       * borrowed value (a Symbol.toPrimitive hook or a getter): hold it. */
-      ScrDyn *held = scr_dyn_retain(value);
-      ScrStr *text = scr_dyn_string_coerce(held); /* +1 */
-      scr_dyn_release(held);
-      if (text == NULL) {
-        scr_str_release(key);
-        for (size_t j = 0; j < count; j++) {
-          scr_str_release(keys[j]);
-          scr_str_release(values[j]);
-        }
-        free(keys);
-        free(values);
-        scr_arr_release(names);
-        return false;
-      }
-      keys[count] = key;
-      values[count] = text;
-      count++;
-    } else {
+    ScrDyn *value = scr_dyn_obj_read(env, key->data, key->len);
+    if (value == NULL) {
       scr_str_release(key);
+      for (size_t j = 0; j < count; j++) {
+        scr_str_release(keys[j]);
+        scr_dyn_release(values[j]);
+      }
+      free(keys);
+      free(values);
+      scr_arr_release(names);
+      return false;
     }
+    keys[count] = key;
+    values[count] = value;
+    count++;
   }
   scr_arr_release(names);
   *keys_out = keys;
@@ -365,13 +357,43 @@ static bool scr_cl_env_entries(const ScrDyn *env, ScrStr ***keys_out, ScrStr ***
   return true;
 }
 
-static void scr_cl_env_entries_free(ScrStr **keys, ScrStr **values, size_t count) {
-  for (size_t i = 0; i < count; i++) {
-    scr_str_release(keys[i]);
-    scr_str_release(values[i]);
+/* The strings Node's spawn builds from those entries with ToString, dropping
+ * an entry whose value is undefined; the kept entries move to the front of
+ * keys and texts. */
+static bool scr_cl_env_strings(ScrStr **keys, ScrDyn **values, size_t counts,
+                               ScrStr ***texts_out, size_t *kept_out) {
+  ScrStr **texts = counts ? calloc(counts, sizeof *texts) : NULL;
+  if (counts && !texts) scr_trap("out of memory");
+  *texts_out = texts;
+  size_t kept = 0;
+  for (size_t i = 0; i < counts; i++) {
+    ScrDyn *value = values[i];
+    if (value->kind == SCR_DYN_UNDEF) {
+      scr_str_release(keys[i]);
+      keys[i] = NULL;
+      continue;
+    }
+    ScrStr *text = scr_dyn_string_coerce(value);
+    if (text == NULL) return false;
+    ScrStr *key = keys[i];
+    keys[i] = NULL;
+    keys[kept] = key;
+    texts[kept] = text;
+    kept++;
+  }
+  *kept_out = kept;
+  return true;
+}
+
+static void scr_cl_env_free(ScrStr **keys, ScrDyn **values, ScrStr **texts, size_t counts) {
+  for (size_t i = 0; i < counts; i++) {
+    scr_str_release(keys != NULL ? keys[i] : NULL);
+    scr_dyn_release(values != NULL ? values[i] : NULL);
+    scr_str_release(texts != NULL ? texts[i] : NULL);
   }
   free(keys);
   free(values);
+  free(texts);
 }
 
 /* ── settings ──────────────────────────────────────────────────────── */
@@ -1042,6 +1064,32 @@ static void scr_cl_queue_fork(ScrClusterWorker *w) {
   if (scr_cl_fork_pending_n == 1) scr_next_tick_raw(&scr_cl_fire_forks);
 }
 
+/* One of the settings' credential options as Node validates it when it spawns
+ * the worker: an int32, or absent when nullish. Node names the option it
+ * checked, "options.uid", and refuses every other value with the same
+ * ERR_INVALID_ARG_TYPE. */
+static bool scr_cl_credential(const char *name, size_t name_len, bool *present, int *out) {
+  *present = false;
+  if (scr_cl_settings == NULL || scr_cl_settings->kind != SCR_DYN_OBJ) return true;
+  ScrDyn *value = scr_dyn_obj_get(scr_cl_settings, name, name_len);
+  if (value == NULL || value->kind == SCR_DYN_UNDEF || value->kind == SCR_DYN_NULL) return true;
+  *present = true;
+  if (value->kind == SCR_DYN_NUM) {
+    double number = value->v.num;
+    if (number >= -2147483648.0 && number <= 2147483647.0 && (double)(int)number == number) {
+      *out = (int)number;
+      return true;
+    }
+  }
+  char option[16];
+  int len = snprintf(option, sizeof option, "options.%s", name);
+  if (len > 0) scr_dyn_prop_type_fail(option, "int32", value);
+  return false;
+}
+
+/* cluster.fork: Node's settings merge, the env spread, the credential
+ * validation and the launch, in Node's order — a throwing env getter wins
+ * over a bad uid or gid, as it does under Node. */
 ScrDyn *scr_cluster_fork(const ScrDyn *env) {
   if (!scr_cl_initialized) scr_cluster_init();
   if (scr_cl_worker_mode) {
@@ -1054,32 +1102,19 @@ ScrDyn *scr_cluster_fork(const ScrDyn *env) {
    * exception pending; the fork does not start a worker, as Node's fork
    * throws from its own setupPrimary call. */
   if (scr_exc_pending()) return NULL;
-#if !defined(_WIN32) && !defined(__wasi__)
-  /* A worker's credentials would have to be dropped before exec; this
-   * runtime re-executes the artifact and would drop them in the child,
-   * which runs the dynamic loader (and any loader constructors) with the
-   * primary's identity first. Refuse the launch until a pre-exec drop
-   * exists, rather than treat uid/gid as enforced. Windows ignores them,
-   * as Node does. */
-  if (scr_cl_settings != NULL && scr_cl_settings->kind == SCR_DYN_OBJ) {
-    ScrDyn *u = scr_dyn_obj_get(scr_cl_settings, "uid", 3); /* borrowed */
-    ScrDyn *g = scr_dyn_obj_get(scr_cl_settings, "gid", 3); /* borrowed */
-    bool credentialed = (u != NULL && u->kind != SCR_DYN_UNDEF) ||
-                        (g != NULL && g->kind != SCR_DYN_UNDEF);
-    if (credentialed) {
-      const char msg[] =
-          "cluster.fork with uid/gid is not supported: a worker's credentials "
-          "cannot be dropped before exec on this runtime";
-      scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "SC2020");
-      return NULL;
-    }
-  }
-#endif
-
   double id = ++scr_cl_next_id;
-  ScrStr **keys = NULL, **values = NULL;
-  size_t count = 0;
-  if (!scr_cl_env_entries(env, &keys, &values, &count)) return NULL;
+  ScrStr **keys = NULL, **texts = NULL;
+  ScrDyn **values = NULL;
+  size_t read_count = 0, count = 0;
+  if (!scr_cl_env_read(env, &keys, &values, &read_count)) return NULL;
+  bool has_uid = false, has_gid = false;
+  int uid = -1, gid = -1;
+  if (!scr_cl_credential("uid", 3, &has_uid, &uid) ||
+      !scr_cl_credential("gid", 3, &has_gid, &gid) ||
+      !scr_cl_env_strings(keys, values, read_count, &texts, &count)) {
+    scr_cl_env_free(keys, values, texts, read_count);
+    return NULL;
+  }
 
   /* NODE_UNIQUE_ID goes last, over the merged map (Node's own merge). */
   ScrStr *id_key = scr_str_new("NODE_UNIQUE_ID", 14);
@@ -1092,7 +1127,7 @@ ScrDyn *scr_cluster_fork(const ScrDyn *env) {
   if (!all_keys || !all_values) scr_trap("out of memory");
   for (size_t i = 0; i < count; i++) {
     all_keys[i] = keys[i];
-    all_values[i] = values[i];
+    all_values[i] = texts[i];
   }
   all_keys[count] = id_key;
   all_values[count] = id_value;
@@ -1114,7 +1149,9 @@ ScrDyn *scr_cluster_fork(const ScrDyn *env) {
     }
   }
   double mode = silent ? 3 : 1;
-  ScrChild *child = scr_fork(-1, args, mode, mode, mode, true, pairs, cwd);
+  ScrCredentials creds = {has_uid, uid, has_gid, gid};
+  ScrChild *child = scr_fork_cred(args, mode, mode, mode, true, pairs, cwd,
+                                  has_uid || has_gid ? &creds : NULL);
 
   scr_str_release(cwd);
   scr_arr_release(args);
@@ -1123,7 +1160,8 @@ ScrDyn *scr_cluster_fork(const ScrDyn *env) {
   scr_str_release(id_value);
   free(all_keys);
   free(all_values);
-  scr_cl_env_entries_free(keys, values, count);
+  scr_cl_env_free(keys, values, texts, read_count);
+  if (child == NULL) return NULL;
 
   ScrClusterWorker *w = calloc(1, sizeof *w);
   if (!w) scr_trap("out of memory");

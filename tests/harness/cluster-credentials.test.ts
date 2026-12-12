@@ -1,10 +1,7 @@
-/* A cluster worker's credentials cannot be dropped before exec on this
- * runtime: the launch re-executes the artifact, which runs the dynamic
- * loader with the primary's identity before any runtime code could drop
- * privileges. cluster.fork() therefore refuses a credentialed
- * setupPrimary instead of treating the drop as enforced. The program below
- * prints the refusal; before the refusal existed it printed "forked" and
- * left the credential drop to the worker. */
+/* A cluster worker's uid and gid are dropped before its exec, so a
+ * credentialed setupPrimary starts a worker and a settings value Node's spawn
+ * refuses is rejected with Node's error. The programs below print the launch's
+ * outcome, or the value the setupPrimary merge kept for the merge cases. */
 import { execFile } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -35,8 +32,10 @@ if (cluster.isPrimary) {
     cluster.fork();
     console.log("forked");
   } catch (error) {
-    console.log("refused", (error as { code?: string }).code);
+    console.log("rejected", (error as { code?: string }).code);
   }
+} else {
+  process.exit(0);
 }
 `;
 
@@ -65,52 +64,55 @@ async function runSource(name: string, source: string): Promise<string> {
 }
 
 test.skipIf(process.platform === "win32")(
-  "a credentialed cluster launch is refused before it runs the artifact",
+  "a credentialed cluster launch starts the worker",
   async () => {
-    expect(await runSource("refused", forkProgram("{ uid: 65534, gid: 65534 }"))).toBe(
-      "refused SC2020",
+    expect(
+      await runSource(
+        "forked",
+        forkProgram("{ uid: process.getuid?.(), gid: process.getgid?.() }"),
+      ),
+    ).toBe("forked");
+  },
+  120_000,
+);
+
+test.skipIf(process.platform === "win32")(
+  "a uid supplied by a getter is read by the merge and rejected",
+  async () => {
+    expect(await runSource("getter-uid", forkProgram("{ get uid() { return -1; } }"))).toBe(
+      "rejected EINVAL",
     );
   },
   120_000,
 );
 
 test.skipIf(process.platform === "win32")(
-  "a uid supplied by a getter is read by the merge and refused",
-  async () => {
-    expect(await runSource("getter-uid", forkProgram("{ get uid() { return 0; } }"))).toBe(
-      "refused SC2020",
-    );
-  },
-  120_000,
-);
-
-test.skipIf(process.platform === "win32")(
-  "a uid supplied by an own accessor property is read by the merge and refused",
+  "a uid supplied by an own accessor property is read by the merge and rejected",
   async () => {
     const source = forkProgram(`(() => {
   const options: any = {};
   Object.defineProperty(options, "uid", {
     get() {
-      return 0;
+      return -1;
     },
     enumerable: true,
     configurable: true,
   });
   return options;
 })()`);
-    expect(await runSource("own-accessor-uid", source)).toBe("refused SC2020");
+    expect(await runSource("own-accessor-uid", source)).toBe("rejected EINVAL");
   },
   120_000,
 );
 
 test.skipIf(process.platform === "win32")(
-  "a uid supplied through a Proxy trap is read by the merge and refused",
+  "a uid supplied through a Proxy trap is read by the merge and rejected",
   async () => {
     const source = forkProgram(`(() => {
   const target: any = {};
   Object.defineProperty(target, "uid", {
     get() {
-      return 0;
+      return -1;
     },
     enumerable: true,
     configurable: true,
@@ -121,45 +123,45 @@ test.skipIf(process.platform === "win32")(
     },
   });
 })()`);
-    expect(await runSource("proxy-uid", source)).toBe("refused SC2020");
+    expect(await runSource("proxy-uid", source)).toBe("rejected EINVAL");
   },
   120_000,
 );
 
 test.skipIf(process.platform === "win32")(
-  "a uid supplied by a getter on a function settings value is refused",
+  "a uid supplied by a getter on a function settings value is rejected",
   async () => {
     const source = forkProgram(`(() => {
   function settings() {}
   Object.defineProperty(settings, "uid", {
     get() {
-      return 0;
+      return -1;
     },
     enumerable: true,
     configurable: true,
   });
   return settings;
 })()`);
-    expect(await runSource("function-uid", source)).toBe("refused SC2020");
+    expect(await runSource("function-uid", source)).toBe("rejected EINVAL");
   },
   120_000,
 );
 
 test.skipIf(process.platform === "win32")(
-  "a uid supplied by a getter on an array settings value is refused",
+  "a uid supplied by a getter on an array settings value is rejected",
   async () => {
     const source = forkProgram(`(() => {
   const settings: any[] = [];
   Object.defineProperty(settings, "uid", {
     get() {
-      return 0;
+      return -1;
     },
     enumerable: true,
     configurable: true,
   });
   return settings;
 })()`);
-    expect(await runSource("array-uid", source)).toBe("refused SC2020");
+    expect(await runSource("array-uid", source)).toBe("rejected EINVAL");
   },
   120_000,
 );

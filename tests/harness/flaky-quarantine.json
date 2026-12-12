@@ -190,6 +190,244 @@
         "git bisect v0.5.2..release/0.6.0: first bad 106dfe57 'Reach an own-property method shadow on a JavaScript package class (#4617)'",
         "canary tip 8fac5bdf0a reproduces the same SC4005 refusal with a different generator closure, so no canary fix exists to cherry-pick; structural fix deferred to 0.6.1"
       ]
+    },
+    {
+      "test": "array-subclass-frozen-fields-in-sloppy-code.cjs",
+      "files": [
+        "tests/harness/differential.test.ts",
+        "tests/harness/llvm-differential.test.ts"
+      ],
+      "reason": "regression since v0.5.2, fixed in 0.6.1: the differential corpus program does not match Node; present on the release branch before the 0.6.0 fix batch",
+      "owner": "ctate",
+      "added": "2026-12-12",
+      "expires": "2026-12-25",
+      "evidence": [
+        "run 48802992262, job 150053376937 san 6/12 and job 150053376918 plain 2/12: array-subclass-frozen-fields-in-sloppy-code.cjs differs from the Node oracle",
+        "v0.5.2 a04bf52883: run 48009911554 (schedule on that tree) passed every plain and sanitized shard"
+      ]
+    },
+    {
+      "test": "interface-error-subclass-tostring.ts",
+      "files": [
+        "tests/harness/differential.test.ts",
+        "tests/harness/llvm-differential.test.ts"
+      ],
+      "reason": "regression since v0.5.2, fixed in 0.6.1: the differential corpus program does not match Node; present on the release branch before the 0.6.0 fix batch",
+      "owner": "ctate",
+      "added": "2026-12-12",
+      "expires": "2026-12-25",
+      "evidence": [
+        "run 48802992262, job 150053376937 san 6/12 and job 150053376886 plain 3/12: interface-error-subclass-tostring.ts differs from the Node oracle",
+        "v0.5.2 a04bf52883: run 48009911554 (schedule on that tree) passed every plain and sanitized shard"
+      ]
+    },
+    {
+      "test": "class-quoted-accessor-keys.mjs",
+      "files": [
+        "tests/harness/differential.test.ts",
+        "tests/harness/llvm-differential.test.ts"
+      ],
+      "reason": "regression since v0.5.2, fixed in 0.6.1: the differential corpus program does not match Node; present on the release branch before the 0.6.0 fix batch",
+      "owner": "ctate",
+      "added": "2026-12-12",
+      "expires": "2026-12-25",
+      "evidence": [
+        "run 48802992262, job 150053377513 plain 11/12: class-quoted-accessor-keys.mjs differs from the Node oracle",
+        "v0.5.2 a04bf52883: run 48009911554 (schedule on that tree) passed every plain and sanitized shard"
+      ]
+    },
+    {
+      "test": "js-class-own-accessor-updates.cjs",
+      "files": [
+        "tests/harness/differential.test.ts",
+        "tests/harness/llvm-differential.test.ts"
+      ],
+      "reason": "newer than v0.5.2: the differential corpus program does not match Node; present on the release branch before the 0.6.0 fix batch",
+      "owner": "ctate",
+      "added": "2026-12-12",
+      "expires": "2026-12-25",
+      "evidence": [
+        "run 48802992262, job 150053376937 san 6/12 and job 150053376918 plain 2/12: js-class-own-accessor-updates.cjs differs from the Node oracle",
+        "the program is not in v0.5.2's corpus, so it joined with the 0.6.x island work"
+      ]
+    },
+    {
+      "test": "node-island-events-start-in-listener/main.mjs",
+      "files": [
+        "tests/harness/differential.test.ts",
+        "tests/harness/llvm-differential.test.ts"
+      ],
+      "reason": "regression since v0.5.2, fixed in 0.6.1: the differential corpus program does not match Node; present on the release branch before the 0.6.0 fix batch",
+      "owner": "ctate",
+      "added": "2026-12-12",
+      "expires": "2026-12-25",
+      "evidence": [
+        "run 48802992262, job 150053376867 plain 8/12: node-island-events-start-in-listener/main.mjs differs from the Node oracle",
+        "v0.5.2 a04bf52883: run 48009911554 (schedule on that tree) passed every plain and sanitized shard"
+      ]
+    },
+    {
+      "test": "error-prototype-reflect-getprototypeof.js",
+      "files": [
+        "tests/harness/differential.test.ts",
+        "tests/harness/llvm-differential.test.ts"
+      ],
+      "reason": "newer than v0.5.2: the differential corpus program does not match Node; present on the release branch before the 0.6.0 fix batch",
+      "owner": "ctate",
+      "added": "2026-12-12",
+      "expires": "2026-12-25",
+      "evidence": [
+        "run 48802992262, job 150053376867 plain 7/12: error-prototype-reflect-getprototypeof.js differs from the Node oracle",
+        "the program is not in v0.5.2's corpus, so it joined with the 0.6.x island work"
+      ]
+    },
+    {
+      "test": "5915-dyn-error-string-conversions.ts",
+      "files": [
+        "tests/harness/differential.test.ts",
+        "tests/harness/llvm-differential.test.ts"
+      ],
+      "reason": "regression since v0.5.2, fixed in 0.6.1: the differential corpus program does not match Node; present on the release branch before the 0.6.0 fix batch",
+      "owner": "ctate",
+      "added": "2026-12-12",
+      "expires": "2026-12-25",
+      "evidence": [
+        "run 48802992262, job 150053376886 plain 3/12: 5915-dyn-error-string-conversions.ts differs from the Node oracle",
+        "v0.5.2 a04bf52883: run 48009911554 (schedule on that tree) passed every plain and sanitized shard"
+      ]
+    },
+    {
+      "test": "x509-instanceof-receiver.ts",
+      "files": [
+        "tests/harness/differential.test.ts",
+        "tests/harness/llvm-differential.test.ts"
+      ],
+      "reason": "newer than v0.5.2: the differential corpus program does not match Node; present on the release branch before the 0.6.0 fix batch",
+      "owner": "ctate",
+      "added": "2026-12-12",
+      "expires": "2026-12-25",
+      "evidence": [
+        "run 48802992262, job 150053376918 plain 2/12 and job 150053376924 san 3/12: x509-instanceof-receiver.ts differs from the Node oracle",
+        "the program is not in v0.5.2's corpus, so it joined with the 0.6.x island work"
+      ]
+    },
+    {
+      "test": "x509-dynamic-union.ts",
+      "files": [
+        "tests/harness/differential.test.ts",
+        "tests/harness/llvm-differential.test.ts"
+      ],
+      "reason": "regression since v0.5.2, fixed in 0.6.1: the differential corpus program does not match Node; present on the release branch before the 0.6.0 fix batch",
+      "owner": "ctate",
+      "added": "2026-12-12",
+      "expires": "2026-12-25",
+      "evidence": [
+        "run 48802992262, job 150053376886 plain 3/12 and job 150053376937 san 5/12: x509-dynamic-union.ts differs from the Node oracle",
+        "v0.5.2 a04bf52883: run 48009911554 (schedule on that tree) passed every plain and sanitized shard"
+      ]
+    },
+    {
+      "test": "x509-dynamic-value.mjs",
+      "files": [
+        "tests/harness/differential.test.ts",
+        "tests/harness/llvm-differential.test.ts"
+      ],
+      "reason": "regression since v0.5.2, fixed in 0.6.1: the differential corpus program does not match Node; present on the release branch before the 0.6.0 fix batch",
+      "owner": "ctate",
+      "added": "2026-12-12",
+      "expires": "2026-12-25",
+      "evidence": [
+        "run 48802992262, job 150053377513 plain 11/12: x509-dynamic-value.mjs differs from the Node oracle",
+        "v0.5.2 a04bf52883: run 48009911554 (schedule on that tree) passed every plain and sanitized shard"
+      ]
+    },
+    {
+      "test": "js-prototype-host-boundary.js",
+      "files": [
+        "tests/harness/differential.test.ts",
+        "tests/harness/llvm-differential.test.ts"
+      ],
+      "reason": "regression since v0.5.2, fixed in 0.6.1: the differential corpus program does not match Node; present on the release branch before the 0.6.0 fix batch",
+      "owner": "ctate",
+      "added": "2026-12-12",
+      "expires": "2026-12-25",
+      "evidence": [
+        "run 48802992262, job 150053376886 plain 3/12: js-prototype-host-boundary.js differs from the Node oracle",
+        "v0.5.2 a04bf52883: run 48009911554 (schedule on that tree) passed every plain and sanitized shard"
+      ]
+    },
+    {
+      "test": "net-unix-listen-modes-workers/main.ts",
+      "files": [
+        "tests/harness/differential.test.ts",
+        "tests/harness/llvm-differential.test.ts"
+      ],
+      "reason": "newer than v0.5.2: the differential corpus program does not match Node; present on the release branch before the 0.6.0 fix batch",
+      "owner": "ctate",
+      "added": "2026-12-12",
+      "expires": "2026-12-25",
+      "evidence": [
+        "run 48802992262, job 150053376886 plain 3/12: net-unix-listen-modes-workers/main.ts differs from the Node oracle",
+        "the program is not in v0.5.2's corpus, so it joined with the 0.6.x island work"
+      ]
+    },
+    {
+      "test": "child-process-diagnostics-fork-fds/main.ts",
+      "files": [
+        "tests/harness/differential.test.ts",
+        "tests/harness/llvm-differential.test.ts"
+      ],
+      "reason": "newer than v0.5.2: the differential corpus program does not match Node; present on the release branch before the 0.6.0 fix batch",
+      "owner": "ctate",
+      "added": "2026-12-12",
+      "expires": "2026-12-25",
+      "evidence": [
+        "run 48802992262, job 150053376886 plain 3/12 and job 150053376937 san 5/12: child-process-diagnostics-fork-fds/main.ts differs from the Node oracle",
+        "the program is not in v0.5.2's corpus, so it joined with the 0.6.x island work"
+      ]
+    },
+    {
+      "test": "http-client-upload-peer-destroyed.ts",
+      "files": [
+        "tests/harness/differential.test.ts",
+        "tests/harness/llvm-differential.test.ts"
+      ],
+      "reason": "regression since v0.5.2, fixed in 0.6.1: the differential corpus program does not match Node; present on the release branch before the 0.6.0 fix batch",
+      "owner": "ctate",
+      "added": "2026-12-12",
+      "expires": "2026-12-25",
+      "evidence": [
+        "run 48802992262, job 150053376924 san 3/12: http-client-upload-peer-destroyed.ts differs from the Node oracle",
+        "v0.5.2 a04bf52883: run 48009911554 (schedule on that tree) passed every plain and sanitized shard"
+      ]
+    },
+    {
+      "test": "three.js sends animated geometry, materials and resource lifecycle to a native host in release",
+      "files": [
+        "tests/harness/three-library.test.ts"
+      ],
+      "reason": "regression since v0.5.2 (SC4005: library mode needs an async_free graph and the published three.js reaches a generator function), the same refusal the wasm-library three.js tests hit; the 0.6.1 structural fix covers both, and this file was not in the older entries",
+      "owner": "ctate",
+      "added": "2026-12-12",
+      "expires": "2026-12-25",
+      "evidence": [
+        "run 48802992262, macOS plain 3/12 and 4/12: three-library release fails with SC4005 before the 0.6.0 fix batch",
+        "v0.5.2 a04bf52883: run 48009911554 passed every plain and sanitized shard"
+      ]
+    },
+    {
+      "test": "three.js sends animated geometry, materials and resource lifecycle to a native host in dev",
+      "files": [
+        "tests/harness/three-library.test.ts"
+      ],
+      "reason": "regression since v0.5.2 (SC4005: library mode needs an async_free graph and the published three.js reaches a generator function), the same refusal the wasm-library three.js tests hit; the 0.6.1 structural fix covers both, and this file was not in the older entries",
+      "owner": "ctate",
+      "added": "2026-12-12",
+      "expires": "2026-12-25",
+      "evidence": [
+        "run 48802992262, macOS plain 3/12 and 4/12: three-library dev fails with SC4005 before the 0.6.0 fix batch",
+        "v0.5.2 a04bf52883: run 48009911554 passed every plain and sanitized shard"
+      ]
     }
   ]
 }

@@ -86,6 +86,7 @@ import {
   emitPairedLoopSafety,
 } from "./counted-loops.js";
 import { emitBytesLoopVersionGuard, type BytesLoopVersion } from "./bytes-loop-versions.js";
+import { emitByteScanPrefix, matchByteScanLoop } from "./byte-scan-loops.js";
 import { bytesHeaderAlias } from "./bytes-alias.js";
 import { mangleLocal } from "../mangle.js";
 import { LlvmUnsupportedError } from "./unsupported.js";
@@ -1864,15 +1865,83 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       // (lanes.ts). The plan is consulted here, before any copy is chosen:
       // the speculative, int32 and strip-mined copies keep their values in
       // layouts the lane body does not write.
-      const outer = !stripMined && capturedLets.length === 0 ? outerLanePlan(emitter, s) : null;
+      // A byte scan runs its chunks before the copies, exactly as a lane
+      // plan does, so the two never both claim the loop. A versioned copy
+      // carries its plan (and the units a string's UTF-16 copy reads); a
+      // typed-array loop needs no version, because its accesses are in
+      // bounds by the counted form, so it matches here directly.
+      const scanState = LOOPS.of(emitter).byteScan;
+      const versionedScan = scanState !== null && scanState.loop === s ? scanState : null;
+      const directScan =
+        versionedScan === null &&
+        s.kind === "for" &&
+        integerSlot !== null &&
+        !stripMined &&
+        emitter.debug === null
+          ? matchByteScanLoop(s, emitter.currentLocals)
+          : null;
+      // A typed-array loop's bound is the view's length one last time; the
+      // counted form fixes its own limit.
+      let scanLimit: string | null = countedLimit;
+      // The view's element count caps the vector chunks: an inclusive bound
+      // (`i <= b.length`) or a larger one leaves its last elements to the
+      // scalar loop, so a lane load never crosses the view.
+      let directBound: string | null = null;
+      if (
+        directScan !== null &&
+        directScan.receiverKind === "bytes" &&
+        s.cond?.kind === "bin" &&
+        s.cond.right.kind === "bytesIntrinsic" &&
+        s.cond.right.receiver.kind === "varRef" &&
+        s.cond.right.receiver.localId === directScan.receiverId
+      ) {
+        const receiver = emitter.emitStableReceiver(s.cond.right.receiver, []);
+        const lenPtr = B.tmp(),
+          len = B.tmp();
+        B.line(`${lenPtr} = getelementptr inbounds %ScrBytes, ptr ${receiver.name}, i64 0, i32 1`);
+        B.line(`${len} = load ${emitter.sizeType}, ptr ${lenPtr}${bytesHeaderAlias(emitter)}`);
+        // The cap is i64 math on every target; a 32-bit view's count widens
+        // here, at the load, so every path that uses it is well typed.
+        if (emitter.sizeType === "i32") {
+          const wide = B.tmp();
+          B.line(`${wide} = sext i32 ${len} to i64`);
+          directBound = wide;
+        } else directBound = len;
+        if (scanLimit === null) scanLimit = len;
+      }
+      const scan =
+        versionedScan !== null
+          ? versionedScan
+          : directScan !== null && directScan.receiverKind === "bytes" && scanLimit !== null
+            ? { plan: directScan, units: null, bound: null }
+            : null;
+      const scanning = scan !== null && integerSlot !== null && scanLimit !== null;
+      const outer =
+        !scanning && !stripMined && capturedLets.length === 0 ? outerLanePlan(emitter, s) : null;
       const lane =
         outer === null &&
+        !scanning &&
         integerLoop !== null &&
         integerSlot !== null &&
         !stripMined &&
         capturedLets.length === 0
           ? laneLoopPlan(emitter, s)
           : null;
+      if (scanning) {
+        const counterType = emitter.integerLoopBindings.get(scan!.plan.counterId)?.type ?? "i64";
+        // The cap is an i64 element count; a 32-bit view's length widens.
+        const bound = scan!.bound ?? directBound;
+        emitByteScanPrefix(
+          emitter,
+          scan!.plan,
+          scan!.units,
+          integerSlot!,
+          counterType,
+          scanLimit!,
+          countedLimit !== null ? "i64" : emitter.sizeType,
+          bound,
+        );
+      }
       if (outer !== null) emitLaneOuter(emitter, outer, B.newLabel("lane.after"));
       else if (lane !== null)
         emitLaneLoop(
@@ -2889,6 +2958,32 @@ function emitVersionedLoop(
     if (scoped) emitter.bytesAliasScopes = new Map([...originalScopes, ...scoped.attachments]);
     if (version.counted?.guarded || version.paired?.loop.guarded)
       LOOPS.of(emitter).provenCountedGuards.add(s);
+    // A byte scan may replace this copy's scalar loop's chunks.
+    const priorScan = LOOPS.of(emitter).byteScan;
+    const scan = s.kind === "for" ? matchByteScanLoop(s, emitter.currentLocals) : null;
+    // The cap for a byte view whose version reports no string length: the
+    // view's own header count.
+    const bytesBound = (): string | null => {
+      if (
+        scan === null ||
+        scan.receiverKind !== "bytes" ||
+        s.cond?.kind !== "bin" ||
+        s.cond.right.kind !== "bytesIntrinsic" ||
+        s.cond.right.receiver.kind !== "varRef"
+      )
+        return null;
+      const receiver = emitter.emitStableReceiver(s.cond.right.receiver, []);
+      const lenPtr = B.tmp(),
+        len = B.tmp();
+      B.line(`${lenPtr} = getelementptr inbounds %ScrBytes, ptr ${receiver.name}, i64 0, i32 1`);
+      B.line(`${len} = load ${emitter.sizeType}, ptr ${lenPtr}${bytesHeaderAlias(emitter)}`);
+      if (emitter.sizeType === "i32") {
+        const wide = B.tmp();
+        B.line(`${wide} = sext i32 ${len} to i64`);
+        return wide;
+      }
+      return len;
+    };
     B.startBlock(fast);
     declareAliasScopes(emitter, scoped?.scopes ?? []);
     emitter.bytesBounds = new Set([...originalBounds, ...version.bounds]);
@@ -2901,7 +2996,15 @@ function emitVersionedLoop(
         ]);
     };
     lengthReads(guard?.length);
-    emitter.emitStmt(s);
+    LOOPS.of(emitter).byteScan =
+      scan === null
+        ? priorScan
+        : { loop: s, plan: scan, units: null, bound: guard?.length ?? bytesBound() };
+    try {
+      emitter.emitStmt(s);
+    } finally {
+      LOOPS.of(emitter).byteScan = priorScan;
+    }
     B.br(done);
     if (sharedFast !== undefined) {
       // The bounds hold and a view has shared storage: the accesses skip
@@ -2926,7 +3029,15 @@ function emitVersionedLoop(
         ...[...version.stringReads].map((node) => [node, units] as const),
       ]);
       lengthReads(guard?.unitsLength);
-      emitter.emitStmt(s);
+      LOOPS.of(emitter).byteScan =
+        scan === null
+          ? priorScan
+          : { loop: s, plan: scan, units, bound: guard?.unitsLength ?? null };
+      try {
+        emitter.emitStmt(s);
+      } finally {
+        LOOPS.of(emitter).byteScan = priorScan;
+      }
       B.br(done);
     }
   } finally {

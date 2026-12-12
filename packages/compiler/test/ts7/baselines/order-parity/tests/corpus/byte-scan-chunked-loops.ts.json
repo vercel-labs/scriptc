@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/byte-scan-chunked-loops.ts"
+ ],
+ "diags": []
+}

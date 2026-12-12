@@ -4788,23 +4788,10 @@ export const BUILTIN_MODULE_FENCE_HINTS: Record<
       "Node's setFips(true) succeeds, getFips() answers 1, and later crypto fetches fail with " +
       "ERR_OSSL_EVP_UNSUPPORTED, so this runtime cannot match it — getFips() answers 0 here",
   },
-  http2: {
-    connect:
-      "HTTP/2 client sessions have no lowering — the lowered http2 surface is the SERVER side: " +
-      "createSecureServer({ allowHTTP1: true, cert, key }), which serves HTTP/1.1 only " +
-      "(ALPN never offers h2 — h2-capable clients negotiate down); an HTTP/1.1 client is https.request",
-    createServer:
-      "cleartext (h2c) servers have no lowering — the lowered http2 surface is " +
-      "createSecureServer({ allowHTTP1: true, cert, key }), which serves HTTP/1.1 over TLS " +
-      "(plain HTTP/1.1 is http.createServer)",
-  },
   tls: {
     createSecureContext:
       "the lowered form is createSecureContext({ cert, key }) — an opaque SecureContext handle " +
       "for SNI callbacks (http2.createSecureServer accepts SNICallback); other options fence by name",
-    connect:
-      "the lowered TLS client is https.request({ hostname, port, path, method, ca?, rejectUnauthorized? }); " +
-      "raw tls.connect sockets have no lowering yet",
   },
 };
 

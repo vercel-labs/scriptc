@@ -47815,6 +47815,8 @@
           "tests/corpus/fs-stats-member-tables.cjs",
           "tests/corpus/fs-sync-dynamic-control.cjs",
           "tests/corpus/fs-sync-dynamic-descriptors.cjs",
+          "tests/corpus/fs-utf8-stream-dispose-js.mjs",
+          "tests/corpus/fs-utf8-stream-dispose.ts",
           "tests/corpus/fs-utf8-stream.cjs",
           "tests/corpus/fs-watch-file-names.ts",
           "tests/corpus/fs-watch-file-polling.ts",
@@ -55277,8 +55279,12 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:fs"
+        "status": "supported",
+        "evidence": "compiler-feature:fs.utf8Stream",
+        "tests": [
+          "tests/corpus/fs-utf8-stream-dispose.ts",
+          "tests/corpus/fs-utf8-stream-dispose-js.mjs"
+        ]
       },
       "anchorSource": "exact"
     },

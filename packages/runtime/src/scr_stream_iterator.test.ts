@@ -9,12 +9,14 @@ import { EXECUTABLE_RUNTIME_SOURCES } from "../../compiler/src/backend/native-to
 const exec = promisify(execFile);
 
 /* The dynamic readable.iterator options parser reads a property from an
- * untrusted object: its lookup must use the property's byte length and the
- * value obj_get yields is borrowed. The fixture builds the NUL-suffixed
- * property JSON can spell; a release of the borrowed value is a double free
- * at options teardown, which the sanitized run proves. */
+ * untrusted object: the read is an ordinary property Get (a getter runs, an
+ * inherited member answers), a null options argument is rejected the way
+ * Node's iterator() rejects it, and return(value) answers { value: value,
+ * done: true }. The fixture builds the NUL-suffixed property JSON can spell;
+ * a release of the borrowed value is a double free at options teardown,
+ * which the sanitized run proves. */
 test.skipIf(process.platform === "win32")(
-  "dynamic readable.iterator options borrow their property value",
+  "dynamic readable.iterator options and return values follow Node",
   async () => {
     const dir = await mkdtemp(join(tmpdir(), "scriptc-stream-iterator-"));
     try {
@@ -57,7 +59,7 @@ test.skipIf(process.platform === "win32")(
           ASAN_OPTIONS: "detect_leaks=0",
         },
       });
-      expect(result.stdout).toBe("stream iterator options parse without a borrowed release\n");
+      expect(result.stdout).toBe("stream iterator options and return values follow Node\n");
       expect(result.stderr).toBe("");
     } finally {
       await rm(dir, { recursive: true, force: true });

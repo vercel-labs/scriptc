@@ -24,6 +24,10 @@ struct SdiCtx {
    * return() that arrives with a read pending destroys the source and
    * resolves after that read settles. */
   ScrPromise *pending;
+  /* The value a return() was given while that read was pending (+1, or
+   * NULL for undefined): the deferred result is the queued return()'s, so
+   * the callback that answers it needs the value the call carried. */
+  ScrDyn *return_value;
 };
 
 static SdiCtx *sdi_ref(SdiCtx *c) {
@@ -34,6 +38,7 @@ static SdiCtx *sdi_ref(SdiCtx *c) {
 static void sdi_unref(SdiCtx *c) {
   if (--c->rc > 0) return;
   if (c->pending) scr_promise_release(c->pending);
+  if (c->return_value) scr_dyn_release(c->return_value);
   if (c->s) scr_stream_release(c->s);
   free(c);
 }
@@ -50,18 +55,20 @@ static ScrClosure *sdi_closure(void *fn, SdiCtx *c) {
 
 static SdiCtx *sdi_of(ScrClosure *cl) { return scr_box_get_ref(cl->caps[0]); /* +1 */ }
 
-/* IteratorResult { value: undefined, done: true }, +1. */
-static ScrDyn *sdi_done_result(void) {
+/* IteratorResult { value: `value` (undefined when NULL), done: true }, +1.
+ * `value` is +1 and moves into the result. */
+static ScrDyn *sdi_done_result(ScrDyn *value) {
   ScrDyn *result = scr_dyn_new_obj();
-  scr_dyn_obj_set(result, "value", 5, scr_dyn_retain(scr_dyn_undefined()));
+  scr_dyn_obj_set(result, "value", 5,
+                  value != NULL ? value : scr_dyn_retain(scr_dyn_undefined()));
   scr_dyn_obj_set(result, "done", 4, scr_dyn_new_bool(true));
   return result;
 }
 
-/* The same result behind a settled promise (+1). */
-static ScrPromise *sdi_done_promise(void) {
+/* The same result behind a settled promise (+1). `value` is +1. */
+static ScrPromise *sdi_done_promise(ScrDyn *value) {
   ScrPromise *p = scr_promise_new();
-  scr_promise_fulfill_ref(p, sdi_done_result(), scr_dyn_retain_v, scr_dyn_release_v, NULL);
+  scr_promise_fulfill_ref(p, sdi_done_result(value), scr_dyn_retain_v, scr_dyn_release_v, NULL);
   return p;
 }
 
@@ -77,7 +84,7 @@ static ScrDyn *sdi_next(ScrClosure *cl, ScrDyn *const *args, size_t argc) {
   (void)argc;
   SdiCtx *c = sdi_of(cl);
   ScrPromise *p = c->s && !c->finished ? scr_stream_next_result_dyn(c->s) : NULL;
-  if (!p) p = sdi_done_promise();
+  if (!p) p = sdi_done_promise(NULL);
   if (c->pending) scr_promise_release(c->pending);
   c->pending = scr_promise_retain(p);
   ScrDyn *out = sdi_promise_dyn(p);
@@ -100,7 +107,7 @@ static bool sdi_preserves_half_open(ScrStream *s) {
 /* The deferred half of return(): the outstanding read has settled, so the
  * source is destroyed unless it ended half-open (a read that completed at
  * EOF keeps the writable side alive, as Node's finally does), and the
- * iteration answers { value: undefined, done: true }. */
+ * iteration answers { value: <the queued return()'s value>, done: true }. */
 static ScrDyn *sdi_return_done(ScrClosure *cl, ScrDyn *const *args, size_t argc) {
   (void)args;
   (void)argc;
@@ -110,8 +117,10 @@ static ScrDyn *sdi_return_done(ScrClosure *cl, ScrDyn *const *args, size_t argc)
     scr_stream_release(scr_stream_destroy(c->s, NULL));
     if (scr_exc_pending()) scr_exc_clear();
   }
+  ScrDyn *value = c->return_value;
+  c->return_value = NULL;
   sdi_unref(c);
-  return sdi_done_result();
+  return sdi_done_result(value);
 }
 
 /* A dynamic function running sdi_return_done, holding the context alive
@@ -136,15 +145,20 @@ static ScrDyn *sdi_return_callback(SdiCtx *c) {
  * generator queues return() behind the outstanding next(), and the return
  * promise resolves then. */
 static ScrDyn *sdi_return(ScrClosure *cl, ScrDyn *const *args, size_t argc) {
-  (void)args;
-  (void)argc;
   SdiCtx *c = sdi_of(cl);
+  /* Node's return(value) answers { value, done: true }: the value the call
+   * carries, not undefined. */
+  ScrDyn *value = argc > 0 ? scr_dyn_retain(args[0]) : NULL;
   bool first = !c->finished;
   c->finished = true;
   bool half_open_preserved = sdi_preserves_half_open(c->s);
   if (first && c->s && c->destroy_on_return && !half_open_preserved &&
       scr_stream_prop(c->s, "destroyed") == 0) {
     if (c->pending) {
+      /* The queued return() answers with this call's value, so the context
+       * holds it until the outstanding read settles. */
+      if (c->return_value) scr_dyn_release(c->return_value);
+      c->return_value = value;
       ScrDyn *cb = sdi_return_callback(c);
       ScrDyn *chained = scr_dyn_promise_then(c->pending, cb, cb, NULL);
       scr_dyn_release(cb);
@@ -154,7 +168,7 @@ static ScrDyn *sdi_return(ScrClosure *cl, ScrDyn *const *args, size_t argc) {
     scr_stream_release(scr_stream_destroy(c->s, NULL));
     if (scr_exc_pending()) scr_exc_clear();
   }
-  ScrDyn *out = sdi_promise_dyn(sdi_done_promise());
+  ScrDyn *out = sdi_promise_dyn(sdi_done_promise(value));
   sdi_unref(c);
   return out;
 }
@@ -228,25 +242,30 @@ ScrDyn *scr_stream_iterator(ScrStream *s, bool destroy_on_return) {
   return it;
 }
 
-/* iterator(options) over a checked-dynamic receiver: an options object with
- * destroyOnReturn (default true), Node's object validation for anything
- * else. */
+/* iterator(options) over a checked-dynamic receiver: an options object whose
+ * destroyOnReturn is read as Node reads it (default true), Node's object
+ * validation for anything else. */
 ScrDyn *scr_stream_dyn_iterator(ScrStream *s, ScrDyn *const *args, size_t argc) {
   bool destroy_on_return = true;
   ScrDyn *options = argc > 0 ? args[0] : scr_dyn_undefined();
-  if (options->kind != SCR_DYN_UNDEF && options->kind != SCR_DYN_NULL) {
+  /* readable.js's iterator() validates `options !== undefined`, so an
+   * explicit null is rejected like any other non-object while the omitted
+   * argument is the default options. */
+  if (options->kind != SCR_DYN_UNDEF) {
     if (options->kind != SCR_DYN_OBJ) {
       scr_dyn_arg_type_fail("options", "of type object", options);
       return NULL;
     }
-    /* Node tests `options?.destroyOnReturn !== false`: only the boolean
-     * false turns the destroy off, so an explicit undefined (and every other
-     * non-false value) keeps Node's default cleanup. obj_get answers a
-     * BORROWED value; the key is the property's fifteen bytes, NUL
-     * excluded. */
-    ScrDyn *flag = scr_dyn_obj_get(options, "destroyOnReturn", 15);
-    if (flag != NULL && flag->kind == SCR_DYN_BOOL && flag->v.b == false)
-      destroy_on_return = false;
+    /* Node tests `options?.destroyOnReturn !== false` as an ordinary
+     * property read: a getter runs with the options object as its receiver
+     * and a member inherited from the prototype answers, so only the
+     * boolean false turns the destroy off. option_read answers +1, or NULL
+     * with a getter's exception pending. */
+    ScrDyn *flag = scr_dyn_option_read(options, "destroyOnReturn",
+                                       sizeof "destroyOnReturn" - 1);
+    if (flag == NULL) return NULL;
+    if (flag->kind == SCR_DYN_BOOL && flag->v.b == false) destroy_on_return = false;
+    scr_dyn_release(flag);
   }
   if (scr_exc_pending()) return NULL;
   return scr_stream_iterator(s, destroy_on_return);

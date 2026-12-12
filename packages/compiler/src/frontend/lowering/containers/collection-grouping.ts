@@ -1,5 +1,5 @@
 import { keyedHelperName } from "../stable-names.js";
-import { boolLit, countedFor, dynUndefinedExpr, numLit, varRef } from "../../../ir/build.js";
+import { boolLit, dynUndefinedExpr, numLit, varRef } from "../../../ir/build.js";
 import * as ts from "../../ts7/adapter.js";
 import type { Lowerer } from "../lowerer.js";
 import {
@@ -17,9 +17,11 @@ import {
   UNDEFINED_T,
   VOID,
   arrayOf,
+  isUnitType,
   typeEquals,
 } from "../../../ir/ir.js";
 import { isJsSourceFile, locOf } from "../../program.js";
+import { arrayValueRead, arrayValueStore, arrayValueType } from "../array-values.js";
 import { type GenType, genStep, genValue, stepDrivable } from "../lower-generators.js";
 import { lowerArrayCallback } from "./callback-arguments.js";
 import { iteratorCanStep } from "../iterator-consumption.js";
@@ -75,16 +77,26 @@ export function lowerGroupByStaticCall(
   }
   const groupT = arrayOf(elem);
   const fNode = call.arguments.nodes[1]!;
+  // The value one visited index binds (groupedValueType): an array that may
+  // hold a hole or a present undefined hands the callback undefined there,
+  // as Node's array iterator does, so the walk and the groups hold the
+  // element's undefined-armed value. The optional-read prepass widened the
+  // callback's parameter for such a call; a source it proved dense keeps
+  // the element itself.
+  const present = groupedElementsPresent(lowerer, call, items.type);
+  const valueT = groupedValueType(lowerer, items.type, present);
   // An unannotated JavaScript callback parameter takes the element.
   const f =
     isJsSourceFile(ts.getSourceFileOfNode(fNode)) &&
     (ts.isArrowFunction(fNode) || ts.isFunctionExpression(fNode))
-      ? lowerArrayCallback(lowerer, fNode, [elem], groupT, true).fnArg
+      ? lowerArrayCallback(lowerer, fNode, [valueT], groupT, true).fnArg
       : lowerer.lowerExpr(fNode);
   if (
     f.type.kind !== "func" ||
     f.type.params.length > 2 ||
-    (f.type.params.length >= 1 && !typeEquals(f.type.params[0]!, elem)) ||
+    (f.type.params.length >= 1 &&
+      !typeEquals(f.type.params[0]!, valueT) &&
+      !typeEquals(f.type.params[0]!, elem)) ||
     (f.type.params.length === 2 && f.type.params[1]!.kind !== "f64")
   ) {
     lowerer.badType(call.arguments.nodes[1]!, lowerer.typeOf(call.arguments.nodes[1]!));
@@ -113,12 +125,14 @@ export function lowerGroupByStaticCall(
         "the result must be Map<K, T[]> over the callback's K and the items' T — annotate: Map.groupBy<K, T>(items, f)",
       );
     }
-    const key = `map.groupBy:${typeKey(items.type)}:${typeKey(f.type)}`;
+    const key = `map.groupBy:${typeKey(items.type)}:${typeKey(f.type)}${present ? "" : ":holes"}`;
     let helper = lowerer.mapHofHelpers.get(key);
     if (!helper) {
       helper = keyedHelperName(lowerer, "%map.groupBy", key);
       lowerer.mapHofHelpers.set(key, helper);
-      lowerer.liftedFns.push(buildGroupByFn(lowerer, helper, items.type, f.type, resultT, loc));
+      lowerer.liftedFns.push(
+        buildGroupByFn(lowerer, helper, items.type, f.type, resultT, present, loc),
+      );
     }
     return { kind: "call", callee: helper, args: [items, f], type: resultT, loc };
   }
@@ -155,12 +169,14 @@ export function lowerGroupByStaticCall(
     kind: "record",
     shapeId: lowerer.shapes.intern([], false, lowerer.withUndefinedArm(groupT), []),
   };
-  const key = `object.groupBy:${typeKey(items.type)}:${typeKey(f.type)}`;
+  const key = `object.groupBy:${typeKey(items.type)}:${typeKey(f.type)}${present ? "" : ":holes"}`;
   let helper = lowerer.mapHofHelpers.get(key);
   if (!helper) {
     helper = keyedHelperName(lowerer, "%object.groupBy", key);
     lowerer.mapHofHelpers.set(key, helper);
-    lowerer.liftedFns.push(buildGroupByFn(lowerer, helper, items.type, f.type, resultT, loc));
+    lowerer.liftedFns.push(
+      buildGroupByFn(lowerer, helper, items.type, f.type, resultT, present, loc),
+    );
   }
   return { kind: "call", callee: helper, args: [items, f], type: resultT, loc };
 }
@@ -581,15 +597,30 @@ function buildDynGroupByFn(
   };
 }
 
-/** The groupBy helper body — one loop, two grouping stores:
+/** The groupBy helper body: one loop, two grouping stores:
  *
  *   g = new Map() | {}
- *   for (i = 0; i < items.length; i++) {
+ *   for (i = 0; i < items.length; i++) {   // items.length read every step
  *     v = items[i]; k = f(v[, i]);
  *     cur = g.get(k)                    // the V|undefined union read
  *     if (cur is undefined) g.set(k, [v]); else cur.push(v);
  *   }
  *   return g
+ *
+ * An array's length is LIVE, as it is for the array iterator Node's GroupBy
+ * steps: a callback that pushes extends the walk to the new elements, and one
+ * that shrinks ends it, where the snapshot a counted loop took visited stale
+ * indexes in both directions. The element is read through the array itself
+ * (arrayValueRead), so a hole answers undefined as it does in Node.
+ *
+ * `present` says every visited index holds a value: always for a Set, a Map
+ * or a generator, and for an array the optional-read analysis proved free of
+ * holes and present undefined. Otherwise one visited index binds the
+ * element's undefined-armed value (groupedValueType). That undefined reaches
+ * the callback and is stored in its group as a present undefined
+ * (arrayValueStore), as Node's groups hold it. A callback value whose
+ * parameter the analysis could not widen takes the checked conversion into
+ * its parameter type instead.
  *
  * The map read/write are mapIntrinsic get/set; the record pair are the
  * overflow keyed get/set with an f64 key stringified first (JS property
@@ -601,9 +632,13 @@ function buildGroupByFn(
   sourceT: IrType,
   fnT: IrType & { kind: "func" },
   resultT: (IrType & { kind: "map" }) | (IrType & { kind: "record" }),
+  present: boolean,
   loc: SrcLoc,
 ): IrFunction {
   const elem = groupedElement(lowerer, sourceT)!;
+  const valueT = groupedValueType(lowerer, sourceT, present);
+  // The bound value carries undefined beside the element (see above).
+  const holes = !typeEquals(valueT, elem);
   const itemsT = arrayOf(elem) as IrType & { kind: "array" };
   const keyT = fnT.ret;
   const arity = fnT.params.length;
@@ -616,6 +651,20 @@ function buildGroupByFn(
   const arrTag = lowerer.armTag(iv.unionId, itemsT);
   const undefTag = lowerer.armTag(iv.unionId, UNDEFINED_T);
 
+  // The value one visited index binds. A source that may hold a hole or a
+  // present undefined is read through the array itself (arrayValueRead), so
+  // either answers undefined as it does for the array iterator Node's GroupBy
+  // steps, and the walk keeps that undefined. A source proven dense reads the
+  // element directly: a missing value the proof excluded would trap there
+  // instead of producing a wrong value.
+  const elementRead = (): IrExpr => {
+    const items = varRef("items.0", sourceT, loc);
+    const index = varRef("i.0", F64, loc);
+    if (present) return { kind: "arrayGet", arr: items, index, type: elem, loc };
+    const read = arrayValueRead(lowerer, items, index, elem, loc);
+    return typeEquals(read.type, valueT) ? read : lowerer.coerceToExpected(read, valueT);
+  };
+  const vRef = (): IrExpr => varRef("v.0", valueT, loc);
   const gRef = (): IrExpr => varRef("g.0", resultT, loc);
   const kRef = (): IrExpr => varRef("k.0", keyT, loc);
   // Record keys are property keys: an f64 key stringifies (JS's exact
@@ -636,12 +685,60 @@ function buildGroupByFn(
           type: iv,
           loc,
         };
-  const freshGroup = (): IrExpr => ({
-    kind: "arrayLit",
-    elems: [varRef("v.0", elem, loc)],
+  // A new group holds the visited value. An undefined-armed value is
+  // stored through arrayValueStore, which writes undefined as a present
+  // undefined, into the empty group `grp.0` the store then hands on.
+  const freshGroup = (): IrExpr =>
+    holes ? varRef("grp.0", itemsT, loc) : { kind: "arrayLit", elems: [vRef()], type: itemsT, loc };
+  const fillGroup = (): IrStmt[] =>
+    holes
+      ? [
+          {
+            kind: "varDecl",
+            localId: "grp.0",
+            init: { kind: "arrayLit", elems: [], type: itemsT, loc },
+            loc,
+          },
+          arrayValueStore(lowerer, varRef("grp.0", itemsT, loc), numLit(0, loc), vRef(), elem, loc),
+        ]
+      : [];
+  const curGroup = (): IrExpr => ({
+    kind: "unionNarrow",
+    unionId: iv.unionId,
+    tag: arrTag,
+    value: varRef("cur.0", iv, loc),
     type: itemsT,
     loc,
   });
+  const appendToGroup = (): IrStmt =>
+    holes
+      ? arrayValueStore(
+          lowerer,
+          curGroup(),
+          {
+            kind: "arrIntrinsic",
+            method: "length",
+            receiver: curGroup(),
+            args: [],
+            type: F64,
+            loc,
+          },
+          vRef(),
+          elem,
+          loc,
+        )
+      : {
+          kind: "exprStmt",
+          expr: {
+            kind: "arrIntrinsic",
+            method: "push",
+            receiver: curGroup(),
+            args: [vRef()],
+            type: F64,
+            loc,
+          },
+          loc,
+        };
   const groupWrite = (): IrStmt =>
     isMap
       ? {
@@ -672,17 +769,71 @@ function buildGroupByFn(
           loc,
         };
   const callArgs: IrExpr[] = [];
-  if (arity >= 1) callArgs.push(varRef("v.0", elem, loc));
+  // A callback whose parameter is the element itself while the walk binds
+  // the undefined-armed value takes the checked conversion into it.
+  if (arity >= 1)
+    callArgs.push(
+      typeEquals(fnT.params[0]!, valueT)
+        ? vRef()
+        : lowerer.coerceToExpected(vRef(), fnT.params[0]!),
+    );
   if (arity === 2) callArgs.push(varRef("i.0", F64, loc));
+  // One visited index: bind the element, run the callback, then the grouping
+  // store. The array loop owns the element bind; groupedWalk binds it for the
+  // other sources, whose elements are never a hole.
+  const bindElement = (): IrStmt => ({ kind: "varDecl", localId: "v.0", init: elementRead(), loc });
+  const bumpIndex = (): IrStmt => ({
+    kind: "assign",
+    localId: "i.0",
+    value: {
+      kind: "bin",
+      op: "+",
+      left: varRef("i.0", F64, loc),
+      right: numLit(1, loc),
+      type: F64,
+      loc,
+    },
+    loc,
+  });
+  const perElement: IrStmt[] = [
+    {
+      kind: "varDecl",
+      localId: "k.0",
+      init: {
+        kind: "callValue",
+        callee: varRef("f.0", fnT, loc),
+        args: callArgs,
+        type: keyT,
+        loc,
+      },
+      loc,
+    },
+    { kind: "varDecl", localId: "cur.0", init: groupRead(), loc },
+    {
+      kind: "if",
+      cond: {
+        kind: "unionIsTag",
+        unionId: iv.unionId,
+        tag: undefTag,
+        negated: false,
+        value: varRef("cur.0", iv, loc),
+        type: BOOL,
+        loc,
+      },
+      then: [...fillGroup(), groupWrite()],
+      else_: [appendToGroup()],
+      loc,
+    },
+  ];
   const locals: IrLocal[] = [
-    { id: "items.0", name: "items", type: itemsT, mutable: true },
+    { id: "items.0", name: "items", type: sourceT, mutable: true },
     { id: "f.0", name: "f", type: fnT, mutable: true },
     { id: "g.0", name: "g", type: resultT, mutable: false },
-    { id: "n.0", name: "n", type: F64, mutable: false },
     { id: "i.0", name: "i", type: F64, mutable: true },
-    { id: "v.0", name: "v", type: elem, mutable: false },
+    { id: "v.0", name: "v", type: valueT, mutable: false },
     { id: "k.0", name: "k", type: keyT, mutable: false },
     { id: "cur.0", name: "cur", type: iv, mutable: false },
+    ...(holes ? [{ id: "grp.0", name: "group", type: itemsT, mutable: false }] : []),
   ];
   const body: IrStmt[] = [
     {
@@ -694,94 +845,35 @@ function buildGroupByFn(
         : { kind: "recordLit", fields: [], nullProto: true, type: resultT, loc },
       loc,
     },
-    {
-      kind: "varDecl",
-      localId: "n.0",
-      init: {
-        kind: "arrIntrinsic",
-        method: "length",
-        receiver: varRef("items.0", itemsT, loc),
-        args: [],
-        type: F64,
-        loc,
-      },
-      loc,
-    },
-    countedFor(loc, varRef("n.0", F64, loc), () => [
-      {
-        kind: "varDecl",
-        localId: "v.0",
-        init: {
-          kind: "arrayGet",
-          arr: varRef("items.0", itemsT, loc),
-          index: varRef("i.0", F64, loc),
-          type: elem,
-          loc,
-        },
-        loc,
-      },
-      {
-        kind: "varDecl",
-        localId: "k.0",
-        init: {
-          kind: "callValue",
-          callee: varRef("f.0", fnT, loc),
-          args: callArgs,
-          type: keyT,
-          loc,
-        },
-        loc,
-      },
-      { kind: "varDecl", localId: "cur.0", init: groupRead(), loc },
-      {
-        kind: "if",
-        cond: {
-          kind: "unionIsTag",
-          unionId: iv.unionId,
-          tag: undefTag,
-          negated: false,
-          value: varRef("cur.0", iv, loc),
-          type: BOOL,
-          loc,
-        },
-        then: [groupWrite()],
-        else_: [
+    { kind: "varDecl", localId: "i.0", init: numLit(0, loc), loc },
+    ...(sourceT.kind === "array"
+      ? [
           {
-            kind: "exprStmt",
-            expr: {
-              kind: "arrIntrinsic",
-              method: "push",
-              receiver: {
-                kind: "unionNarrow",
-                unionId: iv.unionId,
-                tag: arrTag,
-                value: varRef("cur.0", iv, loc),
-                type: itemsT,
+            kind: "while",
+            // The length is read on every test: the walk follows the array
+            // the callbacks hold, exactly as Node's array iterator does.
+            cond: {
+              kind: "bin",
+              op: "<",
+              left: varRef("i.0", F64, loc),
+              right: {
+                kind: "arrIntrinsic",
+                method: "length",
+                receiver: varRef("items.0", sourceT, loc),
+                args: [],
+                type: F64,
                 loc,
               },
-              args: [varRef("v.0", elem, loc)],
-              type: F64,
+              type: BOOL,
               loc,
             },
+            body: [bindElement(), ...perElement, bumpIndex()],
             loc,
-          },
-        ],
-        loc,
-      },
-    ]),
+          } as IrStmt,
+        ]
+      : groupedWalk(lowerer, sourceT, elem, perElement, loc, (local) => locals.push(local))),
     { kind: "return", value: gRef(), loc },
   ];
-  if (sourceT.kind !== "array") {
-    // Another iterable: the same per-element statements over its own
-    // walk, the callback's index counted by hand.
-    const loop = body[2] as IrStmt & { kind: "for" };
-    const perElement = loop.body.slice(1);
-    locals[0] = { id: "items.0", name: "items", type: sourceT, mutable: true };
-    const walk = groupedWalk(lowerer, sourceT, elem, perElement, loc, (local) =>
-      locals.push(local),
-    );
-    body.splice(1, 2, { kind: "varDecl", localId: "i.0", init: numLit(0, loc), loc }, ...walk);
-  }
   return {
     name,
     params: [
@@ -819,6 +911,33 @@ function groupedElement(lowerer: Lowerer, sourceT: IrType): IrType | null {
     default:
       return null;
   }
+}
+
+/** Every index a grouped array source visits holds a value: the
+ * optional-read analysis proved the call's array free of holes and present
+ * undefined (Lowerer.presentElementCalls). Other sources always deliver
+ * values. */
+function groupedElementsPresent(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  sourceT: IrType,
+): boolean {
+  if (sourceT.kind !== "array") return true;
+  const elem = sourceT.elem;
+  return (
+    lowerer.presentElementCalls.has(call) &&
+    elem.kind !== "dyn" &&
+    elem.kind !== "void" &&
+    !isUnitType(elem)
+  );
+}
+
+/** The value one visited index binds: the element, or for an array source
+ * that may hold a hole or a present undefined, the value an array read
+ * answers (the element's undefined-armed value). */
+function groupedValueType(lowerer: Lowerer, sourceT: IrType, present: boolean): IrType {
+  const elem = groupedElement(lowerer, sourceT)!;
+  return present || sourceT.kind !== "array" ? elem : arrayValueType(lowerer, elem);
 }
 
 /** The walk of a Set, Map or generator source: binds `v.0` to each element,

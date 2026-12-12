@@ -9,6 +9,7 @@ import { hasForeignFfiCallback } from "./ffi-callbacks.js";
 import type { NativeLinkFeatures } from "./native-link-info.js";
 import { withRequiredLinkFeatures } from "./native-link-info-core.js";
 import { youngNurseryRequested } from "./young-nursery.js";
+import { observesStacks, uncaughtValuesAreNative } from "./stack-observations.js";
 
 /** Whether a build hands the program's sources to the emitter
  * (LlvmTargetOptions.debugSources): `--optimization dev` without
@@ -113,6 +114,14 @@ export function executableLinkFeatures(
     dynAsync: features.dynAsync,
     ...(features.promiseGeneric ? { promiseGeneric: true } : {}),
     ...(features.dynTier ? { dynTier: true } : {}),
+    ...(!observesStacks(mod) &&
+    uncaughtValuesAreNative(mod) &&
+    !features.dynTier &&
+    !features.dynAsync &&
+    !features.nodeIsland &&
+    mod.workers !== true
+      ? { plainErrorHandling: true }
+      : {}),
     ...(features.streamDyn ? { streamDyn: true } : {}),
     ...(features.handleProps ? { handleProps: true } : {}),
     ...(features.childLifecycle ? { childLifecycle: true } : {}),

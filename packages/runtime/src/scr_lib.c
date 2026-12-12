@@ -8107,6 +8107,8 @@ static bool scr_stdin_platform_enter(ScrStdinMode mode) {
     t.c_lflag &= (tcflag_t)~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
     t.c_cflag &= (tcflag_t)~(CSIZE | PARENB);
     t.c_cflag |= (tcflag_t)CS8;
+    t.c_cc[VMIN] = 1;
+    t.c_cc[VTIME] = 0;
   }
   int rc;
   do {

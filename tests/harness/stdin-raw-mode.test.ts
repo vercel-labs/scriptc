@@ -39,12 +39,12 @@ async function onTerminal(command: readonly string[], env: NodeJS.ProcessEnv) {
 /** The fixture compiled and run on a PTY next to the pinned Node's own run of
  * it: the oracle must produce `expected`, and the binary must match it
  * byte for byte. */
-async function differential(script: string, expected: string) {
+async function differential(script: string, expected: string, observeArgs: readonly string[] = []) {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-stdin-raw-mode-"));
   try {
     const entry = join(fixture, script);
     const oracle = await onTerminal(
-      [process.execPath, "--experimental-strip-types", entry],
+      [...observeArgs, process.execPath, "--experimental-strip-types", entry],
       process.env,
     );
     expect(oracle).toEqual({ out: expected, code: 0 });
@@ -60,7 +60,7 @@ async function differential(script: string, expected: string) {
       process.platform === "darwin" && process.env["SCRIPTC_SAN"] === "1"
         ? { ...process.env, MallocNanoZone: "0" }
         : process.env;
-    const native = await onTerminal([result.binaryPath], nativeEnv);
+    const native = await onTerminal([...observeArgs, result.binaryPath], nativeEnv);
     expect(native).toEqual(oracle);
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -71,6 +71,18 @@ test.skipIf(process.platform === "win32")(
   "setRawMode's modes and rawMode match Node on a terminal",
   async () => {
     await differential("main.ts", expected);
+  },
+  60_000,
+);
+
+/** 'io' also applies cfmakeraw's VMIN 1 and VTIME 0, where the harness seeded
+ * the PTY with 7 and 9: a mode that left them alone would show those. */
+const expectedIoVmin = "io-done\n[vmin=1 vtime=0]\n";
+
+test.skipIf(process.platform === "win32")(
+  "'io' sets VMIN and VTIME as cfmakeraw does",
+  async () => {
+    await differential("io-vmin.ts", expectedIoVmin, ["--termios-after=io-done"]);
   },
   60_000,
 );

@@ -127,6 +127,7 @@ const INERT_LIB_CALLS = new Set<IrLibFn>([
   "process.execPath",
   "process.isTTY",
   "process.isTTYValue",
+  "process.stdinIsTTY",
   "worker.data",
   "worker.isMainThread",
   "worker.parentPort",

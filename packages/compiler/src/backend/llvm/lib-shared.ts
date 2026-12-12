@@ -600,6 +600,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "process.stdioWriteStr": "scr_stdio_write_str_dyn",
   "process.stderrWrite": "scr_process_stderr_write",
   "process.isTTY": "scr_process_is_tty",
+  "process.stdinIsTTY": "scr_process_stdin_is_tty",
   "process.isTTYValue": "scr_process_is_tty_value",
   // A promise that never settles (events.once of an event a synchronous
   // stream never emits); a fresh pending promise is its owned result.
@@ -1862,7 +1863,11 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "worker.broadcastChannel": "scr_worker_broadcast_channel",
   "event.broadcastInstall": "scr_et_broadcast_install",
   "process.stdinDestroy": "scr_process_stdin_destroy",
-  "process.stdinSetRawMode": "scr_process_stdin_set_raw_mode",
+  "process.stdinSetRawMode": "scr_process_stdin_set_raw_mode_bool",
+  "process.stdinSetRawModeIo": "scr_process_stdin_set_raw_mode_io",
+  "process.stdinSetRawModeNamed": "scr_process_stdin_set_raw_mode_named",
+  "process.stdinSetRawModeValue": "scr_process_stdin_set_raw_mode_value",
+  "process.stdinRawMode": "scr_process_stdin_raw_mode",
   "stdin.pause": "scr_stdin_pause",
   "stdin.resume": "scr_stdin_resume",
   "stdin.ref": "scr_stdin_ref",

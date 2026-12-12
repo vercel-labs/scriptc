@@ -43,6 +43,8 @@ export const processNeverThrow: readonly IrLibFn[] = [
   "process.isTTYOf",
   "process.columnsOf",
   "process.rowsOf",
+  "process.stdinRawMode",
+  "process.stdinIsTTY",
   // Registers a resize (SIGWINCH) handler for a descriptor; the list grows
   // with realloc, whose failure aborts, and no JS value is coerced.
   "stdio.onResize",

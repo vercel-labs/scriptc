@@ -418,11 +418,16 @@ interface StdinStream {
   readonly readableLength: number;
   destroy(): void;
   setEncoding(encoding: "utf8"): void;
-  /* Termios raw mode on a TTY stdin (libuv's UV_TTY_MODE_RAW, the mode
-   * Node applies); on a NON-TTY stdin the member does not exist in Node
-   * and the call throws Node's exact catchable TypeError. Node returns
+  /* Termios raw mode on a TTY stdin: true and 'raw' are libuv's
+   * UV_TTY_MODE_RAW, 'io' is UV_TTY_MODE_IO (binary-safe I/O), and false
+   * restores the entry state; a string naming no mode throws Node's
+   * ERR_INVALID_ARG_VALUE. On a NON-TTY stdin the member does not exist in
+   * Node and the call throws Node's exact catchable TypeError. Node returns
    * `this` for chaining; here the call is statement-position only. */
-  setRawMode(mode: boolean): void;
+  setRawMode(mode: boolean | "raw" | "io"): void;
+  /* The mode the last setRawMode call left: 'raw', 'io' or false, and
+   * undefined on a non-TTY stdin, where Node's own property is absent. */
+  readonly rawMode: "raw" | "io" | false;
   [Symbol.asyncIterator](): AsyncIterableIterator<Uint8Array>;
 }
 
@@ -593,80 +598,7 @@ declare var process: {
    * values, ending at EOF). setEncoding("utf8") makes later 'data' chunks
    * strings, split multibyte sequences included. off()/removeListener()
    * remove a listener by function identity, as Node does. */
-  stdin: {
-    readonly isTTY: boolean;
-    /* The descriptor the stream is built over (Node reports 0 here and
-     * 1/2 on stdout/stderr, whatever the underlying file is). */
-    readonly fd: 0;
-    /* True while a TTY stdin runs in raw mode; Node's own property is
-     * undefined on a non-TTY stdin (the `x || false` idiom). */
-    readonly isRaw: boolean;
-    on(event: "data", listener: (chunk: Uint8Array) => void): void;
-    /* After setEncoding("utf8"), 'data' delivers strings. */
-    on(event: "data", listener: (chunk: string) => void): void;
-    on(event: "end", listener: () => void): void;
-    on(event: "error", listener: (err: Error) => void): void;
-    /* Paused mode, as in Node: input stays buffered for read(), and the
-     * listener runs when input arrives while a read wanted more, and once
-     * at EOF. A 'readable' listener keeps the loop alive until EOF. */
-    on(event: "readable", listener: () => void): void;
-    /* readline.emitKeypressEvents(process.stdin)'s keys */
-    on(
-      event: "keypress",
-      listener: (str: string | undefined, key: import("readline").Key) => void,
-    ): void;
-    once(event: "data", listener: (chunk: Uint8Array) => void): void;
-    once(event: "data", listener: (chunk: string) => void): void;
-    once(event: "end", listener: () => void): void;
-    once(event: "error", listener: (err: Error) => void): void;
-    once(event: "readable", listener: () => void): void;
-    once(
-      event: "keypress",
-      listener: (str: string | undefined, key: import("readline").Key) => void,
-    ): void;
-    off(event: "data", listener: (chunk: Uint8Array) => void): void;
-    off(event: "data", listener: (chunk: string) => void): void;
-    off(event: "end", listener: () => void): void;
-    off(event: "error", listener: (err: Error) => void): void;
-    off(event: "readable", listener: () => void): void;
-    removeListener(event: "data", listener: (chunk: Uint8Array) => void): void;
-    removeListener(event: "data", listener: (chunk: string) => void): void;
-    removeListener(event: "end", listener: () => void): void;
-    removeListener(event: "error", listener: (err: Error) => void): void;
-    removeListener(event: "readable", listener: () => void): void;
-    /* The readable half of the stream. pause()/resume() set Node's flowing
-     * flag (input buffers instead of reaching 'data' listeners while
-     * paused, and flows again on resume); Node answers `this` and this
-     * call is statement-position only. read([size]) takes held input with
-     * Node's size coercion: a fractional size truncates, NaN (or no size)
-     * reads everything held, a size of zero or less reads nothing, and a
-     * size above 1 GiB throws Node's ERR_OUT_OF_RANGE. Null answers
-     * "nothing yet", and the answer is a Buffer, both exactly Node's.
-     * readableLength is what waits.
-     * isPaused() answers Node's paused mode: true after pause() or once a
-     * 'readable' listener is attached, and resume() with such a listener
-     * (or 'end') does not clear it. */
-    pause(): void;
-    resume(): void;
-    isPaused(): boolean;
-    /* Node's handle refcount: unref() lets the process exit with a
-     * consumer still registered, and ref() (the default) makes a consumer
-     * keep it alive again. Data still arrives while other work holds the
-     * loop, as in Node. Node returns `this` for chaining; this call is
-     * statement-position only. */
-    ref(): void;
-    unref(): void;
-    read(size?: number): Buffer | null;
-    readonly readableLength: number;
-    destroy(): void;
-    setEncoding(encoding: "utf8"): void;
-    /* Termios raw mode on a TTY stdin (libuv's UV_TTY_MODE_RAW, the mode
-     * Node applies); on a NON-TTY stdin the member does not exist in Node
-     * and the call throws Node's exact catchable TypeError. Node returns
-     * `this` for chaining; here the call is statement-position only. */
-    setRawMode(mode: boolean): void;
-    [Symbol.asyncIterator](): AsyncIterableIterator<Uint8Array>;
-  };
+  stdin: StdinStream;
   /* Process events, the CLI slice: the named POSIX signals (watching a
    * signal replaces its default disposition; removing the last listener
    * restores it; signal listeners never keep the loop alive — all Node's

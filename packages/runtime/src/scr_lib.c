@@ -7908,6 +7908,18 @@ ScrBytes *scr_fs_read_fd_bytes(double fd) {
 
 /* ── the tty probes ──────────────────────────────────────────────────── */
 
+/* Whether stdin is a terminal, decided the first time anything asks. Node
+ * builds its ReadStream once and keeps that kind, so a terminal that hangs
+ * up later still answers for process.stdin's terminal members, and the mode
+ * verbs run and report their failure instead of vanishing. tty.isatty probes
+ * the descriptor through scr_process_is_tty, so it stays live. */
+static SCR_TL int scr_stdin_tty_state = -1;
+
+bool scr_process_stdin_is_tty(void) {
+  if (scr_stdin_tty_state < 0) scr_stdin_tty_state = isatty(0) != 0;
+  return scr_stdin_tty_state != 0;
+}
+
 bool scr_process_is_tty(double fd) {
   if (!isfinite(fd) || fd < 0 || fd > INT_MAX || trunc(fd) != fd) return false;
   return isatty((int)fd) != 0;
@@ -7946,16 +7958,55 @@ static double scr_process_dimension(double fd, bool rows) {
 double scr_process_columns(double fd) { return scr_process_dimension(fd, false); }
 double scr_process_rows(double fd) { return scr_process_dimension(fd, true); }
 
-/* process.stdin.setRawMode(mode). TTY stdin: libuv's UV_TTY_MODE_RAW
- * termios flag set — exactly what Node's setRawMode(true) applies — and
+/* process.stdin.setRawMode(mode). TTY stdin: libuv's termios mode —
+ * setRawMode(true)/'raw' is UV_TTY_MODE_RAW, 'io' is UV_TTY_MODE_IO, and
  * setRawMode(false) restores the termios saved at the first raw entry
  * (libuv's orig_termios), a no-op when raw mode was never entered.
  * NON-TTY stdin: Node's process.stdin is a Socket with no setRawMode
  * member at all, so the call throws Node's exact catchable TypeError.
- * A TTY call records the mode for process.stdin.isRaw. */
+ * A TTY call records the mode for process.stdin.isRaw and rawMode. */
 static SCR_TL bool scr_stdin_raw;
 
+/* Which of the three states the last TTY call entered: Node's rawMode, and
+ * the one record the name comes from. A call that threw leaves it alone, so
+ * isRaw and rawMode always agree. */
+static SCR_TL ScrStdinMode scr_stdin_mode;
+
 bool scr_process_stdin_raw(void) { return scr_stdin_raw; }
+
+double scr_process_stdin_raw_mode(void) {
+  return scr_process_stdin_is_tty() ? (double)scr_stdin_mode : -1.0;
+}
+
+/* The name rawMode carries for the mode recorded above (+1). */
+ScrStr *scr_process_stdin_raw_mode_name(void) {
+  const bool io = scr_stdin_mode == SCR_STDIN_MODE_IO;
+  return scr_str_new(io ? "io" : "raw", io ? 2 : 3);
+}
+
+/* scr_events.c's dispatch of a stdin 'error' event, false with no listener
+ * to take it. */
+SCR_TL bool (*scr_stdin_error_hook)(ScrError *error) = NULL;
+
+#if !defined(__wasi__)
+/* Node's failed setRawMode: its ErrnoException reaches the stdin 'error'
+ * listeners, and with none the unhandled error throws catchably. */
+static void scr_stdin_set_raw_fail(const char *code, int error_number) {
+  char text[48];
+  int n = snprintf(text, sizeof text, "setRawMode %s", code);
+  ScrStr *message = scr_str_new(text, n > 0 ? (size_t)n : 0);
+  ScrError *error = scr_error_new(SCR_ERR_ERROR, message);
+  scr_str_release(message);
+  scr_error_set_code(error, code);
+  error->system_errno = error_number;
+  error->system_call = scr_str_new("setRawMode", 10);
+  if (scr_stdin_error_hook != NULL && scr_stdin_error_hook(error)) {
+    scr_error_release(error);
+    return;
+  }
+  scr_throw_obj(error, &scr_error_retain_v, &scr_error_release_v, scr_error_trace_arg());
+}
+#endif
 
 #ifdef _WIN32
 static SCR_TL DWORD scr_stdin_cooked;
@@ -8002,16 +8053,11 @@ void scr_process_stdin_set_raw_mode(bool raw) {
 }
 #elif defined(__wasi__)
 void scr_process_stdin_restore_mode(void) {}
-
-void scr_process_stdin_set_raw_mode(bool raw) {
-  (void)raw;
-  const char msg[] = "process.stdin.setRawMode is not a function";
-  scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
-}
 #else
 static SCR_TL struct termios scr_stdin_cooked;
 static SCR_TL struct stat scr_stdin_cooked_stat;
 static SCR_TL bool scr_stdin_cooked_saved = false;
+static SCR_TL struct termios scr_stdin_entry;
 
 /* libuv's uv_tty_reset_mode, which Node runs from its teardown: the mode
  * the terminal was in when raw mode was first entered comes back when the
@@ -8041,40 +8087,157 @@ void scr_process_stdin_restore_mode(void) {
   (void)pthread_sigmask(SIG_SETMASK, &old, NULL);
 }
 
-void scr_process_stdin_set_raw_mode(bool raw) {
-  if (!isatty(0)) {
+/* A refused termios call reaches stdin's 'error' listeners as Node's
+ * ErrnoException for setRawMode, and throws from the call with none. */
+static void scr_stdin_set_raw_errno(int error_number) {
+  char namebuf[16];
+  scr_stdin_set_raw_fail(scr_errno_name(error_number, namebuf, sizeof namebuf), -error_number);
+}
+
+/* libuv's uv_tty_set_mode: the terminal is snapshotted when the session
+ * leaves cooked mode and every raw recipe starts from that snapshot, a mode
+ * the terminal is already in is skipped, and a refused tcgetattr or
+ * tcsetattr (EINTR retried) reaches the 'error' listeners and leaves the
+ * recorded mode alone. UV_TTY_MODE_RAW keeps output processing;
+ * UV_TTY_MODE_IO is cfmakeraw, which turns it off. */
+static bool scr_stdin_platform_enter(ScrStdinMode mode) {
+  if (!scr_process_stdin_is_tty()) {
     const char msg[] = "process.stdin.setRawMode is not a function";
     scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
-    return;
+    return false;
   }
-  scr_stdin_raw = raw;
-  if (raw) {
-    struct termios t;
-    if (tcgetattr(0, &t) != 0) return;
+  if (scr_stdin_mode == mode) return true;
+  if (scr_stdin_mode == SCR_STDIN_MODE_COOKED) {
+    int entered;
+    do {
+      entered = tcgetattr(0, &scr_stdin_entry);
+    } while (entered == -1 && errno == EINTR);
+    if (entered != 0) {
+      scr_stdin_set_raw_errno(errno);
+      return false;
+    }
     if (!scr_stdin_cooked_saved) {
-      /* The descriptor's identity goes with the mode: the restore must not
-       * write it onto a different file that took fd 0 later. A descriptor
-       * that cannot be identified is still made raw, just not restored. */
       struct stat st;
       if (fstat(0, &st) == 0) {
-        scr_stdin_cooked = t;
+        scr_stdin_cooked = scr_stdin_entry;
         scr_stdin_cooked_stat = st;
         scr_stdin_cooked_saved = true;
       }
     }
-    /* libuv uv__tty_make_raw (UV_TTY_MODE_RAW) */
+  }
+  struct termios t = scr_stdin_entry;
+  if (mode == SCR_STDIN_MODE_RAW) {
     t.c_iflag &= (tcflag_t)~(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
     t.c_oflag |= (tcflag_t)ONLCR;
     t.c_cflag |= (tcflag_t)CS8;
     t.c_lflag &= (tcflag_t)~(ECHO | ICANON | IEXTEN | ISIG);
     t.c_cc[VMIN] = 1;
     t.c_cc[VTIME] = 0;
-    (void)tcsetattr(0, TCSADRAIN, &t);
-  } else if (scr_stdin_cooked_saved) {
-    (void)tcsetattr(0, TCSADRAIN, &scr_stdin_cooked);
+  } else if (mode == SCR_STDIN_MODE_IO) {
+    t.c_iflag &= (tcflag_t)~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
+    t.c_oflag &= (tcflag_t)~OPOST;
+    t.c_lflag &= (tcflag_t)~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+    t.c_cflag &= (tcflag_t)~(CSIZE | PARENB);
+    t.c_cflag |= (tcflag_t)CS8;
   }
+  int rc;
+  do {
+    rc = tcsetattr(0, TCSADRAIN, &t);
+  } while (rc == -1 && errno == EINTR);
+  if (rc != 0) {
+    scr_stdin_set_raw_errno(errno);
+    return false;
+  }
+  return true;
 }
 #endif /* _WIN32 */
+
+#if defined(_WIN32)
+/* libuv has no binary-safe console mode: uv_tty_set_mode answers UV_ENOTSUP
+ * for UV_TTY_MODE_IO, which Node reports on stdin's 'error' listeners
+ * without touching isRaw or rawMode. */
+static bool scr_stdin_platform_enter(ScrStdinMode mode) {
+  if (mode == SCR_STDIN_MODE_IO) {
+    if (!scr_process_stdin_is_tty()) {
+      const char msg[] = "process.stdin.setRawMode is not a function";
+      scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
+      return false;
+    }
+    scr_stdin_set_raw_fail("ENOTSUP", -4049);
+    return false;
+  }
+  scr_process_stdin_set_raw_mode(mode == SCR_STDIN_MODE_RAW);
+  return !scr_exc_pending();
+}
+#elif defined(__wasi__)
+static bool scr_stdin_platform_enter(ScrStdinMode mode) {
+  (void)mode;
+  const char msg[] = "process.stdin.setRawMode is not a function";
+  scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
+  return false;
+}
+#endif
+
+/* The one place a setRawMode call lands: the platform arm applies the state,
+ * and the mode is recorded for isRaw and rawMode only when it took. */
+static void scr_stdin_enter(ScrStdinMode mode) {
+  if (!scr_stdin_platform_enter(mode)) return;
+  scr_stdin_mode = mode;
+  scr_stdin_raw = mode != SCR_STDIN_MODE_COOKED;
+}
+
+/* The mode a string argument names, or false when it names none. */
+static bool scr_stdin_mode_named(const ScrStr *mode, ScrStdinMode *out) {
+  if (mode->len == 3 && memcmp(mode->data, "raw", 3) == 0) *out = SCR_STDIN_MODE_RAW;
+  else if (mode->len == 2 && memcmp(mode->data, "io", 2) == 0) *out = SCR_STDIN_MODE_IO;
+  else return false;
+  return true;
+}
+
+/* errors.js's ERR_INVALID_ARG_VALUE for a mode string that names no mode. */
+static void scr_stdin_mode_argument_fail(const ScrStr *mode) {
+  ScrStr *shown = scr_str_inspect_value((ScrStr *)mode);
+  ScrJsonBuf b;
+  scr_jb_init(&b);
+  scr_jb_puts(&b, "The argument 'mode' must be true, false, 'raw', or 'io'. Received ");
+  scr_jb_put_str(&b, shown);
+  ScrStr *msg = scr_jb_finish(&b);
+  scr_str_release(shown);
+  scr_throw_error_msg_code(SCR_ERR_TYPE, msg->data, msg->len, "ERR_INVALID_ARG_VALUE");
+  scr_str_release(msg);
+}
+
+void scr_process_stdin_set_raw_mode_bool(bool raw) {
+  scr_stdin_enter(raw ? SCR_STDIN_MODE_RAW : SCR_STDIN_MODE_COOKED);
+}
+
+void scr_process_stdin_set_raw_mode_io(void) { scr_stdin_enter(SCR_STDIN_MODE_IO); }
+
+/* A string argument checks the member first, as Node does: on a pipe the
+ * call is the is-not-a-function TypeError whatever the string says. */
+void scr_process_stdin_set_raw_mode_named(const ScrStr *mode) {
+  if (!scr_process_stdin_is_tty()) {
+    const char msg[] = "process.stdin.setRawMode is not a function";
+    scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
+    return;
+  }
+  ScrStdinMode selected;
+  if (!scr_stdin_mode_named(mode, &selected)) {
+    scr_stdin_mode_argument_fail(mode);
+    return;
+  }
+  scr_stdin_enter(selected);
+}
+
+/* The dynamic call: a string argument names a mode (or is Node's
+ * ERR_INVALID_ARG_VALUE), and every other value is Node's truthiness. */
+void scr_process_stdin_set_raw_mode_value(const ScrDyn *mode) {
+  if (mode->kind == SCR_DYN_STR) {
+    scr_process_stdin_set_raw_mode_named(mode->v.str);
+    return;
+  }
+  scr_process_stdin_set_raw_mode_bool(scr_dyn_truthy(mode));
+}
 
 /* Node's destroy() tears down the stream: the events unit (scr_events.c)
  * drops every stdin listener, stops watching fd 0, and ends a running

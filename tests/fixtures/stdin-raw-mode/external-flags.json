@@ -1,0 +1,7 @@
+[
+  { "wait": "step1 ", "echo": true, "write": "a\n" },
+  { "wait": "step2 ", "write": "b\n" },
+  { "wait": "step3 ", "echo": false, "write": "c\n" },
+  { "wait": "step4 ", "write": "d\n" },
+  { "wait": "step5 ", "close": true }
+]

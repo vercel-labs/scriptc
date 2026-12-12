@@ -13,3 +13,8 @@ console.log("inherited", plain.hasOwnProperty("a"), typeof plain.toString);
 // A null-prototype object never reaches the builtin prototype.
 const bare: any = Object.create(null);
 console.log("bare", typeof bare.hasOwnProperty);
+
+// `__proto__` is the one accessor the prototype itself carries: read on it
+// directly the getter answers its own prototype, which is null — while the
+// same read through a plain object answers the receiver's prototype.
+console.log("proto-chain", proto.__proto__ === null, plain.__proto__ === proto);

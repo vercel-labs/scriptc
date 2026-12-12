@@ -1441,6 +1441,71 @@ export class LlDyn {
     return { value: this.objReadLit(B, d, key, held), release };
   }
 
+  /** Whether a record field type can hold a callable value that needs a
+   * native handle receiver bound to it during checked conversion. */
+  private fieldCanHoldFunc(t: IrType): boolean {
+    if (t.kind === "func") return true;
+    if (t.kind !== "union") return false;
+    const def = this.host.unionsById.get(t.unionId);
+    return def !== undefined && def.arms.some((arm) => arm.kind === "func");
+  }
+
+  /** Binds a callable member read off a native handle (`DYN_KIND.HANDLE`) to
+   * `%d` so calling the converted record field preserves the handle's `this`
+   * brand while leaving non-handle sources and non-callable values unchanged. */
+  private bindHandleCallable(
+    B: BlockBuilder,
+    isHandle: string,
+    rawMember: string,
+    rawRelease: string,
+    onBail: () => void,
+  ): { value: string; release: string } {
+    const host = this.host;
+    host.declare(`declare zeroext i1 @scr_dyn_is_callable(ptr)`);
+    host.declare(`declare ptr @scr_dyn_bind(ptr, ptr, ${host.sizeType})`);
+    host.declare(`declare void @scr_dyn_release(ptr)`);
+    const bindArgs = B.slot();
+    B.entryAllocas.push(`${bindArgs} = alloca [1 x ptr]`);
+    const lCheck = B.newLabel("dcr.hc");
+    const lBind = B.newLabel("dcr.hb");
+    const lBail = B.newLabel("dcr.hu");
+    const lBound = B.newLabel("dcr.ho");
+    const lKeep = B.newLabel("dcr.hk");
+    const lDone = B.newLabel("dcr.hd");
+    B.condBr(isHandle, lCheck, lKeep);
+    B.startBlock(lCheck);
+    const callable = B.tmp();
+    B.line(`${callable} = call zeroext i1 @scr_dyn_is_callable(ptr ${rawMember})`);
+    B.condBr(callable, lBind, lKeep);
+    B.startBlock(lBind);
+    B.line(`store ptr %d, ptr ${bindArgs}`);
+    const bound = B.tmp();
+    B.line(
+      `${bound} = call ptr @scr_dyn_bind(ptr ${rawMember}, ptr ${bindArgs}, ${host.sizeType} 1)`,
+    );
+    B.line(`call void @${rawRelease}(ptr ${rawMember})`);
+    const pending = B.tmp();
+    for (const line of host.pendingTestLines(pending)) B.line(line.trimStart());
+    B.condBr(pending, lBail, lBound);
+    B.startBlock(lBail);
+    B.line(`call void @scr_dyn_release(ptr ${bound})`);
+    onBail();
+    B.terminate(`ret ptr null`);
+    B.startBlock(lBound);
+    B.br(lDone);
+    B.startBlock(lKeep);
+    B.br(lDone);
+    B.startBlock(lDone);
+    const value = B.tmp();
+    B.line(`${value} = phi ptr [ ${bound}, %${lBound} ], [ ${rawMember}, %${lKeep} ]`);
+    if (rawRelease === "scr_dyn_release") {
+      return { value, release: "@scr_dyn_release" };
+    }
+    const release = B.tmp();
+    B.line(`${release} = phi ptr [ @scr_dyn_release, %${lBound} ], [ @${rawRelease}, %${lKeep} ]`);
+    return { value, release };
+  }
+
   /** Appends a borrowed string, preserving its full byte length. */
   private putScrStr(B: BlockBuilder, buf: string, s: string): void {
     this.host.declare(`declare void @scr_jb_put_str(ptr, ptr)`);
@@ -4210,6 +4275,7 @@ export class LlDyn {
         // inherits or defines as non-enumerable.
         let src = "%d";
         let srcOwned: string | null = null;
+        let isHandle: string | null = null;
         if (shape.indexValue) {
           const picked = this.objectSource(
             B,
@@ -4231,6 +4297,7 @@ export class LlDyn {
           // A native handle is a JavaScript object whose members its getters
           // answer, so a record shape checks it like a plain object.
           B.line(`${handle} = icmp eq i32 ${kind}, ${DYN_KIND.HANDLE}`);
+          isHandle = handle;
           B.line(`${readable} = or i1 ${object}, ${proxy}`);
           B.line(`${withHandle} = or i1 ${readable}, ${handle}`);
           let accepts = withHandle;
@@ -4270,17 +4337,24 @@ export class LlDyn {
         // when it differs from the table.
         for (const f of shape.fields) {
           if (f.name === KEY_ORDER_FIELD) continue;
-          const { value: m, release } = this.memberRead(B, f.name, f.type);
+          const { value: rawMember, release: rawRelease } = this.memberRead(B, f.name, f.type);
           this.pendingBail(
             B,
             "dcr.read",
             () => {
-              B.line(`call void @${release}(ptr ${m})`);
+              B.line(`call void @${rawRelease}(ptr ${rawMember})`);
               releaseR();
               this.releaseIslandSource(B, src, srcOwned);
             },
             "ptr null",
           );
+          const { value: m, release } =
+            isHandle !== null && this.fieldCanHoldFunc(f.type)
+              ? this.bindHandleCallable(B, isHandle, rawMember, rawRelease, () => {
+                  releaseR();
+                  this.releaseIslandSource(B, src, srcOwned);
+                })
+              : { value: rawMember, release: `@${rawRelease}` };
           setPath(f.name, "0");
           if (sole && this.entryKeepsReferences(f.type))
             this.soleOwnerGuard(
@@ -4291,7 +4365,7 @@ export class LlDyn {
               pathSlot,
               "Map or Set",
               () => {
-                B.line(`call void @${release}(ptr ${m})`);
+                B.line(`call void ${release}(ptr ${m})`);
                 releaseR();
                 this.releaseIslandSource(B, src, srcOwned);
               },
@@ -4300,7 +4374,7 @@ export class LlDyn {
           B.line(
             `${value} = call ${this.valTy(f.type)} @${this.dynCheckHelper(f.type, preserveRefs, sole)}(ptr ${m}, ptr ${pathSlot})`,
           );
-          B.line(`call void @${release}(ptr ${m})`);
+          B.line(`call void ${release}(ptr ${m})`);
           storeInto(f.name, f.type, value);
           this.pendingBail(
             B,

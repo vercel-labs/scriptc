@@ -34,6 +34,7 @@
 import type { IrExpr, IrFunction, IrLibFn, IrStmt, IrType, SrcLoc } from "../../ir/ir.js";
 import {
   DYN,
+  HANDLE_KINDS,
   isDirentShape,
   isUnitType,
   KEY_ORDER_FIELD,
@@ -1259,6 +1260,14 @@ class Observations {
     }
     const unit = this.unitOf(type);
     if (unit === null) return null;
+    if (HANDLE_KINDS.has(type.kind)) {
+      const dataFields =
+        other !== null && other.kind === "record" ? this.snapshotDataFieldNames(other) : null;
+      if (dataFields !== null && dataFields.length === 0) return null;
+      const any = this.fieldWrites.get(`${unit}\0*`);
+      if (any !== undefined) return any;
+      return this.untypedWrite(type, dataFields);
+    }
     const any = this.fieldWrites.get(`${unit}\0*`);
     if (any !== undefined) return any;
     // Only a record or class on the other side narrows the fields that
@@ -1303,7 +1312,27 @@ class Observations {
   private unitOf(type: IrType): string | null {
     if (type.kind === "record") return `record:${type.shapeId}`;
     if (type.kind === "object") return `object:${this.rootClass(type.className)}`;
+    if (HANDLE_KINDS.has(type.kind)) return `handle:${type.kind}`;
     return null;
+  }
+
+  /** Record fields that `%builtin.members` snapshots as data values rather than
+   * live `dynInvoke` method closures. */
+  private snapshotDataFieldNames(type: IrType & { kind: "record" }): string[] {
+    const names: string[] = [];
+    for (const field of this.lowerer.shapes.get(type.shapeId)?.fields ?? []) {
+      if (field.type.kind === "func") continue;
+      if (field.type.kind === "union") {
+        const arms = this.lowerer.unions.get(field.type.unionId)?.arms ?? [];
+        if (
+          arms.some((arm) => arm.kind === "func") &&
+          arms.every((arm) => arm.kind === "func" || arm.kind === "undefinedT")
+        )
+          continue;
+      }
+      names.push(field.name);
+    }
+    return names;
   }
 
   private rootClass(className: string): string {
@@ -1625,7 +1654,13 @@ class Observations {
         for (const arm of this.lowerer.unions.get(type.unionId)?.arms ?? []) stack.push(arm);
         continue;
       }
-      if (type.kind !== "record" && type.kind !== "array" && type.kind !== "object") continue;
+      if (
+        type.kind !== "record" &&
+        type.kind !== "array" &&
+        type.kind !== "object" &&
+        !HANDLE_KINDS.has(type.kind)
+      )
+        continue;
       const key = typeKey(type);
       if (this.opaqueSeen.has(key)) continue;
       this.opaqueSeen.add(key);

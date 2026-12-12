@@ -291,6 +291,30 @@ test("builtin handle projections report SC6001 when observed and stay silent whe
     { kind: "objWidth", depth: "value", aliasable: true, observed: "write" },
   ]);
   expect(observed.warnings).toHaveLength(1);
+
+  const sourceWrite = facts(
+    `interface Sink { write(chunk: string): void; isTTY?: boolean; }\nconst out = process.stdout;\nconst sink: Sink = out;\nconst raw: any = out;\nraw.isTTY = false;\nconsole.log(sink.isTTY);`,
+  );
+  expect(sourceWrite.facts).toEqual([
+    { kind: "objWidth", depth: "value", aliasable: true, observed: "untyped" },
+  ]);
+  expect(sourceWrite.warnings).toHaveLength(1);
+
+  const handleStateMutation = facts(
+    `import { Socket } from "node:net";\nconst raw = new Socket();\nconst view: { readonly destroyed: boolean } = raw;\nraw.destroy();\nconsole.log(view.destroyed);`,
+  );
+  expect(handleStateMutation.facts).toEqual([
+    { kind: "objWidth", depth: "value", aliasable: true, observed: "untyped" },
+  ]);
+  expect(handleStateMutation.warnings).toHaveLength(1);
+
+  const methodOnlyHandle = facts(
+    `import { Socket } from "node:net";\nconst raw = new Socket();\nconst view: { destroy(): void } = raw;\nraw.destroy();\nview.destroy();`,
+  );
+  expect(methodOnlyHandle.facts).toEqual([
+    { kind: "objWidth", depth: "value", aliasable: true, observed: null },
+  ]);
+  expect(methodOnlyHandle.warnings).toEqual([]);
 });
 
 test("native host object structural views keep one object with no width copy or SC6001", () => {

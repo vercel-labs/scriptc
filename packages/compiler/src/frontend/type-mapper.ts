@@ -11056,8 +11056,10 @@ function boundVoidReturnType(p: ts.Type, resolveTypeParam?: TypeParamResolver): 
  * ts-union branch of mapType (typeKey-sorted arms, deduplicated;
  * Date/dyn/void arms unrepresentable; a func arm IS representable — the
  * result is exactly the nullable-callback shape mapType's union branch
- * admits, `(() => void) | undefined`) so the interned union is IDENTICAL
- * to what mapping the checker's own `T | undefined` produces. */
+ * admits, `(() => void) | undefined`; a promise arm sits beside data arms
+ * only as the maybe-promise union, `number | Promise<number> | undefined`)
+ * so the interned union is IDENTICAL to what mapping the checker's own
+ * `T | undefined` produces. */
 /** The X509Certificate record's hidden slot for its publicKey KeyObject,
  * filled on the first read (builtins/x509.ts). */
 export const X509_PUBLIC_KEY_FIELD = "%publicKey";
@@ -11121,8 +11123,11 @@ export function withUnitArm(
     if (!def) return null;
     if (def.arms.some((a) => a.kind === kind)) return t;
     const arms = [...def.arms, unit];
-    // Date and Promise arms beside other data arms have no union home.
-    if (!unionContainerArmsOk(arms)) return null;
+    if (
+      !unionContainerArmsOk(arms) &&
+      !(maybePromiseUnionArmsOk(arms) && !arms.some((a) => a.kind === "func"))
+    )
+      return null;
     sortArms(arms);
     return { kind: "union", unionId: unions.transform(def, arms) };
   }

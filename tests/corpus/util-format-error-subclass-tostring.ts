@@ -73,3 +73,18 @@ class Derived extends Coded {
 }
 const derived = new Derived("inherited");
 console.log(format("%s", derived));
+
+// Outside the error hierarchy, Symbol.toPrimitive is checked before toString:
+// %s calls the hook with hint "string" even when the class declares both.
+// (An Error subclass that may reach the hook is refused by name; see
+// tests/diagnostics/util-format-error-to-primitive.ts.)
+class PlainBoth {
+  [Symbol.toPrimitive](hint: string): string {
+    return `plain-hook:${hint}`;
+  }
+  toString(): string {
+    return "PLAIN_BOTH";
+  }
+}
+console.log(format("%s", new PlainBoth()));
+console.log("%s", new PlainBoth());

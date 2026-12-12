@@ -1,0 +1,26 @@
+util-format-error-to-primitive.ts:29:26 - error SC2020: 'util.format %s of an Error subclass that declares Symbol.toPrimitive' is part of the standard library types but has no scriptc lowering yet
+
+  28 | 
+  29 | console.log(format("%s", new HookOnly("a")));
+     |                          ^~~~~~~~~~~~~~~~~
+  30 | console.log(format("%s", new Both("b")));
+
+  hint: Node calls the hook with hint 'string' (String(arg)) ahead of toString; call it where the class is known, e.g. pass value[Symbol.toPrimitive]("string")
+
+util-format-error-to-primitive.ts:30:26 - error SC2020: 'util.format %s of an Error subclass that declares Symbol.toPrimitive' is part of the standard library types but has no scriptc lowering yet
+
+  29 | console.log(format("%s", new HookOnly("a")));
+  30 | console.log(format("%s", new Both("b")));
+     |                          ^~~~~~~~~~~~~
+  31 | console.log("%s", new InheritsHook("c"));
+
+  hint: Node calls the hook with hint 'string' (String(arg)) ahead of toString; call it where the class is known, e.g. pass value[Symbol.toPrimitive]("string")
+
+util-format-error-to-primitive.ts:31:19 - error SC2020: 'util.format %s of an Error subclass that declares Symbol.toPrimitive' is part of the standard library types but has no scriptc lowering yet
+
+  30 | console.log(format("%s", new Both("b")));
+  31 | console.log("%s", new InheritsHook("c"));
+     |                   ^~~~~~~~~~~~~~~~~~~~~
+  32 | 
+
+  hint: Node calls the hook with hint 'string' (String(arg)) ahead of toString; call it where the class is known, e.g. pass value[Symbol.toPrimitive]("string")

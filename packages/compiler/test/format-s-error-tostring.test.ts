@@ -132,20 +132,113 @@ test("a builtin error class is the built-in owner too", async () => {
   expect(targets).not.toContain("%error.toString.virtual");
 });
 
-test("a class that declares only Symbol.toPrimitive keeps the inspect form", async () => {
-  // Node runs the hint-sensitive method; an error instance has no
-  // ToPrimitive dispatch to lower to, so the value keeps the built-in
-  // owner's inspect form rather than Error.prototype.toString's text.
-  const targets = initTargets(
-    await lower(`class Prim extends Error {
+const TO_PRIMITIVE_REFUSAL = "util.format %s of an Error subclass that declares Symbol.toPrimitive";
+
+/** Every diagnostic is the named Symbol.toPrimitive refusal. */
+async function expectToPrimitiveRefusal(source: string): Promise<void> {
+  const diagnostics = await refusal(source);
+  expect(diagnostics.length).toBeGreaterThan(0);
+  for (const diagnostic of diagnostics) {
+    expect(diagnostic.code).toBe("SC2020");
+    expect(diagnostic.message).toContain(TO_PRIMITIVE_REFUSAL);
+  }
+}
+
+test("an Error subclass that declares only Symbol.toPrimitive is refused, not inspected", async () => {
+  // Node's hasBuiltInToString sees the hook and takes String(arg), which
+  // calls it with hint "string". An error instance has no ToPrimitive
+  // dispatch to lower to, and inspecting would print the stack instead, so
+  // the site is refused by name.
+  await expectToPrimitiveRefusal(`class Prim extends Error {
   [Symbol.toPrimitive](hint: string): string {
     return hint;
   }
 }
-console.log(format("%s", new Prim("boom")));`),
+console.log(format("%s", new Prim("boom")));`);
+});
+
+test("Symbol.toPrimitive wins over a toString the same class declares", async () => {
+  // The hook is checked before the toString owner, so the toString
+  // dispatch would print the wrong text.
+  await expectToPrimitiveRefusal(`class Both extends Error {
+  [Symbol.toPrimitive](hint: string): string {
+    return "prim:" + hint;
+  }
+  override toString(): string {
+    return "BOTH";
+  }
+}
+console.log(format("%s", new Both("boom")));`);
+});
+
+test("the hook is detected across the hierarchy, independently of toString", async () => {
+  // A base declares the hook, a subclass the toString: Node still calls the
+  // base's hook.
+  await expectToPrimitiveRefusal(`class Base extends Error {
+  [Symbol.toPrimitive](hint: string): string {
+    return hint;
+  }
+}
+class Child extends Base {
+  override toString(): string {
+    return "CHILD";
+  }
+}
+console.log(format("%s", new Child("boom")));`);
+  // A toString on the base and the hook on a subclass: a value of the base
+  // type may be the subclass at run time.
+  await expectToPrimitiveRefusal(`class Base extends Error {
+  override toString(): string {
+    return "BASE";
+  }
+}
+class Child extends Base {
+  [Symbol.toPrimitive](hint: string): string {
+    return hint;
+  }
+}
+const value: Base = Math.random() > 2 ? new Base("a") : new Child("b");
+console.log(format("%s", value));`);
+});
+
+test("console.log's %s refuses the hook the same way", async () => {
+  await expectToPrimitiveRefusal(`class Prim extends Error {
+  [Symbol.toPrimitive](hint: string): string {
+    return hint;
+  }
+}
+console.log("%s", new Prim("boom"));`);
+});
+
+test("a union with an error arm that reaches Symbol.toPrimitive is refused by name", async () => {
+  await expectToPrimitiveRefusal(`class Prim extends Error {
+  [Symbol.toPrimitive](hint: string): string {
+    return hint;
+  }
+}
+class Plain {
+  n = 1;
+}
+const value: Plain | Prim = Math.random() > 0.5 ? new Plain() : new Prim("x");
+console.log(format("%s", value));`);
+});
+
+test("a plain class with both conversions still lowers through its hook", async () => {
+  // The refusal is the error hierarchy's: a plain class keeps the
+  // class-to-primitive path, which takes the hook first for hint "string".
+  const targets = initTargets(
+    await lower(`class Both {
+  [Symbol.toPrimitive](hint: string): string {
+    return "prim:" + hint;
+  }
+  toString(): string {
+    return "BOTH";
+  }
+}
+console.log(format("%s", new Both()));`),
   );
-  expect(inspects(targets)).toBe(true);
-  expect(targets).not.toContain("%error.toString.virtual");
+  expect(targets).toContain("%Both.sym:toPrimitive");
+  expect(targets).not.toContain("%Both.toString");
 });
 
 test("a plain class still converts through its declared methods", async () => {

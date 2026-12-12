@@ -53,6 +53,7 @@ import {
   INSPECT_CUSTOM_MEMBER,
   symbolFieldDisplayName,
   TO_STRING_TAG_FIELD,
+  wellKnownSymbolFieldName,
 } from "./symbol-fields.js";
 import { eventTargetRootOf } from "./lower-event-target.js";
 import { dateRootOf } from "./builtins/date-classes.js";
@@ -1312,6 +1313,36 @@ function programClassConversion(
     if (info.methods.has("sym:toPrimitive")) return "sym:toPrimitive";
   }
   return null;
+}
+
+const TO_PRIMITIVE_FIELD = wellKnownSymbolFieldName("toPrimitive");
+
+/** The class itself declares a `Symbol.toPrimitive` member: a method, a
+ * getter, or a field holding the hook. */
+function declaresToPrimitive(info: ClassInfo): boolean {
+  return (
+    info.methods.has("sym:toPrimitive") ||
+    info.methods.has("get:sym:toPrimitive") ||
+    info.fields.has("sym:toPrimitive") ||
+    info.fields.has(TO_PRIMITIVE_FIELD)
+  );
+}
+
+/** An error value of static class `className` may reach a program-declared
+ * `Symbol.toPrimitive`. Node's hasBuiltInToString checks that hook FIRST,
+ * before it looks for the owner of `toString`, so an error that has it takes
+ * String(arg) — the hook, called with hint "string" — whatever toString the
+ * chain declares. The hook is detected independently of toString: on the
+ * class or a base below the builtin error classes, and on every subclass an
+ * instance of the static type can be (the value may be one at run time). */
+function errorMayReachToPrimitive(lowerer: Lowerer, className: string): boolean {
+  const start = lowerer.classes.get(className) ?? null;
+  for (let info = start; info && !info.builtinError; info = info.base)
+    if (declaresToPrimitive(info)) return true;
+  if (!start) return false;
+  const below = (info: ClassInfo): boolean =>
+    info.subclasses.some((child) => declaresToPrimitive(child) || below(child));
+  return below(start);
 }
 
 /** The class or a base declares a `toJSON` member (method, getter or
@@ -4895,9 +4926,20 @@ function formatSValue(
   // VERBATIM (typeof arg === 'string' in Node's formatter — inspect's
   // quoting never applies at the top level), every other arm inspects.
   if (t.kind === "union") {
+    const arms = lowerer.unions.get(t.unionId)?.arms ?? [];
+    const errorHook = (arm: IrType): boolean =>
+      arm.kind === "object" &&
+      isErrorClass(lowerer, arm.className) &&
+      errorMayReachToPrimitive(lowerer, arm.className);
+    if (arms.some(errorHook))
+      lowerer.noLowering(
+        `util.format %s of an Error subclass that declares Symbol.toPrimitive`,
+        node,
+        "Node calls that arm's hook with hint 'string' (String(arg)) while the other arms inspect — convert the arm where its class is known",
+      );
     const declaresToString = (arm: IrType): boolean =>
       arm.kind === "object" && programClassConversion(lowerer, arm.className) !== null;
-    if (lowerer.unions.get(t.unionId)?.arms.some(declaresToString)) {
+    if (arms.some(declaresToString)) {
       lowerer.noLowering(
         `util.format %s of a union with a class arm that declares toString`,
         node,
@@ -4920,17 +4962,22 @@ function formatSValue(
   // skipping their subclasses: `Error.prototype.toString` is that built-in
   // owner (`class Quiet extends Error {}` inspects), while a `toString` a
   // subclass declares above it converts, through the error dispatch
-  // String(err) already lowers to. A subclass declaring ONLY
-  // Symbol.toPrimitive keeps the inspect form: an error instance has no
-  // ToPrimitive dispatch to lower to (String(err) answers
-  // Error.prototype.toString for it too), so claiming the conversion would
-  // print that instead of Node's hint-sensitive answer.
+  // String(err) already lowers to. An error that may reach a
+  // Symbol.toPrimitive the program declares is refused by name before that:
+  // Node calls the hook with hint "string" ahead of any toString (and
+  // instead of inspecting a hook-only subclass), but an error instance has
+  // no ToPrimitive dispatch to lower to — String(err) answers
+  // Error.prototype.toString or the override — so either form would print
+  // the wrong text.
   if (t.kind === "object") {
-    const conversion = programClassConversion(lowerer, t.className);
-    if (
-      conversion === "toString" ||
-      (conversion === "sym:toPrimitive" && !isErrorClass(lowerer, t.className))
-    )
+    if (isErrorClass(lowerer, t.className) && errorMayReachToPrimitive(lowerer, t.className))
+      lowerer.noLowering(
+        `util.format %s of an Error subclass that declares Symbol.toPrimitive`,
+        node,
+        "Node calls the hook with hint 'string' (String(arg)) ahead of toString; call it where the class is known, e.g. pass value[Symbol.toPrimitive](\"string\")",
+      );
+    // Past that refusal, an error class's conversion here is its toString.
+    if (programClassConversion(lowerer, t.className) !== null)
       return lowerer.ensureString(value, node);
   }
   // A record with a `toString` member is a custom conversion too: a

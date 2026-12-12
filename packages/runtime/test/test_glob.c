@@ -24,6 +24,15 @@ void scr_fs_cb_schedule(const ScrDyn *callback, ScrDyn *result, const ScrDyn *bu
   scr_dyn_release(result);
 }
 
+void scr_loop_defer(ScrClosure *cb) { scr_closure_release(cb); }
+ScrAlsCtx *scr_als_capture(void) { return NULL; }
+void scr_als_ctx_release(ScrAlsCtx *c) { (void)c; }
+ScrAlsCtx *scr_als_dispatch_enter(ScrAlsCtx *ctx) {
+  (void)ctx;
+  return NULL;
+}
+void scr_als_dispatch_leave(ScrAlsCtx *prev) { (void)prev; }
+
 static int hex_val(char c) {
   if (c >= '0' && c <= '9') return c - '0';
   if (c >= 'a' && c <= 'f') return c - 'a' + 10;

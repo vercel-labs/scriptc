@@ -1755,6 +1755,12 @@ static bool scr_fs_sync_member(const char *name) {
          !strcmp(name, "mkdtempSync");
 }
 
+#if defined(__APPLE__)
+__attribute__((weak)) void (*scr_fs_glob_callback_hook)(ScrDyn *args) = NULL;
+#else
+extern void (*scr_fs_glob_callback_hook)(ScrDyn *args) __attribute__((weak));
+#endif
+
 static ScrDyn *scr_fs_cb_invoke(ScrStr *member, ScrDyn *const *args, size_t argc) {
   /* The synchronous members share this entry with the error-first callbacks
    * (fs.callbackValue): a synchronous call has no callback slot and answers
@@ -1763,6 +1769,18 @@ static ScrDyn *scr_fs_cb_invoke(ScrStr *member, ScrDyn *const *args, size_t argc
   /* fs.realpath.native is Node's realpath binding under a second name, so
    * both spellings take the realpath path. */
   const char *op = !strcmp(member->data, "realpath.native") ? "realpath" : member->data;
+  if (!strcmp(op, "glob")) {
+    if (scr_fs_glob_callback_hook == NULL) {
+      static const char message[] = "fs.glob stored as a value has no native lowering; call fs.glob directly";
+      scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
+      return NULL;
+    }
+    ScrDyn *argv = scr_dyn_new_arr();
+    for (size_t i = 0; i < argc; i++) scr_dyn_arr_push(argv, scr_dyn_retain(args[i]));
+    scr_fs_glob_callback_hook(argv);
+    scr_dyn_release(argv);
+    return scr_exc_pending() ? NULL : scr_dyn_retain(scr_dyn_undefined());
+  }
   if (!strcmp(op, "cp")) {
     /* fs.cp(src, dest[, options], callback): makeCallback, then the option
      * and path validation (thrown), then the copy, whose error reaches the
@@ -1900,8 +1918,7 @@ static ScrDyn *scr_fs_cb_invoke(ScrStr *member, ScrDyn *const *args, size_t argc
   if (vector && !scr_fs_int_range_chk(scr_fs_cb_arg(args, argc, 0), "fd", 0, 2147483647.0, ">= 0 && <= 2147483647")) return NULL;
   ScrArr *vectors = vector ? scr_fs_cb_vectors(scr_fs_cb_arg(args, argc, 1)) : NULL;
   if (vector && !vectors) return NULL;
-  /* glob and rm keep the last argument as their callback. */
-  bool legacy = !strcmp(op, "glob") || !strcmp(op, "rm");
+  bool legacy = !strcmp(op, "rm");
   size_t slot = timestamp ? 3 : legacy ? (argc ? argc - 1 : 0) : scr_fs_cb_slot(op, args, argc);
   const ScrDyn *callback = scr_fs_cb_arg(args, argc, slot);
   /* These check their callback after the arguments Node validates first
@@ -2273,11 +2290,6 @@ static ScrDyn *scr_fs_cb_invoke(ScrStr *member, ScrDyn *const *args, size_t argc
   else if (!strcmp(op, "open")) {
     double opened = scr_fs_cb_open(path, ARG(1), open_mode, "r");
     if (!scr_exc_pending()) result = scr_dyn_new_num(opened);
-  } else if (!strcmp(op, "glob")) {
-    /* Direct fs.glob calls lower to scr_fs_glob_callback (scr_glob.c); a
-     * stored fs.glob value is not supported. */
-    const char *message = "fs.glob stored as a value has no native lowering; call fs.glob directly";
-    scr_throw_error_msg_code(SCR_ERR_ERROR, message, strlen(message), "SC2020");
   } else if (!strcmp(op, "write") && ARG(1)->kind == SCR_DYN_STR) {
     /* write(fd, string[, position[, encoding]], callback): a non-number
      * position writes at the current offset; the encoding defaults to

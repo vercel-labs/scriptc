@@ -750,18 +750,6 @@
   "code": "SC2020"
  },
  {
-  "file": "scr_glob.c",
-  "function": "scr_fs_glob",
-  "message": "fs.glob exclude functions with withFileTypes have no native lowering",
-  "code": "SC2020"
- },
- {
-  "file": "scr_glob.c",
-  "function": "scr_fs_glob_callback",
-  "message": "fs.glob callback Dirent results have no native lowering; use fs.globSync or fs/promises glob",
-  "code": "SC2020"
- },
- {
   "file": "scr_grapheme.c",
   "function": "scr_graphemes_invoke",
   "message": "Intl.Segmenter locale negotiation is not supported yet",

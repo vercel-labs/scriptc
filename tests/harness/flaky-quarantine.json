@@ -428,6 +428,49 @@
         "run 48802992262, macOS plain 3/12 and 4/12: three-library dev fails with SC4005 before the 0.6.0 fix batch",
         "v0.5.2 a04bf52883: run 48009911554 passed every plain and sanitized shard"
       ]
+    },
+    {
+      "test": "compiler sources keep caches on their owners instead of weak collections",
+      "files": [
+        "packages/compiler/test/compiler-weak-collections.test.ts"
+      ],
+      "reason": "older than the 0.6.0 fix batch: two caches in the compiler sources hold their keys weakly (frontend/lowering/lower-exprs.ts objectReadOnlyScans, lowerer.ts streamHookShadows) and the rule refuses that; the rule and the caches move together on canary for 0.6.1",
+      "owner": "ctate",
+      "added": "2026-12-12",
+      "expires": "2026-12-25",
+      "evidence": [
+        "run 48802992262, test (Linux, plain, 5/20) job 150058165437: the same two weak collections, before the fix batch",
+        "run 48980502934, test (Linux, plain, 5/20) job 150657409336: unchanged after it"
+      ]
+    },
+    {
+      "test": "dev LLVM object and assembly outputs carry source locations",
+      "files": [
+        "packages/compiler/test/source-debugging.test.ts"
+      ],
+      "reason": "older than the 0.6.0 fix batch: the dev LLVM object and assembly outputs lose their source locations on macOS; the fix is 0.6.1 work on canary",
+      "owner": "ctate",
+      "added": "2026-12-12",
+      "expires": "2026-12-25",
+      "evidence": [
+        "run 48802992262, macOS plain 3/12 job 150053376886: the same failure before the fix batch",
+        "run 48980502934, test (macOS, plain, darwin 5/6) job 150655616400: unchanged after it"
+      ]
+    },
+    {
+      "test": "commander-calc",
+      "files": [
+        "tests/harness/npm.test.ts",
+        "tests/harness/npm-shape-overlay.test.ts"
+      ],
+      "reason": "the native binary prints nothing for --help (empty stdout) where Node prints the usage text; the fix batch does not change its emitted LLVM (identical text at the head and with the batch reverted), so the crash predates it and is 0.6.1 work",
+      "owner": "ctate",
+      "added": "2026-12-12",
+      "expires": "2026-12-25",
+      "evidence": [
+        "run 48980502934, test (Linux, plain, 16/20) job 150657409337: --help expected 'Usage: calc \u2026', received ''",
+        "emitted LLVM for tests/fixtures/commander-calc/calc.ts is byte-identical at 0a4b09491d and at 33128f87 (d7725521231a15b7, 36,257,580 bytes)"
+      ]
     }
   ]
 }

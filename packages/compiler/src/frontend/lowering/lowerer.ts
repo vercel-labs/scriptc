@@ -574,7 +574,6 @@ import {
   stdlibGlobalMember,
   isWebcryptoObject,
   httpWebPlatformGlobalOf,
-  isHttpWebPlatformMember,
   nodeTypesOnlySymbol,
 } from "./surfaces.js";
 import {
@@ -1023,6 +1022,7 @@ import { lowerRecordFieldCall, lowerObjectMethodCall } from "./lower-calls.js";
 import { registerPrototypeAugmentations } from "./prototype-augmentation.js";
 import { fenceCrossBlockNsRef, nsPathPrefix } from "./lower-namespaces.js";
 import { isSafeToRepeat } from "./expressions/evaluation-safety.js";
+import { recordKeyLiteralText } from "./expressions/element-access.js";
 import {
   noteStrandedInstanceFlow,
   noteStrandedInstanceParameter,
@@ -27398,25 +27398,21 @@ export class Lowerer {
       return lowerElementAccess(this, expr);
     {
       const httpGlobal = httpWebPlatformGlobalOf(this, expr);
-      if (httpGlobal !== null) {
-        if (!isJsSourceFile(ts.getSourceFileOfNode(expr)) && !hostGlobalHasValue(httpGlobal))
-          this.noLowering(
-            `http.${httpGlobal}`,
-            expr,
-            builtinFenceHintOf("http", httpGlobal),
-            ts.isStringLiteralLike(expr.argumentExpression)
-              ? this.checker.getSymbolAtLocation(expr.argumentExpression)
-              : null,
-          );
-        const loc = locOf(expr);
-        const value = globalMemberValue(this, { module: "http", member: httpGlobal }, expr, loc);
-        if (value !== null) {
-          const load = this.builtinReceiverLoad(expr.expression, loc);
-          return load === null
-            ? value
-            : { kind: "seqExpr", stmts: [load], result: value, type: value.type, loc };
-        }
-      }
+      if (
+        httpGlobal !== null &&
+        !isJsSourceFile(ts.getSourceFileOfNode(expr)) &&
+        !hostGlobalHasValue(httpGlobal)
+      )
+        this.noLowering(
+          `http.${httpGlobal}`,
+          expr,
+          builtinFenceHintOf("http", httpGlobal),
+          ts.isStringLiteralLike(expr.argumentExpression)
+            ? this.checker.getSymbolAtLocation(expr.argumentExpression)
+            : null,
+        );
+      const httpValue = this.httpWebPlatformMemberValue(expr);
+      if (httpValue !== null) return httpValue;
     }
     const receiver = this.runtimeOptionalIdentifierValue(expr.expression);
     const receiverValue: IrExpr | null =
@@ -28543,6 +28539,56 @@ export class Lowerer {
       : { kind: "seqExpr", stmts: [load], result: value, type: value.type, loc };
   }
 
+  /** The evaluation of the module a `node:http` web-platform member is read
+   * off, before the global it denotes is used: an awaited import keeps its
+   * microtask hop, and a call, a getter or any other expression with effects
+   * runs once, in source order, since the intrinsic lowering reads the module
+   * tables instead of the expression. Only the recognized export access is
+   * stripped, so a receiver that is itself a getter or a call is what runs.
+   * Null when the module is a binding or a require handle, which evaluates
+   * nothing where the member is read. */
+  httpMemberReceiverLoad(member: ts.Expression, loc: SrcLoc): IrStmt | null {
+    const access = withoutParenthesesTypeWrappers(member);
+    if (httpWebPlatformGlobalOf(this, access) === null)
+      return this.awaitedReceiverLoad(member, loc);
+    const awaited = this.awaitedReceiverLoad(member, loc);
+    if (awaited !== null) return awaited;
+    if (!ts.isPropertyAccessExpression(access) && !ts.isElementAccessExpression(access))
+      return null;
+    const receiver: ts.Expression = access.expression;
+    const base = withoutParenthesesAssertionsNonNull(receiver);
+    if (ts.isIdentifier(base) || requireSpecOf(base) !== null) return null;
+    return { kind: "exprStmt", expr: this.receiverRead(base, loc), loc };
+  }
+
+  /** The receiver expression read once as a value: a bracket spelling of a
+   * record accessor dispatches its getter closure, which a static keyed read
+   * elides, and every other receiver reads as the ordinary expression does. */
+  private receiverRead(receiver: ts.Expression, loc: SrcLoc): IrExpr {
+    const access = withoutParenthesesTypeWrappers(receiver);
+    if (ts.isElementAccessExpression(access) && !access.questionDotToken) {
+      const key = recordKeyLiteralText(access.argumentExpression);
+      const obj = this.lowerExpr(access.expression);
+      if (key !== null && obj.type.kind === "record") {
+        const getType = this.shapes
+          .get(obj.type.shapeId)
+          ?.fields.find((field) => field.name === `%get:${key}`)?.type;
+        if (getType?.kind === "func") {
+          const getter: IrExpr = {
+            kind: "recordGet",
+            obj,
+            shapeId: obj.type.shapeId,
+            field: `%get:${key}`,
+            type: getType,
+            loc,
+          };
+          return { kind: "callValue", callee: getter, args: [], type: getType.ret, loc };
+        }
+      }
+    }
+    return this.lowerExpr(receiver);
+  }
+
   /** The receiver evaluation of a builtin dispatch over an awaited literal
    * import as a statement of its own. A declaration that resolves through
    * a baked constants object (`const { A } = (await import("node:crypto")).constants`)
@@ -28575,10 +28621,30 @@ export class Lowerer {
    * with no lowering fence with the module-qualified name. Null for
    * non-namespace receivers (the property chain keeps trying). The
    * receiver is evaluated first when it is an awaited literal import
-   * (`(await import("node:path")).sep`). */
+   * (`(await import("node:path")).sep`), and a `node:http` web-platform
+   * member evaluates whatever module expression it is read off. */
   lowerNamespaceBuiltinProperty(expr: ts.PropertyAccessExpression): IrExpr | null {
+    const http = this.httpWebPlatformMemberValue(expr);
+    if (http !== null) return http;
     const value = this.lowerNamespaceBuiltinPropertyValue(expr);
     return value === null ? null : this.withReceiverLoad(expr.expression, value, locOf(expr));
+  }
+
+  /** The global value a `node:http` web-platform member read answers, preceded
+   * by the module expression's own evaluation (httpMemberReceiverLoad). Null
+   * for every other member, and in TypeScript for a global the language has no
+   * value for, which keeps its fence. */
+  private httpWebPlatformMemberValue(expr: ts.Expression): IrExpr | null {
+    const name = httpWebPlatformGlobalOf(this, expr);
+    if (name === null) return null;
+    if (!isJsSourceFile(ts.getSourceFileOfNode(expr)) && !hostGlobalHasValue(name)) return null;
+    const loc = locOf(expr);
+    const value = globalMemberValue(this, { module: "http", member: name }, expr, loc);
+    if (value === null) return null;
+    const load = this.httpMemberReceiverLoad(expr, loc);
+    return load === null
+      ? value
+      : { kind: "seqExpr", stmts: [load], result: value, type: value.type, loc };
   }
 
   private lowerNamespaceBuiltinPropertyValue(expr: ts.PropertyAccessExpression): IrExpr | null {
@@ -28725,8 +28791,7 @@ export class Lowerer {
     if (
       isJsSourceFile(ts.getSourceFileOfNode(expr)) ||
       bi.module === "timers" ||
-      (bi.module === "buffer" && (bi.member === "atob" || bi.member === "btoa")) ||
-      (isHttpWebPlatformMember(bi.module, bi.member) && hostGlobalHasValue(bi.member))
+      (bi.module === "buffer" && (bi.member === "atob" || bi.member === "btoa"))
     ) {
       const global = globalMemberValue(this, bi, expr, loc);
       if (global) return global;

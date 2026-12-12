@@ -112,3 +112,66 @@ const pendingBracketNew = bracketNew();
 order.push(20);
 await pendingBracketNew;
 console.log("bracket new order", order.join(","));
+
+const calls = [];
+const holder = {
+  get mod() {
+    calls.push("getter");
+    return http;
+  },
+};
+function httpNamespace() {
+  calls.push("get");
+  return http;
+}
+function maybeHttp(fail) {
+  if (fail) throw new Error("no http");
+  return http;
+}
+function httpArgument() {
+  calls.push("arg");
+  return "ws://127.0.0.1:1/";
+}
+console.log("receiver value", httpNamespace().WebSocket === WebSocket, calls.join(","));
+calls.length = 0;
+console.log("receiver static", httpNamespace().WebSocket.OPEN, calls.join(","));
+calls.length = 0;
+const fromCall = new (httpNamespace().WebSocket)(httpArgument());
+console.log("receiver new", calls.join(","), fromCall.readyState);
+calls.length = 0;
+const fromBracket = new (httpNamespace()["CloseEvent"])("close", { code: 4, wasClean: true });
+console.log("receiver bracket new", calls.join(","), fromBracket.code, fromBracket.wasClean);
+calls.length = 0;
+console.log("receiver instanceof", {} instanceof httpNamespace().WebSocket, calls.join(","));
+calls.length = 0;
+console.log("receiver typeof", typeof httpNamespace().WebSocket, calls.join(","));
+calls.length = 0;
+console.log("receiver getter", holder.mod.WebSocket === WebSocket, calls.join(","));
+calls.length = 0;
+console.log("receiver getter static", holder.mod["WebSocket"].OPEN, calls.join(","));
+calls.length = 0;
+console.log("getter bracket static", holder["mod"].WebSocket.OPEN, calls.length);
+console.log("getter bracket both", holder["mod"]["WebSocket"].OPEN, calls.length);
+console.log("getter bracket typeof", typeof holder["mod"]["MessageEvent"], calls.length);
+console.log("getter bracket value", holder["mod"]["WebSocket"] === WebSocket, calls.length);
+console.log("getter dot", holder.mod.WebSocket.OPEN, calls.length);
+try {
+  console.log("no throw", typeof maybeHttp(true).WebSocket);
+} catch (error) {
+  console.log("receiver threw", error.message);
+}
+try {
+  new (maybeHttp(true)["WebSocket"])(httpArgument());
+} catch (error) {
+  console.log("receiver new threw", error.message);
+}
+order.length = 0;
+order.push(10);
+async function bracketTypeof() {
+  const kind = typeof (await import("node:http"))["WebSocket"];
+  order.push(kind === "function" ? 1 : 2);
+}
+const pendingTypeof = bracketTypeof();
+order.push(20);
+await pendingTypeof;
+console.log("bracket typeof order", order.join(","));

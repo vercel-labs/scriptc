@@ -835,7 +835,7 @@ export function lowerInstanceOf(lowerer: Lowerer, expr: ts.BinaryExpression, loc
         type: BOOL,
         loc,
       };
-      const load = lowerer.builtinReceiverLoad(expr.right, loc);
+      const load = lowerer.httpMemberReceiverLoad(expr.right, loc);
       if (load === null) return test;
       const held = lowerer.declareHiddenLocal("%eventTested", DYN);
       return {

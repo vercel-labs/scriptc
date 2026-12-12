@@ -46,7 +46,7 @@ export function lowerWebSocketStaticProperty(
   if (value === undefined) return null;
   const loc = locOf(expr);
   const constant: IrExpr = { kind: "numLit", value, type: F64, loc };
-  const load = lowerer.builtinReceiverLoad(expr.expression, loc);
+  const load = lowerer.httpMemberReceiverLoad(expr.expression, loc);
   return load === null
     ? constant
     : { kind: "seqExpr", stmts: [load], result: constant, type: F64, loc };
@@ -64,7 +64,7 @@ export function lowerWebSocketInstanceOf(
 ): IrExpr | null {
   if (!isWebSocketGlobal(lowerer, expr.right)) return null;
   const loc = locOf(expr);
-  const load = lowerer.builtinReceiverLoad(expr.right, loc);
+  const load = lowerer.httpMemberReceiverLoad(expr.right, loc);
   const left = lowerer.lowerExprExpecting(expr.left, DYN);
   if (load === null) return { kind: "libCall", fn: "websocket.is", args: [left], type: BOOL, loc };
   const held = lowerer.declareHiddenLocal("%webSocketTested", DYN);
@@ -104,7 +104,7 @@ export function lowerWebSocketNew(lowerer: Lowerer, expr: ts.NewExpression): IrE
     );
   }
   const loc = locOf(expr);
-  const load = lowerer.builtinReceiverLoad(expr.expression, loc);
+  const load = lowerer.httpMemberReceiverLoad(expr.expression, loc);
   const used = nodes.slice(0, 2).map((arg) => lowerer.lowerExprExpecting(arg, DYN));
   while (used.length < 2) used.push(dynUndefinedExpr(loc));
   // Only url and protocols reach the runtime, so the rest are lowered as

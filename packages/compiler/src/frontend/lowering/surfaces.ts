@@ -5190,13 +5190,14 @@ export function isHttpWebPlatformMember(module: string | null, member: string): 
  * by dot or by a literal bracket key, so every spelling the module offers
  * answers the global's lowering and the same value at each. */
 export function httpWebPlatformGlobalOf(lowerer: Lowerer, expr: ts.Expression): string | null {
-  const name = httpMemberNameOf(expr);
+  const access = withoutParenthesesTypeWrappers(expr);
+  const name = httpMemberNameOf(access);
   if (name === null || !HTTP_WEB_PLATFORM_GLOBALS.has(name)) return null;
   let module: string | null = null;
-  if (ts.isPropertyAccessExpression(expr)) {
-    module = lowerer.builtinMemberOf(expr)?.module ?? null;
-  } else if (ts.isElementAccessExpression(expr)) {
-    const receiver: ts.Expression = expr.expression;
+  if (ts.isPropertyAccessExpression(access)) {
+    module = lowerer.builtinMemberOf(access)?.module ?? null;
+  } else if (ts.isElementAccessExpression(access)) {
+    const receiver: ts.Expression = access.expression;
     module = lowerer.builtinNamespaceModuleOf(receiver);
   }
   return isHttpWebPlatformMember(module, name) ? name : null;

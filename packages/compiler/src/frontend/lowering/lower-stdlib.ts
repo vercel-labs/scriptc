@@ -2508,7 +2508,7 @@ export function lowerEventTargetNew(lowerer: Lowerer, expr: ts.NewExpression): I
   if (args.some(ts.isSpreadElement)) return null;
   const loc = locOf(expr);
   if (name === "EventTarget") noteEventListeners(lowerer, loc);
-  const load = lowerer.builtinReceiverLoad(expr.expression, loc);
+  const load = lowerer.httpMemberReceiverLoad(expr.expression, loc);
   const values = args.map((arg) =>
     ts.isObjectLiteralExpression(arg)
       ? lowerDynObjectLiteral(lowerer, arg)

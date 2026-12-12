@@ -1289,6 +1289,31 @@ function isErrorClass(lowerer: Lowerer, className: string): boolean {
   return lowerer.isSubclassOf(className, "%Error");
 }
 
+/** The conversion a program class BELOW the builtin error hierarchy
+ * declares, if any: `toString` or `Symbol.toPrimitive`. Node's
+ * hasBuiltInToString walks the prototype chain and stops at the owner of
+ * `toString` (or Symbol.toPrimitive): an Error with no override reaches
+ * Error.prototype, a built-in owner, so `%s` inspects it, while an override
+ * a program class declares below it is the program's own conversion and
+ * String(arg) answers. The walk therefore STOPS at the first builtin error
+ * class — that chain hop is Error.prototype — instead of skipping every
+ * error subclass (`isErrorClass`), which dropped the overrides too. */
+function programClassConversion(
+  lowerer: Lowerer,
+  className: string,
+): "toString" | "sym:toPrimitive" | null {
+  for (
+    let info: ClassInfo | null = lowerer.classes.get(className) ?? null;
+    info;
+    info = info.base
+  ) {
+    if (info.builtinError) return null;
+    if (info.methods.has("toString")) return "toString";
+    if (info.methods.has("sym:toPrimitive")) return "sym:toPrimitive";
+  }
+  return null;
+}
+
 /** The class or a base declares a `toJSON` member (method, getter or
  * field): JSON.stringify calls it before walking the own properties. */
 function errorDeclaresToJson(info: ClassInfo): boolean {
@@ -4870,12 +4895,8 @@ function formatSValue(
   // VERBATIM (typeof arg === 'string' in Node's formatter — inspect's
   // quoting never applies at the top level), every other arm inspects.
   if (t.kind === "union") {
-    const declaresToString = (arm: IrType): boolean => {
-      if (arm.kind !== "object" || isErrorClass(lowerer, arm.className)) return false;
-      for (let info = lowerer.classes.get(arm.className) ?? null; info; info = info.base)
-        if (info.methods.has("toString") || info.methods.has("sym:toPrimitive")) return true;
-      return false;
-    };
+    const declaresToString = (arm: IrType): boolean =>
+      arm.kind === "object" && programClassConversion(lowerer, arm.className) !== null;
     if (lowerer.unions.get(t.unionId)?.arms.some(declaresToString)) {
       lowerer.noLowering(
         `util.format %s of a union with a class arm that declares toString`,
@@ -4895,16 +4916,22 @@ function formatSValue(
   // Symbol.toPrimitive takes String(arg) in Node, not inspect, so the
   // program's conversion is the answer. A program class that declares one
   // lowers through the same class-to-primitive path as any other String()
-  // conversion.
-  if (t.kind === "object" && !isErrorClass(lowerer, t.className)) {
-    for (
-      let info: ClassInfo | null = lowerer.classes.get(t.className) ?? null;
-      info;
-      info = info.base
-    ) {
-      if (info.methods.has("toString") || info.methods.has("sym:toPrimitive"))
-        return lowerer.ensureString(value, node);
-    }
+  // conversion. The walk stops at the builtin error classes rather than
+  // skipping their subclasses: `Error.prototype.toString` is that built-in
+  // owner (`class Quiet extends Error {}` inspects), while a `toString` a
+  // subclass declares above it converts, through the error dispatch
+  // String(err) already lowers to. A subclass declaring ONLY
+  // Symbol.toPrimitive keeps the inspect form: an error instance has no
+  // ToPrimitive dispatch to lower to (String(err) answers
+  // Error.prototype.toString for it too), so claiming the conversion would
+  // print that instead of Node's hint-sensitive answer.
+  if (t.kind === "object") {
+    const conversion = programClassConversion(lowerer, t.className);
+    if (
+      conversion === "toString" ||
+      (conversion === "sym:toPrimitive" && !isErrorClass(lowerer, t.className))
+    )
+      return lowerer.ensureString(value, node);
   }
   // A record with a `toString` member is a custom conversion too: a
   // no-argument member returning a string is the conversion's exact shape

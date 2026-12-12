@@ -1040,6 +1040,17 @@ export function finishOptionalChain(
       ? lowerer.withUndefinedArmOf(body.type)
       : null;
   if (hiddenOptionalResult) type = hiddenOptionalResult;
+  // A member read can answer a union WIDER than @types/node declares it
+  // (the child_process error metadata names the errno string a spawn
+  // failure sets, where the declarations say number). The declared arms are
+  // all present in the read's value, so the chain keeps the read's union
+  // instead of narrowing it back and trapping a value Node really answers.
+  if (type.kind === "union" && body.type.kind === "union" && !typeEquals(body.type, type)) {
+    const bodyType = body.type;
+    const declared = lowerer.unions.get(type.unionId)?.arms ?? [];
+    const widened = lowerer.unions.get(bodyType.unionId)?.arms ?? [];
+    if (declared.every((arm) => widened.some((other) => typeEquals(arm, other)))) type = bodyType;
+  }
   if (type.kind !== "union" || lowerer.armTag(type.unionId, UNDEFINED_T) < 0) {
     lowerer.unsupported(
       "SC1090",

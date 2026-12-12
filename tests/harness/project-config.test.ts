@@ -915,7 +915,7 @@ test("node-types: callback exec uses the typed ExecException overloads", async (
   expect(stdout).toBe('typed-exec err\n"Command failed: exit 2\\n"\n');
 });
 
-test("node-types: exec's numeric ExecException.code remains a named fence", async () => {
+test("node-types: exec's ExecException.code reads compile; `in` and typeof stay fenced", async () => {
   const dir = outDirFor("node-child-exec-code-fences");
   const entry = join(nodeTypesDir, "child-exec-code-fences.ts");
   const result = await compile(entry, {
@@ -925,11 +925,9 @@ test("node-types: exec's numeric ExecException.code remains a named fence", asyn
   });
   expect(result.ok).toBe(false);
   if (result.ok) return;
-  expect(result.diagnostics.map((diagnostic) => diagnostic.code)).toEqual([
-    "SC2020",
-    "SC2020",
-    "SC2020",
-  ]);
+  // The direct read answers the runtime's numeric/null/errno value; the
+  // presence test and the typeof still refuse (both read the errno slot).
+  expect(result.diagnostics.map((diagnostic) => diagnostic.code)).toEqual(["SC2020", "SC2020"]);
   for (const diagnostic of result.diagnostics) {
     expect(diagnostic.message).toContain("ExecException.code");
   }

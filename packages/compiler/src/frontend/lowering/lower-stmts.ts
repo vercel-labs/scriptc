@@ -9468,6 +9468,29 @@ export function lowerVarDecl(
     type = init.type;
     runtimeOptional = true;
   }
+  // An unannotated binding's inferred type can be narrower than the value
+  // its initializer actually answers: the checker types
+  // ExecException.code as `number | undefined`, while a spawn failure sets
+  // the errno string and a signal leaves null. When every declared arm is
+  // present in the initializer's union, the binding holds the value's
+  // union; narrowing back would trap a value Node really answers. An
+  // explicit annotation stays the user's checked contract.
+  if (
+    !decl.type &&
+    !hasJsTypeAnnotation(decl) &&
+    type !== null &&
+    type.kind === "union" &&
+    init.type.kind === "union" &&
+    !typeEquals(init.type, type)
+  ) {
+    const declared = lowerer.unions.get(type.unionId)?.arms ?? [];
+    const widened = lowerer.unions.get(init.type.unionId)?.arms ?? [];
+    if (
+      declared.length > 0 &&
+      declared.every((arm) => widened.some((other) => typeEquals(arm, other)))
+    )
+      type = init.type;
+  }
   if (type !== null) type = inferredOptionalRecordType(lowerer, decl, type, init.type);
   // A JS binding whose checker type spells a FUNCTION but whose VALUE is
   // already checked-dynamic (`const cb = mustCall(fn)` — the helper's

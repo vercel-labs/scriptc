@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 /* Sparse entries live in the array's out-of-line storage. */
 static size_t arr_sparse_len(const ScrArr *a) { return scr_arr_ext_of(a) ? scr_arr_ext_of(a)->sparse_len : 0; }
@@ -1335,6 +1336,28 @@ static void test_comparator_sort(void) {
   scr_arr_sort_values(few, 1, &nan_fn, 0, 0, NULL);
   check(sort_calls == 0, "a single value needs no comparator call");
   scr_arr_release(few);
+
+  /* A recognized numeric comparator orders an int32 array by key: the
+   * runtime sorts the unpacked values and writes them back into the 4-byte
+   * slots, calling no comparator. */
+  ScrArr *ints = scr_arr_new(SCR_ELEM_I32, 0);
+  const double ints_in[] = {9, 1, 5, 3, 7, 2, 8, 4, 6, 0, 5};
+  const size_t ints_n = sizeof(ints_in) / sizeof(*ints_in);
+  for (size_t i = 0; i < ints_n; i++) scr_arr_push_f64(ints, ints_in[i]);
+  sort_calls = 0;
+  check(scr_arr_sort_dense(ints, &floor_fn, 2, true, 1, NULL),
+        "a keyed int32 sort runs in place");
+  bool ints_sorted = true;
+  for (size_t i = 1; i < ints_n; i++)
+    if (scr_arr_get_f64(ints, (double)(i - 1)) > scr_arr_get_f64(ints, (double)i)) ints_sorted = false;
+  check(ints_sorted, "a keyed int32 sort writes the ordered values back");
+  check(sort_calls == 0, "a keyed int32 sort calls no comparator");
+  check(scr_arr_sort_dense(ints, &floor_fn, 2, false, -1, NULL),
+        "a keyed descending int32 sort runs in place");
+  check_f64(scr_arr_get_f64(ints, 0), 9, "a keyed descending int32 sort starts at the largest");
+  check_f64(scr_arr_get_f64(ints, (double)(ints_n - 1)), 0,
+            "a keyed descending int32 sort ends at the smallest");
+  scr_arr_release(ints);
   scr_arr_release(nums);
 
   long strings0 = scr_str_live_count();
@@ -2684,6 +2707,260 @@ static void test_states_on_demand(void) {
 
 /* Elements outside the element type (SCR_ARR_FOREIGN): stores, reads,
  * copies, sorting and removal keep the stored value's count balanced. */
+/* Element types that count AND take 4-byte slots: a compact (CREF) array
+ * encodes its slots as address >> 3, so these records live in a low
+ * 2 GiB-mapped pool, like the allocator's window below 32 GiB. */
+typedef struct MockRec MockRec;
+static char *low_arena;
+static size_t low_used;
+static long low_live;
+
+static void *low_mem(size_t n) {
+  if (low_arena == NULL) {
+    low_arena = mmap(NULL, 1 << 18, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+    if (low_arena == MAP_FAILED) {
+      perror("mmap MAP_32BIT");
+      exit(2);
+    }
+  }
+  n = (n + 15) & ~(size_t)15;
+  void *p = low_arena + low_used;
+  low_used += n;
+  if (low_used > (1u << 18)) {
+    fprintf(stderr, "low pool exhausted\n");
+    exit(2);
+  }
+  return p;
+}
+
+static void *low_retain(void *p) {
+  MockRec *r = (MockRec *)p;
+  if (r->rc != SIZE_MAX) r->rc++;
+  return r;
+}
+
+static void low_release(void *p) {
+  MockRec *r = (MockRec *)p;
+  if (!r || r->rc == SIZE_MAX) return;
+  if (--r->rc == 0) low_live--;
+}
+
+static MockRec *low_new(int value) {
+  MockRec *r = low_mem(sizeof *r);
+  r->rc = 1;
+  r->value = value;
+  r->owner = NULL;
+  low_live++;
+  return r;
+}
+
+static ScrArrOps low_compact_ops = { &low_retain, &low_release, NULL, 0, SCR_ARR_OPS_COMPACT };
+static ScrArrOps low_compact_undef_ops = { &low_retain, &low_release, NULL, 0,
+                                           SCR_ARR_OPS_COMPACT | SCR_ARR_OPS_NULL_IS_UNDEF };
+static void low_trace_dummy(void *p, ScrTraceVisit visit, void *ctx) { (void)p; (void)visit; (void)ctx; }
+static ScrArrOps low_trace_ops = { &low_retain, &low_release, &low_trace_dummy, 0,
+                                   SCR_ARR_OPS_COMPACT };
+
+/* A visitor that records each traced pointer and its value. */
+static int trace_seen = 0;
+static const void *trace_last = NULL;
+static void trace_record(void *p, void *ctx) {
+  (void)ctx;
+  trace_seen++;
+  trace_last = p;
+}
+
+static void test_compact_ref_rc(void) {
+#ifdef SCR_RC_AUDIT
+  long arrays0 = scr_arr_live_count();
+#endif
+  ScrArr *a = scr_arr_new_ops(&low_compact_ops, 0);
+  check(a->elem == SCR_ELEM_CREF && scr_arr_needs_rc(a), "a mortal compact array counts its elements");
+  for (int i = 0; i < 64; i++) scr_arr_push_ref(a, low_new(i));
+  check(low_live == 64, "compact pushes own their elements");
+  MockRec *second = (MockRec *)scr_arr_get_ref(a, 1);
+  check(second->rc == 2 && second->value == 1, "compact get_ref retains through the element ops");
+  low_release(second);
+  scr_arr_set_ref(a, 0, low_new(100));
+  check(low_live == 64, "compact overwrite releases the replaced element");
+  check_f64(scr_arr_index_of_ref(a, second), 1, "compact indexOf keeps pointer identity");
+  ScrArr *slice = scr_arr_slice(a, 0, INFINITY);
+  MockRec *copied = (MockRec *)scr_arr_get_ref(slice, 1);
+  check(copied == second && copied->rc == 3 && slice->elem == SCR_ELEM_CREF,
+        "a compact slice copies its elements into another 4-byte array");
+  low_release(copied);
+  scr_arr_release(slice);
+  check(low_live == 64, "releasing the copy releases its own elements");
+  ScrArr *sp = scr_arr_new_ops(&low_compact_ops, 0);
+  for (int i = 0; i < 5; i++) scr_arr_push_ref(sp, low_new(200 + i));
+  ScrArr *removed = scr_arr_splice(sp, 1, 2);
+  check(low_live == 64 + 5 && removed->len == 2 && scr_arr_len(sp) == 3,
+        "compact splice moves two elements into a 4-byte result");
+  scr_arr_release(removed);
+  check(low_live == 64 + 3, "releasing the spliced result releases its own elements");
+  scr_arr_release(sp);
+  check(low_live == 64, "compact splice leaves the kept elements owned by the receiver");
+  scr_arr_set_len(a, 1);
+  check(low_live == 1, "compact truncation releases the removed elements");
+  ScrArr *traced = scr_arr_new_ops(&low_trace_ops, 0);
+  MockRec *first = low_new(5);
+  scr_arr_push_ref(traced, first);
+  trace_seen = 0;
+  trace_last = NULL;
+  scr_arr_trace_v(traced, trace_record, NULL);
+  check(trace_seen == 1 && trace_last == (const void *)first,
+        "trace visits compact slots by decoded pointer");
+  scr_arr_release(traced);
+  scr_arr_release(a);
+  check(low_live == 0, "compact teardown releases the last element");
+#ifdef SCR_RC_AUDIT
+  check(scr_arr_live_count() == arrays0, "compact rc: no arrays leaked");
+#endif
+}
+
+static void test_compact_foreign_and_undefined(void) {
+  ScrStr *text = scr_str_new("xy", 2);
+  ScrDyn *x = scr_dyn_new_str(text);
+  scr_str_release(text);
+  ScrArr *a = scr_arr_new_ops(&low_compact_ops, 0);
+  scr_arr_push_ref(a, low_new(1));
+  scr_arr_push_ref(a, low_new(2));
+  check(scr_arr_set_foreign(a, 1, x), "a compact array holds a foreign element");
+  check_f64(scr_arr_state(a, 1), SCR_ARR_FOREIGN, "foreign element state on a compact array");
+  ScrDyn *got = scr_arr_get_foreign(a, 1);
+  check(got == x, "get_foreign answers a compact array's element");
+  scr_dyn_release(got);
+  check(isnan(scr_arr_get_number(a, 1)), "numeric read of a foreign compact element is NaN");
+  ScrStr *sep = scr_str_new(",", 1);
+  ScrArr *copy = scr_arr_slice(a, 0, INFINITY);
+  check_f64(scr_arr_state(copy, 1), SCR_ARR_FOREIGN, "slice keeps a compact foreign element");
+  got = scr_arr_get_foreign(copy, 1);
+  check(got == x, "the copy's foreign payload survived");
+  scr_dyn_release(got);
+  scr_arr_release(copy);
+  /* A copied foreign slot carries the source's token number; it must not
+   * free a payload this array already holds under the same number. */
+  ScrArr *dst = scr_arr_new_ops(&low_compact_ops, 0);
+  scr_arr_push_ref(dst, low_new(400));
+  scr_arr_set_foreign(dst, 3, x);
+  ScrArr *src = scr_arr_new_ops(&low_compact_ops, 0);
+  scr_arr_push_ref(src, low_new(402));
+  scr_arr_set_foreign(src, 1, x);
+  scr_arr_push_spread(dst, src);
+  scr_arr_release(src);
+  got = scr_arr_get_foreign(dst, 3);
+  check(got == x, "a copied foreign slot does not free another payload");
+  scr_dyn_release(got);
+  got = scr_arr_get_foreign(dst, 5);
+  check(got == x, "the copied foreign element answers its payload");
+  scr_dyn_release(got);
+  scr_arr_release(dst);
+  scr_arr_set_foreign(a, 1, x);
+  scr_arr_set_len(a, 1);
+  check_f64(scr_arr_len(a), 1, "truncation drops a compact foreign element");
+  scr_arr_set_foreign(a, 3, x);
+  check_f64(scr_arr_len(a), 4, "a foreign store past the end extends a compact array");
+  check(scr_arr_delete(a, 3), "delete removes a compact foreign element");
+  /* A far foreign store can live in the sparse tail; densifying past it
+   * moves the payload into the side vector. */
+  double far = 2097152; /* past SCR_ARR_DENSE_LIMIT's floor for this array */
+  check(scr_arr_set_foreign(a, far, x), "a far foreign store extends a compact array");
+  /* Densifying past the far index takes the sparse foreign element into
+   * the side vector before the fill overwrites it. */
+  MockRec *filler = low_new(300);
+  scr_arr_release(scr_arr_fill_ref(a, filler, 0, far + 1.0));
+  check(scr_arr_state(a, far) == SCR_ARR_VALUE && scr_arr_borrow_ref(a, far) == (void *)filler,
+        "densifying a far foreign slot keeps the array consistent");
+  check(x->rc == 1, "the overwritten far foreign element was released once");
+  scr_arr_set_len(a, 1);
+  scr_arr_release(a);
+  check(x->rc == 1, "every compact foreign store released its count");
+
+  /* Repeated foreign stores into one slot reuse the side vector's freed
+   * tokens instead of growing it by one per store. */
+  ScrArr *reuse = scr_arr_new_ops(&low_compact_ops, 0);
+  for (int i = 0; i < 3; i++) scr_arr_push_ref(reuse, low_new(600 + i));
+  for (int i = 0; i < 100; i++) scr_arr_set_foreign(reuse, 1, x);
+  check(scr_arr_ext_of(reuse)->foreign_len == 1,
+        "repeated foreign stores reuse the compact side vector's tokens");
+  got = scr_arr_get_foreign(reuse, 1);
+  check(got == x, "the last foreign store answers its payload");
+  scr_dyn_release(got);
+  scr_arr_release(reuse);
+
+  /* Present undefined as the NULL slot: state-free and hole-free. */
+  ScrArr *u = scr_arr_new_ops(&low_compact_undef_ops, 0);
+  scr_arr_push_ref(u, low_new(1));
+  scr_arr_set_undefined(u, 1);
+  check(!scr_arr_has_states(u) && u->filled == 2, "flagged undefined keeps no states");
+  check_f64(scr_arr_state(u, 1), SCR_ARR_UNDEFINED, "a flagged NULL slot reads as undefined");
+  check(isnan(scr_arr_get_number(u, 1)), "a flagged undefined is NaN numerically");
+  scr_arr_release(scr_arr_fill_undefined(u, 0, 2));
+  bool filled_ok = !scr_arr_has_states(u) && u->filled == 2;
+  for (int i = 0; i < 2; i++) filled_ok &= scr_arr_state(u, i) == SCR_ARR_UNDEFINED;
+  check(filled_ok, "fill(undefined) on a flagged array stays state-free");
+  /* A far undefined store on a flagged array lives in the sparse entries and
+   * still reads back as the present undefined. */
+  ScrArr *faru = scr_arr_new_ops(&low_compact_undef_ops, 0);
+  scr_arr_set_undefined(faru, 2097153.0);
+  check_f64(scr_arr_state(faru, 2097153.0), SCR_ARR_UNDEFINED,
+            "a far flagged undefined reads as undefined");
+  check_f64(scr_arr_len(faru), 2097154.0, "a far flagged undefined extends the length");
+  scr_arr_release(faru);
+  /* A splice moves the removed compact elements, foreign payloads included,
+   * into its 4-byte result. */
+  ScrArr *sp = scr_arr_new_ops(&low_compact_ops, 0);
+  for (int i = 0; i < 4; i++) scr_arr_push_ref(sp, low_new(500 + i));
+  scr_arr_set_foreign(sp, 1, x);
+  ScrArr *rem = scr_arr_splice(sp, 1, 2);
+  got = scr_arr_get_foreign(rem, 0);
+  check(got == x, "splice moves a compact foreign element into its result");
+  check(rem->len == 2 && scr_arr_len(sp) == 2, "splice removes the compact range");
+  scr_dyn_release(got);
+  scr_arr_release(rem);
+  scr_arr_release(sp);
+  scr_arr_release(u);
+  low_release(filler);
+  check(low_live == 0, "every compact element was released");
+  scr_str_release(sep);
+  scr_dyn_release(x);
+}
+
+static void test_i32_methods(void) {
+  ScrArr *a = scr_arr_new(SCR_ELEM_I32, 0);
+  int values[] = { 5, -2, 30, 4 };
+  for (int i = 0; i < 4; i++) scr_arr_push_f64(a, (double)values[i]);
+  check_f64(scr_arr_index_of_f64(a, 30), 2, "int32 indexOf finds an exact value");
+  check_f64(scr_arr_index_of_f64(a, -0.0), -1, "int32 indexOf: no -0 inside a nonzero array");
+  check_f64(scr_arr_index_of_f64(a, 1.5), -1, "int32 indexOf rejects a fractional needle");
+  check(scr_arr_includes_f64(a, -2), "int32 includes finds a value");
+  check(!scr_arr_includes_f64(a, NAN), "int32 includes has no NaN to match");
+  ScrStr *sep = scr_str_new(",", 1);
+  ScrStr *joined = scr_arr_join(a, sep);
+  check(joined->len == 9 && memcmp(joined->data, "5,-2,30,4", 9) == 0, "int32 join");
+  scr_str_release(joined);
+  scr_str_release(sep);
+  scr_arr_release(scr_arr_sort_primitive(a, false));
+  bool sorted = scr_arr_get_f64(a, 0) == -2 && scr_arr_get_f64(a, 1) == 30 &&
+                scr_arr_get_f64(a, 2) == 4 && scr_arr_get_f64(a, 3) == 5;
+  check(sorted, "int32 default sort orders by the numbers' strings");
+  ScrArr *copy = scr_arr_slice(a, 0, INFINITY);
+  check(copy->elem == SCR_ELEM_F64 && scr_arr_get_f64(copy, 0) == -2 &&
+            scr_arr_get_f64(copy, 3) == 5,
+        "an int32 slice is a double array with the same values");
+  scr_arr_release(copy);
+  ScrArr *iss = scr_arr_new(SCR_ELEM_I32, 0);
+  for (int i = 1; i <= 3; i++) scr_arr_push_f64(iss, (double)i);
+  ScrArr *irem = scr_arr_splice(iss, 1, 1);
+  check(irem->elem == SCR_ELEM_F64 && irem->len == 1 && scr_arr_get_f64(irem, 0) == 2 &&
+            scr_arr_len(iss) == 2 && scr_arr_get_f64(iss, 0) == 1 && scr_arr_get_f64(iss, 1) == 3,
+        "an int32 splice answers a double array and keeps the ints");
+  scr_arr_release(irem);
+  scr_arr_release(iss);
+  scr_arr_release(a);
+}
+
 static void test_foreign_elements(void) {
   /* Two characters: a one-character ASCII value is one of the shared
    * interned cells, which keeps no count of its own. */
@@ -2824,6 +3101,9 @@ int main(int argc, char **argv) {
   test_states_on_demand();
 
   test_foreign_elements();
+  test_compact_ref_rc();
+  test_compact_foreign_and_undefined();
+  test_i32_methods();
 
   fprintf(stderr, "%ld/%ld cases passed\n", total - failed, total);
   return failed == 0 ? 0 : 1;

@@ -7,7 +7,7 @@ import { bytesOfText, releaseTextParts, type TextPart, textOfPart } from "../../
 import { relieveHeapPressure } from "../../heap-pressure.js";
 import { analyzeFrameEscapes, type FrameEscapes } from "./frame-escapes.js";
 import { wasmBoundsChecks } from "./wasm-modules.js";
-import { emitJsMovedSelfAdd, jsImmediates, jsTruthy } from "./jsval.js";
+import { jsImmediates, jsTruthy } from "./jsval.js";
 import { JsIcSites } from "../../ir/js-ic.js";
 import type { JsGroup, JsGroupPlan } from "../../ir/js-groups.js";
 import { type ArraySearchKind } from "./array-search.js";
@@ -2565,6 +2565,11 @@ export class LlEmitter {
   int32Locals = new Map<string, Int32Local>();
   /** The written values (and `++`/`--` nodes) the int32 proof covers. */
   int32LocalWrites: ReadonlySet<IrExpr> = new Set();
+  /** Number locals of the current function stored only as a float
+   * (float-locals.ts); their slots are `alloca float`. */
+  floatLocals: ReadonlySet<string> = new Set();
+  /** The written values the float proof covers. */
+  floatLocalWrites: ReadonlySet<IrExpr> = new Set();
   /** Enclosing try-with-FINALLY regions, innermost last: a `return`
    * inside one runs every crossed finally (innermost first) before the
    * actual ret — the runtime ABI’s pending-return path, with the finally
@@ -6075,6 +6080,7 @@ export class LlEmitter {
     return !(
       this.captureIds.has(id) ||
       this.int32Locals.has(id) ||
+      this.floatLocals.has(id) ||
       this.integerLoopBindings.has(id) ||
       this.integerViews.has(id) ||
       this.localUnionStorage.has(id) ||
@@ -9246,31 +9252,6 @@ export class LlEmitter {
     return { name: raw, type: left.type }; // moved into the binding
   }
 
-  /** `local = js.add(local, suffix)` (an untyped `local += suffix`) on a
-   * jsval local under emitMovedSelfConcat's conditions: the binding's
-   * reference moves into the add (emitJsMovedSelfAdd). False when the
-   * general path is needed. */
-  emitMovedJsSelfAdd(localId: string, value: IrExpr): boolean {
-    if (value.kind !== "libCall" || value.fn !== "js.add" || !jsImmediates(this)) return false;
-    const [left, suffix] = value.args;
-    const b = this.binding(localId);
-    if (
-      b.kind !== "local" ||
-      b.local === undefined ||
-      b.local.boxed ||
-      b.local.tdz ||
-      b.type.kind !== "jsval" ||
-      left?.kind !== "varRef" ||
-      left.localId !== localId ||
-      suffix === undefined ||
-      mentionsLocal(suffix, localId)
-    )
-      return false;
-    this.materializeSplitLocal(localId);
-    emitJsMovedSelfAdd(this, b.slot, suffix);
-    return true;
-  }
-
   emitContainerExpr(
     e: ExprOf<
       | "arrayLit"
@@ -10828,6 +10809,28 @@ export class LlEmitter {
     }
     B.line(`store i32 ${bits}, ptr %${mangleLocal(localId)}`);
     return true;
+  }
+
+  /** Stores a number into its float-stored local, when it is one. The
+   * value is proven to be a float's double, so narrowing it is exact. */
+  storeFloatLocal(localId: string, value: LlValue, expr: IrExpr): boolean {
+    if (!this.floatLocals.has(localId)) return false;
+    if (!this.floatLocalWrites.has(expr))
+      throw new InternalCompilerError(`llvm emitter bug: unproven write of float local ${localId}`);
+    const narrow = this.B.tmp();
+    this.B.line(`${narrow} = fptrunc double ${value.name} to float`);
+    this.B.line(`store float ${narrow}, ptr %${mangleLocal(localId)}`);
+    return true;
+  }
+
+  /** The number of a float-stored local: its float, widened exactly. */
+  floatLocalValue(localId: string, type: IrType): LlValue {
+    const B = this.B;
+    const narrow = B.tmp(),
+      number = B.tmp();
+    B.line(`${narrow} = load float, ptr %${mangleLocal(localId)}`);
+    B.line(`${number} = fpext float ${narrow} to double`);
+    return { name: number, type };
   }
 
   /** The number of an int32-stored local's i32, with the i32 as its

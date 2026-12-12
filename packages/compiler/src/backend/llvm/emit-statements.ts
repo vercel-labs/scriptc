@@ -202,6 +202,10 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         emitter.storeInt32Local(s.localId, emitter.emitExpr(s.init), s.init);
         break;
       }
+      if (s.init && emitter.floatLocals.has(s.localId)) {
+        emitter.storeFloatLocal(s.localId, emitter.emitExpr(s.init), s.init);
+        break;
+      }
       const b = emitter.binding(s.localId);
       // A piece of a streamed split's indexed loop: the cursor's +1 moves
       // into this local, which the iteration's scope releases.
@@ -511,6 +515,10 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         emitter.storeInt32Local(s.localId, emitter.emitExpr(s.value), s.value);
         break;
       }
+      if (emitter.floatLocals.has(s.localId)) {
+        emitter.storeFloatLocal(s.localId, emitter.emitExpr(s.value), s.value);
+        break;
+      }
       const owner = emitter.reboundOwnerSlots.get(s.localId);
       if (owner !== undefined && !emitter.walkBorrows.has(s.localId)) {
         // A rebound borrowed parameter: the new value moves into the owner
@@ -563,7 +571,6 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         emitter.emitStringSelfConcatAssign(s.localId, self.left, self.suffix, false);
         break;
       }
-      if (emitter.emitMovedJsSelfAdd(s.localId, s.value)) break;
       const b = emitter.binding(s.localId);
       if (
         emitter.walkBorrows.has(s.localId) &&

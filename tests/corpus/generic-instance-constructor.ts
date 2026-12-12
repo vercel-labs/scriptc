@@ -36,6 +36,12 @@ console.log((b.constructor as typeof Box).made, (b.constructor as typeof Box).de
 const maker = b.constructor as typeof Box;
 console.log(maker === Box, maker.name);
 
+let anyMaker: any = b.constructor;
+const made = new anyMaker("hi");
+console.log(made.v, made instanceof Box, made.fromFamily(), Box.made);
+const madeNumber = new anyMaker(7);
+console.log(madeNumber.v, madeNumber instanceof Box, s.v, b.v, Box.made);
+
 class PlainBox {
   value = 1;
 }

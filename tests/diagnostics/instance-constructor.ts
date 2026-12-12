@@ -12,21 +12,6 @@ const constructors: unknown[] = [new Box<number>().constructor];
 console.log(constructors.length, new Box<number>().constructor.name);
 const boxed = new Box<number>();
 new (boxed.constructor as typeof Box)();
-const Maker = boxed.constructor as typeof Box;
-new Maker();
-const AnyMaker: any = boxed.constructor;
-new AnyMaker("hi");
-let MutableMaker: any = boxed.constructor;
-new MutableMaker("hi");
-class PlainBox {
-  value = 1;
-}
-let ReassignedMaker: any = PlainBox;
-ReassignedMaker = boxed.constructor;
-new ReassignedMaker("hi");
-let LaterMaker: any = boxed.constructor;
-new LaterMaker("hi");
-LaterMaker = PlainBox;
 
 // Binding the constructor as a class value when a subclass takes other
 // constructor arguments: the bound value could not construct through the

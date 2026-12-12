@@ -3,88 +3,39 @@ instance-constructor.ts:14:1 - error SC1090: constructing through the constructo
   13 | const boxed = new Box<number>();
   14 | new (boxed.constructor as typeof Box)();
      | ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-  15 | const Maker = boxed.constructor as typeof Box;
+  15 | 
 
-instance-constructor.ts:15:7 - error SC2001: values of type 'typeof Box' cannot be compiled yet (supported: number, string, boolean, arrays, Maps, Sets, RegExp, Dates, functions, classes, records, unions of those, and 'unknown')
+instance-constructor.ts:22:18 - error SC1090: binding the constructor of a 'Model' instance as 'typeof Model' (the subclass 'Session' takes different constructor arguments, so the bound value could not construct through that type; read the static through the assertion directly instead) is not supported yet
 
-  14 | new (boxed.constructor as typeof Box)();
-  15 | const Maker = boxed.constructor as typeof Box;
-     |       ^~~~~
-  16 | new Maker();
-
-instance-constructor.ts:15:36 - error SC2001: values of type 'typeof Box' cannot be compiled yet (supported: number, string, boolean, arrays, Maps, Sets, RegExp, Dates, functions, classes, records, unions of those, and 'unknown')
-
-  14 | new (boxed.constructor as typeof Box)();
-  15 | const Maker = boxed.constructor as typeof Box;
-     |                                    ^~~~~~~~~~
-  16 | new Maker();
-
-instance-constructor.ts:16:1 - error SC1090: constructing through the constructor of a 'Box' instance (a generic class's instantiations share no single constructor to call) is not supported yet
-
-  15 | const Maker = boxed.constructor as typeof Box;
-  16 | new Maker();
-     | ^~~~~~~~~~~
-  17 | const AnyMaker: any = boxed.constructor;
-
-instance-constructor.ts:18:1 - error SC1090: constructing through the constructor of a 'Box' instance (a generic class's instantiations share no single constructor to call) is not supported yet
-
-  17 | const AnyMaker: any = boxed.constructor;
-  18 | new AnyMaker("hi");
-     | ^~~~~~~~~~~~~~~~~~
-  19 | let MutableMaker: any = boxed.constructor;
-
-instance-constructor.ts:20:1 - error SC1090: constructing through the constructor of a 'Box' instance (a generic class's instantiations share no single constructor to call) is not supported yet
-
-  19 | let MutableMaker: any = boxed.constructor;
-  20 | new MutableMaker("hi");
-     | ^~~~~~~~~~~~~~~~~~~~~~
-  21 | class PlainBox {
-
-instance-constructor.ts:26:1 - error SC1090: constructing through the constructor of a 'Box' instance (a generic class's instantiations share no single constructor to call) is not supported yet
-
-  25 | ReassignedMaker = boxed.constructor;
-  26 | new ReassignedMaker("hi");
-     | ^~~~~~~~~~~~~~~~~~~~~~~~~
-  27 | let LaterMaker: any = boxed.constructor;
-
-instance-constructor.ts:28:1 - error SC1090: constructing through the constructor of a 'Box' instance (a generic class's instantiations share no single constructor to call) is not supported yet
-
-  27 | let LaterMaker: any = boxed.constructor;
-  28 | new LaterMaker("hi");
-     | ^~~~~~~~~~~~~~~~~~~~
-  29 | LaterMaker = PlainBox;
-
-instance-constructor.ts:37:18 - error SC1090: binding the constructor of a 'Model' instance as 'typeof Model' (the subclass 'Session' takes different constructor arguments, so the bound value could not construct through that type; read the static through the assertion directly instead) is not supported yet
-
-  36 |   where(): string {
-  37 |     const ctor = this.constructor as typeof Model;
+  21 |   where(): string {
+  22 |     const ctor = this.constructor as typeof Model;
      |                  ^~~~~~~~~~~~~~~~
-  38 |     return ctor.table;
+  23 |     return ctor.table;
 
-instance-constructor.ts:60:13 - error SC1090: reading the static 'value' of class 'Sink', which declares a setter and no getter (the read is undefined in JavaScript) is not supported yet
+instance-constructor.ts:45:13 - error SC1090: reading the static 'value' of class 'Sink', which declares a setter and no getter (the read is undefined in JavaScript) is not supported yet
 
-  59 | }
-  60 | console.log(Sink.value);
+  44 | }
+  45 | console.log(Sink.value);
      |             ^~~~~~~~~~
-  61 | 
+  46 | 
 
-instance-constructor.ts:72:10 - error SC1090: reading 'constructor' of a 'Local' instance whose class prototypes the program holds as objects, in a hierarchy that includes the function-local class 'Local' is not supported yet
+instance-constructor.ts:57:10 - error SC1090: reading 'constructor' of a 'Local' instance whose class prototypes the program holds as objects, in a hierarchy that includes the function-local class 'Local' is not supported yet
 
-  71 |   const value: Local = new Inner();
-  72 |   return value.constructor.name;
+  56 |   const value: Local = new Inner();
+  57 |   return value.constructor.name;
      |          ^~~~~~~~~~~~~~~~~~~~~~
-  73 | }
+  58 | }
 
-instance-constructor.ts:84:38 - error SC1090: comparing the constructor of a 'Base' instance with the function-local class 'Local' (a function-local class is a new class object at each evaluation) is not supported yet
+instance-constructor.ts:69:38 - error SC1090: comparing the constructor of a 'Base' instance with the function-local class 'Local' (a function-local class is a new class object at each evaluation) is not supported yet
 
-  83 |   escaped.push(new Local());
-  84 |   return escaped[0]!.constructor === Local;
+  68 |   escaped.push(new Local());
+  69 |   return escaped[0]!.constructor === Local;
      |                                      ^~~~~
-  85 | }
+  70 | }
 
-instance-constructor.ts:104:13 - error SC1090: calling the static member 'make' through the constructor of a 'Namers' instance (the subclass 'GetterNamers' redeclares it as an accessor, so the call could invoke the getter's value) is not supported yet
+instance-constructor.ts:89:13 - error SC1090: calling the static member 'make' through the constructor of a 'Namers' instance (the subclass 'GetterNamers' redeclares it as an accessor, so the call could invoke the getter's value) is not supported yet
 
-  103 | }
-  104 | console.log((build().constructor as typeof Namers).make());
-      |             ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-  105 | 
+  88 | }
+  89 | console.log((build().constructor as typeof Namers).make());
+     |             ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+  90 | 

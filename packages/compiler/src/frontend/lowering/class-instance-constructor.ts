@@ -65,7 +65,6 @@ import {
   type ClassInfo,
 } from "./lower-classes.js";
 import { staticFieldReadValue, staticOwnMayExist } from "./static-own-properties.js";
-import { bindingNeverReassigned } from "./binding-analysis.js";
 
 const PREFIX = "%class.identity:";
 
@@ -192,93 +191,6 @@ function lowerReceiver(
     );
   }
   return { value, info };
-}
-
-/** The generic class a construction through `expr` would call: the callee is
- * an instance's `constructor` bound to an alias (also one the checker types
- * dynamically), or a reassigned binding that a reachable assignment stores
- * one into. Its instantiations share no single constructor to call. */
-function boundGenericConstructor(lowerer: Lowerer, expr: ts.NewExpression): ClassInfo | null {
-  const seen = new Set<ts.Node>();
-  let value = withoutParenthesesTypeWrappers(expr.expression);
-  for (;;) {
-    if (seen.has(value)) return null;
-    seen.add(value);
-    const ctor = instanceConstructorOf(lowerer, value);
-    if (ctor !== null)
-      return ctor.info.generic !== undefined || ctor.info.genericInstance !== undefined
-        ? ctor.info
-        : null;
-    if (!ts.isIdentifier(value)) return null;
-    const symbol = lowerer.resolveValueSymbol(value);
-    if (symbol === undefined || symbol === null) return null;
-    const declaration = symbol.declarations?.find((decl): decl is ts.VariableDeclaration =>
-      ts.isVariableDeclaration(decl),
-    );
-    if (declaration === undefined) return null;
-    if (
-      declaration.initializer !== undefined &&
-      bindingNeverReassigned(lowerer.bindingScope(), symbol, declaration)
-    ) {
-      value = withoutParenthesesTypeWrappers(declaration.initializer);
-      continue;
-    }
-    return assignedGenericConstructor(lowerer, symbol, declaration, expr);
-  }
-}
-
-/** The generic class a construction through `site` could call: a reachable
- * assignment to `symbol`, or its initializer when no earlier assignment
- * overwrites it, stores an instance's `constructor`. */
-function assignedGenericConstructor(
-  lowerer: Lowerer,
-  symbol: ts.Symbol,
-  declaration: ts.VariableDeclaration,
-  site: ts.Node,
-): ClassInfo | null {
-  const file = ts.getSourceFileOfNode(declaration);
-  const sitePos = ts.getSourceFileOfNode(site) === file ? site.getStart(file) : Infinity;
-  const text = ts.symbolName(symbol);
-  const genericConstructorOf = (value: ts.Expression): ClassInfo | null => {
-    const ctor = instanceConstructorOf(lowerer, value);
-    if (ctor === null) return null;
-    return ctor.info.generic !== undefined || ctor.info.genericInstance !== undefined
-      ? ctor.info
-      : null;
-  };
-  let found: ClassInfo | null = null;
-  let overwritten = false;
-  const reaches = (n: ts.Node): boolean => {
-    if (n.getStart(file) < sitePos) return true;
-    for (let parent = n.parent; parent !== undefined && parent !== file; parent = parent.parent)
-      if (ts.isFunctionLike(parent) || ts.isClassStaticBlockDeclaration(parent)) return true;
-    return false;
-  };
-  const visit = (n: ts.Node): void => {
-    if (found !== null) return;
-    if (
-      ts.isBinaryExpression(n) &&
-      n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
-      reaches(n)
-    ) {
-      let target: ts.Expression = n.left;
-      while (ts.isParenthesizedExpression(target)) target = target.expression;
-      if (
-        ts.isIdentifier(target) &&
-        target.text === text &&
-        lowerer.resolveValueSymbol(target) === symbol
-      ) {
-        const generic = genericConstructorOf(n.right);
-        if (generic !== null) found = generic;
-        else if (n.getStart(file) < sitePos) overwritten = true;
-      }
-    }
-    ts.forEachChild(n, visit);
-  };
-  ts.forEachChild(file, visit);
-  if (found === null && !overwritten && declaration.initializer !== undefined)
-    found = genericConstructorOf(declaration.initializer);
-  return found;
 }
 
 /* ── the selection ─────────────────────────────────────────────────────── */
@@ -1148,15 +1060,6 @@ export function lowerInstanceConstructorNew(
   // A TypeScript source: the class value comes from the instance's class
   // (the assertions real code wraps the callee in are erased).
   const typed = instanceConstructorOf(lowerer, expr.expression);
-  if (typed === null) {
-    const bound = boundGenericConstructor(lowerer, expr);
-    if (bound !== null)
-      lowerer.unsupported(
-        "SC1090",
-        expr,
-        `constructing through the constructor of a '${displayName(bound)}' instance (a generic class's instantiations share no single constructor to call)`,
-      );
-  }
   if (typed) {
     const recv = lowerReceiver(lowerer, typed);
     if (recv.info.genericInstance)

@@ -20,6 +20,7 @@ import {
   canBoxFuncIntoDyn,
   canConvertToDyn,
   canDynCheckTo,
+  isUnitType,
   typeEquals,
 } from "../../ir/ir.js";
 import { isJsSourceFile, locOf } from "../program.js";
@@ -285,8 +286,18 @@ export function completeArgs(
     args[0] = { kind: "seqExpr", stmts, result: args[0]!, type: args[0]!.type, loc };
     return args;
   }
-  type ArgSource = ts.Expression | { ir: IrExpr; node?: ts.Expression | undefined };
-  const isIr = (s: ArgSource | undefined): s is { ir: IrExpr } =>
+  /** One argument position: a source node still to lower, or a value lowered
+   * ahead of the completion. `owes` names the evaluation a pre-lowered entry
+   * carries rather than having performed: a fixed tuple spread's fields read a
+   * hidden tuple local that the spread's operand initializes, so the entry's
+   * IR starts with that initialization. Entries already evaluated where they
+   * stood (leading values, forwarded slots) leave it unset. A call that cannot
+   * pass an entry must not assume the entry is effect-free: only `owes`'s own
+   * lowering says whether dropping it drops an observable effect. */
+  type ArgSource =
+    | ts.Expression
+    | { ir: IrExpr; node?: ts.Expression | undefined; owes?: IrExpr | undefined };
+  const isIr = (s: ArgSource | undefined): s is { ir: IrExpr; owes?: IrExpr | undefined } =>
     s !== undefined && !(s instanceof AstNode);
   const sources: ArgSource[] = leading?.map((ir) => ({ ir })) ?? [];
   for (const arg of argNodes) {
@@ -342,6 +353,9 @@ export function completeArgs(
       };
       sources.push({
         node: literal?.elements.nodes[i] as ts.Expression | undefined,
+        // Only the first field's IR initializes the tuple the others read;
+        // every later field is a plain read of it.
+        owes: i === 0 ? value : undefined,
         ir:
           i === 0
             ? {
@@ -638,12 +652,24 @@ export function completeArgs(
     // them through would break the one-signature contract (the validator
     // catches exactly that). Effect-free lowerings (literals, plain
     // reads, closures — the recordLit drop-field list) drop at compile
-    // time, JS-exact; an EFFECTFUL surplus (a call, an await, an
-    // assignment) has no evaluation slot in an expression-position
-    // completion, so it fences by name rather than being skipped without a diagnostic.
+    // time, JS-exact. Everything else still runs: a pre-lowered entry that
+    // carries its own evaluation (a fixed tuple spread's field, whose first
+    // value initializes the tuple the fields read) is evaluated after the
+    // last parameter and discarded, and an EFFECTFUL source argument (a
+    // call, an await, an assignment) has no evaluation slot in an
+    // expression-position completion, so it fences by name rather than
+    // being skipped without a diagnostic.
+    const effects: IrStmt[] = [];
     for (let i = positional.length; i < sources.length; i++) {
       const a = sources[i]!;
-      if (isIr(a)) continue; // pre-lowered leading values are effect-free
+      if (isIr(a)) {
+        // A pre-lowered entry is already evaluated, or owes an evaluation that
+        // is itself unobservable (a forwarded slot, a tuple the spread reads
+        // from a name): nothing of its own is left to run.
+        if (a.owes === undefined || isSafeToDiscard(a.owes)) continue;
+        effects.push(...discardedStatements(a.ir));
+        continue;
+      }
       if (ts.isSpreadElement(a)) {
         lowerer.unsupported(
           "SC1090",
@@ -660,8 +686,78 @@ export function completeArgs(
         );
       }
     }
+    if (effects.length > 0) runSurplusEffects(lowerer, out, effects, blame);
   }
   return out;
+}
+
+/** The statements that evaluate `value` and discard it: the statement frame a
+ * pre-lowered entry carries, then the value itself where reading it is
+ * observable. */
+function discardedStatements(value: IrExpr): IrStmt[] {
+  if (value.kind !== "seqExpr") return [{ kind: "exprStmt", expr: value, loc: value.loc }];
+  const stmts = [...value.stmts];
+  if (!isSafeToDiscard(value.result))
+    stmts.push({ kind: "exprStmt", expr: value.result, loc: value.result.loc });
+  return stmts;
+}
+
+/** Runs surplus `effects` where a completed call has no slot for them: after
+ * the last argument evaluates and before the call. The ABI has no slot past the
+ * parameters it names, so a surplus value the call cannot pass runs from the
+ * last argument's own position. A last value the completion may discard moves
+ * behind them instead — reading it is unobservable — which also carries them
+ * for a valueless (void or unit) slot. */
+function runSurplusEffects(
+  lowerer: Lowerer,
+  out: IrExpr[],
+  effects: readonly IrStmt[],
+  blame: ts.Node,
+): void {
+  const at = out.length - 1;
+  const last = out[at];
+  if (last === undefined) {
+    // The callee names no parameter at all, so the completed call has no
+    // position to run them from.
+    lowerer.unsupported(
+      "SC1090",
+      blame,
+      "surplus arguments with side effects (JS evaluates surplus arguments to a function without a rest parameter, then drops them; only effect-free surplus arguments compile)",
+    );
+  }
+  const stmts: IrStmt[] = [];
+  let value = last;
+  if (value.kind === "seqExpr") {
+    stmts.push(...value.stmts);
+    value = value.result;
+  }
+  if (isSafeToDiscard(value)) {
+    out[at] = {
+      kind: "seqExpr",
+      stmts: [...stmts, ...effects],
+      result: value,
+      type: value.type,
+      loc: last.loc,
+    };
+    return;
+  }
+  if (value.type.kind === "void" || isUnitType(value.type)) {
+    // No storage to hold a valueless slot's value while the surplus runs.
+    lowerer.unsupported(
+      "SC1090",
+      blame,
+      "surplus arguments with side effects on a call whose last parameter is void or unit-typed",
+    );
+  }
+  const staged = lowerer.declareHiddenLocal("%callArg", value.type);
+  stmts.push({ kind: "varDecl", localId: staged.id, init: value, loc: value.loc }, ...effects);
+  out[at] = {
+    kind: "seqExpr",
+    stmts,
+    result: { kind: "varRef", localId: staged.id, type: value.type, loc: value.loc },
+    type: value.type,
+    loc: last.loc,
+  };
 }
 
 /** The undefined arm of an undefined-armed union `type`, wrapped (a

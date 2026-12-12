@@ -1384,6 +1384,16 @@ static ScrArrStorage scr_arr_take_storage(ScrArr *a) {
 }
 
 static void scr_arr_free_storage(ScrArrStorage *s) {
+  /* Every element the detached slots held was republished into the array,
+   * which gave each foreign one a fresh token: the tokens up to
+   * foreign_base are dead, and freeing them keeps the vector from growing
+   * once per rebuild. */
+  ScrArr *owner = (ScrArr *)s->owner;
+  if (owner != NULL && s->states != NULL && s->elem == SCR_ELEM_CREF &&
+      scr_arr_ext_of(owner) != NULL)
+    for (size_t i = 0; i < s->cap; i++)
+      if (*scr_arr_state_in(s->states, i) == SCR_ARR_FOREIGN)
+        scr_arr_foreign_drop(owner, ((const uint32_t *)s->data)[i]);
   scr_mem_free(s->block);
   scr_arr_sparse_free(s->sparse);
   memset(s, 0, sizeof(*s));
@@ -3941,15 +3951,22 @@ double scr_arr_unshift_spread(ScrArr *a, const ScrArr *src) {
   return SCR_ARR_LEN_F64(a->len);
 }
 
+/* Swaps two dense slot payloads without decoding them: a narrow array's
+ * SCR_ARR_FOREIGN slot holds a token into the array's own side vector, which
+ * stays valid where it moves. */
+static inline void scr_arr_dense_swap(ScrArr *a, size_t i, size_t j) {
+  size_t width = scr_arr_slot_width(a);
+  uint8_t *left = scr_arr_dense_at(a, i), *right = scr_arr_dense_at(a, j);
+  uint8_t tmp[sizeof(uint64_t)];
+  memcpy(tmp, left, width);
+  memcpy(left, right, width);
+  memcpy(right, tmp, width);
+}
+
 ScrArr *scr_arr_reverse(ScrArr *a) {
   size_t len = a->len;
   if (!scr_arr_has_states(a)) {
-    for (size_t i = 0; i < len / 2; i++) {
-      size_t j = len - i - 1;
-      uint64_t slot = scr_arr_dense_get(a, i);
-      scr_arr_dense_put(a, i, scr_arr_dense_get(a, j));
-      scr_arr_dense_put(a, j, slot);
-    }
+    for (size_t i = 0; i < len / 2; i++) scr_arr_dense_swap(a, i, len - i - 1);
     return scr_arr_retain(a);
   }
   if (scr_arr_is_dense(a)) {
@@ -3958,9 +3975,7 @@ ScrArr *scr_arr_reverse(ScrArr *a) {
     uint8_t *states = scr_arr_states_end(a);
     for (size_t i = 0; i < len / 2; i++) {
       size_t j = len - i - 1;
-      uint64_t slot = scr_arr_dense_get(a, i);
-      scr_arr_dense_put(a, i, scr_arr_dense_get(a, j));
-      scr_arr_dense_put(a, j, slot);
+      scr_arr_dense_swap(a, i, j);
       uint8_t state = *scr_arr_state_in(states, i);
       *scr_arr_state_in(states, i) = *scr_arr_state_in(states, j);
       *scr_arr_state_in(states, j) = state;
@@ -4179,14 +4194,24 @@ ScrArr *scr_arr_splice_insert(ScrArr *a, double start, double deleteCount,
   size_t n = d0 <= 0 ? 0 : d0 >= avail ? (size_t)avail : (size_t)d0;
   if (items->len > SCR_ARR_MAX_LENGTH - (a->len - n)) scr_arr_oom();
   size_t add = items->len, next_len = a->len - n + add;
-  if (scr_arr_is_dense(a) && scr_arr_is_dense(items) &&
+  /* An aliased argument (a direct self-spread runtime call) is snapshotted
+   * before the receiver changes; both paths below take the snapshot. */
+  ScrArr *snapshot = NULL;
+  if (items == a) {
+    if (a->elem == SCR_ELEM_I32) {
+      snapshot = scr_arr_new(SCR_ELEM_I32, a->len);
+      for (size_t i = 0; i < a->len; i++)
+        scr_arr_push_f64(snapshot, scr_arr_get_f64(a, (double)i));
+    } else {
+      snapshot = scr_arr_slice(a, 0, INFINITY);
+    }
+    items = snapshot;
+    add = items->len;
+    next_len = a->len - n + add;
+  }
+  if (scr_arr_is_dense(a) && scr_arr_is_dense(items) && items->elem == a->elem &&
       !(a->elem == SCR_ELEM_CREF && scr_arr_may_hold_foreign(a)) &&
       scr_arr_dense_ok(a, next_len, add)) {
-    /* Snapshot an aliased argument before changing the receiver. Ordinary
-     * callers have already materialized variadic arguments, so this copy
-     * is needed only by direct self-spread runtime callers. */
-    ScrArr *snapshot = items == a ? scr_arr_slice(a, 0, INFINITY) : NULL;
-    if (snapshot) items = snapshot;
     /* Holes and present undefined among the items become present
      * undefined: the receiver needs states, before its elements move. */
     if (!scr_arr_dense_run_values(items, 0, add)) scr_arr_need_states(a);
@@ -4219,6 +4244,7 @@ ScrArr *scr_arr_splice_insert(ScrArr *a, double start, double deleteCount,
   scr_arr_push_spread(a, items);
   scr_arr_concat_copy(a, tail);
   scr_arr_release(tail);
+  scr_arr_release(snapshot);
   return removed;
 }
 

@@ -2708,8 +2708,9 @@ static void test_states_on_demand(void) {
 /* Elements outside the element type (SCR_ARR_FOREIGN): stores, reads,
  * copies, sorting and removal keep the stored value's count balanced. */
 /* Element types that count AND take 4-byte slots: a compact (CREF) array
- * encodes its slots as address >> 3, so these records live in a low
- * 2 GiB-mapped pool, like the allocator's window below 32 GiB. */
+ * encodes its slots as address >> 3 under the platform's window base, so
+ * these records live inside that window (a fixed mapping in its low part),
+ * exactly as the allocator's own references do. */
 typedef struct MockRec MockRec;
 static char *low_arena;
 static size_t low_used;
@@ -2717,10 +2718,20 @@ static long low_live;
 
 static void *low_mem(size_t n) {
   if (low_arena == NULL) {
-    low_arena = mmap(NULL, 1 << 18, PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+    if (SCR_WINDOW_BASE != 0) {
+      /* A nonzero window base: the records must sit inside the window the
+       * decoder ORs back in, so map them there (the runtime's own window
+       * lies at base + 4 MiB .. base + 32 GiB). */
+      uintptr_t at = (uintptr_t)SCR_WINDOW_BASE + ((uintptr_t)1 << 33);
+      low_arena = mmap((void *)at, 1 << 18, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    } else {
+      /* Base 0: any address decodes to itself. */
+      low_arena = mmap(NULL, 1 << 18, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+    }
     if (low_arena == MAP_FAILED) {
-      perror("mmap MAP_32BIT");
+      perror("mmap mock records");
       exit(2);
     }
   }
@@ -2889,6 +2900,37 @@ static void test_compact_foreign_and_undefined(void) {
   scr_dyn_release(got);
   scr_arr_release(reuse);
 
+  /* A rebuild (splice moves the tail through a detached storage) republishes
+   * every element with a fresh token: the vector must not keep the dead ones. */
+  ScrArr *rebuild = scr_arr_new_ops(&low_compact_ops, 0);
+  for (int i = 0; i < 6; i++) scr_arr_push_ref(rebuild, low_new(800 + i));
+  scr_arr_set_foreign(rebuild, 3, x);
+  for (int i = 0; i < 40; i++) {
+    scr_arr_release(scr_arr_splice(rebuild, 0, 0));
+    scr_arr_push_ref(rebuild, low_new(900 + i));
+  }
+  check(scr_arr_ext_of(rebuild)->foreign_len <= 8,
+        "a rebuilt compact storage does not keep its dead foreign tokens");
+  got = scr_arr_get_foreign(rebuild, 3);
+  check(got == x, "the foreign payload survives repeated rebuilds");
+  scr_dyn_release(got);
+  scr_arr_release(rebuild);
+
+  /* Reversing moves the slots, tokens included: the foreign payload stays
+   * reachable where it lands. */
+  ScrArr *rev = scr_arr_new_ops(&low_compact_ops, 0);
+  MockRec *firstRec = low_new(700);
+  scr_arr_push_ref(rev, firstRec);
+  for (int i = 1; i < 4; i++) scr_arr_push_ref(rev, low_new(700 + i));
+  scr_arr_set_foreign(rev, 1, x);
+  scr_arr_release(scr_arr_reverse(rev));
+  got = scr_arr_get_foreign(rev, 2);
+  check(got == x, "reverse keeps a compact foreign element reading its payload");
+  check(scr_arr_borrow_ref(rev, 3) == (void *)firstRec,
+        "reverse moves the values beside the foreign element");
+  scr_dyn_release(got);
+  scr_arr_release(rev);
+
   /* Present undefined as the NULL slot: state-free and hole-free. */
   ScrArr *u = scr_arr_new_ops(&low_compact_undef_ops, 0);
   scr_arr_push_ref(u, low_new(1));
@@ -2950,6 +2992,20 @@ static void test_i32_methods(void) {
             scr_arr_get_f64(copy, 3) == 5,
         "an int32 slice is a double array with the same values");
   scr_arr_release(copy);
+  /* A self-splice of an int32 array snapshots the receiver as int32 slots:
+   * the removed result is a double array, the receiver keeps its ints. */
+  ScrArr *selfs = scr_arr_new(SCR_ELEM_I32, 0);
+  for (int i = 0; i < 5; i++) scr_arr_push_f64(selfs, (double)i);
+  ScrArr *selfrem = scr_arr_splice_insert(selfs, 1, 1, selfs);
+  check(selfrem->elem == SCR_ELEM_F64 && selfrem->len == 1 &&
+            scr_arr_get_f64(selfrem, 0) == 1,
+        "an int32 self-splice answers the removed int as a double array");
+  check(selfs->len == 9 && scr_arr_get_f64(selfs, 0) == 0 && scr_arr_get_f64(selfs, 1) == 0 &&
+            scr_arr_get_f64(selfs, 2) == 1 && scr_arr_get_f64(selfs, 5) == 4,
+        "an int32 self-splice inserts the snapshot beside the tail");
+  scr_arr_release(selfrem);
+  scr_arr_release(selfs);
+
   ScrArr *iss = scr_arr_new(SCR_ELEM_I32, 0);
   for (int i = 1; i <= 3; i++) scr_arr_push_f64(iss, (double)i);
   ScrArr *irem = scr_arr_splice(iss, 1, 1);

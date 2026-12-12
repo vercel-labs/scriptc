@@ -47,6 +47,9 @@ class Workspace {
       process.env["SCRIPTC_LOWER_JOURNAL_DUMP"] = join(this.dir, label);
       process.env["SCRIPTC_UNIT_CHANGED_DUMP"] = join(this.dir, `${label}.changed.json`);
       if (verify) process.env["SCRIPTC_INCR_VERIFY"] = "1";
+    } else {
+      // The contrast build: no reuse, which is now an explicit choice.
+      process.env["SCRIPTC_INCR_LOWERING"] = "0";
     }
     const changedPath = join(this.dir, `${label}.changed.json`);
     this.changedUnits = [];

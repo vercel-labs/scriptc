@@ -1,4 +1,4 @@
-/* Reuse of lowered units across builds (SCRIPTC_INCR_LOWERING=1).
+/* Reuse of lowered units across builds (on by default; SCRIPTC_INCR_LOWERING=0 turns it off).
  *
  * A build with a unit store records every reachable-emit unit
  * (unit-journal.ts) and writes the records to the store, one entry per
@@ -129,9 +129,14 @@ export function directoryUnitStore(directory: string, key: string): UnitStore {
   };
 }
 
-/** Whether builds reuse lowered units (SCRIPTC_INCR_LOWERING=1). */
-export function unitReuseEnabled(): boolean {
-  return process.env["SCRIPTC_INCR_LOWERING"] === "1";
+/** Whether builds reuse lowered units. On by default: a build with a
+ * persistent cache records the units it lowers so the next build can apply
+ * them. `SCRIPTC_INCR_LOWERING=0` turns it off and `=1` states it. This is
+ * the lowering posture, not whether a store exists: a build with
+ * SCRIPTC_NO_CACHE keeps no store but still lowers the same way, so its
+ * output matches a cached build's. */
+export function unitReuseEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env["SCRIPTC_INCR_LOWERING"] !== "0";
 }
 
 /** Whether every unit whose record would apply lowers again and is checked
@@ -801,6 +806,10 @@ export class UnitReuse {
     aliases: readonly Alias[],
   ) {
     this.previous = previous !== null && previous.program === program ? previous.tables : null;
+    // A build that finds the program entry records its units, so the next
+    // build can apply them. The first build into a cache writes only the
+    // declaration tables: it lowers as a build without reuse does and leaves
+    // recording to the build after it.
     this.records = previous !== null;
     this.changed =
       this.previous === null ? new Set() : changedNames(this.previous, tables, nodes, aliases);

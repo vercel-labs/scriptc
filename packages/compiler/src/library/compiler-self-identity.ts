@@ -165,6 +165,70 @@ export async function compilerImplementationIdentity(
   implementationRoot = compilerImplementationRoot(),
   options: { ignoreInstalledPackages?: boolean } = {},
 ): Promise<CompilerImplementationIdentity> {
+  // A build asks for the identity more than once (the early cache's key and
+  // the unit store). The answer stands for the process only while the files
+  // it describes are unchanged: a process can see the compiler rebuilt, an
+  // install refreshed, or a test edit the package between builds, and a stale
+  // digest would key later builds into an old cache namespace. Each call
+  // therefore revalidates the answer's captured metadata (a stat per
+  // dependency, no file reads); a dependency whose metadata differs drops the
+  // memo and takes the full path below, which compares content.
+  const key = `${implementationRoot}\0${options.ignoreInstalledPackages === true ? "own" : "all"}`;
+  const memo = implementationIdentities.get(key);
+  if (memo !== undefined) {
+    const identity = await memo.catch(() => undefined);
+    if (
+      identity !== undefined &&
+      (await compilerImplementationDependenciesMetadataStillMatch(identity.dependencies))
+    )
+      return captureDependencies ? identity : { digest: identity.digest, dependencies: [] };
+    implementationIdentities.delete(key);
+  }
+  const computed = compilerImplementationIdentityUncached(true, implementationRoot, options);
+  implementationIdentities.set(key, computed);
+  computed.catch(() => implementationIdentities.delete(key));
+  const identity = await computed;
+  return captureDependencies ? identity : { digest: identity.digest, dependencies: [] };
+}
+
+/** Whether every dependency still has the metadata the identity recorded.
+ * A file's inode, size, mtime and ctime, and a directory's own metadata,
+ * change when a rebuild, an install or an edit touches it; `ctime` cannot be
+ * set from user space, so a same-size write that restores `mtime` is still
+ * seen. Any difference defers to the content proof. */
+async function compilerImplementationDependenciesMetadataStillMatch(
+  dependencies: readonly CompilerImplementationDependency[],
+): Promise<boolean> {
+  if (!Array.isArray(dependencies) || !dependencies.every(validDependency)) return false;
+  const batchSize = 64;
+  for (let start = 0; start < dependencies.length; start += batchSize) {
+    const batch = await Promise.all(
+      dependencies.slice(start, start + batchSize).map(async (expected) => {
+        const info = await lstat(expected.path).catch(() => null);
+        if (info === null) return false;
+        if (info.isFile() !== (expected.kind === "file")) return false;
+        return (
+          info.dev === expected.dev &&
+          info.ino === expected.ino &&
+          info.size === expected.size &&
+          info.mtimeMs === expected.mtimeMs &&
+          info.ctimeMs === expected.ctimeMs
+        );
+      }),
+    );
+    if (batch.some((matched) => !matched)) return false;
+  }
+  return true;
+}
+
+/** The per-process answers of compilerImplementationIdentity, by root and scope. */
+const implementationIdentities = new Map<string, Promise<CompilerImplementationIdentity>>();
+
+async function compilerImplementationIdentityUncached(
+  captureDependencies: boolean,
+  implementationRoot: string,
+  options: { ignoreInstalledPackages?: boolean },
+): Promise<CompilerImplementationIdentity> {
   // An installed package path can be a symlink to the package directory, so
   // the scan starts at what the link names: the walk classifies a directory
   // from its own type, and a symlink is not one of the kinds it records.

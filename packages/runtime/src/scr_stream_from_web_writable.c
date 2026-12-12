@@ -369,7 +369,8 @@ static void sfww_attach_signal(SfwwCtx *c, ScrDyn *signal) {
  * with ERR_INVALID_ARG_TYPE pending for a value that is not a web
  * WritableStream. flags: bit 1 the web pair's writable half (Duplex.fromWeb),
  * bit 2 objectMode, bit 4 decodeStrings: false. hwm < 0 takes the default
- * (65536 bytes, or 16 objects in object mode); signal may be NULL. */
+ * (stream.getDefaultHighWaterMark(false), or (true) in object mode);
+ * signal may be NULL. */
 static ScrStream *sfww_build(ScrDyn *web, double flags, double hwm, ScrDyn *signal) {
   /* The checked-dynamic WritableStream, or the fetch unit's compact one (an
    * identity TransformStream's writable side) — Node accepts either. */
@@ -380,7 +381,10 @@ static ScrStream *sfww_build(ScrDyn *web, double flags, double hwm, ScrDyn *sign
   }
   bool object_mode = ((int)flags & 2) != 0;
   bool decode_strings_off = ((int)flags & 4) != 0;
-  if (object_mode && hwm < 0) hwm = 16;
+  /* Node's Writable takes options.objectMode to its state, whose
+   * highWaterMark defaults through getDefaultHighWaterMark(true) — the
+   * process-wide object default setDefaultHighWaterMark moves. */
+  if (object_mode && hwm < 0) hwm = scr_stream_get_default_hwm(true);
   /* Node's validateAbortSignal, before anything is built: a value that is
    * not an AbortSignal throws (null and undefined are ignored). The read of
    * `aborted` runs a getter, whose throw is the caller's error: it stays

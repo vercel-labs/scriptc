@@ -3807,9 +3807,11 @@ void *scr_stream_native(ScrStream *s, void (*release)(void *)) {
  * way the compiler-emitted dyn thunks do (chunk as Buffer-flavored bytes,
  * encoding 'buffer', the error via the boundary encoding, the completion
  * callback as a callable dyn over the *_done glue). Options that Node's
- * base WOULD consume but have no lowering here (signal, and
- * read/write/final on the transformish bases) throw the
- * "not supported yet" Error — the compile-time fence's runtime twin. */
+ * base WOULD consume but have no lowering here (signal, and read/write on
+ * the transformish bases) throw the "not supported yet" Error — the
+ * compile-time fence's runtime twin. A final does have a lowering: it
+ * lands on the instance's _final, which the transform's prefinish step
+ * runs before its _flush. */
 
 /* The boxed dyn callable (+1 — scr_box_get_ref retains; callers release
  * after the call). */
@@ -4070,11 +4072,12 @@ static bool scr_stream_parse_dyn_opts(const ScrDyn *opts, char base, ScrStreamDy
   }
   if (transformish) {
     /* Node's Transform would install these UNDER the transform machinery
-     * (Duplex consumes read/write/final before Transform overrides). */
+     * (Duplex consumes read and write before Transform overrides them). A
+     * final does not: the constructor assigns it to the instance's _final,
+     * which the transform's prefinish step runs before its own _flush. */
     if (scr_stream_dynopt_fn(opts, "read", 4) != NULL ||
-        scr_stream_dynopt_fn(opts, "write", 5) != NULL ||
-        scr_stream_dynopt_fn(opts, "final", 5) != NULL) {
-      static const char m[] = "a read/write/final option on a Transform is not supported yet (it would replace the transform composition)";
+        scr_stream_dynopt_fn(opts, "write", 5) != NULL) {
+      static const char m[] = "a read/write option on a Transform is not supported yet (it would replace the transform composition)";
       return scr_stream_dynopt_unsupported(m, sizeof m - 1);
     }
   }

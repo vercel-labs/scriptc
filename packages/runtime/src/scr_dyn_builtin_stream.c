@@ -1027,8 +1027,14 @@ static ScrDyn *bcs_construct(int kind, ScrDyn *self, ScrDyn *const *args, size_t
   if (opts->kind == SCR_DYN_OBJ) {
     bool transformish = kind == BCS_TRANSFORM || kind == BCS_PASSTHROUGH;
     if (!transformish && kind != BCS_WRITABLE) ok = ok && bcs_copy_option(self, opts, "read", "_read");
-    if (!transformish && kind != BCS_READABLE) {
-      ok = ok && bcs_copy_option(self, opts, "write", "_write");
+    if (!transformish && kind != BCS_READABLE) ok = ok && bcs_copy_option(self, opts, "write", "_write");
+    if (kind != BCS_READABLE) {
+      /* Node's Writable constructor assigns options.final to the instance
+       * before a Transform installs its composition, so a transform's final
+       * sits beside _flush instead of replacing it: `_final` answers, the
+       * prefinish hook then runs `_flush` (bcs_flush_inv), and 'finish'
+       * follows. read and write stay refused above, since replacing the
+       * composition's own _read/_write drops the transform. */
       ok = ok && bcs_copy_option(self, opts, "final", "_final");
     }
     ok = ok && bcs_copy_option(self, opts, "destroy", "_destroy");

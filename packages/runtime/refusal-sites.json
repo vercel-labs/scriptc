@@ -1796,7 +1796,7 @@
  {
   "file": "scr_stream.c",
   "function": "scr_stream_parse_dyn_opts",
-  "message": "a read/write/final option on a Transform is not supported yet (it would replace the transform composition)",
+  "message": "a read/write option on a Transform is not supported yet (it would replace the transform composition)",
   "code": "SC2020"
  },
  {

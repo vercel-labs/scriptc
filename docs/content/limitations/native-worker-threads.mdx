@@ -47,7 +47,8 @@ Graphs made immutable with `@scriptc/threads` are passed by reference instead of
 
 SharedArrayBuffer storage is fixed-length.
 Atomics supports integer `load`, `store`, `exchange`, `compareExchange`, `add`, `sub`, `and`, `or`, and `xor` over 8-, 16-, and 32-bit integer arrays.
-`wait` and `notify` use Int32Array views; BigInt atomics, `waitAsync`, and growable buffers are unsupported.
+`wait`, `waitAsync`, and `notify` use Int32Array views; BigInt atomics and growable buffers are unsupported.
+`waitAsync` returns Node's `{ async, value }` union; the event loop settles the promise when a notify wakes the waiter or its timeout passes, and a notify from a worker thread wakes the loop.
 Atomics operations run as sequentially consistent atomic instructions and take no lock.
 Other reads and writes of shared storage access each element atomically; a copy, fill, or conversion that runs while another thread writes the same storage can observe some of those writes, as in Node.
 `terminate` unwinds at runtime checkpoints, including loops and parked atomic waits, without running JavaScript catch or finally blocks.

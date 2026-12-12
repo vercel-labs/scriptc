@@ -97,11 +97,18 @@ function envPairsFromValue(
  * may be an inline ternary or a call whose side effects must not run twice,
  * while the presence test and the pair conversion both read it. `hasEnv`
  * carries the evaluation, and must be evaluated before `envPairs` — every
- * caller passes the two in that order, at the members' source positions. */
+ * caller passes the two in that order, at the members' source positions.
+ *
+ * With `holdValue`, a record value is held by `hasEnv` too (whose result is
+ * then the literal `true`), so `envPairs` only flattens what was held: a
+ * caller may evaluate `hasEnv` at the member and `envPairs` once every other
+ * option has run, as Node enumerates the environment only after the options
+ * literal is built. */
 export function lowerOptionalEnvOption(
   lowerer: Lowerer,
   node: ts.Expression,
   loc: SrcLoc,
+  holdValue = false,
 ): { hasEnv: IrExpr; envPairs: IrExpr } | null {
   const absentType = lowerer.mapTypeOf(lowerer.typeOf(node));
   const empty: IrExpr = { kind: "arrayLit", elems: [], type: arrayOf(STRING), loc };
@@ -119,7 +126,25 @@ export function lowerOptionalEnvOption(
   if (absentType?.kind === "undefinedT" || absentType?.kind === "void") {
     return absentAfter(lowerStaticallyUndefinedArgument(lowerer, node));
   }
+  // A record held at the member: the pairs flatten the held value later.
+  const heldRecord = (
+    read: IrExpr,
+    record: IrRecordType | null,
+  ): { hasEnv: IrExpr; envPairs: IrExpr } => {
+    const holder = lowerer.declareHiddenLocal("%envOption", read.type);
+    return {
+      hasEnv: {
+        kind: "seqExpr",
+        stmts: [{ kind: "varDecl", localId: holder.id, init: read, loc }],
+        result: { kind: "boolLit", value: true, type: BOOL, loc },
+        type: BOOL,
+        loc,
+      },
+      envPairs: envPairsFromValue(lowerer, node, varRef(holder.id, read.type, loc), record),
+    };
+  };
   if (absentType?.kind === "record") {
+    if (holdValue) return heldRecord(lowerer.lowerExpr(node), null);
     return {
       hasEnv: { kind: "boolLit", value: true, type: BOOL, loc },
       envPairs: recordToEnvPairs(lowerer, node),
@@ -149,6 +174,7 @@ export function lowerOptionalEnvOption(
     return absentAfter(read.kind === "unitLit" ? null : read);
   }
   if (read.type.kind === "record") {
+    if (holdValue) return heldRecord(read, record);
     return {
       hasEnv: { kind: "boolLit", value: true, type: BOOL, loc },
       envPairs: envPairsFromValue(lowerer, node, read, record),

@@ -731,12 +731,13 @@ function normalizationTargets(host: Host): Map<string, string[]> | null {
 }
 
 /** A declared field of a compiled class that holds a plain dyn cell
- * pointer: not compact, compressed, int32 or an inline union. */
+ * pointer or a jsval word (ir/jsval-fields.ts): not compact, compressed,
+ * int32 or an inline union. */
 function plainField(host: Host, className: string, field: string): boolean {
   const meta = host.classMeta.get(className);
   if (meta === undefined || meta.compact) return false;
   const decl = meta.def.fields.find((f) => f.name === field);
-  if (decl === undefined || decl.type.kind !== "dyn") return false;
+  if (decl === undefined || (decl.type.kind !== "dyn" && decl.type.kind !== "jsval")) return false;
   if (classFieldIndex(meta, field, "compressed").compressed) return false;
   return (
     !host.int32Slots.isField(className, field) && !host.inlineUnions.classField(className, field)
@@ -766,12 +767,14 @@ function extendsLayout(host: Host, sub: string, base: string, field: string): bo
 /** The inline part of a read site for a capsule `d`: a capsule whose key
  * is one of `reads`' keys answers with the (borrowed) field cell, branching
  * to `join` and recording its phi input; anything else, including a field
- * not yet set, branches to `miss`. */
+ * not yet set, branches to `miss`. A jsval field's word, which is never
+ * unset, answers through `word` as a layout slot's does. */
 function inlineCapsuleLoad(
   host: Host,
   d: string,
   reads: readonly CapsuleRead[],
   result: (cell: string) => string,
+  word: (word: string) => string,
   incoming: string[],
   join: string,
   miss: string,
@@ -796,6 +799,14 @@ function inlineCapsuleLoad(
     const { ptr } = host.classFieldPtr(instance, read.className, read.field);
     const cell = B.tmp();
     B.line(`${cell} = load ptr, ptr ${ptr}`);
+    if (
+      host.classMeta.get(read.className)?.def.fields.find((f) => f.name === read.field)?.type
+        .kind === "jsval"
+    ) {
+      incoming.push(`[ ${word(cell)}, %${B.currentLabel()} ]`);
+      B.br(join);
+      return;
+    }
     const set = B.tmp();
     B.line(`${set} = icmp ne ptr ${cell}, null`);
     const hit = B.newLabel("icc.hit");
@@ -1218,6 +1229,7 @@ function emitGet(host: Host, e: ExprOf<"call">, callee: IrFunction, key: string)
       receiver.name,
       reads,
       (cell) => asResult(host, cell, e, false),
+      (word) => slotValue(host, word, e.type),
       hits,
       hit,
       probe,

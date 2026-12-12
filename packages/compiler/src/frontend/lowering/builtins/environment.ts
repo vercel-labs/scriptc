@@ -1,4 +1,4 @@
-import { dynUndefinedExpr } from "../../../ir/build.js";
+import { dynUndefinedExpr, varRef } from "../../../ir/build.js";
 import * as ts from "../../ts7/adapter.js";
 import { withoutParenthesesTypeWrappers } from "../../outer-expressions.js";
 import { type Lowerer, PoisonError } from "../lowerer.js";
@@ -73,13 +73,17 @@ export function recordToEnvPairs(lowerer: Lowerer, node: ts.Expression): IrExpr 
 /** An options `env` member that may be absent: a record, or an optional
  * (`Record | undefined`) read. The presence bit and the replacement pairs
  * are separate at the runtime slots, so an absent value must not convert to
- * an empty environment. Pure reads only, because both the presence test and
- * the pair conversion read the same expression. */
+ * an empty environment. Pure reads only by default, because both the
+ * presence test and the pair conversion read the same expression; a caller
+ * passing allowSnapshot also accepts a non-pure optional source, which
+ * evaluates once into a hidden local — the returned `snapshot` effect, to
+ * be emitted where the member sits, ahead of both reads. */
 export function lowerOptionalEnvOption(
   lowerer: Lowerer,
   node: ts.Expression,
   loc: SrcLoc,
-): { hasEnv: IrExpr; envPairs: IrExpr } | null {
+  allowSnapshot = false,
+): { hasEnv: IrExpr; envPairs: IrExpr; snapshot?: IrExpr | undefined } | null {
   const absentType = lowerer.mapTypeOf(lowerer.typeOf(node));
   const empty: IrExpr = { kind: "arrayLit", elems: [], type: arrayOf(STRING), loc };
   if (absentType?.kind === "undefinedT" || absentType?.kind === "void") {
@@ -104,7 +108,7 @@ export function lowerOptionalEnvOption(
       envPairs: recordToEnvPairs(lowerer, node),
     };
   }
-  if (absentType?.kind !== "union" || !isPureReadShape(node)) return null;
+  if (absentType?.kind !== "union") return null;
   const def = lowerer.unions.get(absentType.unionId);
   if (!def) return null;
   const undefinedTag = lowerer.armTag(absentType.unionId, UNDEFINED_T);
@@ -114,8 +118,21 @@ export function lowerOptionalEnvOption(
   const record = records[0]!;
   const helper = lowerer.envToPairsHelper(record.shapeId, loc);
   if (helper === null) return null;
-  const value = lowerer.lowerExpr(node);
-  if (value.type.kind !== "union" || value.type.unionId !== absentType.unionId) return null;
+  const pure = isPureReadShape(node);
+  if (!pure && !allowSnapshot) return null;
+  const lowered = lowerer.lowerExpr(node);
+  if (lowered.type.kind !== "union" || lowered.type.unionId !== absentType.unionId) return null;
+  // The presence test and the pair conversion read the value in separate
+  // launch arguments, so a non-pure source (a call, a getter) evaluates
+  // once into a hidden local that `snapshot` fills: the caller emits it as
+  // an evaluation step where the env member sits, ahead of both reads.
+  const slot = pure ? null : lowerer.declareHiddenLocal("%envSnapshot", lowered.type, true);
+  const value: IrExpr = pure
+    ? lowered
+    : varRef(slot!.id, lowered.type, loc);
+  const snapshot: IrExpr | undefined = pure
+    ? undefined
+    : { kind: "assignExpr", localId: slot!.id, value: lowered, type: lowered.type, loc };
   const hasEnv: IrExpr = {
     kind: "unionIsTag",
     unionId: absentType.unionId,
@@ -150,6 +167,7 @@ export function lowerOptionalEnvOption(
       type: arrayOf(STRING),
       loc,
     },
+    snapshot,
   };
 }
 

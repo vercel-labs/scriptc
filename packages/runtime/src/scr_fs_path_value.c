@@ -8,6 +8,7 @@
  * tables. */
 #include "scr_runtime.h"
 
+#include <errno.h>
 #include <stdio.h>
 
 /* Node's getValidatedPath checks the converted path for a null byte in the

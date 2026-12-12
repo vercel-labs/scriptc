@@ -525,19 +525,22 @@ export function jsFsPathValue(lowerer: Lowerer, node: ts.Expression, value: IrEx
  * writeFileSync, appendFileSync in a JavaScript source). */
 export function isJsDescriptorPath(lowerer: Lowerer, node: ts.Expression): boolean {
   if (jsSyncPathParam(lowerer, node)?.descriptor !== true) return false;
-  return lowerer.mapTypeOf(lowerer.typeOf(node))?.kind !== "string";
+  const kind = lowerer.mapTypeOf(lowerer.typeOf(node))?.kind;
+  return kind !== "string" && kind !== "url";
 }
 
 /** The untyped path of a descriptor fs function, lowered for Node's
  * run-time question — the value is a file descriptor when it is a number and
  * a path otherwise — with both arms reading the argument's one evaluation
- * from a hidden local. Null when `node` is not such a path. */
+ * from a hidden local that `stage` fills with the later arguments' single
+ * evaluation. Null when `node` is not such a path. */
 export function lowerFsDescriptorDispatch(
   lowerer: Lowerer,
   node: ts.Expression,
   lowerPath: () => IrExpr | null,
   descriptor: (value: IrExpr) => IrExpr,
   descriptorBytes?: (value: IrExpr) => IrExpr,
+  stage?: () => { statements: readonly IrStmt[]; restore: () => void },
 ): IrExpr | null {
   if (!isJsDescriptorPath(lowerer, node)) return null;
   const loc = locOf(node);
@@ -551,6 +554,7 @@ export function lowerFsDescriptorDispatch(
   if (!boxable) return null;
   const value: IrExpr =
     lowered.type.kind === "dyn" ? lowered : { kind: "dynFrom", value: lowered, type: DYN, loc };
+  const staged = stage?.();
   const key = withoutParenthesesTypeWrappers(node);
   const previous = lowerer.stagedArguments.get(key);
   const slot = lowerer.declareHiddenLocal("%fsArg", DYN);
@@ -561,6 +565,7 @@ export function lowerFsDescriptorDispatch(
   } finally {
     if (previous === undefined) lowerer.stagedArguments.delete(key);
     else lowerer.stagedArguments.set(key, previous);
+    staged?.restore();
   }
   if (pathArm === null) return null;
   const bytesArm = pathArm.type.kind === "bytes" && pathArm.type.elem === "u8";
@@ -581,6 +586,7 @@ export function lowerFsDescriptorDispatch(
       kind: "seqExpr",
       stmts: [
         { kind: "varDecl", localId: slot.id, init: value, loc },
+        ...(staged?.statements ?? []),
         {
           kind: "if",
           cond,
@@ -596,7 +602,7 @@ export function lowerFsDescriptorDispatch(
   }
   return {
     kind: "seqExpr",
-    stmts: [{ kind: "varDecl", localId: slot.id, init: value, loc }],
+    stmts: [{ kind: "varDecl", localId: slot.id, init: value, loc }, ...(staged?.statements ?? [])],
     result: {
       kind: "ternary",
       cond,

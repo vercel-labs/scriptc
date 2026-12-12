@@ -2228,9 +2228,80 @@ export function lowerFsDescriptorCall(
   const args = expr.arguments.nodes;
   const first = args[0];
   if (first === undefined || args.some(ts.isSpreadElement)) return null;
-  const box = (node: ts.Expression): IrExpr => lowerer.lowerExprExpecting(node, DYN);
+  if (member === "readFileSync" && args.length > 2) return null;
+  if (member !== "readFileSync" && (args.length < 2 || args.length > 3)) return null;
+  const statements: IrStmt[] = [];
+  const saved = new Map<ts.Expression, { localId: string; type: IrType } | null | undefined>();
+  const asDyn = (value: IrExpr): IrExpr => {
+    if (value.type.kind === "dyn") return value;
+    if (
+      value.type.kind === "nullT" ||
+      value.type.kind === "undefinedT" ||
+      value.type.kind === "void"
+    ) {
+      const unit: IrExpr = {
+        kind: "unitLit",
+        unit: value.type.kind === "nullT" ? "null" : "undefined",
+        type: value.type,
+        loc,
+      };
+      const boxed: IrExpr = { kind: "dynFrom", value: unit, type: DYN, loc };
+      if (value.kind === "unitLit") return boxed;
+      const stmts: IrStmt[] =
+        value.kind === "seqExpr" ? [...value.stmts] : [{ kind: "exprStmt", expr: value, loc }];
+      return { kind: "seqExpr", stmts, result: boxed, type: DYN, loc };
+    }
+    return { kind: "dynFrom", value, type: DYN, loc };
+  };
+  let data: IrExpr | null = null;
+  let options: IrExpr | null = null;
+  const stage = (node: ts.Expression | undefined): IrExpr | null => {
+    if (node === undefined) return null;
+    const lowered = lowerer.lowerExpr(node);
+    if (
+      lowered.kind === "unitLit" ||
+      lowered.type.kind === "nullT" ||
+      lowered.type.kind === "undefinedT" ||
+      lowered.type.kind === "void"
+    ) {
+      const at = locOf(node);
+      let expr = lowered;
+      while (expr.kind === "seqExpr") {
+        statements.push(...expr.stmts);
+        expr = expr.result;
+      }
+      if (expr.kind !== "unitLit") statements.push({ kind: "exprStmt", expr, loc: at });
+      const boxed: IrExpr =
+        lowered.type.kind === "nullT"
+          ? {
+              kind: "dynFrom",
+              value: { kind: "unitLit", unit: "null", type: lowered.type, loc: at },
+              type: DYN,
+              loc: at,
+            }
+          : dynUndefinedExpr(at);
+      const unitSlot = lowerer.declareHiddenLocal("%fsArg", DYN);
+      statements.push({ kind: "varDecl", localId: unitSlot.id, init: boxed, loc: at });
+      const unitKey = withoutParenthesesTypeWrappers(node);
+      if (!saved.has(unitKey)) saved.set(unitKey, lowerer.stagedArguments.get(unitKey));
+      lowerer.stagedArguments.set(unitKey, { localId: unitSlot.id, type: DYN });
+      return varRef(unitSlot.id, DYN, at);
+    }
+    const slot = lowerer.declareHiddenLocal("%fsArg", lowered.type);
+    statements.push({ kind: "varDecl", localId: slot.id, init: lowered, loc: locOf(node) });
+    const key = withoutParenthesesTypeWrappers(node);
+    if (!saved.has(key)) saved.set(key, lowerer.stagedArguments.get(key));
+    lowerer.stagedArguments.set(key, { localId: slot.id, type: lowered.type });
+    return varRef(slot.id, lowered.type, loc);
+  };
+  const restore = (): void => {
+    for (const [key, previous] of saved) {
+      if (previous === undefined) lowerer.stagedArguments.delete(key);
+      else lowerer.stagedArguments.set(key, previous);
+    }
+    saved.clear();
+  };
   if (member === "readFileSync") {
-    if (args.length > 2) return null;
     return lowerFsDescriptorDispatch(
       lowerer,
       first,
@@ -2246,7 +2317,7 @@ export function lowerFsDescriptorCall(
         fn: "fs.readFdDyn",
         args: [
           value,
-          args[1] === undefined ? dynUndefinedExpr(loc) : box(args[1]),
+          options === null ? dynUndefinedExpr(loc) : asDyn(options),
           strLit("path", loc),
         ],
         type: DYN,
@@ -2259,9 +2330,12 @@ export function lowerFsDescriptorCall(
         type: BYTES_U8,
         loc,
       }),
+      () => {
+        options = stage(args[1]);
+        return { statements, restore };
+      },
     );
   }
-  if (args.length < 2 || args.length > 3) return null;
   const third = args[2];
   const inertOptions =
     third === undefined ||
@@ -2291,22 +2365,33 @@ export function lowerFsDescriptorCall(
       };
     },
     (value) => {
-      const data = box(args[1]!);
+      const written = data === null ? dynUndefinedExpr(loc) : asDyn(data);
       if (inertOptions)
         return {
           kind: "libCall",
           fn: "fs.writeFdDyn",
-          args: [value, data, strLit("path", loc)],
+          args: [value, written, strLit("path", loc)],
           type: VOID,
           loc,
         };
       return {
         kind: "libCall",
         fn: "fs.writeFdOptionsDyn",
-        args: [value, data, box(third), strLit(member, loc)],
+        args: [
+          value,
+          written,
+          options === null ? dynUndefinedExpr(loc) : asDyn(options),
+          strLit(member, loc),
+        ],
         type: VOID,
         loc,
       };
+    },
+    undefined,
+    () => {
+      data = stage(args[1]);
+      options = stage(third);
+      return { statements, restore };
     },
   );
 }

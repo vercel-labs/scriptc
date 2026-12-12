@@ -12,6 +12,7 @@ import {
   type FrontendInputSnapshot,
 } from "../frontend/input-tracker.js";
 import { rebaseSourceLocations, semanticallyEqualSource } from "./semantic-source.js";
+import { wasmSimdKeyParts } from "../backend/target-cpu.js";
 import { tokenPositionEquivalentSource } from "../frontend/token-equivalence.js";
 import { compilerImplementationIdentity } from "./compiler-self-identity.js";
 import {
@@ -125,6 +126,9 @@ export interface EarlyLibraryCacheOptions {
   sanitize: boolean;
   target: string;
   compiler: string[];
+  /** `false` only for a WASI library built with `--no-wasm-simd`; unset means
+   * the module carries its default SIMD128 target feature. */
+  wasmSimd?: false;
   /** Host Node runtime whose builtin-module inventory participates in
    * frontend classification. */
   nodeVersion: string;
@@ -194,6 +198,9 @@ function cacheKey(options: EarlyLibraryCacheOptions): string {
     options.sanitize ? "sanitize" : "plain",
     options.target,
     options.compiler.join("\x1f"),
+    // A `--no-wasm-simd` WASI build emits a different translation unit than
+    // the default `+simd128` one, so the toggle belongs in the key.
+    ...wasmSimdKeyParts(options.wasmSimd),
     options.nodeVersion,
     options.implementation,
   ]);

@@ -65,6 +65,55 @@ test("a WASI module carries +simd128 unless the build turns it off", () => {
 });
 
 test.skipIf(!existsSync(helper))(
+  "a store lane plan assembles for wasm32: the i32 induction index widens to i64",
+  async () => {
+    // Store lane plans carry the induction index as a 64-bit lane index. On
+    // wasm32 the index local is an i32, so it must widen at its load before
+    // the splat; an i32 operand in an <N x i64> expression is invalid IR.
+    const previous = process.env["SCRIPTC_LANES_PLAN"];
+    process.env["SCRIPTC_LANES_PLAN"] = "store";
+    try {
+      const ll = emit(wasm);
+      expect(ll).toContain("lane.b");
+      expect(ll).toMatch(/sext i32 %t\d+ to i64/);
+      expect(ll).toContain("simd128");
+      const dir = await mkdtemp(join(tmpdir(), "scriptc-wasm-lanes-asm-"));
+      try {
+        const input = join(dir, "lanes.ll");
+        const output = join(dir, "lanes.s");
+        writeFileSync(input, ll);
+        execFileSync(helper, [
+          "emit",
+          "--input",
+          input,
+          "--output",
+          output,
+          "--filetype",
+          "asm",
+          "--target",
+          "wasm32-unknown-wasi",
+          "--opt-level",
+          "2",
+          "--relocation-model",
+          "pic",
+          "--diagnostic-format",
+          "json",
+          "--source-path",
+          "main.ts",
+        ]);
+        expect(readFileSync(output, "utf8")).toMatch(/\b(?:v128|f64x2|f32x4|i8x16|i16x8|i32x4)\./);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    } finally {
+      if (previous === undefined) delete process.env["SCRIPTC_LANES_PLAN"];
+      else process.env["SCRIPTC_LANES_PLAN"] = previous;
+    }
+  },
+  120_000,
+);
+
+test.skipIf(!existsSync(helper))(
   "the WebAssembly assembly uses v128 with the feature and none without it",
   async () => {
     const dir = await mkdtemp(join(tmpdir(), "scriptc-wasm-simd-asm-"));

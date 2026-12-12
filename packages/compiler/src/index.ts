@@ -3239,6 +3239,7 @@ async function compileLibraryTracked(
     ...(opts.outPath !== undefined ? { outPath: opts.outPath } : {}),
     emitIr: opts.emitIr ?? false,
     sanitize: opts.sanitize ?? false,
+    ...(buildPlatform === "wasi" && opts.wasmSimd === false ? { wasmSimd: false as const } : {}),
     target: `${process.env["SCRIPTC_TARGET"] ?? "native"}:${buildPlatform}:${process.arch}`,
     compiler: [process.env["SCRIPTC_CC"] ?? "clang"],
     nodeVersion: process.version,

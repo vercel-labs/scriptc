@@ -6,11 +6,11 @@
  * feature changes the instructions, never the observable behavior. */
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
-import { compile } from "@scriptc/compiler";
+import { compile, compileLibrary } from "@scriptc/compiler";
 
 const repoRoot = join(import.meta.dirname, "../..");
 
@@ -119,5 +119,47 @@ describe.skipIf(!zigOnPath() || !wasmPackInstalled())("wasm32-wasi SIMD128", () 
     expect(runWasm(plain)).toBe(oracle);
     // The feature changes the emitted instructions.
     expect((await readFile(simd)).equals(await readFile(plain))).toBe(false);
+  }, 240_000);
+
+  test("a cached library rebuilt with --no-wasm-simd emits a module without SIMD128", async () => {
+    // Same entry, same output directory: only the toggle differs, so the
+    // second build must not reuse the translation unit the first cached.
+    const lib = join(directory, "lib");
+    await mkdir(lib, { recursive: true });
+    const libraryEntry = join(lib, "entry.ts");
+    await writeFile(
+      libraryEntry,
+      "export function sum(n: number): number { let s = 0; for (let i = 0; i < n; i++) s += i * 1.5; return s; }\n",
+    );
+    const profilePath = join(lib, "profile.json");
+    await writeFile(
+      profilePath,
+      JSON.stringify({
+        profile_format: 1,
+        name: "simd-library",
+        entry: "entry.ts",
+        emission: "llvm",
+        abi: {
+          prefix: "sl_",
+          init_symbol: "sl_init",
+          sink_register_symbol: "sl_sink",
+          collect_symbol: "sl_collect",
+        },
+        exports: [{ export: "sum", symbol: "sl_sum", params: ["f64"], returns: "f64" }],
+      }),
+    );
+    const outDir = join(lib, "out");
+    const withSimd = await compileLibrary({ profilePath, outDir });
+    expect(withSimd.ok, JSON.stringify(withSimd.diagnostics)).toBe(true);
+    if (!withSimd.ok) return;
+    const simdUnit = await readFile(withSimd.llvmPath, "utf8");
+    expect(simdUnit).toContain("simd128");
+
+    const withoutSimd = await compileLibrary({ profilePath, outDir, wasmSimd: false });
+    expect(withoutSimd.ok, JSON.stringify(withoutSimd.diagnostics)).toBe(true);
+    if (!withoutSimd.ok) return;
+    const plainUnit = await readFile(withoutSimd.llvmPath, "utf8");
+    expect(plainUnit).not.toContain("simd128");
+    expect(plainUnit).not.toBe(simdUnit);
   }, 240_000);
 });

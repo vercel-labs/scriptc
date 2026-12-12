@@ -888,8 +888,15 @@ function emitLaneStore(
   B.line(`${more} = icmp ult ${size} ${index}, ${entry.limit}`);
   B.condBr(more, body, exit);
   B.startBlock(body);
+  // The lane indices are 64-bit on every target, so a 32-bit induction (a
+  // wasm32 build's index local) widens at its load: splatting the i32 value
+  // into an i64 vector would be invalid IR.
+  const wideIndex = size === "i64" ? index : B.tmp();
+  if (size !== "i64") B.line(`${wideIndex} = sext i32 ${index} to i64`);
   const indices = B.tmp();
-  B.line(`${indices} = add <${width} x i64> ${steps}, ${splatValue(emitter, "i64", index, width)}`);
+  B.line(
+    `${indices} = add <${width} x i64> ${steps}, ${splatValue(emitter, "i64", wideIndex, width)}`,
+  );
   const ctx: StoreContext = {
     width,
     data: entry.data,

@@ -11610,6 +11610,7 @@ static bool scr_inspect_bare_key(const char *key, size_t len) {
 
 #define SCR_INSPECT_BRIEF_DEPTH 2
 #define SCR_INSPECT_BRIEF_MAX 128
+#define SCR_INSPECT_BRIEF_COUNT 64
 
 /* How many bytes one element of a typed array occupies. */
 static size_t scr_inspect_elem_width(ScrBytesElem elem) {
@@ -11754,20 +11755,17 @@ static const char *scr_dyn_inspect_brief(const ScrDyn *v, char *buf, size_t cap,
       *clipped |= scr_brief_put(buf, cap, &n, is_array ? "[Array]" : "[Object]", is_array ? 7 : 8);
       return buf;
     }
+    size_t limit = cap - 1;
     size_t count = 0;
     if (!is_array) {
-      for (size_t i = 0; i < scr_dyn_obj_count(v); i++)
+      for (size_t i = 0; i < scr_dyn_obj_count(v) && count < SCR_INSPECT_BRIEF_COUNT; i++)
         if (scr_dyn_obj_prop_at(v, i).enumerable) count++;
-    } else {
-      double length = scr_dyn_arr_len(v);
-      for (double i = 0; i < length; i++)
-        if (scr_dyn_arr_has_index(v, (size_t)i)) count++;
     }
     *clipped |= scr_brief_char(buf, cap, &n, is_array ? '[' : '{');
     if (is_array ? scr_dyn_arr_len(v) > 0 : count > 0) {
       size_t shown = 0;
       if (!is_array) {
-        for (size_t i = 0; i < scr_dyn_obj_count(v); i++) {
+        for (size_t i = 0; i < scr_dyn_obj_count(v) && n < limit; i++) {
           ScrDynProp prop = scr_dyn_obj_prop_at(v, i);
           if (!prop.enumerable) continue;
           char scratch[96];
@@ -11797,7 +11795,7 @@ static const char *scr_dyn_inspect_brief(const ScrDyn *v, char *buf, size_t cap,
         }
       } else {
         double length = scr_dyn_arr_len(v);
-        for (double i = 0; i < length;) {
+        for (double i = 0; i < length && n < limit;) {
           char scratch[96];
           if (!scr_dyn_arr_has_index(v, (size_t)i)) {
             double run = 1;
@@ -11834,10 +11832,11 @@ static const char *scr_dyn_inspect_brief(const ScrDyn *v, char *buf, size_t cap,
   }
   if (v->kind == SCR_DYN_BYTES && depth <= SCR_INSPECT_BRIEF_DEPTH) {
     const ScrBytes *bytes = v->v.bytes;
+    size_t limit = cap - 1;
     SCR_BYTES_SNAPSHOT(bytes);
     if (v->buffer) {
       *clipped |= scr_brief_put(buf, cap, &n, bytes->len == 0 ? "<Buffer " : "<Buffer", bytes->len == 0 ? 8 : 7);
-      for (size_t i = 0; i < bytes->len; i++) {
+      for (size_t i = 0; i < bytes->len && n < limit; i++) {
         char hex[4];
         snprintf(hex, sizeof hex, " %02x", bytes->data[i]);
         *clipped |= scr_brief_put(buf, cap, &n, hex, 3);
@@ -11848,7 +11847,7 @@ static const char *scr_dyn_inspect_brief(const ScrDyn *v, char *buf, size_t cap,
     char head[40];
     snprintf(head, sizeof head, "%s(%zu) [", scr_bytes_elem_name(bytes->elem), bytes->len);
     *clipped |= scr_brief_put(buf, cap, &n, head, strlen(head));
-    for (size_t i = 0; i < bytes->len; i++) {
+    for (size_t i = 0; i < bytes->len && n < limit; i++) {
       char element[48];
       scr_inspect_elem_text(bytes, i, element, sizeof element);
       if (i > 0) *clipped |= scr_brief_char(buf, cap, &n, ',');

@@ -31,7 +31,7 @@ import { own } from "../lowerer.js";
 import { isRequireMainFilename } from "../expressions/optional-chains.js";
 import { isSafeToDiscard } from "../expressions/evaluation-safety.js";
 import { STRING_INDEX_METHODS, STRING_REPLACE_METHODS, STR_METHODS } from "../surfaces.js";
-import { execResultCaptureMask } from "./exec-result-uses.js";
+import { EXEC_RESULT_INDEX_ONLY_MASK, execResultCaptureMask } from "./exec-result-uses.js";
 import { lowerStringReplacement } from "./string-replacement.js";
 import { lowerReplacerCallback, regexLiteralCapturesOf } from "./replacer-params.js";
 import {
@@ -874,12 +874,18 @@ export function lowerRegexMethodCall(
     // A result read only through null tests and constant indices skips
     // the captures and properties no reader uses.
     const mask = execResultCaptureMask(lowerer, call);
-    if (mask !== null) lowerer.regexGroupResults = true;
+    // `.index` alongside a read capture needs the full result; every other
+    // admitted shape skips the unread captures (and, when none is read,
+    // the whole element array).
+    const elide = mask !== null && (!mask.indexRead || mask.capturesUnread);
+    if (elide) lowerer.regexGroupResults = true;
+    const maskArg =
+      mask === null ? 0 : mask.capturesUnread ? EXEC_RESULT_INDEX_ONLY_MASK : mask.mask;
     const execCall = (regex: IrExpr): IrExpr => ({
       kind: "regexIntrinsic",
-      method: mask === null ? "exec" : "execGroups",
+      method: elide ? "execGroups" : "exec",
       receiver: subject,
-      args: mask === null ? [regex] : [regex, numLit(mask, loc)],
+      args: elide ? [regex, numLit(maskArg, loc)] : [regex],
       type: resultT,
       loc,
     });
@@ -945,13 +951,15 @@ export function lowerRegexMethodCall(
     // A result read like execGroups' skips the same captures when the
     // regex is not global (a global regex still answers every match).
     const mask = execResultCaptureMask(lowerer, call);
-    if (mask !== null) {
+    const elide = mask !== null && (!mask.indexRead || mask.capturesUnread);
+    if (elide) {
       lowerer.regexGroupResults = true;
+      const maskArg = mask!.capturesUnread ? EXEC_RESULT_INDEX_ONLY_MASK : mask!.mask;
       return {
         kind: "regexIntrinsic",
         method: "matchGroups",
         receiver,
-        args: [re, numLit(mask, loc), numLit(0, loc)],
+        args: [re, numLit(maskArg, loc), numLit(0, loc)],
         type: resultT,
         loc,
       };
@@ -1564,9 +1572,12 @@ function lowerLocaleCompareCall(
     );
   }
   const receiver = lowerMethodReceiver(lowerer, access.expression, STRING, access.name.text);
-  const arg = lowerer.lowerExpr(call.arguments.nodes[0]!);
-  if (arg.type.kind !== "string")
-    lowerer.badType(call.arguments.nodes[0]!, lowerer.typeOf(call.arguments.nodes[0]!));
+  // Node's localeCompare takes ToString of its argument: a string-typed
+  // argument may still carry an undefined arm at run time (a dictionary
+  // read behind `!`, a runtime-optional slot), which converts to the text
+  // "undefined" instead of being refused.
+  const argNode = call.arguments.nodes[0]!;
+  const arg = lowerer.ensureString(lowerer.lowerExpr(argNode), argNode);
   return { kind: "libCall", fn: "str.localeCompare", args: [receiver, arg], type: F64, loc };
 }
 

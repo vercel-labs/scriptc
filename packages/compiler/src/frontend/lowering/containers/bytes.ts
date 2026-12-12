@@ -3793,7 +3793,8 @@ function lowerBufferStaticValue(
       }
       if (v.type.kind === "union") {
         const def = lowerer.unions.get(v.type.unionId);
-        const tag = def ? def.arms.findIndex((a) => a.kind === "bytes" && a.elem === "u8") : -1;
+        const arms = def?.arms ?? [];
+        const tag = arms.findIndex((a) => a.kind === "bytes" && a.elem === "u8");
         if (tag >= 0) {
           return {
             kind: "unionIsTag",
@@ -3812,6 +3813,24 @@ function lowerBufferStaticValue(
       if (v.type.kind === "bytes") {
         return { kind: "libCall", fn: "buffer.isBranded", args: [v], type: BOOL, loc };
       }
+      // A literal the call creates itself (an object or array literal in the
+      // argument position) is a fresh value no program has had a chance to
+      // reparent onto a Buffer: Node answers false for it, so folding is
+      // exact. A binding holding the same shape keeps the refusal below (it
+      // may have been reprototyped).
+      if (v.kind === "recordLit" || v.kind === "arrayLit" || v.kind === "dynObjLit") {
+        if (isSafeToDiscard(v)) return { kind: "boolLit", value: false, type: BOOL, loc };
+        return {
+          kind: "seqExpr",
+          stmts: [{ kind: "exprStmt", expr: v, loc: v.loc }],
+          result: { kind: "boolLit", value: false, type: BOOL, loc },
+          type: BOOL,
+          loc,
+        };
+      }
+      // Every other static value keeps the refusal: Node's test walks the
+      // value's prototype chain, and any object can be reprototyped onto a
+      // Buffer instance, so only the primitives above fold.
       lowerer.noLowering(
         `Buffer.isBuffer of '${lowerer.fmt(v.type)}' values`,
         args[0]!,

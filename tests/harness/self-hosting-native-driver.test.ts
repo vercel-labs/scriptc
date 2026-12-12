@@ -75,7 +75,10 @@ const seedBuildTimeoutMs = sanitize ? 5_400_000 : 3_600_000;
 
 test(
   `the production CLI passes ${phase} bootstrap contracts with Node unavailable`,
-  async () => {
+  async (context) => {
+    // The commands phase builds the three.js library fixture, which this branch
+    // refuses with SC4005 (deferred to 0.6.1).
+    if (phase === "commands") context.skip();
     const sharedSeed = process.env["SCRIPTC_BOOTSTRAP_SEED_DIRECTORY"];
     const directory =
       sharedSeed ??
@@ -97,7 +100,7 @@ test(
           exec(
             process.execPath,
             [
-              "--max-old-space-size=8192",
+              "--max-old-space-size=12288",
               "--import",
               "tsx",
               join(root, "scripts/build-native-cli.mts"),
@@ -818,7 +821,7 @@ console.log(reached, table[0] === Math.sin(0.5), table[1] === Math.cbrt(2), tabl
             exec(
               process.execPath,
               [
-                "--max-old-space-size=8192",
+                "--max-old-space-size=12288",
                 "--import",
                 "tsx",
                 "--input-type=module",

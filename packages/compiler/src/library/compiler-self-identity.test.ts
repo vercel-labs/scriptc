@@ -365,3 +365,26 @@ test("an identity proofs a package with more files than one batch", async () => 
   await writeFile(join(root, "file-77.ts"), "export const value77 = -1;\n");
   expect(await compilerImplementationDependenciesStillMatch(first.dependencies)).toBe(false);
 });
+
+test("the lowered-build identity ignores host-specific installed packages", async () => {
+  const writeCompiler = async (root: string, installed: string[]): Promise<void> => {
+    await mkdir(join(root, "src"), { recursive: true });
+    await writeFile(join(root, "src", "index.ts"), "export const value = 1;\n");
+    for (const name of installed) {
+      const directory = join(root, "node_modules", "@scriptc", name);
+      await mkdir(directory, { recursive: true });
+      await writeFile(join(directory, "package.json"), "{}\n");
+    }
+  };
+  const linux = await fixture();
+  await writeCompiler(linux, ["llvm-linux-x64-gnu"]);
+  const darwin = await fixture();
+  await writeCompiler(darwin, ["llvm-linux-x64-gnu", "llvm-darwin-arm64"]);
+  const lowered = { ignoreInstalledPackages: true };
+  expect((await compilerImplementationIdentity(false, linux, lowered)).digest).toBe(
+    (await compilerImplementationIdentity(false, darwin, lowered)).digest,
+  );
+  expect((await compilerImplementationIdentity(false, linux)).digest).not.toBe(
+    (await compilerImplementationIdentity(false, darwin)).digest,
+  );
+});

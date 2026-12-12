@@ -18,13 +18,18 @@
   "files": [
     "dist"
   ],
+  "bin": {
+    "scriptc-win32-x64-msvc": "dist/bin/scriptc.exe",
+    "scriptc-tsc-win32-x64-msvc": "dist/lib/typescript/lib/tsc.exe",
+    "scriptc-tsc-ts-win32-x64-msvc": "dist/lib/tsc-ts/lib/tsc-ts.exe"
+  },
   "dependencies": {
     "@scriptc/llvm-win32-x64-msvc": "workspace:*",
     "@scriptc/runtime-win32-x64-msvc": "workspace:*"
   },
   "scripts": {
     "build": "node -e \"\"",
-    "build:native": "node --max-old-space-size=8192 --import tsx ../../scripts/build-native-cli.mts dist --platform-packages",
+    "build:native": "node --max-old-space-size=12288 --import tsx ../../scripts/build-native-cli.mts dist --platform-packages",
     "prepack": "node ../../scripts/verify-native-cli.mjs ."
   },
   "publishConfig": {

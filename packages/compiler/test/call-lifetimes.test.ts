@@ -292,7 +292,10 @@ function work(): number { let item = new Item(); let items: Item[] = []; const r
 console.log(work());
 `);
   const facts = analyzeCallLifetimes(new Map(mod.functions.map((item) => [item.name, item])));
-  expect(facts.borrowed.get("keep")).toEqual(new Set([0, 1]));
+  // #4878 moves a returned parameter instead of retaining it: `keep` consumes
+  // `item` (its caller transfers that reference into the result, and the
+  // stored element keeps the one retain), so only the array is borrowed.
+  expect(facts.borrowed.get("keep")).toEqual(new Set([1]));
   expect(facts.borrowed.get("relay")).toEqual(new Set([0, 1]));
   expect(facts.parameters.has("keep")).toBe(false);
   const llvm = emitLlvmModule(mod);
@@ -306,14 +309,20 @@ console.log(work());
   expect(keep).not.toContain("@scr_arr_retain_v");
   expect(keep).not.toContain("@scr_arr_release");
   const relay = body(llvm, "sc_bf_relay");
-  expect(relay).toMatch(/call ptr @sc_bf_keep\([^)]*\) ; borrowed result/);
-  expect(relay).not.toContain("@sc_retain_Item");
+  // #4878: keep returns the moved parameter, so relay's call is the
+  // ordinary moved-result call (no borrowed-result annotation).
+  expect(relay).toMatch(/call ptr @sc_bf_keep\([^)]*\)/);
+  // relay borrows `item`; keep moves it, so relay owns one reference of its
+  // own to hand over (the move), and the array passes through borrowed.
+  expect(relay.match(/@sc_retain_Item/g)).toHaveLength(1);
   expect(relay).not.toContain("@scr_arr_retain_v");
+  // #4878: keep is a borrowed function that moves its returned parameter;
+  // the owned adapter forwards to it and releases the borrowed array (the
+  // item reference passes through to the result the caller owns).
   const owned = body(llvm, "sc_f_keep");
-  expect(owned.match(/@sc_retain_Item/g)).toHaveLength(1);
-  expect(owned.indexOf("@sc_retain_Item")).toBeLessThan(owned.indexOf("@sc_release_Item"));
-  expect(owned).toContain("@sc_release_Item");
+  expect(owned).toMatch(/call ptr @sc_bf_keep\(/);
   expect(owned).toContain("@scr_arr_release");
+  expect(owned).not.toContain("@sc_retain_Item");
 });
 
 test("stable collection operands borrow roots while insertion still transfers payload owners", async () => {

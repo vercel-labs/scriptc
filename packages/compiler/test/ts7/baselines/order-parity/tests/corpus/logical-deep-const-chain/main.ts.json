@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/logical-deep-const-chain/main.ts"
+ ],
+ "diags": []
+}

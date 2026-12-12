@@ -4,6 +4,7 @@ import { withoutParenthesesAssertionsNonNull } from "../outer-expressions.js";
 import { literalValues } from "../literal-values.js";
 import { isJsSourceFile } from "../program.js";
 import { mockMethodTarget } from "./mock-callsites.js";
+import { methodNameAncestry } from "./method-name-ancestry.js";
 import type { Lowerer } from "./lowerer.js";
 
 /** Members every function value has (Function.prototype and
@@ -68,6 +69,12 @@ export function collectClassMethodMutations(
     site: ts.Node;
   }[] = [];
   const reflection: ts.PropertyAccessExpression[] = [];
+  /** Keys a reflective definition (Object.defineProperty/defineProperties,
+   * Reflect.defineProperty) installs on a class instance: a literal or
+   * literal-typed name, or "*" for one the compiler cannot name. The
+   * receiver type is resolved after `receiverType` exists; a null receiver
+   * is a definition whose target type leaves no bound. */
+  const definedInstanceKeys: { name: string; receiver: ts.Expression | null }[] = [];
   const globals: ts.Identifier[] = [];
   const jsAssignments: (ts.PropertyAccessExpression | ts.ElementAccessExpression)[] = [];
   const computedMethods: ts.Expression[] = [];
@@ -76,6 +83,9 @@ export function collectClassMethodMutations(
    * calls the census found (null: a reference to the function that is not
    * a call, or a call without a target). */
   const allClasses: (ts.ClassDeclaration | ts.ClassExpression)[] = [];
+  /** Classes declared in unchecked JavaScript files, whose methods the
+   * native-call proof skips but whose instances a write can still shadow. */
+  const untypedClasses: (ts.ClassDeclaration | ts.ClassExpression)[] = [];
   const prototypeTargets: (ts.Expression | null)[] = [];
   const symbolMethods = new Set<string>();
   let unknownKey: ts.Node | undefined;
@@ -398,9 +408,27 @@ export function collectClassMethodMutations(
     )
       markTarget(target.left, site);
   };
-  for (const file of files)
+  for (const file of files) {
+    const untypedFile = isJsSourceFile(file) && !lowerer.checkedJsFile(file);
     ts.walkPreorder(file, (node) => {
-      if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) allClasses.push(node);
+      if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
+        allClasses.push(node);
+        if (untypedFile) untypedClasses.push(node);
+      }
+      // A method of an unchecked JavaScript class is a method Node can call
+      // and a write can replace, so its name joins the census even though the
+      // native-call proof does not cover the file.
+      if (
+        untypedFile &&
+        (ts.isMethodDeclaration(node) ||
+          ts.isGetAccessorDeclaration(node) ||
+          ts.isSetAccessorDeclaration(node)) &&
+        (ts.isClassDeclaration(node.parent) || ts.isClassExpression(node.parent)) &&
+        (ts.isIdentifier(node.name) ||
+          ts.isStringLiteralLike(node.name) ||
+          ts.isNumericLiteral(node.name))
+      )
+        methods.add(node.name.text);
       if (
         (ts.isPropertyDeclaration(node) ||
           ts.isPropertyAssignment(node) ||
@@ -494,6 +522,25 @@ export function collectClassMethodMutations(
         markTarget(node.initializer, node);
       if (ts.isPropertyAccessExpression(node) && isErrorPrototypeValue(lowerer, node))
         lowerer.errorPrototypeValues = true;
+      // `C.prototype.m = <non-async function>` replaces an async method with
+      // a synchronous one: a call through the slot answers the replacement's
+      // value, not a promise.
+      if (
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isPropertyAccessExpression(node.left) &&
+        ts.isPropertyAccessExpression(node.left.expression) &&
+        node.left.expression.name.text === "prototype"
+      ) {
+        const rhs = withoutParenthesesAssertionsNonNull(node.right);
+        const asynchronous =
+          (ts.isFunctionExpression(rhs) ||
+            ts.isArrowFunction(rhs) ||
+            ts.isMethodDeclaration(rhs)) &&
+          rhs.modifiers?.nodes.some((modifier) => modifier.kind === ts.SyntaxKind.AsyncKeyword) ===
+            true;
+        if (!asynchronous) lowerer.prototypeMethodSyncReplaced.add(node.left.name.text);
+      }
       // A heritage evaluated at run time may be Error, which links the
       // class's instances to Error.prototype.
       if (
@@ -547,6 +594,7 @@ export function collectClassMethodMutations(
       )
         reflection.push(node);
     });
+  }
   // The census crosses deferred bodies. Batch only the binding and key
   // queries it actually needs instead of eagerly querying every identifier.
   lowerer.checker.prefetchClassCollection(
@@ -625,6 +673,54 @@ export function collectClassMethodMutations(
       if (ts.isStringLiteralLike(key) || ts.isNumericLiteral(key))
         lowerer.noteMethodAccess(String(key.text), call);
     }
+    // A key a definition installs on an instance answers later reads and
+    // writes before the class's prototype accessor of that name, as Node's
+    // [[Get]] and [[Set]] do when the instance has an own descriptor. A key
+    // whose value the compiler cannot name may be any name, so it marks the
+    // wildcard.
+    const noteDefinedInstanceKey = (keyNode: ts.Expression): void => {
+      const key = withoutParenthesesAssertionsNonNull(keyNode);
+      if (ts.isStringLiteralLike(key) || ts.isNumericLiteral(key)) {
+        definedInstanceKeys.push({
+          name: ts.isNumericLiteral(key) ? String(Number(key.text)) : key.text,
+          receiver: receiverNode,
+        });
+        return;
+      }
+      const type = lowerer.typeOf(key);
+      if (type.flags & ts.TypeFlags.ESSymbolLike) return;
+      const names = literalValues(type);
+      if (names === null || names.length === 0) {
+        definedInstanceKeys.push({ name: "*", receiver: null });
+        return;
+      }
+      for (const name of names)
+        definedInstanceKeys.push({ name: String(name), receiver: receiverNode });
+    };
+    const isDefine = objectMethod === "defineProperty" || reflectMethod === "defineProperty";
+    if (isDefine && call.arguments.nodes[1]) noteDefinedInstanceKey(call.arguments.nodes[1]);
+    if (objectMethod === "defineProperties" && call.arguments.nodes[1]) {
+      const map = withoutParenthesesAssertionsNonNull(call.arguments.nodes[1]);
+      if (ts.isObjectLiteralExpression(map))
+        for (const field of map.properties.nodes) {
+          if (ts.isSpreadAssignment(field) || !field.name) {
+            definedInstanceKeys.push({ name: "*", receiver: null });
+            continue;
+          }
+          const name = field.name;
+          if (ts.isComputedPropertyName(name)) noteDefinedInstanceKey(name.expression);
+          else if (
+            ts.isIdentifier(name) ||
+            ts.isStringLiteralLike(name) ||
+            ts.isNumericLiteral(name)
+          )
+            definedInstanceKeys.push({
+              name: ts.isNumericLiteral(name) ? String(Number(name.text)) : name.text,
+              receiver: receiverNode,
+            });
+        }
+      else definedInstanceKeys.push({ name: "*", receiver: null });
+    }
     if (single && call.arguments.nodes[1]) markKey(call.arguments.nodes[1], call, receiver);
     else if (objectMethod === "defineProperties" && call.arguments.nodes[1]) {
       notePrototypeKeys(call.arguments.nodes[1]);
@@ -650,6 +746,64 @@ export function collectClassMethodMutations(
   // a generic class (an instantiation may fit where the declaration does not)
   // or an anonymous class with a base or its own such method.
   const ownerTypes = new Map<string, ts.Type[] | null>();
+  type ClassNode = ts.ClassDeclaration | ts.ClassExpression;
+  /** The class a class extends: the class declaration its heritage expression
+   * resolves to. */
+  const classOfBase = (cls: ClassNode): ClassNode | undefined => {
+    for (const clause of cls.heritageClauses?.nodes ?? []) {
+      if (clause.token !== ts.SyntaxKind.ExtendsKeyword) continue;
+      const type = clause.types.nodes[0];
+      if (type === undefined) return undefined;
+      let expression = type.expression;
+      if (expression === undefined) return undefined;
+      while (ts.isParenthesizedExpression(expression)) expression = expression.expression;
+      // `Sub`, `mod.Sub` and `mod.ns.Sub` all name the class through their
+      // final identifier; an import binding is an alias the checker must
+      // resolve to the class declaration in its own file.
+      const nameNode = ts.isPropertyAccessExpression(expression) ? expression.name : expression;
+      if (!ts.isIdentifier(nameNode)) return undefined;
+      let symbol = lowerer.checker.getSymbolAtLocation(nameNode);
+      if (symbol !== undefined && (symbol.flags & ts.SymbolFlags.Alias) !== 0)
+        symbol = lowerer.checker.getAliasedSymbol(symbol);
+      const declaration = symbol?.valueDeclaration;
+      if (
+        declaration !== undefined &&
+        (ts.isClassDeclaration(declaration) || ts.isClassExpression(declaration))
+      )
+        return declaration;
+    }
+    return undefined;
+  };
+  /** The method-like names the class declares itself. */
+  const declaredMethodNames = (cls: ClassNode): string[] => {
+    const names: string[] = [];
+    for (const member of cls.members.nodes) {
+      if (
+        !(
+          ts.isMethodDeclaration(member) ||
+          ts.isGetAccessorDeclaration(member) ||
+          ts.isSetAccessorDeclaration(member) ||
+          ts.isPropertyDeclaration(member)
+        )
+      )
+        continue;
+      if (ts.isIdentifier(member.name) || ts.isStringLiteralLike(member.name))
+        names.push(member.name.text);
+    }
+    return names;
+  };
+  /** The method names a class declares or inherits. The inherited names are
+   * not stored per class: a chain whose classes each declare one unique member
+   * would retain a full inherited set at every link, quadratic work and memory
+   * over a graph that is linear. The index keeps each class's own declarations
+   * and its superclass links, and a query descends from the classes declaring
+   * the name to the classes that inherit it. It is built on the first query,
+   * since only a write that can replace an unchecked class's method needs it. */
+  const untypedMethodAncestry = methodNameAncestry(
+    untypedClasses,
+    classOfBase,
+    declaredMethodNames,
+  );
   const methodOwners = (name: string): ts.Type[] | null => {
     const cached = ownerTypes.get(name);
     if (cached !== undefined) return cached;
@@ -675,6 +829,23 @@ export function collectClassMethodMutations(
         break;
       }
       owners.push(type);
+    }
+    // A class from an unchecked JavaScript file can have the method too — its
+    // own declaration, or one it inherits (a subclass that adds its own field
+    // and shadows the inherited method declares no method itself). A write onto
+    // one of its instances replaces the method Node calls, even though the
+    // native-call proof leaves those files alone.
+    if (owners !== null) {
+      const holders = untypedMethodAncestry.holdersOf(name);
+      for (const cls of untypedClasses) {
+        if (!holders.has(cls)) continue;
+        const symbol = cls.name ? lowerer.checker.getSymbolAtLocation(cls.name) : undefined;
+        if (!symbol || (cls.typeParameters !== undefined && cls.typeParameters.nodes.length > 0)) {
+          owners = null;
+          break;
+        }
+        owners.push(lowerer.checker.getDeclaredTypeOfSymbol(symbol));
+      }
     }
     ownerTypes.set(name, owners);
     return owners;
@@ -718,6 +889,30 @@ export function collectClassMethodMutations(
       return null;
     return type;
   };
+  // The accessor names those definitions shadow: a defined own property of
+  // an accessor's name answers reads and writes on the instance before the
+  // class's getter or setter (Node's [[Get]]/[[Set]]). A definition whose
+  // receiver type bounds nothing may reach any class, so it names the key
+  // for every class.
+  lowerer.checker.prefetchClassCollection(
+    definedInstanceKeys.flatMap((defined) => (defined.receiver ? [defined.receiver] : [])),
+    [],
+  );
+  for (const defined of definedInstanceKeys) {
+    const type = defined.receiver ? receiverType(defined.receiver) : null;
+    if (type === null) {
+      lowerer.instanceDefinedAccessors.add(defined.name);
+      continue;
+    }
+    const property = lowerer.checker.getPropertyOfType(type, defined.name);
+    if (
+      property?.declarations?.some(
+        (declaration) =>
+          ts.isGetAccessorDeclaration(declaration) || ts.isSetAccessorDeclaration(declaration),
+      )
+    )
+      lowerer.instanceDefinedAccessors.add(defined.name);
+  }
   // The classes whose instances a setPrototypeOf call may reprototype: every
   // class whose instances its target's type admits, or all of them for a
   // target `receiverType` cannot judge.

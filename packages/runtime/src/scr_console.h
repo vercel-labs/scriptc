@@ -40,6 +40,11 @@ typedef struct {
 
 /* Space-joined args + '\n', submitted before return. Borrows string args. */
 void scr_console_log(size_t n, const ScrLogArg *args);
+/* A single pre-encoded string line on stdout/stderr (console.log/error of a
+ * string operand): the same text path as scr_console_log without the arg
+ * array walk. */
+void scr_console_log_str(ScrStr *s);
+void scr_console_error_str(ScrStr *s);
 /* The global console output member's diagnostics channel: publishes the
  * call's own argument array (spreads already expanded) on console.<member>
  * (0 log, 1 info, 2 debug, 3 warn, 4 error) when it has subscribers, before

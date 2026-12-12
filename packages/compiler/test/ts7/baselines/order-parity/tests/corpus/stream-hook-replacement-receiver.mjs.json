@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/stream-hook-replacement-receiver.mjs"
+ ],
+ "diags": []
+}

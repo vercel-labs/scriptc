@@ -66,6 +66,10 @@ export const http2NeverThrow: readonly IrLibFn[] = [
   // insert and a refcount change — no user code runs inside the call, and a
   // failed allocation ends the process.
   "http2.sessionOnTimeout",
+  // Removing a timeout listener from an internal list: no user code runs.
+  "http2.serverOffTimeout",
+  "http2.sessionOffTimeout",
+  "http2.streamOffTimeout",
   "http2.sessionRef",
   "http2.sessionUnref",
 ];

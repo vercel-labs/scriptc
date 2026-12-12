@@ -73,6 +73,10 @@ void scr_classobj_release_v(void *c);
 /* `X.name` (+1 — a no-op retain on the interned immortal). */
 ScrStr *scr_classobj_name(ScrClassObj *c);
 struct ScrDyn *scr_dyn_class_prototype(struct ScrDyn *value, struct ScrDyn *base);
+/* The prototype data a class's statement already materialized (owner-held);
+ * a subclass that extends a function-local class reads it instead of
+ * rebuilding the ancestor chain's construction expression. */
+struct ScrDyn *scr_dyn_class_prototype_data(struct ScrDyn *value);
 struct ScrDyn *scr_dyn_class_base_prototype(struct ScrDyn *constructor);
 struct ScrDyn *scr_dyn_class_inherit(struct ScrDyn *constructor, struct ScrDyn *base);
 void scr_dyn_class_super(struct ScrDyn *constructor, struct ScrDyn *receiver, struct ScrDyn *arguments);

@@ -641,6 +641,79 @@ export async function emitNativeArtifact(
   }
 }
 
+/** A request to divide one LLVM module into independently compilable text
+ * modules with the installed helper's text partitioner. */
+export interface NativePartitionOptions {
+  /** The LLVM module to divide. Read, never modified. */
+  inputPath: string;
+  /** One destination per partition, at least two. */
+  outputPaths: readonly string[];
+  /** With this path, the helper writes the definitions that were externally
+   * visible before partitioning, one per line and sorted. */
+  symbolsPath?: string;
+  target?: NativeTargetSpec;
+  /** Test seam for package selection on a simulated host. */
+  helperHost?: { platform: NodeJS.Platform; arch: string; linuxLibc?: "gnu" | "musl" };
+  /** Test seam: still resolves a package path, never searches PATH. */
+  resolvePackageJson?: (specifier: string) => string;
+}
+
+export interface NativePartitionArtifact {
+  /** The partition files, in the order the caller named them. */
+  outputPaths: string[];
+  /** The bytes of each partition module. */
+  bytes: number[];
+}
+
+/** Divides an LLVM module into the partitions a sanitizer driver compiles
+ * concurrently. A helper that predates the `partition` command, or a module
+ * outside the text partitioner's grammar, answers null so the caller keeps
+ * its single translation unit. */
+export async function partitionNativeProgram(
+  options: NativePartitionOptions,
+): Promise<NativePartitionArtifact | null> {
+  if (options.outputPaths.length < 2)
+    throw new NativeCodegenError("SC3004", "partitioning needs at least two output paths", "usage");
+  const target = options.target ?? nativeCodegenTarget();
+  if (target === null) return null;
+  const helper = await resolveHelper(target, options.resolvePackageJson, options.helperHost);
+  if (helper.identity.version.features?.includes("partition") !== true) return null;
+  let stdout: string;
+  try {
+    ({ stdout } = await invoke(helper.binaryPath, [
+      "partition",
+      "--input",
+      options.inputPath,
+      ...options.outputPaths.flatMap((path) => ["--output", path]),
+      ...(options.symbolsPath === undefined ? [] : ["--symbols", options.symbolsPath]),
+    ]));
+  } catch (error) {
+    if (error instanceof NativeCodegenError && error.detailCode === "partition_failed") return null;
+    throw error;
+  }
+  const response = parseJsonObject(stdout.trim());
+  if (response === null || response["ok"] !== true) {
+    throw new NativeCodegenError(
+      "SC3004",
+      "LLVM native helper returned an invalid partition response; reinstall scriptc",
+      "invalid_partition_response",
+    );
+  }
+  const bytes = Array.isArray(response["bytes"])
+    ? response["bytes"].map((value) => (typeof value === "number" ? value : 0))
+    : [];
+  for (const [index, path] of options.outputPaths.entries()) {
+    const written = await stat(path).catch(() => null);
+    if (written === null || !written.isFile() || written.size === 0)
+      throw new NativeCodegenError(
+        "SC3004",
+        `LLVM native helper completed without producing partition ${index}: ${path}`,
+        "empty_output",
+      );
+  }
+  return { outputPaths: [...options.outputPaths], bytes };
+}
+
 /** The cache entry beside a cached artifact's first partition that holds the
  * profile match of the build that produced it. */
 function cachedProfileMatchPath(firstPartition: string): string {

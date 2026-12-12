@@ -264,7 +264,40 @@ ScrJsVal scr_js_bitwise(ScrJsVal left, ScrJsVal right, const ScrStr *operation) 
   return scr_js_adopt(out);
 }
 
+/* The relational predicate of a compare operation over an order value:
+ * negative, zero, positive, or 2 when the operands are unordered (a NaN, or
+ * a string that is not a BigInt literal). */
+static bool scr_js_compare_holds(double order, const ScrStr *operation) {
+  if (order == 2) return false;
+  return operation->data[0] == '<'
+    ? (operation->len == 2 ? order <= 0 : order < 0)
+    : (operation->len == 2 ? order >= 0 : order > 0);
+}
+
 bool scr_js_compare(ScrJsVal left, ScrJsVal right, const ScrStr *operation) {
+  double a, b;
+  if (scr_js_number(left, &a) && scr_js_number(right, &b)) {
+    if (isnan(a) || isnan(b)) return false;
+    return scr_js_compare_holds(a < b ? -1 : a > b ? 1 : 0, operation);
+  }
+#if SCR_JS_IMMEDIATES
+  /* Strings and BigInts are primitives their own ToPrimitive returns
+   * unchanged, so pairing them runs no user code and needs no boxing; a
+   * String object or a BigInt wrapper is a cell of another kind and takes
+   * the dyn operator below. */
+  ScrStr *ls = scr_js_string_of(left), *rs = scr_js_string_of(right);
+  if (ls && rs) {
+    int compared = scr_str_cmp_u16(ls, rs);
+    return scr_js_compare_holds(compared < 0 ? -1 : compared > 0 ? 1 : 0, operation);
+  }
+  ScrBigInt *lb = scr_js_bigint_of(left), *rb = scr_js_bigint_of(right);
+  if (lb && rb) return scr_js_compare_holds(scr_bigint_cmp_f64(lb, rb), operation);
+  if (lb && rs) return scr_js_compare_holds(scr_bigint_cmp_string(lb, rs), operation);
+  if (ls && rb) {
+    double opposite = scr_bigint_cmp_string(rb, ls);
+    return scr_js_compare_holds(opposite == 2 ? 2 : -opposite, operation);
+  }
+#endif
   ScrDyn *l = scr_js_to_dyn_borrow(left);
   ScrDyn *r = scr_js_to_dyn_borrow(right);
   bool out = scr_dyn_compare(l, r, operation);

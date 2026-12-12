@@ -625,6 +625,7 @@ void scr_library_reset(void) {
    * audit. Everything here is re-runnable; the first call is a cheap
    * no-op pass. */
   scr_exc_clear();
+  scr_env_no_warnings_init();
   scr_library_arena_reset();
   for (size_t i = 0; i < scr_library_nresets; i++) scr_library_resets[i]();
   scr_lib_session_cleanup();

@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/parseint-dyn-radix-order.ts"
+ ],
+ "diags": []
+}

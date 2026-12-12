@@ -25,6 +25,24 @@ const FLIPPED: Readonly<Record<string, string>> = {
   "!=": "!=",
 };
 
+/** Whether a bounds proof covers a NaN-coded integer element read, whose
+ * value the range analysis can then give the element's range. */
+export function hasInvalidNaNGet(bounds: ReadonlySet<Node>): boolean {
+  for (const node of bounds) {
+    if (
+      node.kind === "bytesIntrinsic" &&
+      node.method === "get" &&
+      node.invalidNaN === true &&
+      node.receiver.type.kind === "bytes" &&
+      node.receiver.type.elem !== "f16" &&
+      node.receiver.type.elem !== "f32" &&
+      node.receiver.type.elem !== "f64"
+    )
+      return true;
+  }
+  return false;
+}
+
 /** Relational proofs for fixed typed-array lengths. Cached lengths retain
  * their receiver identity only when that binding is never reassigned.
  * Loops may use offsets in either direction, but both index integrality

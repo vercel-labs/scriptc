@@ -25,6 +25,8 @@
 import * as ts from "../ts7/adapter.js";
 import { constituentTypes } from "../ts7/checker.js";
 import { isJsSourceFile, locOf } from "../program.js";
+import { literalValues } from "../literal-values.js";
+import { builtinObjectOf } from "./builtin-member-writes.js";
 import type { IrExpr, IrFunction, IrLibFn, IrStmt, IrType, SrcLoc } from "../../ir/ir.js";
 import { DYN, F64, STRING, VOID } from "../../ir/ir.js";
 import { moduleUsesChildProcess } from "../../ir/runtime-features.js";
@@ -300,6 +302,18 @@ const HANDLE_CLASSES: ReadonlySet<string> = new Set([
   "WeakRef",
 ]);
 
+/** The read-only interfaces the checker gives a handle class's instances,
+ * by the class whose handles they type: a `ReadonlyMap` is a Map handle at
+ * runtime, so a grant recorded on Map applies to it too. */
+const READONLY_HANDLE_ALIASES: ReadonlyMap<string, string> = new Map([
+  ["ReadonlyMap", "Map"],
+  ["ReadonlySet", "Set"],
+]);
+
+/** The grant that opens every member name of a class (the runtime's `*`):
+ * a definition whose key the census cannot resolve can name any member. */
+const ANY_MEMBER = "*";
+
 /** Visits the file's nodes outermost first, iteratively: these censuses
  * walk every body before reachability is known, and a recursively nested
  * expression (a 7000-level chain is a named deferred fence at lowering,
@@ -316,16 +330,20 @@ function walkFile(sf: ts.SourceFile, visit: (node: ts.Node) => boolean): void {
 }
 
 /** The handle class `node`'s checker type names (a union names one only
- * when every constituent is that class), or null. */
+ * when every constituent is that class), or null. A read-only interface of a
+ * class (`ReadonlyMap`) names the class. */
 export function handleClassOf(lowerer: Lowerer, node: ts.Node): string | null {
   const names = new Set<string>();
   const visit = (t: ts.Type): boolean => {
     if (t.flags & ts.TypeFlags.Union) return constituentTypes(t).every(visit);
     const sym = t.getAliasSymbol() ?? t.getSymbol();
-    if (!sym || !HANDLE_CLASSES.has(ts.symbolName(sym))) return false;
+    if (!sym) return false;
+    const symbolName = ts.symbolName(sym);
+    const name = READONLY_HANDLE_ALIASES.get(symbolName) ?? symbolName;
+    if (!HANDLE_CLASSES.has(name)) return false;
     if (!sym.declarations.some((d) => lowerer.isStdlibFile(ts.getSourceFileOfNode(d))))
       return false;
-    names.add(ts.symbolName(sym));
+    names.add(name);
     return true;
   };
   return visit(lowerer.typeOf(node)) && names.size === 1 ? [...names][0]! : null;
@@ -488,25 +506,49 @@ function handleAdditions(lowerer: Lowerer): HandleAdditions {
     any = true;
     if (name !== null && member) grant(cls, name);
   };
-  // `Object.defineProperty(handle, "name", …)`'s key: a literal names the
-  // entry, anything else can name any member and grants nothing. Any
-  // definition on a handle counts as an addition (H1), so the table answers
-  // a denied member with its refusal instead of the ordinary path.
-  const recordDefined = (
-    cls: string,
-    target: ts.Expression,
-    key: ts.Node,
-    literal: boolean,
-  ): void => {
-    any = true;
-    const name =
-      literal && (ts.isIdentifier(key) || ts.isStringLiteralLike(key) || ts.isNumericLiteral(key))
-        ? key.text
-        : null;
-    if (name === null) return;
+  // A definition of `name` on a `cls` handle: a member name the class's own
+  // properties may shadow is granted; a denied one keeps its refusal.
+  const definedName = (cls: string, target: ts.Expression, name: string): void => {
     const member = hasDeclaredProperty(lowerer, target, name);
-    if (member && !handleMemberGrantable(cls, name)) return;
-    if (member) grant(cls, name);
+    if (member && handleMemberGrantable(cls, name)) grant(cls, name);
+  };
+  // `Object.defineProperty(handle, key, …)`'s key, or a computed name of a
+  // defineProperties descriptor: the names its value can hold. A literal, or
+  // an expression whose type is a union of literals (`const key = "values"`),
+  // names those entries; the spelling of a variable key names nothing. Any
+  // other key can name any member of a handle instance, so the class opens
+  // every member name (`*`): each typed member read and call then goes through
+  // the box, and the runtime accepts the definition whatever the key turns out
+  // to be. A definition on a built-in object opens nothing (see below).
+  const definedKey = (cls: string, target: ts.Expression, key: ts.Expression): void => {
+    if (ts.isStringLiteralLike(key) || ts.isNumericLiteral(key)) {
+      definedName(cls, target, key.text);
+      return;
+    }
+    const values = literalValues(lowerer.typeOf(key));
+    if (values === null) {
+      // A definition on a built-in object (`Object.defineProperty(
+      // Map.prototype, …)`) installs nothing on the class's instances: the
+      // member lives on the prototype, which the builtin-member census
+      // answers for (SC1092 at a named write the program reads natively,
+      // SC1090 at a chain that may run after a computed one). Opening every
+      // member name here would route each instance's read through the
+      // handle's box, which answers a member from its own model, and skip
+      // that fence, so the prototype's replacement would go unseen.
+      if (builtinObjectOf(lowerer, target) === null) grant(cls, ANY_MEMBER);
+      return;
+    }
+    for (const value of values) definedName(cls, target, String(value));
+  };
+  // A defineProperties descriptor's property name: a static name
+  // (`{ values: … }`) is its spelling, and a computed one is a key
+  // expression. Any definition on a handle counts as an addition (H1), so
+  // the table answers a denied member with its refusal instead of the
+  // ordinary path.
+  const recordDescriptorName = (cls: string, target: ts.Expression, key: ts.Node): void => {
+    if (ts.isComputedPropertyName(key)) definedKey(cls, target, key.expression);
+    else if (ts.isIdentifier(key) || ts.isStringLiteralLike(key) || ts.isNumericLiteral(key))
+      definedName(cls, target, key.text);
   };
   // A whole-program census visits every body, reached or not, so no
   // statement owns the local-class refusal a type query here may trigger
@@ -563,13 +605,12 @@ function handleAdditions(lowerer: Lowerer): HandleAdditions {
             return true;
           }
           if (!second) return true;
-          if (method === "defineProperty" || !ts.isObjectLiteralExpression(second)) {
-            recordDefined(cls, target, second, method === "defineProperty");
-          } else {
+          any = true;
+          if (method === "defineProperty") definedKey(cls, target, second);
+          else if (ts.isObjectLiteralExpression(second)) {
             for (const prop of second.properties.nodes) {
               const nameNode = prop.name;
-              if (nameNode !== undefined) recordDefined(cls, target, nameNode, true);
-              else any = true;
+              if (nameNode !== undefined) recordDescriptorName(cls, target, nameNode);
             }
           }
         }
@@ -697,7 +738,17 @@ function memberGranted(lowerer: Lowerer, receiver: ts.Expression, name: string):
   const additions = handleAdditions(lowerer);
   if (additions.grants.size === 0) return false;
   const cls = handleClassOf(lowerer, receiver);
-  return cls !== null && additions.grants.get(cls)?.has(name) === true;
+  return cls !== null && classMemberGranted(additions, cls, name);
+}
+
+/** Whether the census granted member `name` of `cls`: by name, or through a
+ * definition whose key can name any member (`*`), which opens every name a
+ * grant may open. */
+function classMemberGranted(additions: HandleAdditions, cls: string, name: string): boolean {
+  const names = additions.grants.get(cls);
+  if (names === undefined) return false;
+  if (names.has(name)) return true;
+  return names.has(ANY_MEMBER) && handleMemberGrantable(cls, name);
 }
 
 /** The nodes the own-property census above reads the type of: every
@@ -747,8 +798,21 @@ export function handlePropertyScanRoots(sourceFiles: readonly ts.SourceFile[]): 
           node.expression.name.text === "seal" ||
           node.expression.name.text === "freeze") &&
         node.arguments.nodes[0] !== undefined
-      )
+      ) {
         receiver(node.arguments.nodes[0]);
+        // A defineProperty key that is not a literal: the census reads its
+        // type for the names it can hold.
+        const key = node.arguments.nodes[1];
+        if (node.expression.name.text === "defineProperty" && key !== undefined) roots.push(key);
+        else if (
+          node.expression.name.text === "defineProperties" &&
+          key !== undefined &&
+          ts.isObjectLiteralExpression(key)
+        )
+          for (const prop of key.properties.nodes)
+            if (prop.name !== undefined && ts.isComputedPropertyName(prop.name))
+              roots.push(prop.name.expression);
+      }
       return true;
     });
   }
@@ -903,6 +967,36 @@ export function handleMemberGranted(
   return programHasJsSource(lowerer) && memberGranted(lowerer, receiver, name);
 }
 
+/** Whether the program's JavaScript may have given a handle of `cls` its own
+ * `name` member. The class-level form of `handleMemberGranted`, for a
+ * decision that knows the collection's kind from IR rather than from a
+ * source expression (the iterator slot adapter's native cursor). */
+export function collectionMemberGranted(
+  lowerer: Lowerer,
+  cls: "Map" | "Set",
+  name: string,
+): boolean {
+  if (!programHasJsSource(lowerer)) return false;
+  return classMemberGranted(handleAdditions(lowerer), cls, name);
+}
+
+/** Whether `access` reads a member the program's JavaScript may have given
+ * the collection handle it reads from (a Map or a Set, the two classes whose
+ * iteration members a fast path walks natively). Those folds read the native
+ * collection through the iteration primitives and never look the member up,
+ * so a granted receiver keeps the ordinary lowering, which dispatches the
+ * member through the handle's box and runs the program's own member. A name
+ * a grant never opens (Map and Set `has` and `keys`) keeps its loud refusal
+ * at the write instead. */
+export function shadowedCollectionMember(
+  lowerer: Lowerer,
+  access: ts.PropertyAccessExpression | ts.ElementAccessExpression,
+): boolean {
+  if (access.questionDotToken) return false;
+  const name = ts.isPropertyAccessExpression(access) ? access.name.text : literalKeyOf(access);
+  return name !== null && handleMemberGranted(lowerer, access.expression, name);
+}
+
 /** Refuses a typed implicit conversion of a handle whose class the program's
  * JavaScript granted the method the conversion would read: Node's
  * ToPrimitive reads the own property, which the typed lowering cannot see. */
@@ -915,8 +1009,7 @@ export function refuseShadowedImplicitReader(
 ): void {
   const cls = type.kind === "date" ? "Date" : type.kind === "regex" ? "RegExp" : null;
   if (!cls || !programHasJsSource(lowerer)) return;
-  const additions = handleAdditions(lowerer);
-  if (additions.grants.get(cls)?.has(name) !== true) return;
+  if (!classMemberGranted(handleAdditions(lowerer), cls, name)) return;
   lowerer.unsupported(
     "SC1090",
     node,

@@ -1,5 +1,8 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import ts5 from "typescript5";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it } from "vitest";
 import {
   jsxEmitPlan,
   decodeEntities,
@@ -8,10 +11,18 @@ import {
   jsxTextValue,
   lowerJsx,
 } from "./jsx-source.js";
+import { compile } from "../index.js";
 import * as ts from "./ts7/adapter.js";
 import { closeSourceParser, parseSourceFile } from "./ts7/source-parser-node.js";
 
 afterAll(() => closeSourceParser());
+
+const directories: string[] = [];
+
+afterEach(() => {
+  for (const directory of directories.splice(0))
+    rmSync(directory, { recursive: true, force: true });
+});
 
 /** Evaluates a program whose last statement is `result = ...`, with `h` and
  * `Fragment` recording the calls the JSX makes. */
@@ -219,11 +230,178 @@ describe("lowerJsx with the automatic runtime", () => {
     );
   });
 
+  it("passes the children of an empty spread with no stray separator", () => {
+    const source = `export {};\nresult = <div {...{}}>hi</div>;`;
+    const lowered = rewriteAutomatic(source, false);
+    expect(lowered).toContain(`_jsx("div", { children: "hi" })`);
+    expect(evaluateAutomatic(lowered)).toEqual({ kind: "jsx", args: ["div", { children: "hi" }] });
+    expect(rewriteAutomatic(source, true)).toContain(`_jsxDEV("div", { children: "hi" },`);
+  });
+
+  it("keeps a semicolon-less directive a directive", () => {
+    const lowered = rewriteAutomatic(`"use client"\nexport const a = <><b key="k" /></>;\n`, false);
+    expect(lowered).toBe(
+      `"use client";import { jsx as _jsx, Fragment as _Fragment } from "react/jsx-runtime"; \nexport const a = _jsx(_Fragment, { children: _jsx("b", {}, "k") });\n`,
+    );
+  });
+
   it("reads @jsxImportSource and @jsxRuntime", () => {
     const pragma = `/** @jsxImportSource preact */\nexport const a = <b />;\n`;
     expect(rewriteAutomatic(pragma, false)).toContain(`from "preact/jsx-runtime"`);
     const classic = `/** @jsxRuntime classic */\n/** @jsx h */\nexport const a = <b />;\n`;
     expect(rewriteAutomatic(classic, false)).toContain(`h("b", null)`);
+  });
+});
+
+describe("lowerJsx after a semicolon-less directive prologue", () => {
+  it("separates the import from a bare directive", () => {
+    const lowered = rewriteAutomatic(`"use strict"\nexport const a = <b />;\n`, false);
+    expect(lowered).toBe(
+      `"use strict";import { jsx as _jsx } from "react/jsx-runtime"; \nexport const a = _jsx("b", {});\n`,
+    );
+  });
+
+  it("separates the require from a bare directive in a CommonJS file", () => {
+    const source = `"use strict"\nexports.a = <b />;\n`;
+    const sf = parseSourceFile("/case.jsx", source, "jsx");
+    const plan = jsxEmitPlan({ jsx: "react-jsx" }, jsxPragmas(source));
+    expect(lowerJsx(sf, plan).text).toBe(
+      `"use strict";const { jsx: _jsx } = require("react/jsx-runtime"); \nexports.a = _jsx("b", {});\n`,
+    );
+  });
+
+  it("keeps every directive and every source line", () => {
+    const source = `"use strict"\n"use client"\nexport const a = <><b key="k" /></>;\n`;
+    const lowered = rewriteAutomatic(source, false);
+    expect(lowered).toBe(
+      `"use strict"\n"use client";import { jsx as _jsx, Fragment as _Fragment } from "react/jsx-runtime"; \nexport const a = _jsx(_Fragment, { children: _jsx("b", {}, "k") });\n`,
+    );
+    expect(lowered.split("\n").length).toBe(source.split("\n").length);
+  });
+
+  it("adds no separator to a directive that has its semicolon", () => {
+    const lowered = rewriteAutomatic(`"use client";\nexport const a = <b />;\n`, false);
+    expect(lowered).toBe(
+      `"use client";import { jsx as _jsx } from "react/jsx-runtime"; \nexport const a = _jsx("b", {});\n`,
+    );
+  });
+
+  it("makes both directives the file's first statements", () => {
+    for (const directive of [`"use client"`, `"use strict"`]) {
+      const lowered = rewriteAutomatic(`${directive}\nexport const a = <b />;\n`, false);
+      const sf = parseSourceFile("/case.tsx", lowered, "tsx");
+      const first = sf.statements.nodes[0];
+      expect(first !== undefined && ts.isExpressionStatement(first)).toBe(true);
+      expect(ts.isStringLiteral(first!.expression) && first!.expression.text).toBe(
+        directive.slice(1, -1),
+      );
+      // The inserted import is the second statement, on the directive's line.
+      const second = sf.statements.nodes[1];
+      expect(second !== undefined && ts.isImportDeclaration(second)).toBe(true);
+      expect(lowered.indexOf("import ")).toBeLessThan(lowered.indexOf("\n"));
+    }
+  });
+
+  it("separates the type helpers from a bare directive", () => {
+    const source = `"use client"\nexport const a = <button onClick={(e) => e} />;\n`;
+    const sf = parseSourceFile("/case.tsx", source, "tsx");
+    const plan = jsxEmitPlan({ jsx: "react-jsx" }, jsxPragmas(source));
+    const text = lowerJsx(sf, plan, (expression, helpers) =>
+      jsxSlotNeedsContext(expression) ? `${helpers.partial()}<Ctx>` : undefined,
+    ).text;
+    expect(text.startsWith(`"use client";type __jsx_partial<T> =`)).toBe(true);
+    expect(text.split("\n").length).toBe(source.split("\n").length);
+  });
+});
+
+/** A project whose automatic runtime is an ES module served under `#jsx`,
+ * with the extension the test file uses for its entry. */
+function runtimeProject(packageType: "module" | undefined, file: string, source: string): string {
+  const directory = mkdtempSync(join(tmpdir(), "scriptc-jsx-source-"));
+  directories.push(directory);
+  writeFileSync(
+    join(directory, "package.json"),
+    JSON.stringify({
+      ...(packageType === undefined ? {} : { type: packageType }),
+      imports: { "#jsx": "./runtime/index.ts", "#jsx/jsx-runtime": "./runtime/jsx-runtime.ts" },
+    }),
+  );
+  writeFileSync(
+    join(directory, "tsconfig.json"),
+    JSON.stringify({
+      compilerOptions: {
+        strict: true,
+        module: "nodenext",
+        jsx: "react-jsx",
+        jsxImportSource: "#jsx",
+        noEmit: true,
+      },
+    }),
+  );
+  mkdirSync(join(directory, "runtime"), { recursive: true });
+  writeFileSync(join(directory, "runtime", "package.json"), JSON.stringify({ type: "module" }));
+  writeFileSync(join(directory, "runtime", "index.ts"), "export const name = '#jsx';\n");
+  writeFileSync(
+    join(directory, "runtime", "jsx-runtime.ts"),
+    [
+      "export interface Props { [name: string]: unknown }",
+      "export interface Element { type: string | ((props: any) => Element); props: Props }",
+      "export const Fragment = '#fragment';",
+      "export function jsx(type: string | ((props: any) => Element), props: Props): Element {",
+      "  return { type, props };",
+      "}",
+      "export const jsxs = jsx;",
+      "export namespace JSX {",
+      "  export type Element = import('./jsx-runtime.js').Element;",
+      "  export interface ElementChildrenAttribute { children: {} }",
+      "  export interface IntrinsicElements { div: { children?: unknown; key?: unknown } }",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  const entry = join(directory, file);
+  writeFileSync(entry, source);
+  return entry;
+}
+
+/** Compiles the entry to IR and returns the codes of the diagnostics that
+ * failed it (none when it compiles). */
+async function compileFailures(entry: string): Promise<string[]> {
+  const outDir = join(entry, "..");
+  const result = await compile(entry, {
+    outDir,
+    outPath: join(outDir, "app.ir.json"),
+    outputKind: "ir",
+  });
+  return result.ok ? [] : result.diagnostics.map((d) => d.code);
+}
+
+describe("lowerJsx in the compiler", () => {
+  it("compiles an empty spread followed by children", async () => {
+    const entry = runtimeProject(
+      "module",
+      "app.tsx",
+      "const a = <div {...{}}>hi</div>;\nconsole.log(a);\n",
+    );
+    expect(await compileFailures(entry)).toEqual([]);
+  });
+
+  it("compiles a script-mode .tsx in a package with no type field", async () => {
+    const entry = runtimeProject(
+      undefined,
+      "app.tsx",
+      "const a = <div>hi</div>;\nconsole.log(a);\n",
+    );
+    expect(await compileFailures(entry)).toEqual([]);
+  });
+
+  it("compiles a .tsx whose directive prologue has no semicolons", async () => {
+    const entry = runtimeProject(
+      "module",
+      "app.tsx",
+      `"use client"\nconst a = <div>hi</div>;\nconsole.log(a);\n`,
+    );
+    expect(await compileFailures(entry)).toEqual([]);
   });
 });
 
@@ -248,6 +426,78 @@ describe("jsxPragmas", () => {
         "#!/usr/bin/env node\n/** @jsx h\n * @jsx g */\n// @jsxFrag F\n/* @jsxImportSource a */ /* @jsxImportSource b */\nconst x = 1; /** @jsx late */",
       ),
     ).toEqual({ jsx: "h", jsxImportSource: "b" });
+  });
+
+  it("ends a pragma value at the comment, not at its closing delimiter", () => {
+    expect(jsxPragmas("/** @jsxImportSource preact*/\nconst x = 1;")).toEqual({
+      jsxImportSource: "preact",
+    });
+    expect(jsxPragmas("/** @jsxRuntime automatic*/\nconst x = 1;")).toEqual({
+      jsxRuntime: "automatic",
+    });
+    expect(jsxPragmas("/* @jsx h*/\nconst x = 1;")).toEqual({ jsx: "h" });
+  });
+
+  it("treats an empty pragma value as absent", () => {
+    expect(jsxPragmas("/* @jsx */\nconst x = 1;")).toEqual({});
+    expect(jsxPragmas("/* @jsxImportSource */\nconst x = 1;")).toEqual({});
+    expect(jsxPragmas("/* @jsx */ /* @jsxRuntime *//* @jsxFrag */")).toEqual({});
+  });
+
+  it("ends a pragma's value at its own line in a multi-line comment", () => {
+    const source = "/**\n * @jsx\n * @jsxImportSource preact\n */\nconst x = 1;";
+    expect(jsxPragmas(source)).toEqual({ jsxImportSource: "preact" });
+    expect(jsxEmitPlan({ jsx: "react-jsx" }, jsxPragmas(source))).toEqual({
+      runtime: "automatic",
+      importSource: "preact",
+      development: false,
+    });
+    expect(jsxPragmas("/**\n * @jsx h\n * @jsxFrag F\n */\nconst x = 1;")).toEqual({
+      jsx: "h",
+      jsxFrag: "F",
+    });
+    expect(jsxEmitPlan({ jsx: "react" }, jsxPragmas("/**\n * @jsx\n */"))).toEqual({
+      runtime: "classic",
+      factory: "React.createElement",
+      fragment: "React.Fragment",
+    });
+    const lowered = rewriteAutomatic(
+      "/**\n * @jsx\n * @jsxImportSource preact\n */\nexport const a = <p />;\n",
+      false,
+    );
+    expect(lowered).toContain(`from "preact/jsx-runtime"`);
+  });
+
+  it("plans the automatic runtime's import source from a pragma that abuts the close", () => {
+    expect(jsxEmitPlan({ jsx: "react-jsx" }, jsxPragmas("/* @jsxImportSource preact*/"))).toEqual({
+      runtime: "automatic",
+      importSource: "preact",
+      development: false,
+    });
+    expect(jsxEmitPlan({ jsx: "react-jsx" }, jsxPragmas("/* @jsxRuntime automatic*/"))).toEqual({
+      runtime: "automatic",
+      importSource: "react",
+      development: false,
+    });
+    const classic = jsxEmitPlan({ jsx: "react-jsx" }, jsxPragmas("/* @jsxRuntime classic*/"));
+    expect(classic.runtime).toBe("classic");
+  });
+
+  it("keeps the default factory when a pragma value is empty", () => {
+    expect(jsxEmitPlan({ jsx: "react" }, jsxPragmas("/* @jsx */"))).toEqual({
+      runtime: "classic",
+      factory: "React.createElement",
+      fragment: "React.Fragment",
+    });
+  });
+
+  it("imports the runtime module a pragma names when its value abuts the close", () => {
+    const lowered = rewriteAutomatic(
+      "/* @jsxImportSource preact*/\nexport const a = <p />;\n",
+      false,
+    );
+    expect(lowered).toContain(`from "preact/jsx-runtime"`);
+    expect(lowered).not.toContain(`"react/jsx-runtime"`);
   });
 });
 

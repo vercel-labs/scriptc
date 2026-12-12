@@ -43,6 +43,7 @@ import { builtinModules } from "node:module";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import * as ts from "./ts7/adapter.js";
+import { opensWithUseStrict } from "./directive-prologue.js";
 import { withoutParenthesesTypeWrappers } from "./outer-expressions.js";
 import { padded } from "./define-branches.js";
 import { InternalCompilerError } from "../errors.js";
@@ -228,7 +229,6 @@ import { jsInferenceEnabled } from "./js-inference.js";
 import { inferredJsDiagnosticSuppressed } from "./inferred-js-diagnostics.js";
 import {
   containsJsx,
-  firstJsx,
   jsxEmitName,
   jsxEmitPlan,
   jsxPragmas,
@@ -1667,32 +1667,22 @@ function moduleSpecifierKind7(specifier: ts.StringLiteralLike): "import" | "requ
 }
 
 /** The program's files with JSX, lowered with the project's jsx settings
- * and each file's pragmas, or the refusal of a setting that emits no calls.
- * TypeScript files (.ts, .mts, .cts) cannot hold JSX; without a jsx setting
- * the checker already rejects any JSX (TS17004). */
+ * and each file's pragmas. A setting that leaves JSX to another transform
+ * (`preserve`, `react-native`) lowers it with the runtime the file's
+ * settings name, which is the classic factory unless an import source
+ * selects the automatic runtime. TypeScript files (.ts, .mts, .cts) cannot
+ * hold JSX; without a jsx setting the checker already rejects any JSX
+ * (TS17004). */
 function lowerProgramJsx7(
   program: ts.Program,
   options: ts.Ts7CompilerOptions,
-): { sources: Map<string, LoweredJsx>; refusal: ScrDiagnostic | null } {
+): Map<string, LoweredJsx> {
   const sources = new Map<string, LoweredJsx>();
   const mode = jsxEmitName(options.jsx as string | number | undefined);
-  if (mode === undefined) return { sources, refusal: null };
+  if (mode === undefined) return sources;
   const contextTypes = jsxContextTypes7(program);
   for (const sf of program.getImplementationSourceFiles()) {
     if (sf.isDeclarationFile || /\.[mc]?ts$/.test(sf.fileName) || !containsJsx(sf)) continue;
-    const at = firstJsx(sf)!;
-    const loc = { file: sf.fileName, start: ts.tokenStartOfNode(at), end: at.end };
-    if (mode === "preserve" || mode === "react-native") {
-      return {
-        sources,
-        refusal: {
-          code: "SC1090",
-          message: `JSX with "jsx": "${mode}" is not supported: that setting keeps JSX in the output instead of lowering it to calls`,
-          loc,
-          hint: 'set "jsx" to "react", "react-jsx" or "react-jsxdev" in the project tsconfig',
-        },
-      };
-    }
     const plan = jsxEmitPlan(
       {
         jsx: mode,
@@ -1705,7 +1695,7 @@ function lowerProgramJsx7(
     );
     sources.set(sf.fileName, lowerJsx(sf, plan, contextTypes));
   }
-  return { sources, refusal: null };
+  return sources;
 }
 
 /** The constraint the rewrite places on a JSX slot expression that needs
@@ -2272,12 +2262,10 @@ function loadProgram7(
     }
     // JSX: the program above checks the files as written; the program the
     // lowering compiles holds them with their JSX lowered.
-    const jsx = lowerProgramJsx7(program, options);
+    const jsxSources = lowerProgramJsx7(program, options);
     let tscWorld: LoadResult["tscWorld"];
     const declBoundaryNotes: ScrDiagnostic[] = [];
-    if (jsx.refusal !== null) {
-      config.diags.push(jsx.refusal);
-    } else if (jsx.sources.size > 0) {
+    if (jsxSources.size > 0) {
       const original = program;
       // The project world must read the original text too, so it is built
       // before the rewritten files are served, and only when it is needed.
@@ -2288,7 +2276,7 @@ function loadProgram7(
         diagnostics: () => diagnostics,
         projectWorld: errors ? host.createProgram(programRoots, options, false, lineage) : null,
       };
-      for (const [file, lowered] of jsx.sources) host.addVirtualFile(file, lowered.text);
+      for (const [file, lowered] of jsxSources) host.addVirtualFile(file, lowered.text);
       program = host.createProgram([...programRoots, overridesDtsPath()], options, false, lineage);
     } else if (projector !== undefined) {
       // The declaration-typed boundary: user files typed from package
@@ -2354,7 +2342,7 @@ function loadProgram7(
     // tsc gate keeps reading the files as written. loadProgram resets the
     // overlay registry before the lowering world's load.
     const overlayOriginals = new Map<string, string | null>();
-    if (overlayer !== undefined && jsx.refusal === null) {
+    if (overlayer !== undefined) {
       // Rounds: structural rewrites, then the typed overlay of the rebuilt
       // program (shape-inference/index.ts).
       const timeShapes = process.env["SCRIPTC_DEBUG_SHAPE_TIME"] !== undefined;
@@ -2532,9 +2520,9 @@ function loadProgram7(
       },
       externalTypes,
       externalTypeSpecifiersByFile,
-      ...(tscWorld === undefined ? {} : { jsxSources: jsx.sources }),
+      ...(tscWorld === undefined ? {} : { jsxSources }),
       ...(tscWorld === undefined ? {} : { tscWorld }),
-      ...(tscWorld === undefined || jsx.sources.size === 0
+      ...(tscWorld === undefined || jsxSources.size === 0
         ? {}
         : { jsxGateWorld: () => tscWorld.program }),
       projectWorld: () =>
@@ -5166,13 +5154,21 @@ export function isCjsJsFile(sf: ts.SourceFile, program?: ts.Program): boolean {
   return isCjsJsFile7(sf, program);
 }
 
+/** Prologue answers per statement list, read once per list: answering walks
+ * the comments in front of the directive (getText()), and one file-level
+ * prologue is asked about for every unresolved write in its scope. Keys are
+ * per-parse statement lists, so an entry dies with its AST. */
+const strictPrologueAnswers = new WeakMap<readonly ts.Statement[], boolean>();
+
+/** Whether a statement list opens with a "use strict" directive, from the
+ * literal's source text — the same rule the early-error pass applies, so the
+ * lowering and the preflight agree on a scope's strictness. */
 function hasUseStrictDirective(statements: readonly ts.Statement[]): boolean {
-  for (const statement of statements) {
-    if (!ts.isExpressionStatement(statement) || !ts.isStringLiteral(statement.expression))
-      return false;
-    if (statement.expression.text === "use strict") return true;
-  }
-  return false;
+  const known = strictPrologueAnswers.get(statements);
+  if (known !== undefined) return known;
+  const answer = opensWithUseStrict(statements);
+  strictPrologueAnswers.set(statements, answer);
+  return answer;
 }
 
 /** Whether `node` runs in strict mode code: inside a class body, a function

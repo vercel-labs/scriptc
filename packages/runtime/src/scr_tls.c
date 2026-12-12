@@ -7338,9 +7338,12 @@ static ScrNetSocket *scr_tls_connect_plain(double port, ScrStr *host /*borrowed,
     cb = NULL; /* the socket owns the connect listener, even when the dial failed */
     if (dial_addr) scr_str_release(dial_addr);
   }
-  /* A rejected dial port throws inside scr_net_connect and answers no socket;
-   * stop here rather than construct a TLS transport over a null one. */
-  if (s == NULL) goto fail;
+  if (s == NULL) {
+    /* A rejected dial port throws inside scr_net_connect and answers no
+     * socket; the shared exit releases every option this call still owns
+     * (the dial released the connect callback it took) before returning. */
+    goto fail;
+  }
   ScrTlsCli *cli = scr_tls_cli_new2(verify_host, reject, scr_tls_ca_data(ca),
                                      ca != NULL ? ca->len : 0, scr_tls_crl_data(crl),
                                      crl != NULL ? crl->len : 0, !reject);

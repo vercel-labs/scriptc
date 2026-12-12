@@ -7,16 +7,7 @@ contract-int32-escapes.ts:6:20 - error SC7003: the Int32 contract on 'x' cannot 
 
   hint: wrap it in a function that takes a number and passes `x | 0`
 
-contract-int32-escapes.ts:11:9 - error SC7003: the Int32 contract on 'Box.size' cannot be checked: instances of the class reach dynamic code (any or unknown casts) where a store to the field is not checked
-
-  10 | class Box {
-  11 |   size: Int32 = 0;
-     |         ^~~~~
-  12 | }
-
-  hint: keep instances of this class out of any-typed values, or remove Int32
-
-contract-int32-escapes.ts:16:1 - error SC7002: the value stored into 'Box.size' (Int32) is not provably an int32: 'loose.size = 0.5'
+contract-int32-escapes.ts:16:1 - error SC7003: the Int32 contract on 'Box.size' cannot be checked: a store to the field through a dynamic value is not checked: its value is not provably an int32
 
   15 | const loose: any = box;
   16 | loose.size = 0.5;

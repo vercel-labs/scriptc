@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { installBytes } from "../library/cache-primitives.js";
-import { emitNativeArtifact } from "./native-codegen.js";
+import { emitNativeArtifact, nativeProgramOptimizationLevel } from "./native-codegen.js";
 import { linkNativeExecutable } from "./linker.js";
 import type { NativeLinkFeatures } from "./native-link-info.js";
 import { isZigDriver, type CcDriver } from "./native/driver.js";
@@ -58,6 +58,10 @@ export function libraryArchiveFeatures(options: LibArchiveOptions): NativeLinkFe
     // the SCR_FN_MEMBER_PROPS builds of scr_json.c and scr_dyn_invoke.c, the
     // same pair the executable lane links.
     ...(options.fnMemberProps === true ? { fnMemberProps: true } : {}),
+    // A JavaScript source that converts a primitive with Object() builds the
+    // wrapper through scr_js_wrapper_to_object; leaving the gate off drops
+    // scr_js_wrapper.c from the archive and the embedder's link fails on it.
+    ...(options.primitiveWrapper === true ? { primitiveWrapper: true } : {}),
     dc: false,
     dynAsync: false,
     events: false,
@@ -125,7 +129,7 @@ export async function compilePackedLibrary(
         llvm: await readFile(options.cPath, "utf8"),
         sourcePath: options.cPath,
         outputKind: "obj",
-        optimization: optimization === "dev" ? "0" : "2",
+        optimization: nativeProgramOptimizationLevel(optimization),
         target,
       });
       await mkdir(dirname(options.outPath), { recursive: true });
@@ -176,7 +180,7 @@ export async function compilePackedLibrary(
           llvm: source,
           sourcePath: options.cPath,
           outputKind: "obj",
-          optimization: optimization === "dev" ? "0" : "2",
+          optimization: nativeProgramOptimizationLevel(optimization),
           target,
         });
         return outputPath;

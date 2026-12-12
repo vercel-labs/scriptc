@@ -178,6 +178,21 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     lowererFields: ["compressionStreams"],
   },
   {
+    name: "dynamic-prototype-reflection",
+    file: `${SRC}/frontend/lowering/lowerer.ts`,
+    symbol: "reflectsDynamicPrototypes",
+    source: "types",
+    scope: "program",
+    setBy:
+      "a `.prototype` member access whose receiver's type is `any` or `unknown` in a program source",
+    gates:
+      "every materialized class prototype view: it holds the class's constructor, declared methods and accessors instead of only the methods the program was seen to access",
+    narrower:
+      "the class the dynamic constructor value denotes: the view materializes on the reflection, but lowering does not know which class a boxed constructor holds, so the switch is program-wide; a class-value tag carried to the reflection would narrow it to the classes it can reach",
+    tracked: null,
+    lowererFields: ["dynamicPrototypeReflectionCache"],
+  },
+  {
     name: "reads-node-object-value",
     file: `${SRC}/frontend/lowering/node-value-reads.ts`,
     symbol: "programReadsGlobalValue",
@@ -269,6 +284,20 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     lowererFields: ["socketEncodingReachable"],
   },
   {
+    name: "stdin-encoding-reachable",
+    file: `${SRC}/frontend/lowering/builtins/process.ts`,
+    symbol: "stdinEncodingReachable",
+    source: "symbols",
+    scope: "program",
+    setBy:
+      "a `setEncoding` call whose receiver resolves to process.stdin (spelled, imported, or a const alias)",
+    gates:
+      "the chunk type of every inline, unannotated process.stdin `data` listener: `Buffer | string` checked-dynamic instead of Buffer",
+    narrower: "the listener's own stream, which is always the one process.stdin",
+    tracked: null,
+    lowererFields: ["stdinEncodingReachable"],
+  },
+  {
     name: "unix-listen-reachable",
     file: `${SRC}/frontend/lowering/lower-server.ts`,
     symbol: "unixListenReachable",
@@ -293,6 +322,19 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     narrower: "none wanted: a closed-world fact about two host members",
     tracked: "designs/host-patching",
     lowererFields: ["patchesStdio"],
+  },
+  {
+    name: "patches-hrtime",
+    file: `${SRC}/frontend/lowering/builtins/process.ts`,
+    symbol: "programPatchesHrtime",
+    source: "symbols",
+    scope: "program",
+    setBy: "an assignment to or delete of `process.hrtime` or `process.hrtime.bigint`",
+    gates:
+      "a direct `process.hrtime.bigint()` call site lowers to the typed builtin; when set, every such site takes the dynamic call so a replacement is honoured",
+    narrower: "none wanted: a closed-world fact about two host members",
+    tracked: "designs/host-patching",
+    lowererFields: ["patchesHrtime"],
   },
   {
     name: "reads-exit-code",
@@ -390,6 +432,21 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
       "method calls and instanceof on instances of those classes test at run time whether the instance's prototype was replaced (after one global test), and take the checked-dynamic call or prototype walk when it was",
     narrower:
       "the instances that reach the call, by value flow; what is left is the run-time test on the instance",
+    tracked: null,
+    lowererFields: [],
+  },
+  {
+    name: "instance-defined-accessors",
+    file: `${SRC}/frontend/lowering/class-method-mutations.ts`,
+    symbol: "collectClassMethodMutations",
+    source: "types",
+    scope: "program",
+    setBy:
+      "an Object.defineProperty, Object.defineProperties or Reflect.defineProperty call with a literal or literal-typed key naming an accessor of the receiver's class, or one whose receiver type or key bounds nothing (`any`, `unknown`, a type parameter, a plain `string`), which marks the name for every class",
+    gates:
+      "reads and writes of that accessor name on class instances consult the instance's own property first (a dyn.hasOwn read, and the property bag's own descriptor before the setter) instead of calling the class getter or setter directly, as Node's [[Get]] and [[Set]] do",
+    narrower:
+      "the receiver's class and the definition site's value flow; a definition through an untyped receiver or an unnameable key guards every class that declares an accessor",
     tracked: null,
     lowererFields: [],
   },
@@ -807,6 +864,12 @@ const decides = (site: string, count: number, fact: string): ProgramScan =>
 
 export const PROGRAM_SCANS: readonly ProgramScan[] = [
   scan(
+    "frontend/lowering/lower-calls.ts#membersWithReceiverReadingValues",
+    1,
+    "discovery",
+    "every member name whose stored function values can read their call receiver (a method, a non-arrow function spelling `this`, a reference, including one assigned after construction through a property or a const-keyed element access, under a plain, literal or constant-computed key the checker can name), which decides whether a call through that field name keeps the checked union dispatch; a computed key the checker cannot name can carry any member, and keeps the checked dispatch for every name; one pass, cached per lowering pass",
+  ),
+  scan(
     "frontend/program.ts#voidCallResultReadDiags7",
     1,
     "discovery",
@@ -874,6 +937,7 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
   ),
   decides("frontend/lowering/builtins/process.ts#programReadsExitCode", 1, "reads-exit-code"),
   decides("frontend/lowering/builtins/process.ts#programPatchesStdio", 1, "patches-stdio"),
+  decides("frontend/lowering/builtins/process.ts#programPatchesHrtime", 1, "patches-hrtime"),
   scan(
     "frontend/lowering/builtins/process.ts#programMentionsVersions",
     2,
@@ -1063,6 +1127,11 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     "socket-encoding-reachable",
   ),
   decides("frontend/lowering/lower-server.ts#unixListenReachable", 2, "unix-listen-reachable"),
+  decides(
+    "frontend/lowering/builtins/process.ts#stdinEncodingReachable",
+    2,
+    "stdin-encoding-reachable",
+  ),
   scan(
     "frontend/lowering/lower-shared-modules.ts#sharedModulePlans",
     1,

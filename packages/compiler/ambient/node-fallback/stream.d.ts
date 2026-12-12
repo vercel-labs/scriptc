@@ -214,6 +214,7 @@ declare module "stream" {
      * onto the option-callback slots). */
     _read(size: number): void;
     _destroy(error: Error | null, callback: (error?: Error | null) => void): void;
+    _construct?(callback: (error?: Error | null) => void): void;
     [Symbol.asyncIterator](): AsyncIterableIterator<any>;
     iterator(options?: { destroyOnReturn?: boolean }): AsyncIterableIterator<any>;
     /* compose(this, stage), destroyed when options.signal aborts. */
@@ -381,6 +382,7 @@ declare module "stream" {
     ): void;
     _final(callback: (error?: Error | null) => void): void;
     _destroy(error: Error | null, callback: (error?: Error | null) => void): void;
+    _construct?(callback: (error?: Error | null) => void): void;
     write(chunk: Buffer | string, callback?: (error?: Error | null) => void): boolean;
     write(
       chunk: Buffer | string,

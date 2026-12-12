@@ -42,8 +42,8 @@ export type DiagnosticCategory =
  *  - preflight: before lowering (type checking, configuration, module graph)
  *  - reached: code the entry path reaches (fails a build)
  *  - unreached: code nothing on the entry path reaches (cannot fail a build)
- *  - deferred: a JavaScript statement that compiles to a throw of this
- *    diagnostic when it executes */
+ *  - deferred: a statement that compiles to a throw of this diagnostic, so it
+ *    reports only if it executes */
 export type DiagnosticScope = "preflight" | "reached" | "unreached" | "deferred";
 
 export interface SourcePosition {
@@ -372,6 +372,12 @@ export function categoryOf(diag: ScrDiagnostic): DiagnosticCategory {
   if (code === "SC0001") return diag.typeWorld === true ? "environment" : "invalid-source";
   if (code === "SC0003") return "invalid-source";
   if (code === "SC0002" || code === "SC0004" || code === "SC0016") return "environment";
+  // SC0005–SC0015 are the parser's early errors (duplicate lexical
+  // declarations, a private name used outside its class, 'await' used as an
+  // identifier in a keyword-await context, a strict-mode assignment to
+  // 'eval'/'arguments'): the source text itself is wrong, so there is
+  // nothing for scriptc to compile yet.
+  if (/^SC00(?:0[5-9]|1[0-5])$/.test(code)) return "invalid-source";
   if (/^SC[35]\d{3}$/.test(code)) return "environment";
   if (code === "SC8004" || code === "SC8005" || code === "SC8012") return "environment";
   if (isTypePatchCode(code)) return "environment";
@@ -491,12 +497,15 @@ export function locateDiagnostic(
   const end = locator.position(diag.loc.file, diag.loc.end);
   // What a source shadow inserted into the diagnostic's lines is not part
   // of the columns: they are the file's as written (ScrDiagnostic.inserted).
+  // Each end's line start is read once, from the column before any insertion
+  // is subtracted: the loop below mutates `pos.column`, so computing the
+  // start inside it would shift it rightward for the next insertion.
+  const ends = [
+    { pos: start, offset: diag.loc.start, lineStart: diag.loc.start - (start.column - 1) },
+    { pos: end, offset: diag.loc.end, lineStart: diag.loc.end - (end.column - 1) },
+  ] as const;
   for (const [at, length] of diag.inserted ?? []) {
-    for (const [pos, offset] of [
-      [start, diag.loc.start],
-      [end, diag.loc.end],
-    ] as const) {
-      const lineStart = offset - (pos.column - 1);
+    for (const { pos, offset, lineStart } of ends) {
       if (at >= lineStart && at < offset) pos.column -= Math.min(length, offset - at);
     }
   }
@@ -599,7 +608,8 @@ export function comparePositions(a: SourcePosition, b: SourcePosition): number {
 
 /** The versioned machine-readable form of a build's outcome
  * (`scriptc build --print=diagnostics`). Build diagnostics are all reached
- * (or preflight) errors; divergence warnings ride along on success. */
+ * (or preflight) errors; the warnings of a build that succeeds ride along,
+ * and the statements deferred to run time (SC6015) keep the deferred scope. */
 export function buildEnvelope(opts: {
   compilerVersion: string;
   entry: string;
@@ -626,7 +636,11 @@ export function buildEnvelope(opts: {
     opts.diagnostics.filter((d) => !preflight.includes(d)),
     "reached",
   );
-  add(opts.warnings ?? [], "reached");
+  add(opts.warnings?.filter((d) => d.code !== "SC6015") ?? [], "reached");
+  // A statement deferred to run time (SC6015) throws only when it runs, so it
+  // keeps the deferred scope the coverage envelope gives it, along with the
+  // `startup` flag of module top-level code.
+  add(opts.warnings?.filter((d) => d.code === "SC6015") ?? [], "deferred");
   return {
     schema: DIAGNOSTICS_SCHEMA,
     schemaVersion: DIAGNOSTICS_SCHEMA_VERSION,

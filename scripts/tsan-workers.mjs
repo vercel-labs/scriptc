@@ -42,11 +42,16 @@ function directiveHead(file) {
   return readFileSync(file, "utf8").split("\n", 2);
 }
 
-/** The runtime packs answer `Intl` through ICU only on Linux x64 in this
- * slice; every other lane skips a `// @requires-icu` program instead of
- * failing it on the compiler's SC3002 refusal (differential.test.ts). */
+/** The runtime packs answer `Intl` through ICU on Linux x64 and on macOS
+ * arm64/x64: both build the pinned ICU release into the pack, so the host's
+ * own ICU — its version or its major — does not matter. Every other lane
+ * skips a `// @requires-icu` program instead of failing it on the compiler's
+ * SC3002 refusal (differential.test.ts). */
 export function icuAvailable(platform = process.platform, arch = process.arch) {
-  return platform === "linux" && arch === "x64";
+  return (
+    (platform === "linux" && arch === "x64") ||
+    (platform === "darwin" && (arch === "arm64" || arch === "x64"))
+  );
 }
 
 /** Whether a corpus program's source asks for ICU through its directive

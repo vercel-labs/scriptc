@@ -36,5 +36,8 @@
     { "chapter": "test", "symbols": ["'tracing:node.test:start'", "'tracing:node.test:end'", "'tracing:node.test:error'"], "status": "supported", "evidence": ["tests/fixtures/node-test/cases/tracing-channels.ts", "tests/harness/node-test.test.ts"] },
     { "chapter": "test", "parent": "Test instrumentation and OpenTelemetry", "signatures": ["Context propagation with `bindStore()`"], "status": "not-applicable" },
     { "chapter": "test", "symbols": ["mock.property"], "status": "not-implemented", "reason": "mock.property returns a Proxy over the target object, with the access-tracking context behind its .mock member; scriptc lowers new Proxy(...) only in the compiler, and the runner has no native proxy construction to build that view." },
-    { "chapter": "test", "symbols": ["MockPropertyContext"], "status": "not-implemented", "reason": "mock.property returns a Proxy over the target object, with the access-tracking context behind its .mock member; scriptc lowers new Proxy(...) only in the compiler, and the runner has no native proxy construction to build that view." }
+    { "chapter": "test", "symbols": ["MockPropertyContext"], "status": "not-implemented", "reason": "mock.property returns a Proxy over the target object, with the access-tracking context behind its .mock member; scriptc lowers new Proxy(...) only in the compiler, and the runner has no native proxy construction to build that view." },
+    { "chapter": "test", "parent": "Class: `MockPropertyContext`", "signatures": ["`ctx.mockImplementation(value)`"], "status": "not-implemented"},
+    { "chapter": "test", "parent": "Class: `MockPropertyContext`", "signatures": ["`ctx.mockImplementationOnce(value[, onAccess])`"], "status": "not-implemented"},
+    { "chapter": "test", "signatures": ["`assert.register(name, fn)`"], "status": "partial", "evidence": ["tests/fixtures/node-test/cases/assert-register.ts", "tests/harness/node-test.test.ts"]}
 ]

@@ -10,6 +10,7 @@ import {
   nearestInvalidPackageJsonPath,
   projectDtsRuntimeSibling,
   resolveBareModule,
+  resolveExports,
   rememberProjectTypes,
   rememberedProjectTypes,
   resolveInTypeRoots,
@@ -544,4 +545,34 @@ test("a project package-imports target with a declaration twin answers the runti
     clearResolveCaches();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+const RUNTIME_EXPORT_CONDITIONS = new Set(["import", "node", "default"]);
+
+test("an exports pattern tie goes to the longer key, as Node's PATTERN_KEY_COMPARE says", () => {
+  // "./foo.mjs" matches both "./*" and "./*.mjs": the equal literal prefix
+  // ("./") breaks toward the longer key, so the .mjs pattern's target wins.
+  const shorterFirst = { "./*": "./fallback/*.js", "./*.mjs": "./esm/*.mjs" };
+  const longerFirst = { "./*.mjs": "./esm/*.mjs", "./*": "./fallback/*.js" };
+  expect(resolveExports(shorterFirst, "./foo.mjs", RUNTIME_EXPORT_CONDITIONS)).toBe(
+    "./esm/foo.mjs",
+  );
+  expect(resolveExports(longerFirst, "./foo.mjs", RUNTIME_EXPORT_CONDITIONS)).toBe("./esm/foo.mjs");
+  // The tie only breaks after the literal prefix: a longer key behind a
+  // shorter prefix still loses to the deeper prefix.
+  expect(
+    resolveExports(
+      { "./*": "./fallback/*", "./lib/*.js": "./lib/*.js" },
+      "./lib/a.js",
+      RUNTIME_EXPORT_CONDITIONS,
+    ),
+  ).toBe("./lib/a.js");
+});
+
+test("an exports key with more than one '*' is not a pattern", () => {
+  // Node's PATTERN_KEY_COMPARE ignores a key whose last '*' is not its first,
+  // so "./a/*" takes the "./*" pattern instead of the "./*/*" key.
+  const exports = { "./*/*": "./deep/*", "./*": "./fallback/*" };
+  expect(resolveExports(exports, "./a/*", RUNTIME_EXPORT_CONDITIONS)).toBe("./fallback/a/*");
+  expect(resolveExports({ "./*/*": "./deep/*" }, "./a/*", RUNTIME_EXPORT_CONDITIONS)).toBeNull();
 });

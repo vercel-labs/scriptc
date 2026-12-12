@@ -332,6 +332,12 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "fetch.headersGet",
   "fetch.headersHas",
   "fetch.headersForEach",
+  "fetch.headersGetStr",
+  "fetch.headersHasStr",
+  "fetch.headersSetStr",
+  "fetch.headersAppendStr",
+  "fetch.headersDeleteStr",
+  "fetch.headersForEachTyped",
   // Response.blob() is a body collector like the siblings above: a receiver
   // that is not a fetch response throws "Illegal invocation" before its
   // promise exists.
@@ -1420,6 +1426,7 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   "dyn.bagGet",
   "dyn.bagSet",
   "dyn.defineProperty",
+  "dyn.reflectDefineProperty",
   // The same operations for a descriptor built by an expression; they throw
   // the same TypeErrors, and a getter on the descriptor can throw.
   "dyn.definePropsShapes",

@@ -313,9 +313,15 @@ test("a fractional literal keeps the double route", async () => {
 test("a clamped element rounds and clamps the lanes", async () => {
   const llvm = await emittedLlvm("store-clamp", STORE_SOURCE, { plan: "store" });
   const fn = body(llvm, "sc_bf_clamp");
-  expect(fn).toMatch(/fcmp ogt <4 x double> [^,]+, splat \(double 0\.0\)/);
-  expect(fn).toMatch(/fcmp oge <4 x double> [^,]+, splat \(double 255\.0\)/);
-  expect(fn).toMatch(/fadd <4 x double> [^,]+, splat \(double 4503599627370496\.0\)/);
+  expect(fn).toMatch(/insertelement <4 x double> poison, double 0\.0, i32 0/);
+  expect(fn).toMatch(/insertelement <4 x double> poison, double 255\.0, i32 0/);
+  expect(fn).toMatch(
+    /call <4 x double> @llvm\.maximumnum\.v4f64\(<4 x double> [^,]+, <4 x double> %\w+\)/,
+  );
+  expect(fn).toMatch(
+    /call <4 x double> @llvm\.minnum\.v4f64\(<4 x double> [^,]+, <4 x double> %\w+\)/,
+  );
+  expect(fn).toMatch(/call <4 x double> @llvm\.roundeven\.v4f64\(<4 x double> %\w+\)/);
   expect(fn).toMatch(/fptoui <4 x double> [^ ]+ to <4 x i32>/);
   expect(fn).toMatch(/trunc <4 x i32> [^ ]+ to <4 x i8>/);
 });

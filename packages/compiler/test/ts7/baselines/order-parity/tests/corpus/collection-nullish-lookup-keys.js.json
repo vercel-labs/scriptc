@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/collection-nullish-lookup-keys.js"
+ ],
+ "diags": []
+}

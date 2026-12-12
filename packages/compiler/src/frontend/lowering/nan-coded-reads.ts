@@ -168,8 +168,11 @@ const NUMERIC_COMPOUND = new Set<ts.SyntaxKind>([
   ts.SyntaxKind.GreaterThanGreaterThanGreaterThanEqualsToken,
 ]);
 
-/** `Math` functions convert every argument with ToNumber. */
-const MATH_INTEGER_RESULTS = new Set(["imul", "clz32", "sign"]);
+/** `Math` functions that convert every argument with ToNumber and answer an
+ * integer for every input, NaN included (`Math.imul(NaN, 1)` is 0 and
+ * `Math.clz32(NaN)` is 32). `Math.sign` is not one of them: `Math.sign(NaN)`
+ * is NaN. */
+const MATH_INTEGER_RESULTS = new Set(["imul", "clz32"]);
 
 function isLoopOrIf(node: ts.Node): boolean {
   return (

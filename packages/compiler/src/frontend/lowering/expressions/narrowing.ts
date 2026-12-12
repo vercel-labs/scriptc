@@ -72,7 +72,6 @@ import { nodeThrowExpr, strLit, varRef } from "../../../ir/build.js";
 import { throwTypeError } from "../primitive-throws.js";
 import { InternalCompilerError } from "../../../errors.js";
 import {
-  hasClassPayload,
   runtimeOptionalAssertionErases,
   runtimeOptionalLocalOf,
   runtimeOptionalUseOf,
@@ -2395,7 +2394,7 @@ function castWhere(lowerer: Lowerer, loc: SrcLoc): string {
  * type cannot have, before any branch of the lowering runs, so the warning
  * covers the erased form (`arr as unknown as Row` is pure typing here) as
  * well as the checked one. */
-function noteDoubleAssertionWarning(
+export function noteDoubleAssertionWarning(
   lowerer: Lowerer,
   expr: ts.AsExpression | ts.TypeAssertion,
 ): void {
@@ -2617,21 +2616,12 @@ export function lowerAsExpression(
       // undefined arm stays undefined, as in Node.
       if (classInstanceOrAbsent(lowerer, inner.type) && lowerer.classImplementedProtocol(targetTs0))
         return lowerer.coerceInto(expr, inner, DYN);
-      const sourceShape =
-        inner.type.kind === "record" ? lowerer.shapes.get(inner.type.shapeId) : undefined;
-      if (
-        hasClassPayload(lowerer, inner.type) ||
-        (sourceShape && shapeHasAccessorSlots(sourceShape))
-      ) {
-        lowerer.unsupported(
-          "SC1090",
-          expr,
-          "opaque structural views of classes or accessor records (name the property's concrete type to retain native accessor dispatch)",
-        );
-      }
       const boxed = lowerer.coerceInto(expr, inner, DYN);
       // Only references box live; a scalar or unit source (`value as
-      // unknown as View`) is an ordinary snapshot.
+      // unknown as View`) is an ordinary snapshot. A class instance boxes
+      // live too: the view denotes the instance, so its fields, accessors
+      // and methods answer through the class, and an assignment through the
+      // view runs the setter.
       const seen = new Set<string>();
       const live = (type: IrType): boolean => {
         if (
@@ -2982,6 +2972,19 @@ function checkedUndefinedCast(
  * a value another holder may still reference keeps one identity with it
  * (adoptingCast); only a source nothing else can hold (freshDynSource)
  * converts outright, which keeps the fused `JSON.parse(text) as T`. */
+/** The value a cast from a dynamic value produces: the checked conversion,
+ * adopting a source another holder can still reach (checkedDynCast). The
+ * lenient binding's fit probe stores this value, so its reads see the
+ * source's live state rather than a snapshot. */
+export function dynCastValue(
+  lowerer: Lowerer,
+  expr: ts.AsExpression | ts.TypeAssertion,
+  inner: IrExpr,
+  target: IrType,
+): IrExpr {
+  return checkedDynCast(lowerer, expr, inner, target);
+}
+
 function checkedDynCast(
   lowerer: Lowerer,
   expr: ts.AsExpression | ts.TypeAssertion,
@@ -3143,7 +3146,7 @@ function resultOnlyRead(lowerer: Lowerer, expr: ts.AsExpression | ts.TypeAsserti
  * runtime delivers once and the program reads at this site only (`workerData`
  * read nowhere else; the parameter of the program's one `"message"`
  * listener, read nowhere else in it). Anything else is adopted. */
-function freshDynSource(
+export function freshDynSource(
   lowerer: Lowerer,
   expr: ts.AsExpression | ts.TypeAssertion,
   inner: IrExpr,

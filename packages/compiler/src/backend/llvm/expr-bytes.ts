@@ -105,12 +105,17 @@ export function emitBytesIndex(
   expr?: IrExpr,
   skipInvalid?: string,
   inBounds = false,
+  wideExact?: string | null,
 ): string {
   const B = host.B;
   const index = value.name;
   // The exact integer, or a wide view that always equals the double (such
-  // as `i + 1` of a speculated counter).
-  const exact = alwaysExactInteger(host, value, exactInteger(host, value, expr));
+  // as `i + 1` of a speculated counter). A caller that already computed the
+  // wide form for the same value passes it instead of converting twice.
+  const exact =
+    wideExact !== undefined
+      ? wideExact
+      : alwaysExactInteger(host, value, exactInteger(host, value, expr));
   if (inBounds && exact !== null) {
     if (host.sizeType === "i64") return exact;
     const narrow = B.tmp();
@@ -345,14 +350,22 @@ function emitScopedBytesGet(
   owned: boolean,
 ): LlValue {
   const B = host.B;
-  // Any invalid index traps (the array runtime's discipline).
-  if (!invalidNaN)
-    return emitBytesLoad(host, elem, receiver, index, expr, inBounds, undefined, owned);
+  // Any invalid index traps (the array runtime's discipline). A read the
+  // bounds proof covers with an exact integer index takes no bounds branch
+  // either, so its NaN arm is unreachable: emit the plain load (whose
+  // integer view the NaN phi would hide) and skip the dead block. The wide
+  // index is computed once and handed to the load, so one conversion serves
+  // the decision and the access.
+  const wide = inBounds
+    ? alwaysExactInteger(host, index, exactInteger(host, index, expr))
+    : undefined;
+  if (!invalidNaN || wide != null)
+    return emitBytesLoad(host, elem, receiver, index, expr, inBounds, undefined, owned, wide);
   // The numeric view of an ordinary read: an invalid index never touches
   // storage and reads as NaN — ToNumber of Node's undefined.
   const invalid = B.newLabel("bytes.read.invalid");
   const done = B.newLabel("bytes.read.done");
-  const loaded = emitBytesLoad(host, elem, receiver, index, expr, inBounds, invalid, owned);
+  const loaded = emitBytesLoad(host, elem, receiver, index, expr, inBounds, invalid, owned, wide);
   const ok = B.newLabel("bytes.read.ok");
   B.br(ok);
   B.startBlock(ok);
@@ -398,16 +411,17 @@ function emitBytesLoad(
   inBounds: boolean,
   invalid: string | undefined,
   owned: boolean,
+  wideExact?: string | null,
 ): LlValue {
   // `owned`: an enclosing version guard proved the view thread-owned.
   if (host.mod.workers && !owned && !plainSharedElement(host, elem, expr)) {
-    const idx = emitBytesIndex(host, receiver, index, expr, invalid, inBounds);
+    const idx = emitBytesIndex(host, receiver, index, expr, invalid, inBounds, wideExact);
     return emitSharedOrLocalLoad(host, elem, receiver, idx);
   }
   // The header is immutable, so the data pointer loads beside the length,
   // ahead of the bounds branch: an unconditional load LICM can hoist.
   const data = host.emitBytesData(receiver);
-  const idx = emitBytesIndex(host, receiver, index, expr, invalid, inBounds);
+  const idx = emitBytesIndex(host, receiver, index, expr, invalid, inBounds, wideExact);
   return emitBytesLoadAt(host, elem, data, idx);
 }
 
@@ -715,6 +729,9 @@ export function emitBytesSet(
   }
 }
 
+/** A bytes store with the access scope set. ToUint8Clamp stores 0 for every
+ * NaN, and maximumnum returns its number operand for a signaling NaN where
+ * maxnum quiets it to a NaN the following minnum would drop. */
 function emitScopedBytesSet(
   host: LlvmEmitterContext,
   elem: IrBytesElem,
@@ -742,25 +759,17 @@ function emitScopedBytesSet(
   }
   let stored: string | null;
   if (elem === "u8c") {
-    // ToUint8Clamp, as scr_bytes_to_u8_clamp computes it: NaN and values
-    // at most 0 store 0, values at least 255 store 255, and values between
-    // round to the nearest integer, ties to even. Adding and subtracting
-    // 2^52 rounds a value in (0, 255) that way in the default rounding mode,
-    // with no call or branch, so loops of clamped stores can vectorize.
-    const positive = B.tmp(),
+    host.declare(`declare double @llvm.maximumnum.f64(double, double)`);
+    host.declare(`declare double @llvm.minnum.f64(double, double)`);
+    host.declare(`declare double @llvm.roundeven.f64(double)`);
+    const low = B.tmp(),
       high = B.tmp(),
-      shifted = B.tmp(),
-      rounded = B.tmp(),
-      upper = B.tmp(),
-      clamped = B.tmp();
+      rounded = B.tmp();
     stored = B.tmp();
-    B.line(`${positive} = fcmp ogt double ${value.name}, 0.0`);
-    B.line(`${high} = fcmp oge double ${value.name}, 255.0`);
-    B.line(`${shifted} = fadd double ${value.name}, 0x4330000000000000`);
-    B.line(`${rounded} = fsub double ${shifted}, 0x4330000000000000`);
-    B.line(`${upper} = select i1 ${high}, double 255.0, double ${rounded}`);
-    B.line(`${clamped} = select i1 ${positive}, double ${upper}, double 0.0`);
-    B.line(`${stored} = fptoui double ${clamped} to i32`);
+    B.line(`${low} = call double @llvm.maximumnum.f64(double ${value.name}, double 0.0)`);
+    B.line(`${high} = call double @llvm.minnum.f64(double ${low}, double 255.0)`);
+    B.line(`${rounded} = call double @llvm.roundeven.f64(double ${high})`);
+    B.line(`${stored} = fptoui double ${rounded} to i32`);
   } else
     stored =
       elem === "f16" || elem === "f32" || elem === "f64"

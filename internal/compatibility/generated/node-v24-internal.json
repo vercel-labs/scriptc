@@ -75076,6 +75076,7 @@
           "tests/corpus/module-source-maps-values.mjs",
           "tests/corpus/module-source-maps.ts",
           "tests/corpus/module-strip-types-options-chain/main.cjs",
+          "tests/corpus/module-strip-typescript-types-typed.ts",
           "tests/corpus/module-strip-typescript-types/main.cjs",
           "tests/harness/module-compile-cache.test.ts",
           "tests/harness/module-source-maps.test.ts",
@@ -75248,6 +75249,7 @@
         "evidence": "compiler-feature:module.module.stripTypeScriptTypes",
         "tests": [
           "tests/corpus/module-strip-typescript-types/main.cjs",
+          "tests/corpus/module-strip-typescript-types-typed.ts",
           "tests/corpus/module-strip-types-options-chain/main.cjs",
           "packages/compiler/src/frontend/strip-typescript-types.test.ts",
           "tests/harness/module-strip-types-warning.test.ts"
@@ -118163,6 +118165,7 @@
           "tests/corpus/crypto-subtle-alias.mjs",
           "tests/corpus/crypto-subtle-alias.ts",
           "tests/corpus/crypto-webcrypto-hash-params.mjs",
+          "tests/corpus/crypto-webcrypto-mlkem-typed.ts",
           "tests/corpus/crypto-webcrypto-mlkem.mjs",
           "tests/corpus/jose-jwe-asymmetric/main.mjs",
           "tests/corpus/webcrypto-aes-ocb.ts",
@@ -120229,7 +120232,8 @@
         "status": "partial",
         "evidence": "compiler-feature:webcrypto.EncapsulatedBits",
         "tests": [
-          "tests/corpus/crypto-webcrypto-mlkem.mjs"
+          "tests/corpus/crypto-webcrypto-mlkem.mjs",
+          "tests/corpus/crypto-webcrypto-mlkem-typed.ts"
         ]
       },
       "anchorSource": "exact"
@@ -120255,7 +120259,8 @@
         "status": "partial",
         "evidence": "compiler-feature:webcrypto.ciphertext",
         "tests": [
-          "tests/corpus/crypto-webcrypto-mlkem.mjs"
+          "tests/corpus/crypto-webcrypto-mlkem.mjs",
+          "tests/corpus/crypto-webcrypto-mlkem-typed.ts"
         ]
       },
       "anchorSource": "ancestor"
@@ -120281,7 +120286,8 @@
         "status": "partial",
         "evidence": "compiler-feature:webcrypto.sharedKey",
         "tests": [
-          "tests/corpus/crypto-webcrypto-mlkem.mjs"
+          "tests/corpus/crypto-webcrypto-mlkem.mjs",
+          "tests/corpus/crypto-webcrypto-mlkem-typed.ts"
         ]
       },
       "anchorSource": "ancestor"
@@ -120307,7 +120313,8 @@
         "status": "partial",
         "evidence": "compiler-feature:webcrypto.EncapsulatedKey",
         "tests": [
-          "tests/corpus/crypto-webcrypto-mlkem.mjs"
+          "tests/corpus/crypto-webcrypto-mlkem.mjs",
+          "tests/corpus/crypto-webcrypto-mlkem-typed.ts"
         ]
       },
       "anchorSource": "exact"
@@ -120333,7 +120340,8 @@
         "status": "partial",
         "evidence": "compiler-feature:webcrypto.ciphertext",
         "tests": [
-          "tests/corpus/crypto-webcrypto-mlkem.mjs"
+          "tests/corpus/crypto-webcrypto-mlkem.mjs",
+          "tests/corpus/crypto-webcrypto-mlkem-typed.ts"
         ]
       },
       "anchorSource": "ancestor"
@@ -120359,7 +120367,8 @@
         "status": "partial",
         "evidence": "compiler-feature:webcrypto.sharedKey",
         "tests": [
-          "tests/corpus/crypto-webcrypto-mlkem.mjs"
+          "tests/corpus/crypto-webcrypto-mlkem.mjs",
+          "tests/corpus/crypto-webcrypto-mlkem-typed.ts"
         ]
       },
       "anchorSource": "ancestor"
@@ -122560,7 +122569,8 @@
         "status": "partial",
         "evidence": "compiler-feature:webcrypto.subtle.decapsulateBits",
         "tests": [
-          "tests/corpus/crypto-webcrypto-mlkem.mjs"
+          "tests/corpus/crypto-webcrypto-mlkem.mjs",
+          "tests/corpus/crypto-webcrypto-mlkem-typed.ts"
         ]
       },
       "anchorSource": "exact"
@@ -122586,7 +122596,8 @@
         "status": "partial",
         "evidence": "compiler-feature:webcrypto.subtle.decapsulateKey",
         "tests": [
-          "tests/corpus/crypto-webcrypto-mlkem.mjs"
+          "tests/corpus/crypto-webcrypto-mlkem.mjs",
+          "tests/corpus/crypto-webcrypto-mlkem-typed.ts"
         ]
       },
       "anchorSource": "exact"
@@ -122824,7 +122835,8 @@
         "status": "partial",
         "evidence": "compiler-feature:webcrypto.subtle.encapsulateBits",
         "tests": [
-          "tests/corpus/crypto-webcrypto-mlkem.mjs"
+          "tests/corpus/crypto-webcrypto-mlkem.mjs",
+          "tests/corpus/crypto-webcrypto-mlkem-typed.ts"
         ]
       },
       "anchorSource": "exact"
@@ -122850,7 +122862,8 @@
         "status": "partial",
         "evidence": "compiler-feature:webcrypto.subtle.encapsulateKey",
         "tests": [
-          "tests/corpus/crypto-webcrypto-mlkem.mjs"
+          "tests/corpus/crypto-webcrypto-mlkem.mjs",
+          "tests/corpus/crypto-webcrypto-mlkem-typed.ts"
         ]
       },
       "anchorSource": "exact"

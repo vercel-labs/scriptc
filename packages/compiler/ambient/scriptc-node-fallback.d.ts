@@ -1186,6 +1186,22 @@ interface CryptoKeyPair {
   privateKey: CryptoKey;
   publicKey: CryptoKey;
 }
+/* What ML-KEM's encapsulateBits and encapsulateKey answer: the shared
+ * secret as bytes or as the key the *Key form imports, with the ciphertext. */
+interface EncapsulatedBits {
+  sharedKey: ArrayBuffer;
+  ciphertext: ArrayBuffer;
+}
+interface EncapsulatedKey {
+  sharedKey: CryptoKey;
+  ciphertext: ArrayBuffer;
+}
+/* ML-KEM's parameters: the security level. Node accepts a `context` member
+ * and never reads it, so it is declared for source compatibility only. */
+interface MlKemParams {
+  name: "ML-KEM-512" | "ML-KEM-768" | "ML-KEM-1024";
+  context?: BufferSource;
+}
 /* HMAC and AES keys generate, import and export as 'raw' and 'jwk'
  * (PBKDF2 and HKDF keys import as 'raw'); ECDSA, ECDH, X25519 and RSA keys
  * generate, import and export as 'spki', 'pkcs8' and 'jwk', ECDSA and
@@ -1309,26 +1325,26 @@ interface SubtleCrypto {
     wrapAlgorithm: AlgorithmIdentifier | AesGcmParams | AesCbcParams | AesCtrParams | RsaOaepParams,
   ): Promise<ArrayBuffer>;
   encapsulateBits(
-    algorithm: AlgorithmIdentifier,
+    algorithm: AlgorithmIdentifier | MlKemParams,
     encapsulationKey: CryptoKey,
-  ): Promise<{ sharedKey: ArrayBuffer; ciphertext: ArrayBuffer }>;
+  ): Promise<EncapsulatedBits>;
   encapsulateKey(
-    algorithm: AlgorithmIdentifier,
+    algorithm: AlgorithmIdentifier | MlKemParams,
     encapsulationKey: CryptoKey,
-    keyAlgorithm: AlgorithmIdentifier,
+    keyAlgorithm: AlgorithmIdentifier | HmacImportParams | AesDerivedKeyParams | KmacImportParams,
     extractable: boolean,
     keyUsages: readonly KeyUsage[],
-  ): Promise<{ sharedKey: CryptoKey; ciphertext: ArrayBuffer }>;
+  ): Promise<EncapsulatedKey>;
   decapsulateBits(
-    algorithm: AlgorithmIdentifier,
+    algorithm: AlgorithmIdentifier | MlKemParams,
     decapsulationKey: CryptoKey,
     ciphertext: BufferSource,
   ): Promise<ArrayBuffer>;
   decapsulateKey(
-    algorithm: AlgorithmIdentifier,
+    algorithm: AlgorithmIdentifier | MlKemParams,
     decapsulationKey: CryptoKey,
     ciphertext: BufferSource,
-    keyAlgorithm: AlgorithmIdentifier,
+    keyAlgorithm: AlgorithmIdentifier | HmacImportParams | AesDerivedKeyParams | KmacImportParams,
     extractable: boolean,
     keyUsages: readonly KeyUsage[],
   ): Promise<CryptoKey>;

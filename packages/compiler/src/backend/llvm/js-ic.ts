@@ -27,9 +27,9 @@
  * Layout facts (64-bit only; 32-bit targets keep the helper calls):
  *   ScrDyn       kind +8; v.obj {len +16, slots +32, region +72,
  *                layout +80}; v.arr {len +16, items +32, presence +56};
- *                v.num +16. Every property of an object with a layout is
- *                a writable data property (scr_dyn.h's layout mode);
- *                dictionary-mode objects have a null layout.
+ *                v.num +16; v.str +16. Every property of an object with
+ *                a layout is a writable data property (scr_dyn.h's layout
+ *                mode); dictionary-mode objects have a null layout.
  *                v.typed_ref {ptr +16, type_key +40}.
  *   ScrJsIc      entries of 40 bytes {layout, target, holder,
  *                holder_layout, slot}; 168 bytes in all */
@@ -57,6 +57,7 @@ import { dispatchesCall } from "./integer-clones.js";
 import type { ExprOf, LlValue, LlvmEmitterContext } from "./expr-context.js";
 import { JS_BITS, JS_TAGS } from "./jsval-encoding.js";
 import { emitGroupedGet, emitGroupedSet } from "./js-groups.js";
+import { STRING_UTF16_LEN_DECL } from "./string-reads.js";
 import { jsImmediates } from "./jsval.js";
 
 type Host = LlvmEmitterContext;
@@ -1176,6 +1177,20 @@ function emitGet(host: Host, e: ExprOf<"call">, callee: IrFunction, key: string)
     incoming.push(`[ ${numberResult(host, nativeCount, e)}, %${B.currentLabel()} ]`);
     B.br(join);
     B.startBlock(rest);
+    // A string's length is its UTF-16 unit count, which sc_str_utf16_len
+    // (string-reads.ts) answers inline for proven-ASCII strings; the helper
+    // would reach the same count through the property lookup.
+    const text = B.newLabel("icg.str");
+    const notText = B.newLabel("icg.nstr");
+    kindIs(host, receiver.name, DYN_KIND.STR, text, notText);
+    B.startBlock(text);
+    const str = load(host, "ptr", receiver.name, 16);
+    host.declare(STRING_UTF16_LEN_DECL);
+    const units = B.tmp();
+    B.line(`${units} = call double @sc_str_utf16_len(ptr ${str})`);
+    incoming.push(`[ ${numberResult(host, units, e)}, %${B.currentLabel()} ]`);
+    B.br(join);
+    B.startBlock(notText);
   }
   // Inline hits (borrowed values) and probe hits (owned ones) share one
   // conversion to the result type.

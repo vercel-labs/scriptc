@@ -3004,6 +3004,36 @@ static void test_i32_methods(void) {
             scr_arr_get_f64(selfs, 2) == 1 && scr_arr_get_f64(selfs, 5) == 4,
         "an int32 self-splice inserts the snapshot beside the tail");
   scr_arr_release(selfrem);
+
+  /* An int32 array spliced with its own double-array slice converts both
+   * ways: the receiver keeps 4-byte slots, the result is double. */
+  ScrArr *i32s = scr_arr_new(SCR_ELEM_I32, 0);
+  for (int i = 1; i <= 4; i++) scr_arr_push_f64(i32s, (double)(i * 10));
+  ScrArr *i32slice = scr_arr_slice(i32s, 0, INFINITY);
+  check(i32slice->elem == SCR_ELEM_F64, "an int32 slice is a double array");
+  ScrArr *i32rem = scr_arr_splice_insert(i32s, 1, 1, i32slice);
+  check(i32s->elem == SCR_ELEM_I32 && i32s->len == 7 && scr_arr_get_f64(i32s, 0) == 10 &&
+            scr_arr_get_f64(i32s, 1) == 10 && scr_arr_get_f64(i32s, 4) == 40 &&
+            scr_arr_get_f64(i32s, 6) == 40,
+        "an int32 splice with its double slice keeps both kinds' values");
+  check(i32rem->elem == SCR_ELEM_F64 && i32rem->len == 1 && scr_arr_get_f64(i32rem, 0) == 20,
+        "an int32 splice with its double slice answers the removed value as a double");
+  scr_arr_release(i32rem);
+  scr_arr_release(i32slice);
+
+  /* The same splice of a receiver with a hole keeps the hole. */
+  scr_arr_delete(i32s, 1);
+  ScrArr *hole_self = scr_arr_splice_insert(i32s, 0, 1, i32s);
+  check(i32s->elem == SCR_ELEM_I32 && i32s->len == 13 && scr_arr_get_f64(i32s, 0) == 10 &&
+            scr_arr_state(i32s, 1) == SCR_ARR_HOLE && scr_arr_get_f64(i32s, 2) == 20 &&
+            scr_arr_get_f64(i32s, 12) == 40,
+        "an int32 self-splice with a hole keeps it and splices the values");
+  check(hole_self->elem == SCR_ELEM_F64 && hole_self->len == 1 &&
+            scr_arr_get_f64(hole_self, 0) == 10,
+        "an int32 self-splice with a hole answers the removed first value");
+  scr_arr_release(hole_self);
+  scr_arr_release(i32s);
+
   scr_arr_release(selfs);
 
   ScrArr *iss = scr_arr_new(SCR_ELEM_I32, 0);

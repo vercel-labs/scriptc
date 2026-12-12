@@ -4179,6 +4179,57 @@ ScrArr *scr_arr_splice(ScrArr *a, double start, double deleteCount) {
   return out;
 }
 
+/* An int32 receiver's copying methods answer double arrays, so an argument
+ * array (or the receiver's own slice) has 8-byte slots while the receiver's
+ * are 4: those splices rebuild the receiver element by element, holes and
+ * present undefined included, and answer the removed values as a double
+ * array. Reads both sources before the receiver's storage moves. */
+static ScrArr *scr_arr_splice_insert_i32(ScrArr *a, size_t from, size_t n, const ScrArr *items) {
+  size_t old_len = a->len, add = items->len;
+  size_t next_len = old_len - n + add;
+  uint64_t *vals = old_len ? scr_mem_alloc(old_len * sizeof *vals) : NULL;
+  uint8_t *states = old_len ? scr_mem_alloc(old_len) : NULL;
+  if (old_len && (!vals || !states)) scr_arr_oom();
+  for (size_t i = 0; i < old_len; i++) states[i] = scr_arr_state_at(a, i, &vals[i]);
+  uint64_t *adds = add ? scr_mem_alloc(add * sizeof *adds) : NULL;
+  uint8_t *add_states = add ? scr_mem_alloc(add) : NULL;
+  if (add && (!adds || !add_states)) scr_arr_oom();
+  for (size_t i = 0; i < add; i++) add_states[i] = scr_arr_state_at(items, i, &adds[i]);
+  ScrArr *removed = scr_arr_new(SCR_ELEM_F64, n ? n : 1);
+  for (size_t i = 0; i < n; i++) {
+    uint8_t state = states[from + i];
+    scr_arr_store_state_owned(removed, i, state == SCR_ARR_VALUE ? vals[from + i] : 0, state);
+  }
+  removed->len = (uint32_t)n;
+  scr_arr_refill(removed);
+  ScrArrStorage old = scr_arr_take_storage(a);
+  a->len = 0;
+  for (size_t k = 0; k < next_len; k++) {
+    uint8_t state;
+    uint64_t value;
+    if (k < from) {
+      state = states[k];
+      value = vals[k];
+    } else if (k < from + add) {
+      state = add_states[k - from];
+      value = adds[k - from];
+    } else {
+      size_t j = k - add + n;
+      state = states[j];
+      value = vals[j];
+    }
+    scr_arr_store_state_owned(a, k, state == SCR_ARR_VALUE ? value : 0, state);
+  }
+  a->len = (uint32_t)next_len;
+  scr_arr_free_storage(&old);
+  scr_arr_refill(a);
+  scr_mem_free(vals);
+  scr_mem_free(states);
+  scr_mem_free(adds);
+  scr_mem_free(add_states);
+  return removed;
+}
+
 /* Insert the evaluated arguments at the original start position. The first
  * splice moves removed slots out, and the second moves the remaining tail
  * out. Appending items follows array iteration (a hole becomes undefined);
@@ -4194,17 +4245,14 @@ ScrArr *scr_arr_splice_insert(ScrArr *a, double start, double deleteCount,
   size_t n = d0 <= 0 ? 0 : d0 >= avail ? (size_t)avail : (size_t)d0;
   if (items->len > SCR_ARR_MAX_LENGTH - (a->len - n)) scr_arr_oom();
   size_t add = items->len, next_len = a->len - n + add;
+  /* An int32 receiver's slots are 4 bytes and every copying method (and so
+   * its own slice) answers doubles: rebuild it element-wise. */
+  if (a->elem == SCR_ELEM_I32) return scr_arr_splice_insert_i32(a, from, n, items);
   /* An aliased argument (a direct self-spread runtime call) is snapshotted
    * before the receiver changes; both paths below take the snapshot. */
   ScrArr *snapshot = NULL;
   if (items == a) {
-    if (a->elem == SCR_ELEM_I32) {
-      snapshot = scr_arr_new(SCR_ELEM_I32, a->len);
-      for (size_t i = 0; i < a->len; i++)
-        scr_arr_push_f64(snapshot, scr_arr_get_f64(a, (double)i));
-    } else {
-      snapshot = scr_arr_slice(a, 0, INFINITY);
-    }
+    snapshot = scr_arr_slice(a, 0, INFINITY);
     items = snapshot;
     add = items->len;
     next_len = a->len - n + add;
@@ -4218,10 +4266,7 @@ ScrArr *scr_arr_splice_insert(ScrArr *a, double start, double deleteCount,
     ScrArr *removed = scr_arr_has_ops(a)
         ? scr_arr_new_ops(scr_arr_ops(a), n)
         : scr_arr_new(scr_arr_copy_kind(a), n);
-    if (n && a->elem == SCR_ELEM_I32) {
-      /* The copy is a double array: convert element by element. */
-      scr_arr_copy_range_ex(removed, 0, a, from, n, false, false);
-    } else if (n) {
+    if (n) {
       scr_arr_inherit_foreign(removed, a);
       if (!scr_arr_dense_run_values(a, from, n)) scr_arr_add_states(removed);
       memcpy(removed->data, scr_arr_dense_at(a, from), n * scr_arr_slot_width(a));

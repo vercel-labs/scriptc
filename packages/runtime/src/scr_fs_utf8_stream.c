@@ -101,6 +101,7 @@ typedef struct ScrUtf8Stream {
   bool ending;       /* end() ran */
   bool ready_queued; /* a 'ready' emission is queued */
   bool drain_queued; /* a sync-mode 'drain' tick is queued */
+  bool flush_pending;
   bool open_failed;  /* the asynchronous open failed and reported it */
   bool close_pending; /* destroy/end waits for the write on the worker */
   bool opening;
@@ -352,8 +353,12 @@ static void scr_u8_tick_dispatch(void) {
   if (scr_u8_tick_head == NULL) scr_u8_tick_tail = NULL;
   ScrUtf8Stream *s = t->s;
   if (!scr_exc_pending()) {
-    if (t->event == SCR_U8_DRAIN) s->drain_queued = false;
-    else if (t->event == SCR_U8_READY) s->ready_queued = false;
+    if (t->event == SCR_U8_DRAIN) {
+      s->drain_queued = false;
+      s->flush_pending = false;
+    } else if (t->event == SCR_U8_READY) {
+      s->ready_queued = false;
+    }
     scr_u8_emit(s, t->event, NULL);
     if (t->event == SCR_U8_DRAIN && !scr_exc_pending()) scr_u8_flush_cbs_run(s);
   }
@@ -561,6 +566,7 @@ static void scr_u8_release_done(ScrUtf8Stream *s, size_t written) {
     scr_u8_close_if_pending(s);
     return;
   }
+  s->flush_pending = false;
   /* A 'write' listener may have destroyed the stream: Node still answers the
    * drain this completion owes, then the close. */
   scr_u8_emit(s, SCR_U8_DRAIN, NULL);
@@ -640,6 +646,7 @@ static void scr_u8_job_after(void *p) {
     s->writing = false;
     s->release_units = 0;
     s->len = s->len >= job->units ? s->len - job->units : 0;
+    s->flush_pending = false;
     ScrError *error = scr_fs_error(job->error, "write", s->file);
     ScrDyn *value = scr_dyn_from_error(error);
     scr_error_release(error);
@@ -708,7 +715,8 @@ static void scr_u8_step_ready(ScrClosure *self) {
     s->ready_queued = false;
     s->opening = false;
     scr_u8_emit(s, SCR_U8_READY, NULL);
-    if (!scr_exc_pending() && !s->closed && (s->len > s->min_length || s->flush_cbs != NULL))
+    if (!scr_exc_pending() && !s->closed &&
+        (s->flush_pending || s->len > s->min_length || s->flush_cbs != NULL))
       scr_u8_actual_write(s);
   }
   scr_u8_release(s);
@@ -981,6 +989,7 @@ static ScrDyn *scr_u8_flush(ScrUtf8Stream *s, ScrDyn *const *args, size_t argc) 
   }
   /* The flush's completion (drain, or close for an ending stream) answers
    * the queued callbacks. */
+  s->flush_pending = true;
   scr_u8_actual_write(s);
   if (scr_exc_pending()) return NULL;
   return scr_dyn_retain(scr_dyn_undefined());

@@ -29,6 +29,7 @@ async function main(): Promise<void> {
   const early = join(dir, "early.log");
   const late = join(dir, "late.log");
   const ending = join(dir, "ending.log");
+  const flushing = join(dir, "flushing.log");
 
   const s = new fs.Utf8Stream({ dest: kept, sync: true });
   const events: string[] = [];
@@ -97,6 +98,7 @@ async function main(): Promise<void> {
   report("await using write after", () => awaitedStream.write("later"));
   console.log("awaited", JSON.stringify(read(awaited)));
 
+  await closed;
   const pending = new fs.Utf8Stream({ dest: early });
   const pendingEvents: string[] = [];
   const pendingClosed = new Promise<void>((resolve) => {
@@ -165,7 +167,23 @@ async function main(): Promise<void> {
   process.off("uncaughtException", onUncaught);
   console.log("pre-ready end events", endEvents.join(","));
 
-  await closed;
+  const flushed = new fs.Utf8Stream({ dest: flushing, minLength: 64 });
+  const flushEvents: string[] = [];
+  const flushedDrained = new Promise<void>((resolve) => {
+    flushed.on("ready", () => flushEvents.push("ready"));
+    flushed.on("write", (n: number) => flushEvents.push("write:" + n));
+    flushed.on("drain", () => {
+      flushEvents.push("drain");
+      resolve();
+    });
+  });
+  flushed.write("hi");
+  flushed.flush();
+  await flushedDrained;
+  console.log("pre-ready flush", flushEvents.join(","), JSON.stringify(read(flushing)));
+  flushed.end();
+  await new Promise<void>((resolve) => flushed.on("close", () => resolve()));
+
   fs.rmSync(dir, { recursive: true, force: true });
 }
 

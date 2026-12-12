@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
 import { compile, deserializeModule } from "../../../index.js";
+import { Lowerer } from "../lowerer.js";
 
 async function compileIr(source: string) {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-websocket-ir-"));
@@ -160,6 +161,39 @@ new WebSocket("invalid", [], flag ? emitA() : emitB());
   expect(stmts).toHaveLength(3);
   expect(stmts[2]?.["kind"]).not.toBe("exprStmt");
 });
+
+/** Every nesting level reads a recognized http export from inside its inline
+ * callback, so the receiver walk runs once per level: a receiver lowered twice
+ * re-enters it 2^nested - 1 times instead. */
+test("nested bracket receivers with inline callbacks lower linearly", async () => {
+  const depth = 8;
+  const nested = (level: number): string =>
+    level === 0
+      ? `http["WebSocket"].OPEN`
+      : `makeMod(() => ${nested(level - 1)})["mod"]["WebSocket"].OPEN`;
+  const source =
+    `import * as http from "node:http";\n` +
+    `const seen: number[] = [];\n` +
+    `function makeMod(inner: () => number): { mod: typeof import("node:http") } {\n` +
+    `  seen.push(inner());\n  return { mod: http };\n}\n` +
+    `console.log(${nested(depth)}, seen.length);\n`;
+  const prototype = Lowerer.prototype as unknown as {
+    receiverRead: (this: unknown, ...args: unknown[]) => unknown;
+  };
+  const original = prototype.receiverRead;
+  let walks = 0;
+  prototype.receiverRead = function (this: unknown, ...args: unknown[]): unknown {
+    walks += 1;
+    return original.apply(this, args);
+  };
+  try {
+    const module = await compileIr(source);
+    expect(consoleLogArgs(module)).toHaveLength(2);
+  } finally {
+    prototype.receiverRead = original;
+  }
+  expect(walks).toBe(depth);
+}, 60_000);
 
 test("a spread constructor argument names the spread", async () => {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-websocket-spread-"));

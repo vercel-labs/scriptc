@@ -28563,17 +28563,23 @@ export class Lowerer {
 
   /** The receiver expression read once as a value: a bracket spelling of a
    * record accessor dispatches its getter closure, which a static keyed read
-   * elides, and every other receiver reads as the ordinary expression does. */
+   * elides, and every other receiver reads as the ordinary expression does.
+   * The accessor is decided from the receiver's type, so the receiver lowers
+   * exactly once whatever branch answers. */
   private receiverRead(receiver: ts.Expression, loc: SrcLoc): IrExpr {
     const access = withoutParenthesesTypeWrappers(receiver);
     if (ts.isElementAccessExpression(access) && !access.questionDotToken) {
       const key = recordKeyLiteralText(access.argumentExpression);
-      const obj = this.lowerExpr(access.expression);
-      if (key !== null && obj.type.kind === "record") {
-        const getType = this.shapes
-          .get(obj.type.shapeId)
-          ?.fields.find((field) => field.name === `%get:${key}`)?.type;
-        if (getType?.kind === "func") {
+      const receiverType = key === null ? null : this.mapTypeOf(this.typeOf(access.expression));
+      const getType =
+        receiverType?.kind === "record"
+          ? this.shapes
+              .get(receiverType.shapeId)
+              ?.fields.find((field) => field.name === `%get:${key}`)?.type
+          : undefined;
+      if (key !== null && getType?.kind === "func") {
+        const obj = this.lowerExpr(access.expression);
+        if (obj.type.kind === "record") {
           const getter: IrExpr = {
             kind: "recordGet",
             obj,
@@ -28584,6 +28590,13 @@ export class Lowerer {
           };
           return { kind: "callValue", callee: getter, args: [], type: getType.ret, loc };
         }
+        return {
+          kind: "dynKeyGet",
+          value: this.coerceToExpected(obj, DYN),
+          key: { kind: "strLit", value: key, type: STRING, loc },
+          type: DYN,
+          loc,
+        };
       }
     }
     return this.lowerExpr(receiver);

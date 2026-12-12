@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import ts5 from "typescript5";
+import { jsxEmitPlan, jsxPragmas } from "../../packages/compiler/src/frontend/jsx-source.js";
 
 /** `// @tsc-jsx` in a directory program's main.ts head: Node cannot run
  * .tsx or .jsx modules, so the oracle runs TypeScript's own emit of the
@@ -101,11 +102,21 @@ function tscEmitOracleEntry(file: string, cacheDir: string): string {
   return entry;
 }
 
+/** The tsconfig spelling of each TypeScript 5 jsx setting, for the
+ * compiler's plan. */
+const JSX_NAMES: Record<number, string> = {
+  [ts5.JsxEmit.Preserve]: "preserve",
+  [ts5.JsxEmit.ReactNative]: "react-native",
+  [ts5.JsxEmit.React]: "react",
+  [ts5.JsxEmit.ReactJSX]: "react-jsx",
+  [ts5.JsxEmit.ReactJSXDev]: "react-jsxdev",
+};
+
 /** The JSX oracle entry (`main.js` of the transpiled program) for `file`. */
 function tscJsxOracleEntry(file: string, cacheDir: string): string {
   const root = dirname(file);
   const files = listFiles(root);
-  const hash = createHash("sha256").update(ts5.version);
+  const hash = createHash("sha256").update("jsx-oracle-v2").update(ts5.version);
   for (const path of files)
     hash.update("\0").update(relative(root, path)).update("\0").update(readFileSync(path));
   const dir = join(cacheDir, `jsx-oracle-${hash.digest("hex").slice(0, 16)}`);
@@ -122,10 +133,8 @@ function tscJsxOracleEntry(file: string, cacheDir: string): string {
   const compilerOptions: ts5.CompilerOptions = {
     target: ts5.ScriptTarget.ES2022,
     module: ts5.ModuleKind.ESNext,
-    jsx: config.jsx,
     jsxFactory: config.jsxFactory,
     jsxFragmentFactory: config.jsxFragmentFactory,
-    jsxImportSource: config.jsxImportSource,
     reactNamespace: config.reactNamespace,
   };
   // Atomic publish: build beside the final directory, then rename it into
@@ -136,8 +145,10 @@ function tscJsxOracleEntry(file: string, cacheDir: string): string {
     const target = join(staging, relative(root, path));
     mkdirSync(dirname(target), { recursive: true });
     if (/\.(?:[cm]?ts|tsx|jsx?|[cm]js)$/.test(path) && !/\.d\.[cm]?ts$/.test(path)) {
-      const output = ts5.transpileModule(readFileSync(path, "utf8"), {
-        compilerOptions,
+      const text = readFileSync(path, "utf8");
+      const jsx = oracleJsx(text, config);
+      const output = ts5.transpileModule(text, {
+        compilerOptions: { ...compilerOptions, ...jsx },
         fileName: path,
       }).outputText;
       writeFileSync(
@@ -179,6 +190,32 @@ function tscJsxOracleEntry(file: string, cacheDir: string): string {
     rmSync(staging, { recursive: true, force: true });
   }
   return entry;
+}
+
+/** The jsx options to transpile one file with. A setting that leaves JSX in
+ * its output (`preserve`, `react-native`) has no call to run, so the oracle
+ * emits the runtime the compiler lowers that file to, which the compiler's
+ * own plan answers from the file's pragmas and the tsconfig. */
+function oracleJsx(
+  text: string,
+  config: ts5.CompilerOptions,
+): { jsx: ts5.JsxEmit | undefined; jsxImportSource: string | undefined } {
+  const name = config.jsx === undefined ? undefined : JSX_NAMES[config.jsx];
+  if (name !== "preserve" && name !== "react-native")
+    return { jsx: config.jsx, jsxImportSource: config.jsxImportSource };
+  const plan = jsxEmitPlan(
+    {
+      jsx: name,
+      jsxFactory: config.jsxFactory,
+      jsxFragmentFactory: config.jsxFragmentFactory,
+      jsxImportSource: config.jsxImportSource,
+      reactNamespace: config.reactNamespace,
+    },
+    jsxPragmas(text),
+  );
+  return plan.runtime === "automatic"
+    ? { jsx: ts5.JsxEmit.ReactJSX, jsxImportSource: plan.importSource }
+    : { jsx: ts5.JsxEmit.React, jsxImportSource: undefined };
 }
 
 function listFiles(root: string): string[] {

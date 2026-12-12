@@ -272,3 +272,125 @@ run({ v: "", w: "kept" });
   const locals = [...hiddenLocals(mod)];
   expect(locals.some((id) => id.startsWith("%destrDone"))).toBe(true);
 });
+
+/** The index of the first statement matching `pred` in lowering order. */
+function firstStatementIndex(mod: IrModule, pred: (stmt: IrStmt) => boolean): number {
+  return statementsOf(mod).findIndex(pred);
+}
+
+/** The latched iterator steps (`%dinRange` declarations), in lowering order. */
+function latchSteps(mod: IrModule): number[] {
+  const steps: number[] = [];
+  statementsOf(mod).forEach((stmt, i) => {
+    if (stmt.kind === "varDecl" && stmt.localId.startsWith("%dinRange")) steps.push(i);
+  });
+  return steps;
+}
+
+/** Where `name`'s declaration or plain assignment sits in lowering order. */
+function bindingIndex(mod: IrModule, name: string): number {
+  return firstStatementIndex(
+    mod,
+    (stmt) =>
+      (stmt.kind === "varDecl" || stmt.kind === "assign") &&
+      stmt.localId.startsWith(`${name}.`) &&
+      (stmt.kind === "assign" || stmt.init !== null),
+  );
+}
+
+test("the effectful element's own step latches before its default runs", async () => {
+  // Growing an empty source past the next index must not feed that index:
+  // `b` takes its default, as in Node.
+  const mod = await lowerProgram(`
+function run(): void {
+  const xs: number[] = [];
+  const [a = (xs.push(1, 2), 0), b = 99] = xs;
+  console.log(a, b, xs.length);
+}
+run();
+`);
+  // One step per position, and `a`'s own step runs before its default.
+  const steps = latchSteps(mod);
+  expect(steps).toHaveLength(2);
+  expect(steps[0]!).toBeLessThan(bindingIndex(mod, "a"));
+  expect(steps[1]!).toBeGreaterThan(bindingIndex(mod, "a"));
+});
+
+test("the pure positions before the effectful element keep their plain reads", async () => {
+  const mod = await lowerProgram(`${GROWS}
+function run(): void {
+  const xs: string[] = ["x"];
+  const [p = "p", a = grow(xs, "a"), b] = xs;
+  console.log(p, a, b, xs.length);
+}
+run();
+`);
+  expect(usesLatch(bindingOf(mod, "p"))).toBe(false);
+  const steps = latchSteps(mod);
+  expect(steps).toHaveLength(2);
+  expect(steps[0]!).toBeGreaterThan(bindingIndex(mod, "p"));
+  expect(steps[0]!).toBeLessThan(bindingIndex(mod, "a"));
+  expect(usesLatch(bindingOf(mod, "b"))).toBe(true);
+});
+
+test("destructuring assignment latches the effectful element's own step", async () => {
+  const mod = await lowerProgram(`
+function run(): void {
+  const xs: number[] = [];
+  let a = -1;
+  let b = -1;
+  [a = (xs.push(1, 2), 0), b = 99] = xs;
+  console.log(a, b, xs.length);
+}
+run();
+`);
+  const steps = latchSteps(mod);
+  expect(steps).toHaveLength(2);
+  const assignA = firstStatementIndex(
+    mod,
+    (stmt) => stmt.kind === "assign" && stmt.localId.startsWith("a."),
+  );
+  expect(steps[0]!).toBeLessThan(assignA);
+  expect(steps[1]!).toBeGreaterThan(assignA);
+});
+
+test("an assignment target's reference is evaluated before its iterator step", async () => {
+  const mod = await lowerProgram(`
+function run(xs: string[], sink: string[], at: () => number): void {
+  let b: string | undefined = "kept";
+  [sink[at()], b] = xs;
+  console.log(sink.join(","), b);
+}
+run([], [""], () => 0);
+`);
+  const index = firstStatementIndex(
+    mod,
+    (stmt) => stmt.kind === "varDecl" && stmt.localId.startsWith("%dtIdx"),
+  );
+  const step = firstStatementIndex(
+    mod,
+    (stmt) => stmt.kind === "varDecl" && stmt.localId.startsWith("%dinRange"),
+  );
+  expect(index).toBeGreaterThanOrEqual(0);
+  expect(step).toBeGreaterThan(index);
+});
+
+test("a rest element after a default that ran in range drains the grown source", async () => {
+  // The default runs for an explicit undefined element, so the iterator is
+  // still live and the rest keeps the source's tail in the in-range arm.
+  const mod = await lowerProgram(`
+function grow(xs: (string | undefined)[]): string {
+  xs.push("u");
+  return "u";
+}
+function run(): void {
+  const xs: (string | undefined)[] = [undefined, "t1"];
+  const [a = grow(xs), ...tail] = xs;
+  console.log(a, JSON.stringify(tail), xs.length);
+}
+run();
+`);
+  const tail = bindingOf(mod, "tail");
+  expect(usesLatch(tail)).toBe(true);
+  expect(tail?.kind === "ternary" && tail.then.kind !== "arrayLit").toBe(true);
+});

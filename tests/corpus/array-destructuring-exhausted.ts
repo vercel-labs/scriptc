@@ -47,12 +47,18 @@ interface Box {
 const box: Box = { v: "", w: "kept" };
 const memberSource: string[] = [];
 [box.v = push(memberSource, "m"), box.w] = memberSource;
-console.log(box.v, box.w, memberSource.length);
+// Read through a parameter: the checker narrows `box.w` to the element type
+// after the assignment, where Node holds undefined.
+function showBox(b: Box, n: number): void {
+  console.log(b.v, b.w, n);
+}
+showBox(box, memberSource.length);
 
 // A nested pattern's default grows the source it is destructured from, and
-// the outer position after it stays undefined.
-const nestedSource: string[] = [];
-const [[n1 = push(nestedSource, "n"), n2] = []] = [nestedSource];
+// the outer position after it stays undefined. (The element type admits
+// undefined, which is what the position holds.)
+const nestedSource: (string | undefined)[] = [];
+const [[n1 = push2(nestedSource), n2] = []] = [nestedSource];
 console.log(n1, n2, nestedSource.length);
 
 // A loop head's pattern latches per iteration.
@@ -73,3 +79,36 @@ function push2(xs: (string | undefined)[]): string {
   return "u";
 }
 console.log(u1, u2, holes.length);
+
+// The effectful element's own step latches before its default runs: with an
+// empty source, growing it past the next index still leaves the next
+// position undefined, so its default fires.
+const pastNext: number[] = [];
+const [g1 = (pastNext.push(1, 2), 0), g2 = 99] = pastNext;
+console.log(g1, g2, pastNext.length);
+
+// The same in destructuring assignment.
+let h1 = -1;
+let h2 = -1;
+const pastNextAssigned: number[] = [];
+[h1 = (pastNextAssigned.push(1, 2), 0), h2 = 99] = pastNextAssigned;
+console.log(h1, h2, pastNextAssigned.length);
+
+// A default that runs while the iterator is still in range (an explicit
+// undefined element) leaves it live: the rest drains what the default
+// appended.
+const liveTail: (string | undefined)[] = [undefined, "t1"];
+const [t0 = push2(liveTail), ...liveRest] = liveTail;
+console.log(t0, JSON.stringify(liveRest), liveTail.length);
+
+// An assignment target's reference is evaluated before its iterator step,
+// so an index expression that grows the source feeds that same position.
+const stepSource: string[] = [];
+const sink: string[] = [""];
+let afterStep: string | undefined = "kept";
+function stepIndex(): number {
+  stepSource.push("s");
+  return 0;
+}
+[sink[stepIndex()], afterStep] = stepSource;
+console.log(sink.join(","), afterStep, stepSource.length);

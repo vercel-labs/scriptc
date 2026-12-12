@@ -4736,9 +4736,11 @@ export function lowerBindingPattern(
     // JS's array iterator latches: once a positional read finds the index
     // past the end, every later position is undefined however much an
     // earlier default's side effects grew the source. A pattern whose
-    // earlier element can run program code carries a hidden `%destrDone`
-    // flag for the positions after it (arrayLatchStart; pure defaults keep
-    // their plain reads).
+    // element can run program code carries a hidden `%destrDone` flag from
+    // that element on (arrayLatchStart): its own step latches before its
+    // default or nested pattern runs, so a later position never sees what
+    // that code appended. The pure positions before it keep their plain
+    // reads.
     const latchStart = arrayLatchStart(
       pattern.elements.nodes.map((el) => {
         if (ts.isOmittedExpression(el) || el.name === undefined)
@@ -4751,7 +4753,7 @@ export function lowerBindingPattern(
       if (ts.isOmittedExpression(el) || el.name === undefined) return; // hole: position skipped, like JS over an array
       const loc = locOf(el);
       const inRange =
-        done !== null && i > latchStart
+        done !== null && i >= latchStart
           ? destructuringPositionInRange(
               lowerer,
               out,
@@ -7104,8 +7106,10 @@ function assignmentElementRunsUserCode(el: ts.Expression): boolean {
  * xs` binds undefined for `b` in Node). A positional read would see the
  * grown source, so a pattern whose element at the returned index can run
  * program code before a later position reads carries a hidden `%destrDone`
- * flag (declareDestructuringDoneFlag), and every later position reads
- * through destructuringPositionInRange. -1 when no element can run code
+ * flag (declareDestructuringDoneFlag), and that element and every later
+ * position read through destructuringPositionInRange: the element's own
+ * step must latch before its code runs, or a later position would test the
+ * length only after that code grew it. -1 when no element can run code
  * before a later read. */
 function arrayLatchStart(
   elements: readonly { readable: boolean; runsUserCode: boolean }[],
@@ -7133,9 +7137,12 @@ function declareDestructuringDoneFlag(
   return { id: flag.id };
 }
 
-/** One array pattern position's in-range test under the latch: false once
- * an earlier position was past the end, and it latches that state here so
- * a source grown afterwards never yields a later element. */
+/** One array pattern position's in-range test under the latch (the
+ * iterator step): false once an earlier position was past the end, and it
+ * latches that state here so a source grown afterwards never yields a later
+ * element. Call it at the step's turn: after an assignment target's
+ * reference is evaluated, before the position's default, nested pattern,
+ * or setter runs. */
 function destructuringPositionInRange(
   lowerer: Lowerer,
   out: IrStmt[],
@@ -7166,17 +7173,12 @@ function destructuringPositionInRange(
     },
     loc,
   });
+  // `inRange` is already false once done, so the step's result alone is
+  // the new latch.
   out.push({
     kind: "assign",
     localId: done.id,
-    value: {
-      kind: "logical",
-      op: "||",
-      left: doneRef(),
-      right: { kind: "unary", op: "!", operand: varRef(inRange.id, BOOL, loc), type: BOOL, loc },
-      type: BOOL,
-      loc,
-    },
+    value: { kind: "unary", op: "!", operand: varRef(inRange.id, BOOL, loc), type: BOOL, loc },
     loc,
   });
   return varRef(inRange.id, BOOL, loc);
@@ -16173,9 +16175,11 @@ function lowerArrayAssignInto(
   // JS's array iterator latches: once a positional read finds the index
   // past the end, every later position is undefined however much an
   // earlier target's or default's side effects grew the source. A pattern
-  // whose earlier element can run program code carries a hidden
-  // `%destrDone` flag for the positions after it (arrayLatchStart; pure
-  // defaults keep their plain reads).
+  // whose element can run program code carries a hidden `%destrDone` flag
+  // from that element on (arrayLatchStart; the pure positions before it
+  // keep their plain reads). Each position's step runs in `readOf`, at the
+  // iterator step's own turn: after the target's reference (receiver,
+  // index) is evaluated and before its default, nested pattern, or setter.
   const latchStart =
     sourceCanGrow && elemsRef === null && !isTuple
       ? arrayLatchStart(
@@ -16188,8 +16192,8 @@ function lowerArrayAssignInto(
   const done = latchStart < 0 ? null : declareDestructuringDoneFlag(lowerer, loc, out);
   elements.forEach((el, i) => {
     if (ts.isOmittedExpression(el)) return; // elision: position consumed, nothing assigned
-    const inRange =
-      done !== null && i > latchStart
+    const stepInRange = (): IrExpr | null =>
+      done !== null && i >= latchStart
         ? destructuringPositionInRange(
             lowerer,
             out,
@@ -16228,6 +16232,9 @@ function lowerArrayAssignInto(
     // latter receive null: no single binding type exists there, and
     // defaults on nested targets fence in the shared machinery).
     const readOf = (targetT: IrType | null): IrExpr => {
+      // The iterator step: lowerAssignTargetInto calls readOf once, after it
+      // emitted the target's reference.
+      const inRange = stepInRange();
       if (isRest) {
         if (srcType.kind === "bytes") {
           const all: IrExpr = {

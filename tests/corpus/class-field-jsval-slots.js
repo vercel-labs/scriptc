@@ -121,16 +121,38 @@ function views(v) {
 views(make(3).move(1, 1));
 views(make(4));
 
-// Cycles through a field: the collector reclaims them.
+// Drop intact cycles. The sanitized corpus lane checks that the collector
+// frees the nodes and releases the heap strings and BigInts in their slots.
+class CycleNode {
+  constructor(value) {
+    this.link = value;
+    this.text = value;
+    this.big = value;
+  }
+}
 function cycles(n) {
   let made = 0;
   for (let i = 0; i < n; i++) {
-    const a = new Holder(i, undefined);
-    const b = new Holder(-i, a);
-    a.put(b);
-    a.spare = { owner: a, n: i };
-    made += a.value.spare === a ? 1 : 0;
-    a.bump(2);
+    const a = new CycleNode(0);
+    const b = new CycleNode(0);
+    // The numeric updates make all three dynamic fields use JSVal slots.
+    for (let j = 0; j < 2; j++) {
+      a.link += j;
+      a.text += j;
+      a.big += j;
+    }
+    a.link = b;
+    b.link = a;
+    // Direct writes put the allocated payloads in the slots without dyn cells.
+    a.text = "cycle payload " + String(i);
+    a.big = 12345678901234567890n + BigInt(i);
+    if (
+      a.link.link === a &&
+      a.text === "cycle payload " + String(i) &&
+      a.big === 12345678901234567890n + BigInt(i)
+    ) {
+      made++;
+    }
   }
   return made;
 }

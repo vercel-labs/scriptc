@@ -24,7 +24,6 @@ import {
   isGeneralNodeStreamInterface,
 } from "../../type-mapper.js";
 import { knownBufEncoding, lowerEncodingArgument } from "../containers/bytes.js";
-import { constituentTypes } from "../../ts7/checker.js";
 import { type Lowerer, own } from "../lowerer.js";
 import { isJsSourceFile, locOf } from "../../program.js";
 import { isSafeToDiscard } from "../expressions/evaluation-safety.js";
@@ -740,40 +739,18 @@ function eventArgumentEffect(lowerer: Lowerer, node: ts.Expression): IrExpr | nu
   return isSafeToDiscard(value) ? null : value;
 }
 
-/** The argument forms Node's setRawMode takes: a boolean, a string naming a
- * mode ('raw'/'io', and any other string throws at the call), or a union of
- * the two that only the call itself can tell apart. Null for a value that is
- * none of them. */
-function stdinRawModeArgumentForm(
-  lowerer: Lowerer,
-  node: ts.Expression,
-): "bool" | "string" | "mixed" | null {
-  const type = lowerer.typeOf(node);
-  const arms = type.flags & ts.TypeFlags.Union ? constituentTypes(type) : [type];
-  const forms = new Set<"bool" | "string">();
-  for (const arm of arms) {
-    if (arm.flags & (ts.TypeFlags.Boolean | ts.TypeFlags.BooleanLiteral)) forms.add("bool");
-    else if (arm.flags & ts.TypeFlags.StringLike) forms.add("string");
-    else return null;
-  }
-  if (forms.size === 2) return "mixed";
-  return forms.size === 1 ? [...forms][0]! : null;
-}
-
 /** `process.stdin.rawMode`: Node's 'raw' | 'io' | false, and undefined on a
  * pipe-backed stdin (the runtime answers -1 there). */
-function stdinRawModeType(lowerer: Lowerer): IrType {
+function stdinRawModeRead(lowerer: Lowerer, loc: SrcLoc): IrExpr {
   const arms: IrType[] = [STRING, BOOL, UNDEFINED_T];
   arms.sort((a, b) => (typeKey(a) < typeKey(b) ? -1 : 1));
-  return { kind: "union", unionId: lowerer.unions.intern(arms) };
-}
-
-/** The string a setRawMode argument provably holds, for a literal the
- * program spells (a cast's type is no proof: `readMode() as 'raw'` can be
- * anything). */
-function stdinRawModeLiteral(node: ts.Expression): string | null {
-  const inner = withoutParenthesesTypeWrappers(node);
-  return ts.isStringLiteralLike(inner) ? inner.text : null;
+  return {
+    kind: "libCall",
+    fn: "process.stdinRawMode",
+    args: [],
+    type: { kind: "union", unionId: lowerer.unions.intern(arms) },
+    loc,
+  };
 }
 
 /** The member path Node names in a missing-method TypeError, printed from
@@ -784,6 +761,14 @@ function stdinMemberPath(node: ts.Expression): string | null {
   if (!ts.isPropertyAccessExpression(inner)) return null;
   const base = stdinMemberPath(inner.expression);
   return base === null ? null : `${base}.${inner.name.text}`;
+}
+
+/** The string a setRawMode argument provably holds, for a literal the
+ * program spells (a cast's type is no proof: `readMode() as 'raw'` can be
+ * anything). */
+function stdinRawModeLiteral(node: ts.Expression): string | null {
+  const inner = withoutParenthesesTypeWrappers(node);
+  return ts.isStringLiteralLike(inner) ? inner.text : null;
 }
 
 /** process.stdin.setRawMode(mode) as the lib call its argument selects: a
@@ -818,8 +803,9 @@ function lowerStdinSetRawMode(
   if (arg === undefined) {
     native = call("process.stdinSetRawMode", [boolLit(false, loc)]);
   } else {
-    const form = stdinRawModeArgumentForm(lowerer, arg);
     const literal = stdinRawModeLiteral(arg);
+    const type = lowerer.typeOf(arg);
+    const boolean = (type.flags & (ts.TypeFlags.Boolean | ts.TypeFlags.BooleanLiteral)) !== 0;
     if (literal === "io" || literal === "raw") {
       const value = lowerer.lowerExprExpecting(arg, STRING);
       const folded =
@@ -835,25 +821,18 @@ function lowerStdinSetRawMode(
             type: VOID,
             loc,
           };
-    } else if (form === "bool") {
+    } else if (boolean) {
       native = call("process.stdinSetRawMode", [
         hold(lowerer.lowerExprExpecting(arg, BOOL), "%rawMode"),
       ]);
-    } else if (form === "string") {
+    } else if ((type.flags & ts.TypeFlags.StringLike) !== 0) {
       native = call("process.stdinSetRawModeNamed", [
         hold(lowerer.lowerExprExpecting(arg, STRING), "%rawMode"),
       ]);
-    } else if (form === "mixed") {
+    } else {
       native = call("process.stdinSetRawModeValue", [
         hold(lowerer.coerceToExpected(lowerer.lowerExpr(arg), DYN), "%rawMode"),
       ]);
-    } else {
-      lowerer.noLowering(
-        `stdin.setRawMode of '${lowerer.checker.typeToString(lowerer.typeOf(arg))}' modes`,
-        arg,
-        "the mode is a boolean or a string here — narrow unions first",
-      );
-      native = call("process.stdinSetRawMode", [boolLit(false, loc)]);
     }
   }
   return {
@@ -1923,15 +1902,7 @@ export function processStreamValueMember(
       loc,
     });
   }
-  if (stdin && member === "rawMode") {
-    return withEffect({
-      kind: "libCall",
-      fn: "process.stdinRawMode",
-      args: [],
-      type: stdinRawModeType(lowerer),
-      loc,
-    });
-  }
+  if (stdin && member === "rawMode") return withEffect(stdinRawModeRead(lowerer, loc));
   if (stdin && member === "readableLength") {
     return withEffect({ kind: "libCall", fn: "stdin.readableLength", args: [], type: F64, loc });
   }
@@ -2052,15 +2023,7 @@ export function lowerProcessStreamProperty(
   if (direct === "stdin" && member === "readableLength") {
     return { kind: "libCall", fn: "stdin.readableLength", args: [], type: F64, loc: locOf(expr) };
   }
-  if (direct === "stdin" && member === "rawMode") {
-    return {
-      kind: "libCall",
-      fn: "process.stdinRawMode",
-      args: [],
-      type: stdinRawModeType(lowerer),
-      loc: locOf(expr),
-    };
-  }
+  if (direct === "stdin" && member === "rawMode") return stdinRawModeRead(lowerer, locOf(expr));
   if (
     member !== "isTTY" &&
     member !== "columns" &&
@@ -2184,15 +2147,7 @@ export function lowerProcessStreamProperty(
   if (member === "destroyed" && stream !== "stdin")
     return { kind: "boolLit", value: false, type: BOOL, loc };
   if (stream === "stdin") {
-    if (member === "rawMode") {
-      return {
-        kind: "libCall",
-        fn: "process.stdinRawMode",
-        args: [],
-        type: stdinRawModeType(lowerer),
-        loc,
-      };
-    }
+    if (member === "rawMode") return stdinRawModeRead(lowerer, loc);
     if (member !== "isRaw") return null;
     // Node answers the raw-mode flag of a TTY stdin and undefined on
     // anything else (a pipe-backed stdin); the runtime sentinel carries

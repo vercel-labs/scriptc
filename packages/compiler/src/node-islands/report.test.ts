@@ -133,6 +133,34 @@ describe("decisions", () => {
     ]);
   });
 
+  test("off: a package that only generates code from strings still builds natively", () => {
+    const codegen = "/app/node_modules/e";
+    const r = buildNodeIslandReport({
+      entry: "/app/main.ts",
+      scan: {
+        modules: [
+          mod(null, "/app/main.ts"),
+          mod("e", `${codegen}/index.js`, [
+            marker(`${codegen}/index.js`, "R1.1", "code-from-string"),
+          ]),
+        ],
+        edges: [edge(null, "e")],
+        refusals: [],
+      },
+      npm: [],
+      diagnostics: [],
+      fences: [],
+      policy: nodeIslandPolicy(emptyProjectConfig(), { mode: "off" }, "/app/main.ts"),
+    });
+    // The package compiles natively and throws where Node compiles the string
+    // (SC6010's business), so islands off must not fail it as a package outside
+    // the native subset (SC8002); a package that cannot compile natively still
+    // fails, which the off test above covers.
+    expect(r.violations).toEqual([]);
+    expect(r.islands).toEqual([]);
+    expect(r.packages.map((p) => [p.package, p.status])).toEqual([["e", "native"]]);
+  });
+
   test('explicit (or "auto": false): only marked islands', () => {
     const config = parseProjectConfig(
       "/app/package.json",

@@ -1582,11 +1582,7 @@ test("Node island policy from the command line: native, forced, off", () => {
   expect(forced.unknownPackages).toEqual(["not-a-dependency"]);
   const off = analyze(entry, { nodeIslands: { mode: "off" } }).coverage;
   expect(off.nodeIslands!.islands).toEqual([]);
-  expect(off.nodeIslands!.violations.map((v) => v.code)).toEqual([
-    "SC8002",
-    "SC8002",
-    "SC8002",
-  ]);
+  expect(off.nodeIslands!.violations.map((v) => v.code)).toEqual(["SC8002", "SC8002", "SC8002"]);
   expect(coveragePasses(off, "island-gaps")).toBe(false);
 });
 

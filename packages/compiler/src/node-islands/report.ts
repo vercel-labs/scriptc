@@ -217,12 +217,20 @@ export function buildNodeIslandReport(input: NodeIslandReportInput): NodeIslandR
       continue;
     }
     if (policy.mode === "off") {
-      if (outside || forcedNode !== undefined) {
+      // With islands off every package compiles natively, and a package whose
+      // only reason is code generated from strings compiles: it throws where
+      // Node compiles the string (SC6010's business), so the build does not
+      // fail it as outside the native subset (SC8002) the way it fails a
+      // package that cannot compile natively at all.
+      const outsideSubset = s.reasons.some(
+        (r) => r.source !== "pre-scan" || r.reason !== "code-from-string",
+      );
+      if (outsideSubset || forcedNode !== undefined) {
         s.violation = true;
         violations.push(
           nodeIslandsOffDiag(
             s.name,
-            outside ? describe(s.reasons[0]!) : "it is marked to run in Node",
+            outsideSubset ? describe(s.reasons[0]!) : "it is marked to run in Node",
             loc,
           ),
         );

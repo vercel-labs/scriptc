@@ -55,8 +55,49 @@ console.log(String.raw(template, retag(["X", "Y"])));
   const rawObj = raw!["obj"] as IrNode;
   expect(rawObj["kind"]).toBe("varRef");
 
-  // The template and the substitution are held in source order, and `raw`
-  // reads the held template local, so its read follows both evaluations.
+  // The template and the substitution are held in source order, and `raw` is
+  // read after both evaluations: its recordGet reads the held template local,
+  // and the segment count that drives the conversion reads it after the holds.
+  const holders = nodes(
+    ir,
+    (node) => node.kind === "seqExpr" && (node["result"] as IrNode | undefined) === call,
+  );
+  expect(holders).toHaveLength(1);
+  const stmts = holders[0]!["stmts"] as IrNode[];
+  expect(stmts.map((stmt) => stmt["kind"])).toEqual(["varDecl", "varDecl", "varDecl"]);
+  expect(stmts[0]!["localId"]).toBe(rawObj["localId"]);
+  expect((stmts[1]!["init"] as IrNode)["kind"]).toBe("callValue");
+  const segments = stmts[2]!["init"] as IrNode;
+  expect(segments["kind"]).toBe("arrIntrinsic");
+  expect(segments["method"]).toBe("length");
+  expect((segments["receiver"] as IrNode)["kind"]).toBe("recordGet");
+
+  // A template read at run time converts a substitution only where a segment
+  // follows it, behind one guard on the held segment count.
+  const elem = (subs!["elems"] as IrNode[])[0]!;
+  expect(elem["kind"]).toBe("ternary");
+  expect((elem["then"] as IrNode)["kind"]).toBe("toString");
+  const cond = elem["cond"] as IrNode;
+  expect(cond["kind"]).toBe("bin");
+  expect(cond["op"]).toBe(">");
+  expect((cond["left"] as IrNode)["localId"]).toBe(stmts[2]!["localId"]);
+  expect((cond["right"] as IrNode)["value"]).toBe(1);
+});
+
+test("String.raw leaves a substitution its segment loop cannot reach unconverted", async () => {
+  // Node returns after the last raw segment without converting the argument
+  // that would follow it, so the null-prototype Object.groupBy record (whose
+  // ToString throws) never converts and the call answers the segment.
+  const ir = await compileIr(`const grouped = Object.groupBy([1], (): string => "k");
+console.log(String.raw({ raw: ["x"] }, grouped));
+`);
+  const calls = stringRawCalls(ir);
+  expect(calls).toHaveLength(1);
+  const call = calls[0]!;
+  const [, subs] = call["args"] as IrNode[];
+  expect(subs!["elems"] as IrNode[]).toHaveLength(0);
+
+  // The argument still evaluates: it is held in source order before the read.
   const holders = nodes(
     ir,
     (node) => node.kind === "seqExpr" && (node["result"] as IrNode | undefined) === call,
@@ -64,9 +105,6 @@ console.log(String.raw(template, retag(["X", "Y"])));
   expect(holders).toHaveLength(1);
   const stmts = holders[0]!["stmts"] as IrNode[];
   expect(stmts.map((stmt) => stmt["kind"])).toEqual(["varDecl", "varDecl"]);
-  expect(stmts[0]!["localId"]).toBe(rawObj["localId"]);
-  expect((stmts[1]!["init"] as IrNode)["kind"]).toBe("callValue");
-  expect((subs!["elems"] as IrNode[])[0]!["kind"]).toBe("toString");
 });
 
 test("String.raw stringifies bigint substitutions", async () => {
@@ -80,6 +118,30 @@ console.log(String.raw({ raw: ["n=", ""] }, big));
   expect(elems).toHaveLength(1);
   expect(elems[0]!["kind"]).toBe("libCall");
   expect(elems[0]!["fn"]).toBe("bigint.toString");
+});
+
+test("String.raw stringifies a record substitution through the ToString path", async () => {
+  const ir = await compileIr(`const plain = { a: 1 };
+console.log(String.raw({ raw: ["<", ">"] }, plain));
+const counts: Record<string, number> = { a: 1 };
+console.log(String.raw({ raw: ["{", "}"] }, counts));
+`);
+  const calls = stringRawCalls(ir);
+  expect(calls).toHaveLength(2);
+  // A plain data record answers Object.prototype.toString's constant.
+  const [, plainSubs] = calls[0]!["args"] as IrNode[];
+  const plainElems = plainSubs!["elems"] as IrNode[];
+  expect(plainElems[0]!["kind"]).toBe("toString");
+  // An index-signature record may have a null prototype (Object.groupBy
+  // answers one), so its conversion is the interned helper that throws
+  // ToPrimitive's TypeError for one and answers the constant otherwise.
+  const [, countsSubs] = calls[1]!["args"] as IrNode[];
+  const countsElems = countsSubs!["elems"] as IrNode[];
+  expect(countsElems[0]!["kind"]).toBe("call");
+  const helper = ir["functions"] as IrNode[];
+  const guard = helper.find((fn) => String(fn["name"]).startsWith("%rec.tostr"));
+  expect(guard).toBeDefined();
+  expect(JSON.stringify(guard)).toContain("Cannot convert object to primitive value");
 });
 
 test("String.raw holds a side-effecting undefined substitution in source order", async () => {
@@ -98,12 +160,13 @@ console.log(String.raw(template, (template.raw = ["X", "Y"], undefined)));
   const stmts = holders[0]!["stmts"] as IrNode[];
   // The template and the substitution are held before the raw read, and the
   // substitution's assignment stays inside the held initializer.
-  expect(stmts.map((stmt) => stmt["kind"])).toEqual(["varDecl", "varDecl"]);
+  expect(stmts.map((stmt) => stmt["kind"])).toEqual(["varDecl", "varDecl", "varDecl"]);
   expect(stmts[0]!["localId"]).toBe((raw!["obj"] as IrNode)["localId"]);
   const init = stmts[1]!["init"] as IrNode;
   expect(init["kind"]).toBe("seqExpr");
   expect((init["result"] as IrNode)["value"]).toBe("undefined");
   const elem = (subs!["elems"] as IrNode[])[0]!;
-  expect(elem["kind"]).toBe("varRef");
-  expect(elem["localId"]).toBe(stmts[1]!["localId"]);
+  expect(elem["kind"]).toBe("ternary");
+  expect((elem["then"] as IrNode)["kind"]).toBe("varRef");
+  expect((elem["then"] as IrNode)["localId"]).toBe(stmts[1]!["localId"]);
 });

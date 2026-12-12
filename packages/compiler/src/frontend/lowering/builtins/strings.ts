@@ -55,6 +55,19 @@ function isLiteralValue(value: IrExpr): boolean {
   );
 }
 
+/** The number of raw segments a template spells, when that template is an
+ * object literal whose `raw` member is an inline array literal. String.raw
+ * converts a substitution only where a segment follows it, so this count
+ * decides which ones convert at all; any other template reads its `raw`
+ * length at run time (null). */
+function literalRawSegments(tmpl: IrExpr): number | null {
+  if (tmpl.kind !== "recordLit") return null;
+  const rawField = tmpl.fields.find((f) => f.name === "raw");
+  const raws = rawField?.value;
+  if (!raws || raws.kind !== "arrayLit" || (raws.spreads?.length ?? 0) > 0) return null;
+  return raws.elems.length;
+}
+
 /** `String.fromCharCode/fromCodePoint(...source)` over a BigInt typed array
  * or an untyped source spreads through the iterator protocol, as in Node: a
  * detached view throws the values iterator's TypeError before any element is
@@ -101,11 +114,14 @@ export function lowerStringStaticCall(
   // String.raw(template, ...substitutions): the template's `raw` member
   // is a string[] read off any record that carries one (the lib's
   // parameter type — an object literal or a TemplateStringsArray-shaped
-  // record); each substitution stringifies through the static ToString
-  // (numbers/booleans/strings/bigints — the toString node and the bigint
-  // helper; records print "[object Object]" there like JS) and packs into
-  // ONE string[] literal, the fromCharCode convention. The runtime
-  // interleaves per the spec's loop.
+  // record); each substitution the segment loop reaches stringifies through
+  // the ToString path used by `String(x)` and `${x}` (numbers, booleans and
+  // strings as their text, bigints through the bigint helper, records
+  // through the record rules — Object.prototype.toString's constant, the
+  // source a linked copy keeps, a null-prototype record's TypeError) and
+  // packs into ONE string[] literal, the fromCharCode convention. A
+  // substitution with no following segment is never converted, as in Node.
+  // The runtime interleaves per the spec's loop.
   if (member === "raw") {
     if (
       call.arguments.nodes.length < 1 ||
@@ -150,10 +166,22 @@ export function lowerStringStaticCall(
       type: rawT,
       loc,
     };
-    const subs = call.arguments.nodes.slice(1).map((a): IrExpr => {
+    // The segment loop converts a substitution only where a segment follows
+    // it, so `raw.length - 1` substitutions are the most it can reach and the
+    // rest are never converted: String.raw({ raw: ["x"] }, Object.groupBy([1],
+    // () => "k")) is "x" in Node, which returns after the last segment without
+    // running the groupBy record's ToString — the one that throws for a
+    // null-prototype record. A template literal spells its raw array here, so
+    // that count is known and the arguments beyond it stay held, unconverted
+    // values; any other template reads it at run time.
+    const literalSegments = literalRawSegments(tmpl);
+    const converts = (index: number): boolean =>
+      literalSegments === null || index < literalSegments - 1;
+    const subs = call.arguments.nodes.slice(1).map((a, index): IrExpr | null => {
       const v = lowerer.lowerExpr(a);
       const kind = v.type.kind;
       if (
+        converts(index) &&
         !isUnitType(v.type) &&
         kind !== "string" &&
         kind !== "bigint" &&
@@ -170,13 +198,64 @@ export function lowerStringStaticCall(
       // A unit-typed substitution keeps its own sequencing (an assignment or
       // a call inside the expression still runs), but it is held as the text
       // it spells, since a hidden local cannot carry a bare unit type.
-      if (isUnitType(v.type)) return hold(lowerer.ensureString(v, a));
-      const held = hold(v);
-      if (held.type.kind === "string") return held;
-      if (held.type.kind === "bigint") return lowerer.ensureString(held, a);
-      return { kind: "toString", operand: held, type: STRING, loc };
+      const held = isUnitType(v.type) ? hold(lowerer.ensureString(v, a)) : hold(v);
+      if (!converts(index)) return null;
+      if (isUnitType(v.type)) return held;
+      // Every other substitution goes through the ToString path `String(x)`
+      // and `${x}` take, over the value held above. A string passes through;
+      // a record answers Object.prototype.toString ("[object Object]"), the
+      // conversion of the source a linked copy keeps, or a null-prototype
+      // record's TypeError. A shape that path cannot convert (a tuple, a
+      // record carrying its own `toString`) is refused there instead of
+      // spelling "[object Object]" over a value Node prints differently.
+      return lowerer.ensureString(held, a);
     });
-    const packedSubs: IrExpr = { kind: "arrayLit", elems: subs, type: rawT, loc };
+    let packedSubs: IrExpr;
+    if (literalSegments !== null) {
+      packedSubs = {
+        kind: "arrayLit",
+        elems: subs.filter((s): s is IrExpr => s !== null),
+        type: rawT,
+        loc,
+      };
+    } else {
+      // Node hoists the segment count before its loop (LengthOfArrayLike of
+      // `raw`, read once), so ONE read drives every conversion below: the
+      // substitution at `index` converts only where `index + 1 < raw.length`,
+      // and the others answer an empty string the loop never reads.
+      const segments = lowerer.declareHiddenLocal("%stringRawSegments", F64);
+      stmts.push({
+        kind: "varDecl",
+        localId: segments.id,
+        init: { kind: "arrIntrinsic", method: "length", receiver: raw, args: [], type: F64, loc },
+        loc,
+      });
+      const reached = (index: number): IrExpr => ({
+        kind: "bin",
+        op: ">",
+        left: varRef(segments.id, F64, loc),
+        right: numLit(index + 1, loc),
+        type: BOOL,
+        loc,
+      });
+      packedSubs = {
+        kind: "arrayLit",
+        elems: subs.map((s, index) =>
+          s === null
+            ? strLit("", loc)
+            : {
+                kind: "ternary",
+                cond: reached(index),
+                then: s,
+                else_: strLit("", loc),
+                type: STRING,
+                loc,
+              },
+        ),
+        type: rawT,
+        loc,
+      };
+    }
     const result: IrExpr = {
       kind: "libCall",
       fn: "string.raw",

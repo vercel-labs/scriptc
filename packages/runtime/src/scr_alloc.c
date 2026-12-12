@@ -86,16 +86,20 @@ static void scr_sa_thread_large_note(void);
 #endif
 
 #if defined(SCR_SA_THP) && defined(__GLIBC__)
-#include <stdio.h>
+#include <fcntl.h>
 #include <string.h>
+#include <unistd.h>
 /* The system's THP mode: 'a' (always), 'm' (madvise), 'n' (never), or 0
- * when the kernel has no THP setting to read. */
+ * when the kernel has no THP setting to read. The file is read with plain
+ * reads: opening and closing a stream allocates a buffer and locks, which
+ * costs more than the read on a start-up path. */
 static char scr_sa_thp_mode(void) {
-  FILE *f = fopen("/sys/kernel/mm/transparent_hugepage/enabled", "r");
-  if (!f) return 0;
+  int fd = open("/sys/kernel/mm/transparent_hugepage/enabled", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return 0;
   char buf[96] = {0};
-  size_t n = fread(buf, 1, sizeof buf - 1, f);
-  fclose(f);
+  ssize_t n = read(fd, buf, sizeof buf - 1);
+  close(fd);
+  if (n <= 0) return 0;
   buf[n] = 0;
   if (strstr(buf, "[always]")) return 'a';
   if (strstr(buf, "[madvise]")) return 'm';
@@ -133,21 +137,26 @@ static char scr_sa_thp_mode(void) {
 #define SCR_SA_DUMP 1
 #define SCR_SA_DUMP_STEP ((size_t)1 << 20)
 #define SCR_SA_DUMP_GRAIN ((size_t)2 << 20) /* a multiple of the page size */
-#include <stdio.h>
+#include <fcntl.h>
 #include <sys/resource.h>
+#include <unistd.h>
 /* Whether carved chunks are made dumpable; set before the window is
  * published. */
 static bool scr_sa_dump_chunks;
 
 /* Whether the kernel would write a core of this process (see above); true
- * when a setting cannot be read. */
+ * when a setting cannot be read. Only the first byte of the pattern decides
+ * between a handler or socket ('|', '@') and a file, and plain reads avoid
+ * the stream buffer that a start-up path would allocate and lock. */
 static bool scr_sa_cores_written(void) {
   struct rlimit core;
   if (getrlimit(RLIMIT_CORE, &core) != 0 || core.rlim_cur != 0) return true;
-  FILE *f = fopen("/proc/sys/kernel/core_pattern", "r");
-  if (!f) return true;
-  int c = fgetc(f);
-  fclose(f);
+  int fd = open("/proc/sys/kernel/core_pattern", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return true;
+  char c = 0;
+  ssize_t n = read(fd, &c, 1);
+  close(fd);
+  if (n <= 0) return false;
   return c == '|' || c == '@';
 }
 #endif
@@ -575,8 +584,10 @@ static void scr_sa_prefault_ahead(unsigned c, char *lo, char *hi) {
  * fixes glibc's otherwise adaptive mmap and trim thresholds, so they are
  * set to the adaptive maxima the heap of such a program reaches anyway. */
 #if defined(SCR_SA_THP) && defined(__GLIBC__)
+#include <fcntl.h>
 #include <malloc.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <unistd.h>
 #define SCR_SA_HEAP_HUGE_AFTER ((uintptr_t)8 << 20)
 #define SCR_SA_HEAP_TOP_PAD (32 << 20)
@@ -702,9 +713,12 @@ static void scr_sa_thread_heap_note(void *p, size_t n) {
   if (mode == 0) {
     int undecided = 0;
     const char *tunables = scr_getenv("GLIBC_TUNABLES");
-    FILE *f = fopen("/proc/sys/vm/overcommit_memory", "r");
-    int overcommit = f ? fgetc(f) : '0';
-    if (f) fclose(f);
+    int fd = open("/proc/sys/vm/overcommit_memory", O_RDONLY | O_CLOEXEC);
+    char overcommit = '0';
+    if (fd >= 0) {
+      (void)read(fd, &overcommit, 1);
+      close(fd);
+    }
     /* Loaded through volatile: the compiler takes two declared functions
      * to have different addresses. */
     void *(*volatile used)(size_t) = malloc, *(*volatile own)(size_t) = __libc_malloc;

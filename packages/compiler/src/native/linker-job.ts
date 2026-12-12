@@ -36,6 +36,8 @@ export interface LinkerJobRun {
 
 /** One link's use of LinkerJobs, with its own paths and stage. */
 export interface LinkerJobLink {
+  /** The job runs in the embedded helper, so the driver must not link it. */
+  readonly embedded: boolean;
   run(args: string[], list: boolean): LinkerJobRun | null;
   record(args: string[], output: string, driverInputs?: InputIdentity[]): void;
 }
@@ -78,6 +80,47 @@ function jobArguments(line: string): string[] | null {
   return args.length === 0 || line.slice(end).trim() !== "" ? null : args;
 }
 
+/** The one linker job the driver would run for `args`, from its `-v -###`
+ * trace; null unless the trace names exactly one absolute job. */
+export function traceLinkerJob(driver: string, args: readonly string[]): string[] | null {
+  try {
+    const result = spawnSync(driver, [...args, "-v", "-###"], {
+      encoding: "utf8",
+      stdio: "pipe",
+    });
+    if (result.error !== undefined || result.status !== 0 || result.signal !== null) return null;
+    const lines = (result.stdout + "\n" + result.stderr)
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith(' "'));
+    if (lines.length !== 1) return null;
+    const job = jobArguments(lines[0]!);
+    return job !== null && job.length > 0 && isAbsolute(job[0]!) ? job : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Runs a traced linker job in the helper's own lld. Null when the helper
+ * could not start; a nonzero status is the link's failure. */
+export function runEmbeddedLink(
+  helper: string,
+  job: readonly string[],
+): { output: string; status: number } | null {
+  try {
+    const result = spawnSync(helper, ["link-elf", "ld.lld", ...job.slice(1)], {
+      encoding: "utf8",
+      stdio: "pipe",
+    });
+    if (result.error !== undefined) return null;
+    return {
+      output: (result.stdout ?? "") + "\n" + (result.stderr ?? ""),
+      status: result.status ?? 1,
+    };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Linux links through a clang driver with lld. The driver only starts ld.lld
  * with a job it derives from its arguments, its environment, its own
@@ -88,6 +131,13 @@ function jobArguments(line: string): string[] | null {
  * paths still have those identities runs ld.lld with the job directly; every
  * other link runs through the driver.
  */
+/** A helper that can link in this process (`link-elf`): the job runs there
+ * instead of in the lld the driver names. */
+export interface EmbeddedLinker {
+  helper: string;
+  executable: InputIdentity;
+}
+
 export class LinkerJobs {
   /** A job run that failed in this build: later links run through the
    * driver, which reports the error. */
@@ -97,6 +147,7 @@ export class LinkerJobs {
     private readonly cache: NativeCache,
     private readonly driver: string,
     private readonly driverIdentity: InputIdentity,
+    private readonly embedded?: EmbeddedLinker,
   ) {}
 
   /** Null unless the link is a host Linux link through a clang driver with
@@ -108,6 +159,7 @@ export class LinkerJobs {
     toolchain: NativeToolchain,
     lld: readonly string[],
     sanitize: boolean,
+    embedded?: Omit<EmbeddedLinker, "executable">,
   ): LinkerJobs | null {
     const target = toolchain.target;
     if (
@@ -124,7 +176,11 @@ export class LinkerJobs {
     try {
       const driver = commandPath(toolchain.linker);
       if (!/^clang(-\d+)?$/.test(basename(realpathSync(driver)))) return null;
-      return new LinkerJobs(cache, driver, identity(driver));
+      const linker =
+        embedded === undefined
+          ? undefined
+          : { helper: embedded.helper, executable: identity(embedded.helper) };
+      return new LinkerJobs(cache, driver, identity(driver), linker);
     } catch {
       return null;
     }
@@ -133,6 +189,7 @@ export class LinkerJobs {
   /** The link whose own inputs and output are `paths`, in `stage`. */
   link(paths: readonly string[], stage: string): LinkerJobLink {
     return {
+      embedded: this.embedded !== undefined,
       run: (args, list) => this.run(args, paths, stage, list),
       record: (args, output, driverInputs) => this.record(args, paths, stage, output, driverInputs),
     };
@@ -152,6 +209,7 @@ export class LinkerJobs {
       JSON.stringify({
         schema: 1,
         driver: this.driverIdentity,
+        embedded: this.embedded?.executable ?? null,
         args: shape,
         environment: toolchainEnvironmentFingerprint(),
         cwd: process.cwd(),
@@ -193,7 +251,10 @@ export class LinkerJobs {
       }
       if (entry === null || entry.job === null) return null;
       const job = entry.job.map((token) => (typeof token === "number" ? paths[token]! : token));
-      const result = spawnSync(job[0]!, job.slice(1), {
+      const program = this.embedded === undefined ? job[0]! : this.embedded.helper;
+      const argv =
+        this.embedded === undefined ? job.slice(1) : ["link-elf", "ld.lld", ...job.slice(1)];
+      const result = spawnSync(program, argv, {
         encoding: "utf8",
         stdio: "pipe",
       });
@@ -275,7 +336,13 @@ export class LinkerJobs {
     roots: string[],
   ): (string | number)[] | null {
     if (job === null || job.length === 0) return null;
-    if (!isAbsolute(job[0]!) || basename(job[0]!) !== "ld.lld") return null;
+    if (!isAbsolute(job[0]!)) return null;
+    const program = basename(job[0]!);
+    if (
+      program !== "ld.lld" &&
+      !(this.embedded !== undefined && program === basename(this.embedded.helper))
+    )
+      return null;
     const index = new Map(paths.map((path, i) => [path, i]));
     const used = new Set<number>();
     const tokens: (string | number)[] = [];

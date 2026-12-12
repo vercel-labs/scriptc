@@ -5,11 +5,16 @@
  * repository, and scripts/refresh-llvm-profile.mjs collects the profile. */
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
 
 export const LLVM_VERSION = "22.1.8";
+/** The commit and repository the release archive was built from. lld writes
+ * them into every executable's .comment, so a source-tarball build sets them
+ * instead of leaving the line shorter than the release lld's. */
+export const LLVM_REPOSITORY = "https://github.com/llvm/llvm-project";
+export const LLVM_REVISION = "ca7933e47d3a3451d81e72ac174dcb5aa28b59d1";
 /** The release of this repository that holds the distribution archives. A
  * new profile or LLVM version gets a new tag. */
 export const LLVM_DIST_TAG = "llvm-22.1.8-pgo.1";
@@ -33,7 +38,7 @@ export function writeLlvmProfile(dir, profile = llvmProfile) {
  * ThinLTO; `instrumented` builds the IR-instrumented libraries the profile
  * is collected with. clang and lld come from PATH and must be LLVM_VERSION,
  * since the profile's format and hashes follow the compiler. */
-export function llvmCmakeArgs({ source, build, prefix, profile, instrumented }) {
+export function llvmCmakeArgs({ source, build, prefix, profile, instrumented, withLld = false }) {
   const version = execFileSync("clang", ["--version"], { encoding: "utf8" });
   if (!version.includes(`clang version ${LLVM_VERSION}`))
     throw new Error(`the LLVM distribution is built with clang ${LLVM_VERSION}; found ${version}`);
@@ -46,11 +51,13 @@ export function llvmCmakeArgs({ source, build, prefix, profile, instrumented }) 
     "Ninja",
     "-DCMAKE_BUILD_TYPE=Release",
     `-DCMAKE_INSTALL_PREFIX=${prefix}`,
+    `-DLLVM_FORCE_VC_REPOSITORY=${LLVM_REPOSITORY}`,
+    `-DLLVM_FORCE_VC_REVISION=${LLVM_REVISION}`,
     "-DCMAKE_C_COMPILER=clang",
     "-DCMAKE_CXX_COMPILER=clang++",
     "-DLLVM_USE_LINKER=lld",
     "-DLLVM_TARGETS_TO_BUILD=X86;AArch64;WebAssembly",
-    "-DLLVM_ENABLE_PROJECTS=",
+    `-DLLVM_ENABLE_PROJECTS=${withLld ? "lld" : ""}`,
     "-DLLVM_ENABLE_ASSERTIONS=OFF",
     "-DLLVM_ENABLE_ZLIB=FORCE_ON",
     "-DLLVM_ENABLE_ZSTD=FORCE_ON",
@@ -92,5 +99,20 @@ export function helperLlvmDistArgs(build) {
       "-DSCRIPTC_LLVM_PROFILE_GENERATE=ON",
     );
   else args.push("-DSCRIPTC_LLVM_PROFILE_GENERATE=OFF");
+  // SCRIPTC_EMBED_LLD=1 links lld's ELF driver into the helper. The lld
+  // libraries and headers are installed beside the LLVM install named by
+  // LLVM_DIR (scripts/build-static-lld.mjs --libraries). The option is a
+  // CMake cache value, so every configure names it: a build directory first
+  // configured with it on must not keep it on when the environment drops it.
+  if (process.env.SCRIPTC_EMBED_LLD === "1") {
+    const prefix = resolve(process.env.LLVM_DIR ?? "", "../../..");
+    args.push(
+      "-DSCRIPTC_EMBED_LLD=ON",
+      `-DSCRIPTC_LLD_INCLUDE_DIR=${join(prefix, "include")}`,
+      `-DSCRIPTC_LLD_LIBS=${join(prefix, "lib", "liblldELF.a")};${join(prefix, "lib", "liblldCommon.a")}`,
+    );
+  } else {
+    args.push("-DSCRIPTC_EMBED_LLD=OFF", "-DSCRIPTC_LLD_INCLUDE_DIR=", "-DSCRIPTC_LLD_LIBS=");
+  }
   return args;
 }

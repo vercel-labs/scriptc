@@ -25,6 +25,11 @@ set(SCRIPTC_LLVM_PROFILE_USE "" CACHE FILEPATH
     "Indexed profile the helper's own sources are optimized with")
 option(SCRIPTC_LLVM_PROFILE_GENERATE
        "Instrument the helper's sources to collect that profile" OFF)
+# Prototype: link lld's ELF driver into the helper and expose "link-elf", so a
+# link runs in this process with the LLVM libraries it already carries.
+option(SCRIPTC_EMBED_LLD "Link lld's ELF driver into the helper" OFF)
+set(SCRIPTC_LLD_INCLUDE_DIR "" CACHE PATH "lld source include directory")
+set(SCRIPTC_LLD_LIBS "" CACHE STRING "Semicolon-separated lld static libraries")
 
 # These must be cache variables before project() enables the Apple toolchain.
 # A target property named OSX_DEPLOYMENT_TARGET is not recognized by CMake and
@@ -82,7 +87,13 @@ if(TARGET zstd::libzstd_shared AND TARGET zstd::libzstd_static)
   endif()
 endif()
 
+set(SCRIPTC_EMBED_LLD_SOURCES)
+if(SCRIPTC_EMBED_LLD)
+  list(APPEND SCRIPTC_EMBED_LLD_SOURCES src/link.cpp)
+endif()
+
 add_executable(scriptc-llvm-codegen
+  ${SCRIPTC_EMBED_LLD_SOURCES}
   src/cache.cpp
   src/cpu-copies.cpp
   src/diagnostics.cpp
@@ -102,6 +113,10 @@ add_executable(scriptc-llvm-codegen
 
 target_compile_features(scriptc-llvm-codegen PRIVATE cxx_std_17)
 target_include_directories(scriptc-llvm-codegen PRIVATE ${LLVM_INCLUDE_DIRS})
+if(SCRIPTC_EMBED_LLD)
+  target_include_directories(scriptc-llvm-codegen PRIVATE ${SCRIPTC_LLD_INCLUDE_DIR})
+  target_compile_definitions(scriptc-llvm-codegen PRIVATE SCRIPTC_EMBED_LLD=1)
+endif()
 target_compile_definitions(scriptc-llvm-codegen PRIVATE
   ${LLVM_DEFINITIONS}
   SCRIPTC_PACKAGE_VERSION="${SCRIPTC_PACKAGE_VERSION}"
@@ -144,6 +159,15 @@ target_compile_definitions(scriptc-llvm-codegen PRIVATE
   SCRIPTC_TARGET_BACKENDS="${SCRIPTC_TARGET_BACKENDS_JSON}"
   SCRIPTC_ALLOWED_TARGETS="${SCRIPTC_ALLOWED_TARGETS}"
 )
+
+# LLVM components the embedded lld's ELF driver needs beyond the helper's own.
+set(SCRIPTC_LLD_LLVM_COMPONENTS)
+if(SCRIPTC_EMBED_LLD)
+  list(APPEND SCRIPTC_LLD_LLVM_COMPONENTS Option BinaryFormat DebugInfoDWARF Object MC)
+  if(TARGET LLVMDTLTO)
+    list(APPEND SCRIPTC_LLD_LLVM_COMPONENTS DTLTO)
+  endif()
+endif()
 
 if(SCRIPTC_STATIC_LINUX_BUILD)
   # CMake's imported LLVM targets carry transitive archive interfaces that
@@ -195,7 +219,7 @@ if(SCRIPTC_STATIC_LINUX_BUILD)
     endif()
   endfunction()
 
-  set(SCRIPTC_LLVM_LINK_ROOTS ${SCRIPTC_LLVM_TARGET_LIBS} BitReader BitWriter IRReader LTO Linker Passes ProfileData TransformUtils)
+  set(SCRIPTC_LLVM_LINK_ROOTS ${SCRIPTC_LLVM_TARGET_LIBS} BitReader BitWriter IRReader LTO Linker Passes ProfileData TransformUtils ${SCRIPTC_LLD_LLVM_COMPONENTS})
   foreach(component IN LISTS SCRIPTC_LLVM_LINK_ROOTS)
     if(TARGET "LLVM${component}")
       scriptc_collect_llvm_target("LLVM${component}")
@@ -228,10 +252,11 @@ else()
     Support
     Target
     TransformUtils
+    ${SCRIPTC_LLD_LLVM_COMPONENTS}
   )
   list(REMOVE_DUPLICATES SCRIPTC_LLVM_LIBS)
 endif()
-target_link_libraries(scriptc-llvm-codegen PRIVATE ${SCRIPTC_LLVM_LIBS} ${SCRIPTC_LLVM_SYSTEM_LIBS})
+target_link_libraries(scriptc-llvm-codegen PRIVATE ${SCRIPTC_LLD_LIBS} ${SCRIPTC_LLVM_LIBS} ${SCRIPTC_LLVM_SYSTEM_LIBS})
 
 if(SCRIPTC_LLVM_THINLTO)
   target_compile_options(scriptc-llvm-codegen PRIVATE -flto=thin)

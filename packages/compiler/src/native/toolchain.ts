@@ -34,6 +34,8 @@ export interface NativeToolchain {
   declarationsRoot?: string;
   /** The compile-time evaluator, beside the helper in its package. */
   comptimeExecutable?: string;
+  /** The distribution's own ld.lld, beside the helper in its package. */
+  lld?: string;
   wasiNodeRunner?: string;
   /** The prebuilt lib diagnostics the distribution ships, present while the
    * checker is the distribution's own tsc-ts (lib-diagnostics.ts). */
@@ -271,6 +273,9 @@ export function loadNativeToolchain(
       "bin",
       host.platform === "win32" ? "scriptc-comptime.exe" : "scriptc-comptime",
     ),
+    ...(host.platform === "linux" && existsSync(join(helperPackageRoot, "bin", "ld.lld"))
+      ? { lld: join(helperPackageRoot, "bin", "ld.lld") }
+      : {}),
     ...(manifest.wasi_node_runner === undefined
       ? {}
       : { wasiNodeRunner: pathFrom(root, manifest.wasi_node_runner) }),

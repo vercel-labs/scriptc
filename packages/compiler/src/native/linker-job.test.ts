@@ -20,7 +20,7 @@ import {
   type NativeTargetSpec,
 } from "../backend/targets.js";
 import { NativeCache } from "./cache.js";
-import { LinkerJobs } from "./linker-job.js";
+import { LinkerJobs, runEmbeddedLink, traceLinkerJob } from "./linker-job.js";
 import type { NativeToolchain } from "./toolchain.js";
 
 const directories: string[] = [];
@@ -438,3 +438,69 @@ test.skipIf(hostTarget === null || !hasLld)("the job links the executable the dr
     expect(spawnSync(output, { encoding: "utf8" }).stdout).toBe("linked\n");
   }
 });
+
+test("a traced driver job is parsed from its -### listing", () => {
+  const root = mkdtempSync(join(tmpdir(), "scriptc-trace-job-"));
+  directories.push(root);
+  const driver = script(
+    join(root, "clang"),
+    `#!/bin/sh
+printf ' "/opt/ld.lld" "-z" "relro" "/tmp/a.o" "-o" "out"\\n'
+`,
+  );
+  expect(traceLinkerJob(driver, ["/tmp/a.o", "-o", "out"])).toEqual([
+    "/opt/ld.lld",
+    "-z",
+    "relro",
+    "/tmp/a.o",
+    "-o",
+    "out",
+  ]);
+});
+
+test("an embedded link runs link-elf with a synthetic lld argv0", () => {
+  const root = mkdtempSync(join(tmpdir(), "scriptc-embedded-job-"));
+  directories.push(root);
+  const log = join(root, "log");
+  const helper = script(
+    join(root, "scriptc-llvm-codegen"),
+    `#!/bin/sh
+echo "$*" > "${log}"
+echo "ld.lld: boom" >&2
+exit 1
+`,
+  );
+  const result = runEmbeddedLink(helper, ["/opt/ld.lld", "-o", "out", "/tmp/a.o"]);
+  expect(result?.status).toBe(1);
+  expect(result?.output).toContain("boom");
+  expect(readFileSync(log, "utf8").trim()).toBe("link-elf ld.lld -o out /tmp/a.o");
+});
+
+test.skipIf(process.platform === "win32")(
+  "an embedded helper runs the recorded job with link-elf",
+  () => {
+    const f = fixture();
+    const helper = script(
+      join(f.bin, "scriptc-llvm-codegen"),
+      `#!/bin/sh
+[ "$1" = "link-elf" ] || exit 9
+shift 2
+echo "helper $*" >> "$LOG"
+out=""; prev=""
+for a; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
+printf '%s\\n' "$@" > "$out"
+exit 0
+`,
+    );
+    process.env["LD"] = helper;
+    const jobs = LinkerJobs.open(f.cache, f.toolchain(), ["-fuse-ld=lld"], false, { helper })!;
+    const first = f.stage();
+    const run = jobs.run(first.args, first.paths, first.directory, true);
+    expect(run).not.toBeNull();
+    expect(f.calls()).toEqual([
+      `driver ${first.args.join(" ")} -v -###`,
+      `helper -pie ${f.crt} -L${f.lib} -pthread ${first.paths[0]} -lm -o ${first.output}`,
+    ]);
+    expect(readFileSync(first.output, "utf8")).toContain(first.paths[0]);
+  },
+);

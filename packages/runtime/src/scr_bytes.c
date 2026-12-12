@@ -3801,40 +3801,6 @@ __attribute__((always_inline)) static inline size_t scr_latin1_into(uint8_t *dst
   return o;
 }
 
-/* The text of base64/hex decoding is read one UTF-16 code unit at a time, and
- * a unit above 0xFF is never a digit: Node does not truncate it to its low
- * byte (U+0130 would otherwise read as '0'), so "0İ0" decodes hex to nothing
- * and base64 to the two '0' digits only. Narrow to one byte per code unit,
- * writing 0xFF for each unit above 0xFF — a byte both digit tables reject, so
- * hex stops there and base64 skips it, exactly as Node's decoders do. An
- * astral code point is two such units; string storage that is not well-formed
- * (raw header bytes) gives its bytes, which are units 0x00..0xFF. */
-static ScrBytes *scr_bytes_encoded_text_units(const ScrStr *s) {
-  const uint8_t *in = (const uint8_t *)s->data;
-  size_t n = s->len;
-  ScrBytes *b = scr_bytes_conversion_storage(n);
-  uint8_t *out = b->data;
-  size_t i = 0, o = 0;
-  while (i < n) {
-    size_t ascii = scr_bytes_ascii_prefix(in + i, n - i);
-    if (ascii) {
-      memcpy(out + o, in + i, ascii);
-      o += ascii;
-      i += ascii;
-    }
-    if (i == n) break;
-    uint32_t cp = scr_bytes_next_cp(in, n, &i);
-    if (cp <= 0xff) {
-      out[o++] = (uint8_t)cp;
-    } else {
-      out[o++] = 0xff;
-      if (cp > 0xffff) out[o++] = 0xff;
-    }
-  }
-  b->len = o;
-  return b;
-}
-
 /* Encodes s into sink's pool room when its upper bound fits there, else into
  * fresh private storage. The result's len is the bytes written; a pool
  * result is &sink->header, never released. */
@@ -3877,10 +3843,15 @@ static ScrBytes *scr_bytes_encode_str(ScrBytesSink *sink, const ScrStr *s, const
   }
   bool hex = scr_enc_is(enc, "hex");
   if (hex || scr_enc_is(enc, "base64") || scr_enc_is(enc, "base64url")) {
-    /* ASCII can borrow storage; other text decodes over its UTF-16 units. */
+    /* Node interprets encoded text as the low byte of each UTF-16 unit, so
+     * "0İ0" keeps U+0130 as '0' and an astral pair contributes both low
+     * bytes. ASCII can borrow storage; other text must preserve that
+     * truncation. */
     ScrBytes *narrowed = NULL;
     if (!scr_str_known_ascii(s) && scr_bytes_ascii_prefix(in, n) != n) {
-      narrowed = scr_bytes_encoded_text_units(s);
+      ScrStr *latin1 = scr_str_new("latin1", 6);
+      narrowed = scr_bytes_encode_str(NULL, s, latin1);
+      scr_str_release(latin1);
       in = narrowed->data;
       n = narrowed->len;
     }

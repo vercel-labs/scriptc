@@ -1,9 +1,11 @@
 // Buffer.from(text, "hex" | "base64" | "base64url") reads the source one
-// UTF-16 code unit at a time, and a unit above 0xFF is never a digit: Node
-// does not keep its low byte. "0İ0" (U+0130's low byte is '0') must decode
-// hex to nothing and base64 to the two ASCII '0' digits only, and a lone
-// surrogate or astral pair contributes no digits either. Padding, whitespace
-// and invalid characters still behave the way they do around ASCII text.
+// UTF-16 code unit at a time and keeps each unit's low byte, as the pinned
+// Node 24.22.1 does: U+0130 contributes '0', "ŁŁ" contributes "AA", and an
+// astral pair contributes the low bytes of both surrogates, one of them '='.
+// A low byte that is not a digit stops hex and is skipped by base64, so
+// padding, whitespace and invalid characters behave as they do around ASCII
+// text. (Node 24.24 dropped the low byte and skips such units; the pin is the
+// differential oracle.)
 
 const texts = [
   "ŁŁ",
@@ -59,7 +61,7 @@ for (const text of texts) {
 }
 
 // Long text keeps the fast path's eight-character groups across a character
-// that contributes no digits: the decoded length is the digits' own.
+// whose low byte is a digit.
 const longBase64 = "aGVsbG8".repeat(2000) + "İ" + "YWJjZGVm".repeat(2000);
 const longDecoded = Buffer.from(longBase64, "base64");
 console.log(
@@ -81,7 +83,8 @@ console.log(
 
 // One non-ASCII or astral character at every offset of a valid base64 block
 // exercises the decoder's eight-character fast path and the partial groups
-// that follow it: the character contributes no digits and no alignment.
+// that follow it: the character contributes its low byte, one byte of the
+// stream, whatever that byte is.
 const block = Buffer.from("0123456789abcdefghijklmnopqrstuv").toString("base64");
 for (const bad of ["İ", "Ā", "é", "😀", "\ud800"]) {
   for (let at = 0; at <= 12; at++) {
@@ -96,7 +99,7 @@ for (const bad of ["İ", "Ā", "é", "😀", "\ud800"]) {
   }
 }
 
-// Hex stops at the first unit that is not a digit, wherever the non-ASCII
+// Hex reads pairs of low bytes: a non-digit byte stops it, wherever the
 // character falls between two digits of a pair.
 for (const bad of ["İ", "Ā", "é", "😀"]) {
   for (let at = 0; at <= 6; at++) {

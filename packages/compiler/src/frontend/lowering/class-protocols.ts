@@ -3027,11 +3027,15 @@ export class ClassProtocols {
     );
   }
 
-  /** Whether `type` is a live checked-dynamic native host object, or an intersection containing one. */
-  private isHostObject(type: ts.Type): boolean {
+  /** Whether `type` carries live runtime-handle or tracked-runtime-view provenance, looking through intersections and homomorphic mapped views. */
+  private isRuntimeBacked(type: ts.Type): boolean {
     if (type.isIntersectionType())
-      return ts.constituentTypes(type).some((part) => this.isHostObject(part));
-    return isDynHostObjectType(type, this.hostTypeCtx);
+      return ts.constituentTypes(type).some((part) => this.isRuntimeBacked(part));
+    const mapped = this.mappedViewSource(type);
+    if (mapped !== null && this.isRuntimeBacked(mapped)) return true;
+    if (isDynHostObjectType(type, this.hostTypeCtx)) return true;
+    const symbol = type.getSymbol();
+    return symbol !== undefined && this.runtimeViews.has(symbol);
   }
 
   /** Whether `type` is a pure structural interface declared in a non-stdlib declaration file. */
@@ -3044,14 +3048,21 @@ export class ClassProtocols {
     if (symbol === undefined) return false;
     if (
       (symbol.flags &
-        (ts.SymbolFlags.Class | ts.SymbolFlags.Variable | ts.SymbolFlags.Function)) !==
+        (ts.SymbolFlags.Class |
+          ts.SymbolFlags.Variable |
+          ts.SymbolFlags.Function |
+          ts.SymbolFlags.Namespace |
+          ts.SymbolFlags.Module)) !==
       0
     )
       return false;
     const declarations = symbol.declarations;
     return (
       declarations.length > 0 &&
-      declarations.every((declaration) => !this.isStdlibFile(ts.getSourceFileOfNode(declaration)))
+      declarations.every((declaration) => {
+        const source = ts.getSourceFileOfNode(declaration);
+        return source.isDeclarationFile && !this.isStdlibFile(source);
+      })
     );
   }
 
@@ -3064,7 +3075,7 @@ export class ClassProtocols {
       return element !== undefined && this.carriesIdentity(element, marked);
     }
     if (this.isProgramClassInstance(type)) return true;
-    if (this.isHostObject(type)) return true;
+    if (this.isRuntimeBacked(type)) return true;
     // A Map or Set is a live collection: a record built from it answers the
     // members it copies once and misses every later write. An untyped
     // `new Map()` cannot back a narrower view (see isUntypedCollection), so
@@ -3129,18 +3140,19 @@ export class ClassProtocols {
       return changed;
     }
     const sourceSymbol = source.getSymbol();
-    const hostBacked =
-      this.isHostObject(source) ||
-      (sourceSymbol !== undefined && this.runtimeViews.has(sourceSymbol));
+    const hostBacked = this.isRuntimeBacked(source);
     if (target.isUnionType()) {
-      // Only the arms that accept the value receive it. An accepting arm
-      // that holds it as itself (its own type, its class, or another
-      // representation with identity) needs no structural view.
+      const sourceIsArray = this.checker.isArrayType(source);
       const accepting: ts.Type[] = [];
       for (const part of ts.constituentTypes(target)) {
         if ((part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null)) !== 0) continue;
-        if (part === source || part.getSymbol() === sourceSymbol) return false;
         if (!this.checker.isTypeAssignableTo(source, part)) continue;
+        if (part === source || (sourceSymbol !== undefined && part.getSymbol() === sourceSymbol))
+          return false;
+        if (sourceIsArray && this.checker.isArrayType(part)) {
+          accepting.push(part);
+          continue;
+        }
         if (
           !this.isStructuralTarget(part) &&
           !(hostBacked && this.isExternalStructuralInterface(part))

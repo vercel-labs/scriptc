@@ -84,3 +84,79 @@ main();
   expect(takeFn?.params[0]?.type).toEqual({ kind: "dyn" });
   expect(warnings.filter((w) => w.code === "SC6001")).toEqual([]);
 });
+
+test("mapped runtime views, branded intersections, array unions, and method-only mixed protocols keep dyn", async () => {
+  const { mod, warnings } = await compileIr({
+    "narrow.d.ts": `
+export interface NarrowHeaders {
+  has(name: string): boolean;
+}
+`,
+    "main.ts": `
+import type { NarrowHeaders } from "./narrow.js";
+interface WideHeaders {
+  has(name: string): boolean;
+  delete(name: string): void;
+}
+interface PureReader {
+  read(): Promise<{ done: boolean; value?: Uint8Array }>;
+  releaseLock(): void;
+}
+class PureCustomReader implements PureReader {
+  async read(): Promise<{ done: boolean; value?: Uint8Array }> {
+    return { done: true };
+  }
+  releaseLock(): void {}
+}
+function asReadonly(w: WideHeaders): Readonly<WideHeaders> {
+  return w;
+}
+function takeMapped(n: NarrowHeaders): boolean {
+  return n.has("x");
+}
+function takeUnion(n: NarrowHeaders | string): boolean {
+  return typeof n === "string" ? n.length > 0 : n.has("x");
+}
+function takeArrayUnion(list: NarrowHeaders[] | string): number {
+  return typeof list === "string" ? list.length : list.length;
+}
+async function takePure(r: PureReader): Promise<boolean> {
+  const step = await r.read();
+  r.releaseLock();
+  return step.done;
+}
+const raw = new Headers({ x: "1" });
+const wide: WideHeaders = raw;
+const narrow: NarrowHeaders = asReadonly(wide);
+const branded = raw as Headers & { readonly brand?: never };
+const list: Headers[] = [raw];
+const s = new ReadableStream<Uint8Array>();
+async function main() {
+  console.log(
+    takeMapped(narrow),
+    takeUnion(branded),
+    takeArrayUnion(list),
+    await takePure(s.getReader()),
+    await takePure(new PureCustomReader()),
+  );
+}
+main();
+`,
+  });
+  expect(mod.functions.find((f) => f.name === "takeMapped")?.params[0]?.type).toEqual({
+    kind: "dyn",
+  });
+  expect(mod.functions.find((f) => f.name === "takePure")?.params[0]?.type).toEqual({
+    kind: "dyn",
+  });
+  const takeUnionParam = mod.functions.find((f) => f.name === "takeUnion")?.params[0]?.type;
+  expect(takeUnionParam?.kind).toBe("dyn");
+  const takeArrayUnionParam = mod.functions.find((f) => f.name === "takeArrayUnion")?.params[0]
+    ?.type;
+  expect(takeArrayUnionParam?.kind).toBe("union");
+  if (takeArrayUnionParam?.kind === "union") {
+    const arms = mod.unions.find((u) => u.id === takeArrayUnionParam.unionId)?.arms ?? [];
+    expect(arms).toContainEqual({ kind: "array", elem: { kind: "dyn" } });
+  }
+  expect(warnings.filter((w) => w.code === "SC6001")).toEqual([]);
+});

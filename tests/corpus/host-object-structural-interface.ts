@@ -20,6 +20,26 @@ interface Aborter {
   abort(): void;
 }
 
+interface NarrowHeaderBag {
+  has(name: string): boolean;
+}
+
+interface PureReader {
+  read(): Promise<{ done: boolean; value?: Uint8Array }>;
+  releaseLock(): void;
+}
+
+class PureCustomReader implements PureReader {
+  async read(): Promise<{ done: boolean; value?: Uint8Array }> {
+    return { done: true };
+  }
+  releaseLock(): void {}
+}
+
+function readonlyHeaders(h: HeaderBag): Readonly<HeaderBag> {
+  return h;
+}
+
 class CustomReader implements ByteReader {
   private index = 0;
   readonly closed: Promise<void> = Promise.resolve();
@@ -110,13 +130,30 @@ async function main() {
   const rawHeaders = new Headers({ "x-a": "hello" });
   const bag: HeaderBag = rawHeaders;
   bag.set("x-b", "world");
+  const mappedNarrow: NarrowHeaderBag = readonlyHeaders(bag);
   console.log(
     "headers:",
     bag.get("x-a"),
     bag.get("x-b"),
     bag.has("x-b"),
     (bag as unknown) === (rawHeaders as unknown),
+    mappedNarrow.has("x-b"),
+    (mappedNarrow as unknown) === (rawHeaders as unknown),
   );
+
+  const s4 = new ReadableStream<Uint8Array>({
+    start(c) {
+      c.enqueue(new Uint8Array([42]));
+      c.close();
+    },
+  });
+  const pureHost: PureReader = s4.getReader();
+  const pureClass: PureReader = new PureCustomReader();
+  const ph1 = await pureHost.read();
+  pureHost.releaseLock();
+  const pc1 = await pureClass.read();
+  pureClass.releaseLock();
+  console.log("pure:", ph1.done, ph1.value ? Array.from(ph1.value) : null, pc1.done);
 
   const ac = new AbortController();
   const aborter: Aborter = ac;

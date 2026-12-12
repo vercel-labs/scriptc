@@ -708,8 +708,6 @@ static bool util_deep_equal(const ScrDyn *a, const ScrDyn *b, bool skip,
   if (a->kind == SCR_DYN_PROXY || b->kind == SCR_DYN_PROXY)
     return util_deep_refused("native Proxy values");
 
-  /* Node's objectComparisonStart order: the constructor gate first, then an
-   * array's brand and length, then the Symbol.toStringTag gate. */
   bool both_objects = (a->kind == SCR_DYN_OBJ || a->kind == SCR_DYN_ARR) &&
     (b->kind == SCR_DYN_OBJ || b->kind == SCR_DYN_ARR);
   if (both_objects) {

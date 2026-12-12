@@ -253,6 +253,17 @@ static bool util_style_handle_stream(const ScrDyn *stream) {
   }
 }
 
+/* Node's styleText stream validation (`!isReadableStream && !isWritableStream
+ * && !isNodeStream`), short-circuiting and reading members in Node's order.
+ * 1 is a stream, 0 is none, and -1 leaves an exception pending. */
+static int util_style_stream_kind(const ScrDyn *stream) {
+  int readable = util_style_web_stream(stream, true);
+  int writable = readable == 0 ? util_style_web_stream(stream, false) : 0;
+  int node = readable == 0 && writable == 0 ? util_style_node_stream(stream) : 0;
+  if (readable < 0 || writable < 0 || node < 0) return -1;
+  return readable || writable || node;
+}
+
 /* styleText only needs the color/no-color distinction, rather than the
  * full 4/8/24-bit depth. Follow the ordering of Node 24 internal/tty. */
 bool scr_util_terminal_colors(void) {
@@ -441,22 +452,10 @@ ScrStr *scr_util_style_text(const ScrDyn *format, const ScrDyn *text, const ScrD
           scr_str_release(key);
           if (!value) goto done;
           fd = value->v.num; scr_dyn_release(value);
-        } else if (stream->kind == SCR_DYN_HANDLE) {
-          if (!util_style_handle_stream(stream)) {
-            scr_dyn_arg_type_fail("stream", "an instance of ReadableStream, WritableStream, or Stream", stream);
-            goto done;
-          }
+        } else if (stream->kind == SCR_DYN_HANDLE && util_style_handle_stream(stream)) {
           stdio = false;
           colorize = scr_getenv("FORCE_COLOR") ? scr_util_terminal_colors() : false;
-        } else if (stream->kind == SCR_DYN_OBJ) {
-          int readable = util_style_web_stream(stream, true);
-          int writable = readable == 0 ? util_style_web_stream(stream, false) : 0;
-          int node = readable == 0 && writable == 0 ? util_style_node_stream(stream) : 0;
-          if (readable < 0 || writable < 0 || node < 0) goto done;
-          if (!readable && !writable && !node) {
-            scr_dyn_arg_type_fail("stream", "an instance of ReadableStream, WritableStream, or Stream", stream);
-            goto done;
-          }
+        } else if (stream->kind == SCR_DYN_OBJ && util_style_stream_kind(stream) > 0) {
           stdio = false;
           colorize = util_style_should_colorize(stream);
         } else {

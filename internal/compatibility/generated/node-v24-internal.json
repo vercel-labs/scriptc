@@ -111800,11 +111800,9 @@
           "tests/corpus/util-deep-equal-buffers.ts",
           "tests/corpus/util-deep-equal-builtins.ts",
           "tests/corpus/util-deep-equal-classes.ts",
-          "tests/corpus/util-deep-equal-constructor-accessors.cjs",
+          "tests/corpus/util-deep-equal-constructor-tag.cjs",
           "tests/corpus/util-deep-equal-detached-buffers.cjs",
           "tests/corpus/util-deep-equal-errors.ts",
-          "tests/corpus/util-deep-equal-own-constructor.ts",
-          "tests/corpus/util-deep-equal-tostringtag-accessors.cjs",
           "tests/corpus/util-deprecated-helper-edges.ts",
           "tests/corpus/util-format-class-to-string.ts",
           "tests/corpus/util-format-equality-promisify.ts",
@@ -113581,9 +113579,7 @@
           "tests/corpus/util-deep-equal-buffers.ts",
           "tests/corpus/util-deep-equal-accessors.ts",
           "tests/corpus/util-deep-equal-detached-buffers.cjs",
-          "tests/corpus/util-deep-equal-own-constructor.ts",
-          "tests/corpus/util-deep-equal-tostringtag-accessors.cjs",
-          "tests/corpus/util-deep-equal-constructor-accessors.cjs"
+          "tests/corpus/util-deep-equal-constructor-tag.cjs"
         ]
       },
       "anchorSource": "exact"

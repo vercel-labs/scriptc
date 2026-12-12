@@ -74,6 +74,9 @@
 #include "scr_readline.h"
 #include "scr_generator.h"
 #include "scr_number.h"
+/* Decimal digit forms for float formatting (scr_float_digits.c), linked only
+ * by a program that formats floats through them. */
+#include "scr_float_digits.h"
 #include "scr_bytes.h"
 #include "scr_inspect.h"
 #include "scr_zlib.h"

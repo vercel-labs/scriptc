@@ -163,6 +163,19 @@ Each capability is a feature group. A module declares the groups it uses, and th
 
 The format declares `workers` and `library-mode`, but the first external format version refuses both with `SC3014` until their surfaces are audited for input that did not come from the compiler's own frontend.
 
+## Float digit helpers
+
+Four additive `libCall`s format floating-point values the way Go's `fmt` and Python's `format` do. They are part of `core-static`, and a compiler that lacks them refuses them with `SC3012`:
+
+| `libCall` | Result |
+| --- | --- |
+| `num.f64ShortestDigits(f64)` | The shortest decimal digits that round-trip, as `"[-]<digits>e<exp>"` (`"1e-1"`, `"1234e1"`, `"0"`, `"-0"`, `"Inf"`, `"NaN"`). |
+| `num.f32ShortestDigits(f64)` | The same form after rounding to IEEE-754 binary32 first. |
+| `num.f64FixedEven(f64, digits)` | `digits` (0..325) fraction digits, rounded half-to-even on the exact binary value. |
+| `num.f64ExpEven(f64, digits)` | Scientific form `"d.ddde+EE"` with at least two exponent digits, rounded half-to-even on the exact binary value. |
+
+The two half-to-even forms differ from the ECMAScript `toFixed`/`toExponential` calls, which round ties away from zero. The runtime unit is optional: a module that calls none of them links none of `scr_float_digits.c`.
+
 ## Fail closed
 
 Validation rejects what it cannot prove safe rather than guessing. Unknown fields, unknown discriminants, and unknown names are errors with an IR path. A feature that is not declared in `capabilities` is an error. Constructs that only the compiler's own lowering may produce, and constructs that would read files or bind symbols on the build host, are refused with `SC3014`.

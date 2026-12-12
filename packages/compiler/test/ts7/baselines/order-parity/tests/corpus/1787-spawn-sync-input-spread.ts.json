@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/1787-spawn-sync-input-spread.ts"
+ ],
+ "diags": []
+}

@@ -25,10 +25,14 @@ async function cancelErased(raw: unknown): Promise<void> {
   await r.cancel?.("erased-stop");
 }
 
+function callDynamicHas(x: any): boolean {
+  return x.has("x-init");
+}
+
 function readHeadersErased(raw: unknown): void {
   const h = raw as ErasedHeaders;
   h.set("x-erased", "ok");
-  console.log("headers:", h.get("x-init"), h.get("x-erased"), h.has("x-erased"));
+  console.log("headers:", h.get("x-init"), h.get("x-erased"), h.has("x-erased"), callDynamicHas(h));
 }
 
 async function main() {

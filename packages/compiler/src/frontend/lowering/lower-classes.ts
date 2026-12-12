@@ -160,6 +160,7 @@ import {
   X509_PUBLIC_KEY_FIELD,
   holdsPrimitiveConstructors,
 } from "../type-mapper.js";
+import { isJsSourceFileName } from "../tsc-codes.js";
 import {
   canonicalBuiltinModule,
   cjsClassExprWholeExportOf,
@@ -11348,7 +11349,11 @@ export function collectVirtualJsMethods(lowerer: Lowerer, files: readonly ts.Sou
   // queries, which are O(classes x ancestors x members) on a deep chain. The
   // whole program counts, not only the lowered files: a JavaScript package's
   // type-included sources declare the bases a TypeScript class may override.
-  const hasJsSources = lowerer.program.getSourceFiles().some((sf) => isJsSourceFile(sf));
+  // The file names answer this: materializing every source file's syntax tree
+  // here transferred the whole default lib on every build.
+  const hasJsSources = lowerer.program
+    .getSourceFileNames()
+    .some((name) => isJsSourceFileName(name.split("\\").join("/")));
   const visit = (node: ts.Node): void => {
     if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
       const accessors = node.members.nodes.filter(

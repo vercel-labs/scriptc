@@ -174,7 +174,7 @@ const INDEX_NAME = /^(?:0|[1-9]\d*)$/;
 
 function takeCensus(lowerer: Lowerer): CensusFacts {
   const start = process.env["SCRIPTC_TIMING"] === "1" ? Date.now() : 0;
-  const sources = lowerer.program.getSourceFiles().filter((sf) => !sf.isDeclarationFile);
+  const sources = lowerer.program.getImplementationSourceFiles();
   /** Functions with their own `this` that read it, outside classes. */
   const readers = new Set<ts.Node>();
   /** The names the declarations among them have. */

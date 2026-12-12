@@ -876,13 +876,6 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     "every program source, walked for a read of a void-typed call's result; each site the walk finds is refused by name on its own",
   ),
   scan(
-    "frontend/lowering/held-constructors.ts#programHoldsConstructorValue",
-    1,
-    "fact",
-    "",
-    "held-constructor-values",
-  ),
-  scan(
     "frontend/cjs-getter-table.ts#cjsGetterTableOf",
     1,
     "prefilter",
@@ -1090,12 +1083,6 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     "prefilter",
     "a require of a JSON file spells `.json`",
   ),
-  scan(
-    "frontend/lowering/lower-classes.ts#collectVirtualJsMethods",
-    1,
-    "prefilter",
-    "only JavaScript declares a method a class overrides, so a program without a JavaScript file skips the override census",
-  ),
   decides("frontend/lowering/lower-classes.ts#memberAssigned", 2, "member-assigned"),
   scan(
     "frontend/lowering/lower-classes.ts#localSubclassesOf",
@@ -1253,12 +1240,6 @@ export const PROGRAM_SCANS: readonly ProgramScan[] = [
     2,
     "discovery",
     "program roots of the entry package, including each JSX file's automatic runtime module",
-  ),
-  scan(
-    "frontend/program.ts#declarationTwinRoots7",
-    1,
-    "discovery",
-    "program roots for the runtime implementation of each project declaration the program holds (a `.d.ts` beside the JavaScript it describes)",
   ),
   scan(
     "frontend/program.ts#cjsStarReexportSources",

@@ -1109,9 +1109,12 @@ function externalTypeFileClosure7(
  * as a root. */
 function declarationTwinRoots7(program: ts.Program): string[] {
   const roots: string[] = [];
-  for (const sf of program.getSourceFiles()) {
-    if (!sf.isDeclarationFile) continue;
-    const sibling = projectDtsRuntimeSibling(sf.fileName);
+  // The file names answer this: materializing every file's syntax tree for
+  // the extension alone transferred the whole default lib on every load.
+  for (const name of program.getSourceFileNames()) {
+    const path = tsgoPath(name);
+    if (!/\.d\.(?:ts|mts|cts)$/.test(path)) continue;
+    const sibling = projectDtsRuntimeSibling(path);
     if (sibling !== null) roots.push(sibling);
   }
   return roots;
@@ -1244,9 +1247,18 @@ function programDeclaresWebStreamGlobals7(program: ts.Program, host: ts.Ts7Host)
  * @types/node 22 and later). The bundled supplement then stays out: a second
  * `var` of a different type is TS2403 in the project's own tsc too, and the
  * project's declaration is the one the program means. */
+/** The bundled libraries that can declare the WebSocket value themselves
+ * (lib.dom and lib.webworker do). Every other bundled library is skipped
+ * without its syntax tree: fetching all of them for this scan transferred
+ * the whole default lib on every load. */
+function bundledLibraryDeclaresWebSocket(name: string): boolean {
+  return /lib\.(dom|webworker)[^/]*\.d\.ts$/.test(tsgoPath(name));
+}
+
 function programDeclaresWebSocket7(program: ts.Program, _host: ts.Ts7Host): boolean {
   for (const name of program.getSourceFileNames()) {
     if (isFallbackDtsPath(name)) continue;
+    if (isBundledLibraryFile(program, name) && !bundledLibraryDeclaresWebSocket(name)) continue;
     const sf = program.getSourceFile(name);
     if (sf !== undefined && sourceDeclaresGlobalWebSocket7(sf)) return true;
   }
@@ -1281,6 +1293,7 @@ function sourceDeclaresGlobalWebSocket7(sf: ts.SourceFile): boolean {
 function programNamesWebSocket7(program: ts.Program, host: ts.Ts7Host): boolean {
   for (const name of program.getSourceFileNames()) {
     if (isFallbackDtsPath(name)) continue;
+    if (isBundledLibraryFile(program, name) && !bundledLibraryDeclaresWebSocket(name)) continue;
     if (/\bWebSocket\b/.test(host.sourceText(name) ?? "")) return true;
   }
   return false;
@@ -4472,8 +4485,7 @@ function voidCallResultReadDiags7(
   const references = (): Set<string> => {
     if (referencedNames !== undefined) return referencedNames;
     const seen = new Set<string>();
-    for (const sf of program.getSourceFiles()) {
-      if (sf.isDeclarationFile) continue;
+    for (const sf of program.getImplementationSourceFiles()) {
       const stack: ts.Node[] = [sf];
       while (stack.length > 0) {
         const node = stack.pop()!;
@@ -4819,8 +4831,7 @@ function isExportSpecifierReference7(ref: ts.Identifier): boolean {
  * that stays refused. */
 function exportedCreateRequireUseReason7(program: ts.Program, symbol: ts.Symbol): string | null {
   const checker = program.getTypeChecker();
-  for (const sf of program.getSourceFiles()) {
-    if (sf.isDeclarationFile) continue;
+  for (const sf of program.getImplementationSourceFiles()) {
     const locals: ts.Symbol[] = [];
     ts.walkPreorder(sf, (node) => {
       if (!ts.isImportSpecifier(node)) return;
@@ -6582,7 +6593,7 @@ function exportedMemberCallIsExact7(
     ? from.fileName.slice(0, from.fileName.lastIndexOf("/"))
     : "";
   const candidates = spec.startsWith(".") ? specPaths7(dirName, spec) : [];
-  const files = program.getSourceFiles().filter((sf) => !sf.isDeclarationFile);
+  const files = program.getImplementationSourceFiles();
   const target =
     files.find((sf) => candidates.some((c) => sf.fileName.endsWith(c))) ??
     (spec.startsWith(".")

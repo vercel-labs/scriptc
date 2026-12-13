@@ -94,3 +94,44 @@ console.log(
 );
 derivedPrototype.pipe.call(derived, new Sink());
 derived.end("sample");
+
+/** @type {any} */
+const memberPrototype = Readable.prototype;
+const objectStream = Readable.from([{ first: 1 }], { objectMode: true });
+console.log(
+  "unshift object",
+  memberPrototype.unshift.call(objectStream, { second: 2 }),
+  JSON.stringify(objectStream.read()),
+);
+const encodedStream = Readable.from(["ab"]);
+console.log(
+  "unshift encoding",
+  memberPrototype.unshift.call(encodedStream, "ab", "hex"),
+  typeof encodedStream.read(),
+);
+const plainStream = Readable.from(["cd"]);
+console.log("unshift string", memberPrototype.unshift.call(plainStream, "cd"), typeof plainStream.read());
+
+const destroyedStream = Readable.from(["z"]);
+destroyedStream.on("close", () => console.log("close", destroyedStream.destroyed));
+memberPrototype.destroy.call(destroyedStream, null, (error) =>
+  console.log("destroy callback", error === null || error === undefined, destroyedStream.destroyed),
+);
+console.log("sync", destroyedStream.destroyed);
+
+const asyncDestroyed = new PassThrough({
+  destroy(error, done) {
+    setTimeout(() => done(new Error("cleanup failed")), 1);
+  },
+});
+asyncDestroyed.on("error", (error) => console.log("error", error.message));
+asyncDestroyed.on("close", () => console.log("close"));
+memberPrototype.destroy.call(asyncDestroyed, null, (error) =>
+  console.log(
+    "async callback",
+    error && error.message,
+    asyncDestroyed.errored && asyncDestroyed.errored.message,
+    asyncDestroyed.closed,
+  ),
+);
+console.log("async sync");

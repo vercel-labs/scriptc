@@ -456,6 +456,14 @@ ScrStream *scr_stream_native_readable_of_dyn(const struct ScrDyn *value);
 /* The stream a view holds for a prototype method that runs on its receiver
  * (+1), or NULL. */
 ScrStream *scr_stream_view_receiver_stream(const struct ScrDyn *view);
+/* unshift(chunk[, encoding]) from a checked-dynamic call: object-mode
+ * chunks, string encodings and Node's boolean answer. */
+struct ScrDyn *scr_stream_dyn_unshift(struct ScrStream *stream, struct ScrDyn *const *args,
+                                      size_t argc);
+/* destroy(err, cb) from a checked-dynamic call: cb runs as the destroy step
+ * completes, synchronously for the default destroy, with the error that step
+ * reports (a _destroy hook's own, or null). */
+void scr_stream_destroy_dyn(struct ScrStream *s, ScrError *err, struct ScrDyn *cb);
 /* for await over a checked-dynamic value in a program with streams
  * (scr_stream_ops.c): a native readable stream iterates as a typed loop
  * does; any other value takes scr_dyn_async_iterator_open. */

@@ -1200,6 +1200,13 @@ static ScrDyn *bcs_end(ScrStream *s, ScrDyn *self, ScrDyn *const *args, size_t a
 static ScrDyn *bcs_destroy(ScrStream *s, ScrDyn *self, ScrDyn *const *args, size_t argc) {
   ScrDyn *errv = bcs_arg(args, argc, 0);
   ScrDyn *cb = bcs_arg(args, argc, 1);
+  if (bcs_rec(s) == NULL) {
+    ScrError *err = bcs_error_of(errv);
+    scr_stream_destroy_dyn(s, err, scr_dyn_is_callable(cb) ? cb : NULL);
+    scr_error_release(err);
+    if (scr_exc_pending()) return NULL;
+    return scr_dyn_retain(self);
+  }
   if (scr_stream_prop(s, "destroyed") != 0) {
     if (scr_dyn_is_callable(cb)) {
       ScrDyn *result = bcs_apply(cb, self, NULL, 0, "callback");
@@ -1361,43 +1368,26 @@ static ScrDyn *bcs_method_call(ScrClosure *closure, ScrDyn *const *args, size_t 
   }
   ScrDyn *first = bcs_arg(args, argc, 0);
   switch (method) {
-  case BCS_M_PUSH:
-  case BCS_M_UNSHIFT: {
+  case BCS_M_PUSH: {
     ScrDyn *encoding = bcs_arg(args, argc, 1);
-    if (method == BCS_M_PUSH && first->kind == SCR_DYN_STR && encoding->kind == SCR_DYN_STR) {
+    if (first->kind == SCR_DYN_STR && encoding->kind == SCR_DYN_STR) {
       ScrStr *canonical = bcs_encoding(encoding);
       if (canonical) {
         result = scr_dyn_new_bool(scr_stream_push_str_enc(s, first->v.str, canonical));
         scr_str_release(canonical);
       }
-    } else if (method == BCS_M_PUSH) {
-      if (first->kind == SCR_DYN_UNDEF) {
-        ScrStr *empty = scr_str_new("", 0);
-        result = scr_dyn_new_bool(scr_stream_push_str(s, empty));
-        scr_str_release(empty);
-      } else {
-        result = scr_dyn_new_bool(scr_stream_push_dyn(s, first));
-      }
-    } else if (first->kind == SCR_DYN_STR) {
-      scr_stream_unshift_str(s, first->v.str);
-      result = bcs_undefined();
-    } else if (first->kind == SCR_DYN_BYTES) {
-      ScrBytes *bytes = scr_bytes_raw_view(first->v.bytes);
-      scr_stream_unshift(s, bytes);
-      scr_bytes_release(bytes);
-      result = bcs_undefined();
-    } else if (first->kind == SCR_DYN_NULL) {
-      scr_stream_push_null(s);
-      result = bcs_undefined();
     } else if (first->kind == SCR_DYN_UNDEF) {
-      /* a byte-mode stream drops undefined, an object-mode one takes it */
-      scr_stream_unshift_dyn(s, first);
-      result = bcs_undefined();
+      ScrStr *empty = scr_str_new("", 0);
+      result = scr_dyn_new_bool(scr_stream_push_str(s, empty));
+      scr_str_release(empty);
     } else {
-      scr_dyn_arg_type_fail("chunk", "of type string or an instance of Buffer or Uint8Array", first);
+      result = scr_dyn_new_bool(scr_stream_push_dyn(s, first));
     }
     break;
   }
+  case BCS_M_UNSHIFT:
+    result = scr_stream_dyn_unshift(s, args, argc);
+    break;
   case BCS_M_READ:
     result = scr_stream_read_dyn(s, first);
     break;

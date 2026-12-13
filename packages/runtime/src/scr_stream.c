@@ -387,6 +387,7 @@ struct ScrStreamState {
   /* destroy */
   ScrClosure *destroy_cb;
   ScrStreamErrInv destroy_inv;
+  ScrDyn *destroy_answer;
 
   /* The completion closures (`callback`) the emitted option-callback
    * thunks pass, owned. write_done is the one every write and writev call
@@ -616,6 +617,7 @@ static void scr_stream_state_drop(ScrStreamState *st, bool gc) {
     if (st->dyn_writev_get) scr_dyn_release(st->dyn_writev_get);
     if (st->hook_owner) scr_dyn_release(st->hook_owner);
     if (st->destroy_cb) scr_closure_release(st->destroy_cb);
+    if (st->destroy_answer) scr_dyn_release(st->destroy_answer);
     if (st->write_done) scr_closure_release(st->write_done);
     if (st->done_cache) scr_closure_release(st->done_cache);
     for (size_t i = 0; i < st->w.end_cbs_n; i++) scr_closure_release(st->w.end_cbs[i]);
@@ -681,6 +683,7 @@ void scr_stream_st_trace(ScrStreamState *st, ScrTraceVisit visit, void *ctx) {
   if (st->dyn_writev_get) visit(st->dyn_writev_get, ctx);
   if (st->hook_owner) visit(st->hook_owner, ctx);
   if (st->destroy_cb) visit(st->destroy_cb, ctx);
+  if (st->destroy_answer) visit(st->destroy_answer, ctx);
   if (st->write_done) visit(st->write_done, ctx);
   if (st->done_cache) visit(st->done_cache, ctx);
   for (size_t i = 0; i < st->w.end_cbs_n; i++) visit(st->w.end_cbs[i], ctx);
@@ -1029,6 +1032,7 @@ static void scr_stream_maybe_read_more(ScrStream *s);
 static void scr_stream_finish_maybe(ScrStream *s);
 static void scr_stream_clear_buffer(ScrStream *s);
 static void scr_stream_do_destroy(ScrStream *s, ScrError *err /*borrowed*/);
+static void scr_stream_answer_destroy(ScrStream *s, ScrError *err);
 static void scr_stream_notify_finished(ScrStream *s);
 static void *scr_stream_read_n(ScrStream *s, double size);
 static void *scr_stream_read_n_kind(ScrStream *s, double size, ScrEntryKind *kind);
@@ -9054,6 +9058,7 @@ void scr_stream_final_done(ScrStream *s, ScrError *err /*moves*/) {
 
 void scr_stream_destroy_done(ScrStream *s, ScrError *err /*moves*/) {
   ScrStreamState *st = s->st;
+  ScrError *answer = err ? scr_error_retain(err) : NULL;
   /* Node's onDestroy: 'error' emits only with the error the USER'S
    * callback passed along — a `cb()` after destroy(err) SWALLOWS the
    * error (errored stays set, no emission; the default _destroy forwards,
@@ -9071,6 +9076,8 @@ void scr_stream_destroy_done(ScrStream *s, ScrError *err /*moves*/) {
     st->close_scheduled = true;
     scr_st_tick(s, SCR_ST_CLOSE, NULL, NULL);
   }
+  scr_stream_answer_destroy(s, answer);
+  scr_error_release(answer);
   /* The hook's answer decides a parked iterator now: its error through the
    * queued 'error' tick, a swallowed destroy(err) at once, or the premature
    * close a clean callback leaves. A stream torn down without a destroy hook
@@ -9224,6 +9231,36 @@ void scr_stream_flush_done_value(ScrStream *s, ScrError *err /*moves*/, ScrDyn *
 
 /* ── destroy ──────────────────────────────────────────────────────────── */
 
+/* destroy(err, cb) from a checked-dynamic call: Node answers cb with the
+ * error the destroy step reports, as that step completes. */
+static void scr_stream_answer_destroy(ScrStream *s, ScrError *err) {
+  ScrStreamState *st = s->st;
+  ScrDyn *fn = st->destroy_answer;
+  if (fn == NULL) return;
+  st->destroy_answer = NULL;
+  ScrDyn *reason = err ? scr_dyn_from_error(err) : scr_dyn_new_null();
+  ScrDyn *result = scr_dyn_call(fn, &reason, 1, "callback");
+  if (result) scr_dyn_release(result);
+  scr_dyn_release(reason);
+  scr_dyn_release(fn);
+}
+
+void scr_stream_destroy_dyn(ScrStream *s, ScrError *err, ScrDyn *cb) {
+  ScrStreamState *st = s->st;
+  if (st->destroyed) {
+    if (cb != NULL) {
+      ScrDyn *result = scr_dyn_call(cb, NULL, 0, "callback");
+      if (result) scr_dyn_release(result);
+    }
+    return;
+  }
+  if (cb != NULL) {
+    if (st->destroy_answer) scr_dyn_release(st->destroy_answer);
+    st->destroy_answer = scr_dyn_retain(cb);
+  }
+  scr_stream_do_destroy(s, err);
+}
+
 /* Node's _destroy step: the destroy hook, or 'error'/'close' on ticks. */
 static void scr_stream_run_destroy(ScrStream *s, ScrError *err /*borrowed*/) {
   ScrStreamState *st = s->st;
@@ -9250,6 +9287,7 @@ static void scr_stream_run_destroy(ScrStream *s, ScrError *err /*borrowed*/) {
     st->close_scheduled = true;
     scr_st_tick(s, SCR_ST_CLOSE, NULL, NULL);
   }
+  scr_stream_answer_destroy(s, err);
 }
 
 static void scr_stream_do_destroy(ScrStream *s, ScrError *err /*borrowed*/) {
@@ -10226,7 +10264,7 @@ static ScrDyn *scr_stream_dyn_push(ScrStream *stream, ScrDyn *const *args, size_
  * readableAddChunkUnshift converts it; an unknown encoding throws
  * ERR_UNKNOWN_ENCODING. Answers whether the stream takes more data
  * afterwards, Node's canPushMore. */
-static ScrDyn *scr_stream_dyn_unshift(ScrStream *stream, ScrDyn *const *args, size_t argc) {
+ScrDyn *scr_stream_dyn_unshift(ScrStream *stream, ScrDyn *const *args, size_t argc) {
   ScrDyn *chunk = argc ? args[0] : scr_dyn_undefined();
   ScrDyn *encoding = argc > 1 ? args[1] : scr_dyn_undefined();
   if (chunk->kind == SCR_DYN_STR && encoding->kind == SCR_DYN_STR &&

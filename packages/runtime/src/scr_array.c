@@ -4211,8 +4211,11 @@ static ScrArr *scr_arr_splice_insert_i32(ScrArr *a, size_t from, size_t n, const
       state = states[k];
       value = vals[k];
     } else if (k < from + add) {
+      /* The inserted range is iterated, as a spread is: a hole in it is a
+       * present undefined. */
       state = add_states[k - from];
       value = adds[k - from];
+      if (state == SCR_ARR_HOLE) state = SCR_ARR_UNDEFINED;
     } else {
       size_t j = k - add + n;
       state = states[j];

@@ -3025,13 +3025,31 @@ static void test_i32_methods(void) {
   scr_arr_delete(i32s, 1);
   ScrArr *hole_self = scr_arr_splice_insert(i32s, 0, 1, i32s);
   check(i32s->elem == SCR_ELEM_I32 && i32s->len == 13 && scr_arr_get_f64(i32s, 0) == 10 &&
-            scr_arr_state(i32s, 1) == SCR_ARR_HOLE && scr_arr_get_f64(i32s, 2) == 20 &&
-            scr_arr_get_f64(i32s, 12) == 40,
-        "an int32 self-splice with a hole keeps it and splices the values");
+            scr_arr_state(i32s, 1) == SCR_ARR_UNDEFINED && scr_arr_get_f64(i32s, 2) == 20 &&
+            scr_arr_state(i32s, 7) == SCR_ARR_HOLE && scr_arr_get_f64(i32s, 12) == 40,
+        "an int32 self-splice iterates the snapshot and copies the tail by index");
   check(hole_self->elem == SCR_ELEM_F64 && hole_self->len == 1 &&
             scr_arr_get_f64(hole_self, 0) == 10,
         "an int32 self-splice with a hole answers the removed first value");
   scr_arr_release(hole_self);
+
+  /* An inserted hole is iterated, as a spread is, so it becomes a present
+   * undefined; the receiver's own holes stay holes. */
+  ScrArr *i32h = scr_arr_new(SCR_ELEM_I32, 0);
+  for (int i = 0; i < 3; i++) scr_arr_push_f64(i32h, (double)(i + 1));
+  ScrArr *items_h = scr_arr_new(SCR_ELEM_F64, 0);
+  scr_arr_push_f64(items_h, 9);
+  scr_arr_push_f64(items_h, 8);
+  scr_arr_delete(items_h, 0);
+  ScrArr *hole_removed = scr_arr_splice_insert(i32h, 1, 0, items_h);
+  check(i32h->elem == SCR_ELEM_I32 && i32h->len == 5 && scr_arr_state(i32h, 1) == SCR_ARR_UNDEFINED &&
+            scr_arr_get_f64(i32h, 2) == 8 && scr_arr_get_f64(i32h, 3) == 2 &&
+            scr_arr_get_f64(i32h, 4) == 3,
+        "an int32 splice materializes an inserted hole as present undefined");
+  check(hole_removed->len == 0, "an int32 splice with nothing removed answers an empty array");
+  scr_arr_release(hole_removed);
+  scr_arr_release(items_h);
+  scr_arr_release(i32h);
   scr_arr_release(i32s);
 
   scr_arr_release(selfs);

@@ -26450,6 +26450,49 @@ static void scr_dyn_copy_property(ScrDyn *target, ScrStr *key, ScrDyn *value, bo
   scr_dyn_release(descriptor);
 }
 
+/* A layout-mode source's members onto `target`, slot by slot (`{ ...props }`
+ * on a plain object). A layout holds only plain data members, every one own
+ * and enumerable, so the generic walk's key array, attribute checks and
+ * named reads come down to the layout's keys and slots. The order is the
+ * generic walk's (scr_dyn_obj_key_order: integer-like keys ascending, then
+ * insertion order) over the keys the source had at the start. A define
+ * writes a data property and runs no user code; an assignment can run a
+ * setter that changes the source, so once the source has left that layout
+ * (a member added, deleted, or turned into an accessor) the remaining keys
+ * take the generic check and read by name. The snapshot layout's key bytes
+ * stay valid: layouts live until the thread's runtime state is torn down. */
+static void scr_dyn_assign_layout_from(ScrDyn *target, const ScrDyn *src, bool define) {
+  const ScrLayout *layout = src->v.obj.layout;
+  size_t count = layout->count;
+  size_t *order = scr_dyn_obj_key_order(src);
+  for (size_t n = 0; n < count; n++) {
+    size_t i = order ? order[n] : n;
+    const char *name = layout->keys[i].key;
+    size_t len = layout->keys[i].len;
+    ScrDyn *value;
+    if (src->v.obj.layout == layout) {
+      value = scr_dyn_slot_take(src->v.obj.slots[i]);
+    } else {
+      if (!scr_dyn_obj_enumerable(src, name, len)) continue;
+      value = scr_dyn_obj_read(src, name, len);
+      if (!value) break;
+    }
+    /* scr_dyn_copy_property's layout-target store, without boxing the key
+     * when no error view needs its `cause` synced. */
+    if (define && target->kind == SCR_DYN_OBJ && target->v.obj.layout && !target->non_extensible &&
+        target != scr_builtin_error_prototype && scr_errdyn_slots == 0) {
+      scr_dyn_obj_put(target, name, len, value);
+      continue;
+    }
+    ScrStr *key = scr_str_new(name, len);
+    scr_dyn_copy_property(target, key, value, define);
+    scr_str_release(key);
+    scr_dyn_release(value);
+    if (scr_exc_pending()) break;
+  }
+  free(order);
+}
+
 static void scr_dyn_assign_strings_from(ScrDyn *target, const ScrDyn *src, bool define) {
   if (target->kind == SCR_DYN_PROXY || src->kind == SCR_DYN_PROXY) {
     scr_dyn_proxy_unsupported("Object.assign");
@@ -26482,6 +26525,11 @@ static void scr_dyn_assign_strings_from(ScrDyn *target, const ScrDyn *src, bool 
     return;
   }
   if (src->kind == SCR_DYN_OBJ) {
+    /* Object.prototype's reads go through its reflection fence. */
+    if (src->v.obj.layout && src != scr_builtin_object_prototype) {
+      scr_dyn_assign_layout_from(target, src, define);
+      return;
+    }
     ScrDyn *keys = scr_dyn_obj_own_keys(src);
     if (!keys) return;
     for (size_t i = 0; i < keys->v.arr.len; i++) {

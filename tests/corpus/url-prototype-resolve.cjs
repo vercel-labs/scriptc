@@ -164,6 +164,17 @@ attempt('throwing third search', () => {
   }
   return 'no throw';
 });
+attempt('query only one char', () => {
+  const source = url.parse('mailto:a');
+  const first = source.resolveObject({ search: '?y' });
+  const second = source.resolveObject({ search: '?z' });
+  return `${fields(first)} ${fields(second)}`;
+});
+attempt('copied format', () => {
+  const source = url.parse('http://a/b');
+  source.format = () => 'copied';
+  return fields(source.resolveObject({ pathname: '/c' }));
+});
 attempt('numeric host search', () => {
   const source = url.parse('mailto:local1@domain1');
   source.host = 5;

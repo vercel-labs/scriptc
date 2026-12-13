@@ -169,6 +169,34 @@ attempt("object query", () => {
   record.parse("http://a/b#h");
   return `${json(record)} ${record.href}`;
 });
+attempt("format override", () => {
+  const record: any = new Url();
+  record.format = () => "custom";
+  record.parse("http://a/b");
+  return `${json(record)} ${record.href}`;
+});
+attempt("host only keeps pathname", () => {
+  const record: any = new Url();
+  record.pathname = "/keep";
+  record.parse("http://a");
+  return json(record);
+});
+attempt("host only keeps search", () => {
+  const record: any = new Url();
+  record.search = "?keep";
+  record.parse("http://a");
+  return json(record);
+});
+attempt("reparse clears search", () => {
+  const record: any = url.parse("http://a/b?x=1");
+  record.parse("http://a/c", true);
+  return `${json(record.search)} ${json(record.query)} ${record.href}`;
+});
+attempt("reparse keeps search", () => {
+  const record: any = url.parse("http://a/b?x=1");
+  record.parse("http://a/c");
+  return `${json(record.search)} ${json(record.query)} ${record.href}`;
+});
 attempt("parseHost getter", () => {
   const record: any = new Url();
   const seen: string[] = [];

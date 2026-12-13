@@ -183,6 +183,17 @@ static void lu_take_query(LegacyUrl *self, ScrDyn *object) {
   self->wrote |= 1u << LU_W_query;
 }
 
+static ScrDyn *lu_call_method(ScrDyn *recv, const char *name, ScrDyn *const *args, size_t argc,
+                              const char *what) {
+  ScrDyn *fn = lu_read(recv, name);
+  if (!fn) return NULL;
+  scr_dyn_this_push_dyn(recv);
+  ScrDyn *out = scr_dyn_call(fn, args, argc, what);
+  scr_dyn_this_pop();
+  scr_dyn_release(fn);
+  return out;
+}
+
 static ScrDyn *lu_raw_field(const ScrDyn *obj, const char *key);
 static ScrDyn *lu_box(const ScrStr *s);
 static void lu_put(ScrDyn *o, const char *key, ScrDyn *value);
@@ -494,6 +505,7 @@ static bool lu_parse(LegacyUrl *self, const ScrStr *url, bool parse_query, bool 
           }
         } else if (parse_query) {
           lu_take_query(self, scr_dyn_new_obj_null_proto());
+          LU_SET(self, search, NULL);
         }
         free(rest.p);
         scr_str_release(rest_str);
@@ -806,6 +818,7 @@ static bool lu_parse(LegacyUrl *self, const ScrStr *url, bool parse_query, bool 
     }
   } else if (parse_query) {
     lu_take_query(self, scr_dyn_new_obj_null_proto());
+    LU_SET(self, search, NULL);
   }
   bool use_question = question != -1 && (hash_at == -1 || question < hash_at);
   long first = use_question ? question : hash_at;
@@ -814,10 +827,13 @@ static bool lu_parse(LegacyUrl *self, const ScrStr *url, bool parse_query, bool 
   } else if (first > 0) {
     LU_SET(self, pathname, lu_str(rest.p, (size_t)first));
   }
+  if (!lu_fill(self, source, LU_W_pathname, &self->pathname, true)) {
+    failed = true;
+    goto done;
+  }
   if (lu_slashed_protocol(lower_proto) && lu_truthy(self->hostname) && !lu_truthy(self->pathname))
     LU_SET(self, pathname, lu_str("/", 1));
-  if (!lu_fill(self, source, LU_W_search, &self->search, true) ||
-      !lu_fill(self, source, LU_W_pathname, &self->pathname, true)) {
+  if (!lu_fill(self, source, LU_W_search, &self->search, true)) {
     failed = true;
     goto done;
   }
@@ -1207,7 +1223,14 @@ static ScrDyn *lu_proto_parse(ScrClosure *closure, ScrDyn *const *args, size_t a
   LegacyUrl after = {0};
   bool ok = lu_parse(&after, text, parse_query, slashes_denote_host, o);
   if (ok) {
+    bool general = !after.fast_path;
+    if (general) after.wrote &= ~(1u << LU_W_href);
     lu_write_record(o, &after);
+    if (general) {
+      ScrDyn *href = lu_call_method(o, "format", NULL, 0, "this.format");
+      if (href) lu_put(o, "href", href);
+      if (!href || scr_exc_pending()) ok = false;
+    }
   } else if (scr_exc_pending()) {
     ScrCaught *held = scr_exc_take();
     lu_write_record(o, &after);
@@ -1565,12 +1588,16 @@ static bool lu_set_path_dyn(ScrDyn *result) {
 /* result.href = result.format(); the result back, or NULL with the pending
  * exception. */
 static ScrDyn *lu_finish_href(ScrDyn *result) {
-  ScrStr *out = lu_format_object(result);
+  ScrDyn *out = lu_call_method(result, "format", NULL, 0, "result.format");
   if (!out) {
     scr_dyn_release(result);
     return NULL;
   }
-  lu_put(result, "href", lu_box_own(out));
+  lu_put(result, "href", out);
+  if (scr_exc_pending()) {
+    scr_dyn_release(result);
+    return NULL;
+  }
   return result;
 }
 
@@ -1869,8 +1896,9 @@ static ScrDyn *lu_resolve_body(const ScrDyn *self, ScrDyn *relative) {
         static const char message[] = "result.host.indexOf is not a function";
         scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
       }
+      ScrStr *host_text = lu_ref(host);
       lu_put(result, "hostname", host ? lu_box_own(host) : scr_dyn_undefined());
-      lu_put(result, "host", host ? lu_box_own(scr_str_retain(host)) : scr_dyn_undefined());
+      lu_put(result, "host", host_text ? lu_box_own(host_text) : scr_dyn_undefined());
       lu_auth_in_host_dyn(result);
     }
     lu_put(result, "search", lu_src(rel, "search"));
@@ -2036,13 +2064,13 @@ static ScrDyn *lu_proto_resolve(ScrClosure *closure, ScrDyn *const *args, size_t
     }
   }
   ScrDyn *args1[1] = {rel};
-  ScrDyn *result = scr_dyn_invoke(self, "resolveObject", args1, 1, "this.resolveObject");
+  ScrDyn *result = lu_call_method(self, "resolveObject", args1, 1, "this.resolveObject");
   scr_dyn_release(rel);
   if (!result) {
     scr_dyn_release(self);
     return NULL;
   }
-  ScrDyn *out = scr_dyn_invoke(result, "format", NULL, 0, "format");
+  ScrDyn *out = lu_call_method(result, "format", NULL, 0, "format");
   scr_dyn_release(result);
   scr_dyn_release(self);
   return out;
@@ -2068,7 +2096,7 @@ ScrDyn *scr_url_legacy_resolve_object(const ScrDyn *source, const ScrDyn *relati
   }
   ScrDyn *rel = relative ? scr_dyn_retain((ScrDyn *)relative) : scr_dyn_undefined();
   ScrDyn *args[1] = {rel};
-  ScrDyn *result = scr_dyn_invoke(url_object, "resolveObject", args, 1, "this.resolveObject");
+  ScrDyn *result = lu_call_method(url_object, "resolveObject", args, 1, "this.resolveObject");
   scr_dyn_release(rel);
   scr_dyn_release(url_object);
   return result;

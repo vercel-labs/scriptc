@@ -12583,7 +12583,11 @@ function lowerObjectStaticCall(
       isJsUnion ||
       isArray ||
       isHandle !== null ||
-      (probed && isDynTypedRefType(probed.type))
+      (probed && isDynTypedRefType(probed.type)) ||
+      // A built-in error crosses as its checked-dynamic error view, whose own
+      // enumerable properties keep Node's attributes; isDynTypedRefType
+      // deliberately excludes it.
+      (probed?.type.kind === "object" && lowerer.dynConvertible(probed.type))
     ) {
       const fn =
         member === "keys"

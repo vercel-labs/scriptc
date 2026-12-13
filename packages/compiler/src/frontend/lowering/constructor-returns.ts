@@ -49,11 +49,12 @@ import {
   VOID,
 } from "../../ir/ir.js";
 import { unsupportedDiag } from "../../diagnostics/diagnostic.js";
+import { InternalCompilerError } from "../../errors.js";
 import { isJsSourceFile, locOf } from "../program.js";
 import type { ClassInfo } from "./lower-classes.js";
 import type { Lowerer } from "./lowerer.js";
 
-type ReturnKind = "instance" | "object" | "mixed" | "primitive";
+type ReturnKind = "instance" | "ancestor" | "object" | "mixed" | "primitive";
 
 /** Node's TypeError for a derived constructor that returns a primitive. */
 const DERIVED_PRIMITIVE_RETURN = "Derived constructors may only return object or undefined";
@@ -69,6 +70,11 @@ export interface ConstructorReturnPlan {
    * The TypeError is raised where the construction returns (spec 10.2.2
    * raises it in [[Construct]], so a `try` in the body cannot catch it). */
   primitiveFlag: IrGlobal | null;
+  /** The class whose constructor this is and the layout-identical
+   * ancestor its "ancestor" returns answer (layoutIdenticalAncestor), when
+   * it has such returns: refuseUnfilledAncestorReturns checks the pair
+   * again once the program's layouts are final. */
+  ancestorOf?: { info: ClassInfo; ancestor: ClassInfo };
   /** JavaScript only: the object a return yielded that is no instance of
    * the class (`value`, meaningful while `set` holds), for the construction
    * that ran the constructor to answer or refuse. `at` is the first such
@@ -177,6 +183,148 @@ function isInstanceOf(lowerer: Lowerer, info: ClassInfo, type: IrType | null): b
   );
 }
 
+/** The furthest ancestor of the Error subclass `info` whose instances
+ * `info`'s constructor may return as they are (`class ErrorView extends
+ * Error { constructor(e: Error) { super(); return e } }`), or null.
+ *
+ * TypeScript accepts such a return because the subclass's instance type
+ * adds nothing, and Node answers the returned object itself. The subclass
+ * has no representation of its own to give it, so this is admitted only
+ * where none is needed: every class from `info` up to the ancestor
+ * declares no instance fields (parameter properties included), methods,
+ * accessors, or private or computed members, so `info`'s layout and vtable
+ * prefix are the ancestor's, and `info` has no subclasses, whose `super()`
+ * would expect an instance of their own. The walk stops at the first
+ * runtime-provided class (`%Error`, or `%TypeError` and its siblings, whose
+ * vtables differ). The returned object keeps its own vtable, so
+ * `instanceof`, `name`, `message`, `stack` and `cause` answer as they do in
+ * Node. */
+export function layoutIdenticalAncestor(info: ClassInfo): ClassInfo | null {
+  if (
+    info.localClass !== undefined ||
+    info.decl === null ||
+    info.def.runtime === true ||
+    info.def.abstract === true ||
+    info.hasInstanceHook === true ||
+    info.subclasses.length > 0
+  )
+    return null;
+  let root = info;
+  while (root.base !== null) root = root.base;
+  if (root.def.name !== "%Error") return null;
+  let ancestor: ClassInfo | null = null;
+  for (let cls: ClassInfo = info; ;) {
+    const base = cls.base;
+    if (base === null || !declaresNoInstanceMembers(cls)) break;
+    if (base.def.fields.length !== cls.def.fields.length) break;
+    ancestor = base;
+    if (base.def.runtime === true || base.decl === null) break;
+    cls = base;
+  }
+  if (ancestor === null || overriddenBelow(ancestor)) return null;
+  return ancestor;
+}
+
+/** Whether a class below `ancestor` declares a method or accessor named
+ * like a member of `ancestor`'s chain. A call or read through the
+ * subclass resolves such a member statically (the subclass has no
+ * subclasses of its own), which is right only when the returned instance,
+ * of whatever class below the ancestor, cannot answer it differently. */
+function overriddenBelow(ancestor: ClassInfo): boolean {
+  const names = new Set(ancestor.def.fields.map((field) => field.name));
+  for (let cls: ClassInfo | null = ancestor; cls !== null; cls = cls.base)
+    for (const method of cls.def.methods ?? []) names.add(method.replace(/^[gs]et:/, ""));
+  const pending = [...ancestor.subclasses];
+  while (pending.length > 0) {
+    const cls = pending.pop()!;
+    pending.push(...cls.subclasses);
+    for (const method of cls.def.methods ?? [])
+      if (names.has(method.replace(/^[gs]et:/, ""))) return true;
+  }
+  return false;
+}
+
+/** Whether a value statically typed as `info` may hold an instance of an
+ * ancestor class instead: its constructor returns one
+ * (isLayoutAncestorInstance). Code that takes the static class to be the
+ * instance's own (inspect's header) tests the instance's class instead.
+ * Decided from the constructor's returns, without building its plan. */
+export function mayHoldAncestorInstance(lowerer: Lowerer, info: ClassInfo): boolean {
+  const ctor = info.ctor;
+  if (ctor?.body === undefined || layoutIdenticalAncestor(info) === null) return false;
+  return ownValueReturns(ctor).some(
+    (stmt) =>
+      !insideFinallyTry(stmt, ctor) &&
+      isLayoutAncestorInstance(
+        lowerer,
+        info,
+        lowerer.mapTypeOf(lowerer.typeOf(withoutParentheses(stmt.expression!))),
+      ),
+  );
+}
+
+/** Refuses each constructor return that answers a layout-identical
+ * ancestor's instance (isLayoutAncestorInstance) when the class no longer
+ * is one once the program's layouts are final: a class whose instances
+ * reach untyped code gains hidden storage (its property bag) after its
+ * constructor lowered, and an instance of the ancestor has no such slot. */
+export function refuseUnfilledAncestorReturns(lowerer: Lowerer): void {
+  for (const plan of lowerer.constructorReturnPlans.values()) {
+    const pair = plan?.ancestorOf;
+    if (pair === undefined) continue;
+    const { info, ancestor } = pair;
+    if (layoutIdenticalAncestor(info) === ancestor) continue;
+    const display = info.def.name.replace(/^%|^%m\d+\./, "");
+    for (const [stmt, kind] of plan!.returns) {
+      if (kind !== "ancestor") continue;
+      lowerer.pushDiag(
+        unsupportedDiag(
+          "SC1090",
+          locOf(stmt),
+          `returning an existing '${ancestor.def.jsName ?? ancestor.def.name.replace(/^%/, "")}' from the constructor of '${display}', whose instances keep storage of their own (Node's 'new ${display}()' answers the returned object, which has no representation as a '${display}' instance)`,
+          `'${display}' instances reach untyped code, which gives them a property table the returned object does not have: keep them typed, or construct the ancestor class directly`,
+        ),
+      );
+    }
+  }
+}
+
+/** Whether a program class adds nothing to its base's instances: its
+ * members are a constructor without parameter properties, static members
+ * named by identifiers, static blocks and stray semicolons. */
+function declaresNoInstanceMembers(cls: ClassInfo): boolean {
+  if (cls.decl === null || (cls.def.methods?.length ?? 0) > 0) return false;
+  if ((cls.def.prototypeNames?.length ?? 0) > 0 || (cls.def.symbolFields?.length ?? 0) > 0)
+    return false;
+  for (const member of cls.decl.members.nodes) {
+    if (ts.isSemicolonClassElement(member) || ts.isClassStaticBlockDeclaration(member)) continue;
+    if (ts.isConstructorDeclaration(member)) {
+      if (member.parameters.nodes.some((param) => (ts.getModifiers(param)?.length ?? 0) > 0))
+        return false;
+      continue;
+    }
+    const isStatic =
+      ts.getModifiers(member)?.some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword) ===
+      true;
+    if (!isStatic || member.name === undefined || !ts.isIdentifier(member.name)) return false;
+  }
+  return true;
+}
+
+/** Whether a return of `type` from `info`'s constructor answers an instance
+ * of a layout-identical ancestor (layoutIdenticalAncestor): the value is
+ * statically one of the classes between `info` and that ancestor. */
+function isLayoutAncestorInstance(lowerer: Lowerer, info: ClassInfo, type: IrType | null): boolean {
+  if (type === null || type.kind !== "object" || type.className === info.def.name) return false;
+  const ancestor = layoutIdenticalAncestor(info);
+  if (ancestor === null) return false;
+  for (let cls = info.base; cls !== null; cls = cls.base) {
+    if (cls.def.name === type.className) return true;
+    if (cls === ancestor) break;
+  }
+  return false;
+}
+
 /** Whether an expression always yields the receiver itself: `this`, or a
  * call `this.m(...)` / `super.m(...)` whose every implementation the
  * receiver can reach (the statically resolved method and, for `this`
@@ -274,11 +422,16 @@ export function constructorReturnPlan(
       }
       // Local classes construct through their own environment, which has
       // no result slot.
-      const instance =
-        info.localClass === undefined &&
-        !insideFinallyTry(stmt, ctor) &&
-        isInstanceOf(lowerer, info, lowerer.mapTypeOf(type));
-      returns.set(stmt, instance ? "instance" : shape === "always" ? "object" : "mixed");
+      const final = info.localClass === undefined && !insideFinallyTry(stmt, ctor);
+      const mapped = final ? lowerer.mapTypeOf(type) : null;
+      const kind: ReturnKind = isInstanceOf(lowerer, info, mapped)
+        ? "instance"
+        : isLayoutAncestorInstance(lowerer, info, mapped)
+          ? "ancestor"
+          : shape === "always"
+            ? "object"
+            : "mixed";
+      returns.set(stmt, kind);
     }
     if (returns.size > 0) {
       let slot: IrGlobal | null = null;
@@ -288,7 +441,8 @@ export function constructorReturnPlan(
         info.localClass === undefined &&
         isJsSourceFile(ts.getSourceFileOfNode(ctor)) &&
         [...returns].some(([stmt, kind]) => kind === "mixed" && !insideFinallyTry(stmt, ctor));
-      if ([...returns.values()].includes("instance") || runtimeInstance) {
+      const kinds = [...returns.values()];
+      if (kinds.includes("instance") || kinds.includes("ancestor") || runtimeInstance) {
         slot = {
           id: `%g.${info.def.name}.%constructorResult`,
           name: `${info.def.name}.%constructorResult`,
@@ -298,7 +452,6 @@ export function constructorReturnPlan(
         lowerer.globalsList.push(slot);
       }
       let primitiveFlag: IrGlobal | null = null;
-      const kinds = [...returns.values()];
       // A JavaScript `any` return may be a primitive at run time, and a
       // derived constructor's primitive return throws (see mayReturnPrimitive).
       const mayPrimitive =
@@ -344,7 +497,14 @@ export function constructorReturnPlan(
         };
         lowerer.globalsList.push(foreign.value, foreign.set);
       }
-      plan = { returns, slot, primitiveFlag, foreign };
+      const ancestor = kinds.includes("ancestor") ? layoutIdenticalAncestor(info) : null;
+      plan = {
+        returns,
+        slot,
+        primitiveFlag,
+        foreign,
+        ...(ancestor === null ? {} : { ancestorOf: { info, ancestor } }),
+      };
     }
   }
   // A class whose base's constructor can return an existing instance: its
@@ -435,10 +595,12 @@ export function lowerConstructorReturn(lowerer: Lowerer, stmt: ts.ReturnStatemen
   const kind = plan?.returns.get(stmt);
   if (plan === null || kind === undefined) return null;
   const loc = locOf(stmt);
-  if (kind === "instance") {
+  if (kind === "instance" || kind === "ancestor") {
     const value = lowerer.coerceInto(
       stmt.expression,
-      lowerer.lowerExpr(stmt.expression),
+      kind === "instance"
+        ? lowerer.lowerExpr(stmt.expression)
+        : ancestorAsInstance(lowerer, info, stmt.expression, loc),
       plan.slot!.type,
     );
     return {
@@ -588,6 +750,26 @@ export function lowerConstructorReturn(lowerer: Lowerer, stmt: ts.ReturnStatemen
     ],
     loc,
   };
+}
+
+/** The ancestor instance a constructor returns (isLayoutAncestorInstance),
+ * read as an instance of `info` without the downcast's class check: the
+ * object is not one, but `info` adds nothing to its layout or vtable. */
+function ancestorAsInstance(
+  lowerer: Lowerer,
+  info: ClassInfo,
+  expr: ts.Expression,
+  loc: SrcLoc,
+): IrExpr {
+  const value = lowerer.lowerExpr(expr);
+  if (value.type.kind !== "object")
+    throw new InternalCompilerError("constructor ancestor return of a non-object");
+  const ancestor = layoutIdenticalAncestor(info)!;
+  const widened: IrExpr =
+    value.type.className === ancestor.def.name
+      ? value
+      : { kind: "upcast", value, type: instanceType(ancestor), loc };
+  return { kind: "downcast", value: widened, type: instanceType(info), loc, unchecked: true };
 }
 
 /** `return <primitive>` in a derived constructor: the operand is evaluated

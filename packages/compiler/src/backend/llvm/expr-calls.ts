@@ -1590,7 +1590,14 @@ export function emitCallExpr(
       // once, under the RESULT type's release). A downcast verifies the
       // class tsc's narrowing proved (narrow-guards.ts).
       const v = host.emitExpr(e.value);
-      if (e.kind === "downcast" && e.type.kind === "object" && v.type.kind === "object")
+      // An unchecked downcast holds an instance of a layout-identical
+      // ancestor (ir.ts): it has no class to verify.
+      if (
+        e.kind === "downcast" &&
+        e.unchecked !== true &&
+        e.type.kind === "object" &&
+        v.type.kind === "object"
+      )
         emitDowncastGuard(host, v.name, v.type.className, e.type.className);
       if (isRefCounted(v.type)) host.toFrame(v);
       return host.own({ name: v.name, type: e.type });

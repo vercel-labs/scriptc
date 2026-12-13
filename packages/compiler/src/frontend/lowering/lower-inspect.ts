@@ -72,6 +72,7 @@ import { errorConstructionOrder } from "./error-name-order.js";
 import { classFieldWithoutJsonView } from "./builtins/json.js";
 import { builtinConstructorText } from "./held-constructors.js";
 import { programTouchesInspectTables } from "./inspect-tables.js";
+import { mayHoldAncestorInstance } from "./constructor-returns.js";
 
 /* ── IR construction shorthand ───────────────────────────────────────── */
 function concatAll(parts: IrExpr[], loc: SrcLoc): IrExpr {
@@ -1018,7 +1019,10 @@ function errorInspectHelper(
     } else {
       arm = propertiesArm(c, display, fields);
     }
-    if (c.def.name === t.className) {
+    // The static class answers for the instance unless its constructor
+    // can return an ancestor's instance (constructor-returns.ts), which
+    // renders as its own class does.
+    if (c.def.name === t.className && !mayHoldAncestorInstance(lowerer, c)) {
       body.push({ kind: "block", body: arm, loc });
       break;
     }

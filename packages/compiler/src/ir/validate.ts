@@ -3164,6 +3164,27 @@ function validateFunction(
         if (!isStrictSubclass(sub, sup)) {
           err(`${e.kind}: "${sub}" does not extend "${sup}"`, e.loc);
         }
+        // An unchecked downcast reads an ancestor instance through the
+        // target: sound only when the target adds nothing to the
+        // ancestor's layout or vtable and no class below it relies on
+        // its own (ir.ts).
+        if (e.kind === "downcast" && e.unchecked === true) {
+          const target = classes.get(sub);
+          const source = classes.get(sup);
+          let addsMethods = false;
+          for (let cls = target; cls !== undefined && cls.name !== sup;) {
+            if ((cls.methods?.length ?? 0) > 0) addsMethods = true;
+            cls = cls.base === undefined ? undefined : classes.get(cls.base);
+          }
+          if (
+            target === undefined ||
+            source === undefined ||
+            target.fields.length !== source.fields.length ||
+            addsMethods ||
+            [...classes.values()].some((cls) => cls.base === sub)
+          )
+            err(`unchecked downcast: "${sub}" is not layout-identical to "${sup}"`, e.loc);
+        }
         break;
       }
       case "classRef": {

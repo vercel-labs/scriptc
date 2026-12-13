@@ -105,6 +105,7 @@ import {
   lowerLifetimeRegionNew,
 } from "./lifetime-regions.js";
 import type { ConstructorReturnPlan } from "./constructor-returns.js";
+import { refuseUnfilledAncestorReturns } from "./constructor-returns.js";
 import { internTableType, lowerInternTableCall, lowerInternTableNew } from "./intern-tables.js";
 import { lowerThreadSlotsCall, lowerThreadSlotsNew, threadSlotsType } from "./thread-slots.js";
 import { lowerParallelCall } from "./parallel-loops.js";
@@ -17591,6 +17592,7 @@ export class Lowerer {
     // that a reached type makes relevant.
     const artifacts = this.moduleArtifacts(functions);
     refuseUncheckedCycleReads(this, artifacts.classes ?? []);
+    refuseUnfilledAncestorReturns(this);
     // Types still naming a class that never REGISTERED after retention's
     // flush (JS graphs whose class fences deferred to runtime — the
     // sentence-walker's path params, printer tables whose func-typed

@@ -804,7 +804,7 @@ console.log(reached, table[0] === Math.sin(0.5), table[1] === Math.cbrt(2), tabl
           ],
           [
             ["build", "--lib", "--profile", profile, "--node-island=left-pad"],
-            "scriptc build --lib takes no --backend/--emit/--print/",
+            "scriptc build --lib takes no --backend/--emit/",
           ],
           [["build", "--wasm=module.wasm", hello], "--wasm is a coverage-only option"],
         ] as const) {

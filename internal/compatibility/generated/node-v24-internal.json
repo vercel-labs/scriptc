@@ -111867,6 +111867,7 @@
           "tests/corpus/util-deep-equal-classes.ts",
           "tests/corpus/util-deep-equal-detached-buffers.cjs",
           "tests/corpus/util-deep-equal-errors.ts",
+          "tests/corpus/util-deprecate-debounce-throttle.ts",
           "tests/corpus/util-deprecated-helper-edges.ts",
           "tests/corpus/util-format-class-to-string.ts",
           "tests/corpus/util-format-equality-promisify.ts",
@@ -112999,7 +113000,8 @@
           "tests/corpus/5187-util-deprecate.cjs",
           "tests/corpus/5188-util-deprecate-flags.cjs",
           "tests/corpus/5189-util-deprecate.ts",
-          "tests/fixtures/node-types/util-callables.ts"
+          "tests/fixtures/node-types/util-callables.ts",
+          "tests/corpus/util-deprecate-debounce-throttle.ts"
         ]
       },
       "anchorSource": "exact"
@@ -113027,7 +113029,8 @@
         "tests": [
           "tests/corpus/7710-util-debounce.cjs",
           "tests/corpus/7712-util-debounce-throttle.ts",
-          "tests/corpus/util-timing-function-shape.ts"
+          "tests/corpus/util-timing-function-shape.ts",
+          "tests/corpus/util-deprecate-debounce-throttle.ts"
         ]
       },
       "anchorSource": "exact"
@@ -113055,7 +113058,8 @@
         "tests": [
           "tests/corpus/7711-util-throttle.cjs",
           "tests/corpus/7712-util-debounce-throttle.ts",
-          "tests/corpus/util-timing-function-shape.ts"
+          "tests/corpus/util-timing-function-shape.ts",
+          "tests/corpus/util-deprecate-debounce-throttle.ts"
         ]
       },
       "anchorSource": "exact"
@@ -113334,7 +113338,8 @@
         "evidence": "compiler-feature:util.util.inherits",
         "tests": [
           "tests/corpus/5185-util-inherits.cjs",
-          "tests/corpus/5186-util-inherits.ts"
+          "tests/corpus/5186-util-inherits.ts",
+          "tests/corpus/util-deprecate-debounce-throttle.ts"
         ]
       },
       "anchorSource": "exact"

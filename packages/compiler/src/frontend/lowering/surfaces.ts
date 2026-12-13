@@ -2626,6 +2626,7 @@ function buildBuiltinModuleFns(): BuiltinModuleFnTable {
         fn: "util.debounce",
         params: [DYN, DYN, DYN],
         result: DYN,
+        valueLength: 2,
         valueParams: [
           { mode: "optional", type: DYN, defaultValue: undefined },
           { mode: "optional", type: DYN, defaultValue: undefined },
@@ -2636,6 +2637,7 @@ function buildBuiltinModuleFns(): BuiltinModuleFnTable {
         fn: "util.throttle",
         params: [DYN, DYN, DYN, DYN],
         result: DYN,
+        valueLength: 3,
         valueParams: [
           { mode: "optional", type: DYN, defaultValue: undefined },
           { mode: "optional", type: DYN, defaultValue: undefined },
@@ -2707,6 +2709,7 @@ function buildBuiltinModuleFns(): BuiltinModuleFnTable {
         fn: "util.deprecate",
         params: [DYN, DYN, DYN, DYN],
         result: DYN,
+        valueLength: 3,
         valueParams: [
           { mode: "required", type: DYN },
           { mode: "required", type: DYN },

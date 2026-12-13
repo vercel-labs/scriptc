@@ -1,162 +1,142 @@
-/** Tests fs.glob callback Dirent entries with runtime withFileTypes options and exclude callbacks. */
+/** Tests fs.glob Dirent kinds, its stored-value form, exclude callbacks, and its argument checks. */
 import * as net from "node:net";
 import { execFileSync } from "node:child_process";
 import { glob, globSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
-const parent = mkdtempSync(join(tmpdir(), "scriptc-glob-dirents-"));
-const root = join(parent, "proj");
+const root = mkdtempSync(join(tmpdir(), "scriptc-glob-dirents-"));
 mkdirSync(join(root, "d/sub"), { recursive: true });
 for (const file of ["a.ts", "b.txt", "d/c.ts", "d/sub/e.ts"]) writeFileSync(join(root, file), "");
-let links = true;
 try {
   symlinkSync("d", join(root, "link"), "dir");
-} catch {
-  links = false;
-}
+} catch {}
 const posix = process.platform !== "win32";
 if (posix) execFileSync("mkfifo", [join(root, "fifo")]);
 const server = posix ? net.createServer() : null;
-if (server) {
-  await new Promise<void>((listening) => server.listen(join(root, "sock"), () => listening()));
-}
+if (server) await new Promise<void>((listening) => server.listen(join(root, "sock"), () => listening()));
 process.chdir(root);
 
-const untyped = (value: unknown): any => value;
-const mask = (path: string): string =>
-  path.startsWith(root)
-    ? `<root>${path.slice(root.length)}`
-    : path.startsWith(parent)
-      ? `<tmp>${path.slice(parent.length)}`
-      : path;
+const any = (value: unknown): any => value;
+const stored = [glob][0];
+const mask = (value: string): string => value.split(root).join("<root>").split(basename(root)).join("<base>");
 const kind = (row: any): string =>
-  row.isFile()
-    ? "f"
-    : row.isDirectory()
-      ? "d"
-      : row.isSymbolicLink()
-        ? "l"
-        : row.isFIFO()
-          ? "p"
-          : row.isSocket()
-            ? "s"
-            : row.isBlockDevice()
-              ? "b"
-              : row.isCharacterDevice()
-                ? "c"
-                : "-";
-const flags = (row: any): string =>
-  [
-    row.isFile(),
-    row.isDirectory(),
-    row.isSymbolicLink(),
-    row.isFIFO(),
-    row.isSocket(),
-    row.isBlockDevice(),
-    row.isCharacterDevice(),
-  ]
+  [row.isFile(), row.isDirectory(), row.isSymbolicLink(), row.isFIFO(), row.isSocket(), row.isBlockDevice(), row.isCharacterDevice()]
     .map((value) => (value ? "1" : "0"))
     .join("");
-const describe = (rows: any[]): string =>
-  rows.map((row) => `${row.name}:${mask(row.parentPath)}:${kind(row)}`).join(" ");
+const list = (items: any[]): string => items.map((row) => `${row.name}:${kind(row)}`).join(" ");
+const rows = (items: any[]): string => items.map((row) => `${mask(row.name)}:${mask(row.parentPath)}`).join(" ");
+const queue: (() => void)[] = [];
+const next = (): void => queue.shift()?.();
 
-const steps: (() => void)[] = [
-  () =>
-    glob("*", untyped({ withFileTypes: true }), (err: any, rows: any) => {
-      console.log("special callback", err, rows.map((row: any) => `${row.name}:${flags(row)}`).join(" "));
-      console.log(
-        "special sync",
-        globSync("*", { withFileTypes: true })
-          .map((row) => `${row.name}:${flags(row)}`)
-          .join(" "),
-      );
-      console.log(
-        "special literal",
-        globSync("fifo", { withFileTypes: true })
-          .map((row) => `${row.name}:${flags(row)}`)
-          .join(","),
-        globSync("sock", { withFileTypes: true })
-          .map((row) => `${row.name}:${flags(row)}`)
-          .join(","),
-      );
-      steps.shift()?.();
-    }),
-  () => glob("**", untyped({ withFileTypes: true }), (err: any, rows: any) => next("default cwd", err, rows)),
-  () => glob("*", untyped({ withFileTypes: true, cwd: "d" }), (err: any, rows: any) => next("relative cwd", err, rows)),
-  () => glob("*.ts", untyped({ withFileTypes: true, cwd: root }), (err: any, rows: any) => next("absolute cwd", err, rows)),
+queue.push(
+  () => {
+    glob("*", any({ withFileTypes: true }), (err: any, items: any) => {
+      console.log("special callback", err, list(items));
+      console.log("special sync", list(globSync("*", { withFileTypes: true })));
+      if (posix) {
+        console.log(
+          "special literal",
+          kind(globSync("fifo", { withFileTypes: true })[0]),
+          kind(globSync("sock", { withFileTypes: true })[0]),
+          kind(globSync("/dev/null", { withFileTypes: true })[0]),
+        );
+      }
+      next();
+    });
+  },
   () => {
     const seen: string[] = [];
     glob(
       "**",
-      untyped({
+      any({
         withFileTypes: true,
         exclude: (entry: any) => {
-          seen.push(`${entry.name}:${kind(entry)}`);
+          seen.push(`${mask(entry.name)}:${kind(entry)}:${mask(entry.parentPath)}`);
           return entry.name === "b.txt";
         },
       }),
-      (err: any, rows: any) => next(`exclude function saw ${seen.join(" ")}`, err, rows),
-    );
-  },
-  () =>
-    glob("**/*.ts", untyped({ withFileTypes: true, exclude: ["d/sub/**"] }), (err: any, rows: any) =>
-      next("exclude patterns", err, rows),
-    ),
-  () =>
-    glob(
-      "**",
-      untyped({
-        withFileTypes: true,
-        exclude: () => {
-          throw new Error("dirent exclude failed");
-        },
-      }),
-      (err: any, rows: any) => next("exclude throws", err, rows),
-    ),
-  () =>
-    glob("**/*.ts", untyped({ withFileTypes: false }), (err: any, rows: any) => {
-      console.log("strings", err, rows.join(" "));
-      steps.shift()?.();
-    }),
-  () => {
-    const order: string[] = [];
-    glob(
-      "**/*.ts",
-      untyped({
-        withFileTypes: true,
-        exclude: (entry: any) => {
-          order.push(`exclude ${entry.name}`);
-          return false;
-        },
-      }),
-      () => {
-        order.push("callback");
-        console.log("ordering direct", order.join(" "));
-        steps.shift()?.();
+      (err: any, items: any) => {
+        console.log("exclude dirent", err, rows(items), seen.join(" "));
+        next();
       },
     );
-    order.push("returned");
   },
-  () => finish(),
-];
+  () => {
+    glob("**/*.ts", any({ withFileTypes: true, exclude: ["d/sub/**"] }), (err: any, items: any) => {
+      console.log("exclude patterns", err, rows(items));
+      glob(
+        "**",
+        any({
+          withFileTypes: true,
+          exclude: () => {
+            throw new Error("dirent exclude failed");
+          },
+        }),
+        (throwErr: any, thrown: any) => {
+          console.log("exclude throws", throwErr && throwErr.message, thrown);
+          next();
+        },
+      );
+    });
+  },
+  () => {
+    console.log("stored shape", typeof stored, stored.length, stored.name);
+    stored("**/*.ts", { cwd: "d" }, (cwdErr: any, files: any) => {
+      console.log("stored cwd", cwdErr, files.join(" "));
+      stored("**/*.ts", any({ exclude: (name: string) => name.includes("sub") }), (fltErr: any, filtered: any) => {
+        console.log("stored filter", fltErr, filtered.join(" "));
+        stored(
+          "**",
+          any({
+            exclude: () => {
+              throw new Error("stored exclude failed");
+            },
+          }),
+          (seErr: any, seOut: any) => {
+            console.log("stored throws", seErr && seErr.message, seOut);
+            const order: string[] = [];
+            stored(
+              ["a*.ts", "d/*.ts"],
+              any({
+                withFileTypes: true,
+                exclude: (entry: any) => {
+                  order.push(`exclude ${entry.name}`);
+                  return false;
+                },
+              }),
+              (err: any, items: any) => {
+                order.push("callback");
+                console.log("stored ordering", err, order.join(" "), rows(items));
+                next();
+              },
+            );
+            order.push("returned");
+          },
+        );
+      });
+    });
+  },
+  () => {
+    for (const [name, run] of [
+      ["bad pattern", () => stored(any(42), () => {})],
+      ["no callback", () => any(stored)("*.ts")],
+    ] as [string, () => unknown][]) {
+      try {
+        console.log(name, JSON.stringify(run()));
+      } catch (error) {
+        const e = error as NodeJS.ErrnoException;
+        console.log(name, e.name, e.code);
+      }
+    }
+    next();
+  },
+  () => {
+    server?.close();
+    process.chdir(tmpdir());
+    rmSync(root, { recursive: true, force: true });
+    console.log("done");
+  },
+);
 
-function next(label: string, err: NodeJS.ErrnoException | null, rows: any): void {
-  if (rows === undefined) {
-    console.log(label, err ? `error ${err.message}` : null, "no rows");
-  } else {
-    console.log(label, err ? `error ${err.message}` : null, describe(rows));
-    const row = rows[0];
-    console.log("keys", Object.keys(row).join(","), JSON.stringify({ name: row.name, parentPath: mask(row.parentPath) }));
-  }
-  steps.shift()?.();
-}
-
-function finish(): void {
-  server?.close();
-  process.chdir(tmpdir());
-  rmSync(parent, { recursive: true, force: true });
-  console.log("links", links, "posix", posix, "done");
-}
-
-steps.shift()?.();
+next();

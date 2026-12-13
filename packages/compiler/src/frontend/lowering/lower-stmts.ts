@@ -6324,7 +6324,7 @@ function startsWithRuntimeKey(lowerer: Lowerer, pattern: ts.ObjectBindingPattern
   );
 }
 
-function patternKeyNameOf(lowerer: Lowerer, prop: ts.PropertyName): string | null {
+export function patternKeyNameOf(lowerer: Lowerer, prop: ts.PropertyName): string | null {
   if (ts.isIdentifier(prop) || ts.isPrivateIdentifier(prop)) return prop.text;
   if (ts.isComputedPropertyName(prop)) return lowerer.foldedStringKeyOf(prop.expression);
   // A numeric-literal key spells JS's canonical ToPropertyKey form

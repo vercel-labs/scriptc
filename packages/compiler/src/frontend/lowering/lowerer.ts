@@ -957,6 +957,7 @@ import {
   lowerBindingPattern,
   assertedOnlyFieldRead,
   checkBindingElement,
+  patternKeyNameOf,
   bindPatternTarget,
   isParseArgsDynCheckerType,
   lowerVarDeclList,
@@ -12452,9 +12453,9 @@ export class Lowerer {
           const source = this.typeOf(node.initializer);
           for (const el of node.name.elements.nodes) {
             if (el.initializer || el.dotDotDotToken || !ts.isIdentifier(el.name)) continue;
-            const key = el.propertyName ?? el.name;
-            if (!ts.isIdentifier(key) && !ts.isStringLiteral(key)) continue;
-            const field = this.checker.getPropertyOfType(source, key.text);
+            const key = patternKeyNameOf(this, el.propertyName ?? el.name);
+            if (key === null) continue;
+            const field = this.checker.getPropertyOfType(source, key);
             if (
               !field?.declarations.some(
                 (d) =>

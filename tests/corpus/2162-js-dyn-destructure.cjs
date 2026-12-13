@@ -51,3 +51,8 @@ function describe(enabled) {
   return () => flag;
 }
 console.log(describe(false)(), describe(true)());
+function readCount(enabled) {
+  const { ["count"]: count } = aggregate(enabled);
+  return count;
+}
+console.log(readCount(false), readCount(true));

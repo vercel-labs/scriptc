@@ -1401,10 +1401,16 @@ function regexpMethodValueScan(): RuleScan {
           (node.kind === "libCall" && readsGlobalConstructor(node, "RegExp")))
       )
         regex = true;
-      if (!read && node.kind === "dynKeyGet") {
-        const key = spelledReadKey(node.key);
-        read = key === undefined || key === "exec" || key === "test" || key === "toString";
-      }
+      if (read) return;
+      const key =
+        node.kind === "dynKeyGet"
+          ? node.key
+          : node.kind === "libCall" && node.fn === "dyn.reflectGet"
+            ? node.args[1]
+            : undefined;
+      if (!key) return;
+      const name = spelledReadKey(key);
+      read = name === undefined || name === "exec" || name === "test" || name === "toString";
     },
     result: () => regex && read,
   };

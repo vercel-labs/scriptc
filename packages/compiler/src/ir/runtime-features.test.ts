@@ -60,15 +60,11 @@ describe("runtime feature snapshots", () => {
   test("links RegExp method values only when a dynamic read can name one", () => {
     const mod = module();
     const body = mod.functions[0]!.body;
+    const target: IrExpr = { kind: "varRef", localId: "value", type: DYN, loc };
+    const str = (value: string): IrExpr => ({ kind: "strLit", value, type: STRING, loc });
     const read = (name: string): IrStmt => ({
       kind: "exprStmt",
-      expr: {
-        kind: "dynKeyGet",
-        value: { kind: "varRef", localId: "value", type: DYN, loc },
-        key: { kind: "strLit", value: name, type: STRING, loc },
-        type: DYN,
-        loc,
-      },
+      expr: { kind: "dynKeyGet", value: target, key: str(name), type: DYN, loc },
       loc,
     });
     body.push(read("test"));
@@ -82,6 +78,20 @@ describe("runtime feature snapshots", () => {
     expect(moduleRuntimeFeatures(mod).builtinMethodValue).toBe(false);
     body[0] = read("test");
     expect(moduleRuntimeFeatures(mod)).toMatchObject({ builtinMethodValue: true, dynInvoke: true });
+
+    const reflect = (key: IrExpr) => {
+      const args = [target, key, target];
+      body[0] = {
+        kind: "exprStmt",
+        expr: { kind: "libCall", fn: "dyn.reflectGet", args, type: DYN, loc },
+        loc,
+      };
+      return moduleRuntimeFeatures(mod).builtinMethodValue;
+    };
+    const boxed = (value: IrExpr): IrExpr => ({ kind: "dynFrom", value, type: DYN, loc });
+    expect(reflect(boxed(str("lastIndex")))).toBe(false);
+    expect(reflect(boxed(str("test")))).toBe(true);
+    expect(reflect({ kind: "varRef", localId: "key", type: DYN, loc })).toBe(true);
   });
 
   test("the compression classes' class-table entries link their unit's engines", () => {

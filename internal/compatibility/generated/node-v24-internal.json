@@ -104604,6 +104604,7 @@
           "tests/corpus/tls-get-tls-ticket-dyn.mjs",
           "tests/corpus/tls-get-tls-ticket.ts",
           "tests/corpus/tls-handshake-events.ts",
+          "tests/corpus/tls-identity-keying-cipher-ephemeral.mjs",
           "tests/corpus/tls-keylog.ts",
           "tests/corpus/tls-server-class.ts",
           "tests/corpus/tls-server-keylog-capture.ts",
@@ -105652,12 +105653,13 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
+        "status": "supported",
         "evidence": "compiler-feature:tls.tlsSocket.exportKeyingMaterial",
         "tests": [
           "tests/corpus/tls-export-keying-material.ts",
           "tests/corpus/tls-export-keying-material-context.ts",
-          "tests/corpus/tls-export-keying-material-context-types.ts"
+          "tests/corpus/tls-export-keying-material-context-types.ts",
+          "tests/corpus/tls-identity-keying-cipher-ephemeral.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -105770,10 +105772,11 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
+        "status": "supported",
         "evidence": "compiler-feature:tls.tlsSocket.getEphemeralKeyInfo",
         "tests": [
-          "tests/corpus/tls-ephemeral-key-and-fragment.ts"
+          "tests/corpus/tls-ephemeral-key-and-fragment.ts",
+          "tests/corpus/tls-identity-keying-cipher-ephemeral.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -106224,7 +106227,8 @@
         "status": "partial",
         "evidence": "compiler-feature:tls.tlsSocket.setMaxSendFragment",
         "tests": [
-          "tests/corpus/tls-ephemeral-key-and-fragment.ts"
+          "tests/corpus/tls-ephemeral-key-and-fragment.ts",
+          "tests/corpus/tls-identity-keying-cipher-ephemeral.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -106851,11 +106855,12 @@
         "inherited": true
       },
       "static": {
-        "status": "partial",
+        "status": "supported",
         "evidence": "compiler-feature:tls.tls.checkServerIdentity",
         "tests": [
           "tests/corpus/tls-check-server-identity.ts",
-          "tests/corpus/tls-check-server-identity-malformed.ts"
+          "tests/corpus/tls-check-server-identity-malformed.ts",
+          "tests/corpus/tls-identity-keying-cipher-ephemeral.mjs"
         ]
       },
       "anchorSource": "exact"

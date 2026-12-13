@@ -11604,8 +11604,7 @@ function lowerObjectStaticCall(
         tProbe?.type.kind === "dyn" ||
         ((tProbe?.type.kind === "object" || tProbe?.type.kind === "record") &&
           lowerer.mapTypeOf(lowerer.typeOf(call))?.kind === "dyn") ||
-        (tProbe?.type.kind === "record" &&
-          (sProbe?.type.kind === "dyn" || sProbe?.type.kind === "record"))
+        (tProbe?.type.kind === "record" && sProbe?.type.kind === "dyn")
       ) {
         const loc = locOf(call);
         const target = lowerer.lowerExpr(call.arguments.nodes[0]!);
@@ -11700,6 +11699,25 @@ function lowerObjectStaticCall(
               loc,
             );
             return { kind: "call", callee: helper, args: [target, source], type: target.type, loc };
+          }
+        }
+        // The strict helper plans only a full overlap — every source key a
+        // same-named, same-typed target field. The options-merge idiom
+        // `Object.assign(defaults, opts)` is exactly what fails it: the
+        // source's keys partially overlap the target's, the rest are keys
+        // the target's shape does not name. Those writes are correct on
+        // the live capsule — a key outside the shape stays on the view —
+        // so the merge falls back to the dynamic copy only here, where the
+        // static planner has already declined.
+        if (!ok && tOperand?.kind === "record" && sOperand?.kind === "record") {
+          const loc = locOf(call);
+          const target = lowerer.lowerExpr(call.arguments.nodes[0]!);
+          const rawSource = lowerer.lowerExpr(call.arguments.nodes[1]!);
+          fenceSymbolFieldCopy(lowerer, call.arguments.nodes[1]!, rawSource.type);
+          const source = lowerer.coerceToExpected(rawSource, DYN);
+          const dynTarget = lowerer.coerceToExpected(target, DYN);
+          if (dynTarget.type.kind === "dyn" && source.type.kind === "dyn") {
+            return { kind: "libCall", fn: "dyn.assign", args: [dynTarget, source], type: DYN, loc };
           }
         }
       }

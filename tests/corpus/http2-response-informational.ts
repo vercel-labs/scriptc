@@ -54,6 +54,50 @@ const h2server = http2.createServer((req, res) => {
     "x-f": "6",
   };
   report("mutating hints", () => dynamic.writeEarlyHints(mutatingHints));
+  const defineProperty: any = Object.defineProperty;
+  const hidden: any = { "x-visible": "1" };
+  defineProperty(hidden, "x-secret", { value: "leaked", enumerable: false });
+  report("hidden information", () => dynamic.writeInformation(102, hidden));
+  const hiddenHints: any = { link: "</h2>" };
+  defineProperty(hiddenHints, "x-secret", { value: "leaked", enumerable: false });
+  report("hidden hints", () => dynamic.writeEarlyHints(hiddenHints));
+  report("array information", () =>
+    dynamic.writeInformation(102, {
+      "set-cookie": ["a=1", "b=2"],
+      "x-multi": ["v1", "v2"],
+      "x-empty": [],
+      cookie: ["c=1", "d=2"],
+    }),
+  );
+  report("array hints", () =>
+    dynamic.writeEarlyHints({
+      link: "</arr>",
+      "set-cookie": ["h=1", "i=2"],
+      "x-multi": ["h1", "h2"],
+      "x-empty": [],
+      cookie: ["e=1", "f=2"],
+    }),
+  );
+  report("information single value array", () =>
+    dynamic.writeInformation(102, { "content-type": ["a", "b"] }),
+  );
+  report("information single value one", () =>
+    dynamic.writeInformation(102, { "content-type": ["only"] }),
+  );
+  report("hints single value array", () =>
+    dynamic.writeEarlyHints({ link: "</svx>", "content-type": ["a", "b"] }),
+  );
+  const live: any = [
+    {
+      toString: () => {
+        live[1] = "updated";
+        live.push("appended");
+        return "first";
+      },
+    },
+    "old",
+  ];
+  report("live array information", () => dynamic.writeInformation(102, { "x-live": live }));
   report("information connection", () => dynamic.writeInformation(102, { connection: "close" }));
   report("information te", () => dynamic.writeInformation(102, { te: "gzip" }));
   report("information te trailers", () => dynamic.writeInformation(102, { te: "trailers" }));
@@ -109,7 +153,7 @@ async function probe(which: typeof h2server, path: string, reportEnd: boolean): 
         const fields = Object.keys(headers)
           .filter((name) => name !== ":status")
           .sort()
-          .map((name) => `${name}=${String(headers[name])}`)
+          .map((name) => `${name}=${JSON.stringify(headers[name])}`)
           .join(",");
         client.push(`headers ${String(headers[":status"])} ${fields === "" ? "-" : fields}`);
       });

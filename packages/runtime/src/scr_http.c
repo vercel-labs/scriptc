@@ -3031,6 +3031,56 @@ static ScrStr *scr_http_h2_information_value(const ScrDyn *value) {
   return out;
 }
 
+/* One informational field as the pairs it becomes: an empty array omits the
+ * field, a `cookie` array joins with "; ", every other array writes one pair
+ * per element, and a scalar writes one pair unless it is undefined. The
+ * array is read again on every step, as Node's mapToHeaders does, so a
+ * toString that rewrites or appends elements is seen. False with the
+ * exception pending. */
+static bool scr_http_h2_information_push(ScrArr *pairs, const ScrStr *name,
+                                         const ScrDyn *value) {
+  if (!scr_http_information_is_array(value)) {
+    ScrStr *text = scr_http_h2_information_value(value);
+    if (scr_exc_pending()) {
+      scr_str_release(text);
+      return false;
+    }
+    if (text == NULL) return true;
+    scr_arr_push_ref(pairs, scr_str_retain((ScrStr *)name));
+    scr_arr_push_ref(pairs, text);
+    return true;
+  }
+  if (scr_dyn_arr_len(value) == 0) return true;
+  if (scr_http_name_is(name, "cookie")) {
+    ScrHttpBuf b = {NULL, 0, 0};
+    for (double i = 0; i < scr_dyn_arr_len(value); i++) {
+      ScrDyn *item = scr_dyn_index_get(value, i);
+      ScrStr *text = item != NULL ? scr_dyn_string_coerce_js(item) : NULL;
+      scr_dyn_release(item);
+      if (text == NULL) {
+        free(b.data);
+        return false;
+      }
+      if (i > 0) scr_http_buf_str(&b, "; ");
+      scr_http_buf_append(&b, text->data, text->len);
+      scr_str_release(text);
+    }
+    scr_arr_push_ref(pairs, scr_str_retain((ScrStr *)name));
+    scr_arr_push_ref(pairs, scr_str_new(b.data != NULL ? b.data : "", b.len));
+    free(b.data);
+    return true;
+  }
+  for (double i = 0; i < scr_dyn_arr_len(value); i++) {
+    ScrDyn *item = scr_dyn_index_get(value, i);
+    ScrStr *text = item != NULL ? scr_dyn_string_coerce_js(item) : NULL;
+    scr_dyn_release(item);
+    if (text == NULL) return false;
+    scr_arr_push_ref(pairs, scr_str_retain((ScrStr *)name));
+    scr_arr_push_ref(pairs, text);
+  }
+  return true;
+}
+
 /* The plain object of an HTTP/2 informational header argument: a typed
  * reference is materialized, and any other value is Node's
  * ERR_INVALID_ARG_TYPE for `argname`. `missing_is_empty` reads an undefined
@@ -3064,14 +3114,17 @@ static ScrDyn *scr_http_h2_header_object(const ScrDyn *headers, const char *argn
 static ScrArr *scr_http_h2_header_pairs(const ScrDyn *object, bool early_hints,
                                         const ScrStr *link) {
   ScrArr *pairs = scr_arr_new(SCR_ELEM_STR, 0);
-  size_t count = scr_dyn_obj_count(object);
-  ScrStr **names = count > 0 ? calloc(count, sizeof *names) : NULL;
-  ScrDyn **values = count > 0 ? calloc(count, sizeof *values) : NULL;
-  if (count > 0 && (!names || !values)) scr_http_oom();
-  for (size_t i = 0; i < count; i++) {
+  size_t total = scr_dyn_obj_count(object);
+  size_t count = 0;
+  ScrStr **names = total > 0 ? calloc(total, sizeof *names) : NULL;
+  ScrDyn **values = total > 0 ? calloc(total, sizeof *values) : NULL;
+  if (total > 0 && (!names || !values)) scr_http_oom();
+  for (size_t i = 0; i < total; i++) {
     ScrDynProp entry = scr_dyn_obj_prop_at(object, i);
-    names[i] = scr_str_new(entry.key, entry.key_len);
-    values[i] = scr_dyn_retain(entry.value);
+    if (!entry.enumerable) continue;
+    names[count] = scr_str_new(entry.key, entry.key_len);
+    values[count] = scr_dyn_retain(entry.value);
+    count++;
   }
   bool ok = true;
   for (size_t i = 0; i < count && ok; i++) {
@@ -3093,14 +3146,7 @@ static ScrArr *scr_http_h2_header_pairs(const ScrDyn *object, bool early_hints,
         scr_str_release(msg);
       }
     }
-    if (!scr_exc_pending()) {
-      ScrStr *value = scr_http_h2_information_value(values[i]);
-      if (scr_exc_pending()) scr_str_release(value);
-      else if (value != NULL) {
-        scr_arr_push_ref(pairs, scr_str_retain(names[i]));
-        scr_arr_push_ref(pairs, value);
-      }
-    }
+    if (!scr_exc_pending()) scr_http_h2_information_push(pairs, names[i], values[i]);
     ok = !scr_exc_pending();
   }
   for (size_t i = 0; i < count; i++) {

@@ -418,6 +418,12 @@ export const processSignatures = defineLibFnSignatures({
    * then the listeners. */
   "process.onWarning": { argTypes: [DYN], result: VOID },
   "process.offWarning": { argTypes: [DYN], result: VOID },
+  /** process.on/once/off('workerMessage', fn) (scr_async_dyn.c): the
+   * listeners worker_threads.postMessageToThread reaches in this thread,
+   * (value, source). Throws Node's ERR_INVALID_ARG_TYPE on a
+   * non-function. */
+  "process.onWorkerMessage": { argTypes: [DYN, BOOL], result: VOID },
+  "process.offWorkerMessage": { argTypes: [DYN], result: VOID },
   /** process.emit(event, ...args): Node's EventEmitter emit on process,
    * for the events whose listeners cross as checked-dynamic callbacks. The
    * event name and its argument vector arrive as checked values; the

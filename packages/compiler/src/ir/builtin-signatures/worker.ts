@@ -37,4 +37,13 @@ export const workerSignatures = defineLibFnSignatures({
   /** new BroadcastChannel(...args) (scr_worker_events.c; may throw), after
    * event.broadcastInstall, which installs its EventTarget side. */
   "worker.broadcastChannel": { argTypes: [DYN], result: DYN },
+  /** postMessageToThread(threadId, value[, transferList][, timeout])
+   * (scr_worker_events.c): a promise that settles once the destination
+   * thread ran its process 'workerMessage' listeners, or rejects with the
+   * ERR_WORKER_MESSAGING_* code. The arguments are borrowed; omitted ones
+   * arrive as undefined. */
+  "worker.postMessageToThread": {
+    argTypes: [DYN, DYN, DYN, DYN],
+    result: { kind: "promise", inner: VOID },
+  },
 });

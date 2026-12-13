@@ -183,6 +183,36 @@ export function programMentionsMutableBuffers(lowerer: Lowerer): boolean {
   return false;
 }
 
+/** Whether a transfer-list argument may name an ArrayBuffer (only a literal
+ * list of MessagePorts is known not to), which links the buffer unit. */
+export function transferArgMayCarryBuffer(
+  lowerer: Lowerer,
+  transferArg: ts.Expression | undefined,
+): boolean {
+  if (transferArg === undefined) return false;
+  const skip = (node: ts.Expression): ts.Expression => {
+    let current = node;
+    while (
+      ts.isParenthesizedExpression(current) ||
+      ts.isAsExpression(current) ||
+      ts.isNonNullExpression(current)
+    )
+      current = current.expression;
+    return current;
+  };
+  const list = skip(transferArg);
+  if (list.kind === ts.SyntaxKind.NullKeyword) return false;
+  if (ts.isIdentifier(list) && list.text === "undefined") return false;
+  if (!ts.isArrayLiteralExpression(list)) return true;
+  for (const element of list.elements.nodes) {
+    const value = skip(element);
+    if (ts.isSpreadElement(value)) return true;
+    const symbol = lowerer.typeOf(value)?.getSymbol?.();
+    if (symbol === undefined || ts.symbolName(symbol) !== "MessagePort") return true;
+  }
+  return false;
+}
+
 /** Installs the registry arming call at the top of %main; answers whether
  * the program has an entry function to carry it. The fact itself
  * (lowerer.buffersMutable) is complete by the time a program is assembled:

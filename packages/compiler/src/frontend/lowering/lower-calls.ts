@@ -163,7 +163,7 @@ import {
   RUNTIME_EMITTER_CLASS,
 } from "../../ir/ir.js";
 import { lowerProtocolMethodCall } from "./class-protocol-dispatch.js";
-import { MUTABLE_BUFFER_MEMBERS } from "./buffers.js";
+import { MUTABLE_BUFFER_MEMBERS, transferArgMayCarryBuffer } from "./buffers.js";
 import { isJsSourceFile, isNodeEsmFile, locOf, requireSpecOf } from "../program.js";
 import { isPackageShimFile, isShimIntrinsicName } from "../package-shims.js";
 import { lowerJsonRequireCall } from "./json-require.js";
@@ -7783,29 +7783,7 @@ function transferListMayCarryBuffer(
   /* Lowering also dispatches synthesized postMessage calls whose argument
    * list may be shorter than the node's; only a real second argument can
    * name a transfer list. */
-  const transferArg = call.arguments.nodes[1];
-  if (transferArg === undefined) return false;
-  const skip = (node: ts.Expression): ts.Expression => {
-    let current = node;
-    while (
-      ts.isParenthesizedExpression(current) ||
-      ts.isAsExpression(current) ||
-      ts.isNonNullExpression(current)
-    )
-      current = current.expression;
-    return current;
-  };
-  const list = skip(transferArg);
-  if (list.kind === ts.SyntaxKind.NullKeyword) return false;
-  if (ts.isIdentifier(list) && list.text === "undefined") return false;
-  if (!ts.isArrayLiteralExpression(list)) return true;
-  for (const element of list.elements.nodes) {
-    const value = skip(element);
-    if (ts.isSpreadElement(value)) return true;
-    const symbol = lowerer.typeOf(value)?.getSymbol?.();
-    if (symbol === undefined || ts.symbolName(symbol) !== "MessagePort") return true;
-  }
-  return false;
+  return transferArgMayCarryBuffer(lowerer, call.arguments.nodes[1]);
 }
 
 /** A postMessage reached through a computed key (`port["postMessage"](...)`)

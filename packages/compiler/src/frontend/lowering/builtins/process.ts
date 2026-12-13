@@ -3868,6 +3868,30 @@ export function lowerProcessMethodCall(
         loc,
       };
     }
+    if (event === "workerMessage" && (member === "on" || member === "once" || isOff)) {
+      if (isPrepend) {
+        lowerer.noLowering(
+          'process.prependListener("workerMessage", ...)',
+          call,
+          "prependListener is supported for signals, 'exit', and 'uncaughtException' (register this family with on/once)",
+        );
+      }
+      if (!resultIsDiscarded(call)) {
+        lowerer.unsupported(
+          "SC1090",
+          call,
+          "chaining process listener registration (the result is void here — register each listener as its own statement)",
+        );
+      }
+      const cb = lowerDiagnosticsSubscriber(lowerer, call.arguments.nodes[1]!);
+      return {
+        kind: "libCall",
+        fn: isOff ? "process.offWorkerMessage" : "process.onWorkerMessage",
+        args: isOff ? [cb] : [cb, boolLit(member === "once", loc)],
+        type: VOID,
+        loc,
+      };
+    }
     if (event === null || event.startsWith("SIG")) {
       if (!resultIsDiscarded(call)) {
         lowerer.unsupported("SC1090", call, "chaining process signal listener registration");

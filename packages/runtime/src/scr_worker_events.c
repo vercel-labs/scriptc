@@ -1,4 +1,5 @@
 #include "scr_worker.h"
+#include "scr_lib.h"
 #include "scr_symbol.h"
 
 #ifdef SCR_WORKERS
@@ -29,6 +30,17 @@ typedef struct ScrCpuWait {
   ScrPromise *promise;
   struct ScrCpuWait *next;
 } ScrCpuWait;
+/* postMessageToThread()'s unanswered request, waiting for the destination's
+ * answer: the promise, the sequence number the answer names, and the
+ * deadline its timeout rejects it at (0 without one). */
+typedef struct ScrWorkerPortWait {
+  size_t refs;
+  uint64_t seq;
+  double deadline;
+  double timer;
+  ScrPromise *promise;
+  struct ScrWorkerPortWait *next;
+} ScrWorkerPortWait;
 
 /* One type's place in a port's shared listener order. The surface that
  * registered the type first decides which kind Node's emit reaches first:
@@ -613,7 +625,7 @@ static ScrDyn *scr_worker_transfer_list_form(ScrDyn *arg, int form) {
     scr_dyn_release(own);
     return NULL;
   }
-  if (value->kind == SCR_DYN_OBJ && form != SCR_TRANSFER_WORKER) {
+  if (value->kind == SCR_DYN_OBJ && form == SCR_TRANSFER_POST) {
     ScrDyn *list = scr_dyn_obj_get(value, "transfer", 8);
     ScrDyn *result =
         list ? scr_worker_transfer_list_form(list, SCR_TRANSFER_OPTIONS) : NULL;
@@ -1008,6 +1020,256 @@ static ScrDyn *scr_worker_cpu_usage(ScrWorkerView *view, ScrDyn *prev) {
   view->cpu_wait = wait;
   scr_promise_release(promise);
   return result;
+}
+
+static SCR_TL ScrWorkerPortWait *scr_worker_port_waits;
+static SCR_TL ScrWorkerPortWait *scr_worker_port_waits_tail;
+static SCR_TL uint64_t scr_worker_port_seq;
+
+#define SCR_WORKER_PORT_TIMER_MAX 2147483647.0
+
+static double scr_worker_port_now_ms(void) { return (double)scr_hrtime_ns() / 1e6; }
+
+static void *scr_worker_port_wait_retain(void *ptr) {
+  ((ScrWorkerPortWait *)ptr)->refs++;
+  return ptr;
+}
+
+static void scr_worker_port_wait_release(void *ptr) {
+  ScrWorkerPortWait *wait = ptr;
+  if (--wait->refs > 0) return;
+  scr_promise_release(wait->promise);
+  free(wait);
+}
+
+static bool scr_worker_port_wait_listed(ScrWorkerPortWait *wait) {
+  for (ScrWorkerPortWait *at = scr_worker_port_waits; at; at = at->next)
+    if (at == wait) return true;
+  return false;
+}
+
+static void scr_worker_port_wait_unlist(ScrWorkerPortWait *wait) {
+  ScrWorkerPortWait **slot = &scr_worker_port_waits;
+  ScrWorkerPortWait *previous = NULL;
+  while (*slot && *slot != wait) {
+    previous = *slot;
+    slot = &(*slot)->next;
+  }
+  if (!*slot) return;
+  *slot = wait->next;
+  if (scr_worker_port_waits_tail == wait) scr_worker_port_waits_tail = previous;
+  wait->next = NULL;
+  scr_worker_port_wait_release(wait);
+}
+
+/* Rejects `promise` with Node's error for `code`; the throw below is the
+ * promise's rejection reason. */
+static void scr_worker_port_reject(ScrPromise *promise, const char *message, size_t length,
+                                  const char *code) {
+  scr_throw_error_msg_code(SCR_ERR_ERROR, message, length, code);
+  scr_promise_reject_pending(promise);
+}
+
+static void scr_worker_port_timeout(ScrClosure *closure);
+
+/* Arms the request's timeout after `remaining` milliseconds, in chunks of
+ * the scheduler's longest delay: a longer timers-unit delay would fire after
+ * its 1 ms overflow coercion. */
+static void scr_worker_port_arm(ScrWorkerPortWait *wait, double remaining) {
+  ScrClosure *closure = scr_closure_new((void *)&scr_worker_port_timeout, 1);
+  ScrBox *box = scr_box_new_obj(&scr_worker_port_wait_retain, &scr_worker_port_wait_release, NULL);
+  scr_box_set_ref(box, scr_worker_port_wait_retain(wait));
+  closure->caps[0] = box;
+  wait->timer = scr_set_timeout_handle(closure, remaining > SCR_WORKER_PORT_TIMER_MAX
+                                                    ? SCR_WORKER_PORT_TIMER_MAX
+                                                    : remaining);
+  scr_timer_unref(wait->timer);
+}
+
+/* The request's timeout fired: a wait whose deadline has not passed is
+ * armed again, and one that has leaves the list with its promise rejected. */
+static void scr_worker_port_timeout(ScrClosure *closure) {
+  ScrWorkerPortWait *wait = scr_box_get_ref(closure->caps[0]);
+  if (!wait) return;
+  if (scr_worker_port_wait_listed(wait)) {
+    double remaining = wait->deadline - scr_worker_port_now_ms();
+    if (remaining > 0) {
+      scr_worker_port_arm(wait, remaining);
+    } else {
+      static const char message[] = "Sending a message to another thread timed out";
+      scr_worker_port_wait_unlist(wait);
+      scr_worker_port_reject(wait->promise, message, sizeof message - 1,
+                             "ERR_WORKER_MESSAGING_TIMEOUT");
+      scr_promise_release(wait->promise);
+      wait->promise = NULL;
+    }
+  }
+  scr_worker_port_wait_release(wait);
+}
+
+/* The destination answered request `seq`: 1 delivered, 0 no listener, -1 a
+ * listener threw. A request its timeout already settled is not listed. */
+static bool scr_worker_port_settle(uint64_t seq, int result) {
+  ScrWorkerPortWait **slot = &scr_worker_port_waits;
+  ScrWorkerPortWait *previous = NULL;
+  while (*slot && (*slot)->seq != seq) {
+    previous = *slot;
+    slot = &(*slot)->next;
+  }
+  ScrWorkerPortWait *wait = *slot;
+  if (!wait) return false;
+  *slot = wait->next;
+  if (scr_worker_port_waits_tail == wait) scr_worker_port_waits_tail = previous;
+  wait->next = NULL;
+  if (wait->timer) scr_clear_interval(wait->timer);
+  switch (result) {
+    case -1: {
+      static const char message[] =
+          "The destination thread threw an error while processing the message";
+      scr_worker_port_reject(wait->promise, message, sizeof message - 1,
+                             "ERR_WORKER_MESSAGING_ERRORED");
+      break;
+    }
+    case 0: {
+      static const char message[] = "Cannot find the destination thread or listener";
+      scr_worker_port_reject(wait->promise, message, sizeof message - 1,
+                             "ERR_WORKER_MESSAGING_FAILED");
+      break;
+    }
+    default:
+      scr_promise_fulfill_ref(wait->promise, scr_dyn_undefined(), scr_dyn_retain_v,
+                              scr_dyn_release_v, scr_dyn_trace_v);
+      break;
+  }
+  scr_promise_release(wait->promise);
+  wait->promise = NULL;
+  scr_worker_port_wait_release(wait);
+  return true;
+}
+
+/* The requests this thread still waits for when it exits: nothing observes
+ * their promises any more. */
+static void scr_worker_port_waits_teardown(void) {
+  while (scr_worker_port_waits) {
+    ScrWorkerPortWait *wait = scr_worker_port_waits;
+    scr_worker_port_waits = wait->next;
+    wait->next = NULL;
+    if (wait->timer && wait->promise) scr_clear_interval(wait->timer);
+    scr_worker_port_wait_release(wait);
+  }
+  scr_worker_port_waits_tail = NULL;
+}
+
+/* Node's validateNumber(timeout, 'timeout', 0): a non-number is
+ * ERR_INVALID_ARG_TYPE, and a negative or NaN one ERR_OUT_OF_RANGE. */
+static bool scr_worker_port_timeout_arg(const ScrDyn *timeout, double *out) {
+  if (timeout->kind != SCR_DYN_NUM) {
+    scr_dyn_arg_type_fail("timeout", "of type number", timeout);
+    return false;
+  }
+  double value = timeout->v.num;
+  if (value < 0 || isnan(value)) {
+    char received[48];
+    char message[192];
+    scr_num_received(value, received);
+    int length = snprintf(message, sizeof message,
+                          "The value of \"timeout\" is out of range. It must be >= 0. Received %s",
+                          received);
+    if (length < 0 || (size_t)length >= sizeof message) length = (int)sizeof message - 1;
+    scr_throw_error_msg_code(SCR_ERR_RANGE, message, (size_t)length, "ERR_OUT_OF_RANGE");
+    return false;
+  }
+  *out = value;
+  return true;
+}
+
+/* Rejects an unanswered request: Node answers ERR_WORKER_MESSAGING_TIMEOUT
+ * when its wait had already timed out and ERR_WORKER_MESSAGING_FAILED
+ * otherwise, whatever the destination did. */
+static ScrPromise *scr_worker_port_unanswered(ScrPromise *promise, bool timed_out) {
+  static const char timeout[] = "Sending a message to another thread timed out";
+  static const char failed[] = "Cannot find the destination thread or listener";
+  if (timed_out)
+    scr_worker_port_reject(promise, timeout, sizeof timeout - 1, "ERR_WORKER_MESSAGING_TIMEOUT");
+  else
+    scr_worker_port_reject(promise, failed, sizeof failed - 1, "ERR_WORKER_MESSAGING_FAILED");
+  return promise;
+}
+
+/* Rejects `promise` with the exception already pending (an argument's
+ * refusal, or a clone's) and answers it. */
+static ScrPromise *scr_worker_port_refused(ScrPromise *promise) {
+  scr_promise_reject_pending(promise);
+  return promise;
+}
+
+/* postMessageToThread(threadId, value[, transferList][, timeout]): a
+ * promise that settles once the destination ran its listeners. Node's
+ * function is async, so every refusal is a rejection, and it runs its
+ * argument, destination and clone checks in Node's own order. */
+ScrPromise *scr_worker_post_message_to_thread(ScrDyn *thread_id, ScrDyn *value, ScrDyn *transfer,
+                                              ScrDyn *timeout) {
+  ScrPromise *promise = scr_promise_new();
+  bool main = scr_context_is_main();
+  if (transfer->kind == SCR_DYN_NUM && timeout->kind == SCR_DYN_UNDEF) {
+    timeout = transfer;
+    transfer = NULL;
+  }
+  bool timed = timeout->kind != SCR_DYN_UNDEF;
+  double ms = 0;
+  if (timed && !scr_worker_port_timeout_arg(timeout, &ms)) return scr_worker_port_refused(promise);
+  uint64_t self = (uint64_t)scr_context_thread_number();
+  if (thread_id->kind == SCR_DYN_NUM && thread_id->v.num == (double)self) {
+    static const char message[] = "Cannot sent a message to the same thread";
+    scr_worker_port_reject(promise, message, sizeof message - 1, "ERR_WORKER_MESSAGING_SAME_THREAD");
+    return promise;
+  }
+  double destination = thread_id->kind == SCR_DYN_NUM ? thread_id->v.num : -1;
+  bool candidate = destination >= 0 && destination == trunc(destination) &&
+                   destination <= 9007199254740991.0;
+  ScrMailbox *inbox = candidate ? scr_worker_thread_inbox((uint64_t)destination) : NULL;
+  bool known = inbox != NULL;
+  bool expired = timed && !(ms > 0);
+  if (!known && main) {
+    scr_mailbox_release(inbox);
+    return scr_worker_port_unanswered(promise, expired);
+  }
+  ScrDyn *list = transfer && transfer->kind != SCR_DYN_UNDEF && transfer->kind != SCR_DYN_NULL
+                     ? scr_worker_transfer_list_form(transfer, SCR_TRANSFER_POST)
+                     : NULL;
+  if (scr_exc_pending()) {
+    scr_mailbox_release(inbox);
+    return scr_worker_port_refused(promise);
+  }
+  ScrMessage *message = scr_message_encode_transfer(value, list);
+  scr_dyn_release(list);
+  if (!message) {
+    scr_mailbox_release(inbox);
+    return scr_worker_port_refused(promise);
+  }
+  if (!known) {
+    scr_message_free(message);
+    return scr_worker_port_unanswered(promise, expired);
+  }
+  uint64_t seq = ++scr_worker_port_seq;
+  if (seq == 0) seq = ++scr_worker_port_seq;
+  scr_worker_post_to_inbox(inbox, self, message, seq);
+  scr_mailbox_release(inbox);
+  if (expired) return scr_worker_port_unanswered(promise, true);
+  ScrWorkerPortWait *wait = calloc(1, sizeof(*wait));
+  if (!wait) scr_trap("scriptc: out of memory\n");
+  wait->seq = seq;
+  wait->refs = 1;
+  wait->promise = scr_promise_retain(promise);
+  wait->next = NULL;
+  if (scr_worker_port_waits_tail) scr_worker_port_waits_tail->next = wait;
+  else scr_worker_port_waits = wait;
+  scr_worker_port_waits_tail = wait;
+  if (timed) {
+    wait->deadline = scr_worker_port_now_ms() + ms;
+    if (isfinite(ms)) scr_worker_port_arm(wait, ms);
+  }
+  return promise;
 }
 
 /* An event key. A Worker's emitter follows property-key conversion: a symbol
@@ -1822,6 +2084,20 @@ static void scr_worker_dispatch(void) {
   }
   if (!event) return;
   if (event->kind == SCR_WORKER_WAKE) { scr_mail_event_free(event); return; }
+  if (event->kind == SCR_WORKER_PORT_MESSAGE) {
+    ScrDyn *value = event->message ? scr_message_decode(event->message) : NULL;
+    int result = scr_process_worker_message_deliver(value ? value : scr_dyn_undefined(),
+                                                    (double)event->source);
+    scr_dyn_release(value);
+    scr_worker_post_messaging_result(event->source, (uint64_t)event->length, result);
+    scr_mail_event_free(event);
+    return;
+  }
+  if (event->kind == SCR_WORKER_MESSAGING_RESULT) {
+    scr_worker_port_settle(event->source, event->code);
+    scr_mail_event_free(event);
+    return;
+  }
   if (event->kind == SCR_WORKER_CPUTIME) {
     /* this thread is the worker: measure its own usage and answer */
     uint64_t user = 0, system = 0;
@@ -1932,6 +2208,7 @@ static void scr_worker_dispatch(void) {
   if (event->kind == SCR_WORKER_EXIT) {
     scr_worker_thread_join(view->thread);
     view->closed = true;
+    scr_worker_thread_unregister(scr_worker_thread_id(view->thread));
     /* The list holds a call at the head when it is made, and Node settles
      * the calls in the order they were made: reverse it first, so each
      * promise's reactions run in call order. */
@@ -1993,6 +2270,10 @@ static void scr_worker_dispatch(void) {
 static void scr_worker_events_cleanup(void) {
   scr_loop_set_workers(NULL, NULL, NULL, NULL, NULL);
   scr_loop_set_workers_more(NULL);
+  if (scr_context_is_main()) scr_worker_thread_unregister(0);
+  for (ScrWorkerView *view = scr_worker_views; view; view = view->next)
+    scr_worker_thread_unregister(scr_worker_thread_id(view->thread));
+  scr_worker_port_waits_teardown();
   scr_mailbox_close(scr_worker_events);
   for (ScrWorkerView *view = scr_worker_views; view; view = view->next)
     scr_worker_thread_terminate(view->thread);
@@ -2095,6 +2376,7 @@ static bool scr_worker_events_install(void) {
   ScrMailbox *inbox = scr_worker_inbox();
   scr_worker_events = inbox ? scr_mailbox_retain(inbox) : scr_mailbox_new();
   if (!scr_worker_events) return false;
+  if (!inbox) scr_worker_thread_register(0, scr_worker_events);
   scr_et_broadcast_core_fn = scr_broadcast_core_of;
   if (inbox && !scr_worker_port) scr_worker_port = scr_worker_view_new(true);
   static const ScrDynHandleOps worker_ops = {

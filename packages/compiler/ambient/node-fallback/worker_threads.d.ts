@@ -141,6 +141,23 @@ declare module "worker_threads" {
     readonly port2: MessagePort;
   }
   export function receiveMessageOnPort(port: MessagePort): { message: any } | undefined;
+  /* Delivers `value` to the thread with this id, where its process
+   * 'workerMessage' listeners receive (value, source). The promise settles
+   * once they ran; with a timeout it rejects with
+   * ERR_WORKER_MESSAGING_TIMEOUT when that elapses first, and it rejects
+   * with ERR_WORKER_MESSAGING_FAILED for an unknown id or a thread with no
+   * listener, ERR_WORKER_MESSAGING_ERRORED when a listener throws. */
+  export function postMessageToThread(
+    threadId: number,
+    value: any,
+    timeout?: number,
+  ): Promise<void>;
+  export function postMessageToThread(
+    threadId: number,
+    value: any,
+    transferList?: readonly unknown[],
+    timeout?: number,
+  ): Promise<void>;
   /* This thread's environment data; each new Worker starts from a clone. */
   export function setEnvironmentData(key: any, value?: any): void;
   export function getEnvironmentData(key: any): any;

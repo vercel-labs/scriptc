@@ -143,6 +143,7 @@ const LIB_MODE_REFUSED_PREFIXES: readonly [string, string][] = [
   ["worker.markUntransferable", "native worker threads"],
   ["worker.isMarkedUntransferable", "native worker threads"],
   ["worker.broadcastChannel", "native worker threads"],
+  ["worker.postMessageToThread", "native worker threads"],
 ];
 
 /** Value/type kinds whose mere presence means an excluded unit's code (or

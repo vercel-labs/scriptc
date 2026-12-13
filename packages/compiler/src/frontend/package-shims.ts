@@ -571,19 +571,25 @@ function declarationTokens(text: string): DeclarationToken[] {
   return tokens;
 }
 
-/** The index of the token closing the `{` at `open`, or -1. */
-function matchingBraceToken(tokens: readonly DeclarationToken[], open: number): number {
-  let depth = 0;
-  for (let index = open; index < tokens.length; index++) {
+/** For each token, the index of the token closing it when it is a `{`, or -1
+ * (for every other token, and for a `{` the text never closes). One pass with
+ * a stack of open braces, so finding every block's end costs time linear in
+ * the tokens however many blocks a malformed file leaves open: searching
+ * forward from each opening instead rescans to the end of the file for every
+ * unterminated one. */
+function braceCloses(tokens: readonly DeclarationToken[]): Int32Array {
+  const closes = new Int32Array(tokens.length).fill(-1);
+  const open: number[] = [];
+  for (let index = 0; index < tokens.length; index++) {
     const token = tokens[index]!;
     if (token.kind !== "punctuation") continue;
-    if (token.text === "{") depth++;
+    if (token.text === "{") open.push(index);
     else if (token.text === "}") {
-      depth--;
-      if (depth === 0) return index;
+      const opener = open.pop();
+      if (opener !== undefined) closes[opener] = index;
     }
   }
-  return -1;
+  return closes;
 }
 
 /** The declaration keywords that begin a statement of a declaration file. */
@@ -667,6 +673,7 @@ function exportedBlockBody(
  * winning for every name it declares. */
 function withoutSelfAugmentation(text: string, name: string): string {
   const tokens = declarationTokens(text);
+  const closes = braceCloses(tokens);
   let out = "";
   let copied = 0;
   for (let index = 0; index < tokens.length; index++) {
@@ -685,8 +692,10 @@ function withoutSelfAugmentation(text: string, name: string): string {
       brace.text !== "{"
     )
       continue;
-    const close = matchingBraceToken(tokens, index + 3);
-    if (close < 0) continue;
+    const close = closes[index + 3]!;
+    // An unterminated block leaves the entry malformed: serve it as published
+    // rather than guess where the block was meant to end.
+    if (close < 0) return text;
     out +=
       text.slice(copied, token.start) +
       exportedBlockBody(text, tokens, index + 4, close, brace.end);

@@ -143,3 +143,32 @@ test("a copy beside a package the registry does not serve is no copy", () => {
   expect(packageShimDeclarationText(copy)).toBeUndefined();
   expect(packageShimDeclarationText(join(dir, "index.d.ts"))).toBeUndefined();
 });
+
+test("unterminated augmentation openings leave the copy as published, in linear time", () => {
+  // A malformed entry that opens the package's own module block again and
+  // again without closing any. Each opening used to search to the end of the
+  // file for its close, so the scan grew with the square of the openings.
+  const opening = 'declare module "undici" {\n  interface Opened { n: number }\n';
+  const dir = installedPackage("undici", "8.12.4", {});
+  const entry = join(dir, "index.d.ts");
+  const copy = join(dir, "index.scriptc-installed.d.ts");
+  /** The best of three times the copy of `count` openings takes to serve. */
+  const serveTime = (count: number): number => {
+    const published = opening.repeat(count);
+    writeFileSync(entry, published);
+    let best = Number.POSITIVE_INFINITY;
+    for (let run = 0; run < 3; run++) {
+      const started = performance.now();
+      const text = packageShimDeclarationText(copy);
+      best = Math.min(best, performance.now() - started);
+      expect(text).toBe(published);
+    }
+    return best;
+  };
+  const small = serveTime(5_000);
+  const large = serveTime(40_000);
+  // Eight times the openings: linear scanning takes about eight times as long,
+  // the old quadratic scan about sixty-four times.
+  expect(large).toBeLessThan(Math.max(small, 1) * 24);
+  expect(large).toBeLessThan(2_000);
+});

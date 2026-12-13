@@ -597,33 +597,43 @@ static void scr_post_warning(ScrStr *message /* moves in */) {
 enum { SCR_TRANSFER_POST, SCR_TRANSFER_OPTIONS, SCR_TRANSFER_WORKER };
 
 /* ERR_WORKER_HANDLE_NOT_TRANSFERABLE for a listed node:net handle, with
- * Node's text naming the class in front of its shared tail. */
+ * Node's text naming net.<class> in front of its shared tail. */
 static void scr_worker_throw_net_untransferable(const char *cls) {
   static const char tail[] = " cannot be transferred in its current state; it must be a freshly created or "
                              "accepted handle that has not started reading and has no pending writes";
   char message[192];
-  int n = snprintf(message, sizeof message, "%s%s", cls, tail);
+  int n = snprintf(message, sizeof message, "net.%s%s", cls, tail);
   if (n < 0) n = 0;
   if ((size_t)n >= sizeof message) n = (int)sizeof message - 1;
   scr_throw_error_msg_code(SCR_ERR_ERROR, message, (size_t)n, "ERR_WORKER_HANDLE_NOT_TRANSFERABLE");
+}
+
+/* Node's duplicate-entry refusal for a node:net handle. */
+static void scr_worker_throw_net_duplicate(const char *cls) {
+  char message[64];
+  snprintf(message, sizeof message, "Transfer list contains duplicate %s", cls);
+  scr_throw_domex("DataCloneError", message);
 }
 
 /* The net unit's transfer guard through a weak reference, so a worker build
  * without node:net links. Mach-O refuses an undefined weak reference in an
  * executable, so Apple gets a weak definition that answers NULL. */
 #if defined(__APPLE__)
-__attribute__((weak)) const char *scr_net_transfer_class(const ScrDyn *value, bool *listed) {
+__attribute__((weak)) const char *scr_net_transfer_name(const ScrDyn *value, bool *refused,
+                                                        const char **state_cls) {
   (void)value;
-  *listed = false;
+  (void)state_cls;
+  *refused = false;
   return NULL;
 }
 static bool scr_net_transfer_available(void) {
   return true;
 }
 #else
-extern const char *scr_net_transfer_class(const ScrDyn *value, bool *listed) __attribute__((weak));
+extern const char *scr_net_transfer_name(const ScrDyn *value, bool *refused,
+                                         const char **state_cls) __attribute__((weak));
 static bool scr_net_transfer_available(void) {
-  return scr_net_transfer_class != NULL;
+  return scr_net_transfer_name != NULL;
 }
 #endif
 
@@ -692,10 +702,20 @@ static ScrDyn *scr_worker_transfer_list_form(ScrDyn *arg, int form, const ScrWor
         continue;
       }
       if (item != NULL && item->kind == SCR_DYN_HANDLE && scr_net_transfer_available()) {
-        bool listed = false;
-        const char *refusal = scr_net_transfer_class(item, &listed);
-        if (listed) {
-          if (net_refusal == NULL) net_refusal = refusal;
+        bool refused = false;
+        const char *state_cls = NULL;
+        const char *name = scr_net_transfer_name(item, &refused, &state_cls);
+        if (name != NULL) {
+          for (size_t j = 0; j < i; j++) {
+            const ScrDyn *earlier = value->v.arr.items[j];
+            if (earlier && earlier->kind == SCR_DYN_HANDLE && earlier->v.handle.tag == item->v.handle.tag &&
+                earlier->v.handle.ptr == item->v.handle.ptr) {
+              scr_dyn_release(own);
+              scr_worker_throw_net_duplicate(name);
+              return NULL;
+            }
+          }
+          if (refused && net_refusal == NULL) net_refusal = state_cls;
           continue;
         }
       }

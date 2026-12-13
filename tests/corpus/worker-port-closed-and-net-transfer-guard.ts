@@ -35,6 +35,8 @@ bound.close();
 post("closed bound socket", [bound]);
 post("socket then plain object", [new net.Socket(), {}]);
 post("plain object then socket", [{}, new net.Socket()]);
+const twice = new net.Socket();
+post("socket twice", [twice, twice]);
 const closedPort = new MessageChannel();
 closedPort.port1.close();
 post("socket then detached port", [new net.Socket(), closedPort.port1]);
@@ -54,6 +56,7 @@ server.listen(0, () => {
   server.once("connection", (raw) => {
     const wrapped = new tls.TLSSocket(raw, { isServer: true, cert, key });
     attempt(port1, "untouched tls socket", [wrapped]);
+    attempt(port1, "untouched tls socket twice", [wrapped, wrapped]);
     wrapped.destroy();
     client.destroy();
     server.close(() => port1.close());

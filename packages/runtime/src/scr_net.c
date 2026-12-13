@@ -9342,25 +9342,31 @@ static bool scr_net_sock_transferable(ScrNetSocket *s) {
          scr_net_sock_writable_length(s) == 0 && s->encoding == NULL;
 }
 
-/* The class name postMessage's transfer list answers for a net handle in a
- * state Node's transfer guards refuse; *listed reports whether the value is
- * such a handle at all, and one that may move answers NULL. */
-const char *scr_net_transfer_class(const ScrDyn *value, bool *listed) {
-  *listed = false;
+/* The class name of a listed node:net handle as Node's duplicate-entry
+ * message spells it ("TLSSocket" for a TLS-wrapped socket), or NULL for
+ * every other value; *refused reports a state Node's transfer guard
+ * refuses, whose message names *state_cls. */
+const char *scr_net_transfer_name(const ScrDyn *value, bool *refused, const char **state_cls) {
+  *refused = false;
   if (value == NULL || value->kind != SCR_DYN_HANDLE) return NULL;
   switch (value->v.handle.tag) {
-  case SCR_DYNH_NET_SOCKET:
-    *listed = true;
-    return scr_net_sock_transferable(value->v.handle.ptr) ? NULL : "net.Socket";
+  case SCR_DYNH_NET_SOCKET: {
+    ScrNetSocket *s = value->v.handle.ptr;
+    *state_cls = "Socket";
+    *refused = !scr_net_sock_transferable(s);
+    return s->tops != NULL ? "TLSSocket" : "Socket";
+  }
   case SCR_DYNH_NET_SERVER: {
-    *listed = true;
     const ScrNetServer *s = value->v.handle.ptr;
-    return s->fd >= 0 && s->listening && s->unix_path == NULL ? NULL : "net.Server";
+    *state_cls = "Server";
+    *refused = !(s->fd >= 0 && s->listening && s->unix_path == NULL);
+    return "Server";
   }
   case SCR_DYNH_NET_BOUND_SOCKET: {
-    *listed = true;
     const ScrNetBoundSocket *b = value->v.handle.ptr;
-    return b->fd >= 0 && !b->is_pipe ? NULL : "net.BoundSocket";
+    *state_cls = "BoundSocket";
+    *refused = !(b->fd >= 0 && !b->is_pipe);
+    return "BoundSocket";
   }
   default:
     return NULL;

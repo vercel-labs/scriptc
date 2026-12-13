@@ -17119,6 +17119,8 @@ ScrDyn *scr_error_dyn_fields(const ScrError *e) {
     }
     if (e->system_call) scr_dyn_obj_set(d, "syscall", 7, scr_dyn_new_str(e->system_call));
   }
+  if (e->url_input) scr_dyn_obj_set(d, "input", 5, scr_dyn_new_str(e->url_input));
+  if (e->url_base) scr_dyn_obj_set(d, "base", 4, scr_dyn_new_str(e->url_base));
   if (!e->errno_order && e->system_path) scr_dyn_obj_set(d, "path", 4, scr_dyn_new_str(e->system_path));
   if (e->system_dest) scr_dyn_obj_set(d, "dest", 4, scr_dyn_new_str(e->system_dest));
   if (e->error_cause) {
@@ -17481,7 +17483,9 @@ static void scr_error_sync_slots(const ScrDyn *view, ScrDyn *obj, const ScrStr *
   bool name = key->len == 4 && memcmp(key->data, "name", 4) == 0;
   bool message = key->len == 7 && memcmp(key->data, "message", 7) == 0;
   bool code = key->len == 4 && memcmp(key->data, "code", 4) == 0;
-  if (!cause && !stack && !name && !message && !code) return;
+  bool input = key->len == 5 && memcmp(key->data, "input", 5) == 0;
+  bool base = key->len == 4 && memcmp(key->data, "base", 4) == 0;
+  if (!cause && !stack && !name && !message && !code && !input && !base) return;
   if (obj == NULL || obj->kind != SCR_DYN_OBJ) return;
   size_t hit = scr_errdyn_find(view, false);
   if (hit == SIZE_MAX) return;
@@ -17497,6 +17501,15 @@ static void scr_error_sync_slots(const ScrDyn *view, ScrDyn *obj, const ScrStr *
     ScrDyn *other = entry && !string && !entry->accessor ? scr_dyn_retain(entry->value) : NULL;
     scr_dyn_release(scr_errdyn_cache[hit].code);
     scr_errdyn_cache[hit].code = other;
+    return;
+  }
+  if (input || base) {
+    ScrStr **field = input ? &e->url_input : &e->url_base;
+    ScrStr *next = entry && !entry->accessor && entry->value->kind == SCR_DYN_STR
+                       ? scr_str_retain(entry->value->v.str)
+                       : NULL;
+    scr_str_release(*field);
+    *field = next;
     return;
   }
   if (name || message) {
@@ -25632,10 +25645,12 @@ static ScrDyn *scr_dyn_obj_data_walk(const ScrDyn *v, ScrObjWalk mode) {
   return out;
 }
 
-/* A Proxy's own string keys ([[OwnPropertyKeys]]): the ownKeys trap result,
+/* A Proxy's own keys ([[OwnPropertyKeys]]): the ownKeys trap result,
  * validated (array-like, string keys, no duplicates, non-configurable target
- * keys present) before any descriptor or get trap runs. +1 ScrDyn array. */
-static ScrDyn *scr_dyn_proxy_key_list(const ScrDyn *v) {
+ * keys present) before any descriptor or get trap runs. Symbol keys stay in
+ * the list with `symbols`, after the string keys when the Proxy has no trap
+ * and the target answers them. +1 ScrDyn array. */
+static ScrDyn *scr_dyn_proxy_key_list_into(const ScrDyn *v, bool symbols) {
   ScrDyn *trap = scr_dyn_proxy_trap(v, "ownKeys");
   if (scr_exc_pending()) return NULL;
   ScrDyn *raw;
@@ -25658,6 +25673,16 @@ static ScrDyn *scr_dyn_proxy_key_list(const ScrDyn *v) {
     scr_dyn_release(names);
   }
   if (!raw) return NULL;
+  if (symbols && !trap && raw->kind == SCR_DYN_ARR) {
+    ScrDyn *target_symbols = scr_dyn_get_own_property_symbols(v->v.proxy.target);
+    if (!target_symbols) {
+      scr_dyn_release(raw);
+      return NULL;
+    }
+    for (size_t i = 0; i < target_symbols->v.arr.len; i++)
+      scr_dyn_arr_push(raw, scr_dyn_retain(target_symbols->v.arr.items[i]));
+    scr_dyn_release(target_symbols);
+  }
   if (raw->kind == SCR_DYN_TYPED_REF && scr_dyn_ref_is_array(raw)) {
     ScrDyn *view = scr_dyn_typed_ref_materialize(raw);
     scr_dyn_release(raw);
@@ -25678,9 +25703,15 @@ static ScrDyn *scr_dyn_proxy_key_list(const ScrDyn *v) {
   ScrDyn *keys = scr_dyn_new_arr();
   for (size_t i = 0; i < raw->v.arr.len; i++) {
     ScrDyn *key = raw->v.arr.items[i];
-    const char *error = key->kind != SCR_DYN_STR ? "Proxy ownKeys result contains a non-string key" : NULL;
+    bool symbol = key->kind == SCR_DYN_SYMBOL && symbols;
+    const char *error =
+        key->kind != SCR_DYN_STR && !symbol ? "Proxy ownKeys result contains a non-string key" : NULL;
     for (size_t j = 0; !error && j < keys->v.arr.len; j++) {
-      if (scr_str_eq(key->v.str, keys->v.arr.items[j]->v.str)) error = "'ownKeys' on proxy: trap returned duplicate entries";
+      const ScrDyn *prior = keys->v.arr.items[j];
+      bool duplicate = symbol ? prior->kind == SCR_DYN_SYMBOL &&
+                                    prior->v.symbol.value == key->v.symbol.value
+                              : prior->kind == SCR_DYN_STR && scr_str_eq(key->v.str, prior->v.str);
+      if (duplicate) error = "'ownKeys' on proxy: trap returned duplicate entries";
     }
     if (error) {
       scr_throw_error_msg(SCR_ERR_TYPE, error, strlen(error));
@@ -25697,12 +25728,40 @@ static ScrDyn *scr_dyn_proxy_key_list(const ScrDyn *v) {
     const ScrDynProp *entry = &entry_prop;
     if (entry->configurable) continue;
     bool found = false;
-    for (size_t j = 0; j < keys->v.arr.len; j++) {
-      const ScrStr *key = keys->v.arr.items[j]->v.str;
-      if (key->len == entry->key_len && memcmp(key->data, entry->key, key->len) == 0) { found = true; break; }
+    for (size_t j = 0; j < keys->v.arr.len && !found; j++) {
+      const ScrDyn *listed = keys->v.arr.items[j];
+      found = listed->kind == SCR_DYN_STR && listed->v.str->len == entry->key_len &&
+              memcmp(listed->v.str->data, entry->key, listed->v.str->len) == 0;
     }
     if (!found) { scr_dyn_release(keys); scr_dyn_proxy_invariant(); return NULL; }
   }
+  for (size_t i = 0; symbols && target->kind == SCR_DYN_OBJ && target->symbol_keys &&
+                     i < target->symbol_keys->v.arr.len;
+       i++) {
+    const ScrDyn *symbol = target->symbol_keys->v.arr.items[i];
+    const ScrDynEntry *entry = scr_dyn_symbol_entry(target, symbol, true);
+    if (entry == NULL || entry->configurable) continue;
+    bool found = false;
+    for (size_t j = 0; j < keys->v.arr.len && !found; j++) {
+      const ScrDyn *listed = keys->v.arr.items[j];
+      found = listed->kind == SCR_DYN_SYMBOL && listed->v.symbol.value == symbol->v.symbol.value;
+    }
+    if (!found) { scr_dyn_release(keys); scr_dyn_proxy_invariant(); return NULL; }
+  }
+  return keys;
+}
+
+static ScrDyn *scr_dyn_proxy_key_list(const ScrDyn *v) {
+  return scr_dyn_proxy_key_list_into(v, false);
+}
+
+/* The own keys a copy snapshots before it reads any member: string keys then
+ * symbols, through a Proxy's ownKeys trap too. */
+ScrDyn *scr_dyn_own_key_snapshot(const ScrDyn *value) {
+  if (value->kind != SCR_DYN_PROXY) return scr_dyn_own_keys(value);
+  ScrDyn *held = scr_dyn_retain((ScrDyn *)value);
+  ScrDyn *keys = scr_dyn_proxy_key_list_into(held, true);
+  scr_dyn_release(held);
   return keys;
 }
 
@@ -31221,6 +31280,8 @@ void scr_error_accessor_set(ScrError *e, const ScrStr *key, ScrDyn *value) {
 }
 
 bool scr_error_has_key(ScrError *e, const ScrStr *key) {
+  if (e->url_input && key->len == 5 && memcmp(key->data, "input", 5) == 0) return true;
+  if (e->url_base && key->len == 4 && memcmp(key->data, "base", 4) == 0) return true;
   /* DOMException's legacy `code` is inherited from its prototype. */
   if (e->vt == &scr_error_vts[SCR_ERR_DOMEX] && key->len == 4 &&
       memcmp(key->data, "code", 4) == 0)

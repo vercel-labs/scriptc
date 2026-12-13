@@ -1175,6 +1175,10 @@ ScrArr *scr_dyn_obj_value_list(const ScrDyn *v);
 /* Snapshot all own string keys of a SCR_DYN_OBJ in JS order. Returns +1. */
 ScrDyn *scr_dyn_obj_own_keys(const ScrDyn *v);
 ScrDyn *scr_dyn_own_keys(const ScrDyn *value);
+/* The own keys a property copy snapshots before it reads any member: one
+ * [[OwnPropertyKeys]], string keys then symbols, through a Proxy's ownKeys
+ * trap too. +1 array; NULL with the exception pending. */
+ScrDyn *scr_dyn_own_key_snapshot(const ScrDyn *value);
 ScrDyn *scr_dyn_get_own_property_names(const ScrDyn *value);
 ScrDyn *scr_dyn_get_own_property_symbols(const ScrDyn *value);
 /* The own property stored under a symbol key on an object (borrowed), or

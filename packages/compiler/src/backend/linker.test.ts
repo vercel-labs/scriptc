@@ -208,6 +208,35 @@ test.skipIf(process.platform === "win32")(
 );
 
 test.skipIf(process.platform === "win32")(
+  "a wrapper whose selected driver changes is read again for the next link",
+  () => {
+    const root = fixture();
+    const bin = join(root, "bin");
+    tool(join(bin, "cc"));
+    // A toolchain wrapper runs the driver it selects at run time, the way a
+    // switch between installed compilers moves the compiler behind it. The
+    // wrapper file itself is the same for both links.
+    const selected = join(root, "toolchains", "selected-cc");
+    const toolchain = tool(
+      join(root, "toolchains", "toolchain-cc"),
+      `#!/bin/sh\nexec "${selected}" "$@"\n`,
+    );
+    tool(selected, `#!/bin/sh\n${GCC_VERSION_BANNER}`);
+    expect(
+      selectPlatformLinker({ PATH: bin, CC: toolchain }, LINUX_HOST, HOST_X86_64_TRIPLE),
+    ).toEqual({ linker: toolchain, nativeHostDriver: true });
+    // The same wrapper now runs Clang, and its answer is the only one this
+    // link may use. A classification kept from the wrapper's own file would
+    // still call it the host C compiler and drop the target pair from a Clang
+    // link line.
+    tool(selected, `#!/bin/sh\n${CLANG_VERSION_BANNER}`);
+    expect(
+      selectPlatformLinker({ PATH: bin, CC: toolchain }, LINUX_HOST, HOST_X86_64_TRIPLE),
+    ).toEqual({ linker: toolchain, nativeHostDriver: false });
+  },
+);
+
+test.skipIf(process.platform === "win32")(
   "a driver file that cannot be started does not mask one that can",
   () => {
     const root = fixture();

@@ -99,12 +99,37 @@ function isHostCCompilerDriver(env: NodeJS.ProcessEnv, linker: string): boolean 
 /** The C compiler family a driver reports for itself. */
 type HostCDriverFamily = "gcc" | "clang" | "unknown";
 
-/** Families already read from a driver file, keyed by the identity that tells
- * one generation of that file from its replacement. One build links several
- * executables with one driver, and a probe starts the driver every time. */
+/** Families already read from a driver program image, keyed by the identity
+ * that tells one generation of that file from its replacement and by the
+ * environment the probe answered under. One build links several executables
+ * with one driver, and a probe starts the driver every time. Only a program
+ * image is cached: its `--version` answer is the answer of its own bytes. */
 const hostCDriverFamilies = new Map<string, HostCDriverFamily>();
 
 const HOST_C_DRIVER_FAMILY_CACHE_LIMIT = 128;
+
+/** The environment a probe runs under: the caller's, with the C locale pinned
+ * so a translated banner cannot change the answer. It is also what the cache
+ * records, so a driver that dispatches from its environment is read again
+ * when that environment changes. */
+function hostCDriverProbeEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return { ...env, LC_ALL: "C" };
+}
+
+/** What a family is cached under: the generation of the file the spelling
+ * resolves to, and the environment the probe ran under. A driver is not
+ * always the file it runs: a `ccache`-style shim is a program image of its
+ * own that answers as the compiler its `PATH` or `CC` selects, so the
+ * environment is part of what its answer says. */
+function hostCDriverFamilyKey(identity: string, probeEnv: NodeJS.ProcessEnv): string {
+  const digest = createHash("sha256").update(identity);
+  for (const name of Object.keys(probeEnv).sort()) {
+    const value = probeEnv[name];
+    if (value === undefined) continue;
+    digest.update("\0").update(name).update("=").update(value);
+  }
+  return digest.digest("hex");
+}
 
 /** The family a driver's own `--version` output names. GCC and Clang both
  * answer `--version` with their project name; `-dumpmachine` cannot separate
@@ -123,9 +148,9 @@ function classifyDriverVersion(text: string): HostCDriverFamily {
  * wrappers print their `--version` banner to stderr, so the exit status does
  * not say which stream carries it, and a wrapper's own exit status does not
  * hide a banner either. */
-function readHostCDriverFamily(path: string, env: NodeJS.ProcessEnv): HostCDriverFamily {
+function readHostCDriverFamily(path: string, probeEnv: NodeJS.ProcessEnv): HostCDriverFamily {
   const probe = spawnSync(path, ["--version"], {
-    env: { ...env, LC_ALL: "C" },
+    env: probeEnv,
     encoding: "utf8",
     maxBuffer: 1024 * 1024,
     stdio: ["ignore", "pipe", "pipe"],
@@ -143,11 +168,20 @@ function readHostCDriverFamily(path: string, env: NodeJS.ProcessEnv): HostCDrive
 function probeHostCDriverFamily(env: NodeJS.ProcessEnv, linker: string): HostCDriverFamily | null {
   const program = resolvePlatformLinkerProgram(env, linker);
   if (program === null) return null;
-  const known = hostCDriverFamilies.get(program.identity);
+  const probeEnv = hostCDriverProbeEnv(env);
+  // A script wrapper answers with the driver it runs, and it chooses that
+  // driver at run time: from its arguments, from its environment, or from a
+  // compiler that replaces another on the path it searches. The wrapper file
+  // is the same for every one of those, so no key the file gives separates
+  // them, and a family kept from an earlier link would hand this link the
+  // driver it no longer runs. Its answer is read again instead of kept.
+  if (!programIsSelfContained(program.path)) return readHostCDriverFamily(program.path, probeEnv);
+  const key = hostCDriverFamilyKey(program.identity, probeEnv);
+  const known = hostCDriverFamilies.get(key);
   if (known !== undefined) return known;
-  const family = readHostCDriverFamily(program.path, env);
+  const family = readHostCDriverFamily(program.path, probeEnv);
   if (hostCDriverFamilies.size >= HOST_C_DRIVER_FAMILY_CACHE_LIMIT) hostCDriverFamilies.clear();
-  hostCDriverFamilies.set(program.identity, family);
+  hostCDriverFamilies.set(key, family);
   return family;
 }
 

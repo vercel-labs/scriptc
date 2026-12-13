@@ -5788,6 +5788,14 @@ export class ClassDynamicDispatch {
           const prototype = prototypeMethod
             ? classPrototypeData(lowerer, info, loc, receiver)
             : null;
+          // The bag may be the class's shared prototype itself (lookup), and
+          // the prototype data always is: an accessor found under the name
+          // must run with the instance as `this`, as `o[name]` does, never
+          // with the shared object, where a memoizing getter would cache its
+          // value for every instance.
+          const methodTable: IrExpr = prototype
+            ? { kind: "ternary", cond: bagHas, then: bag, else_: prototype, type: DYN, loc }
+            : bag;
           dispatch.callback.body.unshift({
             kind: "if",
             cond: condition,
@@ -5803,18 +5811,9 @@ export class ClassDynamicDispatch {
                       {
                         key: { kind: "strLit", value: "value", type: STRING, loc },
                         value: {
-                          kind: "dynKeyGet",
-                          value: prototype
-                            ? {
-                                kind: "ternary",
-                                cond: bagHas,
-                                then: bag,
-                                else_: prototype,
-                                type: DYN,
-                                loc,
-                              }
-                            : bag,
-                          key: methodKey,
+                          kind: "libCall",
+                          fn: "dyn.bagGet",
+                          args: [methodTable, methodKey, lowerer.coerceToExpected(receiver, DYN)],
                           type: DYN,
                           loc,
                         },

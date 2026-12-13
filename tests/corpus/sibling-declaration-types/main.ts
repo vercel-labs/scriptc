@@ -3,7 +3,7 @@
 // call below passes `{}` for a parameter the declaration makes optional and
 // the JavaScript's inferred shape makes required: it compiles because the
 // declaration types it, and it runs because the JavaScript is what runs.
-import { greet } from "./greet.js";
+import { greet, greetings as messages } from "./greet.js";
 import { label } from "./label.mjs";
 import { triple } from "./math.cjs";
 import format from "./format.js";
@@ -15,6 +15,9 @@ import { tripled } from "./table.cjs";
 
 console.log(greet({}));
 console.log(greet({ name: "ada" }));
+// Only the declaration imports the missing module. Node reads the object
+// bundled in greet.js, even through a renamed import.
+console.log(messages.hello());
 console.log(label(3));
 console.log(triple(4));
 console.log(format("x"));

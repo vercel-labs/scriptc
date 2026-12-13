@@ -10367,8 +10367,11 @@ export class Lowerer {
    * export under the name the import asked for. */
   private declarationTwinRoutedSymbolOf(symbol: ts.Symbol, alias: ts.Symbol): ts.Symbol | null {
     const declarations = symbol.declarations;
-    if (declarations.length === 0) return null;
-    if (!declarations.some((decl) => ts.getSourceFileOfNode(decl).isDeclarationFile)) return null;
+    if (
+      declarations.length !== 0 &&
+      !declarations.some((decl) => ts.getSourceFileOfNode(decl).isDeclarationFile)
+    )
+      return null;
     const imported = alias.declarations.find(
       (decl) => ts.isImportSpecifier(decl) || ts.isImportClause(decl),
     );
@@ -10380,6 +10383,11 @@ export class Lowerer {
       stmt.moduleSpecifier.text,
     );
     if (dep === null || dep.isDeclarationFile) return null;
+    // An unresolved re-export in a .d.ts leaves the checker with no target
+    // declarations. Only a paired JavaScript implementation can still
+    // supply that import through its own runtime export table.
+    if (declarations.length === 0 && projectDeclarationSiblingOf(tsgoPath(dep.fileName)) === null)
+      return null;
     const name = ts.isImportClause(imported)
       ? "default"
       : (imported.propertyName ?? imported.name).text;

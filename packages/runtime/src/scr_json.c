@@ -1224,7 +1224,8 @@ static SCR_TL size_t scr_layout_transition_mask; /* capacity - 1; 0 when absent 
 static SCR_TL size_t scr_layout_count;
 static SCR_TL size_t scr_layout_key_bytes;
 static SCR_TL size_t scr_layout_array_bytes;
-static SCR_TL size_t scr_layout_key_strs_used; /* keys the layouts' key strings hold */
+static SCR_TL size_t scr_layout_key_strs_used;  /* keys the layouts' key strings hold */
+static SCR_TL size_t scr_layout_key_strs_bytes; /* bytes those strings and arrays retain */
 static SCR_TL bool scr_layout_registered;
 
 static void scr_layout_exit_register(void);
@@ -1250,6 +1251,7 @@ static void scr_layout_reset(void) {
     const ScrLayoutKey *key = &layout->keys[layout->count - 1];
     scr_dyn_key_release(key->key, key->len);
     scr_layout_key_strs_free(layout);
+    if (layout->key_str) scr_str_release(layout->key_str);
     /* Layouts sharing a key array are newer than the one that owns it. */
     if (layout->owns_store) free(layout->store);
     free(layout->lookup);
@@ -1264,6 +1266,7 @@ static void scr_layout_reset(void) {
   scr_layout_key_bytes = 0;
   scr_layout_array_bytes = 0;
   scr_layout_key_strs_used = 0;
+  scr_layout_key_strs_bytes = 0;
   scr_layout_registered = false;
 }
 
@@ -1279,6 +1282,9 @@ static void scr_layout_exit_register(void) {
 #ifdef SCR_RC_AUDIT
 /* For the runtime's unit tests: frees the layouts while no object uses one. */
 void scr_layout_reset_idle(void) { scr_layout_reset(); }
+/* For the runtime's unit tests: the bytes the layouts' key strings retain,
+ * and the thread's budget for them. */
+void scr_layout_key_strs_usage(size_t *bytes, size_t *budget);
 #endif
 
 static size_t scr_layout_slot(const ScrLayout *parent, uint32_t hash) {
@@ -1307,9 +1313,15 @@ static inline bool scr_layout_key_is(const ScrLayoutKey *k, const char *key, siz
   return k->len == key_len && (k->key == key || scr_key_equal(k->key, key, key_len));
 }
 
-static __attribute__((noinline)) void scr_layout_index(ScrLayout *layout) {
+/* Builds the layout's hash index, charged to the key-array budget: every
+ * layout above SCR_LAYOUT_LINEAR_MAX keys may get one, so the count budget
+ * alone would not bound them. False past the budget; the layout's lookups
+ * then scan its keys. */
+static __attribute__((noinline)) bool scr_layout_index(ScrLayout *layout) {
   size_t cap = 16;
   while (cap < 2 * (size_t)layout->count) cap *= 2;
+  if (cap > SCR_LAYOUT_ARRAY_BYTES_BUDGET - scr_layout_array_bytes) return false;
+  scr_layout_array_bytes += cap;
   uint8_t *table = calloc(cap, 1);
   if (!table) scr_json_oom();
   for (uint32_t i = 0; i < layout->count; i++) {
@@ -1319,16 +1331,16 @@ static __attribute__((noinline)) void scr_layout_index(ScrLayout *layout) {
   }
   layout->lookup = table;
   layout->lookup_mask = (uint32_t)(cap - 1);
+  return true;
 }
 
 uint32_t scr_layout_find(const ScrLayout *layout, const char *key, size_t key_len) {
   uint32_t count = layout->count;
-  if (count <= SCR_LAYOUT_LINEAR_MAX) {
+  if (count <= SCR_LAYOUT_LINEAR_MAX || (!layout->lookup && !scr_layout_index((ScrLayout *)layout))) {
     for (uint32_t i = 0; i < count; i++)
       if (scr_layout_key_is(&layout->keys[i], key, key_len)) return i;
     return UINT32_MAX;
   }
-  if (!layout->lookup) scr_layout_index((ScrLayout *)layout);
   uint32_t hash = (uint32_t)scr_key_hash(key, key_len);
   size_t mask = layout->lookup_mask;
   for (size_t slot = hash & mask;; slot = (slot + 1) & mask) {
@@ -1378,7 +1390,7 @@ const ScrLayout *scr_layout_add(const ScrLayout *layout, const char *key, size_t
   ScrLayout *child = malloc(sizeof *child);
   if (!child) scr_json_oom();
   store->items[store->used++] = (ScrLayoutKey){scr_dyn_key_copy(key, key_len), (uint32_t)key_len, hash};
-  *child = (ScrLayout){store->items, count, 0, NULL, parent, NULL, store, scr_layout_all, NULL, owns};
+  *child = (ScrLayout){store->items, count, 0, NULL, parent, NULL, store, scr_layout_all, NULL, NULL, owns};
   scr_layout_all = child;
   scr_layout_exit_register();
   scr_layout_insert(child);
@@ -1398,13 +1410,22 @@ const ScrLayout *scr_layout_add(const ScrLayout *layout, const char *key, size_t
  * arrays they return, and a string that a message or a publication makes
  * immortal stays valid after the layout releases its reference.
  *
+ * The strings themselves are shared down the transition tree: a layout
+ * makes one string for the key it adds (key_str), and its own key strings
+ * and those of every layout below it retain that string instead of copying
+ * the bytes, so a long key costs its bytes once however many layouts
+ * extend it.
+ *
  * A thread keeps key strings for at most SCR_LAYOUT_KEY_STRS_BUDGET keys
- * in all, so a program that walks many wide layouts once each does not
- * hold a copy of every key sequence; past it, walks over layouts without
- * key strings build their keys per walk, as dictionaries do. The empty
- * layout has none: new objects start at it without registering the
- * layouts' exit reset, and its walks have nothing to build anyway. */
+ * and SCR_LAYOUT_KEY_STRS_BYTES_BUDGET bytes in all (the strings it made,
+ * the key arrays and the orders), so a program that walks many wide
+ * layouts once each does not hold a copy of every key sequence; past
+ * either, walks over layouts without key strings build their keys per
+ * walk, as dictionaries do. The empty layout has none: new objects start
+ * at it without registering the layouts' exit reset, and its walks have
+ * nothing to build anyway. */
 #define SCR_LAYOUT_KEY_STRS_BUDGET ((size_t)1 << 18)
+#define SCR_LAYOUT_KEY_STRS_BYTES_BUDGET ((size_t)4 << 20)
 
 typedef struct ScrLayoutKeyStrs {
   /* The keys in own-key order (array-index keys ascending, then insertion
@@ -1415,10 +1436,44 @@ typedef struct ScrLayoutKeyStrs {
   size_t *order;
 } ScrLayoutKeyStrs;
 
+#ifdef SCR_RC_AUDIT
+void scr_layout_key_strs_usage(size_t *bytes, size_t *budget) {
+  *bytes = scr_layout_key_strs_bytes;
+  *budget = SCR_LAYOUT_KEY_STRS_BYTES_BUDGET;
+}
+#endif
+
+/* The bytes a key string of `len` bytes retains. */
+static inline size_t scr_layout_key_str_cost(size_t len) { return sizeof(ScrStr) + len + 1; }
+
 static __attribute__((noinline)) const ScrLayoutKeyStrs *scr_layout_key_strs_build(ScrLayout *layout) {
   uint32_t n = layout->count;
   if (n > SCR_LAYOUT_KEY_STRS_BUDGET - scr_layout_key_strs_used) return NULL;
+  /* Charge everything this build would retain before making any of it:
+   * the strings the layouts along the chain do not have yet, the array,
+   * the record and the order when an array-index key needs one. Each key
+   * is at most UINT32_MAX bytes and a chain at most SCR_LAYOUT_MAX_KEYS
+   * long, so the sum cannot wrap. */
+  size_t bytes = sizeof(ScrLayoutKeyStrs) + sizeof(ScrArr) + n * sizeof(((ScrArr *)0)->data[0]);
+  for (uint32_t i = 0; i < n; i++) {
+    uint32_t index;
+    if (scr_key_array_index(layout->keys[i].key, layout->keys[i].len, &index)) {
+      bytes += n * sizeof(size_t);
+      break;
+    }
+  }
+  for (const ScrLayout *at = layout; at->count; at = at->parent)
+    if (!at->key_str) bytes += scr_layout_key_str_cost(at->keys[at->count - 1].len);
+  if (bytes > SCR_LAYOUT_KEY_STRS_BYTES_BUDGET - scr_layout_key_strs_bytes) return NULL;
   scr_layout_key_strs_used += n;
+  scr_layout_key_strs_bytes += bytes;
+  /* Slot i's string is the one the layout that added key i holds. */
+  ScrStr *slots[SCR_LAYOUT_MAX_KEYS];
+  for (ScrLayout *at = layout; at->count; at = (ScrLayout *)at->parent) {
+    const ScrLayoutKey *key = &at->keys[at->count - 1];
+    if (!at->key_str) at->key_str = scr_str_new(key->key, key->len);
+    slots[at->count - 1] = at->key_str;
+  }
   size_t *order = NULL;
   ScrKeyIndex *indices = NULL;
   size_t count = 0;
@@ -1443,10 +1498,7 @@ static __attribute__((noinline)) const ScrLayoutKeyStrs *scr_layout_key_strs_bui
     }
   }
   ScrArr *keys = scr_arr_new(SCR_ELEM_STR, n);
-  for (uint32_t i = 0; i < n; i++) {
-    const ScrLayoutKey *key = &layout->keys[order ? order[i] : i];
-    scr_arr_push_ref(keys, scr_str_new(key->key, key->len));
-  }
+  for (uint32_t i = 0; i < n; i++) scr_arr_push_ref(keys, scr_str_retain(slots[order ? order[i] : i]));
   ScrLayoutKeyStrs *strs = malloc(sizeof *strs);
   if (!strs) scr_json_oom();
   *strs = (ScrLayoutKeyStrs){keys, order};

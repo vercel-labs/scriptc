@@ -81986,6 +81986,8 @@
           "tests/corpus/perf-observer-delivers-at-exit.ts",
           "tests/corpus/perf-observer-family.ts",
           "tests/corpus/perf-performance-tojson.ts",
+          "tests/corpus/perf-resource-timing-bufferfull-batch.ts",
+          "tests/corpus/perf-resource-timing-bufferfull.ts",
           "tests/corpus/perf-sliding-window-histogram.ts",
           "tests/corpus/perf-supported-entry-types.ts",
           "tests/corpus/resource-timing-absent-fields.ts",
@@ -86020,8 +86022,12 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:perf_hooks"
+        "status": "partial",
+        "evidence": "compiler-feature:perf_hooks.'resourcetimingbufferfull'",
+        "tests": [
+          "tests/corpus/perf-resource-timing-bufferfull.ts",
+          "tests/corpus/perf-resource-timing-bufferfull-batch.ts"
+        ]
       },
       "anchorSource": "exact"
     },

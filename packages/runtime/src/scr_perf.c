@@ -100,15 +100,10 @@ static SCR_TL bool scr_perf_cleanup_armed;
 /* new PerformanceMark's entry: owned here, borrowed by the view. */
 static SCR_TL ScrPerfEntry scr_perf_scratch;
 static SCR_TL bool scr_perf_scratch_set;
-/* A resource entry the buffer limit kept out: owned here, borrowed by the
- * view until the next timeline call, so the record markResourceTiming
- * returns still reads a live entry. */
-static SCR_TL ScrPerfEntry scr_perf_resource_orphan;
-static SCR_TL bool scr_perf_resource_orphan_set;
-/* The dropped entry as `scr_perf_last`, so the caller's entryKeep reaches it
- * and the observers' copies answer the same object (Node's observers see
- * entries the timeline dropped). */
-static SCR_TL ScrPerfBuffer scr_perf_resource_orphan_view;
+static SCR_TL ScrPerfBuffer scr_perf_pending_resources;
+static SCR_TL bool scr_perf_resource_full_pending;
+static SCR_TL ScrEventTargetCore scr_perf_events;
+static SCR_TL bool scr_perf_events_ready;
 /* takeRecords' entries: owned here, borrowed by the view until the next
  * timeline call, like the scratch entry. */
 static SCR_TL ScrPerfEntries scr_perf_taken;
@@ -144,15 +139,6 @@ static void scr_perf_buffer_clear(ScrPerfBuffer *b) {
 
 static void scr_perf_entry_release(ScrPerfEntry *e);
 
-static void scr_perf_resource_orphan_clear(void) {
-  if (!scr_perf_resource_orphan_set) return;
-  if (scr_perf_last == &scr_perf_resource_orphan_view) scr_perf_last = NULL;
-  scr_perf_entry_release(&scr_perf_resource_orphan);
-  scr_perf_resource_orphan = (ScrPerfEntry){0};
-  scr_perf_resource_orphan_view = (ScrPerfBuffer){0};
-  scr_perf_resource_orphan_set = false;
-}
-
 static void scr_perf_scratch_clear(void) {
   if (!scr_perf_scratch_set) return;
   scr_str_release(scr_perf_scratch.name);
@@ -168,21 +154,24 @@ static void scr_perf_observers_adopt_kept(size_t id, ScrDyn *ref);
 static void scr_perf_cleanup(void) {
   scr_perf_observers_cleanup();
   scr_perf_scratch_clear();
-  scr_perf_resource_orphan_clear();
   scr_perf_entries_clear(&scr_perf_taken);
   free(scr_perf_taken.items);
   scr_perf_taken = (ScrPerfEntries){0};
   scr_perf_buffer_clear(&scr_perf_marks);
   scr_perf_buffer_clear(&scr_perf_measures);
   scr_perf_buffer_clear(&scr_perf_resources);
+  scr_perf_buffer_clear(&scr_perf_pending_resources);
   free(scr_perf_marks.items);
   free(scr_perf_measures.items);
   free(scr_perf_resources.items);
+  free(scr_perf_pending_resources.items);
   free(scr_perf_view);
   scr_map_release(scr_perf_timings);
   scr_perf_marks = (ScrPerfBuffer){0};
   scr_perf_measures = (ScrPerfBuffer){0};
   scr_perf_resources = (ScrPerfBuffer){0};
+  scr_perf_pending_resources = (ScrPerfBuffer){0};
+  scr_perf_resource_full_pending = false;
   scr_perf_resource_limit = 250;
   scr_perf_view = NULL;
   scr_perf_view_len = scr_perf_view_cap = 0;
@@ -213,9 +202,9 @@ static void scr_perf_view_reserve(size_t n) {
 }
 
 static void scr_perf_observers_enqueue(const ScrPerfEntry *entry);
+static ScrPerfEntry scr_perf_entry_copy(const ScrPerfEntry *e);
 
 static void scr_perf_push(ScrPerfBuffer *b, ScrPerfEntry entry) {
-  scr_perf_resource_orphan_clear();
   /* The serial exists before any observer copy is made. */
   entry.id = ++scr_perf_next_id;
   if (b->len == b->cap) {
@@ -631,7 +620,6 @@ double scr_perf_entries(ScrDyn *args, double which) {
     }
     if (!(type = scr_perf_string(scr_perf_arg(args, 0)))) return 0;
   }
-  scr_perf_resource_orphan_clear();
   scr_perf_view_len = 0;
   bool marks = true, measures = true, resources = true;
   if (type) {
@@ -738,38 +726,87 @@ static ScrStr *scr_perf_str_member(ScrDyn *object, const char *key) {
   return out;
 }
 
+/* Appends `entry` to `b`'s storage without touching the view: the caller
+ * has already put it there. */
+static void scr_perf_buffer_append(ScrPerfBuffer *b, ScrPerfEntry entry) {
+  if (b->len == b->cap) {
+    size_t cap = b->cap ? b->cap * 2 : 16;
+    ScrPerfEntry *items = realloc(b->items, cap * sizeof *items);
+    if (!items) scr_trap("scriptc: out of memory\n");
+    b->items = items;
+    b->cap = cap;
+  }
+  b->items[b->len++] = entry;
+}
+
+/* performance's EventTarget, created on first use: the buffer-full event
+ * dispatches to the listeners addEventListener registered and to the
+ * onresourcetimingbufferfull attribute. Node's performance is an
+ * EventTarget with the default listener limit. */
+static ScrEventTargetCore *scr_perf_event_core(void) {
+  if (!scr_perf_events_ready) {
+    scr_et_core_init(&scr_perf_events, 10, "Performance");
+    scr_perf_events_ready = true;
+  }
+  return &scr_perf_events;
+}
+
+/* Fires 'resourcetimingbufferfull' at performance's EventTarget. */
+static void scr_perf_resource_full_event(void) {
+  ScrDyn *event = scr_event_new_trusted("resourcetimingbufferfull");
+  scr_et_dispatch(scr_perf_event_core(), scr_dyn_undefined(), event);
+  scr_dyn_release(event);
+}
+
+/* Drains held resource entries on the check phase, firing 'resourcetimingbufferfull'
+ * each pass while the timeline grows and stopping on the first non-growing pass. */
+static void scr_perf_resource_full_tick(ScrClosure *cb) {
+  (void)cb;
+  size_t previous = SIZE_MAX;
+  bool more = scr_perf_pending_resources.len > 0;
+  while (more) {
+    size_t held = scr_perf_pending_resources.len;
+    scr_perf_resource_full_event();
+    size_t room =
+        scr_perf_resources.len < scr_perf_resource_limit ? scr_perf_resource_limit - scr_perf_resources.len : 0;
+    size_t preserve = scr_perf_pending_resources.len < room ? scr_perf_pending_resources.len : room;
+    size_t added = scr_perf_pending_resources.len - held;
+    for (size_t i = 0; i < preserve; i++)
+      scr_perf_buffer_append(&scr_perf_resources, scr_perf_entry_copy(&scr_perf_pending_resources.items[i]));
+    more = preserve > added && (previous == SIZE_MAX || scr_perf_resources.len > previous);
+    previous = scr_perf_resources.len;
+    if (!more) scr_perf_buffer_clear(&scr_perf_pending_resources);
+  }
+  scr_perf_resource_full_pending = false;
+  if (scr_perf_last == &scr_perf_pending_resources) {
+    scr_perf_last = NULL;
+    scr_perf_view_len = 0;
+  }
+}
+
 /* The appearance of the resource entries in the timeline: the buffer fills
- * to setResourceTimingBufferSize's limit and later entries are dropped
- * (observe.js routes them through a secondary buffer that, with no
- * resourcetimingbufferfull listener draining it, discards them). Observers
+ * to setResourceTimingBufferSize's limit, and an entry that arrives with the
+ * buffer full is held for the buffer-full drain, which fires
+ * 'resourcetimingbufferfull' before it keeps what still fits. Observers
  * still receive every entry. */
 static void scr_perf_push_resource(ScrPerfEntry entry) {
-  scr_perf_resource_orphan_clear();
   entry.id = ++scr_perf_next_id;
   scr_perf_view_reserve(1);
   scr_perf_view[0] = entry;
   scr_perf_view_len = 1;
   scr_perf_last = NULL;
   scr_perf_observers_enqueue(&entry);
-  if (scr_perf_resources.len >= scr_perf_resource_limit) {
-    /* Dropped from the timeline, but the call still returns this entry and
-     * the observers still receive it: keep the dropped entry as the entry
-     * the producing call hands to entryKeep. */
-    scr_perf_resource_orphan = entry;
-    scr_perf_resource_orphan_set = true;
-    scr_perf_resource_orphan_view = (ScrPerfBuffer){&scr_perf_resource_orphan, 1, 1};
-    scr_perf_last = &scr_perf_resource_orphan_view;
+  if (scr_perf_resources.len < scr_perf_resource_limit && !scr_perf_resource_full_pending) {
+    scr_perf_buffer_append(&scr_perf_resources, entry);
+    scr_perf_last = &scr_perf_resources;
     return;
   }
-  if (scr_perf_resources.len == scr_perf_resources.cap) {
-    size_t cap = scr_perf_resources.cap ? scr_perf_resources.cap * 2 : 16;
-    ScrPerfEntry *items = realloc(scr_perf_resources.items, cap * sizeof *items);
-    if (!items) scr_trap("scriptc: out of memory\n");
-    scr_perf_resources.items = items;
-    scr_perf_resources.cap = cap;
+  if (!scr_perf_resource_full_pending) {
+    scr_perf_resource_full_pending = true;
+    scr_set_immediate(scr_closure_new((void *)scr_perf_resource_full_tick, 0));
   }
-  scr_perf_resources.items[scr_perf_resources.len++] = entry;
-  scr_perf_last = &scr_perf_resources;
+  scr_perf_buffer_append(&scr_perf_pending_resources, entry);
+  scr_perf_last = &scr_perf_pending_resources;
 }
 
 /* performance.markResourceTiming(timingInfo, requestedUrl, initiatorType,
@@ -916,6 +953,24 @@ void scr_perf_resource_buffer_size(ScrDyn *args) {
   double mod = fmod(truncated, 4294967296.0);
   if (mod < 0) mod += 4294967296.0;
   scr_perf_resource_limit = (size_t)mod;
+}
+
+/* performance.addEventListener(type, listener[, options]): the runtime's
+ * EventTarget steps, with no `this` or event target because a compiled
+ * program has no value for the performance object. */
+void scr_perf_add_listener(ScrDyn *args) {
+  if (!scr_perf_args_ok(args, "addEventListener")) return;
+  scr_perf_arm();
+  scr_dyn_release(scr_et_add_listener(scr_perf_event_core(), args->v.arr.items, args->v.arr.len));
+}
+
+/* performance.onresourcetimingbufferfull = value: Node's event handler
+ * attribute, which keeps the value and registers the wrapper listener that
+ * calls it when the event fires. */
+void scr_perf_on_handler_set(ScrDyn *value) {
+  scr_perf_arm();
+  scr_et_handler_set(scr_perf_event_core(), "resourcetimingbufferfull",
+                     value != NULL ? value : scr_dyn_undefined());
 }
 
 /* A resource entry field: `which` follows the compiler's selector order. */

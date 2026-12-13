@@ -2035,6 +2035,16 @@ declare module "node:perf_hooks" {
       deliveryType?: string,
     ): PerformanceResourceTiming;
     setResourceTimingBufferSize(maxSize: number): void;
+    /* performance is an EventTarget: addEventListener registers a listener
+     * for the resource timing buffer's full event, and
+     * onresourcetimingbufferfull holds the event handler attribute the
+     * runtime calls when that event fires. */
+    addEventListener(
+      type: string,
+      listener: ((event: Event) => void) | { handleEvent(event: Event): void } | null,
+      options?: AddEventListenerOptions | boolean,
+    ): void;
+    onresourcetimingbufferfull: ((event: Event) => void) | null;
     /* performance.toJSON(): nodeTiming, timeOrigin and the event-loop
      * utilization, in that key order. */
     toJSON(): any;

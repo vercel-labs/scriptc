@@ -33,6 +33,18 @@ const pickBox = (which: number): Box | undefined => (which > 0 ? box : undefined
 attempt("union-pick", () => assert.strictEqual(pickBox(1), pickBox(1)));
 attempt("union-one-absent", () => assert.strictEqual(pickBox(1), pickBox(-1)));
 attempt("union-null", () => assert.strictEqual(pickBox(1), null));
+class Parent {
+  n = 1;
+}
+class Child extends Parent {
+  m = 2;
+}
+const child = new Child();
+const asParent: Parent = child;
+const firstTagged: Parent | Child | null = asParent;
+const secondTagged: Parent | Child | null = child;
+attempt("related-arms", () => assert.strictEqual(firstTagged, secondTagged));
+attempt("related-arms-not", () => assert.notStrictEqual(firstTagged, secondTagged));
 const add = (value: number): number => value + 1;
 const nullableFn: ((value: number) => number) | undefined = add;
 attempt("callable", () => assert.strictEqual(nullableFn, add));

@@ -602,6 +602,45 @@ function lowerStrictNullable(
       }
       equal = { kind: "logical", op: "||", left: equal, right: armEqual, type: BOOL, loc };
     }
+    for (const left of arms) {
+      for (const right of arms) {
+        if (typeEquals(left, right) || left.kind !== "object" || right.kind !== "object") continue;
+        const common = lowerer.isSubclassOf(left.className, right.className)
+          ? right
+          : lowerer.isSubclassOf(right.className, left.className)
+            ? left
+            : null;
+        if (common === null) continue;
+        const leftTag = lowerer.armTag(unionId, left);
+        const rightTag = lowerer.armTag(unionId, right);
+        if (leftTag < 0 || rightTag < 0) return null;
+        const view = (value: IrExpr, type: IrType): IrExpr =>
+          typeEquals(value.type, type) ? value : { kind: "upcast", value, type, loc };
+        const pair: IrExpr = {
+          kind: "logical",
+          op: "&&",
+          left: {
+            kind: "logical",
+            op: "&&",
+            left: holds(aValue, leftTag),
+            right: holds(bValue, rightTag),
+            type: BOOL,
+            loc,
+          },
+          right: {
+            kind: "bin",
+            op: "===",
+            left: view(narrow(aValue, leftTag, left), common),
+            right: view(narrow(bValue, rightTag, right), common),
+            type: BOOL,
+            loc,
+          },
+          type: BOOL,
+          loc,
+        };
+        equal = { kind: "logical", op: "||", left: equal, right: pair, type: BOOL, loc };
+      }
+    }
   }
   if (equal === null) return null;
   const box = (e: IrExpr, node: ts.Expression): IrExpr => {

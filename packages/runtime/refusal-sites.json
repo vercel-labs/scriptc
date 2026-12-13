@@ -907,7 +907,7 @@
  },
  {
   "file": "scr_inspect.c",
-  "function": "insp_custom",
+  "function": "insp_user_custom",
   "message": "util.inspect of this class instance's [util.inspect.custom] method has no lowering",
   "code": "SC2020"
  },

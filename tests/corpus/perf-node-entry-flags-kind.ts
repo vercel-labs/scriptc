@@ -1,6 +1,10 @@
 import { performance, timerify, PerformanceObserver, PerformanceEntry } from "node:perf_hooks";
 import { inspect } from "node:util";
 
+function stable(text: string): string {
+  return text.replace(/\d+\.\d+/g, "<n>");
+}
+
 const seen: any[] = [];
 const observer = new PerformanceObserver((list: any) => {
   const entries: any[] = list.getEntries();
@@ -61,6 +65,54 @@ cyclic.detail.push(cyclic);
 console.log("cycle", cyclic.detail.length, cyclic.detail[1] === cyclic, cyclic.detail[1].name);
 seen.length = 0;
 entries.length = 0;
+
+const proto: any = Object.getPrototypeOf(two);
+const base: any = Object.getPrototypeOf(proto);
+const nameDescriptor: any = Object.getOwnPropertyDescriptor(base, "name");
+const durationDescriptor: any = Object.getOwnPropertyDescriptor(base, "duration");
+const nameGetter: any = nameDescriptor.get;
+const durationGetter: any = durationDescriptor.get;
+console.log("getters", nameGetter.call(two), nameGetter.call(mark), durationGetter.call(mark), durationGetter.call(two) >= 0);
+try {
+  nameGetter.call({});
+  console.log("plain accepted");
+} catch (error: any) {
+  console.log("plain throws", error.name, error.code);
+}
+console.log("inspect body", JSON.stringify(stable(inspect(two))));
+const created: any = Object.create(base);
+try {
+  nameGetter.call(created);
+  console.log("created accepted");
+} catch (error: any) {
+  console.log("created throws", error.name, error.code);
+}
+const off: string = inspect(two, { customInspect: false });
+console.log("custom off", off.startsWith("PerformanceNodeEntry {"), off.includes("'0': 1"), off.includes("'1': 2"));
+const lookalike: any = Object.create(base);
+Object.defineProperty(lookalike, "entryType", { value: "mark", enumerable: true });
+Object.defineProperty(lookalike, "name", { value: "x", enumerable: true });
+try {
+  nameGetter.call(lookalike);
+  console.log("lookalike accepted");
+} catch (error: any) {
+  console.log("lookalike throws", error.name, error.code);
+}
+two[Symbol.for("nodejs.util.inspect.custom")] = () => "own inspect";
+console.log("own hook", inspect(two));
+delete two[Symbol.for("nodejs.util.inspect.custom")];
+two.toJSON = () => ({ marker: 42 });
+console.log("override", JSON.stringify(stable(inspect(two))));
+two.toJSON = function () {
+  return this;
+};
+console.log("self toJSON", JSON.stringify(stable(inspect(two))));
+delete two.toJSON;
+two[Symbol.for("nodejs.util.inspect.custom")] = function () {
+  return this;
+};
+console.log("self hook", JSON.stringify(stable(inspect(two)).split("\n")[0]));
+console.log("inspect mark", JSON.stringify(stable(inspect(mark)).split("\n")[0]));
 
 const timing: any = performance.nodeTiming;
 console.log("nodeTiming", String(timing.flags), String(timing.kind), "flags" in timing, "kind" in timing, "detail" in timing);

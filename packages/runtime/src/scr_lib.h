@@ -438,6 +438,7 @@ bool scr_dyn_perf_entry_is(const ScrDyn *value, double which);
 void scr_dyn_perf_entry_finish(ScrDyn *object);
 void scr_dyn_perf_entry_meta(ScrDyn *object, const ScrStr *name, const ScrStr *entry_type,
                              double start, double duration, ScrDyn *detail);
+bool scr_dyn_perf_entry_is_instance(const ScrDyn *value);
 uint64_t scr_hrtime_ns(void);
 ScrDyn *scr_process_hrtime_value(void);
 double scr_cpu_user(void);

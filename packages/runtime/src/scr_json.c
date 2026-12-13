@@ -1734,6 +1734,14 @@ static ScrDyn *scr_perf_meta_lookup(const ScrDyn *entry) {
   return at == SIZE_MAX ? NULL : scr_perf_meta_entries[scr_perf_meta_slots[at] - 1].meta;
 }
 
+static void scr_perf_meta_set(ScrDyn *entry, ScrDyn *meta);
+
+/* Records that a value is an entry, with no readings of its own yet. */
+static void scr_perf_meta_brand(ScrDyn *entry) {
+  if (scr_perf_meta_slot_of(entry) != SIZE_MAX) return;
+  scr_perf_meta_set(entry, NULL);
+}
+
 /* Gives `entry` its readings (moved); a later call replaces them. */
 static void scr_perf_meta_set(ScrDyn *entry, ScrDyn *meta) {
   size_t at = scr_perf_meta_slot_of(entry);
@@ -4605,6 +4613,13 @@ static SCR_TL ScrDyn *scr_dyn_perf_node_timing_proto;
 static SCR_TL ScrDyn *scr_dyn_perf_node_entry_proto;
 static SCR_TL ScrDyn *scr_dyn_perf_resource_proto;
 
+/** Whether a value is a runtime-branded performance entry. */
+bool scr_dyn_perf_entry_is_instance(const ScrDyn *value) {
+  if (!value || value->kind != SCR_DYN_OBJ) return false;
+  if (scr_perf_meta_slot_count == 0) return false;
+  return scr_perf_meta_slot_of(value) != SIZE_MAX;
+}
+
 /** The perf_hooks entry field a prototype getter answers: `which` names one of
  * the five readings. A receiver without them is not an entry, and answers
  * Node's brand error. */
@@ -4614,10 +4629,21 @@ static ScrDyn *scr_dyn_perf_entry_get(ScrClosure *closure, ScrDyn *const *args, 
   static const char *const fields[] = {"name", "entryType", "startTime", "duration", "detail"};
   size_t which = (size_t)scr_box_get_f64(closure->caps[0]);
   ScrDyn *self = scr_dyn_this_get();
-  const ScrDyn *meta = self ? scr_perf_meta_lookup(self) : NULL;
-  scr_dyn_release(self);
+  ScrDyn *view = self && self->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(self) : NULL;
+  if (self && !view && scr_exc_pending()) {
+    scr_dyn_release(self);
+    return NULL;
+  }
+  const ScrDyn *receiver = view ? view : self;
+  const ScrDyn *meta = receiver ? scr_perf_meta_lookup(receiver) : NULL;
   ScrDyn *value = meta ? scr_dyn_obj_get(meta, fields[which], strlen(fields[which])) : NULL;
   ScrDyn *out = value ? scr_dyn_retain(value) : NULL;
+  if (out == NULL && which < 4 && scr_dyn_perf_entry_is_instance(receiver)) {
+    ScrDyn *own = scr_dyn_obj_get(receiver, fields[which], strlen(fields[which]));
+    out = own != NULL ? scr_dyn_retain(own) : scr_dyn_retain(scr_dyn_undefined());
+  }
+  scr_dyn_release(view);
+  scr_dyn_release(self);
   if (out == NULL) {
     if (scr_exc_pending()) return NULL;
     const char *cls = which == 4 ? "NodePerformanceEntry" : "PerformanceEntry";
@@ -4660,10 +4686,24 @@ static ScrDyn *scr_dyn_perf_node_timing_to_json(ScrClosure *closure, ScrDyn *con
  * checked-dynamic JSON.stringify therefore serializes the entry's own
  * fields, never the extra ones the shared record carries for the other
  * entry classes. */
+static ScrDyn *scr_dyn_perf_entry_json_of(const ScrDyn *source);
 static ScrDyn *scr_dyn_perf_entry_to_json(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
   (void)closure;
   (void)args;
   (void)argc;
+  ScrDyn *self = scr_dyn_this_get();
+  ScrDyn *view = self && self->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(self) : NULL;
+  if (self && !view && scr_exc_pending()) {
+    scr_dyn_release(self);
+    return NULL;
+  }
+  ScrDyn *result = scr_dyn_perf_entry_json_of(view ? view : self);
+  scr_dyn_release(view);
+  scr_dyn_release(self);
+  return result;
+}
+
+static ScrDyn *scr_dyn_perf_entry_json_of(const ScrDyn *source) {
   static const char *const base[] = {"name", "entryType", "startTime", "duration"};
   static const char *const resource[] = {
       "initiatorType", "nextHopProtocol", "workerStart", "redirectStart",
@@ -4673,13 +4713,6 @@ static ScrDyn *scr_dyn_perf_entry_to_json(ScrClosure *closure, ScrDyn *const *ar
       "responseEnd", "transferSize", "encodedBodySize", "decodedBodySize",
       "deliveryType", "responseStatus", "renderBlockingStatus", "contentType",
       "contentEncoding"};
-  ScrDyn *self = scr_dyn_this_get();
-  ScrDyn *view = self && self->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(self) : NULL;
-  if (self && !view && scr_exc_pending()) {
-    scr_dyn_release(self);
-    return NULL;
-  }
-  const ScrDyn *source = view ? view : self;
   ScrDyn *result = scr_dyn_new_obj();
   ScrDyn *entry_type = NULL;
   for (size_t i = 0; i < sizeof base / sizeof base[0] && result != NULL; i++) {
@@ -4715,8 +4748,6 @@ static ScrDyn *scr_dyn_perf_entry_to_json(ScrClosure *closure, ScrDyn *const *ar
       scr_dyn_obj_set(result, "detail", 6, detail);
     }
   }
-  scr_dyn_release(view);
-  scr_dyn_release(self);
   return result;
 }
 
@@ -4809,6 +4840,7 @@ static ScrDyn *scr_dyn_perf_entry_proto_for(const ScrStr *name) {
 void scr_dyn_perf_entry_finish(ScrDyn *object) {
   if (!object || object->kind != SCR_DYN_OBJ) return;
   scr_dyn_perf_entry_init();
+  scr_perf_meta_brand(object);
   const ScrStr *type = NULL;
   size_t i = scr_dyn_obj_index_of(object, "entryType", 9);
   if (i != SIZE_MAX) {

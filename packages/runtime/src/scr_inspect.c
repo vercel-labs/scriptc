@@ -4537,11 +4537,44 @@ static ScrDyn *insp_custom_class_fn(const ScrDyn *d) {
   return NULL;
 }
 
+static ScrStr *insp_perf_entry(ScrDyn *d, double recurse, double depth, bool *thrown) {
+  if (!scr_dyn_perf_entry_is_instance(d)) return NULL;
+  const char *cls = scr_dyn_class_name(d);
+  if (cls == NULL) return NULL;
+  ScrDyn *to_json = scr_dyn_obj_read(d, "toJSON", 6);
+  if (to_json == NULL || to_json->kind != SCR_DYN_FUNC) {
+    scr_dyn_release(to_json);
+    return NULL;
+  }
+  scr_dyn_this_push_dyn(d);
+  ScrDyn *json = scr_dyn_call(to_json, NULL, 0, "toJSON");
+  scr_dyn_this_pop();
+  scr_dyn_release(to_json);
+  if (json == NULL) {
+    *thrown = true;
+    return NULL;
+  }
+  ScrStr *body;
+  if (json == d) {
+    body = depth <= 0 ? scr_insp_class_tag(cls, NULL)
+                      : scr_insp_dyn(d, recurse + 1, depth - 1);
+  } else {
+    body = depth <= 0 ? scr_str_new("[Object]", 8)
+                      : scr_insp_dyn(json, recurse + 1, depth);
+  }
+  scr_dyn_release(json);
+  InspBuf out = {0};
+  ib_cstr(&out, cls);
+  ib_char(&out, ' ');
+  ib_bytes(&out, body->data, body->len);
+  scr_str_release(body);
+  return ib_take(&out);
+}
+
 /* The [util.inspect.custom] result for an object kind, or NULL when the
  * value renders normally (*thrown reports a pending exception). +1. */
-static ScrStr *insp_custom(ScrDyn *d, double recurse, double depth, bool *thrown) {
-  *thrown = false;
-  if (!g_custom_inspect) return NULL;
+static ScrStr *insp_user_custom(ScrDyn *d, double recurse, double depth, bool *thrown,
+                                bool *present) {
   ScrDyn *fn;
   bool compiled = d->kind == SCR_DYN_TYPED_REF;
   if (compiled) {
@@ -4576,6 +4609,7 @@ static ScrStr *insp_custom(ScrDyn *d, double recurse, double depth, bool *thrown
     scr_dyn_release(fn);
     return NULL;
   }
+  *present = true;
   /* A constructor's prototype object renders normally. */
   ScrDyn *ctor = !compiled && d->kind == SCR_DYN_OBJ ? scr_dyn_obj_read(d, "constructor", 11) : NULL;
   if (ctor && ctor->kind == SCR_DYN_FUNC) {
@@ -5026,9 +5060,20 @@ void scr_inspect_install(void) {
 }
 #endif
 
+static ScrStr *insp_custom(ScrDyn *d, double recurse, double depth, bool *thrown) {
+  *thrown = false;
+  if (!g_custom_inspect) return NULL;
+  bool present = false;
+  ScrStr *custom = insp_user_custom(d, recurse, depth, thrown, &present);
+  if (custom != NULL || *thrown || present) return custom;
+  return insp_perf_entry(d, recurse, depth, thrown);
+}
+
 ScrStr *scr_insp_dyn(ScrDyn *d, double recurse, double depth) {
   if (d->kind == SCR_DYN_PROXY) return scr_insp_dyn(d->v.proxy.target, recurse, depth);
-  if ((d->kind == SCR_DYN_TYPED_REF ? g_ncustom_classes > 0 : scr_dyn_inspect_custom_symbol() != NULL) &&
+  if ((scr_dyn_perf_entry_is_instance(d) ||
+       (d->kind == SCR_DYN_TYPED_REF ? g_ncustom_classes > 0
+                                     : scr_dyn_inspect_custom_symbol() != NULL)) &&
       (d->kind == SCR_DYN_OBJ || d->kind == SCR_DYN_ARR || d->kind == SCR_DYN_FUNC ||
        d->kind == SCR_DYN_TYPED_REF)) {
     bool thrown;

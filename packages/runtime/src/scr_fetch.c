@@ -2162,13 +2162,8 @@ static void sf_collector_settle_drop(void *ctx) {
 static const ScrPromiseReaction sf_collector_settle = {
     sf_collector_settle_react, sf_collector_settle_drop};
 
-/* A streaming WebAssembly read takes the body's reader and gives it back when
- * it settles, so the body ends used and unlocked, as the reader loop Node's
- * wasm_web_api runs leaves it. Every other collection keeps its lock, as
- * Node's body mixin does. */
-static void sf_collector_unlock(SfStream *s) {
-  SfCollector *c = s->collector;
-  if (!c || c->mode != SF_COLLECT_WASM) return;
+/* Gives a streaming read's reader back, so its body ends unlocked. */
+static void sf_collector_release_reader(SfStream *s) {
   s->internal_lock = false;
 #ifdef SCR_HANDLE_CLASSES
   if (s->web_reader) {
@@ -2178,6 +2173,15 @@ static void sf_collector_unlock(SfStream *s) {
     if (scr_exc_pending()) scr_exc_clear();
   }
 #endif
+}
+
+/* A streaming WebAssembly read takes the body's reader and gives it back when
+ * it settles, as the reader loop Node's wasm_web_api runs leaves it; every
+ * other collection keeps its lock, as Node's body mixin does. */
+static void sf_collector_unlock(SfStream *s) {
+  SfCollector *c = s->collector;
+  if (!c || c->mode != SF_COLLECT_WASM) return;
+  sf_collector_release_reader(s);
 }
 
 /* A body reader awaits the body's stream before it builds its value, so a
@@ -2210,6 +2214,80 @@ static void sf_release(SfTransfer *t);
 static void sf_inflate_resume(SfTransfer *t);
 static void sf_stream_pull(SfStream *s);
 static void sf_stream_schedule_initial_pull(SfStream *s);
+static ScrPromise *sf_stream_cancel(SfStream *s, ScrDyn *reason, bool through_reader);
+
+/* An abandoned body whose cancellation is still running: the read settles
+ * once the cancellation does, as the iterator Node's wasm_web_api runs awaits
+ * it, and keeps the error the read failed with whatever `cancel` answers. */
+typedef struct SfAbandonWait {
+  SfStream *stream;
+  ScrPromise *result;
+  ScrDyn *reason;
+  bool overflow;
+} SfAbandonWait;
+
+static void sf_abandon_settle(void *ctx, ScrPromise *settled) {
+  (void)settled;
+  SfAbandonWait *w = ctx;
+  sf_stream_drop_chunks(w->stream);
+  if (w->overflow) {
+    scr_promise_fulfill_ref(w->result, scr_dyn_new_null(), &scr_dyn_retain_v,
+                            &scr_dyn_release_v, NULL);
+  } else if (w->reason) {
+    sf_reject_promise_reason(w->result, w->reason);
+  } else {
+    scr_promise_reject_pending(w->result);
+  }
+}
+
+static void sf_abandon_release(void *ctx) {
+  SfAbandonWait *w = ctx;
+  sf_stream_release(w->stream);
+  scr_promise_release(w->result);
+  scr_dyn_release(w->reason);
+  free(w);
+}
+
+static const ScrPromiseReaction sf_abandon_settle_reaction = {
+    sf_abandon_settle, sf_abandon_release};
+
+/* Ends a streaming read that gives up on an open body: the source is
+ * cancelled while its reader is still attached, the reader is given back at
+ * once, and the read settles once the cancellation ends, so a producer the
+ * program holds is told nothing more is read and the body ends used and
+ * unlocked, as the iterator Node's wasm_web_api cancels and releases it.
+ * `overflow` fulfills the read with null (a body past the byte budget);
+ * otherwise it rejects with `reason`, NULL taking the pending exception. */
+static void sf_collector_abandon(SfStream *s, bool overflow, ScrDyn *reason) {
+  SfCollector *c = s->collector;
+  if (!c) return;
+  bool wasm = c->mode == SF_COLLECT_WASM;
+  ScrPromise *promise = scr_promise_retain(c->promise);
+  sf_collector_drop(s);
+  if (wasm) {
+    ScrPromise *canceled = sf_stream_cancel(s, NULL, true);
+    SfAbandonWait *w = calloc(1, sizeof *w);
+    if (!w) sf_oom();
+    w->stream = sf_stream_retain(s);
+    w->result = promise;
+    w->reason = reason ? scr_dyn_retain(reason) : NULL;
+    w->overflow = overflow;
+    scr_promise_react(canceled, &sf_abandon_settle_reaction, w);
+    scr_promise_release(canceled);
+    sf_collector_release_reader(s);
+    return;
+  }
+  sf_stream_drop_chunks(s);
+  if (overflow) {
+    scr_promise_fulfill_ref(promise, scr_dyn_new_null(), &scr_dyn_retain_v,
+                            &scr_dyn_release_v, NULL);
+  } else if (reason) {
+    sf_reject_promise_reason(promise, reason);
+  } else {
+    scr_promise_reject_pending(promise);
+  }
+  scr_promise_release(promise);
+}
 
 /*
  * A default ReadableStream has a one-chunk high-water mark. Apply that
@@ -2293,26 +2371,16 @@ static void sf_stream_drain(SfStream *s) {
 #endif
       if (!bytes && !s->collector->overflow) {
         ScrCaught *caught = scr_exc_pending() ? scr_exc_take() : NULL;
+        ScrDyn *reason = caught ? scr_caught_to_dyn(caught) : NULL;
         sf_chunk_release(c);
-        sf_collector_unlock(s);
-        ScrPromise *promise = scr_promise_retain(s->collector->promise);
-        sf_collector_drop(s);
-        sf_stream_drop_chunks(s);
-        if (caught) {
-          ScrDyn *reason = scr_caught_to_dyn(caught);
-          sf_reject_promise_reason(promise, reason);
-          scr_dyn_release(reason);
-          scr_caught_release(caught);
-        } else {
-          scr_promise_reject_pending(promise);
-        }
-        scr_promise_release(promise);
+        sf_collector_abandon(s, false, reason);
+        scr_dyn_release(reason);
+        scr_caught_release(caught);
         return;
       }
       sf_chunk_release(c);
       if (s->collector->overflow) {
-        sf_collector_finish(s);
-        sf_stream_drop_chunks(s);
+        sf_collector_abandon(s, true, NULL);
         return;
       }
       sf_collector_append(s->collector, bytes);
@@ -2757,7 +2825,6 @@ static bool sf_is_web_body(const ScrDyn *body) {
 
 static SfReader *sf_stream_get_reader(SfStream *s);
 static bool sf_reader_read_request(SfReader *r, ScrPromise *p, const ScrFetchReadSink *sink, void *sink_ctx);
-static ScrPromise *sf_stream_cancel(SfStream *s, ScrDyn *reason, bool through_reader);
 
 /* The web view's source (scr_webstream_readable_over): it reads the stream
  * through a reader of its own, taken at the first pull. */

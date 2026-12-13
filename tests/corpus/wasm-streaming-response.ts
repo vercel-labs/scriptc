@@ -128,30 +128,81 @@ async function main(port: number): Promise<void> {
   await refusal("stream-error", () => WebAssembly.compileStreaming(broken));
   console.log("broken", broken.bodyUsed, broken.body!.locked);
 
+  const canceled: string[] = [];
   const invalid = new Response(
     new ReadableStream<Uint8Array>({
       start(controller) {
         controller.enqueue("not bytes" as unknown as Uint8Array);
-        controller.close();
+      },
+      cancel(reason) {
+        canceled.push(reason === undefined ? "none" : String(reason));
       },
     }),
     { headers: wasmType },
   );
   await refusal("chunk", () => WebAssembly.compileStreaming(invalid));
-  console.log("invalid", invalid.bodyUsed, invalid.body!.locked);
+  console.log("invalid", invalid.bodyUsed, invalid.body!.locked, canceled.join(","));
 
+  const canceledFull: string[] = [];
   const full = new Response(
     new ReadableStream({
       start(controller) {
         controller.enqueue(new Uint8Array(moduleBytes));
         controller.enqueue(7 as unknown as Uint8Array);
-        controller.close();
+      },
+      cancel(reason) {
+        canceledFull.push(reason === undefined ? "none" : String(reason));
       },
     }) as unknown as ReadableStream<Uint8Array>,
     { headers: wasmType },
   );
   await refusal("chunk-full", () => WebAssembly.compileStreaming(full));
-  console.log("full", full.bodyUsed, full.body!.locked);
+  console.log("full", full.bodyUsed, full.body!.locked, canceledFull.join(","));
+
+  const slowLog: string[] = [];
+  let slowSettled = false;
+  const slow = new Response(
+    new ReadableStream({
+      start(controller) {
+        controller.enqueue(7 as unknown as Uint8Array);
+      },
+      async cancel() {
+        slowLog.push("start");
+        await new Promise<void>((resolve) => setTimeout(resolve, 5));
+        slowLog.push(`during ${slow.bodyUsed} ${slow.body!.locked} ${slowSettled}`);
+        slowLog.push("end");
+      },
+    }) as unknown as ReadableStream<Uint8Array>,
+    { headers: wasmType },
+  );
+  const slowRead = WebAssembly.compileStreaming(slow);
+  slowRead.then(
+    () => {
+      slowSettled = true;
+    },
+    () => {
+      slowSettled = true;
+    },
+  );
+  await refusal("chunk-slow-cancel", () => slowRead);
+  console.log("slow", slowLog.join(","), slow.bodyUsed, slow.body!.locked);
+
+  const failingLog: string[] = [];
+  const failing = new Response(
+    new ReadableStream({
+      start(controller) {
+        controller.enqueue(7 as unknown as Uint8Array);
+      },
+      async cancel() {
+        failingLog.push("start");
+        await new Promise<void>((resolve) => setTimeout(resolve, 5));
+        throw new Error("cancel failed");
+      },
+    }) as unknown as ReadableStream<Uint8Array>,
+    { headers: wasmType },
+  );
+  await refusal("chunk-cancel-throws", () => WebAssembly.compileStreaming(failing));
+  console.log("threw", failingLog.join(","), failing.bodyUsed, failing.body!.locked);
 
   const seen: string[] = [];
   const named = new Response(plainModuleBytes, { headers: wasmType });

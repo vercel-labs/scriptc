@@ -478,7 +478,7 @@ static void dc_run_release(ScrDcRun *run) {
   scr_dyn_release(run->this_arg);
   scr_dyn_release(run->args);
   if (run->body_release != NULL) run->body_release(run->body_arg);
-  free(run);
+  scr_cyc_free_inline(run);
 }
 
 static void *dc_run_retain_v(void *run) { return dc_run_retain(run); }
@@ -523,13 +523,56 @@ static ScrDyn *dc_run_next_thunk(ScrClosure *clo, ScrDyn *const *args, size_t ar
   return r;
 }
 
+static void dc_run_trace(void *ptr, ScrTraceVisit visit, void *ctx) {
+  ScrDcRun *run = ptr;
+  for (size_t i = 0; i < run->n; i++) {
+    if (run->enters[i].store != NULL) visit(run->enters[i].store, ctx);
+    if (run->enters[i].transform != NULL) visit(run->enters[i].transform, ctx);
+  }
+  if (run->data != NULL) visit(run->data, ctx);
+  if (run->fn != NULL) visit(run->fn, ctx);
+  if (run->this_arg != NULL) visit(run->this_arg, ctx);
+  if (run->args != NULL) visit(run->args, ctx);
+}
+
+static void dc_run_gcfree(void *ptr) {
+  ScrDcRun *run = ptr;
+  free(run->enters);
+  if (run->body_release != NULL) run->body_release(run->body_arg);
+  scr_cyc_free_inline(run);
+}
+
 static ScrDyn *dc_run_next(ScrDcRun *run, size_t index) {
   ScrClosure *clo = scr_closure_new((void *)dc_run_next_thunk, 2);
-  clo->caps[0] = scr_box_new_obj(dc_run_retain_v, dc_run_release_v, NULL);
+  clo->caps[0] = scr_box_new_obj(dc_run_retain_v, dc_run_release_v, dc_run_trace);
   scr_box_set_ref(clo->caps[0], dc_run_retain(run));
   clo->caps[1] = scr_box_new(SCR_BOX_F64);
   scr_box_set_f64(clo->caps[1], (double)index);
   return scr_dyn_new_func(clo, dc_run_next_thunk, 0, "()", NULL);
+}
+
+static ScrDyn *dc_store_run(const ScrDyn *store, ScrDyn *const *args, size_t argc) {
+  if (store->kind == SCR_DYN_NULL || store->kind == SCR_DYN_UNDEF) {
+    static const char null_text[] = "Cannot read properties of null (reading 'run')";
+    static const char undef_text[] = "Cannot read properties of undefined (reading 'run')";
+    if (store->kind == SCR_DYN_NULL)
+      scr_throw_error_msg(SCR_ERR_TYPE, null_text, sizeof null_text - 1);
+    else
+      scr_throw_error_msg(SCR_ERR_TYPE, undef_text, sizeof undef_text - 1);
+    return NULL;
+  }
+  ScrDyn *run = scr_dyn_obj_read(store, "run", 3);
+  if (run == NULL) {
+    if (scr_exc_pending()) return NULL;
+    static const char text[] = "store.run is not a function";
+    scr_throw_error_msg(SCR_ERR_TYPE, text, sizeof text - 1);
+    return NULL;
+  }
+  scr_dyn_this_push_dyn(store);
+  ScrDyn *r = scr_dyn_call(run, args, argc, "store.run");
+  scr_dyn_this_pop();
+  scr_dyn_release(run);
+  return r;
 }
 
 static ScrDyn *dc_run_step(ScrDcRun *run, size_t index) {
@@ -566,7 +609,7 @@ static ScrDyn *dc_run_step(ScrDcRun *run, size_t index) {
     }
     ScrDyn *next = dc_run_next(run, index - 1);
     ScrDyn *call_args[2] = {value, next};
-    ScrDyn *r = scr_dyn_invoke(entry->store, "run", call_args, 2, "store.run");
+    ScrDyn *r = dc_store_run(entry->store, call_args, 2);
     scr_dyn_release(value);
     scr_dyn_release(next);
     return r;
@@ -578,11 +621,8 @@ static ScrDyn *dc_stores_run(double handle, ScrDyn *data, ScrDyn *fn, ScrDyn *th
                              ScrDyn *args, ScrDyn *(*body)(void *), void *body_arg,
                              void (*body_release)(void *)) {
   ScrDcChannel *ch = dc_of(handle);
-  ScrDcRun *run = malloc(sizeof *run);
-  if (run == NULL) {
-    fputs("scriptc: out of memory\n", stderr);
-    abort();
-  }
+  static ScrCycType cyc_type = { &dc_run_trace, &dc_run_gcfree, SCR_CYC_KIND_DC_RUN };
+  ScrDcRun *run = scr_cyc_alloc(sizeof *run, &cyc_type);
   run->rc = 1;
   run->handle = handle;
   run->n = ch->nbinds;

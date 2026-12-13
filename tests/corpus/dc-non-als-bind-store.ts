@@ -180,3 +180,70 @@ console.log("override:", typeof overriding.tracePromise(() => Promise.resolve(2)
 
 const held = overriding.tracePromise(() => Promise.resolve(2), {});
 console.log("held:", typeof held);
+
+const arrayStore: any = [];
+arrayStore.run = function (context: unknown, next: any): unknown {
+  console.log("array run:", String(context), this === arrayStore);
+  return next();
+};
+const arrayChannel = dc.channel("corpus:non-als-array");
+arrayChannel.bindStore(arrayStore);
+console.log("array:", arrayChannel.runStores("a", () => "array-body"), arrayChannel.unbindStore(arrayStore));
+
+const getterChannel = dc.channel("corpus:non-als-getter");
+const throwing: any = {
+  get run(): any {
+    throw new Error("run getter boom");
+  },
+};
+getterChannel.bindStore(throwing);
+try {
+  getterChannel.runStores("g", () => "never");
+} catch (error) {
+  console.log("getter throw:", (error as Error).message);
+}
+
+const readingChannel = dc.channel("corpus:non-als-reading");
+let reads = 0;
+const readThrough: any = {
+  get run(): any {
+    reads++;
+    return function (context: unknown, next: any): unknown {
+      return next();
+    };
+  },
+};
+readingChannel.bindStore(readThrough);
+console.log("read through:", readingChannel.runStores("r", () => "read-body"), reads);
+
+const saverChannel = dc.channel("corpus:non-als-saved-next");
+let kept: any = null;
+const saver: any = {
+  run(context: unknown, next: any): unknown {
+    kept = next;
+    return next();
+  },
+};
+saverChannel.bindStore(saver, (value: unknown) => `S:${String(value)}`);
+console.log("saved:", saverChannel.runStores("s", () => "saved-body"));
+console.log("saved unbind:", saverChannel.unbindStore(saver), typeof kept);
+kept = null;
+console.log("saved dropped:", kept);
+
+const cycleChannel = dc.channel("corpus:non-als-cycle");
+function saveNextOnStore(): void {
+  let store: any = {
+    saved: null,
+    run(this: any, data: unknown, next: any): unknown {
+      this.saved = next;
+      console.log("cycle saved:", data, typeof this.saved);
+      return next();
+    },
+  };
+  cycleChannel.bindStore(store, (value: unknown) => `ctx:${String(value)}`);
+  console.log("cycle result:", cycleChannel.runStores("one", () => 42));
+  console.log("cycle unbind:", cycleChannel.unbindStore(store), cycleChannel.hasSubscribers);
+  store = null;
+}
+saveNextOnStore();
+console.log("cycle done:", cycleChannel.hasSubscribers);

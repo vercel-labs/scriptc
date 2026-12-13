@@ -64301,6 +64301,8 @@
           "tests/corpus/compat-http2-event-order.mjs",
           "tests/corpus/compat-http2-headers.mjs",
           "tests/corpus/compat-http2-ping-settings.mjs",
+          "tests/corpus/compat-http2-respond-source.mjs",
+          "tests/corpus/compat-http2-respond-source.ts",
           "tests/corpus/compat-http2-settings.mjs",
           "tests/corpus/compat-http2-state.mjs",
           "tests/corpus/http2-allow-http1-check-continue.ts",
@@ -65830,7 +65832,9 @@
           "tests/corpus/http2-stream-controls.ts",
           "tests/corpus/http2-stream-timeout-file.ts",
           "tests/corpus/http2-stream-timeout-idle.ts",
-          "tests/corpus/http2-stream-timeout-stalled.ts"
+          "tests/corpus/http2-stream-timeout-stalled.ts",
+          "tests/corpus/compat-http2-respond-source.ts",
+          "tests/corpus/compat-http2-respond-source.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -65859,7 +65863,9 @@
           "tests/corpus/http2-stream-controls.ts",
           "tests/corpus/http2-stream-timeout-file.ts",
           "tests/corpus/http2-stream-timeout-idle.ts",
-          "tests/corpus/http2-stream-timeout-stalled.ts"
+          "tests/corpus/http2-stream-timeout-stalled.ts",
+          "tests/corpus/compat-http2-respond-source.ts",
+          "tests/corpus/compat-http2-respond-source.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -66361,7 +66367,9 @@
           "tests/corpus/http2-stream-controls.ts",
           "tests/corpus/http2-stream-timeout-file.ts",
           "tests/corpus/http2-stream-timeout-idle.ts",
-          "tests/corpus/http2-stream-timeout-stalled.ts"
+          "tests/corpus/http2-stream-timeout-stalled.ts",
+          "tests/corpus/compat-http2-respond-source.ts",
+          "tests/corpus/compat-http2-respond-source.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -66693,7 +66701,9 @@
         "status": "supported",
         "evidence": "compiler-feature:http2.http2stream.respondWithFD",
         "tests": [
-          "tests/corpus/http2-respond-with-file/main.ts"
+          "tests/corpus/http2-respond-with-file/main.ts",
+          "tests/corpus/compat-http2-respond-source.ts",
+          "tests/corpus/compat-http2-respond-source.mjs"
         ]
       },
       "anchorSource": "exact"
@@ -66719,7 +66729,9 @@
         "status": "supported",
         "evidence": "compiler-feature:http2.http2stream.respondWithFile",
         "tests": [
-          "tests/corpus/http2-respond-with-file/main.ts"
+          "tests/corpus/http2-respond-with-file/main.ts",
+          "tests/corpus/compat-http2-respond-source.ts",
+          "tests/corpus/compat-http2-respond-source.mjs"
         ]
       },
       "anchorSource": "exact"

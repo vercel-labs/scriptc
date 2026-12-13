@@ -4555,14 +4555,20 @@ static ScrStr *insp_perf_entry(ScrDyn *d, double recurse, double depth, bool *th
     *thrown = true;
     return NULL;
   }
+  scr_insp_nested_begin();
   ScrStr *body = scr_insp_dyn(json, 0, depth - 1);
   scr_dyn_release(json);
-  InspBuf out = {0};
-  ib_cstr(&out, cls);
-  ib_char(&out, ' ');
-  ib_bytes(&out, body->data, body->len);
+  ScrStr *prefix = scr_str_new(cls, strlen(cls));
+  ScrStr *out = body ? scr_insp_nested_end(prefix, body) : NULL;
+  if (!body) scr_insp_nested_restore();
+  scr_str_release(prefix);
   scr_str_release(body);
-  return ib_take(&out);
+  if (!out || scr_exc_pending()) {
+    scr_str_release(out);
+    *thrown = true;
+    return NULL;
+  }
+  return out;
 }
 
 /* The [util.inspect.custom] result for an object kind, or NULL when the

@@ -56,9 +56,9 @@ const run = (label, version) =>
             label,
             "ephemeral",
             Object.keys(info).join(","),
-            info.type,
+            typeof info.type,
             typeof info.name,
-            info.size === undefined ? "no size" : "size",
+            version === "TLSv1.2" ? `${info.type} ${info.name} ${info.size}` : "group",
           );
           console.log(
             label,
@@ -95,6 +95,40 @@ const run = (label, version) =>
 
 await run("tls13", "TLSv1.3");
 await run("tls12", "TLSv1.2");
+
+await new Promise((done) => {
+  const server = tls.createServer({ key, cert, minVersion: "TLSv1.2", maxVersion: "TLSv1.2" }, (socket) => {
+    socket.on("data", () => {});
+    socket.end();
+  });
+  server.listen(0, () => {
+    const client = tls.connect(
+      {
+        port: server.address().port,
+        host: "127.0.0.1",
+        servername: "localhost",
+        rejectUnauthorized: false,
+      },
+      () => {
+        const info = client.getEphemeralKeyInfo();
+        console.log(
+          "fallback ephemeral",
+          Object.keys(info).join(","),
+          info.type,
+          info.name,
+          info.size,
+          client.getProtocol(),
+        );
+        client.end();
+        server.close(() => done(undefined));
+      },
+    );
+    client.on("error", () => {
+      server.close(() => done(undefined));
+    });
+    client.resume();
+  });
+});
 
 const pending = tls.connect({ port: 1, host: "127.0.0.1", rejectUnauthorized: false });
 pending.on("error", () => {});

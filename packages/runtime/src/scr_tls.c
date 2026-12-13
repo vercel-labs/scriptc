@@ -4425,7 +4425,8 @@ static void scr_tls_resume_refused(ScrNetSocket *sock, uint32_t verdict);
 static void scr_tls_record_group(ScrTlsSock *t) {
   mbedtls_ssl_handshake_params *hs = t->ssl.MBEDTLS_PRIVATE(handshake);
   if (hs == NULL) return;
-  if (hs->offered_group_id != 0) {
+  if (hs->offered_group_id != 0 &&
+      mbedtls_ssl_get_version_number(&t->ssl) == MBEDTLS_SSL_VERSION_TLS1_3) {
     t->group_tls_id = hs->offered_group_id;
   } else {
     mbedtls_ecp_group_id grp = mbedtls_ecdh_get_grp_id(&hs->ecdh_ctx);
@@ -8630,6 +8631,16 @@ static bool scr_tls_group_facts(uint16_t tls_id, const char **name, unsigned *bi
   }
 }
 
+static bool scr_tls_group_hybrid(uint16_t tls_id, const char **name) {
+  switch (tls_id) {
+    case 0x11eb: *name = "SecP256r1MLKEM768"; return true;
+    case 0x11ec: *name = "X25519MLKEM768"; return true;
+    case 0x6399: *name = "X25519Kyber768Draft00"; return true;
+    case 0x639a: *name = "SecP256r1Kyber768Draft00"; return true;
+    default: return false;
+  }
+}
+
 /* tlsSocket.getEphemeralKeyInfo(): Node answers the negotiated ephemeral
  * key's facts (null on a server-side socket, before the handshake and
  * provider-specific members. */
@@ -8639,17 +8650,17 @@ ScrDyn *scr_tls_sock_ephemeral_key_info(ScrNetSocket *s) {
   if (!t->established || t->srv != NULL) return scr_dyn_new_null();
   const char *name = NULL;
   unsigned bits = 0;
-  if (t->group_tls_id == 0 || !scr_tls_group_facts(t->group_tls_id, &name, &bits))
-    return scr_dyn_new_obj();
-  bool tls13 = strcmp(mbedtls_ssl_get_version(&t->ssl), "TLSv1.3") == 0;
+  bool classic = scr_tls_group_facts(t->group_tls_id, &name, &bits);
+  bool hybrid = !classic && scr_tls_group_hybrid(t->group_tls_id, &name);
+  if (t->group_tls_id == 0 || (!classic && !hybrid)) return scr_dyn_new_obj();
   ScrDyn *out = scr_dyn_new_obj();
-  ScrStr *type = scr_str_new(tls13 ? "TLSGroup" : "ECDH", tls13 ? 8 : 4);
+  ScrStr *type = scr_str_new(hybrid ? "TLSGroup" : "ECDH", hybrid ? 8 : 4);
   scr_dyn_obj_set(out, "type", 4, scr_dyn_new_str(type));
   scr_str_release(type);
   ScrStr *group = scr_str_new(name, strlen(name));
   scr_dyn_obj_set(out, "name", 4, scr_dyn_new_str(group));
   scr_str_release(group);
-  scr_dyn_obj_set(out, "size", 4, tls13 ? scr_dyn_undefined() : scr_dyn_new_num((double)bits));
+  scr_dyn_obj_set(out, "size", 4, hybrid ? scr_dyn_undefined() : scr_dyn_new_num((double)bits));
   return out;
 }
 

@@ -84,3 +84,28 @@ const sameEvery = (a: string, b: string) => {
   return a.localeCompare(b);
 };
 console.log("reentrant same sorted", inspect({ z: 3, a: 1, c: 2 }, { sorted: sameEvery }));
+
+class Resilient {
+  [Symbol.for("nodejs.util.inspect.custom")]() {
+    try {
+      inspect([1, 2], { stylize: () => { throw new Error("inner boom"); } } as any);
+    } catch {
+      return "ok";
+    }
+    return "missed";
+  }
+}
+const resilient = new Resilient();
+console.log("resilient custom", inspect(resilient), inspect(resilient, { stylize: (text: string) => `<${text}>` } as any));
+
+class Repeat {
+  [Symbol.for("nodejs.util.inspect.custom")]() {
+    return "repeat";
+  }
+}
+const repeated = new Repeat();
+let rendered = 0;
+for (let i = 0; i < 200; i++) {
+  if (inspect(repeated, { stylize: (text: string) => text } as any) === "repeat") rendered += 1;
+}
+console.log("repeat stylize", rendered);

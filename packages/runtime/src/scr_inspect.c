@@ -1367,6 +1367,7 @@ typedef struct {
   size_t seen_cap;
   const void *circ[64];
   int ncirc;
+  bool render_failed;
 } InspSaved;
 
 static SCR_TL InspSaved *g_saved;
@@ -1387,11 +1388,13 @@ void scr_insp_nested_begin(void) {
   sv->seen_cap = g_seen_cap;
   memcpy(sv->circ, g_circ, sizeof g_circ);
   sv->ncirc = g_ncirc;
+  sv->render_failed = g_render_failed;
   g_indent = 0;
   g_cur_depth = 0;
   g_seen = NULL;
   g_nseen = g_seen_cap = 0;
   g_ncirc = 0;
+  g_render_failed = false;
 }
 
 /* nested_end's restore alone: the caller's context returns. */
@@ -1405,6 +1408,7 @@ void scr_insp_nested_restore(void) {
   g_seen_cap = sv->seen_cap;
   memcpy(g_circ, sv->circ, sizeof g_circ);
   g_ncirc = sv->ncirc;
+  g_render_failed = sv->render_failed;
 }
 
 ScrStr *scr_insp_nested_end(ScrStr *prefix, ScrStr *inner) {
@@ -1417,6 +1421,7 @@ ScrStr *scr_insp_nested_end(ScrStr *prefix, ScrStr *inner) {
   g_seen_cap = sv->seen_cap;
   memcpy(g_circ, sv->circ, sizeof g_circ);
   g_ncirc = sv->ncirc;
+  g_render_failed = sv->render_failed;
   InspBuf out = {0};
   ib_str(&out, prefix);
   ib_char(&out, ' ');
@@ -4065,6 +4070,7 @@ typedef struct {
   const ScrDyn *user_options;
   const ScrDyn *sorted_comparator;
   const ScrDyn *stylize;
+  bool render_failed;
   size_t nsaved;  /* the nested-context stack's depth before the call */
   size_t nframes; /* the frame stack's depth before the call */
 } InspCallSaved;
@@ -4116,6 +4122,8 @@ double scr_insp_custom_call_begin(void) {
   sv->user_options = g_user_options;
   sv->sorted_comparator = g_sort_comparator;
   sv->stylize = g_stylize;
+  sv->render_failed = g_render_failed;
+  g_render_failed = false;
   g_colors = false;
   g_sort_comparator = NULL;
   g_stylize = NULL;
@@ -4149,6 +4157,7 @@ static InspCallSaved *insp_call_options_restore(size_t depth) {
   g_user_options = sv->user_options;
   g_sort_comparator = sv->sorted_comparator;
   g_stylize = sv->stylize;
+  g_render_failed = sv->render_failed;
   g_max_string_length = sv->max_string_length;
   scr_insp_layout(sv->break_length, sv->compact, sv->sorted, sv->max_array_length);
   return sv;
@@ -4612,13 +4621,16 @@ static void insp_opt_set(ScrDyn *options, const char *key, ScrDyn *value /* move
 /* getUserOptions(ctx) for the render in progress at `depth`. +1. */
 static ScrDyn *insp_user_options(double depth) {
   ScrDyn *options = scr_dyn_new_obj();
-  ScrClosure *closure = scr_closure_new(NULL, 1);
-  closure->caps[0] = scr_box_new_obj(scr_dyn_retain_v, scr_dyn_release_v, scr_dyn_trace_v);
-  scr_box_set_ref(closure->caps[0], scr_dyn_new_bool(g_colors));
-  insp_opt_set(options, "stylize",
-               g_stylize ? scr_dyn_retain((ScrDyn *)g_stylize)
-                         : scr_dyn_new_func(closure, insp_stylize_call, 2, "native:util.stylize",
-                                            g_colors ? "stylizeWithColor" : "stylizeNoColor"));
+  if (g_stylize) {
+    insp_opt_set(options, "stylize", scr_dyn_retain((ScrDyn *)g_stylize));
+  } else {
+    ScrClosure *closure = scr_closure_new(NULL, 1);
+    closure->caps[0] = scr_box_new_obj(scr_dyn_retain_v, scr_dyn_release_v, scr_dyn_trace_v);
+    scr_box_set_ref(closure->caps[0], scr_dyn_new_bool(g_colors));
+    insp_opt_set(options, "stylize",
+                 scr_dyn_new_func(closure, insp_stylize_call, 2, "native:util.stylize",
+                                  g_colors ? "stylizeWithColor" : "stylizeNoColor"));
+  }
   /* The callback's showHidden describes the walk it runs inside: %o renders
    * with hidden properties, so its custom inspectors see true, and %O,
    * util.inspect and console.log see false. Nested calls start from their
@@ -5211,8 +5223,8 @@ ScrStr *scr_insp_dyn(ScrDyn *d, double recurse, double depth) {
   bool outer_failed = g_render_failed;
   g_render_failed = false;
   ScrStr *out = insp_dyn_walk(d, recurse, depth);
-  bool failed = g_render_failed;
-  g_render_failed = outer_failed || failed;
+  bool failed = g_render_failed && scr_exc_pending();
+  g_render_failed = outer_failed;
   if (failed && out != NULL) {
     scr_str_release(out);
     out = NULL;

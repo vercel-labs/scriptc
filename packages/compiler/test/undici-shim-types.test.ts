@@ -586,11 +586,80 @@ test("Client.Options takes undici 7's connection and HTTP/2 fields", () => {
 });
 
 test("Client.Options takes undici 8's h2Options, eventSource and useMilo", () => {
+  // undici 8 declares h2Options as Omit<SessionOptions, keyof BuildOptions>
+  // plus its own fields, so a literal carrying the inherited session settings
+  // (maxSessionMemory, maxHeaderListPairs, ...) must compile here as it does
+  // against the installed package.
   const program = clientOptions(
-    "h2Options: { maxConcurrentStreams: 100, settings: { initialWindowSize: 262144 } }, eventSource: { maxEventSize: 131072 }, useMilo: false,",
+    "h2Options: { maxConcurrentStreams: 100, settings: { initialWindowSize: 262144 }, maxSessionMemory: 10, maxHeaderListPairs: 512, maxOutstandingPings: 10, maxDeflateDynamicTableSize: 4096, maxSettings: 32, maxSendHeaderBlockLength: 16384, paddingStrategy: 0, peerMaxConcurrentStreams: 100, remoteCustomSettings: [1, 2], unknownProtocolTimeout: 100000, strictFieldWhitespaceValidation: true }, eventSource: { maxEventSize: 131072 }, useMilo: false,",
   );
   expect(check("client-options-real8.ts", program.replace(/UNDICI/g, realEntry(8)))).toEqual([]);
   expect(
     check("client-options-shim8.ts", program.replace(/UNDICI/g, join(shimRoot, "v8.ts"))),
+  ).toEqual([]);
+});
+
+test("H2Options declares the session record undici 8 inherits", () => {
+  // The shape check the 5.x/7.x declarations get above, for the one record
+  // only 8.x has: its keys are the node:http2 session settings undici's
+  // Omit<SessionOptions, ...> keeps, and each takes the declared value.
+  const program = `${helpers}
+import * as real from "REAL";
+import * as shim from "SHIM";
+
+type RealH2 = NonNullable<real.Client.Options["h2Options"]>;
+type ShimH2 = NonNullable<shim.Client.Options["h2Options"]>;
+type _h2Keys = ExpectNever<Exclude<keyof RealH2, keyof ShimH2>>;
+type _h2ExtraKeys = ExpectNever<Exclude<keyof ShimH2, keyof RealH2>>;
+type _h2Types = ExpectNever<{
+  [K in Extract<keyof RealH2, keyof ShimH2>]: Sub<RealH2[K], ShimH2[K]> extends true ? never : K;
+}[Extract<keyof RealH2, keyof ShimH2>]>;
+`;
+  const real = realEntry(8);
+  expect(
+    check(
+      "h2-options-real8.ts",
+      program.replace(/REAL/g, real).replace(/SHIM/g, join(shimRoot, "v8.ts")),
+    ),
+  ).toEqual([]);
+});
+
+test("the Client namespace records 8.x publishes mean the same thing here", () => {
+  // 8.x exports H2Options, WebSocketOptions and EventSourceOptions on the
+  // Client namespace, so a program can name `Client.H2Options` in its own
+  // declarations. Each record must be the same type on both sides, and the
+  // literals a program writes must compile against both.
+  const program = `${helpers}
+import * as real from "REAL";
+import * as shim from "SHIM";
+
+type _h2 = Assert<Sub<real.Client.H2Options, shim.Client.H2Options>>;
+type _h2Back = Assert<Sub<shim.Client.H2Options, real.Client.H2Options>>;
+type _webSocket = Assert<Sub<real.Client.WebSocketOptions, shim.Client.WebSocketOptions>>;
+type _webSocketBack = Assert<Sub<shim.Client.WebSocketOptions, real.Client.WebSocketOptions>>;
+type _eventSource = Assert<Sub<real.Client.EventSourceOptions, shim.Client.EventSourceOptions>>;
+type _eventSourceBack = Assert<Sub<shim.Client.EventSourceOptions, real.Client.EventSourceOptions>>;
+
+const session: real.Client.H2Options = {
+  pingInterval: 400,
+  maxSessionMemory: 32,
+  settings: { initialWindowSize: 262144 },
+};
+const shimSession: shim.Client.H2Options = { ...session };
+export const negotiated = new shim.Client("http://127.0.0.1:1", {
+  allowH2: false,
+  h2Options: shimSession,
+});
+export const installed = new real.Client("http://127.0.0.1:1", {
+  allowH2: false,
+  h2Options: { maxSessionMemory: 32 },
+});
+`;
+  const real = realEntry(8);
+  expect(
+    check(
+      "client-namespace-real8.ts",
+      program.replace(/REAL/g, real).replace(/SHIM/g, join(shimRoot, "v8.ts")),
+    ),
   ).toEqual([]);
 });

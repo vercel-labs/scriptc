@@ -252,9 +252,9 @@ export class Pool extends PoolBase {
       maxRequestsPerClient: opts.maxRequestsPerClient,
       maxResponseSize: opts.maxResponseSize,
       localAddress: opts.localAddress,
-      // The client's constructor refuses allowH2: true (client.ts); the
-      // option must reach it, or a program that asked for h2 would silently
-      // get an h1 client.
+      // The client accepts allowH2 and answers HTTP/1.1 as undici's fallback
+      // does, so the option must reach it rather than be dropped; the one h2
+      // requirement it refuses (h2Options.useH2c) is read there too.
       allowH2: opts.allowH2,
       interceptors: interceptors !== undefined ? { Client: interceptors.Client } : undefined,
       connect: connector,

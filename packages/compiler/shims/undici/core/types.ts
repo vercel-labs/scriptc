@@ -4,6 +4,7 @@
 // against the installed 5.x and 7.x declarations.
 import type { Readable } from "node:stream";
 import type { Socket } from "node:net";
+import type { SessionOptions } from "node:http2";
 import type { PeerCertificate } from "node:tls";
 import type { Dispatcher } from "./dispatcher.ts";
 
@@ -178,11 +179,51 @@ export interface WebSocketOptions {
   maxPayloadSize?: number;
 }
 
+/** The connector-record fields undici's `H2Options` omits
+ * (`keyof buildConnector.BuildOptions`): dial and TLS settings reach the
+ * socket through `connect`, never through the session record. undici spells
+ * that as an Omit over the connector's record; this package's connector
+ * record accepts any field by name (its index signature), so `keyof` would
+ * name every string and the Omit would erase the whole session record. The
+ * excluded names are the connector options declared there instead. */
+type ConnectorOptionName =
+  | "timeout"
+  | "port"
+  | "socketPath"
+  | "maxCachedSessions"
+  | "localAddress"
+  | "keepAlive"
+  | "keepAliveInitialDelay"
+  | "noDelay"
+  | "autoSelectFamily"
+  | "autoSelectFamilyAttemptTimeout"
+  | "rejectUnauthorized"
+  | "servername"
+  | "checkServerIdentity"
+  | "key"
+  | "cert"
+  | "pfx"
+  | "passphrase"
+  | "ca"
+  | "crl"
+  | "minVersion"
+  | "maxVersion"
+  | "ciphers"
+  | "ALPNProtocols"
+  | "lookup";
+
 /** undici 8's `Client.Options['h2Options']`: the HTTP/2 session it would open
  * for an origin that negotiated h2. The shim speaks HTTP/1.1 only and opens
- * no session, so the record is declared and never applied (client.ts refuses
- * `allowH2: true` by name instead). */
-export interface H2Options {
+ * no session, so the record is declared and never applied.
+ *
+ * undici declares it as `Omit<SessionOptions, keyof buildConnector.BuildOptions>`
+ * plus the four fields below, so the session record is inherited whole rather
+ * than restated: every node:http2 session setting undici accepts
+ * (maxSessionMemory, maxHeaderListPairs, maxOutstandingPings, paddingStrategy,
+ * ...) must be accepted here too, or a valid 8.x options literal fails with an
+ * excess-property error. `settings` narrows to the frame fields undici leaves,
+ * which are the ones it names on `maxConcurrentStreams` below. */
+export interface H2Options extends Omit<SessionOptions, ConnectorOptionName> {
   /** Connection-level flow-control window (a session setting in Node). */
   connectionWindowSize?: number;
   /** Milliseconds between PING frames. */
@@ -192,13 +233,10 @@ export interface H2Options {
   /** Whether a plain-text (h2c) upgrade is allowed. */
   useH2c?: boolean;
   /** The SETTINGS frame the session sends on connect. */
-  settings?: {
-    headerTableSize?: number;
-    initialWindowSize?: number;
-    maxFrameSize?: number;
-    maxHeaderListSize?: number;
-    customSettings?: { [key: number]: number };
-  };
+  settings?: Omit<
+    NonNullable<SessionOptions["settings"]>,
+    "enablePush" | "maxConcurrentStreams" | "enableConnectProtocol"
+  >;
 }
 
 /** undici 8's `Client.Options['eventSource']`. Like WebSocketOptions, it
@@ -235,8 +273,11 @@ export interface ClientOptions {
   //   connector dials with Node's own net defaults and does not override them;
   // - the h2 knobs (allowH2, maxConcurrentStreams, initialWindowSize,
   //   connectionWindowSize, pingInterval, h2Options) configure a session this
-  //   client never opens. `allowH2: false` or leaving it unset asks for
-  //   nothing and is accepted; `allowH2: true` is refused with
+  //   client never opens. They are accepted and ask for nothing: allowH2 only
+  //   permits an ALPN h2 negotiation this client never wins, and an HTTP/1.1
+  //   answer follows exactly as undici answers a server that chose h1. The one
+  //   requirement that has no HTTP/1.1 answer, `h2Options.useH2c` (HTTP/2 over
+  //   plain text with no connection underneath), is refused with
   //   NotSupportedError when the client is constructed (client.ts).
   socketPath?: string | null;
   maxCachedSessions?: number | null;

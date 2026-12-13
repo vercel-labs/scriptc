@@ -160,18 +160,30 @@ export class Client extends DispatcherBase {
     if (!Number.isInteger(maxResponseSize) || maxResponseSize < -1) {
       throw new InvalidArgumentError("maxResponseSize must be a positive number");
     }
-    // undici 7/8 declare allowH2 and 8.x defaults it on; this client speaks
-    // HTTP/1.1 only. `false` (or leaving it unset) asks for nothing, and
-    // `true` is refused here by name instead of silently dialing HTTP/1.1
-    // for a program that asked for HTTP/2.
+    // undici 7/8 declare allowH2, and 8.x defaults it on: it permits the
+    // ALPN h2 negotiation and falls back to HTTP/1.1 when the server does not
+    // take it. This client answers over HTTP/1.1 with the same fallback (its
+    // TLS dial never offers h2), so allowH2 is accepted and asks for nothing
+    // it cannot do.
     const allowH2: unknown = opts.allowH2;
     if (allowH2 !== undefined && allowH2 !== null && typeof allowH2 !== "boolean") {
       throw new InvalidArgumentError("allowH2 must be a valid boolean value");
     }
-    if (allowH2 === true) {
-      throw new NotSupportedError(
-        "scriptc's undici client does not speak HTTP/2: allowH2: true is refused (pass false or leave it unset)",
-      );
+    // Only a session the request actually requires is refused, and only 8.x
+    // declares one: `h2Options.useH2c` is HTTP/2 over plain text, with no
+    // HTTP/1.1 connection underneath to fall back to. undici 5.x/7.x have no
+    // such option and ignore it, so the 7.x code path leaves it alone.
+    const h2Options = profile.major >= 8 ? opts.h2Options : undefined;
+    if (h2Options !== undefined && h2Options !== null) {
+      const useH2c: unknown = h2Options.useH2c;
+      if (useH2c !== undefined && useH2c !== null && typeof useH2c !== "boolean") {
+        throw new InvalidArgumentError("h2Options.useH2c must be a valid boolean value");
+      }
+      if (useH2c === true) {
+        throw new NotSupportedError(
+          "scriptc's undici client does not speak HTTP/2: h2Options.useH2c requires an HTTP/2 session over plain text, which is refused",
+        );
+      }
     }
 
     const connect = opts.connect ?? null;

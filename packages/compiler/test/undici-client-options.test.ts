@@ -8,10 +8,12 @@
  * reads the bundled node-fallback declarations, so both surfaces must exist
  * there and the shim must accept one options record with every field.
  *
- * The run checks pin the field with runtime meaning: allowH2 false or unset
- * asks for nothing, allowH2 true is refused by name instead of dialing
- * HTTP/1.1 for a program that asked for h2, and the connection fields reach
- * the connector they configure instead of being dropped.
+ * The run checks pin the fields with runtime meaning: allowH2 asks for an
+ * h2 preference this client never wins, so the request is answered over
+ * HTTP/1.1 exactly as undici falls back; h2c (HTTP/2 over plain text, with no
+ * HTTP/1.1 connection underneath) is the one requirement refused by name; and
+ * the connection fields reach the connector they configure instead of being
+ * dropped.
  */
 import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -76,21 +78,38 @@ const agent = new undici.Agent({
 console.log(client.pipelining, pool.stats.connected, agent.closed);
 `;
 
-/** The 8.x-only members of Client.Options. */
+/** The 8.x-only members of Client.Options, and the Client namespace records
+ * 8.x publishes beside Options. */
 const undici8Fields = `
+const session: undici.Client.H2Options = { pingInterval: 400, maxSessionMemory: 32 };
 const h2: undici.Client.Options = {
+  allowH2: true,
   h2Options: {
+    ...session,
     maxConcurrentStreams: 100,
     connectionWindowSize: 524288,
-    pingInterval: 60000,
     useH2c: false,
     settings: { initialWindowSize: 262144, maxFrameSize: 16384 },
+    // The node:http2 SessionOptions fields undici 8's H2Options inherits.
+    maxDeflateDynamicTableSize: 4096,
+    maxSettings: 32,
+    maxHeaderListPairs: 512,
+    maxOutstandingPings: 10,
+    maxSendHeaderBlockLength: 16384,
+    paddingStrategy: 0,
+    peerMaxConcurrentStreams: 100,
+    remoteCustomSettings: [1, 2],
+    unknownProtocolTimeout: 100000,
   },
   eventSource: { maxEventSize: 131072 },
+  webSocket: { maxFragments: 1 },
   useMilo: false,
 };
-const h2c = new undici.Client("http://127.0.0.1:1", h2);
-console.log(h2c.pipelining);
+const negotiated = new undici.Client("http://127.0.0.1:1", {
+  allowH2: false,
+  h2Options: { maxSessionMemory: 32 },
+});
+console.log(negotiated.pipelining);
 `;
 
 describe.each([
@@ -135,21 +154,25 @@ describe.each([
   { major: 5, shim: shim5 },
   { major: 7, shim: shim7 },
   { major: 8, shim: shim8 },
-])("undici $major shim client options", ({ shim }) => {
-  test("allowH2: true is refused by name; false and unset ask for nothing", async () => {
+])("undici $major shim client options", ({ major, shim }) => {
+  test("allowH2 asks for an h2 preference and an HTTP/1.1 answer follows", async () => {
     const { origin, close } = await once();
     try {
-      expect(() => new shim.Client(origin, { allowH2: true })).toThrow(
-        shim.errors.NotSupportedError,
-      );
-      expect(() => new shim.Client(origin, { allowH2: true })).toThrow(/allowH2/);
+      // undici 8 defaults allowH2 on and falls back to HTTP/1.1 when the
+      // server does not take h2; this client's TLS dial never offers h2, so
+      // allowH2: true is accepted and the plain loopback server answers 200.
+      const client = new shim.Client(origin, { allowH2: true });
+      const res = await shim.request(origin, { dispatcher: client });
+      expect(await res.body.text()).toBe("ok /");
+      await client.close();
+
       // A non-boolean is undici's own InvalidArgumentError.
       expect(() => new shim.Client(origin, { allowH2: 1 as unknown as boolean })).toThrow(
         shim.errors.InvalidArgumentError,
       );
 
       // Every declared field asks for nothing this h1 client cannot do.
-      const client = new shim.Client(origin, {
+      const recorded = new shim.Client(origin, {
         allowH2: false,
         maxConcurrentStreams: 100,
         initialWindowSize: 262144,
@@ -159,13 +182,52 @@ describe.each([
         autoSelectFamilyAttemptTimeout: 250,
         maxCachedSessions: 100,
       });
-      const res = await shim.request(origin, { dispatcher: client });
-      expect(await res.body.text()).toBe("ok /");
-      await client.close();
+      const answered = await shim.request(origin, { dispatcher: recorded });
+      expect(await answered.body.text()).toBe("ok /");
+      await recorded.close();
     } finally {
       await close();
     }
   }, 30_000);
+
+  test.runIf(major === 8)(
+    "h2c, the one request that requires h2, is refused",
+    async () => {
+      const { origin, close } = await once();
+      try {
+        // h2c is HTTP/2 over plain text with no HTTP/1.1 connection underneath,
+        // so there is no fallback to answer it with: refused by name, whether
+        // or not allowH2 was set.
+        expect(
+          () => new shim.Client(origin, { allowH2: true, h2Options: { useH2c: true } }),
+        ).toThrow(shim.errors.NotSupportedError);
+        expect(
+          () => new shim.Client(origin, { allowH2: false, h2Options: { useH2c: true } }),
+        ).toThrow(shim.errors.NotSupportedError);
+        // A non-boolean useH2c is undici's InvalidArgumentError.
+        expect(
+          () =>
+            new shim.Client(origin, {
+              allowH2: false,
+              h2Options: { useH2c: 1 as unknown as boolean },
+            }),
+        ).toThrow(shim.errors.InvalidArgumentError);
+
+        // The record's session settings are accepted and the request is
+        // answered over HTTP/1.1.
+        const client = new shim.Client(origin, {
+          allowH2: false,
+          h2Options: { maxSessionMemory: 32, maxHeaderListPairs: 512, pingInterval: 400 },
+        });
+        const res = await shim.request(origin, { dispatcher: client });
+        expect(await res.body.text()).toBe("ok /");
+        await client.close();
+      } finally {
+        await close();
+      }
+    },
+    30_000,
+  );
 
   test("a top-level socketPath reaches the connector instead of being dropped", () => {
     // The report's complaint: a client told to dial a socket must say it
@@ -176,5 +238,64 @@ describe.each([
     expect(() => new shim.Pool("http://127.0.0.1:1", { socketPath: "/tmp/x.sock" })).toThrow(
       shim.errors.NotSupportedError,
     );
+  });
+
+  test("an Agent forwards socketPath and the other connector fields to its dispatcher", async () => {
+    // An Agent builds a dispatcher per origin on the first dispatch, so the
+    // connector is built there: the socket request must be refused by name
+    // rather than dial TCP, whichever dispatcher the agent's factory builds.
+    const pooled = new shim.Agent({ socketPath: "/tmp/x.sock" });
+    await expect(shim.request("http://127.0.0.1:1", { dispatcher: pooled })).rejects.toThrow(
+      shim.errors.NotSupportedError,
+    );
+    // connections: 1 makes the default factory a Client instead of a Pool.
+    const single = new shim.Agent({ socketPath: "/tmp/x.sock", connections: 1 });
+    await expect(shim.request("http://127.0.0.1:1", { dispatcher: single })).rejects.toThrow(
+      shim.errors.NotSupportedError,
+    );
+    // maxCachedSessions is validated where the connector is built, so an
+    // invalid value proves the agent forwards it too, through both factories.
+    const invalid = new shim.Agent({ maxCachedSessions: -1 });
+    await expect(shim.request("http://127.0.0.1:1", { dispatcher: invalid })).rejects.toThrow(
+      shim.errors.InvalidArgumentError,
+    );
+    const invalidSingle = new shim.Agent({ maxCachedSessions: -1, connections: 1 });
+    await expect(shim.request("http://127.0.0.1:1", { dispatcher: invalidSingle })).rejects.toThrow(
+      shim.errors.InvalidArgumentError,
+    );
+  });
+
+  test("a custom Agent factory receives the connector fields", async () => {
+    // undici hands the factory the agent's option record; a factory that
+    // builds a Client from it must see the fields the caller set, or a
+    // socket request would quietly become a TCP dial.
+    const seen: string[] = [];
+    const agent = new shim.Agent({
+      socketPath: "/tmp/x.sock",
+      maxCachedSessions: 100,
+      autoSelectFamily: false,
+      autoSelectFamilyAttemptTimeout: 250,
+      factory: (_origin, options) => {
+        const record = options as {
+          socketPath?: string;
+          maxCachedSessions?: number;
+          autoSelectFamily?: boolean;
+          autoSelectFamilyAttemptTimeout?: number;
+        };
+        seen.push(
+          String(record.socketPath),
+          String(record.maxCachedSessions),
+          String(record.autoSelectFamily),
+          String(record.autoSelectFamilyAttemptTimeout),
+        );
+        // The factory's client is built from the same record, so the socket
+        // request is refused where the connector is built.
+        return new shim.Client("http://127.0.0.1:1", record);
+      },
+    });
+    await expect(shim.request("http://127.0.0.1:1", { dispatcher: agent })).rejects.toThrow(
+      shim.errors.NotSupportedError,
+    );
+    expect(seen).toEqual(["/tmp/x.sock", "100", "false", "250"]);
   });
 });

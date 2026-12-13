@@ -7941,6 +7941,10 @@ ScrStr *scr_fs_read_fd(double fd) {
 
 ScrBytes *scr_fs_read_fd_bytes(double fd) {
   if (!scr_fs_read_size_ok((int)fd)) return NULL;
+  return scr_fs_read_fd_bytes_unchecked(fd);
+}
+
+ScrBytes *scr_fs_read_fd_bytes_unchecked(double fd) {
   ScrFileRead out;
   int error = scr_file_read_all(NULL, (int)fd, false, &out);
   if (error) { scr_fs_throw_nopath(error, "read"); return NULL; }

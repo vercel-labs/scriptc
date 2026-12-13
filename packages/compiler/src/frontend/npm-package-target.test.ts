@@ -13,6 +13,7 @@ test("package exports target refusals match Node's", () => {
     mkdirSync(join(pkgDir, "space dir"));
     mkdirSync(join(pkgDir, "not-a-file"));
     writeFileSync(join(pkgDir, "dist", "impl.js"), "export {};\n");
+    writeFileSync(join(pkgDir, "good.js"), "export {};\n");
     writeFileSync(join(pkgDir, "index.js"), "export {};\n");
     writeFileSync(
       join(pkgDir, "package.json"),
@@ -28,6 +29,14 @@ test("package exports target refusals match Node's", () => {
           "./escape": "./../dist",
           "./segment": "./not-a-file/../dist",
           "./encoded": "./dist%2fignored",
+          "./fallback": ["./not-a-file/../dist", "./good.js"],
+          "./fallbackBad": ["./not-a-file/../dist", "../elsewhere/dist"],
+          "./nullReset": ["../elsewhere/dist", null],
+          "./conditionInvalid": { node: "../elsewhere/dist", default: "./good.js" },
+          "./conditionThenBad": [
+            { node: "../elsewhere/dist", default: "./good.js" },
+            "../elsewhere/dist",
+          ],
         },
       }),
     );
@@ -60,6 +69,11 @@ process.stdout.write(JSON.stringify(results));
       "dirpkg/escape",
       "dirpkg/segment",
       "dirpkg/encoded",
+      "dirpkg/fallback",
+      "dirpkg/fallbackBad",
+      "dirpkg/nullReset",
+      "dirpkg/conditionInvalid",
+      "dirpkg/conditionThenBad",
     ];
     const node = JSON.parse(
       execFileSync(process.execPath, [importer, JSON.stringify(specifiers)], {

@@ -10,7 +10,7 @@ import {
 } from "./input-tracker.js";
 import { packageJsonString, parsePackageJson } from "./package-json.js";
 import { isUnloadedPackage } from "./package-shims.js";
-import { resolveExports, resolvePackageImports } from "./resolve.js";
+import { resolveExports, resolveExportsOutcome, resolvePackageImports } from "./resolve.js";
 
 // Node's conditions plus scriptc's own: the package's scriptc branch is
 // the code scriptc compiles, so the graph must follow the same branch
@@ -129,28 +129,36 @@ export function probeNodeImportRefusal(
   // Node's PACKAGE_EXPORTS_RESOLVE outcome for the subpath.
   const withinScope = (pkgDir: string, pkg: PkgJson): NodeImportRefusal | null => {
     if (pkg.exports === undefined) return null; // legacy resolution — conservative
-    const target = resolveExports(pkg.exports, subpath, NODE_IMPORT_CONDITIONS);
     const pkgJson = join(pkgDir, "package.json");
-    if (target === null) {
-      return {
-        code: "ERR_PACKAGE_PATH_NOT_EXPORTED",
-        message:
-          subpath === "."
-            ? `No "exports" main defined in ${pkgJson} imported from ${importer}`
-            : `Package subpath '${subpath}' is not defined by "exports" in ${pkgJson} imported from ${importer}`,
-      };
-    }
     const pkgUrl = pathToFileURL(pkgJson);
-    const targetJson = JSON.stringify(target);
-    const invalidTarget = (suffix: string): NodeImportRefusal => ({
-      code: "ERR_INVALID_PACKAGE_TARGET",
-      message: `Invalid "exports" target ${targetJson} defined for '${subpath}' in the package config ${pkgJson} imported from ${importer}${suffix}`,
+    const pkgPath = new URL(".", pkgUrl).pathname;
+    const notExported = (): NodeImportRefusal => ({
+      code: "ERR_PACKAGE_PATH_NOT_EXPORTED",
+      message:
+        subpath === "."
+          ? `No "exports" main defined in ${pkgJson} imported from ${importer}`
+          : `Package subpath '${subpath}' is not defined by "exports" in ${pkgJson} imported from ${importer}`,
     });
-    if (!target.startsWith("./"))
-      return invalidTarget(target.length === 0 ? "" : '; targets must start with "./"');
-    if (forbiddenTargetSegment.test(target.slice(2))) return invalidTarget("");
-    const resolved = new URL(target, pkgUrl);
-    if (!resolved.pathname.startsWith(new URL(".", pkgUrl).pathname)) return invalidTarget("");
+    const targetIssue = (target: string): string | null => {
+      if (!target.startsWith("./"))
+        return target.length === 0 ? "" : '; targets must start with "./"';
+      if (forbiddenTargetSegment.test(target.slice(2))) return "";
+      if (!new URL(target, pkgUrl).pathname.startsWith(pkgPath)) return "";
+      return null;
+    };
+    const outcome = resolveExportsOutcome(
+      pkg.exports,
+      subpath,
+      NODE_IMPORT_CONDITIONS,
+      (entry) => targetIssue(entry) !== null,
+    );
+    if (outcome.kind === "invalid")
+      return {
+        code: "ERR_INVALID_PACKAGE_TARGET",
+        message: `Invalid "exports" target ${JSON.stringify(outcome.target)} defined for '${subpath}' in the package config ${pkgJson} imported from ${importer}${targetIssue(outcome.target) ?? ""}`,
+      };
+    if (outcome.kind !== "target") return notExported();
+    const resolved = new URL(outcome.target, pkgUrl);
     if (encodedSeparator.test(resolved.pathname))
       return {
         code: "ERR_INVALID_MODULE_SPECIFIER",

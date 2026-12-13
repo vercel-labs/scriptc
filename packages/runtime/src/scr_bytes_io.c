@@ -105,10 +105,8 @@ ScrStr *scr_fs_read_file_encoded_checked(ScrStr *path, ScrStr *encoding) {
 
 ScrStr *scr_fs_read_fd_encoded(double fd, ScrStr *encoding) {
   if (!scr_fs_read_encoding_valid(encoding)) return NULL;
-  if (scr_fs_read_utf8(encoding)) {
-    if (!scr_fs_read_fast_utf8(encoding) && !scr_fs_read_size_ok((int)fd)) return NULL;
-    return scr_fs_read_fd(fd);
-  }
+  if (scr_fs_read_fast_utf8(encoding))
+    return scr_fs_decode_read(scr_fs_read_fd_bytes_unchecked(fd), encoding);
   return scr_fs_decode_read(scr_fs_read_fd_bytes(fd), encoding);
 }
 
@@ -117,8 +115,7 @@ ScrStr *scr_fs_read_fd_encoded(double fd, ScrStr *encoding) {
 ScrStr *scr_fs_read_fd_encoded_checked(double fd, ScrStr *encoding) {
   if (!scr_fs_read_encoding_valid(encoding)) return NULL;
   if (!scr_fs_read_size_ok((int)fd)) return NULL;
-  if (scr_fs_read_utf8(encoding)) return scr_fs_read_fd(fd);
-  return scr_fs_decode_read(scr_fs_read_fd_bytes(fd), encoding);
+  return scr_fs_decode_read(scr_fs_read_fd_bytes_unchecked(fd), encoding);
 }
 
 /* ── fs (the Buffer forms of scr_lib.c's utf8 pair) ────────────────────── */
@@ -4420,16 +4417,13 @@ static ScrDyn *scr_fs_readdir_sync(const ScrDyn *path_arg, const ScrDyn *options
  * pending. */
 static ScrDyn *scr_fs_read_value_from_fd(int fd, bool close_fd, const ScrFsReadOptions *read) {
   if (!read->buffer && read->encoding && scr_bytes_encoding_is_utf8(read->encoding->v.str)) {
-    ScrStr *text;
-    if (scr_fs_read_fast_utf8(read->encoding->v.str)) {
-      text = scr_fs_read_fd((double)fd);
-    } else {
-      ScrBytes *bytes = scr_fs_read_fd_bytes((double)fd);
-      ScrStr *utf8 = scr_str_new("utf8", 4);
-      text = bytes ? scr_bytes_to_str(bytes, utf8) : NULL;
-      scr_str_release(utf8);
-      scr_bytes_release(bytes);
-    }
+    ScrBytes *bytes = scr_fs_read_fast_utf8(read->encoding->v.str)
+                          ? scr_fs_read_fd_bytes_unchecked((double)fd)
+                          : scr_fs_read_fd_bytes((double)fd);
+    ScrStr *utf8 = scr_str_new("utf8", 4);
+    ScrStr *text = bytes ? scr_bytes_to_str(bytes, utf8) : NULL;
+    scr_str_release(utf8);
+    scr_bytes_release(bytes);
     if (close_fd) {
       /* The string read does not close the descriptor it was handed; the
        * path form owns the one it opened. */

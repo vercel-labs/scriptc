@@ -1568,6 +1568,13 @@ int scr_ni_host_export_has(uint32_t id, const ScrNodeValue *key) {
     scr_dyn_release(member);
   } else if (pk != NULL && pk->kind == SCR_DYN_STR) {
     present = scr_dyn_in(target, pk->v.str);
+    /* A member only an island prototype holds is not the object's own:
+     * V8 finds it on the chain (scr_dyn_key_from_island_prototype). */
+    if (present && scr_dyn_key_from_island_prototype(target, pk->v.str)) {
+      scr_dyn_release(pk);
+      scr_dyn_release(k);
+      return 0;
+    }
   }
   if (scr_exc_pending()) scr_exc_clear();
   if (!present && pk != NULL) {

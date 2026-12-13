@@ -2732,16 +2732,11 @@ static int nh_error_has(const ScrDyn *view, const char *key, size_t len) {
   return found == 1 ? 1 : 0;
 }
 
-ScrDyn *scr_ni_own_keys(ScrDyn *obj, int mode) {
-  uint32_t id;
-  if (!nh_receiver(obj, &id, "Object.keys")) return NULL;
-  nh_enter();
-  ScrNodeValue out;
-  NhCall c = {.op = NH_KEYS, .h = id, .mode = mode, .out = &out};
-  nh_run(&c);
-  ScrDyn *array = nh_outcome(&c);
-  if (array == NULL) return NULL;
-  /* A fresh V8 array of keys: read its elements, then let it go. */
+/* The elements of a fresh V8 array of property keys as a native array
+ * (+1), the island array released; NULL with the exception pending. An
+ * answer that crossed as a native array already is the array itself. */
+static ScrDyn *nh_key_array(ScrDyn *array) {
+  if (array->kind == SCR_DYN_ARR) return array;
   ScrDyn *keys = scr_dyn_new_arr();
   ScrDyn *length = scr_ni_get_str(array, "length", 6);
   double n = length != NULL && length->kind == SCR_DYN_NUM ? length->v.num : 0;
@@ -2759,6 +2754,115 @@ ScrDyn *scr_ni_own_keys(ScrDyn *obj, int mode) {
   }
   scr_dyn_release(array);
   return keys;
+}
+
+ScrDyn *scr_ni_own_keys(ScrDyn *obj, int mode) {
+  uint32_t id;
+  if (!nh_receiver(obj, &id, "Object.keys")) return NULL;
+  nh_enter();
+  ScrNodeValue out;
+  NhCall c = {.op = NH_KEYS, .h = id, .mode = mode, .out = &out};
+  nh_run(&c);
+  ScrDyn *array = nh_outcome(&c);
+  if (array == NULL) return NULL;
+  /* A fresh V8 array of keys: read its elements, then let it go. */
+  return nh_key_array(array);
+}
+
+/* The host's Object.getOwnPropertyNames and its packed
+ * Object.getOwnPropertyDescriptor (scr_node_island_host.cjs), loaded once
+ * per thread like the probes above. */
+static SCR_TL ScrDyn *nh_own_names_fn = NULL;
+static SCR_TL ScrDyn *nh_own_descriptor_fn = NULL;
+static SCR_TL ScrDyn *nh_get_with_fn = NULL;
+
+static ScrDyn *nh_helper(ScrDyn **slot, const char *path, size_t len) {
+  if (*slot == NULL) {
+    ScrStr *name = scr_str_new(path, len);
+    *slot = nh_load(name, 0);
+    scr_str_release(name);
+  }
+  return *slot;
+}
+
+/* Object.getOwnPropertyNames of an island object, answered by Node: its own
+ * string keys, enumerable or not, as a native array (+1); NULL with the
+ * exception pending (a Proxy's ownKeys trap threw). */
+ScrDyn *scr_ni_own_names(ScrDyn *obj) {
+  uint32_t id;
+  if (!nh_receiver(obj, &id, "Object.getOwnPropertyNames")) return NULL;
+  ScrDyn *fn = nh_helper(&nh_own_names_fn, "scriptc:ownNames", 16);
+  if (fn == NULL) return NULL;
+  ScrDyn *args[1] = {obj};
+  ScrDyn *array = scr_ni_call(fn, scr_dyn_undefined(), args, 1);
+  if (array == NULL) return NULL;
+  return nh_key_array(array);
+}
+
+/* Reflect.get(obj, key, receiver), answered by Node: a member the native
+ * object `receiver` inherits from the island object `obj`. The receiver
+ * crosses as itself (an exported native object), so an inherited getter
+ * runs with it as `this` and anything the getter writes lands on it, never
+ * on the shared prototype. +1; NULL with the exception pending. */
+ScrDyn *scr_ni_get_with(ScrDyn *obj, ScrDyn *key, ScrDyn *receiver) {
+  uint32_t id;
+  if (!nh_receiver(obj, &id, "a property read")) return NULL;
+  ScrDyn *fn = nh_helper(&nh_get_with_fn, "scriptc:getWith", 15);
+  if (fn == NULL) return NULL;
+  ScrDyn *args[3] = {obj, key, receiver};
+  return scr_ni_call(fn, scr_dyn_undefined(), args, 3);
+}
+
+/* Element `i` of the host's packed descriptor (+1; NULL with the exception
+ * pending). */
+static ScrDyn *nh_packed_at(ScrDyn *packed, double i) {
+  if (packed->kind == SCR_DYN_ARR) return scr_dyn_arr_at(packed, i);
+  ScrDyn *index = scr_dyn_new_num(i);
+  ScrDyn *part = scr_ni_get(packed, index);
+  scr_dyn_release(index);
+  return part;
+}
+
+/* Object.getOwnPropertyDescriptor of an island object, answered by Node:
+ * the descriptor as a fresh native object (+1) whose members are the ones
+ * Node's descriptor has, in its order ({value, writable} or {get, set},
+ * then enumerable and configurable), the undefined value when the object
+ * has no own property `key`, or NULL with the exception pending. A getter,
+ * setter or value that is an island object stays one. */
+ScrDyn *scr_ni_own_descriptor(ScrDyn *obj, ScrDyn *key) {
+  uint32_t id;
+  if (!nh_receiver(obj, &id, "Object.getOwnPropertyDescriptor")) return NULL;
+  ScrDyn *fn = nh_helper(&nh_own_descriptor_fn, "scriptc:ownDescriptor", 21);
+  if (fn == NULL) return NULL;
+  ScrDyn *args[2] = {obj, key};
+  ScrDyn *packed = scr_ni_call(fn, scr_dyn_undefined(), args, 2);
+  if (packed == NULL || packed->kind == SCR_DYN_UNDEF) return packed;
+  ScrDyn *flags = nh_packed_at(packed, 0);
+  if (flags == NULL) {
+    scr_dyn_release(packed);
+    return NULL;
+  }
+  unsigned bits = flags->kind == SCR_DYN_NUM ? (unsigned)flags->v.num : 0;
+  scr_dyn_release(flags);
+  bool accessor = (bits & 1) != 0;
+  ScrDyn *first = nh_packed_at(packed, 1);
+  ScrDyn *second = first != NULL && accessor ? nh_packed_at(packed, 2) : NULL;
+  scr_dyn_release(packed);
+  if (first == NULL || (accessor && second == NULL)) {
+    if (first != NULL) scr_dyn_release(first);
+    return NULL;
+  }
+  ScrDyn *out = scr_dyn_new_obj();
+  if (accessor) {
+    scr_dyn_obj_set(out, "get", 3, first);
+    scr_dyn_obj_set(out, "set", 3, second);
+  } else {
+    scr_dyn_obj_set(out, "value", 5, first);
+    scr_dyn_obj_set(out, "writable", 8, scr_dyn_new_bool((bits & 2) != 0));
+  }
+  scr_dyn_obj_set(out, "enumerable", 10, scr_dyn_new_bool((bits & 4) != 0));
+  scr_dyn_obj_set(out, "configurable", 12, scr_dyn_new_bool((bits & 8) != 0));
+  return out;
 }
 
 ScrPromise *scr_ni_await(ScrDyn *value) {
@@ -3401,6 +3505,18 @@ static void nh_caches_release(void) {
     scr_dyn_release(nh_is_enumerable_fn);
     nh_is_enumerable_fn = NULL;
   }
+  if (nh_own_names_fn != NULL) {
+    scr_dyn_release(nh_own_names_fn);
+    nh_own_names_fn = NULL;
+  }
+  if (nh_own_descriptor_fn != NULL) {
+    scr_dyn_release(nh_own_descriptor_fn);
+    nh_own_descriptor_fn = NULL;
+  }
+  if (nh_get_with_fn != NULL) {
+    scr_dyn_release(nh_get_with_fn);
+    nh_get_with_fn = NULL;
+  }
   if (nh_spread_fn != NULL) {
     scr_dyn_release(nh_spread_fn);
     nh_spread_fn = NULL;
@@ -3775,6 +3891,9 @@ static const ScrNiDynOps nh_dyn_ops = {
     .promise_set = nh_promise_set,
     .set = scr_ni_set,
     .has_own = scr_ni_has_own,
+    .own_names = scr_ni_own_names,
+    .own_descriptor = scr_ni_own_descriptor,
+    .get_with = scr_ni_get_with,
 };
 
 __attribute__((constructor)) static void nh_install(void) {

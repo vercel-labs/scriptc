@@ -190,6 +190,19 @@ bool scr_ni_is_function(const ScrDyn *value); /* an island handle that is callab
  * by Node's own util.inspect (+1; "" with the exception pending). */
 ScrStr *scr_ni_inspect(const ScrDyn *value, double recurse, double depth);
 ScrDyn *scr_ni_own_keys(ScrDyn *obj, int mode); /* 0 Object.keys, 1 Reflect.ownKeys */
+/* Object.getOwnPropertyNames of an island object (a native array, +1) and
+ * Object.getOwnPropertyDescriptor of one (a native descriptor object or
+ * undefined, +1), answered by Node's intrinsics; NULL with the exception
+ * pending. */
+ScrDyn *scr_ni_own_names(ScrDyn *obj);
+ScrDyn *scr_ni_own_descriptor(ScrDyn *obj, ScrDyn *key);
+/* Reflect.get(obj, key, receiver) run by Node, for a member a native object
+ * inherits from the island object obj (+1; NULL with the exception
+ * pending). */
+ScrDyn *scr_ni_get_with(ScrDyn *obj, ScrDyn *key, ScrDyn *receiver);
+/* scr_json.c: whether `key` reaches the native object `v` only from an
+ * island object on its prototype chain. */
+bool scr_dyn_key_from_island_prototype(const ScrDyn *v, const ScrStr *key);
 ScrPromise *scr_ni_await(ScrDyn *value);
 /* Island arrays as copies for results typed as arrays of copied values. */
 ScrDyn *scr_node_island_copy_arrays(ScrDyn *value);
@@ -332,6 +345,16 @@ typedef struct ScrNiDynOps {
    * an entry added in the middle changes the bytes of programs that have
    * no island at all. */
   int (*has_own)(ScrDyn *obj, ScrDyn *key, int enumerable);
+  /* Object.getOwnPropertyNames (scr_ni_own_names) and
+   * Object.getOwnPropertyDescriptor (scr_ni_own_descriptor) of an island
+   * object: the reflection a bundler's interop helper (esbuild's __toESM)
+   * performs on a required module. */
+  ScrDyn *(*own_names)(ScrDyn *obj);
+  ScrDyn *(*own_descriptor)(ScrDyn *obj, ScrDyn *key);
+  /* Reflect.get with an explicit receiver (scr_ni_get_with): the read of a
+   * member a native object inherits from an island prototype, whose getter
+   * must see the native object as `this`. */
+  ScrDyn *(*get_with)(ScrDyn *obj, ScrDyn *key, ScrDyn *receiver);
 } ScrNiDynOps;
 extern const ScrNiDynOps *scr_ni_dyn_ops;
 

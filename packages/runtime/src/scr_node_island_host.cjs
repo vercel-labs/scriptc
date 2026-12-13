@@ -451,6 +451,21 @@ const symbolKeyFor = Symbol.keyFor;
 // object).
 const objectHasOwn = Object.hasOwn;
 const propertyIsEnumerable = Object.prototype.propertyIsEnumerable;
+const objectGetOwnPropertyNames = Object.getOwnPropertyNames;
+const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const reflectGet = Reflect.get;
+// An own property's descriptor packed for the runtime (scr_ni_own_descriptor):
+// undefined when there is none, otherwise [flags, value or getter, setter]
+// with flags 1 accessor, 2 writable, 4 enumerable and 8 configurable. The
+// descriptor is read with the intrinsics, so a `get` an Object.prototype
+// gained does not make a data property look like an accessor.
+function ownDescriptor(object, key) {
+  const d = objectGetOwnPropertyDescriptor(object, key);
+  if (d === undefined) return undefined;
+  const flags = (d.enumerable ? 4 : 0) | (d.configurable ? 8 : 0);
+  if (objectHasOwn(d, "get")) return [flags | 1, d.get, d.set];
+  return [flags | (d.writable ? 2 : 0), d.value];
+}
 const wellKnownNames = new Map();
 const wellKnownSymbols = new Map();
 for (const name of Object.getOwnPropertyNames(Symbol)) {
@@ -790,6 +805,14 @@ function load(path, esm) {
   if (path === "scriptc:hasOwn") return (object, key) => objectHasOwn(object, key);
   if (path === "scriptc:isEnumerable")
     return (object, key) => propertyIsEnumerable.call(object, key);
+  if (path === "scriptc:ownNames") return (object) => objectGetOwnPropertyNames(object);
+  if (path === "scriptc:ownDescriptor") return ownDescriptor;
+  // A member a native object inherits from an island prototype: the read
+  // runs with the native object as the receiver, so an inherited getter
+  // sees it as `this` (and a memoizing getter writes onto it, not onto the
+  // shared prototype).
+  if (path === "scriptc:getWith")
+    return (object, key, receiver) => reflectGet(object, key, receiver);
   if (path === "scriptc:island-helpers") return islandHelpers;
   // The runtime's process.exit(): the compile cache's new entries.
   if (path === "scriptc:flushCompileCache") return flushCompileCache();

@@ -4429,7 +4429,14 @@ ScrDyn *scr_dyn_obj_create(ScrDyn *prototype) {
   if (prototype != scr_builtin_object_prototype && scr_dyn_class_reflection_fence(prototype)) return NULL;
   bool typed = scr_dyn_typed_ref_prototype(prototype);
   if (scr_exc_pending()) return NULL;
-  if (prototype->kind != SCR_DYN_OBJ && prototype->kind != SCR_DYN_ARR && prototype->kind != SCR_DYN_NULL && !typed) {
+  /* An island object can be the prototype of a native one: a bundler's
+   * __toESM builds its namespace with Object.create(Object.getPrototypeOf(m))
+   * for a required module m, which is the island's Object.prototype. The new
+   * object holds the handle, and a member it does not own is read from the
+   * island (scr_dyn_obj_read_receiver). */
+  bool island = scr_ni_dyn_handle(prototype);
+  if (prototype->kind != SCR_DYN_OBJ && prototype->kind != SCR_DYN_ARR && prototype->kind != SCR_DYN_NULL && !typed &&
+      !island) {
     scr_dyn_prototype_unsupported("Object.create");
     return NULL;
   }
@@ -5624,6 +5631,16 @@ static const ScrDyn *scr_dyn_property_owner(const ScrDyn *object, const char *ke
   return NULL;
 }
 
+/* The island object on a native object's prototype chain (Object.create
+ * of an island prototype), borrowed; NULL when the chain has none, and
+ * always in a program without islands. */
+static const ScrDyn *scr_dyn_island_prototype(const ScrDyn *object) {
+  if (scr_ni_dyn_ops == NULL) return NULL;
+  for (const ScrDyn *current = scr_dyn_proto_next(object); current; current = scr_dyn_proto_next(current))
+    if (scr_ni_dyn_handle(current)) return current;
+  return NULL;
+}
+
 static bool scr_dyn_has_object_prototype(const ScrDyn *object) {
   const ScrDyn *current = object;
   for (const ScrDyn *next; (next = scr_dyn_proto_next(current));) current = next;
@@ -6049,6 +6066,13 @@ static bool scr_dyn_handle_own_enumerable_name(const ScrDyn *v, const ScrStr *ke
 static ScrDyn *scr_dyn_handle_added_props(const ScrDyn *value);
 ScrDyn *scr_dyn_own_descriptor(const ScrDyn *value, const ScrStr *key) {
   if (scr_dyn_class_reflection_fence(value)) return NULL;
+  /* An island object's descriptor is Node's, copied into a native object. */
+  if (scr_ni_dyn_handle(value)) {
+    ScrDyn *k = scr_dyn_new_str((ScrStr *)key);
+    ScrDyn *descriptor = scr_ni_dyn_ops->own_descriptor((ScrDyn *)value, k);
+    scr_dyn_release(k);
+    return descriptor;
+  }
   if (value->kind == SCR_DYN_HANDLE && scr_dyn_handle_ops_of(value)->own_names) {
     /* An absent name is absent without reading native state (Node answers
      * undefined for it even on a closed database). */
@@ -18970,7 +18994,14 @@ bool scr_dyn_has_key(const ScrDyn *v, const ScrStr *key) {
     return out;
   }
   if (v->kind == SCR_DYN_OBJ) {
-    return scr_dyn_property_owner(v, key->data, key->len) != NULL;
+    if (scr_dyn_property_owner(v, key->data, key->len) != NULL) return true;
+    /* A member the chain inherits from an island prototype is Node's. */
+    const ScrDyn *island = scr_dyn_island_prototype(v);
+    if (island == NULL) return false;
+    ScrDyn *k = scr_dyn_new_str((ScrStr *)key);
+    int found = scr_ni_dyn_ops->has((ScrDyn *)island, k);
+    scr_dyn_release(k);
+    return found == 1;
   }
   if (v->kind == SCR_DYN_FUNC) {
     if (scr_dyn_property_owner(v, key->data, key->len)) return true;
@@ -19032,6 +19063,18 @@ bool scr_dyn_has_key(const ScrDyn *v, const ScrStr *key) {
     return scr_dyn_handle_in(v, key);
   }
   return false;
+}
+
+/* Whether `key` reaches the native object `v` only from an island object on
+ * its prototype chain (Object.create of an island prototype): no native
+ * link owns it. The export of such an object answers V8's property query
+ * as absent for it, as it does for an Object.prototype name, so V8 takes
+ * the member from the chain instead of treating it as the object's own (a
+ * memoizing getter's defineProperty on `this` would otherwise read the
+ * getter again to describe the "existing" property). */
+bool scr_dyn_key_from_island_prototype(const ScrDyn *v, const ScrStr *key) {
+  if (v->kind != SCR_DYN_OBJ || scr_dyn_island_prototype(v) == NULL) return false;
+  return scr_dyn_property_owner(v, key->data, key->len) == NULL;
 }
 
 /* True for the dyn kinds whose JS value is a primitive: the `in` operator
@@ -24446,7 +24489,23 @@ static ScrDyn *scr_dyn_obj_read_receiver(const ScrDyn *d, const char *key, size_
       /* A native handle answers through its class (the ops' getters, its
        * methods as values and its prototype members). An island object keeps
        * its members in Node and takes the paths below. */
-      if (scr_ni_dyn_handle(current)) break;
+      if (scr_ni_dyn_handle(current)) {
+        /* An island object on a native object's chain (Object.create of an
+         * island prototype): the inherited member is the island's, read
+         * there with the native object as the receiver (Reflect.get), so an
+         * inherited getter sees it as `this` and what it writes lands on
+         * it, never on the shared prototype. */
+        if (current != d) {
+          ScrStr *name = scr_str_new(key, key_len);
+          ScrDyn *k = scr_dyn_new_str(name);
+          scr_str_release(name);
+          ScrDyn *value = scr_ni_dyn_ops->get_with((ScrDyn *)current, k,
+                                                   (ScrDyn *)(receiver != NULL ? receiver : d));
+          scr_dyn_release(k);
+          return value;
+        }
+        break;
+      }
       const ScrDynHandleOps *ops = scr_dyn_handle_ops_of(current);
       /* A class accessor read with an explicit receiver follows OrdinaryGet:
        * the target's own property answers first (its own accessor with the
@@ -25268,6 +25327,9 @@ ScrDyn *scr_dyn_obj_own_keys(const ScrDyn *v) {
 }
 
 ScrDyn *scr_dyn_get_own_property_names(const ScrDyn *value) {
+  /* An island object keeps its properties in Node, which lists them (a
+   * bundler's __toESM copies a required module's exports from this list). */
+  if (scr_ni_dyn_handle(value)) return scr_ni_dyn_ops->own_names((ScrDyn *)value);
 #ifdef SCR_JS_OBJECT_MODEL
   if (SCR_HP(value)) {
     ScrDyn *out;

@@ -9464,8 +9464,20 @@ ScrStats *scr_stats_from_dyn(const ScrDyn *object) {
  * calls' ladder answers Node's Stats object, whose prototype is the brand.
  * Node's BigIntStats is a class of its own, so it answers false. */
 bool scr_stats_is_dyn(const ScrDyn *value) {
-  return value->kind == SCR_DYN_OBJ && scr_stats_protos[0] != NULL &&
-         value->prototype == scr_stats_protos[0];
+  if (value->kind != SCR_DYN_OBJ || scr_stats_protos[0] == NULL) return false;
+  ScrDyn *current = scr_dyn_get_prototype((ScrDyn *)value);
+  bool branded = false;
+  while (current != NULL && current->kind != SCR_DYN_NULL) {
+    if (current == scr_stats_protos[0]) {
+      branded = true;
+      break;
+    }
+    ScrDyn *next = current->kind == SCR_DYN_OBJ ? scr_dyn_get_prototype(current) : NULL;
+    scr_dyn_release(current);
+    current = next;
+  }
+  scr_dyn_release(current);
+  return branded;
 }
 
 /* The same extraction for a `Stats | undefined` slot: the ladder answers the

@@ -131,4 +131,21 @@ fs.stat(file, { bigint: true }, (error, stats) => {
 await new Promise<void>((resolve) => setTimeout(resolve, 5));
 console.log("warnings", warnings.length, warnings[0]);
 
+const proto = Object.getPrototypeOf(api.statSync(dir));
+const fake = Object.create(proto);
+const child = Object.create(fake);
+const grand = Object.create(child);
+const bigProto = Object.getPrototypeOf(api.statSync(dir, { bigint: true }));
+const bigFake = Object.create(bigProto);
+const bigChild = Object.create(bigFake);
+console.log(
+  "proto chains",
+  fake instanceof fs.Stats,
+  child instanceof fs.Stats,
+  grand instanceof fs.Stats,
+  bigFake instanceof fs.Stats,
+  bigChild instanceof fs.Stats,
+  Object.create(null) instanceof fs.Stats,
+);
+
 fs.rmSync(dir, { recursive: true, force: true });

@@ -897,19 +897,76 @@ export function lowerBytesStaticCall(
           lowerer.declareHiddenLocal(name, DYN),
         );
         const [input, mapper, receiver] = locals.map((local) => varRef(local.id, DYN, loc));
-        // One pass, exactly like Array.from: read the element, invoke the
-        // mapper, convert and store — so the indexed reads stay live (a
-        // mapper that writes the source changes what the later indices
-        // read) and indexed getters fire interleaved with the mapper, the
-        // ordering JavaScript specifies.
-        const mapped = lowerCheckedArrayFrom(
+        // The pass structure turns on the source's iteration shape, which
+        // only the runtime knows: an iterable source finishes collecting
+        // before the mapper first runs (the values are a snapshot — a
+        // mapper that writes the source array changes nothing), while an
+        // array-like source's indexed reads interleave with the mapper
+        // calls, exactly as live as Array.from's. One iterator serves both
+        // branches, so the shape test costs no duplicated getter or
+        // Symbol.iterator invocation.
+        const iter = lowerer.declareHiddenLocal("%fromSrcIter", DYN);
+        const iterInit: IrExpr = {
+          kind: "libCall",
+          fn: "dyn.iteratorResult",
+          args: [
+            {
+              kind: "libCall",
+              fn: "dyn.arrayFromIterator",
+              args: [input!],
+              type: DYN,
+              loc,
+            },
+          ],
+          type: DYN,
+          loc,
+        };
+        const arrayLike = lowerCheckedArrayFrom(
           lowerer,
           input!,
           loc,
           mapper!,
           receiver!,
           true,
+          undefined,
+          varRef(iter.id, DYN, loc),
         );
+        // Collection copies the values as they are: the number conversion
+        // runs after the mapper, not before it — only the remap pass is
+        // numeric.
+        const collected = lowerCheckedArrayFrom(
+          lowerer,
+          input!,
+          loc,
+          undefined,
+          undefined,
+          false,
+          undefined,
+          varRef(iter.id, DYN, loc),
+        );
+        // The snapshot's second pass maps the collected array. Nothing the
+        // mapper does can reach it — user code holds no reference — so the
+        // interleaved order this pass keeps is indistinguishable from the
+        // specification's indexed loop over the list.
+        const remapped = lowerCheckedArrayFrom(
+          lowerer,
+          collected.result,
+          loc,
+          mapper!,
+          receiver!,
+          true,
+        );
+        const toBytes = (result: IrExpr): IrStmt => ({
+          kind: "return",
+          value: {
+            kind: "bytesNew",
+            source: result,
+            from: true,
+            type: bytesOf(elem),
+            loc,
+          },
+          loc,
+        });
         lowerer.liftedFns.push({
           name: key,
           params: locals.map((local) => ({ localId: local.id, name: local.name, type: DYN })),
@@ -917,16 +974,18 @@ export function lowerBytesStaticCall(
           locals: context.locals,
           loc,
           body: [
-            ...mapped.stmts,
+            { kind: "varDecl", localId: iter.id, init: iterInit, loc },
             {
-              kind: "return",
-              value: {
-                kind: "bytesNew",
-                source: mapped.result,
-                from: true,
-                type: bytesOf(elem),
+              kind: "if",
+              cond: {
+                kind: "libCall",
+                fn: "dyn.arrayFromArrayLike",
+                args: [varRef(iter.id, DYN, loc)],
+                type: BOOL,
                 loc,
               },
+              then: [...arrayLike.stmts, toBytes(arrayLike.result)],
+              else_: [...collected.stmts, ...remapped.stmts, toBytes(remapped.result)],
               loc,
             },
           ],

@@ -641,6 +641,7 @@ export function lowerCheckedArrayFrom(
   receiver?: IrExpr,
   numeric = false,
   iterable?: IrExpr,
+  prebuiltIterator?: IrExpr,
 ): Extract<IrExpr, { kind: "seqExpr" }> {
   const iterator = lowerer.declareHiddenLocal("%fromIterator", DYN);
   const next = lowerer.declareHiddenLocal("%fromNext", DYN);
@@ -794,7 +795,7 @@ export function lowerCheckedArrayFrom(
     {
       kind: "varDecl",
       localId: iterator.id,
-      init: {
+      init: prebuiltIterator ?? {
         kind: "libCall",
         fn: "dyn.iteratorResult",
         args: [

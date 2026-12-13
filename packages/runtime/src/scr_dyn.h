@@ -1568,6 +1568,7 @@ ScrDyn *scr_dyn_iterator_result(ScrDyn *value);
  * once before entering the loop. step returns an owned ordinary value;
  * read step_done immediately afterward, before running any user code. */
 bool scr_dyn_iterator_can_step(const ScrDyn *iterator, const ScrDyn *next);
+bool scr_dyn_array_from_array_like(const ScrDyn *iterator);
 ScrDyn *scr_dyn_iterator_step(const ScrDyn *iterator);
 bool scr_dyn_iterator_step_done(const ScrDyn *iterator);
 /* A native Map or Set iterator stepped by the compiler's typed walk: the

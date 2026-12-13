@@ -34,3 +34,12 @@ const live = Uint8Array.from(mutable, (v: any, i: any) => {
   return v;
 });
 console.log("live", Array.from(live).join(","));
+// Iterable sources snapshot before the mapper runs: the write to arr[2]
+// changes nothing. Array-like reads stay live, so the write to like[2]
+// is what index 2 reads (990 wraps to 222 in the conversion).
+const arr: any = [1, 2, 3];
+const fromArr = Uint8Array.from(arr, (v: any, i: any) => { if (i === 0) arr[2] = 99; return v * 10; });
+console.log("array-snapshot", Array.from(fromArr).join(","));
+const like2: any = { length: 3, 0: 1, 1: 2, 2: 3 };
+const fromLike = Uint8Array.from(like2, (v: any, i: any) => { if (i === 0) like2[2] = 99; return v * 10; });
+console.log("like-live", Array.from(fromLike).join(","));

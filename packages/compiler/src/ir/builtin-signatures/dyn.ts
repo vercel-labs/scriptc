@@ -98,6 +98,7 @@ export const dynSignatures = defineLibFnSignatures({
   "dyn.mathFoldMany": { argTypes: [DYN, F64], result: F64 },
   "dyn.destructureRest": { argTypes: [DYN, STRING], result: DYN },
   "dyn.arrayFromIterator": { argTypes: [DYN], result: DYN },
+  "dyn.arrayFromArrayLike": { argTypes: [DYN], result: BOOL },
   "dyn.iterator": { argTypes: [DYN, STRING], result: DYN },
   /** for await over a checked-dynamic value: the loop's iterator (a
    * compiled async generator, Symbol.asyncIterator's result, or the sync

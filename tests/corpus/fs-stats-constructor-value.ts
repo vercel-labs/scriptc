@@ -99,6 +99,11 @@ fs.closeSync(fd);
 const maybe = fs.statSync(file, { throwIfNoEntry: false });
 const missing = fs.statSync(path.join(dir, "absent"), { throwIfNoEntry: false });
 console.log("union", maybe instanceof fs.Stats, missing instanceof fs.Stats);
+const maybeBig: fs.BigIntStats | undefined = fs.statSync(file, {
+  throwIfNoEntry: false,
+  bigint: true,
+});
+console.log("union bigint", maybeBig instanceof fs.Stats, missing instanceof fs.Stats);
 const either: fs.Stats | fs.BigIntStats = big;
 const eitherPlain: fs.Stats | fs.BigIntStats = plain;
 const widened: unknown = 42;

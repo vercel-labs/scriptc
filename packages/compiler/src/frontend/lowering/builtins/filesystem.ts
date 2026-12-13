@@ -3305,32 +3305,28 @@ export function lowerFsStatsInstanceOf(
       loc,
     };
   }
+  const left = lowerer.lowerExpr(expr.left);
   if (leftT?.kind === "union") {
     const def = lowerer.unions.get(leftT.unionId);
     const tag = def ? def.arms.findIndex((arm) => arm.kind === "stats") : -1;
-    if (tag >= 0) {
-      const left = lowerer.lowerExpr(expr.left);
-      if (left.type.kind === "union" && left.type.unionId === leftT.unionId) {
-        return {
-          kind: "unionIsTag",
-          unionId: leftT.unionId,
-          tag,
-          negated: false,
-          value: left,
-          type: BOOL,
-          loc,
-        };
-      }
+    if (tag >= 0 && left.type.kind === "union" && left.type.unionId === leftT.unionId) {
+      return {
+        kind: "unionIsTag",
+        unionId: leftT.unionId,
+        tag,
+        negated: false,
+        value: left,
+        type: BOOL,
+        loc,
+      };
     }
-    return null;
   }
-  const other = lowerer.lowerExpr(expr.left);
-  if (other.type.kind === "dyn") {
-    return { kind: "libCall", fn: "stats.isDyn", args: [other], type: BOOL, loc };
+  if (left.type.kind === "dyn") {
+    return { kind: "libCall", fn: "stats.isDyn", args: [left], type: BOOL, loc };
   }
   return {
     kind: "seqExpr",
-    stmts: [{ kind: "exprStmt", expr: other, loc }],
+    stmts: [{ kind: "exprStmt", expr: left, loc }],
     result: { kind: "boolLit", value: false, type: BOOL, loc },
     type: BOOL,
     loc,

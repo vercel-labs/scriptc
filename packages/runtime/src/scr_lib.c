@@ -8130,7 +8130,6 @@ void scr_stats_release_v(void *p) { scr_stats_release(p); }
 #define SCR_STATS_IFSOCK 0xC000u
 
 static bool scr_stats_type_is(const ScrStats *s, unsigned type) {
-  if (s->built) return (s->fields[SCR_STATS_MODE] & SCR_STATS_IFMT) == type;
 #ifdef _WIN32
   /* Node answers false for the types Windows does not have. */
   if (type == SCR_STATS_IFIFO || type == SCR_STATS_IFBLK || type == SCR_STATS_IFSOCK) return false;

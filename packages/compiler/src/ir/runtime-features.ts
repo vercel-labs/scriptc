@@ -228,10 +228,9 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "ah.executionId",
   "ah.executionResource",
   "ah.triggerId",
-  // The RunScope handle withScope answers, and AsyncResource's registry
-  // with its bound functions.
   "als.withScope",
   "ar.asyncId",
+  "ar.newEmitter",
   "ar.bind",
   "ar.bindStatic",
   "ar.emitDestroy",

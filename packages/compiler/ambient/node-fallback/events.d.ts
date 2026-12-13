@@ -5,6 +5,7 @@
  * checks annotated listener parameters against it (unannotated non-empty
  * parameter lists have no static types and fence at the registration). */
 declare module "events" {
+  import type { AsyncResource } from "node:async_hooks";
   /* Generic like @types/node's class: the type argument is the listener
    * MAP, a pure typing aid with no runtime layout (Node erases it too), so
    * `class Sink extends EventEmitter<Map>` adopts the same emitter base.
@@ -44,6 +45,28 @@ declare module "events" {
   }
   import internal = require("node:events");
   namespace EventEmitter {
+    /* The options an EventEmitterAsyncResource passes on to its
+     * AsyncResource, beside the name the class records. */
+    export interface EventEmitterAsyncResourceOptions {
+      name?: string | undefined;
+      triggerAsyncId?: number | undefined;
+      requireManualDestroy?: boolean | undefined;
+      captureRejections?: boolean | undefined;
+    }
+    /* An EventEmitter whose listeners run inside the async scope of the
+     * AsyncResource it carries: Node's name string and options form both
+     * (a string IS the name, Node's runtime rule), the resource's ids and
+     * handle, and the manual destroy. */
+    export class EventEmitterAsyncResource extends EventEmitter {
+      constructor(options?: EventEmitterAsyncResourceOptions | string);
+      emitDestroy(): void;
+      readonly asyncId: number;
+      readonly triggerAsyncId: number;
+      readonly asyncResource: EventEmitterReferencingAsyncResource;
+    }
+    export interface EventEmitterReferencingAsyncResource extends AsyncResource {
+      readonly eventEmitter: EventEmitterAsyncResource;
+    }
     /* The async iterator events.on answers. Node's AsyncIterator subclass
      * over one event's argument tuples: next() resolves the next event's
      * arguments (the iterator answers `{ value, done }`), return() ends the

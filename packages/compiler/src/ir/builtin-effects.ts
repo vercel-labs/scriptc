@@ -531,6 +531,7 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   // AsyncResource: the constructor's type/options checks, the traced call
   // itself, and the bound function's argument check all throw.
   "ar.new",
+  "ar.newEmitter",
   "ar.runInScope",
   "ar.bind",
   "ar.bindStatic",

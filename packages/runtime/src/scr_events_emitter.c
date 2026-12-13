@@ -199,6 +199,7 @@ struct ScrEeReg {
    * emitter. The owner keeps the borrowed context alive with the emitter. */
   void (*observe)(void *context, const ScrStr *name, bool present);
   void *observer_context;
+  ScrDyn *async;
 };
 
 /* The vtable of BARE `new EventEmitter()` instances; the emitted main()
@@ -352,6 +353,13 @@ static ScrEeBucket *scr_ee_bucket_of(ScrEeReg *reg, const ScrStr *name) {
   return NULL;
 }
 
+/* Whether a monitor listener is registered. Node emits the errorMonitor
+ * event, and runs the scope its emit enters, only when one is. */
+static bool scr_ee_has_error_monitor(ScrEmitter *em) {
+  ScrEeBucket *b = em->reg ? scr_ee_bucket_of(em->reg, SCR_EE_ERROR_MONITOR) : NULL;
+  return b != NULL && b->n > 0;
+}
+
 static ScrEeBucket *scr_ee_bucket_ensure(ScrEeReg *reg, ScrStr *name) {
   ScrEeBucket *b = scr_ee_bucket_of(reg, name);
   if (b) return b;
@@ -405,6 +413,7 @@ static bool scr_ee_has(ScrEeReg *reg, const char *name) {
  * for their embedded prefix, exactly like a string field's release. */
 void scr_emitter_reg_drop(ScrEeReg *reg) {
   if (!reg) return;
+  scr_dyn_release(reg->async);
   ScrEeBucket *b = reg->head;
   while (b) {
     ScrEeBucket *next = b->next;
@@ -422,6 +431,7 @@ void scr_emitter_reg_drop(ScrEeReg *reg) {
  * cycle-headered child. Bucket names are acyclic strings. */
 void scr_emitter_reg_trace(ScrEeReg *reg, ScrTraceVisit visit, void *ctx) {
   if (!reg) return;
+  if (reg->async) visit(reg->async, ctx);
   for (ScrEeBucket *b = reg->head; b; b = b->next) {
     for (size_t i = 0; i < b->n; i++) {
       if (b->ls[i]->cb) visit(b->ls[i]->cb, ctx);
@@ -494,6 +504,29 @@ ScrEmitter *scr_emitter_new(void) {
  * Readable, ReadStream, Gzip, Socket, the program class's name). +1. */
 ScrStr *scr_emitter_class_name(const ScrEmitter *em) {
   return scr_str_new(em->cls, strlen(em->cls));
+}
+
+static ScrDyn *scr_ee_emitter_dyn(ScrEmitter *em);
+
+/* `new EventEmitterAsyncResource(...)`: the emitter holds its own reference
+ * on the resource handle, and the resource holds the emitter Node's
+ * EventEmitterReferencingAsyncResource.eventEmitter answers. */
+ScrEmitter *scr_emitter_new_async(ScrDyn *resource) {
+  ScrEmitter *em = scr_emitter_new();
+  em->cls = "EventEmitterAsyncResource";
+  if (resource != NULL) {
+    scr_ee_reg_ensure(em)->async = scr_dyn_retain(resource);
+    if (scr_ee_async_scope != NULL)
+      scr_ee_async_scope->attach_emitter(resource, scr_ee_emitter_dyn(em));
+  }
+  return em;
+}
+
+/* The resource handle +1, or the undefined value for an emitter that
+ * carries none (a value asserted past its type). */
+ScrDyn *scr_emitter_async_resource(const ScrEmitter *em) {
+  if (em->reg == NULL || em->reg->async == NULL) return scr_dyn_undefined();
+  return scr_dyn_retain(em->reg->async);
 }
 
 /* super() into the emitter prefix of an emitted subclass: the allocation
@@ -779,6 +812,15 @@ static bool scr_ee_ref_invoke(ScrDyn *d, const char *method, ScrDyn *const *args
 }
 
 static const ScrEmitterRefHooks scr_ee_ref_hooks = { .invoke = scr_ee_ref_invoke };
+
+/* The emitter as the dynamic value a program's boxing of it answers, with its
+ * edge traced so the resource's back-reference stays collectable. */
+static ScrDyn *scr_ee_emitter_dyn(ScrEmitter *em) {
+  static const char key[] = "object:%EventEmitter";
+  scr_emitter_ref_hooks = &scr_ee_ref_hooks;
+  return scr_dyn_new_typed_ref_traced(em, scr_emitter_retain_v, scr_emitter_release_v, key,
+                                      sizeof key - 1, scr_ee_warning_materialize, NULL);
+}
 
 /* process.emitWarning's next-tick delivery of the leak warning: to the
  * 'warning' listeners and the default report when the process-warning
@@ -1506,6 +1548,21 @@ ScrEmitter *scr_emitter_remove_all(ScrEmitter *em, ScrStr *name, bool all) {
 
 /* ── emit ─────────────────────────────────────────────────────────────── */
 
+/* The async scope one Node emit call of an EventEmitterAsyncResource runs
+ * in: entered at the emit entry, exited on every return path, so a listener
+ * or an unhandled-'error' throw still restores the ids and store context.
+ * An emitter without a resource answers a NULL token and every helper call
+ * is a no-op. */
+static void *scr_ee_async_enter(ScrEmitter *em) {
+  if (em->reg == NULL || em->reg->async == NULL || scr_ee_async_scope == NULL) return NULL;
+  return scr_ee_async_scope->enter(em->reg->async);
+}
+
+static bool scr_ee_async_return(void *scope, bool had) {
+  if (scope != NULL) scr_ee_async_scope->exit(scope);
+  return had;
+}
+
 /* The checked-dynamic argument vector of an untyped emit without
  * arguments: flex_args is non-NULL exactly when the emit carries one. */
 static ScrDyn *const scr_ee_no_args[1] = { NULL };
@@ -1581,8 +1638,12 @@ static inline __attribute__((always_inline)) bool scr_ee_emit_pass(
     ScrEmitter *em, ScrStr *name, va_list *ap_template, ScrDyn *const *flex_args, size_t flex_argc,
     ScrEeMessage *message, const bool checked_first, const bool monitor_done) {
   if (!monitor_done && name->len == 5 && memcmp(name->data, "error", 5) == 0) {
-    if (checked_first) scr_ee_emit_carried_core(em, SCR_EE_ERROR_MONITOR, ap_template, flex_args, flex_argc);
-    else scr_ee_emit_error_monitor(em, ap_template, flex_args, flex_argc);
+    if (scr_ee_has_error_monitor(em)) {
+      if (checked_first)
+        scr_ee_emit_carried_core(em, SCR_EE_ERROR_MONITOR, ap_template, flex_args, flex_argc);
+      else
+        scr_ee_emit_error_monitor(em, ap_template, flex_args, flex_argc);
+    }
     if (scr_exc_pending()) return true;
   }
   ScrEeBucket *b = em->reg ? scr_ee_bucket_of(em->reg, name) : NULL;
@@ -1671,7 +1732,10 @@ static inline __attribute__((always_inline)) bool scr_ee_emit_pass(
 
 static bool scr_ee_emit_core(ScrEmitter *em, ScrStr *name, va_list *ap_template,
                              ScrDyn *const *flex_args, size_t flex_argc, ScrEeMessage *message) {
-  return scr_ee_emit_pass(em, name, ap_template, flex_args, flex_argc, message, false, false);
+  void *scope = scr_ee_async_enter(em);
+  if (scr_exc_pending()) return scr_ee_async_return(scope, false);
+  return scr_ee_async_return(scope, scr_ee_emit_pass(em, name, ap_template, flex_args, flex_argc,
+                                                     message, false, false));
 }
 
 /* The same pass after the errorMonitor listeners already ran: it dispatches
@@ -1776,7 +1840,10 @@ static ScrDyn *scr_ee_once_wrapper(ScrEmitter *em, ScrStr *name, ScrEeEntry *e) 
 
 static bool scr_ee_emit_carried_core(ScrEmitter *em, ScrStr *name, va_list *ap_template,
                                      ScrDyn *const *flex_args, size_t flex_argc) {
-  return scr_ee_emit_pass(em, name, ap_template, flex_args, flex_argc, NULL, true, false);
+  void *scope = scr_ee_async_enter(em);
+  if (scr_exc_pending()) return scr_ee_async_return(scope, false);
+  return scr_ee_async_return(
+      scope, scr_ee_emit_pass(em, name, ap_template, flex_args, flex_argc, NULL, true, false));
 }
 
 /* The carried pass after the errorMonitor listeners already ran. */
@@ -1951,10 +2018,13 @@ static void scr_ee_unhandled_error(const ScrDyn *er) {
 static bool scr_ee_emit_error_dyn_impl(ScrEmitter *em, ScrStr *name, ScrDyn *const *args,
                                        size_t argc, ScrStr *(*render)(ScrDyn *, double, double),
                                        bool monitor_done) {
+  void *scope = monitor_done ? NULL : scr_ee_async_enter(em);
+  if (scr_exc_pending()) return scr_ee_async_return(scope, false);
   const ScrDyn *er = argc ? args[0] : scr_dyn_undefined();
   ScrError *err = scr_dyn_err_instanceof(er, SCR_ERR_ERROR) ? scr_errdyn_err_of(er) : NULL;
   bool had = false;
-  if (!monitor_done) scr_ee_emit_mixed_va(em, SCR_EE_ERROR_MONITOR, args, argc, err != NULL, err);
+  if (!monitor_done && scr_ee_has_error_monitor(em))
+    scr_ee_emit_mixed_va(em, SCR_EE_ERROR_MONITOR, args, argc, err != NULL, err);
   if (!scr_exc_pending()) {
     if (!scr_ee_has(em->reg, "error")) {
       if (err) {
@@ -1980,7 +2050,7 @@ static bool scr_ee_emit_error_dyn_impl(ScrEmitter *em, ScrStr *name, ScrDyn *con
     }
   }
   scr_error_release(err);
-  return had;
+  return scr_ee_async_return(scope, had);
 }
 
 static bool scr_ee_emit_error_dyn(ScrEmitter *em, ScrStr *name, ScrDyn *const *args, size_t argc,
@@ -2038,16 +2108,18 @@ bool scr_emitter_emit_any(ScrEmitter *em, ScrStr *name, ScrDyn *const *args, siz
 /* Handle event registries use checked callbacks for every tuple, including
  * errors. Keep this separate from the statically typed Error ABI above. */
 bool scr_emitter_emit_error_flex(ScrEmitter *em, ScrDyn *error) {
+  void *scope = scr_ee_async_enter(em);
+  if (scr_exc_pending()) return scr_ee_async_return(scope, false);
   scr_ee_emit_error_monitor(em, NULL, &error, 1);
-  if (scr_exc_pending()) return false;
+  if (scr_exc_pending()) return scr_ee_async_return(scope, false);
   if (!scr_ee_has(em->reg, "error")) {
     scr_dyn_throw(scr_dyn_retain(error));
-    return false;
+    return scr_ee_async_return(scope, false);
   }
   ScrStr *name = scr_str_new("error", 5);
   bool had = scr_ee_emit_core_quiet(em, name, NULL, &error, 1, NULL);
   scr_str_release(name);
-  return had;
+  return scr_ee_async_return(scope, had);
 }
 
 /* emit('error', ...) — Node's special event: the errorMonitor listeners run
@@ -2065,26 +2137,31 @@ static void scr_ee_emit_error_monitor_va(ScrEmitter *em, ...) {
 }
 
 bool scr_emitter_emit_error(ScrEmitter *em, ScrStr *name, ScrError *err) {
+  void *scope = scr_ee_async_enter(em);
+  if (scr_exc_pending()) return scr_ee_async_return(scope, false);
   scr_ee_emit_error_monitor_va(em, err);
-  if (scr_exc_pending()) return false;
+  if (scr_exc_pending()) return scr_ee_async_return(scope, false);
   if (!scr_ee_has(em->reg, "error")) {
     scr_throw_obj(scr_error_retain(err), &scr_error_retain_v, &scr_error_release_v,
                   scr_error_trace_arg());
-    return false;
+    return scr_ee_async_return(scope, false);
   }
-  return scr_ee_emit_va_quiet(em, name, err);
+  return scr_ee_async_return(scope, scr_ee_emit_va_quiet(em, name, err));
 }
 
 bool scr_emitter_emit_error_mixed(ScrEmitter *em, ScrStr *name, ScrError *err,
                                   ScrDyn *const *args, size_t argc) {
-  scr_ee_emit_mixed_va(em, SCR_EE_ERROR_MONITOR, args, argc, 1, err);
-  if (scr_exc_pending()) return false;
+  void *scope = scr_ee_async_enter(em);
+  if (scr_exc_pending()) return scr_ee_async_return(scope, false);
+  if (scr_ee_has_error_monitor(em))
+    scr_ee_emit_mixed_va(em, SCR_EE_ERROR_MONITOR, args, argc, 1, err);
+  if (scr_exc_pending()) return scr_ee_async_return(scope, false);
   if (!scr_ee_has(em->reg, "error")) {
     scr_throw_obj(scr_error_retain(err), &scr_error_retain_v, &scr_error_release_v,
                   scr_error_trace_arg());
-    return false;
+    return scr_ee_async_return(scope, false);
   }
-  return scr_ee_emit_mixed_va_quiet(em, name, args, argc, 1, err);
+  return scr_ee_async_return(scope, scr_ee_emit_mixed_va_quiet(em, name, args, argc, 1, err));
 }
 
 static bool scr_ee_emit_carried_va_quiet(ScrEmitter *em, ScrStr *name, ScrDyn *const *args,
@@ -2122,11 +2199,13 @@ static void scr_ee_emit_error_monitor_carried(ScrEmitter *em, ScrDyn *const *arg
  * args. */
 bool scr_emitter_emit_error_carried(ScrEmitter *em, ScrStr *name, ScrError *err,
                                     ScrDyn *const *args, size_t argc) {
+  void *scope = scr_ee_async_enter(em);
+  if (scr_exc_pending()) return scr_ee_async_return(scope, false);
   scr_ee_emit_error_monitor_carried(em, args, argc, err);
-  if (scr_exc_pending()) return false;
+  if (scr_exc_pending()) return scr_ee_async_return(scope, false);
   if (!scr_ee_has(em->reg, "error"))
-    return scr_ee_emit_error_dyn_impl(em, name, args, argc, NULL, true);
-  return scr_ee_emit_carried_va_quiet(em, name, args, argc, err);
+    return scr_ee_async_return(scope, scr_ee_emit_error_dyn_impl(em, name, args, argc, NULL, true));
+  return scr_ee_async_return(scope, scr_ee_emit_carried_va_quiet(em, name, args, argc, err));
 }
 
 /* ── introspection ────────────────────────────────────────────────────── */

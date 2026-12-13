@@ -434,6 +434,11 @@ double scr_ar_execution_trigger(void);
 /* executionAsyncResource(): the AsyncResource whose runInAsyncScope or
  * bound call is executing (+1), and a shared plain object elsewhere (+1). */
 ScrDyn *scr_ar_execution_resource(void);
+/* `new EventEmitterAsyncResource(options)`: the resource the emitter
+ * carries (+1 box), with Node's name selection — a string options is the
+ * name, otherwise `options.name` is validated and read twice against
+ * `default_name` (the class's name). */
+ScrDyn *scr_eaer_new(ScrDyn *options, ScrStr *default_name);
 
 /* ── node:async_hooks execution ids and hooks ─────────────────────────
  * The always-linked core keeps one execution-id pair and ONE NULL hook
@@ -890,6 +895,10 @@ void scr_process_write_callback(ScrClosure *cb, ScrFsRenameFn fn);
  * nextTicks run in true FIFO order (in Node they are the same queue).
  * Teardown drops markers without running them. */
 void scr_next_tick_raw(void (*fn)(void));
+
+/* A raw check-phase marker: runs when the check phase opens, before that
+ * turn's immediates (async_hooks destroy notifications), once. */
+void scr_set_check_raw(void (*fn)(void));
 /* The owner of raw-tick state that the markers themselves hold (a queue the
  * marker drains) releases it here: teardown drops queued markers without
  * running them, so their owner's state would leak otherwise. Called on the

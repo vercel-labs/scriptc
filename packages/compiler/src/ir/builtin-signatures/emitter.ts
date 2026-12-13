@@ -37,6 +37,13 @@ export const emitterSignatures = defineLibFnSignatures({
    * throws err when unhandled. count/countFn/names/listeners/getMax/
    * setMax/setDefaultMax/getDefaultMax are the introspection surface. */
   "emitter.new": { argTypes: [], result: VOID },
+  /** `new EventEmitterAsyncResource(options)`: the emitter that carries the
+   * +1 AsyncResource handle its constructor built (ar.newEmitter). */
+  "emitter.newAsync": { argTypes: [DYN], result: VOID },
+  /** The AsyncResource handle an EventEmitterAsyncResource carries (+1:
+   * the ar members read it), or the undefined value for an emitter that
+   * carries none. */
+  "emitter.asyncResource": { argTypes: [null], result: DYN },
   /** `x.constructor.name` of an emitter or stream (a borrowed object of
    * EventEmitter's hierarchy): the +1 class name the instance records. */
   "emitter.className": { argTypes: [null], result: STRING },

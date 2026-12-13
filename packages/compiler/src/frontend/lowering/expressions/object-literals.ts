@@ -4098,7 +4098,9 @@ function dynSpreadSource(lowerer: Lowerer, node: ts.Expression): boolean {
     return false;
   };
   const mapped = lowerer.mapTypeOf(lowerer.typeOf(e));
-  return mapped?.kind === "dyn" || indexed(mapped);
+  // A module namespace object enumerates exactly its exports at runtime, so
+  // `{ ...ns }` copies through the same own-keys machinery as any dyn source.
+  return mapped?.kind === "dyn" || mapped?.kind === "moduleNs" || indexed(mapped);
 }
 
 /** The syntax fence for a conditional spread no lowering expresses. Fired

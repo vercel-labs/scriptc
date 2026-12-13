@@ -3414,9 +3414,12 @@ export class ClassDynamicDispatch {
     helper: IrFunction;
     initialize: Extract<IrStmt, { kind: "fieldSet" }>;
     orEmpty?: boolean;
+    /** An absent bag answers the prototype it would be created from. */
+    lookup?: boolean;
   }[] = [];
-  /** Read-only bags of exactly one class (exactPropertyBag), by class and
-   * whether an absent bag reads as a fresh empty object. */
+  /** Read-only bags of exactly one class (exactPropertyBag), by class,
+   * whether an absent bag reads as a fresh empty object, and whether it
+   * reads as its prototype (lookup). */
   private readonly exactPropertyBags = new Map<string, IrFunction>();
   private readonly generated = new Set<IrFunction>();
   /** Protocol dispatch helpers and callee reads whose receivers normalize. */
@@ -5761,7 +5764,9 @@ export class ClassDynamicDispatch {
             loc,
             receiver,
           );
-          const bag = this.branchPropertyBag(lowerer, info, receiver, true, loc);
+          // Only looked up by name through the chain: an instance without
+          // own properties reads its prototype, with no object per call.
+          const bag = this.branchPropertyBag(lowerer, info, receiver, true, loc, true);
           const methodKey: IrExpr = {
             kind: "strLit",
             value: dispatch.source.method,
@@ -8006,15 +8011,20 @@ export class ClassDynamicDispatch {
   /** The read-only bag a class branch reads for its receiver: the
    * receiver's own field when the branch selected the receiver's exact
    * class, otherwise the dispatch over every class (readPropertyBag, or
-   * readPropertyBagOrEmpty with `orEmpty`). */
+   * readPropertyBagOrEmpty with `orEmpty`). With `lookup`, a site that only
+   * looks a string key up through the prototype chain (`dyn.hasKey`, then a
+   * read of the key) reads an absent bag's prototype itself instead of a
+   * fresh object created from it: `Object.create(p)` holds no key of its own,
+   * so both answer the same, without an object allocated per read. */
   private branchPropertyBag(
     lowerer: Lowerer,
     info: ClassInfo,
     receiver: IrExpr,
     orEmpty: boolean,
     loc: SrcLoc,
+    lookup = false,
   ): IrExpr {
-    const helper = this.exactPropertyBag(lowerer, info, receiver, orEmpty, loc);
+    const helper = this.exactPropertyBag(lowerer, info, receiver, orEmpty, loc, lookup);
     if (helper) return { kind: "call", callee: helper.name, args: [receiver], type: DYN, loc };
     return orEmpty
       ? this.readPropertyBagOrEmpty(lowerer, lowerer.coerceToExpected(receiver, DYN), loc)
@@ -8030,13 +8040,15 @@ export class ClassDynamicDispatch {
    * itself. Null
    * when `receiver` is not typed as `info`, when a runtime or builtin class
    * in the family keeps its own property contract, or before the class has
-   * a bag. */
+   * a bag. With `lookup`, the helper (`%class.branchPropertiesLookup[OrEmpty]:<class>`)
+   * answers an absent bag's prototype in place of the bag (branchPropertyBag). */
   private exactPropertyBag(
     lowerer: Lowerer,
     info: ClassInfo,
     receiver: IrExpr,
     orEmpty: boolean,
     loc: SrcLoc,
+    lookup = false,
   ): IrFunction | null {
     const type = receiver.type;
     if (type.kind !== "object" || type.className !== info.def.name) return null;
@@ -8048,7 +8060,7 @@ export class ClassDynamicDispatch {
         current.builtinError
       )
         return null;
-    const key = `${type.className}:${orEmpty}`;
+    const key = `${type.className}:${orEmpty}${lookup ? ":lookup" : ""}`;
     const existing = this.exactPropertyBags.get(key);
     if (existing) return existing;
     const initializers = this.bagInitializers.get(type.className);
@@ -8069,7 +8081,7 @@ export class ClassDynamicDispatch {
       loc,
     };
     const helper: IrFunction = {
-      name: `%class.branchProperties${orEmpty ? "OrEmpty" : ""}:${type.className}`,
+      name: `%class.branchProperties${lookup ? "Lookup" : ""}${orEmpty ? "OrEmpty" : ""}:${type.className}`,
       params: [{ localId: "p.0", name: "value", type }],
       returnType: DYN,
       locals: [{ id: "p.0", name: "value", type, mutable: false }],
@@ -8089,7 +8101,7 @@ export class ClassDynamicDispatch {
     // finalize then turns the lazy store into the read's result.
     initializers.push(initialize);
     this.exactPropertyBags.set(key, helper);
-    this.readPropertyBags.push({ helper, initialize, orEmpty });
+    this.readPropertyBags.push({ helper, initialize, orEmpty, lookup });
     this.generated.add(helper);
     lowerer.liftedFns.push(helper);
     return helper;
@@ -8198,11 +8210,21 @@ export class ClassDynamicDispatch {
     // Each table serves every site that reaches it.
     if (lowerer) for (const fn of this.generated) lowerer.shareHelper(fn);
     if (lowerer) this.recordBagInitializers(lowerer);
-    for (const { helper, initialize, orEmpty } of this.readPropertyBags) {
+    for (const { helper, initialize, orEmpty, lookup } of this.readPropertyBags) {
       const absent = helper.body[0];
-      if (isEmptyBag(initialize.value) && !orEmpty) helper.body.shift();
+      const value = initialize.value;
+      // A lookup reads the prototype a prototype-backed bag would be created
+      // from (`dyn.objCreate(prototype)`), not a fresh object per read.
+      const prototype =
+        lookup &&
+        value.kind === "libCall" &&
+        value.fn === "dyn.objCreate" &&
+        value.args.length === 1
+          ? value.args[0]!
+          : null;
+      if (isEmptyBag(value) && !orEmpty) helper.body.shift();
       else if (absent?.kind === "if")
-        absent.then = [{ kind: "return", value: initialize.value, loc: initialize.loc }];
+        absent.then = [{ kind: "return", value: prototype ?? value, loc: initialize.loc }];
     }
     // The untyped read-only accessor selects the receiver's class as the
     // complete property-bag dispatch does, without its lazy stores.
@@ -9597,8 +9619,18 @@ export class ClassDynamicDispatch {
             const prototypeMethod =
               info.extendsArray === undefined &&
               observedPrototypeMethod(lowerer, info, name, loc, receiver);
-            // Selecting the method must not give the object own storage.
-            const bag = this.branchPropertyBag(lowerer, info, receiver, false, loc);
+            // Selecting the method must not give the object own storage. A
+            // string key is looked up through the chain (dyn.hasKey, then a
+            // read with the instance as receiver), so an instance without
+            // own properties reads its prototype instead of a fresh bag.
+            const bag = this.branchPropertyBag(
+              lowerer,
+              info,
+              receiver,
+              false,
+              loc,
+              info.extendsArray === undefined && !symbol,
+            );
             const key: IrExpr = symbol ?? { kind: "strLit", value: name, type: STRING, loc };
             body.push({
               kind: "if",

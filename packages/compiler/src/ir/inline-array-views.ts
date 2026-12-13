@@ -98,6 +98,7 @@ const READS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   "dyn.in",
   "dyn.arrLen",
   "dyn.typeof",
+  "js.typeof",
   "dyn.objectTag",
   // Keys alone.
   "dyn.forInKeyStrings",

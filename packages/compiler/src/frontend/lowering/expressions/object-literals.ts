@@ -4098,7 +4098,9 @@ function dynSpreadSource(lowerer: Lowerer, node: ts.Expression): boolean {
     return false;
   };
   const mapped = lowerer.mapTypeOf(lowerer.typeOf(e));
-  return mapped?.kind === "dyn" || indexed(mapped);
+  // A module namespace object enumerates exactly its exports at runtime, so
+  // `{ ...ns }` copies through the same own-keys machinery as any dyn source.
+  return mapped?.kind === "dyn" || mapped?.kind === "moduleNs" || indexed(mapped);
 }
 
 /** The syntax fence for a conditional spread no lowering expresses. Fired
@@ -4125,7 +4127,13 @@ function dynSpreadLiteral(
   // name an earlier contributor already wrote.
   const qualifies = (node: ts.Expression): boolean =>
     dynSpreadSource(lowerer, node) ||
-    (conditional && (conditionalSpreadOf(node) !== null || andSpreadOf(lowerer, node) !== null));
+    (conditional && (conditionalSpreadOf(node) !== null || andSpreadOf(lowerer, node) !== null)) ||
+    // A source whose RUNTIME representation is a checked-dynamic object has
+    // its own keys as runtime state no matter what the checker's type says —
+    // a module namespace member (`...path.posix`), a class instance
+    // (`...err`) or any other statically-non-record spelling of a dyn value
+    // copies through the same own-enumerable-keys machinery.
+    tryLowerExpression(lowerer, spreadSourceNode(lowerer, node))?.type.kind === "dyn";
   if (
     !expr.properties.nodes.some((prop) => ts.isSpreadAssignment(prop) && qualifies(prop.expression))
   )

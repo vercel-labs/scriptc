@@ -22133,9 +22133,12 @@ void scr_dyn_key_delete(ScrDyn *recv, const ScrStr *key, bool strict) {
     recv->v.arr.items[index] = scr_dyn_retain(scr_dyn_undefined());
     return;
   }
-  if (recv->kind == SCR_DYN_ARR && recv->v.arr.properties &&
-      scr_dyn_obj_get(recv->v.arr.properties, key->data, key->len)) {
-    scr_dyn_key_delete(recv->v.arr.properties, key, strict);
+  if (recv->kind == SCR_DYN_ARR) {
+    if (scr_typed_ref_is_length(key)) {
+      if (strict) scr_dyn_throw_property(recv, key->data, key->len, true);
+    } else if (recv->v.arr.properties) {
+      scr_dyn_key_delete(recv->v.arr.properties, key, strict);
+    }
     return;
   }
   if (recv->kind == SCR_DYN_BYTES) {

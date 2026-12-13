@@ -35,3 +35,12 @@ try { remove(() => fixed, () => "x"); } catch (error) { console.log(error.name, 
 const symbol = Symbol("x");
 const keyed = { [symbol]: 1, x: 2 };
 console.log(remove(() => keyed, () => symbol), keyed[symbol], keyed.x);
+
+function drop(value, key) {
+  return delete value[key];
+}
+const array = JSON.parse("[1]");
+for (const key of ["x", "length", "2", "0", "0"]) {
+  try { console.log(drop(array, key)); } catch (error) { console.log(error.name, error.message); }
+}
+console.log(array.length, Object.hasOwn(array, 0));

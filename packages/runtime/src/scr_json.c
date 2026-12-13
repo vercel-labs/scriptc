@@ -11306,6 +11306,9 @@ const ScrDynHandleOps *scr_dyn_handle_ops_of(const ScrDyn *d) {
   return scr_dyn_handle_ops(d->v.handle.tag);
 }
 
+/* Whether the owning unit stamped this tag's table, so a box can be made. */
+bool scr_dyn_handle_installed(ScrDynHandleTag tag) { return scr_dynh_ops[tag] != NULL; }
+
 /* A value handed to an error path need not be heap-managed: the net port
  * validators and DNS setServers build a zero-initialised stack ScrDyn to
  * describe a number. Its refcount is 0, so retaining and releasing it would

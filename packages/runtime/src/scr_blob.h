@@ -206,6 +206,7 @@ const char *scr_dyn_handle_cls(const ScrDyn *d);
  * internal error: emitted programs install a unit's ops whenever they
  * can box its handles). The dispatch unit's entry into the registry. */
 const ScrDynHandleOps *scr_dyn_handle_ops_of(const ScrDyn *d);
+bool scr_dyn_handle_installed(ScrDynHandleTag tag);
 /* Boxes a handle by reference (+1 box; retains h through the tag's ops).
  * The tag MUST be installed — emitted programs install a unit's ops
  * whenever they can box its handles. */

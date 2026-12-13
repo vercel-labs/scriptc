@@ -1376,7 +1376,7 @@ static void scr_ws_request(ScrWs *ws, ScrStr *host, double port, ScrStr *target,
   } else {
     ws->client = scr_http_request_ex(host, port, target, method, 0, headers, false, NULL, NULL,
                                      secure ? 443 : 80,
-                                     secure ? scr_tls_fetch_client_wrap : NULL, wrap_ctx);
+                                     secure ? scr_tls_fetch_client_wrap : NULL, wrap_ctx, true);
   }
   scr_str_release(sni);
   if (ws->client == NULL) {

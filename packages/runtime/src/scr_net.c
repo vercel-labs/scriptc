@@ -1171,7 +1171,7 @@ static void scr_net_dc_publish(int index, ScrDyn *message) {
 /* The socket a channel message carries: the program's own handle. Answers
  * whether a subscriber ran. */
 static bool scr_net_dc_socket(int index, ScrNetSocket *s) {
-  if (!scr_net_dc_active(index)) return false;
+  if (!scr_net_dc_active(index) || !scr_dyn_handle_installed(SCR_DYNH_NET_SOCKET)) return false;
   ScrDyn *message = scr_dyn_new_obj();
   scr_dyn_obj_set(message, "socket", 6, scr_dyn_new_handle(s, SCR_DYNH_NET_SOCKET));
   scr_net_dc_publish(index, message);
@@ -1194,7 +1194,9 @@ static void scr_net_dc_server_socket(ScrNetSocket *sock) {
 /* Server.prototype.listen's asyncStart: the caller's own options object for
  * the object form, Node's synthesized record for the positional ones. */
 static void scr_net_dc_listen_start(ScrNetServer *s, const ScrDyn *options) {
-  if (!scr_net_dc_active(SCR_NET_DC_LISTEN_START)) return;
+  if (!scr_net_dc_active(SCR_NET_DC_LISTEN_START) ||
+      !scr_dyn_handle_installed(SCR_DYNH_NET_SERVER))
+    return;
   ScrDyn *message = scr_dyn_new_obj();
   scr_dyn_obj_set(message, "server", 6, scr_dyn_new_handle(s, SCR_DYNH_NET_SERVER));
   scr_dyn_obj_set(message, "options", 7, scr_dyn_retain((ScrDyn *)options));
@@ -1223,7 +1225,8 @@ static void scr_net_dc_listen_start_path(ScrNetServer *s, ScrStr *path, bool num
 
 /* The handle listens: ahead of the deferred 'listening' emit. */
 static void scr_net_dc_listen_end(ScrNetServer *s) {
-  if (!scr_net_dc_active(SCR_NET_DC_LISTEN_END)) return;
+  if (!scr_net_dc_active(SCR_NET_DC_LISTEN_END) || !scr_dyn_handle_installed(SCR_DYNH_NET_SERVER))
+    return;
   ScrDyn *message = scr_dyn_new_obj();
   scr_dyn_obj_set(message, "server", 6, scr_dyn_new_handle(s, SCR_DYNH_NET_SERVER));
   scr_net_dc_publish(SCR_NET_DC_LISTEN_END, message);
@@ -1232,7 +1235,9 @@ static void scr_net_dc_listen_end(ScrNetServer *s) {
 /* A failed listen: the error object is built here, published, and kept for
  * the deferred 'error' event so both see the same object. */
 static void scr_net_dc_listen_error(ScrNetServer *s, ScrStr *msg) {
-  if (!scr_net_dc_active(SCR_NET_DC_LISTEN_ERROR)) return;
+  if (!scr_net_dc_active(SCR_NET_DC_LISTEN_ERROR) ||
+      !scr_dyn_handle_installed(SCR_DYNH_NET_SERVER))
+    return;
   ScrError *err = scr_net_system_error(msg);
   if (err == NULL) return;
   scr_error_release(s->listen_err);
@@ -2575,7 +2580,6 @@ static void scr_net_sock_transport_pump(ScrNetSocket *s) {
       }
       scr_dyn_this_pop();
       free(snap);
-      if (!scr_exc_pending()) scr_net_dc_server_socket(s);
     }
     scr_net_server_release(target);
     if (scr_exc_pending()) return;

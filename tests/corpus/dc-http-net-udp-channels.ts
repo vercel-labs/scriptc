@@ -1,6 +1,8 @@
 import * as http from "node:http";
 import * as net from "node:net";
 import * as dgram from "node:dgram";
+import * as tls from "node:tls";
+import { readFileSync } from "node:fs";
 import * as os from "node:os";
 import * as dc from "node:diagnostics_channel";
 import type { AddressInfo } from "node:net";
@@ -270,6 +272,34 @@ await new Promise<void>((resolve) => {
   req.on("close", () => resolve());
   req.destroy(new Error("given"));
 });
+
+note("== tls server socket");
+const certDir = "tests/fixtures/server/certs/";
+let tlsHandler = 0;
+const tlsServer = tls.createServer(
+  {
+    cert: readFileSync(certDir + "localhost.pem"),
+    key: readFileSync(certDir + "localhost-key.pem"),
+  },
+  (socket: tls.TLSSocket) => {
+    tlsHandler++;
+    socket.end("bye");
+  },
+);
+await new Promise<void>((resolve) => tlsServer.listen(0, "127.0.0.1", resolve));
+await new Promise<void>((resolve) => {
+  const client = tls.connect(
+    { host: "127.0.0.1", port: (tlsServer.address() as AddressInfo).port, ca: readFileSync(certDir + "ca.pem") },
+    () => {
+      client.on("data", () => {});
+      client.on("end", () => resolve());
+    },
+  );
+  client.on("error", () => resolve());
+});
+await new Promise<void>((resolve) => setTimeout(resolve, 20));
+note(`tls handler=${tlsHandler}`);
+await new Promise<void>((resolve) => tlsServer.close(() => resolve()));
 
 note("== listen forms");
 const listenServer = net.createServer();

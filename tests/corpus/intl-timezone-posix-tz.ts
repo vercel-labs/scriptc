@@ -1,3 +1,4 @@
+// @requires-icu
 // @env: TZ=EST5EDT
 const winter = new Date(Date.UTC(2024, 0, 15, 12, 0, 0));
 const summer = new Date(Date.UTC(2024, 6, 15, 12, 0, 0));

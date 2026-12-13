@@ -3948,8 +3948,7 @@ function conditionalTreeCarriesLiteral(expr: ts.Expression): boolean {
 /** `...(c && { k: v })`: spreading a falsy primitive (false, 0, "", NaN)
  * copies nothing, so the idiom is `...(c ? { k: v } : {})` with `c`
  * evaluated once. Recognized only where the spread's own type mixes the
- * record with primitive arms; a record or record-or-unit spread keeps the
- * ordinary source-copy path. */
+ * record with primitive arms or a record copy cannot fill its context. */
 export function andSpreadOf(
   lowerer: Lowerer,
   expr: ts.Expression,
@@ -3983,9 +3982,8 @@ export function andSpreadOf(
   // ordinary path had no answer at all: a condition arm that is neither a
   // reference the falsy path can trap nor an arm the result can absorb made
   // that `&&` the union-conversion refusal, so no program that lowered
-  // before reaches this branch. A condition that kept a reference arm
-  // (`obj && { k: v }` with `obj: SomeRecord | undefined`) lowered before
-  // and keeps the ordinary source-copy path.
+  // before reaches this branch. A condition with a reference arm normally
+  // keeps the source-copy path, unless the source cannot fill its context.
   const strandedConditionArm = (() => {
     const condition = lowerer.mapTypeOf(lowerer.typeOf(e.left));
     if (condition?.kind !== "union") return false;
@@ -4005,24 +4003,24 @@ export function andSpreadOf(
         arm.kind === "f64" ||
         arm.kind === "string" ||
         isUnitType(arm),
-    ) ||
-    (!primitiveFalsyArm && !strandedConditionArm)
+    )
   )
     return null;
-  if (right.properties.nodes.length === 0) return "unsupported";
-  const props: CondSpreadProp[] = [];
-  for (const p of right.properties.nodes) {
-    if (
-      (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) &&
-      p.name &&
-      (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name))
-    ) {
-      props.push(p as CondSpreadProp);
-    } else {
-      return "unsupported";
-    }
-  }
-  return { cond: e.left, props, whenTrue: true };
+  const spread = syntacticAndSpread(right, e.left);
+  if (primitiveFalsyArm || strandedConditionArm) return spread;
+  // `...(items && { items })` can inherit the enclosing record's type.
+  // Lower its fields separately when the enclosing literal must supply
+  // other required fields. Extra keys still need the source-copy path.
+  if (spread === "unsupported") return null;
+  const contextual = lowerer.checker.getContextualType(right);
+  const target = contextual && lowerer.mapTypeOf(contextual);
+  if (target?.kind !== "record") return null;
+  const own = arms.find((arm) => arm.kind === "record")!;
+  if (typeEquals(own, target) || lowerer.widthLiftPlan(own, target) !== null) return null;
+  const shape = lowerer.shapes.get(target.shapeId);
+  if (!shape || shape.indexValue || shape.tuple || shapeHasAccessorSlots(shape)) return null;
+  const names = new Set(shape.fields.map((field) => field.name));
+  return spread.props.every((p) => names.has(p.name.text)) ? spread : null;
 }
 
 function syntacticAndSpread(

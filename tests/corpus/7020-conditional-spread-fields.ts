@@ -135,3 +135,26 @@ function anyLiterals(): void {
   console.log(`${o2.first} ${typeof o2.mid} ${o2.last} ${sides}`);
 }
 anyLiterals();
+
+// The spread provides only the optional field. The enclosing argument
+// supplies the required tag, before or after the spread.
+function showItems(value: { tag: string; items?: number[] }) {
+  console.log(Object.keys(value).join(","), JSON.stringify(value), log.join(" "));
+}
+function emitItems(items?: number[]) {
+  log.length = 0;
+  showItems({ tag: note("tag", "first"), ...(note("condition", items) && { items: note("items", items) }) });
+  log.length = 0;
+  showItems({ ...(items && { items: items.map(n => note("mapped", n * 2)) }), tag: note("tag", "last") });
+}
+emitItems();
+emitItems([]);
+emitItems([1, 2]);
+
+// An extra key on a record with a getter keeps its own source shape.
+function readTag(value: { get tag(): number }) { console.log(value.tag); }
+function withExtra(items?: number[]) {
+  readTag({ get tag() { return 1; }, ...(items && { extra: items.length }) });
+}
+withExtra();
+withExtra([1]);

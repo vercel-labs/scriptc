@@ -717,6 +717,7 @@ const DYN_READ_ONLY = new Set<IrLibFn>([
   "insp.formatSpecifiesDyn",
   "insp.formatWithOptions",
   "insp.inspect",
+  "insp.inspectValue",
   "insp.registerCustom",
   "insp.dynFormatS",
   "insp.dynHidden",

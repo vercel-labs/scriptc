@@ -956,7 +956,7 @@
  {
   "file": "scr_inspect.c",
   "function": "scr_insp_format_read_options",
-  "message": "with a sorted option that is not a boolean has no lowering",
+  "message": "with a sorted option that is not a boolean or a comparison function has no lowering",
   "code": "SC2020"
  },
  {

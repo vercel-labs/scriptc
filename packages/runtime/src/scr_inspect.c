@@ -197,6 +197,17 @@ static size_t insp_width(const char *data, size_t len) {
  * renderings never run with it set. */
 static SCR_TL bool g_colors;
 
+/* ctx.stylize when the options name their own callback (borrowed from the
+ * options): each styled leaf answers its call instead of the palette's
+ * codes, and colors wins when the options set both, as Node's does. */
+static SCR_TL const ScrDyn *g_stylize;
+
+/* Where a render hands back the last answer the stylize callback gave that
+ * was not a string (owned by the slot's owner): scr_insp_inspect_value
+ * answers it for a top-level primitive, whose whole rendering is that one
+ * call. NULL for every render whose answer is a string. */
+static SCR_TL ScrDyn **g_verbatim_out;
+
 /* util.inspect as a function value (the custom functions' third
  * argument): a fresh inspect context over the call's arguments, the
  * caller's restored afterwards. One function per thread, so the argument
@@ -224,6 +235,7 @@ typedef enum {
   INSP_DATE,
   INSP_REGEXP,
   INSP_MODULE,
+  INSP_NAME,
 } InspStyle;
 
 /* inspect.styles mapped through inspect.colors: [open, close]. These are
@@ -242,6 +254,7 @@ static const unsigned char insp_style_codes[][2] = {
     {35, 39}, /* date: magenta */
     {31, 39}, /* regexp: red */
     {4, 24},  /* module: underline */
+    {0, 0},
 };
 
 /* The styleType name Node's inspect.styles keys each InspStyle by. */
@@ -269,6 +282,8 @@ static const char *insp_style_name(InspStyle style) {
       return "regexp";
     case INSP_MODULE:
       return "module";
+    case INSP_NAME:
+      return "name";
   }
   return "special";
 }
@@ -283,8 +298,64 @@ static void insp_style_emit(InspBuf *b, const ScrStr *code) {
   ib_char(b, 'm');
 }
 
+/* Whether the render styles at all: the palette's codes, or the options'
+ * stylize callback. */
+static bool insp_styling(void) { return g_colors || g_stylize != NULL; }
+
+/* One open span of a render whose styles run through the options' stylize
+ * callback: the buffer its text goes to and the offset it starts at, so
+ * the close call can hand the span's text to the callback. */
+typedef struct {
+  InspBuf *buf;
+  size_t start;
+  InspStyle style;
+} InspStyleMark;
+
+static SCR_TL InspStyleMark *g_style_marks;
+static SCR_TL size_t g_style_marks_len;
+static SCR_TL size_t g_style_marks_cap;
+
+/* ctx.stylize(text, styleType) for the callback in force: +1, or NULL with
+ * the exception pending. `what` is the call site Node's TypeError names. */
+static ScrStr *insp_stylize_answer(ScrStr *text, InspStyle style, const char *what) {
+  const char *type = insp_style_name(style);
+  ScrStr *type_text = scr_str_new(type, strlen(type));
+  ScrDyn *argv[2] = {scr_dyn_new_str(text), scr_dyn_new_str(type_text)};
+  scr_str_release(type_text);
+  ScrDyn *result = scr_dyn_call((ScrDyn *)g_stylize, argv, 2, what);
+  scr_dyn_release(argv[0]);
+  scr_dyn_release(argv[1]);
+  if (!result) return NULL;
+  if (result->kind != SCR_DYN_STR && g_verbatim_out != NULL) {
+    scr_dyn_release(*g_verbatim_out);
+    *g_verbatim_out = scr_dyn_retain(result);
+  }
+  ScrStr *out = scr_dyn_string_coerce_js(result);
+  scr_dyn_release(result);
+  return out;
+}
+
+static void insp_style_mark_push(InspBuf *b, InspStyle style) {
+  if (g_style_marks_len == g_style_marks_cap) {
+    size_t cap = g_style_marks_cap ? g_style_marks_cap * 2 : 8;
+    InspStyleMark *marks = realloc(g_style_marks, cap * sizeof *marks);
+    if (!marks) insp_oom();
+    g_style_marks = marks;
+    g_style_marks_cap = cap;
+  }
+  g_style_marks[g_style_marks_len].buf = b;
+  g_style_marks[g_style_marks_len].start = b->len;
+  g_style_marks[g_style_marks_len].style = style;
+  g_style_marks_len++;
+}
+
 static void insp_style_open(InspBuf *b, InspStyle style) {
+  if (g_stylize) {
+    insp_style_mark_push(b, style);
+    return;
+  }
   if (!scr_insp_style_pair_hook) {
+    if (style == INSP_NAME) return;
     char code[8];
     int n = snprintf(code, sizeof code, "\x1b[%um", insp_style_codes[style][0]);
     ib_bytes(b, code, (size_t)n);
@@ -299,7 +370,21 @@ static void insp_style_open(InspBuf *b, InspStyle style) {
 }
 
 static void insp_style_close(InspBuf *b, InspStyle style) {
+  if (g_stylize) {
+    if (g_style_marks_len == 0) return;
+    InspStyleMark mark = g_style_marks[--g_style_marks_len];
+    ScrStr *text = scr_str_new(b->data + mark.start, b->len - mark.start);
+    ScrStr *out = insp_stylize_answer(text, mark.style, "ctx.stylize");
+    scr_str_release(text);
+    b->len = mark.start;
+    if (out) {
+      ib_str(b, out);
+      scr_str_release(out);
+    }
+    return;
+  }
   if (!scr_insp_style_pair_hook) {
+    if (style == INSP_NAME) return;
     char code[8];
     int n = snprintf(code, sizeof code, "\x1b[%um", insp_style_codes[style][1]);
     ib_bytes(b, code, (size_t)n);
@@ -315,7 +400,12 @@ static void insp_style_close(InspBuf *b, InspStyle style) {
 
 /* ctx.stylize(text, style): +1; moves `text` in. */
 static ScrStr *insp_styled(ScrStr *text, InspStyle style) {
-  if (!g_colors) return text;
+  if (!insp_styling()) return text;
+  if (g_stylize) {
+    ScrStr *out = insp_stylize_answer(text, style, "fn");
+    scr_str_release(text);
+    return out;
+  }
   InspBuf b = {0};
   if (!scr_insp_style_pair_hook) {
     insp_style_open(&b, style);
@@ -503,7 +593,7 @@ static int insp_fmt_num_prop(char *buf, size_t size, const char *key, double val
 static ScrStr *insp_styled_num_prop(const char *key, double value) {
   char plain[64];
   int n = insp_fmt_num_prop(plain, sizeof plain, key, value);
-  if (!g_colors) return scr_str_new(plain, (size_t)n);
+  if (!insp_styling()) return scr_str_new(plain, (size_t)n);
   const char *digits = plain + strlen(key) + 2;
   InspBuf out = {0};
   insp_style_open(&out, INSP_STRING);
@@ -650,6 +740,10 @@ static SCR_TL double g_break_length = 80; /* ctx.breakLength */
 static SCR_TL double g_compact = 3; /* ctx.compact: a number, -1 for false, -2 for true */
 
 static SCR_TL bool g_sorted;         /* ctx.sorted === true */
+/* ctx.sorted as a comparator function (borrowed): the sort orders each
+ * composite's rendered entries by its answer, as Node sorts the output
+ * array, instead of by their text. */
+static SCR_TL const ScrDyn *g_sort_comparator;
 static SCR_TL double g_max_array_length = 100; /* ctx.maxArrayLength */
 static SCR_TL double g_max_string_length = 10000; /* ctx.maxStringLength */
 /* ctx.getters: 0 the labels only, 1 true (every getter runs), 2 'get'
@@ -1013,6 +1107,59 @@ static int insp_item_cmp(const void *a, const void *b) {
   return scr_str_cmp_u16(*(ScrStr *const *)a, *(ScrStr *const *)b);
 }
 
+/* The sorted comparator's answer for two entries: comparefn(x, y) < 0, the
+ * slots holding the two rendered strings. */
+static bool insp_item_less(void *ctx, uint64_t x, uint64_t y, bool *failed) {
+  const ScrDyn *comparator = ctx;
+  ScrDyn *argv[2] = {scr_dyn_new_str((ScrStr *)(uintptr_t)x),
+                     scr_dyn_new_str((ScrStr *)(uintptr_t)y)};
+  ScrDyn *result = scr_dyn_call((ScrDyn *)comparator, argv, 2, "comparefn");
+  scr_dyn_release(argv[0]);
+  scr_dyn_release(argv[1]);
+  if (!result) {
+    *failed = true;
+    return false;
+  }
+  double value = 0;
+  bool ok = scr_dyn_number_coerce_js(result, &value);
+  scr_dyn_release(result);
+  if (!ok || scr_exc_pending()) {
+    *failed = true;
+    return false;
+  }
+  return value < 0;
+}
+
+/* Orders entries [from, f->len) with ctx.sorted's comparator, V8's sort as
+ * Array.prototype.sort runs it; false when the comparator threw, which
+ * leaves `f` unsorted and the exception pending. The comparator runs
+ * program code, whose own rendering can move the frame storage, so the
+ * frame is read again before the order is written back. */
+static bool insp_sort_items(InspFrame *f, size_t from) {
+  size_t count = f->len - from;
+  uint64_t *slots = malloc(count * sizeof *slots);
+  if (!slots) insp_oom();
+  for (size_t i = 0; i < count; i++) slots[i] = (uint64_t)(uintptr_t)f->items[from + i];
+  if (!scr_sort_slots_with(slots, count, insp_item_less, (void *)g_sort_comparator)) {
+    free(slots);
+    return false;
+  }
+  f = insp_top();
+  for (size_t i = 0; i < count; i++) f->items[from + i] = (ScrStr *)(uintptr_t)slots[i];
+  free(slots);
+  return true;
+}
+
+/* Releases the top frame's entries and pops it: a rendering that must abort
+ * before its layout (a sorted comparator that threw) leaves the walk's
+ * frame stack as the aborted render found it. */
+static void insp_frame_drop(void) {
+  InspFrame *f = insp_top();
+  for (size_t i = 0; i < f->len; i++) scr_str_release(f->items[i]);
+  free(f->items);
+  g_nframes--;
+}
+
 /* isBelowBreakLength: UTF-16 lengths against ctx.breakLength. */
 static bool insp_below_break_length(InspFrame *f, size_t start, const ScrStr *base) {
   size_t total = f->len + start;
@@ -1047,7 +1194,16 @@ static ScrStr *insp_end_tail(ScrStr *base, ScrStr *b0, ScrStr *b1, double recurs
     if (sort_tail != INSP_SORT_ALL) {
       from = sort_tail > 1 && sort_tail <= f->len ? f->len - sort_tail : f->len;
     }
-    if (from < f->len) qsort(f->items + from, f->len - from, sizeof *f->items, insp_item_cmp);
+    if (from < f->len) {
+      if (g_sort_comparator) {
+        if (!insp_sort_items(f, from)) {
+          insp_frame_drop();
+          return NULL;
+        }
+      } else {
+        qsort(f->items + from, f->len - from, sizeof *f->items, insp_item_cmp);
+      }
+    }
   }
   /* Node adds a circular target's `<ref *N>` to the base before it chooses
    * the layout, so the reference counts toward the line width. */
@@ -1058,9 +1214,9 @@ static ScrStr *insp_end_tail(ScrStr *base, ScrStr *b0, ScrStr *b1, double recurs
     char buf[32];
     int n = snprintf(buf, sizeof buf, "<ref *%d>", ref_id);
     InspBuf rb = {0};
-    if (g_colors) insp_style_open(&rb, INSP_SPECIAL);
+    if (insp_styling()) insp_style_open(&rb, INSP_SPECIAL);
     ib_bytes(&rb, buf, (size_t)n);
-    if (g_colors) insp_style_close(&rb, INSP_SPECIAL);
+    if (insp_styling()) insp_style_close(&rb, INSP_SPECIAL);
     if (g_compact == -2) {
       /* Node's compact: true keeps the reference on the opening brace. */
       ib_char(&rb, ' ');
@@ -1387,17 +1543,17 @@ ScrStr *scr_insp_str(ScrStr *s) {
           ib_cstr(&out, " +\n");
           ib_spaces(&out, g_indent + 2);
         }
-        if (g_colors) insp_style_open(&out, INSP_STRING);
+        if (insp_styling()) insp_style_open(&out, INSP_STRING);
         insp_quote_into(&out, v + chunk_start, end - chunk_start);
-        if (g_colors) insp_style_close(&out, INSP_STRING);
+        if (insp_styling()) insp_style_close(&out, INSP_STRING);
         chunk_start = end;
         first = false;
       }
     }
   } else {
-    if (g_colors) insp_style_open(&out, INSP_STRING);
+    if (insp_styling()) insp_style_open(&out, INSP_STRING);
     insp_quote_into(&out, v, vlen);
-    if (g_colors) insp_style_close(&out, INSP_STRING);
+    if (insp_styling()) insp_style_close(&out, INSP_STRING);
   }
   if (trailer[0]) ib_cstr(&out, trailer);
   free(val.data);
@@ -1674,9 +1830,9 @@ static ScrStr *scr_insp_array_buffer(const ScrBytes *h, const char *cls, double 
   if (shown) scr_bytes_read(h, 0, head, shown);
   static const char hex[] = "0123456789abcdef";
   InspBuf contents = {0};
-  if (g_colors) insp_style_open(&contents, INSP_SPECIAL);
+  if (insp_styling()) insp_style_open(&contents, INSP_SPECIAL);
   ib_cstr(&contents, "[Uint8Contents]");
-  if (g_colors) insp_style_close(&contents, INSP_SPECIAL);
+  if (insp_styling()) insp_style_close(&contents, INSP_SPECIAL);
   ib_cstr(&contents, ": <");
   for (size_t i = 0; i < shown; i++) {
     if (i) ib_char(&contents, ' ');
@@ -1729,9 +1885,9 @@ static ScrStr *insp_data_view_body(const ScrBytes *b, double recurse, double dep
   ScrStr *buffer = scr_insp_array_buffer(owner, owner->shared ? "SharedArrayBuffer" : "ArrayBuffer",
                                          recurse + 1, depth);
   InspBuf eb = {0};
-  if (g_colors) insp_style_open(&eb, INSP_STRING);
+  if (insp_styling()) insp_style_open(&eb, INSP_STRING);
   ib_cstr(&eb, "[buffer]");
-  if (g_colors) insp_style_close(&eb, INSP_STRING);
+  if (insp_styling()) insp_style_close(&eb, INSP_STRING);
   ib_cstr(&eb, ": ");
   ib_bytes(&eb, buffer->data, buffer->len);
   scr_str_release(buffer);
@@ -1956,9 +2112,9 @@ static bool insp_core_frame(const char *line, size_t len) {
 /* Appends one styled span: `text` in the given style when the rendering is
  * colored, plain otherwise. */
 static void insp_spanned_into(InspBuf *b, const char *text, size_t len, InspStyle style) {
-  if (g_colors) insp_style_open(b, style);
+  if (insp_styling()) insp_style_open(b, style);
   ib_bytes(b, text, len);
-  if (g_colors) insp_style_close(b, style);
+  if (insp_styling()) insp_style_close(b, style);
 }
 
 /* Node's markNodeModules: the package name of each `/node_modules/<name>/`
@@ -2438,17 +2594,17 @@ static ScrStr *insp_accessor_threw(ScrDyn *err, const char *label, double recurs
   /* Node's formatProperty styles the label alone; the space, the
    * `<Inspection threw (...)>` wrapper and its `]` are not part of the
    * label's span. */
-  if (g_colors) insp_style_open(&b, INSP_SPECIAL);
+  if (insp_styling()) insp_style_open(&b, INSP_SPECIAL);
   ib_char(&b, '[');
   ib_cstr(&b, label);
   ib_char(&b, ':');
-  if (g_colors) insp_style_close(&b, INSP_SPECIAL);
+  if (insp_styling()) insp_style_close(&b, INSP_SPECIAL);
   ib_cstr(&b, " <Inspection threw (");
   ib_bytes(&b, text->data, text->len);
   ib_cstr(&b, ")>");
-  if (g_colors) insp_style_open(&b, INSP_SPECIAL);
+  if (insp_styling()) insp_style_open(&b, INSP_SPECIAL);
   ib_char(&b, ']');
-  if (g_colors) insp_style_close(&b, INSP_SPECIAL);
+  if (insp_styling()) insp_style_close(&b, INSP_SPECIAL);
   scr_str_release(text);
   return ib_take(&b);
 }
@@ -2481,18 +2637,18 @@ static ScrStr *insp_accessor_text(ScrDyn *value, const char *label, double recur
   /* The label's span covers `[Getter]` / `[Getter:` only: the space after
    * it and the closing `]` of the primitive form are plain text, as in
    * Node's formatProperty. */
-  if (g_colors) insp_style_open(&b, INSP_SPECIAL);
+  if (insp_styling()) insp_style_open(&b, INSP_SPECIAL);
   ib_char(&b, '[');
   ib_cstr(&b, label);
   ib_char(&b, object ? ']' : ':');
-  if (g_colors) insp_style_close(&b, INSP_SPECIAL);
+  if (insp_styling()) insp_style_close(&b, INSP_SPECIAL);
   ib_char(&b, ' ');
   ib_bytes(&b, text->data, text->len);
   scr_str_release(text);
   if (!object) {
-    if (g_colors) insp_style_open(&b, INSP_SPECIAL);
+    if (insp_styling()) insp_style_open(&b, INSP_SPECIAL);
     ib_char(&b, ']');
-    if (g_colors) insp_style_close(&b, INSP_SPECIAL);
+    if (insp_styling()) insp_style_close(&b, INSP_SPECIAL);
   }
   return ib_take(&b);
 }
@@ -2578,11 +2734,13 @@ static void insp_key_into(InspBuf *b, const char *key, size_t len) {
     bare = i == 0 ? head_ok : tail_ok;
   }
   if (bare) {
+    if (insp_styling()) insp_style_open(b, INSP_NAME);
     ib_bytes(b, key, len);
+    if (insp_styling()) insp_style_close(b, INSP_NAME);
   } else {
-    if (g_colors) insp_style_open(b, INSP_STRING);
+    if (insp_styling()) insp_style_open(b, INSP_STRING);
     insp_quote_into(b, key, len);
-    if (g_colors) insp_style_close(b, INSP_STRING);
+    if (insp_styling()) insp_style_close(b, INSP_STRING);
   }
 }
 
@@ -3009,9 +3167,9 @@ static ScrStr *scr_insp_weak_collection(const char *label, double recurse, doubl
   }
   ib_cstr(&out, label);
   ib_cstr(&out, " { ");
-  if (g_colors) insp_style_open(&out, INSP_SPECIAL);
+  if (insp_styling()) insp_style_open(&out, INSP_SPECIAL);
   ib_cstr(&out, "<items unknown>");
-  if (g_colors) insp_style_close(&out, INSP_SPECIAL);
+  if (insp_styling()) insp_style_close(&out, INSP_SPECIAL);
   ib_cstr(&out, " }");
   return ib_take(&out);
 }
@@ -3731,9 +3889,9 @@ static ScrStr *insp_backing_buffer(const ScrBytes *b) {
   InspBuf out = {0};
   ib_cstr(&out, cls);
   ib_cstr(&out, " { [byteLength]: ");
-  if (g_colors) insp_style_open(&out, INSP_NUMBER);
+  if (insp_styling()) insp_style_open(&out, INSP_NUMBER);
   ib_bytes(&out, count, (size_t)n);
-  if (g_colors) insp_style_close(&out, INSP_NUMBER);
+  if (insp_styling()) insp_style_close(&out, INSP_NUMBER);
   ib_cstr(&out, " }");
   return ib_take(&out);
 }
@@ -3798,9 +3956,9 @@ static ScrStr *insp_typed_array_body(ScrBytes *b, double recurse, double depth,
     scr_str_release(s);
     ScrStr *owner = insp_backing_buffer(b);
     InspBuf eb = {0};
-    if (g_colors) insp_style_open(&eb, INSP_STRING);
+    if (insp_styling()) insp_style_open(&eb, INSP_STRING);
     ib_cstr(&eb, "[buffer]");
-    if (g_colors) insp_style_close(&eb, INSP_STRING);
+    if (insp_styling()) insp_style_close(&eb, INSP_STRING);
     ib_cstr(&eb, ": ");
     ib_bytes(&eb, owner->data, owner->len);
     scr_str_release(owner);
@@ -3891,6 +4049,8 @@ typedef struct {
   double max_array_length;
   double max_string_length;
   const ScrDyn *user_options;
+  const ScrDyn *sorted_comparator;
+  const ScrDyn *stylize;
   size_t nsaved;  /* the nested-context stack's depth before the call */
   size_t nframes; /* the frame stack's depth before the call */
 } InspCallSaved;
@@ -3940,7 +4100,11 @@ double scr_insp_custom_call_begin(void) {
   sv->max_array_length = g_max_array_length;
   sv->max_string_length = g_max_string_length;
   sv->user_options = g_user_options;
+  sv->sorted_comparator = g_sort_comparator;
+  sv->stylize = g_stylize;
   g_colors = false;
+  g_sort_comparator = NULL;
+  g_stylize = NULL;
   g_show_hidden = false;
   g_custom_inspect = true;
   g_no_break = false;
@@ -3969,6 +4133,8 @@ static InspCallSaved *insp_call_options_restore(size_t depth) {
   g_depth_kind = sv->depth_kind;
   g_depth_number = sv->depth_number;
   g_user_options = sv->user_options;
+  g_sort_comparator = sv->sorted_comparator;
+  g_stylize = sv->stylize;
   g_max_string_length = sv->max_string_length;
   scr_insp_layout(sv->break_length, sv->compact, sv->sorted, sv->max_array_length);
   return sv;
@@ -4436,8 +4602,9 @@ static ScrDyn *insp_user_options(double depth) {
   closure->caps[0] = scr_box_new_obj(scr_dyn_retain_v, scr_dyn_release_v, scr_dyn_trace_v);
   scr_box_set_ref(closure->caps[0], scr_dyn_new_bool(g_colors));
   insp_opt_set(options, "stylize",
-               scr_dyn_new_func(closure, insp_stylize_call, 2, "native:util.stylize",
-                                g_colors ? "stylizeWithColor" : "stylizeNoColor"));
+               g_stylize ? scr_dyn_retain((ScrDyn *)g_stylize)
+                         : scr_dyn_new_func(closure, insp_stylize_call, 2, "native:util.stylize",
+                                            g_colors ? "stylizeWithColor" : "stylizeNoColor"));
   /* The callback's showHidden describes the walk it runs inside: %o renders
    * with hidden properties, so its custom inspectors see true, and %O,
    * util.inspect and console.log see false. Nested calls start from their
@@ -5740,6 +5907,8 @@ void scr_insp_format_defaults(ScrInspFormatOptions *o, const char *surface) {
   o->numeric_separator = false;
   o->max_string_length = 10000;
   o->getters = 0;
+  o->sorted_comparator = NULL;
+  o->stylize = NULL;
   o->user_options = NULL;
   /* Only a program that touched util.inspect.defaultOptions created the
    * object; until then the built-in defaults above are Node's own. */
@@ -5763,7 +5932,12 @@ static ScrStr *insp_fmt_inspect(ScrDyn *value, const ScrInspFormatOptions *o, do
   int saved_depth_kind = g_depth_kind, saved_getters = g_getters;
   double saved_depth_number = g_depth_number;
   const ScrDyn *saved_user = g_user_options;
+  const ScrDyn *saved_sort_comparator = g_sort_comparator;
+  const ScrDyn *saved_stylize = g_stylize;
   scr_insp_layout(o->break_length, compact, o->sorted, o->max_array_length);
+  g_sort_comparator = o->sorted_comparator;
+  g_stylize = colors ? NULL : o->stylize;
+  if (g_stylize) g_style_marks_len = 0;
   g_colors = colors;
   g_custom_inspect = o->custom_inspect;
   g_show_hidden = o->show_hidden;
@@ -5787,6 +5961,9 @@ static ScrStr *insp_fmt_inspect(ScrDyn *value, const ScrInspFormatOptions *o, do
   g_depth_kind = saved_depth_kind;
   g_depth_number = saved_depth_number;
   g_user_options = saved_user;
+  g_sort_comparator = saved_sort_comparator;
+  g_stylize = saved_stylize;
+  g_style_marks_len = 0;
   scr_insp_layout(break_length, saved_compact, sorted, saved_max_array_length);
   if (scr_exc_pending()) {
     scr_str_release(text);
@@ -6328,11 +6505,18 @@ bool scr_insp_format_read_options(const ScrDyn *options, ScrInspFormatOptions *o
   }
   INSP_OPT("sorted");
   if (present) {
-    if (value->kind != SCR_DYN_BOOL) {
-      insp_fmt_fence(o, "with a sorted option that is not a boolean has no lowering");
+    if (value->kind == SCR_DYN_BOOL) {
+      o->sorted = value->v.b;
+      scr_dyn_release(o->sorted_comparator);
+      o->sorted_comparator = NULL;
+    } else if (scr_dyn_is_callable(value)) {
+      o->sorted = true;
+      scr_dyn_release(o->sorted_comparator);
+      o->sorted_comparator = scr_dyn_retain(value);
+    } else {
+      insp_fmt_fence(o, "with a sorted option that is not a boolean or a comparison function has no lowering");
       goto done;
     }
-    o->sorted = value->v.b;
   }
   INSP_OPT("maxArrayLength");
   if (present) {
@@ -6382,12 +6566,18 @@ bool scr_insp_format_read_options(const ScrDyn *options, ScrInspFormatOptions *o
     if (!present) continue;
     bool at_default = fixed[i].kind == 0 ? !scr_dyn_truthy(value)
                                          : value->kind == SCR_DYN_BOOL && value->v.b;
+    if (strcmp(fixed[i].key, "stylize") == 0) at_default = false;
     /* The stylize function a custom inspect function received (options
      * passed back into util.inspect) is the default for its colors. */
     if (!at_default && strcmp(fixed[i].key, "stylize") == 0 && insp_own_stylize(value, o->colors))
       at_default = true;
     /* stylize is replaced by the color stylizer when colors is set. */
     if (!at_default && !(o->colors && strcmp(fixed[i].key, "stylize") == 0)) {
+      if (strcmp(fixed[i].key, "stylize") == 0) {
+        scr_dyn_release(o->stylize);
+        o->stylize = scr_dyn_retain(value);
+        continue;
+      }
       InspBuf b = {0};
       ib_cstr(&b, "with the ");
       ib_cstr(&b, fixed[i].key);
@@ -6419,7 +6609,17 @@ bool scr_insp_format_read_options(const ScrDyn *options, ScrInspFormatOptions *o
 done:
   scr_dyn_release(value);
   scr_dyn_release(view);
+  if (!ok) scr_insp_format_options_release(o);
   return ok;
+}
+
+/* Releases the function values an options read retained; every caller of
+ * scr_insp_format_read_options calls it once its renders are done. */
+void scr_insp_format_options_release(ScrInspFormatOptions *o) {
+  scr_dyn_release(o->sorted_comparator);
+  scr_dyn_release(o->stylize);
+  o->sorted_comparator = NULL;
+  o->stylize = NULL;
 }
 
 /* util.inspect(value[, options]) and inspect(value, showHidden, depth,
@@ -6444,7 +6644,32 @@ ScrStr *scr_insp_inspect(ScrDyn *value, ScrDyn *options, ScrDyn *depth, ScrDyn *
   } else if (options->kind == SCR_DYN_OBJ || options->kind == SCR_DYN_TYPED_REF) {
     if (!scr_insp_format_read_options(options, &o)) return NULL;
   }
-  return insp_fmt_inspect(value, &o, o.depth, o.compact, o.colors);
+  ScrStr *text = insp_fmt_inspect(value, &o, o.depth, o.compact, o.colors);
+  scr_insp_format_options_release(&o);
+  return text;
+}
+
+ScrDyn *scr_insp_inspect_value(ScrDyn *value, ScrDyn *options, ScrDyn *depth, ScrDyn *colors,
+                               double argc) {
+  ScrDyn **saved_out = g_verbatim_out;
+  ScrDyn *verbatim = NULL;
+  g_verbatim_out = &verbatim;
+  ScrStr *text = scr_insp_inspect(value, options, depth, colors, argc);
+  g_verbatim_out = saved_out;
+  if (!text) {
+    scr_dyn_release(verbatim);
+    return NULL;
+  }
+  if (verbatim != NULL && (value->kind == SCR_DYN_NUM || value->kind == SCR_DYN_BOOL ||
+                           value->kind == SCR_DYN_BIGINT || value->kind == SCR_DYN_SYMBOL ||
+                           value->kind == SCR_DYN_UNDEF || value->kind == SCR_DYN_NULL)) {
+    scr_str_release(text);
+    return verbatim;
+  }
+  scr_dyn_release(verbatim);
+  ScrDyn *out = scr_dyn_new_str(text);
+  scr_str_release(text);
+  return out;
 }
 
 /* console.dir(value[, options]): Node inspects with { customInspect:
@@ -6461,7 +6686,9 @@ ScrStr *scr_insp_inspect_dir(ScrDyn *value, ScrDyn *options, double argc) {
   if (argc > 1 && (options->kind == SCR_DYN_OBJ || options->kind == SCR_DYN_TYPED_REF)) {
     if (!scr_insp_format_read_options(options, &o)) return NULL;
   }
-  return insp_fmt_inspect(value, &o, o.depth, o.compact, o.colors);
+  ScrStr *text = insp_fmt_inspect(value, &o, o.depth, o.compact, o.colors);
+  scr_insp_format_options_release(&o);
+  return text;
 }
 
 /* Whether the options record spells `colors` (anything but undefined):
@@ -6503,10 +6730,15 @@ ScrStr *scr_insp_console_format(ScrDyn *pack, ScrDyn *inspect_options, const cha
   scr_insp_format_defaults(&o, surface);
   if (!insp_console_read_options(&o, inspect_options)) return NULL;
   if (!insp_console_options_has_colors(inspect_options)) {
-    if (scr_exc_pending()) return NULL;
+    if (scr_exc_pending()) {
+      scr_insp_format_options_release(&o);
+      return NULL;
+    }
     insp_console_colors(&o, colors_mode);
   }
-  return insp_fmt_pack(pack, &o);
+  ScrStr *text = insp_fmt_pack(pack, &o);
+  scr_insp_format_options_release(&o);
+  return text;
 }
 
 ScrStr *scr_insp_console_format_argv(ScrDyn *const *args, size_t argc, ScrDyn *inspect_options,
@@ -6515,10 +6747,15 @@ ScrStr *scr_insp_console_format_argv(ScrDyn *const *args, size_t argc, ScrDyn *i
   scr_insp_format_defaults(&o, surface);
   if (!insp_console_read_options(&o, inspect_options)) return NULL;
   if (!insp_console_options_has_colors(inspect_options)) {
-    if (scr_exc_pending()) return NULL;
+    if (scr_exc_pending()) {
+      scr_insp_format_options_release(&o);
+      return NULL;
+    }
     insp_console_colors(&o, colors_mode);
   }
-  return scr_insp_format(args, argc, &o);
+  ScrStr *text = scr_insp_format(args, argc, &o);
+  scr_insp_format_options_release(&o);
+  return text;
 }
 
 ScrStr *scr_insp_console_inspect(ScrDyn *value, ScrDyn *inspect_options, ScrDyn *call_options,
@@ -6528,7 +6765,10 @@ ScrStr *scr_insp_console_inspect(ScrDyn *value, ScrDyn *inspect_options, ScrDyn 
   o.custom_inspect = false;
   if (!insp_console_read_options(&o, inspect_options)) return NULL;
   if (!insp_console_options_has_colors(inspect_options)) {
-    if (scr_exc_pending()) return NULL;
+    if (scr_exc_pending()) {
+      scr_insp_format_options_release(&o);
+      return NULL;
+    }
     insp_console_colors(&o, colors_mode);
   }
   /* The call's own options spread over the instance's (Node's
@@ -6537,7 +6777,9 @@ ScrStr *scr_insp_console_inspect(ScrDyn *value, ScrDyn *inspect_options, ScrDyn 
       (call_options->kind == SCR_DYN_OBJ || call_options->kind == SCR_DYN_TYPED_REF)) {
     if (!scr_insp_format_read_options(call_options, &o)) return NULL;
   }
-  return insp_fmt_inspect(value, &o, o.depth, o.compact, o.colors);
+  ScrStr *text = insp_fmt_inspect(value, &o, o.depth, o.compact, o.colors);
+  scr_insp_format_options_release(&o);
+  return text;
 }
 
 static ScrDyn *insp_inspect_call(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
@@ -6566,7 +6808,9 @@ ScrStr *scr_insp_format_with_options(ScrDyn *options, ScrDyn *pack) {
   ScrInspFormatOptions o;
   scr_insp_format_defaults(&o, "util.formatWithOptions");
   if (!scr_insp_format_read_options(options, &o)) return NULL;
-  return insp_fmt_pack(pack, &o);
+  ScrStr *text = insp_fmt_pack(pack, &o);
+  scr_insp_format_options_release(&o);
+  return text;
 }
 
 /* A showHidden render of a checked-dynamic value: the walk with the given
@@ -6652,12 +6896,14 @@ ScrStr *scr_insp_table_cell(ScrDyn *value, ScrDyn *inspect_options, int colors_m
   }
   if (!insp_console_options_has_colors(inspect_options)) {
     if (scr_exc_pending()) {
+      scr_insp_format_options_release(&o);
       scr_dyn_release(view_hold);
       return NULL;
     }
     insp_console_colors(&o, colors_mode);
   }
   ScrStr *out = insp_fmt_inspect(value, &o, o.depth, o.compact, o.colors);
+  scr_insp_format_options_release(&o);
   scr_dyn_release(view_hold);
   return out;
 }

@@ -1024,6 +1024,7 @@ struct ScrH2Session {
   bool pings_queued; /* a sweep visit for cancelled pings is queued */
   bool connected;    /* client: the transport is established */
   bool error_emitted;
+  ScrError *teardown_error;
   bool origin_set_ready;
   char **origin_set;
   size_t *origin_set_len;
@@ -1264,6 +1265,7 @@ static void scr_h2_session_free(ScrH2Session *s) {
   }
   if (s->sock) scr_net_sock_release(s->sock);
   scr_als_ctx_release(s->als);
+  scr_error_release(s->teardown_error);
   free(s);
 #ifdef SCR_RC_AUDIT
   scr_h2_sessions_live--;
@@ -2588,11 +2590,22 @@ static void scr_h2_stream_fire_error(ScrH2Stream *st) {
     return;
   }
   if (code == 0 || code == 8 || scr_exc_pending()) return;
-  const char *name = scr_h2_code_name(code);
-  char msg[80];
-  int n = name != NULL
-      ? snprintf(msg, sizeof msg, "Stream closed with error code %s", name)
-      : snprintf(msg, sizeof msg, "Stream closed with error code %" PRIu32, code);
+  ScrError *teardown = st->sess != NULL ? st->sess->teardown_error : NULL;
+  char msg[256];
+  int n;
+  if (teardown != NULL && teardown->message != NULL &&
+      teardown->message->len < sizeof msg - 1) {
+    memcpy(msg, teardown->message->data, teardown->message->len);
+    n = (int)teardown->message->len;
+    msg[n] = 0;
+  } else {
+    const char *name = scr_h2_code_name(code);
+    n = name != NULL
+        ? snprintf(msg, sizeof msg, "Stream closed with error code %s", name)
+        : snprintf(msg, sizeof msg, "Stream closed with error code %" PRIu32, code);
+  }
+  ScrError *saved_override = scr_h2_err_override;
+  if (teardown != NULL) scr_h2_err_override = teardown;
   /* A raw stream (no compatibility pair) has no internal error listener in
    * Node, so an unlistened stream error throws there — an empty list here
    * takes the fatal path on purpose. A compatibility stream swallows it
@@ -2618,6 +2631,7 @@ static void scr_h2_stream_fire_error(ScrH2Stream *st) {
     scr_h2_iter_error(st, m);
     scr_str_release(m);
   }
+  scr_h2_err_override = saved_override;
 }
 
 /* The stream's own 'close' listeners, after its 'error' and after the
@@ -3569,7 +3583,7 @@ static bool scr_h2_on_frame_in(ScrH2Session *s, uint8_t type, uint8_t flags, int
      * bounds the rest. A frame that names a stream, or whose last entry
      * runs past the payload, is discarded WHOLE (Node emits nothing for it,
      * not the entries it could read). */
-    if (!scr_http2_session_encrypted(s) || stream_id != 0) break;
+    if (!s->client || !scr_http2_session_encrypted(s) || stream_id != 0) break;
     size_t off = 0;
     bool complete = true;
     while (off < n) {
@@ -3586,7 +3600,6 @@ static bool scr_h2_on_frame_in(ScrH2Session *s, uint8_t type, uint8_t flags, int
     }
     if (complete) {
       scr_h2_origin_set_init(s);
-      if (scr_exc_pending()) return false;
       off = 0;
       bool room = true;
       while (off < n && room) {
@@ -3599,7 +3612,13 @@ static bool scr_h2_on_frame_in(ScrH2Session *s, uint8_t type, uint8_t flags, int
         snprintf(text, sizeof text,
                  "The server sent more ORIGIN frames than the allowed number of %d",
                  SCR_H2_MAX_ORIGIN_SET);
+        ScrStr *message = scr_str_new(text, strlen(text));
+        ScrError *error = scr_error_new(SCR_ERR_ERROR, message);
+        scr_error_set_code(error, "ERR_HTTP2_TOO_MANY_ORIGINS");
+        scr_str_release(message);
+        s->teardown_error = error;
         if (scr_h2_sock_alive(s)) scr_h2_send_goaway(s, 2);
+        scr_h2_session_abort_streams(s, 2);
         scr_http2_session_destroy(s);
         scr_h2_session_fail_code(s, text, "ERR_HTTP2_TOO_MANY_ORIGINS");
         return false;
@@ -6565,10 +6584,6 @@ static void scr_h2_dispatch_headers(ScrH2Session *s, int32_t stream_id, uint8_t 
   ScrArr *pairs = scr_h2_headers_pairs(h, true, &status);
   if (status == 421 && st->origin != NULL) {
     scr_h2_origin_set_init(s);
-    if (scr_exc_pending()) {
-      scr_arr_release(pairs);
-      return;
-    }
     scr_h2_origin_set_delete(s, st->origin, st->origin_len);
   }
   /* Node publishes the client's finish when the response head parses, ahead
@@ -8818,7 +8833,6 @@ ScrDyn *scr_http2_session_origin_set(ScrH2Session *s) {
   if (scr_http2_session_connecting(s) || s->destroyed) return scr_dyn_undefined();
   if (!scr_http2_session_encrypted(s)) return scr_dyn_undefined();
   scr_h2_origin_set_init(s);
-  if (scr_exc_pending()) return NULL;
   ScrDyn *list = scr_dyn_new_arr();
   for (size_t i = 0; i < s->norigin_set; i++) {
     ScrStr *origin = scr_str_new(s->origin_set[i], s->origin_set_len[i]);
@@ -9714,8 +9728,14 @@ static ScrStr *scr_h2_conn_origin(ScrH2Session *s) {
   scr_str_release(host);
   ScrStr *raw = scr_str_new(text.data, text.len);
   free(text.data);
-  ScrStr *canonical = scr_h2_origin_canonical(raw);
+  ScrDyn *parsed = scr_url_parse(raw);
   scr_str_release(raw);
+  if (parsed->kind == SCR_DYN_NULL) {
+    scr_dyn_release(parsed);
+    return NULL;
+  }
+  ScrStr *canonical = scr_url_origin((ScrUrl *)parsed->v.handle.ptr);
+  scr_dyn_release(parsed);
   return canonical;
 }
 

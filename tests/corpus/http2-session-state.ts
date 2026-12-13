@@ -1,5 +1,6 @@
 import * as http2 from "node:http2";
 import * as fs from "node:fs";
+import * as tls from "node:tls";
 import type { AddressInfo } from "node:net";
 
 const lines: string[] = [];
@@ -116,7 +117,11 @@ const capClient = (server: http2.Http2SecureServer, done: () => void): void => {
   });
   client.on("connect", () => {
     const request = client.request({ ":path": "/cap" });
-    request.on("error", () => {});
+    request.on("error", (error) => {
+      const failure = error as NodeJS.ErrnoException;
+      lines.push(`cap req error ${failure.code} ${failure.message}`);
+    });
+    request.on("close", () => lines.push(`cap req close ${request.rstCode} ${request.destroyed}`));
     request.resume();
     request.end();
   });
@@ -137,6 +142,7 @@ await new Promise<void>((resolve) => {
     setImmediate(() => origins("tls srv session", session));
   });
   server.on("stream", (stream, headers) => {
+    stream.on("error", () => {});
     if (headers[":authority"] === "b.example") {
       stream.respond({ ":status": 421 });
       stream.end();
@@ -145,8 +151,6 @@ await new Promise<void>((resolve) => {
     if (headers[":path"] === "/cap") {
       stream.session.on("goaway", (code: number) => lines.push(`cap srv goaway ${code}`));
       for (const origin of many) stream.session.origin(origin);
-      stream.respond({ ":status": 200 });
-      stream.end("ok");
       return;
     }
     stream.session.origin("https://A.Example:443/x", "https://b.example");
@@ -180,6 +184,38 @@ await new Promise<void>((resolve) => {
       });
       first.end();
     });
+  });
+});
+
+await new Promise<void>((resolve) => {
+  const server = http2.createSecureServer({ key, cert });
+  server.on("session", (session) => {
+    lines.push("bad sni session");
+    session.on("error", () => {});
+  });
+  server.listen(0, "127.0.0.1", () => {
+    const socket = tls.connect(
+      {
+        port: (server.address() as AddressInfo).port,
+        host: "127.0.0.1",
+        servername: "bad host",
+        ca,
+        rejectUnauthorized: false,
+        ALPNProtocols: ["h2"],
+      },
+      () => {
+        socket.write("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+        socket.write(Buffer.from([0, 0, 0, 4, 0, 0, 0, 0, 0]));
+        socket.write(Buffer.from([0, 0, 0, 12, 0, 0, 0, 0, 0]));
+      },
+    );
+    socket.on("data", () => {});
+    socket.on("error", () => {});
+    setTimeout(() => {
+      lines.push("bad sni alive");
+      socket.end();
+      server.close(() => resolve());
+    }, 200);
   });
 });
 

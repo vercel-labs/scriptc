@@ -531,6 +531,7 @@ static void scr_ar_teardown(void) {
   free(scr_ar_destroy_queue);
   scr_ar_destroy_queue = NULL;
   scr_ar_destroy_len = scr_ar_destroy_cap = 0;
+  scr_ar_destroy_scheduled = false;
   scr_dyn_release(scr_ar_default_resource);
   scr_ar_default_resource = NULL;
   /* Releasing a resource's captured store can release the resource itself — a

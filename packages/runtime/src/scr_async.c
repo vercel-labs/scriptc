@@ -2724,7 +2724,7 @@ static void scr_ntick_run(ScrNtick *t) {
 
 static void scr_immediates_teardown(void);
 static SCR_TL void (**scr_check_raw)(void) = NULL;
-static SCR_TL size_t scr_check_raw_len = 0, scr_check_raw_cap = 0;
+static SCR_TL size_t scr_check_raw_head = 0, scr_check_raw_len = 0, scr_check_raw_cap = 0;
 void scr_timers_teardown(void) {
 #ifdef SCR_NODE_ISLANDS
   scr_hosted_teardown();
@@ -2739,7 +2739,7 @@ void scr_timers_teardown(void) {
   scr_nticks_teardown();
   free(scr_check_raw);
   scr_check_raw = NULL;
-  scr_check_raw_len = scr_check_raw_cap = 0;
+  scr_check_raw_head = scr_check_raw_len = scr_check_raw_cap = 0;
   /* Pending Atomics.waitAsync waiters hold no loop reference: Node exits
    * with their promises unresolved. */
   scr_atomics_waitasync_teardown();
@@ -2789,10 +2789,17 @@ void scr_set_check_raw(void (*fn)(void)) {
 
 static void scr_check_raw_flush(void) {
   const size_t end = scr_check_raw_len;
-  for (size_t i = 0; i < end; i++) scr_check_raw[i]();
-  if (end < scr_check_raw_len)
-    memmove(scr_check_raw, scr_check_raw + end, (scr_check_raw_len - end) * sizeof *scr_check_raw);
-  scr_check_raw_len -= end;
+  while (scr_check_raw_head < end) {
+    void (*fn)(void) = scr_check_raw[scr_check_raw_head++];
+    fn();
+    if (scr_check_raw_len < end) break;
+  }
+  if (scr_check_raw_head > scr_check_raw_len) scr_check_raw_head = scr_check_raw_len;
+  const size_t remaining = scr_check_raw_len - scr_check_raw_head;
+  if (remaining > 0)
+    memmove(scr_check_raw, scr_check_raw + scr_check_raw_head, remaining * sizeof *scr_check_raw);
+  scr_check_raw_len = remaining;
+  scr_check_raw_head = 0;
 }
 
 /* ── immediates (Node's check phase) ──────────────────────────────────
@@ -7697,7 +7704,9 @@ void scr_loop_host(const ScrNodeBridge *bridge, double since_ms) {
   scr_reffed_timers = 0;
   scr_nimmediates = scr_immediates_head = 0;
   scr_pending_immediates = scr_reffed_immediates = 0;
-  scr_check_raw_len = 0;
+  for (size_t i = scr_check_raw_head; i < scr_check_raw_len; i++)
+    scr_next_tick_raw(scr_check_raw[i]);
+  scr_check_raw_len = scr_check_raw_head;
 }
 
 bool scr_loop_is_hosted(void) { return scr_loop_hosted != NULL; }

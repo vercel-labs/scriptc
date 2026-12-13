@@ -114,6 +114,13 @@ interface RecordValidation {
 interface ClassValidation {
   fields: Map<string, Map<string, IrType>>;
   hierarchy: Set<string>;
+  /** The classes some class extends, computed once per module: a check
+   * per expression must not scan every class. */
+  extended: Set<string>;
+  /** Each unchecked downcast's verdict (validateFunction), by its target
+   * and source class: a program's many such casts between the same pair
+   * judge it once. */
+  layoutIdentical: Map<string, boolean>;
   implementations: Map<string, IrClassDef[]>;
   virtualCalls: Map<string, Map<string, VirtualCallInfo>>;
 }
@@ -1020,6 +1027,8 @@ export function validateModule(mod: IrModule): IrValidationError[] {
   const classValidation: ClassValidation = {
     fields: classFields,
     hierarchy: new Set(),
+    extended: new Set(),
+    layoutIdentical: new Map(),
     implementations: new Map(),
     virtualCalls: new Map(),
   };
@@ -1027,6 +1036,7 @@ export function validateModule(mod: IrModule): IrValidationError[] {
     if (cls.base !== undefined) {
       classValidation.hierarchy.add(cls.name);
       classValidation.hierarchy.add(cls.base);
+      classValidation.extended.add(cls.base);
     }
     if (cls.name === RUNTIME_EMITTER_CLASS) classValidation.hierarchy.add(cls.name);
     for (const method of new Set(cls.methods ?? [])) {
@@ -3169,20 +3179,25 @@ function validateFunction(
         // ancestor's layout or vtable and no class below it relies on
         // its own (ir.ts).
         if (e.kind === "downcast" && e.unchecked === true) {
-          const target = classes.get(sub);
-          const source = classes.get(sup);
-          let addsMethods = false;
-          for (let cls = target; cls !== undefined && cls.name !== sup;) {
-            if ((cls.methods?.length ?? 0) > 0) addsMethods = true;
-            cls = cls.base === undefined ? undefined : classes.get(cls.base);
+          const pair = `${sub}\0${sup}`;
+          let identical = classValidation.layoutIdentical.get(pair);
+          if (identical === undefined) {
+            const target = classes.get(sub);
+            const source = classes.get(sup);
+            let addsMethods = false;
+            for (let cls = target; cls !== undefined && cls.name !== sup;) {
+              if ((cls.methods?.length ?? 0) > 0) addsMethods = true;
+              cls = cls.base === undefined ? undefined : classes.get(cls.base);
+            }
+            identical =
+              target !== undefined &&
+              source !== undefined &&
+              target.fields.length === source.fields.length &&
+              !addsMethods &&
+              !classValidation.extended.has(sub);
+            classValidation.layoutIdentical.set(pair, identical);
           }
-          if (
-            target === undefined ||
-            source === undefined ||
-            target.fields.length !== source.fields.length ||
-            addsMethods ||
-            [...classes.values()].some((cls) => cls.base === sub)
-          )
+          if (!identical)
             err(`unchecked downcast: "${sub}" is not layout-identical to "${sup}"`, e.loc);
         }
         break;

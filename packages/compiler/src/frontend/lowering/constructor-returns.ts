@@ -199,7 +199,11 @@ function isInstanceOf(lowerer: Lowerer, info: ClassInfo, type: IrType | null): b
  * vtables differ). The returned object keeps its own vtable, so
  * `instanceof`, `name`, `message`, `stack` and `cause` answer as they do in
  * Node. */
-export function layoutIdenticalAncestor(info: ClassInfo): ClassInfo | null {
+export function layoutIdenticalAncestor(
+  lowerer: Lowerer,
+  info: ClassInfo,
+  memo: AncestorMemo = ancestorMemo(lowerer),
+): ClassInfo | null {
   if (
     info.localClass !== undefined ||
     info.decl === null ||
@@ -221,8 +225,59 @@ export function layoutIdenticalAncestor(info: ClassInfo): ClassInfo | null {
     if (base.def.runtime === true || base.decl === null) break;
     cls = base;
   }
-  if (ancestor === null || overriddenBelow(ancestor)) return null;
+  if (ancestor === null || overriddenBelow(ancestor, memo)) return null;
   return ancestor;
+}
+
+/** The facts layoutIdenticalAncestor and mayHoldAncestorInstance derive
+ * from a class hierarchy, computed once per class. Every Error subclass's
+ * eligibility asks about the same ancestor (`%Error`, or a program class
+ * many views share), so walking that ancestor's descendants for each
+ * constructor return made compile time quadratic in the number of
+ * subclasses. `generation` is the number of registered classes: a class
+ * registered during lowering (a class expression) can add a subclass and
+ * its methods below an ancestor, so the facts are recomputed then. */
+interface AncestorMemo {
+  generation: number;
+  /** The method and accessor names declared strictly below a class. */
+  below: Map<ClassInfo, Set<string>>;
+  /** mayHoldAncestorInstance's answer per class. */
+  holds: Map<ClassInfo, boolean>;
+}
+
+const ancestorMemos = new WeakMap<Lowerer, AncestorMemo>();
+
+function freshAncestorMemo(lowerer: Lowerer): AncestorMemo {
+  return { generation: lowerer.classes.size, below: new Map(), holds: new Map() };
+}
+
+function ancestorMemo(lowerer: Lowerer): AncestorMemo {
+  let memo = ancestorMemos.get(lowerer);
+  if (memo === undefined || memo.generation !== lowerer.classes.size) {
+    memo = freshAncestorMemo(lowerer);
+    ancestorMemos.set(lowerer, memo);
+  }
+  return memo;
+}
+
+function memberName(method: string): string {
+  return method.replace(/^[gs]et:/, "");
+}
+
+/** The method and accessor names the classes strictly below `cls` declare,
+ * memoized per class so a hierarchy is walked once however many of its
+ * classes ask. */
+function namesDeclaredBelow(cls: ClassInfo, memo: AncestorMemo): Set<string> {
+  const known = memo.below.get(cls);
+  if (known !== undefined) return known;
+  const names = new Set<string>();
+  // Placed before the walk: a malformed cyclic hierarchy ends here.
+  memo.below.set(cls, names);
+  for (const sub of cls.subclasses) {
+    for (const method of sub.def.methods ?? []) names.add(memberName(method));
+    for (const name of namesDeclaredBelow(sub, memo)) names.add(name);
+  }
+  return names;
 }
 
 /** Whether a class below `ancestor` declares a method or accessor named
@@ -230,17 +285,12 @@ export function layoutIdenticalAncestor(info: ClassInfo): ClassInfo | null {
  * subclass resolves such a member statically (the subclass has no
  * subclasses of its own), which is right only when the returned instance,
  * of whatever class below the ancestor, cannot answer it differently. */
-function overriddenBelow(ancestor: ClassInfo): boolean {
-  const names = new Set(ancestor.def.fields.map((field) => field.name));
+function overriddenBelow(ancestor: ClassInfo, memo: AncestorMemo): boolean {
+  const below = namesDeclaredBelow(ancestor, memo);
+  if (below.size === 0) return false;
+  for (const field of ancestor.def.fields) if (below.has(field.name)) return true;
   for (let cls: ClassInfo | null = ancestor; cls !== null; cls = cls.base)
-    for (const method of cls.def.methods ?? []) names.add(method.replace(/^[gs]et:/, ""));
-  const pending = [...ancestor.subclasses];
-  while (pending.length > 0) {
-    const cls = pending.pop()!;
-    pending.push(...cls.subclasses);
-    for (const method of cls.def.methods ?? [])
-      if (names.has(method.replace(/^[gs]et:/, ""))) return true;
-  }
+    for (const method of cls.def.methods ?? []) if (below.has(memberName(method))) return true;
   return false;
 }
 
@@ -248,19 +298,28 @@ function overriddenBelow(ancestor: ClassInfo): boolean {
  * ancestor class instead: its constructor returns one
  * (isLayoutAncestorInstance). Code that takes the static class to be the
  * instance's own (inspect's header) tests the instance's class instead.
- * Decided from the constructor's returns, without building its plan. */
+ * Decided from the constructor's returns, without building its plan, once
+ * per class. */
 export function mayHoldAncestorInstance(lowerer: Lowerer, info: ClassInfo): boolean {
+  const memo = ancestorMemo(lowerer);
+  const known = memo.holds.get(info);
+  if (known !== undefined) return known;
   const ctor = info.ctor;
-  if (ctor?.body === undefined || layoutIdenticalAncestor(info) === null) return false;
-  return ownValueReturns(ctor).some(
-    (stmt) =>
-      !insideFinallyTry(stmt, ctor) &&
-      isLayoutAncestorInstance(
-        lowerer,
-        info,
-        lowerer.mapTypeOf(lowerer.typeOf(withoutParentheses(stmt.expression!))),
-      ),
-  );
+  const ancestor = ctor?.body === undefined ? null : layoutIdenticalAncestor(lowerer, info, memo);
+  const holds =
+    ancestor !== null &&
+    ownValueReturns(ctor!).some(
+      (stmt) =>
+        !insideFinallyTry(stmt, ctor!) &&
+        isLayoutAncestorInstance(
+          lowerer,
+          info,
+          lowerer.mapTypeOf(lowerer.typeOf(withoutParentheses(stmt.expression!))),
+          ancestor,
+        ),
+    );
+  memo.holds.set(info, holds);
+  return holds;
 }
 
 /** Refuses each constructor return that answers a layout-identical
@@ -269,11 +328,14 @@ export function mayHoldAncestorInstance(lowerer: Lowerer, info: ClassInfo): bool
  * reach untyped code gains hidden storage (its property bag) after its
  * constructor lowered, and an instance of the ancestor has no such slot. */
 export function refuseUnfilledAncestorReturns(lowerer: Lowerer): void {
+  // Layouts are final now: one fresh set of hierarchy facts answers every
+  // plan, so the pass walks each hierarchy once.
+  const memo = freshAncestorMemo(lowerer);
   for (const plan of lowerer.constructorReturnPlans.values()) {
     const pair = plan?.ancestorOf;
     if (pair === undefined) continue;
     const { info, ancestor } = pair;
-    if (layoutIdenticalAncestor(info) === ancestor) continue;
+    if (layoutIdenticalAncestor(lowerer, info, memo) === ancestor) continue;
     const display = info.def.name.replace(/^%|^%m\d+\./, "");
     for (const [stmt, kind] of plan!.returns) {
       if (kind !== "ancestor") continue;
@@ -314,9 +376,14 @@ function declaresNoInstanceMembers(cls: ClassInfo): boolean {
 /** Whether a return of `type` from `info`'s constructor answers an instance
  * of a layout-identical ancestor (layoutIdenticalAncestor): the value is
  * statically one of the classes between `info` and that ancestor. */
-function isLayoutAncestorInstance(lowerer: Lowerer, info: ClassInfo, type: IrType | null): boolean {
+function isLayoutAncestorInstance(
+  lowerer: Lowerer,
+  info: ClassInfo,
+  type: IrType | null,
+  known?: ClassInfo,
+): boolean {
   if (type === null || type.kind !== "object" || type.className === info.def.name) return false;
-  const ancestor = layoutIdenticalAncestor(info);
+  const ancestor = known ?? layoutIdenticalAncestor(lowerer, info);
   if (ancestor === null) return false;
   for (let cls = info.base; cls !== null; cls = cls.base) {
     if (cls.def.name === type.className) return true;
@@ -497,7 +564,7 @@ export function constructorReturnPlan(
         };
         lowerer.globalsList.push(foreign.value, foreign.set);
       }
-      const ancestor = kinds.includes("ancestor") ? layoutIdenticalAncestor(info) : null;
+      const ancestor = kinds.includes("ancestor") ? layoutIdenticalAncestor(lowerer, info) : null;
       plan = {
         returns,
         slot,
@@ -764,7 +831,7 @@ function ancestorAsInstance(
   const value = lowerer.lowerExpr(expr);
   if (value.type.kind !== "object")
     throw new InternalCompilerError("constructor ancestor return of a non-object");
-  const ancestor = layoutIdenticalAncestor(info)!;
+  const ancestor = layoutIdenticalAncestor(lowerer, info)!;
   const widened: IrExpr =
     value.type.className === ancestor.def.name
       ? value

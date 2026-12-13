@@ -72,7 +72,7 @@ import { errorConstructionOrder } from "./error-name-order.js";
 import { classFieldWithoutJsonView } from "./builtins/json.js";
 import { builtinConstructorText } from "./held-constructors.js";
 import { programTouchesInspectTables } from "./inspect-tables.js";
-import { mayHoldAncestorInstance } from "./constructor-returns.js";
+import { layoutIdenticalAncestor, mayHoldAncestorInstance } from "./constructor-returns.js";
 
 /* ── IR construction shorthand ───────────────────────────────────────── */
 function concatAll(parts: IrExpr[], loc: SrcLoc): IrExpr {
@@ -635,7 +635,9 @@ function jsonErrorHelper(
       loc,
     };
     if (rendered !== null) fieldArms.push({ info: c, arm, dyn: () => dynamicRender(recv()) });
-    if (c.def.name === t.className) {
+    // As in errorInspectHelper: a class whose constructor can return an
+    // ancestor's instance tests its own class first.
+    if (c.def.name === t.className && !mayHoldAncestorInstance(lowerer, c)) {
       body.push({ kind: "block", body: [arm], loc });
       break;
     }
@@ -652,7 +654,31 @@ function jsonErrorHelper(
   // non-enumerable slots, so the walk sees no own property — until a write
   // after construction makes `name` or `cause` own and enumerable, which
   // the runtime's flags record and the checked-dynamic view renders.
-  if (body.at(-1)?.kind !== "block") {
+  // Past its own arm, a class whose constructor can return an existing
+  // instance of a layout-identical ancestor (constructor-returns.ts) holds
+  // an instance of that ancestor or of another of its descendants, which
+  // the ancestor's helper renders with its own class's properties.
+  const ancestor =
+    body.at(-1)?.kind !== "block" && mayHoldAncestorInstance(lowerer, info)
+      ? layoutIdenticalAncestor(lowerer, info)
+      : null;
+  const ancestorHelper =
+    ancestor === null
+      ? null
+      : jsonErrorHelper(lowerer, { kind: "object", className: ancestor.def.name }, loc);
+  if (ancestor !== null && ancestorHelper !== null) {
+    body.push({
+      kind: "return",
+      value: {
+        kind: "call",
+        callee: ancestorHelper,
+        args: [lowerer.upcastTo(v(), ancestor.def.name)],
+        type: STRING,
+        loc,
+      },
+      loc,
+    });
+  } else if (body.at(-1)?.kind !== "block") {
     const className = t.className;
     body.push({
       kind: "return",
@@ -1034,7 +1060,31 @@ function errorInspectHelper(
       loc,
     });
   }
-  if (body.at(-1)?.kind !== "block") body.push({ kind: "return", value: base(), loc });
+  if (body.at(-1)?.kind !== "block") {
+    // A class whose constructor can return an existing instance of a
+    // layout-identical ancestor (constructor-returns.ts) holds, past its
+    // own arm, an instance of that ancestor or of another of its
+    // descendants: it renders as the ancestor's inspection renders it,
+    // with its own class header and declared properties.
+    const ancestor = mayHoldAncestorInstance(lowerer, info)
+      ? layoutIdenticalAncestor(lowerer, info)
+      : null;
+    body.push({
+      kind: "return",
+      value:
+        ancestor === null
+          ? base()
+          : inspectExpr(
+              lowerer,
+              { kind: "object", className: ancestor.def.name },
+              lowerer.upcastTo(v(), ancestor.def.name),
+              r(),
+              d(),
+              loc,
+            ),
+      loc,
+    });
+  }
   const fn: IrFunction = {
     name,
     params: [

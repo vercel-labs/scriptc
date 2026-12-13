@@ -6,6 +6,7 @@ import { boolLit, dynUndefinedExpr, numLit, varRef } from "../../../ir/build.js"
 import {
   BIGINT_T,
   BOOL,
+  BYTES_U8,
   DYN,
   F64,
   type IrExpr,
@@ -1815,7 +1816,17 @@ export function lowerHistogramProperty(
     };
   }
   const which = HISTOGRAM_STATS.get(expr.name.text);
-  if (which === undefined) return null;
+  if (which === undefined) {
+    if (expr.name.text !== "percentiles") return null;
+    const result = lowerer.mapTypeOf(lowerer.typeOf(expr)) ?? mapOf(F64, F64);
+    return histoPercentilesMap(
+      lowerer,
+      expr,
+      lowerer.lowerExprExpecting(expr.expression, DYN),
+      result,
+      loc,
+    );
+  }
   return {
     kind: "libCall",
     fn: "perf.eldStat",
@@ -1930,6 +1941,22 @@ export function lowerHistogramMethodCall(
   {
     const comparison = lowerHistogramComparison(lowerer, expr, access, name, loc);
     if (comparison !== null) return comparison;
+  }
+  if (name === "export" && args.length === 0) {
+    return { kind: "libCall", fn: "perf.histoExport", args: [handle()], type: BYTES_U8, loc };
+  }
+  if (name === "percentilesAt" && args.length === 1 && !ts.isSpreadElement(args[0]!)) {
+    return histoViewMap(
+      lowerer,
+      expr,
+      handle(),
+      [lowerer.lowerExprExpecting(args[0]!, DYN)],
+      "perf.histoPercentilesAtView",
+      "perf.histoPercentilesValue",
+      F64,
+      lowerer.mapTypeOf(lowerer.typeOf(expr)) ?? mapOf(F64, F64),
+      loc,
+    );
   }
   if (
     (name === "linearBuckets" && args.length <= 1) ||
@@ -2139,6 +2166,20 @@ function recordableHistogramClassOf(lowerer: Lowerer, node: ts.Expression): Hist
   const name = ts.symbolName(symbol);
   if (name !== "Histogram" && name !== "RecordableHistogram") return null;
   return lowerer.isStdlibSymbol(symbol) ? name : null;
+}
+
+/** perf_hooks.importHistogram(data): the bytes cross as a checked-dynamic
+ * value so the runtime applies Node's Uint8Array validation and decodes
+ * Node's CBOR export. */
+export function lowerImportHistogramCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
+  const loc = locOf(expr);
+  const args = expr.arguments.nodes;
+  if (args.length > 1 || args.some(ts.isSpreadElement)) {
+    lowerer.noLowering("this importHistogram call form", expr, "pass the exported bytes");
+  }
+  const data =
+    args.length === 0 ? dynUndefinedExpr(loc) : lowerer.lowerExprExpecting(args[0]!, DYN);
+  return { kind: "libCall", fn: "perf.histoImport", args: [data], type: DYN, loc };
 }
 
 /** createHistogram(options?): options are one dyn value (the dyn undefined
@@ -2734,6 +2775,9 @@ export function lowerRecordableHistogramMethodCall(
   const handle = (): IrExpr => lowerer.lowerExprExpecting(access.expression, DYN);
   const args = call.arguments.nodes;
   const noArgs = (): boolean => args.length === 0;
+  if (name === "export" && noArgs()) {
+    return { kind: "libCall", fn: "perf.histoExport", args: [handle()], type: BYTES_U8, loc };
+  }
   if (name === "recordDelta" && noArgs()) {
     return { kind: "libCall", fn: "perf.histoRecordDelta", args: [handle()], type: VOID, loc };
   }

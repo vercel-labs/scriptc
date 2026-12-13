@@ -529,6 +529,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "perf.histoBucketsKey": "scr_histo_buckets_key",
   "perf.histoBucketsValue": "scr_histo_buckets_value",
   "perf.histoPercentilesCount": "scr_histo_percentiles_count",
+  "perf.histoExport": "scr_histo_export",
+  "perf.histoImport": "scr_histo_import",
   "perf.histoPercentilesKey": "scr_histo_percentiles_key",
   "perf.histoPercentilesValue": "scr_histo_percentiles_value",
   "perf.histoPercentilesValueBig": "scr_histo_percentiles_value_big",

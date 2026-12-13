@@ -27,6 +27,7 @@ export const perfNeverThrow: readonly IrLibFn[] = [
   "perf.histoBucketsValue",
   "perf.histoPercentilesValueBig",
   "perf.histoDispose",
+  "perf.histoExport",
   "perf.slidingReset",
   // Both instanceof predicates compare values: scr_dyn_perf_handle_is asks
   // the handle tag, and scr_dyn_perf_entry_is asks an object's prototype

@@ -1,4 +1,4 @@
-import { BIGINT_T, BOOL, DYN, F64, STRING, VOID } from "../ir.js";
+import { BIGINT_T, BOOL, BYTES_U8, DYN, F64, STRING, VOID } from "../ir.js";
 import { defineLibFnSignatures } from "./shared.js";
 
 /** The perf builtin call slots. */
@@ -120,6 +120,8 @@ export const perfSignatures = defineLibFnSignatures({
   "perf.histoLogView": { argTypes: [DYN, DYN, DYN], result: F64 },
   "perf.histoPercentilesAtView": { argTypes: [DYN, DYN], result: F64 },
   "perf.histoDispose": { argTypes: [DYN], result: VOID },
+  "perf.histoExport": { argTypes: [DYN], result: BYTES_U8 },
+  "perf.histoImport": { argTypes: [DYN], result: DYN },
   "perf.slidingNew": { argTypes: [DYN], result: DYN },
   "perf.slidingRecord": { argTypes: [DYN, F64], result: VOID },
   "perf.slidingRecordBig": { argTypes: [DYN, BIGINT_T], result: VOID },

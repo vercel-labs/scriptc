@@ -2102,6 +2102,7 @@ declare module "node:perf_hooks" {
     percentile(percentile: number): number;
     percentileBigInt(percentile: number): bigint;
     percentilesAt(percentiles: number[]): Map<number, number>;
+    export(): Uint8Array;
     countAt(value: number): number;
     cdf(value: number): number;
     ccdf(value: number): number;
@@ -2159,6 +2160,9 @@ declare module "node:perf_hooks" {
     subtract(other: RecordableHistogram): void;
   }
   export function createHistogram(options?: CreateHistogramOptions): RecordableHistogram;
+  /* Node's CBOR export: importHistogram reads Histogram.prototype.export()
+   * bytes back into a RecordableHistogram. */
+  export function importHistogram(data: Uint8Array): RecordableHistogram;
   /* createSlidingWindowHistogram keeps a fixed number of histogram chunks
    * and rotates them by time (chunkDuration, milliseconds) or by recorded
    * count (recordsPerChunk); snapshot() answers a Histogram over the

@@ -328,6 +328,13 @@ double scr_histo_mann_whitney_u(ScrDyn *handle, ScrDyn *other);
 double scr_histo_mann_whitney_z(ScrDyn *handle, ScrDyn *other);
 double scr_histo_mann_whitney_p(ScrDyn *handle, ScrDyn *other);
 double scr_histo_percentiles_count(ScrDyn *handle);
+/* histogram.export() (both histogram classes): Node's 11-entry CBOR map of
+ * the layout and the non-zero buckets, as a Uint8Array (+1, or NULL with an
+ * exception pending). perf_hooks.importHistogram(data) answers the
+ * RecordableHistogram it describes (+1), or NULL with Node's
+ * ERR_INVALID_ARG_TYPE / ERR_INVALID_ARG_VALUE pending. */
+ScrBytes *scr_histo_export(ScrDyn *handle);
+ScrDyn *scr_histo_import(const ScrDyn *data);
 /* histogram.linearBuckets(stepSize) / logBuckets(firstBucket, base): the
  * argument validation (which 0 stepSize, 1 firstBucket, 2 base) and the
  * per-thread bucket view the count rebuilds and the accessors read. */

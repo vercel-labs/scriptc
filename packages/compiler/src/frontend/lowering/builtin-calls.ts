@@ -10,6 +10,7 @@ import {
   lowerTimerifyCall,
   lowerMonitorEventLoopDelayCall,
   lowerCreateHistogramCall,
+  lowerImportHistogramCall,
 } from "./builtins/performance.js";
 import { lowerCreateSlidingWindowHistogramCall } from "./builtins/sliding-histogram.js";
 import {
@@ -203,6 +204,9 @@ export function lowerBuiltinCall(
   }
   if (bi.module === "perf_hooks" && bi.member === "createHistogram") {
     return lowerCreateHistogramCall(lowerer, expr);
+  }
+  if (bi.module === "perf_hooks" && bi.member === "importHistogram") {
+    return lowerImportHistogramCall(lowerer, expr);
   }
   if (bi.module === "perf_hooks" && bi.member === "createSlidingWindowHistogram") {
     return lowerCreateSlidingWindowHistogramCall(lowerer, expr);

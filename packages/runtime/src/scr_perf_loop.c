@@ -124,6 +124,10 @@ double scr_perf_idle_time(void) {
 #define SCR_HDR_SUB_BUCKET_HALF (1 << SCR_HDR_SUB_BUCKET_HALF_MAG) /* 1024 */
 #define SCR_HDR_SUB_BUCKET_COUNT (SCR_HDR_SUB_BUCKET_HALF * 2)     /* 2048 */
 #define SCR_HDR_SUB_BUCKET_MASK ((int64_t)SCR_HDR_SUB_BUCKET_COUNT - 1)
+#define SCR_HDR_UNIT_MAGNITUDE 9
+#define SCR_HDR_LOWEST 1000
+#define SCR_HDR_FIGURES 3
+#define SCR_HDR_BUCKET_MASK (((int64_t)SCR_HDR_SUB_BUCKET_COUNT - 1) << SCR_HDR_UNIT_MAGNITUDE)
 
 typedef struct {
   int64_t *counts; /* owned, grown on demand */
@@ -137,17 +141,21 @@ typedef struct {
   double timer;      /* the sampling interval's handle while enabled, else 0 */
   ScrClosure *tick;  /* owned: the sampling callback, identifies this histogram */
   bool enabled;
+  double *view_key;
+  int64_t *view_value;
+  size_t view_len;
+  size_t view_cap;
   size_t rc; /* the handle box and, while enabled, the sampling timer */
 } ScrEld;
 
 static int scr_hdr_bucket_index(int64_t value) {
-  int pow2ceiling = 64 - __builtin_clzll((uint64_t)(value | SCR_HDR_SUB_BUCKET_MASK));
-  return pow2ceiling - (SCR_HDR_SUB_BUCKET_HALF_MAG + 1);
+  int pow2ceiling = 64 - __builtin_clzll((uint64_t)(value | SCR_HDR_BUCKET_MASK));
+  return pow2ceiling - SCR_HDR_UNIT_MAGNITUDE - (SCR_HDR_SUB_BUCKET_HALF_MAG + 1);
 }
 
 static size_t scr_hdr_counts_index(int64_t value) {
   int bucket = scr_hdr_bucket_index(value);
-  int64_t sub = value >> bucket;
+  int64_t sub = value >> (bucket + SCR_HDR_UNIT_MAGNITUDE);
   return (size_t)(((int64_t)(bucket + 1) << SCR_HDR_SUB_BUCKET_HALF_MAG) + (sub - SCR_HDR_SUB_BUCKET_HALF));
 }
 
@@ -158,20 +166,36 @@ static int64_t scr_hdr_value_at_index(size_t index) {
     sub -= SCR_HDR_SUB_BUCKET_HALF;
     bucket = 0;
   }
-  return sub << bucket;
+  return sub << (bucket + SCR_HDR_UNIT_MAGNITUDE);
 }
 
 static int64_t scr_hdr_range_size(int64_t value) {
   int bucket = scr_hdr_bucket_index(value);
-  int64_t sub = value >> bucket;
+  int64_t sub = value >> (bucket + SCR_HDR_UNIT_MAGNITUDE);
   int adjusted = sub >= SCR_HDR_SUB_BUCKET_COUNT ? bucket + 1 : bucket;
-  return (int64_t)1 << adjusted;
+  return (int64_t)1 << (adjusted + SCR_HDR_UNIT_MAGNITUDE);
 }
 
 static int64_t scr_hdr_lowest_equivalent(int64_t value) {
   int bucket = scr_hdr_bucket_index(value);
-  int64_t sub = value >> bucket;
-  return sub << bucket;
+  int64_t sub = value >> (bucket + SCR_HDR_UNIT_MAGNITUDE);
+  return sub << (bucket + SCR_HDR_UNIT_MAGNITUDE);
+}
+
+/* The counts array length the event-loop histogram's layout implies, so its
+ * export names the same buckets Node's hdr_histogram has. */
+static int64_t scr_hdr_counts_len(void) {
+  int64_t smallest_untrackable = ((int64_t)SCR_HDR_SUB_BUCKET_COUNT) << SCR_HDR_UNIT_MAGNITUDE;
+  int64_t buckets = 1;
+  while (smallest_untrackable <= INT64_MAX) {
+    if (smallest_untrackable > INT64_MAX / 2) {
+      buckets++;
+      break;
+    }
+    smallest_untrackable <<= 1;
+    buckets++;
+  }
+  return (buckets + 1) * (int64_t)SCR_HDR_SUB_BUCKET_HALF;
 }
 
 static int64_t scr_hdr_highest_equivalent(int64_t value) {
@@ -198,8 +222,8 @@ static void scr_eld_record(ScrEld *h, int64_t value) {
   if (value < 0) return;
   size_t index = scr_hdr_counts_index(value);
   if (index >= h->counts_len) {
-    size_t len = h->counts_len ? h->counts_len : SCR_HDR_SUB_BUCKET_COUNT;
-    while (len <= index) len *= 2;
+    size_t len = (size_t)scr_hdr_counts_len();
+    if (index >= len) return;
     int64_t *grown = realloc(h->counts, len * sizeof(int64_t));
     if (grown == NULL) return;
     for (size_t i = h->counts_len; i < len; i++) grown[i] = 0;
@@ -258,6 +282,8 @@ static void scr_eld_free(ScrEld *h) {
   scr_eld_registry_remove(h);
   scr_closure_release(h->tick);
   free(h->counts);
+  free(h->view_key);
+  free(h->view_value);
   free(h);
 }
 
@@ -502,6 +528,7 @@ typedef struct {
   int64_t exceeds;    /* records above highest */
   int64_t lowest;
   int64_t highest;
+  int32_t figures;
   int32_t unit_magnitude;
   int32_t sub_bucket_half_count_magnitude;
   int32_t sub_bucket_half_count;
@@ -659,6 +686,7 @@ static bool scr_histo_config(ScrHisto *h, int64_t lowest, int64_t highest, int f
   h->counts_len = counts_len;
   h->lowest = lowest;
   h->highest = highest;
+  h->figures = figures;
   h->min_value = INT64_MAX;
   return true;
 }
@@ -1356,11 +1384,11 @@ static ScrHisto *scr_histo_lookup(ScrDyn *handle, ScrHisto *tmp) {
     tmp->total = eld->total;
     tmp->min_value = eld->min_value;
     tmp->max_value = eld->max_value;
-    tmp->unit_magnitude = 0;
+    tmp->unit_magnitude = SCR_HDR_UNIT_MAGNITUDE;
     tmp->sub_bucket_half_count_magnitude = SCR_HDR_SUB_BUCKET_HALF_MAG;
     tmp->sub_bucket_half_count = SCR_HDR_SUB_BUCKET_HALF;
     tmp->sub_bucket_count = SCR_HDR_SUB_BUCKET_COUNT;
-    tmp->sub_bucket_mask = SCR_HDR_SUB_BUCKET_MASK;
+    tmp->sub_bucket_mask = SCR_HDR_BUCKET_MASK;
     tmp->highest = INT64_MAX;
     return tmp;
   }
@@ -1598,8 +1626,7 @@ double scr_histo_mann_whitney_p(ScrDyn *handle, ScrDyn *other_handle) {
 /* hdr_iter_percentile's ticks: the percentile thresholds 0, 50, 75, ...,
  * each emitted once the running cumulative reaches it, and 100 for the
  * last recorded bucket (or for an empty histogram). */
-double scr_histo_percentiles_count(ScrDyn *handle) {
-  ScrHisto *h = scr_histo_of(handle);
+static double scr_histo_percentiles_count_v(ScrHisto *h) {
   if (h == NULL) return 0;
   scr_histo_clear_view(h);
   if (h->total == 0) {
@@ -1629,20 +1656,17 @@ double scr_histo_percentiles_count(ScrDyn *handle) {
   return (double)h->view_len;
 }
 
-double scr_histo_percentiles_key(ScrDyn *handle, double index) {
-  ScrHisto *h = scr_histo_of(handle);
+static double scr_histo_percentiles_key_v(ScrHisto *h, double index) {
   if (h == NULL || index < 0 || (size_t)index >= h->view_len) return 0;
   return h->view_key[(size_t)index];
 }
 
-double scr_histo_percentiles_value(ScrDyn *handle, double index) {
-  ScrHisto *h = scr_histo_of(handle);
+static double scr_histo_percentiles_value_v(ScrHisto *h, double index) {
   if (h == NULL || index < 0 || (size_t)index >= h->view_len) return 0;
   return (double)h->view_value[(size_t)index];
 }
 
-ScrBigInt *scr_histo_percentiles_value_big(ScrDyn *handle, double index) {
-  ScrHisto *h = scr_histo_of(handle);
+static ScrBigInt *scr_histo_percentiles_value_big_v(ScrHisto *h, double index) {
   if (h == NULL || index < 0 || (size_t)index >= h->view_len) return scr_bigint_from_i64(0);
   return scr_bigint_from_i64(h->view_value[(size_t)index]);
 }
@@ -1683,14 +1707,13 @@ static bool scr_histo_iter_peek_past(const ScrHistoIter *it, int64_t bound) {
 }
 
 /* hdr_iter_linear_init/hdr_iter_next with Node's step arithmetic. */
-double scr_histo_linear_view(ScrDyn *handle, ScrDyn *step_arg) {
+static double scr_histo_linear_view_v(ScrHisto *h, ScrDyn *step_arg) {
   if (step_arg == NULL || step_arg->kind != SCR_DYN_NUM) {
     scr_dyn_arg_type_fail("stepSize", "of type number", step_arg);
     return 0;
   }
   if (!scr_histo_integer_ok(step_arg->v.num, "stepSize", 1, 9007199254740991.0)) return 0;
   int64_t step = (int64_t)step_arg->v.num;
-  ScrHisto *h = scr_histo_of(handle);
   if (h == NULL) return 0;
   scr_histo_clear_view(h);
   ScrHistoIter it = {h, -1, 0, 0, 0, 0};
@@ -1747,7 +1770,7 @@ double scr_histo_linear_view(ScrDyn *handle, ScrDyn *step_arg) {
 
 /* hdr_iter_log_init/hdr_iter_next. Node multiplies by the base truncated to
  * an integer, so a fractional base grows by its integer part. */
-double scr_histo_log_view(ScrDyn *handle, ScrDyn *first_arg, ScrDyn *base_arg) {
+static double scr_histo_log_view_v(ScrHisto *h, ScrDyn *first_arg, ScrDyn *base_arg) {
   if (first_arg == NULL || first_arg->kind != SCR_DYN_NUM) {
     scr_dyn_arg_type_fail("firstBucket", "of type number", first_arg);
     return 0;
@@ -1771,7 +1794,6 @@ double scr_histo_log_view(ScrDyn *handle, ScrDyn *first_arg, ScrDyn *base_arg) {
     }
     int64_t first = (int64_t)first_arg->v.num;
     int64_t growth = (isfinite(base) && base < 9223372036854775807.0) ? (int64_t)base : 1;
-    ScrHisto *h = scr_histo_of(handle);
     if (h == NULL) return 0;
     scr_histo_clear_view(h);
     if (growth <= 1) return 0;
@@ -1810,8 +1832,7 @@ static int scr_histo_sort_double(const void *a, const void *b) {
  * one pass. The map keys are the requested percentiles in ascending order;
  * an empty histogram answers each target count (Node's iterator never
  * overwrites them), which is 1 for every percentile. */
-double scr_histo_percentiles_at_view(ScrDyn *handle, ScrDyn *list) {
-  ScrHisto *h = scr_histo_of(handle);
+static double scr_histo_percentiles_at_view_v(ScrHisto *h, ScrDyn *list) {
   ScrDyn *materialized = NULL; /* +1 when the argument is a typed reference */
   const ScrDyn *array = list;
   size_t length;
@@ -2908,4 +2929,373 @@ double scr_histo_percentile_ci(ScrDyn *handle, double percentile, double confide
                               : scr_histo_percentile_i64(h, upper_pct);
     return which == 0 ? (double)value : which == 1 ? (double)lower_value : (double)upper_value;
   }
+}
+
+/* The layout a view read describes: createHistogram's own histogram, or the
+ * event-loop histogram's counts seen through that layout type (its view
+ * arrays live in its own struct, and are handed back by
+ * scr_histo_view_back). */
+static ScrHisto *scr_histo_view_of(const ScrDyn *handle, ScrHisto *scratch) {
+  ScrEld *eld = scr_eld_of(handle);
+  if (eld == NULL) return scr_histo_of(handle);
+  int64_t layout_len = scr_hdr_counts_len();
+  *scratch = (ScrHisto){0};
+  scratch->counts = eld->counts;
+  scratch->counts_len = (int64_t)eld->counts_len < layout_len ? (int64_t)eld->counts_len : layout_len;
+  scratch->total = eld->total;
+  scratch->min_value = eld->min_value;
+  scratch->max_value = eld->max_value;
+  scratch->lowest = SCR_HDR_LOWEST;
+  scratch->highest = INT64_MAX;
+  scratch->figures = SCR_HDR_FIGURES;
+  scratch->unit_magnitude = SCR_HDR_UNIT_MAGNITUDE;
+  scratch->sub_bucket_half_count_magnitude = SCR_HDR_SUB_BUCKET_HALF_MAG;
+  scratch->sub_bucket_count = SCR_HDR_SUB_BUCKET_COUNT;
+  scratch->sub_bucket_half_count = SCR_HDR_SUB_BUCKET_HALF;
+  scratch->sub_bucket_mask = SCR_HDR_BUCKET_MASK;
+  scratch->view_key = eld->view_key;
+  scratch->view_value = eld->view_value;
+  scratch->view_len = eld->view_len;
+  scratch->view_cap = eld->view_cap;
+  return scratch;
+}
+
+static void scr_histo_view_back(const ScrDyn *handle, ScrHisto *scratch) {
+  ScrEld *eld = scr_eld_of(handle);
+  if (eld == NULL) return;
+  eld->view_key = scratch->view_key;
+  eld->view_value = scratch->view_value;
+  eld->view_len = scratch->view_len;
+  eld->view_cap = scratch->view_cap;
+}
+
+double scr_histo_percentiles_count(ScrDyn *handle) {
+  ScrHisto scratch;
+  ScrHisto *h = scr_histo_view_of(handle, &scratch);
+  double result = scr_histo_percentiles_count_v(h);
+  scr_histo_view_back(handle, &scratch);
+  return result;
+}
+
+double scr_histo_percentiles_key(ScrDyn *handle, double index) {
+  ScrHisto scratch;
+  ScrHisto *h = scr_histo_view_of(handle, &scratch);
+  double result = scr_histo_percentiles_key_v(h, index);
+  scr_histo_view_back(handle, &scratch);
+  return result;
+}
+
+double scr_histo_percentiles_value(ScrDyn *handle, double index) {
+  ScrHisto scratch;
+  ScrHisto *h = scr_histo_view_of(handle, &scratch);
+  double result = scr_histo_percentiles_value_v(h, index);
+  scr_histo_view_back(handle, &scratch);
+  return result;
+}
+
+ScrBigInt *scr_histo_percentiles_value_big(ScrDyn *handle, double index) {
+  ScrHisto scratch;
+  ScrHisto *h = scr_histo_view_of(handle, &scratch);
+  ScrBigInt *result = scr_histo_percentiles_value_big_v(h, index);
+  scr_histo_view_back(handle, &scratch);
+  return result;
+}
+
+double scr_histo_linear_view(ScrDyn *handle, ScrDyn *step_arg) {
+  ScrHisto scratch;
+  ScrHisto *h = scr_histo_view_of(handle, &scratch);
+  double result = scr_histo_linear_view_v(h, step_arg);
+  scr_histo_view_back(handle, &scratch);
+  return result;
+}
+
+double scr_histo_log_view(ScrDyn *handle, ScrDyn *first_arg, ScrDyn *base_arg) {
+  ScrHisto scratch;
+  ScrHisto *h = scr_histo_view_of(handle, &scratch);
+  double result = scr_histo_log_view_v(h, first_arg, base_arg);
+  scr_histo_view_back(handle, &scratch);
+  return result;
+}
+
+double scr_histo_percentiles_at_view(ScrDyn *handle, ScrDyn *list) {
+  ScrHisto scratch;
+  ScrHisto *h = scr_histo_view_of(handle, &scratch);
+  double result = scr_histo_percentiles_at_view_v(h, list);
+  scr_histo_view_back(handle, &scratch);
+  return result;
+}
+
+typedef struct {
+  unsigned char *data;
+  size_t len, cap;
+} ScrHistoOut;
+
+static void scr_histo_out_bytes(ScrHistoOut *o, const unsigned char *bytes, size_t count) {
+  if (o->len + count > o->cap) {
+    size_t cap = o->cap ? o->cap : 64;
+    while (cap < o->len + count) cap *= 2;
+    unsigned char *grown = realloc(o->data, cap);
+    if (grown == NULL) scr_trap("scriptc: out of memory\n");
+    o->data = grown;
+    o->cap = cap;
+  }
+  memcpy(o->data + o->len, bytes, count);
+  o->len += count;
+}
+
+static void scr_histo_out_uint(ScrHistoOut *o, unsigned char major, uint64_t value) {
+  unsigned char head[9];
+  size_t count;
+  if (value < 24) {
+    head[0] = (unsigned char)(major << 5 | value);
+    count = 1;
+  } else if (value <= 0xff) {
+    head[0] = (unsigned char)(major << 5 | 24);
+    head[1] = (unsigned char)value;
+    count = 2;
+  } else if (value <= 0xffff) {
+    head[0] = (unsigned char)(major << 5 | 25);
+    head[1] = (unsigned char)(value >> 8);
+    head[2] = (unsigned char)value;
+    count = 3;
+  } else if (value <= 0xffffffffu) {
+    head[0] = (unsigned char)(major << 5 | 26);
+    head[1] = (unsigned char)(value >> 24);
+    head[2] = (unsigned char)(value >> 16);
+    head[3] = (unsigned char)(value >> 8);
+    head[4] = (unsigned char)value;
+    count = 5;
+  } else {
+    head[0] = (unsigned char)(major << 5 | 27);
+    for (int i = 0; i < 8; i++) head[1 + i] = (unsigned char)(value >> (56 - 8 * i));
+    count = 9;
+  }
+  scr_histo_out_bytes(o, head, count);
+}
+
+/* Node's 11-entry CBOR map of a histogram's layout (version, lowest,
+ * highest, figures, total, min, max, a reserved zero, the float 1.0, the
+ * counts length) and its non-zero buckets as delta/count pairs (+1); the
+ * declared length is the layout's, while the pairs cover the buckets the
+ * values actually occupy. */
+static ScrBytes *scr_histo_emit(const ScrHisto *h, int64_t declared_len) {
+  ScrHistoOut o = {0};
+  scr_histo_out_uint(&o, 5, 11);
+  scr_histo_out_uint(&o, 0, 0);
+  scr_histo_out_uint(&o, 0, 1);
+  scr_histo_out_uint(&o, 0, 1);
+  scr_histo_out_uint(&o, 0, (uint64_t)h->lowest);
+  scr_histo_out_uint(&o, 0, 2);
+  scr_histo_out_uint(&o, 0, (uint64_t)h->highest);
+  scr_histo_out_uint(&o, 0, 3);
+  scr_histo_out_uint(&o, 0, (uint64_t)h->figures);
+  scr_histo_out_uint(&o, 0, 4);
+  scr_histo_out_uint(&o, 0, (uint64_t)h->total);
+  scr_histo_out_uint(&o, 0, 5);
+  scr_histo_out_uint(&o, 0, (uint64_t)h->min_value);
+  scr_histo_out_uint(&o, 0, 6);
+  scr_histo_out_uint(&o, 0, (uint64_t)h->max_value);
+  scr_histo_out_uint(&o, 0, 7);
+  scr_histo_out_uint(&o, 0, 0);
+  scr_histo_out_uint(&o, 0, 8);
+  static const unsigned char one[] = {0xfb, 0x3f, 0xf0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+  scr_histo_out_bytes(&o, one, sizeof one);
+  scr_histo_out_uint(&o, 0, 9);
+  scr_histo_out_uint(&o, 0, (uint64_t)declared_len);
+  scr_histo_out_uint(&o, 0, 10);
+  size_t pairs = 0;
+  for (int64_t i = 0; i < h->counts_len; i++)
+    if (h->counts[i] != 0) pairs++;
+  scr_histo_out_uint(&o, 4, (uint64_t)(pairs * 2));
+  int64_t previous = 0;
+  for (int64_t i = 0; i < h->counts_len; i++) {
+    if (h->counts[i] == 0) continue;
+    scr_histo_out_uint(&o, 0, (uint64_t)(i - previous));
+    scr_histo_out_uint(&o, 0, (uint64_t)h->counts[i]);
+    previous = i;
+  }
+  return scr_bytes_take_data(o.data, o.len);
+}
+
+/* histogram.export(): the bytes above for either histogram class, or NULL
+ * with an exception pending. The event-loop histogram names its layout's
+ * whole bucket array even before its first sample allocates it. */
+ScrBytes *scr_histo_export(ScrDyn *handle) {
+  ScrHisto scratch;
+  ScrHisto *h = scr_histo_view_of(handle, &scratch);
+  if (h == NULL) return NULL;
+  int64_t declared_len = scr_eld_of(handle) != NULL ? scr_hdr_counts_len() : h->counts_len;
+  return scr_histo_emit(h, declared_len);
+}
+
+/* The reader's cursor over the exported bytes. */
+typedef struct {
+  const unsigned char *data;
+  size_t len, at;
+} ScrHistoIn;
+
+static bool scr_histo_in_read(ScrHistoIn *in, size_t count, const unsigned char **bytes) {
+  if (in->at + count > in->len) return false;
+  *bytes = in->data + in->at;
+  in->at += count;
+  return true;
+}
+
+static bool scr_histo_in_uint(ScrHistoIn *in, uint64_t *value) {
+  const unsigned char *p;
+  if (!scr_histo_in_read(in, 1, &p)) return false;
+  unsigned char major = (unsigned char)(p[0] >> 5);
+  unsigned char info = (unsigned char)(p[0] & 0x1f);
+  if (major != 0) return false;
+  if (info < 24) {
+    *value = info;
+    return true;
+  }
+  size_t extra = info == 24 ? 1 : info == 25 ? 2 : info == 26 ? 4 : info == 27 ? 8 : 0;
+  if (extra == 0) return false;
+  if (!scr_histo_in_read(in, extra, &p)) return false;
+  uint64_t out = 0;
+  for (size_t i = 0; i < extra; i++) out = (out << 8) | p[i];
+  *value = out;
+  return true;
+}
+
+/* The length argument that follows a CBOR head with a 24/25/26/27 info
+ * field, read as the unsigned integer it is. */
+static bool scr_histo_in_arg(ScrHistoIn *in, unsigned char info, uint64_t *value) {
+  const unsigned char *p;
+  if (info < 24) {
+    *value = info;
+    return true;
+  }
+  size_t extra = info == 24 ? 1 : info == 25 ? 2 : info == 26 ? 4 : info == 27 ? 8 : 0;
+  if (extra == 0 || !scr_histo_in_read(in, extra, &p)) return false;
+  uint64_t out = 0;
+  for (size_t i = 0; i < extra; i++) out = (out << 8) | p[i];
+  *value = out;
+  return true;
+}
+
+static bool scr_histo_in_array(ScrHistoIn *in, uint64_t *length) {
+  const unsigned char *p;
+  if (!scr_histo_in_read(in, 1, &p)) return false;
+  if ((p[0] >> 5) != 4) return false;
+  return scr_histo_in_arg(in, (unsigned char)(p[0] & 0x1f), length);
+}
+
+static bool scr_histo_in_skip(ScrHistoIn *in) {
+  const unsigned char *p;
+  if (!scr_histo_in_read(in, 1, &p)) return false;
+  unsigned char major = (unsigned char)(p[0] >> 5);
+  unsigned char info = (unsigned char)(p[0] & 0x1f);
+  if (major == 7) {
+    size_t extra = info == 24 ? 1 : info == 25 ? 2 : info == 26 ? 4 : info == 27 ? 8 : 0;
+    if (info < 24) return true;
+    return scr_histo_in_read(in, extra, &p);
+  }
+  uint64_t length = 0;
+  if (major == 4) {
+    if (!scr_histo_in_arg(in, info, &length)) return false;
+    for (uint64_t i = 0; i < length; i++)
+      if (!scr_histo_in_skip(in)) return false;
+    return true;
+  }
+  if (major != 2 && major != 3) return false;
+  if (!scr_histo_in_arg(in, info, &length)) return false;
+  return scr_histo_in_read(in, (size_t)length, &p);
+}
+
+static void scr_histo_throw_invalid(void) {
+  static const char message[] = "Invalid histogram export data";
+  scr_throw_error_msg_code(SCR_ERR_TYPE, message, sizeof message - 1, "ERR_INVALID_ARG_VALUE");
+}
+
+/* perf_hooks.importHistogram(data): a RecordableHistogram over the exported
+ * state (+1), or NULL with Node's ERR_INVALID_ARG_TYPE for an argument that
+ * is not a Uint8Array and its ERR_INVALID_ARG_VALUE for bytes that are not
+ * a histogram export. */
+ScrDyn *scr_histo_import(const ScrDyn *data) {
+  if (data == NULL || data->kind != SCR_DYN_BYTES || data->v.bytes->elem != SCR_BYTES_U8 ||
+      data->v.bytes->is_data_view) {
+    scr_dyn_arg_type_fail("data", "an instance of Uint8Array", data);
+    return NULL;
+  }
+  scr_histo_install();
+  ScrBytes *view = scr_bytes_buffer_source(data);
+  if (view == NULL) return NULL;
+  ScrHistoIn in = {view->data, (size_t)view->len, 0};
+  uint64_t field[11] = {0};
+  bool seen[11] = {false};
+  int64_t *pair_index = NULL;
+  int64_t *pair_count = NULL;
+  size_t pairs_len = 0;
+  ScrHisto *h = NULL;
+  const unsigned char *p;
+  if (!scr_histo_in_read(&in, 1, &p) || p[0] != 0xab) goto invalid;
+  for (int entry = 0; entry < 11; entry++) {
+    uint64_t key = 0;
+    if (!scr_histo_in_uint(&in, &key) || key > 10 || seen[key]) goto invalid;
+    seen[key] = true;
+    if (key == 10) {
+      uint64_t length = 0;
+      if (!scr_histo_in_array(&in, &length) || length % 2 != 0) goto invalid;
+      pairs_len = (size_t)(length / 2);
+      pair_index = malloc((pairs_len ? pairs_len : 1) * sizeof *pair_index);
+      pair_count = malloc((pairs_len ? pairs_len : 1) * sizeof *pair_count);
+      if (pair_index == NULL || pair_count == NULL) goto invalid;
+      for (size_t i = 0; i < pairs_len; i++) {
+        uint64_t index = 0, count = 0;
+        if (!scr_histo_in_uint(&in, &index) || !scr_histo_in_uint(&in, &count)) goto invalid;
+        pair_index[i] = (int64_t)index;
+        pair_count[i] = (int64_t)count;
+      }
+    } else if (key == 8) {
+      if (!scr_histo_in_skip(&in)) goto invalid;
+    } else {
+      if (!scr_histo_in_uint(&in, &field[key])) goto invalid;
+    }
+  }
+  if (!seen[0] || !seen[1] || !seen[2] || !seen[3] || !seen[9]) goto invalid;
+  if (field[0] != 1) goto invalid;
+  if (field[1] < 1 || field[1] > (uint64_t)INT64_MAX) goto invalid;
+  if (field[2] < 1 || field[2] > (uint64_t)INT64_MAX) goto invalid;
+  if (field[3] < 1 || field[3] > 5) goto invalid;
+  h = calloc(1, sizeof *h);
+  if (h == NULL) {
+    static const char message[] = "scriptc: out of memory";
+    scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "ERR_MEMORY_ALLOCATION_FAILED");
+    goto done;
+  }
+  if (!scr_histo_config(h, (int64_t)field[1], (int64_t)field[2], (int)field[3])) goto invalid;
+  if (field[9] != (uint64_t)h->counts_len) goto invalid;
+  int64_t index = 0;
+  for (size_t i = 0; i < pairs_len; i++) {
+    index += pair_index[i];
+    if (index < 0 || index >= h->counts_len) goto invalid;
+    h->counts[index] = pair_count[i];
+  }
+  h->total = (int64_t)field[4];
+  h->min_value = (int64_t)field[5];
+  h->max_value = (int64_t)field[6];
+  h->rc = 1;
+  ScrDyn *box = scr_dyn_new_handle(h, SCR_DYNH_HISTOGRAM);
+  if (box == NULL) {
+    scr_histo_free(h);
+    h = NULL;
+    goto done;
+  }
+  scr_histo_release_v(h);
+  h = NULL;
+  free(pair_index);
+  free(pair_count);
+  scr_bytes_release(view);
+  return box;
+invalid:
+  if (h != NULL) scr_histo_free(h);
+  scr_histo_throw_invalid();
+done:
+  free(pair_index);
+  free(pair_count);
+  scr_bytes_release(view);
+  return NULL;
 }

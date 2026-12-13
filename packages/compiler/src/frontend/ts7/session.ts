@@ -308,7 +308,16 @@ export class Ts7Session {
     // A 7.1 server keeps the latest snapshot as the next update's base
     // (snapshot71), which releases it after deriving from it.
     if (this.ts71 && snapshot === this.latest) return;
-    this.binary("release", JSON.stringify({ snapshot: snapshot.id }));
+    try {
+      this.binary("release", JSON.stringify({ snapshot: snapshot.id }));
+    } catch (error) {
+      // The release is advisory server-side bookkeeping: a server process
+      // that already exited dropped the snapshot with its whole state, so
+      // teardown over a crashed server is not a compile failure — whatever
+      // shape the failure takes (end of stream, broken pipe, closed client).
+      if (this.rpc.serverExited()) return;
+      throw error;
+    }
   }
 
   getTimingInfo(): Ts7TimingInfo {

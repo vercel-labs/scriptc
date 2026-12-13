@@ -116,6 +116,19 @@ await awaited("rejects-not-promise", () => ar(() => 5));
 await awaited("rejects-not-callback", () => ar(5));
 const stalled = ar({ then() {}, catch() {} }, { message: "kept only by the reaction" });
 void stalled;
+const proxyThen = {
+  then: new Proxy(
+    (_res: unknown, rej: (error: unknown) => void) => rej(new TypeError("proxy-then")),
+    {
+      apply(target, thisArg, argArray) {
+        console.log("proxy-then-this", thisArg === proxyThen);
+        return Reflect.apply(target, thisArg, argArray);
+      },
+    },
+  ),
+  catch() {},
+};
+await awaited("rejects-proxy-then", () => ar(proxyThen, { name: "TypeError", message: "proxy-then" }));
 const proxyCallback = new Proxy(async () => { throw new Error("later"); }, {});
 await awaited("rejects-proxy-callback", () => ar(proxyCallback));
 const ticks: string[] = [];

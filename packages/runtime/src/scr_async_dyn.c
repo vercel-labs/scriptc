@@ -3421,7 +3421,7 @@ ScrDyn *scr_dyn_thenable_function(const ScrDyn *value, const ScrDyn *reader) {
   } else {
     then = scr_dyn_obj_read(value, "then", 4);
   }
-  if (then && then->kind == SCR_DYN_FUNC) return then;
+  if (then && scr_dyn_is_callable(then)) return then;
   scr_dyn_release(then);
   return NULL;
 }

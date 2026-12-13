@@ -331,6 +331,8 @@ describe(`llvm differential corpus (${files.length} programs, ${optimizationMode
     { retry: 1, timeout: CASE_TIMEOUT_MS },
     async ([rel, file], { skip }) => {
       if (deferred(rel)) skip();
+      // Same deferral as differential.test.ts (see DEFERRED_CORPUS there).
+      if (rel === "port-post-closed-cross-thread-bound.mjs") skip();
       // Programs that call into Node need a libnode pack (libnode.ts).
       if (requiresLibnode(file) && libnodePack() === null) skip();
       if (requiresIcu(file) && !icuAvailable()) skip();

@@ -3947,7 +3947,7 @@ export class ClassDynamicDispatch {
           if (prototype) {
             existingInit.value = {
               kind: "libCall",
-              fn: "dyn.objCreate",
+              fn: "dyn.objCreateClass",
               args: [prototype],
               type: DYN,
               loc: existingInit.loc,
@@ -4012,7 +4012,7 @@ export class ClassDynamicDispatch {
         className,
         field: PROPERTY_BAG,
         value: prototype
-          ? { kind: "libCall", fn: "dyn.objCreate", args: [prototype], type: DYN, loc }
+          ? { kind: "libCall", fn: "dyn.objCreateClass", args: [prototype], type: DYN, loc }
           : { kind: "dynObjLit", fields: [], type: DYN, loc },
         loc,
       };

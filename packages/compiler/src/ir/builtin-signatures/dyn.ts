@@ -436,6 +436,7 @@ export const dynSignatures = defineLibFnSignatures({
   "dyn.bagCreateField": { argTypes: [DYN, STRING], result: BOOL },
   "dyn.bagSet": { argTypes: [DYN, STRING, DYN, DYN], result: VOID },
   "dyn.objCreate": { argTypes: [DYN], result: DYN },
+  "dyn.objCreateClass": { argTypes: [DYN], result: DYN },
   // Names a compiled class's prototype object (args[0]) after the class
   // (args[1]) for util.inspect.
   "dyn.nameClassPrototype": { argTypes: [DYN, STRING], result: VOID },

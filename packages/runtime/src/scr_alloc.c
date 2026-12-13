@@ -3133,8 +3133,12 @@ size_t scr_mem_block_size(const void *p) {
 
 void *scr_mem_realloc(void *p, size_t n) {
   if (!p) return scr_mem_alloc(n);
-  /* A large window block stays in the window. */
-  uintptr_t w = (uintptr_t)scr_sa_window, woff = (uintptr_t)p - w;
+  /* A large window block stays in the window. The window's start is published
+   * by an atomic store, so it is read atomically here too: a plain read of it
+   * races with the thread that reserves the window (ThreadSanitizer reports it
+   * in the region test's worker threads), and the acquire also orders the
+   * chunk count and the class tables the reservation writes first. */
+  uintptr_t w = (uintptr_t)__atomic_load_n(&scr_sa_window, __ATOMIC_ACQUIRE), woff = (uintptr_t)p - w;
   if (w && woff < (uintptr_t)scr_sa_window_chunks << SCR_SA_CHUNK_SHIFT &&
       (scr_sa_chunks[woff >> SCR_SA_CHUNK_SHIFT] & SCR_SA_LARGE_TAG))
     return scr_mem_realloc_ref(p, n);
@@ -3146,8 +3150,7 @@ void *scr_mem_realloc(void *p, size_t n) {
 #ifdef SCR_WORKERS
   else if ((have = scr_sa_foreign_size(p)) != 0) {
     /* Another arena's block: move it into this thread's allocator. */
-  } else if (scr_sa_window && (uintptr_t)p - (uintptr_t)scr_sa_window <
-                                  (uintptr_t)scr_sa_window_chunks << SCR_SA_CHUNK_SHIFT) {
+  } else if (w && (uintptr_t)p - w < (uintptr_t)scr_sa_window_chunks << SCR_SA_CHUNK_SHIFT) {
     /* A block that went back with a discarded worker's memory. */
     have = 0;
   }

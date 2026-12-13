@@ -1305,6 +1305,7 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "dyn.packPushSpreadIter",
   "dyn.assignAll",
   "dyn.objCreate",
+  "dyn.objCreateClass",
   "dyn.objCreateWithProperties",
   "dyn.getPrototype",
   "dyn.classTestPrototype",

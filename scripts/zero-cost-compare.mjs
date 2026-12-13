@@ -377,6 +377,8 @@ export const DYNAMIC_TIER_PREFIXES = [
   "scr_dyn_handle_props",
   // Object.isExtensible/Object.isSealed of a value typed dynamically.
   "scr_dyn_integrity",
+  // for-of over a checked-dynamic array stepped by index.
+  "scr_dyn_array_iter",
 ];
 
 /** Symbols under those prefixes that typed binaries reach today through a

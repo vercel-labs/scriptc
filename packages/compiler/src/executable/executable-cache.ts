@@ -24,7 +24,12 @@ import {
 } from "../backend/native/contracts.js";
 import { runtimeSymbolOrderRequired } from "../backend/linker.js";
 import { optimizationKeyParts } from "../backend/optimization.js";
-import { type TargetCpu, cpuDispatchKeyParts, targetCpuKeyParts } from "../backend/target-cpu.js";
+import {
+  type TargetCpu,
+  cpuDispatchKeyParts,
+  targetCpuKeyParts,
+  wasmSimdKeyParts,
+} from "../backend/target-cpu.js";
 import { laneShapesFromEnvironment, laneShapesKeyParts } from "../ir/lane-plans.js";
 import { nativeBuildPartitions } from "../backend/native-codegen-core.js";
 import { privateSiblingPath } from "../backend/build-cache.js";
@@ -320,6 +325,8 @@ export interface EarlyExecutableCacheOptions {
   targetCpu?: TargetCpu;
   /** Omitted for builds without runtime CPU dispatch. */
   cpuDispatch?: true;
+  /** Omitted for a WASI module with its default SIMD128 target feature. */
+  wasmSimd?: false;
   /** Omitted without --profile-generate/--profile-use; otherwise the
    * pattern, or the digest of the profile's bytes. */
   profile?: string;
@@ -537,6 +544,7 @@ function cacheKey(options: EarlyExecutableCacheOptions): string {
     ...(options.exceptions === "rare" ? ["exceptions-rare"] : []),
     ...targetCpuKeyParts(options.targetCpu),
     ...cpuDispatchKeyParts(options.cpuDispatch),
+    ...wasmSimdKeyParts(options.wasmSimd),
     ...laneShapesKeyParts(laneShapesFromEnvironment()),
     ...(options.profile !== undefined ? [options.profile] : []),
     ...(options.functionLayout !== undefined ? [`layout:${options.functionLayout}`] : []),
@@ -599,6 +607,7 @@ function routeKey(options: Omit<EarlyExecutableRouteOptions, "nativeEnvironment"
   if (options.exceptions === "rare") hash.update("exceptions-rare\0");
   for (const part of targetCpuKeyParts(options.targetCpu)) hash.update(`${part}\0`);
   for (const part of cpuDispatchKeyParts(options.cpuDispatch)) hash.update(`${part}\0`);
+  for (const part of wasmSimdKeyParts(options.wasmSimd)) hash.update(`${part}\0`);
   for (const part of laneShapesKeyParts(laneShapesFromEnvironment())) hash.update(`${part}\0`);
   if (options.profile !== undefined) hash.update(`${options.profile}\0`);
   if (options.functionLayout !== undefined) hash.update(`layout:${options.functionLayout}\0`);

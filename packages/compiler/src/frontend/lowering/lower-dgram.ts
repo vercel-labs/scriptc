@@ -660,17 +660,9 @@ function lowerDnsModuleCall(
     // `all: true`. An inline callback then binds its parameters as
     // checked-dynamic values, whatever the overload the checker picked
     // says, and its body tests what actually arrived.
-    let runtimeOptions = false;
-    if (args.length === 3) {
-      let inner: ts.Expression = args[1]!;
-      while (ts.isParenthesizedExpression(inner) || ts.isAsExpression(inner))
-        inner = inner.expression;
-      runtimeOptions = lowerer.mapTypeOf(lowerer.typeOf(inner))?.kind === "dyn";
-    }
     let callbackNode: ts.Expression = last;
     while (ts.isParenthesizedExpression(callbackNode)) callbackNode = callbackNode.expression;
-    const dynCallback =
-      runtimeOptions && (ts.isArrowFunction(callbackNode) || ts.isFunctionExpression(callbackNode));
+    const dynCallback = ts.isArrowFunction(callbackNode) || ts.isFunctionExpression(callbackNode);
     const typed = dynCallback ? boolLit(false, loc) : callbackTakesPlaceholder(lowerer, last, loc);
     if (dynCallback) lowerer.dynParamLambdas.add(callbackNode);
     let cb: IrExpr;
@@ -696,8 +688,19 @@ function lowerDnsModuleCall(
         "the form is lookupService(address, port, callback)",
       );
     }
-    const typed = callbackTakesPlaceholder(lowerer, args[2]!, loc);
-    const cb = lowerDnsCallback(lowerer, args[2]!, "lookupService callbacks");
+    let serviceNode: ts.Expression = args[2]!;
+    while (ts.isParenthesizedExpression(serviceNode)) serviceNode = serviceNode.expression;
+    const serviceInline = ts.isArrowFunction(serviceNode) || ts.isFunctionExpression(serviceNode);
+    const typed = serviceInline
+      ? boolLit(false, loc)
+      : callbackTakesPlaceholder(lowerer, args[2]!, loc);
+    if (serviceInline) lowerer.dynParamLambdas.add(serviceNode);
+    let cb: IrExpr;
+    try {
+      cb = lowerDnsCallback(lowerer, args[2]!, "lookupService callbacks");
+    } finally {
+      if (serviceInline) lowerer.dynParamLambdas.delete(serviceNode);
+    }
     return {
       kind: "libCall",
       fn: "dns.lookupService",

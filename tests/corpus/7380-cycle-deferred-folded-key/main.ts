@@ -3,6 +3,8 @@
 // (both resolved from the constant's literal type). Nothing calls those
 // functions before the declaration ran, so they read the constant
 // normally once the other member's top level calls them.
+// The CommonJS module cannot change the order of the ES modules.
+import "./side.cjs";
 import { marked } from "./core.ts";
 import { describe, kind, mark } from "./util.ts";
 

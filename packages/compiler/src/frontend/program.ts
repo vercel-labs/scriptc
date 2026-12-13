@@ -4132,14 +4132,9 @@ function nestedBareRequiresOf7(sf: ts.SourceFile): ts.CallExpression[] {
   // including pathologically deep expression chains that must live to be
   // fenced by name, not crash a recursive visit.
   ts.walkPreorder(sf, (n) => {
-    if (
-      ts.isExpressionStatement(n) &&
-      !ts.isSourceFile(n.parent) &&
-      ts.isCallExpression(n.expression) &&
-      requireSpecOf7(n.expression) !== null
-    ) {
-      out.push(n.expression);
-    }
+    if (!ts.isExpressionStatement(n) || ts.isSourceFile(n.parent)) return;
+    const call = withoutParenthesesTypeWrappers(n.expression);
+    if (ts.isCallExpression(call) && requireSpecOf7(call) !== null) out.push(call);
   });
   return out;
 }
@@ -6953,8 +6948,8 @@ export interface CycleEarlyBinding {
  * observed before its declaration executes. `order` is the compiled module
  * order; `singleRoot` is false when more than one module graph root runs
  * (fork or worker entries), so a cycle can be entered at different
- * members. With one root and a purely ES-module graph the evaluation order
- * is static and the analysis is precise up to "user code may run": a
+ * members. With one root and no CommonJS entry into the ES modules the
+ * order is static and the analysis is precise up to "user code may run": a
  * binding needs its check when its declaration completes after some
  * top-level code that can call user functions and a deferred position
  * (function body, parameter default, instance field) references it, or
@@ -7030,13 +7025,22 @@ function computeCycleEarlyBindings7(
     for (const m of members) if (!index.has(m)) connect(m);
   }
   if (comps.length === 0) return [];
-  // The static evaluation order: Node's depth-first postorder from the
-  // entry over ES import edges. Known only for one root and a graph with
-  // no CommonJS module (a require() evaluates its target mid-body).
+  // Node evaluates static imports in depth-first postorder. A CommonJS
+  // dependency can change that order if require() enters an ES module
+  // mid-body. A loader made with createRequire can do that under another
+  // name, so its calls need not appear in requireEsmTargets.
   const position = new Map<ts.SourceFile, number>();
+  const mayRequireEsm = (): boolean =>
+    program.analysis.requireEsmTargets.size !== 0 ||
+    order.some((sf) =>
+      moduleSourceCandidates(program, sf).calls.some((call) =>
+        isCreateRequireBaseCall7(program, call),
+      ),
+    );
   if (
     singleRoot &&
-    !order.some((sf) => isCjsJsFile7(sf, program) || /\.c[jt]s$/.test(sf.fileName))
+    (!order.some((sf) => isCjsJsFile7(sf, program) || /\.c[jt]s$/.test(sf.fileName)) ||
+      !mayRequireEsm())
   ) {
     const seen = new Set<ts.SourceFile>();
     const visit = (sf: ts.SourceFile): void => {

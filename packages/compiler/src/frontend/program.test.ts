@@ -626,6 +626,31 @@ test.for([
     ["a"],
   ],
   [
+    // The require can enter the cycle at b before the static import reaches a.
+    {
+      "main.ts": 'import "./side.cjs"; import { show } from "./a.ts"; console.log(show());',
+      "side.cjs": 'if (true) (require("./b.ts"));',
+      "a.ts":
+        'import { get } from "./b.ts"; const key = "tag"; export function show() { return get()[key]; } export function value() { return 42; }',
+      "b.ts":
+        'import { value } from "./a.ts"; console.log(value()); export function get() { return { tag: value() }; }',
+    },
+    ["key"],
+  ],
+  [
+    // A renamed loader can start b before the static import reaches a.
+    {
+      "main.ts": 'import "./start.ts"; import { a } from "./a.ts"; console.log(a);',
+      "start.ts":
+        'import { createRequire } from "node:module"; import "./side.cjs"; const load = createRequire(import.meta.url); load("./b.ts");',
+      "side.cjs": "module.exports = 1;",
+      "a.ts":
+        'import { b } from "./b.ts"; export const a: number = b + 1; export function value() { return 42; }',
+      "b.ts": 'import { value } from "./a.ts"; export const b: number = value();',
+    },
+    ["b"],
+  ],
+  [
     // Declarations complete before any user code runs: nothing to check.
     {
       "main.ts": 'import { start } from "./a.ts"; console.log(start());',

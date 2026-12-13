@@ -253,6 +253,7 @@ const DYN_ASYNC_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   // buffer.resolveObjectURL rebuilds a Blob handle from a registration.
   "buffer.resolveObjectURL",
   "dc.chanBindStore",
+  "dc.chanBindStoreDyn",
   "dc.chanRunStores",
   "dc.chanUnbindStore",
   "util.callbackify",
@@ -283,6 +284,7 @@ const ASYNC_CONTEXT_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "ar.bindStatic",
   "ar.runInScope",
   "dc.chanBindStore",
+  "dc.chanBindStoreDyn",
   "dc.chanRunStores",
   // getTestContext() reads the test runner's entry in the same snapshot.
   "test.context",

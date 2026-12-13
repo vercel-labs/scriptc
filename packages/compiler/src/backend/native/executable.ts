@@ -267,7 +267,12 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unit((u) => u.opts.inspect || u.opts.assertIfErrorDyn === true, "scr_inspect.c"),
   unit((u) => u.opts.inspect, "scr_console_native.c"),
   unit(
-    (u) => u.opts.dynInvoke || u.opts.workers || u.nativeFetch || u.opts.nodeIsland === true,
+    (u) =>
+      u.opts.dynInvoke ||
+      u.opts.dc === true ||
+      u.opts.workers ||
+      u.nativeFetch ||
+      u.opts.nodeIsland === true,
     "scr_dyn_invoke.c",
   ),
   // Buffer.prototype methods called on checked-dynamic values.

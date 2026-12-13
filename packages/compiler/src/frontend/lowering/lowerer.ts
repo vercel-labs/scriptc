@@ -664,6 +664,7 @@ import {
   findMethodOn,
   findStaticOn,
   genericClassInstanceType,
+  sharedInstanceParameter,
   isSubclassOf,
   inHierarchy,
   overrideBelow,
@@ -1611,12 +1612,10 @@ export interface LowererMode {
    * on the comparison pass of a program whose first pass met a refusal that
    * involves a held constructor (held-constructors.ts). */
   untypedConstructors?: boolean;
-  /** The program classes whose class values the pass holds as
-   * checked-dynamic values (TypeMapperCtx.dynamicClassValue), by
-   * declaration. lowerToIr sets it on the comparison pass of a program
-   * whose pass refused a descendant's class value, with a constructor of
-   * other parameters, in a slot of its base's class value type
-   * (Lowerer.dynamicClassValueRequests). */
+  /** Checked-dynamic storage requested for a comparison pass. A class
+   * declaration marks its constructor values (TypeMapperCtx.dynamicClassValue).
+   * A generic parameter marks the binding shared by that family's instances
+   * (sharedInstanceParameter). */
   dynamicClassValues?: ReadonlySet<ts.Node>;
   /** End the pass where it asks for the next stream mode, because that
    * pass replaces its result outright (lowerToIrWithIslands sets this on
@@ -2309,7 +2308,8 @@ function lowerToIrWithIslands(
   //     takes other parameters. The emit runs with that class's values,
   //     and its ancestors', in checked-dynamic slots, where construction
   //     runs the constructor of the class the value holds, with the
-  //     arguments as written.
+  //     arguments as written. A generic parameter in the same set instead
+  //     unifies the family's instance layouts at its erased type.
   // A program whose errors all involve a held constructor compares that
   // representation alone first: its degraded types are not what failed. If
   // the standing pass then still fails with pushed-down types, it takes the
@@ -2317,6 +2317,7 @@ function lowerToIrWithIslands(
   const classValuesCompared = new Set<ts.Node>();
   const comparisonRounds = (general: boolean): void => {
     let constructorsCompared = false;
+    let classTrial = resultLowerer;
     for (;;) {
       const partial = result.diagnostics.length > 0 && resultLowerer.hasPartialDegradedTypes();
       const untyped =
@@ -2328,16 +2329,18 @@ function lowerToIrWithIslands(
       const requested =
         result.diagnostics.length === 0 && result.runtimeFences.length === 0
           ? []
-          : [...resultLowerer.dynamicClassValueRequests].filter(
+          : [...classTrial.dynamicClassValueRequests].filter(
               (decl) => !classValuesCompared.has(decl),
             );
       const classValues = requested.length > 0;
-      const whole = partial && (!untyped || otherErrors(result));
+      const whole =
+        (classValues && classTrial.wholeSlotDegradation) ||
+        (partial && (!untyped || otherErrors(result)));
       if (!whole && !untyped && !classValues) return;
       if (untyped) constructorsCompared = true;
       for (const decl of requested) classValuesCompared.add(decl);
       const dynamicClassValues = classValues
-        ? new Set([...resultLowerer.dynamicClassValues, ...requested])
+        ? new Set([...classTrial.dynamicClassValues, ...requested])
         : resultLowerer.dynamicClassValues;
       const pass = new Lowerer(program, entry, moduleOrder, {
         facts,
@@ -2381,7 +2384,7 @@ function lowerToIrWithIslands(
         ffiBindingSymbols: ffiValidation.symbolsByName,
         ffiErrorSymbols: ffiValidation.errorSymbols,
         ...(whole ? { wholeSlotDegradation: true } : {}),
-        ...(untyped || resultLowerer.untypedConstructors ? { untypedConstructors: true } : {}),
+        ...(untyped || classTrial.untypedConstructors ? { untypedConstructors: true } : {}),
         ...(dynamicClassValues.size > 0 ? { dynamicClassValues } : {}),
       });
       for (const d of extraModuleCycleDiags) pass.pushDiag(d);
@@ -2425,7 +2428,18 @@ function lowerToIrWithIslands(
             : {}),
         },
       );
+      // One mismatch can stop an argument list before the next. Keep
+      // the winning result on a tie, but carry the trial's bindings
+      // forward while it reveals a new class or type parameter.
+      if (
+        classValues &&
+        [...pass.dynamicClassValueRequests].some((decl) => !classValuesCompared.has(decl))
+      ) {
+        classTrial = pass;
+        continue;
+      }
       if (whole) return;
+      classTrial = resultLowerer;
     }
   };
   // Stream programs take it after their stream passes (below).
@@ -8255,10 +8269,9 @@ export class Lowerer {
   readonly untypedConstructors: boolean;
   /** LowererMode.dynamicClassValues. */
   readonly dynamicClassValues: ReadonlySet<ts.Node>;
-  /** The class declarations whose class values a slot refused to hold a
-   * descendant's because the descendant's constructor takes other
-   * arguments (requireExactShape), with their ancestors: the classes a
-   * comparison pass holds as checked-dynamic values. */
+  /** Declarations requested by requireExactShape: a constructor slot that
+   * refused a descendant's ABI, or a generic parameter whose specialized
+   * instance cannot enter the same family's erased slot. */
   readonly dynamicClassValueRequests = new Set<ts.Node>();
   /** The program writes a primitive constructor as a value, decided before
    * any body lowers (programHoldsConstructorValue). A diagnostic is marked
@@ -21584,6 +21597,13 @@ export class Lowerer {
       );
       this.typeErrorFenceDiags.add(this.pushDiag(recordDiag));
       throw new PoisonError();
+    }
+    if (actual.kind === "object" && expected.kind === "object") {
+      const parameter = sharedInstanceParameter(
+        this.classes.get(actual.className),
+        this.classes.get(expected.className),
+      );
+      if (parameter) this.dynamicClassValueRequests.add(parameter);
     }
     // Instances of two unrelated classes: class identity is nominal here,
     // so a structurally compatible instance never becomes the other class.

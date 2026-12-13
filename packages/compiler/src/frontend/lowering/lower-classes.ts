@@ -6596,6 +6596,40 @@ export function erasedGenericFamily(lowerer: Lowerer, className: string): ClassI
   return members;
 }
 
+/** A read-only generic instance can flow into a registry of the same
+ * family with its argument erased. The layouts are not interchangeable:
+ * retry with one checked-dynamic binding so both references keep the
+ * original object. Leave methods and dependent layouts specialized. */
+export function sharedInstanceParameter(
+  from: ClassInfo | undefined,
+  to: ClassInfo | undefined,
+): ts.TypeParameterDeclaration | null {
+  const target = to?.genericInstance;
+  const family = target?.family.generic;
+  if (!target || !family || from?.genericInstance?.family !== target.family) return null;
+  const { decl, typeParams } = family;
+  const parameter = decl.typeParameters?.nodes[0];
+  if (
+    !parameter ||
+    parameter.constraint ||
+    typeParams.length !== 1 ||
+    target.bindings.get(typeParams[0]!)?.kind !== "dyn" ||
+    family.literalSensitive?.size ||
+    decl.heritageClauses
+  )
+    return null;
+  for (const member of decl.members.nodes) {
+    if (ts.isConstructorDeclaration(member)) {
+      if (member.parameters.nodes.some((p) => p.modifiers?.nodes.length)) return null;
+    } else if (
+      !ts.isPropertyDeclaration(member) ||
+      !member.modifiers?.nodes.some((m) => m.kind === ts.SyntaxKind.ReadonlyKeyword)
+    )
+      return null;
+  }
+  return parameter;
+}
+
 /** mapType's generic-class hook: the INSTANTIATION a concrete type
  * reference (`Box<number>`) names — registered on first demand. The
  * instance's NAME reserves its key before the shape collects, so
@@ -6713,6 +6747,8 @@ export function genericClassInstanceType(
   // whole argument list here did neither: it dropped the bound types of a
   // partially bound parameter list, so `this` keyed (and named) a second
   // instance of the very instantiation being collected.
+  const parameter = decl.typeParameters?.nodes[0];
+  if (parameter && lowerer.dynamicClassValues.has(parameter)) mapped[0] = DYN;
   gci.literalSensitive ??= literalSensitiveTypeParams(lowerer, gci);
   const sensitive = (i: number): boolean =>
     gci.literalSensitive!.has(gci.typeParams[i]!) && tsArgs[i] !== undefined;

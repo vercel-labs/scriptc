@@ -901,6 +901,7 @@ static bool scr_dgram_lk_bind_implicit(ScrDgramSocket *s, ScrStr *host) {
   }
   s->bound = true;
   s->emit_listening = true;
+  s->implicit_listen = true;
   scr_dgram_apply_init_buffers(s);
   scr_dgram_register(s);
   scr_dgram_update_read(s);
@@ -1130,6 +1131,7 @@ static bool scr_dgram_bind_wildcard(ScrDgramSocket *s) {
   }
   s->bound = true;
   s->emit_listening = true; /* Node's implicit bind emits 'listening' */
+  s->implicit_listen = true;
   scr_dgram_apply_init_buffers(s);
   return true;
 }
@@ -1913,7 +1915,22 @@ void scr_dgram_bind_opts(ScrDgramSocket *s, const ScrDyn *options, ScrClosure *c
   }
   ScrStr *host = address != NULL && address->kind == SCR_DYN_STR ? scr_str_retain(address->v.str)
                                                                  : scr_str_new("", 0);
+  ScrDyn *exclusive = NULL;
+  bool requested_exclusive = false;
+  if (!empty && scr_dgram_opt_read(v, "exclusive", 9, &exclusive)) {
+    requested_exclusive = scr_dgram_dyn_truthy(exclusive);
+    scr_dyn_release(exclusive);
+  }
+  if (scr_exc_pending()) {
+    scr_str_release(host);
+    scr_dyn_release(address);
+    scr_dyn_release(p);
+    scr_dyn_release(owned);
+    scr_closure_release(cb);
+    return;
+  }
   scr_dgram_bind(s, port, host, cb);
+  if (!scr_exc_pending()) s->bind_exclusive = requested_exclusive;
   scr_str_release(host);
   scr_dyn_release(address);
   scr_dyn_release(p);
@@ -1991,7 +2008,16 @@ void scr_dgram_bind_sync_chk(ScrDgramSocket *s, const ScrDyn *options) {
   if (has_host && a->kind != SCR_DYN_STR) {
     scr_dyn_arg_type_fail("options.address", "of type string", a);
   } else {
-    scr_dgram_bind_sync(s, port, host, has_host);
+    ScrDyn *exclusive = NULL;
+    bool requested_exclusive = false;
+    if (!empty && scr_dgram_opt_read(v, "exclusive", 9, &exclusive)) {
+      requested_exclusive = scr_dgram_dyn_truthy(exclusive);
+      scr_dyn_release(exclusive);
+    }
+    if (!scr_exc_pending()) {
+      scr_dgram_bind_sync(s, port, host, has_host);
+      if (!scr_exc_pending()) s->bind_exclusive = requested_exclusive;
+    }
   }
   scr_str_release(host);
   scr_dyn_release(a);
@@ -3433,8 +3459,20 @@ static void scr_dgram_sweep(void) {
      * bindSync()/connectSync() suppresses the pending emission. */
     if (s->emit_listening) {
       s->emit_listening = false;
+      bool implicit = s->implicit_listen;
+      s->implicit_listen = false;
       if (!s->closing) {
         scr_dgram_fire0(&s->listening_ls);
+        if (scr_cluster_listening_hook != NULL && !implicit && !scr_exc_pending() && s->bound &&
+            s->fd >= 0 && !s->reuse_port && !s->bind_exclusive) {
+          struct sockaddr_storage bound;
+          socklen_t blen = sizeof bound;
+          char ip[64] = "";
+          if (getsockname(s->fd, (struct sockaddr *)&bound, &blen) == 0)
+            scr_dgram_sockaddr_ip(&bound, ip, sizeof ip);
+          scr_cluster_listening_hook(ip[0] != '\0' ? ip : NULL, scr_dgram_addr_port(s), true, s->v6,
+                                     -1);
+        }
         if (scr_exc_pending()) {
           scr_dgram_release(s);
           return;

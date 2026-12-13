@@ -302,6 +302,8 @@ typedef bool (*ScrClusterIsInternalFn)(const ScrDyn *message);
 typedef void (*ScrClusterDispatchFn)(ScrChild *child, ScrDyn *message);
 void scr_child_set_cluster_hooks(ScrClusterIsInternalFn is_internal,
                                  ScrClusterDispatchFn dispatch);
+typedef void (*ScrClusterListeningFn)(const char *address, double port, bool udp, bool v6, double fd);
+extern SCR_TL ScrClusterListeningFn scr_cluster_listening_hook;
 /* ChildProcess.stdio's length: 3 slots, plus the IPC slot of a forked
  * child (whose entry is null), as Node's own stdio array reports. */
 double scr_child_stdio_len(ScrChild *c);

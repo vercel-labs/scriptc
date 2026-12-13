@@ -553,6 +553,8 @@ struct ScrNetServer {
   int fd; /* -1 while not listening */
   int port;
   bool listening;
+  bool exclusive;
+  bool reuse_port;
   bool unrefd;        /* server.unref(): does not keep the loop alive */
   bool closing;       /* close() called; 'close' fires when conns drain */
   bool close_emitted; /* settled: off the registry, listeners dropped */
@@ -2644,6 +2646,7 @@ static void scr_net_listen_any(ScrNetServer *s, double port, bool reuse_port, bo
     return;
   }
   if (!scr_net_listen_add_cb(s, cb)) return;
+  s->reuse_port = reuse_port;
   scr_net_server_capture_listen(s);
   if (s->close_emitted) return;
   if (!scr_net_poller_init()) {
@@ -2731,6 +2734,7 @@ static void scr_net_listen_opts_impl(ScrNetServer *s, double port, ScrStr *host 
     return;
   }
   if (!scr_net_listen_add_cb(s, cb)) return;
+  s->reuse_port = reuse_port;
   scr_net_server_capture_listen(s);
   if (s->close_emitted) return;
   if (!scr_net_poller_init()) {
@@ -5329,7 +5333,7 @@ static int scr_net_dyn_backlog(const ScrDyn *opt, double from_args) {
  * ladder is done, which is what Node's own reads are: its locals keep the
  * values a deleted property no longer reaches. */
 typedef struct {
-  ScrDyn *signal, *fd, *port, *host, *path, *backlog, *reuse, *ipv6;
+  ScrDyn *signal, *fd, *port, *host, *path, *backlog, *reuse, *ipv6, *exclusive;
 } ScrNetListenBag;
 
 static void scr_net_listen_bag_hold(ScrNetListenBag *o, const ScrDyn *bag) {
@@ -5341,8 +5345,9 @@ static void scr_net_listen_bag_hold(ScrNetListenBag *o, const ScrDyn *bag) {
   o->backlog = scr_dyn_obj_get(bag, "backlog", 7);
   o->reuse = scr_dyn_obj_get(bag, "reusePort", 9);
   o->ipv6 = scr_dyn_obj_get(bag, "ipv6Only", 8);
-  ScrDyn **held[] = { &o->signal, &o->fd, &o->port, &o->host,
-                      &o->path,   &o->backlog, &o->reuse, &o->ipv6 };
+  o->exclusive = scr_dyn_obj_get(bag, "exclusive", 9);
+  ScrDyn **held[] = { &o->signal, &o->fd, &o->port, &o->host, &o->path,
+                      &o->backlog, &o->reuse, &o->ipv6, &o->exclusive };
   for (size_t i = 0; i < sizeof held / sizeof held[0]; i++)
     if (*held[i] != NULL) scr_dyn_retain(*held[i]);
 }
@@ -5356,6 +5361,7 @@ static void scr_net_listen_bag_drop(ScrNetListenBag *o) {
   scr_dyn_release(o->backlog);
   scr_dyn_release(o->reuse);
   scr_dyn_release(o->ipv6);
+  scr_dyn_release(o->exclusive);
   memset(o, 0, sizeof *o);
 }
 
@@ -5503,6 +5509,7 @@ void scr_net_listen_dyn(ScrNetServer *s, const ScrDyn *a0, const ScrDyn *a1, con
   scr_net_listen_bag_hold(&o, bag);
   bool reuse_port = o.reuse != NULL && o.reuse->kind == SCR_DYN_BOOL && o.reuse->v.b;
   bool ipv6_only = o.ipv6 != NULL && o.ipv6->kind == SCR_DYN_BOOL && o.ipv6->v.b;
+  s->exclusive = o.exclusive != NULL && scr_net_dyn_truthy(o.exclusive);
   int backlog = scr_net_dyn_backlog(o.backlog, backlog_from_args);
 
   /* addServerAbortSignalOption */
@@ -10634,6 +10641,11 @@ static void scr_net_sweep(void) {
       ScrAlsCtx *prev = scr_als_dispatch_enter(srv->listen_ctx);
       scr_net_fire0_this(&srv->listening_cbs, srv, SCR_DYNH_NET_SERVER);
       scr_als_dispatch_leave(prev);
+      if (scr_cluster_listening_hook != NULL && srv->unix_path == NULL && !srv->exclusive &&
+          !srv->reuse_port && srv->listening && !scr_exc_pending())
+        scr_cluster_listening_hook(
+            srv->bound_host != NULL ? srv->bound_host->data : NULL, (double)srv->port, false,
+            srv->bound_host != NULL && strchr(srv->bound_host->data, ':') != NULL, NAN);
       if (scr_exc_pending()) {
         scr_net_server_release(srv);
         return;

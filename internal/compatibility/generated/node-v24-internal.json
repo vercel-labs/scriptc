@@ -13388,6 +13388,7 @@
         "tests": [
           "tests/corpus/cluster-disconnect-primary.cjs",
           "tests/corpus/cluster-fork-lifecycle.cjs",
+          "tests/corpus/cluster-listening.cjs",
           "tests/corpus/cluster-settings-policy.cjs",
           "tests/corpus/cluster-worker-marker/main.ts"
         ]
@@ -13415,6 +13416,7 @@
         "status": "partial",
         "evidence": "compiler-feature:cluster.Worker",
         "tests": [
+          "tests/corpus/cluster-listening.cjs",
           "tests/corpus/cluster-fork-lifecycle.cjs",
           "tests/corpus/cluster-settings-policy.cjs",
           "tests/corpus/cluster-worker-marker/main.ts",
@@ -13754,8 +13756,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:cluster"
+        "status": "partial",
+        "evidence": "compiler-feature:cluster.'listening'",
+        "tests": [
+          "tests/corpus/cluster-listening.cjs"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -14241,8 +14246,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:cluster"
+        "status": "partial",
+        "evidence": "compiler-feature:cluster.'listening'",
+        "tests": [
+          "tests/corpus/cluster-listening.cjs"
+        ]
       },
       "anchorSource": "exact"
     },

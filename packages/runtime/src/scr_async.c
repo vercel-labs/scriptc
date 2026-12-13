@@ -2040,6 +2040,17 @@ double scr_now_ms(void) {
   return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
 }
 
+static void scr_wait_async_fulfill(ScrPromise *promise, bool notified) {
+  scr_promise_fulfill_str(promise,
+                          scr_str_new(notified ? "ok" : "timed-out", notified ? 2 : 9));
+}
+
+static const ScrWaitAsyncHooks scr_wait_async_hooks_impl = {
+    scr_promise_new, scr_promise_retain, scr_promise_release, scr_wait_async_fulfill, scr_now_ms,
+};
+
+const ScrWaitAsyncHooks *scr_wait_async_hooks = &scr_wait_async_hooks_impl;
+
 /* The loop's sleep to its next timer when nothing else can wake it. macOS
  * gives nanosleep the timer slack of the thread's QoS class: a 5 ms sleep
  * takes about 38 ms at utility QoS and 180 ms at background QoS, which is

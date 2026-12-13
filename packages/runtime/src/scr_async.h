@@ -27,6 +27,15 @@ ScrPromise *scr_promise_new(void);
  * +1 moved into the result record's value field. */
 ScrPromise *scr_atomics_wait_async_promise(void);
 
+typedef struct ScrWaitAsyncHooks {
+  ScrPromise *(*create)(void);
+  ScrPromise *(*retain)(ScrPromise *);
+  void (*release)(ScrPromise *);
+  void (*fulfill)(ScrPromise *, bool notified);
+  double (*now_ms)(void);
+} ScrWaitAsyncHooks;
+extern const ScrWaitAsyncHooks *scr_wait_async_hooks;
+
 /* The rejectionHandled owed-queue hooks (scr_async.c): main(), and the
  * library initializer, call scr_rjh_owed_install() only in a program that
  * can register a rejection listener (process.onRejectionHandled /

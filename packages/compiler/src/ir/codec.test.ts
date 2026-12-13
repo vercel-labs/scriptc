@@ -13,7 +13,7 @@ import {
   functionDigest,
 } from "./codec.js";
 import { IR_CODEC_LAYOUT } from "./codec.generated.js";
-import { F64, STRING, VOID, type IrFunction, type IrModule } from "./ir.js";
+import { F64, STRING, VOID, type IrFunction, type IrModule, type IrType } from "./ir.js";
 import { deserializeModuleBytes } from "./serialize.js";
 
 // Programs with many node kinds: classes, closures, async, generators,
@@ -137,6 +137,39 @@ test("absent optional fields stay absent", () => {
   const back = decodeModuleBinary(encodeModuleBinary(source));
   expect(Object.keys(back).sort()).toEqual(["entry", "functions", "irVersion", "sourceFile"]);
   expect(Object.keys(back.functions[0]!).sort()).toEqual(Object.keys(source.functions[0]!).sort());
+});
+
+test("an emitter registration keeps its capture tuple", () => {
+  const tuple: IrType[] = [STRING, F64];
+  const registration = (captureTuple?: IrType[]) =>
+    fn([
+      {
+        kind: "exprStmt",
+        expr: {
+          kind: "libCall",
+          fn: "emitter.on",
+          args: [],
+          type: VOID,
+          loc,
+          ...(captureTuple === undefined ? {} : { captureTuple }),
+        },
+        loc,
+      },
+    ]);
+  const source = registration(tuple);
+  const back = decodeFunctionBinary(encodeFunctionBinary(source));
+  const call = back.body[0];
+  expect(
+    call?.kind === "exprStmt" && call.expr.kind === "libCall" ? call.expr.captureTuple : null,
+  ).toEqual(tuple);
+  expect(Buffer.compare(encodeFunctionBinary(back), encodeFunctionBinary(source))).toBe(0);
+  const plain = decodeFunctionBinary(encodeFunctionBinary(registration()));
+  const plainCall = plain.body[0];
+  expect(
+    plainCall?.kind === "exprStmt" && plainCall.expr.kind === "libCall"
+      ? plainCall.expr.captureTuple
+      : "missing",
+  ).toBeUndefined();
 });
 
 test("a closure body keeps the name of its jsval entry", () => {

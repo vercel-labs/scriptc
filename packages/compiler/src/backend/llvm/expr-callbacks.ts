@@ -1019,6 +1019,18 @@ export function emitterCaptureAdapter(
   B.startBlock(lCap);
   const ret = B.tmp();
   B.line(`${ret} = call ${retTy} ${fn}(${passed.join(", ")})`);
+  if (retTy !== "void") {
+    host.declare(`declare zeroext i1 @scr_exc_pending()`);
+    const thrown = B.tmp();
+    B.line(`${thrown} = call zeroext i1 @scr_exc_pending()`);
+    const lThrew = B.newLabel("eecap.threw");
+    const lCapture = B.newLabel("eecap.capture");
+    B.condBr(thrown, lThrew, lCapture);
+    B.startBlock(lThrew);
+    B.line(`call void @scr_dyn_release(ptr ${nm})`);
+    B.br(lDone);
+    B.startBlock(lCapture);
+  }
   const isPromise = cbT.ret.kind === "promise";
   let boxed = "";
   if (!isPromise) {

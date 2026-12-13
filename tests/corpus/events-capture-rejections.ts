@@ -169,3 +169,17 @@ moduleDefault.on("module work", async () => {
   throw new Error("module default");
 });
 moduleDefault.emit("module work");
+
+const throwingString = new EventEmitter({ captureRejections: true });
+throwingString.on("error", (err: Error) => {
+  console.log("throwing string error", err.message);
+});
+throwingString.on("str", (): string => {
+  throw new Error("boom");
+});
+try {
+  throwingString.emit("str");
+  console.log("str emit returned");
+} catch (error) {
+  console.log("str caught", (error as Error).message);
+}

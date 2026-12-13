@@ -29,7 +29,11 @@ import {
 } from "./call-signatures.js";
 import { PoisonError, dynFallbackType } from "./lowerer.js";
 import { functionCanReturnUndefined } from "../function-completion.js";
-import { jsBindingAppendsOnly, jsBindingHasOpenWrites } from "./lower-stmts.js";
+import {
+  hasJsTypeAnnotation,
+  jsBindingAppendsOnly,
+  jsBindingHasOpenWrites,
+} from "./lower-stmts.js";
 import type { FnCtx } from "./function-context.js";
 import { constituentTypes } from "../ts7/checker.js";
 import { returnsGuessedOverloadValue } from "./overload-choice.js";
@@ -282,6 +286,80 @@ export function returnsOpenJsBinding(lowerer: Lowerer, decl: ts.SignatureDeclara
   if (ts.isArrowFunction(decl) && decl.body && !ts.isBlock(decl.body)) open = opens(decl.body);
   else scan(decl);
   return open;
+}
+
+/** The operators whose result is a BigInt when their operands convert to
+ * BigInts: the arithmetic five (not `+`, which tsc already types `any` over
+ * an `any` operand) and the bitwise five (not `>>>`, which has no BigInt
+ * form and always answers a Number), plain or compound. */
+const BIGINT_CAPABLE_BINARY = new Set([
+  ts.SyntaxKind.MinusToken,
+  ts.SyntaxKind.AsteriskToken,
+  ts.SyntaxKind.SlashToken,
+  ts.SyntaxKind.PercentToken,
+  ts.SyntaxKind.AsteriskAsteriskToken,
+  ts.SyntaxKind.AmpersandToken,
+  ts.SyntaxKind.BarToken,
+  ts.SyntaxKind.CaretToken,
+  ts.SyntaxKind.LessThanLessThanToken,
+  ts.SyntaxKind.GreaterThanGreaterThanToken,
+  ts.SyntaxKind.MinusEqualsToken,
+  ts.SyntaxKind.AsteriskEqualsToken,
+  ts.SyntaxKind.SlashEqualsToken,
+  ts.SyntaxKind.PercentEqualsToken,
+  ts.SyntaxKind.AsteriskAsteriskEqualsToken,
+  ts.SyntaxKind.AmpersandEqualsToken,
+  ts.SyntaxKind.BarEqualsToken,
+  ts.SyntaxKind.CaretEqualsToken,
+  ts.SyntaxKind.LessThanLessThanEqualsToken,
+  ts.SyntaxKind.GreaterThanGreaterThanEqualsToken,
+]);
+
+/** Whether a JavaScript expression is a numeric operation tsc types as a
+ * Number although an operand is `any`/`unknown`, so the runtime operands can
+ * be BigInts and the operation answers a BigInt: `a - b`, `a & b`, `a -= b`,
+ * `-a`, `~a`, `++a`, `a--`, `o.v++`, through parentheses, or an unannotated
+ * local declared inside `scope` and initialized with one (`const r = a - b;
+ * return r`). */
+function numericAnyValue(
+  lowerer: Lowerer,
+  value: ts.Expression,
+  scope: ts.Node,
+  seen = new Set<ts.Node>(),
+): boolean {
+  while (ts.isParenthesizedExpression(value)) value = value.expression;
+  const loose = (operand: ts.Expression): boolean =>
+    (lowerer.typeOf(operand).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
+  if (ts.isBinaryExpression(value))
+    return (
+      BIGINT_CAPABLE_BINARY.has(value.operatorToken.kind) &&
+      (loose(value.left) || loose(value.right))
+    );
+  if (ts.isPrefixUnaryExpression(value))
+    return (
+      (value.operator === ts.SyntaxKind.MinusToken ||
+        value.operator === ts.SyntaxKind.TildeToken ||
+        value.operator === ts.SyntaxKind.PlusPlusToken ||
+        value.operator === ts.SyntaxKind.MinusMinusToken) &&
+      loose(value.operand)
+    );
+  if (ts.isPostfixUnaryExpression(value)) return loose(value.operand);
+  if (!ts.isIdentifier(value)) return false;
+  const binding = lowerer.resolveValueSymbol(value)?.valueDeclaration;
+  if (
+    binding === undefined ||
+    seen.has(binding) ||
+    !ts.isVariableDeclaration(binding) ||
+    binding.type !== undefined ||
+    hasJsTypeAnnotation(binding) ||
+    binding.initializer === undefined ||
+    ts.getSourceFileOfNode(binding) !== ts.getSourceFileOfNode(scope) ||
+    binding.pos < scope.pos ||
+    binding.end > scope.end
+  )
+    return false;
+  seen.add(binding);
+  return numericAnyValue(lowerer, binding.initializer, scope, seen);
 }
 
 /** `type` when it is the ambient Promise, or its one Promise arm when it is
@@ -580,30 +658,14 @@ function declaredReturnTypeInner(
     mappedReturn?.kind === "f64"
   ) {
     let numericAnyReturn = false;
-    const numeric = new Set([
-      ts.SyntaxKind.MinusToken,
-      ts.SyntaxKind.AsteriskToken,
-      ts.SyntaxKind.SlashToken,
-      ts.SyntaxKind.PercentToken,
-      ts.SyntaxKind.AsteriskAsteriskToken,
-    ]);
     const check = (node: ts.Node): void => {
-      if (node !== decl && ts.isFunctionLike(node)) return;
+      if (numericAnyReturn || (node !== decl && ts.isFunctionLike(node))) return;
       const value = ts.isReturnStatement(node)
         ? node.expression
         : node === decl && ts.isArrowFunction(decl) && !ts.isBlock(decl.body)
           ? decl.body
           : undefined;
-      if (
-        value &&
-        ts.isBinaryExpression(value) &&
-        numeric.has(value.operatorToken.kind) &&
-        [value.left, value.right].some(
-          (operand) =>
-            (lowerer.typeOf(operand).flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0,
-        )
-      )
-        numericAnyReturn = true;
+      if (value && numericAnyValue(lowerer, value, decl)) numericAnyReturn = true;
       ts.forEachChild(node, check);
     };
     check(decl);

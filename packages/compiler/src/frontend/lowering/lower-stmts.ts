@@ -10049,9 +10049,19 @@ export function lowerVarDecl(
         ? { ...expr, result: unwrapFinal(expr.result, replacement), type: replacement.type }
         : replacement;
     const value = finalValue(init);
-    if (value.kind === "dynCheck" && value.value.type.kind === "dyn") {
+    // A numeric slot over a value the lowering left checked-dynamic (`a - b`,
+    // `a & b`, `-a`, `~a`, `a++`, `o.v++` or `x -= b` over an `any` operand,
+    // or a call whose JavaScript result is dynamic): tsc infers Number, but
+    // BigInt operands answer a BigInt, so the binding keeps the value too.
+    const unchecked =
+      value.kind === "dynCheck" && value.value.type.kind === "dyn"
+        ? value.value
+        : value.type.kind === "dyn" && settledType.kind === "f64"
+          ? value
+          : undefined;
+    if (unchecked !== undefined) {
       settledType = DYN;
-      init = unwrapFinal(init, value.value);
+      init = unwrapFinal(init, unchecked);
       if (declSymbol !== undefined) {
         // Reads answer the stored value instead of narrowing it to the
         // checker's inferred type (isJsWidenedBinding in identifiers.ts).

@@ -200,9 +200,27 @@ ScrDyn *scr_ni_own_descriptor(ScrDyn *obj, ScrDyn *key);
  * inherits from the island object obj (+1; NULL with the exception
  * pending). */
 ScrDyn *scr_ni_get_with(ScrDyn *obj, ScrDyn *key, ScrDyn *receiver);
+/* The inherited half of [[Set]] (OrdinarySet) for a native object whose
+ * prototype chain reaches the island object obj, run by Node: 0 none or a
+ * writable data property, 1 an inherited setter ran with the receiver as
+ * `this`, 2 non-writable, 3 getter only, 4 a Proxy or __proto__ (refused); -1
+ * with the exception pending. */
+int scr_ni_inherited_set(ScrDyn *obj, ScrDyn *key, ScrDyn *value, ScrDyn *receiver);
+/* for-in's keys of an island object on a native object's prototype chain
+ * (a native array, +1; NULL with the exception pending). */
+ScrDyn *scr_ni_for_in_keys(ScrDyn *obj);
+/* The constructor name V8 gives a native object whose chain reaches the
+ * island object obj (+1, empty for none; NULL with the exception pending). */
+ScrStr *scr_ni_constructor_name(ScrDyn *obj);
 /* scr_json.c: whether `key` reaches the native object `v` only from an
  * island object on its prototype chain. */
 bool scr_dyn_key_from_island_prototype(const ScrDyn *v, const ScrStr *key);
+bool scr_dyn_symbol_from_island_prototype(const ScrDyn *v, const ScrDyn *symbol);
+/* scr_json.c: the island object on native object `object`'s prototype
+ * chain (borrowed), or NULL. */
+const ScrDyn *scr_dyn_island_prototype_of(const ScrDyn *object);
+/* scr_json.c: CreateDataProperty of `value` under `key` on `receiver`. */
+bool scr_dyn_reflect_define(ScrDyn *receiver, ScrDyn *raw_key, ScrDyn *value);
 ScrPromise *scr_ni_await(ScrDyn *value);
 /* Island arrays as copies for results typed as arrays of copied values. */
 ScrDyn *scr_node_island_copy_arrays(ScrDyn *value);
@@ -355,6 +373,17 @@ typedef struct ScrNiDynOps {
    * member a native object inherits from an island prototype, whose getter
    * must see the native object as `this`. */
   ScrDyn *(*get_with)(ScrDyn *obj, ScrDyn *key, ScrDyn *receiver);
+  /* The inherited half of [[Set]] (scr_ni_inherited_set): the write of a
+   * key a native object may inherit from an island prototype, whose
+   * non-writable data property refuses it and whose setter runs with the
+   * native object as `this`. */
+  int (*inherited_set)(ScrDyn *obj, ScrDyn *key, ScrDyn *value, ScrDyn *receiver);
+  /* for-in over a native object whose chain reaches an island object: the
+   * keys the island part of the chain contributes (scr_ni_for_in_keys). */
+  ScrDyn *(*for_in_keys)(ScrDyn *obj);
+  /* The #<Name> of such a native object in Node's TypeErrors
+   * (scr_ni_constructor_name). */
+  ScrStr *(*constructor_name)(ScrDyn *obj);
 } ScrNiDynOps;
 extern const ScrNiDynOps *scr_ni_dyn_ops;
 

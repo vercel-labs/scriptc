@@ -2650,7 +2650,27 @@ ScrStr *scr_ni_typeof(ScrDyn *value) {
   return scr_str_new(s, strlen(s));
 }
 
+static ScrDyn *nh_helper(ScrDyn **slot, const char *path, size_t len);
+/* The host's instanceOfVia, loaded once per thread. */
+static SCR_TL ScrDyn *nh_instance_of_via_fn = NULL;
+
 int scr_ni_instanceof(ScrDyn *value, ScrDyn *ctor) {
+  /* A native object whose chain reaches an island object (Object.create of
+   * an island prototype): it crosses into Node as its export, whose chain
+   * is not that one, so Node answers for the island link instead
+   * (scr_node_island_host.cjs instanceOfVia), with the native object as the
+   * argument of a custom Symbol.hasInstance. */
+  const ScrDyn *link = scr_dyn_island_prototype_of(value);
+  if (link != NULL) {
+    ScrDyn *fn = nh_helper(&nh_instance_of_via_fn, "scriptc:instanceOfVia", 21);
+    if (fn == NULL) return -1;
+    ScrDyn *args[3] = {(ScrDyn *)link, ctor, value};
+    ScrDyn *answer = scr_ni_call(fn, scr_dyn_undefined(), args, 3);
+    if (answer == NULL) return -1;
+    int is = answer->kind == SCR_DYN_BOOL && answer->v.b ? 1 : 0;
+    scr_dyn_release(answer);
+    return is;
+  }
   /* A stub class before Node starts: no island object exists yet, and a
    * native value crossing into Node is never an instance of an ordinary
    * island class (the snapshot says whether the class is one). */
@@ -2775,6 +2795,9 @@ ScrDyn *scr_ni_own_keys(ScrDyn *obj, int mode) {
 static SCR_TL ScrDyn *nh_own_names_fn = NULL;
 static SCR_TL ScrDyn *nh_own_descriptor_fn = NULL;
 static SCR_TL ScrDyn *nh_get_with_fn = NULL;
+static SCR_TL ScrDyn *nh_inherited_set_fn = NULL;
+static SCR_TL ScrDyn *nh_for_in_keys_fn = NULL;
+static SCR_TL ScrDyn *nh_constructor_name_fn = NULL;
 
 static ScrDyn *nh_helper(ScrDyn **slot, const char *path, size_t len) {
   if (*slot == NULL) {
@@ -2811,6 +2834,57 @@ ScrDyn *scr_ni_get_with(ScrDyn *obj, ScrDyn *key, ScrDyn *receiver) {
   if (fn == NULL) return NULL;
   ScrDyn *args[3] = {obj, key, receiver};
   return scr_ni_call(fn, scr_dyn_undefined(), args, 3);
+}
+
+/* The inherited half of [[Set]] for a native object `receiver` whose
+ * prototype chain reaches the island object `obj`, answered by Node
+ * (scr_node_island_host.cjs inheritedSet): 0 when the chain has no property
+ * `key` or a writable data one (the receiver defines its own), 1 when an
+ * inherited setter ran with the receiver as `this`, 2 for a non-writable
+ * data property, 3 for an accessor without a setter, 4 for a link the runtime
+ * refuses (a Proxy, Object.prototype's __proto__ setter); -1 with the
+ * exception pending (the setter threw). */
+int scr_ni_inherited_set(ScrDyn *obj, ScrDyn *key, ScrDyn *value, ScrDyn *receiver) {
+  uint32_t id;
+  if (!nh_receiver(obj, &id, "a property assignment")) return -1;
+  ScrDyn *fn = nh_helper(&nh_inherited_set_fn, "scriptc:inheritedSet", 20);
+  if (fn == NULL) return -1;
+  ScrDyn *args[4] = {obj, key, value, receiver};
+  ScrDyn *answer = scr_ni_call(fn, scr_dyn_undefined(), args, 4);
+  if (answer == NULL) return -1;
+  int code = answer->kind == SCR_DYN_NUM ? (int)answer->v.num : 4;
+  scr_dyn_release(answer);
+  return code;
+}
+
+/* for-in's keys of an island object on a native object's prototype chain,
+ * answered by Node (its own and inherited enumerable string keys, in V8's
+ * order) as a native array (+1); NULL with the exception pending. */
+ScrDyn *scr_ni_for_in_keys(ScrDyn *obj) {
+  uint32_t id;
+  if (!nh_receiver(obj, &id, "for-in")) return NULL;
+  ScrDyn *fn = nh_helper(&nh_for_in_keys_fn, "scriptc:forInKeys", 17);
+  if (fn == NULL) return NULL;
+  ScrDyn *args[1] = {obj};
+  ScrDyn *array = scr_ni_call(fn, scr_dyn_undefined(), args, 1);
+  if (array == NULL) return NULL;
+  return nh_key_array(array);
+}
+
+/* The name V8 gives, in a TypeError, a native object whose chain reaches
+ * the island object `obj` (scr_node_island_host.cjs constructorName): +1,
+ * empty when the chain names none; NULL with the exception pending. */
+ScrStr *scr_ni_constructor_name(ScrDyn *obj) {
+  uint32_t id;
+  if (!nh_receiver(obj, &id, "a constructor name")) return NULL;
+  ScrDyn *fn = nh_helper(&nh_constructor_name_fn, "scriptc:constructorName", 23);
+  if (fn == NULL) return NULL;
+  ScrDyn *args[1] = {obj};
+  ScrDyn *answer = scr_ni_call(fn, scr_dyn_undefined(), args, 1);
+  if (answer == NULL) return NULL;
+  ScrStr *name = answer->kind == SCR_DYN_STR ? scr_str_retain(answer->v.str) : scr_str_new("", 0);
+  scr_dyn_release(answer);
+  return name;
 }
 
 /* Element `i` of the host's packed descriptor (+1; NULL with the exception
@@ -3517,6 +3591,22 @@ static void nh_caches_release(void) {
     scr_dyn_release(nh_get_with_fn);
     nh_get_with_fn = NULL;
   }
+  if (nh_inherited_set_fn != NULL) {
+    scr_dyn_release(nh_inherited_set_fn);
+    nh_inherited_set_fn = NULL;
+  }
+  if (nh_for_in_keys_fn != NULL) {
+    scr_dyn_release(nh_for_in_keys_fn);
+    nh_for_in_keys_fn = NULL;
+  }
+  if (nh_constructor_name_fn != NULL) {
+    scr_dyn_release(nh_constructor_name_fn);
+    nh_constructor_name_fn = NULL;
+  }
+  if (nh_instance_of_via_fn != NULL) {
+    scr_dyn_release(nh_instance_of_via_fn);
+    nh_instance_of_via_fn = NULL;
+  }
   if (nh_spread_fn != NULL) {
     scr_dyn_release(nh_spread_fn);
     nh_spread_fn = NULL;
@@ -3894,6 +3984,9 @@ static const ScrNiDynOps nh_dyn_ops = {
     .own_names = scr_ni_own_names,
     .own_descriptor = scr_ni_own_descriptor,
     .get_with = scr_ni_get_with,
+    .inherited_set = scr_ni_inherited_set,
+    .for_in_keys = scr_ni_for_in_keys,
+    .constructor_name = scr_ni_constructor_name,
 };
 
 __attribute__((constructor)) static void nh_install(void) {

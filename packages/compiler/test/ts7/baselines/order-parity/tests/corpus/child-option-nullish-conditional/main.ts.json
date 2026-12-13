@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/child-option-nullish-conditional/main.ts"
+ ],
+ "diags": []
+}

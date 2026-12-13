@@ -1027,6 +1027,12 @@ _Static_assert(offsetof(ScrCtx, fpr) == 104, "scr_ctx_swap's AArch64 register-fi
 extern void scr_ctx_swap(ScrCtx *from, ScrCtx *to);
 #endif
 
+typedef struct {
+  double id;
+  double trigger;
+  bool tracked;
+} ScrAsyncPromCapture;
+
 struct ScrFiber {
 #ifdef SCR_WORKERS
   struct ScrFiber *context_next;
@@ -1102,6 +1108,7 @@ struct ScrFiber {
   /* This fiber was parked by such a child; set before the switch away. */
   bool await_parked;
   ScrPromise *wake_promise;
+  ScrAsyncPromCapture wake_capture;
   /* A stackless body spawned for a direct await (scr_async_spawn_direct):
    * its promise lives in the same block (ScrDirectFiber) and nothing else
    * sees it. Once the awaiting coroutine suspends it is direct_awaiter, the
@@ -1454,6 +1461,28 @@ static ScrAsyncPromScope scr_async_prom_scope_enter(ScrPromise *p) {
   scope.tracked = true;
   scr_async_exec_promise_value = p;
   if (ops->before != NULL) ops->before(e->id);
+  return scope;
+}
+
+static ScrAsyncPromCapture scr_async_prom_scope_capture(const ScrPromise *p) {
+  ScrAsyncPromCapture captured = {0, 0, false};
+  if (scr_async_hook_ops == NULL) return captured;
+  ScrAsyncPromEntry *e = scr_async_prom_find(p);
+  if (e == NULL) return captured;
+  captured.id = e->id;
+  captured.trigger = e->trigger;
+  captured.tracked = true;
+  return captured;
+}
+
+static ScrAsyncPromScope scr_async_prom_scope_enter_captured(ScrAsyncPromCapture captured) {
+  ScrAsyncPromScope scope = {{0, 0, NULL, NULL}, 0, false};
+  const ScrAsyncHookOps *ops = scr_async_hook_ops;
+  if (ops == NULL || !captured.tracked) return scope;
+  scope.prev = scr_async_exec_enter(captured.id, captured.trigger);
+  scope.id = captured.id;
+  scope.tracked = true;
+  if (ops->before != NULL) ops->before(captured.id);
   return scope;
 }
 
@@ -3226,8 +3255,14 @@ static inline void scr_promise_wake_one(ScrPromise *p, ScrFiber *f) {
   f->waiting = NULL;
 #endif
   scr_promise_release(f->wake_promise);
-  f->wake_promise =
-      __builtin_expect(scr_async_hook_ops != NULL, 0) ? scr_promise_retain(p) : NULL;
+  f->wake_promise = NULL;
+  f->wake_capture.id = 0;
+  f->wake_capture.trigger = 0;
+  f->wake_capture.tracked = false;
+  if (__builtin_expect(scr_async_hook_ops != NULL, 0)) {
+    if (p->rc == SIZE_MAX) f->wake_capture = scr_async_prom_scope_capture(p);
+    else f->wake_promise = scr_promise_retain(p);
+  }
   scr_ready_push(f);
 }
 
@@ -6585,8 +6620,8 @@ void scr_loop_set_events(bool (*pending)(void), bool (*watching)(void),
 
 /* ── the event loop ───────────────────────────────────────────────────── */
 
-static void scr_fiber_wake_scope_leave(ScrPromise *wake, ScrAsyncPromScope scope, bool tracked) {
-  if (tracked) scr_async_prom_scope_leave(scope);
+static void scr_fiber_wake_scope_leave(ScrPromise *wake, ScrAsyncPromScope scope) {
+  scr_async_prom_scope_leave(scope);
   scr_promise_release(wake);
 }
 
@@ -6625,9 +6660,14 @@ static void scr_resume_fiber(ScrFiber *f) {
 #endif
   ScrPromise *wake = f->wake_promise;
   f->wake_promise = NULL;
+  ScrAsyncPromCapture capture = f->wake_capture;
+  f->wake_capture.id = 0;
+  f->wake_capture.trigger = 0;
+  f->wake_capture.tracked = false;
   ScrAsyncPromScope async_scope = {{0, 0, NULL, NULL}, 0, false};
   bool async_tracked = wake != NULL;
   if (async_tracked) async_scope = scr_async_prom_scope_enter(wake);
+  else async_scope = scr_async_prom_scope_enter_captured(capture);
   f->return_to = &scr_loop_ctx;
   /* The body continues in the lifetime region it was spawned in. */
   const ScrRgnFiberHooks *regions = atomic_load_explicit(&scr_region_fiber_hooks, memory_order_relaxed);
@@ -6649,7 +6689,7 @@ static void scr_resume_fiber(ScrFiber *f) {
   scr_exc_swap_cell(NULL);
   scr_als_active = &scr_als_main_slot;
   if (regions != NULL) regions->suspend(region_before);
-  scr_fiber_wake_scope_leave(wake, async_scope, async_tracked);
+  scr_fiber_wake_scope_leave(wake, async_scope);
 #else
   if (f->stackless) {
     /* A stackless async body continues on the loop's stack. */
@@ -6661,11 +6701,11 @@ static void scr_resume_fiber(ScrFiber *f) {
     scr_exc_swap_cell(NULL);
     scr_als_active = &scr_als_main_slot;
     if (regions != NULL) regions->suspend(region_before);
-    scr_fiber_wake_scope_leave(wake, async_scope, async_tracked);
+    scr_fiber_wake_scope_leave(wake, async_scope);
   } else {
     scr_switch(&scr_loop_ctx, &f->ctx, f);
     if (regions != NULL) regions->suspend(region_before);
-    scr_fiber_wake_scope_leave(wake, async_scope, async_tracked);
+    scr_fiber_wake_scope_leave(wake, async_scope);
     f = scr_loop_reap;
     if (f == NULL) return;
     scr_loop_reap = NULL;

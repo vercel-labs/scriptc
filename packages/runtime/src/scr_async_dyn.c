@@ -3148,8 +3148,12 @@ static ScrDyn *scr_dyn_promise_payload(ScrPromise *p) {
   }
   case SCR_EXC_REF: {
     void *v = scr_promise_payload_ref(p);
-    if (v) return (ScrDyn *)v; /* the dyn contract: a retained dyn */
-    return scr_dyn_retain(scr_dyn_undefined());
+    if (v == NULL) return scr_dyn_retain(scr_dyn_undefined());
+    if (!scr_promise_payload_is_dyn(p)) {
+      scr_promise_payload_release(p, v);
+      return scr_dyn_new_obj();
+    }
+    return (ScrDyn *)v; /* the dyn contract: a retained dyn */
   }
   default:
     return scr_dyn_retain(scr_dyn_undefined());

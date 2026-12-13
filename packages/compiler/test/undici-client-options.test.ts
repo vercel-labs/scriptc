@@ -229,6 +229,134 @@ describe.each([
     30_000,
   );
 
+  test.runIf(major === 8)(
+    "h2c through a Pool is refused instead of answered over HTTP/1.1",
+    async () => {
+      const { origin, close } = await once();
+      try {
+        // A Pool builds its Client on the first dispatch, so the record must
+        // reach it there: dropped, the loopback server would answer the h2c
+        // request over HTTP/1.1 instead of the transport being refused.
+        const pooled = new shim.Pool(origin, { allowH2: true, h2Options: { useH2c: true } });
+        await expect(shim.request(origin, { dispatcher: pooled })).rejects.toThrow(
+          shim.errors.NotSupportedError,
+        );
+        await pooled.close();
+
+        // A non-boolean useH2c is undici's own InvalidArgumentError, through
+        // the pool as through the client.
+        const invalid = new shim.Pool(origin, {
+          allowH2: false,
+          h2Options: { useH2c: 1 as unknown as boolean },
+        });
+        await expect(shim.request(origin, { dispatcher: invalid })).rejects.toThrow(
+          shim.errors.InvalidArgumentError,
+        );
+        await invalid.close();
+
+        // A custom factory receives the pool's option record, so the fields
+        // the caller set must be there for it to pass on.
+        const seen: string[] = [];
+        const custom = new shim.Pool(origin, {
+          allowH2: true,
+          h2Options: { useH2c: true },
+          factory: (url, options) => {
+            const record = options as {
+              allowH2?: boolean;
+              h2Options?: { useH2c?: boolean };
+            };
+            seen.push(String(record.allowH2), String(record.h2Options?.useH2c));
+            return new shim.Client(url, {
+              allowH2: record.allowH2,
+              h2Options: record.h2Options,
+            });
+          },
+        });
+        await expect(shim.request(origin, { dispatcher: custom })).rejects.toThrow(
+          shim.errors.NotSupportedError,
+        );
+        expect(seen).toEqual(["true", "true"]);
+        await custom.close();
+
+        // The session record's accepted settings still ask for nothing: the
+        // plain loopback server answers over HTTP/1.1.
+        const recorded = new shim.Pool(origin, {
+          allowH2: true,
+          h2Options: { maxSessionMemory: 32, pingInterval: 400 },
+        });
+        const res = await shim.request(origin, { dispatcher: recorded });
+        expect(await res.body.text()).toBe("ok /");
+        await recorded.close();
+      } finally {
+        await close();
+      }
+    },
+    30_000,
+  );
+
+  test.runIf(major === 8)(
+    "h2c through an Agent is refused instead of answered over HTTP/1.1",
+    async () => {
+      // An Agent builds a dispatcher per origin on the first dispatch, so the
+      // record has to travel to whichever factory the agent uses, or the
+      // request quietly becomes an HTTP/1.1 one.
+      const { origin, close } = await once();
+      try {
+        const pooled = new shim.Agent({ allowH2: true, h2Options: { useH2c: true } });
+        await expect(shim.request(origin, { dispatcher: pooled })).rejects.toThrow(
+          shim.errors.NotSupportedError,
+        );
+        await pooled.close();
+
+        // connections: 1 makes the default factory a Client instead of a Pool.
+        const single = new shim.Agent({
+          allowH2: true,
+          h2Options: { useH2c: true },
+          connections: 1,
+        });
+        await expect(shim.request(origin, { dispatcher: single })).rejects.toThrow(
+          shim.errors.NotSupportedError,
+        );
+        await single.close();
+
+        const seen: string[] = [];
+        const custom = new shim.Agent({
+          allowH2: false,
+          h2Options: { useH2c: true },
+          factory: (url, options) => {
+            const record = options as {
+              allowH2?: boolean;
+              h2Options?: { useH2c?: boolean };
+            };
+            seen.push(String(record.allowH2), String(record.h2Options?.useH2c));
+            return new shim.Client(url, {
+              allowH2: record.allowH2,
+              h2Options: record.h2Options,
+            });
+          },
+        });
+        await expect(shim.request(origin, { dispatcher: custom })).rejects.toThrow(
+          shim.errors.NotSupportedError,
+        );
+        expect(seen).toEqual(["false", "true"]);
+        await custom.close();
+
+        // The record's accepted settings are forwarded without refusing the
+        // request, which the loopback server answers over HTTP/1.1.
+        const recorded = new shim.Agent({
+          allowH2: true,
+          h2Options: { maxSessionMemory: 32, pingInterval: 400 },
+        });
+        const res = await shim.request(origin, { dispatcher: recorded });
+        expect(await res.body.text()).toBe("ok /");
+        await recorded.close();
+      } finally {
+        await close();
+      }
+    },
+    30_000,
+  );
+
   test("a top-level socketPath reaches the connector instead of being dropped", () => {
     // The report's complaint: a client told to dial a socket must say it
     // cannot, not silently dial TCP.

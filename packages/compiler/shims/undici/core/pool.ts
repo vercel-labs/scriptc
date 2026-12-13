@@ -254,8 +254,10 @@ export class Pool extends PoolBase {
       localAddress: opts.localAddress,
       // The client accepts allowH2 and answers HTTP/1.1 as undici's fallback
       // does, so the option must reach it rather than be dropped; the one h2
-      // requirement it refuses (h2Options.useH2c) is read there too.
+      // requirement it refuses (h2Options.useH2c) is read there too, so the
+      // record has to arrive with it.
       allowH2: opts.allowH2,
+      h2Options: opts.h2Options,
       interceptors: interceptors !== undefined ? { Client: interceptors.Client } : undefined,
       connect: connector,
     };

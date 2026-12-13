@@ -50,6 +50,10 @@ export class Agent extends DispatcherBase {
       // Reaches the client through the pool, which accepts it and never wins
       // the h2 negotiation (client.ts).
       allowH2: opts.allowH2,
+      // The session record the client reads h2Options.useH2c from: dropped
+      // here, an h2c agent would quietly answer over HTTP/1.1 instead of
+      // refusing the transport it was told to use.
+      h2Options: opts.h2Options,
       // The connector fields; the pool folds them into its connector, which
       // refuses socketPath by name and validates maxCachedSessions, so an
       // agent told to dial a socket must not fall back to TCP.

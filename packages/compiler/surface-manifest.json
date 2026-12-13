@@ -3266,6 +3266,12 @@
       "status": "static"
     },
     {
+      "id": "node-builtin.url.resolveObject",
+      "kind": "node-builtin",
+      "name": "url.resolveObject",
+      "status": "static"
+    },
+    {
       "id": "node-builtin.url.urlToHttpOptions",
       "kind": "node-builtin",
       "name": "url.urlToHttpOptions",

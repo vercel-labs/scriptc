@@ -109690,6 +109690,8 @@
           "tests/corpus/url-file-url.ts",
           "tests/corpus/url-legacy-parse-grid.ts",
           "tests/corpus/url-namespace-functions.ts",
+          "tests/corpus/url-prototype-parse-host.ts",
+          "tests/corpus/url-prototype-resolve.cjs",
           "tests/corpus/url-revoke-object-url-key.ts",
           "tests/corpus/url-runtime-base.ts",
           "tests/corpus/url-search-params-class.ts",
@@ -111032,6 +111034,8 @@
           "tests/corpus/5229-url-legacy-errors.cjs",
           "tests/corpus/url-Url-value.cjs",
           "tests/corpus/url-Url-value.ts",
+          "tests/corpus/url-prototype-parse-host.ts",
+          "tests/corpus/url-prototype-resolve.cjs",
           "packages/runtime/test/url-legacy.test.ts",
           "tests/fixtures/node-types/url-legacy.ts"
         ]
@@ -111554,6 +111558,8 @@
           "tests/corpus/5229-url-legacy-errors.cjs",
           "tests/corpus/url-Url-value.cjs",
           "tests/corpus/url-Url-value.ts",
+          "tests/corpus/url-prototype-parse-host.ts",
+          "tests/corpus/url-prototype-resolve.cjs",
           "packages/runtime/test/url-legacy.test.ts",
           "tests/fixtures/node-types/url-legacy.ts"
         ]
@@ -111593,6 +111599,8 @@
           "tests/corpus/5229-url-legacy-errors.cjs",
           "tests/corpus/url-Url-value.cjs",
           "tests/corpus/url-Url-value.ts",
+          "tests/corpus/url-prototype-parse-host.ts",
+          "tests/corpus/url-prototype-resolve.cjs",
           "packages/runtime/test/url-legacy.test.ts",
           "tests/fixtures/node-types/url-legacy.ts"
         ]
@@ -111632,6 +111640,8 @@
           "tests/corpus/5229-url-legacy-errors.cjs",
           "tests/corpus/url-Url-value.cjs",
           "tests/corpus/url-Url-value.ts",
+          "tests/corpus/url-prototype-parse-host.ts",
+          "tests/corpus/url-prototype-resolve.cjs",
           "packages/runtime/test/url-legacy.test.ts",
           "tests/fixtures/node-types/url-legacy.ts"
         ]
@@ -111671,6 +111681,8 @@
           "tests/corpus/5229-url-legacy-errors.cjs",
           "tests/corpus/url-Url-value.cjs",
           "tests/corpus/url-Url-value.ts",
+          "tests/corpus/url-prototype-parse-host.ts",
+          "tests/corpus/url-prototype-resolve.cjs",
           "packages/runtime/test/url-legacy.test.ts",
           "tests/fixtures/node-types/url-legacy.ts"
         ]

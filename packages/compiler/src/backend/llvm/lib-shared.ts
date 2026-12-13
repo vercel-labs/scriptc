@@ -1187,6 +1187,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "url.legacyParse": "scr_url_legacy_parse",
   "url.legacyFormat": "scr_url_legacy_format",
   "url.legacyResolve": "scr_url_legacy_resolve",
+  "url.legacyResolveObject": "scr_url_legacy_resolve_object",
   "url.domainToASCII": "scr_url_domain_to_ascii",
   "punycode.decode": "scr_punycode_decode",
   "punycode.encode": "scr_punycode_encode",
@@ -2672,6 +2673,7 @@ export const USES_TIMERS_LIB_FNS = new Set<IrLibFn>([
   "url.legacyParse",
   "url.legacyFormat",
   "url.legacyResolve",
+  "url.legacyResolveObject",
   // The deprecated Buffer constructor reports DEP0005, and SlowBuffer
   // DEP0030, on the next tick.
   "buffer.deprecation",

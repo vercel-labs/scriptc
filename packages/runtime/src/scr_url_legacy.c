@@ -50,6 +50,9 @@ static void lu_set(ScrStr **slot, ScrStr *value /* moves in; NULL = null */) {
 static ScrStr *lu_ref(ScrStr *s) { return s ? scr_str_retain(s) : NULL; }
 static bool lu_has(const ScrStr *s, char c) { return s && memchr(s->data, c, s->len) != NULL; }
 
+/* JS truthiness of a value that may be an absent property. */
+static bool lu_dyn_truthy(const ScrDyn *value) { return value && scr_dyn_truthy(value); }
+
 static ScrStr *lu_cat(const ScrStr *a, const ScrStr *b) {
   ScrJsonBuf out;
   scr_jb_init(&out);
@@ -122,12 +125,72 @@ static void lu_throw_invalid_url(void) {
 
 /* ── the Url record ────────────────────────────────────────────────── */
 
+enum {
+  LU_W_protocol,
+  LU_W_auth,
+  LU_W_host,
+  LU_W_port,
+  LU_W_hostname,
+  LU_W_hash,
+  LU_W_search,
+  LU_W_pathname,
+  LU_W_path,
+  LU_W_href,
+  LU_W_query,
+  LU_W_slashes,
+};
+
 typedef struct {
   ScrStr *protocol, *auth, *host, *port, *hostname, *hash, *search, *query, *pathname, *path,
       *href;
   ScrDyn *query_obj; /* parseQueryString's object (query stays NULL) */
   bool slashes;
+  bool fast_path;
+  uint32_t wrote;
 } LegacyUrl;
+
+/* A JavaScript property read of a user object, the way Node's own body reads
+ * these fields: an accessor's getter runs with the object as receiver and a
+ * throw stays pending. +1; answers undefined when the member is absent. */
+static ScrDyn *lu_read(const ScrDyn *obj, const char *key) {
+  return scr_dyn_obj_read(obj, key, strlen(key));
+}
+
+/* A field a user object left for the record, as text: a string as itself, any
+ * other truthy value as String(value), NULL when falsy or absent. */
+static ScrStr *lu_value_text(const ScrDyn *value) {
+  if (!lu_dyn_truthy(value)) return NULL;
+  if (value->kind == SCR_DYN_STR) return scr_str_retain(value->v.str);
+  return scr_dyn_string_coerce_js((ScrDyn *)value);
+}
+
+/* A hostname the way Node keeps it: any value that is not a string reads back
+ * as NULL, which the parse then replaces with the empty string. */
+static ScrStr *lu_string_text(const ScrDyn *value) {
+  return value->kind == SCR_DYN_STR ? scr_str_retain(value->v.str) : NULL;
+}
+
+#define LU_SET(u, field, value) (lu_set(&(u)->field, (value)), (u)->wrote |= 1u << LU_W_##field)
+
+#define LU_HANDOVER_FIELDS \
+  ((1u << LU_W_protocol) | (1u << LU_W_slashes) | (1u << LU_W_auth) | (1u << LU_W_host))
+
+/* parseQueryString's object as the record's query, which the write-back
+ * assigns even when it is empty. */
+static void lu_take_query(LegacyUrl *self, ScrDyn *object) {
+  if (self->query_obj) scr_dyn_release(self->query_obj);
+  self->query_obj = object;
+  self->wrote |= 1u << LU_W_query;
+}
+
+static ScrDyn *lu_raw_field(const ScrDyn *obj, const char *key);
+static ScrDyn *lu_box(const ScrStr *s);
+static void lu_put(ScrDyn *o, const char *key, ScrDyn *value);
+static void lu_write_record(ScrDyn *o, const LegacyUrl *after);
+static bool lu_fill(LegacyUrl *self, const ScrDyn *source, uint32_t bit, ScrStr **slot, bool text);
+static bool lu_fill_format(LegacyUrl *self, const ScrDyn *source);
+
+static SCR_TL ScrDyn *lu_parse_host_method = NULL;
 
 static void lu_free(LegacyUrl *u) {
   ScrStr **fields[] = {&u->protocol, &u->auth,     &u->host, &u->port, &u->hostname, &u->hash,
@@ -152,6 +215,8 @@ static void lu_copy(LegacyUrl *dst, const LegacyUrl *src) {
   dst->href = lu_ref(src->href);
   dst->query_obj = src->query_obj ? scr_dyn_retain(src->query_obj) : NULL;
   dst->slashes = src->slashes;
+  dst->fast_path = src->fast_path;
+  dst->wrote = 0;
 }
 
 /* ── warnings ──────────────────────────────────────────────────────── */
@@ -331,7 +396,8 @@ static bool lu_host_forbidden(const ScrStr *h, bool ipv6) {
 
 /* Url.prototype.parse(url, parseQueryString, slashesDenoteHost) over an
  * empty record. False with an error pending. */
-static bool lu_parse(LegacyUrl *self, const ScrStr *url, bool parse_query, bool slashes_denote_host) {
+static bool lu_parse(LegacyUrl *self, const ScrStr *url, bool parse_query, bool slashes_denote_host,
+                     const ScrDyn *source) {
   const char *s = url->data;
   size_t n = url->len;
   /* Trim (C0 controls, space, U+00A0, U+FEFF) and turn backslashes before
@@ -413,20 +479,21 @@ static bool lu_parse(LegacyUrl *self, const ScrStr *url, bool parse_query, bool 
         i += len;
       }
       if (ok) {
-        self->path = scr_str_retain(rest_str);
-        self->href = scr_str_retain(rest_str);
-        self->pathname = lu_str(r, query_at);
+        self->fast_path = true;
+        LU_SET(self, path, scr_str_retain(rest_str));
+        LU_SET(self, href, scr_str_retain(rest_str));
+        LU_SET(self, pathname, lu_str(r, query_at));
         if (query_at < rn) {
-          self->search = lu_str(r + query_at, rn - query_at);
+          LU_SET(self, search, lu_str(r + query_at, rn - query_at));
           if (parse_query) {
             ScrStr *q = lu_str(r + query_at + 1, rn - query_at - 1);
-            self->query_obj = scr_qs_parse_dyn(q);
+            lu_take_query(self, scr_qs_parse_dyn(q));
             scr_str_release(q);
           } else {
-            self->query = lu_str(r + query_at + 1, rn - query_at - 1);
+            LU_SET(self, query, lu_str(r + query_at + 1, rn - query_at - 1));
           }
         } else if (parse_query) {
-          self->query_obj = scr_dyn_new_obj_null_proto();
+          lu_take_query(self, scr_dyn_new_obj_null_proto());
         }
         free(rest.p);
         scr_str_release(rest_str);
@@ -458,7 +525,7 @@ static bool lu_parse(LegacyUrl *self, const ScrStr *url, bool parse_query, bool 
       }
       lower_proto = lu_str(lower, j + 1);
       free(lower);
-      self->protocol = scr_str_retain(lower_proto);
+      LU_SET(self, protocol, scr_str_retain(lower_proto));
       lu_span_drop(&rest, j + 1);
     }
   }
@@ -477,6 +544,7 @@ static bool lu_parse(LegacyUrl *self, const ScrStr *url, bool parse_query, bool 
     if (slashes && !(proto && lu_hostless_protocol(lower_proto))) {
       lu_span_drop(&rest, 2);
       self->slashes = true;
+      self->wrote |= 1u << LU_W_slashes;
     }
   }
 
@@ -520,30 +588,99 @@ static bool lu_parse(LegacyUrl *self, const ScrStr *url, bool parse_query, bool 
         failed = true;
         goto done;
       }
-      self->auth = auth;
+      LU_SET(self, auth, auth);
       host_start = (size_t)at_sign + 1;
     }
     if (non_host == -1) {
-      self->host = lu_str(rest.p + host_start, rest.n - host_start);
+      LU_SET(self, host, lu_str(rest.p + host_start, rest.n - host_start));
       rest.n = 0;
     } else {
-      self->host = lu_str(rest.p + host_start, (size_t)non_host - host_start);
+      LU_SET(self, host, lu_str(rest.p + host_start, (size_t)non_host - host_start));
       lu_span_drop(&rest, (size_t)non_host);
     }
 
+    ScrDyn *receiver = NULL, *method = NULL;
+    if (source) {
+      ScrDyn *staged = (ScrDyn *)source;
+      if (self->wrote & (1u << LU_W_protocol)) lu_put(staged, "protocol", lu_box(self->protocol));
+      if (scr_exc_pending()) {
+        failed = true;
+        goto done;
+      }
+      if (self->wrote & (1u << LU_W_slashes)) lu_put(staged, "slashes", scr_dyn_new_bool(true));
+      if (scr_exc_pending()) {
+        failed = true;
+        goto done;
+      }
+      if (self->wrote & (1u << LU_W_auth)) lu_put(staged, "auth", lu_box(self->auth));
+      if (scr_exc_pending()) {
+        failed = true;
+        goto done;
+      }
+      if (self->wrote & (1u << LU_W_host)) lu_put(staged, "host", lu_box(self->host));
+      if (scr_exc_pending()) {
+        failed = true;
+        goto done;
+      }
+      self->wrote &= ~LU_HANDOVER_FIELDS;
+      method = lu_read(source, "parseHost");
+      if (!method) {
+        failed = true;
+        goto done;
+      }
+      if (method != lu_parse_host_method) receiver = staged;
+    }
+    if (receiver) {
+      scr_dyn_this_push_dyn(receiver);
+      ScrDyn *ignored = scr_dyn_call(method, NULL, 0, "this.parseHost");
+      scr_dyn_this_pop();
+      scr_dyn_release(ignored);
+      if (scr_exc_pending()) {
+        scr_dyn_release(method);
+        failed = true;
+        goto done;
+      }
+      ScrDyn *protocol = lu_read(receiver, "protocol");
+      ScrDyn *auth = protocol ? lu_read(receiver, "auth") : NULL;
+      ScrDyn *hostname = auth ? lu_read(receiver, "hostname") : NULL;
+      ScrDyn *port = hostname ? lu_read(receiver, "port") : NULL;
+      ScrDyn *slashes = port ? lu_read(receiver, "slashes") : NULL;
+      if (slashes) {
+        lu_set(&self->protocol, lu_value_text(protocol));
+        lu_set(&self->auth, lu_value_text(auth));
+        lu_set(&self->hostname, lu_string_text(hostname));
+        lu_set(&self->port, lu_value_text(port));
+        self->slashes = lu_dyn_truthy(slashes);
+      }
+      scr_dyn_release(protocol);
+      scr_dyn_release(auth);
+      scr_dyn_release(hostname);
+      scr_dyn_release(port);
+      scr_dyn_release(slashes);
+      if (scr_exc_pending()) {
+        scr_dyn_release(method);
+        failed = true;
+        goto done;
+      }
+    }
+    scr_dyn_release(method);
     /* parseHost: portPattern /:[0-9]*$/ */
-    {
+    if (!receiver) {
       const ScrStr *h = self->host;
       size_t k = h->len;
       while (k > 0 && h->data[k - 1] >= '0' && h->data[k - 1] <= '9') k--;
       size_t host_len = h->len;
       if (k > 0 && h->data[k - 1] == ':') {
-        if (h->len - k > 0) self->port = lu_str(h->data + k, h->len - k);
+        if (h->len - k > 0) LU_SET(self, port, lu_str(h->data + k, h->len - k));
         host_len = k - 1;
       }
-      if (host_len > 0) self->hostname = lu_str(h->data, host_len);
+      if (host_len > 0) LU_SET(self, hostname, lu_str(h->data, host_len));
     }
-    if (!self->hostname) self->hostname = lu_str("", 0);
+    if (!receiver && !lu_fill(self, source, LU_W_hostname, &self->hostname, false)) {
+      failed = true;
+      goto done;
+    }
+    if (!self->hostname) LU_SET(self, hostname, lu_str("", 0));
 
     bool ipv6 = lu_ipv6_hostname(self->hostname);
     if (!ipv6) {
@@ -572,14 +709,14 @@ static bool lu_parse(LegacyUrl *self, const ScrStr *url, bool parse_query, bool 
         ScrStr *joined = scr_jb_finish(&moved);
         lu_span_set(&rest, joined->data, joined->len);
         scr_str_release(joined);
-        lu_set(&self->hostname, lu_str(h->data, i));
+        LU_SET(self, hostname, lu_str(h->data, i));
         break;
       }
     }
     if (lu_utf16_len(self->hostname) > 255) {
-      lu_set(&self->hostname, lu_str("", 0));
+      LU_SET(self, hostname, lu_str("", 0));
     } else {
-      lu_set(&self->hostname, scr_str_to_lower(self->hostname));
+      LU_SET(self, hostname, scr_str_to_lower(self->hostname));
     }
     if (self->hostname->len > 0) {
       if (ipv6) {
@@ -590,13 +727,17 @@ static bool lu_parse(LegacyUrl *self, const ScrStr *url, bool parse_query, bool 
         }
       } else {
         ScrStr *ascii = scr_idna_to_ascii(self->hostname->data, self->hostname->len);
-        lu_set(&self->hostname, ascii);
+        LU_SET(self, hostname, ascii);
         if (ascii->len == 0 || lu_host_forbidden(ascii, false)) {
           lu_throw_invalid_url();
           failed = true;
           goto done;
         }
       }
+    }
+    if (!lu_fill(self, source, LU_W_port, &self->port, true)) {
+      failed = true;
+      goto done;
     }
     {
       ScrJsonBuf hb;
@@ -606,11 +747,11 @@ static bool lu_parse(LegacyUrl *self, const ScrStr *url, bool parse_query, bool 
         scr_jb_putc(&hb, ':');
         scr_jb_put_str(&hb, self->port);
       }
-      lu_set(&self->host, scr_jb_finish(&hb));
+      LU_SET(self, host, scr_jb_finish(&hb));
     }
     if (ipv6) {
       const ScrStr *h = self->hostname;
-      lu_set(&self->hostname, lu_str(h->data + 1, h->len >= 2 ? h->len - 2 : 0));
+      LU_SET(self, hostname, lu_str(h->data + 1, h->len >= 2 ? h->len - 2 : 0));
       if (rest.n == 0 || rest.p[0] != '/') {
         char *grown = malloc(rest.n + 1);
         if (!grown) scr_trap("scriptc: out of memory\n");
@@ -647,7 +788,7 @@ static bool lu_parse(LegacyUrl *self, const ScrStr *url, bool parse_query, bool 
   long question = -1, hash_at = -1;
   for (size_t i = 0; i < rest.n; i++) {
     if (rest.p[i] == '#') {
-      self->hash = lu_str(rest.p + i, rest.n - i);
+      LU_SET(self, hash, lu_str(rest.p + i, rest.n - i));
       hash_at = (long)i;
       break;
     }
@@ -655,39 +796,48 @@ static bool lu_parse(LegacyUrl *self, const ScrStr *url, bool parse_query, bool 
   }
   if (question != -1) {
     size_t stop = hash_at == -1 ? rest.n : (size_t)hash_at;
-    self->search = lu_str(rest.p + question, stop - (size_t)question);
+    LU_SET(self, search, lu_str(rest.p + question, stop - (size_t)question));
     ScrStr *q = lu_str(rest.p + question + 1, stop - (size_t)question - 1);
     if (parse_query) {
-      self->query_obj = scr_qs_parse_dyn(q);
+      lu_take_query(self, scr_qs_parse_dyn(q));
       scr_str_release(q);
     } else {
-      self->query = q;
+      LU_SET(self, query, q);
     }
   } else if (parse_query) {
-    self->query_obj = scr_dyn_new_obj_null_proto();
+    lu_take_query(self, scr_dyn_new_obj_null_proto());
   }
   bool use_question = question != -1 && (hash_at == -1 || question < hash_at);
   long first = use_question ? question : hash_at;
   if (first == -1) {
-    if (rest.n > 0) self->pathname = lu_str(rest.p, rest.n);
+    if (rest.n > 0) LU_SET(self, pathname, lu_str(rest.p, rest.n));
   } else if (first > 0) {
-    self->pathname = lu_str(rest.p, (size_t)first);
+    LU_SET(self, pathname, lu_str(rest.p, (size_t)first));
   }
   if (lu_slashed_protocol(lower_proto) && lu_truthy(self->hostname) && !lu_truthy(self->pathname))
-    lu_set(&self->pathname, lu_str("/", 1));
+    LU_SET(self, pathname, lu_str("/", 1));
+  if (!lu_fill(self, source, LU_W_search, &self->search, true) ||
+      !lu_fill(self, source, LU_W_pathname, &self->pathname, true)) {
+    failed = true;
+    goto done;
+  }
   if (lu_truthy(self->pathname) || lu_truthy(self->search)) {
-    lu_set(&self->path, lu_cat(lu_truthy(self->pathname) ? self->pathname : NULL,
+    LU_SET(self, path, lu_cat(lu_truthy(self->pathname) ? self->pathname : NULL,
                                lu_truthy(self->search) ? self->search : NULL));
   }
   {
     /* format() stringifies an object query even when search wins, so a
      * lone surrogate in it throws here too. */
+    if (!lu_fill_format(self, source)) {
+      failed = true;
+      goto done;
+    }
     ScrStr *query = self->query_obj ? scr_qs_stringify(self->query_obj, NULL, NULL) : NULL;
     if (self->query_obj && !query) {
       failed = true;
       goto done;
     }
-    self->href = lu_format(self, query);
+    LU_SET(self, href, lu_format(self, query));
     if (query) scr_str_release(query);
     failed = self->href == NULL;
   }
@@ -701,6 +851,7 @@ done:
 /* ── checked-dynamic boundary ──────────────────────────────────────── */
 
 static ScrDyn *lu_box(const ScrStr *s) { return s ? scr_dyn_new_str((ScrStr *)s) : scr_dyn_new_null(); }
+static ScrDyn *lu_box_own(ScrStr *s);
 
 static SCR_TL ScrDyn *lu_prototype = NULL;
 static ScrDyn *lu_url_prototype(void);
@@ -755,7 +906,7 @@ ScrDyn *scr_url_legacy_parse(const ScrDyn *url, const ScrDyn *parse_query, const
   const ScrStr *s = lu_string_arg(url, "url");
   if (!s) return NULL;
   LegacyUrl u = {0};
-  if (!lu_parse(&u, s, scr_dyn_truthy(parse_query), scr_dyn_truthy(slashes))) {
+  if (!lu_parse(&u, s, lu_dyn_truthy(parse_query), lu_dyn_truthy(slashes), NULL)) {
     lu_free(&u);
     return NULL;
   }
@@ -768,17 +919,23 @@ ScrDyn *scr_url_legacy_parse(const ScrDyn *url, const ScrDyn *parse_query, const
  * falsy or absent value (format treats both alike), else the string; a
  * throwing conversion sets *failed. */
 static ScrStr *lu_field(const ScrDyn *obj, const char *key, bool *failed) {
-  ScrDyn *v = NULL;
-  for (const ScrDyn *o = obj; o && !v; o = o->prototype) {
-    if (o->kind == SCR_DYN_OBJ) v = scr_dyn_obj_get(o, key, strlen(key));
+  ScrDyn *v = *failed ? NULL : lu_read(obj, key);
+  if (!v) {
+    *failed = true;
+    return NULL;
   }
-  if (!v || !scr_dyn_truthy(v) || *failed) return NULL;
-  if (v->kind == SCR_DYN_STR) return scr_str_retain(v->v.str);
-  ScrStr *s = scr_dyn_string_coerce_js(v);
-  if (!s) *failed = true;
-  return s;
+  ScrStr *text = lu_value_text(v);
+  scr_dyn_release(v);
+  if (scr_exc_pending()) {
+    scr_str_release(text);
+    *failed = true;
+    return NULL;
+  }
+  return text;
 }
 
+/* A field of an object the runtime built itself (a resolution's result): its
+ * own data slot, borrowed, with no accessor to run. */
 static ScrDyn *lu_raw_field(const ScrDyn *obj, const char *key) {
   for (const ScrDyn *o = obj; o; o = o->prototype) {
     if (o->kind != SCR_DYN_OBJ) continue;
@@ -792,7 +949,7 @@ static ScrDyn *lu_raw_field(const ScrDyn *obj, const char *key) {
 static ScrStr *lu_format_whatwg(ScrUrl *url, const ScrDyn *options) {
   bool fragment = true, unicode = false, search = true, auth = true;
   options = lu_unwrap(options);
-  if (options && scr_dyn_truthy(options)) {
+  if (options && lu_dyn_truthy(options)) {
     /* validateObject: any object but an array or a function. */
     bool array = options->kind == SCR_DYN_ARR ||
                  (options->kind == SCR_DYN_TYPED_REF && scr_dyn_typed_ref_array_ops(options));
@@ -807,11 +964,14 @@ static ScrStr *lu_format_whatwg(ScrUrl *url, const ScrDyn *options) {
     const ScrDyn *o = view ? view : options;
     const char *names[] = {"fragment", "unicode", "search", "auth"};
     bool *slots[] = {&fragment, &unicode, &search, &auth};
-    for (size_t i = 0; i < 4; i++) {
-      ScrDyn *v = lu_raw_field(o, names[i]);
-      if (v && v->kind != SCR_DYN_NULL && v->kind != SCR_DYN_UNDEF) *slots[i] = scr_dyn_truthy(v);
+    for (size_t i = 0; i < 4 && !scr_exc_pending(); i++) {
+      ScrDyn *v = lu_read(o, names[i]);
+      if (!v) break;
+      if (v->kind != SCR_DYN_NULL && v->kind != SCR_DYN_UNDEF) *slots[i] = lu_dyn_truthy(v);
+      scr_dyn_release(v);
     }
     if (view) scr_dyn_release(view);
+    if (scr_exc_pending()) return NULL;
   }
   ScrUrl copy = *url;
   ScrStr *empty = lu_str("", 0);
@@ -847,10 +1007,16 @@ static ScrStr *lu_format_object(const ScrDyn *object) {
   u.hostname = lu_field(o, "hostname", &failed);
   u.port = lu_field(o, "port", &failed);
   u.search = lu_field(o, "search", &failed);
-  const ScrDyn *slashes = lu_raw_field(o, "slashes");
-  u.slashes = slashes && scr_dyn_truthy(slashes);
+  ScrDyn *slashes = failed ? NULL : lu_read(o, "slashes");
+  if (slashes) {
+    u.slashes = lu_dyn_truthy(slashes);
+    scr_dyn_release(slashes);
+  }
+  if (scr_exc_pending()) failed = true;
+  ScrDyn *query_node = failed ? NULL : lu_read(o, "query");
+  if (!query_node) failed = true;
+  const ScrDyn *q = failed ? NULL : lu_unwrap(query_node);
   ScrStr *query = NULL;
-  const ScrDyn *q = failed ? NULL : lu_unwrap(lu_raw_field(o, "query"));
   if (q && (q->kind == SCR_DYN_OBJ || q->kind == SCR_DYN_ARR || q->kind == SCR_DYN_TYPED_REF ||
             q->kind == SCR_DYN_HANDLE)) {
     query = scr_qs_stringify(q, NULL, NULL);
@@ -858,6 +1024,7 @@ static ScrStr *lu_format_object(const ScrDyn *object) {
   }
   ScrStr *out = failed ? NULL : lu_format(&u, query);
   if (query) scr_str_release(query);
+  if (query_node) scr_dyn_release(query_node);
   lu_free(&u);
   if (view) scr_dyn_release(view);
   return out;
@@ -869,7 +1036,7 @@ ScrStr *scr_url_legacy_format(const ScrDyn *object, const ScrDyn *options, bool 
     lu_warn_parse(warn);
     LegacyUrl u = {0};
     ScrStr *out = NULL;
-    if (lu_parse(&u, object->v.str, false, false)) out = lu_format(&u, NULL);
+    if (lu_parse(&u, object->v.str, false, false, NULL)) out = lu_format(&u, NULL);
     lu_free(&u);
     return out;
   }
@@ -914,29 +1081,199 @@ static ScrDyn *lu_proto_format(ScrClosure *closure, ScrDyn *const *args, size_t 
   return boxed;
 }
 
-static ScrDyn *lu_proto_fenced(const char *method) {
-  ScrJsonBuf message;
-  scr_jb_init(&message);
-  scr_jb_puts(&message, "Url.prototype.");
-  scr_jb_puts(&message, method);
-  scr_jb_puts(&message, " has no lowering; use url.parse, url.format or url.resolve");
-  ScrStr *text = scr_jb_finish(&message);
-  scr_throw_error_msg_code(SCR_ERR_ERROR, text->data, text->len, "SC2020");
-  scr_str_release(text);
-  return NULL;
+/* JS `===` for values that may be absent, which an absent property reads as
+ * undefined. */
+static bool lu_same(const ScrDyn *a, const ScrDyn *b) {
+  if (!a || !b) return !a && !b;
+  return scr_dyn_strict_eq(a, b);
 }
 
-#define LU_FENCED_METHOD(name)                                                     \
-  static ScrDyn *lu_proto_##name(ScrClosure *closure, ScrDyn *const *args, size_t argc) { \
-    (void)closure;                                                                 \
-    (void)args;                                                                    \
-    (void)argc;                                                                    \
-    return lu_proto_fenced(#name);                                                 \
+/* `value !== null`: an absent property reads as undefined and passes. */
+static bool lu_not_null(const ScrDyn *value) {
+  const ScrDyn *v = lu_unwrap(value);
+  return v && v->kind != SCR_DYN_NULL;
+}
+
+/* `o[key] = value` as a strict-mode dynamic write; value moves in, and NULL
+ * writes undefined. */
+static void lu_put(ScrDyn *o, const char *key, ScrDyn *value) {
+  ScrDyn *v = value ? value : scr_dyn_undefined();
+  ScrStr *k = lu_cstr(key);
+  scr_dyn_key_set(o, k, v);
+  scr_str_release(k);
+  if (value) scr_dyn_release(value);
+}
+
+/* One receiver field into the record, through its accessor, unless the parse
+ * already assigned it: the record keeps what the parse does not. A hostname
+ * keeps only a string (Node's typeof rule); every other field takes a truthy
+ * value's text. False with a getter's exception pending. */
+static bool lu_fill(LegacyUrl *self, const ScrDyn *source, uint32_t bit, ScrStr **slot, bool text) {
+  static const char *const names[] = {"protocol", "auth",    "host",     "port", "hostname", "hash",
+                                      "search",   "pathname", "path",    "href", "query",    "slashes"};
+  if (!source || (self->wrote & (1u << bit))) return true;
+  ScrDyn *value = lu_read(source, names[bit]);
+  if (!value) return false;
+  if (bit == LU_W_query && value->kind != SCR_DYN_STR && lu_dyn_truthy(value)) {
+    lu_take_query(self, value);
+    return true;
   }
-LU_FENCED_METHOD(parse)
-LU_FENCED_METHOD(resolve)
-LU_FENCED_METHOD(resolveObject)
-LU_FENCED_METHOD(parseHost)
+  lu_set(slot, text ? lu_value_text(value) : lu_string_text(value));
+  scr_dyn_release(value);
+  return !scr_exc_pending();
+}
+
+/* The receiver fields format reads, in format's own order, for the ones the
+ * parse has not assigned. */
+static bool lu_fill_format(LegacyUrl *self, const ScrDyn *source) {
+  if (!source) return true;
+  static const struct {
+    uint32_t bit;
+    size_t offset;
+  } order[] = {
+      {LU_W_auth, offsetof(LegacyUrl, auth)},         {LU_W_protocol, offsetof(LegacyUrl, protocol)},
+      {LU_W_pathname, offsetof(LegacyUrl, pathname)}, {LU_W_hash, offsetof(LegacyUrl, hash)},
+      {LU_W_host, offsetof(LegacyUrl, host)},         {LU_W_hostname, offsetof(LegacyUrl, hostname)},
+      {LU_W_port, offsetof(LegacyUrl, port)},         {LU_W_query, offsetof(LegacyUrl, query)},
+      {LU_W_search, offsetof(LegacyUrl, search)},
+  };
+  for (size_t i = 0; i < sizeof order / sizeof order[0]; i++) {
+    ScrStr **slot = (ScrStr **)((char *)self + order[i].offset);
+    if (!lu_fill(self, source, order[i].bit, slot, true)) return false;
+  }
+  if (!(self->wrote & (1u << LU_W_slashes))) {
+    ScrDyn *slashes = lu_read(source, "slashes");
+    if (!slashes) return false;
+    self->slashes = lu_dyn_truthy(slashes);
+    scr_dyn_release(slashes);
+  }
+  return !scr_exc_pending();
+}
+
+/* The fields the parse assigned, written back in Node's own assignment order,
+ * which decides where a receiver that did not own a field yet gets its key:
+ * the simple-path arm sets path, href, pathname, then search and query, and
+ * every other arm sets protocol, slashes, auth, host, port, hostname, hash,
+ * search, query, pathname, path, href. */
+static void lu_write_record(ScrDyn *o, const LegacyUrl *after) {
+  static const struct {
+    const char *name;
+    size_t offset;
+  } fields[] = {
+      {"protocol", offsetof(LegacyUrl, protocol)}, {"auth", offsetof(LegacyUrl, auth)},
+      {"host", offsetof(LegacyUrl, host)},         {"port", offsetof(LegacyUrl, port)},
+      {"hostname", offsetof(LegacyUrl, hostname)}, {"hash", offsetof(LegacyUrl, hash)},
+      {"search", offsetof(LegacyUrl, search)},     {"pathname", offsetof(LegacyUrl, pathname)},
+      {"path", offsetof(LegacyUrl, path)},         {"href", offsetof(LegacyUrl, href)},
+  };
+  static const signed char general[] = {0, -1, 1, 2, 3, 4, 5, 6, -2, 7, 8, 9};
+  static const signed char simple[] = {8, 9, 7, 6, -2};
+  const signed char *order = after->fast_path ? simple : general;
+  size_t count = after->fast_path ? sizeof simple : sizeof general;
+  for (size_t i = 0; i < count && !scr_exc_pending(); i++) {
+    if (order[i] < 0) {
+      if (order[i] == -1) {
+        if (after->wrote & (1u << LU_W_slashes)) lu_put(o, "slashes", scr_dyn_new_bool(true));
+      } else if (after->wrote & (1u << LU_W_query)) {
+        lu_put(o, "query",
+               after->query_obj ? scr_dyn_retain(after->query_obj) : lu_box(after->query));
+      }
+      continue;
+    }
+    if (!(after->wrote & (1u << order[i]))) continue;
+    ScrStr *const *now = (ScrStr *const *)((const char *)after + fields[order[i]].offset);
+    lu_put(o, fields[order[i]].name, lu_box(*now));
+  }
+}
+
+static ScrDyn *lu_proto_resolve(ScrClosure *closure, ScrDyn *const *args, size_t argc);
+static ScrDyn *lu_proto_resolveObject(ScrClosure *closure, ScrDyn *const *args, size_t argc);
+
+/* Url.prototype.parse(url, parseQueryString, slashesDenoteHost): Node's
+ * parse body over the receiver, which keeps every field it does not assign,
+ * and which must carry parseHost(). Answers the receiver. */
+static ScrDyn *lu_proto_parse(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)closure;
+  ScrDyn *self = scr_dyn_this_get();
+  ScrDyn *o = (ScrDyn *)lu_unwrap(self);
+  const ScrStr *text =
+      lu_string_arg(argc > 0 && args[0] ? lu_unwrap(args[0]) : scr_dyn_undefined(), "url");
+  if (!text) {
+    scr_dyn_release(self);
+    return NULL;
+  }
+  bool parse_query = argc > 1 && lu_dyn_truthy(lu_unwrap(args[1]));
+  bool slashes_denote_host = argc > 2 && lu_dyn_truthy(lu_unwrap(args[2]));
+  LegacyUrl after = {0};
+  bool ok = lu_parse(&after, text, parse_query, slashes_denote_host, o);
+  if (ok) {
+    lu_write_record(o, &after);
+  } else if (scr_exc_pending()) {
+    ScrCaught *held = scr_exc_take();
+    lu_write_record(o, &after);
+    if (!scr_exc_pending()) scr_rethrow(held);
+    scr_caught_release(held);
+  }
+  lu_free(&after);
+  if (!ok || scr_exc_pending()) {
+    scr_dyn_release(self);
+    return NULL;
+  }
+  return self;
+}
+
+/* Url.prototype.parseHost(): pulls the port off this.host with Node's
+ * portPattern /:[0-9]*$/ and moves the rest to this.hostname. A host that is
+ * not a string is String()ed for the pattern, and sliced only when a port
+ * matched, so a host without one is the hostname itself. */
+static ScrDyn *lu_proto_parseHost(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)closure;
+  (void)args;
+  (void)argc;
+  ScrDyn *self = scr_dyn_this_get();
+  ScrDyn *o = (ScrDyn *)lu_unwrap(self);
+  if (!o || o->kind == SCR_DYN_UNDEF || o->kind == SCR_DYN_NULL) {
+    char message[64];
+    int n = snprintf(message, sizeof message, "Cannot read properties of %s (reading 'host')",
+                     !o || o->kind == SCR_DYN_UNDEF ? "undefined" : "null");
+    scr_throw_error_msg(SCR_ERR_TYPE, message, (size_t)n);
+    scr_dyn_release(self);
+    return NULL;
+  }
+  ScrDyn *host = lu_read(o, "host");
+  if (!host) {
+    scr_dyn_release(self);
+    return NULL;
+  }
+  ScrStr *text = NULL;
+  if (host->kind == SCR_DYN_STR) text = scr_str_retain(host->v.str);
+  else text = scr_dyn_string_coerce_js(host);
+  if (!text) {
+    scr_dyn_release(host);
+    scr_dyn_release(self);
+    return NULL;
+  }
+  size_t digits = text->len;
+  while (digits > 0 && text->data[digits - 1] >= '0' && text->data[digits - 1] <= '9') digits--;
+  bool matched = digits > 0 && text->data[digits - 1] == ':';
+  size_t port_len = matched ? text->len - (digits - 1) : 0;
+  if (port_len > 1) lu_put(o, "port", lu_box_own(lu_str(text->data + digits, port_len - 1)));
+  if (!scr_exc_pending() && matched) {
+    if (host->kind != SCR_DYN_STR) {
+      static const char message[] = "host.slice is not a function";
+      scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
+    } else if (text->len > port_len) {
+      lu_put(o, "hostname", lu_box_own(lu_str(text->data, text->len - port_len)));
+    }
+  } else if (!scr_exc_pending() && lu_dyn_truthy(host)) {
+    lu_put(o, "hostname", scr_dyn_retain(host));
+  }
+  scr_str_release(text);
+  scr_dyn_release(host);
+  scr_dyn_release(self);
+  if (scr_exc_pending()) return NULL;
+  return scr_dyn_undefined();
+}
 
 static SCR_TL ScrDyn *lu_constructor = NULL;
 
@@ -967,6 +1304,11 @@ static ScrDyn *lu_construct(ScrClosure *closure, ScrDyn *const *args, size_t arg
 }
 
 static void lu_class_teardown(void) {
+  if (lu_parse_host_method) {
+    ScrDyn *method = lu_parse_host_method;
+    lu_parse_host_method = NULL;
+    scr_dyn_release(method);
+  }
   if (lu_constructor) {
     ScrDyn *ctor = lu_constructor;
     lu_constructor = NULL;
@@ -1015,10 +1357,12 @@ static ScrDyn *lu_url_class(void) {
   scr_dyn_obj_set(proto, "constructor", 11, scr_dyn_retain(ctor));
   size_t index = scr_dyn_obj_index_of(proto, "constructor", 11);
   if (index != SIZE_MAX) scr_dyn_obj_set_attrs_at(proto, index, true, false, true);
-  for (size_t i = 0; i < sizeof methods / sizeof methods[0]; i++)
-    scr_dyn_obj_set(proto, methods[i].name, strlen(methods[i].name),
-                    scr_dyn_new_func(scr_closure_new(NULL, 0), methods[i].thunk, methods[i].arity,
-                                     "native:url.Url", methods[i].name));
+  for (size_t i = 0; i < sizeof methods / sizeof methods[0]; i++) {
+    ScrDyn *fn = scr_dyn_new_func(scr_closure_new(NULL, 0), methods[i].thunk, methods[i].arity,
+                                  "native:url.Url", methods[i].name);
+    if (methods[i].thunk == lu_proto_parseHost) lu_parse_host_method = scr_dyn_retain(fn);
+    scr_dyn_obj_set(proto, methods[i].name, strlen(methods[i].name), fn);
+  }
   scr_dyn_fn_seed_prototype(ctor, scr_dyn_retain(proto));
   ScrDyn *table = scr_dyn_function_properties(ctor);
   index = scr_dyn_obj_index_of(table, "prototype", 9);
@@ -1113,6 +1457,621 @@ static void lu_auth_in_host(LegacyUrl *r) {
   lu_set(&r->auth, lu_str(r->host->data, first));
   lu_set(&r->hostname, scr_str_retain(host));
   lu_set(&r->host, host);
+}
+
+/* `relative.search !== null && relative.search !== undefined`: the guard reads
+ * the member once for null and twice otherwise, as Node's does. */
+static bool lu_search_present(const ScrDyn *relative) {
+  static const int nullish[] = {SCR_DYN_NULL, SCR_DYN_UNDEF};
+  for (size_t i = 0; i < sizeof nullish / sizeof nullish[0]; i++) {
+    ScrDyn *value = lu_read(relative, "search");
+    if (!value) return false;
+    bool present = !scr_exc_pending() && (int)value->kind != nullish[i];
+    scr_dyn_release(value);
+    if (!present) return false;
+  }
+  return true;
+}
+
+/* `o[key]` as an assignment copies it: the value, or undefined. */
+static ScrDyn *lu_src(const ScrDyn *o, const char *key) {
+  ScrDyn *v = lu_read(o, key);
+  return v ? v : scr_dyn_undefined();
+}
+
+/* `o[key]` read for its truthiness alone: false when absent or when a getter
+ * threw, which the caller's pending check picks up. */
+static bool lu_truthy_field(const ScrDyn *o, const char *key) {
+  ScrDyn *v = lu_read(o, key);
+  bool truthy = v && !scr_exc_pending() && lu_dyn_truthy(v);
+  scr_dyn_release(v);
+  return truthy;
+}
+
+/* An owned string as a fresh node, which releases it. */
+static ScrDyn *lu_box_own(ScrStr *s) {
+  ScrDyn *d = scr_dyn_new_str(s);
+  scr_str_release(s);
+  return d;
+}
+
+/* result[key] = relative[key] for every own enumerable key of relative,
+ * skipping one name (Node's Object.assign of the relative minus a field). */
+static void lu_assign_own(ScrDyn *result, const ScrDyn *relative, const char *skip) {
+  ScrArr *keys = scr_dyn_obj_key_strs(relative);
+  if (!keys) return;
+  size_t n = (size_t)scr_arr_len(keys);
+  for (size_t i = 0; i < n && !scr_exc_pending(); i++) {
+    ScrStr *key = scr_arr_get_ref(keys, (double)i);
+    if (!key) continue;
+    if (skip && lu_is(key, skip)) {
+      scr_str_release(key);
+      continue;
+    }
+    ScrDyn *value = scr_dyn_obj_read(relative, key->data, key->len);
+    if (!value) value = scr_dyn_undefined();
+    scr_dyn_key_set(result, key, value);
+    scr_dyn_release(value);
+    scr_str_release(key);
+  }
+  scr_arr_release(keys);
+}
+
+/* A truthy field that must be a string for the algorithm to read it: +1 text,
+ * NULL for a falsy field, false when the field is not a string. */
+static bool lu_path_value(const ScrDyn *value, ScrStr **out) {
+  const ScrDyn *v = lu_unwrap(value);
+  *out = NULL;
+  if (!v || !lu_dyn_truthy(v)) return true;
+  if (v->kind != SCR_DYN_STR) return false;
+  *out = scr_str_retain(v->v.str);
+  return true;
+}
+
+/* A host the algorithm pushes into a path segment: only a string carries text,
+ * and any other value stays out of the list, which a discarded segment never
+ * reads (Node keeps the value itself and joins it only if it survives). */
+static ScrStr *lu_segment_text(const ScrDyn *value) {
+  const ScrDyn *v = lu_unwrap(value);
+  return v && v->kind == SCR_DYN_STR && v->v.str->len > 0 ? scr_str_retain(v->v.str) : NULL;
+}
+
+/* `value.split('/')` for a truthy pathname, no segments for a falsy one. */
+static bool lu_split_path(const ScrDyn *value, LuPath *out) {
+  ScrStr *text = NULL;
+  if (!lu_path_value(value, &text)) return false;
+  if (text) lp_split(out, text);
+  scr_str_release(text);
+  return true;
+}
+
+/* result.path = (pathname || '') + (search || ''), as the record's format
+ * reads them. */
+static bool lu_set_path_dyn(ScrDyn *result) {
+  const ScrDyn *pathname = lu_raw_field(result, "pathname");
+  const ScrDyn *search = lu_raw_field(result, "search");
+  ScrStr *left = pathname && lu_dyn_truthy(pathname) ? scr_dyn_string_coerce_js((ScrDyn *)pathname)
+                                                     : lu_cstr("");
+  ScrStr *right = search && lu_dyn_truthy(search) ? scr_dyn_string_coerce_js((ScrDyn *)search)
+                                                  : lu_cstr("");
+  ScrStr *path = left && right ? lu_cat(left, right) : NULL;
+  scr_str_release(left);
+  scr_str_release(right);
+  if (!path) return false;
+  lu_put(result, "path", lu_box_own(path));
+  return true;
+}
+
+/* result.href = result.format(); the result back, or NULL with the pending
+ * exception. */
+static ScrDyn *lu_finish_href(ScrDyn *result) {
+  ScrStr *out = lu_format_object(result);
+  if (!out) {
+    scr_dyn_release(result);
+    return NULL;
+  }
+  lu_put(result, "href", lu_box_own(out));
+  return result;
+}
+
+/* The auth stuck only in the host ("local2@domain2"): split it out. */
+static void lu_auth_in_host_dyn(ScrDyn *result) {
+  const ScrDyn *host = lu_unwrap(lu_raw_field(result, "host"));
+  if (!host || host->kind != SCR_DYN_STR) return;
+  const ScrStr *h = host->v.str;
+  const char *at = memchr(h->data, '@', h->len);
+  if (!at || at == h->data) return;
+  size_t first = (size_t)(at - h->data);
+  const char *rest = at + 1;
+  size_t rest_len = h->len - first - 1;
+  const char *next = memchr(rest, '@', rest_len);
+  size_t second = next ? (size_t)(next - rest) : rest_len;
+  ScrStr *hostname = lu_str(rest, second);
+  lu_put(result, "auth", lu_box_own(lu_str(h->data, first)));
+  lu_put(result, "host", lu_box_own(scr_str_retain(hostname)));
+  lu_put(result, "hostname", lu_box_own(hostname));
+}
+
+/* The resolution with a relative value that is not a string: Node's
+ * Url.prototype.resolveObject body over the two records. */
+static ScrDyn *lu_resolve_body(const ScrDyn *self, ScrDyn *relative) {
+  ScrDyn *rel = (ScrDyn *)lu_unwrap(relative);
+  if (!rel || rel->kind == SCR_DYN_UNDEF || rel->kind == SCR_DYN_NULL) {
+    char message[64];
+    int n = snprintf(message, sizeof message, "Cannot read properties of %s (reading 'hash')",
+                     !rel || rel->kind == SCR_DYN_UNDEF ? "undefined" : "null");
+    scr_throw_error_msg(SCR_ERR_TYPE, message, (size_t)n);
+    return NULL;
+  }
+  LegacyUrl empty = {0};
+  ScrDyn *result = lu_to_dyn(&empty);
+  ScrDyn *assigned = scr_dyn_assign(result, self);
+  if (!assigned) {
+    scr_dyn_release(result);
+    return NULL;
+  }
+  scr_dyn_release(assigned);
+  lu_put(result, "hash", lu_src(rel, "hash"));
+  if (scr_exc_pending()) {
+    scr_dyn_release(result);
+    return NULL;
+  }
+
+  ScrDyn *href = lu_read(rel, "href");
+  if (!href) {
+    scr_dyn_release(result);
+    return NULL;
+  }
+  bool href_empty = href->kind == SCR_DYN_STR && href->v.str->len == 0;
+  scr_dyn_release(href);
+  if (href_empty) return lu_finish_href(result);
+
+  bool rel_slashes = lu_truthy_field(rel, "slashes");
+  if (scr_exc_pending()) {
+    scr_dyn_release(result);
+    return NULL;
+  }
+  if (rel_slashes && !lu_truthy_field(rel, "protocol")) {
+    if (scr_exc_pending()) {
+      scr_dyn_release(result);
+      return NULL;
+    }
+    lu_assign_own(result, rel, "protocol");
+    const ScrDyn *protocol = lu_raw_field(result, "protocol");
+    if (protocol && protocol->kind == SCR_DYN_STR && lu_slashed_protocol(protocol->v.str) &&
+        lu_dyn_truthy(lu_raw_field(result, "hostname")) &&
+        !lu_dyn_truthy(lu_raw_field(result, "pathname"))) {
+      lu_put(result, "pathname", lu_box_own(lu_cstr("/")));
+      lu_put(result, "path", lu_box_own(lu_cstr("/")));
+    }
+    return lu_finish_href(result);
+  }
+
+  ScrDyn *rel_protocol = lu_read(rel, "protocol");
+  if (!rel_protocol) {
+    scr_dyn_release(result);
+    return NULL;
+  }
+  bool rel_has_protocol = lu_dyn_truthy(rel_protocol);
+  if (rel_has_protocol && !lu_same(rel_protocol, lu_raw_field(result, "protocol"))) {
+    bool slashed = rel_protocol->kind == SCR_DYN_STR && lu_slashed_protocol(rel_protocol->v.str);
+    if (!slashed) {
+      ScrDyn *merged = scr_dyn_assign(result, rel);
+      scr_dyn_release(rel_protocol);
+      if (!merged) {
+        scr_dyn_release(result);
+        return NULL;
+      }
+      scr_dyn_release(merged);
+      return lu_finish_href(result);
+    }
+    lu_put(result, "protocol", scr_dyn_retain(rel_protocol));
+    if (!lu_truthy_field(rel, "host") && !lu_is(rel_protocol->v.str, "file") &&
+        !lu_is(rel_protocol->v.str, "file:") && !lu_hostless_protocol(rel_protocol->v.str)) {
+      LuPath rel_path = {0};
+      ScrDyn *rel_pathname = lu_read(rel, "pathname");
+      bool split = rel_pathname && lu_split_path(rel_pathname, &rel_path);
+      scr_dyn_release(rel_pathname);
+      if (!split) {
+        lp_free(&rel_path);
+        scr_dyn_release(rel_protocol);
+        if (!scr_exc_pending())
+          scr_throw_error_msg_code(SCR_ERR_ERROR, "resolved pathname is not a string",
+                                   sizeof "resolved pathname is not a string" - 1, "SC2020");
+        scr_dyn_release(result);
+        return NULL;
+      }
+      ScrStr *host = NULL;
+      while (rel_path.len && !host) {
+        ScrStr *seg = lp_shift(&rel_path);
+        if (seg->len) host = seg;
+        else scr_str_release(seg);
+      }
+      if (host) {
+        lu_put(rel, "host", lu_box_own(host));
+      } else {
+        lu_put(rel, "host", lu_box_own(lu_cstr("")));
+        if (!lu_truthy_field(rel, "hostname")) lu_put(rel, "hostname", lu_box_own(lu_cstr("")));
+      }
+      if (!lp_first_is(&rel_path, "")) lp_unshift(&rel_path, lu_cstr(""));
+      if (rel_path.len < 2) lp_unshift(&rel_path, lu_cstr(""));
+      lu_put(result, "pathname", lu_box_own(lp_join(&rel_path)));
+      lp_free(&rel_path);
+      if (scr_exc_pending()) {
+        scr_dyn_release(rel_protocol);
+        scr_dyn_release(result);
+        return NULL;
+      }
+    } else {
+      lu_put(result, "pathname", lu_src(rel, "pathname"));
+    }
+    lu_put(result, "search", lu_src(rel, "search"));
+    lu_put(result, "query", lu_src(rel, "query"));
+    ScrDyn *rel_host = lu_read(rel, "host");
+    lu_put(result, "host", lu_dyn_truthy(rel_host) ? scr_dyn_retain(rel_host) : lu_box_own(lu_cstr("")));
+    scr_dyn_release(rel_host);
+    lu_put(result, "auth", lu_src(rel, "auth"));
+    ScrDyn *rel_hostname = lu_read(rel, "hostname");
+    lu_put(result, "hostname",
+           lu_dyn_truthy(rel_hostname) ? scr_dyn_retain(rel_hostname) : lu_src(rel, "host"));
+    scr_dyn_release(rel_hostname);
+    lu_put(result, "port", lu_src(rel, "port"));
+    if (lu_dyn_truthy(lu_raw_field(result, "pathname")) ||
+        lu_dyn_truthy(lu_raw_field(result, "search"))) {
+      if (!lu_set_path_dyn(result)) {
+        scr_dyn_release(rel_protocol);
+        scr_dyn_release(result);
+        return NULL;
+      }
+    }
+    if (!lu_dyn_truthy(lu_raw_field(result, "slashes")))
+      lu_put(result, "slashes", lu_src(rel, "slashes"));
+    scr_dyn_release(rel_protocol);
+    return lu_finish_href(result);
+  }
+  scr_dyn_release(rel_protocol);
+
+  bool is_source_abs = false, is_rel_abs = false, rel_piece_truthy = false, pieces = false;
+  {
+    ScrStr *source_path = NULL, *pathname = NULL;
+    ScrDyn *source_piece = lu_read(result, "pathname");
+    ScrDyn *rel_piece = source_piece ? lu_read(rel, "pathname") : NULL;
+    pieces = rel_piece && lu_path_value(source_piece, &source_path) &&
+             lu_path_value(rel_piece, &pathname);
+    if (pieces) {
+      is_source_abs = source_path && source_path->len > 0 && source_path->data[0] == '/';
+      is_rel_abs = pathname && pathname->len > 0 && pathname->data[0] == '/';
+      rel_piece_truthy = lu_dyn_truthy(rel_piece);
+    }
+    scr_str_release(source_path);
+    scr_str_release(pathname);
+    scr_dyn_release(source_piece);
+    scr_dyn_release(rel_piece);
+  }
+  if (!pieces) {
+    if (!scr_exc_pending())
+      scr_throw_error_msg_code(SCR_ERR_ERROR, "resolved pathname is not a string",
+                               sizeof "resolved pathname is not a string" - 1, "SC2020");
+    scr_dyn_release(result);
+    return NULL;
+  }
+  is_rel_abs = lu_truthy_field(rel, "host") || is_rel_abs;
+  bool must_end_abs = is_rel_abs || is_source_abs ||
+                      (lu_dyn_truthy(lu_raw_field(result, "host")) && rel_piece_truthy);
+  bool remove_all_dots = must_end_abs;
+  LuPath src_path = {0}, rel_path = {0};
+  ScrDyn *source_split = lu_read(result, "pathname");
+  ScrDyn *rel_split = lu_read(rel, "pathname");
+  bool split = source_split && rel_split && lu_split_path(source_split, &src_path) &&
+               lu_split_path(rel_split, &rel_path);
+  scr_dyn_release(source_split);
+  scr_dyn_release(rel_split);
+  if (!split) {
+    lp_free(&src_path);
+    lp_free(&rel_path);
+    if (!scr_exc_pending())
+      scr_throw_error_msg_code(SCR_ERR_ERROR, "resolved pathname is not a string",
+                               sizeof "resolved pathname is not a string" - 1, "SC2020");
+    scr_dyn_release(result);
+    return NULL;
+  }
+  const ScrDyn *result_protocol = lu_raw_field(result, "protocol");
+  bool no_leading_slashes =
+      lu_dyn_truthy(result_protocol) &&
+      !(result_protocol->kind == SCR_DYN_STR && lu_slashed_protocol(result_protocol->v.str));
+
+  bool opaque_src_host = false;
+  if (no_leading_slashes) {
+    lu_put(result, "hostname", lu_box_own(lu_cstr("")));
+    lu_put(result, "port", scr_dyn_new_null());
+    ScrDyn *source_host = lu_read(result, "host");
+    ScrStr *host = source_host ? lu_segment_text(source_host) : NULL;
+    scr_dyn_release(source_host);
+    if (scr_exc_pending()) {
+      lp_free(&src_path);
+      lp_free(&rel_path);
+      scr_dyn_release(result);
+      return NULL;
+    }
+    if (host) {
+      if (src_path.len && src_path.items[0]->len == 0) lu_set(&src_path.items[0], scr_str_retain(host));
+      else lp_unshift(&src_path, scr_str_retain(host));
+    } else if (source_host && lu_dyn_truthy(source_host)) {
+      opaque_src_host = true;
+      if (src_path.len && src_path.items[0]->len == 0) lu_set(&src_path.items[0], lu_cstr(""));
+      else lp_unshift(&src_path, lu_cstr(""));
+    }
+    scr_str_release(host);
+    lu_put(result, "host", lu_box_own(lu_cstr("")));
+    if (rel_has_protocol) {
+      lu_put(rel, "hostname", scr_dyn_new_null());
+      lu_put(rel, "port", scr_dyn_new_null());
+      lu_put(result, "auth", scr_dyn_new_null());
+      ScrDyn *relative_host = lu_read(rel, "host");
+      ScrStr *rel_host = relative_host ? lu_segment_text(relative_host) : NULL;
+      scr_dyn_release(relative_host);
+      if (scr_exc_pending()) {
+        lp_free(&src_path);
+        lp_free(&rel_path);
+        scr_dyn_release(result);
+        return NULL;
+      }
+      if (rel_host) {
+        if (rel_path.len && rel_path.items[0]->len == 0) lu_set(&rel_path.items[0], scr_str_retain(rel_host));
+        else lp_unshift(&rel_path, scr_str_retain(rel_host));
+      }
+      scr_str_release(rel_host);
+      lu_put(rel, "host", scr_dyn_new_null());
+    }
+    bool rel_empty = rel_path.len > 0 && rel_path.items[0]->len == 0;
+    bool src_empty = src_path.len > 0 && src_path.items[0]->len == 0;
+    must_end_abs = must_end_abs && (rel_empty || src_empty);
+    if (scr_exc_pending()) {
+      lp_free(&src_path);
+      lp_free(&rel_path);
+      scr_dyn_release(result);
+      return NULL;
+    }
+  }
+
+  if (is_rel_abs) {
+    opaque_src_host = false;
+    ScrDyn *rel_host = lu_read(rel, "host");
+    if (lu_dyn_truthy(rel_host) ||
+        (rel_host && rel_host->kind == SCR_DYN_STR && rel_host->v.str->len == 0)) {
+      if (!lu_same(lu_raw_field(result, "host"), rel_host)) lu_put(result, "auth", scr_dyn_new_null());
+      lu_put(result, "host", scr_dyn_retain(rel_host));
+      lu_put(result, "port", lu_src(rel, "port"));
+    }
+    scr_dyn_release(rel_host);
+    ScrDyn *rel_hostname = lu_read(rel, "hostname");
+    if (lu_dyn_truthy(rel_hostname) ||
+        (rel_hostname && rel_hostname->kind == SCR_DYN_STR && rel_hostname->v.str->len == 0)) {
+      if (!lu_same(lu_raw_field(result, "hostname"), rel_hostname))
+        lu_put(result, "auth", scr_dyn_new_null());
+      lu_put(result, "hostname", scr_dyn_retain(rel_hostname));
+    }
+    scr_dyn_release(rel_hostname);
+    lu_put(result, "search", lu_src(rel, "search"));
+    lu_put(result, "query", lu_src(rel, "query"));
+    lp_free(&src_path);
+    src_path = rel_path;
+    rel_path = (LuPath){0};
+  } else if (rel_path.len) {
+    if (src_path.len) lp_remove(&src_path, src_path.len - 1);
+    for (size_t i = 0; i < rel_path.len; i++) lp_push(&src_path, scr_str_retain(rel_path.items[i]));
+    lu_put(result, "search", lu_src(rel, "search"));
+    lu_put(result, "query", lu_src(rel, "query"));
+  } else if (lu_search_present(rel)) {
+    if (no_leading_slashes) {
+      ScrStr *host = src_path.len ? lp_shift(&src_path) : NULL;
+      if (opaque_src_host) {
+        static const char message[] = "result.host.indexOf is not a function";
+        scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
+      }
+      lu_put(result, "hostname", host ? lu_box_own(host) : scr_dyn_undefined());
+      lu_put(result, "host", host ? lu_box_own(scr_str_retain(host)) : scr_dyn_undefined());
+      lu_auth_in_host_dyn(result);
+    }
+    lu_put(result, "search", lu_src(rel, "search"));
+    lu_put(result, "query", lu_src(rel, "query"));
+    if (lu_not_null(lu_raw_field(result, "pathname")) || lu_not_null(lu_raw_field(result, "search")))
+      lu_set_path_dyn(result);
+    lp_free(&src_path);
+    lp_free(&rel_path);
+    return lu_finish_href(result);
+  }
+
+  if (scr_exc_pending()) {
+    lp_free(&src_path);
+    lp_free(&rel_path);
+    scr_dyn_release(result);
+    return NULL;
+  }
+  if (!src_path.len) {
+    lu_put(result, "pathname", scr_dyn_new_null());
+    const ScrDyn *search = lu_raw_field(result, "search");
+    if (lu_dyn_truthy(search)) {
+      ScrStr *text = scr_dyn_string_coerce_js((ScrDyn *)search);
+      if (!text) {
+        lp_free(&src_path);
+        lp_free(&rel_path);
+        scr_dyn_release(result);
+        return NULL;
+      }
+      lu_put(result, "path", lu_box_own(lu_prefix("/", text)));
+      scr_str_release(text);
+    } else {
+      lu_put(result, "path", scr_dyn_new_null());
+    }
+    lp_free(&src_path);
+    lp_free(&rel_path);
+    return lu_finish_href(result);
+  }
+
+  const ScrStr *last = src_path.items[src_path.len - 1];
+  bool dots = lu_is(last, ".") || lu_is(last, "..");
+  bool has_trailing_slash =
+      (((lu_dyn_truthy(lu_raw_field(result, "host")) || lu_truthy_field(rel, "host") ||
+         src_path.len > 1) &&
+        dots) ||
+       last->len == 0);
+  size_t up = 0;
+  for (size_t i = src_path.len; i-- > 0;) {
+    const ScrStr *seg = src_path.items[i];
+    if (lu_is(seg, ".")) {
+      lp_remove(&src_path, i);
+    } else if (lu_is(seg, "..")) {
+      lp_remove(&src_path, i);
+      up++;
+    } else if (up) {
+      lp_remove(&src_path, i);
+      up--;
+    }
+  }
+  if (!must_end_abs && !remove_all_dots) {
+    for (; up; up--) lp_unshift(&src_path, lu_cstr(".."));
+  }
+  if (must_end_abs && !(src_path.len > 0 && src_path.items[0]->len == 0) &&
+      (src_path.len == 0 || src_path.items[0]->data[0] != '/'))
+    lp_unshift(&src_path, lu_cstr(""));
+  if (has_trailing_slash) {
+    ScrStr *joined = lp_join(&src_path);
+    if (joined->len == 0 || joined->data[joined->len - 1] != '/') lp_push(&src_path, lu_cstr(""));
+    scr_str_release(joined);
+  }
+  bool is_absolute = src_path.len > 0 && (src_path.items[0]->len == 0 || src_path.items[0]->data[0] == '/');
+  if (no_leading_slashes) {
+    ScrStr *host = is_absolute ? lu_cstr("") : src_path.len ? lp_shift(&src_path) : lu_cstr("");
+    if (!is_absolute && opaque_src_host) {
+      static const char message[] = "result.host.indexOf is not a function";
+      scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
+    }
+    lu_put(result, "hostname", lu_box_own(scr_str_retain(host)));
+    lu_put(result, "host", lu_box_own(host));
+    lu_auth_in_host_dyn(result);
+  }
+  if (lu_dyn_truthy(lu_raw_field(result, "host")) && src_path.len) must_end_abs = true;
+  if (must_end_abs && !is_absolute) lp_unshift(&src_path, lu_cstr(""));
+  if (!src_path.len) {
+    lu_put(result, "pathname", scr_dyn_new_null());
+    lu_put(result, "path", scr_dyn_new_null());
+  } else {
+    lu_put(result, "pathname", lu_box_own(lp_join(&src_path)));
+  }
+  if (lu_not_null(lu_raw_field(result, "pathname")) || lu_not_null(lu_raw_field(result, "search")))
+    lu_set_path_dyn(result);
+  ScrDyn *rel_auth = lu_read(rel, "auth");
+  if (lu_dyn_truthy(rel_auth)) lu_put(result, "auth", scr_dyn_retain(rel_auth));
+  scr_dyn_release(rel_auth);
+  if (!lu_dyn_truthy(lu_raw_field(result, "slashes")))
+    lu_put(result, "slashes", lu_src(rel, "slashes"));
+  lp_free(&src_path);
+  lp_free(&rel_path);
+  return lu_finish_href(result);
+}
+
+/* The resolution's answer, or NULL with the exception pending: a getter or
+ * setter the body ran may have thrown at any point. */
+static ScrDyn *lu_resolve_object_records(const ScrDyn *self, ScrDyn *relative) {
+  ScrDyn *result = lu_resolve_body(self, relative);
+  if (result && scr_exc_pending()) {
+    scr_dyn_release(result);
+    return NULL;
+  }
+  return result;
+}
+
+/* Url.prototype.resolveObject(relative): a string relative parses into a
+ * fresh Url first, as urlParse would answer one. */
+static ScrDyn *lu_resolve_object_call(const ScrDyn *self, const ScrDyn *relative) {
+  const ScrDyn *rel = lu_unwrap(relative);
+  ScrDyn *parsed = NULL;
+  if (rel && rel->kind == SCR_DYN_STR) {
+    LegacyUrl u = {0};
+    bool ok = lu_parse(&u, rel->v.str, false, true, NULL);
+    if (ok) parsed = lu_to_dyn(&u);
+    lu_free(&u);
+    if (!ok) return NULL;
+    rel = parsed;
+  }
+  ScrDyn *result = lu_resolve_object_records(self, (ScrDyn *)rel);
+  if (parsed) scr_dyn_release(parsed);
+  return result;
+}
+
+static ScrDyn *lu_proto_resolveObject(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)closure;
+  ScrDyn *self = scr_dyn_this_get();
+  ScrDyn *relative = argc > 0 ? args[0] : scr_dyn_undefined();
+  ScrDyn *result = lu_resolve_object_call(lu_unwrap(self), relative);
+  scr_dyn_release(self);
+  return result;
+}
+
+/* Url.prototype.resolve(relative): urlParse(relative, false, true) through
+ * the resolution, formatted back to a string. */
+static ScrDyn *lu_proto_resolve(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)closure;
+  ScrDyn *self = scr_dyn_this_get();
+  const ScrDyn *relative = argc > 0 && args[0] ? lu_unwrap(args[0]) : scr_dyn_undefined();
+  ScrDyn *rel = NULL;
+  const ScrStr *text = NULL;
+  if (relative && lu_is_url_instance(relative)) {
+    rel = scr_dyn_retain((ScrDyn *)relative);
+  } else {
+    text = lu_string_arg(relative, "url");
+    if (!text) {
+      scr_dyn_release(self);
+      return NULL;
+    }
+    lu_warn_parse(true);
+    LegacyUrl u = {0};
+    bool ok = lu_parse(&u, text, false, true, NULL);
+    if (ok) rel = lu_to_dyn(&u);
+    lu_free(&u);
+    if (!ok) {
+      scr_dyn_release(self);
+      return NULL;
+    }
+  }
+  ScrDyn *args1[1] = {rel};
+  ScrDyn *result = scr_dyn_invoke(self, "resolveObject", args1, 1, "this.resolveObject");
+  scr_dyn_release(rel);
+  if (!result) {
+    scr_dyn_release(self);
+    return NULL;
+  }
+  ScrDyn *out = scr_dyn_invoke(result, "format", NULL, 0, "format");
+  scr_dyn_release(result);
+  scr_dyn_release(self);
+  return out;
+}
+
+/* url.resolveObject(source, relative): a falsy source answers the relative
+ * value itself. */
+ScrDyn *scr_url_legacy_resolve_object(const ScrDyn *source, const ScrDyn *relative, bool warn) {
+  const ScrDyn *from = lu_unwrap(source);
+  if (!from || !lu_dyn_truthy(from))
+    return relative ? scr_dyn_retain((ScrDyn *)relative) : scr_dyn_undefined();
+  lu_warn_parse(warn);
+  ScrDyn *url_object = NULL;
+  if (lu_is_url_instance(from)) {
+    url_object = scr_dyn_retain((ScrDyn *)from);
+  } else {
+    const ScrStr *text = lu_string_arg(from, "url");
+    if (!text) return NULL;
+    LegacyUrl u = {0};
+    if (lu_parse(&u, text, false, true, NULL)) url_object = lu_to_dyn(&u);
+    lu_free(&u);
+    if (!url_object) return NULL;
+  }
+  ScrDyn *rel = relative ? scr_dyn_retain((ScrDyn *)relative) : scr_dyn_undefined();
+  ScrDyn *args[1] = {rel};
+  ScrDyn *result = scr_dyn_invoke(url_object, "resolveObject", args, 1, "this.resolveObject");
+  scr_dyn_release(rel);
+  scr_dyn_release(url_object);
+  return result;
 }
 
 /* Url.prototype.resolveObject(relative) with both records fresh parses. */
@@ -1305,9 +2264,9 @@ ScrStr *scr_url_legacy_resolve(const ScrDyn *from, const ScrDyn *to, bool warn) 
   if (!source) return NULL;
   LegacyUrl self = {0}, rel = {0}, result = {0};
   ScrStr *out = NULL;
-  if (lu_parse(&self, source, false, true)) {
+  if (lu_parse(&self, source, false, true, NULL)) {
     const ScrStr *relative = lu_string_arg(lu_unwrap(to), "url");
-    if (relative && lu_parse(&rel, relative, false, true)) {
+    if (relative && lu_parse(&rel, relative, false, true, NULL)) {
       lu_resolve_object(&result, &self, &rel);
       out = lu_format(&result, NULL);
     }

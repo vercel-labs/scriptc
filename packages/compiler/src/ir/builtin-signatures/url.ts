@@ -64,6 +64,7 @@ export const urlSignatures = defineLibFnSignatures({
   "url.legacyParse": { argTypes: [DYN, DYN, DYN, BOOL], result: DYN },
   "url.legacyFormat": { argTypes: [DYN, DYN, BOOL], result: STRING },
   "url.legacyResolve": { argTypes: [DYN, DYN, BOOL], result: STRING },
+  "url.legacyResolveObject": { argTypes: [DYN, DYN, BOOL], result: DYN },
   "url.domainToASCII": { argTypes: [DYN, BOOL], result: STRING },
   "url.domainToUnicode": { argTypes: [DYN, BOOL], result: STRING },
   /** url.urlToHttpOptions over a checked-dynamic argument: a URL answers

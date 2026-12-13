@@ -296,6 +296,7 @@ const LEGACY_URL_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "url.legacyFormat",
   "url.legacyParse",
   "url.legacyResolve",
+  "url.legacyResolveObject",
 ]);
 
 const UTIL_CALLABLE_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
@@ -2201,6 +2202,7 @@ const RUNTIME_FEATURE_RULES = {
     scan: computedBufferMemberScan,
     fns: [
       ...DYN_INVOKE_LIB_FNS,
+      ...LEGACY_URL_LIB_FNS,
       ...UTIL_CALLABLE_LIB_FNS,
       ...BUILTIN_CLASS_LIB_FNS,
       "util.promisifyDyn",

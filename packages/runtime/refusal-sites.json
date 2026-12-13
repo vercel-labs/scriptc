@@ -2077,8 +2077,8 @@
  },
  {
   "file": "scr_url_legacy.c",
-  "function": "lu_proto_fenced",
-  "message": " has no lowering; use url.parse, url.format or url.resolve",
+  "function": "lu_resolve_body",
+  "message": "resolved pathname is not a string",
   "code": "SC2020"
  },
  {

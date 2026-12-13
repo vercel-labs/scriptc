@@ -1249,7 +1249,11 @@ export function lowerLegacyUrlCall(
   loc: SrcLoc,
 ): IrExpr {
   const arity =
-    bi.member === "parse" ? 3 : bi.member === "format" || bi.member === "resolve" ? 2 : 1;
+    bi.member === "parse"
+      ? 3
+      : bi.member === "format" || bi.member === "resolve" || bi.member === "resolveObject"
+        ? 2
+        : 1;
   if (expr.arguments.nodes.some(ts.isSpreadElement) || expr.arguments.nodes.length > arity) {
     lowerer.noLowering(
       `url.${bi.member} with these arguments`,

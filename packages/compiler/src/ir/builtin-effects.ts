@@ -1528,6 +1528,7 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   "url.legacyParse",
   "url.legacyFormat",
   "url.legacyResolve",
+  "url.legacyResolveObject",
   "url.domainToASCII",
   "url.domainToUnicode",
   // ERR_INVALID_ARG_TYPE and the credentials' URIError.

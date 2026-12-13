@@ -66,6 +66,10 @@ ScrDyn *scr_url_legacy_class(void);
 void scr_url_legacy_class_release(void); /* drops the cached Url class (process-lifetime state) */
 ScrStr *scr_url_legacy_format(const ScrDyn *object, const ScrDyn *options, bool warn);
 ScrStr *scr_url_legacy_resolve(const ScrDyn *from, const ScrDyn *to, bool warn);
+/* url.resolveObject(source, relative): a falsy source answers the relative
+ * value itself, anything else resolves through a parse of the source. +1, or
+ * NULL with Node's error pending. */
+ScrDyn *scr_url_legacy_resolve_object(const ScrDyn *source, const ScrDyn *relative, bool warn);
 ScrStr *scr_url_domain_to_ascii(const ScrDyn *domain, bool missing);
 /* node:punycode (scr_url.c): punycode.js 2.1.0's encode/decode, toASCII/
  * toUnicode (mapDomain over RFC 3490 separators) and ucs2.decode (UTF-16

@@ -2309,6 +2309,7 @@ typedef struct {
   ScrDyn *exclude_fn;
   Matcher *exclude;
   size_t nexclude;
+  bool exclude_array;
   GwPat **patterns;
   size_t npatterns;
   GwMap stats, follow_stats, readdirs, realpaths, seen, subpatterns;
@@ -2731,7 +2732,7 @@ static bool gw_exclude_entry(Gw *w, ScrStr *name, ScrStr *parent, double kind) {
  * exclusion compares against the options cwd only for exclude patterns, as
  * Node sets the result set's root up. */
 static void gw_result(Gw *w, ScrStr *value, ScrStr *full) {
-  ScrStr *root = w->nexclude ? w->root : gw_cstr(w, ".");
+  ScrStr *root = w->exclude_array ? w->root : gw_cstr(w, ".");
   ScrStr *absolute = gw_resolve_root(w, root, value);
   if (!absolute || gw_is_excluded(w, absolute)) return;
   if (gw_get(&w->result_set, value)) return;
@@ -3088,6 +3089,7 @@ static bool gw_begin(Gw *w, const ScrDyn *pattern, const ScrDyn *options, ScrDyn
         ok = false;
       }
       if (ok) {
+        w->exclude_array = true;
         w->nexclude = list->v.arr.len;
         w->exclude = ar_alloc(&w->a, (w->nexclude ? w->nexclude : 1) * sizeof *w->exclude);
         for (size_t i = 0; ok && i < w->nexclude; i++) {

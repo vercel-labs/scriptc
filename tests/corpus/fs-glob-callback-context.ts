@@ -128,18 +128,26 @@ queue.push(
       next();
       return;
     }
-    try {
-      console.log("deleted sync", JSON.stringify(globSync("*")));
-    } catch (error) {
-      console.log("deleted sync threw", JSON.stringify(code(error)));
-    }
+    const attempt = (name: string, run: () => unknown): void => {
+      try {
+        console.log(name, JSON.stringify(run()));
+      } catch (error) {
+        console.log(name, JSON.stringify(code(error)));
+      }
+    };
+    attempt("deleted sync", () => globSync("*"));
+    attempt("deleted empty exclude", () => globSync("null", any({ cwd: "/dev", exclude: [] })));
+    attempt("deleted function exclude", () => globSync("null", any({ cwd: "/dev", exclude: () => false })));
     glob("*.x", (err: any, list: any) => {
       console.log("deleted callback", JSON.stringify(code(err)), list);
       glob("*", any({ cwd: "/dev" }), (cwdErr: any, absolute: any) => {
         glob("/dev/null", any({ cwd: "/dev" }), (patternErr: any, pattern: any) => {
-          process.chdir(parent);
-          console.log("deleted absolute", JSON.stringify(code(cwdErr)), absolute, JSON.stringify(code(patternErr)), pattern);
-          next();
+          glob("null", any({ cwd: "/dev", exclude: [] }), (emptyErr: any, empty: any) => {
+            process.chdir(parent);
+            console.log("deleted absolute", JSON.stringify(code(cwdErr)), absolute, JSON.stringify(code(patternErr)), pattern);
+            console.log("deleted callback empty exclude", JSON.stringify(code(emptyErr)), empty);
+            next();
+          });
         });
       });
     });

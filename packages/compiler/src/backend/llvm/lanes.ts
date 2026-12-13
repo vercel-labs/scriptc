@@ -160,9 +160,11 @@ export function laneLoopPlan(emitter: LlEmitter, loop: IrStmt): LoweredLanePlan 
   const plan = state.plans.get(loop);
   if (plan === undefined || plan.shape === "outer") return null;
   // The lane body stores the accumulator's double slot directly; an int32
-  // local keeps an integer in that slot, and its copies handle those loops.
+  // local keeps an integer in that slot, and its copies handle those loops,
+  // and a float local keeps a float there.
   if (plan.shape !== "store") {
-    if (emitter.int32Locals.has(plan.accumulator)) return null;
+    if (emitter.int32Locals.has(plan.accumulator) || emitter.floatLocals.has(plan.accumulator))
+      return null;
     const binding = emitter.binding(plan.accumulator);
     if (binding.kind !== "local" || binding.type.kind !== "f64") return null;
   }
@@ -1184,7 +1186,12 @@ export function outerLanePlan(emitter: LlEmitter, loop: IrStmt): OuterLoop | nul
   // body writes; the integer copies and the int32 kinds keep their values
   // somewhere else.
   const own = (id: string): string | null => {
-    if (emitter.integerLoopBindings.has(id) || emitter.int32Locals.has(id)) return null;
+    if (
+      emitter.integerLoopBindings.has(id) ||
+      emitter.int32Locals.has(id) ||
+      emitter.floatLocals.has(id)
+    )
+      return null;
     const binding = emitter.binding(id);
     return binding.kind === "local" && binding.type.kind === "f64" ? binding.slot : null;
   };

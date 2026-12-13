@@ -121,6 +121,7 @@ export interface RuntimeFeatureSet extends NativeLinkFeatures {
   genBind: boolean;
   genReceiver: boolean;
   recordSourceGet: boolean;
+  floatDigits: boolean;
   arrJoinStr: boolean;
   eventsOnceSignal: boolean;
   mime: boolean;
@@ -158,6 +159,9 @@ export interface RuntimeFeatureSet extends NativeLinkFeatures {
   computedRequire: boolean;
   warningReplace: boolean;
   promiseRejectDyn: boolean;
+  /** The uncaught-exception path needs no checked-dynamic support (plain
+   * build of scr_exception.c). */
+  plainErrorHandling?: boolean;
   /** The JavaScript object model build (t262-da §J): the runtime code every
    * feature reached only from JavaScript sources shares, the
    * SCR_JS_OBJECT_MODEL build of the units those features touch. Implies
@@ -436,6 +440,7 @@ export function effectiveRuntimeFeatures(
     genBind: features.genBind === true,
     genReceiver: features.genReceiver === true,
     recordSourceGet: features.recordSourceGet === true,
+    floatDigits: features.floatDigits === true,
     arrJoinStr: features.arrJoinStr === true,
     eventsOnceSignal: features.eventsOnceSignal === true,
     mime: features.mime === true,
@@ -460,6 +465,7 @@ export function effectiveRuntimeFeatures(
     computedRequire: features.computedRequire === true,
     warningReplace: features.warningReplace === true,
     promiseRejectDyn: features.promiseRejectDyn === true,
+    plainErrorHandling: features.plainErrorHandling === true,
     jsObjectModel,
     mutableBuffers: features.mutableBuffers === true,
     bigintBytes: features.bigintBytes === true,

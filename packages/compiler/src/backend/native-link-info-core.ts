@@ -50,6 +50,11 @@ export interface NativeLinkFeatures {
    * scr_async.c. Absent for every other program, so their objects stay
    * identical. */
   promiseRejectDyn?: boolean;
+  /** The uncaught-exception path needs no checked-dynamic support: the
+   * program reads no captured stack, catches nothing, throws only Errors
+   * and primitives, and has no dyn tier/async/island/worker surface. Links
+   * the plain build of scr_exception.c (no dyn stack/cause hooks). */
+  plainErrorHandling?: boolean;
   /** The program uses a runtime feature only a JavaScript source reaches:
    * links the SCR_JS_OBJECT_MODEL build of every unit those features touch
    * (t262-da §J). Absent for every other program, so their objects stay
@@ -238,6 +243,9 @@ export interface NativeLinkFeatures {
    * program, including one that only casts records, so a cast alone keeps
    * its runtime objects byte for byte. */
   recordSourceGet?: boolean;
+  /** Decimal digit forms for float formatting (scr_float_digits.c):
+   * external IR only. */
+  floatDigits?: boolean;
   /** A join of an array whose elements the compiler knows are strings:
    * scr_arr_join_str.c. Absent (false) for every other program, a join of
    * numbers among them, so they keep their runtime objects byte for byte. */

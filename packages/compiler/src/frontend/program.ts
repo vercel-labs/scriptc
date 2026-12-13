@@ -1763,10 +1763,11 @@ type JsxChecker = ReturnType<ts.Program["getTypeChecker"]>;
  * module-private prop type) usable, because the indexed access resolves where
  * the component is declared. A union props type is narrowed to the arm the
  * element's discriminant selects, since indexing the union itself would lose
- * it. Undefined for an intrinsic tag, a tag that is not an entity name, a
- * `key` or `ref` (which JSX types itself), a union no single discriminant
- * selects, and a generic component (whose instantiated props the printed
- * contextual type names). */
+ * it; a spread reads the whole props type, union or not. Undefined for an
+ * intrinsic tag, a tag that is not an entity name, a `key` or `ref` (which JSX
+ * types itself), a member of a union no single discriminant selects, and a
+ * generic component (whose instantiated props the printed contextual type
+ * names). */
 function jsxElementSlotText7(
   checker: JsxChecker,
   slot: JsxSlot7,
@@ -1776,13 +1777,25 @@ function jsxElementSlotText7(
   if (element === undefined) return undefined;
   const props = `${helpers.known()}<${helpers.props()}<typeof ${element.tagText}>>`;
   // A spread provides only some props; the element's other attributes supply
-  // the rest, and which union arm they select is the printed contextual type.
-  if (slot.name === null)
-    return element.arm === undefined
-      ? `${helpers.partial()}<${props} & { ref?: any; key?: any }>`
-      : undefined;
+  // the rest. A spread's contextual type is the whole props type, not the arm
+  // the attributes select, and the partial helper distributes over a union,
+  // so a union props type is named through the tag too rather than printed
+  // whole at every spread.
+  if (slot.name === null) return `${helpers.partial()}<${props} & { ref?: any; key?: any }>`;
+  // A member of a union no single arm answers keeps the printed contextual
+  // type, which is the member's own type rather than the props type.
+  if (element.props.isUnionType() && element.arm === undefined) return undefined;
+  // Discriminants that spell the props type's omitted optional members grow
+  // with the union, so the sites that select one arm share one declaration
+  // of them; an element's own attributes are spelled at the element.
+  const discriminants =
+    element.arm === undefined
+      ? undefined
+      : element.arm.omits
+        ? helpers.discriminants(element.props, element.arm.type, element.arm.discriminants)
+        : element.arm.discriminants;
   const target =
-    element.arm === undefined ? props : `${helpers.arm()}<${props}, ${element.arm.discriminants}>`;
+    discriminants === undefined ? props : `${helpers.arm()}<${props}, ${discriminants}>`;
   if (slot.name === "children" && slot.index !== undefined) {
     // One child of several is typed by one member of the children prop, and
     // the element passes them as an array or a tuple in source order.
@@ -1813,7 +1826,8 @@ function jsxPropertyType7(
 /** The tag of a value-based element whose props type the tag names exactly:
  * a function component checked against one non-generic call signature, or a
  * class component. A union props type carries the discriminant the element
- * provides, so the selected arm names the callback the site checked. */
+ * provides, so the selected arm, when one is, names the callback the site
+ * checked. */
 function jsxElementPropsTag7(
   checker: JsxChecker,
   opening: ts.JsxOpeningElement | ts.JsxSelfClosingElement,
@@ -1838,7 +1852,7 @@ function jsxElementPropsTag7(
   if (!props.isUnionType()) return { tagText, props };
   // Indexing the union would lose the arm the element's discriminant selects.
   const arm = jsxDiscriminant7(checker, props, opening);
-  return arm === undefined ? undefined : { tagText, props, arm };
+  return arm === undefined ? { tagText, props } : { tagText, props, arm };
 }
 
 /** The arm of a union of props types that the element's discriminants
@@ -1848,6 +1862,9 @@ type JsxArm7 = {
   /** The discriminants that narrowed the union, as the type literal the arm
    * helper's second argument takes: `{ kind: "left"; size: "s" }`. */
   discriminants: string;
+  /** Whether the discriminants spell an optional member the element omits,
+   * which the props type rather than the element's own text gives. */
+  omits: boolean;
 };
 
 /** A union property symbol's check flags that make it a discriminant: its
@@ -1860,6 +1877,8 @@ type JsxDiscriminator7 = {
   name: string;
   /** The value as type text (`"left"`, `1`, `true`, `undefined`). */
   text: string;
+  /** An optional property the element omits, read as `undefined`. */
+  omitted: boolean;
   accepts(member: ts.Symbol, type: ts.Type): boolean;
 };
 
@@ -1909,6 +1928,7 @@ function jsxDiscriminant7(
     discriminators.push({
       name,
       text: literal,
+      omitted: false,
       accepts: (_member, type) => checker.isTypeAssignableTo(literalType, type),
     });
   }
@@ -1919,6 +1939,7 @@ function jsxDiscriminant7(
     discriminators.push({
       name,
       text: "undefined",
+      omitted: true,
       accepts: (member, type) =>
         (member.flags & ts.SymbolFlags.Optional) !== 0 || jsxAcceptsUndefined7(type),
     });
@@ -1943,6 +1964,11 @@ function jsxDiscriminant7(
       );
     }
     if (!accepted.some(Boolean)) continue;
+    // An omitted member that keeps every arm still selected changes nothing,
+    // so only the ones that narrow are spelled: the props type has one per
+    // optional discriminant, and an element names few of them.
+    if (discriminator.omitted && accepted.every((keep, index) => keep === selected[index]))
+      continue;
     selected = accepted;
     used.push(discriminator);
   }
@@ -1954,7 +1980,11 @@ function jsxDiscriminant7(
       : JSON.stringify(discriminator.name);
     return `${key}: ${discriminator.text}`;
   });
-  return { type: chosen[0]!, discriminants: `{ ${members.join("; ")} }` };
+  return {
+    type: chosen[0]!,
+    discriminants: `{ ${members.join("; ")} }`,
+    omits: used.some((discriminator) => discriminator.omitted),
+  };
 }
 
 /** Whether the checker reads a JSX attribute value as a possible discriminant

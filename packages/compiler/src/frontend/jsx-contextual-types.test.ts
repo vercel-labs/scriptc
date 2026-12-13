@@ -312,8 +312,11 @@ test("an optional discriminant selects the arm that omits the member", () => {
     expect(lowered!.text).toMatch(
       /__jsx_arm<.+typeof Toggle>>, \{ active: false \}>\["onChange"\]/,
     );
+    // The omitted discriminant comes from the props type, so it is spelled
+    // once in a shared alias the site names.
+    expect(lowered!.text).toContain("type __jsx_discriminants = { active: undefined };");
     expect(lowered!.text).toMatch(
-      /__jsx_arm<.+typeof Toggle>>, \{ active: undefined \}>\["onChange"\]/,
+      /__jsx_arm<.+typeof Toggle>>, __jsx_discriminants>\["onChange"\]/,
     );
     expect(checkPreflight(load)).toEqual([]);
     // An element that omits the discriminant keeps the printed contextual
@@ -393,11 +396,126 @@ test("an omitted optional discriminant excludes the arms that require it", () =>
     // The checker reads the omitted `size` as `undefined`, which only the
     // first arm accepts.
     const lowered = load.jsxSources?.get(entry);
-    expect(lowered!.text).toMatch(
-      /__jsx_arm<.+typeof Panel>>, \{ kind: "left"; size: undefined \}>\["onPick"\]/,
+    expect(lowered!.text).toContain(
+      'type __jsx_discriminants = { kind: "left"; size: undefined };',
     );
+    expect(lowered!.text).toMatch(/__jsx_arm<.+typeof Panel>>, __jsx_discriminants>\["onPick"\]/);
     expect(checkPreflight(load)).toEqual([]);
     expect(parameterTypes(load, entry)).toEqual(["number"]);
+  } finally {
+    load.dispose();
+  }
+});
+
+/** A component whose union props type has `optional` optional discriminants,
+ * each of which an element that omits it needs to exclude one arm, and an
+ * entry with `uses` elements that omit them all. */
+function omittedDiscriminantsProject(optional: number, uses: number): string {
+  // Every arm has every member, so each is a discriminant of the union.
+  const members = (required: number): string =>
+    Array.from({ length: optional }, (_, i) =>
+      i === required ? `o${i}: 'y'` : `o${i}?: 'x'`,
+    ).join("; ");
+  const arms = Array.from(
+    { length: optional },
+    (_, i) => `  | { kind: 'a'; ${members(i)}; onPick: (x: string) => number }`,
+  );
+  const lines = ['import { Wide } from "./wide.js";', "export const picked: string[] = [];"];
+  for (let i = 0; i < uses; i++)
+    lines.push(
+      `export const use${i} = <Wide kind="a" onPick={(event) => picked.push(String(event))} />;`,
+    );
+  const entry = project("app.tsx", [...lines, ""].join("\n"));
+  writeFileSync(
+    join(dirname(entry), "wide.tsx"),
+    [
+      "export type WideProps =",
+      `  | { kind: 'a'; ${members(-1)}; onPick: (x: number) => number }`,
+      ...arms.map((arm, i) => (i === arms.length - 1 ? `${arm};` : arm)),
+      "export function Wide(props: WideProps) {",
+      "  return <div>{String(props.onPick)}</div>;",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  return entry;
+}
+
+test("omitted optional discriminants are spelled once however many elements omit them", () => {
+  const optional = 30;
+  const lowered = (uses: number): string => {
+    const entry = omittedDiscriminantsProject(optional, uses);
+    const load = loadProgram(entry);
+    try {
+      return load.jsxSources!.get(entry)!.text;
+    } finally {
+      load.dispose();
+    }
+  };
+  const few = lowered(50);
+  const many = lowered(400);
+  // Each further element adds its own text and the site's constraint, not the
+  // props type's discriminants: going from 50 to 400 elements grows the file
+  // by less per element than one spelling of the discriminants.
+  const discriminants = `{ ${Array.from({ length: optional }, (_, i) => `o${i}: undefined`).join("; ")} }`;
+  const perUse = (many.length - few.length) / 350;
+  expect(perUse).toBeLessThan(discriminants.length);
+  for (const [text, uses] of [
+    [few, 50],
+    [many, 400],
+  ] as const) {
+    // One declaration spells every omitted discriminant; each site names it.
+    expect(text.match(/type __jsx_discriminants\b/g)).toHaveLength(1);
+    expect(text.match(/o0: undefined/g)).toHaveLength(1);
+    expect(text.match(/__jsx_arm<[^;]*, __jsx_discriminants>\["onPick"\]/g)).toHaveLength(uses);
+  }
+  const entry = omittedDiscriminantsProject(optional, 2);
+  const load = loadProgram(entry);
+  try {
+    expect(checkPreflight(load)).toEqual([]);
+    expect(parameterTypes(load, entry)).toEqual(["number", "number"]);
+  } finally {
+    load.dispose();
+  }
+});
+
+test("a spread on a union props type names the props type rather than printing it", () => {
+  const entry = project(
+    "app.tsx",
+    [
+      'import { Panel } from "./panel.js";',
+      "export const picked: string[] = [];",
+      'export const left = <Panel {...{ kind: "left", onPick: (event) => picked.push(String(event)) }} />;',
+      'export const top = <Panel {...{ kind: "top", onPick: (event) => picked.push(event) }} />;',
+      "",
+    ].join("\n"),
+  );
+  writeFileSync(
+    join(dirname(entry), "panel.tsx"),
+    [
+      "export function Panel(",
+      "  props:",
+      "    | { kind: 'left'; onPick: (x: number) => number }",
+      "    | { kind: 'top'; onPick: (x: string) => number },",
+      ") {",
+      "  return <div>{String(props.onPick)}</div>;",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  const load = loadProgram(entry);
+  try {
+    // The props type is anonymous, so printing it would spell every arm at
+    // every spread; the partial helper distributes over the union instead.
+    const lowered = load.jsxSources?.get(entry);
+    expect(lowered!.text).not.toContain("kind: 'left'");
+    expect(
+      lowered!.text.match(
+        /__jsx_partial<__jsx_known<__jsx_props<typeof Panel>> & \{ ref\?: any; key\?: any \}>/g,
+      ),
+    ).toHaveLength(2);
+    expect(checkPreflight(load)).toEqual([]);
+    expect(parameterTypes(load, entry)).toEqual(["number", "string"]);
   } finally {
     load.dispose();
   }

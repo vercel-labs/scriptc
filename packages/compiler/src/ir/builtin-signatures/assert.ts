@@ -119,6 +119,7 @@ export const assertSignatures = defineLibFnSignatures({
   // The equality quartet over checked-dynamic operands (the frontend
   // boxes a static side into the checked-dynamic tree first).
   "assert.eqDyn": { argTypes: [DYN, DYN, BOOL, BOOL, STRING, BOOL], result: VOID },
+  "assert.refResult": { argTypes: [DYN, DYN, BOOL, STRING, BOOL], result: VOID },
   /** A message argument that is not a string, registered for the next
    * failing assertion (scr_assert_message_value). */
   "assert.messageValue": { argTypes: [DYN, BOOL], result: VOID },

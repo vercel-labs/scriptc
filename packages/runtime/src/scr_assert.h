@@ -122,6 +122,10 @@ void scr_assert_neq_fail(const char *insp, size_t ilen, bool deep,
  * the divergences). Borrows everything; throws on the failing verdict. */
 void scr_assert_eq_dyn(ScrDyn *a, ScrDyn *b, bool negated, bool deep,
                        ScrStr *msg, bool has_msg);
+/* strictEqual/notStrictEqual whose verdict the nullable union decided (its
+ * tag and the payload's identity); the operands arrive as checked-dynamic
+ * values for the failure message alone. Borrows everything. */
+void scr_assert_ref_result(ScrDyn *a, ScrDyn *b, bool negated, ScrStr *msg, bool has_msg);
 /* assert.equal/notEqual over the frontend's Abstract Equality verdict;
  * actual/expected are borrowed util.inspect renderings. */
 void scr_assert_loose_result(bool equal, bool negated, ScrStr *actual,

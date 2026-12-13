@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/assert-nullable-strict-and-error-value.ts"
+ ],
+ "diags": []
+}

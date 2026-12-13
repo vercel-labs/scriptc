@@ -3422,6 +3422,18 @@ void scr_assert_eq_dyn(ScrDyn *a, ScrDyn *b, bool negated, bool deep,
 static ScrStr *scr_assert_generic_message(const ScrDyn *actual, const ScrDyn *expected,
                                           const ScrDyn *op, bool full);
 
+/* strictEqual / notStrictEqual whose verdict the nullable union already
+ * answered by its tag and payload identity, failing: the operands cross
+ * into the checked-dynamic tree here only, to render Node's message.
+ * Borrows everything. */
+void scr_assert_ref_result(ScrDyn *a, ScrDyn *b, bool negated, ScrStr *msg, bool has_msg) {
+  scr_assert_record(scr_dyn_retain(a), scr_dyn_retain(b), scr_assert_eq_operator(negated, false));
+  ScrAssertFrame frame;
+  scr_assert_frame_take(&frame);
+  if (negated) scr_assert_dyn_neq_fail(a, false, msg, has_msg, &frame);
+  else scr_assert_dyn_eq_fail(a, b, false, msg, has_msg, &frame);
+}
+
 /* deepEqual / notDeepEqual's failure: a custom message stands alone
  * (generatedMessage is !message, so an empty one counts as generated);
  * the generated one is Node's loose banner over the recorded values. */

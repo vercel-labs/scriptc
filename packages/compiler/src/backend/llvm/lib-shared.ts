@@ -716,6 +716,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "assert.eqSym": "scr_assert_eq_sym",
   "assert.eqDyn": "scr_assert_eq_dyn",
   "assert.refResult": "scr_assert_ref_result",
+  "assert.rejectsValue": "scr_assert_rejects_value",
   "assert.messageValue": "scr_assert_message_value",
   "assert.methodValue": "scr_assert_method_value",
   "assert.messageClear": "scr_assert_message_clear",

@@ -93,6 +93,13 @@ const ASSERT_FUNCTION_VALUES: ReadonlySet<string> = new Set([
   "ifError",
 ]);
 
+const ASSERT_VALUE_MEMBERS: ReadonlySet<string> = new Set([
+  ...ASSERT_FUNCTION_VALUES,
+  "throws",
+  "rejects",
+  "match",
+]);
+
 /** The assert method a `const` binding holds (`const ok = assert.ok`,
  * `const eq = strictEqual`), or null. */
 export function assertFunctionAliasOf(
@@ -122,15 +129,18 @@ export function assertFunctionAliasOf(
 
 /** An assert method read as a value (`emitter.on("x", assert.fail)`,
  * `const eq = assert.strictEqual`): an untyped function that asserts as
- * the method does, the same value for every read. Null for other
- * members. */
+ * the method does, the same value for every read. rejects answers through
+ * its own entry point, whose unit is the checked-dynamic async one. Null for
+ * other members. */
 export function assertFunctionValue(
   bi: { module: string; member: string },
   loc: SrcLoc,
 ): IrExpr | null {
   if (bi.module !== "assert" && bi.module !== "assert/strict") return null;
   const member = canonicalAssertMember(bi.module, bi.member);
-  if (!ASSERT_FUNCTION_VALUES.has(member)) return null;
+  if (!ASSERT_VALUE_MEMBERS.has(member)) return null;
+  if (member === "rejects")
+    return { kind: "libCall", fn: "assert.rejectsValue", args: [], type: DYN, loc };
   return { kind: "libCall", fn: "assert.methodValue", args: [strLit(member, loc)], type: DYN, loc };
 }
 
@@ -2920,6 +2930,7 @@ function assertThrowsHelper(
         boolLit(mode === "rejects", loc),
         ename.e,
         boolLit(ename.has, loc),
+        dynUndefinedExpr(loc),
         m(),
         hm(),
       ]),

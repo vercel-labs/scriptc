@@ -414,6 +414,7 @@ typedef enum {
   SCR_MESSAGE_MAP,
   /* A Set: one child per entry, in insertion order. */
   SCR_MESSAGE_SET,
+  SCR_MESSAGE_WRAPPER,
 } ScrMessageKind;
 
 /* Readers for compiled 'message' listeners (ScrDynMessageListener), which
@@ -1564,6 +1565,9 @@ void scr_dyn_install_to_string_tag_symbol(ScrDyn *key);
 /* Symbol.toStringTag (borrowed), or NULL before the program first
  * evaluates it. */
 const ScrDyn *scr_dyn_to_string_tag_symbol(void);
+/* Symbol.toPrimitive (borrowed), or NULL before the program first
+ * evaluates it. */
+const ScrDyn *scr_dyn_to_primitive_symbol(void);
 /* Whether key is Symbol.asyncIterator. */
 bool scr_dyn_is_async_iterator_symbol(const ScrDyn *key);
 /* Symbol.asyncIterator (+1), or NULL before the symbol unit installed it. */
@@ -1997,15 +2001,18 @@ bool scr_dyn_util_type_is(const ScrDyn *value, const ScrStr *probe);
 extern SCR_TL bool (*scr_module_namespace_dyn_is)(const ScrDyn *value);
 
 /* Primitive wrapper objects (scr_js_wrapper.c, linked only into programs
- * that create one): `new String/Number/Boolean` (kind 0/1/2) and ToObject,
- * with the compiled String, Number and Boolean constructor values; the
- * instanceof, Object.prototype.toString and util.types answers that read
- * the [[PrimitiveValue]] slot; and the guard of the consumers that cannot
- * read it yet. */
-ScrDyn *scr_js_wrapper_new(double kind, ScrDyn *value, ScrDyn *string_ctor, ScrDyn *number_ctor,
-                           ScrDyn *boolean_ctor);
+ * that create one): `new String/Number/Boolean` (kind 0/1/2) and ToObject
+ * of any primitive (String, Number, Boolean, BigInt and Symbol wrappers),
+ * with the compiled String, Number, Boolean, BigInt and Symbol constructor
+ * values; the instanceof, Object.prototype.toString and util.types answers
+ * that read the [[PrimitiveValue]] slot; and the guard of the consumers
+ * that cannot read it yet. */
+ScrDyn *scr_js_wrapper_new(double kind, ScrDyn *value, ScrDyn *constructor);
 ScrDyn *scr_js_wrapper_to_object(ScrDyn *value, ScrDyn *string_ctor, ScrDyn *number_ctor,
-                                 ScrDyn *boolean_ctor);
+                                 ScrDyn *boolean_ctor, ScrDyn *bigint_ctor, ScrDyn *symbol_ctor);
+/* The program's own constructor for a wrapper kind, installed when a module
+ * body starts; the first install for a kind stands. */
+void scr_js_wrapper_install_constructors(double kind, ScrDyn *constructor);
 bool scr_js_wrapper_instance_of(ScrDyn *value, double kind);
 ScrStr *scr_js_wrapper_object_tag(ScrDyn *value);
 bool scr_js_wrapper_type_is(ScrDyn *value, ScrStr *probe);

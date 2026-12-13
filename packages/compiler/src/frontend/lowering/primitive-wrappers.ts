@@ -24,25 +24,57 @@ import { isJsSourceFile, locOf } from "../program.js";
 import type { Lowerer } from "./lowerer.js";
 import type { FunctionCensus } from "./function-census.js";
 import { primitiveCtorClosure } from "./lower-exprs.js";
+import { symbolCtorValue } from "./global-function-values.js";
+import { dynUndefinedExpr } from "../../ir/build.js";
 
-export type WrapperKind = "String" | "Number" | "Boolean";
+export type WrapperKind = "String" | "Number" | "Boolean" | "BigInt" | "Symbol";
+
+const ALL_WRAPPER_KINDS: readonly WrapperKind[] = [
+  "String",
+  "Number",
+  "Boolean",
+  "BigInt",
+  "Symbol",
+];
 
 /** The runtime's kind numbers (scr_js_wrapper.c SCR_JS_WRAPPER_*). */
 export const WRAPPER_KIND_NUMBER: Record<WrapperKind, number> = {
   String: 0,
   Number: 1,
   Boolean: 2,
+  BigInt: 3,
+  Symbol: 4,
 };
+
+/** The wrapper kinds a value of this type can be boxed into: ToObject of a
+ * primitive keeps its kind, and a value the checker does not narrow may be
+ * any primitive. An object is not a wrapper site at all. */
+function wrapperKindsOfValue(lowerer: Lowerer, node: ts.Expression): readonly WrapperKind[] {
+  const flags = lowerer.typeOf(node).flags;
+  const kinds: WrapperKind[] = [];
+  if (flags & ts.TypeFlags.StringLike) kinds.push("String");
+  if (flags & ts.TypeFlags.NumberLike) kinds.push("Number");
+  if (flags & ts.TypeFlags.BooleanLike) kinds.push("Boolean");
+  if (flags & ts.TypeFlags.BigIntLike) kinds.push("BigInt");
+  if (flags & ts.TypeFlags.ESSymbolLike) kinds.push("Symbol");
+  if (kinds.length > 0) return kinds;
+  const open =
+    ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Union | ts.TypeFlags.TypeParameter;
+  return flags & open ? ALL_WRAPPER_KINDS : [];
+}
 
 /** Whether any compiled source creates a primitive wrapper: a `new` of the
  * stdlib String, Number or Boolean constructor (with or without an
- * argument: `new String()` is a wrapper over "", `new Number()` over 0 and
- * `new Boolean()` over false), or a call of the stdlib Object with an
- * argument. `new Object()` without one is a fresh plain object, so it is
- * not a wrapper. Until a program has one, no value is a wrapper, so the
- * boxed interface types keep their primitive mapping and every fold that
- * relies on it stays. */
+ * argument, since `new String()` boxes ""), a call of the stdlib Object with
+ * a primitive or unchecked argument, or a prototype read of one
+ * (`Object.getPrototypeOf`). `new Object()` without one is a fresh plain
+ * object, so it is not a wrapper. Empty until a program has one, where no
+ * value is a wrapper: the boxed interface types keep their primitive
+ * mapping and every fold that relies on it stays. The kinds ride along,
+ * cached, for the constructors the program installs. */
 export function programCreatesWrappers(lowerer: Lowerer): boolean {
+  if (lowerer.wrapperKinds !== undefined) return lowerer.wrapperKinds.length > 0;
+  const kinds = new Set<WrapperKind>();
   for (const sf of lowerer.program.getSourceFiles()) {
     if (sf.isDeclarationFile || !isJsSourceFile(sf)) continue;
     const text = sf.text;
@@ -50,12 +82,12 @@ export function programCreatesWrappers(lowerer: Lowerer): boolean {
       !text.includes("String") &&
       !text.includes("Number") &&
       !text.includes("Boolean") &&
-      !text.includes("Object")
+      !text.includes("Object") &&
+      !text.includes("Reflect")
     )
       continue;
-    let found = false;
     const visit = (node: ts.Node): void => {
-      if (found) return;
+      const boxed = node as ts.NewExpression | ts.CallExpression;
       if (
         (ts.isNewExpression(node) || ts.isCallExpression(node)) &&
         ts.isIdentifier(node.expression)
@@ -68,16 +100,33 @@ export function programCreatesWrappers(lowerer: Lowerer): boolean {
           (name === "String" || name === "Number" || name === "Boolean");
         const toObject = name === "Object" && (node.arguments?.nodes.length ?? 0) > 0;
         if ((wrapperNew || toObject) && lowerer.isStdlibGlobal(node.expression, name)) {
-          found = true;
-          return;
+          if (wrapperNew) kinds.add(name as WrapperKind);
+          else
+            for (const kind of wrapperKindsOfValue(lowerer, boxed.arguments!.nodes[0]!))
+              kinds.add(kind);
         }
+      } else if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        (lowerer.stdlibGlobalMember(node.expression, "Object") === "getPrototypeOf" ||
+          lowerer.stdlibGlobalMember(node.expression, "Reflect") === "getPrototypeOf")
+      ) {
+        const argument = node.arguments.nodes[0];
+        if (argument !== undefined)
+          for (const kind of wrapperKindsOfValue(lowerer, argument)) kinds.add(kind);
       }
       ts.forEachChild(node, visit);
     };
     visit(sf);
-    if (found) return true;
   }
-  return false;
+  lowerer.wrapperKinds = ALL_WRAPPER_KINDS.filter((kind) => kinds.has(kind));
+  return lowerer.wrapperKinds.length > 0;
+}
+
+/** The wrapper kinds the program installs constructors for. */
+export function programWrapperKinds(lowerer: Lowerer): readonly WrapperKind[] {
+  programCreatesWrappers(lowerer);
+  return lowerer.wrapperKinds ?? [];
 }
 
 /** `new String(x)` / `new Number(x)` / `new Boolean(x)` in a JavaScript
@@ -116,7 +165,7 @@ export function lowerWrapperNew(lowerer: Lowerer, expr: ts.NewExpression): IrExp
     args: [
       { kind: "numLit", value: WRAPPER_KIND_NUMBER[kind], type: F64, loc },
       value,
-      ...wrapperConstructors(lowerer, loc),
+      wrapperConstructor(lowerer, kind, loc),
     ],
     type: DYN,
     loc,
@@ -139,12 +188,40 @@ export function lowerWrapperNew(lowerer: Lowerer, expr: ts.NewExpression): IrExp
   };
 }
 
-/** The String, Number and Boolean constructor values, for the prototypes'
+export const STATIC_WRAPPER_KIND: Readonly<Record<string, WrapperKind>> = {
+  string: "String",
+  f64: "Number",
+  bool: "Boolean",
+  bigint: "BigInt",
+  symbol: "Symbol",
+};
+
+/** The program's own constructor for one wrapper kind, for the prototypes'
  * `constructor` property (the interned closures `x === String` compares). */
-export function wrapperConstructors(lowerer: Lowerer, loc: SrcLoc): IrExpr[] {
-  return (["String", "Number", "Boolean"] as const).map((name) =>
-    lowerer.coerceToExpected(primitiveCtorClosure(lowerer, name, loc), DYN),
-  );
+function wrapperConstructor(lowerer: Lowerer, kind: WrapperKind, loc: SrcLoc): IrExpr {
+  return kind === "Symbol"
+    ? lowerer.coerceToExpected(symbolCtorValue(lowerer, loc), DYN)
+    : lowerer.coerceToExpected(primitiveCtorClosure(lowerer, kind, loc), DYN);
+}
+
+/** The statements that install the program's own constructors when a module
+ * body starts, so a prototype built in a receiving thread carries the value
+ * the program compares against. */
+export function wrapperConstructorInstalls(lowerer: Lowerer, loc: SrcLoc): IrStmt[] {
+  return programWrapperKinds(lowerer).map((kind) => ({
+    kind: "exprStmt" as const,
+    expr: {
+      kind: "libCall" as const,
+      fn: "wrapper.installConstructors" as const,
+      args: [
+        { kind: "numLit" as const, value: WRAPPER_KIND_NUMBER[kind], type: F64, loc },
+        wrapperConstructor(lowerer, kind, loc),
+      ],
+      type: { kind: "void" as const },
+      loc,
+    },
+    loc,
+  }));
 }
 
 /** Consumers that walk a dynamic value's whole graph and must see the
@@ -186,6 +263,8 @@ const WRAPPER_TYPE_PROBES: ReadonlySet<string> = new Set([
   "isStringObject",
   "isNumberObject",
   "isBooleanObject",
+  "isBigIntObject",
+  "isSymbolObject",
   "isBoxedPrimitive",
 ]);
 
@@ -257,7 +336,14 @@ export function routeWrapperConsumers(
  * that creates wrappers: ToObject (wrapper.toObject), a wrapper for a
  * primitive, the value itself for an object, a fresh object for null and
  * undefined. */
-export function lowerWrapperToObject(lowerer: Lowerer, value: IrExpr, loc: SrcLoc): IrExpr {
-  const ctors = wrapperConstructors(lowerer, loc);
+export function lowerWrapperToObject(
+  lowerer: Lowerer,
+  value: IrExpr,
+  loc: SrcLoc,
+  kind: WrapperKind | null,
+): IrExpr {
+  const ctors = ALL_WRAPPER_KINDS.map((name) =>
+    kind === null || kind === name ? wrapperConstructor(lowerer, name, loc) : dynUndefinedExpr(loc),
+  );
   return { kind: "libCall", fn: "wrapper.toObject", args: [value, ...ctors], type: DYN, loc };
 }

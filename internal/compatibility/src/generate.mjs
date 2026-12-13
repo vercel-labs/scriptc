@@ -1171,6 +1171,14 @@ function publicDetail(tier) {
         ? "Implemented by the node:http server lowering and runtime; differential corpus programs pin the supported shapes under Node."
         : "Implemented for the documented node:http server subset.";
     }
+    if (source === "compiler-feature:http2.http2session.state" && tier.status === "partial") {
+      return "Implemented for the documented node:http2 subset; its window fields do not reflect local resizing yet.";
+    }
+    if (source.startsWith("compiler-feature:http2.")) {
+      return tier.status === "supported"
+        ? "Implemented by the node:http2 lowering and runtime; differential corpus programs pin the supported shapes under Node."
+        : "Implemented for the documented node:http2 subset.";
+    }
     return "Implemented for the documented scriptc module-loader subset.";
   }
   if (source.startsWith("compiler-chapter-policy:")) {

@@ -515,6 +515,11 @@ declare module "http2" {
     settings(settings?: any, callback?: any): void;
     readonly localSettings: any;
     readonly remoteSettings: any;
+    /* The session's state numbers, Node's nine fields (empty while the
+     * session is connecting or after a destroy). */
+    readonly state: any;
+    /* The origins this session is authoritative for (TLS sessions only). */
+    readonly originSet: any;
     goaway(code?: number, lastStreamID?: number, opaqueData?: Uint8Array): void;
     /* Node validates the argument and applies no observable change (the
      * local settings record and the peer's view stay as they were). */

@@ -195,6 +195,8 @@ export const http2Signatures = defineLibFnSignatures({
   },
   "http2.sessionSettingsGet": { argTypes: [HTTP2SESSION_T, BOOL], result: DYN },
   "http2.sessionPendingSettingsAck": { argTypes: [HTTP2SESSION_T], result: BOOL },
+  "http2.sessionState": { argTypes: [HTTP2SESSION_T], result: DYN },
+  "http2.sessionOriginSet": { argTypes: [HTTP2SESSION_T], result: DYN },
   "http2.getDefaultSettings": { argTypes: [], result: DYN },
   "http2.getPackedSettings0": { argTypes: [], result: BYTES_U8 },
   "http2.getPackedSettings": { argTypes: [DYN], result: BYTES_U8 },

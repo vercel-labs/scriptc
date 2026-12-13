@@ -796,6 +796,7 @@ const MAY_THROW_LIB_FNS_PART_2: readonly IrLibFn[] = [
   // destroyed session throws.
   "http2.sessionAltsvc",
   "http2.sessionOrigin",
+  "http2.sessionOriginSet",
   "http2.streamRespondWait",
   "http2.streamSendTrailers",
   "http2.streamRespondWithFile",

@@ -64329,6 +64329,7 @@
           "tests/corpus/http2-session-error.ts",
           "tests/corpus/http2-session-local-window.ts",
           "tests/corpus/http2-session-properties.ts",
+          "tests/corpus/http2-session-state.ts",
           "tests/corpus/http2-stream-controls.ts",
           "tests/corpus/http2-stream-error-code.ts",
           "tests/corpus/http2-stream-readbacks.ts",
@@ -65095,8 +65096,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:http2"
+        "status": "supported",
+        "evidence": "compiler-feature:http2.originSet",
+        "tests": [
+          "tests/corpus/http2-session-state.ts"
+        ]
       },
       "anchorSource": "ancestor"
     },
@@ -65197,8 +65201,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:http2"
+        "status": "partial",
+        "evidence": "compiler-feature:http2.http2session.state",
+        "tests": [
+          "tests/corpus/http2-session-state.ts"
+        ]
       },
       "anchorSource": "exact"
     },

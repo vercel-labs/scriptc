@@ -132,6 +132,8 @@ export function emitHttp2LibCall(host: LlvmEmitterContext, e: LibCallExpr): LlVa
     "http2.getUnpackedSettings": "scr_http2_get_unpacked_settings",
     "http2.sessionSettingsGet": "scr_http2_session_settings_get",
     "http2.sessionPendingSettingsAck": "scr_http2_session_pending_settings_ack",
+    "http2.sessionState": "scr_http2_session_state",
+    "http2.sessionOriginSet": "scr_http2_session_origin_set",
     "http2.getDefaultSettings": "scr_http2_get_default_settings",
     "http2.sessionClosed": "scr_http2_session_closed",
     "http2.sessionDestroyed": "scr_http2_session_destroyed",

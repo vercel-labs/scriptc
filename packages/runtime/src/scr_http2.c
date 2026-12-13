@@ -810,6 +810,8 @@ struct ScrH2Stream {
   ScrDyn *sent_headers_dom;
   ScrDyn *sent_info_dom;
   ScrDyn *sent_trailers_dom;
+  char *origin;
+  size_t origin_len;
   bool got_trailers;    /* the request/response trailer block arrived */
   ScrNetLs data_ls, end_ls, close_ls, err_ls, resp_ls, aborted_ls, ready_ls,
       trailers_ls, wanttrailers_ls, push_ls, frameerr_ls, headers_ls, continue_ls, timeout_ls;
@@ -1004,6 +1006,7 @@ struct ScrH2Session {
   int32_t max_created_stream_id;
   /* flow control + peer settings */
   int64_t send_window;
+  int64_t recv_credited;
   uint32_t peer_max_frame;
   uint32_t peer_init_window;
   /* client: the requests whose HEADERS wait for a concurrency slot (+1
@@ -1021,6 +1024,10 @@ struct ScrH2Session {
   bool pings_queued; /* a sweep visit for cancelled pings is queued */
   bool connected;    /* client: the transport is established */
   bool error_emitted;
+  bool origin_set_ready;
+  char **origin_set;
+  size_t *origin_set_len;
+  size_t norigin_set, origin_set_cap;
   ScrNetLs stream_ls, close_ls, err_ls, connect_ls, goaway_ls,
       remote_settings_ls, local_settings_ls, ping_ls, altsvc_ls, origin_ls, timeout_ls;
   /* The stream the last lookup by id found (borrowed from `streams`):
@@ -1175,6 +1182,7 @@ static void scr_h2_stream_free(ScrH2Stream *st) {
     c = next;
   }
   free(st->wbuf.data);
+  free(st->origin);
   scr_h2_file_close(st);
   scr_http2_session_release(st->sess);
   scr_als_ctx_release(st->als);
@@ -1246,6 +1254,9 @@ static void scr_h2_session_free(ScrH2Session *s) {
   free(s->authority);
   for (size_t i = 0; i < s->ndeferred; i++) scr_http2_stream_release(s->deferred[i]);
   free(s->deferred);
+  for (size_t i = 0; i < s->norigin_set; i++) free(s->origin_set[i]);
+  free(s->origin_set);
+  free(s->origin_set_len);
   scr_h2_dyntab_free(&s->dec_table);
   if (s->srv) {
     scr_h2_srv_untrack_session(s->srv, s);
@@ -1749,6 +1760,14 @@ static void scr_h2_send_rst(ScrH2Session *s, int32_t stream_id, uint32_t code) {
 static void scr_h2_send_window_update(ScrH2Session *s, int32_t stream_id, uint32_t inc) {
   uint8_t p[4] = { (uint8_t)(inc >> 24) & 0x7f, (uint8_t)(inc >> 16), (uint8_t)(inc >> 8), (uint8_t)inc };
   scr_h2_send_frame(s, SCR_H2_F_WINDOW_UPDATE, 0, stream_id, p, 4);
+}
+
+static void scr_h2_conn_credit(ScrH2Session *s, uint32_t n) {
+  s->recv_credited += (int64_t)n;
+  if (s->recv_credited >= SCR_H2_DEFAULT_WINDOW / 2) {
+    scr_h2_send_window_update(s, 0, (uint32_t)s->recv_credited);
+    s->recv_credited = 0;
+  }
 }
 
 /* The program consumed n bytes of a stream's body: give the peer that much
@@ -3097,6 +3116,10 @@ static void scr_h2_stream_wbuf_put(ScrH2Stream *st, const void *data, size_t n) 
 }
 static void scr_h2_fire_altsvc(ScrH2Session *s, ScrStr *alt, ScrStr *origin, double stream_id);
 static void scr_h2_fire_origin(ScrH2Session *s, ScrArr *origins);
+#define SCR_H2_MAX_ORIGIN_SET 128
+static void scr_h2_origin_set_init(ScrH2Session *s);
+static bool scr_h2_origin_set_add(ScrH2Session *s, const char *origin, size_t len);
+static void scr_h2_origin_set_delete(ScrH2Session *s, const char *origin, size_t len);
 /* The requests a concurrency slot held back when a goaway arrived. Node
  * reports them the way it reports a stream the peer refuses: a peer that
  * allows at least one concurrent stream never sends a held block past its
@@ -3236,7 +3259,7 @@ static bool scr_h2_on_frame_in(ScrH2Session *s, uint8_t type, uint8_t flags, int
        * does: the connection window bounds the session, not a reader, so
        * one stream's unread body must not stall the others. The stream's
        * own credit stays with the data until the program consumes it. */
-      scr_h2_send_window_update(s, 0, (uint32_t)n);
+      scr_h2_conn_credit(s, (uint32_t)n);
       if (st && !st->destroyed) st->recv_unacked += (uint32_t)n;
     }
     if (!st || st->destroyed) break; /* late DATA on a gone stream: drop */
@@ -3546,8 +3569,7 @@ static bool scr_h2_on_frame_in(ScrH2Session *s, uint8_t type, uint8_t flags, int
      * bounds the rest. A frame that names a stream, or whose last entry
      * runs past the payload, is discarded WHOLE (Node emits nothing for it,
      * not the entries it could read). */
-    if (!scr_http2_session_encrypted(s) || s->origin_ls.n == 0 || stream_id != 0) break;
-    ScrArr *origins = scr_arr_new(SCR_ELEM_STR, 4);
+    if (!scr_http2_session_encrypted(s) || stream_id != 0) break;
     size_t off = 0;
     bool complete = true;
     while (off < n) {
@@ -3560,11 +3582,41 @@ static bool scr_h2_on_frame_in(ScrH2Session *s, uint8_t type, uint8_t flags, int
         complete = false;
         break;
       }
-      scr_arr_push_ref(origins, scr_str_new((const char *)p + off + 2, len));
       off += 2 + len;
     }
-    if (complete) scr_h2_fire_origin(s, origins);
-    scr_arr_release(origins);
+    if (complete) {
+      scr_h2_origin_set_init(s);
+      if (scr_exc_pending()) return false;
+      off = 0;
+      bool room = true;
+      while (off < n && room) {
+        size_t len = ((size_t)p[off] << 8) | p[off + 1];
+        room = scr_h2_origin_set_add(s, (const char *)p + off + 2, len);
+        off += 2 + len;
+      }
+      if (!room) {
+        char text[96];
+        snprintf(text, sizeof text,
+                 "The server sent more ORIGIN frames than the allowed number of %d",
+                 SCR_H2_MAX_ORIGIN_SET);
+        if (scr_h2_sock_alive(s)) scr_h2_send_goaway(s, 2);
+        scr_http2_session_destroy(s);
+        scr_h2_session_fail_code(s, text, "ERR_HTTP2_TOO_MANY_ORIGINS");
+        return false;
+      }
+      if (s->origin_ls.n > 0) {
+        ScrArr *origins = scr_arr_new(SCR_ELEM_STR, 4);
+        off = 0;
+        while (off < n) {
+          size_t len = ((size_t)p[off] << 8) | p[off + 1];
+          scr_arr_push_ref(origins, scr_str_new((const char *)p + off + 2, len));
+          off += 2 + len;
+        }
+        scr_h2_fire_origin(s, origins);
+        scr_arr_release(origins);
+      }
+    }
+    if (s->destroyed) return false;
     if (scr_exc_pending()) return false;
     break;
   }
@@ -6511,6 +6563,14 @@ static void scr_h2_dispatch_headers(ScrH2Session *s, int32_t stream_id, uint8_t 
   }
   double status = 0;
   ScrArr *pairs = scr_h2_headers_pairs(h, true, &status);
+  if (status == 421 && st->origin != NULL) {
+    scr_h2_origin_set_init(s);
+    if (scr_exc_pending()) {
+      scr_arr_release(pairs);
+      return;
+    }
+    scr_h2_origin_set_delete(s, st->origin, st->origin_len);
+  }
   /* Node publishes the client's finish when the response head parses, ahead
    * of the 'response' listeners; `flags` is the block's frame flags. */
   if (scr_h2_dc_active(SCR_H2_DC_CLIENT_FINISH)) {
@@ -7715,6 +7775,26 @@ static ScrDyn *scr_h2_request_headers_dom(ScrH2Session *s, ScrArr *pairs /*borro
   return headers;
 }
 
+static void scr_h2_stream_set_origin(ScrH2Stream *st) {
+  const ScrDyn *scheme = scr_dyn_obj_get(st->sent_headers_dom, ":scheme", 7);
+  const ScrDyn *authority = scr_dyn_obj_get(st->sent_headers_dom, ":authority", 10);
+  if (scheme == NULL || authority == NULL || scheme->kind != SCR_DYN_STR ||
+      authority->kind != SCR_DYN_STR) {
+    return;
+  }
+  ScrH2Buf text = {0};
+  scr_h2_buf_put(&text, scheme->v.str->data, scheme->v.str->len);
+  scr_h2_buf_put(&text, "://", 3);
+  scr_h2_buf_put(&text, authority->v.str->data, authority->v.str->len);
+  if (text.len == 0) {
+    free(text.data);
+    return;
+  }
+  free(st->origin);
+  st->origin = text.data;
+  st->origin_len = text.len;
+}
+
 /* A request a session that can no longer open streams answers on the
  * returned stream: Node keeps the session-state failure out of the call for
  * exactly this reason (a retry from a stream's error handler must not
@@ -7868,6 +7948,7 @@ ScrH2Stream *scr_http2_session_request(ScrH2Session *s, ScrArr *pairs /*borrowed
   /* sentHeaders reads back the request block Node would have sent. */
   if (st->sent_headers_dom != NULL) scr_dyn_release(st->sent_headers_dom);
   st->sent_headers_dom = scr_h2_request_headers_dom(s, pairs);
+  scr_h2_stream_set_origin(st);
   st->want_trailers = wait_trailers;
   ScrH2Buf block = {0};
   scr_h2_hpack_encode(&block, ":method", 7, method ? method->data : "GET", method ? method->len : 3);
@@ -8716,6 +8797,37 @@ ScrDyn *scr_http2_session_settings_get(ScrH2Session *s, bool local) {
 
 bool scr_http2_session_pending_settings_ack(ScrH2Session *s) { return s->npending > 0; }
 
+ScrDyn *scr_http2_session_state(ScrH2Session *s) {
+  ScrDyn *obj = scr_dyn_new_obj();
+  if (s->destroyed || scr_http2_session_connecting(s)) return obj;
+  scr_dyn_obj_set(obj, "effectiveLocalWindowSize", 24,
+                  scr_dyn_new_num((double)SCR_H2_DEFAULT_WINDOW));
+  scr_dyn_obj_set(obj, "effectiveRecvDataLength", 23, scr_dyn_new_num((double)s->recv_credited));
+  scr_dyn_obj_set(obj, "nextStreamID", 12, scr_dyn_new_num((double)s->next_stream_id));
+  scr_dyn_obj_set(obj, "localWindowSize", 15,
+                  scr_dyn_new_num((double)(SCR_H2_DEFAULT_WINDOW - s->recv_credited)));
+  scr_dyn_obj_set(obj, "lastProcStreamID", 16, scr_dyn_new_num((double)s->last_proc_stream_id));
+  scr_dyn_obj_set(obj, "remoteWindowSize", 16, scr_dyn_new_num((double)s->send_window));
+  scr_dyn_obj_set(obj, "outboundQueueSize", 17, scr_dyn_new_num(0));
+  scr_dyn_obj_set(obj, "deflateDynamicTableSize", 23, scr_dyn_new_num(0));
+  scr_dyn_obj_set(obj, "inflateDynamicTableSize", 23, scr_dyn_new_num((double)s->dec_table.size));
+  return obj;
+}
+
+ScrDyn *scr_http2_session_origin_set(ScrH2Session *s) {
+  if (scr_http2_session_connecting(s) || s->destroyed) return scr_dyn_undefined();
+  if (!scr_http2_session_encrypted(s)) return scr_dyn_undefined();
+  scr_h2_origin_set_init(s);
+  if (scr_exc_pending()) return NULL;
+  ScrDyn *list = scr_dyn_new_arr();
+  for (size_t i = 0; i < s->norigin_set; i++) {
+    ScrStr *origin = scr_str_new(s->origin_set[i], s->origin_set_len[i]);
+    scr_dyn_arr_push(list, scr_dyn_new_str(origin));
+    scr_str_release(origin);
+  }
+  return list;
+}
+
 /* http2.getDefaultSettings() — the constant defaults record. +1. */
 ScrDyn *scr_http2_get_default_settings(void) {
   ScrH2Settings d;
@@ -9483,8 +9595,8 @@ static ScrDyn *scr_h2_dynh_session_get(void *h, const char *key, size_t key_len)
     return d;
   }
   if (strcmp(key, "connecting") == 0) return scr_dyn_new_bool(scr_http2_session_connecting(s));
-  static const char *const unmodeled[] = { "originSet", "state", NULL };
-  scr_h2_dyn_refuse_read(key, unmodeled, "Http2Session");
+  if (strcmp(key, "state") == 0) return scr_http2_session_state(s);
+  if (strcmp(key, "originSet") == 0) return scr_http2_session_origin_set(s);
   return NULL;
 }
 
@@ -9528,6 +9640,93 @@ static ScrStr *scr_h2_origin_canonical(ScrStr *origin /*borrowed*/) {
 
 static bool scr_h2_origin_is_null(const ScrStr *origin) {
   return origin->len == 4 && memcmp(origin->data, "null", 4) == 0;
+}
+
+static bool scr_h2_origin_set_has(const ScrH2Session *s, const char *origin, size_t len) {
+  for (size_t i = 0; i < s->norigin_set; i++) {
+    if (s->origin_set_len[i] == len && memcmp(s->origin_set[i], origin, len) == 0) return true;
+  }
+  return false;
+}
+
+static void scr_h2_origin_set_push(ScrH2Session *s, const char *origin, size_t len) {
+  if (s->norigin_set == s->origin_set_cap) {
+    size_t cap = s->origin_set_cap ? s->origin_set_cap * 2 : 4;
+    char **grown = realloc(s->origin_set, cap * sizeof *grown);
+    if (grown == NULL) scr_h2_oom();
+    s->origin_set = grown;
+    size_t *lens = realloc(s->origin_set_len, cap * sizeof *lens);
+    if (lens == NULL) scr_h2_oom();
+    s->origin_set_len = lens;
+    s->origin_set_cap = cap;
+  }
+  char *copy = malloc(len + 1);
+  if (copy == NULL) scr_h2_oom();
+  if (len != 0) memcpy(copy, origin, len);
+  copy[len] = 0;
+  s->origin_set[s->norigin_set] = copy;
+  s->origin_set_len[s->norigin_set] = len;
+  s->norigin_set++;
+}
+
+static bool scr_h2_origin_set_add(ScrH2Session *s, const char *origin, size_t len) {
+  if (s->norigin_set >= SCR_H2_MAX_ORIGIN_SET) return false;
+  if (!scr_h2_origin_set_has(s, origin, len)) scr_h2_origin_set_push(s, origin, len);
+  return true;
+}
+
+static void scr_h2_origin_set_delete(ScrH2Session *s, const char *origin, size_t len) {
+  for (size_t i = 0; i < s->norigin_set; i++) {
+    if (s->origin_set_len[i] == len && memcmp(s->origin_set[i], origin, len) == 0) {
+      free(s->origin_set[i]);
+      memmove(s->origin_set + i, s->origin_set + i + 1,
+              (s->norigin_set - i - 1) * sizeof *s->origin_set);
+      memmove(s->origin_set_len + i, s->origin_set_len + i + 1,
+              (s->norigin_set - i - 1) * sizeof *s->origin_set_len);
+      s->norigin_set--;
+      return;
+    }
+  }
+}
+
+static ScrStr *scr_h2_conn_origin(ScrH2Session *s) {
+  if (s->sock == NULL) return NULL;
+  ScrStr *host = scr_net_sock_servername(s->sock);
+  bool v6 = false;
+  if (host == NULL) {
+    host = scr_net_sock_remote_address(s->sock);
+    if (host == NULL) return NULL;
+    ScrStr *family = scr_net_sock_remote_family(s->sock);
+    v6 = family != NULL && family->len == 4 && memcmp(family->data, "IPv6", 4) == 0;
+    scr_str_release(family);
+  }
+  double port = scr_net_sock_remote_port(s->sock);
+  ScrH2Buf text = {0};
+  scr_h2_buf_put(&text, "https://", 8);
+  if (v6) scr_h2_buf_put(&text, "[", 1);
+  scr_h2_buf_put(&text, host->data, host->len);
+  if (v6) scr_h2_buf_put(&text, "]", 1);
+  if (port == port) {
+    char digits[16];
+    int n = snprintf(digits, sizeof digits, ":%d", (int)port);
+    scr_h2_buf_put(&text, digits, (size_t)n);
+  }
+  scr_str_release(host);
+  ScrStr *raw = scr_str_new(text.data, text.len);
+  free(text.data);
+  ScrStr *canonical = scr_h2_origin_canonical(raw);
+  scr_str_release(raw);
+  return canonical;
+}
+
+static void scr_h2_origin_set_init(ScrH2Session *s) {
+  if (s->origin_set_ready) return;
+  s->origin_set_ready = true;
+  if (!scr_http2_session_encrypted(s)) return;
+  ScrStr *own = scr_h2_conn_origin(s);
+  if (own == NULL) return;
+  scr_h2_origin_set_push(s, own->data, own->len);
+  scr_str_release(own);
 }
 
 /* The "origin" member of an object argument (a URL answers its origin

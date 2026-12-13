@@ -651,6 +651,28 @@ test.for([
     ["b"],
   ],
   [
+    {
+      "main.ts": 'import "./side.cjs"; import { a } from "./a.ts"; console.log(a);',
+      "side.cjs":
+        'const make = require("node:module").createRequire; const load = make(__filename); load("./b.ts");',
+      "a.ts":
+        'import { b } from "./b.ts"; export const a: number = b + 1; export function value() { return 42; }',
+      "b.ts": 'import { value } from "./a.ts"; export const b: number = value();',
+    },
+    ["b"],
+  ],
+  [
+    {
+      "main.ts":
+        'import type * as NodeModule from "node:module"; import "./side.cjs"; import { a } from "./a.ts"; console.log(a);',
+      "side.cjs": "module.exports = 1;",
+      "a.ts":
+        'import { b } from "./b.ts"; export const a: number = b + 1; export function value() { return 42; }',
+      "b.ts": 'import { value } from "./a.ts"; export const b: number = value();',
+    },
+    [],
+  ],
+  [
     // Declarations complete before any user code runs: nothing to check.
     {
       "main.ts": 'import { start } from "./a.ts"; console.log(start());',

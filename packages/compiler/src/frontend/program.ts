@@ -7028,14 +7028,19 @@ function computeCycleEarlyBindings7(
   // Node evaluates static imports in depth-first postorder. A CommonJS
   // dependency can change that order if require() enters an ES module
   // mid-body. A loader made with createRequire can do that under another
-  // name, so its calls need not appear in requireEsmTargets.
+  // name, so its calls need not appear in requireEsmTargets. CommonJS
+  // can bind that factory through a member or destructuring alias.
   const position = new Map<ts.SourceFile, number>();
   const mayRequireEsm = (): boolean =>
     program.analysis.requireEsmTargets.size !== 0 ||
     order.some((sf) =>
-      moduleSourceCandidates(program, sf).calls.some((call) =>
-        isCreateRequireBaseCall7(program, call),
-      ),
+      moduleSourceCandidates(program, sf).calls.some((call) => {
+        const spec = requireSpecOf7(call);
+        return (
+          (spec !== null && canonicalBuiltinModule(spec) === "module") ||
+          isCreateRequireBaseCall7(program, call)
+        );
+      }),
     );
   if (
     singleRoot &&

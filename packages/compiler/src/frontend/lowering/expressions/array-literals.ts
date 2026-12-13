@@ -264,6 +264,34 @@ function mayHoldUndefined(lowerer: Lowerer, node: ts.Expression): boolean {
   return parts.some((part) => (part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void)) !== 0);
 }
 
+/** In `const [x, y] = [...bytes] as Pair` no tuple escapes. The
+ * assertion erases, so both the pattern analysis and the literal use
+ * the typed array's numeric elements and its runtime length. */
+export function assertedSpreadArray(
+  lowerer: Lowerer,
+  node: ts.Node | undefined,
+): (IrType & { kind: "array" }) | null {
+  if (
+    (!ts.isAsExpression(node) && !ts.isTypeAssertion(node)) ||
+    !ts.isVariableDeclaration(node.parent) ||
+    !ts.isArrayBindingPattern(node.parent.name) ||
+    !ts.isArrayLiteralExpression(node.expression) ||
+    node.expression.elements.nodes.length !== 1
+  )
+    return null;
+  const element = node.expression.elements.nodes[0]!;
+  if (
+    !ts.isSpreadElement(element) ||
+    lowerer.mapTypeOf(lowerer.typeOf(element.expression))?.kind !== "bytes"
+  )
+    return null;
+  const target = lowerer.mapTypeOf(lowerer.typeOf(node));
+  const shape = target?.kind === "record" ? lowerer.shapes.get(target.shapeId) : undefined;
+  return shape?.tuple && shape.fields.every((field) => field.type.kind === "f64")
+    ? { kind: "array", elem: F64 }
+    : null;
+}
+
 /** The contextual type an inferred destructuring pattern supplies to a
  * literal under it: a positional tuple whose positions are `any` (the
  * checker's placeholder for "the pattern binds this position"). */
@@ -596,6 +624,8 @@ export function lowerArrayLiteral(
     if (shape?.tuple) {
       const spread = expr.elements.nodes.find(ts.isSpreadElement);
       if (spread) {
+        const asserted = assertedSpreadArray(lowerer, expr.parent);
+        if (asserted) return lowerArrayLiteral(lowerer, expr, asserted);
         // A destructuring pattern supplies this positional context, and one
         // of the positions can spread a VARIABLE-length array (`[...m, 0,
         // 0, 1]` into nine targets): the value's length is the spread's, so

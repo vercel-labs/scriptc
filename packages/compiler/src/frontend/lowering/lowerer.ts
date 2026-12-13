@@ -1034,7 +1034,7 @@ import {
 } from "./expressions/narrowing.js";
 import { guardPartialReads, partialAssertionFields } from "./partial-assertions.js";
 import { deletedPropertyNames, fixedFieldFamily } from "./js-class-fields.js";
-import { emptyArrayLiteralArm } from "./expressions/array-literals.js";
+import { assertedSpreadArray, emptyArrayLiteralArm } from "./expressions/array-literals.js";
 import {
   type EmptyArrayOrigin,
   untypedArrayBindingType,
@@ -14506,7 +14506,8 @@ export class Lowerer {
       }
       if (!ts.isArrayBindingPattern(name)) return false;
       let sourceType = this.mapTypeOf(this.typeOf(init));
-      if (sourceType?.kind !== "array") sourceType = spreadLiteralType(init);
+      if (sourceType?.kind !== "array")
+        sourceType = assertedSpreadArray(this, init) ?? spreadLiteralType(init);
       if (sourceType?.kind !== "array") return false;
       return scanPositions(
         name.elements.nodes.filter((el): el is ts.BindingElement => !ts.isOmittedExpression(el)),

@@ -33,6 +33,11 @@ const arrowNeg = (a) => -a;
 const arrowXor = (a, b) => (a ^ b);
 const arrowBlock = (a, b) => { const d = a % b; return d; };
 
+// Returns that reach the operation through further unannotated locals,
+// declared one per statement or together in one list.
+function aliasChain(a, b) { const r = a - b; const s = r; let t = (s); return t; }
+function aliasList(a, b) { var r = a & b, s = r, t = s; if (a === b) return s; return t; }
+
 // Callers binding a dynamic result.
 function caller(a, b) {
   const n = negRet(a);
@@ -49,6 +54,7 @@ for (const [x, y] of pairs) {
   console.log(powRet(x, y), preIncRet(x), postDecRet(x), compoundRet(x, y), compoundBitsRet(x, y));
   console.log(fieldRet({ v: x }), arrowNeg(x), arrowXor(x, y), arrowBlock(x, y));
   console.log(caller(x, y));
+  console.log(aliasChain(x, y), aliasList(x, y), typeof aliasChain(x, y), typeof aliasList(x, y));
   console.log(typeof sub(x, y), typeof neg(x), typeof invRet(x), typeof preIncRet(x));
 }
 

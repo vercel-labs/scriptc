@@ -30662,6 +30662,7 @@
           "tests/corpus/2211-dc-trace-promise.cjs",
           "tests/corpus/2214-dc-bind-store.cjs",
           "tests/corpus/child-process-diagnostics-channel.cjs",
+          "tests/corpus/dc-worker-crypto-sqlite-module.ts",
           "tests/corpus/diagnostics-channel-audit.cjs",
           "tests/corpus/diagnostics-channel-console-instance.cjs",
           "tests/corpus/diagnostics-channel-console.cjs",
@@ -31248,7 +31249,7 @@
       },
       "static": {
         "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "evidence": "compiler-feature:diagnostics_channel.'crypto.fips.indicator'"
       },
       "anchorSource": "exact"
     },
@@ -32389,8 +32390,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'worker_threads'",
+        "tests": [
+          "tests/corpus/dc-worker-crypto-sqlite-module.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -32435,8 +32439,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:diagnostics_channel"
+        "status": "supported",
+        "evidence": "compiler-feature:diagnostics_channel.'sqlite.db.query'",
+        "tests": [
+          "tests/corpus/dc-worker-crypto-sqlite-module.ts"
+        ]
       },
       "anchorSource": "exact"
     },

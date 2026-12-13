@@ -1171,6 +1171,9 @@ function publicDetail(tier) {
         ? "Implemented by the node:http server lowering and runtime; differential corpus programs pin the supported shapes under Node."
         : "Implemented for the documented node:http server subset.";
     }
+    if (source.startsWith("compiler-feature:diagnostics_channel.")) {
+      return "Published where Node publishes it, with the objects the program itself holds, whenever the channel has a subscriber; differential corpus programs pin the order and the payloads under Node, and the notes record where a shape stays outside that parity.";
+    }
     return "Implemented for the documented scriptc module-loader subset.";
   }
   if (source.startsWith("compiler-chapter-policy:")) {

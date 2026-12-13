@@ -18910,3 +18910,4 @@ ScrDyn *scr_crypto_get_random_values_dyn(ScrDyn *value) {
 const ScrEventTargetOps *scr_optional_event_target = NULL;
 const ScrDcOps *scr_optional_dc = NULL;
 const ScrInspectOps *scr_optional_inspect = NULL;
+ScrDgramToDynFn scr_optional_dgram_to_dyn = NULL;

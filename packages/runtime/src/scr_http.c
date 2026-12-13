@@ -8170,6 +8170,7 @@ struct ScrHttpClientReq {
   bool socket_emitted;
   bool socket_emit_owed; /* queued for an agent slot: the socket is assigned
                           * (and announced) when the queue starts it */
+  bool dc_start_published;
   bool pre_flushing; /* a flush of the pre-socket writes is in progress */
   bool finish_queued;
   bool writable_finished;
@@ -8234,6 +8235,94 @@ struct ScrHttpClientReq {
  * pointer make registering and unregistering constant-time */
 static SCR_TL ScrHttpClientReq *scr_http_clients = NULL;
 static SCR_TL ScrHttpClientReq *scr_http_clients_last = NULL;
+
+enum {
+  SCR_HTTP_CLI_DC_CREATED,
+  SCR_HTTP_CLI_DC_START,
+  SCR_HTTP_CLI_DC_ERROR,
+  SCR_HTTP_CLI_DC_RESPONSE_FINISH,
+  SCR_HTTP_CLI_DC_CHANNELS,
+};
+
+static const char *const scr_http_cli_dc_names[SCR_HTTP_CLI_DC_CHANNELS] = {
+  "http.client.request.created",
+  "http.client.request.start",
+  "http.client.request.error",
+  "http.client.response.finish",
+};
+
+static SCR_TL double scr_http_cli_dc_handles[SCR_HTTP_CLI_DC_CHANNELS];
+static SCR_TL bool scr_http_cli_dc_resolved[SCR_HTTP_CLI_DC_CHANNELS];
+
+static double scr_http_cli_dc_handle(int index) {
+  if (!scr_http_cli_dc_resolved[index]) {
+    scr_http_cli_dc_resolved[index] = true;
+    scr_http_cli_dc_handles[index] = NAN;
+    if (scr_optional_dc != NULL) {
+      const char *name = scr_http_cli_dc_names[index];
+      ScrStr *text = scr_str_new(name, strlen(name));
+      ScrDyn *key = scr_dyn_new_str(text);
+      scr_str_release(text);
+      double handle = scr_optional_dc->channel(key);
+      scr_dyn_release(key);
+      if (handle == handle) scr_http_cli_dc_handles[index] = handle;
+    }
+  }
+  return scr_http_cli_dc_handles[index];
+}
+
+static bool scr_http_cli_dc_active(int index) {
+  double handle = scr_http_cli_dc_handle(index);
+  return handle == handle && scr_optional_dc != NULL &&
+         scr_optional_dc->chan_has_subscribers(handle);
+}
+
+static void scr_http_cli_dc_publish(int index, ScrDyn *message) {
+  double handle = scr_http_cli_dc_handle(index);
+  if (handle == handle && scr_optional_dc != NULL) scr_optional_dc->publish(handle, message);
+  scr_dyn_release(message);
+}
+
+/* { request }: the ClientRequest the program holds, as its own listeners
+ * receive it. */
+static void scr_http_cli_dc_request(int index, ScrHttpClientReq *c) {
+  if (!scr_http_cli_dc_active(index)) return;
+  ScrDyn *message = scr_dyn_new_obj();
+  scr_dyn_obj_set(message, "request", 7, scr_dyn_new_handle(c, SCR_DYNH_HTTP_CLIENT));
+  scr_http_cli_dc_publish(index, message);
+}
+
+/* The end of the ClientRequest constructor. */
+static void scr_http_cli_dc_created(ScrHttpClientReq *c) {
+  scr_http_cli_dc_request(SCR_HTTP_CLI_DC_CREATED, c);
+}
+
+/* _finish: end() has run and the message holds nothing more for the socket. */
+static void scr_http_cli_dc_maybe_start(ScrHttpClientReq *c) {
+  if (c->dc_start_published || !c->ended || !c->socket_emitted || c->sock == NULL) return;
+  if (c->cork_len != 0 || c->held_head != NULL || c->tunnel_pending) return;
+  c->dc_start_published = true;
+  scr_http_cli_dc_request(SCR_HTTP_CLI_DC_START, c);
+}
+
+/* { request, error }: the error the request's own 'error' listeners get,
+ * built by the caller when the message has no system-error shape. */
+static void scr_http_cli_dc_error(ScrHttpClientReq *c, ScrError *err) {
+  if (!scr_http_cli_dc_active(SCR_HTTP_CLI_DC_ERROR)) return;
+  ScrDyn *message = scr_dyn_new_obj();
+  scr_dyn_obj_set(message, "request", 7, scr_dyn_new_handle(c, SCR_DYNH_HTTP_CLIENT));
+  scr_dyn_obj_set(message, "error", 5, scr_dyn_from_error(err));
+  scr_http_cli_dc_publish(SCR_HTTP_CLI_DC_ERROR, message);
+}
+
+/* { request, response } in parserOnIncomingClient. */
+static void scr_http_cli_dc_response_finish(ScrHttpClientReq *c, ScrHttpReq *res) {
+  if (!scr_http_cli_dc_active(SCR_HTTP_CLI_DC_RESPONSE_FINISH)) return;
+  ScrDyn *message = scr_dyn_new_obj();
+  scr_dyn_obj_set(message, "request", 7, scr_dyn_new_handle(c, SCR_DYNH_HTTP_CLIENT));
+  scr_dyn_obj_set(message, "response", 8, scr_dyn_new_handle(res, SCR_DYNH_HTTP_REQ));
+  scr_http_cli_dc_publish(SCR_HTTP_CLI_DC_RESPONSE_FINISH, message);
+}
 
 ScrHttpClientReq *scr_http_client_retain(ScrHttpClientReq *c) {
   if (c->rc != SIZE_MAX) c->rc++;
@@ -8545,6 +8634,7 @@ static void scr_http_client_emit_socket(ScrHttpClientReq *c) {
    * answered false drains here even while its corked bytes wait in the
    * message (they do not hold the socket's 'drain' back). */
   scr_http_client_maybe_drain(c, true);
+  scr_http_cli_dc_maybe_start(c);
 }
 
 /* 'drain' from the sweep: the write that answered false has returned, so a
@@ -8635,6 +8725,7 @@ static void scr_http_client_error(ScrHttpClientReq *c, ScrStr *msg /*borrowed*/)
     /* Node emits the error destroy() was given instead of the teardown's */
     ScrError *saved = scr_event_error_payload;
     scr_event_error_payload = c->destroy_error;
+    scr_http_cli_dc_error(c, c->destroy_error);
     scr_net_fire_err(&c->err_ls, c->destroy_error->message);
     scr_event_error_payload = saved;
     return;
@@ -8643,7 +8734,13 @@ static void scr_http_client_error(ScrHttpClientReq *c, ScrStr *msg /*borrowed*/)
    * error (errno, syscall, address and port, or hostname), unless the
    * caller already built the error for this message. */
   ScrError *system = scr_event_error_payload == NULL ? scr_net_system_error(msg) : NULL;
+  if (system == NULL && scr_event_error_payload == NULL) {
+    system = scr_error_new(SCR_ERR_ERROR, msg);
+    const char *code = scr_error_event_code(msg);
+    if (code != NULL) scr_error_set_code(system, code);
+  }
   if (system != NULL) scr_event_error_payload = system;
+  if (scr_event_error_payload != NULL) scr_http_cli_dc_error(c, scr_event_error_payload);
   scr_net_fire_err(&c->err_ls, msg);
   if (system != NULL) {
     scr_event_error_payload = NULL;
@@ -9439,6 +9536,7 @@ static void scr_http_client_cork_flush(ScrHttpClientReq *c) {
   c->ended = was_ended;
   scr_http_client_fire_write_flush(c);
   scr_http_client_maybe_drain(c, true);
+  scr_http_cli_dc_maybe_start(c);
 }
 
 void scr_http_client_cork(ScrHttpClientReq *c) { c->corked++; }
@@ -9614,6 +9712,7 @@ static void scr_http_client_end_raw(ScrHttpClientReq *c, const char *data, size_
   }
   c->ended = true;
   scr_http_client_queue_finish(c);
+  scr_http_cli_dc_maybe_start(c);
 }
 
 void scr_http_client_end(ScrHttpClientReq *c) { scr_http_client_end_raw(c, "", 0); }
@@ -10194,6 +10293,8 @@ static bool scr_http_client_parse_head(ScrHttpConn *conn, size_t head_len, ScrHt
   } else {
     conn->state = SCR_HTTP_BODY_EOF;
   }
+
+  scr_http_cli_dc_response_finish(c, res);
 
   /* 'response' fires NOW (macrotask, main stack — Node emits it from the
    * socket's data path too) */
@@ -11481,6 +11582,7 @@ static ScrHttpClientReq *scr_http_client_constructed(ScrHttpClientReq *c, bool a
   if (c == NULL) return NULL;
   if (!c->head_sent && !c->destroyed && scr_http_client_has_header(c, "expect"))
     scr_http_client_send_head(c, -1);
+  scr_http_cli_dc_created(c);
   if (auto_end) scr_http_client_end(c);
   return c;
 }

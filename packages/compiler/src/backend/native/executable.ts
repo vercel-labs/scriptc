@@ -557,7 +557,7 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unit((u) => u.opts.dgram, "scr_dgram.c"),
   unit((u) => u.opts.dgram && u.opts.dnsPromises, "scr_dns_promises.c"),
   unit((u) => u.opts.dgram && u.opts.dnsResolve, "scr_dns_resolve.c"),
-  unit((u) => u.opts.dgram && u.opts.dgramDyn, "scr_dgram_dyn.c"),
+  unit((u) => u.opts.dgram && (u.opts.dgramDyn || u.opts.dc), "scr_dgram_dyn.c"),
   unit((u) => u.opts.textCodecDyn, "scr_text_codec_dyn.c"),
   unit((u) => u.opts.watch === true || u.opts.watchEvents === true, "scr_watch.c"),
   // fs.watchFile's stat poller: its own gated unit (no loop hook — the

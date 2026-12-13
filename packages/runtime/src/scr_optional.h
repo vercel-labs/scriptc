@@ -17,6 +17,7 @@
 
 typedef struct ScrDyn ScrDyn;
 typedef struct ScrStr ScrStr;
+struct ScrDgramSocket;
 
 /* The event-target unit (scr_event_target.c): the abort-listener entry an
  * AbortSignal needs, which http.Agent.createConnection passes to the dial. */
@@ -40,9 +41,13 @@ typedef struct {
   ScrStr *(*dyn)(ScrDyn *d, double recurse, double depth);
 } ScrInspectOps;
 
+/* The checked-dynamic box of a dgram socket (scr_dgram_dyn.c). */
+typedef ScrDyn *(*ScrDgramToDynFn)(struct ScrDgramSocket *s);
+
 /* NULL until the unit that provides them is installed. */
 extern const ScrEventTargetOps *scr_optional_event_target;
 extern const ScrDcOps *scr_optional_dc;
 extern const ScrInspectOps *scr_optional_inspect;
+extern ScrDgramToDynFn scr_optional_dgram_to_dyn;
 
 #endif

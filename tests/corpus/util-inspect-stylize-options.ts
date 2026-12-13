@@ -46,3 +46,41 @@ for (const supplied of [null, undefined, 0, false]) {
     console.log("falsy stylize", supplied, error.name, error.message);
   }
 }
+
+for (const target of [[1, 2], { a: [1, 2] }, new Uint8Array([1, 2])]) {
+  try {
+    console.log("bad stylize composite", inspect(target as any, { stylize: "text" } as any));
+  } catch (error: any) {
+    console.log("bad stylize composite", error.name, error.code, error.message);
+  }
+}
+
+const thrower = {
+  stylize(text: string) {
+    if (text === "2") throw new RangeError("style boom");
+    return text;
+  },
+};
+try {
+  console.log("throwing stylize", inspect([1, 2, 3], thrower as any));
+} catch (error: any) {
+  console.log("throwing stylize", error.name, error.message);
+}
+
+let calls = 0;
+const reentrant = (a: string, b: string) => {
+  calls += 1;
+  inspect({ deep: [a, b, { c: [1, 2, 3] }] }, { depth: 5, stylize: (text: string) => text } as any);
+  return a.localeCompare(b);
+};
+console.log("reentrant sorted", inspect({ z: 3, a: 1, c: 2 }, { sorted: reentrant }));
+console.log("reentrant calls", calls > 0, calls >= 2);
+
+const shared = { deep: { list: [1, 2, 3] } };
+let sameCalls = 0;
+const sameEvery = (a: string, b: string) => {
+  sameCalls += 1;
+  console.log("reentrant same", sameCalls, inspect(shared, { depth: 4 }));
+  return a.localeCompare(b);
+};
+console.log("reentrant same sorted", inspect({ z: 3, a: 1, c: 2 }, { sorted: sameEvery }));

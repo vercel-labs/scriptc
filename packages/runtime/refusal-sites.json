@@ -919,19 +919,19 @@
  },
  {
   "file": "scr_inspect.c",
-  "function": "scr_insp_dyn",
+  "function": "insp_dyn_walk",
   "message": " with customInspect: false is not supported yet",
   "code": "SC2020"
  },
  {
   "file": "scr_inspect.c",
-  "function": "scr_insp_dyn",
+  "function": "insp_dyn_walk",
   "message": " is not supported yet",
   "code": "SC2020"
  },
  {
   "file": "scr_inspect.c",
-  "function": "scr_insp_dyn",
+  "function": "insp_dyn_walk",
   "message": "util.inspect of a promise value is not supported yet",
   "code": "SC2020"
  },
@@ -1764,6 +1764,12 @@
   "code": "SC2020"
  },
  {
+  "file": "scr_shared.c",
+  "function": "scr_wait_async_wake",
+  "message": "Atomics.waitAsync with a pending wait is not supported by this library target",
+  "code": "SC2020"
+ },
+ {
   "file": "scr_stream.c",
   "function": "scr_stream_next_str_fence",
   "message": "for-await over a stream with an encoding set is not supported yet in typed code (chunks are Buffers here)",
@@ -2523,12 +2529,6 @@
   "file": "scr_pki.c",
   "function": "sp_ed",
   "message": "",
-  "code": "SC2020"
- },
- {
-  "file": "scr_shared.c",
-  "function": "scr_wait_async_wake",
-  "message": "Atomics.waitAsync with a pending wait is not supported by this library target",
   "code": "SC2020"
  },
  {

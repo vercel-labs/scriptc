@@ -201,6 +201,9 @@ static SCR_TL bool g_colors;
  * options): each styled leaf answers its call instead of the palette's
  * codes, and colors wins when the options set both, as Node's does. */
 static SCR_TL const ScrDyn *g_stylize;
+static SCR_TL bool g_render_failed;
+
+static ScrStr *insp_dyn_walk(ScrDyn *d, double recurse, double depth);
 
 /* Where a render hands back the last answer the stylize callback gave that
  * was not a string (owned by the slot's owner): scr_insp_inspect_value
@@ -374,12 +377,14 @@ static void insp_style_close(InspBuf *b, InspStyle style) {
     if (g_style_marks_len == 0) return;
     InspStyleMark mark = g_style_marks[--g_style_marks_len];
     ScrStr *text = scr_str_new(b->data + mark.start, b->len - mark.start);
-    ScrStr *out = insp_stylize_answer(text, mark.style, "ctx.stylize");
+    ScrStr *out = insp_stylize_answer(text, mark.style, "fn");
     scr_str_release(text);
     b->len = mark.start;
     if (out) {
       ib_str(b, out);
       scr_str_release(out);
+    } else {
+      g_render_failed = true;
     }
     return;
   }
@@ -404,6 +409,10 @@ static ScrStr *insp_styled(ScrStr *text, InspStyle style) {
   if (g_stylize) {
     ScrStr *out = insp_stylize_answer(text, style, "fn");
     scr_str_release(text);
+    if (out == NULL) {
+      g_render_failed = true;
+      return scr_str_new("", 0);
+    }
     return out;
   }
   InspBuf b = {0};
@@ -1113,7 +1122,9 @@ static bool insp_item_less(void *ctx, uint64_t x, uint64_t y, bool *failed) {
   const ScrDyn *comparator = ctx;
   ScrDyn *argv[2] = {scr_dyn_new_str((ScrStr *)(uintptr_t)x),
                      scr_dyn_new_str((ScrStr *)(uintptr_t)y)};
+  scr_insp_nested_begin();
   ScrDyn *result = scr_dyn_call((ScrDyn *)comparator, argv, 2, "comparefn");
+  scr_insp_nested_restore();
   scr_dyn_release(argv[0]);
   scr_dyn_release(argv[1]);
   if (!result) {
@@ -1136,6 +1147,7 @@ static bool insp_item_less(void *ctx, uint64_t x, uint64_t y, bool *failed) {
  * program code, whose own rendering can move the frame storage, so the
  * frame is read again before the order is written back. */
 static bool insp_sort_items(InspFrame *f, size_t from) {
+  size_t frame_idx = (size_t)(f - g_frames);
   size_t count = f->len - from;
   uint64_t *slots = malloc(count * sizeof *slots);
   if (!slots) insp_oom();
@@ -1144,7 +1156,7 @@ static bool insp_sort_items(InspFrame *f, size_t from) {
     free(slots);
     return false;
   }
-  f = insp_top();
+  f = &g_frames[frame_idx];
   for (size_t i = 0; i < count; i++) f->items[from + i] = (ScrStr *)(uintptr_t)slots[i];
   free(slots);
   return true;
@@ -1187,7 +1199,8 @@ static bool insp_below_break_length(InspFrame *f, size_t start, const ScrStr *ba
  * entries sorted, or INSP_SORT_ALL for the whole frame. */
 static ScrStr *insp_end_tail(ScrStr *base, ScrStr *b0, ScrStr *b1, double recurse, bool array_extras,
                              bool trailing_more, size_t sort_tail) {
-  InspFrame *f = insp_top();
+  size_t frame_idx = g_nframes - 1;
+  InspFrame *f = &g_frames[frame_idx];
   g_indent -= f->indent;
   if (g_sorted && f->len > 1) {
     size_t from = 0;
@@ -1200,6 +1213,7 @@ static ScrStr *insp_end_tail(ScrStr *base, ScrStr *b0, ScrStr *b1, double recurs
           insp_frame_drop();
           return NULL;
         }
+        f = &g_frames[frame_idx];
       } else {
         qsort(f->items + from, f->len - from, sizeof *f->items, insp_item_cmp);
       }
@@ -1664,12 +1678,12 @@ static ScrStr *insp_view_property(ScrDyn *props, const ScrBytes *b, ScrDyn *box,
    * the entry and the symbol key itself. */
   ScrStr *own_key = NULL;
   ScrDynProp held = insp_prop_hold(ent, &own_key);
-  ScrStr *key = symbol ? scr_insp_dyn(symbol, recurse, depth) : NULL;
+  ScrStr *key = symbol ? insp_dyn_walk(symbol, recurse, depth) : NULL;
   ScrStr *val;
   if (!held.accessor) {
     /* An object property's value indents 3 levels under compact: true. */
     scr_insp_prop_child(true);
-    val = scr_insp_dyn(held.value, recurse, depth);
+    val = insp_dyn_walk(held.value, recurse, depth);
   } else {
     bool owned = false;
     ScrDyn *self = insp_view_this(b, box, &owned);
@@ -2465,7 +2479,7 @@ ScrStr *scr_insp_error_cause(ScrError *e, double recurse, double depth) {
   bool enumerable;
   ScrDyn *view;
   ScrDyn *cause = insp_error_cause(e, &enumerable, &view);
-  ScrStr *value = cause != NULL ? scr_insp_dyn(cause, recurse, depth) : scr_str_new("undefined", 9);
+  ScrStr *value = cause != NULL ? insp_dyn_walk(cause, recurse, depth) : scr_str_new("undefined", 9);
   scr_dyn_release(view);
   InspBuf out = {0};
   ib_cstr(&out, enumerable ? "cause: " : "[cause]: ");
@@ -2584,7 +2598,7 @@ static bool insp_getter_runs(bool has_set) {
  * rendering threw). */
 static ScrStr *insp_accessor_threw(ScrDyn *err, const char *label, double recurse, double depth) {
   scr_insp_mark();
-  ScrStr *text = scr_insp_dyn(err, recurse, depth);
+  ScrStr *text = insp_dyn_walk(err, recurse, depth);
   scr_insp_unwind();
   if (!text || scr_exc_pending()) {
     scr_str_release(text);
@@ -2618,7 +2632,7 @@ static ScrStr *insp_accessor_threw(ScrDyn *err, const char *label, double recurs
 static ScrStr *insp_accessor_text(ScrDyn *value, const char *label, double recurse,
                                   double depth) {
   scr_insp_mark();
-  ScrStr *text = scr_insp_dyn(value, recurse, depth);
+  ScrStr *text = insp_dyn_walk(value, recurse, depth);
   scr_insp_unwind();
   if (!text) return NULL;
   if (scr_exc_pending()) {
@@ -3017,7 +3031,7 @@ static ScrStr *insp_dyn_error(ScrDyn *d, double recurse, double depth, ScrError 
       insp_key_into(&eb, held_key->data, held_key->len);
       if (!ent.enumerable) ib_char(&eb, ']');
       ib_cstr(&eb, ": ");
-      ScrStr *val = scr_insp_dyn(value, recurse + 1, value_depth);
+      ScrStr *val = insp_dyn_walk(value, recurse + 1, value_depth);
       scr_dyn_release(value);
       ib_bytes(&eb, val->data, val->len);
       scr_str_release(val);
@@ -3048,7 +3062,7 @@ static ScrStr *insp_dyn_error(ScrDyn *d, double recurse, double depth, ScrError 
       InspBuf eb = {0};
       insp_key_into(&eb, held_key->data, held_key->len);
       ib_cstr(&eb, ": ");
-      ScrStr *val = scr_insp_dyn(value, recurse + 1, value_depth);
+      ScrStr *val = insp_dyn_walk(value, recurse + 1, value_depth);
       scr_dyn_release(value);
       ib_bytes(&eb, val->data, val->len);
       scr_str_release(val);
@@ -3064,10 +3078,10 @@ static ScrStr *insp_dyn_error(ScrDyn *d, double recurse, double depth, ScrError 
       if (!scr_insp_symbol_entry(d, i, &ent) || !ent.enumerable) continue;
       ScrStr *own_key = NULL;
       ScrDynProp held = insp_prop_hold(&ent, &own_key);
-      ScrStr *key = scr_insp_dyn(d->symbol_keys->v.arr.items[i], recurse + 1, depth);
+      ScrStr *key = insp_dyn_walk(d->symbol_keys->v.arr.items[i], recurse + 1, depth);
       if (!held.accessor) scr_insp_prop_child(true);
       ScrStr *val = held.accessor ? insp_accessor_value(&held, d, recurse + 1, value_depth)
-                                  : scr_insp_dyn(held.value, recurse + 1, value_depth);
+                                  : insp_dyn_walk(held.value, recurse + 1, value_depth);
       if (!val) {
         scr_str_release(key);
         insp_prop_drop(&held, own_key);
@@ -3083,7 +3097,7 @@ static ScrStr *insp_dyn_error(ScrDyn *d, double recurse, double depth, ScrError 
     }
     for (size_t i = 0; i < 2; i++) {
       if (!hidden_value[i]) continue;
-      ScrStr *val = scr_insp_dyn(hidden_value[i], recurse + 1, value_depth);
+      ScrStr *val = insp_dyn_walk(hidden_value[i], recurse + 1, value_depth);
       InspBuf eb = {0};
       ib_char(&eb, '[');
       ib_str(&eb, hidden_key[i]);
@@ -3234,12 +3248,12 @@ static ScrStr *scr_insp_native_iterator(ScrDyn *d, double recurse, double depth)
        * inside the pair. */
       scr_insp_begin(recurse + 1);
       ScrDyn *key = scr_map_dyn_key(map, i);
-      ScrStr *slot = scr_insp_dyn(key, recurse + 1, depth);
+      ScrStr *slot = insp_dyn_walk(key, recurse + 1, depth);
       scr_insp_entry(slot, false);
       scr_str_release(slot);
       ScrDyn *value = kind == 3 ? scr_dyn_retain(key) : scr_map_dyn_value(map, i);
       scr_dyn_release(key);
-      slot = scr_insp_dyn(value, recurse + 1, depth);
+      slot = insp_dyn_walk(value, recurse + 1, depth);
       scr_dyn_release(value);
       scr_insp_entry(slot, false);
       scr_str_release(slot);
@@ -3252,7 +3266,7 @@ static ScrStr *scr_insp_native_iterator(ScrDyn *d, double recurse, double depth)
       scr_str_release(pb1);
     } else {
       ScrDyn *item = kind == 2 && selection == 0 ? scr_map_dyn_value(map, i) : scr_map_dyn_key(map, i);
-      text = scr_insp_dyn(item, recurse + 1, depth);
+      text = insp_dyn_walk(item, recurse + 1, depth);
       scr_dyn_release(item);
     }
     scr_insp_entry(text, false);
@@ -3347,13 +3361,13 @@ static ScrStr *scr_insp_dyn_collection(ScrDyn *d, double recurse, double depth, 
   ScrStr *base = ib_take(&head);
   scr_insp_begin(recurse + 1);
   for (size_t e = 0; e < taken; e++) {
-    ScrStr *k = scr_insp_dyn(keys[e], recurse + 1, depth);
+    ScrStr *k = insp_dyn_walk(keys[e], recurse + 1, depth);
     if (!is_map) {
       scr_insp_entry(k, false);
       scr_str_release(k);
       continue;
     }
-    ScrStr *v = scr_insp_dyn(values[e], recurse + 1, depth);
+    ScrStr *v = insp_dyn_walk(values[e], recurse + 1, depth);
     InspBuf eb = {0};
     ib_bytes(&eb, k->data, k->len);
     ib_cstr(&eb, " => ");
@@ -3437,7 +3451,7 @@ static ScrStr *insp_held_entry(ScrDyn *owner, const ScrDynProp *held, const ScrS
                                double recurse, double depth) {
   if (!held->accessor) scr_insp_prop_child(true);
   ScrStr *val = held->accessor ? insp_accessor_value(held, owner, recurse, depth)
-                               : scr_insp_dyn(held->value, recurse, depth);
+                               : insp_dyn_walk(held->value, recurse, depth);
   if (!val) return NULL;
   InspBuf eb = {0};
   if (held->enumerable) {
@@ -3468,10 +3482,10 @@ static void insp_table_symbols(ScrDyn *table, ScrDyn *owner, double recurse, dou
     ScrDyn *symbol = scr_dyn_retain(table->symbol_keys->v.arr.items[i]);
     ScrStr *own_key = NULL;
     ScrDynProp held = insp_prop_hold(&found, &own_key);
-    ScrStr *key = scr_insp_dyn(symbol, recurse, depth);
+    ScrStr *key = insp_dyn_walk(symbol, recurse, depth);
     if (!held.accessor) scr_insp_prop_child(true);
     ScrStr *val = held.accessor ? insp_accessor_value(&held, owner, recurse, depth)
-                                : scr_insp_dyn(held.value, recurse, depth);
+                                : insp_dyn_walk(held.value, recurse, depth);
     if (!val) {
       scr_str_release(key);
       insp_prop_drop(&held, own_key);
@@ -3622,7 +3636,7 @@ static ScrStr *insp_proto_entry(const ScrDyn *name, const ScrDyn *symbol,
       val = scr_insp_circular(circular);
     } else {
       g_insp_hold_seen++;
-      val = scr_insp_dyn((ScrDyn *)data, recurse, depth);
+      val = insp_dyn_walk((ScrDyn *)data, recurse, depth);
       g_insp_hold_seen--;
     }
   } else {
@@ -3633,7 +3647,7 @@ static ScrStr *insp_proto_entry(const ScrDyn *name, const ScrDyn *symbol,
   InspBuf eb = {0};
   if (!enumerable) ib_char(&eb, '[');
   if (symbol) {
-    ScrStr *key = scr_insp_dyn((ScrDyn *)symbol, recurse + 1, depth);
+    ScrStr *key = insp_dyn_walk((ScrDyn *)symbol, recurse + 1, depth);
     ib_bytes(&eb, key->data, key->len);
     scr_str_release(key);
   } else {
@@ -3793,7 +3807,7 @@ static ScrStr *scr_insp_obj(ScrDyn *d, ScrDyn *owner, double recurse, double dep
     ScrDynProp held = insp_prop_hold(&ent, &own_key);
     if (!held.accessor) scr_insp_prop_child(true);
     ScrStr *val = held.accessor ? insp_accessor_value(&held, owner, recurse + 1, depth)
-                                : scr_insp_dyn(held.value, recurse + 1, depth);
+                                : insp_dyn_walk(held.value, recurse + 1, depth);
     if (!val) {
       insp_prop_drop(&held, own_key);
       break;
@@ -3821,10 +3835,10 @@ static ScrStr *scr_insp_obj(ScrDyn *d, ScrDyn *owner, double recurse, double dep
     if (!scr_insp_symbol_entry(d, i, &found)) continue;
     ScrStr *own_key = NULL;
     ScrDynProp held = insp_prop_hold(&found, &own_key);
-    ScrStr *key = scr_insp_dyn(d->symbol_keys->v.arr.items[i], recurse + 1, depth);
+    ScrStr *key = insp_dyn_walk(d->symbol_keys->v.arr.items[i], recurse + 1, depth);
     if (!held.accessor) scr_insp_prop_child(true);
     ScrStr *val = held.accessor ? insp_accessor_value(&held, owner, recurse + 1, depth)
-                                : scr_insp_dyn(held.value, recurse + 1, depth);
+                                : insp_dyn_walk(held.value, recurse + 1, depth);
     if (!val) {
       scr_str_release(key);
       insp_prop_drop(&held, own_key);
@@ -4790,7 +4804,7 @@ static ScrStr *insp_custom(ScrDyn *d, double recurse, double depth, bool *thrown
   }
   ScrStr *out;
   if (ret->kind == SCR_DYN_STR) out = scr_insp_custom_text(ret->v.str);
-  else out = scr_insp_dyn(ret, recurse, depth);
+  else out = insp_dyn_walk(ret, recurse, depth);
   scr_dyn_release(ret);
   if (scr_exc_pending()) {
     scr_str_release(out);
@@ -4820,7 +4834,7 @@ bool scr_insp_custom_is_self(ScrDyn *result, ScrDyn *self) {
 
 ScrStr *scr_insp_custom_result(ScrDyn *result, double recurse, double depth) {
   if (result->kind == SCR_DYN_STR) return scr_insp_custom_text(result->v.str);
-  return scr_insp_dyn(result, recurse, depth);
+  return insp_dyn_walk(result, recurse, depth);
 }
 
 /* A custom function's string result: each newline followed by the
@@ -5194,7 +5208,20 @@ void scr_inspect_install(void) {
 #endif
 
 ScrStr *scr_insp_dyn(ScrDyn *d, double recurse, double depth) {
-  if (d->kind == SCR_DYN_PROXY) return scr_insp_dyn(d->v.proxy.target, recurse, depth);
+  bool outer_failed = g_render_failed;
+  g_render_failed = false;
+  ScrStr *out = insp_dyn_walk(d, recurse, depth);
+  bool failed = g_render_failed;
+  g_render_failed = outer_failed || failed;
+  if (failed && out != NULL) {
+    scr_str_release(out);
+    out = NULL;
+  }
+  return out;
+}
+
+static ScrStr *insp_dyn_walk(ScrDyn *d, double recurse, double depth) {
+  if (d->kind == SCR_DYN_PROXY) return insp_dyn_walk(d->v.proxy.target, recurse, depth);
   if ((d->kind == SCR_DYN_TYPED_REF ? g_ncustom_classes > 0 : scr_dyn_inspect_custom_symbol() != NULL) &&
       (d->kind == SCR_DYN_OBJ || d->kind == SCR_DYN_ARR || d->kind == SCR_DYN_FUNC ||
        d->kind == SCR_DYN_TYPED_REF)) {
@@ -5300,7 +5327,7 @@ ScrStr *scr_insp_dyn(ScrDyn *d, double recurse, double depth) {
           continue;
         }
         ScrDyn *item = scr_dyn_retain(d->v.arr.items[i++]);
-        ScrStr *s = scr_insp_dyn(item, recurse + 1, depth);
+        ScrStr *s = insp_dyn_walk(item, recurse + 1, depth);
         scr_insp_entry(s, item->kind == SCR_DYN_NUM);
         scr_str_release(s);
         scr_dyn_release(item);
@@ -5340,7 +5367,7 @@ ScrStr *scr_insp_dyn(ScrDyn *d, double recurse, double depth) {
         /* The array itself is the getter's `this` (Node's formatProperty
          * calls it with the value it formats), not the property table. */
         ScrStr *val = held.accessor ? insp_accessor_value(&held, d, recurse + 1, depth)
-                                    : scr_insp_dyn(held.value, recurse + 1, depth);
+                                    : insp_dyn_walk(held.value, recurse + 1, depth);
         if (!val) {
           insp_prop_drop(&held, own_key);
           break;
@@ -5374,12 +5401,12 @@ ScrStr *scr_insp_dyn(ScrDyn *d, double recurse, double depth) {
         ScrStr *own_key = NULL;
         ScrDynProp held = insp_prop_hold(&ent, &own_key);
         ScrDyn *held_symbol = scr_dyn_retain(symbol);
-        ScrStr *key = scr_insp_dyn(held_symbol, recurse + 1, depth);
+        ScrStr *key = insp_dyn_walk(held_symbol, recurse + 1, depth);
         scr_dyn_release(held_symbol);
         /* The array itself is the getter's `this` (Node's formatProperty
          * calls it with the value it formats), not the property table. */
         ScrStr *val = held.accessor ? insp_accessor_value(&held, d, recurse + 1, depth)
-                                    : scr_insp_dyn(held.value, recurse + 1, depth);
+                                    : insp_dyn_walk(held.value, recurse + 1, depth);
         if (!val) {
           scr_str_release(key);
           insp_prop_drop(&held, own_key);
@@ -5544,7 +5571,7 @@ ScrStr *scr_insp_dyn(ScrDyn *d, double recurse, double depth) {
         }
         if (ops->inspect_view_nested) {
           scr_insp_nested_begin();
-          ScrStr *inner = scr_insp_dyn(view, 0, depth);
+          ScrStr *inner = insp_dyn_walk(view, 0, depth);
           g_seen_alias = NULL;
           scr_dyn_release(view);
           ScrStr *prefix = scr_str_new(ops->cls, strlen(ops->cls));
@@ -5553,7 +5580,7 @@ ScrStr *scr_insp_dyn(ScrDyn *d, double recurse, double depth) {
           scr_str_release(inner);
           return rendered;
         }
-        ScrStr *body = scr_insp_dyn(view, recurse, depth);
+        ScrStr *body = insp_dyn_walk(view, recurse, depth);
         g_seen_alias = NULL;
         scr_dyn_release(view);
         if (ops->inspect_view_bare) return body;
@@ -5600,7 +5627,7 @@ ScrStr *scr_insp_dyn(ScrDyn *d, double recurse, double depth) {
           scr_dyn_release(view);
           return scr_str_new(cls, strlen(cls));
         }
-        ScrStr *body = scr_insp_dyn(view, recurse, depth);
+        ScrStr *body = insp_dyn_walk(view, recurse, depth);
         scr_dyn_release(view);
         InspBuf out = {0};
         ib_cstr(&out, cls);
@@ -5709,7 +5736,7 @@ ScrStr *scr_insp_dyn(ScrDyn *d, double recurse, double depth) {
         scr_error_release(owner);
       } else {
         g_seen_alias = instance;
-        out = scr_insp_dyn(materialized, recurse, depth);
+        out = insp_dyn_walk(materialized, recurse, depth);
         g_seen_alias = NULL;
       }
       scr_dyn_release(materialized);
@@ -5755,7 +5782,7 @@ ScrStr *scr_insp_dyn(ScrDyn *d, double recurse, double depth) {
       if (pending) {
         entry = insp_styled_lit("<pending>", 9, INSP_SPECIAL);
       } else {
-        ScrStr *text = scr_insp_dyn(value, recurse + 1, depth);
+        ScrStr *text = insp_dyn_walk(value, recurse + 1, depth);
         scr_dyn_release(value);
         if (!text) {
           insp_frame_pop();
@@ -5805,7 +5832,7 @@ ScrStr *scr_insp_dyn(ScrDyn *d, double recurse, double depth) {
  * the rest-args depth 2); everything else inspects at the given depth. */
 ScrStr *scr_insp_dyn_s(ScrDyn *d, double depth) {
   if (d->kind == SCR_DYN_STR) return scr_str_retain(d->v.str);
-  return scr_insp_dyn(d, 0, depth);
+  return insp_dyn_walk(d, 0, depth);
 }
 
 /* ── util.format over checked-dynamic values ─────────────────────────────
@@ -5949,7 +5976,7 @@ static ScrStr *insp_fmt_inspect(ScrDyn *value, const ScrInspFormatOptions *o, do
   g_user_options = o->user_options;
   g_max_string_length = o->max_string_length;
   g_numeric_separator = o->numeric_separator;
-  ScrStr *text = scr_insp_dyn(value, 0, depth);
+  ScrStr *text = insp_dyn_walk(value, 0, depth);
   g_max_string_length = saved_max_string_length;
   g_numeric_separator = saved_separator;
   g_getters = saved_getters;
@@ -6069,7 +6096,7 @@ static ScrStr *insp_fmt_s(ScrDyn *value, const ScrInspFormatOptions *o) {
      * runtime's ToString runs. */
     if (custom) return scr_util_to_string(value);
   }
-  if (!insp_fmt_object(value)) return scr_insp_dyn(value, 0, 0);
+  if (!insp_fmt_object(value)) return insp_dyn_walk(value, 0, 0);
   /* inspect(arg, { ...inspectOptions, depth: 0, colors: false, compact: 3 }) */
   return insp_fmt_inspect(value, o, 0, 3, false);
 }
@@ -6825,7 +6852,7 @@ ScrStr *scr_insp_dyn_hidden_as(ScrDyn *d, double depth, const char *surface, boo
   g_hidden_surface = surface;
   g_hidden_spec = spec;
   bool previous_custom = custom < 0 ? true : scr_insp_custom_inspect(custom != 0);
-  ScrStr *out = scr_insp_dyn(d, 0, depth);
+  ScrStr *out = insp_dyn_walk(d, 0, depth);
   if (custom >= 0) scr_insp_custom_inspect(previous_custom);
   g_show_hidden = outer;
   g_hidden_surface = outer_surface;

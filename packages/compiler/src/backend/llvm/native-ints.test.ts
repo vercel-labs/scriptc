@@ -183,6 +183,61 @@ test("a native integer in a union arm wraps and narrows through the raw slot", (
   expect(llvm).toMatch(/ = load i64, ptr .*it\b| = load i64, ptr /m);
 });
 
+test("equality of a native-integer union arm compares the 64-bit payload, not the slot", () => {
+  // A pointer compare of the payload slot truncates the value on wasm32,
+  // where 1 and 4294967297 would answer equal; it also reads as address
+  // equality everywhere else. The arm compare must be an i64 compare.
+  const union = { kind: "union" as const, unionId: "u0" };
+  const wrap = (type: typeof I64 | typeof U64, spelling: string): IrExpr => ({
+    kind: "unionWrap",
+    unionId: "u0",
+    tag: 0,
+    value: { kind: "numLit", value: Number(spelling), spelling, type, loc },
+    type: union,
+    loc,
+  });
+  const compare = (type: typeof I64 | typeof U64, right: string): IrModule => ({
+    irVersion: 17,
+    sourceFile: loc.file,
+    entry: "__main",
+    unions: [{ id: "u0", arms: [type, NULL_T] }],
+    functions: [
+      {
+        name: "__main",
+        params: [],
+        returnType: VOID,
+        locals: [],
+        body: [
+          {
+            kind: "exprStmt",
+            expr: {
+              kind: "unionEq",
+              unionId: "u0",
+              negated: false,
+              sameValue: false,
+              left: wrap(type, "1"),
+              right: wrap(type, right),
+              type: BOOL,
+              loc,
+            },
+            loc,
+          },
+        ],
+        loc,
+      },
+    ],
+  });
+
+  for (const [type, right] of [
+    [I64, "4294967297"],
+    [U64, "4294967298"],
+  ] as const) {
+    const llvm = emitLlvmModule(compare(type, right));
+    expect(llvm).toMatch(/ = icmp eq i64 /);
+    expect(llvm).not.toMatch(/icmp eq ptr [^,]+, [^ ]+ ; i64/);
+  }
+});
+
 test("logical && over native integers uses the zero test and keeps the kind", () => {
   const ref = (id: string): IrExpr => ({ kind: "varRef", localId: id, type: I64, loc });
   const expr: IrExpr = {

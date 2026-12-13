@@ -504,6 +504,31 @@ function hasDeclaredPublicShape(lowerer: Lowerer, param: ts.ParameterDeclaration
   return index >= 0 && declared[index] !== undefined;
 }
 
+/** A dotted JSDoc tag can give the entire object pattern the type of
+ * its first property. Only `length` is a string data property. Keep the
+ * actual argument when an unchecked pattern reads other named fields. */
+function jsPatternNeedsValue(
+  lowerer: Lowerer,
+  param: ts.ParameterDeclaration,
+  type: IrType,
+): boolean {
+  return (
+    (type.kind === "string" || type.kind === "f64" || type.kind === "bool") &&
+    ts.isObjectBindingPattern(param.name) &&
+    isJsSourceFile(ts.getSourceFileOfNode(param)) &&
+    documentedParameter(param) &&
+    !checkedJsDocumentedParameter(lowerer, param) &&
+    param.name.elements.nodes.some((element) => {
+      const key = element.propertyName ?? element.name;
+      return (
+        !element.dotDotDotToken &&
+        (ts.isIdentifier(key) || ts.isStringLiteral(key)) &&
+        (type.kind !== "string" || key.text !== "length")
+      );
+    })
+  );
+}
+
 export function paramShape(lowerer: Lowerer, param: ts.ParameterDeclaration): ParamShape {
   const stage = lowerer.stageSourceType(param.name);
   if (stage) return { type: stage, mode: "required" };
@@ -659,17 +684,18 @@ export function paramShape(lowerer: Lowerer, param: ts.ParameterDeclaration): Pa
         lowerer.badType(param.name, lowerer.typeOf(param.name));
       return { type, mode: "rest" };
     }
+    let raw = lowerer.irTypeOf(param.name);
+    if (jsPatternNeedsValue(lowerer, param, raw)) raw = DYN;
     if (param.initializer) {
       // A WHOLE-PATTERN default (`({ x } = { x: 1 }) => ...`): the ABI
       // slot arms the pattern's type with undefined, exactly the
       // identifier-param default below; the callee prologue picks the
       // default when the argument was omitted or undefined, then the
       // pattern destructures the picked value (declareParams).
-      const raw = lowerer.irTypeOf(param.name);
       return defaultParameterShape(lowerer, param, raw);
     }
     return {
-      type: lowerer.runtimeOptionalBindingType(param.name, lowerer.irTypeOf(param.name)),
+      type: lowerer.runtimeOptionalBindingType(param.name, raw),
       mode: "required",
     };
   }
@@ -928,6 +954,7 @@ export function paramShapes(
         return { type: DYN, mode: "dynRest" };
       lowerer.badType(blameOf?.(declParam, i) ?? declParam.name, tsType);
     }
+    if (jsPatternNeedsValue(lowerer, declParam, mapped)) mapped = DYN;
     if (declParam.initializer) return defaultParameterShape(lowerer, declParam, mapped);
     // A checked-value slot holds undefined directly, so an omitted
     // argument needs no union arm (paramShape's declared-signature rule;

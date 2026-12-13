@@ -173,6 +173,12 @@ export const http2Signatures = defineLibFnSignatures({
     argTypes: [HTTPRES_T, F64, arrayOf(STRING)],
     result: BOOL,
   },
+  /** res.writeEarlyHints(hints) on a compat response: the link is
+   * validated first (a missing one throws, as Node's compat method does). */
+  "http2.responseWriteEarlyHints": {
+    argTypes: [HTTPRES_T, arrayOf(STRING)],
+    result: BOOL,
+  },
   "http2.streamWrite": { argTypes: [HTTP2STREAM_T, STRING], result: VOID },
   "http2.streamWriteBytes": { argTypes: [HTTP2STREAM_T, BYTES_U8], result: VOID },
   "http2.streamEnd": { argTypes: [HTTP2STREAM_T], result: VOID },

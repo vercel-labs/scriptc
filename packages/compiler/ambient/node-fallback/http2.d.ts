@@ -109,12 +109,12 @@ declare module "http2" {
     end(data?: string | Uint8Array, callback?: () => void): void;
     end(callback: () => void): void;
     destroy(): void;
-    on(event: "close", listener: () => void): void;
+    on(event: "close" | "prefinish", listener: () => void): void;
     /* addListener IS on (Node aliases them) — and the compat res IS the
      * http.ServerResponse surface (assignability into ServerResponse
      * unions — IncomingMessage.pipe's destination — needs the alias). */
-    addListener(event: "close", listener: () => void): void;
-    once(event: "close", listener: () => void): void;
+    addListener(event: "close" | "prefinish", listener: () => void): void;
+    once(event: "close" | "prefinish", listener: () => void): void;
   }
   export interface Http2SecureServer {
     listen(port?: number, callback?: () => void): void;

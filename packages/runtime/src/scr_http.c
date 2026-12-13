@@ -261,7 +261,11 @@ struct ScrHttpReq {
   struct ScrHttpBodyBridge *body_bridge;
   bool ended; /* body complete (or connection dead): data/end drop */
   bool end_consumed; /* 'end' fired on a body read through data listeners or a pipe */
-  bool enc_utf8; /* setEncoding('utf8'): 'data' delivers strings */
+  /* setEncoding(enc): 'data' delivers strings decoded with this canonical
+   * encoding name (+1; NULL until the program sets one) and the decoder's
+   * held partial sequence (scr_strdec_*). */
+  ScrStr *encoding;
+  double dec_pending;
   bool http10;   /* the parsed version is not 1.1: no default keep-alive or chunking */
   char version[2]; /* the parsed version's digits ("09", "10", "11", "20") */
   bool http2;    /* an h2 compat request (httpVersion "2.0") */
@@ -330,32 +334,25 @@ ScrHttpReq *scr_http_req_retain(ScrHttpReq *r) {
   return r;
 }
 
+#ifdef SCR_HTTP_BODY_ITER
+static void scr_http_req_bridge_encoding(ScrHttpReq *r);
+#endif
+
 /* req.setEncoding(enc) — IncomingMessage's readable setEncoding (server
  * requests and client responses alike): utf8 flips 'data' delivery to
  * strings (the chunk-encoding window); other REAL Node encodings throw
  * the "not supported yet" Error; unknown names throw Node's
  * ERR_UNKNOWN_ENCODING TypeError. */
 void scr_http_req_set_encoding(ScrHttpReq *r, ScrStr *enc /*borrowed*/) {
-  if ((enc->len == 4 && memcmp(enc->data, "utf8", 4) == 0) ||
-      (enc->len == 5 && memcmp(enc->data, "utf-8", 5) == 0)) {
-    r->enc_utf8 = true;
-    return;
-  }
-  static const char *const known[] = { "ascii", "latin1", "binary", "base64",
-    "base64url", "hex", "ucs2", "ucs-2", "utf16le", "utf-16le", NULL };
-  for (size_t i = 0; known[i]; i++) {
-    if (enc->len == strlen(known[i]) && memcmp(enc->data, known[i], enc->len) == 0) {
-      char msg[128];
-      int n = snprintf(msg, sizeof msg, "setEncoding('%s') is not supported yet (only 'utf8' here)",
-                       known[i]);
-      scr_throw_error_msg_code(SCR_ERR_ERROR, msg, (size_t)n, "SC2020");
-      return;
-    }
-  }
-  char msg[128];
-  int n = snprintf(msg, sizeof msg, "Unknown encoding: %.*s",
-                   (int)(enc->len < 64 ? enc->len : 64), enc->data);
-  scr_throw_error_msg_code(SCR_ERR_TYPE, msg, (size_t)n, "ERR_UNKNOWN_ENCODING");
+  ScrStr *canonical =
+      enc->len == 0 ? scr_str_new("utf8", 4) : scr_bytes_normalize_encoding(enc);
+  if (canonical == NULL) return;
+  scr_str_release(r->encoding);
+  r->encoding = canonical;
+  r->dec_pending = 0;
+#ifdef SCR_HTTP_BODY_ITER
+  scr_http_req_bridge_encoding(r);
+#endif
 }
 
 /* IncomingMessage.signal's abort controller comes from the abort unit
@@ -466,6 +463,7 @@ static void scr_http_req_teardown(ScrHttpReq *r, bool traced) {
   free(r->tnames_raw);
   free(r->tvalues);
   scr_str_release(r->status_msg);
+  scr_str_release(r->encoding);
   scr_net_ls_drop(&r->data_ls);
   scr_net_ls_drop(&r->end_ls);
   scr_net_ls_drop(&r->err_ls);
@@ -1226,6 +1224,14 @@ static ScrClosure *scr_http_body_bridge_closure(void *fn) {
   return c;
 }
 
+/* req.setEncoding while the body iterator is live: the bridge's decoder
+ * switches with the message's, as Node's readable does (bytes it already
+ * buffered decode with the new encoding). */
+static void scr_http_req_bridge_encoding(ScrHttpReq *r) {
+  if (r->body_bridge == NULL || r->body_bridge->stream == NULL) return;
+  scr_stream_release(scr_stream_set_encoding(r->body_bridge->stream, r->encoding));
+}
+
 /* req[Symbol.asyncIterator](): the Readable the compiled for-await loop
  * consumes. The first call creates the bridge and starts the body flow;
  * a request whose body already completed answers an ended Readable. */
@@ -1243,13 +1249,11 @@ ScrStream *scr_http_req_body_stream(ScrHttpReq *r) {
                                          (ScrStreamErrInv)&scr_http_body_bridge_destroy_inv);
   b->stream = s;
   r->body_bridge = b;
-  if (r->enc_utf8) {
+  if (r->encoding != NULL) {
     /* setEncoding('utf8'): the iterator's chunks are strings, Node's
      * readable's encoded mode (setEncoding answers the receiver +1) */
-    ScrStr *enc = scr_str_new("utf8", 4);
-    ScrStream *chained = scr_stream_set_encoding(s, enc);
+    ScrStream *chained = scr_stream_set_encoding(s, r->encoding);
     scr_stream_release(chained);
-    scr_str_release(enc);
   }
   if (r->aborted) {
     /* The message was torn down before its body completed; Node discards the
@@ -1479,6 +1483,8 @@ void scr_http_req_off(ScrHttpReq *r, ScrClosure *cb /*borrowed*/, double kind) {
 /* Body completion: 'end' fires, then both listener lists drop (the
  * settle-releases-listeners story — a handler closure capturing its own
  * req cannot cycle past the body). */
+static void scr_http_req_flush_decoder(ScrHttpReq *r);
+
 static void scr_http_req_finish(ScrHttpReq *r, bool fire) {
   if (r->ended) return;
   if (fire && scr_http_req_holding(r)) {
@@ -1488,6 +1494,7 @@ static void scr_http_req_finish(ScrHttpReq *r, bool fire) {
   }
   r->ended = true;
   scr_http_req_update_hold(r);
+  if (fire) scr_http_req_flush_decoder(r);
   scr_http_body_iter_finish(r, fire);
   r->end_consumed = fire && (r->data_ls.n > 0 || r->pipe_res || r->pipe_client || r->pipe_sock);
   if (fire) scr_net_fire0_this(&r->end_ls, r, SCR_DYNH_HTTP_REQ);
@@ -2636,9 +2643,16 @@ static bool scr_http_res_informational_h1(ScrHttpRes *r, const char *method) {
 
 /* Node's writeContinue(), writeProcessing() and writeEarlyHints() are
  * writeInformation(): ERR_HTTP_HEADERS_SENT once the head is committed. */
+
+/* The informational family on a response that turned out to be an HTTP/2
+ * compatibility one (a handler that types its response as http's
+ * ServerResponse): Node's compat methods send the same 1xx block through
+ * the stream and answer whether it went out, where the HTTP/1 lane writes
+ * a head and throws once that head is sent. */
 void scr_http_res_write_continue_cb(ScrHttpRes *r, ScrClosure *cb /*moves, nullable*/) {
-  if (!scr_http_res_informational_h1(r, "writeContinue")) {
+  if (r->h2_stream != NULL) {
     if (cb) scr_closure_release(cb);
+    scr_http_h2_res_write_information(r, 100, NULL);
     return;
   }
   if (!scr_http_headers_unsent(r->head_sent, "write")) {
@@ -2705,12 +2719,9 @@ static bool scr_http_early_link_format(const ScrStr *link) {
 static bool scr_http_res_write_early_hints_head(ScrHttpRes *r, ScrStr *link /*borrowed*/,
                                                 ScrArr *pairs /*borrowed*/);
 
-void scr_http_res_write_early_hints_cb(ScrHttpRes *r, ScrArr *pairs /*borrowed*/,
-                                        ScrClosure *cb /*moves, nullable*/) {
-  if (!scr_http_res_informational_h1(r, "writeEarlyHints")) {
-    if (cb) scr_closure_release(cb);
-    return;
-  }
+/* The hints object's `link` value (the last one wins, Node's object read),
+ * or NULL when the object carries none; +1. */
+static ScrStr *scr_http_early_hints_link(ScrArr *pairs) {
   size_t count = (size_t)scr_arr_len(pairs);
   ScrStr *link = NULL;
   for (size_t i = 0; i + 1 < count; i += 2) {
@@ -2721,24 +2732,81 @@ void scr_http_res_write_early_hints_cb(ScrHttpRes *r, ScrArr *pairs /*borrowed*/
     }
     scr_str_release(name);
   }
-  if (!link) {
-    if (cb) scr_closure_release(cb);
-    return;
-  }
+  return link;
+}
+
+/* Node's validateLinkHeaderValue and the Link header-content check it runs
+ * before the other fields; false with the throw pending. */
+static bool scr_http_early_hints_link_ok(ScrStr *link) {
   if (!scr_http_early_link_format(link)) {
     ScrDyn *received = scr_dyn_new_str(link);
     scr_dyn_arg_value_fail("hints", "must be an array or string of format \"</styles.css>; rel=preload; as=style\"", received);
     scr_dyn_release(received);
-    scr_str_release(link);
-    if (cb) scr_closure_release(cb);
-    return;
+    return false;
   }
   ScrStr *link_name = scr_str_new("Link", 4);
   ScrDyn *link_value = scr_dyn_new_str(link);
   scr_http_validate_header_value(link_name, link_value);
   scr_dyn_release(link_value);
   scr_str_release(link_name);
-  if (scr_exc_pending()) {
+  return !scr_exc_pending();
+}
+
+/* Node's ERR_HTTP2_STATUS_INVALID for a status the compat response refuses:
+ * a number in 100..199 other than 101 (NaN passes the range test, as it does
+ * in Node). False with the throw pending. */
+static bool scr_http_h2_status_valid(double status) {
+  if (!(status < 100 || status > 199) && status != 101) return true;
+  char recv[32], msg[64];
+  scr_num_received(status, recv);
+  int len = snprintf(msg, sizeof msg, "Invalid status code: %s", recv);
+  scr_throw_error_msg_code(SCR_ERR_RANGE, msg, (size_t)len, "ERR_HTTP2_STATUS_INVALID");
+  return false;
+}
+
+/* Node's header-name rule over a [name, value, ...] list; false with the
+ * throw pending. */
+static bool scr_http_pairs_names_ok(ScrArr *pairs) {
+  size_t n = (size_t)scr_arr_len(pairs);
+  for (size_t i = 0; i + 1 < n; i += 2) {
+    ScrStr *name = (ScrStr *)scr_arr_get_ref(pairs, (double)i);
+    scr_http_validate_header_name(name, NULL);
+    scr_str_release(name);
+    if (scr_exc_pending()) return false;
+  }
+  return true;
+}
+
+/* res.writeEarlyHints(hints) on the compat response: Node validates the
+ * link first (its compat half throws where the HTTP/1 half sends nothing),
+ * then every field's name, and only then answers false for a response that
+ * already started; the whole hints object rides the 103 block. */
+bool scr_http_res_write_early_hints_h2(ScrHttpRes *r, ScrArr *pairs) {
+  ScrStr *link = scr_http_early_hints_link(pairs);
+  if (link == NULL) {
+    scr_dyn_arg_value_fail("hints", "must be an array or string of format \"</styles.css>; rel=preload; as=style\"", scr_dyn_undefined());
+    return false;
+  }
+  bool ok = scr_http_early_hints_link_ok(link);
+  scr_str_release(link);
+  if (!ok) return false;
+  if (!scr_http_pairs_names_ok(pairs)) return false;
+  return scr_http_h2_res_write_information(r, 103, pairs);
+}
+
+void scr_http_res_write_early_hints_cb(ScrHttpRes *r, ScrArr *pairs /*borrowed*/,
+                                        ScrClosure *cb /*moves, nullable*/) {
+  if (r->h2_stream != NULL) {
+    if (cb) scr_closure_release(cb);
+    scr_http_res_write_early_hints_h2(r, pairs);
+    return;
+  }
+  ScrStr *link = scr_http_early_hints_link(pairs);
+  if (!link) {
+    if (cb) scr_closure_release(cb);
+    return;
+  }
+  if (!scr_http_early_hints_link_ok(link)) {
     scr_str_release(link);
     if (cb) scr_closure_release(cb);
     return;
@@ -2821,7 +2889,7 @@ static bool scr_http_res_write_early_hints_head(ScrHttpRes *r, ScrStr *link /*bo
 void scr_http_res_on_write_flush(ScrHttpRes *r, ScrClosure *cb /*moves*/);
 
 bool scr_http_res_write_information(ScrHttpRes *r, double status, ScrArr *pairs /*borrowed, nullable*/) {
-  if (!scr_http_res_informational_h1(r, "writeInformation")) return false;
+  if (r->h2_stream != NULL) return scr_http_h2_res_write_information(r, status, pairs);
   if (!scr_http_headers_unsent(r->head_sent, "write")) return false;
   char recv[48], msg[192];
   if (!isfinite(status) || status != (double)(long long)status) {
@@ -2897,8 +2965,8 @@ bool scr_http_res_write_information_cb(ScrHttpRes *r, double status,
   if (cb) {
     /* backpressure is not failure: the callback fires once the write
      * completes, as Node's afterWrite does */
-    if (!scr_exc_pending()) scr_http_res_on_write_flush(r, cb);
-    else scr_closure_release(cb);
+    if (r->h2_stream != NULL || scr_exc_pending()) scr_closure_release(cb);
+    else scr_http_res_on_write_flush(r, cb);
   }
   return wrote;
 }
@@ -2933,9 +3001,165 @@ static bool scr_http_information_is_array(const ScrDyn *v) {
          (v->kind == SCR_DYN_TYPED_REF && scr_dyn_ref_is_array(v));
 }
 
+/* One informational field value as http2's mapToHeaders writes it: an array
+ * joins with ", ", undefined drops the field, and anything else coerces
+ * through String(). +1; NULL for a dropped field. */
+static ScrStr *scr_http_h2_information_value(const ScrDyn *value) {
+  if (value->kind == SCR_DYN_UNDEF) return NULL;
+  if (!scr_http_information_is_array(value)) return scr_dyn_string_coerce_js(value);
+  ScrDyn *plain = value->kind == SCR_DYN_ARR ? scr_dyn_retain((ScrDyn *)value)
+                                             : scr_dyn_typed_ref_materialize(value);
+  if (plain == NULL) return NULL;
+  ScrHttpBuf b = {NULL, 0, 0};
+  double n = scr_dyn_arr_len(plain);
+  for (double i = 0; i < n; i++) {
+    ScrDyn *item = scr_dyn_index_get(plain, i);
+    ScrStr *text = item != NULL ? scr_dyn_string_coerce_js(item) : NULL;
+    scr_dyn_release(item);
+    if (text == NULL) {
+      free(b.data);
+      scr_dyn_release(plain);
+      return NULL;
+    }
+    if (i > 0) scr_http_buf_str(&b, ", ");
+    scr_http_buf_append(&b, text->data, text->len);
+    scr_str_release(text);
+  }
+  scr_dyn_release(plain);
+  ScrStr *out = scr_str_new(b.data != NULL ? b.data : "", b.len);
+  free(b.data);
+  return out;
+}
+
+/* The plain object of an HTTP/2 informational header argument: a typed
+ * reference is materialized, and any other value is Node's
+ * ERR_INVALID_ARG_TYPE for `argname`. `missing_is_empty` reads an undefined
+ * or null argument as an empty object (writeInformation's optional headers)
+ * where the other callers refuse it. +1; NULL with the throw pending. */
+static ScrDyn *scr_http_h2_header_object(const ScrDyn *headers, const char *argname,
+                                         bool missing_is_empty) {
+  if (headers == NULL || headers->kind == SCR_DYN_UNDEF || headers->kind == SCR_DYN_NULL) {
+    if (missing_is_empty) return scr_dyn_new_obj();
+    scr_dyn_arg_type_fail(argname, "of type object",
+                          headers != NULL ? headers : scr_dyn_undefined());
+    return NULL;
+  }
+  ScrDyn *plain = headers->kind == SCR_DYN_TYPED_REF ? scr_dyn_typed_ref_materialize(headers)
+                                                     : scr_dyn_retain((ScrDyn *)headers);
+  if (plain == NULL) return NULL;
+  if (plain->kind != SCR_DYN_OBJ) {
+    scr_dyn_arg_type_fail(argname, "of type object", plain);
+    scr_dyn_release(plain);
+    return NULL;
+  }
+  return plain;
+}
+
+/* The pairs of an HTTP/2 informational header object, in insertion order.
+ * The names and values are snapshotted before any coercion runs: a value's
+ * toString can delete keys of the object or reorder it, so the container is
+ * never read again afterwards. writeEarlyHints' fields carry their own name
+ * and undefined-value rules, and its normalized `link` rides last. +1; NULL
+ * with the exception pending. */
+static ScrArr *scr_http_h2_header_pairs(const ScrDyn *object, bool early_hints,
+                                        const ScrStr *link) {
+  ScrArr *pairs = scr_arr_new(SCR_ELEM_STR, 0);
+  size_t count = scr_dyn_obj_count(object);
+  ScrStr **names = count > 0 ? calloc(count, sizeof *names) : NULL;
+  ScrDyn **values = count > 0 ? calloc(count, sizeof *values) : NULL;
+  if (count > 0 && (!names || !values)) scr_http_oom();
+  for (size_t i = 0; i < count; i++) {
+    ScrDynProp entry = scr_dyn_obj_prop_at(object, i);
+    names[i] = scr_str_new(entry.key, entry.key_len);
+    values[i] = scr_dyn_retain(entry.value);
+  }
+  bool ok = true;
+  for (size_t i = 0; i < count && ok; i++) {
+    if (early_hints) {
+      if (names[i]->len == 4 && memcmp(names[i]->data, "link", 4) == 0) continue;
+      scr_http_validate_header_name(names[i], NULL);
+      if (!scr_exc_pending() &&
+          (values[i]->kind == SCR_DYN_UNDEF || values[i]->kind == SCR_DYN_NULL)) {
+        ScrJsonBuf b;
+        scr_jb_init(&b);
+        scr_jb_puts(&b, "Invalid value \"");
+        scr_jb_puts(&b, values[i]->kind == SCR_DYN_UNDEF ? "undefined" : "null");
+        scr_jb_puts(&b, "\" for header \"");
+        scr_jb_write(&b, names[i]->data, names[i]->len);
+        scr_jb_puts(&b, "\"");
+        ScrStr *msg = scr_jb_finish(&b);
+        scr_throw_error_msg_code(SCR_ERR_TYPE, msg->data, msg->len,
+                                 "ERR_HTTP2_INVALID_HEADER_VALUE");
+        scr_str_release(msg);
+      }
+    }
+    if (!scr_exc_pending()) {
+      ScrStr *value = scr_http_h2_information_value(values[i]);
+      if (scr_exc_pending()) scr_str_release(value);
+      else if (value != NULL) {
+        scr_arr_push_ref(pairs, scr_str_retain(names[i]));
+        scr_arr_push_ref(pairs, value);
+      }
+    }
+    ok = !scr_exc_pending();
+  }
+  for (size_t i = 0; i < count; i++) {
+    scr_str_release(names[i]);
+    scr_dyn_release(values[i]);
+  }
+  free(names);
+  free(values);
+  if (ok && early_hints && link != NULL) {
+    scr_arr_push_ref(pairs, scr_str_new("link", 4));
+    scr_arr_push_ref(pairs, scr_str_retain((ScrStr *)link));
+  }
+  if (!ok) {
+    scr_arr_release(pairs);
+    return NULL;
+  }
+  return pairs;
+}
+
+/* writeInformation on a compat response through the dynamic ladder: Node's
+ * status check comes first (ERR_HTTP2_STATUS_INVALID for a number outside
+ * 100..199 or exactly 101), then a response that already started answers
+ * false, and only then the headers object is read. */
+static bool scr_http_h2_res_write_information_dyn(ScrHttpRes *r, const ScrDyn *status,
+                                                  const ScrDyn *headers) {
+  if (status == NULL || status->kind != SCR_DYN_NUM) {
+    ScrStr *text = status != NULL ? scr_dyn_string_coerce_js(status) : NULL;
+    ScrHttpBuf b = {NULL, 0, 0};
+    scr_http_buf_str(&b, "Invalid status code: ");
+    if (text != NULL) {
+      scr_http_buf_append(&b, text->data, text->len);
+      scr_str_release(text);
+    } else {
+      scr_http_buf_str(&b, "undefined");
+    }
+    scr_throw_error_msg_code(SCR_ERR_RANGE, b.data, b.len, "ERR_HTTP2_STATUS_INVALID");
+    free(b.data);
+    return false;
+  }
+  if (!scr_http_h2_status_valid(status->v.num)) return false;
+  if (r->head_sent || r->destroyed || r->close_emitted) return false;
+  ScrDyn *object = scr_http_h2_header_object(headers, "headers", true);
+  if (object == NULL) return false;
+  ScrArr *pairs = scr_http_h2_header_pairs(object, false, NULL);
+  scr_dyn_release(object);
+  if (pairs == NULL) return false;
+  bool sent = scr_http_h2_res_write_information(r, status->v.num, pairs);
+  scr_arr_release(pairs);
+  return sent;
+}
+
 void scr_http_res_write_information_dyn(ScrHttpRes *r, const ScrDyn *status /*borrowed*/,
                                         const ScrDyn *headers /*borrowed*/,
                                         ScrClosure *cb /*moves, nullable*/) {
+  if (r->h2_stream != NULL) {
+    if (cb) scr_closure_release(cb);
+    scr_http_h2_res_write_information_dyn(r, status, headers);
+    return;
+  }
   if (!scr_http_headers_unsent(r->head_sent, "write")) {
     if (cb) scr_closure_release(cb);
     return;
@@ -4661,13 +4885,6 @@ static void scr_http_res_mark_unflushed(ScrHttpRes *res) {
  * 'finish'. A response that already ended has emitted it. The HTTP/2
  * compatibility response has no such moment here and refuses by name. */
 void scr_http_res_on_prefinish(ScrHttpRes *r, ScrClosure *cb /*moves*/, bool once) {
-  if (r->h2_stream != NULL) {
-    scr_closure_release(cb);
-    static const char msg[] =
-        "Http2ServerResponse.on('prefinish') is not supported by the static runtime yet";
-    scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "SC2020");
-    return;
-  }
   if (r->finished || r->unflushed) {
     scr_closure_release(cb);
     return;
@@ -6389,6 +6606,56 @@ static void scr_http_req_h2_consume(ScrHttpReq *r, size_t n) {
   scr_http_h2_ops->consumed(r->h2_stream, n);
 }
 
+/* A body slice to the pipes: Node pipes the readable's chunks, so a
+ * setEncoding program forwards the decoded text and a byte-mode one the
+ * buffer. */
+static void scr_http_req_pipe_chunk(ScrHttpReq *r, ScrStr *text, ScrBytes *chunk) {
+  if (text != NULL) {
+    if (text->len == 0) return;
+    if (r->pipe_res) scr_http_res_write_str(r->pipe_res, text);
+    if (r->pipe_client) scr_http_client_write_str(r->pipe_client, text);
+    if (r->pipe_sock) scr_net_sock_write_str(r->pipe_sock, text);
+    return;
+  }
+  if (r->pipe_res) scr_http_res_write_bytes(r->pipe_res, chunk);
+  if (r->pipe_client) scr_http_client_write_bytes(r->pipe_client, chunk);
+  if (r->pipe_sock) scr_net_sock_write_bytes(r->pipe_sock, chunk);
+}
+
+/* The decoder's held partial at body completion: Node's decoder.end()
+ * pushes it as one last chunk before 'end' (a truncated utf8 sequence
+ * becomes its replacement chars, base64's remainder its padded text). A
+ * Buffer-typed listener receives an empty buffer, the text arriving through
+ * the chunk window; the iterator's Readable flushes its own decoder in
+ * push_null. */
+static void scr_http_req_flush_decoder(ScrHttpReq *r) {
+  if (r->encoding == NULL || r->dec_pending == 0) return;
+  ScrStr *tail = scr_strdec_end(r->encoding, r->dec_pending);
+  r->dec_pending = 0;
+  if (tail->len == 0) {
+    scr_str_release(tail);
+    return;
+  }
+  if (r->data_ls.n > 0) {
+    ScrBytes *chunk = scr_bytes_new(SCR_BYTES_U8, 0);
+    chunk->is_buffer = true;
+    ScrNetL *snap;
+    size_t nl = scr_net_ls_snapshot(&r->data_ls, &snap);
+    scr_dyn_this_push(r, SCR_DYNH_HTTP_REQ);
+    scr_dyn_chunk_text(tail);
+    for (size_t i = 0; i < nl; i++) {
+      if (!scr_exc_pending()) ((ScrNetDataFn)snap[i].fn)(snap[i].cb, chunk);
+      scr_closure_release(snap[i].cb);
+    }
+    scr_dyn_chunk_text(NULL);
+    scr_dyn_this_pop();
+    free(snap);
+    scr_bytes_release(chunk);
+  }
+  if (!scr_exc_pending()) scr_http_req_pipe_chunk(r, tail, NULL);
+  scr_str_release(tail);
+}
+
 static void scr_http_req_deliver(ScrHttpReq *r, const char *data, size_t n) {
   if (!r || n == 0 || r->ended) return;
   r->body_seen = true;
@@ -6428,25 +6695,27 @@ static void scr_http_req_deliver(ScrHttpReq *r, const char *data, size_t n) {
   ScrBytes *chunk = scr_bytes_new(SCR_BYTES_U8, (double)n);
   chunk->is_buffer = true; /* Node delivers a Buffer */
   memcpy(chunk->data, data, n);
-  if (r->data_ls.n > 0) {
+  ScrStr *text = NULL;
+  if (r->encoding != NULL)
+    text = scr_strdec_stream_write(r->encoding, chunk, &r->dec_pending);
+  if (r->data_ls.n > 0 && (text == NULL || text->len > 0)) {
     ScrNetL *snap;
     size_t nl = scr_net_ls_snapshot(&r->data_ls, &snap);
     scr_dyn_this_push(r, SCR_DYNH_HTTP_REQ);
-    scr_dyn_chunk_enc(r->enc_utf8);
+    scr_dyn_chunk_text(text);
     for (size_t i = 0; i < nl; i++) {
       if (!scr_exc_pending()) ((ScrNetDataFn)snap[i].fn)(snap[i].cb, chunk);
       scr_closure_release(snap[i].cb);
     }
-    scr_dyn_chunk_enc(false);
+    scr_dyn_chunk_text(NULL);
     scr_dyn_this_pop();
     free(snap);
   }
   if (!scr_exc_pending()) {
     if (!scr_http_body_iter_push(r, chunk)) scr_http_req_pause(r);
-    if (r->pipe_res) scr_http_res_write_bytes(r->pipe_res, chunk);
-    if (r->pipe_client) scr_http_client_write_bytes(r->pipe_client, chunk);
-    if (r->pipe_sock) scr_net_sock_write_bytes(r->pipe_sock, chunk);
+    scr_http_req_pipe_chunk(r, text, chunk);
   }
+  scr_str_release(text);
   scr_bytes_release(chunk);
   scr_http_req_h2_consume(r, n);
 }
@@ -7929,16 +8198,22 @@ void scr_http_h2_res_close(ScrHttpRes *r) { scr_http_queue_res_close(r); }
 
 bool scr_http_h2_res_write_information(ScrHttpRes *r, double status,
                                         ScrArr *pairs /*borrowed*/) {
-  char recv[32], msg[64];
-  if (!(trunc(status) == status) || status < 100 || status > 199 || status == 101) {
-    scr_num_received(status, recv);
-    int len = snprintf(msg, sizeof msg, "Invalid status code: %s", recv);
-    scr_throw_error_msg_code(SCR_ERR_RANGE, msg, (size_t)len, "ERR_HTTP2_STATUS_INVALID");
-    return false;
-  }
+  if (!scr_http_h2_status_valid(status)) return false;
   /* Node's compat response answers false once the response started (or the
    * pair has no h2 stream to write to). */
-  if (r->head_sent || r->h2_stream == NULL) return false;
+  if (r->head_sent || r->destroyed || r->close_emitted || r->h2_stream == NULL) return false;
+  if (isnan(status)) {
+    static const char msg[] = "Invalid informational status code: 0";
+    scr_throw_error_msg_code(SCR_ERR_RANGE, msg, sizeof msg - 1, "ERR_HTTP2_INVALID_INFO_STATUS");
+    return false;
+  }
+  if ((int)status == 101) {
+    static const char msg[] =
+        "HTTP status code 101 (Switching Protocols) is forbidden in HTTP/2";
+    scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "ERR_HTTP2_STATUS_101");
+    return false;
+  }
+  if (!scr_http_h2_ops->pairs_valid(pairs)) return false;
   size_t n = pairs != NULL ? (size_t)scr_arr_len(pairs) : 0;
   size_t nh = n / 2;
   ScrStr **names = nh > 0 ? calloc(nh, sizeof *names) : NULL;
@@ -7948,15 +8223,15 @@ bool scr_http_h2_res_write_information(ScrHttpRes *r, double status,
     names[i] = scr_arr_get_ref(pairs, (double)(i * 2));
     values[i] = scr_arr_get_ref(pairs, (double)(i * 2 + 1));
   }
-  scr_http_h2_ops->write_info(r->h2_stream, status, (ScrStr *const *)names,
-                              (ScrStr *const *)values, nh);
+  bool sent = scr_http_h2_ops->write_info(r->h2_stream, status, (ScrStr *const *)names,
+                                          (ScrStr *const *)values, nh);
   for (size_t i = 0; i < nh; i++) {
     scr_str_release(names[i]);
     scr_str_release(values[i]);
   }
   free(names);
   free(values);
-  return true;
+  return sent;
 }
 
 ScrArr *scr_http_h2_res_trailer_pairs(ScrHttpRes *r) {
@@ -13802,6 +14077,11 @@ static ScrDyn *scr_http_dynh_res_invoke(void *h, ScrDyn *self, const char *metho
   if (strcmp(method, "writeInformation") == 0) {
     const ScrDyn *status = argc > 0 ? args[0] : scr_dyn_undefined();
     const ScrDyn *headers = argc > 1 ? args[1] : scr_dyn_undefined();
+    if (r->h2_stream != NULL) {
+      bool sent = scr_http_h2_res_write_information_dyn(r, status, headers);
+      if (scr_exc_pending()) return NULL;
+      return scr_dyn_new_bool(sent);
+    }
     ScrClosure *cb = NULL;
     if (argc > 2 && args[2]->kind == SCR_DYN_FUNC) {
       cb = scr_dyn_listener_closure0(args[2]);
@@ -14018,8 +14298,18 @@ static ScrDyn *scr_http_dynh_res_invoke(void *h, ScrDyn *self, const char *metho
     return NULL;
   }
   if (strcmp(method, "writeContinue") == 0 || strcmp(method, "writeProcessing") == 0) {
-    if (strcmp(method, "writeContinue") == 0) scr_http_res_write_continue(r);
-    else scr_http_res_write_processing(r);
+    bool processing = strcmp(method, "writeProcessing") == 0;
+    if (r->h2_stream != NULL) {
+      if (processing) {
+        scr_http_dynh_not_fn(what);
+        return NULL;
+      }
+      bool sent = scr_http_h2_res_write_information(r, 100, NULL);
+      if (scr_exc_pending()) return NULL;
+      return scr_dyn_new_bool(sent);
+    }
+    if (processing) scr_http_res_write_processing(r);
+    else scr_http_res_write_continue(r);
     if (scr_exc_pending()) return NULL;
     /* writeContinue(cb)/writeProcessing(cb): the callback fires once the
      * head has gone out (Node's _writeRaw callback). */
@@ -14032,6 +14322,22 @@ static ScrDyn *scr_http_dynh_res_invoke(void *h, ScrDyn *self, const char *metho
      * array joined with ", "), and no head at all — no callback either —
      * when the link is absent, null, undefined, or an empty array. */
     const ScrDyn *hints = argc > 0 ? args[0] : scr_dyn_undefined();
+    if (r->h2_stream != NULL) {
+      ScrDyn *object = scr_http_h2_header_object(hints, "hints", false);
+      if (object == NULL) return NULL;
+      const ScrDyn *link = scr_dyn_obj_get(object, "link", 4);
+      ScrStr *link_value =
+          scr_http_early_link_value(link != NULL ? link : scr_dyn_undefined());
+      ScrArr *pairs = link_value != NULL ? scr_http_h2_header_pairs(object, true, link_value) : NULL;
+      bool sent = false;
+      if (pairs != NULL && link_value->len > 0)
+        sent = scr_http_h2_res_write_information(r, 103, pairs);
+      scr_arr_release(pairs);
+      scr_str_release(link_value);
+      scr_dyn_release(object);
+      if (scr_exc_pending()) return NULL;
+      return scr_dyn_new_bool(sent);
+    }
     if (hints->kind != SCR_DYN_OBJ) {
       scr_dyn_arg_type_fail("hints", "of type object", hints);
       return NULL;

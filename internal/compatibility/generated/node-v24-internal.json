@@ -64319,6 +64319,7 @@
           "tests/corpus/http2-perform-handshake.ts",
           "tests/corpus/http2-request-destroy.ts",
           "tests/corpus/http2-respond-with-file/main.ts",
+          "tests/corpus/http2-response-informational.ts",
           "tests/corpus/http2-send-trailers-shapes.ts",
           "tests/corpus/http2-server-close-late-stream.ts",
           "tests/corpus/http2-server-close.ts",
@@ -68364,7 +68365,8 @@
         "status": "supported",
         "evidence": "compiler-feature:http2.response.addTrailers",
         "tests": [
-          "tests/corpus/http2-compat-trailers.ts"
+          "tests/corpus/http2-compat-trailers.ts",
+          "tests/corpus/http2-response-informational.ts"
         ]
       },
       "anchorSource": "exact"
@@ -68676,7 +68678,8 @@
         "status": "supported",
         "evidence": "compiler-feature:http2.response.writeContinue",
         "tests": [
-          "tests/corpus/http2-compat-trailers.ts"
+          "tests/corpus/http2-compat-trailers.ts",
+          "tests/corpus/http2-response-informational.ts"
         ]
       },
       "anchorSource": "exact"
@@ -68702,7 +68705,8 @@
         "status": "supported",
         "evidence": "compiler-feature:http2.response.writeEarlyHints",
         "tests": [
-          "tests/corpus/http2-compat-trailers.ts"
+          "tests/corpus/http2-compat-trailers.ts",
+          "tests/corpus/http2-response-informational.ts"
         ]
       },
       "anchorSource": "exact"
@@ -68728,7 +68732,8 @@
         "status": "supported",
         "evidence": "compiler-feature:http2.response.writeInformation",
         "tests": [
-          "tests/corpus/http2-compat-trailers.ts"
+          "tests/corpus/http2-compat-trailers.ts",
+          "tests/corpus/http2-response-informational.ts"
         ]
       },
       "anchorSource": "exact"
@@ -69037,7 +69042,8 @@
         "status": "supported",
         "evidence": "compiler-feature:http2.'close'",
         "tests": [
-          "tests/corpus/compat-http2-event-order.mjs"
+          "tests/corpus/compat-http2-event-order.mjs",
+          "tests/corpus/http2-response-informational.ts"
         ]
       },
       "anchorSource": "exact"
@@ -69063,7 +69069,8 @@
         "status": "supported",
         "evidence": "compiler-feature:http2.'finish'",
         "tests": [
-          "tests/corpus/compat-http2-event-order.mjs"
+          "tests/corpus/compat-http2-event-order.mjs",
+          "tests/corpus/http2-response-informational.ts"
         ]
       },
       "anchorSource": "exact"

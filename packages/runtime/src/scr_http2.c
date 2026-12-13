@@ -6652,12 +6652,12 @@ static void scr_h2_compat_consumed(void *p, size_t n) {
   scr_h2_stream_consume((ScrH2Stream *)p, n);
 }
 
-static void scr_h2_compat_write_info(void *p, double status, ScrStr *const *names,
-                                      ScrStr *const *values, size_t nheaders) {
+static bool scr_h2_compat_write_info(void *p, double status, ScrStr *const *names,
+                                     ScrStr *const *values, size_t nheaders) {
   ScrH2Stream *st = (ScrH2Stream *)p;
   if (st->destroyed || st->close_queued || st->respond_sent ||
       scr_h2_stream_local_closed(st)) {
-    return;
+    return false;
   }
   ScrH2Buf block = {0};
   char stbuf[16];
@@ -6672,6 +6672,7 @@ static void scr_h2_compat_write_info(void *p, double status, ScrStr *const *name
   }
   scr_h2_send_headers(st->sess, st->id, &block, false);
   free(block.data);
+  return true;
 }
 
 static const ScrHttpH2Ops scr_h2_compat_ops = {
@@ -6682,6 +6683,7 @@ static const ScrHttpH2Ops scr_h2_compat_ops = {
   &scr_h2_compat_end,
   &scr_h2_compat_destroy,
   &scr_h2_compat_write_info,
+  &scr_h2_regular_names_valid,
   &scr_h2_compat_consumed,
 };
 

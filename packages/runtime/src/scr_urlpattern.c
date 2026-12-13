@@ -85,6 +85,16 @@ static void ws_type_error(const char *message) {
   scr_throw_error_msg(SCR_ERR_TYPE, message, strlen(message));
 }
 
+/* Node's TypeError for a call to a member the class does not have: the
+ * call site's spelling, then " is not a function". */
+static void ws_not_a_function(const char *what) {
+  ScrJsonBuf message;
+  scr_jb_init(&message);
+  scr_jb_puts(&message, what);
+  scr_jb_puts(&message, " is not a function");
+  scr_throw_error(SCR_ERR_TYPE, scr_jb_finish(&message));
+}
+
 static bool ws_is_name_cp(unsigned char c, bool first) {
   if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) return true;
   if (c >= '0' && c <= '9') return !first;
@@ -2446,11 +2456,9 @@ static ScrDyn *ws_get(void *ptr, const char *key, size_t len) {
 static ScrDyn *ws_invoke(void *ptr, ScrDyn *self, const char *method, ScrDyn *const *args,
                          size_t argc, const char *what) {
   (void)self;
-  (void)what;
   bool is_test = strcmp(method, "test") == 0;
   if (!is_test && strcmp(method, "exec") != 0) {
-    static const char message[] = "This URLPattern method is not implemented";
-    scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
+    ws_not_a_function(what);
     return NULL;
   }
   ScrDyn *input = argc > 0 ? args[0] : scr_dyn_undefined();
@@ -2469,6 +2477,7 @@ static ScrDyn *ws_invoke(void *ptr, ScrDyn *self, const char *method, ScrDyn *co
 
 static const ScrDynHandleOps ws_ops = {
     .cls = "URLPattern",
+    .to_string_tag = "URLPattern",
     .retain = ws_retain_v,
     .release = ws_release_v,
     .invoke = ws_invoke,

@@ -109698,6 +109698,8 @@
           "tests/corpus/urlpattern-constructor-value.mjs",
           "tests/corpus/urlpattern-constructor-value.ts",
           "tests/corpus/urlpattern-core.mjs",
+          "tests/corpus/urlpattern-member-surface.mjs",
+          "tests/corpus/urlpattern-member-surface.ts",
           "tests/corpus/urlpattern-syntax.mjs",
           "tests/fixtures/node-types/file-url-conversion.ts",
           "tests/fixtures/node-types/url-factories.ts",
@@ -110378,7 +110380,9 @@
           "tests/corpus/urlpattern-core.mjs",
           "tests/corpus/urlpattern-syntax.mjs",
           "tests/corpus/urlpattern-constructor-value.ts",
-          "tests/corpus/urlpattern-constructor-value.mjs"
+          "tests/corpus/urlpattern-constructor-value.mjs",
+          "tests/corpus/urlpattern-member-surface.ts",
+          "tests/corpus/urlpattern-member-surface.mjs"
         ]
       },
       "anchorSource": "exact"

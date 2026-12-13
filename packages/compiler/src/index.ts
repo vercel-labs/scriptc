@@ -2458,7 +2458,7 @@ async function compileTracked(
     const [implementation, nativeEnvironment] = await Promise.all([
       compilerImplementationIdentity(),
       helperObjectRoute
-        ? executableLinkerEnvironmentFingerprint(process.env, nativeCodegenTarget()?.defaultLinker)
+        ? executableLinkerEnvironmentFingerprint(process.env, nativeCodegenTarget())
         : executableNativeEnvironmentFingerprint(),
     ]);
     earlyCacheOptions = {

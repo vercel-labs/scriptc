@@ -33,6 +33,31 @@ show("spawnSync ipc", () =>
 show("execFileSync ipc", () =>
   execFileSync(node, ["-e", ""], { stdio: [entry("ignore"), entry("pipe"), entry("ipc")] }),
 );
+show("spawnSync stdio then timeout", () =>
+  spawnSync(node, ["-e", ""], {
+    stdio: [entry("pipe"), entry("pipe"), entry("ipc")],
+    timeout: step("timeout", 0),
+  }),
+);
+show("spawnSync env then stdio", () =>
+  spawnSync(node, ["-e", ""], {
+    env: step("env", { A: "1" }),
+    stdio: [entry("pipe"), entry("pipe"), entry("ipc")],
+  }),
+);
+show("execFileSync stdio then env", () =>
+  execFileSync(node, ["-e", ""], {
+    stdio: [entry("ignore"), entry("pipe"), entry("ipc")],
+    env: step("env", { A: "1" }),
+  }),
+);
+const conditional = "x".length > 5;
+show("execFileSync literal ipc spread env", () =>
+  execFileSync(node, ["-v"], {
+    stdio: ["ipc"],
+    ...(conditional ? { env: { A: "1" } } : {}),
+  }),
+);
 show("spawn two ipc", () =>
   spawn(node, ["-e", ""], { stdio: [entry("ipc"), entry("ipc"), entry("pipe")] }),
 );

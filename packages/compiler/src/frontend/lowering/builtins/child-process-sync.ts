@@ -131,7 +131,6 @@ export function lowerExecSyncCall(
   // other option is known, so it rides the launch's checks.
   let inputCheck: IrStmt | null = null;
   let stdioRefusal: IrStmt[] | null = null;
-  let stdioEval: IrExpr | null = null;
   let cwd: IrExpr = emptyStr;
   let hasEnv: IrExpr = boolLit(false, loc);
   let envPairs: IrExpr = emptyPairs;
@@ -223,7 +222,7 @@ export function lowerExecSyncCall(
           entries === null ? null : stdioArrayVerdict(entries, { sync: true, fork: false });
         if (entries !== null && verdict !== null) {
           const evaluated = stdioEntryEval(lowerer, entries, 0, loc);
-          stdioEval = evaluated.mode;
+          if (!evaluated.pure) optionSteps.push({ effect: evaluated.mode });
           stdioRefusal = [
             { kind: "exprStmt", expr: stdioRaise(verdict, evaluated.read, loc), loc },
           ];
@@ -797,7 +796,7 @@ export function lowerExecSyncCall(
       hasE,
       pairs,
       timeout,
-      stdioEval ?? numLit(stdoutMode + (stdinInherit ? 4 : 0), loc),
+      numLit(stdoutMode + (stdinInherit ? 4 : 0), loc),
       numLit(stderrMode, loc),
       ...(encoding !== null ? [encoding] : []),
     ];

@@ -554,11 +554,13 @@ export function stdioEntryEval(
   entries: readonly StdioEntry[],
   mode: number,
   loc: SrcLoc,
-): { mode: IrExpr; read: (index: number) => IrExpr } {
+): { mode: IrExpr; read: (index: number) => IrExpr; pure: boolean } {
   const stmts: IrStmt[] = [];
   const reads: IrExpr[] = [];
+  let pure = true;
   for (const [index, entry] of entries.entries()) {
     const value = lowerer.lowerExpr(entry.node);
+    if (!isSafeToDiscard(value)) pure = false;
     const local = lowerer.declareHiddenLocal(`stdioEntry${index}`, value.type);
     stmts.push({ kind: "varDecl", localId: local.id, init: value, loc: locOf(entry.node) });
     reads.push(varRef(local.id, value.type, locOf(entry.node)));
@@ -566,6 +568,7 @@ export function stdioEntryEval(
   return {
     mode: { kind: "seqExpr", stmts, result: numLit(mode, loc), type: F64, loc },
     read: (index) => reads[index]!,
+    pure,
   };
 }
 
@@ -1000,6 +1003,8 @@ export function lowerSpawnSyncCall(lowerer: Lowerer, expr: ts.CallExpression, lo
         if (entries !== null && verdict !== null) {
           const evaluated = stdioEntryEval(lowerer, entries, 0, loc);
           inMode = evaluated.mode;
+          optionOrder.push("stdio");
+          extOptions = true;
           stdioRefusal = [
             { kind: "exprStmt", expr: stdioRaise(verdict, evaluated.read, loc), loc },
           ];

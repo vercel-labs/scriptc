@@ -80,6 +80,9 @@ extern ScrDyn *scr_events_add_abort_listener(ScrDyn *signal, ScrDyn *listener) _
 
 /* Installed by scr_stream_iterator.c's constructor (the units stay separable). */
 ScrDyn *(*scr_stream_iterator_hook)(ScrStream *, ScrDyn *const *, size_t) = NULL;
+ScrDyn *(*scr_stream_class_prototype_hook)(const char *cls) = NULL;
+void (*scr_stream_view_attach_hook)(ScrDyn *view, ScrStream *s) = NULL;
+ScrStream *(*scr_stream_view_stream_hook)(ScrDyn *view) = NULL;
 
 static void scr_stream_oom(void) {
   fputs("scriptc: out of memory\n", stderr);
@@ -10474,11 +10477,174 @@ static bool scr_stream_capsule_is_stream(const ScrDyn *capsule) {
          (scr_vt_within(vt, &scr_readable_vt) || scr_vt_within(vt, &scr_writable_vt));
 }
 
+static SCR_TL ScrSym *scr_stream_to_async_streamable_sym_value;
+static SCR_TL bool scr_stream_to_async_streamable_sym_teardown;
+
+static void scr_stream_to_async_streamable_sym_cleanup(void) {
+  if (scr_stream_to_async_streamable_sym_value != NULL && scr_sym_event_ops != NULL)
+    scr_sym_event_ops->release(scr_stream_to_async_streamable_sym_value);
+  scr_stream_to_async_streamable_sym_value = NULL;
+}
+
+static ScrSym *scr_stream_to_async_streamable_sym(void) {
+  if (scr_stream_to_async_streamable_sym_value != NULL) return scr_stream_to_async_streamable_sym_value;
+  if (scr_sym_event_ops == NULL || scr_sym_event_ops->registry == NULL) return NULL;
+  ScrStr *key = scr_str_new("Stream.toAsyncStreamable", 24);
+  scr_stream_to_async_streamable_sym_value = scr_sym_event_ops->registry(key);
+  scr_str_release(key);
+  if (scr_stream_to_async_streamable_sym_value != NULL && !scr_stream_to_async_streamable_sym_teardown) {
+    scr_stream_to_async_streamable_sym_teardown = true;
+    scr_atexit(scr_stream_to_async_streamable_sym_cleanup);
+  }
+  return scr_stream_to_async_streamable_sym_value;
+}
+
+/* The body of Readable.prototype[Symbol.for('Stream.toAsyncStreamable')]:
+ * Node throws this in every process that did not pass
+ * --experimental-stream-iter, which a compiled binary cannot pass. */
+static ScrDyn *scr_stream_to_async_streamable_call(ScrClosure *cb, ScrDyn *const *args, size_t argc) {
+  (void)cb;
+  (void)args;
+  (void)argc;
+  static const char message[] = "The stream/iter API requires the --experimental-stream-iter flag";
+  scr_throw_error_msg_code(SCR_ERR_TYPE, message, sizeof message - 1, "ERR_STREAM_ITER_MISSING_FLAG");
+  return NULL;
+}
+
+static SCR_TL ScrDyn *scr_stream_to_async_streamable_fn;
+
+static void scr_stream_to_async_streamable_fn_cleanup(void) {
+  scr_dyn_release(scr_stream_to_async_streamable_fn);
+  scr_stream_to_async_streamable_fn = NULL;
+}
+
+static ScrDyn *scr_stream_to_async_streamable_fn_value(void) {
+  if (scr_stream_to_async_streamable_fn != NULL) return scr_dyn_retain(scr_stream_to_async_streamable_fn);
+  scr_stream_to_async_streamable_fn =
+    scr_dyn_new_func(scr_closure_new((void *)scr_stream_to_async_streamable_call, 0),
+                     scr_stream_to_async_streamable_call, 0, "()", NULL);
+  scr_atexit(scr_stream_to_async_streamable_fn_cleanup);
+  return scr_dyn_retain(scr_stream_to_async_streamable_fn);
+}
+
+/* The shared method as an inherited enumerable symbol property of
+ * `prototype`, the form Node's Readable.prototype carries. */
+void scr_stream_install_to_async_streamable(ScrDyn *prototype) {
+  ScrSym *sym = scr_stream_to_async_streamable_sym();
+  if (sym == NULL) return;
+  ScrDyn *key = scr_sym_event_ops->box(sym);
+  ScrDyn *method = scr_stream_to_async_streamable_fn_value();
+  scr_dyn_symbol_key_set(prototype, key, method);
+  scr_dyn_release(method);
+  scr_dyn_release(key);
+}
+
+static const char scr_stream_view_stream_key[] = "scriptc:stream-view";
+#define SCR_STREAM_VIEW_STREAM_LEN (sizeof scr_stream_view_stream_key - 1)
+
+/* The stream a view holds for the shared prototype's methods (+1), or the
+ * stream a boxed capsule answers for. */
+static ScrStream *scr_stream_view_stream(const ScrDyn *view) {
+  if (view == NULL) return NULL;
+  if (view->kind == SCR_DYN_OBJ && view->symbol_properties != NULL) {
+    ScrDyn *capsule = scr_dyn_obj_get(view->symbol_properties, scr_stream_view_stream_key,
+                                      SCR_STREAM_VIEW_STREAM_LEN);
+    if (capsule != NULL && capsule->kind == SCR_DYN_TYPED_REF &&
+        capsule->v.typed_ref.type_key_len == SCR_STREAM_VIEW_STREAM_LEN &&
+        memcmp(capsule->v.typed_ref.type_key, scr_stream_view_stream_key,
+               SCR_STREAM_VIEW_STREAM_LEN) == 0)
+      return scr_stream_retain((ScrStream *)capsule->v.typed_ref.ptr);
+  }
+  if (scr_stream_view_stream_hook != NULL) {
+    ScrStream *stream = scr_stream_view_stream_hook((ScrDyn *)view);
+    if (stream != NULL) return stream;
+  }
+  return scr_stream_native_readable_of_dyn(view);
+}
+
+/* Holds the stream in a view's symbol table, under a name no symbol
+ * produces, so no reflection reaches it. */
+static void scr_stream_view_hold(ScrDyn *view, ScrStream *stream) {
+  if (view->symbol_properties == NULL) view->symbol_properties = scr_dyn_new_obj_null_proto();
+  if (view->symbol_keys == NULL) view->symbol_keys = scr_dyn_new_arr();
+  ScrDyn *capsule = scr_dyn_new_typed_ref_traced(
+      stream, scr_stream_retain_v, scr_stream_release_v, scr_stream_view_stream_key,
+      SCR_STREAM_VIEW_STREAM_LEN, scr_dyn_class_view_unavailable, NULL);
+  scr_dyn_obj_set(view->symbol_properties, scr_stream_view_stream_key, SCR_STREAM_VIEW_STREAM_LEN,
+                  capsule);
+}
+
+/* A method of the shared readable prototype: it runs on the stream its
+ * receiver holds, so one prototype serves every readable. */
+static ScrDyn *scr_stream_prototype_call(ScrClosure *cb, ScrDyn *const *args, size_t argc) {
+  ScrStr *name = scr_box_get_ref(cb->caps[0]);
+  ScrDyn *self = scr_dyn_this_get();
+  ScrStream *stream = scr_stream_view_stream(self);
+  ScrDyn *result = stream != NULL ? scr_stream_dyn_call(stream, self, name->data, args, argc) : NULL;
+  if (stream != NULL) scr_stream_release(stream);
+  scr_dyn_release(self);
+  scr_str_release(name);
+  return result;
+}
+
+/* The shared method of the same receiver-resolving form, under
+ * Symbol.asyncDispose, which Node's Readable.prototype also owns. */
+void scr_stream_install_async_dispose(ScrDyn *prototype) {
+  ScrDyn *key = scr_dyn_async_dispose_symbol_value();
+  if (key == NULL) {
+    if (scr_sym_well_known_make_hook == NULL) return;
+    scr_sym_well_known_make_hook("asyncDispose", 12);
+    key = scr_dyn_async_dispose_symbol_value();
+    if (key == NULL) return;
+  }
+  ScrClosure *cb = scr_closure_new((void *)scr_stream_prototype_call, 1);
+  cb->caps[0] = scr_box_new(SCR_BOX_STR);
+  scr_box_set_ref(cb->caps[0], scr_str_new("asyncDispose", 12));
+  ScrDyn *fn = scr_dyn_new_func(cb, scr_stream_prototype_call, 0, "()", "[Symbol.asyncDispose]");
+  scr_dyn_symbol_key_set(prototype, key, fn);
+  scr_dyn_release(fn);
+}
+
+static SCR_TL ScrDyn *scr_stream_readable_prototype_value;
+static SCR_TL bool scr_stream_readable_prototype_teardown;
+
+static void scr_stream_readable_prototype_cleanup(void) {
+  scr_dyn_release(scr_stream_readable_prototype_value);
+  scr_stream_readable_prototype_value = NULL;
+}
+
+/* The Readable prototype the stream unit shares when no class registry is
+ * linked, so every readable view inherits one protocol property rather than
+ * a copy of its own. +1. */
+static ScrDyn *scr_stream_readable_prototype(void) {
+  if (scr_stream_readable_prototype_value == NULL) {
+    ScrDyn *shared = scr_dyn_new_obj();
+    for (size_t i = 0; i < sizeof scr_stream_dyn_methods / sizeof *scr_stream_dyn_methods; i++) {
+      const ScrStreamDynName *method = &scr_stream_dyn_methods[i];
+      ScrClosure *cb = scr_closure_new((void *)scr_stream_prototype_call, 1);
+      cb->caps[0] = scr_box_new(SCR_BOX_STR);
+      scr_box_set_ref(cb->caps[0], scr_str_new(method->name, method->len));
+      scr_dyn_obj_set(shared, method->name, method->len,
+          scr_dyn_new_func(cb, scr_stream_prototype_call, 0, "native stream method", method->name));
+    }
+    scr_stream_install_to_async_streamable(shared);
+    scr_stream_install_async_dispose(shared);
+    scr_stream_readable_prototype_value = shared;
+    if (!scr_stream_readable_prototype_teardown) {
+      scr_stream_readable_prototype_teardown = true;
+      scr_atexit(scr_stream_readable_prototype_cleanup);
+    }
+  }
+  return scr_dyn_retain(scr_stream_readable_prototype_value);
+}
+
 /* ScrStreamRefHooks.symbol: the symbol-keyed member of a live stream
  * capsule, +1, or NULL when the symbol is not one the stream answers.
  * [Symbol.asyncIterator]() is Node's Readable.prototype method: the stream's
  * async iterator, the same value readable.iterator() answers. Only the
- * readable side has one; a Writable answers undefined. */
+ * readable side has one; a Writable answers undefined.
+ * [Symbol.for('Stream.toAsyncStreamable')] is not answered here: it is one
+ * property of Readable.prototype, which a stream's view inherits. */
 static ScrDyn *scr_stream_ref_symbol(void *p, const ScrDyn *key) {
   ScrStream *stream = p;
   if (!stream->st->has_r) return NULL;
@@ -10581,6 +10747,15 @@ static const ScrHandleStreamHooks scr_handle_stream_hooks_impl = {
 ScrDyn *scr_stream_dyn_view(ScrStream *stream) {
   ScrDyn *view = scr_dyn_new_obj();
   ScrDyn *prototype = scr_dyn_new_obj();
+  ScrDyn *base = NULL;
+  if (scr_stream_class_prototype_hook != NULL) {
+    if (stream->cls != NULL) base = scr_stream_class_prototype_hook(stream->cls);
+    if (base == NULL)
+      base = scr_stream_class_prototype_hook(stream->st->has_r ? "Readable" : "Writable");
+  }
+  bool shared = base == NULL && stream->st->has_r;
+  if (shared) base = scr_stream_readable_prototype();
+  bool plain = stream->st->has_r && (stream->cls == NULL || strcmp(stream->cls, "Readable") == 0);
   for (size_t i = 0; i < sizeof scr_stream_dyn_methods / sizeof *scr_stream_dyn_methods; i++) {
     const ScrStreamDynName *method = &scr_stream_dyn_methods[i];
     ScrClosure *cb = scr_closure_new((void *)scr_stream_view_call, 2);
@@ -10637,6 +10812,20 @@ ScrDyn *scr_stream_dyn_view(ScrStream *stream) {
     scr_dyn_obj_set(prototype, "constructor", 11,
                     scr_dyn_new_func(cb, scr_stream_view_call, 0, "()", stream->cls));
     scr_dyn_obj_set_attrs_at(prototype, scr_dyn_obj_count(prototype) - 1, true, false, true);
+  }
+  if (plain && base != NULL) {
+    ScrDyn *linked = scr_dyn_set_prototype(view, base);
+    scr_dyn_release(linked);
+    scr_dyn_release(base);
+    scr_dyn_release(prototype);
+    if (shared) scr_stream_view_hold(view, stream);
+    if (scr_stream_view_attach_hook != NULL) scr_stream_view_attach_hook(view, stream);
+    return view;
+  }
+  if (base != NULL) {
+    ScrDyn *linked = scr_dyn_set_prototype(prototype, base);
+    scr_dyn_release(linked);
+    scr_dyn_release(base);
   }
   ScrDyn *attached = scr_dyn_set_prototype(view, prototype);
   scr_dyn_release(attached);

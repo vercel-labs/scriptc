@@ -1671,6 +1671,8 @@ static void bcs_writable_members(ScrDyn *prototype) {
 static void bcs_prototype(int kind, ScrDyn *prototype) {
   switch (kind) {
   case BCS_READABLE:
+    scr_stream_install_to_async_streamable(prototype);
+    scr_stream_install_async_dispose(prototype);
     bcs_method(prototype, "destroy", BCS_M_DESTROY, 2);
     bcs_method(prototype, "_destroy", BCS_M_DESTROY_DEFAULT, 2);
     bcs_method(prototype, "push", BCS_M_PUSH, 2);
@@ -1726,6 +1728,38 @@ static void bcs_prototype(int kind, ScrDyn *prototype) {
 }
 
 static const ScrDynStreamOps bcs_ops = { bcs_construct, bcs_prototype, bcs_event };
+
+/* The dyn prototype of stream class `cls` (+1): what a stream's view
+ * inherits, so a member only Readable.prototype owns is found, and deleted,
+ * there. */
+static ScrDyn *bcs_class_prototype(const char *cls) {
+  static const char *const names[] = {
+    NULL, NULL, "Readable", "Writable", "Duplex", "Transform", "PassThrough",
+  };
+  for (int kind = BCS_READABLE; kind <= BCS_PASSTHROUGH; kind++) {
+    if (strcmp(names[kind], cls) != 0) continue;
+    scr_dyn_builtin_class_streams(&bcs_ops);
+    ScrDyn *ctor = scr_dyn_builtin_class((double)kind);
+    ScrDyn *prototype = bcs_get(ctor, "prototype");
+    scr_dyn_release(ctor);
+    return prototype;
+  }
+  return NULL;
+}
+
+/* The stream a constructor-function stream's object holds (+1), which a
+ * prototype method shared by every readable runs on. */
+static ScrStream *bcs_object_stream(ScrDyn *view) {
+  ScrStream *stream = bcs_of(view);
+  return stream != NULL ? scr_stream_retain(stream) : NULL;
+}
+
+/* Installs the class-prototype hook (the stream unit stays independent). */
+__attribute__((constructor)) static void scr_dyn_builtin_stream_install(void) {
+  scr_stream_class_prototype_hook = bcs_class_prototype;
+  scr_stream_view_attach_hook = bcs_hide;
+  scr_stream_view_stream_hook = bcs_object_stream;
+}
 
 /* A stream class value (the BC_* kinds of scr_dyn_builtin_class.c) with
  * its stream half attached, +1. */

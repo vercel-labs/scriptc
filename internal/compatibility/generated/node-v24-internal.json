@@ -94716,6 +94716,8 @@
           "tests/corpus/stream-reader-iterator.mjs",
           "tests/corpus/stream-set-default-hwm.ts",
           "tests/corpus/stream-set-encoding-hwm.ts",
+          "tests/corpus/stream-to-async-streamable-flag.mjs",
+          "tests/corpus/stream-to-async-streamable-flag.ts",
           "tests/corpus/stream-web-predicates-js.cjs",
           "tests/corpus/stream-web-predicates.ts",
           "tests/corpus/stream-wrap.ts",
@@ -97167,8 +97169,12 @@
         "inherited": false
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:stream"
+        "status": "partial",
+        "evidence": "compiler-feature:stream.readable",
+        "tests": [
+          "tests/corpus/stream-to-async-streamable-flag.ts",
+          "tests/corpus/stream-to-async-streamable-flag.mjs"
+        ]
       },
       "anchorSource": "exact"
     },

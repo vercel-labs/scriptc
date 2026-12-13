@@ -2445,11 +2445,34 @@ double scr_str_last_index_of(ScrStr *s, ScrStr *needle) {
   return scr_str_last_index_of_from(s, needle, INFINITY);
 }
 
+/* Records the proven-ASCII fact a direct count of a short receiver found.
+ * A proven-ASCII string must own no index entry (its release skips the
+ * purge), so any cursor a character read left for it is dropped first;
+ * callers in this file look an entry up after their length read, never
+ * before. */
+static __attribute__((noinline)) void scr_str_short_prove(ScrStr *s) {
+  scr_sidx_purge(s);
+  s->ascii = 1;
+}
+
+/* The UTF-16 length of a short (at most 64-byte) receiver that is not
+ * proven ASCII, counted directly: claiming an index entry for it would
+ * evict the cursor of a long receiver being scanned meanwhile. Strings
+ * built at run time (a template with a number, a join) reach their reader
+ * without the bit, so a count that finds every byte ASCII records it, and
+ * the reads after it (each .length and s[i] of a loop over the string)
+ * answer by identity instead of counting again. Immortal strings are
+ * shared and may be read-only, so they are never written. */
+static inline size_t scr_str_short_units(ScrStr *s) {
+  size_t units = scr_utf16_units_short(s->data, s->len);
+  if (units == s->len && s->rc != SIZE_MAX && scr_bytes_all_ascii(s->data, s->len))
+    scr_str_short_prove(s);
+  return units;
+}
+
 double scr_str_utf16_len(ScrStr *s) {
   if (s->ascii) return (double)s->len;
-  /* A short receiver is counted directly: claiming an index entry for it
-   * would evict the cursor of a long receiver being scanned meanwhile. */
-  if (s->len <= 64) return (double)(int64_t)scr_utf16_units_short(s->data, s->len);
+  if (s->len <= 64) return (double)(int64_t)scr_str_short_units(s);
   ScrSidx *last = scr_sidx_last; /* a scan's receiver, length known */
   if (last && last->s == s && last->u16len != SCR_U16_UNKNOWN)
     return (double)(int64_t)last->u16len; /* lengths fit int64_t */
@@ -2477,7 +2500,7 @@ double scr_str_utf16_len(ScrStr *s) {
  * here, without the call. */
 static inline size_t scr_str_len16(ScrStr *s) {
   if (s->ascii) return s->len;
-  if (s->len <= 64) return scr_utf16_units_short(s->data, s->len);
+  if (s->len <= 64) return scr_str_short_units(s);
   return (size_t)scr_str_utf16_len(s);
 }
 

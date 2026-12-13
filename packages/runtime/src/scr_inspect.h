@@ -58,6 +58,10 @@ ScrStr *scr_insp_error_cause(ScrError *e, double recurse, double depth);
  * traversal is here. dyn-boxed bytes render in the checked-dynamic tree's documented
  * Uint8Array identity. */
 ScrStr *scr_insp_dyn(ScrDyn *d, double recurse, double depth);
+/* `util.inspect(pendingPromise, recurse, depth)`: Node's
+ * `Promise { <pending> }` read from the promise's state, so repeated
+ * inspection attaches no reaction to a pending promise. */
+ScrStr *scr_insp_promise_pending(ScrPromise *p, double recurse, double depth);
 /* A numeric typed array that is not a Buffer: `Uint8Array(n) [ ... ]`,
  * `[Uint8Array]` past the depth limit. Borrows b; +1. */
 ScrStr *scr_insp_typed_array(ScrBytes *b, double recurse, double depth);

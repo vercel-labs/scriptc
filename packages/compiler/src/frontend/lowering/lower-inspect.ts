@@ -1792,7 +1792,6 @@ function inspectExprBody(
         loc,
       };
     case "generator":
-    case "promise":
       return {
         kind: "libCall",
         fn: "insp.dyn",
@@ -1800,6 +1799,10 @@ function inspectExprBody(
         type: STRING,
         loc,
       };
+    case "promise": {
+      const name = promiseInspectHelper(lowerer, t, loc);
+      return { kind: "call", callee: name, args: [value, recurse, depth], type: STRING, loc };
+    }
     case "object":
       if (!ownRendering && customInspectMethodOf(lowerer, t.className)) {
         return {
@@ -2026,6 +2029,65 @@ function classInspectsAddedProperties(lowerer: Lowerer, info: ClassInfo): boolea
 
 /** The `[util.inspect.custom]` method a class's instances have, declared
  * on the class or a base; null when they have none. */
+/** `%util.inspPromise.<n>(v, r, d): string` — a typed promise's rendering
+ * (a pending one answers its state without boxing; the value is read once). */
+function promiseInspectHelper(
+  lowerer: Lowerer,
+  t: IrType & { kind: "promise" },
+  loc: SrcLoc,
+): string {
+  const key = `inspPromise:${typeKey(t)}`;
+  const existing = lowerer.inspectHelpers.get(key);
+  if (existing) return existing;
+  const name = keyedHelperName(lowerer, "%util.inspPromise", key);
+  lowerer.inspectHelpers.set(key, name);
+  const v = (): IrExpr => varRef("v.0", t, loc);
+  const r = (): IrExpr => varRef("r.0", F64, loc);
+  const d = (): IrExpr => varRef("d.0", F64, loc);
+  lowerer.liftedFns.push({
+    name,
+    params: [
+      { localId: "v.0", name: "v", type: t },
+      { localId: "r.0", name: "r", type: F64 },
+      { localId: "d.0", name: "d", type: F64 },
+    ],
+    returnType: STRING,
+    locals: [
+      { id: "v.0", name: "v", type: t, mutable: false },
+      { id: "r.0", name: "r", type: F64, mutable: false },
+      { id: "d.0", name: "d", type: F64, mutable: false },
+    ],
+    body: [
+      {
+        kind: "return",
+        value: {
+          kind: "ternary",
+          cond: { kind: "libCall", fn: "insp.promiseIsPending", args: [v()], type: BOOL, loc },
+          then: {
+            kind: "libCall",
+            fn: "insp.promisePending",
+            args: [v(), r(), d()],
+            type: STRING,
+            loc,
+          },
+          else_: {
+            kind: "libCall",
+            fn: "insp.dyn",
+            args: [lowerer.coerceToExpected(v(), DYN), r(), d()],
+            type: STRING,
+            loc,
+          },
+          type: STRING,
+          loc,
+        },
+        loc,
+      },
+    ],
+    loc,
+  });
+  return name;
+}
+
 function customInspectMethodOf(lowerer: Lowerer, className: string) {
   const info = lowerer.classes.get(className);
   return info ? (lowerer.findMethodOn(info, INSPECT_CUSTOM_MEMBER) ?? null) : null;
@@ -2096,7 +2158,11 @@ export function typeReachesCustomInspect(lowerer: Lowerer, t: IrType): boolean {
     const k = typeKey(u);
     if (seen.has(k)) return false;
     seen.add(k);
-    if (u.kind === "object" && customInspectMethodOf(lowerer, u.className)) return true;
+    if (
+      u.kind === "object" &&
+      (customInspectMethodOf(lowerer, u.className) || customInspectBelow(lowerer, u.className))
+    )
+      return true;
     return typeConstituents(lowerer, u).some(walk);
   };
   return walk(t);

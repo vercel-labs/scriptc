@@ -33,6 +33,13 @@ console.log("promises", inspect(pending), inspect(fulfilled), inspect(rejected))
 console.log("promise nested", inspect({ pending, fulfilled }));
 console.log("promise depth0", inspect([pending], { depth: 0 }));
 console.log("promise compact", inspect([pending], { compact: true }));
+console.log("promise repeated", inspect(pending), inspect(pending), inspect(pending));
+let made = 0;
+function makePending(): Promise<number> {
+  made++;
+  return new Promise<number>(() => {});
+}
+console.log("promise once", inspect(makePending()), made);
 
 const gen = numbers();
 const asyncGen = later();
@@ -52,6 +59,15 @@ console.log("hook subclass", inspect(new Quiet()));
 console.log("hook subclass loud", inspect(new Loud()));
 console.log("hook subclass unknown", inspect(new Loud() as unknown));
 
+function labelled(a: number): number {
+  return a;
+}
+const labelledProps = labelled as any;
+labelledProps.x = 1;
+labelledProps.yy = { z: 2 };
+console.log("function compact", inspect(labelledProps, { compact: true }));
+console.log("function default", inspect(labelledProps));
+
 const bytes = Buffer.from([0xde, 0xad, 0xbe, 0xef]);
 console.log("buffer", inspect(bytes));
 console.log("buffer maxArrayLength", inspect(bytes, { maxArrayLength: 1 }));
@@ -67,6 +83,8 @@ class Shout extends Holder {
 }
 function show(value: Holder): void {
   console.log(`hook base typed ${inspect(value)}`);
+  console.log(`hook base typed off ${inspect(value, { customInspect: false })}`);
+  console.dir(value);
 }
 show(new Shout());
 console.log("hook holder typed", inspect(new Holder()));

@@ -1009,6 +1009,22 @@ static void insp_group(InspFrame *f, bool trailing_more) {
   free(data_len);
 }
 
+/* Whether `base` is a tag Node prints INSIDE the braces under compact: true:
+ * a class object's `[class C]` and a function's `[Function: f]`,
+ * `[AsyncFunction: f]`, `[GeneratorFunction: g]`,
+ * `[AsyncGeneratorFunction: g]` or `[Function (anonymous)]`. Other bracketed
+ * bases (`[Object: null prototype]`, `[Arguments]`) stay outside. */
+static bool insp_tag_inside(const ScrStr *base) {
+  static const char *const kinds[] = {"class ", "Function", "AsyncFunction", "GeneratorFunction",
+                                      "AsyncGeneratorFunction"};
+  if (base->len < 2 || base->data[0] != '[' || base->data[base->len - 1] != ']') return false;
+  for (size_t i = 0; i < sizeof kinds / sizeof kinds[0]; i++) {
+    size_t n = strlen(kinds[i]);
+    if (base->len - 2 >= n && memcmp(base->data + 1, kinds[i], n) == 0) return true;
+  }
+  return false;
+}
+
 static int insp_item_cmp(const void *a, const void *b) {
   return scr_str_cmp_u16(*(ScrStr *const *)a, *(ScrStr *const *)b);
 }
@@ -1038,6 +1054,35 @@ static bool insp_below_break_length(InspFrame *f, size_t start, const ScrStr *ba
  * (grid grouping applies); trailing_more marks a "... N more items" tail
  * entry (excluded from the grid); sort_tail is the number of trailing
  * entries sorted, or INSP_SORT_ALL for the whole frame. */
+/* A promise's `<pending>` form at the current level: one entry, no value to
+ * render (`Promise { <pending> }`). Shared by the boxed promise and the
+ * typed inspect entry that reads the state without boxing. */
+static ScrStr *insp_promise_pending_body(double recurse, double depth) {
+  (void)depth;
+  scr_insp_begin(recurse + 1);
+  ScrStr *entry = insp_styled_lit("<pending>", 9, INSP_SPECIAL);
+  scr_insp_entry(entry, false);
+  scr_str_release(entry);
+  ScrStr *base = scr_str_new("Promise", 7);
+  ScrStr *b0 = scr_str_new("{", 1);
+  ScrStr *b1 = scr_str_new("}", 1);
+  ScrStr *out = scr_insp_end(base, b0, b1, recurse + 1, false, false);
+  scr_str_release(base);
+  scr_str_release(b0);
+  scr_str_release(b1);
+  return out;
+}
+
+/* `util.inspect(<pending Promise<T>>)`: the same form the boxed promise
+ * answers, read straight from the promise's state so no adapter promise is
+ * attached (a pending source would keep it forever). */
+ScrStr *scr_insp_promise_pending(ScrPromise *p, double recurse, double depth) {
+  double circular = scr_insp_circ_check(p);
+  if (circular > 0) return scr_insp_circular(circular);
+  if (recurse > depth) return insp_styled_lit("[Promise]", 9, INSP_SPECIAL);
+  return insp_promise_pending_body(recurse, depth);
+}
+
 static ScrStr *insp_end_tail(ScrStr *base, ScrStr *b0, ScrStr *b1, double recurse, bool array_extras,
                              bool trailing_more, size_t sort_tail) {
   InspFrame *f = insp_top();
@@ -1089,10 +1134,10 @@ static ScrStr *insp_end_tail(ScrStr *base, ScrStr *b0, ScrStr *b1, double recurs
     /* Node's compact: true: one line when it fits, otherwise every entry on
      * its own line with the opening brace in front of the first one (the
      * closing brace behind the last). */
-    bool class_tag = base->len >= 7 && memcmp(base->data, "[class ", 7) == 0;
+    bool inside_tag = insp_tag_inside(base);
     if (insp_below_break_length(f, 0, base)) {
-      const ScrStr *first = class_tag ? b0 : base;
-      const ScrStr *second = class_tag ? base : b0;
+      const ScrStr *first = inside_tag ? b0 : base;
+      const ScrStr *second = inside_tag ? base : b0;
       if (first->len) {
         ib_str(&out, first);
         ib_char(&out, ' ');
@@ -1107,7 +1152,7 @@ static ScrStr *insp_end_tail(ScrStr *base, ScrStr *b0, ScrStr *b1, double recurs
       ib_str(&out, b1);
       goto done;
     }
-    if (class_tag) {
+    if (inside_tag) {
       ib_str(&out, b0);
       ib_char(&out, ' ');
       ib_str(&out, base);
@@ -5607,14 +5652,13 @@ ScrStr *scr_insp_dyn(ScrDyn *d, double recurse, double depth) {
         scr_str_release(text);
         return scr_str_new("", 0);
       }
+      if (pending) return insp_promise_pending_body(recurse, depth);
       size_t seen_before = g_nseen;
       g_pending_seen = p;
       scr_insp_begin(recurse + 1);
       g_pending_seen = NULL;
       ScrStr *entry;
-      if (pending) {
-        entry = insp_styled_lit("<pending>", 9, INSP_SPECIAL);
-      } else {
+      {
         ScrStr *text = scr_insp_dyn(value, recurse + 1, depth);
         scr_dyn_release(value);
         if (!text) {

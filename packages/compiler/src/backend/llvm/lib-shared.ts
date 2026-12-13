@@ -1714,6 +1714,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "dyn.registerClassToString": "scr_dyn_register_class_to_string",
   "dyn.generatorThis": "scr_gen_receiver",
   "insp.dyn": "scr_insp_dyn",
+  "insp.promisePending": "scr_insp_promise_pending",
+  "insp.promiseIsPending": "scr_promise_is_pending",
   "insp.dynS": "scr_insp_dyn_s",
   "insp.format": "scr_insp_format_pack",
   "insp.formatSnapshot": "scr_insp_format_pack_snapshot",

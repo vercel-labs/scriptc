@@ -76,9 +76,7 @@ const drawer = new OpenDrawer();
 console.log(Object.keys(drawer).join(","));
 
 // Updates in place, deletes and calls through the signature have no
-// lowering yet; each is refused where it is written. A spread lowers (the
-// instance copies its own enumerable properties), but inspecting a declared
-// shape with an index signature is still refused.
+// lowering yet; a spread lowers but inspecting its result is refused.
 const open = new Open();
 open.hits = 1;
 open.hits += 1;

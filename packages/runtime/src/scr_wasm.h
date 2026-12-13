@@ -27,5 +27,6 @@ ScrDyn *scr_wasm_module_imports(ScrDyn *module);
 ScrDyn *scr_wasm_module_exports(ScrDyn *module);
 ScrDyn *scr_wasm_module_custom_sections(ScrDyn *module, ScrDyn *name);
 ScrDyn *scr_wasm_value_of(ScrDyn *value);
+ScrDyn *scr_wasm_prototype_method(double kind, double method);
 
 #endif /* SCR_WASM_H */

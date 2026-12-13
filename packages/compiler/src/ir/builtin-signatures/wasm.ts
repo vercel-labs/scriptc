@@ -35,6 +35,7 @@ export const wasmSignatures = defineLibFnSignatures({
   /** `v.valueOf()` on a WebAssembly-typed receiver: a Global's value,
    * dyn.valueOf's answer for anything else. */
   "wasm.valueOf": { argTypes: [DYN], result: DYN },
+  "wasm.prototypeMethod": { argTypes: [F64, F64], result: DYN },
   /** WebAssembly.compile (0), instantiate (1) and validate (2) as function
    * values, and the namespace object holding them. */
   "wasm.function": { argTypes: [F64], result: DYN },

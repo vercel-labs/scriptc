@@ -1632,6 +1632,12 @@ void *scr_dyn_obj_source_cast(const ScrDyn *d,
  * null_proto flavor flag above). */
 ScrDyn *scr_dyn_new_obj_null_proto(void);
 ScrDyn *scr_dyn_obj_create(ScrDyn *prototype);
+/* The same for a prototype the compiler built and registered for a class:
+ * its chain is fixed and it is never a typed capsule, so the checks that
+ * exist for user-supplied prototypes (validity, the reflection fence, the
+ * typed-capsule view) are skipped. Object creation in a loop pays them once
+ * per record otherwise (untyped-validate). */
+ScrDyn *scr_dyn_obj_create_class(ScrDyn *prototype);
 ScrDyn *scr_dyn_obj_create_with_properties(ScrDyn *prototype, ScrDyn *descriptors);
 /* The same, where each descriptor may be any object (scr_dyn_descriptor_snapshot). */
 ScrDyn *scr_dyn_obj_create_with_properties_shapes(ScrDyn *prototype, ScrDyn *descriptors);

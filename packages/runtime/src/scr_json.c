@@ -4405,6 +4405,14 @@ static void scr_dyn_prototype_unsupported(const char *operation) {
   { ScrStr *refused = scr_jb_finish(&b); scr_throw_error_msg_code(SCR_ERR_ERROR, refused->data, refused->len, "SC2020"); scr_str_release(refused); }
 }
 
+/* The compiler's own creation path: the prototype comes from a class this
+ * module registered, so it is an object whose chain is fixed. */
+ScrDyn *scr_dyn_obj_create_class(ScrDyn *prototype) {
+  ScrDyn *object = scr_dyn_new_obj();
+  object->prototype = scr_dyn_retain(prototype);
+  return object;
+}
+
 ScrDyn *scr_dyn_obj_create(ScrDyn *prototype) {
   if (!scr_dyn_prototype_valid(prototype)) return NULL;
   if (prototype != scr_builtin_object_prototype && scr_dyn_class_reflection_fence(prototype)) return NULL;

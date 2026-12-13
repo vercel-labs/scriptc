@@ -7,6 +7,10 @@ import {
   encodingNameValue,
   lowerChildArgsArg,
   lowerDynamicInput,
+  stdioArrayVerdict,
+  stdioEntryEval,
+  stdioLiteralEntries,
+  stdioRaise,
   windowsOnlyOption,
   withChildArgsCheck,
 } from "./child-process.js";
@@ -126,6 +130,8 @@ export function lowerExecSyncCall(
   // A checked-dynamic input's stdio[0] refusal: Node raises it after every
   // other option is known, so it rides the launch's checks.
   let inputCheck: IrStmt | null = null;
+  let stdioRefusal: IrStmt[] | null = null;
+  let stdioEval: IrExpr | null = null;
   let cwd: IrExpr = emptyStr;
   let hasEnv: IrExpr = boolLit(false, loc);
   let envPairs: IrExpr = emptyPairs;
@@ -211,6 +217,19 @@ export function lowerExecSyncCall(
     // call's RESULT is "" where Node answers null (SEMANTICS.md — the
     // mutate-the-terminal spelling discards it).
     const applyStdio = (node: ts.Expression): void => {
+      if (ts.isArrayLiteralExpression(node)) {
+        const entries = stdioLiteralEntries(lowerer, node);
+        const verdict =
+          entries === null ? null : stdioArrayVerdict(entries, { sync: true, fork: false });
+        if (entries !== null && verdict !== null) {
+          const evaluated = stdioEntryEval(lowerer, entries, 0, loc);
+          stdioEval = evaluated.mode;
+          stdioRefusal = [
+            { kind: "exprStmt", expr: stdioRaise(verdict, evaluated.read, loc), loc },
+          ];
+          return;
+        }
+      }
       const modeOf = (v: string, fd: 0 | 1 | 2): void => {
         if (v === "pipe") {
           if (fd === 2) stderrMode = 1; // capture, no echo
@@ -778,7 +797,7 @@ export function lowerExecSyncCall(
       hasE,
       pairs,
       timeout,
-      numLit(stdoutMode + (stdinInherit ? 4 : 0), loc),
+      stdioEval ?? numLit(stdoutMode + (stdinInherit ? 4 : 0), loc),
       numLit(stderrMode, loc),
       ...(encoding !== null ? [encoding] : []),
     ];
@@ -791,6 +810,7 @@ export function lowerExecSyncCall(
       for (let i = 0; i < launchArgs.length; i++) if (!order.includes(i)) order.push(i);
       order.push(shellDeriveStep);
     }
+    const checks = [...(stdioRefusal ?? []), ...(inputCheck === null ? [] : [inputCheck])];
     return withChildArgsCheck(
       lowerer,
       {
@@ -806,7 +826,7 @@ export function lowerExecSyncCall(
       order,
       shellAdaptArgs ?? undefined,
       shellPathRef ?? undefined,
-      inputCheck === null ? undefined : [inputCheck],
+      checks.length === 0 ? undefined : checks,
     );
   };
   if (condEnvSpread !== null && optionSteps.some((step) => typeof step === "object")) {

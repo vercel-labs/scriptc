@@ -35179,6 +35179,7 @@
           "tests/corpus/async-hooks-execution-ids.cjs",
           "tests/corpus/async-hooks-execution-resource.cjs",
           "tests/corpus/caught-system-error-fields.ts",
+          "tests/corpus/child-process-ipc-stdio-errors/main.mjs",
           "tests/corpus/compat-error-capture-stack-trace.mjs",
           "tests/corpus/compat-error-class-fidelity.mjs",
           "tests/corpus/compat-error-class-surface.mjs",
@@ -36296,8 +36297,11 @@
       "anchor": "err_child_process_ipc_required",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-feature:errors.ERR_CHILD_PROCESS_IPC_REQUIRED"
+        "status": "supported",
+        "evidence": "compiler-feature:errors.ERR_CHILD_PROCESS_IPC_REQUIRED",
+        "tests": [
+          "tests/corpus/child-process-ipc-stdio-errors/main.mjs"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -39876,8 +39880,11 @@
       "anchor": "err_invalid_sync_fork_input",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-feature:errors.ERR_INVALID_SYNC_FORK_INPUT"
+        "status": "supported",
+        "evidence": "compiler-feature:errors.ERR_INVALID_SYNC_FORK_INPUT",
+        "tests": [
+          "tests/corpus/child-process-ipc-stdio-errors/main.mjs"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -40062,8 +40069,11 @@
       "anchor": "err_ipc_disconnected",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-feature:errors.ERR_IPC_DISCONNECTED"
+        "status": "supported",
+        "evidence": "compiler-feature:errors.ERR_IPC_DISCONNECTED",
+        "tests": [
+          "tests/corpus/child-process-ipc-stdio-errors/main.mjs"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -40080,8 +40090,11 @@
       "anchor": "err_ipc_one_pipe",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-feature:errors.ERR_IPC_ONE_PIPE"
+        "status": "supported",
+        "evidence": "compiler-feature:errors.ERR_IPC_ONE_PIPE",
+        "tests": [
+          "tests/corpus/child-process-ipc-stdio-errors/main.mjs"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -40098,8 +40111,11 @@
       "anchor": "err_ipc_sync_fork",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-feature:errors.ERR_IPC_SYNC_FORK"
+        "status": "supported",
+        "evidence": "compiler-feature:errors.ERR_IPC_SYNC_FORK",
+        "tests": [
+          "tests/corpus/child-process-ipc-stdio-errors/main.mjs"
+        ]
       },
       "anchorSource": "exact"
     },

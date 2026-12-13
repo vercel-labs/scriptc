@@ -38,6 +38,17 @@ import {
  * drops undefined env entries). Reuses the interned overflow-keys/read
  * machinery. */
 export function recordToEnvPairs(lowerer: Lowerer, node: ts.Expression): IrExpr {
+  const parts = envRecordParts(lowerer, node);
+  return parts.pairs(parts.value);
+}
+
+/** The `env` option object as the record the runtime slots take: the lowered
+ * value with its checked-dynamic conversion, and the flattening the pairs
+ * need over a ref to it. */
+function envRecordParts(
+  lowerer: Lowerer,
+  node: ts.Expression,
+): { value: IrExpr; pairs: (ref: IrExpr) => IrExpr } {
   let v = lowerer.lowerExpr(node);
   // A checked-dynamic value (the result of a function the program does not
   // compile, a value typed `any`): the `env` slot is declared as the
@@ -68,41 +79,47 @@ export function recordToEnvPairs(lowerer: Lowerer, node: ts.Expression): IrExpr 
       "env fields must be strings (or string | undefined)",
     );
   }
-  return { kind: "call", callee: helper, args: [v], type: arrayOf(STRING), loc: locOf(node) };
+  return {
+    value: v,
+    pairs: (ref) => ({
+      kind: "call",
+      callee: helper,
+      args: [ref],
+      type: arrayOf(STRING),
+      loc: locOf(node),
+    }),
+  };
 }
 
-/** An options `env` member that may be absent: a record, or an optional
- * (`Record | undefined`) read. The presence bit and the replacement pairs
- * are separate at the runtime slots, so an absent value must not convert to
- * an empty environment. Pure reads only, because both the presence test and
- * the pair conversion read the same expression. */
-export function lowerOptionalEnvOption(
+/** An options `env` member's value, plus the pieces that read it: the value
+ * evaluates where the member sits, and `read` builds the presence test and
+ * the pair conversion over a ref to it. */
+export function lowerEnvValue(
   lowerer: Lowerer,
   node: ts.Expression,
   loc: SrcLoc,
-): { hasEnv: IrExpr; envPairs: IrExpr } | null {
+): { value: IrExpr; read: (ref: IrExpr) => { hasEnv: IrExpr; envPairs: IrExpr } } | null {
   const absentType = lowerer.mapTypeOf(lowerer.typeOf(node));
   const empty: IrExpr = { kind: "arrayLit", elems: [], type: arrayOf(STRING), loc };
   if (absentType?.kind === "undefinedT" || absentType?.kind === "void") {
     const undefinedArg = lowerStaticallyUndefinedArgument(lowerer, node);
+    const value = undefinedArg ?? { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc };
     return {
-      hasEnv: { kind: "boolLit", value: false, type: BOOL, loc },
-      envPairs: undefinedArg === null ? empty : defaultAfterUndefined(undefinedArg, empty),
+      value,
+      read: (ref) => ({
+        hasEnv: { kind: "boolLit", value: false, type: BOOL, loc },
+        envPairs: undefinedArg === null ? empty : defaultAfterUndefined(ref, empty),
+      }),
     };
   }
-  if (absentType?.kind === "record") {
+  if (absentType?.kind === "record" || absentType === null || absentType.kind === "dyn") {
+    const record = envRecordParts(lowerer, node);
     return {
-      hasEnv: { kind: "boolLit", value: true, type: BOOL, loc },
-      envPairs: recordToEnvPairs(lowerer, node),
-    };
-  }
-  // An `any` / untyped env keeps the checked record conversion: the value
-  // arrives as a checked-dynamic record and the runtime validates it. An
-  // explicit undefined still takes the absent branch above.
-  if (absentType === null || absentType.kind === "dyn") {
-    return {
-      hasEnv: { kind: "boolLit", value: true, type: BOOL, loc },
-      envPairs: recordToEnvPairs(lowerer, node),
+      value: record.value,
+      read: (ref) => ({
+        hasEnv: { kind: "boolLit", value: true, type: BOOL, loc },
+        envPairs: record.pairs(ref),
+      }),
     };
   }
   if (absentType?.kind !== "union" || !isPureReadShape(node)) return null;
@@ -117,41 +134,58 @@ export function lowerOptionalEnvOption(
   if (helper === null) return null;
   const value = lowerer.lowerExpr(node);
   if (value.type.kind !== "union" || value.type.unionId !== absentType.unionId) return null;
-  const hasEnv: IrExpr = {
+  const hasEnv = (ref: IrExpr): IrExpr => ({
     kind: "unionIsTag",
     unionId: absentType.unionId,
     tag: undefinedTag,
     negated: true,
-    value,
+    value: ref,
     type: BOOL,
     loc,
-  };
+  });
   return {
-    hasEnv,
-    envPairs: {
-      kind: "ternary",
-      cond: hasEnv,
-      then: {
-        kind: "call",
-        callee: helper,
-        args: [
-          {
-            kind: "unionNarrow",
-            unionId: absentType.unionId,
-            tag: lowerer.armTag(absentType.unionId, record),
-            value,
-            type: record,
-            loc,
-          },
-        ],
+    value,
+    read: (ref) => ({
+      hasEnv: hasEnv(ref),
+      envPairs: {
+        kind: "ternary",
+        cond: hasEnv(ref),
+        then: {
+          kind: "call",
+          callee: helper,
+          args: [
+            {
+              kind: "unionNarrow",
+              unionId: absentType.unionId,
+              tag: lowerer.armTag(absentType.unionId, record),
+              value: ref,
+              type: record,
+              loc,
+            },
+          ],
+          type: arrayOf(STRING),
+          loc,
+        },
+        else_: empty,
         type: arrayOf(STRING),
         loc,
       },
-      else_: empty,
-      type: arrayOf(STRING),
-      loc,
-    },
+    }),
   };
+}
+
+/** An options `env` member that may be absent: a record, or an optional
+ * (`Record | undefined`) read. The presence bit and the replacement pairs
+ * are separate at the runtime slots, so an absent value must not convert to
+ * an empty environment. Pure reads only, because both the presence test and
+ * the pair conversion read the same expression. */
+export function lowerOptionalEnvOption(
+  lowerer: Lowerer,
+  node: ts.Expression,
+  loc: SrcLoc,
+): { hasEnv: IrExpr; envPairs: IrExpr } | null {
+  const parts = lowerEnvValue(lowerer, node, loc);
+  return parts === null ? null : parts.read(parts.value);
 }
 
 /** True iff `node` is THE ambient `process.env` object itself (the

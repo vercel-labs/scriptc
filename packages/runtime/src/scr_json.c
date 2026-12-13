@@ -11717,12 +11717,12 @@ ScrStr *scr_str_inspect_quoted(const ScrStr *s, bool truncate) {
  * units plus "...", the cap errors.js applies after inspecting. */
 SCR_TL ScrStr *(*scr_str_inspect_value_hook)(ScrStr *s) = NULL;
 
-ScrStr *scr_str_inspect_value(ScrStr *s) {
+ScrStr *scr_str_inspect_string(ScrStr *s) {
   if (scr_str_inspect_value_hook) {
     /* the program read util.inspect.defaultOptions, so its values decide
      * the layout; errors.js's cap still applies to the result */
     ScrStr *inspected = scr_str_inspect_value_hook(s);
-    if (inspected) return scr_inspect_cut128(inspected);
+    if (inspected) return inspected;
   }
   const ScrStr *value = s;
   ScrStr *capped = NULL;
@@ -11757,7 +11757,11 @@ ScrStr *scr_str_inspect_value(ScrStr *s) {
   }
   if (trailer[0]) scr_jb_puts(&out, trailer);
   if (capped) scr_str_release(capped);
-  return scr_inspect_cut128(scr_jb_finish(&out));
+  return scr_jb_finish(&out);
+}
+
+ScrStr *scr_str_inspect_value(ScrStr *s) {
+  return scr_inspect_cut128(scr_str_inspect_string(s));
 }
 
 /* Node's ERR_INVALID_ARG_VALUE thrower: "The <argument|property> '<name>'

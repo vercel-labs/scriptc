@@ -9575,6 +9575,22 @@ static bool scr_child_arg_has_nul(const ScrStr *s) {
   return memchr(s->data, '\0', s->len) != NULL;
 }
 
+/* Node's ERR_INVALID_SYNC_FORK_INPUT for an asynchronous launch's stdio
+ * entry: the message embeds util.inspect's rendering of the value. Never
+ * returns. Borrows the value. */
+void scr_child_stdio_invalid(ScrStr *value) {
+  ScrStr *shown = scr_str_inspect_string(value);
+  ScrJsonBuf b;
+  scr_jb_init(&b);
+  scr_jb_puts(&b,
+              "Asynchronous forks do not support Buffer, TypedArray, DataView or string input: ");
+  scr_jb_put_str(&b, shown);
+  ScrStr *msg = scr_jb_finish(&b);
+  scr_str_release(shown);
+  scr_throw_error_msg_code(SCR_ERR_TYPE, msg->data, msg->len, "ERR_INVALID_SYNC_FORK_INPUT");
+  scr_str_release(msg);
+}
+
 static const char SCR_CHILD_NO_NUL[] = "must be a string without null bytes";
 
 /* The file or command, then each argument. `form` says where Node's
@@ -10271,6 +10287,18 @@ static void scr_ipc_disconnect(ScrIpc *ipc) {
   scr_child_writer_end(ipc->writer);
 }
 
+/* Node's ERR_IPC_DISCONNECTED: setupChannel's disconnect emits it on the
+ * target whose channel is already disconnected, so a second disconnect()
+ * hears it (or, with no 'error' listener, throws it). */
+static ScrError *scr_ipc_disconnected_error(void) {
+  ScrStr *message = scr_str_new("IPC channel is already disconnected",
+                                sizeof("IPC channel is already disconnected") - 1);
+  ScrError *error = scr_error_new(0, message);
+  scr_str_release(message);
+  scr_error_set_code(error, "ERR_IPC_DISCONNECTED");
+  return error;
+}
+
 static void scr_ipc_listener_balance(ScrIpc *ipc);
 
 static void scr_ipc_add_message(ScrIpc *ipc, ScrClosure *cb,
@@ -10744,6 +10772,13 @@ bool scr_child_ipc_send_cb(ScrChild *c, ScrStr *json, ScrClosure *cb,
 }
 void scr_child_ipc_disconnect(ScrChild *c) {
   SCR_IF_ISLAND(c, scr_child_island_ops->call(c->island, "disconnect"); return);
+  if (c->ipc == NULL) return;
+  if (!c->ipc->connected) {
+    ScrError *error = scr_ipc_disconnected_error();
+    scr_child_emit_error_obj(c, error);
+    scr_error_release(error);
+    return;
+  }
   scr_ipc_disconnect(c->ipc);
 }
 void scr_child_ipc_on_message(ScrChild *c, ScrClosure *cb,
@@ -10786,8 +10821,17 @@ void scr_process_ipc_disconnect(void) {
     scr_process_ipc_absent("disconnect");
     return;
   }
+  if (!scr_process_ipc->connected) {
+    ScrError *error = scr_ipc_disconnected_error();
+    scr_throw_obj(scr_error_retain(error), &scr_error_retain_v, &scr_error_release_v,
+                  scr_error_trace_arg());
+    scr_error_release(error);
+    return;
+  }
   scr_ipc_disconnect(scr_process_ipc);
 }
+
+void scr_process_ipc_close(void) { scr_ipc_disconnect(scr_process_ipc); }
 void scr_process_ipc_on_message(ScrClosure *cb, ScrIpcMessageFn fn,
                                 bool once) {
   scr_ipc_add_message(scr_process_ipc, cb, fn, once);

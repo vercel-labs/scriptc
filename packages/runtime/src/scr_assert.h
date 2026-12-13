@@ -207,4 +207,15 @@ bool scr_assert_regex_err_test(ScrRegex *re, ScrError *err);
 void scr_assert_eq_sym(ScrSym *a, ScrSym *b, bool negated, bool deep,
                        ScrStr *msg, bool has_msg);
 
+ScrDyn *scr_assert_calltracker_new(void);
+ScrDyn *scr_assert_calltracker_calls(ScrDyn *tracker, ScrDyn *fn, ScrDyn *exact, ScrArr *extra);
+ScrDyn *scr_assert_calltracker_getCalls(ScrDyn *tracker, ScrDyn *tracked);
+ScrDyn *scr_assert_calltracker_report(ScrDyn *tracker);
+void scr_assert_calltracker_verify(ScrDyn *tracker);
+void scr_assert_calltracker_reset(ScrDyn *tracker, ScrDyn *tracked);
+/* The constructible CallTracker constructor DEP0173 carries as its fourth
+ * warning argument (+1). The deprecation emitter itself lives in the
+ * always-linked dynamic unit and reaches this one weakly. */
+ScrDyn *scr_assert_calltracker_ctor(void);
+
 #endif /* SCR_ASSERT_H */

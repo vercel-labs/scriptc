@@ -608,6 +608,9 @@ void scr_buffer_deprecation(void);
 /* assert.fail's deprecated multi-argument form reports DEP0094 once, at
  * the point Node's deprecate() wrapper reports it. */
 void scr_assert_fail_deprecation(void);
+/* new assert.CallTracker() reports DEP0173 through the same deferred
+ * warning path (Node's deprecate() wrapper). */
+void scr_assert_calltracker_deprecation(void);
 /* scr_emit_warning once a 'warning' listener exists (scr_lib.c; set by the
  * listener registration): units that cannot link the dyn-async unit route
  * their warnings through it, and print the default report otherwise. */
@@ -641,6 +644,7 @@ void scr_warning_emit_deferred(ScrDyn *warning);
  * getDeprecationWarningEmitter, whose fourth argument (the deprecation
  * constructor) is undefined (DEP0203). */
 void scr_warning_emit_deferred_undefined_ctor(ScrDyn *warning);
+void scr_warning_emit_deferred_ctor(ScrDyn *warning, ScrDyn *ctor);
 ScrDyn *scr_warning_new(ScrStr *message, const char *type, const ScrStr *code);
 /* The promise-or-absent await's unit arm: one microtask hop, like JS's
  * await of any non-thenable (and like awaiting a settled promise). */

@@ -1868,6 +1868,11 @@ const MAY_THROW_LIB_FNS_PART_5: readonly IrLibFn[] = [
   "assert.failDeprecated",
   // The warning runs process.emitWarning, which a program can replace.
   "assert.failDeprecation",
+  "assert.callTrackerDeprecation",
+  "assert.callTrackerCalls",
+  "assert.callTrackerGetCalls",
+  "assert.callTrackerVerify",
+  "assert.callTrackerReset",
   "assert.errorNew",
   "assert.eqF64",
   "assert.eqBigInt",

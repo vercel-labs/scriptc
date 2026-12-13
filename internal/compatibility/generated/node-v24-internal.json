@@ -438,6 +438,8 @@
           "tests/corpus/5519-assert-partial-deep-typed-edges.ts",
           "tests/corpus/5523-assert-class-options.js",
           "tests/corpus/5524-assert-class-skip-prototype.ts",
+          "tests/corpus/assert-calltracker.mjs",
+          "tests/corpus/assert-calltracker.ts",
           "tests/corpus/assert-deep-errors.cjs",
           "tests/corpus/assert-fail-deprecated-overloads.cjs",
           "tests/corpus/assert-message-forms.ts",
@@ -571,8 +573,12 @@
         "inherited": false
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:assert"
+        "status": "partial",
+        "evidence": "compiler-dedicated:assert.CallTracker",
+        "tests": [
+          "tests/corpus/assert-calltracker.ts",
+          "tests/corpus/assert-calltracker.mjs"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -29980,8 +29986,12 @@
       "anchor": "dep0173-the-assertcalltracker-class",
       "nodeStability": null,
       "static": {
-        "status": "not-applicable",
-        "evidence": "compiler-chapter-policy:deprecations"
+        "status": "partial",
+        "evidence": "compiler-dedicated:assert.CallTracker",
+        "tests": [
+          "tests/corpus/assert-calltracker.ts",
+          "tests/corpus/assert-calltracker.mjs"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -35176,6 +35186,8 @@
           "tests/corpus/8922-child-max-buffer-async.ts",
           "tests/corpus/9872-child-stream-pause-max-buffer.ts",
           "tests/corpus/9984-message-port-construct.js",
+          "tests/corpus/assert-calltracker.mjs",
+          "tests/corpus/assert-calltracker.ts",
           "tests/corpus/async-hooks-execution-ids.cjs",
           "tests/corpus/async-hooks-execution-resource.cjs",
           "tests/corpus/caught-system-error-fields.ts",
@@ -42429,8 +42441,12 @@
       "anchor": "err_unavailable_during_exit",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-feature:errors.ERR_UNAVAILABLE_DURING_EXIT"
+        "status": "supported",
+        "evidence": "compiler-feature:errors.ERR_UNAVAILABLE_DURING_EXIT",
+        "tests": [
+          "tests/corpus/assert-calltracker.ts",
+          "tests/corpus/assert-calltracker.mjs"
+        ]
       },
       "anchorSource": "exact"
     },

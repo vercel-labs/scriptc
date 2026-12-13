@@ -49,6 +49,10 @@ declare module "assert/strict" {
     type Assert = import("assert").Assert;
     type AssertStrict = import("assert").AssertStrict;
     const Assert: typeof import("assert").Assert;
+    /** @deprecated Deprecated */
+    const CallTracker: typeof import("assert").CallTracker;
+    type CallTrackerCall = import("assert").CallTrackerCall;
+    type CallTrackerReportInformation = import("assert").CallTrackerReportInformation;
   }
   export = strict;
 }

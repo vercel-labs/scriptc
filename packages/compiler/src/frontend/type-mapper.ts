@@ -5739,6 +5739,9 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
       (psym !== undefined && psymName === "BoundSocket") ||
       (psym !== undefined && psymName === "MIMEType") ||
       (psym !== undefined && psymName === "MIMEParams") ||
+      (psym !== undefined && psymName === "CallTracker") ||
+      (psym !== undefined && psymName === "CallTrackerCall") ||
+      (psym !== undefined && psymName === "CallTrackerReportInformation") ||
       // node:sqlite's DatabaseSync and StatementSync (scr_sqlite.c):
       // native handles whose getters and methods dispatch through the
       // handle, like the classes above.

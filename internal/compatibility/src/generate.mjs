@@ -738,6 +738,9 @@ function publicDetail(tier) {
     if (/^compiler-feature:errors\.ERR_DIR_(?:CLOSED|CONCURRENT_OPERATION)$/.test(source)) {
       return "Reports a closed Dir or a synchronous member used during an asynchronous operation as an Error with Node's name, code, and message.";
     }
+    if (source === "compiler-feature:errors.ERR_UNAVAILABLE_DURING_EXIT") {
+      return "assert.CallTracker's calls() throws this Error when it runs from a process exit handler.";
+    }
     if (/^compiler-feature:buffer\.buffer\.(?:isAscii|isUtf8)$/.test(source)) {
       return "Validates bytes in ArrayBuffer and typed-array views with Node-compatible argument errors.";
     }

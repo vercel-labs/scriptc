@@ -4603,3 +4603,534 @@ ScrDyn *scr_assert_method_value(ScrStr *name) {
   }
   return scr_dyn_retain(scr_dyn_undefined());
 }
+
+typedef struct ScrCallTrackerCheck {
+  size_t rc;
+  double expected;
+  ScrStr *name;
+  ScrDyn *stack;
+  ScrDyn *calls;
+} ScrCallTrackerCheck;
+
+typedef struct ScrCallTracker {
+  size_t rc;
+  ScrDyn *checks;
+} ScrCallTracker;
+
+static void scr_calltracker_trace(void *p, ScrTraceVisit visit, void *ctx) {
+  ScrCallTracker *t = p;
+  visit(t->checks, ctx);
+}
+
+static void scr_calltracker_gcfree(void *p) { scr_cyc_free(p); }
+
+static void scr_calltracker_destroy(ScrCallTracker *t) {
+  scr_dyn_release(t->checks);
+  scr_calltracker_gcfree(t);
+}
+
+static void scr_calltracker_destroy_v(void *p) { scr_calltracker_destroy(p); }
+
+static ScrCycType scr_calltracker_cyc = {
+    scr_calltracker_trace, scr_calltracker_gcfree, SCR_CYC_KIND_NONE, 0};
+
+static void scr_calltracker_check_trace(void *p, ScrTraceVisit visit, void *ctx) {
+  ScrCallTrackerCheck *c = p;
+  visit(c->stack, ctx);
+  visit(c->calls, ctx);
+}
+
+static void scr_calltracker_check_gcfree(void *p) {
+  ScrCallTrackerCheck *c = p;
+  scr_str_release(c->name);
+  scr_cyc_free(c);
+}
+
+static void scr_calltracker_check_destroy(ScrCallTrackerCheck *c) {
+  scr_dyn_release(c->stack);
+  scr_dyn_release(c->calls);
+  scr_calltracker_check_gcfree(c);
+}
+
+static void scr_calltracker_check_destroy_v(void *p) { scr_calltracker_check_destroy(p); }
+
+static ScrCycType scr_calltracker_check_cyc = {
+    scr_calltracker_check_trace, scr_calltracker_check_gcfree, SCR_CYC_KIND_NONE, 0};
+
+static void *scr_calltracker_check_retain(void *h) {
+  ScrCallTrackerCheck *c = h;
+  if (c != NULL) c->rc++;
+  return h;
+}
+
+static void scr_calltracker_check_release(void *h) {
+  ScrCallTrackerCheck *c = h;
+  if (c == NULL) return;
+  if (--c->rc > 0) {
+    scr_cyc_released(c);
+    return;
+  }
+  scr_cyc_dead(c);
+  scr_rc_destroy(c, scr_calltracker_check_destroy_v);
+}
+
+static ScrCallTrackerCheck *scr_calltracker_check_of(const ScrDyn *d) {
+  if (!d || d->kind != SCR_DYN_HANDLE || d->v.handle.tag != SCR_DYNH_CALL_TRACKER_CHECK) return NULL;
+  return d->v.handle.ptr;
+}
+
+static ScrCallTracker *scr_calltracker_of(const ScrDyn *d) {
+  if (!d || d->kind != SCR_DYN_HANDLE || d->v.handle.tag != SCR_DYNH_CALL_TRACKER) return NULL;
+  return d->v.handle.ptr;
+}
+
+static ScrDyn *scr_calltracker_check_box(ScrCallTrackerCheck *c) {
+  static const ScrDynHandleOps ops = {
+      .cls = "CallTracker",
+      .retain = scr_calltracker_check_retain,
+      .release = scr_calltracker_check_release,
+  };
+  scr_dyn_handle_install(SCR_DYNH_CALL_TRACKER_CHECK, &ops);
+  ScrDyn *box = scr_dyn_new_handle(c, SCR_DYNH_CALL_TRACKER_CHECK);
+  box->v.handle.traced = true;
+  return box;
+}
+
+static void *scr_calltracker_retain(void *h);
+static void scr_calltracker_release(void *h);
+static ScrDyn *scr_calltracker_invoke(void *h, ScrDyn *self, const char *method,
+                                      ScrDyn *const *args, size_t argc, const char *what);
+
+static const ScrDynHandleMethod scr_calltracker_methods[] = {
+    {"calls", 1, false}, {"getCalls", 1, false}, {"report", 0, false},
+    {"verify", 0, false}, {"reset", 1, false}, {NULL, 0, false}};
+
+static const ScrDynHandleOps scr_calltracker_ops = {
+    .cls = "CallTracker",
+    .retain = scr_calltracker_retain,
+    .release = scr_calltracker_release,
+    .invoke = scr_calltracker_invoke,
+    .methods = scr_calltracker_methods,
+};
+
+static void *scr_calltracker_retain(void *h) {
+  ScrCallTracker *t = h;
+  if (t != NULL) t->rc++;
+  return h;
+}
+
+static void scr_calltracker_release(void *h) {
+  ScrCallTracker *t = h;
+  if (t == NULL) return;
+  if (--t->rc > 0) {
+    scr_cyc_released(t);
+    return;
+  }
+  scr_cyc_dead(t);
+  scr_rc_destroy(t, scr_calltracker_destroy_v);
+}
+
+ScrDyn *scr_assert_calltracker_new(void) {
+  ScrCallTracker *t = scr_cyc_alloc(sizeof *t, &scr_calltracker_cyc);
+  t->rc = 1;
+  t->checks = scr_dyn_new_arr();
+  scr_dyn_handle_install(SCR_DYNH_CALL_TRACKER, &scr_calltracker_ops);
+  ScrDyn *box = scr_dyn_new_handle(t, SCR_DYNH_CALL_TRACKER);
+  box->v.handle.traced = true;
+  scr_calltracker_release(t);
+  return box;
+}
+
+static bool scr_calltracker_expected_number(double value) {
+  bool integer = isfinite(value) && value == trunc(value);
+  if (integer && value >= 1 && value <= 4294967295.0) return true;
+  char received[48];
+  size_t n = scr_num_received(value, received);
+  ScrJsonBuf b;
+  scr_jb_init(&b);
+  scr_jb_puts(&b, "The value of \"expected\" is out of range. It must be ");
+  scr_jb_puts(&b, integer ? ">= 1 && <= 4294967295" : "an integer");
+  scr_jb_puts(&b, ". Received ");
+  scr_jb_write(&b, received, n);
+  ScrStr *message = scr_jb_finish(&b);
+  scr_throw_error_msg_code(SCR_ERR_RANGE, message->data, message->len, "ERR_OUT_OF_RANGE");
+  scr_str_release(message);
+  return false;
+}
+
+static bool scr_calltracker_expected(const ScrDyn *exact, double *out) {
+  if (exact->kind != SCR_DYN_NUM) {
+    scr_dyn_arg_type_fail("expected", "of type number", exact);
+    return false;
+  }
+  *out = exact->v.num;
+  return scr_calltracker_expected_number(*out);
+}
+
+static void scr_calltracker_record(ScrCallTrackerCheck *c, ScrDyn *receiver, ScrDyn *const *args,
+                                   size_t argc) {
+  ScrDyn *recorded = scr_dyn_new_arr();
+  for (size_t i = 0; i < argc; i++) scr_dyn_arr_push(recorded, scr_dyn_retain(args[i]));
+  scr_dyn_release(scr_dyn_freeze_data(recorded));
+  ScrDyn *entry = scr_dyn_new_obj();
+  scr_dyn_obj_set(entry, "thisArg", 7, scr_dyn_retain(receiver));
+  scr_dyn_obj_set(entry, "arguments", 9, recorded);
+  scr_dyn_release(scr_dyn_freeze_data(entry));
+  scr_dyn_arr_push(c->calls, entry);
+}
+
+static ScrDyn *scr_calltracker_wrap_thunk(ScrClosure *env, ScrDyn *const *args, size_t argc) {
+  ScrDyn *check = scr_box_get_ref(env->caps[0]);
+  ScrDyn *target = scr_box_get_ref(env->caps[1]);
+  ScrDyn *receiver = scr_dyn_this_get();
+  ScrCallTrackerCheck *c = scr_calltracker_check_of(check);
+  if (c != NULL) scr_calltracker_record(c, receiver, args, argc);
+  ScrDyn *result = scr_dyn_retain(scr_dyn_undefined());
+  if (target->kind != SCR_DYN_UNDEF) {
+    scr_dyn_this_push_dyn_once(receiver);
+    result = scr_dyn_call(target, (ScrDyn **)args, argc, "wrapped");
+    scr_dyn_this_pop();
+  }
+  scr_dyn_release(receiver);
+  scr_dyn_release(target);
+  scr_dyn_release(check);
+  return result;
+}
+
+static ScrClosure *scr_calltracker_wrap_closure(ScrDyn *check, const ScrDyn *target) {
+  ScrClosure *env = scr_closure_new((void *)scr_calltracker_wrap_thunk, 2);
+  env->caps[0] = scr_box_new_obj(scr_dyn_retain_v, scr_dyn_release_v, scr_dyn_trace_v);
+  scr_box_set_ref(env->caps[0], scr_dyn_retain(check));
+  env->caps[1] = scr_box_new_obj(scr_dyn_retain_v, scr_dyn_release_v, scr_dyn_trace_v);
+  scr_box_set_ref(env->caps[1],
+                  target != NULL ? scr_dyn_retain((ScrDyn *)target)
+                                 : scr_dyn_retain(scr_dyn_undefined()));
+  return env;
+}
+
+static ScrDyn *scr_calltracker_wrap(ScrDyn *check, const ScrDyn *target, const char *name) {
+  ScrClosure *env = scr_calltracker_wrap_closure(check, target);
+  uint32_t arity = target != NULL && target->kind == SCR_DYN_FUNC ? target->v.fn.arity : 0;
+  return scr_dyn_new_func(env, scr_calltracker_wrap_thunk, arity, "native:assert", name);
+}
+
+static ScrDyn *scr_calltracker_add(ScrCallTracker *t, double expected, ScrStr *name,
+                                  ScrCallTrackerCheck **out) {
+  ScrCallTrackerCheck *c = scr_cyc_alloc(sizeof *c, &scr_calltracker_check_cyc);
+  c->rc = 1;
+  c->expected = expected;
+  c->name = scr_str_retain(name);
+  c->calls = scr_dyn_new_arr();
+  ScrError *stack = scr_error_new(SCR_ERR_ERROR, NULL);
+  c->stack = scr_dyn_from_error(stack);
+  scr_error_release(stack);
+  ScrDyn *box = scr_calltracker_check_box(c);
+  scr_dyn_arr_push(t->checks, box);
+  scr_calltracker_check_release(c);
+  *out = c;
+  return scr_dyn_retain(box);
+}
+
+ScrDyn *scr_assert_calltracker_calls(ScrDyn *tracker, ScrDyn *fn, ScrDyn *exact, ScrArr *extra) {
+  (void)extra;
+  if (scr_process_exiting()) {
+    static const char text[] = "Cannot call function in process exit handler";
+    scr_throw_error_msg_code(SCR_ERR_ERROR, text, sizeof text - 1, "ERR_UNAVAILABLE_DURING_EXIT");
+    return NULL;
+  }
+  ScrCallTracker *t = scr_calltracker_of(tracker);
+  if (t == NULL) return NULL;
+  ScrDyn *target = fn;
+  double expected = 1;
+  if (fn->kind == SCR_DYN_NUM) {
+    target = NULL;
+    expected = fn->v.num;
+    if (!scr_calltracker_expected_number(expected)) return NULL;
+  } else {
+    if (fn->kind == SCR_DYN_UNDEF) target = NULL;
+    if (exact->kind != SCR_DYN_UNDEF) {
+      if (!scr_calltracker_expected(exact, &expected)) return NULL;
+    }
+  }
+  if (target != NULL && target->kind != SCR_DYN_FUNC) {
+    if (target->kind == SCR_DYN_NULL) {
+      static const char text[] = "Cannot read properties of null (reading 'name')";
+      scr_throw_error_msg(SCR_ERR_TYPE, text, sizeof text - 1);
+      return NULL;
+    }
+    if (target->kind == SCR_DYN_STR || target->kind == SCR_DYN_BOOL ||
+        target->kind == SCR_DYN_BIGINT || target->kind == SCR_DYN_SYMBOL) {
+      static const char text[] = "Cannot create proxy with a non-object as target or handler";
+      scr_throw_error_msg(SCR_ERR_TYPE, text, sizeof text - 1);
+      return NULL;
+    }
+  }
+  const char *fn_name =
+      target != NULL && target->kind == SCR_DYN_FUNC && target->v.fn.name != NULL
+          ? target->v.fn.name
+          : "";
+  const char *check_name = fn_name[0] != '\0' ? fn_name : "calls";
+  ScrStr *name_text = scr_str_new(check_name, strlen(check_name));
+  ScrCallTrackerCheck *c = NULL;
+  ScrDyn *box = scr_calltracker_add(t, expected, name_text, &c);
+  scr_str_release(name_text);
+  ScrDyn *wrapper = scr_calltracker_wrap(box, target, fn_name);
+  scr_dyn_release(box);
+  return wrapper;
+}
+
+static ScrCallTrackerCheck *scr_calltracker_captured_check(const ScrDyn *tracked) {
+  if (!tracked || tracked->kind != SCR_DYN_FUNC || tracked->v.fn.clo == NULL) return NULL;
+  ScrClosure *clo = scr_closure_identity(tracked->v.fn.clo);
+  for (int depth = 0; clo != NULL && depth < 2; depth++) {
+    if (clo->fn != (void *)scr_calltracker_wrap_thunk) {
+      if (!(clo->function_kind & SCR_CLOSURE_KIND_CHECKED_ADAPTER) || clo->ncaps < 1) return NULL;
+      ScrDyn *inner = scr_box_get_ref(clo->caps[0]);
+      ScrClosure *next = inner->kind == SCR_DYN_FUNC ? scr_closure_identity(inner->v.fn.clo) : NULL;
+      scr_dyn_release(inner);
+      clo = next;
+      continue;
+    }
+    if (clo->ncaps < 1) return NULL;
+    ScrDyn *check = scr_box_get_ref(clo->caps[0]);
+    ScrCallTrackerCheck *c = scr_calltracker_check_of(check);
+    scr_dyn_release(check);
+    return c;
+  }
+  return NULL;
+}
+
+static ScrCallTrackerCheck *scr_calltracker_lookup(ScrCallTracker *t, const ScrDyn *tracked) {
+  ScrCallTrackerCheck *found = scr_calltracker_captured_check(tracked);
+  if (found == NULL) return NULL;
+  size_t count = (size_t)scr_dyn_arr_len(t->checks);
+  for (size_t i = 0; i < count; i++) {
+    if (scr_calltracker_check_of(t->checks->v.arr.items[i]) == found) return found;
+  }
+  return NULL;
+}
+
+static void scr_calltracker_not_tracked(const ScrDyn *tracked) {
+  ScrStr *inspect = scr_assert_cf_inspect(tracked);
+  ScrJsonBuf b;
+  scr_jb_init(&b);
+  scr_jb_puts(&b, "The argument 'tracked' is not a tracked function. Received ");
+  scr_jb_write(&b, inspect->data, inspect->len);
+  ScrStr *message = scr_jb_finish(&b);
+  scr_str_release(inspect);
+  scr_throw_error_msg_code(SCR_ERR_TYPE, message->data, message->len, "ERR_INVALID_ARG_VALUE");
+  scr_str_release(message);
+}
+
+ScrDyn *scr_assert_calltracker_getCalls(ScrDyn *tracker, ScrDyn *tracked) {
+  ScrCallTracker *t = scr_calltracker_of(tracker);
+  ScrCallTrackerCheck *c = t != NULL ? scr_calltracker_lookup(t, tracked) : NULL;
+  if (c == NULL) {
+    scr_calltracker_not_tracked(tracked);
+    return NULL;
+  }
+  ScrDyn *snapshot = scr_dyn_new_arr();
+  size_t count = (size_t)scr_dyn_arr_len(c->calls);
+  for (size_t i = 0; i < count; i++)
+    scr_dyn_arr_push(snapshot, scr_dyn_retain(c->calls->v.arr.items[i]));
+  ScrDyn *frozen = scr_dyn_freeze_data(snapshot);
+  scr_dyn_release(snapshot);
+  return frozen;
+}
+
+static ScrDyn *scr_calltracker_report_entry(const ScrCallTrackerCheck *c, size_t actual) {
+  char received[48];
+  size_t n = scr_num_received((double)actual, received);
+  char expected[48];
+  size_t m = scr_num_received(c->expected, expected);
+  ScrJsonBuf b;
+  scr_jb_init(&b);
+  scr_jb_puts(&b, "Expected the ");
+  scr_jb_write(&b, c->name->data, c->name->len);
+  scr_jb_puts(&b, " function to be executed ");
+  scr_jb_write(&b, expected, m);
+  scr_jb_puts(&b, " time(s) but was executed ");
+  scr_jb_write(&b, received, n);
+  scr_jb_puts(&b, " time(s).");
+  ScrStr *message = scr_jb_finish(&b);
+  ScrStr *operator_name = scr_str_retain(c->name);
+  ScrDyn *entry = scr_dyn_new_obj();
+  scr_dyn_obj_set(entry, "message", 7, scr_dyn_new_str(message));
+  scr_dyn_obj_set(entry, "actual", 6, scr_dyn_new_num((double)actual));
+  scr_dyn_obj_set(entry, "expected", 8, scr_dyn_new_num(c->expected));
+  scr_dyn_obj_set(entry, "operator", 8, scr_dyn_new_str(operator_name));
+  scr_dyn_obj_set(entry, "stack", 5, scr_dyn_retain(c->stack));
+  scr_str_release(message);
+  scr_str_release(operator_name);
+  return entry;
+}
+
+static ScrDyn *scr_calltracker_report(ScrDyn *tracker) {
+  ScrDyn *report = scr_dyn_new_arr();
+  ScrCallTracker *t = scr_calltracker_of(tracker);
+  if (t == NULL) return report;
+  size_t count = (size_t)scr_dyn_arr_len(t->checks);
+  for (size_t i = 0; i < count; i++) {
+    ScrCallTrackerCheck *c = scr_calltracker_check_of(t->checks->v.arr.items[i]);
+    if (c == NULL) continue;
+    size_t actual = (size_t)scr_dyn_arr_len(c->calls);
+    if ((double)actual == c->expected) continue;
+    scr_dyn_arr_push(report, scr_calltracker_report_entry(c, actual));
+  }
+  return report;
+}
+
+ScrDyn *scr_assert_calltracker_report(ScrDyn *tracker) { return scr_calltracker_report(tracker); }
+
+void scr_assert_calltracker_verify(ScrDyn *tracker) {
+  ScrDyn *report = scr_calltracker_report(tracker);
+  size_t count = (size_t)scr_dyn_arr_len(report);
+  if (count == 0) {
+    scr_dyn_release(report);
+    return;
+  }
+  static const char plural[] = "Functions were not called the expected number of times";
+  ScrStr *message;
+  if (count == 1) {
+    ScrDyn *only = scr_dyn_arr_at(report, 0);
+    message = scr_str_retain(scr_dyn_obj_get(only, "message", 7)->v.str);
+    scr_dyn_release(only);
+  } else {
+    message = scr_str_new(plural, sizeof plural - 1);
+  }
+  ScrError *e = scr_error_new(SCR_ERR_ASSERTION, message);
+  scr_str_release(message);
+  e->name_present = true;
+  scr_error_seed_own_prop("generatedMessage", 16, scr_dyn_new_bool(false));
+  ScrDyn *view = scr_dyn_from_error(e);
+  scr_dyn_release(view);
+  scr_error_set_code(e, "ERR_ASSERTION");
+  scr_error_set_prop(e, "code", 4, scr_assert_dyn_text("ERR_ASSERTION"));
+  scr_error_set_prop(e, "actual", 6, scr_dyn_retain(scr_dyn_undefined()));
+  scr_error_set_prop(e, "expected", 8, scr_dyn_retain(scr_dyn_undefined()));
+  scr_error_set_prop(e, "operator", 8, scr_dyn_retain(scr_dyn_undefined()));
+  char key[24];
+  for (size_t i = 0; i < count; i++) {
+    ScrDyn *entry = scr_dyn_arr_at(report, (double)i);
+    int n = snprintf(key, sizeof key, "message %zu", i);
+    scr_error_set_prop(e, key, (size_t)n, scr_dyn_retain(scr_dyn_obj_get(entry, "message", 7)));
+    n = snprintf(key, sizeof key, "actual %zu", i);
+    scr_error_set_prop(e, key, (size_t)n, scr_dyn_retain(scr_dyn_obj_get(entry, "actual", 6)));
+    n = snprintf(key, sizeof key, "expected %zu", i);
+    scr_error_set_prop(e, key, (size_t)n, scr_dyn_retain(scr_dyn_obj_get(entry, "expected", 8)));
+    n = snprintf(key, sizeof key, "operator %zu", i);
+    scr_error_set_prop(e, key, (size_t)n, scr_dyn_retain(scr_dyn_obj_get(entry, "operator", 8)));
+    n = snprintf(key, sizeof key, "stack trace %zu", i);
+    scr_error_set_prop(e, key, (size_t)n, scr_dyn_retain(scr_dyn_obj_get(entry, "stack", 5)));
+    scr_dyn_release(entry);
+    if (scr_exc_pending()) {
+      scr_dyn_release(report);
+      scr_error_release(e);
+      return;
+    }
+  }
+  scr_error_set_prop(e, "diff", 4, scr_assert_dyn_text("simple"));
+  scr_dyn_release(report);
+  scr_throw_obj(e, &scr_error_retain_v, &scr_error_release_v, scr_error_trace_arg());
+}
+
+static void scr_calltracker_clear(ScrCallTrackerCheck *c) {
+  size_t count = (size_t)scr_dyn_arr_len(c->calls);
+  ScrDyn **items = c->calls->v.arr.items;
+  scr_dyn_arr_set_len(c->calls, 0);
+  for (size_t i = 0; i < count; i++) scr_dyn_release(items[i]);
+}
+
+void scr_assert_calltracker_reset(ScrDyn *tracker, ScrDyn *tracked) {
+  ScrCallTracker *t = scr_calltracker_of(tracker);
+  if (t == NULL) return;
+  size_t count = (size_t)scr_dyn_arr_len(t->checks);
+  if (tracked != NULL && tracked->kind != SCR_DYN_UNDEF) {
+    ScrCallTrackerCheck *c = scr_calltracker_lookup(t, tracked);
+    if (c == NULL) {
+      scr_calltracker_not_tracked(tracked);
+      return;
+    }
+    scr_calltracker_clear(c);
+    return;
+  }
+  for (size_t i = 0; i < count; i++) {
+    ScrCallTrackerCheck *c = scr_calltracker_check_of(t->checks->v.arr.items[i]);
+    if (c != NULL) scr_calltracker_clear(c);
+  }
+}
+
+static ScrDyn *scr_calltracker_not_a_function(const char *what) {
+  ScrJsonBuf b;
+  scr_jb_init(&b);
+  scr_jb_puts(&b, what);
+  scr_jb_puts(&b, " is not a function");
+  scr_throw_error(SCR_ERR_TYPE, scr_jb_finish(&b));
+  return NULL;
+}
+
+static ScrDyn *scr_calltracker_arg(ScrDyn *const *args, size_t argc, size_t index) {
+  if (index >= argc) return scr_dyn_retain(scr_dyn_undefined());
+  return scr_dyn_retain(args[index]);
+}
+
+static ScrDyn *scr_calltracker_invoke(void *h, ScrDyn *self, const char *method,
+                                      ScrDyn *const *args, size_t argc, const char *what) {
+  (void)h;
+  if (strcmp(method, "calls") == 0) {
+    ScrDyn *fn = scr_calltracker_arg(args, argc, 0);
+    ScrDyn *exact = scr_calltracker_arg(args, argc, 1);
+    ScrDyn *result = scr_assert_calltracker_calls(self, fn, exact, NULL);
+    scr_dyn_release(fn);
+    scr_dyn_release(exact);
+    return result;
+  }
+  if (strcmp(method, "getCalls") == 0) {
+    ScrDyn *tracked = scr_calltracker_arg(args, argc, 0);
+    ScrDyn *result = scr_assert_calltracker_getCalls(self, tracked);
+    scr_dyn_release(tracked);
+    return result;
+  }
+  if (strcmp(method, "report") == 0) return scr_assert_calltracker_report(self);
+  if (strcmp(method, "verify") == 0) {
+    scr_assert_calltracker_verify(self);
+    return scr_dyn_retain(scr_dyn_undefined());
+  }
+  if (strcmp(method, "reset") == 0) {
+    ScrDyn *tracked = scr_calltracker_arg(args, argc, 0);
+    scr_assert_calltracker_reset(self, tracked);
+    scr_dyn_release(tracked);
+    return scr_dyn_retain(scr_dyn_undefined());
+  }
+  return scr_calltracker_not_a_function(what);
+}
+
+/* DEP0173's fourth argument, and the callable a plain call refuses. */
+static ScrDyn *scr_calltracker_ctor_refuse(ScrClosure *env, ScrDyn *const *args, size_t argc) {
+  (void)env;
+  (void)args;
+  (void)argc;
+  static const char message[] = "Class constructor CallTracker cannot be invoked without 'new'";
+  scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
+  return NULL;
+}
+
+/* `new` reaches this entry through the box's construct thunk, never the call
+ * thunk, so a call that binds a receiver of the same prototype still throws. */
+static ScrDyn *scr_calltracker_ctor_construct(ScrClosure *env, ScrDyn *const *args, size_t argc) {
+  (void)env;
+  (void)args;
+  (void)argc;
+  return scr_assert_calltracker_new();
+}
+
+ScrDyn *scr_assert_calltracker_ctor(void) {
+  scr_dyn_handle_install(SCR_DYNH_CALL_TRACKER, &scr_calltracker_ops);
+  ScrClosure *env = scr_closure_new(NULL, 0);
+  env->function_kind = SCR_CLOSURE_KIND_OWN_PROTOTYPE;
+  ScrDyn *box = scr_dyn_new_func(env, scr_calltracker_ctor_refuse, 0, "native:assert", "deprecated");
+  box->v.fn.construct = scr_calltracker_ctor_construct;
+  ScrDyn *prototype = scr_dyn_fn_get(box, "prototype", 9);
+  scr_dyn_release(prototype);
+  return box;
+}

@@ -203,6 +203,7 @@ import { fenceWebCryptoMember, lowerWebCryptoCall } from "./builtins/webcrypto.j
 import { valueStreamOf, writableStreamOf } from "./builtins/hash-stream.js";
 import { lowerNetAddressCall, lowerNetAddressNew } from "./builtins/net-address.js";
 import { lowerMimeCall, lowerMimeNew } from "./builtins/mime.js";
+import { lowerCallTrackerMethodCall, lowerCallTrackerNew } from "./builtins/calltracker.js";
 import { lowerSqliteCall, lowerSqliteNew } from "./builtins/sqlite.js";
 import { lowerSourceMapNew } from "./builtins/source-map.js";
 import { lowerPerfNew } from "./builtins/performance.js";
@@ -27755,6 +27756,7 @@ export class Lowerer {
       lowerDiffieHellmanCall(this, expr) ??
       lowerNetAddressCall(this, expr) ??
       lowerMimeCall(this, expr) ??
+      lowerCallTrackerMethodCall(this, expr) ??
       lowerSqliteCall(this, expr) ??
       lowerFetchElementMethodCall(this, expr) ??
       lowerDynamicImportCall(this, expr) ??
@@ -28020,6 +28022,7 @@ export class Lowerer {
       lowerBlobNew(this, expr) ??
       lowerNetAddressNew(this, expr) ??
       lowerMimeNew(this, expr) ??
+      lowerCallTrackerNew(this, expr) ??
       lowerSqliteNew(this, expr) ??
       lowerSourceMapNew(this, expr) ??
       lowerPerfNew(this, expr) ??

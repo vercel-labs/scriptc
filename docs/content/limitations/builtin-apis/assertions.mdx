@@ -14,3 +14,9 @@
   `new Assert(options)` compiles when it initializes a `const` with literal `diff`, `strict` and `skipPrototype` options, or none, and the binding is only used to call assertion methods.
   Other instances, such as ones passed as values, destructured, bound with `let`, or built from options that are not a literal, throw `SC2020`.
   With `skipPrototype`, `deepStrictEqual` and `notDeepStrictEqual` compare class instances, and operands of different static types, as checked-dynamic values.
+  The deprecated `new assert.CallTracker()` and its `calls`, `getCalls`, `report`, `reset` and `verify` compile, with the `DEP0173` warning and the `ERR_UNAVAILABLE_DURING_EXIT` refusal in an exit handler.
+  `instanceof assert.CallTracker` throws `SC2020`.
+  A tracker read through a checked-dynamic value answers the five methods, and the constructor a replacement `process.emitWarning` receives as its fourth argument constructs with `new` and refuses a plain call.
+  A `calls` target that is an object but not a function registers, but answers a callable wrapper where Node answers a non-callable proxy; calling either throws a `TypeError`.
+  `Reflect.construct` of that constructor with a distinct `newTarget` throws `SC2020`.
+  On the `AssertionError` that `verify` throws, reading `operator` throws where Node answers `undefined`, because the declarations carry no `undefined` arm for it.

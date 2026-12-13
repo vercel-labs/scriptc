@@ -2635,11 +2635,11 @@ void scr_process_set_emit_warning(ScrDyn *fn) {
 
 /* A runtime-built warning while a replacement is installed: Node's modules
  * call process.emitWarning(message, type, code), so the replacement sees
- * those arguments; nothing is reported. A throw stays pending.
- * `undefined_ctor` adds Node's fourth argument (the deprecation
- * constructor) as undefined, which getDeprecationWarningEmitter's callers
- * pass that way (DEP0203). */
-static void scr_emit_warning_replaced(ScrStr *message, ScrStr *type, ScrStr *code, bool undefined_ctor) {
+ * those arguments; nothing is reported. A throw stays pending. `ctor` is
+ * Node's fourth argument, the deprecation constructor, when the emitter
+ * passes one. */
+static void scr_emit_warning_replaced(ScrStr *message, ScrStr *type, ScrStr *code,
+                                      ScrDyn *ctor) {
   ScrDyn *args[4];
   size_t argc = 0;
   args[argc++] = scr_dyn_new_str(message);
@@ -2647,7 +2647,7 @@ static void scr_emit_warning_replaced(ScrStr *message, ScrStr *type, ScrStr *cod
   args[argc++] = scr_dyn_new_str(type ? type : fallback);
   scr_str_release(fallback);
   if (code) args[argc++] = scr_dyn_new_str(code);
-  if (undefined_ctor) args[argc++] = scr_dyn_retain(scr_dyn_undefined());
+  if (ctor != NULL && argc == 3) args[argc++] = scr_dyn_retain(ctor);
   ScrDyn *r = scr_dyn_call(scr_emit_warning_override, args, argc, "process.emitWarning");
   scr_dyn_release(r);
   for (size_t i = 0; i < argc; i++) scr_dyn_release(args[i]);
@@ -2662,7 +2662,7 @@ static void scr_emit_warning_impl(const char *name, const char *code, ScrStr *me
   if (scr_emit_warning_override != NULL) {
     ScrStr *type_text = scr_str_new(name ? name : "Warning", strlen(name ? name : "Warning"));
     ScrStr *code_text = code ? scr_str_new(code, strlen(code)) : NULL;
-    scr_emit_warning_replaced(message, type_text, code_text, false);
+    scr_emit_warning_replaced(message, type_text, code_text, NULL);
     scr_str_release(type_text);
     scr_str_release(code_text);
     return;
@@ -2730,7 +2730,7 @@ static void scr_warning_defer(ScrDyn *w, void (*fire)(ScrClosure *)) {
   scr_next_tick(c);
 }
 
-static void scr_warning_emit_deferred_impl(ScrDyn *w, bool undefined_ctor) {
+static void scr_warning_emit_deferred_impl(ScrDyn *w, ScrDyn *ctor) {
 #ifdef SCR_WARNING_REPLACE
   if (scr_emit_warning_override != NULL) {
     const ScrDyn *em = scr_dyn_obj_get(w, "message", 7);
@@ -2738,13 +2738,13 @@ static void scr_warning_emit_deferred_impl(ScrDyn *w, bool undefined_ctor) {
     ScrStr *name = scr_warning_name(w);
     ScrStr *message = em && em->kind == SCR_DYN_STR ? scr_str_retain(em->v.str) : scr_str_new("", 0);
     scr_emit_warning_replaced(message, name, ec && ec->kind == SCR_DYN_STR ? ec->v.str : NULL,
-                              undefined_ctor);
+                              ctor);
     scr_str_release(message);
     scr_str_release(name);
     return;
   }
 #else
-  (void)undefined_ctor;
+  (void)ctor;
 #endif
   if (scr_warning_is_deprecation(w)) {
     if (scr_process_deprecation_flag_on(0)) return;
@@ -2756,13 +2756,17 @@ static void scr_warning_emit_deferred_impl(ScrDyn *w, bool undefined_ctor) {
   scr_warning_defer(w, scr_warning_tick);
 }
 
-void scr_warning_emit_deferred(ScrDyn *w) { scr_warning_emit_deferred_impl(w, false); }
+void scr_warning_emit_deferred(ScrDyn *w) { scr_warning_emit_deferred_impl(w, NULL); }
 
 /* The same, for a deprecation Node emits through getDeprecationWarningEmitter:
  * a replacement sees its fourth argument (the deprecation constructor) as
  * undefined. */
 void scr_warning_emit_deferred_undefined_ctor(ScrDyn *w) {
-  scr_warning_emit_deferred_impl(w, true);
+  scr_warning_emit_deferred_impl(w, (ScrDyn *)scr_dyn_undefined());
+}
+
+void scr_warning_emit_deferred_ctor(ScrDyn *w, ScrDyn *ctor) {
+  scr_warning_emit_deferred_impl(w, ctor);
 }
 
 static SCR_TL bool scr_punycode_loaded = false;
@@ -2834,6 +2838,32 @@ void scr_assert_fail_deprecation(void) {
   ScrStr *code = scr_str_new("DEP0094", 7);
   ScrDyn *w = scr_warning_new(message, "DeprecationWarning", code);
   scr_warning_emit_deferred(w);
+  scr_dyn_release(w);
+  scr_str_release(code);
+  scr_str_release(message);
+}
+
+/* DEP0173 for the first assert.CallTracker construction, whose constructor
+ * argument comes from the gated assert unit through a weak reference, since
+ * an assert-free program links this unit alone. */
+extern ScrDyn *scr_assert_calltracker_ctor(void) __attribute__((weak));
+
+void scr_assert_calltracker_deprecation(void) {
+  if (scr_process_deprecation_flag_on(0)) return;
+  static SCR_TL bool warned = false;
+  if (warned) return;
+  warned = true;
+  static const char text[] = "assert.CallTracker is deprecated.";
+  ScrStr *message = scr_str_new(text, sizeof text - 1);
+  ScrStr *code = scr_str_new("DEP0173", 7);
+  ScrDyn *w = scr_warning_new(message, "DeprecationWarning", code);
+  ScrDyn *ctor = scr_assert_calltracker_ctor != NULL ? scr_assert_calltracker_ctor() : NULL;
+  if (ctor != NULL) {
+    scr_warning_emit_deferred_ctor(w, ctor);
+    scr_dyn_release(ctor);
+  } else {
+    scr_warning_emit_deferred(w);
+  }
   scr_dyn_release(w);
   scr_str_release(code);
   scr_str_release(message);

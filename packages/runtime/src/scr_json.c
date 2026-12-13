@@ -12920,6 +12920,8 @@ ScrDyn *scr_dyn_construct(const ScrDyn *callee, const ScrDyn *args, const ScrStr
   if (callee->kind != SCR_DYN_FUNC || callee->v.fn.class_obj ||
       (scr_closure_identity(callee->v.fn.clo)->function_kind & SCR_CLOSURE_KIND_MASK) != SCR_CLOSURE_KIND_OWN_PROTOTYPE)
     return scr_bytes_construct(callee, args, what);
+  if (callee->v.fn.construct != NULL)
+    return callee->v.fn.construct(callee->v.fn.clo, args->v.arr.items, args->v.arr.len);
   ScrDyn *prototype = scr_dyn_fn_get(callee, "prototype", 9);
   if (!prototype) return NULL;
   ScrDyn *receiver = scr_iterator_object(prototype) ? scr_dyn_obj_create(prototype) : scr_dyn_new_obj();
@@ -27055,6 +27057,7 @@ static void scr_dyn_not_constructor(const ScrDyn *value) {
 static ScrDyn *scr_dyn_reflect_construct_with(const ScrDyn *target, const ScrDyn *args,
                                                const ScrDyn *new_target, const ScrStr *named) {
   if (target->kind != SCR_DYN_FUNC || target->v.fn.class_obj || target->v.fn.clo == NULL ||
+      target->v.fn.construct != NULL ||
       (scr_closure_identity(target->v.fn.clo)->function_kind & SCR_CLOSURE_KIND_MASK) !=
           SCR_CLOSURE_KIND_OWN_PROTOTYPE) {
     static const char message[] =

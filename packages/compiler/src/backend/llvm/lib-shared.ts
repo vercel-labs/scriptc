@@ -707,6 +707,13 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "assert.ok": "scr_assert_ok",
   "assert.failDeprecated": "scr_assert_deprecated_fail",
   "assert.failDeprecation": "scr_assert_fail_deprecation",
+  "assert.callTrackerNew": "scr_assert_calltracker_new",
+  "assert.callTrackerDeprecation": "scr_assert_calltracker_deprecation",
+  "assert.callTrackerCalls": "scr_assert_calltracker_calls",
+  "assert.callTrackerGetCalls": "scr_assert_calltracker_getCalls",
+  "assert.callTrackerReport": "scr_assert_calltracker_report",
+  "assert.callTrackerVerify": "scr_assert_calltracker_verify",
+  "assert.callTrackerReset": "scr_assert_calltracker_reset",
   "assert.record": "scr_assert_record_dyn",
   "assert.errorNew": "scr_assert_error_new",
   "assert.eqF64": "scr_assert_eq_f64",
@@ -2678,6 +2685,7 @@ export const USES_TIMERS_LIB_FNS = new Set<IrLibFn>([
   // assert.fail's deprecated form reports DEP0094 through the same warning
   // machinery on the first multi-argument call.
   "assert.failDeprecation",
+  "assert.callTrackerDeprecation",
   "buffer.slowBuffer",
   // The wrappers schedule warnings and callbacks on the tick queue.
   "util.deprecate",

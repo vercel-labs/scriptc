@@ -269,6 +269,8 @@ typedef enum {
 #define SCR_DYNH_NEW_TAGS(Y) \
   Y(ASYNC_HOOK) /* async_hooks AsyncHook (scr_async_dyn.c) */ \
   Y(ASYNC_RESOURCE) /* async_hooks AsyncResource (scr_async_dyn.c) */ \
+  Y(CALL_TRACKER) \
+  Y(CALL_TRACKER_CHECK) \
   Y(CHILD_CHANNEL) /* subprocess.channel's Control object (scr_child.c) */ \
   Y(CLOSE_EVENT) /* CloseEvent (scr_event_target.c) */ \
   Y(CLUSTER_WORKER) /* node:cluster worker handle (scr_cluster.c) */ \
@@ -697,8 +699,10 @@ struct ScrDyn {
     /* SCR_DYN_FUNC: the boxed closure (owned) + its call descriptor. `sig`
      * and `name` are static compiler-emitted literals (never freed); name
      * may be NULL (anonymous — inspect prints [Function (anonymous)]).
-     * The dyn→closure ownership edge is traced by the cycle collector. */
-    struct { ScrClosure *clo; ScrDynThunk thunk; const char *sig; const char *name; uint32_t arity; ScrClassObj *class_obj; ScrDynMessageListener message; ScrDynJsEntry js; } fn;
+     * The dyn→closure ownership edge is traced by the cycle collector.
+     * `construct` answers a class-like value's instance under `new`, whose
+     * call thunk refuses. */
+    struct { ScrClosure *clo; ScrDynThunk thunk; const char *sig; const char *name; uint32_t arity; ScrClassObj *class_obj; ScrDynMessageListener message; ScrDynJsEntry js; ScrDynThunk construct; } fn;
     /* Native handles normally keep conservative ownership edges. Sets
      * backed by cycle-capable maps expose their edge to the collector.
      * Cache that allocation property: during collection the map may be

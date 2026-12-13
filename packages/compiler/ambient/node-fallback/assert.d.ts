@@ -19,6 +19,36 @@ declare module "assert" {
       code: "ERR_ASSERTION";
       operator: string;
     }
+    /** @deprecated Deprecated */
+    class CallTracker {
+      calls(exact?: number, ...extra: unknown[]): () => void;
+      calls(fn: undefined, exact?: number, ...extra: unknown[]): () => void;
+      calls<Func extends (...args: any[]) => any>(
+        fn: Func,
+        exact?: number,
+        ...extra: unknown[]
+      ): Func;
+      calls<Func extends (...args: any[]) => any>(
+        fn?: Func,
+        exact?: number,
+        ...extra: unknown[]
+      ): Func | (() => void);
+      getCalls(fn: Function): CallTrackerCall[];
+      report(): CallTrackerReportInformation[];
+      reset(fn?: Function): void;
+      verify(): void;
+    }
+    interface CallTrackerCall {
+      thisArg: object;
+      arguments: unknown[];
+    }
+    interface CallTrackerReportInformation {
+      message: string;
+      actual: number;
+      expected: number;
+      operator: string;
+      stack: object;
+    }
     function ok(value: unknown, message?: string | Error): void;
     function strictEqual(actual: unknown, expected: unknown, message?: string | Error): void;
     function notStrictEqual(actual: unknown, expected: unknown, message?: string | Error): void;

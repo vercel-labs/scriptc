@@ -226,3 +226,43 @@ await run("priority", (stream) => {
   stream.respond({ ":status": 200 });
   stream.end("p");
 });
+await run("throwing header getter", (stream, lines) => {
+  const fd = fs.openSync(file, "r");
+  const headers = {
+    ":status": 200,
+    get "x-a"() {
+      lines.push("header getter");
+      throw new Error("header boom");
+    },
+  };
+  stream.respondWithFD(fd, headers);
+  stream.on("close", () => fs.closeSync(fd));
+}, { echoHeaders: true });
+
+await run("throwing respond getter", (stream) => {
+  const headers = {
+    ":status": 200,
+    get "x-a"() {
+      throw new Error("respond boom");
+    },
+  };
+  stream.respond(headers);
+});
+
+await run("throwing trailer getter", (stream, lines) => {
+  stream.respond({ ":status": 200 }, { waitForTrailers: true });
+  stream.on("wantTrailers", () => {
+    const trailers = {
+      get "x-a"() {
+        throw new Error("trailer boom");
+      },
+    };
+    try {
+      stream.sendTrailers(trailers);
+    } catch (error) {
+      lines.push(`trailer throw ${error.message}`);
+      stream.sendTrailers({ "x-ok": "1" });
+    }
+  });
+  stream.end("body");
+}, { echoHeaders: true });

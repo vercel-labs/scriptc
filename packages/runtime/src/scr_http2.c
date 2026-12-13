@@ -5267,6 +5267,13 @@ static void scr_h2_file_call_fire(ScrClosure *cb) {
       scr_str_release(clen);
     }
     owned_pairs = scr_h2_dom_to_pairs(hdrs);
+    if (scr_exc_pending()) {
+      scr_dyn_release(hdrs);
+      if (owns) scr_h2_close_fd(fd);
+      scr_str_utf8_end(owned);
+      scr_h2_file_call_cleanup(c);
+      return;
+    }
     pairs = owned_pairs;
     scr_dyn_release(hdrs);
   } else if (owns && is_file) {
@@ -9126,23 +9133,43 @@ static void scr_h2_dyn_fire_goaway(ScrClosure *cb, double code, double last, Scr
   scr_dyn_release(fn);
 }
 
+static bool scr_h2_dom_headers_like(const ScrDyn *v) {
+  return v->kind == SCR_DYN_OBJ || v->kind == SCR_DYN_PROXY || v->kind == SCR_DYN_TYPED_REF;
+}
+
 /* Flatten a dyn headers object into the flat pairs array (numbers via
  * String(n); the :status/:method/... pseudo-headers pass through). */
 static ScrArr *scr_h2_dom_to_pairs(const ScrDyn *headers) {
-  ScrArr *pairs = scr_arr_new(SCR_ELEM_STR, scr_dyn_obj_count(headers) * 2);
-  for (size_t i = 0; i < scr_dyn_obj_count(headers); i++) {
-    ScrDynProp e = scr_dyn_obj_prop_at(headers, i);
-    if (!e.enumerable) continue;
-    ScrDyn *owned = e.accessor ? scr_dyn_option_read(headers, e.key, e.key_len) : NULL;
-    if (e.accessor && owned == NULL) {
+  ScrDyn *view = NULL;
+  if (headers->kind == SCR_DYN_TYPED_REF) {
+    view = scr_dyn_typed_ref_materialize((ScrDyn *)headers);
+    if (view == NULL) return NULL;
+    headers = view;
+  }
+  ScrDyn *keys = scr_dyn_obj_keys(headers);
+  if (keys == NULL) {
+    scr_dyn_release(view);
+    return NULL;
+  }
+  size_t nkeys = keys->kind == SCR_DYN_ARR ? keys->v.arr.len : 0;
+  ScrArr *pairs = scr_arr_new(SCR_ELEM_STR, nkeys * 2);
+  for (size_t i = 0; i < nkeys; i++) {
+    const ScrDyn *key = keys->v.arr.items[i];
+    if (key->kind != SCR_DYN_STR) continue;
+    ScrDyn *owned = scr_dyn_obj_read(headers, key->v.str->data, key->v.str->len);
+    if (owned == NULL) {
+      scr_dyn_release(keys);
       scr_arr_release(pairs);
+      scr_dyn_release(view);
       return NULL;
     }
-    const ScrDyn *v = e.accessor ? owned : e.value;
+    const ScrDyn *v = owned;
+    const char *e_key = key->v.str->data;
+    const size_t e_key_len = key->v.str->len;
     ScrStr *vs;
     if (v->kind == SCR_DYN_STR || v->kind == SCR_DYN_NUM) {
       vs = v->kind == SCR_DYN_STR ? scr_str_retain(v->v.str) : scr_f64_to_scrstr(v->v.num);
-      scr_arr_push_ref(pairs, scr_str_new(e.key, e.key_len));
+      scr_arr_push_ref(pairs, scr_str_new(e_key, e_key_len));
       scr_arr_push_ref(pairs, vs);
     } else if (v->kind == SCR_DYN_ARR || v->kind == SCR_DYN_TYPED_REF) {
       /* An array-valued header is one field per element (Node's header
@@ -9157,7 +9184,7 @@ static ScrArr *scr_h2_dom_to_pairs(const ScrDyn *headers) {
           if (item->kind == SCR_DYN_STR) vs = scr_str_retain(item->v.str);
           else if (item->kind == SCR_DYN_NUM) vs = scr_f64_to_scrstr(item->v.num);
           else continue;
-          scr_arr_push_ref(pairs, scr_str_new(e.key, e.key_len));
+          scr_arr_push_ref(pairs, scr_str_new(e_key, e_key_len));
           scr_arr_push_ref(pairs, vs);
         }
       }
@@ -9165,6 +9192,8 @@ static ScrArr *scr_h2_dom_to_pairs(const ScrDyn *headers) {
     } /* undefined/null header: dropped, Node's stance */
     scr_dyn_release(owned);
   }
+  scr_dyn_release(keys);
+  scr_dyn_release(view);
   return pairs;
 }
 
@@ -9313,6 +9342,9 @@ static ScrDyn *scr_h2_dyn_stream_respond_source(ScrH2Stream *st, bool fd_form,
     path = scr_str_retain(source->v.str);
   } else if (source != NULL && source->kind == SCR_DYN_BYTES) {
     path = scr_bytes_string(source->v.bytes, 0, source->v.bytes->len);
+  } else if (source != NULL && scr_dyn_native_url_is(source)) {
+    path = scr_url_to_path(source->v.handle.ptr);
+    if (path == NULL) goto cleanup;
   } else {
     scr_dyn_arg_type_fail("path", "of type string or an instance of Buffer or URL", source);
     goto cleanup;
@@ -9331,6 +9363,11 @@ static ScrDyn *scr_h2_dyn_stream_respond_source(ScrH2Stream *st, bool fd_form,
       pairs = owned;
     }
     if (!scr_h2_source_ready(st, pairs)) {
+      scr_arr_release(owned);
+      goto cleanup;
+    }
+    if (fd_form && check != NULL && check->kind != SCR_DYN_UNDEF &&
+        !scr_bytes_validate_off("fd", fd_value->v.num, 2147483647.0)) {
       scr_arr_release(owned);
       goto cleanup;
     }
@@ -9357,7 +9394,8 @@ static ScrDyn *scr_h2_dynh_stream_invoke(void *h, ScrDyn *self, const char *meth
                                           ScrDyn *const *args, size_t argc, const char *what) {
   ScrH2Stream *st = (ScrH2Stream *)h;
   if (strcmp(method, "respond") == 0) {
-    ScrArr *pairs = argc > 0 && args[0]->kind == SCR_DYN_OBJ ? scr_h2_dom_to_pairs(args[0]) : NULL;
+    ScrArr *pairs = argc > 0 && scr_h2_dom_headers_like(args[0]) ? scr_h2_dom_to_pairs(args[0]) : NULL;
+    if (scr_exc_pending()) return NULL;
     const ScrDyn *opts = argc > 1 ? args[1] : NULL;
     bool end = scr_h2_dyn_end_opt(opts, false);
     bool wait = scr_h2_dyn_bool_opt(opts, "waitForTrailers", false);
@@ -9367,13 +9405,15 @@ static ScrDyn *scr_h2_dynh_stream_invoke(void *h, ScrDyn *self, const char *meth
   }
   if (strcmp(method, "additionalHeaders") == 0) {
     /* the informational block; the argument checks throw Node's errors */
-    ScrArr *pairs = argc > 0 && args[0]->kind == SCR_DYN_OBJ ? scr_h2_dom_to_pairs(args[0]) : NULL;
+    ScrArr *pairs = argc > 0 && scr_h2_dom_headers_like(args[0]) ? scr_h2_dom_to_pairs(args[0]) : NULL;
+    if (scr_exc_pending()) return NULL;
     scr_http2_stream_additional_headers(st, pairs);
     if (pairs) scr_arr_release(pairs);
     return scr_exc_pending() ? NULL : scr_dyn_undefined();
   }
   if (strcmp(method, "sendTrailers") == 0) {
-    ScrArr *pairs = argc > 0 && args[0]->kind == SCR_DYN_OBJ ? scr_h2_dom_to_pairs(args[0]) : NULL;
+    ScrArr *pairs = argc > 0 && scr_h2_dom_headers_like(args[0]) ? scr_h2_dom_to_pairs(args[0]) : NULL;
+    if (scr_exc_pending()) return NULL;
     scr_http2_stream_send_trailers(st, pairs);
     if (pairs) scr_arr_release(pairs);
     return scr_exc_pending() ? NULL : scr_dyn_undefined();
@@ -9533,7 +9573,8 @@ static ScrDyn *scr_h2_dynh_session_invoke(void *h, ScrDyn *self, const char *met
                                            ScrDyn *const *args, size_t argc, const char *what) {
   ScrH2Session *s = (ScrH2Session *)h;
   if (strcmp(method, "request") == 0) {
-    ScrArr *pairs = argc > 0 && args[0]->kind == SCR_DYN_OBJ ? scr_h2_dom_to_pairs(args[0]) : NULL;
+    ScrArr *pairs = argc > 0 && scr_h2_dom_headers_like(args[0]) ? scr_h2_dom_to_pairs(args[0]) : NULL;
+    if (scr_exc_pending()) return NULL;
     double end = -1;
     if (argc > 1 && args[1]->kind == SCR_DYN_OBJ) {
       const ScrDyn *e = scr_dyn_obj_get(args[1], "endStream", 9);

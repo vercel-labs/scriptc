@@ -1893,7 +1893,7 @@ void scr_env_unset_dyn(const ScrDyn *key) {
   scr_str_release(name);
 }
 
-static ScrStr *scr_fs_read_file_core(ScrStr *path, bool env_file, size_t *ascii);
+static ScrStr *scr_fs_read_file_core(ScrStr *path, bool env_file, size_t *ascii, bool check_size);
 
 /* Node's dotenv parser trims ASCII space/tab/newline and removes every CR,
  * including CR inside quoted values. Quoted values can span lines; only
@@ -2106,7 +2106,7 @@ void scr_process_load_env_file(const ScrDyn *value) {
     scr_str_release(path);
     return;
   }
-  ScrStr *content = scr_fs_read_file_core(path, true, NULL);
+  ScrStr *content = scr_fs_read_file_core(path, true, NULL, false);
   scr_str_release(path);
   if (!content) return;
   ScrDyn *entries = scr_env_parse_content(content, false);
@@ -5542,10 +5542,33 @@ static int scr_file_read_all(FILE *stream, int fd, bool text, ScrFileRead *out) 
   return 0;
 }
 
-static ScrStr *scr_fs_read_file_core(ScrStr *path, bool env_file, size_t *ascii) {
+/* Node's kIoMaxLength (2 ** 31 - 1): a whole-file read of a larger regular
+ * file raises ERR_FS_FILE_TOO_LARGE from the descriptor's fstat before any
+ * byte is read, so the file's size is never reserved. */
+bool scr_fs_read_size_ok(int fd) {
+#ifdef _WIN32
+  struct _stat64 st;
+  if (_fstat64(fd, &st) != 0 || !S_ISREG(st.st_mode)) return true;
+#else
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return true;
+#endif
+  double size = (double)st.st_size;
+  if (size <= 2147483647.0) return true;
+  char message[96];
+  int len = snprintf(message, sizeof message, "File size (%.0f) is greater than 2 GiB", size);
+  scr_throw_error_msg_code(SCR_ERR_RANGE, message, (size_t)len, "ERR_FS_FILE_TOO_LARGE");
+  return false;
+}
+
+static ScrStr *scr_fs_read_file_core(ScrStr *path, bool env_file, size_t *ascii, bool check_size) {
   FILE *f = scr_fs_fopen(path, "rb");
   if (!f) {
     scr_fs_throw(errno, "open", path);
+    return NULL;
+  }
+  if (check_size && !scr_fs_read_size_ok(fileno(f))) {
+    fclose(f);
     return NULL;
   }
   ScrFileRead out;
@@ -5572,6 +5595,7 @@ ScrBytes *scr_fs_read_file_bytes(ScrStr *path) {
   if (!scr_fs_path_ok(path, "path")) return NULL;
   FILE *f = scr_fs_fopen(path, "rb");
   if (!f) { scr_fs_throw(errno, "open", path); return NULL; }
+  if (!scr_fs_read_size_ok(fileno(f))) { fclose(f); return NULL; }
   ScrFileRead out;
   int error = scr_file_read_all(f, -1, false, &out);
   fclose(f);
@@ -5583,13 +5607,23 @@ ScrBytes *scr_fs_read_file_bytes(ScrStr *path) {
   return bytes;
 }
 
-/* readFileSync(path, "utf8") and fs.promises.readFile(path, "utf8"): the
- * file is read straight into string storage and decoded in place (Node's
- * Buffer utf8 decode: U+FFFD per malformed subpart, a BOM is kept). */
+/* fs.promises.readFile(path, "utf8"): Node's async read stats the open
+ * descriptor and refuses an oversized regular file before reading, unlike
+ * readFileSync's exact utf8 fast path. */
+ScrStr *scr_fs_read_file_checked(ScrStr *path) {
+  if (!scr_fs_path_ok(path, "path")) return NULL;
+  size_t ascii = 0;
+  ScrStr *raw = scr_fs_read_file_core(path, false, &ascii, true);
+  return raw ? scr_str_adopt_utf8_lossy(raw, ascii) : NULL;
+}
+
+/* readFileSync(path, "utf8"): the file is read straight into string
+ * storage and decoded in place (Node's Buffer utf8 decode: U+FFFD per
+ * malformed subpart, a BOM is kept). */
 ScrStr *scr_fs_read_file(ScrStr *path) {
   if (!scr_fs_path_ok(path, "path")) return NULL;
   size_t ascii = 0;
-  ScrStr *raw = scr_fs_read_file_core(path, false, &ascii);
+  ScrStr *raw = scr_fs_read_file_core(path, false, &ascii, false);
   return raw ? scr_str_adopt_utf8_lossy(raw, ascii) : NULL;
 }
 
@@ -7906,6 +7940,7 @@ ScrStr *scr_fs_read_fd(double fd) {
 }
 
 ScrBytes *scr_fs_read_fd_bytes(double fd) {
+  if (!scr_fs_read_size_ok((int)fd)) return NULL;
   ScrFileRead out;
   int error = scr_file_read_all(NULL, (int)fd, false, &out);
   if (error) { scr_fs_throw_nopath(error, "read"); return NULL; }

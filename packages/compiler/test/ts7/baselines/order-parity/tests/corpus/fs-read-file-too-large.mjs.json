@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/fs-read-file-too-large.mjs"
+ ],
+ "diags": []
+}

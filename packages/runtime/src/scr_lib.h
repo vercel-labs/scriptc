@@ -554,6 +554,13 @@ void scr_net_set_default_autosel(const ScrDyn *value);
  * checks. scr_fs_exists mirrors Node's existsSync: errors become false,
  * never a throw. */
 ScrStr *scr_fs_read_file(ScrStr *path);
+/* fs.promises.readFile's text form: the same read with Node's
+ * ERR_FS_FILE_TOO_LARGE guard over an oversized regular file. */
+ScrStr *scr_fs_read_file_checked(ScrStr *path);
+/* Node's kIoMaxLength guard for a whole-file read: false with
+ * ERR_FS_FILE_TOO_LARGE pending when the descriptor's regular file is
+ * larger. */
+bool scr_fs_read_size_ok(int fd);
 /* realpath(3) (+1 fresh); failures throw with Node's realpathSync
  * spelling (syscall "lstat"). */
 ScrStr *scr_fs_realpath(ScrStr *path);

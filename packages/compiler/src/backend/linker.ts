@@ -18,6 +18,7 @@ import {
   staticLinkFailureNote,
   staticLinkMapArgs,
   type NativeTargetPlatform,
+  type NativeTargetSpec,
 } from "./targets.js";
 import { nativeArtifactDependenciesStillMatch } from "./native/artifact-stamps.js";
 import { parseLinkTraceFiles } from "./native/linker-fingerprint.js";
@@ -46,12 +47,112 @@ const execFileAsync = promisify(execFile);
 
 /** The linker (or linker driver) is independent from SCRIPTC_CC.  A plain
  * `clang` is the initial macOS driver because it locates the selected SDK and
- * CRT inputs; it receives only objects and archives on this route. */
+ * CRT inputs; it receives only objects and archives on this route. A host
+ * without that driver links with its own C compiler instead (see
+ * selectPlatformLinker). */
 export function resolvePlatformLinker(
   env: NodeJS.ProcessEnv = process.env,
   defaultLinker: string = "clang",
 ): string {
   return env["SCRIPTC_LINKER"] || defaultLinker;
+}
+
+/** The host target's own triple, the ABI a host C compiler links. A host
+ * without clang links its own Linux target with gcc or cc, and no other
+ * target: a GCC driver has no `-target` and cannot cross-compile. */
+export function hostNativeLinkerTriple(
+  platform: string = process.platform,
+  arch: string = process.arch,
+): string | null {
+  if (platform !== "linux") return null;
+  if (arch === "x64") return "x86_64-unknown-linux-gnu";
+  if (arch === "arm64") return "aarch64-unknown-linux-gnu";
+  return null;
+}
+
+/** Whether `linker` is a host C compiler's driver (GCC, or a `cc` that stands
+ * for it), by the file name the driver is spelled with. Only these drivers
+ * are offered as the fallback below, and only they need a link line without
+ * `-target`. A driver under another name is not assumed to reject it. */
+function isHostCCompilerDriver(linker: string): boolean {
+  const name = basename(linker.replace(/\\/g, "/")).replace(/\.exe$/i, "");
+  return /^(?:(?:[a-z0-9_]+-)*gcc(?:-[0-9][0-9.]*)?|cc|c\+\+|g\+\+)$/.test(name);
+}
+
+/** Driver spellings a native link may try, in order: the target's own driver,
+ * then the host C compiler named by CC, cc, and gcc. A slim Linux image ships
+ * build-essential without clang, and the GCC driver takes the same object,
+ * archive and `-Wl,` inputs the target's driver does. */
+export function platformLinkerCandidates(
+  env: NodeJS.ProcessEnv = process.env,
+  defaultLinker: string = "clang",
+): string[] {
+  const candidates = [defaultLinker];
+  if (defaultLinker === "clang") {
+    // A CC value that carries arguments ("ccache gcc") is not one driver
+    // spelling, and a link invocation cannot apply them, so it is skipped
+    // rather than run as a program of its own.
+    const cc = env["CC"]?.trim();
+    if (cc !== undefined && cc !== "" && !/\s/.test(cc)) candidates.push(cc);
+    candidates.push("cc", "gcc");
+  }
+  return [...new Set(candidates)];
+}
+
+/** A resolved driver and whether it is the host's C compiler standing in for
+ * the target's own driver. */
+export interface PlatformLinkerSelection {
+  /** The driver spelling to spawn. */
+  readonly linker: string;
+  /** The host C compiler links this host's own target: its link line carries
+   * no `-target` pair. False for a driver that takes the target triple. */
+  readonly nativeHostDriver: boolean;
+}
+
+/** The driver a native link runs. A resolved driver is preferred in the order
+ * platformLinkerCandidates gives; when none resolves, the target's own driver
+ * spelling is returned so the spawn names the driver to install. */
+export function selectPlatformLinker(
+  env: NodeJS.ProcessEnv = process.env,
+  target: {
+    readonly platform: string;
+    readonly defaultLinker: string;
+    readonly linkerTargetTriple: string;
+  },
+  hostTriple: string | null = hostNativeLinkerTriple(),
+): PlatformLinkerSelection {
+  const explicit = env["SCRIPTC_LINKER"];
+  if (explicit !== undefined && explicit !== "")
+    return { linker: explicit, nativeHostDriver: false };
+  for (const candidate of platformLinkerCandidates(env, target.defaultLinker)) {
+    if (resolvePlatformLinkerProgram(env, candidate) === null) continue;
+    const nativeHostDriver = isHostCCompilerDriver(candidate);
+    // A host C compiler links the host's own target only. With any other
+    // target the link keeps the missing-driver error, which names the driver
+    // the target actually needs.
+    if (nativeHostDriver && hostTriple !== target.linkerTargetTriple) continue;
+    return { linker: candidate, nativeHostDriver };
+  }
+  return { linker: target.defaultLinker, nativeHostDriver: false };
+}
+
+/** A link line without the clang-only `-target <triple>` pairs. A host C
+ * compiler links its own target and has no such option, so the pair is
+ * dropped rather than passed on. */
+export function driverArgsWithoutTarget(args: readonly string[]): string[] {
+  const kept: string[] = [];
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (arg === undefined) return kept;
+    if (arg === "-target" || arg === "--target") {
+      // The triple that follows is the option's value.
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("-target=") || arg.startsWith("--target=")) continue;
+    kept.push(arg);
+  }
+  return kept;
 }
 
 /** A linker spelling resolved the way process spawning resolves it, with the
@@ -156,35 +257,55 @@ async function defaultLinkerIdentity(linker: string, env: NodeJS.ProcessEnv): Pr
  * only the helper-produced program object and runtime-pack artifacts. */
 export async function executableLinkerEnvironmentFingerprint(
   env: NodeJS.ProcessEnv = process.env,
-  defaultLinker: string = "clang",
+  target: Pick<NativeTargetSpec, "platform" | "defaultLinker" | "linkerTargetTriple"> | null = null,
 ): Promise<string> {
-  const linker = resolvePlatformLinker(env, defaultLinker);
+  // The driver the link runs, with the host C compiler fallback: a host
+  // without clang links with gcc, and the fingerprint must follow that
+  // driver's own file rather than a clang that is not there.
+  const selection = selectPlatformLinker(
+    env,
+    target ?? {
+      platform: process.platform,
+      defaultLinker: "clang",
+      linkerTargetTriple: hostNativeLinkerTriple() ?? "",
+    },
+  );
+  const linker = selection.linker;
   const linkerIdentity = platformLinkerIdentity(env, linker);
   let effectiveDriverIdentity: string;
-  try {
-    const selected = await execFileAsync(linker, ["-print-prog-name=clang"], {
-      env,
-      maxBuffer: 16 * 1024 * 1024,
-    });
-    const selectedDriver = selected.stdout.trim();
-    if (selectedDriver === "") throw new Error("linker driver reported no effective clang");
-    effectiveDriverIdentity = platformLinkerIdentity(env, selectedDriver);
-  } catch {
-    // A driver that cannot expose its effective clang may still link correctly,
-    // but the trusted default cannot safely address an existing early
-    // executable entry. Explicit drivers never publish complete executables,
-    // so their own file identity remains a sufficient stable partial-cache key.
-    effectiveDriverIdentity =
-      env["SCRIPTC_LINKER"] === undefined
-        ? `<unavailable:${linker}:${randomUUID()}>`
-        : `<unavailable:${linker}>`;
+  if (selection.nativeHostDriver) {
+    // A host C compiler has no `-print-prog-name=clang`: it is the driver,
+    // and the link depends on nothing beyond the file it runs from.
+    effectiveDriverIdentity = linkerIdentity;
+  } else {
+    try {
+      const selected = await execFileAsync(linker, ["-print-prog-name=clang"], {
+        env,
+        maxBuffer: 16 * 1024 * 1024,
+      });
+      const selectedDriver = selected.stdout.trim();
+      if (selectedDriver === "") throw new Error("linker driver reported no effective clang");
+      effectiveDriverIdentity = platformLinkerIdentity(env, selectedDriver);
+    } catch {
+      // A driver that cannot expose its effective clang may still link correctly,
+      // but the trusted default cannot safely address an existing early
+      // executable entry. Explicit drivers never publish complete executables,
+      // so their own file identity remains a sufficient stable partial-cache key.
+      effectiveDriverIdentity =
+        env["SCRIPTC_LINKER"] === undefined
+          ? `<unavailable:${linker}:${randomUUID()}>`
+          : `<unavailable:${linker}>`;
+    }
   }
   // `-fuse-ld=lld` is chosen from the files around the driver, not from the
   // environment: an ld.lld appearing or disappearing changes the link line
   // while PATH and the driver file stay the same. Without lld the driver runs
   // the linker program it reports, and that program is resolved on PATH at
   // link time, so its own identity is recorded as well.
-  const lldFile = process.platform === "linux" ? resolvedLldFile(linker, env) : null;
+  const lldFile =
+    process.platform === "linux" && !selection.nativeHostDriver
+      ? resolvedLldFile(linker, env)
+      : null;
   const lldIdentity = process.platform === "linux" ? (lldFile ?? "<no-ld.lld>") : "<not-linux>";
   const defaultLinkerLinkIdentity =
     process.platform !== "linux"
@@ -395,7 +516,7 @@ export function missingLinkDriverMessage(
         ? 'macOS targets link with the clang in Apple\'s Command Line Tools: install them with "xcode-select --install".'
         : platform === "win32"
           ? "Windows targets link with clang from the LLVM release: download it from https://releases.llvm.org and put clang.exe on PATH."
-          : 'Linux targets link with clang: install it with the distribution\'s package manager, for example "apt install clang".';
+          : 'Linux targets link with clang, or with the host C compiler named by CC, cc or gcc when clang is absent: install clang with the distribution\'s package manager, for example "apt install clang".';
   else guidance = `Install ${driver} and put it on PATH.`;
   return (
     `cannot run the link driver "${linker}": the host has no ${driver} executable.\n` +
@@ -509,8 +630,17 @@ export async function linkNativeExecutable(
     onArtifactReady?: (artifact: ValidatedNativeArtifact) => Promise<void>;
   } = {},
 ): Promise<void> {
-  const explicitLinker = options.linker ?? process.env["SCRIPTC_LINKER"];
-  const linker = explicitLinker ?? plan.target.defaultLinker;
+  const selected = options.linker ?? process.env["SCRIPTC_LINKER"];
+  const explicitLinker = selected === "" ? undefined : selected;
+  // Without a caller-chosen driver the target's own driver is tried first,
+  // then the host C compiler: a Linux image with gcc and no clang links its
+  // own target instead of failing with a driver it cannot start.
+  const fallback =
+    explicitLinker === undefined ? selectPlatformLinker(process.env, plan.target) : null;
+  const linker = explicitLinker ?? fallback?.linker ?? plan.target.defaultLinker;
+  // The host C compiler links its own target, so the target-only `-target`
+  // pair leaves the link line it gets.
+  const nativeHostDriver = fallback?.nativeHostDriver === true;
   // ld64 derives an ad-hoc signature identifier from the output basename.
   // Keep that basename caller-visible while a private sibling directory gives
   // the link its own inode and preserves an atomic same-filesystem install.
@@ -525,8 +655,13 @@ export async function linkNativeExecutable(
   try {
     const staged = await stageRuntimePackArtifacts(plan.runtimePack);
     stagedRoot = staged.root;
-    // Linux links with lld when the default driver finds it.
-    const lld = explicitLinker === undefined ? lldLinkerArgs(plan.target.platform, linker) : [];
+    // Linux links with lld when the default driver finds it. A host C
+    // compiler fallback does not select lld: -fuse-ld=lld is the clang
+    // driver's option, and that driver is the one this host lacks.
+    const lld =
+      explicitLinker === undefined && !nativeHostDriver
+        ? lldLinkerArgs(plan.target.platform, linker)
+        : [];
     const zig = explicitLinker === undefined && plan.target.defaultLinker === "zig";
     const startupOrder = await startupOrderingFile(plan, privateOutRoot);
     // Zig targets link through Zig's own lld and never take the driver's
@@ -551,7 +686,7 @@ export async function linkNativeExecutable(
             ]
           : []),
         ...hugeTextLinkerArgs(plan.hugeText === true, (withLld && lld.length !== 0) || zig),
-        ...plan.driverFlags,
+        ...(nativeHostDriver ? driverArgsWithoutTarget(plan.driverFlags) : plan.driverFlags),
         // The map is beside the output for the same reason the output moves:
         // both describe one link, and this call reads the map it wrote.
         ...staticLinkMapArgs(plan.target, plan.staticLink === true, map),

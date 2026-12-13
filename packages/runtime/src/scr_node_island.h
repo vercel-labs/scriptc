@@ -374,6 +374,11 @@ void scr_ni_stop(void);
 bool scr_ni_value_out(ScrDyn *v, struct ScrNodeValue *out); /* NI-4's into-V8 conversion */
 ScrDyn *scr_ni_value_in(const struct ScrNodeValue *v);      /* +1 */
 ScrDyn *scr_ni_arg_in(const struct ScrNodeValue *v); /* +1; island Errors as their ScrError */
+/* Leaves a thrown island value pending as the runtime's exception: an
+ * island Error becomes the native error of its nearest class (a native
+ * catch sees instanceof, name, message, stack and code), anything else the
+ * value itself. Borrows `v` for the call. */
+void scr_ni_throw_value_in(const struct ScrNodeValue *v);
 bool scr_ni_exportable(const ScrDyn *v);
 void scr_ni_export_out(ScrDyn *v, struct ScrNodeValue *out);
 uint32_t scr_ni_export_id(ScrDyn *v); /* the export id of `v` (borrowed), minted on first crossing */
@@ -402,6 +407,14 @@ void scr_ni_host_export_release(uint32_t id);
 void scr_node_island_share(ScrStr *path, ScrStr *exports, ScrDyn *accessor);
 ScrDyn *scr_node_island_shared_tdz(void);
 ScrDyn *scr_node_island_class_methods_of(ScrDyn *cls, ScrDyn *builder, ScrDyn *ctor);
+/* Whether the class value `cls` registered with the island runtime (it has
+ * crossed into island code, or is about to): a Symbol.hasInstance hook
+ * added to such a class afterwards would be replaced by the island
+ * representative's own hierarchy check. */
+bool scr_ni_class_crossed(const ScrDyn *cls);
+/* The same check for the units every program links (scr_json.c reads it;
+ * NULL when no island unit is linked). */
+extern bool (*scr_ni_class_crossed_hook)(const ScrDyn *cls);
 void scr_ni_shared_refresh(void);
 void scr_ni_exports_release_all(void); /* at exit, after Node stopped */
 void *scr_ni_value_out_begin(ScrDyn *v, struct ScrNodeValue *out, bool *ok);

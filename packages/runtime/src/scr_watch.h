@@ -30,10 +30,11 @@ void scr_watcher_release_v(void *p);
 /* fs.watch(path, listener?) — path borrowed, the callback (nullable)
  * MOVES. Opens the path NOW and THROWS Node's fs error when it cannot
  * ("ENOENT: ..., watch 'x'" — the polling-fallback catch shape). A
- * CHANGE listener that reads the filename (wants_name) on a macOS
- * directory watch has no lowering yet and THROWS [SC2020]. `persistent`
- * (Node's default true) is the watcher's initial loop liveness: a false
- * one does not keep the process alive, and ref()/unref() move it. +1. */
+ * CHANGE listener that reads the filename (wants_name) is served on every
+ * platform and watch kind: the entry's name relative to the watched root.
+ * `persistent` (Node's default true) is the watcher's initial loop
+ * liveness: a false one does not keep the process alive, and
+ * ref()/unref() move it. +1. */
 ScrWatcher *scr_fs_watch(ScrStr *path, ScrClosure *cb, ScrWatchFn fn, bool wants_name,
                          bool persistent, bool recursive);
 void scr_watcher_close(ScrWatcher *w); /* idempotent */
@@ -43,8 +44,7 @@ void scr_watcher_ref(ScrWatcher *w);
 void scr_watcher_unref(ScrWatcher *w);
 /* watcher.on/once/addListener/prependListener(event, listener): cb MOVES
  * in. On a closed watcher the listener is released at once (it can never
- * run). Directory watches on macOS cannot name entries (slice F3), so a
- * CHANGE listener that reads the filename (wants_name) THROWS there. */
+ * run). */
 void scr_watcher_on(ScrWatcher *w, double event, ScrClosure *cb, void *fn, bool once, bool prepend,
                     bool wants_name);
 /* watcher.off/removeListener(event, listener): removes the most recently

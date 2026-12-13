@@ -1502,9 +1502,9 @@ function watchListenerArity(lowerer: Lowerer, cb: IrExpr): 0 | 1 | 2 | null {
  * shape). The listener fires with "rename"/"change" and takes zero
  * parameters, the eventType string, or (eventType, filename: string |
  * null) — the filename is the entry name on a directory watch and the
- * watched file's basename otherwise (Linux inotify names both; a
- * non-recursive macOS directory watch does not pass the entry name
- * through yet). The options record follows the options-record
+ * watched file's basename otherwise (Linux inotify and the macOS FSEvents
+ * arm name both, the directory entry relative to the watched root). The
+ * options record follows the options-record
  * stance: persistent (default true) is the watcher's loop liveness and is
  * passed through, recursive is a run-time truthiness read the platform
  * backends honor (a directory subtree on Linux and Windows, the FSEvents

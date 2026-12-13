@@ -24,6 +24,8 @@ test.skipIf(process.platform === "win32")(
         "-DSCR_CYC_TESTING",
         // The object model owns the handle-props hooks (scr_json.c).
         "-DSCR_JS_OBJECT_MODEL",
+        // The cleanup test hook.
+        "-DSCR_HANDLE_PROPS_TEST",
         "-ffunction-sections",
         "-fdata-sections",
         "-I",

@@ -653,19 +653,18 @@ export function selectRuntimePackArtifacts(
       `runtime pack has no ${key} flavor; reinstall the matching runtime package`,
       "invalid",
     );
-  // Intl needs the ICU objects only the host-flavored packs carry (ICU is
-  // C++, so a pack builds it with Zig's C++ driver for its own glibc target);
-  // say so instead of linking a program whose scr_intl.c references would go
-  // undefined. Only linux-x64-gnu builds ICU today, so name the capability
-  // and the pack that provides it rather than telling the user to reinstall.
+  // Intl wants a pack that can answer it: one that links the ICU objects it
+  // builds (linux-x64-gnu), or one whose host carries ICU and the pack's data
+  // (macos-arm64). Say so instead of linking a program whose scr_intl.c
+  // references would go undefined.
   if (
     features.intl === true &&
     !selectedFlavor.runtime_units.some((unit) => unit.source === "scr_intl.c")
   )
     throw new RuntimePackError(
-      `the ${manifest.target.name} runtime pack has no Intl support: it ships no ICU objects, and only the linux-x64-gnu runtime pack (@scriptc/runtime-linux-x64-gnu) provides Intl`,
+      `the ${manifest.target.name} runtime pack has no Intl support: it carries no ICU, and only the linux-x64-gnu and macos-arm64 packs (@scriptc/runtime-linux-x64-gnu, @scriptc/runtime-darwin-arm64) provide Intl`,
       "unsupported",
-      `ICU is C++, and only the linux-x64-gnu pack builds it. Intl is reached here through the import graph (possibly a dependency's), not necessarily at this site: build for x86_64-linux-gnu with @scriptc/runtime-linux-x64-gnu, or remove the Intl use from the program's graph. scriptc coverage lists the Intl members a program reaches.`,
+      `Intl needs an ICU the pack can reach: linux-x64-gnu builds it into the pack, macos-arm64 uses the one macOS ships with the pack's own data file. Windows' system ICU is an older release than Node's, so Intl there stays a refusal. Intl is reached here through the import graph (possibly a dependency's), not necessarily at this site: build for x86_64-linux-gnu or arm64-macos with the matching runtime package, or remove the Intl use from the program's graph. scriptc coverage lists the Intl members a program reaches.`,
     );
   return {
     features,

@@ -865,12 +865,6 @@
  },
  {
   "file": "scr_http2.c",
-  "function": "scr_http2_perform_server_handshake_opts",
-  "message": "http2 maxSessionMemory is not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_http2.c",
   "function": "scr_h2_settings_validate",
   "message": "HTTP/2 customSettings are not supported yet",
   "code": "SC2020"
@@ -1221,6 +1215,12 @@
   "file": "scr_json.c",
   "function": "scr_iterator_read",
   "message": "Reading this native iterator result has no lowering",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_json.c",
+  "function": "scr_dyn_define_symbol",
+  "message": "scriptc: a class with a Symbol.hasInstance hook cannot cross into a Node island",
   "code": "SC2020"
  },
  {
@@ -1651,6 +1651,12 @@
  },
  {
   "file": "scr_node_island_export.c",
+  "function": "scr_node_island_class_methods_of",
+  "message": "scriptc: a class with a Symbol.hasInstance hook cannot cross into a Node island",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_node_island_export.c",
   "function": "scr_ni_host_shared_get",
   "message": "scriptc: an array exported by a shared module cannot cross into a Node island yet",
   "code": "SC8010"
@@ -1969,6 +1975,12 @@
  },
  {
   "file": "scr_tls.c",
+  "function": "scr_https_request_dyn",
+  "message": "a version range with neither TLSv1.2 nor TLSv1.3 has no lowering",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_tls.c",
   "function": "scr_tls_pem_from_dyn",
   "message": " has no static lowering — pass PEM material (a string or a Buffer)",
   "code": "SC2020"
@@ -2139,12 +2151,6 @@
   "file": "scr_wasm.c",
   "function": "scr_wasm_absent",
   "message": "WebAssembly.Memory(): shared memories are not supported yet (scriptc does not translate WebAssembly threads; see https://scriptc.dev/limitations)",
-  "code": "SC2020"
- },
- {
-  "file": "scr_watch.c",
-  "function": "scr_watch_refuse_dir_names",
-  "message": "fs.watch of a directory with a listener that reads the filename has no lowering on macOS yet [SC2020]",
   "code": "SC2020"
  },
  {
@@ -2406,6 +2412,12 @@
   "code": "SC2020"
  },
  {
+  "file": "scr_intl.c",
+  "function": "scr_intl_no_library",
+  "message": "scriptc: this macOS cannot provide the ICU the Intl runtime needs: ",
+  "code": "SC2020"
+ },
+ {
   "file": "scr_json.c",
   "function": "scr_array_ctor_call",
   "message": "Checked array construction exceeds the native allocation limit",
@@ -2553,6 +2565,12 @@
   "file": "scr_util_timing.c",
   "function": "ut_fence",
   "message": "",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_x509.c",
+  "function": "scr_x509_unlinked",
+  "message": "%s needs a dynamically carried certificate",
   "code": "SC2020"
  },
  {

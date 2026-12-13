@@ -666,6 +666,7 @@ ScrPromise *scr_sp_pipeline_stages_opts(double n, ScrStream **streams, double co
                                         ScrDyn *outer, ScrAbortAddFn add);
 double scr_stream_prop(ScrStream *s, const char *name);
 ScrError *scr_stream_errored(ScrStream *s); /* +1 or NULL */
+bool scr_stream_is_destroyed(const ScrStream *s);
 /* stream.isDestroyed / isErrored / isDisturbed / isReadable / isWritable
  * (`which` 0 to 4, in that order): a boolean, or null where Node answers
  * null. scr_stream_util_is_dyn takes any checked-dynamic value: a native stream

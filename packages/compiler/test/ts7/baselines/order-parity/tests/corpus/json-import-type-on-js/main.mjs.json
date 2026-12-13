@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/json-import-type-on-js/other.js",
+  "<repo>/tests/corpus/json-import-type-on-js/main.mjs"
+ ],
+ "diags": []
+}

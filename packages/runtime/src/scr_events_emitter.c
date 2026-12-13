@@ -1122,12 +1122,15 @@ static void scr_ee_dyn_fire(ScrClosure *self, ScrDyn *arg /*moves*/) {
   scr_dyn_release(fn);
 }
 
-static void scr_ee_dyn_error_fire(ScrClosure *self, ScrError *err) {
-  scr_ee_dyn_fire(self, scr_dyn_from_error(err));
+/* The fixed-arity shims call a stored listener through its own function
+ * type (void (*)(ScrClosure *, void *)), so these adapters take the one
+ * argument as a void pointer and recover its type here. */
+static void scr_ee_dyn_error_fire(ScrClosure *self, void *arg) {
+  scr_ee_dyn_fire(self, scr_dyn_from_error((ScrError *)arg));
 }
 
-static void scr_ee_dyn_name_fire(ScrClosure *self, ScrStr *name) {
-  scr_ee_dyn_fire(self, scr_dyn_new_str(name));
+static void scr_ee_dyn_name_fire(ScrClosure *self, void *arg) {
+  scr_ee_dyn_fire(self, scr_dyn_new_str((ScrStr *)arg));
 }
 
 static ScrClosure *scr_ee_dyn_adapter(const ScrDyn *cb, void *fire) {

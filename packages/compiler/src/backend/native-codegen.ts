@@ -494,7 +494,16 @@ export async function emitNativeArtifact(
     );
   }
   const helper = await resolveHelper(target, options.resolvePackageJson, options.helperHost);
-  const dispatchOpt = dispatchOptFor(options, helper.identity);
+  // The large-dispatch-helper tradeoff is a native build-time saving: the light
+  // pipeline leaves the generated dispatch helpers out of the full -O2 passes,
+  // and the edges those passes would prune stay in the module. On wasm that is
+  // not a few percent: the unpruned helpers keep the checked-dynamic units a
+  // program never reaches on its link line (001-hello: 80 KiB at full -O2,
+  // 290 KiB light), past the compact-release-wasm ceiling. Keep the full
+  // pipeline there; the wasm codegen is small enough that the build-time
+  // saving does not matter.
+  const dispatchOpt =
+    target.platform === "wasi" ? undefined : dispatchOptFor(options, helper.identity);
   // A build that records block counts runs the helper on every partition.
   const root = await prepareBuildCacheRoot(
     options.profile?.recordBlocks !== undefined

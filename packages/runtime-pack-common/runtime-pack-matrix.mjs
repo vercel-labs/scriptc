@@ -107,7 +107,7 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   // The worker unit's SHARE_ENV symbol reaches the symbol unit
   // (scr_worker_events.c), which assembles symbol equality messages here.
   ["scr_assert.c", any("assert", "regex", "symbol", "workers")],
-  ["scr_inspect.c", "inspect"],
+  ["scr_inspect.c", any("inspect", "assertIfErrorDyn")],
   ["scr_console_native.c", "inspect"],
   // Island libCalls on native values typed by island declarations invoke
   // through the checked-dynamic path (scr_node_island_handle.c).
@@ -191,7 +191,11 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   // word segmentation, over the packed ICU archive and its data file.
   // Every engine-free Intl form (the en-US fast paths, default grapheme
   // clusters) keeps its own unit and links none of this.
+  // scr_intl_icu_system.c is the same feature's other half on a host whose
+  // ICU is not in the pack: on macOS it opens the system libicucore and
+  // installs the packed data (it compiles to nothing elsewhere).
   ["scr_intl.c", "intl"],
+  ["scr_intl_icu_system.c", "intl"],
   ["scr_events.c", "events"],
   // getColorDepth and hasColors of the process stream object: a program
   // that holds a process stream as a value and names one of them. It is
@@ -236,8 +240,9 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   ["scr_util_compare.c", all("parseArgs", "symbol")],
   // The inspect unit reads inspect.colors from the style unit's table, so
   // any program that renders a colored value links it; styleText itself
-  // sets the inspect fact too.
-  ["scr_util_style.c", "inspect"],
+  // sets the inspect fact too. assert.ifError's assert-ops build of the
+  // inspect unit carries the same reference.
+  ["scr_util_style.c", any("inspect", "assertIfErrorDyn")],
   ["scr_util_callable.c", all("parseArgs", "inspect", "dynAsync", "dynInvoke", "regex")],
   // util.promisify over an untyped function creates dyn promises and calls.
   ["scr_util_promisify.c", all("utilPromisify", "dynAsync", "dynInvoke")],
@@ -517,6 +522,13 @@ export function variantsFor(source) {
   // exceed the dense prefix. A program with both features links this twin;
   // every other program keeps the default object.
   if (source === "scr_stream_pair.c") withJsObjectModel(variants);
+  // A dynamic X509 certificate's handle reports its release to the handle
+  // own-property table (scr_dyn_handle_props.c), whose hook slot only the
+  // object model build of scr_json.c defines. The reference is a weak TLS
+  // one, which ELF resolves to NULL without that build but Mach-O rejects as
+  // an undefined symbol, so the reference is compiled only into the object
+  // model twin, beside the build that defines it.
+  if (source === "scr_x509.c") withJsObjectModel(variants);
   // util.inspect prints a BigInt typed array by reading its elements as
   // BigInts, whichever build of the unit the program selects.
   // A method call on an island promise reaches the island object for the
@@ -539,12 +551,12 @@ export function variantsFor(source) {
   if (source === "scr_dyn_invoke.c") {
     withBuildColumn(variants, "fn-member-props", "fnMemberProps", "SCR_FN_MEMBER_PROPS");
   }
-  // assert.ifError reaches the inspect unit's scr_insp_dyn through the
-  // pointer its constructor installs. The constructor keeps the dyn renderer
-  // alive across --gc-sections, so it lives in its own build: every other
-  // program links the default inspect object and no dyn renderer. Declared
-  // before the js-object-model twins below, so a program with both features
-  // links the build carrying both defines.
+  // assert.ifError reaches the inspect unit's scr_insp_dyn through the table
+  // main() installs. That table keeps the dyn renderer alive across
+  // --gc-sections, so it lives in its own build: every other program links
+  // the default inspect object and no dyn renderer. Declared before the
+  // js-object-model twins below, so a program with both features links the
+  // build carrying both defines.
   if (source === "scr_inspect.c") {
     variants.push({
       id: "assert-ops",

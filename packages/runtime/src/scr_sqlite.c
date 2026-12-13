@@ -839,6 +839,10 @@ static void scr_sqlite_stmt_destroy(ScrSqliteStmt *s) {
   scr_sqlite_stmt_gcfree(s);
 }
 
+/* A void*-signature destroy for scr_rc_destroy: calling the typed one through
+ * the generic pointer type is undefined behavior under -fsanitize=function. */
+static void scr_sqlite_stmt_destroy_v(void *p) { scr_sqlite_stmt_destroy(p); }
+
 static void scr_sqlite_stmt_release(void *h) {
   ScrSqliteStmt *s = h;
   if (s == NULL) return;
@@ -851,7 +855,7 @@ static void scr_sqlite_stmt_release(void *h) {
     return;
   }
   scr_cyc_dead(s);
-  scr_rc_destroy(s, (void (*)(void *))scr_sqlite_stmt_destroy);
+  scr_rc_destroy(s, scr_sqlite_stmt_destroy_v);
 }
 
 static void scr_sqlite_stmt_trace(void *p, ScrTraceVisit visit, void *ctx) {
@@ -1525,6 +1529,10 @@ static void scr_sqlite_tag_destroy(ScrSqliteTagStore *store) {
   scr_sqlite_db_release(db);
 }
 
+/* A void*-signature destroy for scr_rc_destroy: calling the typed one through
+ * the generic pointer type is undefined behavior under -fsanitize=function. */
+static void scr_sqlite_tag_destroy_v(void *p) { scr_sqlite_tag_destroy(p); }
+
 static void scr_sqlite_tag_release(void *h) {
   ScrSqliteTagStore *store = h;
   if (store == NULL) return;
@@ -1533,7 +1541,7 @@ static void scr_sqlite_tag_release(void *h) {
     return;
   }
   scr_cyc_dead(store);
-  scr_rc_destroy(store, (void (*)(void *))scr_sqlite_tag_destroy);
+  scr_rc_destroy(store, scr_sqlite_tag_destroy_v);
 }
 
 static void scr_sqlite_tag_trace(void *p, ScrTraceVisit visit, void *ctx) {
@@ -1823,6 +1831,10 @@ static void scr_sqlite_limits_destroy(ScrSqliteLimits *l) {
   if (db != NULL) scr_sqlite_db_release(db);
 }
 
+/* A void*-signature destroy for scr_rc_destroy: calling the typed one through
+ * the generic pointer type is undefined behavior under -fsanitize=function. */
+static void scr_sqlite_limits_destroy_v(void *p) { scr_sqlite_limits_destroy(p); }
+
 static void scr_sqlite_limits_release(void *h) {
   ScrSqliteLimits *l = h;
   if (l == NULL) return;
@@ -1831,7 +1843,7 @@ static void scr_sqlite_limits_release(void *h) {
     return;
   }
   scr_cyc_dead(l);
-  scr_rc_destroy(l, (void (*)(void *))scr_sqlite_limits_destroy);
+  scr_rc_destroy(l, scr_sqlite_limits_destroy_v);
 }
 
 static void scr_sqlite_limits_trace(void *p, ScrTraceVisit visit, void *ctx) {
@@ -2481,6 +2493,10 @@ static void scr_sqlite_db_destroy(ScrSqliteDb *db) {
   scr_sqlite_db_gcfree(db);
 }
 
+/* A void*-signature destroy for scr_rc_destroy: calling the typed one through
+ * the generic pointer type is undefined behavior under -fsanitize=function. */
+static void scr_sqlite_db_destroy_v(void *p) { scr_sqlite_db_destroy(p); }
+
 static void scr_sqlite_db_release(void *h) {
   ScrSqliteDb *db = h;
   if (db == NULL) return;
@@ -2489,7 +2505,7 @@ static void scr_sqlite_db_release(void *h) {
     return;
   }
   scr_cyc_dead(db);
-  scr_rc_destroy(db, (void (*)(void *))scr_sqlite_db_destroy);
+  scr_rc_destroy(db, scr_sqlite_db_destroy_v);
 }
 
 static void scr_sqlite_db_trace(void *p, ScrTraceVisit visit, void *ctx) {
@@ -3378,6 +3394,10 @@ static void scr_sqlite_session_destroy(ScrSqliteSession *session) {
   scr_sqlite_session_gcfree(session);
 }
 
+/* A void*-signature destroy for scr_rc_destroy: calling the typed one through
+ * the generic pointer type is undefined behavior under -fsanitize=function. */
+static void scr_sqlite_session_destroy_v(void *p) { scr_sqlite_session_destroy(p); }
+
 static void scr_sqlite_session_release(void *h) {
   ScrSqliteSession *session = h;
   if (session == NULL) return;
@@ -3386,7 +3406,7 @@ static void scr_sqlite_session_release(void *h) {
     return;
   }
   scr_cyc_dead(session);
-  scr_rc_destroy(session, (void (*)(void *))scr_sqlite_session_destroy);
+  scr_rc_destroy(session, scr_sqlite_session_destroy_v);
 }
 
 static void scr_sqlite_session_trace(void *p, ScrTraceVisit visit, void *ctx) {

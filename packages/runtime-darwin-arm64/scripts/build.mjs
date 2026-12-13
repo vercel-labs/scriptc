@@ -27,6 +27,12 @@ process.env.SCRIPTC_RUNTIME_PACK_CONFIG = JSON.stringify({
   // ld64 dead-strips Mach-O symbol subsections without an ELF-style compile
   // flag; the compiler passes -Wl,-dead_strip when it links.
   compileFlags: [],
+  // Intl over the system ICU: macOS ships libicucore (ICU 78, the same C API
+  // with symbol renaming off), so the pack links no ICU object and carries
+  // only the data file, which the compiler installs beside an Intl binary.
+  // The runtime opens the library and installs that data (see
+  // packages/runtime/src/scr_intl_icu_system.c).
+  icu: "system",
   systemLibraries: [{ name: "System", predicate: true }],
 });
 await import("../../runtime-pack-common/scripts/build.mjs");

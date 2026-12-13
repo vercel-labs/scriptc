@@ -1135,10 +1135,14 @@ static bool scr_rgn_try_free(ScrRgnThread *t, ScrRegion *r, bool tentative) {
   bool pinned = false;
   SCR_RGN_EACH(r, s, o) {
     if (SCR_RC_COUNT(o) == SCR_RC_IMMORTAL) {
-      /* Published: other threads may hold it, uncounted. */
+      /* Published: other threads may hold it, uncounted. The region is
+       * pinned once, however many published objects it holds. */
       r->state = SCR_RGN_PINNED;
-      t->stats.pinned++;
-      if (stats) fprintf(stderr, "scriptc region %llu: pinned: it holds a published object\n", (unsigned long long)r->id);
+      if (!pinned) {
+        t->stats.pinned++;
+        if (stats) fprintf(stderr, "scriptc region %llu: pinned: it holds a published object\n", (unsigned long long)r->id);
+        pinned = true;
+      }
 #ifndef SCR_LSAN_IMMORTAL
       return false;
 #else
@@ -1148,7 +1152,6 @@ static bool scr_rgn_try_free(ScrRgnThread *t, ScrRegion *r, bool tentative) {
        * report what a published object keeps through a layout slot, whose
        * word is the cell tag over the box. No counts are settled: the pin
        * is final. */
-      pinned = true;
       continue;
 #endif
     }

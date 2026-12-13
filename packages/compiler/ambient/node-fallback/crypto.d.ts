@@ -1137,6 +1137,9 @@ declare module "crypto" {
     checkEmail(email: string, options?: X509CheckOptions): string | undefined;
     checkIP(ip: string): string | undefined;
     toLegacyObject(): import("tls").PeerCertificate;
+    /* The certificate's PEM encoding; toJSON answers the same string. */
+    toString(): string;
+    toJSON(): string;
   }
   export interface X509CheckOptions {
     subject?: "always" | "default" | "never";

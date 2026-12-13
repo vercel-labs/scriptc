@@ -52,6 +52,7 @@ function context() {
     shareHelper: () => {},
     subclassLinks: 0,
     constructedClassCount: () => -1,
+    hasNodeIslands: () => false,
     diags: [],
     prototypeMethodAccesses: new Map(),
     protocolDispatches: new Map(),
@@ -1074,6 +1075,19 @@ test("regroups static-field branches by the class value they test", () => {
     ["Base.A", "Base.B", "Base.C"],
   ]);
   expect(messages(groups[1]!)).toEqual([["Other.C", "Other.D"]]);
+  // Identity loads the class object. A location that spanned a source
+  // reference would be a binding read, and the initialization walker would
+  // throw on a class that has not been initialized yet.
+  const identityLoc = (stmt: IrStmt): { start: number; end: number } | undefined => {
+    if (stmt.kind !== "if") return undefined;
+    const held = stmt.then[1];
+    if (held?.kind !== "if") return undefined;
+    const compared = held.cond.kind === "logical" ? held.cond.left : held.cond;
+    return compared.kind === "bin" && compared.right.kind === "classRef"
+      ? compared.right.loc
+      : undefined;
+  };
+  expect(identityLoc(groups[0]!)).toEqual({ file: loc.file, start: loc.start, end: loc.start });
   // A run shorter than the threshold stays flat.
   const short = [fence("Base", "Sub", "A"), fence("Base", "Base", "A")];
   expect(

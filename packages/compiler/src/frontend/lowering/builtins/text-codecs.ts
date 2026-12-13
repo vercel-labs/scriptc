@@ -556,10 +556,11 @@ export function lowerTextCodecNew(
       const value = ts.isPropertyAssignment(property) ? property.initializer : property.name;
       // A WebIDL boolean member takes any value through ToBoolean (a
       // string, a number, null), so the value crosses into dyn and the
-      // runtime converts it where Node reads the member.
+      // runtime converts it where Node reads the member. The typed call is
+      // a static-tier boundary, so the constructor's function stays static.
       flags.set(property.name.text, {
         kind: "libCall",
-        fn: "dyn.truthy",
+        fn: "text.decoderFlagValue",
         args: [lowerer.lowerExprExpecting(value, DYN)],
         type: BOOL,
         loc,
@@ -575,7 +576,19 @@ export function lowerTextCodecNew(
       ...(cls === "TextDecoder"
         ? [
             ...[...flags].map(([name, value]) => ({ name: `%${name}`, value })),
-            { name: "%state", value: { kind: "dynObjLit", fields: [], type: DYN, loc } as IrExpr },
+            {
+              name: "%state",
+              // Created by a typed call: the empty streaming state is a
+              // boundary value, so a factory that only constructs decoders
+              // compiles to the static tier.
+              value: {
+                kind: "libCall",
+                fn: "text.decoderState",
+                args: [],
+                type: DYN,
+                loc,
+              } as IrExpr,
+            },
           ]
         : []),
     ],
@@ -622,6 +635,7 @@ function lowerStoredTextCodecCall(
   // it evaluates with the other arguments (below), and only its ToBoolean
   // conversion waits for the call.
   let literalStreamRaw: IrExpr | null = null;
+  let literalStreamNode: ts.Expression | null = null;
   let optionsNode: ts.Expression | null = null;
   if (cls === "TextDecoder" && call.arguments.nodes[1]) {
     const options = withoutParenthesesTypeWrappers(call.arguments.nodes[1]);
@@ -635,10 +649,8 @@ function lowerStoredTextCodecCall(
         property.name.text !== "stream"
       )
         lowerer.noLowering("unknown TextDecoder.decode option", property);
-      literalStreamRaw = lowerer.lowerExprExpecting(
-        ts.isPropertyAssignment(property) ? property.initializer : property.name,
-        DYN,
-      );
+      literalStreamNode = ts.isPropertyAssignment(property) ? property.initializer : property.name;
+      literalStreamRaw = lowerer.lowerExpr(literalStreamNode);
     }
   }
   const receiver = lowerer.lowerExpr(access.expression);
@@ -673,16 +685,17 @@ function lowerStoredTextCodecCall(
   // outside literal is read there (Node's dictionary conversion), a literal
   // member only takes its unobservable ToBoolean.
   const streamValue: IrExpr | null = optionsRaw ?? literalStreamRaw;
-  const streamArg = (value: IrExpr | null): IrExpr =>
-    value === null
-      ? { kind: "boolLit", value: false, type: BOOL, loc }
-      : {
-          kind: "libCall",
-          fn: optionsRaw !== null ? "text.decodeStreamOption" : "dyn.truthy",
-          args: [value],
-          type: BOOL,
-          loc,
-        };
+  const streamArg = (value: IrExpr | null): IrExpr => {
+    if (value === null) return { kind: "boolLit", value: false, type: BOOL, loc };
+    // A dictionary outside an object literal is read at run time; a literal
+    // member's ToBoolean is static (only its unobservable conversion waits).
+    if (optionsRaw !== null)
+      return { kind: "libCall", fn: "text.decodeStreamOption", args: [value], type: BOOL, loc };
+    return lowerer.ensureBool(
+      value,
+      literalStreamNode ?? (call.arguments.nodes[1] as ts.Expression),
+    );
+  };
   const key = `textCodec.${cls}.${receiver.type.shapeId}${dynInput ? ".dyn" : ""}`;
   let name = lowerer.valueHelpers.get(key);
   if (!name) {
@@ -763,16 +776,30 @@ function lowerStoredTextCodecCall(
   /* The receiver, the input and the options expressions evaluate, then the
    * arguments the call ignores (Node evaluates them and drops them), then
    * the conversions and the call. */
+  // A literal member's ToBoolean is unobservable, so the boolean answer is
+  // bound where Node evaluates the argument; that also keeps a void-typed
+  // literal (a call that only throws) out of the local, which has no storage.
+  // A dictionary outside an object literal is read at the call, so its raw
+  // value is what the local holds.
+  const literalStreamArg =
+    optionsRaw === null && streamValue !== null ? streamArg(streamValue) : null;
   const recvLocal = lowerer.declareHiddenLocal("%codecReceiver", receiver.type);
   const argLocal = lowerer.declareHiddenLocal("%codecInput", rawArg.type);
   const streamLocal =
-    streamValue !== null ? lowerer.declareHiddenLocal("%codecStream", streamValue.type) : null;
+    streamValue !== null
+      ? lowerer.declareHiddenLocal("%codecStream", literalStreamArg?.type ?? streamValue.type)
+      : null;
   const stmts: IrStmt[] = [
     { kind: "varDecl", localId: recvLocal.id, init: receiver, loc },
     { kind: "varDecl", localId: argLocal.id, init: rawArg, loc },
   ];
   if (streamLocal !== null && streamValue !== null)
-    stmts.push({ kind: "varDecl", localId: streamLocal.id, init: streamValue, loc });
+    stmts.push({
+      kind: "varDecl",
+      localId: streamLocal.id,
+      init: literalStreamArg ?? streamValue,
+      loc,
+    });
   for (const extra of extraArgs) {
     const value = lowerer.lowerExpr(extra);
     if (value.kind !== "unitLit") stmts.push({ kind: "exprStmt", expr: value, loc: value.loc });

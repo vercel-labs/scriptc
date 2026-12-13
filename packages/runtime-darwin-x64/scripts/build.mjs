@@ -21,6 +21,12 @@ process.env.SCRIPTC_RUNTIME_PACK_CONFIG = JSON.stringify({
   },
   targetArgs: ["-target", "x86_64-apple-macosx14.0.0"],
   compileFlags: [],
+  // Intl over the system ICU: macOS ships libicucore (ICU 78, the same C API
+  // with symbol renaming off), so the pack links no ICU object and carries
+  // only the data file, which the compiler installs beside an Intl binary.
+  // The runtime opens the library and installs that data (see
+  // packages/runtime/src/scr_intl_icu_system.c).
+  icu: "system",
   systemLibraries: [
     { name: "System", predicate: true },
     { name: "m", predicate: "dynamic" },

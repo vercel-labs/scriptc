@@ -342,6 +342,20 @@ export function dgramCreateReadsSignal(arg: IrExpr | undefined): boolean {
 
 /** Signal-taking readline, stream and timers/promises entry points, which register abort listeners. */
 const ABORT_SIGNAL_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
+  // The typed AbortSignal/AbortController member calls run on the signal's
+  // EventTarget core, so they select the event-target unit with the abort
+  // unit.
+  "abort.controllerSignal",
+  "abort.controllerAbort",
+  "abort.signalAborted",
+  "abort.signalReason",
+  "abort.signalOnAbort",
+  "abort.signalOnAbortSet",
+  "abort.signalThrowIfAborted",
+  "abort.signalAddEventListener",
+  "abort.signalRemoveEventListener",
+  "abort.signalDispatchEvent",
+  "abort.anyArray",
   "events.onceSignal",
   "events.onceAny",
   "fileHandle.createReadStreamSignal",
@@ -1009,7 +1023,10 @@ const PROCESS_EVENT_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "process.prependSignal",
   "process.stdio",
   "process.stdioOf",
+  "process.stdioFdOf",
   "process.stdinIsRaw",
+  "stdin.setEncoding",
+  "stdio.onResize",
   "process.stdioSlot",
   "process.stdioWriteDyn",
   "process.stdioWriteStr",
@@ -1202,6 +1219,9 @@ export const PKI_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "crypto.x509PublicKey",
   "crypto.x509Verify",
   "crypto.x509CheckPrivateKey",
+  /* The certificate's dynamic handle answers publicKey, verify and
+   * checkPrivateKey through this unit too. */
+  "crypto.x509Dyn",
   "crypto.spkacVerify",
   "crypto.spkacChallenge",
   "crypto.spkacPublicKey",
@@ -1990,6 +2010,12 @@ const RUNTIME_FEATURE_RULES = {
   cipher: rule({
     fns: [
       "crypto.cipherNew",
+      "crypto.cipherUpdate",
+      "crypto.cipherFinal",
+      "crypto.cipherSetAAD",
+      "crypto.cipherSetAutoPadding",
+      "crypto.cipherGetAuthTag",
+      "crypto.cipherSetAuthTag",
       "webcrypto.encrypt",
       "webcrypto.decrypt",
       "webcrypto.wrapKey",
@@ -2064,6 +2090,7 @@ const RUNTIME_FEATURE_RULES = {
       ...READABLE_DYN_ASYNC_LIB_FNS,
       ...LEGACY_URL_LIB_FNS,
       "crypto.cipherNew",
+      "crypto.cipherSetAuthTag",
       "crypto.hmacNewDyn",
       "crypto.hmacNewAny",
       "webcrypto.encrypt",
@@ -2071,6 +2098,7 @@ const RUNTIME_FEATURE_RULES = {
       "webcrypto.wrapKey",
       "webcrypto.unwrapKey",
       "crypto.ecdhNew",
+      "crypto.ecdhSetPublicKey",
       // crypto.fips reports DEP0093 once per process on its first read.
       "crypto.fipsGet",
       "crypto.generateKeyPairCb",
@@ -2254,13 +2282,14 @@ const RUNTIME_FEATURE_RULES = {
    * record's kept source (scr_record_source_delete.c, a unit of its own so
    * scr_json.c keeps its layout). */
   recordSourceDelete: rule({ fns: ["record.sourceDelete"] }),
-  /** A program that can render a non-Error value through assert.ifError
-   * (scr_inspect.c's optional table): selects scr_inspect_install(), which
-   * the emitter calls from main() and the library initializer. The table is
-   * deliberately not a constructor: .init_array is a linker GC root, so a
-   * printing program would keep the whole renderer for a call it cannot
-   * make. */
-  assertInspect: rule({ fns: ["assert.ifErrorDyn"] }),
+  /** A program that can register a rejection listener: the
+   * rejectionHandled / unhandledRejection registrations (or any process
+   * event, or a Node island). Selects the owed-queue hooks in scr_async.c;
+   * without a listener no notification runs, so the queue is unreachable
+   * and dropped. */
+  rejectionEvents: rule({
+    fns: ["process.onRejectionHandled", "process.onUnhandledRejection"],
+  }),
   /** A partial record assertion to a type whose values may be frozen
    * (scr_record_view_frozen.c): a view of such a type shares the frozen bit
    * with frozen records, and the unit tells the two apart. The frontend
@@ -2344,7 +2373,18 @@ const RUNTIME_FEATURE_RULES = {
   /** scr_ecdh.c over the mbedTLS archive; DEP0031 reports through the
    * process-warning unit, and unknown encodings and formats render through
    * the inspect unit. */
-  ecdh: rule({ fns: ["crypto.ecdhNew", "crypto.ecdhConvertKey"] }),
+  ecdh: rule({
+    fns: [
+      "crypto.ecdhNew",
+      "crypto.ecdhConvertKey",
+      "crypto.ecdhGenerateKeys",
+      "crypto.ecdhComputeSecret",
+      "crypto.ecdhGetPublicKey",
+      "crypto.ecdhGetPrivateKey",
+      "crypto.ecdhSetPrivateKey",
+      "crypto.ecdhSetPublicKey",
+    ],
+  }),
   /** scr_dh.c over the mbedTLS archive, also for checkPrime and
    * generatePrime; unknown encodings and argument values render through
    * the inspect unit. */
@@ -2512,13 +2552,21 @@ const RUNTIME_FEATURE_RULES = {
     fns: ["http.reqBodyStream"],
   }),
   /** assert.ifError renders a non-Error value with util.inspect's defaults.
-   * The inspect unit installs its scr_insp_dyn entry through a constructor
-   * only in the SCR_ASSERT_INSPECT_OPS build: that constructor keeps the
-   * whole dyn renderer alive through --gc-sections, so every other program
-   * (a console.log record, the regex class) links the inspected unit
-   * without it and none of the dyn tier. */
+   * The inspect unit installs its scr_insp_dyn entry only in the
+   * SCR_ASSERT_INSPECT_OPS build, and the emitter calls scr_inspect_install()
+   * from main() and the library initializer for this fact: the table is
+   * deliberately not a constructor, since .init_array is a linker GC root
+   * that would keep the whole dyn renderer in every program printing. */
   assertIfErrorDyn: rule({
     fns: ["assert.ifErrorDyn"],
+    // assert.ifError used as a VALUE — stored, passed to another function,
+    // destructured, or run through Reflect.apply/call/bind — reaches the
+    // same runtime entry through the dynamic tier, where the direct-call
+    // libCall above does not exist. The value read itself names the method.
+    libCall: (node) =>
+      node.fn === "assert.methodValue" &&
+      node.args[0]?.kind === "strLit" &&
+      node.args[0].value === "ifError",
   }),
   /** util.debounce and util.throttle (scr_util_timing.c). */
   utilTiming: rule({ fns: ["util.debounce", "util.throttle"] }),
@@ -2827,7 +2875,10 @@ const RUNTIME_FEATURE_RULES = {
    * stream object has the two methods on a terminal. Every other program
    * keeps the default events unit, byte for byte, and its stream object
    * answers undefined for the two names. */
-  ttyColors: rule({ scan: terminalColorMethodScan }),
+  ttyColors: rule({
+    scan: terminalColorMethodScan,
+    fns: ["stdio.colorDepth", "stdio.hasColors"],
+  }),
 
   stream: rule({
     initial: (mod) => (mod.classes ?? []).some((c) => RUNTIME_STREAM_CLASSES.has(c.name)),
@@ -2904,6 +2955,11 @@ const RUNTIME_FEATURE_RULES = {
           node.executor.type.params[1].params[0] !== undefined &&
           node.executor.type.params[1].params[0].kind === "dyn"
         );
+      /* Promise.reject with a checked-dynamic reason: the reason rides the
+       * promise's REF payload and the default unhandled-rejection report
+       * renders it through this build's scr_urj_reason_text. */
+      if (node.kind === "intrinsic" && node.name === "promise.reject")
+        return node.args[0] !== undefined && node.args[0].type.kind === "dyn";
       if (node.kind !== "promiseWithResolvers" || node.type.kind !== "record") return false;
       const shape = tables().records.get(node.type.shapeId);
       const promT = shape?.fields.find((f) => f.name === "promise")?.type;
@@ -2996,6 +3052,8 @@ const RUNTIME_FEATURE_RULES = {
       "crypto.x509RawDer",
       "crypto.x509RawStr",
       "crypto.x509RawDyn",
+      "crypto.x509Dyn",
+      "crypto.x509IsDyn",
       "crypto.x509SerialNumber",
       "crypto.x509SignatureAlgorithm",
       "crypto.x509SignatureAlgorithmOid",
@@ -3130,7 +3188,6 @@ for (const name in RUNTIME_FEATURE_RULES) RUNTIME_FEATURE_NAMES.push(name as Run
 function noRuntimeFeatures(): RuntimeFeatures {
   return {
     assert: false,
-    assertInspect: false,
     asyncContext: false,
     webSocket: false,
     asyncHooks: false,
@@ -3254,6 +3311,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     classTestPrototype: false,
     recordSourceDelete: false,
     recordViewFrozen: false,
+    rejectionEvents: false,
     dynBuffer: false,
     dynBufferMembers: false,
     genReceiver: false,

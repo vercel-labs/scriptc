@@ -608,7 +608,11 @@ static SCR_TL bool scr_stdin_paused = false;
  * awake for other work, exactly Node's unref'd socket. ref() restores the
  * default. */
 static SCR_TL bool scr_stdin_refed = true;
-static SCR_TL bool scr_stdin_resumed = false;
+/* Flowing mode: a 'data' listener or resume(2) starts it, and pause() stops
+ * it. Removing the last 'data' listener does not stop it (Node), so the
+ * remaining input is discarded rather than left in the pipe and 'end' still
+ * fires. */
+static SCR_TL bool scr_stdin_flowing = false;
 static SCR_TL bool scr_stdin_read_eof = false;
 /* Input held for read() and later consumers, as Node's BufferList: the
  * chunks in arrival order and their total length, so an arrival appends
@@ -675,6 +679,10 @@ static ScrBytes *scr_stdin_take(size_t n) {
       }
     }
   }
+  /* Node's stdin yields Buffers: read() and a for-await iteration get the
+   * same Buffer brand a 'data' chunk carries, which string conversion uses
+   * to decode UTF-8 instead of joining the elements. */
+  out->is_buffer = true;
   memmove(scr_stdin_held, scr_stdin_held + used, (scr_stdin_nheld - used) * sizeof *scr_stdin_held);
   scr_stdin_nheld -= used;
   scr_stdin_buffered -= n;
@@ -714,6 +722,9 @@ static void scr_stdin_add_data(ScrClosure *cb /*moves*/, void (*fn)(ScrClosure *
   scr_stdin_data[scr_stdin_ndata].kind = kind;
   scr_stdin_data[scr_stdin_ndata].once = once;
   scr_stdin_ndata++;
+  /* A data listener starts flowing; a later off() does not pause it. A
+   * listener added to an already-paused stream stays paused, as in Node. */
+  if (!scr_stdin_paused) scr_stdin_flowing = true;
 }
 
 void scr_stdin_on_data(ScrClosure *cb /*moves*/, void (*fn)(ScrClosure *, ScrBytes *),
@@ -873,7 +884,7 @@ static bool scr_stdin_watching(void) {
    * while a read wants more than is held (the 64 KiB mark, or a larger
    * read(size)), and stops until something drains it. */
   if (scr_stdin_nreadable) return !scr_stdin_read_eof && scr_stdin_read_demand > scr_stdin_buffered;
-  return (!scr_stdin_paused && (scr_stdin_ndata > 0 || scr_stdin_resumed)) ||
+  return (!scr_stdin_paused && (scr_stdin_ndata > 0 || scr_stdin_flowing)) ||
          scr_stdin_waiter != NULL ||
          (!scr_stdin_read_eof && scr_stdin_read_demand > scr_stdin_buffered);
 }
@@ -953,16 +964,16 @@ static void scr_stdin_finish(bool fire_end) {
 /* process.stdin.pause()/resume(): Node's flowing flag. While paused,
  * arrived input buffers for read() and the 'readable' event instead of
  * reaching 'data' listeners; resume() delivers buffered input to them
- * again (`resumed` also feeds a flowing stream with no listener, as
- * Node's resume() discards it). */
+ * again (`flowing` also reads a stream with no listener and discards the
+ * chunks, as Node does). */
 void scr_stdin_pause(void) {
   scr_stdin_paused = true;
-  scr_stdin_resumed = false;
+  scr_stdin_flowing = false;
 }
 
 void scr_stdin_resume(void) {
   scr_stdin_paused = false;
-  scr_stdin_resumed = true;
+  scr_stdin_flowing = true;
 }
 
 /* process.stdin.ref()/unref(): Node's handle refcount. unref() means a
@@ -1020,7 +1031,7 @@ static void scr_stdin_deliver(ScrBytes *chunk);
 /* A chunk that arrived (moves): delivered, or buffered while paused or
  * without a consumer. */
 static void scr_stdin_arrived(ScrBytes *chunk) {
-  if (scr_stdin_paused || scr_stdin_nreadable || (!scr_stdin_ndata && !scr_stdin_resumed && !scr_stdin_waiter)) {
+  if (scr_stdin_paused || scr_stdin_nreadable || (!scr_stdin_ndata && !scr_stdin_flowing && !scr_stdin_waiter)) {
     if (scr_stdin_nreadable && scr_stdin_readable_need) scr_stdin_queue_readable();
     scr_stdin_hold(chunk);
     return;
@@ -1035,7 +1046,7 @@ static void scr_stdin_service(void) {
    * stream, or a parked for-await read. After the last 'readable' listener
    * it stays buffered until one arrives, as in Node. */
   if (!scr_stdin_paused && !scr_stdin_nreadable && scr_stdin_buffered &&
-      (scr_stdin_ndata > 0 || scr_stdin_resumed || scr_stdin_waiter != NULL)) {
+      (scr_stdin_ndata > 0 || scr_stdin_flowing || scr_stdin_waiter != NULL)) {
     ScrBytes *chunk = scr_stdin_take(scr_stdin_buffered);
     scr_stdin_deliver(chunk);
     scr_bytes_release(chunk);
@@ -1135,6 +1146,8 @@ static void scr_stdin_deliver(ScrBytes *chunk) {
 }
 
 static void scr_stdin_deliver_parts(ScrBytes *chunk, ScrStr *text) {
+  /* Every chunk handed to a stdin consumer is a Buffer, as in Node. */
+  if (chunk != NULL) chunk->is_buffer = true;
   if (scr_stdin_ndata > 0) {
     size_t nd = scr_stdin_ndata;
     ScrStdinDataL *snap = malloc(nd * sizeof *snap);
@@ -1174,8 +1187,6 @@ static void scr_stdin_deliver_parts(ScrBytes *chunk, ScrStr *text) {
   } else if (scr_stdin_waiter && chunk != NULL) {
     ScrPromise *p = scr_stdin_waiter;
     scr_stdin_waiter = NULL;
-    /* Node's stdin yields Buffers. */
-    chunk->is_buffer = true;
     scr_promise_fulfill_ref(p, scr_bytes_retain(chunk), scr_bytes_retain_v,
                              scr_bytes_release_v, NULL);
     scr_promise_release(p);
@@ -1216,6 +1227,10 @@ static const char *const scr_stdio_names[] = {
 };
 static SCR_TL ScrDyn *scr_stdio_methods[STDIO_METHOD_COUNT];
 static SCR_TL bool scr_stdio_initialized;
+/* The static resize registration stores listeners in this registry without
+ * boxing a stream through scr_process_stdio, which sets initialized. Keep a
+ * second live flag so exit-time cleanup frees that registry in every thread. */
+static SCR_TL bool scr_stdio_registry_live;
 
 static ScrDyn *scr_stdio_refusal(const char *name) {
   char message[192];
@@ -1262,12 +1277,21 @@ static ScrClosure *scr_stdio_callback(ScrDyn *fn, void *fire) {
   return cb;
 }
 
+/* A listener the dynamic on/once path registered is a wrapper closure whose
+ * caps hold the function value; compare that value. A statically lowered
+ * stdin registration (stdin.onData and its siblings) stores the program's
+ * own closure and calls it through a typed adapter, so `cb->fn` is the
+ * adapter rather than `fire`; a dynamic off()/removeListener() carries the
+ * same function value boxed. Compare the closures' identities across the
+ * adapter, as Node compares the function object. */
 static bool scr_stdio_matches(ScrClosure *cb, void *fire, ScrDyn *fn) {
-  if (cb->fn != fire) return false;
-  ScrDyn *registered = scr_stdio_listener(cb);
-  bool matches = scr_dyn_strict_eq(registered, fn);
-  scr_dyn_release(registered);
-  return matches;
+  if (cb->fn == fire) {
+    ScrDyn *registered = scr_stdio_listener(cb);
+    bool matches = scr_dyn_strict_eq(registered, fn);
+    scr_dyn_release(registered);
+    if (matches) return true;
+  }
+  return fn->kind == SCR_DYN_FUNC && scr_closure_identity_equal(cb, fn->v.fn.clo);
 }
 
 static void scr_stdio_write_done(ScrClosure *cb) {
@@ -1510,6 +1534,25 @@ static void scr_stdio_resize_listener(ScrStdio *stream, ScrDyn *listener, bool r
     scr_str_release(name);
   }
 #endif
+}
+
+/* The static 'resize' registration: a compiled listener (moved in) is
+ * boxed as a zero-argument function value for the stream's resize list, so
+ * a later dynamic removeListener("resize", fn) matches the program's own
+ * function. The listener runs with the stream as `this`, as Node calls it. */
+static ScrDyn *scr_stdio_static_resize_adapter(ScrClosure *cb, ScrDyn *const *args, size_t argc) {
+  (void)args;
+  (void)argc;
+  ((void (*)(ScrClosure *))cb->fn)(cb);
+  return scr_dyn_retain(scr_dyn_undefined());
+}
+
+void scr_stdio_on_resize_static(double fd, ScrClosure *cb /*moves*/, bool once) {
+  scr_stdio_registry_live = true;
+  ScrStdio *stream = &scr_stdio_streams[fd == 2 ? 2 : 1];
+  ScrDyn *listener = scr_dyn_new_func(cb, scr_stdio_static_resize_adapter, 0, "", "");
+  scr_stdio_resize_listener(stream, listener, false, once);
+  scr_dyn_release(listener);
 }
 
 /* 'close' on a process stream: Node's destroy() tears the stream down and
@@ -1964,6 +2007,7 @@ static void scr_stdio_cleanup(void) {
   scr_dyn_release(scr_stdio_console_handler);
   scr_stdio_console_handler = NULL;
   scr_stdio_initialized = false;
+  scr_stdio_registry_live = false;
 }
 
 static void *scr_stdio_retain(void *ptr) { return ptr; }
@@ -2702,7 +2746,7 @@ static void scr_events_cleanup_atexit(void) {
   scr_stdin_settle_done();
   scr_stdin_drop_listeners();
   scr_stdin_drop_held();
-  if (scr_stdio_initialized) scr_stdio_cleanup();
+  if (scr_stdio_initialized || scr_stdio_registry_live) scr_stdio_cleanup();
 }
 
 void scr_events_install(void) {

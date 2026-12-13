@@ -356,10 +356,7 @@ test.each(methodCases)(
       const ir = body(mod(f), "sc_bf_method", bits);
       expect(ir).toContain(`@${inline ? "sc" : "scr"}_str_${target}(`);
       expect(ir).not.toContain("@scr_str_retain_v");
-      // Throwing methods release their owned result on the unwind path. A pad
-      // target past Node's maximum string length throws its catchable
-      // RangeError (the pad lowering runs the pending check), so a pad release
-      // on that path is expected, as canary's copy of this list records.
+      // Throwing methods release their owned result on the unwind path.
       const throwing =
         method === "normalize" ||
         method === "repeat" ||

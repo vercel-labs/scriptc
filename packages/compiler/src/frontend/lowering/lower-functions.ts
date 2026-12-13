@@ -53,7 +53,20 @@ import { slotSignatureAdoption } from "./slot-signatures.js";
 import { isStrictCode } from "./strict-mode.js";
 import { lowerSloppyGlobalReceiver } from "./lower-global-value.js";
 import { noteObjectMethodName } from "./function-names.js";
+import { functionReadsOwnReceiver as readsOwnReceiver } from "./receiver-reads.js";
 import { noteFunctionSourceNode } from "./function-source-text.js";
+
+/** Whether `node` is the executor `new Promise(executor)` runs. */
+function isPromiseExecutorLambda(lowerer: Lowerer, node: ts.FunctionLikeDeclaration): boolean {
+  const parent = node.parent;
+  return (
+    (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) &&
+    parent !== undefined &&
+    ts.isNewExpression(parent) &&
+    parent.arguments?.nodes[0] === node &&
+    lowerer.isStdlibGlobal(parent.expression, "Promise")
+  );
+}
 
 /** Save the call-site receiver before defaults or body effects. Escaping
  * arrows capture this binding instead of reading a later call's receiver. */
@@ -88,25 +101,6 @@ function declareCallReceiver(
       : bound,
     loc,
   };
-}
-
-/** Whether a non-arrow function's own body (or a nested arrow's) reads
- * `this` or `super`: nested plain functions and classes bind their own, so
- * their uses are not this function's. */
-function readsOwnReceiver(node: ts.FunctionLikeDeclaration): boolean {
-  const reads = (child: ts.Node): boolean => {
-    if (child.kind === ts.SyntaxKind.ThisKeyword || child.kind === ts.SyntaxKind.SuperKeyword)
-      return true;
-    if (
-      (ts.isFunctionLike(child) && !ts.isArrowFunction(child)) ||
-      ts.isClassDeclaration(child) ||
-      ts.isClassExpression(child)
-    )
-      return false;
-    return ts.forEachChild(child, (next) => (reads(next) ? true : undefined)) === true;
-  };
-  for (const parameter of node.parameters.nodes) if (reads(parameter)) return true;
-  return node.body !== undefined && reads(node.body);
 }
 
 /** A class member's `this` is the instance (or the class value) its own
@@ -194,6 +188,8 @@ export function lowerNestedFunctionDecl(lowerer: Lowerer, stmt: ts.FunctionDecla
         if (capture.localId === local.id) capture.type = init.type;
       }
   }
+  if (!rebindable && init.kind === "closure")
+    lowerer.ctx.localClosureFunctions.set(local.id, init.fnName);
   return { kind: "assign", localId: local.id, value: init, loc: locOf(stmt) };
 }
 
@@ -577,6 +573,11 @@ export function lowerLambda(
       node.parameters.nodes,
       adoption?.shapes ?? shapes,
     );
+    // The Promise constructor calls its executor's resolve and reject as
+    // plain functions (no receiver), so adapters that store them call
+    // without a dynamic receiver and stay static under --strict.
+    if (isPromiseExecutorLambda(lowerer, node))
+      for (const param of params) lowerer.ctx.receiverFreeLocals.add(param.localId);
     adoption?.extras.forEach((type, i) => {
       // The slot's remaining arguments: received and ignored.
       const unused = lowerer.declareHiddenLocal("%slot", type);
@@ -793,6 +794,11 @@ export function lowerLambda(
       lifted.generator = bindsAtCall ? { ...fnCtx.generator, bindAtCall: true } : fnCtx.generator;
     }
     lowerer.liftedFns.push(lifted);
+    // A plain function whose body does not read `this` observes no
+    // receiver; an arrow never receives one (it captures a lexical `this`).
+    // Adapters may call these values without a dynamic receiver.
+    if (!isClassMember(node) && (ts.isArrowFunction(node) || !fnCtx.thisRead))
+      lowerer.callReceiverFreeFunctions.add(fnName);
     noteObjectMethodName(lowerer, node, fnName);
     // What the function prints as when the module boxes it into a checked
     // value (function-source-text.ts).
@@ -980,6 +986,10 @@ export function lowerFunction(lowerer: Lowerer, decl: ts.FunctionDeclaration): I
     if (sig.generator !== undefined)
       fn.generator = bindsAtCall ? { ...sig.generator, bindAtCall: true } : sig.generator;
     noteFunctionSourceNode(lowerer, fn, decl);
+    // A declared function whose body never reads `this` observes no
+    // receiver; a signature adapter that stores the value may call it
+    // without a dynamic receiver and stays static under --strict.
+    if (!ctx.thisRead) lowerer.callReceiverFreeFunctions.add(sig.name);
     return fn;
   } catch (e) {
     // A poison OUTSIDE the per-statement catches (a parameter DEFAULT

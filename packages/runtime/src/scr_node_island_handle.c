@@ -1743,6 +1743,11 @@ static void nh_throw_value(const ScrNodeValue *v) {
   scr_dyn_throw(d);
 }
 
+/* The conversion for a throw that starts outside this file (a signal
+ * listener of process.emit): the same one every other thrown island value
+ * takes, so the native catch sees the same shape. */
+void scr_ni_throw_value_in(const ScrNodeValue *v) { nh_throw_value(v); }
+
 /* V8's reaction job for a promise native code reacted to (a mirror, or the
  * promise of an awaited island value). This job is the turn the native
  * reactions take in Node, so they run here, in the order they attached:
@@ -2982,28 +2987,155 @@ void *scr_ni_gc_ref(const ScrDyn *box, size_t *rc, uint32_t *id) {
  * An island array whose declared native type is an array of primitives or
  * strings (or arrays of those) crosses as a copy of its elements, the
  * values the checked cast then meets; nested island arrays copy too, any
- * other value (a native export coming back, an island object) is itself. */
+ * other value (a native export coming back, an island object) is itself.
+ *
+ * The copy is iterative and remembers every source array it has copied, so
+ * a client-built array that nests a hundred thousand levels deep cannot
+ * exhaust the native stack (finding 1566), and a cyclic one copies to a
+ * cyclic native array the way structuredClone keeps a cycle instead of
+ * recursing forever. One copy per source array also keeps aliasing: two
+ * references to the same island array answer the same copied array. */
+typedef struct {
+  ScrDyn *src; /* the island array; the map owns its reference */
+  ScrDyn *dst; /* the native copy this frame fills, owned unless it is the root */
+  double next;
+  double len;
+} NhCopyFrame;
+
+typedef struct {
+  const ScrNodeRef *ref; /* the map owns src, so the ref stays alive: a stable key */
+  ScrDyn *src;           /* owned: keeps the ref and its id alive for the copy */
+  ScrDyn *dst;           /* borrowed through the slot that holds it */
+} NhCopySeen;
+
+static int nh_copy_length(ScrDyn *value, double *len) {
+  ScrDyn *count = scr_ni_get_str(value, "length", 6);
+  if (count == NULL) return 0;
+  *len = count->kind == SCR_DYN_NUM ? count->v.num : 0;
+  scr_dyn_release(count);
+  return 1;
+}
+
+static ScrDyn *nh_copy_seen_get(const NhCopySeen *seen, size_t cap, const ScrNodeRef *ref) {
+  size_t mask = cap - 1;
+  size_t i = ((uintptr_t)ref >> 3) & mask;
+  while (seen[i].ref != NULL) {
+    if (seen[i].ref == ref) return seen[i].dst;
+    i = (i + 1) & mask;
+  }
+  return NULL;
+}
+
+static void nh_copy_seen_put(NhCopySeen **seen, size_t *cap, size_t *used, const ScrNodeRef *ref,
+                             ScrDyn *src, ScrDyn *dst) {
+  if ((*used + 1) * 10 >= *cap * 7) {
+    size_t grown = *cap * 2;
+    NhCopySeen *next = calloc(grown, sizeof *next);
+    if (next == NULL) nh_oom();
+    size_t mask = grown - 1;
+    for (size_t i = 0; i < *cap; i++) {
+      if ((*seen)[i].ref == NULL) continue;
+      size_t j = ((uintptr_t)(*seen)[i].ref >> 3) & mask;
+      while (next[j].ref != NULL) j = (j + 1) & mask;
+      next[j] = (*seen)[i];
+    }
+    free(*seen);
+    *seen = next;
+    *cap = grown;
+  }
+  size_t mask = *cap - 1;
+  size_t i = ((uintptr_t)ref >> 3) & mask;
+  while ((*seen)[i].ref != NULL) i = (i + 1) & mask;
+  (*seen)[i].ref = ref;
+  (*seen)[i].src = src;
+  (*seen)[i].dst = dst;
+  (*used)++;
+}
+
 ScrDyn *scr_node_island_copy_arrays(ScrDyn *value) {
   ScrNodeRef *ref = nh_ref_of(value);
   if (ref == NULL || (ref->flags & SCR_NVF_ARRAY) == 0) return scr_dyn_retain(value);
-  ScrDyn *len = scr_ni_get_str(value, "length", 6);
-  if (len == NULL) return NULL;
-  double n = len->kind == SCR_DYN_NUM ? len->v.num : 0;
-  scr_dyn_release(len);
-  ScrDyn *out = scr_dyn_new_arr();
-  for (double i = 0; i < n; i++) {
-    ScrDyn *key = scr_dyn_new_num(i);
-    ScrDyn *element = scr_ni_get(value, key);
-    scr_dyn_release(key);
-    ScrDyn *copy = element != NULL ? scr_node_island_copy_arrays(element) : NULL;
-    scr_dyn_release(element);
-    if (copy == NULL) {
-      scr_dyn_release(out);
-      return NULL;
+  double len = 0;
+  if (!nh_copy_length(value, &len)) return NULL;
+  ScrDyn *root = scr_dyn_new_arr();
+  if (root == NULL) nh_oom();
+  size_t seen_cap = 16, seen_used = 0;
+  NhCopySeen *seen = calloc(seen_cap, sizeof *seen);
+  if (seen == NULL) nh_oom();
+  /* The map keeps a reference to every source array it has copied, so the
+   * ref a later element read resolves to is the same live pointer: a key
+   * that stayed borrowed could be freed and its address reused by a
+   * different array, and the copy would alias unrelated arrays. */
+  nh_copy_seen_put(&seen, &seen_cap, &seen_used, ref, scr_dyn_retain(value), root);
+  size_t frames_cap = 16, frames_n = 0;
+  NhCopyFrame *frames = malloc(frames_cap * sizeof *frames);
+  if (frames == NULL) nh_oom();
+  frames[frames_n++] = (NhCopyFrame){value, root, 0, len};
+  int ok = 1;
+  while (frames_n > 0) {
+    NhCopyFrame *frame = &frames[frames_n - 1];
+    if (frame->next >= frame->len) {
+      ScrDyn *done = frame->dst;
+      int isRoot = done == root;
+      frames_n--;
+      /* The creator's reference of a child copy; a parent slot holds its
+       * own. The source reference belongs to the map until the copy ends. */
+      if (!isRoot) scr_dyn_release(done);
+      continue;
     }
-    scr_dyn_arr_push(out, copy);
+    double index = frame->next++;
+    ScrDyn *key = scr_dyn_new_num(index);
+    ScrDyn *element = scr_ni_get(frame->src, key);
+    scr_dyn_release(key);
+    if (element == NULL) {
+      ok = 0;
+      break;
+    }
+    ScrNodeRef *elementRef = nh_ref_of(element);
+    if (elementRef == NULL || (elementRef->flags & SCR_NVF_ARRAY) == 0) {
+      scr_dyn_arr_push(frame->dst, element); /* ownership moves into the array */
+      continue;
+    }
+    ScrDyn *known = nh_copy_seen_get(seen, seen_cap, elementRef);
+    if (known != NULL) {
+      scr_dyn_arr_push(frame->dst, scr_dyn_retain(known));
+      scr_dyn_release(element);
+      continue;
+    }
+    double childLen = 0;
+    if (!nh_copy_length(element, &childLen)) {
+      scr_dyn_release(element);
+      ok = 0;
+      break;
+    }
+    ScrDyn *child = scr_dyn_new_arr();
+    if (child == NULL) {
+      scr_dyn_release(element);
+      ok = 0;
+      break;
+    }
+    /* The map takes the element's reference; the frame borrows it. */
+    nh_copy_seen_put(&seen, &seen_cap, &seen_used, elementRef, element, child);
+    /* The parent slot holds the copy before the copy is filled: a cycle
+     * back to this array reads the same object, and an alias sees one. */
+    scr_dyn_arr_push(frames[frames_n - 1].dst, scr_dyn_retain(child));
+    if (frames_n == frames_cap) {
+      frames_cap *= 2;
+      NhCopyFrame *grown = realloc(frames, frames_cap * sizeof *grown);
+      if (grown == NULL) nh_oom();
+      frames = grown;
+    }
+    frames[frames_n++] = (NhCopyFrame){element, child, 0, childLen};
   }
-  return out;
+  if (!ok) {
+    for (size_t i = 1; i < frames_n; i++) scr_dyn_release(frames[i].dst);
+    scr_dyn_release(root);
+  }
+  for (size_t i = 0; i < seen_cap; i++)
+    if (seen[i].ref != NULL) scr_dyn_release(seen[i].src);
+  free(frames);
+  free(seen);
+  return ok ? root : NULL;
 }
 
 static void nh_copy_fulfilled(ScrPromise *dst, ScrPromise *src) {

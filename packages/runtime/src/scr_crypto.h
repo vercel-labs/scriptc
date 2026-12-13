@@ -132,11 +132,37 @@ void scr_crypto_invalid_key_object_type(bool private_key);
  * with the vendored mbedTLS archive). +1 handle, or NULL with Node's
  * error pending. */
 ScrDyn *scr_crypto_cipher_new(bool decrypt, ScrDyn *cipher, ScrDyn *key, ScrDyn *iv, ScrDyn *options);
+/* The typed Cipheriv/Decipheriv methods (lowerCipherMethodCall): borrowed
+ * checked-dynamic arguments, +1 result, Node's "Illegal invocation" for a
+ * receiver that is not a cipher handle. `argc` is the call's argument
+ * count for setAutoPadding. */
+ScrDyn *scr_crypto_cipher_update(ScrDyn *handle, ScrDyn *data, ScrDyn *input_encoding,
+                                 ScrDyn *output_encoding);
+ScrDyn *scr_crypto_cipher_final(ScrDyn *handle, ScrDyn *output_encoding);
+ScrDyn *scr_crypto_cipher_set_aad(ScrDyn *handle, ScrDyn *buffer, ScrDyn *options);
+ScrDyn *scr_crypto_cipher_set_auto_padding(ScrDyn *handle, ScrDyn *padding,
+                                           ScrDyn *encoding, double argc);
+ScrDyn *scr_crypto_cipher_get_auth_tag(ScrDyn *handle);
+ScrDyn *scr_crypto_cipher_set_auth_tag(ScrDyn *handle, ScrDyn *tag, ScrDyn *encoding);
 /* crypto.createECDH(curveName) and ECDH.convertKey(key, curve,
  * inputEncoding, outputEncoding, format) over checked-dynamic arguments
  * (scr_ecdh.c, linked with the vendored mbedTLS archive). +1 ECDH handle
  * or result, or NULL with Node's error pending. */
 ScrDyn *scr_crypto_ecdh_new(ScrDyn *curve);
+/* The typed ECDH methods (lowerEcdhCall): borrowed checked-dynamic
+ * arguments, +1 result, Node's "Illegal invocation" for a receiver that is
+ * not an ECDH handle. `argc` is the call's argument count. */
+ScrDyn *scr_crypto_ecdh_generate_keys(ScrDyn *handle, ScrDyn *encoding, ScrDyn *format,
+                                      double argc);
+ScrDyn *scr_crypto_ecdh_compute_secret(ScrDyn *handle, ScrDyn *key, ScrDyn *input_encoding,
+                                       ScrDyn *output_encoding);
+ScrDyn *scr_crypto_ecdh_get_public_key(ScrDyn *handle, ScrDyn *encoding, ScrDyn *format,
+                                       double argc);
+ScrDyn *scr_crypto_ecdh_get_private_key(ScrDyn *handle, ScrDyn *encoding, double argc);
+ScrDyn *scr_crypto_ecdh_set_private_key(ScrDyn *handle, ScrDyn *key, ScrDyn *encoding,
+                                        double argc);
+ScrDyn *scr_crypto_ecdh_set_public_key(ScrDyn *handle, ScrDyn *key, ScrDyn *encoding,
+                                       double argc);
 ScrDyn *scr_crypto_ecdh_convert_key(ScrDyn *key, ScrDyn *curve, ScrDyn *in_enc, ScrDyn *out_enc, ScrDyn *format);
 /* crypto.createDiffieHellman(sizeOrKey, keyEncoding, generator,
  * generatorEncoding) and crypto.getDiffieHellman(groupName) over
@@ -466,6 +492,10 @@ bool scr_crypto_x509_ca(ScrBytes *der);
 ScrStr *scr_crypto_x509_signature_algorithm(ScrBytes *der);
 ScrStr *scr_crypto_x509_signature_algorithm_oid(ScrBytes *der);
 ScrStr *scr_crypto_x509_pem(ScrBytes *der);
+/* The certificate's dynamic handle for a record's DER (borrowed; the
+ * handle keeps its own copy) — scr_x509.c. */
+ScrDyn *scr_crypto_x509_dyn(ScrBytes *der);
+bool scr_crypto_x509_is_dyn(ScrDyn *value);
 /* X509Certificate methods over the DER (borrowed). checkHost, checkEmail
  * and checkIP answer the matching name ("" for none, Node's undefined) or
  * NULL with Node's argument error pending (scr_x509.c). publicKey, verify

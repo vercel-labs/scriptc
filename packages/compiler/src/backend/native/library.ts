@@ -109,7 +109,9 @@ export async function compileLibArchive(opts: LibArchiveOptions): Promise<void> 
     ...(opts.assert || regex || opts.symbol ? ["scr_assert.c"] : []),
     // The inspect unit reads inspect.colors from the style unit's table
     // (scr_util_style.h), so the archive carries it with inspect.
-    ...(opts.inspect ? ["scr_inspect.c", "scr_console_native.c", "scr_util_style.c"] : []),
+    ...(opts.inspect || opts.assertIfErrorDyn
+      ? ["scr_inspect.c", "scr_console_native.c", "scr_util_style.c"]
+      : []),
     ...(opts.symbol ? ["scr_symbol.c"] : []),
     ...(opts.assert && opts.bigint ? ["scr_bigint_assert.c"] : []),
     ...(opts.emitter ? ["scr_events_emitter.c", "scr_dyn_handle.c"] : []),
@@ -127,6 +129,12 @@ export async function compileLibArchive(opts: LibArchiveOptions): Promise<void> 
     ...(opts.copying ? ["scr_copying.c"] : []),
     ...(opts.recordSourceGet === true ? ["scr_record_source_get.c"] : []),
     ...(opts.arrJoinStr === true ? ["scr_arr_join_str.c"] : []),
+    // A checked cast of a dynamic value adopts the object through
+    // scr_decl_adopt.c, and an instanceof on one reads its prototype through
+    // scr_dyn_class_test.c. The program object names both, so an archive
+    // that leaves them out links undefined from the embedder.
+    ...(opts.declAdopt === true ? ["scr_decl_adopt.c"] : []),
+    ...(opts.classTestPrototype === true ? ["scr_dyn_class_test.c"] : []),
   ];
   const cflags = [
     "-std=c11",
@@ -150,6 +158,9 @@ export async function compileLibArchive(opts: LibArchiveOptions): Promise<void> 
     // A function's own call/apply/bind and the other inherited members a
     // data property shadows: the same build the executable lane compiles.
     ...(opts.fnMemberProps === true ? ["-DSCR_FN_MEMBER_PROPS"] : []),
+    // assert.ifError's inspection table lives only in this build of
+    // scr_inspect.c, which the initializer installs.
+    ...(opts.assertIfErrorDyn === true ? ["-DSCR_ASSERT_INSPECT_OPS"] : []),
     ...(opts.hostAbsentGlobals === true ? ["-DSCR_GLOBAL_HOST_ABSENT"] : []),
     "-I",
     rtDir,

@@ -5012,12 +5012,16 @@ static ScrStr *scr_insp_search_params(ScrSearchParams *sp, double recurse, doubl
  * initializer) only for a program that can call assert.ifError with a
  * non-Error value. Deliberately not a constructor: .init_array is a linker
  * GC root, so a constructor here kept this table, and through it the whole
- * renderer, in every program that links this unit for its own printing. */
+ * renderer, in every program that links this unit for its own printing. The
+ * build carrying the table is the one the fact selects, so every other
+ * program keeps the default object without it. */
+#ifdef SCR_ASSERT_INSPECT_OPS
 static const ScrInspectOps scr_inspect_ops = {scr_insp_dyn};
 
 void scr_inspect_install(void) {
   scr_optional_inspect = &scr_inspect_ops;
 }
+#endif
 
 ScrStr *scr_insp_dyn(ScrDyn *d, double recurse, double depth) {
   if (d->kind == SCR_DYN_PROXY) return scr_insp_dyn(d->v.proxy.target, recurse, depth);

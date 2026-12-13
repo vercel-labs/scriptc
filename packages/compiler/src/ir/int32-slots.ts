@@ -618,6 +618,9 @@ const DYN_READ_ONLY = new Set<IrLibFn>([
   // Object.is: a comparison of two numbers, or dyn.compare's strict
   // equality.
   "dyn.sameValue",
+  // The plain ToString of a value proven not to be an Error runs the same
+  // runtime function as dyn.stringConstructor.
+  "string.constructor",
   "dyn.stringConstructor",
   "dyn.this",
   "dyn.toNumberCoerce",

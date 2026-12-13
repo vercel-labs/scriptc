@@ -1,0 +1,7 @@
+{
+ "order": [
+  "<repo>/tests/corpus/sibling-cjs-forward-reexport/deps/forward.d.ts",
+  "<repo>/tests/corpus/sibling-cjs-forward-reexport/main.mjs"
+ ],
+ "diags": []
+}

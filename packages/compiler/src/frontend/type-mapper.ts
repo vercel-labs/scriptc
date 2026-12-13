@@ -2398,6 +2398,11 @@ export interface TypeMapperCtx {
    * and static types name the compiled class rather than a structural
    * copy. */
   classTwinDeclaration?: (decl: ts.ClassLikeDeclaration) => ts.ClassLikeDeclaration | null;
+  /** An ambient enum the checker declares in a project declaration that has
+   * a runtime sibling (`shapes.d.mts` beside `shapes.mjs`): the enum object
+   * is the module's ordinary JavaScript object, so `typeof E` is the
+   * checked-dynamic value rather than a declaration-only refusal. */
+  enumTwinDeclaration?: (decl: ts.EnumDeclaration) => boolean;
   /** MIXIN instance INTERSECTIONS (`Tagged.C & Derived` — values built
    * through a mixin result): resolved by chain structure to the unique
    * pinned instantiation they describe; null when ambiguous or when no
@@ -3853,6 +3858,22 @@ function mapTypeEntry(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   {
     const twinClass = mapTwinClassInstance(type, ctx);
     if (twinClass !== null) return twinClass;
+  }
+  // The OBJECT of an enum a project declaration declares beside its runtime
+  // module (`shapes.d.mts` beside `shapes.mjs`): the module exports that
+  // object, an ordinary JavaScript object, so `typeof E` is the
+  // checked-dynamic value. The enum TYPE itself stays its primitive.
+  if (
+    ctx.enumTwinDeclaration !== undefined &&
+    (flags & (ts.TypeFlags.EnumLike | ts.TypeFlags.Object)) === ts.TypeFlags.Object
+  ) {
+    const symbol = type.getSymbol();
+    if (symbol !== undefined && (symbol.flags & ts.SymbolFlags.Enum) !== 0) {
+      const decls = symbol.declarations.filter((d): d is ts.EnumDeclaration =>
+        ts.isEnumDeclaration(d),
+      );
+      if (decls.length > 0 && decls.every((d) => ctx.enumTwinDeclaration!(d))) return DYN;
+    }
   }
   const localValue = ctx.localClassValue?.(type);
   if (localValue) {
@@ -5912,6 +5933,10 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   // the same numeric-handle story over the check-phase queue — its own id
   // space, so clearTimeout of an Immediate no-ops like Node.
   if (isStdlibTimerHandle("Immediate")) return F64;
+  // The standard library's `Function` interface names a value that can be
+  // called with any arguments (and carries apply/call/bind). The
+  // checked-dynamic value carries the call.
+  if (isStdlibInterface("Function")) return DYN;
   if (
     isStdlibInterface("ArrayBuffer") ||
     isStdlibInterface("SharedArrayBuffer") ||
@@ -6402,6 +6427,27 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   ) {
     return PROCSTREAM_T;
   }
+  // tty.ReadStream (process.stdin) as a first-class value: the same fd
+  // scalar `NodeJS.WriteStream` maps to, with 0 as its descriptor. The
+  // fallback declarations name the stdin shape `StdinStream` (they ship
+  // only when the project has no @types/node).
+  if (
+    (psym !== undefined &&
+      psymName === "ReadStream" &&
+      psym.declarations.some(
+        (d) =>
+          (ts.isInterfaceDeclaration(d) || ts.isClassDeclaration(d)) &&
+          ctx.isStdlibFile(ts.getSourceFileOfNode(d)) &&
+          (isDeclaredInAmbientModule(d, "tty") || isDeclaredInAmbientNamespace(d, "NodeJS")),
+      )) ||
+    (psym !== undefined &&
+      psymName === "StdinStream" &&
+      psym.declarations.some(
+        (d) => ts.isInterfaceDeclaration(d) && ctx.isStdlibFile(ts.getSourceFileOfNode(d)),
+      ))
+  ) {
+    return PROCSTREAM_T;
+  }
   // A piped child stdin writer. The fallback declarations give it the
   // dedicated ChildStdin name; @types/node spells the same value as
   // stream.Writable. As with stream.Readable below, unsupported producers
@@ -6643,6 +6689,21 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
     )
   ) {
     return { kind: "object", className: "%Error" };
+  }
+  // Intl.ResolvedNumberFormatOptions and the `{ type, value }` part records
+  // of formatToParts — the runtime builds them (scr_intl.c) as checked-dynamic
+  // records, so the TYPE maps to dyn: properties read through the
+  // checked-dynamic path instead of fencing as an unmapped stdlib interface.
+  if (
+    psym !== undefined &&
+    (psymName === "ResolvedNumberFormatOptions" ||
+      psymName === "NumberFormatPart" ||
+      psymName === "DateTimeFormatPart") &&
+    psym.declarations.some(
+      (d) => ts.isInterfaceDeclaration(d) && ctx.isStdlibFile(ts.getSourceFileOfNode(d)),
+    )
+  ) {
+    return { kind: "dyn" };
   }
   // http.Agent / https.Agent — the Agent VALUE is a checked-dynamic
   // handle (new http.Agent lowers to the dyn handle whose members
@@ -8860,7 +8921,16 @@ function mapCallSignature(sig: ts.Signature, ctx: TypeMapperCtx): IrType | null 
 
     // arity ABI selected by lambdaSignature. Treating an inferred any[]
     // declaration as a typed packed-array closure would bypass its boxed
-    // spread/error semantics and change coverage classification.
+    // spread/error semantics and change coverage classification. A
+    // JavaScript source rest parameter keeps the checked-dynamic function
+    // VALUE it has always had: its lifted body takes one hidden dyn array
+    // (call-signatures.ts), and giving the value a typed function type turns
+    // every store of it into a conversion with no lowering (a Set of
+    // `(...args: any[]) => T` refuses the store at compile time, where the
+    // checked-dynamic value was accepted). Calls still reach the
+    // implementation's variadic ABI through the declaration-file arm below
+    // and the call-signature shapes; only the packed-array value type stays
+    // unmapped.
     if (rest && decl !== undefined && isJsSourceFile(ts.getSourceFileOfNode(decl))) return null;
     // A fixed-tuple rest (`...args: [A, B]`, `...args: Parameters<F>` over
     // a bound F) flattens to its positional parameters. Pattern rests keep
@@ -9005,11 +9075,19 @@ function mapCallSignature(sig: ts.Signature, ctx: TypeMapperCtx): IrType | null 
     // node:test's default mock function type, `(...args: any[]) =>
     // undefined` (the type parameter default of mock.fn), takes the same
     // ABI: mock.fn() without an original records whatever its callers pass.
+    // A package's published declaration takes it too: es-toolkit's
+    // `(object, key, ...partialArgs: any[])` implementations and the
+    // `(...args: any[]) => any` functions they return are called with
+    // whatever a program passes, and a typed slot cannot hold that. The
+    // standard library keeps its existing paths: its callback slots such
+    // as String#replace's `(substring, ...args: any[])` have intrinsic
+    // lowerings that inspect the unmapped type.
     if (
       rest &&
       decl !== undefined &&
       (!ts.getSourceFileOfNode(decl).isDeclarationFile ||
-        isNodeTestDefaultFunctionParam(decl, ctx)) &&
+        isNodeTestDefaultFunctionParam(decl, ctx) ||
+        !ctx.isStdlibFile(ts.getSourceFileOfNode(decl))) &&
       (pt?.kind === "dyn" || (!pt && isAnyArrayType(checker.getTypeOfSymbol(p), checker)))
     ) {
       dynRest = true;
@@ -9183,6 +9261,55 @@ function unionDiscriminant(
  * qualify. Construction and coercion must still supply that actual class.
  * Undefined means no class view, while null is a recognized but unsupported
  * view: do not fall through and copy an identity-bearing object to a record. */
+/** How a record diagnostic spells a member. A symbol key is `[brand]` or
+ * `[Symbol.toStringTag]`, not the checker's `__@…` spelling. */
+function recordMemberLabel(property: ts.Symbol): string {
+  const name = ts.symbolName(property);
+  const known =
+    /^__@(toStringTag|iterator|asyncIterator|toPrimitive|hasInstance|dispose|asyncDispose|species)(?:@|$)/.exec(
+      name,
+    );
+  if (known) return `[Symbol.${known[1]}]`;
+  for (const declaration of property.declarations) {
+    const named = declaration as { name?: ts.Node };
+    const propertyName = named.name;
+    if (propertyName === undefined || !ts.isComputedPropertyName(propertyName)) continue;
+    let expr = propertyName.expression;
+    while (ts.isParenthesizedExpression(expr)) expr = expr.expression;
+    if (ts.isIdentifier(expr)) return `[${expr.text}]`;
+    if (
+      ts.isPropertyAccessExpression(expr) &&
+      ts.isIdentifier(expr.expression) &&
+      expr.expression.text === "Symbol" &&
+      ts.isIdentifier(expr.name)
+    )
+      return `[Symbol.${expr.name.text}]`;
+  }
+  return name.startsWith("__@") ? "symbol key" : name;
+}
+
+/** A well-known symbol the class path lowers as a protocol method
+ * (`sym:toStringTag`, `sym:iterator`, …), spelled as the checker's
+ * `__@name@id` property name. */
+function isProtocolSymbolName(name: string): boolean {
+  return /^__@(?:toStringTag|iterator|asyncIterator|toPrimitive|hasInstance|dispose|asyncDispose|species)(?:@|$)/.test(
+    name,
+  );
+}
+
+/** `getPropertyOfType` for `name`, including a symbol-keyed member. The
+ * checker's name lookup misses those (`__@toStringTag@…`); the property list
+ * still has them, and the base and the interface spell one symbol the same. */
+function propertyOfType(
+  checker: ts.TypeChecker,
+  type: ts.Type,
+  name: string,
+): ts.Symbol | undefined {
+  const direct = checker.getPropertyOfType(type, name);
+  if (direct !== undefined || !name.startsWith("__@")) return direct;
+  return checker.getPropertiesOfType(type).find((property) => ts.symbolName(property) === name);
+}
+
 function mapClassView(
   type: ts.Type,
   ctx: TypeMapperCtx,
@@ -9257,7 +9384,10 @@ function mapClassView(
     )
       return null;
     for (const property of checker.getPropertiesOfType(type)) {
-      const original = checker.getPropertyOfType(baseType, ts.symbolName(property));
+      // getPropertyOfType answers string names only. A symbol-keyed member
+      // (`get [Symbol.toStringTag]()`) is on the base's property list under
+      // the same `__@…` name, and missing it rejects the whole view.
+      const original = propertyOfType(checker, baseType, ts.symbolName(property));
       if (!original) return null;
       if (original === property) continue;
       const originalDeclarations = original.declarations;
@@ -13301,11 +13431,16 @@ export function describeRecordMemberBlocker(
   const widenedSym = widened.getSymbol();
   if (widenedSym !== undefined && (widenedSym.flags & ts.SymbolFlags.Enum) !== 0) return null;
   const computed = isMappedShape(widened);
+  const blockedSlots: string[] = [];
   for (const p of checker.getPropertiesOfType(widened)) {
-    // Accessor members and symbol-keyed members have their own multi-shaped
-    // rules (mapRecordTypeInner) — no single-member claim is honest there.
+    // A symbol key has no data slot. Name it: the residual fence otherwise
+    // says only the type. A plain accessor keeps the residual fence too when
+    // it is not the one member a data-field failure can point at.
+    if (ts.symbolName(p).startsWith("__@")) {
+      if (!isProtocolSymbolName(ts.symbolName(p))) blockedSlots.push(recordMemberLabel(p));
+      continue;
+    }
     if ((p.flags & (ts.SymbolFlags.GetAccessor | ts.SymbolFlags.SetAccessor)) !== 0) continue;
-    if (ts.symbolName(p).startsWith("__@")) continue;
     // Computed shapes over LIBRARY members (`Readonly<Date>`): the record
     // fence there is per-member PROVENANCE (mapRecordTypeInner's rule), not
     // any one member's type — that story stays with the residual fence.
@@ -13332,6 +13467,14 @@ export function describeRecordMemberBlocker(
       return `the record shape is supported, but its member '${ts.symbolName(p)}${inner.path}' has type '${checker.typeToString(inner.type)}', which does not compile${slotReason(inner.type, ctx, depth + 1, seen)}`;
     }
     return `the record shape is supported, but its member '${ts.symbolName(p)}' has type '${checker.typeToString(fieldTs)}', which does not compile`;
+  }
+  if (blockedSlots.length > 0) {
+    const named = [...new Set(blockedSlots)];
+    const member =
+      named.length === 1
+        ? `member '${named[0]}'`
+        : `members ${named.map((name) => `'${name}'`).join(", ")}`;
+    return `the record shape is supported, but its ${member} has no record slot (an accessor or a symbol key)`;
   }
   return null;
 }

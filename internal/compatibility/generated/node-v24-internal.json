@@ -35267,6 +35267,7 @@
           "tests/corpus/tls-check-server-identity.ts",
           "tests/corpus/web-stream-readable-untyped.mjs",
           "tests/corpus/worker-cpu-usage.ts",
+          "tests/corpus/worker-port-closed-and-net-transfer-guard.ts",
           "tests/corpus/zlib-codec-invalid-params.cjs",
           "tests/corpus/zstd-compress.cjs",
           "tests/diagnostics/compat-absent-node-apis.ts",
@@ -43002,8 +43003,11 @@
       "anchor": "err_worker_handle_not_transferable",
       "nodeStability": null,
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-feature:errors.ERR_WORKER_HANDLE_NOT_TRANSFERABLE"
+        "status": "supported",
+        "evidence": "compiler-feature:errors.ERR_WORKER_HANDLE_NOT_TRANSFERABLE",
+        "tests": [
+          "tests/corpus/worker-port-closed-and-net-transfer-guard.ts"
+        ]
       },
       "anchorSource": "exact"
     },

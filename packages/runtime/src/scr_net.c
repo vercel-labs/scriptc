@@ -9328,6 +9328,45 @@ void scr_net_sock_on_close_dyn(ScrNetSocket *s, const ScrDyn *listener /*borrowe
                  (void *)&scr_net_dyn_fire_arg, once);
 }
 
+/* Whether a socket still owns a live TCP descriptor that has read nothing,
+ * written nothing, buffered nothing and carries no encoding — Node's
+ * assertTransferableSocket in lib/net.js, which also refuses a TLS socket
+ * because its handle is a TLSWrap rather than a TCP. */
+static bool scr_net_sock_transferable(ScrNetSocket *s) {
+  if (s->tops != NULL) return false;
+  if (s->fd < 0 && s->adopted_by == NULL) return false;
+  if (s->connecting || scr_net_sock_destroyed(s)) return false;
+  if (s->unix_path != NULL) return false;
+  if (s->server != NULL && s->server->unix_path != NULL) return false;
+  return s->bytes_read == 0 && s->bytes_written == 0 && s->rlen == s->rhead &&
+         scr_net_sock_writable_length(s) == 0 && s->encoding == NULL;
+}
+
+/* The class name postMessage's transfer list answers for a net handle in a
+ * state Node's transfer guards refuse; *listed reports whether the value is
+ * such a handle at all, and one that may move answers NULL. */
+const char *scr_net_transfer_class(const ScrDyn *value, bool *listed) {
+  *listed = false;
+  if (value == NULL || value->kind != SCR_DYN_HANDLE) return NULL;
+  switch (value->v.handle.tag) {
+  case SCR_DYNH_NET_SOCKET:
+    *listed = true;
+    return scr_net_sock_transferable(value->v.handle.ptr) ? NULL : "net.Socket";
+  case SCR_DYNH_NET_SERVER: {
+    *listed = true;
+    const ScrNetServer *s = value->v.handle.ptr;
+    return s->fd >= 0 && s->listening && s->unix_path == NULL ? NULL : "net.Server";
+  }
+  case SCR_DYNH_NET_BOUND_SOCKET: {
+    *listed = true;
+    const ScrNetBoundSocket *b = value->v.handle.ptr;
+    return b->fd >= 0 && !b->is_pipe ? NULL : "net.BoundSocket";
+  }
+  default:
+    return NULL;
+  }
+}
+
 /* ── 'lookup' ─────────────────────────────────────────────────────────── */
 
 typedef struct ScrNetLookupEv {

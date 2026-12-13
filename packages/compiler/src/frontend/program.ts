@@ -60,6 +60,7 @@ import {
   unsupportedDiag,
 } from "../diagnostics/diagnostic.js";
 import {
+  hasProjectCustomConditions,
   isInstalledPackagePath,
   isInstalledSourcePackage,
   isNodeModulesPath,
@@ -92,6 +93,7 @@ import type { SpecifierBoundContext } from "./specifier-bounds.js";
 import {
   isNpmStaticPackage,
   npmStaticActive,
+  npmStaticDeclarationManifest,
   npmStaticFsShadow,
   programBuiltinAliasSource,
   clearProgramBuiltinAliasCache,
@@ -2802,7 +2804,13 @@ export function loadProgram(
   const scriptcManifest = (path: string): string | undefined => {
     if (!path.endsWith("package.json")) return undefined;
     const source = trackedReadSource(path);
-    return source === null ? undefined : (scriptcConditionManifestAt(path, source) ?? undefined);
+    if (source === null) return undefined;
+    const manifest = hasProjectCustomConditions()
+      ? npmStaticDeclarationManifest(path, source)
+      : source;
+    return (
+      scriptcConditionManifestAt(path, manifest) ?? (manifest === source ? undefined : manifest)
+    );
   };
   const fsShadow = {
     readFile: (path: string) =>

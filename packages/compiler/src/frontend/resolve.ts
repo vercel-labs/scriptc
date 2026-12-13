@@ -504,7 +504,7 @@ function loadAsJsDirectory(base: string): string | null {
  * scriptc's own: the checker's host serves each manifest with the scriptc
  * branch under those keys (scriptc-condition.ts), so the declarations and
  * sources this world finds are the ones the checker types. */
-const DEFAULT_EXPORT_CONDITIONS = ["types", "import", "default", SCRIPTC_CONDITION];
+const DEFAULT_EXPORT_CONDITIONS = new Set(["types", "import", "default", SCRIPTC_CONDITION]);
 const EXPORT_CONDITIONS = new Set(DEFAULT_EXPORT_CONDITIONS);
 
 /** Project conditions augment the checker's bundler conditions, not the
@@ -513,6 +513,10 @@ export function setProjectCustomConditions(conditions: readonly string[] | undef
   EXPORT_CONDITIONS.clear();
   for (const condition of DEFAULT_EXPORT_CONDITIONS) EXPORT_CONDITIONS.add(condition);
   if (conditions) for (const condition of conditions) EXPORT_CONDITIONS.add(condition);
+}
+
+export function hasProjectCustomConditions(): boolean {
+  return EXPORT_CONDITIONS.size > DEFAULT_EXPORT_CONDITIONS.size;
 }
 
 /** The bundler condition set minus "types" — what an opted-in --npm-static
@@ -1020,20 +1024,22 @@ export function resolveBareModule(
   // never consulted — mirroring the shadowed world the tsgo host serves.
   const runtimeImport = mode === "runtime-js" || mode === "runtime-source";
   const byPath = mode === "by-path";
-  const npmStatic =
-    mode === "js-only" ||
-    (!runtimeImport &&
-      !byPath &&
-      mode !== "types-only" &&
-      (isNpmStaticPackage(pkgName) ||
-        (npmStaticActive() && isNpmStaticPackage(aliasedPackageOf(fromFile, pkgName)))));
+  const optedIn =
+    mode !== "js-only" &&
+    !runtimeImport &&
+    !byPath &&
+    (isNpmStaticPackage(pkgName) ||
+      (npmStaticActive() && isNpmStaticPackage(aliasedPackageOf(fromFile, pkgName))));
+  const npmStatic = mode === "js-only" || (mode !== "types-only" && optedIn);
   const conditions = runtimeImport
     ? RUNTIME_IMPORT_CONDITIONS
     : npmStatic
       ? resolutionKind === "require"
         ? JS_REQUIRE_CONDITIONS
         : JS_ONLY_CONDITIONS
-      : EXPORT_CONDITIONS;
+      : optedIn
+        ? DEFAULT_EXPORT_CONDITIONS
+        : EXPORT_CONDITIONS;
   const runtimeOnly = runtimeImport || npmStatic;
 
   const inPackage = (

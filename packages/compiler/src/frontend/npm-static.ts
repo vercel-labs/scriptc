@@ -4,7 +4,7 @@
  * Eligibility failures and package preflight errors become explicit refusals. */
 import { basename, dirname } from "node:path";
 import type { FrontendServices } from "./services.js";
-import { isBundledShimForwarder } from "./package-shims.js";
+import { isBundledShimForwarder, isShimInstalledTypesCopy } from "./package-shims.js";
 import type {
   NpmStaticDeclarationOverloads,
   NpmStaticDeclarationProperties,
@@ -714,6 +714,9 @@ export function npmStaticFsShadow(services: FrontendServices): NpmStaticFsShadow
       const target = shadowTargetOf(path);
       if (!target) return false;
       if (isBundledShimForwarder(path)) return false;
+      // The copy of a shimmed package's declaration entry that serves its
+      // installed types is a virtual file, not one of the package's.
+      if (isShimInstalledTypesCopy(path)) return false;
       if (target.viaTypes) return true; // the @types twin hides whole
       return isDeclarationFileName(path) || isUnloadableInstalledTsSource(path);
     },

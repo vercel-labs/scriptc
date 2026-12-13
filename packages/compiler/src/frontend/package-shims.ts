@@ -17,7 +17,13 @@
  *   shadow: the installed package's types entry (index.d.ts) reads as a
  *   re-export of the shim, so types resolve per importer like the real
  *   package's declarations (tsconfig `paths` would map every importer to one
- *   file).
+ *   file). The entry also serves the installed declarations' types only,
+ *   through a copy of the entry beside it (`index.scriptc-installed.d.ts`): a
+ *   name only the installed package declares still resolves behind an erased
+ *   `import type` (#5478). The shim's exports come first, so a name both
+ *   declare keeps the shim's type — the implementation the program runs — and
+ *   using an export the shim does not implement as a value stays a
+ *   compile-time error.
  *
  * - unloaded: a package the project declares never loaded
  *   (`"scriptc": { "packages": { "encoding": "unloaded" } }` in the entry's
@@ -39,7 +45,7 @@
  * spelling (`"dd-trace": "./native-shims/dd-trace.ts"`) would add the path
  * as a project-owned implementation entry here.
  */
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { packageShimRoot, tsgoPath } from "./dts-paths.js";
 import { trackedDirectoryExists, trackedReadFile, trackedRealpath } from "./input-tracker.js";
 import { readProjectConfig } from "../project-config.js";
@@ -426,15 +432,85 @@ function subpathShimOfDeclarationPath(path: string): string | null {
   return null;
 }
 
+/** The name part of the copy of a shimmed package's declaration entry that
+ * serves the installed declarations themselves (see
+ * packageShimDeclarationText): `index.d.ts` reads as
+ * `index.scriptc-installed.d.ts` beside it, in the same directory so the
+ * entry's own relative re-exports resolve unchanged. */
+const INSTALLED_TYPES_MARKER = ".scriptc-installed";
+
+/** The copy path of a declaration entry: `index.d.ts` ->
+ * `index.scriptc-installed.d.ts`, and the same insertion for a `.d.mts` or
+ * `.d.cts` entry. */
+function installedTypesCopyOf(declPath: string): string | null {
+  const ext = /\.d\.(?:ts|mts|cts)$/.exec(declPath);
+  return ext === null ? null : `${declPath.slice(0, ext.index)}${INSTALLED_TYPES_MARKER}${ext[0]}`;
+}
+
+/** The declaration entry a copy path copies, or null when `path` is not
+ * one. */
+function installedTypesSourceOf(copyPath: string): string | null {
+  const at = copyPath.lastIndexOf(`${INSTALLED_TYPES_MARKER}.d.`);
+  if (at < 0) return null;
+  const source = `${copyPath.slice(0, at)}${copyPath.slice(at + INSTALLED_TYPES_MARKER.length)}`;
+  return /\.d\.(?:ts|mts|cts)$/.test(source) ? source : null;
+}
+
+/** Whether `path` is the copy of a shimmed package's declaration entry: the
+ * virtual file the checker resolves the installed types through. */
+export function isShimInstalledTypesCopy(path: string): boolean {
+  const source = installedTypesSourceOf(path);
+  if (source === null) return false;
+  return shimOfDeclarationPath(source) !== null || subpathShimOfDeclarationPath(source) !== null;
+}
+
+/** The installed declaration text a copy serves: the entry as the package
+ * publishes it, for the checker's type-only names. */
+function installedTypesCopyText(path: string): string | null {
+  if (!isShimInstalledTypesCopy(path)) return null;
+  return trackedReadFile(installedTypesSourceOf(path)!);
+}
+
+/** The specifier a shadowed declaration entry re-exports its installed
+ * types through, beside itself and with the extension its own module kind
+ * resolves: a copy keeps the entry's resolution mode. */
+function installedTypesSpecifier(entryPath: string, copyPath: string): string {
+  const ext = entryPath.endsWith(".d.mts") ? ".mjs" : entryPath.endsWith(".d.cts") ? ".cjs" : ".js";
+  return `./${basename(copyPath).replace(/\.d\.(?:ts|mts|cts)$/, ext)}`;
+}
+
+/** The shadowed declaration text of a shimmed package's entry: the shim's
+ * exports first, then the installed declarations' types only.
+ *
+ * A name the installed package declares but the shim does not implement
+ * stays usable in type positions (an erased `import type`, #5478), while a
+ * value use of it still fails: the type-only export has no value meaning
+ * ("only refers to a type"). A name both declare resolves to the shim's own
+ * (the first `export *` answers it), so the runtime's types stay the shim's
+ * and the shim keeps its rule that an unimplemented export is a compile-time
+ * error to use as a value. */
+function shimDeclarationText(entryPath: string, shimText: string): string {
+  const copy = installedTypesCopyOf(entryPath);
+  if (copy === null) return shimText;
+  const specifier = JSON.stringify(installedTypesSpecifier(entryPath, copy));
+  return `${shimText}export type * from ${specifier};\n`;
+}
+
 /** The fs-shadow answer for a shimmed package's declaration entry: the
  * installed `index.d.ts` reads as a re-export of the version's shim module,
- * so the checker types each importer against its own version. Undefined
- * for every other path. */
+ * so the checker types each importer against its own version. Its copy
+ * (`index.scriptc-installed.d.ts`) reads as the installed declarations
+ * themselves. Undefined for every other path. */
 export function packageShimDeclarationText(path: string): string | undefined {
+  const installed = installedTypesCopyText(path);
+  if (installed !== null) return installed;
   const subpath = subpathShimOfDeclarationPath(path);
   if (subpath !== null) {
     const target = JSON.stringify(tsgoPath(subpath));
-    return `// scriptc: this package subpath compiles from its built-in implementation.\nexport * from ${target};\n`;
+    return shimDeclarationText(
+      path,
+      `// scriptc: this package subpath compiles from its built-in implementation.\nexport * from ${target};\n`,
+    );
   }
   const located = shimOfDeclarationPath(path);
   if (located === null) return undefined;
@@ -454,7 +530,10 @@ export function packageShimDeclarationText(path: string): string | undefined {
   if (entry === null) return undefined;
   const target = JSON.stringify(tsgoPath(entry));
   const defaultLine = shim.defaultExport === true ? `export { default } from ${target};\n` : "";
-  return `// scriptc: this package compiles from its built-in implementation.\nexport * from ${target};\n${defaultLine}`;
+  return shimDeclarationText(
+    path,
+    `// scriptc: this package compiles from its built-in implementation.\nexport * from ${target};\n${defaultLine}`,
+  );
 }
 
 /** True for a file of the shipped package shims. They are compiler-owned

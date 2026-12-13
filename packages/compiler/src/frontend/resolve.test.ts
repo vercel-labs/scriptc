@@ -180,8 +180,17 @@ test("package imports inside a --npm-static package answer the shipped JavaScrip
           name: "colors",
           version: "1.0.0",
           type: "module",
-          exports: "./source/index.js",
+          exports: {
+            ".": "./source/index.js",
+            "./detect": {
+              node: {
+                import: "./source/vendor/detect/index.js",
+                require: "./source/vendor/detect/require.cjs",
+              },
+            },
+          },
           imports: {
+            "#self": "colors/detect",
             "#styles": "./source/vendor/styles/index.js",
             "#detect": {
               node: "./source/vendor/detect/index.js",
@@ -194,6 +203,7 @@ test("package imports inside a --npm-static package answer the shipped JavaScrip
       writeFile(join(pkg, "source", "index.d.ts"), "export {};\n"),
       writeFile(join(vendor, "styles", "index.js"), "export default {};\n"),
       writeFile(join(vendor, "styles", "index.d.ts"), "export {};\n"),
+      writeFile(join(vendor, "detect", "require.cjs"), "module.exports = 1;\n"),
       writeFile(join(vendor, "detect", "index.js"), "export default 1;\n"),
       writeFile(join(vendor, "detect", "index.d.ts"), "export {};\n"),
       writeFile(join(vendor, "detect", "browser.js"), "export default 0;\n"),
@@ -209,6 +219,12 @@ test("package imports inside a --npm-static package answer the shipped JavaScrip
     setNpmStaticPackages(["colors"]);
     expect(resolveProjectModule(from, "#styles")).toBe(join(vendor, "styles", "index.js"));
     expect(resolveProjectModule(from, "#detect")).toBe(join(vendor, "detect", "index.js"));
+    for (const specifier of ["colors/detect", "#self"]) {
+      expect(resolveProjectModule(from, specifier)).toBe(join(vendor, "detect", "index.js"));
+      expect(resolveProjectModule(from, specifier, "require")).toBe(
+        join(vendor, "detect", "require.cjs"),
+      );
+    }
     expect(resolveProjectModule(from, "#missing")).toBeNull();
   } finally {
     setNpmStaticPackages([]);

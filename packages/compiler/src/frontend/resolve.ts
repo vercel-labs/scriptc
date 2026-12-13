@@ -506,17 +506,23 @@ function loadAsJsDirectory(base: string): string | null {
  * sources this world finds are the ones the checker types. */
 const DEFAULT_EXPORT_CONDITIONS = new Set(["types", "import", "default", SCRIPTC_CONDITION]);
 const EXPORT_CONDITIONS = new Set(DEFAULT_EXPORT_CONDITIONS);
+let customModes: readonly string[] = [];
+
+export function projectModeConditions(): readonly string[] {
+  return customModes;
+}
 
 /** Project conditions augment the checker's bundler conditions, not the
  * separate runtime conditions for static npm packages or Node. */
 export function setProjectCustomConditions(conditions: readonly string[] | undefined): void {
+  customModes = conditions?.filter((key) => key === "require" || key === "import") ?? [];
   EXPORT_CONDITIONS.clear();
   for (const condition of DEFAULT_EXPORT_CONDITIONS) EXPORT_CONDITIONS.add(condition);
   if (conditions) for (const condition of conditions) EXPORT_CONDITIONS.add(condition);
 }
 
 export function hasProjectCustomConditions(): boolean {
-  return EXPORT_CONDITIONS.size > DEFAULT_EXPORT_CONDITIONS.size;
+  return customModes.length > 0 || EXPORT_CONDITIONS.size > DEFAULT_EXPORT_CONDITIONS.size;
 }
 
 /** The bundler condition set minus "types" — what an opted-in --npm-static
@@ -525,6 +531,18 @@ export function hasProjectCustomConditions(): boolean {
  * package.json the tsgo host serves for the same package. */
 const JS_ONLY_CONDITIONS = new Set(["import", "default", SCRIPTC_CONDITION]);
 const JS_REQUIRE_CONDITIONS = new Set(["require", "default", SCRIPTC_CONDITION]);
+
+function staticConditions(kind: "import" | "require"): ReadonlySet<string> {
+  return kind === "require" ? JS_REQUIRE_CONDITIONS : JS_ONLY_CONDITIONS;
+}
+
+function staticRuntimeManifest(pkg: PkgJson): PkgJson {
+  // The transform replaces the imports and exports maps, leaving the cached
+  // originals available to the declaration checker.
+  const manifest = { ...pkg };
+  npmStaticTransformPkgJson(manifest);
+  return manifest;
+}
 
 /** Node's ESM runtime conditions. Source-only workspace detection follows
  * the executable branch rather than the checker-only "types" branch. */
@@ -733,7 +751,11 @@ export function nearestInvalidPackageJsonPath(fromFile: string): string | null {
  * source path with the usual bundler extension substitution, or null.
  * Relative specifiers, real node_modules packages, and builtins are other
  * resolvers' business; callers try those first. */
-export function resolveProjectImport(fromFile: string, specifier: string): string | null {
+export function resolveProjectImport(
+  fromFile: string,
+  specifier: string,
+  kind: "import" | "require" = "import",
+): string | null {
   // --provenance-sources (flag-gated; the registry is empty otherwise): a
   // registered bare specifier answers its attested SOURCE entry — the one
   // chokepoint that makes preflight's user-module edges, the module
@@ -750,45 +772,28 @@ export function resolveProjectImport(fromFile: string, specifier: string): strin
   const pkgDir = nearestPkgDir(dirname(resolve(fromFile)));
   if (pkgDir === null) return null;
   const pkg = pkgJsonOf(pkgDir);
-  if (!pkg) return null;
-  let target: string | null = null;
-  if (specifier.startsWith("#")) {
-    // Node's validity rule: only the bare "#" is never resolvable ("#/..."
-    // matches "#/*"-pattern keys on current Node).
-    if (specifier === "#") return null;
-    // Inside an opted-in --npm-static package, an imports entry resolves
-    // the way the tsgo host's fs shadow does: the transformed document
-    // (the "node" condition hoisted), the runtime JS conditions, and the
-    // shipped JS rather than a declaration twin (see resolveRelativeModule).
-    if (npmStaticPackageOfPath(resolve(fromFile)) !== null) {
-      const transformed = JSON.parse(JSON.stringify(pkg)) as PkgJson & Record<string, unknown>;
-      npmStaticTransformPkgJson(transformed);
-      const jsTarget = resolvePackageImports(transformed.imports, specifier, JS_ONLY_CONDITIONS);
-      if (jsTarget === null || !jsTarget.startsWith("./")) return null;
-      const jsPath = join(pkgDir, jsTarget);
-      return normalizeResolvedAnswer(loadAsJsFile(jsPath) ?? loadAsJsDirectory(jsPath));
-    }
-    target = resolvePackageImports(pkg.imports, specifier, EXPORT_CONDITIONS);
-    // An imports target that is not "./"-relative is PACKAGE_RESOLVE'd as
-    // a bare specifier (Node's PACKAGE_IMPORTS_EXPORTS_RESOLVE): the
-    // project-internal half of that re-entry is the self-name rule below —
-    // recurse with the target as the specifier (from the same package
-    // scope). Targets naming real node_modules packages answer null here;
-    // callers' npm resolution owns those.
-    if (target !== null && !target.startsWith("./") && !target.startsWith("#")) {
-      return resolveProjectImport(join(pkgDir, "package.json"), target);
-    }
-  } else if (typeof pkg.name === "string" && pkg.name !== "" && pkg.exports !== undefined) {
-    // Self-name: the specifier's package-name part must equal the nearest
-    // package.json's name; the remainder is an exports subpath.
-    const parts = specifier.split("/");
-    const nameLen = specifier.startsWith("@") ? 2 : 1;
-    const pkgName = parts.slice(0, nameLen).join("/");
-    if (pkgName !== pkg.name || parts.length < nameLen) return null;
-    const subpath = parts.length === nameLen ? "." : "./" + parts.slice(nameLen).join("/");
-    target = resolveExports(pkg.exports, subpath, EXPORT_CONDITIONS);
-  }
+  if (!pkg || specifier === "#") return null;
+  const privateImport = specifier.startsWith("#");
+  const name = privateImport ? "" : packageNameOfSpecifier(specifier);
+  if (!privateImport && (!name || name !== pkg.name || pkg.exports === undefined)) return null;
+
+  // Self-references and private imports in a static package see the same
+  // runtime manifest and edge conditions as a bare import of that package.
+  const npmStatic = npmStaticPackageOfPath(resolve(fromFile)) !== null;
+  const manifest = npmStatic ? staticRuntimeManifest(pkg) : pkg;
+  const conditions = npmStatic ? staticConditions(kind) : EXPORT_CONDITIONS;
+  const target = privateImport
+    ? resolvePackageImports(manifest.imports, specifier, conditions)
+    : resolveExports(manifest.exports, "." + specifier.slice(name.length), conditions);
   if (target === null) return null;
+  // A private import may redirect to the same package by name.
+  if (privateImport && !target.startsWith("./") && !target.startsWith("#")) {
+    return resolveProjectImport(join(pkgDir, "package.json"), target, kind);
+  }
+  if (npmStatic) {
+    if (!target.startsWith("./")) return null;
+    return normalizeResolvedAnswer(loadTargetInPass(pkgDir, target, "js", true));
+  }
   const path = join(pkgDir, target);
   // A target spelling `./x.mjs` beside `x.d.mts` answers the declaration:
   // bundler resolution substitutes .mjs -> .mts -> .d.mts. Node loads the
@@ -804,7 +809,11 @@ export function resolveProjectImport(fromFile: string, specifier: string): strin
  * self-references, provenance entries, and TypeScript-entry workspace
  * packages all meet here; builtins and JavaScript npm packages deliberately
  * answer null for their dedicated callers. */
-export function resolveProjectModule(fromFile: string, specifier: string): string | null {
+export function resolveProjectModule(
+  fromFile: string,
+  specifier: string,
+  kind: "import" | "require" = "import",
+): string | null {
   if (isRelativeSpecifier(specifier) || isAbsolute(specifier)) {
     // A bundled copy's forwarder (a virtual declaration module) answers
     // the shim it forwards to.
@@ -815,7 +824,7 @@ export function resolveProjectModule(fromFile: string, specifier: string): strin
   }
   if (specifier.startsWith("node:")) return null;
   return (
-    resolveProjectImport(fromFile, specifier) ??
+    resolveProjectImport(fromFile, specifier, kind) ??
     resolveWorkspaceSourceModule(fromFile, specifier)?.typesFile ??
     null
   );
@@ -1034,9 +1043,7 @@ export function resolveBareModule(
   const conditions = runtimeImport
     ? RUNTIME_IMPORT_CONDITIONS
     : npmStatic
-      ? resolutionKind === "require"
-        ? JS_REQUIRE_CONDITIONS
-        : JS_ONLY_CONDITIONS
+      ? staticConditions(resolutionKind)
       : optedIn
         ? DEFAULT_EXPORT_CONDITIONS
         : EXPORT_CONDITIONS;
@@ -1070,18 +1077,7 @@ export function resolveBareModule(
       return member !== null && !isNodeModulesPath(member) ? { ...r, workspaceDir: member } : r;
     };
     const rawPkg = pkgJsonOf(nmPkgDir);
-    // The opted-in exports lookup runs over the SAME transformed document
-    // the tsgo host serves (types stripped, runtime conditions preserved) — the two
-    // resolvers must answer one file. Cloned per lookup; never cached, so
-    // the raw cache stays clean for flagless compiles.
-    const pkg =
-      npmStatic && rawPkg !== null
-        ? (() => {
-            const clone = JSON.parse(JSON.stringify(rawPkg)) as PkgJson & Record<string, unknown>;
-            npmStaticTransformPkgJson(clone);
-            return clone;
-          })()
-        : rawPkg;
+    const pkg = npmStatic && rawPkg !== null ? staticRuntimeManifest(rawPkg) : rawPkg;
     if (pkg?.exports !== undefined && !byPath) {
       const target = resolveExports(pkg.exports, subpath, conditions);
       if (target !== null) {

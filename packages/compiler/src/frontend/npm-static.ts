@@ -160,10 +160,9 @@ export function isNpmStaticPackage(name: string | null): boolean {
  * classification (unselectedPackageJsFile/userFiles) all agree the opt-in claims
  * them. */
 export function npmStaticPackageOfPath(path: string): string | null {
-  const pkg = npmPackageNameOf(path);
-  if (pkg !== null) return activePackages.has(pkg) ? pkg : null;
-  const ws = workspacePackageOfPath(path.split("\\").join("/"));
-  return ws !== null && activePackages.has(ws) ? ws : null;
+  if (!npmStaticActive()) return null;
+  const target = shadowTargetOf(path);
+  return target?.viaTypes === false ? target.pkg : null;
 }
 
 /** Records why a package cannot compile statically this attempt (first
@@ -373,9 +372,7 @@ function npmStaticTransformPkgJsonText(path: string, text: string, declared = fa
 
 /** Keep the package's own declarations without enabling project conditions. */
 export function npmStaticDeclarationManifest(path: string, text: string): string {
-  return npmStaticActive() && shadowTargetOf(path)?.viaTypes === false
-    ? npmStaticTransformPkgJsonText(path, text, true)
-    : text;
+  return npmStaticTransformPkgJsonText(path, text, true);
 }
 
 function transformPkgJsonText(text: string, declared: boolean): string {

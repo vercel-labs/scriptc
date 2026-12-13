@@ -7,9 +7,10 @@ export const wasmSignatures = defineLibFnSignatures({
    * (wasm/translate.ts), found at run time by the SHA-256 of their bytes.
    * compile and instantiate over bytes settle on a later loop turn;
    * instantiate over a Module settles now, as in Node. `wasm.is` answers
-   * instanceof for Module, Instance, Memory, Table and Global (kinds 0-4)
-   * and CompileError, LinkError and RuntimeError (5-7); `wasm.errorNew`
-   * constructs one of the error classes (kind 5-7, message, options). */
+   * instanceof for Module, Instance, Memory, Table and Global (kinds 0-4),
+   * CompileError, LinkError and RuntimeError (5-7), and Tag and Exception
+   * (8-9); `wasm.errorNew` constructs one of the error classes (kind 5-7,
+   * message, options). */
   "wasm.compile": { argTypes: [DYN], result: { kind: "promise", inner: DYN } },
   "wasm.validate": { argTypes: [DYN], result: BOOL },
   "wasm.instantiate": { argTypes: [DYN, DYN], result: { kind: "promise", inner: DYN } },
@@ -17,15 +18,18 @@ export const wasmSignatures = defineLibFnSignatures({
   "wasm.instanceNew": { argTypes: [DYN, DYN], result: DYN },
   "wasm.is": { argTypes: [DYN, F64], result: BOOL },
   "wasm.errorNew": { argTypes: [F64, DYN, DYN], result: DYN },
-  /** new WebAssembly.Memory(descriptor), Table(descriptor, value) and
-   * Global(descriptor, value) (an undefined value is the type's default);
-   * `wasm.withoutNew` throws the TypeError for Module, Instance, Memory,
-   * Table or Global (kinds 0-4) called without new, after its arguments
-   * evaluate. */
+  /** new WebAssembly.Memory(descriptor), Table(descriptor, value),
+   * Global(descriptor, value) (an undefined value is the type's default),
+   * Tag(descriptor) and Exception(tag, values, options); `wasm.newRefusal`
+   * answers the function value a call to Module, Instance, Memory, Table,
+   * Global, Tag or Exception (kinds 0-6) without new reaches, which throws
+   * Node's TypeError once the call has evaluated its arguments. */
   "wasm.memoryNew": { argTypes: [DYN], result: DYN },
   "wasm.tableNew": { argTypes: [DYN, DYN], result: DYN },
   "wasm.globalNew": { argTypes: [DYN, DYN], result: DYN },
-  "wasm.withoutNew": { argTypes: [F64, DYN, DYN], result: DYN },
+  "wasm.tagNew": { argTypes: [DYN], result: DYN },
+  "wasm.exceptionNew": { argTypes: [DYN, DYN, DYN], result: DYN },
+  "wasm.newRefusal": { argTypes: [F64], result: DYN },
   /** WebAssembly.Module.imports(module), exports(module) and
    * customSections(module, name): checked-dynamic arrays of descriptor
    * objects and ArrayBuffers. */

@@ -56545,6 +56545,8 @@
           "tests/corpus/webassembly-spec-int/main.mjs",
           "tests/corpus/webassembly-spec-memory/main.mjs",
           "tests/corpus/webassembly-spec-table/main.mjs",
+          "tests/corpus/webassembly-tag-exception-cycle.ts",
+          "tests/corpus/webassembly-tag-exception.ts",
           "tests/corpus/webassembly-typed.ts",
           "tests/corpus/webassembly-worker.ts",
           "tests/corpus/webassembly-wpt-jsapi.mjs",
@@ -58171,7 +58173,9 @@
           "tests/corpus/webassembly-spec-imports/main.mjs",
           "tests/corpus/webassembly-jsapi.mjs",
           "tests/corpus/webassembly-wpt-jsapi.mjs",
-          "tests/corpus/webassembly-dylink/main.mjs"
+          "tests/corpus/webassembly-dylink/main.mjs",
+          "tests/corpus/webassembly-tag-exception.ts",
+          "tests/corpus/webassembly-tag-exception-cycle.ts"
         ]
       },
       "anchorSource": "exact"

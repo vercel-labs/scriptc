@@ -295,6 +295,8 @@ typedef enum {
   Y(TRACING) /* trace_events.Tracing (scr_async_dyn.c) */ \
   Y(URL_PATTERN) /* the global URLPattern class (scr_urlpattern.c) */ \
   Y(UTF8_STREAM) /* fs.Utf8Stream (scr_fs_utf8_stream.c) */ \
+  Y(WASM_EXCEPTION) \
+  Y(WASM_TAG) \
   Y(WEAK_REF) /* WeakRef (scr_json.c) */ \
   Y(WEBSOCKET) /* the global WebSocket client (scr_websocket.c) */ \
   Y(WS_COMPRESSION) /* CompressionStream (scr_webstream_compress.c) */ \

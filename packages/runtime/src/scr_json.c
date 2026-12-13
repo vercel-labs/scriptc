@@ -11825,6 +11825,7 @@ ScrDyn *scr_dyn_new_handle(void *h, ScrDynHandleTag tag) {
       tag == SCR_DYNH_INTL_NUMBER_FORMAT || tag == SCR_DYNH_INTL_DATE_TIME_FORMAT ||
       tag == SCR_DYNH_INTL_LIST_FORMAT ||
       tag == SCR_DYNH_X509_CERT ||
+      tag == SCR_DYNH_WASM_EXCEPTION ||
       ((tag == SCR_DYNH_SET || tag == SCR_DYNH_MAP) &&
        ((ScrMap *)h)->traced != 0);
   return d;

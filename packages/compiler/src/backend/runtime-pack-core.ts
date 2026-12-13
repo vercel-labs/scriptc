@@ -96,6 +96,7 @@ export interface RuntimeFeatureSet extends NativeLinkFeatures {
   youngNursery: boolean;
   eventTarget: boolean;
   wasm: boolean;
+  wasmStreaming: boolean;
   dynTier: boolean;
   streamDyn: boolean;
   handleProps: boolean;
@@ -405,6 +406,7 @@ export function effectiveRuntimeFeatures(
     youngNursery: features.youngNursery === true,
     eventTarget: features.eventTarget === true,
     wasm: features.wasm === true,
+    wasmStreaming: features.wasmStreaming === true,
     // The JavaScript object model build's code is the dynamic tier's, so a
     // program with it links the dynamic-tier units too.
     dynTier: features.dynTier === true || jsObjectModel,

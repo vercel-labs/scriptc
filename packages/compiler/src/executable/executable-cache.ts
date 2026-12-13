@@ -73,6 +73,9 @@ export interface EarlyExecutableNativeFeatures {
   webSocket?: boolean;
   eventTarget?: boolean;
   wasm?: boolean;
+  /** WebAssembly.compileStreaming and instantiateStreaming:
+   * scr_wasm_streaming.c with the fetch unit. */
+  wasmStreaming?: boolean;
   warningReplace?: boolean;
   promiseRejectDyn?: boolean;
   jsObjectModel?: boolean;

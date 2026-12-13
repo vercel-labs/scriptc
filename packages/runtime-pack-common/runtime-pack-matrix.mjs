@@ -362,6 +362,7 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   ["scr_dh.c", "dh"],
   ["scr_pki.c", "pki"],
   ["scr_wasm.c", "wasm"],
+  ["scr_wasm_streaming.c", "wasmStreaming"],
   ["scr_webcrypto.c", "webcrypto"],
   ["scr_webcrypto_pki.c", all("webcrypto", "pki")],
   ["scr_ed25519.c", all("pki", "ed25519")],

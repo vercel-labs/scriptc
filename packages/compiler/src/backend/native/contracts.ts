@@ -277,6 +277,9 @@ export interface CcOptions {
   eventTarget?: boolean;
   /** The WebAssembly API: compiles scr_wasm.c. */
   wasm?: boolean;
+  /** WebAssembly.compileStreaming and instantiateStreaming: compiles
+   * scr_wasm_streaming.c alongside the fetch unit. */
+  wasmStreaming?: boolean;
   /** SCR_WARNING_REPLACE: process.emitWarning replacement support. */
   warningReplace?: boolean;
   /** SCR_PROMISE_REJECT_DYN: the scr_async.c build with the reject closure

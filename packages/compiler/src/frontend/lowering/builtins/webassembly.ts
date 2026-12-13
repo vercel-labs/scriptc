@@ -22,12 +22,15 @@ import { isWebAssemblyType } from "../../type-mapper.js";
  *   - the classes called without `new` throw Node's TypeError
  *     (wasm.withoutNew);
  *   - `v instanceof WebAssembly.<Class>` lowers to wasm.is;
- *   - the error classes construct with or without `new` (wasm.errorNew).
+ *   - the error classes construct with or without `new` (wasm.errorNew);
+ *   - compileStreaming and instantiateStreaming lower to the fetch unit's
+ *     response checks and body read (scr_wasm_streaming.c), over the same
+ *     SHA-256 lookup.
  * Every other reached use of the API value (the classes as values, the
- * streaming functions, Tag and Exception) still fences at its expression
- * with webAssemblyDiag: a build error in TypeScript sources, a located
- * runtime fence in JavaScript ones. typeof needs no value and folds to Node's
- * answer. A lowering marks the lowerer, so the build translates the
+ * streaming functions read as values, Tag and Exception) still fences at its
+ * expression with webAssemblyDiag: a build error in TypeScript sources, a
+ * located runtime fence in JavaScript ones. typeof needs no value and folds to
+ * Node's answer. A lowering marks the lowerer, so the build translates the
  * modules it discovers (lowerToIr). */
 
 /** The classes `wasm.is` answers, by kind. */
@@ -271,6 +274,23 @@ export function lowerWebAssemblyCall(lowerer: Lowerer, call: ts.CallExpression):
     };
   }
   const isError = member === "CompileError" || member === "LinkError" || member === "RuntimeError";
+  if (member === "compileStreaming" || member === "instantiateStreaming") {
+    const args = lowerArgs(
+      lowerer,
+      call.arguments.nodes,
+      member === "compileStreaming" ? 1 : 2,
+      loc,
+    );
+    if (args === null) return null;
+    lowerer.usesWebAssembly = true;
+    return {
+      kind: "libCall",
+      fn: member === "compileStreaming" ? "wasm.compileStreaming" : "wasm.instantiateStreaming",
+      args,
+      type: { kind: "promise", inner: DYN },
+      loc,
+    };
+  }
   if (member !== "compile" && member !== "instantiate" && member !== "validate" && !isError)
     return null;
   const used = member === "instantiate" || isError ? 2 : 1;

@@ -3072,6 +3072,10 @@ const RUNTIME_FEATURE_RULES = {
   }),
   /** The WebAssembly API (scr_wasm.c). */
   wasm: rule({ prefixes: ["wasm."] }),
+  /** WebAssembly.compileStreaming and instantiateStreaming
+   * (scr_wasm_streaming.c), which also link the fetch unit whose Response
+   * they read: the matrix and the link plan gate the unit on both facts. */
+  wasmStreaming: rule({ fns: ["wasm.compileStreaming", "wasm.instantiateStreaming"] }),
   /** crypto.subtle importKey/sign/verify/digest and CryptoKey:
    * scr_webcrypto.c. A KeyObject's toCryptoKey on an untyped value
    * dispatches through the KeyObject handle, whose conversion hook that
@@ -3374,6 +3378,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     bigintBytes: false,
     sparseArrays: false,
     wasm: false,
+    wasmStreaming: false,
     webcrypto: false,
     zlib: false,
     brotli: false,

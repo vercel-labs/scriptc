@@ -307,6 +307,7 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
     "scr_event_target.c",
   ),
   unit((u) => u.opts.wasm, "scr_wasm.c"),
+  unit((u) => u.opts.wasmStreaming === true, "scr_wasm_streaming.c"),
   // Module namespace objects as checked-dynamic values.
   unit((u) => u.opts.moduleNamespace === true, "scr_module_namespace.c"),
   // A module namespace as the frozen null-prototype object typed code sees.

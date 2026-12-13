@@ -184,6 +184,7 @@ async function tryFastPath(): Promise<number | null> {
     ...(values["detached-exit"] ? { detachedExit: true as const } : {}),
     ...(values["large-pages"] ? { largePages: true as const } : {}),
     ...(values["cpu-dispatch"] === true ? { cpuDispatch: true as const } : {}),
+    ...(values["wasm-simd"] === false ? { wasmSimd: false as const } : {}),
     ...(checker === undefined ? {} : { checker }),
     npmStatic,
     // Only builds with the computed-access shape reach this route, and the

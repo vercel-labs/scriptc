@@ -47,6 +47,16 @@ const http = new HttpError("not found");
 console.log(JSON.stringify({ ...http, name: http.name, message: http.message }));
 console.log(Object.keys(http).join(","));
 
+// A generic class instantiates its field types per use, and a spread of the
+// instance copies the instantiated fields.
+class Box<T> {
+  value: T;
+  constructor(value: T) {
+    this.value = value;
+  }
+}
+console.log(JSON.stringify({ ...new Box("v") }));
+
 // An accessor declared with `get` lives on the prototype, so a spread of the
 // instance leaves it out.
 class Counter {

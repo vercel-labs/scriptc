@@ -65,6 +65,30 @@ console.log(b.x, b.z);
   );
 });
 
+test("an instantiated generic class spreads its instantiated fields", async () => {
+  const result = await compileSource(`
+class Box<T> { value: T; constructor(value: T) { this.value = value; } }
+const copy = { ...new Box(1) };
+console.log(copy.value);
+`);
+  expect(diagnostics(result)).toEqual([]);
+});
+
+test("a field made non-enumerable refuses the spread that counted on it", async () => {
+  const result = await compileSource(`
+class A { x = 1; }
+const a = new A();
+Object.defineProperty(a, "x", { enumerable: false });
+const b = { ...a };
+console.log(b);
+`);
+  expect(diagnostics(result)).toContainEqual(
+    expect.stringMatching(
+      /^SC1090: object spread of 'A' sources where 'x' may not stay enumerable/,
+    ),
+  );
+});
+
 test("Object.keys of an error compiles", async () => {
   const result = await compileSource(`
 const err = new Error("boom");

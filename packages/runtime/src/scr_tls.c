@@ -2826,6 +2826,7 @@ typedef struct ScrTlsSock {
   bool notify_sent;
   bool established; /* the handshake stood — socket.authorized reads gate on it */
   uint16_t group_tls_id;
+  unsigned ffdh_bits;
   unsigned char tls12_master[48];
   unsigned char tls12_client_random[32];
   unsigned char tls12_server_random[32];
@@ -4430,7 +4431,11 @@ static void scr_tls_record_group(ScrTlsSock *t) {
     t->group_tls_id = hs->offered_group_id;
   } else {
     mbedtls_ecp_group_id grp = mbedtls_ecdh_get_grp_id(&hs->ecdh_ctx);
-    if (grp != MBEDTLS_ECP_DP_NONE) t->group_tls_id = mbedtls_ssl_get_tls_id_from_ecp_group_id(grp);
+    if (grp != MBEDTLS_ECP_DP_NONE) {
+      t->group_tls_id = mbedtls_ssl_get_tls_id_from_ecp_group_id(grp);
+    } else {
+      t->ffdh_bits = (unsigned)mbedtls_dhm_get_bitlen(&hs->dhm_ctx);
+    }
   }
 }
 
@@ -8631,6 +8636,8 @@ static bool scr_tls_group_facts(uint16_t tls_id, const char **name, unsigned *bi
   }
 }
 
+static bool scr_tls_group_is_ff(uint16_t tls_id) { return tls_id >= 0x0100 && tls_id <= 0x0104; }
+
 static bool scr_tls_group_hybrid(uint16_t tls_id, const char **name) {
   switch (tls_id) {
     case 0x11eb: *name = "SecP256r1MLKEM768"; return true;
@@ -8652,15 +8659,30 @@ ScrDyn *scr_tls_sock_ephemeral_key_info(ScrNetSocket *s) {
   unsigned bits = 0;
   bool classic = scr_tls_group_facts(t->group_tls_id, &name, &bits);
   bool hybrid = !classic && scr_tls_group_hybrid(t->group_tls_id, &name);
-  if (t->group_tls_id == 0 || (!classic && !hybrid)) return scr_dyn_new_obj();
+  bool finite_field = classic && scr_tls_group_is_ff(t->group_tls_id);
   ScrDyn *out = scr_dyn_new_obj();
-  ScrStr *type = scr_str_new(hybrid ? "TLSGroup" : "ECDH", hybrid ? 8 : 4);
+  if (t->group_tls_id == 0 || (!classic && !hybrid)) {
+    if (t->ffdh_bits == 0) return out;
+    ScrStr *dh = scr_str_new("DH", 2);
+    scr_dyn_obj_set(out, "type", 4, scr_dyn_new_str(dh));
+    scr_str_release(dh);
+    scr_dyn_obj_set(out, "name", 4, scr_dyn_retain(scr_dyn_undefined()));
+    scr_dyn_obj_set(out, "size", 4, scr_dyn_new_num((double)t->ffdh_bits));
+    return out;
+  }
+  const char *type_name = hybrid ? "TLSGroup" : finite_field ? "DH" : "ECDH";
+  ScrStr *type = scr_str_new(type_name, strlen(type_name));
   scr_dyn_obj_set(out, "type", 4, scr_dyn_new_str(type));
   scr_str_release(type);
-  ScrStr *group = scr_str_new(name, strlen(name));
-  scr_dyn_obj_set(out, "name", 4, scr_dyn_new_str(group));
-  scr_str_release(group);
-  scr_dyn_obj_set(out, "size", 4, hybrid ? scr_dyn_undefined() : scr_dyn_new_num((double)bits));
+  if (finite_field) {
+    scr_dyn_obj_set(out, "name", 4, scr_dyn_retain(scr_dyn_undefined()));
+  } else {
+    ScrStr *group = scr_str_new(name, strlen(name));
+    scr_dyn_obj_set(out, "name", 4, scr_dyn_new_str(group));
+    scr_str_release(group);
+  }
+  scr_dyn_obj_set(out, "size", 4, hybrid ? scr_dyn_retain(scr_dyn_undefined())
+                                         : scr_dyn_new_num((double)bits));
   return out;
 }
 

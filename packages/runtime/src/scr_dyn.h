@@ -2008,6 +2008,11 @@ extern ScrDyn *(*scr_dyn_date_proto_hook)(void);
  * standard-library prototype unit (it cannot name ArrayBuffer.prototype
  * then). */
 extern ScrDyn *(*scr_dyn_array_buffer_proto_hook)(void);
+/* A typed array constructor's prototype object as a value (+1):
+ * dyn.typedArrayPrototype's implementation, in scr_json.c beside the bytes
+ * machinery it is built from. `name` is one of the eleven constructor
+ * names. */
+ScrDyn *scr_dyn_typed_array_prototype(const ScrStr *name);
 /* Object.getPrototypeOf's answer for a primitive: its wrapper prototype
  * where the program has one, else the per-kind cached ordinary object. +1. */
 ScrDyn *scr_dyn_primitive_prototype(double kind);

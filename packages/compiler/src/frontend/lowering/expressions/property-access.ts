@@ -3488,6 +3488,39 @@ export function lowerIntrinsicProperty(
       loc: locOf(expr),
     };
   }
+  // A typed array constructor's prototype as a value in a JavaScript
+  // source: the per-kind prototype object, whose own prototype is the
+  // shared %TypedArray%.prototype the accessor descriptors live on — the
+  // chain effect's base64/hex codecs reflect on at module load. The
+  // libcall materializes and seeds, so the read answers the object before
+  // any instance exists.
+  for (const typedArrayCtor of [
+    "Uint8Array",
+    "Uint8ClampedArray",
+    "Int8Array",
+    "Uint16Array",
+    "Int16Array",
+    "Uint32Array",
+    "Int32Array",
+    "Float16Array",
+    "Float32Array",
+    "Float64Array",
+    "BigUint64Array",
+    "BigInt64Array",
+  ]) {
+    if (
+      isJsSourceFile(ts.getSourceFileOfNode(expr)) &&
+      lowerer.stdlibGlobalMember(expr, typedArrayCtor) === "prototype"
+    ) {
+      return {
+        kind: "libCall",
+        fn: "dyn.typedArrayPrototype",
+        args: [{ kind: "strLit", value: typedArrayCtor, type: STRING, loc: locOf(expr) }],
+        type: DYN,
+        loc: locOf(expr),
+      };
+    }
+  }
   // The standard error subclasses' prototype objects as values: ordinary
   // objects whose parent is Error.prototype (Error.prototype itself has its
   // own lowering above).

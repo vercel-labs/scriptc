@@ -4551,6 +4551,7 @@ static void scr_dyn_get_prototype_unsupported(void) {
   scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
 }
 
+static ScrDyn *scr_dyn_ta_ctor_prototype(ScrBytesElem elem);
 ScrDyn *scr_dyn_get_prototype(ScrDyn *object) {
   if (object == scr_builtin_object_prototype) return scr_dyn_new_null();
   if (object->kind == SCR_DYN_OBJ && scr_errdyn_view_prototype_unchanged(object)) {
@@ -4694,6 +4695,11 @@ ScrDyn *scr_dyn_get_prototype(ScrDyn *object) {
       }
     }
     return scr_dyn_primitive_prototype(5);
+  }
+  if (object->kind == SCR_DYN_BYTES && !object->v.bytes->is_data_view && !object->buffer) {
+    /* A typed array's [[Prototype]] is its kind's prototype object — the
+     * chain the instance member read answers without materializing. */
+    return scr_dyn_ta_ctor_prototype(object->v.bytes->elem);
   }
   if (object->kind == SCR_DYN_ARR && object != scr_builtin_array_prototype) {
     if (object->prototype) return scr_dyn_retain(object->prototype);
@@ -10268,6 +10274,194 @@ static ScrDyn *scr_dyn_bytes_method_value(const ScrStr *name, size_t arity) {
 }
 
 /* Shared view metadata and indexed reads for both compiler backends. */
+/* %TypedArray%.prototype methods, with their lengths: the one table the
+ * instance member read and the prototype object both build from. */
+static const struct { const char *name; size_t arity; } dyn_ta_methods[] = {
+  {"at", 1}, {"copyWithin", 2}, {"entries", 0}, {"every", 1}, {"fill", 1}, {"filter", 1},
+  {"find", 1}, {"findIndex", 1}, {"findLast", 1}, {"findLastIndex", 1}, {"forEach", 1},
+  {"includes", 1}, {"indexOf", 1}, {"join", 1}, {"keys", 0}, {"lastIndexOf", 1}, {"map", 1},
+  {"reduce", 1}, {"reduceRight", 1}, {"reverse", 0}, {"set", 1}, {"slice", 2}, {"some", 1},
+  {"sort", 1}, {"subarray", 2}, {"toLocaleString", 0}, {"toReversed", 0}, {"toSorted", 1},
+  {"toString", 0}, {"values", 0}, {"with", 2},
+};
+
+/* ── %TypedArray%.prototype and the per-kind prototypes as values ─────
+ *
+ * The chain JavaScript defines: a Uint8Array instance's [[Prototype]] is
+ * Uint8Array.prototype, whose own is the one %TypedArray%.prototype every
+ * kind shares, whose own is Object.prototype. The instance member read
+ * answers these members without materializing the chain, so the objects
+ * exist for the programs that reflect on them — effect's base64/hex codecs
+ * read the accessor descriptors off the shared prototype at module load.
+ *
+ * The shared prototype carries the four accessors (buffer, byteLength,
+ * byteOffset, length) as getter properties whose getters brand-check a
+ * typed-array receiver the way the language specifies, and the methods as
+ * the interned values instance reads answer, so `%TypedArray%.prototype
+ * .set` and `u8.set` are one function. Each kind's own prototype adds only
+ * its constructor and BYTES_PER_ELEMENT, and the constructor's `prototype`
+ * is seeded with it so `Uint8Array.prototype` reads agree. What the model
+ * does not carry yet: the %TypedArray% constructor itself (the shared
+ * prototype has no `constructor`), the symbol keys (Symbol.iterator is
+ * `values` in Node, Symbol.toStringTag answers the kind name), and
+ * DataView's separate prototype. */
+
+/* The accessors' getters: the closure's fn field names the member, and the
+ * receiver is whatever the read ran on. Only a typed array answers — a
+ * DataView has its own prototype in the language, and everything else is
+ * the TypeError Node reports. */
+static ScrDyn *dyn_ta_getter_call(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
+  (void)args;
+  (void)argc;
+  const char *member = (const char *)closure->fn;
+  ScrDyn *receiver = scr_dyn_this_get();
+  ScrDyn *result = NULL;
+  if (receiver->kind == SCR_DYN_BYTES && !receiver->v.bytes->is_data_view) {
+    ScrBytes *bytes = receiver->v.bytes;
+    if (!strcmp(member, "buffer")) {
+      result = scr_array_buffer_from_bytes(bytes);
+    } else if (!strcmp(member, "byteLength")) {
+#ifdef SCR_JS_OBJECT_MODEL
+      double value = scr_js_bytes_byte_length(bytes);
+      result = scr_exc_pending() ? NULL : scr_dyn_new_num(value);
+#else
+      result = scr_dyn_new_num(scr_bytes_byte_len(bytes));
+#endif
+    } else if (!strcmp(member, "byteOffset")) {
+#ifdef SCR_JS_OBJECT_MODEL
+      double value = scr_js_bytes_byte_offset(bytes);
+      result = scr_exc_pending() ? NULL : scr_dyn_new_num(value);
+#else
+      result = scr_dyn_new_num(scr_bytes_byte_offset(bytes));
+#endif
+    } else {
+      result = scr_dyn_new_num(scr_bytes_len(bytes));
+    }
+  } else {
+    char message[96];
+    int length = snprintf(message, sizeof message,
+                          "Method get %%TypedArray%%.prototype.%s called on incompatible receiver",
+                          member);
+    scr_throw_error_msg(SCR_ERR_TYPE, message, (size_t)length);
+  }
+  scr_dyn_release(receiver);
+  return result;
+}
+
+/* `target[name] = accessor`, with the attributes every built-in prototype
+ * getter has (non-enumerable, configurable, no setter). */
+static void dyn_ta_define_accessor(ScrDyn *target, const char *name, size_t name_len, const char *getter_name) {
+  ScrDyn *getter = scr_dyn_new_func(scr_closure_new((void *)name, 0),
+                                    dyn_ta_getter_call, 0, "native:getter", getter_name);
+  ScrDyn *descriptor = scr_dyn_new_obj();
+  scr_dyn_obj_set(descriptor, "get", 3, scr_dyn_retain(getter));
+  scr_dyn_obj_set(descriptor, "enumerable", 10, scr_dyn_new_bool(false));
+  scr_dyn_obj_set(descriptor, "configurable", 12, scr_dyn_new_bool(true));
+  ScrStr *key_name = scr_str_new(name, name_len);
+  ScrDyn *key = scr_dyn_new_str(key_name); /* retains */
+  scr_str_release(key_name);
+  ScrDyn *defined = scr_dyn_define_property(target, key, descriptor);
+  scr_dyn_release(defined);
+  scr_dyn_release(key);
+  scr_dyn_release(descriptor);
+  scr_dyn_release(getter);
+}
+
+/* `target[name] = value` (borrowed): a non-enumerable, writable,
+ * configurable data property — the shape every built-in prototype method
+ * has. */
+static void dyn_ta_define_method(ScrDyn *target, const char *name, ScrDyn *value) {
+  ScrDyn *descriptor = scr_dyn_new_obj();
+  scr_dyn_obj_set(descriptor, "value", 5, scr_dyn_retain(value));
+  scr_dyn_obj_set(descriptor, "writable", 8, scr_dyn_new_bool(true));
+  scr_dyn_obj_set(descriptor, "configurable", 12, scr_dyn_new_bool(true));
+  ScrStr *key_name = scr_str_new(name, strlen(name));
+  ScrDyn *key = scr_dyn_new_str(key_name); /* retains */
+  scr_str_release(key_name);
+  ScrDyn *defined = scr_dyn_define_property(target, key, descriptor);
+  scr_dyn_release(defined);
+  scr_dyn_release(key);
+  scr_dyn_release(descriptor);
+}
+
+static SCR_TL ScrDyn *dyn_ta_prototype_shared;
+static SCR_TL ScrDyn *dyn_ta_ctor_prototypes[SCR_BYTES_ELEM_COUNT];
+
+static void dyn_ta_prototypes_cleanup(void) {
+  scr_dyn_release(dyn_ta_prototype_shared);
+  dyn_ta_prototype_shared = NULL;
+  for (size_t i = 0; i < SCR_BYTES_ELEM_COUNT; i++) {
+    scr_dyn_release(dyn_ta_ctor_prototypes[i]);
+    dyn_ta_ctor_prototypes[i] = NULL;
+  }
+}
+
+/* The one %TypedArray%.prototype object, built lazily the first time the
+ * chain is reflected on. */
+static ScrDyn *scr_dyn_ta_prototype(void) {
+  if (!dyn_ta_prototype_shared) {
+    dyn_ta_prototype_shared = scr_dyn_new_obj();
+    scr_atexit(dyn_ta_prototypes_cleanup);
+    /* In Node's own-property order: the accessors ahead of the methods,
+     * constructor first except the model carries no %TypedArray% yet. */
+    dyn_ta_define_accessor(dyn_ta_prototype_shared, "buffer", 6, "get buffer");
+    dyn_ta_define_accessor(dyn_ta_prototype_shared, "byteLength", 10, "get byteLength");
+    dyn_ta_define_accessor(dyn_ta_prototype_shared, "byteOffset", 10, "get byteOffset");
+    dyn_ta_define_accessor(dyn_ta_prototype_shared, "length", 6, "get length");
+    for (size_t i = 0; i < sizeof dyn_ta_methods / sizeof dyn_ta_methods[0]; i++) {
+      ScrStr *name = scr_str_new(dyn_ta_methods[i].name, strlen(dyn_ta_methods[i].name));
+      ScrDyn *value = scr_dyn_bytes_method_value(name, dyn_ta_methods[i].arity);
+      dyn_ta_define_method(dyn_ta_prototype_shared, dyn_ta_methods[i].name, value);
+      scr_dyn_release(value);
+      scr_str_release(name);
+    }
+  }
+  return scr_dyn_retain(dyn_ta_prototype_shared);
+}
+
+/* The per-kind prototype: an ordinary object whose [[Prototype]] is the
+ * shared one, carrying only its constructor and BYTES_PER_ELEMENT. The
+ * constructor's own `prototype` is seeded with this object, so a source
+ * reading `Uint8Array.prototype` and Object.getPrototypeOf of an instance
+ * answer one value. */
+static ScrDyn *scr_dyn_ta_ctor_prototype(ScrBytesElem elem) {
+  if (!dyn_ta_ctor_prototypes[elem]) {
+    ScrDyn *prototype = scr_dyn_new_obj();
+    ScrDyn *shared = scr_dyn_ta_prototype();
+    prototype->prototype = scr_dyn_retain(shared);
+    scr_dyn_release(shared);
+    ScrDyn *ctor = scr_bytes_constructor_for(elem);
+    dyn_ta_define_method(prototype, "constructor", ctor);
+    /* BYTES_PER_ELEMENT: non-writable, non-enumerable, non-configurable. */
+    ScrDyn *descriptor = scr_dyn_new_obj();
+    scr_dyn_obj_set(descriptor, "value", 5, scr_dyn_new_num((double)scr_bytes_elem_size(elem)));
+    ScrStr *bpe = scr_str_new("BYTES_PER_ELEMENT", 17);
+    ScrDyn *key = scr_dyn_new_str(bpe);
+    scr_str_release(bpe);
+    ScrDyn *defined = scr_dyn_define_property(prototype, key, descriptor);
+    scr_dyn_release(defined);
+    scr_dyn_release(key);
+    scr_dyn_release(descriptor);
+    scr_dyn_fn_seed_prototype(ctor, scr_dyn_retain(prototype));
+    scr_dyn_release(ctor);
+    dyn_ta_ctor_prototypes[elem] = prototype;
+  }
+  return scr_dyn_retain(dyn_ta_ctor_prototypes[elem]);
+}
+
+/* dyn.typedArrayPrototype's implementation: the per-kind prototype object
+ * of the constructor `name` names. The frontend only emits names of the
+ * eleven, so an unknown one is a compiler/runtime mismatch. */
+ScrDyn *scr_dyn_typed_array_prototype(const ScrStr *name) {
+  for (size_t i = 0; i < SCR_BYTES_ELEM_COUNT; i++) {
+    const char *candidate = scr_bytes_elem_name((ScrBytesElem)i);
+    if (strlen(candidate) == name->len && memcmp(candidate, name->data, name->len) == 0)
+      return scr_dyn_ta_ctor_prototype((ScrBytesElem)i);
+  }
+  scr_trap("scriptc: invalid typed array prototype name\n");
+  return NULL;
+}
+
 ScrDyn *scr_dyn_bytes_key_get(const ScrDyn *value, const ScrStr *key) {
   ScrBytes *bytes = value->v.bytes;
   /* Own named properties first; a getter sees the view as `this`. */
@@ -10350,18 +10544,9 @@ ScrDyn *scr_dyn_bytes_key_get(const ScrDyn *value, const ScrStr *key) {
     ScrDyn *member = scr_bytes_buffer_member_fn(value, key);
     if (member) return member;
   }
-  /* %TypedArray%.prototype methods, with their lengths. */
-  static const struct { const char *name; size_t arity; } methods[] = {
-    {"at", 1}, {"copyWithin", 2}, {"entries", 0}, {"every", 1}, {"fill", 1}, {"filter", 1},
-    {"find", 1}, {"findIndex", 1}, {"findLast", 1}, {"findLastIndex", 1}, {"forEach", 1},
-    {"includes", 1}, {"indexOf", 1}, {"join", 1}, {"keys", 0}, {"lastIndexOf", 1}, {"map", 1},
-    {"reduce", 1}, {"reduceRight", 1}, {"reverse", 0}, {"set", 1}, {"slice", 2}, {"some", 1},
-    {"sort", 1}, {"subarray", 2}, {"toLocaleString", 0}, {"toReversed", 0}, {"toSorted", 1},
-    {"toString", 0}, {"values", 0}, {"with", 2},
-  };
-  for (size_t i = 0; i < sizeof methods / sizeof methods[0]; i++)
-    if (key->len == strlen(methods[i].name) && memcmp(key->data, methods[i].name, key->len) == 0)
-      return scr_dyn_bytes_method_value(key, methods[i].arity);
+  for (size_t i = 0; i < sizeof dyn_ta_methods / sizeof dyn_ta_methods[0]; i++)
+    if (key->len == strlen(dyn_ta_methods[i].name) && memcmp(key->data, dyn_ta_methods[i].name, key->len) == 0)
+      return scr_dyn_bytes_method_value(key, dyn_ta_methods[i].arity);
   return scr_dyn_retain(scr_dyn_undefined());
 }
 

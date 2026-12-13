@@ -613,6 +613,14 @@ export function isDataViewPrototypeValue(expr: IrExpr): boolean {
   return expr.kind === "dynKeyGet" && isDataViewPrototypeValue(expr.value);
 }
 
+/* A typed array constructor's prototype object (and its members) is the
+ * prototype OBJECT, though the standard library declares `.prototype` with
+ * the instance type: extracting the typed array would throw. */
+function isTypedArrayPrototypeValue(expr: IrExpr): boolean {
+  if (expr.kind === "libCall") return expr.fn === "dyn.typedArrayPrototype";
+  return expr.kind === "dynKeyGet" && isTypedArrayPrototypeValue(expr.value);
+}
+
 /** Whether `node` reads one of the ES lib interface's three view fields —
  * `buffer`, `byteOffset`, `byteLength` — from a receiver the checker types
  * as `ArrayBufferView`. That interface is the common supertype of every
@@ -803,6 +811,9 @@ export function maybeNarrow(lowerer: Lowerer, expr: IrExpr, node: ts.Node): IrEx
     // DataView.prototype (and its members) is the prototype OBJECT, though
     // @types/node declares the interface: extracting the view would throw.
     if (isDataViewPrototypeValue(expr)) return expr;
+    // Uint8Array.prototype and its siblings are the same shape: the
+    // prototype OBJECTS, declared with the instance type.
+    if (isTypedArrayPrototypeValue(expr)) return expr;
     // A value typed `ArrayBufferView` reads its three view fields as the
     // dynamic answer: the interface is the common supertype of every typed
     // array and DataView, so the value is whatever view the program stored

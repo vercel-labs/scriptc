@@ -462,12 +462,17 @@ typedef struct ScrDcRun {
 } ScrDcRun;
 
 static ScrDcRun *dc_run_retain(ScrDcRun *run) {
-  run->rc++;
+  if (run->rc != SIZE_MAX) run->rc++;
   return run;
 }
 
 static void dc_run_release(ScrDcRun *run) {
-  if (--run->rc > 0) return;
+  if (run == NULL || run->rc == SIZE_MAX) return;
+  if (--run->rc > 0) {
+    scr_cyc_released(run);
+    return;
+  }
+  scr_cyc_dead(run);
   for (size_t i = 0; i < run->n; i++) {
     scr_dyn_release(run->enters[i].store);
     scr_dyn_release(run->enters[i].transform);

@@ -63,6 +63,77 @@ test("an index.d.ts entry re-exports its installed types through a .js copy", ()
   expect(packageShimDeclarationText(copy)).toBe("export * from './types/index.js';\n");
 });
 
+test("a copy unwraps the package's own augmentation and keeps another package's", () => {
+  const dir = installedPackage("hot-shots", "8.5.0", {
+    "types.d.ts": [
+      'import dgram = require("dgram");',
+      "",
+      'declare module "hot-shots" {',
+      "  export interface ClientOptions {",
+      "    port?: number;",
+      "  }",
+      "  export class StatsD {",
+      "    constructor(options?: ClientOptions);",
+      "  }",
+      "  type Headers = { [key: string]: string };",
+      "}",
+      "",
+      'declare module "telemetry" {',
+      "  export interface Span {}",
+      "}",
+      "",
+      "declare const StatsDClient: new () => StatsD;",
+      "export default StatsDClient;",
+      "",
+    ].join("\n"),
+  });
+  const copy = join(dir, "types.scriptc-installed.d.ts");
+  expect(isShimInstalledTypesCopy(copy)).toBe(true);
+  const text = packageShimDeclarationText(copy);
+  // Unwrapped: the shim's own module name would otherwise read as an
+  // augmentation of the shim, merging these declarations into it.
+  expect(text).not.toContain('declare module "hot-shots"');
+  expect(text).toContain("export class StatsD {");
+  expect(text).toContain("export interface ClientOptions {");
+  // Every member of an ambient module block is exported, keyword or not.
+  expect(text).toContain("export type Headers = { [key: string]: string };");
+  // A module the package does not name itself is its own declaration.
+  expect(text).toContain('declare module "telemetry" {');
+  expect(text?.startsWith('import dgram = require("dgram");')).toBe(true);
+  expect(text?.endsWith("export default StatsDClient;\n")).toBe(true);
+});
+
+test("a script entry's unwrapped augmentation stays the copy's own", () => {
+  const dir = installedPackage("undici", "8.12.4", {
+    "index.d.ts": [
+      'declare module "undici" {',
+      "  interface InstalledOnly {",
+      "    n: number;",
+      "  }",
+      "  class Client {}",
+      "}",
+      "",
+    ].join("\n"),
+  });
+  const copy = join(dir, "index.scriptc-installed.d.ts");
+  expect(isShimInstalledTypesCopy(copy)).toBe(true);
+  const text = packageShimDeclarationText(copy);
+  // Not an augmentation of the shim, and not global declarations either: the
+  // members are the copy's own exports.
+  expect(text).not.toContain("declare module");
+  expect(text).toContain("export interface InstalledOnly {");
+  expect(text).toContain("export class Client {}");
+});
+
+test("an augmentation with no declarations leaves an empty module", () => {
+  const dir = installedPackage("undici", "8.12.4", {
+    "index.d.ts": 'declare module "undici" {}\n',
+  });
+  const copy = join(dir, "index.scriptc-installed.d.ts");
+  expect(isShimInstalledTypesCopy(copy)).toBe(true);
+  expect(packageShimDeclarationText(copy)).toBe("\n\nexport {};\n");
+});
+
 test("a copy beside a package the registry does not serve is no copy", () => {
   const dir = installedPackage("left-pad", "1.3.0", {
     "index.d.ts": "export declare function leftPad(text: string): string;\n",

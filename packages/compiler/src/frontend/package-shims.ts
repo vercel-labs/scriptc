@@ -23,7 +23,9 @@
  *   `import type` (#5478). The shim's exports come first, so a name both
  *   declare keeps the shim's type — the implementation the program runs — and
  *   using an export the shim does not implement as a value stays a
- *   compile-time error.
+ *   compile-time error. A package that augments itself (`declare module
+ *   "hot-shots"` in its own types) is served with that block unwrapped, so its
+ *   declarations stay the copy's and never merge into the shim.
  *
  * - unloaded: a package the project declares never loaded
  *   (`"scriptc": { "packages": { "encoding": "unloaded" } }` in the entry's
@@ -464,11 +466,273 @@ export function isShimInstalledTypesCopy(path: string): boolean {
   return shimOfDeclarationPath(source) !== null || subpathShimOfDeclarationPath(source) !== null;
 }
 
+/** The name of the package whose declaration entry `path` is, for the copy
+ * path's own file: the registry's entry for it, subpath entries included. */
+function installedTypesPackageOf(path: string): string | null {
+  const located = shimOfDeclarationPath(path);
+  if (located !== null) return located.shim.name;
+  for (const shim of IMPLEMENTATION_SHIMS.values()) {
+    for (const subpath of shim.subpaths ?? []) {
+      if (subpath.typesFiles.some((typesFile) => path.endsWith(`/${shim.name}/${typesFile}`)))
+        return shim.name;
+    }
+  }
+  return null;
+}
+
+/** Whether `specifier` names the package itself or a subpath the registry
+ * shims for it: the modules a package's own declarations augment when they
+ * name it. */
+function namesShimmedModule(specifier: string, name: string): boolean {
+  if (specifier === name) return true;
+  return (
+    IMPLEMENTATION_SHIMS.get(name)?.subpaths?.some(
+      (subpath) => specifier === `${name}/${subpath.subpath}`,
+    ) ?? false
+  );
+}
+
+/** A token of a declaration file: an identifier, a string literal's contents,
+ * or one punctuation character. Comments, whitespace and template literal
+ * types produce none. */
+interface DeclarationToken {
+  kind: "identifier" | "string" | "punctuation";
+  text: string;
+  start: number;
+  end: number;
+}
+
+/** Whether `char` starts an identifier. */
+function isIdentifierStart(char: string): boolean {
+  const code = char.charCodeAt(0);
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95 || code === 36;
+}
+
+/** Whether `char` continues an identifier. */
+function isIdentifierPart(char: string): boolean {
+  const code = char.charCodeAt(0);
+  return isIdentifierStart(char) || (code >= 48 && code <= 57);
+}
+
+/** The tokens of a declaration file's text. A declaration file holds no
+ * regular expression literals, so its identifiers, strings and braces are
+ * enough to find the statements and the blocks they open. */
+function declarationTokens(text: string): DeclarationToken[] {
+  const tokens: DeclarationToken[] = [];
+  let at = 0;
+  while (at < text.length) {
+    const char = text[at]!;
+    const next = text[at + 1];
+    if (char === "/" && next === "/") {
+      const end = text.indexOf("\n", at + 2);
+      at = end < 0 ? text.length : end;
+      continue;
+    }
+    if (char === "/" && next === "*") {
+      const end = text.indexOf("*/", at + 2);
+      at = end < 0 ? text.length : end + 2;
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      let cursor = at + 1;
+      while (cursor < text.length && text[cursor] !== char && text[cursor] !== "\n") {
+        cursor += text[cursor] === "\\" ? 2 : 1;
+      }
+      const contentEnd = Math.min(cursor, text.length);
+      const end = Math.min(cursor + 1, text.length);
+      tokens.push({ kind: "string", text: text.slice(at + 1, contentEnd), start: at, end });
+      at = end;
+      continue;
+    }
+    // A template literal type (`${string}-${number}` in backticks) declares
+    // nothing; its text is skipped as one literal.
+    if (char === "`") {
+      let cursor = at + 1;
+      while (cursor < text.length && text[cursor] !== "`") {
+        cursor += text[cursor] === "\\" ? 2 : 1;
+      }
+      at = Math.min(cursor + 1, text.length);
+      continue;
+    }
+    if (isIdentifierStart(char)) {
+      let end = at + 1;
+      while (end < text.length && isIdentifierPart(text[end]!)) end++;
+      tokens.push({ kind: "identifier", text: text.slice(at, end), start: at, end });
+      at = end;
+      continue;
+    }
+    if (/\s/.test(char)) {
+      at++;
+      continue;
+    }
+    tokens.push({ kind: "punctuation", text: char, start: at, end: at + 1 });
+    at++;
+  }
+  return tokens;
+}
+
+/** The index of the token closing the `{` at `open`, or -1. */
+function matchingBraceToken(tokens: readonly DeclarationToken[], open: number): number {
+  let depth = 0;
+  for (let index = open; index < tokens.length; index++) {
+    const token = tokens[index]!;
+    if (token.kind !== "punctuation") continue;
+    if (token.text === "{") depth++;
+    else if (token.text === "}") {
+      depth--;
+      if (depth === 0) return index;
+    }
+  }
+  return -1;
+}
+
+/** The declaration keywords that begin a statement of a declaration file. */
+const DECLARATION_KEYWORDS = new Set([
+  "abstract",
+  "class",
+  "const",
+  "declare",
+  "enum",
+  "function",
+  "interface",
+  "let",
+  "module",
+  "namespace",
+  "type",
+  "var",
+]);
+
+/** An ambient module block's body as a copy's own declarations: every member
+ * of such a block is exported, with or without the keyword, so each top-level
+ * declaration that omits it gains one. */
+function exportedBlockBody(
+  text: string,
+  tokens: readonly DeclarationToken[],
+  from: number,
+  to: number,
+  bodyStart: number,
+): string {
+  const bodyEnd = tokens[to]?.start ?? text.length;
+  let out = "";
+  let copied = bodyStart;
+  let depth = 0;
+  let statementStart = true;
+  let exported = false;
+  for (let index = from; index < to; index++) {
+    const token = tokens[index]!;
+    if (token.kind === "punctuation") {
+      if (token.text === "{") depth++;
+      else if (token.text === "}") {
+        depth--;
+        if (depth === 0) {
+          statementStart = true;
+          exported = false;
+        }
+      } else if (depth === 0) {
+        statementStart = token.text === ";";
+        if (statementStart) exported = false;
+      }
+      continue;
+    }
+    if (depth !== 0) {
+      statementStart = false;
+      continue;
+    }
+    if (!statementStart) continue;
+    if (token.kind === "identifier" && token.text === "export") {
+      exported = true;
+      statementStart = false;
+      continue;
+    }
+    if (token.kind === "identifier" && DECLARATION_KEYWORDS.has(token.text) && !exported) {
+      out += `${text.slice(copied, token.start)}export `;
+      copied = token.start;
+      exported = true;
+    }
+    statementStart = false;
+  }
+  return out + text.slice(copied, bodyEnd);
+}
+
+/** The text a copy of a package's declaration entry serves: the entry with
+ * each self-augmentation unwrapped, so its declarations become the copy's own
+ * rather than an augmentation of the module it names.
+ *
+ * A package that augments itself (`declare module "hot-shots" { … }` in its
+ * own types) names the module the installed entry reads as — the shim — so
+ * loading the copy beside it merged those declarations back into the shim, and
+ * ordinary use of a shimmed name then resolved as installed code and fell back
+ * to a Node island. Unwrapped, the same declarations stay the copy's,
+ * reachable through the entry's type-only re-export, and the shim keeps
+ * winning for every name it declares. */
+function withoutSelfAugmentation(text: string, name: string): string {
+  const tokens = declarationTokens(text);
+  let out = "";
+  let copied = 0;
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index]!;
+    const keyword = tokens[index + 1];
+    const specifier = tokens[index + 2];
+    const brace = tokens[index + 3];
+    if (
+      token.kind !== "identifier" ||
+      token.text !== "declare" ||
+      keyword?.kind !== "identifier" ||
+      keyword.text !== "module" ||
+      specifier?.kind !== "string" ||
+      !namesShimmedModule(specifier.text, name) ||
+      brace?.kind !== "punctuation" ||
+      brace.text !== "{"
+    )
+      continue;
+    const close = matchingBraceToken(tokens, index + 3);
+    if (close < 0) continue;
+    out +=
+      text.slice(copied, token.start) +
+      exportedBlockBody(text, tokens, index + 4, close, brace.end);
+    copied = tokens[close]!.end;
+    index = close;
+  }
+  return out + text.slice(copied);
+}
+
+/** Whether `text` is a module: one of its own top-level `import` or `export`
+ * statements, the syntax that keeps its declarations out of the global
+ * scope. */
+function hasModuleSyntax(text: string): boolean {
+  const tokens = declarationTokens(text);
+  let depth = 0;
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index]!;
+    if (token.kind === "punctuation") {
+      if (token.text === "{") depth++;
+      else if (token.text === "}") depth--;
+      continue;
+    }
+    if (depth !== 0 || token.kind !== "identifier") continue;
+    if (token.text === "export") return true;
+    // `import("x")` is a type expression, not a statement.
+    if (token.text === "import" && tokens[index + 1]?.text !== "(") return true;
+  }
+  return false;
+}
+
 /** The installed declaration text a copy serves: the entry as the package
- * publishes it, for the checker's type-only names. */
+ * publishes it, with its own augmentations unwrapped, for the checker's
+ * type-only names. */
 function installedTypesCopyText(path: string): string | null {
   if (!isShimInstalledTypesCopy(path)) return null;
-  return trackedReadFile(installedTypesSourceOf(path)!);
+  const source = installedTypesSourceOf(path)!;
+  const text = trackedReadFile(source);
+  if (text === null) return null;
+  const name = installedTypesPackageOf(source);
+  if (name === null) return text;
+  const unwrapped = withoutSelfAugmentation(text, name);
+  if (unwrapped === text) return text;
+  // A script entry's declarations would become global once unwrapped: make the
+  // copy a module, so they stay its own and serve only through the entry's
+  // type-only re-export.
+  return hasModuleSyntax(unwrapped) ? unwrapped : `${unwrapped}\nexport {};\n`;
 }
 
 /** The specifier a shadowed declaration entry re-exports its installed
@@ -497,10 +761,12 @@ function shimDeclarationText(entryPath: string, shimText: string): string {
 }
 
 /** The fs-shadow answer for a shimmed package's declaration entry: the
- * installed `index.d.ts` reads as a re-export of the version's shim module,
- * so the checker types each importer against its own version. Its copy
+ * installed entry reads as a re-export of the version's shim module, so the
+ * checker types each importer against its own version. Its copy
  * (`index.scriptc-installed.d.ts`) reads as the installed declarations
- * themselves. Undefined for every other path. */
+ * themselves, with the package's own module augmentations unwrapped so they
+ * stay the copy's rather than merging into the shim. Undefined for every
+ * other path. */
 export function packageShimDeclarationText(path: string): string | undefined {
   const installed = installedTypesCopyText(path);
   if (installed !== null) return installed;

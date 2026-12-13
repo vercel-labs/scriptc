@@ -2,6 +2,7 @@ import { keyedHelperName } from "./stable-names.js";
 import { perKeyOrder } from "./key-order-witness.js";
 import { elementMayBeForeign } from "./array-values.js";
 import { classPrototypeView } from "./class-prototypes.js";
+import { classStaticsRepresentable } from "./class-static-tables.js";
 import { dynUndefinedExpr, boolLit, helperLoc, numLit, strLit, varRef } from "../../ir/build.js";
 import { lowerDynObjectLiteral } from "./expressions/object-literals.js";
 import { builtinClassDynValueOf, builtinClassKindOf } from "./builtins/builtin-class-dyn.js";
@@ -1529,15 +1530,18 @@ function inspectSupport(
         current,
         ...current.subclasses.flatMap(family),
       ];
-      const withStatics = family(info).find((member) => member.staticFields.length > 0);
+      const withStatics = family(info).find(
+        (member) => member.staticFields.length > 0 && !classStaticsRepresentable(lowerer, member),
+      );
       return withStatics
-        ? `'${lowerer.fmt(t)}' values have no inspect lowering (class '${withStatics.def.name}' has static fields, which Node prints after the class tag)`
+        ? `'${lowerer.fmt(t)}' values have no inspect lowering (class '${withStatics.def.name}' has static fields the class's property table cannot hold)`
         : null;
     }
     // Generator objects print through their checked capsule: Node's
     // `Object [Generator] {}`, or the tag of the iterator they implement.
     // URLs and URLSearchParams print through their handles.
     case "generator":
+    case "promise":
     case "url":
     case "searchParams":
       return null;
@@ -1788,6 +1792,7 @@ function inspectExprBody(
         loc,
       };
     case "generator":
+    case "promise":
       return {
         kind: "libCall",
         fn: "insp.dyn",
@@ -1801,6 +1806,15 @@ function inspectExprBody(
           kind: "call",
           callee: customInspectHelper(lowerer, t, loc),
           args: [value, recurse, depth],
+          type: STRING,
+          loc,
+        };
+      }
+      if (customInspectBelow(lowerer, t.className)) {
+        return {
+          kind: "libCall",
+          fn: "insp.dyn",
+          args: [lowerer.coerceToExpected(value, DYN), recurse, depth],
           type: STRING,
           loc,
         };
@@ -2017,19 +2031,23 @@ function customInspectMethodOf(lowerer: Lowerer, className: string) {
   return info ? (lowerer.findMethodOn(info, INSPECT_CUSTOM_MEMBER) ?? null) : null;
 }
 
+/** Whether a subclass of `className` declares `[util.inspect.custom]`, so
+ * only the value's run-time class says whether the method runs. */
+function customInspectBelow(lowerer: Lowerer, className: string): boolean {
+  const info = lowerer.classes.get(className);
+  if (!info) return false;
+  const below = (c: ClassInfo): boolean =>
+    c.subclasses.some((s) => s.methods.has(INSPECT_CUSTOM_MEMBER) || below(s));
+  return below(info);
+}
+
 /** Why instances of a class with a custom inspect method have no static
  * rendering, or null. Node calls the method with the remaining depth, the
  * options and util.inspect; the method's parameters receive them as
  * checked-dynamic values, and its result renders in the instance's place. */
 function customInspectReason(lowerer: Lowerer, info: ClassInfo): string | null {
   const found = lowerer.findMethodOn(info, INSPECT_CUSTOM_MEMBER);
-  if (!found) {
-    const below = (c: ClassInfo): boolean =>
-      c.subclasses.some((s) => s.methods.has(INSPECT_CUSTOM_MEMBER) || below(s));
-    return below(info)
-      ? "classes whose subclasses declare [util.inspect.custom] have no inspect lowering yet (declare the method on the class itself)"
-      : null;
-  }
+  if (!found) return null;
   if (found.sig.params.length > 3)
     return "[util.inspect.custom] methods with more than three parameters have no inspect lowering";
   for (const param of found.sig.params) {
@@ -4422,6 +4440,7 @@ function directCallableInspect(lowerer: Lowerer, node: ts.Expression, loc: SrcLo
       // Node's Error constructors are native functions, not classes.
       return strLit(`[Function: ${cls.def.name.replace(/^%/, "")}]`, loc);
     }
+    if (cls.staticFields.length > 0) return null;
     // The printed name is the class object's JavaScript name, not the
     // internal one: a class declared inside a function has a scoped
     // internal name (`%cx…Point`) that Node never prints.

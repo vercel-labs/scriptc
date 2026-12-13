@@ -1089,12 +1089,15 @@ static ScrStr *insp_end_tail(ScrStr *base, ScrStr *b0, ScrStr *b1, double recurs
     /* Node's compact: true: one line when it fits, otherwise every entry on
      * its own line with the opening brace in front of the first one (the
      * closing brace behind the last). */
+    bool class_tag = base->len >= 7 && memcmp(base->data, "[class ", 7) == 0;
     if (insp_below_break_length(f, 0, base)) {
-      ib_str(&out, b0);
-      if (base->len) {
+      const ScrStr *first = class_tag ? b0 : base;
+      const ScrStr *second = class_tag ? base : b0;
+      if (first->len) {
+        ib_str(&out, first);
         ib_char(&out, ' ');
-        ib_str(&out, base);
       }
+      ib_str(&out, second);
       ib_char(&out, ' ');
       for (size_t i = 0; i < f->len; i++) {
         if (i) ib_cstr(&out, ", ");
@@ -1104,16 +1107,24 @@ static ScrStr *insp_end_tail(ScrStr *base, ScrStr *b0, ScrStr *b1, double recurs
       ib_str(&out, b1);
       goto done;
     }
-    ib_str(&out, b0);
-    if (base->len == 0 && insp_utf16_len(b0->data, b0->len) == 1) {
+    if (class_tag) {
+      ib_str(&out, b0);
       ib_char(&out, ' ');
-    } else {
-      if (base->len) {
-        ib_char(&out, ' ');
-        ib_str(&out, base);
-      }
+      ib_str(&out, base);
       ib_char(&out, '\n');
       ib_spaces(&out, g_indent + 2);
+    } else {
+      if (base->len) {
+        ib_str(&out, base);
+        ib_char(&out, ' ');
+      }
+      ib_str(&out, b0);
+      if (base->len == 0 && insp_utf16_len(b0->data, b0->len) == 1) {
+        ib_char(&out, ' ');
+      } else {
+        ib_char(&out, '\n');
+        ib_spaces(&out, g_indent + 2);
+      }
     }
     for (size_t i = 0; i < f->len; i++) {
       if (i) ib_cstr(&out, ",\n");
@@ -4530,10 +4541,26 @@ void scr_insp_register_custom(ScrStr *type_key, ScrDyn *fn) {
   g_ncustom_classes++;
 }
 
+/** The compiled [util.inspect.custom] for the instance's class. A subclass
+ * instance held as its base's type carries the base's key, while Node
+ * dispatches on the instance's own class: that class's hook is registered
+ * under its own key, so a miss by the static key falls back to it. */
 static ScrDyn *insp_custom_class_fn(const ScrDyn *d) {
   for (size_t i = 0; i < g_ncustom_classes; i++)
     if (strcmp(g_custom_classes[i].type_key, d->v.typed_ref.type_key) == 0)
       return g_custom_classes[i].fn;
+  static const char prefix[] = "object:";
+  const size_t prefix_len = sizeof prefix - 1;
+  if (strncmp(d->v.typed_ref.type_key, prefix, prefix_len) != 0) return NULL;
+  const ScrStr *exact = scr_dyn_typed_ref_class_name(d);
+  if (!exact || exact->len == 0) return NULL;
+  for (size_t i = 0; i < g_ncustom_classes; i++) {
+    const char *key = g_custom_classes[i].type_key;
+    if (strncmp(key, prefix, prefix_len) != 0) continue;
+    const char *name = key + prefix_len;
+    if (strlen(name) == exact->len && memcmp(name, exact->data, exact->len) == 0)
+      return g_custom_classes[i].fn;
+  }
   return NULL;
 }
 

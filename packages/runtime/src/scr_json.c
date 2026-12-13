@@ -11627,12 +11627,9 @@ static const char *const scr_inspect_c0[32] = {
   "\\x18", "\\x19", "\\x1A", "\\x1B", "\\x1C", "\\x1D", "\\x1E", "\\x1F",
 };
 
-/* util.inspect's string rendering (inspect.js strEscape) for one run of a
- * string value: single quotes unless the run contains one, then double
- * quotes or backticks when the run has none of those; C0 controls, the
- * active quote, backslashes, U+007F-U+009F, and unpaired surrogates are
- * escaped. */
-static void scr_inspect_quote_into(ScrJsonBuf *out, const char *data, size_t n) {
+/* strEscape's quote for `data`: single quotes unless it holds one, then
+ * double quotes or backticks when it holds none of those. */
+static char scr_inspect_quote_for(const char *data, size_t n) {
   const unsigned char *p = (const unsigned char *)data;
   char quote = '\'';
   if (memchr(p, '\'', n) != NULL) {
@@ -11641,6 +11638,16 @@ static void scr_inspect_quote_into(ScrJsonBuf *out, const char *data, size_t n) 
     if (memchr(p, '"', n) == NULL) quote = '"';
     else if (memchr(p, '`', n) == NULL && !brace) quote = '`';
   }
+  return quote;
+}
+
+/* util.inspect's string rendering (inspect.js strEscape) for one run of a
+ * string value: single quotes unless the run contains one, then double
+ * quotes or backticks when the run has none of those; C0 controls, the
+ * active quote, backslashes, U+007F-U+009F, and unpaired surrogates are
+ * escaped. */
+static void scr_inspect_quote_with(ScrJsonBuf *out, const char *data, size_t n, char quote) {
+  const unsigned char *p = (const unsigned char *)data;
   scr_jb_putc(out, quote);
   for (size_t i = 0; i < n;) {
     unsigned char c = p[i];
@@ -11674,6 +11681,10 @@ static void scr_inspect_quote_into(ScrJsonBuf *out, const char *data, size_t n) 
     }
   }
   scr_jb_putc(out, quote);
+}
+
+static void scr_inspect_quote_into(ScrJsonBuf *out, const char *data, size_t n) {
+  scr_inspect_quote_with(out, data, n, scr_inspect_quote_for(data, n));
 }
 
 /* The rendered text cut to errors.js's cap: past 128 UTF-16 units it keeps
@@ -11756,6 +11767,7 @@ ScrStr *scr_str_inspect_value(ScrStr *s) {
 
 #define SCR_BRIEF_DEPTH 2
 #define SCR_BRIEF_MAX 128
+#define SCR_BRIEF_MEMBERS 256
 
 /* Whether the tail already holds more than SCR_BRIEF_MAX UTF-16 units, the
  * budget errors.js clips the rendered value at. */
@@ -11763,21 +11775,25 @@ static bool scr_brief_full(const ScrJsonBuf *b) {
   return b->len > SCR_BRIEF_MAX && scr_jb_utf16_units(b->data, b->len) > SCR_BRIEF_MAX;
 }
 
-/* Appends at most SCR_BRIEF_MAX UTF-16 units of borrowed text, so a huge key
- * or function name costs a bounded copy and never splits a character. */
-static void scr_brief_put(ScrJsonBuf *b, const char *text, size_t len) {
-  if (len > SCR_BRIEF_MAX) {
-    size_t units = 0, i = 0;
-    while (i < len && units < SCR_BRIEF_MAX) {
-      unsigned char c = (unsigned char)text[i];
-      size_t width = c < 0xC0 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
-      if (width > len - i) width = len - i;
-      units += width == 4 ? 2 : 1;
-      i += width;
-    }
-    len = i;
+/* Bytes of the longest prefix of `text` that fits SCR_BRIEF_MAX UTF-16 units:
+ * the only part of a huge key or function name the tail can show. */
+static size_t scr_brief_prefix(const char *text, size_t len) {
+  if (len <= SCR_BRIEF_MAX) return len;
+  size_t units = 0, i = 0;
+  while (i < len && units < SCR_BRIEF_MAX) {
+    unsigned char c = (unsigned char)text[i];
+    size_t width = c < 0xC0 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+    if (width > len - i) width = len - i;
+    size_t step = width == 4 ? 2 : 1;
+    if (units + step > SCR_BRIEF_MAX) break;
+    units += step;
+    i += width;
   }
-  scr_jb_write(b, text, len);
+  return i;
+}
+
+static void scr_brief_put(ScrJsonBuf *b, const char *text, size_t len) {
+  scr_jb_write(b, text, scr_brief_prefix(text, len));
 }
 
 /* Whether `key` spells an identifier, which inspect prints bare. */
@@ -11791,6 +11807,60 @@ static bool scr_brief_bare_key(const char *key, size_t len) {
     return false;
   }
   return true;
+}
+
+/* One enumerable member of the object a report describes, taken before any
+ * of the report's key quoting can run program code that rearranges it. */
+typedef struct {
+  ScrStr *key;
+  ScrDyn *value;
+  const char *accessor;
+  char quote;
+  bool bare;
+} ScrBriefMember;
+
+typedef struct {
+  ScrBriefMember *items;
+  size_t count;
+} ScrBriefMembers;
+
+/* The enumerable members of `v` in order, with their values retained, or NULL
+ * for an object without any. More than SCR_BRIEF_MEMBERS cannot reach the
+ * tail's budget. */
+static ScrBriefMembers *scr_brief_members(const ScrDyn *v) {
+  size_t count = 0;
+  for (size_t i = 0; i < scr_dyn_obj_count(v) && count < SCR_BRIEF_MEMBERS; i++)
+    if (scr_dyn_obj_prop_at(v, i).enumerable) count++;
+  if (count == 0) return NULL;
+  ScrBriefMembers *members = malloc(sizeof *members);
+  if (members == NULL) scr_json_oom();
+  members->items = malloc(count * sizeof *members->items);
+  if (members->items == NULL) scr_json_oom();
+  members->count = 0;
+  for (size_t i = 0; i < scr_dyn_obj_count(v) && members->count < count; i++) {
+    ScrDynProp prop = scr_dyn_obj_prop_at(v, i);
+    if (!prop.enumerable) continue;
+    ScrBriefMember *member = &members->items[members->count++];
+    member->bare = scr_brief_bare_key(prop.key, prop.key_len);
+    member->quote = scr_inspect_quote_for(prop.key, prop.key_len);
+    member->key = scr_str_new(prop.key, scr_brief_prefix(prop.key, prop.key_len));
+    member->value = prop.value != NULL ? scr_dyn_retain(prop.value) : NULL;
+    member->accessor = prop.accessor ? (prop.getter != NULL && prop.setter != NULL
+                                            ? "[Getter/Setter]"
+                                            : prop.getter != NULL ? "[Getter]" : "[Setter]")
+                                     : NULL;
+  }
+  return members;
+}
+
+static void scr_brief_members_free(ScrBriefMembers *members) {
+  if (members == NULL) return;
+  for (size_t i = 0; i < members->count; i++) {
+    scr_str_release(members->items[i].key);
+    scr_dyn_release(members->items[i].value);
+  }
+  free(members->items);
+  free(members);
 }
 
 /* How many bytes one element of a typed array occupies. */
@@ -11924,49 +11994,51 @@ static void scr_brief_into(ScrJsonBuf *b, const ScrDyn *v, int depth) {
   case SCR_DYN_OBJ: {
     bool is_array = v->kind == SCR_DYN_ARR;
     if (depth > SCR_BRIEF_DEPTH) return scr_jb_puts(b, is_array ? "[Array]" : "[Object]");
-    double length = is_array ? scr_dyn_arr_len(v) : 0;
     size_t shown = 0;
-    scr_jb_putc(b, is_array ? '[' : '{');
-    for (double i = 0; is_array && i < length && !scr_brief_full(b);) {
-      scr_jb_puts(b, shown++ == 0 ? " " : ", ");
-      if (!scr_dyn_arr_has_index(v, (size_t)i)) {
-        double run = 1;
-        while (i + run < length && !scr_dyn_arr_has_index(v, (size_t)(i + run))) run++;
-        char holes[40];
-        snprintf(holes, sizeof holes, "<%d empty item%s>", (int)run, run == 1 ? "" : "s");
-        scr_jb_puts(b, holes);
-        i += run;
-        continue;
+    if (is_array) {
+      double length = scr_dyn_arr_len(v);
+      scr_jb_putc(b, '[');
+      for (double i = 0; i < length && !scr_brief_full(b);) {
+        scr_jb_puts(b, shown++ == 0 ? " " : ", ");
+        if (!scr_dyn_arr_has_index(v, (size_t)i)) {
+          double run = 1;
+          while (i + run < length && !scr_dyn_arr_has_index(v, (size_t)(i + run))) run++;
+          char holes[40];
+          snprintf(holes, sizeof holes, "<%d empty item%s>", (int)run, run == 1 ? "" : "s");
+          scr_jb_puts(b, holes);
+          i += run;
+          continue;
+        }
+        ScrDyn *item = scr_dyn_arr_at(v, i++);
+        if (item == NULL) scr_jb_puts(b, "undefined");
+        else {
+          scr_brief_into(b, item, depth + 1);
+          scr_dyn_release(item);
+        }
       }
-      ScrDyn *item = scr_dyn_arr_at(v, i++);
-      if (item == NULL) scr_jb_puts(b, "undefined");
-      else {
-        scr_brief_into(b, item, depth + 1);
-        scr_dyn_release(item);
-      }
+      scr_jb_puts(b, shown == 0 ? "]" : " ]");
+      return;
     }
-    for (size_t i = 0; !is_array && i < scr_dyn_obj_count(v) && !scr_brief_full(b); i++) {
-      ScrDynProp prop = scr_dyn_obj_prop_at(v, i);
-      if (!prop.enumerable) continue;
+    ScrBriefMembers *members = scr_brief_members(v);
+    scr_jb_putc(b, '{');
+    for (size_t i = 0; members != NULL && i < members->count && !scr_brief_full(b); i++) {
+      ScrStr *key = members->items[i].key;
       scr_jb_puts(b, shown++ == 0 ? " " : ", ");
-      if (scr_brief_bare_key(prop.key, prop.key_len)) scr_brief_put(b, prop.key, prop.key_len);
+      if (members->items[i].bare) scr_brief_put(b, key->data, key->len);
+      else if (scr_inspect_quote_for(key->data, key->len) != members->items[i].quote)
+        scr_inspect_quote_with(b, key->data, key->len, members->items[i].quote);
       else {
-        ScrStr *key = scr_str_new(prop.key, prop.key_len);
         ScrStr *quoted = scr_str_inspect_value(key);
         scr_jb_put_str(b, quoted);
         scr_str_release(quoted);
-        scr_str_release(key);
       }
       scr_jb_puts(b, ": ");
-      if (prop.accessor) {
-        scr_jb_puts(b, prop.getter != NULL && prop.setter != NULL ? "[Getter/Setter]"
-                        : prop.getter != NULL                      ? "[Getter]"
-                                                                   : "[Setter]");
-      } else {
-        scr_brief_into(b, prop.value, depth + 1);
-      }
+      if (members->items[i].accessor != NULL) scr_jb_puts(b, members->items[i].accessor);
+      else if (members->items[i].value == NULL) scr_jb_puts(b, "undefined");
+      else scr_brief_into(b, members->items[i].value, depth + 1);
     }
-    scr_jb_puts(b, shown == 0 ? (is_array ? "]" : "}") : (is_array ? " ]" : " }"));
+    scr_jb_puts(b, shown == 0 ? "}" : " }");
+    scr_brief_members_free(members);
     return;
   }
   default: scr_jb_puts(b, "[object]"); return;

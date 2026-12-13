@@ -318,8 +318,10 @@ let projectRealmPkgJson: string | null = null;
  * every package.json), so "no package.json" and "no compile yet" need
  * separate states. */
 let projectRealmSet = false;
+const packageImportTwins = new Map<string, string>();
 
 export function setProjectRealm(entryPath: string): void {
+  packageImportTwins.clear();
   projectRealmPkgJson = nearestPkgJsonPath(entryPath);
   projectRealmSet = true;
 }
@@ -331,7 +333,29 @@ const DTS_RUNTIME_SIBLINGS: readonly (readonly [string, string])[] = [
   [".d.cts", ".cjs"],
 ];
 
+/** A local package imported from another project can name its own runtime
+ * JavaScript through #imports. Admit only the exact sibling its map names,
+ * not every declaration in the imported package's realm. */
+export function registerPackageImportTwin(
+  from: string,
+  specifier: string,
+  declaration: string,
+): string | null {
+  if (isNodeModulesPath(declaration)) return null;
+  const realm = nearestPkgJsonPath(from);
+  if (realm === null || realm !== nearestPkgJsonPath(declaration)) return null;
+  const dir = dirname(realm);
+  const target = resolvePackageImports(pkgJsonOf(dir)?.imports, specifier, EXPORT_CONDITIONS);
+  if (!target?.startsWith("./")) return null;
+  const sibling = dtsRuntimeSibling(declaration);
+  if (sibling === null || sibling !== normalizeResolvedPath(join(dir, target))) return null;
+  packageImportTwins.set(declaration, sibling);
+  return sibling;
+}
+
 export function projectDtsRuntimeSibling(path: string): string | null {
+  const imported = packageImportTwins.get(path);
+  if (imported !== undefined) return imported;
   // A source package (isSourcePackagePath) is a realm of program sources of
   // its own, installed or linked: its declarations type the JavaScript it
   // compiles, as the project's do.
@@ -344,6 +368,10 @@ export function projectDtsRuntimeSibling(path: string): string | null {
   // nothing. Only a declaration whose nearest package.json is the entry's
   // own realm answers — a nested realm keeps its declarations.
   if (!sourceRealm && (!projectRealmSet || realm !== projectRealmPkgJson)) return null;
+  return dtsRuntimeSibling(path);
+}
+
+function dtsRuntimeSibling(path: string): string | null {
   for (const [declaration, runtime] of DTS_RUNTIME_SIBLINGS) {
     if (!path.endsWith(declaration)) continue;
     const sibling = path.slice(0, -declaration.length) + runtime;
@@ -1401,6 +1429,7 @@ export function resolveTypeDirective(name: string, fromFile: string): string | n
  * compile, never across compiles in a long-lived process. */
 export function clearResolveCaches(): void {
   clearPackageShimCaches();
+  packageImportTwins.clear();
   pkgJsonCache.clear();
   workspaceMembersCache.clear();
   projectRealmPkgJson = null;

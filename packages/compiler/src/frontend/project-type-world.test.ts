@@ -185,3 +185,36 @@ test("a DOM global used as a value keeps the throws opinion", () => {
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("a local package's own #import compiles its JavaScript beside the declaration", () => {
+  const { directory, file } = project({ strict: true }, 'import "./pkg/app.ts";\n');
+  const pkg = join(directory, "pkg");
+  const lib = join(pkg, "generated", "lib");
+  mkdirSync(lib, { recursive: true });
+  writeFileSync(
+    join(pkg, "package.json"),
+    '{"type":"module","imports":{"#compiled/*":"./generated/*"}}',
+  );
+  const app = join(pkg, "app.ts");
+  writeFileSync(
+    app,
+    'import { greet } from "#compiled/lib/index.js";\nimport type { Text } from "#compiled/lib/types.js";\nconst message: Text = greet();\nconsole.log(message);\n',
+  );
+  const runtime = join(lib, "index.js");
+  writeFileSync(runtime, 'export function greet() { return "hello"; }\n');
+  writeFileSync(
+    join(lib, "index.d.ts"),
+    'import type { Text } from "./types.js";\nexport declare function greet(): Text;\n',
+  );
+  writeFileSync(join(lib, "types.d.ts"), "export type Text = string;\n");
+  writeFileSync(join(lib, "types.js"), "export {};\n");
+  const load = loadProgram(file);
+  try {
+    expect(checkPreflight(load)).toEqual([]);
+    expect(load.moduleOrder.map((sf) => sf.fileName)).toEqual([runtime, app, file]);
+    expect(load.program.getSourceFile(join(lib, "types.js"))).toBeUndefined();
+  } finally {
+    load.dispose();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

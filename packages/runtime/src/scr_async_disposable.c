@@ -190,6 +190,7 @@ typedef struct {
   size_t index;
   ScrCaught *error;
   ScrPromise *result;
+  ScrAlsCtx *als;
 } ScrAdsJob;
 
 static ScrDyn *scr_ads_box(ScrAdsStack *s);
@@ -199,6 +200,7 @@ static void scr_ads_job_release(ScrAdsJob *job) {
   scr_dyn_release(job->stack);
   scr_caught_release(job->error);
   scr_promise_release(job->result);
+  scr_als_ctx_release(job->als);
   free(job);
 }
 
@@ -218,6 +220,7 @@ static void scr_ads_step(ScrAdsJob *job);
 
 static void scr_ads_react(void *ctx, ScrPromise *settled) {
   ScrAdsJob *job = ctx;
+  ScrAlsCtx *prev_als = scr_als_dispatch_enter(job->als);
   ScrAdsStack *s = scr_ads_of(job->parked);
   job->stack = scr_dyn_retain(job->parked);
   if (s != NULL) {
@@ -232,6 +235,7 @@ static void scr_ads_react(void *ctx, ScrPromise *settled) {
   job->rc++;
   scr_ads_step(job);
   scr_ads_job_release(job);
+  scr_als_dispatch_leave(prev_als);
 }
 
 static void scr_ads_drop(void *ctx) { scr_ads_job_release(ctx); }
@@ -315,6 +319,7 @@ static ScrDyn *scr_ads_dispose_async(const ScrDyn *self) {
   job->stack = scr_ads_box(s);
   job->index = s->len;
   job->error = NULL;
+  job->als = scr_als_capture();
   job->result = scr_promise_new();
   ScrPromise *result = scr_promise_retain(job->result);
   scr_ads_step(job);

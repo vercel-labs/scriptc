@@ -5624,9 +5624,9 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   ) {
     return F64;
   }
-  // async_hooks.AsyncLocalStorage: the store value is an f64 handle into
-  // the runtime's store id space (the Channel story — stores are
-  // process-lived; contexts ride the fiber machinery).
+  // Only AsyncLocalStorage instances have numeric store IDs. The constructor
+  // shares their symbol, but a read of `typeof AsyncLocalStorage` can be a
+  // probe for an absent global and must not check the value as a number.
   if (
     psym !== undefined &&
     psymName === "AsyncLocalStorage" &&
@@ -5637,7 +5637,7 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
         isDeclaredInAmbientModule(d, "async_hooks"),
     )
   ) {
-    return F64;
+    return checker.getConstructSignatures(widened).length === 0 ? F64 : null;
   }
   // async_hooks.AsyncHook: a checked-dynamic handle over the runtime's hook
   // registry, so the value's lifetime is the program's last reference to it

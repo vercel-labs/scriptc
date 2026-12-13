@@ -3423,6 +3423,12 @@ static bool scr_dgram_wake_due(void) {
 }
 
 
+SCR_TL void (*scr_dgram_settle_hook)(ScrDgramSocket *s, ScrDgramSettlement how) = NULL;
+
+static void scr_dgram_settle(ScrDgramSocket *s, ScrDgramSettlement how) {
+  if (scr_dgram_settle_hook != NULL) scr_dgram_settle_hook(s, how);
+}
+
 static void scr_dgram_sweep(void) {
   ScrDgramSocket *s = scr_dgram_socks;
   while (s) {
@@ -3434,6 +3440,7 @@ static void scr_dgram_sweep(void) {
     if (s->emit_listening) {
       s->emit_listening = false;
       if (!s->closing) {
+        scr_dgram_settle(s, SCR_DGRAM_SETTLED_LISTENING);
         scr_dgram_fire0(&s->listening_ls);
         if (scr_exc_pending()) {
           scr_dgram_release(s);
@@ -3454,6 +3461,7 @@ static void scr_dgram_sweep(void) {
     if (s->pending_err) {
       ScrStr *msg = s->pending_err;
       s->pending_err = NULL;
+      scr_dgram_settle(s, SCR_DGRAM_SETTLED_ERROR);
       scr_dgram_fire_err(&s->err_ls, msg, s->pending_code, s->pending_err_obj);
       scr_error_release(s->pending_err_obj);
       s->pending_err_obj = NULL;
@@ -3499,6 +3507,7 @@ static void scr_dgram_sweep(void) {
     }
     if (s->closing && !s->close_emitted) {
       s->close_emitted = true;
+      scr_dgram_settle(s, SCR_DGRAM_SETTLED_CLOSE);
       scr_dgram_fire0(&s->close_ls);
       scr_dgram_clear_abort(s);
       scr_dgram_drop_lookup(s);

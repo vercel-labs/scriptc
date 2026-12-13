@@ -1768,7 +1768,9 @@ function jsxElementSlotText7(
       ? `${helpers.partial()}<${props} & { ref?: any; key?: any }>`
       : undefined;
   const target =
-    element.arm === undefined ? props : `${helpers.arm()}<${props}, ${element.arm.text}>`;
+    element.arm === undefined
+      ? props
+      : `${helpers.arm()}<${props}, ${JSON.stringify(element.arm.attribute)}, ${element.arm.literal}>`;
   if (slot.name === "children" && slot.index !== undefined) {
     // One child of several is typed by one member of the children prop, and
     // the element passes them as an array or a tuple in source order.
@@ -1803,7 +1805,7 @@ function jsxPropertyType7(
 function jsxElementPropsTag7(
   checker: JsxChecker,
   opening: ts.JsxOpeningElement | ts.JsxSelfClosingElement,
-): { tagText: string; props: ts.Type; arm?: { type: ts.Type; text: string } } | undefined {
+): { tagText: string; props: ts.Type; arm?: JsxArm7 } | undefined {
   const tagText = jsxValueTagText(opening.tagName);
   if (tagText === undefined) return undefined;
   const tagType = checker.getTypeAtLocation(opening.tagName);
@@ -1827,20 +1829,29 @@ function jsxElementPropsTag7(
   return arm === undefined ? undefined : { tagText, props, arm };
 }
 
+/** The arm of a union of props types that one of the element's literal
+ * attributes selects, with the attribute that selected it. */
+type JsxArm7 = {
+  type: ts.Type;
+  /** The attribute's name, as the arm helper's property key. */
+  attribute: string;
+  /** The value the attribute gives, as type text (`"left"`, `1`, `true`). */
+  literal: string;
+};
+
 /** The type literal an element's literal attribute uses to select one arm of
  * a union props type, or undefined when no single arm is selected. */
 function jsxDiscriminant7(
   checker: JsxChecker,
   props: ts.Type,
   opening: ts.JsxOpeningElement | ts.JsxSelfClosingElement,
-): { type: ts.Type; text: string } | undefined {
+): JsxArm7 | undefined {
   for (const property of opening.attributes.properties.nodes) {
     if (!ts.isJsxAttribute(property) || !ts.isIdentifier(property.name)) continue;
     const attribute = property.name.text;
     if (attribute === undefined) continue;
     const literal = jsxAttributeLiteral7(property.initializer);
     if (literal === undefined) continue;
-    const name = /^[A-Za-z_$][\w$]*$/.test(attribute) ? attribute : JSON.stringify(attribute);
     const matches = props.getTypes().filter((arm) => {
       const member = checker.getPropertyOfType(arm, attribute);
       if (member === undefined) return false;
@@ -1850,7 +1861,7 @@ function jsxDiscriminant7(
         .split(" | ")
         .some((part) => part === literal);
     });
-    if (matches.length === 1) return { type: matches[0]!, text: `{ ${name}: ${literal} }` };
+    if (matches.length === 1) return { type: matches[0]!, attribute, literal };
   }
   return undefined;
 }

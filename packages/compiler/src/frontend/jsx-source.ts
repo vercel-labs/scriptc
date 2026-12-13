@@ -235,7 +235,11 @@ export interface JsxTypeHelpers {
   known(): string;
   /** A helper that makes every member of a type optional. */
   partial(): string;
-  /** A helper that answers the arm of a union a discriminant selects. */
+  /** A helper that answers the arms of a union whose `P` member accepts the
+   * literal `V`: `arm<Props, "kind", "left">`. A member type selects an arm
+   * when it accepts the literal, as JSX checks a union of props types, so a
+   * union-literal member (`kind: "a" | "b"`) or an optional one
+   * (`active?: false`) selects its arm. */
   arm(): string;
 }
 
@@ -471,7 +475,9 @@ class JsxRewriter {
     if (this.helpersUsed.has("partial"))
       parts.push(`type ${this.helperName("partial")}<T> = { [K in keyof T]?: T[K] };`);
     if (this.helpersUsed.has("arm"))
-      parts.push(`type ${this.helperName("arm")}<T, K> = T extends K ? T : never;`);
+      parts.push(
+        `type ${this.helperName("arm")}<T, P extends string, V> = T extends unknown ? (P extends keyof T ? (V extends T[P] ? T : never) : never) : never;`,
+      );
     return `${parts.join(" ")} `;
   }
 

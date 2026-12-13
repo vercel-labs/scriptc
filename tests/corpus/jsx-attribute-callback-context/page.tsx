@@ -67,6 +67,24 @@ function Choice(props: ChoiceProps): Element {
   return <span id={`choice-${props.kind}`} />;
 }
 
+type TabProps =
+  | { kind: "a" | "b"; onChange: (value: number) => number }
+  | { kind: "c"; onChange: (value: string) => number };
+
+function Tab(props: TabProps): Element {
+  if (props.kind === "c") return <span id="tab-c">{String(props.onChange("c"))}</span>;
+  return <span id={`tab-${props.kind}`}>{String(props.onChange(1))}</span>;
+}
+
+type ToggleProps =
+  | { active: true; label: (value: number) => string }
+  | { active?: false; label: (value: string) => string };
+
+function Toggle(props: ToggleProps): Element {
+  if (props.active) return <span id="toggle-on">{props.label(1)}</span>;
+  return <span id="toggle-off">{props.label("off")}</span>;
+}
+
 interface First {
   one: number;
 }
@@ -134,6 +152,21 @@ export function drive(): string[] {
 
   const left = <Choice kind="left" onPick={(event) => log.push(`left:${event.left}`)} />;
   const right = <Choice kind="right" onPick={(event) => log.push(`right:${event.right}`)} />;
+  // A union-literal discriminant selects its arm for either literal, and an
+  // optional one selects the arm that declares the member optional.
+  const tabA = (
+    <Tab
+      kind="a"
+      onChange={(value) => {
+        log.push(`tab-a:${value}`);
+        return value + 10;
+      }}
+    />
+  );
+  const tabC = <Tab kind="c" onChange={(value) => log.push(`tab-c:${value.length}`)} />;
+  const toggleOn = <Toggle active={true} label={(value) => `on:${value + 1}`} />;
+  const toggleOff = <Toggle active={false} label={(value) => `off:${value.length}`} />;
+  const toggleOmitted = <Toggle label={(value) => `omit:${value.length}`} />;
   const pair = (
     <Pair>
       {(event) => log.push(`pair0:${event.one}`)}
@@ -170,6 +203,11 @@ export function drive(): string[] {
     list,
     left,
     right,
+    tabA,
+    tabC,
+    toggleOn,
+    toggleOff,
+    toggleOmitted,
     pair,
     many,
   ];

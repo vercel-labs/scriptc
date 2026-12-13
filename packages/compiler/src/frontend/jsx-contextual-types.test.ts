@@ -230,9 +230,89 @@ test("a discriminated union of props types each arm's callback", () => {
   try {
     const lowered = load.jsxSources?.get(entry);
     // The discriminant selects the arm; indexing the whole union would lose it.
-    expect(lowered!.text).toMatch(/__jsx_arm<.+typeof Choice>>, \{ kind: "left" \}>\["onPick"\]/);
-    expect(lowered!.text).toMatch(/__jsx_arm<.+typeof Choice>>, \{ kind: "right" \}>\["onPick"\]/);
+    expect(lowered!.text).toMatch(/__jsx_arm<.+typeof Choice>>, "kind", "left">\["onPick"\]/);
+    expect(lowered!.text).toMatch(/__jsx_arm<.+typeof Choice>>, "kind", "right">\["onPick"\]/);
     expect(checkPreflight(load)).toEqual([]);
+  } finally {
+    load.dispose();
+  }
+});
+
+test("a discriminant whose member type is a union selects the arm that accepts the literal", () => {
+  const entry = project(
+    "app.tsx",
+    [
+      'import { Tabs } from "./tabs.js";',
+      "export const picked: string[] = [];",
+      'export const a = <Tabs kind="a" onChange={(event) => picked.push(String(event))} />;',
+      'export const b = <Tabs kind="b" onChange={(event) => picked.push(String(event))} />;',
+      'export const c = <Tabs kind="c" onChange={(event) => picked.push(event)} />;',
+      "",
+    ].join("\n"),
+  );
+  writeFileSync(
+    join(dirname(entry), "tabs.tsx"),
+    [
+      "export type TabsProps =",
+      "  | { kind: 'a' | 'b'; onChange: (x: number) => number }",
+      "  | { kind: 'c'; onChange: (x: string) => number };",
+      "export function Tabs(props: TabsProps) {",
+      "  return <button onClick={() => props.onChange(1 as never)} />;",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  const load = loadProgram(entry);
+  try {
+    // Both literals select the union-literal arm, which the arm helper keeps
+    // because its member type accepts the literal.
+    const lowered = load.jsxSources?.get(entry);
+    expect(lowered!.text).toMatch(/__jsx_arm<.+typeof Tabs>>, "kind", "a">\["onChange"\]/);
+    expect(lowered!.text).toMatch(/__jsx_arm<.+typeof Tabs>>, "kind", "b">\["onChange"\]/);
+    expect(lowered!.text).toMatch(/__jsx_arm<.+typeof Tabs>>, "kind", "c">\["onChange"\]/);
+    expect(checkPreflight(load)).toEqual([]);
+    // The arrow's parameter reads the arm the discriminant selects.
+    expect(parameterTypes(load, entry)).toEqual(["number", "number", "string"]);
+  } finally {
+    load.dispose();
+  }
+});
+
+test("an optional discriminant selects the arm that omits the member", () => {
+  const entry = project(
+    "app.tsx",
+    [
+      'import { Toggle } from "./toggle.js";',
+      "export const picked: string[] = [];",
+      "export const on = <Toggle active={true} onChange={(event) => picked.push(String(event))} />;",
+      "export const off = <Toggle active={false} onChange={(event) => picked.push(event)} />;",
+      "export const omitted = <Toggle onChange={(event) => picked.push(event)} />;",
+      "",
+    ].join("\n"),
+  );
+  writeFileSync(
+    join(dirname(entry), "toggle.tsx"),
+    [
+      "export type ToggleProps =",
+      "  | { active: true; onChange: (x: number) => number }",
+      "  | { active?: false; onChange: (x: string) => number };",
+      "export function Toggle(props: ToggleProps) {",
+      "  return <div>{String(props.onChange)}</div>;",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  const load = loadProgram(entry);
+  try {
+    const lowered = load.jsxSources?.get(entry);
+    // The optional member selects its arm: the arm helper tests whether the
+    // member accepts the literal, not whether the arm has a required one.
+    expect(lowered!.text).toMatch(/__jsx_arm<.+typeof Toggle>>, "active", true>\["onChange"\]/);
+    expect(lowered!.text).toMatch(/__jsx_arm<.+typeof Toggle>>, "active", false>\["onChange"\]/);
+    expect(checkPreflight(load)).toEqual([]);
+    // An element that omits the discriminant keeps the printed contextual
+    // type of the arm with no `active`.
+    expect(parameterTypes(load, entry)).toEqual(["number", "string", "string"]);
   } finally {
     load.dispose();
   }

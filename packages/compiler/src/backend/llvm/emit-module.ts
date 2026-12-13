@@ -302,21 +302,26 @@ function readRange(dir: string, range: number): { result: ChunkResult; texts: st
 /** The attribute groups of the emitted functions: #0 for every function,
  * #1 for coroutine bodies and #2 for out-of-line record clones. Each carries
  * the build's `--target-cpu` level, `sanitize_address` in sanitized builds,
- * and `uwtable` on native targets, so every function has an unwind table
- * entry, including those LLVM infers `nounwind` (profilers and debuggers
- * unwind through them). A group needs one attribute: without any, #0 holds a
- * string attribute that LLVM ignores. Builds with CPU copies add the x86-64-v3
- * copies' #3 and #4, and for an x86-64-v3 target the baseline copies' #5 and
- * #6 (cpu-dispatch.ts). */
+ * `uwtable` on native targets, so every function has an unwind table entry,
+ * including those LLVM infers `nounwind` (profilers and debuggers unwind
+ * through them), and `+simd128` in WASI modules. A group needs one
+ * attribute: without any, #0 holds a string attribute that LLVM ignores.
+ * Builds with CPU copies add the x86-64-v3 copies' #3 and #4, and for an
+ * x86-64-v3 target the baseline copies' #5 and #6 (cpu-dispatch.ts). */
 function functionAttributes(emitter: LlEmitter, hasNoInlineRecordClone: boolean): string[] {
   const cpu = targetCpuAttribute(emitter.targetCpu);
   const asan = emitter.sanitizeAttributes ? " sanitize_address" : "";
   const common = `${asan}${emitter.wasi ? "" : " uwtable"}`;
-  const base = `${common}${cpu}` || ` "scriptc-function"`;
+  // WebAssembly SIMD128 is a target feature, not a CPU level: every function
+  // carries it so LLVM lowers the vector code it derives to `v128` operations.
+  const simd = emitter.wasmSimd ? ` "target-features"="+simd128"` : "";
+  const base = `${common}${cpu}${simd}` || ` "scriptc-function"`;
   return [
     `attributes #0 = {${base} }`,
-    ...(emitter.usesCoroutines ? [`attributes #1 = {${common} presplitcoroutine${cpu} }`] : []),
-    ...(hasNoInlineRecordClone ? [`attributes #2 = { noinline${common}${cpu} }`] : []),
+    ...(emitter.usesCoroutines
+      ? [`attributes #1 = {${common} presplitcoroutine${cpu}${simd} }`]
+      : []),
+    ...(hasNoInlineRecordClone ? [`attributes #2 = { noinline${common}${cpu}${simd} }`] : []),
     ...(emitter.cpuCopies === null ? [] : cpuCopyAttributes(common, emitter.cpuCopies)),
   ];
 }

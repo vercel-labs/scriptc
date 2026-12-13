@@ -160,10 +160,9 @@ export function isNpmStaticPackage(name: string | null): boolean {
  * classification (unselectedPackageJsFile/userFiles) all agree the opt-in claims
  * them. */
 export function npmStaticPackageOfPath(path: string): string | null {
-  const pkg = npmPackageNameOf(path);
-  if (pkg !== null) return activePackages.has(pkg) ? pkg : null;
-  const ws = workspacePackageOfPath(path.split("\\").join("/"));
-  return ws !== null && activePackages.has(ws) ? ws : null;
+  if (!npmStaticActive()) return null;
+  const target = shadowTargetOf(path);
+  return target?.viaTypes === false ? target.pkg : null;
 }
 
 /** Records why a package cannot compile statically this attempt (first
@@ -271,18 +270,15 @@ function aliasedPackageName(pkgDir: string): string | null {
   return name;
 }
 
-/** The opted-in package.json transform, applied identically in BOTH
- * resolution worlds (the tsgo host's fs shadow and resolve.ts):
- *   1. every types claim goes — the top-level "types"/"typings" fields
- *      and every "types"/"typings" condition key inside "exports"
- *      (recursively; condition objects nest) — so resolution lands on
- *      runtime JS;
- *   2. preserve distinct import and require targets. Static compilation
- *      must execute the same module Node selects, including packages that
- *      ship separate ESM and CommonJS builds. */
-export function npmStaticTransformPkgJson(pkg: Record<string, unknown>): void {
-  delete pkg["types"];
-  delete pkg["typings"];
+/** Limit package exports and imports to the conditions the static resolver
+ * matches. The declaration checker keeps the package's type entries. The
+ * runtime checker and resolve.ts drop those entries and select Node's
+ * JavaScript, preserving distinct import and require targets. */
+export function npmStaticTransformPkgJson(pkg: Record<string, unknown>, declared = false): void {
+  if (!declared) {
+    delete pkg["types"];
+    delete pkg["typings"];
+  }
   const transform = (v: unknown): unknown => {
     if (v === null || typeof v !== "object") return v;
     if (Array.isArray(v)) return v.map(transform);
@@ -298,14 +294,13 @@ export function npmStaticTransformPkgJson(pkg: Record<string, unknown>): void {
     // 0. scriptc's own condition leads AND supplies the runtime branches:
     //    the program compiles the branch a package publishes for scriptc,
     //    and resolveExports selects that branch before node, import,
-    //    require and default whatever order the map lists. The tsgo host
-    //    matches only {types, import, default}, so its own answer for
-    //    import/node/default would name a file the lowering never compiles
+    //    require and default whatever order the map lists. Without this,
+    //    the checker might select a file the lowering never compiles
     //    (the edge then reaches a module with no symbol, and its binding
     //    lowers to nothing). Publishing the scriptc target under those keys
     //    makes both resolution worlds answer one file.
     const scriptc = (v as Record<string, unknown>)["scriptc"];
-    if (scriptc !== undefined) {
+    if (!declared && scriptc !== undefined) {
       add("scriptc", scriptc);
       for (const key of ["import", "require", "default"]) add(key, scriptc);
     }
@@ -319,8 +314,8 @@ export function npmStaticTransformPkgJson(pkg: Record<string, unknown>): void {
     //    entries splice inline — earlier real keys keep winning, exactly
     //    Node's first-match-in-key-order rule.
     for (const [key, value] of Object.entries(v as Record<string, unknown>)) {
-      if (key !== "node") {
-        if (key !== "scriptc") add(key, value);
+      if (declared || key !== "node") {
+        if (declared || key !== "scriptc") add(key, value);
         continue;
       }
       const inner: Record<string, unknown> =
@@ -331,15 +326,21 @@ export function npmStaticTransformPkgJson(pkg: Record<string, unknown>): void {
             : {};
       for (const [innerKey, innerValue] of Object.entries(inner)) add(innerKey, innerValue);
     }
-    // 1. The types claims go AFTER the hoist: a node object's own
-    //    "types" key (uuid's `node: { types: "./dist/index.d.ts", default:
-    //    "./dist-node/index.js" }`) splices in with its siblings, and left
-    //    in place tsgo follows it, maps the hidden declaration to its
-    //    same-stem JS (dist/index.js, the browser build) and disagrees with
-    //    this resolver's runtime answer.
+    // Both checker hosts receive the project's customConditions. Filter
+    // after hoisting so a nested condition (such as uuid's node.types)
+    // cannot redirect the checker to a file the resolver did not select.
     return Object.fromEntries(
       entries
-        .filter(([key]) => key !== "types" && key !== "typings")
+        .filter(
+          ([key]) =>
+            key.startsWith(".") ||
+            key.startsWith("#") ||
+            (declared && (key === "types" || key.startsWith("types@"))) ||
+            key === "scriptc" ||
+            key === "import" ||
+            key === "require" ||
+            key === "default",
+        )
         .map(([key, value]): [string, unknown] => [key, transform(value)]),
     );
   };
@@ -360,15 +361,21 @@ const transformedPkgTexts = new Map<string, { source: string; transformed: strin
 /** npmStaticTransformPkgJson over a package.json TEXT (the fs shadow's
  * form). Malformed documents pass through untouched — resolution reports
  * them exactly as it always did. */
-function npmStaticTransformPkgJsonText(path: string, text: string): string {
-  const hit = transformedPkgTexts.get(path);
+function npmStaticTransformPkgJsonText(path: string, text: string, declared = false): string {
+  const key = declared ? `declared:${path}` : path;
+  const hit = transformedPkgTexts.get(key);
   if (hit !== undefined && hit.source === text) return hit.transformed;
-  const transformed = transformPkgJsonText(text);
-  transformedPkgTexts.set(path, { source: text, transformed });
+  const transformed = transformPkgJsonText(text, declared);
+  transformedPkgTexts.set(key, { source: text, transformed });
   return transformed;
 }
 
-function transformPkgJsonText(text: string): string {
+/** Keep the package's own declarations without enabling project conditions. */
+export function npmStaticDeclarationManifest(path: string, text: string): string {
+  return npmStaticTransformPkgJsonText(path, text, true);
+}
+
+function transformPkgJsonText(text: string, declared: boolean): string {
   let doc: unknown;
   try {
     doc = JSON.parse(text);
@@ -376,14 +383,14 @@ function transformPkgJsonText(text: string): string {
     return text;
   }
   if (doc === null || typeof doc !== "object" || Array.isArray(doc)) return text;
-  npmStaticTransformPkgJson(doc as Record<string, unknown>);
+  npmStaticTransformPkgJson(doc as Record<string, unknown>, declared);
   // tsgo deduplicates installs by package id (name + version): a second
   // copy of the same name@version (express/node_modules/fresh beside
   // send/node_modules/fresh) becomes a redirect to the first copy loaded,
   // so its own path never joins the program. Node loads every installed
   // copy as its own module, and resolve.ts answers each importer's own
   // copy; without a version the checker keeps the copies apart too.
-  delete (doc as Record<string, unknown>)["version"];
+  if (!declared) delete (doc as Record<string, unknown>)["version"];
   return JSON.stringify(doc);
 }
 

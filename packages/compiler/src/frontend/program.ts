@@ -60,6 +60,8 @@ import {
   unsupportedDiag,
 } from "../diagnostics/diagnostic.js";
 import {
+  hasProjectCustomConditions,
+  projectModeConditions,
   isInstalledPackagePath,
   isInstalledSourcePackage,
   isNodeModulesPath,
@@ -81,6 +83,7 @@ import {
   resolveTypeDirective,
   resolveTypesAsProject,
   type ProjectTypeResolution,
+  setProjectCustomConditions,
   setProjectPathMappings,
   setProjectRealm,
 } from "./resolve.js";
@@ -91,6 +94,7 @@ import type { SpecifierBoundContext } from "./specifier-bounds.js";
 import {
   isNpmStaticPackage,
   npmStaticActive,
+  npmStaticDeclarationManifest,
   npmStaticFsShadow,
   programBuiltinAliasSource,
   clearProgramBuiltinAliasCache,
@@ -1332,7 +1336,7 @@ function createRequireProgramRoots7(program: ts.Program): string[] {
     for (const { callee, spec } of calls) {
       if (!isCreateRequireBinding7(program, callee)) continue;
       if (canonicalBuiltinModule(spec) !== null) continue;
-      let target = resolveProjectModule(sf.fileName, spec);
+      let target = resolveProjectModule(sf.fileName, spec, "require");
       if (target === null && !spec.startsWith("#")) {
         const npm = resolveNpmImport7(sf.fileName, spec, "require");
         if (
@@ -1528,7 +1532,7 @@ function entryPackageProgramRoots7(
     // tsconfig path, that lands on the entry package's JavaScript, on an
     // opted-in package's, or on a source package's (tsgo's own walk loads
     // no JavaScript under node_modules).
-    const target = resolveProjectModule(from, spec);
+    const target = resolveProjectModule(from, spec, kind);
     if (
       target !== null &&
       (belongsToEntry(target) ||
@@ -2020,6 +2024,16 @@ function loadProgram7(
   overlayer?: (program: ts.Program, round: number) => ReadonlyMap<string, string> | null,
 ): LoadResult & { disposeAll: () => void } {
   const config = adoptProjectConfig7(host, entryPath);
+  const customConditions = config.options.customConditions;
+  setProjectCustomConditions(customConditions);
+  // The checker shares its conditions across all packages. A project may
+  // opt into the other loader's branch, but a static package must still
+  // distinguish import from require. Serve those extra matches only in
+  // project manifests, in their original key order.
+  const modes = projectModeConditions();
+  if (packageRoots !== null && customConditions && modes.length > 0) {
+    config.options.customConditions = customConditions.filter((key) => !modes.includes(key));
+  }
   const configuredPaths = config.options["paths"];
   setProjectPathMappings(
     configuredPaths !== undefined && typeof configuredPaths === "object" && configuredPaths !== null
@@ -2800,7 +2814,13 @@ export function loadProgram(
   const scriptcManifest = (path: string): string | undefined => {
     if (!path.endsWith("package.json")) return undefined;
     const source = trackedReadSource(path);
-    return source === null ? undefined : (scriptcConditionManifestAt(path, source) ?? undefined);
+    if (source === null) return undefined;
+    if (hasProjectCustomConditions() && npmStaticPackageOfPath(path) !== null) {
+      const manifest = npmStaticDeclarationManifest(path, source);
+      return scriptcConditionManifestAt(path, manifest) ?? manifest;
+    }
+    const modes = npmShadow === null ? undefined : projectModeConditions();
+    return scriptcConditionManifestAt(path, source, modes) ?? undefined;
   };
   const fsShadow = {
     readFile: (path: string) =>
@@ -8041,7 +8061,7 @@ function resolveImport7(
    * classify it. The walks that model real loads pass the default. */
   reportMiss = true,
 ): ts.SourceFile | null {
-  const resolved = resolveProjectModule(from.fileName, specifier);
+  const resolved = resolveProjectModule(from.fileName, specifier, resolutionKind);
   if (resolved !== null) return program.getSourceFile(resolved) ?? null;
   // A JSON document is data, not a package's module surface: Node reads it in
   // any module system, and a compiled package requires its own data files

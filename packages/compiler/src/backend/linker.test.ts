@@ -184,6 +184,30 @@ test.skipIf(process.platform === "win32")(
 );
 
 test.skipIf(process.platform === "win32")(
+  "a $CC wrapper whose --version banner goes only to stderr still names its family",
+  () => {
+    const root = fixture();
+    const bin = join(root, "bin");
+    tool(join(bin, "cc"));
+    // Some GCC builds and wrappers print their banner to stderr. A successful
+    // probe that answers on that stream still names GCC, so the wrapper is the
+    // host C compiler even under a name that says nothing about its family.
+    const gccWrapper = wrapper(root, "toolchain-cc", GCC_STDERR_VERSION_BANNER);
+    expect(
+      selectPlatformLinker({ PATH: bin, CC: gccWrapper }, LINUX_HOST, HOST_X86_64_TRIPLE),
+    ).toEqual({ linker: gccWrapper, nativeHostDriver: true });
+    // The same holds the other way: a wrapper a GCC spelling covers that
+    // answers with Clang's banner on stderr is a Clang driver, and keeps the
+    // target pair. Only the banner decides, not the spelling and not the
+    // stream it answers on.
+    const clangWrapper = wrapper(root, "gcc", CLANG_STDERR_VERSION_BANNER);
+    expect(
+      selectPlatformLinker({ PATH: bin, CC: clangWrapper }, LINUX_HOST, HOST_X86_64_TRIPLE),
+    ).toEqual({ linker: clangWrapper, nativeHostDriver: false });
+  },
+);
+
+test.skipIf(process.platform === "win32")(
   "a driver file that cannot be started does not mask one that can",
   () => {
     const root = fixture();
@@ -328,6 +352,21 @@ fi
 /** A Clang banner, as a wrapper around Clang prints it for `--version`. */
 const CLANG_VERSION_BANNER = `if [ "$1" = "--version" ]; then
   printf 'Ubuntu clang version 18.1.3 (1ubuntu1)\\n'
+  exit 0
+fi
+`;
+
+/** A GCC banner printed only to stderr, as some GCC builds and wrappers do. */
+const GCC_STDERR_VERSION_BANNER = `if [ "$1" = "--version" ]; then
+  printf 'gcc (Ubuntu 13.2.0-23ubuntu4) 13.2.0\\n' >&2
+  printf 'Copyright (C) 2023 Free Software Foundation, Inc.\\n' >&2
+  exit 0
+fi
+`;
+
+/** A Clang banner printed only to stderr, as some wrappers do. */
+const CLANG_STDERR_VERSION_BANNER = `if [ "$1" = "--version" ]; then
+  printf 'Ubuntu clang version 18.1.3 (1ubuntu1)\\n' >&2
   exit 0
 fi
 `;

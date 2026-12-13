@@ -4,7 +4,7 @@
  * for the helper/runtime-pack executable route to compile generated or
  * runtime C as part of linking.
  */
-import { execFile, execFileSync, spawn } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
   accessSync,
@@ -118,29 +118,24 @@ function classifyDriverVersion(text: string): HostCDriverFamily {
 }
 
 /** Reads the family from the program file itself. The probe environment is
- * pinned to the C locale so a translated banner cannot change the answer. A
- * driver that reports its version and still exits non-zero is read the same
- * way as one that exits zero, so a wrapper's own exit status does not hide
- * the banner. */
+ * pinned to the C locale so a translated banner cannot change the answer. Both
+ * streams are read whether the driver exits zero or not: some GCC builds and
+ * wrappers print their `--version` banner to stderr, so the exit status does
+ * not say which stream carries it, and a wrapper's own exit status does not
+ * hide a banner either. */
 function readHostCDriverFamily(path: string, env: NodeJS.ProcessEnv): HostCDriverFamily {
-  try {
-    return classifyDriverVersion(
-      execFileSync(path, ["--version"], {
-        env: { ...env, LC_ALL: "C" },
-        encoding: "utf8",
-        maxBuffer: 1024 * 1024,
-        stdio: ["ignore", "pipe", "pipe"],
-        timeout: 5_000,
-        windowsHide: true,
-      }),
-    );
-  } catch (error) {
-    const spoken = error as { stdout?: unknown; stderr?: unknown };
-    const output = [spoken.stdout, spoken.stderr]
-      .filter((part): part is string => typeof part === "string")
-      .join("\n");
-    return classifyDriverVersion(output);
-  }
+  const probe = spawnSync(path, ["--version"], {
+    env: { ...env, LC_ALL: "C" },
+    encoding: "utf8",
+    maxBuffer: 1024 * 1024,
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: 5_000,
+    windowsHide: true,
+  });
+  const output = [probe.stdout, probe.stderr]
+    .filter((part): part is string => typeof part === "string")
+    .join("\n");
+  return classifyDriverVersion(output);
 }
 
 /** The family the driver `linker` resolves to reports, or null when the

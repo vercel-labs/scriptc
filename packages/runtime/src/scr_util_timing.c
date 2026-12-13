@@ -485,7 +485,9 @@ static void ut_cancel_with_error(UtState *s, const ScrDyn *error) {
 
 /* invoke(callArgs, calls): every call settles with fn's one result. */
 static void db_invoke(UtState *s, const ScrDyn *self, ScrDyn *const *args, size_t argc, UtCall *calls, size_t count) {
-  if (ut_signal_aborted(s)) {
+  bool aborted = ut_signal_aborted(s);
+  if (scr_exc_pending()) return;
+  if (aborted) {
     ut_abort(s);
     if (!s->abort_error) return;
     for (size_t i = 0; i < count; i++) ut_reject(calls[i].promise, s->abort_error);
@@ -528,7 +530,8 @@ static ScrDyn *db_call(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
   UtState *s = ut_owner_state(closure);
   ScrDyn *self = ut_box_fn(s, closure);
   ScrDyn *out = NULL;
-  if (ut_signal_aborted(s)) ut_abort(s);
+  bool aborted = ut_signal_aborted(s);
+  if (aborted) ut_abort(s);
   if (scr_exc_pending()) goto done;
   if (s->abort_error) {
     out = ut_rejected(s->abort_error);
@@ -548,7 +551,9 @@ static ScrDyn *db_call(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
   } else {
     ut_arm(s, self, s->wait, db_on_timeout);
   }
-  if (ut_signal_aborted(s)) {
+  aborted = ut_signal_aborted(s);
+  if (scr_exc_pending()) goto done;
+  if (aborted) {
     ut_abort(s);
     if (s->abort_error) out = ut_rejected(s->abort_error);
     goto done;
@@ -643,7 +648,9 @@ static void th_schedule(UtState *s, const ScrDyn *self) {
 }
 
 static void th_drain(UtState *s, const ScrDyn *self) {
-  if (ut_signal_aborted(s)) {
+  bool aborted = ut_signal_aborted(s);
+  if (scr_exc_pending()) return;
+  if (aborted) {
     ut_abort(s);
     return;
   }
@@ -720,7 +727,12 @@ static ScrDyn *th_has_immediate_capacity(ScrClosure *closure, ScrDyn *const *arg
   (void)argc;
   UtState *s = ut_cap_state(closure);
   bool capacity = false;
-  if (!ut_signal_aborted(s) && ut_pending_count(s) == 0 && s->active < s->concurrency) {
+  bool aborted = ut_signal_aborted(s);
+  if (scr_exc_pending()) {
+    ut_state_release(s);
+    return NULL;
+  }
+  if (!aborted && ut_pending_count(s) == 0 && s->active < s->concurrency) {
     double now = ut_now();
     if (s->strict) {
       size_t index = s->tick_head;

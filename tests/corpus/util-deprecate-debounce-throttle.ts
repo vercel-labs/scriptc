@@ -145,3 +145,47 @@ const receiver: any = {
   removeEventListener() {},
 };
 throttle(() => "receiver ran", 1, 1000, { signal: receiver });
+
+let throwNow = false;
+let failedReads = 0;
+let failedCalls = 0;
+const throwingSignal: any = {
+  get aborted() {
+    failedReads += 1;
+    if (throwNow) throw new Error("boom");
+    return false;
+  },
+  addEventListener() {},
+  removeEventListener() {},
+};
+
+const failing = debounce(() => {
+  failedCalls += 1;
+  return "ran";
+}, 1000, { signal: throwingSignal });
+const failingCall = failing();
+const failingSeen = failingCall.catch((e: any) => e.message);
+throwNow = true;
+try {
+  failing.flush();
+  console.log("flush returned");
+} catch (e: any) {
+  console.log("flush threw", e.message);
+}
+console.log("failing calls", failedCalls, "reads seen", failedReads > 0);
+console.log("failing settled", await Promise.race([failingSeen, Promise.resolve("pending")]));
+throwNow = false;
+
+const syncThrow = debounce(() => {
+  failedCalls += 1;
+  return "ran";
+}, 1000, { signal: throwingSignal });
+let syncReads = failedReads;
+throwNow = true;
+try {
+  syncThrow();
+  console.log("call returned");
+} catch (e: any) {
+  console.log("call threw", e.message);
+}
+console.log("sync calls", failedCalls, "reads seen", failedReads - syncReads > 0);

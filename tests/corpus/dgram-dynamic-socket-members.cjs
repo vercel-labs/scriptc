@@ -110,7 +110,10 @@ function bindFailure(s, next) {
   s.bind({ port: 0, address: "not-an-ip" }, () => console.log("never runs"));
   console.log("pair installed", s.listenerCount("listening"));
   s.on("error", (err) => {
-    console.log("bind failed", err.code || err.message);
+    console.log(
+      "bind failed",
+      err.code === "EAI_AGAIN" || err.code === "ENOTFOUND" ? "DNS_FAIL" : err.code || err.message,
+    );
     console.log("pair dropped", s.listenerCount("listening"));
     next();
   });

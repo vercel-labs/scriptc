@@ -81980,6 +81980,7 @@
           "tests/corpus/perf-loop-metrics-sync.ts",
           "tests/corpus/perf-loop-metrics-timer.ts",
           "tests/corpus/perf-loop-metrics-turns.ts",
+          "tests/corpus/perf-node-entry-flags-kind.ts",
           "tests/corpus/perf-node-timing-dyn.cjs",
           "tests/corpus/perf-node-timing-receiver.ts",
           "tests/corpus/perf-node-timing.ts",
@@ -82604,7 +82605,8 @@
         "status": "partial",
         "evidence": "compiler-feature:perf_hooks.PerformanceNodeEntry",
         "tests": [
-          "tests/corpus/9976-timerify.js"
+          "tests/corpus/9976-timerify.js",
+          "tests/corpus/perf-node-entry-flags-kind.ts"
         ]
       },
       "anchorSource": "exact"

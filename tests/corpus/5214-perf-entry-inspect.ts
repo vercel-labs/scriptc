@@ -1,7 +1,7 @@
 // How performance entries print: util.inspect's PerformanceMark /
 // PerformanceMeasure form (a nested inspect of toJSON() one level
 // shallower), JSON.stringify through toJSON, and toJSON itself.
-import { inspect } from "node:util";
+import { formatWithOptions, inspect } from "node:util";
 import { performance, type PerformanceEntry } from "node:perf_hooks";
 
 const mark = performance.mark("load", { startTime: 1.5, detail: { a: { b: { c: 1 } } } });
@@ -30,3 +30,16 @@ const total = performance
   .getEntriesByType("measure")
   .reduce((sum, entry) => sum + entry.duration, 0);
 console.log(total);
+const dynMark: any = mark;
+console.log(inspect({ dynMark }, { depth: 0 }));
+console.log(inspect({ dynMark }, { depth: 1 }));
+console.log(inspect({ dynMark }, { depth: 2 }));
+console.log(inspect({ dynMark }, { depth: 3 }));
+console.log(inspect({ a: { dynMark } }, { depth: 2 }));
+console.log(inspect({ a: { dynMark } }, { depth: 3 }));
+console.log(inspect({ a: { b: { dynMark } } }, { depth: 3 }));
+console.log(inspect([dynMark], { depth: 2 }));
+console.log(inspect({ dynMark }, { depth: null }));
+console.log(formatWithOptions({ depth: 2 }, "%o", { dynMark }));
+console.log(formatWithOptions({ depth: 2 }, "%O", { dynMark }));
+console.log(formatWithOptions({ depth: 4 }, "%s", { dynMark }));

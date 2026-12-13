@@ -4541,6 +4541,7 @@ static ScrStr *insp_perf_entry(ScrDyn *d, double recurse, double depth, bool *th
   if (!scr_dyn_perf_entry_is_instance(d)) return NULL;
   const char *cls = scr_dyn_class_name(d);
   if (cls == NULL) return NULL;
+  if (depth - recurse < 0) return NULL;
   ScrDyn *to_json = scr_dyn_obj_read(d, "toJSON", 6);
   if (to_json == NULL || to_json->kind != SCR_DYN_FUNC) {
     scr_dyn_release(to_json);
@@ -4554,14 +4555,7 @@ static ScrStr *insp_perf_entry(ScrDyn *d, double recurse, double depth, bool *th
     *thrown = true;
     return NULL;
   }
-  ScrStr *body;
-  if (json == d) {
-    body = depth <= 0 ? scr_insp_class_tag(cls, NULL)
-                      : scr_insp_dyn(d, recurse + 1, depth - 1);
-  } else {
-    body = depth <= 0 ? scr_str_new("[Object]", 8)
-                      : scr_insp_dyn(json, recurse + 1, depth);
-  }
+  ScrStr *body = scr_insp_dyn(json, 0, depth - 1);
   scr_dyn_release(json);
   InspBuf out = {0};
   ib_cstr(&out, cls);

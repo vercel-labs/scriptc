@@ -15,6 +15,12 @@ lookup("nonexistent.invalid", (error: NodeJS.ErrnoException | null, address: str
           lookup("localhost", (foundError: NodeJS.ErrnoException | null, found: string) => {
             if (foundError) return;
             console.log("found", found.toUpperCase(), typeof found);
+            lookup(
+              "nonexistent.invalid",
+              function (_defaultError: NodeJS.ErrnoException | null, address = "fallback", family = 0) {
+                console.log("defaults", arguments.length, address, family);
+              },
+            );
           });
         },
       );

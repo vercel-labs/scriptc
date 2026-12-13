@@ -329,6 +329,7 @@ test("dynamic stores disqualify the field names they can reach", () => {
     "insp.dynS",
     "insp.dynHidden",
     "dyn.objCreate",
+  "dyn.objCreateClass",
     "dyn.getPrototype",
     "dyn.nameClassPrototype",
     // Registering or removing a process event listener stores nothing either.

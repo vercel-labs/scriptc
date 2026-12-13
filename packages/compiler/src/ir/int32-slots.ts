@@ -635,6 +635,7 @@ const DYN_READ_ONLY = new Set<IrLibFn>([
   "dyn.nameClassPrototype",
   "dyn.numberConstructor",
   "dyn.objCreate",
+  "dyn.objCreateClass",
   "dyn.objEntries",
   "dyn.objEntryPairs",
   "dyn.objKeyStrings",

@@ -169,6 +169,30 @@ attempt("object query", () => {
   record.parse("http://a/b#h");
   return `${json(record)} ${record.href}`;
 });
+attempt("throwing setter", () => {
+  const record: any = new Url();
+  const seen: string[] = [];
+  Object.defineProperty(record, "pathname", {
+    set() {
+      seen.push("set");
+      throw new Error("boom");
+    },
+    get() {
+      return null;
+    },
+    configurable: true,
+  });
+  record.format = () => {
+    seen.push("format");
+    return "fmt";
+  };
+  try {
+    record.parse("http://a/b");
+  } catch (error: any) {
+    return `${error.name}: ${error.message} ${json(seen)}`;
+  }
+  return `no throw ${json(seen)}`;
+});
 attempt("format override", () => {
   const record: any = new Url();
   record.format = () => "custom";

@@ -1226,7 +1226,9 @@ static ScrDyn *lu_proto_parse(ScrClosure *closure, ScrDyn *const *args, size_t a
     bool general = !after.fast_path;
     if (general) after.wrote &= ~(1u << LU_W_href);
     lu_write_record(o, &after);
-    if (general) {
+    if (scr_exc_pending()) {
+      ok = false;
+    } else if (general) {
       ScrDyn *href = lu_call_method(o, "format", NULL, 0, "this.format");
       if (href) lu_put(o, "href", href);
       if (!href || scr_exc_pending()) ok = false;

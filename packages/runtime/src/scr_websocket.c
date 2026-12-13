@@ -961,6 +961,7 @@ static void scr_ws_late_raise(void) {
   }
   scr_rethrow(caught);
   scr_caught_release(caught);
+  scr_promise_release(scr_promise_rejected_pending());
 }
 
 /* ── the member surface ────────────────────────────────────────────── */

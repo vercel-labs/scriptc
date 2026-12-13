@@ -208,7 +208,8 @@ async function unreadableBlob(): Promise<void> {
     server.listen(0, () => {
       const port = (server.address() as { port: number }).port;
       const socket = new WebSocket("ws://127.0.0.1:" + String(port) + "/unreadable");
-      process.on("uncaughtException", (error: Error) => {
+      process.on("unhandledRejection", (reason: unknown) => {
+        const error = reason as Error;
         console.log("unreadable", `${error.name}: ${error.message}`);
         socket.close();
         finish();

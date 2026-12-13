@@ -92,3 +92,31 @@ console.log(
   typeof (afterDelete as any)[toAsyncStreamable],
   toAsyncStreamable in (afterDelete as any),
 );
+
+const piped = new PassThrough();
+const firstSource = Readable.from(["first"]);
+const firstPrototype = Object.getPrototypeOf(firstSource) as any;
+const secondSource = Readable.from(["second"]);
+Object.getPrototypeOf(secondSource);
+firstPrototype.pipe.call(firstSource, piped);
+const received: string[] = [];
+for await (const chunk of piped) received.push(String(chunk));
+console.log("piped", received.join(","), secondSource.readableFlowing);
+firstPrototype.unpipe.call(firstSource, piped);
+console.log("unpiped", secondSource.readableFlowing, secondSource.destroyed);
+
+const derived = new PassThrough();
+const derivedPrototype = Object.getPrototypeOf(derived) as any;
+console.log(
+  "derived pipe",
+  Object.hasOwn(derivedPrototype, "pipe"),
+  Object.hasOwn(derivedPrototype, "unpipe"),
+);
+const sink = new Writable({
+  write(chunk: unknown, _encoding: unknown, done: () => void) {
+    console.log("sink", String(chunk));
+    done();
+  },
+});
+derivedPrototype.pipe.call(derived, sink);
+derived.end("sample");

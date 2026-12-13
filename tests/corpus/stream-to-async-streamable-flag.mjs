@@ -1,4 +1,5 @@
 import { PassThrough, Readable, Writable } from "node:stream";
+import { inherits } from "node:util";
 
 const toAsyncStreamable = Symbol.for("Stream.toAsyncStreamable");
 
@@ -62,3 +63,34 @@ console.log(
   typeof afterDelete[toAsyncStreamable],
   toAsyncStreamable in afterDelete,
 );
+
+const piped = new PassThrough();
+const firstSource = Readable.from(["first"]);
+const firstPrototype = Object.getPrototypeOf(firstSource);
+const secondSource = Readable.from(["second"]);
+Object.getPrototypeOf(secondSource);
+firstPrototype.pipe.call(firstSource, piped);
+const received = [];
+for await (const chunk of piped) received.push(String(chunk));
+console.log("piped", received.join(","), secondSource.readableFlowing);
+firstPrototype.unpipe.call(firstSource, piped);
+console.log("unpiped", secondSource.readableFlowing, secondSource.destroyed);
+
+function Sink() {
+  Writable.call(this);
+}
+inherits(Sink, Writable);
+Sink.prototype._write = function (chunk, encoding, done) {
+  console.log("sink", String(chunk));
+  done();
+};
+
+const derived = new PassThrough();
+const derivedPrototype = Object.getPrototypeOf(derived);
+console.log(
+  "derived pipe",
+  Object.hasOwn(derivedPrototype, "pipe"),
+  Object.hasOwn(derivedPrototype, "unpipe"),
+);
+derivedPrototype.pipe.call(derived, new Sink());
+derived.end("sample");

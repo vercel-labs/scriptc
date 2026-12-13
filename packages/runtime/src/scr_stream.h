@@ -453,6 +453,9 @@ extern struct ScrStream *(*scr_stream_view_stream_hook)(struct ScrDyn *view);
 struct ScrDyn *scr_stream_dyn_iterator(ScrStream *s, struct ScrDyn *const *args, size_t argc);
 /* The native readable stream behind a checked-dynamic value (+1), or NULL. */
 ScrStream *scr_stream_native_readable_of_dyn(const struct ScrDyn *value);
+/* The stream a view holds for a prototype method that runs on its receiver
+ * (+1), or NULL. */
+ScrStream *scr_stream_view_receiver_stream(const struct ScrDyn *view);
 /* for await over a checked-dynamic value in a program with streams
  * (scr_stream_ops.c): a native readable stream iterates as a typed loop
  * does; any other value takes scr_dyn_async_iterator_open. */

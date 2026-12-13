@@ -10562,6 +10562,12 @@ static ScrStream *scr_stream_view_stream(const ScrDyn *view) {
   return scr_stream_native_readable_of_dyn(view);
 }
 
+/* The stream a view holds for a prototype method that runs on its
+ * receiver (+1), or NULL for a value that is no stream view. */
+ScrStream *scr_stream_view_receiver_stream(const ScrDyn *view) {
+  return scr_stream_view_stream(view);
+}
+
 /* Holds the stream in a view's symbol table, under a name no symbol
  * produces, so no reflection reaches it. */
 static void scr_stream_view_hold(ScrDyn *view, ScrStream *stream) {
@@ -10744,6 +10750,12 @@ static const ScrHandleStreamHooks scr_handle_stream_hooks_impl = {
   scr_handle_stream_get,
 };
 
+/* pipe and unpipe are Readable.prototype's, run on the receiver, so a
+ * readable view inherits them rather than carrying its own copy. */
+static bool scr_stream_dyn_pipe_member(const char *name, size_t len) {
+  return (len == 4 && memcmp(name, "pipe", 4) == 0) || (len == 6 && memcmp(name, "unpipe", 6) == 0);
+}
+
 ScrDyn *scr_stream_dyn_view(ScrStream *stream) {
   ScrDyn *view = scr_dyn_new_obj();
   ScrDyn *prototype = scr_dyn_new_obj();
@@ -10756,8 +10768,10 @@ ScrDyn *scr_stream_dyn_view(ScrStream *stream) {
   bool shared = base == NULL && stream->st->has_r;
   if (shared) base = scr_stream_readable_prototype();
   bool plain = stream->st->has_r && (stream->cls == NULL || strcmp(stream->cls, "Readable") == 0);
+  bool inherited_pipe = !shared && base != NULL && stream->st->has_r;
   for (size_t i = 0; i < sizeof scr_stream_dyn_methods / sizeof *scr_stream_dyn_methods; i++) {
     const ScrStreamDynName *method = &scr_stream_dyn_methods[i];
+    if (inherited_pipe && scr_stream_dyn_pipe_member(method->name, method->len)) continue;
     ScrClosure *cb = scr_closure_new((void *)scr_stream_view_call, 2);
     cb->caps[0] = scr_box_new_obj(scr_stream_retain_v, scr_stream_release_v, scr_stream_trace);
     cb->caps[1] = scr_box_new(SCR_BOX_STR);
@@ -10818,7 +10832,7 @@ ScrDyn *scr_stream_dyn_view(ScrStream *stream) {
     scr_dyn_release(linked);
     scr_dyn_release(base);
     scr_dyn_release(prototype);
-    if (shared) scr_stream_view_hold(view, stream);
+    if (stream->st->has_r) scr_stream_view_hold(view, stream);
     if (scr_stream_view_attach_hook != NULL) scr_stream_view_attach_hook(view, stream);
     return view;
   }
@@ -10830,6 +10844,7 @@ ScrDyn *scr_stream_dyn_view(ScrStream *stream) {
   ScrDyn *attached = scr_dyn_set_prototype(view, prototype);
   scr_dyn_release(attached);
   scr_dyn_release(prototype);
+  if (stream->st->has_r) scr_stream_view_hold(view, stream);
   return view;
 }
 

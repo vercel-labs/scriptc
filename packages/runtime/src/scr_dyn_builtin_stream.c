@@ -207,16 +207,18 @@ ScrDyn *scr_dyn_builtin_stream_object(ScrStream *s) {
 }
 
 /* A stream as a listener argument: its constructor-function object, or a
- * live view of another runtime stream whose pipe and unpipe take those
- * objects (scr_dyn_builtin_stream_view). +1. */
+ * live view of another runtime stream (scr_dyn_builtin_stream_view). +1. */
 static ScrDyn *bcs_stream_value(ScrStream *s) {
   return scr_dyn_builtin_stream_view(s);
 }
 
-/* The receiver's stream for a prototype method, borrowed; throws Node's
- * TypeError (reading the state of a non-stream) and answers NULL. */
+/* The receiver's stream for a prototype method, +1 for the caller to
+ * release; throws Node's TypeError (reading the state of a non-stream) and
+ * answers NULL. */
 static ScrStream *bcs_need(ScrDyn *self, const char *reading) {
   ScrStream *s = bcs_of(self);
+  if (s) return scr_stream_retain(s);
+  s = scr_stream_view_receiver_stream(self);
   if (s) return s;
   char message[128];
   if (bcs_nullish(self)) {
@@ -1332,6 +1334,7 @@ static ScrDyn *bcs_method_call(ScrClosure *closure, ScrDyn *const *args, size_t 
       scr_error_release(err);
       if (!scr_exc_pending()) result = scr_dyn_retain(bcs_arg(args, argc, 0));
     }
+    scr_stream_release(s);
     scr_dyn_release(self);
     return result;
   }
@@ -1457,6 +1460,7 @@ static ScrDyn *bcs_method_call(ScrClosure *closure, ScrDyn *const *args, size_t 
     bcs_unsupported("Readable.prototype.wrap on a constructor-function stream is not supported yet");
     break;
   }
+  scr_stream_release(s);
   scr_dyn_release(self);
   if (scr_exc_pending()) {
     if (result) scr_dyn_release(result);
@@ -1512,24 +1516,33 @@ static ScrDyn *bcs_getter_call(ScrClosure *closure, ScrDyn *const *args, size_t 
   int property = (int)scr_box_get_f64(closure->caps[0]);
   ScrDyn *self = scr_dyn_this_get();
   ScrStream *s = bcs_of(self);
+  if (s != NULL) s = scr_stream_retain(s);
+  else s = scr_stream_view_receiver_stream(self);
   scr_dyn_release(self);
   /* Node's getters answer undefined (or false) before the constructor ran. */
   if (!s) return property == BCS_P_DESTROYED ? scr_dyn_new_bool(false) : bcs_undefined();
   const char *name = bcs_property_names[property];
+  ScrDyn *result;
   switch (property) {
   case BCS_P_READABLE_FLOWING:
-    return bcs_flowing(s);
+    result = bcs_flowing(s);
+    break;
   case BCS_P_ERRORED:
-    return bcs_errored(s);
+    result = bcs_errored(s);
+    break;
   case BCS_P_READABLE_LENGTH:
   case BCS_P_READABLE_HWM:
   case BCS_P_WRITABLE_LENGTH:
   case BCS_P_WRITABLE_HWM:
   case BCS_P_WRITABLE_CORKED:
-    return scr_dyn_new_num(scr_stream_prop(s, name));
+    result = scr_dyn_new_num(scr_stream_prop(s, name));
+    break;
   default:
-    return scr_dyn_new_bool(scr_stream_prop(s, name) != 0);
+    result = scr_dyn_new_bool(scr_stream_prop(s, name) != 0);
+    break;
   }
+  scr_stream_release(s);
+  return result;
 }
 
 /* The destroyed setter: Node sets the states' flag without destroying.
@@ -1540,8 +1553,12 @@ static ScrDyn *bcs_setter_call(ScrClosure *closure, ScrDyn *const *args, size_t 
   int property = (int)scr_box_get_f64(closure->caps[0]);
   ScrDyn *self = scr_dyn_this_get();
   ScrStream *s = bcs_of(self);
+  if (s != NULL) s = scr_stream_retain(s);
+  else s = scr_stream_view_receiver_stream(self);
   scr_dyn_release(self);
-  if (s && property == BCS_P_DESTROYED) scr_stream_set_destroyed(s, scr_dyn_truthy(bcs_arg(args, argc, 0)));
+  if (s != NULL && property == BCS_P_DESTROYED)
+    scr_stream_set_destroyed(s, scr_dyn_truthy(bcs_arg(args, argc, 0)));
+  scr_stream_release(s);
   return bcs_undefined();
 }
 
@@ -1781,52 +1798,13 @@ static bool bcs_overrides(ScrDyn *dest, const char *name) {
   return overridden;
 }
 
-/* pipe and unpipe on a runtime stream's untyped view, which also take
- * constructor-function streams. */
-static ScrDyn *bcs_view_call(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
-  ScrStream *s = scr_box_get_ref(closure->caps[0]);
-  bool pipe = scr_box_get_f64(closure->caps[1]) != 0;
-  ScrDyn *result = NULL;
-  if (pipe) {
-    result = bcs_pipe(s, args, argc);
-  } else {
-    ScrDyn *first = bcs_arg(args, argc, 0);
-    ScrStream *d = first->kind == SCR_DYN_UNDEF ? NULL : scr_dyn_builtin_stream_of(first);
-    if (first->kind == SCR_DYN_UNDEF || d) {
-      scr_stream_release(scr_stream_unpipe(s, d));
-      if (d) scr_stream_release(d);
-    } else {
-      scr_dyn_arg_type_fail("destination", "an instance of Stream", first);
-    }
-    if (!scr_exc_pending()) result = scr_dyn_this_get();
-  }
-  scr_stream_release(s);
-  return result;
-}
-
 /* The untyped view of a runtime stream crossing into JavaScript, used in
  * place of scr_stream_dyn_view by programs that link this unit: a
- * constructor-function stream's own object, or the runtime view with pipe
- * and unpipe that take those objects. +1. */
+ * constructor-function stream's own object, or the runtime view. +1. */
 ScrDyn *scr_dyn_builtin_stream_view(ScrStream *s) {
   ScrDyn *object = scr_dyn_builtin_stream_object(s);
-  if (object) return object;
-  ScrDyn *view = scr_stream_dyn_view(s);
-  ScrDyn *prototype = scr_dyn_get_prototype(view);
-  if (prototype && prototype->kind == SCR_DYN_OBJ) {
-    for (int pipe = 0; pipe < 2; pipe++) {
-      ScrClosure *closure = scr_closure_new((void *)bcs_view_call, 2);
-      closure->caps[0] = scr_box_new_obj(scr_stream_retain_v, scr_stream_release_v, scr_stream_trace);
-      scr_box_set_ref(closure->caps[0], scr_stream_retain(s));
-      closure->caps[1] = scr_box_new(SCR_BOX_F64);
-      scr_box_set_f64(closure->caps[1], pipe);
-      const char *name = pipe ? "pipe" : "unpipe";
-      bcs_set(prototype, name, scr_dyn_new_func(closure, bcs_view_call, 0, "native stream method", name));
-    }
-  }
-  if (prototype) scr_dyn_release(prototype);
-  if (scr_exc_pending()) scr_exc_clear();
-  return view;
+  if (object != NULL) return object;
+  return scr_stream_dyn_view(s);
 }
 
 /* A checked cast of an untyped value to a runtime stream class (kind:

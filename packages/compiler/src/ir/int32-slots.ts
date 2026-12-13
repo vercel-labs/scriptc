@@ -736,6 +736,7 @@ const DYN_READ_ONLY = new Set<IrLibFn>([
   "js.toF64",
   "js.toNumberCoerce",
   "js.toNumeric",
+  "js.typeof",
   "json.stringifyReplacer",
   "json.stringifyValue",
   "num.toStringRadix",

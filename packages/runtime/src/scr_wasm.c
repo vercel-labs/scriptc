@@ -1734,9 +1734,10 @@ static bool scr_wasm_global_assign(ScrWasmGlobal *g, const ScrDyn *value) {
  * the collector owns the edge. */
 static void scr_wasm_exception_store_stack(ScrWasmException *e, const ScrDyn *value) {
   ScrDyn *next = value ? (ScrDyn *)(uintptr_t)value : scr_dyn_undefined();
-  e->stack_traced = (unsigned char)scr_wasm_traced_edge(next);
-  scr_dyn_release(e->stack_val);
+  ScrDyn *old = e->stack_val;
   e->stack_val = scr_dyn_retain(next);
+  e->stack_traced = (unsigned char)scr_wasm_traced_edge(next);
+  scr_dyn_release(old);
 }
 
 static bool scr_wasm_set(void *h, const char *key, size_t len, const ScrDyn *value) {

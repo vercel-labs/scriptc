@@ -4426,6 +4426,8 @@ static void scr_tls_resume_refused(ScrNetSocket *sock, uint32_t verdict);
 static void scr_tls_record_group(ScrTlsSock *t) {
   mbedtls_ssl_handshake_params *hs = t->ssl.MBEDTLS_PRIVATE(handshake);
   if (hs == NULL) return;
+  t->group_tls_id = 0;
+  t->ffdh_bits = 0;
   if (hs->offered_group_id != 0 &&
       mbedtls_ssl_get_version_number(&t->ssl) == MBEDTLS_SSL_VERSION_TLS1_3) {
     t->group_tls_id = hs->offered_group_id;

@@ -149,6 +149,13 @@ test("a canonical jsval plus jsval needs no NaN canonicalization", () => {
   expect(block).not.toContain("fcmp uno");
 });
 
+test("the double limit is the special tag's base, above the NaN x86 makes", () => {
+  const limit = BigInt.asUintN(64, BigInt(JS_BITS.limit));
+  expect(limit).toBe(0xfff9n << 48n);
+  expect(BigInt.asUintN(64, BigInt(JS_BITS.undefined))).toBe(limit);
+  expect(0xfff8000000000000n).toBeLessThan(limit);
+});
+
 test("a raw js.fromF64 parameter keeps the NaN canonicalization", () => {
   const block = fastPathBlock(arithmeticModule(fromF64(param("n.0", F64))));
   expect(block).toContain("fadd double");

@@ -218,6 +218,7 @@ export const dynSignatures = defineLibFnSignatures({
   "dyn.typeof": { argTypes: [DYN], result: STRING },
   /** Object.prototype.toString.call on a checked-dynamic value. */
   "dyn.objectTag": { argTypes: [DYN], result: STRING },
+  "dyn.tagValue": { argTypes: [DYN], result: STRING },
   // Builtin functions read as values: validateString under Node's argument
   // name, and node:path's value adapters (scr_builtin_values.c).
   "dyn.validateString": { argTypes: [DYN, STRING], result: STRING },

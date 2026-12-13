@@ -16395,6 +16395,14 @@ static ScrStr *scr_dyn_object_tag_body(const ScrDyn *d) {
  * on its stack (never one the release path may see), and an immortal value
  * cannot die. The retain is released before the caller sees the answer, so
  * an object that really was on its last reference is reclaimed then. */
+/* The string a value IS, for a class's runtime-typed Symbol.toStringTag
+ * getter: its answer when it is a string, NULL otherwise (Object.prototype
+ * .toString then reads the object's own tag, as Node does). +1, nullable. */
+ScrStr *scr_dyn_tag_value(const ScrDyn *value) {
+  if (value == NULL || value->kind != SCR_DYN_STR) return NULL;
+  return scr_str_retain(value->v.str);
+}
+
 ScrStr *scr_dyn_object_tag(const ScrDyn *d) {
   ScrDyn *held = scr_dyn_hold_managed(d);
   ScrStr *tag = scr_dyn_object_tag_body(d);
@@ -18680,6 +18688,10 @@ double scr_dyn_number_coerce(const ScrDyn *d) {
 
 static ScrDyn *scr_dyn_add_primitive(const ScrDyn *d);
 static ScrDyn *scr_dyn_obj_ordinary_primitive(const ScrDyn *d);
+/* The same conversion for a class instance's materialized `view`, whose
+ * Object.prototype.toString answer comes from the `capsule` it was built
+ * from: the class's Symbol.toStringTag getter or field lives there. */
+static ScrDyn *scr_dyn_obj_ordinary_primitive_of(const ScrDyn *view, const ScrDyn *capsule);
 
 /* OrdinaryToPrimitive with the number hint, after the object's
  * Symbol.toPrimitive member was read and did not answer: the protocol runs
@@ -18691,7 +18703,15 @@ static ScrDyn *scr_dyn_number_primitive_ordinary(const ScrDyn *d) {
   }
   if (d->kind == SCR_DYN_TYPED_REF) {
     ScrDyn *view = scr_dyn_typed_ref_materialize(d);
-    ScrDyn *out = scr_exc_pending() ? NULL : scr_dyn_number_primitive_ordinary(view);
+    ScrDyn *out = NULL;
+    if (!scr_exc_pending()) {
+      bool hooked = false;
+      out = scr_dyn_object_primitive(view, SCR_DYN_HINT_NUMBER, &hooked);
+      if (!hooked || scr_dyn_to_primitive_result_is_object(out)) {
+        if (out != NULL && out != view) scr_dyn_release(out);
+        out = scr_dyn_obj_ordinary_primitive_of(view, d);
+      }
+    }
     scr_dyn_release(view);
     return out;
   }
@@ -18719,7 +18739,8 @@ static ScrDyn *scr_dyn_number_primitive_held(const ScrDyn *d) {
    * ToPrimitive's object case. */
   bool hooked;
   ScrDyn *primitive = scr_dyn_object_primitive(d, SCR_DYN_HINT_NUMBER, &hooked);
-  if (hooked) return primitive;
+  if (hooked && !scr_dyn_to_primitive_result_is_object(primitive)) return primitive;
+  if (primitive != NULL && primitive != d) scr_dyn_release(primitive);
   if (scr_dyn_is_date(d)) return scr_dyn_date_value_of(d);
   double time;
   if (d->kind == SCR_DYN_TYPED_REF && scr_dyn_date_class_time(d, &time)) {
@@ -18794,6 +18815,10 @@ ScrBigInt *scr_dyn_bigint_coerce(const ScrDyn *d) {
  * Symbol.toPrimitive member has already been read and did not answer. +1 /
  * NULL pending. */
 static ScrDyn *scr_dyn_obj_ordinary_primitive(const ScrDyn *d) {
+  return scr_dyn_obj_ordinary_primitive_of(d, NULL);
+}
+
+static ScrDyn *scr_dyn_obj_ordinary_primitive_of(const ScrDyn *d, const ScrDyn *capsule) {
   static const char *const methods[] = { "valueOf", "toString" };
   for (size_t i = 0; i < 2; i++) {
     const ScrDyn *owner = scr_dyn_property_owner(d, methods[i], strlen(methods[i]));
@@ -18807,7 +18832,10 @@ static ScrDyn *scr_dyn_obj_ordinary_primitive(const ScrDyn *d) {
         return out;
       }
       if (i == 1 && scr_dyn_has_object_prototype(d)) {
-        ScrStr *str = scr_str_new("[object Object]", 15);
+        ScrStr *str = d->kind == SCR_DYN_ARR || d->kind == SCR_DYN_BYTES
+                          ? scr_dyn_to_string(d, NULL)
+                          : scr_dyn_object_tag(capsule != NULL ? capsule : d);
+        if (!str) return NULL;
         ScrDyn *out = scr_dyn_new_str(str);
         scr_str_release(str);
         return out;
@@ -18849,7 +18877,15 @@ static ScrDyn *scr_dyn_add_primitive_held(const ScrDyn *d) {
       return out;
     }
     ScrDyn *view = scr_dyn_typed_ref_materialize(d);
-    ScrDyn *out = scr_exc_pending() ? NULL : scr_dyn_add_primitive(view);
+    ScrDyn *out = NULL;
+    if (!scr_exc_pending()) {
+      bool handled = false;
+      out = scr_dyn_object_primitive(view, SCR_DYN_HINT_DEFAULT, &handled);
+      if (!handled || scr_dyn_to_primitive_result_is_object(out)) {
+        if (out != NULL && out != view) scr_dyn_release(out);
+        out = scr_dyn_obj_ordinary_primitive_of(view, d);
+      }
+    }
     scr_dyn_release(view);
     return out;
   }
@@ -18868,7 +18904,8 @@ static ScrDyn *scr_dyn_add_primitive_held(const ScrDyn *d) {
    * text. */
   bool hooked;
   ScrDyn *primitive = scr_dyn_object_primitive(d, SCR_DYN_HINT_DEFAULT, &hooked);
-  if (hooked) return primitive;
+  if (hooked && !scr_dyn_to_primitive_result_is_object(primitive)) return primitive;
+  if (primitive != NULL && primitive != d) scr_dyn_release(primitive);
   /* The member was read above, so the direct rendering answers the ordinary
    * text without running the protocol again. */
   ScrStr *str = scr_dyn_to_string(d, NULL);

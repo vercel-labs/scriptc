@@ -1571,6 +1571,9 @@ void scr_dyn_install_to_string_tag_symbol(ScrDyn *key);
 /* Symbol.toStringTag (borrowed), or NULL before the program first
  * evaluates it. */
 const ScrDyn *scr_dyn_to_string_tag_symbol(void);
+/* The string a value answers as a class's Symbol.toStringTag, or NULL when
+ * it is not a string (+1). */
+ScrStr *scr_dyn_tag_value(const ScrDyn *value);
 /* Symbol.toPrimitive (borrowed), or NULL before the program first
  * evaluates it. */
 const ScrDyn *scr_dyn_to_primitive_symbol(void);

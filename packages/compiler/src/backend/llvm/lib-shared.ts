@@ -1671,6 +1671,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "child.propsResolve": "scr_dyn_promise_resolve_hp",
   "dyn.typeof": "scr_dyn_typeof",
   "dyn.objectTag": "scr_dyn_object_tag_of",
+  "dyn.tagValue": "scr_dyn_tag_value",
   "dyn.freeze": "scr_dyn_freeze",
   "dyn.isFrozen": "scr_dyn_is_frozen",
   "class.defineField": "scr_class_define_field",

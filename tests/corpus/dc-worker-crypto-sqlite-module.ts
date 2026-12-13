@@ -242,6 +242,20 @@ function partialSection(): void {
   dc.unsubscribe("sqlite.db.query", iterListener);
   console.log("early return:", JSON.stringify(iterLog));
   partial.close();
+
+  const idleDb = new DatabaseSync(":memory:");
+  const idleStore = idleDb.createTagStore(4);
+  idleStore.get`SELECT 1 AS one`;
+  const idleLog: string[] = [];
+  const idleListener = (): void => {
+    idleStore.clear();
+    idleLog.push("size:" + idleStore.size);
+  };
+  dc.subscribe("sqlite.db.query", idleListener);
+  idleDb.exec("SELECT 2");
+  dc.unsubscribe("sqlite.db.query", idleListener);
+  console.log("idle clear:", JSON.stringify(idleLog), JSON.stringify(idleStore.get`SELECT 1 AS one`));
+  idleDb.close();
 }
 
 function cryptoSection(): void {

@@ -281,7 +281,7 @@ static bool scr_sqlite_dc_active(void) {
 static SCR_TL int scr_sqlite_finalizing = 0;
 
 static int scr_sqlite_dc_trace(unsigned int type, void *user, void *stmt, void *elapsed) {
-  if (type != SQLITE_TRACE_PROFILE || scr_sqlite_finalizing > 0) return 0;
+  if (type != SQLITE_TRACE_PROFILE || scr_sqlite_finalizing > 0 || scr_exc_pending()) return 0;
   ScrSqliteDb *db = user;
   double handle = scr_sqlite_dc_handle();
   if (handle != handle || scr_optional_dc == NULL) return 0;
@@ -1678,7 +1678,7 @@ static void scr_sqlite_tag_trace(void *p, ScrTraceVisit visit, void *ctx) {
 static void scr_sqlite_tag_clear_entries(ScrSqliteTagStore *store) {
   for (size_t i = 0; i < store->count; i++) {
     ScrSqliteStmt *cached = store->entries[i].stmt;
-    if (cached->stepping || cached->resetting > 0) {
+    if (cached->resetting > 0) {
       scr_sqlite_invalid_state("statement is already being executed");
       return;
     }
@@ -1716,7 +1716,6 @@ static ScrSqliteStmt *scr_sqlite_tag_statement(ScrSqliteTagStore *store, const S
   int r = sqlite3_prepare_v2(store->db->conn, sql->data, -1, &raw, NULL);
   if (r != SQLITE_OK) {
     scr_sqlite_throw_db_error(store->db);
-    if (raw != NULL) sqlite3_finalize(raw);
     return NULL;
   }
   if (raw == NULL) {

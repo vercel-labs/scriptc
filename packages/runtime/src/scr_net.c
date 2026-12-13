@@ -555,6 +555,7 @@ struct ScrNetServer {
   bool listening;
   bool exclusive;
   bool reuse_port;
+  bool adopted;
   bool unrefd;        /* server.unref(): does not keep the loop alive */
   bool closing;       /* close() called; 'close' fires when conns drain */
   bool close_emitted; /* settled: off the registry, listeners dropped */
@@ -2647,6 +2648,7 @@ static void scr_net_listen_any(ScrNetServer *s, double port, bool reuse_port, bo
   }
   if (!scr_net_listen_add_cb(s, cb)) return;
   s->reuse_port = reuse_port;
+  s->adopted = false;
   scr_net_server_capture_listen(s);
   if (s->close_emitted) return;
   if (!scr_net_poller_init()) {
@@ -2735,6 +2737,7 @@ static void scr_net_listen_opts_impl(ScrNetServer *s, double port, ScrStr *host 
   }
   if (!scr_net_listen_add_cb(s, cb)) return;
   s->reuse_port = reuse_port;
+  s->adopted = false;
   scr_net_server_capture_listen(s);
   if (s->close_emitted) return;
   if (!scr_net_poller_init()) {
@@ -9029,6 +9032,7 @@ static void scr_net_server_listen_bound_adopt(ScrNetServer *s, ScrNetBoundSocket
   s->fd = fd;
   s->listening = true;
   s->emit_listening = true;
+  s->adopted = true;
   if (b->is_pipe) {
     scr_str_release(s->unix_path);
     s->unix_path = scr_str_retain(b->path);
@@ -10642,7 +10646,7 @@ static void scr_net_sweep(void) {
       scr_net_fire0_this(&srv->listening_cbs, srv, SCR_DYNH_NET_SERVER);
       scr_als_dispatch_leave(prev);
       if (scr_cluster_listening_hook != NULL && srv->unix_path == NULL && !srv->exclusive &&
-          !srv->reuse_port && srv->listening && !scr_exc_pending())
+          !srv->reuse_port && !srv->adopted && srv->listening && !scr_exc_pending())
         scr_cluster_listening_hook(
             srv->bound_host != NULL ? srv->bound_host->data : NULL, (double)srv->port, false,
             srv->bound_host != NULL && strchr(srv->bound_host->data, ':') != NULL, NAN);

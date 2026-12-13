@@ -1365,6 +1365,7 @@ void scr_dgram_bind_sync(ScrDgramSocket *s, double port, ScrStr *host, bool has_
   }
   s->bound = true;
   s->emit_listening = true;
+  s->implicit_listen = true;
   scr_dgram_apply_init_buffers(s);
   scr_dgram_register(s);
   scr_dgram_update_read(s);

@@ -2361,6 +2361,7 @@ const RUNTIME_FEATURE_RULES = {
       "str.fromBytesRaw",
       "str.toBytesRaw",
     ],
+  }),
   /** Decimal digit forms for Go/Python float formatting
    * (scr_float_digits.c): the four num.* digit calls. Absent for every
    * TypeScript program, which formats through num.toFixed/toExponential. */

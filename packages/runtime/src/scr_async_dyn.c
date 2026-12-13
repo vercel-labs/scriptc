@@ -4859,9 +4859,16 @@ typedef struct {
   ScrPromise *result;
   ScrDyn *expected;
   ScrDyn *message_value;
+  ScrDyn *actual;
   bool has_expected;
   bool message_present;
+  bool rejected;
+  bool hop_queued;
 } ScrAssertRejects;
+
+typedef struct {
+  ScrAssertRejects *ctx;
+} ScrAssertRejectsHop;
 
 /** The call is over, settled or abandoned: its promise, its arguments and
  * the context itself go. */
@@ -4871,6 +4878,7 @@ static void scr_assert_rejects_drop(void *raw) {
   scr_promise_release(ctx->result);
   scr_dyn_release(ctx->expected);
   scr_dyn_release(ctx->message_value);
+  scr_dyn_release(ctx->actual);
   free(ctx);
 }
 
@@ -4893,23 +4901,56 @@ static void scr_assert_rejects_abandon(ScrAssertRejects *ctx) {
   scr_assert_rejects_drop(ctx);
 }
 
-/** Node's waitForActual lands here: the rejection is the caught value
- * expectsError judges, and a fulfillment is the missing rejection. */
-static void scr_assert_rejects_react(void *raw, ScrPromise *settled) {
-  ScrAssertRejects *ctx = raw;
-  bool rejected = scr_promise_is_rejected(settled);
-  ScrDyn *actual = rejected ? scr_promise_reason_dyn(settled) : NULL;
-  if (!rejected || actual != NULL) {
-    scr_assert_expects_error_dyn(actual, ctx->has_expected, ctx->expected, ctx->message_present,
+/** Node's rejects awaits waitForActual, so expectsError runs one microtask
+ * turn after the rejection arrives: this is that turn. */
+static void scr_assert_rejects_judge(void *raw, ScrPromise *settled) {
+  (void)settled;
+  ScrAssertRejects *ctx = ((ScrAssertRejectsHop *)raw)->ctx;
+  if (!ctx->rejected || ctx->actual != NULL) {
+    scr_assert_expects_error_dyn(ctx->actual, ctx->has_expected, ctx->expected, ctx->message_present,
                                  ctx->message_value, true);
   }
-  scr_dyn_release(actual);
   scr_assert_message_clear();
   scr_assert_rejects_settle(ctx);
 }
 
+static void scr_assert_rejects_hop_drop(void *raw) {
+  ScrAssertRejectsHop *hop = raw;
+  if (hop->ctx != NULL) scr_assert_rejects_drop(hop->ctx);
+  free(hop);
+}
+
+static const ScrPromiseReaction scr_assert_rejects_judge_reaction = {
+    scr_assert_rejects_judge, scr_assert_rejects_hop_drop};
+
+/** Node's waitForActual lands here: the rejection is the caught value
+ * expectsError judges, and a fulfillment is the missing rejection. */
+static void scr_assert_rejects_react(void *raw, ScrPromise *settled) {
+  ScrAssertRejects *ctx = raw;
+  ctx->rejected = scr_promise_is_rejected(settled);
+  if (ctx->rejected) ctx->actual = scr_promise_reason_dyn(settled);
+  ScrAssertRejectsHop *hop = calloc(1, sizeof *hop);
+  ScrPromise *tick = scr_promise_settled_void();
+  if (hop == NULL || tick == NULL) {
+    free(hop);
+    if (tick != NULL) scr_promise_release(tick);
+    ScrAssertRejectsHop local = {ctx};
+    scr_assert_rejects_judge(&local, NULL);
+    return;
+  }
+  hop->ctx = ctx;
+  ctx->hop_queued = true;
+  scr_promise_react(tick, &scr_assert_rejects_judge_reaction, hop);
+  scr_promise_release(tick);
+}
+
+static void scr_assert_rejects_hold(void *raw) {
+  ScrAssertRejects *ctx = raw;
+  if (!ctx->hop_queued) scr_assert_rejects_drop(ctx);
+}
+
 static const ScrPromiseReaction scr_assert_rejects_reaction = {
-    scr_assert_rejects_react, scr_assert_rejects_drop};
+    scr_assert_rejects_react, scr_assert_rejects_hold};
 
 /* Node's checkIsPromise: a native promise, or an object whose `then` and
  * `catch` are functions. Reads both, so a throwing getter's exception stays
@@ -4929,12 +4970,12 @@ static bool scr_assert_rejects_promise_like(const ScrDyn *value) {
   }
   ScrDyn *then = scr_assert_dyn_get(value, "then");
   if (then == NULL) return false;
-  bool callable = then->kind == SCR_DYN_FUNC;
+  bool callable = scr_dyn_is_callable(then);
   scr_dyn_release(then);
   if (!callable) return false;
   ScrDyn *handle = scr_assert_dyn_get(value, "catch");
   if (handle == NULL) return false;
-  callable = handle->kind == SCR_DYN_FUNC;
+  callable = scr_dyn_is_callable(handle);
   scr_dyn_release(handle);
   return callable;
 }
@@ -4970,7 +5011,7 @@ static ScrDyn *scr_assert_rejects_call(ScrClosure *c, ScrDyn *const *args, size_
   if (argc > 2) ctx->message_value = scr_dyn_retain(args[2]);
   ScrDyn *boxed = scr_dyn_new_promise(ctx->result);
   ScrDyn *target = NULL;
-  if (first->kind == SCR_DYN_FUNC) {
+  if (scr_dyn_is_callable(first)) {
     target = scr_dyn_call(first, NULL, 0, "promiseFn");
     if (target == NULL) {
       scr_assert_rejects_abandon(ctx);

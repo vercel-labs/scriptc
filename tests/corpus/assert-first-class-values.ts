@@ -93,6 +93,9 @@ kept("missing-expected-regex", () => at(() => {}, laterRe), laterRe);
 attempt("symbol-regex", () => at(() => { throw Symbol("s"); }, /s/));
 attempt("symbol-regex-miss", () => at(() => { throw Symbol("s"); }, /z/));
 
+const proxyMatcher = new Proxy({ message: "x" }, {});
+attempt("proxy-shape", () => at(() => { throw new Error("x"); }, proxyMatcher));
+
 attempt("match", () => am("abc", /b/));
 attempt("match-miss", () => am("abc", /z/));
 attempt("match-miss-message", () => am("abc", /z/, "custom"));
@@ -111,6 +114,19 @@ await awaited("rejects-shape-miss", () => ar(async () => { throw new TypeError("
 await awaited("rejects-string-expected", () => ar(async () => { throw new Error("custom"); }, "custom"));
 await awaited("rejects-not-promise", () => ar(() => 5));
 await awaited("rejects-not-callback", () => ar(5));
+const stalled = ar({ then() {}, catch() {} }, { message: "kept only by the reaction" });
+void stalled;
+const proxyCallback = new Proxy(async () => { throw new Error("later"); }, {});
+await awaited("rejects-proxy-callback", () => ar(proxyCallback));
+const ticks: string[] = [];
+const hop = ar(Promise.reject(new Error("hop")), () => {
+  ticks.push("matcher");
+  return true;
+});
+hop.then(() => ticks.push("settled"), () => ticks.push("settled"));
+for (let index = 1; index <= 4; index++) Promise.resolve().then(() => ticks.push("tick" + index));
+for (let index = 0; index < 8; index++) await Promise.resolve();
+console.log("rejects-order", ticks.join(","));
 const sync = await Promise.resolve()
   .then(() => ar(() => { throw new Error("sync"); }))
   .then(() => "passed", (error: unknown) => "rejected " + shown(error));

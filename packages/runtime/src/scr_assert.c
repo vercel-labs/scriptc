@@ -3635,7 +3635,7 @@ failed:
 static void scr_av_expects_err_fail(ScrDyn *actual, ScrDyn *expected, const ScrAssertMsg *message,
                                    bool rejection) {
   const char *op = rejection ? "rejects" : "throws";
-  bool matcher = expected->kind == SCR_DYN_OBJ || expected->kind == SCR_DYN_ARR;
+  bool matcher = scr_dyn_is_object(expected);
   if (!matcher) {
     if (message->value != NULL) {
       scr_assert_message_value(message->value, scr_av_message_is_error(message->value));
@@ -3673,7 +3673,8 @@ static void scr_av_expects_err_fail(ScrDyn *actual, ScrDyn *expected, const ScrA
     return;
   }
   bool array_matcher = expected->kind == SCR_DYN_ARR;
-  bool is_error = !array_matcher && scr_dyn_obj_get(expected, "%error", 6) != NULL;
+  bool is_error = !array_matcher && expected->kind != SCR_DYN_PROXY &&
+                  scr_dyn_obj_get(expected, "%error", 6) != NULL;
   ScrDyn *key_values = scr_dyn_obj_keys(expected);
   if (key_values == NULL) return;
   size_t total = key_values->v.arr.len;

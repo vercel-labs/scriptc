@@ -852,6 +852,12 @@ typedef struct ScrLayout {
   struct ScrLayout *last_child; /* the most recent transition from here */
   struct ScrLayoutKeys *store;  /* the key array `keys` lives in */
   struct ScrLayout *all_next;
+  /* The keys as strings in own-key order, for key walks (scr_json.c);
+   * built by the first walk, NULL until then. */
+  struct ScrLayoutKeyStrs *key_strs;
+  /* keys[count - 1] as a string, shared by the key strings of this layout
+   * and every layout below it; NULL until a walk needs it. */
+  struct ScrStr *key_str;
   bool owns_store;
 } ScrLayout;
 

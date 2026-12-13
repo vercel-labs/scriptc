@@ -3020,20 +3020,7 @@ static void scr_h2_destroy_fallback_tick(ScrClosure *cb) {
   scr_http2_session_release(s);
 }
 
-void scr_http2_session_destroy(ScrH2Session *s) {
-  if (s->destroyed) return;
-  bool alive = scr_h2_sock_alive(s);
-  bool sent_goaway_here = false;
-  /* Node's Http2Session::FinishClose sends GOAWAY(NO_ERROR) when the socket
-   * is established and no GOAWAY has been sent yet. */
-  if (alive && s->preface_done && !scr_net_sock_connecting(s->sock) && !s->goaway_sent) {
-    scr_h2_send_goaway(s, 0 /* NGHTTP2_NO_ERROR */);
-    sent_goaway_here = true;
-  }
-  s->destroyed = true;
-  scr_h2_session_clear_idle_timers(s);
-  scr_h2_session_abort_streams(s, s->goaway_recv ? s->goaway_code
-                                                 : 0 /* NGHTTP2_NO_ERROR */);
+static void scr_h2_session_finish_destroy(ScrH2Session *s, bool alive, bool sent_goaway_here) {
   scr_h2_session_queue_close(s);
   if (alive && s->sock != NULL) {
     ScrNetSocket *sock = s->sock;
@@ -3052,6 +3039,23 @@ void scr_http2_session_destroy(ScrH2Session *s) {
       scr_net_sock_destroy(sock);
     }
   }
+}
+
+void scr_http2_session_destroy(ScrH2Session *s) {
+  if (s->destroyed) return;
+  bool alive = scr_h2_sock_alive(s);
+  bool sent_goaway_here = false;
+  /* Node's Http2Session::FinishClose sends GOAWAY(NO_ERROR) when the socket
+   * is established and no GOAWAY has been sent yet. */
+  if (alive && s->preface_done && !scr_net_sock_connecting(s->sock) && !s->goaway_sent) {
+    scr_h2_send_goaway(s, 0 /* NGHTTP2_NO_ERROR */);
+    sent_goaway_here = true;
+  }
+  s->destroyed = true;
+  scr_h2_session_clear_idle_timers(s);
+  scr_h2_session_abort_streams(s, s->goaway_recv ? s->goaway_code
+                                                 : 0 /* NGHTTP2_NO_ERROR */);
+  scr_h2_session_finish_destroy(s, alive, sent_goaway_here);
 }
 
 void scr_http2_session_close(ScrH2Session *s, ScrClosure *cb /*moves, nullable*/) {
@@ -3617,9 +3621,12 @@ static bool scr_h2_on_frame_in(ScrH2Session *s, uint8_t type, uint8_t flags, int
         scr_error_set_code(error, "ERR_HTTP2_TOO_MANY_ORIGINS");
         scr_str_release(message);
         s->teardown_error = error;
-        if (scr_h2_sock_alive(s)) scr_h2_send_goaway(s, 2);
+        bool alive = scr_h2_sock_alive(s);
+        if (alive) scr_h2_send_goaway(s, 2);
+        s->destroyed = true;
+        scr_h2_session_clear_idle_timers(s);
         scr_h2_session_abort_streams(s, 2);
-        scr_http2_session_destroy(s);
+        scr_h2_session_finish_destroy(s, alive, false);
         scr_h2_session_fail_code(s, text, "ERR_HTTP2_TOO_MANY_ORIGINS");
         return false;
       }

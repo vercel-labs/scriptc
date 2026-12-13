@@ -124,6 +124,17 @@ const capClient = (server: http2.Http2SecureServer, done: () => void): void => {
     request.on("close", () => lines.push(`cap req close ${request.rstCode} ${request.destroyed}`));
     request.resume();
     request.end();
+    setTimeout(() => {
+      const held = client.request({ ":path": "/held" });
+      held.on("ready", () => lines.push("cap held ready"));
+      held.on("error", (error) => {
+        const failure = error as NodeJS.ErrnoException;
+        lines.push(`cap held error ${failure.code}`);
+      });
+      held.on("close", () => lines.push(`cap held close ${held.rstCode}`));
+      held.resume();
+      held.end();
+    }, 20);
   });
   setTimeout(() => {
     lines.push(`cap cli events ${events}`);
@@ -150,7 +161,16 @@ await new Promise<void>((resolve) => {
     }
     if (headers[":path"] === "/cap") {
       stream.session.on("goaway", (code: number) => lines.push(`cap srv goaway ${code}`));
-      for (const origin of many) stream.session.origin(origin);
+      stream.session.settings({ maxConcurrentStreams: 1 });
+      setTimeout(() => {
+        for (const origin of many) stream.session.origin(origin);
+      }, 50);
+      return;
+    }
+    if (headers[":path"] === "/held") {
+      lines.push("cap srv held sent");
+      stream.respond({ ":status": 200 });
+      stream.end("held");
       return;
     }
     stream.session.origin("https://A.Example:443/x", "https://b.example");

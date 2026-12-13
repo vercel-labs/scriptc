@@ -1032,6 +1032,7 @@ async function compileExecutableNative(
     ...(features.typeOrigins ? { typeOrigins: true } : {}),
     ...(features.conversionTrace ? { conversionTrace: true } : {}),
     ...(features.dynForAwait ? { dynForAwait: true } : {}),
+    ...(features.dynArrayIter ? { dynArrayIter: true } : {}),
     ...(features.dynCollections ? { dynCollections: true } : {}),
     ...(features.dynIntegrityQueries ? { dynIntegrityQueries: true } : {}),
     ...(features.reflectProtoTarget ? { reflectProtoTarget: true } : {}),

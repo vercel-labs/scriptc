@@ -29,6 +29,7 @@ const features = {
   typeOrigins: false,
   conversionTrace: false,
   dynForAwait: false,
+  dynArrayIter: false,
   dynCollections: false,
   dynIntegrityQueries: false,
   reflectProtoTarget: false,

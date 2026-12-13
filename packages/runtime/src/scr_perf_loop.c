@@ -3135,7 +3135,7 @@ typedef struct {
 } ScrHistoIn;
 
 static bool scr_histo_in_read(ScrHistoIn *in, size_t count, const unsigned char **bytes) {
-  if (in->at + count > in->len) return false;
+  if (count > in->len - in->at) return false;
   *bytes = in->data + in->at;
   in->at += count;
   return true;
@@ -3183,8 +3183,11 @@ static bool scr_histo_in_array(ScrHistoIn *in, uint64_t *length) {
   return scr_histo_in_arg(in, (unsigned char)(p[0] & 0x1f), length);
 }
 
-static bool scr_histo_in_skip(ScrHistoIn *in) {
+#define SCR_HISTO_IN_MAX_DEPTH 64u
+
+static bool scr_histo_in_skip(ScrHistoIn *in, unsigned depth) {
   const unsigned char *p;
+  if (depth > SCR_HISTO_IN_MAX_DEPTH) return false;
   if (!scr_histo_in_read(in, 1, &p)) return false;
   unsigned char major = (unsigned char)(p[0] >> 5);
   unsigned char info = (unsigned char)(p[0] & 0x1f);
@@ -3197,7 +3200,7 @@ static bool scr_histo_in_skip(ScrHistoIn *in) {
   if (major == 4) {
     if (!scr_histo_in_arg(in, info, &length)) return false;
     for (uint64_t i = 0; i < length; i++)
-      if (!scr_histo_in_skip(in)) return false;
+      if (!scr_histo_in_skip(in, depth + 1)) return false;
     return true;
   }
   if (major != 2 && major != 3) return false;
@@ -3239,6 +3242,8 @@ ScrDyn *scr_histo_import(const ScrDyn *data) {
     if (key == 10) {
       uint64_t length = 0;
       if (!scr_histo_in_array(&in, &length) || length % 2 != 0) goto invalid;
+      if (length > (uint64_t)(in.len - in.at)) goto invalid;
+      if (length / 2 > (uint64_t)SIZE_MAX / sizeof *pair_index) goto invalid;
       pairs_len = (size_t)(length / 2);
       pair_index = malloc((pairs_len ? pairs_len : 1) * sizeof *pair_index);
       pair_count = malloc((pairs_len ? pairs_len : 1) * sizeof *pair_count);
@@ -3250,7 +3255,7 @@ ScrDyn *scr_histo_import(const ScrDyn *data) {
         pair_count[i] = (int64_t)count;
       }
     } else if (key == 8) {
-      if (!scr_histo_in_skip(&in)) goto invalid;
+      if (!scr_histo_in_skip(&in, 0)) goto invalid;
     } else {
       if (!scr_histo_in_uint(&in, &field[key])) goto invalid;
     }

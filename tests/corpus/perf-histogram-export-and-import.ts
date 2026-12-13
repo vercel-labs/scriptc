@@ -128,6 +128,26 @@ attempt("dataview", () => perf_hooks.importHistogram(dataViewArg));
 attempt("empty bytes", () => perf_hooks.importHistogram(new Uint8Array(0)));
 attempt("empty map", () => perf_hooks.importHistogram(new Uint8Array([0xa0])));
 attempt("truncated", () => perf_hooks.importHistogram(empty.export().slice(0, 10)));
+
+const pairHeader = repeated.export();
+let pairAt = pairHeader.length - 1;
+while (pairAt >= 0 && (pairHeader[pairAt]! & 0xe0) !== 0x80) pairAt--;
+const hugeCount = Uint8Array.from([...pairHeader.slice(0, pairAt), 0x9b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+attempt("huge pair count", () => perf_hooks.importHistogram(hugeCount));
+
+const floatOne = [0xfb, 0x3f, 0xf0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+const flat = [...counted.export()];
+let floatAt = -1;
+for (let i = 0; i + floatOne.length <= flat.length; i++) {
+  if (floatOne.every((byte, k) => flat[i + k] === byte)) {
+    floatAt = i;
+    break;
+  }
+}
+const nestedValue: number[] = [];
+for (let i = 0; i < 200; i++) nestedValue.push(0x81);
+const deep = Uint8Array.from([...flat.slice(0, floatAt), ...nestedValue, ...flat.slice(floatAt + floatOne.length)]);
+attempt("deep nesting", () => perf_hooks.importHistogram(deep));
 attempt("garbage", () => perf_hooks.importHistogram(new Uint8Array([1, 2, 3])));
 
 const versionBytes = new Uint8Array(empty.export());

@@ -47,6 +47,8 @@ export class Agent extends DispatcherBase {
       connectTimeout: opts.connectTimeout,
       localAddress: opts.localAddress,
       connections: opts.connections,
+      // Reaches the client through the pool; client.ts refuses allowH2: true.
+      allowH2: opts.allowH2,
       connect: opts.connect,
       interceptors:
         interceptors !== undefined

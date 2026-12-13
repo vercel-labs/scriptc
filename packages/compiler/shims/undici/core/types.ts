@@ -168,6 +168,46 @@ export interface LookupAddress {
   family: number;
 }
 
+/** undici 7/8's WebSocket tuning record (`Client.Options['webSocket']`). The
+ * client declares it so the option record a program shares with the installed
+ * package keeps compiling; the shim opens no WebSocket, so nothing reads it. */
+export interface WebSocketOptions {
+  /** Message fragments per message, 0 for no limit. */
+  maxFragments?: number;
+  /** Largest accepted message payload, 0 for no limit. */
+  maxPayloadSize?: number;
+}
+
+/** undici 8's `Client.Options['h2Options']`: the HTTP/2 session it would open
+ * for an origin that negotiated h2. The shim speaks HTTP/1.1 only and opens
+ * no session, so the record is declared and never applied (client.ts refuses
+ * `allowH2: true` by name instead). */
+export interface H2Options {
+  /** Connection-level flow-control window (a session setting in Node). */
+  connectionWindowSize?: number;
+  /** Milliseconds between PING frames. */
+  pingInterval?: number;
+  /** The most streams one session may carry at once. */
+  maxConcurrentStreams?: number;
+  /** Whether a plain-text (h2c) upgrade is allowed. */
+  useH2c?: boolean;
+  /** The SETTINGS frame the session sends on connect. */
+  settings?: {
+    headerTableSize?: number;
+    initialWindowSize?: number;
+    maxFrameSize?: number;
+    maxHeaderListSize?: number;
+    customSettings?: { [key: number]: number };
+  };
+}
+
+/** undici 8's `Client.Options['eventSource']`. Like WebSocketOptions, it
+ * configures a feature this package does not open. */
+export interface EventSourceOptions {
+  /** Largest event the EventSource parser retains; 0 disables the limit. */
+  maxEventSize?: number;
+}
+
 export interface ClientOptions {
   keepAliveTimeout?: number | null;
   keepAliveMaxTimeout?: number | null;
@@ -184,6 +224,36 @@ export interface ClientOptions {
   localAddress?: string;
   /** 5.x applies `Client` interceptors; 7.x ignores the option. */
   interceptors?: { Client?: readonly DispatchInterceptor[] | undefined };
+  // The connection and HTTP/2 fields undici 7 and 8 declare beside the ones
+  // above. The declarations must accept them or a program that shares one
+  // options record with the installed package fails to compile (issue
+  // #5497); what each asks for is answered where it is read:
+  //
+  // - socketPath and maxCachedSessions shape the connector (connector.ts
+  //   validates maxCachedSessions and refuses socketPath by name);
+  // - autoSelectFamily and autoSelectFamilyAttemptTimeout tune the dial; the
+  //   connector dials with Node's own net defaults and does not override them;
+  // - the h2 knobs (allowH2, maxConcurrentStreams, initialWindowSize,
+  //   connectionWindowSize, pingInterval, h2Options) configure a session this
+  //   client never opens. `allowH2: false` or leaving it unset asks for
+  //   nothing and is accepted; `allowH2: true` is refused with
+  //   NotSupportedError when the client is constructed (client.ts).
+  socketPath?: string | null;
+  maxCachedSessions?: number | null;
+  autoSelectFamily?: boolean;
+  autoSelectFamilyAttemptTimeout?: number;
+  allowH2?: boolean;
+  maxConcurrentStreams?: number;
+  initialWindowSize?: number;
+  connectionWindowSize?: number;
+  pingInterval?: number;
+  webSocket?: WebSocketOptions;
+  /** 8.x only. */
+  h2Options?: H2Options;
+  /** 8.x only. */
+  eventSource?: EventSourceOptions;
+  /** 8.x only: the experimental Milo HTTP/1 parser. */
+  useMilo?: boolean;
 }
 
 export interface PoolOptions extends ClientOptions {

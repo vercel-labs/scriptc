@@ -28,6 +28,7 @@ import { parseKeepAliveTimeout, parseOrigin } from "./util.ts";
 import type {
   ClientOptions,
   Connector,
+  ConnectorBuildOptions,
   ConnectorOptions,
   DispatchHandlers,
   DispatchOptions,
@@ -159,19 +160,43 @@ export class Client extends DispatcherBase {
     if (!Number.isInteger(maxResponseSize) || maxResponseSize < -1) {
       throw new InvalidArgumentError("maxResponseSize must be a positive number");
     }
+    // undici 7/8 declare allowH2 and 8.x defaults it on; this client speaks
+    // HTTP/1.1 only. `false` (or leaving it unset) asks for nothing, and
+    // `true` is refused here by name instead of silently dialing HTTP/1.1
+    // for a program that asked for HTTP/2.
+    const allowH2: unknown = opts.allowH2;
+    if (allowH2 !== undefined && allowH2 !== null && typeof allowH2 !== "boolean") {
+      throw new InvalidArgumentError("allowH2 must be a valid boolean value");
+    }
+    if (allowH2 === true) {
+      throw new NotSupportedError(
+        "scriptc's undici client does not speak HTTP/2: allowH2: true is refused (pass false or leave it unset)",
+      );
+    }
 
     const connect = opts.connect ?? null;
     if (typeof connect === "function") {
       this.__connector = connect;
     } else {
-      this.__connector = buildConnector(
-        connect !== null
+      // The connection fields undici declares beside `connect` fold into the
+      // connector record, `connect` itself winning, as undici folds them: a
+      // socketPath is refused by name there and a maxCachedSessions is
+      // validated rather than dropped.
+      const record: ConnectorBuildOptions = connect ?? {};
+      const connectorOptions: ConnectorBuildOptions = {
+        socketPath: opts.socketPath,
+        maxCachedSessions: opts.maxCachedSessions,
+        ...(typeof opts.autoSelectFamily === "boolean"
           ? {
-              ...connect,
-              timeout: connect.timeout !== undefined ? connect.timeout : connectTimeout,
+              autoSelectFamily: opts.autoSelectFamily,
+              autoSelectFamilyAttemptTimeout: opts.autoSelectFamilyAttemptTimeout,
             }
-          : { timeout: connectTimeout },
-      );
+          : undefined),
+        timeout: connectTimeout,
+        ...record,
+      };
+      if (connectorOptions.timeout === undefined) connectorOptions.timeout = connectTimeout;
+      this.__connector = buildConnector(connectorOptions);
     }
     // 5.x composes `interceptors.Client` around dispatch; 7.x dropped the
     // option and ignores it.

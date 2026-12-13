@@ -33,22 +33,31 @@ export function scriptcConditionFirst(
  * target in the served manifest. */
 const CHECKER_KEYS = ["import", "require", "default"];
 
-/** `value` with each condition object that has a scriptc entry reordered
- * for the checker, or the value itself when none has one. */
-function forChecker(value: unknown): unknown {
+/** Serve scriptc first and match project loader conditions in key order. */
+function forChecker(value: unknown, modes: readonly string[]): unknown {
   if (value === null || typeof value !== "object") return value;
   if (Array.isArray(value)) {
-    const items = value.map(forChecker);
+    const items = value.map((item) => forChecker(item, modes));
     return items.some((item, index) => item !== value[index]) ? items : value;
   }
   const record = value as Record<string, unknown>;
   const entries = Object.entries(record);
-  const children: [string, unknown][] = entries.map(([key, child]) => [key, forChecker(child)]);
+  const children: [string, unknown][] = entries.map(([key, child]) => [
+    key,
+    forChecker(child, modes),
+  ]);
   const changed = children.some(([, child], index) => child !== entries[index]![1]);
-  const isConditions =
-    !entries.some(([key]) => key.startsWith(".") || key.startsWith("#")) &&
-    Object.prototype.hasOwnProperty.call(record, SCRIPTC_CONDITION);
-  if (!isConditions) return changed ? Object.fromEntries(children) : value;
+  const isMap = entries.some(([key]) => key.startsWith(".") || key.startsWith("#"));
+  if (!isMap && modes.length > 0 && entries.some(([key]) => modes.includes(key))) {
+    // An extra loader condition matches in either mode. Keep each fallback
+    // in key order: a nested condition may not select a target at all.
+    return scriptcConditionFirst(children, true).map(([key, child]) => ({
+      [key === SCRIPTC_CONDITION || modes.includes(key) ? "default" : key]: child,
+    }));
+  }
+  if (isMap || !Object.prototype.hasOwnProperty.call(record, SCRIPTC_CONDITION)) {
+    return changed ? Object.fromEntries(children) : value;
+  }
   const ordered = scriptcConditionFirst(children, true);
   const out: [string, unknown][] = [];
   const seen = new Set<string>();
@@ -65,13 +74,15 @@ function forChecker(value: unknown): unknown {
 }
 
 /** The package.json text the checker's host serves for `text`: its
- * "exports" and "imports" condition objects with the scriptc branch first,
- * or null when no condition object names one (the text is served as
- * written). Malformed documents are served as written too, so resolution
- * reports them as it always does. */
-export function scriptcConditionManifest(text: string): string | null {
+ * "exports" and "imports" with scriptc first and any project-specific
+ * loader conditions enabled. Return null to serve an unchanged or malformed
+ * manifest as written. */
+export function scriptcConditionManifest(
+  text: string,
+  modes: readonly string[] = [],
+): string | null {
   // A cheap probe: a manifest without the key anywhere is served as written.
-  if (!text.includes(`"${SCRIPTC_CONDITION}"`)) return null;
+  if (modes.length === 0 && !text.includes(`"${SCRIPTC_CONDITION}"`)) return null;
   let doc: unknown;
   try {
     doc = JSON.parse(text);
@@ -84,7 +95,7 @@ export function scriptcConditionManifest(text: string): string | null {
   for (const field of ["exports", "imports"]) {
     const value = pkg[field];
     if (value === undefined) continue;
-    const served = forChecker(value);
+    const served = forChecker(value, modes);
     if (served === value) continue;
     pkg[field] = served;
     changed = true;
@@ -92,18 +103,23 @@ export function scriptcConditionManifest(text: string): string | null {
   return changed ? JSON.stringify(pkg) : null;
 }
 
-/** The served text of each manifest, by path and the text it read: the
+/** The served text of each manifest, by path, source, and loader conditions: the
  * checker's host asks for one manifest many times while it resolves a
  * load's imports. */
-const servedManifests = new Map<string, { source: string; served: string | null }>();
+const servedManifests = new Map<string, { source: string; modes: string; served: string | null }>();
 
 /** scriptcConditionManifest for the package.json at `path` whose text is
  * `source`, or null for any other file. */
-export function scriptcConditionManifestAt(path: string, source: string): string | null {
+export function scriptcConditionManifestAt(
+  path: string,
+  source: string,
+  modes: readonly string[] = [],
+): string | null {
   if (!path.endsWith("/package.json") && !path.endsWith("\\package.json")) return null;
   const hit = servedManifests.get(path);
-  if (hit !== undefined && hit.source === source) return hit.served;
-  const served = scriptcConditionManifest(source);
-  servedManifests.set(path, { source, served });
+  const key = modes.join(",");
+  if (hit !== undefined && hit.source === source && hit.modes === key) return hit.served;
+  const served = scriptcConditionManifest(source, modes);
+  servedManifests.set(path, { source, modes: key, served });
   return served;
 }

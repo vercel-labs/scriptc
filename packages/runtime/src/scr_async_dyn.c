@@ -949,6 +949,10 @@ ScrDyn *scr_ar_execution_resource(void) {
     scr_ar_retain(scr_ar_current_resource);
     return scr_ar_box(scr_ar_current_resource);
   }
+  ScrDyn *kind = scr_async_execution_resource();
+  if (kind != NULL) return scr_dyn_retain(kind);
+  ScrPromise *promise = scr_async_execution_promise();
+  if (promise != NULL) return scr_dyn_new_promise(promise);
   scr_ar_ensure_teardown();
   if (scr_ar_default_resource == NULL) scr_ar_default_resource = scr_dyn_new_obj();
   return scr_dyn_retain(scr_ar_default_resource);
@@ -4026,6 +4030,7 @@ static const ScrAsyncHookOps scr_ah_ops = {
     .after = scr_ah_hook_after,
     .destroy = scr_ah_hook_destroy,
     .promise_resolve = scr_ah_hook_promise_resolve,
+    .box_promise = scr_dyn_new_promise,
 };
 
 /* Emitted before the entry of a program whose IR uses async_hooks: from

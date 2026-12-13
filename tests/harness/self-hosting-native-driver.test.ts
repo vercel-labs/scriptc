@@ -75,10 +75,7 @@ const seedBuildTimeoutMs = sanitize ? 5_400_000 : 3_600_000;
 
 test(
   `the production CLI passes ${phase} bootstrap contracts with Node unavailable`,
-  async (context) => {
-    // The commands phase builds the three.js library fixture, which this branch
-    // refuses with SC4005 (deferred to 0.6.1).
-    if (phase === "commands") context.skip();
+  async () => {
     const sharedSeed = process.env["SCRIPTC_BOOTSTRAP_SEED_DIRECTORY"];
     const directory =
       sharedSeed ??
@@ -483,15 +480,26 @@ console.log(reached, table[0] === Math.sin(0.5), table[1] === Math.cbrt(2), tabl
         // The unmodified package exercises deep validator traversals. Compile it
         // through the installed CLI, including its async command boundary.
         const threeProfile = join(root, "tests/library-mode/wasm/three.json");
-        await invoke(probe, [
-          "build",
-          "--lib",
-          "--profile",
-          threeProfile,
-          "-o",
-          join(directory, "three.a"),
-        ]);
+        // three.js in library mode is deferred to 0.6.1: the compiler refuses
+        // that profile with SC4005. Only that refusal is tolerated here — every
+        // other command and library probe still runs, and the package the lane
+        // polls for is still produced.
+        let threeLibrary = true;
+        try {
+          await invoke(probe, [
+            "build",
+            "--lib",
+            "--profile",
+            threeProfile,
+            "-o",
+            join(directory, "three.a"),
+          ]);
+        } catch (error) {
+          if (!/SC4005/.test(String(error))) throw error;
+          threeLibrary = false;
+        }
         if (
+          threeLibrary &&
           process.platform !== "win32" &&
           spawnSync("zig", ["version"]).status === 0 &&
           existsSync(join(root, "packages/runtime-wasm32-wasi/runtime-pack.json"))

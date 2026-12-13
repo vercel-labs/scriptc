@@ -2,6 +2,7 @@ import { keyedHelperName } from "../stable-names.js";
 import { dynUndefinedExpr, boolLit, numLit, varRef } from "../../../ir/build.js";
 import * as ts from "../../ts7/adapter.js";
 import { type Lowerer, ladderFenceExpr } from "../lowerer.js";
+import { builtinClassRefOf } from "./class-values.js";
 import { lowerFsPath } from "./fs-paths.js";
 import { fsStreamOptionsMayHoldSignal } from "./fs-streams.js";
 import { isJsSourceFile, locOf } from "../../program.js";
@@ -3253,4 +3254,85 @@ export function lowerFsOpenAsBlobCall(
   const args: IrExpr[] = [toDyn(nodes[0]!)];
   args.push(nodes[1] !== undefined ? toDyn(nodes[1]) : dynUndefinedExpr(loc));
   return { kind: "libCall", fn: "fs.openAsBlob", args, type: { kind: "promise", inner: DYN }, loc };
+}
+
+/** True when `expr` names the fs module's Stats class: `fs.Stats`, a named
+ * import of it, or a `const` alias of either. */
+export function isFsStatsRef(lowerer: Lowerer, expr: ts.Expression): boolean {
+  return builtinClassRefOf(lowerer, expr)?.kind === "stats";
+}
+
+/** `new fs.Stats(dev, mode, nlink, uid, gid, rdev, blksize, ino, size,
+ * blocks, atimeMs, mtimeMs, ctimeMs, birthtimeMs)`: Node's deprecated
+ * constructor, which builds a snapshot from the numbers it is given
+ * (scr_fs_stats_built). */
+export function lowerFsStatsNew(
+  lowerer: Lowerer,
+  expr: ts.NewExpression,
+  loc: SrcLoc,
+): IrExpr | null {
+  if (!isFsStatsRef(lowerer, expr.expression)) return null;
+  const args = expr.arguments?.nodes ?? [];
+  if (args.length !== 14 || args.some(ts.isSpreadElement)) {
+    lowerer.noLowering(
+      `new fs.Stats with ${args.length} arguments`,
+      expr,
+      "the constructor is new fs.Stats(dev, mode, nlink, uid, gid, rdev, blksize, ino, size, blocks, atimeMs, mtimeMs, ctimeMs, birthtimeMs)",
+    );
+  }
+  const nums = args.map((arg) => lowerer.coerceToExpected(lowerer.lowerExpr(arg), F64));
+  return { kind: "libCall", fn: "stats.built", args: nums, type: STATS_T, loc };
+}
+
+/** `x instanceof fs.Stats`: true for a Stats snapshot and false for a
+ * BigIntStats one (Node's BigIntStats is a class of its own), folded on the
+ * operand's static type — a snapshot has no dynamic representation, so a
+ * union with a stats arm tests its tag and every other value answers false. */
+export function lowerFsStatsInstanceOf(
+  lowerer: Lowerer,
+  expr: ts.BinaryExpression,
+  loc: SrcLoc,
+): IrExpr | null {
+  if (!isFsStatsRef(lowerer, expr.right)) return null;
+  const leftT = lowerer.mapTypeOf(lowerer.typeOf(expr.left));
+  if (leftT?.kind === "stats") {
+    const value = lowerer.lowerExpr(expr.left);
+    return {
+      kind: "seqExpr",
+      stmts: [{ kind: "exprStmt", expr: value, loc }],
+      result: { kind: "boolLit", value: true, type: BOOL, loc },
+      type: BOOL,
+      loc,
+    };
+  }
+  if (leftT?.kind === "union") {
+    const def = lowerer.unions.get(leftT.unionId);
+    const tag = def ? def.arms.findIndex((arm) => arm.kind === "stats") : -1;
+    if (tag >= 0) {
+      const left = lowerer.lowerExpr(expr.left);
+      if (left.type.kind === "union" && left.type.unionId === leftT.unionId) {
+        return {
+          kind: "unionIsTag",
+          unionId: leftT.unionId,
+          tag,
+          negated: false,
+          value: left,
+          type: BOOL,
+          loc,
+        };
+      }
+    }
+    return null;
+  }
+  const other = lowerer.lowerExpr(expr.left);
+  if (other.type.kind === "dyn") {
+    return { kind: "libCall", fn: "stats.isDyn", args: [other], type: BOOL, loc };
+  }
+  return {
+    kind: "seqExpr",
+    stmts: [{ kind: "exprStmt", expr: other, loc }],
+    result: { kind: "boolLit", value: false, type: BOOL, loc },
+    type: BOOL,
+    loc,
+  };
 }

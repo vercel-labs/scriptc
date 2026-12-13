@@ -84,6 +84,7 @@ export function executableLinkFeatures(
     mutableBuffers: features.mutableBuffers,
     ...(features.fsFlags ? { fsFlags: true } : {}),
     ...(features.fsExistsValue ? { fsExistsValue: true } : {}),
+    ...(features.fsStatsBuilt ? { fsStatsBuilt: true } : {}),
     ...(features.moduleCompileCache ? { moduleCompileCache: true } : {}),
     ...(features.sourceMap ? { sourceMap: true } : {}),
     ...(features.fnMemberProps ? { fnMemberProps: true } : {}),

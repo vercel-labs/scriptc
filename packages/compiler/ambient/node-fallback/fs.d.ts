@@ -553,6 +553,28 @@ declare module "node:fs" {
     readonly ctime: Date;
     readonly birthtime: Date;
   }
+  /** The class value the stat family builds: `new fs.Stats(dev, mode, nlink,
+   * uid, gid, rdev, blksize, ino, size, blocks, atimeMs, mtimeMs, ctimeMs,
+   * birthtimeMs)` and `x instanceof fs.Stats`. Node deprecates the
+   * constructor; BigIntStats instances are not instances of it. */
+  export const Stats: {
+    new (
+      dev: number,
+      mode: number,
+      nlink: number,
+      uid: number,
+      gid: number,
+      rdev: number,
+      blksize: number,
+      ino: number,
+      size: number,
+      blocks: number,
+      atimeMs: number,
+      mtimeMs: number,
+      ctimeMs: number,
+      birthtimeMs: number,
+    ): Stats;
+  };
   /* Node's BigIntStats: the same snapshot under the bigint member table.
    * Every number member of Stats — including the *Ms millisecond members —
    * answers a bigint, and the *Ns nanosecond members sit beside them; the

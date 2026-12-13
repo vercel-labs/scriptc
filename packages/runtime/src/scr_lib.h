@@ -795,6 +795,13 @@ typedef struct ScrFileHandle ScrFileHandle;
 typedef struct ScrPromise ScrPromise; /* full section further down */
 
 ScrStats *scr_fs_stat(ScrStr *path);  /* +1, or throws */
+/* new fs.Stats(dev, mode, nlink, uid, gid, rdev, blksize, ino, size, blocks,
+ * atimeMs, mtimeMs, ctimeMs, birthtimeMs): +1. The values are kept exactly as
+ * given, and the first construction reports Node's DEP0180. */
+ScrStats *scr_fs_stats_built(double dev, double mode, double nlink, double uid, double gid,
+                             double rdev, double blksize, double ino, double size, double blocks,
+                             double atime_ms, double mtime_ms, double ctime_ms,
+                             double birthtime_ms);
 ScrStats *scr_fs_lstat(ScrStr *path); /* +1, or throws; NO follow (lstat) */
 /* { throwIfNoEntry }: +1, or throws; with false, NULL when the entry is
  * missing (ENOENT/ENOTDIR) */
@@ -912,6 +919,9 @@ ScrDyn *scr_dirent_dyn(ScrStr *name, ScrStr *parent, double kind);
  * `_opt` form answers NULL (no exception) for the dynamic undefined a
  * suppressed missing entry answers. */
 ScrStats *scr_stats_from_dyn(const ScrDyn *object);
+/* `x instanceof fs.Stats` over a checked-dynamic value: true exactly for the
+ * Stats object the stat calls answer (BigIntStats is a class of its own). */
+bool scr_stats_is_dyn(const ScrDyn *value);
 ScrStats *scr_stats_from_dyn_opt(const ScrDyn *object);
 
 /* fs/promises: the SAME sync operations, minting an already-settled

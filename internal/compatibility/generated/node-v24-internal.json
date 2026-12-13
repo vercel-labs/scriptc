@@ -30124,8 +30124,11 @@
       "anchor": "dep0180-fsstats-constructor",
       "nodeStability": null,
       "static": {
-        "status": "not-applicable",
-        "evidence": "compiler-chapter-policy:deprecations"
+        "status": "supported",
+        "evidence": "compiler-feature:deprecations.fs.Stats",
+        "tests": [
+          "tests/corpus/fs-stats-constructor-value.ts"
+        ]
       },
       "anchorSource": "exact"
     },
@@ -47815,6 +47818,7 @@
           "tests/corpus/fs-stat-sync-ladder.cjs",
           "tests/corpus/fs-statfs-family.ts",
           "tests/corpus/fs-stats-bigint-fields.ts",
+          "tests/corpus/fs-stats-constructor-value.ts",
           "tests/corpus/fs-stats-fields.ts",
           "tests/corpus/fs-stats-member-tables.cjs",
           "tests/corpus/fs-sync-dynamic-control.cjs",
@@ -53941,7 +53945,8 @@
           "tests/corpus/fs-stat-callback-options.cjs",
           "tests/corpus/fs-stat-sync-ladder.cjs",
           "tests/corpus/fs-stat-runtime-options.ts",
-          "tests/corpus/fs-stat-callback-ladder.cjs"
+          "tests/corpus/fs-stat-callback-ladder.cjs",
+          "tests/corpus/fs-stats-constructor-value.ts"
         ]
       },
       "anchorSource": "exact"
@@ -53994,7 +53999,8 @@
           "tests/corpus/fs-stat-callback-options.cjs",
           "tests/corpus/fs-stat-sync-ladder.cjs",
           "tests/corpus/fs-stat-runtime-options.ts",
-          "tests/corpus/fs-stat-callback-ladder.cjs"
+          "tests/corpus/fs-stat-callback-ladder.cjs",
+          "tests/corpus/fs-stats-constructor-value.ts"
         ]
       },
       "anchorSource": "exact"
@@ -54024,7 +54030,8 @@
           "tests/corpus/fs-stat-callback-options.cjs",
           "tests/corpus/fs-stat-sync-ladder.cjs",
           "tests/corpus/fs-stat-runtime-options.ts",
-          "tests/corpus/fs-stat-callback-ladder.cjs"
+          "tests/corpus/fs-stat-callback-ladder.cjs",
+          "tests/corpus/fs-stats-constructor-value.ts"
         ]
       },
       "anchorSource": "exact"
@@ -54054,7 +54061,8 @@
           "tests/corpus/fs-stat-callback-options.cjs",
           "tests/corpus/fs-stat-sync-ladder.cjs",
           "tests/corpus/fs-stat-runtime-options.ts",
-          "tests/corpus/fs-stat-callback-ladder.cjs"
+          "tests/corpus/fs-stat-callback-ladder.cjs",
+          "tests/corpus/fs-stats-constructor-value.ts"
         ]
       },
       "anchorSource": "exact"
@@ -54084,7 +54092,8 @@
           "tests/corpus/fs-stat-callback-options.cjs",
           "tests/corpus/fs-stat-sync-ladder.cjs",
           "tests/corpus/fs-stat-runtime-options.ts",
-          "tests/corpus/fs-stat-callback-ladder.cjs"
+          "tests/corpus/fs-stat-callback-ladder.cjs",
+          "tests/corpus/fs-stats-constructor-value.ts"
         ]
       },
       "anchorSource": "exact"
@@ -54114,7 +54123,8 @@
           "tests/corpus/fs-stat-callback-options.cjs",
           "tests/corpus/fs-stat-sync-ladder.cjs",
           "tests/corpus/fs-stat-runtime-options.ts",
-          "tests/corpus/fs-stat-callback-ladder.cjs"
+          "tests/corpus/fs-stat-callback-ladder.cjs",
+          "tests/corpus/fs-stats-constructor-value.ts"
         ]
       },
       "anchorSource": "exact"
@@ -54144,7 +54154,8 @@
           "tests/corpus/fs-stat-callback-options.cjs",
           "tests/corpus/fs-stat-sync-ladder.cjs",
           "tests/corpus/fs-stat-runtime-options.ts",
-          "tests/corpus/fs-stat-callback-ladder.cjs"
+          "tests/corpus/fs-stat-callback-ladder.cjs",
+          "tests/corpus/fs-stats-constructor-value.ts"
         ]
       },
       "anchorSource": "exact"
@@ -54174,7 +54185,8 @@
           "tests/corpus/fs-stat-callback-options.cjs",
           "tests/corpus/fs-stat-sync-ladder.cjs",
           "tests/corpus/fs-stat-runtime-options.ts",
-          "tests/corpus/fs-stat-callback-ladder.cjs"
+          "tests/corpus/fs-stat-callback-ladder.cjs",
+          "tests/corpus/fs-stats-constructor-value.ts"
         ]
       },
       "anchorSource": "exact"

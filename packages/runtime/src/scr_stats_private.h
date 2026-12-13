@@ -35,9 +35,17 @@ struct ScrStats {
   bool is_file;
   bool is_dir;
   bool is_symlink; /* lstat only — a followed stat never sees one */
+  bool built;
   uint64_t fields[SCR_STATS_FIELDS]; /* blocks counts 512-byte units */
   int64_t sec[4];
   int64_t nsec[4];
 };
+
+/* A snapshot built by the Stats constructor: the base layout plus the
+ * caller's own numbers, which the members read back exactly. */
+typedef struct {
+  ScrStats base;
+  double nums[SCR_STATS_FIELDS + 4];
+} ScrStatsBuilt;
 
 #endif /* SCR_STATS_PRIVATE_H */

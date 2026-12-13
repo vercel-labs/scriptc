@@ -72,6 +72,8 @@ export interface NativeLinkFeatures {
   /** existsSync over a path value that is not statically a string:
    * scr_fs_exists_dyn.c. */
   fsExistsValue?: boolean;
+  /** new fs.Stats(...): scr_stats_built.c. */
+  fsStatsBuilt?: boolean;
   /** node:module's compile cache family: scr_module_cache.c. */
   moduleCompileCache?: boolean;
   /** node:module's SourceMap class: scr_source_map.c. */

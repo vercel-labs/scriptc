@@ -3153,6 +3153,9 @@ const RUNTIME_FEATURE_RULES = {
    * scr_fs_exists_dyn.c, which reports DEP0187 through the warning queue the
    * dynAsync rule brings in. */
   fsExistsValue: rule({ fns: ["fs.existsSyncValue"] }),
+  /** new fs.Stats(...): scr_stats_built.c, which reports DEP0180 through the
+   * warning queue scr_async_dyn.c carries (the feature links it too). */
+  fsStatsBuilt: rule({ fns: ["stats.built"] }),
   /** node:module's compile cache family: scr_module_cache.c. */
   moduleCompileCache: rule({ prefixes: ["module.compileCache"] }),
   /** node:module's SourceMap class: scr_source_map.c. */
@@ -3277,6 +3280,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     fnMemberProps: false,
     fsFlags: false,
     fsExistsValue: false,
+    fsStatsBuilt: false,
     moduleCompileCache: false,
     sourceMap: false,
     moduleClass: false,

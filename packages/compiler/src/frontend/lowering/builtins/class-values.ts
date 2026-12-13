@@ -17,7 +17,8 @@ import { RUNTIME_ERROR_CLASSES } from "../../../ir/ir.js";
 export type BuiltinClassRef =
   | { kind: "error" | "emitter" | "stream"; info: ClassInfo; name: string }
   | { kind: "zlib"; mode: number; name: string }
-  | { kind: "collection"; which: "Map" | "Set"; name: string };
+  | { kind: "collection"; which: "Map" | "Set"; name: string }
+  | { kind: "stats"; name: string };
 
 /** The builtin class `expr` names: a direct spelling (`EventEmitter`,
  * `stream.Readable`, `zlib.Gzip`, `Map`, `globalThis.TypeError`) or a
@@ -42,6 +43,7 @@ export function builtinClassRefOf(lowerer: Lowerer, expr: ts.Expression): Builti
   if (symbol.flags & ts.SymbolFlags.Alias) symbol = lowerer.checker.getAliasedSymbol(symbol);
   const which = stdlibGlobalNameOf(lowerer, e);
   if (which === "Map" || which === "Set") return { kind: "collection", which, name: which };
+  if (fsStatsClassRefOf(lowerer, e)) return { kind: "stats", name: "deprecated" };
   const error = lowerer.builtinErrorInfoOf(symbol);
   if (error) return { kind: "error", info: error, name: runtimeClassName(error) };
   const emitter = lowerer.builtinEmitterInfoOf(symbol);
@@ -51,6 +53,18 @@ export function builtinClassRefOf(lowerer: Lowerer, expr: ts.Expression): Builti
   const mode = zlibStreamModeOf(lowerer, symbol);
   if (mode !== null) return { kind: "zlib", mode, name: zlibClassName(mode) };
   return null;
+}
+
+/** Whether `expr` names node:fs's Stats class: the `fs.Stats` member read
+ * (through parentheses and type assertions) or a named `Stats` import. */
+export function fsStatsClassRefOf(lowerer: Lowerer, expr: ts.Expression): boolean {
+  const e = withoutParenthesesTypeWrappers(expr);
+  const bi = ts.isIdentifier(e)
+    ? lowerer.builtinImportOf(e)
+    : ts.isPropertyAccessExpression(e) && !e.questionDotToken
+      ? lowerer.builtinMemberOf(e)
+      : null;
+  return bi !== null && bi.module === "fs" && bi.member === "Stats";
 }
 
 /** The builtin class a `const` binding names (`const E = EventEmitter`,
@@ -129,7 +143,8 @@ export function registerBuiltinClassAlias(
  * null. */
 export function runtimeClassValueOf(lowerer: Lowerer, expr: ts.Expression): ClassInfo | null {
   const ref = builtinClassRefOf(lowerer, expr);
-  if (ref === null || ref.kind === "zlib" || ref.kind === "collection") return null;
+  if (ref === null || ref.kind === "zlib" || ref.kind === "collection" || ref.kind === "stats")
+    return null;
   return ref.info.valueCtorParams !== undefined ? ref.info : null;
 }
 
@@ -183,6 +198,7 @@ function commonRuntimeAncestor(infos: ClassInfo[]): ClassInfo | null {
 export function sameBuiltinClass(a: BuiltinClassRef, b: BuiltinClassRef): boolean {
   if (a.kind === "zlib") return b.kind === "zlib" && a.mode === b.mode;
   if (a.kind === "collection") return b.kind === "collection" && a.which === b.which;
+  if (a.kind === "stats" || b.kind === "stats") return a.kind === b.kind;
   return b.kind === a.kind && b.info === a.info;
 }
 

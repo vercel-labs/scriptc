@@ -85,6 +85,7 @@ export interface EarlyExecutableNativeFeatures {
   mutableBuffers: boolean;
   fsFlags?: boolean;
   fsExistsValue?: boolean;
+  fsStatsBuilt?: boolean;
   moduleCompileCache?: boolean;
   sourceMap?: boolean;
   /** A function's inherited member shadowed by an own data property:

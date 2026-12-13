@@ -179,7 +179,8 @@ function linksDynPromiseUnit(opts: CcOptions): boolean {
     opts.nodeIsland === true ||
     // t.waitFor polls a dyn condition and returns a dyn promise
     // (scr_test.c's waitFor entry).
-    opts.nodeTest === true
+    opts.nodeTest === true ||
+    opts.fsStatsBuilt === true
   );
 }
 const unitArgs = (args: (u: RuntimeUnitContext) => readonly string[]): RuntimeUnit => ({
@@ -215,6 +216,7 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unit((u) => u.opts.fsFlags === true, "scr_fs_flags.c"),
   // existsSync over a path value that may not be a string (scr_fs_exists_dyn.c).
   unit((u) => u.opts.fsExistsValue === true, "scr_fs_exists_dyn.c"),
+  unit((u) => u.opts.fsStatsBuilt === true, "scr_stats_built.c"),
   // node:module's compile cache family (scr_module_cache.c).
   unit((u) => u.opts.moduleCompileCache === true, "scr_module_cache.c"),
   // node:module's SourceMap class (scr_source_map.c).

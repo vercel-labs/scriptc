@@ -8130,6 +8130,7 @@ void scr_stats_release_v(void *p) { scr_stats_release(p); }
 #define SCR_STATS_IFSOCK 0xC000u
 
 static bool scr_stats_type_is(const ScrStats *s, unsigned type) {
+  if (s->built) return (s->fields[SCR_STATS_MODE] & SCR_STATS_IFMT) == type;
 #ifdef _WIN32
   /* Node answers false for the types Windows does not have. */
   if (type == SCR_STATS_IFIFO || type == SCR_STATS_IFBLK || type == SCR_STATS_IFSOCK) return false;
@@ -8144,19 +8145,27 @@ bool scr_stats_is_block_device(ScrStats *s) { return scr_stats_type_is(s, SCR_ST
 bool scr_stats_is_character_device(ScrStats *s) { return scr_stats_type_is(s, SCR_STATS_IFCHR); }
 bool scr_stats_is_fifo(ScrStats *s) { return scr_stats_type_is(s, SCR_STATS_IFIFO); }
 bool scr_stats_is_socket(ScrStats *s) { return scr_stats_type_is(s, SCR_STATS_IFSOCK); }
-double scr_stats_dev(ScrStats *s) { return (double)s->fields[SCR_STATS_DEV]; }
-double scr_stats_mode(ScrStats *s) { return (double)s->fields[SCR_STATS_MODE]; }
-double scr_stats_nlink(ScrStats *s) { return (double)s->fields[SCR_STATS_NLINK]; }
-double scr_stats_uid(ScrStats *s) { return (double)s->fields[SCR_STATS_UID]; }
-double scr_stats_gid(ScrStats *s) { return (double)s->fields[SCR_STATS_GID]; }
-double scr_stats_rdev(ScrStats *s) { return (double)s->fields[SCR_STATS_RDEV]; }
-double scr_stats_blksize(ScrStats *s) { return (double)s->fields[SCR_STATS_BLKSIZE]; }
-double scr_stats_ino(ScrStats *s) { return (double)s->fields[SCR_STATS_INO]; }
-double scr_stats_size(ScrStats *s) { return (double)s->fields[SCR_STATS_SIZE]; }
-double scr_stats_blocks(ScrStats *s) { return (double)s->fields[SCR_STATS_BLOCKS]; }
+/* The integers as the constructor took them: Node stores the numbers it was
+ * given, so a fractional one reads back unchanged. */
+static double scr_stats_int(const ScrStats *s, size_t index) {
+  if (s->built) return ((const ScrStatsBuilt *)s)->nums[index];
+  return (double)s->fields[index];
+}
+
+double scr_stats_dev(ScrStats *s) { return scr_stats_int(s, SCR_STATS_DEV); }
+double scr_stats_mode(ScrStats *s) { return scr_stats_int(s, SCR_STATS_MODE); }
+double scr_stats_nlink(ScrStats *s) { return scr_stats_int(s, SCR_STATS_NLINK); }
+double scr_stats_uid(ScrStats *s) { return scr_stats_int(s, SCR_STATS_UID); }
+double scr_stats_gid(ScrStats *s) { return scr_stats_int(s, SCR_STATS_GID); }
+double scr_stats_rdev(ScrStats *s) { return scr_stats_int(s, SCR_STATS_RDEV); }
+double scr_stats_blksize(ScrStats *s) { return scr_stats_int(s, SCR_STATS_BLKSIZE); }
+double scr_stats_ino(ScrStats *s) { return scr_stats_int(s, SCR_STATS_INO); }
+double scr_stats_size(ScrStats *s) { return scr_stats_int(s, SCR_STATS_SIZE); }
+double scr_stats_blocks(ScrStats *s) { return scr_stats_int(s, SCR_STATS_BLOCKS); }
 
 /* Node's msFromTimeSpec: seconds * 1000 + nanoseconds / 1e6. */
 static double scr_stats_ms(const ScrStats *s, int which) {
+  if (s->built) return ((const ScrStatsBuilt *)s)->nums[SCR_STATS_FIELDS + which];
   return (double)s->sec[which] * 1000.0 + (double)s->nsec[which] / 1e6;
 }
 
@@ -9429,7 +9438,7 @@ ScrStats *scr_stats_from_dyn(const ScrDyn *object) {
     "dev", "mode", "nlink", "uid", "gid", "rdev", "blksize", "ino", "size", "blocks",
   };
   bool branded =
-    object->kind == SCR_DYN_OBJ &&
+    object->kind == SCR_DYN_OBJ && object->prototype != NULL &&
     (object->prototype == scr_stats_protos[0] || object->prototype == scr_stats_protos[1]);
   if (branded) {
     ScrStats *s = scr_stats_new();
@@ -9449,6 +9458,14 @@ ScrStats *scr_stats_from_dyn(const ScrDyn *object) {
   }
   scr_dyn_check_fail(NULL, "Stats", object);
   return NULL;
+}
+
+/* `x instanceof fs.Stats` over a value only the runtime knows: the stat
+ * calls' ladder answers Node's Stats object, whose prototype is the brand.
+ * Node's BigIntStats is a class of its own, so it answers false. */
+bool scr_stats_is_dyn(const ScrDyn *value) {
+  return value->kind == SCR_DYN_OBJ && scr_stats_protos[0] != NULL &&
+         value->prototype == scr_stats_protos[0];
 }
 
 /* The same extraction for a `Stats | undefined` slot: the ladder answers the

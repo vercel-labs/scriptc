@@ -54,6 +54,7 @@ import {
 } from "./constructor-returns.js";
 import { checkedIterableSpread } from "./checked-iterable-spread.js";
 import { checkedIteratorPack } from "./expressions/array-literals.js";
+import { lowerFsStatsNew } from "./builtins/filesystem.js";
 import { lowerReadlineInterfaceNew, lowerReadlineUiNew } from "./builtins/readline.js";
 import {
   builtinMemberBindingTarget,
@@ -14835,6 +14836,10 @@ export function lowerNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr {
   {
     const utf8 = lowerUtf8StreamNew(lowerer, expr, loc);
     if (utf8) return utf8;
+  }
+  {
+    const stats = lowerFsStatsNew(lowerer, expr, loc);
+    if (stats) return stats;
   }
   // `new util.TextEncoder()` / `new util.TextDecoder()`: the util module's
   // members are the global classes of the same name in Node

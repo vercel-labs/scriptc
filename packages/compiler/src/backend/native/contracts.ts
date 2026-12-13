@@ -296,6 +296,8 @@ export interface CcOptions {
   /** fs.existsSync over a path value that may not be a string: compiles
    * scr_fs_exists_dyn.c. */
   fsExistsValue?: boolean;
+  /** new fs.Stats(...): compiles scr_stats_built.c. */
+  fsStatsBuilt?: boolean;
   /** node:module's enableCompileCache, getCompileCacheDir, flushCompileCache
    * and constants: compiles scr_module_cache.c. */
   moduleCompileCache?: boolean;

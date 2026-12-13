@@ -81,6 +81,7 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   // existsSync over a path value that may not be a string (the DEP0187
   // fallback), apart from scr_lib.c's typed form.
   ["scr_fs_exists_dyn.c", "fsExistsValue"],
+  ["scr_stats_built.c", "fsStatsBuilt"],
   // node:module's compile cache family (enableCompileCache and its
   // neighbours), linked only by a program that names one of them.
   ["scr_module_cache.c", "moduleCompileCache"],
@@ -163,6 +164,7 @@ export const OPTIONAL_RUNTIME_SOURCES = [
       "nodeTest",
       // The stub resolver settles its promise results through the unit.
       "dnsResolve",
+      "fsStatsBuilt",
     ),
   ],
   // Promise statics with a foreign constructor (Promise.all.call(C, ...)):

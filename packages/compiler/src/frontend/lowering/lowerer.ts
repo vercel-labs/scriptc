@@ -957,6 +957,7 @@ import {
   lowerBindingPattern,
   assertedOnlyFieldRead,
   checkBindingElement,
+  patternKeyNameOf,
   bindPatternTarget,
   isParseArgsDynCheckerType,
   lowerVarDeclList,
@@ -12435,7 +12436,7 @@ export class Lowerer {
       if (this.checkedJsFile(sf)) continue;
       ts.walkPreorder(sf, (node) => {
         if (!ts.isForInStatement(node) || ts.isVariableDeclarationList(node.initializer))
-          return undefined;
+          return ts.isBindingElement(node) ? this.widenStackLimitBinding(node, widened) : undefined;
         let target: ts.Node = node.initializer;
         while (ts.isParenthesizedExpression(target)) target = target.expression;
         if (!ts.isIdentifier(target)) return undefined;
@@ -12669,6 +12670,25 @@ export class Lowerer {
         changed = true;
       }
     }
+  }
+
+  /** An own property on the Error constructor can shadow the numeric stack
+   * limit. Preserve that value through bindings and returns. */
+  private widenStackLimitBinding(el: ts.BindingElement, widened: Set<ts.Symbol>): void {
+    if (!ts.isIdentifier(el.name) || !ts.isObjectBindingPattern(el.parent)) return;
+    const decl = el.parent.parent;
+    if (
+      !ts.isVariableDeclaration(decl) ||
+      !decl.initializer ||
+      patternKeyNameOf(this, el.propertyName ?? el.name) !== "stackTraceLimit" ||
+      stdlibGlobalNameOf(this, decl.initializer) !== "Error"
+    )
+      return;
+    const binding = this.checker.getSymbolAtLocation(el.name);
+    if (!binding) return;
+    this.runtimeOptionalBindingTypes.set(binding, DYN);
+    this.jsWidenedBindings.add(binding);
+    widened.add(binding);
   }
 
   /** The JavaScript parameters an admitted TS2739 call argument reaches

@@ -6324,7 +6324,7 @@ function startsWithRuntimeKey(lowerer: Lowerer, pattern: ts.ObjectBindingPattern
   );
 }
 
-function patternKeyNameOf(lowerer: Lowerer, prop: ts.PropertyName): string | null {
+export function patternKeyNameOf(lowerer: Lowerer, prop: ts.PropertyName): string | null {
   if (ts.isIdentifier(prop) || ts.isPrivateIdentifier(prop)) return prop.text;
   if (ts.isComputedPropertyName(prop)) return lowerer.foldedStringKeyOf(prop.expression);
   // A numeric-literal key spells JS's canonical ToPropertyKey form
@@ -6765,7 +6765,13 @@ function stdlibGlobalMemberDestructure(
             ? dynUndefinedExpr(locOf(el))
             : unloweredGlobalValue(lowerer, canonical, el, locOf(el)));
     } else if (globalName === "Error" && propName === "stackTraceLimit") {
-      value = { kind: "libCall", fn: "error.stackLimitGet", args: [], type: F64, loc: locOf(el) };
+      value = {
+        kind: "dynKeyGet",
+        value: lowerer.coerceToExpected(lowerer.lowerExpr(decl.initializer), DYN),
+        key: strLit(propName, locOf(el)),
+        type: DYN,
+        loc: locOf(el),
+      };
     } else if (globalName === "crypto" && propName === "subtle") {
       // `const { subtle } = crypto`: the SubtleCrypto object. The binding
       // names it for the member lowerings (`subtle.digest(...)` is

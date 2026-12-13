@@ -83,6 +83,7 @@ export function executableLinkFeatures(
     ...(jsObjectModel ? { jsObjectModel: true } : {}),
     mutableBuffers: features.mutableBuffers,
     ...(features.fsFlags ? { fsFlags: true } : {}),
+    ...(features.inspPromise ? { inspPromise: true } : {}),
     ...(features.fsExistsValue ? { fsExistsValue: true } : {}),
     ...(features.moduleCompileCache ? { moduleCompileCache: true } : {}),
     ...(features.sourceMap ? { sourceMap: true } : {}),

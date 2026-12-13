@@ -3149,6 +3149,18 @@ const RUNTIME_FEATURE_RULES = {
       "fsp.writeFileFlags",
     ],
   }),
+  /** util.inspect of a typed promise: its rejection reason renders through
+   * the checked-dynamic reason reader (scr_async_dyn.c). */
+  inspPromise: rule({
+    fns: [
+      "insp.promiseIsPending",
+      "insp.promiseIsRejected",
+      "insp.promiseBlocks",
+      "insp.promiseBlocked",
+      "insp.promiseFulfilled",
+      "insp.promiseRejected",
+    ],
+  }),
   /** existsSync over a path value that is not statically a string:
    * scr_fs_exists_dyn.c, which reports DEP0187 through the warning queue the
    * dynAsync rule brings in. */
@@ -3290,6 +3302,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     http: false,
     icu: false,
     inspect: false,
+    inspPromise: false,
     consoleOptions: false,
     jsObjectModel: false,
     mutableBuffers: false,

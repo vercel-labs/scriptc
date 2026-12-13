@@ -1054,15 +1054,12 @@ static bool insp_below_break_length(InspFrame *f, size_t start, const ScrStr *ba
  * (grid grouping applies); trailing_more marks a "... N more items" tail
  * entry (excluded from the grid); sort_tail is the number of trailing
  * entries sorted, or INSP_SORT_ALL for the whole frame. */
-/* A promise's `<pending>` form at the current level: one entry, no value to
- * render (`Promise { <pending> }`). Shared by the boxed promise and the
- * typed inspect entry that reads the state without boxing. */
-static ScrStr *insp_promise_pending_body(double recurse, double depth) {
-  (void)depth;
+/* `Promise { entry }` at the current level: one frame entry, one brace pair
+ * (the layout groups it like a property). Borrows the entry. */
+static ScrStr *insp_promise_render(ScrPromise *p, ScrStr *entry, double recurse) {
   scr_insp_begin(recurse + 1);
-  ScrStr *entry = insp_styled_lit("<pending>", 9, INSP_SPECIAL);
+  if (p != NULL) insp_top()->seen = p;
   scr_insp_entry(entry, false);
-  scr_str_release(entry);
   ScrStr *base = scr_str_new("Promise", 7);
   ScrStr *b0 = scr_str_new("{", 1);
   ScrStr *b1 = scr_str_new("}", 1);
@@ -1070,6 +1067,69 @@ static ScrStr *insp_promise_pending_body(double recurse, double depth) {
   scr_str_release(base);
   scr_str_release(b0);
   scr_str_release(b1);
+  if (p == NULL) return out;
+  ScrStr *wrapped = scr_insp_ref_wrap(p, out);
+  scr_str_release(out);
+  return wrapped;
+}
+
+/* A promise's `<pending>` form at the current level: one entry, no value to
+ * render (`Promise { <pending> }`). Shared by the boxed promise and the
+ * typed inspect entry that reads the state without boxing. */
+static ScrStr *insp_promise_pending_body(ScrPromise *p, double recurse) {
+  ScrStr *entry = insp_styled_lit("<pending>", 9, INSP_SPECIAL);
+  ScrStr *out = insp_promise_render(p, entry, recurse);
+  scr_str_release(entry);
+  return out;
+}
+
+/* Whether the settled promise's rendering is decided without one: it is
+ * already on the traversal stack, or the level is past the depth budget.
+ * Otherwise the promise joins the stack here, so the value the caller
+ * renders next cannot reach it again. */
+bool scr_insp_promise_blocks(ScrPromise *p, double recurse, double depth) {
+  if (scr_insp_circ_check(p) > 0) return true;
+  if (recurse > depth) return true;
+  scr_insp_seen_push(p);
+  if (g_nframes > 0) insp_top()->seen = NULL;
+  return false;
+}
+
+/* That decided answer: `[Circular *N]` or Node's `[Promise]`. */
+ScrStr *scr_insp_promise_blocked(ScrPromise *p, double recurse, double depth) {
+  double circular = scr_insp_circ_check(p);
+  if (circular > 0) return scr_insp_circular(circular);
+  (void)depth;
+  return insp_styled_lit("[Promise]", 9, INSP_SPECIAL);
+}
+
+/* A fulfilled promise whose value the caller rendered at the next level:
+ * `Promise { <body> }`. Takes the body (+1). */
+ScrStr *scr_insp_promise_fulfilled(ScrPromise *p, ScrStr *body, double recurse, double depth) {
+  (void)depth;
+  return insp_promise_render(p, body, recurse);
+}
+
+/* A rejected promise: the reason renders through the same checked-dynamic
+ * path the boxed promise uses, behind Node's `<rejected>` tag. */
+ScrStr *scr_insp_promise_rejected(ScrPromise *p, double recurse, double depth) {
+  double circular = scr_insp_circ_check(p);
+  if (circular > 0) return scr_insp_circular(circular);
+  if (recurse > depth) return insp_styled_lit("[Promise]", 9, INSP_SPECIAL);
+  ScrDyn *reason = scr_promise_reason_dyn(p);
+  ScrStr *text = scr_insp_dyn(reason, recurse + 1, depth);
+  scr_dyn_release(reason);
+  if (!text) return NULL;
+  ScrStr *tag = insp_styled_lit("<rejected>", 10, INSP_SPECIAL);
+  InspBuf eb = {0};
+  ib_str(&eb, tag);
+  scr_str_release(tag);
+  ib_char(&eb, ' ');
+  ib_bytes(&eb, text->data, text->len);
+  scr_str_release(text);
+  ScrStr *entry = ib_take(&eb);
+  ScrStr *out = insp_promise_render(p, entry, recurse);
+  scr_str_release(entry);
   return out;
 }
 
@@ -1077,10 +1137,8 @@ static ScrStr *insp_promise_pending_body(double recurse, double depth) {
  * answers, read straight from the promise's state so no adapter promise is
  * attached (a pending source would keep it forever). */
 ScrStr *scr_insp_promise_pending(ScrPromise *p, double recurse, double depth) {
-  double circular = scr_insp_circ_check(p);
-  if (circular > 0) return scr_insp_circular(circular);
-  if (recurse > depth) return insp_styled_lit("[Promise]", 9, INSP_SPECIAL);
-  return insp_promise_pending_body(recurse, depth);
+  if (scr_insp_promise_blocks(p, recurse, depth)) return scr_insp_promise_blocked(p, recurse, depth);
+  return insp_promise_pending_body(p, recurse);
 }
 
 static ScrStr *insp_end_tail(ScrStr *base, ScrStr *b0, ScrStr *b1, double recurse, bool array_extras,
@@ -5652,7 +5710,7 @@ ScrStr *scr_insp_dyn(ScrDyn *d, double recurse, double depth) {
         scr_str_release(text);
         return scr_str_new("", 0);
       }
-      if (pending) return insp_promise_pending_body(recurse, depth);
+      if (pending) return insp_promise_pending_body(p, recurse);
       size_t seen_before = g_nseen;
       g_pending_seen = p;
       scr_insp_begin(recurse + 1);

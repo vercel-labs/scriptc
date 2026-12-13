@@ -84,6 +84,7 @@ export interface EarlyExecutableNativeFeatures {
   /** The buffer views registry: scr_js_buffers.c and mutable bytes headers. */
   mutableBuffers: boolean;
   fsFlags?: boolean;
+  inspPromise?: boolean;
   fsExistsValue?: boolean;
   moduleCompileCache?: boolean;
   sourceMap?: boolean;

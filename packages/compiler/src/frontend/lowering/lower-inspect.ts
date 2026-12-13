@@ -23,6 +23,7 @@ import {
   type IrLocal,
   type IrStmt,
   type IrStrIntrinsicMethod,
+  type IrLibFn,
   type IrType,
   RUNTIME_ERROR_CLASSES,
   STRING,
@@ -2029,8 +2030,9 @@ function classInspectsAddedProperties(lowerer: Lowerer, info: ClassInfo): boolea
 
 /** The `[util.inspect.custom]` method a class's instances have, declared
  * on the class or a base; null when they have none. */
-/** `%util.inspPromise.<n>(v, r, d): string` — a typed promise's rendering
- * (a pending one answers its state without boxing; the value is read once). */
+/** `%util.inspPromise.<n>(v, r, d): string` — a typed promise read from its
+ * own state: pending and rejected render in place, a fulfilled value renders
+ * through its own lowering. Nothing boxes the promise. */
 function promiseInspectHelper(
   lowerer: Lowerer,
   t: IrType & { kind: "promise" },
@@ -2044,6 +2046,41 @@ function promiseInspectHelper(
   const v = (): IrExpr => varRef("v.0", t, loc);
   const r = (): IrExpr => varRef("r.0", F64, loc);
   const d = (): IrExpr => varRef("d.0", F64, loc);
+  const rPlus1 = (): IrExpr => ({
+    kind: "bin",
+    op: "+",
+    left: r(),
+    right: numLit(1, loc),
+    type: F64,
+    loc,
+  });
+  const call = (fn: IrLibFn, args: IrExpr[], type: IrType): IrExpr => ({
+    kind: "libCall",
+    fn,
+    args,
+    type,
+    loc,
+  });
+  const returns = (fn: IrLibFn, args: IrExpr[]): IrStmt => ({
+    kind: "return",
+    value: call(fn, args, STRING),
+    loc,
+  });
+  const guarded = (test: IrLibFn, testArgs: IrExpr[], fn: IrLibFn, args: IrExpr[]): IrStmt => ({
+    kind: "if",
+    cond: call(test, testArgs, BOOL),
+    then: [returns(fn, args)],
+    else_: null,
+    loc,
+  });
+  const payload = (): IrExpr => {
+    const inner = t.inner;
+    if (inner.kind === "f64" || inner.kind === "procStream")
+      return call("promise.payloadF64", [v()], F64);
+    if (inner.kind === "bool") return call("promise.payloadBool", [v()], BOOL);
+    if (inner.kind === "string") return call("promise.payloadStr", [v()], STRING);
+    return call("promise.payloadRef", [v()], inner);
+  };
   lowerer.liftedFns.push({
     name,
     params: [
@@ -2058,30 +2095,19 @@ function promiseInspectHelper(
       { id: "d.0", name: "d", type: F64, mutable: false },
     ],
     body: [
-      {
-        kind: "return",
-        value: {
-          kind: "ternary",
-          cond: { kind: "libCall", fn: "insp.promiseIsPending", args: [v()], type: BOOL, loc },
-          then: {
-            kind: "libCall",
-            fn: "insp.promisePending",
-            args: [v(), r(), d()],
-            type: STRING,
-            loc,
-          },
-          else_: {
-            kind: "libCall",
-            fn: "insp.dyn",
-            args: [lowerer.coerceToExpected(v(), DYN), r(), d()],
-            type: STRING,
-            loc,
-          },
-          type: STRING,
-          loc,
-        },
-        loc,
-      },
+      guarded("insp.promiseIsPending", [v()], "insp.promisePending", [v(), r(), d()]),
+      guarded("insp.promiseIsRejected", [v()], "insp.promiseRejected", [v(), r(), d()]),
+      guarded("insp.promiseBlocks", [v(), r(), d()], "insp.promiseBlocked", [v(), r(), d()]),
+      returns("insp.promiseFulfilled", [
+        v(),
+        t.inner.kind === "void" || t.inner.kind === "undefinedT"
+          ? strLit("undefined", loc)
+          : t.inner.kind === "nullT"
+            ? strLit("null", loc)
+            : inspectExpr(lowerer, t.inner, payload(), rPlus1(), d(), loc),
+        r(),
+        d(),
+      ]),
     ],
     loc,
   });

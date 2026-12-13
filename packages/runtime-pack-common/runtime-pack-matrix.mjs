@@ -163,6 +163,7 @@ export const OPTIONAL_RUNTIME_SOURCES = [
       "nodeTest",
       // The stub resolver settles its promise results through the unit.
       "dnsResolve",
+      "inspPromise",
     ),
   ],
   // Promise statics with a foreign constructor (Promise.all.call(C, ...)):

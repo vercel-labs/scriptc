@@ -974,6 +974,42 @@ export function lowerBytesStaticCall(
           locals: context.locals,
           loc,
           body: [
+            // A non-callable mapper throws before the source is touched at
+            // all — before the iterator is even created — so the guard
+            // leads the body rather than riding inside either pass.
+            {
+              kind: "if",
+              cond: {
+                kind: "dynTest",
+                test: "undefined",
+                value: mapper!,
+                type: BOOL,
+                loc,
+              },
+              then: [],
+              else_: [
+                {
+                  kind: "if",
+                  cond: {
+                    kind: "dynTest",
+                    test: "function",
+                    value: mapper!,
+                    type: BOOL,
+                    loc,
+                  },
+                  then: [],
+                  else_: [
+                    {
+                      kind: "exprStmt",
+                      expr: nodeThrowExpr(1, "", "TypedArray.from mapper is not a function", DYN, loc),
+                      loc,
+                    },
+                  ],
+                  loc,
+                },
+              ],
+              loc,
+            },
             { kind: "varDecl", localId: iter.id, init: iterInit, loc },
             {
               kind: "if",

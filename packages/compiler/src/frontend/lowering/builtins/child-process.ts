@@ -562,7 +562,9 @@ function stdioModeChain(
  * no unquoted form, so there it is refused unless it is literally `false`.
  * `evaluate` takes a value whose evaluation can be observed (a call, a
  * getter) to run where the member sits; a form with no place for it (null)
- * refuses such a value by name instead of dropping it. */
+ * refuses such a value by name instead of dropping it. A conditional whose
+ * arms carry no value runs for its effect only, as the branches it is
+ * (optionMemberEffect). */
 export function windowsOnlyOption(
   lowerer: Lowerer,
   what: string,
@@ -582,8 +584,8 @@ export function windowsOnlyOption(
       "the native launch always quotes arguments: pass false, or leave the option out",
     );
   }
-  const value = lowerer.lowerExpr(valueNode);
-  if (isSafeToDiscard(value)) return;
+  const effect = optionMemberEffect(lowerer, valueNode);
+  if (effect === null) return;
   if (evaluate === null) {
     lowerer.noLowering(
       `${what} option '${name}' with a value that must be evaluated`,
@@ -591,7 +593,44 @@ export function windowsOnlyOption(
       "pass a literal or a plain binding (this form has no place to run the expression)",
     );
   }
-  evaluate(value);
+  evaluate(effect);
+}
+
+/** True when an option member's evaluation carries no value of its own: a
+ * conditional whose arms produce none (`flag ? noteA() : noteB()`, the
+ * nullish option values Node reads as absent). Its value form would be a
+ * void-valued ternary, which the IR cannot hold, so the member runs for its
+ * effect only. */
+export function optionMemberHasNoValue(lowerer: Lowerer, node: ts.Expression): boolean {
+  const bare = withoutParenthesesTypeWrappers(node);
+  return ts.isConditionalExpression(bare) && lowerer.irTypeOf(bare).kind === "void";
+}
+
+/** One option member's evaluation, to run where the member is written: the
+ * value of an expression whose evaluation can be observed (a call, a
+ * getter), or nothing (null) when there is none. Node evaluates every
+ * member of the options literal before the launch reads it, so such an
+ * expression still runs there, exactly once.
+ *
+ * A conditional whose arms carry no value — a nullish option value, as in
+ * `encoding: flag ? noteA() : noteB()` over arms that return `undefined` —
+ * has no value form to hand on: the IR has no void-valued ternary. Its
+ * branches run for their effect only, where the member sits, so each arm
+ * still evaluates exactly once and only the one the condition selects. */
+export function optionMemberEffect(lowerer: Lowerer, node: ts.Expression): IrExpr | null {
+  if (optionMemberHasNoValue(lowerer, node)) {
+    const bare = withoutParenthesesTypeWrappers(node);
+    const loc = locOf(bare);
+    return {
+      kind: "seqExpr",
+      stmts: [lowerer.lowerExprStatement(bare)],
+      result: numLit(0, loc),
+      type: F64,
+      loc,
+    };
+  }
+  const value = lowerer.lowerExpr(node);
+  return isSafeToDiscard(value) ? null : value;
 }
 
 /** The evaluations of an option member whose meaning the lowering takes from
@@ -604,12 +643,17 @@ export function windowsOnlyOption(
  * tuple of literals stays free. Empty when nothing can be observed. */
 export function optionMemberEffects(lowerer: Lowerer, node: ts.Expression): IrExpr[] {
   const bare = withoutParenthesesTypeWrappers(node);
-  const values: IrExpr[] = ts.isArrayLiteralExpression(bare)
+  const members: ts.Expression[] = ts.isArrayLiteralExpression(bare)
     ? bare.elements.nodes
         .filter((el) => !ts.isOmittedExpression(el))
-        .map((el) => lowerer.lowerExpr(ts.isSpreadElement(el) ? el.expression : el))
-    : [lowerer.lowerExpr(node)];
-  return values.filter((value) => !isSafeToDiscard(value));
+        .map((el) => (ts.isSpreadElement(el) ? el.expression : el))
+    : [node];
+  const effects: IrExpr[] = [];
+  for (const member of members) {
+    const effect = optionMemberEffect(lowerer, member);
+    if (effect !== null) effects.push(effect);
+  }
+  return effects;
 }
 
 /** True when the args slot is statically empty (omitted, `undefined`, or an

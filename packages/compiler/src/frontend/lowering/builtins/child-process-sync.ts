@@ -7,7 +7,9 @@ import {
   encodingNameValue,
   lowerChildArgsArg,
   lowerDynamicInput,
+  optionMemberEffect,
   optionMemberEffects,
+  optionMemberHasNoValue,
   windowsOnlyOption,
   withChildArgsCheck,
 } from "./child-process.js";
@@ -153,8 +155,9 @@ export function lowerExecSyncCall(
   // getter) is a step of its own: with one, the command, the arguments
   // and every member are evaluated where they sit, as Node does; without
   // one the call is built as before.
-  const evaluated = (value: IrExpr): void => {
-    if (!isSafeToDiscard(value)) optionSteps.push({ effect: value });
+  const evaluated = (node: ts.Expression): void => {
+    const effect = optionMemberEffect(lowerer, node);
+    if (effect !== null) optionSteps.push({ effect });
   };
   const bindStep = (localId: string, init: IrExpr): ChildEvalStep => ({
     effect: {
@@ -589,7 +592,7 @@ export function lowerExecSyncCall(
           break;
         case "shell":
           if (shell) {
-            evaluated(lowerer.lowerExpr(m.value));
+            evaluated(m.value);
           } else {
             const t = lowerer.typeOf(m.value);
             const literal =
@@ -599,7 +602,7 @@ export function lowerExecSyncCall(
               // expression whose type narrows to the literal (a validation
               // helper returning `true`) still runs, and its effects are
               // ordered with the other launch arguments.
-              evaluated(lowerer.lowerExpr(m.value));
+              evaluated(m.value);
               if (literal === "true") shellEnabled = true; // false is the default
             } else if (memberBeforeShell) {
               lowerer.noLowering(
@@ -607,6 +610,13 @@ export function lowerExecSyncCall(
                 m.value,
                 "write shell first in the options object so the launch arguments keep Node's order",
               );
+            } else if (optionMemberHasNoValue(lowerer, m.value)) {
+              // A conditional whose arms carry no value (`shell: flag ?
+              // noteA() : noteB()`): the member is an absent shell, as null
+              // and undefined are, and its branches still run where it sits.
+              const effect = optionMemberEffect(lowerer, m.value);
+              if (effect !== null) optionSteps.push({ effect });
+              shellRuntime = { heldId: "", heldType: UNDEFINED_T, node: m.value };
             } else {
               // The value evaluates at its member position, as Node
               // evaluates the options object; its meaning and validation

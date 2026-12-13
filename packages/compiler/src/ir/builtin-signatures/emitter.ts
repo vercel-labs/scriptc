@@ -37,10 +37,21 @@ export const emitterSignatures = defineLibFnSignatures({
    * throws err when unhandled. count/countFn/names/listeners/getMax/
    * setMax/setDefaultMax/getDefaultMax are the introspection surface. */
   "emitter.new": { argTypes: [], result: VOID },
+  /** `new EventEmitter(options)`: the options value boxed (+1 moves; null
+   * when absent) — the runtime reads opts?.captureRejections as Node's
+   * EventEmitter.init does. */
+  "emitter.newOpts": { argTypes: [DYN], result: VOID },
+  /** EventEmitter.captureRejections: the process-wide default. The write
+   * boxes its value for Node's validateBoolean ladder. */
+  "emitter.captureGet": { argTypes: [], result: BOOL },
+  "emitter.setCaptureChk": { argTypes: [DYN, STRING], result: VOID },
   /** `x.constructor.name` of an emitter or stream (a borrowed object of
    * EventEmitter's hierarchy): the +1 class name the instance records. */
   "emitter.className": { argTypes: [null], result: STRING },
   "emitter.ctor": { argTypes: [null], result: VOID },
+  /** super(options) into an emitter subclass: the options value boxed (+1
+   * moves). */
+  "emitter.ctorOpts": { argTypes: [null, DYN], result: VOID },
   "emitter.on": { argTypes: [null, STRING, null, BOOL, BOOL], result: VOID },
   /** emitter.on for a name whose ARGUMENT value is not the registry key
    * it converts to (`on(null)` keys the table as "null" but warns with

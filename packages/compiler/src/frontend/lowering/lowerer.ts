@@ -4373,6 +4373,9 @@ export class Lowerer {
   /** Some site registers a listener under an unrestricted computed name
    * (lower-event-emitter.ts emitterEvents). */
   emitterAnyNameListener = false;
+  /** A listener whose own value may reject: its result is kept rather than
+   * dropped at the `(...args) => void` slot (lower-event-emitter.ts). */
+  readonly emitterListenerValues = new Set<ts.Node>();
   /** The EventTarget engine's handleEvent reader was lifted
    * (lower-event-target.ts noteEventListeners). */
   handleEventReader = false;
@@ -5694,9 +5697,6 @@ export class Lowerer {
     undefined;
   /** overload-choice's answers per call, binding and function. */
   readonly dynamicOverloadAnswers = new Map<ts.Node, boolean>();
-  /** function-returns' answer per JavaScript function: whether it returns
-   * a numeric operation over an `any` operand (returnsNumericAnyValue). */
-  readonly numericAnyReturns = new Map<ts.Node, boolean>();
   /** Error parameters of an error-first callback with a known value in
    * the copy being lowered: true while it holds an Error, false while it
    * holds null (staticCondition folds conditions on them). */
@@ -7790,9 +7790,6 @@ export class Lowerer {
     "timeValueDateDecisions",
     "timeValueDateWrites",
     "dynamicOverloadAnswers",
-    // Whether a function returns a numeric operation over an `any` operand:
-    // a pure function of its body and the checker, asked again per call.
-    "numericAnyReturns",
     "argumentCountSlots",
     "coercions.widenedReturnTypes",
     // LIBRARY mode: the unit each root export name seeds is a pure function
@@ -28497,6 +28494,7 @@ export class Lowerer {
     // defaultMaxListeners and captureRejectionSymbol are module properties.
     if (
       access.name.text === "defaultMaxListeners" ||
+      access.name.text === "captureRejections" ||
       access.name.text === "captureRejectionSymbol"
     ) {
       const owner = access.expression;
@@ -28747,6 +28745,9 @@ export class Lowerer {
     // one symbol the class static and every module spelling answer.
     if (bi.module === "events" && bi.member === "captureRejectionSymbol") {
       return captureRejectionSymbolValue(loc);
+    }
+    if (bi.module === "events" && bi.member === "captureRejections") {
+      return { kind: "libCall", fn: "emitter.captureGet", args: [], type: BOOL, loc };
     }
     if (bi.module === "worker_threads") {
       const value = lowerWorkerMetadata(this, bi.member, loc);

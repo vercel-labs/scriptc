@@ -1681,6 +1681,7 @@ const MAY_THROW_LIB_FNS_PART_5: readonly IrLibFn[] = [
   "array.foreignThrow",
   "emitter.setMaxChk",
   "emitter.setDefaultMaxChk",
+  "emitter.setCaptureChk",
   "fs.readFileSyncBytes",
   "fs.writeFileSyncBytes",
   "fs.writeFileSyncBytesFlags",

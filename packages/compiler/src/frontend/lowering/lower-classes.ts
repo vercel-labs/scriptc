@@ -31,6 +31,7 @@ import { lowerDateStaticCall } from "./builtins/dates.js";
 import { lowerIntlFormatterNew } from "./builtins/intl-formatters.js";
 import { keyedHelperName } from "./stable-names.js";
 import { lowerValueReturningConstructorNew } from "./js-dynamic-objects.js";
+import { lowerDynObjectLiteral } from "./expressions/object-literals.js";
 import { adaptPromiseExecutor } from "./promise-executor-adapter.js";
 import { adoptingResolveType, executorResolvesPlainly } from "./promise-resolution.js";
 import { dynUndefinedExpr, nodeThrowExpr, strLit, varRef } from "../../ir/build.js";
@@ -13286,12 +13287,6 @@ export function lowerDerivedCtorBody(
       statements.push(lowerer.superCallStmt(info, thisLocal, [pack], loc));
     } else {
       const base = superBaseOf(info)!;
-      if (base.builtinEmitter && superCall.arguments.nodes.length > 0)
-        lowerer.unsupported(
-          "SC1090",
-          superCall,
-          "EventEmitter constructor options ('captureRejections')",
-        );
       if (base.builtinStream) {
         statements.push(
           ...lowerStreamSuperCall(
@@ -13334,7 +13329,7 @@ export function lowerDerivedCtorBody(
             : base.builtinError
               ? lowerer.errorConstructorArgs(superCall.arguments.nodes, loc, superCall)
               : base.builtinEmitter
-                ? []
+                ? emitterSuperOptions(lowerer, superCall, statements)
                 : lowerer.completeArgs(
                     surplus
                       ? superCall.arguments.nodes.slice(0, base.ctorParams.length)
@@ -13441,6 +13436,30 @@ export function lowerDerivedCtorBody(
   }
 }
 
+/** The options bag as the checked-dynamic value the runtime reads: an
+ * object literal keeps its own field values, so a non-boolean
+ * captureRejections reaches Node's validateBoolean instead of failing the
+ * record conversion first. */
+export function emitterOptionsValue(lowerer: Lowerer, node: ts.Expression, loc: SrcLoc): IrExpr {
+  if (ts.isObjectLiteralExpression(node)) return lowerDynObjectLiteral(lowerer, node);
+  return { kind: "dynFrom", value: lowerer.lowerExpr(node), type: DYN, loc };
+}
+
+/** `super(...)` into the runtime EventEmitter: the options bag. */
+function emitterSuperOptions(
+  lowerer: Lowerer,
+  superCall: ts.CallExpression,
+  statements: IrStmt[],
+): IrExpr[] {
+  const nodes = superCall.arguments.nodes;
+  if (nodes.some(ts.isSpreadElement))
+    lowerer.noLowering("spreading super arguments into the EventEmitter constructor", superCall);
+  const options = nodes[0] ? [lowerer.lowerExprExpecting(nodes[0], DYN)] : [];
+  for (const extra of nodes.slice(1))
+    statements.push({ kind: "exprStmt", expr: lowerer.lowerExpr(extra), loc: locOf(extra) });
+  return options;
+}
+
 /** `super(args)` → direct call of the base constructor with the SAME
  * `this` (upcast; retained by the varRef read — the callee owns and
  * releases its param per the universal convention). */
@@ -13526,12 +13545,22 @@ export function superCallStmt(
     // allocation already initialized the prefix (registry NULL, display
     // name stamped), so the call is a placeholder site. Receiver
     // borrowed, like error.ctor.
+    const options = args[0];
     return {
       kind: "exprStmt",
       expr: {
         kind: "libCall",
-        fn: "emitter.ctor",
-        args: [lowerer.upcastTo(thisRef, base.def.name)],
+        fn: options ? "emitter.ctorOpts" : "emitter.ctor",
+        args: [
+          thisRef,
+          ...(options
+            ? [
+                options.type.kind === "dyn"
+                  ? options
+                  : { kind: "dynFrom" as const, value: options, type: DYN, loc },
+              ]
+            : []),
+        ],
         type: VOID,
         loc,
       },
@@ -15463,17 +15492,14 @@ export function lowerNew(lowerer: Lowerer, expr: ts.NewExpression): IrExpr {
     // (@types/node's captureRejections) has no lowering.
     const emitterInfo = lowerer.builtinEmitterInfoOf(symbol);
     if (emitterInfo) {
-      if ((expr.arguments?.nodes ?? []).length > 0) {
-        lowerer.unsupported(
-          "SC1090",
-          expr.arguments!.nodes[0]!,
-          "EventEmitter constructor options ('captureRejections')",
-        );
-      }
+      const optionArgs = expr.arguments?.nodes ?? [];
+      if (optionArgs.length > 1 || optionArgs.some(ts.isSpreadElement))
+        lowerer.noLowering(`new EventEmitter with this argument list`, expr);
+      const options = optionArgs[0];
       return {
         kind: "libCall",
-        fn: "emitter.new",
-        args: [],
+        fn: options ? "emitter.newOpts" : "emitter.new",
+        args: options ? [emitterOptionsValue(lowerer, options, loc)] : [],
         type: { kind: "object", className: RUNTIME_EMITTER_CLASS },
         loc,
       };

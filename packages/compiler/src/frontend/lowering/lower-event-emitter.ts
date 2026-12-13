@@ -1701,6 +1701,29 @@ export function lowerDynamicEmitterOn(
 
 /** A listener argument: lowered, checked void-returning, and its
  * parameters checked as a typeEquals PREFIX of the event tuple. */
+/** A listener whose own result may reject (a promise or a thenable): the
+ * contextual `(...args) => void` slot keeps the value so the capture path
+ * can observe it. */
+function listenerKeepsValue(lowerer: Lowerer, node: ts.Expression): boolean {
+  if (!ts.isArrowFunction(node) && !ts.isFunctionExpression(node)) return false;
+  let ret: IrType | null;
+  if (ts.isBlock(node.body)) {
+    const sig = lowerer.checker.getSignatureFromDeclaration(node);
+    if (sig === undefined) return false;
+    ret = lowerer.mapTypeOf(lowerer.checker.getReturnTypeOfSignature(sig));
+  } else {
+    ret = lowerer.mapTypeOf(lowerer.checker.getTypeAtLocation(node.body));
+  }
+  if (ret === null) return false;
+  return (
+    ret.kind === "promise" ||
+    ret.kind === "record" ||
+    ret.kind === "object" ||
+    ret.kind === "array" ||
+    ret.kind === "dyn"
+  );
+}
+
 function lowerListenerArg(
   lowerer: Lowerer,
   member: string,
@@ -1733,6 +1756,8 @@ function lowerListenerArg(
       }
     }
   }
+  const keepsValue = listenerKeepsValue(lowerer, node);
+  if (keepsValue) lowerer.emitterListenerValues.add(node);
   const cb = lowerer.lowerExpr(node);
   if (cb.type.kind !== "func") {
     lowerer.noLowering(`'${member}' with a non-function listener`, node);
@@ -2173,6 +2198,7 @@ export function lowerEmitterMethodCall(
         : [receiver, nameKey, cb],
       type: receiver.type,
       loc,
+      ...(registering ? { captureTuple: tuple } : {}),
       ...(registering && listenerReadsThis(lowerer, args[1]!) ? { bindsThis: true as const } : {}),
     };
   }

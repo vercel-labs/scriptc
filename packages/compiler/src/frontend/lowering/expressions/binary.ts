@@ -2171,6 +2171,53 @@ export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr
         }
       }
     }
+    if (
+      op === ts.SyntaxKind.EqualsToken &&
+      ts.isPropertyAccessExpression(expr.left) &&
+      !expr.left.questionDotToken &&
+      expr.left.name.text === "captureRejections"
+    ) {
+      const bi = lowerer.builtinMemberOf(expr.left);
+      if (bi && bi.module === "events" && bi.member === "captureRejections") {
+        const rhs = lowerer.lowerExpr(expr.right);
+        if (rhs.type.kind === "dyn" || rhs.kind === "unitLit" || lowerer.dynConvertible(rhs.type)) {
+          const valTmp = lowerer.declareHiddenLocal("%setVal", rhs.type);
+          const valRef = (): IrExpr => ({
+            kind: "varRef",
+            localId: valTmp.id,
+            type: rhs.type,
+            loc,
+          });
+          const dynVal: IrExpr =
+            rhs.type.kind === "dyn"
+              ? valRef()
+              : { kind: "dynFrom", value: valRef(), type: DYN, loc };
+          return {
+            kind: "seqExpr",
+            stmts: [
+              { kind: "varDecl", localId: valTmp.id, init: rhs, loc },
+              {
+                kind: "exprStmt",
+                expr: {
+                  kind: "libCall",
+                  fn: "emitter.setCaptureChk",
+                  args: [
+                    dynVal,
+                    { kind: "strLit", value: "EventEmitter.captureRejections", type: STRING, loc },
+                  ],
+                  type: VOID,
+                  loc,
+                },
+                loc,
+              },
+            ],
+            result: valRef(),
+            type: rhs.type,
+            loc,
+          };
+        }
+      }
+    }
     // Member targets whose storage IS a module global — namespace
     // members (`N.x`): the same assignExpr, since the "member" is a
     // variable. Expando function members (`Foo.baz`) are callable-member

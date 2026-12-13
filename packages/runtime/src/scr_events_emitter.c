@@ -199,6 +199,8 @@ struct ScrEeReg {
    * emitter. The owner keeps the borrowed context alive with the emitter. */
   void (*observe)(void *context, const ScrStr *name, bool present);
   void *observer_context;
+  bool capture;
+  const ScrDynTypedRefRecipe *recipe;
 };
 
 /* The vtable of BARE `new EventEmitter()` instances; the emitted main()
@@ -500,7 +502,9 @@ ScrStr *scr_emitter_class_name(const ScrEmitter *em) {
  * already zeroed reg and stamped the concrete class's display name, so
  * construction has nothing left to do — the call exists so the super()
  * statement lowers to a real site (and may grow options later). */
-void scr_emitter_init(void *obj) { (void)obj; }
+static void scr_ee_capture_init(ScrEmitter *em, const ScrDynTypedRefRecipe *recipe,
+                                const ScrDyn *options);
+void scr_emitter_init(void *obj) { scr_ee_capture_init(obj, NULL, NULL); }
 
 ScrEmitter *scr_emitter_retain(ScrEmitter *em) {
   if (em && em->rc != SIZE_MAX) {
@@ -516,6 +520,101 @@ void scr_emitter_release(ScrEmitter *em) {
 
 void *scr_emitter_retain_v(void *em) { return scr_emitter_retain(em); }
 void scr_emitter_release_v(void *em) { scr_emitter_release(em); }
+
+SCR_TL bool scr_emitter_capture_default = false;
+
+bool scr_emitter_capture_get(void) { return scr_emitter_capture_default; }
+
+void scr_emitter_capture_set_chk(const ScrDyn *value, const ScrStr *name) {
+  if (value->kind == SCR_DYN_BOOL) {
+    scr_emitter_capture_default = value->v.b;
+    return;
+  }
+  scr_dyn_prop_type_fail(name->data, "of type boolean", value);
+}
+
+static bool scr_ee_object_like(const ScrDyn *value) {
+  switch (value->kind) {
+  case SCR_DYN_OBJ:
+  case SCR_DYN_ARR:
+  case SCR_DYN_FUNC:
+  case SCR_DYN_PROXY:
+  case SCR_DYN_TYPED_REF:
+  case SCR_DYN_PROMISE:
+  case SCR_DYN_HANDLE:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static ScrDyn *scr_ee_read_member(const ScrDyn *value, const char *name, size_t len) {
+  if (!scr_ee_object_like(value)) return scr_dyn_retain(scr_dyn_undefined());
+  ScrStr *text = scr_str_new(name, len);
+  ScrDyn *key = scr_dyn_new_str(text);
+  scr_str_release(text);
+  ScrDyn *read = scr_dyn_reflect_get((ScrDyn *)value, key, (ScrDyn *)value);
+  scr_dyn_release(key);
+  if (!read && !scr_exc_pending()) read = scr_dyn_retain(scr_dyn_undefined());
+  return read;
+}
+
+static bool scr_ee_capture_option(const ScrDyn *options, bool *asked) {
+  *asked = false;
+  if (!options || options->kind == SCR_DYN_UNDEF || options->kind == SCR_DYN_NULL) return false;
+  ScrDyn *first = scr_ee_read_member(options, "captureRejections",
+                                     sizeof "captureRejections" - 1);
+  if (!first) return false;
+  bool truthy = scr_dyn_truthy(first);
+  scr_dyn_release(first);
+  if (!truthy) return false;
+  *asked = true;
+  ScrDyn *second = scr_ee_read_member(options, "captureRejections",
+                                      sizeof "captureRejections" - 1);
+  if (!second) return false;
+  if (second->kind != SCR_DYN_BOOL) {
+    scr_dyn_prop_type_fail("options.captureRejections", "of type boolean", second);
+    scr_dyn_release(second);
+    return false;
+  }
+  scr_dyn_release(second);
+  ScrDyn *third = scr_ee_read_member(options, "captureRejections",
+                                     sizeof "captureRejections" - 1);
+  if (!third) return false;
+  bool on = scr_dyn_truthy(third);
+  scr_dyn_release(third);
+  return on;
+}
+
+static void scr_ee_capture_init(ScrEmitter *em, const ScrDynTypedRefRecipe *recipe,
+                                const ScrDyn *options) {
+  bool asked = false;
+  bool on = scr_ee_capture_option(options, &asked);
+  if (scr_exc_pending()) return;
+  if (!asked) on = scr_emitter_capture_default;
+  if (!on && !recipe) return;
+  ScrEeReg *reg = scr_ee_reg_ensure(em);
+  if (on) reg->capture = true;
+  reg->recipe = recipe;
+}
+
+ScrEmitter *scr_emitter_new_opts(const ScrDynTypedRefRecipe *recipe, const ScrDyn *options) {
+  ScrEmitter *em = scr_emitter_new();
+  scr_ee_capture_init(em, recipe, options);
+  if (scr_exc_pending()) {
+    scr_emitter_release(em);
+    return NULL;
+  }
+  return em;
+}
+
+void scr_emitter_init_opts(void *obj, const ScrDynTypedRefRecipe *recipe, const ScrDyn *options) {
+  scr_ee_capture_init(obj, recipe, options);
+}
+
+bool scr_emitter_capture_armed(const ScrEmitter *em) {
+  return em && em->reg && em->reg->capture;
+}
 
 /* ── the meta events ('newListener' / 'removeListener') ──────────────── */
 
@@ -1572,6 +1671,17 @@ struct ScrEeMessage {
 static bool scr_ee_emit_carried_core(ScrEmitter *em, ScrStr *name, va_list *ap_template,
                                      ScrDyn *const *flex_args, size_t flex_argc);
 
+static ScrDyn *scr_ee_capture_argv(ScrStr *name, ScrDyn *const *args, size_t argc) {
+  ScrDyn *argv = scr_dyn_new_arr();
+  ScrDyn *name_value = scr_str_is_symbol_key(name)
+                           ? scr_ee_sym_box(scr_str_symbol_key_sym(name))
+                           : scr_dyn_new_str(name);
+  scr_dyn_arr_push(argv, name_value);
+  for (size_t i = 0; i < argc; i++)
+    scr_dyn_arr_push(argv, scr_dyn_retain(args[i] ? args[i] : scr_dyn_undefined()));
+  return argv;
+}
+
 /* The dispatch pass, compiled once per value of `checked_first` (the two
  * functions below). `checked_first` is the emit of a value that the typed
  * tuple only stands for (scr_emitter_emit_error_carried): a typed listener
@@ -1587,6 +1697,7 @@ static inline __attribute__((always_inline)) bool scr_ee_emit_pass(
   }
   ScrEeBucket *b = em->reg ? scr_ee_bucket_of(em->reg, name) : NULL;
   if (!b || b->n == 0) return false;
+  const bool armed = em->reg != NULL && em->reg->capture;
   size_t n = b->n;
   /* Most events have a listener or two: their snapshot stays on the stack. */
   ScrEeEntry *small[4];
@@ -1646,7 +1757,12 @@ static inline __attribute__((always_inline)) bool scr_ee_emit_pass(
     if (e->recv) scr_dyn_this_push_typed(em, e->recv);
     if (flex_args && e->flex_invoke) {
       ScrDyn *answer = e->flex_invoke(e->flex_cb, flex_args, flex_argc);
-      scr_dyn_release(answer); /* EventEmitter ignores callback results. */
+      if (armed && answer) {
+        ScrDyn *argv = scr_ee_capture_argv(name, flex_args, flex_argc);
+        scr_emitter_capture(em, argv, answer);
+      } else {
+        scr_dyn_release(answer); /* EventEmitter ignores callback results. */
+      }
     } else if (ap_template && e->inv && !(checked_first && e->fallback_invoke)) {
       va_list ap;
       va_copy(ap, *ap_template);
@@ -1658,7 +1774,12 @@ static inline __attribute__((always_inline)) bool scr_ee_emit_pass(
        * arguments to its parameters (the checked conversion throws when
        * they do not), so the listener runs as it does in Node. */
       ScrDyn *answer = e->fallback_invoke(e->orig, flex_args, flex_argc);
-      scr_dyn_release(answer); /* EventEmitter ignores callback results. */
+      if (armed && answer) {
+        ScrDyn *argv = scr_ee_capture_argv(name, flex_args, flex_argc);
+        scr_emitter_capture(em, argv, answer);
+      } else {
+        scr_dyn_release(answer); /* EventEmitter ignores callback results. */
+      }
     } else {
       scr_ee_listener_mismatch(name, ap_template != NULL);
     }
@@ -2033,6 +2154,204 @@ bool scr_emitter_emit_any(ScrEmitter *em, ScrStr *name, ScrDyn *const *args, siz
     }
   }
   return scr_ee_emit_core(em, name, NULL, args ? args : scr_ee_no_args, argc, NULL);
+}
+
+static SCR_TL ScrDyn *scr_ee_rejection_symbol;
+
+static void scr_ee_rejection_symbol_teardown(void) {
+  scr_dyn_release(scr_ee_rejection_symbol);
+  scr_ee_rejection_symbol = NULL;
+}
+
+static ScrDyn *scr_ee_rejection_symbol_value(void) {
+  static SCR_TL bool registered;
+  if (!scr_ee_rejection_symbol) {
+    if (!scr_sym_event_ops) return NULL;
+    if (!registered) {
+      registered = true;
+      scr_atexit(scr_ee_rejection_symbol_teardown);
+    }
+    ScrStr *key = scr_str_new("nodejs.rejection", sizeof "nodejs.rejection" - 1);
+    ScrSym *symbol = scr_sym_event_ops->registry(key);
+    scr_str_release(key);
+    scr_ee_rejection_symbol = scr_sym_event_ops->box(symbol);
+    scr_sym_event_ops->release(symbol);
+  }
+  return scr_ee_rejection_symbol;
+}
+
+static ScrClosure *scr_ee_capture_new(ScrEmitter *em, ScrDyn *argv, ScrDyn *reason, void *fn) {
+  ScrClosure *c = scr_closure_new(fn, 3);
+  c->caps[0] = scr_box_new_obj(&scr_emitter_retain_v, &scr_emitter_release_v, &scr_emitter_trace);
+  scr_box_set_ref(c->caps[0], scr_emitter_retain(em));
+  c->caps[1] = scr_box_new_obj(&scr_dyn_retain_v, &scr_dyn_release_v, &scr_dyn_trace_v);
+  scr_box_set_ref(c->caps[1], argv);
+  c->caps[2] = scr_box_new_obj(&scr_dyn_retain_v, &scr_dyn_release_v, &scr_dyn_trace_v);
+  scr_box_set_ref(c->caps[2], reason ? reason : scr_dyn_retain(scr_dyn_undefined()));
+  return c;
+}
+
+static void scr_ee_capture_error(ScrEmitter *em, ScrDyn *reason) {
+  bool prev = em->reg ? em->reg->capture : false;
+  if (em->reg) em->reg->capture = false;
+  ScrStr *name = scr_str_new("error", 5);
+  ScrDyn *args[1] = {reason};
+  scr_emitter_emit_any(em, name, args, 1);
+  scr_str_release(name);
+  if (em->reg) em->reg->capture = prev;
+}
+
+static void scr_ee_capture_emit_error(ScrEmitter *em, ScrDyn *reason) {
+  ScrStr *name = scr_str_new("error", 5);
+  ScrDyn *args[1] = {reason};
+  scr_emitter_emit_any(em, name, args, 1);
+  scr_str_release(name);
+}
+
+static void scr_ee_capture_dispatch(ScrEmitter *em, ScrDyn *reason, ScrDyn *argv) {
+  const ScrDynTypedRefRecipe *recipe = em->reg ? em->reg->recipe : NULL;
+  ScrDyn *view = recipe ? scr_dyn_typed_box(em, recipe) : NULL;
+  ScrDyn *symbol = view ? scr_ee_rejection_symbol_value() : NULL;
+  ScrDyn *handler = symbol ? scr_dyn_symbol_key_get(view, symbol, true) : NULL;
+  if (handler && !scr_exc_pending() && scr_dyn_is_callable(handler)) {
+    size_t n = (size_t)scr_dyn_arr_len(argv) + 1;
+    ScrDyn **call = malloc(n * sizeof *call);
+    if (!call) scr_ee_oom();
+    call[0] = reason;
+    for (size_t i = 1; i < n; i++) call[i] = scr_dyn_index_get(argv, (double)(i - 1));
+    scr_dyn_this_push_dyn(view);
+    ScrDyn *result = scr_dyn_call(handler, call, n, "rejection");
+    scr_dyn_this_pop();
+    if (result) scr_dyn_release(result);
+    for (size_t i = 1; i < n; i++)
+      if (call[i]) scr_dyn_release(call[i]);
+    free(call);
+  } else if (!scr_exc_pending()) {
+    scr_ee_capture_error(em, reason);
+  }
+  scr_dyn_release(handler);
+  scr_dyn_release(view);
+}
+
+static void scr_ee_capture_job(ScrClosure *cb) {
+  ScrEmitter *em = scr_box_get_ref(cb->caps[0]);
+  ScrDyn *argv = scr_box_get_ref(cb->caps[1]);
+  ScrDyn *reason = scr_box_get_ref(cb->caps[2]);
+  if (em && argv && reason) scr_ee_capture_dispatch(em, reason, argv);
+  scr_emitter_release(em);
+  scr_dyn_release(argv);
+  scr_dyn_release(reason);
+}
+
+static ScrDyn *scr_ee_capture_reject(ScrClosure *cb, ScrDyn *const *args, size_t argc) {
+  ScrEmitter *em = scr_box_get_ref(cb->caps[0]);
+  ScrDyn *argv = scr_box_get_ref(cb->caps[1]);
+  if (em && argv) {
+    ScrDyn *reason = argc ? scr_dyn_retain(args[0]) : scr_dyn_retain(scr_dyn_undefined());
+    scr_next_tick(scr_ee_capture_new(em, argv, reason, (void *)&scr_ee_capture_job));
+  } else {
+    scr_dyn_release(argv);
+  }
+  scr_emitter_release(em);
+  return scr_dyn_retain(scr_dyn_undefined());
+}
+
+void scr_emitter_capture(ScrEmitter *em, ScrDyn *argv, ScrDyn *result) {
+  if (!scr_emitter_capture_armed(em) || !result || result->kind == SCR_DYN_UNDEF ||
+      result->kind == SCR_DYN_NULL) {
+    scr_dyn_release(argv);
+    scr_dyn_release(result);
+    return;
+  }
+  if (result->kind == SCR_DYN_PROMISE) {
+    scr_emitter_capture_promise(em, argv, scr_promise_retain(result->v.promise));
+    scr_dyn_release(result);
+    return;
+  }
+  ScrDyn *then = scr_ee_read_member(result, "then", 4);
+  if (!then) {
+    if (scr_exc_pending()) {
+      ScrCaught *caught = scr_exc_take();
+      ScrDyn *thrown = scr_caught_to_dyn(caught);
+      scr_caught_release(caught);
+      scr_ee_capture_emit_error(em, thrown);
+      scr_dyn_release(thrown);
+    }
+    scr_dyn_release(argv);
+    scr_dyn_release(result);
+    return;
+  }
+  if (scr_dyn_is_callable(then)) {
+    ScrClosure *held = scr_ee_capture_new(em, argv, NULL, NULL);
+    ScrDyn *reject =
+        scr_dyn_new_func(scr_closure_retain(held), scr_ee_capture_reject, 1, "events", "reject");
+    ScrDyn *call[2] = {scr_dyn_undefined(), reject};
+    scr_dyn_this_push_dyn(result);
+    ScrDyn *answered = scr_dyn_call(then, call, 2, "then");
+    scr_dyn_this_pop();
+    if (answered) scr_dyn_release(answered);
+    if (scr_exc_pending()) {
+      ScrCaught *caught = scr_exc_take();
+      ScrDyn *thrown = scr_caught_to_dyn(caught);
+      scr_caught_release(caught);
+      scr_ee_capture_emit_error(em, thrown);
+      scr_dyn_release(thrown);
+    }
+    scr_dyn_release(reject);
+    scr_closure_release(held);
+  } else {
+    scr_dyn_release(argv);
+  }
+  scr_dyn_release(then);
+  scr_dyn_release(result);
+}
+
+static void scr_ee_capture_react(void *ctx, ScrPromise *settled) {
+  ScrClosure *held = ctx;
+  scr_promise_settled_now(settled);
+  if (!scr_exc_pending()) return;
+  ScrCaught *caught = scr_exc_take();
+  ScrDyn *reason = scr_caught_to_dyn(caught);
+  scr_caught_release(caught);
+  ScrEmitter *em = scr_box_get_ref(held->caps[0]);
+  ScrDyn *argv = scr_box_get_ref(held->caps[1]);
+  if (em && argv) {
+    scr_next_tick(scr_ee_capture_new(em, argv, reason, (void *)&scr_ee_capture_job));
+  } else {
+    scr_dyn_release(argv);
+    scr_dyn_release(reason);
+  }
+  scr_emitter_release(em);
+}
+
+static void scr_ee_capture_react_drop(void *ctx) { scr_closure_release(ctx); }
+
+static const ScrPromiseReaction scr_ee_capture_reaction = {scr_ee_capture_react,
+                                                           scr_ee_capture_react_drop};
+
+void scr_emitter_capture_promise(ScrEmitter *em, ScrDyn *argv, ScrPromise *promise) {
+  if (!scr_emitter_capture_armed(em) || !promise) {
+    scr_dyn_release(argv);
+    scr_promise_release(promise);
+    return;
+  }
+  scr_promise_react(promise, &scr_ee_capture_reaction, scr_ee_capture_new(em, argv, NULL, NULL));
+  scr_promise_release(promise);
+}
+
+ScrClosure *scr_emitter_capture_wrap(ScrEmitter *em, ScrStr *name, ScrClosure *adapter) {
+  ScrClosure *wrapper = scr_closure_new(adapter->fn, 3);
+  wrapper->caps[0] = adapter->caps[0];
+  adapter->caps[0] = NULL;
+  wrapper->caps[1] =
+      scr_box_new_obj(&scr_emitter_retain_v, &scr_emitter_release_v, &scr_emitter_trace);
+  scr_box_set_ref(wrapper->caps[1], scr_emitter_retain(em));
+  ScrDyn *name_value = scr_str_is_symbol_key(name) ? scr_ee_sym_box(scr_str_symbol_key_sym(name))
+                                                   : scr_dyn_new_str(name);
+  wrapper->caps[2] = scr_box_new_obj(&scr_dyn_retain_v, &scr_dyn_release_v, &scr_dyn_trace_v);
+  scr_box_set_ref(wrapper->caps[2], name_value);
+  scr_closure_release(adapter);
+  return wrapper;
 }
 
 /* Handle event registries use checked callbacks for every tuple, including

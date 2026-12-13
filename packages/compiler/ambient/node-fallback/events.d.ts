@@ -11,8 +11,10 @@ declare module "events" {
    * The map stays unconstrained here — the members below are the untyped
    * `...args: any[]` surface either way. */
   class EventEmitter<EventMap = Record<string, any[]>> {
-    constructor();
+    constructor(opts?: { captureRejections?: boolean });
     static defaultMaxListeners: number;
+    /* The default every new emitter copies (Node's prototype kCapture). */
+    static captureRejections: boolean;
     /* Listeners registered under this symbol observe 'error' emits first
      * (an emit with no 'error' listener still throws). */
     static readonly errorMonitor: unique symbol;

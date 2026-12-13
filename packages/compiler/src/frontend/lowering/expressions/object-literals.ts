@@ -4164,16 +4164,24 @@ function classOwnEnumerableFieldNames(
  * required field is guaranteed only when the literal itself writes it, a
  * class spread copies it as an own enumerable field, or a record spread
  * carries it as a non-absent field. Without that guarantee the conversion
- * would throw where Node's spread leaves the property absent. */
+ * would throw where Node's spread leaves the property absent.
+ *
+ * A class field is returned only when no other contributor supplies that
+ * field: `group` ties the entries of one literal together, so a check can
+ * tell that a field another spread or an explicit property also writes
+ * survives one class's non-enumerable field. */
 function dynSpreadClassGuarantees(
   lowerer: Lowerer,
   expr: ts.ObjectLiteralExpression,
   type: IrType & { kind: "record" },
-): { className: string; field: string; loc: SrcLoc }[] | null {
+): { className: string; field: string; loc: SrcLoc; group: string }[] | null {
   const shape = lowerer.shapes.get(type.shapeId);
   if (!shape) return null;
+  const literalLoc = locOf(expr);
+  const group = `${literalLoc.file}:${literalLoc.start}`;
   const names = new Set<string>();
-  const classFields: { className: string; field: string; loc: SrcLoc }[] = [];
+  const otherNames = new Set<string>();
+  const classFields: { className: string; field: string; loc: SrcLoc; group: string }[] = [];
   for (const prop of expr.properties.nodes) {
     if (ts.isSpreadAssignment(prop)) {
       const source = spreadSourceNode(lowerer, prop.expression);
@@ -4184,14 +4192,16 @@ function dynSpreadClassGuarantees(
         if (!classViewAvailable(lowerer, mapped)) return null;
         for (const field of classOwnEnumerableFieldNames(lowerer, mapped)) {
           names.add(field);
-          classFields.push({ className: mapped.className, field, loc: locOf(prop) });
+          classFields.push({ className: mapped.className, field, loc: locOf(prop), group });
         }
       } else if (mapped?.kind === "record") {
         for (const field of lowerer.shapes.get(mapped.shapeId)?.fields ?? [])
           if (
             !(field.type.kind === "union" && lowerer.armTag(field.type.unionId, UNDEFINED_T) >= 0)
-          )
+          ) {
             names.add(field.name);
+            otherNames.add(field.name);
+          }
       }
       continue;
     }
@@ -4211,14 +4221,17 @@ function dynSpreadClassGuarantees(
       )
         continue;
       names.add(propNameText(lowerer, name));
+      otherNames.add(propNameText(lowerer, name));
     }
   }
-  const loc = locOf(expr);
   const required = shape.fields.filter(
-    (field) => lowerer.absentFieldValue(field, loc) === null && field.type.kind !== "dyn",
+    (field) => lowerer.absentFieldValue(field, literalLoc) === null && field.type.kind !== "dyn",
   );
   if (!required.every((field) => names.has(field.name))) return null;
-  return classFields.filter((guarantee) => required.some((f) => f.name === guarantee.field));
+  return classFields.filter(
+    (guarantee) =>
+      required.some((f) => f.name === guarantee.field) && !otherNames.has(guarantee.field),
+  );
 }
 
 /** The syntax fence for a conditional spread no lowering expresses. Fired
@@ -4260,7 +4273,7 @@ function dynSpreadLiteral(
       lowerer.mapTypeOf(lowerer.typeOf(spreadSourceNode(lowerer, prop.expression)))?.kind ===
         "object",
   );
-  let guarantees: { className: string; field: string; loc: SrcLoc }[] = [];
+  let guarantees: { className: string; field: string; loc: SrcLoc; group: string }[] = [];
   if (classSpread) {
     const covered = dynSpreadClassGuarantees(lowerer, expr, type);
     if (covered === null) return null;
@@ -4279,7 +4292,7 @@ function dynSpreadLiteral(
   // the build when the final class layout gives it an attribute slot.
   for (const guarantee of guarantees)
     lowerer.spreadFieldGuarantees.set(
-      `${guarantee.loc.file}:${guarantee.loc.start}:${guarantee.field}`,
+      `${guarantee.group}:${guarantee.field}:${guarantee.className}`,
       guarantee,
     );
   // The target is a declared record, so a conditional source's arm has the

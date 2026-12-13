@@ -89,6 +89,17 @@ console.log(b);
   );
 });
 
+test("a field another contributor supplies survives a non-enumerable class field", async () => {
+  const result = await compileSource(`
+class A { x = 1; }
+const a = new A();
+Object.defineProperty(a, "x", { enumerable: false });
+const b = { ...a, x: 2 };
+console.log(b.x);
+`);
+  expect(diagnostics(result)).toEqual([]);
+});
+
 test("Object.keys of an error compiles", async () => {
   const result = await compileSource(`
 const err = new Error("boom");

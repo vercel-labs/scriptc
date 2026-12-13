@@ -6534,12 +6534,13 @@ export class Lowerer {
   classLayoutChanges = 0;
   unitRegistrations = 0;
   /** Class fields a spread's required-field guarantee counted on, by source
-   * position and field name: Object.defineProperty can make one
+   * position, field name and class: Object.defineProperty can make one
    * non-enumerable later in lowering, and checkSpreadFieldGuarantees refuses
-   * the build then. */
+   * the build then unless another class spread of the same literal still
+   * supplies the field. */
   readonly spreadFieldGuarantees = new Map<
     string,
-    { className: string; field: string; loc: SrcLoc }
+    { className: string; field: string; loc: SrcLoc; group: string }
   >();
 
   classCanBeConstructed(info: ClassInfo): boolean {

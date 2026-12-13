@@ -532,15 +532,28 @@ export function guardClassAttributeWrites(
 /** Refuses a class spread whose required-field guarantee counted on a field
  * that Object.defineProperty can make non-enumerable: the copy would drop the
  * key, and the checked conversion would throw where Node's spread leaves the
- * property absent. Runs after lowering, when every attribute slot is known. */
+ * property absent. One literal's guarantees for a field are judged together:
+ * another spread of the literal that still copies the field keeps it
+ * present. Runs after lowering, when every attribute slot is known. */
 export function checkSpreadFieldGuarantees(lowerer: Lowerer): void {
+  const byField = new Map<string, { className: string; field: string; loc: SrcLoc }[]>();
   for (const guarantee of lowerer.spreadFieldGuarantees.values()) {
-    const info = lowerer.classes.get(guarantee.className);
-    if (!info?.fields.has(classFieldAttributesName(guarantee.field))) continue;
+    const key = `${guarantee.group}:${guarantee.field}`;
+    const entries = byField.get(key) ?? [];
+    entries.push(guarantee);
+    byField.set(key, entries);
+  }
+  for (const entries of byField.values()) {
+    const first = entries[0]!;
+    const stillCopied = entries.some(
+      (entry) =>
+        !lowerer.classes.get(entry.className)?.fields.has(classFieldAttributesName(entry.field)),
+    );
+    if (stillCopied) continue;
     lowerer.pushDiag({
       code: "SC1090",
-      message: `object spread of '${lowerer.fmt({ kind: "object", className: guarantee.className })}' sources where '${guarantee.field}' may not stay enumerable (Object.defineProperty changes the field's attributes, so the copy can lack a field the target requires)`,
-      loc: guarantee.loc,
+      message: `object spread of '${lowerer.fmt({ kind: "object", className: first.className })}' sources where '${first.field}' may not stay enumerable (Object.defineProperty changes the field's attributes, so the copy can lack a field the target requires)`,
+      loc: first.loc,
     });
   }
 }

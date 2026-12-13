@@ -23,6 +23,11 @@ console.log(
 );
 console.log(typeof WebAssembly["Memory.prototype.grow"], WebAssembly["Memory.prototype.grow"]);
 console.log(typeof WebAssembly["Memory"]["prototype"]["grow"]);
+console.log(
+  WebAssembly["compile"] === WebAssembly.compile,
+  WebAssembly["instantiate"] === WebAssembly.instantiate,
+  WebAssembly["validate"] === WebAssembly.validate,
+);
 console.log(grow.call(memory, 1), memory.buffer.byteLength);
 console.log(tableGrow.call(table, 2), table.length);
 set.call(table, 0, "held");

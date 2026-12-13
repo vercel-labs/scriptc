@@ -423,6 +423,7 @@ bool parseGlobal(StringRef Line, Symbol &S) {
   StringRef Cursor = Rest;
   std::string Qualifiers;
   StringRef Keyword;
+  bool ThreadLocal = false;
   while (true) {
     if (Cursor.consume_front("global ")) {
       Keyword = "global";
@@ -445,6 +446,7 @@ bool parseGlobal(StringRef Line, Symbol &S) {
       Qualifiers += ' ';
     } else if (Token.starts_with("thread_local") ||
                Token.starts_with("addrspace(")) {
+      ThreadLocal = ThreadLocal || Token.starts_with("thread_local");
       Qualifiers += Token;
       Qualifiers += ' ';
     } else if (Token != "unnamed_addr" && Token != "local_unnamed_addr" &&
@@ -469,7 +471,14 @@ bool parseGlobal(StringRef Line, Symbol &S) {
   }
   if (TypeEnd == StringRef::npos)
     return false;
-  S.Declaration = (Twine("@") + S.Name + " = external " + (S.Local ? "hidden " : "") +
+  // A hidden thread-local declaration that no surviving use references
+  // degenerates in the assembler to a typeless undefined symbol, which the
+  // linker refuses against the hidden thread-local definition in another
+  // partition. Default visibility binds to the same hidden definition
+  // without that failure mode, so thread-local declarations omit the hidden
+  // promotion other internal symbols carry.
+  bool Hidden = S.Local && !ThreadLocal;
+  S.Declaration = (Twine("@") + S.Name + " = external " + (Hidden ? "hidden " : "") +
                    Qualifiers + Keyword + " " + Cursor.take_front(TypeEnd))
                       .str();
   if (S.Local)

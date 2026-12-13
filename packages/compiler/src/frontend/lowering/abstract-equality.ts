@@ -54,6 +54,31 @@ const PRIMITIVE_KINDS: ReadonlySet<IrType["kind"]> = new Set([
   "symbol",
 ]);
 
+const LOOSE_OBJECT_KINDS: ReadonlySet<IrType["kind"]> = new Set([
+  "array",
+  "bytes",
+  "map",
+  "set",
+  "object",
+  "record",
+  "promise",
+  "classval",
+  "moduleNs",
+  "date",
+  "regex",
+  "url",
+]);
+
+/** Object-to-primitive comparison: the object converts through its
+ * [Symbol.toPrimitive], valueOf or toString, which only the checked-dynamic
+ * equality engine can run, so both operands cross that boundary. */
+function objectPrimitivePair(left: IrType, right: IrType): boolean {
+  return (
+    (LOOSE_OBJECT_KINDS.has(left.kind) && PRIMITIVE_KINDS.has(right.kind)) ||
+    (PRIMITIVE_KINDS.has(left.kind) && LOOSE_OBJECT_KINDS.has(right.kind))
+  );
+}
+
 function supportsPair(lowerer: Lowerer, left: IrType, right: IrType): boolean {
   if (left.kind === "union") {
     const def = lowerer.unions.get(left.unionId);
@@ -341,6 +366,20 @@ export function lowerAbstractEquality(
           : { kind: "bin", op: negated ? "!==" : "===", left: a, right: b, type: BOOL, loc };
       return { kind: "seqExpr", stmts, result, type: BOOL, loc };
     }
+  }
+  if (
+    objectPrimitivePair(left.type, right.type) &&
+    lowerer.dynConvertible(left.type) &&
+    lowerer.dynConvertible(right.type)
+  ) {
+    const result: IrExpr = {
+      kind: "libCall",
+      fn: "dyn.abstractEq",
+      args: [lowerer.coerceToExpected(left, DYN), lowerer.coerceToExpected(right, DYN)],
+      type: BOOL,
+      loc,
+    };
+    return negated ? { kind: "unary", op: "!", operand: result, type: BOOL, loc } : result;
   }
   if (!supportsPair(lowerer, left.type, right.type)) return null;
   if (left.kind === "strLit" && right.kind === "strLit") {

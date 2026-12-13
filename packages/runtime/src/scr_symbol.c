@@ -563,6 +563,12 @@ ScrDyn *scr_dyn_using_method(const ScrDyn *value, bool async) {
   return record;
 }
 
+/* Whether `method` is the record of a value's [Symbol.dispose], taken because
+ * the value has no [Symbol.asyncDispose]. */
+bool scr_dyn_using_sync_fallback(const ScrDyn *method) {
+  return method->kind == SCR_DYN_ARR && method->v.arr.items[1]->v.b;
+}
+
 ScrDyn *scr_dyn_using_dispose(const ScrDyn *method, const ScrDyn *value) {
   if (method->kind == SCR_DYN_UNDEF) return scr_dyn_retain(scr_dyn_undefined());
   bool sync_fallback = false;
@@ -669,7 +675,7 @@ static void scr_ds_push(ScrDisposableStack *s, ScrDyn *value, ScrDyn *method, un
 
 /* V8's rendering of a value in a TypeError: primitives by ToString,
  * arrays as [object Array], other objects as #<Constructor>. */
-static void scr_ds_put_value(ScrJsonBuf *b, const ScrDyn *value) {
+void scr_ds_put_value(ScrJsonBuf *b, const ScrDyn *value) {
   switch (value->kind) {
   case SCR_DYN_UNDEF: scr_jb_puts(b, "undefined"); return;
   case SCR_DYN_NULL: scr_jb_puts(b, "null"); return;

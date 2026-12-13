@@ -8510,14 +8510,6 @@ ScrDyn *scr_dyn_index_get(const ScrDyn *d, double index) {
 }
 
 ScrDyn *scr_dyn_string_index_get(const ScrDyn *d, double index) {
-  /* A proven-ASCII string's unit at an index is its byte there, and every
-   * one-byte ASCII string is the immortal static whose box is shared
-   * (scr_dyn_new_str): no character string is made or released. */
-  const ScrStr *s = d->v.str;
-  if (s->ascii) {
-    if (!(index >= 0 && index < (double)s->len) || trunc(index) != index) return NULL;
-    return scr_dyn_new_str(scr_str_ascii_char((unsigned char)s->data[(size_t)index]));
-  }
   if (!(index >= 0 && index < scr_str_utf16_len(d->v.str)) || trunc(index) != index) return NULL;
   ScrStr *character = scr_str_char_at(d->v.str, index);
   ScrDyn *out = scr_dyn_new_str(character);
@@ -11813,6 +11805,7 @@ ScrDyn *scr_dyn_new_handle(void *h, ScrDynHandleTag tag) {
       tag == SCR_DYNH_CLOSE_EVENT || tag == SCR_DYNH_WEAK_MAP ||
       tag == SCR_DYNH_WEAK_SET ||
       tag == SCR_DYNH_WORKER || tag == SCR_DYNH_MESSAGE_PORT || tag == SCR_DYNH_DISPOSABLE_STACK ||
+      tag == SCR_DYNH_ASYNC_DISPOSABLE_STACK ||
       tag == SCR_DYNH_ASYNC_HOOK ||
       tag == SCR_DYNH_ASYNC_RESOURCE ||
       /* node:sqlite objects are collector nodes: their traces reach the

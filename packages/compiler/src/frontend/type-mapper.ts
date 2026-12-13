@@ -3926,6 +3926,7 @@ const FETCH_HOST_OBJECT_TYPE_SET: ReadonlySet<string> = new Set(FETCH_HOST_OBJEC
 const DOM_CHECKED_DYN_TYPE_SET: ReadonlySet<string> = new Set(DOM_CHECKED_DYN_TYPES);
 const STDLIB_DYN_HOST_OBJECT_NAMES: ReadonlySet<string> = new Set([
   "ArrayBuffer",
+  "AsyncDisposableStack",
   "BlockList",
   "BoundSocket",
   "Console",
@@ -5623,9 +5624,9 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
   ) {
     return F64;
   }
-  // Only AsyncLocalStorage instances have numeric store IDs. The constructor
-  // shares their symbol, but a read of `typeof AsyncLocalStorage` can be a
-  // probe for an absent global and must not check the value as a number.
+  // async_hooks.AsyncLocalStorage: the store value is an f64 handle into
+  // the runtime's store id space (the Channel story — stores are
+  // process-lived; contexts ride the fiber machinery).
   if (
     psym !== undefined &&
     psymName === "AsyncLocalStorage" &&
@@ -5636,7 +5637,7 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
         isDeclaredInAmbientModule(d, "async_hooks"),
     )
   ) {
-    return checker.getConstructSignatures(widened).length === 0 ? F64 : null;
+    return F64;
   }
   // async_hooks.AsyncHook: a checked-dynamic handle over the runtime's hook
   // registry, so the value's lifetime is the program's last reference to it
@@ -6041,7 +6042,8 @@ function mapTypeInner(type: ts.Type, ctx: TypeMapperCtx): IrType | null {
     ((psym !== undefined && psymName === "Console") ||
       (psym !== undefined && psymName === "Disposable") ||
       (psym !== undefined && psymName === "AsyncDisposable") ||
-      (psym !== undefined && psymName === "DisposableStack")) &&
+      (psym !== undefined && psymName === "DisposableStack") ||
+      (psym !== undefined && psymName === "AsyncDisposableStack")) &&
     psym.declarations.some(
       (d) => ts.isInterfaceDeclaration(d) && ctx.isStdlibFile(ts.getSourceFileOfNode(d)),
     )

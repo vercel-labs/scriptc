@@ -434,6 +434,7 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   // (scr_worker_events.c), so a worker program links the symbol unit even
   // when nothing else in it uses symbols.
   unit((u) => u.opts.symbol || u.opts.workers, "scr_symbol.c"),
+  unit((u) => u.opts.symbol && u.opts.dynAsync, "scr_async_disposable.c"),
   unit((u) => u.opts.assert && u.opts.bigint, "scr_bigint_assert.c"),
   unit((u) => u.opts.qs, "scr_qs.c"),
   // The legacy url unit references the regex, querystring and dyn-async

@@ -488,10 +488,32 @@ interface UsingRegistration {
   loc: SrcLoc;
 }
 
-interface UsingMarker {
+/** A `using` registration whose cleanup wraps the rest of a statement list:
+ * `start` is that list's index the acquisition ends at. A caller lowering the
+ * list in pieces (a module body) rebases `start` into its own list and folds
+ * with foldUsingMarkers. */
+export interface UsingMarker {
   start: number;
   cleanup: IrStmt[];
   loc: SrcLoc;
+}
+
+/** Wraps the statements at and after each marker's start in its try/finally,
+ * folding from the last registration outward: the spec's LIFO nesting. */
+export function foldUsingMarkers(out: IrStmt[], usingMarkers: UsingMarker[]): void {
+  for (let i = usingMarkers.length - 1; i >= 0; i--) {
+    const marker = usingMarkers[i]!;
+    const body = out.splice(marker.start);
+    out.push({
+      kind: "tryCatch",
+      tryBody: body,
+      catchBody: null,
+      catchLocalId: null,
+      finallyBody: marker.cleanup,
+      suppressFinallyErrors: true,
+      loc: marker.loc,
+    });
+  }
 }
 
 /** An opted package's directly-returned empty array may take the function's
@@ -877,13 +899,6 @@ function cleanupForValue(
 }
 
 function lowerUsingStatement(lowerer: Lowerer, stmt: ts.VariableStatement): UsingRegistration[] {
-  if (ts.isSourceFile(stmt.parent)) {
-    lowerer.unsupported(
-      "SC1090",
-      stmt,
-      "top-level 'using' declarations (wrap the resource lifetime in a block or function)",
-    );
-  }
   if (ts.isCaseClause(stmt.parent) || ts.isDefaultClause(stmt.parent)) {
     lowerer.unsupported(
       "SC1090",
@@ -994,7 +1009,11 @@ export function provenanceElidedConstDecl(lowerer: Lowerer, decl: ts.VariableDec
  * construct doesn't hide the rest of the file's diagnostics. A single
  * source statement may expand to several IR statements (multi-declaration
  * `let a = 1, b = a + 1;`) but is counted once. */
-export function lowerStmts(lowerer: Lowerer, stmts: readonly ts.Statement[]): IrStmt[] {
+export function lowerStmts(
+  lowerer: Lowerer,
+  stmts: readonly ts.Statement[],
+  usingMarkersOut?: UsingMarker[],
+): IrStmt[] {
   const out: IrStmt[] = [];
   const usingMarkers: UsingMarker[] = [];
   // JAVASCRIPT sources defer their compile fences to runtime (the
@@ -1231,19 +1250,8 @@ export function lowerStmts(lowerer: Lowerer, stmts: readonly ts.Statement[]): Ir
     // list. Folding from the last registration outward produces the
     // spec's LIFO nesting and ensures a later initializer failure only
     // disposes resources acquired before it.
-    for (let i = usingMarkers.length - 1; i >= 0; i--) {
-      const marker = usingMarkers[i]!;
-      const body = out.splice(marker.start);
-      out.push({
-        kind: "tryCatch",
-        tryBody: body,
-        catchBody: null,
-        catchLocalId: null,
-        finallyBody: marker.cleanup,
-        suppressFinallyErrors: true,
-        loc: marker.loc,
-      });
-    }
+    if (usingMarkersOut === undefined) foldUsingMarkers(out, usingMarkers);
+    else usingMarkersOut.push(...usingMarkers);
   } finally {
     lowerer.activeStmtLists.pop();
   }
@@ -10049,19 +10057,9 @@ export function lowerVarDecl(
         ? { ...expr, result: unwrapFinal(expr.result, replacement), type: replacement.type }
         : replacement;
     const value = finalValue(init);
-    // A numeric slot over a value the lowering left checked-dynamic (`a - b`,
-    // `a & b`, `-a`, `~a`, `a++`, `o.v++` or `x -= b` over an `any` operand,
-    // or a call whose JavaScript result is dynamic): tsc infers Number, but
-    // BigInt operands answer a BigInt, so the binding keeps the value too.
-    const unchecked =
-      value.kind === "dynCheck" && value.value.type.kind === "dyn"
-        ? value.value
-        : value.type.kind === "dyn" && settledType.kind === "f64"
-          ? value
-          : undefined;
-    if (unchecked !== undefined) {
+    if (value.kind === "dynCheck" && value.value.type.kind === "dyn") {
       settledType = DYN;
-      init = unwrapFinal(init, unchecked);
+      init = unwrapFinal(init, value.value);
       if (declSymbol !== undefined) {
         // Reads answer the stored value instead of narrowing it to the
         // checker's inferred type (isJsWidenedBinding in identifiers.ts).
@@ -10688,39 +10686,32 @@ function jsObjectBindingExpands(
   const names = new Set(shape.fields.map((field) => field.name));
   let scope: ts.Node = decl;
   while (scope.parent && !ts.isFunctionLike(scope) && !ts.isSourceFile(scope)) scope = scope.parent;
-  // The scope's alias edges (`const b = a` makes `b` an alias of `a`), read
-  // in one pass, then followed from `symbol`: a chain of aliases costs one
-  // walk of the scope, not one per alias it adds.
-  const annotated = jsTypeAnnotationMemo();
-  const edges = new Map<ts.Symbol, ts.Symbol[]>();
-  const collect = (node: ts.Node): void => {
-    if (
-      ts.isVariableDeclaration(node) &&
-      ts.isIdentifier(node.name) &&
-      node.initializer &&
-      !node.type &&
-      !annotated(node)
-    ) {
-      const source = withoutParentheses(node.initializer);
-      const sourceSymbol = ts.isIdentifier(source) ? lowerer.resolveValueSymbol(source) : undefined;
-      const alias = lowerer.resolveValueSymbol(node.name);
-      if (sourceSymbol && alias) {
-        const targets = edges.get(sourceSymbol);
-        if (targets) targets.push(alias);
-        else edges.set(sourceSymbol, [alias]);
-      }
-    }
-    ts.forEachChild(node, collect);
-  };
-  collect(scope);
   const aliases = new Set([symbol]);
-  const pending = [symbol];
-  for (let index = 0; index < pending.length; index++)
-    for (const alias of edges.get(pending[index]!) ?? [])
-      if (!aliases.has(alias)) {
-        aliases.add(alias);
-        pending.push(alias);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    const collect = (node: ts.Node): void => {
+      if (
+        ts.isVariableDeclaration(node) &&
+        ts.isIdentifier(node.name) &&
+        node.initializer &&
+        !node.type &&
+        !hasJsTypeAnnotation(node)
+      ) {
+        const source = withoutParentheses(node.initializer);
+        const sourceSymbol = ts.isIdentifier(source)
+          ? lowerer.resolveValueSymbol(source)
+          : undefined;
+        const alias = lowerer.resolveValueSymbol(node.name);
+        if (sourceSymbol && aliases.has(sourceSymbol) && alias && !aliases.has(alias)) {
+          aliases.add(alias);
+          changed = true;
+        }
       }
+      ts.forEachChild(node, collect);
+    };
+    collect(scope);
+  }
   let expands = false;
   const property = (node: ts.Node): string | null | undefined => {
     if (!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node))
@@ -10801,86 +10792,36 @@ export function hasJsTypeAnnotation(decl: ts.VariableDeclaration): boolean {
   const list = decl.parent;
   const statement = list?.parent;
   if (!statement) return false;
-  if (!ts.isVariableDeclarationList(list))
-    return ts.sourceTextRangeMatches(
-      ts.getSourceFileOfNode(decl),
-      statement.pos,
-      ts.tokenStartOfNode(decl),
-      /@type\b/,
-      ts.LEADING_SPAN,
-    );
-  return jsTypeAnnotatedDeclarators(list, decl).at(-1) ?? false;
-}
-
-/** hasJsTypeAnnotation for each declarator of `list` in order, up to and
- * including `last` (all of them without it), in one pass over the list's
- * text: the text that leads up to a declarator is the text that leads up to
- * the one before it, that declarator, and what follows it, so each stretch
- * is read once. An earlier declarator's cast of `void <literal>` (the
- * spelling the file-system shadow serves for `var v = void 0`,
- * js-void-initializers.ts) types that initializer: its comment is not an
- * annotation of the declarators after it, so the text read starts again
- * after it, but an annotation before it still speaks for every later one. */
-export function jsTypeAnnotatedDeclarators(
-  list: ts.VariableDeclarationList,
-  last?: ts.VariableDeclaration,
-): boolean[] {
-  const answers: boolean[] = [];
-  const statement = list.parent;
-  if (!statement) return answers;
-  const source = ts.getSourceFileOfNode(list);
-  // `from` is where the text not read yet starts: the end of a token (the
-  // statement's `pos` or a void cast's end) or a declarator's first token.
+  const source = ts.getSourceFileOfNode(decl);
+  // An earlier declarator's cast of `void <literal>` (the spelling the
+  // file-system shadow serves for `var v = void 0`, js-void-initializers.ts)
+  // types that initializer: its comment is not an annotation of the
+  // declarators after it.
   let from = statement.pos;
-  let span = ts.LEADING_SPAN;
-  // An `@type` since the start or the last void cast: it annotates the
-  // declarators until the next void cast...
-  let seen = false;
-  // ...and one before a void cast annotates every declarator after it.
-  let sticky = false;
-  for (const decl of list.declarations.nodes) {
-    if (!sticky && !seen) {
-      const start = ts.tokenStartOfNode(decl);
-      seen = ts.sourceTextRangeMatches(source, from, start, /@type\b/, span);
-      from = start;
-      span = ts.UP_TO_TOKEN_SPAN;
-    }
-    answers.push(sticky || seen);
-    if (decl === last) break;
-    if (!sticky && isVoidLiteralCast(decl.initializer)) {
-      sticky = seen;
-      seen = false;
-      from = decl.end;
-      span = ts.LEADING_SPAN;
+  if (ts.isVariableDeclarationList(list) && list.declarations.nodes[0] !== decl) {
+    for (const earlier of list.declarations.nodes) {
+      if (earlier === decl) break;
+      if (!isVoidLiteralCast(earlier.initializer)) continue;
+      if (
+        ts.sourceTextRangeMatches(
+          source,
+          from,
+          ts.tokenStartOfNode(earlier),
+          /@type\b/,
+          ts.LEADING_SPAN,
+        )
+      )
+        return true;
+      from = earlier.end;
     }
   }
-  return answers;
-}
-
-/** hasJsTypeAnnotation through a memo kept for one analysis: the first
- * question about a declarator of a list answers every declarator of that
- * list in one pass (jsTypeAnnotatedDeclarators), so a walk that asks about
- * many declarators of one long list reads its text once instead of once per
- * declarator. Keep the memo no longer than the analysis that made it. */
-export function jsTypeAnnotationMemo(
-  onListRead?: (declarators: number) => void,
-): (decl: ts.VariableDeclaration) => boolean {
-  const answers = new Map<ts.Node, boolean>();
-  return (decl) => {
-    let answer = answers.get(decl);
-    if (answer !== undefined) return answer;
-    const list = decl.parent;
-    if (list !== undefined && ts.isVariableDeclarationList(list)) {
-      const listAnswers = jsTypeAnnotatedDeclarators(list);
-      const declarations = list.declarations.nodes;
-      for (let index = 0; index < declarations.length; index++)
-        answers.set(declarations[index]!, listAnswers[index] ?? false);
-      onListRead?.(declarations.length);
-    }
-    answer = answers.get(decl) ?? hasJsTypeAnnotation(decl);
-    answers.set(decl, answer);
-    return answer;
-  };
+  return ts.sourceTextRangeMatches(
+    source,
+    from,
+    ts.tokenStartOfNode(decl),
+    /@type\b/,
+    ts.LEADING_SPAN,
+  );
 }
 
 /** Whether shape inference typed the declaration (an `@type` tag in a

@@ -176,6 +176,8 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "dyn.usingMethod",
   "dyn.usingDispose",
   "disposable.stackUseCallback",
+  "disposable.asyncStackUseCallback",
+  "disposable.asyncStackUseFallback",
   "dyn.reflectSet",
   "dyn.reflectDefine",
   "dyn.abstractEq",

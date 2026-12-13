@@ -18707,6 +18707,11 @@ static ScrDyn *scr_dyn_number_primitive_ordinary(const ScrDyn *d) {
     if (!scr_exc_pending()) {
       bool hooked = false;
       out = scr_dyn_object_primitive(view, SCR_DYN_HINT_NUMBER, &hooked);
+      if (hooked && (out == NULL || scr_exc_pending())) {
+        if (out != NULL && out != view) scr_dyn_release(out);
+        scr_dyn_release(view);
+        return NULL;
+      }
       if (!hooked || scr_dyn_to_primitive_result_is_object(out)) {
         if (out != NULL && out != view) scr_dyn_release(out);
         out = scr_dyn_obj_ordinary_primitive_of(view, d);
@@ -18739,6 +18744,10 @@ static ScrDyn *scr_dyn_number_primitive_held(const ScrDyn *d) {
    * ToPrimitive's object case. */
   bool hooked;
   ScrDyn *primitive = scr_dyn_object_primitive(d, SCR_DYN_HINT_NUMBER, &hooked);
+  if (hooked && (primitive == NULL || scr_exc_pending())) {
+    if (primitive != NULL && primitive != d) scr_dyn_release(primitive);
+    return NULL;
+  }
   if (hooked && !scr_dyn_to_primitive_result_is_object(primitive)) return primitive;
   if (primitive != NULL && primitive != d) scr_dyn_release(primitive);
   if (scr_dyn_is_date(d)) return scr_dyn_date_value_of(d);
@@ -18881,6 +18890,11 @@ static ScrDyn *scr_dyn_add_primitive_held(const ScrDyn *d) {
     if (!scr_exc_pending()) {
       bool handled = false;
       out = scr_dyn_object_primitive(view, SCR_DYN_HINT_DEFAULT, &handled);
+      if (handled && (out == NULL || scr_exc_pending())) {
+        if (out != NULL && out != view) scr_dyn_release(out);
+        scr_dyn_release(view);
+        return NULL;
+      }
       if (!handled || scr_dyn_to_primitive_result_is_object(out)) {
         if (out != NULL && out != view) scr_dyn_release(out);
         out = scr_dyn_obj_ordinary_primitive_of(view, d);
@@ -18904,6 +18918,10 @@ static ScrDyn *scr_dyn_add_primitive_held(const ScrDyn *d) {
    * text. */
   bool hooked;
   ScrDyn *primitive = scr_dyn_object_primitive(d, SCR_DYN_HINT_DEFAULT, &hooked);
+  if (hooked && (primitive == NULL || scr_exc_pending())) {
+    if (primitive != NULL && primitive != d) scr_dyn_release(primitive);
+    return NULL;
+  }
   if (hooked && !scr_dyn_to_primitive_result_is_object(primitive)) return primitive;
   if (primitive != NULL && primitive != d) scr_dyn_release(primitive);
   /* The member was read above, so the direct rendering answers the ordinary

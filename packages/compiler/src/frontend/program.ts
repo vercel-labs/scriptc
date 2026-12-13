@@ -1768,9 +1768,7 @@ function jsxElementSlotText7(
       ? `${helpers.partial()}<${props} & { ref?: any; key?: any }>`
       : undefined;
   const target =
-    element.arm === undefined
-      ? props
-      : `${helpers.arm()}<${props}, ${JSON.stringify(element.arm.attribute)}, ${element.arm.literal}>`;
+    element.arm === undefined ? props : `${helpers.arm()}<${props}, ${element.arm.discriminants}>`;
   if (slot.name === "children" && slot.index !== undefined) {
     // One child of several is typed by one member of the children prop, and
     // the element passes them as an array or a tuple in source order.
@@ -1829,41 +1827,197 @@ function jsxElementPropsTag7(
   return arm === undefined ? undefined : { tagText, props, arm };
 }
 
-/** The arm of a union of props types that one of the element's literal
- * attributes selects, with the attribute that selected it. */
+/** The arm of a union of props types that the element's discriminants
+ * select, with the discriminants as a type literal. */
 type JsxArm7 = {
   type: ts.Type;
-  /** The attribute's name, as the arm helper's property key. */
-  attribute: string;
-  /** The value the attribute gives, as type text (`"left"`, `1`, `true`). */
-  literal: string;
+  /** The discriminants that narrowed the union, as the type literal the arm
+   * helper's second argument takes: `{ kind: "left"; size: "s" }`. */
+  discriminants: string;
 };
 
-/** The type literal an element's literal attribute uses to select one arm of
- * a union props type, or undefined when no single arm is selected. */
+/** A union property symbol's check flags that make it a discriminant: its
+ * type differs between arms and one arm's is a literal type. */
+const JSX_DISCRIMINANT_CHECK_FLAGS = /* HasNonUniformType */ 64 | /* HasLiteralPart */ 128;
+
+/** One value the element gives a discriminant property: an attribute's
+ * literal, or `undefined` for an optional property the element omits. */
+type JsxDiscriminator7 = {
+  name: string;
+  /** The value as type text (`"left"`, `1`, `true`, `undefined`). */
+  text: string;
+  accepts(member: ts.Symbol, type: ts.Type): boolean;
+};
+
+/** The one arm of a union props type that the element's discriminants
+ * select, the way the checker narrows the contextual type of a JSX element's
+ * attributes: every attribute whose name is a discriminant property and whose
+ * value is a literal, and `undefined` for every optional discriminant
+ * property the element omits, keeps the arms whose member accepts the value;
+ * a discriminant no arm accepts is skipped. Every discriminant takes part, so
+ * an arm the checker excluded through another attribute (an arm with
+ * `kind: string` beside the `kind: "left"` one) is not kept. Undefined when
+ * the discriminants select no single arm, or when the checker would narrow by
+ * a value the rewrite cannot spell. */
 function jsxDiscriminant7(
   checker: JsxChecker,
   props: ts.Type,
   opening: ts.JsxOpeningElement | ts.JsxSelfClosingElement,
 ): JsxArm7 | undefined {
+  const isDiscriminant = (name: string): boolean => {
+    const symbol = checker.getPropertyOfType(props, name);
+    return (
+      symbol !== undefined &&
+      (symbol.checkFlags & JSX_DISCRIMINANT_CHECK_FLAGS) === JSX_DISCRIMINANT_CHECK_FLAGS
+    );
+  };
+  const discriminators: JsxDiscriminator7[] = [];
+  const given = new Set<string>();
   for (const property of opening.attributes.properties.nodes) {
     if (!ts.isJsxAttribute(property) || !ts.isIdentifier(property.name)) continue;
-    const attribute = property.name.text;
-    if (attribute === undefined) continue;
+    const name = property.name.text;
+    if (name === undefined) continue;
+    given.add(name);
+    if (!isDiscriminant(name) || !jsxPossiblyDiscriminantValue7(property.initializer)) continue;
+    // The checker narrows by this value; one the rewrite cannot spell as a
+    // literal type would leave the helper keeping arms the checker excluded.
     const literal = jsxAttributeLiteral7(property.initializer);
-    if (literal === undefined) continue;
-    const matches = props.getTypes().filter((arm) => {
-      const member = checker.getPropertyOfType(arm, attribute);
-      if (member === undefined) return false;
-      const type = checker.getTypeOfSymbolAtLocation(member, opening);
-      return checker
-        .typeToString(type)
-        .split(" | ")
-        .some((part) => part === literal);
+    if (literal === undefined) return undefined;
+    const literalType = jsxAttributeLiteralType7(
+      checker,
+      props,
+      name,
+      property.initializer,
+      literal,
+      opening,
+    );
+    if (literalType === undefined) return undefined;
+    discriminators.push({
+      name,
+      text: literal,
+      accepts: (_member, type) => checker.isTypeAssignableTo(literalType, type),
     });
-    if (matches.length === 1) return { type: matches[0]!, attribute, literal };
+  }
+  for (const symbol of checker.getPropertiesOfType(props)) {
+    const name = ts.symbolName(symbol);
+    if ((symbol.flags & ts.SymbolFlags.Optional) === 0 || given.has(name)) continue;
+    if (!isDiscriminant(name)) continue;
+    discriminators.push({
+      name,
+      text: "undefined",
+      accepts: (member, type) =>
+        (member.flags & ts.SymbolFlags.Optional) !== 0 || jsxAcceptsUndefined7(type),
+    });
+  }
+  const arms = props.getTypes();
+  let selected = arms.map(() => true);
+  const used: JsxDiscriminator7[] = [];
+  for (const discriminator of discriminators) {
+    const accepted: boolean[] = [];
+    for (const [index, arm] of arms.entries()) {
+      if (!selected[index]) {
+        accepted.push(false);
+        continue;
+      }
+      const member = checker.getPropertyOfType(arm, discriminator.name);
+      // An index signature also answers the member; the helper reads it the
+      // same way, but the rewrite does not judge it here.
+      if (member === undefined && checker.getIndexInfosOfType(arm).length > 0) return undefined;
+      accepted.push(
+        member !== undefined &&
+          discriminator.accepts(member, checker.getTypeOfSymbolAtLocation(member, opening)),
+      );
+    }
+    if (!accepted.some(Boolean)) continue;
+    selected = accepted;
+    used.push(discriminator);
+  }
+  const chosen = arms.filter((_, index) => selected[index]);
+  if (used.length === 0 || chosen.length !== 1) return undefined;
+  const members = used.map((discriminator) => {
+    const key = /^[A-Za-z_$][\w$]*$/.test(discriminator.name)
+      ? discriminator.name
+      : JSON.stringify(discriminator.name);
+    return `${key}: ${discriminator.text}`;
+  });
+  return { type: chosen[0]!, discriminants: `{ ${members.join("; ")} }` };
+}
+
+/** Whether the checker reads a JSX attribute value as a possible discriminant
+ * (TypeScript's isPossiblyDiscriminantValue): a literal, a name, or a
+ * property access, not a computed value. */
+function jsxPossiblyDiscriminantValue7(value: ts.JsxAttributeValue | undefined): boolean {
+  if (value === undefined) return true;
+  if (!ts.isJsxExpression(value)) return jsxPossiblyDiscriminantValue7Expression(value);
+  return (
+    value.expression === undefined || jsxPossiblyDiscriminantValue7Expression(value.expression)
+  );
+}
+
+function jsxPossiblyDiscriminantValue7Expression(expression: ts.Node): boolean {
+  while (ts.isParenthesizedExpression(expression)) expression = expression.expression;
+  if (ts.isPropertyAccessExpression(expression))
+    return jsxPossiblyDiscriminantValue7Expression(expression.expression);
+  switch (expression.kind) {
+    case ts.SyntaxKind.Identifier:
+    case ts.SyntaxKind.StringLiteral:
+    case ts.SyntaxKind.NumericLiteral:
+    case ts.SyntaxKind.BigIntLiteral:
+    case ts.SyntaxKind.NoSubstitutionTemplateLiteral:
+    case ts.SyntaxKind.TrueKeyword:
+    case ts.SyntaxKind.FalseKeyword:
+    case ts.SyntaxKind.NullKeyword:
+      return true;
+    default:
+      return false;
+  }
+}
+
+/** The literal type of a JSX attribute value whose type text is `literal`,
+ * or undefined when the checker reads it otherwise. The checker does not
+ * answer every attribute value's literal type at its location (a string
+ * attribute reads as `any`), so a literal is also found among the member
+ * types of the arms, where the discriminant property names it. */
+function jsxAttributeLiteralType7(
+  checker: JsxChecker,
+  props: ts.Type,
+  name: string,
+  value: ts.JsxAttributeValue | undefined,
+  literal: string,
+  location: ts.Node,
+): ts.Type | undefined {
+  const isLiteral = (type: ts.Type): boolean =>
+    (type.flags & ts.TypeFlags.Literal) !== 0 && checker.typeToString(type) === literal;
+  const expression =
+    value === undefined ? undefined : ts.isJsxExpression(value) ? value.expression : value;
+  if (expression !== undefined) {
+    const type = checker.getTypeAtLocation(expression);
+    if (isLiteral(type)) return type;
+  }
+  const candidates =
+    value === undefined || literal === "true" || literal === "false"
+      ? [checker.getBooleanType()]
+      : [];
+  for (const arm of props.getTypes()) {
+    const member = checker.getPropertyOfType(arm, name);
+    if (member !== undefined) candidates.push(checker.getTypeOfSymbolAtLocation(member, location));
+  }
+  for (const candidate of candidates) {
+    const parts = candidate.isUnionType() ? ts.constituentTypes(candidate) : [candidate];
+    const found = parts.find(isLiteral);
+    if (found !== undefined) return found;
   }
   return undefined;
+}
+
+/** Whether `undefined` is assignable to a member type. */
+function jsxAcceptsUndefined7(type: ts.Type): boolean {
+  const accepting =
+    ts.TypeFlags.Undefined | ts.TypeFlags.Void | ts.TypeFlags.Any | ts.TypeFlags.Unknown;
+  if ((type.flags & accepting) !== 0) return true;
+  return (
+    type.isUnionType() && ts.constituentTypes(type).some((part) => (part.flags & accepting) !== 0)
+  );
 }
 
 /** A JSX attribute value that is a literal type, as type text. */

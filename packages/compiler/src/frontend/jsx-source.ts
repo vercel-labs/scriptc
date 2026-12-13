@@ -235,11 +235,13 @@ export interface JsxTypeHelpers {
   known(): string;
   /** A helper that makes every member of a type optional. */
   partial(): string;
-  /** A helper that answers the arms of a union whose `P` member accepts the
-   * literal `V`: `arm<Props, "kind", "left">`. A member type selects an arm
-   * when it accepts the literal, as JSX checks a union of props types, so a
-   * union-literal member (`kind: "a" | "b"`) or an optional one
-   * (`active?: false`) selects its arm. */
+  /** A helper that answers the arms of a union whose members accept every
+   * discriminant value the element gives: `arm<Props, { kind: "left"; size:
+   * "s" }>`. An arm is kept when it has each member and the member's type
+   * accepts the value, as the checker narrows a JSX element's union props
+   * type, so a union-literal member (`kind: "a" | "b"`) or an optional one
+   * (`active?: false`) selects its arm, and an arm whose member is wider
+   * (`kind: string`) is still excluded by the element's other discriminants. */
   arm(): string;
 }
 
@@ -476,7 +478,7 @@ class JsxRewriter {
       parts.push(`type ${this.helperName("partial")}<T> = { [K in keyof T]?: T[K] };`);
     if (this.helpersUsed.has("arm"))
       parts.push(
-        `type ${this.helperName("arm")}<T, P extends string, V> = T extends unknown ? (P extends keyof T ? (V extends T[P] ? T : never) : never) : never;`,
+        `type ${this.helperName("arm")}<T, D> = T extends unknown ? ({ [K in keyof D]: K extends keyof T ? (D[K] extends T[K] ? true : false) : false }[keyof D] extends true ? T : never) : never;`,
       );
     return `${parts.join(" ")} `;
   }

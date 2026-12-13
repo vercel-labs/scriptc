@@ -85,6 +85,15 @@ function Toggle(props: ToggleProps): Element {
   return <span id="toggle-off">{props.label("off")}</span>;
 }
 
+type PanelProps =
+  | { kind: "left"; size?: "s"; onPick: (value: number) => string }
+  | { kind: string; size: "l"; onPick: (value: string) => string };
+
+function Panel(props: PanelProps): Element {
+  if (props.size === "l") return <span id={`panel-${props.kind}-l`}>{props.onPick("wide")}</span>;
+  return <span id={`panel-${props.kind}-s`}>{props.onPick(5)}</span>;
+}
+
 interface First {
   one: number;
 }
@@ -167,6 +176,11 @@ export function drive(): string[] {
   const toggleOn = <Toggle active={true} label={(value) => `on:${value + 1}`} />;
   const toggleOff = <Toggle active={false} label={(value) => `off:${value.length}`} />;
   const toggleOmitted = <Toggle label={(value) => `omit:${value.length}`} />;
+  // `kind: string` accepts "left" as well; the element's other discriminant,
+  // given or omitted, selects the arm.
+  const panelSmall = <Panel kind="left" size="s" onPick={(value) => `small:${value * 2}`} />;
+  const panelWide = <Panel kind="left" size="l" onPick={(value) => `wide:${value.toUpperCase()}`} />;
+  const panelOmitted = <Panel kind="left" onPick={(value) => `omit:${value + 1}`} />;
   const pair = (
     <Pair>
       {(event) => log.push(`pair0:${event.one}`)}
@@ -208,6 +222,9 @@ export function drive(): string[] {
     toggleOn,
     toggleOff,
     toggleOmitted,
+    panelSmall,
+    panelWide,
+    panelOmitted,
     pair,
     many,
   ];

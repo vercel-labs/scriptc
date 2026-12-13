@@ -230,8 +230,8 @@ test("a discriminated union of props types each arm's callback", () => {
   try {
     const lowered = load.jsxSources?.get(entry);
     // The discriminant selects the arm; indexing the whole union would lose it.
-    expect(lowered!.text).toMatch(/__jsx_arm<.+typeof Choice>>, "kind", "left">\["onPick"\]/);
-    expect(lowered!.text).toMatch(/__jsx_arm<.+typeof Choice>>, "kind", "right">\["onPick"\]/);
+    expect(lowered!.text).toMatch(/__jsx_arm<.+typeof Choice>>, \{ kind: "left" \}>\["onPick"\]/);
+    expect(lowered!.text).toMatch(/__jsx_arm<.+typeof Choice>>, \{ kind: "right" \}>\["onPick"\]/);
     expect(checkPreflight(load)).toEqual([]);
   } finally {
     load.dispose();
@@ -267,9 +267,9 @@ test("a discriminant whose member type is a union selects the arm that accepts t
     // Both literals select the union-literal arm, which the arm helper keeps
     // because its member type accepts the literal.
     const lowered = load.jsxSources?.get(entry);
-    expect(lowered!.text).toMatch(/__jsx_arm<.+typeof Tabs>>, "kind", "a">\["onChange"\]/);
-    expect(lowered!.text).toMatch(/__jsx_arm<.+typeof Tabs>>, "kind", "b">\["onChange"\]/);
-    expect(lowered!.text).toMatch(/__jsx_arm<.+typeof Tabs>>, "kind", "c">\["onChange"\]/);
+    expect(lowered!.text).toMatch(/__jsx_arm<.+typeof Tabs>>, \{ kind: "a" \}>\["onChange"\]/);
+    expect(lowered!.text).toMatch(/__jsx_arm<.+typeof Tabs>>, \{ kind: "b" \}>\["onChange"\]/);
+    expect(lowered!.text).toMatch(/__jsx_arm<.+typeof Tabs>>, \{ kind: "c" \}>\["onChange"\]/);
     expect(checkPreflight(load)).toEqual([]);
     // The arrow's parameter reads the arm the discriminant selects.
     expect(parameterTypes(load, entry)).toEqual(["number", "number", "string"]);
@@ -306,13 +306,134 @@ test("an optional discriminant selects the arm that omits the member", () => {
   try {
     const lowered = load.jsxSources?.get(entry);
     // The optional member selects its arm: the arm helper tests whether the
-    // member accepts the literal, not whether the arm has a required one.
-    expect(lowered!.text).toMatch(/__jsx_arm<.+typeof Toggle>>, "active", true>\["onChange"\]/);
-    expect(lowered!.text).toMatch(/__jsx_arm<.+typeof Toggle>>, "active", false>\["onChange"\]/);
+    // member accepts the literal, not whether the arm has a required one. An
+    // element that omits it gives the optional discriminant `undefined`.
+    expect(lowered!.text).toMatch(/__jsx_arm<.+typeof Toggle>>, \{ active: true \}>\["onChange"\]/);
+    expect(lowered!.text).toMatch(
+      /__jsx_arm<.+typeof Toggle>>, \{ active: false \}>\["onChange"\]/,
+    );
+    expect(lowered!.text).toMatch(
+      /__jsx_arm<.+typeof Toggle>>, \{ active: undefined \}>\["onChange"\]/,
+    );
     expect(checkPreflight(load)).toEqual([]);
     // An element that omits the discriminant keeps the printed contextual
     // type of the arm with no `active`.
     expect(parameterTypes(load, entry)).toEqual(["number", "string", "string"]);
+  } finally {
+    load.dispose();
+  }
+});
+
+test("an arm whose discriminant member is wider stays excluded by the element's other discriminants", () => {
+  const entry = project(
+    "app.tsx",
+    [
+      'import { Panel } from "./panel.js";',
+      "export const picked: string[] = [];",
+      'export const small = <Panel kind="left" size="s" onPick={(event) => picked.push(String(event))} />;',
+      'export const large = <Panel kind="left" size="l" onPick={(event) => picked.push(event)} />;',
+      'export const other = <Panel kind="top" size="l" onPick={(event) => picked.push(event)} />;',
+      "",
+    ].join("\n"),
+  );
+  writeFileSync(
+    join(dirname(entry), "panel.tsx"),
+    [
+      "export type PanelProps =",
+      "  | { kind: 'left'; size: 's'; onPick: (x: number) => number }",
+      "  | { kind: string; size: 'l'; onPick: (x: string) => number };",
+      "export function Panel(props: PanelProps) {",
+      "  return <div>{String(props.onPick)}</div>;",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  const load = loadProgram(entry);
+  try {
+    // `kind: string` accepts "left" too; the checker excludes that arm through
+    // `size`, so the helper is given every discriminant, not the first one.
+    const lowered = load.jsxSources?.get(entry);
+    expect(lowered!.text).toMatch(
+      /__jsx_arm<.+typeof Panel>>, \{ kind: "left"; size: "s" \}>\["onPick"\]/,
+    );
+    expect(lowered!.text).toMatch(
+      /__jsx_arm<.+typeof Panel>>, \{ kind: "left"; size: "l" \}>\["onPick"\]/,
+    );
+    expect(checkPreflight(load)).toEqual([]);
+    expect(parameterTypes(load, entry)).toEqual(["number", "string", "string"]);
+  } finally {
+    load.dispose();
+  }
+});
+
+test("an omitted optional discriminant excludes the arms that require it", () => {
+  const entry = project(
+    "app.tsx",
+    [
+      'import { Panel } from "./panel.js";',
+      "export const picked: string[] = [];",
+      'export const left = <Panel kind="left" onPick={(event) => picked.push(String(event))} />;',
+      "",
+    ].join("\n"),
+  );
+  writeFileSync(
+    join(dirname(entry), "panel.tsx"),
+    [
+      "export type PanelProps =",
+      "  | { kind: 'left'; size?: 's'; onPick: (x: number) => number }",
+      "  | { kind: string; size: 'l'; onPick: (x: string) => number };",
+      "export function Panel(props: PanelProps) {",
+      "  return <div>{String(props.onPick)}</div>;",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  const load = loadProgram(entry);
+  try {
+    // The checker reads the omitted `size` as `undefined`, which only the
+    // first arm accepts.
+    const lowered = load.jsxSources?.get(entry);
+    expect(lowered!.text).toMatch(
+      /__jsx_arm<.+typeof Panel>>, \{ kind: "left"; size: undefined \}>\["onPick"\]/,
+    );
+    expect(checkPreflight(load)).toEqual([]);
+    expect(parameterTypes(load, entry)).toEqual(["number"]);
+  } finally {
+    load.dispose();
+  }
+});
+
+test("a discriminant value the rewrite cannot spell keeps the printed contextual type", () => {
+  const entry = project(
+    "app.tsx",
+    [
+      'import { Kind, Panel } from "./panel.js";',
+      "export const picked: string[] = [];",
+      'export const left = <Panel kind={Kind.Left} label="x" onPick={(event) => picked.push(String(event))} />;',
+      "",
+    ].join("\n"),
+  );
+  writeFileSync(
+    join(dirname(entry), "panel.tsx"),
+    [
+      "export enum Kind { Left = 'left', Right = 'right' }",
+      "export type PanelProps =",
+      "  | { kind: Kind.Left; label: 'x' | 'y'; onPick: (x: number) => number }",
+      "  | { kind: Kind.Right; label: 'x'; onPick: (x: string) => number };",
+      "export function Panel(props: PanelProps) {",
+      "  return <div>{String(props.onPick)}</div>;",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  const load = loadProgram(entry);
+  try {
+    // The checker narrows by `kind`; a helper given only `label` would keep
+    // both arms.
+    const lowered = load.jsxSources?.get(entry);
+    expect(lowered!.text).not.toContain("__jsx_arm<");
+    expect(checkPreflight(load)).toEqual([]);
+    expect(parameterTypes(load, entry)).toEqual(["number"]);
   } finally {
     load.dispose();
   }

@@ -4,15 +4,19 @@ function omit(messages, key) {
 }
 omit({ a: 1, b: 2 }, "a");
 omit({ 2: "two", b: 2 }, 2);
+omit("abc", 1);
 omit(null, "missing");
 
 const first = Symbol("same");
 const second = Symbol("same");
 function split(obj, key) {
   const { [key]: picked, ...rest } = obj;
-  console.log(picked, rest[key], rest[second], rest.same, Object.getOwnPropertySymbols(rest).length);
+  console.log(picked, rest[first], rest[second], rest.same, Object.getOwnPropertySymbols(rest).length);
 }
 split({ [first]: 1, [second]: 2, same: 3 }, first);
+split({ [first]: 1, [second]: 2, same: 3 }, {
+  [Symbol.toPrimitive](hint) { console.log(hint); return first; },
+});
 
 const events = [];
 function source() {

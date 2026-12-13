@@ -17965,10 +17965,14 @@ ScrStr *scr_dyn_string_constructor(const ScrDyn *value) {
   return scr_dyn_string_coerce_js(value);
 }
 
+static ScrStr *scr_dyn_string_hint(const ScrDyn *d, ScrDyn **symbol);
+static ScrDyn *scr_dyn_proxy_to_primitive_held(const ScrDyn *proxy, const char *hint);
+
 ScrDyn *scr_dyn_property_key_value(const ScrDyn *value) {
   if (value->kind == SCR_DYN_SYMBOL || value->kind == SCR_DYN_STR) return scr_dyn_retain((ScrDyn *)value);
-  ScrStr *name = scr_dyn_string_coerce_js(value);
-  if (!name) return NULL;
+  ScrDyn *symbol = NULL;
+  ScrStr *name = scr_dyn_string_hint(value, &symbol);
+  if (!name) return symbol;
   ScrDyn *out = scr_dyn_new_str(name);
   scr_str_release(name);
   return out;
@@ -17991,6 +17995,18 @@ static bool scr_dyn_to_primitive_result_is_object(const ScrDyn *d) {
   }
 }
 
+/* ToPropertyKey keeps a symbol returned by ToPrimitive. ToString throws. */
+static ScrStr *scr_dyn_string_hint_result(ScrDyn *primitive, ScrDyn **symbol) {
+  if (!primitive) return NULL;
+  if (symbol && primitive->kind == SCR_DYN_SYMBOL) {
+    *symbol = primitive;
+    return NULL;
+  }
+  ScrStr *text = scr_dyn_string_coerce(primitive);
+  scr_dyn_release(primitive);
+  return text;
+}
+
 /* JS ToString over a dyn value WITH the object protocol (String(), the
  * WHATWG USVString conversions, DOMException's message): an object-like
  * kind reads Symbol.toPrimitive once with the string hint, then an OBJ
@@ -18003,10 +18019,11 @@ static bool scr_dyn_to_primitive_result_is_object(const ScrDyn *d) {
  * falls back to its own rendering (join, decode, source, class text) when
  * the member is absent or undefined. The receiver is held across the whole
  * conversion, because the member or a getter may drop the caller's last
- * reference before the fallback reads it. Borrows; +1, or NULL with the
- * exception pending. */
-static ScrStr *scr_dyn_string_coerce_js_held(const ScrDyn *d) {
-  if (d->kind == SCR_DYN_PROXY) return scr_dyn_proxy_to_string(d);
+ * reference before the fallback reads it. Returns a +1 string, or NULL
+ * with a +1 symbol in *symbol for ToPropertyKey or an exception pending. */
+static ScrStr *scr_dyn_string_hint_held(const ScrDyn *d, ScrDyn **symbol) {
+  if (d->kind == SCR_DYN_PROXY)
+    return scr_dyn_string_hint_result(scr_dyn_proxy_to_primitive_held(d, "string"), symbol);
   if (d->kind == SCR_DYN_TYPED_REF) {
     /* A class whose conversion the program registered runs it (a declared
      * Symbol.toPrimitive decides the conversion before Object.prototype's
@@ -18025,7 +18042,7 @@ static ScrStr *scr_dyn_string_coerce_js_held(const ScrDyn *d) {
       scr_dyn_release(materialized);
       return NULL;
     }
-    ScrStr *out = scr_dyn_string_coerce_js(materialized);
+    ScrStr *out = scr_dyn_string_hint(materialized, symbol);
     scr_dyn_release(materialized);
     return out;
   }
@@ -18034,12 +18051,7 @@ static ScrStr *scr_dyn_string_coerce_js_held(const ScrDyn *d) {
      * conversion's hint, before toString and valueOf. */
     bool exotic = false;
     ScrDyn *exoticValue = scr_dyn_object_primitive(d, SCR_DYN_HINT_STRING, &exotic);
-    if (exotic) {
-      if (!exoticValue) return NULL;
-      ScrStr *text = scr_dyn_string_coerce(exoticValue);
-      scr_dyn_release(exoticValue);
-      return text;
-    }
+    if (exotic) return scr_dyn_string_hint_result(exoticValue, symbol);
     static const char *const hint[2] = { "toString", "valueOf" };
     for (int i = 0; i < 2; i++) {
       const ScrDyn *owner = scr_dyn_property_owner(d, hint[i], strlen(hint[i]));
@@ -18070,9 +18082,7 @@ static ScrStr *scr_dyn_string_coerce_js_held(const ScrDyn *d) {
         scr_dyn_release(r); /* non-primitive answer: try the next method */
         continue;
       }
-      ScrStr *s = scr_dyn_string_coerce(r);
-      scr_dyn_release(r);
-      return s;
+      return scr_dyn_string_hint_result(r, symbol);
     }
     static const char msg[] = "Cannot convert object to primitive value";
     scr_throw_error_msg(SCR_ERR_TYPE, msg, sizeof msg - 1);
@@ -18088,12 +18098,7 @@ static ScrStr *scr_dyn_string_coerce_js_held(const ScrDyn *d) {
      * that rendering never runs the hook itself. */
     bool hooked = false;
     ScrDyn *primitive = scr_dyn_object_primitive(d, SCR_DYN_HINT_STRING, &hooked);
-    if (hooked) {
-      if (!primitive) return NULL;
-      ScrStr *text = scr_dyn_string_coerce(primitive);
-      scr_dyn_release(primitive);
-      return text;
-    }
+    if (hooked) return scr_dyn_string_hint_result(primitive, symbol);
     if (scr_exc_pending()) return NULL;
     return scr_dyn_to_string(d, NULL);
   }
@@ -18101,15 +18106,19 @@ static ScrStr *scr_dyn_string_coerce_js_held(const ScrDyn *d) {
   return scr_dyn_string_coerce(d);
 }
 
-ScrStr *scr_dyn_string_coerce_js(const ScrDyn *d) {
+static ScrStr *scr_dyn_string_hint(const ScrDyn *d, ScrDyn **symbol) {
   if (!scr_dyn_string_protocol_kind(d)) return scr_dyn_string_coerce(d);
   /* A Symbol.toPrimitive getter or a toString/valueOf member may drop the
    * caller's last reference to the receiver; the ordinary fallback still
    * reads it after the lookup declines. */
   ScrDyn *held = scr_dyn_retain((ScrDyn *)d);
-  ScrStr *out = scr_dyn_string_coerce_js_held(held);
+  ScrStr *out = scr_dyn_string_hint_held(held, symbol);
   scr_dyn_release(held);
   return out;
+}
+
+ScrStr *scr_dyn_string_coerce_js(const ScrDyn *d) {
+  return scr_dyn_string_hint(d, NULL);
 }
 
 /* ToString, then each lone surrogate becomes U+FFFD. */
@@ -26807,7 +26816,11 @@ ScrDyn *scr_dyn_object_rest(const ScrDyn *source, const ScrDyn *excluded) {
       if (scr_dyn_strict_eq(key, excluded->v.arr.items[j])) { skip = true; break; }
     }
     if (skip || !scr_dyn_key_probe_computed(source, key, 2)) continue;
-    ScrDyn *value = key->kind == SCR_DYN_SYMBOL ? scr_dyn_symbol_key_get(source, key, false) : scr_iterator_read(source, key->v.str->data, key->v.str->len);
+    ScrDyn *value;
+    if (key->kind == SCR_DYN_SYMBOL) value = scr_dyn_symbol_key_get(source, key, false);
+    /* A string's enumerable own names are its consecutive UTF-16 indices. */
+    else if (source->kind == SCR_DYN_STR) value = scr_dyn_string_index_get(source, (double)i);
+    else value = scr_iterator_read(source, key->v.str->data, key->v.str->len);
     if (!scr_exc_pending()) {
       if (key->kind == SCR_DYN_SYMBOL) scr_dyn_symbol_key_set(out, key, value);
       else scr_dyn_obj_set(out, key->v.str->data, key->v.str->len, scr_dyn_retain(value));

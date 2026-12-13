@@ -45,5 +45,17 @@ function selfTracked() {
 }
 selfTracked();
 try { tracker.verify(); } catch (error) { console.log("verify:", error.name, error.code, error["actual 0"], error.message); }
+const quiet = new assert.CallTracker();
+let hits = 0;
+const bump = () => ++hits;
+quiet.verify(bump(), bump());
+quiet.report(bump());
+const mine = quiet.calls(add, 1);
+quiet.getCalls(mine, bump());
+quiet.reset(mine, bump());
+quiet.calls(add, 1, bump(), bump());
+new assert.CallTracker(bump(), bump());
+console.log("surplus:", hits);
+try { quiet.report((() => { throw new Error("surplus"); })()); } catch (error) { console.log("surplus throw:", error.message); }
 process.on("exit", () => { try { tracker.calls(add); } catch (error) { console.log("exit:", error.code); } });
 console.log("warnings:", seen.join("|"));

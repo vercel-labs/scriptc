@@ -51,62 +51,6 @@ export function lowerCallTrackerNew(lowerer: Lowerer, expr: ts.NewExpression): I
   return { kind: "seqExpr", stmts, result: tracker, type: DYN, loc };
 }
 
-function lowerCalls(lowerer: Lowerer, call: ts.CallExpression): IrExpr {
-  const loc = locOf(call);
-  const access = call.expression as ts.PropertyAccessExpression;
-  const args = call.arguments.nodes;
-  const stmts: IrStmt[] = [];
-  const hold = (node: ts.Expression | undefined): string => {
-    const id = lowerer.declareHiddenLocal("%callTrackerArg", DYN).id;
-    stmts.push({
-      kind: "varDecl",
-      localId: id,
-      init: node === undefined ? dynUndefinedExpr(loc) : lowerer.lowerExprExpecting(node, DYN),
-      loc,
-    });
-    return id;
-  };
-  const trackerSlot = lowerer.declareHiddenLocal("%callTracker", DYN);
-  stmts.push({
-    kind: "varDecl",
-    localId: trackerSlot.id,
-    init: lowerer.lowerExprExpecting(access.expression, DYN),
-    loc,
-  });
-  const fnSlot = hold(args[0]);
-  const exactSlot = hold(args[1]);
-  const restSlot = lowerer.declareHiddenLocal("%callTrackerRest", DYN_ARRAY);
-  stmts.push({
-    kind: "varDecl",
-    localId: restSlot.id,
-    init: {
-      kind: "arrayLit",
-      elems: args.slice(2).map((arg) => lowerer.lowerExprExpecting(arg, DYN)),
-      type: DYN_ARRAY,
-      loc,
-    },
-    loc,
-  });
-  return {
-    kind: "seqExpr",
-    stmts,
-    result: {
-      kind: "libCall",
-      fn: "assert.callTrackerCalls",
-      args: [
-        varRef(trackerSlot.id, DYN, loc),
-        varRef(fnSlot, DYN, loc),
-        varRef(exactSlot, DYN, loc),
-        varRef(restSlot.id, DYN_ARRAY, loc),
-      ],
-      type: DYN,
-      loc,
-    },
-    type: DYN,
-    loc,
-  };
-}
-
 export function lowerCallTrackerMethodCall(
   lowerer: Lowerer,
   call: ts.CallExpression,
@@ -121,26 +65,52 @@ export function lowerCallTrackerMethodCall(
   if (args.some(ts.isSpreadElement)) return null;
   const loc = locOf(call);
   const declared = lowerer.mapTypeOf(lowerer.typeOf(call)) ?? DYN;
-  const tracker = (): IrExpr => lowerer.lowerExprExpecting(access.expression, DYN);
-  const arg = (index: number): IrExpr =>
-    args[index] ? lowerer.lowerExprExpecting(args[index]!, DYN) : dynUndefinedExpr(loc);
-  const raw = (fn: string, values: IrExpr[], type: IrType): IrExpr =>
-    ({ kind: "libCall", fn, args: values, type, loc }) as IrExpr;
+  const lowerMethod = (used: number, fn: string, type: IrType): IrExpr => {
+    const stmts: IrStmt[] = [];
+    const trackerSlot = lowerer.declareHiddenLocal("%callTracker", DYN);
+    stmts.push({
+      kind: "varDecl",
+      localId: trackerSlot.id,
+      init: lowerer.lowerExprExpecting(access.expression, DYN),
+      loc,
+    });
+    const slots: string[] = [];
+    for (let index = 0; index < args.length; index++) {
+      const value = lowerer.lowerExprExpecting(args[index]!, DYN);
+      if (index >= used) {
+        stmts.push({ kind: "exprStmt", expr: value, loc });
+        continue;
+      }
+      const slot = lowerer.declareHiddenLocal("%callTrackerArg", DYN).id;
+      stmts.push({ kind: "varDecl", localId: slot, init: value, loc });
+      slots.push(slot);
+    }
+    const callArgs: IrExpr[] = [varRef(trackerSlot.id, DYN, loc)];
+    for (let index = 0; index < used; index++) {
+      callArgs.push(index < slots.length ? varRef(slots[index]!, DYN, loc) : dynUndefinedExpr(loc));
+    }
+    if (fn === "assert.callTrackerCalls") {
+      callArgs.push({ kind: "arrayLit", elems: [], type: DYN_ARRAY, loc });
+    }
+    return {
+      kind: "seqExpr",
+      stmts,
+      result: { kind: "libCall", fn, args: callArgs, type, loc },
+      type,
+      loc,
+    };
+  };
   switch (name) {
     case "calls":
-      return lowerer.coerceInto(call, lowerCalls(lowerer, call), declared);
+      return lowerer.coerceInto(call, lowerMethod(2, "assert.callTrackerCalls", DYN), declared);
     case "getCalls":
-      return lowerer.coerceInto(
-        call,
-        raw("assert.callTrackerGetCalls", [tracker(), arg(0)], DYN),
-        declared,
-      );
+      return lowerer.coerceInto(call, lowerMethod(1, "assert.callTrackerGetCalls", DYN), declared);
     case "report":
-      return lowerer.coerceInto(call, raw("assert.callTrackerReport", [tracker()], DYN), declared);
+      return lowerer.coerceInto(call, lowerMethod(0, "assert.callTrackerReport", DYN), declared);
     case "reset":
-      return raw("assert.callTrackerReset", [tracker(), arg(0)], VOID);
+      return lowerMethod(1, "assert.callTrackerReset", VOID);
     case "verify":
-      return raw("assert.callTrackerVerify", [tracker()], VOID);
+      return lowerMethod(0, "assert.callTrackerVerify", VOID);
     default:
       return null;
   }

@@ -215,6 +215,78 @@ function canceledBindCallback(s, next) {
   next();
 }
 
+function typedOptionsRecord(s, next) {
+  const options = { port: 0, address: "127.0.0.1" };
+  s.bind(options, () => {
+    console.log("typed options", s.address().address, typeof s.address().port);
+    next();
+  });
+}
+
+function proxyOptions(s, next) {
+  const options = new Proxy({ port: 0, address: "127.0.0.1" }, {});
+  s.bind(options, () => {
+    console.log("proxy options", s.address().address, typeof s.address().port);
+    next();
+  });
+}
+
+function removeTypedListener(s, next) {
+  const typed = dgram.createSocket("udp4");
+  let fired = 0;
+  typed.on("close", () => fired++);
+  typed.bind(0, "127.0.0.1", () => {
+    removeThroughDyn(
+      typed,
+      () => fired,
+      () => {
+        typed.close();
+        next();
+      },
+    );
+  });
+}
+
+function removeThroughDyn(t, fired, done) {
+  t.removeAllListeners("close");
+  t.on("close", () => console.log("typed removed", fired()));
+  setTimeout(done, 20);
+}
+
+function throwingRemoveListener(s, next) {
+  s.on("removeListener", () => {
+    throw new Error("meta");
+  });
+  s.on("close", () => console.log("never"));
+  try {
+    s.removeAllListeners("close");
+  } catch (err) {
+    console.log("meta threw", err.message);
+  }
+  s.removeAllListeners();
+  next();
+}
+
+function wrapperProbe(sock, done) {
+  let calls = 0;
+  sock.once("never", () => calls++);
+  const raw = sock.rawListeners("never")[0];
+  sock.bind(0, "127.0.0.1", () => {
+    sock.close();
+    setTimeout(() => {
+      console.log("saved wrapper", String(raw()), calls);
+      done();
+    }, 20);
+  });
+}
+
+function savedWrapperAfterClose(next) {
+  let holder;
+  holder = dgram.createSocket("udp4");
+  wrapperProbe(holder, next);
+  holder = null;
+}
+
 function retryAfterAddressInUse(s, next) {
   const blocker = dgram.createSocket("udp4");
   blocker.bind(0, "127.0.0.1", () => {
@@ -277,11 +349,16 @@ const steps = [
   nestedBind,
   canceledBindCallback,
   retryAfterAddressInUse,
+  typedOptionsRecord,
+  proxyOptions,
+  throwingRemoveListener,
+  removeTypedListener,
   (s, next) => retryFromTypedErrorListener(next),
   closePendingBind,
   abandoned,
   closedWhileBinding,
   connectCallback,
+  (s, next) => savedWrapperAfterClose(next),
   (s, next) => retryAfterLookupError(s, next),
 ];
 

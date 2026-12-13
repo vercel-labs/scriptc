@@ -122,7 +122,10 @@ static void scr_dgram_dyn_release_v(void *p) {
   if (*link) *link = e->next;
   scr_closure_release(e->bind_listening);
   scr_closure_release(e->bind_error);
-  if (e->em != NULL) scr_emitter_release(e->em);
+  if (e->em != NULL) {
+    scr_emitter_observe(e->em, NULL, NULL);
+    scr_emitter_release(e->em);
+  }
   scr_dgram_release(e->s);
   free(e);
 }
@@ -214,6 +217,24 @@ static bool scr_dgram_is_proxy(const ScrDgramL *l) {
     if (l->cb->fn == scr_dgram_dyn_fires[ev]) return true;
   }
   return false;
+}
+
+/* removeAllListeners also clears the listeners typed code registered: the
+ * registry never held them. */
+static void scr_dgram_dyn_drop_typed(ScrDgramDyn *e, int ev) {
+  ScrDgramSocket *s = e->s;
+  if (ev < 0 || s->close_emitted) return;
+  ScrDgramLs *l = scr_dgram_native_list(s, ev);
+  for (size_t i = 0; i < l->n;) {
+    if (scr_dgram_is_proxy(&l->ls[i])) {
+      i++;
+      continue;
+    }
+    scr_closure_release(l->ls[i].cb);
+    memmove(&l->ls[i], &l->ls[i + 1], (l->n - i - 1) * sizeof *l->ls);
+    l->n--;
+  }
+  if (ev == SCR_DGRAM_EV_MESSAGE) scr_dgram_rearm(s);
 }
 
 /* Takes the event's proxy out of the socket's own list. */
@@ -597,7 +618,7 @@ static ScrDyn *scr_dgram_dyn_bind(ScrDgramDyn *e, ScrDyn *self, ScrDyn *const *a
   }
   e->binding = true;
   if (cb != NULL) scr_dgram_dyn_bind_watch(e, cb);
-  if (first->kind == SCR_DYN_OBJ) {
+  if (first->kind != SCR_DYN_NULL && scr_dyn_is_object(first)) {
     scr_dgram_bind_opts(s, first, NULL);
     if (scr_exc_pending()) {
       scr_dgram_dyn_bind_clear(e);
@@ -738,6 +759,11 @@ static ScrDyn *scr_dgram_dyn_member(ScrDgramDyn *e, ScrDyn *self, const char *me
     scr_dyn_this_push(e, SCR_DYNH_DGRAM_SOCKET);
     scr_emitter_release(scr_emitter_remove_all(e->em, key, all));
     scr_dyn_this_pop();
+    if (!scr_exc_pending() && all) {
+      for (int ev = 0; ev < SCR_DGRAM_EV_COUNT; ev++) scr_dgram_dyn_drop_typed(e, ev);
+    } else if (!scr_exc_pending()) {
+      scr_dgram_dyn_drop_typed(e, scr_dgram_dyn_ev_of_key(key));
+    }
     scr_str_release(key);
     return scr_exc_pending() ? NULL : scr_dyn_retain(self);
   }
@@ -915,6 +941,7 @@ static void scr_dgram_dyn_cleanup(void) {
     e->cleaned = true;
     e->rc++;
     scr_dgram_dyn_bind_clear(e);
+    if (e->em != NULL) scr_emitter_observe(e->em, NULL, NULL);
     if (e->em != NULL) {
       scr_emitter_release(e->em);
       e->em = NULL;

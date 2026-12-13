@@ -1516,13 +1516,29 @@ static const ScrDyn *scr_dgram_options_view(const ScrDyn *v, ScrDyn **owned) {
   return v;
 }
 
+/* Whether a bind argument is Node's options form: any non-null object,
+ * including a proxy or an array, which read their members like any other
+ * object. */
+static bool scr_dgram_options_object(const ScrDyn *v) {
+  return v->kind != SCR_DYN_NULL && scr_dyn_is_object(v);
+}
+
 /* An options member read the way Node reads a property: a getter runs.
  * True with the value (+1 in *out) when the member is present and not
  * undefined; false when it is absent or its getter threw (exception
  * pending). */
 static bool scr_dgram_opt_read(const ScrDyn *obj, const char *name, size_t len, ScrDyn **out) {
-  if (obj == NULL || obj->kind != SCR_DYN_OBJ) return false;
-  ScrDyn *v = scr_dyn_obj_read(obj, name, len);
+  if (obj == NULL || !scr_dgram_options_object(obj)) return false;
+  ScrDyn *v;
+  if (obj->kind == SCR_DYN_OBJ) {
+    v = scr_dyn_obj_read(obj, name, len);
+  } else {
+    ScrStr *key = scr_str_new(name, len);
+    ScrDyn *key_value = scr_dyn_new_str(key);
+    scr_str_release(key);
+    v = scr_dyn_reflect_get((ScrDyn *)obj, key_value, (ScrDyn *)obj);
+    scr_dyn_release(key_value);
+  }
   if (v == NULL) return false;
   if (v->kind == SCR_DYN_UNDEF) {
     scr_dyn_release(v);
@@ -1840,7 +1856,7 @@ void scr_dgram_bind_opts(ScrDgramSocket *s, const ScrDyn *options, ScrClosure *c
     scr_dyn_release(owned);
     return;
   }
-  if (!empty && v->kind != SCR_DYN_OBJ) {
+  if (!empty && !scr_dgram_options_object(v)) {
     scr_dyn_arg_type_fail("options", "of type object", v);
     scr_dyn_release(owned);
     scr_closure_release(cb);

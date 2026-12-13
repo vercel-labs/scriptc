@@ -16,7 +16,7 @@ compat-absent-node-apis.ts:21:12 - error SC0001: No overload matches this call.
   The last overload gave the following error.
     Argument of type '"worker"' is not assignable to parameter of type '"uncaughtException" | "uncaughtExceptionMonitor"'.
 
-  20 | // process: the worker events and the execve entry point.
+  20 | // process: the worker events.
   21 | process.on("worker", () => {});
      |            ^~~~~~~~
   22 | process.on("workerMessage", () => {});
@@ -28,13 +28,4 @@ compat-absent-node-apis.ts:22:12 - error SC0001: No overload matches this call.
   21 | process.on("worker", () => {});
   22 | process.on("workerMessage", () => {});
      |            ^~~~~~~~~~~~~~~
-  23 | process.execve("/bin/true", []);
-
-compat-absent-node-apis.ts:23:9 - error SC0001: Property 'execve' does not exist on type '{ getBuiltinModule(id: string): unknown; hrtime: { (time?: [number, number] | undefined): [number, number]; bigint(): bigint; }; argv: string[]; platform: string; readonly arch: string; readonly versions: ProcessVersions; ... 72 more ...; disconnect(): void; }'.
-
-  22 | process.on("workerMessage", () => {});
-  23 | process.execve("/bin/true", []);
-     |         ^~~~~~
-  24 | 
-
-  hint: the project has no @types/node, so scriptc types Node with its bundled declarations, which list only the members that compile natively — 'execve' does not compile natively yet (https://scriptc.dev/limitations); installing @types/node turns this into a located refusal with a hint
+  23 | 

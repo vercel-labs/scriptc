@@ -86415,7 +86415,6 @@
           "tests/corpus/process-env-computed-keys.js",
           "tests/corpus/process-env-dynamic-access.cjs",
           "tests/corpus/process-execve-arguments.cjs",
-          "tests/corpus/process-execve-arguments.mjs",
           "tests/corpus/process-execve-image-swap.ts",
           "tests/corpus/process-exit-argument.cjs",
           "tests/corpus/process-exit-event.mjs",
@@ -87161,8 +87160,7 @@
         "evidence": "compiler-feature:process.process.execve",
         "tests": [
           "tests/corpus/process-execve-image-swap.ts",
-          "tests/corpus/process-execve-arguments.cjs",
-          "tests/corpus/process-execve-arguments.mjs"
+          "tests/corpus/process-execve-arguments.cjs"
         ]
       },
       "anchorSource": "exact"

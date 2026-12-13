@@ -11588,285 +11588,10 @@ void scr_throw_prop_type(const ScrStr *name, const ScrStr *expected, const ScrDy
   scr_dyn_prop_type_fail(name->data, expected->data, got);
 }
 
-static const char *const scr_inspect_c0[32] = {
-  "\\x00", "\\x01", "\\x02", "\\x03", "\\x04", "\\x05", "\\x06", "\\x07",
-  "\\b",   "\\t",   "\\n",   "\\x0B", "\\f",   "\\r",   "\\x0E", "\\x0F",
-  "\\x10", "\\x11", "\\x12", "\\x13", "\\x14", "\\x15", "\\x16", "\\x17",
-  "\\x18", "\\x19", "\\x1A", "\\x1B", "\\x1C", "\\x1D", "\\x1E", "\\x1F",
-};
-
-/* Whether `key` spells an identifier, which inspect prints bare. */
-static bool scr_inspect_bare_key(const char *key, size_t len) {
-  if (len == 0 || (key[0] >= '0' && key[0] <= '9')) return false;
-  for (size_t i = 0; i < len; i++) {
-    unsigned char c = (unsigned char)key[i];
-    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' ||
-        c == '$')
-      continue;
-    return false;
-  }
-  return true;
-}
-
-#define SCR_INSPECT_BRIEF_DEPTH 2
-#define SCR_INSPECT_BRIEF_MAX 128
-#define SCR_INSPECT_BRIEF_COUNT 64
-
-/* How many bytes one element of a typed array occupies. */
-static size_t scr_inspect_elem_width(ScrBytesElem elem) {
-  switch (elem) {
-  case SCR_BYTES_U8:
-  case SCR_BYTES_I8:
-  case SCR_BYTES_U8C: return 1;
-  case SCR_BYTES_U16:
-  case SCR_BYTES_I16:
-  case SCR_BYTES_F16: return 2;
-  case SCR_BYTES_U32:
-  case SCR_BYTES_I32:
-  case SCR_BYTES_F32: return 4;
-  default: return 8;
-  }
-}
-
-/* Appends `len` bytes at *n, clipping at cap - 1 characters and keeping buf
- * NUL-terminated (cap counts the terminator). Reports whether it had to clip. */
-static bool scr_brief_put(char *buf, size_t cap, size_t *n, const char *text, size_t len) {
-  if (cap == 0) return true;
-  if (*n >= cap - 1) return true;
-  size_t room = cap - 1 - *n;
-  size_t take = len < room ? len : room;
-  memcpy(buf + *n, text, take);
-  *n += take;
-  buf[*n] = 0;
-  return take < len;
-}
-
-static bool scr_brief_char(char *buf, size_t cap, size_t *n, char c) {
-  return scr_brief_put(buf, cap, n, &c, 1);
-}
-
-/* One float element: scr_f64_to_str drops the sign of a negative zero, which
- * the float views print as "-0". */
-static void scr_inspect_float_text(double value, char *out, size_t cap) {
-  if (value == 0 && signbit(value)) {
-    snprintf(out, cap, "-0");
-    return;
-  }
-  (void)scr_f64_to_str(value, out);
-}
-
-/* One element of a typed array the way inspect prints it: plain integers and
- * floats, a `n` suffix for the BigInt views. */
-static void scr_inspect_elem_text(const ScrBytes *bytes, size_t index, char *out, size_t cap) {
-  const unsigned char *p = bytes->data + index * scr_inspect_elem_width(bytes->elem);
-  switch (bytes->elem) {
-  case SCR_BYTES_I8: {
-    int8_t v;
-    memcpy(&v, p, sizeof v);
-    snprintf(out, cap, "%d", (int)v);
-    return;
-  }
-  case SCR_BYTES_U8C:
-  case SCR_BYTES_U8:
-    snprintf(out, cap, "%u", (unsigned)*p);
-    return;
-  case SCR_BYTES_I16: {
-    int16_t v;
-    memcpy(&v, p, sizeof v);
-    snprintf(out, cap, "%d", (int)v);
-    return;
-  }
-  case SCR_BYTES_U16: {
-    uint16_t v;
-    memcpy(&v, p, sizeof v);
-    snprintf(out, cap, "%u", (unsigned)v);
-    return;
-  }
-  case SCR_BYTES_I32: {
-    int32_t v;
-    memcpy(&v, p, sizeof v);
-    snprintf(out, cap, "%d", (int)v);
-    return;
-  }
-  case SCR_BYTES_U32: {
-    uint32_t v;
-    memcpy(&v, p, sizeof v);
-    snprintf(out, cap, "%u", (unsigned)v);
-    return;
-  }
-  case SCR_BYTES_F32: {
-    float v;
-    memcpy(&v, p, sizeof v);
-    scr_inspect_float_text((double)v, out, cap);
-    return;
-  }
-  case SCR_BYTES_F16: {
-    uint16_t bits;
-    memcpy(&bits, p, sizeof bits);
-    scr_inspect_float_text(scr_f16_to_f64(bits), out, cap);
-    return;
-  }
-  case SCR_BYTES_F64: {
-    double v;
-    memcpy(&v, p, sizeof v);
-    scr_inspect_float_text(v, out, cap);
-    return;
-  }
-#ifdef SCR_JS_OBJECT_MODEL
-  case SCR_BYTES_I64: {
-    int64_t v;
-    memcpy(&v, p, sizeof v);
-    snprintf(out, cap, "%lldn", (long long)v);
-    return;
-  }
-  case SCR_BYTES_U64: {
-    uint64_t v;
-    memcpy(&v, p, sizeof v);
-    snprintf(out, cap, "%llun", (unsigned long long)v);
-    return;
-  }
-#endif
-  default:
-    out[0] = 0;
-  }
-}
-
-/* The Received tail's rendering of one value at `depth`, laid out the way
- * util.inspect lays it out and clipped at SCR_INSPECT_BRIEF_MAX characters
- * (which *clipped reports) the way Node's message clips it. */
-static const char *scr_dyn_inspect_brief(const ScrDyn *v, char *buf, size_t cap, int depth,
-                                         bool *clipped) {
-  size_t n = 0;
-  if (cap == 0) return buf;
-  buf[0] = 0;
-  if (v->kind == SCR_DYN_TYPED_REF) {
-    ScrDyn *snapshot = scr_dyn_typed_ref_materialize(v);
-    if (snapshot == NULL) {
-      *clipped |= scr_brief_put(buf, cap, &n, "[object]", 8);
-    } else {
-      (void)scr_dyn_inspect_brief(snapshot, buf, cap, depth, clipped);
-      scr_dyn_release(snapshot);
-    }
-    return buf;
-  }
-  if (v->kind == SCR_DYN_OBJ || v->kind == SCR_DYN_ARR) {
-    bool is_array = v->kind == SCR_DYN_ARR;
-    if (depth > SCR_INSPECT_BRIEF_DEPTH) {
-      *clipped |= scr_brief_put(buf, cap, &n, is_array ? "[Array]" : "[Object]", is_array ? 7 : 8);
-      return buf;
-    }
-    size_t limit = cap - 1;
-    size_t count = 0;
-    if (!is_array) {
-      for (size_t i = 0; i < scr_dyn_obj_count(v) && count < SCR_INSPECT_BRIEF_COUNT; i++)
-        if (scr_dyn_obj_prop_at(v, i).enumerable) count++;
-    }
-    *clipped |= scr_brief_char(buf, cap, &n, is_array ? '[' : '{');
-    if (is_array ? scr_dyn_arr_len(v) > 0 : count > 0) {
-      size_t shown = 0;
-      if (!is_array) {
-        for (size_t i = 0; i < scr_dyn_obj_count(v) && n < limit; i++) {
-          ScrDynProp prop = scr_dyn_obj_prop_at(v, i);
-          if (!prop.enumerable) continue;
-          char scratch[96];
-          char member[64];
-          *clipped |= scr_brief_put(buf, cap, &n, " ", 1);
-          if (scr_inspect_bare_key(prop.key, prop.key_len)) {
-            *clipped |= scr_brief_put(buf, cap, &n, prop.key, prop.key_len);
-          } else {
-            ScrStr *key_text = scr_str_new(prop.key, prop.key_len);
-            ScrDyn *key_value = scr_dyn_new_str(key_text);
-            scr_str_release(key_text);
-            (void)scr_dyn_inspect_brief(key_value, member, sizeof member, depth + 1, clipped);
-            scr_dyn_release(key_value);
-            *clipped |= scr_brief_put(buf, cap, &n, member, strlen(member));
-          }
-          *clipped |= scr_brief_put(buf, cap, &n, ": ", 2);
-          if (prop.accessor) {
-            const char *accessor = prop.getter != NULL && prop.setter != NULL ? "[Getter/Setter]"
-                                   : prop.getter != NULL                        ? "[Getter]"
-                                                                                : "[Setter]";
-            *clipped |= scr_brief_put(buf, cap, &n, accessor, strlen(accessor));
-          } else {
-            (void)scr_dyn_inspect_brief(prop.value, scratch, sizeof scratch, depth + 1, clipped);
-            *clipped |= scr_brief_put(buf, cap, &n, scratch, strlen(scratch));
-          }
-          if (++shown < count) *clipped |= scr_brief_char(buf, cap, &n, ',');
-        }
-      } else {
-        double length = scr_dyn_arr_len(v);
-        for (double i = 0; i < length && n < limit;) {
-          char scratch[96];
-          if (!scr_dyn_arr_has_index(v, (size_t)i)) {
-            double run = 1;
-            while (i + run < length && !scr_dyn_arr_has_index(v, (size_t)(i + run))) run++;
-            char holes[48];
-            snprintf(holes, sizeof holes, " <%d empty item%s>", (int)run, run == 1 ? "" : "s");
-            *clipped |= scr_brief_put(buf, cap, &n, holes, strlen(holes));
-            i += run;
-          } else {
-            ScrDyn *item = scr_dyn_arr_at(v, i);
-            *clipped |= scr_brief_put(buf, cap, &n, " ", 1);
-            if (item == NULL) {
-              *clipped |= scr_brief_put(buf, cap, &n, "undefined", 9);
-            } else {
-              (void)scr_dyn_inspect_brief(item, scratch, sizeof scratch, depth + 1, clipped);
-              *clipped |= scr_brief_put(buf, cap, &n, scratch, strlen(scratch));
-              scr_dyn_release(item);
-            }
-            i++;
-          }
-          if (i < length) *clipped |= scr_brief_char(buf, cap, &n, ',');
-        }
-      }
-      *clipped |= scr_brief_put(buf, cap, &n, " ", 1);
-    }
-    *clipped |= scr_brief_char(buf, cap, &n, is_array ? ']' : '}');
-    return buf;
-  }
-  if (v->kind == SCR_DYN_BYTES && v->v.bytes->is_data_view) {
-    char sketch[32];
-    snprintf(sketch, sizeof sketch, "DataView(%zu) [ ... ]", v->v.bytes->len);
-    *clipped |= scr_brief_put(buf, cap, &n, sketch, strlen(sketch));
-    return buf;
-  }
-  if (v->kind == SCR_DYN_BYTES && depth <= SCR_INSPECT_BRIEF_DEPTH) {
-    const ScrBytes *bytes = v->v.bytes;
-    size_t limit = cap - 1;
-    SCR_BYTES_SNAPSHOT(bytes);
-    if (v->buffer) {
-      *clipped |= scr_brief_put(buf, cap, &n, bytes->len == 0 ? "<Buffer " : "<Buffer", bytes->len == 0 ? 8 : 7);
-      for (size_t i = 0; i < bytes->len && n < limit; i++) {
-        char hex[4];
-        snprintf(hex, sizeof hex, " %02x", bytes->data[i]);
-        *clipped |= scr_brief_put(buf, cap, &n, hex, 3);
-      }
-      *clipped |= scr_brief_char(buf, cap, &n, '>');
-      return buf;
-    }
-    char head[40];
-    snprintf(head, sizeof head, "%s(%zu) [", scr_bytes_elem_name(bytes->elem), bytes->len);
-    *clipped |= scr_brief_put(buf, cap, &n, head, strlen(head));
-    for (size_t i = 0; i < bytes->len && n < limit; i++) {
-      char element[48];
-      scr_inspect_elem_text(bytes, i, element, sizeof element);
-      if (i > 0) *clipped |= scr_brief_char(buf, cap, &n, ',');
-      *clipped |= scr_brief_char(buf, cap, &n, ' ');
-      *clipped |= scr_brief_put(buf, cap, &n, element, strlen(element));
-    }
-    *clipped |= scr_brief_put(buf, cap, &n, bytes->len == 0 ? "]" : " ]", bytes->len == 0 ? 1 : 2);
-    return buf;
-  }
-  {
-    const char *text = scr_dyn_inspect_lite(v, buf + n, cap - n);
-    if (text != buf + n) *clipped |= scr_brief_put(buf, cap, &n, text, strlen(text));
-  }
-  return buf;
-}
-
-/* ERR_INVALID_ARG_VALUE's "Received" tail: util.inspect where ERR_INVALID_ARG_TYPE
- * renders determineSpecificType, so strings quote and escape as inspect does and
- * scalars print plain. A deep shape keeps a bracket sketch. */
+/* ERR_INVALID_ARG_VALUE's "Received" tail — util.inspect where ARG_TYPE
+ * renders determineSpecificType: strings quote, scalars print plain.
+ * Deep shapes render their bracket sketch (enough for the validators'
+ * ladders; nothing observable pins the deep forms). */
 const char *scr_dyn_inspect_lite(const ScrDyn *v, char *buf, size_t cap) {
   switch (v->kind) {
   case SCR_DYN_NULL: return "null";
@@ -11877,63 +11602,30 @@ const char *scr_dyn_inspect_lite(const ScrDyn *v, char *buf, size_t cap) {
     return buf;
   }
   case SCR_DYN_STR: {
-    const ScrStr *s = v->v.str;
-    if (cap < 8) {
-      buf[0] = 0;
-      return buf;
+    ScrStr *shown = scr_str_inspect_value((ScrStr *)v->v.str);
+    size_t n = shown->len < cap ? shown->len : (cap > 0 ? cap - 1 : 0);
+    while (n > 0 && ((unsigned char)shown->data[n] & 0xC0) == 0x80) n--;
+    if (cap > 0) {
+      memcpy(buf, shown->data, n);
+      buf[n] = 0;
     }
-    char quote = '\'';
-    if (memchr(s->data, '\'', s->len) != NULL) {
-      if (memchr(s->data, '"', s->len) == NULL) quote = '"';
-      else if (memchr(s->data, '`', s->len) == NULL) quote = '`';
-    }
-    size_t n = 0;
-    buf[n++] = quote;
-    for (size_t i = 0; i < s->len; i++) {
-      unsigned char c = (unsigned char)s->data[i];
-      const char *escape = NULL;
-      if (c < 0x20) escape = scr_inspect_c0[c];
-      else if (c == '\\') escape = "\\\\";
-      else if (c == (unsigned char)quote) escape = quote == '\'' ? "\\'" : quote == '"' ? "\\\"" : "\\`";
-      size_t width = escape != NULL ? strlen(escape) : 1;
-      if (n + width + 5 > cap) {
-        memcpy(buf + n, "...", 3);
-        n += 3;
-        break;
-      }
-      if (escape != NULL) memcpy(buf + n, escape, width);
-      else buf[n] = (char)c;
-      n += width;
-    }
-    buf[n++] = quote;
-    buf[n] = 0;
+    scr_str_release(shown);
     return buf;
   }
   case SCR_DYN_ARR: return "[ ... ]";
   case SCR_DYN_OBJ: return "{ ... }";
   case SCR_DYN_BYTES: return "<Buffer ...>";
-  case SCR_DYN_FUNC:
-    snprintf(buf, cap, v->v.fn.name != NULL ? "[Function: %s]" : "[Function (anonymous)]",
-             v->v.fn.name != NULL ? v->v.fn.name : "");
-    return buf;
-  case SCR_DYN_SYMBOL: {
-    ScrStr *text = scr_sym_event_ops != NULL ? scr_sym_event_ops->to_string(v->v.symbol.value)
-                                             : NULL;
-    if (text == NULL) return "Symbol()";
-    snprintf(buf, cap, "%s", text->data);
-    scr_str_release(text);
-    return buf;
-  }
-  case SCR_DYN_BIGINT: {
-    ScrStr *digits = scr_bigint_to_string(v->v.bigint, 10);
-    snprintf(buf, cap, "%sn", digits->data);
-    scr_str_release(digits);
-    return buf;
-  }
   default: return "[object]";
   }
 }
 
+/* C0 controls as inspect's strEscape spells them (the `meta` table). */
+static const char *const scr_inspect_c0[32] = {
+  "\\x00", "\\x01", "\\x02", "\\x03", "\\x04", "\\x05", "\\x06", "\\x07",
+  "\\b",   "\\t",   "\\n",   "\\x0B", "\\f",   "\\r",   "\\x0E", "\\x0F",
+  "\\x10", "\\x11", "\\x12", "\\x13", "\\x14", "\\x15", "\\x16", "\\x17",
+  "\\x18", "\\x19", "\\x1A", "\\x1B", "\\x1C", "\\x1D", "\\x1E", "\\x1F",
+};
 
 /* util.inspect's string rendering (inspect.js strEscape) for one run of a
  * string value: single quotes unless the run contains one, then double
@@ -12062,15 +11754,234 @@ ScrStr *scr_str_inspect_value(ScrStr *s) {
   return scr_inspect_cut128(scr_jb_finish(&out));
 }
 
+#define SCR_BRIEF_DEPTH 2
+#define SCR_BRIEF_MAX 128
+
+/* Whether the tail already holds more than SCR_BRIEF_MAX UTF-16 units, the
+ * budget errors.js clips the rendered value at. */
+static bool scr_brief_full(const ScrJsonBuf *b) {
+  return b->len > SCR_BRIEF_MAX && scr_jb_utf16_units(b->data, b->len) > SCR_BRIEF_MAX;
+}
+
+/* Appends at most SCR_BRIEF_MAX UTF-16 units of borrowed text, so a huge key
+ * or function name costs a bounded copy and never splits a character. */
+static void scr_brief_put(ScrJsonBuf *b, const char *text, size_t len) {
+  if (len > SCR_BRIEF_MAX) {
+    size_t units = 0, i = 0;
+    while (i < len && units < SCR_BRIEF_MAX) {
+      unsigned char c = (unsigned char)text[i];
+      size_t width = c < 0xC0 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+      if (width > len - i) width = len - i;
+      units += width == 4 ? 2 : 1;
+      i += width;
+    }
+    len = i;
+  }
+  scr_jb_write(b, text, len);
+}
+
+/* Whether `key` spells an identifier, which inspect prints bare. */
+static bool scr_brief_bare_key(const char *key, size_t len) {
+  if (len == 0 || (key[0] >= '0' && key[0] <= '9')) return false;
+  for (size_t i = 0; i < len; i++) {
+    unsigned char c = (unsigned char)key[i];
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' ||
+        c == '$')
+      continue;
+    return false;
+  }
+  return true;
+}
+
+/* How many bytes one element of a typed array occupies. */
+static size_t scr_brief_elem_width(ScrBytesElem elem) {
+  if (elem == SCR_BYTES_U8 || elem == SCR_BYTES_I8 || elem == SCR_BYTES_U8C) return 1;
+  if (elem == SCR_BYTES_U16 || elem == SCR_BYTES_I16 || elem == SCR_BYTES_F16) return 2;
+  if (elem == SCR_BYTES_U32 || elem == SCR_BYTES_I32 || elem == SCR_BYTES_F32) return 4;
+  return 8;
+}
+
+/* One typed array element the way inspect prints it: plain integers, the
+ * float views with -0 kept (scr_f64_to_str would drop its sign), and the
+ * BigInt views' `n` suffix. */
+static void scr_brief_elem(ScrJsonBuf *b, const ScrBytes *bytes, size_t index) {
+  const unsigned char *p = bytes->data + index * scr_brief_elem_width(bytes->elem);
+  char text[40];
+  switch (bytes->elem) {
+#define SCR_BRIEF_INT(tag, type, cast, fmt) \
+  case tag: {                               \
+    type v;                                 \
+    memcpy(&v, p, sizeof v);                \
+    snprintf(text, sizeof text, fmt, cast v); \
+    break;                                  \
+  }
+    SCR_BRIEF_INT(SCR_BYTES_I8, int8_t, (int), "%d")
+    SCR_BRIEF_INT(SCR_BYTES_U8, uint8_t, (unsigned), "%u")
+    SCR_BRIEF_INT(SCR_BYTES_U8C, uint8_t, (unsigned), "%u")
+    SCR_BRIEF_INT(SCR_BYTES_I16, int16_t, (int), "%d")
+    SCR_BRIEF_INT(SCR_BYTES_U16, uint16_t, (unsigned), "%u")
+    SCR_BRIEF_INT(SCR_BYTES_I32, int32_t, (int), "%d")
+    SCR_BRIEF_INT(SCR_BYTES_U32, uint32_t, (unsigned), "%u")
+#ifdef SCR_JS_OBJECT_MODEL
+    SCR_BRIEF_INT(SCR_BYTES_I64, int64_t, (long long), "%lldn")
+    SCR_BRIEF_INT(SCR_BYTES_U64, uint64_t, (unsigned long long), "%llun")
+#endif
+#undef SCR_BRIEF_INT
+  case SCR_BYTES_F16:
+  case SCR_BYTES_F32:
+  case SCR_BYTES_F64: {
+    double value;
+    if (bytes->elem == SCR_BYTES_F16) {
+      uint16_t bits;
+      memcpy(&bits, p, sizeof bits);
+      value = scr_f16_to_f64(bits);
+    } else if (bytes->elem == SCR_BYTES_F32) {
+      float single;
+      memcpy(&single, p, sizeof single);
+      value = (double)single;
+    } else {
+      memcpy(&value, p, sizeof value);
+    }
+    if (value == 0 && signbit(value)) snprintf(text, sizeof text, "-0");
+    else (void)scr_f64_to_str(value, text);
+    break;
+  }
+  default: text[0] = 0;
+  }
+  scr_jb_puts(b, text);
+}
+
+/* The "Received" tail's rendering of one value, flat, as util.inspect lays it
+ * out at its default depth. Strings go through the string layout above, so
+ * quoting, escaping and the 10000-unit cap are the ones errors.js applies. */
+static void scr_brief_into(ScrJsonBuf *b, const ScrDyn *v, int depth) {
+  if (scr_brief_full(b)) return;
+  switch (v->kind) {
+  case SCR_DYN_NULL: scr_jb_puts(b, "null"); return;
+  case SCR_DYN_UNDEF: scr_jb_puts(b, "undefined"); return;
+  case SCR_DYN_BOOL: scr_jb_puts(b, v->v.b ? "true" : "false"); return;
+  case SCR_DYN_NUM: {
+    char text[32];
+    (void)scr_f64_to_str(v->v.num, text);
+    scr_jb_puts(b, v->v.num == 0 && signbit(v->v.num) ? "-0" : text);
+    return;
+  }
+  case SCR_DYN_STR:
+  case SCR_DYN_BIGINT:
+  case SCR_DYN_SYMBOL: {
+    ScrStr *text = v->kind == SCR_DYN_STR      ? scr_str_inspect_value(v->v.str)
+                   : v->kind == SCR_DYN_BIGINT ? scr_bigint_inspect(v->v.bigint)
+                                               : v->v.symbol.render(v->v.symbol.value);
+    scr_jb_put_str(b, text);
+    scr_str_release(text);
+    return;
+  }
+  case SCR_DYN_FUNC:
+    if (v->v.fn.name == NULL) return scr_jb_puts(b, "[Function (anonymous)]");
+    scr_jb_puts(b, "[Function: ");
+    scr_brief_put(b, v->v.fn.name, strlen(v->v.fn.name));
+    scr_jb_putc(b, ']');
+    return;
+  case SCR_DYN_TYPED_REF: {
+    ScrDyn *snapshot = scr_dyn_typed_ref_materialize(v);
+    if (snapshot == NULL) scr_jb_puts(b, "[object]");
+    else {
+      scr_brief_into(b, snapshot, depth);
+      scr_dyn_release(snapshot);
+    }
+    return;
+  }
+  case SCR_DYN_BYTES: {
+    const ScrBytes *bytes = v->v.bytes;
+    if (bytes->is_data_view) {
+      scr_jb_puts(b, "DataView [ ... ]");
+      return;
+    }
+    SCR_BYTES_SNAPSHOT(bytes);
+    if (v->buffer) {
+      scr_jb_puts(b, "<Buffer ");
+      for (size_t i = 0; i < bytes->len && !scr_brief_full(b); i++) {
+        char hex[8];
+        snprintf(hex, sizeof hex, i == 0 ? "%02x" : " %02x", bytes->data[i]);
+        scr_jb_puts(b, hex);
+      }
+      scr_jb_putc(b, '>');
+      return;
+    }
+    char head[48];
+    snprintf(head, sizeof head, "%s(%zu)", scr_bytes_elem_name(bytes->elem), bytes->len);
+    scr_jb_puts(b, head);
+    if (bytes->len == 0) return scr_jb_puts(b, " []");
+    scr_jb_puts(b, " [ ");
+    for (size_t i = 0; i < bytes->len && !scr_brief_full(b); i++) {
+      if (i > 0) scr_jb_puts(b, ", ");
+      scr_brief_elem(b, bytes, i);
+    }
+    scr_jb_puts(b, " ]");
+    return;
+  }
+  case SCR_DYN_ARR:
+  case SCR_DYN_OBJ: {
+    bool is_array = v->kind == SCR_DYN_ARR;
+    if (depth > SCR_BRIEF_DEPTH) return scr_jb_puts(b, is_array ? "[Array]" : "[Object]");
+    double length = is_array ? scr_dyn_arr_len(v) : 0;
+    size_t shown = 0;
+    scr_jb_putc(b, is_array ? '[' : '{');
+    for (double i = 0; is_array && i < length && !scr_brief_full(b);) {
+      scr_jb_puts(b, shown++ == 0 ? " " : ", ");
+      if (!scr_dyn_arr_has_index(v, (size_t)i)) {
+        double run = 1;
+        while (i + run < length && !scr_dyn_arr_has_index(v, (size_t)(i + run))) run++;
+        char holes[40];
+        snprintf(holes, sizeof holes, "<%d empty item%s>", (int)run, run == 1 ? "" : "s");
+        scr_jb_puts(b, holes);
+        i += run;
+        continue;
+      }
+      ScrDyn *item = scr_dyn_arr_at(v, i++);
+      if (item == NULL) scr_jb_puts(b, "undefined");
+      else {
+        scr_brief_into(b, item, depth + 1);
+        scr_dyn_release(item);
+      }
+    }
+    for (size_t i = 0; !is_array && i < scr_dyn_obj_count(v) && !scr_brief_full(b); i++) {
+      ScrDynProp prop = scr_dyn_obj_prop_at(v, i);
+      if (!prop.enumerable) continue;
+      scr_jb_puts(b, shown++ == 0 ? " " : ", ");
+      if (scr_brief_bare_key(prop.key, prop.key_len)) scr_brief_put(b, prop.key, prop.key_len);
+      else {
+        ScrStr *key = scr_str_new(prop.key, prop.key_len);
+        ScrStr *quoted = scr_str_inspect_value(key);
+        scr_jb_put_str(b, quoted);
+        scr_str_release(quoted);
+        scr_str_release(key);
+      }
+      scr_jb_puts(b, ": ");
+      if (prop.accessor) {
+        scr_jb_puts(b, prop.getter != NULL && prop.setter != NULL ? "[Getter/Setter]"
+                        : prop.getter != NULL                      ? "[Getter]"
+                                                                   : "[Setter]");
+      } else {
+        scr_brief_into(b, prop.value, depth + 1);
+      }
+    }
+    scr_jb_puts(b, shown == 0 ? (is_array ? "]" : "}") : (is_array ? " ]" : " }"));
+    return;
+  }
+  default: scr_jb_puts(b, "[object]"); return;
+  }
+}
+
 /* Node's ERR_INVALID_ARG_VALUE thrower: "The <argument|property> '<name>'
  * <reason>. Received <inspected>" — the argument/property choice follows
  * errors.js (a dotted name is a property path). `reason` defaults to
  * "is invalid" when NULL. TypeError, like Node's default. */
 void scr_dyn_arg_value_fail(const char *name, const char *reason, const ScrDyn *got) {
-  char insp[264];
-  bool clipped = false;
-  const char *d = scr_dyn_inspect_brief(got, insp, sizeof insp, 0, &clipped);
-  size_t len = strlen(d);
+  ScrJsonBuf tail;
+  scr_jb_init(&tail);
+  scr_brief_into(&tail, got, 0);
+  ScrStr *shown = scr_inspect_cut128(scr_jb_finish(&tail));
   ScrJsonBuf b;
   scr_jb_init(&b);
   scr_jb_puts(&b, "The ");
@@ -12079,16 +11990,8 @@ void scr_dyn_arg_value_fail(const char *name, const char *reason, const ScrDyn *
   scr_jb_puts(&b, "' ");
   scr_jb_puts(&b, reason != NULL ? reason : "is invalid");
   scr_jb_puts(&b, ". Received ");
-  if (len > SCR_INSPECT_BRIEF_MAX) {
-    char head[SCR_INSPECT_BRIEF_MAX + 1];
-    memcpy(head, d, SCR_INSPECT_BRIEF_MAX);
-    head[SCR_INSPECT_BRIEF_MAX] = 0;
-    scr_jb_puts(&b, head);
-    scr_jb_puts(&b, "...");
-  } else {
-    scr_jb_puts(&b, d);
-    if (clipped) scr_jb_puts(&b, "...");
-  }
+  scr_jb_put_str(&b, shown);
+  scr_str_release(shown);
   ScrStr *msg = scr_jb_finish(&b);
   scr_throw_error_msg_code(SCR_ERR_TYPE, msg->data, msg->len,
                            "ERR_INVALID_ARG_VALUE");

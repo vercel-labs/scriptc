@@ -408,6 +408,7 @@ static void scr_worker_thread_run(ScrWorkerThread *worker) {
   scr_context_stop_flag(&worker->cancel);
   scr_context_env_enter(worker->environment);
   worker->environment = NULL;
+  scr_env_no_warnings_init();
   scr_worker_current = worker;
   /* worker.performance reads this thread's loop metrics from its creator. */
   scr_context_publish_loop_metrics = scr_worker_publish_loop_metrics;

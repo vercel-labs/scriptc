@@ -10,12 +10,14 @@ import {
   nearestInvalidPackageJsonPath,
   projectDtsRuntimeSibling,
   resolveBareModule,
+  resolveExports,
   rememberProjectTypes,
   rememberedProjectTypes,
   resolveInTypeRoots,
   resolveProjectModule,
   resolveTypesAsProject,
   resolveWorkspaceSourceModule,
+  setProjectCustomConditions,
   setProjectPathMappings,
   setProjectRealm,
 } from "./resolve.js";
@@ -31,7 +33,10 @@ test("resolver reset clears the active project package realm", async () => {
     const runtime = join(src, "value.js");
     await mkdir(src);
     await Promise.all([
-      writeFile(join(dir, "package.json"), '{"type":"module"}\n'),
+      writeFile(
+        join(dir, "package.json"),
+        '{"type":"module","imports":{"#value":{"source":"./src/value.js"}}}\n',
+      ),
       writeFile(declaration, "export declare const value: number;\n"),
       writeFile(runtime, "export const value = 1;\n"),
     ]);
@@ -39,12 +44,15 @@ test("resolver reset clears the active project package realm", async () => {
     clearResolveCaches();
     setProjectRealm(join(src, "main.ts"));
     expect(projectDtsRuntimeSibling(declaration)).toBe(runtime);
+    setProjectCustomConditions(["source"]);
     setProjectPathMappings({ "@app/value": [join(src, "value")] });
     expect(resolveProjectModule(join(src, "main.ts"), "@app/value")).toBe(runtime);
+    expect(resolveProjectModule(join(src, "main.ts"), "#value")).toBe(runtime);
 
     clearResolveCaches();
     expect(projectDtsRuntimeSibling(declaration)).toBeNull();
     expect(resolveProjectModule(join(src, "main.ts"), "@app/value")).toBeNull();
+    expect(resolveProjectModule(join(src, "main.ts"), "#value")).toBeNull();
   } finally {
     clearResolveCaches();
     await rm(dir, { recursive: true, force: true });
@@ -172,8 +180,17 @@ test("package imports inside a --npm-static package answer the shipped JavaScrip
           name: "colors",
           version: "1.0.0",
           type: "module",
-          exports: "./source/index.js",
+          exports: {
+            ".": "./source/index.js",
+            "./detect": {
+              node: {
+                import: "./source/vendor/detect/index.js",
+                require: "./source/vendor/detect/require.cjs",
+              },
+            },
+          },
           imports: {
+            "#self": "colors/detect",
             "#styles": "./source/vendor/styles/index.js",
             "#detect": {
               node: "./source/vendor/detect/index.js",
@@ -186,6 +203,7 @@ test("package imports inside a --npm-static package answer the shipped JavaScrip
       writeFile(join(pkg, "source", "index.d.ts"), "export {};\n"),
       writeFile(join(vendor, "styles", "index.js"), "export default {};\n"),
       writeFile(join(vendor, "styles", "index.d.ts"), "export {};\n"),
+      writeFile(join(vendor, "detect", "require.cjs"), "module.exports = 1;\n"),
       writeFile(join(vendor, "detect", "index.js"), "export default 1;\n"),
       writeFile(join(vendor, "detect", "index.d.ts"), "export {};\n"),
       writeFile(join(vendor, "detect", "browser.js"), "export default 0;\n"),
@@ -201,6 +219,12 @@ test("package imports inside a --npm-static package answer the shipped JavaScrip
     setNpmStaticPackages(["colors"]);
     expect(resolveProjectModule(from, "#styles")).toBe(join(vendor, "styles", "index.js"));
     expect(resolveProjectModule(from, "#detect")).toBe(join(vendor, "detect", "index.js"));
+    for (const specifier of ["colors/detect", "#self"]) {
+      expect(resolveProjectModule(from, specifier)).toBe(join(vendor, "detect", "index.js"));
+      expect(resolveProjectModule(from, specifier, "require")).toBe(
+        join(vendor, "detect", "require.cjs"),
+      );
+    }
     expect(resolveProjectModule(from, "#missing")).toBeNull();
   } finally {
     setNpmStaticPackages([]);
@@ -544,4 +568,34 @@ test("a project package-imports target with a declaration twin answers the runti
     clearResolveCaches();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+const RUNTIME_EXPORT_CONDITIONS = new Set(["import", "node", "default"]);
+
+test("an exports pattern tie goes to the longer key, as Node's PATTERN_KEY_COMPARE says", () => {
+  // "./foo.mjs" matches both "./*" and "./*.mjs": the equal literal prefix
+  // ("./") breaks toward the longer key, so the .mjs pattern's target wins.
+  const shorterFirst = { "./*": "./fallback/*.js", "./*.mjs": "./esm/*.mjs" };
+  const longerFirst = { "./*.mjs": "./esm/*.mjs", "./*": "./fallback/*.js" };
+  expect(resolveExports(shorterFirst, "./foo.mjs", RUNTIME_EXPORT_CONDITIONS)).toBe(
+    "./esm/foo.mjs",
+  );
+  expect(resolveExports(longerFirst, "./foo.mjs", RUNTIME_EXPORT_CONDITIONS)).toBe("./esm/foo.mjs");
+  // The tie only breaks after the literal prefix: a longer key behind a
+  // shorter prefix still loses to the deeper prefix.
+  expect(
+    resolveExports(
+      { "./*": "./fallback/*", "./lib/*.js": "./lib/*.js" },
+      "./lib/a.js",
+      RUNTIME_EXPORT_CONDITIONS,
+    ),
+  ).toBe("./lib/a.js");
+});
+
+test("an exports key with more than one '*' is not a pattern", () => {
+  // Node's PATTERN_KEY_COMPARE ignores a key whose last '*' is not its first,
+  // so "./a/*" takes the "./*" pattern instead of the "./*/*" key.
+  const exports = { "./*/*": "./deep/*", "./*": "./fallback/*" };
+  expect(resolveExports(exports, "./a/*", RUNTIME_EXPORT_CONDITIONS)).toBe("./fallback/a/*");
+  expect(resolveExports({ "./*/*": "./deep/*" }, "./a/*", RUNTIME_EXPORT_CONDITIONS)).toBeNull();
 });

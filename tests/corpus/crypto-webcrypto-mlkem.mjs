@@ -13,10 +13,24 @@ console.log("enc", Object.keys(enc).sort().join(","), enc.ciphertext.byteLength,
 const dec = await s.decapsulateBits({ name: "ML-KEM-768" }, pair.privateKey, enc.ciphertext);
 console.log("dec", Buffer.from(dec).equals(Buffer.from(enc.sharedKey)));
 const ctx = new Uint8Array([1, 2, 3]);
+const otherCtx = new Uint8Array([9, 9, 9]);
 const encCtx = await s.encapsulateBits({ name: "ML-KEM-768", context: ctx }, pair.publicKey);
 const decCtx = await s.decapsulateBits({ name: "ML-KEM-768", context: ctx }, pair.privateKey, encCtx.ciphertext);
+const decOther = await s.decapsulateBits({ name: "ML-KEM-768", context: otherCtx }, pair.privateKey, encCtx.ciphertext);
 const decNoCtx = await s.decapsulateBits({ name: "ML-KEM-768" }, pair.privateKey, encCtx.ciphertext);
-console.log("ctx", Buffer.from(decCtx).equals(Buffer.from(encCtx.sharedKey)), Buffer.from(decNoCtx).equals(Buffer.from(encCtx.sharedKey)));
+const recovers = (shared) => Buffer.from(shared).equals(Buffer.from(encCtx.sharedKey));
+console.log("context ignored", recovers(decCtx), recovers(decOther), recovers(decNoCtx));
+let contextReads = 0;
+const trapped = {
+  name: "ML-KEM-768",
+  get context() {
+    contextReads += 1;
+    throw new Error("context read");
+  },
+};
+const trappedEnc = await s.encapsulateBits(trapped, pair.publicKey);
+const trappedDec = await s.decapsulateBits(trapped, pair.privateKey, trappedEnc.ciphertext);
+console.log("context reads", contextReads);
 console.log(
   "export",
   (await s.exportKey("spki", pair.publicKey)).byteLength,
@@ -44,6 +58,13 @@ const dk = await s.decapsulateKey(
   ["encrypt"],
 );
 console.log("deckey", dk.type, dk.algorithm.name, dk.algorithm.length);
+const encapsulatedRaw = await s.exportKey("raw", ek.sharedKey);
+const recoveredRaw = await s.exportKey("raw", dk);
+console.log(
+  "deckey recovered",
+  encapsulatedRaw.byteLength,
+  Buffer.from(recoveredRaw).equals(Buffer.from(encapsulatedRaw)),
+);
 try {
   await s.decapsulateBits({ name: "ML-KEM-768" }, pair.privateKey, new Uint8Array(3));
 } catch (e) {

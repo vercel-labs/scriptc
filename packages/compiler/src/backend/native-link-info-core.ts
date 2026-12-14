@@ -42,6 +42,10 @@ export interface NativeLinkFeatures {
   /** The WebAssembly API (scr_wasm.c). Absent when unused, so programs
    * without it keep their link identity. */
   wasm?: boolean;
+  /** The stack-switching build of scr_wasm.c (SCR_WASM_JSPI): a program that
+   * uses WebAssembly.Suspending, promising or SuspendError. Absent for every
+   * other Wasm program, so their objects stay identical. */
+  wasmJspi?: boolean;
   /** The program assigns process.emitWarning: links the
    * SCR_WARNING_REPLACE variant of the dyn-async unit. */
   warningReplace?: boolean;
@@ -243,6 +247,8 @@ export interface NativeLinkFeatures {
    * program, including one that only casts records, so a cast alone keeps
    * its runtime objects byte for byte. */
   recordSourceGet?: boolean;
+  /** Captured stack frames (scr_traceback.c): external IR only. */
+  tracebacks?: boolean;
   /** Decimal digit forms for float formatting (scr_float_digits.c):
    * external IR only. */
   floatDigits?: boolean;

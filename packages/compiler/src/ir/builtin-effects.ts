@@ -403,6 +403,9 @@ const MAY_THROW_LIB_FNS_PART_1: readonly IrLibFn[] = [
   "wasm.moduleExports",
   "wasm.moduleCustomSections",
   "wasm.valueOf",
+  "wasm.suspendingNew",
+  "wasm.promising",
+  "wasm.notConstructor",
   "events.addAbortListener",
   "fetch.streamNew",
   "fetch.streamFrom",
@@ -1214,6 +1217,9 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "date.checkedValue",
   "util.parseArgs",
   "util.getCallSites",
+  // A stack read: the call site must record the frame's position before the
+  // capture runs (the same treatment as util.getCallSites).
+  "traceback.capture",
   "util.parseEnv",
   "util.getSystemErrorName",
   "util.getSystemErrorMessage",

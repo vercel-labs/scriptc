@@ -2346,6 +2346,10 @@ const RUNTIME_FEATURE_RULES = {
    * A program without the read records none: its generators take no
    * dynamic value. */
   genReceiver: rule({ fns: ["dyn.generatorThis"] }),
+  /** Captured stack frames for producer entry wrappers (scr_traceback.c):
+   * the traceback.capture call. Absent for every TypeScript program, whose
+   * stacks arrive through Error.stack and util.getCallSites. */
+  tracebacks: rule({ prefixes: ["traceback."] }),
   /** Decimal digit forms for Go/Python float formatting
    * (scr_float_digits.c): the four num.* digit calls. Absent for every
    * TypeScript program, which formats through num.toFixed/toExponential. */
@@ -3075,6 +3079,25 @@ const RUNTIME_FEATURE_RULES = {
   }),
   /** The WebAssembly API (scr_wasm.c). */
   wasm: rule({ prefixes: ["wasm."] }),
+  /** WebAssembly's stack switching (scr_wasm.c's SCR_WASM_JSPI build):
+   * WebAssembly.Suspending and WebAssembly.promising, plus the SuspendError
+   * class (the lowering carries its index in `wasm.errorNew` and
+   * `wasm.is`). Every other WebAssembly program keeps the default build. */
+  wasmJspi: rule({
+    fns: ["wasm.promising", "wasm.suspendingNew", "wasm.notConstructor"],
+    libCall: (node) =>
+      ((node.fn === "wasm.errorNew" || node.fn === "wasm.is") &&
+        node.args.some((arg) => arg.kind === "numLit" && (arg.value === 8 || arg.value === 9))) ||
+      // WebAssembly.promising read as a value (wasm.function's kind 3), and
+      // WebAssembly.Suspending called without new (wasm.withoutNew's kind 5):
+      // both name members the default build does not carry.
+      (node.fn === "wasm.function" &&
+        node.args[0]?.kind === "numLit" &&
+        node.args[0].value === 3) ||
+      (node.fn === "wasm.withoutNew" &&
+        node.args[0]?.kind === "numLit" &&
+        node.args[0].value === 5),
+  }),
   /** crypto.subtle importKey/sign/verify/digest and CryptoKey:
    * scr_webcrypto.c. A KeyObject's toCryptoKey on an untyped value
    * dispatches through the KeyObject handle, whose conversion hook that
@@ -3362,6 +3385,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     dynBuffer: false,
     dynBufferMembers: false,
     genReceiver: false,
+    tracebacks: false,
     floatDigits: false,
     bufferPrototypeObject: false,
     inspectFunctionValue: false,
@@ -3378,6 +3402,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     bigintBytes: false,
     sparseArrays: false,
     wasm: false,
+    wasmJspi: false,
     webcrypto: false,
     zlib: false,
     brotli: false,

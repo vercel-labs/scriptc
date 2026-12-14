@@ -977,6 +977,7 @@ async function compileExecutableNative(
     fetch: features.fetch,
     ...(features.eventTarget ? { eventTarget: true } : {}),
     ...(features.wasm ? { wasm: true } : {}),
+    ...(features.wasmJspi ? { wasmJspi: true } : {}),
     ...(features.warningReplace ? { warningReplace: true } : {}),
     ...(features.promiseRejectDyn ? { promiseRejectDyn: true } : {}),
     ...(jsObjectModelFact(features) ? { jsObjectModel: true } : {}),
@@ -1042,6 +1043,7 @@ async function compileExecutableNative(
     ...(features.genBind ? { genBind: true } : {}),
     ...(features.genReceiver ? { genReceiver: true } : {}),
     ...(features.recordSourceGet ? { recordSourceGet: true } : {}),
+    ...(features.tracebacks ? { tracebacks: true } : {}),
     ...(features.floatDigits ? { floatDigits: true } : {}),
     ...(features.arrJoinStr ? { arrJoinStr: true } : {}),
     ...(features.eventsOnceSignal ? { eventsOnceSignal: true } : {}),
@@ -1351,8 +1353,10 @@ async function nodeUnitStore(
   const root = await prepareBuildCacheRoot(buildCacheRoot());
   if (root === null) return null;
   const directory = join(root, "units-v1");
-  const implementation = await coverageCompilerIdentity(directory);
-  if (implementation === null) return null;
+  // The early cache computed this build's compiler identity already, and the
+  // process keeps it: the unit store's key gets it without a second scan of
+  // the compiler's files.
+  const implementation = await compilerImplementationIdentity();
   const key = createHash("sha256")
     .update(
       JSON.stringify({
@@ -2881,6 +2885,7 @@ function libraryNativeFeatures(mod: IrModule, backend: "llvm"): EarlyLibraryNati
   // scr_js_wrapper_to_object.
   out.primitiveWrapper = features.primitiveWrapper;
   if (features.recordSourceGet) out.recordSourceGet = true;
+  if (features.tracebacks) out.tracebacks = true;
   if (features.floatDigits) out.floatDigits = true;
   if (features.arrJoinStr) out.arrJoinStr = true;
   if (features.dynBuffer) out.dynBuffer = true;

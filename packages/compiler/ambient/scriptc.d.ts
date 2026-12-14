@@ -186,6 +186,17 @@ declare namespace WebAssembly {
     new (message?: string): RuntimeError;
     (message?: string): RuntimeError;
   };
+  interface SuspendError extends Error {}
+  var SuspendError: {
+    prototype: SuspendError;
+    new (message?: string): SuspendError;
+    (message?: string): SuspendError;
+  };
+  interface Suspending {}
+  var Suspending: {
+    prototype: Suspending;
+    new (func: Function): Suspending;
+  };
   interface Table {
     readonly length: number;
     get(index: number): any;
@@ -252,4 +263,5 @@ declare namespace WebAssembly {
     importObject?: Imports,
   ): Promise<WebAssemblyInstantiatedSource>;
   function validate(bytes: BufferSource): boolean;
+  function promising(func: Function): Function;
 }

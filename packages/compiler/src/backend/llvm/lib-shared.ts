@@ -126,6 +126,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
 
   "util.parseArgs": "scr_util_parse_args",
   "util.getCallSites": "scr_util_call_sites",
+  // Captured stack frames for producer entry wrappers (scr_traceback.c).
+  "traceback.capture": "scr_traceback_capture",
   "util.parseEnv": "scr_util_parse_env",
   "util.getSystemErrorName": "scr_util_system_error_name",
   "util.getSystemErrorMessage": "scr_util_system_error_message",
@@ -1524,6 +1526,9 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "wasm.moduleExports": "scr_wasm_module_exports",
   "wasm.moduleCustomSections": "scr_wasm_module_custom_sections",
   "wasm.valueOf": "scr_wasm_value_of",
+  "wasm.suspendingNew": "scr_wasm_suspending_new",
+  "wasm.promising": "scr_wasm_promising",
+  "wasm.notConstructor": "scr_wasm_not_constructor",
   "wasm.function": "scr_wasm_function",
   "wasm.namespace": "scr_wasm_namespace",
   "wasm.globalView": "scr_wasm_global_view",

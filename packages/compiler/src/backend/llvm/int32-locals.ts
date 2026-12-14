@@ -1,4 +1,4 @@
-import type { IrExpr, IrFunction, IrStmt } from "../../ir/ir.js";
+import type { IrExpr, IrFunction, IrLocal, IrStmt } from "../../ir/ir.js";
 import {
   integerArithmeticRange,
   withinInt32,
@@ -14,6 +14,9 @@ import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
 export interface Int32Local {
   signed: boolean;
   range: IntegerRange;
+  /** The local's own i32 slot, when a fast copy keeps it in one of its own
+   * instead of the function-wide slot (`int32LocalSlot`). */
+  slot?: string;
   /** A parameter the body never writes: its incoming double is still
    * its value, so reads use it instead of widening the i32 again. */
   incoming?: boolean;
@@ -105,6 +108,97 @@ export function findInt32Locals(
     const local: Int32Local = { signed: withinInt32(range), range };
     if (params.has(id) && list.length === 1) local.incoming = true;
     result.set(id, local);
+  }
+  return { locals: result, values };
+}
+
+/** Locals a loop declares and writes only from values the ranges prove in one
+ * int32 or uint32 window, for a version's fast copy. The copy keeps them in
+ * its own i32 slots; the checked copy keeps their doubles, where a read the
+ * guard does not cover can still be NaN.
+ *
+ * A local qualifies when it is declared inside the loop body, is not boxed,
+ * TDZ, captured or in `excluded`, and every write of it is a declaration, an
+ * assignment or a `++`/`--` whose value the ranges prove. */
+export function findLoopInt32Locals(
+  loop: IrStmt & { kind: "for" | "while" },
+  body: readonly IrStmt[],
+  locals: ReadonlyMap<string, IrLocal>,
+  ranges: IntegerRanges,
+  excluded: ReadonlySet<string>,
+): { locals: Map<string, Int32Local>; values: ReadonlySet<IrExpr> } {
+  const result = new Map<string, Int32Local>();
+  const values = new Set<IrExpr>();
+  const declared = new Set<string>();
+  const writes = new Map<string, (IntegerRange | null)[]>();
+  const written = (id: string, value: IrExpr | undefined): void => {
+    const ranges_: (IntegerRange | null)[] = writes.get(id) ?? [];
+    ranges_.push(value ? (ranges.get(value) ?? null) : null);
+    writes.set(id, ranges_);
+    if (value) values.add(value);
+  };
+  const scanExpr = (e: IrExpr): boolean => {
+    if (e.kind === "assignExpr" || e.kind === "incDec") written(e.localId, undefined);
+    return true;
+  };
+  const scanStmt = (s: IrStmt): boolean => {
+    if (s.kind === "varDecl") {
+      declared.add(s.localId);
+      if (s.init) written(s.localId, s.init);
+      else written(s.localId, undefined);
+    } else if (s.kind === "assign") written(s.localId, s.value);
+    else if (s.kind === "forOf") written(s.localId, undefined);
+    else if (s.kind === "tryCatch" && s.catchLocalId) written(s.catchLocalId, undefined);
+    return true;
+  };
+  const walkExpr = (e: IrExpr): boolean => (scanExpr(e), true);
+  const walkStmt = (s: IrStmt): boolean => (scanStmt(s), true);
+  for (const statement of loop.body) {
+    scanStmt(statement);
+    everyStmtChild(statement, walkExpr, walkStmt);
+  }
+  // A local the loop header names is not private to the copy.
+  const header = new Set<string>();
+  const headerExpr = (e: IrExpr): boolean => {
+    if (e.kind === "varRef") header.add(e.localId);
+    if (e.kind === "assignExpr" || e.kind === "incDec") header.add(e.localId);
+    return true;
+  };
+  const headerStmt = (s: IrStmt): boolean => {
+    if (s.kind === "varDecl" || s.kind === "assign" || s.kind === "forOf") header.add(s.localId);
+    return true;
+  };
+  const stepped = loop as IrStmt & { kind: "for" };
+  if (stepped.init) everyStmtChild(stepped.init, headerExpr, headerStmt);
+  if (stepped.cond) everyExprChild(stepped.cond, headerExpr, headerStmt);
+  if (stepped.update) everyStmtChild(stepped.update, headerExpr, headerStmt);
+  // A binding the function reaches outside this loop (its value is read or
+  // written elsewhere) still needs the double the rest of the function uses.
+  const outside = new Set<string>();
+  const outsideExpr = (e: IrExpr): boolean => {
+    if (e.kind === "varRef" || e.kind === "assignExpr" || e.kind === "incDec")
+      outside.add(e.localId);
+    return true;
+  };
+  const outsideStmt = (s: IrStmt): boolean => {
+    if (s === loop) return false;
+    if (s.kind === "varDecl" || s.kind === "assign" || s.kind === "forOf") outside.add(s.localId);
+    if (s.kind === "tryCatch" && s.catchLocalId) outside.add(s.catchLocalId);
+    return true;
+  };
+  for (const statement of body)
+    if (statement !== loop) everyStmtChild(statement, outsideExpr, outsideStmt);
+  for (const id of declared) {
+    if (header.has(id) || outside.has(id) || excluded.has(id)) continue;
+    const local = locals.get(id);
+    if (!local || local.type.kind !== "f64" || local.boxed || local.tdz) continue;
+    const list = writes.get(id) ?? [];
+    if (list.length === 0 || list.some((r) => r === null)) continue;
+    let range: IntegerRange = list[0]!;
+    for (const r of list.slice(1))
+      range = { min: Math.min(range.min, r!.min), max: Math.max(range.max, r!.max) };
+    if (withinInt32(range)) result.set(id, { signed: true, range });
+    else if (withinUint32(range)) result.set(id, { signed: false, range });
   }
   return { locals: result, values };
 }

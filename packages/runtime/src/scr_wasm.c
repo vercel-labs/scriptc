@@ -1880,6 +1880,29 @@ ScrDyn *scr_wasm_promising(ScrDyn *fn) {
 
 /* ── imported functions ──────────────────────────────────────────────── */
 
+#ifdef SCR_WASM_JSPI
+/* The await of a suspending import's answer: a promise awaits as usual, a
+ * thenable is adopted through the resolution procedure (so its `then` runs
+ * once, in a microtask, as Node's stack switching does), and every other
+ * value keeps the one-hop non-thenable await. A `then` getter that throws
+ * leaves its exception pending, which rejects the promising call. */
+static ScrDyn *scr_wasm_await_suspending(ScrDyn *v) {
+  if (v->kind == SCR_DYN_PROMISE) return scr_await_dyn(v->v.promise);
+  ScrDyn *then = scr_dyn_thenable_function(v, NULL);
+  if (scr_exc_pending()) return NULL;
+  if (then == NULL) {
+    scr_await_hop();
+    return scr_dyn_retain(v);
+  }
+  scr_dyn_release(then);
+  ScrPromise *adopted = scr_promise_new();
+  scr_dyn_promise_resolve_with(adopted, v);
+  ScrDyn *fulfilled = scr_await_dyn(adopted);
+  scr_promise_release(adopted);
+  return fulfilled;
+}
+#endif
+
 /* Calls JavaScript for an import, or returns the results of a suspending
  * one. The import is called with `this` undefined, its arguments converted
  * from slots, and its answer converted back (the fulfilled value for a
@@ -1934,10 +1957,11 @@ void scr_wasm_import_call(void *hostp, int32_t index, const uint64_t *args, uint
         scr_dyn_release(res);
         res = NULL;
       } else {
-        /* The suspending import's promise: parks the fiber until it settles,
-         * or takes the one microtask turn a plain value's await takes. A
-         * rejection is left pending for the trap below to carry out. */
-        ScrDyn *fulfilled = scr_await_dyn_value(res);
+        /* The suspending import's answer: parks the fiber until its promise
+         * settles (a thenable is adopted), or takes the one microtask turn a
+         * plain value's await takes. A rejection is left pending for the
+         * trap below to carry out. */
+        ScrDyn *fulfilled = scr_wasm_await_suspending(res);
         scr_dyn_release(res);
         res = fulfilled;
       }

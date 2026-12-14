@@ -2291,6 +2291,9 @@ const RUNTIME_FEATURE_RULES = {
   typeOrigins: rule({ initial: (mod) => (mod.declOrigins?.length ?? 0) > 0 }),
   /** for await over checked-dynamic values (scr_dyn_for_await.c). */
   dynForAwait: rule({ fns: ["dyn.asyncIteratorOpen", "dyn.asyncIteratorWasSync"] }),
+  /** for-of over a checked-dynamic array stepped by index
+   * (scr_dyn_array_iter.c). */
+  dynArrayIter: rule({ fns: ["dyn.arrayIterFast", "dyn.arrayIterAt", "dyn.arrayIterDone"] }),
   /** A keyed collection's prototype as a value, Map.prototype's members,
    * the constructors' adder lookup and the ES2025 Set compositions over a
    * set-like (scr_dyn_collections.c). The unit calls into the dyn-invoke
@@ -2344,6 +2347,10 @@ const RUNTIME_FEATURE_RULES = {
    * A program without the read records none: its generators take no
    * dynamic value. */
   genReceiver: rule({ fns: ["dyn.generatorThis"] }),
+  /** Captured stack frames for producer entry wrappers (scr_traceback.c):
+   * the traceback.capture call. Absent for every TypeScript program, whose
+   * stacks arrive through Error.stack and util.getCallSites. */
+  tracebacks: rule({ prefixes: ["traceback."] }),
   /** Decimal digit forms for Go/Python float formatting
    * (scr_float_digits.c): the four num.* digit calls. Absent for every
    * TypeScript program, which formats through num.toFixed/toExponential. */
@@ -3073,6 +3080,22 @@ const RUNTIME_FEATURE_RULES = {
   }),
   /** The WebAssembly API (scr_wasm.c). */
   wasm: rule({ prefixes: ["wasm."] }),
+  /** WebAssembly's stack switching (scr_wasm.c's SCR_WASM_JSPI build):
+   * WebAssembly.Suspending and WebAssembly.promising, plus the SuspendError
+   * class (the lowering carries its index in `wasm.errorNew` and
+   * `wasm.is`). Every other WebAssembly program keeps the default build. */
+  wasmJspi: rule({
+    fns: ["wasm.promising", "wasm.suspendingNew"],
+    libCall: (node) =>
+      ((node.fn === "wasm.errorNew" || node.fn === "wasm.is") &&
+        node.args.some((arg) => arg.kind === "numLit" && (arg.value === 8 || arg.value === 9))) ||
+      // WebAssembly.Suspending called without new names the class the
+      // default build does not carry (wasm.withoutNew's kind 5), so that
+      // program must select this build rather than read past its table.
+      (node.fn === "wasm.withoutNew" &&
+        node.args[0]?.kind === "numLit" &&
+        node.args[0].value === 5),
+  }),
   /** crypto.subtle importKey/sign/verify/digest and CryptoKey:
    * scr_webcrypto.c. A KeyObject's toCryptoKey on an untyped value
    * dispatches through the KeyObject handle, whose conversion hook that
@@ -3349,6 +3372,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     declAdopt: false,
     typeOrigins: false,
     dynForAwait: false,
+    dynArrayIter: false,
     dynCollections: false,
     dynIntegrityQueries: false,
     reflectProtoTarget: false,
@@ -3359,6 +3383,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     dynBuffer: false,
     dynBufferMembers: false,
     genReceiver: false,
+    tracebacks: false,
     floatDigits: false,
     bufferPrototypeObject: false,
     inspectFunctionValue: false,
@@ -3375,6 +3400,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     bigintBytes: false,
     sparseArrays: false,
     wasm: false,
+    wasmJspi: false,
     webcrypto: false,
     zlib: false,
     brotli: false,

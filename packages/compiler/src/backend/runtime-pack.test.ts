@@ -178,6 +178,12 @@ describe("runtime pack manifests", () => {
     const toolDir = await mkdtemp(join(tmpdir(), "scriptc-linker-gate-"));
     await writeFile(join(toolDir, "clang"), PROGRAM_IMAGE);
     const env = { PATH: toolDir };
+    // A driver is a program this process can start. A present file without
+    // its execute bit resolves to no driver, so it cannot publish either.
+    expect(
+      platformLinkerSupportsPersistentCache(env, { platform: "linux", defaultLinker: "clang" }),
+    ).toBe(false);
+    await chmod(join(toolDir, "clang"), 0o755);
     expect(
       platformLinkerSupportsPersistentCache(env, { platform: "linux", defaultLinker: "clang" }),
     ).toBe(true);
@@ -310,6 +316,8 @@ describe("runtime pack manifests", () => {
       const env = { SCRIPTC_LINKER: driver, PATH: root };
       const before = await executableLinkerEnvironmentFingerprint(env);
       await writeFile(join(root, "ld"), PROGRAM_IMAGE);
+      // The reported program is a driver's own linker only when it can run.
+      await chmod(join(root, "ld"), 0o755);
       const after = await executableLinkerEnvironmentFingerprint(env);
       expect(after).not.toBe(before);
     },

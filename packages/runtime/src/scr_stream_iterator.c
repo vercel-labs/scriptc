@@ -92,6 +92,32 @@ static ScrDyn *sdi_promise_dyn(ScrPromise *p /* +1 kept by the caller */) {
   return out;
 }
 
+/* The answer a completion settles on once the value it carried has settled
+ * (+1): Node's async generator awaits that value (AsyncGeneratorAwaitReturn),
+ * so the answer holds what the promise fulfilled with. `args[0]` is
+ * borrowed. */
+static ScrDyn *sdi_awaited_result(ScrClosure *cl, ScrDyn *const *args, size_t argc) {
+  (void)cl;
+  return sdi_done_result(argc > 0 ? scr_dyn_retain(args[0]) : NULL);
+}
+
+/* The promise a completion answers with (+1); `value` is +1 and moves in.
+ * Node's async generator awaits the value a return() carries, so a promise
+ * there settles the answer — { value: <what it fulfilled with>, done: true }
+ * — and a rejection rejects the return() promise instead of fulfilling it
+ * with the promise itself. Every other value answers as it is, which is also
+ * what this runtime's await does with a thenable that is not a promise. */
+static ScrDyn *sdi_completion(ScrDyn *value) {
+  if (value == NULL || value->kind != SCR_DYN_PROMISE)
+    return sdi_promise_dyn(sdi_done_promise(value));
+  ScrDyn *awaited =
+      scr_dyn_new_func(scr_closure_new(NULL, 0), &sdi_awaited_result, 1, "(value)", "return");
+  ScrDyn *out = scr_dyn_promise_then(value->v.promise, awaited, NULL, NULL);
+  scr_dyn_release(awaited);
+  scr_dyn_release(value); /* the chain holds its own reference */
+  return out;
+}
+
 /* Whether the iteration's end must leave the source alive: the readable
  * side ENDED and the source is a half-open duplex whose writable side is
  * still open. Node's iterator finally re-decides this when return() runs
@@ -241,6 +267,9 @@ static ScrDyn *sdi_return_settled(SdiCtx *c, bool read_failed) {
   ScrDyn *value = c->return_value;
   c->return_value = NULL;
   sdi_unref(c);
+  /* A promise value settles the queued answer once it settles: the chain
+   * this callback answers adopts the promise built here. */
+  if (value != NULL && value->kind == SCR_DYN_PROMISE) return sdi_completion(value);
   return sdi_done_result(value);
 }
 
@@ -271,7 +300,8 @@ static ScrDyn *sdi_return_after_error(ScrClosure *cl, ScrDyn *const *args, size_
 static ScrDyn *sdi_return(ScrClosure *cl, ScrDyn *const *args, size_t argc) {
   SdiCtx *c = sdi_of(cl);
   /* Node's return(value) answers { value, done: true }: the value the call
-   * carries, not undefined. */
+   * carries, not undefined, with a promise among them awaited first
+   * (sdi_completion), as the async generator Node iterates with awaits it. */
   ScrDyn *value = argc > 0 ? scr_dyn_retain(args[0]) : NULL;
   bool first = !c->finished;
   c->finished = true;
@@ -297,7 +327,7 @@ static ScrDyn *sdi_return(ScrClosure *cl, ScrDyn *const *args, size_t argc) {
     sdi_unref(c);
     return out;
   }
-  ScrDyn *out = sdi_promise_dyn(sdi_done_promise(value));
+  ScrDyn *out = sdi_completion(value);
   sdi_unref(c);
   return out;
 }

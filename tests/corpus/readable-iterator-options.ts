@@ -1,6 +1,7 @@
 // readable.iterator(options): return(value) answers { value: value, done: true }
-// with the value the call carried (a promise included, unawaited, and Node's
-// queued return() too), return() with no value answers undefined, and
+// with the value the call carried — a promise among them awaited, as the async
+// generator Node iterates with awaits it, and Node's queued return() too — and
+// return() with no value answers undefined, and
 // destroyOnReturn: false leaves the readable alive. The iterator's members are
 // checked-dynamic values, so these calls reach the runtime iterator object
 // from a typed readable.
@@ -76,20 +77,27 @@ async function main(): Promise<void> {
   log.push(`kept queued return ${step(await keptQueued)} destroyed ${String(queueKept.destroyed)}`);
   await watcher;
 
-  // return(value) carries the value as it is: Node does not await it, so a
-  // rejected promise still fulfils the return result. (iterator()'s own
-  // options validation needs a checked-dynamic options object, which the
-  // frontend refuses in a typed call; the runtime fixture
+  // Node's iterator is an async generator, so return(value) awaits the value it
+  // carries (AsyncGeneratorAwaitReturn): a rejected promise rejects the return
+  // and a fulfilled one answers with what it fulfilled with, not the promise.
+  // (iterator()'s own options validation needs a checked-dynamic options object,
+  // which the frontend refuses in a typed call; the runtime fixture
   // scr_stream_iterator.test.c covers it.)
   const carried = Readable.from(["j"]);
   const carriedIterator: any = carried.iterator();
   log.push(`carried next ${step(await carriedIterator.next())}`);
   const rejectedValue = Promise.reject(new Error("carried"));
   rejectedValue.catch(() => {});
-  const carriedResult = await carriedIterator.return(rejectedValue);
-  log.push(
-    `carried return ${String(carriedResult.done)} ${String(carriedResult.value === rejectedValue)}`,
-  );
+  try {
+    const carriedResult = await carriedIterator.return(rejectedValue);
+    log.push(`carried rejected promise ${step(carriedResult)}`);
+  } catch (error) {
+    log.push(`carried rejected promise ${(error as Error).message}`);
+  }
+  const awaited = Readable.from(["k"]);
+  const awaitedIterator: any = awaited.iterator();
+  const awaitedResult = await awaitedIterator.return(Promise.resolve("awaited"));
+  log.push(`carried fulfilled promise ${step(awaitedResult)}`);
 
   // A checked-dynamic iterator reads `options.destroyOnReturn` when the
   // iteration completes: Node's finalize runs in the next() that discovers

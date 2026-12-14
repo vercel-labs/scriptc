@@ -334,6 +334,107 @@ static ScrDyn *ignore_reason(ScrClosure *closure, ScrDyn *const *args, size_t ar
   return scr_dyn_retain(scr_dyn_undefined());
 }
 
+/* A promise settled with `value` (+1); `value` is +1 and moves in. */
+static ScrDyn *settled_promise(ScrDyn *value) {
+  ScrPromise *p = scr_promise_new();
+  scr_promise_fulfill_ref(p, value, scr_dyn_retain_v, scr_dyn_release_v, NULL);
+  ScrDyn *boxed = scr_dyn_new_promise(p);
+  scr_promise_release(p);
+  return boxed;
+}
+
+/* A promise rejected with `reason` (+1); `reason` is +1 and moves in. */
+static ScrDyn *rejected_promise(ScrDyn *reason) {
+  ScrPromise *p = scr_promise_new();
+  scr_dyn_throw(reason);
+  scr_promise_reject_pending(p);
+  ScrDyn *boxed = scr_dyn_new_promise(p);
+  scr_promise_release(p);
+  return boxed;
+}
+
+/* A caller awaiting the queued return() handles its rejection; this keeps
+ * the run loop from reporting it as unhandled before the assertion. */
+static ScrDyn *rejection_guard(ScrDyn *promise) {
+  ScrDyn *handler = scr_dyn_new_func(scr_closure_new(NULL, 0), &ignore_reason, 1, "(err)",
+                                     "onRejected");
+  ScrDyn *guard = scr_dyn_promise_then(scr_dyn_promise_of(promise), NULL, handler, NULL);
+  scr_dyn_release(handler);
+  return guard;
+}
+
+/* Node's async generator awaits the value return() carries
+ * (AsyncGeneratorAwaitReturn), so a promise there answers with what it
+ * fulfilled with instead of the promise itself. */
+static void return_awaits_a_promise_value(void) {
+  ScrStream *s = scr_stream_new_readable(1, true, true, NULL, NULL, NULL, NULL);
+  ScrDyn *iterator = scr_stream_dyn_iterator(s, NULL, 0);
+  assert(iterator != NULL && !scr_exc_pending());
+  ScrDyn *value = settled_promise(scr_dyn_new_str(scr_str_new("settled", 7)));
+  ScrDyn *args[1] = {value};
+  ScrDyn *promise = scr_dyn_call(member(iterator, "return"), args, 1, "return");
+  assert(promise != NULL && !scr_exc_pending());
+  assert(!scr_promise_settled_now(scr_dyn_promise_of(promise)));
+  assert(!scr_loop_run(NULL));
+  ScrDyn *result = settled_result(promise);
+  assert(member_is_bool(result, "done", true));
+  assert(member_is_str(result, "value", "settled"));
+  scr_dyn_release(result);
+  scr_dyn_release(promise);
+  scr_dyn_release(value);
+  scr_dyn_release(iterator);
+}
+
+/* A rejected promise rejects the return() promise with its reason, as the
+ * await inside Node's iterator does, while the completion still destroys the
+ * source. */
+static void return_rejects_with_a_rejected_promise(void) {
+  ScrStream *s = scr_stream_new_readable(1, true, true, NULL, NULL, NULL, NULL);
+  ScrDyn *iterator = scr_stream_dyn_iterator(s, NULL, 0);
+  assert(iterator != NULL && !scr_exc_pending());
+  ScrDyn *value = rejected_promise(scr_dyn_new_str(scr_str_new("boom", 4)));
+  ScrDyn *args[1] = {value};
+  ScrDyn *promise = scr_dyn_call(member(iterator, "return"), args, 1, "return");
+  assert(promise != NULL && !scr_exc_pending());
+  ScrDyn *guard = rejection_guard(promise);
+  assert(!scr_loop_run(NULL));
+  expect_rejected_with(promise, "boom");
+  assert(scr_stream_prop(s, "destroyed") != 0);
+  scr_dyn_release(guard);
+  scr_dyn_release(promise);
+  scr_dyn_release(value);
+  scr_dyn_release(iterator);
+}
+
+/* The queued form awaits too: a rejected promise given to a return() behind
+ * an outstanding next() rejects that return once the read settles. */
+static void deferred_return_rejects_with_a_rejected_promise(void) {
+  ScrStream *s = scr_stream_new_readable(1, true, true, scr_closure_new(NULL, 0), stalled_read,
+                                         NULL, NULL);
+  ScrDyn *iterator = scr_stream_dyn_iterator(s, NULL, 0);
+  assert(iterator != NULL && !scr_exc_pending());
+  ScrDyn *pending = scr_dyn_call(member(iterator, "next"), NULL, 0, "next");
+  assert(pending != NULL && !scr_exc_pending());
+  ScrDyn *value = rejected_promise(scr_dyn_new_str(scr_str_new("queued boom", 11)));
+  ScrDyn *args[1] = {value};
+  ScrDyn *promise = scr_dyn_call(member(iterator, "return"), args, 1, "return");
+  assert(promise != NULL && !scr_exc_pending());
+  assert(!scr_promise_settled_now(scr_dyn_promise_of(promise)));
+  ScrDyn *guard = rejection_guard(promise);
+  ScrStr *late = scr_str_new("late", 4);
+  (void)scr_stream_push_str(s, late);
+  scr_str_release(late);
+  assert(!scr_loop_run(NULL));
+  assert(!scr_exc_pending());
+  expect_rejected_with(promise, "queued boom");
+  assert(scr_stream_prop(s, "destroyed") != 0);
+  scr_dyn_release(guard);
+  scr_dyn_release(promise);
+  scr_dyn_release(value);
+  scr_dyn_release(pending);
+  scr_dyn_release(iterator);
+}
+
 static void throwing_getter_rejects_deferred_return(void) {
   ScrStream *s = scr_stream_new_readable(1, true, true, scr_closure_new(NULL, 0), stalled_read,
                                          NULL, NULL);
@@ -492,6 +593,9 @@ int main(void) {
   destroy_on_return_reads_the_prototype_chain();
   throwing_getter_rejects_return();
   throwing_getter_rejects_deferred_return();
+  return_awaits_a_promise_value();
+  return_rejects_with_a_rejected_promise();
+  deferred_return_rejects_with_a_rejected_promise();
   eof_reads_the_option_once();
   eof_throwing_getter_rejects_the_next();
   puts("stream iterator options and return values follow Node");

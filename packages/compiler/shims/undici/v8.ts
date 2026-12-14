@@ -32,8 +32,11 @@ import type {
   ConnectorCallback,
   ConnectorOptions,
   DispatchOptions,
+  EventSourceOptions as CoreEventSourceOptions,
+  H2Options as CoreH2Options,
   PoolOptions,
   Profile,
+  WebSocketOptions as CoreWebSocketOptions,
 } from "./core/types.ts";
 import type { SocketInfo as CoreSocketInfo } from "./core/errors.ts";
 
@@ -52,6 +55,12 @@ export class Client extends CoreClient {
 export declare namespace Client {
   type Options = ClientOptions;
   type SocketInfo = CoreSocketInfo;
+  /** The records 8.x exports on the namespace beside Options, so
+   * `const session: Client.H2Options = { ... }` compiles here as it does
+   * against the installed package. */
+  type H2Options = CoreH2Options;
+  type WebSocketOptions = CoreWebSocketOptions;
+  type EventSourceOptions = CoreEventSourceOptions;
 }
 
 export class Pool extends CorePool {

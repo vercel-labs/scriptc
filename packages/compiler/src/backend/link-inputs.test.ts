@@ -42,6 +42,16 @@ function thinArchiveSupported(): boolean {
 
 const THIN_ARCHIVE = thinArchiveSupported();
 
+/** A 60-byte ar member header: the name, the size in decimal, and the trailer
+ * ar writes, which is a backtick and a newline. */
+function archiveHeader(name: string, size: number): Buffer {
+  const header = Buffer.alloc(60, 0x20);
+  header.write(name, 0, "latin1");
+  header.write(String(size), 48, "latin1");
+  header.write("`\n", 58, "latin1");
+  return header;
+}
+
 test("a linker script names the scripts it includes and the inputs it adds", async () => {
   const root = scratch();
   const absObject = file(root, "objects/abs.o");
@@ -193,6 +203,37 @@ test("a thin member of another archive records the containing archive", async ()
   writeFileSync(archive, Buffer.concat([Buffer.from("!<thin>\n"), header]));
 
   expect(await namedLinkInputDependencies([archive], { cwd: root })).toEqual([plain]);
+});
+
+test("an odd-sized symbol table or long-name table is followed by its alignment pad", async () => {
+  const root = scratch();
+  // The long name is longer than the 16-byte header field, so it lives in the
+  // `//` table. An entry is the name plus the `/` and newline ar appends, and
+  // here that leaves both that entry and the table at an odd size.
+  const member = file(root, "members/oddname.o", "member\n");
+  const longNames = Buffer.from("members/oddname.o/\n", "latin1");
+  const symbols = Buffer.from("odd", "latin1");
+  expect(longNames.length % 2).toBe(1);
+  expect(symbols.length % 2).toBe(1);
+  // Each section's data is padded with one byte when its size is odd, so the
+  // next header starts at an even offset. Reading the member proves the
+  // parser lands on the `/0` header that names it.
+  const archive = join(root, "libthin-padded.a");
+  writeFileSync(
+    archive,
+    Buffer.concat([
+      Buffer.from("!<thin>\n"),
+      archiveHeader("/", symbols.length),
+      symbols,
+      Buffer.from("\n"), // the symbol table's pad
+      archiveHeader("//", longNames.length),
+      longNames,
+      Buffer.from("\n"), // the long-name table's pad
+      archiveHeader("/0", 0),
+    ]),
+  );
+
+  expect(await namedLinkInputDependencies([archive], { cwd: root })).toEqual([member]);
 });
 
 test.skipIf(!THIN_ARCHIVE)(

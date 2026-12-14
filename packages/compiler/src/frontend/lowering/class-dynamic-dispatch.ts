@@ -289,7 +289,7 @@ function stringTagHelper(lowerer: Lowerer, info: ClassInfo, loc: SrcLoc): IrFunc
     "get:sym:toStringTag",
     lowerer.upcastTo(varRef("this", type, loc), owner),
     [],
-    typed ? STRING : DYN,
+    getter.sig.ret,
     loc,
   );
   return {

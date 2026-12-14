@@ -18696,7 +18696,7 @@ static ScrDyn *scr_dyn_obj_ordinary_primitive_of(const ScrDyn *view, const ScrDy
 /* OrdinaryToPrimitive with the number hint, after the object's
  * Symbol.toPrimitive member was read and did not answer: the protocol runs
  * with the same hint, and the member is not read a second time. */
-static ScrDyn *scr_dyn_number_primitive_ordinary(const ScrDyn *d) {
+static ScrDyn *scr_dyn_number_primitive_ordinary(const ScrDyn *d, bool hook_checked) {
   if (d->kind == SCR_DYN_PROXY) {
     scr_dyn_proxy_unsupported("Symbol.toPrimitive lookup");
     return NULL;
@@ -18704,18 +18704,18 @@ static ScrDyn *scr_dyn_number_primitive_ordinary(const ScrDyn *d) {
   if (d->kind == SCR_DYN_TYPED_REF) {
     ScrDyn *view = scr_dyn_typed_ref_materialize(d);
     ScrDyn *out = NULL;
-    if (!scr_exc_pending()) {
-      bool hooked = false;
+    bool hooked = false;
+    if (!hook_checked && !scr_exc_pending()) {
       out = scr_dyn_object_primitive(view, SCR_DYN_HINT_NUMBER, &hooked);
       if (hooked && (out == NULL || scr_exc_pending())) {
         if (out != NULL && out != view) scr_dyn_release(out);
         scr_dyn_release(view);
         return NULL;
       }
-      if (!hooked || scr_dyn_to_primitive_result_is_object(out)) {
-        if (out != NULL && out != view) scr_dyn_release(out);
-        out = scr_dyn_obj_ordinary_primitive_of(view, d);
-      }
+    }
+    if (!hooked || scr_dyn_to_primitive_result_is_object(out)) {
+      if (out != NULL && out != view) scr_dyn_release(out);
+      out = scr_dyn_obj_ordinary_primitive_of(view, d);
     }
     scr_dyn_release(view);
     return out;
@@ -18742,23 +18742,36 @@ static ScrDyn *scr_dyn_number_primitive_held(const ScrDyn *d) {
    * object-like kind. The step is installed only for a program that reads
    * the symbol; without it the ordinary conversion below is the whole of
    * ToPrimitive's object case. */
+  ScrDyn *view = d->kind == SCR_DYN_TYPED_REF && !scr_exc_pending()
+                     ? scr_dyn_typed_ref_materialize(d)
+                     : NULL;
+  const ScrDyn *target = view != NULL ? view : d;
   bool hooked;
-  ScrDyn *primitive = scr_dyn_object_primitive(d, SCR_DYN_HINT_NUMBER, &hooked);
+  ScrDyn *primitive = scr_dyn_object_primitive(target, SCR_DYN_HINT_NUMBER, &hooked);
   if (hooked && (primitive == NULL || scr_exc_pending())) {
-    if (primitive != NULL && primitive != d) scr_dyn_release(primitive);
+    if (primitive != NULL && primitive != target) scr_dyn_release(primitive);
+    scr_dyn_release(view);
     return NULL;
   }
-  if (hooked && !scr_dyn_to_primitive_result_is_object(primitive)) return primitive;
-  if (primitive != NULL && primitive != d) scr_dyn_release(primitive);
-  if (scr_dyn_is_date(d)) return scr_dyn_date_value_of(d);
+  if (hooked && !scr_dyn_to_primitive_result_is_object(primitive)) {
+    if (primitive != target) scr_dyn_release(view);
+    return primitive;
+  }
+  if (primitive != NULL && primitive != target) scr_dyn_release(primitive);
+  if (scr_dyn_is_date(d)) {
+    scr_dyn_release(view);
+    return scr_dyn_date_value_of(d);
+  }
   double time;
   if (d->kind == SCR_DYN_TYPED_REF && scr_dyn_date_class_time(d, &time)) {
     ScrDyn *value = scr_dyn_date_class_value_of(d);
     ScrDyn *out = value ? scr_dyn_add_primitive(value) : NULL;
     scr_dyn_release(value);
+    scr_dyn_release(view);
     return out;
   }
-  return scr_dyn_number_primitive_ordinary(d);
+  scr_dyn_release(view);
+  return scr_dyn_number_primitive_ordinary(d, true);
 }
 
 static ScrDyn *scr_dyn_number_primitive(const ScrDyn *d) {

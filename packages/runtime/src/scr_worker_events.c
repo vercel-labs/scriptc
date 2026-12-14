@@ -2837,30 +2837,27 @@ static ScrDyn *scr_worker_new_options(double root, ScrStr *filename, ScrDyn *opt
    * every exit releases the set. */
   ScrDyn *handle = NULL;
   ScrArr *arguments = NULL;
+  ScrStr *thread_name = NULL;
+  ScrContextEnv *environment = NULL;
+  bool share_environment = false;
   ScrWorkerOptions read = {0};
   if (options->kind != SCR_DYN_UNDEF && options->kind != SCR_DYN_OBJ) {
     scr_dyn_arg_type_fail("options", "object", options);
     return NULL;
   }
+  if (!scr_worker_option_unsupported(options, "execArgv", 8)) goto done;
   if (!scr_worker_option_read(options, "argv", 4, &read.argv)) goto done;
   arguments = scr_worker_arguments(filename, read.argv);
   if (!arguments) goto done;
-  if (!scr_worker_option_read(options, "env", 3, &read.env)) goto done;
-  ScrContextEnv *environment;
-  bool share_environment;
-  if (!scr_worker_env_option(read.env, &environment, &share_environment)) goto done;
-  if (!scr_worker_option_unsupported(options, "eval", 4) ||
-      !scr_worker_option_unsupported(options, "execArgv", 8))
+  if (!scr_worker_option_unsupported(options, "execArgv", 8)) goto done;
+  if (!scr_worker_option_unsupported(options, "eval", 4)) goto done;
+  if (!scr_worker_option_read(options, "env", 3, &read.env) ||
+      !scr_worker_env_option(read.env, &environment, &share_environment))
     goto done;
   /* Node: a truthy name must be a string, trimmed; otherwise WorkerThread */
-  if (!scr_worker_option_read(options, "name", 4, &read.name)) {
-    scr_context_env_release(environment);
-    goto done;
-  }
-  ScrStr *thread_name;
+  if (!scr_worker_option_read(options, "name", 4, &read.name)) goto done;
   if (scr_dyn_truthy(read.name)) {
     if (read.name->kind != SCR_DYN_STR) {
-      scr_context_env_release(environment);
       scr_dyn_prop_type_fail("options.name", "of type string", read.name);
       goto done;
     }
@@ -2868,17 +2865,16 @@ static ScrDyn *scr_worker_new_options(double root, ScrStr *filename, ScrDyn *opt
   } else {
     thread_name = scr_str_new("WorkerThread", 12);
   }
+  if (!scr_worker_option_unsupported(options, "execArgv", 8)) goto done;
   /* Node reads resourceLimits and parses it before it reads stdin, stdout,
    * stderr, transferList and workerData, so a limit getter's exception is the
    * one the constructor reports when a later option's getter throws too. */
   size_t stack_size = 0;
   double limits_out[4];
   if (!scr_worker_option_read(options, "resourceLimits", 14, &read.limits) ||
-      !scr_worker_limits(read.limits, &stack_size, limits_out)) {
-    scr_str_release(thread_name);
-    scr_context_env_release(environment);
+      !scr_worker_limits(read.limits, &stack_size, limits_out) ||
+      !scr_worker_option_unsupported(options, "trackUnmanagedFds", 17))
     goto done;
-  }
   /* An omitted or null env copies the creating thread's environment now,
    * after the limit getters ran, as Node copies it. */
   if (!environment && !share_environment) environment = scr_context_env_capture();
@@ -2886,12 +2882,8 @@ static ScrDyn *scr_worker_new_options(double root, ScrStr *filename, ScrDyn *opt
       !scr_worker_option_read(options, "stdout", 6, &read.option_stdout) ||
       !scr_worker_option_read(options, "stderr", 6, &read.option_stderr) ||
       !scr_worker_option_read(options, "transferList", 12, &read.transfer_list) ||
-      !scr_worker_option_unsupported(options, "trackUnmanagedFds", 17) ||
-      !scr_worker_option_read(options, "workerData", 10, &read.data)) {
-    scr_str_release(thread_name);
-    scr_context_env_release(environment);
+      !scr_worker_option_read(options, "workerData", 10, &read.data))
     goto done;
-  }
   ScrDyn *data = read.data;
   ScrDyn *transfer_list = read.transfer_list;
   bool option_stdout = scr_dyn_truthy(read.option_stdout);
@@ -2901,26 +2893,18 @@ static ScrDyn *scr_worker_new_options(double root, ScrStr *filename, ScrDyn *opt
    * the process's own output by the dispatcher, as Node pipes it. */
   capture |= 3;
   ScrDyn *transfer = scr_worker_transfer_list_form(transfer_list, SCR_TRANSFER_WORKER);
-  if (scr_exc_pending()) {
-    scr_str_release(thread_name);
-    scr_context_env_release(environment);
-    goto done;
-  }
+  if (scr_exc_pending()) goto done;
   bool environment_data;
   ScrMessage *wire = scr_worker_start_message(data, transfer, &environment_data);
   if (capture & 4) scr_worker_set_stdin_attach(scr_worker_stdin_attach);
   scr_dyn_release(transfer);
-  if (!wire) {
-    scr_str_release(thread_name);
-    scr_context_env_release(environment);
-    goto done;
-  }
+  if (!wire) goto done;
   /* The thread record owns the environment; a shared one is the retained
    * reference to the creating thread's environment. */
   ScrWorkerThread *thread = scr_worker_thread_start(sc_worker_entry, (uint32_t)root, wire, environment_data,
                                                     scr_worker_events, arguments, stack_size, limits_out,
                                                     thread_name, capture, environment, share_environment);
-  scr_str_release(thread_name);
+  environment = NULL;
   if (!thread) goto done;
   ScrWorkerView *view = scr_worker_view_new(false);
   view->thread = thread;
@@ -2936,6 +2920,8 @@ static ScrDyn *scr_worker_new_options(double root, ScrStr *filename, ScrDyn *opt
   scr_worker_views = view;
   handle = scr_dyn_new_handle(view, SCR_DYNH_WORKER);
 done:
+  scr_context_env_release(environment);
+  scr_str_release(thread_name);
   scr_arr_release(arguments);
   scr_worker_options_release(&read);
   return handle;

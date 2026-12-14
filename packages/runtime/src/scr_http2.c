@@ -7218,13 +7218,20 @@ static bool scr_h2_unknown_timeout_opt(const ScrDyn *opts, double *out) {
     return ok;
   }
   if (opts->kind != SCR_DYN_OBJ) return true;
-  const ScrDyn *v = scr_dyn_obj_get(opts, "unknownProtocolTimeout", 22);
-  if (v == NULL || v->kind == SCR_DYN_UNDEF) return true;
+  if (!scr_dyn_obj_enumerable(opts, "unknownProtocolTimeout", 22)) return true;
+  ScrDyn *v = scr_dyn_obj_read(opts, "unknownProtocolTimeout", 22);
+  if (v == NULL) return !scr_exc_pending();
+  if (v->kind == SCR_DYN_UNDEF) {
+    scr_dyn_release(v);
+    return true;
+  }
   if (v->kind != SCR_DYN_NUM) {
     scr_dyn_prop_type_fail("options.unknownProtocolTimeout", "of type number", v);
+    scr_dyn_release(v);
     return false;
   }
   double n = v->v.num;
+  scr_dyn_release(v);
   char recv[48], msg[192];
   if (!(isfinite(n) && trunc(n) == n)) {
     scr_num_received(n, recv);

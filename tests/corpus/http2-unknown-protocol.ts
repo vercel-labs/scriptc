@@ -48,6 +48,77 @@ await new Promise<void>((done) => {
 });
 flush();
 
+let timeoutReads = 0;
+const getterOptions: any = { cert, key };
+Object.defineProperty(getterOptions, "unknownProtocolTimeout", {
+  get() {
+    timeoutReads += 1;
+    return 25;
+  },
+  enumerable: true,
+});
+const withGetter = http2.createSecureServer(getterOptions);
+withGetter.close();
+console.log(`server getter reads=${timeoutReads} built=${withGetter !== null}`);
+
+let inheritedReads = 0;
+const inheritedProto: any = {};
+Object.defineProperty(inheritedProto, "unknownProtocolTimeout", {
+  get() {
+    inheritedReads += 1;
+    return 25;
+  },
+  enumerable: true,
+});
+const inheritedOptions: any = Object.create(inheritedProto);
+inheritedOptions.cert = cert;
+inheritedOptions.key = key;
+const withInherited = http2.createSecureServer(inheritedOptions);
+withInherited.close();
+console.log(`server inherited reads=${inheritedReads} built=${withInherited !== null}`);
+
+let hiddenReads = 0;
+const hiddenOptions: any = { cert, key };
+Object.defineProperty(hiddenOptions, "unknownProtocolTimeout", {
+  get() {
+    hiddenReads += 1;
+    return 25;
+  },
+  enumerable: false,
+});
+const withHidden = http2.createSecureServer(hiddenOptions);
+withHidden.close();
+console.log(`server hidden reads=${hiddenReads} built=${withHidden !== null}`);
+
+const throwingOptions: any = { cert, key };
+Object.defineProperty(throwingOptions, "unknownProtocolTimeout", {
+  get() {
+    throw new Error("timeout getter threw");
+  },
+  enumerable: true,
+});
+try {
+  http2.createSecureServer(throwingOptions);
+  console.log("server throwing accepted");
+} catch (error) {
+  console.log(`server throwing ${(error as Error).message}`);
+}
+
+const rangeOptions: any = { cert, key };
+Object.defineProperty(rangeOptions, "unknownProtocolTimeout", {
+  get() {
+    return -1;
+  },
+  enumerable: true,
+});
+try {
+  http2.createSecureServer(rangeOptions);
+  console.log("server range accepted");
+} catch (error) {
+  const failure = error as NodeJS.ErrnoException;
+  console.log(`server range ${failure.code} | ${failure.message}`);
+}
+
 const bare = http2.createSecureServer({ key, cert, unknownProtocolTimeout: 50 });
 await new Promise<void>((done) => bare.listen(0, "127.0.0.1", done));
 await new Promise<void>((done) => {

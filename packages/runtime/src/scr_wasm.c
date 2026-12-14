@@ -1833,6 +1833,14 @@ static ScrDyn *scr_wasm_promising_call(ScrClosure *clo, ScrDyn *const *args, siz
   return boxed;
 }
 
+/* `new WebAssembly.promising(fn)`: the argument evaluated, then Node's
+ * TypeError. */
+ScrDyn *scr_wasm_not_constructor(ScrDyn *arg) {
+  (void)arg;
+  scr_wasm_type_error("WebAssembly.promising is not a constructor");
+  return NULL;
+}
+
 /* WebAssembly.promising(fn): a fresh function each call that answers a
  * promise, named and with the length of the export it wraps, as in Node. */
 ScrDyn *scr_wasm_promising(ScrDyn *fn) {
@@ -1871,6 +1879,22 @@ ScrDyn *scr_wasm_promising(ScrDyn *fn) {
 #endif /* SCR_WASM_JSPI */
 
 /* ── imported functions ──────────────────────────────────────────────── */
+
+#ifdef SCR_WASM_JSPI
+/* The await of a suspending import's answer. Resolution reads the answer's
+ * `then` once, so a getter runs once as in Node, adopting a thenable or
+ * fulfilling at once for any other value; the caller resumes after the one
+ * microtask turn either way. A rejection, including one this read throws,
+ * is left pending for the trap below to carry out. */
+static ScrDyn *scr_wasm_await_suspending(ScrDyn *v) {
+  if (v->kind == SCR_DYN_PROMISE) return scr_await_dyn(v->v.promise);
+  ScrPromise *adopted = scr_promise_new();
+  scr_dyn_promise_resolve_with(adopted, v);
+  ScrDyn *fulfilled = scr_await_dyn(adopted);
+  scr_promise_release(adopted);
+  return fulfilled;
+}
+#endif
 
 /* Calls JavaScript for an import, or returns the results of a suspending
  * one. The import is called with `this` undefined, its arguments converted
@@ -1926,10 +1950,11 @@ void scr_wasm_import_call(void *hostp, int32_t index, const uint64_t *args, uint
         scr_dyn_release(res);
         res = NULL;
       } else {
-        /* The suspending import's promise: parks the fiber until it settles,
-         * or takes the one microtask turn a plain value's await takes. A
-         * rejection is left pending for the trap below to carry out. */
-        ScrDyn *fulfilled = scr_await_dyn_value(res);
+        /* The suspending import's answer: parks the fiber until its promise
+         * settles (a thenable is adopted), or takes the one microtask turn a
+         * plain value's await takes. A rejection is left pending for the
+         * trap below to carry out. */
+        ScrDyn *fulfilled = scr_wasm_await_suspending(res);
         scr_dyn_release(res);
         res = fulfilled;
       }
@@ -3091,13 +3116,28 @@ ScrDyn *scr_wasm_error_new(double kind, ScrDyn *message, ScrDyn *options) {
 
 /* ── the namespace and its functions as values ───────────────────────── */
 
-enum { SCR_WASM_FN_COMPILE, SCR_WASM_FN_INSTANTIATE, SCR_WASM_FN_VALIDATE };
+enum {
+  SCR_WASM_FN_COMPILE,
+  SCR_WASM_FN_INSTANTIATE,
+  SCR_WASM_FN_VALIDATE,
+#ifdef SCR_WASM_JSPI
+  SCR_WASM_FN_PROMISING,
+#endif
+  SCR_WASM_FN_KINDS
+};
+#ifdef SCR_WASM_JSPI
+static const char *const scr_wasm_fn_names[] = {"compile", "instantiate", "validate", "promising"};
+#else
 static const char *const scr_wasm_fn_names[] = {"compile", "instantiate", "validate"};
+#endif
 
 static ScrDyn *scr_wasm_fn_call(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
   int kind = (int)scr_box_get_f64(clo->caps[0]);
   ScrDyn *a0 = argc > 0 ? args[0] : scr_dyn_undefined();
   ScrDyn *a1 = argc > 1 ? args[1] : scr_dyn_undefined();
+#ifdef SCR_WASM_JSPI
+  if (kind == SCR_WASM_FN_PROMISING) return scr_wasm_promising(a0);
+#endif
   if (kind == SCR_WASM_FN_VALIDATE) {
     bool ok = scr_wasm_validate(a0);
     if (scr_exc_pending()) return NULL;
@@ -3109,9 +3149,10 @@ static ScrDyn *scr_wasm_fn_call(ScrClosure *clo, ScrDyn *const *args, size_t arg
   return boxed;
 }
 
-/* WebAssembly.compile, instantiate and validate as function values (+1),
- * one per thread and function, as in Node. */
-static SCR_TL ScrDyn *scr_wasm_fns[3];
+/* WebAssembly.compile, instantiate, validate and (in the stack-switching
+ * build) promising as function values (+1), one per thread and function, as
+ * in Node. */
+static SCR_TL ScrDyn *scr_wasm_fns[SCR_WASM_FN_KINDS];
 static SCR_TL ScrDyn *scr_wasm_ns;
 
 ScrDyn *scr_wasm_function(double kind) {
@@ -3121,8 +3162,7 @@ ScrDyn *scr_wasm_function(double kind) {
     ScrClosure *closure = scr_closure_new(NULL, 1);
     closure->caps[0] = scr_box_new(SCR_BOX_F64);
     scr_box_set_f64(closure->caps[0], (double)k);
-    fns[k] = scr_dyn_new_func(closure, scr_wasm_fn_call, k == SCR_WASM_FN_INSTANTIATE ? 1 : 1, "",
-                              scr_wasm_fn_names[k]);
+    fns[k] = scr_dyn_new_func(closure, scr_wasm_fn_call, 1, "", scr_wasm_fn_names[k]);
   }
   return scr_dyn_retain(fns[k]);
 }
@@ -3133,7 +3173,7 @@ ScrDyn *scr_wasm_function(double kind) {
 ScrDyn *scr_wasm_namespace(void) {
   if (!scr_wasm_ns) {
     scr_wasm_ns = scr_dyn_new_obj();
-    for (int k = 0; k < 3; k++)
+    for (int k = 0; k < SCR_WASM_FN_KINDS; k++)
       scr_dyn_obj_set(scr_wasm_ns, scr_wasm_fn_names[k], strlen(scr_wasm_fn_names[k]), scr_wasm_function(k));
   }
   return scr_dyn_retain(scr_wasm_ns);
@@ -3184,7 +3224,7 @@ static void scr_wasm_teardown(void) {
   free(scr_wasm_hosts);
   scr_wasm_hosts = NULL;
   scr_wasm_host_count = scr_wasm_host_cap = 0;
-  for (int k = 0; k < 3; k++) {
+  for (int k = 0; k < SCR_WASM_FN_KINDS; k++) {
     scr_dyn_release(scr_wasm_fns[k]);
     scr_wasm_fns[k] = NULL;
   }

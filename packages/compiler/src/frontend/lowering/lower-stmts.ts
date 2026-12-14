@@ -82,6 +82,7 @@ import { lowerForAwaitDynStream, nodeStreamInterfaceSide } from "./dyn-streams.j
 import { lowerForAwaitValueStream } from "./builtins/hash-stream.js";
 import {
   TYPED_HANDLE_KINDS,
+  boxedHandleDeleteReceiver,
   boxedHandleReceiver,
   handleMemberGranted,
   lowerChildPropertyWrite,
@@ -11822,7 +11823,7 @@ function lowerDeleteStatement(lowerer: Lowerer, expr: ts.DeleteExpression): IrSt
   // A typed handle in a program that adds properties to handles: the
   // delete removes an entry of its property table (scr_dyn_handle_props.c).
   {
-    const boxed = boxedHandleReceiver(lowerer, obj);
+    const boxed = boxedHandleDeleteReceiver(lowerer, obj);
     if (boxed) {
       const strict = { kind: "boolLit", value: isStrictCode(expr), type: BOOL, loc } as const;
       if (ts.isElementAccessExpression(target)) {

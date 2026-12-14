@@ -26,7 +26,9 @@ import * as ts from "../ts7/adapter.js";
 import { constituentTypes } from "../ts7/checker.js";
 import { isJsSourceFile, locOf } from "../program.js";
 import { literalValues } from "../literal-values.js";
+import { withoutParentheses } from "../outer-expressions.js";
 import { builtinObjectOf } from "./builtin-member-writes.js";
+import { isStdlibGlobal } from "./surfaces.js";
 import type { IrExpr, IrFunction, IrLibFn, IrStmt, IrType, SrcLoc } from "../../ir/ir.js";
 import { DYN, F64, STRING, VOID } from "../../ir/ir.js";
 import { moduleUsesChildProcess } from "../../ir/runtime-features.js";
@@ -172,8 +174,7 @@ function childAdditions(lowerer: Lowerer): ChildAdditions {
         const owner = node.expression;
         const name = node.name.text;
         if (
-          ts.isIdentifier(owner) &&
-          (owner.text === "Object" || owner.text === "Reflect") &&
+          staticObjectOf(lowerer, owner) !== null &&
           (name === "defineProperty" || name === "defineProperties")
         )
           return name;
@@ -250,8 +251,7 @@ function childAdditions(lowerer: Lowerer): ChildAdditions {
         const [target, second] = node.arguments.nodes;
         const objectCall =
           ts.isPropertyAccessExpression(callee) &&
-          ts.isIdentifier(callee.expression) &&
-          (callee.expression.text === "Object" || callee.expression.text === "Reflect");
+          staticObjectOf(lowerer, callee.expression) !== null;
         const mapped = target !== undefined && second !== undefined;
         if (objectCall) {
           const method = callee.name.text;
@@ -327,6 +327,50 @@ function walkFile(sf: ts.SourceFile, visit: (node: ts.Node) => boolean): void {
       stack.push(child);
     });
   }
+}
+
+/** The built-in `Object` or `Reflect` object the expression `expr` names: the
+ * global itself, `globalThis.Reflect`, or a const binding of either
+ * (`const R = Reflect`), which the census resolves itself because it runs
+ * before the lowering that records such an alias. A local declaration that
+ * shadows the name names no built-in. */
+function staticObjectOf(lowerer: Lowerer, expr: ts.Expression): "Object" | "Reflect" | null {
+  let node = withoutParentheses(expr);
+  const visited = new Set<ts.Symbol>();
+  for (;;) {
+    if (isStdlibGlobal(lowerer, node, "Object")) return "Object";
+    if (isStdlibGlobal(lowerer, node, "Reflect")) return "Reflect";
+    if (!ts.isIdentifier(node)) return null;
+    let symbol: ts.Symbol | undefined;
+    try {
+      symbol = lowerer.checker.getSymbolAtLocation(node);
+    } catch {
+      return null;
+    }
+    if (symbol === undefined || visited.has(symbol)) return null;
+    visited.add(symbol);
+    const declaration = symbol.valueDeclaration;
+    if (
+      declaration === undefined ||
+      !ts.isVariableDeclaration(declaration) ||
+      !ts.isVariableDeclarationList(declaration.parent) ||
+      (declaration.parent.flags & ts.NodeFlags.Const) === 0 ||
+      declaration.initializer === undefined
+    )
+      return null;
+    node = withoutParentheses(declaration.initializer);
+  }
+}
+
+/** The property access a delete removes a key through (`delete d.k`,
+ * `delete d[k]`), with or without parentheses around it, or null. */
+function deletedAccess(
+  node: ts.DeleteExpression,
+): ts.PropertyAccessExpression | ts.ElementAccessExpression | null {
+  const target = withoutParentheses(node.expression);
+  return ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)
+    ? target
+    : null;
 }
 
 /** The handle class `node`'s checker type names (a union names one only
@@ -557,6 +601,7 @@ function handleAdditions(lowerer: Lowerer): HandleAdditions {
   lowerer.speculativeTypeQueries(() => {
     for (const sf of files) {
       walkFile(sf, (node) => {
+        const removed = ts.isDeleteExpression(node) ? deletedAccess(node) : null;
         if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)) {
           const written = (
             access: ts.PropertyAccessExpression | ts.ElementAccessExpression,
@@ -573,27 +618,18 @@ function handleAdditions(lowerer: Lowerer): HandleAdditions {
           if (ts.isPropertyAccessExpression(node.left) || ts.isElementAccessExpression(node.left))
             written(node.left);
           else destructuredTargets(node.left, written);
-        } else if (
-          ts.isDeleteExpression(node) &&
-          (ts.isPropertyAccessExpression(node.expression) ||
-            ts.isElementAccessExpression(node.expression))
-        ) {
-          const cls = handleClassOf(lowerer, node.expression.expression);
-          const name = literalKeyOf(node.expression);
+        } else if (removed !== null) {
+          const cls = handleClassOf(lowerer, removed.expression);
+          const name = literalKeyOf(removed);
           // Deleting a name the class declares removes no own property of a
           // handle that has none, and the ordinary delete keeps its answer.
-          if (
-            cls &&
-            (name === null || !hasDeclaredProperty(lowerer, node.expression.expression, name))
-          )
+          if (cls && (name === null || !hasDeclaredProperty(lowerer, removed.expression, name)))
             record(cls, name, false);
         } else if (
           ts.isCallExpression(node) &&
           ts.isPropertyAccessExpression(node.expression) &&
-          ts.isIdentifier(node.expression.expression) &&
-          (node.expression.expression.text === "Object" ||
-            node.expression.expression.text === "Reflect") &&
-          integrity.has(node.expression.name.text)
+          integrity.has(node.expression.name.text) &&
+          staticObjectOf(lowerer, node.expression.expression) !== null
         ) {
           const [target, second] = node.arguments.nodes;
           if (!target) return true;
@@ -626,6 +662,61 @@ function handleAdditions(lowerer: Lowerer): HandleAdditions {
 /** Whether the program's JavaScript adds own properties to handles. */
 export function programAddsHandleProperties(lowerer: Lowerer): boolean {
   return handleAdditions(lowerer).any;
+}
+
+/** The value a delete removes a key from: a `delete value.key` or
+ * `delete value[key]` receiver, or Reflect.deleteProperty's target.
+ * `"reflect"` marks the member itself, whose every call removes a key from
+ * its argument, so any target of it may be a handle. */
+function deleteTarget(lowerer: Lowerer, node: ts.Node): ts.Expression | "reflect" | null {
+  if (ts.isDeleteExpression(node)) {
+    const access = deletedAccess(node);
+    return access === null ? null : access.expression;
+  }
+  if (
+    (!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node)) ||
+    literalKeyOf(node) !== "deleteProperty" ||
+    staticObjectOf(lowerer, node.expression) !== "Reflect"
+  )
+    return null;
+  const call = node.parent;
+  return ts.isCallExpression(call) && call.expression === node
+    ? (call.arguments.nodes[0] ?? "reflect")
+    : "reflect";
+}
+
+/** Whether a value of this type may be a handle whose own-property table
+ * answers a delete: a typed handle, or a checked-dynamic value, which holds
+ * one whenever the program put one there. */
+function typeMayBeHandle(type: IrType): boolean {
+  return type.kind === "dyn" || TYPED_HANDLE_KINDS.has(type.kind);
+}
+
+/** Whether the program deletes a key of a handle, or Reflect.deleteProperty
+ * reaches a value that may be one at run time. Those programs install the
+ * handle property table for its delete hook alone: a handle the program
+ * never added a property to still answers every delete Node answers, which
+ * needs the table. */
+export function programDeletesHandleProperties(lowerer: Lowerer): boolean {
+  const known = lowerer.handleDeletes;
+  if (known !== undefined) return known;
+  let deleting = false;
+  lowerer.speculativeTypeQueries(() => {
+    for (const sf of lowerer.program.getImplementationSourceFiles()) {
+      if (sf.isDeclarationFile) continue;
+      walkFile(sf, (node) => {
+        const target = deleteTarget(lowerer, node);
+        const type =
+          target === null || target === "reflect"
+            ? null
+            : lowerer.mapTypeOf(lowerer.typeOf(target));
+        if (target === "reflect" || (type !== null && typeMayBeHandle(type))) deleting = true;
+        return !deleting;
+      });
+    }
+  });
+  lowerer.handleDeletes = deleting;
+  return deleting;
 }
 
 /** The member names the program's own writes and definitions add, and
@@ -674,12 +765,14 @@ function fetchAdditions(lowerer: Lowerer): FetchAdditions {
       else everyName = true;
     }
   };
+  const memberNamed = (name: string): boolean =>
+    name === "defineProperty" || name === "defineProperties" || name === "assign";
   const calls = (node: ts.CallExpression): void => {
     const callee = node.expression;
     if (
       !ts.isPropertyAccessExpression(callee) ||
-      !ts.isIdentifier(callee.expression) ||
-      (callee.expression.text !== "Object" && callee.expression.text !== "Reflect")
+      !memberNamed(callee.name.text) ||
+      staticObjectOf(lowerer, callee.expression) === null
     )
       return;
     const [first, second, ...rest] = node.arguments.nodes;
@@ -700,16 +793,13 @@ function fetchAdditions(lowerer: Lowerer): FetchAdditions {
   for (const sf of lowerer.program.getImplementationSourceFiles()) {
     if (sf.isDeclarationFile) continue;
     walkFile(sf, (node) => {
+      const removed = ts.isDeleteExpression(node) ? deletedAccess(node) : null;
       if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)) {
         if (ts.isPropertyAccessExpression(node.left) || ts.isElementAccessExpression(node.left))
           target(node.left);
         else destructuredTargets(node.left, target);
-      } else if (
-        ts.isDeleteExpression(node) &&
-        (ts.isPropertyAccessExpression(node.expression) ||
-          ts.isElementAccessExpression(node.expression))
-      ) {
-        target(node.expression);
+      } else if (removed !== null) {
+        target(removed);
       } else if (ts.isCallExpression(node)) {
         calls(node);
       }
@@ -757,7 +847,10 @@ function classMemberGranted(additions: HandleAdditions, cls: string, name: strin
  * receiver. `Lowerer.emitReachable` batches their types ahead of
  * collection so the census makes no per-node checker request inside a
  * deferred body. */
-export function handlePropertyScanRoots(sourceFiles: readonly ts.SourceFile[]): ts.Node[] {
+export function handlePropertyScanRoots(
+  lowerer: Lowerer,
+  sourceFiles: readonly ts.SourceFile[],
+): ts.Node[] {
   const roots: ts.Node[] = [];
   const receiver = (e: ts.Expression): void => {
     for (let n: ts.Expression = e; ;) {
@@ -776,27 +869,21 @@ export function handlePropertyScanRoots(sourceFiles: readonly ts.SourceFile[]): 
   for (const sf of sourceFiles) {
     if (sf.isDeclarationFile || !isJsSourceFile(sf)) continue;
     walkFile(sf, (node) => {
+      const removed = ts.isDeleteExpression(node) ? deletedAccess(node) : null;
       if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)) {
         if (ts.isPropertyAccessExpression(node.left) || ts.isElementAccessExpression(node.left))
           receiver(node.left.expression);
         else destructuredTargets(node.left, (access) => receiver(access.expression));
-      } else if (
-        ts.isDeleteExpression(node) &&
-        (ts.isPropertyAccessExpression(node.expression) ||
-          ts.isElementAccessExpression(node.expression))
-      )
-        receiver(node.expression.expression);
+      } else if (removed !== null) receiver(removed.expression);
       else if (
         ts.isCallExpression(node) &&
         ts.isPropertyAccessExpression(node.expression) &&
-        ts.isIdentifier(node.expression.expression) &&
-        (node.expression.expression.text === "Object" ||
-          node.expression.expression.text === "Reflect") &&
         (node.expression.name.text === "defineProperty" ||
           node.expression.name.text === "defineProperties" ||
           node.expression.name.text === "preventExtensions" ||
           node.expression.name.text === "seal" ||
           node.expression.name.text === "freeze") &&
+        staticObjectOf(lowerer, node.expression.expression) !== null &&
         node.arguments.nodes[0] !== undefined
       ) {
         receiver(node.arguments.nodes[0]);
@@ -844,6 +931,15 @@ function programHasJsSource(lowerer: Lowerer): boolean {
 export function boxedHandleReceiver(lowerer: Lowerer, recv: IrExpr | null): IrExpr | null {
   if (!recv || !TYPED_HANDLE_KINDS.has(recv.type.kind)) return null;
   if (!programHasJsSource(lowerer) || !programAddsHandleProperties(lowerer)) return null;
+  return lowerer.coerceToExpected(recv, DYN);
+}
+
+/** A typed handle receiver whose key the program deletes, boxed the same way
+ * even when it adds no own property: the table answers the delete, and its
+ * absence from it is the ordinary answer Node gives. */
+export function boxedHandleDeleteReceiver(lowerer: Lowerer, recv: IrExpr | null): IrExpr | null {
+  if (!recv || !TYPED_HANDLE_KINDS.has(recv.type.kind)) return null;
+  if (!programDeletesHandleProperties(lowerer)) return boxedHandleReceiver(lowerer, recv);
   return lowerer.coerceToExpected(recv, DYN);
 }
 
@@ -1209,9 +1305,10 @@ function functionsUseFetch(functions: IrFunction[]): boolean {
 }
 
 /** Switches a program that can add properties to handles onto the
- * property-table entries (in place), installs the table in %main, hands the
- * runtime the member names the program shadows, and guards the graph
- * walkers of a program that adds properties to handles. */
+ * property-table entries (in place), installs the table in %main (a program
+ * that only deletes a handle's key installs it for the delete hook alone),
+ * hands the runtime the member names the program shadows, and guards the
+ * graph walkers of a program that adds properties to handles. */
 export function applyHandleProperties(
   lowerer: Lowerer,
   functions: IrFunction[],
@@ -1228,7 +1325,8 @@ export function applyHandleProperties(
   // A fetch value's expando writes are untyped, so the census above cannot
   // see them: any program that uses fetch asks for the table.
   const handle = programAddsHandleProperties(lowerer) || functionsUseFetch(functions);
-  if (!child && !handle) return;
+  const installed = handle || programDeletesHandleProperties(lowerer);
+  if (!child && !installed) return;
   const renames = new Map<IrLibFn, IrLibFn>(child ? RENAMES : []);
   // Object.defineProperties reads every descriptor before defining any, a
   // rule only the table-aware entry point keeps.

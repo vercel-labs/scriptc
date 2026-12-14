@@ -26,6 +26,8 @@ export const inspSignatures = defineLibFnSignatures({
   /** A u8 byte view in a union arm, element or field: a DataView, Buffer
    * or Uint8Array by its own flags. */
   "insp.bytes": { argTypes: [null, F64, F64], result: STRING },
+  /** The same view with custom inspection off (console.dir's Buffer). */
+  "insp.bytesPlain": { argTypes: [null, F64, F64], result: STRING },
   "insp.error": { argTypes: [null, F64, F64], result: STRING },
   "insp.errorHasCause": { argTypes: [null], result: BOOL },
   "insp.errorBagHasProperties": { argTypes: [DYN], result: BOOL },

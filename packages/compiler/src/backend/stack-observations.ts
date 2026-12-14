@@ -33,6 +33,8 @@ import { writesPublished } from "./publication.js";
 /** The nodes the scans below read: stack reads, the "stack" literal, call
  * sites and function references, declarations. */
 const STACK_READ_KINDS: readonly IrNodeKind[] = ["libCall", "intrinsic", "dynKeyGet"];
+
+const CONSOLE_VALUE_KINDS: readonly IrNodeKind[] = ["libCall"];
 const STRING_KINDS: readonly IrNodeKind[] = ["strLit"];
 const CENSUS_KINDS: readonly IrNodeKind[] = ["call", ...FUNCTION_REFERENCE_KINDS];
 const DECLARATION_KINDS: readonly IrNodeKind[] = ["varDecl"];
@@ -71,6 +73,8 @@ const STACK_API_KEYS: ReadonlySet<string> = new Set([
   "stackTraceLimit",
   "captureStackTrace",
 ]);
+
+const TRACE_MEMBER = "trace";
 
 /** Intrinsics that read a captured stack trace: console.trace prints the
  * frames the call captured. */
@@ -205,12 +209,27 @@ class StackKeys {
  * frames the call captured), or a read on a checked-dynamic value that can
  * reach an error's own `stack` accessor: one whose key can be "stack"
  * (StackKeys). */
-function readsStack(fn: IrFunction, expr: IrExpr, keys: StackKeys): boolean {
+function readsStack(fn: IrFunction, expr: IrExpr, keys: StackKeys, consoleValue: boolean): boolean {
   if (expr.kind === "libCall") return STACK_APIS.has(expr.fn);
   if (expr.kind === "intrinsic") return STACK_READ_INTRINSICS.has(expr.name);
   if (expr.kind !== "dynKeyGet") return false;
   if (expr.key.kind === "strLit" && STACK_API_KEYS.has(expr.key.value)) return true;
+  if (expr.key.kind === "strLit" && expr.key.value === TRACE_MEMBER) return consoleValue;
   return keys.mayBeStack(fn, expr.key);
+}
+
+/** Whether the module materializes the console object as a value, the only
+ * way a dynamic `trace` read can name console.trace. */
+function materializesConsole(mod: IrModule, nodes: IrNodeIndex | undefined): boolean {
+  const scan = nodes?.scan(CONSOLE_VALUE_KINDS);
+  return mod.functions.some((fn) => {
+    let found = false;
+    eachNodeOfKinds(fn, scan, (node) => {
+      found = node.kind === "libCall" && node.fn === "console.native";
+      return !found;
+    });
+    return found;
+  });
 }
 
 /** The builtin classes whose instances the uncaught report prints
@@ -301,10 +320,15 @@ function spellsStack(mod: IrModule, nodes: IrNodeIndex | undefined): boolean {
   });
 }
 
-function containsStackRead(fn: IrFunction, keys: StackKeys, scan: IrKindScan | undefined): boolean {
+function containsStackRead(
+  fn: IrFunction,
+  keys: StackKeys,
+  scan: IrKindScan | undefined,
+  consoleValue: boolean,
+): boolean {
   let found = false;
   eachNodeOfKinds(fn, scan, (node, statement) => {
-    found = !statement && readsStack(fn, node as IrExpr, keys);
+    found = !statement && readsStack(fn, node as IrExpr, keys, consoleValue);
     return !found;
   });
   return found;
@@ -334,7 +358,8 @@ function visitLiveExprs(body: IrStmt[], visit: (expr: IrExpr) => void): void {
 export function observesStacks(mod: IrModule, nodes?: IrNodeIndex): boolean {
   const keys = new StackKeys(mod, nodes);
   const reads = nodes?.scan(STACK_READ_KINDS);
-  if (!mod.functions.some((fn) => containsStackRead(fn, keys, reads))) return false;
+  const consoleValue = materializesConsole(mod, nodes);
+  if (!mod.functions.some((fn) => containsStackRead(fn, keys, reads, consoleValue))) return false;
   const byName = new Map(mod.functions.map((fn) => [fn.name, fn]));
   const classNames = new Set((mod.classes ?? []).map((cls) => cls.name));
   const pending: string[] = [...moduleFunctionReferences(mod)];
@@ -350,7 +375,7 @@ export function observesStacks(mod: IrModule, nodes?: IrNodeIndex): boolean {
     const fn = byName.get(name);
     if (fn === undefined) continue;
     visitLiveExprs(fn.body, (expr) => {
-      if (readsStack(fn, expr, keys)) observed = true;
+      if (readsStack(fn, expr, keys, consoleValue)) observed = true;
       if (expr.kind === "call" && !reached.has(expr.callee)) pending.push(expr.callee);
       const referenced = exprFunctionReference(expr);
       if (referenced !== undefined && !reached.has(referenced)) pending.push(referenced);

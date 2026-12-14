@@ -59,6 +59,10 @@ export function withLibraryRuntimeFlavors(matrix) {
     // value calls scr_dyn_class_test_prototype, so the library flavors carry
     // the same optional unit the executable flavors compile.
     "scr_dyn_class_test.c",
+    // A JavaScript source's Object(primitive) builds through
+    // scr_js_wrapper.c, so the library flavors carry the wrapper unit the
+    // executable flavors compile.
+    "scr_js_wrapper.c",
   ]);
   const libraryUnits = [
     ...matrix.runtime_units.filter(

@@ -134,12 +134,22 @@ static ScrStr *scr_bytes_dyn_encoding(const ScrDyn *v) {
   return out;
 }
 
-/* Node's toInteger(n, 0) for copy's offsets: an integer stays, other finite
- * numbers in the safe range floor, everything else (NaN, ±Infinity) is 0. */
+/* Node's copyImpl index conversion for copy's offsets: Number.isInteger keeps
+ * an integer-valued NUMBER as it is, beyond the safe-integer range included, so
+ * 1e20 starts past the destination and copies nothing while -1e20 fails the
+ * ">= 0" check. Every other value converts through toInteger, which floors a
+ * finite number inside the safe-integer range and answers the default 0 for
+ * NaN, ±Infinity and values outside it — so a string, object or boolean that
+ * coerces to a large integer takes the default, as Node's NumberIsInteger test
+ * sees their type rather than their coercion. scr_bytes_copy_integer carries
+ * the same rule for a statically typed receiver, whose offsets arrive as
+ * numbers already. */
 static bool scr_bytes_dyn_to_integer(const ScrDyn *v, double *out) {
   double n;
   if (!scr_dyn_number_coerce_js(v, &n)) return false;
-  *out = n == n && n >= -9007199254740991.0 && n <= 9007199254740991.0 ? floor(n) : 0;
+  if (v->kind == SCR_DYN_NUM && isfinite(n) && floor(n) == n) *out = n;
+  else if (!isnan(n) && n >= -9007199254740991.0 && n <= 9007199254740991.0) *out = floor(n);
+  else *out = 0;
   return true;
 }
 

@@ -254,7 +254,7 @@ ScrFileHandle *scr_file_handle_open(ScrStr *path, ScrStr *flags, double mode) {
   int of = scr_file_handle_open_flags(flags);
   if (of < 0) return NULL;
   if (!scr_file_handle_mode_valid(mode)) return NULL;
-  int fd = open(path->data, of | O_BINARY, (mode_t)mode);
+  int fd = open(path->data, of | O_BINARY | SCR_FILE_HANDLE_NOINHERIT, (mode_t)mode);
   if (fd < 0) {
     scr_fs_throw(errno, "open", path);
     return NULL;

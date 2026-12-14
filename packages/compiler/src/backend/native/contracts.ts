@@ -179,6 +179,9 @@ export interface CcOptions {
   conversionTrace?: boolean;
   /** for await over checked-dynamic values: compiles scr_dyn_for_await.c. */
   dynForAwait?: boolean;
+  /** for-of over a checked-dynamic array stepped by index: compiles
+   * scr_dyn_array_iter.c. */
+  dynArrayIter?: boolean;
   /** The keyed collections' prototype objects and member values, their
    * constructors' adder lookup and the ES2025 Set compositions: compiles
    * scr_dyn_collections.c. */
@@ -207,6 +210,10 @@ export interface CcOptions {
   /** A kept-source read of a record-to-record conversion: compiles
    * scr_record_source_get.c. */
   recordSourceGet?: boolean;
+  /** Captured stack frames (scr_traceback.c). */
+  tracebacks?: boolean;
+  /** Decimal digit forms for float formatting (scr_float_digits.c). */
+  floatDigits?: boolean;
   /** A join of an array of strings: compiles scr_arr_join_str.c. */
   arrJoinStr?: boolean;
   /** events.once with options (events.onceSignal): compiles
@@ -613,6 +620,10 @@ export interface LibArchiveOptions {
   /** See CcOptions.recordSourceGet: the kept-source read of a
    * record-to-record conversion (scr_record_source_get.c). */
   recordSourceGet?: boolean;
+  /** Captured stack frames (scr_traceback.c). */
+  tracebacks?: boolean;
+  /** Decimal digit forms for float formatting (scr_float_digits.c). */
+  floatDigits?: boolean;
   /** See CcOptions.arrJoinStr: the join of an array of strings
    * (scr_arr_join_str.c). */
   arrJoinStr?: boolean;
@@ -652,6 +663,10 @@ export interface LibArchiveOptions {
   /** See CcOptions.classTestPrototype: an instanceof on an untyped value
    * reads its prototype, and the archive carries scr_dyn_class_test.c. */
   classTestPrototype?: boolean;
+  /** See CcOptions.primitiveWrapper: the program converts a primitive with
+   * Object() in a JavaScript source, and the archive carries
+   * scr_js_wrapper.c. */
+  primitiveWrapper?: boolean;
 }
 
 export interface NativeArtifactDependency {

@@ -18925,6 +18925,13 @@ static ScrDyn *scr_dyn_add_primitive_held(const ScrDyn *d) {
       }
       if (!handled || scr_dyn_to_primitive_result_is_object(out)) {
         if (out != NULL && out != view) scr_dyn_release(out);
+        ScrDyn *fresh = scr_dyn_typed_ref_materialize(d);
+        scr_dyn_release(view);
+        view = fresh;
+        if (scr_exc_pending()) {
+          scr_dyn_release(view);
+          return NULL;
+        }
         out = scr_dyn_obj_ordinary_primitive_of(view, d);
       }
     }

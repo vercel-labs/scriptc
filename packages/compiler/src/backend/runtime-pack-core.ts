@@ -111,6 +111,7 @@ export interface RuntimeFeatureSet extends NativeLinkFeatures {
   typeOrigins: boolean;
   conversionTrace: boolean;
   dynForAwait: boolean;
+  dynArrayIter: boolean;
   dynCollections: boolean;
   dynIntegrityQueries: boolean;
   reflectProtoTarget: boolean;
@@ -121,6 +122,7 @@ export interface RuntimeFeatureSet extends NativeLinkFeatures {
   genReceiver: boolean;
   ints: boolean;
   recordSourceGet: boolean;
+  tracebacks: boolean;
   floatDigits: boolean;
   arrJoinStr: boolean;
   eventsOnceSignal: boolean;
@@ -430,6 +432,7 @@ export function effectiveRuntimeFeatures(
     typeOrigins: features.typeOrigins === true,
     conversionTrace: features.conversionTrace === true,
     dynForAwait: features.dynForAwait === true,
+    dynArrayIter: features.dynArrayIter === true,
     dynCollections: features.dynCollections === true,
     dynIntegrityQueries: features.dynIntegrityQueries === true,
     reflectProtoTarget: features.reflectProtoTarget === true,
@@ -440,6 +443,7 @@ export function effectiveRuntimeFeatures(
     genReceiver: features.genReceiver === true,
     ints: features.ints === true,
     recordSourceGet: features.recordSourceGet === true,
+    tracebacks: features.tracebacks === true,
     floatDigits: features.floatDigits === true,
     arrJoinStr: features.arrJoinStr === true,
     eventsOnceSignal: features.eventsOnceSignal === true,

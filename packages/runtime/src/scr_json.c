@@ -1224,9 +1224,12 @@ static SCR_TL size_t scr_layout_transition_mask; /* capacity - 1; 0 when absent 
 static SCR_TL size_t scr_layout_count;
 static SCR_TL size_t scr_layout_key_bytes;
 static SCR_TL size_t scr_layout_array_bytes;
+static SCR_TL size_t scr_layout_key_strs_used;  /* keys the layouts' key strings hold */
+static SCR_TL size_t scr_layout_key_strs_bytes; /* bytes those strings and arrays retain */
 static SCR_TL bool scr_layout_registered;
 
 static void scr_layout_exit_register(void);
+static void scr_layout_key_strs_free(ScrLayout *layout);
 
 const ScrLayout *scr_layout_root(void) {
   /* Registering here keeps the reset after an island stop handler that is
@@ -1247,6 +1250,8 @@ static void scr_layout_reset(void) {
     scr_layout_all = layout->all_next;
     const ScrLayoutKey *key = &layout->keys[layout->count - 1];
     scr_dyn_key_release(key->key, key->len);
+    scr_layout_key_strs_free(layout);
+    if (layout->key_str) scr_str_release(layout->key_str);
     /* Layouts sharing a key array are newer than the one that owns it. */
     if (layout->owns_store) free(layout->store);
     free(layout->lookup);
@@ -1260,6 +1265,8 @@ static void scr_layout_reset(void) {
   scr_layout_count = 0;
   scr_layout_key_bytes = 0;
   scr_layout_array_bytes = 0;
+  scr_layout_key_strs_used = 0;
+  scr_layout_key_strs_bytes = 0;
   scr_layout_registered = false;
 }
 
@@ -1275,6 +1282,9 @@ static void scr_layout_exit_register(void) {
 #ifdef SCR_RC_AUDIT
 /* For the runtime's unit tests: frees the layouts while no object uses one. */
 void scr_layout_reset_idle(void) { scr_layout_reset(); }
+/* For the runtime's unit tests: the bytes the layouts' key strings retain,
+ * and the thread's budget for them. */
+void scr_layout_key_strs_usage(size_t *bytes, size_t *budget);
 #endif
 
 static size_t scr_layout_slot(const ScrLayout *parent, uint32_t hash) {
@@ -1303,9 +1313,15 @@ static inline bool scr_layout_key_is(const ScrLayoutKey *k, const char *key, siz
   return k->len == key_len && (k->key == key || scr_key_equal(k->key, key, key_len));
 }
 
-static __attribute__((noinline)) void scr_layout_index(ScrLayout *layout) {
+/* Builds the layout's hash index, charged to the key-array budget: every
+ * layout above SCR_LAYOUT_LINEAR_MAX keys may get one, so the count budget
+ * alone would not bound them. False past the budget; the layout's lookups
+ * then scan its keys. */
+static __attribute__((noinline)) bool scr_layout_index(ScrLayout *layout) {
   size_t cap = 16;
   while (cap < 2 * (size_t)layout->count) cap *= 2;
+  if (cap > SCR_LAYOUT_ARRAY_BYTES_BUDGET - scr_layout_array_bytes) return false;
+  scr_layout_array_bytes += cap;
   uint8_t *table = calloc(cap, 1);
   if (!table) scr_json_oom();
   for (uint32_t i = 0; i < layout->count; i++) {
@@ -1315,16 +1331,16 @@ static __attribute__((noinline)) void scr_layout_index(ScrLayout *layout) {
   }
   layout->lookup = table;
   layout->lookup_mask = (uint32_t)(cap - 1);
+  return true;
 }
 
 uint32_t scr_layout_find(const ScrLayout *layout, const char *key, size_t key_len) {
   uint32_t count = layout->count;
-  if (count <= SCR_LAYOUT_LINEAR_MAX) {
+  if (count <= SCR_LAYOUT_LINEAR_MAX || (!layout->lookup && !scr_layout_index((ScrLayout *)layout))) {
     for (uint32_t i = 0; i < count; i++)
       if (scr_layout_key_is(&layout->keys[i], key, key_len)) return i;
     return UINT32_MAX;
   }
-  if (!layout->lookup) scr_layout_index((ScrLayout *)layout);
   uint32_t hash = (uint32_t)scr_key_hash(key, key_len);
   size_t mask = layout->lookup_mask;
   for (size_t slot = hash & mask;; slot = (slot + 1) & mask) {
@@ -1374,7 +1390,7 @@ const ScrLayout *scr_layout_add(const ScrLayout *layout, const char *key, size_t
   ScrLayout *child = malloc(sizeof *child);
   if (!child) scr_json_oom();
   store->items[store->used++] = (ScrLayoutKey){scr_dyn_key_copy(key, key_len), (uint32_t)key_len, hash};
-  *child = (ScrLayout){store->items, count, 0, NULL, parent, NULL, store, scr_layout_all, owns};
+  *child = (ScrLayout){store->items, count, 0, NULL, parent, NULL, store, scr_layout_all, NULL, NULL, owns};
   scr_layout_all = child;
   scr_layout_exit_register();
   scr_layout_insert(child);
@@ -1382,6 +1398,134 @@ const ScrLayout *scr_layout_add(const ScrLayout *layout, const char *key, size_t
   scr_layout_key_bytes += key_len;
   parent->last_child = child;
   return child;
+}
+
+/* A layout's keys as the key walks hand them out (for-in, Object.keys,
+ * Object.entries, spread): built by the first walk over an object of the
+ * layout and freed with the layout. A layout names one fixed key sequence,
+ * and an object that gains, deletes or redefines a key moves to another
+ * layout or to dictionary mode, so nothing here goes stale while the layout
+ * lives; an object that changes simply stops reading this layout's copy.
+ * The strings are ordinary counted strings: walks retain them into the
+ * arrays they return, and a string that a message or a publication makes
+ * immortal stays valid after the layout releases its reference.
+ *
+ * The strings themselves are shared down the transition tree: a layout
+ * makes one string for the key it adds (key_str), and its own key strings
+ * and those of every layout below it retain that string instead of copying
+ * the bytes, so a long key costs its bytes once however many layouts
+ * extend it.
+ *
+ * A thread keeps key strings for at most SCR_LAYOUT_KEY_STRS_BUDGET keys
+ * and SCR_LAYOUT_KEY_STRS_BYTES_BUDGET bytes in all (the strings it made,
+ * the key arrays and the orders), so a program that walks many wide
+ * layouts once each does not hold a copy of every key sequence; past
+ * either, walks over layouts without key strings build their keys per
+ * walk, as dictionaries do. The empty layout has none: new objects start
+ * at it without registering the layouts' exit reset, and its walks have
+ * nothing to build anyway. */
+#define SCR_LAYOUT_KEY_STRS_BUDGET ((size_t)1 << 18)
+#define SCR_LAYOUT_KEY_STRS_BYTES_BUDGET ((size_t)4 << 20)
+
+typedef struct ScrLayoutKeyStrs {
+  /* The keys in own-key order (array-index keys ascending, then insertion
+   * order), +1. Callers only read it: a fresh array copies its slots. */
+  ScrArr *keys;
+  /* order[i] is the slot of the i-th key in own-key order; NULL when that
+   * is slot order (the layout has no array-index key). */
+  size_t *order;
+} ScrLayoutKeyStrs;
+
+#ifdef SCR_RC_AUDIT
+void scr_layout_key_strs_usage(size_t *bytes, size_t *budget) {
+  *bytes = scr_layout_key_strs_bytes;
+  *budget = SCR_LAYOUT_KEY_STRS_BYTES_BUDGET;
+}
+#endif
+
+/* The bytes a key string of `len` bytes retains. */
+static inline size_t scr_layout_key_str_cost(size_t len) { return sizeof(ScrStr) + len + 1; }
+
+static __attribute__((noinline)) const ScrLayoutKeyStrs *scr_layout_key_strs_build(ScrLayout *layout) {
+  uint32_t n = layout->count;
+  if (n > SCR_LAYOUT_KEY_STRS_BUDGET - scr_layout_key_strs_used) return NULL;
+  /* Charge everything this build would retain before making any of it:
+   * the strings the layouts along the chain do not have yet, the array,
+   * the record and the order when an array-index key needs one. Each key
+   * is at most UINT32_MAX bytes and a chain at most SCR_LAYOUT_MAX_KEYS
+   * long, so the sum cannot wrap. */
+  size_t bytes = sizeof(ScrLayoutKeyStrs) + sizeof(ScrArr) + n * sizeof(((ScrArr *)0)->data[0]);
+  for (uint32_t i = 0; i < n; i++) {
+    uint32_t index;
+    if (scr_key_array_index(layout->keys[i].key, layout->keys[i].len, &index)) {
+      bytes += n * sizeof(size_t);
+      break;
+    }
+  }
+  for (const ScrLayout *at = layout; at->count; at = at->parent)
+    if (!at->key_str) bytes += scr_layout_key_str_cost(at->keys[at->count - 1].len);
+  if (bytes > SCR_LAYOUT_KEY_STRS_BYTES_BUDGET - scr_layout_key_strs_bytes) return NULL;
+  scr_layout_key_strs_used += n;
+  scr_layout_key_strs_bytes += bytes;
+  /* Slot i's string is the one the layout that added key i holds. */
+  ScrStr *slots[SCR_LAYOUT_MAX_KEYS];
+  for (ScrLayout *at = layout; at->count; at = (ScrLayout *)at->parent) {
+    const ScrLayoutKey *key = &at->keys[at->count - 1];
+    if (!at->key_str) at->key_str = scr_str_new(key->key, key->len);
+    slots[at->count - 1] = at->key_str;
+  }
+  size_t *order = NULL;
+  ScrKeyIndex *indices = NULL;
+  size_t count = 0;
+  for (uint32_t i = 0; i < n; i++) {
+    uint32_t index;
+    if (!scr_key_array_index(layout->keys[i].key, layout->keys[i].len, &index)) continue;
+    if (!indices) {
+      indices = malloc(n * sizeof *indices);
+      if (!indices) scr_json_oom();
+    }
+    indices[count++] = (ScrKeyIndex){index, i};
+  }
+  if (count) {
+    scr_key_index_sort(indices, count);
+    order = malloc(n * sizeof *order);
+    if (!order) scr_json_oom();
+    for (size_t i = 0; i < count; i++) order[i] = indices[i].entry;
+    free(indices);
+    for (uint32_t i = 0; i < n; i++) {
+      uint32_t index;
+      if (!scr_key_array_index(layout->keys[i].key, layout->keys[i].len, &index)) order[count++] = i;
+    }
+  }
+  ScrArr *keys = scr_arr_new(SCR_ELEM_STR, n);
+  for (uint32_t i = 0; i < n; i++) scr_arr_push_ref(keys, scr_str_retain(slots[order ? order[i] : i]));
+  ScrLayoutKeyStrs *strs = malloc(sizeof *strs);
+  if (!strs) scr_json_oom();
+  *strs = (ScrLayoutKeyStrs){keys, order};
+  layout->key_strs = strs;
+  return strs;
+}
+
+/* The layout's key strings, built at the first call; NULL for the empty
+ * layout and once the thread's budget is spent. */
+static inline const ScrLayoutKeyStrs *scr_layout_key_strs(const ScrLayout *layout) {
+  if (__builtin_expect(layout->key_strs != NULL, 1)) return layout->key_strs;
+  if (layout->count == 0) return NULL;
+  return scr_layout_key_strs_build((ScrLayout *)layout);
+}
+
+static void scr_layout_key_strs_free(ScrLayout *layout) {
+  ScrLayoutKeyStrs *strs = layout->key_strs;
+  if (!strs) return;
+  layout->key_strs = NULL;
+  scr_arr_release(strs->keys);
+  free(strs->order);
+  free(strs);
+}
+
+/* The i-th key string of a layout's own-key order (borrowed). */
+static inline ScrStr *scr_layout_key_str_at(const ScrLayoutKeyStrs *strs, size_t i) {
+  return (ScrStr *)(uintptr_t)strs->keys->data[i];
 }
 
 /* ── layout slots ──────────────────────────────────────────────────────
@@ -3906,6 +4050,10 @@ ScrDyn *scr_dyn_array_prototype_base(void) {
  * constructor is the interned Error value `new Error().constructor` and the
  * global `Error` both answer, so the identity holds as in Node. */
 static const ScrDyn *scr_dyn_proto_next(const ScrDyn *object);
+static bool scr_native_iterator_over(const ScrDyn *value, unsigned kind);
+static ScrDyn *scr_native_array_iterator_prototype(void);
+static SCR_TL ScrDyn *scr_array_iterator_proto;
+static SCR_TL ScrDyn *scr_iterator_proto;
 static void scr_builtin_error_prototype_cleanup(void) {
   ScrDyn *prototype = scr_builtin_error_prototype;
   scr_builtin_error_prototype = NULL;
@@ -4959,6 +5107,7 @@ ScrDyn *scr_dyn_get_prototype(ScrDyn *object) {
     return proto;
   }
   if (object->kind == SCR_DYN_HANDLE) {
+    if (scr_native_iterator_over(object, 0)) return scr_native_array_iterator_prototype();
     ScrDyn *prototype = scr_dyn_handle_class_ops ? scr_dyn_handle_class_ops->prototype_of(object) : NULL;
     if (prototype) return prototype;
     if (object->v.handle.tag == SCR_DYNH_DATE && scr_dyn_date_proto_hook) {
@@ -8510,6 +8659,14 @@ ScrDyn *scr_dyn_index_get(const ScrDyn *d, double index) {
 }
 
 ScrDyn *scr_dyn_string_index_get(const ScrDyn *d, double index) {
+  /* A proven-ASCII string's unit at an index is its byte there, and every
+   * one-byte ASCII string is the immortal static whose box is shared
+   * (scr_dyn_new_str): no character string is made or released. */
+  const ScrStr *s = d->v.str;
+  if (s->ascii) {
+    if (!(index >= 0 && index < (double)s->len) || trunc(index) != index) return NULL;
+    return scr_dyn_new_str(scr_str_ascii_char((unsigned char)s->data[(size_t)index]));
+  }
   if (!(index >= 0 && index < scr_str_utf16_len(d->v.str)) || trunc(index) != index) return NULL;
   ScrStr *character = scr_str_char_at(d->v.str, index);
   ScrDyn *out = scr_dyn_new_str(character);
@@ -12057,6 +12214,17 @@ static ScrDyn *scr_dynh_method_value(ScrDynHandleTag tag, const ScrDynHandleOps 
 
 ScrDyn *scr_dyn_handle_key_get(const ScrDyn *d, const ScrStr *k) {
   ScrDynHandleTag tag = d->v.handle.tag;
+  /* Read through the live prototype, with the iterator as receiver. The
+   * builtin next needs no lookup until the prototype can be observed. */
+  if (tag == SCR_DYNH_ITERATOR &&
+      ((k->len == 6 && !memcmp(k->data, "return", 6)) ||
+       (scr_array_iterator_proto && k->len == 4 && !memcmp(k->data, "next", 4))) &&
+      scr_native_iterator_over(d, 0)) {
+    ScrDyn *proto = scr_native_array_iterator_prototype();
+    ScrDyn *result = scr_dyn_obj_read_receiver(proto, k->data, k->len, d);
+    scr_dyn_release(proto);
+    return result;
+  }
   const ScrDynHandleOps *ops = scr_dyn_handle_ops(tag);
   /* A handle may model no properties at all (RunScope): there is no getter
    * to call, and its unmodeled names answer undefined like any other. */
@@ -13208,7 +13376,10 @@ static ScrDyn *scr_native_iterator_value(ScrNativeIterator *iterator, bool *done
   ScrMap *map = source && (iterator->kind == 2 || iterator->kind == 3) ? source->v.handle.ptr : NULL;
   if (map) iterator->index = scr_map_iter_skip(map, iterator->index);
   double length = !items ? 0 : iterator->array_like ? iterator->limit : map ? scr_map_iter_count(map) : items->kind == SCR_DYN_ARR ? (double)scr_dyn_arr_length(items)
-    : items->kind == SCR_DYN_BYTES ? (double)items->v.bytes->len : scr_str_utf16_len(items->v.str);
+    : items->kind == SCR_DYN_BYTES ? (double)items->v.bytes->len
+    /* A source rebound in place to a non-array view (see
+     * scr_dyn_array_iterator_step_at) has no elements to read. */
+    : items->kind == SCR_DYN_STR ? scr_str_utf16_len(items->v.str) : 0;
   bool done = !source || iterator->index >= length;
   ScrDyn *value;
   if (done) {
@@ -13312,6 +13483,43 @@ static ScrDyn *scr_native_iterator_next_checked(unsigned kind) {
 static ScrDyn *scr_native_array_iterator_next_call(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
   (void)closure; (void)args; (void)argc;
   return scr_native_iterator_next_checked(0);
+}
+
+static void scr_iterator_proto_cleanup(void) {
+  scr_dyn_release(scr_iterator_proto);
+  scr_iterator_proto = NULL;
+}
+
+/* The optional Iterator constructor unit populates this same object. */
+ScrDyn *scr_dyn_iterator_prototype_base(void) {
+  if (!scr_iterator_proto) {
+    scr_iterator_proto = scr_dyn_new_obj();
+    scr_atexit(scr_iterator_proto_cleanup);
+  }
+  return scr_dyn_retain(scr_iterator_proto);
+}
+
+static void scr_array_iterator_proto_cleanup(void) {
+  scr_dyn_release(scr_array_iterator_proto);
+  scr_array_iterator_proto = NULL;
+}
+
+static ScrDyn *scr_native_array_iterator_prototype(void) {
+  if (!scr_array_iterator_proto) {
+    ScrDyn *proto = scr_dyn_new_obj();
+    proto->prototype = scr_dyn_iterator_prototype_base();
+    scr_dyn_obj_set(proto, "next", 4, scr_iterator_function(0, &scr_native_array_iterator_next_call, "next"));
+    scr_dyn_obj_set_attrs_at(proto, scr_dyn_obj_index_of(proto, "next", 4), true, false, true);
+    scr_array_iterator_proto = proto;
+    scr_atexit(scr_array_iterator_proto_cleanup);
+  }
+  return scr_dyn_retain(scr_array_iterator_proto);
+}
+
+bool scr_dyn_array_iterator_has_builtin_next(void) {
+  if (!scr_array_iterator_proto) return true;
+  const ScrDynEntry *entry = scr_dyn_find_entry(scr_array_iterator_proto, "next", 4);
+  return entry && !entry->accessor && entry->value == scr_iterator_functions[0];
 }
 
 static ScrDyn *scr_native_string_iterator_next_call(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
@@ -13419,6 +13627,16 @@ static ScrDyn *scr_native_iterator_get(void *ptr, const char *key, size_t len) {
 
 static ScrDyn *scr_native_iterator_invoke(void *ptr, ScrDyn *self, const char *method,
                                          ScrDyn *const *args, size_t argc, const char *what) {
+  if (((ScrNativeIterator *)ptr)->kind == 0 &&
+      (!strcmp(method, "return") || (scr_array_iterator_proto && !strcmp(method, "next")))) {
+    ScrDyn *callee = scr_iterator_read(self, method, strlen(method));
+    if (!callee) return NULL;
+    scr_dyn_this_push_dyn(self);
+    ScrDyn *result = scr_dyn_call(callee, args, argc, what);
+    scr_dyn_this_pop();
+    scr_dyn_release(callee);
+    return result;
+  }
   if (!strcmp(method, "next")) return scr_native_iterator_next(ptr);
   int index = scr_ih_method_index(method, strlen(method));
   if (index >= 0) return scr_iterator_helper_method(self, index, args, argc);
@@ -13445,6 +13663,27 @@ static ScrDyn *scr_native_iterator_new(ScrDyn *source) {
   return result;
 }
 
+/* Reify an index-stepped values iterator only at abrupt close. Its source
+ * and next index were captured by the loop: do not read Symbol.iterator or
+ * next again, and let IteratorClose do the live return lookup. */
+ScrDyn *scr_dyn_array_iterator_resume(const ScrDyn *source, double index) {
+  ScrDyn *result = scr_native_iterator_new((ScrDyn *)source);
+  ((ScrNativeIterator *)result->v.handle.ptr)->index = index;
+  return result;
+}
+
+/* One builtin values-iterator step of `source` at `index`, exactly as the
+ * native array iterator takes it: for a for-of whose fast-path admission no
+ * longer holds (loop-body code rebound the capsule), so the remaining steps
+ * follow the protocol from the right position. +1 with *done set, or NULL
+ * with the exception pending. */
+ScrDyn *scr_dyn_array_iterator_step_at(const ScrDyn *source, double index, bool *done) {
+  ScrDyn *iterator = scr_dyn_array_iterator_resume(source, index);
+  ScrDyn *value = scr_native_iterator_value(iterator->v.handle.ptr, done);
+  scr_dyn_release(iterator);
+  return value;
+}
+
 /* A read site's answer for a receiver without a layout whose property is
  * plain data the runtime holds directly: a native array's length (the
  * generic read would build its checked view first) and a native iterator's
@@ -13455,7 +13694,8 @@ ScrDyn *scr_dyn_tier_unshaped_get(const ScrDyn *receiver, const ScrStr *key) {
       scr_dyn_typed_ref_array_ops(receiver) && scr_dyn_ref_is_array(receiver))
     return scr_dyn_new_num((double)((ScrArr *)receiver->v.typed_ref.ptr)->len);
   if (key->len == 4 && receiver->kind == SCR_DYN_HANDLE &&
-      receiver->v.handle.tag == SCR_DYNH_ITERATOR && !memcmp(key->data, "next", 4))
+      receiver->v.handle.tag == SCR_DYNH_ITERATOR && !memcmp(key->data, "next", 4) &&
+      (!scr_array_iterator_proto || !scr_native_iterator_over(receiver, 0)))
     return scr_native_iterator_get(receiver->v.handle.ptr, key->data, key->len);
   return NULL;
 }
@@ -25204,16 +25444,22 @@ static ScrDyn *scr_dyn_objwalk_key(const char *key, size_t key_len) {
 
 /* A plain object's entry positions in JS own-key order: integer-like keys
  * ascending, then the rest in insertion order. NULL when that order is
- * insertion order (no integer-like key); the caller frees the array. */
-static size_t *scr_dyn_obj_key_order(const ScrDyn *v) {
+ * insertion order (no integer-like key). A layout-mode object's order is
+ * its layout's, borrowed (layouts outlive every walk); a dictionary's is
+ * computed and stored in *owned too, which the caller frees (*owned is
+ * NULL otherwise). */
+static const size_t *scr_dyn_obj_key_order(const ScrDyn *v, size_t **owned) {
+  *owned = NULL;
+  const ScrLayoutKeyStrs *strs;
+  if (v->v.obj.layout && (strs = scr_layout_key_strs(v->v.obj.layout))) return strs->order;
   size_t n = v->v.obj.len;
   ScrKeyIndex *indices = NULL;
   size_t count = 0;
   for (size_t i = 0; i < n; i++) {
-    const ScrDynProp entry_prop = scr_dyn_obj_prop_at(v, i);
-    const ScrDynProp *entry = &entry_prop;
+    size_t key_len;
+    const char *key = scr_dyn_obj_key_at(v, i, &key_len);
     uint32_t index;
-    if (!scr_key_array_index(entry->key, entry->key_len, &index)) continue;
+    if (!scr_key_array_index(key, key_len, &index)) continue;
     if (!indices) {
       if (n > SIZE_MAX / sizeof *indices) scr_json_oom();
       indices = malloc(n * sizeof *indices);
@@ -25228,11 +25474,12 @@ static size_t *scr_dyn_obj_key_order(const ScrDyn *v) {
   for (size_t i = 0; i < count; i++) order[i] = indices[i].entry;
   free(indices);
   for (size_t i = 0; i < n; i++) {
-    const ScrDynProp entry_prop = scr_dyn_obj_prop_at(v, i);
-    const ScrDynProp *entry = &entry_prop;
+    size_t key_len;
+    const char *key = scr_dyn_obj_key_at(v, i, &key_len);
     uint32_t index;
-    if (!scr_key_array_index(entry->key, entry->key_len, &index)) order[count++] = i;
+    if (!scr_key_array_index(key, key_len, &index)) order[count++] = i;
   }
+  *owned = order;
   return order;
 }
 
@@ -25247,9 +25494,18 @@ static bool scr_dyn_obj_data_only(const ScrDyn *v) {
 }
 
 ScrDyn *scr_dyn_obj_own_keys(const ScrDyn *v) {
-  size_t *order = scr_dyn_obj_key_order(v);
   ScrDyn *keys = scr_dyn_new_arr();
   scr_dyn_arr_reserve(keys, v->v.obj.len);
+  const ScrLayoutKeyStrs *strs;
+  if (v->v.obj.layout && (strs = scr_layout_key_strs(v->v.obj.layout))) {
+    /* Every key of a layout is an own data property: box the layout's key
+     * strings, without reading (and boxing) the slots. */
+    for (size_t i = 0; i < v->v.obj.len; i++)
+      scr_dyn_arr_push(keys, scr_dyn_new_str(scr_layout_key_str_at(strs, i)));
+    return keys;
+  }
+  size_t *owned;
+  const size_t *order = scr_dyn_obj_key_order(v, &owned);
   for (size_t i = 0; i < v->v.obj.len; i++) {
     const ScrDynProp entry_prop = scr_dyn_obj_prop_at(v, order ? order[i] : i);
     const ScrDynProp *entry = &entry_prop;
@@ -25263,7 +25519,7 @@ ScrDyn *scr_dyn_obj_own_keys(const ScrDyn *v) {
     }
     scr_dyn_arr_push(keys, scr_dyn_objwalk_key(entry->key, entry->key_len));
   }
-  free(order);
+  free(owned);
   return keys;
 }
 
@@ -25619,16 +25875,39 @@ static bool scr_dyn_objwalk_entry(ScrDyn *out, const ScrDyn *object,
 /* A plain object's walk read straight from its entries: keys need no
  * reads, and data properties are read without a lookup per key. */
 static ScrDyn *scr_dyn_obj_data_walk(const ScrDyn *v, ScrObjWalk mode) {
-  size_t *order = scr_dyn_obj_key_order(v);
   ScrDyn *out = scr_dyn_new_arr();
   scr_dyn_arr_reserve(out, v->v.obj.len);
+  const ScrLayoutKeyStrs *strs;
+  if (v->v.obj.layout && (strs = scr_layout_key_strs(v->v.obj.layout))) {
+    /* Every property is enumerable data: the layout's key strings and,
+     * for values and entries only, the slots. */
+    for (size_t i = 0; i < v->v.obj.len; i++) {
+      ScrStr *key = scr_layout_key_str_at(strs, i);
+      if (mode == SCR_OBJWALK_KEYS) {
+        scr_dyn_arr_push(out, scr_dyn_new_str(key));
+        continue;
+      }
+      ScrDyn *value = scr_dyn_obj_value_at(v, strs->order ? strs->order[i] : i);
+      if (mode == SCR_OBJWALK_VALUES) {
+        scr_dyn_arr_push(out, scr_dyn_retain(value));
+      } else {
+        ScrDyn *pair = scr_dyn_new_arr();
+        scr_dyn_arr_push(pair, scr_dyn_new_str(key));
+        scr_dyn_arr_push(pair, scr_dyn_retain(value));
+        scr_dyn_arr_push(out, pair);
+      }
+    }
+    return out;
+  }
+  size_t *owned;
+  const size_t *order = scr_dyn_obj_key_order(v, &owned);
   for (size_t i = 0; i < v->v.obj.len; i++) {
     const ScrDynProp entry_prop = scr_dyn_obj_prop_at(v, order ? order[i] : i);
     const ScrDynProp *entry = &entry_prop;
     if (entry->enumerable)
       scr_dyn_objwalk_push(out, mode, entry->key, entry->key_len, entry->value);
   }
-  free(order);
+  free(owned);
   return out;
 }
 
@@ -26246,14 +26525,27 @@ static ScrArr *scr_dyn_own_key_strs(const ScrDyn *v, bool shared) {
     return out;
   }
   if (v->kind != SCR_DYN_OBJ) return NULL;
-  size_t *order = scr_dyn_obj_key_order(v);
+  const ScrLayoutKeyStrs *strs;
+  if (v->v.obj.layout && (strs = scr_layout_key_strs(v->v.obj.layout))) {
+    /* Every key of a layout is enumerable: its key strings serve as they
+     * are, shared with a reader or retained into a fresh array. */
+    ScrArr *keys = strs->keys;
+    if (shared) return scr_arr_retain(keys);
+    size_t n = keys->len;
+    ScrArr *out = scr_arr_new(SCR_ELEM_STR, n);
+    for (size_t i = 0; i < n; i++) scr_str_retain((ScrStr *)(uintptr_t)keys->data[i]);
+    scr_arr_push_many(out, n, keys->data);
+    return out;
+  }
+  size_t *owned;
+  const size_t *order = scr_dyn_obj_key_order(v, &owned);
   ScrArr *out = scr_arr_new(SCR_ELEM_STR, v->v.obj.len);
   for (size_t i = 0; i < v->v.obj.len; i++) {
     const ScrDynProp entry_prop = scr_dyn_obj_prop_at(v, order ? order[i] : i);
     const ScrDynProp *entry = &entry_prop;
     if (entry->enumerable) scr_arr_push_ref(out, scr_str_new(entry->key, entry->key_len));
   }
-  free(order);
+  free(owned);
   return out;
 }
 
@@ -26325,8 +26617,17 @@ ScrDynEntryPairs *scr_dyn_obj_entry_pairs(const ScrDyn *v) {
       return out;
     }
   } else if (v->kind == SCR_DYN_OBJ && scr_dyn_obj_data_only(v)) {
-    size_t *order = scr_dyn_obj_key_order(v);
     ScrDynEntryPairs *out = scr_dyn_entry_pairs_new(v->v.obj.len);
+    const ScrLayoutKeyStrs *strs;
+    if (v->v.obj.layout && (strs = scr_layout_key_strs(v->v.obj.layout))) {
+      for (size_t i = 0; i < v->v.obj.len; i++)
+        out->pairs[out->count++] = (ScrDynEntryPair){
+          scr_str_retain(scr_layout_key_str_at(strs, i)),
+          scr_dyn_retain(scr_dyn_obj_value_at(v, strs->order ? strs->order[i] : i))};
+      return out;
+    }
+    size_t *owned;
+    const size_t *order = scr_dyn_obj_key_order(v, &owned);
     for (size_t i = 0; i < v->v.obj.len; i++) {
       const ScrDynProp entry_prop = scr_dyn_obj_prop_at(v, order ? order[i] : i);
       const ScrDynProp *entry = &entry_prop;
@@ -26334,7 +26635,7 @@ ScrDynEntryPairs *scr_dyn_obj_entry_pairs(const ScrDyn *v) {
       out->pairs[out->count++] = (ScrDynEntryPair){scr_str_new(entry->key, entry->key_len),
                                                    scr_dyn_retain(entry->value)};
     }
-    free(order);
+    free(owned);
     return out;
   }
   ScrDyn *entries = scr_dyn_obj_entries(v);
@@ -26394,7 +26695,8 @@ ScrArr *scr_dyn_obj_value_list(const ScrDyn *v) {
       return scr_dyn_value_list_from(slots, count, stack);
     }
   } else if (v->kind == SCR_DYN_OBJ && scr_dyn_obj_data_only(v)) {
-    size_t *order = scr_dyn_obj_key_order(v);
+    size_t *owned;
+    const size_t *order = scr_dyn_obj_key_order(v, &owned);
     uint64_t *slots = scr_dyn_value_slots(v->v.obj.len, stack, 16);
     size_t count = 0;
     for (size_t i = 0; i < v->v.obj.len; i++) {
@@ -26402,7 +26704,7 @@ ScrArr *scr_dyn_obj_value_list(const ScrDyn *v) {
       const ScrDynProp *entry = &entry_prop;
       if (entry->enumerable) slots[count++] = (uint64_t)(uintptr_t)scr_dyn_retain(entry->value);
     }
-    free(order);
+    free(owned);
     return scr_dyn_value_list_from(slots, count, stack);
   }
   ScrDyn *values = scr_dyn_obj_values(v);
@@ -26454,17 +26756,20 @@ static void scr_dyn_copy_property(ScrDyn *target, ScrStr *key, ScrDyn *value, bo
  * on a plain object). A layout holds only plain data members, every one own
  * and enumerable, so the generic walk's key array, attribute checks and
  * named reads come down to the layout's keys and slots. The order is the
- * generic walk's (scr_dyn_obj_key_order: integer-like keys ascending, then
- * insertion order) over the keys the source had at the start. A define
+ * generic walk's (integer-like keys ascending, then insertion order, as the
+ * layout's key strings hold it) over the keys the source had at the start. A define
  * writes a data property and runs no user code; an assignment can run a
  * setter that changes the source, so once the source has left that layout
  * (a member added, deleted, or turned into an accessor) the remaining keys
  * take the generic check and read by name. The snapshot layout's key bytes
- * stay valid: layouts live until the thread's runtime state is torn down. */
+ * and key strings stay valid: layouts live until the thread's runtime state
+ * is torn down. */
 static void scr_dyn_assign_layout_from(ScrDyn *target, const ScrDyn *src, bool define) {
   const ScrLayout *layout = src->v.obj.layout;
   size_t count = layout->count;
-  size_t *order = scr_dyn_obj_key_order(src);
+  const ScrLayoutKeyStrs *strs = scr_layout_key_strs(layout);
+  size_t *owned;
+  const size_t *order = scr_dyn_obj_key_order(src, &owned);
   for (size_t n = 0; n < count; n++) {
     size_t i = order ? order[n] : n;
     const char *name = layout->keys[i].key;
@@ -26484,13 +26789,13 @@ static void scr_dyn_assign_layout_from(ScrDyn *target, const ScrDyn *src, bool d
       scr_dyn_obj_put(target, name, len, value);
       continue;
     }
-    ScrStr *key = scr_str_new(name, len);
+    ScrStr *key = strs ? scr_str_retain(scr_layout_key_str_at(strs, n)) : scr_str_new(name, len);
     scr_dyn_copy_property(target, key, value, define);
     scr_str_release(key);
     scr_dyn_release(value);
     if (scr_exc_pending()) break;
   }
-  free(order);
+  free(owned);
 }
 
 static void scr_dyn_assign_strings_from(ScrDyn *target, const ScrDyn *src, bool define) {
@@ -26923,10 +27228,11 @@ ScrDyn *scr_dyn_copy_property_descriptors(ScrDyn *target, const ScrDyn *src) {
      * so each property is copied from its entry without building the key
      * and descriptor objects the general path goes through. */
     if (src->v.obj.len) scr_dyn_region_store(target, NULL);
-    size_t *order = scr_dyn_obj_key_order(src);
+    size_t *owned;
+    const size_t *order = scr_dyn_obj_key_order(src, &owned);
     for (size_t i = 0; i < src->v.obj.len && !scr_exc_pending(); i++)
       scr_dyn_copy_property_descriptor(target, src, &scr_dyn_obj_dict_entries(src)[order ? order[i] : i]);
-    free(order);
+    free(owned);
   } else {
     ScrDyn *keys = scr_dyn_obj_own_keys(src);
     if (!keys) return NULL;

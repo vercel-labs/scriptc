@@ -1032,6 +1032,7 @@ async function compileExecutableNative(
     ...(features.typeOrigins ? { typeOrigins: true } : {}),
     ...(features.conversionTrace ? { conversionTrace: true } : {}),
     ...(features.dynForAwait ? { dynForAwait: true } : {}),
+    ...(features.dynArrayIter ? { dynArrayIter: true } : {}),
     ...(features.dynCollections ? { dynCollections: true } : {}),
     ...(features.dynIntegrityQueries ? { dynIntegrityQueries: true } : {}),
     ...(features.reflectProtoTarget ? { reflectProtoTarget: true } : {}),
@@ -1042,6 +1043,7 @@ async function compileExecutableNative(
     ...(features.genReceiver ? { genReceiver: true } : {}),
     ...(features.ints ? { ints: true } : {}),
     ...(features.recordSourceGet ? { recordSourceGet: true } : {}),
+    ...(features.tracebacks ? { tracebacks: true } : {}),
     ...(features.floatDigits ? { floatDigits: true } : {}),
     ...(features.arrJoinStr ? { arrJoinStr: true } : {}),
     ...(features.eventsOnceSignal ? { eventsOnceSignal: true } : {}),
@@ -2882,6 +2884,7 @@ function libraryNativeFeatures(mod: IrModule, backend: "llvm"): EarlyLibraryNati
   // scr_js_wrapper_to_object.
   out.primitiveWrapper = features.primitiveWrapper;
   if (features.recordSourceGet) out.recordSourceGet = true;
+  if (features.tracebacks) out.tracebacks = true;
   if (features.floatDigits) out.floatDigits = true;
   if (features.arrJoinStr) out.arrJoinStr = true;
   if (features.dynBuffer) out.dynBuffer = true;

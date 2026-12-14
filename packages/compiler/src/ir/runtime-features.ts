@@ -2290,6 +2290,9 @@ const RUNTIME_FEATURE_RULES = {
   typeOrigins: rule({ initial: (mod) => (mod.declOrigins?.length ?? 0) > 0 }),
   /** for await over checked-dynamic values (scr_dyn_for_await.c). */
   dynForAwait: rule({ fns: ["dyn.asyncIteratorOpen", "dyn.asyncIteratorWasSync"] }),
+  /** for-of over a checked-dynamic array stepped by index
+   * (scr_dyn_array_iter.c). */
+  dynArrayIter: rule({ fns: ["dyn.arrayIterFast", "dyn.arrayIterAt", "dyn.arrayIterDone"] }),
   /** A keyed collection's prototype as a value, Map.prototype's members,
    * the constructors' adder lookup and the ES2025 Set compositions over a
    * set-like (scr_dyn_collections.c). The unit calls into the dyn-invoke
@@ -2348,6 +2351,10 @@ const RUNTIME_FEATURE_RULES = {
    * never emits either, so no TypeScript program turns this on and no
    * default runtime object changes. */
   ints: rule({ prefixes: ["int."], types: ["i64", "u64"] }),
+  /** Captured stack frames for producer entry wrappers (scr_traceback.c):
+   * the traceback.capture call. Absent for every TypeScript program, whose
+   * stacks arrive through Error.stack and util.getCallSites. */
+  tracebacks: rule({ prefixes: ["traceback."] }),
   /** Decimal digit forms for Go/Python float formatting
    * (scr_float_digits.c): the four num.* digit calls. Absent for every
    * TypeScript program, which formats through num.toFixed/toExponential. */
@@ -3353,6 +3360,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     declAdopt: false,
     typeOrigins: false,
     dynForAwait: false,
+    dynArrayIter: false,
     dynCollections: false,
     dynIntegrityQueries: false,
     reflectProtoTarget: false,
@@ -3364,6 +3372,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     dynBufferMembers: false,
     genReceiver: false,
     ints: false,
+    tracebacks: false,
     floatDigits: false,
     bufferPrototypeObject: false,
     inspectFunctionValue: false,

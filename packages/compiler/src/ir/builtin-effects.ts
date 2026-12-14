@@ -1214,6 +1214,9 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "date.checkedValue",
   "util.parseArgs",
   "util.getCallSites",
+  // A stack read: the call site must record the frame's position before the
+  // capture runs (the same treatment as util.getCallSites).
+  "traceback.capture",
   "util.parseEnv",
   "util.getSystemErrorName",
   "util.getSystemErrorMessage",
@@ -1390,6 +1393,8 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   "dyn.asyncIteratorOpen",
   "dyn.iteratorResult",
   "dyn.iteratorStep",
+  // An array hole reads through the prototype, whose getter can throw.
+  "dyn.arrayIterAt",
   "dyn.mapSeedEntries",
   "dyn.mapSeedEntry",
   "dyn.freeze",

@@ -204,6 +204,9 @@ export interface NativeLinkFeatures {
   /** for await over checked-dynamic values: scr_dyn_for_await.c. Absent
    * (false) for programs without it. */
   dynForAwait?: boolean;
+  /** for-of over a checked-dynamic array stepped by index:
+   * scr_dyn_array_iter.c. Absent (false) for programs without one. */
+  dynArrayIter?: boolean;
   /** The keyed collections' prototype objects and member values, their
    * constructors' adder lookup, Map.prototype's dynamic forEach and the
    * ES2025 Set compositions: scr_dyn_collections.c. Absent (false)
@@ -243,6 +246,8 @@ export interface NativeLinkFeatures {
    * program, including one that only casts records, so a cast alone keeps
    * its runtime objects byte for byte. */
   recordSourceGet?: boolean;
+  /** Captured stack frames (scr_traceback.c): external IR only. */
+  tracebacks?: boolean;
   /** Decimal digit forms for float formatting (scr_float_digits.c):
    * external IR only. */
   floatDigits?: boolean;

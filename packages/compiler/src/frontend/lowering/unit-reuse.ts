@@ -641,9 +641,14 @@ function fileTable(
   const aliases: Alias[] = [];
   const keys = new Set<string>();
   let global = "";
+  // The keys only grow, so the ordinal search for a key resumes where its
+  // last one ended: many declarations sharing a key probe each ordinal once.
+  const nextOrdinal = new Map<string, number>();
   const unique = (key: string): string => {
-    let out = key;
-    for (let ordinal = 1; keys.has(out); ordinal++) out = `${key}#${ordinal}`;
+    let ordinal = nextOrdinal.get(key) ?? 0;
+    let out = ordinal === 0 ? key : `${key}#${ordinal}`;
+    while (keys.has(out)) out = `${key}#${++ordinal}`;
+    nextOrdinal.set(key, ordinal + 1);
     keys.add(out);
     return out;
   };

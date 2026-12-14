@@ -195,6 +195,13 @@ Both operands of a binary operation have the same kind; mixed kinds are `SC3012`
 Native integers are allowed in locals, parameters, returns, globals, record and class fields, array elements, non-dynamic union arms, and closure captures. They are refused (`SC3012`) in checked-dynamic values, JSON, `toString`, console formatting, and the numeric array methods that reinterpret slots as doubles. Maps and sets are part of the `value-keys` capability (ABI 55).
 
 The runtime unit is optional: a module that uses no integer kind links none of `scr_ints.c`.
+
+## Tracebacks
+
+`traceback.capture()` returns the running source frames as a flat `array<string>` of four strings per frame, innermost first: `[fn0, file0, line0, col0, fn1, ...]`. `fn` and `file` are `""` when absent; `line` and `col` are decimal strings, `"0"` when unknown. It requires the `exceptions` capability. A module that calls it gets the compiler's frame-push instrumentation; a module that does not pays no frame overhead and links no traceback runtime.
+
+The producer's entry wrapper formats its language's traceback from the array (Python iterates outermost first and prints `Traceback (most recent call last):`; Go prints `panic:` and frames innermost first) and chooses the exit status.
+
 ## Float digit helpers
 
 Four additive `libCall`s format floating-point values the way Go's `fmt` and Python's `format` do. They are part of `core-static`, and a compiler that lacks them refuses them with `SC3012`:

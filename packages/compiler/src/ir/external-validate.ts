@@ -394,6 +394,7 @@ function noteUses(walk: Walk, value: unknown, path: string): void {
     if (kind === "libCall" && typeof value["fn"] === "string") {
       if (value["fn"].startsWith("wasm.")) noteCapability(walk, path, "wasm");
       if (value["fn"].startsWith("int.")) noteCapability(walk, path, "ints");
+      if (value["fn"] === "traceback.capture") noteCapability(walk, path, "exceptions");
     }
   }
   for (const key of Object.keys(value)) {

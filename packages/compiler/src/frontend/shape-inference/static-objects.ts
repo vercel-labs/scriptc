@@ -953,6 +953,17 @@ export function planStaticObjectRewrites(
   const hoisted = new Map<Atom, string>();
   const used = new Set<string>();
   for (const sf of files) for (const m of sf.text.matchAll(/[A-Za-z_$][\w$]*/g)) used.add(m[0]);
+  // The names only grow, so a base's suffix search resumes where its last
+  // one ended: many hoists that share a base probe each suffix once.
+  const nextSuffix = new Map<string, number>();
+  const freshName = (base: string): string => {
+    let i = nextSuffix.get(base) ?? 0;
+    let name = i === 0 ? base : `${base}_${i}`;
+    while (used.has(name)) name = `${base}_${++i}`;
+    nextSuffix.set(base, i + 1);
+    used.add(name);
+    return name;
+  };
   const classPlans: {
     sf: ts.SourceFile;
     site: { stmt: ts.ExpressionStatement; lhs: ts.Expression };
@@ -1125,9 +1136,7 @@ export function planStaticObjectRewrites(
   const storeOf = new Map<Atom, { stmt: ts.Statement; fn: Node }>();
   for (const plan of classPlans) {
     const base = `__ns_${plan.site.lhs.getText().replace(/[^\w$]/g, "_")}`;
-    let name = base;
-    for (let i = 1; used.has(name); i++) name = `${base}_${i}`;
-    used.add(name);
+    const name = freshName(base);
     hoisted.set(plan.fnAtom, name);
     classStatements.set(name, plan.site.stmt);
     storeOf.set(plan.fnAtom, { stmt: plan.site.stmt, fn: plan.fn });
@@ -1161,9 +1170,7 @@ export function planStaticObjectRewrites(
       if (fn.name !== undefined || usesThis(fn) || !noNameOrSource(fnAtom)) continue;
       const sf = fnNode.getSourceFile();
       const base = `__ns_${site.path.replace(/[^\w$]/g, "_")}`;
-      let name = base;
-      for (let i = 1; used.has(name); i++) name = `${base}_${i}`;
-      used.add(name);
+      const name = freshName(base);
       hoisted.set(fnAtom, name);
       storeOf.set(fnAtom, { stmt: site.stmt, fn });
       edit(sf, {

@@ -1939,6 +1939,12 @@ void scr_wasm_import_call(void *hostp, int32_t index, const uint64_t *args, uint
   for (size_t i = 0; i < made; i++) scr_dyn_release(argv[i]);
   if (argv != stack_argv) free(argv);
   if (res) {
+#ifdef SCR_WASM_JSPI
+    /* Converting the answer back runs JavaScript, for an object's valueOf or
+     * toString, so it is a JavaScript frame of its own: a suspending import
+     * the conversion reaches cannot suspend past it either, as in Node. */
+    state->non_wasm_depth++;
+#endif
     const char *want = sig[np] == ':' ? sig + np + 1 : "";
     size_t nr = strlen(want);
     if (nr == 1) {
@@ -1953,6 +1959,9 @@ void scr_wasm_import_call(void *hostp, int32_t index, const uint64_t *args, uint
       }
     }
     scr_dyn_release(res);
+#ifdef SCR_WASM_JSPI
+    state->non_wasm_depth--;
+#endif
   } else {
     ok = false;
   }

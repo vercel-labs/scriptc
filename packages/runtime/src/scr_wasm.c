@@ -1881,20 +1881,13 @@ ScrDyn *scr_wasm_promising(ScrDyn *fn) {
 /* ── imported functions ──────────────────────────────────────────────── */
 
 #ifdef SCR_WASM_JSPI
-/* The await of a suspending import's answer: a promise awaits as usual, a
- * thenable is adopted through the resolution procedure (so its `then` runs
- * once, in a microtask, as Node's stack switching does), and every other
- * value keeps the one-hop non-thenable await. A `then` getter that throws
- * leaves its exception pending, which rejects the promising call. */
+/* The await of a suspending import's answer. Resolution reads the answer's
+ * `then` once, so a getter runs once as in Node, adopting a thenable or
+ * fulfilling at once for any other value; the caller resumes after the one
+ * microtask turn either way. A rejection, including one this read throws,
+ * is left pending for the trap below to carry out. */
 static ScrDyn *scr_wasm_await_suspending(ScrDyn *v) {
   if (v->kind == SCR_DYN_PROMISE) return scr_await_dyn(v->v.promise);
-  ScrDyn *then = scr_dyn_thenable_function(v, NULL);
-  if (scr_exc_pending()) return NULL;
-  if (then == NULL) {
-    scr_await_hop();
-    return scr_dyn_retain(v);
-  }
-  scr_dyn_release(then);
   ScrPromise *adopted = scr_promise_new();
   scr_dyn_promise_resolve_with(adopted, v);
   ScrDyn *fulfilled = scr_await_dyn(adopted);

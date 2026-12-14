@@ -34,6 +34,19 @@ const getter = {
   },
 };
 
+// The resolution procedure reads `then` once, so a getter that keeps
+// answering is called once and its first function is the one adopted.
+let thenReads = 0;
+const counted = {
+  get then(): (resolve: (value: number) => void) => void {
+    thenReads++;
+    if (thenReads > 1) throw new Error("read again");
+    return (resolve: (value: number) => void): void => {
+      resolve(41);
+    };
+  },
+};
+
 function moduleWith(result: object): WebAssembly.Instance {
   const imports = {
     js: {
@@ -83,4 +96,15 @@ try {
 } catch (error) {
   const rejection = error as Error;
   console.log("rejected", rejection.name, rejection.message);
+}
+
+const countedRun = WebAssembly.promising(
+  moduleWith(counted).exports.run as WasmCall,
+) as (value: number) => Promise<number>;
+
+try {
+  console.log("counted", await countedRun(5), thenReads);
+} catch (error) {
+  const rejection = error as Error;
+  console.log("counted rejection", rejection.name, rejection.message);
 }

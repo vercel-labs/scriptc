@@ -76,6 +76,44 @@ try {
 } catch (error) {
   console.log("keys", (error as Error).message);
 }
+const columnReads: string[] = [];
+const sparseRow = new Proxy({ a: 1 }, {
+  get(target: any, key: any) {
+    columnReads.push("get:" + String(key));
+    return target[key];
+  },
+});
+table([sparseRow], ["a", "missing"]);
+console.log("sparse row", JSON.stringify(columnReads));
+const inheritedRow: any = new Proxy(Object.create({ b: 2 }), {
+  get(target: any, key: any) {
+    columnReads.push("inherited:" + String(key));
+    return target[key];
+  },
+});
+table([inheritedRow], ["a", "b"]);
+console.log("inherited row", JSON.stringify(columnReads));
+for (const proxied of [new Proxy({ length: 1, 0: "name" }, {}), new Proxy(function () {}, {})]) {
+  try {
+    table(rows, proxied as any);
+  } catch (error) {
+    const refusal = error as NodeJS.ErrnoException;
+    console.log("proxied properties", refusal.code, (error as Error).message);
+  }
+}
+const rowReads: string[] = [];
+const topLevelRow = new Proxy({ row: { a: 1 } }, {
+  getOwnPropertyDescriptor(target: any, key: any) {
+    rowReads.push("desc:" + String(key));
+    return Object.getOwnPropertyDescriptor(target, key);
+  },
+  get(target: any, key: any) {
+    rowReads.push("get:" + String(key));
+    return target[key];
+  },
+});
+table(topLevelRow);
+console.log("top-level row", JSON.stringify(rowReads));
 dir(Buffer.from("hi"));
 dir(Buffer.from([1, 2, 3]), { depth: 0 });
 dir({ buf: Buffer.from("x"), deep: { nested: Buffer.from([255]) } });
@@ -89,4 +127,10 @@ groupEnd();
 assertValue(true, "fine");
 assertValue(false, "boom", 1);
 assertValue(false);
+assertValue(false, { x: 1 });
+assertValue(false, Symbol("s"));
+assertValue(false, { toString() { throw new Error("boom"); } } as any);
+assertValue(false, "%s %d", "x", 2);
+assertValue(false, 5);
+assertValue(false, ["a", "b"]);
 clear();

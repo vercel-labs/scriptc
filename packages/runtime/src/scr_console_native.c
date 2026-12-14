@@ -159,6 +159,7 @@ static ScrDyn *scr_console_inspector_noop(ScrDyn *const *args, size_t argc) {
 
 static ScrDyn *scr_console_stored_method(const ScrConsoleMember *member, ScrDyn *const *args,
                                          size_t argc);
+static ScrStr *scr_console_assert_line(ScrDyn *pack, ScrDyn *inspect_options, int colors_mode);
 
 static ScrDyn *scr_console_method_call(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
   const ScrConsoleMember *member = &scr_console_members[(size_t)scr_box_get_f64(closure->caps[0])];
@@ -1152,32 +1153,12 @@ static ScrDyn *scr_console_stored_method(const ScrConsoleMember *member, ScrDyn 
     return scr_exc_pending() ? NULL : scr_dyn_retain(undef);
   }
   if (strcmp(name, "assert") == 0) {
-    if (argc > 0 && scr_dyn_truthy(args[0])) return scr_dyn_retain(undef);
-    ScrStr *head = scr_str_new("Assertion failed", 16);
-    if (argc > 1) {
-      ScrStr *message = scr_dyn_string_coerce_js(args[1]);
-      if (message == NULL) {
-        scr_str_release(head);
-        return NULL;
-      }
-      ScrStr *colon = scr_str_new(": ", 2);
-      ScrStr *parts[3] = {head, colon, message};
-      ScrStr *joined = scr_str_concat_parts(parts, 3);
-      scr_str_release(colon);
-      scr_str_release(message);
-      scr_str_release(head);
-      if (joined == NULL) return NULL;
-      head = joined;
-    }
     ScrDyn *pack = scr_dyn_new_arr();
-    scr_dyn_arr_push(pack, scr_dyn_new_str(head));
-    scr_str_release(head);
-    for (size_t i = 2; i < argc; i++) scr_dyn_arr_push(pack, scr_dyn_retain(args[i]));
-    ScrStr *line = scr_insp_console_format_argv(
-        pack->v.arr.items, pack->v.arr.len, NULL, member->surface,
-        scr_console_target_colors_mode(2, scr_process_is_tty(2)));
+    for (size_t i = 0; i < argc; i++) scr_dyn_arr_push(pack, scr_dyn_retain(args[i]));
+    ScrStr *line = scr_console_assert_line(
+        pack, NULL, scr_console_target_colors_mode(2, scr_process_is_tty(2)));
     scr_dyn_release(pack);
-    if (line == NULL) return NULL;
+    if (line == NULL) return scr_exc_pending() ? NULL : scr_dyn_retain(undef);
     scr_console_stored_write(1, line);
     scr_str_release(line);
     return scr_exc_pending() ? NULL : scr_dyn_retain(undef);
@@ -1618,6 +1599,17 @@ static ScrDyn *scr_table_view(ScrDyn *d) {
   return scr_dyn_retain(d);
 }
 
+static ScrDyn *scr_table_properties_view(ScrDyn *d) {
+  ScrDyn *view = scr_table_view(d);
+  while (view != NULL && view->kind == SCR_DYN_PROXY) {
+    ScrDyn *target = scr_dyn_retain(view->v.proxy.target);
+    scr_dyn_release(view);
+    view = scr_table_view(target);
+    scr_dyn_release(target);
+  }
+  return view;
+}
+
 static bool scr_table_primitive(const ScrDyn *d) {
   switch (d->kind) {
     case SCR_DYN_NULL:
@@ -1690,7 +1682,8 @@ static ScrStr **scr_table_own_keys(const ScrDyn *item, size_t *count) {
 
 /* item[key] when it is an own property; NULL otherwise. +1. */
 static ScrDyn *scr_table_own_value(const ScrDyn *item, const ScrStr *key) {
-  if (item->kind == SCR_DYN_PROXY) return scr_dyn_obj_read(item, key->data, key->len);
+  if (item->kind == SCR_DYN_PROXY)
+    return scr_dyn_has_own(item, key) ? scr_dyn_obj_read(item, key->data, key->len) : NULL;
   if (item->kind == SCR_DYN_OBJ) {
     size_t i = scr_dyn_obj_index_of(item, key->data, key->len);
     if (i == SIZE_MAX) return NULL;
@@ -1714,6 +1707,11 @@ static ScrDyn *scr_table_own_value(const ScrDyn *item, const ScrStr *key) {
 #endif
   }
   return NULL;
+}
+
+static ScrDyn *scr_table_enumerated_value(const ScrDyn *item, const ScrStr *key) {
+  if (item->kind == SCR_DYN_PROXY) return scr_dyn_obj_read(item, key->data, key->len);
+  return scr_table_own_value(item, key);
 }
 
 static ScrTableColumn *scr_table_column(ScrTable *t, ScrStr *key) {
@@ -1839,7 +1837,7 @@ static void scr_console_table_impl(ScrDyn *data_in, ScrDyn *properties, ScrConso
                         ? scr_console_inst_colors_mode(inst, 0)
                         : scr_console_target_colors_mode(2, scr_process_is_tty(1));
   ScrDyn *data = scr_table_view(data_in);
-  ScrDyn *props = properties->kind == SCR_DYN_UNDEF ? NULL : scr_table_view(properties);
+  ScrDyn *props = properties->kind == SCR_DYN_UNDEF ? NULL : scr_table_properties_view(properties);
   if (props != NULL && props->kind != SCR_DYN_ARR) {
     scr_dyn_arg_type_fail("properties", "an instance of Array", props);
     scr_dyn_release(props);
@@ -1867,7 +1865,7 @@ static void scr_console_table_impl(ScrDyn *data_in, ScrDyn *properties, ScrConso
   if (!values) scr_trap("scriptc: out of memory\n");
   bool has_primitives = false;
   for (size_t i = 0; i < rows && !scr_exc_pending(); i++) {
-    ScrDyn *raw = scr_table_own_value(data, index[i]);
+    ScrDyn *raw = scr_table_enumerated_value(data, index[i]);
     if (!raw) break;
     ScrDyn *item = scr_table_view(raw);
     scr_dyn_release(raw);

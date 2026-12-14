@@ -630,6 +630,7 @@ typedef struct ScrTlsSrv {
   ScrNetNativeConnFn h2_conn;
   void *h2_ctx;
   void (*h2_ctx_free)(void *);
+  void (*h2_unknown)(void *h2_ctx, ScrNetSocket *sock);
   /* SNI: the JS SNICallback (owned, nullable) and the emitted answer
    * thunk that becomes each minted answer closure's fn */
   ScrClosure *sni_cb;
@@ -4523,6 +4524,8 @@ static void scr_tls_on_established(void *tctx) {
     } else if (t->srv->inner_conn != NULL &&
                (alpn == NULL || strcmp(alpn, "http/1.1") == 0)) {
       t->srv->inner_conn(t->srv->inner_ctx, t->sock);
+    } else if (t->srv->h2_unknown != NULL) {
+      t->srv->h2_unknown(t->srv->h2_ctx, t->sock);
     } else {
       scr_net_sock_transport_error(t->sock, NULL);
     }
@@ -7417,11 +7420,13 @@ void scr_tls_server_wrap_h2(ScrNetServer *s, const char *cert, size_t cert_len,
                              const char *key, size_t key_len,
                              ScrNetNativeConnFn h2_conn, void *h2_ctx /*moves*/,
                              void (*h2_ctx_free)(void *),
+                             void (*h2_unknown)(void *h2_ctx, ScrNetSocket *sock),
                              ScrClosure *sni_cb /*moves, nullable*/, void *sni_answer_fn) {
   ScrTlsSrv *srv = scr_tls_srv_new(cert, cert_len, key, key_len, false);
   srv->h2_conn = h2_conn;
   srv->h2_ctx = h2_ctx;
   srv->h2_ctx_free = h2_ctx_free;
+  srv->h2_unknown = h2_unknown;
   scr_net_server_get_native_conn(s, &srv->inner_conn, &srv->inner_ctx, &srv->inner_ctx_free);
   mbedtls_ssl_conf_alpn_protocols(
       &srv->conf, srv->inner_conn != NULL ? SCR_TLS_ALPN_H2_HTTP11 : SCR_TLS_ALPN_H2);

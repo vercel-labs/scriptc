@@ -64336,6 +64336,7 @@
           "tests/corpus/http2-stream-timeout-idle.ts",
           "tests/corpus/http2-stream-timeout-stalled.ts",
           "tests/corpus/http2-trailers.ts",
+          "tests/corpus/http2-unknown-protocol.ts",
           "tests/diagnostics/compat-absent-http2-members.ts"
         ]
       },
@@ -67444,8 +67445,11 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:http2"
+        "status": "supported",
+        "evidence": "compiler-feature:http2.'unknownProtocol'",
+        "tests": [
+          "tests/corpus/http2-unknown-protocol.ts"
+        ]
       },
       "anchorSource": "exact"
     },

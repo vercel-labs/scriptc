@@ -851,6 +851,8 @@ typedef struct ScrH2SrvCtx {
                               * idle timeout Node's Http2Server applies to each
                               * accepted session */
   ScrNetLs check_continue_ls; /* server 'checkContinue' (req, res) */
+  ScrNetLs unknown_protocol_ls;
+  double unknown_protocol_timeout;
   void *http1_ctx;     /* borrowed: owned by the TLS wrapper's inner hook */
   bool enable_connect_protocol;
   /* Node's compat dispatch is itself a 'stream' listener, added when the
@@ -1091,6 +1093,7 @@ static void scr_h2_srv_ctx_release(ScrH2SrvCtx *ctx) {
   scr_net_ls_drop(&ctx->connect_ls);
   scr_net_ls_drop(&ctx->session_error_ls);
   scr_net_ls_drop(&ctx->check_continue_ls);
+  scr_net_ls_drop(&ctx->unknown_protocol_ls);
   /* the session list is BORROWED: each session removes its own entry when it
    * frees (and a session holding this ctx keeps it alive meanwhile), so the
    * list is empty by the time the ctx goes */
@@ -6998,6 +7001,8 @@ static void scr_h2_socket_set_timeout(ScrNetSocket *sock, double ms) {
 
 static void scr_h2_on_server_established(void *ctx) { scr_h2_fire_server_session(ctx); }
 
+static void scr_h2_unknown_protocol(void *ctx, ScrNetSocket *sock);
+
 static void scr_h2_on_connection(void *ctx, ScrNetSocket *sock) {
   ScrH2SrvCtx *srv = (ScrH2SrvCtx *)ctx;
   ScrH2Session *sess = scr_h2_session_new(false); /* in the listen() context */
@@ -7116,7 +7121,8 @@ ScrNetServer *scr_http2_create_server_req_opts(ScrClosure *handler /*moves*/,
  * destroys at the timeout — this surface destroys now). */
 ScrNetServer *scr_http2_create_secure_server(const char *cert, size_t cert_len,
                                                const char *key, size_t key_len,
-                                               bool enable_connect_protocol) {
+                                               bool enable_connect_protocol,
+                                               double unknown_timeout) {
   scr_http2_install();
   ScrNetServer *s = scr_net_create_server(NULL, NULL);
   ScrH2SrvCtx *ctx = calloc(1, sizeof *ctx);
@@ -7124,6 +7130,7 @@ ScrNetServer *scr_http2_create_secure_server(const char *cert, size_t cert_len,
   ctx->proto = SCR_NET_PROTO_H2;
   ctx->rc = 1;
   ctx->enable_connect_protocol = enable_connect_protocol;
+  ctx->unknown_protocol_timeout = unknown_timeout;
   scr_net_server_enable_http_timeout_surface(s);
   scr_net_server_set_http_ctx(s, ctx); /* borrowed alias: 'stream'/'session' registration */
   scr_net_server_set_proto_settle(s, &scr_h2_srv_ctx_settle);
@@ -7131,7 +7138,7 @@ ScrNetServer *scr_http2_create_secure_server(const char *cert, size_t cert_len,
   /* the TLS wrap owns the ctx reference (+1 moved in) and dispatches
    * established h2 connections back into scr_h2_on_connection */
   scr_tls_server_wrap_h2(s, cert, cert_len, key, key_len, &scr_h2_on_connection, ctx,
-                          &scr_h2_srv_ctx_free_v, NULL, NULL);
+                          &scr_h2_srv_ctx_free_v, &scr_h2_unknown_protocol, NULL, NULL);
   return s;
 }
 
@@ -7139,7 +7146,7 @@ ScrNetServer *scr_http2_create_secure_server_allow_http1(
     const char *cert, size_t cert_len, const char *key, size_t key_len,
     ScrClosure *handler /*moves, nullable*/, ScrHttpReqFn fn,
     ScrClosure *sni_cb /*moves, nullable*/, void *sni_answer_fn,
-    bool enable_connect_protocol) {
+    bool enable_connect_protocol, double unknown_timeout) {
   scr_http2_install();
   ScrNetServer *s = scr_http_create_server(NULL, NULL);
   void *http1_ctx = scr_net_server_get_http_ctx(s);
@@ -7149,13 +7156,14 @@ ScrNetServer *scr_http2_create_secure_server_allow_http1(
   ctx->rc = 1;
   ctx->http1_ctx = http1_ctx;
   ctx->enable_connect_protocol = enable_connect_protocol;
+  ctx->unknown_protocol_timeout = unknown_timeout;
   scr_net_server_enable_http_timeout_surface(s);
   scr_net_server_set_http_ctx(s, ctx);
   scr_net_server_set_proto_settle(s, &scr_h2_srv_ctx_settle);
   scr_net_server_set_proto_close(s, &scr_h2_srv_close_sessions);
   if (handler != NULL) scr_h2_request_hook(ctx, handler, (void *)fn, false);
   scr_tls_server_wrap_h2(s, cert, cert_len, key, key_len, &scr_h2_on_connection, ctx,
-                          &scr_h2_srv_ctx_free_v, sni_cb, sni_answer_fn);
+                          &scr_h2_srv_ctx_free_v, &scr_h2_unknown_protocol, sni_cb, sni_answer_fn);
   return s;
 }
 
@@ -7174,9 +7182,10 @@ ScrNetServer *scr_http2_create_secure_server_req(const char *cert, size_t cert_l
                                                    const char *key, size_t key_len,
                                                    ScrClosure *handler /*moves, nullable*/,
                                                    ScrHttpReqFn fn,
-                                                   bool enable_connect_protocol) {
+                                                   bool enable_connect_protocol,
+                                                   double unknown_timeout) {
   ScrNetServer *s = scr_http2_create_secure_server(cert, cert_len, key, key_len,
-                                                    enable_connect_protocol);
+                                                    enable_connect_protocol, unknown_timeout);
   if (handler != NULL) {
     ScrH2SrvCtx *ctx = scr_h2_server_ctx(s);
     if (ctx != NULL) {
@@ -7196,10 +7205,58 @@ ScrNetServer *scr_http2_create_secure_server_req(const char *cert, size_t cert_l
  * throw the catchable runtime fence), and the h2 session-tuning keys
  * drop exactly like the literal walk ignores them. NULL + pending
  * exception when the walk fences. */
+/* options.unknownProtocolTimeout with validateUint32's checks (absent
+ * answers the 10 s default); false with Node's error pending. */
+static bool scr_h2_unknown_timeout_opt(const ScrDyn *opts, double *out) {
+  *out = 10000.0;
+  if (opts == NULL) return true;
+  if (opts->kind == SCR_DYN_TYPED_REF) {
+    ScrDyn *plain = scr_dyn_typed_ref_materialize(opts);
+    if (plain == NULL) return false;
+    bool ok = scr_h2_unknown_timeout_opt(plain, out);
+    scr_dyn_release(plain);
+    return ok;
+  }
+  if (opts->kind != SCR_DYN_OBJ) return true;
+  const ScrDyn *v = scr_dyn_obj_get(opts, "unknownProtocolTimeout", 22);
+  if (v == NULL || v->kind == SCR_DYN_UNDEF) return true;
+  if (v->kind != SCR_DYN_NUM) {
+    scr_dyn_prop_type_fail("options.unknownProtocolTimeout", "of type number", v);
+    return false;
+  }
+  double n = v->v.num;
+  char recv[48], msg[192];
+  if (!(isfinite(n) && trunc(n) == n)) {
+    scr_num_received(n, recv);
+    int len = snprintf(msg, sizeof msg,
+                       "The value of \"options.unknownProtocolTimeout\" is out of range. It must "
+                       "be an integer. Received %s",
+                       recv);
+    scr_throw_error_msg_code(SCR_ERR_RANGE, msg, (size_t)len, "ERR_OUT_OF_RANGE");
+    return false;
+  }
+  if (n < 0 || n > 4294967295.0) {
+    scr_num_received(n, recv);
+    int len = snprintf(msg, sizeof msg,
+                       "The value of \"options.unknownProtocolTimeout\" is out of range. It must "
+                       "be >= 0 && <= 4294967295. Received %s",
+                       recv);
+    scr_throw_error_msg_code(SCR_ERR_RANGE, msg, (size_t)len, "ERR_OUT_OF_RANGE");
+    return false;
+  }
+  *out = n;
+  return true;
+}
+
 ScrNetServer *scr_http2_create_secure_server_dyn(const ScrDyn *opts /*borrowed*/,
                                                   ScrClosure *handler /*moves, nullable*/,
                                                   ScrHttpReqFn fn) {
   bool allow_http1 = false;
+  double unknown_timeout = 10000.0;
+  if (!scr_h2_unknown_timeout_opt(opts, &unknown_timeout)) {
+    scr_closure_release(handler);
+    return NULL;
+  }
   if (opts != NULL && opts->kind == SCR_DYN_OBJ) {
     for (size_t i = 0; i < scr_dyn_obj_count(opts); i++) {
       if (strcmp(scr_dyn_obj_prop_at(opts, i).key, "allowHTTP1") == 0) {
@@ -7218,13 +7275,89 @@ ScrNetServer *scr_http2_create_secure_server_dyn(const ScrDyn *opts /*borrowed*/
   ScrNetServer *s = allow_http1
       ? scr_http2_create_secure_server_allow_http1(
             (const char *)cert->data, cert->len, (const char *)key->data, key->len, handler, fn,
-            NULL, NULL, false)
+            NULL, NULL, false, unknown_timeout)
       : scr_http2_create_secure_server_req((const char *)cert->data, cert->len,
                                             (const char *)key->data, key->len, handler, fn,
-                                            false);
+                                            false, unknown_timeout);
   scr_bytes_release(cert);
   scr_bytes_release(key);
   return s;
+}
+
+/* Node's connectionListener for an ALPN this server does not speak: a
+ * listener owns the socket, and with none the 403 text goes out and the
+ * destroy is armed for unknownProtocolTimeout. The emission is Node's
+ * constructor-registered 'secureConnection' listener, so it precedes the
+ * program's own. */
+static void scr_h2_unknown_destroy_tick(ScrClosure *cb) {
+  scr_box_set_f64(cb->caps[1], 0);
+  ScrNetSocket *sock = scr_box_get_ref(cb->caps[0]);
+  if (sock == NULL) return;
+  if (!scr_net_sock_destroyed(sock)) scr_net_sock_destroy(sock);
+  scr_net_sock_release(sock);
+}
+
+/* The socket closed before the timeout: cancel the destroy timer and drop
+ * the parked socket's reference now, not at the deadline. */
+static void scr_h2_unknown_close(ScrClosure *cb) {
+  double handle = scr_box_get_f64(cb->caps[1]);
+  if (handle < 1) return;
+  scr_box_set_f64(cb->caps[1], 0);
+  scr_clear_interval(handle);
+}
+
+/* The ALPN=h2 server heard a protocol it does not speak: fire the
+ * 'unknownProtocol' listeners, or answer the 403 and arm the destroy. */
+static void scr_h2_unknown_protocol(void *ctx, ScrNetSocket *sock) {
+  ScrH2SrvCtx *srv = (ScrH2SrvCtx *)ctx;
+  if (scr_net_sock_destroyed(sock)) return;
+  ScrNetL *snap;
+  size_t n = scr_net_ls_snapshot(&srv->unknown_protocol_ls, &snap);
+  if (n > 0) {
+    ScrNetServer *server = scr_net_sock_server(sock);
+    scr_dyn_this_push(server, SCR_DYNH_NET_SERVER);
+    for (size_t i = 0; i < n; i++) {
+      if (!scr_exc_pending()) ((ScrNetConnFn)snap[i].fn)(snap[i].cb, scr_net_sock_retain(sock));
+      scr_closure_release(snap[i].cb);
+    }
+    scr_dyn_this_pop();
+    free(snap);
+    return;
+  }
+  free(snap);
+  static const char text[] =
+      "HTTP/1.0 403 Forbidden\r\n"
+      "Content-Type: text/plain\r\n"
+      "\r\n"
+      "Missing ALPN Protocol, expected `h2` to be available.\n"
+      "If this is a HTTP request: The server was not configured with the `allowHTTP1` "
+      "option or a listener for the `unknownProtocol` event.\n";
+  ScrStr *body = scr_str_new(text, sizeof text - 1);
+  scr_net_sock_end_str(sock, body);
+  scr_str_release(body);
+  ScrClosure *tick = scr_closure_new((void *)&scr_h2_unknown_destroy_tick, 2);
+  tick->caps[0] = scr_box_new_obj(&scr_net_sock_retain_v, &scr_net_sock_release_v, NULL);
+  scr_box_set_ref(tick->caps[0], scr_net_sock_retain(sock));
+  tick->caps[1] = scr_box_new(SCR_BOX_F64);
+  ScrClosure *clear = scr_closure_new((void *)&scr_h2_unknown_close, 2);
+  clear->caps[0] = scr_box_retain(tick->caps[0]);
+  clear->caps[1] = scr_box_retain(tick->caps[1]);
+  scr_net_sock_on_close(sock, clear, true);
+  double handle = scr_set_timeout_handle(tick, srv->unknown_protocol_timeout);
+  if (handle > 0) {
+    scr_box_set_f64(tick->caps[1], handle);
+    scr_timer_unref(handle);
+  }
+}
+
+void scr_http2_server_on_unknown_protocol(ScrNetServer *s, ScrClosure *cb,
+                                           ScrNetConnFn fn, bool once) {
+  ScrH2SrvCtx *ctx = scr_h2_server_ctx(s);
+  if (ctx == NULL || scr_net_server_settled(s)) {
+    scr_closure_release(cb);
+    return;
+  }
+  scr_net_ls_add(&ctx->unknown_protocol_ls, cb, (void *)fn, once);
 }
 
 void scr_http2_server_on_stream(ScrNetServer *s, ScrClosure *cb /*moves*/, ScrH2StreamFn fn,

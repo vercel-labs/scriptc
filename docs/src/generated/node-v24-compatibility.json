@@ -40883,9 +40883,9 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "detail": "No static compiler lowering is registered for this API yet.",
-        "verification": "registry-gap"
+        "status": "supported",
+        "detail": "Implemented by the node:http2 secure server: the event fires for a handshake whose ALPN names no protocol the server speaks, before the program's own 'secureConnection' listeners.",
+        "verification": "test-backed"
       }
     },
     {

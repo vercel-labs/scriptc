@@ -1171,6 +1171,9 @@ function publicDetail(tier) {
         ? "Implemented by the node:http server lowering and runtime; differential corpus programs pin the supported shapes under Node."
         : "Implemented for the documented node:http server subset.";
     }
+    if (source === "compiler-feature:http2.'unknownProtocol'") {
+      return "Implemented by the node:http2 secure server: the event fires for a handshake whose ALPN names no protocol the server speaks, before the program's own 'secureConnection' listeners.";
+    }
     return "Implemented for the documented scriptc module-loader subset.";
   }
   if (source.startsWith("compiler-chapter-policy:")) {

@@ -3027,6 +3027,32 @@ function lowerNetServerMethodCall(
         loc,
       };
     }
+    if (event === "unknownProtocol") {
+      const serverType = ts.symbolNameOf(lowerer.typeOf(access.expression).getSymbol());
+      if (serverType !== "Http2Server" && serverType !== "Http2SecureServer") {
+        lowerer.noLowering(
+          `unknownProtocol listeners on a '${serverType}' server`,
+          call,
+          "only an http2 server has the 'unknownProtocol' event",
+        );
+      }
+      const { cb } = lowerCallbackArg(
+        lowerer,
+        args[1]!,
+        "unknownProtocol listeners",
+        1,
+        (p) => p.kind === "netSocket",
+        "use (socket) or ()",
+        [NETSOCKET_T],
+      );
+      return {
+        kind: "libCall",
+        fn: "http2.serverOnUnknownProtocol",
+        args: [receiver, cb, once],
+        type: VOID,
+        loc,
+      };
+    }
     if (event === "connection" || event === "secureConnection") {
       // 'secureConnection' rides the same list: a TLS server's
       // 'connection' listeners are DEFERRED to handshake completion
@@ -9714,6 +9740,7 @@ function lowerHttp2ModuleCall(
     let sni: IrExpr | null = null;
     let allowHttp1 = false;
     let enableConnectProtocol = false;
+    let unknownProtocolTimeout = 10000;
     const lowerSniValue = (node: ts.Expression, blame: ts.Node): void => {
       sni = lowerSniCallbackValue(lowerer, node, blame, "createSecureServer");
     };
@@ -9795,6 +9822,26 @@ function lowerHttp2ModuleCall(
           );
         }
         allowHttp1 = true;
+        return;
+      }
+      if (k === "unknownProtocolTimeout") {
+        const value = initializer === null ? null : lowerer.lowerExpr(initializer);
+        if (value === null || value.type.kind !== "f64" || value.kind !== "numLit") {
+          lowerer.noLowering(
+            "createSecureServer with a non-literal unknownProtocolTimeout",
+            prop,
+            "spell the millisecond timeout as a number literal",
+          );
+        }
+        const n = value.kind === "numLit" ? value.value : NaN;
+        if (!(Number.isInteger(n) && n >= 0 && n <= 4294967295)) {
+          lowerer.noLowering(
+            "createSecureServer with an out-of-range unknownProtocolTimeout",
+            prop,
+            "the value must be an integer >= 0 && <= 4294967295 (Node's validateUint32)",
+          );
+        }
+        unknownProtocolTimeout = n;
         return;
       }
       if (k === "cert" || k === "key") {
@@ -9914,7 +9961,13 @@ function lowerHttp2ModuleCall(
         return {
           kind: "libCall",
           fn: "http2.createSecureServerH2Req",
-          args: [cert, key, cb, boolLit(enableConnectProtocol, loc)],
+          args: [
+            cert,
+            key,
+            cb,
+            boolLit(enableConnectProtocol, loc),
+            numLit(unknownProtocolTimeout, loc),
+          ],
           type: NETSERVER_T,
           loc,
         };
@@ -9922,7 +9975,7 @@ function lowerHttp2ModuleCall(
       return {
         kind: "libCall",
         fn: "http2.createSecureServerH2",
-        args: [cert, key, boolLit(enableConnectProtocol, loc)],
+        args: [cert, key, boolLit(enableConnectProtocol, loc), numLit(unknownProtocolTimeout, loc)],
         type: NETSERVER_T,
         loc,
       };
@@ -9931,7 +9984,13 @@ function lowerHttp2ModuleCall(
       return {
         kind: "libCall",
         fn: "http2.createSecureServerSni",
-        args: [cert, key, sni, boolLit(enableConnectProtocol, loc)],
+        args: [
+          cert,
+          key,
+          sni,
+          boolLit(enableConnectProtocol, loc),
+          numLit(unknownProtocolTimeout, loc),
+        ],
         type: NETSERVER_T,
         loc,
       };
@@ -9941,7 +10000,13 @@ function lowerHttp2ModuleCall(
       return {
         kind: "libCall",
         fn: "http2.createSecureServerReq",
-        args: [cert, key, cb, boolLit(enableConnectProtocol, loc)],
+        args: [
+          cert,
+          key,
+          cb,
+          boolLit(enableConnectProtocol, loc),
+          numLit(unknownProtocolTimeout, loc),
+        ],
         type: NETSERVER_T,
         loc,
       };
@@ -9949,7 +10014,7 @@ function lowerHttp2ModuleCall(
     return {
       kind: "libCall",
       fn: "http2.createSecureServer",
-      args: [cert, key, boolLit(enableConnectProtocol, loc)],
+      args: [cert, key, boolLit(enableConnectProtocol, loc), numLit(unknownProtocolTimeout, loc)],
       type: NETSERVER_T,
       loc,
     };

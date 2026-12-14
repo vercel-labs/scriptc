@@ -152,11 +152,19 @@ declare module "http2" {
       listener: (stream: ServerHttp2Stream, headers: IncomingHttpHeaders, flags: number) => void,
     ): void;
     on(event: "session", listener: (session: ServerHttp2Session) => void): void;
+    /* A handshake whose ALPN settled on no protocol this server speaks (an
+     * h2-only server with a client that offered none): the listener owns
+     * the socket, and with none the server answers a 403 and destroys it
+     * after unknownProtocolTimeout. */
+    on(event: "unknownProtocol", listener: (socket: import("tls").TLSSocket) => void): void;
     /* HTTP CONNECT (and, in Node, the h2 extended CONNECT — which the
      * allowHTTP1 lowering never sees): the second argument is the raw
      * socket on HTTP/1.1 connections; narrow with instanceof. */
     on(event: "connect", listener: (req: any, resOrSocket: any, head?: Buffer) => void): void;
     once(event: "connection", listener: (socket: Socket) => void): void;
+    /* The handshake-complete event (tls.Server's), deferred like 'connection'. */
+    on(event: "secureConnection", listener: (socket: import("tls").TLSSocket) => void): void;
+    once(event: "secureConnection", listener: (socket: import("tls").TLSSocket) => void): void;
     once(
       event: "request",
       listener: (req: Http2ServerRequest, res: Http2ServerResponse) => void,
@@ -174,8 +182,13 @@ declare module "http2" {
       listener: (stream: ServerHttp2Stream, headers: IncomingHttpHeaders, flags: number) => void,
     ): void;
     once(event: "session", listener: (session: ServerHttp2Session) => void): void;
+    once(event: "unknownProtocol", listener: (socket: import("tls").TLSSocket) => void): void;
     once(event: "connect", listener: (req: any, resOrSocket: any, head?: Buffer) => void): void;
     addListener(event: "connection", listener: (socket: Socket) => void): void;
+    addListener(
+      event: "secureConnection",
+      listener: (socket: import("tls").TLSSocket) => void,
+    ): void;
     addListener(
       event: "request",
       listener: (req: Http2ServerRequest, res: Http2ServerResponse) => void,
@@ -197,12 +210,19 @@ declare module "http2" {
     ): void;
     addListener(event: "session", listener: (session: ServerHttp2Session) => void): void;
     addListener(
+      event: "unknownProtocol",
+      listener: (socket: import("tls").TLSSocket) => void,
+    ): void;
+    addListener(
       event: "connect",
       listener: (req: any, resOrSocket: any, head?: Buffer) => void,
     ): void;
   }
   export interface SecureServerOptions {
     allowHTTP1?: boolean;
+    /* How long a socket whose ALPN settled on no protocol this server
+     * speaks lives before it is destroyed (Node's default 10000 ms). */
+    unknownProtocolTimeout?: number;
     cert?: string | Uint8Array;
     key?: string | Uint8Array;
     SNICallback?: (

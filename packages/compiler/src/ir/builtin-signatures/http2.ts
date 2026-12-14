@@ -22,8 +22,14 @@ export const http2Signatures = defineLibFnSignatures({
    * flavors: Req is the dual ALPN allowHTTP1 server, H2Req the ALPN=h2-only
    * server (both use compat handles over h2 streams). Args are
    * (cert, key, cb, enableConnectProtocol). */
-  "http2.createSecureServerReq": { argTypes: [null, null, null, BOOL], result: NETSERVER_T },
-  "http2.createSecureServerH2Req": { argTypes: [null, null, null, BOOL], result: NETSERVER_T },
+  "http2.createSecureServerReq": {
+    argTypes: [null, null, null, BOOL, F64],
+    result: NETSERVER_T,
+  },
+  "http2.createSecureServerH2Req": {
+    argTypes: [null, null, null, BOOL, F64],
+    result: NETSERVER_T,
+  },
   /** createSecureServer with a RUNTIME options record (the divergence-66
    * stance): allowHTTP1/cert/key read at runtime — allowHTTP1 picks the
    * flavor, the TLS server walk fences its out-of-bounds members with
@@ -40,7 +46,7 @@ export const http2Signatures = defineLibFnSignatures({
    * dispatches to the matching parser after ALPN. Request listeners mirror
    * into both compatibility lists; the remaining session/req.stream rows
    * below retain their explicitly limited behavior. */
-  "http2.createSecureServer": { argTypes: [null, null, BOOL], result: NETSERVER_T },
+  "http2.createSecureServer": { argTypes: [null, null, BOOL, F64], result: NETSERVER_T },
   // The SNI-callback form: arg 2 is the JS SNICallback closure — a
   // `(servername, cb) => void` func, or its `| undefined` union from the
   // conditional-spread spelling (the libCall case checks the shape).
@@ -55,7 +61,7 @@ export const http2Signatures = defineLibFnSignatures({
    * handshake when the answer arrives — cb(err) tears the socket down
    * without an error event (Node's 'tlsClientError' default), cb(null, ctx) serves
    * ctx's cert/key, cb(null, undefined) serves the default pair. */
-  "http2.createSecureServerSni": { argTypes: [null, null, null, BOOL], result: NETSERVER_T },
+  "http2.createSecureServerSni": { argTypes: [null, null, null, BOOL, F64], result: NETSERVER_T },
   // The ALPN=h2 server (createSecureServer without allowHTTP1): the real
   // h2 session machinery behind the TLS handshake.
   /** The REAL h2-over-TLS server (createSecureServer WITHOUT allowHTTP1):
@@ -63,7 +69,7 @@ export const http2Signatures = defineLibFnSignatures({
    * mbedTLS handshake whose ALPN advertises h2 alone (an http/1.1-only
    * client fails the handshake with no_application_protocol, Node's
    * h2-only split). args are (cert, key) — PEM strings or Buffers. */
-  "http2.createSecureServerH2": { argTypes: [null, null, BOOL], result: NETSERVER_T },
+  "http2.createSecureServerH2": { argTypes: [null, null, BOOL, F64], result: NETSERVER_T },
   "http2.serverOnSessionError": { argTypes: [NETSERVER_T, null, BOOL], result: VOID },
   /** The guarded absent-session compatibility call remains a no-op. */
   "http2.streamNoop": { argTypes: [], result: VOID },
@@ -91,6 +97,7 @@ export const http2Signatures = defineLibFnSignatures({
   "http2.createServerReqOpts": { argTypes: [null, BOOL], result: NETSERVER_T },
   "http2.serverOnStream": { argTypes: [NETSERVER_T, null, BOOL], result: VOID },
   "http2.serverOnSession": { argTypes: [NETSERVER_T, null, BOOL], result: VOID },
+  "http2.serverOnUnknownProtocol": { argTypes: [NETSERVER_T, null, BOOL], result: VOID },
   /* The h2 server's own idle timeout: the listeners hear the session and
    * setTimeout(ms, cb) adds one (Node's Http2Server). */
   "http2.serverOnTimeout": { argTypes: [NETSERVER_T, null, BOOL], result: VOID },

@@ -18,6 +18,12 @@ struct SdiCtx {
   /* return() or throw() ran: every later next()/return() answers
    * { value: undefined, done: true }, as Node's iterator does. */
   bool finished;
+  /* The completion's finalize ran (Node's `completed`): the destroyOnReturn
+   * read of a dynamic iterator's options object happened, either when a
+   * next() reported the readable's end or through return(). Node reads the
+   * option once per iteration, so a later return() answers its value without
+   * reading again. */
+  bool finalized;
   /* The destroyOnReturn answer the iteration starts with: true for
    * [Symbol.asyncIterator]() and iterator(), which pass no options object. */
   bool destroy_on_return;
@@ -86,21 +92,6 @@ static ScrDyn *sdi_promise_dyn(ScrPromise *p /* +1 kept by the caller */) {
   return out;
 }
 
-/* next(): one read of the readable, answered as an IteratorResult. */
-static ScrDyn *sdi_next(ScrClosure *cl, ScrDyn *const *args, size_t argc) {
-  (void)args;
-  (void)argc;
-  SdiCtx *c = sdi_of(cl);
-  ScrPromise *p = c->s && !c->finished ? scr_stream_next_result_dyn(c->s) : NULL;
-  if (!p) p = sdi_done_promise(NULL);
-  if (c->pending) scr_promise_release(c->pending);
-  c->pending = scr_promise_retain(p);
-  ScrDyn *out = sdi_promise_dyn(p);
-  if (scr_exc_pending()) scr_exc_clear();
-  sdi_unref(c);
-  return out;
-}
-
 /* Whether the iteration's end must leave the source alive: the readable
  * side ENDED and the source is a half-open duplex whose writable side is
  * still open. Node's iterator finally re-decides this when return() runs
@@ -134,6 +125,91 @@ static bool sdi_destroy_on_return(SdiCtx *c, bool *threw) {
   return destroy;
 }
 
+/* Destroy the source for a completion that decided to, unless the half-open
+ * rule keeps it: Node's finalize calls destroyer(stream) when its condition
+ * holds. A source that is already gone (the 'end' autoDestroy) is left
+ * alone. */
+static void sdi_destroy_source(SdiCtx *c) {
+  if (c->s == NULL || sdi_preserves_half_open(c->s)) return;
+  if (scr_stream_prop(c->s, "destroyed") != 0) return;
+  scr_stream_release(scr_stream_destroy(c->s, NULL));
+  if (scr_exc_pending()) scr_exc_clear();
+}
+
+/* Node's finalize: mark the iteration complete, read
+ * `options?.destroyOnReturn` (once for the iteration, here, never from
+ * iterator()), and destroy the source when that read allows it AND the
+ * source's own autoDestroy does (Node's `error === undefined ||
+ * stream._readableState.autoDestroy` clause, with a clean end here). The read
+ * happens first either way, so its getter runs. Answers false, with the
+ * getter's exception pending, when the read raised: the promise whose
+ * settlement discovered the end carries the rejection. */
+static bool sdi_finalize(SdiCtx *c) {
+  if (c->finalized) return true;
+  c->finalized = true;
+  bool threw = false;
+  bool destroy = sdi_destroy_on_return(c, &threw);
+  if (threw) return false;
+  if (destroy && c->s != NULL && scr_stream_prop(c->s, "rs:autoDestroy") != 0)
+    sdi_destroy_source(c);
+  return true;
+}
+
+/* A dynamic function running the deferred half of a completion, holding the
+ * context alive until the read it is chained on settles. */
+static ScrDyn *sdi_callback(SdiCtx *c, ScrDynThunk thunk, uint32_t arity, const char *sig,
+                            const char *name) {
+  ScrClosure *cl = scr_closure_new((void *)thunk, 1);
+  cl->caps[0] = scr_box_new_obj(&sdi_ref_v, &sdi_unref_v, NULL);
+  scr_box_set_ref(cl->caps[0], sdi_ref(c));
+  return scr_dyn_new_func(cl, thunk, arity, sig, name);
+}
+
+/* The read a next() made has settled. Node's finalize runs when a next()
+ * discovers the readable's end, so the destroyOnReturn read (and the cleanup
+ * it decides) happens before this next() answers, and a getter's exception
+ * rejects this next() instead of going unread. A chunk passes through as it
+ * is. */
+static ScrDyn *sdi_next_settled(ScrClosure *cl, ScrDyn *const *args, size_t argc) {
+  SdiCtx *c = scr_box_get_ref(cl->caps[0]); /* +1 */
+  ScrDyn *result = argc > 0 ? args[0] : scr_dyn_undefined();
+  ScrDyn *done = result->kind == SCR_DYN_OBJ ? scr_dyn_obj_get(result, "done", 4) : NULL;
+  bool finalized = done == NULL || !scr_dyn_truthy(done) || sdi_finalize(c);
+  sdi_unref(c);
+  if (!finalized) return NULL; /* the getter's exception rejects this next() */
+  return scr_dyn_retain(result);
+}
+
+/* next(): one read of the readable, answered as an IteratorResult. A dynamic
+ * iterator's read also watches for the readable's end, so the completion's
+ * option read belongs to the next() that discovers it. */
+static ScrDyn *sdi_next(ScrClosure *cl, ScrDyn *const *args, size_t argc) {
+  (void)args;
+  (void)argc;
+  SdiCtx *c = sdi_of(cl);
+  ScrPromise *p = c->s && !c->finished ? scr_stream_next_result_dyn(c->s) : NULL;
+  if (!p) p = sdi_done_promise(NULL);
+  ScrDyn *out;
+  if (c->options != NULL && !c->finalized && !c->finished) {
+    /* The chained promise settles only after the completion's read, so a
+     * return() queued behind this read sees the completed iteration instead
+     * of reading the option a second time. */
+    ScrDyn *settled = sdi_callback(c, &sdi_next_settled, 1, "(value)", "next");
+    out = scr_dyn_promise_then(p, settled, NULL, NULL);
+    scr_dyn_release(settled);
+    scr_promise_release(p); /* the chain holds its own reference */
+    if (c->pending) scr_promise_release(c->pending);
+    c->pending = scr_promise_retain(scr_dyn_promise_of(out));
+  } else {
+    if (c->pending) scr_promise_release(c->pending);
+    c->pending = scr_promise_retain(p);
+    out = sdi_promise_dyn(p);
+  }
+  if (scr_exc_pending()) scr_exc_clear();
+  sdi_unref(c);
+  return out;
+}
+
 /* The promise a completion whose option read raised answers: a rejection
  * carrying the getter's exception, as Node's finalize throws inside
  * return()'s promise executor. */
@@ -152,22 +228,14 @@ static ScrDyn *sdi_rejected_promise(void) {
  * the option and destroys either way. Answers NULL, with the option read's
  * exception pending, when that read raised: the queued return() rejects. */
 static ScrDyn *sdi_return_settled(SdiCtx *c, bool read_failed) {
-  if (c->s != NULL) {
-    bool destroy = true;
-    if (!read_failed) {
-      bool threw = false;
-      destroy = sdi_destroy_on_return(c, &threw);
-      if (threw) {
-        if (c->return_value) scr_dyn_release(c->return_value);
-        c->return_value = NULL;
-        sdi_unref(c);
-        return NULL;
-      }
-    }
-    if (destroy && !sdi_preserves_half_open(c->s) &&
-        scr_stream_prop(c->s, "destroyed") == 0) {
-      scr_stream_release(scr_stream_destroy(c->s, NULL));
-      if (scr_exc_pending()) scr_exc_clear();
+  if (c->s != NULL && !c->finalized) {
+    if (read_failed) sdi_destroy_source(c);
+    else if (!sdi_finalize(c)) {
+      /* The option read raised: the queued return() rejects. */
+      if (c->return_value) scr_dyn_release(c->return_value);
+      c->return_value = NULL;
+      sdi_unref(c);
+      return NULL;
     }
   }
   ScrDyn *value = c->return_value;
@@ -186,15 +254,6 @@ static ScrDyn *sdi_return_after_error(ScrClosure *cl, ScrDyn *const *args, size_
   (void)args;
   (void)argc;
   return sdi_return_settled(scr_box_get_ref(cl->caps[0]), true); /* +1 */
-}
-
-/* A dynamic function running the deferred half of return(), holding the
- * context alive until the outstanding read it is chained on settles. */
-static ScrDyn *sdi_return_callback(SdiCtx *c, ScrDynThunk thunk) {
-  ScrClosure *cl = scr_closure_new((void *)thunk, 1);
-  cl->caps[0] = scr_box_new_obj(&sdi_ref_v, &sdi_unref_v, NULL);
-  scr_box_set_ref(cl->caps[0], sdi_ref(c));
-  return scr_dyn_new_func(cl, thunk, 0, "()", "return");
 }
 
 /* return(): completes the iteration; the readable is destroyed unless
@@ -221,28 +280,22 @@ static ScrDyn *sdi_return(ScrClosure *cl, ScrDyn *const *args, size_t argc) {
      * holds it until the outstanding read settles. */
     if (c->return_value) scr_dyn_release(c->return_value);
     c->return_value = value;
-    ScrDyn *settled_cb = sdi_return_callback(c, &sdi_return_fulfilled);
-    ScrDyn *failed_cb = sdi_return_callback(c, &sdi_return_after_error);
+    ScrDyn *settled_cb = sdi_callback(c, &sdi_return_fulfilled, 0, "()", "return");
+    ScrDyn *failed_cb = sdi_callback(c, &sdi_return_after_error, 0, "()", "return");
     ScrDyn *chained = scr_dyn_promise_then(c->pending, settled_cb, failed_cb, NULL);
     scr_dyn_release(failed_cb);
     scr_dyn_release(settled_cb);
     sdi_unref(c);
     return chained;
   }
-  if (first && c->s) {
-    bool threw = false;
-    bool destroy = sdi_destroy_on_return(c, &threw);
-    if (threw) {
-      if (value) scr_dyn_release(value);
-      ScrDyn *out = sdi_rejected_promise();
-      sdi_unref(c);
-      return out;
-    }
-    if (destroy && !sdi_preserves_half_open(c->s) &&
-        scr_stream_prop(c->s, "destroyed") == 0) {
-      scr_stream_release(scr_stream_destroy(c->s, NULL));
-      if (scr_exc_pending()) scr_exc_clear();
-    }
+  /* An iteration that already completed (a read reached the end) read the
+   * option then: Node's processReturn only finalizes the first request, so
+   * this return() answers its value without reading it again. */
+  if (first && c->s && !sdi_finalize(c)) {
+    if (value) scr_dyn_release(value);
+    ScrDyn *out = sdi_rejected_promise();
+    sdi_unref(c);
+    return out;
   }
   ScrDyn *out = sdi_promise_dyn(sdi_done_promise(value));
   sdi_unref(c);

@@ -367,6 +367,118 @@ static void throwing_getter_rejects_deferred_return(void) {
   scr_dyn_release(options);
 }
 
+/* ── the completion a next() that discovers the end performs ─────────── */
+
+/* A readable whose autoDestroy is off, so the completion's own decision is
+ * the only one that can destroy it: push a chunk and the end, then iterate.
+ * The option read belongs to the next() that reports the end, where Node's
+ * finalize runs, and happens once for the iteration. */
+static ScrStream *new_kept_readable(void) {
+  return scr_stream_new_readable(1, false, false, NULL, NULL, NULL, NULL);
+}
+
+static ScrDyn *iterator_over(ScrStream *s, ScrDyn *options) {
+  ScrDyn *iterator = scr_stream_dyn_iterator(s, &options, 1);
+  assert(iterator != NULL && !scr_exc_pending());
+  return iterator;
+}
+
+static void finish_pushed(ScrStream *s, const char *chunk) {
+  ScrStr *pushed = scr_str_new(chunk, strlen(chunk));
+  (void)scr_stream_push_str(s, pushed);
+  scr_str_release(pushed);
+  (void)scr_stream_push_null(s);
+  assert(!scr_loop_run(NULL));
+}
+
+static void eof_reads_the_option_once(void) {
+  ScrStream *s = new_kept_readable();
+  ScrDyn *options = scr_dyn_new_obj();
+  define_destroy_option_getter(options, &false_destroy_option);
+  destroy_option_reads = 0;
+  ScrDyn *iterator = iterator_over(s, options);
+  finish_pushed(s, "eof");
+  ScrDyn *chunk_promise = scr_dyn_call(member(iterator, "next"), NULL, 0, "next");
+  assert(chunk_promise != NULL && !scr_exc_pending());
+  assert(!scr_loop_run(NULL));
+  /* A chunk is not the end: nothing is read yet, as Node's finalize waits. */
+  assert(destroy_option_reads == 0);
+  ScrDyn *chunk_result = settled_result(chunk_promise);
+  assert(member_is_bool(chunk_result, "done", false));
+  scr_dyn_release(chunk_result);
+  scr_dyn_release(chunk_promise);
+  ScrDyn *end_promise = scr_dyn_call(member(iterator, "next"), NULL, 0, "next");
+  assert(end_promise != NULL && !scr_exc_pending());
+  assert(!scr_loop_run(NULL));
+  assert(destroy_option_reads == 1);
+  ScrDyn *end_result = settled_result(end_promise);
+  assert(member_is_bool(end_result, "done", true));
+  scr_dyn_release(end_result);
+  scr_dyn_release(end_promise);
+  /* The getter answered false, so the completion destroyed nothing. */
+  assert(scr_stream_prop(s, "destroyed") == 0);
+  /* The iteration is complete: return() answers its value and does not read
+   * the option a second time (Node's processReturn skips the finalize). */
+  ScrDyn *value = scr_dyn_new_str(scr_str_new("after end", 9));
+  ScrDyn *args[1] = {value};
+  ScrDyn *ret = scr_dyn_call(member(iterator, "return"), args, 1, "return");
+  assert(ret != NULL && !scr_exc_pending());
+  assert(!scr_loop_run(NULL));
+  assert(destroy_option_reads == 1);
+  ScrDyn *ret_result = settled_result(ret);
+  assert(member_is_bool(ret_result, "done", true));
+  assert(member_is_str(ret_result, "value", "after end"));
+  scr_dyn_release(ret_result);
+  scr_dyn_release(ret);
+  scr_dyn_release(value);
+  scr_dyn_release(iterator);
+  scr_dyn_release(options);
+}
+
+/* The same completion with a throwing getter: the next() that discovers the
+ * end rejects with the getter's exception instead of losing it, the source is
+ * left as it was, and the iteration stays complete. */
+static void eof_throwing_getter_rejects_the_next(void) {
+  ScrStream *s = new_kept_readable();
+  ScrDyn *options = scr_dyn_new_obj();
+  define_destroy_option_getter(options, &throwing_destroy_option);
+  destroy_option_reads = 0;
+  ScrDyn *iterator = iterator_over(s, options);
+  finish_pushed(s, "eof");
+  ScrDyn *chunk_promise = scr_dyn_call(member(iterator, "next"), NULL, 0, "next");
+  assert(chunk_promise != NULL && !scr_exc_pending());
+  assert(!scr_loop_run(NULL));
+  assert(destroy_option_reads == 0);
+  scr_dyn_release(chunk_promise);
+  ScrDyn *promise = scr_dyn_call(member(iterator, "next"), NULL, 0, "next");
+  assert(promise != NULL && !scr_exc_pending());
+  ScrDyn *handler = scr_dyn_new_func(scr_closure_new(NULL, 0), &ignore_reason, 1, "(err)",
+                                     "onRejected");
+  ScrDyn *guard = scr_dyn_promise_then(scr_dyn_promise_of(promise), NULL, handler, NULL);
+  scr_dyn_release(handler);
+  assert(!scr_loop_run(NULL));
+  /* The failing read is the next() over the end, not the chunk. */
+  assert(destroy_option_reads == 1);
+  expect_rejected_with(promise, "option read");
+  assert(scr_stream_prop(s, "destroyed") == 0);
+  ScrDyn *value = scr_dyn_new_str(scr_str_new("still done", 10));
+  ScrDyn *args[1] = {value};
+  ScrDyn *ret = scr_dyn_call(member(iterator, "return"), args, 1, "return");
+  assert(ret != NULL && !scr_exc_pending());
+  assert(!scr_loop_run(NULL));
+  assert(destroy_option_reads == 1);
+  ScrDyn *ret_result = settled_result(ret);
+  assert(member_is_bool(ret_result, "done", true));
+  assert(member_is_str(ret_result, "value", "still done"));
+  scr_dyn_release(ret_result);
+  scr_dyn_release(ret);
+  scr_dyn_release(value);
+  scr_dyn_release(guard);
+  scr_dyn_release(promise);
+  scr_dyn_release(iterator);
+  scr_dyn_release(options);
+}
+
 int main(void) {
   scr_init();
   scr_lib_init(0, NULL);
@@ -380,6 +492,8 @@ int main(void) {
   destroy_on_return_reads_the_prototype_chain();
   throwing_getter_rejects_return();
   throwing_getter_rejects_deferred_return();
+  eof_reads_the_option_once();
+  eof_throwing_getter_rejects_the_next();
   puts("stream iterator options and return values follow Node");
   fflush(stdout);
   /* The fixture leaves the process-wide runtime's event loop and collector

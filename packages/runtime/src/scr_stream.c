@@ -9376,6 +9376,9 @@ double scr_stream_prop(ScrStream *s, const char *name) {
     if (strcmp(p, "objectMode") == 0) return st->r.object_entries;
     if (strcmp(p, "constructed") == 0) return 1;
     if (strcmp(p, "closed") == 0) return st->close_scheduled || st->close_emitted;
+    /* readable.iterator's finalize consults this for Node's
+     * `stream._readableState.autoDestroy` clause. */
+    if (strcmp(p, "autoDestroy") == 0) return st->auto_destroy;
     if (strcmp(p, "length") == 0) return (double)st->r.length;
     if (strcmp(p, "highWaterMark") == 0) return (double)st->r.hwm;
     return 0;

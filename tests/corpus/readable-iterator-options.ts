@@ -78,9 +78,9 @@ async function main(): Promise<void> {
 
   // return(value) carries the value as it is: Node does not await it, so a
   // rejected promise still fulfils the return result. (iterator()'s own
-  // options validation and its lazy destroyOnReturn read need a checked-
-  // dynamic options object, which the frontend refuses in a typed call; the
-  // runtime fixture scr_stream_iterator.test.c covers them.)
+  // options validation needs a checked-dynamic options object, which the
+  // frontend refuses in a typed call; the runtime fixture
+  // scr_stream_iterator.test.c covers it.)
   const carried = Readable.from(["j"]);
   const carriedIterator: any = carried.iterator();
   log.push(`carried next ${step(await carriedIterator.next())}`);
@@ -90,6 +90,29 @@ async function main(): Promise<void> {
   log.push(
     `carried return ${String(carriedResult.done)} ${String(carriedResult.value === rejectedValue)}`,
   );
+
+  // A checked-dynamic iterator reads `options.destroyOnReturn` when the
+  // iteration completes: Node's finalize runs in the next() that discovers
+  // the readable's end, once for the iteration, so a return() after the end
+  // answers its value without reading again. The getter runs there and not
+  // from iterator().
+  const optionReads = { count: 0 };
+  const eofOptions: any = {};
+  Object.defineProperty(eofOptions, "destroyOnReturn", {
+    get: function (): boolean {
+      optionReads.count += 1;
+      return false;
+    },
+    enumerable: true,
+    configurable: true,
+  });
+  const eofSource: any = Readable.from(["p"]);
+  const eofIterator: any = eofSource.iterator(eofOptions);
+  log.push(`eof iterator built reads ${optionReads.count}`);
+  log.push(`eof next ${step(await eofIterator.next())} reads ${optionReads.count}`);
+  log.push(`eof end ${step(await eofIterator.next())} reads ${optionReads.count}`);
+  log.push(`eof return ${step(await eofIterator.return("tail"))} reads ${optionReads.count}`);
+  log.push(`eof next after ${step(await eofIterator.next())} reads ${optionReads.count}`);
 }
 
 main().then(() => {

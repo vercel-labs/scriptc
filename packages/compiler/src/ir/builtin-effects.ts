@@ -1372,6 +1372,8 @@ const MAY_THROW_LIB_FNS_PART_4: readonly IrLibFn[] = [
   "process.builtinUnsupported",
   "module.requireComputed",
   "module.resolveComputed",
+  "module.findPackageJSON",
+  "module.findPackageJSONMissing",
   "fs.callbackValue",
   "fs.callbackCall",
   "dyn.keyDelete",

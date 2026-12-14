@@ -693,6 +693,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "module.sourceMapsSupport": "scr_module_source_maps_support",
   "module.setSourceMapsSupport": "scr_module_set_source_maps_support",
   "module.findSourceMap": "scr_module_find_source_map",
+  "module.findPackageJSON": "scr_module_find_package_json",
+  "module.findPackageJSONMissing": "scr_module_find_package_json_missing",
   "sourceMap.new": "scr_source_map_new",
   "sourceMap.is": "scr_source_map_is",
   "fs.realpathNativeSync": "scr_fs_realpath_promise",

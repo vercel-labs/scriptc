@@ -60,6 +60,8 @@ import {
   unsupportedDiag,
 } from "../diagnostics/diagnostic.js";
 import {
+  hasProjectCustomConditions,
+  projectModeConditions,
   isInstalledPackagePath,
   isInstalledSourcePackage,
   isNodeModulesPath,
@@ -71,6 +73,7 @@ import {
   packageImportTarget,
   projectDeclarationSiblingOf,
   projectDtsRuntimeSibling,
+  registerPackageImportTwin,
   resolveBareModule,
   resolveNodeRuntimeModule,
   resolveProjectModule,
@@ -81,6 +84,7 @@ import {
   resolveTypeDirective,
   resolveTypesAsProject,
   type ProjectTypeResolution,
+  setProjectCustomConditions,
   setProjectPathMappings,
   setProjectRealm,
 } from "./resolve.js";
@@ -91,6 +95,7 @@ import type { SpecifierBoundContext } from "./specifier-bounds.js";
 import {
   isNpmStaticPackage,
   npmStaticActive,
+  npmStaticDeclarationManifest,
   npmStaticFsShadow,
   programBuiltinAliasSource,
   clearProgramBuiltinAliasCache,
@@ -229,7 +234,6 @@ import { jsInferenceEnabled } from "./js-inference.js";
 import { inferredJsDiagnosticSuppressed } from "./inferred-js-diagnostics.js";
 import {
   containsJsx,
-  firstJsx,
   jsxEmitName,
   jsxEmitPlan,
   jsxPragmas,
@@ -1333,7 +1337,7 @@ function createRequireProgramRoots7(program: ts.Program): string[] {
     for (const { callee, spec } of calls) {
       if (!isCreateRequireBinding7(program, callee)) continue;
       if (canonicalBuiltinModule(spec) !== null) continue;
-      let target = resolveProjectModule(sf.fileName, spec);
+      let target = resolveProjectModule(sf.fileName, spec, "require");
       if (target === null && !spec.startsWith("#")) {
         const npm = resolveNpmImport7(sf.fileName, spec, "require");
         if (
@@ -1529,7 +1533,15 @@ function entryPackageProgramRoots7(
     // tsconfig path, that lands on the entry package's JavaScript, on an
     // opted-in package's, or on a source package's (tsgo's own walk loads
     // no JavaScript under node_modules).
-    const target = resolveProjectModule(from, spec);
+    const target = resolveProjectModule(from, spec, kind);
+    if (
+      target !== null &&
+      spec.startsWith("#") &&
+      program.getSourceFile(target)?.isDeclarationFile
+    ) {
+      const sibling = registerPackageImportTwin(from, spec, target);
+      if (sibling !== null) return program.getSourceFile(sibling) === undefined ? sibling : null;
+    }
     if (
       target !== null &&
       (belongsToEntry(target) ||
@@ -1580,6 +1592,7 @@ function entryPackageProgramRoots7(
     if (sf.isDeclarationFile) continue;
     for (const specifier of sf.imports) {
       if (!ts.isStringLiteralLike(specifier)) continue;
+      if (specifier.text.startsWith("#") && erasedSpecifier(specifier)) continue;
       const root = rootOf(sf.fileName, specifier.text, moduleSpecifierKind7(specifier));
       if (root !== null) roots.add(root);
     }
@@ -1668,32 +1681,22 @@ function moduleSpecifierKind7(specifier: ts.StringLiteralLike): "import" | "requ
 }
 
 /** The program's files with JSX, lowered with the project's jsx settings
- * and each file's pragmas, or the refusal of a setting that emits no calls.
- * TypeScript files (.ts, .mts, .cts) cannot hold JSX; without a jsx setting
- * the checker already rejects any JSX (TS17004). */
+ * and each file's pragmas. A setting that leaves JSX to another transform
+ * (`preserve`, `react-native`) lowers it with the runtime the file's
+ * settings name, which is the classic factory unless an import source
+ * selects the automatic runtime. TypeScript files (.ts, .mts, .cts) cannot
+ * hold JSX; without a jsx setting the checker already rejects any JSX
+ * (TS17004). */
 function lowerProgramJsx7(
   program: ts.Program,
   options: ts.Ts7CompilerOptions,
-): { sources: Map<string, LoweredJsx>; refusal: ScrDiagnostic | null } {
+): Map<string, LoweredJsx> {
   const sources = new Map<string, LoweredJsx>();
   const mode = jsxEmitName(options.jsx as string | number | undefined);
-  if (mode === undefined) return { sources, refusal: null };
+  if (mode === undefined) return sources;
   const contextTypes = jsxContextTypes7(program);
   for (const sf of program.getImplementationSourceFiles()) {
     if (sf.isDeclarationFile || /\.[mc]?ts$/.test(sf.fileName) || !containsJsx(sf)) continue;
-    const at = firstJsx(sf)!;
-    const loc = { file: sf.fileName, start: ts.tokenStartOfNode(at), end: at.end };
-    if (mode === "preserve" || mode === "react-native") {
-      return {
-        sources,
-        refusal: {
-          code: "SC1090",
-          message: `JSX with "jsx": "${mode}" is not supported: that setting keeps JSX in the output instead of lowering it to calls`,
-          loc,
-          hint: 'set "jsx" to "react", "react-jsx" or "react-jsxdev" in the project tsconfig',
-        },
-      };
-    }
     const plan = jsxEmitPlan(
       {
         jsx: mode,
@@ -1706,7 +1709,7 @@ function lowerProgramJsx7(
     );
     sources.set(sf.fileName, lowerJsx(sf, plan, contextTypes));
   }
-  return { sources, refusal: null };
+  return sources;
 }
 
 /** The constraint the rewrite places on a JSX slot expression that needs
@@ -2031,6 +2034,16 @@ function loadProgram7(
   overlayer?: (program: ts.Program, round: number) => ReadonlyMap<string, string> | null,
 ): LoadResult & { disposeAll: () => void } {
   const config = adoptProjectConfig7(host, entryPath);
+  const customConditions = config.options.customConditions;
+  setProjectCustomConditions(customConditions);
+  // The checker shares its conditions across all packages. A project may
+  // opt into the other loader's branch, but a static package must still
+  // distinguish import from require. Serve those extra matches only in
+  // project manifests, in their original key order.
+  const modes = projectModeConditions();
+  if (packageRoots !== null && customConditions && modes.length > 0) {
+    config.options.customConditions = customConditions.filter((key) => !modes.includes(key));
+  }
   const configuredPaths = config.options["paths"];
   setProjectPathMappings(
     configuredPaths !== undefined && typeof configuredPaths === "object" && configuredPaths !== null
@@ -2273,12 +2286,10 @@ function loadProgram7(
     }
     // JSX: the program above checks the files as written; the program the
     // lowering compiles holds them with their JSX lowered.
-    const jsx = lowerProgramJsx7(program, options);
+    const jsxSources = lowerProgramJsx7(program, options);
     let tscWorld: LoadResult["tscWorld"];
     const declBoundaryNotes: ScrDiagnostic[] = [];
-    if (jsx.refusal !== null) {
-      config.diags.push(jsx.refusal);
-    } else if (jsx.sources.size > 0) {
+    if (jsxSources.size > 0) {
       const original = program;
       // The project world must read the original text too, so it is built
       // before the rewritten files are served, and only when it is needed.
@@ -2289,7 +2300,7 @@ function loadProgram7(
         diagnostics: () => diagnostics,
         projectWorld: errors ? host.createProgram(programRoots, options, false, lineage) : null,
       };
-      for (const [file, lowered] of jsx.sources) host.addVirtualFile(file, lowered.text);
+      for (const [file, lowered] of jsxSources) host.addVirtualFile(file, lowered.text);
       program = host.createProgram([...programRoots, overridesDtsPath()], options, false, lineage);
     } else if (projector !== undefined) {
       // The declaration-typed boundary: user files typed from package
@@ -2355,7 +2366,7 @@ function loadProgram7(
     // tsc gate keeps reading the files as written. loadProgram resets the
     // overlay registry before the lowering world's load.
     const overlayOriginals = new Map<string, string | null>();
-    if (overlayer !== undefined && jsx.refusal === null) {
+    if (overlayer !== undefined) {
       // Rounds: structural rewrites, then the typed overlay of the rebuilt
       // program (shape-inference/index.ts).
       const timeShapes = process.env["SCRIPTC_DEBUG_SHAPE_TIME"] !== undefined;
@@ -2533,9 +2544,9 @@ function loadProgram7(
       },
       externalTypes,
       externalTypeSpecifiersByFile,
-      ...(tscWorld === undefined ? {} : { jsxSources: jsx.sources }),
+      ...(tscWorld === undefined ? {} : { jsxSources }),
       ...(tscWorld === undefined ? {} : { tscWorld }),
-      ...(tscWorld === undefined || jsx.sources.size === 0
+      ...(tscWorld === undefined || jsxSources.size === 0
         ? {}
         : { jsxGateWorld: () => tscWorld.program }),
       projectWorld: () =>
@@ -2813,7 +2824,13 @@ export function loadProgram(
   const scriptcManifest = (path: string): string | undefined => {
     if (!path.endsWith("package.json")) return undefined;
     const source = trackedReadSource(path);
-    return source === null ? undefined : (scriptcConditionManifestAt(path, source) ?? undefined);
+    if (source === null) return undefined;
+    if (hasProjectCustomConditions() && npmStaticPackageOfPath(path) !== null) {
+      const manifest = npmStaticDeclarationManifest(path, source);
+      return scriptcConditionManifestAt(path, manifest) ?? manifest;
+    }
+    const modes = npmShadow === null ? undefined : projectModeConditions();
+    return scriptcConditionManifestAt(path, source, modes) ?? undefined;
   };
   const fsShadow = {
     readFile: (path: string) =>
@@ -8054,7 +8071,7 @@ function resolveImport7(
    * classify it. The walks that model real loads pass the default. */
   reportMiss = true,
 ): ts.SourceFile | null {
-  const resolved = resolveProjectModule(from.fileName, specifier);
+  const resolved = resolveProjectModule(from.fileName, specifier, resolutionKind);
   if (resolved !== null) return program.getSourceFile(resolved) ?? null;
   // A JSON document is data, not a package's module surface: Node reads it in
   // any module system, and a compiled package requires its own data files

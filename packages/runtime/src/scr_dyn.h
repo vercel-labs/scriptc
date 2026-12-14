@@ -414,6 +414,7 @@ typedef enum {
   SCR_MESSAGE_MAP,
   /* A Set: one child per entry, in insertion order. */
   SCR_MESSAGE_SET,
+  SCR_MESSAGE_WRAPPER,
 } ScrMessageKind;
 
 /* Readers for compiled 'message' listeners (ScrDynMessageListener), which
@@ -851,6 +852,12 @@ typedef struct ScrLayout {
   struct ScrLayout *last_child; /* the most recent transition from here */
   struct ScrLayoutKeys *store;  /* the key array `keys` lives in */
   struct ScrLayout *all_next;
+  /* The keys as strings in own-key order, for key walks (scr_json.c);
+   * built by the first walk, NULL until then. */
+  struct ScrLayoutKeyStrs *key_strs;
+  /* keys[count - 1] as a string, shared by the key strings of this layout
+   * and every layout below it; NULL until a walk needs it. */
+  struct ScrStr *key_str;
   bool owns_store;
 } ScrLayout;
 
@@ -1509,6 +1516,17 @@ bool scr_dyn_arr_has_index(const ScrDyn *arr, size_t index);
 void scr_dyn_arr_push_hole(ScrDyn *arr);
 ScrDyn *scr_dyn_new_obj(void);
 ScrDyn *scr_dyn_iterator(const ScrDyn *value, const ScrStr *spell);
+/* Shared prototype state for the native array iterator and the for-of guard. */
+bool scr_dyn_array_iterator_has_builtin_next(void);
+ScrDyn *scr_dyn_array_iterator_resume(const ScrDyn *source, double index);
+ScrDyn *scr_dyn_array_iterator_step_at(const ScrDyn *source, double index, bool *done);
+ScrDyn *scr_dyn_iterator_prototype_base(void);
+/* for-of over a checked-dynamic array without an iterator object
+ * (scr_dyn_array_iter.c): guard the builtin iterator methods, read an element
+ * at index (+1, or NULL with an exception pending), then read completion. */
+bool scr_dyn_array_iter_fast(const ScrDyn *value);
+ScrDyn *scr_dyn_array_iter_at(const ScrDyn *array, double index);
+bool scr_dyn_array_iter_done(void);
 /* for await over a checked-dynamic value (scr_dyn_for_await.c). */
 ScrDyn *scr_dyn_async_iterator_open(ScrDyn *value, ScrStr *spell);
 bool scr_dyn_async_iterator_was_sync(void);
@@ -1564,6 +1582,9 @@ void scr_dyn_install_to_string_tag_symbol(ScrDyn *key);
 /* Symbol.toStringTag (borrowed), or NULL before the program first
  * evaluates it. */
 const ScrDyn *scr_dyn_to_string_tag_symbol(void);
+/* Symbol.toPrimitive (borrowed), or NULL before the program first
+ * evaluates it. */
+const ScrDyn *scr_dyn_to_primitive_symbol(void);
 /* Whether key is Symbol.asyncIterator. */
 bool scr_dyn_is_async_iterator_symbol(const ScrDyn *key);
 /* Symbol.asyncIterator (+1), or NULL before the symbol unit installed it. */
@@ -1997,15 +2018,18 @@ bool scr_dyn_util_type_is(const ScrDyn *value, const ScrStr *probe);
 extern SCR_TL bool (*scr_module_namespace_dyn_is)(const ScrDyn *value);
 
 /* Primitive wrapper objects (scr_js_wrapper.c, linked only into programs
- * that create one): `new String/Number/Boolean` (kind 0/1/2) and ToObject,
- * with the compiled String, Number and Boolean constructor values; the
- * instanceof, Object.prototype.toString and util.types answers that read
- * the [[PrimitiveValue]] slot; and the guard of the consumers that cannot
- * read it yet. */
-ScrDyn *scr_js_wrapper_new(double kind, ScrDyn *value, ScrDyn *string_ctor, ScrDyn *number_ctor,
-                           ScrDyn *boolean_ctor);
+ * that create one): `new String/Number/Boolean` (kind 0/1/2) and ToObject
+ * of any primitive (String, Number, Boolean, BigInt and Symbol wrappers),
+ * with the compiled String, Number, Boolean, BigInt and Symbol constructor
+ * values; the instanceof, Object.prototype.toString and util.types answers
+ * that read the [[PrimitiveValue]] slot; and the guard of the consumers
+ * that cannot read it yet. */
+ScrDyn *scr_js_wrapper_new(double kind, ScrDyn *value, ScrDyn *constructor);
 ScrDyn *scr_js_wrapper_to_object(ScrDyn *value, ScrDyn *string_ctor, ScrDyn *number_ctor,
-                                 ScrDyn *boolean_ctor);
+                                 ScrDyn *boolean_ctor, ScrDyn *bigint_ctor, ScrDyn *symbol_ctor);
+/* The program's own constructor for a wrapper kind, installed when a module
+ * body starts; the first install for a kind stands. */
+void scr_js_wrapper_install_constructors(double kind, ScrDyn *constructor);
 bool scr_js_wrapper_instance_of(ScrDyn *value, double kind);
 ScrStr *scr_js_wrapper_object_tag(ScrDyn *value);
 bool scr_js_wrapper_type_is(ScrDyn *value, ScrStr *probe);

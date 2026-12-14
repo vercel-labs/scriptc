@@ -95,6 +95,9 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   // BigIntStats member reads (`statSync(p, { bigint: true })` members). The
   // bigstats gate is narrower than bigint, which every bigint value turns on.
   ["scr_stats_bigint.c", "bigstats"],
+  // Decimal digit forms for Go/Python float formatting (scr_float_digits.c).
+  // External IR only; a TypeScript program links none of it.
+  ["scr_float_digits.c", "floatDigits"],
   ["scr_regex.c", "regex"],
   // path.win32.relative uses the regex unit's Unicode case mapping.
   ["scr_path_win32_relative.c", "regex"],
@@ -320,6 +323,9 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   ["scr_conversion_trace.c", "conversionTrace"],
   // for await over checked-dynamic values.
   ["scr_dyn_for_await.c", "dynForAwait"],
+  // for-of over checked-dynamic arrays stepped by index; a unit of its own
+  // so scr_json.c keeps its layout for every program without such a loop.
+  ["scr_dyn_array_iter.c", "dynArrayIter"],
   // Set.prototype method values, the ES2025 Set compositions and
   // Object.getPrototypeOf of a Set.
   ["scr_dyn_collections.c", "dynCollections"],
@@ -488,6 +494,19 @@ export function variantsFor(source) {
   // scr_exception.c and scr_json.c reach the island units through the
   // table scr_node_island_handle.c installs (ScrNiDynOps), which is NULL in
   // a program without them.
+  // A program that never observes a caught stack, catches nothing, throws
+  // only Errors and primitives and has no checked-dynamic/async/island/worker
+  // surface prints its uncaught values and native stacks without the dyn
+  // object model. scr_exception.c's plain build compiles out the
+  // Error.prepareStackTrace/CallSite hooks and the dyn-value uncaught paths;
+  // every other program keeps the default object, byte for byte.
+  if (source === "scr_exception.c") {
+    variants.push({
+      id: "plain",
+      when: { plainErrorHandling: true },
+      defines: ["SCR_PLAIN_STACK"],
+    });
+  }
   if (source === "scr_bytes.c") {
     variants.push({
       id: "text-decoder-legacy",
@@ -525,6 +544,10 @@ export function variantsFor(source) {
   // exceed the dense prefix. A program with both features links this twin;
   // every other program keeps the default object.
   if (source === "scr_stream_pair.c") withJsObjectModel(variants);
+  // The for-of step over an untyped array stops at scr_dyn_arr_length, which
+  // the object model build keeps apart from the dense prefix (an element
+  // stored far past it). A program with both features links this twin.
+  if (source === "scr_dyn_array_iter.c") withJsObjectModel(variants);
   // A dynamic X509 certificate's handle reports its release to the handle
   // own-property table (scr_dyn_handle_props.c), whose hook slot only the
   // object model build of scr_json.c defines. The reference is a weak TLS

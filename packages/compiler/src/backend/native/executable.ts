@@ -204,6 +204,8 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unit((u) => u.opts.genReceiver === true, "scr_gen_receiver.c"),
   // The kept-source read a record width copy emits (scr_record_source_get.c).
   unit((u) => u.opts.recordSourceGet === true, "scr_record_source_get.c"),
+  // Decimal digit forms for float formatting (scr_float_digits.c).
+  unit((u) => u.opts.floatDigits === true, "scr_float_digits.c"),
   // The join of an array of strings (scr_arr_join_str.c).
   unit((u) => u.opts.arrJoinStr === true, "scr_arr_join_str.c"),
   unit((u) => u.opts.copying, "scr_copying.c"),
@@ -532,6 +534,8 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unit((u) => u.opts.conversionTrace === true, "scr_conversion_trace.c"),
   // for await over checked-dynamic values.
   unit((u) => u.opts.dynForAwait === true, "scr_dyn_for_await.c"),
+  // for-of over checked-dynamic arrays stepped by index.
+  unit((u) => u.opts.dynArrayIter === true, "scr_dyn_array_iter.c"),
   // The keyed collections' prototype objects, member values, their
   // constructors' adder lookup and the ES2025 Set compositions.
   unit((u) => u.opts.dynCollections === true, "scr_dyn_collections.c"),

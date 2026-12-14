@@ -190,6 +190,14 @@ extern char **environ; /* env snapshot (scr_env_pairs) */
 #define O_BINARY 0
 #endif
 
+#if defined(_WIN32) && defined(_O_NOINHERIT)
+#define SCR_FS_OPEN_NOINHERIT _O_NOINHERIT
+#elif defined(O_CLOEXEC)
+#define SCR_FS_OPEN_NOINHERIT O_CLOEXEC
+#else
+#define SCR_FS_OPEN_NOINHERIT 0
+#endif
+
 /* ── process ─────────────────────────────────────────────────────────── */
 
 static SCR_TL int scr_lib_argc = 0;
@@ -1028,8 +1036,7 @@ void scr_module_strip_types_warning(void) {
   static SCR_TL bool emitted = false;
   if (emitted) return;
   /* NODE_NO_WARNINGS=1 silences warnings, as it does in Node (exactly the
-   * value "1", read through the environment accessor like every other read:
-   * a worker sees its own environment and the process read takes the lock). */
+   * value "1"). */
   if (scr_env_no_warnings()) {
     emitted = true;
     return;
@@ -6077,6 +6084,7 @@ bool scr_fs_flags_number_valid(double flags, double *out) {
 /* The open(2) the three flag forms share (BINARY: zero on POSIX, CRLF
  * translation off on Windows). */
 double scr_fs_open_flags(ScrStr *path, int of, double mode) {
+  of |= SCR_FS_OPEN_NOINHERIT;
   int fd = open(path->data, of | O_BINARY, (mode_t)mode);
   if (fd < 0) {
     scr_fs_throw(errno, "open", path);
@@ -6135,6 +6143,7 @@ double scr_fs_open_mask(ScrStr *path, double flags, double mode) {
   if (bits & 16) native |= O_NOFOLLOW;
   if (bits & 32) native |= O_NONBLOCK;
 #endif
+  native |= SCR_FS_OPEN_NOINHERIT;
   int fd = open(path->data, native | O_BINARY, (mode_t)mode);
   if (fd < 0) {
     scr_fs_throw(errno, "open", path);
@@ -6168,10 +6177,10 @@ double scr_fs_open_native(ScrStr *path, double flags, double mode) {
 #ifdef _WIN32
   WCHAR *wide = scr_fs_win_wide(path);
   if (!wide) { scr_fs_throw(scr_fs_win_errno(GetLastError()), "open", path); return 0; }
-  int fd = _wopen(wide, (int)flags | O_BINARY, (int)mode);
+  int fd = _wopen(wide, (int)flags | O_BINARY | SCR_FS_OPEN_NOINHERIT, (int)mode);
   free(wide);
 #else
-  int fd = open(path->data, (int)flags | O_BINARY, (mode_t)mode);
+  int fd = open(path->data, (int)flags | O_BINARY | SCR_FS_OPEN_NOINHERIT, (mode_t)mode);
 #endif
   if (fd < 0) { scr_fs_throw(errno, "open", path); return 0; }
   return (double)fd;

@@ -665,3 +665,53 @@ test("a class expression's lowered units join the changed set", async () => {
     await workspace.dispose();
   }
 }, 300_000);
+
+/** A program whose unit reads a fetch handle's body, and a module it imports
+ * for its side effect only: no declaration of `patch.ts` is spelled by the
+ * unit, so editing that module's body changes no name the unit reads except
+ * the member its write names. */
+const FETCH_READER = {
+  "main.ts": [
+    'import "./patch.js";',
+    "export async function body(url: string): Promise<string> {",
+    "  const res = await fetch(url);",
+    "  return await res.text();",
+    "}",
+    'void body("https://example.invalid/");',
+    "",
+  ].join("\n"),
+  "patch.ts": ["export function install(res: Response): void {", "  void res;", "}", ""].join("\n"),
+};
+
+test.each([
+  ["Object.defineProperty", 'Object.defineProperty(res, "text", { value: (): string => "x" });'],
+  [
+    "an element assignment",
+    '(res as unknown as Record<string, unknown>)["text"] = (): string => "x";',
+  ],
+  ["Object.assign", 'Object.assign(res, { text: (): string => "x" });'],
+])(
+  "a reflective definition of a body method (%s) stops the record that reads it",
+  async (_form, write) => {
+    // `body` lowers its `res.text()` to the native body read while no module
+    // writes the member. The write arrives in a module the unit does not
+    // spell, so the whole-program fact that decides the call (a fetch
+    // handle's own members, handle-properties.ts) flips without a changed
+    // declaration name reaching the unit. Its applied record must not keep
+    // the native read: the would-be replacement never runs in Node's place.
+    const workspace = await Workspace.create(FETCH_READER);
+    try {
+      await workspace.build();
+      const before = await workspace.both();
+      expect(before.reused).toContain("fetch.responseText");
+      await workspace.edit("patch.ts", "void res;", write);
+      const after = await workspace.both();
+      expect(after.reused).toBe(after.plain);
+      expect(after.reused).not.toContain("fetch.responseText");
+      expect(after.applied).not.toContain("body");
+    } finally {
+      await workspace.dispose();
+    }
+  },
+  300_000,
+);

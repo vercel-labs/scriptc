@@ -11,6 +11,7 @@ import {
   NETSERVER_T,
   NETSOCKET_T,
   STRING,
+  SYMBOL_T,
   VOID,
 } from "../ir.js";
 import { defineLibFnSignatures } from "./shared.js";
@@ -113,7 +114,7 @@ export const http2Signatures = defineLibFnSignatures({
   /** session.request(pairs?, endStream) — endStream is a tri-state f64:
    * -1 the method's payload-meaningless default, 0/1 explicit. */
   "http2.sessionRequest": {
-    argTypes: [HTTP2SESSION_T, arrayOf(STRING), F64, BOOL],
+    argTypes: [HTTP2SESSION_T, arrayOf(STRING), arrayOf(STRING), BOOL, F64, BOOL],
     result: HTTP2STREAM_T,
   },
   "http2.sessionClose": { argTypes: [HTTP2SESSION_T], result: VOID },
@@ -147,15 +148,27 @@ export const http2Signatures = defineLibFnSignatures({
   "http2.sessionAlpn": { argTypes: [HTTP2SESSION_T], result: STRING },
   "http2.sessionSocket": { argTypes: [HTTP2SESSION_T], result: NETSOCKET_T },
   /** stream.respond(pairs?, endStream) — the server answer. */
-  "http2.streamRespond": { argTypes: [HTTP2STREAM_T, arrayOf(STRING), BOOL], result: VOID },
+  /** The [http2.sensitiveHeaders] unique symbol, as a value. */
+  "http2.sensitiveSymbol": { argTypes: [], result: SYMBOL_T },
+  /** stream.respond(pairs?, sensitive, endStream) — the server answer. */
+  "http2.streamRespond": {
+    argTypes: [HTTP2STREAM_T, arrayOf(STRING), arrayOf(STRING), BOOL, BOOL],
+    result: VOID,
+  },
   /** respond(headers, { endStream, waitForTrailers }). */
   "http2.streamRespondWait": {
-    argTypes: [HTTP2STREAM_T, arrayOf(STRING), BOOL, BOOL],
+    argTypes: [HTTP2STREAM_T, arrayOf(STRING), arrayOf(STRING), BOOL, BOOL, BOOL],
     result: VOID,
   },
   /** sendTrailers(headers) and additionalHeaders(headers). */
-  "http2.streamSendTrailers": { argTypes: [HTTP2STREAM_T, arrayOf(STRING)], result: VOID },
-  "http2.streamAdditionalHeaders": { argTypes: [HTTP2STREAM_T, arrayOf(STRING)], result: VOID },
+  "http2.streamSendTrailers": {
+    argTypes: [HTTP2STREAM_T, arrayOf(STRING), arrayOf(STRING), BOOL],
+    result: VOID,
+  },
+  "http2.streamAdditionalHeaders": {
+    argTypes: [HTTP2STREAM_T, arrayOf(STRING), arrayOf(STRING), BOOL],
+    result: VOID,
+  },
   "http2.streamOnTrailers": { argTypes: [HTTP2STREAM_T, null, BOOL], result: VOID },
   "http2.streamOnHeaders": { argTypes: [HTTP2STREAM_T, null, BOOL], result: VOID },
   "http2.streamOnWantTrailers": { argTypes: [HTTP2STREAM_T, null, BOOL], result: VOID },
@@ -219,11 +232,37 @@ export const http2Signatures = defineLibFnSignatures({
    * onError): the two presence bits say whether the options spelled offset
    * and length at all; the trailing slots are the callbacks. */
   "http2.streamRespondWithFile": {
-    argTypes: [HTTP2STREAM_T, STRING, arrayOf(STRING), F64, F64, BOOL, BOOL, BOOL, DYN, DYN],
+    argTypes: [
+      HTTP2STREAM_T,
+      STRING,
+      arrayOf(STRING),
+      arrayOf(STRING),
+      BOOL,
+      F64,
+      F64,
+      BOOL,
+      BOOL,
+      BOOL,
+      DYN,
+      DYN,
+    ],
     result: VOID,
   },
   "http2.streamRespondWithFD": {
-    argTypes: [HTTP2STREAM_T, F64, arrayOf(STRING), F64, F64, BOOL, BOOL, BOOL, DYN, DYN],
+    argTypes: [
+      HTTP2STREAM_T,
+      F64,
+      arrayOf(STRING),
+      arrayOf(STRING),
+      BOOL,
+      F64,
+      F64,
+      BOOL,
+      BOOL,
+      BOOL,
+      DYN,
+      DYN,
+    ],
     result: VOID,
   },
   "http2.streamHeadersSent": { argTypes: [HTTP2STREAM_T], result: BOOL },

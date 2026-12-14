@@ -625,21 +625,26 @@ static void scr_h2_str_encode(ScrH2Buf *b, const char *s, size_t n) {
 
 /* Encode one header. Exact static match → indexed; static name match →
  * literal-without-indexing with indexed name; else both literal. */
-static void scr_h2_hpack_encode(ScrH2Buf *b, const char *name, size_t name_len,
-                                 const char *value, size_t value_len) {
+static void scr_h2_hpack_encode_ex(ScrH2Buf *b, const char *name, size_t name_len,
+                                    const char *value, size_t value_len, bool never) {
   int name_idx = 0;
   for (int i = 0; i < 61; i++) {
     const ScrH2StaticEntry *e = &SCR_H2_STATIC[i];
     if (strlen(e->name) != name_len || memcmp(e->name, name, name_len) != 0) continue;
     if (name_idx == 0) name_idx = i + 1;
-    if (strlen(e->value) == value_len && memcmp(e->value, value, value_len) == 0) {
+    if (!never && strlen(e->value) == value_len && memcmp(e->value, value, value_len) == 0) {
       scr_h2_int_encode(b, 0x80, 7, (uint64_t)(i + 1));
       return;
     }
   }
-  scr_h2_int_encode(b, 0x00, 4, (uint64_t)name_idx);
+  scr_h2_int_encode(b, never ? 0x10 : 0x00, 4, (uint64_t)name_idx);
   if (name_idx == 0) scr_h2_str_encode(b, name, name_len);
   scr_h2_str_encode(b, value, value_len);
+}
+
+static void scr_h2_hpack_encode(ScrH2Buf *b, const char *name, size_t name_len,
+                                 const char *value, size_t value_len) {
+  scr_h2_hpack_encode_ex(b, name, name_len, value, value_len, false);
 }
 
 /* ── frames (RFC 7540 §4, §6) ────────────────────────────────────────── */
@@ -1068,6 +1073,55 @@ static void scr_h2_stream_touch_timeout(ScrH2Stream *st);
 static void scr_h2_file_close(ScrH2Stream *st);
 static ScrDyn *scr_h2_pairs_to_dom(ScrArr *pairs /*borrowed, nullable*/, double status);
 static ScrArr *scr_h2_dom_to_pairs(const ScrDyn *headers);
+
+/* The caller's [http2.sensitiveHeaders] names as a wire-name lookup: each
+ * entry lowercased once and deduped, so a repeated name marks its field once
+ * however long the list is. */
+typedef struct {
+  char **names;
+  size_t *lens;
+  size_t n, cap;
+} ScrH2Sensitive;
+
+static void scr_h2_sensitive_init(ScrH2Sensitive *set, ScrArr *sensitive);
+static void scr_h2_sensitive_free(ScrH2Sensitive *set);
+static bool scr_h2_field_never_indexed(const ScrH2Sensitive *set, const char *lower,
+                                       size_t name_len, const char *value, size_t value_len);
+
+static SCR_TL ScrSym *g_h2_sensitive_symbol;
+static void scr_h2_sensitive_symbol_free(void) {
+  if (g_h2_sensitive_symbol != NULL) {
+    scr_sym_release(g_h2_sensitive_symbol);
+    g_h2_sensitive_symbol = NULL;
+  }
+}
+
+ScrSym *scr_http2_sensitive_symbol(void) {
+  if (g_h2_sensitive_symbol == NULL) {
+    ScrStr *desc = scr_str_new("sensitiveHeaders", 16);
+    g_h2_sensitive_symbol = scr_sym_new(desc);
+    scr_str_release(desc);
+    scr_atexit(scr_h2_sensitive_symbol_free);
+  }
+  return scr_sym_retain(g_h2_sensitive_symbol);
+}
+
+/* The `[http2.sensitiveHeaders]` property of a header object: the caller's
+ * list as strings, and nothing until the program evaluated the symbol. */
+static void scr_h2_dom_set_sensitive(ScrDyn *obj, ScrArr *sensitive, bool given) {
+  if (!given || g_h2_sensitive_symbol == NULL) return;
+  ScrDyn *key = scr_dyn_new_symbol(g_h2_sensitive_symbol);
+  ScrDyn *list = scr_dyn_new_arr();
+  size_t n = sensitive != NULL ? (size_t)scr_arr_len(sensitive) : 0;
+  for (size_t i = 0; i < n; i++) {
+    ScrStr *entry = scr_arr_get_ref(sensitive, (double)i);
+    scr_dyn_arr_push(list, scr_dyn_new_str(entry));
+    scr_str_release(entry);
+  }
+  scr_dyn_symbol_key_set(obj, key, list);
+  scr_dyn_release(key);
+  scr_dyn_release(list);
+}
 
 void scr_http2_stream_release(ScrH2Stream *st) {
   if (!st || st->rc == SIZE_MAX) return;
@@ -3853,19 +3907,25 @@ static void scr_h2_stream_both_closed(ScrH2Stream *st) {
   }
 }
 
-static void scr_h2_encode_regulars(ScrH2Buf *b, ScrArr *pairs);
+static void scr_h2_encode_regulars(ScrH2Buf *b, ScrArr *pairs, const ScrH2Sensitive *set);
 
 /* A trailer HEADERS block ends the stream: END_STREAM rides it, and a
  * block with no fields goes out as an empty HEADERS frame (Node's
  * sendTrailers({})), which a peer's 'trailers' event never reports. */
-static void scr_h2_send_trailers_block(ScrH2Stream *st, ScrArr *pairs /*borrowed, nullable*/) {
+static void scr_h2_send_trailers_block(ScrH2Stream *st, ScrArr *pairs /*borrowed, nullable*/,
+                                       ScrArr *sensitive,
+                                       bool sensitive_given) {
   if (st->destroyed || scr_h2_stream_local_closed(st)) return;
   if (pairs != NULL) {
     if (st->sent_trailers_dom != NULL) scr_dyn_release(st->sent_trailers_dom);
     st->sent_trailers_dom = scr_h2_pairs_to_dom(pairs, 0);
+    scr_h2_dom_set_sensitive(st->sent_trailers_dom, sensitive, sensitive_given);
   }
   ScrH2Buf block = {0};
-  scr_h2_encode_regulars(&block, pairs);
+  ScrH2Sensitive names;
+  scr_h2_sensitive_init(&names, sensitive);
+  scr_h2_encode_regulars(&block, pairs, &names);
+  scr_h2_sensitive_free(&names);
   scr_h2_send_headers(st->sess, st->id, &block, true);
   free(block.data);
   st->sent_trailers = true;
@@ -3884,7 +3944,7 @@ static void scr_h2_stream_want_trailers(ScrH2Stream *st) {
   st->trailers_ready = true;
   if (st->compat_res != NULL) {
     ScrArr *pairs = scr_http_h2_res_trailer_pairs(st->compat_res);
-    scr_h2_send_trailers_block(st, pairs);
+    scr_h2_send_trailers_block(st, pairs, NULL, false);
     scr_arr_release(pairs);
   }
   /* Node's auto-send happens only when the emit had no listeners at all.
@@ -3894,7 +3954,7 @@ static void scr_h2_stream_want_trailers(ScrH2Stream *st) {
   bool listened = st->wanttrailers_ls.n > 0;
   scr_net_fire0_this(&st->wanttrailers_ls, st, SCR_DYNH_H2_STREAM);
   if (!listened && !scr_h2_stream_local_closed(st) && st->compat_res == NULL) {
-    scr_h2_send_trailers_block(st, NULL);
+    scr_h2_send_trailers_block(st, NULL, NULL, false);
   }
 }
 
@@ -3974,39 +4034,198 @@ static void scr_h2_stream_send(ScrH2Stream *st, const char *data, size_t n) {
 
 /* ── the outgoing header-list builder ────────────────────────────────── */
 
-/* Encode one `name: value` with the NAME lowercased on the wire (h2
- * requires lowercase header names). */
-static void scr_h2_encode_header_lower(ScrH2Buf *b, const char *name, size_t name_len,
-                                        const char *value, size_t value_len) {
-  bool lower_ok = true;
-  for (size_t k = 0; k < name_len && lower_ok; k++) {
-    lower_ok = !(name[k] >= 'A' && name[k] <= 'Z');
-  }
-  if (lower_ok) {
-    scr_h2_hpack_encode(b, name, name_len, value, value_len);
-    return;
-  }
-  char *low = malloc(name_len);
+
+static bool scr_h2_name_is_ci(const ScrStr *name, const char *text);
+
+static void scr_h2_sensitive_add(ScrH2Sensitive *set, const ScrStr *name) {
+  char *low = malloc(name->len > 0 ? name->len : 1);
   if (!low) scr_h2_oom();
-  for (size_t k = 0; k < name_len; k++) {
-    char c = name[k];
+  for (size_t k = 0; k < name->len; k++) {
+    char c = name->data[k];
     low[k] = c >= 'A' && c <= 'Z' ? (char)(c + 32) : c;
   }
-  scr_h2_hpack_encode(b, low, name_len, value, value_len);
-  free(low);
+  for (size_t k = 0; k < set->n; k++) {
+    if (set->lens[k] == name->len && memcmp(set->names[k], low, name->len) == 0) {
+      free(low);
+      return;
+    }
+  }
+  if (set->n == set->cap) {
+    size_t cap = set->cap != 0 ? set->cap * 2 : 8;
+    set->names = realloc(set->names, cap * sizeof *set->names);
+    set->lens = realloc(set->lens, cap * sizeof *set->lens);
+    if (!set->names || !set->lens) scr_h2_oom();
+    set->cap = cap;
+  }
+  set->names[set->n] = low;
+  set->lens[set->n] = name->len;
+  set->n++;
+}
+
+/* Normalize the list once per header block; a hole is no entry, as Node's
+ * `map` skips it. */
+static void scr_h2_sensitive_init(ScrH2Sensitive *set, ScrArr *sensitive) {
+  memset(set, 0, sizeof *set);
+  size_t n = sensitive != NULL ? (size_t)scr_arr_len(sensitive) : 0;
+  for (size_t i = 0; i < n; i++) {
+    ScrStr *entry = scr_arr_get_ref(sensitive, (double)i);
+    if (entry != NULL) scr_h2_sensitive_add(set, entry);
+    scr_str_release(entry);
+  }
+}
+
+static void scr_h2_sensitive_free(ScrH2Sensitive *set) {
+  for (size_t i = 0; i < set->n; i++) free(set->names[i]);
+  free(set->names);
+  free(set->lens);
+  memset(set, 0, sizeof *set);
+}
+
+static bool scr_h2_sensitive_has(const ScrH2Sensitive *set, const char *lower, size_t len) {
+  if (set == NULL) return false;
+  for (size_t i = 0; i < set->n; i++) {
+    if (set->lens[i] == len && memcmp(set->names[i], lower, len) == 0) return true;
+  }
+  return false;
+}
+
+/* Whether the field takes HPACK's never-indexed form: a name the caller
+ * listed, or nghttp2's own rule (`authorization` always, a `cookie` value
+ * shorter than 20 bytes). `lower` is the wire spelling, so a mixed-case key
+ * decides exactly as Node's lowercased one. */
+static bool scr_h2_field_never_indexed(const ScrH2Sensitive *set, const char *lower,
+                                       size_t name_len, const char *value, size_t value_len) {
+  static const char auth[] = "authorization";
+  static const char cookie[] = "cookie";
+  if (name_len == sizeof auth - 1 && memcmp(lower, auth, name_len) == 0) return true;
+  if (name_len == sizeof cookie - 1 && memcmp(lower, cookie, name_len) == 0 && value_len < 20)
+    return true;
+  return scr_h2_sensitive_has(set, lower, name_len);
+}
+
+/* Encode one `name: value` with the NAME lowercased on the wire (h2
+ * requires lowercase header names). */
+static void scr_h2_encode_field(ScrH2Buf *b, const ScrH2Sensitive *set, const char *name,
+                                size_t name_len, const char *value, size_t value_len) {
+  char stack[256];
+  const char *low = name;
+  bool upper = false;
+  for (size_t k = 0; k < name_len; k++) {
+    if (name[k] >= 'A' && name[k] <= 'Z') {
+      upper = true;
+      break;
+    }
+  }
+  if (upper) {
+    char *buf = stack;
+    if (name_len > sizeof stack) {
+      buf = malloc(name_len);
+      if (!buf) scr_h2_oom();
+    }
+    for (size_t k = 0; k < name_len; k++) {
+      char c = name[k];
+      buf[k] = c >= 'A' && c <= 'Z' ? (char)(c + 32) : c;
+    }
+    low = buf;
+    bool never = scr_h2_field_never_indexed(set, low, name_len, value, value_len);
+    scr_h2_hpack_encode_ex(b, low, name_len, value, value_len, never);
+    if (buf != stack) free(buf);
+    return;
+  }
+  bool never = scr_h2_field_never_indexed(set, low, name_len, value, value_len);
+  scr_h2_hpack_encode_ex(b, low, name_len, value, value_len, never);
+}
+
+static const ScrH2Sensitive scr_h2_no_sensitive_names = {NULL, NULL, 0, 0};
+
+/* The `[http2.sensitiveHeaders]` list of a dynamic header object (+1, NULL
+ * when absent), through Node's `list.map(v => v.toLowerCase())`: only an
+ * array has `map`, a hole is skipped as `map` skips it, and a thrown
+ * conversion propagates. */
+static ScrArr *scr_h2_dom_sensitive(const ScrDyn *headers, bool *present) {
+  if (present != NULL) *present = false;
+  if (headers == NULL || headers->kind != SCR_DYN_OBJ) return NULL;
+  ScrSym *sym = scr_http2_sensitive_symbol();
+  ScrDyn *key = scr_dyn_new_symbol(sym);
+  scr_sym_release(sym);
+  ScrDyn *value = scr_dyn_symbol_key_get(headers, key, true);
+  scr_dyn_release(key);
+  if (value == NULL || value->kind == SCR_DYN_UNDEF || value->kind == SCR_DYN_NULL) {
+    scr_dyn_release(value);
+    return NULL;
+  }
+  if (present != NULL) *present = true;
+  bool capsule = value->kind == SCR_DYN_TYPED_REF && scr_dyn_typed_ref_array_ops(value) != NULL;
+  bool array = value->kind == SCR_DYN_ARR || capsule;
+  if (!array) {
+    scr_dyn_release(value);
+    static const char text[] = "sensitiveHeaders.map is not a function";
+    scr_throw_error_msg(SCR_ERR_TYPE, text, sizeof text - 1);
+    return NULL;
+  }
+  ScrArr *out = scr_arr_new(SCR_ELEM_STR, 4);
+  double len = capsule ? (double)((const ScrArr *)value->v.typed_ref.ptr)->len
+                       : value->kind == SCR_DYN_ARR ? (double)value->v.arr.len : 0;
+  for (double i = 0; i < len && !scr_exc_pending(); i++) {
+    ScrDyn *item = capsule ? scr_dyn_typed_ref_element(value, (size_t)i)
+                           : scr_dyn_arr_has_index(value, (size_t)i)
+                                 ? scr_dyn_retain(value->v.arr.items[(size_t)i])
+                                 : NULL;
+    if (item == NULL) continue;
+    ScrDyn *name = NULL;
+    if (item->kind == SCR_DYN_STR) {
+      ScrStr *src = item->v.str;
+      char stack[256];
+      char *buf = src->len <= sizeof stack ? stack : malloc(src->len);
+      if (!buf) scr_h2_oom();
+      for (size_t k = 0; k < src->len; k++) {
+        char c = src->data[k];
+        buf[k] = c >= 'A' && c <= 'Z' ? (char)(c + 32) : c;
+      }
+      ScrStr *low = scr_str_new(buf, src->len);
+      if (buf != stack) free(buf);
+      name = scr_dyn_new_str(low);
+      scr_str_release(low);
+    } else if (item->kind == SCR_DYN_UNDEF || item->kind == SCR_DYN_NULL) {
+      static const char text[] = "Cannot read properties of undefined (reading 'toLowerCase')";
+      scr_throw_error_msg(SCR_ERR_TYPE, text, sizeof text - 1);
+    } else {
+      ScrDyn *fold = scr_dyn_option_read(item, "toLowerCase", 11);
+      if (fold != NULL && fold->kind == SCR_DYN_FUNC) {
+        scr_dyn_this_push_dyn(item);
+        name = scr_dyn_call(fold, NULL, 0, "toLowerCase");
+        scr_dyn_this_pop();
+      }
+      scr_dyn_release(fold);
+      if (name == NULL && !scr_exc_pending()) {
+        static const char text[] = "v.toLowerCase is not a function";
+        scr_throw_error_msg(SCR_ERR_TYPE, text, sizeof text - 1);
+      }
+    }
+    scr_dyn_release(item);
+    if (name != NULL && name->kind == SCR_DYN_STR)
+      scr_arr_push_ref(out, scr_str_retain(name->v.str));
+    scr_dyn_release(name);
+  }
+  scr_dyn_release(value);
+  if (scr_exc_pending()) {
+    scr_arr_release(out);
+    return NULL;
+  }
+  return out;
 }
 
 /* Append `name: value` unless the name is a pseudo-header (those are
  * placed by the caller in canonical positions). `pairs` is the lowered
  * flat [name, value, ...] ScrArr (borrowed, nullable). */
-static void scr_h2_encode_regulars(ScrH2Buf *b, ScrArr *pairs) {
+static void scr_h2_encode_regulars(ScrH2Buf *b, ScrArr *pairs, const ScrH2Sensitive *set) {
   if (!pairs) return;
   size_t n = (size_t)scr_arr_len(pairs);
   for (size_t i = 0; i + 1 < n; i += 2) {
     ScrStr *name = scr_arr_get_ref(pairs, (double)i);
     ScrStr *value = scr_arr_get_ref(pairs, (double)(i + 1));
     if (name->len > 0 && name->data[0] != ':') {
-      scr_h2_encode_header_lower(b, name->data, name->len, value->data, value->len);
+      scr_h2_encode_field(b, set, name->data, name->len, value->data, value->len);
     }
     scr_str_release(name);
     scr_str_release(value);
@@ -4133,7 +4352,7 @@ static ScrStr *scr_h2_date_str(void) {
 }
 
 /* The implicit date header (Node's auto date on respond). */
-static void scr_h2_encode_date(ScrH2Buf *b) {
+static void scr_h2_encode_date(ScrH2Buf *b, const ScrH2Sensitive *set) {
   char date[40];
   time_t now = time(NULL);
   struct tm g;
@@ -4143,7 +4362,8 @@ static void scr_h2_encode_date(ScrH2Buf *b) {
   gmtime_r(&now, &g);
 #endif
   size_t n = strftime(date, sizeof date, "%a, %d %b %Y %H:%M:%S GMT", &g);
-  scr_h2_hpack_encode(b, "date", 4, date, n);
+  bool never = scr_h2_field_never_indexed(set, "date", 4, date, n);
+  scr_h2_hpack_encode_ex(b, "date", 4, date, n, never);
 }
 
 /* The pseudo-header value in `pairs`, +1 (NULL when absent). */
@@ -4163,12 +4383,14 @@ static ScrStr *scr_h2_pairs_pseudo(ScrArr *pairs, const char *name) {
 /* ── stream API (respond / write / end / close / destroy / events) ───── */
 
 void scr_http2_stream_respond(ScrH2Stream *st, ScrArr *pairs /*borrowed, nullable*/,
-                               bool end_stream) {
-  scr_http2_stream_respond_wait(st, pairs, end_stream, false);
+                               ScrArr *sensitive,
+                               bool sensitive_given, bool end_stream) {
+  scr_http2_stream_respond_wait(st, pairs, sensitive, sensitive_given, end_stream, false);
 }
 
 void scr_http2_stream_respond_wait(ScrH2Stream *st, ScrArr *pairs /*borrowed, nullable*/,
-                                    bool end_stream, bool wait_trailers) {
+                                    ScrArr *sensitive,
+                                    bool sensitive_given, bool end_stream, bool wait_trailers) {
   ScrH2Session *s = st->sess;
   if (st->destroyed || st->respond_sent || !scr_h2_sock_alive(s)) return;
   if (!scr_h2_regular_names_valid(pairs)) return; /* nothing sent: respond() may be called again */
@@ -4178,6 +4400,7 @@ void scr_http2_stream_respond_wait(ScrH2Stream *st, ScrArr *pairs /*borrowed, nu
     int status_code = scr_h2_pairs_status(pairs);
     if (st->sent_headers_dom != NULL) scr_dyn_release(st->sent_headers_dom);
     ScrDyn *dom = scr_h2_pairs_to_dom(pairs, status_code >= 0 ? status_code : 200);
+    scr_h2_dom_set_sensitive(dom, sensitive, sensitive_given);
     ScrStr *own_date = scr_h2_pairs_pseudo(pairs, "date");
     if (own_date == NULL) {
       char date[64];
@@ -4191,17 +4414,25 @@ void scr_http2_stream_respond_wait(ScrH2Stream *st, ScrArr *pairs /*borrowed, nu
     st->sent_headers_dom = dom;
   }
   ScrH2Buf block = {0};
+  ScrH2Sensitive names;
+  scr_h2_sensitive_init(&names, sensitive);
   ScrStr *status = scr_h2_pairs_pseudo(pairs, ":status");
-  scr_h2_hpack_encode(&block, ":status", 7, status ? status->data : "200", status ? status->len : 3);
+  {
+    const char *text = status ? status->data : "200";
+    size_t text_len = status ? status->len : 3;
+    bool never = scr_h2_field_never_indexed(&names, ":status", 7, text, text_len);
+    scr_h2_hpack_encode_ex(&block, ":status", 7, text, text_len, never);
+  }
   if (status) scr_str_release(status);
-  scr_h2_encode_regulars(&block, pairs);
+  scr_h2_encode_regulars(&block, pairs, &names);
   /* Node's auto date header (last unless the caller provided one) */
   ScrStr *own_date = scr_h2_pairs_pseudo(pairs, "date");
   if (own_date) {
     scr_str_release(own_date);
   } else {
-    scr_h2_encode_date(&block);
+    scr_h2_encode_date(&block, &names);
   }
+  scr_h2_sensitive_free(&names);
   /* A response that waits for trailers sends its HEADERS without
    * END_STREAM even when the caller asked to end: the trailer block ends
    * it after 'wantTrailers'. */
@@ -4286,7 +4517,9 @@ static bool scr_h2_info_names_valid(ScrArr *pairs /*borrowed, nullable*/) {
 /* Http2Stream.additionalHeaders: an informational HEADERS block before the
  * response starts (the compat response's writeContinue/writeEarlyHints/
  * writeInformation ride it). */
-void scr_http2_stream_additional_headers(ScrH2Stream *st, ScrArr *pairs /*borrowed, nullable*/) {
+void scr_http2_stream_additional_headers(ScrH2Stream *st, ScrArr *pairs /*borrowed, nullable*/,
+                                         ScrArr *sensitive,
+                                         bool sensitive_given) {
   if (st->destroyed || st->close_queued || scr_h2_stream_local_closed(st)) {
     static const char text[] = "The stream has been destroyed";
     scr_throw_error_msg_code(SCR_ERR_ERROR, text, sizeof text - 1, "ERR_HTTP2_INVALID_STREAM");
@@ -4300,22 +4533,32 @@ void scr_http2_stream_additional_headers(ScrH2Stream *st, ScrArr *pairs /*borrow
   }
   if (!scr_h2_info_names_valid(pairs)) return;
   ScrH2Buf block = {0};
+  ScrH2Sensitive names;
+  scr_h2_sensitive_init(&names, sensitive);
   int status = scr_h2_pairs_status(pairs);
   if (st->sent_info_dom == NULL) st->sent_info_dom = scr_dyn_new_arr();
-  scr_dyn_arr_push(st->sent_info_dom, scr_h2_pairs_to_dom(pairs, status >= 0 ? status : 0));
+  {
+    ScrDyn *info = scr_h2_pairs_to_dom(pairs, status >= 0 ? status : 0);
+    scr_h2_dom_set_sensitive(info, sensitive, sensitive_given);
+    scr_dyn_arr_push(st->sent_info_dom, info);
+  }
   if (status >= 0) {
     char stbuf[16];
     int stn = snprintf(stbuf, sizeof stbuf, "%d", status);
-    scr_h2_hpack_encode(&block, ":status", 7, stbuf, (size_t)stn);
+    bool never = scr_h2_field_never_indexed(&names, ":status", 7, stbuf, (size_t)stn);
+    scr_h2_hpack_encode_ex(&block, ":status", 7, stbuf, (size_t)stn, never);
   }
-  scr_h2_encode_regulars(&block, pairs);
+  scr_h2_encode_regulars(&block, pairs, &names);
+  scr_h2_sensitive_free(&names);
   scr_h2_stream_touch_timeout(st);
   scr_h2_send_headers(st->sess, st->id, &block, false);
   free(block.data);
 }
 
 /* Http2Stream.sendTrailers: the trailer block ends the stream. */
-void scr_http2_stream_send_trailers(ScrH2Stream *st, ScrArr *pairs /*borrowed, nullable*/) {
+void scr_http2_stream_send_trailers(ScrH2Stream *st, ScrArr *pairs /*borrowed, nullable*/,
+                                    ScrArr *sensitive,
+                                    bool sensitive_given) {
   /* Node's order: an explicitly destroyed stream answers first, then a
    * block that already went out (the send itself closes the stream, so the
    * closed state must not shadow it). */
@@ -4363,7 +4606,7 @@ void scr_http2_stream_send_trailers(ScrH2Stream *st, ScrArr *pairs /*borrowed, n
   }
   if (!scr_h2_regular_names_valid(pairs)) return;
   scr_h2_stream_touch_timeout(st);
-  scr_h2_send_trailers_block(st, pairs);
+  scr_h2_send_trailers_block(st, pairs, sensitive, sensitive_given);
 }
 
 void scr_http2_stream_write_str(ScrH2Stream *st, ScrStr *data /*borrowed*/) {
@@ -4520,19 +4763,21 @@ static void scr_h2_stream_fail_file(ScrH2Stream *st, int err, const char *action
   scr_h2_stream_reset(st, 2 /* NGHTTP2_INTERNAL_ERROR */);
 }
 
-static void scr_h2_respond_with_content(ScrH2Stream *st, ScrArr *pairs, const char *data,
-                                         size_t len, bool wait_trailers) {
+static void scr_h2_respond_with_content(ScrH2Stream *st, ScrArr *pairs,
+                                         ScrArr *sensitive,
+                                         bool sensitive_given, const char *data, size_t len,
+                                         bool wait_trailers) {
   if (wait_trailers) {
-    scr_http2_stream_respond_wait(st, pairs, false, true);
+    scr_http2_stream_respond_wait(st, pairs, sensitive, sensitive_given, false, true);
     if (len > 0) scr_h2_stream_send(st, data, len);
     scr_http2_stream_end(st);
     return;
   }
   if (len == 0) {
-    scr_http2_stream_respond_wait(st, pairs, true, false);
+    scr_http2_stream_respond_wait(st, pairs, sensitive, sensitive_given, true, false);
     return;
   }
-  scr_http2_stream_respond_wait(st, pairs, false, false);
+  scr_http2_stream_respond_wait(st, pairs, sensitive, sensitive_given, false, false);
   scr_h2_stream_send(st, data, len);
   scr_http2_stream_end(st);
 }
@@ -4924,6 +5169,8 @@ typedef struct ScrH2FileCall {
   ScrH2Stream *st;    /* +1 */
   ScrStr *path;       /* +1; NULL for the descriptor form */
   ScrArr *pairs;      /* +1 */
+  ScrArr *sensitive;
+  bool sensitive_given;
   int fd;             /* the descriptor form's fd */
   double offset, length;
   /* whether the options spelled offset/length at all: Node refuses a
@@ -4946,6 +5193,7 @@ static void scr_h2_file_call_release(void *p) {
   scr_http2_stream_release(c->st);
   scr_str_release(c->path);
   scr_arr_release(c->pairs);
+  scr_arr_release(c->sensitive);
   scr_dyn_release(c->check);
   scr_dyn_release(c->on_error);
   free(c);
@@ -5229,6 +5477,7 @@ static void scr_h2_file_call_fire(ScrClosure *cb) {
   if (has_check) {
     ScrDyn *stat_obj = scr_h2_stat_record(&info);
     ScrDyn *hdrs = scr_h2_pairs_to_dom(c->pairs, -1);
+    scr_h2_dom_set_sensitive(hdrs, c->sensitive, c->sensitive_given);
     {
       ScrStr *date = scr_h2_date_str();
       scr_dyn_obj_set(hdrs, "date", 4, scr_dyn_new_str(date));
@@ -5266,6 +5515,19 @@ static void scr_h2_file_call_fire(ScrClosure *cb) {
       scr_dyn_obj_set(hdrs, "content-length", 14, scr_dyn_new_str(clen));
       scr_str_release(clen);
     }
+    bool live_given = false;
+    ScrArr *live = scr_h2_dom_sensitive(hdrs, &live_given);
+    if (scr_exc_pending()) {
+      scr_arr_release(live);
+      scr_dyn_release(hdrs);
+      if (owns) scr_h2_close_fd(fd);
+      scr_str_utf8_end(owned);
+      scr_h2_file_call_cleanup(c);
+      return;
+    }
+    scr_arr_release(c->sensitive);
+    c->sensitive = live;
+    c->sensitive_given = live_given;
     owned_pairs = scr_h2_dom_to_pairs(hdrs);
     pairs = owned_pairs;
     scr_dyn_release(hdrs);
@@ -5299,7 +5561,8 @@ static void scr_h2_file_call_fire(ScrClosure *cb) {
     scr_arr_push_ref(owned_pairs, scr_str_new(lenbuf, (size_t)lenlen));
     pairs = owned_pairs;
   }
-  scr_http2_stream_respond_wait(st, pairs, false, c->wait_trailers);
+  scr_http2_stream_respond_wait(st, pairs, c->sensitive, c->sensitive_given, false,
+                                 c->wait_trailers);
   if (owned_pairs != NULL) scr_arr_release(owned_pairs);
   if (st->respond_sent && !st->destroyed && !st->close_queued) {
     st->file_fd = fd;
@@ -5362,7 +5625,9 @@ static void scr_h2_file_call_defer_ms(ScrH2FileCall *c, double ms) {
 static void scr_h2_file_call_defer(ScrH2FileCall *c) { scr_h2_file_call_defer_ms(c, 0); }
 
 void scr_http2_stream_respond_with_file(ScrH2Stream *st, ScrStr *path /*borrowed*/,
-                                       ScrArr *pairs /*borrowed, nullable*/, double offset,
+                                       ScrArr *pairs /*borrowed, nullable*/,
+                                       ScrArr *sensitive,
+                                       bool sensitive_given, double offset,
                                        double length, bool has_offset, bool has_length,
                                        bool wait_trailers, ScrDyn *check /*borrowed, nullable*/,
                                        ScrDyn *on_error /*borrowed, nullable*/) {
@@ -5380,6 +5645,8 @@ void scr_http2_stream_respond_with_file(ScrH2Stream *st, ScrStr *path /*borrowed
   c->st = scr_http2_stream_retain(st);
   c->path = scr_str_retain(path);
   c->pairs = pairs != NULL ? scr_arr_retain(pairs) : scr_arr_new(SCR_ELEM_STR, 2);
+  c->sensitive = sensitive != NULL ? scr_arr_retain(sensitive) : NULL;
+  c->sensitive_given = sensitive_given;
   c->fd = -1;
   c->offset = offset;
   c->length = length;
@@ -5392,7 +5659,9 @@ void scr_http2_stream_respond_with_file(ScrH2Stream *st, ScrStr *path /*borrowed
 }
 
 void scr_http2_stream_respond_with_fd(ScrH2Stream *st, double fd, ScrArr *pairs /*borrowed, nullable*/,
-                                      double offset, double length, bool has_offset,
+                                      ScrArr *sensitive,
+                                      bool sensitive_given, double offset, double length,
+                                      bool has_offset,
                                       bool has_length, bool wait_trailers,
                                       ScrDyn *check /*borrowed, nullable*/,
                                       ScrDyn *on_error /*borrowed, nullable*/) {
@@ -5405,6 +5674,8 @@ void scr_http2_stream_respond_with_fd(ScrH2Stream *st, double fd, ScrArr *pairs 
   c->st = scr_http2_stream_retain(st);
   c->path = NULL;
   c->pairs = pairs != NULL ? scr_arr_retain(pairs) : scr_arr_new(SCR_ELEM_STR, 2);
+  c->sensitive = sensitive != NULL ? scr_arr_retain(sensitive) : NULL;
+  c->sensitive_given = sensitive_given;
   c->fd = (int)fd;
   c->offset = offset;
   c->length = length;
@@ -6599,7 +6870,8 @@ static void scr_h2_compat_respond(void *p, double status, ScrStr *const *names,
       }
       if (is_date) have_date = true;
     }
-    scr_h2_encode_header_lower(&block, name->data, name->len, values[i]->data, values[i]->len);
+    scr_h2_encode_field(&block, &scr_h2_no_sensitive_names, name->data, name->len,
+                        values[i]->data, values[i]->len);
     if (hdom != NULL) {
       /* the header map's keys are lower case, as Node's getHeaders reports */
       char lowered[64];
@@ -6611,7 +6883,7 @@ static void scr_h2_compat_respond(void *p, double status, ScrStr *const *names,
       scr_dyn_obj_set(hdom, lowered, ln, scr_dyn_new_str((ScrStr *)values[i]));
     }
   }
-  if (add_date && !have_date) scr_h2_encode_date(&block);
+  if (add_date && !have_date) scr_h2_encode_date(&block, &scr_h2_no_sensitive_names);
   scr_h2_send_headers(s, st->id, &block, false);
   free(block.data);
   if (hdom != NULL) {
@@ -6667,7 +6939,8 @@ static void scr_h2_compat_write_info(void *p, double status, ScrStr *const *name
     ScrStr *name = names[i];
     ScrStr *value = values[i];
     if (name->len > 0 && name->data[0] != ':') {
-      scr_h2_encode_header_lower(&block, name->data, name->len, value->data, value->len);
+      scr_h2_encode_field(&block, &scr_h2_no_sensitive_names, name->data, name->len, value->data,
+                          value->len);
     }
   }
   scr_h2_send_headers(st->sess, st->id, &block, false);
@@ -7781,7 +8054,9 @@ static void scr_h2_doomed_tick(ScrClosure *cb) {
 }
 
 ScrH2Stream *scr_http2_session_request(ScrH2Session *s, ScrArr *pairs /*borrowed, nullable*/,
-                                        double end_stream, bool wait_trailers) {
+                                        ScrArr *sensitive,
+                                        bool sensitive_given, double end_stream,
+                                        bool wait_trailers) {
   if (s->destroyed || s->closed || s->goaway_recv || !s->client) {
     if (!s->client) {
       scr_throw_error_msg_code(SCR_ERR_ERROR,
@@ -7868,23 +8143,38 @@ ScrH2Stream *scr_http2_session_request(ScrH2Session *s, ScrArr *pairs /*borrowed
   /* sentHeaders reads back the request block Node would have sent. */
   if (st->sent_headers_dom != NULL) scr_dyn_release(st->sent_headers_dom);
   st->sent_headers_dom = scr_h2_request_headers_dom(s, pairs);
+  scr_h2_dom_set_sensitive(st->sent_headers_dom, sensitive, sensitive_given);
   st->want_trailers = wait_trailers;
   ScrH2Buf block = {0};
-  scr_h2_hpack_encode(&block, ":method", 7, method ? method->data : "GET", method ? method->len : 3);
-  if (authority) {
-    scr_h2_hpack_encode(&block, ":authority", 10, authority->data, authority->len);
-  } else {
-    scr_h2_hpack_encode(&block, ":authority", 10, s->authority ? s->authority : "", s->authority_len);
+  ScrH2Sensitive names;
+  scr_h2_sensitive_init(&names, sensitive);
+  {
+    const char *text = method ? method->data : "GET";
+    size_t text_len = method ? method->len : 3;
+    bool never = scr_h2_field_never_indexed(&names, ":method", 7, text, text_len);
+    scr_h2_hpack_encode_ex(&block, ":method", 7, text, text_len, never);
+  }
+  {
+    const char *text = authority ? authority->data : (s->authority ? s->authority : "");
+    size_t text_len = authority ? authority->len : s->authority_len;
+    bool never = scr_h2_field_never_indexed(&names, ":authority", 10, text, text_len);
+    scr_h2_hpack_encode_ex(&block, ":authority", 10, text, text_len, never);
   }
   if (!plain_connect) {
     /* the default :scheme follows the transport — https over TLS sessions
      * (Node derives it from the connect authority the same way) */
     const char *dscheme = s->sock != NULL && scr_net_sock_encrypted(s->sock) ? "https" : "http";
-    scr_h2_hpack_encode(&block, ":scheme", 7, scheme ? scheme->data : dscheme,
-                        scheme ? scheme->len : strlen(dscheme));
-    scr_h2_hpack_encode(&block, ":path", 5, path ? path->data : "/", path ? path->len : 1);
+    const char *stext = scheme ? scheme->data : dscheme;
+    size_t stext_len = scheme ? scheme->len : strlen(dscheme);
+    bool snever = scr_h2_field_never_indexed(&names, ":scheme", 7, stext, stext_len);
+    scr_h2_hpack_encode_ex(&block, ":scheme", 7, stext, stext_len, snever);
+    const char *ptext = path ? path->data : "/";
+    size_t ptext_len = path ? path->len : 1;
+    bool pnever = scr_h2_field_never_indexed(&names, ":path", 5, ptext, ptext_len);
+    scr_h2_hpack_encode_ex(&block, ":path", 5, ptext, ptext_len, pnever);
   }
-  scr_h2_encode_regulars(&block, pairs);
+  scr_h2_encode_regulars(&block, pairs, &names);
+  scr_h2_sensitive_free(&names);
   if (method) scr_str_release(method);
   if (path) scr_str_release(path);
   if (scheme) scr_str_release(scheme);
@@ -9106,7 +9396,9 @@ static ScrArr *scr_h2_dom_to_pairs(const ScrDyn *headers) {
   ScrArr *pairs = scr_arr_new(SCR_ELEM_STR, scr_dyn_obj_count(headers) * 2);
   for (size_t i = 0; i < scr_dyn_obj_count(headers); i++) {
     ScrDynProp e = scr_dyn_obj_prop_at(headers, i);
-    const ScrDyn *v = e.value;
+    if (!e.enumerable) continue;
+    ScrDyn *own = e.accessor ? scr_dyn_option_read(headers, e.key, e.key_len) : NULL;
+    const ScrDyn *v = e.accessor ? (own != NULL ? own : scr_dyn_undefined()) : e.value;
     ScrStr *vs;
     if (v->kind == SCR_DYN_STR || v->kind == SCR_DYN_NUM) {
       vs = v->kind == SCR_DYN_STR ? scr_str_retain(v->v.str) : scr_f64_to_scrstr(v->v.num);
@@ -9131,6 +9423,7 @@ static ScrArr *scr_h2_dom_to_pairs(const ScrDyn *headers) {
       }
       if (view != NULL) scr_dyn_release(view);
     } /* undefined/null header: dropped, Node's stance */
+    scr_dyn_release(own);
   }
   return pairs;
 }
@@ -9183,23 +9476,32 @@ static ScrDyn *scr_h2_dynh_stream_invoke(void *h, ScrDyn *self, const char *meth
   ScrH2Stream *st = (ScrH2Stream *)h;
   if (strcmp(method, "respond") == 0) {
     ScrArr *pairs = argc > 0 && args[0]->kind == SCR_DYN_OBJ ? scr_h2_dom_to_pairs(args[0]) : NULL;
+    ScrArr *sensitive = argc > 0 ? scr_h2_dom_sensitive(args[0], NULL) : NULL;
     const ScrDyn *opts = argc > 1 ? args[1] : NULL;
     bool end = scr_h2_dyn_end_opt(opts, false);
     bool wait = scr_h2_dyn_bool_opt(opts, "waitForTrailers", false);
-    scr_http2_stream_respond_wait(st, pairs, end, wait);
+    if (!scr_exc_pending())
+      scr_http2_stream_respond_wait(st, pairs, sensitive, sensitive != NULL, end, wait);
+    if (sensitive) scr_arr_release(sensitive);
     if (pairs) scr_arr_release(pairs);
-    return scr_dyn_undefined();
+    return scr_exc_pending() ? NULL : scr_dyn_undefined();
   }
   if (strcmp(method, "additionalHeaders") == 0) {
     /* the informational block; the argument checks throw Node's errors */
     ScrArr *pairs = argc > 0 && args[0]->kind == SCR_DYN_OBJ ? scr_h2_dom_to_pairs(args[0]) : NULL;
-    scr_http2_stream_additional_headers(st, pairs);
+    ScrArr *sensitive = argc > 0 ? scr_h2_dom_sensitive(args[0], NULL) : NULL;
+    if (!scr_exc_pending())
+      scr_http2_stream_additional_headers(st, pairs, sensitive, sensitive != NULL);
+    if (sensitive) scr_arr_release(sensitive);
     if (pairs) scr_arr_release(pairs);
     return scr_exc_pending() ? NULL : scr_dyn_undefined();
   }
   if (strcmp(method, "sendTrailers") == 0) {
     ScrArr *pairs = argc > 0 && args[0]->kind == SCR_DYN_OBJ ? scr_h2_dom_to_pairs(args[0]) : NULL;
-    scr_http2_stream_send_trailers(st, pairs);
+    ScrArr *sensitive = argc > 0 ? scr_h2_dom_sensitive(args[0], NULL) : NULL;
+    if (!scr_exc_pending())
+      scr_http2_stream_send_trailers(st, pairs, sensitive, sensitive != NULL);
+    if (sensitive) scr_arr_release(sensitive);
     if (pairs) scr_arr_release(pairs);
     return scr_exc_pending() ? NULL : scr_dyn_undefined();
   }
@@ -9352,7 +9654,12 @@ static ScrDyn *scr_h2_dynh_session_invoke(void *h, ScrDyn *self, const char *met
       if (e && e->kind == SCR_DYN_BOOL) end = e->v.b ? 1 : 0;
     }
     bool wait = scr_h2_dyn_bool_opt(argc > 1 ? args[1] : NULL, "waitForTrailers", false);
-    ScrH2Stream *st = scr_http2_session_request(s, pairs, end, wait);
+    ScrArr *sensitive = argc > 0 ? scr_h2_dom_sensitive(args[0], NULL) : NULL;
+    ScrH2Stream *st = scr_exc_pending()
+                          ? NULL
+                          : scr_http2_session_request(s, pairs, sensitive, sensitive != NULL, end,
+                                                      wait);
+    if (sensitive) scr_arr_release(sensitive);
     if (pairs) scr_arr_release(pairs);
     if (st == NULL) return NULL; /* pending exception */
     ScrDyn *d = scr_dyn_new_handle(st, SCR_DYNH_H2_STREAM);

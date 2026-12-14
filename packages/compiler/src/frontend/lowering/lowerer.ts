@@ -496,6 +496,7 @@ import {
   NULL_T,
   RUNTIME_ERROR_CLASSES,
   STRING,
+  SYMBOL_T,
   typeEquals,
   UNDEFINED_T,
   VOID,
@@ -28747,6 +28748,9 @@ export class Lowerer {
     // one symbol the class static and every module spelling answer.
     if (bi.module === "events" && bi.member === "captureRejectionSymbol") {
       return captureRejectionSymbolValue(loc);
+    }
+    if (bi.module === "http2" && bi.member === "sensitiveHeaders") {
+      return { kind: "libCall", fn: "http2.sensitiveSymbol", args: [], type: SYMBOL_T, loc };
     }
     if (bi.module === "worker_threads") {
       const value = lowerWorkerMetadata(this, bi.member, loc);

@@ -108,6 +108,40 @@ show("fork void env", () =>
 show("fork env read after entries", () =>
   fork(worker, [], { env, stdio: [poison(env), "ipc"] }),
 );
+/** @returns {string[]} */
+const execArgv = () => {
+  console.log("step execArgv");
+  return [];
+};
+/** @returns {"json"} */
+const serialization = () => {
+  console.log("step serialization");
+  return "json";
+};
+/** @returns {string[]} */
+const execArgv2 = () => {
+  console.log("step execArgv2");
+  return [];
+};
+/** @returns {"json"} */
+const serialization2 = () => {
+  console.log("step serialization2");
+  return "json";
+};
+show("fork effects before stdio", () =>
+  fork(worker, [], {
+    execArgv: execArgv(),
+    serialization: serialization(),
+    stdio: ["ignore", "pipe"],
+  }),
+);
+show("fork effects after stdio", () =>
+  fork(worker, [], {
+    stdio: ["ignore", "pipe"],
+    execArgv: execArgv2(),
+    serialization: serialization2(),
+  }),
+);
 show("fork two ipc", () =>
   fork(worker, [], {
     stdio: [entry("pipe"), entry("pipe"), entry("pipe"), entry("ipc"), entry("ipc")],

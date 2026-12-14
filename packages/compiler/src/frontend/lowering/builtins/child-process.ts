@@ -2696,8 +2696,6 @@ export function lowerForkCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Sr
   let sawStdio = false;
   let stdioRefusal: IrExpr | null = null;
   let missingIpcRaise: IrExpr | null = null;
-  let stdioEval: IrExpr | null = null;
-  const memberOrder: ("cwd" | "env" | "silent" | "stdio")[] = [];
   let sawNullishScalar = false;
   let silent = false;
   // A runtime `silent` value (an optional boolean parameter): Node's fork
@@ -2763,7 +2761,6 @@ export function lowerForkCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Sr
         case "cwd":
           supersede(cwdStep, [cwd]);
           cwd = lowerBuiltinOptionalDefault(lowerer, member.value, STRING, strLit("", loc));
-          memberOrder.push("cwd");
           cwdStep = optionSteps.length;
           optionSteps.push(7);
           break;
@@ -2781,7 +2778,6 @@ export function lowerForkCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Sr
           envPairs = envOption.envPairs;
           envStep = optionSteps.length;
           optionSteps.push(5, 6);
-          memberOrder.push("env");
           break;
         }
         case "silent": {
@@ -2837,8 +2833,7 @@ export function lowerForkCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Sr
               entries === null ? null : stdioArrayVerdict(entries, { sync: false, fork: true });
             if (entries !== null && verdict !== null) {
               const evaluated = stdioEntryEval(lowerer, entries, 1, loc);
-              stdioEval = evaluated.mode;
-              memberOrder.push("stdio");
+              optionSteps.push({ effect: evaluated.mode });
               const raise = stdioRaise(verdict, evaluated.read, loc, CHILD_T);
               if (verdict.kind === "missingIpc") missingIpcRaise = raise;
               else stdioRefusal = raise;
@@ -2923,15 +2918,20 @@ export function lowerForkCall(lowerer: Lowerer, expr: ts.CallExpression, loc: Sr
     };
     const argsRef = hold("%forkArgs", argv);
     let cwdRef = cwd;
-    for (const kind of memberOrder) {
-      if (kind === "cwd") cwdRef = hold("%forkCwd", cwd);
-      else if (kind === "env") hold("%forkEnvHas", hasEnv);
-      else if (kind === "stdio" && stdioEval !== null) {
-        stmts.push({ kind: "exprStmt", expr: stdioEval, loc });
+    const envRef = envPairs;
+    let envHeld = false;
+    for (const step of optionSteps) {
+      if (step === null) continue;
+      if (typeof step !== "object") {
+        if (step === 5 && !envHeld) {
+          hold("%forkEnvHas", hasEnv);
+          envHeld = true;
+        } else if (step === 7) cwdRef = hold("%forkCwd", cwd);
+        continue;
       }
+      stmts.push({ kind: "exprStmt", expr: step.effect, loc });
     }
     if (missingIpcRaise === null) {
-      const envRef = envPairs;
       stmts.push({
         kind: "exprStmt",
         expr: {

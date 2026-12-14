@@ -1,5 +1,8 @@
 import * as http2 from "node:http2";
+import * as fs from "node:fs";
 import * as net from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 
 const lines: string[] = [];
@@ -79,15 +82,19 @@ const frame = (type: number, flags: number, streamId: number, payload: Buffer): 
 /** The response block `answer(stream)` sends, as a plain peer sees it: the
  * never-indexed field count and the sent-header readback. The respond call
  * stays inside the callback so its headers object is the literal the
- * lowering serves. */
-function respondBlock(answer: (stream: http2.ServerHttp2Stream) => void): Promise<number> {
+ * lowering serves. `read` prints the sent list, which a huge sparse list
+ * cannot print whole. */
+function respondBlock(
+  answer: (stream: http2.ServerHttp2Stream) => void,
+  read: (sent: string[]) => string = (sent) => JSON.stringify(sent),
+): Promise<number> {
   return new Promise((resolve) => {
     const server = http2.createServer();
     server.on("stream", (stream) => {
       answer(stream);
       const names = stream.sentHeaders[sensitive] as string[] | undefined;
       lines.push(
-        `sent ${JSON.stringify(names)} keys=${Object.keys(stream.sentHeaders).sort().join(",")}`,
+        `sent ${names === undefined ? "undefined" : read(names)} keys=${Object.keys(stream.sentHeaders).sort().join(",")}`,
       );
       stream.end("ok");
     });
@@ -198,9 +205,124 @@ const listedEmpty = await respondBlock((stream) => {
 });
 lines.push(`empty list never=${listedEmpty}`);
 
+const sparseList = await respondBlock((stream) => {
+  const names = new Array<string>(2);
+  names[1] = "X-Secret";
+  stream.respond({ ":status": 200, "x-secret": "v", [sensitive]: names }, { endStream: false });
+});
+lines.push(`sparse list never=${sparseList}`);
+
+const holeList = await respondBlock((stream) => {
+  const names = new Array<string>(1);
+  stream.respond({ ":status": 200, "x-plain": "value", [sensitive]: names }, { endStream: false });
+});
+lines.push(`hole list never=${holeList}`);
+
+const sparseRead = (sent: string[]): string =>
+  `length=${sent.length} present=${Object.keys(sent).length} first=${0 in sent} last=${sent[99999]}`;
+
+const hugeList = await respondBlock(
+  (stream) => {
+    const names = new Array<string>(100000);
+    names[99999] = "X-Secret";
+    stream.respond({ ":status": 200, "x-secret": "v", [sensitive]: names }, { endStream: false });
+  },
+  sparseRead,
+);
+lines.push(`huge list never=${hugeList}`);
+
+function fileBlock(
+  answer: (stream: http2.ServerHttp2Stream) => void,
+  read: (sent: string[]) => string = (sent) => JSON.stringify(sent),
+): Promise<number> {
+  return new Promise((resolve) => {
+    const server = http2.createServer();
+    server.on("stream", (stream) => {
+      stream.on("error", () => {});
+      answer(stream);
+      let polls = 0;
+      const report = (): void => {
+        if (!stream.headersSent && polls < 200) {
+          polls++;
+          setTimeout(report, 5);
+          return;
+        }
+        const names = stream.sentHeaders[sensitive] as string[] | undefined;
+        lines.push(`sent ${names === undefined ? "undefined" : read(names)}`);
+      };
+      report();
+    });
+    server.listen(0, "127.0.0.1", () => {
+      const socket = net.connect((server.address() as AddressInfo).port, "127.0.0.1");
+      let all = Buffer.alloc(0);
+      socket.on("data", (chunk: Buffer) => {
+        all = Buffer.concat([all, chunk]);
+      });
+      socket.on("error", () => {});
+      socket.write(Buffer.from("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"));
+      socket.write(frame(4, 0, 0, Buffer.alloc(0)));
+      setTimeout(() => {
+        socket.write(frame(4, 1, 0, Buffer.alloc(0)));
+        socket.write(frame(1, 0x5, 1, block));
+        setTimeout(() => {
+          const found = firstHeadersBlock(all);
+          socket.destroy();
+          server.close(() => resolve(found === null ? -1 : neverIndexedFields(found)));
+        }, 200);
+      }, 100);
+    });
+  });
+}
+
+const fileDir = fs.mkdtempSync(join(tmpdir(), "h2-sensitive-file-"));
+const filePath = join(fileDir, "body.txt");
+fs.writeFileSync(filePath, "file body\n");
+
+const fileRead = (sent: string[]): string =>
+  `length=${sent.length} present=${Object.keys(sent).length} json=${JSON.stringify(sent)} first=${0 in sent}`;
+
+const statFile = await fileBlock(
+  (stream) => {
+    const names = new Array<string>(2);
+    names[1] = "x-token";
+    stream.respondWithFile(
+      filePath,
+      { ":status": 200, "x-token": "t" },
+      {
+        statCheck: (stat, headers) => {
+          headers[sensitive] = names;
+          return true;
+        },
+      },
+    );
+  },
+  fileRead,
+);
+lines.push(`file stat sparse never=${statFile}`);
+
+const statFd = await fileBlock(
+  (stream) => {
+    const names = new Array<string>(2);
+    names[1] = "x-token";
+    stream.respondWithFD(
+      fs.openSync(filePath, "r"),
+      { ":status": 200, "x-token": "t" },
+      {
+        statCheck: (stat, headers) => {
+          headers[sensitive] = names;
+          return true;
+        },
+      },
+    );
+  },
+  fileRead,
+);
+lines.push(`fd stat sparse never=${statFd}`);
+
 /** The request block `ask(client)` sends, as a raw peer sees it. */
 function requestBlock(
   ask: (client: http2.ClientHttp2Session) => http2.ClientHttp2Stream,
+  read: (sent: string[]) => string = (sent) => JSON.stringify(sent),
 ): Promise<number> {
   return new Promise((resolve) => {
     const server = net.createServer((socket) => {
@@ -220,7 +342,7 @@ function requestBlock(
       client.on("error", () => {});
       const request = ask(client);
       const sent = request.sentHeaders[sensitive] as string[] | undefined;
-      lines.push(`request sent ${JSON.stringify(sent)}`);
+      lines.push(`request sent ${sent === undefined ? "undefined" : read(sent)}`);
       request.on("error", () => {});
       request.on("close", () => client.close());
       setTimeout(() => {
@@ -253,5 +375,22 @@ const mixedRequest = await requestBlock((client) =>
   }),
 );
 lines.push(`mixed request never=${mixedRequest}`);
+
+const sparseRequest = await requestBlock((client) => {
+  const names = new Array<string>(2);
+  names[1] = "x-token";
+  return client.request({ ":path": "/", "x-token": "t", [sensitive]: names });
+});
+lines.push(`sparse request never=${sparseRequest}`);
+
+const hugeRequest = await requestBlock(
+  (client) => {
+    const names = new Array<string>(100000);
+    names[99999] = "x-token";
+    return client.request({ ":path": "/", "x-token": "t", [sensitive]: names });
+  },
+  sparseRead,
+);
+lines.push(`huge request never=${hugeRequest}`);
 
 for (const line of lines) console.log(line);

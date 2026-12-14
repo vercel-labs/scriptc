@@ -1106,21 +1106,41 @@ ScrSym *scr_http2_sensitive_symbol(void) {
   return scr_sym_retain(g_h2_sensitive_symbol);
 }
 
+static bool scr_h2_sensitive_holes_ok(double holes) {
+  if (holes <= 1000000.0) return true;
+  static const char text[] =
+    "A sensitiveHeaders list with more than a million holes is not supported yet";
+  scr_throw_error_msg_code(SCR_ERR_ERROR, text, sizeof text - 1, "SC2020");
+  return false;
+}
+
 /* The `[http2.sensitiveHeaders]` property of a header object: the caller's
+ * list as strings, and nothing until the program evaluated the symbol. The
+ * copy keeps the list's length and holes the sent-headers readback answers,
  * list as strings, and nothing until the program evaluated the symbol. */
-static void scr_h2_dom_set_sensitive(ScrDyn *obj, ScrArr *sensitive, bool given) {
-  if (!given || g_h2_sensitive_symbol == NULL) return;
+static bool scr_h2_dom_set_sensitive(ScrDyn *obj, ScrArr *sensitive, bool given) {
+  if (!given || g_h2_sensitive_symbol == NULL) return true;
+  double n = sensitive != NULL ? scr_arr_len(sensitive) : 0;
+  double entries = 0;
+  if (sensitive != NULL)
+    for (double at = scr_arr_next_present(sensitive, 0); at < n;
+         at = scr_arr_next_present(sensitive, at + 1))
+      entries++;
+  if (!scr_h2_sensitive_holes_ok(n - entries)) return false;
   ScrDyn *key = scr_dyn_new_symbol(g_h2_sensitive_symbol);
   ScrDyn *list = scr_dyn_new_arr();
-  size_t n = sensitive != NULL ? (size_t)scr_arr_len(sensitive) : 0;
-  for (size_t i = 0; i < n; i++) {
-    ScrStr *entry = scr_arr_get_ref(sensitive, (double)i);
-    scr_dyn_arr_push(list, scr_dyn_new_str(entry));
-    scr_str_release(entry);
+  for (size_t i = 0; i < (size_t)n; i++) {
+    const ScrStr *entry = scr_arr_peek_ref(sensitive, (double)i);
+    if (entry == NULL) {
+      scr_dyn_arr_push_hole(list);
+      continue;
+    }
+    scr_dyn_arr_push(list, scr_dyn_new_str((ScrStr *)entry));
   }
   scr_dyn_symbol_key_set(obj, key, list);
   scr_dyn_release(key);
   scr_dyn_release(list);
+  return true;
 }
 
 void scr_http2_stream_release(ScrH2Stream *st) {
@@ -3917,9 +3937,13 @@ static void scr_h2_send_trailers_block(ScrH2Stream *st, ScrArr *pairs /*borrowed
                                        bool sensitive_given) {
   if (st->destroyed || scr_h2_stream_local_closed(st)) return;
   if (pairs != NULL) {
+    ScrDyn *dom = scr_h2_pairs_to_dom(pairs, 0);
+    if (!scr_h2_dom_set_sensitive(dom, sensitive, sensitive_given)) {
+      scr_dyn_release(dom);
+      return;
+    }
     if (st->sent_trailers_dom != NULL) scr_dyn_release(st->sent_trailers_dom);
-    st->sent_trailers_dom = scr_h2_pairs_to_dom(pairs, 0);
-    scr_h2_dom_set_sensitive(st->sent_trailers_dom, sensitive, sensitive_given);
+    st->sent_trailers_dom = dom;
   }
   ScrH2Buf block = {0};
   ScrH2Sensitive names;
@@ -4066,11 +4090,12 @@ static void scr_h2_sensitive_add(ScrH2Sensitive *set, const ScrStr *name) {
  * `map` skips it. */
 static void scr_h2_sensitive_init(ScrH2Sensitive *set, ScrArr *sensitive) {
   memset(set, 0, sizeof *set);
-  size_t n = sensitive != NULL ? (size_t)scr_arr_len(sensitive) : 0;
-  for (size_t i = 0; i < n; i++) {
-    ScrStr *entry = scr_arr_get_ref(sensitive, (double)i);
+  if (sensitive == NULL) return;
+  double n = scr_arr_len(sensitive);
+  for (double at = scr_arr_next_present(sensitive, 0); at < n;
+       at = scr_arr_next_present(sensitive, at + 1)) {
+    const ScrStr *entry = scr_arr_peek_ref(sensitive, at);
     if (entry != NULL) scr_h2_sensitive_add(set, entry);
-    scr_str_release(entry);
   }
 }
 
@@ -4141,6 +4166,8 @@ static const ScrH2Sensitive scr_h2_no_sensitive_names = {NULL, NULL, 0, 0};
 /* The `[http2.sensitiveHeaders]` list of a dynamic header object (+1, NULL
  * when absent), through Node's `list.map(v => v.toLowerCase())`: only an
  * array has `map`, a hole is skipped as `map` skips it, and a thrown
+ * conversion propagates. The copy keeps the list's length and holes, which
+ * the sent-headers readback answers, and refuses a hole run past a million
  * conversion propagates. */
 static ScrArr *scr_h2_dom_sensitive(const ScrDyn *headers, bool *present) {
   if (present != NULL) *present = false;
@@ -4165,13 +4192,18 @@ static ScrArr *scr_h2_dom_sensitive(const ScrDyn *headers, bool *present) {
   }
   ScrArr *out = scr_arr_new(SCR_ELEM_STR, 4);
   double len = capsule ? (double)((const ScrArr *)value->v.typed_ref.ptr)->len
-                       : value->kind == SCR_DYN_ARR ? (double)value->v.arr.len : 0;
+                       : (double)scr_dyn_arr_length(value);
+  scr_arr_set_len(out, len);
+  double holes = 0;
   for (double i = 0; i < len && !scr_exc_pending(); i++) {
     ScrDyn *item = capsule ? scr_dyn_typed_ref_element(value, (size_t)i)
                            : scr_dyn_arr_has_index(value, (size_t)i)
                                  ? scr_dyn_retain(value->v.arr.items[(size_t)i])
                                  : NULL;
-    if (item == NULL) continue;
+    if (item == NULL) {
+      if (!scr_h2_sensitive_holes_ok(++holes)) break;
+      continue;
+    }
     ScrDyn *name = NULL;
     if (item->kind == SCR_DYN_STR) {
       ScrStr *src = item->v.str;
@@ -4204,7 +4236,7 @@ static ScrArr *scr_h2_dom_sensitive(const ScrDyn *headers, bool *present) {
     }
     scr_dyn_release(item);
     if (name != NULL && name->kind == SCR_DYN_STR)
-      scr_arr_push_ref(out, scr_str_retain(name->v.str));
+      scr_arr_set_ref(out, i, scr_str_retain(name->v.str));
     scr_dyn_release(name);
   }
   scr_dyn_release(value);
@@ -4394,13 +4426,16 @@ void scr_http2_stream_respond_wait(ScrH2Stream *st, ScrArr *pairs /*borrowed, nu
   ScrH2Session *s = st->sess;
   if (st->destroyed || st->respond_sent || !scr_h2_sock_alive(s)) return;
   if (!scr_h2_regular_names_valid(pairs)) return; /* nothing sent: respond() may be called again */
-  st->respond_sent = true;
-  st->want_trailers = wait_trailers;
   {
     int status_code = scr_h2_pairs_status(pairs);
-    if (st->sent_headers_dom != NULL) scr_dyn_release(st->sent_headers_dom);
     ScrDyn *dom = scr_h2_pairs_to_dom(pairs, status_code >= 0 ? status_code : 200);
-    scr_h2_dom_set_sensitive(dom, sensitive, sensitive_given);
+    if (!scr_h2_dom_set_sensitive(dom, sensitive, sensitive_given)) {
+      scr_dyn_release(dom);
+      return;
+    }
+    st->respond_sent = true;
+    st->want_trailers = wait_trailers;
+    if (st->sent_headers_dom != NULL) scr_dyn_release(st->sent_headers_dom);
     ScrStr *own_date = scr_h2_pairs_pseudo(pairs, "date");
     if (own_date == NULL) {
       char date[64];
@@ -4532,16 +4567,19 @@ void scr_http2_stream_additional_headers(ScrH2Stream *st, ScrArr *pairs /*borrow
     return;
   }
   if (!scr_h2_info_names_valid(pairs)) return;
+  int status = scr_h2_pairs_status(pairs);
+  {
+    ScrDyn *info = scr_h2_pairs_to_dom(pairs, status >= 0 ? status : 0);
+    if (!scr_h2_dom_set_sensitive(info, sensitive, sensitive_given)) {
+      scr_dyn_release(info);
+      return;
+    }
+    if (st->sent_info_dom == NULL) st->sent_info_dom = scr_dyn_new_arr();
+    scr_dyn_arr_push(st->sent_info_dom, info);
+  }
   ScrH2Buf block = {0};
   ScrH2Sensitive names;
   scr_h2_sensitive_init(&names, sensitive);
-  int status = scr_h2_pairs_status(pairs);
-  if (st->sent_info_dom == NULL) st->sent_info_dom = scr_dyn_new_arr();
-  {
-    ScrDyn *info = scr_h2_pairs_to_dom(pairs, status >= 0 ? status : 0);
-    scr_h2_dom_set_sensitive(info, sensitive, sensitive_given);
-    scr_dyn_arr_push(st->sent_info_dom, info);
-  }
   if (status >= 0) {
     char stbuf[16];
     int stn = snprintf(stbuf, sizeof stbuf, "%d", status);
@@ -5477,7 +5515,14 @@ static void scr_h2_file_call_fire(ScrClosure *cb) {
   if (has_check) {
     ScrDyn *stat_obj = scr_h2_stat_record(&info);
     ScrDyn *hdrs = scr_h2_pairs_to_dom(c->pairs, -1);
-    scr_h2_dom_set_sensitive(hdrs, c->sensitive, c->sensitive_given);
+    if (!scr_h2_dom_set_sensitive(hdrs, c->sensitive, c->sensitive_given)) {
+      scr_dyn_release(hdrs);
+      scr_dyn_release(stat_obj);
+      if (owns) scr_h2_close_fd(fd);
+      scr_str_utf8_end(owned);
+      scr_h2_file_call_cleanup(c);
+      return;
+    }
     {
       ScrStr *date = scr_h2_date_str();
       scr_dyn_obj_set(hdrs, "date", 4, scr_dyn_new_str(date));
@@ -8130,6 +8175,17 @@ ScrH2Stream *scr_http2_session_request(ScrH2Session *s, ScrArr *pairs /*borrowed
    * waits for a slot. */
   uint32_t live_limit = s->remote_settings.max_concurrent_streams;
   bool defer = live_limit != 0xffffffffu && s->client_live >= (size_t)live_limit;
+  /* sentHeaders reads back the request block Node would have sent. */
+  ScrDyn *sent_headers = scr_h2_request_headers_dom(s, pairs);
+  if (!scr_h2_dom_set_sensitive(sent_headers, sensitive, sensitive_given)) {
+    scr_dyn_release(sent_headers);
+    if (method) scr_str_release(method);
+    if (path) scr_str_release(path);
+    if (scheme) scr_str_release(scheme);
+    if (authority) scr_str_release(authority);
+    if (protocol) scr_str_release(protocol);
+    return NULL;
+  }
   ScrH2Stream *st = scr_h2_stream_new(s, defer ? 0 : s->next_stream_id);
   /* Node submits from requestOnConnect before the stream initializes: the id
    * is taken and the HEADERS go out before anything program-visible runs, so
@@ -8140,10 +8196,8 @@ ScrH2Stream *scr_http2_session_request(ScrH2Session *s, ScrArr *pairs /*borrowed
     s->client_live++;
     st->slot_held = true;
   }
-  /* sentHeaders reads back the request block Node would have sent. */
   if (st->sent_headers_dom != NULL) scr_dyn_release(st->sent_headers_dom);
-  st->sent_headers_dom = scr_h2_request_headers_dom(s, pairs);
-  scr_h2_dom_set_sensitive(st->sent_headers_dom, sensitive, sensitive_given);
+  st->sent_headers_dom = sent_headers;
   st->want_trailers = wait_trailers;
   ScrH2Buf block = {0};
   ScrH2Sensitive names;

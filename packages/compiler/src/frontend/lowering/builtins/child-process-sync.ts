@@ -1,12 +1,15 @@
 import { keyedHelperName } from "../stable-names.js";
 import { knownBufEncoding } from "../containers/bytes.js";
-import { lowerOptionalEnvOption, recordToEnvPairs } from "./environment.js";
+import { lowerOptionalEnvOption } from "./environment.js";
 import {
   armedMaxBuffer,
   type ChildEvalStep,
   encodingNameValue,
   lowerChildArgsArg,
   lowerDynamicInput,
+  optionMemberEffect,
+  optionMemberEffects,
+  optionMemberHasNoValue,
   stdioArrayVerdict,
   stdioEntryEval,
   stdioLiteralEntries,
@@ -146,16 +149,44 @@ export function lowerExecSyncCall(
   // folded canonical spelling, or a value read at the call), or null for
   // the Buffer result (no option, "buffer", null/undefined).
   let encoding: IrExpr | null = null;
-  // A conditional env spread (`...(c ? { env: ... } : {})`): the call
-  // itself splits into a ternary of the two env-nesses at the tail.
-  let condEnvSpread: { cond: IrExpr; pairs: IrExpr; whenTrue: boolean } | null = null;
+  // Where the current env's launch arguments (6 and 7) sit in optionSteps,
+  // or -1. A later env (a member or a conditional spread) replaces them, and
+  // the earlier value then stays a step of its own at its position, bound
+  // to hidden locals: it still evaluates exactly once, and a spread whose
+  // arm is not taken falls back to it.
+  let envStep = -1;
   // The value of a member the launch does not read (`windowsHide`,
   // execSync's `shell`) whose evaluation can be observed (a call, a
   // getter) is a step of its own: with one, the command, the arguments
   // and every member are evaluated where they sit, as Node does; without
   // one the call is built as before.
-  const evaluated = (value: IrExpr): void => {
-    if (!isSafeToDiscard(value)) optionSteps.push({ effect: value });
+  const evaluated = (node: ts.Expression): void => {
+    const effect = optionMemberEffect(lowerer, node);
+    if (effect !== null) optionSteps.push({ effect });
+  };
+  const bindStep = (localId: string, init: IrExpr): ChildEvalStep => ({
+    effect: {
+      kind: "seqExpr",
+      stmts: [{ kind: "varDecl", localId, init, loc }],
+      result: numLit(0, loc),
+      type: F64,
+      loc,
+    },
+  });
+  const holdEarlierEnv = (): void => {
+    if (envStep < 0) return;
+    const has = lowerer.declareHiddenLocal("%cpEnvHas", BOOL);
+    const pairs = lowerer.declareHiddenLocal("%cpEnvPairs", arrayOf(STRING));
+    optionSteps[envStep] = bindStep(has.id, hasEnv);
+    optionSteps[envStep + 1] = bindStep(pairs.id, envPairs);
+    hasEnv = varRef(has.id, BOOL, loc);
+    envPairs = varRef(pairs.id, arrayOf(STRING), loc);
+  };
+  // A member decided by its type (a stdio, encoding or killSignal literal,
+  // a nullish encoding) still evaluates where it sits, as Node evaluates
+  // the options literal: an observable value is a step of its own.
+  const evaluateFor = (node: ts.Expression): void => {
+    for (const value of optionMemberEffects(lowerer, node)) optionSteps.push({ effect: value });
   };
 
   if (optsNode) {
@@ -256,6 +287,7 @@ export function lowerExecSyncCall(
         modeOf(t.value, 0);
         modeOf(t.value, 1);
         modeOf(t.value, 2);
+        evaluateFor(node);
         return;
       }
       if (ts.isArrayLiteralExpression(node) && node.elements.nodes.length === 3) {
@@ -269,6 +301,7 @@ export function lowerExecSyncCall(
           }
           modeOf(et.value, i as 0 | 1 | 2);
         });
+        evaluateFor(node);
         return;
       }
       lowerer.noLowering(
@@ -295,11 +328,79 @@ export function lowerExecSyncCall(
           cs.props[0]!.name.text === "env" &&
           ts.isPropertyAssignment(cs.props[0]!)
         ) {
-          condEnvSpread = {
-            cond: lowerer.lowerCondition(cs.cond),
-            pairs: recordToEnvPairs(lowerer, (cs.props[0] as ts.PropertyAssignment).initializer),
-            whenTrue: cs.whenTrue,
+          // The carried arm's value may be absent too: the spread still
+          // sets `env`, so Node's `!options.env` reads the value. The
+          // spread is a step where it is written, after the command and
+          // the arguments: its condition, then the taken arm's value. An
+          // arm that is not taken leaves the env written before it.
+          holdEarlierEnv();
+          const carried = lowerOptionalEnvOption(
+            lowerer,
+            (cs.props[0] as ts.PropertyAssignment).initializer,
+            loc,
+            true,
+          );
+          if (carried === null) {
+            lowerer.noLowering(
+              `${shell ? "execSync" : "execFileSync"} with this env option`,
+              (cs.props[0] as ts.PropertyAssignment).initializer,
+              "pass a string-keyed object (spread process.env or build a Record<string, string>), or an optional parameter of one",
+            );
+          }
+          const cond = lowerer.lowerCondition(cs.cond);
+          const taken = lowerer.declareHiddenLocal("%cpEnvSpreadTaken", BOOL);
+          const has = lowerer.declareHiddenLocal("%cpEnvSpreadHas", BOOL);
+          const takenRef = (): IrExpr => varRef(taken.id, BOOL, loc);
+          optionSteps.push({
+            effect: {
+              kind: "seqExpr",
+              stmts: [
+                {
+                  kind: "varDecl",
+                  localId: taken.id,
+                  init: cs.whenTrue
+                    ? cond
+                    : {
+                        kind: "ternary",
+                        cond,
+                        then: boolLit(false, loc),
+                        else_: boolLit(true, loc),
+                        type: BOOL,
+                        loc,
+                      },
+                  loc,
+                },
+                {
+                  kind: "varDecl",
+                  localId: has.id,
+                  init: {
+                    kind: "ternary",
+                    cond: takenRef(),
+                    then: carried.hasEnv,
+                    else_: hasEnv,
+                    type: BOOL,
+                    loc,
+                  },
+                  loc,
+                },
+              ],
+              result: numLit(0, loc),
+              type: F64,
+              loc,
+            },
+          });
+          hasEnv = varRef(has.id, BOOL, loc);
+          // The pairs build only in the taken arm, where the condition's
+          // narrowing holds and the held value exists.
+          envPairs = {
+            kind: "ternary",
+            cond: takenRef(),
+            then: carried.envPairs,
+            else_: envPairs,
+            type: arrayOf(STRING),
+            loc,
           };
+          envStep = optionSteps.length;
           optionSteps.push(6, 7);
           continue;
         }
@@ -326,10 +427,18 @@ export function lowerExecSyncCall(
           // the STRING result decodes with — a folded literal, or a
           // BufferEncoding-typed value read at the call.
           const t = lowerer.typeOf(m.value);
-          if (t.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) break; // Buffer
+          if (t.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) {
+            // The Buffer result; the value still evaluates where it sits.
+            evaluateFor(m.value);
+            break;
+          }
           const what = shell ? "execSync" : "execFileSync";
           if (t.isStringLiteralType()) {
-            if (t.value === "buffer") break; // Node's normalizing of "buffer"
+            if (t.value === "buffer") {
+              // Node's normalizing of "buffer".
+              evaluateFor(m.value);
+              break;
+            }
             const lit = knownBufEncoding(t.value);
             if (lit === undefined) {
               lowerer.noLowering(
@@ -339,6 +448,7 @@ export function lowerExecSyncCall(
               );
             }
             encoding = strLit(lit, loc);
+            evaluateFor(m.value);
           } else {
             encoding = encodingNameValue(lowerer, what, m.value);
             // A value read at the call is the launch's last argument: its
@@ -453,13 +563,14 @@ export function lowerExecSyncCall(
               "pass a string-keyed object (spread process.env or build a Record<string, string>), or an optional parameter of one",
             );
           }
+          // A later inline env member overrides an earlier one or an
+          // earlier conditional spread (JS object-literal order), whose
+          // evaluation stays in place.
+          holdEarlierEnv();
           hasEnv = envOption.hasEnv;
           envPairs = envOption.envPairs;
+          envStep = optionSteps.length;
           optionSteps.push(6, 7);
-          // A later inline env member overrides an earlier conditional
-          // spread (JS object-literal order); an earlier member stays
-          // the spread's false-arm fallback.
-          condEnvSpread = null;
           break;
         }
         case "timeout":
@@ -482,6 +593,7 @@ export function lowerExecSyncCall(
               "only the SIGTERM default is implemented for the timeout kill",
             );
           }
+          evaluateFor(m.value);
           break;
         }
         case "windowsHide":
@@ -498,7 +610,7 @@ export function lowerExecSyncCall(
           break;
         case "shell":
           if (shell) {
-            evaluated(lowerer.lowerExpr(m.value));
+            evaluated(m.value);
           } else {
             const t = lowerer.typeOf(m.value);
             const literal =
@@ -508,7 +620,7 @@ export function lowerExecSyncCall(
               // expression whose type narrows to the literal (a validation
               // helper returning `true`) still runs, and its effects are
               // ordered with the other launch arguments.
-              evaluated(lowerer.lowerExpr(m.value));
+              evaluated(m.value);
               if (literal === "true") shellEnabled = true; // false is the default
             } else if (memberBeforeShell) {
               lowerer.noLowering(
@@ -516,6 +628,13 @@ export function lowerExecSyncCall(
                 m.value,
                 "write shell first in the options object so the launch arguments keep Node's order",
               );
+            } else if (optionMemberHasNoValue(lowerer, m.value)) {
+              // A conditional whose arms carry no value (`shell: flag ?
+              // noteA() : noteB()`): the member is an absent shell, as null
+              // and undefined are, and its branches still run where it sits.
+              const effect = optionMemberEffect(lowerer, m.value);
+              if (effect !== null) optionSteps.push({ effect });
+              shellRuntime = { heldId: "", heldType: UNDEFINED_T, node: m.value };
             } else {
               // The value evaluates at its member position, as Node
               // evaluates the options object; its meaning and validation
@@ -828,32 +947,6 @@ export function lowerExecSyncCall(
       checks.length === 0 ? undefined : checks,
     );
   };
-  if (condEnvSpread !== null && optionSteps.some((step) => typeof step === "object")) {
-    // The spread's condition is evaluated ahead of both copies of the
-    // call, so a value that only runs has no place among the members.
-    lowerer.noLowering(
-      `${shell ? "execSync" : "execFileSync"} with a conditional env spread beside an option value that must be evaluated`,
-      optsNode!,
-      "bind the computed option value to a constant before the call",
-    );
-  }
-  if (condEnvSpread !== null) {
-    // The conditional env spread: ONE cond evaluation picks between two
-    // copies of the call — every other argument expression is shared
-    // between the arms and only the taken arm evaluates, so each still
-    // runs exactly once; the env pairs build only in their own arm
-    // (where the condition's narrowing holds).
-    const withEnv = execCall(boolLit(true, loc), condEnvSpread.pairs);
-    const without = execCall(hasEnv, envPairs);
-    return {
-      kind: "ternary",
-      cond: condEnvSpread.cond,
-      then: condEnvSpread.whenTrue ? withEnv : without,
-      else_: condEnvSpread.whenTrue ? without : withEnv,
-      type: resultType,
-      loc,
-    };
-  }
   return execCall(hasEnv, envPairs);
 }
 

@@ -3829,6 +3829,9 @@ export class Lowerer {
    * (bigint selects the member table at run time), so a binding initialized
    * with one holds the box instead of the checker's static stats union. */
   readonly dynStatCalls = new Set<ts.Node>();
+  /** readline Interface `getPrompt()` calls: Node answers the stored prompt
+   * value itself, so a binding initialized with one holds that value. */
+  readonly dynPromptReads = new Set<ts.Node>();
   /** Object-literal GENERIC methods (`{ m<T>(x: T) {...} }`), interned by
    * their function-like node — instances ride the same monomorphization
    * queue (objLitGenericFnInfoOf). */
@@ -5691,6 +5694,9 @@ export class Lowerer {
     undefined;
   /** overload-choice's answers per call, binding and function. */
   readonly dynamicOverloadAnswers = new Map<ts.Node, boolean>();
+  /** function-returns' answer per JavaScript function: whether it returns
+   * a numeric operation over an `any` operand (returnsNumericAnyValue). */
+  readonly numericAnyReturns = new Map<ts.Node, boolean>();
   /** Error parameters of an error-first callback with a known value in
    * the copy being lowered: true while it holds an Error, false while it
    * holds null (staticCondition folds conditions on them). */
@@ -7464,6 +7470,7 @@ export class Lowerer {
       checkedTable("preservedLayoutTypes", () => this.preservedLayoutTypes.size),
       checkedTable("layoutKeptNodes", () => this.layoutKeptNodes.size),
       checkedTable("dynStatCalls", () => this.dynStatCalls.size),
+      checkedTable("dynPromptReads", () => this.dynPromptReads.size),
       checkedTable("boundAliasInstances", () => this.boundAliasInstances.size),
       checkedTable("pinnedTypeParams", () => this.pinnedTypeParams.length),
       checkedTable("castGlobalAliases", () => this.castGlobalAliases.size),
@@ -7783,6 +7790,9 @@ export class Lowerer {
     "timeValueDateDecisions",
     "timeValueDateWrites",
     "dynamicOverloadAnswers",
+    // Whether a function returns a numeric operation over an `any` operand:
+    // a pure function of its body and the checker, asked again per call.
+    "numericAnyReturns",
     "argumentCountSlots",
     "coercions.widenedReturnTypes",
     // LIBRARY mode: the unit each root export name seeds is a pure function

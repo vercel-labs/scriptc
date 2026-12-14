@@ -852,6 +852,12 @@ typedef struct ScrLayout {
   struct ScrLayout *last_child; /* the most recent transition from here */
   struct ScrLayoutKeys *store;  /* the key array `keys` lives in */
   struct ScrLayout *all_next;
+  /* The keys as strings in own-key order, for key walks (scr_json.c);
+   * built by the first walk, NULL until then. */
+  struct ScrLayoutKeyStrs *key_strs;
+  /* keys[count - 1] as a string, shared by the key strings of this layout
+   * and every layout below it; NULL until a walk needs it. */
+  struct ScrStr *key_str;
   bool owns_store;
 } ScrLayout;
 
@@ -1510,6 +1516,17 @@ bool scr_dyn_arr_has_index(const ScrDyn *arr, size_t index);
 void scr_dyn_arr_push_hole(ScrDyn *arr);
 ScrDyn *scr_dyn_new_obj(void);
 ScrDyn *scr_dyn_iterator(const ScrDyn *value, const ScrStr *spell);
+/* Shared prototype state for the native array iterator and the for-of guard. */
+bool scr_dyn_array_iterator_has_builtin_next(void);
+ScrDyn *scr_dyn_array_iterator_resume(const ScrDyn *source, double index);
+ScrDyn *scr_dyn_array_iterator_step_at(const ScrDyn *source, double index, bool *done);
+ScrDyn *scr_dyn_iterator_prototype_base(void);
+/* for-of over a checked-dynamic array without an iterator object
+ * (scr_dyn_array_iter.c): guard the builtin iterator methods, read an element
+ * at index (+1, or NULL with an exception pending), then read completion. */
+bool scr_dyn_array_iter_fast(const ScrDyn *value);
+ScrDyn *scr_dyn_array_iter_at(const ScrDyn *array, double index);
+bool scr_dyn_array_iter_done(void);
 /* for await over a checked-dynamic value (scr_dyn_for_await.c). */
 ScrDyn *scr_dyn_async_iterator_open(ScrDyn *value, ScrStr *spell);
 bool scr_dyn_async_iterator_was_sync(void);

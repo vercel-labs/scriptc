@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/intl-timezone-posix-tz.ts"
+ ],
+ "diags": []
+}

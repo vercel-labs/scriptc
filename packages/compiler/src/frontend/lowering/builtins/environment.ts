@@ -1,4 +1,4 @@
-import { dynUndefinedExpr } from "../../../ir/build.js";
+import { dynUndefinedExpr, varRef } from "../../../ir/build.js";
 import * as ts from "../../ts7/adapter.js";
 import { withoutParenthesesTypeWrappers } from "../../outer-expressions.js";
 import { type Lowerer, PoisonError } from "../lowerer.js";
@@ -16,19 +16,24 @@ import { pairsSnapshotHelper } from "../pairs-snapshot.js";
 import { definedEnvValue } from "../../defines.js";
 import { constantStringKey } from "../constant-keys.js";
 import { defaultAfterUndefined, lowerStaticallyUndefinedArgument } from "../optional-arguments.js";
-import { isPureReadShape } from "./arguments.js";
 import {
   BOOL,
   DYN,
   type IrExpr,
+  type IrStmt,
   type IrType,
   STRING,
   type SrcLoc,
   VOID,
   UNDEFINED_T,
   arrayOf,
+  isUnitType,
   typeEquals,
 } from "../../../ir/ir.js";
+
+/** The record type an env option converts into — the one `IrType` arm an
+ * `env` value can flatten to pairs from. */
+type IrRecordType = Extract<IrType, { kind: "record" }>;
 
 /** An `env` option object → the [k, v, ...] pairs array cp.execSync
  * consumes. The value must be a record (an index-signature ProcessEnv
@@ -38,31 +43,29 @@ import {
  * drops undefined env entries). Reuses the interned overflow-keys/read
  * machinery. */
 export function recordToEnvPairs(lowerer: Lowerer, node: ts.Expression): IrExpr {
-  const parts = envRecordParts(lowerer, node);
-  return parts.pairs(parts.value);
+  return envPairsFromValue(lowerer, node, lowerer.lowerExpr(node), null);
 }
 
-/** The `env` option object as the record the runtime slots take: the lowered
- * value with its checked-dynamic conversion, and the flattening the pairs
- * need over a ref to it. */
-function envRecordParts(
+/** The pairs array for an `env` option value that has ALREADY been lowered,
+ * so a caller that also needs the value's presence still reads it once. A
+ * record converts directly; a checked-dynamic value takes the slot's checked
+ * conversion into the record the option's own type names (`slot`), or into
+ * the env record, and a value that type does not admit throws there (Node
+ * validates nothing here, but a checked conversion the program asked for
+ * keeps the value it was given). */
+function envPairsFromValue(
   lowerer: Lowerer,
   node: ts.Expression,
-): { value: IrExpr; pairs: (ref: IrExpr) => IrExpr } {
-  let v = lowerer.lowerExpr(node);
-  // A checked-dynamic value (the result of a function the program does not
-  // compile, a value typed `any`): the `env` slot is declared as the
-  // environment record, a string-keyed object of `string | undefined`, so
-  // the value takes the slot's checked conversion into the record its own
-  // type names, or into that one, and a value the slot's type does not
-  // admit throws there.
+  v: IrExpr,
+  slot: IrType | null,
+): IrExpr {
   if (v.type.kind === "dyn") {
-    const declared = lowerer.mapTypeOf(lowerer.typeOf(node));
-    const slot: IrType =
+    const declared = slot ?? lowerer.mapTypeOf(lowerer.typeOf(node));
+    const target: IrType =
       declared?.kind === "record"
         ? declared
         : { kind: "record", shapeId: lowerer.shapes.intern([], false, lowerer.envValueType()) };
-    v = lowerer.coerceInto(node, v, slot);
+    v = lowerer.coerceInto(node, v, target);
   }
   if (v.type.kind !== "record") {
     lowerer.noLowering(
@@ -79,113 +82,189 @@ function envRecordParts(
       "env fields must be strings (or string | undefined)",
     );
   }
-  return {
-    value: v,
-    pairs: (ref) => ({
-      kind: "call",
-      callee: helper,
-      args: [ref],
-      type: arrayOf(STRING),
-      loc: locOf(node),
-    }),
-  };
+  return { kind: "call", callee: helper, args: [v], type: arrayOf(STRING), loc: locOf(node) };
 }
 
-/** An options `env` member's value, plus the pieces that read it: the value
- * evaluates where the member sits, and `read` builds the presence test and
- * the pair conversion over a ref to it. */
-export function lowerEnvValue(
-  lowerer: Lowerer,
-  node: ts.Expression,
-  loc: SrcLoc,
-): { value: IrExpr; read: (ref: IrExpr) => { hasEnv: IrExpr; envPairs: IrExpr } } | null {
-  const absentType = lowerer.mapTypeOf(lowerer.typeOf(node));
-  const empty: IrExpr = { kind: "arrayLit", elems: [], type: arrayOf(STRING), loc };
-  if (absentType?.kind === "undefinedT" || absentType?.kind === "void") {
-    const undefinedArg = lowerStaticallyUndefinedArgument(lowerer, node);
-    const value = undefinedArg ?? { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc };
-    return {
-      value,
-      read: (ref) => ({
-        hasEnv: { kind: "boolLit", value: false, type: BOOL, loc },
-        envPairs: undefinedArg === null ? empty : defaultAfterUndefined(ref, empty),
-      }),
-    };
-  }
-  if (absentType?.kind === "record" || absentType === null || absentType.kind === "dyn") {
-    const record = envRecordParts(lowerer, node);
-    return {
-      value: record.value,
-      read: (ref) => ({
-        hasEnv: { kind: "boolLit", value: true, type: BOOL, loc },
-        envPairs: record.pairs(ref),
-      }),
-    };
-  }
-  if (absentType?.kind !== "union" || !isPureReadShape(node)) return null;
-  const def = lowerer.unions.get(absentType.unionId);
-  if (!def) return null;
-  const undefinedTag = lowerer.armTag(absentType.unionId, UNDEFINED_T);
-  if (undefinedTag < 0) return null;
-  const records = def.arms.filter((arm) => arm.kind === "record");
-  if (records.length !== 1 || def.arms.some((arm) => arm.kind === "nullT")) return null;
-  const record = records[0]!;
-  const helper = lowerer.envToPairsHelper(record.shapeId, loc);
-  if (helper === null) return null;
-  const value = lowerer.lowerExpr(node);
-  if (value.type.kind !== "union" || value.type.unionId !== absentType.unionId) return null;
-  const hasEnv = (ref: IrExpr): IrExpr => ({
-    kind: "unionIsTag",
-    unionId: absentType.unionId,
-    tag: undefinedTag,
-    negated: true,
-    value: ref,
-    type: BOOL,
-    loc,
-  });
-  return {
-    value,
-    read: (ref) => ({
-      hasEnv: hasEnv(ref),
-      envPairs: {
-        kind: "ternary",
-        cond: hasEnv(ref),
-        then: {
-          kind: "call",
-          callee: helper,
-          args: [
-            {
-              kind: "unionNarrow",
-              unionId: absentType.unionId,
-              tag: lowerer.armTag(absentType.unionId, record),
-              value: ref,
-              type: record,
-              loc,
-            },
-          ],
-          type: arrayOf(STRING),
-          loc,
-        },
-        else_: empty,
-        type: arrayOf(STRING),
-        loc,
-      },
-    }),
-  };
-}
-
-/** An options `env` member that may be absent: a record, or an optional
- * (`Record | undefined`) read. The presence bit and the replacement pairs
- * are separate at the runtime slots, so an absent value must not convert to
- * an empty environment. Pure reads only, because both the presence test and
- * the pair conversion read the same expression. */
+/** An options `env` member that may be absent: a record, an optional
+ * (`Record | undefined`) value, or a checked-dynamic / untyped one that may
+ * hold either. The presence bit and the replacement pairs are separate at the
+ * runtime slots, so an absent value must not convert to an empty environment,
+ * and Node reads presence as ToBoolean (its `normalizeSpawnArguments` branches
+ * on `!options.env`): `undefined`, `null`, and every other falsy value inherit
+ * this process's environment.
+ *
+ * The member's expression is evaluated ONCE, into a hidden local: the value
+ * may be an inline ternary or a call whose side effects must not run twice,
+ * while the presence test and the pair conversion both read it. `hasEnv`
+ * carries the evaluation, and must be evaluated before `envPairs` — every
+ * caller passes the two in that order, at the members' source positions.
+ *
+ * With `holdValue`, a record value is held by `hasEnv` too (whose result is
+ * then the literal `true`), so `envPairs` only flattens what was held: a
+ * caller may evaluate `hasEnv` at the member and `envPairs` once every other
+ * option has run, as Node enumerates the environment only after the options
+ * literal is built. */
 export function lowerOptionalEnvOption(
   lowerer: Lowerer,
   node: ts.Expression,
   loc: SrcLoc,
+  holdValue = false,
 ): { hasEnv: IrExpr; envPairs: IrExpr } | null {
-  const parts = lowerEnvValue(lowerer, node, loc);
-  return parts === null ? null : parts.read(parts.value);
+  const absentType = lowerer.mapTypeOf(lowerer.typeOf(node));
+  const empty: IrExpr = { kind: "arrayLit", elems: [], type: arrayOf(STRING), loc };
+  const absent: IrExpr = { kind: "boolLit", value: false, type: BOOL, loc };
+  // A statically absent value inherits, but its expression (`void f()`, a
+  // call typed `undefined`, a ternary whose arms are both undefined) still
+  // runs exactly once at the member's position. Its effects ride `hasEnv`,
+  // which every caller evaluates unconditionally and before `envPairs`:
+  // `envPairs` is read only when `hasEnv` is true (spawnSync's entry-point
+  // ternary, the runtime's presence slot), so effects placed there never run.
+  const absentAfter = (value: IrExpr | null): { hasEnv: IrExpr; envPairs: IrExpr } => ({
+    hasEnv: value === null ? absent : defaultAfterUndefined(value, absent),
+    envPairs: empty,
+  });
+  if (absentType?.kind === "undefinedT" || absentType?.kind === "void") {
+    return absentAfter(lowerStaticallyUndefinedArgument(lowerer, node));
+  }
+  // A record held at the member: the pairs flatten the held value later.
+  const heldRecord = (
+    read: IrExpr,
+    record: IrRecordType | null,
+  ): { hasEnv: IrExpr; envPairs: IrExpr } => {
+    const holder = lowerer.declareHiddenLocal("%envOption", read.type);
+    return {
+      hasEnv: {
+        kind: "seqExpr",
+        stmts: [{ kind: "varDecl", localId: holder.id, init: read, loc }],
+        result: { kind: "boolLit", value: true, type: BOOL, loc },
+        type: BOOL,
+        loc,
+      },
+      envPairs: envPairsFromValue(lowerer, node, varRef(holder.id, read.type, loc), record),
+    };
+  };
+  if (absentType?.kind === "record") {
+    if (holdValue) return heldRecord(lowerer.lowerExpr(node), null);
+    return {
+      hasEnv: { kind: "boolLit", value: true, type: BOOL, loc },
+      envPairs: recordToEnvPairs(lowerer, node),
+    };
+  }
+  // The record a checked-dynamic value converts into: the one the checker
+  // type names (`Record | undefined`'s record arm), so a value the slot does
+  // not admit throws at the conversion.
+  let record: IrRecordType | null = null;
+  if (absentType?.kind === "union") {
+    const def = lowerer.unions.get(absentType.unionId);
+    if (!def) return null;
+    if (lowerer.armTag(absentType.unionId, UNDEFINED_T) < 0) return null;
+    const records = def.arms.filter((arm) => arm.kind === "record");
+    if (records.length !== 1 || def.arms.some((arm) => arm.kind === "nullT")) return null;
+    record = records[0]!;
+  } else if (absentType !== null && absentType.kind !== "dyn") {
+    return null;
+  }
+  const read = lowerer.lowerExpr(node);
+  // The lowered value may be narrower than the checker type: a JavaScript
+  // ternary over a spread lowers to a checked-dynamic value while tsc types
+  // it `Record | undefined` (#5422).
+  if (isUnitType(read.type)) {
+    // Statically absent — the option inherits, and the expression's own
+    // effects (none for a unit literal) still run, through `hasEnv`.
+    return absentAfter(read.kind === "unitLit" ? null : read);
+  }
+  if (read.type.kind === "record") {
+    if (holdValue) return heldRecord(read, record);
+    return {
+      hasEnv: { kind: "boolLit", value: true, type: BOOL, loc },
+      envPairs: envPairsFromValue(lowerer, node, read, record),
+    };
+  }
+  // The optional value the lowering produced may name a DIFFERENT union than
+  // the checker type: `{ ...process.env, X: y }` is the spread record with a
+  // field, not the declared `Record` shape. Its own arms decide, and they
+  // must be exactly the record plus the undefined arm — anything else keeps
+  // the fence.
+  const union = read.type.kind === "union" ? optionalEnvUnion(lowerer, read.type.unionId) : null;
+  if (union === null && read.type.kind !== "dyn") return null;
+  const holder = lowerer.declareHiddenLocal("%envOption", read.type);
+  const stmts: IrStmt[] = [{ kind: "varDecl", localId: holder.id, init: read, loc }];
+  const held = (): IrExpr => varRef(holder.id, read.type, loc);
+  // Presence: the union's undefined arm when the value carries one, else
+  // Node's ToBoolean over the checked-dynamic value (the same rule the
+  // dynamic `stdio[0]` member takes).
+  const present = (): IrExpr =>
+    union === null
+      ? { kind: "dynTest", test: "truthy", value: held(), type: BOOL, loc }
+      : {
+          kind: "unionIsTag",
+          unionId: union.unionId,
+          tag: union.undefinedTag,
+          negated: true,
+          value: held(),
+          type: BOOL,
+          loc,
+        };
+  // Only the present branch converts: an absent value inherits the parent
+  // environment instead of starting the child with an empty one.
+  const pairs =
+    union === null
+      ? envPairsFromValue(lowerer, node, held(), record)
+      : pairsOfRecordArm(lowerer, union, held(), loc);
+  if (pairs === null) return null;
+  return {
+    hasEnv: { kind: "seqExpr", stmts, result: present(), type: BOOL, loc },
+    envPairs: {
+      kind: "ternary",
+      cond: present(),
+      then: pairs,
+      else_: empty,
+      type: arrayOf(STRING),
+      loc,
+    },
+  };
+}
+
+/** The `Record | undefined` arms of a union an `env` value lowered to, or null
+ * when the union is any other shape. */
+function optionalEnvUnion(
+  lowerer: Lowerer,
+  unionId: string,
+): { unionId: string; undefinedTag: number; record: IrRecordType } | null {
+  const def = lowerer.unions.get(unionId);
+  if (!def || def.arms.length !== 2) return null;
+  const undefinedTag = lowerer.armTag(unionId, UNDEFINED_T);
+  const records = def.arms.filter((arm) => arm.kind === "record");
+  if (undefinedTag < 0 || records.length !== 1) return null;
+  return { unionId, undefinedTag, record: records[0]! };
+}
+
+/** The present branch's pairs for a `Record | undefined` value: narrow the
+ * record arm and flatten it, or null when the shape cannot convert. */
+function pairsOfRecordArm(
+  lowerer: Lowerer,
+  union: { unionId: string; record: IrRecordType },
+  value: IrExpr,
+  loc: SrcLoc,
+): IrExpr | null {
+  const helper = lowerer.envToPairsHelper(union.record.shapeId, loc);
+  if (helper === null) return null;
+  return {
+    kind: "call",
+    callee: helper,
+    args: [
+      {
+        kind: "unionNarrow",
+        unionId: union.unionId,
+        tag: lowerer.armTag(union.unionId, union.record),
+        value,
+        type: union.record,
+        loc,
+      },
+    ],
+    type: arrayOf(STRING),
+    loc,
+  };
 }
 
 /** True iff `node` is THE ambient `process.env` object itself (the

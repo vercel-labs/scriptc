@@ -27,6 +27,15 @@ ScrPromise *scr_promise_new(void);
  * +1 moved into the result record's value field. */
 ScrPromise *scr_atomics_wait_async_promise(void);
 
+typedef struct ScrWaitAsyncHooks {
+  ScrPromise *(*create)(void);
+  ScrPromise *(*retain)(ScrPromise *);
+  void (*release)(ScrPromise *);
+  void (*fulfill)(ScrPromise *, bool notified);
+  double (*now_ms)(void);
+} ScrWaitAsyncHooks;
+extern const ScrWaitAsyncHooks *scr_wait_async_hooks;
+
 /* The rejectionHandled owed-queue hooks (scr_async.c): main(), and the
  * library initializer, call scr_rjh_owed_install() only in a program that
  * can register a rejection listener (process.onRejectionHandled /
@@ -119,6 +128,13 @@ bool scr_fiber_native_stack(uintptr_t *low, size_t *size);
  * stack, so that record must forget the mapping when it goes away. NULL
  * until the wasm unit installs its handler. */
 extern void (*scr_wasm_stack_unmapped)(uintptr_t low);
+/* The WebAssembly unit's per-stack execution state (scr_wasm.c). The
+ * SCR_WASM_FIBER_STATE build of this unit binds the running stack's record
+ * whenever the current fiber changes: `slot` is the fiber's field for its
+ * record, NULL for the thread's main stack. The record is created on the
+ * fiber's first entry into Wasm and released with the fiber. */
+void scr_wasm_fiber_enter(void **slot);
+void scr_wasm_fiber_state_free(void *state);
 /* Spawn + run eagerly to the first suspension; returns the promise, +1. */
 ScrPromise *scr_async_spawn(void (*entry)(ScrFiber *, void *), void *argpack);
 /* The same for a module evaluation body, with SCR_MODULE_STACK instead of an

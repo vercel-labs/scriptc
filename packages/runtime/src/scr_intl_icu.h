@@ -64,6 +64,7 @@ extern __typeof__(&ubrk_next) scr_icu_ubrk_next;
 extern __typeof__(&ubrk_open) scr_icu_ubrk_open;
 extern __typeof__(&ucal_clone) scr_icu_ucal_clone;
 extern __typeof__(&ucal_close) scr_icu_ucal_close;
+extern __typeof__(&ucal_getDefaultTimeZone) scr_icu_ucal_getDefaultTimeZone;
 extern __typeof__(&ucal_openTimeZones) scr_icu_ucal_openTimeZones;
 extern __typeof__(&ucal_setGregorianChange) scr_icu_ucal_setGregorianChange;
 extern __typeof__(&ucfpos_close) scr_icu_ucfpos_close;
@@ -158,6 +159,7 @@ extern __typeof__(&udtitvfmt_formatCalendarToResult) scr_icu_udtitvfmt_formatCal
 #define ubrk_open(...) (scr_icu_ubrk_open(__VA_ARGS__))
 #define ucal_clone(...) (scr_icu_ucal_clone(__VA_ARGS__))
 #define ucal_close(...) (scr_icu_ucal_close(__VA_ARGS__))
+#define ucal_getDefaultTimeZone(...) (scr_icu_ucal_getDefaultTimeZone(__VA_ARGS__))
 #define ucal_openTimeZones(...) (scr_icu_ucal_openTimeZones(__VA_ARGS__))
 #define ucal_setGregorianChange(...) (scr_icu_ucal_setGregorianChange(__VA_ARGS__))
 #define ucfpos_close(...) (scr_icu_ucfpos_close(__VA_ARGS__))

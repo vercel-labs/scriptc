@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/process-no-warnings-deleted-at-runtime.mjs"
+ ],
+ "diags": []
+}

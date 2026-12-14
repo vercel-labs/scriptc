@@ -9,6 +9,7 @@ import { hasForeignFfiCallback } from "./ffi-callbacks.js";
 import type { NativeLinkFeatures } from "./native-link-info.js";
 import { withRequiredLinkFeatures } from "./native-link-info-core.js";
 import { youngNurseryRequested } from "./young-nursery.js";
+import { observesStacks, uncaughtValuesAreNative } from "./stack-observations.js";
 
 /** Whether a build hands the program's sources to the emitter
  * (LlvmTargetOptions.debugSources): `--optimization dev` without
@@ -114,6 +115,14 @@ export function executableLinkFeatures(
     dynAsync: features.dynAsync,
     ...(features.promiseGeneric ? { promiseGeneric: true } : {}),
     ...(features.dynTier ? { dynTier: true } : {}),
+    ...(!observesStacks(mod) &&
+    uncaughtValuesAreNative(mod) &&
+    !features.dynTier &&
+    !features.dynAsync &&
+    !features.nodeIsland &&
+    mod.workers !== true
+      ? { plainErrorHandling: true }
+      : {}),
     ...(features.streamDyn ? { streamDyn: true } : {}),
     ...(features.handleProps ? { handleProps: true } : {}),
     ...(features.childLifecycle ? { childLifecycle: true } : {}),
@@ -129,6 +138,7 @@ export function executableLinkFeatures(
     ...(features.declAdopt ? { declAdopt: true } : {}),
     ...(features.typeOrigins ? { typeOrigins: true } : {}),
     ...(features.dynForAwait ? { dynForAwait: true } : {}),
+    ...(features.dynArrayIter ? { dynArrayIter: true } : {}),
     ...(features.dynCollections ? { dynCollections: true } : {}),
     ...(features.dynIntegrityQueries ? { dynIntegrityQueries: true } : {}),
     ...(features.reflectProtoTarget ? { reflectProtoTarget: true } : {}),
@@ -141,6 +151,8 @@ export function executableLinkFeatures(
     ...(features.genBind ? { genBind: true } : {}),
     ...(features.genReceiver ? { genReceiver: true } : {}),
     ...(features.recordSourceGet ? { recordSourceGet: true } : {}),
+    ...(features.tracebacks ? { tracebacks: true } : {}),
+    ...(features.floatDigits ? { floatDigits: true } : {}),
     ...(features.arrJoinStr ? { arrJoinStr: true } : {}),
     ...(features.eventsOnceSignal ? { eventsOnceSignal: true } : {}),
     ...(features.mime ? { mime: true } : {}),
@@ -224,5 +236,27 @@ export function executableLinkFeatures(
   // unit too. ELF and Mach-O drop the unreachable caller and keep the
   // pay-for-use floor. dynInvoke requires no other unit.
   if (coff && linked.eventTarget) linked.dynInvoke = true;
+  // COFF also keeps scr_async_dyn.c's process-listener introspection
+  // functions (process.listenerCount, process.listeners and
+  // process.removeAllListeners), which call the process event registries in
+  // scr_events.c. A program that links that unit for any other reason
+  // (util.parseArgs's dynamic values select the dyn-invoke unit, a held
+  // http2 session type the async unit) keeps those functions on Windows, so
+  // the events unit must link too. ELF and Mach-O drop the unreachable
+  // callers and keep the pay-for-use floor. Every program that reaches the
+  // functions selects the events unit with them (the PROCESS_EVENT lib fns).
+  // The condition is scr_async_dyn.c's predicate in runtime-pack-matrix.mjs.
+  if (
+    coff &&
+    (linked.dynAsync === true ||
+      linked.dynInvoke === true ||
+      linked.dc === true ||
+      linked.fileHandle === true ||
+      linked.fetch === true ||
+      linked.nodeIsland === true ||
+      linked.nodeTest === true ||
+      linked.dnsResolve === true)
+  )
+    linked.events = true;
   return linked;
 }

@@ -193,6 +193,17 @@ export function lowerNestedFunctionDecl(lowerer: Lowerer, stmt: ts.FunctionDecla
   return { kind: "assign", localId: local.id, value: init, loc: locOf(stmt) };
 }
 
+/** Bind the hidden arguments slot in the function's context before its
+ * parameters lower: a default initializer runs in the function's scope and
+ * may read `arguments` (`b = arguments.length`). Its ABI position stays past
+ * the parameters; declareFunctionArguments appends it there. */
+function reserveArgumentsSlot(lowerer: Lowerer, receivesArgumentsSlot: boolean): IrLocal | null {
+  if (!receivesArgumentsSlot) return null;
+  const local = lowerer.declareHiddenLocal("%arguments", DYN);
+  lowerer.ctx.argumentsLocal = local;
+  return local;
+}
+
 /** Install the hidden arguments binding, or clone a source rest pack
  * when the body reads arguments separately. Never alias those two arrays. */
 function declareFunctionArguments(
@@ -202,12 +213,11 @@ function declareFunctionArguments(
   params: IrParam[],
   prologue: IrStmt[],
   loc: SrcLoc,
-  receivesArgumentsSlot: boolean,
+  argumentsSlot: IrLocal | null,
 ): void {
-  if (receivesArgumentsSlot) {
-    const local = lowerer.declareHiddenLocal("%arguments", DYN);
-    params.push({ localId: local.id, name: "%arguments", type: DYN });
-    lowerer.ctx.argumentsLocal = local;
+  if (argumentsSlot !== null) {
+    params.push({ localId: argumentsSlot.id, name: "%arguments", type: DYN });
+    lowerer.ctx.argumentsLocal = argumentsSlot;
   }
   if (
     !ts.isArrowFunction(node) &&
@@ -569,6 +579,13 @@ export function lowerLambda(
       !ts.isArrowFunction(node)
         ? declareCallReceiver(lowerer, node, isGenerator)
         : null;
+    const argumentsSlot = reserveArgumentsSlot(
+      lowerer,
+      // The hidden slot is the last shape: a checked-dynamic rest pack
+      // belongs to the parameters themselves, while an `arguments` shape is
+      // appended past them (a typed rest array included).
+      shapes[shapes.length - 1]?.mode === "arguments",
+    );
     const { params, prologue } = lowerer.declareParams(
       node.parameters.nodes,
       adoption?.shapes ?? shapes,
@@ -586,18 +603,7 @@ export function lowerLambda(
     if (receiver) prologue.unshift(receiver);
     if (ts.isFunctionExpression(node) && lowerer.typedArgumentsLambdas.has(node))
       declareTypedArguments(lowerer, node, shapes, params, prologue);
-    declareFunctionArguments(
-      lowerer,
-      node,
-      shapes,
-      params,
-      prologue,
-      loc,
-      // The hidden slot is the last shape: a checked-dynamic rest pack
-      // belongs to the parameters themselves, while an `arguments` shape is
-      // appended past them (a typed rest array included).
-      shapes[shapes.length - 1]?.mode === "arguments",
-    );
+    declareFunctionArguments(lowerer, node, shapes, params, prologue, loc, argumentsSlot);
     // An async arrow a field initializer calls on the spot is where a
     // membership test inside it can land on either side of a suspension:
     // the fields defined after the initializer exist only once the
@@ -930,7 +936,25 @@ export function lowerFunction(lowerer: Lowerer, decl: ts.FunctionDeclaration): I
       decl.parameters.nodes.some(isThisParameter) || isJsSourceFile(ts.getSourceFileOfNode(decl))
         ? declareCallReceiver(lowerer, decl, sig.generator !== undefined)
         : null;
+    // A slot past those the parameters bind: an `arguments` shape is only
+    // ever appended past them (a tuple rest binds one per position, `[]`
+    // none), and a trailing dynRest shape is that slot exactly when the
+    // declaration names no parameter at all (appendArgumentsParameter).
+    const lastShape = sig.params[sig.params.length - 1];
+    const argumentsSlot = reserveArgumentsSlot(
+      lowerer,
+      lastShape?.mode === "arguments" ||
+        (lastShape?.mode === "dynRest" && decl.parameters.nodes.length === 0),
+    );
     const { params, prologue } = lowerer.declareParams(decl.parameters.nodes, sig.params);
+    const unboundSlot =
+      sig.params.length > params.length &&
+      (lastShape!.mode === "dynRest" || lastShape!.mode === "arguments");
+    if ((argumentsSlot !== null) !== unboundSlot) {
+      throw new InternalCompilerError(
+        "lowerer bug: the hidden arguments slot disagrees with the parameters' bound shapes",
+      );
+    }
     if (receiver) prologue.unshift(receiver);
     prologue.unshift(...argumentCount);
     declareFunctionArguments(
@@ -940,11 +964,7 @@ export function lowerFunction(lowerer: Lowerer, decl: ts.FunctionDeclaration): I
       params,
       prologue,
       locOf(decl),
-      // A slot past those the parameters bound (a tuple rest binds one per
-      // position, `[]` none).
-      sig.params.length > params.length &&
-        (sig.params[sig.params.length - 1]!.mode === "dynRest" ||
-          sig.params[sig.params.length - 1]!.mode === "arguments"),
+      argumentsSlot,
     );
     const bodyBlock = blockBodyOf(decl);
     if (!bodyBlock) {

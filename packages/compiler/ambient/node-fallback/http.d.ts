@@ -17,6 +17,9 @@
 declare module "http" {
   import { Server as NetServer, Socket } from "net";
   export const METHODS: string[];
+  export const WebSocket: typeof globalThis.WebSocket;
+  export const CloseEvent: typeof globalThis.CloseEvent;
+  export const MessageEvent: typeof globalThis.MessageEvent;
   export const STATUS_CODES: { [status: number]: string | undefined };
   export const maxHeaderSize: number;
   /* Node 24: turn on the module's environment proxy for the default agent.

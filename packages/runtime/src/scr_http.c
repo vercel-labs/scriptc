@@ -11437,6 +11437,13 @@ static ScrHttpClientReq *scr_http_request_impl(ScrStr *host /*borrowed*/, double
     ScrStr *dial = scr_net_blocking_lookup(host);
     c->sock = scr_net_connect(port, dial, NULL);
     scr_str_release(dial);
+    if (c->sock == NULL) {
+      /* The dial refused the port with its exception pending (Node's
+       * validatePort runs before any socket exists); the half-built
+       * request releases and the throw reaches the caller. */
+      scr_http_client_release(c);
+      return NULL;
+    }
   }
   ScrHttpConn *conn = calloc(1, sizeof *conn);
   if (!conn) scr_http_oom();

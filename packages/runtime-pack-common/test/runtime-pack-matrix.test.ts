@@ -110,6 +110,29 @@ test("a process stream held as a value selects the island build that shares its 
   });
 });
 
+test("WebAssembly selects the async build that binds per-stack wasm state", () => {
+  // A program that compiles WebAssembly links the build whose fiber switches
+  // bind the wasm unit's per-stack execution state (its trap entries,
+  // externref keeps and stack limit); each build above gets its wasm twin, so
+  // islands and the reject-dynamic build keep carrying their defines. A
+  // program without WebAssembly keeps its object, byte for byte.
+  const plain = { webStreams: false, nodeIsland: false, workers: false };
+  expect(selected("scr_async.c", { ...plain, wasm: true }).defines).toEqual([
+    "SCR_WASM_FIBER_STATE",
+  ]);
+  expect(selected("scr_async.c", { ...plain, wasm: true, nodeIsland: true }).defines).toEqual([
+    "SCR_NODE_ISLANDS",
+    "SCR_WASM_FIBER_STATE",
+  ]);
+  expect(selected("scr_async.c", { ...plain, wasm: true, promiseRejectDyn: true }).defines).toEqual(
+    ["SCR_PROMISE_REJECT_DYN", "SCR_WASM_FIBER_STATE"],
+  );
+  expect(selected("scr_async.c", { ...plain, wasm: false })).toMatchObject({
+    id: "default",
+    defines: [],
+  });
+});
+
 test("web streams select no async build of their own: every build has native reactions", () => {
   expect(
     selected("scr_async.c", { webStreams: true, nodeIsland: true, workers: false }).defines,

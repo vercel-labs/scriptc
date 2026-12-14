@@ -56,6 +56,51 @@ console.log(held < setHeld(), held);
   expectBefore(ll, /load double, ptr @sc_g_e_held/, /call ptr @sc_f_setHeld\(\)/);
 });
 
+// A compound read only reads, but the bigint side still writes what it reads:
+// `held + 1` must be evaluated before the call, not after it.
+test("a compound number read the bigint side may write is evaluated first", async () => {
+  const ll = await emit(`let held = 1;
+function setHeld(): bigint {
+  held = 100;
+  return 5n;
+}
+console.log(held + 1 < setHeld(), held * 2 - 1 >= setHeld(), held);
+`);
+  const body = initBody(ll);
+  const loads = [...body.matchAll(/load double, ptr @sc_g_e_held/g)].map((m) => m.index);
+  const calls = [...body.matchAll(/call ptr @sc_f_setHeld\(\)/g)].map((m) => m.index);
+  expect(calls.length, "both comparisons call the bigint side").toBe(2);
+  expect(loads.length, "both compound reads load the number").toBeGreaterThanOrEqual(2);
+  expect(loads[0]!).toBeLessThan(calls[0]!);
+  expect(loads[1]!).toBeLessThan(calls[1]!);
+});
+
+// The same through a field read inside the compound operand.
+test("a compound number field read the bigint side may write is evaluated first", async () => {
+  const ll = await emit(`const box = { n: 2 };
+function setField(): bigint {
+  box.n = 900;
+  return 5n;
+}
+console.log(box.n + 1 < setField(), box.n);
+`);
+  expectBefore(ll, /load double, ptr %t\d+/, /call ptr @sc_f_setField\(\)/);
+});
+
+// A compound number operand with its own effects runs before a bigint operand
+// that only reads.
+test("a compound number operand with effects runs before a reading bigint", async () => {
+  const ll = await emit(`let ticks = 0;
+function tick(): number {
+  ticks = ticks + 1;
+  return ticks;
+}
+const five = 5n;
+console.log(tick() + 1 < five);
+`);
+  expectBefore(ll, /call double @sc_f_tick\(\)/, /call ptr @scr_bigint_retain_v\(/);
+});
+
 test("a number field the bigint side may write is read first", async () => {
   const ll = await emit(`const box = { n: 2 };
 function setField(): bigint {

@@ -47,6 +47,32 @@ function setField(): bigint {
 }
 console.log("write-field", box.n < setField(), box.n);
 
+// A compound number read is evaluated before the BigInt operand too, so the
+// comparison sees the value Node reads rather than one the call just wrote.
+held = 1;
+console.log("compound-var", held + 1 < setHeld(), held);
+held = 1;
+console.log("compound-var-gte", held + 1 >= setHeld(), held);
+console.log("compound-field", box.n + 1 < setField(), box.n);
+
+// The held value keeps its fraction; nothing narrows it on the way.
+let fraction = 1.5;
+function setFraction(): bigint {
+  fraction = 100.5;
+  return 2n;
+}
+console.log("compound-fraction", fraction + 0.25 < setFraction(), fraction);
+
+// A compound number operand whose own evaluation calls out stays first even
+// when the BigInt side only reads.
+let ticks = 0;
+function tick(): number {
+  ticks = ticks + 1;
+  return ticks;
+}
+const five = 5n;
+console.log("compound-call", tick() + 1 < five, tick() + 1 <= five, ticks);
+
 // A number read whose own evaluation is a call stays first even when the
 // BigInt side only reads.
 const reads: number[] = [7, 8];

@@ -3144,20 +3144,20 @@ export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr
       const big = leftBig ? left : right;
       // `bigint.cmpNumber` takes the bigint operand first, so the number
       // operand of `number <op> bigint` would otherwise be evaluated after
-      // the right one. The left operand is held in a hidden local first when
-      // it cannot be repeated for free, or when it only reads and the right
-      // operand may write what it reads. A pure pair keeps its place and
-      // costs nothing.
+      // the right one. JavaScript reads both operands left to right, so the
+      // number operand is held in a hidden local ahead of the call whenever
+      // either side does more than read: a read the bigint side may write
+      // (`held + 1 < setHeld()`, `box.n < setField()`), or a number operand
+      // whose own evaluation has effects (a call, an assignment). A pair that
+      // only reads keeps its place and costs nothing.
       const prefix: IrStmt[] = [];
       const holdNumberOperand = (operand: IrExpr): IrExpr => {
         const tmp = lowerer.declareHiddenLocal("%bignum", F64);
         prefix.push({ kind: "varDecl", localId: tmp.id, init: operand, loc });
         return { kind: "varRef", localId: tmp.id, type: F64, loc };
       };
-      const leftReadsOnly = isSafeToRepeat(left);
-      const holdLeft =
-        !leftBig && (leftReadsOnly ? !isReadOnlyEvaluation(right) : !isSafeToDiscard(left));
-      const num = leftBig ? right : holdLeft ? holdNumberOperand(left) : left;
+      const readsOnly = isReadOnlyEvaluation(left) && isReadOnlyEvaluation(right);
+      const num = leftBig ? right : readsOnly ? left : holdNumberOperand(left);
       const cmp: IrExpr = {
         kind: "libCall",
         fn: "bigint.cmpNumber",

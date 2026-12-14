@@ -10133,6 +10133,13 @@ static ScrStream *scr_stream_boxed(const ScrDyn *value) {
   return NULL;
 }
 
+/* The native stream behind a checked-dynamic value (+1), whichever side it
+ * has: a stream handle or a boxed stream, NULL for any other value. */
+ScrStream *scr_stream_native_of_dyn(const ScrDyn *value) {
+  ScrStream *s = scr_stream_of_handle(value);
+  return s ? s : scr_stream_boxed(value);
+}
+
 /* The native readable stream behind a checked-dynamic value (+1): a
  * boxed stream or a Cipheriv/Decipheriv handle's Transform, or NULL. */
 ScrStream *scr_stream_native_readable_of_dyn(const ScrDyn *value) {

@@ -1359,6 +1359,8 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "fsp.realpath": "scr_fsp_realpath",
   "fsp.lstat": "scr_fsp_lstat",
   "fs.opendirSync": "scr_fs_opendir",
+  "fs.streamIs": "scr_fs_stream_is",
+  "fs.streamIsDyn": "scr_fs_stream_is_dyn",
   "fs.createReadStream": "scr_fs_read_stream_new",
   "fs.createWriteStream": "scr_fs_write_stream_new",
   "fs.createReadStreamSignal": "scr_fs_read_stream_new",

@@ -446,6 +446,8 @@ const STREAM_LIB_FNS: ReadonlySet<IrLibFn> = new Set([
   "fileHandle.createReadStreamSignal",
   "fileHandle.createWriteStream",
   "fileHandle.createWriteStreamSignal",
+  "fs.streamIs",
+  "fs.streamIsDyn",
   "fs.createReadStream",
   "fs.createReadStreamSignal",
   "fs.createWriteStream",

@@ -6989,7 +6989,7 @@ void scr_fs_close(double fd) {
  * state, no exceptions. Each answers its result, or -errno. A negative
  * position reads or writes at the current file offset. */
 int scr_fs_raw_open(const char *path, int flags, int mode) {
-  int fd = open(path, flags | O_BINARY, (mode_t)mode);
+  int fd = open(path, flags | O_BINARY | SCR_FS_OPEN_NOINHERIT, (mode_t)mode);
   return fd < 0 ? -errno : fd;
 }
 

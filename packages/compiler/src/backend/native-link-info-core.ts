@@ -243,6 +243,8 @@ export interface NativeLinkFeatures {
    * program, including one that only casts records, so a cast alone keeps
    * its runtime objects byte for byte. */
   recordSourceGet?: boolean;
+  /** Captured stack frames (scr_traceback.c): external IR only. */
+  tracebacks?: boolean;
   /** Decimal digit forms for float formatting (scr_float_digits.c):
    * external IR only. */
   floatDigits?: boolean;

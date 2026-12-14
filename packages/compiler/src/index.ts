@@ -1042,6 +1042,7 @@ async function compileExecutableNative(
     ...(features.genBind ? { genBind: true } : {}),
     ...(features.genReceiver ? { genReceiver: true } : {}),
     ...(features.recordSourceGet ? { recordSourceGet: true } : {}),
+    ...(features.tracebacks ? { tracebacks: true } : {}),
     ...(features.floatDigits ? { floatDigits: true } : {}),
     ...(features.arrJoinStr ? { arrJoinStr: true } : {}),
     ...(features.eventsOnceSignal ? { eventsOnceSignal: true } : {}),
@@ -2881,6 +2882,7 @@ function libraryNativeFeatures(mod: IrModule, backend: "llvm"): EarlyLibraryNati
   // scr_js_wrapper_to_object.
   out.primitiveWrapper = features.primitiveWrapper;
   if (features.recordSourceGet) out.recordSourceGet = true;
+  if (features.tracebacks) out.tracebacks = true;
   if (features.floatDigits) out.floatDigits = true;
   if (features.arrJoinStr) out.arrJoinStr = true;
   if (features.dynBuffer) out.dynBuffer = true;

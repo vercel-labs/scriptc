@@ -2346,6 +2346,10 @@ const RUNTIME_FEATURE_RULES = {
    * A program without the read records none: its generators take no
    * dynamic value. */
   genReceiver: rule({ fns: ["dyn.generatorThis"] }),
+  /** Captured stack frames for producer entry wrappers (scr_traceback.c):
+   * the traceback.capture call. Absent for every TypeScript program, whose
+   * stacks arrive through Error.stack and util.getCallSites. */
+  tracebacks: rule({ prefixes: ["traceback."] }),
   /** Decimal digit forms for Go/Python float formatting
    * (scr_float_digits.c): the four num.* digit calls. Absent for every
    * TypeScript program, which formats through num.toFixed/toExponential. */
@@ -3362,6 +3366,7 @@ function noRuntimeFeatures(): RuntimeFeatures {
     dynBuffer: false,
     dynBufferMembers: false,
     genReceiver: false,
+    tracebacks: false,
     floatDigits: false,
     bufferPrototypeObject: false,
     inspectFunctionValue: false,

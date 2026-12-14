@@ -2072,6 +2072,13 @@ jobs:
             "$RUNNER_TEMP/scriptc-compiler-$(node -p "require('./packages/compiler/package.json').version").tgz" \
             "$RUNNER_TEMP/scriptc-cli-darwin-arm64-$(node -p "require('./packages/cli-darwin-arm64/package.json').version").tgz" \
             "$RUNNER_TEMP/scriptc-$(node -p "require('./packages/cli/package.json').version").tgz"
+          # The first use goes through the package's Node launcher, which
+          # materializes the native compiler from the platform package and
+          # points the bin entry at it (the package declares no install
+          # scripts: npm 12, pnpm and bun block dependency install scripts).
+          # That first run needs node on PATH; every later run must not, which
+          # is what the PATH="" lines below prove.
+          "$PREFIX/node_modules/.bin/scriptc" --version
           PATH="" "$PREFIX/node_modules/.bin/scriptc" build tests/corpus/001-hello.ts \
             --emit=obj -o "$RUNNER_TEMP/installed.o"
           file "$RUNNER_TEMP/installed.o" | grep 'Mach-O 64-bit object arm64'

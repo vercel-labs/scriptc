@@ -8,9 +8,9 @@ export const wasmSignatures = defineLibFnSignatures({
    * compile and instantiate over bytes settle on a later loop turn;
    * instantiate over a Module settles now, as in Node. `wasm.is` answers
    * instanceof for Module, Instance, Memory, Table and Global (kinds 0-4),
-   * CompileError, LinkError and RuntimeError (5-7), and Tag and Exception
-   * (8-9); `wasm.errorNew` constructs one of the error classes (kind 5-7,
-   * message, options). */
+   * CompileError, LinkError, RuntimeError and SuspendError (5-8), and
+   * Suspending (9), and Tag and Exception (10-11); `wasm.errorNew`
+   * constructs one of the error classes (kind 5-8, message, options). */
   "wasm.compile": { argTypes: [DYN], result: { kind: "promise", inner: DYN } },
   "wasm.validate": { argTypes: [DYN], result: BOOL },
   "wasm.instantiate": { argTypes: [DYN, DYN], result: { kind: "promise", inner: DYN } },
@@ -22,8 +22,9 @@ export const wasmSignatures = defineLibFnSignatures({
    * Global(descriptor, value) (an undefined value is the type's default),
    * Tag(descriptor) and Exception(tag, values, options); `wasm.newRefusal`
    * answers the function value a call to Module, Instance, Memory, Table,
-   * Global, Tag or Exception (kinds 0-6) without new reaches, which throws
-   * Node's TypeError once the call has evaluated its arguments. */
+   * Global, Tag, Exception or Suspending (kinds 0-7) without new reaches,
+   * which throws Node's TypeError once the call has evaluated its
+   * arguments. */
   "wasm.memoryNew": { argTypes: [DYN], result: DYN },
   "wasm.tableNew": { argTypes: [DYN, DYN], result: DYN },
   "wasm.globalNew": { argTypes: [DYN, DYN], result: DYN },
@@ -39,6 +40,14 @@ export const wasmSignatures = defineLibFnSignatures({
   /** `v.valueOf()` on a WebAssembly-typed receiver: a Global's value,
    * dyn.valueOf's answer for anything else. */
   "wasm.valueOf": { argTypes: [DYN], result: DYN },
+  /** new WebAssembly.Suspending(fn): a value that marks an import as
+   * suspending; WebAssembly.promising(export): an async function over a
+   * WebAssembly export. */
+  "wasm.suspendingNew": { argTypes: [DYN], result: DYN },
+  "wasm.promising": { argTypes: [DYN], result: DYN },
+  /** `new WebAssembly.promising(fn)`: its argument evaluates, then the call
+   * throws Node's "not a constructor" TypeError. */
+  "wasm.notConstructor": { argTypes: [DYN], result: DYN },
   /** WebAssembly.compile (0), instantiate (1) and validate (2) as function
    * values, and the namespace object holding them. */
   "wasm.function": { argTypes: [F64], result: DYN },

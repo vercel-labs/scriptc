@@ -98,6 +98,7 @@ const READS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   "dyn.in",
   "dyn.arrLen",
   "dyn.typeof",
+  "js.typeof",
   "dyn.objectTag",
   // Keys alone.
   "dyn.forInKeyStrings",
@@ -153,6 +154,10 @@ const ITERATES: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   "dyn.iteratorStepDone",
   "dyn.iteratorResult",
   "dyn.iteratorCanStep",
+  "dyn.arrayIterFast",
+  "dyn.arrayIterResume",
+  "dyn.arrayIterAt",
+  "dyn.arrayIterDone",
 ]);
 
 /** Library calls that store their third argument into a member of their

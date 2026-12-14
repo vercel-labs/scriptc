@@ -905,6 +905,34 @@ function cleanupForValue(
   return out;
 }
 
+/** Whether the module's own `export { … }` clause (one with no `from`) lists
+ * `symbol` under any name: Node leaves a top-level `using` binding that such a
+ * clause exports out of the module's disposal, so it lowers as a plain
+ * declaration (an `export default first` still disposes it). */
+function namedExportsBinding(
+  sf: ts.SourceFile,
+  checker: ts.TypeChecker,
+  symbol: ts.Symbol,
+): boolean {
+  for (const stmt of sf.statements.nodes) {
+    if (!ts.isExportDeclaration(stmt) || stmt.isTypeOnly || stmt.moduleSpecifier !== undefined)
+      continue;
+    const clause = stmt.exportClause;
+    if (clause === undefined || !ts.isNamedExports(clause)) continue;
+    for (const element of clause.elements.nodes) {
+      if (element.isTypeOnly) continue;
+      const exported = checker.getSymbolAtLocation(element.propertyName ?? element.name);
+      if (exported === undefined) continue;
+      const target =
+        (exported.flags & ts.SymbolFlags.Alias) !== 0
+          ? checker.getAliasedSymbol(exported)
+          : exported;
+      if (target === symbol) return true;
+    }
+  }
+  return false;
+}
+
 function lowerUsingStatement(lowerer: Lowerer, stmt: ts.VariableStatement): UsingRegistration[] {
   if (ts.isCaseClause(stmt.parent) || ts.isDefaultClause(stmt.parent)) {
     lowerer.unsupported(
@@ -931,6 +959,10 @@ function lowerUsingStatement(lowerer: Lowerer, stmt: ts.VariableStatement): Usin
       throw new InternalCompilerError("lowerer bug: using declaration emitted no acquisition");
     const symbol = lowerer.checker.getSymbolAtLocation(decl.name);
     if (!symbol) throw new InternalCompilerError("lowerer bug: using declaration has no symbol");
+    if (ts.isSourceFile(stmt.parent) && namedExportsBinding(stmt.parent, lowerer.checker, symbol)) {
+      registrations.push({ acquire: [acquire], cleanup: [], loc: locOf(decl) });
+      continue;
+    }
     const binding =
       lowerer.bindingIn(lowerer.ctx, symbol) ?? lowerer.globalsBySymbol.get(symbol) ?? null;
     if (!binding)
@@ -949,7 +981,8 @@ function lowerUsingStatement(lowerer: Lowerer, stmt: ts.VariableStatement): Usin
  * elide when the whole statement fences (see the catch path below). */
 function pureAnnotatedDeadConst(stmt: ts.Statement, sf: ts.SourceFile): boolean {
   if (!ts.isVariableStatement(stmt) || !ts.isSourceFile(stmt.parent)) return false;
-  if ((stmt.declarationList.flags & ts.NodeFlags.Const) === 0) return false;
+  const flags = stmt.declarationList.flags;
+  if ((flags & ts.NodeFlags.Const) === 0 || (flags & ts.NodeFlags.Using) !== 0) return false;
   const decls = stmt.declarationList.declarations.nodes;
   if (decls.length === 0) return false;
   return decls.every((d) => {

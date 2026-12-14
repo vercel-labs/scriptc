@@ -5311,7 +5311,7 @@ function nodeEsmSyntaxMarker7(sf: ts.SourceFile): ts.Node | null {
     }
     if (
       ts.isVariableStatement(stmt) &&
-      (stmt.declarationList.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) !== 0
+      (stmt.declarationList.flags & ts.NodeFlags.BlockScoped) !== 0
     ) {
       for (const decl of stmt.declarationList.declarations.nodes) {
         const hit = bindingDeclaresCjsWrapper7(decl.name);
@@ -7303,8 +7303,7 @@ function computeCycleEarlyBindings7(
             ts.ModifierFlags.Ambient) ===
             0
         ) {
-          const lexical =
-            (stmt.declarationList.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) !== 0;
+          const lexical = (stmt.declarationList.flags & ts.NodeFlags.BlockScoped) !== 0;
           for (const d of stmt.declarationList.declarations.nodes) {
             for (const name of boundNames7(d.name)) {
               declared.push({ name, kind: lexical ? "lexical" : "var" });
@@ -7825,7 +7824,7 @@ function moduleEarlyBindingsOf7(
       candidates.push({ name: stmt.name, index, start: ts.tokenStartOfNode(stmt), cls: stmt });
       candidateNames.add(stmt.name.text);
     } else if (ts.isVariableStatement(stmt)) {
-      const lexical = (stmt.declarationList.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) !== 0;
+      const lexical = (stmt.declarationList.flags & ts.NodeFlags.BlockScoped) !== 0;
       for (const d of stmt.declarationList.declarations.nodes) {
         if (ts.isIdentifier(d.name) && d.initializer !== undefined) {
           const units: ts.Node[] = [];

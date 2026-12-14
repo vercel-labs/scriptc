@@ -3365,7 +3365,6 @@ export function collectGlobals(
     )
       continue;
     const list = stmt.declarationList;
-    if ((list.flags & ts.NodeFlags.Using) !== 0) continue; // fenced at the statement lowering
     // An EXPORTED member of a function+namespace merge has no module global:
     // its storage is the merged function's own-property table, written at
     // the statement's position (lower-fundule.ts).
@@ -5501,6 +5500,7 @@ export function lowerFileInit(
         lowerer,
         stmt,
         deferred ? [deferred] : lowerer.lowerStmts([stmt], stmtUsingMarkers),
+        stmtUsingMarkers,
       );
       // Mixin instantiations created while THIS statement lowered (a class
       // expression's heritage is such a call) evaluate at this statement,

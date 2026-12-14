@@ -7644,7 +7644,7 @@ export class LlEmitter {
         else {
           const cell = this.B.tmp();
           this.B.line(`${cell} = inttoptr i64 ${slotv!} to ptr`);
-          const ty = acc === "bool" ? "i1" : "double";
+          const ty = acc === "bool" ? "i1" : acc === "i64" ? "i64" : "double";
           this.declare(
             `declare void @scr_arr_set_${acc}(ptr, double, ${acc === "bool" ? "i1 zeroext" : ty})`,
           );

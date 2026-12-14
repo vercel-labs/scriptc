@@ -33,8 +33,22 @@ test.each(readdirSync(goldenDir).filter((name) => name.endsWith(".json")))(
     // Every native-integer function's return path is typed: an unwind dummy
     // is an i64, never a pointer.
     expect(llvm).not.toContain("ret ptr null");
+    // A native-integer array cell is written through the i64 accessor,
+    // whose value parameter is an i64: a double one would mismatch the
+    // runtime's signature and the value's own type.
+    expect(llvm).not.toContain("scr_arr_set_i64(ptr, double, double)");
   },
 );
+
+test("a forward-captured i64 binding's reassignment stores through the i64 cell", () => {
+  const parsed = parseIrEnvelope(readFileSync(goldenDir + "ints-tdz.ir.json"));
+  if (!parsed.ok) throw new Error(JSON.stringify(parsed.failures, null, 2));
+  const llvm = emitLlvmModule(parsed.envelope.module);
+  expect(llvm).toContain("declare void @scr_arr_set_i64(ptr, double, i64)");
+  // The reassigned value is a register, not a literal: its type is the
+  // argument's, so a double parameter made the module invalid LLVM.
+  expect(llvm).toMatch(/call void @scr_arr_set_i64\(ptr %\w+, double 0[^,]*, i64 %\w+\)/);
+});
 
 test.each(readdirSync(negativeDir).filter((name) => name.endsWith(".json")))(
   "the native-integer negative %s is refused as a semantic error",

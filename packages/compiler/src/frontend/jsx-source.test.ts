@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import ts5 from "typescript5";
-import { afterAll, afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import {
   jsxEmitPlan,
   decodeEntities,
@@ -613,5 +613,55 @@ describe("lowerJsx type helpers", () => {
     ).text;
     expect(text).toContain(`type __jsx_partial<T> = { [K in keyof T]?: T[K] };`);
     expect(text).not.toContain("__jsx_props");
+  });
+
+  /** A file of `components` elements, each with a callback slot whose
+   * context names a discriminants alias of its own component, as many
+   * components with union props types do; with the identifiers in `taken`
+   * declared first. */
+  const discriminantsFile = (
+    components: number,
+    taken: readonly string[] = [],
+  ): { text: string; probes: number } => {
+    const lines = taken.map((name) => `const ${name} = 0;`);
+    for (let i = 0; i < components; i++)
+      lines.push(`export const use${i} = <button onClick={(e) => e} />;`);
+    const source = `${lines.join("\n")}\n`;
+    const sf = parseSourceFile("/case.tsx", source, "tsx");
+    const plan = jsxEmitPlan({ jsx: "react-jsx" }, jsxPragmas(""));
+    const arms = new Map<ts.Node, object>();
+    const has = vi.spyOn(Set.prototype, "has");
+    try {
+      const text = lowerJsx(sf, plan, (expression, helpers) => {
+        if (!jsxSlotNeedsContext(expression)) return undefined;
+        let props = arms.get(expression);
+        if (props === undefined) arms.set(expression, (props = {}));
+        return `${helpers.arm()}<P, ${helpers.discriminants(props, props, "{ k: undefined }")}>`;
+      }).text;
+      return { text, probes: has.mock.calls.length };
+    } finally {
+      has.mockRestore();
+    }
+  };
+
+  it("names each component's discriminants alias apart, past names the file uses", () => {
+    const { text } = discriminantsFile(4, ["__jsx_discriminants", "__jsx_discriminants_2"]);
+    expect(text.match(/type __jsx_discriminants\w* =/g)).toEqual([
+      "type __jsx_discriminants_1 =",
+      "type __jsx_discriminants_3 =",
+      "type __jsx_discriminants_4 =",
+      "type __jsx_discriminants_5 =",
+    ]);
+  });
+
+  it("takes linear work to name the discriminants aliases of many components", () => {
+    const few = discriminantsFile(50);
+    const many = discriminantsFile(2000);
+    expect(many.text.match(/type __jsx_discriminants\w* =/g)).toHaveLength(2000);
+    expect(many.text).toContain("type __jsx_discriminants_1999 = { k: undefined };");
+    // Each name is found in a bounded number of set lookups: a search that
+    // restarted at the first suffix for every component would take about
+    // 2000 * 2000 / 2 lookups, far past 40 times the work of 50 components.
+    expect(many.probes / few.probes).toBeLessThan((2000 / 50) * 2);
   });
 });

@@ -534,11 +534,19 @@ class JsxRewriter {
       visit(this.sf);
       this.names = names;
     }
-    let name = base;
-    for (let i = 1; this.names.has(name); i++) name = `${base}_${i}`;
+    // The names only grow, so every suffix below the one a base last took is
+    // still taken: the search resumes there, and a file that asks for one
+    // base per site (a discriminants alias per component) probes each
+    // suffix once rather than once per site.
+    let i = this.nextSuffix.get(base) ?? 0;
+    let name = i === 0 ? base : `${base}_${i}`;
+    while (this.names.has(name)) name = `${base}_${++i}`;
+    this.nextSuffix.set(base, i + 1);
     this.names.add(name);
     return name;
   }
+  /** The suffix each base's next unique name starts its search at. */
+  private readonly nextSuffix = new Map<string, number>();
 
   /** Where the runtime imports go: after the leading "use strict"-style
    * directives, else before the first statement, so the inserted text shares

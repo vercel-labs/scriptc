@@ -1191,13 +1191,17 @@ export function arrayClassSpeciesFn(lowerer: Lowerer, info: ClassInfo): IrFuncti
     ),
     loc,
   });
+  // The no-argument form has no compiled form when the constructor's length
+  // parameter is required: it cannot take the `undefined` a call without
+  // arguments passes. The branch throws, and the throw is returned as the
+  // species result's type, so the function's end is unreachable.
   const unsupported: IrStmt = {
-    kind: "exprStmt",
-    expr: nodeThrowExpr(
+    kind: "return",
+    value: nodeThrowExpr(
       1,
       "",
       `constructing ${info.def.jsName ?? info.def.name} without arguments is not supported yet`,
-      DYN,
+      arrT,
       loc,
     ),
     loc,

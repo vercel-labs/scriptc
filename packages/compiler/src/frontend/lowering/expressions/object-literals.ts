@@ -378,9 +378,19 @@ export function lowerDynObjectLiteral(
   let fields: { key: IrExpr; value: IrExpr }[] = [];
   let acc: IrExpr | null = null;
   let hasAccessors = false;
+  /** The literal carries a `__proto__` property, so its [[Prototype]] is the
+   * one the literal installs and may have a setter for a key a later field
+   * names. */
+  let hasPrototype = false;
   const flushFields = (): void => {
     if (fields.length === 0) return;
-    if (hasAccessors) {
+    // Object literal PropertyDefinitionEvaluation defines its data properties
+    // (CreateDataPropertyOrThrow), never assigns them ([[Set]]), so a setter
+    // or a non-writable inherited data property the literal's own prototype
+    // installs must not see these fields. Once a prototype or an accessor is
+    // in play, buffered fields are defined; without either, the plain chunk
+    // assignment is the same thing and one call cheaper.
+    if (hasAccessors || hasPrototype) {
       for (const field of fields) {
         const descriptor: IrExpr = {
           kind: "dynObjLit",
@@ -424,6 +434,7 @@ export function lowerDynObjectLiteral(
       prop.name.text === "__proto__"
     ) {
       flushFields();
+      hasPrototype = true;
       acc ??= { kind: "dynObjLit", fields: [], type: DYN, loc };
       const value = lowerer.lowerExprExpecting(prop.initializer, DYN);
       // B.3.1: a null value sets the prototype; an object or function does
@@ -898,9 +909,6 @@ function literalUnionArmOf(
   return recordArms.find((a) => a.shapeId === only) ?? null;
 }
 
-/** Object spread treats nullish sources as empty. Preserve evaluation once,
- * then turn `Record<K, V> | undefined` into either that record or a fresh
- * empty record of the same represented shape. */
 /** `{ ...unknownValue }` into a pure index-signature record (headers
  * forwarded from an untyped parameter): Node copies the source's own
  * enumerable keys in order, and spreads nothing for null, undefined,
@@ -969,6 +977,48 @@ function dynIndexSpreadSource(
   };
 }
 
+/** A spread source that may hold a declared record or nothing
+ * (`Row | undefined`, from `Array.prototype.find` and the like): the merge
+ * helper takes the union itself and writes the record's keys only when the
+ * value holds the record, so CopyDataProperties' nullish rule holds without
+ * a value of `Row`'s shape built from no fields. Null for a record arm with
+ * no declared field (an empty record of that shape IS such a value, and
+ * lowerOptionalIndexSpreadSource builds it) and for every other source. */
+function optionalRecordSpreadSource(
+  lowerer: Lowerer,
+  source: IrExpr,
+): {
+  value: IrExpr;
+  shapeId: string;
+  unionId: string;
+  recordTag: number;
+  undefinedTag: number;
+} | null {
+  if (source.type.kind !== "union") return null;
+  const def = lowerer.unions.get(source.type.unionId);
+  if (!def || def.arms.length !== 2) return null;
+  const undefinedTag = def.arms.findIndex((arm) => arm.kind === "undefinedT");
+  const recordTag = def.arms.findIndex((arm) => arm.kind === "record");
+  if (undefinedTag < 0 || recordTag < 0) return null;
+  const recordType = def.arms[recordTag]!;
+  if (recordType.kind !== "record") return null;
+  const recordShape = lowerer.shapes.get(recordType.shapeId);
+  if (recordShape === undefined || recordShape.tuple || recordShape.fields.length === 0)
+    return null;
+  return {
+    value: source,
+    shapeId: recordType.shapeId,
+    unionId: source.type.unionId,
+    recordTag,
+    undefinedTag,
+  };
+}
+
+/** Object spread treats nullish sources as empty. Preserve evaluation once,
+ * then turn `Record<K, V> | undefined` into either that record or a fresh
+ * empty record of the same represented shape. Only a source shape with no
+ * declared field has such an empty value: a record with required fields
+ * has none, so that source takes `optionalRecordSpreadSource` instead. */
 function lowerOptionalIndexSpreadSource(
   lowerer: Lowerer,
   source: IrExpr,
@@ -982,6 +1032,8 @@ function lowerOptionalIndexSpreadSource(
   if (undefinedTag < 0 || recordTag < 0) return null;
   const recordType = def.arms[recordTag]!;
   if (recordType.kind !== "record") return null;
+  const recordShape = lowerer.shapes.get(recordType.shapeId);
+  if (recordShape === undefined || recordShape.tuple || recordShape.fields.length > 0) return null;
 
   const prefix: IrStmt[] = [];
   let stable = source;
@@ -1965,6 +2017,21 @@ export function lowerObjectLiteral(
           continue;
         }
         let src = lowerer.lowerExpr(prop.expression);
+        const maybeRecord = optionalRecordSpreadSource(lowerer, src);
+        if (maybeRecord !== null) {
+          fenceAccessorSpreadSource(lowerer, prop, lowerer.shapes.get(maybeRecord.shapeId));
+          contributors.push({
+            kind: "spread",
+            shapeId: maybeRecord.shapeId,
+            value: maybeRecord.value,
+            maybeAbsent: {
+              unionId: maybeRecord.unionId,
+              recordTag: maybeRecord.recordTag,
+              undefinedTag: maybeRecord.undefinedTag,
+            },
+          });
+          continue;
+        }
         src = lowerOptionalIndexSpreadSource(lowerer, src, locOf(prop)) ?? src;
         src = dynIndexSpreadSource(lowerer, src, type, locOf(prop)) ?? src;
         if (src.type.kind !== "record") {

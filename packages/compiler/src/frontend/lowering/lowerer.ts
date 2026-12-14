@@ -2,11 +2,16 @@ import { memberCallReceivers, type MemberCallReceivers } from "./member-call-rec
 import { writeFileSync } from "node:fs";
 import { unshareAcrossFunctions } from "../../ir/unshare.js";
 import { createHash } from "node:crypto";
-import { programCreatesWrappers, routeWrapperConsumers } from "./primitive-wrappers.js";
+import {
+  programCreatesWrappers,
+  routeWrapperConsumers,
+  type WrapperKind,
+} from "./primitive-wrappers.js";
 import type { DiagnosticCode } from "../../diagnostics/codes.js";
 import { markInferredFactChecks, shapeOverlayFileNames } from "../shape-inference/index.js";
 import { npmStaticPackageOfPath } from "../npm-static.js";
 import { globalMemberValue, jsGlobalValueByName } from "./global-values.js";
+import { hostGlobalHasValue } from "./host-globals.js";
 import { unionNarrowFailureMessage } from "./union-narrow.js";
 import {
   arrayClassFieldsFn,
@@ -365,6 +370,7 @@ import type {
 import { assignLegacyTiers, type DynamicFunction } from "../../ir/tiers.js";
 import { dynamicSlotOperationCounts, dynamicTierWarnings } from "./dynamic-tier.js";
 import { promoteJsvals } from "../../ir/jsval.js";
+import { promoteJsvalFields } from "../../ir/jsval-fields.js";
 import { returnDispatchReceivers } from "./receiver-returns.js";
 import {
   analyzeTiers,
@@ -572,6 +578,7 @@ import {
   stdlibGlobalNameOf,
   stdlibGlobalMember,
   isWebcryptoObject,
+  httpWebPlatformGlobalOf,
   nodeTypesOnlySymbol,
 } from "./surfaces.js";
 import {
@@ -1020,6 +1027,7 @@ import { lowerRecordFieldCall, lowerObjectMethodCall } from "./lower-calls.js";
 import { registerPrototypeAugmentations } from "./prototype-augmentation.js";
 import { fenceCrossBlockNsRef, nsPathPrefix } from "./lower-namespaces.js";
 import { isSafeToRepeat } from "./expressions/evaluation-safety.js";
+import { recordKeyLiteralText } from "./expressions/element-access.js";
 import {
   noteStrandedInstanceFlow,
   noteStrandedInstanceParameter,
@@ -3821,6 +3829,9 @@ export class Lowerer {
    * (bigint selects the member table at run time), so a binding initialized
    * with one holds the box instead of the checker's static stats union. */
   readonly dynStatCalls = new Set<ts.Node>();
+  /** readline Interface `getPrompt()` calls: Node answers the stored prompt
+   * value itself, so a binding initialized with one holds that value. */
+  readonly dynPromptReads = new Set<ts.Node>();
   /** Object-literal GENERIC methods (`{ m<T>(x: T) {...} }`), interned by
    * their function-like node — instances ride the same monomorphization
    * queue (objLitGenericFnInfoOf). */
@@ -5683,6 +5694,9 @@ export class Lowerer {
     undefined;
   /** overload-choice's answers per call, binding and function. */
   readonly dynamicOverloadAnswers = new Map<ts.Node, boolean>();
+  /** function-returns' answer per JavaScript function: whether it returns
+   * a numeric operation over an `any` operand (returnsNumericAnyValue). */
+  readonly numericAnyReturns = new Map<ts.Node, boolean>();
   /** Error parameters of an error-first callback with a known value in
    * the copy being lowered: true while it holds an Error, false while it
    * holds null (staticCondition folds conditions on them). */
@@ -5958,8 +5972,10 @@ export class Lowerer {
    * zero-capture closure (see primitiveCtorClosure). */
   readonly primitiveCtorFns = new Map<string, string>();
   /** Whether a compiled source creates primitive wrapper objects
-   * (programCreatesWrappers), computed on first use. */
+   * (programCreatesWrappers), computed on first use; wrapperKinds rides
+   * along from the same scan. */
   createsWrappers: boolean | undefined = undefined;
+  wrapperKinds: WrapperKind[] | undefined = undefined;
   /** Which member calls on records pass the record as the receiver
    * (memberCallReceivers), computed on first use. */
   memberReceivers: MemberCallReceivers | undefined = undefined;
@@ -6026,10 +6042,11 @@ export class Lowerer {
    * the hidden cursor holding THIS iteration's position (registered while
    * the loop body lowers; the property path serves `m.index` as
    * idxs[cur] — computed only at an actual read, so a drain row is never
-   * touched for bodies that ignore it). */
+   * touched for bodies that ignore it). The context keeps these hidden
+   * locals out of nested functions. */
   readonly matchAllIndexBindings = new Map<
     ts.Symbol,
-    { idxsLocalId: string; curLocalId: string }
+    { idxsLocalId: string; curLocalId: string; ctx: FnCtx }
   >();
   /** STORED matchAll drains: `const rows = s.matchAll(re)` lowers through
    * matchAllInto with a hidden companion index array, registered here so a
@@ -7213,7 +7230,6 @@ export class Lowerer {
       checkedTable("genericAliasPresence", () => this.genericAliasPresence.size),
       checkedTable("bindingIdentifiers", () => this.bindingIdentifiers.size),
       checkedTable("ownToStringTargets", () => this.ownToStringTargets.size),
-      checkedTable("neverReassignedCache", () => this.neverReassignedCache.size),
       checkedTable("rewrittenBindingSymbolsByFile", () => this.rewrittenBindingSymbolsByFile.size),
       checkedTable("jsBindingWritesByOwner", () => this.jsBindingWritesByOwner.size),
       checkedTable("jsForOfHeadSourcesByOwner", () => this.jsForOfHeadSourcesByOwner.size),
@@ -7453,6 +7469,7 @@ export class Lowerer {
       checkedTable("preservedLayoutTypes", () => this.preservedLayoutTypes.size),
       checkedTable("layoutKeptNodes", () => this.layoutKeptNodes.size),
       checkedTable("dynStatCalls", () => this.dynStatCalls.size),
+      checkedTable("dynPromptReads", () => this.dynPromptReads.size),
       checkedTable("boundAliasInstances", () => this.boundAliasInstances.size),
       checkedTable("pinnedTypeParams", () => this.pinnedTypeParams.length),
       checkedTable("castGlobalAliases", () => this.castGlobalAliases.size),
@@ -7482,7 +7499,6 @@ export class Lowerer {
       // their undefined arm, and the mixed-family memo.
       checkedTable("ownFieldBagFamilies", () => this.ownFieldBagFamilies.size),
       checkedTable("bagCheckedFieldReads", () => this.bagCheckedFieldReads.size),
-      checkedTable("mixedFieldFamilies", () => this.mixedFieldFamilies.size),
       this.shapes.journalTable(),
       sizes("shapes.recIds", () => this.shapes.recursiveSizes()),
       sizes("shapes.derivedDeclaredOrderFinalizers", () => this.shapes.finalizerCount()),
@@ -7514,7 +7530,21 @@ export class Lowerer {
     // classification: the same answer on every build, read only while
     // lowering call sites.
     "memberReceiverReads",
+    // Per-symbol answers of the never-reassigned file scan: a pure memo of
+    // the sources, recomputed when asked.
+    "neverReassignedCache",
+    // Family roots a JavaScript-subclass test answered false for: a negative
+    // cache that only grows, and an answer a later subclass cannot change.
+    "mixedFieldFamilies",
+    // The member names the program's own writes and definitions add (and
+    // whether one is computed): a program fact derived from the sources and
+    // recomputed when asked.
+    "fetchAdditions",
+    // Function-local classes by the class node they extend, built on first
+    // use from the class graph.
+    "localSubclassIndex",
     "memberReceiverReadsOpen",
+    "wrapperKinds",
     // The classes whose instances the program makes dynamic, settled by the
     // final class-dynamic-dispatch pass, and the String(instance) helper
     // names it generated: final-assembly state, not a unit's lowering.
@@ -7771,6 +7801,9 @@ export class Lowerer {
     "timeValueDateDecisions",
     "timeValueDateWrites",
     "dynamicOverloadAnswers",
+    // Whether a function returns a numeric operation over an `any` operand:
+    // a pure function of its body and the checker, asked again per call.
+    "numericAnyReturns",
     "argumentCountSlots",
     "coercions.widenedReturnTypes",
     // LIBRARY mode: the unit each root export name seeds is a pure function
@@ -8067,14 +8100,12 @@ export class Lowerer {
       fixed("errorPropertyDispatchRevision", () => this.errorPropertyDispatchRevision),
       fixed("childAdditions", () => this.childAdditions),
       fixed("handleAdditions", () => this.handleAdditions),
-      fixed("fetchAdditions", () => this.fetchAdditions),
       fixed("emitterEventTable", () => this.emitterEventTable),
       fixed("emitterAnyNameListener", () => this.emitterAnyNameListener),
       fixed("globalObjectWrites", () => this.globalObjectWrites),
       fixed("globalThisWrittenNames", () => this.globalThisWrittenNames),
       fixed("undiciPackageInProgram", () => this.undiciPackageInProgram),
       fixed("importRetryModules", () => this.importRetryModules),
-      fixed("localSubclassIndex", () => this.localSubclassIndex),
       // State of the lowering in progress, which a unit restores.
       fixed("genericInstantiationPath", () => this.genericInstantiationPath),
       fixed("genericDemandOwner", () => this.genericDemandOwner),
@@ -17716,8 +17747,12 @@ export class Lowerer {
     // Dynamic-tier functions compute with jsval values (ir/jsval.ts). The
     // rewrite keeps every dynamic operation dynamic (each dyn operator
     // becomes its js twin), so coverage's dynamic statements are unchanged.
-    if (module && this.dynamicFunctions.length > 0)
+    if (module && this.dynamicFunctions.length > 0) {
       this.timedPass("promoteJsvals", () => promoteJsvals(module));
+      // Untyped class fields that dynamic-tier code updates hold jsvals
+      // too (ir/jsval-fields.ts).
+      this.timedPass("promoteJsvalFields", () => promoteJsvalFields(module));
+    }
     // Receiver proofs that took `call` and `apply` for the builtins, in a
     // program whose finished module gives a function its own.
     const ownCallRefusals = module ? refuseForwardsToOwnCall(this, module) : [];
@@ -18687,7 +18722,14 @@ export class Lowerer {
         this.settleStreamRequest();
         const wave = queue.splice(0);
         shuffle?.(wave);
-        this.checker.prefetchRoots(wave.flatMap((name) => units.get(name)!.roots));
+        // A unit whose stored record applies is not lowered, so the checker
+        // work its roots would prefetch is not needed for it. The record is
+        // checked again at the unit's turn, where it must still hold.
+        this.checker.prefetchRoots(
+          wave
+            .filter((name) => unitReuseVerify() || storedRecord(name) === null)
+            .flatMap((name) => units.get(name)!.roots),
+        );
         if (host !== null && recorded !== null) {
           lowerWaveRecorded(
             host,
@@ -27377,6 +27419,9 @@ export class Lowerer {
     return rejectThisInObjectMethod(this, node);
   }
 
+  /** `receiver[key]` as a value. A literal key on a builtin namespace is the
+   * member its dot spelling names, so `http["WebSocket"]` answers the global
+   * itself; every other access keeps its own lowering. */
   lowerElementAccess(expr: ts.ElementAccessExpression): IrExpr {
     if (
       ts.isPropertyAccessExpression(expr.expression) &&
@@ -27390,6 +27435,24 @@ export class Lowerer {
     // lowers this access again inside its guard.
     if (expr.questionDotToken && !this.chainHandled.has(expr))
       return lowerElementAccess(this, expr);
+    {
+      const httpGlobal = httpWebPlatformGlobalOf(this, expr);
+      if (
+        httpGlobal !== null &&
+        !isJsSourceFile(ts.getSourceFileOfNode(expr)) &&
+        !hostGlobalHasValue(httpGlobal)
+      )
+        this.noLowering(
+          `http.${httpGlobal}`,
+          expr,
+          builtinFenceHintOf("http", httpGlobal),
+          ts.isStringLiteralLike(expr.argumentExpression)
+            ? this.checker.getSymbolAtLocation(expr.argumentExpression)
+            : null,
+        );
+      const httpValue = this.httpWebPlatformMemberValue(expr);
+      if (httpValue !== null) return httpValue;
+    }
     const receiver = this.runtimeOptionalIdentifierValue(expr.expression);
     const receiverValue: IrExpr | null =
       receiver && (receiver.present.kind === "array" || receiver.present.kind === "record")
@@ -28478,13 +28541,26 @@ export class Lowerer {
    * with it — where the member is used, ahead of the arguments and with
    * its microtask hop. A module-member step above the await (`fs.promises`
    * as a namespace, `path.win32`) reads an interned namespace and runs
-   * nothing. Null for every other receiver shape (a namespace binding,
+   * nothing, and a literal bracket key (`(await import("node:http"))
+   * ["WebSocket"]`) evaluates nothing of its own either, so both peel.
+   * Null for every other receiver shape (a namespace binding,
    * `require("node:path")`, a computed access), which evaluates nothing
    * of its own. */
   private awaitedReceiverLoad(receiver: ts.Expression, loc: SrcLoc): IrStmt | null {
     let base = withoutParenthesesAssertionsNonNull(receiver);
-    while (ts.isPropertyAccessExpression(base) && !base.questionDotToken) {
-      base = withoutParenthesesAssertionsNonNull(base.expression);
+    for (;;) {
+      if (ts.isPropertyAccessExpression(base) && !base.questionDotToken) {
+        base = withoutParenthesesAssertionsNonNull(base.expression);
+        continue;
+      }
+      if (ts.isElementAccessExpression(base) && !base.questionDotToken) {
+        const key: ts.Expression = base.argumentExpression;
+        if (ts.isStringLiteralLike(key)) {
+          base = withoutParenthesesAssertionsNonNull(base.expression);
+          continue;
+        }
+      }
+      break;
     }
     const awaited = awaitedBuiltinDynamicImportOf(this, base);
     return awaited === null
@@ -28500,6 +28576,69 @@ export class Lowerer {
     return load === null
       ? value
       : { kind: "seqExpr", stmts: [load], result: value, type: value.type, loc };
+  }
+
+  /** The evaluation of the module a `node:http` web-platform member is read
+   * off, before the global it denotes is used: an awaited import keeps its
+   * microtask hop, and a call, a getter or any other expression with effects
+   * runs once, in source order, since the intrinsic lowering reads the module
+   * tables instead of the expression. Only the recognized export access is
+   * stripped, so a receiver that is itself a getter or a call is what runs.
+   * Null when the module is a binding or a require handle, which evaluates
+   * nothing where the member is read. */
+  httpMemberReceiverLoad(member: ts.Expression, loc: SrcLoc): IrStmt | null {
+    const access = withoutParenthesesTypeWrappers(member);
+    if (httpWebPlatformGlobalOf(this, access) === null)
+      return this.awaitedReceiverLoad(member, loc);
+    const awaited = this.awaitedReceiverLoad(member, loc);
+    if (awaited !== null) return awaited;
+    if (!ts.isPropertyAccessExpression(access) && !ts.isElementAccessExpression(access))
+      return null;
+    const receiver: ts.Expression = access.expression;
+    const base = withoutParenthesesAssertionsNonNull(receiver);
+    if (ts.isIdentifier(base) || requireSpecOf(base) !== null) return null;
+    return { kind: "exprStmt", expr: this.receiverRead(base, loc), loc };
+  }
+
+  /** The receiver expression read once as a value: a bracket spelling of a
+   * record accessor dispatches its getter closure, which a static keyed read
+   * elides, and every other receiver reads as the ordinary expression does.
+   * The accessor is decided from the receiver's type, so the receiver lowers
+   * exactly once whatever branch answers. */
+  private receiverRead(receiver: ts.Expression, loc: SrcLoc): IrExpr {
+    const access = withoutParenthesesTypeWrappers(receiver);
+    if (ts.isElementAccessExpression(access) && !access.questionDotToken) {
+      const key = recordKeyLiteralText(access.argumentExpression);
+      const receiverType = key === null ? null : this.mapTypeOf(this.typeOf(access.expression));
+      const getType =
+        receiverType?.kind === "record"
+          ? this.shapes
+              .get(receiverType.shapeId)
+              ?.fields.find((field) => field.name === `%get:${key}`)?.type
+          : undefined;
+      if (key !== null && getType?.kind === "func") {
+        const obj = this.lowerExpr(access.expression);
+        if (obj.type.kind === "record") {
+          const getter: IrExpr = {
+            kind: "recordGet",
+            obj,
+            shapeId: obj.type.shapeId,
+            field: `%get:${key}`,
+            type: getType,
+            loc,
+          };
+          return { kind: "callValue", callee: getter, args: [], type: getType.ret, loc };
+        }
+        return {
+          kind: "dynKeyGet",
+          value: this.coerceToExpected(obj, DYN),
+          key: { kind: "strLit", value: key, type: STRING, loc },
+          type: DYN,
+          loc,
+        };
+      }
+    }
+    return this.lowerExpr(receiver);
   }
 
   /** The receiver evaluation of a builtin dispatch over an awaited literal
@@ -28534,10 +28673,30 @@ export class Lowerer {
    * with no lowering fence with the module-qualified name. Null for
    * non-namespace receivers (the property chain keeps trying). The
    * receiver is evaluated first when it is an awaited literal import
-   * (`(await import("node:path")).sep`). */
+   * (`(await import("node:path")).sep`), and a `node:http` web-platform
+   * member evaluates whatever module expression it is read off. */
   lowerNamespaceBuiltinProperty(expr: ts.PropertyAccessExpression): IrExpr | null {
+    const http = this.httpWebPlatformMemberValue(expr);
+    if (http !== null) return http;
     const value = this.lowerNamespaceBuiltinPropertyValue(expr);
     return value === null ? null : this.withReceiverLoad(expr.expression, value, locOf(expr));
+  }
+
+  /** The global value a `node:http` web-platform member read answers, preceded
+   * by the module expression's own evaluation (httpMemberReceiverLoad). Null
+   * for every other member, and in TypeScript for a global the language has no
+   * value for, which keeps its fence. */
+  private httpWebPlatformMemberValue(expr: ts.Expression): IrExpr | null {
+    const name = httpWebPlatformGlobalOf(this, expr);
+    if (name === null) return null;
+    if (!isJsSourceFile(ts.getSourceFileOfNode(expr)) && !hostGlobalHasValue(name)) return null;
+    const loc = locOf(expr);
+    const value = globalMemberValue(this, { module: "http", member: name }, expr, loc);
+    if (value === null) return null;
+    const load = this.httpMemberReceiverLoad(expr, loc);
+    return load === null
+      ? value
+      : { kind: "seqExpr", stmts: [load], result: value, type: value.type, loc };
   }
 
   private lowerNamespaceBuiltinPropertyValue(expr: ts.PropertyAccessExpression): IrExpr | null {

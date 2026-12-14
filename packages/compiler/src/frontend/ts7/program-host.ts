@@ -50,7 +50,7 @@ import {
   trackedWholeText,
   trackedRealpath,
 } from "../input-tracker.js";
-import { packageShimDeclarationText } from "../package-shims.js";
+import { isShimInstalledTypesCopy, packageShimDeclarationText } from "../package-shims.js";
 import { typePatchedText, typePatchFileExists } from "../type-patches/layer.js";
 import {
   ambientDtsPath,
@@ -247,6 +247,9 @@ export class Ts7Host {
         readFile: this.readSource,
         fileExists: (fileName) => {
           if (virtualFiles.has(tsgoPath(fileName))) return true;
+          // The copy a shimmed package's declaration entry re-exports the
+          // installed types through is a virtual file beside the entry.
+          if (isShimInstalledTypesCopy(fileName)) return true;
           if (this.shadow !== null && this.shadow.hideFile(fileName)) return false;
           return trackedFileExists(fileName) || typePatchFileExists(fileName);
         },

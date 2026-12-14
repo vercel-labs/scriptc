@@ -644,6 +644,34 @@ describe("lowerJsx type helpers", () => {
     }
   };
 
+  it("adds only a fixed-size alias reference per contextual slot", () => {
+    // Exercise selector emission with a stub checker, without depending on
+    // checker behavior or runtime measurements.
+    const rewrite = (members: number, slots: number): string => {
+      const selector = `{ ${Array.from({ length: members }, (_, i) => `d${i}: true`).join("; ")} }`;
+      const sf = parseSourceFile(
+        "/case.tsx",
+        "<button onClick={(e) => e} />;\n".repeat(slots),
+        "tsx",
+      );
+      const plan = jsxEmitPlan({ jsx: "react-jsx" }, jsxPragmas(""));
+      const scope = {};
+      const arm = {};
+      const { text } = lowerJsx(sf, plan, (expression, helpers) =>
+        jsxSlotNeedsContext(expression)
+          ? `${helpers.arm()}<P, ${helpers.discriminants(scope, arm, selector)}>["onClick"]`
+          : undefined,
+      );
+      expect(text.split(selector)).toHaveLength(2);
+      expect(text.match(/__jsx_arm<P, __jsx_discriminants>\["onClick"\]/g)).toHaveLength(slots);
+      return text;
+    };
+    const few = rewrite(20, 50);
+    const many = rewrite(20, 400);
+    expect(many.length / few.length).toBeLessThan(8);
+    expect(many.length - few.length).toBe(rewrite(2, 400).length - rewrite(2, 50).length);
+  });
+
   it("names each component's discriminants alias apart, past names the file uses", () => {
     const { text } = discriminantsFile(4, ["__jsx_discriminants", "__jsx_discriminants_2"]);
     expect(text.match(/type __jsx_discriminants\w* =/g)).toEqual([

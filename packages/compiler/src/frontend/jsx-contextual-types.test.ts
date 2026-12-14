@@ -230,8 +230,12 @@ test("a discriminated union of props types each arm's callback", () => {
   try {
     const lowered = load.jsxSources?.get(entry);
     // The discriminant selects the arm; indexing the whole union would lose it.
-    expect(lowered!.text).toMatch(/__jsx_arm<.+typeof Choice>>, \{ kind: "left" \}>\["onPick"\]/);
-    expect(lowered!.text).toMatch(/__jsx_arm<.+typeof Choice>>, \{ kind: "right" \}>\["onPick"\]/);
+    expect(lowered!.text).toContain('type __jsx_discriminants = { kind: "left" };');
+    expect(lowered!.text).toMatch(/__jsx_arm<.+typeof Choice>>, __jsx_discriminants>\["onPick"\]/);
+    expect(lowered!.text).toContain('type __jsx_discriminants_1 = { kind: "right" };');
+    expect(lowered!.text).toMatch(
+      /__jsx_arm<.+typeof Choice>>, __jsx_discriminants_1>\["onPick"\]/,
+    );
     expect(checkPreflight(load)).toEqual([]);
   } finally {
     load.dispose();
@@ -267,9 +271,16 @@ test("a discriminant whose member type is a union selects the arm that accepts t
     // Both literals select the union-literal arm, which the arm helper keeps
     // because its member type accepts the literal.
     const lowered = load.jsxSources?.get(entry);
-    expect(lowered!.text).toMatch(/__jsx_arm<.+typeof Tabs>>, \{ kind: "a" \}>\["onChange"\]/);
-    expect(lowered!.text).toMatch(/__jsx_arm<.+typeof Tabs>>, \{ kind: "b" \}>\["onChange"\]/);
-    expect(lowered!.text).toMatch(/__jsx_arm<.+typeof Tabs>>, \{ kind: "c" \}>\["onChange"\]/);
+    expect(lowered!.text).toContain('type __jsx_discriminants = { kind: "a" };');
+    expect(lowered!.text).toMatch(/__jsx_arm<.+typeof Tabs>>, __jsx_discriminants>\["onChange"\]/);
+    expect(lowered!.text).toContain('type __jsx_discriminants_1 = { kind: "b" };');
+    expect(lowered!.text).toMatch(
+      /__jsx_arm<.+typeof Tabs>>, __jsx_discriminants_1>\["onChange"\]/,
+    );
+    expect(lowered!.text).toContain('type __jsx_discriminants_2 = { kind: "c" };');
+    expect(lowered!.text).toMatch(
+      /__jsx_arm<.+typeof Tabs>>, __jsx_discriminants_2>\["onChange"\]/,
+    );
     expect(checkPreflight(load)).toEqual([]);
     // The arrow's parameter reads the arm the discriminant selects.
     expect(parameterTypes(load, entry)).toEqual(["number", "number", "string"]);
@@ -308,15 +319,19 @@ test("an optional discriminant selects the arm that omits the member", () => {
     // The optional member selects its arm: the arm helper tests whether the
     // member accepts the literal, not whether the arm has a required one. An
     // element that omits it gives the optional discriminant `undefined`.
-    expect(lowered!.text).toMatch(/__jsx_arm<.+typeof Toggle>>, \{ active: true \}>\["onChange"\]/);
+    expect(lowered!.text).toContain("type __jsx_discriminants = { active: true };");
     expect(lowered!.text).toMatch(
-      /__jsx_arm<.+typeof Toggle>>, \{ active: false \}>\["onChange"\]/,
+      /__jsx_arm<.+typeof Toggle>>, __jsx_discriminants>\["onChange"\]/,
+    );
+    expect(lowered!.text).toContain("type __jsx_discriminants_1 = { active: false };");
+    expect(lowered!.text).toMatch(
+      /__jsx_arm<.+typeof Toggle>>, __jsx_discriminants_1>\["onChange"\]/,
     );
     // The omitted discriminant comes from the props type, so it is spelled
     // once in a shared alias the site names.
-    expect(lowered!.text).toContain("type __jsx_discriminants = { active: undefined };");
+    expect(lowered!.text).toContain("type __jsx_discriminants_2 = { active: undefined };");
     expect(lowered!.text).toMatch(
-      /__jsx_arm<.+typeof Toggle>>, __jsx_discriminants>\["onChange"\]/,
+      /__jsx_arm<.+typeof Toggle>>, __jsx_discriminants_2>\["onChange"\]/,
     );
     expect(checkPreflight(load)).toEqual([]);
     // An element that omits the discriminant keeps the printed contextual
@@ -333,7 +348,7 @@ test("an arm whose discriminant member is wider stays excluded by the element's 
     [
       'import { Panel } from "./panel.js";',
       "export const picked: string[] = [];",
-      'export const small = <Panel kind="left" size="s" onPick={(event) => picked.push(String(event))} />;',
+      'export const small = <Panel kind="left" size="s" onPick={(event) => picked.push(String(event))} onPreview={(event) => picked.push(String(event))} />;',
       'export const large = <Panel kind="left" size="l" onPick={(event) => picked.push(event)} />;',
       'export const other = <Panel kind="top" size="l" onPick={(event) => picked.push(event)} />;',
       "",
@@ -343,7 +358,7 @@ test("an arm whose discriminant member is wider stays excluded by the element's 
     join(dirname(entry), "panel.tsx"),
     [
       "export type PanelProps =",
-      "  | { kind: 'left'; size: 's'; onPick: (x: number) => number }",
+      "  | { kind: 'left'; size: 's'; onPick: (x: number) => number; onPreview?: (x: number) => number }",
       "  | { kind: string; size: 'l'; onPick: (x: string) => number };",
       "export function Panel(props: PanelProps) {",
       "  return <div>{String(props.onPick)}</div>;",
@@ -356,14 +371,15 @@ test("an arm whose discriminant member is wider stays excluded by the element's 
     // `kind: string` accepts "left" too; the checker excludes that arm through
     // `size`, so the helper is given every discriminant, not the first one.
     const lowered = load.jsxSources?.get(entry);
+    expect(lowered!.text).toContain('type __jsx_discriminants = { kind: "left"; size: "s" };');
+    expect(lowered!.text).toMatch(/__jsx_arm<.+typeof Panel>>, __jsx_discriminants>\["onPick"\]/);
+    expect(lowered!.text).toContain('type __jsx_discriminants_1 = { kind: "left"; size: "l" };');
+    expect(lowered!.text).toMatch(/__jsx_arm<.+typeof Panel>>, __jsx_discriminants_1>\["onPick"\]/);
     expect(lowered!.text).toMatch(
-      /__jsx_arm<.+typeof Panel>>, \{ kind: "left"; size: "s" \}>\["onPick"\]/,
-    );
-    expect(lowered!.text).toMatch(
-      /__jsx_arm<.+typeof Panel>>, \{ kind: "left"; size: "l" \}>\["onPick"\]/,
+      /__jsx_arm<.+typeof Panel>>, __jsx_discriminants>\["onPreview"\]/,
     );
     expect(checkPreflight(load)).toEqual([]);
-    expect(parameterTypes(load, entry)).toEqual(["number", "string", "string"]);
+    expect(parameterTypes(load, entry)).toEqual(["number", "number", "string", "string"]);
   } finally {
     load.dispose();
   }

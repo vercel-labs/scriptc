@@ -1726,6 +1726,7 @@ function lowerProgramJsx7(
 function jsxContextTypes7(program: ts.Program): JsxContextTypes {
   let checker: ReturnType<ts.Program["getTypeChecker"]> | null = null;
   const cached = new Map<ts.Expression, string | undefined>();
+  const elements = new Map<JsxOpening7, JsxElementProps7 | null>();
   return (expression, helpers) => {
     if (!/\.[mc]?tsx$/i.test(expression.getSourceFile().fileName)) return undefined;
     if (cached.has(expression)) return cached.get(expression);
@@ -1734,7 +1735,16 @@ function jsxContextTypes7(program: ts.Program): JsxContextTypes {
       try {
         checker ??= program.getTypeChecker();
         const slot = jsxSlot7(expression);
-        text = slot === null ? undefined : jsxElementSlotText7(checker, slot, helpers);
+        if (slot !== null) {
+          // All slots of one element use the same arm. Scan its attributes
+          // and spell the selector once, not once per callback.
+          let element = elements.get(slot.opening);
+          if (element === undefined) {
+            element = jsxElementPropsTag7(checker, slot.opening) ?? null;
+            elements.set(slot.opening, element);
+          }
+          if (element !== null) text = jsxElementSlotText7(checker, slot, helpers, element);
+        }
         if (text === undefined) {
           const contextual = jsxContextTypeText7(checker, expression);
           // A spread supplies only the props its object has: the element's
@@ -1772,9 +1782,8 @@ function jsxElementSlotText7(
   checker: JsxChecker,
   slot: JsxSlot7,
   helpers: JsxTypeHelpers,
+  element: JsxElementProps7,
 ): string | undefined {
-  const element = jsxElementPropsTag7(checker, slot.opening);
-  if (element === undefined) return undefined;
   const props = `${helpers.known()}<${helpers.props()}<typeof ${element.tagText}>>`;
   // A spread provides only some props; the element's other attributes supply
   // the rest. A spread's contextual type is the whole props type, not the arm
@@ -1785,17 +1794,15 @@ function jsxElementSlotText7(
   // A member of a union no single arm answers keeps the printed contextual
   // type, which is the member's own type rather than the props type.
   if (element.props.isUnionType() && element.arm === undefined) return undefined;
-  // Discriminants that spell the props type's omitted optional members grow
-  // with the union, so the sites that select one arm share one declaration
-  // of them; an element's own attributes are spelled at the element.
-  const discriminants =
-    element.arm === undefined
-      ? undefined
-      : element.arm.omits
-        ? helpers.discriminants(element.props, element.arm.type, element.arm.discriminants)
-        : element.arm.discriminants;
-  const target =
-    discriminants === undefined ? props : `${helpers.arm()}<${props}, ${discriminants}>`;
+  let target = props;
+  if (element.arm !== undefined) {
+    // Omitted discriminants come from the props type, so sites selecting the
+    // same arm share an alias. Explicit literals belong to this element;
+    // all its slots reference one alias instead of repeating the literals.
+    const scope = element.arm.omits ? element.props : slot.opening;
+    const discriminants = helpers.discriminants(scope, element.arm.type, element.arm.discriminants);
+    target = `${helpers.arm()}<${props}, ${discriminants}>`;
+  }
   if (slot.name === "children" && slot.index !== undefined) {
     // One child of several is typed by one member of the children prop, and
     // the element passes them as an array or a tuple in source order.
@@ -1823,6 +1830,9 @@ function jsxPropertyType7(
   return symbol === undefined ? undefined : checker.getTypeOfSymbolAtLocation(symbol, location);
 }
 
+type JsxOpening7 = ts.JsxOpeningElement | ts.JsxSelfClosingElement;
+type JsxElementProps7 = { tagText: string; props: ts.Type; arm?: JsxArm7 };
+
 /** The tag of a value-based element whose props type the tag names exactly:
  * a function component checked against one non-generic call signature, or a
  * class component. A union props type carries the discriminant the element
@@ -1830,8 +1840,8 @@ function jsxPropertyType7(
  * checked. */
 function jsxElementPropsTag7(
   checker: JsxChecker,
-  opening: ts.JsxOpeningElement | ts.JsxSelfClosingElement,
-): { tagText: string; props: ts.Type; arm?: JsxArm7 } | undefined {
+  opening: JsxOpening7,
+): JsxElementProps7 | undefined {
   const tagText = jsxValueTagText(opening.tagName);
   if (tagText === undefined) return undefined;
   const tagType = checker.getTypeAtLocation(opening.tagName);
@@ -2125,7 +2135,7 @@ function jsxContextTypeText7(checker: JsxChecker, expression: ts.Expression): st
  * by JSX.IntrinsicElements; a fragment has no tag; a ref, a key and one of
  * several children keep the contextual type the checker reported). */
 interface JsxSlot7 {
-  opening: ts.JsxOpeningElement | ts.JsxSelfClosingElement;
+  opening: JsxOpening7;
   /** The props member the expression fills; null for a spread of props. */
   name: string | null;
   /** For one child of several: its position among the element's children. */

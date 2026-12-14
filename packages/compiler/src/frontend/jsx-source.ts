@@ -243,12 +243,10 @@ export interface JsxTypeHelpers {
    * (`active?: false`) selects its arm, and an arm whose member is wider
    * (`kind: string`) is still excluded by the element's other discriminants. */
   arm(): string;
-  /** The name of a type alias the rewrite declares once in the file for the
-   * discriminants `text`, read by every site that names the same arm of the
-   * same union props type: the sites of one component share one declaration,
-   * so the file grows by a name per site however many discriminants the arm
-   * needs. `text` must name no binding, only literal types. */
-  discriminants(props: object, arm: object, text: string): string;
+  /** The name of a type alias the rewrite declares once per scope and arm.
+   * The scope is the element for explicit discriminants, or the union props
+   * type for omitted ones. `text` must name no binding, only literal types. */
+  discriminants(scope: object, arm: object, text: string): string;
 }
 
 /** The file's text with its JSX replaced by the calls TypeScript emits for
@@ -452,11 +450,11 @@ class JsxRewriter {
     known: () => this.helperName("known"),
     partial: () => this.helperName("partial"),
     arm: () => this.helperName("arm"),
-    discriminants: (props, arm, text) => {
-      let arms = this.discriminantNames.get(props);
+    discriminants: (scope, arm, text) => {
+      let arms = this.discriminantNames.get(scope);
       if (arms === undefined) {
         arms = new Map();
-        this.discriminantNames.set(props, arms);
+        this.discriminantNames.set(scope, arms);
       }
       let name = arms.get(arm);
       if (name === undefined) {
@@ -467,7 +465,7 @@ class JsxRewriter {
       return name;
     },
   };
-  /** The discriminants aliases, by union props type and arm, and their
+  /** The discriminants aliases, by scope and arm, and their
    * declarations in the order of first use. */
   private readonly discriminantNames = new Map<object, Map<object, string>>();
   private readonly discriminantDeclarations: string[] = [];
@@ -504,7 +502,7 @@ class JsxRewriter {
       parts.push(
         `type ${this.helperName("arm")}<T, D> = T extends unknown ? ({ [K in keyof D]: K extends keyof T ? (D[K] extends T[K] ? true : false) : false }[keyof D] extends true ? T : never) : never;`,
       );
-    parts.push(...this.discriminantDeclarations);
+    for (const declaration of this.discriminantDeclarations) parts.push(declaration);
     return `${parts.join(" ")} `;
   }
 

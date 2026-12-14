@@ -2130,6 +2130,8 @@ const RUNTIME_FEATURE_RULES = {
       "crypto.ecdhSetPublicKey",
       // crypto.fips reports DEP0093 once per process on its first read.
       "crypto.fipsGet",
+      "webcrypto.keyObjectFrom",
+      "webcrypto.keyObjectToCryptoKey",
       "crypto.generateKeyPairCb",
       "crypto.generateKeyPairSync",
       "crypto.signOneshotCb",

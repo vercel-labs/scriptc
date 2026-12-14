@@ -2690,17 +2690,31 @@ void scr_emit_warning(const char *name, const char *code, ScrStr *message) {
  * then-reaction value that selects it. */
 static SCR_TL bool scr_dep0203_emitted = false;
 
-static void scr_dep0203(void) {
-  if (scr_dep0203_emitted) return;
-  scr_dep0203_emitted = true;
-  static const char text[] = "Passing a CryptoKey to node:crypto functions is deprecated.";
-  ScrStr *message = scr_str_new(text, sizeof text - 1);
-  ScrStr *code = scr_str_new("DEP0203", sizeof "DEP0203" - 1);
+/* `text` and `code_text` name one of this unit's crypto deprecations, each
+ * reported once per process. */
+static void scr_crypto_deprecation(const char *text, const char *code_text) {
+  ScrStr *message = scr_str_new(text, strlen(text));
+  ScrStr *code = scr_str_new(code_text, strlen(code_text));
   ScrDyn *w = scr_warning_new(message, "DeprecationWarning", code);
   scr_warning_emit_deferred_undefined_ctor(w);
   scr_dyn_release(w);
   scr_str_release(code);
   scr_str_release(message);
+}
+
+static void scr_dep0203(void) {
+  if (scr_dep0203_emitted) return;
+  scr_dep0203_emitted = true;
+  scr_crypto_deprecation("Passing a CryptoKey to node:crypto functions is deprecated.", "DEP0203");
+}
+
+static SCR_TL bool scr_dep0204_emitted = false;
+
+void scr_crypto_deprecate_non_extractable_from(void) {
+  if (scr_dep0204_emitted) return;
+  scr_dep0204_emitted = true;
+  scr_crypto_deprecation(
+      "Passing a non-extractable CryptoKey to KeyObject.from() is deprecated.", "DEP0204");
 }
 
 __attribute__((constructor)) static void scr_dep0203_install(void) {

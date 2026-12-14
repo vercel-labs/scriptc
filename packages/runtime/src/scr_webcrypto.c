@@ -1526,7 +1526,13 @@ static ScrDyn *scr_wc_key_object_from_value(const ScrDyn *value) {
     scr_dyn_arg_type_fail("key", "an instance of CryptoKey", value);
     return NULL;
   }
-  if (scr_crypto_key_of(value)) {
+  const ScrCryptoKey *secret = scr_crypto_key_of(value);
+  bool extractable = true;
+  if (secret) extractable = secret->extractable;
+  else if (scr_wc_asymmetric && scr_wc_asymmetric->extractable)
+    extractable = scr_wc_asymmetric->extractable(value);
+  if (!extractable) scr_crypto_deprecate_non_extractable_from();
+  if (secret) {
     const unsigned char *bytes = NULL;
     size_t len = 0;
     if (!scr_crypto_crypto_key_info || scr_crypto_crypto_key_info(value, &bytes, &len) != 1) {

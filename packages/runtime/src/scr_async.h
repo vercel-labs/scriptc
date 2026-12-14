@@ -617,6 +617,9 @@ void scr_buffer_deprecation(void);
 /* assert.fail's deprecated multi-argument form reports DEP0094 once, at
  * the point Node's deprecate() wrapper reports it. */
 void scr_assert_fail_deprecation(void);
+/* KeyObject.from of a CryptoKey that is not extractable reports DEP0204
+ * once per process (scr_async_dyn.c). */
+void scr_crypto_deprecate_non_extractable_from(void);
 /* scr_emit_warning once a 'warning' listener exists (scr_lib.c; set by the
  * listener registration): units that cannot link the dyn-async unit route
  * their warnings through it, and print the default report otherwise. */

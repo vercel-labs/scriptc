@@ -59,8 +59,19 @@ export const tlsSignatures = defineLibFnSignatures({
    * callback fires post-handshake — Node's secureConnect timing. */
   "tls.connect": { argTypes: [F64, STRING, DYN], result: NETSOCKET_T },
   "tls.connectCb": { argTypes: [F64, STRING, DYN, null], result: NETSOCKET_T },
+  /** tls.connect with the literal's secureContext passed apart: the record
+   * carries no context of its own then, and the client serves the context's
+   * trust store, identity and version range. */
+  "tls.connectCtx": { argTypes: [F64, STRING, DYN, SECURECTX_T], result: NETSOCKET_T },
+  "tls.connectCtxCb": { argTypes: [F64, STRING, DYN, SECURECTX_T, null], result: NETSOCKET_T },
   /** tls.connect(path[, options][, callback]): the Unix-socket client. */
   "tls.connectPath": { argTypes: [STRING, DYN, null], result: NETSOCKET_T },
+  /** The Unix-socket client with the context the options supplied. */
+  "tls.connectPathCtx": { argTypes: [STRING, DYN, SECURECTX_T, null], result: NETSOCKET_T },
+  /** tls.connect over a first argument only the run time can read: (arg0,
+   * arg1, arg2[, cb]), which Node's normalizeArgs makes the options record
+   * or the path or the port. */
+  "tls.connectArgs": { argTypes: [DYN, DYN, DYN, null], result: NETSOCKET_T },
   // The TLSSocket member surface (authError's `string | null` union is
   // shape-checked in the special cases in validate.ts — the reqHeader pattern).
   /** The TLSSocket member surface on the socket kind: authorized (bool —

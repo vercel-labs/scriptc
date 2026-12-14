@@ -11,6 +11,8 @@ const srcDir = join(testDir, "../src");
 const mbedtls = join(testDir, "../vendor/mbedtls");
 const quickjs = join(testDir, "../vendor/quickjs-ng");
 const crlFixture = join(testDir, "../../../tests/fixtures/server/certs/crl-clean.pem");
+const certFixture = join(testDir, "../../../tests/fixtures/server/certs/localhost.pem");
+const keyFixture = join(testDir, "../../../tests/fixtures/server/certs/localhost-key.pem");
 
 const linux = process.platform === "linux";
 
@@ -107,7 +109,7 @@ test.skipIf(process.platform === "win32")(
   async () => {
     // The unit prints its pass summary to stdout and its per-check failures to
     // stderr; a failing check also exits non-zero, which execFile rejects.
-    const { stdout, stderr } = await execFileAsync(bin, [crlFixture], {
+    const { stdout, stderr } = await execFileAsync(bin, [crlFixture, certFixture, keyFixture], {
       env: {
         ...process.env,
         ASAN_OPTIONS: process.platform === "linux" ? "detect_leaks=1" : "detect_leaks=0",

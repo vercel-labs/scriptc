@@ -118,7 +118,7 @@ void scr_tls_sock_on_secure(ScrNetSocket *s, ScrClosure *cb /*moves*/, bool once
  * the https-authority client wrap. scr_http2.c calls both directly —
  * every http2-using binary links the TLS unit (the moduleUsesTls
  * switch), so no registration indirection is needed. */
-void scr_tls_server_wrap_h2(ScrNetServer *s, const char *cert, size_t cert_len, const char *key, size_t key_len, ScrNetNativeConnFn h2_conn, void *h2_ctx /*moves*/, void (*h2_ctx_free)(void *), ScrClosure *sni_cb /*moves, nullable*/, void *sni_answer_fn);
+bool scr_tls_server_wrap_h2(ScrNetServer *s, const char *cert, size_t cert_len, const char *key, size_t key_len, const ScrStr *passphrase, ScrNetNativeConnFn h2_conn, void *h2_ctx /*moves*/, void (*h2_ctx_free)(void *), ScrClosure *sni_cb /*moves, nullable*/, void *sni_answer_fn);
 void scr_tls_h2_client_wrap(ScrNetSocket *sock, ScrStr *host /*borrowed*/, bool reject_unauthorized, const char *ca /*borrowed, NULL = none*/, size_t ca_len);
 /* tls.checkServerIdentity(hostname, cert): Node's standalone hostname
  * verification over a legacy certificate object — undefined when it
@@ -144,6 +144,9 @@ ScrDyn *scr_tls_check_server_identity(ScrStr *hostname /*borrowed*/, const ScrDy
  * whose ClientHello carries no server_name skip the callback and serve
  * the default pair, exactly Node. */
 typedef struct ScrSecureCtx ScrSecureCtx;
+ScrNetSocket *scr_tls_connect_dyn_ctx(double port, ScrStr *host, const struct ScrDyn *opts, ScrClosure *cb, ScrSecureCtx *ctx);
+ScrNetSocket *scr_tls_connect_path_ctx(ScrStr *path, const struct ScrDyn *opts, ScrSecureCtx *ctx, ScrClosure *cb);
+ScrNetSocket *scr_tls_connect_args(const struct ScrDyn *a0, const struct ScrDyn *a1, const struct ScrDyn *a2, ScrClosure *cb);
 ScrSecureCtx *scr_tls_create_secure_context(const char *cert, size_t cert_len, const char *key, size_t key_len); /* +1 */
 /* createSecureContext over a RUNTIME options record: Node's typed option
  * validations first, then the pem walk (+1, or NULL with the exception

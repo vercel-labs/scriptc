@@ -121,7 +121,10 @@ export function lowerStringStaticCall(
   // source a linked copy keeps, a null-prototype record's TypeError) and
   // packs into ONE string[] literal, the fromCharCode convention. A
   // substitution with no following segment is never converted, as in Node.
-  // The runtime interleaves per the spec's loop.
+  // The runtime interleaves per the spec's loop, so the segments it reads
+  // must be the ones the spec reads there: a template whose `raw` length is
+  // known statically spells fresh literals no conversion can observe, and
+  // any other template's segments are snapshotted in the spec's order.
   if (member === "raw") {
     if (
       call.arguments.nodes.length < 1 ||
@@ -158,14 +161,16 @@ export function lowerStringStaticCall(
       return varRef(local.id, value.type, value.loc);
     };
     const heldTmpl = hold(tmpl, true);
-    const raw: IrExpr = {
+    // A fresh recordGet per use: the IR is a tree, and the segments are read
+    // more than once below.
+    const rawRef = (): IrExpr => ({
       kind: "recordGet",
       obj: heldTmpl,
       shapeId: tmplType.shapeId,
       field: "raw",
       type: rawT,
       loc,
-    };
+    });
     // The segment loop converts a substitution only where a segment follows
     // it, so `raw.length - 1` substitutions are the most it can reach and the
     // rest are never converted: String.raw({ raw: ["x"] }, Object.groupBy([1],
@@ -177,12 +182,18 @@ export function lowerStringStaticCall(
     const literalSegments = literalRawSegments(tmpl);
     const converts = (index: number): boolean =>
       literalSegments === null || index < literalSegments - 1;
-    const subs = call.arguments.nodes.slice(1).map((a, index): IrExpr | null => {
+    // Arguments, in source order. A unit-typed substitution keeps its own
+    // sequencing (an assignment or a call inside the expression still runs),
+    // but it is held as the text it spells, since a hidden local cannot carry
+    // a bare unit type. Nothing is converted here: ToString runs in the
+    // segment loop below, where a source toString hook may still observe it.
+    const subs = call.arguments.nodes.slice(1).map((a, index) => {
       const v = lowerer.lowerExpr(a);
+      const unit = isUnitType(v.type);
       const kind = v.type.kind;
       if (
         converts(index) &&
-        !isUnitType(v.type) &&
+        !unit &&
         kind !== "string" &&
         kind !== "bigint" &&
         kind !== "f64" &&
@@ -195,71 +206,173 @@ export function lowerStringStaticCall(
           "numbers, strings, booleans, bigints, and records stringify statically",
         );
       }
-      // A unit-typed substitution keeps its own sequencing (an assignment or
-      // a call inside the expression still runs), but it is held as the text
-      // it spells, since a hidden local cannot carry a bare unit type.
-      const held = isUnitType(v.type) ? hold(lowerer.ensureString(v, a)) : hold(v);
-      if (!converts(index)) return null;
-      if (isUnitType(v.type)) return held;
-      // Every other substitution goes through the ToString path `String(x)`
-      // and `${x}` take, over the value held above. A string passes through;
-      // a record answers Object.prototype.toString ("[object Object]"), the
-      // conversion of the source a linked copy keeps, or a null-prototype
-      // record's TypeError. A shape that path cannot convert (a tuple, a
-      // record carrying its own `toString`) is refused there instead of
-      // spelling "[object Object]" over a value Node prints differently.
-      return lowerer.ensureString(held, a);
+      return { node: a, unit, held: unit ? hold(lowerer.ensureString(v, a)) : hold(v) };
     });
+    // Every substitution goes through the ToString path `String(x)` and
+    // `${x}` take, over the value it was held as. A string passes through; a
+    // record answers Object.prototype.toString ("[object Object]"), the
+    // conversion of the source a linked copy keeps, or a null-prototype
+    // record's TypeError. A shape that path cannot convert (a tuple, a record
+    // carrying its own `toString`) is refused there instead of spelling
+    // "[object Object]" over a value Node prints differently.
+    const convert = (sub: (typeof subs)[number]): IrExpr =>
+      sub.unit ? sub.held : lowerer.ensureString(sub.held, sub.node);
+    let segmentsArg: IrExpr;
     let packedSubs: IrExpr;
     if (literalSegments !== null) {
+      // The template spells its raw segments as fresh string literals, which
+      // no conversion can reach, so the runtime may read them at the call.
+      segmentsArg = rawRef();
       packedSubs = {
         kind: "arrayLit",
-        elems: subs.filter((s): s is IrExpr => s !== null),
+        elems: subs.filter((_, index) => converts(index)).map(convert),
         type: rawT,
         loc,
       };
     } else {
       // Node hoists the segment count before its loop (LengthOfArrayLike of
-      // `raw`, read once), so ONE read drives every conversion below: the
-      // substitution at `index` converts only where `index + 1 < raw.length`,
-      // and the others answer an empty string the loop never reads.
+      // `raw`, read once) and runs the loop as `Get(raw, i)`, then
+      // `ToString(substitutions[i])`: a conversion that rewrites a raw segment
+      // is observed only by the segments read after it. The conversions below
+      // all run before the runtime call reads any segment, so the segments
+      // are SNAPSHOTTED in that same order — each one read into `segs` between
+      // the conversions, and the segments past the last conversion, which the
+      // spec reads after every conversion, taken in one snapshot at the end.
       const segments = lowerer.declareHiddenLocal("%stringRawSegments", F64);
       stmts.push({
         kind: "varDecl",
         localId: segments.id,
-        init: { kind: "arrIntrinsic", method: "length", receiver: raw, args: [], type: F64, loc },
+        init: {
+          kind: "arrIntrinsic",
+          method: "length",
+          receiver: rawRef(),
+          args: [],
+          type: F64,
+          loc,
+        },
         loc,
       });
-      const reached = (index: number): IrExpr => ({
+      const segCount = (): IrExpr => varRef(segments.id, F64, loc);
+      const segs = lowerer.declareHiddenLocal("%stringRawSegs", rawT);
+      stmts.push({
+        kind: "varDecl",
+        localId: segs.id,
+        init: { kind: "arrayLit", elems: [], type: rawT, loc },
+        loc,
+      });
+      const segsRef = (): IrExpr => varRef(segs.id, rawT, loc);
+      const pushSegs = (value: IrExpr): IrStmt => ({
+        kind: "exprStmt",
+        expr: {
+          kind: "arrIntrinsic",
+          method: "push",
+          receiver: segsRef(),
+          args: [value],
+          type: F64,
+          loc,
+        },
+        loc,
+      });
+      // `raw.length > count`: the segment loop's bound holds at least
+      // `count + 1` segments, so the substitution at `count` has a segment
+      // after it.
+      const beyond = (count: number): IrExpr => ({
         kind: "bin",
         op: ">",
-        left: varRef(segments.id, F64, loc),
-        right: numLit(index + 1, loc),
+        left: segCount(),
+        right: numLit(count, loc),
         type: BOOL,
         loc,
       });
-      packedSubs = {
-        kind: "arrayLit",
-        elems: subs.map((s, index) =>
-          s === null
-            ? strLit("", loc)
-            : {
-                kind: "ternary",
-                cond: reached(index),
-                then: s,
-                else_: strLit("", loc),
-                type: STRING,
-                loc,
-              },
-        ),
-        type: rawT,
+      // Segment `index`, read where the held count still reaches it, then the
+      // ToString of the substitution that follows it.
+      const readSegment = (index: number): IrStmt => ({
+        kind: "if",
+        cond: beyond(index),
+        then: [
+          pushSegs({
+            kind: "arrayGet",
+            arr: rawRef(),
+            index: numLit(index, loc),
+            type: STRING,
+            loc,
+          }),
+        ],
+        else_: null,
         loc,
-      };
+      });
+      const convs: IrExpr[] = [];
+      subs.forEach((sub, index) => {
+        stmts.push(readSegment(index));
+        const conv = lowerer.declareHiddenLocal("%stringRawSub", STRING);
+        stmts.push({
+          kind: "varDecl",
+          localId: conv.id,
+          init: {
+            kind: "ternary",
+            cond: beyond(index + 1),
+            then: convert(sub),
+            else_: strLit("", loc),
+            type: STRING,
+            loc,
+          },
+          loc,
+        });
+        convs.push(varRef(conv.id, STRING, loc));
+      });
+      // The segments from the last conversion on: one snapshot taken after
+      // every conversion, minus the head this lowering already read.
+      const tail = lowerer.declareHiddenLocal("%stringRawTail", rawT);
+      stmts.push({
+        kind: "varDecl",
+        localId: tail.id,
+        init: { kind: "arrayLit", elems: [], type: rawT, loc },
+        loc,
+      });
+      const tailRef = (): IrExpr => varRef(tail.id, rawT, loc);
+      stmts.push({
+        kind: "exprStmt",
+        expr: {
+          kind: "arrIntrinsic",
+          method: "pushSpread",
+          receiver: tailRef(),
+          args: [rawRef()],
+          type: F64,
+          loc,
+        },
+        loc,
+      });
+      stmts.push({
+        kind: "exprStmt",
+        expr: {
+          kind: "arrIntrinsic",
+          method: "splice",
+          receiver: tailRef(),
+          args: [numLit(0, loc), numLit(subs.length, loc)],
+          type: rawT,
+          loc,
+        },
+        loc,
+      });
+      stmts.push({
+        kind: "exprStmt",
+        expr: {
+          kind: "arrIntrinsic",
+          method: "pushSpread",
+          receiver: segsRef(),
+          args: [tailRef()],
+          type: F64,
+          loc,
+        },
+        loc,
+      });
+      segmentsArg = segsRef();
+      packedSubs = { kind: "arrayLit", elems: convs, type: rawT, loc };
     }
     const result: IrExpr = {
       kind: "libCall",
       fn: "string.raw",
-      args: [raw, packedSubs],
+      args: [segmentsArg, packedSubs],
       type: STRING,
       loc,
     };

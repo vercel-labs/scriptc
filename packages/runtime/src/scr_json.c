@@ -15405,6 +15405,12 @@ static bool scr_dyn_key_probe_computed(const ScrDyn *value, const ScrDyn *raw_ke
   ScrDynEntry *entry = receiver ? scr_dyn_symbol_entry(receiver, key, mode != 0) : NULL;
   bool found = entry && (mode != 2 || entry->enumerable);
   scr_dyn_release(receiver);
+  /* Only [[HasProperty]] follows the chain into Node. An own-property
+   * probe must not visit the prototype, even if it is a Proxy. */
+  if (mode == 0 && !found && !scr_exc_pending() && value->kind == SCR_DYN_OBJ) {
+    const ScrDyn *island = scr_dyn_island_prototype(value);
+    if (island != NULL) found = scr_ni_dyn_ops->has((ScrDyn *)island, key) == 1;
+  }
   scr_dyn_release(key);
   return found;
 }

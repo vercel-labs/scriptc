@@ -100,5 +100,14 @@ attempt("symbol read only", () => {
 });
 console.log("symbol reflect", Reflect.set(sym, tag.key, "mine"), sym[tag.key], Object.getOwnPropertySymbols(sym).length);
 
+// Only membership probes follow the prototype chain. A native link's own
+// property (even with an undefined value) wins over the island's property.
+const deepSym = Object.create(sym);
+const missing = Symbol("kit.tag");
+console.log("symbol inherited", tag.key in sym, Reflect.has(deepSym, tag.key), deepSym[tag.key]);
+console.log("symbol absent", missing in deepSym, Reflect.has(deepSym, missing), Object.hasOwn(sym, tag.key));
+Object.defineProperty(sym, tag.key, { value: undefined });
+console.log("symbol shadowed", tag.key in deepSym, Reflect.has(deepSym, tag.key), deepSym[tag.key], Object.hasOwn(sym, tag.key));
+
 // instanceof walks the island part of the chain as Node does.
 console.log("instanceof", account instanceof kit.Account, greeter instanceof kit.Frozen, ro instanceof kit.Account, account instanceof Object);

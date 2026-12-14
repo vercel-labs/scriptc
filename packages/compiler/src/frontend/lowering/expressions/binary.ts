@@ -1260,8 +1260,18 @@ function lowerConstructorGlobalTypeofTest(
   for (const [a, b] of operandPairs(expr)) {
     if (!ts.isTypeOfExpression(a) || !ts.isStringLiteral(b)) continue;
     const answer = constructorGlobalTypeof(lowerer, a.expression);
-    if (answer !== null)
-      return { kind: "boolLit", value: (answer === b.text) !== negated, type: BOOL, loc };
+    if (answer !== null) {
+      const verdict: IrExpr = {
+        kind: "boolLit",
+        value: (answer === b.text) !== negated,
+        type: BOOL,
+        loc,
+      };
+      const load = lowerer.httpMemberReceiverLoad(a.expression, loc);
+      return load === null
+        ? verdict
+        : { kind: "seqExpr", stmts: [load], result: verdict, type: BOOL, loc };
+    }
   }
   return null;
 }

@@ -67,6 +67,15 @@ bool scr_exit_frees(void) {
 #endif
 }
 
+static SCR_TL bool scr_env_no_warnings_flag;
+
+void scr_env_no_warnings_init(void) {
+  const char *value = scr_getenv("NODE_NO_WARNINGS");
+  scr_env_no_warnings_flag = value != NULL && strcmp(value, "1") == 0;
+}
+
+bool scr_env_no_warnings(void) { return scr_env_no_warnings_flag; }
+
 #ifndef SCR_LIB
 #ifdef SCR_RC_AUDIT
 extern long scr_str_live_count(void);     /* scr_string.c */
@@ -179,6 +188,9 @@ void scr_init(void) {
   /* Generated inline exception polls read the active cell directly. */
   scr_exc_swap_cell(NULL);
   if (scr_context_is_main()) {
+    scr_env_no_warnings_init();
+#else
+  scr_env_no_warnings_init();
 #endif
 #ifdef _WIN32
   /* The CRT opens std streams in TEXT mode, which writes \n as \r\n. Node

@@ -74,3 +74,33 @@ test("islands off still builds a package inside the native subset", async () => 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("islands off still builds a package that only generates code from strings", async () => {
+  const dir = project({
+    "package.json": '{"type":"module"}',
+    // Code generated from strings compiles natively and throws where Node
+    // compiles it, which the build warns about once per site (SC6010). The
+    // package itself is inside the native subset, so islands off must build it
+    // rather than fail it as SC8002.
+    ...packageFiles(
+      'export function tag(value) {\n  const make = new Function("a", "return a");\n  return make(value);\n}\n',
+    ),
+    "main.ts": MAIN,
+  });
+  try {
+    const result = await compile(join(dir, "main.ts"), {
+      outDir: dir,
+      outPath: join(dir, "main"),
+      outputKind: "ir",
+      nodeIslands: { mode: "off" },
+    });
+    if (!result.ok)
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    // Islands off compiles the package natively, as it did before the report
+    // listed code-from-strings packages as would-be islands; the build fails
+    // only when a package cannot compile natively at all.
+    expect(result.ok).toBe(true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

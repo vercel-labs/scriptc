@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import ts5 from "typescript5";
-import { afterAll, afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import {
   jsxEmitPlan,
   decodeEntities,
@@ -238,11 +238,79 @@ describe("lowerJsx with the automatic runtime", () => {
     expect(rewriteAutomatic(source, true)).toContain(`_jsxDEV("div", { children: "hi" },`);
   });
 
+  it("keeps a semicolon-less directive a directive", () => {
+    const lowered = rewriteAutomatic(`"use client"\nexport const a = <><b key="k" /></>;\n`, false);
+    expect(lowered).toBe(
+      `"use client";import { jsx as _jsx, Fragment as _Fragment } from "react/jsx-runtime"; \nexport const a = _jsx(_Fragment, { children: _jsx("b", {}, "k") });\n`,
+    );
+  });
+
   it("reads @jsxImportSource and @jsxRuntime", () => {
     const pragma = `/** @jsxImportSource preact */\nexport const a = <b />;\n`;
     expect(rewriteAutomatic(pragma, false)).toContain(`from "preact/jsx-runtime"`);
     const classic = `/** @jsxRuntime classic */\n/** @jsx h */\nexport const a = <b />;\n`;
     expect(rewriteAutomatic(classic, false)).toContain(`h("b", null)`);
+  });
+});
+
+describe("lowerJsx after a semicolon-less directive prologue", () => {
+  it("separates the import from a bare directive", () => {
+    const lowered = rewriteAutomatic(`"use strict"\nexport const a = <b />;\n`, false);
+    expect(lowered).toBe(
+      `"use strict";import { jsx as _jsx } from "react/jsx-runtime"; \nexport const a = _jsx("b", {});\n`,
+    );
+  });
+
+  it("separates the require from a bare directive in a CommonJS file", () => {
+    const source = `"use strict"\nexports.a = <b />;\n`;
+    const sf = parseSourceFile("/case.jsx", source, "jsx");
+    const plan = jsxEmitPlan({ jsx: "react-jsx" }, jsxPragmas(source));
+    expect(lowerJsx(sf, plan).text).toBe(
+      `"use strict";const { jsx: _jsx } = require("react/jsx-runtime"); \nexports.a = _jsx("b", {});\n`,
+    );
+  });
+
+  it("keeps every directive and every source line", () => {
+    const source = `"use strict"\n"use client"\nexport const a = <><b key="k" /></>;\n`;
+    const lowered = rewriteAutomatic(source, false);
+    expect(lowered).toBe(
+      `"use strict"\n"use client";import { jsx as _jsx, Fragment as _Fragment } from "react/jsx-runtime"; \nexport const a = _jsx(_Fragment, { children: _jsx("b", {}, "k") });\n`,
+    );
+    expect(lowered.split("\n").length).toBe(source.split("\n").length);
+  });
+
+  it("adds no separator to a directive that has its semicolon", () => {
+    const lowered = rewriteAutomatic(`"use client";\nexport const a = <b />;\n`, false);
+    expect(lowered).toBe(
+      `"use client";import { jsx as _jsx } from "react/jsx-runtime"; \nexport const a = _jsx("b", {});\n`,
+    );
+  });
+
+  it("makes both directives the file's first statements", () => {
+    for (const directive of [`"use client"`, `"use strict"`]) {
+      const lowered = rewriteAutomatic(`${directive}\nexport const a = <b />;\n`, false);
+      const sf = parseSourceFile("/case.tsx", lowered, "tsx");
+      const first = sf.statements.nodes[0];
+      expect(first !== undefined && ts.isExpressionStatement(first)).toBe(true);
+      expect(ts.isStringLiteral(first!.expression) && first!.expression.text).toBe(
+        directive.slice(1, -1),
+      );
+      // The inserted import is the second statement, on the directive's line.
+      const second = sf.statements.nodes[1];
+      expect(second !== undefined && ts.isImportDeclaration(second)).toBe(true);
+      expect(lowered.indexOf("import ")).toBeLessThan(lowered.indexOf("\n"));
+    }
+  });
+
+  it("separates the type helpers from a bare directive", () => {
+    const source = `"use client"\nexport const a = <button onClick={(e) => e} />;\n`;
+    const sf = parseSourceFile("/case.tsx", source, "tsx");
+    const plan = jsxEmitPlan({ jsx: "react-jsx" }, jsxPragmas(source));
+    const text = lowerJsx(sf, plan, (expression, helpers) =>
+      jsxSlotNeedsContext(expression) ? `${helpers.partial()}<Ctx>` : undefined,
+    ).text;
+    expect(text.startsWith(`"use client";type __jsx_partial<T> =`)).toBe(true);
+    expect(text.split("\n").length).toBe(source.split("\n").length);
   });
 });
 
@@ -323,6 +391,15 @@ describe("lowerJsx in the compiler", () => {
       undefined,
       "app.tsx",
       "const a = <div>hi</div>;\nconsole.log(a);\n",
+    );
+    expect(await compileFailures(entry)).toEqual([]);
+  });
+
+  it("compiles a .tsx whose directive prologue has no semicolons", async () => {
+    const entry = runtimeProject(
+      "module",
+      "app.tsx",
+      `"use client"\nconst a = <div>hi</div>;\nconsole.log(a);\n`,
     );
     expect(await compileFailures(entry)).toEqual([]);
   });
@@ -536,5 +613,83 @@ describe("lowerJsx type helpers", () => {
     ).text;
     expect(text).toContain(`type __jsx_partial<T> = { [K in keyof T]?: T[K] };`);
     expect(text).not.toContain("__jsx_props");
+  });
+
+  /** A file of `components` elements, each with a callback slot whose
+   * context names a discriminants alias of its own component, as many
+   * components with union props types do; with the identifiers in `taken`
+   * declared first. */
+  const discriminantsFile = (
+    components: number,
+    taken: readonly string[] = [],
+  ): { text: string; probes: number } => {
+    const lines = taken.map((name) => `const ${name} = 0;`);
+    for (let i = 0; i < components; i++)
+      lines.push(`export const use${i} = <button onClick={(e) => e} />;`);
+    const source = `${lines.join("\n")}\n`;
+    const sf = parseSourceFile("/case.tsx", source, "tsx");
+    const plan = jsxEmitPlan({ jsx: "react-jsx" }, jsxPragmas(""));
+    const arms = new Map<ts.Node, object>();
+    const has = vi.spyOn(Set.prototype, "has");
+    try {
+      const text = lowerJsx(sf, plan, (expression, helpers) => {
+        if (!jsxSlotNeedsContext(expression)) return undefined;
+        let props = arms.get(expression);
+        if (props === undefined) arms.set(expression, (props = {}));
+        return `${helpers.arm()}<P, ${helpers.discriminants(props, props, "{ k: undefined }")}>`;
+      }).text;
+      return { text, probes: has.mock.calls.length };
+    } finally {
+      has.mockRestore();
+    }
+  };
+
+  it("adds only a fixed-size alias reference per contextual slot", () => {
+    // Exercise selector emission with a stub checker, without depending on
+    // checker behavior or runtime measurements.
+    const rewrite = (members: number, slots: number): string => {
+      const selector = `{ ${Array.from({ length: members }, (_, i) => `d${i}: true`).join("; ")} }`;
+      const sf = parseSourceFile(
+        "/case.tsx",
+        "<button onClick={(e) => e} />;\n".repeat(slots),
+        "tsx",
+      );
+      const plan = jsxEmitPlan({ jsx: "react-jsx" }, jsxPragmas(""));
+      const scope = {};
+      const arm = {};
+      const { text } = lowerJsx(sf, plan, (expression, helpers) =>
+        jsxSlotNeedsContext(expression)
+          ? `${helpers.arm()}<P, ${helpers.discriminants(scope, arm, selector)}>["onClick"]`
+          : undefined,
+      );
+      expect(text.split(selector)).toHaveLength(2);
+      expect(text.match(/__jsx_arm<P, __jsx_discriminants>\["onClick"\]/g)).toHaveLength(slots);
+      return text;
+    };
+    const few = rewrite(20, 50);
+    const many = rewrite(20, 400);
+    expect(many.length / few.length).toBeLessThan(8);
+    expect(many.length - few.length).toBe(rewrite(2, 400).length - rewrite(2, 50).length);
+  });
+
+  it("names each component's discriminants alias apart, past names the file uses", () => {
+    const { text } = discriminantsFile(4, ["__jsx_discriminants", "__jsx_discriminants_2"]);
+    expect(text.match(/type __jsx_discriminants\w* =/g)).toEqual([
+      "type __jsx_discriminants_1 =",
+      "type __jsx_discriminants_3 =",
+      "type __jsx_discriminants_4 =",
+      "type __jsx_discriminants_5 =",
+    ]);
+  });
+
+  it("takes linear work to name the discriminants aliases of many components", () => {
+    const few = discriminantsFile(50);
+    const many = discriminantsFile(2000);
+    expect(many.text.match(/type __jsx_discriminants\w* =/g)).toHaveLength(2000);
+    expect(many.text).toContain("type __jsx_discriminants_1999 = { k: undefined };");
+    // Each name is found in a bounded number of set lookups: a search that
+    // restarted at the first suffix for every component would take about
+    // 2000 * 2000 / 2 lookups, far past 40 times the work of 50 components.
+    expect(many.probes / few.probes).toBeLessThan((2000 / 50) * 2);
   });
 });

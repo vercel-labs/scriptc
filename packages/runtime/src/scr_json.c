@@ -14605,6 +14605,7 @@ ScrDyn *scr_dyn_iterator_optional(const ScrDyn *source) {
 ScrDyn *scr_dyn_iterator(const ScrDyn *source, const ScrStr *spell) {
 
   if (source->kind == SCR_DYN_NULL || source->kind == SCR_DYN_UNDEF) return scr_dyn_not_iterable(source, spell);
+  if (scr_dyn_sync_generator(source)) return scr_dyn_retain((ScrDyn *)source);
   ScrDyn *method = scr_iterator_method(source);
   if (!method) return NULL;
   if (method->kind != SCR_DYN_FUNC) {

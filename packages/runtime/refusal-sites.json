@@ -1764,6 +1764,12 @@
   "code": "SC2020"
  },
  {
+  "file": "scr_shared.c",
+  "function": "scr_wait_async_wake",
+  "message": "Atomics.waitAsync with a pending wait is not supported by this library target",
+  "code": "SC2020"
+ },
+ {
   "file": "scr_stream.c",
   "function": "scr_stream_next_str_fence",
   "message": "for-await over a stream with an encoding set is not supported yet in typed code (chunks are Buffers here)",
@@ -2179,12 +2185,6 @@
  },
  {
   "file": "scr_worker_events.c",
-  "function": "scr_worker_transfer_list_form",
-  "message": "This postMessage transfer argument is not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_worker_events.c",
   "function": "scr_worker_view_invoke",
   "message": "prependListener is not supported on a MessagePort",
   "code": "SC2020"
@@ -2203,19 +2203,7 @@
  },
  {
   "file": "scr_worker_events.c",
-  "function": "scr_worker_arguments",
-  "message": "Worker argv strings containing null bytes are not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_worker_events.c",
-  "function": "scr_worker_option_read",
-  "message": "Worker option accessors are not supported yet",
-  "code": "SC2020"
- },
- {
-  "file": "scr_worker_events.c",
-  "function": "scr_worker_options_supported",
+  "function": "scr_worker_option_unsupported",
   "message": "This Worker constructor option is not supported yet",
   "code": "SC2020"
  },
@@ -2523,12 +2511,6 @@
   "file": "scr_pki.c",
   "function": "sp_ed",
   "message": "",
-  "code": "SC2020"
- },
- {
-  "file": "scr_shared.c",
-  "function": "scr_wait_async_wake",
-  "message": "Atomics.waitAsync with a pending wait is not supported by this library target",
   "code": "SC2020"
  },
  {

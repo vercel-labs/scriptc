@@ -4662,25 +4662,16 @@ void scr_insp_register_custom(ScrStr *type_key, ScrDyn *fn) {
   g_ncustom_classes++;
 }
 
-/** The compiled [util.inspect.custom] for the instance's class. A subclass
- * instance held as its base's type carries the base's key, while Node
- * dispatches on the instance's own class: that class's hook is registered
- * under its own key, so a miss by the static key falls back to it. */
+/** The compiled [util.inspect.custom] for the instance's class. Node
+ * dispatches on the instance's own class, whose nearest hook the program
+ * registers under that class's own key, before the static key a capsule
+ * carries. */
 static ScrDyn *insp_custom_class_fn(const ScrDyn *d) {
-  for (size_t i = 0; i < g_ncustom_classes; i++)
-    if (strcmp(g_custom_classes[i].type_key, d->v.typed_ref.type_key) == 0)
-      return g_custom_classes[i].fn;
-  static const char prefix[] = "object:";
-  const size_t prefix_len = sizeof prefix - 1;
-  if (strncmp(d->v.typed_ref.type_key, prefix, prefix_len) != 0) return NULL;
-  const ScrStr *exact = scr_dyn_typed_ref_class_name(d);
-  if (!exact || exact->len == 0) return NULL;
-  for (size_t i = 0; i < g_ncustom_classes; i++) {
-    const char *key = g_custom_classes[i].type_key;
-    if (strncmp(key, prefix, prefix_len) != 0) continue;
-    const char *name = key + prefix_len;
-    if (strlen(name) == exact->len && memcmp(name, exact->data, exact->len) == 0)
-      return g_custom_classes[i].fn;
+  const char *keys[2] = {scr_dyn_typed_ref_class_key(d), d->v.typed_ref.type_key};
+  for (size_t k = 0; k < 2; k++) {
+    if (!keys[k]) continue;
+    for (size_t i = 0; i < g_ncustom_classes; i++)
+      if (strcmp(g_custom_classes[i].type_key, keys[k]) == 0) return g_custom_classes[i].fn;
   }
   return NULL;
 }

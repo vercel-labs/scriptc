@@ -49,7 +49,12 @@ import {
   typeKey,
   canBoxFuncIntoDyn,
 } from "../../ir/ir.js";
-import { accessorCall, findMethodOn, type ClassInfo } from "./lower-classes.js";
+import {
+  accessorCall,
+  findMethodOn,
+  localCustomInspectBelow,
+  type ClassInfo,
+} from "./lower-classes.js";
 import { isSafeToDiscard, isSafeToRepeat } from "./expressions/evaluation-safety.js";
 import {
   INSPECT_CUSTOM_MEMBER,
@@ -1805,20 +1810,20 @@ function inspectExprBody(
       return { kind: "call", callee: name, args: [value, recurse, depth], type: STRING, loc };
     }
     case "object":
-      if (!ownRendering && customInspectMethodOf(lowerer, t.className)) {
-        return {
-          kind: "call",
-          callee: customInspectHelper(lowerer, t, loc),
-          args: [value, recurse, depth],
-          type: STRING,
-          loc,
-        };
-      }
       if (customInspectBelow(lowerer, t.className)) {
         return {
           kind: "libCall",
           fn: "insp.dyn",
           args: [lowerer.coerceToExpected(value, DYN), recurse, depth],
+          type: STRING,
+          loc,
+        };
+      }
+      if (!ownRendering && customInspectMethodOf(lowerer, t.className)) {
+        return {
+          kind: "call",
+          callee: customInspectHelper(lowerer, t, loc),
+          args: [value, recurse, depth],
           type: STRING,
           loc,
         };
@@ -2127,7 +2132,8 @@ function customInspectBelow(lowerer: Lowerer, className: string): boolean {
   const info = lowerer.classes.get(className);
   if (!info) return false;
   const below = (c: ClassInfo): boolean =>
-    c.subclasses.some((s) => s.methods.has(INSPECT_CUSTOM_MEMBER) || below(s));
+    c.subclasses.some((s) => s.methods.has(INSPECT_CUSTOM_MEMBER) || below(s)) ||
+    (c.decl !== null && localCustomInspectBelow(lowerer, c.decl));
   return below(info);
 }
 

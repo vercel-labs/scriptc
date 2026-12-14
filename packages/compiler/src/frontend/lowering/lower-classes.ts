@@ -245,6 +245,7 @@ import {
   INSPECT_CUSTOM_MEMBER,
   classSymbolKeyOf,
   classSymbolKeyOfSymbol,
+  isInspectCustomAccess,
   symbolFieldDisplayName,
   type ClassSymbolIdentity,
 } from "./symbol-fields.js";
@@ -11186,6 +11187,33 @@ function localOverrideBelow(
           m.name.text === member &&
           !ts.getModifiers(m)?.some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword),
       ) || localOverrideBelow(lowerer, sub, name, visited),
+  );
+}
+
+/** True when a function-local class below the class node `base` declares a
+ * `[util.inspect.custom]` method. Those classes lower on demand, so a
+ * decision about whether a value's own class or a subclass answers the hook
+ * cannot wait for them to register. */
+export function localCustomInspectBelow(
+  lowerer: Lowerer,
+  base: ts.Node,
+  visited?: Set<ts.Node>,
+): boolean {
+  const subclasses = localSubclassesOf(lowerer, base);
+  if (subclasses.length === 0) return false;
+  visited ??= new Set();
+  if (visited.has(base)) return false;
+  visited.add(base);
+  return subclasses.some(
+    (sub) =>
+      sub.members.nodes.some(
+        (m) =>
+          ts.isMethodDeclaration(m) &&
+          m.body !== undefined &&
+          ts.isComputedPropertyName(m.name) &&
+          isInspectCustomAccess(lowerer, m.name.expression) &&
+          !ts.getModifiers(m)?.some((modifier) => modifier.kind === ts.SyntaxKind.StaticKeyword),
+      ) || localCustomInspectBelow(lowerer, sub, visited),
   );
 }
 

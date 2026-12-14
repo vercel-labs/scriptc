@@ -641,6 +641,21 @@ function nameSitesByOwner(
  * threshold keeps its strings and touches no file. */
 const OFF_HEAP_TEXT_CHARS = 16 * 1024 * 1024;
 
+/** The calls that register each class instance class's compiler type key
+ * beside its ScrDynTypedClassOps table, which keeps the layout runtime ABI
+ * version 54 published: the program's custom inspect table dispatches on the
+ * key of the instance's own class. */
+function classTypeKeyRegistrationLines(emitter: LlEmitter): string[] {
+  if (!emitter.runtimeFeatures.inspectCustom) return [];
+  const calls: string[] = [];
+  for (const [key, adapter] of emitter.liveDynRefAdapters)
+    if (adapter.classOps !== undefined)
+      calls.push(
+        `  call void @scr_dyn_typed_class_set_key(ptr ${adapter.classOps}, ptr ${emitter.cstr(key)})`,
+      );
+  return calls;
+}
+
 export function emitModuleParts(emitter: LlEmitter): TextPart[] {
   // Function bodies first (the literal/unit/fn-value tables fill as they
   // emit), then the file assembles around them — the runtime ABI’s order.
@@ -1889,6 +1904,8 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     if (emitter.targetWindows && emitter.icFileSiteCounts.size > 0)
       icTableInit.push(`  %ic.release = call i32 @scr_context_atexit(ptr @sc_ic_release_thread)`);
   }
+  const classKeyCalls = classTypeKeyRegistrationLines(emitter);
+  if (classKeyCalls.length > 0) out.push(`declare void @scr_dyn_typed_class_set_key(ptr, ptr)`, ``);
   const entryStart = out.length;
   // A large module has one release line pair per refcounted global: spreading
   // them (or the other epilogues' releases) into push() overflows the engine's
@@ -1907,6 +1924,7 @@ export function emitModuleParts(emitter: LlEmitter): TextPart[] {
     ...(lanePlansEnabled(emitter) ? [LANE_INIT_CALL] : []),
     ...(emitter.mod.workers ? [`  call void @scr_runtime_workers_v8()`] : []),
     `  call void @scr_init()`,
+    ...classKeyCalls,
     ...(emitter.abortFrames ? [ABORT_FRAMES_INSTALL] : []),
     // Compressed fields hold addresses in the program-lifetime region, which
     // is reserved below 32 GiB before compiled code runs.
@@ -3029,6 +3047,9 @@ export function emitLibDefs(
     const zero = ty === "double" ? f64Lit(0) : ty === "ptr" ? "null" : "false";
     return `  store ${ty} ${zero}, ptr @${mangleGlobal(g.id)} ; ${llvmCommentText(g.name)}`;
   });
+  const libClassKeyCalls = classTypeKeyRegistrationLines(emitter);
+  if (libClassKeyCalls.length > 0)
+    out.push(`declare void @scr_dyn_typed_class_set_key(ptr, ptr)`, ``);
   out.push(
     `define void @${lib.initSymbol}() ${FN_ATTRS} {`,
     `entry:`,
@@ -3048,6 +3069,7 @@ export function emitLibDefs(
     ...(emitter.runtimeFeatures.assertIfErrorDyn === true
       ? [`  call void @scr_inspect_install()`]
       : []),
+    ...libClassKeyCalls,
     `  call void @${mangleFunction(emitter.mod.entry)}()`,
     `  call void @scr_library_check_exc()`,
     `  ret void`,

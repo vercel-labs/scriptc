@@ -8294,6 +8294,37 @@ static const ScrDynTypedClassOps *scr_typed_ref_class_ops(const ScrDyn *d) {
   return ops->exact ? ops->exact(d->v.typed_ref.ptr) : ops;
 }
 
+/* The compiler type keys of class instance classes, by the class's
+ * ScrDynTypedClassOps table: kept beside the table so its published layout
+ * stays as it was. */
+typedef struct {
+  const ScrDynTypedClassOps *ops;
+  const char *type_key;
+} ScrDynTypedClassKey;
+
+static SCR_TL ScrDynTypedClassKey *scr_class_keys;
+static SCR_TL size_t scr_nclass_keys;
+
+static void scr_class_keys_cleanup(void) {
+  free(scr_class_keys);
+  scr_class_keys = NULL;
+  scr_nclass_keys = 0;
+}
+
+void scr_dyn_typed_class_set_key(const ScrDynTypedClassOps *ops, const char *type_key) {
+  if (!ops || !type_key) return;
+  for (size_t i = 0; i < scr_nclass_keys; i++)
+    if (scr_class_keys[i].ops == ops) return;
+  if (scr_nclass_keys == 0) scr_atexit(scr_class_keys_cleanup);
+  ScrDynTypedClassKey *grown =
+      realloc(scr_class_keys, (scr_nclass_keys + 1) * sizeof *grown);
+  if (!grown) scr_json_oom();
+  scr_class_keys = grown;
+  scr_class_keys[scr_nclass_keys].ops = ops;
+  scr_class_keys[scr_nclass_keys].type_key = type_key;
+  scr_nclass_keys++;
+}
+
 const ScrStr *scr_dyn_typed_ref_class_name(const ScrDyn *d) {
   if (!d || d->kind != SCR_DYN_TYPED_REF || d->prototype || scr_typed_ref_instance_proto(d))
     return NULL;
@@ -8301,6 +8332,17 @@ const ScrStr *scr_dyn_typed_ref_class_name(const ScrDyn *d) {
   return ops ? ops->class_name : NULL;
 }
 
+/** The compiler type key of a class instance capsule's own class: the name
+ * the program's custom inspect table registers the class's hook under. */
+const char *scr_dyn_typed_ref_class_key(const ScrDyn *d) {
+  if (!d || d->kind != SCR_DYN_TYPED_REF || d->prototype || scr_typed_ref_instance_proto(d))
+    return NULL;
+  const ScrDynTypedClassOps *ops = scr_typed_ref_class_ops(d);
+  if (!ops) return NULL;
+  for (size_t i = 0; i < scr_nclass_keys; i++)
+    if (scr_class_keys[i].ops == ops) return scr_class_keys[i].type_key;
+  return NULL;
+}
 
 static bool scr_dyn_name_in_strs(const ScrStr *key, ScrStr *const *names, size_t count) {
   for (size_t i = 0; i < count; i++) {

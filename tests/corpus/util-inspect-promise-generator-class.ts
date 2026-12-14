@@ -148,3 +148,94 @@ async function drain(): Promise<void> {
   await asyncGen.next();
 }
 await drain();
+
+class LocalBase {
+  label = "base";
+}
+function localFirst(): LocalBase {
+  class Sub extends LocalBase {
+    [inspect.custom](): string {
+      return `first ${this.label}`;
+    }
+  }
+  return new Sub();
+}
+function localSecond(): LocalBase {
+  class Sub extends LocalBase {
+    [inspect.custom](): string {
+      return `second ${this.label}`;
+    }
+  }
+  return new Sub();
+}
+console.log("local hook first", inspect(localFirst()), inspect(localSecond()));
+console.log("local hook first again", inspect(localFirst()));
+console.log("local hook nested", inspect({ first: localFirst(), second: localSecond() }));
+console.log("local hook unknown", inspect(localSecond() as unknown));
+console.log("local hook promise", inspect(Promise.resolve(localFirst())));
+function localInherited(): Holder {
+  class Sub extends Shout {}
+  return new Sub();
+}
+function localOverride(): Holder {
+  class Sub extends Shout {
+    [inspect.custom](): string {
+      return `local override ${this.label}`;
+    }
+  }
+  return new Sub();
+}
+console.log("local inherited hook", inspect(localInherited()));
+console.log("local override hook", inspect(localOverride()));
+class MetaBase {
+  label = "meta";
+  [inspect.custom](): string {
+    return `meta base ${this.label}`;
+  }
+}
+function metaFirst(): MetaBase {
+  class Sub extends MetaBase {
+    [inspect.custom](): string {
+      return `meta first ${this.label}`;
+    }
+  }
+  return new Sub();
+}
+function metaSecond(): MetaBase {
+  class Sub extends MetaBase {
+    [inspect.custom](): string {
+      return `meta second ${this.label}`;
+    }
+  }
+  return new Sub();
+}
+console.log("meta hook self", inspect(new MetaBase()));
+console.log("meta hook subclasses", inspect(metaFirst()), inspect(metaSecond()));
+console.log("meta hook subclasses nested", inspect({ first: metaFirst(), second: metaSecond() }));
+console.log("meta hook subclass promise", inspect(Promise.resolve(metaFirst())));
+class ChainBase {
+  label = "chain";
+  [inspect.custom](): string {
+    return `chain base ${this.label}`;
+  }
+}
+class ChainMiddle extends ChainBase {
+  order = 2;
+}
+function chainLocal(): ChainBase {
+  class Sub extends ChainMiddle {
+    [inspect.custom](): string {
+      return `chain local ${this.label}`;
+    }
+  }
+  return new Sub();
+}
+function chainInherited(): ChainBase {
+  class Sub extends ChainMiddle {}
+  return new Sub();
+}
+console.log("chain hook self", inspect(new ChainBase()));
+console.log("chain hook local", inspect(chainLocal()));
+console.log("chain hook inherited", inspect(chainInherited()));
+console.log("chain hook local nested", inspect({ local: chainLocal(), inherited: chainInherited() }));
+console.log("chain hook local promise", inspect(Promise.resolve(chainLocal())));

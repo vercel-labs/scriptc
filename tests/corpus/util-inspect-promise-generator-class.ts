@@ -6,6 +6,11 @@ class Hooked {
     return "hooked";
   }
 }
+class Exploding {
+  [inspect.custom](): string {
+    throw new Error("custom explode");
+  }
+}
 class Silent {
   static label = "silent";
   static count = 3;
@@ -55,6 +60,19 @@ function makePending(): Promise<number> {
   return new Promise<number>(() => {});
 }
 console.log("promise once", inspect(makePending()), made);
+console.log("promise date", inspect(Promise.resolve(new Date(0))));
+console.log("promise date arg", inspect(Promise.resolve(new Date(86400000)), { depth: 1 }));
+const hookedSettled = Promise.resolve(new Hooked());
+console.log("promise hook", inspect(hookedSettled));
+console.log("promise hook off", inspect(hookedSettled, { customInspect: false }));
+const explodingSettled = Promise.resolve(new Exploding());
+for (let i = 0; i < 2; i++) {
+  try {
+    console.log("promise explode", inspect(explodingSettled));
+  } catch (error) {
+    console.log("promise explode caught", (error as Error).message);
+  }
+}
 
 const gen = numbers();
 const asyncGen = later();

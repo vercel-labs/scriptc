@@ -1970,6 +1970,8 @@ function typeConstituents(lowerer: Lowerer, u: IrType): IrType[] {
       return [u.elem];
     case "map":
       return [u.key, u.value];
+    case "promise":
+      return [u.inner];
     case "union":
       return lowerer.unions.get(u.unionId)?.arms.slice() ?? [];
     case "object": {

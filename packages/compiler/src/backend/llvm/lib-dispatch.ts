@@ -17,6 +17,7 @@ import { nodeThrowExpr } from "../../ir/build.js";
 import { MAY_THROW_LIB_FNS } from "../../ir/builtin-effects.js";
 import { BYTES_ELEMENT_SIZE, F64, type IrExpr, type IrType } from "../../ir/ir.js";
 import type { IrLibFn } from "../../ir/builtin-signatures.js";
+import { libFnSignature } from "../../ir/builtin-signatures.js";
 import { LlvmUnsupportedError } from "./unsupported.js";
 import { emitJsLibCall } from "./jsval.js";
 import { classCaseEntries } from "../../ir/class-case.js";
@@ -1409,7 +1410,7 @@ export function emitGenericLibCall(host: LlvmEmitterContext, e: LibCallExpr): Ll
   if (e.fn === "assert.sameValue")
     return { name: emitSameValueF64(host, args[0]!.name, args[1]!.name), type: e.type };
   const callArgs = args;
-  if (e.type.kind === "date") {
+  if (e.type.kind === "date" && libFnSignature(e.fn)?.result.kind === "date") {
     const ms = emitSymbolLibCall(host, { ...e, type: F64 }, sym, callArgs);
     host.declare(`declare ptr @scr_date_new(double)`);
     const date = B.tmp();

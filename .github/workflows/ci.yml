@@ -2015,12 +2015,14 @@ jobs:
     if: ${{ needs.validation_scope.outputs.full == 'true' && needs.lanes.outputs.macos == 'true' }}
     name: test (macOS arm64 LLVM artifacts, no clang, packed npm installation)
     runs-on: macos-15
-    # The dev native CLI build this smoke installs has grown with 0.6.0: runs
-    # on 2026-12-13 and 2026-12-14 reached the 80-minute limit inside the smoke
-    # step (79 minutes of it after ~2 minutes of setup) and were cancelled, so
-    # the job never reported a result. Keep the hang detector at about 1.4x the
-    # longest build seen: 110 minutes.
-    timeout-minutes: 110
+    # The dev native CLI build this smoke installs has grown with 0.6.0, and a
+    # hosted runner is slower than the one the 55-minute figure came from: the
+    # run at d16adb16e finished the build, the five packs and the npm install in
+    # 103 minutes inside the smoke step, and the run at 971649da9 was still
+    # inside the same build when the 110-minute limit cancelled it at 108. The
+    # step therefore needs about 105 to 120 minutes with runner variance, so the
+    # limit stays a hang detector above that range rather than a race with it.
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:

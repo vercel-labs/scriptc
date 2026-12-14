@@ -30,6 +30,21 @@ const fulfilled = Promise.resolve({ a: 1 });
 const rejected = Promise.reject("bad");
 rejected.catch(() => {});
 console.log("promises", inspect(pending), inspect(fulfilled), inspect(rejected));
+
+class Throwing extends Error {
+  [inspect.custom](): string {
+    throw new Error("custom failed");
+  }
+}
+const throwingReason = new Promise<number>((_, reject) => reject(new Throwing()));
+throwingReason.catch(() => 0);
+for (let i = 0; i < 2; i++) {
+  try {
+    console.log("promise throwing", inspect(throwingReason));
+  } catch (e) {
+    console.log("promise throwing caught", (e as Error).message);
+  }
+}
 console.log("promise nested", inspect({ pending, fulfilled }));
 console.log("promise depth0", inspect([pending], { depth: 0 }));
 console.log("promise compact", inspect([pending], { compact: true }));
@@ -67,6 +82,18 @@ labelledProps.x = 1;
 labelledProps.yy = { z: 2 };
 console.log("function compact", inspect(labelledProps, { compact: true }));
 console.log("function default", inspect(labelledProps));
+
+const cyclic: any = { p: new Promise<number>(() => {}) };
+cyclic.self = cyclic;
+console.log("promise in cycle", inspect(cyclic, { depth: null }));
+
+const narrowObject = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6 };
+const narrowSettled = Promise.resolve(narrowObject);
+await new Promise<void>((resolve) => setTimeout(resolve, 0));
+console.log("promise narrow", inspect(narrowSettled, { breakLength: 20 }));
+const narrowBox: any = { p: narrowSettled };
+narrowBox.self = narrowBox;
+console.log("promise narrow nested", inspect(narrowBox, { depth: null, breakLength: 20 }));
 
 const bytes = Buffer.from([0xde, 0xad, 0xbe, 0xef]);
 console.log("buffer", inspect(bytes));

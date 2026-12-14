@@ -97,6 +97,9 @@ export interface RuntimeFeatureSet extends NativeLinkFeatures {
   eventTarget: boolean;
   wasm: boolean;
   wasmStreaming: boolean;
+  /** The WebAssembly stack-switching build of scr_wasm.c: a program that
+   * uses WebAssembly.Suspending, WebAssembly.promising or SuspendError. */
+  wasmJspi: boolean;
   dynTier: boolean;
   streamDyn: boolean;
   handleProps: boolean;
@@ -112,6 +115,7 @@ export interface RuntimeFeatureSet extends NativeLinkFeatures {
   typeOrigins: boolean;
   conversionTrace: boolean;
   dynForAwait: boolean;
+  dynArrayIter: boolean;
   dynCollections: boolean;
   dynIntegrityQueries: boolean;
   reflectProtoTarget: boolean;
@@ -121,6 +125,7 @@ export interface RuntimeFeatureSet extends NativeLinkFeatures {
   genBind: boolean;
   genReceiver: boolean;
   recordSourceGet: boolean;
+  tracebacks: boolean;
   floatDigits: boolean;
   arrJoinStr: boolean;
   eventsOnceSignal: boolean;
@@ -407,6 +412,7 @@ export function effectiveRuntimeFeatures(
     eventTarget: features.eventTarget === true,
     wasm: features.wasm === true,
     wasmStreaming: features.wasmStreaming === true,
+    wasmJspi: features.wasmJspi === true,
     // The JavaScript object model build's code is the dynamic tier's, so a
     // program with it links the dynamic-tier units too.
     dynTier: features.dynTier === true || jsObjectModel,
@@ -431,6 +437,7 @@ export function effectiveRuntimeFeatures(
     typeOrigins: features.typeOrigins === true,
     conversionTrace: features.conversionTrace === true,
     dynForAwait: features.dynForAwait === true,
+    dynArrayIter: features.dynArrayIter === true,
     dynCollections: features.dynCollections === true,
     dynIntegrityQueries: features.dynIntegrityQueries === true,
     reflectProtoTarget: features.reflectProtoTarget === true,
@@ -440,6 +447,7 @@ export function effectiveRuntimeFeatures(
     genBind: features.genBind === true,
     genReceiver: features.genReceiver === true,
     recordSourceGet: features.recordSourceGet === true,
+    tracebacks: features.tracebacks === true,
     floatDigits: features.floatDigits === true,
     arrJoinStr: features.arrJoinStr === true,
     eventsOnceSignal: features.eventsOnceSignal === true,

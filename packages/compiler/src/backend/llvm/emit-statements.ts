@@ -2910,7 +2910,10 @@ function emitVersionedLoop(
         s,
         emitter.currentFunctionBody,
         emitter.currentLocals,
-        originalRanges,
+        // The fast copy's facts: the guard proves every range the version
+        // adds, so a local written only within them is an exact integer here
+        // even when the function-wide analysis left it a double.
+        emitter.integerRanges,
         new Set([...originalInt32.keys(), ...taken, ...emitter.integerLoopBindings.keys()]),
       );
       if (proven.locals.size > 0) {

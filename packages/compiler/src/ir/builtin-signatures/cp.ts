@@ -93,6 +93,14 @@ export const cpSignatures = defineLibFnSignatures({
     ],
     result: SPAWNRES_T,
   },
+  /** spawnSync with an options value the compiler cannot read member by
+   * member — a bound variable, a cast through `unknown`, an `any` value (the
+   * SCR_CHILD_CP_OPTIONS build of scr_child.c). The runtime makes Node's own
+   * checks over the value in Node's order, with Node's errors. */
+  "cp.spawnSyncDynamic": {
+    argTypes: [STRING, arrayOf(STRING), DYN],
+    result: SPAWNRES_T,
+  },
   /** execFileSync/execSync as ONE entry (args: cmd, argv, shell, input,
    * cwd, hasEnv, envPairs, timeoutMs, stdoutMode, stderrMode, encoding —
    * see scr_child.h). Throws Node's exact errors: "Command failed: <cmd>"

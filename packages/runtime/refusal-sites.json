@@ -205,6 +205,12 @@
  },
  {
   "file": "scr_child.c",
+  "function": "scr_spawn_sync_refuse",
+  "message": " has no native lowering",
+  "code": "SC2020"
+ },
+ {
+  "file": "scr_child.c",
   "function": "scr_child_dyn_invoke",
   "message": "This ChildProcess method or event has no native lowering",
   "code": "SC2020"

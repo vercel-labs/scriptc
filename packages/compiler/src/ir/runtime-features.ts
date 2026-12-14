@@ -1973,6 +1973,7 @@ const RUNTIME_FEATURE_RULES = {
     fns: [
       "cp.spawnSyncExt",
       "cp.spawnSyncExtEnv",
+      "cp.spawnSyncDynamic",
       "cp.execFileCwd",
       "cp.execFileOpts",
       "cp.spawnArmed",

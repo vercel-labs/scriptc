@@ -1266,6 +1266,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "cp.spawnSyncEnv": "scr_spawn_sync_env",
   "cp.spawnSyncExt": "scr_spawn_sync_ext",
   "cp.spawnSyncExtEnv": "scr_spawn_sync_ext_env",
+  "cp.spawnSyncDynamic": "scr_spawn_sync_dynamic",
   "cp.execSync": "scr_exec_sync",
   "cp.execSyncBytes": "scr_exec_sync_bytes",
   "cp.execCapture": "scr_exec_capture",

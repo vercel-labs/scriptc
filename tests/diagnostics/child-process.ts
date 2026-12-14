@@ -39,9 +39,9 @@ const f = c.on;
 // check at the call, and the shell decision picks the launch shape.
 const shellFlag = true;
 spawnSync("true", [], { shell: shellFlag });
-// Only the typed record (or an inline literal) flows to spawnSync at
-// runtime: a merely structural options value cannot be read member by
-// member.
+// A merely structural options value cannot be read member by member, so it
+// flows to the runtime's checked-dynamic path, which repeats Node's checks
+// (tests/corpus/child-spawn-sync-dynamic-options.ts pins the reads).
 const looseOptions: { shell?: boolean } = { shell: true };
 spawnSync("true", [], looseOptions);
 // A typed options value MAY enable the shell at run time, so its call takes

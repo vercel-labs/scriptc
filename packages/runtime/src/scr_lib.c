@@ -14710,6 +14710,7 @@ int (*scr_crypto_crypto_key_info)(const ScrDyn *value, const unsigned char **byt
  * is deprecated. scr_async_dyn.c, which owns the process-warning channel
  * and which every program holding a CryptoKey links, installs it. */
 void (*scr_crypto_deprecate_crypto_key)(void) = NULL;
+void (*scr_crypto_deprecate_non_extractable_from)(void) = NULL;
 
 void scr_crypto_invalid_key_object_type(bool private_key) {
   scr_throw_error_msg_code(SCR_ERR_TYPE,

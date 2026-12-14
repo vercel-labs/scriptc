@@ -1531,7 +1531,8 @@ static ScrDyn *scr_wc_key_object_from_value(const ScrDyn *value) {
   if (secret) extractable = secret->extractable;
   else if (scr_wc_asymmetric && scr_wc_asymmetric->extractable)
     extractable = scr_wc_asymmetric->extractable(value);
-  if (!extractable) scr_crypto_deprecate_non_extractable_from();
+  if (!extractable && scr_crypto_deprecate_non_extractable_from)
+    scr_crypto_deprecate_non_extractable_from();
   if (secret) {
     const unsigned char *bytes = NULL;
     size_t len = 0;

@@ -2710,7 +2710,7 @@ static void scr_dep0203(void) {
 
 static SCR_TL bool scr_dep0204_emitted = false;
 
-void scr_crypto_deprecate_non_extractable_from(void) {
+static void scr_dep0204(void) {
   if (scr_dep0204_emitted) return;
   scr_dep0204_emitted = true;
   scr_crypto_deprecation(
@@ -2719,6 +2719,7 @@ void scr_crypto_deprecate_non_extractable_from(void) {
 
 __attribute__((constructor)) static void scr_dep0203_install(void) {
   scr_crypto_deprecate_crypto_key = scr_dep0203;
+  scr_crypto_deprecate_non_extractable_from = scr_dep0204;
 }
 
 /* Node's emitWarning tail for runtime-built warnings: deprecations are

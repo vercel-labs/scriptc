@@ -55,6 +55,7 @@ const run = async (
     if (echo) lines.push(`resp ${headers["x-a"] ?? "-"} ${headers["x-proxy"] ?? "-"}`);
   });
   request.on("data", (chunk: string) => (body += chunk));
+  request.on("trailers", (trailers: any) => lines.push(`trailers ${trailers["x-t"] ?? "-"}`));
   request.on("error", (error: NodeJS.ErrnoException) => lines.push(`client error ${error.code}`));
   await new Promise<void>((resolve) => {
     const guard = setTimeout(() => {
@@ -247,5 +248,65 @@ await run(
   true,
   (client) => {
     client.request(badHeaders);
+  },
+);
+
+const typedOptions = { waitForTrailers: true };
+
+const sendTrailers = (stream: any, value: string): void => {
+  stream.on("wantTrailers", () => {
+    stream.sendTrailers({ "x-t": value });
+  });
+};
+
+await run("typed trailers file", (stream) => {
+  stream.respondWithFile(new URL(`file://${file}`), { ":status": 200 }, typedOptions);
+  sendTrailers(stream, "1");
+});
+
+await run("typed trailers fd", (stream) => {
+  const fd = fs.openSync(file, "r");
+  stream.respondWithFD(fd, { ":status": 200 }, typedOptions);
+  sendTrailers(stream, "2");
+  stream.on("close", () => fs.closeSync(fd));
+});
+
+const getterOptions = {
+  get waitForTrailers(): boolean {
+    return true;
+  },
+};
+
+await run("getter trailers file", (stream) => {
+  stream.respondWithFile(new URL(`file://${file}`), { ":status": 200 }, getterOptions);
+  sendTrailers(stream, "3");
+});
+
+await run("getter trailers fd", (stream) => {
+  const fd = fs.openSync(file, "r");
+  stream.respondWithFD(fd, { ":status": 200 }, getterOptions);
+  sendTrailers(stream, "4");
+  stream.on("close", () => fs.closeSync(fd));
+});
+
+await run("proxy trailers file", (stream) => {
+  const options: any = new Proxy({ waitForTrailers: true }, {});
+  stream.respondWithFile(new URL(`file://${file}`), { ":status": 200 }, options);
+  sendTrailers(stream, "5");
+});
+
+await run(
+  "request get stream",
+  (stream, lines) => {
+    stream.on("data", (chunk: any) => lines.push(`peer ${JSON.stringify(String(chunk))}`));
+    stream.respond({ ":status": 200 });
+    stream.end("ok");
+  },
+  false,
+  (client) => {
+    const request = client.request({ ":path": "/body", ":method": "GET" }, { endStream: false });
+    request.on("error", () => {});
+    request.resume();
+    request.end("payload");
   },
 );

@@ -9200,18 +9200,29 @@ static ScrArr *scr_h2_dom_to_pairs(const ScrDyn *headers) {
 /* endStream from a dyn options object ({ endStream: true }); default d. */
 static void scr_h2_dyn_fire_pairs(ScrClosure *cb, ScrArr *pairs, double flags);
 
-static bool scr_h2_dyn_bool_opt(const ScrDyn *opts, const char *key, bool dflt) {
-  if (opts == NULL || opts->kind != SCR_DYN_OBJ) return dflt;
-  const ScrDyn *v = scr_dyn_obj_get(opts, key, strlen(key));
-  if (v == NULL) return dflt;
-  return v->kind == SCR_DYN_BOOL ? v->v.b : dflt;
+static bool scr_h2_dyn_bool_opt(const ScrDyn *opts, const char *key, bool dflt, bool *ok) {
+  ScrDyn *v = scr_dyn_option_read(opts, key, strlen(key));
+  if (v == NULL) {
+    *ok = !scr_exc_pending();
+    return dflt;
+  }
+  bool value = v->kind == SCR_DYN_BOOL ? v->v.b : dflt;
+  scr_dyn_release(v);
+  *ok = true;
+  return value;
 }
 
-static bool scr_h2_dyn_end_opt(const ScrDyn *opts, bool dflt) {
-  if (opts == NULL || opts->kind != SCR_DYN_OBJ) return dflt;
-  const ScrDyn *e = scr_dyn_obj_get(opts, "endStream", 9);
-  if (e == NULL) return dflt;
-  return e->kind == SCR_DYN_BOOL ? e->v.b : dflt;
+static int scr_h2_dyn_end_opt(const ScrDyn *opts, bool *ok) {
+  ScrDyn *v = scr_dyn_option_read(opts, "endStream", 9);
+  if (v == NULL) {
+    *ok = !scr_exc_pending();
+    return -1;
+  }
+  int value = -1;
+  if (v->kind != SCR_DYN_UNDEF) value = scr_dyn_truthy(v) ? 1 : 0;
+  scr_dyn_release(v);
+  *ok = true;
+  return value;
 }
 
 /* A documented data member this unit does not model: refused by name
@@ -9308,7 +9319,7 @@ static ScrDyn *scr_h2_dyn_stream_respond_source(ScrH2Stream *st, bool fd_form,
     on_error = scr_dyn_option_read(opts, "onError", 7);
     if (on_error == NULL) ok = !scr_exc_pending();
   }
-  bool wait = has_opts && scr_h2_dyn_bool_opt(opts, "waitForTrailers", false);
+  bool wait = ok && has_opts ? scr_h2_dyn_bool_opt(opts, "waitForTrailers", false, &ok) : false;
   double off = offset != NULL && offset->kind == SCR_DYN_NUM ? offset->v.num : -1;
   double len = length != NULL && length->kind == SCR_DYN_NUM ? length->v.num : -1;
   bool has_offset = offset != NULL && offset->kind == SCR_DYN_NUM;
@@ -9397,8 +9408,13 @@ static ScrDyn *scr_h2_dynh_stream_invoke(void *h, ScrDyn *self, const char *meth
     ScrArr *pairs = argc > 0 && scr_h2_dom_headers_like(args[0]) ? scr_h2_dom_to_pairs(args[0]) : NULL;
     if (scr_exc_pending()) return NULL;
     const ScrDyn *opts = argc > 1 ? args[1] : NULL;
-    bool end = scr_h2_dyn_end_opt(opts, false);
-    bool wait = scr_h2_dyn_bool_opt(opts, "waitForTrailers", false);
+    bool ok = true;
+    bool end = scr_h2_dyn_end_opt(opts, &ok) == 1;
+    bool wait = ok ? scr_h2_dyn_bool_opt(opts, "waitForTrailers", false, &ok) : false;
+    if (!ok) {
+      if (pairs) scr_arr_release(pairs);
+      return NULL;
+    }
     scr_http2_stream_respond_wait(st, pairs, end, wait);
     if (pairs) scr_arr_release(pairs);
     return scr_dyn_undefined();
@@ -9575,12 +9591,15 @@ static ScrDyn *scr_h2_dynh_session_invoke(void *h, ScrDyn *self, const char *met
   if (strcmp(method, "request") == 0) {
     ScrArr *pairs = argc > 0 && scr_h2_dom_headers_like(args[0]) ? scr_h2_dom_to_pairs(args[0]) : NULL;
     if (scr_exc_pending()) return NULL;
-    double end = -1;
-    if (argc > 1 && args[1]->kind == SCR_DYN_OBJ) {
-      const ScrDyn *e = scr_dyn_obj_get(args[1], "endStream", 9);
-      if (e && e->kind == SCR_DYN_BOOL) end = e->v.b ? 1 : 0;
+    const ScrDyn *opts = argc > 1 ? args[1] : NULL;
+    bool ok = true;
+    int end_flag = scr_h2_dyn_end_opt(opts, &ok);
+    bool wait = ok ? scr_h2_dyn_bool_opt(opts, "waitForTrailers", false, &ok) : false;
+    if (!ok) {
+      if (pairs) scr_arr_release(pairs);
+      return NULL;
     }
-    bool wait = scr_h2_dyn_bool_opt(argc > 1 ? args[1] : NULL, "waitForTrailers", false);
+    double end = (double)end_flag;
     ScrH2Stream *st = scr_http2_session_request(s, pairs, end, wait);
     if (pairs) scr_arr_release(pairs);
     if (st == NULL) return NULL; /* pending exception */

@@ -905,6 +905,49 @@ function cleanupForValue(
   return out;
 }
 
+const valueExportBindingsByFile = new WeakMap<
+  ts.SourceFile,
+  { readonly checker: ts.TypeChecker; readonly symbols: ReadonlySet<ts.Symbol> }
+>();
+
+let valueExportSpecifierReads = 0;
+
+/** The export specifiers read since the last read. */
+export function takeValueExportSpecifierReads(): number {
+  const reads = valueExportSpecifierReads;
+  valueExportSpecifierReads = 0;
+  return reads;
+}
+
+/** `sf`'s value-exported local bindings, from one pass over its statements:
+ * an aliased specifier resolves to the declaration it renames, a type-only
+ * clause or specifier exports no value, and a clause with a `from` names
+ * another module's binding. */
+function valueExportBindings(sf: ts.SourceFile, checker: ts.TypeChecker): ReadonlySet<ts.Symbol> {
+  const cached = valueExportBindingsByFile.get(sf);
+  if (cached !== undefined && cached.checker === checker) return cached.symbols;
+  const symbols = new Set<ts.Symbol>();
+  for (const stmt of sf.statements.nodes) {
+    if (!ts.isExportDeclaration(stmt) || stmt.isTypeOnly || stmt.moduleSpecifier !== undefined)
+      continue;
+    const clause = stmt.exportClause;
+    if (clause === undefined || !ts.isNamedExports(clause)) continue;
+    for (const element of clause.elements.nodes) {
+      if (element.isTypeOnly) continue;
+      valueExportSpecifierReads++;
+      const exported = checker.getSymbolAtLocation(element.propertyName ?? element.name);
+      if (exported === undefined) continue;
+      const target =
+        (exported.flags & ts.SymbolFlags.Alias) !== 0
+          ? checker.getAliasedSymbol(exported)
+          : exported;
+      symbols.add(target);
+    }
+  }
+  valueExportBindingsByFile.set(sf, { checker, symbols });
+  return symbols;
+}
+
 /** Whether the module's own `export { … }` clause (one with no `from`) lists
  * `symbol` under any name: Node leaves a top-level `using` binding that such a
  * clause exports out of the module's disposal, so it lowers as a plain
@@ -914,23 +957,7 @@ function namedExportsBinding(
   checker: ts.TypeChecker,
   symbol: ts.Symbol,
 ): boolean {
-  for (const stmt of sf.statements.nodes) {
-    if (!ts.isExportDeclaration(stmt) || stmt.isTypeOnly || stmt.moduleSpecifier !== undefined)
-      continue;
-    const clause = stmt.exportClause;
-    if (clause === undefined || !ts.isNamedExports(clause)) continue;
-    for (const element of clause.elements.nodes) {
-      if (element.isTypeOnly) continue;
-      const exported = checker.getSymbolAtLocation(element.propertyName ?? element.name);
-      if (exported === undefined) continue;
-      const target =
-        (exported.flags & ts.SymbolFlags.Alias) !== 0
-          ? checker.getAliasedSymbol(exported)
-          : exported;
-      if (target === symbol) return true;
-    }
-  }
-  return false;
+  return valueExportBindings(sf, checker).has(symbol);
 }
 
 function lowerUsingStatement(lowerer: Lowerer, stmt: ts.VariableStatement): UsingRegistration[] {

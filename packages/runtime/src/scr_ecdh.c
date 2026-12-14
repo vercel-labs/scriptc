@@ -53,6 +53,13 @@ typedef struct ScEcdh {
   bool pair_checked; /* q = d·G was verified since the last change */
 } ScEcdh;
 
+/* Drops a freed handle's own-property slot; NULL in a link without the table. */
+extern void scr_dyn_handle_props_released(const void *handle) __attribute__((weak));
+
+static void se_notify_released(const void *handle) {
+  if (scr_dyn_handle_props_released) scr_dyn_handle_props_released(handle);
+}
+
 static void *se_retain(void *h) {
   ((ScEcdh *)h)->rc++;
   return h;
@@ -61,6 +68,7 @@ static void *se_retain(void *h) {
 static void se_release(void *h) {
   ScEcdh *e = h;
   if (--e->rc) return;
+  se_notify_released(e);
   mbedtls_ecp_group_free(&e->grp);
   mbedtls_mpi_free(&e->d);
   mbedtls_ecp_point_free(&e->q);
@@ -631,21 +639,23 @@ done:
 
 static ScrDyn *se_get(void *h, const char *key, size_t key_len) {
   (void)h; (void)key; (void)key_len;
-  static const char message[] =
-    "ECDH property reads have no lowering; call generateKeys(), computeSecret(), getPublicKey(), "
-    "getPrivateKey(), setPrivateKey() or setPublicKey()";
-  scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
   return NULL;
 }
 
 static bool se_set(void *h, const char *key, size_t key_len, const ScrDyn *value) {
   (void)h; (void)key; (void)key_len; (void)value;
-  static const char message[] = "Writing ECDH properties has no lowering";
-  scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
-  return true;
+  return false;
 }
 
-static ScrDynHandleOps se_ops = {"ECDH", se_retain, se_release, se_invoke, se_get, se_set, NULL, NULL, NULL};
+static const ScrDynHandleName se_no_attributes[] = {{NULL, 0}};
+static const ScrDynHandleMethod se_methods[] = {
+    {"generateKeys", 2, false}, {"computeSecret", 3, false}, {"getPublicKey", 2, false},
+    {"getPrivateKey", 1, false}, {"setPublicKey", 2, false}, {"setPrivateKey", 2, false},
+    {NULL, 0, false}};
+static ScrDynHandleOps se_ops = {"ECDH", se_retain, se_release, se_invoke, se_get, se_set, NULL, NULL, NULL,
+                                 .methods = se_methods,
+                                 .attributes = se_no_attributes,
+                                 .invalid_this_kind = SCR_DYN_INVALID_THIS_PLAIN};
 
 /* ── the typed ECDH methods ─────────────────────────────────────────── */
 

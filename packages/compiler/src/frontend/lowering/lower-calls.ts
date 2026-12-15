@@ -14530,19 +14530,38 @@ function lowerObjectMethodCallOn(
     const args = lowerer.completeArgs(call.arguments.nodes, params, loc, call, surplusPrelude);
     if (virtual) lowerer.noteVirtualEdge(info, method);
     else lowerer.noteEdge(`%${found.declarer.def.name}.${method}`);
+    /* The direct call's arguments are (receiver, fixed...). A surplus
+     * argument with an effect runs after the last of them and before the
+     * call: the last argument evaluates into a hidden local, the surplus
+     * expressions run, and the call reads the local. */
+    const orderSurplus = (receiverArg: IrExpr, callArgs: readonly IrExpr[]): IrExpr[] => {
+      const list: IrExpr[] = [receiverArg, ...callArgs];
+      if (surplusPrelude.length === 0) return list;
+      const last = list[list.length - 1]!;
+      const slot = lowerer.declareHiddenLocal("%surplusAfter", last.type);
+      slot.mutable = true;
+      list[list.length - 1] = {
+        kind: "seqExpr",
+        stmts: [{ kind: "varDecl", localId: slot.id, init: last, loc }, ...surplusPrelude],
+        result: varRef(slot.id, last.type, loc),
+        type: last.type,
+        loc,
+      };
+      return list;
+    };
     const fallback: IrExpr = virtual
       ? {
           kind: "virtualCall",
           className: info.def.name,
           method,
-          args: [lowerer.upcastTo(value, info.def.name), ...args],
+          args: orderSurplus(lowerer.upcastTo(value, info.def.name), args),
           type: found.sig.ret,
           loc,
         }
       : {
           kind: "call",
           callee: `%${found.declarer.def.name}.${method}${own ? "$own" : ""}`,
-          args: [lowerer.upcastTo(value, found.declarer.def.name), ...args],
+          args: orderSurplus(lowerer.upcastTo(value, found.declarer.def.name), args),
           type: own?.ret ?? found.sig.ret,
           loc,
         };
@@ -14565,9 +14584,8 @@ function lowerObjectMethodCallOn(
             directCall: (): IrExpr => fallback,
           };
     // Effect-free surplus arguments are dropped at compile time; one with
-    // an effect took the dynamic lane above, which evaluates every argument
-    // in source order. Nothing runs in a prelude here, so the fixed
-    // arguments stay first.
+    // an effect runs after the direct call's last argument (orderSurplus),
+    // so both lanes evaluate every argument in source order.
     const directLane: IrExpr = fallback;
     const result = classCallbackCall(
       lowerer,

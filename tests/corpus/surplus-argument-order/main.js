@@ -28,3 +28,15 @@ try {
   log2.push(`caught:${error.message}`);
 }
 console.log("local", log2.join(","));
+
+// A surplus argument that returns normally: the local class's method has no
+// replacement at runtime, so the native fallback must still run it.
+const log3 = [];
+/** @returns {number} */
+function counted() {
+  log3.push("counted");
+  return 3;
+}
+const local2 = makeLocal();
+local2.go(1, counted());
+console.log("local-surplus", log3.join(","));

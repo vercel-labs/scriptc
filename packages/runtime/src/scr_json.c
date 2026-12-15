@@ -24989,7 +24989,11 @@ static ScrDyn *scr_dyn_obj_read_receiver(const ScrDyn *d, const char *key, size_
       return result;
     }
   }
-  ScrDyn *own = scr_dyn_obj_get(d, key, key_len);
+  /* An ordinary object's own properties were the walk's first stop, which
+   * answers every own data property scr_dyn_obj_get would find (layout slot
+   * or entry), so a miss there needs no second lookup. Other receivers keep
+   * scr_dyn_obj_get's answer. */
+  ScrDyn *own = d->kind == SCR_DYN_OBJ ? NULL : scr_dyn_obj_get(d, key, key_len);
   if (own) return scr_dyn_retain(own);
   /* An error island code threw is a V8 error, and its view holds only what
    * every error has (name, message, stack, a string code). Anything else

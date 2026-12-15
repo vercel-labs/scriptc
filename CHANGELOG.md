@@ -4,18 +4,129 @@ All notable changes to scriptc will be documented in this file.
 
 ## Unreleased
 
-- **TypeScript parity:**
-  - An enum declared in the `.d.mts`, `.d.ts` or `.d.cts` beside the JavaScript module that implements it is typed from its declaration and read from that module at run time: `proto.History.Kind.FULL` through an exported `declare namespace` answers the value the module exports instead of compiling to `ReferenceError: Kind is not defined`, and the enum object reads as a value (`Object.values`, a parameter, a binding), as it does under Node. The enum must be declared in that companion itself and reachable through a binding the module exports as a value, whether the declaration carries `export` or the name reaches an export list (`export { listed }`); a namespace the module names `global` is an ordinary export, while a `declare global` augmentation is not part of the module's exports, and a companion that only re-exports the declaration from a types-only file does not route the read.
-
 <!-- release:start -->
+
+## 0.6.0
+
+### Highlights
+
+- **Node.js parity:** the global `URLPattern` class, `process.listeners`, `process.listenerCount` and `process.removeAllListeners`, `postMessage` transfer lists, `child_process` diagnostics channel events, `TextEncoder.encodeInto`, `String.prototype.isWellFormed` and `toWellFormed`, and a Unix socket path up to the full `sun_path` length.
+- **TypeScript:** the DOM input event parameter types compile, a generic class's constructor parameters instantiate for each specialization, and an enum declared in a companion declaration file is read from its module.
+- **Runtime speed:** a regular expression over a one-byte subject compiles into a small program, element-wise typed-array updates run as vector loops, and the main heap uses huge pages from 8 MiB.
+- **Build speed:** a program lowers in sharded units that merge in order, repeated compile analyses are computed once per program, and generated code stays off thread-local storage unless a worker can start.
+
+### Features
+
+- **RegExp:** matching a one-byte subject compiles the pattern into a small program instead of interpreting its bytecode one opcode at a time. Parsing, flags, case folding and capture numbering still come from the pattern compiler, so results and capture order do not change, and a lookaround body runs on the matcher's own stack.
+- **URLPattern:** the global `URLPattern` class is supported, and its capture names are checked with a hash set.
+- **process:** `process.listeners`, `process.listenerCount` and `process.removeAllListeners` are supported, and `process.type` reads as `undefined`.
+- **workers:** `postMessage` transfers the `ArrayBuffer`s in its transfer list, and growing a WebAssembly memory detaches the previous `ArrayBuffer`s.
+- **child_process:** diagnostics channel events are published.
+- **TextEncoder:** `encodeInto` returns a `TextEncoderEncodeIntoResult`, and an `encodeInto` bound to its encoder keeps that encoder.
+- **net:** a Unix socket path may use the full `sun_path` length, and `listen` accepts Node's options in an inline object.
+- **debugging:** a `dev` build keeps a line table by default, and `--debug=full` adds local variable names and their types for LLDB and GDB.
+- **module:** `module.isBuiltin` answers `false` for a non-string argument.
+- **install:** when npm blocks install scripts, the CLI sets up the native compiler on first use.
+- **Linux:** a GNU target accepts any named glibc floor.
+- **library mode:** a library build reports its diagnostics as JSON.
+- **packages:** React's runtime paths for Ink, `es-toolkit`, zod 4 and hono's `serveStatic` compile natively.
+
+### Node.js and TypeScript parity
+
+- **TypeScript:** an enum declared in the `.d.mts`, `.d.ts` or `.d.cts` beside the JavaScript module that implements it is typed from its declaration and read from that module at run time: `proto.History.Kind.FULL` through an exported `declare namespace` answers the value the module exports instead of compiling to `ReferenceError: Kind is not defined`, and the enum object reads as a value (`Object.values`, a parameter, a binding), as it does under Node. The enum must be declared in that companion itself and reachable through a binding the module exports as a value, whether the declaration carries `export` or the name reaches an export list (`export { listed }`); a namespace the module names `global` is an ordinary export, while a `declare global` augmentation is not part of the module's exports, and a companion that only re-exports the declaration from a types-only file does not route the read.
+- **TypeScript:** a generic class's constructor parameters instantiate for each specialization, and a generic class gives `this` one identity when a conditional type keys a type parameter.
+- **TypeScript:** the DOM input event parameter types compile.
+- **TypeScript:** a conditional spread in a nested position lowers into a declared record, and a statement-position comma chain lowers iteratively.
+- **TypeScript:** logical operators lower with a checker-decided left operand.
+- **TypeScript:** an own-property method shadow on a JavaScript package class resolves.
+- **TypeScript:** a class's protocol questions are answered from its declaration, an overload result the compiler guessed stays checked-dynamic, a class-union return is built as its union, and a closed interface value is stored as a union of its classes.
+- **TypeScript:** a class's setter runs for every assignment form, and a bracket increment reads and writes accessors.
+- **TypeScript:** string indexing and resolved interface calls stay out of the dynamic tier.
+- **TypeScript:** a `const`'s callback can capture the promise its initializer creates.
+- **TypeScript:** a narrowed index-signature read keeps its type, a union field whose arm types differ reads as their union, and a non-null asserted dictionary read keeps its direct lowering.
+- **TypeScript:** `Array.of` with untyped JavaScript arguments and `TextDecoder` methods called through a union receiver follow Node.
+- **TypeScript:** `instanceof` over a union with a `Date` arm answers per arm, and a `Date` built from a `Date | number | string` union constructs per arm.
+- **TypeScript:** a declaration twin's function value is typed from its callers.
+- **TypeScript:** a JavaScript module parameter widens to the companion declaration, and a JavaScript async method joins an override family.
+- **TypeScript:** a JavaScript destructuring assignment from an inline call compiles, and an untyped array stored at a typed slot is adopted.
+- **TypeScript:** a shared base class's prototype is shared with its subclasses, and a class's prototype data is built once when its base re-enters it.
+- **fs:** `fs` sync functions used as values behave as Node's, `fs.promises` rejects an invalid path asynchronously, and `fs.watchFile` resolves a path with win32 rules on Windows.
+- **fs:** an `fs` option getter runs in Node's order before a file is opened or mutated, and `writeFile` does not open its target after the data conversion fails.
+- **streams:** stream hook options are read the way Node reads them, and a hook replacement, its receiver and the destroy order match Node.
+- **streams:** a `Transform`'s `_flush` is read once and `_final` completion checks the pending exception.
+- **streams:** an adapted writable stays alive across a `toWeb` write, close and abort, and a write during a synchronous stream error is guarded.
+- **streams:** an iterator read started from a close listener settles.
+- **streams:** inspection rechecks a writer's lock.
+- **http:** a header whose value is an array sends every element, and a stalled upload body is destroyed when its socket is torn down.
+- **http2:** a connect error stays catchable, and a file response runs outside the event loop and outside child processes.
+- **http2:** a destroyed request's body is released, and a timeout listener is removed.
+- **http2:** a closed session releases the `AsyncLocalStorage` snapshot it captured.
+- **https and fetch:** proxy pinning and TLS dial options follow the installed undici version.
+- **tls:** the client follows OpenSSL's cipher-list rules, including the `tls_ciphersuites` fallback.
+- **net:** publishing a Unix socket uses the terminated path.
+- **workers:** a worker's `argv` stays alive while the worker starts, and a worker's inbox wakes on the condition variable.
+- **process:** a Node global member is answered through an optional chain, a constant-key member of a mutable Node global is read at run time, and a written `globalThis` name keeps its runtime member lookup.
+- **process:** `Symbol.toPrimitive` runs for every object kind, in a `Worker`'s `argv` and in `Buffer.from(new Date())`.
+- **errors:** a custom `Error.prepareStackTrace` is refused in a captured stack and in `console.trace` alike.
+- **Buffer:** `Buffer.isBuffer` answers `false` for a value that cannot be a `Buffer`, including a nullish and a primitive value.
+- **assert:** `Object.keys` is snapshotted and owned values are held across a deep-equality walk, and an inspected value stays alive in `assert.fail` and in an argument error.
+- **Proxy:** a symbol `Reflect.set` and a descriptor read run their traps, a strict write refusal and a typed descriptor follow Node, and a `Proxy` keeps its identity through a numeric index signature.
+- **Map:** an own or prototype `Map.values`/`keys` override is honored when folding a first value.
+- **events:** a once listener that bypasses a compiled `on` override is refused, and `ChildProcess.removeAllListeners` clears its IPC listeners.
+- **sqlite:** a statement is finalized before its database is freed.
+
+### Fixes
+
+- **compiler:** a class object is created from its registered prototype without revalidating it.
+- **compiler:** a stored reference moves through a union conversion.
+- **compiler:** an array index read on a `never[]` destination slot keeps its dynamic filter, including when the source is checked-dynamic.
+- **compiler:** a tagged record's overflow map is read at its shape-adjusted field.
+- **compiler:** a JavaScript star export resolves the same way across a re-export graph that reconverges.
+- **compiler:** a builtin call through an alias resolves before its slot is classified, including a builtin stored in a const object literal and one reached through an element access.
+- **compiler:** a computed property key expression in a field assignment is evaluated once.
+- **compiler:** a right-hand namespace receiver in an `X509Certificate` `instanceof` fast path is evaluated.
+- **compiler:** an event selector in an `off` or `removeListener` call on an `http` emitter is evaluated.
+- **compiler:** a strict provenance subpath import resolves without a root export.
+- **runtime:** a data race in the allocator is fixed.
+- **runtime:** a wide layout's traced-slot bitmap read stays inside its allocation.
+- **runtime:** `assert` holds an owned value across a reentrant conversion.
+- **runtime:** a borrowed initializer is held across a reentrant conversion.
+- **runtime:** an accessor read and write are guarded against an instance-level descriptor.
+- **runtime:** a disabled `AsyncHooks` value that is dropped is reclaimed, and a dynamic `AsyncResource.emitDestroy()` is routed.
+
+### Performance
+
+- A string builder appends in place, and an indexed loop over a `split` result streams.
+- A `split` result's `forEach` streams, and a parsed slice is made in place.
+- The main heap uses huge pages from 8 MiB, and the allocator's window is deferred until a program outgrows its startup budget.
+- Per-thread inline-cache tables are allocated lazily.
+- int32 slot families are memoized across a class chain.
+- Release runtime objects carry no unwind tables.
+- A returned parameter moves instead of being retained.
+- The dynamic-value release path is linked only when a program has dynamic values, and a property bag the program cannot write is dropped.
+- The runtime feature set is reused between builds.
+- An integral typed-array store does one i64 conversion, and element-wise typed-array updates run as a vector loop.
+- Generated code stays off thread-local storage unless a worker can start.
+- A wide object stays in layout mode past 64 keys.
+- A first-set analysis is memoized per operation, and a class method owner lookup along a heritage chain, a literal-value proof, a star-export resolution, an identifier-use index, a companion parameter-shape traversal, a CommonJS prologue fact and a repeated compile analysis are each computed once.
+- Transitive always-inline expansion is bounded per caller, and each fallback subtree lowers once.
+- A buffer view unlinks in constant time.
+- A program's units lower in shards and merge in order.
+
+### Security
+
+- A TLS session is not resumed unless it was verified, and every `tls.connect` option resource is released on each failure path.
+- An `http` file response stays inside its root, including a directory index and the default root.
+- `Array.prototype.join` keeps its maximum string length guard, in a static join and in a dynamic one.
+- An HTTP/2 settings descriptor is validated and stream receive quotas are clamped.
+
+<!-- release:end -->
 
 ## 0.5.2
 
 ### Fixes
 
 - **compiler:** closures that capture an `http.IncomingMessage` or `http.ServerResponse` no longer fail to link in a large program.
-
-<!-- release:end -->
 
 ## 0.5.1
 

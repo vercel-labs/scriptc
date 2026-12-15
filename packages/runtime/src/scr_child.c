@@ -10297,7 +10297,19 @@ ScrSpawnRes *scr_spawn_sync_dynamic(ScrStr *cmd, ScrArr *args, const ScrDyn *opt
   value = NULL;
   value = scr_spawn_sync_option(bag, "maxBuffer");
   if (!value || scr_exc_pending()) goto done;
-  if (value->kind != SCR_DYN_UNDEF && refusal == NULL) refusal = "a maxBuffer option";
+  if (value->kind != SCR_DYN_UNDEF && value->kind != SCR_DYN_NULL) {
+    if (value->kind != SCR_DYN_NUM || !(value->v.num >= 0)) {
+      char rendered[64];
+      const char *got = scr_dyn_inspect_lite(value, rendered, sizeof rendered);
+      char msg[192];
+      int len = snprintf(msg, sizeof msg,
+        "The value of \"options.maxBuffer\" is out of range. It must be a positive number. Received %s",
+        got);
+      scr_throw_error_msg_code(SCR_ERR_RANGE, msg, (size_t)len, "ERR_OUT_OF_RANGE");
+      goto done;
+    }
+    if (refusal == NULL) refusal = "a maxBuffer option";
+  }
   scr_dyn_release(value);
   value = NULL;
   value = scr_spawn_sync_option(bag, "killSignal");

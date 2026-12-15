@@ -156,12 +156,24 @@ static void stdio_descriptor_number_refused(void) {
   scr_dyn_release(options);
 }
 
+static void maxbuffer_refused(void) {
+  ScrDyn *options = scr_dyn_new_obj();
+  scr_dyn_obj_set(options, "maxBuffer", 9, scr_dyn_new_num(16));
+  ScrSpawnRes *res = spawn_printf(options);
+  check(res == NULL, "a maxBuffer leaves no result");
+  check(take_error("SC2020", "spawnSync with a maxBuffer option has no native lowering"),
+        "a valid maxBuffer is refused");
+  scr_spawn_res_release(res);
+  scr_dyn_release(options);
+}
+
 int main(void) {
   scr_init();
   stdio_element_getter_throws();
   stdio_array_still_spawns();
   stdio_extra_descriptor_refused();
   stdio_descriptor_number_refused();
+  maxbuffer_refused();
   printf("child stdio element getter: %ld checks, %ld failed\n", total, failed);
   scr_context_cleanup();
   return failed == 0 ? 0 : 1;

@@ -138,6 +138,19 @@ report("detached bad stdio", () => spawnSync("/bin/sh", ["-c", "printf extra"], 
 const maxBufferBadInput: any = { maxBuffer: 16, input: 5 };
 report("maxBuffer bad input", () => spawnSync("/bin/sh", ["-c", "printf extra"], maxBufferBadInput));
 
+const maxBufferNegative: any = { maxBuffer: -1 };
+report("maxBuffer range", () => spawnSync("/bin/sh", ["-c", "printf out"], maxBufferNegative));
+
+const maxBufferString: any = { maxBuffer: "16" };
+report("maxBuffer type", () => spawnSync("/bin/sh", ["-c", "printf out"], maxBufferString));
+
+const maxBufferNaN: any = { maxBuffer: NaN };
+report("maxBuffer NaN", () => spawnSync("/bin/sh", ["-c", "printf out"], maxBufferNaN));
+
+const maxBufferBeforeStdio: any = { maxBuffer: -1, stdio: "bogus" };
+report("maxBuffer before stdio", () =>
+  spawnSync("/bin/sh", ["-c", "printf out"], maxBufferBeforeStdio));
+
 const ignoredStdinBufferEncoding: any = { stdio: "ignore", input: "x", encoding: "buffer" };
 report("ignored stdin buffer encoding", () =>
   spawnSync("/bin/sh", ["-c", "printf ignored"], ignoredStdinBufferEncoding));

@@ -87,6 +87,6 @@ test.runIf(process.platform === "linux")(
   "a throwing stdio element propagates its exception instead of crashing",
   async () => {
     const { stdout } = await execFileAsync(bin, []);
-    expect(stdout.trim().split("\n")).toEqual(["child stdio element getter: 10 checks, 0 failed"]);
+    expect(stdout.trim().split("\n")).toEqual(["child stdio element getter: 12 checks, 0 failed"]);
   },
 );

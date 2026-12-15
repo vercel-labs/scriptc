@@ -25940,11 +25940,24 @@ export class Lowerer {
       return pathModuleValue(this, `path/${bi.member}`, loc);
     }
     // node:punycode's ucs2 object and its two methods as values: the one
-    // object Node's lib/punycode.js builds and its native functions.
+    // object Node's lib/punycode.js builds. A method read goes through that
+    // object, so a program that replaces ucs2.decode or ucs2.encode on the
+    // singleton reads its replacement back, as it does in Node.
     if (bi.module === "punycode") {
       if (bi.member === "ucs2") return this.punycodeUcs2ObjectValue(loc);
       if (bi.member === "ucs2.decode" || bi.member === "ucs2.encode")
-        return this.lowerPunycodeUcs2MethodValue(bi.member === "ucs2.decode", loc);
+        return {
+          kind: "dynKeyGet",
+          key: {
+            kind: "strLit",
+            value: bi.member === "ucs2.decode" ? "decode" : "encode",
+            type: STRING,
+            loc,
+          },
+          value: this.punycodeUcs2ObjectValue(loc),
+          type: DYN,
+          loc,
+        };
     }
     // url.Url as a value: the legacy Url constructor (JavaScript sources;
     // @types/node declares Url as a type only). Its prototype is the one
@@ -26622,9 +26635,10 @@ export class Lowerer {
   }
 
   /** node:punycode's ucs2.decode / ucs2.encode as function values. Direct
-   * calls keep their libCall lowering; a read of the member (or of the ucs2
-   * object's own property) is the native function Node's lib/punycode.js
-   * builds, named ucs2decode/ucs2encode with length 1. */
+   * calls keep their libCall lowering; the ucs2 object holds these as its
+   * own properties, and a read of the member (or of the object's own
+   * property) is the native function Node's lib/punycode.js builds, named
+   * ucs2decode/ucs2encode with length 1. */
   lowerPunycodeUcs2MethodValue(decode: boolean, loc: SrcLoc): IrExpr {
     const libFn = decode ? "punycode.ucs2Decode" : "punycode.ucs2Encode";
     const paramType: IrType = decode ? STRING : arrayOf(F64);

@@ -52,4 +52,15 @@ u.custom = 1;
 console.log("write", u.custom, Object.keys(u).join(","));
 delete u.custom;
 console.log("deleted", u.custom, Object.keys(u).join(","));
+// Replacing a method on the singleton is visible through the module's ucs2
+// object and the named import, because Node makes ucs2 a plain object whose
+// members the program may overwrite.
+const replacement = (input) => ["replaced", String(input)];
+const original = u.decode;
+u.decode = replacement;
+console.log("replaced", punycode.ucs2.decode === replacement, named.decode === replacement);
+console.log("replaced-meta", typeof u.decode, u.decode.name, u.decode.length);
+console.log("replaced-call", JSON.stringify(u.decode("x")));
+u.decode = original;
+console.log("restored", u.decode === original, Object.keys(u).join(","));
 process.exitCode = 1;

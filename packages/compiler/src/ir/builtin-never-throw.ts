@@ -32,6 +32,7 @@ import { nodeIslandNeverThrow } from "./builtin-never-throw/nodeIsland.js";
 import { perfNeverThrow } from "./builtin-never-throw/perf.js";
 import { processNeverThrow } from "./builtin-never-throw/process.js";
 import { promiseNeverThrow } from "./builtin-never-throw/promise.js";
+import { punycodeNeverThrow } from "./builtin-never-throw/punycode.js";
 import { readableNeverThrow } from "./builtin-never-throw/readable.js";
 import { recordNeverThrow } from "./builtin-never-throw/record.js";
 import { seaNeverThrow } from "./builtin-never-throw/sea.js";
@@ -101,6 +102,7 @@ export const NEVER_THROW_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   ...perfNeverThrow,
   ...processNeverThrow,
   ...promiseNeverThrow,
+  ...punycodeNeverThrow,
   ...readableNeverThrow,
   ...recordNeverThrow,
   ...seaNeverThrow,

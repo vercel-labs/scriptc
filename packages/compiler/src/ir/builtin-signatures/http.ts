@@ -289,6 +289,8 @@ export const httpSignatures = defineLibFnSignatures({
   // checked in the special libCall cases in validate.ts.
   "http.reqH2Stream": { argTypes: [HTTPREQ_T], result: VOID },
   "http.reqH2StreamOrThrow": { argTypes: [HTTPREQ_T, STRING], result: HTTP2STREAM_T },
+  "http.resH2Stream": { argTypes: [HTTPRES_T], result: VOID },
+  "http.resH2StreamOrThrow": { argTypes: [HTTPRES_T, STRING], result: HTTP2STREAM_T },
   /** req.pipe(dest) — the IncomingMessage body streaming into a
    * ServerResponse (the proxy's response leg), a ClientRequest (the
    * request-body forward), or a raw socket (the upgrade-rejection leg);

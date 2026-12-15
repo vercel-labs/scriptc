@@ -16489,6 +16489,95 @@ function isUntypedIterable(lowerer: Lowerer, node: ts.Expression): boolean {
   return lowerer.mapTypeOf(type)?.kind === "dyn";
 }
 
+function nonThenableType(lowerer: Lowerer, type: IrType): boolean {
+  if (type.kind === "union") {
+    const arms = lowerer.unions.get(type.unionId)?.arms;
+    return arms !== undefined && arms.every((arm) => nonThenableType(lowerer, arm));
+  }
+  if (type.kind === "record") {
+    const shape = lowerer.shapes.get(type.shapeId);
+    return (
+      shape !== undefined &&
+      !shape.indexValue &&
+      !shape.fields.some((field) => field.name === "then")
+    );
+  }
+  return (
+    type.kind === "f64" ||
+    type.kind === "bigint" ||
+    type.kind === "string" ||
+    type.kind === "bool" ||
+    type.kind === "symbol" ||
+    type.kind === "array" ||
+    type.kind === "undefinedT" ||
+    type.kind === "nullT"
+  );
+}
+
+function collectionIteratorCall(
+  lowerer: Lowerer,
+  head: ts.Expression,
+): { proj: ForOfIterProjection; receiver: ts.Expression } | null {
+  if (
+    !ts.isCallExpression(head) ||
+    head.arguments.nodes.length !== 0 ||
+    head.questionDotToken ||
+    !ts.isPropertyAccessExpression(head.expression) ||
+    head.expression.questionDotToken
+  )
+    return null;
+  const name = head.expression.name.text;
+  if (name !== "keys" && name !== "values" && name !== "entries") return null;
+  if (
+    !lowerer.isStdlibMember(head.expression) ||
+    shadowedCollectionMember(lowerer, head.expression)
+  )
+    return null;
+  return { proj: name, receiver: head.expression.expression };
+}
+
+function lowerForAwaitCollection(
+  lowerer: Lowerer,
+  stmt: ts.ForOfStatement,
+  labels?: string[],
+): IrStmt | null {
+  if (!lowerer.ctx.isAsync || isJsSourceFile(stmt.getSourceFile())) return null;
+  let head: ts.Expression = stmt.expression;
+  while (ts.isParenthesizedExpression(head)) head = head.expression;
+  const view = collectionIteratorCall(lowerer, head);
+  const source = view === null ? head : view.receiver;
+  const sourceT = lowerer.mapTypeOf(lowerer.typeOf(source));
+  if (sourceT === null) return null;
+  if (sourceT.kind === "string") {
+    if (view !== null) return null;
+    return lowerForOfString(lowerer, stmt, lowerer.lowerExpr(source), labels);
+  }
+  if (sourceT.kind !== "set" && sourceT.kind !== "map") return null;
+  const proj = view === null ? undefined : view.proj;
+  const yieldsPair =
+    sourceT.kind === "map" ? proj === undefined || proj === "entries" : proj === "entries";
+  const yielded = yieldsPair
+    ? null
+    : sourceT.kind === "map"
+      ? proj === "keys"
+        ? sourceT.key
+        : sourceT.value
+      : sourceT.elem;
+  if (yielded !== null && !nonThenableType(lowerer, yielded)) {
+    lowerer.unsupported(
+      "SC1070",
+      stmt.expression,
+      `for-await over ${sourceT.kind === "map" ? "Map" : "Set"} values that may be promises or thenables`,
+    );
+  }
+  const container = lowerer.lowerExpr(source);
+  if (container.type.kind === "map")
+    return lowerForOfMap(lowerer, stmt, container, container.type, proj);
+  if (container.type.kind === "set")
+    return lowerForOfSet(lowerer, stmt, container, container.type, proj);
+  return null;
+}
+
 /** `for (const x of map.get(k) ?? [])`: the receiver's checker type is one
  * non-array iterable beside `never[]` — the array literal's type, whose only
  * value is the empty array (`never` is uninhabited), so that arm yields
@@ -16650,6 +16739,8 @@ export function lowerForOf(lowerer: Lowerer, stmt: ts.ForOfStatement): IrStmt {
     if (dynStream) return dynStream;
     const builtin = lowerForAwaitBuiltin(lowerer, stmt);
     if (builtin) return builtin;
+    const collection = lowerForAwaitCollection(lowerer, stmt, labels);
+    if (collection) return collection;
     // An untyped value (a JavaScript async generator whose recursive
     // return the checker types `any`): a compiled async generator steps
     // natively; any other value takes the checked-dynamic async protocol.
@@ -16752,22 +16843,12 @@ export function lowerForOf(lowerer: Lowerer, stmt: ts.ForOfStatement): IrStmt {
   {
     let src: ts.Expression = stmt.expression;
     while (ts.isParenthesizedExpression(src)) src = src.expression;
-    if (
-      ts.isCallExpression(src) &&
-      src.arguments.nodes.length === 0 &&
-      !src.questionDotToken &&
-      ts.isPropertyAccessExpression(src.expression) &&
-      !src.expression.questionDotToken &&
-      (src.expression.name.text === "keys" ||
-        src.expression.name.text === "values" ||
-        src.expression.name.text === "entries") &&
-      lowerer.isStdlibMember(src.expression) &&
-      !shadowedCollectionMember(lowerer, src.expression)
-    ) {
-      const proj = src.expression.name.text as ForOfIterProjection;
-      const recv = lowerer.mapTypeOf(lowerer.typeOf(src.expression.expression));
+    const view = collectionIteratorCall(lowerer, src);
+    if (view) {
+      const { proj, receiver } = view;
+      const recv = lowerer.mapTypeOf(lowerer.typeOf(receiver));
       if (recv?.kind === "map" || recv?.kind === "set") {
-        const container = lowerer.lowerExpr(src.expression.expression);
+        const container = lowerer.lowerExpr(receiver);
         if (container.type.kind === "map") {
           return lowerForOfMap(lowerer, stmt, container, container.type, proj);
         }
@@ -16778,18 +16859,13 @@ export function lowerForOf(lowerer: Lowerer, stmt: ts.ForOfStatement): IrStmt {
       // URLSearchParams projections ride the same head-consumed rule:
       // the live index walk with the projection applied.
       if (recv?.kind === "searchParams") {
-        return lowerForOfSearchParams(
-          lowerer,
-          stmt,
-          lowerer.lowerExpr(src.expression.expression),
-          proj,
-        );
+        return lowerForOfSearchParams(lowerer, stmt, lowerer.lowerExpr(receiver), proj);
       }
       // ARRAY keys()/entries() projections: the live index walk yielding
       // the index or the [index, element] pair.
       // `values` falls through to the receiver unwrap below.
       if (recv?.kind === "array" && (proj === "keys" || proj === "entries")) {
-        const container = lowerer.lowerExpr(src.expression.expression);
+        const container = lowerer.lowerExpr(receiver);
         if (container.type.kind === "array") {
           return lowerForOfArrayIter(lowerer, stmt, container, proj);
         }
@@ -16802,7 +16878,7 @@ export function lowerForOf(lowerer: Lowerer, stmt: ts.ForOfStatement): IrStmt {
         lowerer.shapes.get(recv.shapeId)?.tuple &&
         (proj === "keys" || proj === "entries")
       ) {
-        const container = lowerer.lowerExpr(src.expression.expression);
+        const container = lowerer.lowerExpr(receiver);
         if (container.type.kind === "record" && lowerer.shapes.get(container.type.shapeId)?.tuple) {
           return lowerForOfArrayIter(lowerer, stmt, container, proj);
         }
@@ -16811,7 +16887,7 @@ export function lowerForOf(lowerer: Lowerer, stmt: ts.ForOfStatement): IrStmt {
       // Their fixed length makes the walk simpler, but the yielded keys
       // and [key, numeric value] pairs are identical to Array's.
       if (recv?.kind === "bytes" && (proj === "keys" || proj === "entries")) {
-        const container = lowerer.lowerExpr(src.expression.expression);
+        const container = lowerer.lowerExpr(receiver);
         if (container.type.kind === "bytes") {
           return lowerForOfArrayIter(lowerer, stmt, container, proj);
         }
@@ -17160,30 +17236,6 @@ export function lowerForOf(lowerer: Lowerer, stmt: ts.ForOfStatement): IrStmt {
         if (arm?.kind === "promise") promiseElem = arm;
       }
     }
-    const nonThenable = (type: IrType): boolean => {
-      if (type.kind === "union") {
-        const arms = lowerer.unions.get(type.unionId)?.arms;
-        return arms !== undefined && arms.every(nonThenable);
-      }
-      if (type.kind === "record") {
-        const shape = lowerer.shapes.get(type.shapeId);
-        return (
-          shape !== undefined &&
-          !shape.indexValue &&
-          !shape.fields.some((field) => field.name === "then")
-        );
-      }
-      return (
-        type.kind === "f64" ||
-        type.kind === "bigint" ||
-        type.kind === "string" ||
-        type.kind === "bool" ||
-        type.kind === "symbol" ||
-        type.kind === "array" ||
-        type.kind === "undefinedT" ||
-        type.kind === "nullT"
-      );
-    };
     if (
       promiseElem &&
       yieldedT.kind === "union" &&
@@ -17191,7 +17243,7 @@ export function lowerForOf(lowerer: Lowerer, stmt: ts.ForOfStatement): IrStmt {
     ) {
       awaitPromiseTag = lowerer.armTag(yieldedT.unionId, promiseElem);
       elemValueT = lowerer.withUndefinedArm(promiseElem.inner);
-    } else if (!nonThenable(elementType)) {
+    } else if (!nonThenableType(lowerer, elementType)) {
       lowerer.unsupported(
         "SC1070",
         stmt.expression,

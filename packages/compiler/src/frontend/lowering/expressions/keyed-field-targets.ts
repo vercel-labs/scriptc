@@ -7,6 +7,7 @@ import {
   STRING,
   UNDEFINED_T,
   shapeHasAccessorSlots,
+  isUnitType,
   typeEquals,
   type IrExpr,
   type IrRecordShape,
@@ -16,10 +17,61 @@ import {
 } from "../../../ir/ir.js";
 import { isJsSourceFile } from "../../program.js";
 import { constituentTypes } from "../../ts7/checker.js";
-import type { FieldTarget } from "../lower-exprs.js";
+import { representedClassFieldTarget, type FieldTarget } from "../lower-exprs.js";
+import { staticAccessorFieldTargetForName } from "../lower-classes.js";
 import type { Lowerer } from "../lowerer.js";
 
 export type KeyedFieldTarget = FieldTarget & { container: "recordKeyed" };
+
+/** The single property name an element key proves, when it proves one: a
+ * string literal, or a binding whose type is one string literal. */
+function accessorElementKey(lowerer: Lowerer, node: ts.Expression): string | null {
+  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return node.text;
+  const keys = literalFieldKeys(lowerer, node);
+  return keys !== null && keys.length === 1 ? keys[0]! : null;
+}
+
+/** The accessor `receiver["name"]` names for an in-place update: a class
+ * instance's accessor (the bracket spelling of the dot target) or a static
+ * accessor named through its class. Null for every other member — class
+ * fields keep the array-only refusal they had. */
+export function elementAccessorFieldTarget(
+  lowerer: Lowerer,
+  access: ts.ElementAccessExpression,
+  receiver: IrExpr,
+): FieldTarget | null {
+  const key = accessorElementKey(lowerer, access.argumentExpression);
+  if (key === null) return null;
+  if (receiver.type.kind === "object" || receiver.type.kind === "union") {
+    const target = representedClassFieldTarget(lowerer, access.expression, key, receiver);
+    if (target?.container === "accessor" || target?.container === "unionMember") return target;
+    // A runtime-optional receiver (`C | undefined`, a JavaScript class field
+    // inferred that way) narrows to its class arm with the present-value
+    // check, so the accessor target's own-descriptor write still sees the
+    // instance rather than a checked-dynamic copy.
+    if (receiver.type.kind === "union") {
+      const arms = lowerer.unions.get(receiver.type.unionId)?.arms ?? [];
+      const present = arms.filter((arm) => !isUnitType(arm));
+      if (present.length === 1 && present[0]?.kind === "object") {
+        const check = lowerer.runtimeOptionalPropertyReceiver(
+          access.expression,
+          receiver,
+          present[0],
+          key,
+        );
+        if (check) {
+          const narrowed = representedClassFieldTarget(lowerer, access.expression, key, check);
+          if (narrowed?.container === "accessor" || narrowed?.container === "unionMember")
+            return narrowed;
+        }
+      }
+    }
+    return null;
+  }
+  if (receiver.type.kind === "classval")
+    return staticAccessorFieldTargetForName(lowerer, access.expression, key, access);
+  return null;
+}
 
 /** The property names a computed key's type allows: one or more string
  * literals (a literal union such as `"sent" | "received"`, enum string

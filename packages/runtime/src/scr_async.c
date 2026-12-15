@@ -570,7 +570,9 @@ void scr_promise_identity_drop(const void *key) {
 #endif
 
 bool scr_promise_identity_equal(ScrPromise *a, ScrPromise *b) {
-  return a == b || (a->identity != NULL && a->identity == b->identity);
+  if (a == b) return true;
+  if (a == NULL || b == NULL) return false;
+  return a->identity != NULL && a->identity == b->identity;
 }
 
 /* The 'rejectionHandled' hook (scr_async_dyn.c installs it at listener
@@ -718,6 +720,10 @@ static bool scr_drain_rejection_handled(void) {
  * called with process.exitCode when the loop runs out of ref'd work;
  * false = no listener is registered. */
 SCR_TL bool (*scr_process_before_exit_hook)(double code) = NULL;
+
+/* The IPC process-listener introspection hooks (scr_child.c installs them
+ * when the child_process unit is linked; scr_async_dyn.c reads them). */
+ScrProcessIpcListenerHooks *scr_process_ipc_listener_hooks = NULL;
 
 /* The 'multipleResolves' hook (scr_async_dyn.c installs it while a listener
  * is registered — the same listener-free-binaries pattern): called by the
@@ -4218,16 +4224,20 @@ void scr_coro_async_finish(ScrFiber *self) {
 }
 
 /* Extraction after the await's suspension: the promise has settled. */
-static bool scr_coro_await_settled(ScrPromise *p) {
+static bool scr_coro_await_settled_impl(ScrPromise *p, bool observe) {
   if (scr_coro_await_abort(p)) return false;
   if (p->state == SCR_PROM_PENDING)
     scr_trap("scriptc: internal error: resumed before awaited promise settled\n");
-  scr_prom_observe(p);
+  if (observe) scr_prom_observe(p);
   if (p->state == SCR_PROM_REJECTED) {
     scr_promise_rethrow(p);
     return false;
   }
   return true;
+}
+
+static bool scr_coro_await_settled(ScrPromise *p) {
+  return scr_coro_await_settled_impl(p, true);
 }
 
 void scr_coro_await_void(ScrPromise *p) { scr_coro_await_settled(p); }
@@ -4238,6 +4248,27 @@ ScrStr *scr_coro_await_str(ScrPromise *p) {
 }
 void *scr_coro_await_ref(ScrPromise *p) {
   return scr_coro_await_settled(p) && p->payload ? p->retain_fn(p->payload) : NULL;
+}
+
+/* The mapper's internal await: extract without marking the promise handled.
+ * A rejection still re-throws into the mapper, whose own promise carries it
+ * to the program. */
+void scr_coro_await_void_unobserved(ScrPromise *p) {
+  scr_coro_await_settled_impl(p, false);
+}
+double scr_coro_await_f64_unobserved(ScrPromise *p) {
+  return scr_coro_await_settled_impl(p, false) ? p->f64 : 0;
+}
+bool scr_coro_await_bool_unobserved(ScrPromise *p) {
+  return scr_coro_await_settled_impl(p, false) ? p->b : false;
+}
+ScrStr *scr_coro_await_str_unobserved(ScrPromise *p) {
+  return scr_coro_await_settled_impl(p, false) && p->payload
+             ? scr_str_retain((ScrStr *)p->payload)
+             : NULL;
+}
+void *scr_coro_await_ref_unobserved(ScrPromise *p) {
+  return scr_coro_await_settled_impl(p, false) && p->payload ? p->retain_fn(p->payload) : NULL;
 }
 
 /* A direct await of a stackless body (scr_async_spawn_direct): a body
@@ -4378,7 +4409,7 @@ static void scr_promise_rethrow(ScrPromise *p) {
 }
 
 /* Await result extraction. Rejection re-throws into the awaiter. */
-static bool scr_await_settled(ScrPromise *p) {
+static bool scr_await_settled_impl(ScrPromise *p, bool observe) {
 #ifdef SCR_WORKERS
   if (scr_context_checkpoint()) return false;
 #endif
@@ -4399,12 +4430,16 @@ static bool scr_await_settled(ScrPromise *p) {
   if (scr_context_checkpoint()) return false;
 #endif
 #endif
-  scr_prom_observe(p);
+  if (observe) scr_prom_observe(p);
   if (p->state == SCR_PROM_REJECTED) {
     scr_promise_rethrow(p);
     return false;
   }
   return true;
+}
+
+static bool scr_await_settled(ScrPromise *p) {
+  return scr_await_settled_impl(p, true);
 }
 
 bool scr_promise_settled_now(ScrPromise *p) {
@@ -4436,6 +4471,21 @@ void *scr_await_ref(ScrPromise *p) {
   return scr_await_settled(p) && p->payload ? p->retain_fn(p->payload) : NULL;
 }
 void scr_await_void(ScrPromise *p) { scr_await_settled(p); }
+void scr_await_void_unobserved(ScrPromise *p) { scr_await_settled_impl(p, false); }
+double scr_await_f64_unobserved(ScrPromise *p) {
+  return scr_await_settled_impl(p, false) ? p->f64 : 0;
+}
+bool scr_await_bool_unobserved(ScrPromise *p) {
+  return scr_await_settled_impl(p, false) ? p->b : false;
+}
+ScrStr *scr_await_str_unobserved(ScrPromise *p) {
+  return scr_await_settled_impl(p, false) && p->payload
+             ? scr_str_retain((ScrStr *)p->payload)
+             : NULL;
+}
+void *scr_await_ref_unobserved(ScrPromise *p) {
+  return scr_await_settled_impl(p, false) && p->payload ? p->retain_fn(p->payload) : NULL;
+}
 
 /* ECMAScript's INTERNAL module-dependency wait. Unlike a user-authored
  * await, an already-completed dependency does not introduce a promise-job

@@ -75,6 +75,21 @@ interface ImplementationShim {
   variant?: (pkgDir: string) => string | undefined;
   /** Every variant entry, for the guard test that compiles each one. */
   variants?: readonly string[];
+  /** Exported subpaths with their own built-in implementation. */
+  subpaths?: readonly ImplementationSubpathShim[];
+}
+
+/** A package subpath (`<name>/<subpath>`) that compiles from its own shim
+ * module, while the package's main entry keeps the shim above. */
+interface ImplementationSubpathShim {
+  /** The subpath after the package name, without the leading slash. */
+  subpath: string;
+  /** The package's declaration entries for the subpath, relative to its
+   * directory: the import and require conditions when both exist. */
+  typesFiles: readonly string[];
+  /** Supported major versions and their shim modules, relative to the shim
+   * root. */
+  versions: ReadonlyMap<number, string>;
 }
 
 const IMPLEMENTATION_SHIMS: ReadonlyMap<string, ImplementationShim> = new Map<
@@ -102,8 +117,11 @@ const IMPLEMENTATION_SHIMS: ReadonlyMap<string, ImplementationShim> = new Map<
       defaultExport: true,
       mainFile: "source/index.js",
       typesFile: "source/index.d.ts",
-      versions: new Map([[5, "chalk/v5.ts"]]),
-      sourceVersions: new Set([4, 6]),
+      versions: new Map([
+        [5, "chalk/v5.ts"],
+        [6, "chalk/v6.ts"],
+      ]),
+      sourceVersions: new Set([4]),
     },
   ],
   [
@@ -130,6 +148,13 @@ const IMPLEMENTATION_SHIMS: ReadonlyMap<string, ImplementationShim> = new Map<
       mainFile: "dist/index.mjs",
       typesFile: "dist/index.d.mts",
       versions: new Map([[2, "hono-node-server/v2.ts"]]),
+      subpaths: [
+        {
+          subpath: "serve-static",
+          typesFiles: ["dist/serve-static.d.mts", "dist/serve-static.d.cts"],
+          versions: new Map([[2, "hono-node-server/serve-static.ts"]]),
+        },
+      ],
     },
   ],
   [
@@ -198,6 +223,8 @@ export function packageShimEntries(): string[] {
   for (const shim of IMPLEMENTATION_SHIMS.values()) {
     for (const entry of shim.versions.values()) entries.add(join(packageShimRoot(), entry));
     for (const entry of shim.variants ?? []) entries.add(join(packageShimRoot(), entry));
+    for (const subpath of shim.subpaths ?? [])
+      for (const entry of subpath.versions.values()) entries.add(join(packageShimRoot(), entry));
   }
   return [...entries].sort();
 }
@@ -308,12 +335,31 @@ function shimEntryForPackageDir(pkgDir: string, expectedName: string | null): st
   return join(packageShimRoot(), shim.variant?.(pkgDir) ?? entry);
 }
 
-/** The shim module `specifier` resolves to from `fromFile`, or null. Only
- * the package's main entry is shimmed; subpath imports resolve as before. */
+/** The shim module an exported subpath's installation resolves to, or null
+ * when the package is not installed at a supported version, or the subpath
+ * has no shim there. */
+function subpathShimEntryFor(pkgDir: string, expectedName: string, subpath: string): string | null {
+  const installed = installedPackageVersion(pkgDir);
+  if (installed === null || installed.name !== expectedName) return null;
+  const shim = IMPLEMENTATION_SHIMS.get(installed.name);
+  const entry = shim?.subpaths?.find((candidate) => candidate.subpath === subpath);
+  if (entry === undefined) return null;
+  const version = entry.versions.get(installed.major);
+  return version === undefined ? null : join(packageShimRoot(), version);
+}
+
+/** The shim module `specifier` resolves to from `fromFile`, or null: the
+ * package's main entry, or one of the exported subpaths a registry entry
+ * implements itself. */
 export function packageShimFor(fromFile: string, specifier: string): string | null {
-  if (!IMPLEMENTATION_SHIMS.has(specifier)) return null;
-  const dir = installedPackageDir(fromFile, specifier);
-  return dir === null ? null : shimEntryForPackageDir(dir, specifier);
+  const name = packageNameOfSpecifier(specifier);
+  const shim = IMPLEMENTATION_SHIMS.get(name);
+  if (shim === undefined) return null;
+  const dir = installedPackageDir(fromFile, name);
+  if (dir === null) return null;
+  if (specifier.length === name.length) return shimEntryForPackageDir(dir, name);
+  if (shim.subpaths === undefined) return null;
+  return subpathShimEntryFor(dir, name, specifier.slice(name.length + 1));
 }
 
 /** The builtin a bare specifier's module is on Node 24, as installed where
@@ -363,11 +409,33 @@ function shimOfDeclarationPath(path: string): { pkgDir: string; shim: Implementa
   return null;
 }
 
+/** The shim module a subpath's installed declaration entry reads as, or
+ * null. The package directory is the path before the package name. */
+function subpathShimOfDeclarationPath(path: string): string | null {
+  if (!/\.d\.[cm]?ts$/.test(path)) return null;
+  for (const shim of IMPLEMENTATION_SHIMS.values()) {
+    for (const subpath of shim.subpaths ?? []) {
+      for (const typesFile of subpath.typesFiles) {
+        const suffix = `/${shim.name}/${typesFile}`;
+        if (!path.endsWith(suffix)) continue;
+        const pkgDir = path.slice(0, path.length - suffix.length + shim.name.length + 1);
+        return subpathShimEntryFor(pkgDir, shim.name, subpath.subpath);
+      }
+    }
+  }
+  return null;
+}
+
 /** The fs-shadow answer for a shimmed package's declaration entry: the
  * installed `index.d.ts` reads as a re-export of the version's shim module,
  * so the checker types each importer against its own version. Undefined
  * for every other path. */
 export function packageShimDeclarationText(path: string): string | undefined {
+  const subpath = subpathShimOfDeclarationPath(path);
+  if (subpath !== null) {
+    const target = JSON.stringify(tsgoPath(subpath));
+    return `// scriptc: this package subpath compiles from its built-in implementation.\nexport * from ${target};\n`;
+  }
   const located = shimOfDeclarationPath(path);
   if (located === null) return undefined;
   const { pkgDir, shim } = located;

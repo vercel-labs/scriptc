@@ -717,6 +717,47 @@ export function lowerStaticHeadersInit(
   return { kind: "seqExpr", stmts, result: builderRef, type: DYN, loc };
 }
 
+/** Whether `lowerStaticHeadersInit` can carry this literal, decided WITHOUT
+ * lowering any name or value: the whole-literal check lets a failed fast
+ * path cost nothing (otherwise earlier fields were lowered before a later
+ * unsupported one made the RequestInit fall back, and the dynamic literal
+ * then lowered them again). Mirrors that helper's null conditions
+ * exactly. */
+function staticHeadersInitSupported(
+  lowerer: Lowerer,
+  literal: ts.ObjectLiteralExpression | ts.ArrayLiteralExpression,
+): boolean {
+  if (ts.isObjectLiteralExpression(literal)) {
+    const seen = new Set<string>();
+    for (const property of literal.properties.nodes) {
+      if (!ts.isPropertyAssignment(property) && !ts.isShorthandPropertyAssignment(property))
+        return false;
+      const key = requestInitLiteralKey(lowerer, property);
+      if (key === null || seen.has(key)) return false;
+      seen.add(key);
+      const valueNode = (
+        ts.isPropertyAssignment(property) ? property.initializer : property.name
+      ) as ts.Expression;
+      if (lowerer.irTypeOf(valueNode).kind !== "string") return false;
+    }
+    return true;
+  }
+  for (const element of literal.elements.nodes) {
+    if (!ts.isArrayLiteralExpression(element) || element.elements.nodes.length !== 2) return false;
+    const nameNode = element.elements.nodes[0];
+    const valueNode = element.elements.nodes[1];
+    if (nameNode === undefined || valueNode === undefined) return false;
+    if (ts.isOmittedExpression(nameNode) || ts.isOmittedExpression(valueNode)) return false;
+    if (
+      lowerer.irTypeOf(nameNode).kind !== "string" ||
+      lowerer.irTypeOf(valueNode).kind !== "string"
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /** A static RequestInit literal: the fields it names evaluate in source
  * order into hidden locals, then a typed native entry builds the same
  * dictionary the checked-dynamic literal would, so the fetch/Request call
@@ -737,27 +778,41 @@ export function lowerStaticRequestInit(
     if (key === null || !REQUEST_INIT_MEMBERS.has(key) || seen.has(key)) return null;
     seen.add(key);
   }
+  // Validate every field's lowering eligibility before lowering ANY value.
+  // A later unsupported field (`cache: undefined`, a non-string method, an
+  // uncarried headers literal) makes the caller lower this literal through
+  // the checked-dynamic path; lowering the earlier fields first only to
+  // discard them charged nested constructor expressions twice per level.
+  for (const property of literal.properties.nodes) {
+    const key = requestInitLiteralKey(lowerer, property)!;
+    const valueNode = (
+      ts.isPropertyAssignment(property) ? property.initializer : property.name
+    ) as ts.Expression;
+    if (REQUEST_INIT_STRING_FIELDS.has(key)) {
+      if (lowerer.irTypeOf(valueNode).kind !== "string") return null;
+    } else if (key === "headers") {
+      if (ts.isObjectLiteralExpression(valueNode) || ts.isArrayLiteralExpression(valueNode)) {
+        if (!staticHeadersInitSupported(lowerer, valueNode)) return null;
+      } else if (lowerer.irTypeOf(valueNode).kind !== "dyn") {
+        return null;
+      }
+    }
+  }
   const stmts: IrStmt[] = [];
   const values = new Map<string, IrExpr>();
   for (const property of literal.properties.nodes) {
-    if (!ts.isPropertyAssignment(property) && !ts.isShorthandPropertyAssignment(property)) {
-      return null;
-    }
     const key = requestInitLiteralKey(lowerer, property)!;
     const valueNode = (
       ts.isPropertyAssignment(property) ? property.initializer : property.name
     ) as ts.Expression;
     let value: IrExpr | null;
     if (REQUEST_INIT_STRING_FIELDS.has(key)) {
-      if (lowerer.irTypeOf(valueNode).kind !== "string") return null;
       value = lowerer.lowerExprExpecting(valueNode, STRING);
     } else if (key === "headers") {
       value =
         ts.isObjectLiteralExpression(valueNode) || ts.isArrayLiteralExpression(valueNode)
           ? lowerStaticHeadersInit(lowerer, valueNode)
-          : lowerer.irTypeOf(valueNode).kind === "dyn"
-            ? lowerer.lowerExprExpecting(valueNode, DYN)
-            : null;
+          : lowerer.lowerExprExpecting(valueNode, DYN);
       if (value === null) return null;
     } else {
       value = lowerer.lowerExprExpecting(valueNode, DYN);

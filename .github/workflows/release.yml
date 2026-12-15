@@ -66,11 +66,19 @@ jobs:
       version: ${{ steps.check.outputs.version }}
       artifact_run: ${{ steps.reuse.outputs.artifact_run || github.run_id }}
       reuse_artifacts: ${{ steps.reuse.outputs.artifact_run != '' }}
+      go_frontend: ${{ steps.frontends.outputs.go }}
+      python_frontend: ${{ steps.frontends.outputs.python }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+
+      - name: Detect optional frontends
+        id: frontends
+        run: |
+          if [ -f frontends/go/go.mod ]; then echo "go=true" >> "$GITHUB_OUTPUT"; else echo "go=false" >> "$GITHUB_OUTPUT"; fi
+          if [ -f frontends/python/pyproject.toml ]; then echo "python=true" >> "$GITHUB_OUTPUT"; else echo "python=false" >> "$GITHUB_OUTPUT"; fi
 
       - name: Setup Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -323,9 +331,11 @@ jobs:
             cp -R "libnode-artifacts/libnode-$platform/." "packages/libnode-$platform/"
           done
           # upload-artifact does not preserve executable bits. Restore the
-          # helper and evaluator modes before pnpm runs its prepack checks.
+          # modes the prepack checks run against; npm marks a package's bin
+          # entries executable in the tarball it packs, which is how the
+          # platform packages ship the compiler, the checker and tsc-ts.
           find packages -type f \( -path '*/bin/scriptc-llvm-codegen' -o -path '*/bin/scriptc-comptime' \) -exec chmod 755 {} +
-          find packages -type f \( -path '*/dist/bin/scriptc' -o -path '*/dist/lib/typescript/lib/tsc' \) -exec chmod 755 {} +
+          find packages -type f \( -path '*/dist/bin/scriptc' -o -path '*/dist/lib/typescript/lib/tsc' -o -path '*/dist/lib/tsc-ts/lib/tsc-ts' \) -exec chmod 755 {} +
           pnpm -r build
 
       - name: Check version sync
@@ -383,6 +393,9 @@ jobs:
             case "$dir" in
               packages/llvm-darwin-*|packages/llvm-linux-*)
                 node scripts/verify-llvm-package-mode.mjs "$packed" "$name"
+                ;;
+              packages/cli-*)
+                node scripts/verify-native-cli-package-mode.mjs "$packed" "$name"
                 ;;
             esac
             publish_log="$RUNNER_TEMP/npm-publish.log"
@@ -716,3 +729,74 @@ jobs:
           gh release edit "$TAG" --draft=false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # The optional frontends publish after npm, on the same release commit, and never block the npm release: a registry
+  # hiccup is retried on the same commit. Both are inert until their package lands.
+  frontend-go-tag:
+    name: Tag the Go frontend
+    needs: [check-release, publish]
+    if: >-
+      !cancelled() && needs.check-release.outputs.should_release == 'true' &&
+      needs.publish.result == 'success' && github.ref == 'refs/heads/main' &&
+      needs.check-release.outputs.go_frontend == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - name: Tag the module on the release commit
+        run: |
+          if [ ! -f frontends/go/go.mod ]; then
+            echo "frontends/go is not present; nothing to tag"
+            exit 0
+          fi
+          tag="frontends/go/v${{ needs.check-release.outputs.version }}"
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            echo "$tag already exists"
+            exit 0
+          fi
+          git tag "$tag" "$GITHUB_SHA"
+          git push origin "$tag"
+
+  frontend-pypi:
+    name: Publish the Python frontend
+    needs: [check-release, publish]
+    if: >-
+      !cancelled() && needs.check-release.outputs.should_release == 'true' &&
+      needs.publish.result == 'success' && github.ref == 'refs/heads/main' &&
+      needs.check-release.outputs.python_frontend == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Trusted publishing: the OIDC token below is the only credential; no PyPI token is stored.
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        if: ${{ hashFiles('frontends/python/pyproject.toml') != '' }}
+        with:
+          python-version: "3.13"
+      - name: Build the wheel and sdist
+        if: ${{ hashFiles('frontends/python/pyproject.toml') != '' }}
+        run: |
+          # The frontend shares the repository version (main's release version).
+          version=$(python -c "import tomllib; print(tomllib.load(open('frontends/python/pyproject.toml', 'rb'))['project']['version'])")
+          if [ "$version" != "${{ needs.check-release.outputs.version }}" ]; then
+            echo "::error::frontends/python version $version does not match the release ${{ needs.check-release.outputs.version }}"
+            exit 1
+          fi
+          python -m pip install build
+          python -m build --outdir frontends/python/dist frontends/python
+      - name: Publish with trusted publishing
+        if: ${{ hashFiles('frontends/python/pyproject.toml') != '' }}
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: frontends/python/dist/
+      - name: Frontend not present yet
+        if: ${{ hashFiles('frontends/python/pyproject.toml') == '' }}
+        run: echo "frontends/python is not present; nothing to publish"

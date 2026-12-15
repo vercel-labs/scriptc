@@ -338,7 +338,7 @@ static bool scr_cl_env_entries(const ScrDyn *env, ScrStr ***keys_out, ScrStr ***
       /* The conversion runs code that may drop the entry holding this
        * borrowed value (a Symbol.toPrimitive hook or a getter): hold it. */
       ScrDyn *held = scr_dyn_retain(value);
-      ScrStr *text = scr_dyn_to_string(held, NULL); /* +1 */
+      ScrStr *text = scr_dyn_string_coerce(held); /* +1 */
       scr_dyn_release(held);
       if (text == NULL) {
         scr_str_release(key);

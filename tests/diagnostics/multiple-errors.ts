@@ -5,7 +5,7 @@ enum Color {
   Red,
   Green,
 }
-const bad = 1 && "mixed";
+const typed = new BigInt64Array(4);
 while (true) {
   break;
 }

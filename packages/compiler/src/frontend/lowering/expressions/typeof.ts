@@ -262,7 +262,11 @@ function lowerTypeofAnswer(
   // `typeof globalThis.module`, `typeof global.require`: the CommonJS module
   // bindings are not properties of the global object in any module, so the
   // answer is "undefined" (asked before the module-object rule below, which
-  // goes by the declared type of `module`).
+  // goes by the declared type of `module`). The global object is mutable,
+  // though: a program that installs the name there
+  // (`globalThis.require = …`) reads its own value, so typeof follows the
+  // write like any other member read. A name the program never writes stays
+  // the constant.
   {
     let operand = expr.expression;
     while (ts.isParenthesizedExpression(operand)) operand = operand.expression;
@@ -271,8 +275,15 @@ function lowerTypeofAnswer(
       !operand.questionDotToken &&
       COMMONJS_MODULE_BINDINGS.has(operand.name.text) &&
       stdlibGlobalNameOf(lowerer, operand.expression) === "globalThis"
-    )
-      return { kind: "strLit", value: "undefined", type: STRING, loc };
+    ) {
+      if (programMayWriteGlobalName(lowerer, operand.name.text, operand)) {
+        const value = lowerer.lowerExpr(operand);
+        if (value.type.kind === "dyn")
+          return { kind: "libCall", fn: "dyn.typeof", args: [value], type: STRING, loc };
+      } else {
+        return { kind: "strLit", value: "undefined", type: STRING, loc };
+      }
+    }
   }
   {
     const moduleValue = lowerModuleValueTypeof(lowerer, expr.expression);
@@ -412,15 +423,22 @@ function lowerTypeofAnswer(
   // so the type cannot answer; the read has no
   // effects.
   // `typeof globalThis.<temporal>`, `typeof globalThis.localStorage`: the
-  // global object has no such property in Node 24.
+  // global object has no such property in Node 24. The global object is
+  // mutable, so a program that installs the name there reads its own value
+  // (`globalThis.localStorage = …; typeof globalThis.localStorage` is
+  // "object" in Node): the constant is the answer only for a name the
+  // program never writes.
   if (
     ts.isPropertyAccessExpression(tested) &&
     !tested.questionDotToken &&
     stdlibGlobalNameOf(lowerer, tested.expression) === "globalThis" &&
     // The CommonJS module bindings are not properties of the global object
-    // either (`typeof globalThis.require` is "undefined" in every module).
-    (nodeUndefinedGlobalProperty(lowerer, tested) ||
-      COMMONJS_MODULE_BINDINGS.has(stdlibGlobalNameOf(lowerer, tested) ?? ""))
+    // by default either (`typeof globalThis.require` is "undefined" in
+    // every module), but an explicit member the program installs there is
+    // read like any other.
+    (COMMONJS_MODULE_BINDINGS.has(stdlibGlobalNameOf(lowerer, tested) ?? "") ||
+      nodeUndefinedGlobalProperty(lowerer, tested)) &&
+    !programMayWriteGlobalName(lowerer, stdlibGlobalNameOf(lowerer, tested) ?? "", tested)
   ) {
     return { kind: "strLit", value: "undefined", type: STRING, loc };
   }
@@ -1067,7 +1085,8 @@ export function lowerDynTypeofTest(
       // type and Node 24 does not define, or a CommonJS binding in an ES
       // module. Node answers "undefined" without reading it, and a read
       // throws ReferenceError (lowerTypeofExpr folds the bare `typeof` the
-      // same way).
+      // same way). A name the program installs on the global object is
+      // read from it instead: `typeof` follows the write, as in Node.
       if (
         commonJsBindingInEsModule(lowerer, operand) ||
         (ts.isIdentifier(operand) &&
@@ -1079,7 +1098,9 @@ export function lowerDynTypeofTest(
         (ts.isPropertyAccessExpression(operand) &&
           !operand.questionDotToken &&
           stdlibGlobalNameOf(lowerer, operand.expression) === "globalThis" &&
-          nodeUndefinedGlobalProperty(lowerer, operand))
+          (COMMONJS_MODULE_BINDINGS.has(stdlibGlobalNameOf(lowerer, operand) ?? "") ||
+            nodeUndefinedGlobalProperty(lowerer, operand)) &&
+          !programMayWriteGlobalName(lowerer, stdlibGlobalNameOf(lowerer, operand) ?? "", operand))
       )
         return {
           kind: "boolLit",

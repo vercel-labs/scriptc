@@ -93,6 +93,14 @@ const ALLOWED = new Map<string, string>([
     "scr_worker.c:scr_worker_reserve_fd_table",
     "process state only: the worker's fd-table reservation",
   ],
+  [
+    "scr_dyn_builtin_methods.c:bm_install_function_members_hook",
+    "the builtin Function member table the JS object model's wrappers read",
+  ],
+  [
+    "scr_urlpattern.c:ws_ops_install",
+    "the URLPattern web-streams ops table (Web Streams classes it wraps)",
+  ],
 ]);
 
 const ATTRIBUTE = /__attribute__\s*\(\s*\(\s*constructor\s*\)\s*\)/g;

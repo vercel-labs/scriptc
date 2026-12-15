@@ -1190,6 +1190,7 @@ static const char *scr_net_uv_reason(int err) {
   switch (err) {
   case EACCES: return "permission denied";
   case EADDRINUSE: return "address already in use";
+  case EPERM: return "operation not permitted";
   case EADDRNOTAVAIL: return "address not available";
   case ENOSPC: return "no space left on device";
   case EPIPE: return "broken pipe";
@@ -2157,7 +2158,8 @@ static bool scr_net_sock_ip_blocked(ScrNetSocket *s, const char *ip, int family)
 /* the dial's local-address bind (defined with the address chain) */
 static int scr_net_sock_bind_local(ScrNetSocket *s, int fd, int family, char *err, size_t errcap);
 /* the Unix/Windows-pipe listener (defined with the listen path entry) */
-static void scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path, int backlog, ScrClosure *cb);
+static void scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path, int backlog,
+                                      unsigned mode, ScrClosure *cb);
 /* libuv's spelling of an errno for the adopted-fd listen path */
 static int scr_net_fd_uv_errno(int err);
 static const char *scr_net_uv_reason(int err);
@@ -4802,6 +4804,10 @@ ScrNetSocket *scr_net_connect_dyn(const ScrDyn *a0, const ScrDyn *a1, const ScrD
   }
   const ScrDyn *opts = NULL;
   ScrDyn *made = NULL; /* a checked value's materialized bag (+1) */
+  /* the owned result of the blockList Get: released on every exit, and
+   * initialized here because a materialization failure below jumps to fail */
+  ScrDyn *block_owned = NULL;
+  const ScrDyn *block_list = NULL;
   const ScrDyn *port = NULL;
   const ScrDyn *host = NULL;
   const ScrDyn *path = NULL;
@@ -4844,6 +4850,27 @@ ScrNetSocket *scr_net_connect_dyn(const ScrDyn *a0, const ScrDyn *a1, const ScrD
     break;
   }
   if (opts_keys) {
+    /* Node reads options.blockList with Get, so a getter-provided list is
+     * honoured. Read it before any other option value is borrowed: the
+     * getter may replace those properties and free what an earlier borrow
+     * pointed at. A getter that throws stops the connect here, before a
+     * socket exists. */
+    block_owned = scr_dyn_obj_read(opts, "blockList", 9);
+    if (scr_exc_pending()) goto fail;
+    if (block_owned != NULL && block_owned->kind == SCR_DYN_UNDEF) {
+      scr_dyn_release(block_owned);
+      block_owned = NULL;
+    }
+    if (block_owned != NULL && scr_net_dyn_truthy(block_owned)) {
+      if (!scr_net_is_block_list(block_owned)) {
+        scr_dyn_prop_type_fail("options.blockList", "an net.BlockList", block_owned);
+        goto fail;
+      }
+      block_list = block_owned;
+    } else if (block_owned != NULL) {
+      scr_dyn_release(block_owned);
+      block_owned = NULL;
+    }
     port = scr_dyn_obj_get(opts, "port", 4);
     host = scr_dyn_obj_get(opts, "host", 4);
     path = scr_dyn_obj_get(opts, "path", 4);
@@ -4858,7 +4885,6 @@ ScrNetSocket *scr_net_connect_dyn(const ScrDyn *a0, const ScrDyn *a1, const ScrD
   bool tos_given = false;
   int adopt_fd = -1;
   const ScrDyn *signal = NULL;
-  const ScrDyn *block_list = NULL;
   if (opts_keys) {
     for (size_t i = 0; i < 3; i++) {
       const ScrDyn *v = scr_dyn_obj_get(opts, om[i], strlen(om[i]));
@@ -4916,14 +4942,6 @@ ScrNetSocket *scr_net_connect_dyn(const ScrDyn *a0, const ScrDyn *a1, const ScrD
     } else {
       signal = NULL;
     }
-    v = scr_dyn_obj_get(opts, "blockList", 9);
-    if (v != NULL && scr_net_dyn_truthy(v)) {
-      if (!scr_net_is_block_list(v)) {
-        scr_dyn_prop_type_fail("options.blockList", "an net.BlockList", v);
-        goto fail;
-      }
-      block_list = v;
-    }
   }
 
   /* net.connect's own `if (options.timeout) socket.setTimeout(...)` */
@@ -4959,6 +4977,7 @@ ScrNetSocket *scr_net_connect_dyn(const ScrDyn *a0, const ScrDyn *a1, const ScrD
     ScrNetSocket *ps = scr_net_connect_path_armed(path->v.str, signal, add_abort);
     if (ps == NULL) {
       /* the signal install threw: the socket was never dialed or registered */
+      scr_dyn_release(block_owned);
       scr_dyn_release(made);
       if (cb != NULL) scr_closure_release(cb);
       return NULL;
@@ -4968,6 +4987,7 @@ ScrNetSocket *scr_net_connect_dyn(const ScrDyn *a0, const ScrDyn *a1, const ScrD
      * allowHalfOpen keeps the write half open after the peer's FIN */
     ps->allow_half_open = allow_half_open;
     if (cb != NULL) scr_net_ls_add(&ps->conn_ls, cb, NULL, true);
+    scr_dyn_release(block_owned);
     scr_dyn_release(made);
     return ps;
   }
@@ -5099,7 +5119,12 @@ ScrNetSocket *scr_net_connect_dyn(const ScrDyn *a0, const ScrDyn *a1, const ScrD
   s->autosel = auto_sel && !local_set && family != 4 && family != 6;
   if (attempt_ms > 0) s->attempt_ms = attempt_ms;
   s->timeout_ms = timeout_ms;
-  if (block_list != NULL) s->block_list = scr_dyn_retain((ScrDyn *)block_list);
+  if (block_list != NULL) {
+    s->block_list = scr_dyn_retain((ScrDyn *)block_list);
+    scr_dyn_release(block_owned); /* the socket holds its own reference */
+    block_owned = NULL;
+    block_list = NULL;
+  }
   s->adopt_fd = adopt_fd;
   if (tos_given) {
     ScrNetSocket *kept = scr_net_sock_set_tos(s, tos);
@@ -5125,6 +5150,7 @@ ScrNetSocket *scr_net_connect_dyn(const ScrDyn *a0, const ScrDyn *a1, const ScrD
   return s;
 
 fail:
+  scr_dyn_release(block_owned);
   scr_dyn_release(made);
   if (cb != NULL) scr_closure_release(cb);
   return NULL;
@@ -5550,7 +5576,8 @@ void scr_net_listen_dyn(ScrNetServer *s, const ScrDyn *a0, const ScrDyn *a1, con
       scr_dyn_release(made);
       return;
     }
-    scr_net_listen_path_impl(s, o.path->v.str, backlog, NULL);
+    unsigned mode = ra && wa ? 0666u : ra ? 0444u : wa ? 0222u : 0u;
+    scr_net_listen_path_impl(s, o.path->v.str, backlog, mode, NULL);
     scr_net_listen_bag_drop(&o);
     scr_dyn_release(made);
     return;
@@ -5655,13 +5682,18 @@ static const char *scr_net_unix_reason(int err) {
 }
 
 /* Fills a sockaddr_un for `path`; false (with errno set) when it does not
- * fit, which libuv reports as ENAMETOOLONG too. */
+ * fit or carries an embedded NUL. Node (libuv) accepts a path that fills
+ * sun_path exactly — no NUL terminator — and reports anything longer, and an
+ * embedded NUL, as EINVAL for both listen and connect. */
 #ifndef _WIN32
 static bool scr_net_unix_addr(const ScrStr *path, struct sockaddr_un *sa) {
   memset(sa, 0, sizeof *sa);
+#if defined(__APPLE__)
+  sa->sun_len = (unsigned char)sizeof *sa;
+#endif
   sa->sun_family = AF_UNIX;
-  if (path->len >= sizeof sa->sun_path || memchr(path->data, '\0', path->len) != NULL) {
-    errno = ENAMETOOLONG;
+  if (path->len > sizeof sa->sun_path || memchr(path->data, '\0', path->len) != NULL) {
+    errno = EINVAL;
     return false;
   }
   memcpy(sa->sun_path, path->data, path->len);
@@ -5763,10 +5795,157 @@ void scr_net_server_address_check(ScrNetServer *s) {
   scr_throw_error_msg(SCR_ERR_ERROR, msg, sizeof msg - 1);
 }
 
+#ifndef _WIN32
+/* SCRIPTC_NET_STAGE_DELAY_MS: a test-only window between creating the
+ * staging directory and opening it, so a race test can replace the entry the
+ * way another user sharing the directory could. No effect when unset. */
+static void scr_net_stage_delay(void) {
+  const char *value = scr_getenv("SCRIPTC_NET_STAGE_DELAY_MS");
+  if (value == NULL) return;
+  int ms = atoi(value);
+  if (ms > 0) (void)usleep((useconds_t)ms * 1000);
+}
+
+/* A private 0700 staging directory beside the socket path. readableAll/
+ * writableAll bind the socket inside it and apply the mode through its
+ * descriptor, so a writer in the target's directory can neither replace the
+ * entry between the bind and the chmod nor plant a link the chmod follows,
+ * and nothing process-wide (the umask) is changed. Returns the directory's
+ * descriptor, or -1 with errno set. */
+static int scr_net_stage_unix_socket(const ScrStr *path, char *temp_dir, size_t cap) {
+  size_t slash = 0;
+  for (size_t i = path->len; i > 0; i--) {
+    if (path->data[i - 1] == '/') {
+      slash = i;
+      break;
+    }
+  }
+  if ((slash == 0 ? 0 : slash) + 20 > cap) {
+    errno = ENAMETOOLONG;
+    return -1;
+  }
+  if (slash == 0) (void)snprintf(temp_dir, cap, ".scriptc-sock-XXXXXX");
+  else {
+    memcpy(temp_dir, path->data, slash);
+    (void)snprintf(temp_dir + slash, cap - slash, ".scriptc-sock-XXXXXX");
+  }
+  if (mkdtemp(temp_dir) == NULL) return -1;
+  scr_net_stage_delay();
+  // The name can be swapped between mkdtemp and the open in a directory
+  // other users can write. O_NOFOLLOW refuses a link; the descriptor then
+  // pins whatever the name resolved to, so verify it is the private
+  // directory this process created before anything runs through it. A
+  // directory another user owns is refused (chmod 0700 does not revoke an
+  // owner), and so is anything that is not a directory; every later step
+  // uses this descriptor, never the name again.
+  int dirfd = open(temp_dir, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (dirfd < 0) {
+    int e = errno;
+    (void)rmdir(temp_dir);
+    errno = e;
+    return -1;
+  }
+  struct stat st;
+  if (fstat(dirfd, &st) != 0) {
+    int e = errno;
+    close(dirfd);
+    (void)rmdir(temp_dir);
+    errno = e;
+    return -1;
+  }
+  if (!S_ISDIR(st.st_mode) || st.st_uid != geteuid()) {
+    close(dirfd);
+    (void)rmdir(temp_dir);
+    errno = EPERM;
+    return -1;
+  }
+  // mkdtemp's 0700 is filtered by the process umask; the stage must be
+  // private whatever it is.
+  if (fchmod(dirfd, (mode_t)0700) != 0) {
+    int e = errno;
+    close(dirfd);
+    (void)rmdir(temp_dir);
+    errno = e;
+    return -1;
+  }
+  if (fstat(dirfd, &st) != 0 || (st.st_mode & 07777) != 0700) {
+    int e = errno;
+    close(dirfd);
+    (void)rmdir(temp_dir);
+    errno = e == 0 ? EPERM : e;
+    return -1;
+  }
+  return dirfd;
+}
+
+/* Drops an unpublished stage: the bound socket (if still there) and the
+ * directory. */
+static void scr_net_drop_unix_stage(int dirfd, const char *temp_dir) {
+  (void)unlinkat(dirfd, "sock", 0);
+  close(dirfd);
+  (void)rmdir(temp_dir);
+}
+
+/* Applies the mode to the staged socket, never through a link (defense in
+ * depth: the staging directory is private and verified, so no other user can
+ * put a name in it). Linux has fchmodat2 with AT_SYMLINK_NOFOLLOW; older
+ * kernels fall back to checking the name is a socket first. */
+static int scr_net_chmod_staged_socket(int dirfd, mode_t mode) {
+#if defined(__linux__)
+#ifndef __NR_fchmodat2
+#define __NR_fchmodat2 452
+#endif
+  if (syscall(__NR_fchmodat2, dirfd, "sock", mode, AT_SYMLINK_NOFOLLOW) == 0) return 0;
+  if (errno != ENOSYS && errno != EINVAL && errno != EOPNOTSUPP) return -1;
+  struct stat st;
+  if (fstatat(dirfd, "sock", &st, AT_SYMLINK_NOFOLLOW) != 0) return -1;
+  if (!S_ISSOCK(st.st_mode)) {
+    errno = EINVAL;
+    return -1;
+  }
+#endif
+  return fchmodat(dirfd, "sock", mode, 0);
+}
+
+/* Publishes the staged socket at `path` without replacing an existing entry,
+ * so a concurrent bind keeps Node's EADDRINUSE. */
+static int scr_net_publish_unix_socket(int dirfd, const char *staged, const char *path) {
+#if defined(__linux__)
+#ifndef __NR_renameat2
+#define __NR_renameat2 316
+#endif
+  if (syscall(__NR_renameat2, dirfd, "sock", AT_FDCWD, path, 1 /* RENAME_NOREPLACE */) == 0)
+    return 0;
+  if (errno != ENOSYS && errno != EINVAL) return -1;
+#endif
+  // Hard links publish without replacing an existing entry (link(2) fails
+  // with EEXIST), and they work on socket files.
+  if (linkat(dirfd, "sock", AT_FDCWD, path, 0) == 0) {
+    (void)unlinkat(dirfd, "sock", 0);
+    return 0;
+  }
+  if (errno != EPERM && errno != EACCES && errno != EOPNOTSUPP) return -1;
+  // Last resort for a filesystem that supports neither: check, then rename.
+  struct stat st;
+  if (lstat(path, &st) == 0) {
+    errno = EEXIST;
+    return -1;
+  }
+  if (rename(staged, path) != 0) return -1;
+  (void)unlinkat(dirfd, "sock", 0);
+  return 0;
+}
+
+#endif
+
 /* server.listen(path[, cb]): binds a Unix socket now; a failure is the
  * deferred 'error', success the deferred 'listening', as for a port. */
 static void scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path /*borrowed*/, int backlog,
-                                     ScrClosure *cb /*moves, nullable*/) {
+                                     unsigned mode, ScrClosure *cb /*moves, nullable*/) {
+  /* Node's pipe mode: `readableAll`/`writableAll` decide the socket file's
+   * mode exactly (0444, 0222 or 0666, not filtered through the caller's
+   * umask), and a plain listen asks for no mode and keeps the bind's
+   * umask-derived 0777. */
   /* Node's isPipeName: a string that reads as a non-negative number is a port */
   double port = scr_string_to_number(path);
   if (port >= 0) {
@@ -5794,19 +5973,95 @@ static void scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path /*borrowed*/,
       abort();
     }
     scr_net_nonblock(fd);
-    if (bind(fd, (struct sockaddr *)&sa, sizeof sa) == 0 &&
-        listen(fd, backlog > 0 ? backlog : 511) == 0) {
-      s->fd = fd;
-      s->listening = true;
-      s->emit_listening = true;
-      scr_str_release(s->unix_path);
-      s->unix_path = scr_str_retain(path);
-      scr_net_watch_read(fd, s, true);
-      scr_net_server_register(s);
-      return;
+    /* readableAll/writableAll set the socket file's mode exactly. The mode
+     * is applied to the socket bind(2) created, not to a path looked up
+     * later: the socket is bound inside a private 0700 directory beside the
+     * target, chmodded through that directory's descriptor, and published at
+     * the target path without replacing an existing entry. A plain listen
+     * asks for no mode (bind's umask-derived 0777) and binds at the path
+     * directly. No process-wide state (the umask) is touched. */
+    char temp_dir[PATH_MAX];
+    char staged[PATH_MAX];
+    int dirfd = -1;
+    int stage_error = 0;
+    struct sockaddr_un bind_sa = sa;
+    bool staged_bind = false;
+    bool wants_mode = mode != 0 && sa.sun_path[0] != '\0';
+    if (wants_mode) {
+      dirfd = scr_net_stage_unix_socket(path, temp_dir, sizeof temp_dir);
+      if (dirfd < 0) stage_error = errno;
+#if defined(__linux__)
+      else {
+        // The directory's own descriptor names the stage: the bind lands in
+        // the inode opened above even if the name was replaced since.
+        int n = snprintf(staged, sizeof staged, "/proc/self/fd/%d/sock", dirfd);
+        if (n > 0 && (size_t)n < sizeof staged && (size_t)n < sizeof bind_sa.sun_path) {
+          memset(&bind_sa, 0, sizeof bind_sa);
+          bind_sa.sun_family = AF_UNIX;
+          memcpy(bind_sa.sun_path, staged, (size_t)n);
+          staged_bind = true;
+        } else {
+          scr_net_drop_unix_stage(dirfd, temp_dir);
+          dirfd = -1;
+          stage_error = ENAMETOOLONG;
+        }
+      }
+#else
+      else {
+        int n = snprintf(staged, sizeof staged, "%s/sock", temp_dir);
+        if (n > 0 && (size_t)n < sizeof staged && (size_t)n < sizeof bind_sa.sun_path) {
+          memset(&bind_sa, 0, sizeof bind_sa);
+          bind_sa.sun_family = AF_UNIX;
+          memcpy(bind_sa.sun_path, staged, (size_t)n);
+          staged_bind = true;
+        } else {
+          scr_net_drop_unix_stage(dirfd, temp_dir);
+          dirfd = -1;
+          stage_error = ENAMETOOLONG;
+        }
+      }
+#endif
     }
-    err = errno;
-    close(fd);
+    if (wants_mode && !staged_bind) {
+      // No private stage, no mode: report the failure rather than bind a
+      // socket whose requested mode was silently ignored.
+      err = stage_error == 0 ? ENAMETOOLONG : stage_error;
+      close(fd);
+    } else {
+      int bound = bind(fd, (struct sockaddr *)&bind_sa, sizeof bind_sa);
+      if (bound == 0 && listen(fd, backlog > 0 ? backlog : 511) == 0) {
+        int mode_error = 0;
+        if (wants_mode) {
+          scr_net_stage_delay();
+          if (scr_net_chmod_staged_socket(dirfd, (mode_t)mode) != 0) mode_error = errno;
+          else if (scr_net_publish_unix_socket(dirfd, staged, path->data) != 0)
+            mode_error = errno;
+        }
+        if (staged_bind) {
+          scr_net_drop_unix_stage(dirfd, temp_dir);
+          dirfd = -1;
+        }
+        if (mode_error == 0) {
+          s->fd = fd;
+          s->listening = true;
+          s->emit_listening = true;
+          scr_str_release(s->unix_path);
+          s->unix_path = scr_str_retain(path);
+          scr_net_watch_read(fd, s, true);
+          scr_net_server_register(s);
+          return;
+        }
+        err = mode_error == EEXIST ? EADDRINUSE : mode_error;
+        close(fd);
+      } else {
+        err = errno;
+        if (staged_bind) scr_net_drop_unix_stage(dirfd, temp_dir);
+        /* `sa.sun_path` is not NUL-terminated when the name fills it exactly;
+         * the ScrStr's own buffer is. */
+        if (bound == 0) (void)unlink(path->data);
+        close(fd);
+      }
+    }
   } else {
     err = errno;
   }
@@ -5828,7 +6083,7 @@ static void scr_net_listen_path_impl(ScrNetServer *s, ScrStr *path /*borrowed*/,
 
 void scr_net_listen_path(ScrNetServer *s, ScrStr *path /*borrowed*/,
                          ScrClosure *cb /*moves, nullable*/) {
-  scr_net_listen_path_impl(s, path, 0, cb);
+  scr_net_listen_path_impl(s, path, 0, 0u, cb);
 }
 
 /* ── the caller-lookup dial (net.connect with a lookup option) ─────────
@@ -9537,7 +9792,11 @@ int scr_net_sock_fd(ScrNetSocket *s) { return s->fd; }
 
 /* The host a client socket was told to dial (Node's socket._host). +1;
  * NULL on server sockets. */
-ScrStr *scr_net_sock_dial_name(ScrNetSocket *s) { return scr_str_retain(s->host_name); }
+ScrStr *scr_net_sock_dial_name(ScrNetSocket *s) {
+  /* an idle socket never dialed (tls.connect's adoption probe reads this
+   * before the socket is checked): no name to answer */
+  return s != NULL && s->host_name != NULL ? scr_str_retain(s->host_name) : NULL;
+}
 
 /* Drain up to n bytes of the receive buffer (peeked/unshifted bytes) —
  * consumers call this BEFORE the fd so re-queued bytes keep their
@@ -9910,6 +10169,16 @@ static bool scr_net_sock_settle(ScrNetSocket *sock) {
     scr_net_server_release(sock->conn_pending);
     sock->conn_pending = NULL;
   }
+  /* A settled socket dispatches no further listener, so the AsyncLocalStorage
+   * snapshots it captured with it are dead weight — and keeping them can
+   * form a cycle the collector cannot see: a Set (or Map key) holding the
+   * socket, stored in a store reached through the socket's own snapshot
+   * (Set -> socket -> snapshot -> store -> Set). Drop them with the
+   * listeners. */
+  scr_als_ctx_release(sock->als);
+  sock->als = NULL;
+  scr_als_ctx_release(sock->end_ctx);
+  sock->end_ctx = NULL;
   scr_net_sock_unregister(sock);
   return !scr_exc_pending();
 }

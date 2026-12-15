@@ -556,11 +556,10 @@ function declaredReturnTypeInner(
     return decl.modifiers?.nodes.some((modifier) => modifier.kind === ts.SyntaxKind.AsyncKeyword)
       ? { kind: "promise", inner: DYN }
       : DYN;
-  // A JS function returning a value whose type rests on an undecided
-  // overload (guessedOverloadValue): the inferred result is the first
-  // overload's, which the returned value need not have.
+  // A function returning a value whose type rests on an undecided
+  // overload (guessedOverloadValue): the inferred result is the resolved
+  // overload's guess, which the returned value need not have.
   if (
-    isJsSourceFile(ts.getSourceFileOfNode(decl)) &&
     !decl.type &&
     !decl.asteriskToken &&
     !hasExplicitJsDocReturn(decl) &&

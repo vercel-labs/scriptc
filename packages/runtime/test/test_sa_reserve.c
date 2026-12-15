@@ -79,7 +79,13 @@ int main(void) {
     memset(blocks[i], (int)(i & 0xff), SIZE);
   }
   check(scr_sa.span != 0 && scr_sa.span < ((uintptr_t)12 << 30), "the window is smaller");
-  for (size_t i = 0; i < COUNT; i++) check(in_arena(blocks[i]), "every block comes from the arena");
+  /* The startup budget (SCR_SA_SCRATCH_BYTES) is served by the system
+   * allocator; the first small allocation past it opens the window. Every
+   * block from there on comes from the arena. */
+  size_t first_in = 0;
+  while (first_in < COUNT && !in_arena(blocks[first_in])) first_in++;
+  for (size_t i = first_in; i < COUNT; i++)
+    check(in_arena(blocks[i]), "every block past the startup budget comes from the arena");
   pthread_t threads[THREADS];
   for (int t = 0; t < THREADS; t++)
     check(pthread_create(&threads[t], NULL, allocate, thread_blocks[t]) == 0, "start a thread");

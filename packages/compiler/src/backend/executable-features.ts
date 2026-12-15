@@ -1,6 +1,10 @@
 /** Runtime requirements derived from the lowered program, shared by compiler hosts. */
 import { type IrModule } from "../ir/ir.js";
-import { jsObjectModelFact, moduleRuntimeFeatures } from "../ir/runtime-features.js";
+import {
+  jsObjectModelFact,
+  moduleRuntimeFeatures,
+  type RuntimeFeatures,
+} from "../ir/runtime-features.js";
 import { hasForeignFfiCallback } from "./ffi-callbacks.js";
 import type { NativeLinkFeatures } from "./native-link-info.js";
 import { withRequiredLinkFeatures } from "./native-link-info-core.js";
@@ -24,8 +28,11 @@ export function executableLinkFeatures(
   largePages = false,
   debugSources = false,
   coff = false,
+  /** The module's runtime features when the caller already computed them
+   * (the LLVM emitter does, in its one walk of the module). */
+  knownRuntimeFeatures?: RuntimeFeatures,
 ): NativeLinkFeatures {
-  const features = moduleRuntimeFeatures(mod);
+  const features = knownRuntimeFeatures ?? moduleRuntimeFeatures(mod);
   // A Node island can hand its own AbortSignal to any native receiver of one,
   // and a native signal then stands for it (scr_node_island_abort.c); a
   // FileHandle web stream reaches the stream machinery's signals too.
@@ -200,6 +207,7 @@ export function executableLinkFeatures(
     x509: features.x509 || features.tls,
     webcrypto: features.webcrypto,
     perfLoop: features.perfLoop,
+    ...(features.urlPattern ? { urlPattern: true } : {}),
     ...(features.webSocket ? { webSocket: true } : {}),
     ...(features.icu ? { intl: true } : {}),
   });
@@ -209,5 +217,27 @@ export function executableLinkFeatures(
   // unit too. ELF and Mach-O drop the unreachable caller and keep the
   // pay-for-use floor. dynInvoke requires no other unit.
   if (coff && linked.eventTarget) linked.dynInvoke = true;
+  // COFF also keeps scr_async_dyn.c's process-listener introspection
+  // functions (process.listenerCount, process.listeners and
+  // process.removeAllListeners), which call the process event registries in
+  // scr_events.c. A program that links that unit for any other reason
+  // (util.parseArgs's dynamic values select the dyn-invoke unit, a held
+  // http2 session type the async unit) keeps those functions on Windows, so
+  // the events unit must link too. ELF and Mach-O drop the unreachable
+  // callers and keep the pay-for-use floor. Every program that reaches the
+  // functions selects the events unit with them (the PROCESS_EVENT lib fns).
+  // The condition is scr_async_dyn.c's predicate in runtime-pack-matrix.mjs.
+  if (
+    coff &&
+    (linked.dynAsync === true ||
+      linked.dynInvoke === true ||
+      linked.dc === true ||
+      linked.fileHandle === true ||
+      linked.fetch === true ||
+      linked.nodeIsland === true ||
+      linked.nodeTest === true ||
+      linked.dnsResolve === true)
+  )
+    linked.events = true;
   return linked;
 }

@@ -25,6 +25,8 @@ export interface NodeIslandMarker {
   /** The construct, as a short phrase for messages. */
   construct: string;
   loc: SrcLoc;
+  /** The 1-based source line of the site, for diagnostics that name it. */
+  line?: number;
   /** For `builtin-patch`: the builtin module member the module patches
    * ("fs.readFileSync"; "fs.*" when the source is not an object literal). */
   member?: string;
@@ -554,11 +556,13 @@ class ModuleScanner {
     member?: string,
   ): void {
     if (this.markers.length >= MARKER_CAP) return;
+    const start = ts.tokenStartOfNode(node);
     this.markers.push({
       rule,
       reason,
       construct,
-      loc: { file: this.sf.fileName, start: ts.tokenStartOfNode(node), end: node.end },
+      loc: { file: this.sf.fileName, start, end: node.end },
+      line: ts.getLineAndCharacterOfPosition(this.sf, start).line + 1,
       ...(member === undefined ? {} : { member }),
     });
   }

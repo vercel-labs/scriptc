@@ -551,8 +551,12 @@ export const DYNAMIC_WORKLOADS = new Set([
   "bench/regex-tokenizer",
   "bench/untyped-handoff",
   "bench/request-context",
-  // Promise.all over a typed promise array routes through the checked
-  // combinator, which links the dynamic tier.
+  // async-pipeline links the checked Promise.all combinator again on
+  // canary: main removed this entry before 0.5.1 when it made a typed
+  // promise array settle statically, and the v0.5.2 merge kept main's list
+  // without canary taking the lowering fix. Listed until that lowering is
+  // ported back (agent A owns it). inspect-getters is NOT listed: the
+  // release compile links no listed dynamic-tier symbol.
   "bench/async-pipeline",
 ]);
 

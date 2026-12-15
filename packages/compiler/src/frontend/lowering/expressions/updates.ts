@@ -15,6 +15,8 @@ import {
 import { isStrictCode } from "../strict-mode.js";
 import { isPrivateWriteReceiver } from "../private-brands.js";
 import { prototypeViewable, receiverPrototypeView } from "../class-prototypes.js";
+import { classPropertiesHelper } from "../class-dynamic-dispatch.js";
+import { runtimeRooted } from "../class-descriptors.js";
 import type { Lowerer } from "../lowerer.js";
 import {
   type FieldTarget,
@@ -51,9 +53,15 @@ import { refuseShadowedImplicitReader } from "../handle-properties.js";
 import { classToNumberConversion } from "../class-to-primitive.js";
 import { lowerPrimitiveUnionNumber } from "../lower-calls.js";
 import { dynUndefinedExpr, nodeThrowExpr, numLit, varRef } from "../../../ir/build.js";
+import { classFieldTarget } from "./property-access.js";
 import { fenceNodeModuleMutation } from "../lower-node-module.js";
 import { fenceCopiedKeyedWrite } from "./asserted-receiver.js";
-import { findStaticOn, staticFieldWriteTarget } from "../lower-classes.js";
+import {
+  findStaticOn,
+  staticAccessorFieldTarget,
+  staticAccessorWriteValue,
+  staticFieldWriteTarget,
+} from "../lower-classes.js";
 import { checkRefusedMemberUse } from "../class-member-refusals.js";
 import { fenceReadonlyExpandoWrite } from "../lower-expando.js";
 import { nsWritableTarget } from "../lower-namespaces.js";
@@ -64,7 +72,12 @@ import type { CompoundOp } from "../surfaces.js";
 import { tryLowerExpression } from "./try-lower-expression.js";
 import { hasRuntimeStatics, runtimeStaticDefines } from "../class-runtime-statics.js";
 import { declareContextLocal } from "../function-context.js";
-import { keyedFieldTarget, keyedFieldWrite, saveKeyedFieldKey } from "./keyed-field-targets.js";
+import {
+  elementAccessorFieldTarget,
+  keyedFieldTarget,
+  keyedFieldWrite,
+  saveKeyedFieldKey,
+} from "./keyed-field-targets.js";
 
 /** Read-modify-write updates read the member first: an unassigned
  * deferred-init receiver throws Node's member-read TypeError. */
@@ -634,11 +647,23 @@ export function lowerIncDec(
       }));
     }
     const target = ts.isPropertyAccessExpression(access)
-      ? lowerer.fieldTarget(access)
-      : (symbolFieldTarget(lowerer, access) ?? keyedFieldTarget(lowerer, access, true));
+      ? (lowerer.fieldTarget(access) ?? staticAccessorFieldTarget(lowerer, access))
+      : (symbolFieldTarget(lowerer, access) ??
+        elementAccessorFieldTarget(lowerer, access, raw) ??
+        keyedFieldTarget(lowerer, access, true));
     if (target && lowerer.dynConvertible(target.fieldType)) {
       checkDeferredMemberReceiver(lowerer, target, access);
       target.obj = save(target.obj, "%incrementReceiver");
+      /* The accessor's name comes from the key's type; the computed key
+       * itself may have effects, and runs after the receiver and before
+       * the getter. */
+      if (
+        ts.isElementAccessExpression(access) &&
+        (target.container === "accessor" ||
+          target.container === "unionMember" ||
+          target.container === "staticAccessor")
+      )
+        stmts.push({ kind: "exprStmt", expr: lowerer.lowerExpr(access.argumentExpression), loc });
       saveKeyedFieldKey(target, save);
       return finish(lowerer.fieldGetExpr(target, loc, access), (value) =>
         lowerer.fieldSetStmt(
@@ -842,6 +867,228 @@ function bigintStep(op: "+" | "-", old: IrExpr, loc: SrcLoc): IrExpr {
     fn: op === "+" ? "bigint.add" : "bigint.sub",
     args: [old, one],
     type: BIGINT_T,
+    loc,
+  };
+}
+
+/** A class instance keeps the own properties a program defines on it in its
+ * property bag. An own property there shadows the class's accessor: Node's
+ * [[Set]] stops at the receiver's first own descriptor and never walks on to
+ * the prototype's setter. `write` lowers the declared-setter write used only
+ * when the instance holds no own descriptor of the name. The receiver and the
+ * right-hand side run first, as Node evaluates them before [[Set]], so the bag
+ * and the descriptor are read only after a right-hand side has had its chance
+ * to define the own property. A JavaScript class pays for the test on every
+ * accessor write; a typed class only when the program defines an own property
+ * of the accessor's name on an instance somewhere (instanceDefinedAccessors).
+ * Null for every other target. */
+function ownAccessorWrite(
+  lowerer: Lowerer,
+  target: Extract<FieldTarget, { container: "accessor" }>,
+  blame: ts.Node,
+  value: IrExpr,
+  loc: SrcLoc,
+  write: (writeValue: IrExpr) => IrStmt,
+): IrStmt | null {
+  if (
+    target.field.startsWith("#") ||
+    target.field.startsWith("%") ||
+    target.field.startsWith("sym:")
+  )
+    return null;
+  if (target.obj.type.kind !== "object") return null;
+  const info = lowerer.classes.get(target.className);
+  if (!info || info.decl === null || runtimeRooted(info)) return null;
+  if (
+    !lowerer.instanceDefinesAccessor(target.field) &&
+    (!isJsSourceFile(ts.getSourceFileOfNode(info.decl)) ||
+      !isJsSourceFile(ts.getSourceFileOfNode(blame)))
+  )
+    return null;
+  const receiverValue = target.obj;
+  const receiver = lowerer.declareHiddenLocal("%ownAccessorReceiver", receiverValue.type);
+  const bag = lowerer.declareHiddenLocal("%ownAccessorBag", DYN);
+  const stored = lowerer.declareHiddenLocal("%ownAccessorValue", value.type);
+  const descriptor = lowerer.declareHiddenLocal("%ownAccessorDescriptor", DYN);
+  const receiverRef = (): IrExpr => varRef(receiver.id, receiverValue.type, loc);
+  const bagRef = (): IrExpr => varRef(bag.id, DYN, loc);
+  const storedRef = (): IrExpr => varRef(stored.id, stored.type, loc);
+  const descriptorRef = (): IrExpr => varRef(descriptor.id, DYN, loc);
+  const boxed = (expr: IrExpr): IrExpr => lowerer.coerceToExpected(expr, DYN);
+  const key: IrExpr = { kind: "strLit", value: target.field, type: STRING, loc };
+  const present: IrExpr = {
+    kind: "dynTest",
+    test: "undefined",
+    value: descriptorRef(),
+    negated: true,
+    type: BOOL,
+    loc,
+  };
+  // The own descriptor owns the write: its setter runs, or its writable data
+  // property is updated in place. A getter-only accessor or a non-writable
+  // data property is refused by the runtime, and sloppy code ignores exactly
+  // that refusal.
+  const writeOwn: IrStmt = {
+    kind: "exprStmt",
+    expr: {
+      kind: "libCall",
+      fn: "dyn.bagSet",
+      args: [bagRef(), key, boxed(storedRef()), boxed(receiverRef())],
+      type: VOID,
+      loc,
+    },
+    loc,
+  };
+  const hasSetterOrWritable: IrExpr = {
+    kind: "logical",
+    op: "||",
+    left: {
+      kind: "dynTest",
+      test: "undefined",
+      negated: true,
+      value: {
+        kind: "dynKeyGet",
+        value: descriptorRef(),
+        key: { kind: "strLit", value: "set", type: STRING, loc },
+        type: DYN,
+        loc,
+      },
+      type: BOOL,
+      loc,
+    },
+    right: {
+      kind: "dynTest",
+      test: "truthy",
+      value: {
+        kind: "dynKeyGet",
+        value: descriptorRef(),
+        key: { kind: "strLit", value: "writable", type: STRING, loc },
+        type: DYN,
+        loc,
+      },
+      type: BOOL,
+      loc,
+    },
+    type: BOOL,
+    loc,
+  };
+  const ownWriteStmts = (): IrStmt[] =>
+    isStrictCode(blame)
+      ? [
+          {
+            kind: "if",
+            // A strict write to a getter-only accessor or a non-writable data
+            // property throws Node's TypeError, as [[Set]]'s failed
+            // assignment does; anything writable takes the bag write.
+            cond: hasSetterOrWritable,
+            then: [writeOwn],
+            else_: [
+              {
+                kind: "exprStmt",
+                expr: nodeThrowExpr(
+                  1,
+                  "",
+                  `Cannot assign to read only property '${target.field}' of object '#<${target.className}>'`,
+                  VOID,
+                  loc,
+                ),
+                loc,
+              },
+            ],
+            loc,
+          },
+        ]
+      : [
+          {
+            kind: "if",
+            // A setter answers, or an own data property is writable: only
+            // then does the write reach anything.
+            cond: {
+              kind: "logical",
+              op: "||",
+              left: {
+                kind: "dynTest",
+                test: "undefined",
+                negated: true,
+                value: {
+                  kind: "dynKeyGet",
+                  value: descriptorRef(),
+                  key: { kind: "strLit", value: "set", type: STRING, loc },
+                  type: DYN,
+                  loc,
+                },
+                type: BOOL,
+                loc,
+              },
+              right: {
+                kind: "dynTest",
+                test: "truthy",
+                value: {
+                  kind: "dynKeyGet",
+                  value: descriptorRef(),
+                  key: { kind: "strLit", value: "writable", type: STRING, loc },
+                  type: DYN,
+                  loc,
+                },
+                type: BOOL,
+                loc,
+              },
+              type: BOOL,
+              loc,
+            },
+            then: [writeOwn],
+            else_: null,
+            loc,
+          },
+        ];
+  target.obj = receiverRef();
+  return {
+    kind: "block",
+    body: [
+      // Node evaluates the receiver, then the right-hand side, and only then
+      // runs [[Set]]: a right-hand side that defines an own property on the
+      // receiver changes the descriptor the write must consult, so the bag is
+      // read after the value is stored.
+      { kind: "varDecl", localId: receiver.id, init: receiverValue, loc },
+      { kind: "varDecl", localId: stored.id, init: value, loc },
+      {
+        kind: "varDecl",
+        localId: bag.id,
+        init: {
+          kind: "call",
+          callee: classPropertiesHelper(lowerer, loc, true).name,
+          args: [boxed(receiverRef())],
+          type: DYN,
+          loc,
+        },
+        loc,
+      },
+      {
+        kind: "if",
+        // No bag means the instance has defined no own property at all, so
+        // the declared accessor answers and no descriptor is read.
+        cond: { kind: "dynTest", test: "undefined", value: bagRef(), type: BOOL, loc },
+        then: [write(storedRef())],
+        else_: [
+          {
+            kind: "varDecl",
+            localId: descriptor.id,
+            init: {
+              kind: "libCall",
+              fn: "dyn.getOwnPropertyDescriptor",
+              args: [bagRef(), boxed(key)],
+              type: DYN,
+              loc,
+            },
+            loc,
+          },
+          // Only a receiver with no own descriptor of the name reaches the
+          // class's declared setter.
+          { kind: "if", cond: present, then: ownWriteStmts(), else_: [write(storedRef())], loc },
+        ],
+        loc,
+      },
+    ],
     loc,
   };
 }
@@ -1051,6 +1298,85 @@ export function fieldSetStmt(
       loc,
     };
   }
+  if (target.container === "unionMember") {
+    const receiverNode =
+      ts.isPropertyAccessExpression(blame) || ts.isElementAccessExpression(blame)
+        ? blame.expression
+        : undefined;
+    if (receiverNode === undefined) {
+      lowerer.unsupported("SC1090", blame, `assigning the union member '${target.field}'`);
+    }
+    const recvType = target.obj.type;
+    const recv = lowerer.declareHiddenLocal("%unionSetReceiver", recvType);
+    const stored = lowerer.declareHiddenLocal("%unionSetValue", value.type);
+    const recvRef = (): IrExpr => varRef(recv.id, recvType, loc);
+    const valRef = (): IrExpr => varRef(stored.id, value.type, loc);
+    let write: IrStmt | null = null;
+    for (let i = target.arms.length - 1; i >= 0; i--) {
+      const arm = target.arms[i]!;
+      const narrowed: IrExpr = {
+        kind: "unionNarrow",
+        unionId: target.unionId,
+        tag: arm.tag,
+        value: recvRef(),
+        type: arm.type,
+        loc,
+      };
+      const armTarget = classFieldTarget(lowerer, receiverNode, arm.type, target.field, narrowed);
+      if (!armTarget) {
+        lowerer.unsupported("SC1090", blame, `assigning the union member '${target.field}'`);
+      }
+      const armWrite = fieldSetStmt(
+        lowerer,
+        armTarget,
+        lowerer.coerceInto(blame, valRef(), armTarget.fieldType),
+        loc,
+        blame,
+      );
+      write =
+        write === null
+          ? armWrite
+          : {
+              kind: "if",
+              cond: {
+                kind: "unionIsTag",
+                unionId: target.unionId,
+                tag: arm.tag,
+                value: recvRef(),
+                negated: false,
+                type: BOOL,
+                loc,
+              },
+              then: [armWrite],
+              else_: [write],
+              loc,
+            };
+    }
+    if (write === null) lowerer.unsupported("SC1090", blame, `assigning '${target.field}'`);
+    return {
+      kind: "block",
+      body: [
+        { kind: "varDecl", localId: recv.id, init: target.obj, loc },
+        { kind: "varDecl", localId: stored.id, init: value, loc },
+        write,
+      ],
+      loc,
+    };
+  }
+  if (target.container === "staticAccessor") {
+    const info = lowerer.classes.get(target.className);
+    const write = info
+      ? staticAccessorWriteValue(lowerer, info, target.field, value, blame, loc)
+      : null;
+    if (!write) {
+      lowerer.unsupported(
+        "SC1090",
+        blame,
+        `assigning the static accessor '${target.field}' of '${target.className}'`,
+      );
+    }
+    return { kind: "exprStmt", expr: write, loc };
+  }
   if (target.container === "accessor") {
     const setF = lowerer.findMethodOn(
       lowerer.classes.get(target.className) ?? null,
@@ -1063,70 +1389,79 @@ export function fieldSetStmt(
         `assignment to the getter-only property '${target.field}'`,
       );
     checkRefusedMemberUse(lowerer, setF.declarer, `set:${target.field}`, blame);
-    // A name the program reflects on some class prototype: the shared
-    // prototype view may hold a replaced setter (or a data property a
-    // definition put there), so write through it with the instance as the
-    // receiver, as Node's [[Set]] walks the prototype chain.
-    if (lowerer.prototypeMethodAccesses.has(target.field) && prototypeViewable(setF.declarer)) {
-      // The write names the receiver twice; an effectful expression
-      // (`make().x = 1`) runs once, into a hidden local.
-      const receiverValue = lowerer.coerceToExpected(target.obj, DYN);
-      const stable =
-        isSafeToRepeat(receiverValue) || lowerer.fnStack.length === 0
-          ? null
-          : lowerer.declareHiddenLocal("%prototypeReceiver", DYN);
-      const receiver = (): IrExpr =>
-        stable === null ? receiverValue : varRef(stable.id, DYN, loc);
-      // Node's [[Set]] starts at the receiver: the receiver's own class's
-      // prototype may replace what the class that declares the setter put
-      // there, and a base-class parameter can hold any subclass instance.
-      const view = receiverPrototypeView(
-        lowerer,
-        lowerer.classes.get(target.className) ?? null,
-        setF.declarer,
-        receiver(),
-        loc,
-      );
-      if (view && view.start.prototypeReflectionRefusal === undefined) {
-        const store: IrStmt = {
-          kind: "exprStmt",
-          expr: {
-            kind: "libCall",
-            fn: "dyn.reflectSet",
-            args: [
-              view.prototype,
-              lowerer.coerceToExpected(
-                { kind: "strLit", value: target.field, type: STRING, loc },
-                DYN,
-              ),
-              lowerer.coerceToExpected(value, DYN),
-              receiver(),
-            ],
-            type: BOOL,
+    const prototypeOrSetterWrite = (writeValue: IrExpr): IrStmt => {
+      // A name the program reflects on some class prototype: the shared
+      // prototype view may hold a replaced setter (or a data property a
+      // definition put there), so write through it with the instance as the
+      // receiver, as Node's [[Set]] walks the prototype chain.
+      if (lowerer.prototypeMethodAccesses.has(target.field) && prototypeViewable(setF.declarer)) {
+        // The write names the receiver twice; an effectful expression
+        // (`make().x = 1`) runs once, into a hidden local.
+        const receiverValue = lowerer.coerceToExpected(target.obj, DYN);
+        const stable =
+          isSafeToRepeat(receiverValue) || lowerer.fnStack.length === 0
+            ? null
+            : lowerer.declareHiddenLocal("%prototypeReceiver", DYN);
+        const receiver = (): IrExpr =>
+          stable === null ? receiverValue : varRef(stable.id, DYN, loc);
+        // Node's [[Set]] starts at the receiver: the receiver's own class's
+        // prototype may replace what the class that declares the setter put
+        // there, and a base-class parameter can hold any subclass instance.
+        const view = receiverPrototypeView(
+          lowerer,
+          lowerer.classes.get(target.className) ?? null,
+          setF.declarer,
+          receiver(),
+          loc,
+        );
+        if (view && view.start.prototypeReflectionRefusal === undefined) {
+          const store: IrStmt = {
+            kind: "exprStmt",
+            expr: {
+              kind: "libCall",
+              fn: "dyn.reflectSet",
+              args: [
+                view.prototype,
+                lowerer.coerceToExpected(
+                  { kind: "strLit", value: target.field, type: STRING, loc },
+                  DYN,
+                ),
+                lowerer.coerceToExpected(writeValue, DYN),
+                receiver(),
+              ],
+              type: BOOL,
+              loc,
+            },
             loc,
-          },
-          loc,
-        };
-        if (stable === null) return store;
-        return {
-          kind: "block",
-          body: [{ kind: "varDecl", localId: stable.id, init: receiverValue, loc }, store],
-          loc,
-        };
+          };
+          if (stable === null) return store;
+          return {
+            kind: "block",
+            body: [{ kind: "varDecl", localId: stable.id, init: receiverValue, loc }, store],
+            loc,
+          };
+        }
       }
-    }
-    return {
-      kind: "exprStmt",
-      expr: lowerer.accessorCall(
-        target.className,
-        `set:${target.field}`,
-        target.obj,
-        [value],
-        VOID,
+      return {
+        kind: "exprStmt",
+        expr: lowerer.accessorCall(
+          target.className,
+          `set:${target.field}`,
+          target.obj,
+          [writeValue],
+          VOID,
+          loc,
+        ),
         loc,
-      ),
-      loc,
+      };
     };
+    // Node's [[Set]] consults the receiver's own descriptor before it walks
+    // the prototype chain: an own accessor a program defined on a JavaScript
+    // class instance answers the write, not the class's accessor.
+    return (
+      ownAccessorWrite(lowerer, target, blame, value, loc, prototypeOrSetterWrite) ??
+      prototypeOrSetterWrite(value)
+    );
   }
   // Record accessor properties: the write calls the %set: closure with
   // the coerced value. A getter-only write never gets here in a clean
@@ -1270,6 +1605,11 @@ export function lowerFieldCompoundValue(
   op: CompoundOp,
   rhsNode: ts.Expression | null,
   loc: SrcLoc,
+  providedTarget?: FieldTarget,
+  /** An element access's computed key, evaluated for its effects after the
+   * receiver and before the getter (the accessor names the property from
+   * the key's type, so the expression itself has no other reader). */
+  computedKey?: () => IrExpr,
 ): IrExpr {
   if (access.expression.kind === ts.SyntaxKind.SuperKeyword) {
     lowerer.unsupported(
@@ -1486,13 +1826,16 @@ export function lowerFieldCompoundValue(
   // that target declined (SC1090 before this).
   const targetOf = (): FieldTarget | null =>
     ts.isPropertyAccessExpression(access)
-      ? (lowerer.fieldTarget(access) ?? assertedUnionFieldTarget(lowerer, access))
+      ? (lowerer.fieldTarget(access) ??
+        staticAccessorFieldTarget(lowerer, access) ??
+        assertedUnionFieldTarget(lowerer, access))
       : (symbolFieldTarget(lowerer, access) ?? keyedFieldTarget(lowerer, access, true));
-  const target = targetOf();
+  const target = providedTarget ?? targetOf();
   if (!target)
     lowerer.unsupported("SC1090", access, "compound assignment to unsupported field targets");
   checkDeferredMemberReceiver(lowerer, target, access);
   target.obj = save(target.obj, "%compoundReceiver");
+  if (computedKey !== undefined) body.push({ kind: "exprStmt", expr: computedKey(), loc });
   saveKeyedFieldKey(target, save);
   // Accessors observe getter, RHS side effects, then setter, all through
   // the saved receiver.

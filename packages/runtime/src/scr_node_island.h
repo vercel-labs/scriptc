@@ -204,6 +204,12 @@ void scr_process_events_to_node(void);
 /* process.on (0), once (1), prependListener (2), removeListener (3),
  * prependOnceListener (4). */
 void scr_ni_process_listen(int mode, const char *event, ScrDyn *listener);
+/* process.listeners/listenerCount/removeAllListeners once Node's `process`
+ * is the registry: Node's answers, in Node's order. A NULL event to
+ * remove_all clears every event. */
+ScrDyn *scr_ni_process_listeners(ScrStr *event);
+double scr_ni_process_listener_count(ScrStr *event);
+void scr_ni_process_remove_all_listeners(ScrStr *event);
 int scr_ni_uncaught(bool from_promise);          /* scr_uncaught_exception_hook */
 void scr_ni_promise_unhandled(ScrPromise *p);    /* scr_urj_node_fn */
 void scr_ni_promise_handled(ScrPromise *p);      /* scr_rjh_notify_fn */

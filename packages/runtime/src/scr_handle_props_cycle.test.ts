@@ -44,6 +44,7 @@ test.skipIf(process.platform === "win32")(
           "scr_record_source_get.c",
           "scr_string.c",
           "scr_array.c",
+          "scr_context.c",
           "scr_arena.c",
           "scr_map.c",
           "scr_exception.c",

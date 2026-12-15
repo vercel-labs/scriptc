@@ -9,8 +9,8 @@
  * IR encoding.
  *
  * Nothing in the normal compile path imports this module. It parses and
- * reports; schema validation, capability enforcement, and normalization are
- * later stages. */
+ * reports; external-validate.ts owns schema validation, capability
+ * enforcement, and the semantic pass over the decoded module. */
 import { decodeModuleBinary, isIrEncoding } from "./codec.js";
 import { IR_CODEC_LAYOUT } from "./codec.generated.js";
 import type { IrModule } from "./ir.js";
@@ -27,7 +27,7 @@ export const MIN_SUPPORTED_IR_VERSION = 17 as const;
 export const MAX_JSON_DEPTH = 256;
 
 /** Bound on IR expression/statement/type nesting, enforced by the schema
- * validator that later stages add. */
+ * validator (external-validate.ts). */
 export const MAX_IR_NESTING_DEPTH = 128;
 
 /** The first bytes of the framed binary form. */

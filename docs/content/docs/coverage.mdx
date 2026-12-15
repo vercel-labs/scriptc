@@ -354,6 +354,7 @@ Some code compiles but can behave differently than under Node.js. Coverage repor
 - `SC6003`: `localeCompare` compares a string literal outside the built-in Latin-script collation.
 - `SC6004`: a call passes a class instance to a function that casts it to an unrelated class, or a value typed by an interface that extends `Error` is handed to a slot typed by an `Error` class.
 - `SC6007`: an object or array made in a Node island is copied where Node.js keeps one object: it is converted to an array type of the program, or to a record type that declares a string-keyed dictionary or a library object (an assertion, a typed binding of an `any` value, a typed parameter of a callback the island calls), or it is stored untyped in a member, an element, a reassigned binding or a container and given a type after it is read back; see [Objects converted from Node islands](/docs/limitations#runtime-differences-from-nodejs).
+- `SC6010`: code generation from strings (`new Function`, `Function(...)`, `eval`) inside npm package code throws an `EvalError` when it runs, where Node.js compiles the string there. Pass the arguments directly, or run Node.js with `--disallow-code-generation-from-strings` to match.
 - `SC6012`: a JavaScript statement that doesn't compile sits in the `try` block of a `try`/`catch` in the same function. It throws when it runs, so the `catch` clause runs even where the statement would have completed under Node.js, and the compiled program [doesn't report it at run time](/docs/dependencies).
 - `SC6013`: a statement writes a member that the program added to the library `Promise` type, such as `Promise<T> & { status?: string }`. A compiled promise holds no members of its own, so the write throws a `TypeError` when it runs on a promise the program made. Keep the state beside the promise, in a wrapper record or in a `WeakMap` keyed by the promise.
 - `SC6014`: the program observes the key order of a record type whose objects create their keys in orders scriptc doesn't follow per object, such as a spread of a value whose key order isn't known, or `Object.assign` adding two or more optional properties from a value converted at run time. The warning names the type once, by its keys, and the objects the program builds can still list their keys as under Node.js; see [Record identity and property order](/docs/limitations#record-identity-and-property-order).
@@ -374,7 +375,7 @@ Coverage caches its result. Running it again on an unchanged program, or after e
 
 ## Machine-readable diagnostics
 
-For editors, CI annotations, and other tools, `scriptc coverage --print=diagnostics` and `scriptc build --print=diagnostics` write one JSON document to stdout instead of the human-readable report. The exit status is unchanged. The document looks like this:
+For editors, CI annotations, and other tools, `scriptc coverage --print=diagnostics`, `scriptc build --print=diagnostics`, and `scriptc build --lib --profile <profile.json> --print=diagnostics` write one JSON document to stdout instead of the command's usual output. The exit status is unchanged. A library build reports the profile path as `entry`, because the profile names the invocation, and keeps each diagnostic at its original source location. On success it reports the archive as `artifact` and the contract sidecar, when the profile declares one, as `sidecar`. The document looks like this:
 
 ```json
 {
@@ -443,6 +444,10 @@ For editors, CI annotations, and other tools, `scriptc coverage --print=diagnost
     <tr>
       <td><code>success</code></td>
       <td>Coverage: no blockers on the entry path (and, with <code>--fail-on=divergences</code>, no divergences). Build: an artifact was produced, named by <code>artifact</code>.</td>
+    </tr>
+    <tr>
+      <td><code>sidecar</code></td>
+      <td>Library builds only, present when the profile declares a <code>sidecar</code> section: the contract sidecar written beside the archive.</td>
     </tr>
     <tr>
       <td><code>phase</code></td>

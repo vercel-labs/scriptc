@@ -31,7 +31,13 @@ import {
   ensureIcuSources,
   icuSourceList,
 } from "./icu-data.mjs";
+import { unitVendorIncludes } from "./unit-includes.mjs";
 import { assertUnwindTails, moveUnwindTailLast, unwindTailCompileFlags } from "./unwind-tail.mjs";
+import {
+  keepsUnwindTable,
+  objectKeepsUnwindTable,
+  packStripsUnwindTables,
+} from "../unwind-units.mjs";
 import { assertPackIcu } from "./pack-icu-check.mjs";
 
 const run = promisify(execFile);
@@ -94,6 +100,13 @@ async function build() {
   const compilerArgs = config.compilerArgs ?? [];
   const archiver = process.env.AR ?? config.archiver ?? "ar";
   const archiverArgs = config.archiverArgs ?? [];
+  const objcopy = process.env.OBJCOPY ?? config.objcopy ?? "llvm-objcopy";
+  // Zig's C driver emits .eh_frame even with -fno-asynchronous-unwind-tables
+  // (it keeps the CIE and FDEs for its own use), so release and speed ELF
+  // objects drop the table after the compile instead.
+  const stripUnwindTables = async (object) => {
+    await run(objcopy, ["--remove-section=.eh_frame", "--remove-section=.eh_frame_hdr", object]);
+  };
   // Optional hardening flags follow what this compiler accepts.
   const hardeningSupport = await probeHardeningSupport({
     compiler,
@@ -161,7 +174,7 @@ async function build() {
     const bytes = await readFile(object);
     if (moveUnwindTailLast(bytes)) await writeFile(object, bytes);
   };
-  const compile = async (source, output, flags) => {
+  const compile = async (source, output, flags, unwindTail = true) => {
     await mkdir(dirname(output), { recursive: true });
     // Zig emits DWARF by default even for optimized C. Packaged runtime
     // objects omit source debug payload, matching clang's default; the
@@ -169,7 +182,7 @@ async function build() {
     await run(compiler, [
       ...compilerArgs,
       ...sourcePathFlags,
-      ...unwindTailFlags,
+      ...(unwindTail ? unwindTailFlags : []),
       ...flags,
       "-g0",
       "-c",
@@ -177,7 +190,7 @@ async function build() {
       "-o",
       output,
     ]);
-    await endUnwindTable(output);
+    if (unwindTail) await endUnwindTable(output);
   };
   // Speed-flavor executable units are emitted through the host LLVM helper
   // (runtime-unit.mjs), which promotes their local symbols and applies the
@@ -456,11 +469,26 @@ async function build() {
     ];
     for (const [flavor, flavorSpec] of flavorPlan) {
       process.stdout.write(`building ${packageManifest.name} ${flavor} runtime\n`);
+      // Release and speed x86-64 ELF runtime objects carry no asynchronous
+      // unwind tables: an Error's backtrace shows the program's own frames,
+      // which the program object describes, and the runtime frames below
+      // them are internal. Dropping the runtime FDEs removes .eh_frame and
+      // .eh_frame_hdr from every executable. Dev and library flavors keep
+      // the tables: a debugger and an app linking the archive may unwind
+      // through them. So does the exception ABI's own unwinder and the Node
+      // island diagnostic report's backtrace (unwind-units.mjs), on every
+      // flavor. Other Linux architectures keep the tables because their
+      // unwinder (libgcc's forced unwind) needs an FDE on every frame
+      // between a throw and its handler; the x86-64 custom unwinder walks
+      // past a frame without one.
+      const dropUnwindTables =
+        (flavor === "release" || flavor === "speed") && packStripsUnwindTables(matrix.target);
+      const unwindTables = !dropUnwindTables;
       // Zig emits DWARF by default, including descriptions of functions
       // removed by section GC. Release packs must opt out explicitly.
       // Zig keeps frame pointers by default; Linux release (and speed) units
-      // drop them (unwinding still uses .eh_frame), which measurably speeds
-      // the small hot runtime leaves. Dev flavors keep them.
+      // drop them, which measurably speeds the small hot runtime leaves.
+      // Dev flavors keep frame pointers.
       const debugFlags =
         flavor.endsWith("release") || flavor === "speed"
           ? [
@@ -483,6 +511,12 @@ async function build() {
                 ...baseVariant.defines,
               ],
             };
+            // The exception ABI's unwinder and the island diagnostic
+            // report's backtrace keep their tables; every other runtime
+            // unit drops them in the release and speed flavors.
+            const unitKeepsUnwind = keepsUnwindTable(unit.source);
+            const unitUnwindTables = unwindTables || unitKeepsUnwind;
+            const unitDropUnwindTables = dropUnwindTables && !unitKeepsUnwind;
             const output = join(
               stagedOutputRoot,
               flavor,
@@ -490,39 +524,38 @@ async function build() {
               variant.id,
               unit.source.replace(/\.c$/, ".o"),
             );
-            const includeFlags = [
-              ...(unit.source === "scr_regex.c" ? ["-I", quickjs] : []),
-              ...(unit.source === "scr_tls.c" ||
-              unit.source === "scr_cipher.c" ||
-              unit.source === "scr_ecdh.c" ||
-              unit.source === "scr_dh.c" ||
-              unit.source === "scr_pki.c" ||
-              unit.source === "scr_webcrypto_aes.c"
-                ? ["-I", join(mbedtls, "include")]
-                : []),
-              ...(unit.source === "scr_zlib.c" ||
-              unit.source === "scr_fetch.c" ||
-              unit.source === "scr_webstream_compress.c"
-                ? ["-I", zlib]
-                : []),
-              ...(unit.source === "scr_brotli.c" ? ["-I", join(brotli, "include")] : []),
-              ...(unit.source === "scr_zstd.c" ? ["-I", zstd] : []),
-              ...(unit.source === "scr_sqlite.c" ? ["-I", sqlite] : []),
-              // The Intl units include ICU's C API headers straight from the
-              // fetched release: the core ones in source/common/unicode/*.h,
-              // and the format ones (udat.h, unumberformatter.h) in
-              // source/i18n/unicode/*.h. scr_intl_icu_system.c includes the
-              // same seam header, and on macOS the header itself turns
-              // renaming off to match the system library's plain names.
-              ...(unit.source === "scr_intl.c" || unit.source === "scr_intl_icu_system.c"
-                ? [
-                    "-I",
-                    join(await icuSourceRoot(), "source", "common"),
-                    "-I",
-                    join(await icuSourceRoot(), "source", "i18n"),
-                  ]
-                : []),
-            ];
+            // The vendor include roots each unit compiles against, from the
+            // table the relocated-header check reads too.
+            const includeFlags = [];
+            for (const key of unitVendorIncludes(unit.source)) {
+              const dirs =
+                key === "quickjs"
+                  ? [quickjs]
+                  : key === "mbedtls"
+                    ? [join(mbedtls, "include")]
+                    : key === "zlib"
+                      ? [zlib]
+                      : key === "brotli"
+                        ? [join(brotli, "include")]
+                        : key === "zstd"
+                          ? [zstd]
+                          : key === "sqlite"
+                            ? [sqlite]
+                            : key === "icu"
+                              ? [
+                                  // ICU's C API headers come straight from
+                                  // the fetched release: the core ones in
+                                  // source/common/unicode/*.h, the format
+                                  // ones (udat.h, unumberformatter.h) in
+                                  // source/i18n/unicode/*.h.
+                                  join(await icuSourceRoot(), "source", "common"),
+                                  join(await icuSourceRoot(), "source", "i18n"),
+                                ]
+                              : (() => {
+                                  throw new Error(`unknown vendor include root ${key}`);
+                                })();
+              for (const dir of dirs) includeFlags.push("-I", dir);
+            }
             // Worker variants link only into executables, whose own TLS block
             // holds every runtime thread-local: on ELF the initial-exec model
             // makes each access one %fs-relative load, where the default
@@ -563,7 +596,7 @@ async function build() {
                   run(compiler, [
                     ...compilerArgs,
                     ...sourcePathFlags,
-                    ...unwindTailFlags,
+                    ...(unitUnwindTables ? unwindTailFlags : []),
                     ...unitFlags,
                     "-g0",
                     ...(speedProfile === null ? [] : ["-Xclang", "-disable-llvm-passes"]),
@@ -586,11 +619,13 @@ async function build() {
                   ),
               }))
             ) {
-              await endUnwindTable(output);
+              if (unitUnwindTables) await endUnwindTable(output);
+              else await stripUnwindTables(output);
               if (unitBuild.profile !== undefined) profileMatches.push(unitBuild.profile);
               for (const name of unitBuild.functions ?? []) profiledFunctions.add(name);
             } else {
-              await compile(join(runtimeSrc, unit.source), output, unitFlags);
+              await compile(join(runtimeSrc, unit.source), output, unitFlags, unitUnwindTables);
+              if (unitDropUnwindTables) await stripUnwindTables(output);
             }
             const built = {
               id: variant.id,
@@ -707,6 +742,10 @@ async function build() {
                     ...matrix.executable_section_elimination.compile_flags,
                     "-std=c11",
                     "-Os",
+                    // scriptc's lre_check_timeout always answers 0, so the
+                    // per-opcode poll in lre_exec only costs a decrement.
+                    // The standalone harnesses keep it for their deadlines.
+                    "-DSCR_LRE_NO_TIMEOUT=1",
                     "-I",
                     quickjs,
                   ]),
@@ -852,7 +891,18 @@ async function build() {
       stagedOutputRoot,
       runtimeForbiddenStrings(config.forbiddenArtifactStrings),
     );
-    if (unwindTailFlags.length > 0) await assertUnwindTails(stagedOutputRoot);
+    if (unwindTailFlags.length > 0) {
+      for (const [flavor] of flavorPlan) {
+        // Release and speed drop the table everywhere except the units that
+        // unwind on purpose (unwind-units.mjs); dev and library keep it on
+        // every object.
+        const shouldCheck =
+          flavor === "release" || flavor === "speed"
+            ? (rel) => objectKeepsUnwindTable(rel)
+            : () => true;
+        await assertUnwindTails(join(stagedOutputRoot, flavor), shouldCheck);
+      }
+    }
     const archiveSpecs = new Map(matrix.archives.map((entry) => [entry.id, entry]));
     const licensed = [
       [join(runtimeRoot, "LICENSE"), "artifacts/licenses/scriptc-runtime.txt", "Apache-2.0"],

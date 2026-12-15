@@ -55,7 +55,13 @@ console.log(box.add(2), box.double);
   expect(crossing.where).toBe("main.ts:12");
 });
 
-test("an interface-typed parameter and its name are reported", () => {
+test("a closed interface-typed parameter stays static", () => {
+  // #4879 stores a closed interface value as the union of its implementing
+  // classes: only Log implements Sink here and only a Log is passed, so
+  // sink.write dispatches statically and no crossing needs a dynamic tier.
+  // (A value that reaches the parameter through an untyped boundary keeps
+  // the class-crossing cause, covered by the `any` cases above.) Node and
+  // the compiled program both print "hihi" then "xx".
   const entries = strictEntries(`
 interface Sink { write(text: string): void }
 class Log implements Sink {
@@ -69,20 +75,7 @@ const log = new Log();
 use(log);
 log.emit("x");
 `);
-  const use = entries.find((entry) => entry.name === "use");
-  expect(use).toBeDefined();
-  const cause = use!.cause;
-  expect(cause).toMatchObject({
-    kind: "class-crossing",
-    className: "Log",
-    parameter: { name: "sink", type: "Sink" },
-  });
-  expect((cause as Extract<UntypedCause, { kind: "class-crossing" }>).where).toBe("main.ts:11");
-  // The methods the interface call reaches through `this` stay static.
-  const names = entries.map((entry) => entry.name);
-  expect(names).not.toContain("Log.write");
-  expect(names).not.toContain("Log.emit");
-  expect(names).not.toContain("Log.twice");
+  expect(entries).toEqual([]);
 });
 
 test("typed method bodies stay static while the crossing's helpers are dynamic", () => {

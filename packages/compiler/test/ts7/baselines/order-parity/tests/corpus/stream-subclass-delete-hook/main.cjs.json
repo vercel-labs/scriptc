@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/stream-subclass-delete-hook/main.cjs"
+ ],
+ "diags": []
+}

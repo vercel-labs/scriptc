@@ -18,7 +18,7 @@ import { arrayOf, NETSOCKET_T, STRING } from "../../ir/ir.js";
 import { mangleRecordNew, mangleRecordStruct } from "../mangle.js";
 import type { IrLibFn } from "../../ir/ir.js";
 import type { LlvmEmitterContext, LibCallExpr, LlValue } from "./expr-context.js";
-import { f64Lit } from "./common.js";
+import { llvmCommentText, f64Lit } from "./common.js";
 
 export function emitNetworkHttpLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
   if (
@@ -333,7 +333,7 @@ export function emitNetworkHttpLibCall(host: LlvmEmitterContext, e: LibCallExpr)
       B.line(
         `${p} = getelementptr inbounds %${mangleRecordStruct(recT.shapeId)}, ptr ${rec}, i64 0, i32 ${fieldIdx(name)}`,
       );
-      B.line(`store ${ty} ${v}, ptr ${p} ; ${name}`);
+      B.line(`store ${ty} ${v}, ptr ${p} ; ${llvmCommentText(name)}`);
     };
     store("address", "ptr", ip);
     const fam = B.tmp();

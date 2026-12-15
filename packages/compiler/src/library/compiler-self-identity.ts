@@ -163,12 +163,15 @@ async function writeInstallDigest(
 export async function compilerImplementationIdentity(
   captureDependencies = true,
   implementationRoot = compilerImplementationRoot(),
+  options: { ignoreInstalledPackages?: boolean } = {},
 ): Promise<CompilerImplementationIdentity> {
   // An installed package path can be a symlink to the package directory, so
   // the scan starts at what the link names: the walk classifies a directory
   // from its own type, and a symlink is not one of the kinds it records.
   const root = await realpath(implementationRoot).catch(() => implementationRoot);
-  const recorded = await readInstallDigest(root);
+  // The record is keyed by root only, so a scan that ignores installed
+  // packages must not replay (or publish) the full-package record.
+  const recorded = options.ignoreInstalledPackages ? null : await readInstallDigest(root);
   if (
     recorded !== null &&
     (await compilerImplementationDependenciesStillMatch(recorded.dependencies))
@@ -196,6 +199,10 @@ export async function compilerImplementationIdentity(
       // the scan so the root directory's captured metadata stays stable.
       if (directory === root && entry.name === INSTALL_RECORD_DIRECTORY && entry.isDirectory())
         continue;
+      // Installed packages are resolved per host (platform optional
+      // dependencies and symlink layouts differ); the compiler's own files,
+      // the checker version and the Node release are its real inputs.
+      if (options.ignoreInstalledPackages === true && entry.name === "node_modules") continue;
       const path = join(directory, entry.name);
       if (entry.isDirectory()) {
         await walk(path);
@@ -231,7 +238,8 @@ export async function compilerImplementationIdentity(
     }
   }
   const digest = hash.digest("hex");
-  await writeInstallDigest(root, digest, dependencies);
+  if (options.ignoreInstalledPackages !== true)
+    await writeInstallDigest(root, digest, dependencies);
   return {
     digest,
     dependencies: captureDependencies ? dependencies : [],

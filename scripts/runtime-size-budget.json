@@ -1,19 +1,19 @@
 {
-  "note": "Stripped --optimization=release executable sizes (bytes) of the programs tests/harness/runtime-dce-guard.test.ts compiles, recorded on Linux x64 with the 0.4.17 LLVM helper and a Zig 0.16-built linux-x64-gnu pack. A change that grows one of them past the allowance records the new size here, so the growth shows up as a diff in review. http-plain's entry was raised for the commit that links the x509/TLS-verifier units wherever TLS links: scr_x509.o and scr_tls_x509.o (~110 KB) join every TLS-linking program so tls.connect's checkServerIdentity can verify the peer certificate, and the entry now records the resulting size. http-iterate's entry was raised for the async-iteration and HTTP/2 concurrency work on canary, which grew the linked stream bridge to 1,010,688 B. http-plain's entry was raised again for the JSON parser's checked-dynamic object work in 0.5.1 (scr_json.c), which its response-body parsing links.",
+  "note": "Stripped --optimization=release executable sizes (bytes) of the programs tests/harness/runtime-dce-guard.test.ts compiles, recorded on Linux x64 with the 0.4.17 LLVM helper and a Zig 0.16-built linux-x64-gnu pack. A change that grows one of them past the allowance records the new size here, so the growth shows up as a diff in review. http-plain's entry was raised for the commit that links the x509/TLS-verifier units wherever TLS links: scr_x509.o and scr_tls_x509.o (~110 KB) join every TLS-linking program so tls.connect's checkServerIdentity can verify the peer certificate, and the entry now records the resulting size. http-iterate's entry was raised for the async-iteration and HTTP/2 concurrency work on canary, which grew the linked stream bridge to 1,010,688 B. http-plain's entry was raised again for the JSON parser's checked-dynamic object work in 0.5.1 (scr_json.c), which its response-body parsing links. hello was raised for the 0.5.x pack: #4958's process IPC listener hooks were installed from a scr_child.c constructor, a section-GC root that kept the child unit in every base link (hello measured 62,056 B); installing them from the first spawn instead leaves the 0.5.x base pack's 52,600 B. The linux-x64-gnu entries were re-measured from the 0.5.2 pack (Zig 0.16 + the pinned 0.5.2 LLVM helper) for the 0.6.0 release: the child IPC hook constructor's removal is folded in (hello 62,056 -> 52,600 B). hello's 52,600 B is the measured size: 49,888 B (the 0.4.17 record) plus 2,712 B of 0.5.x base-pack growth (the async/event-target/JSON code the runtime-profile refresh also covers), measured on this checkout's Zig 0.16 + pinned LLVM 22.1.8 pack with the IPC listener hook moved off the child unit's constructor (it measured 62,056 B with that constructor).",
   "allowance": {
     "percent": 2,
     "bytes": 2048
   },
   "targets": {
     "linux-x64-gnu": {
-      "hello": 49888,
-      "n-body": 179040,
-      "dynamic-properties": 855384,
-      "http-signal": 1156328,
-      "abort-controller": 1503272,
-      "inspect-stack": 816272,
-      "http-plain": 1700408,
-      "http-iterate": 1010688
+      "hello": 52600,
+      "n-body": 192560,
+      "dynamic-properties": 853240,
+      "http-signal": 1054448,
+      "abort-controller": 1456008,
+      "inspect-stack": 844840,
+      "http-plain": 1692384,
+      "http-iterate": 988648
     }
   }
 }

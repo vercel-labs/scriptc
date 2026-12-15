@@ -298,7 +298,11 @@ function verify(reports: Report[]): void {
     "safe-cycle/first.ts",
     "safe-cycle/main.ts",
   ]);
-  expect(get("unsafe-cycle").diagnostics.some((d) => d.code === "SC1016")).toBe(true);
+  // The namespace member reads join the cycle's exact initialization
+  // checks: Node throws "Cannot access 'first' before initialization" at
+  // second.ts, and the compiled program throws the same ReferenceError, so
+  // the cycle needs no SC1016.
+  expect(get("unsafe-cycle").diagnostics).toEqual([]);
   expect(get("commonjs").order).toEqual([
     "commonjs/leaf.cjs",
     "commonjs/left.cjs",

@@ -7,6 +7,7 @@ import {
   clearResolveCaches,
   isNodeModulesPath,
   isSourcePackagePath,
+  nearestInvalidPackageJsonPath,
   projectDtsRuntimeSibling,
   resolveBareModule,
   rememberProjectTypes,
@@ -395,6 +396,32 @@ test("the scriptc export condition leads in the typed world, for self-references
     // A types entry leads the scriptc branch wherever the map lists it.
     expect(resolveBareModule(main, "typed-first")?.typesFile).toBe(
       join(dir, "node_modules/typed-first/types.d.ts"),
+    );
+  } finally {
+    clearResolveCaches();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a manifest field of the wrong type is absent, as Node reads it", async () => {
+  const dir = await projectTree({
+    "node_modules/main-false/package.json": '{ "name": "main-false", "main": false }',
+    "node_modules/main-false/index.js": "exports.ok = true;\n",
+    "node_modules/main-false/index.d.ts": "export declare const ok: boolean;\n",
+    "node_modules/array-manifest/package.json": "[]",
+    "node_modules/array-manifest/index.js": "exports.ok = true;\n",
+  });
+  try {
+    clearResolveCaches();
+    const main = join(dir, "main.ts");
+    // `main` is not a string, so the directory loads its index instead.
+    expect(resolveBareModule(main, "main-false")?.typesFile).toBe(
+      join(dir, "node_modules/main-false/index.d.ts"),
+    );
+    // A document that is JSON but not an object is an invalid package scope.
+    expect(nearestInvalidPackageJsonPath(join(dir, "node_modules/main-false/index.js"))).toBeNull();
+    expect(nearestInvalidPackageJsonPath(join(dir, "node_modules/array-manifest/index.js"))).toBe(
+      join(dir, "node_modules/array-manifest/package.json"),
     );
   } finally {
     clearResolveCaches();

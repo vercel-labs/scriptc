@@ -469,11 +469,21 @@ static bool scr_zlib_codec_mode(int mode) {
 }
 
 static bool scr_zlib_options_parse_object(int mode, const ScrDyn *opts, ScrZlibOptions *out);
+static bool scr_zlib_options_parse_held(int mode, const ScrDyn *opts, ScrZlibOptions *out);
 
 /* A typed options object (a record that crossed into a checked-dynamic
  * slot by reference) is read through its materialized view, as a plain
- * object is. */
+ * object is. A rejected option's error text reads its @@toStringTag,
+ * which may delete the property that holds the option bag itself, so the
+ * parse holds the bag until it has finished with every option. */
 bool scr_zlib_options_parse(int mode, const ScrDyn *opts, ScrZlibOptions *out) {
+  ScrDyn *held = opts ? scr_dyn_retain((ScrDyn *)opts) : NULL;
+  bool ok = scr_zlib_options_parse_held(mode, held, out);
+  scr_dyn_release(held);
+  return ok;
+}
+
+static bool scr_zlib_options_parse_held(int mode, const ScrDyn *opts, ScrZlibOptions *out) {
   if (scr_zlib_codec_mode(mode)) {
     const ScrZlibCodecHooks *hooks = scr_zlib_codec_hooks(mode);
     if (!hooks) scr_trap("scriptc: the codec is not linked\n");
@@ -531,7 +541,20 @@ static bool scr_zlib_options_parse_object(int mode, const ScrDyn *opts, ScrZlibO
   return scr_zlib_base_options(o, 5, out);
 }
 
+static bool scr_zlib_base_options_held(const ScrDyn *o, double flush_max, ScrZlibOptions *out);
+
+/* The ZlibBase reads, shared with the codec units. A rejected member's
+ * error text reads its @@toStringTag, whose getter may delete the property
+ * that holds the option bag; the reads therefore hold the bag they were
+ * handed until the ladder has finished with it. */
 bool scr_zlib_base_options(const ScrDyn *o, double flush_max, ScrZlibOptions *out) {
+  ScrDyn *held = o ? scr_dyn_retain((ScrDyn *)o) : NULL;
+  bool ok = scr_zlib_base_options_held(held, flush_max, out);
+  scr_dyn_release(held);
+  return ok;
+}
+
+static bool scr_zlib_base_options_held(const ScrDyn *o, double flush_max, ScrZlibOptions *out) {
   const ScrDyn *rg = scr_zlib_opt(o, "rejectGarbageAfterEnd");
   out->reject_garbage = rg != NULL && rg->kind == SCR_DYN_BOOL && rg->v.b;
   const ScrDyn *cs = scr_zlib_opt(o, "chunkSize");

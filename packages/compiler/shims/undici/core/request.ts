@@ -1,9 +1,9 @@
 // undici's per-dispatch request record (lib/core/request.js): option
 // validation, header processing, and the handler callbacks with their
 // diagnostics_channel publications.
+import { Readable } from "node:stream";
 import { channels } from "./diagnostics.ts";
 import { InvalidArgumentError, NotSupportedError } from "./errors.ts";
-import type { Readable } from "node:stream";
 import type { DispatchHandlers, DispatchOptions, Profile } from "./types.ts";
 
 export const tokenRegExp = /^[\^_`a-zA-Z\-0-9!#$%&'*+.|~]+$/;
@@ -24,7 +24,11 @@ export class Request {
   /** A streamed body: the request is written chunk by chunk (chunked
    * transfer encoding unless a content-length header was given). Null when
    * the body was a string or bytes. */
-  bodyStream: Readable | null = null;
+  bodyStream: AsyncIterable<Uint8Array | string> | null = null;
+  /** The body when it is a node Readable: a socket teardown destroys it, as
+   * undici's util.destroy(body) does, so a stalled source cannot outlive
+   * the rejected request. */
+  bodyReadable: Readable | null = null;
   /** Bytes handed to the wire so far, for onBodySent's running total. */
   bodyBytesSent: number = 0;
   /** Header name/value pairs in insertion order (host and content-length
@@ -112,6 +116,7 @@ export class Request {
         );
       }
       this.bodyStream = stream;
+      if (body instanceof Readable) this.bodyReadable = body;
     }
 
     this.completed = false;
@@ -336,15 +341,13 @@ function serverName(host: string | null): string | null {
   return /^\d+\.\d+\.\d+\.\d+$/.test(name) ? null : name;
 }
 
-/** The body as a stream, when it is one: a Node Readable, an AsyncIterable
- * of bytes or strings, or an async generator. The parameter is untyped
- * because the body's static type is unknown here; the protocol method is
- * the check. The declared result is the upstream declaration's Readable:
- * a JavaScript caller's other async iterables reach the same streamed
- * write path through this untyped value. */
+/** The body as an async iterable, when it is one: a Node Readable, an
+ * AsyncIterable of bytes or strings, or an async generator. The parameter
+ * is untyped because the body's static type is unknown here; the protocol
+ * method is the check. */
 // oxlint-disable-next-line typescript/no-explicit-any
-function asyncIterableOf(body: any): Readable | null {
+function asyncIterableOf(body: any): AsyncIterable<Uint8Array | string> | null {
   if (typeof body !== "object" || body === null) return null;
   const iterator = body[Symbol.asyncIterator];
-  return typeof iterator === "function" ? (body as Readable) : null;
+  return typeof iterator === "function" ? body : null;
 }

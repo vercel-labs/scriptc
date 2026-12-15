@@ -35,6 +35,14 @@ test(
       // The conversion's own error survives the identity check.
       "refused Error undefined getter boom",
       "stored 1 true",
+      // A key converted from an array whose callback loop is running cannot
+      // keep the one identity, so it refuses like the frozen value.
+      "refused Error SC2020 a dynamic collection key whose value cannot be adopted as the key type is not supported yet",
+      "active key 0 false",
+      // A typed slot may keep the copy for the duration of the loop.
+      "copy 1,2,3",
+      "copy 1,2,3",
+      "copy 1,2,3",
     ]);
   },
 );

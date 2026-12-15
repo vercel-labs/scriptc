@@ -1,6 +1,6 @@
 import { keyedHelperName } from "./stable-names.js";
 import { forwardedTupleType, pureForwardedValues } from "./typed-arguments.js";
-import { dynUndefinedExpr, varRef } from "../../ir/build.js";
+import { dynUndefinedExpr, nodeThrowExpr, varRef } from "../../ir/build.js";
 import { InternalCompilerError } from "../../errors.js";
 import * as ts from "../ts7/adapter.js";
 import { withoutParenthesesTypeWrappers } from "../outer-expressions.js";
@@ -16,6 +16,8 @@ import {
   type SrcLoc,
   UNDEFINED_T,
   VOID,
+  BOOL,
+  NULL_T,
   arrayOf,
   canBoxFuncIntoDyn,
   canConvertToDyn,
@@ -31,6 +33,7 @@ import { arrayValueRead, arrayValueType } from "./array-values.js";
 import { buildArrayConversion } from "./coercions/builders.js";
 import { lowerArraySpreadItems, lowerArrayValueItems } from "./containers/array-construction.js";
 import { restTupleElementTypes, typeKey } from "../type-mapper.js";
+import { lowerScalarUnionNumber } from "./coercions/union-number.js";
 
 function fixedTupleSpreadInfo(
   lowerer: Lowerer,
@@ -147,6 +150,56 @@ export function dynArgumentPack(
   return { stmts, pack: ref };
 }
 
+/** The types of the argument slots beyond the `named` parameters the union
+ * arms already declare, with the flattening completeArgs performs: a fixed
+ * tuple spread contributes each field, an empty tuple contributes none, and
+ * a forwarded tuple contributes its values. A union-method helper uses it
+ * to pad the parameter list when every implementation declares fewer
+ * parameters than the interface method.
+ *
+ * Null when a spread's length is known only at run time and it begins after
+ * the named parameters: there is no compile-time slot to pad, so the call
+ * keeps its checked dispatch. */
+export function spreadCompletedArgTypes(
+  lowerer: Lowerer,
+  argNodes: readonly ts.Expression[],
+  named: number,
+): IrType[] | null {
+  const tail: IrType[] = [];
+  let slot = 0;
+  const add = (type: IrType | null): boolean => {
+    if (slot >= named) {
+      if (type === null) return false;
+      tail.push(type);
+    }
+    slot++;
+    return true;
+  };
+  for (const arg of argNodes) {
+    if (!ts.isSpreadElement(arg)) {
+      const type = slot >= named ? (lowerer.mapTypeOf(lowerer.typeOf(arg)) ?? DYN) : null;
+      if (!add(type)) return null;
+      continue;
+    }
+    if (emptyTupleSpread(lowerer, arg.expression)) continue;
+    const pure = pureForwardedValues(lowerer, arg.expression);
+    if (pure !== null) {
+      for (const value of pure) if (!add(value.type)) return null;
+      continue;
+    }
+    const tuple = fixedTupleSpreadInfo(lowerer, arg.expression);
+    if (tuple !== null) {
+      for (const field of tuple.fields) if (!add(field.type)) return null;
+      continue;
+    }
+    // A runtime-length spread fills the arm slots that remain; completeArgs
+    // packs it for them. After them it has no parameter to fill.
+    if (slot >= named) return null;
+    return tail;
+  }
+  return tail;
+}
+
 export function completeArgs(
   lowerer: Lowerer,
   argNodes: readonly ts.Expression[],
@@ -234,7 +287,7 @@ export function completeArgs(
     args[0] = { kind: "seqExpr", stmts, result: args[0]!, type: args[0]!.type, loc };
     return args;
   }
-  type ArgSource = ts.Expression | { ir: IrExpr };
+  type ArgSource = ts.Expression | { ir: IrExpr; node?: ts.Expression | undefined };
   const isIr = (s: ArgSource | undefined): s is { ir: IrExpr } =>
     s !== undefined && !(s instanceof AstNode);
   const sources: ArgSource[] = leading?.map((ir) => ({ ir })) ?? [];
@@ -277,6 +330,9 @@ export function completeArgs(
       type: tuple.type,
       loc: spreadLoc,
     });
+    const literal = ts.isArrayLiteralExpression(withoutParenthesesTypeWrappers(arg.expression))
+      ? (withoutParenthesesTypeWrappers(arg.expression) as ts.ArrayLiteralExpression)
+      : undefined;
     tuple.fields.forEach((field, i) => {
       const read: IrExpr = {
         kind: "recordGet",
@@ -287,6 +343,7 @@ export function completeArgs(
         loc: spreadLoc,
       };
       sources.push({
+        node: literal?.elements.nodes[i] as ts.Expression | undefined,
         ir:
           i === 0
             ? {
@@ -349,7 +406,7 @@ export function completeArgs(
           stmts.push(...ir.stmts);
           ir = ir.result;
         }
-        value = lowerer.coerceInto(blame, ir, slotType);
+        value = lowerer.coerceInto(source.node ?? blame, ir, slotType);
       } else value = lowerer.lowerExprExpecting(source, slotType);
       const saved = lowerer.declareHiddenLocal("%callArg", slotType);
       stmts.push({ kind: "varDecl", localId: saved.id, init: value, loc: value.loc });
@@ -372,7 +429,7 @@ export function completeArgs(
   }
   const out: IrExpr[] = positional.map((shape, i) => {
     const src = sources[i];
-    if (isIr(src)) return lowerer.coerceInto(blame, src.ir, shape.type);
+    if (isIr(src)) return lowerer.coerceInto(src.node ?? blame, src.ir, shape.type);
     const arg = src;
     if (arg && ts.isSpreadElement(arg)) {
       // A spread landing on FIXED parameter positions would need the
@@ -391,6 +448,89 @@ export function completeArgs(
         const absent = omittedArgFor(lowerer, shape.type, loc);
         const effect = lowerStaticallyUndefinedArgument(lowerer, operand);
         if (absent && effect) return defaultAfterUndefined(effect, absent);
+      }
+      if (shape.type.kind === "f64") {
+        // A number parameter is a ToNumber sink in the native ABI, but NOT
+        // in Node: a call passes its argument through unchanged, so a
+        // non-null asserted value that still holds undefined at run time
+        // reaches the callee as undefined, and the callee's own checks see
+        // it. The native slot cannot hold undefined, and ToNumber would turn
+        // a missing value into NaN — a number a validating callee accepts.
+        // The asserted value therefore keeps v0.5.2's refusal at the slot:
+        // the unit arm throws when it is read instead of being converted.
+        // The argument lowers EXACTLY ONCE (never by re-lowering through
+        // lowerExprExpecting, which would duplicate side effects and hidden
+        // locals).
+        const value = lowerer.lowerExprBeforeSlotCoercion(arg, shape.type);
+        let assertedRead: ts.ElementAccessExpression | null = null;
+        {
+          let node: ts.Expression = arg;
+          while (ts.isParenthesizedExpression(node)) node = node.expression;
+          if (ts.isNonNullExpression(node)) {
+            let read: ts.Expression = node.expression;
+            while (ts.isParenthesizedExpression(read)) read = read.expression;
+            if (ts.isElementAccessExpression(read) && !read.questionDotToken) assertedRead = read;
+          }
+        }
+        if (assertedRead !== null && value.type.kind === "union") {
+          // A read whose every consumer treats undefined like NaN lowers to
+          // the numeric read already (the NaN-coded analysis proved the
+          // callee cannot tell the two apart), so the slot's conversion is
+          // Node-exact and nothing is refused.
+          if (lowerer.nanCodedReads?.isNumericRead(assertedRead) === true) {
+            const converted = lowerScalarUnionNumber(lowerer, value, arg, loc);
+            return converted ?? lowerer.coerceExistingInto(arg, value, shape.type);
+          }
+          const unionId = value.type.unionId;
+          const units = [
+            [lowerer.armTag(unionId, UNDEFINED_T), "undefined"] as const,
+            [lowerer.armTag(unionId, NULL_T), "null"] as const,
+          ].filter(([tag]) => tag >= 0);
+          if (units.length > 0) {
+            const held = lowerer.declareHiddenLocal("%callArgAsserted", value.type);
+            const present = (): IrExpr => varRef(held.id, value.type, loc);
+            // The present value converts exactly as the slot did before;
+            // only a unit arm differs, and it throws instead of becoming
+            // NaN (or 0 for null).
+            let result: IrExpr =
+              lowerScalarUnionNumber(lowerer, present(), arg, loc) ??
+              lowerer.coerceExistingInto(arg, present(), shape.type);
+            for (let i = units.length - 1; i >= 0; i--) {
+              const [tag, unit] = units[i]!;
+              result = {
+                kind: "ternary",
+                cond: {
+                  kind: "unionIsTag",
+                  unionId,
+                  tag,
+                  value: present(),
+                  negated: false,
+                  type: BOOL,
+                  loc,
+                },
+                then: nodeThrowExpr(
+                  1,
+                  "",
+                  `a non-null asserted value passed to a number parameter was ${unit} (Node passes ${unit} through; a native number cannot hold it)`,
+                  F64,
+                  loc,
+                ),
+                else_: result,
+                type: F64,
+                loc,
+              };
+            }
+            return {
+              kind: "seqExpr",
+              stmts: [{ kind: "varDecl", localId: held.id, init: value, loc }],
+              result,
+              type: F64,
+              loc,
+            };
+          }
+        }
+        const converted = lowerScalarUnionNumber(lowerer, value, arg, loc);
+        return converted ?? lowerer.coerceExistingInto(arg, value, shape.type);
       }
       return lowerer.lowerExprExpecting(arg, shape.type);
     }
@@ -416,7 +556,7 @@ export function completeArgs(
     // convert through the dyn boundary into one fresh dyn array —
     // exactly what the boxed call thunk builds for indirect calls.
     const elems = sources.slice(restAt).map((a): IrExpr => {
-      if (isIr(a)) return lowerer.coerceInto(blame, a.ir, DYN);
+      if (isIr(a)) return lowerer.coerceInto(a.node ?? blame, a.ir, DYN);
       if (ts.isSpreadElement(a)) {
         lowerer.unsupported("SC1090", a, "spread arguments into a dynamic rest parameter");
       }
@@ -450,7 +590,7 @@ export function completeArgs(
             return {
               name: f.name,
               value: isIr(a)
-                ? lowerer.coerceInto(blame, a.ir, f.type)
+                ? lowerer.coerceInto(a.node ?? blame, a.ir, f.type)
                 : lowerer.lowerExprExpecting(a, f.type),
             };
           }),
@@ -511,7 +651,7 @@ export function completeArgs(
     // order, sources untouched).
     const spreads: number[] = [];
     const elems = sources.slice(restAt).map((a, i) => {
-      if (isIr(a)) return lowerer.coerceInto(blame, a.ir, restType.elem);
+      if (isIr(a)) return lowerer.coerceInto(a.node ?? blame, a.ir, restType.elem);
       if (ts.isSpreadElement(a)) {
         let src = lowerSpread(a);
         // A `T[]` into a `(T | undefined)[]` rest: read every element as JS

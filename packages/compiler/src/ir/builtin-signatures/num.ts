@@ -12,6 +12,11 @@ export const numSignatures = defineLibFnSignatures({
    * already-number argument (tsc pins the argument to number, so no
    * ToNumber coercion exists to model). Borrow; never throw. */
   "num.parseInt": { argTypes: [STRING, F64], result: F64 },
+  /** parseInt(text.slice(start, end), radix) over the receiver itself: the
+   * UTF-16 bounds and the substring flag (scr_string.c), so a line parse
+   * reads the range in place instead of materializing the slice. Borrows;
+   * never throws. */
+  "num.parseIntSlice": { argTypes: [STRING, F64, F64, BOOL, F64], result: F64 },
   /** ES parseFloat (scr_string.c): the longest StrDecimalLiteral prefix
    * of the trimmed input (no hex, "Infinity" exact-case), NaN when none —
    * ECMA-262 19.2.4 over a string argument (non-string arguments keep the

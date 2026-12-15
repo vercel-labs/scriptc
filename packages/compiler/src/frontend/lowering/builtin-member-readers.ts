@@ -35,6 +35,7 @@
  * every write of the member is none either (`const original = Date.now`
  * in front of `Date.now = …`). A write nothing reads natively keeps the
  * lowering it has always had. */
+import { parsedNodeCaches } from "../parsed-node-caches.js";
 import { dirname, relative } from "node:path";
 import { builtinMemberWriteDiag } from "../../diagnostics/diagnostic.js";
 import type { ScrDiagnostic } from "../../diagnostics/diagnostic.js";
@@ -925,26 +926,97 @@ function topLevelStatement(node: ts.Node): ts.Node {
 
 const IDENTIFIERS: ReadonlySet<ts.SyntaxKind> = new Set([ts.SyntaxKind.Identifier]);
 
+/** One identifier occurrence: the node, so the declaration can be told apart
+ * from the occurrences that count, and its token start in the file. */
+interface IdentifierUse {
+  readonly node: ts.Node;
+  readonly start: number;
+}
+
+/** One identifier name's occurrences in a source file: its two lowest token
+ * starts, and whether any occurrence is exported by name. Preorder is not
+ * token order — an identifier lifted from a JSDoc comment starts inside the
+ * comment, before the node that carries it — so the lowest starts are kept as
+ * the file is walked, never taken from the front of the visit order. Two are
+ * enough: reaching leaves out one node, the declaration, so the lower of the
+ * two it is not is the lowest occurrence that counts. */
+interface IdentifierUses {
+  readonly lowest: readonly IdentifierUse[];
+  readonly exported: boolean;
+}
+
+/** Keeps the two lowest starts of one name. A start below the higher one held
+ * displaces it; a tie with the lowest is kept alongside it, so leaving out one
+ * node at that start still leaves the other. */
+function recordIdentifierUse(lowest: IdentifierUse[], use: IdentifierUse): void {
+  if (lowest.length === 2 && use.start >= lowest[1]!.start) return;
+  lowest.push(use);
+  lowest.sort((left, right) => left.start - right.start);
+  if (lowest.length > 2) lowest.pop();
+}
+
+/** The identifiers of each source file by name, built on first ask. A source
+ * file's tree and text do not change, so one walk answers every reachability
+ * question about that file; without this, a write inside a hoisted function
+ * declaration would walk the file once per check, and a module with many such
+ * writes and many reads of one member paid that walk for every pair. */
+const identifierUsesByFile = parsedNodeCaches.builtinIdentifierUses as unknown as Map<
+  ts.SourceFile,
+  ReadonlyMap<string, IdentifierUses>
+>;
+
+/** The identifiers walked while building those indexes since the last read. A
+ * scaling test reads this count for programs of different sizes instead of
+ * timing them. */
+let identifierWalkCount = 0;
+
+/** The identifiers walked since the last read. */
+export function takeBuiltinReachabilityIdentifiers(): number {
+  const count = identifierWalkCount;
+  identifierWalkCount = 0;
+  return count;
+}
+
+function identifierUses(sf: ts.SourceFile): ReadonlyMap<string, IdentifierUses> {
+  let uses = identifierUsesByFile.get(sf);
+  if (uses !== undefined) return uses;
+  const found = new Map<string, { lowest: IdentifierUse[]; exported: boolean }>();
+  ts.walkPreorder(
+    sf,
+    (n) => {
+      const id = n as ts.Identifier;
+      identifierWalkCount++;
+      const exported =
+        id.parent !== undefined &&
+        (ts.isExportSpecifier(id.parent) || ts.isExportAssignment(id.parent));
+      let at = found.get(id.text);
+      if (at === undefined) {
+        at = { lowest: [], exported };
+        found.set(id.text, at);
+      } else if (exported) at.exported = true;
+      recordIdentifierUse(at.lowest, { node: id, start: ts.tokenStartOfNode(id) });
+      return undefined;
+    },
+    IDENTIFIERS,
+  );
+  uses = found;
+  identifierUsesByFile.set(sf, uses);
+  return uses;
+}
+
 /** Whether code that runs before `end` can reach the function `name`
  * declares: the module names it before `end` (other than at `except`, its
  * declaration), or exports it by name, which lets a module of an import
  * cycle call it before this module's own code runs. */
 function reachableBefore(sf: ts.SourceFile, name: string, end: number, except: ts.Node): boolean {
-  let found = false;
-  ts.walkPreorder(
-    sf,
-    (n) => {
-      if (n === except || !ts.isIdentifier(n) || n.text !== name) return undefined;
-      const exported =
-        n.parent !== undefined &&
-        (ts.isExportSpecifier(n.parent) || ts.isExportAssignment(n.parent));
-      if (!exported && ts.tokenStartOfNode(n) >= end) return undefined;
-      found = true;
-      return "stop";
-    },
-    IDENTIFIERS,
-  );
-  return found;
+  const uses = identifierUses(sf).get(name);
+  if (uses === undefined) return false;
+  if (uses.exported) return true;
+  for (const use of uses.lowest) {
+    if (use.node === except) continue;
+    return use.start < end;
+  }
+  return false;
 }
 
 /** Whether the site runs before every one of the writes, so that it reads
@@ -978,6 +1050,16 @@ function runsBeforeWrites(site: ts.Node, writes: readonly BuiltinMemberWrite[]):
     } else if (ts.tokenStartOfNode(topLevelStatement(scope)) < end) return false;
   }
   return true;
+}
+
+/** Whether the site runs before every one of the writes (runsBeforeWrites),
+ * for a caller that holds write nodes rather than recorded writes: a write
+ * under a computed key names no member, so only its position matters. */
+export function siteRunsBeforeWriteNodes(site: ts.Node, nodes: readonly ts.Node[]): boolean {
+  return runsBeforeWrites(
+    site,
+    nodes.map((node) => ({ owner: "", member: "", action: "replace" as const, node, at: node })),
+  );
 }
 
 /** Refuses each recorded write to a built-in member that the program also

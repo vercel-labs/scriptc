@@ -1,6 +1,7 @@
 import type { IrType } from "../../../ir/ir.js";
 import type * as ts from "../../ts7/adapter.js";
 import type { Lowerer } from "../lowerer.js";
+import type { WidthLift } from "../width-lift.js";
 
 /** Per-compilation conversion state. Recursive plans are scoped to the
  * active planning stack; only fully validated copy routes are memoized. */
@@ -9,6 +10,15 @@ export class CoercionState {
   // plan checks its other fields. Remove every assumption on unwind;
   // generated helpers must intern their names before building their bodies.
   readonly planning = new Set<string>();
+  /** Completed widthLiftPlan answers of the outermost query in progress
+   * (structural-plans.ts). Cleared at each top-level query; keyed by the
+   * complete pair and the context flags that can change the answer. */
+  readonly widthPlans = new Map<string, WidthLift | null>();
+  /** > 0 while a widthLiftPlan query is on the stack (its own recursion). */
+  widthPlanDepth = 0;
+  /** How many answers were handed out optimistically because their pair was
+   * already in progress. A plan computed after one is not memoized. */
+  planningHits = 0;
   /** > 0 while a record width plan plans or builds its fields: method
    * fields may take checked function adapters (WidthLift funcAdaptChecked). */
   methodFieldDepth = 0;

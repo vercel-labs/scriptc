@@ -58,6 +58,7 @@
 #include <math.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <stdatomic.h>
 #include <math.h>
 #include <stdio.h>
 #include <sys/stat.h>
@@ -65,7 +66,12 @@
 #include <string.h>
 #include <time.h>
 #ifndef _WIN32
+#include <poll.h>
+#include <sys/select.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/inotify.h>
+#endif
 #else
 #include <io.h>
 #include <process.h> /* _getpid */
@@ -765,6 +771,19 @@ struct ScrH2Stream {
   int file_fd;             /* -1 when there is no source */
   bool file_owns_fd;       /* the unit opened it and closes it */
   bool file_done;          /* drained, gone, or replaced */
+  /* A non-regular source (FIFO, character device) has no length: the pump
+   * streams it until a writer's data has arrived and the source then ends,
+   * Node's file-stream shape. */
+  bool file_eof_mode;
+  bool file_got_data;
+  /* FIFO sources only: whether a writer has been connected (poll tells a
+   * writer-less FIFO from one whose writer closed without writing). */
+  bool file_is_fifo;
+  bool file_saw_writer;
+  /* FIFO sources only: the wait that watches for a writer off the loop. */
+  struct ScrH2FifoWait *fifo_wait; /* the outstanding wait job (borrowed) */
+  char *fifo_path;                 /* the source's path (owned, NULL when none) */
+  int fifo_ino_fd;                 /* inotify fd (> 2) or 0 when none */
   scr_h2_file_off file_off;
   scr_h2_file_off file_remaining;
   double file_retry_handle; /* a pending backpressure retry timer (0 none) */
@@ -864,13 +883,17 @@ static void scr_h2_settings_defaults(ScrH2Settings *s) {
   s->enable_connect_protocol = false;
 }
 
-/* The settings a record may name, in the order Node packs them. */
-static const struct {
+/* One setting a record may name. `max` is the largest value a numeric
+ * setting takes; the flags carry none. */
+typedef struct {
   const char *key;
   uint16_t id;
   bool boolean;
   double max;
-} SCR_H2_SETTING_KEYS[] = {
+} ScrH2SettingKey;
+
+/* The settings a record may name, in the order Node packs them. */
+static const ScrH2SettingKey SCR_H2_SETTING_KEYS[] = {
   { "headerTableSize", 0x1, false, 4294967295.0 },
   { "enablePush", 0x2, true, 0 },
   { "maxConcurrentStreams", 0x3, false, 4294967295.0 },
@@ -880,6 +903,19 @@ static const struct {
   { "enableConnectProtocol", 0x8, true, 0 },
 };
 enum { SCR_H2_NSETTINGS = sizeof SCR_H2_SETTING_KEYS / sizeof *SCR_H2_SETTING_KEYS };
+
+/* The order Node's validateSettings reads the known settings in: the numeric
+ * settings in kSettings order, then the flags. maxHeaderSize, the alias of
+ * maxHeaderListSize, is checked with that setting's id. The frame itself
+ * packs in id order (SCR_H2_SETTING_KEYS), so the two orders differ. */
+static const uint16_t SCR_H2_SETTING_VALIDATE_ORDER[] = { 0x1, 0x4, 0x5, 0x3, 0x6, 0x2, 0x8 };
+
+static const ScrH2SettingKey *scr_h2_setting_by_id(uint16_t id) {
+  for (size_t k = 0; k < SCR_H2_NSETTINGS; k++) {
+    if (SCR_H2_SETTING_KEYS[k].id == id) return &SCR_H2_SETTING_KEYS[k];
+  }
+  return NULL;
+}
 
 /* A SETTINGS frame this side sent and the peer has not acknowledged: the
  * local record as it reads once it is (frames are acknowledged in order),
@@ -2707,6 +2743,14 @@ static void scr_h2_proto_sweep(void) {
         s->close_emitted = true;
         scr_net_fire0_this(&s->close_ls, s, SCR_DYNH_H2_SESSION);
         scr_h2_session_drop_lists(s);
+        /* The listeners have run in the snapshot the session captured, and
+         * nothing dispatches in it again: it goes with them. A store whose
+         * value holds the session's socket reaches the session through the
+         * socket's native reader context, so keeping the snapshot would pin
+         * the cycle snapshot -> Set -> socket -> session -> snapshot after
+         * the session closed (the scr_net.c/scr_http.c settle story). */
+        scr_als_ctx_release(s->als);
+        s->als = NULL;
       }
       break;
     }
@@ -4469,7 +4513,12 @@ static void scr_h2_respond_with_content(ScrH2Stream *st, ScrArr *pairs, const ch
   scr_http2_stream_end(st);
 }
 
+static void scr_h2_fifo_wait_cancel(ScrH2Stream *st);
+
 static void scr_h2_file_close(ScrH2Stream *st) {
+  /* A wait job may still poll these numbers: it closes them in its destroy,
+   * after the worker has stopped, so they are never closed under it. */
+  scr_h2_fifo_wait_cancel(st);
   if (st->file_retry_handle > 0) {
     scr_clear_interval(st->file_retry_handle);
     st->file_retry_handle = 0;
@@ -4484,6 +4533,8 @@ static void scr_h2_file_close(ScrH2Stream *st) {
     }
     st->file_fd = -1;
   }
+  free(st->fifo_path);
+  st->fifo_path = NULL;
   st->file_done = true;
   st->file_remaining = 0;
 }
@@ -4491,6 +4542,212 @@ static void scr_h2_file_close(ScrH2Stream *st) {
 /* Feed the peer's windows from the descriptor source. False when this pass
  * stopped (window exhausted, or the stream reset); true when there is
  * nothing more to do now. */
+static void scr_h2_close_fd(int fd);
+
+#if !defined(_WIN32)
+/* A FIFO with no writer yet: Node's blocking open/read waits off the loop.
+ * The wait runs on the shared work queue for at most one 100 ms poll and
+ * never blocks in a syscall that cannot be interrupted; an inotify watch
+ * catches a writer that opens and closes between polls (kernel-queued
+ * events), so a zero read after a writer lived is EOF. `after` re-runs the
+ * pump, which reads the bytes and ends the source; the stream keeps owning
+ * the descriptors until the job is destroyed. */
+typedef struct ScrH2FifoWait {
+  ScrH2Stream *st; /* +1 */
+  int fd;          /* borrowed while the job lives; a private dup for a borrowed source */
+  int ino_fd;      /* borrowed likewise, 0 when unavailable */
+  bool fd_owned_by_wait; /* the wait opened or duplicated fd and closes it */
+  int close_fd;    /* a cancelled stream hands its descriptor over here */
+  int close_ino;
+  _Atomic int cancel;
+  int saw_writer;
+} ScrH2FifoWait;
+
+static int scr_h2_fifo_wait_inflight = 0; /* main thread: one wait at a time */
+
+static void scr_h2_fifo_wait_work(void *p) {
+  ScrH2FifoWait *w = p;
+  if (atomic_load_explicit(&w->cancel, memory_order_relaxed)) return;
+  struct pollfd pfds[2];
+  nfds_t n = 0;
+  if (w->ino_fd > 2) {
+    pfds[n].fd = w->ino_fd;
+    pfds[n].events = POLLIN;
+    pfds[n].revents = 0;
+    n++;
+  }
+  if (w->fd >= 0) {
+    pfds[n].fd = w->fd;
+    pfds[n].events = POLLIN;
+    pfds[n].revents = 0;
+    n++;
+  }
+  if (n == 0) return;
+  if (w->ino_fd > 2) {
+    if (poll(pfds, n, 100) <= 0) return;
+    if (pfds[0].revents & POLLIN) {
+#if defined(__linux__)
+      char evbuf[4096];
+      ssize_t got;
+      while ((got = read(w->ino_fd, evbuf, sizeof evbuf)) > 0) {
+        for (char *q = evbuf; q < evbuf + got;) {
+          struct inotify_event *ev = (struct inotify_event *)(void *)q;
+          if (ev->mask & (IN_OPEN | IN_CLOSE_WRITE | IN_CLOSE_NOWRITE)) w->saw_writer = 1;
+          q += sizeof *ev + ev->len;
+        }
+      }
+#endif
+    }
+    return;
+  }
+  (void)poll(pfds, n, 100);
+}
+
+static void scr_h2_fifo_wait_after(void *p) {
+  ScrH2FifoWait *w = p;
+  scr_h2_fifo_wait_inflight = 0;
+  ScrH2Stream *st = w->st;
+  if (st == NULL) return;
+  if (st->fifo_wait == w) st->fifo_wait = NULL;
+  if (atomic_load_explicit(&w->cancel, memory_order_relaxed)) return;
+  if (w->saw_writer) st->file_saw_writer = true;
+  if (st->destroyed || st->close_queued) return;
+  if (scr_h2_file_pump(st)) scr_h2_stream_flush(st);
+}
+
+static void scr_h2_fifo_wait_destroy(void *p) {
+  ScrH2FifoWait *w = p;
+  if (w->fd_owned_by_wait && w->fd >= 0) scr_h2_close_fd(w->fd);
+  if (w->close_fd >= 0) scr_h2_close_fd(w->close_fd);
+  if (w->close_ino > 2) scr_h2_close_fd(w->close_ino);
+  if (w->st != NULL) scr_http2_stream_release(w->st);
+  free(w);
+}
+
+/* Install (or reuse) the path watch that records a writer connecting: it
+ * must cover the moment the read side opens, because a writer that comes and
+ * goes before the first wait is otherwise invisible — a FIFO no writer ever
+ * opened and one whose writer left look identical to poll(). A writer can
+ * only connect after this side opened, so watching first closes the race. */
+static void scr_h2_fifo_watch_path(ScrH2Stream *st, const char *path) {
+#if defined(__linux__)
+  if (st->fifo_ino_fd > 2) return;
+  int ino = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+  if (ino > 2) {
+    if (inotify_add_watch(ino, path, IN_OPEN | IN_CLOSE_WRITE | IN_CLOSE_NOWRITE) >= 0)
+      st->fifo_ino_fd = ino;
+    else
+      scr_h2_close_fd(ino);
+  }
+#else
+  (void)st;
+  (void)path;
+#endif
+}
+
+/* The watch went on before this side opened, so the queue now holds our own
+ * IN_OPEN — and a writer's, if one connected in that instant (the writer that
+ * woke on our open). Remove ours by counting: one IN_OPEN is this side, any
+ * beyond it (or any close, which a reader never produces yet) is a writer. A
+ * descriptor source was opened by the program before the watch existed, so
+ * any IN_OPEN seen there is a writer's. */
+static void scr_h2_fifo_watch_drained(ScrH2Stream *st, bool we_opened) {
+#if defined(__linux__)
+  if (st->fifo_ino_fd <= 2) return;
+  char evbuf[4096];
+  int opens = 0;
+  bool close_seen = false;
+  ssize_t got;
+  while ((got = read(st->fifo_ino_fd, evbuf, sizeof evbuf)) > 0) {
+    for (char *q = evbuf; q < evbuf + got;) {
+      struct inotify_event *ev = (struct inotify_event *)(void *)q;
+      if (ev->mask & IN_OPEN) opens++;
+      if (ev->mask & (IN_CLOSE_WRITE | IN_CLOSE_NOWRITE)) close_seen = true;
+      q += sizeof *ev + ev->len;
+    }
+  }
+  if (close_seen || (we_opened ? opens > 1 : opens > 0)) st->file_saw_writer = true;
+#else
+  (void)st;
+  (void)we_opened;
+#endif
+}
+
+static bool scr_h2_fifo_wait_start(ScrH2Stream *st) {
+  if (st->fifo_wait != NULL || scr_h2_fifo_wait_inflight != 0) return false;
+  ScrH2FifoWait *w = calloc(1, sizeof *w);
+  if (!w) scr_h2_oom();
+  w->fd = st->file_fd;
+  /* The descriptor form borrows the caller's fd: poll a private duplicate so
+   * a cancelled or settled stream never leaves the worker on a descriptor
+   * the program can close and reuse. The duplicate is close-on-exec like the
+   * descriptors this unit opens, so a child spawned during the wait does not
+   * inherit a readable copy of a source the program closed on exec. */
+  if (!st->file_owns_fd && w->fd >= 0) {
+#ifdef F_DUPFD_CLOEXEC
+    int copy = fcntl(w->fd, F_DUPFD_CLOEXEC, 0);
+#else
+    int copy = dup(w->fd);
+    if (copy >= 0) fcntl(copy, F_SETFD, FD_CLOEXEC);
+#endif
+    if (copy >= 0) {
+      w->fd = copy;
+      w->fd_owned_by_wait = true;
+    }
+  }
+  w->close_fd = -1;
+  w->close_ino = -1;
+  if (st->fifo_path != NULL && st->fifo_ino_fd <= 2) {
+#if defined(__linux__)
+    int ino = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (ino > 2) {
+      if (inotify_add_watch(ino, st->fifo_path, IN_OPEN | IN_CLOSE_WRITE | IN_CLOSE_NOWRITE) >= 0)
+        st->fifo_ino_fd = ino;
+      else
+        scr_h2_close_fd(ino);
+    }
+#endif
+  }
+  w->ino_fd = st->fifo_ino_fd;
+  w->st = scr_http2_stream_retain(st);
+  st->fifo_wait = w;
+  scr_h2_fifo_wait_inflight = 1;
+  scr_work_submit(w, scr_h2_fifo_wait_work, scr_h2_fifo_wait_after, scr_h2_fifo_wait_destroy);
+  return true;
+}
+
+static void scr_h2_fifo_wait_cancel(ScrH2Stream *st) {
+  ScrH2FifoWait *w = st->fifo_wait;
+  if (w == NULL) {
+    /* No wait outstanding (a completed source, an error): the watch
+     * descriptor still belongs to the stream and closes here. */
+    if (st->fifo_ino_fd > 2) {
+      scr_h2_close_fd(st->fifo_ino_fd);
+      st->fifo_ino_fd = 0;
+    }
+    return;
+  }
+  atomic_store_explicit(&w->cancel, 1, memory_order_relaxed);
+  /* Only a descriptor the stream opened is handed to the job's destroy. The
+   * descriptor form's fd belongs to the caller: the job polls its own
+   * duplicate, and file_close leaves the borrowed number alone. */
+  if (st->file_fd >= 0 && st->file_owns_fd) {
+    w->close_fd = st->file_fd;
+    st->file_fd = -1;
+  }
+  if (st->fifo_ino_fd > 2) {
+    w->close_ino = st->fifo_ino_fd;
+    st->fifo_ino_fd = 0;
+  }
+}
+#else
+static bool scr_h2_fifo_wait_start(ScrH2Stream *st) {
+  (void)st;
+  return false;
+}
+static void scr_h2_fifo_wait_cancel(ScrH2Stream *st) { (void)st; }
+#endif
+
 static bool scr_h2_file_pump(ScrH2Stream *st) {
   if (st->file_fd < 0 || st->file_done) return true;
   ScrH2Session *s = st->sess;
@@ -4505,6 +4762,107 @@ static bool scr_h2_file_pump(ScrH2Stream *st) {
     }
     int64_t window = st->send_window < s->send_window ? st->send_window : s->send_window;
     if (window <= 0) return false;
+    if (st->file_eof_mode) {
+      bool direct_read = false;
+      (void)direct_read;
+      /* A source with no length streams until it ends. A non-blocking read
+       * that returns 0 before any byte arrived means no writer has produced
+       * one yet (Node's open/read wait off the loop); the pump parks like a
+       * window-blocked body and retries instead of ending the response. */
+      size_t chunk = (size_t)window;
+      if (chunk > max_frame) chunk = max_frame;
+      if ((scr_h2_file_off)chunk > st->file_remaining) chunk = (size_t)st->file_remaining;
+#ifndef _WIN32
+      /* Readiness before the read: a borrowed descriptor can be blocking
+       * (respondWithFD's caller opened the FIFO), and a read with no data
+       * would park the event loop. select reports readiness without changing
+       * a shared descriptor's status flags, and a FIFO is readable both with
+       * data and at EOF — when its writer left, even one that never wrote.
+       * poll has no EOF signal for a FIFO on macOS (no POLLHUP), so a zero
+       * read was never reached there and the source waited forever. A FIFO
+       * that is not readable yet has no data and no EOF: the pump parks.
+       * select cannot watch a descriptor at or above FD_SETSIZE: those are
+       * read directly below, with O_NONBLOCK ensured for the call, so the
+       * read itself reports data, a connected writer (EAGAIN), or EOF. */
+      direct_read = st->file_fd >= FD_SETSIZE;
+      if (!direct_read) {
+        fd_set readable;
+        FD_ZERO(&readable);
+        FD_SET(st->file_fd, &readable);
+        struct timeval no_wait = {0, 0};
+        if (select(st->file_fd + 1, &readable, NULL, NULL, &no_wait) <= 0) {
+          if (st->file_is_fifo && scr_h2_fifo_wait_start(st)) return false;
+          scr_h2_file_schedule_retry(st);
+          return false;
+        }
+      }
+#endif
+      char *buf = malloc(chunk);
+      if (!buf) scr_h2_oom();
+#ifndef _WIN32
+      ssize_t got;
+      int saved_flags = -1;
+      if (direct_read) {
+        /* A borrowed descriptor can be blocking; a read that would wait for
+         * a writer must not park the loop, so make this call non-blocking
+         * and put the status flags back afterwards. */
+        saved_flags = fcntl(st->file_fd, F_GETFL);
+        if (saved_flags >= 0 && (saved_flags & O_NONBLOCK) == 0)
+          (void)fcntl(st->file_fd, F_SETFL, saved_flags | O_NONBLOCK);
+      }
+      got = read(st->file_fd, buf, chunk);
+      int read_err = errno;
+      if (direct_read && saved_flags >= 0 && (saved_flags & O_NONBLOCK) == 0)
+        (void)fcntl(st->file_fd, F_SETFL, saved_flags);
+#else
+      int got = _read(st->file_fd, buf, (unsigned)chunk);
+      int read_err = errno;
+#endif
+      if (got < 0) {
+        int err = read_err;
+        free(buf);
+#ifndef _WIN32
+        if (err == EAGAIN || err == EWOULDBLOCK || err == EINTR) {
+          /* EAGAIN on a FIFO means a writer holds it open with no data yet;
+           * remember that so its later EOF is not mistaken for "no writer
+           * yet" on the direct path. */
+          if (st->file_is_fifo && err != EINTR) st->file_saw_writer = true;
+          if (st->file_is_fifo && scr_h2_fifo_wait_start(st)) return false;
+          scr_h2_file_schedule_retry(st);
+          return false;
+        }
+#endif
+        scr_h2_file_close(st);
+        scr_http2_stream_close(st, 2 /* NGHTTP2_INTERNAL_ERROR */, NULL);
+        return false;
+      }
+      if (got == 0) {
+        free(buf);
+        /* select said the source was readable — or the direct path read it
+         * — and the read returned nothing: EOF. A FIFO reports it once its
+         * writer left, whether it wrote or not (a writer still open with no
+         * data is EAGAIN); any other lengthless source (/dev/null, a device)
+         * ends at its first zero read, as Node's stream does. On the direct
+         * path a FIFO that has never had a writer also reads zero: that is
+         * "no writer yet", so park until one is seen. */
+        if (st->file_is_fifo && direct_read && !st->file_got_data && !st->file_saw_writer) {
+          if (scr_h2_fifo_wait_start(st)) return false;
+          scr_h2_file_schedule_retry(st);
+          return false;
+        }
+        st->file_remaining = 0;
+        break;
+      }
+      st->file_got_data = true;
+      scr_h2_send_frame(s, SCR_H2_F_DATA, 0, st->id, buf, (size_t)got);
+      scr_h2_stream_touch_timeout(st);
+      free(buf);
+      if ((scr_h2_file_off)got >= st->file_remaining) st->file_remaining = 0;
+      else st->file_remaining -= got;
+      st->send_window -= got;
+      s->send_window -= got;
+      continue;
+    }
     size_t chunk = (size_t)window;
     if (chunk > max_frame) chunk = max_frame;
     if ((scr_h2_file_off)chunk > st->file_remaining) chunk = (size_t)st->file_remaining;
@@ -4578,9 +4936,14 @@ static void scr_h2_file_call_release(void *p) {
 
 static int scr_h2_open_read(const char *path) {
 #ifdef _WIN32
-  return _open(path, _O_RDONLY | _O_BINARY);
+  /* _O_NOINHERIT: Node's descriptors are not inherited by spawned children */
+  return _open(path, _O_RDONLY | _O_BINARY | _O_NOINHERIT);
 #else
-  return open(path, O_RDONLY);
+  /* Node (libuv) opens files non-inheritable and without blocking the loop:
+   * O_CLOEXEC keeps the descriptor out of spawned children, and O_NONBLOCK
+   * makes a FIFO with no writer answer EAGAIN instead of parking the event
+   * loop inside open() (regular files ignore it; the caller retries). */
+  return open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
 #endif
 }
 
@@ -4670,6 +5033,8 @@ static bool scr_h2_file_on_error(ScrH2FileCall *c, int err, const char *action, 
   return true;
 }
 
+static void scr_h2_file_call_defer_ms(ScrH2FileCall *c, double ms);
+
 static void scr_h2_file_call_cleanup(ScrH2FileCall *c) {
   scr_h2_file_call_release(c);
 }
@@ -4686,9 +5051,40 @@ static void scr_h2_file_call_fire(ScrClosure *cb) {
   int fd = c->fd;
   bool owns = c->path != NULL;
   if (owns) {
+    /* A FIFO's watch goes on before the read side opens: a writer can only
+     * connect once this side did, and the watch must be queued by then. */
+    struct stat pre;
+    if (stat(cpath, &pre) == 0 && S_ISFIFO(pre.st_mode)) {
+      if (st->fifo_path == NULL) {
+        size_t plen = strlen(cpath);
+        st->fifo_path = malloc(plen + 1);
+        if (st->fifo_path != NULL) memcpy(st->fifo_path, cpath, plen + 1);
+      }
+      // The watch helpers are POSIX-only (Windows has no FIFOs); keep the
+      // calls behind the same guard as their definitions there.
+#ifndef _WIN32
+      if (st->fifo_path != NULL) scr_h2_fifo_watch_path(st, st->fifo_path);
+#endif
+    }
     fd = scr_h2_open_read(cpath);
+#ifndef _WIN32
+    if (fd >= 0) scr_h2_fifo_watch_drained(st, true);
+#endif
     if (fd < 0) {
       int err = errno;
+#ifndef _WIN32
+      if (err == EAGAIN || err == EWOULDBLOCK) {
+        /* a FIFO nobody writes yet: Node's open waits off the loop and the
+         * request stays pending — retry from the timer, never in open() */
+        scr_str_utf8_end(owned);
+        /* the timer's box owns a reference of its own: retain for it before
+         * this fire releases the one it took */
+        scr_h2_file_call_retain(c);
+        scr_h2_file_call_defer_ms(c, SCR_H2_FILE_RETRY_MS);
+        scr_h2_file_call_cleanup(c);
+        return;
+      }
+#endif
       if (!scr_h2_file_on_error(c, err, "open", cpath, strlen(cpath))) {
         scr_h2_stream_fail_file(st, err, "open", cpath, strlen(cpath));
       }
@@ -4725,10 +5121,15 @@ static void scr_h2_file_call_fire(ScrClosure *cb) {
   bool is_file = S_ISREG(info.st_mode);
   scr_h2_file_off size = (scr_h2_file_off)info.st_size;
   scr_h2_file_off start = c->offset > 0 ? (scr_h2_file_off)c->offset : 0;
+  /* An explicit nonnegative length is the byte budget for every source; a
+   * non-regular source's stat size says nothing about its contents, so the
+   * regular-file clamps below do not apply to it. */
   scr_h2_file_off want = c->length >= 0 ? (scr_h2_file_off)c->length : size - start;
-  if (start > size) { start = size; want = 0; }
+  if (is_file) {
+    if (start > size) { start = size; want = 0; }
+    if (start + want > size) want = size - start;
+  }
   if (want < 0) want = 0;
-  if (start + want > size) want = size - start;
   /* Node's statCheck: (stat, headers); an explicit false cancels the
    * response, leaving the stream for the program to answer itself. The
    * record it receives is the one that answers, so a callback that edits
@@ -4813,30 +5214,64 @@ static void scr_h2_file_call_fire(ScrClosure *cb) {
   }
   scr_http2_stream_respond_wait(st, pairs, false, c->wait_trailers);
   if (owned_pairs != NULL) scr_arr_release(owned_pairs);
-  scr_str_utf8_end(owned);
   if (st->respond_sent && !st->destroyed && !st->close_queued) {
     st->file_fd = fd;
     st->file_owns_fd = owns;
     st->file_done = false;
+    st->file_eof_mode = !is_file;
+    st->file_got_data = false;
+#ifndef _WIN32
+    st->file_is_fifo = S_ISFIFO(info.st_mode);
+#else
+    st->file_is_fifo = false;
+#endif
+#ifndef _WIN32
+    if (st->file_is_fifo && st->fifo_path == NULL && cpath != NULL) {
+      size_t plen = strlen(cpath);
+      st->fifo_path = malloc(plen + 1);
+      if (st->fifo_path != NULL) memcpy(st->fifo_path, cpath, plen + 1);
+    }
+    if (st->file_is_fifo && st->fifo_ino_fd <= 2) {
+      /* A descriptor source names no path of its own; the fd link is the
+       * path the watch can follow. */
+      char link[48];
+      int n = snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+      if (n > 0 && (size_t)n < sizeof link) {
+        scr_h2_fifo_watch_path(st, link);
+        scr_h2_fifo_watch_drained(st, false);
+      }
+    }
+#endif
     st->file_off = start;
-    st->file_remaining = want;
+    /* A non-regular source with an explicit length keeps it as its budget;
+     * without one it streams until EOF. */
+    st->file_remaining =
+      is_file ? want : (c->length >= 0 ? want : (scr_h2_file_off)INT64_MAX);
+    /* cpath may point into the conversion buffer: the watch and path copy
+     * above are its last use. */
+    scr_str_utf8_end(owned);
     scr_h2_stream_flush(st);
   } else if (owns) {
+    scr_str_utf8_end(owned);
     scr_h2_close_fd(fd);
+  } else {
+    scr_str_utf8_end(owned);
   }
   scr_h2_file_call_cleanup(c);
 }
 
-static void scr_h2_file_call_defer(ScrH2FileCall *c) {
+static void scr_h2_file_call_defer_ms(ScrH2FileCall *c, double ms) {
   /* A zero-delay timer, not scr_next_tick: the open/stat error delivery is
    * an ordinary IO callback turn in Node, and the timer runner is the
    * runtime's deferral path for it. */
   ScrClosure *tick = scr_closure_new((void *)&scr_h2_file_call_fire, 1);
   tick->caps[0] = scr_box_new_obj(scr_h2_file_call_retain, scr_h2_file_call_release, NULL);
   scr_box_set_ref(tick->caps[0], c);
-  double handle = scr_set_timeout_handle(tick, 0);
+  double handle = scr_set_timeout_handle(tick, ms);
   if (handle > 0) scr_timer_unref(handle);
 }
+
+static void scr_h2_file_call_defer(ScrH2FileCall *c) { scr_h2_file_call_defer_ms(c, 0); }
 
 void scr_http2_stream_respond_with_file(ScrH2Stream *st, ScrStr *path /*borrowed*/,
                                        ScrArr *pairs /*borrowed, nullable*/, double offset,
@@ -4846,6 +5281,11 @@ void scr_http2_stream_respond_with_file(ScrH2Stream *st, ScrStr *path /*borrowed
   if (st->destroyed || st->respond_sent) {
     return;
   }
+  /* A fresh source starts with no early-writer fact; the watch records one
+   * from here until the response body is set up, and that fact must survive
+   * the setup (a writer that connects and leaves without writing means EOF,
+   * not "a writer is still to come"). */
+  st->file_saw_writer = false;
   /* Node validates the path synchronously, before any fs work. */
   if (memchr(path->data, '\0', path->len) != NULL) {
     scr_h2_path_nul_error(path);
@@ -4873,6 +5313,8 @@ void scr_http2_stream_respond_with_fd(ScrH2Stream *st, double fd, ScrArr *pairs 
   if (st->destroyed || st->respond_sent) {
     return;
   }
+  /* See respond_with_file: the setup must not wipe an early-writer fact. */
+  st->file_saw_writer = false;
   ScrH2FileCall *c = calloc(1, sizeof *c);
   if (!c) scr_h2_oom();
   c->rc = 1;
@@ -5079,6 +5521,14 @@ void scr_http2_stream_on_timeout(ScrH2Stream *st, ScrClosure *cb /*moves*/, bool
     return;
   }
   scr_net_ls_add(&st->timeout_ls, cb, NULL, once);
+}
+
+/* stream.off/removeListener("timeout", cb): the LAST registration of that
+ * function leaves the stream's own timeout list (Node's removeListener
+ * order). A destroyed stream already dropped the list, so the removal is a
+ * no-op there. */
+void scr_http2_stream_off_timeout(ScrH2Stream *st, ScrClosure *cb /*borrowed*/) {
+  if (st != NULL) scr_net_ls_remove_last(&st->timeout_ls, cb);
 }
 
 void scr_http2_stream_set_timeout(ScrH2Stream *st, double msecs) {
@@ -6750,7 +7200,8 @@ static void scr_h2_on_established(void *ctx) {
 
 /* Defined after the session and stream code they walk; the handshake below
  * sends its options' record through them. */
-static ScrDyn *scr_h2_settings_plain(const ScrDyn *settings);
+static ScrDyn *scr_h2_settings_spread(const ScrDyn *settings);
+static const ScrDyn *scr_h2_settings_view(const ScrDyn *record, ScrDyn **owned);
 static bool scr_h2_settings_validate(const ScrDyn *settings);
 static size_t scr_h2_settings_pack(const ScrDyn *settings, ScrH2Settings *after, uint8_t *payload);
 static void scr_h2_received_text(char *out, size_t cap, const ScrDyn *value);
@@ -6760,6 +7211,8 @@ static void scr_h2_received_text(char *out, size_t cap, const ScrDyn *value);
 static void scr_h2_send_settings_record(ScrH2Session *s, const ScrDyn *settings) {
   ScrH2Settings after = s->local_settings;
   uint8_t payload[SCR_H2_NSETTINGS * 6];
+  /* A handshake record arrives as a spread copy, whose members are data
+   * properties, so the packing read runs no getter and cannot throw. */
   size_t n = scr_h2_settings_pack(settings, &after, payload);
   scr_h2_settings_pending_push(s, &after, NULL, NULL);
   scr_h2_send_frame(s, SCR_H2_F_SETTINGS, 0, 0, n > 0 ? payload : NULL, n);
@@ -6857,7 +7310,7 @@ ScrH2Session *scr_http2_perform_server_handshake_opts(ScrNetSocket *sock /*borro
     ScrDyn *record = scr_dyn_option_read(opts, "settings", 8); /* +1 */
     if (record == NULL) return NULL; /* the getter threw */
     if (record->kind != SCR_DYN_UNDEF) {
-      settings = scr_h2_settings_plain(record); /* +1 */
+      settings = scr_h2_settings_spread(record); /* +1 */
       if (settings == NULL) { /* a settings getter threw while the record was copied */
         scr_dyn_release(record);
         return NULL;
@@ -6901,33 +7354,58 @@ ScrH2Session *scr_http2_connect(ScrStr *url /*borrowed*/, bool reject_unauthoriz
                                  ScrClosure *cb /*moves, nullable*/, ScrH2ConnectFn fn) {
   const char *p = url->data;
   const char *sep = strstr(p, "://");
-  if (sep == NULL || url->len == 0) {
+  if (sep == NULL || url->len == 0 || sep == p) {
+    /* Node parses the authority with WHATWG URL rules: an unparsable or
+     * empty one is a bare "Invalid URL" TypeError. */
     if (cb) scr_closure_release(cb);
-    char msg[128];
-    int n = snprintf(msg, sizeof msg, "Invalid URL: %.*s", (int)(url->len > 80 ? 80 : url->len), p);
-    scr_throw_error_msg_code(SCR_ERR_TYPE, msg, (size_t)n, "ERR_INVALID_URL");
+    static const char text[] = "Invalid URL";
+    scr_throw_error_msg_code(SCR_ERR_TYPE, text, sizeof text - 1, "ERR_INVALID_URL");
     return NULL;
   }
   size_t scheme_len = (size_t)(sep - p);
   bool secure = scheme_len == 5 && memcmp(p, "https", 5) == 0;
   if (!secure && !(scheme_len == 4 && memcmp(p, "http", 4) == 0)) {
     if (cb) scr_closure_release(cb);
-    char msg[128];
-    int n = snprintf(msg, sizeof msg, "Protocol \"%.*s:\" not supported. Expected \"http:\"",
+    /* Node's ERR_HTTP2_UNSUPPORTED_PROTOCOL: `protocol "ftp:" is
+     * unsupported.` */
+    char msg[96];
+    int n = snprintf(msg, sizeof msg, "protocol \"%.*s:\" is unsupported.",
                      (int)(scheme_len > 40 ? 40 : scheme_len), p);
-    scr_throw_error_msg_code(SCR_ERR_TYPE, msg, (size_t)n, "ERR_INVALID_PROTOCOL");
+    scr_throw_error_msg_code(SCR_ERR_ERROR, msg, (size_t)n, "ERR_HTTP2_UNSUPPORTED_PROTOCOL");
     return NULL;
   }
   const char *host = sep + 3;
   const char *end = p + url->len;
   const char *host_end = host;
-  while (host_end < end && *host_end != ':' && *host_end != '/') host_end++;
+  while (host_end < end && *host_end != ':' && *host_end != '/' && *host_end != '?' &&
+         *host_end != '#') {
+    host_end++;
+  }
   double default_port = secure ? 443 : 80;
   double port = default_port;
   if (host_end < end && *host_end == ':') {
-    port = 0;
-    for (const char *q = host_end + 1; q < end && *q >= '0' && *q <= '9'; q++) {
-      port = port * 10 + (*q - '0');
+    const char *q = host_end + 1;
+    if (q < end && *q != '/' && *q != '?' && *q != '#') {
+      /* a port is present: WHATWG URL rules — digits only, below 65536
+       * (Node rejects anything else as an invalid URL before dialing) */
+      if (*q < '0' || *q > '9') {
+        if (cb) scr_closure_release(cb);
+        static const char text[] = "Invalid URL";
+        scr_throw_error_msg_code(SCR_ERR_TYPE, text, sizeof text - 1, "ERR_INVALID_URL");
+        return NULL;
+      }
+      double parsed = 0;
+      while (q < end && *q >= '0' && *q <= '9') {
+        parsed = parsed * 10 + (*q - '0');
+        q++;
+      }
+      if ((q < end && *q != '/' && *q != '?' && *q != '#') || parsed > 65535) {
+        if (cb) scr_closure_release(cb);
+        static const char text[] = "Invalid URL";
+        scr_throw_error_msg_code(SCR_ERR_TYPE, text, sizeof text - 1, "ERR_INVALID_URL");
+        return NULL;
+      }
+      port = parsed;
     }
   }
   ScrH2Session *s = scr_h2_session_new(true);
@@ -6951,6 +7429,15 @@ ScrH2Session *scr_http2_connect(ScrStr *url /*borrowed*/, bool reject_unauthoriz
   ScrStr *dial_addr = scr_net_blocking_lookup(host_str);
   ScrNetSocket *sock = scr_net_connect(port, dial_addr, NULL);
   scr_str_release(dial_addr);
+  if (sock == NULL) {
+    /* the net layer refused the dial (its exception is pending): no socket
+     * to install, and the session goes with it */
+    scr_str_release(host_str);
+    free(auth.data);
+    scr_http2_session_release(s);
+    if (cb) scr_closure_release(cb);
+    return NULL;
+  }
   if (secure) scr_tls_h2_client_wrap(sock, host_str, reject_unauthorized, ca, ca_len);
   scr_str_release(host_str);
   s->sock = sock; /* scr_net_connect returned +1 — the session takes it */
@@ -7306,6 +7793,12 @@ void scr_http2_session_on_timeout(ScrH2Session *s, ScrClosure *cb /*moves*/, boo
   scr_net_ls_add(&s->timeout_ls, cb, NULL, once);
 }
 
+/* session.off/removeListener("timeout", cb): the session's own timeout list
+ * drops the function's last registration. */
+void scr_http2_session_off_timeout(ScrH2Session *s, ScrClosure *cb /*borrowed*/) {
+  if (s != NULL) scr_net_ls_remove_last(&s->timeout_ls, cb);
+}
+
 /* getTimerDuration(msecs, 'msecs'): Node checks the duration before it
  * touches the timer, so a negative or non-finite value throws
  * ERR_OUT_OF_RANGE and leaves the armed timer and its listeners alone. */
@@ -7339,6 +7832,15 @@ void scr_http2_server_on_timeout(ScrNetServer *srv, ScrClosure *cb /*moves*/, Sc
     return;
   }
   scr_net_ls_add(&ctx->timeout_ls, cb, (void *)fn, once);
+}
+
+/* server.off/removeListener("timeout", cb): the server-level timeout
+ * listeners live in the h2 server context (Node's Http2Server), not in the
+ * net server's own 'timeout' list, so remove from there. */
+void scr_http2_server_off_timeout(ScrNetServer *srv, ScrClosure *cb /*borrowed*/) {
+  ScrH2SrvCtx *ctx = srv != NULL ? (ScrH2SrvCtx *)scr_net_server_get_http_ctx(srv) : NULL;
+  if (ctx == NULL || ctx->proto != SCR_NET_PROTO_H2) return;
+  scr_net_ls_remove_last(&ctx->timeout_ls, cb);
 }
 
 void scr_http2_server_set_timeout_cb(ScrNetServer *srv, double ms, ScrClosure *cb /*moves*/,
@@ -7607,14 +8109,16 @@ void scr_http2_session_on_goaway(ScrH2Session *s, ScrClosure *cb /*moves*/, ScrH
 
 /* ── the settings surface ────────────────────────────────────────────── */
 
-/* A settings record as a plain dynamic object: a typed record arrives as a
- * typed reference, and the record itself is copied the way Node's
- * initializeOptions copies it (a spread of its own enumerable string keys,
- * each value read through a property access, so an accessor runs once in
- * the record's own key order). Validation and packing then read the copy,
- * and no accessor is left unread. +1, or NULL with the exception pending
- * when a getter threw. */
-static ScrDyn *scr_h2_settings_plain(const ScrDyn *settings) {
+/* A settings record as a plain dynamic object, the way Node's object spread
+ * makes one: the record's own enumerable string keys are copied in its own
+ * key order and each value is read through a property access (an accessor
+ * runs once, and an unknown member's getter runs too). The handshake path
+ * spreads the options' record before validating it; session.settings() and
+ * getPackedSettings() spread it after validating and pack the copy. Either
+ * way a member the spread drops (a non-enumerable or inherited one) is not
+ * packed, exactly as in Node. +1, or NULL with the exception pending when a
+ * getter threw. */
+static ScrDyn *scr_h2_settings_spread(const ScrDyn *settings) {
   if (settings == NULL) return NULL;
   const ScrDyn *source = settings;
   ScrDyn *view = NULL;
@@ -7656,6 +8160,20 @@ static ScrDyn *scr_h2_settings_plain(const ScrDyn *settings) {
     return NULL;
   }
   return copy;
+}
+
+/* A settings record's own view: a typed record arrives as a typed reference
+ * and its fields live on the materialized view; every other value is its own
+ * view. *owned is that view (+1) when one was made, else NULL and `record`
+ * answers borrowed. NULL with the exception pending when the view could not
+ * be built. */
+static const ScrDyn *scr_h2_settings_view(const ScrDyn *record, ScrDyn **owned) {
+  *owned = NULL;
+  if (record == NULL || record->kind != SCR_DYN_TYPED_REF) return record;
+  ScrDyn *view = scr_dyn_typed_ref_materialize((ScrDyn *)record);
+  if (view == NULL) return NULL;
+  *owned = view;
+  return view;
 }
 
 /* Node's ERR_INVALID_ARG_TYPE "Received" text for a value. */
@@ -7702,72 +8220,128 @@ static void scr_h2_setting_invalid(int kind, const char *key, const ScrDyn *valu
   scr_str_release(text);
 }
 
-/* Node's validateSettings: a number outside its range is a RangeError, a
- * flag that is not a boolean a TypeError, both
+/* An unsupported extension payload is refused rather than dropped: extension
+ * settings are not packed or sent here, so a record whose customSettings reads
+ * as a defined payload throws SC2020. An own enumerable customSettings that
+ * reads as undefined names nothing, and Node packs zero bytes for it, so it is
+ * accepted. Node's validateSettings reads the member twice — once for its
+ * object assertion and once for the undefined test — and reads it a third time
+ * only when that value is defined, to enumerate the payload. The helper
+ * performs both of the reads every record makes before it decides SC2020, so a
+ * getter that answers a defined payload to the first and throws from the
+ * second propagates that throw, as Node's second read does, rather than the
+ * refusal. A defined payload on either read refuses the record. Like every
+ * other known member it reads the property through an ordinary Get, so a
+ * non-enumerable or inherited accessor runs (and can throw or answer a defined
+ * payload) here too; the spread still carries only an own enumerable member.
+ * False with the exception pending (a getter threw, or the payload is
+ * defined). */
+static bool scr_h2_settings_custom_settings(const ScrDyn *settings) {
+  bool defined = false;
+  for (int read = 0; read < 2; read++) {
+    ScrDyn *custom = scr_dyn_option_read(settings, "customSettings", 14); /* +1 */
+    if (custom == NULL) return false; /* a getter threw */
+    if (custom->kind != SCR_DYN_UNDEF) defined = true;
+    scr_dyn_release(custom);
+  }
+  if (!defined) return true;
+  static const char text[] = "HTTP/2 customSettings are not supported yet";
+  scr_throw_error_msg_code(SCR_ERR_ERROR, text, sizeof text - 1, "SC2020");
+  return false;
+}
+
+/* Node's validateSettings: each known member is read from the record through
+ * an ordinary property Get — an own data property, an own accessor with the
+ * record as receiver, or an inherited member on its prototype chain — in
+ * Node's order, so an invalid value throws even when the member is one the
+ * packed frame will not carry (a non-enumerable or inherited one). Node's
+ * boolean check reads a defined flag twice (once for the undefined test, once
+ * for the typeof test), and the error message reads it a third time, so an
+ * accessor on a flag runs that many times here too. A number outside its
+ * range is a RangeError, a flag that is not a boolean a TypeError, both
  * ERR_HTTP2_INVALID_SETTING_VALUE. False with the exception pending. */
 static bool scr_h2_settings_validate(const ScrDyn *settings) {
   if (settings == NULL || settings->kind != SCR_DYN_OBJ) return true;
-  /* Extension settings are not packed or sent here: a record that names
-   * any is refused rather than losing them. */
-  const ScrDyn *custom = scr_dyn_obj_get(settings, "customSettings", 14);
-  if (custom != NULL && custom->kind != SCR_DYN_UNDEF) {
-    static const char text[] = "HTTP/2 customSettings are not supported yet";
-    scr_throw_error_msg_code(SCR_ERR_ERROR, text, sizeof text - 1, "SC2020");
-    return false;
-  }
-  for (size_t k = 0; k < SCR_H2_NSETTINGS; k++) {
-    if (SCR_H2_SETTING_KEYS[k].boolean) continue;
-    const char *key = SCR_H2_SETTING_KEYS[k].key;
-    const ScrDyn *v = scr_dyn_obj_get(settings, key, strlen(key));
-    if (v == NULL || v->kind == SCR_DYN_UNDEF) continue;
-    double min = SCR_H2_SETTING_KEYS[k].id == 0x5 ? 16384 : 0;
-    if (v->kind != SCR_DYN_NUM || !(v->v.num >= min) || v->v.num > SCR_H2_SETTING_KEYS[k].max) {
-      scr_h2_setting_invalid(SCR_ERR_RANGE, key, v);
-      return false;
+  if (!scr_h2_settings_custom_settings(settings)) return false;
+  size_t order = sizeof SCR_H2_SETTING_VALIDATE_ORDER / sizeof *SCR_H2_SETTING_VALIDATE_ORDER;
+  for (size_t i = 0; i < order; i++) {
+    const ScrH2SettingKey *entry = scr_h2_setting_by_id(SCR_H2_SETTING_VALIDATE_ORDER[i]);
+    size_t key_len = strlen(entry->key);
+    ScrDyn *v = scr_dyn_option_read(settings, entry->key, key_len); /* +1 */
+    if (v == NULL) return false; /* a getter threw */
+    if (v->kind == SCR_DYN_UNDEF) {
+      scr_dyn_release(v);
+    } else if (entry->boolean) {
+      ScrDyn *second = scr_dyn_option_read(settings, entry->key, key_len); /* +1 */
+      scr_dyn_release(v);
+      if (second == NULL) return false;
+      if (second->kind != SCR_DYN_BOOL) {
+        ScrDyn *shown = scr_dyn_option_read(settings, entry->key, key_len); /* +1 */
+        if (shown == NULL) {
+          scr_dyn_release(second);
+          return false;
+        }
+        scr_h2_setting_invalid(SCR_ERR_TYPE, entry->key, shown);
+        scr_dyn_release(shown);
+        scr_dyn_release(second);
+        return false;
+      }
+      scr_dyn_release(second);
+    } else {
+      double min = entry->id == 0x5 ? 16384 : 0;
+      bool ok = v->kind == SCR_DYN_NUM && v->v.num >= min && v->v.num <= entry->max;
+      if (!ok) scr_h2_setting_invalid(SCR_ERR_RANGE, entry->key, v);
+      scr_dyn_release(v);
+      if (!ok) return false;
     }
-  }
-  const ScrDyn *alias = scr_dyn_obj_get(settings, "maxHeaderSize", 13);
-  if (alias != NULL && alias->kind != SCR_DYN_UNDEF &&
-      (alias->kind != SCR_DYN_NUM || !(alias->v.num >= 0) || alias->v.num > 4294967295.0)) {
-    scr_h2_setting_invalid(SCR_ERR_RANGE, "maxHeaderSize", alias);
-    return false;
-  }
-  for (size_t k = 0; k < SCR_H2_NSETTINGS; k++) {
-    if (!SCR_H2_SETTING_KEYS[k].boolean) continue;
-    const char *key = SCR_H2_SETTING_KEYS[k].key;
-    const ScrDyn *v = scr_dyn_obj_get(settings, key, strlen(key));
-    if (v == NULL || v->kind == SCR_DYN_UNDEF || v->kind == SCR_DYN_BOOL) continue;
-    scr_h2_setting_invalid(SCR_ERR_TYPE, key, v);
-    return false;
+    if (entry->id == 0x6) {
+      /* maxHeaderSize names the same setting and Node checks it right after
+       * maxHeaderListSize, before the flags. */
+      ScrDyn *alias = scr_dyn_option_read(settings, "maxHeaderSize", 13); /* +1 */
+      if (alias == NULL) return false;
+      if (alias->kind != SCR_DYN_UNDEF &&
+          (alias->kind != SCR_DYN_NUM || !(alias->v.num >= 0) || alias->v.num > 4294967295.0)) {
+        scr_h2_setting_invalid(SCR_ERR_RANGE, "maxHeaderSize", alias);
+        scr_dyn_release(alias);
+        return false;
+      }
+      scr_dyn_release(alias);
+    }
   }
   return true;
 }
 
-/* The six-byte entries of a validated settings record, in Node's order;
- * `after`, when given, takes the same values. Answers the byte count. */
+/* The six-byte entries of a validated settings record's spread copy, in
+ * SETTINGS id order. The copy's members are data properties, so this pass
+ * runs no getter and cannot throw: Node validates the record, spreads it once
+ * (every own enumerable member read in the record's own key order, unknown
+ * members included), and only then walks the recognized settings in this
+ * order to serialize them. A number is written through ToUint32, a flag as
+ * Number(bool); any other value kind names nothing. `after`, when given,
+ * takes the same values. Answers the byte count. */
 static size_t scr_h2_settings_pack(const ScrDyn *settings, ScrH2Settings *after, uint8_t *payload) {
-  size_t n = 0;
   if (settings == NULL || settings->kind != SCR_DYN_OBJ) return 0;
+  size_t n = 0;
   for (size_t k = 0; k < SCR_H2_NSETTINGS; k++) {
-    const char *key = SCR_H2_SETTING_KEYS[k].key;
-    const ScrDyn *v = scr_dyn_obj_get(settings, key, strlen(key));
-    if (SCR_H2_SETTING_KEYS[k].id == 0x6) {
-      /* maxHeaderSize is the same setting and, when both are given, wins */
+    const ScrH2SettingKey *entry = &SCR_H2_SETTING_KEYS[k];
+    const ScrDyn *v = scr_dyn_obj_get(settings, entry->key, strlen(entry->key));
+    if (entry->id == 0x6) {
+      /* maxHeaderSize names the same setting and, when it carries a number,
+       * overwrites maxHeaderListSize, as Node's updateSettingsBuffer does. */
       const ScrDyn *alias = scr_dyn_obj_get(settings, "maxHeaderSize", 13);
       if (alias != NULL && alias->kind == SCR_DYN_NUM) v = alias;
     }
     if (v == NULL) continue;
     uint32_t value;
-    if (SCR_H2_SETTING_KEYS[k].boolean) {
+    if (entry->boolean) {
       if (v->kind != SCR_DYN_BOOL) continue;
       value = v->v.b ? 1 : 0;
-    } else if (v->kind == SCR_DYN_NUM) {
-      value = (uint32_t)v->v.num;
     } else {
-      continue;
+      if (v->kind != SCR_DYN_NUM) continue;
+      value = scr_to_uint32(v->v.num);
     }
     if (after != NULL) {
-      switch (SCR_H2_SETTING_KEYS[k].id) {
+      switch (entry->id) {
       case 0x1: after->header_table_size = value; break;
       case 0x2: after->enable_push = value != 0; break;
       case 0x3: after->max_concurrent_streams = value; break;
@@ -7777,8 +8351,8 @@ static size_t scr_h2_settings_pack(const ScrDyn *settings, ScrH2Settings *after,
       case 0x8: after->enable_connect_protocol = value != 0; break;
       }
     }
-    payload[n] = (uint8_t)(SCR_H2_SETTING_KEYS[k].id >> 8);
-    payload[n + 1] = (uint8_t)SCR_H2_SETTING_KEYS[k].id;
+    payload[n] = (uint8_t)(entry->id >> 8);
+    payload[n + 1] = (uint8_t)entry->id;
     payload[n + 2] = (uint8_t)(value >> 24);
     payload[n + 3] = (uint8_t)(value >> 16);
     payload[n + 4] = (uint8_t)(value >> 8);
@@ -7788,52 +8362,138 @@ static size_t scr_h2_settings_pack(const ScrDyn *settings, ScrH2Settings *after,
   return n;
 }
 
+/* The spread copy's own customSettings member, once validation has passed:
+ * the member the frame will actually carry must not name a defined extension
+ * payload. Validation reads the member twice on the record, but a getter may
+ * answer undefined to both reads and a defined payload to the spread's single
+ * read; the spread then snapshots that payload, and packing would silently
+ * drop it where Node packs its bytes. The copy's member is a data property,
+ * so this guard runs no getter. False with SC2020 pending for a defined
+ * payload, even when validation accepted the record itself. */
+static bool scr_h2_settings_guard_snapshot(const ScrDyn *spread) {
+  if (spread == NULL || spread->kind != SCR_DYN_OBJ) return true;
+  const ScrDyn *custom = scr_dyn_obj_get(spread, "customSettings", 14);
+  if (custom == NULL || custom->kind == SCR_DYN_UNDEF) return true;
+  static const char text[] = "HTTP/2 customSettings are not supported yet";
+  scr_throw_error_msg_code(SCR_ERR_ERROR, text, sizeof text - 1, "SC2020");
+  return false;
+}
+
+/* Node's argument assertion on a settings record: a non-null object that is
+ * not an array. A typed reference is scriptc's record object; null, a
+ * primitive, a function, and an array are not. */
+static bool scr_h2_settings_is_record(const ScrDyn *value) {
+  if (value == NULL) return false;
+  return value->kind == SCR_DYN_OBJ || value->kind == SCR_DYN_TYPED_REF;
+}
+
+/* Node's ERR_INVALID_ARG_TYPE for a settings argument that is not an object. */
+static void scr_h2_settings_type_error(const ScrDyn *value) {
+  char received[256];
+  scr_h2_received_text(received, sizeof received, value);
+  char text[512];
+  int n = snprintf(text, sizeof text,
+                   "The \"settings\" argument must be of type object. Received %s", received);
+  scr_throw_error_msg_code(SCR_ERR_TYPE, text, (size_t)n, "ERR_INVALID_ARG_TYPE");
+}
+
 /* session.settings(settings[, cb]): the validated keys go on a SETTINGS
  * frame now; the local record takes them, and the callback (if any) runs,
- * when the peer acknowledges that frame. */
+ * when the peer acknowledges that frame. Node validates the record, spreads
+ * it into a plain copy in its own key order, and submits that copy: so
+ * validation reads every known member through a property Get (an accessor or
+ * an inherited member included), and the spread then reads every own
+ * enumerable member once, unknown members included, while the frame carries
+ * only the recognized ones. A getter may issue a nested settings call, so the
+ * spread happens before the pending queue is read and the frame's `after`
+ * state is derived. */
 void scr_http2_session_settings(ScrH2Session *s, const ScrDyn *record /*borrowed, nullable*/,
                                  ScrClosure *cb /*moves, nullable*/, ScrH2SettingsFn cbfn) {
-  ScrDyn *settings = scr_h2_settings_plain(record);
+  ScrDyn *owned = NULL;
+  const ScrDyn *settings = scr_h2_settings_view(record, &owned);
   if (settings == NULL && record != NULL) {
     if (cb != NULL) scr_closure_release(cb);
-    return; /* a settings getter threw while the record was copied */
+    return; /* a settings getter threw while the record was viewed */
+  }
+  /* A typed reference is checked once it is materialized, so a record that
+   * stands for an array is refused as the array Node refuses. */
+  if (record != NULL && record->kind != SCR_DYN_UNDEF && !scr_h2_settings_is_record(settings)) {
+    scr_h2_settings_type_error(settings); /* Node asserts the type before any member is read */
+    if (cb != NULL) scr_closure_release(cb);
+    scr_dyn_release(owned);
+    return;
   }
   if (!scr_h2_settings_validate(settings)) {
     if (cb != NULL) scr_closure_release(cb);
-    if (settings != NULL) scr_dyn_release(settings);
+    scr_dyn_release(owned);
+    return;
+  }
+  /* Node's spread: every own enumerable member read once, in own-key order.
+   * It happens before the queue is read because a getter may have called
+   * settings() itself, pushing its frame ahead of this one. */
+  ScrDyn *spread = scr_h2_settings_spread(settings); /* +1 */
+  if (spread == NULL && settings != NULL) { /* a getter threw during the spread */
+    if (cb != NULL) scr_closure_release(cb);
+    scr_dyn_release(owned);
+    return;
+  }
+  /* The frame carries the spread copy, so validate that snapshot too: a
+   * getter that answered undefined to both validation reads and a defined
+   * payload to the spread's read would otherwise pack part of an unsupported
+   * extension and silently drop the rest. */
+  if (!scr_h2_settings_guard_snapshot(spread)) {
+    scr_dyn_release(spread);
+    if (cb != NULL) scr_closure_release(cb);
+    scr_dyn_release(owned);
     return;
   }
   /* each frame changes the record the previous unacknowledged one leaves */
   ScrH2Settings after = s->npending > 0 ? s->pending[s->npending - 1].after : s->local_settings;
   uint8_t payload[SCR_H2_NSETTINGS * 6];
-  size_t n = scr_h2_settings_pack(settings, &after, payload);
-  if (settings != NULL) scr_dyn_release(settings);
+  size_t n = scr_h2_settings_pack(spread, &after, payload);
+  scr_dyn_release(spread);
+  scr_dyn_release(owned);
   scr_h2_settings_pending_push(s, &after, cb, cbfn);
   scr_h2_send_frame(s, SCR_H2_F_SETTINGS, 0, 0, payload, n);
 }
 
 /* http2.getPackedSettings([settings]): the SETTINGS payload of a record, a
- * Buffer. +1, or NULL with the exception pending. */
+ * Buffer. Normalized like session.settings(): validation reads every known
+ * member through a property Get, then the spread reads every own enumerable
+ * member once in its own key order and the frame carries only the recognized
+ * ones. +1, or NULL with the exception pending. */
 ScrBytes *scr_http2_get_packed_settings(const ScrDyn *record /*borrowed, nullable*/) {
-  ScrDyn *settings = scr_h2_settings_plain(record);
+  ScrDyn *owned = NULL;
+  const ScrDyn *settings = scr_h2_settings_view(record, &owned);
   if (settings == NULL && record != NULL) return NULL; /* a getter threw */
-  if (settings != NULL && settings->kind != SCR_DYN_OBJ && settings->kind != SCR_DYN_UNDEF) {
-    char received[256];
-    scr_h2_received_text(received, sizeof received, record);
-    char text[512];
-    int n = snprintf(text, sizeof text,
-                     "The \"settings\" argument must be of type object. Received %s", received);
-    scr_throw_error_msg_code(SCR_ERR_TYPE, text, (size_t)n, "ERR_INVALID_ARG_TYPE");
-    scr_dyn_release(settings);
+  /* A typed reference is checked once it is materialized, so a record that
+   * stands for an array is refused as the array Node refuses. */
+  if (record != NULL && record->kind != SCR_DYN_UNDEF && !scr_h2_settings_is_record(settings)) {
+    scr_h2_settings_type_error(settings);
+    scr_dyn_release(owned);
     return NULL;
   }
   if (!scr_h2_settings_validate(settings)) {
-    if (settings != NULL) scr_dyn_release(settings);
+    scr_dyn_release(owned);
+    return NULL;
+  }
+  ScrDyn *spread = scr_h2_settings_spread(settings); /* +1 */
+  if (spread == NULL && settings != NULL) { /* a getter threw during the spread */
+    scr_dyn_release(owned);
+    return NULL;
+  }
+  /* Validate the copy that is actually packed, so a getter that answered
+   * undefined during validation and a defined payload during the spread
+   * cannot slip an unsupported extension payload past the only SC2020 check. */
+  if (!scr_h2_settings_guard_snapshot(spread)) {
+    scr_dyn_release(spread);
+    scr_dyn_release(owned);
     return NULL;
   }
   uint8_t payload[SCR_H2_NSETTINGS * 6];
-  size_t n = scr_h2_settings_pack(settings, NULL, payload);
-  if (settings != NULL) scr_dyn_release(settings);
+  size_t n = scr_h2_settings_pack(spread, NULL, payload);
+  scr_dyn_release(spread);
+  scr_dyn_release(owned);
   ScrBytes *out = scr_bytes_new(SCR_BYTES_U8, (double)n);
   out->is_buffer = true;
   memcpy(out->data, payload, n);
@@ -8589,7 +9249,11 @@ static ScrDyn *scr_h2_dynh_session_invoke(void *h, ScrDyn *self, const char *met
     return scr_dyn_retain(self);
   }
   if (strcmp(method, "settings") == 0) {
-    const ScrDyn *settings = argc > 0 && args[0]->kind == SCR_DYN_OBJ ? args[0] : NULL;
+    /* Pass the argument through whatever its kind: the runtime call asserts
+     * Node's object type, so a primitive, array, null, or function throws
+     * ERR_INVALID_ARG_TYPE instead of sending an empty SETTINGS frame. NULL
+     * means the argument was omitted. */
+    const ScrDyn *settings = argc > 0 ? args[0] : NULL;
     ScrClosure *cb = argc > 1 && args[1]->kind == SCR_DYN_FUNC
         ? scr_dyn_listener_closure_fn(args[1], (void *)&scr_h2_dyn_fire_settings_cb)
         : NULL;

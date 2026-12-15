@@ -246,6 +246,21 @@ export function emitIntrinsicExpr(host: LlvmEmitterContext, e: ExprOf<"intrinsic
       if (e.name !== "console.log" && e.name !== "console.error" && e.name !== "console.trace") {
         throw new LlvmUnsupportedError(`intrinsic:${e.name}`, e.loc);
       }
+      // One statically-typed string argument prints as that string and a
+      // newline. Taking that path directly keeps the value renderer and the
+      // number formatting it reaches out of programs that only log strings.
+      if (
+        e.name !== "console.trace" &&
+        e.args.length === 1 &&
+        e.args[0]!.kind !== "strConcat" &&
+        e.args[0]!.type.kind === "string"
+      ) {
+        const s = host.emitExpr(e.args[0]!);
+        const fn = e.name === "console.log" ? "scr_console_log_str" : "scr_console_error_str";
+        host.declare(`declare void @${fn}(ptr)`);
+        B.line(`call void @${fn}(ptr ${s.name})`);
+        return { name: "", type: e.type };
+      }
       // The ScrLogArg protocol: one entry-block array (sized to the
       // function's max arity), tag + 8-byte union slot per argument.
       // String args are BORROWED — their temps stay frame-owned and
@@ -309,6 +324,10 @@ export function emitIntrinsicExpr(host: LlvmEmitterContext, e: ExprOf<"intrinsic
       const fn = consoleFn + (usesParts ? "_parts" : "");
       host.declare(`declare void @${fn}(${host.sizeType}, ptr)`);
       B.line(`call void @${fn}(${host.sizeType} ${args.length}, ptr %logargs)`);
+      // console.trace formats an Error stack, and a program's own
+      // Error.prepareStackTrace refuses that format (may-throw.ts seeds the
+      // same call), so the write can leave an exception pending.
+      if (e.name === "console.trace") host.emitPendingCheck();
       return { name: "", type: e.type };
     }
     default: {
@@ -1072,8 +1091,9 @@ export function emitAsyncExpr(
         }
       }
       if (host.coroAwait) host.emitCoroAwait(pr.name);
+      const unobserved = e.unobserved === true;
       if (e.type.kind === "void") {
-        const voidAwait = host.awaitResultFn("void");
+        const voidAwait = host.awaitResultFn("void", unobserved);
         host.declare(`declare void @${voidAwait}(ptr)`);
         B.line(`call void @${voidAwait}(ptr ${pr.name})`);
         host.emitPendingCheck();
@@ -1081,19 +1101,19 @@ export function emitAsyncExpr(
       }
       const t = B.tmp();
       if (e.type.kind === "f64") {
-        const f64Await = host.awaitResultFn("f64");
+        const f64Await = host.awaitResultFn("f64", unobserved);
         host.declare(`declare double @${f64Await}(ptr)`);
         B.line(`${t} = call double @${f64Await}(ptr ${pr.name})`);
       } else if (e.type.kind === "bool") {
-        const boolAwait = host.awaitResultFn("bool");
+        const boolAwait = host.awaitResultFn("bool", unobserved);
         host.declare(`declare zeroext i1 @${boolAwait}(ptr)`);
         B.line(`${t} = call zeroext i1 @${boolAwait}(ptr ${pr.name})`);
       } else if (e.type.kind === "string") {
-        const strAwait = host.awaitResultFn("str");
+        const strAwait = host.awaitResultFn("str", unobserved);
         host.declare(`declare ptr @${strAwait}(ptr)`);
         B.line(`${t} = call ptr @${strAwait}(ptr ${pr.name})`);
       } else {
-        const refAwait = host.awaitResultFn("ref");
+        const refAwait = host.awaitResultFn("ref", unobserved);
         host.declare(`declare ptr @${refAwait}(ptr)`);
         B.line(`${t} = call ptr @${refAwait}(ptr ${pr.name})`);
       }

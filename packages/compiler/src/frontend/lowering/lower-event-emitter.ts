@@ -1955,6 +1955,25 @@ export function lowerEmitterMethodCall(
       );
     }
     const registering = REGISTER_MEMBERS.has(member);
+    // Node's once() registers through this.on, so an on override answers it
+    // too; the compiled once path registers with the runtime directly. A
+    // subclass on override also answers `on` calls through a base-typed
+    // binding (virtual dispatch), which the spoke would bypass. Refuse both
+    // shapes with the site named instead of diverging silently.
+    if (registering && member === "once" && onOverrideComparable(info)) {
+      lowerer.noLowering(
+        "'once' on an emitter whose class overrides 'on'",
+        call,
+        "Node's once registers through this.on; register the wrapper with on, or call once from a class hierarchy that does not override on",
+      );
+    }
+    if (registering && member === "on" && superRecv === undefined && onOverrideBelow(info)) {
+      lowerer.noLowering(
+        "'on' on a base-typed receiver whose class overrides 'on'",
+        call,
+        "call on through the class type that declares the override",
+      );
+    }
     if (literalEventName(lowerer, args[0]!) === null) {
       // An unrestricted name on a plain emitter takes the any-name path;
       // streams keep the fence (their runtime events carry fixed ABIs).
@@ -2711,6 +2730,45 @@ export function emitOverrideAtOrAbove(info: ClassInfo | null | undefined): Class
   return null;
 }
 
+/** The nearest class at-or-above `info` declaring an `on` override (an
+ * ordinary method, so it sits in the class's methods table). */
+function onOverrideAtOrAbove(info: ClassInfo | null | undefined): ClassInfo | null {
+  for (let c: ClassInfo | null = info ?? null; c; c = c.base) {
+    if (c.methods.has("on")) return c;
+  }
+  return null;
+}
+
+/** The first class strictly below `info` (breadth over the topmost level)
+ * declaring an `on` override. */
+function onOverrideBelow(info: ClassInfo): ClassInfo | null {
+  const level = [...info.subclasses];
+  for (const s of level) {
+    if (s.methods.has("on")) return s;
+    level.push(...s.subclasses);
+  }
+  return null;
+}
+
+/** An `on` override an instance at this static type could dispatch through. */
+export function onOverrideComparable(info: ClassInfo): ClassInfo | null {
+  return onOverrideAtOrAbove(info) ?? onOverrideBelow(info);
+}
+
+/** The class at or above `info` that declares `method` itself (the compiled
+ * override an instance of that class chain really has). Null for a plain
+ * base-class instance whose subclasses declare the method: that instance
+ * never runs it. */
+export function methodOverrideAtOrAbove(
+  info: ClassInfo | null | undefined,
+  method: string,
+): ClassInfo | null {
+  for (let c: ClassInfo | null = info ?? null; c; c = c.base) {
+    if (c.methods.has(method)) return c;
+  }
+  return null;
+}
+
 /** Every STRICT descendant of `info` declaring an emit override. */
 function collectEmitOverridesBelow(info: ClassInfo, out: ClassInfo[]): void {
   for (const s of info.subclasses) {
@@ -3297,6 +3355,13 @@ export function lowerEventsOnce(lowerer: Lowerer, call: ts.CallExpression, loc: 
   }
   const info =
     receiver.type.kind === "object" ? lowerer.classes.get(receiver.type.className) : undefined;
+  if (info && emitterRooted(lowerer, info) && onOverrideComparable(info)) {
+    lowerer.noLowering(
+      "events.once over an emitter whose class overrides 'on'",
+      args[0]!,
+      "Node's events.once registers through the instance's once, which calls this.on; call once from a class hierarchy that does not override on",
+    );
+  }
   if (!emitterRooted(lowerer, info)) {
     if (nodeStreamInterfaceSide(lowerer, lowerer.typeOf(args[0]!)) !== null) {
       // A NodeJS stream interface slot that holds a stdio handle here: the
@@ -3449,6 +3514,13 @@ export function lowerEventsOn(lowerer: Lowerer, call: ts.CallExpression, loc: Sr
     args.length > 2 ? lowerer.lowerExprExpecting(args[2]!, DYN) : dynUndefinedExpr(loc);
   const info =
     receiver.type.kind === "object" ? lowerer.classes.get(receiver.type.className) : undefined;
+  if (info && emitterRooted(lowerer, info) && onOverrideComparable(info)) {
+    lowerer.noLowering(
+      "events.on over an emitter whose class overrides 'on'",
+      args[0]!,
+      "Node's events.on registers through the instance's on; call on directly through the class that declares the override",
+    );
+  }
   if (!emitterRooted(lowerer, info)) {
     if (nodeStreamInterfaceSide(lowerer, lowerer.typeOf(args[0]!)) !== null) {
       // A NodeJS stream interface slot that holds a stdio handle here: the

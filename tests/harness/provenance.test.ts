@@ -210,6 +210,70 @@ describe("provenance sources", () => {
     ).toBe(node.stdout);
   });
 
+  test("--strict resolves a declaration-less subpath import to its own JavaScript entry", async () => {
+    // plain-dep exports the same name from its root and from "./sub" with
+    // different implementations, and ships no declarations. The subpath
+    // import must bind to the subpath entry's function, not the root's.
+    const subpathEntry = join(repoRoot, "tests/fixtures/provenance-published/subpath.ts");
+    const node = await execFileAsync(process.execPath, [subpathEntry], { encoding: "utf8" });
+    expect(node.stdout).toBe("PLAIN-SUB: hi\n");
+    process.env["SCRIPTC_PROVENANCE_MANIFEST"] = join(
+      repoRoot,
+      "tests/fixtures/provenance-published/manifest.json",
+    );
+    setProvenanceSources(await resolveProvenanceSources(subpathEntry));
+    expect(await buildAndRun("subpath-strict", subpathEntry, { strict: true })).toBe(node.stdout);
+  });
+
+  test("--strict resolves a subpath-only exports map that has no root entry", async () => {
+    // sub-only-dep installs an exports map with only "./sub" and no "." at
+    // all: Node resolves the subpath import, so the selection must probe the
+    // imported specifier instead of requiring the package root to resolve
+    // (which would refuse the package as having no runtime JS entry).
+    const subpathEntry = join(repoRoot, "tests/fixtures/provenance-published/subpath-only.ts");
+    const node = await execFileAsync(process.execPath, [subpathEntry], { encoding: "utf8" });
+    expect(node.stdout).toBe("SUB-ONLY: hi\n");
+    process.env["SCRIPTC_PROVENANCE_MANIFEST"] = join(
+      repoRoot,
+      "tests/fixtures/provenance-published/manifest.json",
+    );
+    setProvenanceSources(await resolveProvenanceSources(subpathEntry));
+    expect(await buildAndRun("subpath-only-strict", subpathEntry, { strict: true })).toBe(
+      node.stdout,
+    );
+  });
+
+  test("--strict keeps an unexported subpath unresolved instead of the package root", async () => {
+    // plain-dep exports "." and "./sub" but not "./missing". Node rejects that
+    // import, so the selection must leave the specifier unresolved rather than
+    // binding it to the package root, which would compile a call to a
+    // different entry and quietly print "PLAIN: hi".
+    const gappedEntry = join(repoRoot, "tests/fixtures/provenance-published/gapped.ts");
+    await expect(
+      execFileAsync(process.execPath, [gappedEntry], { encoding: "utf8" }),
+    ).rejects.toThrow(/ERR_PACKAGE_PATH_NOT_EXPORTED|not defined by "exports"/);
+    process.env["SCRIPTC_PROVENANCE_MANIFEST"] = join(
+      repoRoot,
+      "tests/fixtures/provenance-published/manifest.json",
+    );
+    setProvenanceSources(await resolveProvenanceSources(gappedEntry));
+    mkdirSync(outDir, { recursive: true });
+    const result = await compile(gappedEntry, {
+      outPath: join(outDir, "gapped-strict"),
+      outDir,
+      backend: "llvm",
+      strict: true,
+    });
+    expect(result.ok).toBe(false);
+    const messages = result.ok ? [] : result.diagnostics.map((d) => `${d.code} ${d.message}`);
+    expect(messages).toContainEqual(
+      expect.stringContaining("Cannot find module 'plain-dep/missing'"),
+    );
+    // A root fallback would instead answer index.js and report the missing
+    // declaration of "…/plain-dep/index.js", silently compiling the call.
+    expect(messages.join("\n")).not.toContain("plain-dep/index.js");
+  });
+
   test("outside --strict the published dependency keeps today's refusal", async () => {
     // The default build does not compile shipped JavaScript: the value
     // import stays the SC2013 refusal that names the package, and the

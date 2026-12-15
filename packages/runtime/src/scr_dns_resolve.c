@@ -2144,12 +2144,14 @@ static void scr_dnsq_validate_string(const char *name, const ScrDyn *v) {
 
 static void scr_dnsq_port_fail(double port) {
   char detail[256], msg[320];
-  ScrDyn tmp;
-  memset(&tmp, 0, sizeof tmp);
-  tmp.kind = SCR_DYN_NUM;
-  tmp.v.num = port;
-  const char *d = scr_dyn_specific_type(&tmp, detail, sizeof detail);
+  /* Node's validatePort reports the number it was handed. The renderer
+   * borrows the value, so hand it a real heap box rather than a ScrDyn
+   * built on this frame: nothing below may run the release path over stack
+   * storage. */
+  ScrDyn *value = scr_dyn_new_num(port);
+  const char *d = scr_dyn_specific_type(value, detail, sizeof detail);
   snprintf(msg, sizeof msg, "Port should be >= 0 and < 65536. Received %s.", d);
+  scr_dyn_release(value);
   scr_throw_error_msg_code(SCR_ERR_RANGE, msg, strlen(msg), "ERR_SOCKET_BAD_PORT");
 }
 

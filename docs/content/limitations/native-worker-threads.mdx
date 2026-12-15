@@ -40,6 +40,7 @@ Program class instances arrive as plain objects with their own data properties, 
 A plain object that the compiler copies into a container with a fixed element type, such as an array literal whose elements all have one shape, is a separate object in the copy, which is not marked.
 Marked objects stay alive until their thread exits.
 A MessagePort travels with a message when the message's transfer list (an array or `{ transfer }`) names it, and the sending port is unusable afterwards; a port in a message without that listing throws `DataCloneError`.
+An ArrayBuffer named by the transfer list is transferred as in Node: the sender's buffer and every view over it detach (`byteLength` 0) and the bytes arrive in the message; a program links the buffer unit only when a transfer list may name a value that is not a MessagePort.
 Other transferable values, functions, proxies, and other native handles are refused.
 SharedArrayBuffers share their backing storage while retaining separate wrappers in each thread.
 Graphs made immutable with `@scriptc/threads` are passed by reference instead of cloned; see [Sharing Data Between Workers](/docs/threads).

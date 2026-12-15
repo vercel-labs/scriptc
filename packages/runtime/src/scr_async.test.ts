@@ -27,6 +27,10 @@ beforeAll(async () => {
     join(import.meta.dirname, "scr_async.test.c"),
     // The gated async unit: the AsyncResource handle and its payload.
     join(import.meta.dirname, "scr_async_dyn.c"),
+    // Its process introspection entry points answer through the events
+    // unit's registries. A compiled program links that unit when it uses
+    // process events; this link has no --gc-sections to drop the references.
+    join(import.meta.dirname, "scr_events.c"),
     // The off-loop lookup test links the net unit; POSIX only, since the test
     // interposes getaddrinfo (Winsock's on Windows). The net unit dials
     // through the platform poller, reaches listeners through the dynamic
@@ -94,6 +98,36 @@ test("AsyncResource bindings own their payload and release it", async () => {
 test("a promiseResolve hook may drop the settling promise's owner", async () => {
   const result = await execFileAsync(bin, ["settlehook"]);
   expect(result.stdout).toBe("a promiseResolve hook may drop the settling promise's owner\n");
+  expect(withoutContextWarning(result.stderr)).toBe("");
+});
+
+test("disabled async hooks release their callbacks", async () => {
+  const result = await execFileAsync(bin, ["hookreclaim"]);
+  expect(result.stdout).toBe("disabled async hooks release their callbacks\n");
+  expect(withoutContextWarning(result.stderr)).toBe("");
+});
+
+test("a re-enabled async hook fires again", async () => {
+  const result = await execFileAsync(bin, ["hookreenable"]);
+  expect(result.stdout).toBe("a re-enabled async hook fires again\n");
+  expect(withoutContextWarning(result.stderr)).toBe("");
+});
+
+test("a hook callback can disable and drop hooks", async () => {
+  const result = await execFileAsync(bin, ["hookdisable"]);
+  expect(result.stdout).toBe("a hook callback can disable and drop hooks\n");
+  expect(withoutContextWarning(result.stderr)).toBe("");
+});
+
+test("a nested dispatch runs the outermost committed hook list", async () => {
+  const result = await execFileAsync(bin, ["hooknested"]);
+  expect(result.stdout).toBe("a nested dispatch runs the outermost committed hook list\n");
+  expect(withoutContextWarning(result.stderr)).toBe("");
+});
+
+test("a checked-dynamic emitDestroy queues the manual destroy once", async () => {
+  const result = await execFileAsync(bin, ["dynamicemitdestroy"]);
+  expect(result.stdout).toBe("a checked-dynamic emitDestroy queues the manual destroy once\n");
   expect(withoutContextWarning(result.stderr)).toBe("");
 });
 

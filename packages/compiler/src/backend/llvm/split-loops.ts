@@ -8,13 +8,139 @@ export function stringSplit(value: IrExpr): StringSplit | null {
   return value.kind === "strIntrinsic" && value.method === "split" ? value : null;
 }
 
-/** Stored arrays can disappear only when one loop is their entire use.
- * Count every executable reference and explicit write; captured, TDZ and
- * suspended bindings retain their ordinary representation. Frontend
- * density proofs alone are not an escape or lifetime proof. */
-export function findPrivateSplitLocals(fn: IrFunction): Map<string, StringSplit> {
-  const splits = new Map<string, StringSplit>();
-  if (fn.async || fn.generator) return splits;
+/** An indexed (`for (let i = 0; i < a.length; i++) a[i]`) loop over a
+ * split result that never becomes an array. The array is replaced by the
+ * split cursor: each iteration yields the next piece, released by the
+ * iteration's scope, and `a.length` asks the runtime for the piece count.
+ * `pieceLocalId` is the loop body's `const x = a[i]` local; it takes the
+ * cursor's reference for the iteration. */
+export interface IndexedSplitLoop {
+  arrayLocalId: string;
+  indexLocalId: string;
+  pieceLocalId: string;
+  split: StringSplit;
+}
+
+interface IndexedSplitMatch extends IndexedSplitLoop {
+  stmt: IrStmt & { kind: "for" };
+  /** The loop body's dense read of `a[i]`. */
+  arrayRef: IrExpr;
+  indexRef: IrExpr;
+}
+
+export interface SplitStreams {
+  /** Split results whose array is never built: only the source and
+   * separator snapshots are kept. */
+  splits: Map<string, StringSplit>;
+  /** Canonical indexed loops over those splits, by statement identity. */
+  indexed: Map<IrStmt & { kind: "for" }, IndexedSplitLoop>;
+  /** Locals initialized from `a[i]` in one of those loops: each holds the
+   * iteration's piece. */
+  pieceLocals: Set<string>;
+}
+
+function isVarRef(value: IrExpr | null | undefined, localId: string): boolean {
+  return value?.kind === "varRef" && value.localId === localId;
+}
+
+/** The body's dense read of the counter's element: either the checked
+ * `%arr.idxOr` helper or a direct `arrayGet` (the synthetic HOF helpers
+ * read a hole-guarded element that way). */
+function indexedSplitRead(
+  value: IrExpr,
+  arrayLocalId: string,
+  indexLocalId: string,
+): { arrayRef: IrExpr; indexRef: IrExpr } | null {
+  if (
+    value.kind === "call" &&
+    value.callee.startsWith("%arr.idxOr.") &&
+    isVarRef(value.args[0], arrayLocalId) &&
+    isVarRef(value.args[1], indexLocalId)
+  )
+    return { arrayRef: value.args[0]!, indexRef: value.args[1]! };
+  if (
+    value.kind === "arrayGet" &&
+    isVarRef(value.arr, arrayLocalId) &&
+    isVarRef(value.index, indexLocalId)
+  )
+    return { arrayRef: value.arr, indexRef: value.index };
+  return null;
+}
+
+/** The canonical `for (let i = 0; i < a.length; i++) { const x = a[i]; … }`
+ * shape over a candidate split result: a zero start, a one-step increment,
+ * and one dense index read whose result initializes a local directly in the
+ * loop body. Every other use of the counter and the array is checked by
+ * findSplitStreams. */
+function matchIndexedSplitLoop(
+  stmt: IrStmt & { kind: "for" },
+  splits: Map<string, StringSplit>,
+  isBoxedUnion: (unionId: string) => boolean,
+): IndexedSplitMatch | null {
+  const init = stmt.init;
+  if (!init || init.kind !== "varDecl" || !init.init || init.init.kind !== "numLit") return null;
+  if (init.init.value !== 0) return null;
+  const indexLocalId = init.localId;
+  const cond = stmt.cond;
+  if (!cond || cond.kind !== "bin" || cond.op !== "<") return null;
+  if (!isVarRef(cond.left, indexLocalId)) return null;
+  if (cond.right.kind !== "arrIntrinsic" || cond.right.method !== "length") return null;
+  if (cond.right.receiver.kind !== "varRef") return null;
+  const arrayLocalId = cond.right.receiver.localId;
+  const split = splits.get(arrayLocalId);
+  if (!split) return null;
+  const update = stmt.update;
+  if (!update || update.kind !== "assign" || update.localId !== indexLocalId) return null;
+  if (
+    update.value.kind !== "bin" ||
+    update.value.op !== "+" ||
+    !isVarRef(update.value.left, indexLocalId) ||
+    update.value.right.kind !== "numLit" ||
+    update.value.right.value !== 1
+  )
+    return null;
+  // The piece binding must be the body's first statement: the cursor's
+  // piece is created for the iteration, and a `continue` taken before the
+  // binding would leave it unreleased.
+  const body = stmt.body[0];
+  if (body?.kind !== "varDecl" || !body.init) return null;
+  const read = indexedSplitRead(body.init, arrayLocalId, indexLocalId);
+  if (read === null) return null;
+  // The piece local's representation must be the raw string pointer the
+  // cursor yields. A union that the module represents as a tagged box (a
+  // string-or-undefined key of a library's Map/Set, for example) would hold
+  // a ScrUnion, and storing the raw pointer there makes every consumer read
+  // string bytes as union fields. Such a loop keeps the eager array.
+  if (body.init.type.kind === "union" && isBoxedUnion(body.init.type.unionId)) return null;
+  return {
+    arrayLocalId,
+    indexLocalId,
+    pieceLocalId: body.localId,
+    split,
+    stmt,
+    arrayRef: read.arrayRef,
+    indexRef: read.indexRef,
+  };
+}
+
+/** Split results that are consumed without ever building their array: one
+ * `for..of` over the result or one or more canonical indexed loops, plus
+ * reads of `.length`. Any other reference (a call argument, a store, a
+ * capture, a write, a second binding) keeps the ordinary eager array. The
+ * array would only ever have held the same pieces, so dropping it changes no
+ * observable behavior; pieces are still materialized one at a time for
+ * consumers that need a string object. */
+export function findSplitStreams(
+  fn: IrFunction,
+  isBoxedUnion: (unionId: string) => boolean = () => true,
+): SplitStreams {
+  const result: SplitStreams = {
+    splits: new Map(),
+    indexed: new Map(),
+    pieceLocals: new Set(),
+  };
+  if (fn.async || fn.generator) return result;
+  const candidates = new Map<string, StringSplit>();
   everyStmtList(fn.body, {
     expr: () => true,
     stmt: (stmt) => {
@@ -22,53 +148,148 @@ export function findPrivateSplitLocals(fn: IrFunction): Map<string, StringSplit>
       const split = stringSplit(stmt.init);
       if (!split) return true;
       const local = fn.locals.find((local) => local.id === stmt.localId);
-      if (local && !local.mutable && !local.boxed && !local.tdz) splits.set(stmt.localId, split);
+      if (local && !local.mutable && !local.boxed && !local.tdz)
+        candidates.set(stmt.localId, split);
       return true;
     },
   });
-  if (splits.size === 0) return splits;
+  if (candidates.size === 0) return result;
+  const matched = new Map<IrStmt & { kind: "for" }, IndexedSplitMatch>();
+  everyStmtList(fn.body, {
+    expr: () => true,
+    stmt: (stmt) => {
+      if (stmt.kind !== "for") return true;
+      const match = matchIndexedSplitLoop(stmt, candidates, isBoxedUnion);
+      if (match) matched.set(stmt, match);
+      return true;
+    },
+  });
   const definitions = new Map<string, number>();
-  const references = new Map<string, number>();
-  const consumers = new Set<string>();
   const writes = new Set<string>();
+  const captures = new Set<string>();
+  const forOfConsumers = new Map<string, number>();
+  const allowedArrayRefs = new Set<IrExpr>();
+  const indexLocals = new Set([...matched.values()].map((match) => match.indexLocalId));
+  const indexUpdates = new Set([...matched.values()].map((match) => match.stmt.update));
+  const badIndexWrites = new Set<string>();
+  for (const match of matched.values()) allowedArrayRefs.add(match.arrayRef);
   everyStmtList(fn.body, {
     expr: (value) => {
-      if (value.kind === "varRef" && splits.has(value.localId))
-        references.set(value.localId, (references.get(value.localId) ?? 0) + 1);
       if (value.kind === "closure" || value.kind === "classRef")
-        for (const id of value.captures ?? []) if (splits.has(id)) writes.add(id);
+        for (const id of value.captures ?? []) captures.add(id);
+      if (value.kind === "incDec" && candidates.has(value.localId)) writes.add(value.localId);
+      // Any write to the counter invalidates the loop: the cursor always
+      // yields the next piece, so a body that moves `i` would run iterations
+      // the original loop skips. Statement assigns are caught below; inc/dec
+      // and assignment expressions (`f(i++)`, `f(i = 3)`, `(i += 2)`) here.
+      if (
+        (value.kind === "incDec" || value.kind === "assignExpr") &&
+        indexLocals.has(value.localId)
+      )
+        badIndexWrites.add(value.localId);
+      if (
+        value.kind === "arrIntrinsic" &&
+        value.method === "length" &&
+        value.receiver.kind === "varRef" &&
+        candidates.has(value.receiver.localId)
+      )
+        allowedArrayRefs.add(value.receiver);
       return true;
     },
     stmt: (stmt) => {
-      if (stmt.kind === "varDecl" && splits.has(stmt.localId)) {
+      if (stmt.kind === "varDecl" && candidates.has(stmt.localId))
         definitions.set(stmt.localId, (definitions.get(stmt.localId) ?? 0) + 1);
+      if (stmt.kind === "assign" && candidates.has(stmt.localId)) writes.add(stmt.localId);
+      if (
+        stmt.kind === "forOf" &&
+        stmt.iterable.kind === "varRef" &&
+        candidates.has(stmt.iterable.localId)
+      ) {
+        forOfConsumers.set(
+          stmt.iterable.localId,
+          (forOfConsumers.get(stmt.iterable.localId) ?? 0) + 1,
+        );
+        allowedArrayRefs.add(stmt.iterable);
       }
-      if (stmt.kind === "assign" && splits.has(stmt.localId)) writes.add(stmt.localId);
-      if (stmt.kind === "forOf" && stmt.iterable.kind === "varRef")
-        consumers.add(stmt.iterable.localId);
       return true;
     },
   });
-  for (const id of splits.keys())
-    if (
-      definitions.get(id) !== 1 ||
-      references.get(id) !== 1 ||
-      !consumers.has(id) ||
-      writes.has(id)
-    )
-      splits.delete(id);
-  return splits;
+  // Every array reference must be one the streaming form accounts for. The
+  // counter may be read anywhere in the loop (the synthetic forEach helper
+  // passes it to the callback), but only the loop's own update may write it.
+  const escaping = new Set<string>();
+  everyStmtList(fn.body, {
+    expr: (value) => {
+      if (value.kind === "varRef" && candidates.has(value.localId) && !allowedArrayRefs.has(value))
+        escaping.add(value.localId);
+      return true;
+    },
+    stmt: (stmt) => {
+      if (stmt.kind === "assign" && indexLocals.has(stmt.localId) && !indexUpdates.has(stmt))
+        badIndexWrites.add(stmt.localId);
+      return true;
+    },
+  });
+  for (const [id, split] of candidates) {
+    if (definitions.get(id) !== 1 || writes.has(id) || captures.has(id) || escaping.has(id))
+      continue;
+    const hasLoop = [...matched.values()].some((match) => match.arrayLocalId === id);
+    if (hasLoop) {
+      if (forOfConsumers.get(id) !== undefined) continue;
+      let valid = true;
+      for (const match of matched.values()) {
+        if (match.arrayLocalId !== id) continue;
+        const index = fn.locals.find((local) => local.id === match.indexLocalId);
+        if (
+          badIndexWrites.has(match.indexLocalId) ||
+          captures.has(match.indexLocalId) ||
+          !index ||
+          index.boxed ||
+          index.tdz
+        ) {
+          valid = false;
+          break;
+        }
+        const piece = fn.locals.find((local) => local.id === match.pieceLocalId);
+        if (
+          !piece ||
+          piece.mutable ||
+          piece.boxed ||
+          piece.tdz ||
+          captures.has(match.pieceLocalId)
+        ) {
+          valid = false;
+          break;
+        }
+      }
+      if (!valid) continue;
+      result.splits.set(id, split);
+      for (const [stmt, match] of matched) {
+        if (match.arrayLocalId !== id) continue;
+        result.indexed.set(stmt, {
+          arrayLocalId: match.arrayLocalId,
+          indexLocalId: match.indexLocalId,
+          pieceLocalId: match.pieceLocalId,
+          split: match.split,
+        });
+        result.pieceLocals.add(match.pieceLocalId);
+      }
+      continue;
+    }
+    if (forOfConsumers.get(id) === 1) result.splits.set(id, split);
+  }
+  return result;
 }
 
+/** Evaluate in source order, retaining even stable bindings: body updates
+ * and unique-string concatenation must not alter either snapshot. Pending
+ * exceptions still see frame-owned inputs until every argument succeeds. */
 export interface SplitSnapshot {
   source: string;
   separator: string;
   limit: string;
 }
 
-/** Evaluate in source order, retaining even stable bindings: body updates
- * and unique-string concatenation must not alter either snapshot. Pending
- * exceptions still see frame-owned inputs until every argument succeeds. */
 export function emitSplitSnapshot(host: LlvmEmitterContext, split: StringSplit): SplitSnapshot {
   const source = host.emitExpr(split.receiver);
   const separator = host.emitExpr(split.args[0]!);

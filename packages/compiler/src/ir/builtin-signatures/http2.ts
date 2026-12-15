@@ -94,6 +94,7 @@ export const http2Signatures = defineLibFnSignatures({
   /* The h2 server's own idle timeout: the listeners hear the session and
    * setTimeout(ms, cb) adds one (Node's Http2Server). */
   "http2.serverOnTimeout": { argTypes: [NETSERVER_T, null, BOOL], result: VOID },
+  "http2.serverOffTimeout": { argTypes: [NETSERVER_T, null], result: VOID },
   "http2.serverSetTimeoutCb": { argTypes: [NETSERVER_T, F64, null], result: VOID },
   // connect(authority, reject, ca[, cb]): the TLS client knobs an https
   // authority reads (inert on http ones, exactly Node); ca is a PEM
@@ -122,6 +123,7 @@ export const http2Signatures = defineLibFnSignatures({
   "http2.sessionSetLocalWindowSize": { argTypes: [HTTP2SESSION_T, F64], result: VOID },
   "http2.sessionOnClose": { argTypes: [HTTP2SESSION_T, null, BOOL], result: VOID },
   "http2.sessionOnTimeout": { argTypes: [HTTP2SESSION_T, null, BOOL], result: VOID },
+  "http2.sessionOffTimeout": { argTypes: [HTTP2SESSION_T, null], result: VOID },
   /** goaway([code][, lastStreamID][, opaqueData]) — -1 is the default
    * "last processed stream". */
   "http2.sessionGoaway": { argTypes: [HTTP2SESSION_T, F64, F64], result: VOID },
@@ -162,6 +164,7 @@ export const http2Signatures = defineLibFnSignatures({
   "http2.streamOnContinue": { argTypes: [HTTP2STREAM_T, null, BOOL], result: VOID },
   "http2.streamOnReady": { argTypes: [HTTP2STREAM_T, null, BOOL], result: VOID },
   "http2.streamOnTimeout": { argTypes: [HTTP2STREAM_T, null, BOOL], result: VOID },
+  "http2.streamOffTimeout": { argTypes: [HTTP2STREAM_T, null], result: VOID },
   /** setTimeout(msecs[, callback]) — the stream's own idle timer. */
   "http2.streamSetTimeout": { argTypes: [HTTP2STREAM_T, F64], result: VOID },
   "http2.streamSetTimeoutCb": { argTypes: [HTTP2STREAM_T, F64, null], result: VOID },

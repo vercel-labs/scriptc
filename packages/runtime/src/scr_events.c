@@ -2771,3 +2771,196 @@ void scr_events_install(void) {
   scr_process_before_exit_hook = &scr_run_before_exit_listeners;
   scr_stdin_destroy_hook = &scr_stdin_destroy;
 }
+
+/* ── process listener introspection: the signal, 'exit' and 'beforeExit'
+ * registries ───────────────────────────────────────────────────────────
+ * scr_async_dyn.c's dispatcher composes these with the rejection, exception
+ * and warning families; a program that uses the introspection members links
+ * both units (the compiler's feature sets), so these calls are strong. An
+ * unknown event name answers [] / 0 and removes nothing. A once
+ * registration answers its original listener, and removing a signal's last
+ * listener restores the previous disposition (scr_sig_remove). Internal
+ * finalization listeners are not exposed or removed. */
+
+static bool scr_ev_name_is(const ScrStr *name, const char *literal) {
+  size_t len = strlen(literal);
+  return name->len == len && memcmp(name->data, literal, len) == 0;
+}
+
+static bool scr_ev_signal_name(const ScrStr *name) {
+  return name->len >= 3 && memcmp(name->data, "SIG", 3) == 0;
+}
+
+static ScrSigReg *scr_ev_sig_reg(const ScrStr *name) {
+  int sig = scr_signal_from_name((ScrStr *)name);
+  if (sig < 0) sig = 0;
+  for (ScrSigReg *reg = scr_sig_regs; reg; reg = reg->next)
+    if (reg->sig == sig) return reg;
+  return NULL;
+}
+
+static size_t scr_ev_sig_count(const ScrStr *name) {
+  ScrSigReg *reg = scr_ev_sig_reg(name);
+  if (reg == NULL) return 0;
+  size_t count = 0;
+  for (size_t i = 0; i < reg->n; i++)
+    if (scr_str_eq(reg->ls[i].name, (ScrStr *)name)) count++;
+  return count;
+}
+
+static ScrDyn *scr_ev_sig_listeners(const ScrStr *name) {
+  ScrDyn *out = scr_dyn_new_arr();
+  ScrSigReg *reg = scr_ev_sig_reg(name);
+  if (reg == NULL) return out;
+  for (size_t i = 0; i < reg->n; i++)
+    if (scr_str_eq(reg->ls[i].name, (ScrStr *)name))
+      scr_dyn_arr_push(out, scr_dyn_retain(reg->ls[i].cb));
+  return out;
+}
+
+static void scr_ev_sig_remove_all(const ScrStr *name) {
+  for (;;) {
+    ScrSigReg *reg = scr_ev_sig_reg(name);
+    if (reg == NULL) return;
+    size_t at = SIZE_MAX;
+    for (size_t i = 0; i < reg->n; i++)
+      if (scr_str_eq(reg->ls[i].name, (ScrStr *)name)) at = i;
+    if (at == SIZE_MAX) return;
+    bool last = reg->n == 1;
+    scr_sig_remove(reg, at);
+    if (last) return; /* the register left with its last listener */
+  }
+}
+
+/* A listener value for the closure-based registries: Node answers the
+ * function the program passed, and a fresh box over the same closure is
+ * that same function value (identity lives in the closure). Calling it
+ * delivers the exit code through the registry's adapter. */
+static ScrDyn *scr_ev_exit_value_call(ScrClosure *clo, ScrDyn *const *args, size_t argc) {
+  double code = argc > 0 ? scr_dyn_number_coerce(args[0]) : 0;
+  ((void (*)(ScrClosure *, double))clo->fn)(clo, code);
+  return scr_dyn_retain(scr_dyn_undefined());
+}
+
+static ScrDyn *scr_ev_exit_value(ScrClosure *cb) {
+  if (cb == NULL) return NULL;
+  return scr_dyn_new_func(scr_closure_retain(cb), scr_ev_exit_value_call, 0, "()", NULL);
+}
+
+/* The finalization registry's own 'exit' listener, which the introspection
+ * members hide. An island listener also has a NULL callback, and the
+ * finalization callback is NULL until that registry registers; the island id
+ * is the sentinel that tells them apart. */
+static bool scr_ev_exit_internal(size_t i) {
+  return scr_exit_ls[i].island == 0 && scr_exit_ls[i].cb == scr_fin_exit_cb;
+}
+
+static size_t scr_ev_exit_count(void) {
+  size_t count = 0;
+  for (size_t i = 0; i < scr_exit_n; i++)
+    if (!scr_ev_exit_internal(i)) count++;
+  return count;
+}
+
+static ScrDyn *scr_ev_exit_listeners(void) {
+  ScrDyn *out = scr_dyn_new_arr();
+  for (size_t i = 0; i < scr_exit_n; i++) {
+    if (scr_ev_exit_internal(i)) continue;
+    // An island listener keeps only its id here; the dispatcher fills this
+    // placeholder from Node's own list (scr_process_fill_island_listeners).
+    if (scr_exit_ls[i].cb == NULL) {
+      scr_dyn_arr_push(out, scr_dyn_retain(scr_dyn_undefined()));
+      continue;
+    }
+    ScrDyn *value = scr_ev_exit_value(scr_exit_ls[i].cb);
+    if (value != NULL) scr_dyn_arr_push(out, value);
+  }
+  return out;
+}
+
+static size_t scr_ev_bx_count(void) {
+  size_t count = 0;
+  for (size_t i = 0; i < scr_bx_n; i++)
+    if (scr_bx_ls[i].cb != NULL && scr_bx_ls[i].cb != scr_fin_bx_cb) count++;
+  return count;
+}
+
+static ScrDyn *scr_ev_bx_listeners(void) {
+  ScrDyn *out = scr_dyn_new_arr();
+  for (size_t i = 0; i < scr_bx_n; i++) {
+    if (scr_bx_ls[i].cb == NULL || scr_bx_ls[i].cb == scr_fin_bx_cb) continue;
+    ScrDyn *value = scr_ev_exit_value(scr_bx_ls[i].cb);
+    if (value != NULL) scr_dyn_arr_push(out, value);
+  }
+  return out;
+}
+
+/* Removes one registry's program listeners. Internal finalization entries
+ * stay: their owning registry unregisters them itself, and freeing one
+ * here would leave its owner holding a dangling pointer. */
+static void scr_ev_exit_remove_all(void) {
+  for (size_t i = scr_exit_n; i-- > 0;) {
+    if (scr_ev_exit_internal(i)) continue;
+    scr_closure_release(scr_exit_ls[i].cb); /* NULL-tolerant: an island entry */
+    memmove(scr_exit_ls + i, scr_exit_ls + i + 1, (scr_exit_n - i - 1) * sizeof *scr_exit_ls);
+    scr_exit_n--;
+  }
+}
+
+static void scr_ev_bx_remove_all(void) {
+  for (size_t i = scr_bx_n; i-- > 0;) {
+    if (scr_bx_ls[i].cb == NULL || scr_bx_ls[i].cb == scr_fin_bx_cb) continue;
+    scr_closure_release(scr_bx_ls[i].cb);
+    memmove(scr_bx_ls + i, scr_bx_ls + i + 1, (scr_bx_n - i - 1) * sizeof *scr_bx_ls);
+    scr_bx_n--;
+  }
+}
+
+double scr_process_events_listener_count(ScrStr *name) {
+  if (name == NULL) return 0;
+  // The signal registry is process-global and main-thread owned: a worker
+  // reads only its own thread-local registries, never the main thread's
+  // storage (which a concurrent registration or dispatch could be walking).
+  if (scr_ev_signal_name(name))
+    return scr_context_is_main() ? (double)scr_ev_sig_count(name) : 0;
+  if (scr_ev_name_is(name, "exit")) return (double)scr_ev_exit_count();
+  if (scr_ev_name_is(name, "beforeExit")) return (double)scr_ev_bx_count();
+  return 0;
+}
+
+ScrDyn *scr_process_events_listeners(ScrStr *name) {
+  if (name == NULL) return scr_dyn_new_arr();
+  if (scr_ev_signal_name(name))
+    return scr_context_is_main() ? scr_ev_sig_listeners(name) : scr_dyn_new_arr();
+  if (scr_ev_name_is(name, "exit")) return scr_ev_exit_listeners();
+  if (scr_ev_name_is(name, "beforeExit")) return scr_ev_bx_listeners();
+  return scr_dyn_new_arr();
+}
+
+void scr_process_events_remove_all(ScrStr *name) {
+  if (name == NULL) return;
+  if (scr_ev_signal_name(name)) {
+    if (scr_context_is_main()) scr_ev_sig_remove_all(name);
+    return;
+  }
+  if (scr_ev_name_is(name, "exit")) {
+    scr_ev_exit_remove_all();
+    return;
+  }
+  if (scr_ev_name_is(name, "beforeExit")) scr_ev_bx_remove_all();
+}
+
+void scr_process_events_remove_everything(void) {
+  // A worker must not clear the main thread's process-global signal registry;
+  // its own 'exit'/'beforeExit' registries are thread-local and safe.
+  while (scr_context_is_main() && scr_sig_regs != NULL) {
+    ScrSigReg *reg = scr_sig_regs;
+    while (reg->n > 0) {
+      size_t n = reg->n;
+      scr_sig_remove(reg, n - 1);
+      if (n == 1) break; /* the register left with its last listener */
+    }
+  }
+  scr_ev_exit_remove_all();
+  scr_ev_bx_remove_all();
+}

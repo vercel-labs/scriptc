@@ -23,6 +23,12 @@
       "signature": "valid SC8010 scriptc: this native object cannot cross into a Node island yet (scope-B NI-5 exports native values by reference) false TypeError undefined undefin"
     }
   },
+  "corpus/hono-serve-static": {
+    "island:@hono/node-server": {
+      "category": "build",
+      "signature": "SC8006"
+    }
+  },
   "corpus/jose-jwe-asymmetric": {
     "island:jose": {
       "category": "exit",
@@ -202,6 +208,18 @@
     }
   },
   "npm/chalk5-builder": {
+    "island:chalk": {
+      "category": "build",
+      "signature": "SC8006"
+    }
+  },
+  "npm/chalk6": {
+    "island:chalk": {
+      "category": "build",
+      "signature": "SC8006"
+    }
+  },
+  "npm/chalk6-builder": {
     "island:chalk": {
       "category": "build",
       "signature": "SC8006"
@@ -402,6 +420,12 @@
       "signature": "class-instance ok {\"x\":1}"
     }
   },
+  "packages/chalk": {
+    "island:chalk": {
+      "category": "build",
+      "signature": "SC8006"
+    }
+  },
   "packages/date-fns": {
     "island:date-fns": {
       "category": "exit",
@@ -418,6 +442,24 @@
     "island:sibling-types-pkg": {
       "category": "build",
       "signature": "SC0001"
+    }
+  },
+  "corpus/chalk5-computed-styles": {
+    "island:chalk": {
+      "category": "build",
+      "signature": "SC8006"
+    }
+  },
+  "corpus/chalk6-computed-styles": {
+    "island:chalk": {
+      "category": "build",
+      "signature": "SC8006"
+    }
+  },
+  "corpus/chalk6-single-object-argument": {
+    "island:chalk": {
+      "category": "build",
+      "signature": "SC8006"
     }
   }
 }

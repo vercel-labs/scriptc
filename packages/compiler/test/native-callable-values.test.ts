@@ -77,7 +77,7 @@ console.log(handle.fd);
           : child.stderr;
       expect(stderr).toBe("");
       expect(child.stdout).toBe(
-        "argument\nargument\nargument\nTypeError\ninvoked\nafter:one:two\ntrue\ndescribed\nstring\ndescribed\nsymbol\nTypeError\nTypeError\n-1\n",
+        "argument\nargument\nargument\nTypeError\ninvoked\nafter:one:two\nextra\ndescribed\nstring\ndescribed\nsymbol\nTypeError\nTypeError\n-1\n",
       );
       expect(statSync(path).mode & 0o777).toBe(0o600);
     } finally {

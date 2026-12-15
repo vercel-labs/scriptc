@@ -728,6 +728,13 @@ class ScopeAnalysis {
    * by name, collected in one walk on first use. */
   private functionNameIdents: Map<string, ts.Identifier[]> | null = null;
   private readonly otherNameIdents = new Map<string, ts.Identifier[]>();
+  /** Every binding's settling statement in one scope, from one pass over
+   * that scope's statements. The analysis asks about one binding at a time;
+   * a mega-module's module scope holds thousands of them, so each answer
+   * would otherwise rescan every statement before the store. */
+  private readonly settleTables = new Map<Scope, Map<ts.Symbol, Settle>>();
+  /** Each direct statement's index in one scope's statement list. */
+  private readonly scopeStatementIndexes = new Map<Scope, Map<ts.Statement, number>>();
 
   constructor(
     private readonly lowerer: Lowerer,
@@ -742,9 +749,20 @@ class ScopeAnalysis {
    * declares it in a `var` statement or a `for` initializer, the end of the
    * storing declarator: later declarators of the list run after it. */
   settleIndex(scope: Scope, symbol: ts.Symbol): Settle {
+    let table = this.settleTables.get(scope);
+    if (table === undefined) {
+      table = this.settleTable(scope);
+      this.settleTables.set(scope, table);
+    }
+    return table.get(symbol) ?? { index: Infinity, list: null, end: -1, loop: -1 };
+  }
+
+  /** The settling statement of every binding in one scope, in one pass. */
+  private settleTable(scope: Scope): Map<ts.Symbol, Settle> {
     const statements = statementsOf(scope);
     const checker = this.lowerer.checker;
-    let loopIndex = -1;
+    const settled = new Map<ts.Symbol, Settle>();
+    const loops = new Map<ts.Symbol, number>();
     for (let i = 0; i < statements.length; i++) {
       const s = statements[i]!;
       const list = ts.isVariableStatement(s)
@@ -757,25 +775,45 @@ class ScopeAnalysis {
       if (list !== null) {
         const loop = !ts.isVariableStatement(s) && !ts.isForStatement(s);
         for (const d of list.declarations.nodes) {
-          if (
-            (d.initializer !== undefined || loop) &&
-            boundIdentifiersOf(d.name).some((n) => checker.getSymbolAtLocation(n) === symbol)
-          ) {
-            if (!loop) return { index: i, list, end: d.end, loop: loopIndex };
-            if (loopIndex < 0) loopIndex = i;
+          if (d.initializer === undefined && !loop) continue;
+          for (const name of boundIdentifiersOf(d.name)) {
+            const symbol = checker.getSymbolAtLocation(name);
+            if (symbol === undefined) continue;
+            if (loop) {
+              if (!loops.has(symbol)) loops.set(symbol, i);
+            } else if (!settled.has(symbol)) {
+              settled.set(symbol, { index: i, list, end: d.end, loop: loops.get(symbol) ?? -1 });
+            }
           }
         }
       } else if (
         ts.isExpressionStatement(s) &&
         ts.isBinaryExpression(s.expression) &&
         s.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
-        ts.isIdentifier(s.expression.left) &&
-        checker.getSymbolAtLocation(s.expression.left) === symbol
+        ts.isIdentifier(s.expression.left)
       ) {
-        return { index: i, list: null, end: -1, loop: loopIndex };
+        const symbol = checker.getSymbolAtLocation(s.expression.left);
+        if (symbol !== undefined && !settled.has(symbol))
+          settled.set(symbol, { index: i, list: null, end: -1, loop: loops.get(symbol) ?? -1 });
       }
     }
-    return { index: Infinity, list: null, end: -1, loop: loopIndex };
+    for (const [symbol, index] of loops) {
+      if (!settled.has(symbol))
+        settled.set(symbol, { index: Infinity, list: null, end: -1, loop: index });
+    }
+    return settled;
+  }
+
+  /** The index of `stmt` among its scope's direct statements. */
+  private statementIndex(scope: Scope, stmt: ts.Statement): number {
+    let table = this.scopeStatementIndexes.get(scope);
+    if (table === undefined) {
+      table = new Map();
+      const statements = statementsOf(scope);
+      for (let i = 0; i < statements.length; i++) table.set(statements[i]!, i);
+      this.scopeStatementIndexes.set(scope, table);
+    }
+    return table.get(stmt) ?? -1;
   }
 
   /** Whether `ref` (inside `scope`, or in another module) runs only after
@@ -785,7 +823,6 @@ class ScopeAnalysis {
    * definite-assignment check, so the reference's own position decides. */
   settles(scope: Scope, settle: Settle, ref: ts.Identifier, read = true, checked = true): boolean {
     if (ts.getSourceFileOfNode(ref) !== this.sf) return true;
-    const statements = statementsOf(scope);
     let deferred: ts.Node | null = null;
     let top: ts.Node | null = null;
     const container: ts.Node | undefined = ts.isSourceFile(scope) ? scope : scope.body;
@@ -804,7 +841,7 @@ class ScopeAnalysis {
     if (deferred === null && read && !this.js && checked && !isNonNullAsserted(ref)) return true;
     if (deferred !== null && ts.isFunctionDeclaration(deferred) && deferred.name !== undefined)
       return this.functionSettles(scope, settle, deferred);
-    const index = statements.indexOf(top as ts.Statement);
+    const index = this.statementIndex(scope, top as ts.Statement);
     return (
       index > settle.index ||
       (index === settle.index &&

@@ -42,7 +42,22 @@
  * off the value goes through the ordinary dynamic function object: both are
  * own, non-enumerable, non-writable and configurable properties. The
  * frontend emits the same interned value for `RegExp.prototype.exec`,
- * `/a/.exec` and `re.exec`, so their identity matches Node's. */
+ * `/a/.exec` and `re.exec`, so their identity matches Node's.
+ *
+ * Function.prototype's call, apply, bind and toString are values too: a
+ * program that keeps `const functionToString = Function.prototype.toString`
+ * and calls it through `.call` is how libraries detect native functions.
+ * call, apply and bind forward any callable receiver; toString prints the
+ * text Node prints, a program function's source and a builtin's
+ * `function NAME() { [native code] }`. The first value this unit interns
+ * also stores the Function.prototype members in the function prototype
+ * closure's reserved capture slot (an internal side table; see
+ * scr_dyn_invoke.c), which the core function-member read consults
+ * (scr_json.c's scr_dyn_fn_get). That read calls this unit's install hook
+ * before it looks in the slot, so a dynamic `fn.toString` read before the
+ * program's first static Function.prototype read answers the same object as
+ * `Function.prototype.toString`, as in Node, and no property reflection or
+ * export symbol reveals the storage. */
 #include "scr_runtime.h"
 #include "scr_dyn_methods.h"
 
@@ -59,9 +74,15 @@ static const struct {
   uint32_t arity;
   const char *sig;
 } bm_methods[] = {
+  {"Function", "call", 1, "native:Function.prototype"},
+  {"Function", "apply", 2, "native:Function.prototype"},
+  {"Function", "bind", 1, "native:Function.prototype"},
+  {"Function", "toString", 0, "native:Function.prototype"},
   {"String", "trim", 0, "native:String.prototype"},
   {"String", "trimStart", 0, "native:String.prototype"},
   {"String", "trimEnd", 0, "native:String.prototype"},
+  {"String", "isWellFormed", 0, "native:String.prototype"},
+  {"String", "toWellFormed", 0, "native:String.prototype"},
   {"RegExp", "exec", 1, "native:RegExp.prototype"},
   {"RegExp", "test", 1, "native:RegExp.prototype"},
   {"RegExp", "toString", 0, "native:RegExp.prototype"},
@@ -105,7 +126,9 @@ static void bm_incompatible(const char *owner, const ScrStr *member) {
 }
 
 /** One String method run on its receiver: RequireObjectCoercible, then
- * ToString, then the trim named by `member`. */
+ * ToString, then the member's operation. The trim family answers the
+ * trimmed text; isWellFormed/toWellFormed follow 22.1.3.32/33 on the same
+ * coerced text (well-formedness of the UTF-16 sequence). */
 static ScrDyn *bm_string_call(ScrStr *member, ScrDyn *receiver) {
   if (receiver->kind == SCR_DYN_UNDEF || receiver->kind == SCR_DYN_NULL) {
     char message[80];
@@ -116,6 +139,19 @@ static ScrDyn *bm_string_call(ScrStr *member, ScrDyn *receiver) {
   }
   ScrStr *text = scr_dyn_string_coerce_js(receiver);
   if (!text) return NULL;
+  if (!strcmp(member->data, "isWellFormed")) {
+    bool well_formed = scr_str_is_well_formed(text);
+    scr_str_release(text);
+    return scr_dyn_new_bool(well_formed);
+  }
+  if (!strcmp(member->data, "toWellFormed")) {
+    ScrStr *formed = scr_str_to_well_formed(text);
+    scr_str_release(text);
+    if (!formed) return NULL;
+    ScrDyn *result = scr_dyn_new_str(formed);
+    scr_str_release(formed);
+    return result;
+  }
   ScrStr *trimmed = !strcmp(member->data, "trimStart") ? scr_str_trim_start(text)
                     : !strcmp(member->data, "trimEnd") ? scr_str_trim_end(text)
                                                        : scr_str_trim(text);
@@ -242,6 +278,51 @@ static ScrDyn *bm_regexp_call(ScrStr *member, ScrDyn *receiver, ScrDyn *const *a
   return bm_regexp_generic_to_string(receiver);
 }
 
+/** One Function.prototype method run on its receiver. `toString` answers
+ * the text Node prints for a function (its source where the program keeps
+ * it, else the native-code form); `call`, `apply` and `bind` forward the
+ * receiver the way ECMA-262 20.2.3.3-5 define them. A receiver that is not
+ * callable is the TypeError the specification's step 1 throws. */
+static ScrDyn *bm_function_call(ScrStr *member, ScrDyn *receiver, ScrDyn *const *args,
+                                size_t argc) {
+  if (!scr_dyn_is_callable(receiver)) {
+    if (!strcmp(member->data, "toString")) {
+      static const char message[] =
+          "Function.prototype.toString requires that 'this' be a Function";
+      scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
+      return NULL;
+    }
+    if (!strcmp(member->data, "bind")) {
+      static const char message[] = "Bind must be called on a function";
+      scr_throw_error_msg(SCR_ERR_TYPE, message, sizeof message - 1);
+      return NULL;
+    }
+    char message[96];
+    snprintf(message, sizeof message, "Function.prototype.%s called on incompatible receiver",
+             member->data);
+    scr_throw_error_msg(SCR_ERR_TYPE, message, strlen(message));
+    return NULL;
+  }
+  if (!strcmp(member->data, "toString")) {
+    ScrStr *text = scr_dyn_to_string(receiver, NULL);
+    if (!text) return NULL;
+    ScrDyn *result = scr_dyn_new_str(text);
+    scr_str_release(text);
+    return result;
+  }
+  if (!strcmp(member->data, "call")) {
+    scr_dyn_this_push_dyn(argc >= 1 ? args[0] : scr_dyn_undefined());
+    ScrDyn *result = scr_dyn_call(receiver, argc > 1 ? args + 1 : NULL, argc > 1 ? argc - 1 : 0,
+                                 "call");
+    scr_dyn_this_pop();
+    return result;
+  }
+  if (!strcmp(member->data, "apply"))
+    return scr_dyn_apply_array_like(receiver, argc ? args[0] : scr_dyn_undefined(),
+                                    argc > 1 ? args[1] : scr_dyn_undefined(), "apply");
+  return scr_dyn_bind(receiver, args, argc);
+}
+
 /** One builtin prototype method run on its receiver: caps[0] is the
  * prototype ("String", "RegExp") and caps[1] the member name. */
 static ScrDyn *bm_method_call(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
@@ -249,7 +330,8 @@ static ScrDyn *bm_method_call(ScrClosure *closure, ScrDyn *const *args, size_t a
   ScrStr *member = scr_box_get_ref(closure->caps[1]);
   ScrDyn *receiver = scr_dyn_this_get();
   ScrDyn *result = NULL;
-  if (!strcmp(owner->data, "String")) result = bm_string_call(member, receiver);
+  if (!strcmp(owner->data, "Function")) result = bm_function_call(member, receiver, args, argc);
+  else if (!strcmp(owner->data, "String")) result = bm_string_call(member, receiver);
   else if (!strcmp(owner->data, "RegExp")) result = bm_regexp_call(member, receiver, args, argc);
   scr_dyn_release(receiver);
   scr_str_release(owner);
@@ -257,23 +339,17 @@ static ScrDyn *bm_method_call(ScrClosure *closure, ScrDyn *const *args, size_t a
   return result;
 }
 
-/** The (owner, member) method as an interned function; +1. `owner` is
- * "String" or "RegExp" and `member` the canonical spelling the frontend
- * emits. */
-ScrDyn *scr_dyn_builtin_method_value(const ScrStr *owner, const ScrStr *member) {
-  size_t index = BM_COUNT;
-  for (size_t i = 0; i < BM_COUNT; i++) {
-    if (!strcmp(bm_methods[i].owner, owner->data) && !strcmp(bm_methods[i].member, member->data)) {
-      index = i;
-      break;
-    }
-  }
-  if (index == BM_COUNT) {
-    /* The frontend marks only the pairs above; anything else is a compiler
-     * bug rather than a program's mistake. */
-    fprintf(stderr, "scriptc: invalid builtin method value\n");
-    abort();
-  }
+static SCR_TL bool bm_prototype_members_installed;
+static SCR_TL bool bm_installing_prototype_members;
+
+static void bm_install_prototype_members(void);
+
+/** One entry's interned function; +1. */
+static ScrDyn *bm_value_at(size_t index) {
+  /* The Function.prototype members are data on the prototype object; the
+   * first interned value is the earliest point the unit knows the values,
+   * so store them then. */
+  if (!bm_installing_prototype_members) bm_install_prototype_members();
   ScrDyn **slot = &bm_values[index];
   if (*slot) return scr_dyn_retain(*slot);
   ScrStr *owner_name = scr_str_new(bm_methods[index].owner, strlen(bm_methods[index].owner));
@@ -291,3 +367,71 @@ ScrDyn *scr_dyn_builtin_method_value(const ScrStr *owner, const ScrStr *member) 
   scr_atexit(bm_values_cleanup);
   return scr_dyn_retain(value);
 }
+
+/** The (owner, member) method as an interned function; +1. `owner` is
+ * "Function", "String" or "RegExp" and `member` the canonical spelling the
+ * frontend emits. */
+ScrDyn *scr_dyn_builtin_method_value(const ScrStr *owner, const ScrStr *member) {
+  size_t index = BM_COUNT;
+  for (size_t i = 0; i < BM_COUNT; i++) {
+    if (!strcmp(bm_methods[i].owner, owner->data) && !strcmp(bm_methods[i].member, member->data)) {
+      index = i;
+      break;
+    }
+  }
+  if (index == BM_COUNT) {
+    /* The frontend marks only the pairs above; anything else is a compiler
+     * bug rather than a program's mistake. */
+    fprintf(stderr, "scriptc: invalid builtin method value\n");
+    abort();
+  }
+  return bm_value_at(index);
+}
+
+/** Function.prototype's call, apply, bind and toString in the function
+ * prototype closure's reserved capture slot: an internal side table held in
+ * caps[0], which neither the own-property table nor any reflection path
+ * enumerates. The core's dynamic function-member read reads the slot, so a
+ * dynamic `fn.call` and the static `Function.prototype.call` answer one
+ * object, as in Node, with no export symbol and no visible property. The
+ * invoke unit's constructor installs the prototype hook this unit asks for.
+ * The store runs at the first interned value (the program's static
+ * `Function.prototype.<name>` read) or at the first dynamic function-member
+ * read of one of the four names, whichever comes first. */
+static void bm_install_prototype_members(void) {
+  if (bm_prototype_members_installed || !scr_dyn_function_proto_hook) return;
+  bm_installing_prototype_members = true;
+  ScrDyn *prototype = scr_dyn_function_proto_hook(); /* +1 */
+  if (prototype->kind == SCR_DYN_FUNC) {
+    ScrClosure *owner = scr_closure_identity(prototype->v.fn.clo);
+    if (owner->ncaps > 0) {
+      if (!owner->caps[0]) {
+        ScrDyn *table = scr_dyn_new_obj();
+        ScrBox *box = scr_box_new_obj(scr_dyn_retain_v, scr_dyn_release_v, scr_dyn_trace_v);
+        scr_box_set_ref(box, table); /* the box owns the table */
+        owner->caps[0] = box; /* the closure owns the box */
+      }
+      ScrDyn *table = scr_box_get_ref(owner->caps[0]); /* +1 */
+      if (table) {
+        for (size_t i = 0; i < BM_COUNT; i++) {
+          if (strcmp(bm_methods[i].owner, "Function") != 0) continue;
+          ScrDyn *value = bm_value_at(i); /* +1, owned by the table */
+          scr_dyn_obj_set(table, bm_methods[i].member, strlen(bm_methods[i].member), value);
+        }
+        scr_dyn_release(table);
+        bm_prototype_members_installed = !scr_exc_pending();
+      }
+    }
+  }
+  scr_dyn_release(prototype);
+  bm_installing_prototype_members = false;
+}
+
+/* The core function-member read calls this before it looks for one of the
+ * four Function.prototype members, so a dynamic `fn.apply` read that
+ * precedes the program's first static Function.prototype value still
+ * answers the object that value read interns. */
+__attribute__((constructor)) static void bm_install_function_members_hook(void) {
+  scr_dyn_function_members_hook = bm_install_prototype_members;
+}
+

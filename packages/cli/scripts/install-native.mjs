@@ -8,11 +8,12 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { linkNativeBin } from "./link-native-bin.mjs";
 
 export function nativeCliPackage(platform, architecture, libc) {
   const host = `${platform}-${architecture}`;
@@ -35,6 +36,27 @@ function hostLibc() {
   // Only select musl when its loader is present for this architecture.
   const arch = process.arch === "arm64" ? "aarch64" : "x86_64";
   return existsSync(`/lib/ld-musl-${arch}.so.1`) ? "musl" : null;
+}
+
+/** The platform package this host's compiler comes from. */
+export function hostNativePackage() {
+  return nativeCliPackage(process.platform, process.arch, hostLibc());
+}
+
+/** The installed native command, or null when this installation has none yet
+ * or has a stale one from another scriptc version. */
+export function installedNativeCli(directory) {
+  directory = realpathSync(directory);
+  const command = join(directory, "bin", "scriptc.exe");
+  try {
+    const identity = JSON.parse(readFileSync(join(directory, "package.json"), "utf8"));
+    const manifest = JSON.parse(readFileSync(command + ".json", "utf8"));
+    if (manifest.schema !== "scriptc.native-toolchain.v1") return null;
+    if (manifest.compiler_version !== identity.version) return null;
+    return statSync(command).size === 0 ? null : command;
+  } catch {
+    return null;
+  }
 }
 
 export function relocateToolchain(manifest, sourceDirectory, destinationDirectory) {
@@ -133,7 +155,8 @@ export function installNativeCli(
     }
   }
   // The common filename lets npm's Windows shim invoke a native executable.
-  // POSIX bin links also execute this file directly, without a JS launcher.
+  // On POSIX, linkNativeBin points the package manager's bin entry here so
+  // later commands skip the Node launcher.
   const destination = join(bin, "scriptc.exe");
   const staged = destination + `.install-${process.pid}`;
   try {
@@ -146,21 +169,6 @@ export function installNativeCli(
     rmSync(staged, { force: true });
     rmSync(staged + ".json", { force: true });
   }
+  linkNativeBin(directory, destination);
   return destination;
-}
-
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  try {
-    const directory = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-    const manifest = JSON.parse(readFileSync(join(directory, "package.json"), "utf8"));
-    // A source checkout builds the native distribution separately. pnpm pack
-    // replaces workspace ranges with release versions before publication.
-    const workspace = Object.values(manifest.optionalDependencies ?? {}).some((value) =>
-      String(value).startsWith("workspace:"),
-    );
-    if (!workspace) installNativeCli(directory);
-  } catch (error) {
-    process.stderr.write(`scriptc: ${error instanceof Error ? error.message : String(error)}\n`);
-    process.exitCode = 1;
-  }
 }

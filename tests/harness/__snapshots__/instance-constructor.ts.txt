@@ -19,37 +19,23 @@ instance-constructor.ts:42:13 - error SC1090: reading the static 'value' of clas
      |             ^~~~~~~~~~
   43 | 
 
-instance-constructor.ts:54:1 - error SC1090: updating the static accessor 'level' in place (read it and assign the result) is not supported yet
+instance-constructor.ts:54:10 - error SC1090: reading 'constructor' of a 'Local' instance whose class prototypes the program holds as objects, in a hierarchy that includes the function-local class 'Local' is not supported yet
 
-  53 | }
-  54 | Settings.level += 1;
-     | ^~~~~~~~~~~~~~
-  55 | Settings.level++;
-
-instance-constructor.ts:55:1 - error SC1090: updating the static accessor 'level' in place (read it and assign the result) is not supported yet
-
-  54 | Settings.level += 1;
-  55 | Settings.level++;
-     | ^~~~~~~~~~~~~~
-  56 | 
-
-instance-constructor.ts:67:10 - error SC1090: reading 'constructor' of a 'Local' instance whose class prototypes the program holds as objects, in a hierarchy that includes the function-local class 'Local' is not supported yet
-
-  66 |   const value: Local = new Inner();
-  67 |   return value.constructor.name;
+  53 |   const value: Local = new Inner();
+  54 |   return value.constructor.name;
      |          ^~~~~~~~~~~~~~~~~~~~~~
-  68 | }
+  55 | }
 
-instance-constructor.ts:79:38 - error SC1090: comparing the constructor of a 'Base' instance with the function-local class 'Local' (a function-local class is a new class object at each evaluation) is not supported yet
+instance-constructor.ts:66:38 - error SC1090: comparing the constructor of a 'Base' instance with the function-local class 'Local' (a function-local class is a new class object at each evaluation) is not supported yet
 
-  78 |   escaped.push(new Local());
-  79 |   return escaped[0]!.constructor === Local;
+  65 |   escaped.push(new Local());
+  66 |   return escaped[0]!.constructor === Local;
      |                                      ^~~~~
-  80 | }
+  67 | }
 
-instance-constructor.ts:99:13 - error SC1090: calling the static member 'make' through the constructor of a 'Namers' instance (the subclass 'GetterNamers' redeclares it as an accessor, so the call could invoke the getter's value) is not supported yet
+instance-constructor.ts:86:13 - error SC1090: calling the static member 'make' through the constructor of a 'Namers' instance (the subclass 'GetterNamers' redeclares it as an accessor, so the call could invoke the getter's value) is not supported yet
 
-   98 | }
-   99 | console.log((build().constructor as typeof Namers).make());
-      |             ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-  100 | 
+  85 | }
+  86 | console.log((build().constructor as typeof Namers).make());
+     |             ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+  87 | 

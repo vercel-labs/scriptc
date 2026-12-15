@@ -317,16 +317,38 @@ static ScrDyn *stw3_write(ScrClosure *cl, ScrDyn *const *args, size_t argc) {
     return out;
   }
   bool needed = scr_stream_prop(c->writable, "writableNeedDrain") != 0;
-  bool accepted = scr_stream_write_dyn(c->writable, chunk, NULL);
+  /* The write reaches the writable's own _write, which can emit 'error'
+   * synchronously: the adapter's end-of-stream watcher then fails what this
+   * adapter has pending and retires it, releasing the adapter's hold on the
+   * writable. The local reference keeps the stream alive across the call, and
+   * the retire check below keeps this write's bookkeeping off a stream the
+   * error already took away. */
+  ScrStream *w = scr_stream_retain(c->writable);
+  bool accepted = scr_stream_write_dyn(w, chunk, NULL);
+  /* The write promise's creation runs async_hooks init callbacks
+   * synchronously, and one of them can destroy the backpressured writable
+   * and signal its error. Take the retirement snapshot AFTER creation, so
+   * this write's bookkeeping cannot be left on an adapter the callback
+   * already retired. */
   ScrPromise *p = scr_promise_new();
+  bool retired = c->writable == NULL;
   if (scr_exc_pending()) {
     /* The native write refused the chunk outright (write after end, an
      * encoding it does not know): the sink's throw rejects this write. */
     scr_promise_reject_pending(p);
     if (scr_exc_pending()) scr_exc_clear();
+  } else if (retired) {
+    /* The write synchronously ended or errored the stream: end-of-stream
+     * handling ran inside it, retired the adapter, and let go of the
+     * writable. Answer this write the way a write that reaches a retired
+     * adapter is answered instead of reading through the cleared pointer; an
+     * error that retired it is this write's error, as the retired branch above
+     * answers it. */
+    if (c->error) stw3_reject(p, c->error);
+    else scr_promise_fulfill_void(p);
   } else if (!needed && accepted) {
     scr_promise_fulfill_void(p);
-  } else if (scr_stream_prop(c->writable, "writableNeedDrain") == 0) {
+  } else if (scr_stream_prop(w, "writableNeedDrain") == 0) {
     /* The write answered false but the stream needs no drain (a synchronous
      * failure clears its queue): Node resolves this write at once. */
     scr_promise_fulfill_void(p);
@@ -334,7 +356,7 @@ static ScrDyn *stw3_write(ScrClosure *cl, ScrDyn *const *args, size_t argc) {
     if (c->drain_cl) {
       /* A write cannot overtake a waiting one, but a stale wait is settled
        * and unhooked rather than left to resolve twice. */
-      scr_emitter_unadd_quiet((ScrEmitter *)c->writable, c->drain_name, c->drain_cl);
+      scr_emitter_unadd_quiet((ScrEmitter *)w, c->drain_name, c->drain_cl);
       c->drain_cl = NULL;
     }
     if (c->drain_name) {
@@ -350,12 +372,13 @@ static ScrDyn *stw3_write(ScrClosure *cl, ScrDyn *const *args, size_t argc) {
     c->backpressure = scr_promise_retain(p);
     ScrClosure *drain_cl = stw3_closure((void *)&stw3_drain, c);
     ScrStr *drain_name = scr_str_new("drain", 5);
-    scr_emitter_release(scr_emitter_on((ScrEmitter *)c->writable, drain_name, drain_cl,
+    scr_emitter_release(scr_emitter_on((ScrEmitter *)w, drain_name, drain_cl,
                                        scr_ee_inv_fixed0, true, false));
     if (c->drain_name) scr_str_release(c->drain_name);
     c->drain_name = drain_name;
     c->drain_cl = drain_cl;
   }
+  scr_stream_release(w);
   ScrDyn *out = scr_dyn_new_promise(p);
   scr_promise_release(p);
   stw3_unref(c);
@@ -377,8 +400,14 @@ static ScrDyn *stw3_close(ScrClosure *cl, ScrDyn *const *args, size_t argc) {
   } else if (c->closed || scr_stream_prop(c->writable, "writableEnded") != 0) {
     scr_promise_fulfill_void(p);
   } else {
+    /* The close is recorded before end(): the writable's own _final can
+     * finish or fail the stream synchronously, which settles this promise and
+     * retires the adapter. The local reference keeps the stream alive through
+     * the rest of the end that the retirement released. */
     c->closed = scr_promise_retain(p);
-    scr_stream_release(scr_stream_end(c->writable, NULL, NULL, NULL));
+    ScrStream *w = scr_stream_retain(c->writable);
+    scr_stream_release(scr_stream_end(w, NULL, NULL, NULL));
+    scr_stream_release(w);
   }
   ScrDyn *out = scr_dyn_new_promise(p);
   scr_promise_release(p);
@@ -397,7 +426,12 @@ static ScrDyn *stw3_abort(ScrClosure *cl, ScrDyn *const *args, size_t argc) {
           ? scr_error_from_dyn(reason)
           : scr_error_abort(NULL);
   if (c->writable && !scr_stream_prop(c->writable, "destroyed")) {
-    scr_stream_release(scr_stream_destroy(c->writable, err));
+    /* The destruction emits 'error' and 'close' synchronously, which retires
+     * this adapter and drops its hold on the writable: the local reference
+     * keeps the stream alive for the rest of the destroy. */
+    ScrStream *w = scr_stream_retain(c->writable);
+    scr_stream_release(scr_stream_destroy(w, err));
+    scr_stream_release(w);
   }
   /* The destruction errors the writable (an AbortError when the abort had no
    * reason), which the adapter's own error listener consumes and its eos

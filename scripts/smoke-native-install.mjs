@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   cpSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -102,11 +103,35 @@ try {
     ["install", "--offline", "--no-audit", "--no-fund", tarball, ...dependencyTarballs],
     project,
   );
-  const executable = join(project, "node_modules/scriptc/bin/scriptc.exe");
-  assert.equal(
-    command(executable, ["--version"], project, { ...env, PATH: "" }).trim(),
-    identity.version,
+  // The package declares no install scripts: the first use of the command
+  // materializes the compiler from the platform package.
+  const commandPath = join(
+    project,
+    "node_modules/.bin/scriptc" + (process.platform === "win32" ? ".cmd" : ""),
   );
+  assert.equal(command(commandPath, ["--version"], project, env).trim(), identity.version);
+  const executable = join(project, "node_modules/scriptc/bin/scriptc.exe");
+  assert.ok(existsSync(executable), "the first run materialized the compiler");
+  const blocked = join(root, "project-ignore-scripts");
+  mkdirSync(blocked);
+  command(
+    npm,
+    [
+      "install",
+      "--offline",
+      "--no-audit",
+      "--no-fund",
+      "--ignore-scripts",
+      tarball,
+      ...dependencyTarballs,
+    ],
+    blocked,
+  );
+  const blockedCommand = join(
+    blocked,
+    "node_modules/.bin/scriptc" + (process.platform === "win32" ? ".cmd" : ""),
+  );
+  assert.equal(command(blockedCommand, ["--version"], blocked, env).trim(), identity.version);
   const entry = join(project, "hello.ts");
   writeFileSync(entry, 'console.log("Hello, world!");\n');
   const binary = join(project, process.platform === "win32" ? "hello.exe" : "hello");
@@ -116,6 +141,12 @@ try {
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "Hello, world!\n");
   assert.equal(result.stderr, "");
+  const blockedBinary = join(blocked, process.platform === "win32" ? "hello.exe" : "hello");
+  command(blockedCommand, ["build", entry, "-o", blockedBinary], blocked, {
+    ...env,
+    SCRIPTC_CACHE_DIR: join(root, "blocked-build-cache"),
+  });
+  assert.equal(command(blockedBinary, [], blocked, { PATH: "" }), "Hello, world!\n");
   const helloBytes = statSync(binary).size;
   writeFileSync(
     entry,

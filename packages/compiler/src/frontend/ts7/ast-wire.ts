@@ -187,6 +187,12 @@ export class AstWireFile {
   /** Decoded strings by string word index / 2. */
   private readonly stringCache: (string | undefined)[];
   private preorderTree: AstPreorder | null | undefined;
+  /** Semantic children by node index (ast.ts semanticChildrenOf): the span
+   * lookup's per-file cache, owned by the file it describes. */
+  readonly semanticChildren = new Map<
+    number,
+    { readonly nodes: readonly number[]; readonly ordered: boolean }
+  >();
 
   constructor(private readonly bytes: Uint8Array) {
     astBounds(bytes, 0, HEADER_SIZE);

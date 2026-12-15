@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { parsedNodeCaches } from "./parsed-node-caches.js";
 import * as ts from "./ts7/adapter.js";
 import { bodyReadsArguments } from "./arguments-usage.js";
 import { isNodeModulesPath } from "./resolve.js";
@@ -852,37 +853,53 @@ function hasStaticModifier(node: ts.Node): boolean {
 }
 
 /** The function a value node implements when it is a function declaration,
- * an arrow or function expression, or a class expression. */
-function functionImplementationOf(node: ts.Node | undefined): ts.SignatureDeclaration | null {
+ * an arrow or function expression, or a class expression. A binding
+ * initialized by a call that returns a function (`const open = factory()`)
+ * implements the returned closure, whose declaration the call's type names. */
+function functionImplementationOf(
+  node: ts.Node | undefined,
+  checker?: ts.TypeChecker,
+): ts.SignatureDeclaration | null {
   if (node === undefined) return null;
   if ((ts.isArrowFunction(node) || ts.isFunctionExpression(node)) && node.body !== undefined)
     return node;
   if (ts.isFunctionDeclaration(node) && node.body !== undefined) return node;
+  if (checker !== undefined && (ts.isCallExpression(node) || ts.isNewExpression(node))) {
+    const returned = checker.getTypeAtLocation(node);
+    for (const signature of checker.getCallSignatures(returned)) {
+      const declaration = signature.declaration;
+      if (
+        declaration !== undefined &&
+        (ts.isArrowFunction(declaration) || ts.isFunctionExpression(declaration)) &&
+        declaration.body !== undefined
+      )
+        return declaration;
+    }
+  }
   return null;
 }
 
-/** A runtime module's top-level implementation by local name: a function
- * declaration, a variable's initializer, or a class declaration. */
-function localDeclaration(sf: ts.SourceFile, name: string): ts.Node | undefined {
+/** A runtime module's top-level implementations by local name: a function
+ * declaration, a variable's initializer, or a class declaration. The FIRST
+ * declaration of a name in statement order wins, the order the per-name scan
+ * this replaces read them in. */
+function localDeclarations(sf: ts.SourceFile): Map<string, ts.Node> {
+  const locals = new Map<string, ts.Node>();
+  const add = (name: string, node: ts.Node): void => {
+    if (!locals.has(name)) locals.set(name, node);
+  };
   for (const statement of sf.statements.nodes) {
-    if (
-      ts.isFunctionDeclaration(statement) &&
-      statement.name?.text === name &&
-      statement.body !== undefined
-    )
-      return statement;
-    if (ts.isClassDeclaration(statement) && statement.name?.text === name) return statement;
-    if (ts.isVariableStatement(statement)) {
+    if (ts.isFunctionDeclaration(statement) && statement.body !== undefined) {
+      if (statement.name !== undefined) add(statement.name.text, statement);
+    } else if (ts.isClassDeclaration(statement)) {
+      if (statement.name !== undefined) add(statement.name.text, statement);
+    } else if (ts.isVariableStatement(statement)) {
       for (const declaration of statement.declarationList.declarations.nodes)
-        if (
-          ts.isIdentifier(declaration.name) &&
-          declaration.name.text === name &&
-          declaration.initializer !== undefined
-        )
-          return declaration.initializer;
+        if (ts.isIdentifier(declaration.name) && declaration.initializer !== undefined)
+          add(declaration.name.text, declaration.initializer);
     }
   }
-  return undefined;
+  return locals;
 }
 
 /** The export name a CommonJS assignment target writes: `module.exports`
@@ -911,7 +928,19 @@ function commonJsExportName(left: ts.Expression): string | null {
  * an export list entry (renamed exports and `as default` included), a default
  * export, or a CommonJS assignment. A re-export from another module names no
  * implementation here and is left for the module that holds it. */
+const runtimeExportTables = parsedNodeCaches.runtimeExportTables as unknown as Map<
+  ts.SourceFile,
+  Map<string, ts.Node>
+>;
+
 function runtimeExportTable(sf: ts.SourceFile): Map<string, ts.Node> {
+  // The table is read from the file's syntax, which is fixed once parsing
+  // completes; a call site per argument must not rescan the module and every
+  // export list's local-declaration walks. Keyed by the SourceFile object,
+  // so a re-parsed copy gets its own entry. The returned map is read-only to
+  // its callers.
+  const cached = runtimeExportTables.get(sf);
+  if (cached !== undefined) return cached;
   const exported = new Map<string, ts.Node>();
   const add = (name: string, value: ts.Node | undefined): void => {
     if (value !== undefined) exported.set(name, value);
@@ -919,6 +948,7 @@ function runtimeExportTable(sf: ts.SourceFile): Map<string, ts.Node> {
   const hasDefaultModifier = (node: ts.Node): boolean =>
     node.modifiers !== undefined &&
     node.modifiers.nodes.some((modifier) => modifier.kind === ts.SyntaxKind.DefaultKeyword);
+  const locals = localDeclarations(sf);
   for (const statement of sf.statements.nodes) {
     if (ts.isFunctionDeclaration(statement)) {
       if (statement.name !== undefined) add(statement.name.text, statement);
@@ -938,13 +968,10 @@ function runtimeExportTable(sf: ts.SourceFile): Map<string, ts.Node> {
       )
         continue;
       for (const specifier of statement.exportClause.elements.nodes)
-        add(
-          specifier.name.text,
-          localDeclaration(sf, specifier.propertyName?.text ?? specifier.name.text),
-        );
+        add(specifier.name.text, locals.get(specifier.propertyName?.text ?? specifier.name.text));
     } else if (ts.isExportAssignment(statement)) {
       const value = statement.expression;
-      add("default", ts.isIdentifier(value) ? localDeclaration(sf, value.text) : value);
+      add("default", ts.isIdentifier(value) ? locals.get(value.text) : value);
     } else if (
       ts.isExpressionStatement(statement) &&
       ts.isBinaryExpression(statement.expression) &&
@@ -954,6 +981,7 @@ function runtimeExportTable(sf: ts.SourceFile): Map<string, ts.Node> {
       if (name !== null) add(name, statement.expression.right);
     }
   }
+  runtimeExportTables.set(sf, exported);
   return exported;
 }
 
@@ -964,6 +992,7 @@ function implementationForExport(
   value: ts.Node | undefined,
   member: string | null,
   memberStatic: boolean,
+  checker?: ts.TypeChecker,
 ): ts.SignatureDeclaration | null {
   if (value === undefined) return null;
   if (ts.isClassDeclaration(value) || ts.isClassExpression(value)) {
@@ -988,11 +1017,14 @@ function implementationForExport(
       )
         return classMember;
       if (ts.isPropertyDeclaration(classMember))
-        return functionImplementationOf(classMember.initializer as ts.Expression | undefined);
+        return functionImplementationOf(
+          classMember.initializer as ts.Expression | undefined,
+          checker,
+        );
     }
     return null;
   }
-  return member === null ? functionImplementationOf(value) : null;
+  return member === null ? functionImplementationOf(value, checker) : null;
 }
 
 /** The exported names a runtime module may implement a declaration under, in
@@ -1142,11 +1174,13 @@ function jsImplementationOf(
     program.getSourceFile(siblingPath) ?? files?.find((file) => file.fileName === siblingPath);
   if (runtime === undefined || runtime.isDeclarationFile) return undefined;
   const exported = runtimeExportTable(runtime);
+  const checker = program.getTypeChecker();
   for (const name of target.exports) {
     const implementation = implementationForExport(
       exported.get(name),
       target.member,
       target.memberStatic,
+      checker,
     );
     if (implementation !== null) return implementation;
   }

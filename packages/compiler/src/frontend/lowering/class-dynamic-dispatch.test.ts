@@ -57,6 +57,8 @@ function context() {
     prototypeMethodAccesses: new Map(),
     protocolDispatches: new Map(),
     classMethodValueSelections: new Map(),
+    ownFieldBagFamilies: new Set(),
+    prototypeDataInFlight: new Set<string>(),
     isSubclassOf: () => false,
     nodeAtLoc: () => null,
   } as unknown as Lowerer;
@@ -308,7 +310,7 @@ test("known class property bags preserve one owned receiver without boxing", () 
       {
         value: {
           kind: "libCall",
-          fn: "dyn.objCreate",
+          fn: "dyn.objCreateClass",
           args: [{ kind: "call", callee: "%prototype.Widget" }],
         },
       },
@@ -372,7 +374,7 @@ test("read-only class bags are never stored; a settled prototype bag is made per
     if (prototype)
       expect(helper.body[0]).toMatchObject({
         kind: "if",
-        then: [{ kind: "return", value: { kind: "libCall", fn: "dyn.objCreate" } }],
+        then: [{ kind: "return", value: { kind: "libCall", fn: "dyn.objCreateClass" } }],
       });
     else
       expect(helper.body).toMatchObject([
@@ -774,7 +776,7 @@ test("records a class's bag initializer only when all its class-table branches a
       field: "%bag",
       value: {
         kind: "libCall",
-        fn: "dyn.objCreate",
+        fn: "dyn.objCreateClass",
         args: [{ kind: "call", callee: prototype, args: [], type: DYN, loc: at }],
         type: DYN,
         loc: at,

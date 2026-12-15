@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/stream-hook-define-plain-accessor-transform/main.cjs"
+ ],
+ "diags": []
+}

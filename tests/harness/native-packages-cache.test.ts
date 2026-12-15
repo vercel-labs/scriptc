@@ -74,6 +74,20 @@ test("the runtime pack's cache key names the LLVM helper's inputs", () => {
   expect(keyPatterns("helper").filter((pattern) => !runtime.includes(pattern))).toEqual([]);
 });
 
+test("the helper's cache key names every native/llvm-codegen input", () => {
+  // A helper restored from a content-keyed cache is the tree's own build, so
+  // the profile collection can trust it even when its file time is older
+  // than the tip commit. A source this key leaves out would restore a helper
+  // that does not match the tree.
+  const patterns = keyPatterns("helper").map(matcher);
+  const inputs = filesBelow("native/llvm-codegen", (path) => /\/(test|node_modules)$/.test(path));
+  expect(inputs.length).toBeGreaterThan(0);
+  expect(
+    inputs.filter((path) => !patterns.some((pattern) => pattern.test(path))),
+    "helper build inputs that .github/actions/native-packages/action.yml leaves out of the helper cache key",
+  ).toEqual([]);
+});
+
 test("test jobs restore the cache of ICU's archives that the pack build saves", () => {
   // A cache is found by its key and its path list together, so the read-only
   // restore in .github/actions/icu-downloads repeats both exactly.

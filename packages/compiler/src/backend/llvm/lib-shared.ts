@@ -1724,6 +1724,7 @@ export const LIB_FN_SYMS: Record<string, string> = {
   "dyn.this": "scr_dyn_this_get",
   "dyn.registerClassToString": "scr_dyn_register_class_to_string",
   "dyn.generatorThis": "scr_gen_receiver",
+  "gen.parkDelegateResult": "scr_gen_park_delegate_result",
   "insp.dyn": "scr_insp_dyn",
   "insp.dynS": "scr_insp_dyn_s",
   "insp.format": "scr_insp_format_pack",

@@ -6,8 +6,11 @@
  * class's prototype; once the runtime reports that some instance's prototype
  * changed (one global test), the read asks this instance, and a replaced one
  * takes the checked-dynamic read, which walks the prototype it has. The
- * receiver is read twice, so only a name or `this` takes the guard; another
- * receiver keeps the declared read. */
+ * guard reads the receiver more than once: a name or `this` is read again,
+ * and any other receiver (`holder.a`, `arr[0]!`, `getA()`) is evaluated once
+ * into a hidden local that the test and both arms read, so its side effects
+ * run once per read. */
+import { varRef } from "../../ir/build.js";
 import { BOOL, DYN, type IrExpr, type SrcLoc } from "../../ir/ir.js";
 import * as ts from "../ts7/adapter.js";
 import { withoutParentheses } from "../outer-expressions.js";
@@ -17,11 +20,11 @@ import type { Lowerer } from "./lowerer.js";
 /** The nodes whose declared read is being lowered inside the guard. */
 const guarded = new Set<ts.Node>();
 
-/** The receiver `node`, a name or `this` whose value is an instance of a
- * class a setPrototypeOf call may reprototype; null otherwise. */
+/** The receiver `node` without its parentheses, when its value is an
+ * instance of a class a setPrototypeOf call may reprototype; null
+ * otherwise. */
 export function reprototypedReceiver(lowerer: Lowerer, node: ts.Expression): ts.Expression | null {
   const receiver = withoutParentheses(node);
-  if (!ts.isIdentifier(receiver) && receiver.kind !== ts.SyntaxKind.ThisKeyword) return null;
   const type = lowerer.mapTypeOf(lowerer.typeOf(receiver));
   if (type?.kind !== "object") return null;
   const info = lowerer.classes.get(type.className);
@@ -44,13 +47,61 @@ export function reprototypedGuard(
   if (guarded.has(site)) return null;
   const receiver = reprototypedReceiver(lowerer, receiverNode);
   if (receiver === null) return null;
+  // A name or `this` is read again where the guard needs it; any other
+  // receiver is evaluated once into a hidden local, and while the guard
+  // lowers, lowering the receiver's node reads that local
+  // (spreadOnceBindings).
+  const once =
+    ts.isIdentifier(receiver) || receiver.kind === ts.SyntaxKind.ThisKeyword
+      ? null
+      : bindOnce(lowerer, receiver, loc);
+  const nodes = once === null ? [] : [...new Set([receiverNode, receiver])];
+  const previous = nodes.map((node) => lowerer.spreadOnceBindings.get(node));
+  if (once !== null) for (const node of nodes) lowerer.spreadOnceBindings.set(node, once.value);
   guarded.add(site);
-  let answer: IrExpr;
+  let guard: IrExpr | null;
   try {
-    answer = declared();
+    guard = buildGuard(lowerer, receiver, loc, dynamic, declared);
   } finally {
     guarded.delete(site);
+    nodes.forEach((node, index) => {
+      const before = previous[index];
+      if (before === undefined) lowerer.spreadOnceBindings.delete(node);
+      else lowerer.spreadOnceBindings.set(node, before);
+    });
   }
+  if (guard === null || once === null) return guard;
+  return {
+    kind: "seqExpr",
+    stmts: [{ kind: "varDecl", localId: once.localId, init: once.init, loc }],
+    result: guard,
+    type: guard.type,
+    loc,
+  };
+}
+
+/** The receiver lowered once, the hidden local it is stored in, and a read
+ * of that local. */
+function bindOnce(
+  lowerer: Lowerer,
+  receiver: ts.Expression,
+  loc: SrcLoc,
+): { init: IrExpr; localId: string; value: IrExpr } {
+  const init = lowerer.lowerExpr(receiver);
+  const local = lowerer.declareHiddenLocal("%reprototypedReceiver", init.type);
+  return { init, localId: local.id, value: varRef(local.id, init.type, loc) };
+}
+
+/** The ternary that takes `dynamic` on a replaced prototype and `declared`
+ * otherwise; null when the declared read is void. */
+function buildGuard(
+  lowerer: Lowerer,
+  receiver: ts.Expression,
+  loc: SrcLoc,
+  dynamic: (boxed: IrExpr) => IrExpr,
+  declared: () => IrExpr,
+): IrExpr | null {
+  const answer = declared();
   if (answer.type.kind === "void") return null;
   const boxed = (): IrExpr => lowerer.coerceToExpected(lowerer.lowerExpr(receiver), DYN);
   return {

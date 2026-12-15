@@ -943,8 +943,9 @@ void scr_nticks_teardown(void);
 /* process.listeners/listenerCount/removeAllListeners over the IPC channel's
  * 'message'/'disconnect' registries (scr_child.c). The introspection entry
  * points live in the dyn-async unit, which a program may link without
- * child_process; the child unit installs these hooks at startup, and NULL
- * means the program has no channel, so there are no IPC listeners. */
+ * child_process; the child unit publishes these hooks when it creates the
+ * process channel, and NULL means the program has no channel, so there are no
+ * IPC listeners. */
 typedef struct {
   double (*listener_count)(ScrStr *name);
   ScrDyn *(*listeners)(ScrStr *name);

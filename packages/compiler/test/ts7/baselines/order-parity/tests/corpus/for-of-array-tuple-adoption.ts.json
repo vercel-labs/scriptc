@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/for-of-array-tuple-adoption.ts"
+ ],
+ "diags": []
+}

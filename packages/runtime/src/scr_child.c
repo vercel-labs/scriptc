@@ -10047,7 +10047,7 @@ static bool scr_spawn_sync_stdio_name(const ScrStr *s, int *kind) {
  * Every entry is read, so a value the tier cannot place only refuses the call
  * once no entry raises an error Node raises itself; an entry past the three
  * descriptors, a descriptor number and a stream are refused. */
-static bool scr_spawn_sync_stdio(const ScrDyn *stdio, double modes[3]) {
+static bool scr_spawn_sync_stdio(const ScrDyn *stdio, double modes[3], const char **deferred) {
   modes[0] = modes[1] = modes[2] = 0;
   if (stdio == NULL || !scr_dyn_truthy(stdio)) return true;
   if (stdio->kind != SCR_DYN_ARR) {
@@ -10088,10 +10088,7 @@ static bool scr_spawn_sync_stdio(const ScrDyn *stdio, double modes[3]) {
     }
     scr_dyn_release(entry);
   }
-  if (refusal != NULL) {
-    scr_spawn_sync_refuse(refusal);
-    return false;
-  }
+  if (refusal != NULL && *deferred == NULL) *deferred = refusal;
   return true;
 }
 
@@ -10174,6 +10171,7 @@ ScrSpawnRes *scr_spawn_sync_dynamic(ScrStr *cmd, ScrArr *args, const ScrDyn *opt
   ScrSpawnRes *res = NULL;
   bool has_env = false, has_input = false, shell = false, encoding_checked = false;
   bool detached = false, windows_verbatim = false;
+  const char *refusal = NULL;
   double modes[3] = {0, 0, 0};
   double timeout_ms = 0;
   int kill_signo = SIGTERM;
@@ -10203,10 +10201,7 @@ ScrSpawnRes *scr_spawn_sync_dynamic(ScrStr *cmd, ScrArr *args, const ScrDyn *opt
   scr_dyn_release(value);
   value = NULL;
   if (!scr_spawn_sync_bool(bag, "detached", &detached)) goto done;
-  if (detached) {
-    scr_spawn_sync_refuse("a detached spawn");
-    goto done;
-  }
+  if (detached && refusal == NULL) refusal = "a detached spawn";
   static const char *const ids[] = {"uid", "gid"};
   for (size_t i = 0; i < sizeof ids / sizeof ids[0]; i++) {
     char qualified[32];
@@ -10221,10 +10216,7 @@ ScrSpawnRes *scr_spawn_sync_dynamic(ScrStr *cmd, ScrArr *args, const ScrDyn *opt
         scr_dyn_prop_type_fail(qualified, "int32", value);
         goto done;
       }
-      scr_dyn_release(value);
-      value = NULL;
-      scr_spawn_sync_refuse(ids[i][0] == 'u' ? "a uid" : "a gid");
-      goto done;
+      if (refusal == NULL) refusal = ids[i][0] == 'u' ? "a uid" : "a gid";
     }
     scr_dyn_release(value);
     value = NULL;
@@ -10233,14 +10225,13 @@ ScrSpawnRes *scr_spawn_sync_dynamic(ScrStr *cmd, ScrArr *args, const ScrDyn *opt
   if (!value || scr_exc_pending()) goto done;
   if (value->kind != SCR_DYN_UNDEF && value->kind != SCR_DYN_NULL) {
     if (value->kind == SCR_DYN_STR) {
-      scr_spawn_sync_refuse("a custom shell executable");
-      goto done;
-    }
-    if (value->kind != SCR_DYN_BOOL) {
+      if (refusal == NULL) refusal = "a custom shell executable";
+    } else if (value->kind != SCR_DYN_BOOL) {
       scr_dyn_prop_type_fail("options.shell", "one of type boolean or string", value);
       goto done;
+    } else {
+      shell = value->v.b;
     }
-    shell = value->v.b;
   }
   scr_dyn_release(value);
   value = NULL;
@@ -10255,20 +10246,14 @@ ScrSpawnRes *scr_spawn_sync_dynamic(ScrStr *cmd, ScrArr *args, const ScrDyn *opt
       scr_child_arg_fail("options.argv0", 13, SCR_CHILD_NO_NUL, value->v.str);
       goto done;
     }
-    scr_dyn_release(value);
-    value = NULL;
-    scr_spawn_sync_refuse("an argv0");
-    goto done;
+    if (refusal == NULL) refusal = "an argv0";
   }
   scr_dyn_release(value);
   value = NULL;
   bool ignored = false;
   if (!scr_spawn_sync_bool(bag, "windowsHide", &ignored)) goto done;
   if (!scr_spawn_sync_bool(bag, "windowsVerbatimArguments", &windows_verbatim)) goto done;
-  if (windows_verbatim) {
-    scr_spawn_sync_refuse("windowsVerbatimArguments");
-    goto done;
-  }
+  if (windows_verbatim && refusal == NULL) refusal = "windowsVerbatimArguments";
   pairs = scr_arr_new(SCR_ELEM_STR, 8);
   env = scr_spawn_sync_option(bag, "env");
   if (!env || scr_exc_pending()) goto done;
@@ -10312,10 +10297,7 @@ ScrSpawnRes *scr_spawn_sync_dynamic(ScrStr *cmd, ScrArr *args, const ScrDyn *opt
   value = NULL;
   value = scr_spawn_sync_option(bag, "maxBuffer");
   if (!value || scr_exc_pending()) goto done;
-  if (value->kind != SCR_DYN_UNDEF) {
-    scr_spawn_sync_refuse("a maxBuffer option");
-    goto done;
-  }
+  if (value->kind != SCR_DYN_UNDEF && refusal == NULL) refusal = "a maxBuffer option";
   scr_dyn_release(value);
   value = NULL;
   value = scr_spawn_sync_option(bag, "killSignal");
@@ -10331,7 +10313,7 @@ ScrSpawnRes *scr_spawn_sync_dynamic(ScrStr *cmd, ScrArr *args, const ScrDyn *opt
   killsignal = scr_str_new(kill_name, strlen(kill_name));
   stdio = scr_spawn_sync_option(bag, "stdio");
   if (!stdio || scr_exc_pending()) goto done;
-  if (!scr_spawn_sync_stdio(stdio, modes)) goto done;
+  if (!scr_spawn_sync_stdio(stdio, modes, &refusal)) goto done;
   scr_dyn_release(stdio);
   stdio = NULL;
   value = scr_spawn_sync_option(bag, "input");
@@ -10340,8 +10322,7 @@ ScrSpawnRes *scr_spawn_sync_dynamic(ScrStr *cmd, ScrArr *args, const ScrDyn *opt
     if (value->kind == SCR_DYN_STR) {
       input = scr_str_retain(value->v.str);
     } else if (value->kind == SCR_DYN_BYTES) {
-      scr_spawn_sync_refuse("a Buffer input");
-      goto done;
+      if (refusal == NULL) refusal = "a Buffer input";
     } else {
       scr_dyn_prop_type_fail("options.stdio[0]",
                              "of type string or an instance of Buffer, TypedArray, or DataView",
@@ -10372,6 +10353,10 @@ ScrSpawnRes *scr_spawn_sync_dynamic(ScrStr *cmd, ScrArr *args, const ScrDyn *opt
   }
   scr_dyn_release(value);
   value = NULL;
+  if (refusal != NULL) {
+    scr_spawn_sync_refuse(refusal);
+    goto done;
+  }
   ScrStr *empty = scr_str_new("", 0);
   res = has_env
     ? scr_spawn_sync_ext_env(cmd, argv, timeout_ms, killsignal, modes[0], modes[1], modes[2],

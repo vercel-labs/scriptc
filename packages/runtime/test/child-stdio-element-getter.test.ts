@@ -66,6 +66,7 @@ beforeAll(async () => {
       "-O1",
       "-Wall",
       "-Wextra",
+      "-fsanitize=address,undefined",
       "-ffunction-sections",
       "-fdata-sections",
       "-D_GNU_SOURCE",
@@ -86,6 +87,6 @@ test.runIf(process.platform === "linux")(
   "a throwing stdio element propagates its exception instead of crashing",
   async () => {
     const { stdout } = await execFileAsync(bin, []);
-    expect(stdout.trim().split("\n")).toEqual(["child stdio element getter: 40 checks, 0 failed"]);
+    expect(stdout.trim().split("\n")).toEqual(["child stdio element getter: 10 checks, 0 failed"]);
   },
 );

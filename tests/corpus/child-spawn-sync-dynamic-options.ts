@@ -120,6 +120,24 @@ report("stdio bare object", () => spawnSync("/bin/sh", ["-c", "printf extra"], b
 const bareArrayStdio: any = { stdio: ["pipe", [], "pipe"] };
 report("stdio bare array", () => spawnSync("/bin/sh", ["-c", "printf extra"], bareArrayStdio));
 
+const extraStdioBadInput: any = { stdio: ["ignore", "pipe", "pipe", 7], input: 5 };
+report("stdio extra bad input", () =>
+  spawnSync("/bin/sh", ["-c", "printf extra"], extraStdioBadInput));
+
+const extraStdioBadInputEncoding: any = {
+  stdio: ["ignore", "pipe", "pipe", 7],
+  input: "x",
+  encoding: "bogus",
+};
+report("stdio extra unknown input encoding", () =>
+  spawnSync("/bin/sh", ["-c", "printf extra"], extraStdioBadInputEncoding));
+
+const detachedBadStdio: any = { detached: true, stdio: "bogus" };
+report("detached bad stdio", () => spawnSync("/bin/sh", ["-c", "printf extra"], detachedBadStdio));
+
+const maxBufferBadInput: any = { maxBuffer: 16, input: 5 };
+report("maxBuffer bad input", () => spawnSync("/bin/sh", ["-c", "printf extra"], maxBufferBadInput));
+
 const ignoredStdinBufferEncoding: any = { stdio: "ignore", input: "x", encoding: "buffer" };
 report("ignored stdin buffer encoding", () =>
   spawnSync("/bin/sh", ["-c", "printf ignored"], ignoredStdinBufferEncoding));

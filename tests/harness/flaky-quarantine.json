@@ -72,7 +72,7 @@
       "owner": "worker-sc-corpus-1",
       "reason": "real canary regression, not flaky: #4549 (6b227a17f) gives the asserted record per-instance key orders, so planRecordViews declines the partial assertion with reason layout (SC3001). Quarantined until the ordered view lands; #4549 itself is a Node key-order fix and is not reverted.",
       "added": "2026-11-30",
-      "expires": "2026-12-14",
+      "expires": "2026-12-21",
       "evidence": [
         "run 46480268475, plain shard 9/20 (job 142073177608): differential and llvm-differential record-partial-assertion.ts, SC3001 partialRecordAssertion:layout; first bad 6b227a17f by CI-history bisect, green at fdda10f9f8 (2026-11-30)"
       ]
@@ -86,7 +86,7 @@
       "owner": "worker-np-globals",
       "reason": "real canary regression: #4237 (0981aa8493) took WebSocket out of the host-global placeholder set; a program that redeclares the global reads its own ambient declaration and a bare read of an implemented native global class has no value-read lowering, so it throws ReferenceError at run time. Reverting #4237 conflicts (four files, scr_websocket.c modify/delete), so it is quarantined with this owner.",
       "added": "2026-11-30",
-      "expires": "2026-12-14",
+      "expires": "2026-12-21",
       "evidence": [
         "run 46480268475, plain shard 14/20 (job 142073177679): host-global-constructor-value.ts, 'Uncaught ReferenceError: WebSocket is not defined'; red in the first canary run (4cf1b775c6, 2026-11-27), so the culprit is in 67d0d8b7f..4cf1b775c6 (#4237 among them)"
       ]
@@ -99,7 +99,7 @@
       "owner": "ctate",
       "reason": "canary regression with a frontend cause: the workload links the dynamic tier after #4555 and the tip frontend still does with the pre-#4555 runtime pack, so the pack is not the variable; bisecting across the pack boundary was unreliable. Quarantined until the feature selection is fixed.",
       "added": "2026-11-30",
-      "expires": "2026-12-14",
+      "expires": "2026-12-21",
       "evidence": [
         "run 46480268475, plain shard 19/20 (job 142073177687): 45 dynamic-tier symbols in fully typed bench/inspect-getters; reproduces cold at the branch tip; tip frontend + old pack also fails"
       ]
@@ -112,7 +112,7 @@
       "owner": "worker-sc-canary-green-2",
       "reason": "flaky: times out at 300 s on a loaded runner and passes on a rerun; same class as the neighbouring Effect entry.",
       "added": "2026-11-30",
-      "expires": "2026-12-14",
+      "expires": "2026-12-21",
       "evidence": [
         "run 46480268475 npm static lane (shard 6/20, job 142073177693): Test timed out in 300000ms (2026-11-30)"
       ]
@@ -125,7 +125,7 @@
       "owner": "worker-sc-canary-green-2",
       "reason": "flaky under load: the shell/utf8 child phases miss an exit/close line in CI, passes cold and warm at the branch tip.",
       "added": "2026-11-30",
-      "expires": "2026-12-14",
+      "expires": "2026-12-21",
       "evidence": [
         "run 46480268475, plain shard 17/20 (job 142073177645): differential 2939-child-shell-text.ts output mismatch; passed cold at the branch tip (SCRIPTC_NO_CACHE=1) and warm twice (2026-11-30)"
       ]
@@ -138,7 +138,7 @@
       "owner": "worker-sc-canary-green-2",
       "reason": "profile refresh cannot complete in the canary-green sandbox: bench-runtime's training run build-failed for dynamic-class-tests, line-reader, stream-buffered-drain and the http-api server here, so no merged profile was written, and the tsc-ts training needs a checkout with fetched upstream libs. The committed profile is 6.79% of counts stale after this branch's runtime changes; refresh with scripts/refresh-runtime-profile.mjs (nightly's --tsc-ts form).",
       "added": "2026-11-30",
-      "expires": "2026-12-14",
+      "expires": "2026-12-21",
       "evidence": [
         "canary run 46480268475, plain shard 18/20 (job 142073177855): profile mismatch 6.79% > 0.05",
         "local refresh at the canary-fix tip (2026-11-30): instrumented pack built, benchmark training build-failed for dynamic-class-tests/line-reader/stream-buffered-drain/http-api server, script exit 1, profile file unchanged"

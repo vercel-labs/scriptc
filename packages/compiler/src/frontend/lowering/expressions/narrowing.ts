@@ -680,9 +680,11 @@ export function isRuntimeOptionalHttp2StreamRead(lowerer: Lowerer, node: ts.Expr
     expr = expr.expression;
   if (!ts.isPropertyAccessExpression(expr) || expr.name.text !== "stream") return false;
   const receiver = lowerer.typeOf(expr.expression);
+  const kind = lowerer.mapTypeOf(receiver)?.kind;
+  const symbol = ts.symbolNameOf(receiver.getSymbol());
   return (
-    lowerer.mapTypeOf(receiver)?.kind === "httpReq" &&
-    ts.symbolNameOf(receiver.getSymbol()) === "Http2ServerRequest"
+    (kind === "httpReq" && symbol === "Http2ServerRequest") ||
+    (kind === "httpRes" && symbol === "Http2ServerResponse")
   );
 }
 

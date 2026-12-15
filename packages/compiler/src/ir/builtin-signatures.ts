@@ -95,6 +95,7 @@ import { timersSignatures } from "./builtin-signatures/timers.js";
 import { tlsSignatures } from "./builtin-signatures/tls.js";
 import { tlscaSignatures } from "./builtin-signatures/tlsca.js";
 import { tpSignatures } from "./builtin-signatures/tp.js";
+import { tracebackSignatures } from "./builtin-signatures/traceback.js";
 import { transformSignatures } from "./builtin-signatures/transform.js";
 import { urlSignatures } from "./builtin-signatures/url.js";
 import { urlpatternSignatures } from "./builtin-signatures/urlpattern.js";
@@ -221,6 +222,7 @@ function buildLibFnSignatures() {
     ...tlsSignatures,
     ...tlscaSignatures,
     ...tpSignatures,
+    ...tracebackSignatures,
     ...transformSignatures,
     ...urlSignatures,
     ...urlpatternSignatures,

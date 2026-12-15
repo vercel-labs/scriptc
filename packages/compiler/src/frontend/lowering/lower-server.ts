@@ -6135,31 +6135,40 @@ function lowerH2StreamMethodCall(
  * type omits the HTTP/1 undefined arm, so build the runtime guard explicitly.
  * The body receives the narrowed backing stream directly, preserving lazy
  * argument evaluation on the HTTP/1 arm. */
-export function lowerCompatReqStreamOptionalCall(
+export function lowerCompatStreamOptionalCall(
   lowerer: Lowerer,
   call: ts.CallExpression,
 ): IrExpr | null {
   if (!ts.isPropertyAccessExpression(call.expression) || !call.expression.questionDotToken)
     return null;
   const stream = call.expression.expression;
-  if (
-    !ts.isPropertyAccessExpression(stream) ||
-    stream.name.text !== "stream" ||
-    lowerer.mapTypeOf(lowerer.typeOf(stream.expression))?.kind !== "httpReq"
-  )
-    return null;
+  if (!ts.isPropertyAccessExpression(stream) || stream.name.text !== "stream") return null;
+  const kind = lowerer.mapTypeOf(lowerer.typeOf(stream.expression))?.kind;
+  if (kind !== "httpReq" && kind !== "httpRes") return null;
+  const bound = lowerer.chainRecvByNode.get(stream);
+  if (bound !== undefined && bound.type.kind === "http2Stream")
+    return lowerH2StreamMethodCall(lowerer, call, call.expression, bound);
   const loc = locOf(call);
   const unionT: IrType = {
     kind: "union",
     unionId: lowerer.unions.intern([HTTP2STREAM_T, UNDEFINED_T]),
   };
-  const guarded: IrExpr = {
-    kind: "libCall",
-    fn: "http.reqH2Stream",
-    args: [coerceToHandle(lowerer, stream.expression, HTTPREQ_T)],
-    type: unionT,
-    loc,
-  };
+  const guarded: IrExpr =
+    kind === "httpRes"
+      ? {
+          kind: "libCall",
+          fn: "http.resH2Stream",
+          args: [coerceToHandle(lowerer, stream.expression, HTTPRES_T)],
+          type: unionT,
+          loc,
+        }
+      : {
+          kind: "libCall",
+          fn: "http.reqH2Stream",
+          args: [coerceToHandle(lowerer, stream.expression, HTTPREQ_T)],
+          type: unionT,
+          loc,
+        };
   const id = lowerer.closureName(loc, "", "chain");
   const body = lowerH2StreamMethodCall(lowerer, call, call.expression, {
     kind: "chainRecv",
@@ -6168,7 +6177,57 @@ export function lowerCompatReqStreamOptionalCall(
     loc,
   });
   if (body === null) return null;
-  return { kind: "optChain", id, receiver: guarded, body, type: VOID, loc };
+  if (body.type.kind === "void")
+    return { kind: "optChain", id, receiver: guarded, body, type: VOID, loc };
+  const type = lowerer.withUndefinedArmOf(body.type);
+  if (type === null) return null;
+  return {
+    kind: "optChain",
+    id,
+    receiver: guarded,
+    body: lowerer.coerceToExpected(body, type),
+    type,
+    loc,
+  };
+}
+
+function lowerCompatH2StreamRead(
+  lowerer: Lowerer,
+  expr: ts.PropertyAccessExpression,
+  handle: IrType,
+  read: IrLibFn,
+  readOrThrow: IrLibFn,
+): IrExpr {
+  const loc = locOf(expr);
+  const parent = expr.parent;
+  if (
+    ts.isPropertyAccessExpression(parent) &&
+    parent.expression === expr &&
+    ts.isCallExpression(parent.parent) &&
+    parent.parent.expression === parent
+  ) {
+    const receiver = coerceToHandle(lowerer, expr.expression, handle);
+    if (parent.questionDotToken) {
+      const type: IrType = {
+        kind: "union",
+        unionId: lowerer.unions.intern([HTTP2STREAM_T, UNDEFINED_T]),
+      };
+      return { kind: "libCall", fn: read, args: [receiver], type, loc };
+    }
+    return {
+      kind: "libCall",
+      fn: readOrThrow,
+      args: [receiver, { kind: "strLit", value: parent.name.text, type: STRING, loc }],
+      type: HTTP2STREAM_T,
+      loc,
+    };
+  }
+  const receiver = coerceToHandle(lowerer, expr.expression, handle);
+  const unionType: IrType = {
+    kind: "union",
+    unionId: lowerer.unions.intern([HTTP2STREAM_T, UNDEFINED_T]),
+  };
+  return { kind: "libCall", fn: read, args: [receiver], type: unionType, loc };
 }
 
 /** The composed `server.address().port` read — the crypto
@@ -6340,46 +6399,17 @@ export function lowerServerProperty(
       };
     }
     if (name === "stream") {
-      const parent = expr.parent;
-      if (
-        ts.isPropertyAccessExpression(parent) &&
-        parent.expression === expr &&
-        ts.isCallExpression(parent.parent) &&
-        parent.parent.expression === parent
-      ) {
-        const receiver = coerceToHandle(lowerer, expr.expression, HTTPREQ_T);
-        if (parent.questionDotToken) {
-          const type: IrType = {
-            kind: "union",
-            unionId: lowerer.unions.intern([HTTP2STREAM_T, UNDEFINED_T]),
-          };
-          return { kind: "libCall", fn: "http.reqH2Stream", args: [receiver], type, loc };
-        }
-        return {
-          kind: "libCall",
-          fn: "http.reqH2StreamOrThrow",
-          args: [receiver, { kind: "strLit", value: parent.name.text, type: STRING, loc }],
-          type: HTTP2STREAM_T,
-          loc,
-        };
-      }
-      const receiver = coerceToHandle(lowerer, expr.expression, HTTPREQ_T);
-      const unionType: IrType = {
-        kind: "union",
-        unionId: lowerer.unions.intern([HTTP2STREAM_T, UNDEFINED_T]),
-      };
-      const optional: IrExpr = {
-        kind: "libCall",
-        fn: "http.reqH2Stream",
-        args: [receiver],
-        type: unionType,
-        loc,
-      };
       // A plain read keeps the HTTP/1 undefined arm: on an allowHTTP1
       // server req.stream is Node's undefined there, so a presence test,
       // a binding or a nullish default sees it (the direct-call forms
       // above still throw JS's member TypeError for it).
-      return optional;
+      return lowerCompatH2StreamRead(
+        lowerer,
+        expr,
+        HTTPREQ_T,
+        "http.reqH2Stream",
+        "http.reqH2StreamOrThrow",
+      );
     }
     if (name === "session") {
       // Http2ServerRequest's h2-only members are not exposed through the
@@ -6423,10 +6453,12 @@ export function lowerServerProperty(
     }
   }
   if (recvKind === "httpRes" && lowerer.isStdlibMember(expr) && expr.name.text === "stream") {
-    lowerer.noLowering(
-      "reading 'stream' (an HTTP/2-only member) from a response",
+    return lowerCompatH2StreamRead(
+      lowerer,
       expr,
-      "compatibility responses do not expose their backing h2 stream yet — guard method calls with '?.' or drop the use",
+      HTTPRES_T,
+      "http.resH2Stream",
+      "http.resH2StreamOrThrow",
     );
   }
   if (recvKind === "netSocket" && expr.name.text === "encrypted") {

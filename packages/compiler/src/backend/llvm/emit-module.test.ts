@@ -130,7 +130,7 @@ test("an async entry with a large refcounted-global set emits its pending exits"
   }));
   const entry = module.functions[0]!;
   entry.async = true;
-  const lines = new LlEmitter(module, {}).emitParts().map(textOfPart);
+  const lines = new LlEmitter(module, {}).emitParts().map(textOfPart).join("\n").split("\n");
   const pendingLoads = lines.filter((line) => /^ {2}%gp\d+ = load ptr/.test(line));
   expect(pendingLoads).toHaveLength(tags);
   expect(lines.some((line) => line.includes(`; n${tags - 1}`))).toBe(true);
@@ -243,7 +243,9 @@ function expectLargeFieldAliasTable(emitter: LlEmitter): void {
   const tags = 100_000;
   for (let i = 0; i < tags; i++) emitter.fieldAliasTags.set(`field:f${i}`, 2 + i * 2);
 
-  const lines = emitter.emitParts().map(textOfPart);
+  // The emitted text's lines: parts are arbitrary chunks (the fold returns one
+  // per definition), so join them as the writer does before reading lines.
+  const lines = emitter.emitParts().map(textOfPart).join("\n").split("\n");
   expect(lines.join("\n").split('!0 = !{!"scriptc native fields"}').length - 1).toBe(1);
   const first = lines.findIndex((line) => line.includes('!"field:f0"'));
   const middle = lines.findIndex((line) => line.includes(`!"field:f${tags >> 1}"`));

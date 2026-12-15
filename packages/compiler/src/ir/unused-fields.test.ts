@@ -131,6 +131,47 @@ test("a stringify replacer observes every class", () => {
   expect(dropUnusedClassFields(input)).toBe(input);
 });
 
+test("a structured clone of a container keeps the fields it copies", () => {
+  const clone: IrStmt = {
+    loc,
+    kind: "exprStmt",
+    expr: {
+      loc,
+      kind: "libCall",
+      fn: "dyn.structuredClone",
+      args: [
+        {
+          loc,
+          kind: "dynFrom",
+          value: {
+            loc,
+            kind: "dynArrLit",
+            elems: [
+              { loc, kind: "varRef", localId: "o", type: { kind: "object", className: "%C" } },
+            ],
+            type: { kind: "array", elem: { kind: "object", className: "%C" } },
+          },
+          type: { kind: "dyn" },
+        },
+        {
+          loc,
+          kind: "dynFrom",
+          value: { loc, kind: "unitLit", unit: "undefined", type: { kind: "undefinedT" } },
+          type: { kind: "dyn" },
+        },
+      ],
+      type: { kind: "dyn" },
+    },
+  };
+  const input = mod(cls(["shown", "copyOnly"]), [
+    set("shown", num(1)),
+    set("copyOnly", num(2)),
+    { loc, kind: "exprStmt", expr: get("shown") },
+    clone,
+  ]);
+  expect(dropUnusedClassFields(input)).toBe(input);
+});
+
 test("a class no function references keeps its layout", () => {
   const out = dropUnusedClassFields(mod(cls(["x", "y"]), []));
   expect(out.classes?.[0]?.fields.map((field) => field.name)).toEqual(["x", "y"]);

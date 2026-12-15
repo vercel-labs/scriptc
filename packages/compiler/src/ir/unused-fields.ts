@@ -398,6 +398,11 @@ function isEnumerationConsumer(expr: IrExpr): boolean {
       fn === "json.stringifyValue" ||
       fn === "json.stringifyReplacer" ||
       fn === "dyn.stringify" ||
+      /* A structured clone copies every own property, so an instance's
+       * fields are observed even when the instance arrives inside a
+       * container: a dropped function-valued field would lose Node's
+       * DataCloneError, and a dropped data field would lose the copy. */
+      fn === "dyn.structuredClone" ||
       fn === "object.keys" ||
       fn === "object.values" ||
       fn === "object.entries" ||

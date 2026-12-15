@@ -3140,8 +3140,24 @@ export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr
       op === ts.SyntaxKind.GreaterThanToken ||
       op === ts.SyntaxKind.GreaterThanEqualsToken
     ) {
-      const big = left.type.kind === "bigint" ? left : right;
-      const num = left.type.kind === "f64" ? left : right;
+      const leftBig = left.type.kind === "bigint";
+      const big = leftBig ? left : right;
+      // `bigint.cmpNumber` takes the bigint operand first, so the number
+      // operand of `number <op> bigint` would otherwise be evaluated after
+      // the right one. JavaScript reads both operands left to right, so the
+      // number operand is held in a hidden local ahead of the call whenever
+      // either side does more than read: a read the bigint side may write
+      // (`held + 1 < setHeld()`, `box.n < setField()`), or a number operand
+      // whose own evaluation has effects (a call, an assignment). A pair that
+      // only reads keeps its place and costs nothing.
+      const prefix: IrStmt[] = [];
+      const holdNumberOperand = (operand: IrExpr): IrExpr => {
+        const tmp = lowerer.declareHiddenLocal("%bignum", F64);
+        prefix.push({ kind: "varDecl", localId: tmp.id, init: operand, loc });
+        return { kind: "varRef", localId: tmp.id, type: F64, loc };
+      };
+      const readsOnly = isReadOnlyEvaluation(left) && isReadOnlyEvaluation(right);
+      const num = leftBig ? right : readsOnly ? left : holdNumberOperand(left);
       const cmp: IrExpr = {
         kind: "libCall",
         fn: "bigint.cmpNumber",
@@ -3160,7 +3176,6 @@ export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr
         loc,
       };
       const zero: IrExpr = { kind: "numLit", value: 0, type: F64, loc };
-      const leftBig = left.type.kind === "bigint";
       const cmpOp = leftBig
         ? op === ts.SyntaxKind.LessThanToken
           ? "<"
@@ -3186,7 +3201,7 @@ export function lowerBinary(lowerer: Lowerer, expr: ts.BinaryExpression): IrExpr
       };
       return {
         kind: "seqExpr",
-        stmts: [{ kind: "varDecl", localId: cmpLocal.id, init: cmp, loc }],
+        stmts: [...prefix, { kind: "varDecl", localId: cmpLocal.id, init: cmp, loc }],
         result,
         type: BOOL,
         loc,

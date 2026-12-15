@@ -1,4 +1,4 @@
-// A readable operator reads its options with ordinary property Gets, the way Node's operators read them: an own accessor runs its getter with the options value as receiver, a member the prototype chain defines answers instead of reading undefined, and a getter that throws throws where Node throws. An inherited signal takes part in validation and aborts the operator it was passed to.
+// A readable operator reads its options with ordinary property Gets, the way Node's operators read them: an own accessor runs its getter with the options value as receiver, a member the prototype chain defines answers instead of reading undefined, and a getter that throws throws where Node throws. Node reads concurrency and highWaterMark twice, the presence test and then the value, so those getters run both times and the second answer is the one the operator uses. An inherited signal takes part in validation and aborts the operator it was passed to.
 import { Readable } from "node:stream";
 
 function tick(ms: number): Promise<void> {
@@ -113,6 +113,83 @@ async function main(): Promise<void> {
     } catch (error) {
       console.log("throwing highWaterMark getter", (error as Error).message);
     }
+  }
+
+  // Node reads concurrency and highWaterMark twice: the `!= null` presence test, then the value the operator uses. The getter runs both times.
+  {
+    let reads = 0;
+    const options = {
+      get concurrency(): number {
+        reads += 1;
+        return 1;
+      },
+    };
+    const values = await Readable.from(["a", "b"]).map((value: string) => value, options).toArray();
+    console.log("concurrency read count", reads, values.join(","));
+  }
+
+  // The second answer is the one the operator uses, so one the range check rejects rejects the call.
+  {
+    let reads = 0;
+    const options = {
+      get concurrency(): number {
+        reads += 1;
+        return reads === 1 ? 1 : 0;
+      },
+    };
+    try {
+      Readable.from(["a"]).map((value: string) => value, options);
+      console.log("second concurrency answer no throw", reads);
+    } catch (error) {
+      const err = error as Error & { code?: string };
+      console.log("second concurrency answer", err.code, err.message, reads);
+    }
+    let hwmReads = 0;
+    const hwmOptions = {
+      get highWaterMark(): number {
+        hwmReads += 1;
+        return hwmReads === 1 ? 1 : -1;
+      },
+    };
+    try {
+      Readable.from(["a"]).map((value: string) => value, hwmOptions);
+      console.log("second highWaterMark answer no throw", hwmReads);
+    } catch (error) {
+      const err = error as Error & { code?: string };
+      console.log("second highWaterMark answer", err.code, err.message, hwmReads);
+    }
+  }
+
+  // A getter that throws on its second read throws out of the operator call, and one whose first read answers null or undefined is never read again.
+  {
+    let reads = 0;
+    const options = {
+      get highWaterMark(): number {
+        reads += 1;
+        if (reads === 2) {
+          throw new Error("highWaterMark second read");
+        }
+        return 1;
+      },
+    };
+    try {
+      Readable.from(["a"]).map((value: string) => value, options);
+      console.log("second read throw no throw", reads);
+    } catch (error) {
+      console.log("second read throw", (error as Error).message, reads);
+    }
+    let absentReads = 0;
+    const absent = {
+      get concurrency(): number | undefined {
+        absentReads += 1;
+        if (absentReads === 1) {
+          return undefined;
+        }
+        throw new Error("absent concurrency second read");
+      },
+    };
+    const values = await Readable.from(["a", "b"]).map((value: string) => value, absent).toArray();
+    console.log("absent first read", absentReads, values.join(","));
   }
 
   // take and drop read only signal, so a highWaterMark getter that throws never runs for them, as in Node's take().

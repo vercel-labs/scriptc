@@ -3244,33 +3244,50 @@ static void op_fn_next(OpFn *a) {
 
 /* ── validation and entry points ───────────────────────────────────── */
 
+/* Node reads a numeric operator option twice: the `!= null` presence test,
+ * then the value it uses (`MathFloor(options.concurrency)`). A getter runs
+ * both times, so a second read that answers something else, or throws, is
+ * the one that decides. *present carries the presence test's answer and
+ * *value the second read's (+1; untouched, NULL, when the member is absent,
+ * because that read never happens). False with the getter's exception
+ * pending. */
+static bool op_option_twice(const ScrDyn *options, const char *key, bool *present,
+                            ScrDyn **value) {
+  *present = false;
+  *value = NULL;
+  ScrDyn *probe = op_get(options, key);
+  if (!probe && scr_exc_pending()) return false;
+  *present = !op_nullish(probe);
+  if (probe) scr_dyn_release(probe);
+  if (!*present) return true;
+  ScrDyn *read = op_get(options, key);
+  if (!read && scr_exc_pending()) return false;
+  *value = read;
+  return true;
+}
+
 /* map()'s option reading: concurrency, highWaterMark (MathFloor, then
  * validateInteger). False with the error pending. */
 static bool op_map_options(const ScrDyn *options, double *concurrency, double *hwm) {
   *concurrency = 1;
-  ScrDyn *c = op_get(options, "concurrency");
-  if (!c && scr_exc_pending()) return false;
-  if (!op_nullish(c)) {
-    double n = scr_dyn_number_coerce(c);
-    if (scr_exc_pending()) {
-      scr_dyn_release(c);
-      return false;
-    }
+  bool present;
+  ScrDyn *c = NULL;
+  if (!op_option_twice(options, "concurrency", &present, &c)) return false;
+  if (present) {
+    double n = scr_dyn_number_coerce(c ? c : scr_dyn_undefined());
+    if (c) scr_dyn_release(c);
+    if (scr_exc_pending()) return false;
     *concurrency = floor(n);
   }
-  if (c) scr_dyn_release(c);
   *hwm = *concurrency - 1;
-  ScrDyn *h = op_get(options, "highWaterMark");
-  if (!h && scr_exc_pending()) return false;
-  if (!op_nullish(h)) {
-    double n = scr_dyn_number_coerce(h);
-    if (scr_exc_pending()) {
-      scr_dyn_release(h);
-      return false;
-    }
+  ScrDyn *h = NULL;
+  if (!op_option_twice(options, "highWaterMark", &present, &h)) return false;
+  if (present) {
+    double n = scr_dyn_number_coerce(h ? h : scr_dyn_undefined());
+    if (h) scr_dyn_release(h);
+    if (scr_exc_pending()) return false;
     *hwm = floor(n);
   }
-  if (h) scr_dyn_release(h);
   const double max = 9007199254740991.0;
   if (!isfinite(*concurrency) || floor(*concurrency) != *concurrency) {
     op_throw_out_of_range("options.concurrency", "an integer", *concurrency);

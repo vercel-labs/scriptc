@@ -5389,9 +5389,12 @@ ScrDyn *scr_dyn_set_prototype(ScrDyn *object, ScrDyn *prototype) {
   }
   ScrDyn *replacement = prototype->kind == SCR_DYN_NULL ? NULL : scr_dyn_retain(prototype);
   scr_dyn_region_store(object, replacement ? replacement : scr_dyn_undefined());
-  scr_dyn_release(object->prototype);
+  /* Store before releasing: the old prototype's teardown can run a
+   * collector pass that traces `object`. */
+  ScrDyn *old = object->prototype;
   object->prototype = replacement;
   object->null_proto = replacement ? false : true;
+  scr_dyn_release(old);
   return scr_dyn_retain(object);
 }
 
@@ -15008,8 +15011,11 @@ static ScrDyn *scr_dyn_symbol_key_get_receiver(const ScrDyn *value, const ScrDyn
 void scr_dyn_symbol_key_placeholder(ScrDyn *value, ScrDyn *key) {
   ScrDynEntry *entry = scr_dyn_symbol_entry(value, key, true);
   if (!entry || entry->accessor) return;
-  scr_dyn_release(entry->value);
+  /* Store before releasing: the release can run a collector pass that
+   * traces the table. */
+  ScrDyn *old = entry->value;
   entry->value = scr_dyn_retain(scr_dyn_undefined());
+  scr_dyn_release(old);
 }
 
 /* Symbol keys that the runtime reads from a view's prototype without
@@ -22545,8 +22551,11 @@ void scr_dyn_key_delete(ScrDyn *recv, const ScrStr *key, bool strict) {
       memset(recv->v.arr.presence, 1, recv->v.arr.len);
     }
     recv->v.arr.presence[index] = 0;
-    scr_dyn_release(recv->v.arr.items[index]);
+    /* Store before releasing: the release can run a collector pass that
+     * traces this array. */
+    ScrDyn *old = recv->v.arr.items[index];
     recv->v.arr.items[index] = scr_dyn_retain(scr_dyn_undefined());
+    scr_dyn_release(old);
     return;
   }
   if (recv->kind == SCR_DYN_ARR && recv->v.arr.properties &&

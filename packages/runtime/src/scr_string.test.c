@@ -163,6 +163,7 @@ static void trim_never_splits_a_character(void) {
     size_t n = strlen(lone);
     memcpy(buf, lone, n);
     buf[n] = ' ';
+    buf[n + 1] = '\0';
     ScrStr *s = lit(buf);
     ScrStr *kept = scr_str_trim(s);
     expect_text(kept, lone);

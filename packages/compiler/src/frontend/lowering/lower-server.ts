@@ -3787,7 +3787,6 @@ function lowerNetSocketMethodCall(
        * option key keeps the fence with its own name. */
       const opts = args[0]!;
       let portProp: ts.PropertyAssignment | ts.ShorthandPropertyAssignment | undefined;
-      let hostProp: ts.PropertyAssignment | ts.ShorthandPropertyAssignment | undefined;
       for (const prop of opts.properties.nodes) {
         const named = ts.isPropertyAssignment(prop) || ts.isShorthandPropertyAssignment(prop);
         const key =
@@ -3803,8 +3802,7 @@ function lowerNetSocketMethodCall(
         }
         const entry = prop as ts.PropertyAssignment | ts.ShorthandPropertyAssignment;
         if (key === "port") portProp = entry;
-        else if (key === "host") hostProp = entry;
-        else
+        else if (key !== "host")
           lowerer.noLowering(
             `connect with the '${key}' option`,
             prop,
@@ -3830,27 +3828,56 @@ function lowerNetSocketMethodCall(
         ts.isPropertyAssignment(prop)
           ? lowerer.lowerExpr(prop.initializer as ts.Expression)
           : lowerer.lowerShorthandValue(prop);
-      const port = lowerOpt(portProp) as IrExpr;
-      if (port.type.kind !== "f64") {
-        lowerer.noLowering(
-          `a connect 'port' of '${lowerer.fmt(port.type)}' values`,
-          opts,
-          "the port is a number here",
-        );
+      /* Node evaluates the options object's properties in the order they are
+       * written, with the listener argument after them. The call's arguments
+       * are (receiver, port, host, connectListener), so a 'host' written
+       * before 'port' evaluates into a hidden local first and passes by
+       * reference. */
+      let portValue: IrExpr | undefined;
+      let hostValue: IrExpr | undefined;
+      let hostWrittenFirst = false;
+      for (const prop of opts.properties.nodes) {
+        const entry = prop as ts.PropertyAssignment | ts.ShorthandPropertyAssignment;
+        const key =
+          ts.isIdentifier(entry.name) || ts.isStringLiteral(entry.name) ? entry.name.text : null;
+        if (key !== "port" && key !== "host") continue;
+        const value = lowerOpt(entry);
+        if (key === "port") {
+          if (value.type.kind !== "f64") {
+            lowerer.noLowering(
+              `a connect 'port' of '${lowerer.fmt(value.type)}' values`,
+              opts,
+              "the port is a number here",
+            );
+          }
+          portValue = value;
+        } else {
+          if (value.type.kind !== "string") {
+            lowerer.noLowering(
+              `a connect 'host' of '${lowerer.fmt(value.type)}' values`,
+              opts,
+              "the host is a string here",
+            );
+          }
+          hostValue = value;
+          hostWrittenFirst = portValue === undefined;
+        }
       }
-      const host: IrExpr = hostProp
-        ? ((): IrExpr => {
-            const v = lowerOpt(hostProp!);
-            if (v.type.kind !== "string") {
-              lowerer.noLowering(
-                `a connect 'host' of '${lowerer.fmt(v.type)}' values`,
-                opts,
-                "the host is a string here",
-              );
-            }
-            return v;
-          })()
-        : ({ kind: "strLit", value: "localhost", type: STRING, loc } as IrExpr);
+      /* The 'port' key is required, which the pass above refused without. */
+      let port = portValue!;
+      let host: IrExpr = hostValue ?? { kind: "strLit", value: "localhost", type: STRING, loc };
+      if (hostValue !== undefined && hostWrittenFirst) {
+        const slot = lowerer.declareHiddenLocal("%connectHost", STRING);
+        slot.mutable = true;
+        port = {
+          kind: "seqExpr",
+          stmts: [{ kind: "varDecl", localId: slot.id, init: hostValue, loc: hostValue.loc }],
+          result: port,
+          type: port.type,
+          loc,
+        };
+        host = varRef(slot.id, STRING, hostValue.loc);
+      }
       const listener = args.length === 2 ? args[1]! : undefined;
       if (listener === undefined) {
         return receiverReturningCall(

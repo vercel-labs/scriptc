@@ -10102,6 +10102,158 @@ static __attribute__((noinline)) void scr_async_gen_capture_return_ctx(ScrGen *g
   g->return_ctx = scr_als_ctx_retain(*SCR_ALS_SLOT());
 }
 
+/* ── awaiting a return() request's argument ──────────────────────────
+ * AsyncGeneratorYield awaits the value of a return completion before the
+ * body resumes, so `.return(p)` answers with what p fulfils with, never
+ * with p itself, and p's rejection rejects the request. A return request
+ * carries its argument as a type-erased slot, so the two arms that can hold
+ * a promise are recognised by the release entry point the emitted call site
+ * supplied for the argument's static type. */
+
+/* Installed by the gated async-dyn unit (scr_async_dyn.c) at startup. */
+const ScrAsyncGenDynAwait *scr_async_gen_dyn_await = NULL;
+
+enum { SCR_AG_AWAIT_NONE = 0, SCR_AG_AWAIT_PROMISE, SCR_AG_AWAIT_DYN };
+
+static int scr_async_gen_await_arm(const ScrGenSlot *slot) {
+  if (slot->kind != SCR_EXC_REF || slot->payload == NULL || slot->release_fn == NULL)
+    return SCR_AG_AWAIT_NONE;
+  if (slot->release_fn == scr_promise_release_v) return SCR_AG_AWAIT_PROMISE;
+  if (slot->release_fn == scr_dyn_release_v) return SCR_AG_AWAIT_DYN;
+  return SCR_AG_AWAIT_NONE;
+}
+
+/* The awaited value replaces the parked argument (MOVE into the slot). The
+ * promise arm keeps the fulfilment's own representation, which is the
+ * argument's channel; the dynamic arm answers the dynamic value its box or
+ * thenable stood for, the channel the argument arrived on. */
+static void scr_async_gen_replace_return_value(ScrGen *g, int arm, ScrPromise *settled) {
+  if (arm == SCR_AG_AWAIT_DYN) {
+    ScrDyn *value = scr_async_gen_dyn_await->value(settled); /* +1 */
+    scr_gen_slot_ref(&g->ret, value, scr_dyn_release_v);
+    return;
+  }
+  scr_gen_slot_reset(&g->ret);
+  switch (settled->payload_kind) {
+  case SCR_EXC_F64: scr_gen_slot_f64(&g->ret, settled->f64); break;
+  case SCR_EXC_BOOL: scr_gen_slot_bool(&g->ret, settled->b); break;
+  case SCR_EXC_STR:
+    scr_gen_slot_ref(&g->ret, settled->payload ? scr_str_retain((ScrStr *)settled->payload) : NULL,
+                     scr_str_release_v);
+    break;
+  case SCR_EXC_REF:
+  case SCR_EXC_OBJ:
+  case SCR_EXC_PRIMITIVE_REF:
+    if (settled->payload != NULL && settled->retain_fn != NULL)
+      scr_gen_slot_ref(&g->ret, settled->retain_fn(settled->payload), settled->release_fn);
+    break;
+  default: break; /* NONE: an empty slot reads as undefined */
+  }
+}
+
+static void scr_async_gen_start_queued_in_own(ScrGen *g);
+static __attribute__((noinline)) void scr_async_gen_resume_returning_in_context(ScrGen *g);
+
+/* AsyncGeneratorResumeNext completes the generator when the return value's
+ * await rejects: the body never resumes, so no finally runs. A started
+ * body's stack holds live locals, so it is abandoned exactly as a dropped
+ * suspended generator's is (the loop-exhaustion story); a never-started one
+ * tears down cleanly. */
+static void scr_async_gen_complete_without_body(ScrGen *g) {
+  const bool unstarted = g->state == SCR_GEN_UNSTARTED;
+  ScrFiber *f = g->fiber;
+  g->fiber = NULL;
+  g->state = SCR_GEN_DONE;
+  g->return_queued = false;
+  g->return_awaited = false;
+  scr_gen_slot_reset(&g->out);
+  scr_gen_slot_reset(&g->in);
+  scr_gen_slot_reset(&g->ret);
+  scr_als_ctx_release(g->return_ctx);
+  g->return_ctx = NULL;
+  if (f == NULL) return;
+  f->gen = NULL;
+  if (unstarted) {
+    if (g->drop_args != NULL) g->drop_args(f->argpack);
+    else free(f->argpack);
+    scr_fiber_destroy(f);
+    scr_fibers_live--;
+    return;
+  }
+#ifdef SCR_ASAN_FIBERS
+  scr_fiber_keep_abandoned(f);
+  scr_lsan_keep_fiber_values(f);
+#endif
+}
+
+/* The awaited argument settled: its reaction job is the await turn the body's
+ * suspension would otherwise have taken, so the request resumes or settles
+ * from here without another. */
+static void scr_async_gen_awaited_return(void *ctx, ScrPromise *settled) {
+  ScrGen *g = ctx;
+  ScrPromise *p = g->active_request;
+  const int arm = scr_async_gen_await_arm(&g->ret);
+  if (p == NULL || arm == SCR_AG_AWAIT_NONE) {
+    fputs("scriptc: internal error: async generator awaited return without a request\n", stderr);
+    abort();
+  }
+  if (settled->state == SCR_PROM_REJECTED) {
+    /* The rejection rejects the request (the reason is RETAINED: the awaited
+     * promise may settle other destinations) and the generator completes
+     * without resuming the body. */
+    scr_async_gen_complete_without_body(g);
+    g->active_request = NULL;
+    scr_promise_settle_from(p, settled);
+    scr_promise_release(p);
+    scr_gen_release(g); /* the request's generator reference */
+    scr_async_gen_start_queued_in_own(g);
+    return;
+  }
+  scr_async_gen_replace_return_value(g, arm, settled);
+  if (g->state == SCR_GEN_SUSPENDED) {
+    /* At a yield the body unwinds in the return() call's context, as Node
+     * resumes it from the awaited value. */
+    scr_async_gen_resume_returning_in_context(g);
+    return;
+  }
+  /* An unstarted or completed generator never runs the body: the request
+   * settles from the awaited value. */
+  scr_gen_resume_return(g);
+  scr_async_gen_capture_caller_error(g);
+  if (g->async_error.kind != SCR_EXC_NONE) {
+    scr_async_gen_finish_active(g, true);
+  } else if (g->state != SCR_GEN_AWAITING) {
+    scr_async_gen_finish_active(g, false);
+  }
+  scr_async_gen_start_queued_in_own(g);
+}
+
+static void scr_async_gen_awaited_return_drop(void *ctx) { scr_gen_release(ctx); }
+
+static const ScrPromiseReaction scr_async_gen_await_reaction = {
+    scr_async_gen_awaited_return, scr_async_gen_awaited_return_drop};
+
+/* Awaits a return() request's parked argument when it is a promise or a
+ * thenable, in place of the one turn the plain path spends on it: true means
+ * the argument's reaction owns the request now. */
+static bool scr_async_gen_await_return(ScrGen *g) {
+  const int arm = scr_async_gen_await_arm(&g->ret);
+  if (arm == SCR_AG_AWAIT_NONE) return false;
+  ScrPromise *awaitable;
+  if (arm == SCR_AG_AWAIT_PROMISE) {
+    awaitable = scr_promise_retain((ScrPromise *)g->ret.payload);
+  } else {
+    if (scr_async_gen_dyn_await == NULL) return false;
+    awaitable = scr_async_gen_dyn_await->promise((ScrDyn *)g->ret.payload);
+    if (awaitable == NULL) return false; /* a plain dynamic value */
+  }
+  if (g->state == SCR_GEN_SUSPENDED) scr_async_gen_capture_return_ctx(g);
+  scr_gen_retain(g); /* the reaction's reference; the request owns its own */
+  scr_promise_react(awaitable, &scr_async_gen_await_reaction, g);
+  scr_promise_release(awaitable);
+  return true;
+}
+
 static void scr_async_gen_run_active(ScrGen *g, ScrAsyncGenRequest *req) {
   const bool was_done = g->state == SCR_GEN_DONE;
   if (req->mode == SCR_AG_NEXT) {
@@ -10113,6 +10265,9 @@ static void scr_async_gen_run_active(ScrGen *g, ScrAsyncGenRequest *req) {
     scr_gen_slot_reset(&g->ret);
     g->ret = req->arg;
     memset(&req->arg, 0, sizeof req->arg);
+    /* A promise or thenable return value is awaited before anything else
+     * runs on this request. */
+    if (scr_async_gen_await_return(g)) return;
     if (g->state == SCR_GEN_SUSPENDED) {
       /* At a yield, AsyncGeneratorYield awaits the return value before
        * the body resumes, so finally blocks run one turn later. */

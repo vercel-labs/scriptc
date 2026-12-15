@@ -207,6 +207,23 @@ static void console_trace_refuses_a_formatter(void) {
   restore_default();
 }
 
+/* A frame that names itself instead of holding a line formats as the line it
+ * stands for, and a frame without a name prints the bare file
+ * (scr_stack_enter_named). */
+static void named_frames_format_like_their_line(void) {
+  ScrStackFrame module;
+  ScrStackFrame named;
+  scr_stack_enter_named(&module, NULL, "app.py");
+  scr_stack_enter_named(&named, "run", "app.py");
+  ScrStr *stack = scr_stack_capture();
+  const char *expected = "\n    at run (app.py)\n    at app.py";
+  assert(stack != NULL);
+  assert(stack->len == strlen(expected) && memcmp(stack->data, expected, stack->len) == 0);
+  scr_str_release(stack);
+  scr_stack_leave(&named);
+  scr_stack_leave(&module);
+}
+
 int main(void) {
   scr_init();
   scr_lib_init(0, NULL);
@@ -216,6 +233,7 @@ int main(void) {
   formatted_stack_ignores_a_later_formatter();
   assigned_stack_ignores_a_formatter();
   console_trace_refuses_a_formatter();
+  named_frames_format_like_their_line();
   assert(!scr_exc_pending());
   puts("Error.prepareStackTrace formatters are refused at every stack format point");
 }

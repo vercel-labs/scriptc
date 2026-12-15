@@ -60,6 +60,21 @@ int main(void) {
   check("structured fields", scr_traceback_capture(), one, 1);
   scr_stack_leave(&structured);
 
+  /* A release frame names itself instead of holding a line: the fields are
+   * its function name and file, with no position (scr_stack_enter_named). */
+  ScrStackFrame named;
+  scr_stack_enter_named(&named, "run", "app.py");
+  const char *named_fields[] = {"run", "app.py", "0", "0"};
+  check("named frame", scr_traceback_capture(), named_fields, 1);
+  scr_stack_leave(&named);
+
+  /* A module's top-level code has no name, so its line prints the file. */
+  ScrStackFrame module_frame;
+  scr_stack_enter_named(&module_frame, NULL, "app.py");
+  const char *module_fields[] = {"", "app.py", "0", "0"};
+  check("named frame without a name", scr_traceback_capture(), module_fields, 1);
+  scr_stack_leave(&module_frame);
+
   ScrStackFrame empty_frame;
   scr_stack_enter(&empty_frame, "");
   const char *bare[] = {"", "", "0", "0"};

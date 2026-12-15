@@ -746,14 +746,30 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
     !emitter.unframedFunctions.has(fn.name)
   ) {
     B.entryAllocas.push(`%source_frame = alloca { ptr, ptr, ptr, ptr, i32, i32 }`);
-    // Until its first statement runs, a positioned frame names the function
-    // itself (the stack guard's RangeError is raised there).
-    const frame = emitter.cstr(
-      positions?.textAt(fn.loc) ??
-        (fn.sourceName === undefined
-          ? `    at ${emitter.emittedSourceFile(fn.loc.file)}`
-          : frameText(fn.sourceName, emitter.emittedSourceFile(fn.loc.file))),
-    );
+    const sourceFile = emitter.emittedSourceFile(fn.loc.file);
+    // A frame that records no positions names itself with the interned name
+    // and file its line is built from (`    at name (file)`, frame-positions.ts)
+    // instead of holding a string of its own: the file path in that line
+    // repeats what the module keeps once per source file. The runtime builds
+    // the line when it formats a stack (scr_stack_enter_named).
+    const namedFrame = positions === null && emitter.namedFrame(fn);
+    let frame = "";
+    let frameName = "";
+    let frameFile = "";
+    if (namedFrame) {
+      frameName = fn.sourceName === undefined ? "null" : emitter.cstr(fn.sourceName);
+      frameFile = emitter.cstr(sourceFile);
+    } else {
+      // Until its first statement runs, a positioned frame names the function
+      // itself (the stack guard's RangeError is raised there).
+      const text = positions?.textAt(fn.loc);
+      frame = emitter.cstr(
+        text ??
+          (fn.sourceName === undefined
+            ? `    at ${sourceFile}`
+            : frameText(fn.sourceName, sourceFile)),
+      );
+    }
     if (
       B.excCellInvariant &&
       emitter.mod.lib === undefined &&
@@ -773,12 +789,12 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
       B.line(`%source_frame.previous = load ptr, ptr %source_frame.chain`);
       B.line(`store ptr %source_frame.previous, ptr %source_frame`);
       B.line(`%source_frame.text = getelementptr inbounds i8, ptr %source_frame, i64 8`);
-      B.line(`store ptr ${frame}, ptr %source_frame.text`);
+      B.line(`store ptr ${namedFrame ? "null" : frame}, ptr %source_frame.text`);
       // No call/throw site runs yet: the frame holds its constant line.
       B.line(`%source_frame.fn = getelementptr inbounds i8, ptr %source_frame, i64 16`);
-      B.line(`store ptr null, ptr %source_frame.fn`);
+      B.line(`store ptr ${namedFrame ? frameName : "null"}, ptr %source_frame.fn`);
       B.line(`%source_frame.script = getelementptr inbounds i8, ptr %source_frame, i64 24`);
-      B.line(`store ptr null, ptr %source_frame.script`);
+      B.line(`store ptr ${namedFrame ? frameFile : "null"}, ptr %source_frame.script`);
       B.line(`%source_frame.line = getelementptr inbounds i8, ptr %source_frame, i64 32`);
       B.line(`store i32 0, ptr %source_frame.line`);
       B.line(`%source_frame.column = getelementptr inbounds i8, ptr %source_frame, i64 36`);
@@ -786,9 +802,16 @@ export function emitFunction(emitter: LlEmitter, fn: IrFunction): string {
       B.line(`store ptr %source_frame, ptr %source_frame.chain`);
       B.returnEpilogue = `store ptr %source_frame.previous, ptr %source_frame.chain`;
     } else {
-      emitter.declare(`declare void @scr_stack_enter(ptr, ptr)`);
       emitter.declare(`declare void @scr_stack_leave(ptr)`);
-      B.line(`call void @scr_stack_enter(ptr %source_frame, ptr ${frame})`);
+      if (namedFrame) {
+        emitter.declare(`declare void @scr_stack_enter_named(ptr, ptr, ptr)`);
+        B.line(
+          `call void @scr_stack_enter_named(ptr %source_frame, ptr ${frameName}, ptr ${frameFile})`,
+        );
+      } else {
+        emitter.declare(`declare void @scr_stack_enter(ptr, ptr)`);
+        B.line(`call void @scr_stack_enter(ptr %source_frame, ptr ${frame})`);
+      }
       B.returnEpilogue = `call void @scr_stack_leave(ptr %source_frame)`;
     }
     emitter.framePositions = positions;

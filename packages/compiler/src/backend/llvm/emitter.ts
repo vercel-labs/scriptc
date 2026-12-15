@@ -4461,6 +4461,15 @@ export class LlEmitter {
     };
   }
 
+  /** Whether `fn`'s frame names itself by its interned function name and file
+   * (scr_stack_enter_named) instead of holding a preformatted line: every
+   * frame without positions does, except the functions
+   * `Error.captureStackTrace` names, which the runtime finds by their text
+   * (frameAnchors). */
+  namedFrame(fn: IrFunction): boolean {
+    return this.framePositionsOf(fn) === null && !this.frameAnchors.has(fn.name);
+  }
+
   /** The positions `fn`'s frame takes, or null when its frame (if it has
    * one) holds one constant line: builds without debug sources, the
    * functions `Error.captureStackTrace` names, and the constructors that

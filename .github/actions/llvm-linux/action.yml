@@ -1,13 +1,28 @@
 name: Pinned Linux LLVM
-description: Reuse the pinned LLVM development distribution across CI jobs
+description: Reuse the pinned LLVM distribution across CI jobs
+inputs:
+  parts:
+    description: >-
+      "tools" restores only what compiles and links programs (bin, the clang runtimes under lib/clang and the
+      shared libraries); "dev" restores the full development distribution, cmake files and static libraries
+      included, which native builds need.
+    required: false
+    default: dev
 runs:
   using: composite
   steps:
     - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-      id: llvm
+      id: tools
+      if: inputs.parts == 'tools'
       with:
         path: ${{ runner.temp }}/llvm-22.1.8
         # The pin file is part of the key, so a cache never outlives the digest its archive was checked against.
+        key: llvm-22.1.8-linux-x64-tools-${{ hashFiles('scripts/toolchain.sha256') }}
+    - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      id: dev
+      if: ${{ inputs.parts != 'tools' || steps.tools.outputs.cache-hit != 'true' }}
+      with:
+        path: ${{ runner.temp }}/llvm-22.1.8
         key: llvm-22.1.8-linux-x64-${{ hashFiles('scripts/toolchain.sha256') }}
     - name: Install LLVM system libraries
       shell: bash
@@ -17,7 +32,7 @@ runs:
           sudo apt-get install --yes g++ zlib1g-dev libzstd-dev
         fi
     - name: Download LLVM
-      if: steps.llvm.outputs.cache-hit != 'true'
+      if: ${{ steps.tools.outputs.cache-hit != 'true' && steps.dev.outputs.cache-hit != 'true' }}
       shell: bash
       run: |
         curl -fL --connect-timeout 20 --max-time 300 --speed-limit 102400 --speed-time 30 \
@@ -26,6 +41,17 @@ runs:
         sh scripts/verify-toolchain.sh "$RUNNER_TEMP/llvm.tar.xz" LLVM-22.1.8-Linux-X64.tar.xz
         tar -xJf "$RUNNER_TEMP/llvm.tar.xz" -C "$RUNNER_TEMP"
         mv "$RUNNER_TEMP/LLVM-22.1.8-Linux-X64" "$RUNNER_TEMP/llvm-22.1.8"
+    # A tools cache hit is already the subset. A tools job that took the dev cache (or downloaded) keeps only the
+    # binaries, clang's runtimes and the shared libraries, and publishes that subset under the tools key.
+    - name: Keep the tools subset
+      if: ${{ inputs.parts == 'tools' && steps.tools.outputs.cache-hit != 'true' }}
+      shell: bash
+      run: |
+        root="$RUNNER_TEMP/llvm-22.1.8"
+        find "$root/lib" -maxdepth 1 -type f \( -name '*.a' -o -name '*.la' \) -delete
+        find "$root" -maxdepth 1 -mindepth 1 ! -name bin ! -name lib ! -name libexec -exec rm -rf {} +
+        find "$root/lib" -maxdepth 1 -mindepth 1 ! -name clang ! -name 'libLLVM*' ! -name 'libclang*' \
+          ! -name 'libLTO*' ! -name 'liblld*' ! -name 'libunwind*' ! -name 'libc++*' -exec rm -rf {} +
     - name: Select LLVM
       shell: bash
       run: |
@@ -34,7 +60,12 @@ runs:
         echo "$RUNNER_TEMP/llvm-22.1.8/bin" >> "$GITHUB_PATH"
     # Publish setup work before the long tests, including when a later test fails.
     - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-      if: steps.llvm.outputs.cache-hit != 'true'
+      if: ${{ inputs.parts == 'tools' && steps.tools.outputs.cache-hit != 'true' }}
       with:
         path: ${{ runner.temp }}/llvm-22.1.8
-        key: ${{ steps.llvm.outputs.cache-primary-key }}
+        key: llvm-22.1.8-linux-x64-tools-${{ hashFiles('scripts/toolchain.sha256') }}
+    - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      if: ${{ inputs.parts != 'tools' && steps.dev.outputs.cache-hit != 'true' }}
+      with:
+        path: ${{ runner.temp }}/llvm-22.1.8
+        key: ${{ steps.dev.outputs.cache-primary-key }}

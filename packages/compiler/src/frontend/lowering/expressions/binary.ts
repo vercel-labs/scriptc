@@ -2026,7 +2026,16 @@ function lowerOptionalStringCompare(
   if (rightOptional === null && right.type.kind !== "string") return null;
   const stmts: IrStmt[] = [];
   const stable = (value: IrExpr): IrExpr => {
-    if (value.kind === "varRef" || value.kind === "strLit") return value;
+    /* A literal cannot change and runs no code; every other operand is
+     * evaluated into a hidden local here, in source order, because the other
+     * operand may write a variable this one reads. */
+    if (
+      value.kind === "strLit" ||
+      value.kind === "numLit" ||
+      value.kind === "boolLit" ||
+      value.kind === "unitLit"
+    )
+      return value;
     const local = lowerer.declareHiddenLocal("%compareOperand", value.type);
     stmts.push({ kind: "varDecl", localId: local.id, init: value, loc });
     return varRef(local.id, value.type, loc);

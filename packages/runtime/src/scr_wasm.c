@@ -1994,6 +1994,22 @@ ScrDyn *scr_wasm_promising(ScrDyn *fn) {
 
 /* ── imported functions ──────────────────────────────────────────────── */
 
+#ifdef SCR_WASM_JSPI
+/* The await of a suspending import's answer. Resolution reads the answer's
+ * `then` once, so a getter runs once as in Node, adopting a thenable or
+ * fulfilling at once for any other value; the caller resumes after the one
+ * microtask turn either way. A rejection, including one this read throws,
+ * is left pending for the trap below to carry out. */
+static ScrDyn *scr_wasm_await_suspending(ScrDyn *v) {
+  if (v->kind == SCR_DYN_PROMISE) return scr_await_dyn(v->v.promise);
+  ScrPromise *adopted = scr_promise_new();
+  scr_dyn_promise_resolve_with(adopted, v);
+  ScrDyn *fulfilled = scr_await_dyn(adopted);
+  scr_promise_release(adopted);
+  return fulfilled;
+}
+#endif
+
 /* Calls JavaScript for an import, or returns the results of a suspending
  * one. The import is called with `this` undefined, its arguments converted
  * from slots, and its answer converted back (the fulfilled value for a
@@ -2048,10 +2064,11 @@ void scr_wasm_import_call(void *hostp, int32_t index, const uint64_t *args, uint
         scr_dyn_release(res);
         res = NULL;
       } else {
-        /* The suspending import's promise: parks the fiber until it settles,
-         * or takes the one microtask turn a plain value's await takes. A
-         * rejection is left pending for the trap below to carry out. */
-        ScrDyn *fulfilled = scr_await_dyn_value(res);
+        /* The suspending import's answer: parks the fiber until its promise
+         * settles (a thenable is adopted), or takes the one microtask turn a
+         * plain value's await takes. A rejection is left pending for the
+         * trap below to carry out. */
+        ScrDyn *fulfilled = scr_wasm_await_suspending(res);
         scr_dyn_release(res);
         res = fulfilled;
       }

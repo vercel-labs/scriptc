@@ -277,7 +277,7 @@ bool scr_dyn_handle_class_receiver(ScrDynHandleTag klass_tag, ScrDyn *self, ScrD
     return true;
   }
   if (scr_dyn_handle_shares_methods(tag, klass_tag)) {
-    *out = scr_dyn_new_handle(self->v.handle.ptr, klass_tag);
+    *out = scr_dyn_retain(self);
     return true;
   }
   return false;

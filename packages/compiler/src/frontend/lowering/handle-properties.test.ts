@@ -687,6 +687,58 @@ console.log(Object.keys(ecdh).length);
   });
 });
 
+test("an own-name walk of a union of crypto handle classes installs the handle property table", async () => {
+  const mod = await compileIr(
+    `import * as crypto from "node:crypto";
+const dh = crypto.createDiffieHellman(512);
+const group = crypto.getDiffieHellman("modp5");
+function keys(value: typeof dh | typeof group): number {
+  return Reflect.ownKeys(value).length + Object.getOwnPropertyNames(value).length;
+}
+console.log(keys(dh), keys(group));
+`,
+    "ts",
+  );
+  expect(installOf(mod)).toMatchObject({
+    kind: "exprStmt",
+    expr: { kind: "libCall", fn: "handle.propsInstall", args: [{ kind: "numLit", value: 0 }] },
+  });
+});
+
+test("a member write on a union of crypto handle classes installs the handle property table", async () => {
+  const mod = await compileIr(
+    `import * as crypto from "node:crypto";
+const dh = crypto.createDiffieHellman(512);
+const ecdh = crypto.createECDH("prime256v1");
+function rebind(value: typeof dh | typeof ecdh): void {
+  value.generateKeys = value.generateKeys;
+}
+rebind(dh);
+rebind(ecdh);
+console.log(dh.getPrime().length, ecdh.getPublicKey().length);
+`,
+    "ts",
+  );
+  expect(installOf(mod)).toMatchObject({
+    kind: "exprStmt",
+    expr: { kind: "libCall", fn: "handle.propsInstall", args: [{ kind: "numLit", value: 0 }] },
+  });
+});
+
+test("an own-name walk of a union outside the crypto classes installs nothing", async () => {
+  const mod = await compileIr(
+    `import * as crypto from "node:crypto";
+const dh = crypto.createDiffieHellman(512);
+function keys(value: Map<string, number> | Set<number>): number {
+  return Reflect.ownKeys(value).length;
+}
+console.log(keys(new Map()), keys(new Set()), dh.getPrime().length);
+`,
+    "ts",
+  );
+  expect(installOf(mod)).not.toMatchObject({ expr: { fn: "handle.propsInstall" } });
+});
+
 test("a bracket-spelled own-name walk of a typed crypto handle installs the handle property table", async () => {
   const mod = await compileIr(
     `"use strict";

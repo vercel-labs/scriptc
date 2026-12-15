@@ -7166,7 +7166,26 @@ ScrStream *scr_stream_add_abort_signal(ScrStream *s, ScrDyn *signal, bool from_o
  * 'end' and 'error' listeners on the input, registered in that order like
  * Node's constructor ('error' first there; it is never observable before
  * the others), removed again when the interface closes, and prompt
- * writes to the output. The input resumes at creation (input.resume()). */
+ * writes to the output. The input resumes at creation (input.resume()).
+ *
+ * The bridge's targets live in scr_readline.c (the events unit) and its
+ * keypress arm in scr_readline_tty.c (linked with the regex unit), and this
+ * unit must not reference either: a program using streams alone links it
+ * without them. Those units install their entry points here at startup, and
+ * a program that links neither leaves the pointers NULL — no lowering site
+ * reaches the bridge without the readline unit. */
+
+void (*scr_stream_rl_input_bytes_hook)(double id, ScrBytes *chunk) = NULL;
+void (*scr_stream_rl_input_str_hook)(double id, ScrStr *str) = NULL;
+void (*scr_stream_rl_input_end_hook)(double id) = NULL;
+void (*scr_stream_rl_input_error_hook)(double id, ScrError *err) = NULL;
+double (*scr_stream_rl_open_hook)(const ScrRlIo *io, void *in, void *out, bool out_stdout,
+                                  double crlf_delay, ScrStr *prompt, ScrDyn *signal,
+                                  ScrAbortAddFn add) = NULL;
+double (*scr_stream_rl_ui_open_hook)(const ScrRlIo *io, void *out, double fd, bool auto_commit) =
+    NULL;
+void (*scr_stream_rl_keypress_hook)(const ScrRlIo *io, void *stream, double iface, double timeout) =
+    NULL;
 
 typedef struct ScrRlHook {
   ScrStream *s; /* borrowed: the interface holds the stream */
@@ -7184,14 +7203,19 @@ static void scr_stream_rl_data(ScrClosure *cb, void *b, void *str, void *value) 
     scr_stream_value_consumer_fence("readline");
     return;
   }
-  if (b != NULL) scr_rl_input_bytes(scr_stream_rl_id(cb), (ScrBytes *)b);
-  else if (str != NULL) scr_rl_input_str(scr_stream_rl_id(cb), (ScrStr *)str);
+  if (b != NULL) {
+    if (scr_stream_rl_input_bytes_hook) scr_stream_rl_input_bytes_hook(scr_stream_rl_id(cb), (ScrBytes *)b);
+  } else if (str != NULL) {
+    if (scr_stream_rl_input_str_hook) scr_stream_rl_input_str_hook(scr_stream_rl_id(cb), (ScrStr *)str);
+  }
 }
 
-static void scr_stream_rl_end(ScrClosure *cb) { scr_rl_input_end(scr_stream_rl_id(cb)); }
+static void scr_stream_rl_end(ScrClosure *cb) {
+  if (scr_stream_rl_input_end_hook) scr_stream_rl_input_end_hook(scr_stream_rl_id(cb));
+}
 
 static void scr_stream_rl_error(ScrClosure *cb, void *err) {
-  scr_rl_input_error(scr_stream_rl_id(cb), (ScrError *)err);
+  if (scr_stream_rl_input_error_hook) scr_stream_rl_input_error_hook(scr_stream_rl_id(cb), (ScrError *)err);
 }
 
 static ScrClosure *scr_stream_rl_listener(void *fn, double id) {
@@ -7343,7 +7367,7 @@ static const ScrRlIo scr_stream_rl_io = {
 
 /* readline.emitKeypressEvents(stream, interface) */
 void scr_stream_rl_keypress_events(ScrStream *s, double iface, double timeout) {
-  scr_rl_keypress_events(&scr_stream_rl_io, s, iface, timeout);
+  if (scr_stream_rl_keypress_hook) scr_stream_rl_keypress_hook(&scr_stream_rl_io, s, iface, timeout);
 }
 
 static void scr_stream_rl_hooks_free(void) {
@@ -7393,9 +7417,10 @@ ScrStream *scr_stream_rl_from_dyn(const ScrDyn *value, bool output) {
 
 double scr_stream_rl_open(ScrStream *in, ScrStream *out, bool out_stdout, double crlf_delay,
                           ScrStr *prompt, ScrDyn *signal, ScrAbortAddFn add) {
-  double id = scr_rl_open(&scr_stream_rl_io, in ? scr_stream_retain(in) : NULL,
-                          out ? scr_stream_retain(out) : NULL, out_stdout, crlf_delay, prompt,
-                          signal, add);
+  if (scr_stream_rl_open_hook == NULL) return 0;
+  double id = scr_stream_rl_open_hook(&scr_stream_rl_io, in ? scr_stream_retain(in) : NULL,
+                                      out ? scr_stream_retain(out) : NULL, out_stdout, crlf_delay,
+                                      prompt, signal, add);
   if (in == NULL) return id;
   scr_stream_rl_atexit_once();
   ScrRlHook *h = calloc(1, sizeof *h);
@@ -7428,8 +7453,10 @@ double scr_stream_rl_ui_open(ScrStream *out, bool auto_commit) {
     scr_throw_error_msg_code(SCR_ERR_TYPE, m, (size_t)n, "ERR_INVALID_ARG_TYPE");
     return 0;
   }
-  return scr_rl_ui_open(&scr_stream_rl_io, scr_stream_retain(out), 0, auto_commit);
+  if (scr_stream_rl_ui_open_hook == NULL) return 0;
+  return scr_stream_rl_ui_open_hook(&scr_stream_rl_io, scr_stream_retain(out), 0, auto_commit);
 }
+
 
 /* ── finished(stream, options) (lib/internal/streams/end-of-stream.js) ──
  * The options form registers Node's own listeners on the stream — 'end',

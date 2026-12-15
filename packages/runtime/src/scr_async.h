@@ -640,6 +640,11 @@ extern SCR_TL void (*scr_warning_leak_hook)(ScrDyn *type, double count, ScrDyn *
  * hint follows only the first warning report of the process, whichever
  * unit prints it (scr_lib.c). */
 extern SCR_TL bool scr_warning_trace_hint_shown;
+/* True while a queued warning is delivered (scr_async.c's string tick;
+ * scr_lib.c). Node queues a warning's 'warning' event before it runs, so a
+ * process.emitWarning replacement installed after the queue does not see
+ * that warning. */
+extern SCR_TL bool scr_warning_queued_delivery;
 /* process.noDeprecation (0), process.throwDeprecation (1),
  * process.traceDeprecation (2) and process.traceProcessWarnings (3): the
  * stored value (+1; undefined until assigned), the assignment (borrowed),
@@ -658,6 +663,16 @@ void scr_warning_emit_deferred(ScrDyn *warning);
  * constructor) is undefined (DEP0203). */
 void scr_warning_emit_deferred_undefined_ctor(ScrDyn *warning);
 ScrDyn *scr_warning_new(ScrStr *message, const char *type, const ScrStr *code);
+/* The same report for a unit linked without scr_async_dyn.c: queues
+ * process.emitWarning(message, { type }) on the next tick; `message` moves
+ * in. The 'warning' listeners run when the process-warning unit is linked,
+ * otherwise the default report prints it. */
+void scr_warning_emit_string_next_tick(const char *type, ScrStr *message);
+/* Non-NULL while a process.emitWarning replacement is installed: given a
+ * runtime warning's type and message (+1), it calls the program's function
+ * synchronously and answers true (the message is consumed), or answers false
+ * to leave the default next-tick emission. */
+extern bool (*scr_warning_emit_sync_hook)(const char *type, ScrStr *message);
 /* The promise-or-absent await's unit arm: one microtask hop, like JS's
  * await of any non-thenable (and like awaiting a settled promise). */
 void scr_await_hop(void);

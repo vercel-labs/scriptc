@@ -111865,6 +111865,7 @@
           "tests/corpus/util-deep-equal-buffers.ts",
           "tests/corpus/util-deep-equal-builtins.ts",
           "tests/corpus/util-deep-equal-classes.ts",
+          "tests/corpus/util-deep-equal-constructor-tag.cjs",
           "tests/corpus/util-deep-equal-detached-buffers.cjs",
           "tests/corpus/util-deep-equal-errors.ts",
           "tests/corpus/util-deprecated-helper-edges.ts",
@@ -111891,6 +111892,7 @@
           "tests/corpus/util-promisify-custom.ts",
           "tests/corpus/util-set-trace-sigint-args.cjs",
           "tests/corpus/util-set-trace-sigint.ts",
+          "tests/corpus/util-style-text-custom-streams.ts",
           "tests/corpus/util-system-errors.ts",
           "tests/corpus/util-text-codecs.ts",
           "tests/corpus/util-timing-function-shape.ts",
@@ -113641,7 +113643,8 @@
           "tests/corpus/util-deep-equal-errors.ts",
           "tests/corpus/util-deep-equal-buffers.ts",
           "tests/corpus/util-deep-equal-accessors.ts",
-          "tests/corpus/util-deep-equal-detached-buffers.cjs"
+          "tests/corpus/util-deep-equal-detached-buffers.cjs",
+          "tests/corpus/util-deep-equal-constructor-tag.cjs"
         ]
       },
       "anchorSource": "exact"
@@ -113919,7 +113922,8 @@
           "tests/corpus/node24-style-text-environment.js",
           "tests/corpus/node24-style-text.cjs",
           "tests/fixtures/node-types/style-text.ts",
-          "tests/corpus/util-ansi-text.ts"
+          "tests/corpus/util-ansi-text.ts",
+          "tests/corpus/util-style-text-custom-streams.ts"
         ]
       },
       "anchorSource": "exact"

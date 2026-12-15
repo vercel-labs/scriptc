@@ -2565,7 +2565,10 @@ static void scr_emit_warning_replaced(ScrStr *message, ScrStr *type, ScrStr *cod
  * Borrows message. */
 static void scr_emit_warning_impl(const char *name, const char *code, ScrStr *message) {
 #ifdef SCR_WARNING_REPLACE
-  if (scr_emit_warning_override != NULL) {
+  /* A warning queued while the property held Node's own function keeps its
+   * 'warning' event and report even when a replacement is installed before
+   * the tick runs. */
+  if (scr_emit_warning_override != NULL && !scr_warning_queued_delivery) {
     ScrStr *type_text = scr_str_new(name ? name : "Warning", strlen(name ? name : "Warning"));
     ScrStr *code_text = code ? scr_str_new(code, strlen(code)) : NULL;
     scr_emit_warning_replaced(message, type_text, code_text, false);

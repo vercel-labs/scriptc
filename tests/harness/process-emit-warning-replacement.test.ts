@@ -44,7 +44,29 @@ process.emitWarning("plain", "CustomWarning");
 console.log("sync done");
 `;
 
-async function nativeOf(name: string, source: string): Promise<string> {
+// The warning is queued while process.emitWarning still holds Node's own
+// function; replacing the property afterwards must not intercept it.
+const queuedThenReplaced = `"use strict";
+setTimeout(() => {}, 2 ** 31);
+process.emitWarning = function (message) {
+  console.log("replacement", String(message).split("\\n")[0]);
+};
+process.on("warning", (w) => console.log("event", w.name));
+process.on("exit", () => console.log("exit"));
+`;
+
+// NODE_NO_WARNINGS=1 leaves out the default report; the timer's warning is
+// queued either way.
+const silencedReport = `"use strict";
+setTimeout(() => {}, 2 ** 31);
+console.log("done");
+`;
+
+async function runNative(
+  name: string,
+  source: string,
+  env?: NodeJS.ProcessEnv,
+): Promise<{ stdout: string; stderr: string }> {
   const file = join(dir, `${name}.js`);
   writeFileSync(file, source);
   const result = await compile(file, {
@@ -58,15 +80,25 @@ async function nativeOf(name: string, source: string): Promise<string> {
         .map((d: { code: string; message: string }) => `${d.code}: ${d.message}`)
         .join("\n"),
     );
-  const native = await execFileAsync(result.binaryPath, [], { cwd: dir, encoding: "utf8" });
-  return native.stdout;
+  return await execFileAsync(result.binaryPath, [], { cwd: dir, encoding: "utf8", env });
 }
 
-async function nodeOf(name: string, source: string): Promise<string> {
+async function runNode(
+  name: string,
+  source: string,
+  env?: NodeJS.ProcessEnv,
+): Promise<{ stdout: string; stderr: string }> {
   const file = join(dir, `${name}.js`);
   writeFileSync(file, source);
-  const node = await execFileAsync(process.execPath, [file], { cwd: dir, encoding: "utf8" });
-  return node.stdout;
+  return await execFileAsync(process.execPath, [file], { cwd: dir, encoding: "utf8", env });
+}
+
+async function nativeOf(name: string, source: string, env?: NodeJS.ProcessEnv): Promise<string> {
+  return (await runNative(name, source, env)).stdout;
+}
+
+async function nodeOf(name: string, source: string, env?: NodeJS.ProcessEnv): Promise<string> {
+  return (await runNode(name, source, env)).stdout;
 }
 
 describe("a replaced process.emitWarning runs synchronously", () => {
@@ -87,6 +119,22 @@ describe("a replaced process.emitWarning runs synchronously", () => {
     const node = await nodeOf("default", deferredDefault);
     expect(node).toBe("sync done\nevent CustomWarning\n");
     expect(await nativeOf("default", deferredDefault)).toBe(node);
+  }, 300_000);
+
+  test("a replacement installed after the warning was queued does not intercept it", async () => {
+    const node = await nodeOf("queued", queuedThenReplaced);
+    expect(node).toBe("event TimeoutOverflowWarning\nexit\n");
+    expect(await nativeOf("queued", queuedThenReplaced)).toBe(node);
+  }, 300_000);
+
+  test("NODE_NO_WARNINGS=1 leaves out the default report", async () => {
+    const env = { ...process.env, NODE_NO_WARNINGS: "1" };
+    const node = await runNode("silenced", silencedReport, env);
+    expect(node.stdout).toBe("done\n");
+    expect(node.stderr).toBe("");
+    const native = await runNative("silenced", silencedReport, env);
+    expect(native.stdout).toBe(node.stdout);
+    expect(native.stderr).toBe("");
   }, 300_000);
 
   afterAll(() => {

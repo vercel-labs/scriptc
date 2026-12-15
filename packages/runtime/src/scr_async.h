@@ -592,6 +592,11 @@ extern SCR_TL void (*scr_warning_leak_hook)(ScrDyn *type, double count, ScrDyn *
  * hint follows only the first warning report of the process, whichever
  * unit prints it (scr_lib.c). */
 extern SCR_TL bool scr_warning_trace_hint_shown;
+/* True while a queued warning is delivered (scr_async.c's string tick;
+ * scr_lib.c). Node queues a warning's 'warning' event before it runs, so a
+ * process.emitWarning replacement installed after the queue does not see
+ * that warning. */
+extern SCR_TL bool scr_warning_queued_delivery;
 /* process.noDeprecation (0), process.throwDeprecation (1),
  * process.traceDeprecation (2) and process.traceProcessWarnings (3): the
  * stored value (+1; undefined until assigned), the assignment (borrowed),

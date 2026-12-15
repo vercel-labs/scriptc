@@ -3379,6 +3379,11 @@ SCR_TL void (*scr_process_exit_hook)(double code) = NULL;
 SCR_TL void (*scr_warning_emit_hook)(const char *name, const char *code, ScrStr *message) = NULL;
 SCR_TL void (*scr_warning_leak_hook)(ScrDyn *type, double count, ScrDyn *emitter, ScrStr *message) = NULL;
 SCR_TL bool scr_warning_trace_hint_shown = false;
+/* True while a queued warning is delivered (scr_async.c's string tick):
+ * Node's doEmitWarning emits the 'warning' event for a warning queued before
+ * a process.emitWarning replacement was installed, so the replacement skips
+ * that delivery. */
+SCR_TL bool scr_warning_queued_delivery = false;
 SCR_TL void (*scr_stdin_destroy_hook)(void) = NULL;
 
 /* The promise inspect reader (scr_async_dyn.c installs it when it boxes a

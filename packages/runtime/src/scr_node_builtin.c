@@ -577,8 +577,82 @@ static void scr_navigator_refuse(const char *what) {
 
 static bool scr_navigator_alpha(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
 static bool scr_navigator_digit(char c) { return c >= '0' && c <= '9'; }
+static bool scr_navigator_alnum(char c) { return scr_navigator_alpha(c) || scr_navigator_digit(c); }
 static char scr_navigator_lower(char c) { return c >= 'A' && c <= 'Z' ? (char)(c + 32) : c; }
 static char scr_navigator_upper(char c) { return c >= 'a' && c <= 'z' ? (char)(c - 32) : c; }
+
+static bool scr_navigator_alpha_span(const char *text, size_t len) {
+  if (len == 0) return false;
+  for (size_t i = 0; i < len; i++)
+    if (!scr_navigator_alpha(text[i])) return false;
+  return true;
+}
+
+static bool scr_navigator_digit_span(const char *text, size_t len) {
+  for (size_t i = 0; i < len; i++)
+    if (!scr_navigator_digit(text[i])) return false;
+  return true;
+}
+
+static bool scr_navigator_alnum_span(const char *text, size_t len) {
+  for (size_t i = 0; i < len; i++)
+    if (!scr_navigator_alnum(text[i])) return false;
+  return true;
+}
+
+static bool scr_navigator_script_span(const char *text, size_t len) {
+  return len == 4 && scr_navigator_alpha_span(text, len);
+}
+
+static bool scr_navigator_region_span(const char *text, size_t len) {
+  if (len == 2) return scr_navigator_alpha_span(text, len);
+  return len == 3 && scr_navigator_digit_span(text, len);
+}
+
+static bool scr_navigator_variant_span(const char *text, size_t len) {
+  if (len == 4) return scr_navigator_digit(text[0]) && scr_navigator_alnum_span(text, len);
+  return len >= 5 && len <= 8 && scr_navigator_alnum_span(text, len);
+}
+
+static bool scr_navigator_private_span(const char *text, size_t len) {
+  return len >= 1 && len <= 4 && scr_navigator_alnum_span(text, len);
+}
+
+static bool scr_navigator_word(const char *text, size_t len, const char *word) {
+  if (strlen(word) != len) return false;
+  for (size_t i = 0; i < len; i++)
+    if (scr_navigator_lower(text[i]) != word[i]) return false;
+  return true;
+}
+
+static void scr_navigator_lower_into(char *out, const char *text, size_t len) {
+  for (size_t i = 0; i < len; i++) out[i] = scr_navigator_lower(text[i]);
+}
+
+typedef enum {
+  SCR_NAVIGATOR_LANGUAGE,
+  SCR_NAVIGATOR_SCRIPT,
+  SCR_NAVIGATOR_REGION,
+  SCR_NAVIGATOR_VARIANT,
+} ScrNavigatorTagPart;
+
+typedef struct {
+  const char *text;
+  size_t len;
+  bool last;
+} ScrNavigatorTagSpan;
+
+static bool scr_navigator_tag_span(const char *base, size_t base_len, size_t *pos,
+                                   ScrNavigatorTagSpan *out) {
+  if (*pos > base_len) return false;
+  size_t len = 0;
+  while (*pos + len < base_len && base[*pos + len] != '_' && base[*pos + len] != '-') len++;
+  out->text = base + *pos;
+  out->len = len;
+  out->last = *pos + len == base_len;
+  *pos += len + 1;
+  return true;
+}
 
 /* The BCP 47 tag of the POSIX locale ID `id`, as ICU derives the default
  * locale: `language[_TERRITORY][.codeset][@modifier]`, the codeset
@@ -589,69 +663,132 @@ static char scr_navigator_upper(char c) { return c >= 'a' && c <= 'z' ? (char)(c
 static ScrStr *scr_navigator_tag(const char *id) {
   if (!id) return scr_str_new("en-US", 5);
   const char *end = id + strlen(id);
-  const char *at = strchr(id, '@');
-  const char *dot = strchr(id, '.');
-  const char *base_end = dot && (!at || dot < at) ? dot : at ? at : end;
-  const char *modifier = at ? at + 1 : NULL;
-  size_t base_len = (size_t)(base_end - id);
-  if (base_len == 0 && !modifier) return scr_str_new("und", 3);
-  if ((base_len == 1 && id[0] == 'C') || (base_len == 5 && memcmp(id, "POSIX", 5) == 0)) {
+  const char *at = strrchr(id, '@');
+  size_t base_len = (size_t)((at ? at : end) - id);
+  const char *dot = memchr(id, '.', base_len);
+  if (dot) base_len = (size_t)(dot - id);
+  const char *modifier = at && at[1] ? at + 1 : NULL;
+  if (scr_navigator_word(id, base_len, "c") || scr_navigator_word(id, base_len, "posix")) {
     if (modifier) return NULL;
     return scr_str_new("en-US", 5);
   }
-  const char *underscore = memchr(id, '_', base_len);
-  size_t lang_len = underscore ? (size_t)(underscore - id) : base_len;
-  const char *region = underscore ? underscore + 1 : NULL;
-  size_t region_len = region ? (size_t)(base_end - region) : 0;
-  if (region && memchr(region, '_', region_len)) {
-    /* en_US_POSIX is ICU's name for the C locale. */
-    if (lang_len == 2 && scr_navigator_lower(id[0]) == 'e' && scr_navigator_lower(id[1]) == 'n' &&
-        region_len == 8 && scr_navigator_upper(region[0]) == 'U' && scr_navigator_upper(region[1]) == 'S' &&
-        region[2] == '_') {
-      bool posix = true;
-      for (size_t i = 0; i < 5; i++) posix = posix && scr_navigator_upper(region[3 + i]) == "POSIX"[i];
-      if (posix && !modifier) return scr_str_new("en-US", 5);
-    }
-    return NULL;
-  }
-  for (size_t i = 0; i < lang_len; i++)
-    if (!scr_navigator_alpha(id[i])) return NULL;
-  if (lang_len == 1 || lang_len == 4 || lang_len > 8) return NULL;
   ScrJsonBuf tag;
   scr_jb_init(&tag);
-  char lang[9] = {0};
-  for (size_t i = 0; i < lang_len; i++) lang[i] = scr_navigator_lower(id[i]);
-  static const char *const replaced[][2] = {
-    {"in", "id"}, {"iw", "he"}, {"ji", "yi"}, {"jw", "jv"}, {"mo", "ro"},
-  };
-  const char *language = lang_len == 0 ? "und" : lang;
-  for (size_t i = 0; i < sizeof replaced / sizeof replaced[0]; i++)
-    if (!strcmp(lang, replaced[i][0])) language = replaced[i][1];
-  scr_jb_puts(&tag, language);
-  if (region_len > 0) {
-    bool alpha2 = region_len == 2 && scr_navigator_alpha(region[0]) && scr_navigator_alpha(region[1]);
-    bool digits3 = region_len == 3 && scr_navigator_digit(region[0]) && scr_navigator_digit(region[1]) &&
-                   scr_navigator_digit(region[2]);
-    if (!alpha2 && !digits3) {
-      scr_str_release(scr_jb_finish(&tag));
-      return NULL;
+  ScrNavigatorTagPart part = SCR_NAVIGATOR_LANGUAGE;
+  ScrNavigatorTagSpan span;
+  size_t pos = 0;
+  char language[9] = {0};
+  char variant[9] = {0};
+  char private_use[5] = {0};
+  size_t variant_len = 0;
+  size_t private_use_len = 0;
+  bool english = false;
+  bool united_states = false;
+  bool posix = false;
+  while (scr_navigator_tag_span(id, base_len, &pos, &span)) {
+    if (span.len == 0) {
+      if (part == SCR_NAVIGATOR_LANGUAGE) {
+        scr_jb_puts(&tag, "und");
+        part = SCR_NAVIGATOR_SCRIPT;
+        continue;
+      }
+      if (span.last) break;
+      goto refuse;
     }
-    scr_jb_putc(&tag, '-');
-    for (size_t i = 0; i < region_len; i++) scr_jb_putc(&tag, scr_navigator_upper(region[i]));
+    if (posix) goto refuse;
+    if (part == SCR_NAVIGATOR_LANGUAGE) {
+      if (span.len == 1) {
+        if (scr_navigator_word(span.text, 1, "x")) goto refuse;
+        scr_jb_puts(&tag, "und");
+        part = SCR_NAVIGATOR_SCRIPT;
+        continue;
+      }
+      if (span.len > 8 || !scr_navigator_alpha_span(span.text, span.len)) goto refuse;
+      static const char *const replaced[][2] = {
+        {"in", "id"}, {"iw", "he"}, {"ji", "yi"}, {"jw", "jv"}, {"mo", "ro"},
+      };
+      scr_navigator_lower_into(language, span.text, span.len);
+      const char *name = language;
+      for (size_t i = 0; i < sizeof replaced / sizeof replaced[0]; i++)
+        if (!strcmp(language, replaced[i][0])) name = replaced[i][1];
+      scr_jb_puts(&tag, name);
+      english = !strcmp(name, "en");
+      part = SCR_NAVIGATOR_SCRIPT;
+      continue;
+    }
+    if (part == SCR_NAVIGATOR_SCRIPT && scr_navigator_script_span(span.text, span.len)) {
+      scr_jb_putc(&tag, '-');
+      scr_jb_putc(&tag, scr_navigator_upper(span.text[0]));
+      for (size_t i = 1; i < span.len; i++) scr_jb_putc(&tag, scr_navigator_lower(span.text[i]));
+      part = SCR_NAVIGATOR_REGION;
+      continue;
+    }
+    if (part != SCR_NAVIGATOR_VARIANT && scr_navigator_region_span(span.text, span.len)) {
+      scr_jb_putc(&tag, '-');
+      for (size_t i = 0; i < span.len; i++)
+        scr_jb_putc(&tag, scr_navigator_digit(span.text[i]) ? span.text[i]
+                                                            : scr_navigator_upper(span.text[i]));
+      united_states = scr_navigator_word(span.text, span.len, "us");
+      part = SCR_NAVIGATOR_VARIANT;
+      continue;
+    }
+    if (!scr_navigator_variant_span(span.text, span.len) || variant_len != 0) goto refuse;
+    if (scr_navigator_word(span.text, span.len, "posix")) {
+      if (!english || !united_states || modifier) goto refuse;
+      posix = true;
+      continue;
+    }
+    variant_len = span.len;
+    scr_navigator_lower_into(variant, span.text, span.len);
   }
-  if (modifier && *modifier) {
-    size_t length = (size_t)(end - modifier);
-    bool alnum = length <= 8;
-    for (size_t i = 0; i < length && alnum; i++)
-      alnum = scr_navigator_alpha(modifier[i]) || scr_navigator_digit(modifier[i]);
-    if (!alnum || (length == 7 && !memcmp(modifier, "nynorsk", 7))) {
-      scr_str_release(scr_jb_finish(&tag));
-      return NULL;
+  if (modifier != NULL && strchr(modifier, '=') == NULL) {
+    size_t mpos = 0;
+    size_t mlen = strlen(modifier);
+    while (true) {
+      size_t len = 0;
+      while (mpos + len < mlen && modifier[mpos + len] != '-') len++;
+      const char *item = modifier + mpos;
+      bool last = mpos + len == mlen;
+      mpos += last ? len : len + 1;
+      if (len == 0) {
+        if (last) break;
+        goto refuse;
+      }
+      if (scr_navigator_word(item, len, "nynorsk") || scr_navigator_word(item, len, "ijekavian") ||
+          scr_navigator_word(item, len, "ijekavianlatin"))
+        goto refuse;
+      if (scr_navigator_word(item, len, "posix")) {
+        if (!english || !united_states || variant_len != 0 || posix) goto refuse;
+        if (last) break;
+        continue;
+      }
+      if (scr_navigator_variant_span(item, len)) {
+        if (variant_len != 0) goto refuse;
+        variant_len = len;
+        scr_navigator_lower_into(variant, item, len);
+      } else if (scr_navigator_private_span(item, len)) {
+        if (private_use_len != 0) goto refuse;
+        private_use_len = len;
+        scr_navigator_lower_into(private_use, item, len);
+      } else {
+        goto refuse;
+      }
+      if (last) break;
     }
-    scr_jb_puts(&tag, length >= 5 ? "-" : "-x-lvariant-");
-    for (size_t i = 0; i < length; i++) scr_jb_putc(&tag, scr_navigator_lower(modifier[i]));
+  }
+  if (variant_len != 0) {
+    scr_jb_putc(&tag, '-');
+    scr_jb_write(&tag, variant, variant_len);
+  }
+  if (private_use_len != 0) {
+    scr_jb_puts(&tag, "-x-lvariant-");
+    scr_jb_write(&tag, private_use, private_use_len);
   }
   return scr_jb_finish(&tag);
+
+refuse:
+  scr_jb_abandon(&tag);
+  return NULL;
 }
 
 ScrStr *scr_navigator_language(void) {

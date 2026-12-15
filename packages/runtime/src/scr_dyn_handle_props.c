@@ -688,6 +688,16 @@ static bool hp_delete_key(ScrDyn *handle, const ScrStr *key, bool strict) {
   if (!hp_has(props, key->data, key->len)) {
     if (tag == SCR_DYNH_REGEXP && key->len == 9 && memcmp(key->data, "lastIndex", 9) == 0) {
       if (strict) hp_throw_unconfigurable(handle, key);
+      return true;
+    }
+    if (tag == SCR_DYNH_CHILD) {
+      const ScrDynHandleOps *orig = hp_wrapped[tag] ? hp_orig[tag] : hp_current_ops(tag);
+      ScrDyn *field = orig->get ? orig->get(handle->v.handle.ptr, key->data, key->len) : NULL;
+      if (field) scr_dyn_release(field);
+      if (field || scr_exc_pending()) {
+        scr_exc_clear();
+        return false;
+      }
     }
     return true;
   }

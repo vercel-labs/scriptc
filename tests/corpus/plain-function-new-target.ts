@@ -9,3 +9,16 @@ function twice(): boolean {
 }
 
 console.log(F.call(null), twice(), F());
+
+// Returned to a caller that only calls it: every caller the program has
+// calls the value, so its new.target stays undefined.
+function make(): () => boolean {
+  function inner(): boolean {
+    return new.target === undefined;
+  }
+  return inner;
+}
+
+const made = make();
+
+console.log(made(), make()());

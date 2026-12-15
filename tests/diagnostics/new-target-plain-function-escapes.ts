@@ -36,3 +36,14 @@ const holder = {
 };
 
 console.log(viaPrototype, holder);
+
+// Returned to a caller that constructs it through another binding: the
+// caller can build the function, so its new.target is not undefined.
+function returned(): () => boolean {
+  function inner(): boolean {
+    return new.target === undefined;
+  }
+  return inner;
+}
+const returnedBinding = returned();
+console.log(new (returnedBinding as unknown as new () => boolean)());

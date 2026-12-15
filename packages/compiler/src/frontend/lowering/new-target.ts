@@ -308,7 +308,20 @@ function escapeOfFunction(
         return;
       }
       if (ts.isReturnStatement(parent)) {
-        if (RETURN_COUNTS_AS_ESCAPE) reason = "it is returned from its enclosing function";
+        if (RETURN_COUNTS_AS_ESCAPE) {
+          reason = "it is returned from its enclosing function";
+          return;
+        }
+        // Returning the function hands it to the enclosing function's
+        // callers, so their uses of the call's result decide: a caller that
+        // only calls it keeps the fold, and one that can construct it
+        // refuses.
+        const owner = enclosingPlainFunction(parent);
+        const escaped =
+          owner === null
+            ? "it is returned from the module's top level"
+            : returnedValueEscapes(lowerer, owner);
+        if (escaped !== null) reason = escaped;
         return;
       }
       if (
@@ -323,6 +336,100 @@ function escapeOfFunction(
     if (reason !== null) return reason;
   }
   return null;
+}
+
+/** Whether the function whose `new.target` this scan is deciding escapes when
+ * `owner` returns it. Returning it hands it to every caller of `owner`, so the
+ * callers' uses of the result are followed: a result that is only called (or
+ * read as a member, or stored once and then used so) cannot be constructed,
+ * while a result handed on, cast, stored in a container, returned again, or
+ * named by a `new` site can be. Anything the scan cannot follow answers a
+ * reason, which keeps the named refusal. */
+function returnedValueEscapes(lowerer: Lowerer, owner: ts.FunctionLikeDeclaration): string | null {
+  const ownerSymbols = functionNameSymbols(lowerer, owner);
+  if (ownerSymbols.length === 0) return "its enclosing function has no name to follow";
+  /** A call's result is the returned function itself; a stored copy is that
+   * value under another name, so its own uses are the same question. */
+  const queue: { symbols: readonly ts.Symbol[]; callResult: boolean }[] = [
+    { symbols: ownerSymbols, callResult: false },
+  ];
+  const seen = new Set<ts.Symbol>();
+  let reason: string | null = null;
+  while (queue.length > 0 && reason === null) {
+    const { symbols, callResult } = queue.shift()!;
+    const fresh = symbols.filter((symbol) => {
+      if (seen.has(symbol)) return false;
+      seen.add(symbol);
+      return true;
+    });
+    if (fresh.length === 0) continue;
+    const wanted = new Set(fresh);
+    for (const sf of lowerer.moduleOrder) {
+      if (reason !== null) break;
+      ts.walkPreorder(sf, (node) => {
+        if (reason !== null || !ts.isIdentifier(node)) return;
+        const symbol = lowerer.resolveValueSymbol(node);
+        if (symbol === null || !wanted.has(symbol)) return;
+        const parent = node.parent;
+        if (parent === undefined) return;
+        if (ts.isFunctionDeclaration(parent) && parent.name === node) return;
+        if (ts.isVariableDeclaration(parent) && parent.name === node) return;
+        if (ts.isFunctionExpression(parent) && parent.name === node) return;
+        if (ts.isTypeOfExpression(parent)) return;
+        if (ts.isNewExpression(parent) && parent.expression === node) {
+          reason = "a caller constructs the returned function";
+          return;
+        }
+        if (ts.isCallExpression(parent) && parent.expression === node) {
+          if (!callResult) {
+            // `owner(...)` answers the returned function: what the caller
+            // does with it is the next question.
+            const use = parent.parent;
+            if (use === undefined) return;
+            if (ts.isCallExpression(use) && use.expression === parent) return;
+            if (ts.isTypeOfExpression(use)) return;
+            if (ts.isPropertyAccessExpression(use) && use.expression === parent) {
+              if (use.name.text === "prototype")
+                reason = "a caller reads the returned function's prototype";
+              return;
+            }
+            if (
+              ts.isVariableDeclaration(use) &&
+              use.initializer === parent &&
+              ts.isIdentifier(use.name)
+            ) {
+              const stored = lowerer.checker.getSymbolAtLocation(use.name);
+              if (stored !== undefined) queue.push({ symbols: [stored], callResult: true });
+              return;
+            }
+            if (ts.isReturnStatement(use)) {
+              const next = enclosingPlainFunction(use);
+              const nextSymbols = next === null ? [] : functionNameSymbols(lowerer, next);
+              if (nextSymbols.length === 0) {
+                reason = "a caller returns the result again to code this scan cannot follow";
+                return;
+              }
+              queue.push({ symbols: nextSymbols, callResult: false });
+              return;
+            }
+            reason = `a caller uses the returned function ('${use.getText().slice(0, 40)}')`;
+            return;
+          }
+          return;
+        }
+        if (ts.isPropertyAccessExpression(parent) && parent.expression === node) {
+          if (parent.name.text === "prototype")
+            reason = "a caller reads the returned function's prototype";
+          return;
+        }
+        if (ts.isVariableDeclaration(parent) && parent.initializer === node) {
+          return;
+        }
+        reason = `a caller hands the returned function on ('${parent.getText().slice(0, 40)}')`;
+      });
+    }
+  }
+  return reason;
 }
 
 /** Whether the plain function whose body contains `expr` provably cannot be

@@ -41,3 +41,10 @@ new-target-plain-function-escapes.ts:34:12 - error SC1090: 'new.target' in a pla
   34 |     return new.target === undefined;
      |            ^~~~~~~~~~
   35 |   },
+
+new-target-plain-function-escapes.ts:44:12 - error SC1090: 'new.target' in a plain function (a constructible function's invocation record does not exist in compiled code; use a class constructor) is not supported yet
+
+  43 |   function inner(): boolean {
+  44 |     return new.target === undefined;
+     |            ^~~~~~~~~~
+  45 |   }

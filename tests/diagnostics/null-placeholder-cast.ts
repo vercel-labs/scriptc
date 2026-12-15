@@ -1,7 +1,7 @@
 // `null as unknown as T` and its spellings reserve a slot of a class, record
 // or array type for a value the program assigns later. Node erases both
 // assertions and keeps null or undefined until a use fails on it; a compiled
-// slot of such a type cannot hold it, so the build names the cast (SC2017)
+// slot of such a type cannot hold it, so the build names the cast (SC2018)
 // instead of throwing where the value is stored. The corpus program
 // null-placeholder-cast-slots pins the slots that can hold the placeholder.
 class Model {

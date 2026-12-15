@@ -2440,7 +2440,7 @@ export function noteDoubleAssertionWarning(
     }
   })();
   // A `null` or `undefined` source is a placeholder: a layout slot refuses
-  // the cast by name (SC2017), and a slot that can hold it keeps it.
+  // the cast by name (SC2018), and a slot that can hold it keeps it.
   if (sourceType !== null && (isUnitType(sourceType) || sourceType.kind === "void")) return;
   if (sourceType !== null && layoutKindsCannotMatch(lowerer, sourceType, target))
     lowerer.noteCastThroughUnknown(
@@ -2568,7 +2568,7 @@ export function lowerAsExpression(
   // first read. Node erases both assertions, and so does the lowering: the
   // unit flows on to its slot, where a slot that holds it (`Model | null`,
   // an unused value) keeps it, and a class, record or array slot refuses
-  // the cast by name (coerceToExpected, SC2017) rather than trap where
+  // the cast by name (coerceToExpected, SC2018) rather than trap where
   // Node runs on.
   if (isUnitType(inner.type) && assertsThroughUnknown(lowerer, expr)) {
     lowerer.unitPlaceholders.set(inner, expr);

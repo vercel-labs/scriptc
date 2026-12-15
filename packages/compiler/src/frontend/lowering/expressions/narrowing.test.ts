@@ -1,7 +1,7 @@
 /* A null or undefined placeholder asserted through `unknown` or `any`
  * (`model: null as unknown as Model`): Node erases both assertions and keeps
  * the unit until a use fails on it. A class, record or array slot cannot hold
- * it, so the build names the cast (SC2017) instead of compiling a TypeError
+ * it, so the build names the cast (SC2018) instead of compiling a TypeError
  * where the value is stored; a slot that holds the unit keeps it. */
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -52,7 +52,7 @@ console.log(player.health, player.model.draws);
 `;
     const { codes, messages, starts, ir } = await lower(source);
     expect(ir).toBeNull();
-    expect(codes).toEqual(["SC2017"]);
+    expect(codes).toEqual(["SC2018"]);
     expect(starts).toEqual([source.indexOf("null as unknown as Model")]);
     expect(messages[0]).toContain("'null as unknown as Model' puts null in a 'Model' slot");
   });
@@ -71,7 +71,7 @@ console.log(player.health, player.model.draws);
     ["an array", "const a: Point[] = undefined as unknown as Point[];", "undefined", "Point[]"],
   ])("%s", async (_name, line, unit, to) => {
     const { codes, messages } = await lower(`${MODEL}${line}\n`);
-    expect(codes).toEqual(["SC2017"]);
+    expect(codes).toEqual(["SC2018"]);
     expect(messages[0]).toContain(`puts ${unit} in a '${to}' slot`);
   });
 });

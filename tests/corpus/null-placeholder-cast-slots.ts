@@ -3,7 +3,7 @@
 // parameter that admits it, a value nothing stores. A class field declared
 // with a definite assignment assertion reserves the field until a later
 // assignment. A class, record or array slot cannot hold the unit, and the
-// build names such a cast (SC2017, tests/diagnostics/null-placeholder-cast.ts).
+// build names such a cast (SC2018, tests/diagnostics/null-placeholder-cast.ts).
 class Model {
   draws = 0;
 }

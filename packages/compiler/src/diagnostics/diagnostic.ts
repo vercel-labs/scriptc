@@ -489,7 +489,7 @@ export function castThroughUnknownDiag(
   };
 }
 
-/** SC2017 — `null` or `undefined` asserted through `unknown` or `any` to a
+/** SC2018 — `null` or `undefined` asserted through `unknown` or `any` to a
  * type whose slot cannot hold it (`model: null as unknown as Model`, a
  * placeholder the program assigns before its first read). Node erases both
  * assertions and keeps the unit until a use fails on it; a compiled slot of
@@ -503,7 +503,7 @@ export function unitPlaceholderDiag(
   loc: SrcLoc,
 ): ScrDiagnostic {
   return {
-    code: "SC2017",
+    code: "SC2018",
     message: `'${cast}' puts ${unit} in a '${to}' slot, which cannot hold ${unit} in a compiled program: Node erases both assertions and keeps ${unit} until a use fails on it`,
     loc,
     hint: `type the slot as '${to} | ${unit}' and read it with a non-null assertion (\`slot!\`), or create the value where the slot is declared; a class field declared '${to}' with a definite assignment assertion (\`field!: ${to}\`) can also be assigned later`,

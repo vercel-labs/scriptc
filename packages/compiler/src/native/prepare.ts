@@ -686,6 +686,7 @@ export function prepareNativeExecutable(
       outPath: options.outPath,
       libnode: options.libnode,
       target: () => toolchain.target.name,
+      runtimePack: () => toolchain.runtimePackRoot,
       ...(prepared.nodeIslandUse !== undefined ? { nodeIslandUse: prepared.nodeIslandUse } : {}),
     });
     if (!islands.ok) {

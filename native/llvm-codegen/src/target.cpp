@@ -91,7 +91,8 @@ bool supportsTarget(StringRef TripleName) {
 #if defined(SCRIPTC_ENABLE_AARCH64)
   case Triple::aarch64:
   case Triple::aarch64_be:
-    return Triple.isOSBinFormatMachO() || Triple.isOSBinFormatELF();
+    return Triple.isOSBinFormatMachO() || Triple.isOSBinFormatELF() ||
+           Triple.isOSBinFormatCOFF();
 #endif
 #if defined(SCRIPTC_ENABLE_X86)
   case Triple::x86_64:

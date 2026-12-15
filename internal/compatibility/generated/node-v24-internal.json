@@ -64304,9 +64304,12 @@
           "tests/corpus/compat-http2-settings.mjs",
           "tests/corpus/compat-http2-state.mjs",
           "tests/corpus/http2-allow-http1-check-continue.ts",
+          "tests/corpus/http2-allow-http1-stream-reads.ts",
           "tests/corpus/http2-altsvc-origin.ts",
           "tests/corpus/http2-check-continue.ts",
           "tests/corpus/http2-compat-request-state.ts",
+          "tests/corpus/http2-compat-response-stream.mjs",
+          "tests/corpus/http2-compat-response-stream.ts",
           "tests/corpus/http2-compat-trailers.ts",
           "tests/corpus/http2-handshake-max-concurrent-streams.ts",
           "tests/corpus/http2-handshake-max-session-memory.ts",
@@ -68985,8 +68988,13 @@
         "inherited": true
       },
       "static": {
-        "status": "not-implemented",
-        "evidence": "compiler-unmatched:http2"
+        "status": "supported",
+        "evidence": "compiler-feature:http2.stream",
+        "tests": [
+          "tests/corpus/http2-compat-response-stream.ts",
+          "tests/corpus/http2-compat-response-stream.mjs",
+          "tests/corpus/http2-allow-http1-stream-reads.ts"
+        ]
       },
       "anchorSource": "ancestor"
     },

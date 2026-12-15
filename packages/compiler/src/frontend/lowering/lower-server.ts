@@ -3887,11 +3887,135 @@ function lowerNetSocketMethodCall(
         loc,
       );
     }
+    if (firstT !== null && firstT.kind === "record" && ts.isObjectLiteralExpression(args[0]!)) {
+      /* socket.connect({ port[, host] }[, connectListener]): the options
+       * spelling of the (port, host) form, over literal keys. Any other
+       * option key keeps the fence with its own name. */
+      const opts = args[0]!;
+      let portProp: ts.PropertyAssignment | ts.ShorthandPropertyAssignment | undefined;
+      for (const prop of opts.properties.nodes) {
+        const named = ts.isPropertyAssignment(prop) || ts.isShorthandPropertyAssignment(prop);
+        const key =
+          named && (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name))
+            ? prop.name.text
+            : null;
+        if (!named || key === null) {
+          lowerer.noLowering(
+            "connect options with dynamic keys or spreads",
+            prop,
+            "the modelled form is connect({ port[, host] }[, connectListener])",
+          );
+        }
+        const entry = prop as ts.PropertyAssignment | ts.ShorthandPropertyAssignment;
+        if (key === "port") portProp = entry;
+        else if (key !== "host")
+          lowerer.noLowering(
+            `connect with the '${key}' option`,
+            prop,
+            "the modelled form is connect({ port[, host] }[, connectListener])",
+          );
+      }
+      if (portProp === undefined) {
+        lowerer.noLowering(
+          "connect options without 'port'",
+          opts,
+          "the modelled form is connect({ port[, host] }[, connectListener])",
+        );
+      }
+      if (args.length > 2) {
+        lowerer.noLowering(
+          `connect with ${args.length} arguments`,
+          call,
+          "the form is connect({ port[, host] }[, connectListener])",
+        );
+      }
+      const receiver = coerceToHandle(lowerer, access.expression, NETSOCKET_T);
+      const lowerOpt = (prop: ts.PropertyAssignment | ts.ShorthandPropertyAssignment): IrExpr =>
+        ts.isPropertyAssignment(prop)
+          ? lowerer.lowerExpr(prop.initializer as ts.Expression)
+          : lowerer.lowerShorthandValue(prop);
+      /* Node evaluates the options object's properties in the order they are
+       * written, with the listener argument after them. The call's arguments
+       * are (receiver, port, host, connectListener), so a 'host' written
+       * before 'port' evaluates into a hidden local first and passes by
+       * reference. */
+      let portValue: IrExpr | undefined;
+      let hostValue: IrExpr | undefined;
+      let hostWrittenFirst = false;
+      for (const prop of opts.properties.nodes) {
+        const entry = prop as ts.PropertyAssignment | ts.ShorthandPropertyAssignment;
+        const key =
+          ts.isIdentifier(entry.name) || ts.isStringLiteral(entry.name) ? entry.name.text : null;
+        if (key !== "port" && key !== "host") continue;
+        const value = lowerOpt(entry);
+        if (key === "port") {
+          if (value.type.kind !== "f64") {
+            lowerer.noLowering(
+              `a connect 'port' of '${lowerer.fmt(value.type)}' values`,
+              opts,
+              "the port is a number here",
+            );
+          }
+          portValue = value;
+        } else {
+          if (value.type.kind !== "string") {
+            lowerer.noLowering(
+              `a connect 'host' of '${lowerer.fmt(value.type)}' values`,
+              opts,
+              "the host is a string here",
+            );
+          }
+          hostValue = value;
+          hostWrittenFirst = portValue === undefined;
+        }
+      }
+      /* The 'port' key is required, which the pass above refused without. */
+      let port = portValue!;
+      let host: IrExpr = hostValue ?? { kind: "strLit", value: "localhost", type: STRING, loc };
+      if (hostValue !== undefined && hostWrittenFirst) {
+        const slot = lowerer.declareHiddenLocal("%connectHost", STRING);
+        slot.mutable = true;
+        port = {
+          kind: "seqExpr",
+          stmts: [{ kind: "varDecl", localId: slot.id, init: hostValue, loc: hostValue.loc }],
+          result: port,
+          type: port.type,
+          loc,
+        };
+        host = varRef(slot.id, STRING, hostValue.loc);
+      }
+      const listener = args.length === 2 ? args[1]! : undefined;
+      if (listener === undefined) {
+        return receiverReturningCall(
+          lowerer,
+          "net.sockConnect",
+          [receiver, port, host],
+          NETSOCKET_T,
+          loc,
+        );
+      }
+      const { cb } = lowerCallbackArg(
+        lowerer,
+        listener,
+        "connect listeners",
+        0,
+        () => false,
+        "use ()",
+        [],
+      );
+      return receiverReturningCall(
+        lowerer,
+        "net.sockConnectCb",
+        [receiver, port, host, cb],
+        NETSOCKET_T,
+        loc,
+      );
+    }
     if (firstT === null || firstT.kind !== "f64") {
       lowerer.noLowering(
         `connect(${firstT === null ? "a dynamic value" : lowerer.fmt(firstT)})`,
         call,
-        "this surface lowers connect(port[, host][, connectListener]) and connect(path[, connectListener]); the options form has no lowering yet",
+        "this surface lowers connect(port[, host][, connectListener]), connect({ port[, host] }[, connectListener]) and connect(path[, connectListener])",
       );
     }
     const receiver = coerceToHandle(lowerer, access.expression, NETSOCKET_T);

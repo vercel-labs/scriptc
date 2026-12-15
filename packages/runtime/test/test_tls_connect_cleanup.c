@@ -281,9 +281,61 @@ static void create_server_failure_is_released(void) {
   }
 }
 
+static void encrypted_key_errors_are_caught(const char *encrypted_key_path, const char *cert_path) {
+  static char encrypted_key[8192], cert[8192];
+  ScrDyn *key_dyn = fixture(encrypted_key_path, sizeof encrypted_key, encrypted_key);
+  ScrDyn *cert_dyn = fixture(cert_path, sizeof cert, cert);
+  check(key_dyn != NULL && cert_dyn != NULL, "the encrypted key and certificate fixtures open");
+  if (key_dyn == NULL || cert_dyn == NULL) return;
+  static const struct {
+    const char *passphrase, *code, *message;
+  } cases[] = {
+    {"wrong", "ERR_OSSL_BAD_DECRYPT", "bad decrypt"},
+    {"wrong-112", "ERR_OSSL_UNSUPPORTED", "unsupported"},
+    {NULL, "ERR_OSSL_BAD_DECRYPT", "bad decrypt"},
+  };
+  Live base = live();
+  for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+    for (int k = 0; k < 4; k++) {
+      ScrDyn *opts = scr_dyn_new_obj();
+      scr_dyn_obj_set(opts, "key", 3, scr_dyn_retain(key_dyn));
+      if (cases[i].passphrase != NULL)
+        scr_dyn_obj_set(opts, "passphrase", 10, str(cases[i].passphrase));
+      ScrSecureCtx *c = scr_tls_create_secure_context_dyn(opts);
+      scr_dyn_release(opts);
+      check(c == NULL, "an undecryptable key answers no context");
+      check(take_error(cases[i].code, cases[i].message), "the key's decode error is thrown");
+      check(same_live(live(), base), "the decode error releases the key it retained");
+    }
+  }
+  for (int k = 0; k < 4; k++) {
+    ScrDyn *opts = scr_dyn_new_obj();
+    scr_dyn_obj_set(opts, "cert", 4, scr_dyn_retain(cert_dyn));
+    scr_dyn_obj_set(opts, "key", 3, scr_dyn_retain(key_dyn));
+    scr_dyn_obj_set(opts, "passphrase", 10, str("wrong-112"));
+    ScrNetServer *s = scr_tls_create_server_dyn(opts, NULL, NULL);
+    scr_dyn_release(opts);
+    check(s == NULL, "a server whose key does not decrypt answers no server");
+    check(take_error("ERR_OSSL_UNSUPPORTED", "unsupported"), "the server throws the key's decode error");
+    check(same_live(live(), base), "the server's decode error releases the key it retained");
+  }
+  for (int k = 0; k < 4; k++) {
+    ScrDyn *opts = scr_dyn_new_obj();
+    scr_dyn_obj_set(opts, "key", 3, scr_dyn_retain(key_dyn));
+    scr_dyn_obj_set(opts, "passphrase", 10, str("wrong-112"));
+    ScrNetSocket *s = scr_tls_connect_dyn(70000, NULL, opts, scr_closure_new(NULL, 0));
+    scr_dyn_release(opts);
+    check(s == NULL, "a client whose key does not decrypt answers no socket");
+    check(take_error("ERR_OSSL_UNSUPPORTED", "unsupported"), "the client throws the key's decode error");
+    check(same_live(live(), base), "the client's decode error releases the key and the callback");
+  }
+  scr_dyn_release(cert_dyn);
+  scr_dyn_release(key_dyn);
+}
+
 int main(int argc, char **argv) {
-  if (argc < 4) {
-    fprintf(stderr, "usage: %s <crl.pem> <cert.pem> <key.pem>\n", argv[0]);
+  if (argc < 5) {
+    fprintf(stderr, "usage: %s <crl.pem> <cert.pem> <key.pem> <encrypted-key.pem>\n", argv[0]);
     return 2;
   }
   /* main() in a program installs the units' dyn dispatch tables; the test
@@ -317,6 +369,7 @@ int main(int argc, char **argv) {
   socket_wrap_failure_is_released(argv[1], argv[2], argv[3]);
   secure_context_failure_is_released();
   create_server_failure_is_released();
+  encrypted_key_errors_are_caught(argv[4], argv[2]);
   printf("%ld/%ld cases passed\n", total - failed, total);
   return failed == 0 ? 0 : 1;
 }

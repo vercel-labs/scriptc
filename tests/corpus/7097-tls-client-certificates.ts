@@ -13,6 +13,8 @@ const D = "tests/fixtures/server/certs";
 const r = (f: string): Buffer => readFileSync(`${D}/${f}`);
 const ca = r("ca.pem"), ca2 = r("ca2.pem"), cert = r("localhost.pem"), key = r("localhost-key.pem");
 const client = r("client.pem"), clientKey = r("client-key.pem");
+const intCa = r("int-ca.pem"), intCert = r("int-leaf.pem"), intKey = r("int-leaf-key.pem");
+const intClient = r("client-int.pem"), intClientKey = r("client-int-key.pem");
 const self = r("selfsigned.pem"), selfKey = r("selfsigned-key.pem");
 
 type Handler = (s: tls.TLSSocket) => void;
@@ -82,3 +84,19 @@ for (const maxVersion of ["TLSv1.3", "TLSv1.2"] as const) {
     });
   });
 }
+
+await new Promise<void>((done) => {
+  const context = tls.createSecureContext({ cert: intClient, key: intClientKey, ca: Buffer.concat([ca, intCa]) });
+  const server = tls.createServer({ cert: intCert, key: intKey, requestCert: true, ca }, (s) => {
+    console.log("context chain server authorized", s.authorized, "error", s.authorizationError, "peer", (s.getPeerCertificate() as tls.PeerCertificate).subject?.CN);
+    s.end("ok");
+  });
+  server.on("tlsClientError", (e: NodeJS.ErrnoException) => console.log("context chain server error", e.code));
+  server.listen(0, () => {
+    const c = tls.connect({ port: (server.address() as AddressInfo).port, servername: "localhost", secureContext: context });
+    c.on("secureConnect", () => console.log("context chain secureConnect", c.authorized));
+    c.on("data", (d: Buffer) => console.log("context chain data", String(d).trim()));
+    c.on("error", (e: NodeJS.ErrnoException) => console.log("context chain client error", e.code));
+    c.on("close", () => server.close(() => done()));
+  });
+});

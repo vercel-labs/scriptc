@@ -15,6 +15,7 @@ const clientKeyEncrypted = readFileSync(
   "tests/fixtures/server/certs/client-key-encrypted.pem",
   "utf8",
 );
+const validPaddingPassphrase = "wrong-112";
 
 const ctx = tls.createSecureContext({
   cert: clientCert.toString(),
@@ -320,6 +321,13 @@ probe("passphrase wrong", () =>
     passphrase: "wrong",
   }),
 );
+probe("passphrase wrong valid padding", () =>
+  tls.connect(port, "127.0.0.1", {
+    cert: clientCert,
+    key: clientKeyEncrypted,
+    passphrase: validPaddingPassphrase,
+  }),
+);
 probe("passphrase absent", () =>
   tls.connect(port, "127.0.0.1", { cert: clientCert, key: clientKeyEncrypted }),
 );
@@ -355,6 +363,9 @@ make("context passphrase", () => {
 make("context wrong passphrase", () => {
   tls.createSecureContext({ cert: clientCert, key: clientKeyEncrypted, passphrase: "wrong" } as any);
 });
+make("context wrong passphrase valid padding", () => {
+  tls.createSecureContext({ cert: clientCert, key: clientKeyEncrypted, passphrase: validPaddingPassphrase } as any);
+});
 make("context passphrase without key", () => {
   tls.createSecureContext({ cert: clientCert, passphrase: 5 } as any);
 });
@@ -367,11 +378,17 @@ probe("server passphrase", () =>
 probe("server wrong passphrase", () =>
   tls.createServer({ cert, key: clientKeyEncrypted, passphrase: "wrong" } as any, () => {}),
 );
+probe("server wrong passphrase valid padding", () =>
+  tls.createServer({ cert, key: clientKeyEncrypted, passphrase: validPaddingPassphrase } as any, () => {}),
+);
 probe("server passphrase number", () =>
   tls.createServer({ cert, key: clientKey, passphrase: 5 } as any, () => {}),
 );
 probe("https server wrong passphrase", () =>
   https.createServer({ cert, key: clientKeyEncrypted, passphrase: "wrong" } as any, () => {}),
+);
+probe("https server wrong passphrase valid padding", () =>
+  https.createServer({ cert, key: clientKeyEncrypted, passphrase: validPaddingPassphrase } as any, () => {}),
 );
 probe("h2 server wrong passphrase", () =>
   http2.createSecureServer({ cert, key: clientKeyEncrypted, passphrase: "wrong" } as any),

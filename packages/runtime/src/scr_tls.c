@@ -315,6 +315,20 @@ static void scr_tls_bad_material(const char *what, int err) {
   _Exit(1);
 }
 
+static bool scr_tls_has_text(const char *text, size_t len, const char *needle) {
+  size_t n = strlen(needle);
+  for (size_t i = 0; i + n <= len; i++) {
+    if (memcmp(text + i, needle, n) == 0) return true;
+  }
+  return false;
+}
+
+static bool scr_tls_key_encrypted(const char *pem, size_t len) {
+  static const char pkcs8[] = "ENCRYPTED PRIVATE KEY";
+  static const char proc[] = "Proc-Type: 4,ENCRYPTED";
+  return scr_tls_has_text(pem, len, pkcs8) || scr_tls_has_text(pem, len, proc);
+}
+
 /* A key that is encrypted and got no passphrase, or a wrong one: Node's
  * OpenSSL answers the decode error, which tls THROWS, so a caller that
  * catches createSecureContext, connect or createServer keeps running
@@ -328,6 +342,11 @@ static SCR_COLD void scr_tls_key_bad_password(void) {
   scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "ERR_OSSL_BAD_DECRYPT");
 }
 
+static SCR_COLD void scr_tls_key_undecodable(void) {
+  static const char msg[] = "error:1E08010C:DECODER routines::unsupported";
+  scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "ERR_OSSL_UNSUPPORTED");
+}
+
 /* A key OPTION parsed: false with Node's catchable decode error pending for
  * a passphrase failure, and the print-and-die trap for anything else that is
  * not a key. */
@@ -335,8 +354,9 @@ static bool scr_tls_key_option(mbedtls_pk_context *pk, const char *pem, size_t l
                                const ScrStr *passphrase) {
   int r = scr_tls_parse_key(pk, pem, len, passphrase);
   if (r == 0) return true;
-  if (!scr_tls_key_password_failed(r)) scr_tls_bad_material("private key", r);
-  scr_tls_key_bad_password();
+  if (!scr_tls_key_encrypted(pem, len)) scr_tls_bad_material("private key", r);
+  if (scr_tls_key_password_failed(r)) scr_tls_key_bad_password();
+  else scr_tls_key_undecodable();
   return false;
 }
 
@@ -2935,6 +2955,7 @@ static void scr_tls_cli_use_ctx(ScrTlsCli *c, const ScrSecureCtx *ctx) {
       if (mbedtls_x509_crt_parse_der(&c->own, x->raw.p, x->raw.len) != 0)
         scr_tls_bad_material("certificate", 0);
     }
+    if (c->ca.raw.len > 0) scr_tls_auto_chain(&c->own, &c->ca);
   }
   if (mbedtls_pk_get_type((mbedtls_pk_context *)(void *)&ctx->pk) != MBEDTLS_PK_NONE) {
     unsigned char *der = malloc(16384);

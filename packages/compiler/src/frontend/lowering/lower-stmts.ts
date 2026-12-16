@@ -18899,26 +18899,20 @@ function lowerForOfString(
     });
     const needsClose = awaitsResults ? lowerer.declareHiddenLocal("%strofNeedsClose", BOOL) : null;
     if (needsClose) needsClose.mutable = true;
+    const setClose = (owed: boolean): IrStmt => ({
+      kind: "assign",
+      localId: needsClose!.id,
+      value: { kind: "boolLit", value: owed, type: BOOL, loc },
+      loc,
+    });
     const head: IrStmt[] = awaitsResults
-      ? [
-          readCh,
-          advance,
-          hop(),
-          hop(),
-          {
-            kind: "assign",
-            localId: needsClose!.id,
-            value: { kind: "boolLit", value: true, type: BOOL, loc },
-            loc,
-          },
-          ...writeTarget(),
-        ]
+      ? [readCh, advance, hop(), hop(), setClose(true), ...writeTarget()]
       : [readCh, ...writeTarget(), advance];
     if (declPattern) {
       lowerer.lowerBindingPattern(declPattern, () => chRef, STRING, isLet, head);
     }
     const body = lowerer.inCtl("loop", () => lowerer.lowerScopedBlock(stmt.statement), labels);
-    const end: IrStmt = {
+    const end = (): IrStmt => ({
       kind: "if",
       cond: {
         kind: "bin",
@@ -18935,10 +18929,10 @@ function lowerForOfString(
         type: BOOL,
         loc,
       },
-      then: [hop(), hop(), { kind: "break", loc }],
+      then: [setClose(false), hop(), hop(), { kind: "break", loc }],
       else_: null,
       loc,
-    };
+    });
     const lengthRef = (): IrExpr => ({
       kind: "strIntrinsic",
       method: "byteLength",
@@ -18957,7 +18951,7 @@ function lowerForOfString(
           type: BOOL,
           loc,
         };
-    const walkBody: IrStmt[] = awaitsResults ? [end, ...head, ...body] : [...head, ...body];
+    const walkBody: IrStmt[] = awaitsResults ? [end(), ...head, ...body] : [...head, ...body];
     /** The walk: the labels ride the WHILE, whose continue re-enters at its condition, so a labeled continue never re-reads a character. */
     const walk = (): IrStmt => ({
       kind: "while",

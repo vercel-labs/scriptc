@@ -90,6 +90,16 @@ std::optional<EmitOptions> parseEmitOptions(int Argc, char **Argv) {
   Options.Target = DefaultTarget.str();
   for (int I = 2; I < Argc; ++I) {
     StringRef Arg(Argv[I]);
+    if (Arg == "--link-flavor" && StringRef(Argv[1]) == "emit-and-link") {
+      // The link line ends this command: a flavor, `--`, then its own
+      // arguments, which are passed through unchanged.
+      if (I + 2 >= Argc || StringRef(Argv[I + 2]) != "--")
+        return std::nullopt;
+      Options.LinkFlavor = Argv[I + 1];
+      for (I += 3; I < Argc; ++I)
+        Options.LinkArgs.push_back(Argv[I]);
+      break;
+    }
     if (!Arg.starts_with("--") || I + 1 >= Argc)
       return std::nullopt;
     StringRef Value(Argv[++I]);
@@ -2061,6 +2071,10 @@ int emit(const EmitOptions &Options) {
                        Options.DiagnosticFormat);
   if (Options.FileType != "obj" && Options.FileType != "asm")
     return reportError("invalid_filetype", "filetype must be obj or asm",
+                       Options.DiagnosticFormat);
+  if (!Options.LinkFlavor.empty() && Options.FileType != "obj")
+    return reportError("invalid_filetype",
+                       "linking the emitted outputs requires object output",
                        Options.DiagnosticFormat);
   if (Options.OptLevel != "0" && Options.OptLevel != "1" &&
       Options.OptLevel != "2" && Options.OptLevel != "3" &&

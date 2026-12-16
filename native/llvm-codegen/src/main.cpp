@@ -19,6 +19,7 @@
 #include <optional>
 #include <cstdlib>
 #include <string>
+#include <vector>
 
 using namespace llvm;
 
@@ -66,7 +67,7 @@ int version(int Argc, char **Argv) {
       {"features", json::Array{"runtime-unit-profile", "profile-functions",
                                 "runtime-unit-optional-bitcode",
                                 "partition-jobs", "dispatch-opt", "partition",
-                                "lld-link"}},
+                                "lld-link", "emit-and-link"}},
   };
   outs() << formatv("{0}\n", json::Value(std::move(Response)));
   return 0;
@@ -94,6 +95,29 @@ int scriptc::runCommand(int Argc, char **Argv) {
     return scriptc::profileFunctions(Argc, Argv);
   if (Argc >= 2 && StringRef(Argv[1]) == "partition")
     return scriptc::partitionOnly(Argc, Argv);
+  if (Argc >= 2 && StringRef(Argv[1]) == "emit-and-link") {
+    std::optional<scriptc::EmitOptions> Options =
+        scriptc::parseEmitOptions(Argc, Argv);
+    if (!Options || Options->LinkFlavor.empty())
+      return scriptc::reportError(
+          "usage",
+          "emit-and-link requires the emit options, --link-flavor <flavor> -- "
+          "<linker arguments>");
+    int EmitStatus = scriptc::emit(*Options);
+    if (EmitStatus != 0)
+      return EmitStatus;
+    // The link line the caller named, run on the outputs this process just
+    // published. lld reads them from the page cache the emitter filled.
+    std::vector<std::string> Words{"scriptc-llvm-codegen", "link",
+                                   Options->LinkFlavor, "--"};
+    Words.insert(Words.end(), Options->LinkArgs.begin(),
+                 Options->LinkArgs.end());
+    std::vector<char *> LinkArgv;
+    LinkArgv.reserve(Words.size());
+    for (std::string &Word : Words)
+      LinkArgv.push_back(Word.data());
+    return scriptc::link(static_cast<int>(LinkArgv.size()), LinkArgv.data());
+  }
   if (Argc >= 2 && StringRef(Argv[1]) == "emit") {
     std::optional<scriptc::EmitOptions> Options =
         scriptc::parseEmitOptions(Argc, Argv);
@@ -107,10 +131,11 @@ int scriptc::runCommand(int Argc, char **Argv) {
           "--jobs <n> --profile-generate <pattern> --profile-use <file.profdata>");
     return scriptc::emit(*Options);
   }
-  return scriptc::reportError("usage",
-                              "expected 'version --format=json', 'emit', 'link', 'partition', "
-                              "'runtime-unit', 'prune-import', 'merge-profiles', "
-                              "'profile-functions', or 'serve --socket <path>'");
+  return scriptc::reportError(
+      "usage",
+      "expected 'version --format=json', 'emit', 'emit-and-link', 'link', "
+      "'partition', 'runtime-unit', 'prune-import', 'merge-profiles', "
+      "'profile-functions', or 'serve --socket <path>'");
 }
 
 int main(int Argc, char **Argv) {

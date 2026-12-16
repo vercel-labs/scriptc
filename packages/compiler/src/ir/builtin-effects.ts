@@ -1047,6 +1047,8 @@ const MAY_THROW_LIB_FNS_PART_3: readonly IrLibFn[] = [
   "http2.streamUndefCall",
   "http.reqH2StreamOrThrow",
   "http.resH2StreamOrThrow",
+  "navigator.language",
+  "navigator.languages",
   // A read of a declare-d const nothing defines: always throws Node's
   // catchable ReferenceError.
   "global.undefRead",

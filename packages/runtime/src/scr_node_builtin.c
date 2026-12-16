@@ -668,7 +668,7 @@ static ScrStr *scr_navigator_tag(const char *id) {
   const char *dot = memchr(id, '.', base_len);
   if (dot) base_len = (size_t)(dot - id);
   const char *modifier = at && at[1] ? at + 1 : NULL;
-  if (scr_navigator_word(id, base_len, "c") || scr_navigator_word(id, base_len, "posix")) {
+  if (scr_navigator_word(id, base_len, "c") || (base_len == 5 && memcmp(id, "POSIX", 5) == 0)) {
     if (modifier) return NULL;
     return scr_str_new("en-US", 5);
   }
@@ -684,7 +684,8 @@ static ScrStr *scr_navigator_tag(const char *id) {
   size_t private_use_len = 0;
   bool english = false;
   bool united_states = false;
-  bool posix = false;
+  bool script = false;
+  bool extended = false;
   while (scr_navigator_tag_span(id, base_len, &pos, &span)) {
     if (span.len == 0) {
       if (part == SCR_NAVIGATOR_LANGUAGE) {
@@ -695,7 +696,6 @@ static ScrStr *scr_navigator_tag(const char *id) {
       if (span.last) break;
       goto refuse;
     }
-    if (posix) goto refuse;
     if (part == SCR_NAVIGATOR_LANGUAGE) {
       if (span.len == 1) {
         if (scr_navigator_word(span.text, 1, "x")) goto refuse;
@@ -720,6 +720,8 @@ static ScrStr *scr_navigator_tag(const char *id) {
       scr_jb_putc(&tag, '-');
       scr_jb_putc(&tag, scr_navigator_upper(span.text[0]));
       for (size_t i = 1; i < span.len; i++) scr_jb_putc(&tag, scr_navigator_lower(span.text[i]));
+      script = true;
+      extended = true;
       part = SCR_NAVIGATOR_REGION;
       continue;
     }
@@ -729,17 +731,18 @@ static ScrStr *scr_navigator_tag(const char *id) {
         scr_jb_putc(&tag, scr_navigator_digit(span.text[i]) ? span.text[i]
                                                             : scr_navigator_upper(span.text[i]));
       united_states = scr_navigator_word(span.text, span.len, "us");
+      extended = true;
       part = SCR_NAVIGATOR_VARIANT;
       continue;
     }
     if (!scr_navigator_variant_span(span.text, span.len) || variant_len != 0) goto refuse;
     if (scr_navigator_word(span.text, span.len, "posix")) {
-      if (!english || !united_states || modifier) goto refuse;
-      posix = true;
+      if (!span.last || !english || !united_states || script || modifier) goto refuse;
       continue;
     }
     variant_len = span.len;
     scr_navigator_lower_into(variant, span.text, span.len);
+    extended = true;
   }
   if (modifier != NULL && strchr(modifier, '=') == NULL) {
     size_t mpos = 0;
@@ -758,24 +761,26 @@ static ScrStr *scr_navigator_tag(const char *id) {
           scr_navigator_word(item, len, "ijekavianlatin"))
         goto refuse;
       if (scr_navigator_word(item, len, "posix")) {
-        if (!english || !united_states || variant_len != 0 || posix) goto refuse;
-        if (last) break;
-        continue;
+        if (item != modifier || !last || !english || !united_states || script) goto refuse;
+        break;
       }
       if (scr_navigator_variant_span(item, len)) {
         if (variant_len != 0) goto refuse;
         variant_len = len;
         scr_navigator_lower_into(variant, item, len);
+        extended = true;
       } else if (scr_navigator_private_span(item, len)) {
         if (private_use_len != 0) goto refuse;
         private_use_len = len;
         scr_navigator_lower_into(private_use, item, len);
+        extended = true;
       } else {
         goto refuse;
       }
       if (last) break;
     }
   }
+  if (!extended && !strcmp(language, "root")) goto refuse;
   if (variant_len != 0) {
     scr_jb_putc(&tag, '-');
     scr_jb_write(&tag, variant, variant_len);

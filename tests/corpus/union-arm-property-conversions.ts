@@ -47,3 +47,20 @@ function counted(value: Counted): string {
 }
 console.log(counted({ count: 3 } as CountedWide));
 console.log(counted({ total: 4 } satisfies CountedWide));
+
+// The assertion, not the arm's layout, converts a value that only the
+// asserted field type admits. A union value under a key whose asserted field
+// type is one record of that union keeps the asserted layout, so the
+// assertion's checked conversion still converts it.
+type Rec = { a: number };
+type MaybeRec = { a: number } | { b: string };
+type RecEntry = { rec?: Rec } | { note?: string };
+type RecEntryWide = { rec?: Rec };
+
+function maybeRec(useA: boolean): MaybeRec {
+  return useA ? { a: 6 } : { b: "r" };
+}
+function takeRec(entry: RecEntry): string {
+  return JSON.stringify(entry);
+}
+console.log(takeRec({ rec: maybeRec(true) } as RecEntryWide));

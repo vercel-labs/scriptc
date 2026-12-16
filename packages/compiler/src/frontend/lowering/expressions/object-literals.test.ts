@@ -107,3 +107,25 @@ console.log(Object.keys(build(1, "b", { s: 1 })).join(","));
   expect(calls).toContain("dyn.assign");
   expect(calls).not.toContain("dyn.defineProperty");
 });
+
+test("a written value that only the assertion fits keeps the assertion's conversion", async () => {
+  // The union value is comparable to the asserted field type, not assignable
+  // to it: the assertion's checked conversion is what makes it fit. Building
+  // the literal at the written-keys arm instead would convert the value
+  // statically and refuse it (SC2003).
+  for (const useA of ["true", "false"]) {
+    const module = await lowerProgram(`
+type Rec = { a: number };
+type MaybeRec = { a: number } | { b: string };
+type RecEntry = { rec?: Rec } | { note?: string };
+function maybeRec(useA: boolean): MaybeRec {
+  return useA ? { a: 1 } : { b: "x" };
+}
+function takeRec(entry: RecEntry): string {
+  return JSON.stringify(entry);
+}
+console.log(takeRec({ rec: maybeRec(${useA}) } as { rec?: Rec }));
+`);
+    expect(module.functions.length).toBeGreaterThan(0);
+  }
+});

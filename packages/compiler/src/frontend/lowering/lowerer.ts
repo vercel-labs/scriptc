@@ -1024,6 +1024,7 @@ import {
   lowerShorthandValue,
   rejectThisInObjectMethod,
   writtenKeysArm,
+  writtenValuesFitContext,
 } from "./expressions/object-literals.js";
 import type { ExpandoMembers } from "./lower-expando.js";
 import { funduleMemberOf, type FunduleMember } from "./lower-fundule.js";
@@ -24102,7 +24103,11 @@ export class Lowerer {
         const contextualMapped = contextual === undefined ? null : this.mapTypeOf(contextual);
         if (def && !(contextualMapped && typeEquals(contextualMapped, expected))) {
           const arm = writtenKeysArm(this, def, literalWrittenKeys(this, literal));
-          if (arm && armKeepsContextFieldTypes(this, arm, contextualMapped))
+          if (
+            arm &&
+            armKeepsContextFieldTypes(this, arm, contextualMapped) &&
+            writtenValuesFitContext(this, literal, contextual)
+          )
             return this.coerceInto(node, lowerObjectLiteral(this, literal, arm, true), expected);
         }
       }

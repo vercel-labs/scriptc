@@ -1020,6 +1020,35 @@ export function armKeepsContextFieldTypes(
   return true;
 }
 
+/** Every value the literal writes is already assignable to the field the
+ * checker context names for that key, so building at the arm's layout
+ * converts each value the way the context does. An assertion can be what
+ * makes a value fit (`{ v: unionValue } as { v?: R }`, comparable to `R` but
+ * not assignable to it): the arm's layout then converts the value without
+ * the assertion's checked conversion and refuses it (SC2002/SC2003). */
+export function writtenValuesFitContext(
+  lowerer: Lowerer,
+  literal: ts.ObjectLiteralExpression,
+  contextual: ts.Type | undefined,
+): boolean {
+  if (contextual === undefined) return true;
+  for (const prop of literal.properties.nodes) {
+    if (!ts.isPropertyAssignment(prop) && !ts.isShorthandPropertyAssignment(prop)) return false;
+    if (ts.isComputedPropertyName(prop.name)) return false;
+    const field = lowerer.checker.getPropertyOfType(contextual, propNameText(lowerer, prop.name));
+    if (!field) continue;
+    const value = ts.isPropertyAssignment(prop) ? prop.initializer : prop.name;
+    if (
+      !lowerer.checker.isTypeAssignableTo(
+        lowerer.typeOf(value),
+        lowerer.checker.getTypeOfSymbol(field),
+      )
+    )
+      return false;
+  }
+  return true;
+}
+
 /** `{ ...unknownValue }` into a pure index-signature record (headers
  * forwarded from an untyped parameter): Node copies the source's own
  * enumerable keys in order, and spreads nothing for null, undefined,

@@ -225,6 +225,10 @@ export const OPTIONAL_RUNTIME_SOURCES = [
   ["scr_mime.c", "mime"],
   // node:sqlite over the vendored SQLite archive (see vendorArchives).
   ["scr_sqlite.c", "sqlite"],
+  // The Node-API addon host (scr_napi.c): process.dlopen's loader and the
+  // napi_* C ABI an addon resolves against. Linked only by a program that
+  // loads an addon, and the only unit whose symbols the executable exports.
+  ["scr_napi.c", "napi"],
   // `scriptc build --large-pages`: executable code on transparent huge pages (Linux).
   ["scr_text_pages.c", "largePages"],
   ["scr_webstreams.c", "webStreams"],
@@ -767,6 +771,31 @@ export function variantsFor(source) {
       ],
     ])
       variants.push({ id, when, defines });
+    // A program that compiles WebAssembly binds the wasm unit's per-stack
+    // execution state on every fiber switch (SCR_WASM_FIBER_STATE): each
+    // stack keeps its own trap entries, externref keeps and stack limit, so
+    // a fiber that runs Wasm while another stack's Wasm call is live — a
+    // wasm import starting an async function, or, once stack switching
+    // lands, a suspending import parking its fiber — does not share the
+    // other stack's. Every build above gets its wasm twin; a program
+    // without WebAssembly keeps its object, byte for byte.
+    for (const { id, when, defines } of variants.slice()) {
+      variants.push({
+        id: `${id}-wasm`,
+        when: { ...when, wasm: true },
+        defines: [...defines, "SCR_WASM_FIBER_STATE"],
+      });
+    }
+  }
+  // A program that uses WebAssembly's stack switching (Suspending,
+  // promising, SuspendError) gets the build of the wasm unit that carries
+  // it; every other Wasm program keeps the default object, byte for byte.
+  if (source === "scr_wasm.c") {
+    variants.push({
+      id: "jspi",
+      when: { wasmJspi: true },
+      defines: ["SCR_WASM_JSPI"],
+    });
   }
   // A program that names getColorDepth or hasColors of a process stream it
   // holds as a value: the stream object asks scr_tty_colors.c for the two

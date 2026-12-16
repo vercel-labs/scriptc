@@ -39,6 +39,7 @@ import { fileHandleSignatures } from "./builtin-signatures/fileHandle.js";
 import { finalizationRegistrySignatures } from "./builtin-signatures/finalizationRegistry.js";
 import { fsSignatures } from "./builtin-signatures/fs.js";
 import { fspSignatures } from "./builtin-signatures/fsp.js";
+import { genSignatures } from "./builtin-signatures/gen.js";
 import { globalSignatures } from "./builtin-signatures/global.js";
 import { handleSignatures } from "./builtin-signatures/handle.js";
 import { httpSignatures } from "./builtin-signatures/http.js";
@@ -167,6 +168,7 @@ function buildLibFnSignatures() {
     ...finalizationRegistrySignatures,
     ...fsSignatures,
     ...fspSignatures,
+    ...genSignatures,
     ...globalSignatures,
     ...handleSignatures,
     ...httpSignatures,

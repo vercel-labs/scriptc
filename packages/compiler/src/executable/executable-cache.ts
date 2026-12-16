@@ -78,6 +78,11 @@ export interface EarlyExecutableNativeFeatures {
   webSocket?: boolean;
   eventTarget?: boolean;
   wasm?: boolean;
+  /** The stack-switching build of scr_wasm.c (SCR_WASM_JSPI). */
+  wasmJspi?: boolean;
+  /** The Node-API addon host (scr_napi.c) and the executable's exported
+   * napi_* symbols: a program that loads an addon through process.dlopen. */
+  napi?: boolean;
   warningReplace?: boolean;
   promiseRejectDyn?: boolean;
   jsObjectModel?: boolean;

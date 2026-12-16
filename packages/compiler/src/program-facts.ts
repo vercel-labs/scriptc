@@ -385,7 +385,7 @@ export const PROGRAM_FACTS: readonly ProgramFact[] = [
     setBy:
       "a delete of a property of a handle, or of a checked-dynamic value that may hold one, and any use of Reflect.deleteProperty",
     gates:
-      "%main installs the handle property table, so the delete hook answers a handle's delete (and a typed handle target is boxed for it) even when the program adds no own property",
+      "%main installs the handle property table, so the delete hook answers a handle's delete (and a typed handle target is boxed for it) even when the program adds no own property, and every graph walker guard is on from that install",
     narrower:
       "the deleted value at run time: a checked-dynamic value can hold a handle, so every delete of one counts",
     tracked: "designs/handle-expandos",

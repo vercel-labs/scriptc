@@ -1308,7 +1308,7 @@ function functionsUseFetch(functions: IrFunction[]): boolean {
  * property-table entries (in place), installs the table in %main (a program
  * that only deletes a handle's key installs it for the delete hook alone),
  * hands the runtime the member names the program shadows, and guards the
- * graph walkers of a program that adds properties to handles. */
+ * graph walkers of every program that installs the table. */
 export function applyHandleProperties(
   lowerer: Lowerer,
   functions: IrFunction[],
@@ -1382,7 +1382,7 @@ export function applyHandleProperties(
     });
     main.body.unshift(...prologue);
   }
-  if (handle) guardHandleConsumers(lowerer, functions);
+  guardHandleConsumers(lowerer, functions);
 }
 
 /** Whether a type holds a typed handle anywhere the dyn copy of the value

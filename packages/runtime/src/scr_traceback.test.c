@@ -68,6 +68,31 @@ int main(void) {
   check("named frame", scr_traceback_capture(), named_fields, 1);
   scr_stack_leave(&named);
 
+  /* A release build that records positions stores the running call site in
+   * that frame (the backend's position store): the position it recorded is
+   * the one the fields report. */
+  ScrStackFrame positioned;
+  scr_stack_enter_named(&positioned, "run", "app.py");
+  positioned.fn = "run";
+  positioned.script = "app.py";
+  positioned.line = 12;
+  positioned.column = 5;
+  const char *positioned_fields[] = {"run", "app.py", "12", "5"};
+  check("named frame with a recorded position", scr_traceback_capture(), positioned_fields, 1);
+  scr_stack_leave(&positioned);
+
+  /* A module's frame records its position the same way, with no name. */
+  ScrStackFrame positioned_module;
+  scr_stack_enter_named(&positioned_module, NULL, "app.py");
+  positioned_module.fn = NULL;
+  positioned_module.script = "app.py";
+  positioned_module.line = 20;
+  positioned_module.column = 1;
+  const char *positioned_module_fields[] = {"", "app.py", "20", "1"};
+  check("named module frame with a recorded position", scr_traceback_capture(),
+        positioned_module_fields, 1);
+  scr_stack_leave(&positioned_module);
+
   /* A module's top-level code has no name, so its line prints the file. */
   ScrStackFrame module_frame;
   scr_stack_enter_named(&module_frame, NULL, "app.py");

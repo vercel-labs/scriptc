@@ -79,22 +79,22 @@ static void call_site_where(const char *s, size_t n, size_t *script_len, unsigne
 static void frame_fields(const ScrStackFrame *frame, const char **name, size_t *name_len,
                          const char **script, size_t *script_len, unsigned *line,
                          unsigned *column) {
-  if (frame->text == NULL) {
-    /* A frame that names itself by its function name and file
-     * (scr_stack_enter_named) has no position to parse. */
-    call_site_name(frame->fn, name, name_len);
-    *script = frame->script != NULL ? frame->script : "";
-    *script_len = strlen(*script);
-    *line = 0;
-    *column = 0;
-    return;
-  }
   if (frame->line != 0) {
     call_site_name(frame->fn, name, name_len);
     *script = frame->script != NULL ? frame->script : "";
     *script_len = strlen(*script);
     *line = frame->line;
     *column = frame->column;
+    return;
+  }
+  if (frame->text == NULL) {
+    /* A frame entered by its name and file (scr_stack_enter_named) that
+     * recorded no position has none to parse. */
+    call_site_name(frame->fn, name, name_len);
+    *script = frame->script != NULL ? frame->script : "";
+    *script_len = strlen(*script);
+    *line = 0;
+    *column = 0;
     return;
   }
   const char *text = frame->text != NULL ? frame->text : "";

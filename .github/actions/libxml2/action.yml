@@ -78,8 +78,16 @@ runs:
         $prefix = "$env:RUNNER_TEMP\libxml2"
         # The same options the LLVM release build uses, so the headers and
         # symbols LLVMWindowsManifest was compiled against are all present.
+        #
+        # The runtime library must match the one the helper links. LLVM's
+        # Windows archive is a static-CRT build, so the helper links libucrt;
+        # a libxml2 built with CMake's MultiThreadedDLL default leaves its
+        # objects importing __imp_fopen and the rest of the dynamic CRT, which
+        # that link cannot resolve. libxml2 2.9.14 requires CMake 3.15, so
+        # CMP0091 is new and the property is honored.
         $configure = @(
           "-S", $source, "-B", $build, "-A", "x64",
+          "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded",
           "-DBUILD_SHARED_LIBS=OFF",
           "-DLIBXML2_WITH_C14N=OFF", "-DLIBXML2_WITH_CATALOG=OFF",
           "-DLIBXML2_WITH_DEBUG=OFF", "-DLIBXML2_WITH_DOCB=OFF",

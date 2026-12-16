@@ -310,11 +310,18 @@ jobs:
           else
             CC=clang AR=llvm-ar pnpm --filter @scriptc/${{ matrix.runtime }} build:native
           fi
+      # PowerShell returns only its last command's exit code, so a helper that
+      # failed to link let the runtime pack step report success and shipped a
+      # pack with no helper in it. Each command's code is checked, as in the
+      # other Windows steps here.
       - name: Build native packages (Windows)
         if: matrix.platform == 'windows-x64'
+        shell: pwsh
         run: |
           pnpm --filter @scriptc/${{ matrix.helper }} build:native
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pnpm --filter @scriptc/${{ matrix.runtime }} build:native
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify the macOS helper keeps no Homebrew runtime dependency
         if: startsWith(matrix.platform, 'darwin')
         run: |

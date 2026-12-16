@@ -1338,11 +1338,16 @@ static ScrDyn *scr_napi_get_keyed(ScrDyn *target, ScrDyn *key) {
   ScrStr *name = key->v.str;
   if (target->kind == SCR_DYN_ARR) {
     size_t index = 0;
-    if (scr_dyn_arr_index_key(name->data, name->len, &index)) return scr_dyn_arr_at(target, (double)index);
+    if (scr_dyn_arr_index_key(name->data, name->len, &index) &&
+        scr_dyn_arr_has_index(target, index))
+      return scr_dyn_arr_at(target, (double)index);
     /* Node reads an array's `length` as the live length, not a stored
      * member the object model has no table for. */
     if (name->len == 6 && memcmp(name->data, "length", 6) == 0)
       return scr_dyn_new_num((double)scr_dyn_arr_length(target));
+    /* A hole, an index past the dense prefix, and an inherited index are the
+     * named read's answer: it looks in the array's own property table and
+     * then reads each prototype with the array as the receiver. */
     return scr_dyn_arr_named_get(target, name);
   }
   return scr_dyn_obj_read(target, name->data, name->len);
@@ -1615,6 +1620,19 @@ static bool scr_napi_names_contain(ScrDyn *names, const ScrStr *name) {
   return false;
 }
 
+/** Whether `names` already holds the symbol `key`, by identity: two symbols
+ * with the same description are different keys. */
+static bool scr_napi_names_contain_symbol(ScrDyn *names, const ScrDyn *key) {
+  for (size_t i = 0; i < scr_dyn_arr_length(names); i++) {
+    ScrDyn *item = scr_dyn_arr_at(names, (double)i);
+    bool same = item != NULL && item->kind == SCR_DYN_SYMBOL &&
+                item->v.symbol.value == key->v.symbol.value;
+    scr_dyn_release(item);
+    if (same) return true;
+  }
+  return false;
+}
+
 /** Whether the own property `key` of `level` passes the napi_key_filter
  * bits (writable/enumerable/configurable). */
 static bool scr_napi_key_passes_filter(ScrDyn *level, ScrDyn *key, int filter) {
@@ -1649,6 +1667,13 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_all_property_names(
   ScrDyn *target = (ScrDyn *)object;
   if (!scr_napi_object_like(target)) return scr_napi_set_last_error(env, napi_object_expected);
   ScrDyn *names = scr_dyn_new_arr();
+  /* Every key a closer level holds, whatever the filter says about it: Node's
+   * key collection marks a key seen when it reaches its own level, so a
+   * non-enumerable own property hides the enumerable one of the same name
+   * farther up the chain, and no key is listed twice. Symbols are compared by
+   * identity, and an index key is recorded in its string spelling, which is
+   * what a kept number in `names` was built from. */
+  ScrDyn *seen = scr_dyn_new_arr();
   ScrDyn *level = scr_dyn_retain(target);
   while (level != NULL) {
     /* A builtin prototype's own members are all non-enumerable, so a walk
@@ -1667,22 +1692,25 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_all_property_names(
     if (!(key_filter & 8)) {
       ScrDyn *strings = scr_dyn_get_own_property_names(level);
       if (strings == NULL && scr_exc_pending()) {
+        scr_dyn_release(seen);
         scr_dyn_release(level);
         scr_dyn_release(names);
         return scr_napi_set_last_error(env, napi_pending_exception);
       }
       for (size_t i = 0; strings != NULL && i < scr_dyn_arr_length(strings); i++) {
         ScrDyn *key = scr_dyn_arr_at(strings, (double)i);
-        if (key != NULL && key->kind == SCR_DYN_STR && !scr_napi_names_contain(names, key->v.str) &&
-            scr_napi_key_passes_filter(level, key, level_filter)) {
-          if (key_conversion == 0) {
-            size_t index = 0;
-            if (scr_dyn_arr_index_key(key->v.str->data, key->v.str->len, &index))
-              scr_dyn_arr_push(names, scr_dyn_new_num((double)index));
-            else
+        if (key != NULL && key->kind == SCR_DYN_STR && !scr_napi_names_contain(seen, key->v.str)) {
+          scr_dyn_arr_push(seen, scr_dyn_retain(key));
+          if (scr_napi_key_passes_filter(level, key, level_filter)) {
+            if (key_conversion == 0) {
+              size_t index = 0;
+              if (scr_dyn_arr_index_key(key->v.str->data, key->v.str->len, &index))
+                scr_dyn_arr_push(names, scr_dyn_new_num((double)index));
+              else
+                scr_dyn_arr_push(names, scr_dyn_retain(key));
+            } else {
               scr_dyn_arr_push(names, scr_dyn_retain(key));
-          } else {
-            scr_dyn_arr_push(names, scr_dyn_retain(key));
+            }
           }
         }
         scr_dyn_release(key);
@@ -1693,8 +1721,11 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_all_property_names(
       ScrDyn *symbols = scr_dyn_get_own_property_symbols(level);
       for (size_t i = 0; symbols != NULL && i < scr_dyn_arr_length(symbols); i++) {
         ScrDyn *key = scr_dyn_arr_at(symbols, (double)i);
-        if (key != NULL && scr_napi_key_passes_filter(level, key, level_filter))
-          scr_dyn_arr_push(names, scr_dyn_retain(key));
+        if (key != NULL && !scr_napi_names_contain_symbol(seen, key)) {
+          scr_dyn_arr_push(seen, scr_dyn_retain(key));
+          if (scr_napi_key_passes_filter(level, key, level_filter))
+            scr_dyn_arr_push(names, scr_dyn_retain(key));
+        }
         scr_dyn_release(key);
       }
       scr_dyn_release(symbols);
@@ -1708,6 +1739,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_all_property_names(
     }
     level = next;
     if (scr_exc_pending()) {
+      scr_dyn_release(seen);
       scr_dyn_release(level);
       scr_dyn_release(names);
       return scr_napi_set_last_error(env, napi_pending_exception);
@@ -1715,6 +1747,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_all_property_names(
   }
   /* An own-only walk leaves the first level retained when it breaks. */
   scr_dyn_release(level);
+  scr_dyn_release(seen);
   *result = scr_napi_take(env, names);
   return scr_napi_clear_last_error(env);
 }
@@ -1880,8 +1913,11 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_has_element(napi_env env, napi_v
   if (object == NULL || result == NULL) return scr_napi_set_last_error(env, napi_invalid_arg);
   ScrDyn *target = (ScrDyn *)object;
   if (!scr_napi_object_like(target)) return scr_napi_set_last_error(env, napi_object_expected);
-  if (target->kind == SCR_DYN_ARR) {
-    *result = scr_dyn_arr_has_index(target, index);
+  /* `index in object` sees the array's own index past the dense prefix and
+   * the one its prototype holds, so only a present dense element answers the
+   * fast path. */
+  if (target->kind == SCR_DYN_ARR && scr_dyn_arr_has_index(target, index)) {
+    *result = true;
   } else {
     char key_text[16];
     int length = snprintf(key_text, sizeof key_text, "%u", (unsigned)index);
@@ -1889,6 +1925,7 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_has_element(napi_env env, napi_v
     *result = scr_dyn_in(target, key);
     scr_str_release(key);
   }
+  if (scr_exc_pending()) return scr_napi_set_last_error(env, napi_pending_exception);
   return scr_napi_clear_last_error(env);
 }
 
@@ -1899,12 +1936,21 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_get_element(napi_env env, napi_v
   ScrDyn *target = (ScrDyn *)object;
   if (!scr_napi_object_like(target)) return scr_napi_set_last_error(env, napi_object_expected);
   ScrDyn *value;
-  if (target->kind == SCR_DYN_ARR) {
+  /* An element the array holds densely is the fast read; Node reads a hole,
+   * an index past the dense prefix and an inherited index through the
+   * prototype chain like any other property. */
+  if (target->kind == SCR_DYN_ARR && scr_dyn_arr_has_index(target, index)) {
     value = scr_dyn_arr_at(target, (double)index);
   } else {
     char key_text[16];
     int length = snprintf(key_text, sizeof key_text, "%u", (unsigned)index);
-    value = scr_dyn_obj_read(target, key_text, (size_t)length);
+    if (target->kind == SCR_DYN_ARR) {
+      ScrStr *key = scr_str_new(key_text, (size_t)length);
+      value = scr_dyn_arr_named_get(target, key);
+      scr_str_release(key);
+    } else {
+      value = scr_dyn_obj_read(target, key_text, (size_t)length);
+    }
   }
   if (value == NULL) return scr_napi_set_last_error(env, napi_pending_exception);
   *result = scr_napi_take(env, value);

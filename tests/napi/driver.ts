@@ -17,6 +17,22 @@ const mode = process.env["NAPI_MODE"] ?? "load";
 // array's element storage as entries.
 const module: any = { exports: Object.create([1, 2]) };
 module.exports.own = 3;
+// Key-walk fixtures the addon fills in: a plain object two empty prototypes
+// deep, and an array whose prototype is a plain object, so an index reaches the
+// array only through the prototype chain. Both are hidden, so the key counts
+// the other cases print are unchanged.
+Object.defineProperty(module.exports, "chain", {
+  value: Object.create(Object.create({})),
+  enumerable: false,
+  configurable: true,
+});
+const tailed: number[] = [1];
+Object.setPrototypeOf(tailed, {});
+Object.defineProperty(module.exports, "tailed", {
+  value: tailed,
+  enumerable: false,
+  configurable: true,
+});
 // An object whose prototype is a frozen object: writing the inherited
 // read-only `ro` is a successful no-op, as is a write to a getter-only own
 // accessor, and a host that throws instead fails the comparison.

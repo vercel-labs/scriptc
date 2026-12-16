@@ -612,6 +612,123 @@ static void run_edge_checks(napi_env env) {
 }
 
 NAPI_FIXTURE_EXPORT int32_t node_api_module_get_api_version_v1(void);
+/* The property walk's key set. The driver hands this addon `chain`, a plain
+ * object two empty prototypes deep, and `tailed`, an array whose prototype is
+ * not Array.prototype; every key the walk sees is added here, so both sides
+ * build the same shape with the same calls.
+ *
+ * Node's key collection marks a key seen when it reaches the level that owns
+ * it, before the filter decides whether to list it: an own hidden `shadow`
+ * hides the inherited enumerable one, an index key keeps its string spelling
+ * for that comparison while it is listed as a number, and symbols are
+ * compared by identity. An element read sees the array's own and inherited
+ * indices, and `index in array` answers the same. */
+static void print_name_list(napi_env env, const char *label, napi_value names) {
+  uint32_t count = 0;
+  napi_get_array_length(env, names, &count);
+  printf("p3 names %s count=%u [", label, count);
+  for (uint32_t i = 0; i < count; i++) {
+    napi_value item = NULL;
+    napi_valuetype type = napi_undefined;
+    napi_get_element(env, names, i, &item);
+    napi_typeof(env, item, &type);
+    if (i > 0) printf(",");
+    if (type == napi_string) {
+      char buf[64];
+      size_t written = 0;
+      buf[0] = '\0';
+      napi_get_value_string_utf8(env, item, buf, sizeof buf, &written);
+      printf("%s", buf);
+    } else if (type == napi_number) {
+      double number = 0;
+      napi_get_value_double(env, item, &number);
+      printf("#%g", number);
+    } else {
+      printf("@%d", (int)type);
+    }
+  }
+  printf("]\n");
+}
+
+static void print_names(napi_env env, const char *label, napi_value object, int mode, int filter,
+                        int conversion) {
+  napi_value names = NULL;
+  napi_status status = napi_get_all_property_names(env, object, mode, filter, conversion, &names);
+  /* A failing call prints its status: the lane compares both sides, and no
+   * side answers a status for these shapes. */
+  if (status != napi_ok || names == NULL) {
+    printf("p3 names %s status=%d\n", label, (int)status);
+    return;
+  }
+  print_name_list(env, label, names);
+}
+
+static void run_property_walk_checks(napi_env env, napi_value exports) {
+  napi_value chain = NULL, tailed = NULL, level = NULL, deepest = NULL, array_proto = NULL;
+  napi_value symbol = NULL, description = NULL, value = NULL;
+  napi_get_named_property(env, exports, "chain", &chain);
+  napi_get_named_property(env, exports, "tailed", &tailed);
+  napi_get_prototype(env, chain, &level);
+  napi_get_prototype(env, level, &deepest);
+  napi_get_prototype(env, tailed, &array_proto);
+  napi_create_string_utf8(env, "walk", 4, &description);
+  napi_create_symbol(env, description, &symbol);
+
+  napi_create_string_utf8(env, "d", 1, &value);
+  napi_set_named_property(env, deepest, "deep", value);
+  /* The inherited level repeats the object's index, its symbol and the
+   * spelling of its hidden key. */
+  napi_create_string_utf8(env, "inherited-shadow", 16, &value);
+  napi_set_named_property(env, level, "shadow", value);
+  napi_create_string_utf8(env, "inherited-zero", 14, &value);
+  napi_set_element(env, level, 0, value);
+  napi_create_string_utf8(env, "inherited-sym", 13, &value);
+  napi_set_property(env, level, symbol, value);
+  napi_create_string_utf8(env, "own-a", 5, &value);
+  napi_set_named_property(env, chain, "a", value);
+  napi_create_string_utf8(env, "own-zero", 8, &value);
+  napi_set_element(env, chain, 0, value);
+  napi_create_string_utf8(env, "own-sym", 7, &value);
+  napi_set_property(env, chain, symbol, value);
+  {
+    napi_value hidden = NULL;
+    napi_property_descriptor descriptor;
+    napi_create_string_utf8(env, "own-hidden", 10, &hidden);
+    descriptor = (napi_property_descriptor){ "shadow", NULL, NULL, NULL, NULL, hidden, 0, NULL };
+    napi_define_properties(env, chain, 1, &descriptor);
+  }
+  /* The array's prototype holds one index it also holds itself and one past
+   * the array's own end. */
+  napi_create_string_utf8(env, "proto-zero", 10, &value);
+  napi_set_element(env, array_proto, 0, value);
+  napi_create_string_utf8(env, "proto-two", 9, &value);
+  napi_set_element(env, array_proto, 2, value);
+
+  print_names(env, "own_all", chain, 1, 0, 0);
+  print_names(env, "own_enum", chain, 1, 2, 0);
+  print_names(env, "own_all_strings", chain, 1, 0, 1);
+  print_names(env, "proto_enum", chain, 0, 2, 0);
+  print_names(env, "proto_enum_strings", chain, 0, 2, 1);
+  print_names(env, "proto_enum_symbols", chain, 0, 2 | 8, 0);
+  print_names(env, "proto_enum_nostrings", chain, 0, 2 | 16, 0);
+  {
+    static const uint32_t indices[4] = {0, 1, 2, 3};
+    for (size_t i = 0; i < 4; i++) {
+      bool present = false;
+      napi_has_element(env, tailed, indices[i], &present);
+      printf("p3 names has %u present=%d\n", indices[i], (int)present);
+    }
+  }
+  {
+    napi_value element = NULL;
+    napi_valuetype type = napi_undefined;
+    napi_get_element(env, tailed, 2, &element);
+    napi_typeof(env, element, &type);
+    printf("p3 names element 2 type=%d\n", (int)type);
+  }
+  print_names(env, "array_proto_enum", tailed, 0, 2, 0);
+}
+
 NAPI_FIXTURE_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports);
 
 int32_t node_api_module_get_api_version_v1(void) { return 8; }
@@ -649,6 +766,7 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
   run_primitive_checks(env);
   run_edge_checks(env);
   run_object_checks(env);
+  run_property_walk_checks(env, exports);
 
   {
     /* A sealed receiver still runs its prototype's accessor setter. */

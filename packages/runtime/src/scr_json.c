@@ -15647,21 +15647,6 @@ static bool scr_dyn_key_probe_computed(const ScrDyn *value, const ScrDyn *raw_ke
     scr_dyn_release(key);
     return found;
   }
-  if (value->kind == SCR_DYN_PROXY && mode != 0) {
-    /* A native Proxy answers an own symbol-keyed [[GetOwnProperty]] through
-     * its getOwnPropertyDescriptor trap, bound by the target's own symbol
-     * property, and keeps no symbol table to read. */
-    ScrDyn *descriptor = scr_dyn_symbol_own_descriptor(value, key);
-    bool found = descriptor != NULL && descriptor->kind != SCR_DYN_UNDEF;
-    if (found && mode == 2) {
-      ScrDyn *enumerable = scr_dyn_obj_get(descriptor, "enumerable", 10);
-      found = enumerable != NULL && scr_dyn_truthy(enumerable);
-      scr_dyn_release(enumerable);
-    }
-    scr_dyn_release(descriptor);
-    scr_dyn_release(key);
-    return found;
-  }
   ScrDyn *receiver = scr_dyn_symbol_receiver(value);
   ScrDynEntry *entry = receiver ? scr_dyn_symbol_entry(receiver, key, mode != 0) : NULL;
   bool found = entry && (mode != 2 || entry->enumerable);
@@ -19145,6 +19130,23 @@ ScrDyn *scr_dyn_add(const ScrDyn *left, const ScrDyn *right) {
   }
   scr_dyn_release(l);
   scr_dyn_release(r);
+  return out;
+}
+
+/* The text a string left operand of `+` takes from `right`: ToPrimitive with
+ * the default hint, then ToString, in the spec's order and through the same
+ * protocol scr_dyn_add runs (an object's Symbol.toPrimitive, valueOf and
+ * toString members, a BigInt's digits, a symbol's TypeError). The caller
+ * appends the answer in place, so a string the binding alone holds is not
+ * re-copied per append. +1, or NULL with the exception pending. */
+ScrStr *scr_dyn_add_string_suffix(const ScrDyn *right) {
+  ScrDyn *primitive = scr_dyn_add_primitive(right);
+  if (!primitive || scr_exc_pending()) {
+    scr_dyn_release(primitive);
+    return NULL;
+  }
+  ScrStr *out = scr_dyn_string_coerce(primitive);
+  scr_dyn_release(primitive);
   return out;
 }
 

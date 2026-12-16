@@ -4602,6 +4602,9 @@ export class Lowerer {
    * that can add own properties to a handle, so a typed handle operation of
    * a program without one keeps its own lowering (handle-properties.ts). */
   handleJsSources: boolean | undefined = undefined;
+  /** Whether the program deletes a key of a handle, or Reflect.deleteProperty
+   * reaches a value that may be one (handle-properties.ts). */
+  handleDeletes: boolean | undefined = undefined;
   /** The member names the program's own writes and definitions add, and
    * whether one of them is computed (handle-properties.ts). */
   fetchAdditions:
@@ -7732,6 +7735,7 @@ export class Lowerer {
     // its modules, so the answer is a memo computed on first use and the
     // census in handle-properties.ts reads it again when a unit replays.
     "handleJsSources",
+    "handleDeletes",
     "collectionPrototypePatches",
     // The inline `comptime` callbacks of a source file are its text, read
     // again when a unit replays (comptimeCallbacksOf in lower-comptime.ts).
@@ -8112,6 +8116,8 @@ export class Lowerer {
       fixed("errorPropertyDispatchRevision", () => this.errorPropertyDispatchRevision),
       fixed("childAdditions", () => this.childAdditions),
       fixed("handleAdditions", () => this.handleAdditions),
+      fixed("handleDeletes", () => this.handleDeletes),
+      fixed("fetchAdditions", () => this.fetchAdditions),
       fixed("emitterEventTable", () => this.emitterEventTable),
       fixed("emitterAnyNameListener", () => this.emitterAnyNameListener),
       fixed("globalObjectWrites", () => this.globalObjectWrites),
@@ -18020,7 +18026,12 @@ export class Lowerer {
     // add properties to a handle. It visits every body, reached or not, so
     // batch the receiver types it reads before collection; the census then
     // makes no per-node checker request inside a deferred body.
-    this.checker.prefetchCollectionTypes(handlePropertyScanRoots(parts.map((fp) => fp.sf)));
+    this.checker.prefetchCollectionTypes(
+      handlePropertyScanRoots(
+        this,
+        parts.map((fp) => fp.sf),
+      ),
+    );
     // Signature collection may read the initializer type of a default whose
     // body type still admits undefined (for example `value =
     // process.env.VALUE`). The expression executes only when reached, but

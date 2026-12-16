@@ -680,9 +680,11 @@ export function isRuntimeOptionalHttp2StreamRead(lowerer: Lowerer, node: ts.Expr
     expr = expr.expression;
   if (!ts.isPropertyAccessExpression(expr) || expr.name.text !== "stream") return false;
   const receiver = lowerer.typeOf(expr.expression);
+  const kind = lowerer.mapTypeOf(receiver)?.kind;
+  const symbol = ts.symbolNameOf(receiver.getSymbol());
   return (
-    lowerer.mapTypeOf(receiver)?.kind === "httpReq" &&
-    ts.symbolNameOf(receiver.getSymbol()) === "Http2ServerRequest"
+    (kind === "httpReq" && symbol === "Http2ServerRequest") ||
+    (kind === "httpRes" && symbol === "Http2ServerResponse")
   );
 }
 
@@ -2352,6 +2354,22 @@ function throughUnknownAssertion(
   return e;
 }
 
+/** Whether `expr` is the outer assertion of a double assertion whose inner
+ * hop asserts `unknown` or `any` (`value as unknown as T`). */
+function assertsThroughUnknown(
+  lowerer: Lowerer,
+  expr: ts.AsExpression | ts.TypeAssertion,
+): boolean {
+  const inner = throughUnknownAssertion(expr.expression);
+  if (inner === null) return false;
+  try {
+    const asserted = lowerer.checker.getTypeFromTypeNode(inner.type);
+    return (asserted.flags & (ts.TypeFlags.Unknown | ts.TypeFlags.Any)) !== 0;
+  } catch {
+    return false;
+  }
+}
+
 /** Whether no value of static type `from` can have the layout `to`: the two
  * are different layout families (an array is never a record or a class, and
  * a record is never an array), or `from` is no layout at all. Record and
@@ -2423,6 +2441,9 @@ export function noteDoubleAssertionWarning(
       return null;
     }
   })();
+  // A `null` or `undefined` source is a placeholder: a layout slot refuses
+  // the cast by name (SC2018), and a slot that can hold it keeps it.
+  if (sourceType !== null && (isUnitType(sourceType) || sourceType.kind === "void")) return;
   if (sourceType !== null && layoutKindsCannotMatch(lowerer, sourceType, target))
     lowerer.noteCastThroughUnknown(
       expr,
@@ -2544,6 +2565,18 @@ export function lowerAsExpression(
     inner = lowerer.lowerExpr(expr.expression);
   } finally {
     if (assertedOperand) lowerer.coercions.assertedOperand--;
+  }
+  // `null as unknown as Model`: a placeholder the program assigns before its
+  // first read. Node erases both assertions, and so does the lowering: the
+  // unit flows on to its slot, where a slot that holds it (`Model | null`,
+  // an unused value) keeps it, and a class, record or array slot refuses
+  // the cast by name (coerceToExpected, SC2018) rather than trap where
+  // Node runs on.
+  if (isUnitType(inner.type) && assertsThroughUnknown(lowerer, expr)) {
+    lowerer.unitPlaceholders.set(inner, expr);
+    const target = lowerer.mapAssertionTargetType(lowerer.checker.getTypeFromTypeNode(expr.type));
+    if (target?.kind === "object" || target?.kind === "record" || target?.kind === "array")
+      return inner;
   }
   const use = runtimeOptionalUseOf(expr);
   if (inner.type.kind === "union" && runtimeOptionalAssertionErases(lowerer, expr, inner, use))

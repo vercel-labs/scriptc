@@ -9,6 +9,7 @@ import type { Lowerer } from "./lowerer.js";
 import type { ClassInfo } from "./lower-classes.js";
 import {
   cycleEarlyBindings,
+  isJsSourceFile,
   locOf,
   moduleEarlyBindings,
   type CycleEarlyBinding,
@@ -16,6 +17,7 @@ import {
 import { unsupportedDiag } from "../../diagnostics/diagnostic.js";
 import {
   BOOL,
+  DYN,
   STRING,
   VOID,
   type IrExpr,
@@ -27,6 +29,7 @@ import {
   type SrcLoc,
 } from "../../ir/ir.js";
 import { everyStmt, mapExprChildren, mapStmtChildren } from "../../ir/traverse.js";
+import { jsTypeTagIn } from "../tsc-codes.js";
 
 /** One flagged binding: its storage, its flag, and the module bodies whose
  * top-level code only runs after the declaration (no check needed). */
@@ -75,6 +78,25 @@ const NO_STATIC_GLOBALS: ReadonlySet<string> = new Set();
 
 /** The flags of a callee that names no flagged static owner. */
 const NO_STATIC_FLAGS: readonly CycleInitFlag[] = [];
+
+/** A JavaScript object binding a closure can read before its declaration
+ * runs holds whatever its call initializer answered, which the lowering may
+ * keep checked-dynamic: lowerVarDecl widens such a slot to DYN after it
+ * lowers the call. A read lowered before the declaration would carry the
+ * checker's object type and then disagree with the widened slot, so the
+ * widening decision is taken here, before any read lowers. */
+function widenEarlyCallStorage(global: IrGlobal, declaration: ts.Node | undefined): void {
+  if (global.type.kind !== "object" && global.type.kind !== "record") return;
+  if (declaration === undefined || !ts.isVariableDeclaration(declaration)) return;
+  if (declaration.type !== undefined || !declaration.initializer) return;
+  if (!ts.isCallExpression(declaration.initializer)) return;
+  const sf = ts.getSourceFileOfNode(declaration);
+  if (!isJsSourceFile(sf)) return;
+  const list = declaration.parent;
+  const statement = list?.parent;
+  if (jsTypeTagIn(declaration, statement?.pos ?? declaration.pos)) return;
+  global.type = DYN;
+}
 
 /** Registers the initialization flags after global collection. Bindings
  * whose early access has no exact representation are refused: a `var`
@@ -164,6 +186,7 @@ export function markCycleEarlyBindings(lowerer: Lowerer): void {
     }
     const global = lowerer.globalsBySymbol.get(binding.symbol);
     if (global !== undefined && binding.folded === undefined) {
+      widenEarlyCallStorage(global, binding.symbol.valueDeclaration);
       registerInitFlag(lowerer, binding, global, false);
     }
   }

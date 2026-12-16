@@ -35,10 +35,10 @@ import {
 
 /** The composed crypto pattern: `randomBytes(n).toString(enc)` lowers
  * as ONE string-producing libCall — the Buffer between the two calls
- * never exists at runtime. Only literal "hex"/"base64" encodings lower
- * (the runtime implements exactly those); wider forms fall through to
- * the ordinary Buffer lowering. Null when this is not a toString on a
- * crypto.randomBytes call. */
+ * never exists at runtime. Only a number size and a literal "hex"/"base64"
+ * encoding fuse (the runtime implements exactly those); wider forms fall
+ * through to the ordinary Buffer lowering. Null when this is not a toString
+ * on a crypto.randomBytes call. */
 export function lowerCryptoComposedCall(
   lowerer: Lowerer,
   call: ts.CallExpression,
@@ -53,9 +53,9 @@ export function lowerCryptoComposedCall(
   const bi = lowerer.builtinImportOf(recv.expression);
   if (!bi || bi.module !== "crypto" || bi.member !== "randomBytes") return null;
   const loc = locOf(call);
-  // Only the exact composed shape fuses — one size argument, one literal
-  // "hex"/"base64" encoding. Anything else falls through (null): bare
-  // randomBytes lowers to a real Buffer through the crypto table, and
+  // Only the exact composed shape fuses: one number size argument, one
+  // literal "hex"/"base64" encoding. Anything else falls through (null):
+  // bare randomBytes lowers to a real Buffer through the crypto table, and
   // the .toString rides the ordinary Buffer method lowering.
   if (recv.arguments.nodes.length !== 1) return null;
   const encNode = call.arguments.nodes[0];
@@ -67,6 +67,11 @@ export function lowerCryptoComposedCall(
   ) {
     return null;
   }
+  // The fused entry takes the size as an f64, so a size of any other static
+  // type takes Node's run-time ERR_INVALID_ARG_TYPE through
+  // crypto.randomBytesAny instead, as the module call's own lowering does.
+  const sizeIr = lowerer.mapTypeOf(lowerer.typeOf(recv.arguments.nodes[0]!));
+  if (sizeIr?.kind !== "f64") return null;
   const size = lowerer.lowerExprExpecting(recv.arguments.nodes[0]!, F64);
   const enc = lowerer.lowerExprExpecting(encNode!, STRING);
   return {

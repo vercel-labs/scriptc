@@ -564,43 +564,45 @@ static bool scr_argon2_prepare(ScrDyn *algorithm, ScrDyn *parameters, ScrArgon2P
     return false;
   }
   plan->algorithm = alg;
-  plan->message = argon2_required_bytes(parameters, "message");
-  if (!plan->message) return false;
-  plan->nonce = argon2_required_bytes(parameters, "nonce");
-  if (!plan->nonce) {
-    argon2_plan_clear(plan);
-    return false;
+  /* Node reads the four numeric parameters before message and nonce, so a
+   * throwing getter reports its own error first, and validates their values
+   * only after message and nonce are read. A NULL read is a throwing
+   * getter: its exception stays pending and nothing further is read. */
+  ScrDyn *parallelism_value = scr_dyn_obj_read(parameters, "parallelism", 11);
+  ScrDyn *tag_value = parallelism_value ? scr_dyn_obj_read(parameters, "tagLength", 9) : NULL;
+  ScrDyn *memory_value = tag_value ? scr_dyn_obj_read(parameters, "memory", 6) : NULL;
+  ScrDyn *passes_value = memory_value ? scr_dyn_obj_read(parameters, "passes", 6) : NULL;
+  bool ok = passes_value != NULL;
+  if (ok) {
+    plan->message = argon2_required_bytes(parameters, "message");
+    ok = plan->message != NULL;
   }
-  if (scr_bytes_byte_len(plan->nonce) < 8 || scr_bytes_byte_len(plan->nonce) > 4294967295.0) {
+  if (ok) {
+    plan->nonce = argon2_required_bytes(parameters, "nonce");
+    ok = plan->nonce != NULL;
+  }
+  if (ok && (scr_bytes_byte_len(plan->nonce) < 8 ||
+             scr_bytes_byte_len(plan->nonce) > 4294967295.0)) {
     char message[160];
     snprintf(message, sizeof message,
              "The value of \"parameters.nonce.byteLength\" is out of range. It must be >= 8 && <= "
              "4294967295. Received %.0f",
              scr_bytes_byte_len(plan->nonce));
     scr_throw_error_msg_code(SCR_ERR_RANGE, message, strlen(message), "ERR_OUT_OF_RANGE");
-    argon2_plan_clear(plan);
-    return false;
+    ok = false;
   }
-  ScrDyn *parallelism_value = scr_dyn_obj_read(parameters, "parallelism", 11);
-  uint32_t parallelism = 0;
-  bool ok = parallelism_value && argon2_integer("parallelism", parallelism_value, 1, 16777215,
-                                                &parallelism);
-  if (parallelism_value) scr_dyn_release(parallelism_value);
-  ScrDyn *tag_value = ok ? scr_dyn_obj_read(parameters, "tagLength", 9) : NULL;
-  uint32_t tag_length = 0;
-  ok = ok && tag_value && argon2_integer("tagLength", tag_value, 4, 4294967295.0, &tag_length);
-  if (tag_value) scr_dyn_release(tag_value);
-  ScrDyn *memory_value = ok ? scr_dyn_obj_read(parameters, "memory", 6) : NULL;
-  uint32_t memory = 0;
-  ok = ok && memory_value &&
-       argon2_integer("memory", memory_value, 8.0 * parallelism, 4294967295.0, &memory);
-  if (memory_value) scr_dyn_release(memory_value);
-  ScrDyn *passes_value = ok ? scr_dyn_obj_read(parameters, "passes", 6) : NULL;
-  uint32_t passes = 0;
-  ok = ok && passes_value && argon2_integer("passes", passes_value, 1, 4294967295.0, &passes);
-  if (passes_value) scr_dyn_release(passes_value);
+  uint32_t parallelism = 0, tag_length = 0, memory = 0, passes = 0;
+  if (ok)
+    ok = argon2_integer("parallelism", parallelism_value, 1, 16777215, &parallelism);
+  if (ok) ok = argon2_integer("tagLength", tag_value, 4, 4294967295.0, &tag_length);
+  if (ok) ok = argon2_integer("memory", memory_value, 8.0 * parallelism, 4294967295.0, &memory);
+  if (ok) ok = argon2_integer("passes", passes_value, 1, 4294967295.0, &passes);
   if (ok) ok = argon2_optional_bytes(parameters, "secret", &plan->secret);
   if (ok) ok = argon2_optional_bytes(parameters, "associatedData", &plan->ad);
+  if (parallelism_value) scr_dyn_release(parallelism_value);
+  if (tag_value) scr_dyn_release(tag_value);
+  if (memory_value) scr_dyn_release(memory_value);
+  if (passes_value) scr_dyn_release(passes_value);
   if (!ok) {
     argon2_plan_clear(plan);
     return false;

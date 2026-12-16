@@ -692,6 +692,72 @@ static void run_edge_checks(napi_env env) {
     printf("p2b utf16 copied=%zu u0=%04x u1=%04x\n", copied, (unsigned)buf[0], (unsigned)buf[1]);
   }
 
+  /* Malformed UTF-8, the shapes a maximal-subpart decoder tells apart from one
+   * that consumes a whole truncated run: a truncated lead-and-continuation run,
+   * a valid prefix followed by a stray continuation, an invalid subsequence
+   * followed by a valid character, an overlong form, a surrogate, a code point
+   * above U+10FFFF, and an explicit length that cuts a valid sequence short.
+   * U+FFFD is 0xFFFD in the code units printed here. Node is the oracle: the
+   * compiled program must print the same units, and node_api_symbol_for must
+   * register the key its own string decode names. */
+  {
+    static const unsigned char auto_tail[] = {'a', 'b', 'c', 0xE0, 0xA0, 0};
+    static const unsigned char two_byte_short[] = {0xC2, 0xA9};
+    const struct {
+      const char *bytes;
+      size_t length;
+    } cases[] = {{"\x80", 1},
+                 {"\xC0\x80", 2},
+                 {"\xE0\x80\x80", 3},
+                 {"\xE0\xA0", 2},
+                 {"\xF0\x90\x80", 3},
+                 {"\xE0\xA0\x41", 3},
+                 {"\xE0\x41", 2},
+                 {"\xED\xA0\x80", 3},
+                 {"\xF4\x90\x80\x80", 4},
+                 {"\xE1\x80\x41", 3},
+                 {"\xF0\x9F\x41\x41", 4},
+                 {"\x80\x80", 2},
+                 {"\xFE\xFF", 2},
+                 {"\xF0\x80\x80\x80", 4},
+                 {"\xE0\xA0\x80\x80", 4},
+                 {"\xE1\x80\xC2\xA9", 4},
+                 {"\xF0\x9F\x92\xA9\x80\x41", 6},
+                 {"\xE0\x9F\x80", 3},
+                 {"\xF0\x8F\xBF\xBF", 4},
+                 {"\xC1\xBF\x41", 3},
+                 {(const char *)auto_tail, (size_t)-1},
+                 {(const char *)two_byte_short, 1}};
+    for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++) {
+      char16_t units[8] = {0};
+      size_t copied = 0;
+      napi_create_string_utf8(env, cases[c].bytes, cases[c].length, &value);
+      napi_get_value_string_utf16(env, value, units, 8, &copied);
+      printf("p2b utf8[%zu] units=%zu", c, copied);
+      for (size_t i = 0; i < copied; i++) printf(" %04x", (unsigned)units[i]);
+      /* The symbol registry key must be the string's own decode: rebuild the
+       * string from the units just read, register that spelling, and compare
+       * the two symbols. */
+      napi_value expected = NULL;
+      napi_value symbol = NULL;
+      napi_value expected_symbol = NULL;
+      char utf8[32];
+      size_t utf8_len = 0;
+      bool same = false;
+      node_api_symbol_for(env, cases[c].bytes, cases[c].length, &symbol);
+      napi_create_string_utf16(env, units, copied, &expected);
+      napi_get_value_string_utf8(env, expected, utf8, sizeof utf8, &utf8_len);
+      node_api_symbol_for(env, utf8, utf8_len, &expected_symbol);
+      napi_strict_equals(env, symbol, expected_symbol, &same);
+      printf(" symbol_same=%d\n", (int)same);
+    }
+  }
+
+  /* A second byte outside the lead's narrowed range invalidates the lead
+   * alone: E0 takes A0..BF, ED takes 80..9F and F4 takes 80..8F, so a byte
+   * outside those ranges leaves each continuation byte to be replaced on its
+   * own. The label differs from the table above because these cases are a
+   * second set, not more of the same one. */
   {
     const struct {
       const char *bytes;
@@ -707,7 +773,7 @@ static void run_edge_checks(napi_env env) {
       size_t copied = 0;
       napi_create_string_utf8(env, cases[c].bytes, cases[c].length, &value);
       napi_get_value_string_utf16(env, value, units, 8, &copied);
-      printf("p2b utf8[%zu] units=%zu", c, copied);
+      printf("p2c utf8[%zu] units=%zu", c, copied);
       for (size_t i = 0; i < copied; i++) printf(" %04x", (unsigned)units[i]);
       printf("\n");
     }
@@ -744,6 +810,123 @@ static void run_exception_checks(napi_env env) {
 }
 
 NAPI_FIXTURE_EXPORT int32_t node_api_module_get_api_version_v1(void);
+/* The property walk's key set. The driver hands this addon `chain`, a plain
+ * object two empty prototypes deep, and `tailed`, an array whose prototype is
+ * not Array.prototype; every key the walk sees is added here, so both sides
+ * build the same shape with the same calls.
+ *
+ * Node's key collection marks a key seen when it reaches the level that owns
+ * it, before the filter decides whether to list it: an own hidden `shadow`
+ * hides the inherited enumerable one, an index key keeps its string spelling
+ * for that comparison while it is listed as a number, and symbols are
+ * compared by identity. An element read sees the array's own and inherited
+ * indices, and `index in array` answers the same. */
+static void print_name_list(napi_env env, const char *label, napi_value names) {
+  uint32_t count = 0;
+  napi_get_array_length(env, names, &count);
+  printf("p3 names %s count=%u [", label, count);
+  for (uint32_t i = 0; i < count; i++) {
+    napi_value item = NULL;
+    napi_valuetype type = napi_undefined;
+    napi_get_element(env, names, i, &item);
+    napi_typeof(env, item, &type);
+    if (i > 0) printf(",");
+    if (type == napi_string) {
+      char buf[64];
+      size_t written = 0;
+      buf[0] = '\0';
+      napi_get_value_string_utf8(env, item, buf, sizeof buf, &written);
+      printf("%s", buf);
+    } else if (type == napi_number) {
+      double number = 0;
+      napi_get_value_double(env, item, &number);
+      printf("#%g", number);
+    } else {
+      printf("@%d", (int)type);
+    }
+  }
+  printf("]\n");
+}
+
+static void print_names(napi_env env, const char *label, napi_value object, int mode, int filter,
+                        int conversion) {
+  napi_value names = NULL;
+  napi_status status = napi_get_all_property_names(env, object, mode, filter, conversion, &names);
+  /* A failing call prints its status: the lane compares both sides, and no
+   * side answers a status for these shapes. */
+  if (status != napi_ok || names == NULL) {
+    printf("p3 names %s status=%d\n", label, (int)status);
+    return;
+  }
+  print_name_list(env, label, names);
+}
+
+static void run_property_walk_checks(napi_env env, napi_value exports) {
+  napi_value chain = NULL, tailed = NULL, level = NULL, deepest = NULL, array_proto = NULL;
+  napi_value symbol = NULL, description = NULL, value = NULL;
+  napi_get_named_property(env, exports, "chain", &chain);
+  napi_get_named_property(env, exports, "tailed", &tailed);
+  napi_get_prototype(env, chain, &level);
+  napi_get_prototype(env, level, &deepest);
+  napi_get_prototype(env, tailed, &array_proto);
+  napi_create_string_utf8(env, "walk", 4, &description);
+  napi_create_symbol(env, description, &symbol);
+
+  napi_create_string_utf8(env, "d", 1, &value);
+  napi_set_named_property(env, deepest, "deep", value);
+  /* The inherited level repeats the object's index, its symbol and the
+   * spelling of its hidden key. */
+  napi_create_string_utf8(env, "inherited-shadow", 16, &value);
+  napi_set_named_property(env, level, "shadow", value);
+  napi_create_string_utf8(env, "inherited-zero", 14, &value);
+  napi_set_element(env, level, 0, value);
+  napi_create_string_utf8(env, "inherited-sym", 13, &value);
+  napi_set_property(env, level, symbol, value);
+  napi_create_string_utf8(env, "own-a", 5, &value);
+  napi_set_named_property(env, chain, "a", value);
+  napi_create_string_utf8(env, "own-zero", 8, &value);
+  napi_set_element(env, chain, 0, value);
+  napi_create_string_utf8(env, "own-sym", 7, &value);
+  napi_set_property(env, chain, symbol, value);
+  {
+    napi_value hidden = NULL;
+    napi_property_descriptor descriptor;
+    napi_create_string_utf8(env, "own-hidden", 10, &hidden);
+    descriptor = (napi_property_descriptor){ "shadow", NULL, NULL, NULL, NULL, hidden, 0, NULL };
+    napi_define_properties(env, chain, 1, &descriptor);
+  }
+  /* The array's prototype holds one index it also holds itself and one past
+   * the array's own end. */
+  napi_create_string_utf8(env, "proto-zero", 10, &value);
+  napi_set_element(env, array_proto, 0, value);
+  napi_create_string_utf8(env, "proto-two", 9, &value);
+  napi_set_element(env, array_proto, 2, value);
+
+  print_names(env, "own_all", chain, 1, 0, 0);
+  print_names(env, "own_enum", chain, 1, 2, 0);
+  print_names(env, "own_all_strings", chain, 1, 0, 1);
+  print_names(env, "proto_enum", chain, 0, 2, 0);
+  print_names(env, "proto_enum_strings", chain, 0, 2, 1);
+  print_names(env, "proto_enum_symbols", chain, 0, 2 | 8, 0);
+  print_names(env, "proto_enum_nostrings", chain, 0, 2 | 16, 0);
+  {
+    static const uint32_t indices[4] = {0, 1, 2, 3};
+    for (size_t i = 0; i < 4; i++) {
+      bool present = false;
+      napi_has_element(env, tailed, indices[i], &present);
+      printf("p3 names has %u present=%d\n", indices[i], (int)present);
+    }
+  }
+  {
+    napi_value element = NULL;
+    napi_valuetype type = napi_undefined;
+    napi_get_element(env, tailed, 2, &element);
+    napi_typeof(env, element, &type);
+    printf("p3 names element 2 type=%d\n", (int)type);
+  }
+  print_names(env, "array_proto_enum", tailed, 0, 2, 0);
+}
+
 NAPI_FIXTURE_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports);
 
 int32_t node_api_module_get_api_version_v1(void) { return 8; }
@@ -781,6 +964,31 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
   run_primitive_checks(env);
   run_edge_checks(env);
   run_object_checks(env);
+  run_property_walk_checks(env, exports);
+
+  {
+    /* A sealed receiver still runs its prototype's accessor setter. */
+    napi_value sealed = NULL, value = NULL, read_value = NULL;
+    int32_t got = -1;
+    napi_get_named_property(env, exports, "sealed", &sealed);
+    napi_create_int32(env, 5, &value);
+    napi_status st = napi_set_named_property(env, sealed, "hook", value);
+    napi_get_named_property(env, sealed, "hook", &read_value);
+    napi_get_value_int32(env, read_value, &got);
+    printf("p3 sealed_setter status=%d got=%d\n", (int)st, (int)got);
+  }
+
+  {
+    /* A write to an inherited read-only property is a successful no-op. */
+    napi_value probe = NULL, value = NULL, read_value = NULL;
+    int32_t got = -1;
+    napi_get_named_property(env, exports, "probe", &probe);
+    napi_create_int32(env, 7, &value);
+    napi_status st = napi_set_named_property(env, probe, "ro", value);
+    napi_get_named_property(env, probe, "ro", &read_value);
+    napi_get_value_int32(env, read_value, &got);
+    printf("p3 inherited_ro status=%d got=%d\n", (int)st, (int)got);
+  }
 
   {
     /* The driver gives exports one own and one inherited enumerable key;
@@ -803,6 +1011,19 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
   }
 
   {
+    /* A write to a getter-only own accessor is a successful no-op that keeps
+     * the getter's answer. The driver defines the accessor before dlopen:
+     * napi_define_properties takes a data property here. */
+    napi_value five = NULL, read_value = NULL;
+    int32_t got = -1;
+    napi_create_int32(env, 5, &five);
+    napi_status write = napi_set_named_property(env, exports, "only_get", five);
+    napi_get_named_property(env, exports, "only_get", &read_value);
+    napi_get_value_int32(env, read_value, &got);
+    printf("p3 getter_only status=%d got=%d\n", (int)write, (int)got);
+  }
+
+  {
     /* Adding a name to a frozen object is a successful no-op. */
     napi_value object = NULL, value = NULL;
     bool present = false;
@@ -815,16 +1036,40 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
   }
 
   {
-    /* A configurable symbol property on an array deletes. */
-    napi_value array = NULL, symbol = NULL, held = NULL;
+    /* A configurable symbol property on an array deletes, and the read after
+     * it is undefined: the entry lives on the array's own symbol table, not on
+     * its named-property table. */
+    napi_value array = NULL, symbol = NULL, held = NULL, back = NULL;
     bool deleted = false, present = false;
+    napi_valuetype type = napi_undefined;
     napi_create_array(env, &array);
     napi_create_symbol(env, NULL, &symbol);
     napi_create_int32(env, 1, &held);
     napi_set_property(env, array, symbol, held);
     napi_status ds = napi_delete_property(env, array, symbol, &deleted);
     napi_has_property(env, array, symbol, &present);
-    printf("p3 symbol_array status=%d deleted=%d present=%d\n", (int)ds, (int)deleted, (int)present);
+    napi_get_property(env, array, symbol, &back);
+    napi_typeof(env, back, &type);
+    printf("p3 symbol_array status=%d deleted=%d present=%d back=%d\n", (int)ds, (int)deleted,
+           (int)present, (int)type);
+  }
+
+  {
+    /* A non-configurable symbol property on an array keeps its entry: the
+     * delete reports false and raises nothing. */
+    napi_value array = NULL, symbol = NULL, held = NULL;
+    napi_property_descriptor fixed = {NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL};
+    bool deleted = true, present = false;
+    napi_create_array(env, &array);
+    napi_create_symbol(env, NULL, &symbol);
+    napi_create_int32(env, 2, &held);
+    fixed.name = symbol;
+    fixed.value = held;
+    napi_define_properties(env, array, 1, &fixed);
+    napi_status ds = napi_delete_property(env, array, symbol, &deleted);
+    napi_has_property(env, array, symbol, &present);
+    printf("p3 symbol_array_fixed status=%d deleted=%d present=%d\n", (int)ds, (int)deleted,
+           (int)present);
   }
 
   {

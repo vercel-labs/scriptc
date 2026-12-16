@@ -25,6 +25,9 @@
  *   heapLimitMb                 The --max-old-space-size of every Node-hosted self-compile. That
  *                               heap may fill at most HEAP_LIMIT_SHARE of it, so the limit is
  *                               raised on purpose, before builds start to fail on it.
+ *   platformHeapLimits          Per-host overrides of heapLimitMb, for a runner whose memory is
+ *                               smaller than the limit the rest use (a release platform id, as in
+ *                               .github/release-platforms.json).
  *   sourceCostAllowance         Percent of compile time a change's own source may add beyond its
  *                               share of source bytes, for the change that sets it (the gate's
  *                               paired check; seconds are not budgeted, since the same build
@@ -75,7 +78,7 @@ export const BUDGET_FILE = "scripts/self-compile-budget.json";
 /** The self-hosted compiler's entry, relative to a checkout. */
 export const SELF_ENTRY = "packages/compiler/src/native/cli.ts";
 /** The heap limit of a checkout without a budget file. */
-export const DEFAULT_HEAP_LIMIT_MB = 8192;
+export const DEFAULT_HEAP_LIMIT_MB = 12288;
 /** How far the live heap per source byte may exceed the budget. The measurement repeats exactly;
  * the tolerance is room for ordinary changes to move the ratio a little either way. */
 export const HEAP_TOLERANCE = 0.05;
@@ -128,6 +131,12 @@ export function readBudget(root) {
 /** The --max-old-space-size of a checkout's Node-hosted self-compiles. */
 export function heapLimitMb(budget) {
   return budget?.heapLimitMb?.value ?? DEFAULT_HEAP_LIMIT_MB;
+}
+
+/** The --max-old-space-size of a self-compile on `platform` (a release platform id): a host whose
+ * runner has less memory than the rest run with platformHeapLimits. */
+export function heapLimitMbFor(budget, platform) {
+  return budget?.platformHeapLimits?.value?.[platform] ?? heapLimitMb(budget);
 }
 
 /** Every file a program reads: the entry and its relative imports. */

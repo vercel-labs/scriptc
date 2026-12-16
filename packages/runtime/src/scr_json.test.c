@@ -12,6 +12,7 @@
 long scr_str_live_count(void);
 long scr_dyn_key_live_count(void);
 void scr_layout_reset_idle(void);
+void scr_layout_key_strs_usage(size_t *bytes, size_t *budget);
 #endif
 
 static void put(ScrDyn *map, ScrDyn *key, ScrDyn *value) {
@@ -897,6 +898,86 @@ static void shared_property_keys(void) {
 #ifdef SCR_RC_AUDIT
   scr_layout_reset_idle();
   assert(scr_dyn_key_live_count() == before);
+#endif
+}
+
+/* The key of `object`'s Object.keys at `i` equals `bytes`. */
+static void assert_walk_key(ScrDyn *keys, size_t i, const char *bytes, size_t len) {
+  assert(keys->kind == SCR_DYN_ARR && i < keys->v.arr.len);
+  ScrStr *key = keys->v.arr.items[i]->v.str;
+  assert(key->len == len && !memcmp(key->data, bytes, len));
+}
+
+/* Key walks over layout-mode objects cache each layout's key strings. A
+ * long key that many layouts extend is one string, not one per layout, the
+ * cache stays within its byte budget however many wide layouts are walked
+ * (walks past it build their keys and report the same ones), and every
+ * cached string goes with the layouts. */
+static void layout_key_strings_bounded(void) {
+#ifdef SCR_RC_AUDIT
+  scr_layout_reset_idle();
+  long strings_before = scr_str_live_count();
+  long keys_before = scr_dyn_key_live_count();
+  size_t bytes, budget;
+  scr_layout_key_strs_usage(&bytes, &budget);
+  assert(bytes == 0);
+#endif
+  enum { LONG_KEY = 64 * 1024, SIBLINGS = 1000 };
+  char *long_key = malloc(LONG_KEY);
+  assert(long_key);
+  memset(long_key, 'k', LONG_KEY);
+  for (int i = 0; i < SIBLINGS; i++) {
+    ScrDyn *object = scr_dyn_new_obj();
+    scr_dyn_obj_set(object, long_key, LONG_KEY, scr_dyn_new_num(i));
+    char name[32];
+    int length = snprintf(name, sizeof name, "sibling-%d", i);
+    scr_dyn_obj_set(object, name, (size_t)length, scr_dyn_new_num(i));
+    assert(object->v.obj.layout);
+    ScrDyn *keys = scr_dyn_obj_keys(object);
+    assert(keys->v.arr.len == 2);
+    assert_walk_key(keys, 0, long_key, LONG_KEY);
+    assert_walk_key(keys, 1, name, (size_t)length);
+    scr_dyn_release(keys);
+    scr_dyn_release(object);
+  }
+#ifdef SCR_RC_AUDIT
+  /* One copy of the long key, plus a small array and key per sibling: a
+   * copy per layout would be SIBLINGS * LONG_KEY. */
+  scr_layout_key_strs_usage(&bytes, &budget);
+  assert(bytes < 2 * (size_t)LONG_KEY + (size_t)SIBLINGS * 256);
+#endif
+  /* Chains of distinct 1 KiB keys walked after every added key: far more
+   * key bytes than the budget once every walk has cached its layout. */
+  enum { KEY = 1024, CHAINS = 12, WIDTH = 250 };
+  char *key = malloc(KEY);
+  assert(key);
+  for (int chain = 0; chain < CHAINS; chain++) {
+    ScrDyn *object = scr_dyn_new_obj();
+    for (int i = 0; i < WIDTH; i++) {
+      memset(key, 'a' + chain % 26, KEY);
+      int length = snprintf(key, KEY, "%d-%d", chain, i);
+      key[length] = '_';
+      scr_dyn_obj_set(object, key, KEY, scr_dyn_new_num(i));
+      ScrDyn *keys = scr_dyn_obj_keys(object);
+      assert(keys->v.arr.len == (size_t)(i + 1));
+      assert_walk_key(keys, (size_t)i, key, KEY);
+      scr_dyn_release(keys);
+#ifdef SCR_RC_AUDIT
+      scr_layout_key_strs_usage(&bytes, &budget);
+      assert(bytes <= budget);
+#endif
+    }
+    scr_dyn_release(object);
+  }
+  free(key);
+  free(long_key);
+  assert(!scr_exc_pending());
+#ifdef SCR_RC_AUDIT
+  scr_layout_reset_idle();
+  scr_layout_key_strs_usage(&bytes, &budget);
+  assert(bytes == 0);
+  assert(scr_str_live_count() == strings_before);
+  assert(scr_dyn_key_live_count() == keys_before);
 #endif
 }
 
@@ -2364,6 +2445,7 @@ int main(void) {
   checked_storage();
   wide_layout_snapshot_growth();
   shared_property_keys();
+  layout_key_strings_bounded();
   named_record_assignment();
   checked_leaf_cycles();
   error_payload_cycles();

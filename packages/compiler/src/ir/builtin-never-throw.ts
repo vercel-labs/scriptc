@@ -24,6 +24,7 @@ import { httpNeverThrow } from "./builtin-never-throw/http.js";
 import { http2NeverThrow } from "./builtin-never-throw/http2.js";
 import { inspNeverThrow } from "./builtin-never-throw/insp.js";
 import { strNeverThrow } from "./builtin-never-throw/str.js";
+import { jsNeverThrow } from "./builtin-never-throw/js.js";
 import { numNeverThrow } from "./builtin-never-throw/num.js";
 import { mkdtempResultNeverThrow } from "./builtin-never-throw/mkdtempResult.js";
 import { moduleNeverThrow } from "./builtin-never-throw/module.js";
@@ -32,6 +33,7 @@ import { nodeIslandNeverThrow } from "./builtin-never-throw/nodeIsland.js";
 import { perfNeverThrow } from "./builtin-never-throw/perf.js";
 import { processNeverThrow } from "./builtin-never-throw/process.js";
 import { promiseNeverThrow } from "./builtin-never-throw/promise.js";
+import { punycodeNeverThrow } from "./builtin-never-throw/punycode.js";
 import { readableNeverThrow } from "./builtin-never-throw/readable.js";
 import { recordNeverThrow } from "./builtin-never-throw/record.js";
 import { seaNeverThrow } from "./builtin-never-throw/sea.js";
@@ -92,6 +94,7 @@ export const NEVER_THROW_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   ...http2NeverThrow,
   ...inspNeverThrow,
   ...strNeverThrow,
+  ...jsNeverThrow,
   ...numNeverThrow,
   ...mkdtempResultNeverThrow,
   ...moduleNeverThrow,
@@ -100,6 +103,7 @@ export const NEVER_THROW_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
   ...perfNeverThrow,
   ...processNeverThrow,
   ...promiseNeverThrow,
+  ...punycodeNeverThrow,
   ...readableNeverThrow,
   ...recordNeverThrow,
   ...seaNeverThrow,

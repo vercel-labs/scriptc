@@ -153,6 +153,7 @@ import {
 import { analyzeFinalFields, type FinalFields } from "../../ir/final-fields.js";
 import { foldConstantGlobals } from "../../ir/constant-globals.js";
 import { dropUnusedConstantGlobals } from "../../ir/unused-constants.js";
+import { dropUnusedClassFields } from "../../ir/unused-fields.js";
 import { dropUnwrittenPropertyBags } from "../../ir/property-bags.js";
 import { freezeInitOnlyGlobals } from "../../ir/init-only-globals.js";
 import { hoistFinalFieldReads } from "../../ir/field-values.js";
@@ -709,6 +710,11 @@ export interface LlvmTargetOptions {
   boxedUnions?: ReadonlySet<string>;
   /** Select the WASI libc entry-point convention. */
   wasi?: boolean;
+  /** Emit WebAssembly SIMD128 in a WASI module: every function carries
+   * `"target-features"="+simd128"`, so LLVM lowers vector code it derives
+   * to `v128` operations. On unless the build turned it off
+   * (`--no-wasm-simd`), and never on a non-WASI target. */
+  wasmSimd?: boolean;
   /** Library archive assembly may move the volatile identity getters into a
    * separate translation unit. Public/direct emission keeps them by default. */
   emitLibraryIdentity?: boolean;
@@ -970,15 +976,18 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
                           inlineArraysPass(
                             options,
                             inlineExpressionFunctions(
-                              dropUnusedConstantGlobals(
-                                foldConstantGlobals(
-                                  copyStableCaptures(
-                                    resolveSelfCaptures(
-                                      hoistFinalFieldReads(
-                                        freezeInitOnlyGlobals(
-                                          holdCharLocalsAsUnits(
-                                            dropUnwrittenPropertyBags(
-                                              runPairedWhileLoopsAsFor(mod, nodes),
+                              dropUnusedClassFields(
+                                dropUnusedConstantGlobals(
+                                  foldConstantGlobals(
+                                    copyStableCaptures(
+                                      resolveSelfCaptures(
+                                        hoistFinalFieldReads(
+                                          freezeInitOnlyGlobals(
+                                            holdCharLocalsAsUnits(
+                                              dropUnwrittenPropertyBags(
+                                                runPairedWhileLoopsAsFor(mod, nodes),
+                                                nodes,
+                                              ),
                                               nodes,
                                             ),
                                             nodes,
@@ -993,7 +1002,6 @@ function prepareModule(input: IrModule, options: LlvmTargetOptions): PreparedMod
                                   ),
                                   nodes,
                                 ),
-                                nodes,
                               ),
                               nodes,
                             ),
@@ -1760,6 +1768,9 @@ export class LlEmitter {
    * indices; see ShapeHost.nextCycKind). */
   private cycKinds = 0;
   readonly wasi: boolean;
+  /** Whether the WASI module carries `"target-features"="+simd128"`
+   * (wasmSimd): always false for a native target. */
+  readonly wasmSimd: boolean;
   /** Synchronous generator bodies compile to LLVM switched coroutines (a
    * heap frame resumed by an ordinary call) instead of running on a fiber
    * stack. Worker programs keep fibers (context shutdown unwinds suspended
@@ -2794,6 +2805,7 @@ export class LlEmitter {
     this.ffiExtendNarrowIntegers =
       options.wasi === true || ffiExtendsNarrowIntegers(options.targetTriple);
     this.wasi = options.wasi === true;
+    this.wasmSimd = this.wasi && options.wasmSimd !== false;
     /* Native synchronous generators run as stackless coroutines on
      * single-threaded executables only. Worker executables' async bodies
      * take the same form (stacklessAsyncAllowed): their coroutine frame

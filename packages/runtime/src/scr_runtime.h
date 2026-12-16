@@ -41,6 +41,8 @@
 #include "scr_events_emitter.h"
 #include "scr_stream.h"
 #include "scr_exception.h"
+/* Captured stack frames for producer entry wrappers (scr_traceback.c). */
+#include "scr_traceback.h"
 #include "scr_lib.h"
 #include "scr_dc.h"
 #include "scr_child.h"

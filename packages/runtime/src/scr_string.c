@@ -2476,11 +2476,34 @@ double scr_str_last_index_of(ScrStr *s, ScrStr *needle) {
   return scr_str_last_index_of_from(s, needle, INFINITY);
 }
 
+/* Records the proven-ASCII fact a direct count of a short receiver found.
+ * A proven-ASCII string must own no index entry (its release skips the
+ * purge), so any cursor a character read left for it is dropped first;
+ * callers in this file look an entry up after their length read, never
+ * before. */
+static __attribute__((noinline)) void scr_str_short_prove(ScrStr *s) {
+  scr_sidx_purge(s);
+  s->ascii = 1;
+}
+
+/* The UTF-16 length of a short (at most 64-byte) receiver that is not
+ * proven ASCII, counted directly: claiming an index entry for it would
+ * evict the cursor of a long receiver being scanned meanwhile. Strings
+ * built at run time (a template with a number, a join) reach their reader
+ * without the bit, so a count that finds every byte ASCII records it, and
+ * the reads after it (each .length and s[i] of a loop over the string)
+ * answer by identity instead of counting again. Immortal strings are
+ * shared and may be read-only, so they are never written. */
+static inline size_t scr_str_short_units(ScrStr *s) {
+  size_t units = scr_utf16_units_short(s->data, s->len);
+  if (units == s->len && s->rc != SIZE_MAX && scr_bytes_all_ascii(s->data, s->len))
+    scr_str_short_prove(s);
+  return units;
+}
+
 double scr_str_utf16_len(ScrStr *s) {
   if (s->ascii) return (double)s->len;
-  /* A short receiver is counted directly: claiming an index entry for it
-   * would evict the cursor of a long receiver being scanned meanwhile. */
-  if (s->len <= 64) return (double)(int64_t)scr_utf16_units_short(s->data, s->len);
+  if (s->len <= 64) return (double)(int64_t)scr_str_short_units(s);
   ScrSidx *last = scr_sidx_last; /* a scan's receiver, length known */
   if (last && last->s == s && last->u16len != SCR_U16_UNKNOWN)
     return (double)(int64_t)last->u16len; /* lengths fit int64_t */
@@ -2508,7 +2531,7 @@ double scr_str_utf16_len(ScrStr *s) {
  * here, without the call. */
 static inline size_t scr_str_len16(ScrStr *s) {
   if (s->ascii) return s->len;
-  if (s->len <= 64) return scr_utf16_units_short(s->data, s->len);
+  if (s->len <= 64) return scr_str_short_units(s);
   return (size_t)scr_str_utf16_len(s);
 }
 
@@ -2704,6 +2727,14 @@ bool scr_str_starts_with_from(ScrStr *s, ScrStr *needle, double position) {
   double pos = scr_to_integer_or_infinity(position);
   if (pos <= 0) return scr_str_starts_with(s, needle);
   if (pos >= (double)s->len || needle->len > s->len) return false;
+  /* Two proven-ASCII strings index UTF-16 units and bytes the same way, so
+   * the position is already a byte offset and nothing can fall inside a
+   * surrogate pair. */
+  if (s->ascii && needle->ascii) {
+    size_t start_byte = (size_t)pos;
+    return needle->len <= s->len - start_byte &&
+           memcmp(s->data + start_byte, needle->data, needle->len) == 0;
+  }
   ScrSidx *e = scr_sidx_for(s);
   if (scr_needle_halves_pairs(needle)) {
     size_t len16 = scr_sidx_len(s, e);
@@ -2720,6 +2751,14 @@ bool scr_str_ends_with_from(ScrStr *s, ScrStr *needle, double end_position) {
   if (needle->len == 0) return true;
   if (needle->len > s->len) return false;
   if (end_position >= (double)s->len) return scr_str_ends_with(s, needle);
+  /* Proven-ASCII strings need no index map and have no surrogate pairs for a
+   * needle to half-match, so the clamped unit position is a byte offset. */
+  if (s->ascii && needle->ascii) {
+    size_t end_byte = scr_str_clamp_u16_position(end_position, s->len);
+    if (needle->len > end_byte) return false;
+    return memcmp(s->data + (end_byte - needle->len), needle->data,
+                  needle->len) == 0;
+  }
   /* A second receiver lookup can evict the first receiver's entry. Resolve
    * the needle before borrowing the haystack entry for both conversions. */
   size_t needle16 = scr_sidx_len(needle, scr_sidx_for(needle));
@@ -2989,15 +3028,40 @@ static bool scr_is_js_whitespace(uint32_t cp) {
   }
 }
 
-ScrStr *scr_str_trim(ScrStr *s) {
-  size_t b = 0, e = s->len;
-  while (b < e) {
+/* A byte below 0x80 is one of that set's members exactly when it is the
+ * space or one of the five TAB-through-CR bytes, so a trim scan over ASCII
+ * bytes never has to decode. Every other member of the set is multi-byte. */
+static inline bool scr_is_ascii_js_whitespace(unsigned char c) {
+  return c == 0x20 || (c >= 0x09 && c <= 0x0D);
+}
+
+/* The first byte of the leading whitespace run of [b, end). */
+static size_t scr_str_trimmed_start(ScrStr *s, size_t b, size_t end) {
+  while (b < end) {
+    unsigned char c = (unsigned char)s->data[b];
+    if (c < 0x80) {
+      if (!scr_is_ascii_js_whitespace(c)) break;
+      b++;
+      continue;
+    }
     size_t adv;
     uint32_t cp = scr_utf8_decode(s->data + b, &adv);
     if (!scr_is_js_whitespace(cp)) break;
     b += adv;
   }
+  return b;
+}
+
+/* Where the trailing whitespace run of [b, e) starts: the end of the span's
+ * last non-whitespace character, or b when the span is all whitespace. */
+static size_t scr_str_trimmed_end(ScrStr *s, size_t b, size_t e) {
   while (e > b) {
+    unsigned char last = (unsigned char)s->data[e - 1];
+    if (last < 0x80) {
+      if (!scr_is_ascii_js_whitespace(last)) break;
+      e--;
+      continue;
+    }
     size_t cs = e - 1; /* back up to the lead byte of the last char */
     while (cs > b && ((unsigned char)s->data[cs] & 0xC0) == 0x80) cs--;
     size_t adv;
@@ -3005,7 +3069,25 @@ ScrStr *scr_str_trim(ScrStr *s) {
     if (!scr_is_js_whitespace(cp)) break;
     e = cs;
   }
-  return scr_str_from_span(s->data + b, e - b);
+  return e;
+}
+
+/* The +1 result for the trimmed [b, e) span: the shared empty string when
+ * nothing is left, the receiver itself when no character was trimmed (kept
+ * through scr_str_scratch_keep, which copies a transient stack slice rather
+ * than lending it onward), and otherwise a copy that carries a proven-ASCII
+ * receiver's flag instead of scanning the copied bytes again. */
+static ScrStr *scr_str_trim_result(ScrStr *s, size_t b, size_t e) {
+  if (e <= b) return scr_str_empty();
+  if (b == 0 && e == s->len) return scr_str_scratch_keep(s);
+  return s->ascii ? scr_str_from_span_ascii(s->data + b, e - b)
+                  : scr_str_from_span(s->data + b, e - b);
+}
+
+ScrStr *scr_str_trim(ScrStr *s) {
+  size_t b = scr_str_trimmed_start(s, 0, s->len);
+  size_t e = scr_str_trimmed_end(s, b, s->len);
+  return scr_str_trim_result(s, b, e);
 }
 
 ScrStr *scr_str_ascii_char(unsigned code) {
@@ -3035,27 +3117,13 @@ ScrStr *scr_str_char_at(ScrStr *s, double i) {
 /* trimStart()/trimEnd(): the one-sided halves of trim — same exact JS
  * WhiteSpace ∪ LineTerminator set, same scan loops. */
 ScrStr *scr_str_trim_start(ScrStr *s) {
-  size_t b = 0;
-  while (b < s->len) {
-    size_t adv;
-    uint32_t cp = scr_utf8_decode(s->data + b, &adv);
-    if (!scr_is_js_whitespace(cp)) break;
-    b += adv;
-  }
-  return scr_str_from_span(s->data + b, s->len - b);
+  size_t b = scr_str_trimmed_start(s, 0, s->len);
+  return scr_str_trim_result(s, b, s->len);
 }
 
 ScrStr *scr_str_trim_end(ScrStr *s) {
-  size_t e = s->len;
-  while (e > 0) {
-    size_t cs = e - 1; /* back up to the lead byte of the last char */
-    while (cs > 0 && ((unsigned char)s->data[cs] & 0xC0) == 0x80) cs--;
-    size_t adv;
-    uint32_t cp = scr_utf8_decode(s->data + cs, &adv);
-    if (!scr_is_js_whitespace(cp)) break;
-    e = cs;
-  }
-  return scr_str_from_span(s->data, e);
+  size_t e = scr_str_trimmed_end(s, 0, s->len);
+  return scr_str_trim_result(s, 0, e);
 }
 
 /* Split owns a fresh array and appends only present string values. Fill an

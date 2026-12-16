@@ -179,6 +179,9 @@ export interface CcOptions {
   conversionTrace?: boolean;
   /** for await over checked-dynamic values: compiles scr_dyn_for_await.c. */
   dynForAwait?: boolean;
+  /** for-of over a checked-dynamic array stepped by index: compiles
+   * scr_dyn_array_iter.c. */
+  dynArrayIter?: boolean;
   /** The keyed collections' prototype objects and member values, their
    * constructors' adder lookup and the ES2025 Set compositions: compiles
    * scr_dyn_collections.c. */
@@ -209,6 +212,8 @@ export interface CcOptions {
   recordSourceGet?: boolean;
   /** Code-point and raw-byte string operations (scr_str_cp.c). */
   stringCodepoints?: boolean;
+  /** Captured stack frames (scr_traceback.c). */
+  tracebacks?: boolean;
   /** Decimal digit forms for float formatting (scr_float_digits.c). */
   floatDigits?: boolean;
   /** A join of an array of strings: compiles scr_arr_join_str.c. */
@@ -279,6 +284,9 @@ export interface CcOptions {
   eventTarget?: boolean;
   /** The WebAssembly API: compiles scr_wasm.c. */
   wasm?: boolean;
+  /** SCR_WASM_JSPI: the build of scr_wasm.c with WebAssembly.Suspending,
+   * WebAssembly.promising and SuspendError. */
+  wasmJspi?: boolean;
   /** SCR_WARNING_REPLACE: process.emitWarning replacement support. */
   warningReplace?: boolean;
   /** SCR_PROMISE_REJECT_DYN: the scr_async.c build with the reject closure
@@ -616,6 +624,8 @@ export interface LibArchiveOptions {
   recordSourceGet?: boolean;
   /** Code-point and raw-byte string operations (scr_str_cp.c). */
   stringCodepoints?: boolean;
+  /** Captured stack frames (scr_traceback.c). */
+  tracebacks?: boolean;
   /** Decimal digit forms for float formatting (scr_float_digits.c). */
   floatDigits?: boolean;
   /** See CcOptions.arrJoinStr: the join of an array of strings

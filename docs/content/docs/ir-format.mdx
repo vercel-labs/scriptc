@@ -183,6 +183,13 @@ Twelve additive `core-static` `libCall`s serve producers whose strings are UTF-8
 | `str.toBytesRaw(string)` | Raw byte copy into a fresh `bytes<u8>` (Go `[]byte(string)`). |
 
 The runtime unit is optional: a module that calls none of them links none of `scr_str_cp.c`.
+
+## Tracebacks
+
+`traceback.capture()` returns the running source frames as a flat `array<string>` of four strings per frame, innermost first: `[fn0, file0, line0, col0, fn1, ...]`. `fn` and `file` are `""` when absent; `line` and `col` are decimal strings, `"0"` when unknown. It requires the `exceptions` capability. A module that calls it gets the compiler's frame-push instrumentation; a module that does not pays no frame overhead and links no traceback runtime.
+
+The producer's entry wrapper formats its language's traceback from the array (Python iterates outermost first and prints `Traceback (most recent call last):`; Go prints `panic:` and frames innermost first) and chooses the exit status.
+
 ## Float digit helpers
 
 Four additive `libCall`s format floating-point values the way Go's `fmt` and Python's `format` do. They are part of `core-static`, and a compiler that lacks them refuses them with `SC3012`:

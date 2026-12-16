@@ -491,3 +491,339 @@ main();
   );
   expect(libCalls(mod, "fetch.responseText")).toBe(0);
 });
+
+test("a write through an untyped parameter installs the handle property table", async () => {
+  const mod = await compileIr(
+    `import * as crypto from "node:crypto";
+function setTag(h: any): void {
+  h.tag = 1;
+}
+setTag(crypto.createECDH("prime256v1"));
+`,
+    "ts",
+  );
+  expect(installOf(mod)).toMatchObject({
+    kind: "exprStmt",
+    expr: { kind: "libCall", fn: "handle.propsInstall", args: [{ kind: "numLit", value: 0 }] },
+  });
+});
+
+test("a read through an untyped parameter installs nothing", async () => {
+  const mod = await compileIr(
+    `import * as crypto from "node:crypto";
+function readTag(h: any): unknown {
+  return h.tag;
+}
+console.log(readTag(crypto.createECDH("prime256v1")));
+`,
+    "ts",
+  );
+  const main = mod.functions.find((f) => f.name === ENTRY_NAME);
+  expect(main, "%main").toBeDefined();
+  expect(main!.body.some((stmt) => JSON.stringify(stmt).includes('"handle.propsInstall"'))).toBe(
+    false,
+  );
+});
+
+test("a delete of a DiffieHellman's seeded own property installs the handle property table", async () => {
+  const mod = await compileIr(
+    `"use strict";
+const crypto = require("node:crypto");
+const dh = crypto.createDiffieHellman(512);
+delete dh.verifyError;
+`,
+    "js",
+  );
+  expect(installOf(mod)).toMatchObject({
+    kind: "exprStmt",
+    expr: { kind: "libCall", fn: "handle.propsInstall", args: [{ kind: "numLit", value: 0 }] },
+  });
+});
+
+test("a reflective delete of a handle an untyped helper receives installs the handle property table", async () => {
+  const mod = await compileIr(
+    `"use strict";
+const crypto = require("node:crypto");
+function drop(target, key) {
+  return Reflect.deleteProperty(target, key);
+}
+console.log(drop(crypto.getDiffieHellman("modp5"), "verifyError"));
+`,
+    "js",
+  );
+  expect(installOf(mod)).toMatchObject({
+    kind: "exprStmt",
+    expr: { kind: "libCall", fn: "handle.propsInstall", args: [{ kind: "numLit", value: 0 }] },
+  });
+});
+
+test("an own-name walk of a handle an untyped helper receives installs the handle property table", async () => {
+  const mod = await compileIr(
+    `"use strict";
+const crypto = require("node:crypto");
+function names(target) {
+  return Object.keys(target);
+}
+console.log(names(crypto.createDiffieHellman(512)));
+`,
+    "js",
+  );
+  expect(installOf(mod)).toMatchObject({
+    kind: "exprStmt",
+    expr: { kind: "libCall", fn: "handle.propsInstall", args: [{ kind: "numLit", value: 0 }] },
+  });
+});
+
+test("an own-name walk reached through a function value installs the handle property table", async () => {
+  const mod = await compileIr(
+    `"use strict";
+const crypto = require("node:crypto");
+const names = Object.keys;
+console.log(names(crypto.getDiffieHellman("modp5")));
+`,
+    "js",
+  );
+  expect(installOf(mod)).toMatchObject({
+    kind: "exprStmt",
+    expr: { kind: "libCall", fn: "handle.propsInstall", args: [{ kind: "numLit", value: 0 }] },
+  });
+});
+
+test("a program that builds no crypto handle installs nothing for a reflective delete", async () => {
+  const mod = await compileIr(
+    `"use strict";
+function drop(target, key) {
+  return Reflect.deleteProperty(target, key);
+}
+console.log(drop({ a: 1 }, "a"), Object.keys({ b: 2 }).length);
+`,
+    "js",
+  );
+  const main = mod.functions.find((f) => f.name === ENTRY_NAME);
+  expect(main, "%main").toBeDefined();
+  expect(main!.body.some((stmt) => JSON.stringify(stmt).includes('"handle.propsInstall"'))).toBe(
+    false,
+  );
+});
+
+test("a program that only hashes installs nothing for a write through an untyped parameter", async () => {
+  const mod = await compileIr(
+    `import * as crypto from "node:crypto";
+function setTag(h: any): void {
+  h.tag = 1;
+}
+const map = new Map<string, number>();
+setTag(map);
+setTag(crypto.createHash("sha1"));
+console.log(map.size);
+`,
+    "ts",
+  );
+  const main = mod.functions.find((f) => f.name === ENTRY_NAME);
+  expect(main, "%main").toBeDefined();
+  expect(main!.body.some((stmt) => JSON.stringify(stmt).includes('"handle.propsInstall"'))).toBe(
+    false,
+  );
+});
+
+test("a Reflect.ownKeys read of a typed crypto handle installs the handle property table", async () => {
+  const mod = await compileIr(
+    `"use strict";
+const crypto = require("node:crypto");
+const group = crypto.getDiffieHellman("modp5");
+console.log(Reflect.ownKeys(group).join(","));
+`,
+    "js",
+  );
+  expect(installOf(mod)).toMatchObject({
+    kind: "exprStmt",
+    expr: { kind: "libCall", fn: "handle.propsInstall", args: [{ kind: "numLit", value: 0 }] },
+  });
+});
+
+test("an own-name walk of a plain object installs nothing in a program that builds a crypto handle", async () => {
+  const mod = await compileIr(
+    `"use strict";
+const crypto = require("node:crypto");
+const dh = crypto.createDiffieHellman(512);
+console.log(Object.keys({ a: 1 }).length, dh.verifyError);
+`,
+    "js",
+  );
+  const main = mod.functions.find((f) => f.name === ENTRY_NAME);
+  expect(main, "%main").toBeDefined();
+  expect(main!.body.some((stmt) => JSON.stringify(stmt).includes('"handle.propsInstall"'))).toBe(
+    false,
+  );
+});
+
+test("a Reflect.ownKeys read of a plain object installs nothing in a program that builds a crypto handle", async () => {
+  const mod = await compileIr(
+    `"use strict";
+const crypto = require("node:crypto");
+const dh = crypto.createDiffieHellman(512);
+console.log(Reflect.ownKeys({ a: 1 }).join(","), dh.verifyError);
+`,
+    "js",
+  );
+  const main = mod.functions.find((f) => f.name === ENTRY_NAME);
+  expect(main, "%main").toBeDefined();
+  expect(main!.body.some((stmt) => JSON.stringify(stmt).includes('"handle.propsInstall"'))).toBe(
+    false,
+  );
+});
+
+test("an own-name walk of a typed crypto handle installs the handle property table", async () => {
+  const mod = await compileIr(
+    `import * as crypto from "node:crypto";
+const ecdh = crypto.createECDH("prime256v1");
+console.log(Object.keys(ecdh).length);
+`,
+    "ts",
+  );
+  expect(installOf(mod)).toMatchObject({
+    kind: "exprStmt",
+    expr: { kind: "libCall", fn: "handle.propsInstall", args: [{ kind: "numLit", value: 0 }] },
+  });
+});
+
+test("an own-name walk of a union of crypto handle classes installs the handle property table", async () => {
+  const mod = await compileIr(
+    `import * as crypto from "node:crypto";
+const dh = crypto.createDiffieHellman(512);
+const group = crypto.getDiffieHellman("modp5");
+function keys(value: typeof dh | typeof group): number {
+  return Reflect.ownKeys(value).length + Object.getOwnPropertyNames(value).length;
+}
+console.log(keys(dh), keys(group));
+`,
+    "ts",
+  );
+  expect(installOf(mod)).toMatchObject({
+    kind: "exprStmt",
+    expr: { kind: "libCall", fn: "handle.propsInstall", args: [{ kind: "numLit", value: 0 }] },
+  });
+});
+
+test("a member write on a union of crypto handle classes installs the handle property table", async () => {
+  const mod = await compileIr(
+    `import * as crypto from "node:crypto";
+const dh = crypto.createDiffieHellman(512);
+const ecdh = crypto.createECDH("prime256v1");
+function rebind(value: typeof dh | typeof ecdh): void {
+  value.generateKeys = value.generateKeys;
+}
+rebind(dh);
+rebind(ecdh);
+console.log(dh.getPrime().length, ecdh.getPublicKey().length);
+`,
+    "ts",
+  );
+  expect(installOf(mod)).toMatchObject({
+    kind: "exprStmt",
+    expr: { kind: "libCall", fn: "handle.propsInstall", args: [{ kind: "numLit", value: 0 }] },
+  });
+});
+
+test("an own-name walk of a union outside the crypto classes installs nothing", async () => {
+  const mod = await compileIr(
+    `import * as crypto from "node:crypto";
+const dh = crypto.createDiffieHellman(512);
+function keys(value: Map<string, number> | Set<number>): number {
+  return Reflect.ownKeys(value).length;
+}
+console.log(keys(new Map()), keys(new Set()), dh.getPrime().length);
+`,
+    "ts",
+  );
+  expect(installOf(mod)).not.toMatchObject({ expr: { fn: "handle.propsInstall" } });
+});
+
+test("a bracket-spelled own-name walk of a typed crypto handle installs the handle property table", async () => {
+  const mod = await compileIr(
+    `"use strict";
+const crypto = require("node:crypto");
+const dh = crypto.createDiffieHellman(512);
+console.log(Reflect["ownKeys"](dh).length, Object["getOwnPropertyNames"](dh).length);
+`,
+    "js",
+  );
+  expect(installOf(mod)).toMatchObject({
+    kind: "exprStmt",
+    expr: { kind: "libCall", fn: "handle.propsInstall", args: [{ kind: "numLit", value: 0 }] },
+  });
+});
+
+test("a bracket-spelled definition on a typed crypto handle grants the member it names", async () => {
+  const mod = await compileIr(
+    `"use strict";
+const crypto = require("node:crypto");
+const dh = crypto.createDiffieHellman(512);
+Reflect["defineProperty"](dh, "getPublicKey", { value: () => 1 });
+console.log(dh.getPublicKey());
+`,
+    "js",
+  );
+  const main = mod.functions.find((f) => f.name === ENTRY_NAME);
+  expect(main, "%main").toBeDefined();
+  expect(main!.body[0]).toMatchObject({
+    kind: "exprStmt",
+    expr: { kind: "libCall", fn: "handle.propsGrant", args: [{ kind: "strLit" }] },
+  });
+  expect(JSON.stringify(main!.body[0])).toContain("DiffieHellman:getPublicKey");
+});
+
+test("a definition through an untyped helper installs the table in a program that builds a crypto handle", async () => {
+  const mod = await compileIr(
+    `"use strict";
+const crypto = require("node:crypto");
+function put(h) {
+  return Object.defineProperty(h, "note", { value: 7 });
+}
+const dh = crypto.createDiffieHellman(512);
+put(dh);
+console.log(dh.note, dh.verifyError);
+`,
+    "js",
+  );
+  expect(installOf(mod)).toMatchObject({
+    kind: "exprStmt",
+    expr: { kind: "libCall", fn: "handle.propsInstall", args: [{ kind: "numLit", value: 0 }] },
+  });
+});
+
+test("a definition through an untyped helper installs nothing in a program that builds no crypto handle", async () => {
+  const mod = await compileIr(
+    `"use strict";
+function put(h) {
+  return Object.defineProperty(h, "note", { value: 7 });
+}
+const o = {};
+put(o);
+console.log(o.note);
+`,
+    "js",
+  );
+  const main = mod.functions.find((f) => f.name === ENTRY_NAME);
+  expect(main, "%main").toBeDefined();
+  expect(main!.body.some((stmt) => JSON.stringify(stmt).includes('"handle.propsInstall"'))).toBe(
+    false,
+  );
+});
+
+test("an own-name walk of a Map installs nothing in a program that builds a crypto handle", async () => {
+  const mod = await compileIr(
+    `"use strict";
+const crypto = require("node:crypto");
+const dh = crypto.createDiffieHellman(512);
+const map = new Map([["a", 1]]);
+console.log(Reflect.ownKeys(map).length, Object.getOwnPropertyNames(map).length, dh.verifyError);
+`,
+    "js",
+  );
+  const main = mod.functions.find((f) => f.name === ENTRY_NAME);
+  expect(main, "%main").toBeDefined();
+  expect(main!.body.some((stmt) => JSON.stringify(stmt).includes('"handle.propsInstall"'))).toBe(
+    false,
+  );
+});

@@ -8,13 +8,16 @@
  * and its identity is the native object, so its properties live in a side
  * table keyed by that object: one ordinary null-prototype checked object
  * per handle, the representation functions and byte views use for theirs.
- * The object carries the handle's integrity state too. The table keeps
- * each handle it describes alive until the thread exits (Date and RegExp
- * frees report no disposal, so the key cannot be weak). The fetch classes
- * are the exception in both directions: their unit adopts the table into
- * the native object and traces it, so the cycle collector sees a property
- * that refers back to its handle and reclaims the two together, and the
- * unit reports the release that frees the object, which drops the slot.
+ * The object carries the handle's integrity state too. A class whose unit
+ * reports the release that frees its objects (scr_dyn.h's released hook)
+ * keys the table by the object alone and drops the slot with it: the fetch
+ * classes, and the crypto cipher, DiffieHellman and ECDH classes. The other
+ * classes report no disposal, so their slot retains the handle until the
+ * thread exits. The fetch classes are the exception in both directions:
+ * their unit adopts the table into the native object and traces it, so the
+ * cycle collector sees a property that refers back to its handle and
+ * reclaims the two together, and the unit reports the release that frees
+ * the object, which drops the slot.
  *
  * scr_json.c's JavaScript object model build asks this unit, through
  * scr_dyn_handle_props_hooks, about every own-property operation of a
@@ -44,6 +47,7 @@ typedef struct {
   ScrDyn *props;  /* null-prototype checked object; owned here unless the
                      native unit adopted it, then borrowed */
   bool owns_props;
+  bool retains;
 } ScrHandleProps;
 
 static SCR_TL ScrHandleProps *hp_slots;
@@ -55,16 +59,24 @@ static SCR_TL bool hp_wrapped[SCR_DYNH_CAPACITY];
  * name grant allows one. The child's tag is always open (its compiler side
  * already routes every member through the box). */
 static SCR_TL bool hp_members_open[SCR_DYNH_CAPACITY];
-/* The fetch classes. Their table is the exception to the retention rule
- * above: scr_fetch.c reports the release that frees a Request, Response or
- * Headers list through the released hook, so the entry goes with its handle
- * instead of keeping it alive until the thread exits (a server would leak
- * one entry per request). Their member names are open too: the writes that
- * add properties to them come from untyped JavaScript, which no grant
- * string can census. */
+/* The fetch classes. Their table is the exception in the other direction:
+ * scr_fetch.c adopts it into the native object, which traces it, so an
+ * expando that names its handle is reclaimed with it. Their member names are
+ * open too: the writes that add properties to them come from untyped
+ * JavaScript, which no grant string can census. */
 static bool hp_fetch_tag(ScrDynHandleTag tag) {
   return tag == SCR_DYNH_FETCH_REQUEST || tag == SCR_DYNH_FETCH_RESPONSE ||
          tag == SCR_DYNH_FETCH_HEADERS;
+}
+/* The classes whose unit reports the release that frees a handle
+ * (scr_dyn.h's released hook): the fetch classes, and the crypto cipher,
+ * key-agreement and ECDH classes. Their slot keys the table by the object
+ * alone, so inspecting a handle never keeps it alive, and the entry goes
+ * when the handle does instead of at thread exit. */
+static bool hp_weak_tag(ScrDynHandleTag tag) {
+  return hp_fetch_tag(tag) || tag == SCR_DYNH_CIPHER || tag == SCR_DYNH_DECIPHER ||
+         tag == SCR_DYNH_DIFFIE_HELLMAN || tag == SCR_DYNH_DIFFIE_HELLMAN_GROUP ||
+         tag == SCR_DYNH_ECDH;
 }
 typedef struct {
   ScrDynHandleTag tag;
@@ -92,12 +104,7 @@ static void hp_cleanup(void) {
     /* A fetch unit adopted its table, and the native object releases it
      * (the collector frees both when the handle is unreachable). */
     if (slots[i].owns_props) scr_dyn_release(slots[i].props);
-    /* An adopted table (the fetch classes and the X509 certificate) belongs
-     * to its native object, which releases it with itself: the slot kept a
-     * weak pointer and retained nothing, so the handle must not be released
-     * again here — a certificate still held at exit would be freed twice. */
-    if (!slots[i].owns_props) continue;
-    hp_orig[slots[i].tag]->release(slots[i].ptr);
+    if (slots[i].retains) hp_orig[slots[i].tag]->release(slots[i].ptr);
   }
   free(slots);
   for (size_t i = 0; i < hp_grant_n; i++) free(hp_grants[i].name);
@@ -130,12 +137,12 @@ static ScrDyn *hp_find(const void *ptr) {
   }
 }
 
-/* The released hook (scr_dyn.h): the fetch unit's final release drops the
- * slot, so it never names a freed object. The fetch unit adopted its table,
- * so the slot does not own it; the native object released it in the same
- * teardown (or the collector frees both). A table the slot still owns is
- * released here after the slot is gone, because a value in it can release
- * another fetch handle. */
+/* The released hook (scr_dyn.h): a unit's final release of a handle whose
+ * slot does not retain it drops the slot, so it never names a freed object.
+ * A fetch class adopted its table, so the slot does not own it; the native
+ * object released it in the same teardown (or the collector frees both). A
+ * crypto class's table the slot still owns is released here after the slot
+ * is gone, because a value in it can release another fetch handle. */
 static void hp_released(const void *handle) {
   if (!hp_capacity) return;
   for (size_t i = hp_bucket(handle);; i = (i + 1) & (hp_capacity - 1)) {
@@ -148,6 +155,9 @@ static void hp_released(const void *handle) {
     return;
   }
 }
+
+/* hp_released for a unit to call through a weak reference (scr_dyn.h). */
+void scr_dyn_handle_props_released(const void *handle) { hp_released(handle); }
 
 static void hp_grow(void) {
   ScrHandleProps *old = hp_slots;
@@ -175,6 +185,17 @@ static bool hp_entry(const ScrDyn *props, const char *key, size_t key_len, ScrDy
 
 static bool hp_has(const ScrDyn *props, const char *key, size_t key_len) {
   return props && scr_dyn_obj_index_of(props, key, key_len) != SIZE_MAX;
+}
+
+/* A call a saved method value of this handle makes runs the class's
+ * implementation, not the property the program wrote over that name. The
+ * marker is consumed here: it covers this dispatch only. */
+static bool hp_from_method_value(void *h, const char *method) {
+  if (scr_dyn_method_value_target != h || scr_dyn_method_value_name == NULL) return false;
+  if (strcmp(scr_dyn_method_value_name, method) != 0) return false;
+  scr_dyn_method_value_target = NULL;
+  scr_dyn_method_value_name = NULL;
+  return true;
 }
 
 /* A property the program added, read with the handle as `this`: an
@@ -227,6 +248,7 @@ static ScrDyn *hp_method_value(void *h, const char *key, size_t key_len) {
 #define HP_TAGS(X) \
   X(DATE) X(REGEXP) X(MAP) X(SET) X(WEAK_MAP) X(WEAK_SET) \
   X(ARRAY_BUFFER) X(SHARED_ARRAY_BUFFER) X(FINALIZATION_REGISTRY) X(WEAK_REF) \
+  X(CIPHER) X(DECIPHER) X(DIFFIE_HELLMAN) X(DIFFIE_HELLMAN_GROUP) X(ECDH) \
   X(FETCH_REQUEST) X(FETCH_RESPONSE) X(FETCH_HEADERS) X(X509_CERT)
 
 static bool hp_accepts(ScrDynHandleTag tag) {
@@ -259,7 +281,7 @@ static ScrDyn *hp_invoke_tag(ScrDynHandleTag tag, void *h, ScrDyn *self, const c
   size_t len = strlen(method);
   const ScrDynHandleOps *orig = hp_orig[tag];
   ScrDyn *fn = NULL;
-  if (hp_has(props, method, len)) {
+  if (!hp_from_method_value(h, method) && hp_has(props, method, len)) {
     fn = hp_read(props, self, method, len);
   } else if (orig->invoke) {
     return orig->invoke(h, self, method, args, argc, what);
@@ -411,17 +433,54 @@ static ScrDyn *hp_props_of_box(const ScrDyn *handle) {
    * .adopt_props: the fetch classes and the X509 certificate) holds it
    * itself; the slot keeps a weak pointer and the handle releases the table
    * with itself, so a dropped handle — and the graph behind it — is
-   * reclaimed. Otherwise the slot owns the table and retains the handle
+   * reclaimed. A class whose unit reports the release that frees a handle
+   * (the crypto classes) keys the table by the object without retaining it:
+   * the slot still owns the table, and the released hook drops both when the
+   * handle goes. Otherwise the slot owns the table and retains the handle
    * until the thread exits. */
   const ScrDynHandleOps *ops = hp_orig[tag];
   bool adopts = ops != NULL && ops->adopt_props != NULL;
-  hp_slots[i].ptr = adopts ? h : ops->retain(h);
+  bool weak = adopts || hp_weak_tag(tag);
+  hp_slots[i].ptr = weak ? h : ops->retain(h);
   hp_slots[i].tag = tag;
   hp_slots[i].props = props;
   hp_slots[i].owns_props = !adopts;
+  hp_slots[i].retains = !weak;
   if (adopts) ops->adopt_props(h, props);
+  if (tag == SCR_DYNH_DIFFIE_HELLMAN || tag == SCR_DYNH_DIFFIE_HELLMAN_GROUP) {
+    ScrDyn *error = ops->get ? ops->get(h, "verifyError", 11) : NULL;
+    ScrStr *key = scr_str_new("verifyError", 11);
+    ScrDyn *name = scr_dyn_new_str(key);
+    ScrDyn *descriptor = scr_dyn_new_obj();
+    scr_str_release(key);
+    scr_dyn_obj_set(descriptor, "value", 5,
+                    error != NULL ? error : scr_dyn_new_num(0));
+    scr_dyn_obj_set(descriptor, "writable", 8, scr_dyn_new_bool(false));
+    scr_dyn_obj_set(descriptor, "enumerable", 10, scr_dyn_new_bool(true));
+    scr_dyn_obj_set(descriptor, "configurable", 12, scr_dyn_new_bool(false));
+    ScrDyn *seeded = scr_dyn_define_property(props, name, descriptor);
+    if (seeded == NULL) scr_exc_clear();
+    else scr_dyn_release(seeded);
+    scr_dyn_release(name);
+    scr_dyn_release(descriptor);
+  }
   hp_count++;
   return props;
+}
+
+/* The own property a class's constructor seeds (a DiffieHellman's
+ * verifyError): a read that adds no property asks this instead of building
+ * the table. */
+static bool hp_seeded_name(ScrDynHandleTag tag, const char *key, size_t key_len) {
+  return (tag == SCR_DYNH_DIFFIE_HELLMAN || tag == SCR_DYNH_DIFFIE_HELLMAN_GROUP) &&
+         key_len == 11 && memcmp(key, "verifyError", 11) == 0;
+}
+
+/* The seeded property's value (+1), or NULL with an exception pending. */
+static ScrDyn *hp_seeded_value(const ScrDyn *handle) {
+  ScrDynHandleTag tag = handle->v.handle.tag;
+  const ScrDynHandleOps *orig = hp_wrapped[tag] ? hp_orig[tag] : hp_current_ops(tag);
+  return orig->get ? orig->get(handle->v.handle.ptr, "verifyError", 11) : NULL;
 }
 
 static bool hp_object_proto_name(const char *key, size_t len) {
@@ -572,6 +631,11 @@ static bool hp_class_tag(const char *name, size_t len, ScrDynHandleTag *out) {
     { "SharedArrayBuffer", SCR_DYNH_SHARED_ARRAY_BUFFER },
     { "FinalizationRegistry", SCR_DYNH_FINALIZATION_REGISTRY },
     { "WeakRef", SCR_DYNH_WEAK_REF },
+    { "Cipheriv", SCR_DYNH_CIPHER },
+    { "Decipheriv", SCR_DYNH_DECIPHER },
+    { "DiffieHellman", SCR_DYNH_DIFFIE_HELLMAN },
+    { "DiffieHellmanGroup", SCR_DYNH_DIFFIE_HELLMAN_GROUP },
+    { "ECDH", SCR_DYNH_ECDH },
   };
   for (size_t i = 0; i < sizeof classes / sizeof *classes; i++)
     if (strlen(classes[i].name) == len && memcmp(classes[i].name, name, len) == 0) {
@@ -604,7 +668,9 @@ static ScrDyn *hp_write_table(ScrDyn *handle, const ScrStr *key) {
 
 static bool hp_in(const ScrDyn *handle, const ScrStr *key, bool *out) {
   ScrDyn *props = hp_table_of(handle);
-  if (!hp_has(props, key->data, key->len)) return false;
+  if (!hp_has(props, key->data, key->len) &&
+      !hp_seeded_name(handle->v.handle.tag, key->data, key->len))
+    return false;
   *out = true;
   return true;
 }
@@ -628,6 +694,10 @@ static bool hp_has_own(const ScrDyn *handle, const ScrStr *key, bool enumerable_
   ScrDynProp entry;
   if (hp_entry(props, key->data, key->len, &entry)) {
     *out = !enumerable_only || entry.enumerable;
+    return true;
+  }
+  if (hp_seeded_name(handle->v.handle.tag, key->data, key->len)) {
+    *out = true;
     return true;
   }
   /* RegExp's own lastIndex (writable, not enumerable). */
@@ -680,7 +750,11 @@ static void hp_throw_unconfigurable(const ScrDyn *handle, const ScrStr *key) {
 
 static bool hp_delete_key(ScrDyn *handle, const ScrStr *key, bool strict) {
   ScrDyn *props = hp_table_of(handle);
-  if (!hp_has(props, key->data, key->len)) return false;
+  if (!hp_has(props, key->data, key->len)) {
+    if (!hp_seeded_name(handle->v.handle.tag, key->data, key->len)) return false;
+    if (strict) hp_throw_unconfigurable(handle, key);
+    return true;
+  }
   ScrDyn *desc = scr_dyn_own_descriptor(props, key);
   bool configurable = true;
   if (desc && desc->kind == SCR_DYN_OBJ) {
@@ -724,6 +798,21 @@ static bool hp_own_descriptor(ScrDyn *handle, ScrDyn *key, ScrDyn **out) {
   if (!hp_accepts(handle->v.handle.tag)) {
     scr_str_release(name);
     return false;
+  }
+  if (hp_seeded_name(handle->v.handle.tag, name->data, name->len)) {
+    ScrDyn *value = hp_seeded_value(handle);
+    if (!value) {
+      scr_str_release(name);
+      return false;
+    }
+    ScrDyn *desc = scr_dyn_new_obj();
+    scr_dyn_obj_set(desc, "value", 5, value);
+    scr_dyn_obj_set(desc, "writable", 8, scr_dyn_new_bool(false));
+    scr_dyn_obj_set(desc, "enumerable", 10, scr_dyn_new_bool(true));
+    scr_dyn_obj_set(desc, "configurable", 12, scr_dyn_new_bool(false));
+    scr_str_release(name);
+    *out = desc;
+    return true;
   }
   if (handle->v.handle.tag == SCR_DYNH_REGEXP && name->len == 9 &&
       memcmp(name->data, "lastIndex", 9) == 0) {
@@ -804,6 +893,12 @@ static ScrDyn *hp_names_merge(const ScrDyn *handle, const ScrDyn *props, bool en
     scr_dyn_arr_push(out, scr_dyn_new_str(s));
     scr_str_release(s);
   }
+  if (hp_seeded_name(handle->v.handle.tag, "verifyError", 11) &&
+      !hp_has(props, "verifyError", 11)) {
+    ScrStr *s = scr_str_new("verifyError", 11);
+    scr_dyn_arr_push(out, scr_dyn_new_str(s));
+    scr_str_release(s);
+  }
   for (; i < n; i++) scr_dyn_arr_push(out, scr_dyn_retain(names->v.arr.items[i]));
   scr_dyn_release(names);
   return out;
@@ -821,8 +916,12 @@ static bool hp_for_in_keys(const ScrDyn *handle, ScrDyn **out) {
   return true;
 }
 
-/* Whether the table still holds `key` as an enumerable own property. */
-static bool hp_key_enumerable(ScrDyn *props, const ScrStr *key) {
+/* Whether the key still answers an enumerable own property: the table's
+ * entry, or the class's seeded property, which a read never adds to it. */
+static bool hp_key_enumerable(const ScrDyn *handle, ScrDyn *props, const ScrStr *key) {
+  if (hp_seeded_name(handle->v.handle.tag, key->data, key->len) &&
+      !hp_has(props, key->data, key->len))
+    return true;
   if (!props) return false;
   ScrDyn *desc = scr_dyn_own_descriptor(props, key);
   if (!desc) return false;
@@ -830,6 +929,16 @@ static bool hp_key_enumerable(ScrDyn *props, const ScrStr *key) {
   bool enumerable = flag && scr_dyn_truthy(flag);
   scr_dyn_release(desc);
   return enumerable;
+}
+
+/* An own property's value with the handle as `this`: the table's entry, or
+ * the class's seeded property. +1, or NULL with an exception pending. */
+static ScrDyn *hp_read_own(const ScrDyn *handle, ScrDyn *props, const ScrStr *key) {
+  if (hp_has(props, key->data, key->len))
+    return hp_read(props, (ScrDyn *)handle, key->data, key->len);
+  return hp_seeded_name(handle->v.handle.tag, key->data, key->len)
+             ? hp_seeded_value(handle)
+             : scr_dyn_retain(scr_dyn_undefined());
 }
 
 /* The ScrObjWalk modes scr_json.c passes (private to that unit). */
@@ -849,7 +958,7 @@ static bool hp_objwalk(const ScrDyn *handle, int mode, ScrDyn **out) {
   if (mode == HP_WALK_KEYS) {
     ScrDyn *enumerable = scr_dyn_new_arr();
     for (size_t i = 0; i < keys->v.arr.len; i++) {
-      if (hp_key_enumerable(props, keys->v.arr.items[i]->v.str))
+      if (hp_key_enumerable(handle, props, keys->v.arr.items[i]->v.str))
         scr_dyn_arr_push(enumerable, scr_dyn_retain(keys->v.arr.items[i]));
     }
     scr_dyn_release(keys);
@@ -861,8 +970,8 @@ static bool hp_objwalk(const ScrDyn *handle, int mode, ScrDyn **out) {
     ScrStr *k = keys->v.arr.items[i]->v.str;
     /* A key the walk itself added is not in the snapshot; one it deleted or
      * hid answers no enumerable descriptor here. */
-    if (!hp_key_enumerable(props, k)) continue;
-    ScrDyn *value = hp_read(props, (ScrDyn *)handle, k->data, k->len);
+    if (!hp_key_enumerable(handle, props, k)) continue;
+    ScrDyn *value = hp_read_own(handle, props, k);
     if (!value) { scr_dyn_release(result); scr_dyn_release(keys); *out = NULL; return true; }
     if (mode == HP_WALK_VALUES) {
       scr_dyn_arr_push(result, value);
@@ -988,7 +1097,8 @@ static ScrDyn *hp_invoke(void *h, ScrDyn *self, const char *method, ScrDyn *cons
                          const char *what) {
   ScrDyn *props = hp_find(h);
   size_t len = strlen(method);
-  if (!hp_has(props, method, len)) return hp_orig[SCR_DYNH_CHILD]->invoke(h, self, method, args, argc, what);
+  if (hp_from_method_value(h, method) || !hp_has(props, method, len))
+    return hp_orig[SCR_DYNH_CHILD]->invoke(h, self, method, args, argc, what);
   ScrDyn *fn = hp_read(props, self, method, len);
   if (!fn) return NULL;
   scr_dyn_this_push_dyn(self);

@@ -287,9 +287,12 @@ function plannedConversion(
   const prefix: IrStmt[] = [];
   let receiver = value;
   // A getter-defined hook reads the instance twice: the getter runs on it,
-  // then the function it answers is called with it as `this`.
+  // then the function it answers is called with it as `this`. Both reads must
+  // observe the same object, and only a local guarantees that: the getter may
+  // write the variable or field the operand came from, so even a read with no
+  // side effect of its own can answer a different object the second time.
   const readsTwice = [...plans.values()].some((p) => p.method !== null && p.hook !== undefined);
-  if ((tops.length > 0 || readsTwice) && !isSafeToRepeat(value)) {
+  if (readsTwice || (tops.length > 0 && !isSafeToRepeat(value))) {
     const local = lowerer.declareHiddenLocal("%converted", value.type);
     prefix.push({ kind: "varDecl", localId: local.id, init: value, loc });
     receiver = varRef(local.id, value.type, loc);

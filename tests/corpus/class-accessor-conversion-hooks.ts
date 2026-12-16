@@ -151,3 +151,45 @@ const untyped: unknown[] = [label, hinted, both, named, tagged];
 for (const value of untyped) console.log(String(value), `${value}`);
 const loose: any[] = [amount, label, hinted, both, named, measured, tagged];
 for (const value of loose) console.log(+value, value + "", `${value}`, value * 2, value == 7);
+
+// ToPrimitive calls the function on the object it read, so a getter that
+// replaces the field or variable the operand came from does not change the
+// `this` the hook receives. Each line prints the hook's answer next to what
+// the getter stored in the operand's place.
+class Swapped {
+  label: string;
+  constructor(label: string) {
+    this.label = label;
+  }
+  get toString(): (this: Swapped) => string {
+    slot.value = new Swapped("replacement");
+    return function (this: Swapped) {
+      return `saw:${this.label}`;
+    };
+  }
+}
+const slot: { value: Swapped } = { value: new Swapped("first") };
+console.log(String(slot.value), slot.value.label);
+slot.value = new Swapped("second");
+console.log(`${slot.value}`, slot.value.label);
+slot.value = new Swapped("third");
+console.log(slot.value + "", slot.value.label);
+
+class Moved {
+  label: string;
+  constructor(label: string) {
+    this.label = label;
+  }
+  get valueOf(): (this: Moved) => number {
+    moved = new Moved("replacement");
+    return function (this: Moved) {
+      return this.label.length;
+    };
+  }
+}
+let moved = new Moved("first");
+console.log(+moved, moved.label);
+moved = new Moved("second");
+console.log(Number(moved), moved.label);
+moved = new Moved("third");
+console.log(moved + "", moved.label);

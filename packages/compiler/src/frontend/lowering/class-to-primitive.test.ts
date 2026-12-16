@@ -311,6 +311,47 @@ for (const value of loose) console.log(+value, value + "");
   expect(typed.some((name) => name.startsWith("%util.clsString"))).toBe(true);
 });
 
+test("a getter-defined conversion holds the instance it reads for the hook's `this`", async () => {
+  // ToPrimitive reads the operand once and calls the function the getter
+  // answered on that object. A getter may write the variable or field the
+  // operand came from, so reading it again after the getter ran would pass
+  // whatever the getter stored there instead of the object it read.
+  const mod = await lowerOk(`
+class Named {
+  label: string;
+  constructor(label: string) {
+    this.label = label;
+  }
+  get toString(): (this: Named) => string {
+    return function (this: Named) {
+      return this.label;
+    };
+  }
+}
+let current = new Named("a");
+const held = { item: new Named("b") };
+console.log(String(current), \`\${held.item}\`, current + "");
+`);
+  const calls = mod.functions.filter((fn) => !isConversionHelper(fn)).flatMap(hookCalls);
+  expect(calls).toHaveLength(3);
+  // The record field the operand came from is read once, not once per read
+  // of the instance.
+  expect(
+    siteExpressions(mod).filter((e) => e.kind === "recordGet" && e.field === "item"),
+  ).toHaveLength(1);
+  for (const call of calls) {
+    expect(call.callee.kind).toBe("call");
+    const instance = call.callee.kind === "call" ? call.callee.args[0] : undefined;
+    // The getter and the call both run on a hidden local holding one read.
+    expect(instance?.kind).toBe("varRef");
+    if (instance?.kind !== "varRef") continue;
+    expect(instance.localId).toMatch(/^%converted\./);
+    expect(call.receiver?.kind).toBe("dynFrom");
+    const boxed = call.receiver?.kind === "dynFrom" ? call.receiver.value : undefined;
+    expect(shape(boxed)).toBe(shape(instance));
+  }
+});
+
 test("a getter-defined conversion of a computed instance evaluates it once", async () => {
   const mod = await lowerOk(`
 class Named {

@@ -238,6 +238,13 @@ export function lowerStringStaticCall(
       // are SNAPSHOTTED in that same order — each one read into `segs` between
       // the conversions, and the segments past the last conversion, which the
       // spec reads after every conversion, taken in one snapshot at the end.
+      // Node reads `template.raw` ONCE (Get(cooked, "raw"), held as
+      // `literals`) and keeps that array: a conversion that replaces the
+      // member with another array, or appends to it, changes neither the
+      // segments read after it nor the loop's held segment count.
+      const literals = lowerer.declareHiddenLocal("%stringRawLiterals", rawT);
+      stmts.push({ kind: "varDecl", localId: literals.id, init: rawRef(), loc });
+      const literalsRef = (): IrExpr => varRef(literals.id, rawT, loc);
       const segments = lowerer.declareHiddenLocal("%stringRawSegments", F64);
       stmts.push({
         kind: "varDecl",
@@ -245,7 +252,7 @@ export function lowerStringStaticCall(
         init: {
           kind: "arrIntrinsic",
           method: "length",
-          receiver: rawRef(),
+          receiver: literalsRef(),
           args: [],
           type: F64,
           loc,
@@ -292,7 +299,7 @@ export function lowerStringStaticCall(
         then: [
           pushSegs({
             kind: "arrayGet",
-            arr: rawRef(),
+            arr: literalsRef(),
             index: numLit(index, loc),
             type: STRING,
             loc,
@@ -321,7 +328,9 @@ export function lowerStringStaticCall(
         convs.push(varRef(conv.id, STRING, loc));
       });
       // The segments from the last conversion on: one snapshot taken after
-      // every conversion, minus the head this lowering already read.
+      // every conversion, minus the head this lowering already read and minus
+      // anything a conversion appended past the held count, which the spec's
+      // loop bound never reaches.
       const tail = lowerer.declareHiddenLocal("%stringRawTail", rawT);
       stmts.push({
         kind: "varDecl",
@@ -336,7 +345,7 @@ export function lowerStringStaticCall(
           kind: "arrIntrinsic",
           method: "pushSpread",
           receiver: tailRef(),
-          args: [rawRef()],
+          args: [literalsRef()],
           type: F64,
           loc,
         },
@@ -352,6 +361,35 @@ export function lowerStringStaticCall(
           type: rawT,
           loc,
         },
+        loc,
+      });
+      stmts.push({
+        kind: "if",
+        cond: beyond(subs.length),
+        then: [
+          {
+            kind: "exprStmt",
+            expr: {
+              kind: "arrIntrinsic",
+              method: "splice",
+              receiver: tailRef(),
+              args: [
+                {
+                  kind: "bin",
+                  op: "-",
+                  left: segCount(),
+                  right: numLit(subs.length, loc),
+                  type: F64,
+                  loc,
+                },
+              ],
+              type: rawT,
+              loc,
+            },
+            loc,
+          },
+        ],
+        else_: null,
         loc,
       });
       stmts.push({

@@ -78,11 +78,12 @@ console.log(String.raw(template, retag(["X", "Y"])));
   expect(String(segments!["localId"])).toContain("%stringRawSegs");
   expect(subs!["kind"]).toBe("arrayLit");
 
-  // The template and the substitution are held in source order, and the
-  // segment count is read after both evaluations: its length intrinsic reads
-  // the held template local.
+  // The template and the substitution are held in source order, and
+  // `template.raw` is read once, after both evaluations, into the local whose
+  // length and elements every later segment read uses.
   const stmts = holder(ir, call);
   expect(stmts.map((stmt) => stmt["kind"])).toEqual([
+    "varDecl",
     "varDecl",
     "varDecl",
     "varDecl",
@@ -92,18 +93,89 @@ console.log(String.raw(template, retag(["X", "Y"])));
     "varDecl",
     "exprStmt",
     "exprStmt",
+    "if",
     "exprStmt",
   ]);
   const templateHold = stmts[0]!;
   expect((templateHold["init"] as IrNode)["localId"]).toBe("%g.e.template");
   expect(stmts[1]!["localId"]).toBe("%stringRawArg.1");
   expect((stmts[1]!["init"] as IrNode)["kind"]).toBe("callValue");
-  const count = stmts[2]!["init"] as IrNode;
+  // The one Get of `template.raw`, held in `%stringRawLiterals`.
+  const literalsHold = stmts[2]!;
+  expect(String(literalsHold["localId"])).toContain("%stringRawLiterals");
+  const literalsGet = literalsHold["init"] as IrNode;
+  expect(literalsGet["kind"]).toBe("recordGet");
+  expect((literalsGet["obj"] as IrNode)["localId"]).toBe(templateHold["localId"]);
+  const count = stmts[3]!["init"] as IrNode;
   expect(count["kind"]).toBe("arrIntrinsic");
   expect(count["method"]).toBe("length");
   const counted = count["receiver"] as IrNode;
-  expect(counted["kind"]).toBe("recordGet");
-  expect((counted["obj"] as IrNode)["localId"]).toBe(templateHold["localId"]);
+  expect(counted["kind"]).toBe("varRef");
+  expect(counted["localId"]).toBe(literalsHold["localId"]);
+});
+
+test("String.raw reads the segments and the count off the array it captured once", async () => {
+  // A conversion that REPLACES template.raw must not change the segments the
+  // loop reads after it, and one that APPENDS segments past the held count
+  // must not extend the snapshot: Node keeps the first array and its length.
+  const ir = await compileIr(`const template = { raw: ["a", "b", "c"] };
+const swap = { name: "swap", toString(): string { template.raw = ["X", "Y", "Z", "W"]; return "!"; } };
+const grow = { name: "grow", toString(): string { template.raw.push("S"); return "?"; } };
+const swapped: { name: string } = swap;
+const grown: { name: string } = grow;
+console.log(String.raw(template, swapped, grown));
+`);
+  const calls = stringRawCalls(ir);
+  expect(calls).toHaveLength(1);
+  const call = calls[0]!;
+  const stmts = holder(ir, call);
+
+  // Exactly one read of `template.raw` in the lowering, in the capture (the
+  // program's own `template.raw.push` in the hook reads it too, and is not
+  // part of this holder).
+  const rawReads = stmts.flatMap((stmt, index) =>
+    nodes(stmt, (node) => node.kind === "recordGet" && node["field"] === "raw").map(() => index),
+  );
+  const literalsIndex = stmts.findIndex((stmt) =>
+    String(stmt["localId"] ?? "").includes("%stringRawLiterals"),
+  );
+  expect(literalsIndex).toBeGreaterThan(-1);
+  expect(rawReads).toEqual([literalsIndex]);
+  const literalsId = String(stmts[literalsIndex]!["localId"]);
+
+  // Every segment read, and the held count, take that local.
+  const segmentReads = nodes(ir, (node) => node.kind === "arrayGet");
+  expect(segmentReads.length).toBeGreaterThan(0);
+  for (const read of segmentReads) {
+    expect((read["arr"] as IrNode)["localId"]).toBe(literalsId);
+  }
+  const counted = nodes(ir, (node) => node.kind === "arrIntrinsic" && node["method"] === "length");
+  expect(counted).toHaveLength(1);
+  expect((counted[0]!["receiver"] as IrNode)["localId"]).toBe(literalsId);
+
+  // The tail snapshot spreads the captured array and drops both the head the
+  // loop already read and any segment past the held count.
+  const splices = stmts.filter(
+    (stmt) => stmt["kind"] === "exprStmt" && (stmt["expr"] as IrNode)["method"] === "splice",
+  );
+  expect(splices).toHaveLength(1);
+  const spread = stmts.find(
+    (stmt) => stmt["kind"] === "exprStmt" && (stmt["expr"] as IrNode)["method"] === "pushSpread",
+  );
+  expect(((spread!["expr"] as IrNode)["args"] as IrNode[])[0]!["localId"]).toBe(literalsId);
+  const bound = stmts.find(
+    (stmt) =>
+      stmt["kind"] === "if" &&
+      ((stmt["then"] as IrNode[])[0]!["expr"] as IrNode)?.["method"] === "splice",
+  );
+  expect(bound).toBeDefined();
+  const boundCond = bound!["cond"] as IrNode;
+  expect(boundCond["op"]).toBe(">");
+  expect(boundCond["left"]?.["localId"]).toContain("%stringRawSegments");
+  expect((boundCond["right"] as IrNode)["value"]).toBe(2);
+  const truncate = ((bound!["then"] as IrNode[])[0]!["expr"] as IrNode)["args"] as IrNode[];
+  expect(truncate).toHaveLength(1);
+  expect((truncate[0]! as IrNode)["op"]).toBe("-");
 });
 
 test("String.raw reads a segment before converting the substitution after it", async () => {

@@ -2440,21 +2440,41 @@ function flatFitsDeclared(lowerer: Lowerer, outElem: IrType, declared: IrType): 
 /** How many levels `elem` nests: an array or tuple contributes one and
  * continues into what it holds, a union what its deepest arm holds. Caps at
  * 64 levels, far past any nesting a program spells. */
-function flatNestLevels(lowerer: Lowerer, elem: IrType, seen = new Set<string>()): number {
-  if (elem.kind === "array") return 1 + Math.min(64, flatNestLevels(lowerer, elem.elem, seen));
+function flatNestLevels(
+  lowerer: Lowerer,
+  elem: IrType,
+  nest: { seen: Set<string>; cuts: number; exact: Map<string, number> } = {
+    seen: new Set(),
+    cuts: 0,
+    exact: new Map(),
+  },
+): number {
+  if (elem.kind === "array") return 1 + Math.min(64, flatNestLevels(lowerer, elem.elem, nest));
   if (flatTupleElem(lowerer, elem)) {
     let deepest = 0;
     for (const position of flatTuplePositions(lowerer, elem))
-      deepest = Math.max(deepest, 1 + flatNestLevels(lowerer, position.type, seen));
+      deepest = Math.max(deepest, 1 + flatNestLevels(lowerer, position.type, nest));
     return Math.min(64, deepest);
   }
   if (elem.kind !== "union") return 0;
-  // A recursive alias can name this union again below its own arms.
-  if (seen.has(elem.unionId)) return 0;
-  seen.add(elem.unionId);
+  const known = nest.exact.get(elem.unionId);
+  if (known !== undefined) return known;
+  // A recursive alias can name this union again below its own arms, so the
+  // unions of this path are the ones that answer: a union that two positions
+  // name nests at each of their depths. A cut answers for its own path
+  // alone, so a union whose arms walked without one keeps its answer for
+  // the positions that name it again.
+  if (nest.seen.has(elem.unionId)) {
+    nest.cuts++;
+    return 0;
+  }
+  const cuts = nest.cuts;
+  nest.seen.add(elem.unionId);
   let deepest = 0;
   for (const arm of lowerer.unions.get(elem.unionId)?.arms ?? [])
-    deepest = Math.max(deepest, flatNestLevels(lowerer, arm, seen));
+    deepest = Math.max(deepest, flatNestLevels(lowerer, arm, nest));
+  nest.seen.delete(elem.unionId);
+  if (nest.cuts === cuts) nest.exact.set(elem.unionId, deepest);
   return deepest;
 }
 

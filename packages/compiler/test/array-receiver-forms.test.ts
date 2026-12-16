@@ -168,6 +168,28 @@ test("flat over tuple elements appends each position in order, at every depth", 
   ).toEqual([{ elem: "dyn", stores: 2 }]);
 });
 
+test("a union that two tuple positions name nests at each of their depths", async () => {
+  // `Cell` carries an array arm, and the row names it once shallow and once
+  // two tuples down, so the deeper position nests once past the shallower
+  // one. A depth that reaches the deep position but not past it still holds
+  // the union's values; one level more reaches the numbers inside its array
+  // arm, which is what `.flat(Infinity)` does.
+  expect(
+    await flatWalksOf(`
+      type Cell = number | number[];
+      const rows: [Cell, [[Cell]]][] = [];
+      console.log(rows.flat(3).length);
+    `),
+  ).toEqual([{ elem: "union", stores: 3 }]);
+  expect(
+    await flatWalksOf(`
+      type Cell = number | number[];
+      const rows: [Cell, [[Cell]]][] = [];
+      console.log(rows.flat(4).length, rows.flat(Infinity).length);
+    `),
+  ).toEqual([{ elem: "f64", stores: 4 }]);
+});
+
 test("flat(0) over tuple elements copies through the array intrinsic", async () => {
   // Depth 0 leaves the elements as they are, so no walk is lowered: the
   // array intrinsic's copy.

@@ -588,15 +588,23 @@ export function prepareNativeExecutable(
   let missReason: string | null = null;
   // A toolchain input that cannot be read leaves the build to its cache misses.
   let inputs: Record<string, unknown> | null = null;
-  try {
-    inputs = nativeFrontendInputs(entry, options, ffi, toolchain);
-  } catch {
-    inputs = null;
-    keyless = "the compiler's toolchain could not be identified";
+  // A supplied module has no frontend inputs to key a cache entry by.
+  if (options.fromModule === undefined) {
+    try {
+      inputs = nativeFrontendInputs(entry, options, ffi, toolchain);
+    } catch {
+      inputs = null;
+      keyless = "the compiler's toolchain could not be identified";
+    }
   }
   // An observe build reports from its lowering, which a frontend cache hit
   // would skip; it takes the full path and computes its own store entries.
-  if (cache !== null && inputs !== null && !unitsObserveEnabled()) {
+  if (
+    options.fromModule === undefined &&
+    cache !== null &&
+    inputs !== null &&
+    !unitsObserveEnabled()
+  ) {
     try {
       key = contentDigest(JSON.stringify(inputs));
       if (unitReuseEnabled()) {
@@ -641,28 +649,37 @@ export function prepareNativeExecutable(
   // The island steps (executable/islands.ts) follow lowering inside the
   // tracker, so the project configuration they read is an input too.
   const lowered = tracker.runSynchronous(() => {
-    const prepared = prepareLoweredProgram(
-      entry,
-      options,
-      toolchain.target.platform,
-      timing,
-      {
-        compiler: () => implementationIdentity(toolchain),
-        outputs: exclusions.outputPaths ?? [],
-      },
-      () =>
-        prepareExecutableModule(
-          entry,
-          options,
-          ffi,
-          toolchain.target.platform,
-          frontend,
-          timing,
-          new Map(),
-          true,
-          cache !== null && unitKey !== null ? nativeUnitStore(cache, unitKey) : null,
-        ),
-    );
+    const prepared =
+      options.fromModule === undefined
+        ? prepareLoweredProgram(
+            entry,
+            options,
+            toolchain.target.platform,
+            timing,
+            {
+              compiler: () => implementationIdentity(toolchain),
+              outputs: exclusions.outputPaths ?? [],
+            },
+            () =>
+              prepareExecutableModule(
+                entry,
+                options,
+                ffi,
+                toolchain.target.platform,
+                frontend,
+                timing,
+                new Map(),
+                true,
+                cache !== null && unitKey !== null ? nativeUnitStore(cache, unitKey) : null,
+              ),
+          )
+        : {
+            ok: true as const,
+            mod: options.fromModule.module,
+            sourceTexts: new Map(options.fromModule.sourceTexts ?? []),
+            stats: { statementsTotal: 0, statementsFailed: 0, functionsSkipped: 0 },
+            warnings: [],
+          };
     if (!prepared.ok) return { prepared, islandModuleData: undefined };
     const islands = finishNodeIslands(prepared.mod, entry, {
       outputKind,
@@ -725,14 +742,16 @@ export function prepareNativeExecutable(
       ? []
       : emitLlvmModuleParts(prepared.mod, {
           targetTriple: toolchain.target.llvmTriple,
+          dataLayout: toolchain.target.dataLayout,
           pointerBits: toolchain.target.pointerBits,
+          profileGuided: options.profileUse !== undefined,
           wasi: toolchain.target.platform === "wasi",
           runtimeAbiMarker: outputKind === "obj" || outputKind === "exe",
           // As for the Node-hosted build: executables and their textual
           // LLVM and assembly, not objects.
           unwindAbi:
             (outputKind === "exe" || outputKind === "llvm" || outputKind === "asm") &&
-            toolchain.target.platform === "linux",
+            (toolchain.target.platform === "linux" || toolchain.target.platform === "darwin"),
           objectAudit: options.sanitize === true,
           sanitizeAttributes: options.sanitize === true,
           lowRegion: lowRegionTarget(toolchain.target.platform, options.sanitize === true),
@@ -747,6 +766,9 @@ export function prepareNativeExecutable(
           ...(options.exceptions === "rare" ? { rareExceptions: true } : {}),
           ...targetCpuField(options.targetCpu),
           ...(options.cpuDispatch === true && outputKind === "exe" ? { cpuDispatch: true } : {}),
+          ...(toolchain.target.platform === "wasi" && options.wasmSimd === false
+            ? { wasmSimd: false }
+            : {}),
           ...(carriesDebugSources(options.optimization, options.strip)
             ? {
                 debugSources: prepared.sourceTexts,
@@ -768,7 +790,7 @@ export function prepareNativeExecutable(
     prepared.mod,
     options.largePages === true && outputKind === "exe",
     conversionTrace,
-    false,
+    toolchain.target.objectFormat === "coff",
     emitted.runtimeFeatures,
   );
   const input: NativeExecutableInput = {
@@ -895,8 +917,12 @@ export function prepareNativeLibrary(
   if (!prepared.ok) return prepared;
   const llvm = emitLlvmModuleParts(prepared.mod, {
     targetTriple: toolchain.target.llvmTriple,
+    dataLayout: toolchain.target.dataLayout,
     pointerBits: toolchain.target.pointerBits,
     wasi: toolchain.target.platform === "wasi",
+    ...(toolchain.target.platform === "wasi" && options.wasmSimd === false
+      ? { wasmSimd: false }
+      : {}),
     objectAudit: options.sanitize === true,
     sanitizeAttributes: options.sanitize === true,
     timing,

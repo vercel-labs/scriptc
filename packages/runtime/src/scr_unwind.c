@@ -1,7 +1,7 @@
 /* scr_unwind_raise: the native unwind of the unwinding exception ABI of
  * emitted functions (the compiler's unwind-abi.ts), and scr_unwind_resume,
- * which emitted landing pads call to continue it. Linux (glibc and musl)
- * only; elsewhere this unit is empty.
+ * which emitted landing pads call to continue it. Linux (glibc and musl) and
+ * macOS (libSystem's libunwind); elsewhere this unit is empty.
  *
  * Emitted landing pads are cleanups: they release the frame's references
  * and then either take the exception (a handler of theirs, or a frame on
@@ -21,7 +21,7 @@
  * with libgcc's forced unwind, as on other Linux targets. */
 #include "scr_runtime.h"
 
-#if defined(__linux__) && !defined(__ANDROID__) && !defined(__wasi__)
+#if (defined(__linux__) && !defined(__ANDROID__) && !defined(__wasi__)) || defined(__APPLE__)
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -98,7 +98,7 @@ static __attribute__((noinline)) void scr_unwind_forced(void) {
   abort();
 }
 
-#if defined(__x86_64__)
+#if defined(__linux__) && defined(__x86_64__)
 #include <link.h>
 
 /* DWARF register numbers. */

@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/corpus/prototype-reflection-with-legacy-method-decorator/main.ts"
+ ],
+ "diags": []
+}

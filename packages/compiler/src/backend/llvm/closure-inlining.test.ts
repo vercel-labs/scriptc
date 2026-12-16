@@ -6,6 +6,7 @@ import { compile, deserializeModule } from "../../index.js";
 import type { IrModule } from "../../ir/ir.js";
 import { everyStmtList } from "../../ir/traverse.js";
 import { emitLlvmModule } from "./emitter.js";
+import { closureInlineHint } from "./emit-function.js";
 
 async function moduleFor(source: string): Promise<IrModule> {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-closure-inlining-"));
@@ -76,6 +77,36 @@ make()()
   expect(ir).toMatch(/define internal \S+ @sc_\S+\(ptr %sc_env[^\n]*alwaysinline #0 \{/);
 });
 
+test("a profile-guided build leaves a small closure's inline to the profile", async () => {
+  const source = `
+function make() {
+  let n = 0
+  function inc() {
+    n = n + 1
+  }
+  inc()
+  return inc
+}
+make()()
+`;
+  const mod = await moduleFor(source);
+  expect(emitLlvmModule(mod)).toMatch(
+    /define internal \S+ @sc_\S+\(ptr %sc_env[^\n]*alwaysinline #0 \{/,
+  );
+  // A small body keeps the forced inline even under a profile: the call is
+  // cheap, and its indirect call sites would not be profile-attributed.
+  const guided = emitLlvmModule(mod, { profileGuided: true });
+  expect(guided).toMatch(/define internal \S+ @sc_\S+\(ptr %sc_env[^\n]*alwaysinline #0 \{/);
+});
+
+test("the profile-guided hint leaves larger bodies to the profile", () => {
+  expect(closureInlineHint(true, 64)).toBe(true);
+  expect(closureInlineHint(true, 200)).toBe(true);
+  expect(closureInlineHint(true, undefined)).toBe(true);
+  expect(closureInlineHint(true, 63)).toBe(false);
+  expect(closureInlineHint(false, 10_000)).toBe(false);
+});
+
 test("a lifted closure body above the inline size keeps the cost model's decision", async () => {
   const body = Array.from({ length: 140 }, () => "    n = n + 1").join("\n");
   const ir = await llvmFor(`
@@ -129,4 +160,53 @@ console.log(fact(5));
 `);
   const ir = emitLlvmModule(mod);
   expect(hinted(ir, closureName(mod, "%g.e.fact"))).toBe(false);
+});
+
+/** Whether the definition whose comment names `part` (e.g. `_bump`) carries
+ * the alwaysinline hint. */
+function hintedByPart(ir: string, part: string): boolean {
+  const definition = ir
+    .split("\n")
+    .find((line) => line.startsWith("define ") && line.includes(part));
+  if (definition === undefined) throw new Error(`no definition for ${part}`);
+  return definition.includes("alwaysinline");
+}
+
+test("a small closure called from a small caller keeps the forced inline", async () => {
+  const ir = await llvmFor(`
+function make() {
+  let n = 0
+  function bump() {
+    n = n + 1
+  }
+  function once() {
+    bump()
+  }
+  once()
+  return once
+}
+make()()
+`);
+  expect(hintedByPart(ir, "_bump")).toBe(true);
+});
+
+test("a caller that would copy a closure dozens of times drops the forced inline", async () => {
+  // setThumb's shape: one function calls a tiny helper 15 times, so the
+  // per-body budget passes while the caller would grow by the sum.
+  const calls = Array.from({ length: 40 }, () => "    bump()").join("\n");
+  const ir = await llvmFor(`
+function make() {
+  let n = 0
+  function bump() {
+    n = n + 1
+  }
+  function many() {
+${calls}
+  }
+  many()
+  return many
+}
+make()()
+`);
+  expect(hintedByPart(ir, "_bump")).toBe(false);
 });

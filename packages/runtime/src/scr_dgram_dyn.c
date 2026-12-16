@@ -550,9 +550,19 @@ static ScrDyn *scr_dgram_dynh_invoke(void *h, ScrDyn *self, const char *method,
       }
     }
   }
-  char msg[160];
-  int n = snprintf(msg, sizeof msg, "%s is not a function", what);
-  scr_throw_error_msg(SCR_ERR_TYPE, msg, (size_t)n);
+  /* The callee's source spelling can be arbitrarily long; the message holds
+   * all of it, as Node's does, so it is sized for this call instead of a
+   * fixed stack buffer (a truncated snprintf's return would read past one). */
+  static const char suffix[] = " is not a function";
+  size_t what_len = strlen(what);
+  size_t total = what_len + sizeof suffix - 1;
+  char *message = malloc(total + 1);
+  if (!message) scr_dgram_dyn_oom();
+  memcpy(message, what, what_len);
+  memcpy(message + what_len, suffix, sizeof suffix - 1);
+  message[total] = '\0';
+  scr_throw_error_msg(SCR_ERR_TYPE, message, total);
+  free(message);
   return NULL;
 }
 
@@ -611,16 +621,19 @@ static void scr_dgram_dyn_cleanup(void) {
 static ScrDyn *scr_dgram_dynh_get(void *h, const char *key, size_t key_len) {
   (void)h;
   for (size_t i = 0; scr_dgram_dyn_method_names[i]; i++) {
-    if (strcmp(key, scr_dgram_dyn_method_names[i]) != 0) continue;
+    const char *known = scr_dgram_dyn_method_names[i];
+    /* The key carries its own length: a NUL inside it ends nothing, so
+     * `send\0x` is not the method `send`. */
+    if (strlen(known) != key_len || memcmp(key, known, key_len) != 0) continue;
     if (scr_dgram_dyn_methods == NULL) scr_dgram_dyn_methods = scr_dyn_new_obj();
     ScrDyn *have = scr_dyn_obj_get(scr_dgram_dyn_methods, key, key_len);
     if (have != NULL) return scr_dyn_retain(have);
-    ScrStr *name = scr_str_new(key, key_len);
+    ScrStr *name_str = scr_str_new(key, key_len);
     ScrClosure *closure = scr_closure_new(NULL, 1);
     closure->caps[0] = scr_box_new(SCR_BOX_STR);
-    scr_box_set_ref(closure->caps[0], name);
+    scr_box_set_ref(closure->caps[0], name_str);
     ScrDyn *fn = scr_dyn_new_func(closure, scr_dgram_dyn_method_call, 0, "native:dgram.Socket",
-                                  scr_dgram_dyn_method_names[i]);
+                                  known);
     scr_dyn_obj_set(scr_dgram_dyn_methods, key, key_len, scr_dyn_retain(fn));
     return fn;
   }

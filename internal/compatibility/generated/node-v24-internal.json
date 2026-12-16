@@ -77597,6 +77597,7 @@
           "tests/corpus/net-create-server-options.ts",
           "tests/corpus/net-is-ip-inputs.ts",
           "tests/corpus/net-listen-argument-shapes.ts",
+          "tests/corpus/net-listen-backlog.ts",
           "tests/corpus/net-listen-dynamic-arguments.cjs",
           "tests/corpus/net-listen-untyped-arguments.cjs",
           "tests/corpus/net-paused-socket-exit.cjs",
@@ -78352,6 +78353,7 @@
         "tests": [
           "tests/corpus/net-listen-dynamic-arguments.cjs",
           "tests/corpus/net-listen-argument-shapes.ts",
+          "tests/corpus/net-listen-backlog.ts",
           "tests/corpus/net-listen-untyped-arguments.cjs",
           "tests/corpus/net-bound-socket.ts",
           "tests/corpus/compat-net-server-socket.ts"
@@ -78407,6 +78409,7 @@
         "tests": [
           "tests/corpus/net-listen-dynamic-arguments.cjs",
           "tests/corpus/net-listen-argument-shapes.ts",
+          "tests/corpus/net-listen-backlog.ts",
           "tests/corpus/net-listen-untyped-arguments.cjs",
           "tests/corpus/net-bound-socket.ts",
           "tests/corpus/compat-net-server-socket.ts"
@@ -78432,6 +78435,7 @@
         "tests": [
           "tests/corpus/net-listen-dynamic-arguments.cjs",
           "tests/corpus/net-listen-argument-shapes.ts",
+          "tests/corpus/net-listen-backlog.ts",
           "tests/corpus/net-listen-untyped-arguments.cjs",
           "tests/corpus/net-bound-socket.ts",
           "tests/corpus/compat-net-server-socket.ts"
@@ -78457,6 +78461,7 @@
         "tests": [
           "tests/corpus/net-listen-dynamic-arguments.cjs",
           "tests/corpus/net-listen-argument-shapes.ts",
+          "tests/corpus/net-listen-backlog.ts",
           "tests/corpus/net-listen-untyped-arguments.cjs",
           "tests/corpus/net-bound-socket.ts",
           "tests/corpus/compat-net-server-socket.ts"
@@ -99687,7 +99692,6 @@
           "tests/fixtures/node-test/cases/mock-timers-behavior.ts",
           "tests/fixtures/node-test/cases/mock-timers-date.ts",
           "tests/fixtures/node-test/cases/mock-timers-order.ts",
-          "tests/fixtures/node-test/cases/mock-timers-two-trackers.ts",
           "tests/fixtures/node-test/cases/mock-timers.ts",
           "tests/fixtures/node-test/cases/mock-times.ts",
           "tests/fixtures/node-test/cases/only-false.ts",
@@ -101386,7 +101390,6 @@
         "tests": [
           "tests/fixtures/node-test/cases/mock-timers.ts",
           "tests/fixtures/node-test/cases/mock-timers-date.ts",
-          "tests/fixtures/node-test/cases/mock-timers-two-trackers.ts",
           "tests/harness/node-test.test.ts"
         ]
       },
@@ -101416,7 +101419,6 @@
           "tests/fixtures/node-test/cases/mock-timers-behavior.ts",
           "tests/fixtures/node-test/cases/mock-timers.ts",
           "tests/fixtures/node-test/cases/mock-timers-date.ts",
-          "tests/fixtures/node-test/cases/mock-timers-two-trackers.ts",
           "tests/corpus/5813-mock-timers-module.ts",
           "tests/corpus/5814-mock-timers-date.ts",
           "tests/harness/node-test.test.ts"
@@ -101505,7 +101507,6 @@
           "tests/fixtures/node-test/cases/mock-timers-behavior.ts",
           "tests/fixtures/node-test/cases/mock-timers.ts",
           "tests/fixtures/node-test/cases/mock-timers-date.ts",
-          "tests/fixtures/node-test/cases/mock-timers-two-trackers.ts",
           "tests/corpus/5813-mock-timers-module.ts",
           "tests/corpus/5814-mock-timers-date.ts",
           "tests/harness/node-test.test.ts"
@@ -101583,7 +101584,6 @@
           "tests/fixtures/node-test/cases/mock-timers-behavior.ts",
           "tests/fixtures/node-test/cases/mock-timers.ts",
           "tests/fixtures/node-test/cases/mock-timers-date.ts",
-          "tests/fixtures/node-test/cases/mock-timers-two-trackers.ts",
           "tests/corpus/5813-mock-timers-module.ts",
           "tests/corpus/5814-mock-timers-date.ts",
           "tests/harness/node-test.test.ts"

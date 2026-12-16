@@ -20,7 +20,7 @@ import { optionMember } from "./arguments.js";
 
 /** One sep/eq argument: its text when it is a string, or the argument
  * itself for the runtime to convert. */
-type QsSepArg = { text: IrExpr; live: IrExpr | null };
+type QsSepArg = { text: IrExpr } | { live: IrExpr };
 
 /** querystring's sep/eq arguments under Node's falsy rule: an omitted
  * argument, the literal null and the literal undefined mean the default
@@ -39,13 +39,13 @@ function qsSepEqArg(
     node.kind === ts.SyntaxKind.NullKeyword ||
     (ts.isIdentifier(node) && node.text === "undefined")
   ) {
-    return { text: { kind: "strLit", value: dflt, type: STRING, loc }, live: null };
+    return { text: { kind: "strLit", value: dflt, type: STRING, loc } };
   }
   const v = lowerer.lowerExpr(node);
   if (v.type.kind === "string") {
     if (v.kind === "strLit") {
       const text: IrExpr = v.value === "" ? { ...v, value: dflt } : v;
-      return { text, live: null };
+      return { text };
     }
     const local = lowerer.declareHiddenLocal("%qsSeparator", STRING);
     const read = (): IrExpr => ({ kind: "varRef", localId: local.id, type: STRING, loc });
@@ -71,13 +71,9 @@ function qsSepEqArg(
         type: STRING,
         loc,
       },
-      live: null,
     };
   }
-  return {
-    text: { kind: "strLit", value: dflt, type: STRING, loc },
-    live: lowerer.coerceInto(node, v, DYN),
-  };
+  return { live: lowerer.coerceInto(node, v, DYN) };
 }
 
 /** A call's sep and eq as one pair: both through the live channel when
@@ -90,10 +86,10 @@ function qsSepEqPair(
 ): { live: boolean; sep: IrExpr; eq: IrExpr } {
   const sep = qsSepEqArg(lowerer, sepNode, "&", loc);
   const eq = qsSepEqArg(lowerer, eqNode, "=", loc);
-  const live = sep.live !== null || eq.live !== null;
+  if ("text" in sep && "text" in eq) return { live: false, sep: sep.text, eq: eq.text };
   const asDyn = (a: QsSepArg): IrExpr =>
-    a.live ?? { kind: "dynFrom", value: a.text, type: DYN, loc };
-  return { live, sep: live ? asDyn(sep) : sep.text, eq: live ? asDyn(eq) : eq.text };
+    "text" in a ? { kind: "dynFrom", value: a.text, type: DYN, loc } : a.live;
+  return { live: true, sep: asDyn(sep), eq: asDyn(eq) };
 }
 
 /** querystring.parse / querystring.decode: the scan runs in the runtime

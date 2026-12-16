@@ -37,12 +37,24 @@ import {
   type RuntimePackArtifacts,
   type RuntimePackManifest,
   type RuntimePackMode,
+  type RuntimePackSysrootFileId,
 } from "./runtime-pack-core.js";
+
+/** A staged sysroot: the pack's C library files, copied privately for one
+ * link. `path` is the staged file. */
+export interface NativeRuntimeSysroot {
+  libc: "glibc" | "musl";
+  version: string;
+  interpreter?: string;
+  files: { id: RuntimePackSysrootFileId; path: string }[];
+}
 
 export interface NativeRuntimePack {
   runtimeObjects: string[];
   archives: string[];
   systemLibraries: string[];
+  /** The C library files a bundled Linux link uses, when the pack has them. */
+  sysroot?: NativeRuntimeSysroot;
 }
 
 export interface NativeRuntimeSelection {
@@ -108,8 +120,10 @@ interface StoredSelection {
    * it would make a later build link the release runtime objects silently.
    * 4 keys the selection by the runtime ABI identity too: a selection
    * recorded for another ABI could otherwise answer a compiler whose ABI
-   * differs from the manifest's without validating that manifest. */
-  schema: 4;
+   * differs from the manifest's without validating that manifest.
+   * 5 adds the sysroot: a selection from before it would stage no startup
+   * file or C library stub for a bundled link. */
+  schema: 5;
   licenses: RuntimePackManifest["licenses"];
   selected: RuntimePackArtifacts;
   speedFallback: string | null;
@@ -198,7 +212,7 @@ export function selectNativeRuntimePack(
         sameIdentity(fileIdentity(manifestPath), identities[1]!)
       ) {
         const entry: StoredSelection = {
-          schema: 4,
+          schema: 5,
           licenses: manifest.licenses,
           selected,
           speedFallback,
@@ -231,7 +245,7 @@ function readStoredSelection(text: string | null): StoredSelection | null {
   if (value === null || typeof value !== "object") return null;
   const entry = value as Partial<StoredSelection>;
   if (
-    entry.schema !== 4 ||
+    entry.schema !== 5 ||
     !Array.isArray(entry.licenses) ||
     (entry.speedFallback !== null && typeof entry.speedFallback !== "string") ||
     entry.selected === undefined ||
@@ -416,6 +430,17 @@ export function stageNativeRuntimeSelection(
     stageArtifact(root, stageRoot, artifact, [cacheRecord, packRecord], verified);
   const runtimeObjects = selected.runtime.map(stage);
   const archives = selected.archives.map(stage);
+  const sysroot =
+    selected.sysroot === undefined
+      ? undefined
+      : {
+          libc: selected.sysroot.libc,
+          version: selected.sysroot.version,
+          ...(selected.sysroot.interpreter === undefined
+            ? {}
+            : { interpreter: selected.sysroot.interpreter }),
+          files: selected.sysroot.files.map((file) => ({ id: file.id, path: stage(file) })),
+        };
   for (const license of licenses) {
     try {
       readFileSync(join(root, license.path));
@@ -445,7 +470,12 @@ export function stageNativeRuntimeSelection(
   }
   const packMissing = missing(packRecord);
   if (packMissing.length > 0) writePackVerified(packRecordPath, packMissing);
-  return { runtimeObjects, archives, systemLibraries: selected.systemLibraries };
+  return {
+    runtimeObjects,
+    archives,
+    systemLibraries: selected.systemLibraries,
+    ...(sysroot === undefined ? {} : { sysroot }),
+  };
 }
 
 /** Install the selected RUN-time data artifacts (ICU's icudt78l.dat) beside an

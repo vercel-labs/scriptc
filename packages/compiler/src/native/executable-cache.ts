@@ -329,6 +329,22 @@ export class NativeExecutableCache {
     }
   }
 
+  /** Records a bundled link's inputs. There is no driver to trace: the cache
+   * key fixes the helper and the sysroot, and the deferred paths name every
+   * runtime artifact the link reads. The link's own staged copies are
+   * private to this build and are not kept. */
+  recordBundled(): boolean {
+    this.traced = false;
+    try {
+      this.addDeferredInputs();
+      if (!stillMatches(this.inputs)) return false;
+      this.traced = true;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   publish(output: string): void {
     try {
       // On Linux the first build of a key only records its output (see
@@ -382,6 +398,79 @@ export interface ExecutableRuntimePack {
   select: () => NativeRuntimeSelection;
 }
 
+/** The cache for a link the helper's in-process lld runs. Its inputs are the
+ * helper, the runtime pack's manifest (which names the sysroot files by hash)
+ * and the staged artifacts; nothing on PATH takes part. */
+function openBundledExecutableCache(
+  cache: NativeCache,
+  toolchain: NativeToolchain,
+  partitions: number,
+  llvmDigest: () => string,
+  options: CompileRequestOptions,
+  pack: ExecutableRuntimePack,
+): NativeExecutableCache | null {
+  try {
+    const manifest = join(pack.root, "runtime-pack.json");
+    const selection = pack.select();
+    const sysroot = selection.selected.sysroot;
+    const paths = [
+      toolchain.helperExecutable,
+      join(toolchain.helperPackageRoot, "package.json"),
+      join(pack.root, "package.json"),
+      manifest,
+    ];
+    const artifacts = (): string[] => {
+      const current = pack.select();
+      return [
+        ...current.selected.runtime,
+        ...current.selected.archives,
+        ...current.licenses,
+        ...(current.selected.sysroot?.files ?? []),
+      ].map((artifact) => join(current.root, artifact.path));
+    };
+    const key = contentDigest(
+      JSON.stringify({
+        schema: 2,
+        bundled: true,
+        llvm: llvmDigest(),
+        partitions,
+        options,
+        ...(options.optimization === "speed"
+          ? { optimizationLevel: nativeProgramOptimizationLevel(options.optimization) }
+          : {}),
+        toolchain,
+        runtimeIdentity: readFileSync(join(pack.root, "package.json"), "utf8"),
+        runtimeManifest: identity(manifest),
+        runtimeFeatures: pack.features,
+        runtimeFlavor: pack.flavor,
+        helper: identity(toolchain.helperExecutable),
+        sysroot:
+          sysroot === undefined
+            ? null
+            : {
+                libc: sysroot.libc,
+                version: sysroot.version,
+                files: sysroot.files.map((file) => ({ id: file.id, sha256: file.sha256 })),
+              },
+        environment: toolchainEnvironmentFingerprint(),
+        cwd: process.cwd(),
+        path: process.env["PATH"] ?? null,
+      }),
+    );
+    return new NativeExecutableCache(
+      cache,
+      key,
+      toolchain.helperExecutable,
+      false,
+      paths,
+      true,
+      artifacts,
+    );
+  } catch {
+    return null;
+  }
+}
+
 export function openNativeExecutableCache(
   cache: NativeCache | null,
   toolchain: NativeToolchain,
@@ -394,6 +483,9 @@ export function openNativeExecutableCache(
   options: CompileRequestOptions,
   ffi: FfiProfile | null,
   pack: ExecutableRuntimePack,
+  /** A link through the helper's in-process lld: it names every file itself,
+   * so there is no driver to trace and no linker on PATH to identify. */
+  bundled = false,
 ): NativeExecutableCache | null {
   // Match the established complete-cache contract: the default Apple driver
   // or a Linux clang driver, known runtime inputs, and no wrapper or
@@ -406,13 +498,15 @@ export function openNativeExecutableCache(
     // The key names a profile by path, not by its bytes.
     options.profileGenerate !== undefined ||
     options.profileUse !== undefined ||
-    process.env["SCRIPTC_LINKER"] !== undefined ||
+    (!bundled && process.env["SCRIPTC_LINKER"] !== undefined) ||
     process.env["SCRIPTC_LLVM_HELPER"] !== undefined ||
-    toolchain.linkerArgs.length !== 0 ||
+    (!bundled && toolchain.linkerArgs.length !== 0) ||
     ffi !== null ||
     !toolchainEnvironmentCachePolicy().completeArtifacts
   )
     return null;
+  if (bundled)
+    return openBundledExecutableCache(cache, toolchain, partitions, llvmDigest, options, pack);
   try {
     const linker = commandPath(toolchain.linker);
     // Apple's driver at /usr/bin/clang, or a clang driver on Linux. Both

@@ -324,6 +324,7 @@ function fakePlan(root: string, target: NativeTargetSpec): NativeLinkPlan {
     target,
     outputPath: join(root, "out", "program"),
     inputs: [programObject],
+    optimization: "release",
     systemLibraries: ["m"],
     driverFlags: [
       "-target",
@@ -351,6 +352,7 @@ function fakePlan(root: string, target: NativeTargetSpec): NativeLinkPlan {
       selectedArchiveArtifacts: [],
       selectedDataArtifacts: [],
       selectedHeaderArtifacts: [],
+      selectedSysrootArtifacts: [],
     },
   };
 }

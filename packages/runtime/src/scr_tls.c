@@ -5889,12 +5889,6 @@ static bool scr_tls_opt_read(const ScrDyn *opts, const char *key, size_t key_len
   return true;
 }
 
-/* Node's dhparam contract: a string, Buffer, TypedArray or DataView of
- * armored DH parameters, whose prime below 1024 bits throws
- * ERR_INVALID_ARG_VALUE and whose sizes OpenSSL's default security level
- * will not install throw ERR_CRYPTO_OPERATION_FAILED. Material that is not
- * PEM armor, or that does not parse, leaves the option as if absent, exactly
- * as Node's engine discards it. */
 static bool scr_tls_dhparam_dyn(const ScrDyn *v) {
   if (v->kind == SCR_DYN_STR) {
     if (v->v.str->len == 4 && memcmp(v->v.str->data, "auto", 4) == 0) return true;
@@ -5934,9 +5928,6 @@ static bool scr_tls_dhparam_dyn(const ScrDyn *v) {
   return true;
 }
 
-/* The dhparam member's own ladder, which the server constructor runs after
- * its ALPN mutual-exclusion check and the other walks run after their typed
- * validations. */
 static bool scr_tls_dhparam_validate(const ScrDyn *opts) {
   if (opts == NULL || opts->kind != SCR_DYN_OBJ) return true;
   ScrDyn *v = NULL;

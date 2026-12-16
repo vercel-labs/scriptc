@@ -5607,24 +5607,25 @@ ScrBytes *scr_fs_read_file_bytes(ScrStr *path) {
   return bytes;
 }
 
+static ScrStr *scr_fs_read_file_text(ScrStr *path, bool check_size) {
+  if (!scr_fs_path_ok(path, "path")) return NULL;
+  size_t ascii = 0;
+  ScrStr *raw = scr_fs_read_file_core(path, false, &ascii, check_size);
+  return raw ? scr_str_adopt_utf8_lossy(raw, ascii) : NULL;
+}
+
 /* fs.promises.readFile(path, "utf8"): Node's async read stats the open
  * descriptor and refuses an oversized regular file before reading, unlike
  * readFileSync's exact utf8 fast path. */
 ScrStr *scr_fs_read_file_checked(ScrStr *path) {
-  if (!scr_fs_path_ok(path, "path")) return NULL;
-  size_t ascii = 0;
-  ScrStr *raw = scr_fs_read_file_core(path, false, &ascii, true);
-  return raw ? scr_str_adopt_utf8_lossy(raw, ascii) : NULL;
+  return scr_fs_read_file_text(path, true);
 }
 
 /* readFileSync(path, "utf8"): the file is read straight into string
  * storage and decoded in place (Node's Buffer utf8 decode: U+FFFD per
  * malformed subpart, a BOM is kept). */
 ScrStr *scr_fs_read_file(ScrStr *path) {
-  if (!scr_fs_path_ok(path, "path")) return NULL;
-  size_t ascii = 0;
-  ScrStr *raw = scr_fs_read_file_core(path, false, &ascii, false);
-  return raw ? scr_str_adopt_utf8_lossy(raw, ascii) : NULL;
+  return scr_fs_read_file_text(path, false);
 }
 
 static ScrStr *scr_fs_realpath_common(ScrStr *path, const char *op) {

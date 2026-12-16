@@ -472,7 +472,7 @@ ScrStr *scr_fs_read_file_str_opts(ScrStr *path, const ScrDyn *options) {
       return NULL;
     }
     if (read.encoding && !scr_bytes_encoding_is_utf8(read.encoding->v.str))
-      text = scr_fs_decode_read(scr_fs_read_fd_bytes((double)fd), read.encoding->v.str);
+      text = scr_fs_decode_read(scr_fs_read_fd_bytes_unchecked((double)fd), read.encoding->v.str);
     else text = scr_fs_read_fd((double)fd);
     scr_fs_raw_close(fd);
   }
@@ -529,13 +529,7 @@ static ScrDyn *scr_fs_read_dyn_value(int fd, const ScrFsReadOptions *read) {
   return value;
 }
 
-/* The unchecked answer (a JS helper's untyped `enc` parameter —
- * test/common fixtures.js): a string or Buffer dyn value, chosen by the
- * encoding at run time. readFileSync's exact utf8 fast path and a user
- * buffer read without the size check, and the buffer's own too-small check
- * runs before the arm's read. +1 dyn value, or NULL with the exception
- * pending. */
-ScrDyn *scr_fs_read_file_sync_dyn(ScrStr *path, const ScrDyn *options) {
+static ScrDyn *scr_fs_read_file_dyn(ScrStr *path, const ScrDyn *options, bool always_check) {
   ScrFsReadOptions read;
   if (!scr_fs_read_options_read(options, &read)) return NULL;
   int fd = scr_fs_read_options_open(path, options, &read);
@@ -543,8 +537,8 @@ ScrDyn *scr_fs_read_file_sync_dyn(ScrStr *path, const ScrDyn *options) {
     scr_fs_read_options_release(&read);
     return NULL;
   }
-  bool size_checked = read.buffer == NULL && (read.encoding == NULL ||
-                      !scr_fs_read_fast_utf8(read.encoding->v.str));
+  bool size_checked = always_check || (read.buffer == NULL &&
+                      (read.encoding == NULL || !scr_fs_read_fast_utf8(read.encoding->v.str)));
   if (size_checked && !scr_fs_read_size_ok(fd)) {
     scr_fs_raw_close(fd);
     scr_fs_read_options_release(&read);
@@ -555,25 +549,15 @@ ScrDyn *scr_fs_read_file_sync_dyn(ScrStr *path, const ScrDyn *options) {
   return value;
 }
 
+ScrDyn *scr_fs_read_file_sync_dyn(ScrStr *path, const ScrDyn *options) {
+  return scr_fs_read_file_dyn(path, options, false);
+}
+
 /* fs.readFile's runtime options record: Node's async read stats the opened
  * descriptor and refuses an oversized regular file before it validates or
  * fills a user buffer. */
 ScrDyn *scr_fs_read_file_async_dyn(ScrStr *path, const ScrDyn *options) {
-  ScrFsReadOptions read;
-  if (!scr_fs_read_options_read(options, &read)) return NULL;
-  int fd = scr_fs_read_options_open(path, options, &read);
-  if (fd < 0) {
-    scr_fs_read_options_release(&read);
-    return NULL;
-  }
-  if (!scr_fs_read_size_ok(fd)) {
-    scr_fs_raw_close(fd);
-    scr_fs_read_options_release(&read);
-    return NULL;
-  }
-  ScrDyn *value = scr_fs_read_dyn_value(fd, &read);
-  scr_fs_read_options_release(&read);
-  return value;
+  return scr_fs_read_file_dyn(path, options, true);
 }
 
 static void scr_fs_write_bytes_common(ScrStr *path, const ScrBytes *data, const char *mode) {

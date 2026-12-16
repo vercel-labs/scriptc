@@ -167,6 +167,7 @@ typedef struct ScCipher {
   bool wrap_decrypt_block; /* key wrap: the AES key schedule decrypts */
   ScrStr *decoder; /* the StringDecoder encoding once string output starts */
   double pending;  /* the decoder's carried bytes */
+  ScrDyn *props;
   /* The Transform of a cipher used as a stream (+1) and its release
    * (scr_stream.c). Its steps hold the cipher, so the cipher is a
    * collector-headered object behind a traced handle, and the pair is
@@ -183,7 +184,11 @@ static void *sc_retain(void *h) {
 static void sc_trace(void *h, ScrTraceVisit visit, void *ctx) {
   ScCipher *c = h;
   if (c->stream) visit(c->stream, ctx);
+  if (c->props) visit(c->props, ctx);
 }
+
+/* ScrDynHandleOps.adopt_props: the table (+1) is the cipher's now. */
+static void sc_adopt_props(void *h, ScrDyn *props) { ((ScCipher *)h)->props = props; }
 
 /* Drops a freed handle's own-property slot; NULL in a link without the table. */
 extern void scr_dyn_handle_props_released(const void *handle) __attribute__((weak));
@@ -209,8 +214,11 @@ static void sc_gcfree(void *h) {
 
 static void sc_destroy(void *h) {
   ScCipher *c = h;
+  ScrDyn *props = c->props;
+  c->props = NULL;
   void *stream = c->stream;
   c->stream = NULL;
+  if (props) scr_dyn_release(props);
   if (stream) c->stream_release(stream);
   sc_gcfree(c);
 }
@@ -1967,12 +1975,14 @@ static ScrDynHandleOps sc_ops_cipher = {"Cipheriv", sc_retain, sc_release, sc_in
                                        .transform = &sc_transform_ops,
                                        .methods = sc_cipher_methods,
                                        .attributes = sc_no_attributes,
-                                       .invalid_this_kind = SCR_DYN_INVALID_THIS_PLAIN};
+                                       .invalid_this_kind = SCR_DYN_INVALID_THIS_PLAIN,
+                                       .adopt_props = &sc_adopt_props};
 static ScrDynHandleOps sc_ops_decipher = {"Decipheriv", sc_retain, sc_release, sc_invoke, sc_get, sc_set, NULL, NULL, NULL,
                                          .transform = &sc_transform_ops,
                                        .methods = sc_decipher_methods,
                                        .attributes = sc_no_attributes,
-                                       .invalid_this_kind = SCR_DYN_INVALID_THIS_PLAIN};
+                                       .invalid_this_kind = SCR_DYN_INVALID_THIS_PLAIN,
+                                       .adopt_props = &sc_adopt_props};
 
 /* ── the typed Cipheriv/Decipheriv methods ──────────────────────────── */
 

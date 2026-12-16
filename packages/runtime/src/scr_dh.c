@@ -107,6 +107,7 @@ typedef struct ScDh {
   bool has_pub;
   bool has_priv;
   int verify_error; /* -1 until computed */
+  ScrDyn *props;
 } ScDh;
 
 static ScrDynHandleOps sd_ops;
@@ -124,16 +125,40 @@ static void *sd_retain(void *h) {
   return h;
 }
 
-static void sd_release(void *h) {
+static void sd_trace(void *h, ScrTraceVisit visit, void *ctx) {
   ScDh *d = h;
-  if (--d->rc) return;
+  if (d->props) visit(d->props, ctx);
+}
+
+/* ScrDynHandleOps.adopt_props: the table (+1) is the instance's now. */
+static void sd_adopt_props(void *h, ScrDyn *props) { ((ScDh *)h)->props = props; }
+
+static void sd_gcfree(void *h) {
+  ScDh *d = h;
   sd_notify_released(d);
   mbedtls_mpi_free(&d->p);
   mbedtls_mpi_free(&d->g);
   mbedtls_mpi_free(&d->pub);
   mbedtls_mpi_free(&d->priv);
   mbedtls_platform_zeroize(d, sizeof *d);
-  free(d);
+  scr_cyc_free(d);
+}
+
+static void sd_destroy(void *h) {
+  ScDh *d = h;
+  ScrDyn *props = d->props;
+  d->props = NULL;
+  if (props) scr_dyn_release(props);
+  sd_gcfree(d);
+}
+
+static ScrCycType sd_cyc_type = {&sd_trace, &sd_gcfree, SCR_CYC_KIND_NONE, 0};
+
+static void sd_release(void *h) {
+  ScDh *d = h;
+  if (--d->rc) return;
+  scr_cyc_dead(d);
+  scr_rc_destroy(d, sd_destroy);
 }
 
 static int sd_random(void *state, unsigned char *out, size_t len) {
@@ -868,8 +893,7 @@ static bool sd_generate_safe_prime(mbedtls_mpi *p, size_t bits, unsigned add, un
 /* ── construction ─────────────────────────────────────────────────────── */
 
 static ScDh *sd_alloc(void) {
-  ScDh *d = calloc(1, sizeof *d);
-  if (!d) scr_trap("scriptc: out of memory\n");
+  ScDh *d = scr_cyc_alloc(sizeof *d, &sd_cyc_type);
   d->rc = 1;
   mbedtls_mpi_init(&d->p);
   mbedtls_mpi_init(&d->g);
@@ -1790,8 +1814,10 @@ static const ScrDynHandleMethod sd_group_methods[] = {
 static ScrDynHandleOps sd_ops = {"DiffieHellman", sd_retain, sd_release, sd_invoke, sd_get, sd_set, NULL, NULL, NULL,
                                  .methods = sd_methods,
                                  .attributes = sd_no_attributes,
-                                 .invalid_this_kind = SCR_DYN_INVALID_THIS_PLAIN};
+                                 .invalid_this_kind = SCR_DYN_INVALID_THIS_PLAIN,
+                                 .adopt_props = &sd_adopt_props};
 static ScrDynHandleOps sd_group_ops = {"DiffieHellmanGroup", sd_retain, sd_release, sd_invoke, sd_get, sd_set,
                                        NULL, NULL, NULL, .methods = sd_group_methods,
                                        .attributes = sd_no_attributes,
-                                       .invalid_this_kind = SCR_DYN_INVALID_THIS_PLAIN};
+                                       .invalid_this_kind = SCR_DYN_INVALID_THIS_PLAIN,
+                                       .adopt_props = &sd_adopt_props};

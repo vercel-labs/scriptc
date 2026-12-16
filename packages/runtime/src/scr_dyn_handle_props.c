@@ -187,6 +187,17 @@ static bool hp_has(const ScrDyn *props, const char *key, size_t key_len) {
   return props && scr_dyn_obj_index_of(props, key, key_len) != SIZE_MAX;
 }
 
+/* A call a saved method value of this handle makes runs the class's
+ * implementation, not the property the program wrote over that name. The
+ * marker is consumed here: it covers this dispatch only. */
+static bool hp_from_method_value(void *h, const char *method) {
+  if (scr_dyn_method_value_target != h || scr_dyn_method_value_name == NULL) return false;
+  if (strcmp(scr_dyn_method_value_name, method) != 0) return false;
+  scr_dyn_method_value_target = NULL;
+  scr_dyn_method_value_name = NULL;
+  return true;
+}
+
 /* A property the program added, read with the handle as `this`: an
  * accessor's getter runs on the handle, not on the table object that holds
  * it (`Object.defineProperty(map, "x", { get() { return this.size; } })`).
@@ -270,7 +281,7 @@ static ScrDyn *hp_invoke_tag(ScrDynHandleTag tag, void *h, ScrDyn *self, const c
   size_t len = strlen(method);
   const ScrDynHandleOps *orig = hp_orig[tag];
   ScrDyn *fn = NULL;
-  if (hp_has(props, method, len)) {
+  if (!hp_from_method_value(h, method) && hp_has(props, method, len)) {
     fn = hp_read(props, self, method, len);
   } else if (orig->invoke) {
     return orig->invoke(h, self, method, args, argc, what);
@@ -1086,7 +1097,8 @@ static ScrDyn *hp_invoke(void *h, ScrDyn *self, const char *method, ScrDyn *cons
                          const char *what) {
   ScrDyn *props = hp_find(h);
   size_t len = strlen(method);
-  if (!hp_has(props, method, len)) return hp_orig[SCR_DYNH_CHILD]->invoke(h, self, method, args, argc, what);
+  if (hp_from_method_value(h, method) || !hp_has(props, method, len))
+    return hp_orig[SCR_DYNH_CHILD]->invoke(h, self, method, args, argc, what);
   ScrDyn *fn = hp_read(props, self, method, len);
   if (!fn) return NULL;
   scr_dyn_this_push_dyn(self);

@@ -70,6 +70,8 @@ export interface EarlyLibraryNativeFeatures {
    * Promise.all): scr_async_dyn.c. A host-loop library admits it; the
    * async_free formats never reach it (SC4005). */
   dynAsync?: boolean;
+  /** Off-thread fs/promises (scr_fsp_async.c). */
+  fspAsync?: boolean;
   /** Buffer.prototype methods on checked-dynamic values (scr_bytes_dyn.c). */
   dynBuffer?: boolean;
   dynTier?: boolean;
@@ -185,7 +187,8 @@ function validNativeFeatures(value: unknown): value is EarlyLibraryNativeFeature
       // Absent is the async_free formats' stamp (and every stamp written
       // before the host-loop flavor): no library that reaches the unit was
       // built, which is the same as false.
-      (native.dynAsync === undefined || typeof native.dynAsync === "boolean"),
+      (native.dynAsync === undefined || typeof native.dynAsync === "boolean") &&
+      (native.fspAsync === undefined || typeof native.fspAsync === "boolean"),
   );
 }
 

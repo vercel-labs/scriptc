@@ -8096,6 +8096,7 @@ void scr_process_stdin_destroy(void) {
  * scr_stats_private.h so scr_stats_bigint.c can read the same snapshot
  * without this unit carrying its code. */
 #include "scr_stats_private.h"
+#include "scr_fsp_raw.h"
 
 ScrStats *scr_stats_retain(ScrStats *s) {
   if (s->rc != SIZE_MAX) s->rc++;
@@ -8176,6 +8177,20 @@ static ScrStats *scr_stats_new(void) {
     scr_trap("scriptc: out of memory\n");
   }
   s->rc = 1;
+  return s;
+}
+
+/* Loop-thread materialization of a worker's plain-C snapshot. */
+ScrStats *scr_stats_from_raw(const ScrRawStats *raw) {
+  ScrStats *s = scr_stats_new();
+  s->is_file = raw->is_file;
+  s->is_dir = raw->is_dir;
+  s->is_symlink = raw->is_symlink;
+  for (int i = 0; i < SCR_STATS_FIELDS; i++) s->fields[i] = raw->fields[i];
+  for (int i = 0; i < 4; i++) {
+    s->sec[i] = raw->sec[i];
+    s->nsec[i] = raw->nsec[i];
+  }
   return s;
 }
 

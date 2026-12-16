@@ -190,14 +190,71 @@ const HOST_LOOP_ADMITTED_KINDS = new Set([
   "yieldExpr",
 ]);
 const HOST_LOOP_ADMITTED_PREFIXES = ["timers.", "tp.", "process.nextTick"];
-/** fs/promises and FileHandles still need the off-thread pool and the
- * library's I/O wake story (P2): a host-loop P1 library refuses them rather
- * than running file I/O synchronously on the host's frame. */
-const HOST_LOOP_P1_REFUSED_PREFIXES: readonly [string, string][] = [
-  ["fsp.", "the fs/promises surface (off-thread file I/O arrives with host-loop P2)"],
-  ["fs.promises", "the fs/promises surface (off-thread file I/O arrives with host-loop P2)"],
-  ["fileHandle.", "the fs FileHandle surface (off-thread file I/O arrives with host-loop P2)"],
+/** P2's off-thread fs/promises v1: the ten logical operations whose raw
+ * syscalls the job layer implements. Deferred spellings (stateful handles,
+ * iteration, copy trees, globs, watchers, rare metadata/link ops) stay
+ * SC4005; so do the sync-deferred callback forms. */
+const HOST_LOOP_P2_FSP_ADMITTED = [
+  "fsp.readFile",
+  "fsp.readFileBytes",
+  "fsp.readFileEncoded",
+  "fsp.writeFile",
+  "fsp.writeFileMode",
+  "fsp.writeFileFlags",
+  "fsp.writeFileBytes",
+  "fsp.writeFileBytesFlags",
+  "fsp.appendFile",
+  "fsp.appendFileBytes",
+  "fsp.stat",
+  "fsp.lstat",
+  "fsp.readdir",
+  "fsp.readdirBytes",
+  "fsp.readdirEncoded",
+  "fsp.mkdir",
+  "fsp.mkdirMode",
+  "fsp.mkdirRecursive",
+  "fsp.mkdirRecursiveMode",
+  "fsp.unlink",
+  "fsp.rmdir",
+  "fsp.rm",
+  "fsp.rmOpts",
+  "fsp.rmRetry",
+  "fsp.rename",
+  "fsp.copyFile",
+  "fsp.copyFileFlags",
+  "fsp.access",
+  "fsp.realpath",
 ];
+const HOST_LOOP_P2_FSP_DEFERRED = [
+  "fsp.open",
+  "fsp.opendir",
+  "fsp.cp",
+  "fsp.glob",
+  "fsp.watch",
+  "fsp.chmod",
+  "fsp.chown",
+  "fsp.lchown",
+  "fsp.lchmod",
+  "fsp.truncate",
+  "fsp.utimes",
+  "fsp.lutimes",
+  "fsp.link",
+  "fsp.symlink",
+  "fsp.readlink",
+  "fsp.statfs",
+  "fsp.mkdtemp",
+  "fsp.readdirRecursive",
+];
+function hostLoopFspSurface(fn: string): { admitted: boolean; surface: string } | null {
+  if (!fn.startsWith("fsp.") && !fn.startsWith("fs.promises")) return null;
+  if (HOST_LOOP_P2_FSP_DEFERRED.some((prefix) => fn.startsWith(prefix))) {
+    return { admitted: false, surface: `the deferred fs/promises surface (${fn})` };
+  }
+  if (HOST_LOOP_P2_FSP_ADMITTED.includes(fn)) {
+    return { admitted: true, surface: fn };
+  }
+  return { admitted: false, surface: `the deferred fs/promises surface (${fn})` };
+}
 
 export function moduleLibAsyncSurface(
   mod: IrModule,
@@ -218,7 +275,7 @@ export function moduleLibAsyncSurface(
     if (admittedKind(kind)) return true;
     if (hostLoop && kind === "fileHandle") {
       found = {
-        surface: "the fs FileHandle surface (off-thread file I/O arrives with host-loop P2)",
+        surface: "the fs FileHandle surface (stateful handles are not host-loop v1 operations)",
         loc,
       };
       return false;
@@ -235,12 +292,15 @@ export function moduleLibAsyncSurface(
       if (!checkKind(node.kind, node.loc)) return false;
       if (node.kind === "libCall") {
         if (hostLoop) {
-          for (const [prefix, surface] of HOST_LOOP_P1_REFUSED_PREFIXES) {
-            if (node.fn.startsWith(prefix)) {
-              found = { surface, loc: node.loc };
-              return false;
-            }
+          const fsp = hostLoopFspSurface(node.fn);
+          if (fsp !== null) {
+            if (fsp.admitted) return true;
+            found = { surface: fsp.surface, loc: node.loc };
+            return false;
           }
+          // fs.rename(path, path, cb) is the one callback form P2 admits: it
+          // already runs on the worker pool and delivers on the loop.
+          if (node.fn.startsWith("fs.renameCb")) return true;
           if (HOST_LOOP_ADMITTED_PREFIXES.some((prefix) => node.fn.startsWith(prefix))) return true;
         }
         for (const [prefix, surface] of LIB_MODE_REFUSED_PREFIXES) {
@@ -359,6 +419,7 @@ export const LIB_NONDETERMINISTIC_PREFIXES: readonly [string, string][] = [
   ["process.exit", "process authority (exit)"],
   ["process.setExitCode", "process authority (exit status)"],
   ["fs.", "the filesystem"],
+  ["fsp.", "the filesystem (fs/promises)"],
   ["os.", "machine/OS identity"],
   // The CA-store surface reads the host's certificate bundle (and the
   // NODE_EXTRA_CA_CERTS environment) — machine identity by another name.

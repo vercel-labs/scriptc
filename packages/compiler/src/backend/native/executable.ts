@@ -221,6 +221,7 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   // (scr_fs_bytes_write.c), gated apart from the string forms' unit so a
   // program that writes no byte payload keeps both objects unchanged.
   unit((u) => u.opts.fsBytesWrites === true, "scr_fs_bytes_write.c"),
+  unit((u) => u.opts.fspAsync === true, "scr_fsp_async.c"),
   // string_decoder's checked-dynamic chunk forms, beside their typed twins.
   unit((u) => u.opts.strdecDyn === true, "scr_bytes_strdec_dyn.c"),
   // BigIntStats member reads (`statSync(p, { bigint: true })` integers and

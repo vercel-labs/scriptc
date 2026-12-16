@@ -4878,6 +4878,14 @@ ScrPromise *scr_promise_race_dyn_entry(ScrDyn *value) {
  * observable only in concurrent code, not in the sequential await
  * chains CLIs are made of. */
 
+
+
+
+
+
+
+
+
 ScrPromise *scr_fsp_read_file(ScrStr *path) {
   return scr_promise_settled_str(scr_fs_read_file(path));
 }
@@ -5388,6 +5396,7 @@ void scr_defer_pending_throw(void) {
   scr_dir_defer_throw(error);
 }
 
+
 ScrPromise *scr_fsp_rename(ScrStr *oldpath, ScrStr *newpath) {
   scr_fs_rename(oldpath, newpath);
   return scr_promise_settled_void();
@@ -5425,7 +5434,7 @@ typedef struct ScrFsRenameWake {
 #else
 #define SCR_FS_RENAME_WAKE_NONE {{-1, -1}, false}
 #endif
-#ifdef SCR_WORKERS
+#ifdef SCR_ISOLATED_TLS
 typedef struct ScrFsRenameOwner ScrFsRenameOwner;
 #endif
 typedef struct ScrFsRenameOp {
@@ -5441,14 +5450,14 @@ typedef struct ScrFsRenameOp {
   ScrFsRenameFn fn;
   int error;
   struct ScrFsRenameOp *next;
-#ifdef SCR_WORKERS
+#ifdef SCR_ISOLATED_TLS
   ScrFsRenameOwner *owner;
 #endif
 } ScrFsRenameOp;
 
 static ScrFsRenameOp *scr_fs_rename_work = NULL;
 static ScrFsRenameOp **scr_fs_rename_work_tail = &scr_fs_rename_work;
-#ifdef SCR_WORKERS
+#ifdef SCR_ISOLATED_TLS
 struct ScrFsRenameOwner {
   ScrFsRenameOp *done;
   ScrFsRenameOp **tail;
@@ -5476,6 +5485,18 @@ static ScrFsRenameOp **scr_fs_rename_next_turn_tail = &scr_fs_rename_next_turn;
 static ScrFsRenameWake scr_fs_rename_wake_global = SCR_FS_RENAME_WAKE_NONE;
 #endif
 static size_t scr_fs_rename_worker_count = 0;
+#if defined(SCR_LIB) && defined(SCR_HOST_LOOP) && defined(SCR_THREAD_INSTANCES)
+/* A thread-instanced host-loop library shares one pool across thread
+ * instances; only the last instance to shut down joins it. */
+#define SCR_HOST_LOOP_POOL_OWNERS 1
+static _Atomic size_t scr_work_active_owners = 0;
+/* Serializes owner registration against the last owner's pool join.
+ * Guarded by scr_fs_rename_lock: a new owner waits here while the last
+ * owner is stopping the shared pool, so it cannot enqueue into a worker
+ * set that is being joined. */
+static bool scr_work_pool_owner_stopping = false;
+static void scr_work_pool_stop(void);
+#endif
 static bool scr_fs_rename_stopping = false;
 static bool scr_fs_rename_shutdown_registered = false;
 
@@ -5503,7 +5524,7 @@ static void scr_fs_rename_signal(void) { (void)pthread_cond_signal(&scr_fs_renam
 static void scr_fs_rename_broadcast(void) { (void)pthread_cond_broadcast(&scr_fs_rename_cond); }
 #endif
 
-#ifdef SCR_WORKERS
+#ifdef SCR_ISOLATED_TLS
 #define SCR_FS_RENAME_WAKE(owner) (&(owner)->wake)
 #else
 #define SCR_FS_RENAME_WAKE(owner) (&scr_fs_rename_wake_global)
@@ -5513,7 +5534,14 @@ static void scr_fs_rename_broadcast(void) { (void)pthread_cond_broadcast(&scr_fs
  * at the child-reap cap, as it did before the wake existed. */
 static void scr_fs_rename_wake_open(ScrFsRenameWake *wake) {
 #ifdef _WIN32
+  /* Manual-reset: the event stays set until the loop consumed the whole
+   * done queue, so a budgeted step that leaves completions cannot lose the
+   * wake. */
+#if defined(SCR_LIB) && defined(SCR_HOST_LOOP)
+  if (wake->event == NULL) wake->event = CreateEventW(NULL, TRUE, FALSE, NULL);
+#else
   if (wake->event == NULL) wake->event = CreateEventW(NULL, FALSE, FALSE, NULL);
+#endif
 #else
   if (wake->fds[0] >= 0) return;
   int fds[2];
@@ -5544,7 +5572,12 @@ static void scr_fs_rename_wake_post(ScrFsRenameWake *wake) {
  * Windows event resets when a wait consumes it. */
 static void scr_fs_rename_wake_drain(ScrFsRenameWake *wake) {
 #ifdef _WIN32
+#if defined(SCR_LIB) && defined(SCR_HOST_LOOP)
+  /* Called only when the done queue is empty. */
+  if (wake->event != NULL) (void)ResetEvent(wake->event);
+#else
   (void)wake;
+#endif
 #else
   if (wake->fds[0] < 0 || !wake->posted) return;
   wake->posted = false;
@@ -5554,7 +5587,7 @@ static void scr_fs_rename_wake_drain(ScrFsRenameWake *wake) {
 #endif
 }
 
-#ifdef SCR_WORKERS
+#ifdef SCR_ISOLATED_TLS
 static void scr_fs_rename_wake_close(ScrFsRenameWake *wake) {
 #ifdef _WIN32
   if (wake->event != NULL) CloseHandle(wake->event);
@@ -5580,7 +5613,7 @@ static void scr_fs_rename_op_release(ScrFsRenameOp *op) {
   free(op);
 }
 
-#ifdef SCR_WORKERS
+#ifdef SCR_ISOLATED_TLS
 static void scr_fs_rename_context_cleanup(void) {
   ScrFsRenameOwner *owner = scr_fs_rename_owner;
   /* Jobs completed on this thread need no wait. */
@@ -5606,6 +5639,24 @@ static void scr_fs_rename_context_cleanup(void) {
   scr_fs_rename_owner = NULL;
   scr_fs_rename_wake_close(&owner->wake);
   free(owner);
+#ifdef SCR_HOST_LOOP_POOL_OWNERS
+  /* The shared pool lives until the last live thread instance shuts down;
+   * Thread A must never join workers under Thread B. The decrement and the
+   * stop decision happen under the pool lock, and a new owner waits for
+   * the join to finish before registering. */
+  scr_fs_rename_lock_enter();
+  bool last_owner =
+    atomic_fetch_sub_explicit(&scr_work_active_owners, 1, memory_order_acq_rel) == 1;
+  if (last_owner) scr_work_pool_owner_stopping = true;
+  scr_fs_rename_lock_leave();
+  if (last_owner) {
+    scr_work_pool_stop();
+    scr_fs_rename_lock_enter();
+    scr_work_pool_owner_stopping = false;
+    scr_fs_rename_broadcast();
+    scr_fs_rename_lock_leave();
+  }
+#endif
 }
 
 static ScrFsRenameOwner *scr_fs_rename_context(void) {
@@ -5615,11 +5666,23 @@ static ScrFsRenameOwner *scr_fs_rename_context(void) {
     owner->tail = &owner->done;
     owner->next_turn_tail = &owner->next_turn;
     owner->wake = (ScrFsRenameWake)SCR_FS_RENAME_WAKE_NONE;
+#if !(defined(SCR_LIB) && defined(SCR_HOST_LOOP))
+    /* A library has no libc atexit lifecycle: loop_shutdown drains the
+     * context explicitly, and the last instance joins the pool. */
     if (scr_atexit(scr_fs_rename_context_cleanup) != 0) {
       free(owner);
       scr_trap("scriptc: could not register work context cleanup\n");
     }
+#endif
     scr_fs_rename_owner = owner;
+#ifdef SCR_HOST_LOOP_POOL_OWNERS
+    /* Wait out a last-owner pool join before joining the owner set, then
+     * register under the same lock the join decision uses. */
+    scr_fs_rename_lock_enter();
+    while (scr_work_pool_owner_stopping) scr_fs_rename_wait();
+    atomic_fetch_add_explicit(&scr_work_active_owners, 1, memory_order_acq_rel);
+    scr_fs_rename_lock_leave();
+#endif
   }
   return scr_fs_rename_owner;
 }
@@ -5644,7 +5707,7 @@ static void scr_fs_rename_worker_loop(void) {
 
     scr_fs_rename_lock_enter();
     op->next = NULL;
-#ifdef SCR_WORKERS
+#ifdef SCR_ISOLATED_TLS
     *op->owner->tail = op;
     op->owner->tail = &op->next;
     scr_fs_rename_broadcast();
@@ -5707,7 +5770,7 @@ static void scr_fs_renames_shutdown(void) {
   }
 
   scr_fs_rename_lock_enter();
-#ifdef SCR_WORKERS
+#ifdef SCR_ISOLATED_TLS
   /* Every context drains its in-flight work before it exits. This final
    * process hook owns only the pool threads and cannot touch runtime heaps. */
   if (scr_fs_rename_work) {
@@ -5747,6 +5810,9 @@ static void scr_fs_renames_shutdown(void) {
   scr_fs_rename_worker_count = 0;
   scr_fs_rename_stopping = false;
   scr_fs_rename_shutdown_registered = false;
+#ifdef SCR_ISOLATED_TLS
+  /* Worker contexts own their wakes. */
+#else
 #ifdef _WIN32
   if (scr_fs_rename_wake_global.event != NULL) {
     CloseHandle(scr_fs_rename_wake_global.event);
@@ -5762,14 +5828,46 @@ static void scr_fs_renames_shutdown(void) {
   scr_fs_rename_wake_global.posted = false;
 #endif
 #endif
+#endif /* SCR_LIB && SCR_HOST_LOOP */
 }
+
+/* The last live thread instance shut down: stop and join the shared pool,
+ * then reset its process-wide state so a later loop_init can spawn fresh
+ * workers. Called with no owner left, so no RC payloads remain. */
+#ifdef SCR_HOST_LOOP_POOL_OWNERS
+static void scr_work_pool_stop(void) {
+#ifdef SCR_ISOLATED_TLS
+  scr_fs_rename_lock_enter();
+  scr_fs_rename_stopping = true;
+  scr_fs_rename_broadcast();
+  scr_fs_rename_lock_leave();
+  for (size_t i = 0; i < scr_fs_rename_worker_count; i++) {
+#ifdef _WIN32
+    (void)WaitForSingleObject(scr_fs_rename_workers[i], INFINITE);
+    CloseHandle(scr_fs_rename_workers[i]);
+#else
+    (void)pthread_join(scr_fs_rename_workers[i], NULL);
+#endif
+  }
+  scr_fs_rename_lock_enter();
+  scr_fs_rename_worker_count = 0;
+  scr_fs_rename_stopping = false;
+  scr_fs_rename_shutdown_registered = false;
+  if (scr_fs_rename_work != NULL) {
+    scr_fs_rename_lock_leave();
+    scr_trap("scriptc: work queue survived its last host-loop instance\n");
+  }
+  scr_fs_rename_lock_leave();
+#endif
+}
+#endif /* SCR_HOST_LOOP_POOL_OWNERS */
 
 /* At the loop's sleep step: the jobs this thread completed during the turn
  * join the done queue, so the next turn delivers them, one per checkpoint
  * as pool completions are. Answers whether any joined (the sleep is then
  * skipped). */
 static bool scr_fs_renames_promote(void) {
-#ifdef SCR_WORKERS
+#ifdef SCR_ISOLATED_TLS
   if (!scr_fs_rename_owner) return false;
 #endif
   if (scr_fs_rename_next_turn == NULL) return false;
@@ -5783,7 +5881,7 @@ static bool scr_fs_renames_promote(void) {
 }
 
 static bool scr_fs_renames_pending(void) {
-#ifdef SCR_WORKERS
+#ifdef SCR_ISOLATED_TLS
   if (!scr_fs_rename_owner) return false;
 #endif
   return scr_fs_rename_pending_count != 0;
@@ -5794,7 +5892,7 @@ static int scr_fs_renames_pollfd(void) {
 #if defined(_WIN32)
   return -1;
 #else
-#ifdef SCR_WORKERS
+#ifdef SCR_ISOLATED_TLS
   if (!scr_fs_rename_owner) return -1;
 #endif
   return SCR_FS_RENAME_WAKE(scr_fs_rename_owner)->fds[0];
@@ -5804,7 +5902,7 @@ static int scr_fs_renames_pollfd(void) {
 /* Windows: the loop's sleep waits on the event (false: no event). */
 static bool scr_fs_renames_can_wait(void) {
 #if defined(_WIN32)
-#ifdef SCR_WORKERS
+#ifdef SCR_ISOLATED_TLS
   if (!scr_fs_rename_owner) return false;
 #endif
   return SCR_FS_RENAME_WAKE(scr_fs_rename_owner)->event != NULL;
@@ -5821,7 +5919,7 @@ static void scr_fs_renames_wait(double ms) {
 #endif
 
 static bool scr_fs_renames_dispatch(void) {
-#ifdef SCR_WORKERS
+#ifdef SCR_ISOLATED_TLS
   if (!scr_fs_rename_owner) return false;
 #endif
   scr_fs_rename_lock_enter();
@@ -5856,7 +5954,7 @@ static bool scr_fs_renames_dispatch(void) {
 }
 
 static void scr_work_submit_op(ScrFsRenameOp *op) {
-#ifdef SCR_WORKERS
+#ifdef SCR_ISOLATED_TLS
   op->owner = scr_fs_rename_context();
   scr_fs_rename_wake_open(&op->owner->wake);
   scr_fs_rename_pending_count++;
@@ -5864,13 +5962,15 @@ static void scr_work_submit_op(ScrFsRenameOp *op) {
 #else
   scr_fs_rename_wake_open(&scr_fs_rename_wake_global);
 #endif
+#if !(defined(SCR_LIB) && defined(SCR_HOST_LOOP))
   if (!scr_fs_rename_shutdown_registered) {
     if (atexit(scr_fs_renames_shutdown) != 0) {
       scr_trap("scriptc: could not register worker cleanup\n");
     }
     scr_fs_rename_shutdown_registered = true;
   }
-#ifndef SCR_WORKERS
+#endif
+#ifndef SCR_ISOLATED_TLS
   scr_fs_rename_pending_count++;
   scr_fs_rename_lock_enter();
 #endif
@@ -5904,7 +6004,7 @@ static void scr_work_submit_op(ScrFsRenameOp *op) {
       failed->error = create_error;
       failed->ran = !failed->generic;
       failed->next = NULL;
-#ifdef SCR_WORKERS
+#ifdef SCR_ISOLATED_TLS
       *failed->owner->tail = failed;
       failed->owner->tail = &failed->next;
       scr_fs_rename_broadcast();
@@ -6072,15 +6172,17 @@ void scr_work_submit_done(void *payload, ScrWorkFn after, ScrWorkFn destroy) {
   scr_fs_rename_done_tail = &op->next;
 #else
   op->ran = true;
-#ifdef SCR_WORKERS
+#ifdef SCR_ISOLATED_TLS
   op->owner = scr_fs_rename_context();
 #endif
+#if !(defined(SCR_LIB) && defined(SCR_HOST_LOOP))
   if (!scr_fs_rename_shutdown_registered) {
     if (atexit(scr_fs_renames_shutdown) != 0) {
       scr_trap("scriptc: could not register worker cleanup\n");
     }
     scr_fs_rename_shutdown_registered = true;
   }
+#endif
   *scr_fs_rename_next_turn_tail = op;
   scr_fs_rename_next_turn_tail = &op->next;
 #endif
@@ -10416,8 +10518,8 @@ void scr_loop_host_checkpoint(void) {
  * would make loop_step(-1) spin turns until the job finished. */
 bool scr_work_has_in_flight(void) {
 #if (!defined(SCR_LIB) || defined(SCR_HOST_LOOP)) && !defined(__wasi__)
-#ifdef SCR_WORKERS
-  if (!scr_fs_rename_owner) return false;
+#ifdef SCR_ISOLATED_TLS
+  if (!scr_fs_rename_owner) return false; /* this thread submitted no work */
 #endif
   /* pending_count and the completion queues are guarded by the pool lock:
    * workers publish under it, so an unlocked read is a data race. */
@@ -10434,7 +10536,7 @@ bool scr_work_has_in_flight(void) {
 
 bool scr_work_has_ready(void) {
 #if (!defined(SCR_LIB) || defined(SCR_HOST_LOOP)) && !defined(__wasi__)
-#ifdef SCR_WORKERS
+#ifdef SCR_ISOLATED_TLS
   if (!scr_fs_rename_owner) return false;
 #endif
   scr_fs_rename_lock_enter();
@@ -10623,7 +10725,14 @@ int scr_loop_host_pollfd(void) {
 
 void *scr_loop_host_wait_handle(void) {
 #if defined(_WIN32) && !defined(__wasi__)
+#ifdef SCR_ISOLATED_TLS
+  /* Thread-instanced host loops own their wake event. */
+  return (scr_work_has_in_flight() && scr_fs_rename_owner != NULL)
+           ? (void *)scr_fs_rename_owner->wake.event
+           : NULL;
+#else
   return scr_work_has_in_flight() ? (void *)scr_fs_rename_wake_global.event : NULL;
+#endif
 #else
   return NULL;
 #endif
@@ -10641,8 +10750,14 @@ extern void scr_context_reset_stop(void); /* scr_context.c */
 void scr_loop_host_runtime_shutdown(void) {
 #if !defined(__wasi__)
   /* Join and reset the worker pool before unwinding fibers: a completion
-   * landing now would otherwise be dropped into a torn-down loop. */
+   * landing now would otherwise be dropped into a torn-down loop. A
+   * thread-instanced instance drains only its own work and joins the shared
+   * pool only when it is the last live instance. */
+#ifdef SCR_ISOLATED_TLS
+  if (scr_fs_rename_owner) scr_fs_rename_context_cleanup();
+#else
   scr_fs_renames_shutdown();
+#endif
 #endif
   scr_loop_context_shutdown();
   /* Reopen a fresh instance on the same thread: the termination sentinel a

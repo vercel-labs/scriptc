@@ -172,7 +172,13 @@ test("host-loop flavors carry the scheduler, pump, and checked-dynamic promise u
     for (const mode of ["library-host-loop", "library-thread-host-loop"]) {
       const flavor = matrix.flavors[`${mode}-${optimization}`];
       const sources = flavor.runtime_units.map((unit) => unit.source);
-      for (const source of ["scr_async.c", "scr_host_loop.c", "scr_async_dyn.c", "scr_library.c"])
+      for (const source of [
+        "scr_async.c",
+        "scr_host_loop.c",
+        "scr_async_dyn.c",
+        "scr_fsp_async.c",
+        "scr_library.c",
+      ])
         expect(sources).toContain(source);
       // The promise adapter variants the async_free library flavors strip.
       const map = flavor.runtime_units.find((unit) => unit.source === "scr_map.c");
@@ -186,6 +192,7 @@ test("host-loop flavors carry the scheduler, pump, and checked-dynamic promise u
         (unit) => unit.source,
       );
       expect(sources).not.toContain("scr_async_dyn.c");
+      expect(sources).not.toContain("scr_fsp_async.c");
     }
   }
 });

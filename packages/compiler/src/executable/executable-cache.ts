@@ -86,6 +86,7 @@ export interface EarlyExecutableNativeFeatures {
    * SCR_FN_MEMBER_PROPS. */
   fnMemberProps?: boolean;
   fsBytesWrites?: boolean;
+  fspAsync?: boolean;
   strdecDyn?: boolean;
   processExtras?: boolean;
   /** Error-taking write completion callbacks: SCR_STREAM_WRITE_ERRORS. */

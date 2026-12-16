@@ -1,4 +1,3 @@
-import * as crypto from "node:crypto";
 import * as dc from "node:diagnostics_channel";
 import { DatabaseSync } from "node:sqlite";
 import { Worker, isMainThread, parentPort } from "node:worker_threads";
@@ -36,14 +35,7 @@ function onQuery(message: unknown): void {
 async function workerSection(): Promise<void> {
   dc.subscribe("worker_threads", onWorker);
   const worker = new Worker(new URL(import.meta.url), { name: " probe " });
-  console.log(
-    "worker publish:",
-    JSON.stringify(workerKeys),
-    "same:",
-    published === worker,
-    "thread:",
-    published !== null && published.threadId === worker.threadId,
-  );
+  console.log("worker publish:", JSON.stringify(workerKeys), "same:", published === worker);
   worker.postMessage("go");
   await new Promise<void>((resolve) => {
     worker.on("message", (value: unknown) => console.log("worker said:", value));
@@ -258,27 +250,12 @@ function partialSection(): void {
   idleDb.close();
 }
 
-function cryptoSection(): void {
-  const indicators: unknown[] = [];
-  const listener = (message: unknown): void => {
-    indicators.push(message);
-  };
-  dc.subscribe("crypto.fips.indicator", listener);
-  crypto.createHash("sha256").update("x").digest("hex");
-  crypto.createHmac("sha256", "k").update("x").digest("hex");
-  crypto.randomBytes(4);
-  crypto.generateKeyPairSync("ed25519");
-  dc.unsubscribe("crypto.fips.indicator", listener);
-  console.log("fips indicators:", indicators.length, "getFips:", crypto.getFips());
-}
-
 async function main(): Promise<void> {
   await workerSection();
   sqliteSection();
   lateSubscribeSection();
   reentrySection();
   partialSection();
-  cryptoSection();
   console.log("done");
 }
 

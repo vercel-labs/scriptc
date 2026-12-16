@@ -889,16 +889,10 @@ static void scr_sqlite_db_slots_free(ScrSqliteDb *db) {
  * so the database is only detached from its list by the database itself. */
 static void scr_sqlite_stmt_gcfree(void *p) {
   ScrSqliteStmt *s = p;
-  if (s->stmt != NULL) {
-    scr_sqlite_finalizing++;
-    sqlite3_finalize(s->stmt);
-    scr_sqlite_finalizing--;
-  }
-  s->stmt = NULL;
+  scr_sqlite_stmt_finalize(s);
   /* The entry answers NULL from now on; the database's list may already
    * be gone, so only the entry is touched. */
   scr_sqlite_stmt_untrack_slot(s);
-  scr_sqlite_stmt_clear_bare(s);
   scr_cyc_free(s);
 }
 
@@ -1343,6 +1337,25 @@ static ScrDyn *scr_sqlite_stmt_symbol_get(void *h, const ScrDyn *key) {
   return scr_dyn_new_func(clo, scr_sqlite_stmt_dispose_call, 0, "", "[Symbol.dispose]");
 }
 
+static ScrDyn *scr_sqlite_stmt_get_result(ScrSqliteStmt *s) {
+  s->stepping = true;
+  int r = sqlite3_step(s->stmt);
+  ScrDyn *out;
+  if (r == SQLITE_DONE || (r == SQLITE_ROW && sqlite3_column_count(s->stmt) == 0)) {
+    out = scr_dyn_retain(scr_dyn_undefined());
+  } else if (r != SQLITE_ROW) {
+    sqlite3_reset(s->stmt);
+    s->stepping = false;
+    scr_sqlite_throw_db_error(s->db);
+    return NULL;
+  } else {
+    out = scr_sqlite_row(s, s->return_arrays);
+  }
+  sqlite3_reset(s->stmt);
+  s->stepping = false;
+  return out;
+}
+
 /* StatementSync.run's body: step once, reset, answer {changes,
  * lastInsertRowid} (bigint counters with readBigInts). Borrows the
  * statement, +1, or NULL with the exception pending. */
@@ -1432,24 +1445,7 @@ static ScrDyn *scr_sqlite_stmt_invoke(void *h, ScrDyn *self, const char *method,
 
   if (strcmp(method, "run") == 0) return scr_sqlite_stmt_run_result(s);
 
-  if (strcmp(method, "get") == 0) {
-    s->stepping = true;
-    int r = sqlite3_step(s->stmt);
-    ScrDyn *out;
-    if (r == SQLITE_DONE || (r == SQLITE_ROW && sqlite3_column_count(s->stmt) == 0)) {
-      out = scr_dyn_retain(scr_dyn_undefined());
-    } else if (r != SQLITE_ROW) {
-      sqlite3_reset(s->stmt);
-      s->stepping = false;
-      scr_sqlite_throw_db_error(s->db);
-      return NULL;
-    } else {
-      out = scr_sqlite_row(s, s->return_arrays);
-    }
-    sqlite3_reset(s->stmt);
-    s->stepping = false;
-    return out;
-  }
+  if (strcmp(method, "get") == 0) return scr_sqlite_stmt_get_result(s);
 
   if (strcmp(method, "all") == 0) return scr_sqlite_stmt_all_result(s);
 
@@ -1843,20 +1839,7 @@ static ScrDyn *scr_sqlite_tag_invoke(void *h, ScrDyn *self, const char *method,
   } else if (strcmp(method, "all") == 0) {
     out = scr_sqlite_stmt_all_result(stmt);
   } else if (strcmp(method, "get") == 0) {
-    stmt->stepping = true;
-    int r = sqlite3_step(stmt->stmt);
-    if (r == SQLITE_DONE || (r == SQLITE_ROW && sqlite3_column_count(stmt->stmt) == 0)) {
-      out = scr_dyn_retain(scr_dyn_undefined());
-      sqlite3_reset(stmt->stmt);
-    } else if (r != SQLITE_ROW) {
-      sqlite3_reset(stmt->stmt);
-      stmt->stepping = false;
-      scr_sqlite_throw_db_error(stmt->db);
-    } else {
-      out = scr_sqlite_row(stmt, stmt->return_arrays);
-      sqlite3_reset(stmt->stmt);
-    }
-    stmt->stepping = false;
+    out = scr_sqlite_stmt_get_result(stmt);
   } else if (strcmp(method, "iterate") == 0) {
     ScrSqliteIter *it = calloc(1, sizeof *it);
     if (it == NULL) scr_sqlite_oom();

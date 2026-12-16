@@ -20,6 +20,24 @@ module.exports.own = 3;
 // An object whose prototype is a frozen object: writing the inherited
 // read-only `ro` is a successful no-op, as is a write to a getter-only own
 // accessor, and a host that throws instead fails the comparison.
+// A sealed receiver whose prototype carries an accessor: the setter still
+// runs for `hook`, because sealing refuses a new own property, not an
+// inherited accessor's write.
+let hookValue = 0;
+Object.defineProperty(module.exports, "sealed", {
+  value: Object.seal(
+    Object.create({
+      set hook(value: number) {
+        hookValue = value;
+      },
+      get hook() {
+        return hookValue;
+      },
+    }),
+  ),
+  enumerable: false,
+  configurable: true,
+});
 Object.defineProperty(module.exports, "probe", {
   value: Object.create(Object.freeze({ ro: 1 })),
   enumerable: false,

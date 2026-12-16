@@ -1358,13 +1358,20 @@ static void scr_napi_set_keyed(ScrDyn *target, ScrDyn *key, ScrDyn *value) {
   scr_dyn_key_set(target, key->v.str, value);
 }
 
-/** Whether `key` names a non-writable data property on `target`'s prototype
- * chain: Node's sloppy assignment refuses that write with false and no
- * exception, while the runtime's own store would throw. An inherited
- * accessor with a setter is not a refusal. */
-static bool scr_napi_inherited_read_only(ScrDyn *target, ScrDyn *key) {
+/** What `target`'s prototype chain holds for `key`, as the write sees it:
+ * SCR_NAPI_INHERITED_NONE, SCR_NAPI_INHERITED_SETTER (an accessor with a
+ * callable setter, so the write must run it, also on a non-extensible
+ * receiver), or SCR_NAPI_INHERITED_READ_ONLY (a non-writable data property,
+ * which Node's sloppy assignment refuses with false and no exception). */
+enum {
+  SCR_NAPI_INHERITED_NONE = 0,
+  SCR_NAPI_INHERITED_SETTER = 1,
+  SCR_NAPI_INHERITED_READ_ONLY = 2,
+};
+
+static int scr_napi_inherited_write_kind(ScrDyn *target, ScrDyn *key) {
   ScrDyn *level = scr_dyn_get_prototype(target);
-  bool read_only = false;
+  int kind = SCR_NAPI_INHERITED_NONE;
   while (level != NULL && level->kind != SCR_DYN_NULL) {
     /* A builtin prototype's descriptors sit behind the reflection fence
      * (SC1090), and its data properties are writable, so the walk ends
@@ -1378,8 +1385,11 @@ static bool scr_napi_inherited_read_only(ScrDyn *target, ScrDyn *key) {
     if (present) {
       ScrDyn *setter = scr_dyn_obj_get(descriptor, "set", 3);       /* borrowed */
       ScrDyn *writable = scr_dyn_obj_get(descriptor, "writable", 8); /* borrowed */
-      bool accessor = setter != NULL && setter->kind == SCR_DYN_FUNC;
-      read_only = !accessor && (writable == NULL || !scr_dyn_truthy(writable));
+      bool callable = setter != NULL && setter->kind == SCR_DYN_FUNC;
+      kind = callable ? SCR_NAPI_INHERITED_SETTER
+                      : (writable == NULL || !scr_dyn_truthy(writable))
+                            ? SCR_NAPI_INHERITED_READ_ONLY
+                            : SCR_NAPI_INHERITED_NONE;
     }
     scr_dyn_release(descriptor);
     if (present || scr_exc_pending()) break;
@@ -1388,7 +1398,7 @@ static bool scr_napi_inherited_read_only(ScrDyn *target, ScrDyn *key) {
     level = next;
   }
   scr_dyn_release(level);
-  return read_only;
+  return kind;
 }
 
 /** The sloppy-mode write Node's property setters perform: a read-only own
@@ -1424,9 +1434,18 @@ static bool scr_napi_try_set(ScrDyn *target, ScrDyn *key, ScrDyn *value) {
         return false;
       }
       if (callable) setter = scr_dyn_retain(candidate);
-    } else if (!scr_dyn_is_extensible(target) || scr_napi_inherited_read_only(target, key)) {
-      scr_dyn_release(descriptor);
-      return false;
+    } else {
+      /* An inherited accessor's setter runs whatever the receiver's
+       * extensibility is: a sealed or frozen receiver only refuses a new own
+       * property. An inherited non-writable data property, or a new own
+       * property on a non-extensible receiver, refuses with false and no
+       * exception. */
+      int inherited = scr_napi_inherited_write_kind(target, key);
+      if (inherited == SCR_NAPI_INHERITED_READ_ONLY ||
+          (inherited == SCR_NAPI_INHERITED_NONE && !scr_dyn_is_extensible(target))) {
+        scr_dyn_release(descriptor);
+        return false;
+      }
     }
   }
   scr_napi_set_keyed(target, key, value);

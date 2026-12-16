@@ -651,6 +651,18 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
   run_object_checks(env);
 
   {
+    /* A sealed receiver still runs its prototype's accessor setter. */
+    napi_value sealed = NULL, value = NULL, read_value = NULL;
+    int32_t got = -1;
+    napi_get_named_property(env, exports, "sealed", &sealed);
+    napi_create_int32(env, 5, &value);
+    napi_status st = napi_set_named_property(env, sealed, "hook", value);
+    napi_get_named_property(env, sealed, "hook", &read_value);
+    napi_get_value_int32(env, read_value, &got);
+    printf("p3 sealed_setter status=%d got=%d\n", (int)st, (int)got);
+  }
+
+  {
     /* A write to an inherited read-only property is a successful no-op. */
     napi_value probe = NULL, value = NULL, read_value = NULL;
     int32_t got = -1;

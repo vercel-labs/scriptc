@@ -779,7 +779,9 @@ static ScrDyn *bcs_emit(ScrStream *s, ScrDyn *const *args, size_t argc) {
     if (!scr_emitter_has(em, "error")) {
       /* Node's unhandled 'error': an Error throws itself, anything else
        * ERR_UNHANDLED_ERROR. */
-      if (scr_dyn_err_instanceof(first, SCR_ERR_ERROR)) {
+      bool is_error = scr_dyn_err_instanceof_ordinary(first, SCR_ERR_ERROR);
+      if (scr_exc_pending()) break;
+      if (is_error) {
         scr_dyn_throw(scr_dyn_retain(first));
       } else {
         ScrStr *shown = scr_insp_dyn(first, 0, 2);

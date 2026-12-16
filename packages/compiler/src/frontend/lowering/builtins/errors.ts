@@ -260,23 +260,20 @@ export function lowerErrorCodeProperty(
         : lowerer.withUndefinedArm(expr.name.text === "errno" ? F64 : STRING),
     );
   }
-  return {
-    kind: "libCall",
-    fn:
-      expr.name.text === "stack"
-        ? "error.stack"
-        : expr.name.text === "cause"
-          ? "error.cause"
-          : "error.code",
-    args: [receiver],
-    type:
-      expr.name.text === "stack"
-        ? STRING
-        : expr.name.text === "cause"
-          ? DYN
-          : lowerer.envValueType(),
-    loc: locOf(expr),
-  };
+  if (expr.name.text === "cause")
+    return { kind: "libCall", fn: "error.cause", args: [receiver], type: DYN, loc: locOf(expr) };
+  return lowerer.coerceToExpected(
+    {
+      kind: "libCall",
+      fn: expr.name.text === "stack" ? "error.stackValue" : "error.codeValue",
+      args: [receiver],
+      type: DYN,
+      loc: locOf(expr),
+    },
+    expr.name.text === "stack"
+      ? (lowerer.mapTypeOf(lowerer.typeOf(expr)) ?? STRING)
+      : lowerer.envValueType(),
+  );
 }
 
 /** Whether a class declared in the program, `className` or one of its

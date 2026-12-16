@@ -1942,7 +1942,9 @@ static void scr_ee_unhandled_error(const ScrDyn *er) {
 /* Decide what to throw only after errorMonitor has run and the listener
  * snapshot was empty. A throwing monitor already owns the exception. */
 static void scr_ee_unheard_value(const ScrDyn *er, ScrStr *(*render)(ScrDyn *, double, double)) {
-  if (scr_dyn_err_instanceof(er, SCR_ERR_ERROR)) {
+  bool error = scr_dyn_err_instanceof_ordinary(er, SCR_ERR_ERROR);
+  if (scr_exc_pending()) return;
+  if (error) {
     scr_dyn_throw(scr_dyn_retain((ScrDyn *)er));
   } else if (render) {
     ScrStr *shown = render((ScrDyn *)er, 0, 2);

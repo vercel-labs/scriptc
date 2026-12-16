@@ -70,6 +70,7 @@ import { zlibNeverThrow } from "./builtin-never-throw/zlib.js";
  * the rule, and builtin-throw-undecided.txt lists the builtins that
  * predate it. */
 export const NEVER_THROW_LIB_FNS: ReadonlySet<IrLibFn> = new Set<IrLibFn>([
+  "error.isIsland",
   ...abortNeverThrow,
   ...ahNeverThrow,
   ...alsNeverThrow,

@@ -3076,7 +3076,9 @@ void scr_process_emit_error(ScrDyn *args) {
       args != NULL && args->kind == SCR_DYN_ARR && args->v.arr.len > 0
           ? args->v.arr.items[0]
           : scr_dyn_undefined();
-  if (scr_dyn_err_instanceof(er, SCR_ERR_ERROR)) {
+  bool error = scr_dyn_err_instanceof_ordinary(er, SCR_ERR_ERROR);
+  if (scr_exc_pending()) return;
+  if (error) {
     scr_dyn_throw(scr_dyn_retain((ScrDyn *)er));
     return;
   }

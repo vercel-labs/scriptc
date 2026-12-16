@@ -42,11 +42,12 @@ export const errorSignatures = defineLibFnSignatures({
   /** Assignment borrows both operands and retains the new cause. */
   "error.setCause": { argTypes: [null, DYN], result: VOID },
   /** `err.code = s` on an error-hierarchy receiver: the code slot that
-   * error.code reads and coded throws stamp. Borrows both; never throws. */
+   * error.code reads and coded throws stamp. A pinned island Error writes
+   * its original property and preserves a setter's exception. Borrows both. */
   "error.setCode": { argTypes: [null, STRING], result: VOID },
   /** `err.code = v` with a value that is not statically a string: strings
    * take the code slot, anything else clears it and sets the dynamic own
-   * property. Borrows both; never throws. */
+   * property. A pinned island Error writes the original property. Borrows both. */
   "error.setCodeDyn": { argTypes: [null, DYN], result: VOID },
   /** `Object.assign(err, ...sources)` onto an error-hierarchy receiver
    * (args: the error, a dyn array of the sources): the own-member copy
@@ -58,6 +59,10 @@ export const errorSignatures = defineLibFnSignatures({
    * throw-site fields, dynamic writes) or an Object.prototype member. */
   "error.hasKey": { argTypes: [null, STRING], result: BOOL },
   "error.hasCode": { argTypes: [null], result: BOOL },
+  "error.hasBuiltinKey": { argTypes: [null, STRING], result: BOOL },
+  "error.isIsland": { argTypes: [null], result: BOOL },
+  "error.codeValue": { argTypes: [null], result: DYN },
+  "error.stackValue": { argTypes: [null], result: DYN },
   /** Whether the error's own `name` or `message` (the key) is an accessor
    * a reflective definition installed. Borrows both; never throws. */
   "error.ownAccessor": { argTypes: [null, STRING], result: BOOL },

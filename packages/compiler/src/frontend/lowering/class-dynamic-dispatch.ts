@@ -9330,6 +9330,40 @@ export class ClassDynamicDispatch {
     ) {
       const key: IrExpr = { kind: "strLit", value: name, type: STRING, loc };
       const error = lowerer.upcastTo(receiver, "%Error");
+      const island: IrStmt = {
+        kind: "if",
+        cond: { kind: "libCall", fn: "error.isIsland", args: [error], type: BOOL, loc },
+        then: write
+          ? [
+              {
+                kind: "exprStmt",
+                expr: {
+                  kind: "libCall",
+                  fn: "error.accessorSet",
+                  args: [error, key, varRef("p.1", DYN, loc)],
+                  type: VOID,
+                  loc,
+                },
+                loc,
+              },
+              { kind: "return", value: null, loc },
+            ]
+          : [
+              {
+                kind: "return",
+                value: {
+                  kind: "libCall",
+                  fn: "error.accessorGet",
+                  args: [error, key],
+                  type: DYN,
+                  loc,
+                },
+                loc,
+              },
+            ],
+        else_: null,
+        loc,
+      };
       if (write) {
         const helper = classPropertiesHelper(lowerer, loc);
         this.generated.add(helper);
@@ -9355,6 +9389,7 @@ export class ClassDynamicDispatch {
           loc,
         };
         return [
+          island,
           {
             kind: "if",
             cond: {
@@ -9398,6 +9433,7 @@ export class ClassDynamicDispatch {
       }
       const bag = this.branchPropertyBag(lowerer, info, receiver, false, loc);
       return [
+        island,
         {
           kind: "return",
           value: {

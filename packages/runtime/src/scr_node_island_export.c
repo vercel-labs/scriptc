@@ -2422,7 +2422,6 @@ bool scr_node_island_instanceof_global(ScrDyn *value, ScrStr *name) {
   scr_dyn_release(n);
   bool yes = r != NULL && r->kind == SCR_DYN_BOOL && r->v.b;
   scr_dyn_release(r);
-  if (scr_exc_pending()) scr_exc_clear();
   return yes;
 }
 

@@ -17657,6 +17657,73 @@ ScrError *scr_dyn_error_value(const ScrDyn *d) {
   return scr_error_retain(ent->err);
 }
 
+static ScrDyn *scr_error_island_value(const ScrError *e) {
+  return scr_ni_dyn_ops != NULL ? scr_ni_dyn_ops->error_value(e) : NULL;
+}
+
+bool scr_error_is_island(ScrError *e) {
+  ScrDyn *value = scr_error_island_value(e);
+  bool island = value != NULL;
+  scr_dyn_release(value);
+  return island;
+}
+
+bool scr_error_has_builtin_key(ScrError *e, const ScrStr *key) {
+  ScrDyn *island = scr_error_island_value(e);
+  if (island == NULL) return true;
+  bool result = scr_dyn_in(island, key);
+  scr_dyn_release(island);
+  return result;
+}
+
+bool scr_error_has_cause_value(ScrError *e) {
+  ScrDyn *island = scr_error_island_value(e);
+  if (island == NULL) return scr_error_has_cause(e);
+  ScrStr *key = scr_str_new("cause", 5);
+  bool result = scr_dyn_in(island, key);
+  scr_str_release(key);
+  scr_dyn_release(island);
+  return result;
+}
+
+void scr_error_set_stack_value(ScrError *e, ScrStr *stack) {
+  ScrDyn *island = scr_error_island_value(e);
+  if (island == NULL) {
+    scr_error_set_stack(e, stack);
+    return;
+  }
+  ScrStr *key = scr_str_new("stack", 5);
+  ScrDyn *value = scr_dyn_new_str(stack);
+  scr_dyn_key_set(island, key, value);
+  scr_dyn_release(value);
+  scr_str_release(key);
+  scr_dyn_release(island);
+}
+
+ScrDyn *scr_error_code_value(ScrError *e) {
+  ScrDyn *value = scr_error_island_value(e);
+  if (value != NULL) {
+    ScrDyn *result = scr_dyn_obj_read(value, "code", 4);
+    scr_dyn_release(value);
+    return result;
+  }
+  return e->code != NULL ? scr_dyn_new_str(e->code) : scr_dyn_undefined();
+}
+
+ScrDyn *scr_error_stack_value(ScrError *e) {
+  ScrDyn *value = scr_error_island_value(e);
+  if (value != NULL) {
+    ScrDyn *result = scr_dyn_obj_read(value, "stack", 5);
+    scr_dyn_release(value);
+    return result;
+  }
+  ScrStr *stack = scr_error_stack(e);
+  if (stack == NULL) return NULL;
+  ScrDyn *result = scr_dyn_new_str(stack);
+  scr_str_release(stack);
+  return result;
+}
+
 ScrDyn *scr_dyn_from_error(const ScrError *e) {
   if (scr_ni_dyn_ops != NULL) {
     ScrDyn *value = scr_ni_dyn_ops->error_value(e);
@@ -24767,7 +24834,6 @@ ScrDyn *scr_structured_clone_missing(void) {
 
 bool scr_dyn_err_instanceof(const ScrDyn *d, double kind) {
   int k = (int)kind;
-  if (scr_ni_dyn_handle(d)) return scr_ni_dyn_ops->error_instanceof(d, k);
   size_t hit = scr_errdyn_find(d, false);
   if (hit == SIZE_MAX) return k == SCR_ERR_ERROR && scr_dyn_inherits_error_prototype(d);
   const ScrVt *vt = scr_errdyn_cache[hit].err->vt;
@@ -24782,6 +24848,7 @@ bool scr_dyn_err_instanceof(const ScrDyn *d, double kind) {
  * tests keep scr_dyn_err_instanceof: an error's prototype object is an
  * ordinary object, not an error. */
 bool scr_dyn_err_instanceof_ordinary(const ScrDyn *d, double kind) {
+  if (scr_ni_dyn_handle(d)) return scr_ni_dyn_ops->error_instanceof(d, (int)kind);
   if (scr_dyn_err_instanceof(d, kind)) return true;
   int k = (int)kind;
   if (d == NULL || d->kind != SCR_DYN_OBJ || k < 0 || k >= SCR_ERR_COUNT) return false;
@@ -27078,7 +27145,8 @@ static void scr_dyn_assign_strings_from(ScrDyn *target, const ScrDyn *src, bool 
     return;
   }
   if (target->kind != SCR_DYN_OBJ && target->kind != SCR_DYN_FUNC &&
-      target->kind != SCR_DYN_BYTES && target->kind != SCR_DYN_ARR)
+      target->kind != SCR_DYN_BYTES && target->kind != SCR_DYN_ARR &&
+      (define || !scr_ni_dyn_handle(target)))
     return;
   if (src->kind == SCR_DYN_TYPED_REF) {
     ScrDyn *materialized = scr_dyn_typed_ref_materialize(src);
@@ -27230,7 +27298,8 @@ static void scr_dyn_assign_linked_from(ScrDyn *target, const ScrDyn *src, bool d
     return;
   }
   if (target->kind != SCR_DYN_OBJ && target->kind != SCR_DYN_FUNC &&
-      target->kind != SCR_DYN_BYTES && target->kind != SCR_DYN_ARR)
+      target->kind != SCR_DYN_BYTES && target->kind != SCR_DYN_ARR &&
+      (define || !scr_ni_dyn_handle(target)))
     return;
   ScrDyn *snapshot = scr_dyn_typed_ref_peek(src);
   if (scr_exc_pending() || !snapshot || snapshot->kind != SCR_DYN_OBJ) {
@@ -28073,6 +28142,12 @@ ScrError *scr_suppressed_new(const ScrDyn *error, const ScrDyn *suppressed, cons
 }
 
 ScrDyn *scr_error_cause(ScrError *e) {
+  ScrDyn *value = scr_error_island_value(e);
+  if (value != NULL) {
+    ScrDyn *result = scr_dyn_obj_read(value, "cause", 5);
+    scr_dyn_release(value);
+    return result;
+  }
   size_t hit = scr_errdyn_find_view(e);
   if (hit != SIZE_MAX) {
     ScrDyn *value = scr_errdyn_cache[hit].dyn;
@@ -28088,6 +28163,14 @@ ScrDyn *scr_error_cause(ScrError *e) {
 }
 
 void scr_error_set_cause(ScrError *e, ScrDyn *value) {
+  ScrDyn *island = scr_error_island_value(e);
+  if (island != NULL) {
+    ScrStr *key = scr_str_new("cause", 5);
+    scr_dyn_key_set(island, key, value);
+    scr_str_release(key);
+    scr_dyn_release(island);
+    return;
+  }
   size_t hit = scr_errdyn_find_view(e);
   if (hit != SIZE_MAX) {
     ScrStr *key = scr_str_new("cause", 5);
@@ -28105,10 +28188,19 @@ void scr_error_set_cause(ScrError *e, ScrDyn *value) {
 
 void scr_error_define_cause(ScrError *e, ScrDyn *value) {
   scr_error_delete_cause(e);
+  if (scr_exc_pending()) return;
   scr_error_set_cause(e, value);
 }
 
 void scr_error_delete_cause(ScrError *e) {
+  ScrDyn *island = scr_error_island_value(e);
+  if (island != NULL) {
+    ScrStr *key = scr_str_new("cause", 5);
+    scr_dyn_key_delete(island, key, true);
+    scr_str_release(key);
+    scr_dyn_release(island);
+    return;
+  }
   size_t hit = scr_errdyn_find_view(e);
   if (hit != SIZE_MAX) {
     ScrStr *key = scr_str_new("cause", 5);
@@ -31731,6 +31823,16 @@ void scr_dyn_tier_append(ScrDyn *obj, const ScrLayout *next, ScrDyn *value) {
  * the same slot every coded throw stamps, so reads and `'code' in err`
  * observe the write. Borrows both. */
 void scr_error_set_code_value(ScrError *e, ScrStr *code) {
+  ScrDyn *island = scr_error_island_value(e);
+  if (island != NULL) {
+    ScrStr *key = scr_str_new("code", 4);
+    ScrDyn *value = scr_dyn_new_str(code);
+    scr_dyn_key_set(island, key, value);
+    scr_dyn_release(value);
+    scr_str_release(key);
+    scr_dyn_release(island);
+    return;
+  }
   scr_str_release(e->code);
   e->code = scr_str_retain(code);
   /* An error that already crossed into the checked-dynamic tree renders
@@ -31740,6 +31842,14 @@ void scr_error_set_code_value(ScrError *e, ScrStr *code) {
 }
 
 void scr_error_set_code_dyn(ScrError *e, ScrDyn *value) {
+  ScrDyn *island = scr_error_island_value(e);
+  if (island != NULL) {
+    ScrStr *key = scr_str_new("code", 4);
+    scr_dyn_key_set(island, key, value);
+    scr_str_release(key);
+    scr_dyn_release(island);
+    return;
+  }
   if (value != NULL && value->kind == SCR_DYN_STR) {
     scr_error_set_code_value(e, value->v.str);
     return;
@@ -31780,6 +31890,14 @@ void scr_error_assign_dyn(ScrError *e, const ScrDyn *sources) {
  * `code` property with another value (`err.code = undefined`), which lives
  * on its checked-dynamic node. Borrows; never throws. */
 bool scr_error_has_code(ScrError *e) {
+  ScrDyn *island = scr_error_island_value(e);
+  if (island != NULL) {
+    ScrStr *key = scr_str_new("code", 4);
+    bool result = scr_dyn_in(island, key);
+    scr_str_release(key);
+    scr_dyn_release(island);
+    return result;
+  }
   if (e->code != NULL) return true;
   const ScrDyn *view = scr_errdyn_view_of(e);
   if (view == NULL) return false;
@@ -31812,6 +31930,12 @@ bool scr_error_own_accessor(ScrError *e, const ScrStr *key) { return scr_error_a
  * (the undefined value without one). Owned result, or NULL with the
  * getter's exception pending. */
 ScrDyn *scr_error_accessor_get(ScrError *e, const ScrStr *key) {
+  ScrDyn *value = scr_error_island_value(e);
+  if (value != NULL) {
+    ScrDyn *result = scr_dyn_obj_read(value, key->data, key->len);
+    scr_dyn_release(value);
+    return result;
+  }
   ScrDynEntry *entry = scr_error_accessor_entry(e, key);
   if (entry == NULL || entry->getter == NULL) return scr_dyn_retain(scr_dyn_undefined());
   ScrDyn *getter = scr_dyn_retain(entry->getter);
@@ -31828,6 +31952,14 @@ ScrDyn *scr_error_accessor_get(ScrError *e, const ScrStr *key) {
  * with the value, or V8's strict-mode TypeError without one. Borrows all;
  * the setter's exception stays pending. */
 void scr_error_accessor_set(ScrError *e, const ScrStr *key, ScrDyn *value) {
+  ScrDyn *island = scr_error_island_value(e);
+  if (island != NULL) {
+    ScrStr *owned_key = scr_str_new(key->data, key->len);
+    scr_dyn_key_set(island, owned_key, value);
+    scr_str_release(owned_key);
+    scr_dyn_release(island);
+    return;
+  }
   ScrDynEntry *entry = scr_error_accessor_entry(e, key);
   if (entry == NULL) return;
   if (entry->setter == NULL) {
@@ -31849,6 +31981,12 @@ void scr_error_accessor_set(ScrError *e, const ScrStr *key, ScrDyn *value) {
 }
 
 bool scr_error_has_key(ScrError *e, const ScrStr *key) {
+  ScrDyn *island = scr_error_island_value(e);
+  if (island != NULL) {
+    bool result = scr_dyn_in(island, key);
+    scr_dyn_release(island);
+    return result;
+  }
   /* DOMException's legacy `code` is inherited from its prototype. */
   if (e->vt == &scr_error_vts[SCR_ERR_DOMEX] && key->len == 4 &&
       memcmp(key->data, "code", 4) == 0)

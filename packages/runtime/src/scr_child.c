@@ -4463,9 +4463,6 @@ ScrChild *scr_exec_file_opts(ScrStr *cmd, ScrArr *args, ScrClosure *cb /*moves*/
 #if defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
 #define SCR_SPAWN_DROP_PIPE2 1
 #else
-/* Hosts without pipe2 create the report pipe and start the child under this
- * lock, so a competing launch cannot inherit the fd before its close-on-exec
- * flag lands. */
 static pthread_mutex_t scr_spawn_drop_lock = PTHREAD_MUTEX_INITIALIZER;
 #endif
 
@@ -7646,11 +7643,8 @@ static void scr_child_close_interval(unsigned int lo, unsigned int hi, bool to_e
   for (int fd = (int)lo; fd <= end; fd++) (void)close(fd);
 }
 
-/* uv_spawn's child for a launch that drops credentials: the fork, the stdio
- * dups, the working directory, the credential drop and the exec happen in the
- * child, in libuv's order, so the exec itself runs under uid/gid. An errno the
- * child reports before its exec rides the pipe back and is the launch's
- * error, as uv_spawn answers it. */
+/* uv_spawn's child for a credentialed launch: fork, stdio dups, chdir, drop and
+ * exec in libuv's order, an errno before the exec reported back as the launch's. */
 static int scr_spawn_drop(pid_t *pid_out, const char *file, char *const *argv,
                           char *const *envp, const int modes[3],
                           const int in_pipe[2], const int out_pipe[2],
@@ -7829,12 +7823,8 @@ static void scr_child_fail(ScrChild *c, ScrStr *cmd, int spawn_err) {
   scr_children_unwatched++;
 }
 
-/* The registry's reference, dropped when the child settles. The registry is in
- * spawn order: a pass fires 'spawn', and the 'exit' of children it reaps
- * together, oldest child first, as Node does (libuv's exit pass walks its
- * process queue in spawn order, uv__wait_children). The constructor's end
- * follows, after the pid and the stdio slots are in place (Node's publish
- * position, before the deferred 'spawn'). */
+/* The registry's reference, dropped when the child settles, in spawn order, and
+ * the constructor's end after the pid and stdio slots are in place (Node's publish). */
 static ScrChild *scr_child_publish_launch(ScrChild *c) {
   bool before = scr_child_liveness(c);
   c->reffed = true;
@@ -8022,22 +8012,11 @@ static ScrChild *scr_fork_impl(double target, ScrArr *args, double in_mode,
   int parent_to_child[2] = {-1, -1};
   int child_to_parent[2] = {-1, -1};
   if (pipe(parent_to_child) != 0 || pipe(child_to_parent) != 0) {
-    int err = errno;
     if (parent_to_child[0] >= 0) close(parent_to_child[0]);
     if (parent_to_child[1] >= 0) close(parent_to_child[1]);
     if (child_to_parent[0] >= 0) close(child_to_parent[0]);
     if (child_to_parent[1] >= 0) close(child_to_parent[1]);
-    if (err != EMFILE && err != ENFILE) scr_trap("could not create fork IPC channel");
-    ScrStr *command = scr_process_exec_path();
-    ScrChild *failed = calloc(1, sizeof(ScrChild));
-    if (!failed) scr_child_oom();
-    failed->rc = 1;
-    failed->als = scr_als_capture();
-    scr_child_record_spawn(failed, command, args, false);
-    scr_str_release(command);
-    scr_child_fail(failed, failed->spawnfile, err);
-    failed->ipc_slot = true;
-    return scr_child_publish_launch(failed);
+    scr_trap("could not create fork IPC channel");
   }
   fcntl(parent_to_child[1], F_SETFD, FD_CLOEXEC);
   fcntl(child_to_parent[0], F_SETFD, FD_CLOEXEC);

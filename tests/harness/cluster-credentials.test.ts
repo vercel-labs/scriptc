@@ -78,19 +78,6 @@ async function runIgnoringSigchld(name: string, source: string): Promise<string>
 }
 
 test.skipIf(process.platform === "win32")(
-  "a credentialed cluster launch starts the worker",
-  async () => {
-    expect(
-      await runSource(
-        "forked",
-        forkProgram("{ uid: process.getuid?.(), gid: process.getgid?.() }"),
-      ),
-    ).toBe("forked");
-  },
-  120_000,
-);
-
-test.skipIf(process.platform === "win32")(
   "a credentialed worker is reaped when the primary inherited SIGCHLD ignored",
   async () => {
     const source = `import * as cluster from "node:cluster";

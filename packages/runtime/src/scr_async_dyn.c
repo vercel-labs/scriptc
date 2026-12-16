@@ -2858,37 +2858,16 @@ static void scr_execve_env_entries_free(ScrDynEntryPairs *pairs) {
 /* The NUL-terminated copy of `s` for execve's argv and envp vectors. Node
  * refuses a NUL byte inside an args or env string before it gets here, so
  * the whole string is copied. */
-static char *scr_execve_arg_copy(const ScrStr *s) {
-  char *out = malloc(s->len + 1);
-  if (out == NULL) scr_ad_oom();
-  memcpy(out, s->data, s->len);
-  out[s->len] = 0;
-  return out;
-}
-
-/* The execPath copy: Node validates only the type, and Utf8Value hands
- * execve the bytes up to the first NUL byte, so a path with one is
- * truncated rather than refused. */
-static char *scr_execve_path_copy(const ScrStr *s) {
-  const char *nul = memchr(s->data, 0, s->len);
-  size_t len = nul != NULL ? (size_t)(nul - s->data) : s->len;
+static char *scr_execve_utf8_copy(const ScrStr *s, bool upto_nul) {
+  char *owned = NULL;
+  const char *bytes = scr_str_utf8(s, &owned);
+  size_t len = upto_nul ? strnlen(bytes, s->len) : s->len;
   char *out = malloc(len + 1);
   if (out == NULL) scr_ad_oom();
-  memcpy(out, s->data, len);
+  memcpy(out, bytes, len);
   out[len] = 0;
+  scr_str_utf8_end(owned);
   return out;
-}
-
-/* One "key=value" entry of execve's envp. */
-static char *scr_execve_env_entry(const ScrStr *key, const ScrStr *value) {
-  size_t len = key->len + 1 + value->len;
-  char *entry = malloc(len + 1);
-  if (entry == NULL) scr_ad_oom();
-  memcpy(entry, key->data, key->len);
-  entry[key->len] = '=';
-  memcpy(entry + key->len + 1, value->data, value->len);
-  entry[len] = 0;
-  return entry;
 }
 
 /* Node's report for an array entry whose read or conversion threw while the
@@ -2898,6 +2877,14 @@ static void scr_execve_deserialize_fail(bool env) {
   static const char env_text[] = "Failed to deserialize environment variable.";
   scr_throw_error_msg_code(SCR_ERR_TYPE, env ? env_text : arg_text,
                            (env ? sizeof env_text : sizeof arg_text) - 1, "ERR_INVALID_ARG_VALUE");
+}
+
+static ScrStr *scr_execve_env_text(const ScrStr *key, const ScrStr *value) {
+  ScrStr *equals = scr_str_new("=", 1);
+  ScrStr *parts[3] = {(ScrStr *)key, equals, (ScrStr *)value};
+  ScrStr *text = scr_str_concat_parts(parts, 3);
+  scr_str_release(equals);
+  return text;
 }
 
 /* One argv or envp entry from a value a subscriber left in the arrays: Node
@@ -2940,25 +2927,13 @@ static bool scr_execve_entry_copy(const ScrDyn *item, char **out) {
     *out = empty;
     return true;
   }
-  *out = scr_execve_arg_copy(text);
+  *out = scr_execve_utf8_copy(text, false);
   scr_str_release(text);
   return true;
 }
 
-/* execve's vectors taken from the published message: a process.execve
- * subscriber may have added, removed or replaced entries in `args` and `env`,
- * and Node passes the arrays as they stand after publication. Reports false
- * with a throw pending, leaving the call to be cancelled. */
 static bool scr_execve_take_vectors(const ScrDyn *args, const ScrDyn *env, char ***argv,
                                     size_t *argv_n, char ***envp, size_t *envp_n) {
-  for (size_t i = 0; i < *argv_n; i++) free((*argv)[i]);
-  free(*argv);
-  for (size_t i = 0; i < *envp_n; i++) free((*envp)[i]);
-  free(*envp);
-  *argv = NULL;
-  *argv_n = 0;
-  *envp = NULL;
-  *envp_n = 0;
   size_t argc = args->kind == SCR_DYN_ARR ? (size_t)scr_dyn_arr_len(args) : 0;
   char **built_argv = malloc((argc + 1) * sizeof *built_argv);
   if (built_argv == NULL) scr_ad_oom();
@@ -3010,10 +2985,6 @@ static bool scr_execve_take_vectors(const ScrDyn *args, const ScrDyn *env, char 
 
 #endif
 
-/* POSIX execve(2) behind Node's argument ladder, its default arguments, its
- * deferred experimental warning and the process.execve diagnostic channel. A
- * swap runs no exit listener and no cleanup handler, and a call the kernel
- * refuses prints Node's one-line report and aborts by SIGABRT. */
 void scr_process_execve(const ScrDyn *file, const ScrDyn *args, const ScrDyn *env) {
   scr_execve_warn();
 #if defined(_WIN32) || defined(__wasi__)
@@ -3060,9 +3031,6 @@ void scr_process_execve(const ScrDyn *file, const ScrDyn *args, const ScrDyn *en
     goto cleanup;
   }
   size_t argc = (size_t)scr_dyn_arr_len(argv_value);
-  argv = malloc((argc + 1) * sizeof *argv);
-  if (argv == NULL) scr_ad_oom();
-  memset(argv, 0, (argc + 1) * sizeof *argv);
   for (size_t i = 0; i < argc; i++) {
     ScrDyn *item = scr_dyn_arr_at(argv_value, (double)i);
     if (item == NULL) goto cleanup;
@@ -3073,38 +3041,31 @@ void scr_process_execve(const ScrDyn *file, const ScrDyn *args, const ScrDyn *en
       scr_dyn_release(item);
       goto cleanup;
     }
-    argv[argv_n++] = scr_execve_arg_copy(item->v.str);
     scr_dyn_release(item);
   }
-  argv[argv_n] = NULL;
 
+  ScrDyn *env_list = scr_dyn_new_arr();
   if (env->kind == SCR_DYN_UNDEF) {
     ScrArr *pairs = scr_env_pairs();
     size_t count = pairs->len / 2;
-    envp = malloc((count + 1) * sizeof *envp);
-    if (envp == NULL) {
-      scr_arr_release(pairs);
-      scr_ad_oom();
-    }
-    memset(envp, 0, (count + 1) * sizeof *envp);
     for (size_t i = 0; i < count; i++) {
       ScrStr *key = scr_arr_get_ref(pairs, (double)(i * 2));
       ScrStr *value = scr_arr_get_ref(pairs, (double)(i * 2 + 1));
-      envp[envp_n++] = scr_execve_env_entry(key, value);
+      scr_dyn_arr_push(env_list, scr_dyn_new_str(scr_execve_env_text(key, value)));
       scr_str_release(key);
       scr_str_release(value);
     }
-    envp[envp_n] = NULL;
     scr_arr_release(pairs);
   } else if (!scr_execve_env_is_object(env)) {
+    scr_dyn_release(env_list);
     scr_dyn_arg_type_fail("env", "of type object", env);
     goto cleanup;
   } else {
     env_entries = scr_execve_env_entries(env);
-    if (env_entries == NULL) goto cleanup;
-    envp = malloc((env_entries->count + 1) * sizeof *envp);
-    if (envp == NULL) scr_ad_oom();
-    memset(envp, 0, (env_entries->count + 1) * sizeof *envp);
+    if (env_entries == NULL) {
+      scr_dyn_release(env_list);
+      goto cleanup;
+    }
     for (size_t i = 0; i < env_entries->count; i++) {
       ScrStr *key = env_entries->pairs[i].key;
       ScrDyn *value = env_entries->pairs[i].value;
@@ -3112,11 +3073,11 @@ void scr_process_execve(const ScrDyn *file, const ScrDyn *args, const ScrDyn *en
           memchr(value->v.str->data, 0, value->v.str->len) != NULL) {
         scr_dyn_arg_value_fail("env",
                                "must be an object with string keys and values without null bytes", env);
+        scr_dyn_release(env_list);
         goto cleanup;
       }
-      envp[envp_n++] = scr_execve_env_entry(key, value->v.str);
+      scr_dyn_arr_push(env_list, scr_dyn_new_str(scr_execve_env_text(key, value->v.str)));
     }
-    envp[envp_n] = NULL;
   }
 
   if (scr_optional_dc != NULL) {
@@ -3126,23 +3087,17 @@ void scr_process_execve(const ScrDyn *file, const ScrDyn *args, const ScrDyn *en
     double handle = scr_optional_dc->channel(name);
     scr_dyn_release(name);
     if (handle == handle && scr_optional_dc->chan_has_subscribers(handle)) {
-      ScrDyn *shown_env = scr_dyn_new_arr();
-      for (size_t i = 0; i < envp_n; i++) {
-        ScrStr *text = scr_str_new(envp[i], strlen(envp[i]));
-        scr_dyn_arr_push(shown_env, scr_dyn_new_str(text));
-        scr_str_release(text);
-      }
       ScrDyn *message = scr_dyn_new_obj();
       scr_dyn_obj_set(message, "execPath", 8, scr_dyn_retain((ScrDyn *)file));
       scr_dyn_obj_set(message, "args", 4, scr_dyn_retain((ScrDyn *)argv_value));
-      scr_dyn_obj_set(message, "env", 3, scr_dyn_retain(shown_env));
+      scr_dyn_obj_set(message, "env", 3, scr_dyn_retain(env_list));
       scr_optional_dc->publish(handle, message);
       scr_dyn_release(message);
-      bool taken = scr_execve_take_vectors(argv_value, shown_env, &argv, &argv_n, &envp, &envp_n);
-      scr_dyn_release(shown_env);
-      if (!taken) goto cleanup;
     }
   }
+  bool taken = scr_execve_take_vectors(argv_value, env_list, &argv, &argv_n, &envp, &envp_n);
+  scr_dyn_release(env_list);
+  if (!taken) goto cleanup;
 
   for (int fd = 0; fd <= 2; fd++) {
     int flags = fcntl(fd, F_GETFD, 0);
@@ -3155,7 +3110,7 @@ void scr_process_execve(const ScrDyn *file, const ScrDyn *args, const ScrDyn *en
   scr_stdout_settle();
   fflush(stdout);
   fflush(stderr);
-  char *path = scr_execve_path_copy(file->v.str);
+  char *path = scr_execve_utf8_copy(file->v.str, true);
   execve(path, argv, envp);
 
   char fallback[16];

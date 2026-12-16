@@ -2554,7 +2554,8 @@ function lowerOrdinaryCall(lowerer: Lowerer, expr: ts.CallExpression): IrExpr {
     if (
       wrapped !== expr.expression &&
       ts.isPropertyAccessExpression(wrapped) &&
-      !wrapped.questionDotToken
+      !wrapped.questionDotToken &&
+      lowerer.stdlibGlobalMember(wrapped, "process") === "execve"
     ) {
       const viaProcess = lowerer.lowerProcessMethodCall(expr, wrapped);
       if (viaProcess) return viaProcess;

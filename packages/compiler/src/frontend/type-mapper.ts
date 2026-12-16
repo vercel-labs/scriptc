@@ -2554,6 +2554,15 @@ export interface TypeMapperCtx {
   verifySymbolProvenance?: (sym: ts.Symbol, answer: SymbolProvenance) => void;
 
   isNpmFile: (sf: ts.SourceFile) => boolean;
+  /** Whether `sf` holds the fallback declarations of the Node surface
+   * (dts-paths.ts's isFallbackDtsPath): the files scriptc ships when a project
+   * has no @types/node. A type literal written there stands in for a fenced
+   * surface (`{ handleEvent(event: Event): void }` for addEventListener), so
+   * it stays unmapped; a literal in any other declaration file
+   * (`{ async: false; value: ... }`, the immediate arm of Atomics.waitAsync's
+   * result) is a structural data shape and maps by its members like the same
+   * literal in program code. Absent: every literal maps. */
+  isFallbackDeclarationFile?: (sf: ts.SourceFile) => boolean;
   /** True for a declaration file explicitly mapped by coverage's
    * --external-types option. These declarations are trusted as structural
    * type descriptions for project-owned values, but their imported runtime
@@ -12138,23 +12147,26 @@ function recordProvenanceOk(t: ts.Type, ctx: TypeMapperCtx): boolean {
           !sf.isDeclarationFile ||
           ctx.isExternalTypeFile(sf) ||
           packageTypeFile(sf, ctx) ||
-          ts.isTypeLiteralNode(decl.parent)
+          (ts.isTypeLiteralNode(decl.parent) && ctx.isFallbackDeclarationFile?.(sf) !== true)
         );
       }),
     );
   }
   return !decls.some((d) => {
     const sf = ts.getSourceFileOfNode(d);
-    // An anonymous type literal (`{ async: false; value: ... }` written
-    // inline in a .d.ts) is a structural data shape, mapped by its members
-    // exactly like the same literal in program code. The named ambient
-    // declarations (`Object`, `Function`, `Boolean`, ...) keep the refusal:
-    // they exist only to satisfy tsc and must not become zero-field records.
+    // An anonymous type literal written inline in a declaration file is a
+    // structural data shape, mapped by its members exactly like the same
+    // literal in program code. The Node fallback declarations are the
+    // exception: a literal there describes the surface the compiler fences
+    // (`{ handleEvent(event: Event): void }` for addEventListener), so it
+    // keeps the refusal. The named ambient declarations (`Object`,
+    // `Function`, `Boolean`, ...) keep it too: they exist only to satisfy tsc
+    // and must not become zero-field records.
     return (
       sf.isDeclarationFile &&
       !ctx.isExternalTypeFile(sf) &&
       !packageTypeFile(sf, ctx) &&
-      !ts.isTypeLiteralNode(d)
+      !(ts.isTypeLiteralNode(d) && ctx.isFallbackDeclarationFile?.(sf) !== true)
     );
   });
 }

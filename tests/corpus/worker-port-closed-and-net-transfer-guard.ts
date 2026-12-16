@@ -1,10 +1,3 @@
-// A closed MessagePort ignores a post and answers receiveMessageOnPort with
-// undefined; ERR_CLOSED_MESSAGE_PORT has no message-form raiser in Node, only
-// worker_threads.moveMessagePortToContext. A socket, server or bound socket
-// listed in a transfer list raises ERR_WORKER_HANDLE_NOT_TRANSFERABLE while
-// its state cannot move to another thread, after the rest of the list is
-// validated, and a TLS-wrapped socket cannot move even with no I/O. The
-// posting port may not list itself, wherever in the list it sits.
 import { readFileSync } from "node:fs";
 import * as net from "node:net";
 import * as tls from "node:tls";

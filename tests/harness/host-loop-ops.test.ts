@@ -94,6 +94,21 @@ describe("host operations (P3) gating", () => {
     if (!collision.ok) {
       expect(collision.diagnostics[0]?.message).toContain("also a callback channel name");
     }
+
+    // Operation names reach generated LLVM (a comment and a private
+    // constant), so the profile keeps them to dot-separated identifiers.
+    for (const badName of ['bad"name', "bad\nname", "bad@name", "bad name"]) {
+      const invalid = await compileCase(
+        "export function run(): void {}\n",
+        true,
+        undefined,
+        badName,
+      );
+      expect(invalid.ok, badName).toBe(false);
+      if (!invalid.ok) {
+        expect(invalid.diagnostics[0]?.message).toContain("not a valid operation name");
+      }
+    }
   });
 });
 
@@ -167,6 +182,38 @@ describe("host operations (P3)", () => {
       .filter((line) => line !== "" && line !== "done");
     expect(probeLines).toEqual(nodeLines);
     expect(probeLines).toEqual(["start", "a:7,1", "b:1", "rejected:Error: nope", "cancelled:true"]);
+  });
+});
+
+describe("host operations drain order (P3 fix)", () => {
+  test("same-checkpoint settlements run in the host's completion order", async () => {
+    const dir = join(fixtureRoot, "host-loop-ops");
+    const outDir = mkdtempSync(join(tmpdir(), "scriptc-hlo-order-"));
+    const profile = JSON.parse(readFileSync(join(dir, "profile.json"), "utf8")) as {
+      entry: string;
+    };
+    profile.entry = join(dir, profile.entry);
+    const profilePath = join(outDir, "profile.json");
+    writeFileSync(profilePath, JSON.stringify(profile, null, 2));
+    const result = await compileLibrary({ profilePath, outDir, sanitize: true });
+    if (!result.ok) {
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const bin = join(outDir, "probe-order");
+    execFileSync("clang", [
+      "-std=c11",
+      "-fsanitize=address",
+      "-g",
+      join(dir, "probe-order.c"),
+      result.archivePath,
+      "-lm",
+      "-o",
+      bin,
+    ]);
+    const run = spawnSync(bin, [], { encoding: "utf8", timeout: 60_000 });
+    expect(run.stderr).toBe("");
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe("b:2\na:1\n");
   });
 });
 
@@ -391,5 +438,37 @@ describe("host operations (P3) cross-thread settle", () => {
       "cancelled:true",
       "done",
     ]);
+  });
+});
+
+describe("host operations misuse fuzz (P4)", () => {
+  test("randomized pump and handle calls return documented codes without crashing", async () => {
+    const dir = join(fixtureRoot, "host-loop-ops");
+    const outDir = mkdtempSync(join(repoRoot, "node_modules/.cache/scriptc-tests", "hlo-fuzz-"));
+    const profile = JSON.parse(readFileSync(join(dir, "profile.json"), "utf8")) as {
+      entry: string;
+    };
+    profile.entry = join(dir, profile.entry);
+    const profilePath = join(outDir, "profile.json");
+    writeFileSync(profilePath, JSON.stringify(profile, null, 2));
+    const result = await compileLibrary({ profilePath, outDir, sanitize: true });
+    if (!result.ok) {
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    }
+    const bin = join(outDir, "probe-fuzz");
+    execFileSync("clang", [
+      "-std=c11",
+      "-fsanitize=address",
+      "-g",
+      join(dir, "probe-fuzz.c"),
+      result.archivePath,
+      "-lm",
+      "-o",
+      bin,
+    ]);
+    const run = spawnSync(bin, [], { encoding: "utf8", timeout: 120_000 });
+    expect(run.stderr).toBe("");
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe("bad:0\n");
   });
 });

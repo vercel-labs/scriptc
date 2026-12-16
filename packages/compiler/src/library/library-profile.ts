@@ -943,6 +943,14 @@ export function loadLibraryProfile(
           throw new ProfileError(`'${path}.name' must be a non-empty operation name`);
         if (name.includes("\u0000"))
           throw new ProfileError(`'${path}.name' contains a NUL, which an operation name cannot`);
+        /* The name reaches generated LLVM (a comment and a private constant),
+         * so keep it to dot-separated identifiers: quotes, newlines, '@' and
+         * other punctuation must never reach the emitter at all. */
+        if (!name.split(".").every((segment) => C_IDENT.test(segment))) {
+          throw new ProfileError(
+            `'${path}.name' is not a valid operation name: '${name}' (dot-separated identifiers: letters, digits and underscore in each segment, not starting with a digit; no quotes, whitespace, NUL or '@')`,
+          );
+        }
         if (hostOperations.includes(name))
           throw new ProfileError(`host operation '${name}' is declared twice`);
         if (callbacks.some((cb) => cb.name === name)) {

@@ -404,20 +404,11 @@ int32_t scr_host_loop_register_op(int32_t slot, void (*fn)(void), void *ctx) {
   return 0;
 }
 
-/* Starts one host operation from compiled code: slot is the profile's
- * declaration index, name the profile-declared operation name used for the
- * missing-dispatch diagnostic, and payload a borrowed Uint8Array (NULL for
- * none). The runtime allocates a generation-tagged handle and a pending
- * promise, calls the registered dispatch on the owner thread, and returns
- * the promise with its +1 reference. The host may settle synchronously from
- * inside the dispatch or later from any thread; settlement is copied into
- * the owner's completion queue and applied at the next checkpoint, so a
- * foreign thread never touches reference-counted runtime state. */
-ScrPromise *scr_host_operation(int32_t slot, const char *name, ScrBytes *payload) {
-  /* Called from compiled code inside an export, a timer callback, or a
-   * microtask: the pump may be STEPPING and entry_depth is intentionally
-   * nonzero, so the pump-entry reentrancy check does not apply. Only a
-   * dead/uninitialized/foreign instance refuses here. */
+/* Called from compiled code inside an export, a timer callback, or a
+ * microtask: the pump may be STEPPING and entry_depth is intentionally
+ * nonzero, so the pump-entry reentrancy check does not apply. Only a
+ * dead/uninitialized/foreign instance refuses here. */
+static void scr_host_operation_state_check(void) {
   if (scr_library_poisoned_check()) scr_trap("scriptc: hostOperation on a poisoned library\n");
   uint32_t state = scr_host_loop_load_state();
   if (state == SCR_HL_UNINITIALIZED || state == SCR_HL_SHUTDOWN || state == SCR_HL_POISONED)
@@ -425,18 +416,17 @@ ScrPromise *scr_host_operation(int32_t slot, const char *name, ScrBytes *payload
   if (atomic_load_explicit(&scr_host_loop_owner, memory_order_acquire) !=
       scr_host_loop_thread_token())
     scr_trap("scriptc: hostOperation from a non-owner thread\n");
+}
+
+/* Allocates the handle and pending promise without dispatching. The Wasm
+ * host starts the operation from its own import, so it calls this directly;
+ * the native path follows it with the registered dispatch. The promise is
+ * allocated before the registry lock: an OOM reaches the panic sink with no
+ * lock held. Answers a rejected promise (+1) when the budget is full. */
+ScrPromise *scr_host_operation_begin(int32_t slot, uint64_t *out_handle) {
+  scr_host_operation_state_check();
   if (slot < 0 || slot >= SCR_HL_MAX_OPS) scr_trap("scriptc: host operation slot out of range\n");
-  void (*fn)(void) = scr_hl_op_fn[slot];
-  void *ctx = scr_hl_op_ctx[slot];
-  if (fn == NULL) {
-    /* Unregistered dispatch is a host-contract fault (SC4025's shape); the
-     * profile's registration function records the name. */
-    scr_trap_fmt("scriptc: host operation '%s' has no registered dispatch\n",
-                 name != NULL ? name : "<unnamed>");
-  }
-  /* Allocate the promise before taking the registry lock: an OOM here
-   * runs the panic sink, which may longjmp back to the host, and must not
-   * leave the shared lock held against sibling instances. */
+  if (out_handle != NULL) *out_handle = 0;
   ScrPromise *candidate = scr_promise_new();
   uintptr_t me = scr_host_loop_thread_token();
   uint64_t handle = 0;
@@ -469,24 +459,51 @@ ScrPromise *scr_host_operation(int32_t slot, const char *name, ScrBytes *payload
   scr_hl_lock_leave();
   if (promise == NULL) {
     scr_promise_release(candidate);
-    /* Capacity is a per-operation failure, never a trap: another tenant
-     * holding slots must not poison this instance. Answer a rejected
-     * promise the script can catch. */
     static const char text[] = "host operation table exhausted";
     ScrPromise *failed = scr_promise_new();
     scr_throw_error_msg(SCR_ERR_ERROR, text, sizeof text - 1);
     scr_promise_reject_pending(failed);
     return failed;
   }
-  /* The dispatch is a host callback: bracket it with the library's
-   * callback depth so a handler cannot re-enter an ordinary export and
-   * mutate or shut down the instance before this promise is returned. */
+  if (out_handle != NULL) *out_handle = handle;
+  return scr_promise_retain(promise);
+}
+
+/* Starts one host operation from compiled code: slot is the profile's
+ * declaration index, name the profile-declared operation name used for the
+ * missing-dispatch diagnostic, and payload a borrowed Uint8Array (NULL for
+ * none). The runtime allocates a generation-tagged handle and a pending
+ * promise, calls the registered dispatch on the owner thread, and returns
+ * the promise with its +1 reference. The host may settle synchronously from
+ * inside the dispatch or later from any thread; settlement is copied into
+ * the owner's completion queue and applied at the next checkpoint, so a
+ * foreign thread never touches reference-counted runtime state. */
+ScrPromise *scr_host_operation(int32_t slot, const char *name, ScrBytes *payload) {
+  scr_host_operation_state_check();
+  if (slot < 0 || slot >= SCR_HL_MAX_OPS) scr_trap("scriptc: host operation slot out of range\n");
+  void (*fn)(void) = scr_hl_op_fn[slot];
+  void *ctx = scr_hl_op_ctx[slot];
+  if (fn == NULL) {
+    scr_trap_fmt("scriptc: host operation '%s' has no registered dispatch\n",
+                 name != NULL ? name : "<unnamed>");
+  }
+  uint64_t handle = 0;
+  ScrPromise *promise = scr_host_operation_begin(slot, &handle);
+  if (handle == 0) return promise; /* budget exhausted: catchable rejection */
   scr_library_callback_begin();
   ((void (*)(void *, uint64_t, const uint8_t *, size_t))fn)(
       ctx, handle, payload != NULL ? payload->data : NULL,
       payload != NULL ? (size_t)payload->len : 0);
   scr_library_callback_end();
-  return scr_promise_retain(promise);
+  return promise;
+}
+
+const uint8_t *scr_host_loop_payload_data(ScrBytes *payload) {
+  return payload != NULL ? payload->data : NULL;
+}
+
+size_t scr_host_loop_payload_len(ScrBytes *payload) {
+  return payload != NULL ? (size_t)payload->len : 0;
 }
 
 /* Finds and claims a pending handle. The caller holds the lock and passes

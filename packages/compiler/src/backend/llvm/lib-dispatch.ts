@@ -1641,6 +1641,60 @@ export function emitLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValue {
         `hostOperation names undeclared operation '${nameArg.value}'`,
       );
     const payloadArg = e.args[1];
+    if (host.wasi === true) {
+      // Wasm: the host implements scriptc.<name>(handle, ptr, len) and
+      // settles through the exported op_resolve/reject/cancel symbols.
+      const importSym = `sc_wasm_op_${slot}`;
+      host.declare(
+        `declare void @${importSym}(i64, ptr, i32) "wasm-import-module"="scriptc" "wasm-import-name"="${nameArg.value}"`,
+      );
+      host.declare(`declare ptr @scr_host_operation_begin(i32, ptr)`);
+      host.declare(`declare ptr @scr_host_loop_payload_data(ptr)`);
+      host.declare(`declare i32 @scr_host_loop_payload_len(ptr)`);
+      host.declare(`declare void @scr_library_callback_begin()`);
+      host.declare(`declare void @scr_library_callback_end()`);
+      // Evaluate the payload before reserving a slot: a caught throw from
+      // the expression must not leave an operation the host can never
+      // settle. The native path evaluates its payload before
+      // scr_host_operation for the same reason.
+      let data = "null";
+      let len = "0";
+      if (payloadArg !== undefined && payloadArg.kind !== "unitLit") {
+        const bytes = host.emitExpr(payloadArg);
+        const dataTmp = host.B.tmp();
+        const lenTmp = host.B.tmp();
+        host.B.line(`${dataTmp} = call ptr @scr_host_loop_payload_data(ptr ${bytes.name})`);
+        host.B.line(`${lenTmp} = call i32 @scr_host_loop_payload_len(ptr ${bytes.name})`);
+        data = dataTmp;
+        len = lenTmp;
+      }
+      const handleSlot = host.B.tmp();
+      host.B.entryAllocas.push(`${handleSlot} = alloca i64`);
+      const promise = host.B.tmp();
+      host.B.line(
+        `${promise} = call ptr @scr_host_operation_begin(i32 ${slot}, ptr ${handleSlot})`,
+      );
+      const handle = host.B.tmp();
+      host.B.line(`${handle} = load i64, ptr ${handleSlot}`);
+      // A rejected begin (budget exhausted) returns a settled rejection
+      // promise and a zero handle. Do not call the host handler: untracked
+      // host I/O would bypass admission and backpressure.
+      const empty = host.B.tmp();
+      const dispatchLabel = host.B.newLabel("op.dispatch");
+      const doneLabel = host.B.newLabel("op.admit.done");
+      host.B.line(`${empty} = icmp eq i64 ${handle}, 0`);
+      host.B.condBr(empty, doneLabel, dispatchLabel);
+      host.B.startBlock(dispatchLabel);
+      // The import is a host callback: its handler must not re-enter an
+      // ordinary export while the promise is being created (the same
+      // bracket the native host-operation dispatch uses).
+      host.B.line(`call void @scr_library_callback_begin()`);
+      host.B.line(`call void @${importSym}(i64 ${handle}, ptr ${data}, i32 ${len})`);
+      host.B.line(`call void @scr_library_callback_end()`);
+      host.B.br(doneLabel);
+      host.B.startBlock(doneLabel);
+      return host.own({ name: promise, type: e.type });
+    }
     const payload =
       payloadArg === undefined || payloadArg.kind === "unitLit"
         ? "null"

@@ -125,13 +125,40 @@ static void scr_fiber_stack_forget(void *stack) {
   if (scr_wasm_stack_unmapped != NULL) scr_wasm_stack_unmapped((uintptr_t)stack);
 }
 
+/* Every fiber stack mapping begins with one PROT_NONE page, and the stack
+ * the fiber runs on starts above it. Compiled code compares the stack
+ * pointer against scr_stack_guard before it reaches the mapping's low end;
+ * the page is what stops a recursion that check does not cover (a C-level
+ * nest, a frame larger than the reserve left above the guard) on the
+ * fiber's own mapping instead of in the stack the pool handed out next.
+ * The page belongs to the mapping, so a pooled stack keeps it. */
+static size_t scr_fiber_guard_page(void) {
+  static size_t page;
+  if (page == 0) {
+    long got = sysconf(_SC_PAGESIZE);
+    page = got > 0 ? (size_t)got : 4096;
+  }
+  return page;
+}
+
+/** The mapping a fiber stack handed out by scr_fiber_stack_new starts at. */
+static void *scr_fiber_mapping_base(void *stack) {
+  return (char *)stack - scr_fiber_guard_page();
+}
+
+/* Unmap a fiber stack mapping, its guard page included. */
+static void scr_fiber_mapping_unmap(void *stack, size_t size) {
+  void *base = scr_fiber_mapping_base(stack);
+  scr_fiber_stack_forget(base);
+  (void)munmap(base, size + scr_fiber_guard_page());
+}
+
 
 static void scr_fiber_stacks_clear(void) {
 #ifndef SCR_ASAN_FIBERS
   while (scr_fiber_nspares > 0) {
     void *stack = scr_fiber_spares[--scr_fiber_nspares];
-    scr_fiber_stack_forget(stack);
-    (void)munmap(stack, SCR_FIBER_STACK);
+    scr_fiber_mapping_unmap(stack, SCR_FIBER_STACK);
     scr_fiber_spares[scr_fiber_nspares] = NULL;
   }
   scr_fiber_spares_low = 0;
@@ -148,10 +175,8 @@ static void scr_fiber_stacks_trim(double now, double wait) {
   }
   if (now - scr_fiber_trimmed_at < SCR_FIBER_TRIM_MS) return;
   size_t unused = scr_fiber_spares_low;
-  for (size_t i = 0; i < unused; i++) {
-    scr_fiber_stack_forget(scr_fiber_spares[i]);
-    (void)munmap(scr_fiber_spares[i], SCR_FIBER_STACK);
-  }
+  for (size_t i = 0; i < unused; i++)
+    scr_fiber_mapping_unmap(scr_fiber_spares[i], SCR_FIBER_STACK);
   scr_fiber_nspares -= unused;
   memmove(scr_fiber_spares, scr_fiber_spares + unused, scr_fiber_nspares * sizeof *scr_fiber_spares);
   memset(scr_fiber_spares + scr_fiber_nspares, 0, unused * sizeof *scr_fiber_spares);
@@ -178,9 +203,14 @@ static void *scr_fiber_stack_new(size_t size) {
     scr_atexit(scr_fiber_stacks_clear);
   }
 #endif
-  void *stack = mmap(NULL, size, PROT_READ | PROT_WRITE,
-                    MAP_PRIVATE | MAP_ANON, -1, 0);
-  if (stack == MAP_FAILED) scr_trap("scriptc: out of memory\n");
+  size_t page = scr_fiber_guard_page();
+  char *base = mmap(NULL, size + page, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (base == MAP_FAILED) scr_trap("scriptc: out of memory\n");
+  void *stack = base + page;
+  if (mprotect(stack, size, PROT_READ | PROT_WRITE) != 0) {
+    (void)munmap(base, size + page);
+    scr_trap("scriptc: out of memory\n");
+  }
 #ifdef SCR_ASAN_FIBERS
   if (__lsan_register_root_region) __lsan_register_root_region(stack, size);
 #endif
@@ -198,8 +228,7 @@ static void scr_fiber_stack_free(void *stack, size_t size) {
 #ifdef SCR_ASAN_FIBERS
   if (__lsan_unregister_root_region) __lsan_unregister_root_region(stack, size);
 #endif
-  scr_fiber_stack_forget(stack);
-  (void)munmap(stack, size);
+  scr_fiber_mapping_unmap(stack, size);
 }
 #endif
 

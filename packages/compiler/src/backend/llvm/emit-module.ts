@@ -3057,6 +3057,10 @@ export function emitLibDefs(
   out.push(
     `define void @${initBodyName}() ${FN_ATTRS} {`,
     `entry:`,
+    // A host-loop library's functions check the native stack guard, and the
+    // host thread that calls this init is its own stack: install that
+    // thread's guard here, ahead of every checked function.
+    ...(emitter.stackChecks?.size ? [`  call void @scr_stack_guard_init()`] : []),
     `  call void @scr_library_entry(i1 zeroext true, ptr ${symConst(lib.initSymbol)}) ; init always resets the result arena`,
     ...globalReleaseLines("ci"),
     ...zeroStores,

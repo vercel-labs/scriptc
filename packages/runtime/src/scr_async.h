@@ -95,13 +95,16 @@ void *scr_promise_retain_v(void *p);
 void scr_promise_release_v(void *p);
 
 typedef struct ScrFiber ScrFiber;
-/* Bytes of each async fiber's native stack (scr_async.c), mapped without a
- * guard page: compiled code checks scr_stack_guard instead, which sits
- * scr_stack_guard_for's reserve above the mapping's start. Deep enough for
- * ordinary recursion inside async bodies and generators once that reserve
- * is taken off; idle and shallow fibers only touch the pages they use, so
- * the mapping costs address space, not memory. AddressSanitizer's larger
- * frames get more. */
+/* Bytes of each async fiber's native stack above its mapping's guard page
+ * (scr_async.c): the mapping is this size plus one PROT_NONE page, and the
+ * stack starts one page above the mapping's base. Compiled code checks
+ * scr_stack_guard before it reaches the stack's low end, which sits
+ * scr_stack_guard_for's reserve above that start; the page catches a
+ * recursion the check does not cover before it can reach the stack the pool
+ * hands out next. Deep enough for ordinary recursion inside async bodies and
+ * generators once that reserve is taken off; idle and shallow fibers only
+ * touch the pages they use, so the mapping costs address space, not memory.
+ * AddressSanitizer's larger frames get more. */
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer)
 #define SCR_FIBER_STACK (8 * 1024 * 1024)

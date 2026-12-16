@@ -2907,7 +2907,13 @@ export class LlEmitter {
     this.freshFieldStores = construction.freshStores;
     this.publishedTypes = computePublishedTypes(mod, this.nodeIndex, construction);
     const mt = computeMayThrow(mod, {
-      stackChecks: !this.wasi && mod.lib === undefined && !windows,
+      // A host-loop library (profile_format 3) runs async exports on native
+      // fiber stacks the runtime guards, and its init installs the host
+      // thread's guard, so a recursion that exhausts them throws Node's
+      // RangeError instead of running off a fixed stack. Any other library
+      // leaves stack and signal handling to its host.
+      stackChecks:
+        !this.wasi && !windows && (mod.lib === undefined || mod.lib.hostLoop !== undefined),
       published: this.publishedTypes,
       nodes: this.nodeIndex,
     });

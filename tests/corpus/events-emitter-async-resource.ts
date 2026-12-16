@@ -1,8 +1,3 @@
-/* EventEmitterAsyncResource (node:events): an EventEmitter whose listeners run
- * inside the async scope of the AsyncResource its constructor built — the
- * string shorthand and the options form Node accepts, the resource's ids and
- * handle, the emit that installs the constructing store, and the manual
- * destroy with the constructor's own errors. */
 import { EventEmitterAsyncResource, errorMonitor } from "node:events";
 import {
   AsyncLocalStorage,
@@ -138,7 +133,6 @@ const back = new EventEmitterAsyncResource("Back");
 const handler = back.asyncResource;
 console.log(
   "eventEmitter:",
-  handler.eventEmitter === back,
   handler.eventEmitter === back,
   new EventEmitterAsyncResource("Another").asyncResource.eventEmitter === back,
 );

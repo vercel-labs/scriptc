@@ -1,18 +1,5 @@
-/* EventEmitterAsyncResource's edges: the emitter -> resource -> emitter
- * back-reference the sanitized RC audit fails the process for leaving live,
- * the surplus arguments a JavaScript call passes, the captureRejections
- * refusal, and a hook that throws. */
-import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { promisify } from "node:util";
 import { describe, expect, test } from "vitest";
-import { compile } from "@scriptc/compiler";
-
-const execFileAsync = promisify(execFile);
-const repoRoot = join(import.meta.dirname, "../..");
-const sanitize = process.env["SCRIPTC_SAN"] === "1";
+import { compileAndRun } from "./compile-run.js";
 
 interface Case {
   name: string;
@@ -20,46 +7,6 @@ interface Case {
   stdout: string;
   stderr?: string;
   exit?: number;
-}
-
-/** Compiles one program and runs it, tolerating a nonzero exit. */
-async function compileAndRun(
-  source: string,
-  ext: string,
-  name: string,
-): Promise<{ stdout: string; stderr: string; exitCode: number }> {
-  const key = createHash("sha256")
-    .update(source)
-    .update(`${ext}${sanitize ? "san" : "plain"}`)
-    .digest("hex")
-    .slice(0, 16);
-  const outDir = join(repoRoot, "node_modules/.cache/scriptc-tests", `eaer-${key}`);
-  mkdirSync(outDir, { recursive: true });
-  const file = join(outDir, `${name}.${ext}`);
-  writeFileSync(file, source);
-  const result = await compile(file, {
-    outPath: join(outDir, name),
-    outDir,
-    sanitize,
-    backend: "llvm",
-  });
-  if (!result.ok) {
-    throw new Error(
-      "edge program failed to compile:\n" +
-        result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"),
-    );
-  }
-  try {
-    const { stdout, stderr } = await execFileAsync(result.binaryPath, [], { timeout: 60_000 });
-    return { stdout, stderr, exitCode: 0 };
-  } catch (error) {
-    const failure = error as { stdout?: string; stderr?: string; code?: number };
-    return {
-      stdout: failure.stdout ?? "",
-      stderr: failure.stderr ?? "",
-      exitCode: failure.code ?? -1,
-    };
-  }
 }
 
 const cases: Case[] = [
@@ -105,11 +52,8 @@ for (let round = 0; round < 4; round++) {
     name: "surplus",
     source: `import { EventEmitterAsyncResource } from "node:events";
 const marks = [];
-const second = (marks.push("arg2"), "extra");
-const third = (marks.push("arg3"), "extra");
-const emitter = new EventEmitterAsyncResource({ name: "Surplus" }, second, third);
-const extra = (marks.push("arg4"), "extra");
-const destroyed = emitter.emitDestroy(extra);
+const emitter = new EventEmitterAsyncResource({ name: "Surplus" }, (marks.push("arg2"), "extra"), (marks.push("arg3"), "extra"));
+const destroyed = emitter.emitDestroy((marks.push("arg4"), "extra"));
 emitter.emitDestroy((marks.push("arg5"), "extra"));
 console.log("surplus:", destroyed === undefined, marks.join(" "));
 `,
@@ -153,8 +97,10 @@ console.log("after");
 
 describe("EventEmitterAsyncResource edges", () => {
   test.for(cases)("$name", async (entry) => {
-    const ext = entry.name === "surplus" ? "mjs" : "ts";
-    const result = await compileAndRun(entry.source, ext, entry.name);
+    const result = await compileAndRun(entry.source, {
+      name: entry.name,
+      ext: entry.name === "surplus" ? "mjs" : "ts",
+    });
     expect(result.stdout).toBe(entry.stdout);
     expect(result.stderr).toBe(entry.stderr ?? "");
     expect(result.exitCode).toBe(entry.exit ?? 0);

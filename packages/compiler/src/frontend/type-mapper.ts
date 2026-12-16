@@ -3966,6 +3966,26 @@ const WEBASSEMBLY_HOST_OBJECT_TYPES: ReadonlySet<string> = new Set([
   "Table",
 ]);
 
+export function isConsoleObjectType(
+  type: ts.Type,
+  ctx: Pick<TypeMapperCtx, "isStdlibFile">,
+): boolean {
+  for (const symbol of [type.getAliasSymbol(), type.getSymbol()]) {
+    if (symbol === undefined) continue;
+    if (
+      ts.symbolName(symbol) === "Console" &&
+      symbol.declarations.some(
+        (d) =>
+          (ts.isInterfaceDeclaration(d) || ts.isClassDeclaration(d)) &&
+          ctx.isStdlibFile(ts.getSourceFileOfNode(d)),
+      )
+    )
+      return true;
+    if (symbol.declarations.some((d) => isFallbackConsoleType(d, ctx))) return true;
+  }
+  return false;
+}
+
 /** Whether `type` is a live stdlib or ambient native host object whose values lower to checked-dynamic handles rather than plain option dictionaries. */
 export function isDynHostObjectType(
   type: ts.Type,

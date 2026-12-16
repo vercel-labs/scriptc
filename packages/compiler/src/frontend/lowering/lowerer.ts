@@ -539,6 +539,7 @@ import {
   FETCH_AMBIENT_TYPES,
   isOsConstantsSymbol,
   isOverloadedCallableMemberType,
+  isConstAssertionTypeNode,
   isUnitOnlyTsType,
   isWorkerHandleType,
   isFetchHandleType,
@@ -26229,6 +26230,10 @@ export class Lowerer {
     if (!(ts.isAsExpression(node) || ts.isTypeAssertion(node))) return null;
     if (expected.kind === "f64" || expected.kind === "dyn" || expected.kind === "union")
       return null;
+    // `as const` is not an assertion to `never`, and the checker panics
+    // answering for the const type node itself (the TupleType upstream bug,
+    // empty-array-places.ts asks its own questions through a guard).
+    if (isConstAssertionTypeNode(node.type)) return null;
     if (!(this.checker.getTypeFromTypeNode(node.type).flags & ts.TypeFlags.Never)) return null;
     const innerTs = this.typeOf(node.expression);
     if (!(innerTs.flags & ts.TypeFlags.Any) && this.mapTypeOf(innerTs)?.kind !== "dyn") return null;

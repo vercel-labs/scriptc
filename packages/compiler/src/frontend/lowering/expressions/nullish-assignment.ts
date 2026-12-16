@@ -302,8 +302,15 @@ export function lowerShortCircuitAssignment(lowerer: Lowerer, expr: ts.BinaryExp
       if (receiver.type.kind === "dyn") {
         // The raw key reaches the read and the write unconverted: the read
         // refuses a nullish receiver before ToPropertyKey (keyedPropertyKey),
-        // and the write converts the same raw key again, as Node does.
-        const rawKey = save(lowerer.coerceToExpected(key, DYN), "%shortCircuitRawKey");
+        // and the write converts the same raw key again, as Node does. The
+        // conversion is coerceInto, not coerceToExpected: JavaScript erases a
+        // type assertion, so an asserted scalar key (`raw as string`) must
+        // keep the dyn value it names instead of carrying a check the key
+        // conversion has no reason to run.
+        const rawKey = save(
+          lowerer.coerceInto(target.argumentExpression, key, DYN),
+          "%shortCircuitRawKey",
+        );
         const property = keyedPropertyKey(lowerer, receiver, rawKey, loc);
         prefix.push(property.evaluate);
         key = save(property.key, "%shortCircuitKey");
@@ -427,8 +434,12 @@ export function lowerShortCircuitAssignment(lowerer: Lowerer, expr: ts.BinaryExp
         const boxed = save(lowerer.coerceToExpected(receiver, DYN), "%shortCircuitReceiver");
         // A nullish receiver refuses the read before ToPropertyKey, and the
         // write reconverts the raw key, exactly as the checked-dynamic
-        // receiver above does (keyedPropertyKey).
-        const rawKey = save(lowerer.coerceToExpected(key, DYN), "%shortCircuitRawKey");
+        // receiver above does (keyedPropertyKey). An asserted scalar key keeps
+        // its dyn value here for the reason given above (coerceInto).
+        const rawKey = save(
+          lowerer.coerceInto(target.argumentExpression, key, DYN),
+          "%shortCircuitRawKey",
+        );
         const property = keyedPropertyKey(lowerer, boxed, rawKey, loc);
         prefix.push(property.evaluate);
         const dynKey = save(property.key, "%shortCircuitKey");

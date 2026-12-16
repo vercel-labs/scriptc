@@ -33,6 +33,16 @@ attempt("string-key", () => {
   const receiver = null;
   return receiver["slot"] ??= 1;
 });
+// An asserted scalar key is erased, as it is in Node: the number reaches
+// ToPropertyKey and names "7", and no check on the asserted string type runs
+// before that conversion.
+/** @param {any} receiver @param {unknown} raw */
+function asserted(receiver, raw) {
+  return (receiver[/** @type {string} */ (raw)] ??= 1);
+}
+
+attempt("asserted-key", () => asserted({}, 7));
+attempt("asserted-key-present", () => asserted({ 7: "seven" }, 7));
 attempt("or-null", () => {
   const receiver = null;
   return receiver[key] ||= 1;
@@ -49,6 +59,11 @@ class Store {
     return this[key] ??= 7;
   }
 
+  /** @param {unknown} raw */
+  asserted(raw) {
+    return (this[/** @type {string} */ (raw)] ??= 10);
+  }
+
   or() {
     return this[key] ||= 8;
   }
@@ -60,6 +75,7 @@ class Store {
 
 const store = new Store();
 attempt("instance", () => store.read());
+attempt("instance-asserted", () => store.asserted(7));
 attempt("instance-or", () => store.or());
 attempt("instance-and", () => store.and());
 console.log("store", store.slot);

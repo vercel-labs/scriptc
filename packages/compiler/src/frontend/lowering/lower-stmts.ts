@@ -16550,7 +16550,7 @@ function lowerForAwaitCollection(
   if (sourceT === null) return null;
   if (sourceT.kind === "string") {
     if (view !== null) return null;
-    return lowerForOfString(lowerer, stmt, lowerer.lowerExpr(source), labels);
+    return lowerForOfString(lowerer, stmt, lowerer.lowerExpr(source), labels, true);
   }
   if (sourceT.kind !== "set" && sourceT.kind !== "map") return null;
   const proj = view === null ? undefined : view.proj;
@@ -16572,9 +16572,9 @@ function lowerForAwaitCollection(
   }
   const container = lowerer.lowerExpr(source);
   if (container.type.kind === "map")
-    return lowerForOfMap(lowerer, stmt, container, container.type, proj);
+    return lowerForOfMap(lowerer, stmt, container, container.type, proj, true);
   if (container.type.kind === "set")
-    return lowerForOfSet(lowerer, stmt, container, container.type, proj);
+    return lowerForOfSet(lowerer, stmt, container, container.type, proj, true);
   return null;
 }
 
@@ -18781,6 +18781,7 @@ function lowerForOfString(
   stmt: ts.ForOfStatement,
   iterable: IrExpr,
   labels?: string[],
+  awaitsResults = false,
 ): IrStmt {
   let exprWrites: ((value: IrExpr) => IrStmt[]) | null = null;
   let exprTargetNode: ts.Identifier | null = null;
@@ -18827,7 +18828,7 @@ function lowerForOfString(
         : null;
     const varTarget = decl && !declPattern ? forOfVarTarget(lowerer, decl) : null;
     const ch =
-      varTarget || declPattern || exprWrites
+      varTarget || declPattern || exprWrites || awaitsResults
         ? lowerer.declareHiddenLocal("%vof", STRING)
         : lowerer.declareLocal(
             decl!.name as ts.Identifier,
@@ -18836,86 +18837,168 @@ function lowerForOfString(
             isLet,
           );
     const chRef: IrExpr = { kind: "varRef", localId: ch.id, type: STRING, loc };
-    const head: IrStmt[] = [
-      {
-        kind: "varDecl",
-        localId: ch.id,
-        init: {
+    const advance: IrStmt = {
+      kind: "assign",
+      localId: i.id,
+      value: {
+        kind: "bin",
+        op: "+",
+        left: iRef(),
+        right: {
           kind: "strIntrinsic",
-          method: "cpAtByte",
-          receiver: sRef(),
-          args: [iRef()],
-          type: STRING,
-          loc,
-        },
-        loc,
-      },
-      ...(varTarget
-        ? [
-            {
-              kind: "assign",
-              localId: varTarget.id,
-              value: lowerer.coerceInto(decl?.name ?? exprTargetNode!, chRef, varTarget.type),
-              loc,
-            } satisfies IrStmt,
-          ]
-        : exprWrites
-          ? exprWrites(chRef)
-          : []),
-      {
-        kind: "assign",
-        localId: i.id,
-        value: {
-          kind: "bin",
-          op: "+",
-          left: iRef(),
-          right: {
-            kind: "strIntrinsic",
-            method: "byteLength",
-            receiver: chRef,
-            args: [],
-            type: F64,
-            loc,
-          },
+          method: "byteLength",
+          receiver: chRef,
+          args: [],
           type: F64,
           loc,
         },
+        type: F64,
         loc,
       },
-    ];
+      loc,
+    };
+    const writeTarget = (): IrStmt[] => {
+      if (varTarget)
+        return [
+          {
+            kind: "assign",
+            localId: varTarget.id,
+            value: lowerer.coerceInto(decl?.name ?? exprTargetNode!, chRef, varTarget.type),
+            loc,
+          },
+        ];
+      if (exprWrites) return exprWrites(chRef);
+      if (awaitsResults && !declPattern) {
+        const local = lowerer.declareLocal(
+          decl!.name as ts.Identifier,
+          (decl!.name as ts.Identifier).text,
+          STRING,
+          isLet,
+        );
+        return [{ kind: "varDecl", localId: local.id, init: chRef, loc }];
+      }
+      return [];
+    };
+    const readCh: IrStmt = {
+      kind: "varDecl",
+      localId: ch.id,
+      init: {
+        kind: "strIntrinsic",
+        method: "cpAtByte",
+        receiver: sRef(),
+        args: [iRef()],
+        type: STRING,
+        loc,
+      },
+      loc,
+    };
+    const hop = (): IrStmt => ({
+      kind: "exprStmt",
+      expr: { kind: "libCall", fn: "async.hop", args: [], type: VOID, loc },
+      loc,
+    });
+    const needsClose = awaitsResults ? lowerer.declareHiddenLocal("%strofNeedsClose", BOOL) : null;
+    if (needsClose) needsClose.mutable = true;
+    const head: IrStmt[] = awaitsResults
+      ? [
+          readCh,
+          advance,
+          hop(),
+          hop(),
+          {
+            kind: "assign",
+            localId: needsClose!.id,
+            value: { kind: "boolLit", value: true, type: BOOL, loc },
+            loc,
+          },
+          ...writeTarget(),
+        ]
+      : [readCh, ...writeTarget(), advance];
     if (declPattern) {
       lowerer.lowerBindingPattern(declPattern, () => chRef, STRING, isLet, head);
     }
     const body = lowerer.inCtl("loop", () => lowerer.lowerScopedBlock(stmt.statement), labels);
+    const end: IrStmt = {
+      kind: "if",
+      cond: {
+        kind: "bin",
+        op: ">=",
+        left: iRef(),
+        right: {
+          kind: "strIntrinsic",
+          method: "byteLength",
+          receiver: sRef(),
+          args: [],
+          type: F64,
+          loc,
+        },
+        type: BOOL,
+        loc,
+      },
+      then: [hop(), hop(), { kind: "break", loc }],
+      else_: null,
+      loc,
+    };
+    const lengthRef = (): IrExpr => ({
+      kind: "strIntrinsic",
+      method: "byteLength",
+      receiver: sRef(),
+      args: [],
+      type: F64,
+      loc,
+    });
+    const walkCond: IrExpr = awaitsResults
+      ? { kind: "boolLit", value: true, type: BOOL, loc }
+      : {
+          kind: "bin",
+          op: "<",
+          left: iRef(),
+          right: lengthRef(),
+          type: BOOL,
+          loc,
+        };
+    const walkBody: IrStmt[] = awaitsResults ? [end, ...head, ...body] : [...head, ...body];
+    /** The walk: the labels ride the WHILE, whose continue re-enters at its condition, so a labeled continue never re-reads a character. */
+    const walk = (): IrStmt => ({
+      kind: "while",
+      cond: walkCond,
+      body: walkBody,
+      ...(labels && { labels }),
+      loc,
+    });
     return {
       kind: "block",
       body: [
         { kind: "varDecl", localId: s.id, init: iterable, loc },
         { kind: "varDecl", localId: i.id, init: { kind: "numLit", value: 0, type: F64, loc }, loc },
-        {
-          kind: "while",
-          cond: {
-            kind: "bin",
-            op: "<",
-            left: iRef(),
-            right: {
-              kind: "strIntrinsic",
-              method: "byteLength",
-              receiver: sRef(),
-              args: [],
-              type: F64,
+        ...(needsClose
+          ? [
+              {
+                kind: "varDecl" as const,
+                localId: needsClose.id,
+                init: { kind: "boolLit" as const, value: false, type: BOOL, loc },
+                loc,
+              },
+            ]
+          : []),
+        needsClose
+          ? {
+              kind: "tryCatch",
+              tryBody: [walk()],
+              catchBody: null,
+              catchLocalId: null,
+              finallyBody: [
+                {
+                  kind: "if",
+                  cond: varRef(needsClose.id, BOOL, loc),
+                  then: [hop()],
+                  else_: null,
+                  loc,
+                },
+              ],
               loc,
-            },
-            type: BOOL,
-            loc,
-          },
-          body: [...head, ...body],
-          // The labels ride the WHILE (continue re-enters at its
-          // condition — the cursor already advanced in head, so a
-          // labeled continue never re-reads a character).
-          ...(labels && { labels }),
-          loc,
-        },
+            }
+          : walk(),
       ],
       loc,
     };

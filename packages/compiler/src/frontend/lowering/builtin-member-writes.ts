@@ -140,13 +140,14 @@ export function isBuiltinObjectName(name: string): boolean {
   return table().has(name);
 }
 
-/** The names built-in operations ask every object for, whether or not a
- * built-in defines them: adding one to a built-in prototype changes what
- * awaiting, serializing, iterating or converting its values does. */
+/** The names built-in operations ask every object for, whether or not a built-in defines them (none
+ * defines Symbol.asyncIterator, which for await asks for): adding one to a built-in prototype
+ * changes what awaiting, serializing, iterating, async-iterating or converting its values does. */
 const PROTOCOL_MEMBERS: ReadonlySet<string> = new Set([
   "then",
   "toJSON",
   "@@iterator",
+  "@@asyncIterator",
   "@@toPrimitive",
 ]);
 
@@ -525,9 +526,11 @@ function writeTargetOf(lowerer: Lowerer, expr: ts.Expression): WriteTarget | nul
   if (e.questionDotToken !== undefined) return null;
   const member = staticMemberKey(lowerer, e);
   table();
-  // Every protocol member is some built-in's member, so one name test
-  // serves both kinds of write.
-  if (member === null || !memberNames!.has(member) || !mayNameBuiltin(lowerer, e.expression))
+  if (
+    member === null ||
+    !(memberNames!.has(member) || PROTOCOL_MEMBERS.has(member)) ||
+    !mayNameBuiltin(lowerer, e.expression)
+  )
     return null;
   const owner = builtinObjectOf(lowerer, e.expression);
   return owner === null ? null : writeTargetIn(owner, member);

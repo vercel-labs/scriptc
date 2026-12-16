@@ -376,6 +376,7 @@ export const CONSTRUCT_NAMES: Readonly<Record<string, readonly [string, string]>
   concat: ["the conversion", "the conversion"],
   number: ["the numeric conversion", "the conversion"],
   iterate: ["the iteration", "the iteration"],
+  iterateAsync: ["the async iteration", "the async iteration"],
   await: ["the await", "the await"],
   resolve: ["the promise resolution", "the resolution"],
   json: ["the JSON serialization", "the serialization"],
@@ -772,7 +773,12 @@ function collectSites(
       conversion("number", n.operand);
     } else if (ts.isForOfStatement(n)) {
       // for await falls back to the sync iterator, which no reader serves.
-      construct("iterate", n, n.expression, n.awaitModifier === undefined);
+      construct(
+        n.awaitModifier === undefined ? "iterate" : "iterateAsync",
+        n,
+        n.expression,
+        n.awaitModifier === undefined,
+      );
     } else if (ts.isSpreadElement(n)) {
       construct(
         "iterate",

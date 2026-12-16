@@ -38,21 +38,6 @@ permissions:
   contents: read
 
 jobs:
-  # The platforms, from .github/release-platforms.json, for the packs and cli
-  # matrices.
-  plan:
-    name: Plan the platform builds
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      platforms: ${{ steps.platforms.outputs.platforms }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: ${{ inputs.ref }}
-      - id: platforms
-        run: echo "platforms=$(jq -c . .github/release-platforms.json)" >> "$GITHUB_OUTPUT"
-
   # Collects the native compiler's function layout on this commit
   # (scripts/refresh-cli-layout.mjs), then its profile with that layout
   # (scripts/refresh-cli-profile.mjs), so every platform's CLI build optimizes
@@ -173,11 +158,69 @@ jobs:
   # the executables' modes) for that platform's cli job.
   packs:
     name: Build helper and runtime pack (${{ matrix.platform }})
-    needs: plan
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.plan.outputs.platforms) }}
+        include:
+          - platform: darwin-arm64
+            runner: macos-15
+            helper: llvm-darwin-arm64
+            runtime: runtime-darwin-arm64
+            cli: cli-darwin-arm64
+          - platform: darwin-x64
+            runner: macos-15-intel
+            helper: llvm-darwin-x64
+            runtime: runtime-darwin-x64
+            cli: cli-darwin-x64
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            helper: llvm-linux-x64-gnu
+            runtime: runtime-linux-x64-gnu
+            cli: cli-linux-x64-gnu
+            llvm_asset: LLVM-22.1.8-Linux-X64
+            llvm_dist: x64
+            use_zig: true
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            helper: llvm-linux-arm64-gnu
+            runtime: runtime-linux-arm64-gnu
+            cli: cli-linux-arm64-gnu
+            llvm_asset: LLVM-22.1.8-Linux-ARM64
+            llvm_dist: arm64
+            use_zig: true
+          - platform: windows-x64
+            runner: windows-2022
+            helper: llvm-win32-x64-msvc
+            runtime: runtime-win32-x64-msvc
+            cli: cli-win32-x64-msvc
+            use_zig: true
+          - platform: linux-x64-musl
+            runner: ubuntu-24.04
+            helper: llvm-linux-x64-musl
+            runtime: runtime-linux-x64-musl
+            cli: cli-linux-x64-musl
+            llvm_asset: LLVM-22.1.8-Linux-X64
+            llvm_dist: x64
+            use_zig: true
+            seed_helper: llvm-linux-x64-gnu
+            cli_target: x86_64-linux-musl
+          - platform: linux-arm64-musl
+            runner: ubuntu-24.04-arm
+            helper: llvm-linux-arm64-musl
+            runtime: runtime-linux-arm64-musl
+            cli: cli-linux-arm64-musl
+            llvm_asset: LLVM-22.1.8-Linux-ARM64
+            llvm_dist: arm64
+            use_zig: true
+            seed_helper: llvm-linux-arm64-gnu
+            cli_target: aarch64-linux-musl
+          - platform: wasm32-wasi
+            runner: ubuntu-24.04
+            helper: llvm-linux-x64-gnu
+            runtime: runtime-wasm32-wasi
+            llvm_asset: LLVM-22.1.8-Linux-X64
+            llvm_dist: x64
+            use_zig: true
     runs-on: ${{ matrix.runner }}
     # The Intel macOS helper and pack take the longest.
     timeout-minutes: 90
@@ -276,7 +319,7 @@ jobs:
   # the packs and the CLI.
   cli:
     name: Build native package (${{ matrix.platform }})
-    needs: [plan, packs, cli-profile]
+    needs: [packs, cli-profile]
     # Runs when the profile job fails or is skipped; the CLI builds then use
     # the committed profile. A platform whose packs failed fails here when its
     # packs artifact is missing.
@@ -284,7 +327,66 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.plan.outputs.platforms) }}
+        include:
+          - platform: darwin-arm64
+            runner: macos-15
+            helper: llvm-darwin-arm64
+            runtime: runtime-darwin-arm64
+            cli: cli-darwin-arm64
+          - platform: darwin-x64
+            runner: macos-15-intel
+            helper: llvm-darwin-x64
+            runtime: runtime-darwin-x64
+            cli: cli-darwin-x64
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            helper: llvm-linux-x64-gnu
+            runtime: runtime-linux-x64-gnu
+            cli: cli-linux-x64-gnu
+            llvm_asset: LLVM-22.1.8-Linux-X64
+            llvm_dist: x64
+            use_zig: true
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            helper: llvm-linux-arm64-gnu
+            runtime: runtime-linux-arm64-gnu
+            cli: cli-linux-arm64-gnu
+            llvm_asset: LLVM-22.1.8-Linux-ARM64
+            llvm_dist: arm64
+            use_zig: true
+          - platform: windows-x64
+            runner: windows-2022
+            helper: llvm-win32-x64-msvc
+            runtime: runtime-win32-x64-msvc
+            cli: cli-win32-x64-msvc
+            use_zig: true
+          - platform: linux-x64-musl
+            runner: ubuntu-24.04
+            helper: llvm-linux-x64-musl
+            runtime: runtime-linux-x64-musl
+            cli: cli-linux-x64-musl
+            llvm_asset: LLVM-22.1.8-Linux-X64
+            llvm_dist: x64
+            use_zig: true
+            seed_helper: llvm-linux-x64-gnu
+            cli_target: x86_64-linux-musl
+          - platform: linux-arm64-musl
+            runner: ubuntu-24.04-arm
+            helper: llvm-linux-arm64-musl
+            runtime: runtime-linux-arm64-musl
+            cli: cli-linux-arm64-musl
+            llvm_asset: LLVM-22.1.8-Linux-ARM64
+            llvm_dist: arm64
+            use_zig: true
+            seed_helper: llvm-linux-arm64-gnu
+            cli_target: aarch64-linux-musl
+          - platform: wasm32-wasi
+            runner: ubuntu-24.04
+            helper: llvm-linux-x64-gnu
+            runtime: runtime-wasm32-wasi
+            llvm_asset: LLVM-22.1.8-Linux-X64
+            llvm_dist: x64
+            use_zig: true
     runs-on: ${{ matrix.runner }}
     # The optimized native CLI takes most of a platform's build: 56-63
     # minutes on darwin-x64, and from 68 to over 90 on darwin-arm64, whose

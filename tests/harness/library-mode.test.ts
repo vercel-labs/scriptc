@@ -77,9 +77,9 @@
  */
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { describe, expect, test } from "vitest";
-import { compileLibrary } from "@scriptc/compiler";
+import { compileLibrary, type ScrDiagnostic } from "@scriptc/compiler";
 
 import { nmDefined } from "./nm-defined.js";
 const repoRoot = join(import.meta.dirname, "../..");
@@ -115,7 +115,7 @@ async function buildLibrary(
   fixture: string,
   emission: Emission,
   opts: BuildOpts = {},
-): Promise<{ archive: string; outDir: string }> {
+): Promise<{ archive: string; outDir: string; warnings: ScrDiagnostic[] }> {
   const dir = join(fixtureRoot, fixture);
   const tag = `${fixture}-${emission}${opts.sanitize ? "-san" : ""}${opts.declaredReset !== undefined ? "-reset" : ""}`;
   const outDir = join(cacheDir, tag);
@@ -139,7 +139,7 @@ async function buildLibrary(
     throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
   }
   expect(result.backend).toBe(emission);
-  return { archive: result.archivePath, outDir };
+  return { archive: result.archivePath, outDir, warnings: result.warnings };
 }
 
 function buildProbe(
@@ -425,7 +425,9 @@ version: sdk-1.0
   /* ── a deferred JavaScript refusal: the plain throw, no reporter ─────── */
 
   test("a deferred refusal in a library throws without the stderr reporter", async () => {
-    const { archive, outDir } = await buildLibrary("deferred-fence", emission);
+    const { archive, outDir, warnings } = await buildLibrary("deferred-fence", emission);
+    // The build names the statement, as an executable build does.
+    expect(warnings.map((w) => [w.code, basename(w.loc.file)])).toEqual([["SC6012", "helper.js"]]);
     // An executable throws such a refusal through scr_deferred_fence.c,
     // which a library archive does not carry: the archive must not name it.
     const { defined, undef } = nmSymbols(archive);

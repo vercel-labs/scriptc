@@ -280,6 +280,12 @@ export type CompileLibraryResult =
       backend: "llvm";
       irPath?: string;
       sidecarPath?: string;
+      /** The warnings an executable build reports (divergences and
+       * performance warnings, among them each statement deferred to run time;
+       * unused settings; type patches that did not apply), and the texts of
+       * the files they point into. */
+      warnings: ScrDiagnostic[];
+      warningTexts: Map<string, string>;
     }
   | { ok: false; diagnostics: ScrDiagnostic[]; sourceTexts: Map<string, string> };
 

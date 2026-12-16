@@ -1132,7 +1132,7 @@ export async function publishEarlyExecutableRoute(
 /** The warning texts a cache entry keeps: the ones a hit cannot read back
  * from disk, because the frontend rewrote the file (its JSX) before the
  * warnings were located in it. */
-async function changedWarningTexts(
+export async function changedWarningTexts(
   texts: ReadonlyMap<string, string> | undefined,
 ): Promise<Record<string, string>> {
   const changed: Record<string, string> = {};

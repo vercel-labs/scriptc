@@ -15647,6 +15647,21 @@ static bool scr_dyn_key_probe_computed(const ScrDyn *value, const ScrDyn *raw_ke
     scr_dyn_release(key);
     return found;
   }
+  if (value->kind == SCR_DYN_PROXY && mode != 0) {
+    /* A native Proxy answers an own symbol-keyed [[GetOwnProperty]] through
+     * its getOwnPropertyDescriptor trap, bound by the target's own symbol
+     * property, and keeps no symbol table to read. */
+    ScrDyn *descriptor = scr_dyn_symbol_own_descriptor(value, key);
+    bool found = descriptor != NULL && descriptor->kind != SCR_DYN_UNDEF;
+    if (found && mode == 2) {
+      ScrDyn *enumerable = scr_dyn_obj_get(descriptor, "enumerable", 10);
+      found = enumerable != NULL && scr_dyn_truthy(enumerable);
+      scr_dyn_release(enumerable);
+    }
+    scr_dyn_release(descriptor);
+    scr_dyn_release(key);
+    return found;
+  }
   ScrDyn *receiver = scr_dyn_symbol_receiver(value);
   ScrDynEntry *entry = receiver ? scr_dyn_symbol_entry(receiver, key, mode != 0) : NULL;
   bool found = entry && (mode != 2 || entry->enumerable);

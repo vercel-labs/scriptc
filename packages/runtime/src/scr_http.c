@@ -3001,36 +3001,6 @@ static bool scr_http_information_is_array(const ScrDyn *v) {
          (v->kind == SCR_DYN_TYPED_REF && scr_dyn_ref_is_array(v));
 }
 
-/* One informational field value as http2's mapToHeaders writes it: an array
- * joins with ", ", undefined drops the field, and anything else coerces
- * through String(). +1; NULL for a dropped field. */
-static ScrStr *scr_http_h2_information_value(const ScrDyn *value) {
-  if (value->kind == SCR_DYN_UNDEF) return NULL;
-  if (!scr_http_information_is_array(value)) return scr_dyn_string_coerce_js(value);
-  ScrDyn *plain = value->kind == SCR_DYN_ARR ? scr_dyn_retain((ScrDyn *)value)
-                                             : scr_dyn_typed_ref_materialize(value);
-  if (plain == NULL) return NULL;
-  ScrHttpBuf b = {NULL, 0, 0};
-  double n = scr_dyn_arr_len(plain);
-  for (double i = 0; i < n; i++) {
-    ScrDyn *item = scr_dyn_index_get(plain, i);
-    ScrStr *text = item != NULL ? scr_dyn_string_coerce_js(item) : NULL;
-    scr_dyn_release(item);
-    if (text == NULL) {
-      free(b.data);
-      scr_dyn_release(plain);
-      return NULL;
-    }
-    if (i > 0) scr_http_buf_str(&b, ", ");
-    scr_http_buf_append(&b, text->data, text->len);
-    scr_str_release(text);
-  }
-  scr_dyn_release(plain);
-  ScrStr *out = scr_str_new(b.data != NULL ? b.data : "", b.len);
-  free(b.data);
-  return out;
-}
-
 /* One informational field as the pairs it becomes: an empty array omits the
  * field, a `cookie` array joins with "; ", every other array writes one pair
  * per element, and a scalar writes one pair unless it is undefined. The
@@ -3040,7 +3010,7 @@ static ScrStr *scr_http_h2_information_value(const ScrDyn *value) {
 static bool scr_http_h2_information_push(ScrArr *pairs, const ScrStr *name,
                                          const ScrDyn *value) {
   if (!scr_http_information_is_array(value)) {
-    ScrStr *text = scr_http_h2_information_value(value);
+    ScrStr *text = value->kind == SCR_DYN_UNDEF ? NULL : scr_dyn_string_coerce_js(value);
     if (scr_exc_pending()) {
       scr_str_release(text);
       return false;
@@ -6668,6 +6638,20 @@ static void scr_http_req_pipe_chunk(ScrHttpReq *r, ScrStr *text, ScrBytes *chunk
   if (r->pipe_sock) scr_net_sock_write_bytes(r->pipe_sock, chunk);
 }
 
+static void scr_http_req_data_listeners(ScrHttpReq *r, ScrStr *text, ScrBytes *chunk) {
+  ScrNetL *snap;
+  size_t nl = scr_net_ls_snapshot(&r->data_ls, &snap);
+  scr_dyn_this_push(r, SCR_DYNH_HTTP_REQ);
+  scr_dyn_chunk_text(text);
+  for (size_t i = 0; i < nl; i++) {
+    if (!scr_exc_pending()) ((ScrNetDataFn)snap[i].fn)(snap[i].cb, chunk);
+    scr_closure_release(snap[i].cb);
+  }
+  scr_dyn_chunk_text(NULL);
+  scr_dyn_this_pop();
+  free(snap);
+}
+
 /* The decoder's held partial at body completion: Node's decoder.end()
  * pushes it as one last chunk before 'end' (a truncated utf8 sequence
  * becomes its replacement chars, base64's remainder its padded text). A
@@ -6685,17 +6669,7 @@ static void scr_http_req_flush_decoder(ScrHttpReq *r) {
   if (r->data_ls.n > 0) {
     ScrBytes *chunk = scr_bytes_new(SCR_BYTES_U8, 0);
     chunk->is_buffer = true;
-    ScrNetL *snap;
-    size_t nl = scr_net_ls_snapshot(&r->data_ls, &snap);
-    scr_dyn_this_push(r, SCR_DYNH_HTTP_REQ);
-    scr_dyn_chunk_text(tail);
-    for (size_t i = 0; i < nl; i++) {
-      if (!scr_exc_pending()) ((ScrNetDataFn)snap[i].fn)(snap[i].cb, chunk);
-      scr_closure_release(snap[i].cb);
-    }
-    scr_dyn_chunk_text(NULL);
-    scr_dyn_this_pop();
-    free(snap);
+    scr_http_req_data_listeners(r, tail, chunk);
     scr_bytes_release(chunk);
   }
   if (!scr_exc_pending()) scr_http_req_pipe_chunk(r, tail, NULL);
@@ -6744,19 +6718,8 @@ static void scr_http_req_deliver(ScrHttpReq *r, const char *data, size_t n) {
   ScrStr *text = NULL;
   if (r->encoding != NULL)
     text = scr_strdec_stream_write(r->encoding, chunk, &r->dec_pending);
-  if (r->data_ls.n > 0 && (text == NULL || text->len > 0)) {
-    ScrNetL *snap;
-    size_t nl = scr_net_ls_snapshot(&r->data_ls, &snap);
-    scr_dyn_this_push(r, SCR_DYNH_HTTP_REQ);
-    scr_dyn_chunk_text(text);
-    for (size_t i = 0; i < nl; i++) {
-      if (!scr_exc_pending()) ((ScrNetDataFn)snap[i].fn)(snap[i].cb, chunk);
-      scr_closure_release(snap[i].cb);
-    }
-    scr_dyn_chunk_text(NULL);
-    scr_dyn_this_pop();
-    free(snap);
-  }
+  if (r->data_ls.n > 0 && (text == NULL || text->len > 0))
+    scr_http_req_data_listeners(r, text, chunk);
   if (!scr_exc_pending()) {
     if (!scr_http_body_iter_push(r, chunk)) scr_http_req_pause(r);
     scr_http_req_pipe_chunk(r, text, chunk);
@@ -14412,11 +14375,6 @@ static ScrDyn *scr_http_dynh_res_invoke(void *h, ScrDyn *self, const char *metho
     scr_dyn_release(link_box);
     scr_str_release(link_name);
     if (scr_exc_pending()) {
-      scr_str_release(link_value);
-      scr_arr_release(rest);
-      return NULL;
-    }
-    if (!scr_http_res_informational_h1(r, "writeEarlyHints")) {
       scr_str_release(link_value);
       scr_arr_release(rest);
       return NULL;

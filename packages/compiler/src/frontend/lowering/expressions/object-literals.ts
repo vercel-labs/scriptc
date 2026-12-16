@@ -1000,6 +1000,26 @@ export function writtenKeysArm(
   return chosen;
 }
 
+/** The arm keeps the field types the checker context names for the keys it declares. An assertion
+ * can name a different type for a written key (`{ v: { a, b } } as { v?: Other }`): the literal
+ * converts at the arm's layout only when the two agree, and the assertion's own conversion keeps
+ * the rest. */
+export function armKeepsContextFieldTypes(
+  lowerer: Lowerer,
+  arm: IrType & { kind: "record" },
+  contextual: IrType | null,
+): boolean {
+  if (!contextual || contextual.kind !== "record") return true;
+  const armShape = lowerer.shapes.get(arm.shapeId);
+  const contextShape = lowerer.shapes.get(contextual.shapeId);
+  if (!armShape || !contextShape) return true;
+  for (const field of armShape.fields) {
+    const match = contextShape.fields.find((other) => other.name === field.name);
+    if (match && !typeEquals(match.type, field.type)) return false;
+  }
+  return true;
+}
+
 /** `{ ...unknownValue }` into a pure index-signature record (headers
  * forwarded from an untyped parameter): Node copies the source's own
  * enumerable keys in order, and spreads nothing for null, undefined,

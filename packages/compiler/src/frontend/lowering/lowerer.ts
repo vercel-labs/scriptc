@@ -1016,6 +1016,7 @@ import {
   type OptionalChainTail,
 } from "./expressions/optional-chains.js";
 import {
+  armKeepsContextFieldTypes,
   foldedStringKeyOf,
   literalWrittenKeys,
   lowerDynObjectLiteral,
@@ -24101,7 +24102,7 @@ export class Lowerer {
         const contextualMapped = contextual === undefined ? null : this.mapTypeOf(contextual);
         if (def && !(contextualMapped && typeEquals(contextualMapped, expected))) {
           const arm = writtenKeysArm(this, def, literalWrittenKeys(this, literal));
-          if (arm)
+          if (arm && armKeepsContextFieldTypes(this, arm, contextualMapped))
             return this.coerceInto(node, lowerObjectLiteral(this, literal, arm, true), expected);
         }
       }

@@ -1290,7 +1290,9 @@ SCR_NAPI_EXPORT napi_status SCR_NAPI_CDECL napi_coerce_to_object(napi_env env, n
     *result = scr_napi_take(env, scr_dyn_retain(v));
     return scr_napi_clear_last_error(env);
   }
-  ScrDyn *wrapper = scr_js_wrapper_to_object(v, NULL, NULL, NULL);
+  /* No constructor arguments: the wrapper's prototype is the one the program
+   * installed for its kind, which the wrapper unit falls back to. */
+  ScrDyn *wrapper = scr_js_wrapper_to_object(v, NULL, NULL, NULL, NULL, NULL);
   if (wrapper == NULL) return scr_napi_set_last_error(env, napi_pending_exception);
   *result = scr_napi_take(env, wrapper);
   return scr_napi_clear_last_error(env);

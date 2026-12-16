@@ -1,8 +1,3 @@
-// process.on('worker') — Node emits the event on the nextTick the Worker
-// constructor queues, so a listener runs once per created Worker after
-// `new Worker(...)` returns and before that worker's 'online', with the
-// instance the program holds. once auto-removes, off removes by identity,
-// and the introspection members read the same registry.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { Worker, isMainThread, parentPort } from "node:worker_threads";
 import { fileURLToPath } from "node:url";

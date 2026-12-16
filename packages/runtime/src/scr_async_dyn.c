@@ -4699,10 +4699,8 @@ void scr_process_dyn_remove_all(ScrStr *name) {
     scr_warn_default_removed = true;
     return;
   }
-  if (scr_pd_name(name, "worker")) {
-    for (size_t i = 0; i < scr_nworker; i++) scr_rej_release(&scr_worker_ls[i]);
-    scr_nworker = 0;
-  }
+  if (scr_pd_name(name, "worker"))
+    scr_pd_clear_rejections(&scr_worker_ls, &scr_nworker);
 }
 
 void scr_process_dyn_remove_everything(void) {
@@ -4716,8 +4714,7 @@ void scr_process_dyn_remove_everything(void) {
   scr_rjh_sync_hook();
   scr_pd_clear_rejections(&scr_mr_listeners, &scr_nmr);
   scr_multiple_resolves_fn = NULL;
-  for (size_t i = 0; i < scr_nworker; i++) scr_rej_release(&scr_worker_ls[i]);
-  scr_nworker = 0;
+  scr_pd_clear_rejections(&scr_worker_ls, &scr_nworker);
   for (size_t i = 0; i < scr_nwarn; i++) scr_dyn_release(scr_warn_listeners[i]);
   scr_nwarn = 0;
   scr_warn_default_removed = true;

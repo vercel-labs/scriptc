@@ -1,6 +1,3 @@
-// A worker thread's process emits 'worker' for the workers that thread
-// creates, and the main thread's listeners never see them: each thread's
-// process carries its own registry.
 import {
   Worker,
   isMainThread,

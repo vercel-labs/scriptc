@@ -17,6 +17,5 @@ register("./hooks.mjs", import.meta.url);
 const emitter = new EventEmitterAsyncResource({ name: "Probe" });
 emitter.emit("x");
 
-// process: the workerMessage event and the execve entry point.
 process.on("workerMessage", () => {});
 process.execve("/bin/true", []);

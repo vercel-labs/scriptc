@@ -276,6 +276,9 @@ jobs:
         if: matrix.platform == 'windows-x64'
         shell: pwsh
         run: |
+          # PowerShell does not stop on a failed native command, and the pack
+          # then builds without the helper: the CLI job fails later with a
+          # missing helper instead of this job failing here.
           pnpm --filter @scriptc/${{ matrix.helper }} build:native
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pnpm --filter @scriptc/${{ matrix.runtime }} build:native
